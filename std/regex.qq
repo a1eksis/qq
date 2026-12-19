@@ -1,6 +1,6 @@
 /// Linear-time, ReDoS-proof Thompson NFA / PikeVM regex engine and zero-alloc `glob`.
 /// Patterns with `<= 64` ops and no alternation, lazy quantifiers, `\b`/`\B`, or `(?m)` use
-/// a zero-allocation 64-bit bitmask VM for `is_match`/`find`; all others run the PikeVM.
+/// a 64-bit VM. Overlapping group repeats use ordered PikeVM for match spans.
 /// Supports `^`, `$`, `\A`, `\z`, `\b`, `\B`, `.`, `*`, `+`, `?`, `{m,n}`, lazy
 /// `*?`/`+?`/`??`/`{m,n}?`, `|`, `(...)`, `(?:...)`, `(?ims)`, `[...]`, `[^...]`,
 /// `\d`, `\w`, `\s`, `\D`, `\W`, `\S`, `\n`, `\r`, `\t`, and escaped literals.
@@ -13,7 +13,7 @@ const _MAX_PAT = 1024; const _MAX_DEPTH = 32; const _MAX_QUANT = 256; const _MAX
 const _FL_I = 1; const _FL_S = 2; const _FL_M = 4
 const NO_GROUP = re.NO_CAP
 
-/// Compiled NFA bytecode (plus 64-bit bitmask tables when eligible).
+/// Compiled NFA bytecode with optional 64-bit bitmask tables.
 /// Call `close()` when finished. Zero-value `Regex{}` is valid and matches nothing.
 struct Regex:
  ops vec.Vec<re.Op>
@@ -43,7 +43,7 @@ Regex.close() uses alloc { ops.close(); classes.close(); tmask.close(); eps.clos
 struct Comp:
  pat str
  pos, depth, qcnt, flags, ngroups uint
- has_lazy, has_wb, has_ml, has_alt bool
+ has_lazy, has_wb, has_ml, has_alt, has_wide_rep bool
  ops *vec.Vec<re.Op>
  classes *vec.Vec<uint>
 
@@ -178,6 +178,7 @@ Comp._cat() bool:
   e=ops.len
   if pos<pat.len&&pat[pos] in '*','+','?','{':
    if e==s: return false
+   if qcnt>0&&e>s+1&&!has_wide_rep: has_wide_rep=re.wide_repeat(ops,s,e)
    q=pat[pos]
    if q=='{' { if !_apply_repeat(s,e): return false }
    else:
@@ -216,21 +217,29 @@ compile(pat str) Regex!badregex uses alloc:
  pfx byte[32]; pr=trust { re.extract_pfx(&ops,pfx.ptr) }
  pfx_exact=(pr&0x100)!=0; pfx_len=pr&0xff
  fc byte[3]; fc_cnt=0
- if has_bm_match:
+ // Exact literals bypass the bitmask VM. Keep ops for subgroup offsets.
+ if has_bm_match&&!pfx_exact:
   tmask.reserve(256)
   trust:
-   for b..256 { tmask.ptr[b]=0 }
+   memzero(tmask.ptr as *byte,256*8)
    tmask.len=256; live=mbit
    for pc..n:
     o=ops.ptr[pc]; bit=1<<pc
     if o.kind==re.OP_CHAR { tmask.ptr[o.a]|=bit; if o.b!=0&&o.a>=97&&o.a<=122: tmask.ptr[o.a-32]|=bit; live|=bit }
     elif o.kind==re.OP_ANY { for b..256 { if o.a!=0||b!=10: tmask.ptr[b]|=bit }; live|=bit }
-    elif o.kind==re.OP_CLASS { for b..256 { if re.cls_has(&classes,o.a,b): tmask.ptr[b]|=bit }; live|=bit }
+    elif o.kind==re.OP_CLASS:
+     live|=bit
+     for w..4:
+      m=classes.ptr[(o.a<<2)+w]
+      while m!=0 { tmask.ptr[(w<<6)+ctz(m)]|=bit; m&=m-1 }
     elif o.kind==re.OP_BOL||o.kind==re.OP_EOL: has_anchor=true
    modes=if has_anchor: 4 else: 1; eps.reserve(modes*n)
    for mode..modes:
     ab=(mode&1)!=0; ae=(mode&2)!=0
     for pc..n: eps.push(re.eps_closure(&ops,pc,ab,ae,live))
+   // Greedy one-byte runs have monotone endpoints. A later wide repeat
+   // can prefer a shorter match if two active instructions accept one byte.
+   if has_bm&&cp.has_wide_rep&&re.overlap(tmask.ptr,eps.ptr,eps.len,mbit): has_bm=false
    if !has_anchor&&pfx_len<2:
     s0=eps.ptr[0]
     if (s0&mbit)==0:
@@ -250,9 +259,7 @@ _bm_skip(r const *Regex,s str,pos,s0 uint) uint:
  if r.pfx_len>=2:
   return if off=str.find(s[pos..],r.pfx[..r.pfx_len] as str): pos+off else: slen
  p=s.ptr as const *byte
- if r.fc_cnt==1: return re.scan_b1(p,pos,slen,r.fc[0])
- if r.fc_cnt==2: return re.scan_b2(p,pos,slen,r.fc[0],r.fc[1])
- if r.fc_cnt==3: return re.scan_b3(p,pos,slen,r.fc[0],r.fc[1],r.fc[2])
+ if r.fc_cnt>0: return re.scan_fc(p,pos,slen,r.fc[..r.fc_cnt] as str)
  tm=r.tmask.ptr
  while pos<slen&&(tm[p[pos] as uint]&s0)==0: pos++
  pos
@@ -306,9 +313,8 @@ _bm_find(r *Regex,s str,start_pos uint) ?Match:
  if r.pfx_exact:
   if off=str.find(s[start_pos..],r.pfx[..r.pfx_len] as str) { st=start_pos+off; return Match{start=st end=st+r.pfx_len} }
   return none
- if r.has_anchor: return _bm_find_full(r,s,start_pos)
  ep=r.eps.ptr; s0=ep[0]; mbit=r.match_bit
- if (s0&mbit)!=0: return _bm_find_full(r,s,start_pos)
+ if r.has_anchor||(s0&mbit)!=0: return _bm_find_full(r,s,start_pos)
  slen=s.len; p=s.ptr as const *byte; tm=r.tmask.ptr; pos=start_pos
  while pos<slen:
   pos=_bm_skip(r,s,pos,s0)
@@ -325,12 +331,15 @@ _bm_find(r *Regex,s str,start_pos uint) ?Match:
   if has_alt { if alt==pos-1 { pos=alt; continue }; return _bm_find_full(r,s,alt) }
  none
 
-Regex._caps_from(s str,pos uint) ?Captures uses alloc:
- if ops.len==0||pos>s.len: return none
+Regex._pike(s str,pos,n uint,out *uint) bool uses alloc mem:
+ re.pike_run_pfx(&ops,&classes,s,pos,n,out,pfx[..pfx_len] as str,fc[..fc_cnt] as str)
+
+/// Finds the leftmost-first match and up to 16 capture groups in linear time (PikeVM).
+Regex.captures(s str) ?Captures uses alloc:
+ if ops.len==0: return none
  ng=if ngroups==0: 1 elif ngroups>re.MAX_CAPS: re.MAX_CAPS else: ngroups
  sl uint[32]
- pf=if pfx_len>0: pfx[..pfx_len] as str else: ""
- if !(trust { re.pike_run_pfx(&ops,&classes,s,pos,ng*2,sl.ptr,pf) }): return none
+ if !(trust { _pike(s,0,ng*2,sl.ptr) }): return none
  c=Captures{count=ng}
  for i..re.MAX_CAPS:
   if i<ng { c.starts[i]=sl[i*2]; c.ends[i]=sl[i*2+1] } else { c.starts[i]=NO_GROUP; c.ends[i]=NO_GROUP }
@@ -341,14 +350,10 @@ Regex.find_from(s str,pos uint) ?Match uses alloc:
  if ops.len==0||pos>s.len: return none
  if has_bm: return trust { _bm_find(self,s,pos) }
  sl uint[2]
- pf=if pfx_len>0: pfx[..pfx_len] as str else: ""
- if trust { re.pike_run_pfx(&ops,&classes,s,pos,2,sl.ptr,pf) }: Match{start=sl[0] end=sl[1]} else: none
+ if trust { _pike(s,pos,2,sl.ptr) }: Match{start=sl[0] end=sl[1]} else: none
 
 /// Finds the first match of `self` in `s` in linear time.
 Regex.find(s str) ?Match uses alloc: find_from(s,0)
-
-/// Finds the leftmost-first match and up to 16 capture groups in linear time (PikeVM).
-Regex.captures(s str) ?Captures uses alloc: _caps_from(s,0)
 
 /// Returns true iff `self` matches anywhere in `s`.
 Regex.is_match(s str) bool uses alloc:
@@ -358,8 +363,7 @@ Regex.is_match(s str) bool uses alloc:
 
 /// Returns all non-overlapping matches in `s` (advances by 1 byte on zero-length matches).
 Regex.find_all(s str) vec.Vec<Match> uses alloc:
- out=vec.new<Match>(); if ops.len==0: return out
- pos=0
+ out=vec.new<Match>(); pos=0
  while pos<=s.len:
   if m=find_from(s,pos):
    out.push(m)
@@ -367,46 +371,33 @@ Regex.find_all(s str) vec.Vec<Match> uses alloc:
   else: break
  out
 
-_expand_rep(b *str.Buf,s,rep str,c *Captures) uses alloc:
- i=0
- while i<rep.len:
-  if rep[i]=='$'&&rep.len-i>=2:
-   nx=rep[i+1]
-   if nx=='$' { b.push_byte('$'); i+=2; continue }
-   if '0'<=nx<='9' { if g=c.get((nx-'0') as uint,s): b.push(g); i+=2; continue }
-  b.push_byte(rep[i]); i++
-
-/// Replaces the first match in `s` with `rep` (supports `$0`, `$1..$9`, `$$`).
-Regex.replace(s,rep str) str.Buf uses alloc:
+Regex._replace(s,rep str,all bool) str.Buf uses alloc:
+ // str.replace_all reserves the entire input. Avoid that for large, shrinking replacements.
+ expand=rep.len>=2&&(rep.len>s.len||str.contains(rep,"$"))
+ if all&&pfx_exact&&!expand&&(s.len<=65536||rep.len>=pfx_len):
+  return str.replace_all(s,pfx[..pfx_len] as str,rep)
  b=str.buf_with_cap(if s.len>65536: 256 else: s.len)
- if c=_caps_from(s,0):
-  ms=c.starts[0]; me=c.ends[0]
-  if ms>0: b.push(s[..ms])
-  _expand_rep(&b,s,rep,&c)
-  if me<s.len: b.push(s[me..])
- else: b.push(s)
- b
-
-/// Replaces all non-overlapping matches in `s` with `rep` (supports `$0`, `$1..$9`, `$$`).
-Regex.replace_all(s,rep str) str.Buf uses alloc:
- b=str.buf_with_cap(if s.len>65536: 256 else: s.len)
- if ops.len==0 { b.push(s); return b }
+ sl uint[32]; n=if expand: ngroups*2 else: 2
  last=0; pos=0
- while pos<=s.len:
-  if c=_caps_from(s,pos):
-   ms=c.starts[0]; me=c.ends[0]
-   if ms>last: b.push(s[last..ms])
-   _expand_rep(&b,s,rep,&c)
-   if me==ms { if me==s.len { last=me; break }; b.push_byte(s[me]); last=me+1; pos=me+1 }
-   else { last=me; pos=me }
-  else: break
+ while pos<=s.len&&trust { _pike(s,pos,n,sl.ptr) }:
+  ms=sl[0]
+  if ms>last: b.push(s[last..ms])
+  if expand: re.expand_rep(&b,s,rep,sl[..n]) else: b.push(rep)
+  last=sl[1]; pos=last
+  if !all: break
+  if ms==last { if last==s.len: break; pos++ }
  if last<s.len: b.push(s[last..])
  b
 
+/// Replaces the first match in `s` with `rep` (supports `$0`, `$1..$9`, `$$`).
+Regex.replace(s,rep str) str.Buf uses alloc: _replace(s,rep,false)
+
+/// Replaces non-overlapping matches in `s` with `rep` (supports `$0`, `$1..$9`, `$$`).
+Regex.replace_all(s,rep str) str.Buf uses alloc: _replace(s,rep,true)
+
 /// Splits `s` around all non-overlapping matches (advances by 1 byte on zero-length matches).
 Regex.split(s str) vec.Vec<str> uses alloc:
- out=vec.new<str>(); if ops.len==0 { out.push(s); return out }
- last=0; pos=0
+ out=vec.new<str>(); last=0; pos=0
  while pos<=s.len:
   if m=find_from(s,pos):
    out.push(s[last..m.start]); last=m.end
@@ -494,4 +485,15 @@ test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  use ralt=compile("FATAL_\\d+|ERROR_\\d+|WARN_\\d+")?; assert(!ralt.has_bm&&ralt.has_bm_match&&ralt.fc_cnt==3&&ralt.is_match("0123456789WARN_7")&&!ralt.is_match("0123456789INFO_7"))
  use rpfx=compile("KEY_(\\w+)")?; if cp2=rpfx.captures("0123456789KEY_! KEY_ok") { assert((cp2.get(1,"0123456789KEY_! KEY_ok") ?? "")=="ok") } else: assert(false)
  use r16=compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)")?; if c16=r16.captures("xxabcdefghijklmno") { assert(c16.count==16&&(c16.get(15,"xxabcdefghijklmno") ?? "")=="o") } else: assert(false)
+ if ma=ralt.find("FATAL_x....WARN_3") { assert(ma.start==11&&ma.end==17) } else: assert(false)
+ use lit=compile("(ab)")?; use changed=lit.replace_all("ababa","X"); assert(changed.as_str()=="XXa")
+ _chk_find("a?(ab)?","ab",0,1); _chk_find("za?(ab)?","zab",0,2)
+ _chk_find("a+(ab)?","aaab",0,3); _chk_find("^a?(ab)?","ab",0,1)
+ _chk_find("a?(^a*)?","aaa",0,1); _check_par("(a+)+a","aaa")
+ _check_par("a?b(ca)?","abca"); _check_par("(?:ab)+a?","aba")
+ use pick=compile("za?(ab)?")?; use pm=pick.find_all("zab-zab"); use ps=pick.split("zab-zab")
+ assert(pm.len==2&&pm[1].start==4&&pm[1].end==6&&ps.len==3&&ps[1]=="b-")
+ if cp=pick.captures("zab") { assert(cp.ends[0]==2&&cp.starts[1]==NO_GROUP) } else: assert(false)
+ use pr=pick.replace_all("zab-zab","X"); assert(pr.as_str()=="Xb-Xb")
+ assert(glob("*","*x")&&glob("a*b","a*xxb"))
  assert(glob("*.qq","main.qq")&&glob("a?c*e","abcxxe")&&!glob("a?c","ac"))

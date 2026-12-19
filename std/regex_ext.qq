@@ -43,7 +43,7 @@ cls_set_ci(cs *vec.Vec<uint>,id,b uint,ci bool) uses mem:
  cls_set(cs,id,b)
  if ci&&((b>=65&&b<=90)||(b>=97&&b<=122)): cls_set(cs,id,b^32)
 
-cls_has(cs *vec.Vec<uint>,id,b uint) bool uses mem:
+cls_has(cs const *vec.Vec<uint>,id,b uint) bool uses mem:
  (cs.ptr[(id<<2)+(b>>6)]&(1<<(b&63)))!=0
 
 cls_inv(cs *vec.Vec<uint>,id uint) uses mem:
@@ -53,12 +53,13 @@ cls_add_shorthand(cs *vec.Vec<uint>,id uint,ch byte) bool uses mem:
  neg=ch in 'D','W','S'
  lc=if neg: ch+32 else: ch
  if lc!='d'&&lc!='w'&&lc!='s': return false
- for b..256:
-  m=if lc=='d': b>=48&&b<=57
-  elif lc=='w': (b>=48&&b<=57)||(b>=65&&b<=90)||(b>=97&&b<=122)||b==95
-  else: b in 32,9,10,13,11,12
-  if neg: m=!m
-  if m: cls_set(cs,id,b)
+ // ASCII masks for 0..63 (digits or whitespace) and 64..127 (letters and underscore).
+ inv_mask=if neg: ~0 else: 0
+ lo=if lc=='s': 0x0000_0001_0000_3e00 else: 0x03ff_0000_0000_0000
+ hi=if lc=='w': 0x07ff_fffe_87ff_fffe else: 0
+ i=id<<2
+ cs.ptr[i]|=lo^inv_mask; cs.ptr[i+1]|=hi^inv_mask
+ cs.ptr[i+2]|=inv_mask; cs.ptr[i+3]|=inv_mask
  true
 
 ins_op(ops *vec.Vec<Op>,idx uint,op Op) uses alloc mem:
@@ -86,22 +87,39 @@ clone_ops(ops *vec.Vec<Op>,s,e,max_ops uint) bool uses alloc mem:
   ops.push(o)
  true
 
+// A group containing one byte test and only jumps or saves still matches a
+// run of that one byte class. Count anchors too, since they constrain offsets.
+wide_repeat(ops const *vec.Vec<Op>,start,end uint) bool uses mem:
+ seen=false
+ for pc in start..end:
+  if ops.ptr[pc].kind in OP_CHAR,OP_ANY,OP_CLASS,OP_BOL,OP_EOL:
+   if seen: return true
+   seen=true
+ false
+
+// Test simultaneous consumers within one epsilon closure, never across starts.
+overlap(tm,eps const *uint,n,match_bit uint) bool uses mem:
+ checked=0
+ for i..n:
+  mask=eps[i]&(~match_bit)
+  if (mask&(mask-1))==0||(mask&(~checked))==0: continue
+  checked=mask
+  for b..256:
+   hit=tm[b]&mask
+   if (hit&(hit-1))!=0: return true
+ false
+
 mk_split(first,second uint,lazy bool) Op:
  if lazy: Op{kind=OP_SPLIT a=second b=first} else: Op{kind=OP_SPLIT a=first b=second}
 
 eps_closure(ops *vec.Vec<Op>,start uint,at_bol,at_eol bool,live uint) uint uses mem:
- m=1<<start
- while true:
-  add=0; t=m
-  while t!=0:
-   pc=ctz(t); t&=t-1; o=ops.ptr[pc]
-   if o.kind==OP_JMP: add|=1<<o.a
-   elif o.kind==OP_SPLIT: add|=(1<<o.a)|(1<<o.b)
-   elif o.kind==OP_SAVE: add|=1<<(pc+1)
-   elif o.kind==OP_BOL&&at_bol: add|=1<<(pc+1)
-   elif o.kind==OP_EOL&&at_eol: add|=1<<(pc+1)
-  if (add&(~m))==0: break
-  m|=add
+ m=1<<start; todo=m
+ while todo!=0:
+  pc=ctz(todo); todo&=todo-1; o=ops.ptr[pc]; add=0
+  if o.kind==OP_JMP: add=1<<o.a
+  elif o.kind==OP_SPLIT: add=(1<<o.a)|(1<<o.b)
+  elif o.kind==OP_SAVE||o.kind==OP_BOL&&at_bol||o.kind==OP_EOL&&at_eol: add=1<<(pc+1)
+  todo|=add&(~m); m|=add
  m&live
 
 verify_ops(ops *vec.Vec<Op>,ncls uint) bool uses mem:
@@ -118,6 +136,18 @@ verify_ops(ops *vec.Vec<Op>,ncls uint) bool uses mem:
    if k==OP_SAVE&&o.a>=MAX_SLOTS: return false
  true
 
+expand_rep(b *str.Buf,s,rep str,sl []uint) uses alloc:
+ i=0
+ while i<rep.len:
+  if rep[i]=='$'&&rep.len-i>=2:
+   nx=rep[i+1]
+   if nx=='$' { b.push_byte('$'); i+=2; continue }
+   if '0'<=nx<='9':
+    g=((nx-'0') as uint)*2
+    if g+1<sl.len&&sl[g]<=sl[g+1]&&sl[g+1]<=s.len: b.push(s[sl[g]..sl[g+1]])
+    i+=2; continue
+  b.push_byte(rep[i]); i++
+
 /// Escapes all regex metacharacters in `s` with a leading backslash.
 escape(s str) str.Buf uses alloc:
  b=str.buf_with_cap(if s.len>65536: 256 else: s.len)
@@ -130,8 +160,8 @@ escape(s str) str.Buf uses alloc:
 glob(pat,s str) bool:
  pi=0; si=0; sp=pat.len+1; ss=0
  while si<s.len:
-  if pi<pat.len&&(pat[pi]=='?'||pat[pi]==s[si]) { pi++; si++ }
-  elif pi<pat.len&&pat[pi]=='*' { sp=pi; ss=si; pi++ }
+  if pi<pat.len&&pat[pi]=='*' { sp=pi; ss=si; pi++ }
+  elif pi<pat.len&&(pat[pi]=='?'||pat[pi]==s[si]) { pi++; si++ }
   elif sp<=pat.len { pi=sp+1; ss++; si=ss }
   else: return false
  while pi<pat.len&&pat[pi]=='*': pi++
@@ -174,6 +204,12 @@ scan_b3(p const *byte,pos,slen uint,b0,b1,b2 byte) uint uses mem:
  while pos<slen&&p[pos]!=b0&&p[pos]!=b1&&p[pos]!=b2: pos++
  pos
 
+scan_fc(p const *byte,pos,slen uint,c str) uint uses mem:
+ if c.len==1: scan_b1(p,pos,slen,c[0])
+ elif c.len==2: scan_b2(p,pos,slen,c[0],c[1])
+ elif c.len==3: scan_b3(p,pos,slen,c[0],c[1],c[2])
+ else: pos
+
 /// Extracts mandatory case-sensitive literal prefix (up to 32B) from compiled ops.
 /// Sets bit 8 (`0x100`) if the entire regex is an exact literal (`<= 32` bytes).
 extract_pfx(ops *vec.Vec<Op>,out *byte) uint uses mem:
@@ -189,7 +225,7 @@ extract_pfx(ops *vec.Vec<Op>,out *byte) uint uses mem:
   else: break
  plen
 
-_add_thread(ops *vec.Vec<Op>,s str,sp,pc,gen,nslots uint,seen,lst,sl,work,stk,uv *uint,ln *uint):
+_add_thread(ops const *vec.Vec<Op>,s str,sp,pc,gen,nslots uint,seen,lst,sl,work,stk,uv *uint,ln *uint):
  top=0; ut=0
  stk[0]=pc; top=1
  while top>0:
@@ -215,15 +251,16 @@ _add_thread(ops *vec.Vec<Op>,s str,sp,pc,gen,nslots uint,seen,lst,sl,work,stk,uv
    base=p*nslots
    for j..nslots: sl[base+j]=work[j]
 
-_pike_exec(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str,cur,nxt,seen,csl,nsl,stk,uv *uint) bool uses mem:
+_pike_exec(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx,fc str,cur,nxt,seen,csl,nsl,stk,uv *uint) bool uses mem:
  n=ops.len; slen=s.len; sp=start_pos; raw=s.ptr as const *byte
  for i..n { seen[i]=0 }
  work uint[32]
  clen=0; nlen=0; cgen=1; matched=false
  while true:
   if !matched:
-   if clen==0&&pfx.len>0:
-    if off=str.find(s[sp..slen],pfx): sp+=off else: break
+   if clen==0:
+    if pfx.len>0 { if off=str.find(s[sp..slen],pfx): sp+=off else: break }
+    elif fc.len>0 { sp=scan_fc(raw,sp,slen,fc); if sp==slen: break }
    work[0]=sp; for j in 1..nslots: work[j]=NO_CAP
    _add_thread(ops,s,sp,0,cgen,nslots,seen,cur,csl,work.ptr,stk,uv,&clen)
   if clen==0 { if matched||sp==slen: break; cgen++; sp++; continue }
@@ -247,38 +284,38 @@ _pike_exec(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,o
   sp++
  matched
 
-_pike_s16(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str) bool uses mem:
+_pike_s16(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx,fc str) bool uses mem:
  cur uint[16]; nxt uint[16]; seen uint[16]; csl uint[96]; nsl uint[96]; stk uint[34]; uv uint[17]
- _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
+ _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
 
-_pike_s64(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str) bool uses mem:
+_pike_s64(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx,fc str) bool uses mem:
  cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[512]; nsl uint[512]; stk uint[130]; uv uint[65]
- _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
+ _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
 
-_pike_s64_lg(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str) bool uses mem:
+_pike_s64_lg(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx,fc str) bool uses mem:
  cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[2048]; nsl uint[2048]; stk uint[130]; uv uint[65]
- _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
+ _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
 
-/// Executes leftmost-first PikeVM from `start_pos` with optional literal prefix skip.
+/// Skip to the required literal or a possible first byte only when no threads remain.
 /// Uses zero-alloc stack buffers for `n <= 64` and a single heap block for larger NFAs.
-pike_run_pfx(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str) bool uses alloc mem:
+pike_run_pfx(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str,fc str="") bool uses alloc mem:
  n=ops.len
  if n==0||start_pos>s.len||nslots<2||nslots>MAX_SLOTS: return false
  nsl_sz=n*nslots
- if n<=16&&nsl_sz<=96: return _pike_s16(ops,classes,s,start_pos,nslots,out,pfx)
- if n<=64&&nsl_sz<=512: return _pike_s64(ops,classes,s,start_pos,nslots,out,pfx)
- if n<=64: return _pike_s64_lg(ops,classes,s,start_pos,nslots,out,pfx)
+ if n<=16&&nsl_sz<=96: return _pike_s16(ops,classes,s,start_pos,nslots,out,pfx,fc)
+ if n<=64&&nsl_sz<=512: return _pike_s64(ops,classes,s,start_pos,nslots,out,pfx,fc)
+ if n<=64: return _pike_s64_lg(ops,classes,s,start_pos,nslots,out,pfx,fc)
  tot=n*3+nsl_sz*2+n*2+2+n+1
  blk=alloc(tot*8) as *uint
  b=blk as uint
  cur=blk; nxt=(b+n*8) as *uint; seen=(b+n*16) as *uint
  csl=(b+n*24) as *uint; nsl=(b+(n*3+nsl_sz)*8) as *uint
  stk=(b+(n*3+nsl_sz*2)*8) as *uint; uv=(b+(n*5+2+nsl_sz*2)*8) as *uint
- ok=_pike_exec(ops,classes,s,start_pos,nslots,out,pfx,cur,nxt,seen,csl,nsl,stk,uv)
+ ok=_pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,cur,nxt,seen,csl,nsl,stk,uv)
  free(blk as *byte)
  ok
 
 /// Executes leftmost-first PikeVM from `start_pos`, storing `nslots` capture offsets
 /// (`0,1` = full match, `2k,2k+1` = group `k`) in `out`. Returns `true` iff matched.
-pike_run(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint) bool uses alloc mem:
+pike_run(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint) bool uses alloc mem:
  pike_run_pfx(ops,classes,s,start_pos,nslots,out,"")

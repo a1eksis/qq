@@ -34,7 +34,7 @@ _snap_raii(sc *SCtx, target uint, st *State, out *Vec<CPath>) uses alloc mem:
   pid = if vp.path.len == 0: NO else: intern_cpath(sc, vp.path)
   out.push(CPath{vid=vp.vid pid=pid}); return
  ex = ctx.exprs[target]; k = ex.kind
- if k == EK_ADDROF { _snap_raii(sc, ex.a, st, out); return }
+ if k == EK_ADDROF || k == EK_TRY { _snap_raii(sc, ex.a, st, out); return }
  if k == EK_CAST { _snap_raii(sc, ex.b, st, out); return }
  if k == EK_STRUCT:
   for i..ex.c { fv = ctx.lfields[ex.b + i].val; if contains_mut_ptr0(sm, sm.einfo[fv].ty) { _snap_raii(sc, fv, st, out) } }
@@ -103,30 +103,38 @@ _shallow_close(sc *SCtx, sid uint) bool:
   else: return false
  true
 
-check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=NO) uses alloc mem io:
- if vid>=st.inv_own.len || st.inv_own[vid]==NO: return
- sm=sc.sm; owner=st.inv_own[vid]
- // A scalar child still needs a live pointer to its storage.
- if target==NO || local_root_vid(sm,target)!=NO:
-  if is_send_ty0(sm,ty): return
-  // Freeing a Vec of views does not dereference the views.
-  et=sm.vec_buf_elem(ty)
-  if et!=NO && !sm.is_ptr(ty) && !sc.sum.is_owning_ty(sm,et): return
-  if ty!=NO && sm.tys[ty].kind==K_STRUCT && _shallow_close(sc,sm.tys[ty].a): return
-  // Concurrent readers and permits can mutate counters while the owner is live.
-  if sm.tys[ty].kind==K_STRUCT && owner<st.flags.len && (st.flags[owner]&(FL_MOVED|FL_CLOSED))==0:
-   si=sm.structs[sm.tys[ty].a]
-   if (si.name in "RwReadGuard","SemGuard") && is_sync_mod(sm.ctx,si.module): return
+check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=NO,path str="") bool uses alloc mem io:
+ if vid>=st.inv_own.len || st.inv_own[vid]==NO: return false
+ sm=sc.sm; owner=st.inv_own[vid]; whole = target==NO || sm.einfo[target].rk==RK_LOCAL
+ if !whole && local_root_vid(sm,target)==NO:
+  nm=lname(sc,vid); on=lname(sc,owner)
+  msg=trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "cleanup of '", pool.join2(&sm.ctx.sp, nm, path), "' invalidated by mutation of '"), on, "'") }
+  emit_e130(sc,cid,fi,ln,col,msg); return true
+ if whole && drop_plan.drops_no_views(sm,ty): return false
+ if is_send_ty0(sm,ty): return false
+ // Freeing a Vec of views does not dereference the views.
+ et=sm.vec_buf_elem(ty)
+ if et!=NO && !sm.is_ptr(ty) && !sc.sum.is_owning_ty(sm,et): return false
+ if ty!=NO && sm.tys[ty].kind==K_STRUCT && _shallow_close(sc,sm.tys[ty].a): return false
+ // Concurrent readers and permits can mutate counters while the owner is live.
+ if sm.tys[ty].kind==K_STRUCT && owner<st.flags.len && (st.flags[owner]&(FL_MOVED|FL_CLOSED))==0:
+  si=sm.structs[sm.tys[ty].a]
+  if (si.name in "RwReadGuard","SemGuard") && is_sync_mod(sm.ctx,si.module): return false
  nm=lname(sc,vid); on=lname(sc,owner)
  msg=trust { pool.join3(&sc.sm.ctx.sp, pool.join3(&sc.sm.ctx.sp, "cleanup of '", nm, "' invalidated by mutation of '"), on, "'") }
  if sm.is_ptr(ty) && owner<st.flags.len && (st.flags[owner]&(FL_CLOSED|FL_MOVED))!=0:
   emit_e123(sc,cid,fi,ln,col,msg)
  else: emit_e130(sc,cid,fi,ln,col,msg)
+ false
 
 _run_item(sc *SCtx, it Cleanup, st *State, fe *uint) uses alloc mem io:
  if it.kind == CK_RAII:
-  check_cleanup_borrow(sc,st,it.bind_vid,sc.sm.sinfo[it.sid].var_ty,it.cid,it.fi,it.ln,it.col)
   if it.bind_vid < st.flags.len: st.flags[it.bind_vid] = st.flags[it.bind_vid] & (~FL_RAII)
+  vt = sc.sm.sinfo[it.sid].var_ty; inn = if sc.sm.is_ptr(vt): sc.sm.tys[vt].a else: vt
+  if drop_plan.partial_drop(sc, st, it.bind_vid, "", inn):
+   nm = lname(sc, it.bind_vid); msg = trust { pool.join3(&sc.sm.ctx.sp, "double-close of a field during cleanup of '", nm, "'") }
+   emit_e123(sc, it.cid, it.fi, it.ln, it.col, msg)
+  _=check_cleanup_borrow(sc,st,it.bind_vid,vt,it.cid,it.fi,it.ln,it.col)
   if it.p_n == 0:
    // A local's own scope ends after its loops. Still invalidate any returned views.
    n=sc.iter_own.len; sc.iter_own.len=0
@@ -278,21 +286,24 @@ state_take_clone(sc *SCtx, src *State) State uses alloc:
 _move(dst,src *State):
  trust { memcpy(dst as *byte,src as const *byte,State.size); memzero(src as *byte,State.size) }
 
-state_put(sc *SCtx,s *State) uses alloc:
- if sc.spool.len>=32 { state_close(s); return }
- sc.spool.reserve(1)
- trust { _move(&sc.spool.ptr[sc.spool.len],s); sc.spool.len++ }
+_take_state(src *State) State uses alloc:
+ out = state_new(0); _move(&out, src); out
 
-collect_edges(sc *SCtx,ed *LoopEdges,brk *State,has_brk *bool) uses alloc:
+state_put(sc *SCtx, s State) uses alloc:
+ if sc.spool.len >= 32 { state_close(&s); return }
+ sc.spool.push(s)
+
+collect_edges(sc *SCtx, ed *LoopEdges, brk *State, has_brk *bool) uses alloc:
  if ed.has_brk:
-  if *has_brk { _=state_union_chg(brk,&ed.brk); state_put(sc,&ed.brk) }
-  else { _move(brk,&ed.brk); *has_brk=true }
- if ed.has_cont: state_put(sc,&ed.cont)
+  eb = _take_state(&ed.brk)
+  if *has_brk { _=state_union_chg(brk, &eb); state_put(sc, eb) }
+  else { _move(brk, &eb); *has_brk = true }
+ if ed.has_cont: state_put(sc, _take_state(&ed.cont))
 
-state_merge_pool(sc *SCtx, acc *State, has_acc *bool, b *State) uses alloc:
+state_merge_pool(sc *SCtx, acc *State, has_acc *bool, b State) uses alloc:
  if !b.diverged:
-  if !*has_acc { *has_acc = true; state_reset_copy(acc, b) }
-  else: _=state_union_chg(acc, b)
+  if !*has_acc { *has_acc = true; state_reset_copy(acc, &b) }
+  else: _=state_union_chg(acc, &b)
  state_put(sc, b)
 
 reset_sctx(sc *SCtx, nloc, self_vid, fid uint, esc_ret, fn_has_mem, skip_send, warn_leaks bool) uses alloc:

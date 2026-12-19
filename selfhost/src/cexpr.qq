@@ -68,12 +68,12 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   it = check_expr(fc, ex.a, NO); ic = safety_util.is_const_lval(fc, ex.a)
   if !ic: safety_chk.check_std_field_write(fc, ex.a)
   if safety_chk.is_packed_unaligned_field(fc.sm, ex.a): fc.eff |= EFF_MEM
-  ty = fc.sm.mk_ptr(ic, it)
+  ty = if infer.contains_void(fc.sm,it): infer.value_error(fc,id) else: fc.sm.mk_ptr(ic,it)
  elif k == EK_DEREF:
   it = check_expr(fc, ex.a, NO)
   itt = fc.sm.tys[it]
   if itt.kind == K_PTR: ty = itt.a
-  else { if fc.report && it != T_ERR { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot dereference non-pointer type") }; ty = T_ERR }
+  else { if fc.report && it != T_ERR { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot dereference non-pointer type") }; ty = infer.projection(fc,it) }
  elif k == EK_FIELD:
   ty = _check_field(fc, id, ex, ein, mode)
  elif k == EK_CALL:
@@ -87,14 +87,15 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if et == NO:
    if fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
    et = fc.sm.elem_ty(bt)
-  if et == NO { if fc.report && bt != T_ERR { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot index non-indexable type") }; et = T_ERR }
-  ty = if ex.flag: fc.sm.mk_opt(et) else: et
+  if et == NO { if fc.report && bt != T_ERR { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot index non-indexable type") }; et = infer.projection(fc,bt) }
+  ty = if ex.flag && et!=T_VOID: fc.sm.mk_opt(et) else: et
  elif k == EK_SLICE:
   bt = check_expr(fc, ex.a, NO); vbe = fc.sm.vec_buf_elem(bt)
   if vbe == NO && fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
   if ex.b != NO: _=check_expr(fc, ex.b, T_U64)
   if ex.c != NO: _=check_expr(fc, ex.c, T_U64)
   if vbe != NO: ty = if ein == T_STR && vbe == T_U8: T_STR else: fc.sm.mk_slice(vbe)
+  elif infer.contains_void(fc.sm,bt): ty=infer.value_error(fc,id)
   elif bt == T_STR: ty = T_STR
   else:
    et = fc.sm.elem_ty(bt)
@@ -280,7 +281,7 @@ as_mod_prefix(fc *FnCtx,eid uint) uint uses alloc mem io:
  tmi
 
 _ty_prop(fc *FnCtx, id, ty uint, ex Expr) uint:
- if ex.s == "has_close" { hc = if lambda.lookup_close_fn(fc, ty, ex.file, ex.line, ex.col) != NO: 1 else: 0; fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = hc; return T_BOOL }
+ if ex.s == "has_close" { hc = if drop_plan.has_close(fc, ty): 1 else: 0; fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = hc; return T_BOOL }
  fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = if ex.s == "size": fc.sm.ty_size(ty) else: fc.sm.ty_align(ty); T_U64
 
 _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
@@ -363,7 +364,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
   if fc.sm.mono_limit_hit: return T_ERR
  if is_prop && bt != T_ERR: return _ty_prop(fc, id, bt, ex)
  if fc.report && bt != T_ERR: suggest.member(fc,ex,bt,as_cal)
- T_ERR
+ infer.projection(fc,bt)
 
 _check_bin(fc *FnCtx, ex Expr, ein uint) uint:
  op = ex.a
@@ -421,6 +422,7 @@ _check_arr_lit(fc *FnCtx, ex Expr, ein uint) uint:
   t = check_expr(fc, el, ety)
   if ee == NO && fc.sm.can_widen(ety, t): ety = t
   else: _=ccall.check_iface_box(fc, el, t, ety, ex.file, ex.line, ex.col)
+ if ety==T_VOID && fc.report: _=infer.value_error(fc,fc.sm.ctx.ids[ex.a])
  safety_chk.check_arr_const(fc, ex.a, ex.b, ety)
  fc.sm.mk_array(ety, ex.b)
 
@@ -453,3 +455,40 @@ _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
   return it
  rem.close()
  it
+
+_is_foreign_vb(sm *Sema, m, sid uint) bool:
+ if sid >= sm.structs.len: return false
+ si = sm.structs[sid]; if si.module == m || !safety_util.is_std_mod(sm.ctx, si.module): return false
+ md = safety_util.std_short_name(sm.ctx, si.module); nm = if si.is_mono: si.orig_name else: si.name; (md == "vec" && nm == "Vec") || (md == "str" && nm == "Buf")
+
+_target_vb_len(sm *Sema, m, tid uint) bool:
+ if tid >= sm.ctx.exprs.len: return false
+ ex = sm.ctx.exprs[tid]
+ if ex.kind == EK_FIELD && ex.s == "len" && ex.a < sm.einfo.len { bt = sm.einfo[ex.a].ty; sid = if bt < sm.tys.len: sm.struct_of(bt) else: NO; return sid != NO && _is_foreign_vb(sm, m, sid) }
+ ex.kind == EK_IDENT && ex.s == "len" && tid < sm.einfo.len && sm.einfo[tid].rk == RK_WITH_FIELD && _is_foreign_vb(sm, m, sm.einfo[tid].r4)
+
+_expr_mut_vb_len(sm *Sema, m, id uint) bool:
+ if id == NO || id >= sm.ctx.exprs.len: return false
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k == EK_ADDROF { pt = if id < sm.einfo.len: sm.einfo[id].ty else: NO; return (pt < sm.tys.len && !sm.is_const_ptr(pt) && _target_vb_len(sm, m, ex.a)) || _expr_mut_vb_len(sm, m, ex.a) }
+ if k == EK_IF { d = sm.ctx.ifs[ex.a]; if _expr_mut_vb_len(sm, m, d.cond) || stmts_mutate_vb_len(sm, m, d.th_s, d.th_n) || stmts_mutate_vb_len(sm, m, d.eb_s, d.eb_n): return true; for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if _expr_mut_vb_len(sm, m, el.cond) || stmts_mutate_vb_len(sm, m, el.b_s, el.b_n): return true }; return false }
+ if k == EK_MATCH { if _expr_mut_vb_len(sm, m, ex.a): return true; for i..ex.c { ar = sm.ctx.arms[ex.b + i]; if stmts_mutate_vb_len(sm, m, ar.b_s, ar.b_n): return true }; return false }
+ if k == EK_CATCH { if _expr_mut_vb_len(sm, m, ex.a): return true; for i..ex.c { ca = sm.ctx.carms[ex.b + i]; if stmts_mutate_vb_len(sm, m, ca.b_s, ca.b_n): return true }; return false }
+ if k == EK_CALL { if _expr_mut_vb_len(sm, m, ex.a): return true; for i..ex.ival { if _expr_mut_vb_len(sm, m, sm.ctx.cargs[ex.d + i].val): return true }; return false }
+ if k in EK_UNARY, EK_CAST: return _expr_mut_vb_len(sm, m, ex.b)
+ if k in EK_TRY, EK_DEREF, EK_FIELD: return _expr_mut_vb_len(sm, m, ex.a)
+ if k == EK_BINARY: return _expr_mut_vb_len(sm, m, ex.b) || _expr_mut_vb_len(sm, m, ex.c)
+ (k in EK_COALESCE, EK_INDEX) && (_expr_mut_vb_len(sm, m, ex.a) || _expr_mut_vb_len(sm, m, ex.b))
+
+stmts_mutate_vb_len(sm *Sema, m, s, n uint) bool:
+ for i..n:
+  st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
+  if k == SK_ASSIGN && (_target_vb_len(sm, m, st.a) || _expr_mut_vb_len(sm, m, st.a) || _expr_mut_vb_len(sm, m, st.c)): return true
+  if k == SK_INCDEC && (_target_vb_len(sm, m, st.a) || _expr_mut_vb_len(sm, m, st.a)): return true
+  if k == SK_IF { d = sm.ctx.ifs[st.a]; if _expr_mut_vb_len(sm, m, d.cond) || stmts_mutate_vb_len(sm, m, d.th_s, d.th_n) || stmts_mutate_vb_len(sm, m, d.eb_s, d.eb_n): return true; for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if _expr_mut_vb_len(sm, m, el.cond) || stmts_mutate_vb_len(sm, m, el.b_s, el.b_n): return true } }
+  elif k == SK_MATCH { if _expr_mut_vb_len(sm, m, st.a): return true; for j..st.c { ar = sm.ctx.arms[st.b + j]; if stmts_mutate_vb_len(sm, m, ar.b_s, ar.b_n): return true } }
+  elif (k == SK_WHILE && (_expr_mut_vb_len(sm, m, st.a) || stmts_mutate_vb_len(sm, m, st.b, st.c))) || (k == SK_FOR_ITER && (_expr_mut_vb_len(sm, m, st.a) || stmts_mutate_vb_len(sm, m, st.c, st.d))): return true
+  elif (k == SK_FOR_RANGE && (_expr_mut_vb_len(sm, m, st.a) || _expr_mut_vb_len(sm, m, st.b) || stmts_mutate_vb_len(sm, m, st.c, st.d))) || (k == SK_DEFER && stmts_mutate_vb_len(sm, m, st.a, st.b)): return true
+  elif ((k in SK_EXPR, SK_WITH, SK_USE, SK_RETURN) && _expr_mut_vb_len(sm, m, st.a)) || (k == SK_DECL && _expr_mut_vb_len(sm, m, st.b)) || (k == SK_UNPACK && _expr_mut_vb_len(sm, m, st.c)): return true
+  elif k == SK_GUARD && (_expr_mut_vb_len(sm, m, st.a) || (st.b == GK_RETURN && _expr_mut_vb_len(sm, m, st.c))): return true
+ false

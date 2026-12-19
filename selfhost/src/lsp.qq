@@ -48,8 +48,8 @@ Reader.read_msg(out *Buf) bool uses io alloc mem:
   if avail >= 4:
    if rel = str.find(buf.as_str()[pos..], "\r\n\r\n"):
     if rel > _MAX_HDR: return false
-    if v = _parse_hdr_len(buf.as_str()[pos..pos + rel]) { clen = v; has_len = true }
-    else: return false
+    clen = _parse_hdr_len(buf.as_str()[pos..pos + rel]) else return false
+    has_len = true
     pos += rel + 4
     break
   if avail > _MAX_HDR || !fill(4096): return false
@@ -59,7 +59,7 @@ Reader.read_msg(out *Buf) bool uses io alloc mem:
  out.push(buf.as_str()[pos..pos + clen])
  pos += clen
  if pos == buf.len:
-  pos = 0; buf.len = 0
+  pos = 0; buf.clear()
   if buf.cap > 1048576: buf.close()
  true
 
@@ -83,32 +83,23 @@ _parse_hdr_len(hdr str) ?uint:
   if col = str.index_of_byte(line, ':'):
    if str.eq_ignore_ascii(str.trim(line[..col]), "content-length"):
     if found: return none
-    if n = _parse_clen(str.trim(line[col + 1..])) { val = n; found = true }
-    else: return none
+    val = _parse_clen(str.trim(line[col + 1..])) else return none
+    found = true
  if found: return val
  none
 
-_write_all(fd uint, s str) bool uses io:
- sent = 0; tries = 0
- while sent < s.len:
-  r = write_fd(fd, (s.ptr as uint + sent) as const *byte, s.len - sent)
-  if r > 0 { sent += r as uint; tries = 0 }
-  elif r == -4 || (r == -1 && tries < _IO_RETRIES): tries++
-  else: return false
- true
-
-_send_msg(body str) uses io alloc mem:
+_send_msg(body str) uses io alloc:
  use hb=str.buf_with_cap(32+(if body.len<=4096: body.len else: 0))
  hb.push(f"Content-Length: {body.len}\r\n\r\n")
- if body.len<=4096 { hb.push(body); _=_write_all(1,hb.as_str()) }
- elif _write_all(1,hb.as_str()): _=_write_all(1,body)
+ if body.len<=4096 { hb.push(body); _=io.write_all_fd(1,hb.as_str()) }
+ elif io.write_all_fd(1,hb.as_str()): _=io.write_all_fd(1,body)
 
-_send_res(id_raw str, res str) uses io alloc mem:
+_send_res(id_raw str, res str) uses io alloc:
  use sb = str.buf_with_cap(id_raw.len + res.len + 36)
  sb.push(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{res}}}")
  _send_msg(sb.as_str())
 
-_send_err(id_raw str, code int, msg str) uses io alloc mem:
+_send_err(id_raw str, code int, msg str) uses io alloc:
  use sb = str.buf_with_cap(id_raw.len + msg.len + 64)
  sb.push(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"error\":{{\"code\":{code},\"message\":"); json.push_str(&sb, msg); sb.push("}}")
  _send_msg(sb.as_str())
@@ -123,15 +114,14 @@ _free_s(s str) uses alloc:
 // Keep one parsed document. Drop its borrowed views before replacing a source.
 Docs._reset() uses alloc:
  if current==NO: return
- ctx.close(); li.offs.close(); idents.close(); reply.close(); current=NO
+ ctx.close(); li.close(); idents.close(); reply.close(); current=NO
 
 // LSP versions are signed 32-bit integers. NO lies outside that range.
 _version(td str) ?int:
- if raw=json.obj_get(td,"version"):
-  p=json.parser(raw); v=p.parse_i64()?
-  if p.pos!=raw.len || v<-2147483648 || v>2147483647: return none
-  return v
- NO as int
+ raw=json.obj_get(td,"version") else return NO
+ p=json.parser(raw); v=p.parse_i64()?
+ if p.pos!=raw.len || v<-2147483648 || v>2147483647: return none
+ v
 
 Docs.set(uri str,raw *Buf,v int,opening bool) uses alloc mem io:
  // LSP also permits lone CR as a line ending. Keep CRLF intact.
@@ -141,7 +131,7 @@ Docs.set(uri str,raw *Buf,v int,opening bool) uses alloc mem io:
  text=raw.as_str()
  if i=idx.get(uri):
   prev=entries[i].version
-  if !opening && v!=(NO as int) && prev!=(NO as int) && v<=prev: return
+  if !opening && v!=NO && prev!=NO && v<=prev: return
   if entries[i].text!=text:
    if i==current: _reset()
    _free_s(entries[i].text); entries[i].text=_dup(text)
@@ -167,21 +157,20 @@ Docs.close() uses alloc mem:
  for d in entries { _free_s(d.uri); _free_s(d.text) }
  entries.close(); idx.close()
 
-_get_str(obj str, key str, out *Buf) bool uses alloc mem:
+_get_str(obj str, key str, out *Buf) bool uses alloc:
  out.clear()
- if raw = json.obj_get(obj, key) { p = json.parser(raw); return p.parse_str(out) }
- false
+ raw = json.obj_get(obj, key) else return false
+ p = json.parser(raw); p.parse_str(out)
 
 _get_u64(obj str, key str) uint:
- if raw=json.obj_get(obj,key):
-  p=json.parser(raw)
-  if v=p.parse_u64():
-   if p.pos==raw.len: return v
- NO
+ raw = json.obj_get(obj, key) else return NO
+ p = json.parser(raw)
+ v = p.parse_u64() else return NO
+ if p.pos == raw.len: v else: NO
 
-_get_uri(params str, out *Buf) bool uses alloc mem:
- if td = json.obj_get(params, "textDocument"): return _get_str(td, "uri", out)
- false
+_get_uri(params str, out *Buf) bool uses alloc:
+ td = json.obj_get(params, "textDocument") else return false
+ _get_str(td, "uri", out)
 
 _eat(p *json.Parser,c byte) bool:
  p.skip_ws()
@@ -190,7 +179,7 @@ _eat(p *json.Parser,c byte) bool:
  true
 
 // Full synchronization sends replacements. Decode each text once and keep the last.
-_change_text(arr str,out *Buf) bool uses alloc mem:
+_change_text(arr str,out *Buf) bool uses alloc:
  p=json.parser(arr)
  if !_eat(&p,'['): return false
  use key=str.buf_new()
@@ -211,7 +200,7 @@ _change_text(arr str,out *Buf) bool uses alloc mem:
   if !_eat(&p,','): return false
  false
 
-_uri_path(uri str, out *Buf) uses alloc mem:
+_uri_path(uri str, out *Buf) uses alloc:
  out.clear()
  s = if str.starts_with(uri, "file://"): uri[7..] else: uri
  i = 0
@@ -230,7 +219,7 @@ _parse_doc(ctx *Ctx,path,text str,idents *Vec<uint>) uint uses alloc mem io:
  stem = if st.len > 0: st else: "main"
  prs.parse_module(ctx, stem, 0, toks)
 
-_push_lsp_diag(sb *Buf, cnt *uint, ln, ch, ech uint, code str, msg str) uses alloc mem:
+_push_lsp_diag(sb *Buf, cnt *uint, ln, ch, ech uint, code str, msg str) uses alloc:
  if *cnt > 0: sb.push_byte(',')
  *cnt += 1
  sb.push(f"{{\"range\":{{\"start\":{{\"line\":{ln},\"character\":{ch}}},\"end\":{{\"line\":{ln},\"character\":{ech}}}}},\"severity\":1,\"code\":")
@@ -253,15 +242,15 @@ _tok_width(line str,i uint) uint:
  while end<line.len && str.is_alnum(line[end]): end++
  end-i
 
-_publish(uri str,v int,diagnostics str) uses alloc mem io:
+_publish(uri str,v int,diagnostics str) uses alloc io:
  use sb=str.buf_with_cap(uri.len+diagnostics.len+128)
  sb.push("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
  json.push_str(&sb,uri)
- if v!=(NO as int): sb.push(f",\"version\":{v}")
+ if v!=NO: sb.push(f",\"version\":{v}")
  sb.push(f",\"diagnostics\":{diagnostics}}}}}")
  _send_msg(sb.as_str())
 
-_diagnostics(text str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str) Buf uses alloc mem:
+_diagnostics(text str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str) Buf uses alloc:
  sb=str.buf_with_cap(2+ctx.diags.len*160)
  sb.push_byte('[')
  cnt=0; prev=NO; off=0; ch=0
@@ -309,8 +298,8 @@ Docs.publish(i uint) uses io alloc mem:
 Docs._select(params str) bool uses alloc mem io:
  use ub=str.buf_new()
  if !_get_uri(params,&ub): return false
- if i=idx.get(ub.as_str()) { _load(i); return true }
- false
+ i=idx.get(ub.as_str()) else return false
+ _load(i); true
 
 Docs.format(id_raw,params str) uses io alloc mem:
  if !_select(params) || !parsed { _send_res(id_raw,"[]"); return }
@@ -335,10 +324,10 @@ _word_at(line str,col uint,off *uint) str:
  *off=s
  line[s..e]
 
-_fmt_strs(ctx *Ctx, s uint, n uint, sep str, sb *Buf) uses alloc mem:
+_fmt_strs(ctx *Ctx, s uint, n uint, sep str, sb *Buf) uses alloc:
  for i..n { if i > 0: sb.push(sep); sb.push(ctx.strs[s + i]) }
 
-_fmt_decl(ctx *Ctx, dl Decl, sb *Buf) uses alloc mem:
+_fmt_decl(ctx *Ctx, dl Decl, sb *Buf) uses alloc:
  k = dl.kind
  if k in DK_CONST, DK_GLOBAL:
   pfx = if k == DK_CONST: "const" else: "mut"
@@ -373,7 +362,7 @@ _fmt_decl(ctx *Ctx, dl Decl, sb *Buf) uses alloc mem:
    for j..fd.es_n: sb.push(f"-{ctx.strs[fd.es_s + j]}")
   if fd.eff_n > 0 { sb.push(" uses "); _fmt_strs(ctx, fd.eff_s, fd.eff_n, " ", sb) }
 
-_push_docs(text str,li *sigs.LineIdx,ln uint,sb *Buf) uses alloc mem:
+_push_docs(text str,li *sigs.LineIdx,ln uint,sb *Buf) uses alloc:
  first=ln
  while first>1:
   t=str.trim_left(sigs.get_line(text,li,first-1))
@@ -433,19 +422,19 @@ run_lsp() int uses io alloc mem:
   if m=="initialized": continue
   elif m == "exit" { code = if shutdown: 0 else: 1; break }
   elif m in "textDocument/didOpen","textDocument/didChange":
-   if td=json.obj_get(params,"textDocument"):
-    if !_get_str(td,"uri",&ub): continue
-    if v=_version(td):
-     opening=m=="textDocument/didOpen"
-     ok=if opening: _get_str(td,"text",&tb) else: _change_text(json.obj_get(params,"contentChanges") ?? "",&tb)
-     if ok: docs.set(ub.as_str(),&tb,v,opening)
+   td = json.obj_get(params,"textDocument") else continue
+   if !_get_str(td,"uri",&ub): continue
+   v = _version(td) else continue
+   opening=m=="textDocument/didOpen"
+   ok=if opening: _get_str(td,"text",&tb) else: _change_text(json.obj_get(params,"contentChanges") ?? "",&tb)
+   if ok: docs.set(ub.as_str(),&tb,v,opening)
   elif m == "textDocument/didSave":
    if _get_uri(params,&ub):
     if i=docs.idx.get(ub.as_str()):
      if _get_str(params,"text",&tb): docs.set(ub.as_str(),&tb,docs.entries[i].version,true)
      else: docs.publish(i)
   elif m == "textDocument/didClose":
-   if _get_uri(params,&ub) { docs.remove(ub.as_str()); _publish(ub.as_str(),NO as int,"[]") }
+   if _get_uri(params,&ub) { docs.remove(ub.as_str()); _publish(ub.as_str(),NO,"[]") }
   else:
    if m=="shutdown": shutdown=true
    if id_raw=json.obj_get(ms,"id"):

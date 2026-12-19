@@ -18,6 +18,7 @@ struct SlDfs:
  memo Vec<uint>
  ch_s, ch_n, ch_pool, stk Vec<uint>
  rep_cyc, rep_ind Vec<byte>
+SlDfs.close() uses alloc { color.close(); state.close(); memo.close(); ch_s.close(); ch_n.close(); ch_pool.close(); stk.close(); rep_cyc.close(); rep_ind.close() }
 
 _sat_add(a, b uint) uint:
  mx = ~0
@@ -156,6 +157,7 @@ _scan_expr(sm *Sema, id uint, sc *SlScan, cpool *Vec<uint>) uses alloc mem:
   elif rk == RK_ENUM_VAL:
    et = sm.einfo[id].ty
    if et != NO && !_is_scalar(sm, et): _add_slot(sm, &sc.cur, et)
+  elif rk == RK_BUILTIN && cei.r1 == BI_DROP_VAL && cei.r2 != NO: _add_callee(sc, cpool, cei.r2)
   elif rk == RK_BUILTIN || rk == RK_EXTERN || rk == RK_CONST: _ = 0
   elif cei.ty != NO && (sm.tys[cei.ty].kind == K_FNPTR || sm.tys[cei.ty].kind == K_CLOSURE):
    if sc.ind_ex == NO: sc.ind_ex = id
@@ -231,9 +233,9 @@ _dfs(d *SlDfs, u uint) bool uses alloc mem io:
   if d.rep_cyc[u] == 0:
    d.rep_cyc[u] = 1; pos = 0
    for i..d.stk.len { if d.stk[i] == u { pos = i; break } }
-   cyc = vec.with_cap<uint>(d.stk.len - pos + 1)
+   use cyc = vec.with_cap<uint>(d.stk.len - pos + 1)
    for i in pos..d.stk.len: cyc.push(d.stk[i])
-   cyc.push(u); ch = _fmt_chain(d.sm, &cyc, 0, cyc.len); cyc.close()
+   cyc.push(u); ch = _fmt_chain(d.sm, &cyc, 0, cyc.len)
    sb = str.buf_with_cap(128)
    sb.push("unbounded stack usage: recursion cycle '"); sb.push(ch)
    sb.push("' under --stack-limit "); sb.push_u64(d.limit)
@@ -269,9 +271,9 @@ _dfs(d *SlDfs, u uint) bool uses alloc mem io:
 check_stack_limit(sm *Sema, has_lim bool, limit uint) uses alloc mem io:
  if !has_lim: return
  nf = sm.fns.len
- cpool = vec.new<uint>(); cs = vec.with_cap<uint>(nf); cn = vec.with_cap<uint>(nf)
- ind = vec.with_cap<uint>(nf); frames = vec.with_cap<uint>(nf)
- seen = vec.with_cap<byte>(nf); addr = vec.new<byte>()
+ use cpool = vec.new<uint>(); use cs = vec.with_cap<uint>(nf); use cn = vec.with_cap<uint>(nf)
+ use ind = vec.with_cap<uint>(nf); use frames = vec.with_cap<uint>(nf)
+ use seen = vec.with_cap<byte>(nf); use addr = vec.new<byte>()
  for _i..nf: seen.push(0)
  for fi..nf:
   f = sm.fns[fi]; addr.len = 0
@@ -288,12 +290,12 @@ check_stack_limit(sm *Sema, has_lim bool, limit uint) uses alloc mem io:
    if pt != NO && (!_is_scalar(sm, pt) || sbase + pi >= 8 || sc.addr[pi] != 0): _add_slot(sm, &cur, pt)
   cs.push(sc.c_s); cn.push(sc.c_n); ind.push(sc.ind_ex); frames.push(_sat_align(cur, 16))
   for k..sc.c_n: sc.seen[cpool[sc.c_s + k]] = 0
- d = SlDfs{sm=sm limit=limit cpool=&cpool cs=&cs cn=&cn ind=&ind frames=&frames color=vec.with_cap<byte>(nf) state=vec.with_cap<byte>(nf) memo=vec.with_cap<uint>(nf) ch_s=vec.with_cap<uint>(nf) ch_n=vec.with_cap<uint>(nf) ch_pool=vec.new<uint>() stk=vec.new<uint>() rep_cyc=vec.with_cap<byte>(nf) rep_ind=vec.with_cap<byte>(nf)}
+ use d = SlDfs{sm=sm limit=limit cpool=&cpool cs=&cs cn=&cn ind=&ind frames=&frames color=vec.with_cap<byte>(nf) state=vec.with_cap<byte>(nf) memo=vec.with_cap<uint>(nf) ch_s=vec.with_cap<uint>(nf) ch_n=vec.with_cap<uint>(nf) ch_pool=vec.new<uint>() stk=vec.new<uint>() rep_cyc=vec.with_cap<byte>(nf) rep_ind=vec.with_cap<byte>(nf)}
  for _i..nf { d.color.push(0); d.state.push(0); d.memo.push(0); d.ch_s.push(0); d.ch_n.push(0); d.rep_cyc.push(0); d.rep_ind.push(0) }
- roots = vec.new<uint>()
+ use roots = vec.new<uint>()
  for fi..nf { f = sm.fns[fi]; if !f.is_test && f.recv == NO && f.name == "main" { roots.push(fi) } }
  if roots.len == 0:
-  for fi..nf { f = sm.fns[fi]; if !f.is_test && f.module == 0 { roots.push(fi) } }
+  for fi..nf { f = sm.fns[fi]; if !f.is_test && f.module == 0 && !drop_plan.is_helper(sm, fi) { roots.push(fi) } }
  for ri..roots.len:
   r = roots[ri]
   if _dfs(&d, r) && d.memo[r] > limit:
@@ -302,7 +304,7 @@ check_stack_limit(sm *Sema, has_lim bool, limit uint) uses alloc mem io:
  has_gi = false; g0 = NO
  for gi..sm.globals.len { if sm.globals[gi].val != NO { if !has_gi { has_gi = true; g0 = gi } } }
  if has_gi:
-  addr.len = 0; gcs = vec.new<uint>()
+  addr.len = 0; use gcs = vec.new<uint>()
   gs = SlScan{cur=16 ret_ty=NO c_s=0 c_n=0 ind_ex=NO addr=&addr seen=&seen}
   for gi..sm.globals.len { if sm.globals[gi].val != NO { _scan_expr(sm, sm.globals[gi].val, &gs, &gcs) } }
   unb = false
@@ -322,6 +324,3 @@ check_stack_limit(sm *Sema, has_lim bool, limit uint) uses alloc mem io:
    ch = "__qq_init"
    if best != NO { bc = _fmt_chain(sm, &d.ch_pool, d.ch_s[best], d.ch_n[best]); ch = trust { pool.join2(&sm.ctx.sp, "__qq_init -> ", bc) } }
    gl = sm.globals[g0]; _emit_over(sm, gl.file, gl.line, gl.col, "__qq_init", tot, limit, ch)
-  gcs.close()
- roots.close(); d.color.close(); d.state.close(); d.memo.close(); d.ch_s.close(); d.ch_n.close(); d.ch_pool.close(); d.stk.close(); d.rep_cyc.close(); d.rep_ind.close()
- addr.close(); seen.close(); cpool.close(); cs.close(); cn.close(); ind.close(); frames.close()

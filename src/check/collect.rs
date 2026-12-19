@@ -46,7 +46,7 @@ pub(super) struct Checker<'a> {
     pub tuple_map: FxMap<Vec<TyId>, StructId>,
     pub fn_type_subst: FxMap<FnId, FxMap<String, TyId>>,
     pub pending_mono: Vec<PendingMono>,
-    pub callers: Vec<Vec<usize>>,
+    pub callers: Vec<Vec<u32>>,
     pub eff_callees: Vec<Vec<(usize, bool, bool)>>,
     pub drop_only: FxMap<usize, Effects>,
     pub header_ends: Vec<(u32, u32)>,
@@ -66,6 +66,7 @@ pub(super) struct Checker<'a> {
     pub loop_break: bool,
     pub forever_loops: FxSet<StmtId>,
     pub stmt_var_ty: HashMap<StmtId, TyId>,
+    pub drops: destruction::Destructors,
     pub stmt_close: HashMap<StmtId, FnId>,
     pub stmt_with_key: HashMap<StmtId, (String, StructId)>,
     pub vtables: Vec<(IfaceId, StructId, Vec<FnId>)>,
@@ -109,6 +110,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         expr_ty: Vec::new(), expr_has_err: Vec::new(), expr_err: FxMap::default(),
         expr_res: HashMap::new(), call_arg_order: HashMap::new(),
         loop_break: false, forever_loops: FxSet::default(),
+        drops: destruction::Destructors::default(),
         stmt_var_ty: HashMap::new(), stmt_close: HashMap::new(), stmt_with_key: HashMap::new(), vtables: Vec::new(),
         vtable_map: FxMap::default(), expr_iface_box: HashMap::new(), docs: HashMap::new(),
         const_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
@@ -128,29 +130,27 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
     c.eff_callees = vec![Vec::new(); c.fns.len()];
     c.expr_ty = vec![NO_TY; arena.exprs.len()];
     c.expr_has_err = vec![false; arena.exprs.len()];
-    let has_inf_glob = c.global_inferred.iter().any(|&b| b);
     let mut ctx = FnCtx::default();
-
-    for pass in 0..8 {
-        let any = c.check_bodies_pass(&mut arena, &mut ctx, pass == 0);
-        if !c.dirty.iter().any(|&d| d) && !(any && has_inf_glob) { break; }
+    if let Err(span) = c.infer_bodies(&mut arena, &mut ctx) {
+        c.diags.error("E116", span, "type inference did not converge, add an explicit type");
+    } else {
+        c.propagate_effects();
+        c.recompute_global_offsets(true);
+        if c.types.structs.len() > pre_s || c.types.enums.len() > pre_e {
+            c.step_mono_types_from(pre_s, pre_e, true);
+        }
+        c.expr_err.clear();
+        c.expr_has_err.fill(false);
+        c.vtables.clear();
+        c.vtable_map.clear();
+        c.expr_res.reserve(arena.exprs.len());
+        c.stmt_var_ty.reserve(arena.stmts.len() / 2);
+        c.check_bodies_report(&mut arena, &mut ctx);
+        if c.types.structs.len() + c.types.enums.len() > ntypes { c.check_type_cycles(); }
+        if c.reported_cycles.is_empty() { c.check_safety(&arena); }
+        c.check_freestanding();
+        c.check_stack_limit(&arena);
     }
-    c.propagate_effects();
-    c.recompute_global_offsets(true);
-    if c.types.structs.len() > pre_s || c.types.enums.len() > pre_e {
-        c.step_mono_types_from(pre_s, pre_e, true);
-    }
-    c.expr_err.clear();
-    c.expr_has_err.fill(false);
-    c.vtables.clear();
-    c.vtable_map.clear();
-    c.expr_res.reserve(arena.exprs.len());
-    c.stmt_var_ty.reserve(arena.stmts.len() / 2);
-    c.check_bodies_report(&mut arena, &mut ctx);
-    if c.types.structs.len() + c.types.enums.len() > ntypes { c.check_type_cycles(); }
-    if c.reported_cycles.is_empty() { c.check_safety(&arena); }
-    c.check_freestanding();
-    c.check_stack_limit(&arena);
 
     Checked {
         program: Program { arena, modules },
@@ -159,6 +159,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         err_aliases: fx_to_std(c.err_aliases), mod_names: fx_to_std(c.mod_names),
         mod_aliases: mod_maps_to_std(c.mod_aliases), expr_ty: ty_vec_to_std(c.expr_ty, ExprId),
         expr_err: fx_to_std(c.expr_err), expr_res: c.expr_res, call_arg_order: c.call_arg_order,
+        drops: c.drops,
         stmt_var_ty: c.stmt_var_ty, stmt_close: c.stmt_close, stmt_with_key: c.stmt_with_key, vtables: c.vtables,
         expr_iface_box: c.expr_iface_box, docs: c.docs,
     }
@@ -202,8 +203,9 @@ impl Checker<'_> {
     pub(super) fn record_caller(&mut self, ctx: &FnCtx, callee: FnId) {
         if !ctx.report && let Some(caller) = ctx.fn_id {
             let list = &mut self.callers[callee.0 as usize];
-            let cli = caller.0 as usize;
-            if list.last().copied() != Some(cli) && !list.contains(&cli) { list.push(cli); }
+            let id = caller.0;
+            if list.last().is_none_or(|&last| last < id) { list.push(id); }
+            else if list.last() != Some(&id) && let Err(i) = list.binary_search(&id) { list.insert(i, id); }
         }
     }
 
@@ -442,7 +444,8 @@ impl Checker<'_> {
                     }
                     Decl::Global { name, ty, value, doc, span } => {
                         let id = GlobalId(self.globals.len() as u32);
-                        let (gty, inf) = ty.as_ref().map_or((self.types.u64_, true), |t| (self.resolve_type_impl(mi, t, *span, None, true), false));
+                        let init_ty = if value.is_some() { self.types.void } else { self.types.u64_ };
+                        let (gty, inf) = ty.as_ref().map_or((init_ty, true), |t| (self.resolve_type_impl(mi, t, *span, None, true), false));
                         self.global_map[mi].insert(name.clone(), id);
                         self.globals.push(GlobalInfo {
                             id, module: mi, name: name.clone(), ty: gty, offset: 0, init: *value,

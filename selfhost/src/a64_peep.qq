@@ -11,7 +11,7 @@ try_emit_to(g *AGen, eid, pr, tt uint) bool uses alloc mem:
  if try_emit_simple(g, eid, pr): return true
  k = sm.ctx.exprs[eid].kind
  if k == EK_INDEX && !sm.ctx.exprs[eid].flag:
-  if a64_opt.try_idx_load(g, eid, pr): return true
+  if a64_opt.try_idx_load(g, eid, pr) || a64_chk.try_idx_load_chk(g, eid, pr): return true
   if tk != tys.K_BOOL { a64_expr.emit_addr(g, eid); ld_scalar(g, pr, 0, tt); return true }
   return false
  if tk != tys.K_BOOL && k == EK_FIELD && a64_opt4.try_load_field_to(g, eid, pr, tt): return true
@@ -184,14 +184,14 @@ _reg_clob(r, sl, nslots uint) bool: r > 9 + sl && r < 9 + nslots
 
 /// Shuffles `<= 6` scalar/sp_param incoming parameter slots via `X9..X14` instead of stack temp slots.
 try_shuffle_params_reg(g *AGen, f tys.FnInfo, has_sret, any_agg bool, nslots uint) bool uses alloc mem:
- if any_agg || nslots > 6: return false
+ if nslots > (if any_agg: 5 else: 6): return false
  sl = 0
  if has_sret { if _reg_clob(g.sret_reg, sl, nslots): return false; sl++ }
  if f.recv != NO { if _reg_clob(g.self_reg, sl, nslots): return false; sl++ }
  for i..f.par_n:
   if is_sp_param(g, i) { if _reg_clob(g.loc_reg[g.sp_ptr[i]], sl, nslots) || _reg_clob(g.loc_reg[g.sp_len[i]], sl, nslots): return false }
   elif is_ptr_param(g, i) { if _reg_clob(g.loc_reg[g.sp_ptr[i]], sl, nslots): return false }
-  elif _reg_clob(g.loc_reg[i], sl, nslots): return false
+  else { pt = g.sm.fparams[f.par_s + i].ty; if (!is_scalar(g.sm, pt) && ty_size_c(g, pt) > 128) || _reg_clob(g.loc_reg[i], sl, nslots): return false }
   sl++
  for k..nslots: g.a.mov_reg(9 + k, k)
  sl = 0
@@ -200,7 +200,7 @@ try_shuffle_params_reg(g *AGen, f tys.FnInfo, has_sret, any_agg bool, nslots uin
  for i..f.par_n:
   if is_sp_param(g, i): a64_opt3.load_sp_param(g, i, 9 + sl)
   elif is_ptr_param(g, i): st_ptr_param(g, i, 9 + sl)
-  else: st_param_loc(g, 9 + sl, i, g.sm.fparams[f.par_s + i].ty)
+  else { pt = g.sm.fparams[f.par_s + i].ty; if is_scalar(g.sm, pt): st_param_loc(g, 9 + sl, i, pt) else: a64_opt4.emit_copy_fp_dst(g, g.loc_off[i], 9 + sl, ty_size_c(g, pt)) }
   sl++
  true
 

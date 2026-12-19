@@ -396,11 +396,12 @@ impl Checker<'_> {
                 None => (self.types.enums[eid.0 as usize].module, self.types.enums[eid.0 as usize].name.clone(), Vec::new()),
             };
             let tmpl = self.generic_methods.get(&(tmod, tname.clone(), name.to_string()))?.clone();
-            let inferred = if tmpl.type_params.is_empty() { Vec::new() } else {
+            let inferred = if tmpl.type_params.is_empty() { Some(Vec::new()) } else {
                 let rps = if tmpl.recv_type_params.is_empty() && !rargs.is_empty() { self.generic_enums[tmod].get(&tname).map_or_else(Vec::new, |g| g.type_params.clone()) } else { tmpl.recv_type_params.clone() };
                 let mut preset = Self::make_subst(&rps, &rargs);
                 self.infer_call_targs(ctx, &tmpl.type_params, &tmpl.params, call, tmpl.ret.as_ref(), &mut preset)
             };
+            let Some(inferred) = inferred else { return Some(self.types.void); };
             match self.lookup_enum_method(eid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| { self.check_args_untyped(ctx, call); self.types.error }) }
         };
         let emod = self.types.enums[eid.0 as usize].module;
@@ -411,15 +412,6 @@ impl Checker<'_> {
             self.expr_res.insert(call.id, res);
         }
         Some(self.finish_fn_call(ctx, fid, call))
-    }
-
-    pub(super) fn lookup_close_fn(&mut self, ty: TyId, span: Span, report: bool) -> Option<FnId> {
-        let cf = match *self.types.get(ty) {
-            Ty::Struct(sid) => self.lookup_method(sid, "close", &[], span, report),
-            Ty::Enum(eid) => self.lookup_enum_method(eid, "close", &[], span, report),
-            _ => None,
-        }?;
-        self.fns[cf.0 as usize].params.is_empty().then_some(cf)
     }
 
     pub(super) fn check_drop_val(&mut self, ctx: &mut FnCtx, call: &super::call::CallSite<'_>) -> TyId {

@@ -1,4 +1,4 @@
-from . import Case
+from . import ALL_RT_INTERP_PROFILES, Case
 
 CASES = [
     Case(
@@ -254,4 +254,97 @@ f(e E<uint>, b Box<byte>): _=0
 const N=Packet.size+1
 """, must_contain=("did not converge",), selfhost_strict=True,
     ),
+    Case(
+        "inference_void_array", "cap", "check", "err:E116",
+        "empty(): _=0\nunused(): _=[empty()]\n", selfhost_strict=True,
+    ),
+    Case(
+        "inference_typed_init", "cap", "run", "pass",
+        """mut g uint=id(wrap(make().n))
+struct Item: n uint
+make(): Item{17}
+wrap<T>(x T): x
+id<T>(x T): x
+main() uses mem: assert(g==17)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "inference_global_forward_read", "cap", "run", "pass",
+        """mut value uint=trust { get(item) }
+mut item=make()
+struct Item: n uint
+make(): Item{17}
+get<T>(x T): x.n
+main() uses mem { assert(value==0); assert(item.n==17) }
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "inference_global_init", "cap", "run", "pass",
+        """mut g=make()
+struct Item: n uint
+get<T>(x T): x.n
+make(): Item{17}
+main() uses mem: assert(get(g)==17)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "inference_init_effect", "cap", "check", "err:E105",
+        """mut g uint=_id(make())
+make(): 17
+_id<T>(v T) uint: _io(v)
+_io(x uint) uint { puts("io"); x }
+""", selfhost_strict=True,
+    ),
+    Case(
+        "inference_extern_req", "cap", "check", "pass",
+        """extern c() req ok(id(make()))
+make(): 17
+id<T>(x T): x
+ok<T>(x T): x==17
+""", selfhost_strict=True,
+    ),
+    Case(
+        "inference_extern_body", "cap", "check", "err:E109",
+        """extern c() req ok(make())
+make(): 17
+ok<T>(x T) bool: x.missing
+""", selfhost_strict=True,
+    ),
+    Case(
+        "inference_projection", "cap", "run", "pass",
+        """struct Item: n uint
+get<T>(x T): x.n
+first<T>(x []T): x[0].n
+field<T>(x T): x.0.n
+main():
+ assert(get(arr()[0])==7)
+ assert(first(arr()[..])==7)
+ assert(field((make(),1))==7)
+ assert(nested()[0][0].n==7)
+arr(): [make()]
+nested(): [[make()]]
+make(): Item{7}
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "inference_error_chain", "cap", "check", "err:E104",
+        "bad() !other: e0()?\n" + "".join(f"!e{i}(): e{i+1}()?\n" for i in range(32)) + "!e32(): fail late\n",
+        must_contain=("late",), selfhost_strict=True,
+    ),
+    *[
+        Case(
+            "inference_void_" + suffix, "cap", "check", "err:E116",
+            f"empty(): _=0\nid<T>(x T) T: x\nunused(): _=id{args}(empty())\nmain(): _=0\n",
+            selfhost_strict=True,
+        )
+        for suffix, args in [("inferred", ""), ("explicit", "<void>"), ("typed", "<uint>")]
+    ],
+    *[
+        Case("inference_cycle_" + name, "cap", "check", "err:E116", code, selfhost_strict=True)
+        for name, code in [
+            ("self", "f(): [f()]\n"),
+            ("pair", "f(): (1,g())\ng(): f()\n"),
+            ("global", "mut g=f()\nf() uses mem: [g]\n"),
+        ]
+    ],
 ]

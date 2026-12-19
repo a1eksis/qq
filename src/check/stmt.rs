@@ -12,36 +12,6 @@ pub(super) struct IfParts<'b> {
 }
 
 impl Checker<'_> {
-    pub(super) fn check_bodies_pass(&mut self, arena: &mut Arena, ctx: &mut FnCtx, check_all: bool) -> bool {
-        let mut glob_changed = false;
-        for gi in 0..self.globals.len() {
-            if check_all || self.global_inferred[gi] {
-                glob_changed |= self.check_global_init(arena, ctx, gi, false);
-                self.flush_pending_mono(arena);
-            }
-        }
-        if glob_changed { self.dirty.fill(true); }
-        if check_all { self.check_extern_contracts(arena, ctx, false); }
-        let mut any = glob_changed;
-        let mut i = 0;
-        while i < self.fn_bodies.len() {
-            if check_all || self.dirty[i] {
-                self.dirty[i] = false;
-                let changed = self.check_fn(arena, ctx, i, false);
-                self.flush_pending_mono(arena);
-                if changed {
-                    any = true;
-                    for ci in 0..self.callers[i].len() {
-                        let caller = self.callers[i][ci];
-                        self.dirty[caller] = true;
-                    }
-                }
-            }
-            i += 1;
-        }
-        any
-    }
-
     pub(super) fn check_bodies_report(&mut self, arena: &mut Arena, ctx: &mut FnCtx) {
         for gi in 0..self.globals.len() {
             self.check_global_init(arena, ctx, gi, true);
@@ -56,8 +26,10 @@ impl Checker<'_> {
         }
     }
 
-    fn check_fn(&mut self, arena: &Arena, ctx: &mut FnCtx, bi: usize, report: bool) -> bool {
+    pub(super) fn check_fn(&mut self, arena: &Arena, ctx: &mut FnCtx, bi: usize, report: bool) -> bool {
         let (fid, mi) = (self.fn_bodies[bi].0, self.fn_bodies[bi].1);
+        // Structural cleanup has resolved edges but no source body to re-check.
+        if self.drops.helpers.contains_key(&fid) { return false; }
         let reqs = std::mem::take(&mut self.fn_bodies[bi].2);
         let ens = std::mem::take(&mut self.fn_bodies[bi].3);
         let body = std::mem::take(&mut self.fn_bodies[bi].4);
@@ -150,7 +122,8 @@ impl Checker<'_> {
             let missing = Effects(ctx.used_effects.diff(decl_eff).0 & Effects::ENFORCED.0);
             if !missing.is_empty() {
                 let effects = missing.format();
-                let msg = format!("function '{}' performs undeclared effect(s): {effects}", self.fns[fi].display_name(&self.types));
+                let hint = if missing.0 & Effects::MEM.0 != 0 && self.stmts_mutate_vec_buf_len(arena, mi, &self.fn_bodies[bi].4) { " (use .truncate() or .clear())" } else { "" };
+                let msg = format!("function '{}' performs undeclared effect(s): {effects}{hint}", self.fns[fi].display_name(&self.types));
                 let (start, at) = self.header_ends.get(fi).copied().unwrap_or_default();
                 let prefix = if start == at { " uses " } else { " " };
                 emit_fn_fix(self.sm, self.diags, "E105", sig_span, msg, at, &format!("{prefix}{effects}"));
@@ -484,7 +457,10 @@ impl Checker<'_> {
         ctx.reset(None, mi, None, report);
         let vt = self.check_expr(arena, ctx, init, (!inferred).then_some(gty));
         if inferred {
-            if vt != self.types.error && vt != self.types.void && vt != gty { self.globals[gi].ty = vt; return true; }
+            // Preserve pending forward results instead of exposing the initial
+            // uint placeholder as a concrete generic argument.
+            if !report && vt != gty { self.globals[gi].ty = vt; return true; }
+            if report && self.contains_void(vt) { self.value_error(ctx, sp); }
         } else { self.check_compat_expr(ctx, init, vt, gty, sp); }
         if report {
             let bad = Effects(ctx.used_effects.0 & Effects::ENFORCED.0);
@@ -494,5 +470,28 @@ impl Checker<'_> {
             }
         }
         false
+    }
+
+    pub(super) fn target_vb_len(&self, arena: &Arena, m: usize, t: ExprId) -> bool {
+        match arena.get_expr(t).0 {
+            Expr::Field { base, name } if name == "len" => { let bt = self.expr_ty[base.0 as usize]; bt != NO_TY && self.types.struct_id_of(bt).is_some_and(|(s, _)| self.is_foreign_vec_buf(m, s)) }
+            Expr::Ident(n) if n == "len" => matches!(self.expr_res.get(&t), Some(ExprRes::WithField(_, s, _)) if self.is_foreign_vec_buf(m, *s)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn stmts_mutate_vec_buf_len(&self, arena: &Arena, m: usize, stmts: &[StmtId]) -> bool {
+        stmts.iter().any(|&sid| match arena.get_stmt(sid).0 {
+            Stmt::Assign { target, value, .. } => self.target_vb_len(arena, m, *target) || self.expr_mut_vb_len(arena, m, *target) || self.expr_mut_vb_len(arena, m, *value),
+            Stmt::IncDec { target, .. } => self.target_vb_len(arena, m, *target) || self.expr_mut_vb_len(arena, m, *target),
+            Stmt::If { cond, then_body, elifs, else_body, .. } => self.expr_mut_vb_len(arena, m, *cond) || self.stmts_mutate_vec_buf_len(arena, m, then_body) || elifs.iter().any(|(_, c, b)| self.expr_mut_vb_len(arena, m, *c) || self.stmts_mutate_vec_buf_len(arena, m, b)) || self.stmts_mutate_vec_buf_len(arena, m, else_body),
+            Stmt::Match { scrut, arms } => self.expr_mut_vb_len(arena, m, *scrut) || arms.iter().any(|a| self.stmts_mutate_vec_buf_len(arena, m, &a.body)),
+            Stmt::While { cond, body, .. } | Stmt::ForIter { iter: cond, body, .. } => self.expr_mut_vb_len(arena, m, *cond) || self.stmts_mutate_vec_buf_len(arena, m, body),
+            Stmt::ForRange { start, end, body, .. } => self.expr_mut_vb_len(arena, m, *start) || self.expr_mut_vb_len(arena, m, *end) || self.stmts_mutate_vec_buf_len(arena, m, body),
+            Stmt::Defer(b) => self.stmts_mutate_vec_buf_len(arena, m, b),
+            Stmt::Expr(e) | Stmt::With(e) | Stmt::UseBind { value: e, .. } | Stmt::Unpack { value: e, .. } | Stmt::DeclVar { value: Some(e), .. } | Stmt::Return(Some(e)) => self.expr_mut_vb_len(arena, m, *e),
+            Stmt::Guard { cond, action } => self.expr_mut_vb_len(arena, m, *cond) || matches!(action, GuardAction::Return(Some(e)) if self.expr_mut_vb_len(arena, m, *e)),
+            _ => false,
+        })
     }
 }

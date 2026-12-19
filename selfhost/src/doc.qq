@@ -54,11 +54,11 @@ fmt_fn_decl(sm *tys.Sema,mi uint,dl Decl,sb *Buf,only_pub bool=true) bool uses a
  true
 
 format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str uses alloc mem:
- roots = map.str_new(); dsp = pool.pool_new()
+ use roots = map.str_new(); use dsp = pool.pool_new()
  if no_deps:
   for i..root_files.len: roots.set(norm_path(&dsp, root_files[i]), 1)
  est = sm.fns.len * 80 + sm.structs.len * 96 + 256
- sb = str.buf_with_cap(est); tmp = str.buf_with_cap(128); need_gap = false
+ sb = str.buf_with_cap(est); use tmp = str.buf_with_cap(128); need_gap = false
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
   if no_std && is_std_mod(sm.ctx, m): continue
@@ -67,7 +67,7 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str us
   sb.push("# "); sb.push(m.name); sb.push_byte('\n')
   has_src = m.file < sm.ctx.files.len
   src = if has_src: sm.ctx.files[m.file].src else: ""
-  li = build_lines(src)
+  use li = build_lines(src)
   first_ln = if m.decl_n > 0: sm.ctx.decls[m.decl_s].line else: 0
   if has_src && _emit_mod_doc(src, &li, first_ln, &sb): need_gap = true
   for di..m.decl_n:
@@ -80,8 +80,6 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str us
    if need_gap { sb.push_byte('\n'); need_gap = false }
    sb.push("### `"); sb.push(tmp.as_str()); sb.push("`\n")
    if has_src && _emit_doc_above(src, &li, dl.line, &sb): need_gap = true
-  li.offs.close()
- tmp.close(); roots.close(); dsp.close()
  sm.ctx.sp.take(&sb)
 
 // --- Fast AST-only trust scan, expr formatting, and `sigs --no-deps` ---
@@ -128,7 +126,7 @@ _t_ss(ctx *Ctx, s, n, d uint, m *uint):
   elif k == SK_ASSIGN { _t_e(ctx, st.a, d + 1, m); _t_e(ctx, st.c, d + 1, m) }
   elif k == SK_DECL: _t_e(ctx, st.b, d + 1, m)
   elif k == SK_GUARD { _t_e(ctx, st.a, d + 1, m); if st.b == GK_RETURN: _t_e(ctx, st.c, d + 1, m) }
-  elif k == SK_EXPR || k == SK_INCDEC || k == SK_WITH || k == SK_USE || k == SK_RETURN: _t_e(ctx, st.a, d + 1, m)
+  elif k in SK_EXPR, SK_INCDEC, SK_WITH, SK_USE, SK_RETURN: _t_e(ctx, st.a, d + 1, m)
   elif k == SK_UNPACK: _t_e(ctx, st.c, d + 1, m)
 
 _t_e(ctx *Ctx, id, d uint, m *uint):
@@ -138,7 +136,7 @@ _t_e(ctx *Ctx, id, d uint, m *uint):
  elif k == EK_UNARY || k == EK_CAST: _t_e(ctx, ex.b, d + 1, m)
  elif k == EK_BINARY { _t_e(ctx, ex.b, d + 1, m); _t_e(ctx, ex.c, d + 1, m) }
  elif k == EK_INDEX || k == EK_COALESCE { _t_e(ctx, ex.a, d + 1, m); _t_e(ctx, ex.b, d + 1, m) }
- elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY || k == EK_FIELD: _t_e(ctx, ex.a, d + 1, m)
+ elif k in EK_ADDROF, EK_DEREF, EK_TRY, EK_FIELD, EK_GENERIC_REF: _t_e(ctx, ex.a, d + 1, m)
  elif k == EK_SLICE { _t_e(ctx, ex.a, d + 1, m); _t_e(ctx, ex.b, d + 1, m); _t_e(ctx, ex.c, d + 1, m) }
  elif k == EK_CALL { _t_e(ctx, ex.a, d + 1, m); for i..ex.ival { _t_e(ctx, ctx.cargs[ex.d + i].val, d + 1, m) } }
  elif k == EK_FSTR { for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _t_e(ctx, pe, d + 1, m) } }
@@ -148,7 +146,6 @@ _t_e(ctx *Ctx, id, d uint, m *uint):
  elif k == EK_IF: _t_if(ctx, ex.a, d + 1, m)
  elif k == EK_MATCH { _t_e(ctx, ex.a, d + 1, m); for j..ex.c { _t_ss(ctx, ctx.arms[ex.b + j].b_s, ctx.arms[ex.b + j].b_n, d + 1, m) } }
  elif k == EK_CATCH { _t_e(ctx, ex.a, d + 1, m); for j..ex.c { _t_ss(ctx, ctx.carms[ex.b + j].b_s, ctx.carms[ex.b + j].b_n, d + 1, m) } }
- elif k == EK_GENERIC_REF: _t_e(ctx, ex.a, d + 1, m)
  elif k == EK_LAMBDA: _t_ss(ctx, ex.c, ex.d, d + 1, m)
 
 scan_trust(ctx *Ctx, s, n uint) uint:
@@ -161,7 +158,7 @@ _literal_byte(sb *Buf,b,q byte):
  elif 32<=b<127: sb.push_byte(b)
  else { sb.push("\\x"); if b<16: sb.push_byte('0'); sb.push_hex(b as uint) }
 
-fmt_expr_to(ctx *Ctx, id, d uint, sb *Buf) uses alloc mem:
+fmt_expr_to(ctx *Ctx, id, d uint, sb *Buf) uses alloc:
  if id == NO || id >= ctx.exprs.len || d > 16 { sb.push("..."); return }
  ex = ctx.exprs[id]; k = ex.kind
  if k == EK_INT: sb.push_u64(ex.ival)
@@ -196,7 +193,7 @@ _push_contracts(ctx *Ctx, rs, rn, es, en uint, sb *Buf):
  for i..rn { sb.push(" req "); fmt_expr_to(ctx, ctx.ids[rs + i], 0, sb) }
  for i..en { sb.push(" ens "); fmt_expr_to(ctx, ctx.ids[es + i], 0, sb) }
 
-fmt_ast_fn_to(ctx *Ctx, fd FnDecl, sb *Buf, keep_uint bool=false) uses alloc mem:
+fmt_ast_fn_to(ctx *Ctx, fd FnDecl, sb *Buf, keep_uint bool=false) uses alloc:
  if fd.recv.len > 0 { sb.push(fd.recv); push_targs(ctx, fd.rtp_s, fd.rtp_n, sb); sb.push_byte('.') }
  sb.push(fd.name); push_targs(ctx, fd.tp_s, fd.tp_n, sb)
  fmt_ast_params(ctx, fd.par_s, fd.par_n, keep_uint, sb)
@@ -209,10 +206,9 @@ fmt_ast_fn_to(ctx *Ctx, fd FnDecl, sb *Buf, keep_uint bool=false) uses alloc mem
 
 _is_simple_val(ctx *Ctx, id uint) bool:
  if id == NO || id >= ctx.exprs.len: return false
- k = ctx.exprs[id].kind
- k == EK_INT || k == EK_FLOAT || k == EK_BOOL || k == EK_CHAR || k == EK_STR || k == EK_UNARY || k == EK_IDENT || k == EK_BINARY || k == EK_CAST
+ ctx.exprs[id].kind in EK_INT, EK_FLOAT, EK_BOOL, EK_CHAR, EK_STR, EK_UNARY, EK_IDENT, EK_BINARY, EK_CAST
 
-fmt_ast_decl_to(ctx *Ctx, dl Decl, only_pub bool, sb *Buf) bool uses alloc mem:
+fmt_ast_decl_to(ctx *Ctx, dl Decl, only_pub bool, sb *Buf) bool uses alloc:
  k = dl.kind
  if k == DK_CONST:
   sb.push("const "); sb.push(dl.name)
@@ -267,9 +263,9 @@ _j_te(ctx *Ctx, tid uint, sb *Buf):
 _j_expr_arr(ctx *Ctx, key str, s, n uint, sb *Buf):
  if n == 0: return
  sb.push(",\""); sb.push(key); sb.push("\":[")
- eb = str.buf_with_cap(32)
+ use eb = str.buf_with_cap(32)
  for i..n { if i > 0: sb.push_byte(','); eb.clear(); fmt_expr_to(ctx, ctx.ids[s + i], 0, &eb); push_jstr(sb, eb.as_str()) }
- eb.close(); sb.push_byte(']')
+ sb.push_byte(']')
 
 _j_params(ctx *Ctx,sb *Buf,ts,tn uint,us uint=0,un uint=0):
  if tn+un==0: return
@@ -279,13 +275,13 @@ _j_params(ctx *Ctx,sb *Buf,ts,tn uint,us uint=0,un uint=0):
   push_jstr(sb,ctx.strs[if i<tn: ts+i else: us+i-tn])
  sb.push_byte(']')
 
-j_enum(ctx *Ctx,dl Decl,opts SigsOpts,sb *Buf) uses alloc mem:
+j_enum(ctx *Ctx,dl Decl,opts SigsOpts,sb *Buf) uses alloc:
  sb.push("{\"name\":"); push_jstr(sb, dl.name)
  _j_params(ctx,sb,dl.a,dl.b)
  if dl.d > 0 { sb.push(",\"variants\":["); for i..dl.d { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.variants[dl.c + i].name) }; sb.push_byte(']') }
  jline(sb, dl.line, opts.lines); sb.push_byte('}')
 
-j_struct(ctx *Ctx,dl Decl,opts SigsOpts,sb *Buf) uses alloc mem:
+j_struct(ctx *Ctx,dl Decl,opts SigsOpts,sb *Buf) uses alloc:
  sb.push("{\"name\":"); push_jstr(sb, dl.name)
  _j_params(ctx,sb,dl.a,dl.b)
  if dl.flag: sb.push(",\"packed\":true")
@@ -297,7 +293,7 @@ j_struct(ctx *Ctx,dl Decl,opts SigsOpts,sb *Buf) uses alloc mem:
  if ff: sb.push_byte(']')
  jline(sb, dl.line, opts.lines); sb.push_byte('}')
 
-j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb *Buf) uses alloc mem:
+j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb *Buf) uses alloc:
  sb.push("{\"name\":\"")
  if fd.recv.len > 0 { push_json_esc(sb, fd.recv); sb.push_byte('.') }
  push_json_esc(sb, fd.name); sb.push_byte('"')
@@ -324,13 +320,13 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
   fm = false; m = ctx.mods[mi]; sb.push("{\"name\":"); push_jstr(sb, m.name)
   if opts.lines && m.file < ctx.files.len { sb.push(",\"file\":"); push_jstr(sb, ctx.files[m.file].path) }
   sc = false; sg = false; se = false; ss = false; sf = false
-  templates=map.str_new()
+  use templates = map.str_new()
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_CONST || (opts.only_pub && is_priv(dl.name)): continue
    j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
    if dl.ty != NO { sb.push(",\"ty\":"); _j_te(ctx, dl.ty, sb) }
-   if _is_simple_val(ctx, dl.val) { vb = str.buf_with_cap(16); fmt_expr_to(ctx, dl.val, 0, &vb); sb.push(",\"val\":"); push_jstr(sb, vb.as_str()); vb.close() }
+   if _is_simple_val(ctx, dl.val) { use vb = str.buf_with_cap(16); fmt_expr_to(ctx, dl.val, 0, &vb); sb.push(",\"val\":"); push_jstr(sb, vb.as_str()) }
    jline(sb, dl.line, opts.lines); sb.push_byte('}')
   if sc: sb.push_byte(']')
   for di..m.decl_n:
@@ -360,7 +356,6 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    if fd.recv.len>0&&fd.rtp_n==0:
     if idx=templates.get(fd.recv) { rec=ctx.decls[idx]; fd.rtp_s=rec.a; fd.rtp_n=rec.b }
    j_open(sb,&sf,"fns"); j_fn(ctx,fd,opts,sb)
-  templates.close()
   if sf: sb.push_byte(']')
   sb.push_byte('}')
  sb.push("]}\n")
@@ -393,6 +388,6 @@ count_pub_ast(ctx *Ctx, mid uint, ntypes, nfns *uint):
  m = ctx.mods[mid]; nt = 0; nf = 0
  for di..m.decl_n:
   dc = ctx.decls[m.decl_s + di]
-  if (dc.kind == DK_STRUCT || dc.kind == DK_ENUM || dc.kind == DK_IFACE || dc.kind == DK_ERRALIAS) && !is_priv(dc.name): nt++
+  if (dc.kind in DK_STRUCT, DK_ENUM, DK_IFACE, DK_ERRALIAS) && !is_priv(dc.name): nt++
   elif dc.kind == DK_FN { fd = ctx.fndecls[dc.a]; if !is_priv(fd.name) && !(fd.recv.len > 0 && is_priv(fd.recv)): nf++ }
  *ntypes = nt; *nfns = nf

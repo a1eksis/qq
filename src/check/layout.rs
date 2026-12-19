@@ -5,13 +5,14 @@ use super::fx::*;
 use super::*;
 
 /// Struct and enum indices share one by-value graph. Optional and fixed
-/// array elements embed the inner type. A pointer or slice ends the path.
-pub(super) fn value_node(types: &TypeArena, mut ty: TyId) -> Option<usize> {
+/// array elements embed the inner type. Layout cycle checks include empty arrays.
+pub(super) fn value_node(types: &TypeArena, mut ty: TyId, include_empty: bool) -> Option<usize> {
     if ty == NO_TY { return None; }
     loop {
         match *types.get(ty) {
             Ty::Struct(s) => return Some(s.0 as usize),
             Ty::Enum(e) => return Some(types.structs.len() + e.0 as usize),
+            Ty::Array { len: 0, .. } if !include_empty => return None,
             Ty::Array { inner, .. } | Ty::Opt(inner) => ty = inner,
             _ => return None,
         }
@@ -53,12 +54,12 @@ impl Checker<'_> {
     }
 
     // Layouts visit dependencies. Ownership facts flow to users.
-    pub(super) fn value_edges(&self, reverse: bool) -> Vec<Vec<usize>> {
+    pub(super) fn value_edges(&self, for_owners: bool) -> Vec<Vec<usize>> {
         let ns = self.types.structs.len();
         let mut edges = vec![Vec::new(); ns + self.types.enums.len()];
         let mut add = |parent: usize, ty| {
-            if let Some(child) = value_node(&self.types, ty) {
-                if reverse { edges[child].push(parent); } else { edges[parent].push(child); }
+            if let Some(child) = value_node(&self.types, ty, !for_owners) {
+                if for_owners { edges[child].push(parent); } else { edges[parent].push(child); }
             }
         };
         for (i, s) in self.types.structs.iter().enumerate() {

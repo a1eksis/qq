@@ -72,7 +72,7 @@ impl Checker<'_> {
         }
         let mut out = Vec::new();
         match arena.get_expr(target).0 {
-            Expr::AddrOf(i) | Expr::Cast { inner: i, .. } => return self.snapshot_raii_targets(arena, *i, sum, sc, st),
+            Expr::AddrOf(i) | Expr::Try(i) | Expr::Cast { inner: i, .. } => return self.snapshot_raii_targets(arena, *i, sum, sc, st),
             Expr::StructLit { fields, .. } => for f in fields {
                 let ft = self.expr_ty[f.value.0 as usize];
                 if ft != NO_TY && contains_mut_ptr(&self.types, ft, &mut Vec::new()) {
@@ -132,8 +132,9 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_cleanup_borrow(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, vid: VarId, ty: TyId, id: ExprId, span: Span, sum: &SafetySummaries) {
+    fn check_cleanup_borrow(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, vid: VarId, ty: TyId, id: ExprId, span: Span, sum: &SafetySummaries, whole: bool) {
         if let Some(&owner) = st.invalidated.get(&vid) {
+            if whole && self.drops_no_views(ty) { return; }
             if super::safety_util::is_send_ty(&self.types, self.mod_meta(), ty, &mut Vec::new()) { return; }
             // Freeing a Vec of views does not dereference the views.
             if let Some((_, false, et)) = self.vec_buf_elem(ty) && !sum.is_owning_ty(&self.types, et) { return; }
@@ -157,7 +158,11 @@ impl Checker<'_> {
         match item {
             Cleanup::Raii { cid, bind_vid, ty, targets, span } => {
                 st.raii.remove(bind_vid);
-                self.check_cleanup_borrow(arena, sc, st, *bind_vid, *ty, *cid, *span, sum);
+                let inner = match *self.types.get(*ty) { Ty::Ptr { inner, .. } => inner, _ => *ty };
+                if self.partial_drop(st, *bind_vid, "", inner) {
+                    self.emit_e123(sc, *cid, *span, format!("double-close of a field during cleanup of '{}'", sc.name_of(*bind_vid)));
+                }
+                self.check_cleanup_borrow(arena, sc, st, *bind_vid, *ty, *cid, *span, sum, true);
                 if targets.is_empty() {
                     // A local's own scope ends after its loops. Still invalidate any returned views.
                     let active = std::mem::take(&mut sc.iter_owners);
@@ -294,6 +299,9 @@ impl Checker<'_> {
                 if st.raii.contains(&v) || st.deferred.contains(&v) {
                     self.emit_e123(sc, id, sp, format!("cannot move '{n}' while managed by 'use'/'defer'"));
                 }
+                if self.partial_drop(st, v, "", self.expr_ty[id.0 as usize]) {
+                    self.emit_e123(sc, id, sp, format!("cannot move '{n}' with a closed field"));
+                }
                 st.moved.insert(v);
                 self.invalidate_owner(sc, st, v, None, id.0 | (1 << 30), sp);
                 self.invalidate_arena_owner(st, v, None);
@@ -388,14 +396,15 @@ impl Checker<'_> {
                 self.emit_e130(sc, call_id.0, span, msg);
                 return;
             }
-            self.check_cleanup_borrow(arena, sc, st, vid, tt, call_id, span, sum);
+            self.check_cleanup_borrow(arena, sc, st, vid, tt, call_id, span, sum, whole);
             let is_ptr = path.is_empty() && tt != NO_TY && !sum.is_owning_ty(&self.types, tt) && (matches!(self.types.get(tt), Ty::Ptr { .. }) || super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), tt, &mut Vec::new()));
             if is_ptr {
                 if st.moved.contains(&vid) { self.emit_e123(sc, call_id, span, format!("use of moved owning value '{nm}'")); }
                 else if st.closed.contains(&vid) { self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed variable '{nm}'")); }
                 if let Some(bs) = st.borrows.get(&vid).cloned() && !bs.is_empty() {
                     for o in bs {
-                        for p in self.close_paths(st, vid, o) { self.close_vid(call_id, o, &p, span, sc, st, kind, key, None); }
+                        for p in self.close_paths(st, vid, o) { self.close_vid(call_id, o, &p, span, sc, st, kind, key, Some(vid)); }
+                        if o != vid { st.invalidated.insert(vid, o); }
                     }
                     return;
                 }
@@ -409,7 +418,7 @@ impl Checker<'_> {
             self.close_vid(call_id, vid, &path, span, sc, st, kind, key, None);
         } else {
             match arena.get_expr(target).0 {
-                Expr::AddrOf(inner) | Expr::Deref(inner) | Expr::Cast { inner, .. } => self.close_target(arena, call_id, *inner, span, sum, sc, st, kind),
+                Expr::AddrOf(inner) | Expr::Deref(inner) | Expr::Try(inner) | Expr::Cast { inner, .. } => self.close_target(arena, call_id, *inner, span, sum, sc, st, kind),
                 Expr::Field { .. } => self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind))),
                 Expr::StructLit { fields, .. } => for f in fields {
                     if self.expr_ty[f.value.0 as usize] != NO_TY && contains_mut_ptr(&self.types, self.expr_ty[f.value.0 as usize], &mut Vec::new()) {
@@ -439,7 +448,9 @@ impl Checker<'_> {
         if st.moved.contains(&vid) { self.emit_e123(sc, call_id, span, format!("use of moved owning value '{nm}'")); }
         else if path.is_empty() && st.raii.contains(&vid) { self.emit_e123(sc, call_id, span, format!("cannot manually {kind} 'use' variable '{nm}' (closed automatically at scope exit)")); }
         else if st.is_path_deferred(vid, path) { self.emit_e123(sc, call_id, span, format!("cannot manually {kind} '{nm}{path}' (already scheduled in 'defer')")); }
-        else if if kind == "free" && path.is_empty() { st.closed.contains(&vid) } else { st.is_path_closed(vid, path) } { self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed '{nm}{path}'")); }
+        else if self.already_closed(call_id, vid, path, st, kind) {
+            self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed '{nm}{path}'"));
+        }
         st.mark_path_closed(vid, path);
         if path.is_empty() && matches!(kind, "free" | "realloc") { st.freed.insert(vid); }
         self.invalidate_owner(sc, st, vid, skip, key, span);

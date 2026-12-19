@@ -12,8 +12,8 @@
 //! - `spilled_params` = aligned sum of non-void params that are non-scalar (`!is_scalar`), have slot
 //!   index `>= 8` (after implicit `self` at slot `0`), or have their address taken (`&p`/`&p.f`/`&p[i]`).
 //!
-//! Also scans `reqs`, `ens`, loop `invs`, `UseBind` `close()` (incl. `*S`), and global initializers
-//! (`__qq_init`). Builtins and `extern` calls contribute `0` bytes; cycles and indirect calls emit `E136`.
+//! Includes contracts, `use`, `drop_val`, their cleanup callees, and global initializers
+//! (`__qq_init`). Other builtins and `extern` calls contribute zero. Cycles and indirect calls emit `E136`.
 
 use super::collect::Checker;
 use super::fx::*;
@@ -66,6 +66,9 @@ impl Checker<'_> {
             for &r in &reqs { self.scan_expr_stack(arena, r, &mut fi_info); }
             self.scan_stmts_stack(arena, &body, &mut fi_info);
             for &e in &ens { self.scan_expr_stack(arena, e, &mut fi_info); }
+            if self.drops.helpers.contains_key(&self.fns[fi].id) {
+                fi_info.callees.extend(self.eff_callees[fi].iter().map(|&(id, _, _)| FnId(id as u32)));
+            }
             info[fi] = fi_info;
             (self.fn_bodies[bi].2, self.fn_bodies[bi].3, self.fn_bodies[bi].4) = (reqs, ens, body);
         }
@@ -357,6 +360,7 @@ impl Checker<'_> {
             Expr::Call { callee, args, .. } => {
                 let res = self.expr_res.get(&id);
                 match res {
+                    Some(ExprRes::Builtin(Builtin::DropVal(Some(f)))) if out.seen_c.insert(*f) => out.callees.push(*f),
                     Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => {
                         if out.seen_c.insert(*f) { out.callees.push(*f); }
                         self.scan_default_args_stack(arena, id, *f, args, out);

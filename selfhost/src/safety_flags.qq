@@ -23,6 +23,7 @@ init(sm *Sema) bool uses alloc:
 
 struct Edge: parent, next uint, mask byte
 struct Uses: head Vec<uint>, edges Vec<Edge>
+Uses.close() uses alloc { head.close(); edges.close() }
 
 Uses.add(child, parent uint, mask byte) uses alloc:
  if child <= T_F64 || child >= head.len: return
@@ -31,9 +32,9 @@ Uses.add(child, parent uint, mask byte) uses alloc:
 
 propagate(sm *Sema, owning, has_ar *Vec<byte>) uses alloc:
  n = sm.ty_flags.len
- graph = Uses{head=vec.with_cap<uint>(n) edges=vec.with_cap<Edge>(n)}
+ use graph = Uses{head=vec.with_cap<uint>(n) edges=vec.with_cap<Edge>(n)}
  for _i..n: graph.head.push(NO)
- queue = vec.with_cap<uint>(n)
+ use queue = vec.with_cap<uint>(n)
  for i..n:
   t = sm.tys[i]; k = t.kind
   if k == K_STRUCT:
@@ -43,11 +44,12 @@ propagate(sm *Sema, owning, has_ar *Vec<byte>) uses alloc:
    mask = if sm.vec_buf_elem(i) == NO: ALL else: NO_DEFAULT
    for j..s.f_n: graph.add(sm.sfields[s.f_s + j].ty, i, mask)
   elif k == K_ENUM:
+   if sm.structs.len + t.a < owning.len && owning[sm.structs.len + t.a] != 0: sm.ty_flags[i] |= OWN
    e = sm.enums[t.a]
    for j..e.v_n:
     v = sm.evars[e.v_s + j]
     for k0..v.f_n: graph.add(sm.vfields[v.f_s + k0].ty, i, if j == 0: ALL else: NO_DEFAULT)
-  elif k == K_ARRAY: graph.add(t.a, i, if t.b > 0: ALL else: NO_DEFAULT)
+  elif k == K_ARRAY: graph.add(t.a, i, if t.b > 0: ALL else: NO_DEFAULT & (~(OWN | ARENA)))
   elif k == K_OPT: graph.add(t.a, i, NO_DEFAULT)
   elif k == K_SLICE: graph.add(t.a, i, MUT | SEND)
   elif k == K_PTR: graph.add(t.a, i, SEND)
@@ -63,7 +65,6 @@ propagate(sm *Sema, owning, has_ar *Vec<byte>) uses alloc:
    e = graph.edges[edge]; edge = e.next
    before = sm.ty_flags[e.parent]; after = before | (b & e.mask)
    if before != after { sm.ty_flags[e.parent] = after; queue.push(e.parent) }
- graph.head.close(); graph.edges.close(); queue.close()
  // Include records used only as receivers, even without an interned type.
  for i..sm.structs.len:
   s = sm.structs[i]

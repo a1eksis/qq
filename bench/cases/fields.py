@@ -4,6 +4,36 @@ deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
 deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
     Case(
+        "param_field_buffer", "temporal", "run", "pass",
+        """import std/str
+import std/vec
+struct Scan: source str.Buf, errors vec.Vec<uint>
+inspect(s *Scan) uses alloc:
+ v=s.source.as_str()
+ s.errors.push(1)
+ s.errors.push(2)
+ assert(v=="abc")
+main() uses alloc:
+ use s=Scan{str.repeat("abc",1) vec.new<uint>()}
+ inspect(&s)
+ assert(s.errors.len==2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[
+        Case(
+            "param_field_" + name, "temporal", "check", "err:E130",
+            """import std/str
+struct S: a,b str.Buf
+inspect(s *S, flag bool) uses alloc:
+ """ + body + "\n _=v.len\n", selfhost_strict=True,
+        )
+        for name, body in [
+            ("same", 'v=s.a.as_str(); s.a.push("more")'),
+            ("branch", 'v=s.a.as_str(); if flag: v=s.b.as_str()\n s.b.push("more")'),
+            ("rebind", 'v=s.a.as_str(); q=s; if flag: q=s\n q.a.push("more")'),
+        ]
+    ],
+    Case(
         "w92_borrow_sibling_after_join", "temporal", "run", "pass",
         """import std/str
 struct S: a,b str.Buf
@@ -281,6 +311,43 @@ main() uses alloc:
  b=str.repeat("b",1)
  t=Borrow.V(&b,42)
  assert(take(&t)==42)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[
+        Case("owner_sibling_" + name, "temporal", "check", expected,
+             """import std/str
+import std/vec
+struct Item: bytes str.Buf, ids vec.Vec<uint>
+struct Pack: l,r Item
+Item.close() uses alloc { bytes.close(); ids.close() }
+mutate(i *Item) uses alloc: i.ids.push(3)
+act(top *Pack, b bool) uses alloc panic:
+ x=&top.l; y=&top.r; """ + body + "\n", selfhost_strict=True)
+        for name, expected, body in (
+            ("close", "pass", "x.close(); y.close()"),
+            ("grow", "pass", "x.ids.push(2); _=y.ids.len"),
+            ("helper", "pass", "mutate(x); _=y.bytes.len"),
+            ("alternate", "pass", 'x.bytes.push("z"); y.ids.push(2); _=x.bytes.len'),
+            ("alternate_push", "pass", "x.ids.push(2); y.ids.push(3); x.ids.push(4)"),
+            ("partial", "pass", "x.bytes.close(); y.bytes.close()"),
+            ("same", "err:E130", "y=&top.l; x.bytes.close(); _=y.bytes.len"),
+            ("reuse", "err:E130", "x.close(); _=x.ids.len"),
+            ("rebound", "err:E130", "if b { x=y }; x.close(); _=y.bytes.len"),
+            ("merged", "err:E130", "if b { y=&top.l }; x.bytes.close(); y.bytes.close()"),
+            ("conditional", "err:E130", "y=if b: &top.l else: &top.r; mutate(x); _=y.ids.len"),
+        )
+    ],
+    Case(
+        "owner_sibling_drop_runtime", "temporal", "run", "pass",
+        """mut n=0
+struct Item: id uint
+Item.close() uses mem: n=n*10+id
+struct Pair: a,b Item
+clean(p *Pair) uses mem:
+ x=&p.a; y=&p.b
+ x.close()
+ y.close()
+main() uses mem { p=Pair{Item{1} Item{2}}; clean(&p); assert(n==12) }
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
 ]

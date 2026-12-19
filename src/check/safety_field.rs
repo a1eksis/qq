@@ -4,7 +4,7 @@ use super::safety_borrow::{PlaceBorrow, PlaceKey};
 use super::safety_state::paths_overlap;
 use super::safety_sum::SafetySummaries;
 use super::collect::Checker;
-use super::safety_state::{OwnerPair, SCtx, State, VarId};
+use super::safety_state::{OwnerPair, SCtx, State, Storage, VarId};
 use super::*;
 
 // Distinct from direct fields and standalone buffers. This projection may
@@ -38,13 +38,27 @@ impl State {
         if !owners.1.is_empty() { self.arena_borrows.entry(vid).or_default().extend(owners.1.iter().copied()); }
     }
 
+    pub(super) fn separate_storage(&self, a: VarId, b: VarId, isolated: bool) -> bool {
+        if self.independent.len() < 2 { return false; }
+        let field = |v| {
+            let info = self.independent.get(&v)?;
+            if (isolated && !info.isolated) || self.glob_alias.contains_key(&v) || self.arena_borrows.contains_key(&v) { return None; }
+            let owners = self.borrows.get(&v)?;
+            if owners.len() != 1 { return None; }
+            Some((*owners.iter().next()?, info.mask))
+        };
+        matches!((field(a), field(b)), (Some((x,m)), Some((y,n))) if x == y && m & n == 0)
+    }
+
     /// A join can retain a field only if all incoming borrows from that root agree.
     pub(super) fn merge_fields(&mut self, other: &Self) {
         self.param_views |= other.param_views;
         for p in &other.pointers { if !self.pointers.contains(p) { self.pointers.push(p.clone()); } }
-        self.independent.retain(|v, mask| {
-            *mask &= other.independent.get(v).copied().unwrap_or(0);
-            *mask != 0
+        self.independent.retain(|v, info| {
+            let Some(b) = other.independent.get(v) else { return false };
+            info.mask &= b.mask;
+            info.isolated &= b.isolated;
+            info.mask != 0
         });
         if self.fields.is_empty() && other.fields.is_empty() { return; }
         self.fields.retain(|&(v, root), field| {
@@ -192,9 +206,30 @@ impl Checker<'_> {
         if st.borrows.contains_key(&root) || st.arena_borrows.contains_key(&root) || st.glob_alias.contains_key(&root) {
             return None;
         }
-        let scalar = self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. }))
-            && self.is_ty(id, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. }));
-        (scalar || (self.is_ty(*base, |t| matches!(t, Ty::Struct(_))) && self.scalar_storage(id))).then_some((root, field))
+        let distinct = self.is_ty(*base, |t| match *t {
+            Ty::Struct(_) => self.scalar_storage(id),
+            Ty::Ptr { inner, .. } => self.is_ty(id, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. }))
+                || (self.scalar_storage(id) && self.parameter_root(*base, sc, st).is_some() && self.isolated_storage(inner, &mut 32)),
+            _ => false,
+        });
+        distinct.then_some((root, field))
+    }
+
+    // A sibling can contain a view into this field. Restrict this proof to
+    // scalars, numeric storage and inline records containing only those.
+    fn isolated_storage(&self, ty: TyId, budget: &mut u8) -> bool {
+        if ty == NO_TY || *budget == 0 { return false; }
+        *budget -= 1;
+        match *self.types.get(ty) {
+            Ty::Int { .. } | Ty::Bool | Ty::Float { .. } => true,
+            Ty::Struct(sid) => {
+                if let Some((_, _, elem)) = self.vec_buf_elem(ty) {
+                    return elem != NO_TY && matches!(self.types.get(elem), Ty::Int { .. } | Ty::Bool | Ty::Float { .. });
+                }
+                self.types.structs[sid.0 as usize].fields.iter().all(|f| self.isolated_storage(f.ty, budget))
+            }
+            _ => false,
+        }
     }
 
     fn scalar_storage(&self, id: ExprId) -> bool {
@@ -253,7 +288,7 @@ impl Checker<'_> {
         let Some(&ExprRes::FieldAccess(_, slot)) = self.expr_res.get(&id) else { return false };
         let Some(ExprRes::Local(name)) = self.expr_res.get(base) else { return false };
         slot < 64 && self.is_ty(*base, |t| matches!(t, Ty::Struct(_))) &&
-            sc.lookup(name).and_then(|v| st.independent.get(&v)).is_some_and(|mask| mask & (1 << slot) != 0)
+            sc.lookup(name).and_then(|v| st.independent.get(&v)).is_some_and(|info| info.mask & (1 << slot) != 0)
     }
 
     pub(super) fn bind_field(&self, arena: &Arena, vid: VarId, value: ExprId, sc: &SCtx, st: &mut State) {
@@ -278,7 +313,8 @@ impl Checker<'_> {
             && let Some(owner) = sc.lookup(name) && roots.contains(&owner) && owner != vid
             && !st.borrows.contains_key(&owner)
         {
-            st.independent.insert(vid, 1 << slot);
+            let isolated = self.isolated_storage(self.expr_ty[field.0 as usize], &mut 32);
+            st.independent.insert(vid, Storage { mask: 1 << slot, isolated });
         }
         if let Expr::StructLit { fields, .. } = arena.get_expr(value).0
             && self.expr_ty[value.0 as usize] != NO_TY
@@ -295,7 +331,7 @@ impl Checker<'_> {
                     mask |= 1 << k;
                 }
             }
-            if mask != 0 { st.independent.insert(vid, mask); }
+            if mask != 0 { st.independent.insert(vid, Storage { mask, isolated: false }); }
         }
         for &root in roots {
             if let Some(f) = self.view_slot(arena, value, root, sc, st) {
@@ -368,13 +404,9 @@ impl Checker<'_> {
             // Distinct inline addresses need not imply distinct stored pointers.
             if super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), inner, &mut Vec::new()) { return None; }
             let ExprRes::Local(name) = self.expr_res.get(&arg.value)? else { return None };
-            let v = sc.lookup(name)?;
-            if st.glob_alias.contains_key(&v) || st.arena_borrows.contains_key(&v) { return None; }
-            let owners = st.borrows.get(&v)?;
-            if owners.len() != 1 { return None; }
-            Some((*owners.iter().next()?, *st.independent.get(&v)?))
+            sc.lookup(name)
         };
-        matches!((field(i), field(j)), (Some((a,m)), Some((b,n))) if a == b && m & n == 0)
+        matches!((field(i), field(j)), (Some(a), Some(b)) if st.separate_storage(a, b, false))
     }
 
     #[allow(clippy::too_many_arguments)]

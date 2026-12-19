@@ -11,7 +11,7 @@ Reach.close() uses alloc:
  glob_live.close()
  ca_live.close()
 
-struct Walk: sm *Sema, fn_live, glob_live, ca_live Vec<bool>, wl Vec<uint>
+struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>
 
 _is_std(ctx *Ctx, mi uint) bool:
  if mi >= ctx.mods.len: return false
@@ -104,13 +104,10 @@ _walk_e(w *Walk, id uint):
  elif k == EK_TRUST: _walk_ss(w, ex.a, ex.b)
  elif k == EK_CATCH { _walk_e(w, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _walk_ss(w, ca.b_s, ca.b_n) } }
 
-/// Computes reachable functions and globals via deterministic BFS (zero string allocs).
-compute(sm *Sema, entry uint, is_test bool) Reach uses alloc mem:
- ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len; nc = sm.const_arrs.len
- fl = vec.with_cap<bool>(nf); for _..nf: fl.push(false)
- gl = vec.with_cap<bool>(ng); for _..ng: gl.push(false)
- cl = vec.with_cap<bool>(nc); for _..nc: cl.push(false)
- w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)}
+_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>) uses alloc:
+ ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len
+ use wl = vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)
+ w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl}
  if is_test { for fid..nf { if sm.fns[fid].is_test: _mark_fn(&w, fid) } }
  elif entry != NO: _mark_fn(&w, entry)
  else:
@@ -129,10 +126,15 @@ compute(sm *Sema, entry uint, is_test bool) Reach uses alloc mem:
   for i..f.req_n: _walk_e(&w, ctx.ids[f.req_s + i])
   for i..f.ens_n: _walk_e(&w, ctx.ids[f.ens_s + i])
   _walk_ss(&w, f.body_s, f.body_n)
- w.wl.close()
- fl2 = vec.new<bool>(); gl2 = vec.new<bool>(); cl2 = vec.new<bool>()
- trust { memcpy((&fl2) as *byte, (&w.fn_live) as *byte, sizeof(fl2)); memcpy((&gl2) as *byte, (&w.glob_live) as *byte, sizeof(gl2)); memcpy((&cl2) as *byte, (&w.ca_live) as *byte, sizeof(cl2)) }
- Reach{fn_live=fl2 glob_live=gl2 ca_live=cl2}
+
+/// Computes reachable functions and globals via deterministic BFS (zero string allocs).
+compute(sm *Sema, entry uint, is_test bool) Reach uses alloc mem:
+ nf = sm.fns.len; ng = sm.globals.len; nc = sm.const_arrs.len
+ fl = vec.with_cap<bool>(nf); for _..nf: fl.push(false)
+ gl = vec.with_cap<bool>(ng); for _..ng: gl.push(false)
+ cl = vec.with_cap<bool>(nc); for _..nc: cl.push(false)
+ _run_walk(sm, entry, is_test, &fl, &gl, &cl)
+ Reach{fn_live=fl glob_live=gl ca_live=cl}
 
 _is_dead_user(ctx *Ctx, sm *Sema, r *Reach, fid uint) bool:
  if fid < r.fn_live.len && r.fn_live[fid]: return false

@@ -65,7 +65,7 @@ Comp._parse_class() bool:
  while pos<pat.len:
   c=pat[pos]
   if c==']'&&!first { pos++; if neg: re.cls_inv(classes,id); ops.push(re.Op{kind=re.OP_CLASS a=id}); return ops.len<=_MAX_OPS }
-  first=false; lo=0 as byte
+  first=false; lo byte=0
   if c=='\\':
    pos++; if pos>=pat.len: return false
    if re.cls_add_shorthand(classes,id,pat[pos]):
@@ -129,8 +129,8 @@ Comp._atom() bool:
   if ch in 'd','w','s','D','W','S':
    id=re.cls_new(classes); _=re.cls_add_shorthand(classes,id,ch)
    pos++; ops.push(re.Op{kind=re.OP_CLASS a=id}); return true
-  if eb=_esc_byte() { _push_char(eb); return true }
-  return false
+  eb=_esc_byte() else return false
+  _push_char(eb); return true
  if c in '*','+','?','{': return false
  pos++; _push_char(c); true
 
@@ -207,9 +207,9 @@ compile(pat str) Regex!badregex uses alloc:
  if pat.len>_MAX_PAT: fail badregex
  ops=vec.new<re.Op>(); classes=vec.new<uint>()
  cp=Comp{=pat ngroups=1 ops=&ops classes=&classes}
- if !(trust { cp._alt() })||cp.pos!=pat.len||ops.len>=_MAX_OPS { ops.close(); classes.close(); fail badregex }
+ (trust { cp._alt() })&&cp.pos==pat.len&&ops.len<_MAX_OPS else { ops.close(); classes.close(); fail badregex }
  ops.push(re.Op{kind=re.OP_MATCH})
- if !(trust { re.verify_ops(&ops,classes.len>>2) }) { ops.close(); classes.close(); fail badregex }
+ (trust { re.verify_ops(&ops,classes.len>>2) }) else { ops.close(); classes.close(); fail badregex }
  n=ops.len; tmask=vec.new<uint>(); eps=vec.new<uint>()
  has_bm=n<=64&&!cp.has_lazy&&!cp.has_wb&&!cp.has_ml&&!cp.has_alt
  has_bm_match=n<=64&&!cp.has_wb&&!cp.has_ml; has_anchor=false
@@ -311,8 +311,8 @@ _bm_find_full(r *Regex,s str,pos uint) ?Match:
 
 _bm_find(r *Regex,s str,start_pos uint) ?Match:
  if r.pfx_exact:
-  if off=str.find(s[start_pos..],r.pfx[..r.pfx_len] as str) { st=start_pos+off; return Match{start=st end=st+r.pfx_len} }
-  return none
+  off=str.find(s[start_pos..],r.pfx[..r.pfx_len] as str)?
+  st=start_pos+off; return Match{start=st end=st+r.pfx_len}
  ep=r.eps.ptr; s0=ep[0]; mbit=r.match_bit
  if r.has_anchor||(s0&mbit)!=0: return _bm_find_full(r,s,start_pos)
  slen=s.len; p=s.ptr as const *byte; tm=r.tmask.ptr; pos=start_pos
@@ -365,10 +365,9 @@ Regex.is_match(s str) bool uses alloc:
 Regex.find_all(s str) vec.Vec<Match> uses alloc:
  out=vec.new<Match>(); pos=0
  while pos<=s.len:
-  if m=find_from(s,pos):
-   out.push(m)
-   if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end
-  else: break
+  m=find_from(s,pos) else break
+  out.push(m)
+  if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end
  out
 
 Regex._replace(s,rep str,all bool) str.Buf uses alloc:
@@ -399,10 +398,9 @@ Regex.replace_all(s,rep str) str.Buf uses alloc: _replace(s,rep,true)
 Regex.split(s str) vec.Vec<str> uses alloc:
  out=vec.new<str>(); last=0; pos=0
  while pos<=s.len:
-  if m=find_from(s,pos):
-   out.push(s[last..m.start]); last=m.end
-   if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end
-  else: break
+  m=find_from(s,pos) else break
+  out.push(s[last..m.start]); last=m.end
+  if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end
  out.push(s[last..]); out
 
 /// Escapes all regex metacharacters in `s` with a leading backslash.
@@ -429,7 +427,8 @@ _check_par(pat,s str):
 
 _chk_find(pat,s str,st,en uint):
  use r=compile(pat) !_ { assert(false); return }
- if m=r.find(s) { assert(m.start==st&&m.end==en) } else: assert(false)
+ m=r.find(s) else { assert(false); return }
+ assert(m.start==st&&m.end==en)
 
 test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  assert(is_match("abc","xxabcyy")?&&!is_match("abc","abx")?&&is_match("^abc$","abc")?&&is_match("\\Aabc\\z","abc")?)

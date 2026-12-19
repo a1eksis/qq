@@ -4,6 +4,7 @@ mod closure;
 mod collect;
 mod consts;
 mod defaults;
+mod destruction;
 mod effects;
 mod expr;
 mod fstr;
@@ -213,6 +214,7 @@ pub struct Checked {
     pub call_arg_order: HashMap<ExprId, Vec<usize>>,
     /// Per-statement resolved variable type (for `DeclVar`, `ForRange`, `ForIter`, `If`, `While`, `UseBind`).
     pub stmt_var_ty: HashMap<StmtId, TyId>,
+    pub(crate) drops: destruction::Destructors,
     pub stmt_close: HashMap<StmtId, FnId>,
     /// Resolved `With` statement unique local key and struct ID.
     pub stmt_with_key: HashMap<StmtId, (String, StructId)>,

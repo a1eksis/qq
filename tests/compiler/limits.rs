@@ -188,3 +188,173 @@ fn cli_stack_limit() {
     let msg = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert!(!o.status.success() && msg.contains("E136"), "run --stack-limit: {msg}");
 }
+
+#[test]
+fn inference_settles_before_cleanup_and_effects() {
+    let owners = "\
+mut count=0
+struct Leaf: n uint
+Leaf.close() uses mem: count+=n
+struct Box: item Leaf
+";
+    let mut chain = String::new();
+    for i in 0..32 { chain.push_str(&format!("mk{i}(): mk{}()\n", i + 1)); }
+    chain.push_str("mk32(): Box{Leaf{1}}\n");
+    for body in ["use x=mk0()", "x=mk0(); drop_val(&x)"] {
+        assert_error(&format!("{owners}bad() {{ {body} }}\n{chain}"), "E105");
+    }
+    let main = "\
+mut g=mk0()
+run() uses mem:
+ use x=mk0()
+ use y=g
+ z=mk0()
+ drop_val(&z)
+main() uint uses mem { run(); count }
+";
+    let (_, _, prog) = compile_src(&format!("{owners}{main}{chain}")).unwrap();
+    crate::common::run_all_backends("infer_cleanup", &prog, 3, None);
+}
+
+#[test]
+fn inference_propagates_errors_and_late_generic_results() {
+    let mut errs = String::from("bad() !other: f0()?\n");
+    let mut vals = String::from("f() uint: id(f0())\nid<T>(x T): x\n");
+    for i in 0..256 {
+        errs.push_str(&format!("!f{i}(): f{}()?\n", i + 1));
+        vals.push_str(&format!("f{i}(): f{}()\n", i + 1));
+    }
+    errs.push_str("!f256(): fail late\n");
+    vals.push_str("f256(): 1\n");
+    assert_error(&errs, "E104");
+    assert!(check_src_json(&vals, CheckOpts::default()).is_empty());
+}
+
+#[test]
+fn inference_stable_and_growing_cycles() {
+    let stable = "\
+f(n uint): g(n)
+g(n uint):
+ if n==0: return 0
+ f(n-1)
+main() uint: f(3)
+";
+    assert!(check_src_json(stable, CheckOpts::default()).is_empty());
+    for src in ["f(): [f()]\n", "f(): (1,g())\ng(): f()\n", "mut g=f()\nf(): [g]\n"] {
+        let msg = check_src_json(src, CheckOpts::default());
+        assert!(msg.contains("E116") && msg.contains("did not converge"), "{src}: {msg}");
+    }
+}
+
+#[test]
+fn forward_calls_wait_for_generic_arguments() {
+    let source = "\
+struct Item: n uint
+main() uint: get(pick(make(),3))
+make(): Item{17}
+pick<T>(x T,n uint):
+ if n==0: return x
+ pick(x,n-1)
+get<T>(x T): x.n
+";
+    let (_, checked, prog) = compile_src(source).unwrap();
+    assert_eq!(checked.fns.len(), 4, "a provisional argument must not instantiate a second body");
+    crate::common::run_all_backends("forward_generic", &prog, 17, None);
+}
+
+#[test]
+fn void_arguments_are_rechecked_even_in_uncalled_functions() {
+    let defs = "\
+empty(): _=0
+id<T>(x T) T: x
+struct Item: n uint
+Item.call<T>(x T) T: x
+enum E: Unit
+E.call<T>(x T) T: x
+enum Wrap<T>: Box(T)
+";
+    for expr in [
+        "id(empty())", "id<void>(empty())", "id<uint>(empty())",
+        "Item{0}.call(empty())", "E.Unit.call(empty())", "Wrap.Box(empty())",
+    ] {
+        assert_error(&format!("{defs}unused(): _={expr}\nmain(): _=0\n"), "E116");
+    }
+    let invalid = "empty() uses io: puts(\"\")\nid<T>(x T) T: x\nunused(): id(empty())\n";
+    let msg = check_src_json(invalid, CheckOpts::default());
+    assert!(msg.contains("E116") && msg.contains("E105"), "{msg}");
+    let callback = "run<T>(f fn() T): f()\nempty(): _=0\nmain(): run(empty)\n";
+    assert!(check_src_json(callback, CheckOpts::default()).is_empty());
+}
+
+#[test]
+fn inference_preserves_projections_and_contextual_literals() {
+    let calls = "\
+struct Item: n uint
+struct Pair: x Item
+main() uint:
+ a=get(pair().x)
+ b=get(arr()[0])
+ c=first(arr()[..])
+ d=field((make(),1))
+ e=read(&make())
+ a+b+c+d+e
+pair(): Pair{make()}
+arr(): [make()]
+make(): Item{7}
+get<T>(x T): x.n
+first<T>(x []T): x[0].n
+field<T>(x T): x.0.n
+read<T>(x *T): x.n
+";
+    let (_, _, prog) = compile_src(calls).unwrap();
+    crate::common::run_all_backends("generic_projection", &prog, 35, None);
+
+    // A missing enum context during the initial probe must not defer choose.
+    let main = "f() uint: choose(17,.Red)\nchoose<T>(x T,c colors.Color): x\n";
+    crate::common::compile_mods_opts(
+        &[("main", main), ("colors", "enum Color: Red, Blue\n")], CheckOpts::default(), false, false,
+    ).unwrap();
+}
+
+#[test]
+fn globals_wait_for_inferred_initializers() {
+    let source = "\
+mut g=make()
+struct Item: n uint
+get<T>(x T): x.n
+make(): f(3)
+f(n uint): g2(n)
+g2(n uint):
+ if n==0: return Item{17}
+ f(n-1)
+main() uint uses mem: get(g)
+";
+    let (_, _, prog) = compile_src(source).unwrap();
+    crate::common::run_all_backends("generic_global", &prog, 17, None);
+    for expr in ["empty()", "[empty()]", "(empty(),1)"] {
+        assert_error(&format!("mut g={expr}\nempty(): _=0\n"), "E116");
+    }
+}
+
+#[test]
+fn explicit_roots_wait_for_specialization() {
+    let prefix = "mut g uint=_id(make())\nmake(): 17\n";
+    for body in ["_id<T>(v T) uint { puts(\"io\"); v }\n",
+                 "_id<T>(v T) uint: _io(v)\n_io(x uint) uint { puts(\"io\"); x }\n"] {
+        assert_error(&format!("{prefix}{body}"), "E105");
+    }
+    let code = "extern c() req ok(id(make()))\nmake(): 17\nid<T>(x T): x\nok<T>(x T): x==17\n";
+    assert!(check_src_json(code, CheckOpts::default()).is_empty());
+}
+
+#[test]
+fn generic_global_reads_use_declared_order_and_final_types() {
+    let defs = "struct Item: n uint\nmake(): Item{17}\nget<T>(x T): x.n\n";
+    let a = "mut a uint=trust { get(b) }\n";
+    let b = "mut b=make()\n";
+    for (name, order, want) in [("forward", format!("{a}{b}"), 0), ("reverse", format!("{b}{a}"), 17)] {
+        let src = format!("{defs}{order}main() uint uses mem: a\n");
+        let (_, _, prog) = compile_src(&src).unwrap();
+        crate::common::run_all_backends(name, &prog, want, None);
+    }
+}

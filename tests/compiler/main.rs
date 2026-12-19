@@ -3,6 +3,7 @@ mod borrows;
 mod builtins;
 mod common;
 mod defaults;
+mod destruction;
 mod formatting;
 mod language;
 mod limits;

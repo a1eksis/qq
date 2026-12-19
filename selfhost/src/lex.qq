@@ -25,14 +25,10 @@ const _CC byte[256] = [
 // Direct TK_* mapping for unconditional single-char punctuation: ( ) , ; @ [ ] { } ~
 const _P1 byte[128] = [
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
- 0,0,0,0,0,0,0,0,80,81,0,0,88,0,0,0,0,0,0,0,0,0,0,0,0,0,0,87,0,0,0,0,
- 104,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,82,0,83,0,0,
- 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,84,0,85,101,0
+ 0,0,0,0,0,0,0,0,TK_LPAREN,TK_RPAREN,0,0,TK_COMMA,0,0,0,0,0,0,0,0,0,0,0,0,0,0,TK_SEMI,0,0,0,0,
+ TK_AT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,TK_LBRACK,0,TK_RBRACK,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,TK_LBRACE,0,TK_RBRACE,TK_TILDE,0
 ]
-
-// SAFETY: caller guarantees st + ln <= src.len; returned str borrows immutable src buffer.
-_sstr(p const *byte, st, ln uint) str:
- trust { ((p as uint + st) as const *byte)[0..ln] as str }
 
 struct Lexer:
  ctx *ast.Ctx
@@ -41,14 +37,20 @@ struct Lexer:
  i uint
  line uint
  lstart uint
- out Vec<Tok>
- indents Vec<uint>
+ out *Vec<Tok>
+ indents *Vec<uint>
  top_ind uint
  last_k uint
  pdepth uint
  bdepth uint
  at_start bool
  saw_ws bool
+
+// SAFETY: caller owns toks and ind for the duration of _lex_raw; detached via uint addrs to avoid aliasing ctx/toks/ind in callers.
+_lex_raw(ctx *ast.Ctx, fi uint, src str, toks_a, ind_a, ln, col uint) uses alloc mem io:
+ // A subexpression can start mid-line. Unsigned offsets wrap until its first LF.
+ lx = trust { Lexer{=ctx file=fi =src line=ln lstart=1-col out=toks_a as *Vec<Tok> indents=ind_a as *Vec<uint> last_k=TK_EOF at_start=true} }
+ lx.run()
 
 /// Lexes `src` into caller-owned `toks` and `ind` buffers, reusing their capacity.
 lex_into(ctx *ast.Ctx, fi uint, src str, toks *Vec<Tok>, ind *Vec<uint>, ln uint=1, col uint=1) uses alloc mem io:
@@ -58,17 +60,9 @@ lex_into(ctx *ast.Ctx, fi uint, src str, toks *Vec<Tok>, ind *Vec<uint>, ln uint
  ind.truncate(0)
  if ind.cap < 8: ind.reserve(8)
  ind.push(0)
- ov = vec.new<Tok>(); iv = vec.new<uint>()
- // SAFETY: move caller-owned Vec headers into Lexer for run(), then restore updated headers before returning.
- trust:
-  memcpy((&ov) as *byte, toks as const *byte, sizeof(ov))
-  memcpy((&iv) as *byte, ind as const *byte, sizeof(iv))
- // A subexpression can start mid-line. Unsigned offsets wrap until its first LF.
- lx = Lexer{ctx=ctx file=fi src=src line=ln lstart=1-col out=ov indents=iv last_k=TK_EOF at_start=true}
- lx.run()
- trust:
-  memcpy(toks as *byte, (&lx.out) as const *byte, sizeof(lx.out))
-  memcpy(ind as *byte, (&lx.indents) as const *byte, sizeof(lx.indents))
+ ta = 0; ia = 0
+ trust { ta = toks as uint; ia = ind as uint }
+ _lex_raw(ctx, fi, src, ta, ia, ln, col)
 
 lex_vec(ctx *ast.Ctx, fi uint, src str, ln uint=1, col uint=1) Vec<Tok> uses alloc mem io:
  toks = vec.new<Tok>(); ind = vec.new<uint>()
@@ -81,7 +75,7 @@ Lexer.err_at(st uint, code, msg str) uses io alloc mem:
 
 Lexer.push_raw(k uint, st uint, en uint, iv uint, tx str, ws bool) uses alloc:
  last_k = k
- out.push(Tok{kind=k start=st len=en - st ival=iv line=line col=st-lstart+1 ws=ws text=tx})
+ out.push(Tok{kind=k start=st len=en - st ival=iv =line col=st-lstart+1 =ws text=tx})
 
 Lexer.push(k uint, st uint, en uint, iv uint, tx str) uses alloc:
  ws = saw_ws
@@ -93,89 +87,86 @@ Lexer.emit_nl(st uint, en uint) uses alloc:
  push_raw(TK_NL, st, en, 0, "", false)
 
 Lexer.run() uses alloc mem io:
- s = src; sp_p = s.ptr; n = s.len
+ s = src; n = s.len
  ci = i; ln = line; ls = lstart; pd = pdepth; bd = bdepth
- // SAFETY: op_a points to &out.ptr[olen] and is refreshed after every out.reserve or cold helper call.
  ast_f = at_start; sws = saw_ws; lk = last_k; tind = top_ind
- olen = out.len; ocap = out.cap; op_a = trust { out.ptr as uint } + olen * sizeof(Tok)
  while ci < n:
   if ast_f && pd == 0:
    if bd > 0:
-    while ci < n && ((_CC[trust { sp_p[ci] } as uint] as uint) & _CC_WS) != 0: ci++
+    while ci < n && (_CC[s[ci] as uint] & _CC_WS) != 0: ci++
     ast_f = false; sws = false
     if ci >= n: break
    else:
     lst = ci; j = ci
-    while j < n && trust { sp_p[j] } == ' ': j++
+    while j < n && s[j] == ' ': j++
     if j < n:
-     fc = trust { sp_p[j] }
+     fc = s[j]
      if fc == '\n' { ci = j + 1; ln++; ls = ci; continue }
      if fc != '\t' && fc != '\r' && fc != '/' && (j - lst) == tind:
       ci = j; ast_f = false; sws = false
      else:
-      i = ci; line = ln; lstart = ls; pdepth = pd; bdepth = bd; at_start = ast_f; saw_ws = sws; last_k = lk; out.len = olen
+      i = ci; line = ln; lstart = ls; pdepth = pd; bdepth = bd; at_start = ast_f; saw_ws = sws; last_k = lk
       cont = handle_line_start()
-      ci = i; ln = line; ls = lstart; pd = pdepth; bd = bdepth; ast_f = at_start; sws = saw_ws; lk = last_k; tind = top_ind; op_a = trust { out.ptr as uint } + out.len * sizeof(Tok); olen = out.len; ocap = out.cap
+      ci = i; ln = line; ls = lstart; pd = pdepth; bd = bdepth; ast_f = at_start; sws = saw_ws; lk = last_k; tind = top_ind
       if cont: continue
       if ci >= n: break
     else:
      ci = j; break
   st = ci
-  ch = trust { sp_p[st] }
-  cc = _CC[ch as uint] as uint
-  tk = TK_EOF; en = st + 1; iv = 0 as uint; tx = ""
+  ch = s[st]
+  cc = _CC[ch as uint]
+  tk = TK_EOF; en = st + 1; iv = 0; tx = ""
   if (cc & _CC_IS) != 0:
-   if (ch == 'r' || ch == 'f') && en < n && trust { sp_p[en] } == '"':
-    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk; out.len = olen
+   if (ch in 'r', 'f') && en < n && s[en] == '"':
+    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk
     if ch == 'r': lex_raw_str() else: lex_fstr()
-    ci = i; ln = line; ls = lstart; sws = saw_ws; lk = last_k; op_a = trust { out.ptr as uint } + out.len * sizeof(Tok); olen = out.len; ocap = out.cap
+    ci = i; ln = line; ls = lstart; sws = saw_ws; lk = last_k
     continue
    j = en
-   while j < n && ((_CC[trust { sp_p[j] } as uint] as uint) & _CC_IC) != 0: j++
+   while j < n && (_CC[s[j] as uint] & _CC_IC) != 0: j++
    en = j; ci = j; wl = j - st
-   w = _sstr(sp_p, st, wl)
-   if wl == 3 && ch == 'm' && j < n && trust { sp_p[j] } == '=' && sws && pd == 0 && (j + 1 >= n || trust { sp_p[j + 1] } != '=') && (w == "max" || w == "min"):
-    if olen > 0 && (lk == TK_IDENT || lk == TK_RBRACK || lk == TK_RPAREN):
+   w = s[st..en]
+   if wl == 3 && ch == 'm' && j < n && s[j] == '=' && sws && pd == 0 && (j + 1 >= n || s[j + 1] != '=') && (w in "max", "min"):
+    if out.len > 0 && (lk in TK_IDENT, TK_RBRACK, TK_RPAREN):
      en = j + 1; ci = en; tk = if w == "max": TK_MAXEQ else: TK_MINEQ; tx = w
    if tk == TK_EOF:
-    tk = if wl <= 8 && ((0x17c >> wl) & 1) != 0 && 'a' <= ch && ch <= 'w': kw_kind(w) else: TK_IDENT
+    tk = if wl <= 8 && ((0x17c >> wl) & 1) != 0 && 'a' <= ch <= 'w': kw_kind(w) else: TK_IDENT
     if tk == TK_IDENT: tx = w
   elif (cc & _CC_WS) != 0:
    j = en
-   while j < n && ((_CC[trust { sp_p[j] } as uint] as uint) & _CC_WS) != 0: j++
+   while j < n && (_CC[s[j] as uint] & _CC_WS) != 0: j++
    ci = j; sws = true; continue
   elif (cc & _CC_P1) != 0:
    tk = _P1[(ch & 127) as uint] as uint
    if tk <= TK_RBRACE:
-    if tk == TK_LPAREN || tk == TK_LBRACK: pd++
-    elif tk == TK_RPAREN || tk == TK_RBRACK { if pd > 0: pd-- }
+    if tk in TK_LPAREN, TK_LBRACK: pd++
+    elif tk in TK_RPAREN, TK_RBRACK { if pd > 0: pd-- }
     elif tk == TK_LBRACE: bd++
     elif bd > 0: bd--
    ci = en
   elif ch == '\n':
    if pd == 0:
     if lk > TK_DEDENT:
-     if olen == ocap { out.len = olen; out.reserve(n - st + 16); op_a = trust { out.ptr as uint } + olen * sizeof(Tok); ocap = out.cap }
-     trust { dp = op_a as *Tok; dp.kind = TK_NL; dp.start = st; dp.len = 1; dp.ival = 0; dp.line = ln; dp.col = st - ls + 1; dp.ws = false; dp.text = "" }
-     op_a += sizeof(Tok); olen++; lk = TK_NL
+     out.push(Tok{kind=TK_NL start=st len=1 line=ln col=st - ls + 1})
+     lk = TK_NL
     ast_f = true; sws = false
    else: sws = true
    ci = en; ln++; ls = ci; continue
   elif (cc & _CC_DG) != 0:
-   b1 = if en < n: trust { sp_p[en] } else: 0
-   if ch == '0' && (b1 == 'x' || b1 == 'X' || b1 == 'b' || b1 == 'B' || b1 == 'o' || b1 == 'O'):
-    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk; out.len = olen
+   b1 byte = if en < n: s[en] else: 0
+   if ch == '0' && (b1 in 'x', 'X', 'b', 'B', 'o', 'O'):
+    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk
     lex_radix(b1)
-    ci = i; sws = saw_ws; lk = last_k; op_a = trust { out.ptr as uint } + out.len * sizeof(Tok); olen = out.len; ocap = out.cap
+    ci = i; sws = saw_ws; lk = last_k
     continue
    j = en; v = (ch - '0') as uint
    while j < n:
-    c = trust { sp_p[j] }
-    if ((_CC[c as uint] as uint) & _CC_DG) != 0 { v = v * 10 + (c - '0') as uint; j++ }
+    c = s[j]
+    if (_CC[c as uint] & _CC_DG) != 0 { v = v * 10 + (c - '0') as uint; j++ }
     elif c == '_': j++
     else: break
    tk = TK_INT; en = j; iv = v
-   if j < n && ((s[j]=='.' && lk!=TK_DOT && lk!=TK_QDOT) || s[j]=='e' || s[j]=='E'):
+   if j < n && ((s[j]=='.' && lk!=TK_DOT && lk!=TK_QDOT) || (s[j] in 'e','E')):
     en=_float_end(s,j)
     if en>j:
      tk=TK_FLOAT; tx=_float_text(ctx,s[st..en])
@@ -188,27 +179,27 @@ Lexer.run() uses alloc mem io:
    ci=en
   elif ch == '"':
    j = en
-   while j < n && ((_CC[trust { sp_p[j] } as uint] as uint) & _CC_SQ) == 0: j++
-   if j < n && trust { sp_p[j] } == '"':
-    en = j + 1; ci = en; tk = TK_STR; tx = _sstr(sp_p, st + 1, j - st - 1)
+   while j < n && (_CC[s[j] as uint] & _CC_SQ) == 0: j++
+   if j < n && s[j] == '"':
+    en = j + 1; ci = en; tk = TK_STR; tx = s[st + 1..j]
    else:
-    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk; out.len = olen
+    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk
     lex_str()
-    ci = i; sws = saw_ws; lk = last_k; op_a = trust { out.ptr as uint } + out.len * sizeof(Tok); olen = out.len; ocap = out.cap
+    ci = i; sws = saw_ws; lk = last_k
     continue
   elif ch == '\'':
-   i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk; out.len = olen
+   i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk
    lex_char()
-   ci = i; sws = saw_ws; lk = last_k; op_a = trust { out.ptr as uint } + out.len * sizeof(Tok); olen = out.len; ocap = out.cap
+   ci = i; sws = saw_ws; lk = last_k
    continue
   elif ch == '\r':
    sws = true; ci = en; continue
   else:
-   b1 = if en < n: trust { sp_p[en] } else: 0
+   b1 byte = if en < n: s[en] else: 0
    match ch:
     '.':
      if b1 == '.':
-      if st + 2 < n && trust { sp_p[st + 2] } == '=' { tk = TK_DOTDOTEQ; en = st + 3 } else { tk = TK_DOTDOT; en = st + 2 }
+      if st + 2 < n && s[st + 2] == '=' { tk = TK_DOTDOTEQ; en = st + 3 } else { tk = TK_DOTDOT; en = st + 2 }
      else: tk = TK_DOT
     '=': if b1 == '=' { tk = TK_EQEQ; en = st + 2 } elif b1 == '>' { tk = TK_FATARROW; en = st + 2 } else: tk = TK_EQ
     ':': if b1 == '=' { tk = TK_COLONEQ; en = st + 2 } else: tk = TK_COLON
@@ -219,24 +210,24 @@ Lexer.run() uses alloc mem io:
     '!': if b1 == '=' { tk = TK_BANGEQ; en = st + 2 } else: tk = TK_BANG
     '<':
      if b1 == '<':
-      if st + 2 < n && trust { sp_p[st + 2] } == '=' { tk = TK_SHLEQ; en = st + 3 } else { tk = TK_SHL; en = st + 2 }
+      if st + 2 < n && s[st + 2] == '=' { tk = TK_SHLEQ; en = st + 3 } else { tk = TK_SHL; en = st + 2 }
      elif b1 == '=' { tk = TK_LTEQ; en = st + 2 } else: tk = TK_LT
     '>':
      if b1 == '>':
-      if st + 2 < n && trust { sp_p[st + 2] } == '=' { tk = TK_SHREQ; en = st + 3 } else { tk = TK_SHR; en = st + 2 }
+      if st + 2 < n && s[st + 2] == '=' { tk = TK_SHREQ; en = st + 3 } else { tk = TK_SHR; en = st + 2 }
      elif b1 == '=' { tk = TK_GTEQ; en = st + 2 } else: tk = TK_GT
     '/':
      if b1 == '/':
       j = st + 2
-      while j < n && trust { sp_p[j] } != '\n': j++
+      while j < n && s[j] != '\n': j++
       ci = j; continue
      elif b1 == '=' { tk = TK_SLASHEQ; en = st + 2 } else: tk = TK_SLASH
     '|': if b1 == '|' { tk = TK_OROR; en = st + 2 } elif b1 == '=' { tk = TK_OREQ; en = st + 2 } else: tk = TK_PIPE
     '?':
      if b1 == '?':
-      if st + 2 < n && trust { sp_p[st + 2] } == '=' { tk = TK_QQEQ; en = st + 3 } else { tk = TK_QQ; en = st + 2 }
+      if st + 2 < n && s[st + 2] == '=' { tk = TK_QQEQ; en = st + 3 } else { tk = TK_QQ; en = st + 2 }
      elif b1 == '.' { tk = TK_QDOT; en = st + 2 }
-     elif b1 == '[' && !sws && olen > 0 && allows_qlbrack(lk) { tk = TK_QLBRACK; en = st + 2; pd++ }
+     elif b1 == '[' && !sws && out.len > 0 && allows_qlbrack(lk) { tk = TK_QLBRACK; en = st + 2; pd++ }
      else: tk = TK_QUESTION
     '%': if b1 == '=' { tk = TK_PCTEQ; en = st + 2 } else: tk = TK_PCT
     '^': if b1 == '=' { tk = TK_CARETEQ; en = st + 2 } else: tk = TK_CARET
@@ -246,14 +237,12 @@ Lexer.run() uses alloc mem io:
      ci = en; sws = false; continue
    ci = en
   ws = sws; sws = false
-  if olen == ocap { out.len = olen; out.reserve(n - st + 16); op_a = trust { out.ptr as uint } + olen * sizeof(Tok); ocap = out.cap }
-  // SAFETY: op_a points to slot olen < ocap after reserve check; all Tok fields initialized before olen++.
-  trust { dp = op_a as *Tok; dp.kind = tk; dp.start = st; dp.len = en - st; dp.ival = iv; dp.line = ln; dp.col = st - ls + 1; dp.ws = ws; dp.text = tx }
-  op_a += sizeof(Tok); olen++; lk = tk
- i = ci; line = ln; lstart = ls; pdepth = pd; bdepth = bd; at_start = ast_f; saw_ws = sws; last_k = lk; out.len = olen
+  out.push(Tok{kind=tk start=st len=en - st ival=iv line=ln col=st - ls + 1 =ws text=tx})
+  lk = tk
+ i = ci; line = ln; lstart = ls; pdepth = pd; bdepth = bd; at_start = ast_f; saw_ws = sws; last_k = lk
  emit_nl(n, n)
  while indents.len > 1:
-  indents.len--
+  indents.truncate(indents.len - 1)
   push_raw(TK_DEDENT, n, n, 0, "", false)
  push_raw(TK_EOF, n, n, 0, "", false)
 
@@ -263,7 +252,7 @@ Lexer.handle_line_start() bool uses alloc mem io:
  while j < n:
   ch = s[j]
   if ch == ' ' { saw_sp = true; col++; j++ }
-  elif ch == '\t' { saw_tb = true; col = (col + 4) & (~(3 as uint)); j++ }
+  elif ch == '\t' { saw_tb = true; col = (col + 4) & ~3; j++ }
   else: break
  i = j
  if j >= n: return true
@@ -291,7 +280,7 @@ Lexer.handle_line_start() bool uses alloc mem io:
   push_raw(TK_INDENT, lst, j, 0, "", false)
  elif col < top_ind:
   while col < top_ind:
-   indents.len--
+   indents.truncate(indents.len - 1)
    top_ind = indents[indents.len - 1]
    push_raw(TK_DEDENT, lst, j, 0, "", false)
   if col != top_ind:
@@ -327,7 +316,7 @@ Lexer.lex_esc(st uint) byte uses alloc mem io:
   '"': '"'
   '\'': '\''
   'x':
-   if i + 2 <= n && ((_CC[s[i] as uint] as uint) & _CC_HX) != 0 && ((_CC[s[i + 1] as uint] as uint) & _CC_HX) != 0:
+   if i + 2 <= n && (_CC[s[i] as uint] & _CC_HX) != 0 && (_CC[s[i + 1] as uint] & _CC_HX) != 0:
     v = (_hex_val(s[i]) << 4) | _hex_val(s[i + 1])
     i += 2
     return v as byte
@@ -338,12 +327,12 @@ Lexer.lex_esc(st uint) byte uses alloc mem io:
    c
 
 Lexer.lex_fstr() uses alloc mem io:
- s = src; n = s.len; st = i; j = st + 2; bst = j; d = 0; q = 0 as byte; closed = false
+ s = src; n = s.len; st = i; j = st + 2; bst = j; d = 0; q byte = 0; closed = false
  while j < n:
   b = s[j]
-  if q != (0 as byte):
+  if q != 0:
    if b == '\\' && j + 1 < n { j += 2; continue }
-   if b == q: q = 0 as byte
+   if b == q: q = 0
    j++; continue
   if d == 0:
    if b == '"' { ben = j; j++; i = j; push(TK_FSTR, st, j, 0, s[bst..ben]); closed = true; break }
@@ -371,7 +360,7 @@ Lexer.lex_raw_str() uses alloc mem io:
 
 Lexer.lex_str() uses alloc mem io:
  s = src; n = s.len; st = i; j = st + 1; bst = j
- while j < n && ((_CC[s[j] as uint] as uint) & _CC_SQ) == 0: j++
+ while j < n && (_CC[s[j] as uint] & _CC_SQ) == 0: j++
  if j < n && s[j] == '"':
   i = j + 1
   push(TK_STR, st, j + 1, 0, s[bst..j])
@@ -432,7 +421,7 @@ Lexer.lex_radix(prefix byte) uses alloc mem io:
  bits=if prefix in 'b','B': 1 elif prefix in 'o','O': 3 else: 4
  rad=1<<bits; val=0; digits=false; bad=false; overflow=false
  while i<s.len:
-  c=s[i]; cc=_CC[c as uint] as uint
+  c=s[i]; cc=_CC[c as uint]
   if (cc&_CC_IC)==0: break
   i++
   if c=='_': continue
@@ -457,7 +446,7 @@ _float_end(s str, j uint) uint:
    while j<s.len && (str.is_digit(s[j]) || s[j]=='_'): j++
  j
 
-_float_text(ctx *ast.Ctx,s str) str uses alloc mem:
+_float_text(ctx *ast.Ctx,s str) str uses alloc:
  if !str.contains(s,"_"): return s
  sb=str.buf_with_cap(s.len)
  for c in s { if c!='_': sb.push_byte(c) }

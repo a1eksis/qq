@@ -3,7 +3,7 @@
 import a64_asm.*; import a64_linux.*; import ast.*
 struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid uint
 struct LoopCtx: brk_s, cnt_s, cbase uint
-struct SroaLoc: lid, pt, w, n uint, fidx_off, ty_flid uint[6]
+struct SroaLoc: lid, pt, w, n uint, fidx_off, ty_flid uint[12]
 
 struct AGen:
  sm *tys.Sema
@@ -344,6 +344,7 @@ _emit_fn(g *AGen, fid uint):
  no_fp = (g.leaf_mask & 4096) == 0 && g.tmax == base_sz && nslots_in <= 8
  try_fl = no_fp && (g.leaf_mask & 64) != 0 && g.n_saved == 0 && g.tco_pos == NO && g.hwc_reg == 0
  try_csp = no_fp && !try_fl; try_lcsp = try_csp && (g.leaf_mask & 64) != 0 && g.n_saved > 0 && g.hwc_reg == 0
+ pre_skip = if !try_fl: a64_tco.try_emit_pre_guards(g, fid) else: 0
  sw = g.a.words.len; sf = g.a.fixups.len; st_tr = g.trap_brs.len; sov = g.a.overflow; serr = g.has_err; sv_tco = g.tco_pos
  for pass..3:
   g.frameless = try_fl && pass == 0; g.compact_sp = !g.frameless && try_csp; g.used_fp = false; g.bail_fp = false; g.shared_ep = !g.frameless
@@ -373,7 +374,7 @@ _emit_fn(g *AGen, fid uint):
   if g.hwc_reg != 0 { a64_rt.emit_glob_addr(&g.a, 16, g.hwc_off); g.a.ldr_uoff(g.hwc_reg, 16, 4, 0) }
   if g.tco_acc_reg != 0: g.a.movz(g.tco_acc_reg, 0, 0)
   if g.tco_pos != NO { g.a.align16(); g.tco_pos = g.a.pos() }
-  a64_stmt.emit_fn_body(g, fid); a64_opt4.flush_epilog(g)
+  a64_stmt.emit_fn_body_off(g, fid, pre_skip); a64_opt4.flush_epilog(g)
   if g.crc_stubs.len > 0: a64_crc.flush_crc_stubs(g)
   rx1 = f.fallible || is_ropt(g, f.ret)
   if g.frameless:

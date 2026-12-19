@@ -191,8 +191,8 @@ struct H2Conn: c net.TcpStream, next_sid, peer_max_frame, local_max_frame word, 
 connect_h2c(host str,port uint,cfg *H2Config) H2Conn!net|badh2 uses alloc io net:
  if cfg.settings.len>2730: fail badh2
  hdr_tbl=4096; lmf=16384
- for i..cfg.settings.len:
-  s=cfg.settings.get(i); id=s.id as uint; sv=s.val as uint
+ for s in cfg.settings:
+  id=s.id as uint; sv=s.val as uint
   if id==SET_HDR_TBL { if sv>1048576: fail badh2; hdr_tbl=sv }
   elif id==SET_MAX_FRAME { if sv<16384||sv>_MAX_FRAME_CAP: fail badh2; lmf=sv }
  for pr in cfg.priorities:
@@ -203,15 +203,15 @@ connect_h2c(host str,port uint,cfg *H2Config) H2Conn!net|badh2 uses alloc io net
  out.push(preface())
  use sb=str.buf_with_cap(cfg.settings.len*6)
  for s in cfg.settings { _pu16(&sb,s.id as uint); _pu32(&sb,s.val as uint) }
- encode_frame(&out,FT_SETTINGS as byte,0,0,sb.as_str()) !badh2 { c.close(); fail badh2 }
+ encode_frame(&out,FT_SETTINGS,0,0,sb.as_str()) !badh2 { c.close(); fail badh2 }
  wu=(cfg.conn_window_update as uint)&0x7fff_ffff
  if wu>0:
   wb byte[4]; bytes.write_u32_be(wb[..],0,wu)
-  encode_frame(&out,FT_WINUPD as byte,0,0,wb[..] as str) !badh2 { c.close(); fail badh2 }
+  encode_frame(&out,FT_WINUPD,0,0,wb[..] as str) !badh2 { c.close(); fail badh2 }
  for pr in cfg.priorities:
   pb byte[5]
   bytes.write_u32_be(pb[..],0,((pr.dep as uint)&0x7fff_ffff)|(if pr.excl: 0x8000_0000 else: 0)); pb[4]=pr.weight
-  encode_frame(&out,FT_PRIORITY as byte,0,pr.sid,pb[..] as str) !badh2 { c.close(); fail badh2 }
+  encode_frame(&out,FT_PRIORITY,0,pr.sid,pb[..] as str) !badh2 { c.close(); fail badh2 }
  _=c.write_str(out.as_str()) !net { c.close(); fail net }
  H2Conn{=c next_sid=1 peer_max_frame=16384 local_max_frame=lmf as word dt=hpack.dyn_table(hdr_tbl)}
 
@@ -264,8 +264,8 @@ _finish_hdrs(dt *hpack.DynTable,hblk str,hdr_es bool,got_hdr *bool,got_end *bool
   use tb=str.buf_new(); use th=vec.new<hpack.Hdr>()
   hpack.decode_block_dyn(dt,hblk,256,&tb,&th) !badhpack: return false
   ps=tb.as_str()
-  for i..th.len:
-   h=th[i]; nm=hpack.hdr_name(ps,h); vl=hpack.hdr_val(ps,h)
+  for h in th:
+   nm=hpack.hdr_name(ps,h); vl=hpack.hdr_val(ps,h)
    if !_valid_h2_name(nm)||_is_conn_hdr(nm)||nm=="te"||!_valid_h2_val(vl): return false
   *got_end=true; return true
  hpack.decode_block_dyn(dt,hblk,256,&resp.hdr_buf,&resp.hdrs) !badhpack: return false
@@ -293,31 +293,31 @@ _send_inner(c *net.TcpStream,peer_mf *word,local_mf uint,dt *hpack.DynTable,sid 
  if !_valid_req(r): return 2
  use hb=encode_req_headers(cfg,r)
  use pay=str.buf_new()
- fl=FL_END_HEADERS as byte
- if r.body.len==0: fl|=FL_END_STREAM as byte
+ fl byte=FL_END_HEADERS
+ if r.body.len==0: fl|=FL_END_STREAM
  if hp=cfg.hdr_prio:
   dep=(hp.dep as uint)&0x7fff_ffff
   if dep==(sid as uint): return 2
-  fl|=FL_PRIORITY as byte; _pu32(&pay,dep|(if hp.excl: 0x8000_0000 else: 0)); pay.push_byte(hp.weight)
+  fl|=FL_PRIORITY; _pu32(&pay,dep|(if hp.excl: 0x8000_0000 else: 0)); pay.push_byte(hp.weight)
  pay.push(hb.as_str())
  mfu=*peer_mf as uint; ps_all=pay.as_str()
  if ps_all.len<=mfu:
-  write_frame(c,FT_HEADERS as byte,fl,sid,ps_all) !net { return 1 } !badh2 { return 2 }
+  write_frame(c,FT_HEADERS,fl,sid,ps_all) !net { return 1 } !badh2 { return 2 }
  else:
   if mfu<6: return 2
-  write_frame(c,FT_HEADERS as byte,(fl&(~(FL_END_HEADERS as byte))),sid,ps_all[..mfu]) !net { return 1 } !badh2 { return 2 }
+  write_frame(c,FT_HEADERS,fl&(~FL_END_HEADERS),sid,ps_all[..mfu]) !net { return 1 } !badh2 { return 2 }
   ho=mfu
   while ho<ps_all.len:
    rem=ps_all.len-ho; ch=if rem<mfu: rem else: mfu; ho2=ho+ch
-   cfl=if ho2==ps_all.len: FL_END_HEADERS as byte else: 0
-   write_frame(c,FT_CONT as byte,cfl,sid,ps_all[ho..ho2]) !net { return 1 } !badh2 { return 2 }
+   cfl byte=if ho2==ps_all.len: FL_END_HEADERS else: 0
+   write_frame(c,FT_CONT,cfl,sid,ps_all[ho..ho2]) !net { return 1 } !badh2 { return 2 }
    ho=ho2
  if r.body.len>0:
   bo=0; mfu=*peer_mf as uint
   while bo<r.body.len:
    rem=r.body.len-bo; ch=if rem<mfu: rem else: mfu; bo2=bo+ch
-   dfl=if bo2==r.body.len: FL_END_STREAM as byte else: 0
-   write_frame(c,FT_DATA as byte,dfl,sid,r.body[bo..bo2]) !net { return 1 } !badh2 { return 2 }
+   dfl byte=if bo2==r.body.len: FL_END_STREAM else: 0
+   write_frame(c,FT_DATA,dfl,sid,r.body[bo..bo2]) !net { return 1 } !badh2 { return 2 }
    bo=bo2
  use hblk=str.buf_new()
  in_hdr=false; hdr_es=false; got_end=false; got_hdr=false; interim=0; nf=0
@@ -338,11 +338,11 @@ _send_inner(c *net.TcpStream,peer_mf *word,local_mf uint,dt *hpack.DynTable,sid 
      id=((ps[o] as uint)<<8)|(ps[o+1] as uint); val=_ru32(ps,o+2); o+=6
      if (id==SET_PUSH&&val>1)||(id==SET_INIT_WIN&&val>0x7fff_ffff): return 2
      if id==SET_MAX_FRAME { if val<16384||val>_MAX_FRAME_CAP: return 2; *peer_mf=val as word }
-    write_frame(c,FT_SETTINGS as byte,FL_ACK as byte,0,"") !net { return 1 } !badh2 { return 2 }
+    write_frame(c,FT_SETTINGS,FL_ACK,0,"") !net { return 1 } !badh2 { return 2 }
   elif f.ftype==FT_PUSH_PROMISE: return 2
   elif f.ftype==FT_PING:
    if f.sid!=0||ps.len!=8: return 2
-   if (f.flags&FL_ACK)==0: write_frame(c,FT_PING as byte,FL_ACK as byte,0,ps) !net { return 1 } !badh2 { return 2 }
+   if (f.flags&FL_ACK)==0: write_frame(c,FT_PING,FL_ACK,0,ps) !net { return 1 } !badh2 { return 2 }
   elif f.ftype==FT_WINUPD:
    if ps.len!=4||(_ru32(ps,0)&0x7fff_ffff)==0: return 2
   elif f.ftype==FT_PRIORITY:
@@ -376,11 +376,8 @@ H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses al
  sid=next_sid; next_sid=(next_sid as uint+2) as word
  resp=H2Resp{}
  rc=_send_inner(&c,&peer_max_frame,local_max_frame as uint,&dt,sid,cfg,r,max_body,&resp)
- if rc==0: return resp
- resp.close()
- if rc==1: fail net
- if rc==3: fail limit
- fail badh2
+ rc==0 else { resp.close(); if rc==1: fail net; if rc==3: fail limit; fail badh2 }
+ resp
 
 H2Conn.close() uses alloc io { dt.close(); c.close() }
 
@@ -399,9 +396,9 @@ test "h2 fingerprint, pseudo/header ordering, and loopback h2c":
  assert(((sps[0] as uint)<<8)|(sps[1] as uint)==1&&((sps[6] as uint)<<8)|(sps[7] as uint)==2&&((sps[12] as uint)<<8)|(sps[13] as uint)==4&&((sps[18] as uint)<<8)|(sps[19] as uint)==6)
  use wf=read_frame(&srv,16384)?; assert(wf.ftype==FT_WINUPD&&_ru32(wf.payload.as_str(),0)==15663105)
  use rh=str.buf_new(); hpack.enc_header(&rh,":status","200",false); hpack.enc_header(&rh,"x-srv","ok",false)
- write_frame(&srv,FT_SETTINGS as byte,0,0,"")?
- write_frame(&srv,FT_HEADERS as byte,FL_END_HEADERS as byte,1,rh.as_str())?
- write_frame(&srv,FT_DATA as byte,FL_END_STREAM as byte,1,"pong")?
+ write_frame(&srv,FT_SETTINGS,0,0,"")?
+ write_frame(&srv,FT_HEADERS,FL_END_HEADERS,1,rh.as_str())?
+ write_frame(&srv,FT_DATA,FL_END_STREAM,1,"pong")?
  use resp=cli.send(&cfg,&r,1024)?
  assert(resp.status==200&&(resp.header("X-Srv") ?? "")=="ok"&&resp.body.as_str()=="pong")
  use hf=read_frame(&srv,16384)?; assert(hf.ftype==FT_HEADERS&&hf.sid==1)
@@ -417,20 +414,20 @@ test "h2 fingerprint, pseudo/header ordering, and loopback h2c":
  use c2=str.buf_new(); hpack.enc_header(&c2,":status","200",false); hpack.enc_indexed(&c2,62)
  use tr=str.buf_new(); hpack.enc_header(&tr,"x-tr","done",false)
  use ps_mf=str.buf_new(); _pu16(&ps_mf,SET_MAX_FRAME); _pu32(&ps_mf,32768)
- write_frame(&srv,FT_SETTINGS as byte,0,0,ps_mf.as_str())?
- write_frame(&srv,FT_HEADERS as byte,FL_END_HEADERS as byte,3,c1.as_str())?
- write_frame(&srv,FT_HEADERS as byte,0,3,c2.as_str())?
- write_frame(&srv,FT_CONT as byte,FL_END_HEADERS as byte,3,"")?
- write_frame(&srv,FT_DATA as byte,0,3,"hi")?
- write_frame(&srv,FT_HEADERS as byte,(FL_END_HEADERS|FL_END_STREAM) as byte,3,tr.as_str())?
+ write_frame(&srv,FT_SETTINGS,0,0,ps_mf.as_str())?
+ write_frame(&srv,FT_HEADERS,FL_END_HEADERS,3,c1.as_str())?
+ write_frame(&srv,FT_HEADERS,0,3,c2.as_str())?
+ write_frame(&srv,FT_CONT,FL_END_HEADERS,3,"")?
+ write_frame(&srv,FT_DATA,0,3,"hi")?
+ write_frame(&srv,FT_HEADERS,FL_END_HEADERS|FL_END_STREAM,3,tr.as_str())?
  use resp2=cli.send(&cfg,&r2,64)?
  assert(resp2.status==200&&(resp2.header("x-dyn") ?? "")=="persisted"&&resp2.body.as_str()=="hi"&&cli.peer_max_frame==32768&&cli.local_max_frame==16384&&cli.dt.hard_max==65536)
  use r3=request("GET","example.com","http","/s5")
  use h5=str.buf_new(); hpack.enc_header(&h5,":status","204",false); hpack.enc_indexed(&h5,62)
- write_frame(&srv,FT_HEADERS as byte,(FL_END_HEADERS|FL_END_STREAM) as byte,5,h5.as_str())?
+ write_frame(&srv,FT_HEADERS,FL_END_HEADERS|FL_END_STREAM,5,h5.as_str())?
  use resp3=cli.send(&cfg,&r3,64)?; assert(resp3.status==204&&(resp3.header("x-dyn") ?? "")=="persisted")
  // Regression checks: reserved bit mask, strict header/val/status/request validation.
- use cfg2=default_config(); cfg2.set_window_update(0x8000_0005 as word); assert(cfg2.conn_window_update==5)
+ use cfg2=default_config(); cfg2.set_window_update(0x8000_0005); assert(cfg2.conn_window_update==5)
  assert(!_valid_h2_name("")&&!_valid_h2_name("X-Up")&&!_valid_h2_name("bad hdr")&&!_valid_h2_name(":status")&&_valid_h2_name("x-ok"))
  assert(_valid_h2_val("ok")&&!_valid_h2_val(" lead")&&!_valid_h2_val("a\r\nb")&&!_valid_h2_val("a\x00b"))
  assert((_parse_status3("200") ?? 0)==200&&(_parse_status3("99") ?? 0)==0&&(_parse_status3("101") ?? 0)==0&&(_parse_status3("0200") ?? 0)==0&&(_parse_status3("600") ?? 0)==0)
@@ -447,7 +444,7 @@ test "h2 fingerprint, pseudo/header ordering, and loopback h2c":
  use bigv=str.repeat("v",20000); use rbig=request("GET","e","http","/big"); rbig.header("x-big",bigv.as_str())
  cli.peer_max_frame=16384
  use hb_ok=str.buf_new(); hpack.enc_header(&hb_ok,":status","200",false)
- write_frame(&srv,FT_HEADERS as byte,(FL_END_HEADERS|FL_END_STREAM) as byte,7,hb_ok.as_str())?
+ write_frame(&srv,FT_HEADERS,FL_END_HEADERS|FL_END_STREAM,7,hb_ok.as_str())?
  use resp4=cli.send(&cfg,&rbig,64)?; assert(resp4.status==200)
  use _s3=read_frame(&srv,16384)?; use _sa=read_frame(&srv,16384)?; use _s5=read_frame(&srv,16384)?
  use rf1=read_frame(&srv,16384)?; use rf2=read_frame(&srv,16384)?
@@ -459,7 +456,7 @@ test "h2 fingerprint, pseudo/header ordering, and loopback h2c":
  assert(edh.len==3&&hpack.hdr_name(eps,edh[0])=="x-low"&&hpack.hdr_name(eps,edh[1])=="authorization"&&hpack.hdr_val(eps,edh[1])=="tok"&&hpack.hdr_name(eps,edh[2]).len==long_nm.len&&hpack.hdr_name(eps,edh[2])[0]=='x')
  _h2_bad_test()?
 
-_h2_reject(ft,fl uint,sid word,pay str,pre_hdr bool) bool uses alloc io net:
+_h2_reject(ft,fl byte,sid word,pay str,pre_hdr bool) bool uses alloc io net:
  use cfg=default_config(); use r=request("GET","e","http","/")
  use ln=net.listen("127.0.0.1",0) !_: return false
  port=ln.port() !_: return false
@@ -467,12 +464,12 @@ _h2_reject(ft,fl uint,sid word,pay str,pre_hdr bool) bool uses alloc io net:
  use srv=ln.accept() !_: return false
  if pre_hdr:
   use h=str.buf_new(); hpack.enc_header(&h,":status","200",false)
-  write_frame(&srv,FT_HEADERS as byte,FL_END_HEADERS as byte,1,h.as_str()) !_: return false
- write_frame(&srv,ft as byte,fl as byte,sid,pay) !_: return false
+  write_frame(&srv,FT_HEADERS,FL_END_HEADERS,1,h.as_str()) !_: return false
+ write_frame(&srv,ft,fl,sid,pay) !_: return false
  use rp=cli.send(&cfg,&r,64) !badh2: return true !_: return false
  false
 
-_h2_bad_hdr(k1,v1,k2,v2 str,fl uint,pre_hdr bool) bool uses alloc io net:
+_h2_bad_hdr(k1,v1,k2,v2 str,fl byte,pre_hdr bool) bool uses alloc io net:
  use b=str.buf_new(); hpack.enc_header(&b,k1,v1,false)
  if k2.len>0: hpack.enc_header(&b,k2,v2,false)
  _h2_reject(FT_HEADERS,fl,1,b.as_str(),pre_hdr)
@@ -487,7 +484,7 @@ _h2_bad_test()!net|badh2 uses alloc io net:
  assert(_h2_reject(FT_PRIORITY,0,1,"\x00\x00\x00\x01\x10",false)&&_h2_reject(FT_HEADERS,FL_PRIORITY|FL_END_HEADERS,1,"\x00\x00\x00\x01\x10",false))
  assert(_h2_reject(FT_HEADERS,FL_PADDED|FL_END_HEADERS,1,"\x01",false)&&_h2_reject(FT_GOAWAY,0,1,"12345678",false)&&_h2_reject(FT_GOAWAY,0,0,"1234",false)&&_h2_reject(FT_CONT,FL_END_HEADERS,1,"",false))
  // Header rules: uppercase, conn-specific, bad value, 101, pseudo after regular, trailer without END_STREAM, trailer with :status.
- eh=FL_END_HEADERS|FL_END_STREAM
+ eh byte=FL_END_HEADERS|FL_END_STREAM
  assert(_h2_bad_hdr(":status","200","X-Bad","1",eh,false)&&_h2_bad_hdr(":status","200","connection","close",eh,false)&&_h2_bad_hdr(":status","200","transfer-encoding","chunked",eh,false))
  assert(_h2_bad_hdr(":status","200","x-v","bad\r\nv",eh,false)&&_h2_bad_hdr(":status","101","","",eh,false)&&_h2_bad_hdr("x-a","1",":status","200",eh,false))
  assert(_h2_bad_hdr("x-tr","1","","",FL_END_HEADERS,true)&&_h2_bad_hdr(":status","200","","",eh,true))

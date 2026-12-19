@@ -248,10 +248,10 @@ collect_defer_closes(sm *Sema, s, n uint, out *Vec<uint>) uses alloc:
 
 _is_div_call(sm *Sema, id uint) bool:
  if id >= sm.ctx.exprs.len: return false
- ex = sm.ctx.exprs[id]
- if ex.kind != EK_CALL: return false
- cei = sm.einfo[ex.a]
- cei.rk == RK_BUILTIN && (cei.r1 == BI_TRAP || cei.r1 == BI_EXIT)
+ ex = sm.ctx.exprs[id]; if ex.kind != EK_CALL: return false
+ cei = sm.einfo[ex.a]; if cei.rk != RK_BUILTIN: return false
+ if cei.r1 == BI_TRAP || cei.r1 == BI_EXIT: return true
+ cei.r1 == BI_ASSERT && ex.ival == 1 && !sm.ctx.cargs[ex.d].has_name && sm.ctx.exprs[sm.ctx.cargs[ex.d].val].kind == EK_BOOL && !sm.ctx.exprs[sm.ctx.cargs[ex.d].val].flag
 
 _if_exits(sm *Sema, id uint, value bool) bool:
  ctx = sm.ctx; d = ctx.ifs[id]
@@ -346,6 +346,7 @@ check_glob_fs(sm *Sema, gi, eff uint, called_ext bool) uses alloc mem io:
 check_freestanding(sm *Sema, freestanding bool) uses alloc mem io:
  if !freestanding: return
  for fi..sm.fns.len:
+  if drop_plan.is_helper(sm, fi): continue
   f = sm.fns[fi]; ef = if f.is_test: f.inf_eff else: fn_eff(f); bad = ef & FS_FORBID
   if bad != 0:
    msg = trust { join3(&sm.ctx.sp, join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' uses disallowed effect(s) '"), fmt_eff(&sm.ctx.sp, bad), "' in --freestanding mode") }
@@ -447,7 +448,7 @@ clear_strmap(m *map.StrMap):
 // In generic functions, only effects arising solely from type-dependent drops pass through.
 apply_effects(fc *chk.FnCtx,fid uint,drop bool):
  f=fc.sm.fns[fid]; all=fn_eff(f)
- if fc.fn_id==NO || !fc.sm.fns[fc.fn_id].is_mono || fc.in_probe { fc.eff|=all; return }
+ if fc.fn_id==NO || !fc.sm.fns[fc.fn_id].is_mono || fc.sm.fns[fc.fn_id].sub_n==0 || fc.in_probe { fc.eff|=all; return }
  derived=if drop: all else: f.drop_eff
  fc.eff|=all & (~derived)
  fc.drop_eff|=if fc.in_trust: derived & (~EFF_MEM) else: derived
@@ -458,14 +459,14 @@ propagate_effects(fc *chk.FnCtx):
   chg = false
   for fi..sm.fns.len:
    if fi >= fc.eff_head.len: continue
-   f=&sm.fns[fi]; cur=f.inf_eff; plain=cur & (~f.drop_eff); ei=fc.eff_head[fi]
+   f=&sm.fns[fi]; cur=f.inf_eff; plain=cur & (~f.drop_eff); ei=fc.eff_head[fi]; mono=f.is_mono && f.sub_n>0
    while ei!=NO:
     ed=fc.eff_edges[ei]; cal=&sm.fns[ed.callee]; ef=fn_eff(*cal)
     if ed.in_trust: ef &= ~EFF_MEM
     cur|=ef
-    if f.is_mono && !ed.drop: plain|=ef & (~cal.drop_eff)
+    if mono && !ed.drop: plain|=ef & (~cal.drop_eff)
     ei=ed.next
-   if f.is_mono:
+   if mono:
     only=cur & (~(plain|f.decl_eff))
     if only!=f.drop_eff { f.drop_eff=only; chg=true }
    if cur!=f.inf_eff { f.inf_eff=cur; chg=true }

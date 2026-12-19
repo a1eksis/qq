@@ -19,11 +19,10 @@ struct ResOut:
 
 ResOut.close() uses alloc: pkgs.close()
 
-_env_reg(sp *Pool) str uses io alloc mem:
- if v = os.env("QQ_REGISTRY"):
-  t = strip_trail_slash(str.trim(v))
-  if t.len > 0: return sp.dup(t)
- ""
+_env_reg(sp *Pool) str uses io alloc:
+ v = os.env("QQ_REGISTRY") else return ""
+ t = strip_trail_slash(str.trim(v))
+ if t.len > 0: sp.dup(t) else: ""
 
 _split_slash(s str, out *Vec<str>) uses alloc:
  i = 0
@@ -77,10 +76,10 @@ _matches_src(sp *Pool, root str, it QItem, locked_src str, reg_env str) bool use
  frag == join2(sp, pre, it.val)
 
 _cmp_ver(a str, b str) int:
- ac = if x = str.index_of_byte(a, '-'): a[..x] else: a
- ap = if x = str.index_of_byte(a, '-'): a[x + 1..] else: ""
- bc = if x = str.index_of_byte(b, '-'): b[..x] else: b
- bp = if x = str.index_of_byte(b, '-'): b[x + 1..] else: ""
+ ac = a; ap = ""
+ if x = str.index_of_byte(a, '-') { ac = a[..x]; ap = a[x + 1..] }
+ bc = b; bp = ""
+ if x = str.index_of_byte(b, '-') { bc = b[..x]; bp = b[x + 1..] }
  if ac.len > 0 && ac[0] == 'v': ac = ac[1..]
  if bc.len > 0 && bc[0] == 'v': bc = bc[1..]
  ia = 0; ib = 0
@@ -104,7 +103,7 @@ _cmp_ver(a str, b str) int:
  if ap.len > 0: return str.cmp(ap, bp)
  str.cmp(a, b)
 
-_dfs_cycle(pkgs const *Vec<LockedPkg>, pm *map.StrMap, idx uint, col *Vec<uint>, err *str) bool uses alloc mem:
+_dfs_cycle(pkgs const *Vec<LockedPkg>, pm *map.StrMap, idx uint, col *Vec<uint>, err *str) bool uses mem:
  col[idx] = 1
  nd = pkgs[idx].deps.len
  for i..nd:
@@ -132,7 +131,7 @@ _spec_from_locked(lp const *LockedPkg, name str) Dep:
  Dep{=name kind=SPEC_VER val=v}
 
 _reuse_cached(sp *Pool, root str, pin_idx uint, pins const *Vec<LockedPkg>, pmap *map.StrMap, q *Vec<QItem>, ro *ResOut, rmap *map.StrMap) bool uses io alloc mem:
- lp = &pins.ptr[pin_idx]
+ lp = &pins[pin_idx]
  if !pkg_cache.verify_cached(sp, lp.sha, &ro.err): return false
  cdir = pkg_cache.pkg_cache_dir(sp, lp.sha)
  eff = pkg_audit.audit_effects(sp, cdir, &ro.err)
@@ -151,13 +150,12 @@ _reuse_cached(sp *Pool, root str, pin_idx uint, pins const *Vec<LockedPkg>, pmap
   for di..lp.deps.len:
    dn = sp.dup(lp.deps[di])
    if cseen.has(dn): continue
-   if dli = pmap.get(dn):
-    ds = _spec_from_locked(&pins.ptr[dli], dn)
-    if ds.kind == SPEC_PATH { ro.err = "remote_path"; bad = true; break }
-    cseen.set(dn, 1); cnames.push(dn)
-    dv = sp.dup(ds.val); dr = sp.dup(ds.rev)
-    q.push(QItem{name=dn kind=ds.kind val=dv rev=dr from_dir=root direct=false allow_path=false})
-   else { ro.err = join2(sp, "lock_missing_dep:", dn); bad = true; break }
+   dli = pmap.get(dn) else { ro.err = join2(sp, "lock_missing_dep:", dn); bad = true; break }
+   ds = _spec_from_locked(&pins[dli], dn)
+   if ds.kind == SPEC_PATH { ro.err = "remote_path"; bad = true; break }
+   cseen.set(dn, 1); cnames.push(dn)
+   dv = sp.dup(ds.val); dr = sp.dup(ds.rev)
+   q.push(QItem{name=dn kind=ds.kind val=dv rev=dr from_dir=root direct=false allow_path=false})
  if bad { cnames.close(); return false }
  sort_strs(&cnames); dedup_strs(&cnames)
  ln = sp.dup(lp.name); lv = sp.dup(lp.ver); ls = sp.dup(normalize_source(sp, lp.source)); lsh = sp.dup(lp.sha)
@@ -192,12 +190,12 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
   pi = ast.NO
   if use_pins:
    if li = pmap.get(it.name):
-    lp = &pins.ptr[li]
+    lp = &pins[li]
     if !pkg_cache.is_valid_sha256(lp.sha) { ro.err = "bad_lock_sha"; break }
     if _matches_src(sp, root, it, lp.source, reg_env): pi = li
     elif strict { ro.err = join2(sp, "drift:", it.name); break }
   if use_cache && pi != ast.NO && it.kind != SPEC_PATH:
-   lp = &pins.ptr[pi]
+   lp = &pins[pi]
    if fs.path_kind(pkg_cache.pkg_cache_dir(sp, lp.sha)) != fs.PK_MISSING:
     if !_reuse_cached(sp, root, pi, pins, &pmap, &q, &ro, &rmap): break
     continue
@@ -230,7 +228,7 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
    use vers = vec.new<IdxVer>()
    if !parse_index(sp, itxt, &vers, &ro.err): break
    if vers.len == 0 { ro.err = join2(sp, "no_versions:", it.name); break }
-   want = if it.val == "latest" && pi != ast.NO: _spec_from_locked(&pins.ptr[pi], it.name).val else: it.val
+   want = if it.val == "latest" && pi != ast.NO: _spec_from_locked(&pins[pi], it.name).val else: it.val
    ci = ast.NO
    if want == "latest":
     ci = 0
@@ -240,7 +238,7 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
     for vi..vers.len:
      if vers[vi].num == want { ci = vi; break }
    if ci == ast.NO { ro.err = join2(sp, "no_ver:", want); break }
-   ch = &vers.ptr[ci]
+   ch = &vers[ci]
    src_str = join3(sp, join2(sp, "registry:", base), "#", join3(sp, it.name, "@", ch.num))
    if pi != ast.NO && normalize_source(sp, pins[pi].source) != src_str { ro.err = join2(sp, "drift:", it.name); break }
    if ch.sha.len > 0 && exp_sha.len > 0 && ch.sha != exp_sha { ro.err = join2(sp, "sha_conflict:", it.name); break }
@@ -313,7 +311,7 @@ resolve_dep_dir(sp *Pool, root str, name str, verify bool, err *str) str uses io
  if li == ast.NO:
   if di != ast.NO: *err = "not_locked"
   return ""
- lp = &pkgs.ptr[li]
+ lp = &pkgs[li]
  if di != ast.NO:
   d = deps[di]
   it = QItem{name=d.name kind=d.kind val=d.val rev=d.rev from_dir=root direct=true allow_path=true}

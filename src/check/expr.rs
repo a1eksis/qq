@@ -69,9 +69,9 @@ impl Checker<'_> {
                     if ctx.report && bt != self.types.error {
                         self.diags.error("E116", span, format!("cannot index value of type '{}'", self.types.display(bt)));
                     }
-                    self.types.error
+                    self.failed_projection(ctx, bt)
                 });
-                if *checked { self.types.opt(et) } else { et }
+                if *checked && et != self.types.void { self.types.opt(et) } else { et }
             }
             Expr::Slice { base, start, end } => {
                 let bt = self.check_expr(arena, ctx, *base, None);
@@ -79,7 +79,8 @@ impl Checker<'_> {
                 if vb.is_none() && matches!(self.types.get(bt), Ty::Ptr { .. }) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
                 if let Some(s) = start { self.check_expr(arena, ctx, *s, Some(self.types.u64_)); }
                 if let Some(en) = end { self.check_expr(arena, ctx, *en, Some(self.types.u64_)); }
-                if bt == self.types.str_ { self.types.str_ } else {
+                if self.contains_void(bt) { self.value_error(ctx, span) }
+                else if bt == self.types.str_ { self.types.str_ } else {
                     let et = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt)).unwrap_or(self.types.u8_);
                     if exp_in == Some(self.types.str_) && et == self.types.u8_ { self.types.str_ } else {
                         if ctx.report && !ctx.in_trust && !ctx.declares_mem && (self.const_arr_exprs.contains(base) || self.is_const_lvalue(arena, ctx, *base)) {
@@ -178,7 +179,7 @@ impl Checker<'_> {
                 let is_c = self.is_const_lvalue(arena, ctx, *inner);
                 if !is_c { self.check_std_field_write(arena, ctx, *inner); }
                 if self.is_packed_unaligned_field(arena, *inner) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
-                self.types.ptr(is_c, it)
+                if self.contains_void(it) { self.value_error(ctx, span) } else { self.types.ptr(is_c, it) }
             }
             Expr::Deref(inner) => {
                 let it = self.check_expr(arena, ctx, *inner, None);
@@ -186,7 +187,7 @@ impl Checker<'_> {
                     if ctx.report && it != self.types.error {
                         self.diags.error("E116", span, format!("cannot dereference non-pointer type '{}'", self.types.display(it)));
                     }
-                    self.types.error
+                    self.failed_projection(ctx, it)
                 }
             }
             Expr::GenericRef { base, type_args } => self.check_generic_ref(arena, ctx, id, *base, type_args, as_callee),
@@ -306,7 +307,7 @@ impl Checker<'_> {
     fn check_field(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, base: ExprId, name: &str, exp: (Option<TyId>, u8)) -> TyId {
         let (span, as_callee) = (arena.get_expr(id).1, exp.1 & MODE_CALLEE != 0);
         if (name == "size" || name == "align" || name == "has_close") && let Some(ty) = self.resolve_type_expr_node(arena, ctx, base) {
-            if name == "has_close" { let h = u64::from(self.lookup_close_fn(ty, span, false).is_some()); if ctx.report { self.expr_res.insert(id, ExprRes::Const(h)); } return self.types.bool_; }
+            if name == "has_close" { let h = u64::from(self.has_close(ty)); if ctx.report { self.expr_res.insert(id, ExprRes::Const(h)); } return self.types.bool_; }
             if ctx.report { let r = self.size_align_res(ty, name == "size"); self.expr_res.insert(id, r); }
             return self.types.u64_;
         }
@@ -348,14 +349,14 @@ impl Checker<'_> {
             }
         }
         if (name == "size" || name == "align" || name == "has_close") && bt != self.types.error {
-            if name == "has_close" { let h = u64::from(self.lookup_close_fn(bt, span, false).is_some()); if ctx.report { self.expr_res.insert(id, ExprRes::Const(h)); } return self.types.bool_; }
+            if name == "has_close" { let h = u64::from(self.has_close(bt)); if ctx.report { self.expr_res.insert(id, ExprRes::Const(h)); } return self.types.bool_; }
             if ctx.report { let r = self.size_align_res(bt, name == "size"); self.expr_res.insert(id, r); }
             return self.types.u64_;
         }
         if ctx.report && bt != self.types.error {
             self.suggest_member(ctx, span, bt, name, false);
         }
-        self.types.error
+        self.failed_projection(ctx, bt)
     }
 
     pub(super) fn check_cmp_signs(&mut self, ctx: &FnCtx, lt: TyId, rt: TyId, span: Span) {
@@ -450,6 +451,7 @@ impl Checker<'_> {
             if elem_exp.is_none() && self.types.can_widen(et, t) { et = t; }
             else { self.check_compat_expr(ctx, el, t, et, arena.get_expr(el).1); }
         }
+        if ctx.report && et == self.types.void { return self.value_error(ctx, arena.get_expr(first).1); }
         let et_in = self.types.unwrap_opts(et);
         if ctx.report && !ctx.in_trust && !ctx.declares_mem && matches!(self.types.get(et_in), Ty::Slice(_) | Ty::Bytes) {
             for &el in elems {

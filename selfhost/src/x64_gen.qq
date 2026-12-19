@@ -9,6 +9,7 @@ struct X64Out:
  ok bool
  err str
  data Buf
+X64Out.close() uses alloc: data.close()
 
 struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid uint
 struct LoopCtx: brk_s, cnt_s, cbase uint
@@ -58,7 +59,7 @@ _init_gen(sm *Sema, release, is_win, is_raw, unchecked bool) XGen:
 
 _emit_reach_fns(g *XGen, entry uint, is_test bool):
  if !is_test && entry >= g.sm.fns.len { set_err(g, "x86_64 entry function not found"); return }
- r = reach.compute(g.sm, entry, is_test)
+ use r = reach.compute(g.sm, entry, is_test)
  if !g.unchecked { g.elid = verify.compute_elidable_live(g.sm.ctx, g.sm, &r.fn_live, false, !g.release) }
  goff = 0
  for gi..g.sm.globals.len:
@@ -77,8 +78,8 @@ _emit_reach_fns(g *XGen, entry uint, is_test bool):
  for fid..g.sm.fns.len:
   if !r.fn_live[fid]: continue
   g.fn_pos[fid] = g.a.pos(); _emit_fn(g, fid)
-  if g.err.len > 0 { r.close(); return }
- g.init_pos = g.a.pos(); _emit_init(g, &r.glob_live); r.close()
+  if g.err.len > 0: return
+ g.init_pos = g.a.pos(); _emit_init(g, &r.glob_live)
 
 _patch_all(g *XGen, rpos *Vec<uint>, trap_pos, chk_pos, code_vm, ro_vm, data_vm, iat_vm, bc_vm, ws_vm uint) bool:
  for i..g.a.fixes.len:
@@ -150,7 +151,7 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem
  _= g.a.patch_rel32(init_c, g.init_pos)
  raw_ok = (1 << RT_MEMMOVE) | (1 << RT_MEMSET) | (1 << RT_STR_EQ) | (1 << RT_SHA256_BLOCK)
  if (g.rt_used & (~raw_ok)) != 0: return _fail(&g, "x86_64-raw does not support OS runtime op")
- rpos = vec.with_cap<uint>(RT_COUNT)
+ use rpos = vec.with_cap<uint>(RT_COUNT)
  for _i..x64_asm.RT_COUNT: rpos.push(ast.NO)
  if (g.rt_used & (1 << RT_MEMMOVE)) != 0: rpos[RT_MEMMOVE] = emit_memmove(&g.a, false)
  if (g.rt_used & (1 << RT_MEMSET)) != 0: rpos[RT_MEMSET] = emit_memset(&g.a, false)
@@ -160,7 +161,6 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem
  ro_off = g.a.pos()
  glob_off = pool.align_u(ro_off + g.ro.len, 16)
  ok = _patch_all(&g, &rpos, 0, 0, 0, ro_off, glob_off, 0, 0, 0)
- rpos.close()
  if !ok: return _fail(&g, "x86_64-raw rel32 fixup overflow")
  tot = glob_off + g.glob_sz
  out = str.buf_with_cap(tot)

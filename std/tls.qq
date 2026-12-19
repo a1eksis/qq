@@ -323,7 +323,7 @@ _parse_ch_inner(rec str,cfg *TlsConfig) bool uses alloc:
 /// Parses a raw TLS record (or bare `0x01` Handshake message) into `TlsConfig` (borrows `rec`).
 parse_client_hello(rec str) TlsConfig!badtls uses alloc:
  cfg=_empty_cfg("")
- if !_parse_ch_inner(rec,&cfg) { cfg.close(); fail badtls }
+ _parse_ch_inner(rec,&cfg) else { cfg.close(); fail badtls }
  cfg
 
 _push_dec_list(b *str.Buf,v *vec.Vec<half>) uses alloc:
@@ -428,20 +428,20 @@ test "tls ClientHello, ServerHello, Alert, Cert, GREASE, JA3, JA4":
  use m0=_md5_hex(""); use m1=_md5_hex("abc")
  assert(m0.as_str()=="d41d8cd98f00b204e9800998ecf8427e"&&m1.as_str()=="900150983cd24fb0d6963f7d28e17f72")
  assert(is_grease(0x0a0a)&&is_grease(0xfafa)&&!is_grease(0x0a1a)&&!is_grease(0x1301))
- use cfg=default_config("example.com"); cfg.add_raw_ext(EXT_ALPS as half,"\x00\x03\x02h2")
- cfg.ext_order.push(EXT_ALPS as half); cfg.set_padding(512)
+ use cfg=default_config("example.com"); cfg.add_raw_ext(EXT_ALPS,"\x00\x03\x02h2")
+ cfg.ext_order.push(EXT_ALPS); cfg.set_padding(512)
  rnd byte[32]; sid byte[32]; ks byte[32]; for i..32 { rnd[i]=i as byte; sid[i]=(i+1) as byte; ks[i]=(i+2) as byte }
  use wire=encode_client_hello(&cfg,rnd[..],sid[..],ks[..])?; assert(wire.len==5+512&&wire[0]==0x16)
  use parsed=parse_client_hello(wire.as_str())?
- assert(parsed.sni=="example.com"&&parsed.ciphers.len==9&&parsed.ciphers[0]==0x1301&&parsed.alpn.len==2&&parsed.alpn[0]=="h2"&&parsed.alpn[1]=="http/1.1"&&parsed.key_share_groups.len==1&&parsed.key_share_groups[0]==29&&(_raw_ext(&parsed,EXT_ALPS as half) ?? "")=="\x00\x03\x02h2")
+ assert(parsed.sni=="example.com"&&parsed.ciphers.len==9&&parsed.ciphers[0]==0x1301&&parsed.alpn.len==2&&parsed.alpn[0]=="h2"&&parsed.alpn[1]=="http/1.1"&&parsed.key_share_groups.len==1&&parsed.key_share_groups[0]==29&&(_raw_ext(&parsed,EXT_ALPS) ?? "")=="\x00\x03\x02h2")
  use j4=ja4_str(&parsed,false,false); use j4q=ja4_str(&parsed,true,true)
  assert(str.starts_with(j4.as_str(),"t13d0913h2_")&&j4.len==36&&str.starts_with(j4q.as_str(),"q13i0913h2_"))
  /// Custom cipher/ext/sig_alg/group ordering, multi-GREASE (Chrome-style), no-SNI JA3/JA4 parity, raw_ext override, dup key_share rejection.
  use gcfg=default_config("a.io"); gcfg.set_grease(true,7)
- gcfg.ciphers.push(EXT_GREASE as half); gcfg.ext_order.push(EXT_GREASE as half); gcfg.groups.push(EXT_GREASE as half); gcfg.versions.push(EXT_GREASE as half)
- gks half[2]=[EXT_GREASE as half,GRP_X25519 as half]; gcfg.set_key_shares(gks[..])
- gcfg.add_raw_ext(EXT_ALPS as half,"old"); gcfg.add_raw_ext(EXT_ALPS as half,"new")
- assert((_raw_ext(&gcfg,EXT_ALPS as half) ?? "")=="new")
+ gcfg.ciphers.push(EXT_GREASE); gcfg.ext_order.push(EXT_GREASE); gcfg.groups.push(EXT_GREASE); gcfg.versions.push(EXT_GREASE)
+ gks half[2]=[EXT_GREASE,GRP_X25519]; gcfg.set_key_shares(gks[..])
+ gcfg.add_raw_ext(EXT_ALPS,"old"); gcfg.add_raw_ext(EXT_ALPS,"new")
+ assert((_raw_ext(&gcfg,EXT_ALPS) ?? "")=="new")
  use w2=encode_client_hello(&gcfg,rnd[..],sid[..0],ks[..])?; use p2=parse_client_hello(w2.as_str())?
  assert(p2.grease&&is_grease(p2.ciphers[9])&&is_grease(p2.groups[3])&&is_grease(p2.versions[2])&&p2.key_share_groups.len==2&&is_grease(p2.key_share_groups[0]))
  use d0=default_config("a.io")
@@ -462,7 +462,7 @@ test "tls ClientHello, ServerHello, Alert, Cert, GREASE, JA3, JA4":
  ec.clear_alpn(); ec.add_alpn("\xab\xcd"); ec.client_ver=0x0300; ec.sig_algs.push(0x0403)
  use ej2=ja4_str(&ec,false,false); assert(ej2.as_str()=="ts3i0000ad_000000000000_000000000000")
  use minc=default_config(""); minc.groups.clear(); minc.versions.clear(); minc.sig_algs.clear(); minc.ec_formats.clear(); minc.psk_modes.clear(); minc.clear_alpn()
- minc.ext_order.push(EXT_PADDING as half); minc.set_padding(256)
+ minc.ext_order.push(EXT_PADDING); minc.set_padding(256)
  use wm=encode_client_hello(&minc,rnd[..],sid[..0],ks[..32])?; assert(wm.len==5+256)
  use pm=parse_client_hello(wm.as_str())?; assert(pm.sni==""&&pm.groups.len==0&&pm.versions.len==0)
  // Rejections: SNI >255B/NUL, ALPN empty/>255B, pad_to>16384, bad key_share, dup ext, trailing byte, non-zero padding, empty SNI ext, rl>16384.
@@ -473,13 +473,13 @@ test "tls ClientHello, ServerHello, Alert, Cert, GREASE, JA3, JA4":
  use alpn256=default_config("a.io"); alpn256.clear_alpn(); alpn256.add_alpn(big256.as_str())
  assert(_enc_bad(&alpn0,rnd[..],sid[..0],ks[..])&&_enc_bad(&alpn256,rnd[..],sid[..0],ks[..]))
  cfg.set_padding(1_000_000); assert(_enc_bad(&cfg,rnd[..],sid[..0],ks[..])); cfg.set_padding(0); assert(_enc_bad(&cfg,rnd[..],sid[..0],ks[..30]))
- cfg.ext_order.push(EXT_EMS as half); use wdup=encode_client_hello(&cfg,rnd[..],sid[..0],ks[..])?; assert(_tls_bad(wdup.as_str()))
+ cfg.ext_order.push(EXT_EMS); use wdup=encode_client_hello(&cfg,rnd[..],sid[..0],ks[..])?; assert(_tls_bad(wdup.as_str()))
  use d1=default_config("x.io"); use w1=encode_client_hello(&d1,rnd[..],sid[..0],ks[..])?; w1.push_byte(0); assert(_tls_bad(w1.as_str()))
  use bsni=str.buf_new(); bsni.push("\x01\x00\x00\x34\x03\x03"); for _..32 { bsni.push_byte(0) }; bsni.push("\x00\x00\x02\x13\x01\x01\x00\x00\x09\x00\x00\x00\x05\x00\x03\x00\x00\x00"); assert(_tls_bad(bsni.as_str()))
  use bpad=str.buf_new(); bpad.push("\x01\x00\x00\x30\x03\x03"); for _..32 { bpad.push_byte(0) }; bpad.push("\x00\x00\x02\x13\x01\x01\x00\x00\x05\x00\x15\x00\x01\x01"); assert(_tls_bad(bpad.as_str()))
  assert(_tls_bad("")&&_tls_bad("\x16\x03\x01\x40\x01\x01\x00\x00\x00")&&_tls_bad("\x16\x03\x01\x00\x20\x01")&&_tls_bad("\x17\x03\x03\x00\x01a"))
  // Alert, ServerHello (TLS 1.3 + HRR + truncated), and Certificate (TLS 1.2/1.3 + truncated) parsing.
- if al=parse_alert("\x15\x03\x03\x00\x02\x02\x28") { lv,dc=al; assert(lv==2&&dc==40) } else: assert(false)
+ lv,dc=parse_alert("\x15\x03\x03\x00\x02\x02\x28") else { assert(false); return }; assert(lv==2&&dc==40)
  if _=parse_alert("\x15\x03\x03\x00\x01\x02") { assert(false) }; if _=parse_alert("\x15\x03\x03\x00\x02\x09\x28") { assert(false) }; if _=parse_record("\x16\x03\x03\x40\x01") { assert(false) }
  use shb=str.buf_new(); shb.push("\x16\x03\x03\x00\x3a\x02\x00\x00\x36\x03\x03"); for _..32 { shb.push_byte(1) }
  shb.push("\x00\x13\x01\x00\x00\x0e\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x04\x00\x1d\x00\x00"); assert(_sh_bad(shb.as_str()))

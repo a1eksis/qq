@@ -67,12 +67,13 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
    av = fc.sm.ctx.cargs[ex.d + i].val
    at = check_expr(fc, av, pt)
    if i + 1 < ex.ival: fstr.guard_arg(fc, av, ex.d + i + 1, ex.d + ex.ival)
-   if pt != NO: _=check_iface_box(fc, av, at, pt, ex.file, ex.line, ex.col)
+   if pt != NO: _check_arg(fc,av,at,pt,&ex)
   if fc.report && ex.ival != cty.b: err_code(fc.sm.ctx, "E111", ex.file, ex.line, ex.col, if cty.kind == K_CLOSURE: "wrong argument count calling closure" else: "wrong argument count calling function pointer")
   if cty.kind == K_CLOSURE { fc.eff |= clos_eff(cty); return clos_ret(cty) }
   return cty.c
  if fc.report&&ct!=T_ERR: err_code(fc.sm.ctx,"E110",ex.file,ex.line,ex.col,"cannot call a non-function value")
- check_args_err(fc,ex)
+ _=check_args_err(fc,ex)
+ infer.projection(fc,ct)
 
 check_args_err(fc *chk.FnCtx, ex Expr) uint uses alloc mem io:
  for i..ex.ival: _=check_expr(fc, fc.sm.ctx.cargs[ex.d + i].val, NO)
@@ -136,7 +137,8 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
      return finish_fn_call(fc,id,ex,mfid)
    else: targs.close()
    if fc.report&&bt!=T_ERR&&fc.sm.ctx.errs==before: suggest.member(fc,ce,bt,true)
-   return check_args_err(fc,ex)
+   _=check_args_err(fc,ex)
+   return infer.projection(fc,bt)
  targs.close()
  ct=check_expr_m(fc,ex.a,NO,1)
  if fc.report&&ct!=T_ERR:
@@ -145,6 +147,10 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
    err_code(fc.sm.ctx,"E110",ce.file,ce.line,ce.col,"cannot call a non-function value")
   else: err_code(fc.sm.ctx,"E111",ce.file,ce.line,ce.col,"non-generic call takes no type arguments")
  check_args_err(fc,ex)
+
+_check_arg(fc *chk.FnCtx, id, actual, expected uint, ex *Expr):
+ if fc.report && infer.contains_void(fc.sm,actual): _=infer.value_error(fc,id)
+ else: _=check_iface_box(fc,id,actual,expected,ex.file,ex.line,ex.col)
 
 _check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str):
  sm = fc.sm; ci = sm.einfo[ex.a]; k = ci.rk
@@ -179,7 +185,7 @@ _check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str):
   else:
    vt = check_expr(fc, ca.val, pt)
    if i + 1 < ex.ival && k != RK_ENUM_VAL: fstr.guard_arg(fc, ca.val, ex.d + i + 1, ex.d + ex.ival)
-   if pt != NO: _=check_iface_box(fc, ca.val, vt, pt, ex.file, ex.line, ex.col)
+   if pt != NO: _check_arg(fc,ca.val,vt,pt,&ex)
  if allow_def && ex.ival < n:
   coll.materialize_defaults(fc, id, ex, ci.r1, ps, n, &os, bad_arg)
  sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = n

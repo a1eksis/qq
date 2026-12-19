@@ -241,7 +241,9 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
   if a64_inl.try_emit_csel(g, ex.a, ei.ty): return
   if is_scalar(g.sm, ei.ty) { a64_stmt.emit_if_val(g, ex.a, NO, ei.ty); return }
   d = if dst != 0: dst else: alloc_tmp_ty(g, ei.ty)
-  a64_opt4.emit_zero_fp(g, d, g.sm.ty_size(ei.ty))
+  ifd = g.sm.ctx.ifs[ex.a]
+  nz = ifd.el_n == 0 && ifd.eb_n > 0 && ifd.th_n > 0 && g.sm.ctx.stmts[g.sm.ctx.ids[ifd.th_s + ifd.th_n - 1]].kind == SK_EXPR && g.sm.ctx.stmts[g.sm.ctx.ids[ifd.eb_s + ifd.eb_n - 1]].kind == SK_EXPR
+  if !nz: a64_opt4.emit_zero_fp(g, d, g.sm.ty_size(ei.ty))
   a64_stmt.emit_if_val(g, ex.a, d, ei.ty); if dst == 0 { fp_addr(g, 0, d) }; return
  if k == EK_MATCH:
   if ei.ty == T_VOID { a64_stmt.emit_match_val(g, ex.a, ex.b, ex.c, 0, T_VOID); return }
@@ -321,11 +323,9 @@ emit_bin_op(g *AGen, op, ty uint) uses alloc:
 _emit_bin(g *AGen, eid uint, ex Expr, ty uint):
  op = ex.a
  if op == BO_LAND || op == BO_LOR:
-  emit_val(g, ex.b, 0)
-  j_sc = g.a.reserve()
-  emit_val(g, ex.c, 0)
-  if op == BO_LAND: g.a.patch_cbz_here(j_sc, 0) else: g.a.patch_cbnz_here(j_sc, 0)
-  return
+  b0 = g.brs.len; a64_opt2.emit_br_list(g, eid, false)
+  g.a.movz(0, 1, 0); j_e = g.a.reserve()
+  a64_opt.patch_br_list_here(g, b0); g.a.movz(0, 0, 0); g.a.patch_b_here(j_e); return
  lt = g.sm.einfo[ex.b].ty; rt = g.sm.einfo[ex.c].ty
  if (op == BO_EQ || op == BO_NE) && g.sm.is_str_like(lt) && g.sm.is_str_like(rt):
   a64_opt4.emit_str_eq(g, op, ex.b, ex.c); return

@@ -106,7 +106,7 @@ _ew_int(g *CGen, ty, v uint) uses alloc mem:
  if ty == T_U32 && v <= 0xffffffff { ewu(g, v); ewb(g, 'U'); return }
  ew(g, "(("); ew(g, cty(g, ty)); ewb(g, ')'); ewu(g, v); ew(g, "ULL)")
 
-_const_u64(sm *Sema, eid, bits uint) uint:
+const_u64(sm *Sema, eid, bits uint) uint:
  ex = &sm.ctx.exprs[eid]; ei = &sm.einfo[eid]
  v = 0 as uint
  if ei.rk == RK_CONST:
@@ -316,6 +316,15 @@ emit_expr(g *CGen, eid uint) uses alloc mem:
   w(g, "\n}\n"); ew_tm(g, tm); return
  ewb(g, '0')
 
+_is_pure_rhs(g *CGen, eid uint) bool:
+ if is_pure_expr(g, eid): return true
+ ex = g.sm.ctx.exprs[eid]
+ if ex.kind == EK_BINARY:
+  op = ex.a; bt = g.sm.tys[g.sm.einfo[eid].ty]
+  if (op == BO_DIV || op == BO_REM) && bt.kind == K_INT && !bt.flag && const_u64(g.sm, ex.c, bt.a) != 0: return _is_pure_rhs(g, ex.b)
+  if op != BO_LAND && op != BO_LOR && op != BO_DIV && op != BO_REM && !((op == BO_EQ || op == BO_NE) && g.sm.is_str_like(g.sm.einfo[ex.b].ty)): return _is_pure_rhs(g, ex.b) && _is_pure_rhs(g, ex.c)
+ false
+
 _emit_bin_bare(g *CGen, eid, op, eb, ec, ty uint, wrap bool):
  if op == BO_LAND || op == BO_LOR:
   if can_inline_c(g, ec):
@@ -328,7 +337,7 @@ _emit_bin_bare(g *CGen, eid, op, eb, ec, ty uint, wrap bool):
   w_tm(g, tm); wb(g, '='); eb_flush(g, mr); w(g, ";\n}\n}\n"); ew_tm(g, tm); return
  lt = trust { g.sm.einfo.ptr[eb].ty }; rt = trust { g.sm.einfo.ptr[ec].ty }
  ltm = NO
- if trust { g.sm.ctx.exprs.ptr[eb].kind } > EK_NONE && !is_pure_expr(g, ec):
+ if trust { g.sm.ctx.exprs.ptr[eb].kind } > EK_NONE && !_is_pure_rhs(g, ec):
   m = g.eb.len; emit_expr(g, eb); ltm = next_tmp(g)
   w(g, cty(g, lt)); wb(g, ' '); w_tm(g, ltm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
  if (op == BO_EQ || op == BO_NE) && g.sm.is_str_like(lt) && g.sm.is_str_like(rt):
@@ -350,7 +359,7 @@ _emit_bin_bare(g *CGen, eid, op, eb, ec, ty uint, wrap bool):
   ewb(g, '('); ew(g, uc); ew(g, ")("); emit_expr(g, ec); ew(g, ")))"); return
  if t.kind == K_INT && (op == BO_DIV || op == BO_REM):
   if !t.flag:
-   k = _const_u64(g.sm, ec, t.a)
+   k = const_u64(g.sm, ec, t.a)
    if k != 0:
     wt = if t.a == 64: "uint64_t" else: "uint32_t"
     sfx = if t.a == 64: "ULL))" else: "U))"
@@ -472,3 +481,20 @@ _emit_catch(g *CGen, ex Expr, ei ExprInfo):
   w(g, "}\n")
  w(g, "}\n")
  if out_id != NO: ew_tm(g, out_id)
+
+reassoc_scan(g *CGen, eid, lid, d uint) uint:
+ if d >= 16: return 0
+ ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; k = ex.kind
+ if k == EK_INT || k == EK_BOOL || k == EK_CHAR: return 1
+ if k == EK_IDENT { if ei.rk == RK_CONST: return 1; if ei.rk == RK_LOCAL: return if ei.r1 == lid: 2 else: 1; return 0 }
+ if k == EK_UNARY && (ex.a == UO_NEG || ex.a == UO_BNOT || ex.a == UO_NOT): return reassoc_scan(g, ex.b, lid, d + 1)
+ if k == EK_CAST { ft = g.sm.tys[g.sm.einfo[ex.b].ty]; dt = g.sm.tys[ei.ty]; return if ft.kind == K_INT && dt.kind == K_INT: reassoc_scan(g, ex.b, lid, d + 1) else: 0 }
+ if k == EK_BINARY:
+  op = ex.a; bt = g.sm.tys[ei.ty]
+  if bt.kind != K_INT: return 0
+  if op == BO_DIV || op == BO_REM { if bt.flag || const_u64(g.sm, ex.c, bt.a) == 0: return 0 }
+  elif op != BO_ADD && op != BO_SUB && op != BO_MUL && op != BO_AND && op != BO_OR && op != BO_XOR && op != BO_SHL && op != BO_SHR: return 0
+  lb = reassoc_scan(g, ex.b, lid, d + 1); if lb == 0: return 0
+  rc = reassoc_scan(g, ex.c, lid, d + 1); if rc == 0: return 0
+  return if lb == 2 || rc == 2: 2 else: 1
+ 0

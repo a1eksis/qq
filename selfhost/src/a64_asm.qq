@@ -32,17 +32,15 @@ Asm.close() uses alloc:
 
 Asm.emit(w uint) uses alloc:
  if words.len == words.cap: words.reserve(1)
- trust { words.ptr[words.len] = (w & 0xffffffff) as word; words.len++ }
+ trust { n = words.len; words.ptr[n] = (w & 0xffffffff) as word; words.len = n + 1 }
 Asm.pos() uint: words.len
 Asm.nop() uses alloc: emit(0xd503201f)
 Asm.reserve() uint uses alloc:
- i = words.len
- emit(0xd503201f)
- i
+ if words.len == words.cap: words.reserve(1)
+ trust { n = words.len; words.ptr[n] = 0xd503201f as word; words.len = n + 1; n }
 Asm.reserve_pair() uint uses alloc:
- i = reserve()
- nop()
- i
+ if words.len + 2 > words.cap: words.reserve(2)
+ trust { n = words.len; words.ptr[n] = 0xd503201f as word; words.ptr[n + 1] = 0xd503201f as word; words.len = n + 2; n }
 Asm.add_fix(k, idx, a, b uint, tail bool) uses alloc:
  fixups.push(Fixup{kind=k idx=idx a=a b=b tail=tail})
  no_retarget = words.len
@@ -92,7 +90,7 @@ Asm.add_sub_const(rd, rn, n, sc uint, is_sub bool) uses alloc:
  bi = if is_sub: 0xd1000000 else: 0x91000000
  bx = if is_sub: 0xcb206000 else: 0x8b206000
  if n == 0:
-  if rd != rn: add_imm(rd, rn, 0)
+  if rd != rn: if rd != 31 && rn != 31: mov_reg(rd, rn) else: add_imm(rd, rn, 0)
  elif n <= 0xfff:
   emit(bi | (n << 10) | (rn << 5) | rd)
  elif (n & 0xfff) == 0 && (n >> 12) <= 0xfff:
@@ -105,23 +103,23 @@ Asm.add_sub_const(rd, rn, n, sc uint, is_sub bool) uses alloc:
   emit(bx | (sc << 16) | (rn << 5) | rd)
 
 Asm.rrr(op, rd, rn, rm uint) uses alloc: emit(op | (rm << 16) | (rn << 5) | rd)
-Asm.add(rd, rn, rm uint) uses alloc: rrr(0x8b000000, rd, rn, rm)
-Asm.sub(rd, rn, rm uint) uses alloc: rrr(0xcb000000, rd, rn, rm)
-Asm.adds(rd, rn, rm uint) uses alloc: rrr(0xab000000, rd, rn, rm)
-Asm.subs(rd, rn, rm uint) uses alloc: rrr(0xeb000000, rd, rn, rm)
-Asm.mul(rd, rn, rm uint) uses alloc: rrr(0x9b007c00, rd, rn, rm)
-Asm.umulh(rd, rn, rm uint) uses alloc: rrr(0x9bc07c00, rd, rn, rm)
-Asm.smulh(rd, rn, rm uint) uses alloc: rrr(0x9b407c00, rd, rn, rm)
-Asm.udiv(rd, rn, rm uint) uses alloc: rrr(0x9ac00800, rd, rn, rm)
-Asm.sdiv(rd, rn, rm uint) uses alloc: rrr(0x9ac00c00, rd, rn, rm)
-Asm.and_(rd, rn, rm uint) uses alloc: rrr(0x8a000000, rd, rn, rm)
-Asm.bic(rd, rn, rm uint) uses alloc: rrr(0x8a200000, rd, rn, rm)
-Asm.bic_w(rd, rn, rm uint) uses alloc: rrr(0x0a200000, rd, rn, rm)
-Asm.orr(rd, rn, rm uint) uses alloc: rrr(0xaa000000, rd, rn, rm)
-Asm.eor(rd, rn, rm uint) uses alloc: rrr(0xca000000, rd, rn, rm)
-Asm.lslv(rd, rn, rm uint) uses alloc: rrr(0x9ac02000, rd, rn, rm)
-Asm.lsrv(rd, rn, rm uint) uses alloc: rrr(0x9ac02400, rd, rn, rm)
-Asm.asrv(rd, rn, rm uint) uses alloc: rrr(0x9ac02800, rd, rn, rm)
+Asm.add(rd, rn, rm uint) uses alloc: emit(0x8b000000 | (rm << 16) | (rn << 5) | rd)
+Asm.sub(rd, rn, rm uint) uses alloc: emit(0xcb000000 | (rm << 16) | (rn << 5) | rd)
+Asm.adds(rd, rn, rm uint) uses alloc: emit(0xab000000 | (rm << 16) | (rn << 5) | rd)
+Asm.subs(rd, rn, rm uint) uses alloc: emit(0xeb000000 | (rm << 16) | (rn << 5) | rd)
+Asm.mul(rd, rn, rm uint) uses alloc: emit(0x9b007c00 | (rm << 16) | (rn << 5) | rd)
+Asm.umulh(rd, rn, rm uint) uses alloc: emit(0x9bc07c00 | (rm << 16) | (rn << 5) | rd)
+Asm.smulh(rd, rn, rm uint) uses alloc: emit(0x9b407c00 | (rm << 16) | (rn << 5) | rd)
+Asm.udiv(rd, rn, rm uint) uses alloc: emit(0x9ac00800 | (rm << 16) | (rn << 5) | rd)
+Asm.sdiv(rd, rn, rm uint) uses alloc: emit(0x9ac00c00 | (rm << 16) | (rn << 5) | rd)
+Asm.and_(rd, rn, rm uint) uses alloc: emit(0x8a000000 | (rm << 16) | (rn << 5) | rd)
+Asm.bic(rd, rn, rm uint) uses alloc: emit(0x8a200000 | (rm << 16) | (rn << 5) | rd)
+Asm.bic_w(rd, rn, rm uint) uses alloc: emit(0x0a200000 | (rm << 16) | (rn << 5) | rd)
+Asm.orr(rd, rn, rm uint) uses alloc: emit(0xaa000000 | (rm << 16) | (rn << 5) | rd)
+Asm.eor(rd, rn, rm uint) uses alloc: emit(0xca000000 | (rm << 16) | (rn << 5) | rd)
+Asm.lslv(rd, rn, rm uint) uses alloc: emit(0x9ac02000 | (rm << 16) | (rn << 5) | rd)
+Asm.lsrv(rd, rn, rm uint) uses alloc: emit(0x9ac02400 | (rm << 16) | (rn << 5) | rd)
+Asm.asrv(rd, rn, rm uint) uses alloc: emit(0x9ac02800 | (rm << 16) | (rn << 5) | rd)
 Asm.madd(rd, rn, rm, ra uint) uses alloc: emit(0x9b000000 | (rm << 16) | (ra << 10) | (rn << 5) | rd)
 Asm.msub(rd, rn, rm, ra uint) uses alloc: emit(0x9b008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd)
 Asm.neg(rd, rm uint) uses alloc: emit(0xcb0003e0 | (rm << 16) | rd)

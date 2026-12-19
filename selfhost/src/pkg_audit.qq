@@ -7,15 +7,12 @@ eff_bit(name str) uint:
  if name == "trust": return EFF_TRUST
  tys.eff_bit(name)
 
-_decl_eff_bit(name str) uint:
- tys.eff_bit(name)
-
-_eff_add(sb *Buf, m uint, bit uint, nm str) uses alloc mem:
+_eff_add(sb *Buf, m, bit uint, nm str) uses alloc:
  if (m & bit) == 0: return
  if sb.len > 0: sb.push_byte(' ')
  sb.push(nm)
 
-eff_fmt(sp *Pool, mask uint) str uses alloc mem:
+eff_fmt(sp *Pool, mask uint) str uses alloc:
  if mask == 0: return "pure"
  sb = str.buf_new()
  _eff_add(&sb, mask, EFF_ALLOC, "alloc")
@@ -29,7 +26,7 @@ eff_fmt(sp *Pool, mask uint) str uses alloc mem:
  _eff_add(&sb, mask, EFF_TRUST, "trust")
  sp.take(&sb)
 
-eff_parse_list(s str, sep byte, ok *bool) uint uses mem:
+eff_parse_list(s str, sep byte, ok *bool) uint:
  *ok = true
  mask = 0
  i = 0
@@ -46,73 +43,69 @@ eff_parse_list(s str, sep byte, ok *bool) uint uses mem:
 
 _collect_qq(sp *Pool, dir str, out *Vec<str>, err *str) bool uses io alloc mem:
  if !pkg_cache.require_real_dir(sp, dir, err): return false
- dl = fs.list_dir(dir) !_:
+ use dl = fs.list_dir(dir) !_:
   *err = "readdir"; return false
- ok = true
  for i..dl.names.len:
   nm = dl.names[i]
-  if pkg_cache.is_ignored(nm) || nm == "." || nm == "..": continue
+  if pkg_cache.is_ignored(nm) || nm in ".", "..": continue
   p = pkg_cache.join_raw(sp, dir, nm)
   k = fs.path_kind(p)
-  if k == fs.PK_DIR:
-   if !_collect_qq(sp, p, out, err) { ok = false; break }
-  elif k == fs.PK_FILE:
-   if str.ends_with(nm, ".qq"): out.push(p)
-  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", p); ok = false; break }
-  else { *err = join2(sp, "non_regular:", p); ok = false; break }
- dl.close()
- ok
+  if k == fs.PK_DIR { if !_collect_qq(sp, p, out, err): return false }
+  elif k == fs.PK_FILE { if str.ends_with(nm, ".qq"): out.push(p) }
+  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", p); return false }
+  else { *err = join2(sp, "non_regular:", p); return false }
+ true
 
 _bi_eff(nm str) uint:
  if nm == "sys_poll": return EFF_NET
  builtin_effects(builtin_id(nm))
 
 builtin_effects(b uint) uint:
- if b == 0 || b == BI_SIZEOF || b == BI_ALIGNOF || b == BI_CAST || b == BI_ASSERT || b == BI_ALIGN_UP: return 0
+ if b in 0, BI_SIZEOF, BI_ALIGNOF, BI_CAST, BI_ASSERT, BI_ALIGN_UP: return 0
  if b == BI_ASM_U32: return EFF_MMIO
- if b == BI_LOAD || b == BI_STORE || b == BI_MEMZERO || b == BI_MEMCPY || b == BI_SHA256_BLOCK: return EFF_MEM
- if b == BI_ALLOC || b == BI_REALLOC || b == BI_FREE: return EFF_ALLOC | EFF_MEM
- if b == BI_WRITE_FD || b == BI_READ_FD || b == BI_RUN_PROC || b == BI_SYS_RANDOM: return EFF_IO | EFF_MEM
- if b == BI_READ_DIR || b == BI_REALPATH: return EFF_IO | EFF_ALLOC
- if b == BI_CPU_COUNT || (b >= BI_PUTS && b <= BI_EXIT) || (b >= BI_PATH_KIND && b <= BI_GETPID): return EFF_IO
- if b >= BI_AT_LOAD && b <= BI_AT_CAS: return EFF_MEM | EFF_SYNC
- if b == BI_MU_NEW || b == BI_MU_FREE || b == BI_CV_NEW || b == BI_CV_FREE: return EFF_ALLOC | EFF_SYNC | EFF_MEM
+ if b in BI_LOAD, BI_STORE, BI_MEMZERO, BI_MEMCPY, BI_SHA256_BLOCK: return EFF_MEM
+ if b in BI_ALLOC, BI_REALLOC, BI_FREE: return EFF_ALLOC | EFF_MEM
+ if b in BI_WRITE_FD, BI_READ_FD, BI_RUN_PROC, BI_SYS_RANDOM: return EFF_IO | EFF_MEM
+ if b in BI_READ_DIR, BI_REALPATH: return EFF_IO | EFF_ALLOC
+ if b == BI_CPU_COUNT || (BI_PUTS <= b <= BI_EXIT) || (BI_PATH_KIND <= b <= BI_GETPID): return EFF_IO
+ if BI_AT_LOAD <= b <= BI_AT_CAS: return EFF_MEM | EFF_SYNC
+ if b in BI_MU_NEW, BI_MU_FREE, BI_CV_NEW, BI_CV_FREE: return EFF_ALLOC | EFF_SYNC | EFF_MEM
  if b == BI_SLEEP_NS: return EFF_SYNC
- if b == BI_TH_SPAWN || b == BI_TH_JOIN || b == BI_MU_LOCK || b == BI_MU_UNLOCK || b == BI_CV_WAIT || b == BI_CV_SIG || b == BI_CV_BCAST: return EFF_SYNC | EFF_MEM
+ if b in BI_TH_SPAWN, BI_TH_JOIN, BI_MU_LOCK, BI_MU_UNLOCK, BI_CV_WAIT, BI_CV_SIG, BI_CV_BCAST: return EFF_SYNC | EFF_MEM
  if b == BI_POLL: return EFF_NET | EFF_MEM
- if b >= BI_TCP_LISTEN && b <= BI_FD_NB: return EFF_NET
+ if BI_TCP_LISTEN <= b <= BI_FD_NB: return EFF_NET
  if b == BI_TRAP: return EFF_PANIC
  0
 
 _std_mod_eff(nm str) uint:
- if nm == "io" || nm == "fs" || nm == "os" || nm == "log": return EFF_IO
+ if nm in "io", "fs", "os", "log": return EFF_IO
  if nm == "net": return EFF_NET
- if nm == "sync" || nm == "async": return EFF_SYNC
+ if nm in "sync", "async": return EFF_SYNC
  if nm == "mem": return EFF_MEM
  0
 
-_add_eff_list(sp *Pool, ctx *Ctx, es uint, en uint, mask *uint, err *str) bool uses alloc mem:
+_add_eff_list(sp *Pool, ctx *Ctx, es, en uint, mask *uint, err *str) bool uses alloc mem:
  for ei..en:
   enm = ctx.strs[es + ei]
-  b = _decl_eff_bit(enm)
+  b = tys.eff_bit(enm)
   if b == 0 { *err = join2(sp, "unknown_eff:", enm); return false }
-  *mask = *mask | b
+  *mask |= b
  true
 
-struct AuditW: ctx *Ctx, sp *Pool, mods *map.StrMap, mask uint, err str
+struct AuditW: ctx *Ctx, mods *map.StrMap, mask uint, err str
 
-_aw_if(w *AuditW, id uint, d uint) uses alloc mem:
+_aw_if(w *AuditW, id, d uint) uses mem:
  if id >= w.ctx.ifs.len || w.err.len > 0: return
  df = w.ctx.ifs[id]
  _aw_e(w, df.cond, d + 1); _aw_ss(w, df.th_s, df.th_n, d + 1)
  for i..df.el_n { el = w.ctx.elifs[df.el_s + i]; _aw_e(w, el.cond, d + 1); _aw_ss(w, el.b_s, el.b_n, d + 1) }
  _aw_ss(w, df.eb_s, df.eb_n, d + 1)
 
-_aw_match(w *AuditW, scr, a_s, a_n uint, d uint) uses alloc mem:
+_aw_match(w *AuditW, scr, a_s, a_n, d uint) uses mem:
  _aw_e(w, scr, d + 1)
  for i..a_n { ar = w.ctx.arms[a_s + i]; _aw_ss(w, ar.b_s, ar.b_n, d + 1) }
 
-_aw_ss(w *AuditW, s, n uint, d uint) uses alloc mem:
+_aw_ss(w *AuditW, s, n, d uint) uses mem:
  if w.err.len > 0: return
  if d > 256 { w.err = "audit_depth"; return }
  for i..n:
@@ -120,7 +113,7 @@ _aw_ss(w *AuditW, s, n uint, d uint) uses alloc mem:
   sid = w.ctx.ids[s + i]
   if sid >= w.ctx.stmts.len: continue
   st = w.ctx.stmts[sid]; k = st.kind
-  if k == SK_EXPR || k == SK_INCDEC || k == SK_WITH || k == SK_USE: _aw_e(w, st.a, d + 1)
+  if k in SK_EXPR, SK_INCDEC, SK_WITH, SK_USE: _aw_e(w, st.a, d + 1)
   elif k == SK_DECL { if st.b != NO: _aw_e(w, st.b, d + 1) }
   elif k == SK_UNPACK: _aw_e(w, st.c, d + 1)
   elif k == SK_ASSIGN { _aw_e(w, st.a, d + 1); _aw_e(w, st.c, d + 1) }
@@ -134,7 +127,7 @@ _aw_ss(w *AuditW, s, n uint, d uint) uses alloc mem:
   elif k == SK_DEFER: _aw_ss(w, st.a, st.b, d + 1)
   elif k == SK_TRUST { w.mask |= EFF_TRUST | EFF_MEM; _aw_ss(w, st.a, st.b, d + 1) }
 
-_aw_e(w *AuditW, id uint, d uint) uses alloc mem:
+_aw_e(w *AuditW, id, d uint) uses mem:
  if id == NO || id >= w.ctx.exprs.len || w.err.len > 0: return
  if d > 256 { w.err = "audit_depth"; return }
  ex = w.ctx.exprs[id]; k = ex.kind
@@ -155,8 +148,7 @@ _aw_e(w *AuditW, id uint, d uint) uses alloc mem:
    if ce.kind == EK_IDENT: w.mask |= _bi_eff(ce.s)
    elif ce.kind == EK_FIELD && ce.a < w.ctx.exprs.len && w.ctx.exprs[ce.a].kind == EK_IDENT:
     bn = w.ctx.exprs[ce.a].s
-    if mv = w.mods.get(bn): w.mask |= mv
-    else: w.mask |= _std_mod_eff(bn)
+    w.mask |= w.mods.get(bn) ?? _std_mod_eff(bn)
   _aw_e(w, ex.a, d + 1)
   for i..ex.ival: _aw_e(w, w.ctx.cargs[ex.d + i].val, d + 1)
  elif k == EK_FSTR { for i..ex.c { pe = w.ctx.ids[ex.a + i]; if pe != NO: _aw_e(w, pe, d + 1) } }
@@ -172,7 +164,7 @@ _aw_e(w *AuditW, id uint, d uint) uses alloc mem:
 
 _audit_mod(sp *Pool, ctx *Ctx, mid uint, mask *uint, err *str) bool uses alloc mem:
  md = ctx.mods[mid]
- mods = map.str_new()
+ use mods = map.str_new()
  for ii..md.imp_n:
   im = ctx.imports[md.imp_s + ii]
   ip = im.path
@@ -182,8 +174,8 @@ _audit_mod(sp *Pool, ctx *Ctx, mid uint, mask *uint, err *str) bool uses alloc m
   if me != 0:
    al = if im.alias.len > 0: im.alias else: path_base(ip)
    mods.set(al, me)
-   if im.kind != IK_NONE: *mask = *mask | me
- w = AuditW{ctx=ctx sp=sp mods=&mods mask=*mask err=""}
+   if im.kind != IK_NONE: *mask |= me
+ w = AuditW{=ctx mods=&mods mask=*mask}
  ok = true
  for di..md.decl_n:
   dl = ctx.decls[md.decl_s + di]
@@ -211,7 +203,6 @@ _audit_mod(sp *Pool, ctx *Ctx, mid uint, mask *uint, err *str) bool uses alloc m
     ifm = ctx.imethods[dl.a + ji]
     if !_add_eff_list(sp, ctx, ifm.eff_s, ifm.eff_n, &w.mask, err) { ok = false; break }
   if !ok || w.err.len > 0 { if w.err.len > 0: *err = "audit_depth"; ok = false; break }
- mods.close()
  *mask = w.mask
  ok
 
@@ -219,53 +210,43 @@ _audit_mod(sp *Pool, ctx *Ctx, mid uint, mask *uint, err *str) bool uses alloc m
 audit_effects(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
  sdir = pkg_cache.dir_src_dir(sp, pkg_dir, err)
  if sdir.len == 0: return ""
- files = vec.new<str>()
- if !_collect_qq(sp, sdir, &files, err) { files.close(); return "" }
+ use files = vec.new<str>()
+ if !_collect_qq(sp, sdir, &files, err): return ""
  sort_strs(&files)
  mask = 0
  for i..files.len:
   fp = files[i]
   src = fs.read_all(fp) !_:
-   *err = join2(sp, "read:", fp); files.close(); return ""
-  if !str.is_utf8(src):
-   if (src.ptr as uint) != 0: free(src.ptr as *byte)
-   *err = join2(sp, "bad_utf8:", fp); files.close(); return ""
-  ctx = ctx_new(); ctx.silent = true
-  fi = ctx.files.len
-  ctx.files.push(File{path=fp src=src})
+   *err = join2(sp, "read:", fp); return ""
+  if !str.is_utf8(src) { pkg_cache.free_str(src); *err = join2(sp, "bad_utf8:", fp); return "" }
+  use ctx = ctx_new(); ctx.silent = true
+  fi = ctx.files.len; ctx.files.push(File{path=fp =src})
   toks=lex.lex_vec(&ctx,fi,src)
   mid = prs.parse_module(&ctx, str.path_stem(fp), fi, toks)
   ok = true
   if ctx.errs > 0 { *err = join2(sp, "parse_err:", path_base(fp)); ok = false }
   else: ok = _audit_mod(sp, &ctx, mid, &mask, err)
-  ctx.close()
-  if (src.ptr as uint) != 0: free(src.ptr as *byte)
-  if !ok { files.close(); return "" }
- files.close()
+  pkg_cache.free_str(src)
+  if !ok: return ""
  eff_fmt(sp, mask)
 
 collect_sigs(sp *Pool, pkg_dir str, out *Vec<str>, err *str) bool uses io alloc mem:
  sdir = pkg_cache.dir_src_dir(sp, pkg_dir, err)
  if sdir.len == 0: return false
- files = vec.new<str>()
- if !_collect_qq(sp, sdir, &files, err) { files.close(); return false }
+ use files = vec.new<str>()
+ if !_collect_qq(sp, sdir, &files, err): return false
  sort_strs(&files)
  for i..files.len:
   fp = files[i]
   src = fs.read_all(fp) !_:
-   files.close(); *err = "read"; return false
-  if !str.is_utf8(src):
-   if (src.ptr as uint) != 0: free(src.ptr as *byte)
-   files.close(); *err = "bad_utf8"; return false
-  ctx = ctx_new(); ctx.silent = true
-  fi = ctx.files.len; ctx.files.push(File{path=fp src=src})
+   *err = "read"; return false
+  if !str.is_utf8(src) { pkg_cache.free_str(src); *err = "bad_utf8"; return false }
+  use ctx = ctx_new(); ctx.silent = true
+  fi = ctx.files.len; ctx.files.push(File{path=fp =src})
   toks=lex.lex_vec(&ctx,fi,src)
   mnm = str.path_stem(fp)
   mid = prs.parse_module(&ctx, mnm, fi, toks)
-  if ctx.errs > 0:
-   ctx.close()
-   if (src.ptr as uint) != 0: free(src.ptr as *byte)
-   files.close(); *err = "parse_err"; return false
+  if ctx.errs > 0 { pkg_cache.free_str(src); *err = "parse_err"; return false }
   md = ctx.mods[mid]
   for di..md.decl_n:
    dl = ctx.decls[md.decl_s + di]
@@ -305,7 +286,5 @@ collect_sigs(sp *Pool, pkg_dir str, out *Vec<str>, err *str) bool uses io alloc 
     sigs.fmt_ast_params_ex(&ctx, dl.a, dl.b, true, false, false, ",", "uint", &sb)
     if dl.ty != NO { sb.push_byte(' '); sigs.fmt_te_ex(&ctx, dl.ty, ",", "uint", &sb) }
     out.push(sp.take(&sb))
-  ctx.close()
-  if (src.ptr as uint) != 0: free(src.ptr as *byte)
- files.close()
+  pkg_cache.free_str(src)
  true

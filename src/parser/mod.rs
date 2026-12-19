@@ -222,6 +222,35 @@ impl Parser<'_> {
         !self.pending_eq() && matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof)
     }
 
+    pub(super) fn trust_has_expr_cont(&self) -> bool {
+        if self.peek(1).kind != TokKind::LBrace { return false; }
+        let (mut i, mut depth) = (2usize, 1u32);
+        while depth > 0 {
+            match self.peek(i).kind { TokKind::Eof => return false, TokKind::LBrace => depth += 1, TokKind::RBrace => depth -= 1, _ => {} }
+            i += 1;
+        }
+        let next = self.peek(i);
+        match next.kind {
+            TokKind::Else => self.peek(i + 1).kind != TokKind::Colon && !(self.in_inline_if() && self.peek(i + 1).kind == TokKind::LBrace),
+            TokKind::AndAnd | TokKind::OrOr | TokKind::EqEq | TokKind::BangEq | TokKind::Lt | TokKind::LtEq | TokKind::Gt | TokKind::GtEq
+            | TokKind::Plus | TokKind::Minus | TokKind::Star | TokKind::Slash | TokKind::Pct | TokKind::Amp | TokKind::Pipe | TokKind::Caret
+            | TokKind::Shl | TokKind::Shr | TokKind::QDot | TokKind::QLBrack | TokKind::QQ | TokKind::Question | TokKind::As | TokKind::In | TokKind::Catch => true,
+            TokKind::Dot | TokKind::LBrack | TokKind::LParen => !next.ws_before,
+            TokKind::Bang => !self.no_inline_catch && matches!(self.peek(i + 1).kind, TokKind::Ident(_)) && matches!(self.peek(i + 2).kind, TokKind::Colon | TokKind::LBrace),
+            _ => false,
+        }
+    }
+
+    pub(super) fn try_parse_else_trap(&mut self) -> Option<StmtId> {
+        if self.pending_eq() || !matches!(&self.cur().kind, TokKind::Ident(s) if s == "trap")
+            || self.peek(1).kind != TokKind::LParen || self.peek(1).ws_before || self.peek(2).kind != TokKind::RParen { return None; }
+        let sp = self.bump().span;
+        let callee = self.expr(Expr::Ident("trap".into()), sp);
+        self.bump(); self.bump();
+        let call = self.expr(Expr::Call { callee, type_args: Vec::new(), args: Vec::new() }, sp);
+        Some(self.stmt(Stmt::Expr(call), sp))
+    }
+
     pub(super) fn recover_line(&mut self) {
         self.set_pending_eq(false);
         while !matches!(self.cur().kind, TokKind::Newline | TokKind::Dedent | TokKind::Eof) { self.bump(); }

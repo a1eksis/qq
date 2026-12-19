@@ -331,6 +331,12 @@ fn lower_fn(ctx: &LowerCtx<'_>, sig: &FnSig, reqs: &[ExprId], ens: &[ExprId], bo
     collect_addr_taken(checked, body, &mut addr_taken);
 
     let mut l = Lowerer::new(ctx, sig, ens, rodata, addr_taken);
+    if let Some(&ty) = checked.drops.helpers.get(&sig.id) {
+        let ptr = l.push_param();
+        l.lower_destructor(ptr, ty);
+        l.terminate(Term::Return { val: None, err: None });
+        return l.finish_fn(sig.name.clone(), false);
+    }
     if fn_uses_sret(&checked.types, sig) {
         l.sret_local = Some(l.push_param());
     }
@@ -387,7 +393,13 @@ fn collect_addr_taken(c: &Checked, stmts: &[StmtId], out: &mut HashSet<String>) 
         match arena.get_stmt(sid).0 {
             Stmt::Assign { target, value, .. } => { collect_expr_addr(c, *target, out); collect_expr_addr(c, *value, out); }
             Stmt::IncDec { target, .. } => collect_expr_addr(c, *target, out),
-            Stmt::DeclVar { value: Some(e), .. } | Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::With(e) | Stmt::UseBind { value: e, .. } | Stmt::Unpack { value: e, .. } => collect_expr_addr(c, *e, out),
+            Stmt::DeclVar { value: Some(e), .. } | Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::With(e) | Stmt::Unpack { value: e, .. } => collect_expr_addr(c, *e, out),
+            Stmt::UseBind { name, value } => {
+                if c.stmt_close.contains_key(&sid) && matches!(c.types.get(c.ty_of(*value)), Ty::Enum(_)) {
+                    out.insert(name.clone());
+                }
+                collect_expr_addr(c, *value, out);
+            }
             Stmt::Guard { cond, action } => { collect_expr_addr(c, *cond, out); if let GuardAction::Return(Some(e)) = action { collect_expr_addr(c, *e, out); } }
             Stmt::If { cond, then_body, elifs, else_body, .. } => collect_if_addr(c, *cond, then_body, elifs, else_body, out),
             Stmt::While { cond, invs, body, .. } => { collect_expr_addr(c, *cond, out); invs.iter().for_each(|&e| collect_expr_addr(c, e, out)); collect_addr_taken(c, body, out); }

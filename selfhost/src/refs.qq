@@ -17,7 +17,7 @@ struct RW:
 
 _set_loc(w *RW, nm, ty str) uses alloc mem { if nm.len > 0 && ty.len > 0 { w.lvals.push(ty); w.locals.set(nm, w.lvals.len) } }
 _res_alias(aliases const *map.StrMap, avals const *Vec<str>, nm str) str uses mem { if v = aliases.get(nm): return avals[v - 1]; nm }
-_add_hit(w *RW, fi, ln, col uint) uses alloc { if ln > 0 && fi < w.ctx.files.len: w.hits.push(RefHit{fi=fi line=ln col=col encl=w.encl}) }
+_add_hit(w *RW, fi, ln, col uint) uses alloc { if ln > 0 && fi < w.ctx.files.len: w.hits.push(RefHit{=fi line=ln =col encl=w.encl}) }
 
 _rw_ty(w *RW, tid, ln, col uint) uses alloc mem:
  if w.mode != 0 || tid == NO || tid >= w.ctx.tys.len: return
@@ -30,11 +30,11 @@ _rw_ty(w *RW, tid, ln, col uint) uses alloc mem:
   if te.s2 == w.q_name && (w.q_qual.len == 0 || (!w.q_is_type && ((te.s.len > 0 && _res_alias(w.aliases, w.avals, te.s) == w.q_qual) || (te.s.len == 0 && w.bare_mod_ok)))):
    _add_hit(w, w.cur_fi, ln, col)
   for i..te.b: _rw_ty(w, w.ctx.ids[te.a + i], ln, col)
- elif k == TE_PTR || k == TE_SLICE || k == TE_OPT: _rw_ty(w, te.a, ln, col)
+ elif k in TE_PTR, TE_SLICE, TE_OPT: _rw_ty(w, te.a, ln, col)
  elif k == TE_ARRAY:
   _rw_ty(w, te.a, ln, col)
   if te.flag && te.s == w.q_name && w.q_qual.len == 0: _add_hit(w, w.cur_fi, ln, col)
- elif k == TE_FNPTR || k == TE_CLOSURE || k == TE_TUPLE { for i..te.b { _rw_ty(w, w.ctx.ids[te.a + i], ln, col) }; if k == TE_FNPTR || k == TE_CLOSURE: _rw_ty(w, te.c, ln, col) }
+ elif k in TE_FNPTR, TE_CLOSURE, TE_TUPLE { for i..te.b { _rw_ty(w, w.ctx.ids[te.a + i], ln, col) }; if k in TE_FNPTR, TE_CLOSURE: _rw_ty(w, te.c, ln, col) }
 
 _rw_pat(w *RW, p_s, p_n, ln, col uint) uses alloc mem:
  if w.mode != 0: return
@@ -64,7 +64,7 @@ _rw_ss(w *RW, s, n, d uint) uses alloc mem:
     if st.a != NO: _set_loc(w, st.s, sym.te_head(w.ctx, st.a))
     elif st.b != NO: _set_loc(w, st.s, sym.infer_init_ty(w.ctx, st.b))
    _rw_e(w, st.b, d + 1)
-  elif k == SK_EXPR || k == SK_INCDEC || k == SK_WITH || k == SK_USE || k == SK_RETURN: _rw_e(w, st.a, d + 1)
+  elif k in SK_EXPR, SK_INCDEC, SK_WITH, SK_USE, SK_RETURN: _rw_e(w, st.a, d + 1)
   elif k == SK_UNPACK: _rw_e(w, st.c, d + 1)
   elif k == SK_ASSIGN { if (w.mode==1 || w.q_is_type) && st.b == AO_SET && st.a < w.ctx.exprs.len && w.ctx.exprs[st.a].kind == EK_IDENT { _set_loc(w, w.ctx.exprs[st.a].s, sym.infer_init_ty(w.ctx, st.c)) }; _rw_e(w, st.a, d + 1); _rw_e(w, st.c, d + 1) }
   elif k == SK_GUARD { _rw_e(w, st.a, d + 1); if st.b == GK_RETURN: _rw_e(w, st.c, d + 1) }
@@ -109,7 +109,7 @@ _rw_e(w *RW, id, d uint) uses alloc mem:
  elif k == EK_UNARY: _rw_e(w, ex.b, d + 1)
  elif k == EK_BINARY { _rw_e(w, ex.b, d + 1); _rw_e(w, ex.c, d + 1) }
  elif k == EK_INDEX || k == EK_COALESCE { _rw_e(w, ex.a, d + 1); _rw_e(w, ex.b, d + 1) }
- elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY: _rw_e(w, ex.a, d + 1)
+ elif k in EK_ADDROF, EK_DEREF, EK_TRY: _rw_e(w, ex.a, d + 1)
  elif k == EK_SLICE { _rw_e(w, ex.a, d + 1); _rw_e(w, ex.b, d + 1); _rw_e(w, ex.c, d + 1) }
  elif k == EK_FSTR { for i..ex.c { pe = w.ctx.ids[ex.a + i]; if pe != NO: _rw_e(w, pe, d + 1) } }
  elif k == EK_CHAINED || k == EK_ARRAY { for i..ex.b { _rw_e(w, w.ctx.ids[ex.a + i], d + 1) } }
@@ -149,7 +149,7 @@ _sort_dedup_hits(ctx const *Ctx, v *Vec<RefHit>) uses alloc:
  // Rank the distinct file paths once, then sort hits by integer coordinates.
  use order=vec.with_cap<uint>(ctx.files.len)
  use rank=vec.with_cap<uint>(ctx.files.len)
- for i..ctx.files.len: rank.push(NO)
+ for _..ctx.files.len: rank.push(NO)
  for h in v:
   if rank[h.fi]==NO { rank[h.fi]=0; order.push(h.fi) }
  order.sort_by(|a,b| str.cmp(ctx.files[*a].path,ctx.files[*b].path))
@@ -162,9 +162,9 @@ _sort_dedup_hits(ctx const *Ctx, v *Vec<RefHit>) uses alloc:
 /// Collects deterministically sorted AST references to `query` without mutating `ctx`.
 collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc mem:
  qm = ""; qq = ""; qn = ""; sym.parse_query(query, &qm, &qq, &qn)
- mods = map.str_new(); aliases = map.str_new(); locals = map.str_new()
- avals = vec.new<str>(); lvals = vec.new<str>(); cals = vec.new<CalRef>()
- w=RW{=ctx q_mod=qm q_qual=qq q_name=qn q_is_type=is_upper(qq) mods=&mods aliases=&aliases locals=&locals avals=&avals lvals=&lvals hits cals=&cals}
+ use mods = map.str_new(); use aliases = map.str_new(); use locals = map.str_new()
+ use avals = vec.new<str>(); use lvals = vec.new<str>(); use cals = vec.new<CalRef>()
+ w=RW{=ctx q_mod=qm q_qual=qq q_name=qn q_is_type=is_upper(qq) mods=&mods aliases=&aliases locals=&locals avals=&avals lvals=&lvals =hits cals=&cals}
  if w.q_is_type: for mi..ctx.mods.len: w.mods.set(ctx.mods[mi].name,1)
  // Parser.def_uint creates implicit types, and dotted patterns may include spaces.
  literal=qn!="uint" && !str.contains(qn,".")
@@ -195,18 +195,17 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
    elif k == DK_EXTERN { w.encl = dl.name; for pi..dl.b { p = ctx.params[dl.a + pi]; _rw_ty(&w, p.ty, p.line, p.col) }; _rw_ty(&w, dl.ty, dl.line, dl.col) }
    elif k == DK_IFACE { w.encl = dl.name; for ii..dl.b { im = ctx.imethods[dl.a + ii]; for pi..im.par_n { p = ctx.params[im.par_s + pi]; _rw_ty(&w, p.ty, p.line, p.col) }; _rw_ty(&w, im.ret, im.line, im.col) } }
    elif k == DK_TEST { w.encl = "test"; w.locals.clear(); w.lvals.clear(); _rw_ss(&w, dl.a, dl.b, 0) }
- mods.close(); aliases.close(); locals.close(); avals.close(); lvals.close(); cals.close()
  _sort_dedup_hits(ctx, hits)
 
-_render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_json bool, sb *Buf) uses alloc mem:
- fi=NO; li=LineIdx{offs=vec.new<uint>()}
+_render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_json bool, sb *Buf) uses alloc:
+ fi=NO; li=LineIdx{}
  shown = if limit == 0 || hits.len <= limit: hits.len else: limit
  if as_json: sb.push_byte('[')
  for i..shown:
   if budget > 0 && sb.len > budget: break
   h = hits[i]
   fobj=ctx.files[h.fi]
-  if fi!=h.fi { fi=h.fi; li.offs.close(); li=build_lines(fobj.src) }
+  if fi!=h.fi { fi=h.fi; li.close(); li=build_lines(fobj.src) }
   ls=str.trim(get_line(fobj.src,&li,h.line))
   if as_json:
    if i > 0: sb.push_byte(',')
@@ -215,16 +214,16 @@ _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_jso
   else { sb.push(fobj.path); sb.push_byte(':'); sb.push_u64(h.line); sb.push(" ("); sb.push(h.encl); sb.push("): "); sb.push(ls); sb.push_byte('\n') }
  if as_json: sb.push_byte(']')
  elif shown < hits.len { sb.push("... +"); sb.push_u64(hits.len - shown); sb.push(" more\n") }
- li.offs.close()
+ li.close()
 
 push_jstr_u(sb *Buf, ln, col uint) uses alloc { sb.push_u64(ln); sb.push(",\"col\":"); sb.push_u64(col) }
 _set_uniq(mp *map.StrMap, k str, v uint) uses alloc mem { if _ = mp.get(k): mp.set(k, NO) else: mp.set(k, v) }
 
 _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str>) uses alloc mem:
- mods = map.str_new(); qmap = map.str_new(); bmap = map.str_new(); mmap = map.str_new()
+ use mods = map.str_new(); use qmap = map.str_new(); use bmap = map.str_new(); use mmap = map.str_new()
  use slots=vec.new<sym.DeclId>()
- aliases = map.str_new(); locals = map.str_new(); avals = vec.new<str>(); lvals = vec.new<str>()
- hits = vec.new<RefHit>(); cals = vec.new<CalRef>(); seen = map.str_new(); sb = str.buf_with_cap(128)
+ use aliases = map.str_new(); use locals = map.str_new(); use avals = vec.new<str>(); use lvals = vec.new<str>()
+ use hits = vec.new<RefHit>(); use cals = vec.new<CalRef>(); use seen = map.str_new(); use sb = str.buf_with_cap(128)
  w=RW{=ctx mode=1 mods=&mods aliases=&aliases locals=&locals avals=&avals lvals=&lvals hits=&hits cals=&cals}
  for id in found:
   mi=id.mi; gidx=id.di; dl=ctx.decls[gidx]
@@ -276,13 +275,11 @@ _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str
    if cd.kind == DK_FN: doc.fmt_ast_fn_to(ctx, ctx.fndecls[cd.a], &sb)
    else: _ = doc.fmt_ast_decl_to(ctx, cd, false, &sb)
    if !seen.has(sb.as_str()) { s=wsp.dup(sb.as_str()); seen.set(s,1); out.push(s) }
- sort_strs(out); sb.close(); seen.close()
- hits.close(); cals.close(); mods.close(); qmap.close(); bmap.close(); mmap.close()
- aliases.close(); locals.close(); avals.close(); lvals.close()
+ sort_strs(out)
 
 _load_cli(fsp *Pool, files *Vec<str>, ctx *Ctx) int uses io alloc mem:
- if !resolve_cli_files(fsp, files): return 2 as int
- if load.load_files(ctx, files): 0 as int else: 1 as int
+ if !resolve_cli_files(fsp, files): return 2
+ if load.load_files(ctx, files): 0 else: 1
 
 /// `qq std [mod] [--all] [--lines] [--json]`
 cmd_std(st, n uint) int uses io alloc mem:
@@ -294,34 +291,34 @@ cmd_std(st, n uint) int uses io alloc mem:
   elif a == "--lines": _ = 0
   elif str.starts_with(a, "-"): return err_flag("std", a)
   elif mod_arg.len == 0: mod_arg = a
-  else { io.eprintln("usage: qq std [mod] [--all] [--lines] [--json]"); return 2 as int }
- sp = pool_new(); sdir = find_cli_std_dir(&sp)
- if sdir.len == 0 { io.eprintln("qq std: std/ directory not found (set QQ_STD)"); sp.close(); return 1 as int }
+  else { io.eprintln("usage: qq std [mod] [--all] [--lines] [--json]"); return 2 }
+ use sp = pool_new(); sdir = find_cli_std_dir(&sp)
+ if sdir.len == 0 { io.eprintln("qq std: std/ directory not found (set QQ_STD)"); return 1 }
  if mod_arg.len > 0:
   sub = mod_arg
   if str.starts_with(sub, "std/"): sub = sub[4..sub.len]
   if str.ends_with(sub, ".qq"): sub = sub[0..sub.len - 3]
-  if sub.len == 0 || !pkg_cache.is_safe_rel_path(sub) { io.eprint("qq std: invalid module: "); io.eprintln(mod_arg); sp.close(); return 2 as int }
+  if sub.len == 0 || !pkg_cache.is_safe_rel_path(sub) { io.eprint("qq std: invalid module: "); io.eprintln(mod_arg); return 2 }
   fp = join2(&sp, pkg_cache.join_raw(&sp, sdir, sub), ".qq")
-  if fs.path_kind(fp) != fs.PK_FILE { io.eprint("qq std: module not found: "); io.eprintln(mod_arg); sp.close(); return 1 as int }
-  ctx = ctx_new(); fv = vec.with_cap<str>(1); fv.push(fp)
-  lok = parse_files_only(&ctx, &fv); fv.close()
-  if !lok { close_ctx_srcs(&ctx); sp.close(); return 1 as int }
+  if fs.path_kind(fp) != fs.PK_FILE { io.eprint("qq std: module not found: "); io.eprintln(mod_arg); return 1 }
+  ctx = ctx_new(); defer close_ctx_srcs(&ctx)
+  use fv = vec.with_cap<str>(1); fv.push(fp)
+  if !parse_files_only(&ctx, &fv): return 1
   io.print(doc.format_sigs_ast(&ctx, SigsOpts{no_deps=true no_std=false layout=false lines=true json=as_json only_pub=!show_all root_mod=sub}))
-  close_ctx_srcs(&ctx); sp.close(); return 0 as int
+  return 0
  dl = fs.list_dir(sdir) !_:
-  io.eprintln("qq std: cannot read std/"); sp.close(); return 1 as int
- names = vec.new<str>()
+  io.eprintln("qq std: cannot read std/"); return 1
+ use names = vec.new<str>()
  for i..dl.names.len { nm = dl.names[i]; if nm.len > 3 && str.ends_with(nm, ".qq"): names.push(sp.dup(nm)) }
- dl.close(); sort_strs(&names); sb = str.buf_with_cap(names.len * 80 + 16); cnt = 0
+ dl.close(); sort_strs(&names); use sb = str.buf_with_cap(names.len * 80 + 16); cnt = 0
  if as_json: sb.push_byte('[')
  for i..names.len:
   nm = names[i]; stem = nm[0..nm.len - 3]; fp = pkg_cache.join_raw(&sp, sdir, nm)
   if fs.path_kind(fp) != fs.PK_FILE: continue
   rok = true; src = fs.read_all(fp) !_ { rok = false; "" }
   if !rok: continue
-  li = build_lines(src); loc = li.nlines; mdoc = if loc > 0: doc.strip_doc(get_line(src, &li, 1)) else: ""; li.offs.close()
-  ctx = ctx_new(); ctx.silent = true; fi = ctx.files.len; ctx.files.push(File{path=fp src=src})
+  use li = build_lines(src); loc = li.nlines; mdoc = if loc > 0: doc.strip_doc(get_line(src, &li, 1)) else: ""
+  ctx = ctx_new(); ctx.silent = true; fi = ctx.files.len; ctx.files.push(File{path=fp =src})
   toks=lex.lex_vec(&ctx,fi,src); mid = prs.parse_module(&ctx, stem, fi, toks)
   nt = 0; nf = 0; doc.count_pub_ast(&ctx, mid, &nt, &nf)
   if as_json:
@@ -332,31 +329,32 @@ cmd_std(st, n uint) int uses io alloc mem:
   else { sb.push(stem); sb.push_byte(' '); sb.push_u64(loc); sb.push("L "); sb.push_u64(nt); sb.push("T "); sb.push_u64(nf); sb.push_byte('F'); if mdoc.len > 0 { sb.push(" — "); sb.push(mdoc) }; sb.push_byte('\n') }
   cnt++; close_ctx_srcs(&ctx)
  if as_json: sb.push("]\n")
- io.print(sb.as_str()); sb.close(); names.close(); sp.close()
- 0 as int
+ io.print(sb.as_str())
+ 0
 
 /// `qq refs <Name> [--count] [--json] [files...]`
 cmd_refs(st, n uint) int uses io alloc mem:
- cnt_only = false; as_json = false; query = ""; files = vec.new<str>()
+ cnt_only = false; as_json = false; query = ""; use files = vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if a == "--count": cnt_only = true
   elif a == "--json": as_json = true
-  elif str.starts_with(a, "-") { files.close(); return err_flag("refs", a) }
+  elif str.starts_with(a, "-"): return err_flag("refs", a)
   elif query.len == 0: query = a
   else: files.push(a)
- if query.len == 0 { files.close(); io.eprintln("usage: qq refs <Name> [--count] [--json] [files...]"); return 2 as int }
- fsp = pool_new(); ctx = ctx_new(); lrc = _load_cli(&fsp, &files, &ctx); files.close(); fsp.close()
- if lrc != (0 as int) { close_ctx_srcs(&ctx); return lrc }
- wsp = pool_new(); hits = vec.new<RefHit>(); collect_refs(&wsp, &ctx, query, &hits)
- sb = str.buf_with_cap(hits.len * 48 + 32)
+ if query.len == 0 { io.eprintln("usage: qq refs <Name> [--count] [--json] [files...]"); return 2 }
+ use fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
+ lrc = _load_cli(&fsp, &files, &ctx)
+ if lrc != 0: return lrc
+ use hits = vec.new<RefHit>(); use wsp = pool_new(); collect_refs(&wsp, &ctx, query, &hits)
+ use sb = str.buf_with_cap(hits.len * 48 + 32)
  if cnt_only { sb.push_u64(hits.len); sb.push_byte('\n') }
  else { _render_refs(&ctx, &hits, 0, 0, as_json, &sb); if as_json: sb.push_byte('\n') }
- io.print(sb.as_str()); sb.close(); wsp.close(); hits.close(); close_ctx_srcs(&ctx)
- 0 as int
+ io.print(sb.as_str())
+ 0
 
 // A dense one-line body may exceed the entire budget. Render its declaration from the AST.
-_outline(ctx *Ctx, id sym.DeclId, query str, room uint, sb *Buf) uses alloc mem:
+_outline(ctx *Ctx, id sym.DeclId, query str, room uint, sb *Buf) uses alloc:
  use sig = str.buf_new(); use loc = str.buf_new()
  m=ctx.mods[id.mi]; dl=ctx.decls[id.di]
  if dl.kind == DK_FN: doc.fmt_ast_fn_to(ctx, ctx.fndecls[dl.a], &sig)
@@ -373,32 +371,32 @@ _outline(ctx *Ctx, id sym.DeclId, query str, room uint, sb *Buf) uses alloc mem:
 
 /// `qq context <Name> [--dense] [--limit N|--all] [-b N|--json] [files...]`
 cmd_context(st,n uint,dense bool) int uses io alloc mem:
- as_json = false; show_all = false; limit = 25; budget = 0; query = ""; files = vec.new<str>(); i = st
+ as_json = false; show_all = false; limit = 25; budget = 0; query = ""; use files = vec.new<str>(); i = st
  while i < n:
   a = os.argv(i)
   if a == "--dense": dense = true
   elif a == "--json": as_json = true
   elif a == "--all": show_all = true
   elif a in "--limit","-b","--bytes":
-   if i + 1 >= n { files.close(); return err_arg("context", a) }
+   if i + 1 >= n: return err_arg("context", a)
    i++; pok = true; lv = str.parse_u64(os.argv(i)) !_ { pok = false; 0 }
    if a == "--limit":
-    if !pok { files.close(); io.eprintln("qq context: invalid --limit"); return 2 as int }
+    if !pok { io.eprintln("qq context: invalid --limit"); return 2 }
     limit = lv
-   elif !pok || lv < 4 { files.close(); io.eprintln("qq context: --bytes needs at least 4 bytes"); return 2 as int }
+   elif !pok || lv < 4 { io.eprintln("qq context: --bytes needs at least 4 bytes"); return 2 }
    else: budget = lv
-  elif str.starts_with(a, "-") { files.close(); return err_flag("context", a) }
+  elif str.starts_with(a, "-"): return err_flag("context", a)
   elif query.len == 0: query = a
   else: files.push(a)
   i++
- if budget > 0 && as_json { files.close(); io.eprintln("qq context: --bytes cannot be combined with --json"); return 2 as int }
- if query.len == 0 { files.close(); io.eprintln("usage: qq context <Name> [--dense] [--limit N|--all] [-b N|--json] [files...]"); return 2 as int }
- fsp = pool_new(); ctx = ctx_new(); lrc = _load_cli(&fsp, &files, &ctx); files.close(); fsp.close()
- if lrc != (0 as int) { close_ctx_srcs(&ctx); return lrc }
- defer close_ctx_srcs(&ctx)
+ if budget > 0 && as_json { io.eprintln("qq context: --bytes cannot be combined with --json"); return 2 }
+ if query.len == 0 { io.eprintln("usage: qq context <Name> [--dense] [--limit N|--all] [-b N|--json] [files...]"); return 2 }
+ use fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
+ lrc = _load_cli(&fsp, &files, &ctx)
+ if lrc != 0: return lrc
  use sb=str.buf_new()
  if !format_context(&ctx,query,dense,as_json,if show_all: 0 else: limit,budget,&sb):
-  if as_json { eb = str.buf_with_cap(query.len + 48); eb.push("{\"ok\":false,\"err\":\"not found\",\"query\":"); push_jstr(&eb, query); eb.push("}\n"); io.print(eb.as_str()); eb.close() }
+  if as_json { use eb = str.buf_with_cap(query.len + 48); eb.push("{\"ok\":false,\"err\":\"not found\",\"query\":"); push_jstr(&eb, query); eb.push("}\n"); io.print(eb.as_str()) }
   else { io.eprint("not found: "); io.eprintln(query) }
   return 1
  io.print(sb.as_str())
@@ -443,7 +441,7 @@ format_context(ctx *Ctx,query str,dense,as_json bool,lim,budget uint,sb *Buf) bo
    sb.truncate(cut); sb.push("...\n")
  true
 
-_h(u, d, ex str) int uses io { io.eprintln(u); io.eprintln(d); io.eprint("  ex: "); io.eprintln(ex); 0 as int }
+_h(u, d, ex str) int uses io { io.eprintln(u); io.eprintln(d); io.eprint("  ex: "); io.eprintln(ex); 0 }
 
 /// `qq help <cmd>` / `qq <cmd> --help`
 cmd_help(cmd str) int uses io:
@@ -470,4 +468,4 @@ cmd_help(cmd str) int uses io:
  elif cmd == "help": _h("usage: qq help [cmd]", "Show overall usage or concise help for a single subcommand.", "qq help context")
  elif cmd == "version": _h("usage: qq version", "Print the qq compiler version.", "qq version")
  elif pkg_mod.is_pkg_cmd(cmd): _h("usage: qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [args...] [--json]", "Manage dependencies in qq.toml, qq.lock, and the global SHA-256 cache.", "qq get --allow-effects pure,alloc mathx@1.0.0")
- else { io.eprint("qq help: unknown command '"); io.eprint(cmd); io.eprintln("'"); 2 as int }
+ else { io.eprint("qq help: unknown command '"); io.eprint(cmd); io.eprintln("'"); 2 }

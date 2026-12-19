@@ -19,9 +19,8 @@ impl Checker<'_> {
     }
 
     pub(super) fn apply_close(&mut self, ctx: &mut FnCtx, fid: FnId, span: Span, generic_drop: bool) {
-        let f = &self.fns[fid.0 as usize];
-        if ctx.report && (f.fallible || !f.errs.is_empty()) {
-            self.diags.error("E116", span, "automatic cleanup requires an infallible 'close()'");
+        if ctx.report && let Some(msg) = self.invalid_close(fid) {
+            self.diags.error("E116", span, msg);
         }
         self.apply_call(ctx, fid, generic_drop);
     }

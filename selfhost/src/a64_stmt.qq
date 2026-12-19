@@ -1,18 +1,22 @@
 /// AArch64 statement, block, control-flow, cleanup (defer/use), and match emission.
 
 import a64_expr.*; import a64_gen.*; import ast.*
-emit_fn_body(g *AGen, fid uint) uses alloc mem:
- f = g.sm.fns[fid]; a64_chk.emit_asserts(g, f.req_s, f.req_n, 2); emit_fn_tail(g, fid, f.body_s, f.body_n)
+emit_fn_body(g *AGen, fid uint) uses alloc mem: emit_fn_body_off(g, fid, 0)
+emit_fn_body_off(g *AGen, fid, skip uint) uses alloc mem:
+ f = g.sm.fns[fid]; a64_chk.emit_asserts(g, f.req_s, f.req_n, 2)
+ nb = skip >> 8; ng = skip & 0xff
+ if nb > 0 && ng > 0 { _emit_stmts(g, f.body_s, nb); emit_fn_tail(g, fid, f.body_s + nb + ng, f.body_n - nb - ng); return }
+ emit_fn_tail(g, fid, f.body_s + ng, f.body_n - ng)
 
 _emit_if_tail(g *AGen, fid, if_id uint) bool uses alloc mem:
  d = g.sm.ctx.ifs[if_id]
  if d.has_bind: return false
+ if d.el_n == 0 { cc = a64_opt.const_u64(g.sm, d.cond); if cc.ok { if cc.v != 0 { emit_fn_tail(g, fid, d.th_s, d.th_n) } elif d.eb_n > 0 { emit_fn_tail(g, fid, d.eb_s, d.eb_n) } else { emit_default_ret(g) }; return true } }
  for q..d.el_n { if g.sm.ctx.elifs[d.el_s + q].has_bind: return false }
+ if d.el_n >= 3 && a64_opt2.try_emit_if_jtab(g, if_id, 0, tys.T_VOID, fid): return true
  m = g.tcur; j_no = _emit_cond_jump_false(g, d.cond, false, NO, 0)
  reset_tmp(g, m); emit_fn_tail(g, fid, d.th_s, d.th_n); a64_opt.patch_br_list_here(g, j_no)
- for q..d.el_n { el = g.sm.ctx.elifs[d.el_s + q]; reset_tmp(g, m); jn = _emit_cond_jump_false(g, el.cond, false, NO, 0); reset_tmp(g, m); emit_fn_tail(g, fid, el.b_s, el.b_n); a64_opt.patch_br_list_here(g, jn) }
- reset_tmp(g, m); if d.eb_n > 0 { emit_fn_tail(g, fid, d.eb_s, d.eb_n) } else { emit_default_ret(g) }
- true
+ emit_if_rest(g, if_id, 0, 0, tys.T_VOID, fid, m); true
 
 _emit_void_tail(g *AGen, s, n uint) uses alloc mem:
  base = g.clean.len
@@ -111,6 +115,7 @@ _emit_stmts(g *AGen, s, n uint):
     if i + 2 < n && g.sm.ctx.exprs[g.sm.ctx.stmts[id0].c].kind == EK_IF: adv = a64_peep.try_emit_cswap(g, s, i, n)
     if adv == 0: adv = a64_opt3.try_emit_pair_mem(g, s, i, n)
     if adv == 0: adv = a64_opt4.try_emit_pair_fld(g, s, i, n)
+   elif k0 == SK_IF && i + 3 < n: adv = a64_opt2.try_emit_seq_if_jtab(g, s, i, n)
   if adv > 0 { i += adv } else { emit_stmt(g, id0); i++ }
 
 emit_block(g *AGen, s, n uint) uses alloc mem { base = g.clean.len; _emit_stmts(g, s, n); emit_cleanups(g, base); g.clean.len = base }
@@ -177,6 +182,7 @@ emit_stmt(g *AGen, sid uint) uses alloc mem:
    else { st_fp_scalar(g, 31, lo, si.var_ty) }
   elif st.b != NO:
    if is_ptr_param(g, si.var_id) { p0 = g.a.pos(); emit_addr(g, st.b); a64_opt3.st_loc_from_x0(g, g.sp_ptr[si.var_id], tys.T_U64, p0) }
+   elif is_sp_param(g, si.var_id) { a64_opt3.emit_sp_init(g, si.var_id, st.b) }
    elif is_sroa_loc(g, si.var_id) { a64_chk.emit_sroa_init(g, si.var_id, st.b) }
    else { fl = g.fresh_lo; fh = g.fresh_hi; g.fresh_lo = lo; g.fresh_hi = lo + ty_size_c(g, si.var_ty); emit_coerce(g, st.b, si.var_ty, lo); g.fresh_lo = fl; g.fresh_hi = fh }
   else: a64_opt4.emit_zero_fp(g, lo, g.sm.ty_size(si.var_ty))
@@ -184,26 +190,12 @@ emit_stmt(g *AGen, sid uint) uses alloc mem:
  elif k == SK_INCDEC:
   tt = g.sm.einfo[st.a].ty
   pr = a64_reg.pinned_of(g, st.a)
-  if pr != 0:
-   if st.flag { g.a.add_imm(pr, pr, 1) } else { g.a.sub_imm(pr, pr, 1) }
-   norm_reg(g, pr, tt)
-  elif g.sm.ctx.exprs[st.a].kind == EK_IDENT && g.sm.einfo[st.a].rk == tys.RK_LOCAL:
-   lo = g.loc_off[g.sm.einfo[st.a].r1]; ld_fp_scalar(g, 1, lo, tt)
-   if st.flag: g.a.add_imm(1, 1, 1) else: g.a.sub_imm(1, 1, 1)
-   norm_reg(g, 1, tt); st_fp_scalar(g, 1, lo, tt)
-  elif !a64_opt3.try_self_incdec(g, st, tt) && !a64_opt4.try_field_incdec(g, st, tt):
-   emit_addr(g, st.a); ld_scalar(g, 1, 0, tt)
-   if st.flag: g.a.add_imm(1, 1, 1) else: g.a.sub_imm(1, 1, 1)
-   norm_reg(g, 1, tt); st_scalar(g, 1, 0, tt)
+  if pr != 0 { if st.flag { g.a.add_imm(pr, pr, 1) } else { g.a.sub_imm(pr, pr, 1) }; norm_reg(g, pr, tt) }
+  elif g.sm.ctx.exprs[st.a].kind == EK_IDENT && g.sm.einfo[st.a].rk == tys.RK_LOCAL { lo = g.loc_off[g.sm.einfo[st.a].r1]; ld_fp_scalar(g, 1, lo, tt); if st.flag { g.a.add_imm(1, 1, 1) } else { g.a.sub_imm(1, 1, 1) }; norm_reg(g, 1, tt); st_fp_scalar(g, 1, lo, tt) }
+  elif !a64_opt3.try_self_incdec(g, st, tt) && !a64_opt4.try_field_incdec(g, st, tt) { emit_addr(g, st.a); ld_scalar(g, 1, 0, tt); if st.flag { g.a.add_imm(1, 1, 1) } else { g.a.sub_imm(1, 1, 1) }; norm_reg(g, 1, tt); st_scalar(g, 1, 0, tt) }
  elif k == SK_RETURN { _emit_return(g, st.a) }
  elif k == SK_FAIL { g.a.mov_imm64(1, pool.fnv1a_32(st.s)); emit_fail_x1(g) }
- elif k == SK_GUARD:
-  j_ok = g.brs.len; a64_opt2.emit_br_list(g, st.a, true)
-  if st.b == GK_FAIL { g.a.mov_imm64(1, pool.fnv1a_32(st.s)); emit_fail_x1(g) }
-  elif st.b == GK_RETURN: _emit_return(g, st.c)
-  elif st.b == GK_BREAK: _emit_jmp_loop(g, true)
-  elif st.b == GK_CONT: _emit_jmp_loop(g, false)
-  a64_opt.patch_br_list_here(g, j_ok)
+ elif k == SK_GUARD { j_ok = g.brs.len; a64_opt2.emit_br_list(g, st.a, true); if st.b == GK_FAIL { g.a.mov_imm64(1, pool.fnv1a_32(st.s)); emit_fail_x1(g) } elif st.b == GK_RETURN { _emit_return(g, st.c) } elif st.b == GK_BREAK { _emit_jmp_loop(g, true) } elif st.b == GK_CONT { _emit_jmp_loop(g, false) }; a64_opt.patch_br_list_here(g, j_ok) }
  elif k == SK_BREAK: _emit_jmp_loop(g, true)
  elif k == SK_CONT: _emit_jmp_loop(g, false)
  elif k == SK_IF { if !a64_opt3.try_if_direct_jmp(g, st.a) && !a64_peep.try_emit_if_cinc(g, st.a): emit_if_val(g, st.a, 0, tys.T_VOID) }
@@ -236,6 +228,7 @@ _emit_assign(g *AGen, st Stmt, si tys.StmtInfo):
   prn = g.loc_reg[si.var_id]
   if is_scalar(g.sm, si.var_ty) { if prn == 0 && a64_reg.small_imm(g.sm, st.c) == 0 { st_fp_scalar(g, 31, g.loc_off[si.var_id], si.var_ty) } elif prn == 0 || !a64_peep.try_emit_to(g, st.c, prn, si.var_ty) { p0 = g.a.pos(); emit_val(g, st.c, 0); a64_opt3.st_loc_from_x0(g, si.var_id, si.var_ty, p0) } }
   elif is_ptr_param(g, si.var_id) { p0 = g.a.pos(); emit_addr(g, st.c); a64_opt3.st_loc_from_x0(g, g.sp_ptr[si.var_id], tys.T_U64, p0) }
+  elif is_sp_param(g, si.var_id) { a64_opt3.emit_sp_init(g, si.var_id, st.c) }
   elif is_sroa_loc(g, si.var_id) { a64_chk.emit_sroa_init(g, si.var_id, st.c) }
   else { lo = g.loc_off[si.var_id]; fl = g.fresh_lo; fh = g.fresh_hi; g.fresh_lo = lo; g.fresh_hi = lo + ty_size_c(g, si.var_ty); emit_val(g, st.c, lo); g.fresh_lo = fl; g.fresh_hi = fh }
   return
@@ -429,21 +422,29 @@ _emit_cond_jump_false(g *AGen, cond uint, has_bind bool, vid, vty uint) uint:
  ct = g.sm.einfo[cond].ty; emit_val(g, cond, 0); cs = alloc_tmp(g, 8, 8); st64_fp(g, 0, cs)
  _emit_truthy(g, ct); g.brs.push((g.a.reserve() << 10) | (16 << 5)); _bind_cond(g, ct, vid, vty, cs); b0
 
+emit_if_rest(g *AGen, id, start_el, rslot, rty, tail_fid, m uint) uses alloc mem:
+ d = g.sm.ctx.ifs[id]; need_def = tail_fid == NO && rty != tys.T_VOID && rslot == NO
+ for i in start_el..d.el_n:
+  eid = d.el_s + i; el = g.sm.ctx.elifs[eid]; reset_tmp(g, m)
+  jn = _emit_cond_jump_false(g, el.cond, el.has_bind, g.sm.elif_var[eid], g.sm.elif_ty[eid])
+  reset_tmp(g, m)
+  if tail_fid != NO: emit_fn_tail(g, tail_fid, el.b_s, el.b_n)
+  else { emit_block_val(g, el.b_s, el.b_n, rslot, rty); if i + 1 < d.el_n || d.eb_n > 0 || need_def: g.scr.push(g.a.reserve()) }
+  a64_opt.patch_br_list_here(g, jn)
+ reset_tmp(g, m)
+ if tail_fid != NO { if d.eb_n > 0 { emit_fn_tail(g, tail_fid, d.eb_s, d.eb_n) } else { emit_default_ret(g) } }
+ elif d.eb_n > 0: emit_block_val(g, d.eb_s, d.eb_n, rslot, rty)
+ elif need_def: g.a.movz(0, 0, 0)
+
 emit_if_val(g *AGen, id, rslot, rty uint) uses alloc mem:
  d = g.sm.ctx.ifs[id]; eb = g.scr.len; m = g.tcur; need_def = rty != tys.T_VOID && rslot == NO
+ if !d.has_bind && d.el_n == 0 { cc = a64_opt.const_u64(g.sm, d.cond); if cc.ok { if cc.v != 0 { emit_block_val(g, d.th_s, d.th_n, rslot, rty) } elif d.eb_n > 0 { emit_block_val(g, d.eb_s, d.eb_n, rslot, rty) } elif need_def { g.a.movz(0, 0, 0) }; return } }
+ if d.el_n >= 3 && !d.has_bind && a64_opt2.try_emit_if_jtab(g, id, rslot, rty, NO): return
  j_no = _emit_cond_jump_false(g, d.cond, d.has_bind, g.sm.if_var[id], g.sm.if_ty[id])
  reset_tmp(g, m); emit_block_val(g, d.th_s, d.th_n, rslot, rty)
  if d.el_n > 0 || d.eb_n > 0 || need_def: g.scr.push(g.a.reserve())
  a64_opt.patch_br_list_here(g, j_no)
- for i..d.el_n:
-  eid = d.el_s + i; el = g.sm.ctx.elifs[eid]; reset_tmp(g, m)
-  jn = _emit_cond_jump_false(g, el.cond, el.has_bind, g.sm.elif_var[eid], g.sm.elif_ty[eid])
-  reset_tmp(g, m); emit_block_val(g, el.b_s, el.b_n, rslot, rty)
-  if i + 1 < d.el_n || d.eb_n > 0 || need_def: g.scr.push(g.a.reserve())
-  a64_opt.patch_br_list_here(g, jn)
- reset_tmp(g, m)
- if d.eb_n > 0: emit_block_val(g, d.eb_s, d.eb_n, rslot, rty)
- elif need_def: g.a.movz(0, 0, 0)
+ emit_if_rest(g, id, 0, rslot, rty, NO, m)
  for i in eb..g.scr.len: g.a.patch_b_here(g.scr[i])
  g.scr.len = eb
 

@@ -13,7 +13,7 @@ enum _Pair:
  empty
  pair(a uint,b byte)
 
-_step(n *uint) uint uses mem:
+_step(n *uint) uint:
  *n+=1
  *n
 _join(a,b uint) uint: a*10+b
@@ -68,10 +68,8 @@ test "enums, match, optionals, and checked indexing":
  assert((s?[0] ?? 0)=='a')
  assert((s?[7] ?? 0)=='z')
  assert((s?[8] ?? 99)==99)
- if ch=s?[1]:
-  assert(ch=='1')
- else:
-  assert(false)
+ ch=s?[1] else { assert(false); return }
+ assert(ch=='1')
 
 test "max=, min=, defer, and signed arithmetic":
  d byte[4]
@@ -162,3 +160,82 @@ const _MASK=0xffffffff
 _is_mask(x uint) bool: match x { _MASK: true, _: false }
 test "match a named constant with all 32 low bits set":
  assert(_is_mask(_MASK) && !_is_mask(0) && !_is_mask(0xffffffffffffffff))
+
+struct _Tri: x, y, z uint
+struct _Box<T>: val T
+struct _Pair2<A, B>: first A, second B
+_wrap_box<T>(v T) _Box<T>: _Box<T>{val=v}
+
+const _BMAX = 255
+const _NEG = -5
+const _FOLD = (_BMAX - 55) / 2
+
+_add_narrow(x byte, k byte = _FOLD) half: (x as half) + (k as half)
+_need_byte(x ?byte) byte!miss: x else miss
+_guard_else(x ?uint, ok bool) uint:
+ ok else { return 90 }
+ v = x else { return 80 }
+ v + 1
+
+test "v0.6.6 const narrowing, else blocks, >> generics, expr opt else, =field":
+ // Untyped const contextual narrowing (locals, arrays, defaults, signed, folded)
+ b byte = _BMAX; h half = _FOLD; w word = _BMAX + 1; n i8 = _NEG; s i16 = _NEG * 10
+ arr byte[2] = [_BMAX, _FOLD]
+ assert(b==255 && h==100 && w==256 && n==-5 && s==-50 && arr[0]==255 && arr[1]==100)
+ assert(_add_narrow(5)==105 && _add_narrow(_FOLD, 7)==107)
+ // Generalized else { ... } blocks (terminating + value-returning)
+ assert(_guard_else(4, true)==5 && _guard_else(none, true)==80 && _guard_else(4, false)==90)
+ hits=0
+ fallback = (none as ?uint) else { hits++; 42 }
+ assert(fallback==42 && hits==1)
+ // Bare expression-body opt else
+ assert((_need_byte(7) !miss: 0)==7 && (_need_byte(none) !miss: 99)==99)
+ // Nested >> / >>= generic closing without spaces
+ bx _Box<_Pair2<uint,int>>=_wrap_box<_Pair2<uint,int>>(_Pair2<uint,int>{first=3 second=-4})
+ assert(bx.val.first==3 && bx.val.second==-4)
+ // Mid-literal =field shorthand stays active for subsequent bare names
+ y=20; z=30; t=_Tri{x=10 =y z}
+ assert(t.x==10 && t.y==20 && t.z==30)
+
+struct _Res: val uint
+_Res.close() {}
+_opt_res(ok bool) ?_Res: if ok: _Res{val=77} else: none
+_opt_pair(ok bool) ?(uint, uint): if ok: (3, 9) else: none
+_ret_unwrap(x ?uint) uint uses panic: return x else trap()
+_tail_unwrap(x ?uint) uint uses panic: x else trap()
+_never_assert() uint: assert(false)
+_trap_tag(ok bool)!trap: ok else trap
+_trust_guard(p *uint, ok bool) uint!bad:
+ trust { load(p) > 0 } else { fail bad }
+ trust { load(p) == 7 } && ok else bad
+ trust { load(p) } + 1
+
+test "else trap(), diverging assert(false), and trust expr/guard ergonomics":
+ // Bare else trap() in bind, return, parens, guard, unpack, and use
+ a = (42 as ?uint) else trap()
+ b = _ret_unwrap(11)
+ c = _tail_unwrap(12)
+ d = ((99 as ?uint) else trap())
+ (a == 42) else trap()
+ p1, p2 = _opt_pair(true) else trap()
+ use r = _opt_res(true) else trap()
+ assert(a==42 && b==11 && c==12 && d==99 && p1==3 && p2==9 && r.val==77)
+ // Error tag named 'trap' without () still parses as fail trap
+ hit = false
+ _trap_tag(true) !trap: hit = true
+ assert(!hit)
+ _trap_tag(false) !trap: hit = true
+ assert(hit)
+ // assert(false) diverges without trailing return
+ u = (5 as ?uint) else { assert(false) }
+ (u == 5) else { assert(false) }
+ if false: _ = _never_assert()
+ assert(u == 5)
+ // trust { cond } else ... and trust { cond } && ... without outer parens
+ n = 7
+ assert((_trust_guard(&n, true) !bad: 0) == 8)
+ assert((_trust_guard(&n, false) !bad: 99) == 99)
+ n = 0
+ assert((_trust_guard(&n, true) !bad: 88) == 88)
+ trust { n = 13 }
+ assert(n == 13)

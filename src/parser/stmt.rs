@@ -48,7 +48,7 @@ impl Parser<'_> {
                 };
                 self.stmt(Stmt::Defer(body), start)
             }
-            TokKind::Trust => { self.bump(); let is_arena = self.eat_arena(); let body = self.parse_block(); self.stmt(Stmt::Trust { is_arena, body }, start) }
+            TokKind::Trust if !self.trust_has_expr_cont() => { self.bump(); let is_arena = self.eat_arena(); let body = self.parse_block(); self.stmt(Stmt::Trust { is_arena, body }, start) }
             TokKind::With => { self.bump(); let e = self.parse_expr(); self.stmt(Stmt::With(e), start) }
             TokKind::Use => { self.bump(); let (name, _) = self.expect_ident("variable name"); self.expect(&TokKind::Eq, "`=`"); let value = self.parse_bound_value(); self.stmt(Stmt::UseBind { name, value }, start) }
             TokKind::If => self.parse_if(start),
@@ -81,7 +81,11 @@ impl Parser<'_> {
 
     fn expr_terminates(&self, eid: ExprId) -> bool {
         match self.arena.get_expr(eid).0 {
-            Expr::Call { callee, .. } => matches!(self.arena.get_expr(*callee).0, Expr::Ident(s) if s == "trap" || s == "exit"),
+            Expr::Call { callee, args, .. } => match self.arena.get_expr(*callee).0 {
+                Expr::Ident(s) if s == "trap" || s == "exit" => true,
+                Expr::Ident(s) if s == "assert" => args.len() == 1 && args[0].name.is_none() && matches!(self.arena.get_expr(args[0].value).0, Expr::Bool(false)),
+                _ => false,
+            },
             Expr::IfExpr { then_body, elifs, else_body, .. } => !else_body.is_empty() && self.block_terminates(then_body) && self.block_terminates(else_body) && elifs.iter().all(|(_, _, b)| self.block_terminates(b)),
             Expr::MatchExpr { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.block_terminates(&a.body)),
             Expr::Trust { body, .. } => self.block_terminates(body),
@@ -106,7 +110,7 @@ impl Parser<'_> {
         self.expr(Expr::IfExpr { cond_bind: Some("$v".into()), cond, then_body, elifs: vec![], else_body }, start)
     }
 
-    // x = opt else tag / { ... }  =>  x = if $v = opt: $v else: ...
+    // x = opt else tag / { ... } / trap()  =>  x = if $v = opt: $v else: ...
     pub(super) fn parse_bound_value(&mut self) -> ExprId {
         let start = self.cur().span;
         let cond = self.parse_expr();
@@ -116,7 +120,7 @@ impl Parser<'_> {
             let body = self.parse_block();
             if body.is_empty() { self.diags.error("E018", esp, "guard 'else' block cannot be empty"); }
             body
-        } else {
+        } else if let Some(exit) = self.try_parse_else_trap() { vec![exit] } else {
             let exit = match self.cur().kind {
                 TokKind::Return | TokKind::Break | TokKind::Continue | TokKind::Fail => self.parse_stmt(),
                 _ => { let (tag, sp) = self.expect_ident("error tag"); self.stmt(Stmt::Fail(tag), sp) }
@@ -144,6 +148,10 @@ impl Parser<'_> {
                 }
                 if !self.block_terminates(&body) { self.diags.error("E018", esp, "guard 'else' block must exit via return, fail, break, or continue"); }
                 return self.stmt(Stmt::If { cond_bind: None, cond: lhs, then_body: vec![], elifs: vec![], else_body: body }, start);
+            }
+            if let Some(exit) = self.try_parse_else_trap() {
+                if self.at_val_tail() { let e = self.wrap_opt_else(lhs, vec![exit], start); return self.stmt(Stmt::Expr(e), start); }
+                return self.stmt(Stmt::If { cond_bind: None, cond: lhs, then_body: vec![], elifs: vec![], else_body: vec![exit] }, start);
             }
             let action = if self.eat(&TokKind::Return) { GuardAction::Return(self.parse_opt_return_val()) }
                 else if self.eat(&TokKind::Break) { GuardAction::Break }

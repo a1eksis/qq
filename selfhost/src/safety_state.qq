@@ -12,7 +12,7 @@ FL_RD = 48 as byte
 FL_EDGED = 64 as byte
 CK_RAII = 1; CK_DEFER = 2
 
-struct Storage: vid, mask uint
+struct Storage: vid, mask uint, isolated bool
 struct BEdge: src, own, field uint
 struct Projection: off,pid uint
 struct Pointer: src, own, field uint, via Projection
@@ -374,7 +374,7 @@ _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint) uses all
  for i..st.borrows.len:
   e = st.borrows[i]
   if field!=0 && e.field!=0 && field!=e.field { if e.own==own && own<64 && e.field==safety_field.PARAM_VEC { st.param_views|=1<<own }; continue }
-  if e.src != own && e.src != skip && e.own == own: _=state_set_inv(st, e.src, own, true)
+  if e.src != own && e.src != skip && e.own == own && !safety_field.separate_storage(st,skip,e.src,true): _=state_set_inv(st, e.src, own, true)
 
 invalidate_arena_owner_skip(st *State, own, skip uint) uses alloc:
  for i..st.arena.len:
@@ -382,7 +382,6 @@ invalidate_arena_owner_skip(st *State, own, skip uint) uses alloc:
   if e.src != own && e.src != skip && e.own == own: _=state_set_inv(st, e.src, own, true)
 
 invalidate_arena_owner(st *State, own uint) uses alloc: invalidate_arena_owner_skip(st, own, NO)
-
 invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col uint) uses alloc mem io:
  if st.has_param_view && (expand || (v<st.flags.len && (st.flags[v]&FL_PAL)!=0)): safety_field.invalidate_param_views(st,v)
  if expand && st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
@@ -410,7 +409,10 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint) uses alloc
   if rk == RK_WITH_FIELD { safety_field.invalidate_param_views(st,NO); v = with_vid(sc, ei.r1); invalidate_vid_deep(sc, st, v, derefed, key, fi, ln, col); return }
   ex = &sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT:
-   if rk == RK_LOCAL { r1 = ei.r1; ty = ei.ty; invalidate_vid_deep(sc, st, r1, derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty)), key, fi, ln, col) }
+   if rk == RK_LOCAL:
+    r1=ei.r1; ty=ei.ty; keep=if derefed: safety_field.storage_info(st,r1) else: Storage{}
+    invalidate_vid_deep(sc, st, r1, derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty)), key, fi, ln, col)
+    if keep.isolated: st.independent.push(keep)
    elif ex.s!="_": safety_field.invalidate_param_views(st,NO)
    return
   if k == EK_DEREF { derefed = true; cur = ex.a }

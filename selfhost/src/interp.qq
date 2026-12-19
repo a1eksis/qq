@@ -30,8 +30,10 @@ _run_fn(sm *tys.Sema, entry uint, argv []str, allow_os,redirect bool) RunRes use
  elif vm.flow == FL_FAIL { code = 1; etag = vm.err_tag }
  elif vm.flow == FL_TRAP { code = vm.code; unsup = vm.code == TRAP_UNSUP }
  so = str.buf_new(); se = str.buf_new()
- trust { memcpy((&so) as *byte, (&vm.stdout) as *byte, Buf.size); memcpy((&se) as *byte, (&vm.stderr) as *byte, Buf.size) }
- vm_close(&vm)
+ trust:
+  memcpy((&so) as *byte, (&vm.stdout) as const *byte, Buf.size); memzero((&vm.stdout) as *byte, Buf.size)
+  memcpy((&se) as *byte, (&vm.stderr) as const *byte, Buf.size); memzero((&vm.stderr) as *byte, Buf.size)
+ vm.close()
  RunRes{=ok unsupported=unsup =code err_tag=etag =val stdout=so stderr=se}
 
 _rec_loc(lt *Vec<uint>, lid, ty uint):
@@ -169,6 +171,7 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint) uses alloc mem io sync net
  vm.fp = nfp; vm.lay_s = vm.fn_lay_s[fid]; vm.cur_fn = fid
  vm.self_slot = if f.recv != NO: nfp else: 0
  if f.recv != NO: wr_u64(vm, vm.self_slot, self_v)
+ elif arg_n == 0 && drop_plan.is_helper(vm.sm, fid): wr_u64(vm, loc_addr(vm, 0), self_v)
  for i..arg_n:
   pt = vm.sm.fparams[f.par_s + i].ty; la = loc_addr(vm, i); av = vm.astack[arg_s + i]
   if is_scalar(vm.sm, pt): wr_scalar(vm, la, pt, av)

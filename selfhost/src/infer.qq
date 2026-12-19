@@ -74,17 +74,55 @@ _param(ctx *Ctx,fd *FnDecl,ca CallArg,i uint,variant bool) uint:
  if i>=fd.par_n: return NO
  if variant: ctx.fields[start+i].ty else: ctx.params[start+i].ty
 
-_infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp uint,variant bool=false) Vec<uint> uses alloc mem io:
+// A provisional void can be nested in an array or tuple literal. Callback
+// results and pointees are separate types and do not make an argument void.
+contains_void(sm *Sema, t uint) bool uses alloc:
+ if !(sm.tys[t].kind in K_ARRAY,K_STRUCT): return t==T_VOID
+ use seen=vec.new<uint>()
+ _void_part(sm,t,&seen)
+
+_void_part(sm *Sema, t uint, seen *Vec<uint>) bool:
+ while sm.tys[t].kind==K_ARRAY: t=sm.tys[t].a
+ if sm.tys[t].kind!=K_STRUCT: return t==T_VOID
+ s=sm.structs[sm.tys[t].a]
+ if !str.starts_with(s.name,"__tup$"): return false
+ for i..seen.len { if seen[i]==t: return false }
+ seen.push(t)
+ for i..s.f_n { if _void_part(sm,sm.sfields[s.f_s+i].ty,seen): return true }
+ false
+
+projection(fc *FnCtx, t uint) uint:
+ if t==T_VOID && (fc.in_fp || !fc.report): T_VOID else: T_ERR
+
+value_error(fc *FnCtx, id uint) uint uses alloc mem io:
+ if !fc.report: return T_VOID
+ if fc.in_fp { fc.need_rep=true; return T_VOID }
+ e=fc.sm.ctx.exprs[id]
+ err_code(fc.sm.ctx,"E116",e.file,e.line,e.col,"expression must produce a value")
+ T_ERR
+
+_pending(fc *FnCtx, ex *Expr) uint:
+ // The speculative probe suppresses caller edges. Restore them for the
+ // arguments that can change, postponing lambdas until a hint is available.
+ fc.sm.einfo[ex.a].rk=RK_NONE
+ if fc.report:
+  for i..ex.ival:
+   a=fc.sm.ctx.cargs[ex.d+i].val
+   if fc.sm.ctx.exprs[a].kind!=EK_LAMBDA: _=cexpr.check_expr(fc,a,NO)
+ value_error(fc,ex.a)
+
+_infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp uint,variant bool=false) ?Vec<uint> uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; ts = fd.tp_s; tn = fd.tp_n
  targs = vec.with_cap<uint>(tn); for _i..tn: targs.push(NO)
  sr = fc.report; sp = fc.in_probe; se = fc.eff; srl = fc.raised.len; stn = fc.trust_n; sht = fc.has_trust
  seh = if fc.fn_id != NO && fc.fn_id < fc.eff_head.len: fc.eff_head[fc.fn_id] else: NO
- fc.report=false; fc.in_probe=true; has_lam=false; has_lit=false
+ fc.report=false; fc.in_probe=true; has_lam=false; has_lit=false; pending=false
  for i..ex.ival:
   ca=ctx.cargs[ex.d+i]; k=ctx.exprs[ca.val].kind
   if k==EK_LAMBDA { has_lam=true; continue }
   if k in EK_INT,EK_FLOAT,EK_NONE { has_lit=true; continue }
   at=cexpr.check_expr(fc,ca.val,NO)
+  if contains_void(sm,at) { pending=true; continue }
   pt=_param(ctx,fd,ca,i,variant)
   if pt!=NO: _unify_tp(sm,pt,at,ts,tn,&targs)
  // Let typed arguments constrain literals even when the literal appears first.
@@ -96,7 +134,7 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp uint,variant bool=false) Vec<uint
    at=if k==EK_INT: T_U64 elif k==EK_FLOAT: T_F64 else: sm.mk_opt(T_U64)
    if pt!=NO: _unify_tp(sm,pt,at,ts,tn,&targs)
  if fd.ret != NO && exp != NO: _unify_tp(sm, fd.ret, exp, ts, tn, &targs)
- if has_lam:
+ if has_lam && !pending:
   for i..ex.ival:
    ca = ctx.cargs[ex.d + i]
    if ctx.exprs[ca.val].kind != EK_LAMBDA: continue
@@ -106,6 +144,7 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp uint,variant bool=false) Vec<uint
    if pt!=NO: _unify_tp(sm,pt,at,ts,tn,&targs)
  fc.report = sr; fc.in_probe = sp; fc.eff = se; fc.raised.len = srl; fc.trust_n = stn; fc.has_trust = sht
  if fc.fn_id != NO && fc.fn_id < fc.eff_head.len: fc.eff_head[fc.fn_id] = seh
+ if pending { targs.close(); return none }
  for i..tn { if targs[i] == NO: targs[i] = T_U64 }
  targs
 
@@ -113,7 +152,7 @@ infer_gen_call(fc *FnCtx, id uint, ex Expr, tmi uint, nm str, exp uint) uint use
  sm = fc.sm; ctx = sm.ctx; kb byte[128]
  tidx = sm.gfn_map.get(pool.key_mi_buf(kb, tmi, nm, &ctx.sp)) ?? 0
  fd = ctx.fndecls[ctx.decls[sm.gfns[tidx].decl_idx].a]
- targs = _infer_targs(fc, &ex, &fd, exp)
+ targs = _infer_targs(fc, &ex, &fd, exp) else return _pending(fc,&ex)
  fid = ccall.inst_fn_c(fc, tmi, nm, targs, ex.file, ex.line, ex.col)
  if fid==NO: return ccall.check_args_err(fc,ex)
  sm.einfo[ex.a].rk = RK_FN; sm.einfo[ex.a].r1 = fid
@@ -140,8 +179,9 @@ try_infer_method_call(fc *FnCtx, id uint, ex Expr, rid uint, is_self bool, nm st
   di = if is_e: sm.enums[rid - RECV_ENUM].decl_idx else: sm.structs[rid].decl_idx
   fc.sub_s = if is_e: sm.enums[rid - RECV_ENUM].sub_s else: sm.structs[rid].sub_s
   fc.sub_n = ctx.decls[di].b
- targs = _infer_targs(fc, &ex, &fd, exp)
+ inferred = _infer_targs(fc, &ex, &fd, exp)
  fc.sub_s = os; fc.sub_n = on
+ targs = inferred else return _pending(fc,&ex)
  mfid = ccall.lookup_method_c(fc,rid,nm,targs,ex.file,ex.line,ex.col,tidx)
  if mfid==NO: return ccall.check_args_err(fc,ex)
  if !is_self: safety_chk.check_std_field_write(fc, ctx.exprs[ex.a].a)
@@ -194,7 +234,7 @@ enum_call(fc *FnCtx,id uint,ex,ce Expr,g,exp uint,args Vec<uint>) uint uses allo
     return ccall.finish_enum_call(fc,id,ex,et.a,vi)
   v=sm.ctx.variants[dl.c+vi]
   fd=FnDecl{tp_s=dl.a tp_n=dl.b par_s=v.f_s par_n=v.f_n ret=NO}
-  a=_infer_targs(fc,&ex,&fd,NO,true)
+  a=_infer_targs(fc,&ex,&fd,NO,true) else return _pending(fc,&ex)
  eid=mono.inst_enum(sm,t.module,dl.name,a,ex.file,ex.line,ex.col,fc.report)
  if eid==NO: return ccall.check_args_err(fc,ex)
  ccall.finish_enum_call(fc,id,ex,eid,vi)

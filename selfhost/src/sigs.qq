@@ -3,6 +3,7 @@
 import ast.*; import pool.*; import tys.*
 struct SigsOpts: no_deps, no_std, layout, lines, json, only_pub bool, root_mod str, roots uint
 struct LineIdx: offs Vec<uint>, nlines uint
+LineIdx.close() uses alloc: offs.close()
 
 /// Builds 0-based byte-start offsets for every line in `src` (single O(N) pass).
 build_lines(src str) LineIdx uses alloc:
@@ -10,7 +11,7 @@ build_lines(src str) LineIdx uses alloc:
  for i..src.len:
   if src[i] == '\n': offs.push(i + 1)
  nl = if src.len == 0: 0 elif src[src.len - 1] == '\n': offs.len - 1 else: offs.len
- LineIdx{offs=offs nlines=nl}
+ LineIdx{=offs nlines=nl}
 
 /// Returns the 1-based line `ln` without its trailing `\n` or `\r\n`.
 get_line(src str, li const *LineIdx, ln uint) str:
@@ -28,7 +29,7 @@ slice_lines(src str, li *LineIdx, l1, l2 uint) str:
  src[st..en]
 
 /// Appends `s` escaped for a JSON double-quoted string (without surrounding quotes).
-push_json_esc(sb *Buf, s str) uses alloc mem:
+push_json_esc(sb *Buf, s str) uses alloc:
  run = 0
  for i..s.len:
   b = s[i]
@@ -45,7 +46,7 @@ push_json_esc(sb *Buf, s str) uses alloc mem:
   run = i + 1
  if run < s.len: sb.push(s[run..s.len])
 
-push_jstr(sb *Buf, s str) uses alloc mem { sb.push_byte('"'); push_json_esc(sb, s); sb.push_byte('"') }
+push_jstr(sb *Buf, s str) uses alloc { sb.push_byte('"'); push_json_esc(sb, s); sb.push_byte('"') }
 
 _push_eff_ex(sb *Buf, eff uint, sep byte, q bool):
  bits uint[7] = [EFF_MEM, EFF_ALLOC, EFF_IO, EFF_NET, EFF_MMIO, EFF_PANIC, EFF_SYNC]
@@ -59,7 +60,7 @@ _push_eff_ex(sb *Buf, eff uint, sep byte, q bool):
    if q: sb.push_byte('"')
    first = false
 
-push_eff(sb *Buf, eff uint, sep byte) uses alloc mem: _push_eff_ex(sb, eff, sep, false)
+push_eff(sb *Buf, eff uint, sep byte) uses alloc: _push_eff_ex(sb, eff, sep, false)
 is_std_path(p str) bool: str.starts_with(p, "std/") || str.contains(p, "/std/")
 is_std_mod(ctx *Ctx, m Mod) bool: m.is_std || (m.file < ctx.files.len && is_std_path(ctx.files[m.file].path))
 
@@ -95,7 +96,7 @@ shared_dir_prefix(ctx *Ctx, opts SigsOpts, ast_only bool) str:
   cnt++
  if cnt < 2 || pref.len <= 1: "" else: pref
 
-push_loc_p(ctx *Ctx, sb *Buf, fi, mod_fi, ln uint, show bool, pref str) uses alloc mem:
+push_loc_p(ctx *Ctx, sb *Buf, fi, mod_fi, ln uint, show bool, pref str) uses alloc:
  if !show || ln == 0 || fi >= ctx.files.len: return
  if fi != mod_fi:
   p = ctx.files[fi].path
@@ -103,7 +104,7 @@ push_loc_p(ctx *Ctx, sb *Buf, fi, mod_fi, ln uint, show bool, pref str) uses all
   sb.push_byte(' '); sb.push(p)
  sb.push_byte(':'); sb.push_u64(ln)
 
-push_mod_hdr_p(ctx *Ctx, m Mod, lines bool, pref str, sb *Buf) uses alloc mem:
+push_mod_hdr_p(ctx *Ctx, m Mod, lines bool, pref str, sb *Buf) uses alloc:
  if lines && m.file < ctx.files.len:
   p = ctx.files[m.file].path
   if pref.len > 0 && str.starts_with(p, pref): p = p[pref.len..p.len]
@@ -115,10 +116,7 @@ lookup_fn_id(sm *Sema,mi uint,fd FnDecl) uint uses alloc mem:
  kb byte[128]
  if fd.recv.len==0: return sm.fn_map.get(key_mi_buf(kb,mi,fd.name,&sm.ctx.sp)) ?? NO
  k=key_mi_buf(kb,mi,fd.recv,&sm.ctx.sp)
- sid=sm.struct_map.get(k) ?? NO
- if sid==NO:
-  if eid=sm.enum_map.get(k): sid=RECV_ENUM|eid
-  else: return NO
+ sid=if s=sm.struct_map.get(k): s elif eid=sm.enum_map.get(k): RECV_ENUM|eid else: return NO
  sm.method_map.get(key_mi_buf(kb,sid,fd.name,&sm.ctx.sp)) ?? NO
 
 /// Formatted signatures with `--no-deps`, `--no-std`, `--pub`, `--layout`, `--lines`, and `--json`.
@@ -144,7 +142,7 @@ format_sigs_opts(sm *Sema, opts SigsOpts) str uses alloc mem:
 is_uint_te(ctx *Ctx, tid uint) bool: tid != NO && ctx.tys[tid].kind == TE_NAMED && ctx.tys[tid].s == "uint"
 is_void_te(ctx *Ctx, tid uint) bool: tid == NO || ctx.tys[tid].kind == TE_VOID
 
-fmt_te_ex(ctx *Ctx, tid uint, sep, no_str str, sb *Buf) uses alloc mem:
+fmt_te_ex(ctx *Ctx, tid uint, sep, no_str str, sb *Buf) uses alloc:
  if tid == NO { sb.push(no_str); return }
  te = ctx.tys[tid]; k = te.kind
  if k == TE_VOID: sb.push("void")
@@ -170,7 +168,7 @@ fmt_te_ex(ctx *Ctx, tid uint, sep, no_str str, sb *Buf) uses alloc mem:
   if k == TE_CLOSURE && te.s.len > 0 { sb.push(" uses "); sb.push(te.s) }
  elif k == TE_TUPLE { sb.push_byte('('); for i..te.b { if i > 0: sb.push(sep); fmt_te_ex(ctx, ctx.ids[te.a + i], sep, no_str, sb) }; sb.push_byte(')') }
 
-fmt_te_to(ctx *Ctx, tid uint, sb *Buf) uses alloc mem: fmt_te_ex(ctx, tid, ", ", "void", sb)
+fmt_te_to(ctx *Ctx, tid uint, sb *Buf) uses alloc: fmt_te_ex(ctx, tid, ", ", "void", sb)
 
 _push_cval(sm *Sema, ci ConstInfo, sb *Buf):
  if ci.is_float: sb.push(ci.ftxt)
@@ -201,8 +199,8 @@ _te_eq(ctx *Ctx, a, b uint) bool:
  ta = ctx.tys[a]; tb = ctx.tys[b]
  if ta.kind != tb.kind || ta.flag != tb.flag || ta.s != tb.s || ta.s2 != tb.s2: return false
  k = ta.kind
- if k == TE_VOID || k == TE_NAMED || k == TE_QUAL: return true
- if k == TE_PTR || k == TE_SLICE || k == TE_OPT: return _te_eq(ctx, ta.a, tb.a)
+ if k in TE_VOID, TE_NAMED, TE_QUAL: return true
+ if k in TE_PTR, TE_SLICE, TE_OPT: return _te_eq(ctx, ta.a, tb.a)
  if k == TE_ARRAY: return ta.b == tb.b && _te_eq(ctx, ta.a, tb.a)
  if ta.b != tb.b: return false
  if (k == TE_FNPTR || k == TE_CLOSURE) && !_te_eq(ctx, ta.c, tb.c): return false
@@ -284,7 +282,7 @@ _fmt_decl_ex(sm *Sema, mi uint, dl Decl, layout, incl_gen, only_pub bool, sb *Bu
    return true
  false
 
-push_targs(ctx *Ctx, s, n uint, sb *Buf) uses alloc mem:
+push_targs(ctx *Ctx, s, n uint, sb *Buf) uses alloc:
  if n == 0: return
  sb.push_byte('<')
  for i..n { if i > 0: sb.push(", "); sb.push(ctx.strs[s + i]) }
@@ -304,7 +302,7 @@ fmt_fn_sig_to(sm *Sema, f FnInfo, sb *Buf) uses alloc mem:
  if (eff & EFF_ENF) != 0 { sb.push(" uses "); push_eff(sb, eff, ' ') }
  if f.has_trust: push_trust_tag(if f.has_arena_trust: 3 else: 1, sb)
 
-fmt_ast_params_ex(ctx *Ctx, ps, pn uint, keep_uint, show_use, skip_no bool, sep, no_str str, sb *Buf) uses alloc mem:
+fmt_ast_params_ex(ctx *Ctx, ps, pn uint, keep_uint, show_use, skip_no bool, sep, no_str str, sb *Buf) uses alloc:
  sb.push_byte('(')
  for i..pn:
   if i > 0: sb.push(", ")
@@ -315,7 +313,7 @@ fmt_ast_params_ex(ctx *Ctx, ps, pn uint, keep_uint, show_use, skip_no bool, sep,
   if p.def_e != NO { sb.push(" = "); doc.fmt_expr_to(ctx, p.def_e, 0, sb) }
  sb.push_byte(')')
 
-fmt_ast_params(ctx *Ctx, ps, pn uint, keep_uint bool, sb *Buf) uses alloc mem:
+fmt_ast_params(ctx *Ctx, ps, pn uint, keep_uint bool, sb *Buf) uses alloc:
  sb.push_byte('(')
  for i..pn:
   if i > 0: sb.push(", ")
@@ -329,7 +327,7 @@ fmt_ast_params(ctx *Ctx, ps, pn uint, keep_uint bool, sb *Buf) uses alloc mem:
   if p.def_e != NO { sb.push(" = "); doc.fmt_expr_to(ctx, p.def_e, 0, sb) }
  sb.push_byte(')')
 
-fmt_ast_struct(ctx *Ctx, dl Decl, only_pub, keep_uint bool, sb *Buf) bool uses alloc mem:
+fmt_ast_struct(ctx *Ctx, dl Decl, only_pub, keep_uint bool, sb *Buf) bool uses alloc:
  if dl.flag: sb.push("packed ")
  sb.push("struct "); sb.push(dl.name); push_targs(ctx, dl.a, dl.b, sb); sb.push(" {"); first = true
  for i..dl.d:
@@ -366,7 +364,7 @@ _j_decls(sm *Sema, mi uint, m Mod, opts SigsOpts, sb *Buf):
   if dl.kind != DK_CONST || is_priv(dl.name): continue
   if cid = sm.const_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
    j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(sm.consts[cid].ty))
-   vb = str.buf_with_cap(16); _push_cval(sm, sm.consts[cid], &vb); sb.push(",\"val\":"); push_jstr(sb, vb.as_str()); vb.close()
+   use vb = str.buf_with_cap(16); _push_cval(sm, sm.consts[cid], &vb); sb.push(",\"val\":"); push_jstr(sb, vb.as_str())
    jline(sb, dl.line, opts.lines); sb.push_byte('}')
   elif caid = sm.const_arr_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
    j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(sm.const_arrs[caid].ty)); jline(sb, dl.line, opts.lines); sb.push_byte('}')

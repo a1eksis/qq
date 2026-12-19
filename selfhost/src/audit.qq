@@ -89,40 +89,26 @@ _aw_e(w *AW, id, d uint) uses alloc:
  elif k == EK_CATCH { _aw_e(w, ex.a, d + 1); for j..ex.c { ca = &ctx.carms[ex.b + j]; _aw_ss(w, ca.b_s, ca.b_n, d + 1) } }
  elif k == EK_LAMBDA: _aw_ss(w, ex.c, ex.d, d + 1)
 
-_item_lt(ctx const *Ctx, a, b AItem) bool:
- if a.fi != b.fi: str_lt(ctx.files[a.fi].path, ctx.files[b.fi].path)
- elif a.line != b.line: a.line < b.line
- elif a.col != b.col: a.col < b.col
- elif a.kind != b.kind: a.kind < b.kind
- else: str_lt(a.name, b.name)
-
-_sift(ctx const *Ctx, v *Vec<AItem>, root, end uint):
- r = root
- while r * 2 + 1 < end:
-  c = r * 2 + 1
-  if c + 1 < end && _item_lt(ctx, v[c], v[c + 1]): c++
-  if !_item_lt(ctx, v[r], v[c]): return
-  t = v[r]; v[r] = v[c]; v[c] = t; r = c
-
-_sort_items(ctx const *Ctx, v *Vec<AItem>):
- n = v.len
- if n <= 1: return
- i = n / 2
- while i > 0 { i--; _sift(ctx, v, i, n) }
- e = n
- while e > 1 { e--; t = v[0]; v[0] = v[e]; v[e] = t; _sift(ctx, v, 0, e) }
+_item_cmp(ctx const *Ctx, a, b AItem) int:
+ if a.fi != b.fi: return str.cmp(ctx.files[a.fi].path, ctx.files[b.fi].path)
+ if a.line != b.line: return (a.line as int) - (b.line as int)
+ if a.col != b.col: return (a.col as int) - (b.col as int)
+ if a.kind != b.kind: return (a.kind as int) - (b.kind as int)
+ str.cmp(a.name, b.name)
 
 _kind_str(k uint) str:
  if k == 1: "trust" elif k == 2: "trust_arena" elif k == 3: "uses_mem" else: "extern"
 
-_module(w *AW,m Mod) uses alloc mem:
+_module(w *AW,m Mod) uses alloc:
  ctx=w.ctx
  w.hit=false
  for di..m.decl_n:
   dl=&ctx.decls[m.decl_s+di]
   if dl.kind==DK_FN:
    fd=&ctx.fndecls[dl.a]
-   if w.detail: w.owner=if fd.recv.len>0: join3(&w.names,fd.recv,".",fd.name) else: fd.name
+   if w.detail:
+    if fd.recv.len>0 { use nb=f"{fd.recv}.{fd.name}"; w.owner=w.names.dup(nb.as_str()) }
+    else: w.owner=fd.name
    for ei..fd.eff_n:
     if ctx.strs[fd.eff_s+ei]=="mem" { _add(w,fd.file,fd.line,fd.col,3); break }
    // Count defaults at the declaration once, even after materialization at call sites.
@@ -138,19 +124,21 @@ _module(w *AW,m Mod) uses alloc mem:
     _aw_ids(w,ec.req_s,ec.req_n,0); _aw_ids(w,ec.ens_s,ec.ens_n,0)
     if ec.req_n>0 || ec.ens_n>0:
      w.totals.axioms++
-     if w.detail: w.owner=join2(&w.names,dl.name,if ec.req_n>0&&ec.ens_n>0: " [req/ens]" elif ec.req_n>0: " [req]" else: " [ens]")
+     if w.detail:
+      suf=if ec.req_n>0&&ec.ens_n>0: " [req/ens]" elif ec.req_n>0: " [req]" else: " [ens]"
+      use nb=f"{dl.name}{suf}"; w.owner=w.names.dup(nb.as_str())
    _add(w,dl.file,dl.line,dl.col,4)
   elif dl.kind in DK_CONST,DK_GLOBAL { w.owner=dl.name; _aw_e(w,dl.val,0) }
   elif dl.kind==DK_TEST { w.owner="test"; _aw_ss(w,dl.a,dl.b,0) }
 
 /// Count source declarations in a loaded context without gathering names or locations.
-count(ctx const *Ctx) Counts uses alloc mem:
- use w=AW{ctx=ctx}
+count(ctx const *Ctx) Counts uses alloc:
+ use w=AW{=ctx names=pool_new()}
  for m in ctx.mods: _module(&w,m)
  w.totals
 
 _run_audit(ctx const *Ctx, no_deps, no_std, summary, as_json bool) uses io alloc mem:
- use w=AW{ctx=ctx detail=!summary}
+ use w=AW{=ctx names=pool_new() detail=!summary}
  use seen=map.str_new()
  files=0; tot_l=0; tf=0
  for m in ctx.mods:
@@ -166,8 +154,8 @@ _run_audit(ctx const *Ctx, no_deps, no_std, summary, as_json bool) uses io alloc
   _module(&w,m)
   if w.hit: tf++
  c=w.totals; items=&w.items
- if !summary: _sort_items(ctx,items)
- sb = str.buf_with_cap(if summary: 128 else: 128 + items.len * 48)
+ if !summary: items.sort_by(|a,b| _item_cmp(ctx,*a,*b))
+ use sb = str.buf_with_cap(if summary: 128 else: 128 + items.len * 48)
  if as_json:
   sb.push("{\"files\":"); sb.push_u64(files); sb.push(",\"lines\":"); sb.push_u64(tot_l)
   sb.push(",\"trust\":"); sb.push_u64(c.trusted); sb.push(",\"trust_arena\":"); sb.push_u64(c.arena)
@@ -188,24 +176,22 @@ _run_audit(ctx const *Ctx, no_deps, no_std, summary, as_json bool) uses io alloc
   sb.push(" axioms="); sb.push_u64(c.axioms); sb.push(" (tcb_files="); sb.push_u64(tf); sb.push(")\n")
   if !summary:
    for i..items.len { it = items[i]; sb.push(ctx.files[it.fi].path); sb.push_byte(':'); sb.push_u64(it.line); sb.push_byte(' '); sb.push(_kind_str(it.kind)); sb.push_byte(' '); sb.push(it.name); sb.push_byte('\n') }
- io.print(sb.as_str()); sb.close()
+ io.print(sb.as_str())
 
 /// `qq audit [--no-deps] [--no-std] [--summary] [--json] [files...]`
 cmd_audit(st, n uint) int uses io alloc mem:
- no_deps = false; no_std = false; summary = false; as_json = false; files = vec.new<str>()
+ no_deps = false; no_std = false; summary = false; as_json = false; use files = vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if a == "--no-deps": no_deps = true
   elif a == "--no-std": no_std = true
-  elif a == "--summary" || a == "-s": summary = true
+  elif a in "--summary", "-s": summary = true
   elif a == "--json": as_json = true
-  elif str.starts_with(a, "-") { files.close(); return err_flag("audit", a) }
+  elif str.starts_with(a, "-"): return err_flag("audit", a)
   else: files.push(a)
- fsp = pool_new(); ctx = ctx_new()
- if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 }
+ use fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
+ if !resolve_cli_files(&fsp, &files): return 2
  lok = if no_deps: parse_files_only(&ctx, &files) else: load.load_files(&ctx, &files)
- files.close(); fsp.close()
- if !lok { close_ctx_srcs(&ctx); return 1 }
+ if !lok: return 1
  _run_audit(&ctx,no_deps,no_std,summary,as_json)
- close_ctx_srcs(&ctx)
  0

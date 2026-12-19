@@ -82,7 +82,7 @@ _parse_pax(rec str,is_global bool,pax_path *str) uint:
   if key=="size": return _EBAD
   if key=="path":
    if is_global||val.len==0: return _EBAD
-   pax_path[0]=val
+   *pax_path=val
   i=end
  _OK
 
@@ -173,11 +173,7 @@ parse_str(s str,max_entries uint,max_total uint) Archive!badtar|unsafe|limit use
  names=if est>0: str.buf_with_cap(est*24) else: str.buf_new()
  entries=if est>0: vec.with_cap<Entry>(est) else: vec.new<Entry>()
  rc=trust { _parse_into(s,max_entries,max_total,&names,&entries) }
- if rc!=_OK:
-  names.close(); entries.close()
-  if rc==_EUNSAFE: fail unsafe
-  if rc==_ELIMIT: fail limit
-  fail badtar
+ rc==_OK else { names.close(); entries.close(); if rc==_EUNSAFE: fail unsafe; if rc==_ELIMIT: fail limit; fail badtar }
  Archive{=names entries data=s}
 
 /// Parses a POSIX ustar tar archive from byte slice `data` (borrowed zero-copy).
@@ -227,17 +223,11 @@ Writer._add(name str,data str,is_dir bool,mode uint)!badtar uses alloc:
  if plen>256: fail badtar
  pre=""; short_nm=name[..end]
  if plen>100:
-  min_k=if is_dir: (if end>100: end-100 else: 1) else: (if end>101: end-101 else: 1)
-  max_k=if end>=2: end-2 else: 0
-  if max_k>155: max_k=155
-  split=0; found=false
-  if max_k>=min_k:
-   k=max_k
-   while true:
-    if name[k]=='/' { split=k; found=true; break }
-    if k==min_k: break
-    k--
-  if !found: fail badtar
+  // Count the directory slash in the 100-byte name.
+  lo=plen-101; lo max=1
+  hi=end-1; hi min=156
+  rel=str.last_index_of_byte(name[lo..hi],'/') else badtar
+  split=lo+rel
   pre=name[..split]; short_nm=name[split+1..end]
  _emit_ustar(&buf,short_nm,pre,is_dir,if is_dir: '5' else: '0',mode,data)
 
@@ -321,7 +311,10 @@ test "tar Writer, ustar prefix splitting, and roundtrip":
  wb.add_file(lp257.as_str(),"x") !badtar: bad++
  wb.add_file("ok.txt","x",0o10000000) !badtar: bad++
  wb.add_dir("..") !badtar: bad++
- assert(bad==8)
+ wb.add_dir(lp.as_str()) !badtar: bad++
+ assert(bad==9)
+ wb.add_dir(lp.as_str()[..255])?
+ assert(wb.buf[99]=='/'&&wb.buf[345..500] as str==lp.as_str()[..155])
 
 test "tar path safety, pax, gnu rejection, and malformed headers":
  assert(is_safe_rel_path("a/b.txt")&&is_safe_rel_path("./pkg/hi.txt")&&is_safe_rel_path("pkg/")&&is_safe_rel_path("a/..b"))

@@ -59,8 +59,7 @@ has_name(src, name str) bool:
  if name.len==0 || name.len>=64: return str.contains(src,name)
  i=0
  while i<src.len:
-  pos=str.find(src[i..],name) ?? src.len
-  if pos==src.len: return false
+  pos=str.find(src[i..],name) else return false
   i+=pos
   end=i+name.len
   if end==src.len || !_is_id_b(src[end]): return true
@@ -132,18 +131,18 @@ struct DeclId: mi,di uint
 
 /// Extracts matching declaration(s) for `name`, `mod.name`, `Type.method`, or `mod.Type.method`.
 /// Returns an owned buffer, empty when no declaration matches.
-find_sym(ctx *Ctx, query str, dense, json bool) Buf uses alloc mem:
+find_sym(ctx *Ctx, query str, dense, json bool) Buf uses alloc:
  use found=vec.new<DeclId>()
  select_sym(ctx,query,dense,json,0,&found)
 
-select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Buf uses alloc mem:
+select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Buf uses alloc:
  sb = str.buf_new()
  if query.len == 0: return sb
  for mi..ctx.mods.len:
   m = ctx.mods[mi]
   if m.file >= ctx.files.len: continue
   li_built = false
-  li = LineIdx{offs=vec.new<uint>() nlines=0}
+  li = LineIdx{}
   fobj = ctx.files[m.file]
   for di..m.decl_n:
    dl = &ctx.decls[m.decl_s + di]
@@ -159,14 +158,14 @@ select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Bu
    if kind.len == 0: continue
    found.push(DeclId{mi m.decl_s+di})
    if !li_built:
-    li.offs.close()
+    li.close()
     li = build_lines(fobj.src)
     li_built = true
    l1 = dl.line
    next_l = if di + 1 < m.decl_n: ctx.decls[m.decl_s + di + 1].line else: 0
    l2 = _find_end_line(fobj.src, &li, l1, next_l)
    raw = slice_lines(fobj.src, &li, l1, l2)
-   fb = if dense: fmt.format_src(raw, fmt.FM_DENSE) else: str.buf_new()
+   use fb = if dense: fmt.format_src(raw, fmt.FM_DENSE) else: str.buf_new()
    code = if dense: fb.as_str() else: raw
    has_nl = code.len > 0 && code[code.len - 1] == '\n'
    if json:
@@ -189,29 +188,27 @@ select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Bu
     sb.push(nm); sb.push(")\n")
     sb.push(code)
     if !has_nl: sb.push_byte('\n')
-   fb.close()
-   if budget>0 && sb.len>budget-4 { li.offs.close(); return sb }
-  li.offs.close()
+   if budget>0 && sb.len>budget-4 { li.close(); return sb }
+  li.close()
  sb
 
 /// Splits `q` into optional `(mod, qual, name)` (supporting `a`, `a.b`, `a.b.c`).
 parse_query(q str, qm, qq, qn *str):
  *qm = ""; *qq = ""; *qn = q
- if d1 = str.index_of_byte(q, '.'):
-  rest = q[d1 + 1..q.len]
-  if d2 = str.index_of_byte(rest, '.'):
-   *qm = q[0..d1]; *qq = rest[0..d2]; *qn = rest[d2 + 1..rest.len]
-  else { *qq = q[0..d1]; *qn = rest }
+ d1 = str.index_of_byte(q, '.') else return
+ rest = q[d1 + 1..]
+ d2 = str.index_of_byte(rest, '.') else { *qq = q[..d1]; *qn = rest; return }
+ *qm = q[..d1]; *qq = rest[..d2]; *qn = rest[d2 + 1..]
 
 /// Returns the head type identifier of a `TyExpr` after stripping pointer/opt/slice/array wrappers.
 te_head(ctx const *Ctx, tid uint) str:
  cur = tid
- for _i..16:
+ for _..16:
   if cur == NO || cur >= ctx.tys.len: return ""
   te = &ctx.tys[cur]
-  if te.kind == TE_PTR || te.kind == TE_OPT || te.kind == TE_SLICE || te.kind == TE_ARRAY: cur = te.a
+  if te.kind in TE_PTR, TE_OPT, TE_SLICE, TE_ARRAY: cur = te.a
   elif te.kind == TE_NAMED: return te.s
-  elif te.kind == TE_QUAL || te.kind == TE_GENERIC: return te.s2
+  elif te.kind in TE_QUAL, TE_GENERIC: return te.s2
   else: return ""
  ""
 
@@ -225,10 +222,10 @@ infer_init_ty(ctx const *Ctx, id uint) str:
   ce = &ctx.exprs[ex.a]
   if ce.kind == EK_FIELD && ce.a < ctx.exprs.len && ctx.exprs[ce.a].kind == EK_IDENT:
    bm = ctx.exprs[ce.a].s
-   if bm == "str" && (ce.s == "buf_new" || ce.s == "buf_with_cap"): return "Buf"
-   if bm == "vec" && (ce.s == "new" || ce.s == "with_cap"): return "Vec"
-   if bm == "map" && (ce.s == "str_new" || ce.s == "str_with_cap" || ce.s == "str_map"): return "StrMap"
-   if bm == "map" && (ce.s == "u64_new" || ce.s == "u64_with_cap" || ce.s == "u64_map"): return "U64Map"
+   if bm == "str" && (ce.s in "buf_new", "buf_with_cap"): return "Buf"
+   if bm == "vec" && (ce.s in "new", "with_cap"): return "Vec"
+   if bm == "map" && (ce.s in "str_new", "str_with_cap", "str_map"): return "StrMap"
+   if bm == "map" && (ce.s in "u64_new", "u64_with_cap", "u64_map"): return "U64Map"
    if bm == "ast" && ce.s == "ctx_new": return "Ctx"
    if bm == "pool" && ce.s == "pool_new": return "Pool"
   elif ce.kind == EK_IDENT && ce.s == "pool_new": return "Pool"

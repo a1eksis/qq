@@ -1,6 +1,7 @@
 mod abi;
 mod call;
 mod ctrl;
+mod destruction;
 mod expr;
 mod fmt;
 mod fstr;

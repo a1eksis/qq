@@ -128,11 +128,7 @@ try_fast_slice(g *AGen, ex Expr, ty, d, dst uint) bool uses alloc mem:
   if lr != 0: g.a.sub(15, 0, lr)
   elif limm == 0: g.a.mov_reg(15, 0)
   else: g.a.sub_imm(15, 0, limm)
- if lr != 0:
-  if esz == 1: g.a.add(14, bp, lr)
-  elif esz == 2: g.a.add_lsl(14, bp, lr, 1)
-  elif esz == 4: g.a.add_lsl(14, bp, lr, 2)
-  else: g.a.add_lsl(14, bp, lr, 3)
+ if lr != 0 { if esz == 1: g.a.add(14, bp, lr) elif esz == 2: g.a.add_lsl(14, bp, lr, 1) elif esz == 4: g.a.add_lsl(14, bp, lr, 2) else: g.a.add_lsl(14, bp, lr, 3) }
  elif limm == 0: g.a.mov_reg(14, bp)
  else: g.a.add_sub_const(14, bp, limm * esz, 16, false)
  if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(14, 15, FP, d as int); if dst == 0 { fp_addr(g, 0, d) }; return true }
@@ -373,9 +369,17 @@ load_sp_param(g *AGen, i, base_r uint) uses alloc:
  br = base_r
  if pr == br { g.a.mov_reg(15, br); br = 15 }
  if pr != 0: g.a.ldr_uoff(pr, br, 8, 0)
- elif po != 0 { g.a.ldr_uoff(16, br, 8, 0); st64_fp(g, 16, po) }
+ elif po != 0 { g.a.ldr_uoff(17, br, 8, 0); st64_fp(g, 17, po) }
  if lr != 0: g.a.ldr_uoff(lr, br, 8, 8)
- elif lo != 0 { g.a.ldr_uoff(16, br, 8, 8); st64_fp(g, 16, lo) }
+ elif lo != 0 { g.a.ldr_uoff(17, br, 8, 8); st64_fp(g, 17, lo) }
+
+/// Initializes a local scalar-replaced `str`/`bytes`/`slice` `(sp_ptr, sp_len)` from `rhs`.
+emit_sp_init(g *AGen, lid, rhs uint) uses alloc mem:
+ ex = g.sm.ctx.exprs[rhs]; ei = g.sm.einfo[rhs]
+ if ex.kind == EK_STR { ro = intern_ro(g, ex.s); a64_rt.emit_ro_addr(&g.a, 1, ro); pl = g.sp_ptr[lid]; ll = g.sp_len[lid]; if g.loc_reg[pl] != 0 || g.loc_off[pl] != 0 { st_loc(g, 1, pl, tys.T_U64) }; if g.loc_reg[ll] != 0 || g.loc_off[ll] != 0 { g.a.mov_imm64(15, ex.s.len); st_loc(g, 15, ll, tys.T_U64) }; return }
+ if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL && is_sp_param(g, ei.r1) { pl = g.sp_ptr[lid]; ll = g.sp_len[lid]; if g.loc_reg[pl] != 0 || g.loc_off[pl] != 0 { ld_loc(g, 1, g.sp_ptr[ei.r1], tys.T_U64); st_loc(g, 1, pl, tys.T_U64) }; if g.loc_reg[ll] != 0 || g.loc_off[ll] != 0 { ld_loc(g, 15, g.sp_len[ei.r1], tys.T_U64); st_loc(g, 15, ll, tys.T_U64) }; return }
+ if a64_expr.is_addr(g, rhs): a64_expr.emit_addr(g, rhs) else: a64_expr.emit_val(g, rhs, 0)
+ load_sp_param(g, lid, 0)
 
 /// Returns instruction count (1..4) to materialize 64-bit constant `v` via `mov_imm64`.
 imm_cost(v uint) uint:

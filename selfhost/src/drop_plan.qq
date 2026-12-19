@@ -1,0 +1,361 @@
+/// Unified structural deterministic destruction resolution, AST synthesis, and safety predicates.
+
+import ast.*; import tys.*
+CL_UNKNOWN = 0 as byte; CL_TRIVIAL = 1 as byte; CL_NEEDED = 2 as byte
+CL_CALL = 3 as byte; CL_UNBOUND = 4 as byte; CL_LIMIT = 5 as byte
+
+struct Drops:
+ by_ty Vec<byte>
+ call_fn Vec<uint>
+ h_fids, h_tys, h_cs, h_cn, h_cp Vec<uint>
+ h_map map.U64Map
+
+drops_new() Drops uses alloc mem:
+ Drops{
+  by_ty=vec.new<byte>() call_fn=vec.new<uint>()
+  h_fids=vec.new<uint>() h_tys=vec.new<uint>() h_cs=vec.new<uint>() h_cn=vec.new<uint>() h_cp=vec.new<uint>()
+  h_map=map.u64_new()
+ }
+
+Drops.close() uses alloc:
+ by_ty.close(); call_fn.close()
+ h_fids.close(); h_tys.close(); h_cs.close(); h_cn.close(); h_cp.close(); h_map.close()
+
+helper_idx(sm *Sema, fid uint) uint:
+ if sm.drops.h_fids.len == 0: return NO
+ sm.drops.h_map.get(fid) ?? NO
+
+is_helper(sm *Sema, fid uint) bool: helper_idx(sm, fid) != NO
+
+helper_ty(sm *Sema, fid uint) uint:
+ hi = helper_idx(sm, fid)
+ if hi == NO: NO else: sm.drops.h_tys[hi]
+
+call_of(d *Drops, ty uint) uint:
+ if ty < d.by_ty.len && d.by_ty[ty] == CL_CALL: d.call_fn[ty] else: NO
+
+structural(sm *Sema, ty uint) bool:
+ cf = call_of(&sm.drops, ty)
+ cf != NO && is_helper(sm, cf)
+
+_ensure(d *Drops, ty uint) uses alloc:
+ while d.by_ty.len <= ty { d.by_ty.push(CL_UNKNOWN); d.call_fn.push(NO) }
+
+_set(d *Drops, ty uint, st byte, cf uint) uses alloc:
+ _ensure(d, ty); d.by_ty[ty] = st; d.call_fn[ty] = cf
+
+_declared_recv(sm *Sema, rid uint) (byte, uint) uses alloc mem:
+ kb byte[128]
+ if fid = trust { sm.method_map.get(pool.key_mi_buf(kb, rid, "close", &sm.ctx.sp)) }:
+  return if sm.fns[fid].par_n == 0: (CL_CALL, fid) else: (CL_TRIVIAL, NO)
+ if sm.gmethod_map.len == 0: return (CL_TRIVIAL, NO)
+ if rid < RECV_ENUM && sm.structs[rid].module == NO: return (CL_TRIVIAL, NO)
+ ti = mono.method_template(sm, rid, "close")
+ if ti == NO: return (CL_TRIVIAL, NO)
+ fd = &sm.ctx.fndecls[sm.ctx.decls[sm.gmethods[ti].decl_idx].a]
+ if fd.par_n != 0: return (CL_TRIVIAL, NO)
+ if fd.tp_n == 0: (CL_NEEDED, NO) else: (CL_UNBOUND, NO)
+
+_declared_close(sm *Sema, ty uint) (byte, uint) uses alloc mem:
+ if ty == NO || ty == T_ERR || ty >= sm.tys.len: return (CL_TRIVIAL, NO)
+ t = sm.tys[ty]
+ if t.kind == K_STRUCT: return _declared_recv(sm, t.a)
+ if t.kind == K_ENUM: return _declared_recv(sm, RECV_ENUM | t.a)
+ (CL_TRIVIAL, NO)
+
+explicit_close(sm *Sema, ty uint) bool uses alloc mem:
+ st, _ = _declared_close(sm, ty)
+ st != CL_TRIVIAL
+
+explicit_close_recv(sm *Sema, rid uint) bool uses alloc mem:
+ st, _ = _declared_recv(sm, rid)
+ st != CL_TRIVIAL
+
+_push_children(sm *Sema, ty uint, out *Vec<uint>) uses alloc:
+ if ty == NO || ty == T_ERR || ty >= sm.tys.len: return
+ t = sm.tys[ty]; k = t.kind
+ if k == K_STRUCT:
+  si = sm.structs[t.a]
+  for i..si.f_n: out.push(sm.sfields[si.f_s + i].ty)
+ elif k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n:
+   vi = sm.evars[ei.v_s + i]
+   for j..vi.f_n: out.push(sm.vfields[vi.f_s + j].ty)
+ elif k == K_OPT || (k == K_ARRAY && t.b > 0):
+  out.push(t.a)
+
+_sort_dedup(v *Vec<uint>):
+ n = v.len
+ for i in 1..n:
+  x = v[i]; j = i
+  while j > 0 && v[j - 1] > x { v[j] = v[j - 1]; j-- }
+  v[j] = x
+ if n < 2: return
+ w = 1
+ for i in 1..n:
+  if v[i] != v[w - 1] { v[w] = v[i]; w++ }
+ v.len = w
+
+_add_helper_edge(fc *chk.FnCtx, fid, c uint) uses alloc mem:
+ ck = (c << 32) | fid
+ if !fc.cg_seen.has(ck):
+  fc.cg_seen.set(ck, 1)
+  while fc.cg_head.len <= c: fc.cg_head.push(NO)
+  ei = fc.cg_edges.len; fc.cg_edges.push(chk.CgEdge{caller=fid next=fc.cg_head[c]}); fc.cg_head[c] = ei
+ ek = (fid << 34) | (c << 2) | 2
+ if !fc.eff_seen.has(ek):
+  fc.eff_seen.set(ek, 1)
+  while fc.eff_head.len <= fid: fc.eff_head.push(NO)
+  ni = fc.eff_edges.len; fc.eff_edges.push(chk.EffEdge{callee=c next=fc.eff_head[fid] in_trust=false drop=true}); fc.eff_head[fid] = ni
+
+_new_helper(fc *chk.FnCtx, ty, fi, ln, col uint, calls *Vec<uint>) uint uses alloc mem:
+ sm = fc.sm; fid = sm.fns.len
+ module = sm.fns[calls[0]].module
+ ptr = sm.mk_ptr(false, ty)
+ ps = sm.fparams.len
+ sm.fparams.push(FnParam{name="value" ty=ptr})
+ nm = pool.join_u(&sm.ctx.sp, "__drop$", ty)
+ sm.fns.push(FnInfo{=
+  module file=fi line=ln col recv=NO name=nm par_s=ps par_n=1 ret=T_VOID
+  is_priv=true is_mono=true decl=0 ret_lid=NO nlocals=1
+ })
+ d = &sm.drops; hi = d.h_fids.len; cs = d.h_cp.len
+ for i..calls.len:
+  c = calls[i]; d.h_cp.push(c); _add_helper_edge(fc, fid, c)
+ d.h_fids.push(fid); d.h_tys.push(ty); d.h_cs.push(cs); d.h_cn.push(calls.len)
+ d.h_map.set(fid, hi)
+ fid
+
+_derive(fc *chk.FnCtx, ty uint, ch_pool *Vec<uint>, cs, cn uint, mat bool, fi, ln, col uint) uses alloc mem:
+ sm = fc.sm; d = &sm.drops
+ use calls = vec.new<uint>()
+ for i..cn:
+  ct = ch_pool[cs + i]
+  st = if ct < d.by_ty.len: d.by_ty[ct] else: CL_TRIVIAL
+  if st == CL_TRIVIAL: continue
+  if !mat { _set(d, ty, CL_NEEDED, NO); return }
+  if st == CL_CALL: calls.push(d.call_fn[ct])
+  else { _set(d, ty, st, NO); return }
+ if calls.len == 0 { _set(d, ty, CL_TRIVIAL, NO); return }
+ _sort_dedup(&calls)
+ fid = _new_helper(fc, ty, fi, ln, col, &calls)
+ _set(d, ty, CL_CALL, fid)
+
+_resolve(fc *chk.FnCtx, ty uint, mat bool, fi, ln, col uint) byte uses alloc mem io:
+ if ty == NO || ty == T_ERR: return CL_TRIVIAL
+ sm = fc.sm
+ if ty < sm.drops.by_ty.len { st0 = sm.drops.by_ty[ty]; if st0 != CL_UNKNOWN && (!mat || st0 != CL_NEEDED): return st0 }
+ use w_ty = vec.new<uint>(); use w_cs = vec.new<uint>(); use w_cn = vec.new<uint>(); use ch_pool = vec.new<uint>()
+ w_ty.push(ty); w_cs.push(NO); w_cn.push(0)
+ while w_ty.len > 0:
+  top = w_ty.len - 1; cur = w_ty[top]; cs = w_cs[top]; cn = w_cn[top]
+  w_ty.len = top; w_cs.len = top; w_cn.len = top
+  if cs != NO { _derive(fc, cur, &ch_pool, cs, cn, mat, fi, ln, col); continue }
+  if cur < sm.drops.by_ty.len { st0 = sm.drops.by_ty[cur]; if st0 != CL_UNKNOWN && (!mat || st0 != CL_NEEDED): continue }
+  st, cf = _declared_close(sm, cur)
+  if st == CL_NEEDED && mat:
+   t = sm.tys[cur]; rid = if t.kind == K_STRUCT: t.a else: RECV_ENUM | t.a
+   os = sm.ctx.silent; if fc.in_fp: sm.ctx.silent = fc.old_sil
+   mf = mono.lookup_method(sm, rid, "close", vec.new<uint>(), fi, ln, col, false)
+   sm.ctx.silent = os
+   if mf == NO { st = CL_LIMIT; cf = NO } else { st = CL_CALL; cf = mf }
+  _set(&sm.drops, cur, st, cf)
+  if st == CL_TRIVIAL:
+   c0 = ch_pool.len; _push_children(sm, cur, &ch_pool); cn0 = ch_pool.len - c0
+   if cn0 > 0:
+    w_ty.push(cur); w_cs.push(c0); w_cn.push(cn0)
+    for i..cn0 { w_ty.push(ch_pool[c0 + i]); w_cs.push(NO); w_cn.push(0) }
+ if ty < sm.drops.by_ty.len: sm.drops.by_ty[ty] else: CL_TRIVIAL
+
+has_close(fc *chk.FnCtx, ty uint) bool uses alloc mem io:
+ _resolve(fc, ty, false, 0, 0, 0) != CL_TRIVIAL
+
+lookup_close_fn(fc *chk.FnCtx, ty, fi, ln, col uint) uint uses alloc mem io:
+ st = _resolve(fc, ty, true, fi, ln, col)
+ if st == CL_CALL: return fc.sm.drops.call_fn[ty]
+ if st == CL_UNBOUND && fc.report:
+  err_code(fc.sm.ctx, "E116", fi, ln, col, "automatic cleanup cannot infer type arguments for 'close()'")
+ elif st == CL_LIMIT:
+  mono.emit_mono_limit(fc.sm, fi, ln, col, fc.report)
+ NO
+
+invalid_close(sm *Sema, fid uint) str uses alloc mem:
+ use pending = vec.new<uint>(); use seen = vec.new<uint>()
+ cur = fid
+ while cur != NO:
+  f = &sm.fns[cur]
+  if f.fallible || f.err_n != 0: return "automatic cleanup requires an infallible 'close()'"
+  if f.ret != T_VOID && f.ret != T_ERR: return "automatic cleanup requires 'close()' to return void"
+  hi = helper_idx(sm, cur)
+  if hi != NO && !safety_util.has_u(&seen, cur):
+   seen.push(cur); cs = sm.drops.h_cs[hi]; cn = sm.drops.h_cn[hi]
+   for i..cn: pending.push(sm.drops.h_cp[cs + i])
+  if pending.len > 0 { cur = pending[pending.len - 1]; pending.len-- } else: cur = NO
+ ""
+
+// --- Structural AST synthesis over finalized byte layouts ---
+
+_push_e(sm *Sema, ex Expr, ei ExprInfo) uint uses alloc:
+ id = sm.ctx.exprs.len; sm.ctx.exprs.push(ex); sm.einfo.push(ei); id
+
+_push_s(sm *Sema, st Stmt, si StmtInfo) uint uses alloc:
+ id = sm.ctx.stmts.len; sm.ctx.stmts.push(st); sm.sinfo.push(si); id
+
+_e_loc(sm *Sema, lid, ty uint, nm str) uint uses alloc:
+ _push_e(sm, Expr{kind=EK_IDENT s=nm}, ExprInfo{ty=ty rk=RK_LOCAL r1=lid iface_impl=NO})
+
+_e_int(sm *Sema, v, ty uint) uint uses alloc:
+ _push_e(sm, Expr{kind=EK_INT ival=v}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
+
+_e_cast(sm *Sema, inner, to uint) uint uses alloc:
+ if sm.einfo[inner].ty == to: return inner
+ _push_e(sm, Expr{kind=EK_CAST a=NO b=inner}, ExprInfo{ty=to rk=RK_NONE iface_impl=NO})
+
+_e_bin(sm *Sema, op, lhs, rhs, ty uint) uint uses alloc:
+ _push_e(sm, Expr{kind=EK_BINARY a=op b=lhs c=rhs}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
+
+_e_load(sm *Sema, ptr_eid, elem_ty uint) uint uses alloc:
+ cal = _push_e(sm, Expr{kind=EK_IDENT s="load"}, ExprInfo{ty=T_U64 rk=RK_BUILTIN r1=BI_LOAD iface_impl=NO})
+ d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=ptr_eid})
+ _push_e(sm, Expr{kind=EK_CALL a=cal d=d ival=1}, ExprInfo{ty=elem_ty rk=RK_NONE iface_impl=NO})
+
+_s_drop(sm *Sema, ptr_eid, child_cf uint) uint uses alloc:
+ cal = _push_e(sm, Expr{kind=EK_IDENT s="drop_val"}, ExprInfo{ty=T_U64 rk=RK_BUILTIN r1=BI_DROP_VAL r2=child_cf iface_impl=NO})
+ d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=ptr_eid})
+ ce = _push_e(sm, Expr{kind=EK_CALL a=cal d=d ival=1}, ExprInfo{ty=T_VOID rk=RK_NONE r2=child_cf iface_impl=NO})
+ _push_s(sm, Stmt{kind=SK_EXPR a=ce}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
+
+_addr_off(sm *Sema, base_ptr_ty, off, elem_ty uint) uint uses alloc mem:
+ v = _e_loc(sm, 0, base_ptr_ty, "value")
+ dst_ptr = sm.mk_ptr(false, elem_ty)
+ if off == 0: return _e_cast(sm, v, dst_ptr)
+ vu = _e_cast(sm, v, T_U64); oe = _e_int(sm, off, T_U64)
+ sum = _e_bin(sm, BO_ADD, vu, oe, T_U64)
+ _e_cast(sm, sum, dst_ptr)
+
+materialize_bodies(sm *Sema) uses alloc mem:
+ if sm.drops.h_fids.len == 0: return
+ sm.sync_tables()
+ for hi..sm.drops.h_fids.len:
+  fid = sm.drops.h_fids[hi]; ty = sm.drops.h_tys[hi]
+  ptr_ty = sm.fparams[sm.fns[fid].par_s].ty
+  t = sm.tys[ty]; k = t.kind
+  use body = vec.new<uint>()
+  if k == K_STRUCT:
+   si = sm.structs[t.a]; i = si.f_n
+   while i > 0:
+    i--; sf = sm.sfields[si.f_s + i]; cf = call_of(&sm.drops, sf.ty)
+    if cf != NO { ap = _addr_off(sm, ptr_ty, sf.off, sf.ty); body.push(_s_drop(sm, ap, cf)) }
+  elif k == K_ENUM:
+   ei = sm.enums[t.a]
+   tp = _addr_off(sm, ptr_ty, 0, T_U32); tl = _e_load(sm, tp, T_U32)
+   body.push(_push_s(sm, Stmt{kind=SK_DECL a=NO b=tl s="t"}, StmtInfo{var_id=1 var2_id=NO var_ty=T_U32 extra=NO}))
+   sm.fns[fid].nlocals = 2
+   first_cond = NO; first_bs = 0; first_bn = 0
+   use elifs = vec.new<Elif>()
+   for vi..ei.v_n:
+    vr = sm.evars[ei.v_s + vi]; use arm = vec.new<uint>(); j = vr.f_n
+    while j > 0:
+     j--; vf = sm.vfields[vr.f_s + j]; cf = call_of(&sm.drops, vf.ty)
+     if cf != NO { ap = _addr_off(sm, ptr_ty, vf.off, vf.ty); arm.push(_s_drop(sm, ap, cf)) }
+    if arm.len == 0: continue
+    bs = ast.push_ids(sm.ctx, &arm); bn = arm.len
+    te = _e_loc(sm, 1, T_U32, "t"); ve = _e_int(sm, vi, T_U32)
+    cond = _e_bin(sm, BO_EQ, te, ve, T_BOOL)
+    if first_cond == NO { first_cond = cond; first_bs = bs; first_bn = bn }
+    else: elifs.push(Elif{=cond b_s=bs b_n=bn})
+   if first_cond != NO:
+    els = sm.ctx.elifs.len; eln = elifs.len
+    for j..eln { sm.ctx.elifs.push(elifs[j]); sm.elif_var.push(NO); sm.elif_ty.push(T_VOID) }
+    ifid = sm.ctx.ifs.len
+    sm.ctx.ifs.push(IfData{cond=first_cond th_s=first_bs th_n=first_bn el_s=els el_n=eln})
+    sm.if_var.push(NO); sm.if_ty.push(T_VOID)
+    body.push(_push_s(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+  elif k == K_OPT:
+   inn = t.a; cf = call_of(&sm.drops, inn)
+   if cf != NO:
+    tp = _addr_off(sm, ptr_ty, sm.ty_size(inn), T_U8); tv = _e_load(sm, tp, T_U8); z = _e_int(sm, 0, T_U8)
+    cond = _e_bin(sm, BO_NE, tv, z, T_BOOL)
+    ip = _addr_off(sm, ptr_ty, 0, inn); ds = _s_drop(sm, ip, cf)
+    use th = vec.new<uint>(); th.push(ds)
+    bs = ast.push_ids(sm.ctx, &th); ifid = sm.ctx.ifs.len
+    sm.ctx.ifs.push(IfData{=cond th_s=bs th_n=1})
+    sm.if_var.push(NO); sm.if_ty.push(T_VOID)
+    body.push(_push_s(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+  elif k == K_ARRAY && t.b > 0:
+   inn = t.a; cf = call_of(&sm.drops, inn)
+   if cf != NO:
+    ne = _e_int(sm, t.b, T_U64)
+    body.push(_push_s(sm, Stmt{kind=SK_DECL a=NO b=ne s="i"}, StmtInfo{var_id=1 var2_id=NO var_ty=T_U64 extra=NO}))
+    sm.fns[fid].nlocals = 2
+    ie = _e_loc(sm, 1, T_U64, "i"); z = _e_int(sm, 0, T_U64)
+    cond = _e_bin(sm, BO_GT, ie, z, T_BOOL)
+    use wb = vec.new<uint>()
+    id_e = _e_loc(sm, 1, T_U64, "i")
+    wb.push(_push_s(sm, Stmt{kind=SK_INCDEC a=id_e flag=false}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+    stride = sm.ty_size(inn); dst_ptr = sm.mk_ptr(false, inn); vl = _e_loc(sm, 0, ptr_ty, "value"); ep = NO
+    if stride == 0: ep = _e_cast(sm, vl, dst_ptr)
+    else:
+     vu = _e_cast(sm, vl, T_U64); iv = _e_loc(sm, 1, T_U64, "i")
+     off_e = if stride == 1: iv else { se = _e_int(sm, stride, T_U64); _e_bin(sm, BO_MUL, iv, se, T_U64) }
+     sum = _e_bin(sm, BO_ADD, vu, off_e, T_U64); ep = _e_cast(sm, sum, dst_ptr)
+    wb.push(_s_drop(sm, ep, cf))
+    wbs = ast.push_ids(sm.ctx, &wb)
+    body.push(_push_s(sm, Stmt{kind=SK_WHILE a=cond b=wbs c=wb.len}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+  bds = ast.push_ids(sm.ctx, &body); sm.fns[fid].body_s = bds; sm.fns[fid].body_n = body.len
+
+// --- Structural safety predicates ---
+
+drops_path(sm *Sema, ty_in uint, path_in str) bool uses alloc mem:
+ ty = ty_in; path = path_in
+ if explicit_close(sm, ty): return false
+ while true:
+  if ty == NO || ty == T_ERR || ty >= sm.tys.len: return true
+  t = sm.tys[ty]; k = t.kind
+  if k == K_PTR || k == K_SLICE || k == K_STR || k == K_BYTES: return false
+  if path.len == 0: return true
+  if k == K_STRUCT:
+   if path[0] != '.': return true
+   rest = path[1..]; end = 0
+   while end < rest.len && rest[end] != '.' && rest[end] != '[': end++
+   fi = sm.field_idx(t.a, rest[..end])
+   if fi == NO: return true
+   ty = sm.sfields[sm.structs[t.a].f_s + fi].ty; path = rest[end..]
+  elif k == K_ARRAY:
+   if bi = str.index_of_byte(path, ']') { ty = t.a; path = path[bi + 1..] }
+   else: return true
+  else: return true
+  if explicit_close(sm, ty): return true
+ false
+
+partial_drop(sc *safety_state.SCtx, st *safety_state.State, vid uint, root str, ty uint) bool uses alloc mem:
+ if st.cpaths.len == 0: return false
+ sm = sc.sm
+ for i..st.cpaths.len:
+  cp = st.cpaths[i]
+  if cp.vid != vid: continue
+  p = sc.cp_strs[cp.pid]
+  if safety_state.paths_overlap(root, p) && (p.len <= root.len || drops_path(sm, ty, p[root.len..])): return true
+ false
+
+drops_no_views(sm *Sema, ty uint) bool uses alloc:
+ if !structural(sm, ty): return false
+ use ch = vec.new<uint>(); _push_children(sm, ty, &ch)
+ for i..ch.len:
+  ct = ch[i]
+  if call_of(&sm.drops, ct) != NO && safety_util.is_escape_ty0(sm, ct): return false
+ true
+
+already_closed(sc *safety_state.SCtx, cid, vid uint, path str, st *safety_state.State, kd str) bool uses alloc mem:
+ if vid < st.flags.len && (st.flags[vid] & safety_state.FL_CLOSED) != 0: return true
+ if st.cpaths.len == 0 || (kd == "free" && path.len == 0): return false
+ sm = sc.sm
+ if cid < sm.ctx.exprs.len:
+  ex = sm.ctx.exprs[cid]
+  if ex.kind == EK_CALL && ex.a < sm.einfo.len:
+   cei = sm.einfo[ex.a]
+   if cei.rk == RK_BUILTIN && cei.r1 == BI_DROP_VAL && cei.r2 != NO:
+    ht = helper_ty(sm, cei.r2)
+    if ht != NO: return partial_drop(sc, st, vid, path, ht)
+ safety_state.state_is_path_closed(sc, st, vid, path)

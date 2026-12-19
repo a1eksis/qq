@@ -34,14 +34,14 @@ impl SafetySummaries {
     #[inline] pub(super) fn arena_mutates_slot(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_arena_mut[fid.0 as usize] & (1u64 << slot)) != 0 }
 
     pub(super) fn is_owning_ty(&self, types: &TypeArena, ty: TyId) -> bool {
-        value_node(types, ty).is_some_and(|i| self.owning[i])
+        value_node(types, ty, false).is_some_and(|i| self.owning[i])
     }
 
     #[inline] pub(super) fn is_owning_expr(&self, types: &TypeArena, expr_ty: &[TyId], id: ExprId) -> bool { expr_ty[id.0 as usize] != NO_TY && self.is_owning_ty(types, expr_ty[id.0 as usize]) }
 }
 
 fn ty_has_ar(types: &TypeArena, has_ar: &[bool], ty: TyId) -> bool {
-    value_node(types, ty).is_some_and(|i| has_ar[i])
+    value_node(types, ty, false).is_some_and(|i| has_ar[i])
 }
 
 impl Checker<'_> {

@@ -14,6 +14,7 @@ struct Mark:
 
 struct PendItem: name str, flag bool, line, col uint
 struct Frame: kind, mode, bef, saved_ve uint, saved_brace, saved_iif bool
+struct SubFlags: in_arg, stop_as, in_inline_if bool, val_end uint
 
 struct Scratch:
  ids, ids2, ids3 Vec<uint>
@@ -46,12 +47,9 @@ commit<T>(dst *Vec<T>, src *Vec<T>, m uint) Span uses alloc:
  s = dst.len; n = src.len - m
  if n > 0:
   dst.reserve(n)
-  // SAFETY: T is POD whose str fields point into ctx.files/ctx.sp, outliving Scratch; dst has >= n reserved.
-  trust:
-   if T.size > 0: memcpy((dst.ptr as uint + s * T.size) as *byte, (src.ptr as uint + m * T.size) as const *byte, n * T.size)
-   dst.len = s + n
+  for i in m..src.len: dst.push(src[i])
   src.truncate(m)
- Span{=s n}
+ Span{=s =n}
 
 struct Parser:
  ctx *Ctx
@@ -73,13 +71,21 @@ parse_module(ctx *Ctx, name str, file uint, toks Vec<Tok>) uint uses alloc mem i
 
 // SAFETY: Scratch and toks outlive Parser; all str fields stored inside Scratch point into ctx.files/ctx.sp.
 _parse_mod_raw(ctx *Ctx, name str, file uint, toks_addr, toks_len, sc_addr uint) uint uses alloc mem io:
- sp = trust { sc_addr as *Scratch }
- ts = trust { (toks_addr as *Tok)[0..toks_len] }
- p = Parser{=ctx sc=sp file toks=ts}
+ p = trust { Parser{=ctx sc=sc_addr as *Scratch =file toks=(toks_addr as *Tok)[0..toks_len]} }
  p._parse_mod(name)
 
 parse_module_with(ctx *Ctx, name str, file uint, toks *Vec<Tok>, sc *Scratch) uint uses alloc mem io:
- _parse_mod_raw(ctx, name, file, trust { toks.ptr as uint }, toks.len, trust { sc as uint })
+ ta = 0; sa = 0
+ trust { ta = toks.ptr as uint; sa = sc as uint }
+ _parse_mod_raw(ctx, name, file, ta, toks.len, sa)
+
+Parser.enter_sub(ia bool) SubFlags:
+ f = SubFlags{=in_arg =stop_as =in_inline_if =val_end}
+ in_arg = ia; stop_as = false; in_inline_if = false; val_end = 0
+ f
+
+Parser.leave_sub(f SubFlags):
+ in_arg = f.in_arg; stop_as = f.stop_as; in_inline_if = f.in_inline_if; val_end = f.val_end
 
 Parser.one_id(x uint) Span uses alloc { s = ctx.ids.len; ctx.ids.push(x); Span{=s n=1} }
 Parser.commit_ids(m uint) Span uses alloc: commit<uint>(&ctx.ids, &sc.ids, m)
@@ -150,7 +156,7 @@ Parser._parse_mod(name str) uint uses alloc mem io:
  mid
 
 Parser.eof_tok() Tok:
- Tok{kind=TK_EOF line=1 col=1 text=""}
+ Tok{kind=TK_EOF line=1 col=1}
 
 Parser.peek(off uint) Tok:
  idx = pos + off
@@ -190,7 +196,7 @@ Parser.at_clause_kw(kw str, in_body bool) bool:
   if !pool.is_upper(t1.text): return true
   if pos + 2 >= toks.len: return false
   t2 = toks[pos + 2]; k2 = t2.kind
-  if k2 == TK_EQ || k2 == TK_COLONEQ || k2 == TK_NL || k2 == TK_SEMI || k2 == TK_DEDENT || k2 == TK_RBRACE || k2 == TK_EOF || k2 == TK_LBRACK: return false
+  if k2 in TK_EQ, TK_COLONEQ, TK_NL, TK_SEMI, TK_DEDENT, TK_RBRACE, TK_EOF, TK_LBRACK: return false
   return !(k2 == TK_LT && !t2.ws)
  if k1 == TK_LPAREN: return t1.ws
  if k1 == TK_MINUS: return t1.ws && pos + 2 < toks.len && !toks[pos + 2].ws
@@ -198,13 +204,13 @@ Parser.at_clause_kw(kw str, in_body bool) bool:
   if pos + 2 >= toks.len || toks[pos + 2].ws: return false
   t2 = toks[pos + 2]
   return t2.kind != TK_IDENT || (!pool.is_scalar_name(t2.text) && !pool.is_upper(t2.text))
- k1 == TK_INT || k1 == TK_FLOAT || k1 == TK_CHAR || k1 == TK_STR || k1 == TK_FSTR || k1 == TK_TRUE || k1 == TK_FALSE || k1 == TK_NONE || k1 == TK_BANG || k1 == TK_TILDE
+ k1 in TK_INT, TK_FLOAT, TK_CHAR, TK_STR, TK_FSTR, TK_TRUE, TK_FALSE, TK_NONE, TK_BANG, TK_TILDE
 
 Parser.bump() Tok:
  if pending_eq:
   pending_eq = false
   pt = if pos > 0: toks[pos - 1] else: eof_tok()
-  return Tok{kind=TK_EQ start=pt.start len=pt.len line=pt.line col=pt.col text=""}
+  return Tok{kind=TK_EQ start=pt.start len=pt.len line=pt.line col=pt.col}
  if pos >= toks.len: return eof_tok()
  t = toks[pos]
  if t.kind != TK_EOF: pos++
@@ -233,7 +239,7 @@ Parser.expect(k uint, what str) bool uses alloc mem io:
 
 _tok_str(a, n uint) str: trust { (a as const *byte)[0..n] as str }
 
-Parser.bump_str() str uses alloc:
+Parser.bump_str() str:
  if pos >= toks.len: return ""
  // SAFETY: Tok.text points into ctx.files/ctx.sp, which outlive Parser.
  trust:
@@ -242,10 +248,8 @@ Parser.bump_str() str uses alloc:
   _tok_str(s.ptr as uint, s.len)
 
 Parser.expect_id(what str) str uses alloc mem io:
- if !pending_eq && pos < toks.len && toks[pos].kind == TK_IDENT:
-  trust { s = toks[pos].text; pos++; return _tok_str(s.ptr as uint, s.len) }
- msg = pool.join2(&ctx.sp, "expected ", what)
- perr(msg)
+ if !pending_eq && pos < toks.len && toks[pos].kind == TK_IDENT: return bump_str()
+ perr(pool.join2(&ctx.sp, "expected ", what))
  ""
 
 Parser.expect_member_id(what str) str uses alloc mem io:
@@ -310,7 +314,7 @@ Parser.starts_ty() bool:
 Parser.starts_ty_at(i uint) bool:
  if i >= toks.len: return false
  k = toks[i].kind
- if k == TK_STAR || k == TK_CONST || k == TK_LBRACK || k == TK_QUESTION || k == TK_QLBRACK || k == TK_FN:
+ if k in TK_STAR, TK_CONST, TK_LBRACK, TK_QUESTION, TK_QLBRACK, TK_FN:
   return true
  if k == TK_LPAREN: return starts_ty_at(i + 1)
  if k == TK_IDENT:
@@ -350,22 +354,19 @@ Parser.try_targs() ?Span uses alloc mem io:
  none
 
 Parser.parse_ty(named bool = false) uint uses alloc mem io:
- if !enter(): return add_te(ctx, TyExpr{kind=TE_NAMED s="uint" s2=""})
+ if !enter(): return add_te(ctx, TyExpr{kind=TE_NAMED s="uint"})
  r = _parse_ty_in(named); leave(); r
 
 Parser._parse_ty_in(named bool) uint uses alloc mem io:
- if eat(TK_QUESTION):
-  return add_te(ctx, TyExpr{kind=TE_OPT a=parse_ty(named) s="" s2=""})
- if eat(TK_QLBRACK):
-  return add_te(ctx, TyExpr{kind=TE_OPT a=parse_brack_ty(named) s="" s2=""})
+ if eat(TK_QUESTION): return add_te(ctx, TyExpr{kind=TE_OPT a=parse_ty(named)})
+ if eat(TK_QLBRACK): return add_te(ctx, TyExpr{kind=TE_OPT a=parse_brack_ty(named)})
  if eat(TK_CONST):
   _=expect(TK_STAR, "`*`")
-  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty(named) s="" s2="" flag=true})
+  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty(named) flag=true})
  if eat(TK_STAR):
   ic = eat(TK_CONST)
-  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty(named) s="" s2="" flag=ic})
- if eat(TK_LBRACK):
-  return parse_brack_ty(named)
+  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty(named) flag=ic})
+ if eat(TK_LBRACK): return parse_brack_ty(named)
  if eat(TK_FN): return parse_fnptr_ty(false, named)
  if at_id() && cur().text == "Fn" && peek_kind(1) == TK_LPAREN { bump(); return parse_fnptr_ty(true, named) }
  if eat(TK_LPAREN):
@@ -374,24 +375,17 @@ Parser._parse_ty_in(named bool) uint uses alloc mem io:
   tdepth = std
   _=expect(TK_RPAREN, "`)`")
   if sc.ids.len == m + 1 { r = sc.ids[m]; sc.ids.truncate(m); return r }
-  sp = commit_ids(m); return add_te(ctx, TyExpr{kind=TE_TUPLE a=sp.s b=sp.n s="" s2=""})
+  sp = commit_ids(m); return add_te(ctx, TyExpr{kind=TE_TUPLE a=sp.s b=sp.n})
  first = expect_id("type name")
- md = ""
- nm = first
- if !pending_gt && !pending_eq && eat(TK_DOT):
-  md = first
-  nm = expect_id("qualified type name")
- if md.len == 0 && nm == "void":
-  return add_te(ctx, TyExpr{kind=TE_VOID s="" s2=""})
+ md = ""; nm = first
+ if !pending_gt && !pending_eq && eat(TK_DOT) { md = first; nm = expect_id("qualified type name") }
+ if md.len == 0 && nm == "void": return add_te(ctx, TyExpr{kind=TE_VOID})
  base = NO
  if !pending_gt && !pending_eq && !pool.is_scalar_name(nm) && pos < toks.len && toks[pos].kind == TK_LT && !toks[pos].ws:
   if sp = try_targs():
    base = add_te(ctx, TyExpr{kind=TE_GENERIC a=sp.s b=sp.n s=md s2=nm})
  if base == NO:
-  if md.len > 0:
-   base = add_te(ctx, TyExpr{kind=TE_QUAL s=md s2=nm})
-  else:
-   base = add_te(ctx, TyExpr{kind=TE_NAMED s=nm s2=""})
+  base = if md.len > 0: add_te(ctx, TyExpr{kind=TE_QUAL s=md s2=nm}) else: add_te(ctx, TyExpr{kind=TE_NAMED s=nm})
  while !pending_gt && !pending_eq && pos < toks.len && toks[pos].kind == TK_LBRACK && !toks[pos].ws:
   pos++
   base = finish_arr_ty(base)
@@ -403,30 +397,29 @@ Parser.finish_arr_ty(inner uint) uint uses alloc mem io:
   if k == TK_INT:
    n = toks[pos].ival; pos++
    _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=inner b=n s="" s2=""})
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=inner b=n})
   if k == TK_IDENT:
    cn = toks[pos].text; pos++
    _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=inner s=cn s2="" flag=true})
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=inner s=cn flag=true})
  perr("expected array length")
  _=eat(TK_RBRACK)
- add_te(ctx, TyExpr{kind=TE_ARRAY a=inner s="" s2=""})
+ add_te(ctx, TyExpr{kind=TE_ARRAY a=inner})
 
 Parser.parse_brack_ty(named bool) uint uses alloc mem io:
- if eat(TK_RBRACK):
-  return add_te(ctx, TyExpr{kind=TE_SLICE a=parse_ty(named) s="" s2=""})
+ if eat(TK_RBRACK): return add_te(ctx, TyExpr{kind=TE_SLICE a=parse_ty(named)})
  if pos < toks.len:
   k = toks[pos].kind
   if k == TK_INT:
    n = toks[pos].ival; pos++
    _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty(named) b=n s="" s2=""})
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty(named) b=n})
   if k == TK_IDENT:
    cn = toks[pos].text; pos++
    _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty(named) s=cn s2="" flag=true})
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty(named) s=cn flag=true})
  perr("expected array length or `]`")
- add_te(ctx, TyExpr{kind=TE_VOID s="" s2=""})
+ add_te(ctx, TyExpr{kind=TE_VOID})
 
 Parser.parse_fnptr_ty(is_clos, named bool) uint uses alloc mem io:
  _=expect(TK_LPAREN, "`(`")
@@ -440,7 +433,7 @@ Parser.parse_fnptr_ty(is_clos, named bool) uint uses alloc mem io:
  _=expect(TK_RPAREN, "`)`")
  rt = parse_opt_ret(named)
  sp = commit_ids(m)
- if !is_clos: return add_te(ctx, TyExpr{kind=TE_FNPTR a=sp.s b=sp.n c=rt s="" s2=""})
+ if !is_clos: return add_te(ctx, TyExpr{kind=TE_FNPTR a=sp.s b=sp.n c=rt})
  es = ""
  if !pending_gt && !pending_eq && eat(TK_USES):
   sb = str.buf_new()
@@ -456,7 +449,7 @@ Parser.parse_fnptr_ty(is_clos, named bool) uint uses alloc mem io:
    if at(TK_COMMA) && (peek_kind(1) != TK_IDENT || tys.eff_bit(peek(1).text) == 0 || starts_ty_at(pos + 1)): break
    _=eat(TK_COMMA)
   es = ctx.sp.take(&sb)
- add_te(ctx, TyExpr{kind=TE_CLOSURE a=sp.s b=sp.n c=rt s=es s2=""})
+ add_te(ctx, TyExpr{kind=TE_CLOSURE a=sp.s b=sp.n c=rt s=es})
 
 Parser.parse_opt_ret(named bool = false) uint uses alloc mem io:
  if pending_gt || pending_eq: return NO
@@ -465,4 +458,4 @@ Parser.parse_opt_ret(named bool = false) uint uses alloc mem io:
  NO
 
 Parser.def_uint() uint uses alloc:
- add_te(ctx, TyExpr{kind=TE_NAMED s="uint" s2=""})
+ add_te(ctx, TyExpr{kind=TE_NAMED s="uint"})

@@ -72,7 +72,7 @@ pkg_cache_dir(sp *Pool, hash str) str uses io alloc mem:
  r = cache_root(sp)
  join_raw(sp, join_raw(sp, r, "sha256"), hash)
 
-_put_le64(buf *byte, v uint):
+_put_le64(buf []byte, v uint):
  x = v
  for i..8:
   buf[i] = (x & 0xff) as byte
@@ -86,11 +86,11 @@ random_hex(sp *Pool) str uses io alloc mem:
  ns = os.now_ns()
  seed byte[32]
  rb byte[32]
- got = trust { sys_random(rb.ptr, 32) }
- _put_le64(seed.ptr, pid)
- _put_le64((seed.ptr as uint + 8) as *byte, ns)
- _put_le64((seed.ptr as uint + 16) as *byte, sq)
- _put_le64((seed.ptr as uint + 24) as *byte, (sp as uint) ^ (ns << 13))
+ got = sys_random(rb.ptr, 32)
+ _put_le64(seed[0..8], pid)
+ _put_le64(seed[8..16], ns)
+ _put_le64(seed[16..24], sq)
+ _put_le64(seed[24..32], (sp as uint) ^ (ns << 13))
  if got > 0:
   n = if (got as uint) > 32: 32 else: (got as uint)
   for i..n: seed[i] = seed[i] ^ rb[i]
@@ -107,9 +107,8 @@ make_unique_dir(sp *Pool, parent str, prefix str, err *str) str uses io alloc me
   ok = true
   fs.make_dir(cand) !_: ok = false
   if !ok || fs.path_kind(cand) != fs.PK_DIR: continue
-  dl = fs.list_dir(cand) !_: continue
-  empty = dl.names.len == 0; dl.close()
-  if empty: return cand
+  use dl = fs.list_dir(cand) !_: continue
+  if dl.names.len == 0: return cand
  *err = "tmp_dir_fail"
  ""
 
@@ -120,9 +119,7 @@ write_atomic(sp *Pool, path str, data str, err *str) bool uses io alloc mem:
  dir = str.path_dir(path); base = path_base(path)
  for _..64:
   tmp = join_raw(sp, dir, join3(sp, base, ".tmp.", random_hex(sp)))
-  opened = true
-  f = fs.create_excl(tmp) !open { opened = false; fs.File{fd = -1} }
-  if !opened:
+  f = fs.create_excl(tmp) !open:
    if fs.path_kind(tmp) != fs.PK_MISSING: continue
    *err = join2(sp, "write_fail:", path); return false
   wok = true
@@ -204,14 +201,14 @@ hash_dir(sp *Pool, root str, err *str) str uses io alloc mem:
  lb byte[8]
  for i..ents.len:
   e = ents[i]
-  _put_le64(lb.ptr, e.rel.len)
+  _put_le64(lb[..], e.rel.len)
   st.update(lb.ptr, 8)
   st.update(e.rel.ptr, e.rel.len)
   if fs.path_kind(e.abs) != fs.PK_FILE { *err = join2(sp, "not_file:", e.abs); return "" }
   data = fs.read_all(e.abs) !_:
    *err = join2(sp, "read:", e.abs)
    return ""
-  _put_le64(lb.ptr, data.len)
+  _put_le64(lb[..], data.len)
   st.update(lb.ptr, 8)
   if data.len > 0: st.update(data.ptr, data.len)
   free_str(data)
@@ -403,7 +400,7 @@ _dir_bytes(sp *Pool, dir str) uint uses io alloc mem:
     _=close_fd(fd as uint)
  tot
 
-print_err(msg str, as_json bool, code int) int uses io alloc mem:
+print_err(msg str, as_json bool, code int) int uses io alloc:
  if as_json:
   use sb = str.buf_new(); sb.push("{\"ok\":false,\"err\":"); json.push_str(&sb, msg); sb.push_byte('}')
   io.println(sb.as_str())

@@ -1,0 +1,242 @@
+//! Resolve cleanup over inline storage. Queries need no code or monomorphization.
+use super::collect::Checker;
+use super::fx::FxSet;
+use super::safety_state::{State, VarId, paths_overlap};
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cleanup {
+    Trivial,
+    Needed,
+    Call(FnId),
+    Unbound,
+    Limit,
+}
+
+#[derive(Default)]
+pub(crate) struct Destructors {
+    by_type: HashMap<TyId, Cleanup>,
+    pub(crate) helpers: HashMap<FnId, TyId>,
+}
+
+impl Destructors {
+    fn structural(&self, ty: TyId) -> bool {
+        matches!(self.by_type.get(&ty), Some(Cleanup::Call(f)) if self.helpers.contains_key(f))
+    }
+
+    pub(crate) fn call(&self, ty: TyId) -> Option<FnId> {
+        match self.by_type[&ty] {
+            Cleanup::Call(f) => Some(f),
+            _ => None,
+        }
+    }
+}
+
+impl Checker<'_> {
+    // A method with value arguments is unrelated. Receiver type arguments come from
+    // the concrete type, but extra method type arguments cannot be inferred here.
+    fn declared_close(&self, recv: &Ty) -> Cleanup {
+        let (direct, origin, module, name) = match *recv {
+            Ty::Struct(id) => {
+                let s = &self.types.structs[id.0 as usize];
+                (self.method_map[id.0 as usize].get("close"), &s.generic_origin, s.module, &s.name)
+            }
+            Ty::Enum(id) => {
+                let e = &self.types.enums[id.0 as usize];
+                (self.enum_method_map.get(&(id, "close".into())), &e.generic_origin, e.module, &e.name)
+            }
+            _ => return Cleanup::Trivial,
+        };
+        if let Some(&fid) = direct {
+            return if self.fns[fid.0 as usize].params.is_empty() { Cleanup::Call(fid) } else { Cleanup::Trivial };
+        }
+        if self.generic_methods.is_empty() { return Cleanup::Trivial; }
+        let (mi, name) = origin.as_ref().map_or((module, name), |(mi, name, _)| (*mi, name));
+        match self.generic_methods.get(&(mi, name.clone(), "close".into())) {
+            Some(f) if f.params.is_empty() && f.type_params.is_empty() => Cleanup::Needed,
+            Some(f) if f.params.is_empty() => Cleanup::Unbound,
+            _ => Cleanup::Trivial,
+        }
+    }
+
+    fn explicit_close(&self, ty: TyId) -> bool {
+        self.declared_close(self.types.get(ty)) != Cleanup::Trivial
+    }
+
+    pub(super) fn direct_owners(&self) -> Vec<bool> {
+        let structs = (0..self.types.structs.len()).map(|i| Ty::Struct(StructId(i as u32)));
+        let enums = (0..self.types.enums.len()).map(|i| Ty::Enum(EnumId(i as u32)));
+        structs.chain(enums).map(|ty| self.declared_close(&ty) != Cleanup::Trivial).collect()
+    }
+
+    fn inline_children(&self, ty: TyId) -> Vec<TyId> {
+        match *self.types.get(ty) {
+            Ty::Struct(s) => self.types.structs[s.0 as usize].fields.iter().map(|f| f.ty).collect(),
+            Ty::Enum(e) => self.types.enums[e.0 as usize].variants.iter()
+                .flat_map(|v| v.fields.iter().map(|f| f.1)).collect(),
+            Ty::Opt(inner) | Ty::Array { inner, len: 1.. } => vec![inner],
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn has_close(&mut self, ty: TyId) -> bool {
+        self.resolve_cleanup(ty, None) != Cleanup::Trivial
+    }
+
+    pub(super) fn lookup_close_fn(&mut self, ty: TyId, span: Span, report: bool) -> Option<FnId> {
+        match self.resolve_cleanup(ty, Some(span)) {
+            Cleanup::Call(fid) => return Some(fid),
+            Cleanup::Unbound if report => {
+                self.diags.error("E116", span, "automatic cleanup cannot infer type arguments for 'close()'");
+            }
+            Cleanup::Limit => self.emit_mono_limit(span, report),
+            _ => {}
+        }
+        None
+    }
+
+    fn resolve_cleanup(&mut self, ty: TyId, site: Option<Span>) -> Cleanup {
+        let resolved = |known| site.is_none() || known != Cleanup::Needed;
+        if let Some(&known) = self.drops.by_type.get(&ty) && resolved(known) { return known; }
+        // Postorder traversal. A provisional Trivial entry breaks invalid cycles.
+        let mut work = vec![(ty, None)];
+        while let Some((current, pending)) = work.pop() {
+            if let Some(children) = pending {
+                let cleanup = self.derive_cleanup(current, children, site);
+                self.drops.by_type.insert(current, cleanup);
+                continue;
+            }
+            if let Some(&known) = self.drops.by_type.get(&current) && resolved(known) { continue; }
+            let mut cleanup = self.declared_close(self.types.get(current));
+            if cleanup == Cleanup::Needed && let Some(span) = site {
+                let method = match *self.types.get(current) {
+                    Ty::Struct(s) => self.lookup_method(s, "close", &[], span, false),
+                    Ty::Enum(e) => self.lookup_enum_method(e, "close", &[], span, false),
+                    _ => unreachable!(),
+                };
+                cleanup = method.map_or(Cleanup::Limit, Cleanup::Call);
+            }
+            self.drops.by_type.insert(current, cleanup);
+            if cleanup == Cleanup::Trivial {
+                let children = self.inline_children(current);
+                if !children.is_empty() {
+                    let parent = work.len();
+                    work.push((current, None));
+                    work.extend(children.iter().map(|&t| (t, None)));
+                    work[parent].1 = Some(children);
+                }
+            }
+        }
+        self.drops.by_type[&ty]
+    }
+
+    fn derive_cleanup(&mut self, ty: TyId, children: Vec<TyId>, site: Option<Span>) -> Cleanup {
+        let mut calls = Vec::new();
+        for child in children {
+            match self.drops.by_type[&child] {
+                Cleanup::Trivial => continue,
+                _ if site.is_none() => return Cleanup::Needed,
+                Cleanup::Call(id) => calls.push(id),
+                invalid => return invalid,
+            }
+        }
+        if calls.is_empty() { return Cleanup::Trivial; }
+        calls.sort_unstable_by_key(|id| id.0);
+        calls.dedup();
+        Cleanup::Call(self.new_destructor(ty, site.expect("cleanup call site"), &calls))
+    }
+
+    fn new_destructor(&mut self, ty: TyId, span: Span, calls: &[FnId]) -> FnId {
+        let id = FnId(self.fns.len() as u32);
+        let module = self.fns[calls[0].0 as usize].module;
+        let ptr = self.types.ptr(false, ty);
+        self.fns.push(FnSig {
+            id, module, recv: None, recv_enum: None, name: format!("__drop${}", ty.0),
+            params: vec![("value".into(), ptr, false)], defaults: vec![None],
+            ret: self.types.void, ret_inferred: false, fallible: false, errs_explicit: None,
+            errs: ErrSet::new(), declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
+            is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
+            trust_blocks: 0, doc: String::new(), span,
+        });
+        self.fn_bodies.push((id, module, vec![], vec![], vec![]));
+        self.dirty.push(false);
+        self.callers.push(Vec::new());
+        self.eff_callees.push(calls.iter().map(|f| (f.0 as usize, false, true)).collect());
+        self.drops.helpers.insert(id, ty);
+        id
+    }
+
+    // Check inferred signatures at actual cleanup sites, never on a trait query alone.
+    pub(super) fn invalid_close(&self, fid: FnId) -> Option<&'static str> {
+        let mut pending = Vec::new();
+        let mut current = Some(fid);
+        let mut seen = FxSet::default();
+        while let Some(id) = current {
+            let sig = &self.fns[id.0 as usize];
+            if sig.fallible || !sig.errs.is_empty() {
+                return Some("automatic cleanup requires an infallible 'close()'");
+            }
+            if sig.ret != self.types.void && sig.ret != self.types.error {
+                return Some("automatic cleanup requires 'close()' to return void");
+            }
+            if self.drops.helpers.contains_key(&id) && seen.insert(id) {
+                pending.extend(self.eff_callees[id.0 as usize].iter().map(|&(i, _, _)| FnId(i as u32)));
+            }
+            current = pending.pop();
+        }
+        None
+    }
+
+    // A move can occur without a generated helper. Follow inline storage in the type.
+    // A nested explicit hook may read its entire receiver.
+    fn drops_path(&self, mut ty: TyId, mut path: &str) -> bool {
+        if self.explicit_close(ty) { return false; }
+        loop {
+            if matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice(_)) { return false; }
+            if path.is_empty() { return true; }
+            match *self.types.get(ty) {
+                Ty::Struct(s) => {
+                    let Some(rest) = path.strip_prefix('.') else { return true };
+                    let end = rest.find(['.', '[']).unwrap_or(rest.len());
+                    let info = &self.types.structs[s.0 as usize];
+                    let Some(i) = info.field_index(&rest[..end]) else { return true };
+                    ty = info.fields[i].ty;
+                    path = &rest[end..];
+                }
+                Ty::Array { inner, .. } => {
+                    let Some((_, tail)) = path.split_once(']') else { return true };
+                    ty = inner;
+                    path = tail;
+                }
+                _ => return true,
+            }
+            if self.explicit_close(ty) { return true; }
+        }
+    }
+
+    pub(super) fn partial_drop(&self, st: &State, vid: VarId, root: &str, ty: TyId) -> bool {
+        st.closed_paths.iter().any(|(v, path)| {
+            *v == vid && paths_overlap(root, path)
+                && (path.len() <= root.len() || self.drops_path(ty, &path[root.len()..]))
+        })
+    }
+
+    // An invalidated sibling view cannot be read by a scalar-only child hook.
+    pub(super) fn drops_no_views(&self, ty: TyId) -> bool {
+        if !self.drops.structural(ty) { return false; }
+        let mut seen = Vec::new();
+        self.inline_children(ty).into_iter().all(|t| {
+            self.drops.call(t).is_none() || !super::safety_util::is_escape_ty(&self.types, t, &mut seen)
+        })
+    }
+
+    pub(super) fn already_closed(&self, id: ExprId, vid: VarId, path: &str, st: &State, kind: &str) -> bool {
+        if st.closed.contains(&vid) { return true; }
+        if st.closed_paths.is_empty() || (kind == "free" && path.is_empty()) { return false; }
+        if let Some(ExprRes::Builtin(Builtin::DropVal(Some(f)))) = self.expr_res.get(&id)
+            && let Some(&ty) = self.drops.helpers.get(f) {
+            return self.partial_drop(st, vid, path, ty);
+        }
+        st.is_path_closed(vid, path)
+    }
+}

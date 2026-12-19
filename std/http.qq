@@ -7,7 +7,7 @@ import std/str
 import std/vec
 import std/sync
 
-const _MAX_HDR = 65536; const _U64_MAX = 0xffff_ffff_ffff_ffff; const _U64_DIV10 = 1844674407370955161; const _MAX_TO_MS = 86_400_000 as int
+const _MAX_HDR = 65536; const _U64_MAX = 0xffff_ffff_ffff_ffff; const _U64_DIV10 = 1844674407370955161; const _MAX_TO_MS = 86_400_000
 const _OK = 0; const _EBAD = 1; const _ELIMIT = 2; const _ENET = 3; const _MORE = 4
 
 /// Byte-offset header span into an owning `Resp.raw` or `Req.raw` buffer.
@@ -276,7 +276,7 @@ _read_chunk_into(c *net.TcpStream,st *RState,raw *str.Buf,max_body uint,is_req,i
 _poll_one(fd int,ev uint,ms int,out_rv *uint) bool:
  fds int[1]=[fd]; evs uint[1]=[ev]; revs uint[1]=[0]
  if poll_fds(fds.ptr,evs.ptr,revs.ptr,1,ms)<=0: return false
- rv=revs[0]; out_rv[0]=rv
+ rv=revs[0]; *out_rv=rv
  (rv&ev)!=0||(ev==net.POLL_IN&&(rv&net.POLL_HUP)!=0)
 
 _rem_ms(dl uint) int:
@@ -346,17 +346,17 @@ _req_impl(method,host str,port uint,path,eh,body str,max_body uint,has_to bool,t
   (trust { _write_to(&c,rb.ptr as const *byte,rb.len,has_to,dl) }) else net
  raw=str.buf_new()
  rc=trust { _read_to(&c,max_body,is_head,&raw,has_to,dl) }
- if rc!=_OK { raw.close(); if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
+ rc==_OK else { raw.close(); if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
  _parse_resp_impl(raw,max_body,is_head)?
 
 /// Sends an HTTP/1.1 request (`extra_hdrs` is `Name: Value\r\n` lines, validated against injection).
 request(method,host str,port uint,path,extra_hdrs,body str,max_body uint) Resp!net|badhttp|limit uses alloc io net: _req_impl(method,host,port,path,extra_hdrs,body,max_body,false,0,false)?
 /// Like `request`, enforcing a total `poll_fds` read/write budget in milliseconds (`1..=86_400_000`).
 request_timeout(method,host str,port uint,path,extra_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net:
- if timeout_ms<=0||timeout_ms>_MAX_TO_MS: fail badhttp
+ 1<=timeout_ms<=_MAX_TO_MS else badhttp
  _req_impl(method,host,port,path,extra_hdrs,body,max_body,true,timeout_ms,false)?
 /// Like `request_timeout`, emitting validated `ordered_hdrs` verbatim in caller order (appending `Host`/`Connection: close`/`Content-Length` only when omitted).
-request_ordered(method,host str,port uint,path,ordered_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net { if timeout_ms<=0||timeout_ms>_MAX_TO_MS { fail badhttp }; _req_impl(method,host,port,path,ordered_hdrs,body,max_body,true,timeout_ms,true)? }
+request_ordered(method,host str,port uint,path,ordered_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net { 1<=timeout_ms<=_MAX_TO_MS else badhttp; _req_impl(method,host,port,path,ordered_hdrs,body,max_body,true,timeout_ms,true)? }
 
 _req_ct(m,host str,port uint,path,ct,body str,max_body uint) Resp!net|badhttp|limit uses alloc io net:
  use b=str.buf_new()
@@ -379,7 +379,7 @@ status_text(code uint) str:
 read_req(c *net.TcpStream,max_body uint) Req!net|badhttp|limit uses alloc io:
  raw=str.buf_new(); st=_rstate_new(max_body,true); rc=_MORE
  while rc==_MORE: rc=trust { _read_chunk_into(c,&st,&raw,max_body,true,false) }
- if rc!=_OK { raw.close(); if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
+ rc==_OK else { raw.close(); if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
  parse_req_buf(raw,max_body)?
 
 /// Writes a response. For chunked transfer, pass an empty body and use `write_chunk` / `write_chunk_end`.
@@ -411,9 +411,9 @@ write_chunk(c *net.TcpStream,data str)!net uses alloc io:
 /// Writes the terminating zero-length RFC 9112 chunk (`0\r\n\r\n`).
 write_chunk_end(c *net.TcpStream)!net uses alloc io: _=c.write_str("0\r\n\r\n")?
 serve_listen(host str,port uint) Server!net uses net: Server{ln=net.listen(host,port)?}
-Server.port() uint!net uses net: trust { ln.port()? }
-Server.accept() net.TcpStream!net uses net: trust { ln.accept()? }
-Server.close() uses io: trust { ln.close() }
+Server.port() uint!net uses net: ln.port()?
+Server.accept() net.TcpStream!net uses net: ln.accept()?
+Server.close() uses io: ln.close()
 
 _srv_fn(arg uint):
  a=arg as *uint; sv=a[0] as *Server

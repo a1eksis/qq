@@ -26,16 +26,7 @@ fn expand_store(store: &mut StoreMat, mut d: u64, vm: u64) {
 
 impl Checker<'_> {
     pub(super) fn compute_summaries(&self, arena: &Arena) -> SafetySummaries {
-        let ns = self.types.structs.len();
-        let mut owning = vec![false; ns + self.types.enums.len()];
-        for (i, si) in self.types.structs.iter().enumerate() {
-            let direct = self.method_map[i].get("close").is_some_and(|f| self.fns[f.0 as usize].params.is_empty());
-            let gen_close = si.generic_origin.as_ref().is_some_and(|(tm, tn, _)| {
-                self.generic_methods.get(&(*tm, tn.clone(), "close".into()))
-                    .is_some_and(|fd| fd.params.is_empty() && fd.type_params.is_empty())
-            });
-            owning[i] = direct || gen_close;
-        }
+        let mut owning = self.direct_owners();
         let (is_ar, has_ar) = self.propagate_type_flags(&mut owning);
         let nf = self.fns.len();
         let mut backing = vec![0; nf];
@@ -96,6 +87,11 @@ impl Checker<'_> {
     fn compute_fn_flow(&self, arena: &Arena, fi: usize, body: &[StmtId], rb: &[u64], ra: &[u64], sm: &[Box<[u64]>], sg: &[u64], cl: &[u64], clp: &[u64], mp: &[u64], am: &[u64], bm: &[u64], is_ar: &[bool], has_ar: &[bool], fg: &FxMap<TyId, u64>, seen: &mut Vec<TyId>) -> (u64, u64, StoreMat, u64, u64, u64, u64, u64, u64) {
         let (mut env, mut direct, mut all_params) = (FxMap::default(), FxMap::default(), 0u64);
         let sig = &self.fns[fi];
+        if self.drops.helpers.contains_key(&sig.id) {
+            // drop_val supplies its target in receiver slot 0, including for arrays and optionals.
+            let inherited = |m: &[u64]| u64::from(self.eff_callees[fi].iter().any(|&(i, _, _)| m[i] & 1 != 0));
+            return (0, 0, [0; 64], inherited(sg), 1, 0, 1, inherited(am), inherited(bm));
+        }
         let has_r = sig.recv.is_some() || sig.recv_enum.is_some();
         if has_r { env.insert("self".into(), (1, 0)); direct.insert("self".into(), 1); all_params |= 1; }
         for (i, (pn, pt, _)) in sig.params.iter().enumerate() {

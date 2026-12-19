@@ -6,6 +6,9 @@ use super::*;
 pub(super) type VarId = u32;
 pub(super) type OwnerPair = (FxSet<VarId>, FxSet<VarId>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Storage { pub mask: u64, pub isolated: bool }
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct State {
     pub closed: FxSet<VarId>,
@@ -18,7 +21,7 @@ pub(super) struct State {
     pub deferred: FxSet<VarId>,
     pub deferred_paths: FxSet<(VarId, String)>,
     pub borrows: FxMap<VarId, FxSet<VarId>>,
-    pub independent: FxMap<VarId, u64>,
+    pub independent: FxMap<VarId, Storage>,
     pub pointers: Vec<(VarId, usize, VarId, super::safety_pointer::Origin)>,
     pub fields: FxMap<(VarId, VarId), usize>,
     pub arena_borrows: FxMap<VarId, FxSet<VarId>>,
@@ -234,6 +237,7 @@ impl Checker<'_> {
         st.independent.remove(&owner);
         for (&s, owners) in &st.borrows {
             if s == owner || skip == Some(s) || !owners.contains(&owner) { continue; }
+            if let Some(a) = skip && st.separate_storage(a, s, true) { continue; }
             if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && f != g { if owner < 64 && g == super::safety_field::PARAM_VEC { st.param_views |= 1 << owner; } continue; }
             st.invalidated.insert(s, owner);
         }
@@ -277,7 +281,10 @@ impl Checker<'_> {
                     if let Some(v) = sc.lookup(n) {
                         let et = self.expr_ty[target.0 as usize];
                         let is_ptr = et != NO_TY && super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), et, &mut Vec::new());
+                        // A field write changes the pointee without rebinding the pointer.
+                        let keep = if derefed { st.independent.get(&v).copied().filter(|p| p.isolated) } else { None };
                         self.invalidate_vid_deep(sc, st, v, derefed || is_ptr || via_idx, key, span);
+                        if let Some(info) = keep { st.independent.insert(v, info); }
                     } else if n != "_" { st.invalidate_param_views(None); }
                     return;
                 }

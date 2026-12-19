@@ -1,6 +1,7 @@
 /// Agent-first structured NDJSON runtime logger (one compact JSON line per event)
 /// with level filtering, RFC 8259 JSON escaping, and short-write handling.
 
+import std/io
 import std/json
 import std/str
 
@@ -29,37 +30,30 @@ parse_level(s str) ?uint:
 
 struct Event: buf str.Buf
 
-_key(b *str.Buf,k str) uses alloc mem { b.push_byte(','); json.push_str(b,k); b.push_byte(':') }
+_key(b *str.Buf,k str) uses alloc { b.push_byte(','); json.push_str(b,k); b.push_byte(':') }
 
 /// Begin a structured log event with monotonic timestamp, level, and message.
-event(lvl,msg str) Event uses alloc io mem:
+event(lvl,msg str) Event uses alloc io:
  b=str.buf_with_cap(128)
  b.push(f"{{\"ts\":{clock_ns()},\"lvl\":"); json.push_str(&b,lvl)
  b.push(",\"msg\":"); json.push_str(&b,msg)
  Event{buf=b}
 
-Event.ks(k,v str) uses alloc mem { _key(&buf,k); json.push_str(&buf,v) }
-Event.ku(k str,v uint) uses alloc mem { _key(&buf,k); buf.push_u64(v) }
-Event.kb(k str,v bool) uses alloc mem { _key(&buf,k); buf.push_bool(v) }
-Event.ki(k str,v int) uses alloc mem { _key(&buf,k); buf.push_i64(v) }
-Event.kf(k str,v f64) uses alloc mem:
+Event.ks(k,v str) uses alloc { _key(&buf,k); json.push_str(&buf,v) }
+Event.ku(k str,v uint) uses alloc { _key(&buf,k); buf.push_u64(v) }
+Event.kb(k str,v bool) uses alloc { _key(&buf,k); buf.push_bool(v) }
+Event.ki(k str,v int) uses alloc { _key(&buf,k); buf.push_i64(v) }
+Event.kf(k str,v f64) uses alloc:
  _key(&buf,k)
  if !json.push_f64(&buf,v): buf.push("null")
 
 Event.close() uses alloc: buf.close()
 
-Event.emit_fd(fd int) uses alloc io mem:
- if buf.len==0 { buf.close(); return }
- buf.push("}\n"); s=buf.as_str()
- if fd>=0:
-  off=0
-  while off<s.len:
-   r=write_fd(fd as uint,(s.ptr as uint+off) as const *byte,s.len-off)
-   if r<=0||(r as uint)>s.len-off: break
-   off+=r as uint
+Event.emit_fd(fd int) uses alloc io:
+ if buf.len>0 { buf.push("}\n"); _=io.write_all_fd(fd,buf.as_str()) }
  buf.close()
 
-Event.emit() uses alloc io mem: emit_fd(2)
+Event.emit() uses alloc io: emit_fd(2)
 debug(msg str) uses alloc io mem { if enabled(DEBUG) { use e=event("debug",msg); e.emit() } }
 info(msg str) uses alloc io mem { if enabled(INFO) { use e=event("info",msg); e.emit() } }
 warn(msg str) uses alloc io mem { if enabled(WARN) { use e=event("warn",msg); e.emit() } }

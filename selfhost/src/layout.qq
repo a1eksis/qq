@@ -25,6 +25,7 @@ struct Graph:
  jobs Vec<Job>
  names map.StrMap
  refs, order Vec<uint>
+Graph.close() uses alloc { jobs.close(); names.close(); refs.close(); order.close() }
 struct Frame: node, field, variant, extra uint
 
 _next(sm *Sema, f *Frame) uint:
@@ -58,8 +59,8 @@ _walk(sm *Sema, g *Graph, report bool) bool uses alloc mem io:
  ns = sm.structs.len; nt = ns + sm.enums.len
  structural = g.jobs.len == 0
  n = if structural: nt else: g.jobs.len
- color = vec.with_cap<byte>(n); for _i..n: color.push(0)
- stack = vec.new<Frame>(); ok = true
+ use color = vec.with_cap<byte>(n); for _i..n: color.push(0)
+ use stack = vec.new<Frame>(); ok = true
  for root..n:
   if color[root] != 0 || (structural && root < ns && sm.structs[root].module == NO): continue
   color[root] = 1; stack.push(Frame{node=root})
@@ -83,11 +84,10 @@ _walk(sm *Sema, g *Graph, report bool) bool uses alloc mem io:
    elif color[next] == 1:
     color[next] = 3; ok = false
     if report: _report(sm, next, &stack)
- stack.close(); color.close()
  ok
 
 valid(sm *Sema, pending uint, report bool=true) bool uses alloc mem io:
- g = Graph{}
+ use g = Graph{}
  ok = _walk(sm, &g, report)
  if pending != NO && sm.ctx.errs == 0:
   d = sm.ctx.decls[pending]
@@ -147,7 +147,7 @@ _deps(sm *Sema, g *Graph, j Job) uses alloc mem:
 
 _order(sm *Sema) bool uses alloc mem io:
  ns = sm.structs.len
- g = Graph{jobs=vec.new<Job>() names=map.str_new() refs=vec.new<uint>() order=vec.new<uint>()}
+ use g = Graph{jobs=vec.new<Job>() names=map.str_new() refs=vec.new<uint>() order=vec.new<uint>()}
  for i..ns:
   s = sm.structs[i]
   if !s.is_mono && s.module != NO: g.names.set(pool.key_mi(&sm.ctx.sp, s.module, s.name), i)
@@ -167,9 +167,7 @@ _order(sm *Sema) bool uses alloc mem io:
   start = g.refs.len
   _deps(sm, &g, g.jobs[i])
   g.jobs[i].start = start; g.jobs[i].count = g.refs.len - start
- g.names.close()
  acyclic = _walk(sm, &g, false)
- g.refs.close()
  prev = sm.mono_depth
  for oi..g.order.len:
   i = g.order[oi]; j = g.jobs[i]
@@ -189,5 +187,4 @@ _order(sm *Sema) bool uses alloc mem io:
    sm.mono_depth = sm.en_mdepth.get(id) ?? 0
    _=mono.layout_enum(sm, id, j.mi, d.c, d.d, sm.enums[id].sub_s, d.b, d.file, false)
  sm.mono_depth = prev
- g.order.close(); g.jobs.close()
  acyclic

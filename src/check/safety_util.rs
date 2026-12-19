@@ -286,9 +286,23 @@ impl Checker<'_> {
                 && arms.iter().all(|a| self.block_exits(arena, &a.body, value)),
             _ => {
                 let ty = self.expr_ty[id.0 as usize];
-                (value && ty != NO_TY && ty != self.types.void)
-                    || matches!(self.expr_res.get(&id), Some(ExprRes::Builtin(Builtin::Trap | Builtin::Rt(RuntimeFn::Exit))))
+                (value && ty != NO_TY && ty != self.types.void) || self.is_div_call(arena, id)
             }
+        }
+    }
+
+    fn is_div_call(&self, arena: &Arena, id: ExprId) -> bool {
+        let is_af = || matches!(arena.get_expr(id).0, Expr::Call { args, .. } if args.len() == 1 && args[0].name.is_none() && matches!(arena.get_expr(args[0].value).0, Expr::Bool(false)));
+        match self.expr_res.get(&id) {
+            Some(ExprRes::Builtin(Builtin::Trap | Builtin::Rt(RuntimeFn::Exit))) => true,
+            Some(ExprRes::Builtin(Builtin::Assert)) => is_af(),
+            Some(_) => false,
+            None if self.expr_res.is_empty() => matches!(arena.get_expr(id).0, Expr::Call { callee, .. } if match arena.get_expr(*callee).0 {
+                Expr::Ident(s) if s == "trap" || s == "exit" => true,
+                Expr::Ident(s) if s == "assert" => is_af(),
+                _ => false,
+            }),
+            None => false,
         }
     }
 
@@ -395,6 +409,26 @@ impl Checker<'_> {
         }
     }
 
+    pub(super) fn is_foreign_vec_buf(&self, from_mod: usize, sid: StructId) -> bool {
+        let si = &self.types.structs[sid.0 as usize];
+        if si.module == from_mod || !self.mod_is_std[si.module] { return false; }
+        let base = si.generic_origin.as_ref().map_or(si.name.as_str(), |o| o.1.as_str());
+        matches!((std_short_name(self.mod_meta(), si.module), base), (Some("vec"), "Vec") | (Some("str"), "Buf"))
+    }
+
+    pub(super) fn expr_mut_vb_len(&self, arena: &Arena, m: usize, id: ExprId) -> bool {
+        match arena.get_expr(id).0 {
+            Expr::AddrOf(i) => (self.expr_ty[id.0 as usize] != NO_TY && matches!(self.types.get(self.expr_ty[id.0 as usize]), Ty::Ptr { is_const: false, .. }) && self.target_vb_len(arena, m, *i)) || self.expr_mut_vb_len(arena, m, *i),
+            Expr::IfExpr { cond, then_body, elifs, else_body, .. } => self.expr_mut_vb_len(arena, m, *cond) || self.stmts_mutate_vec_buf_len(arena, m, then_body) || elifs.iter().any(|(_, c, b)| self.expr_mut_vb_len(arena, m, *c) || self.stmts_mutate_vec_buf_len(arena, m, b)) || self.stmts_mutate_vec_buf_len(arena, m, else_body),
+            Expr::MatchExpr { scrut, arms } => self.expr_mut_vb_len(arena, m, *scrut) || arms.iter().any(|a| self.stmts_mutate_vec_buf_len(arena, m, &a.body)),
+            Expr::Catch { inner, arms, .. } => self.expr_mut_vb_len(arena, m, *inner) || arms.iter().any(|a| self.stmts_mutate_vec_buf_len(arena, m, &a.body)),
+            Expr::Call { callee, args, .. } => self.expr_mut_vb_len(arena, m, *callee) || args.iter().any(|a| self.expr_mut_vb_len(arena, m, a.value)),
+            Expr::Unary { inner: i, .. } | Expr::Cast { inner: i, .. } | Expr::Try(i) | Expr::Deref(i) | Expr::Field { base: i, .. } => self.expr_mut_vb_len(arena, m, *i),
+            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } | Expr::Index { base: lhs, idx: rhs, .. } => self.expr_mut_vb_len(arena, m, *lhs) || self.expr_mut_vb_len(arena, m, *rhs),
+            _ => false,
+        }
+    }
+
     /// Strict whitelist of safe casts; all other casts require `Effects::MEM`.
     pub(super) fn cast_needs_mem(&self, arena: &Arena, ctx: &FnCtx, inner: ExprId, from: TyId, to: TyId) -> bool {
         if from == self.types.error || to == self.types.error || from == to { return false; }
@@ -445,6 +479,7 @@ impl Checker<'_> {
     pub(super) fn check_freestanding(&mut self) {
         if !self.freestanding { return; }
         for f in &self.fns {
+            if self.drops.helpers.contains_key(&f.id) { continue; }
             let eff = if f.is_test { f.inferred_effects } else { f.effective_effects() };
             let bad = Effects(eff.0 & FS_FORBID.0);
             if !bad.is_empty() {

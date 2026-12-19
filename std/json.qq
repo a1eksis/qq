@@ -214,33 +214,35 @@ Parser.parse_str(out *str.Buf) bool uses alloc:
    p=pr.pos; run=p; has_hi=false
  pos=saved; out.truncate(out_saved); false
 
-Parser._parse_uint() ?uint:
- if pos>=src.len||!str.is_digit(src[pos]): return none
- v=0
- if src[pos]=='0' { pos++; if pos<src.len&&str.is_digit(src[pos]): return none }
- else:
-  while pos<src.len&&str.is_digit(src[pos]):
-   d=(src[pos]-'0') as uint
-   if v>_U64_MAX_DIV10||(v==_U64_MAX_DIV10&&d>5): return none
-   v=v*10+d; pos++
- if pos<src.len&&src[pos] in '.','e','E': return none
- v
+Parser._parse_integer(signed bool) ?uint:
+ s=src; p=pos; n=s.len
+ if p<n&&s[p]<=0x20: while p<n&&s[p] in ' ','\n','\t','\r': p++
+ neg=signed&&p<n&&s[p]=='-'; p+=neg as uint
+ if p>=n: return none
+ v=(s[p]-'0') as uint; p++
+ if v>9: return none
+ if p<n&&(s[p]-'0')<=9:
+  if v==0: return none
+  if first=str.read_digits8(s,p-1):
+   v=first; p+=7
+   if last=str.read_digits8(s,p) { v=v*100_000_000+last; p+=8 }
+  else { v=v*10+(s[p]-'0') as uint; p++ }
+ while p<n:
+  c=s[p]; d=(c-'0') as uint
+  if d>9 { if c in '.','e','E': return none; break }
+  if v>=_U64_MAX_DIV10&&(v>_U64_MAX_DIV10||d>5): return none
+  v=v*10+d; p++
+ if signed&&v>(if neg: _I64_MIN_MAG else: _I64_MAX_U): return none
+ pos=p; if neg: 0-v else: v
 
 /// Parses a strict RFC 8259 non-negative integer into `uint` (restores `pos` on error).
-Parser.parse_u64() ?uint { saved=pos; skip_ws(); if v=_parse_uint() { return v }; pos=saved; none }
+Parser.parse_u64() ?uint: _parse_integer(false)
 
 /// Parses a strict RFC 8259 signed integer into `int` (restores `pos` on error).
-Parser.parse_i64() ?int:
- saved=pos; skip_ws(); neg=pos<src.len&&src[pos]=='-'
- if neg: pos++
- if u=_parse_uint() { if neg&&u<=_I64_MIN_MAG { return (0-u) as int }; if !neg&&u<=_I64_MAX_U { return u as int } }
- pos=saved; none
+Parser.parse_i64() ?int: _parse_integer(true)? as int
 
 /// Parses a strict RFC 8259 decimal float into `f64` (restores `pos` on error/overflow).
-Parser.parse_f64() ?f64:
- saved=pos; skip_ws()
- if v=jx.read_f64(src,&pos): return v
- pos=saved; none
+Parser.parse_f64() ?f64 { saved=pos; skip_ws(); jx.read_f64(src,&pos) else { pos=saved; return none } }
 
 Parser.parse_bool() ?bool { saved=pos; skip_ws(); if _match_lit("true") { return true }; if _match_lit("false") { return false }; pos=saved; none }
 Parser.parse_null() bool { saved=pos; skip_ws(); if _match_lit("null") { return true }; pos=saved; false }
@@ -337,7 +339,7 @@ push_str(b *str.Buf,s str) uses alloc:
    if c=='"'||c=='\\'||c<0x20:
     rl=i-run; if rl+7>cap-o { b.len=o; b.reserve(rl+7); bp=b.ptr; cap=b.cap }
     if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }
-    ec=match c { '"': '"', '\\': '\\', 0x08: 'b', 0x0c: 'f', 0x0a: 'n', 0x0d: 'r', 0x09: 't', _: 0 as byte }
+    ec byte=match c { '"': '"', '\\': '\\', 0x08: 'b', 0x0c: 'f', 0x0a: 'n', 0x0d: 'r', 0x09: 't', _: 0 }
     bp[o]='\\'
     if ec!=0 { bp[o+1]=ec; o+=2 } else { bp[o+1]='u'; bp[o+2]='0'; bp[o+3]='0'; bp[o+4]=hp[c>>4]; bp[o+5]=hp[c&15]; o+=6 }
     run=i+1
@@ -406,6 +408,7 @@ test "json valid docs, escapes, surrogates, and obj_get":
  assert(p.parse_str(&b))
  want byte[9] = ['h','i',0x0a,0xf0,0x9f,0x98,0x80,0xc3,0xa9]
  assert(b.as_str()==want[..] as str)
+ p8=parser("0 1234567800000000,"); assert((p8.parse_u64() ?? 1)==0&&(p8.parse_u64() ?? 0)==1234567800000000&&p8.pos==18)
  p2=parser(" 18446744073709551615 -9223372036854775808 true false null \"raw\"")
  assert((p2.parse_u64() ?? 0)==0xffff_ffff_ffff_ffff&&(p2.parse_i64() ?? 0)==(_I64_MIN_MAG as int)&&(p2.parse_bool() ?? false)&&!(p2.parse_bool() ?? true)&&p2.parse_null()&&(p2.parse_raw_str() ?? "")=="raw")
  doc="{\"id\": 99, \"name\": \"qq\", \"nested\": [1, {\"x\":2}], \"a\\nb\": true}"
@@ -455,8 +458,9 @@ test "json adversarial RFC 8259 rejections":
  assert(!validate(d129.as_str())); if _=arr_len(d129.as_str()) { assert(false) }; if _=arr_get(d129.as_str(),0) { assert(false) }
  use mix2=str.buf_new(); for _..64 { mix2.push("[{\"k\":") }; mix2.push("[]"); for _..64 { mix2.push("}]") }; assert(!validate(mix2.as_str()))
  use deep=str.buf_new(); for _..200 { deep.push_byte('[') }; for _..200 { deep.push_byte(']') }; assert(!validate(deep.as_str()))
- for text in ["  -","  .1","  01","  0.","  0e","  1.00000000e+","  1e999"]:
+ for text in ["  -","  .1","  01","  0.","  0e","  1.00000000e+","  1e999","  01234567","  12345678E+","  1234567800000000."]:
   p=parser(text); p.pos=1
+  if _=p.parse_u64() { assert(false) }; if _=p.parse_i64() { assert(false) }
   if _=p.parse_f64(): assert(false)
   assert(p.pos==1)
  pc=parser("0.123_4567")
@@ -486,10 +490,9 @@ test "json shortest finite floats and nonfinite rollback":
   v=0.0; trust { memcpy(&v,&u,8) }
   assert(push_f64(&b,v)&&b.as_str()==text[i])
   p=parser(b.as_str())
-  if got=p.parse_f64():
-   bits=0; trust { memcpy(&bits,&got,8) }
-   assert(bits==u&&p.pos==b.len)
-  else: assert(false)
+  got=p.parse_f64() else { assert(false); return }
+  bits=0; trust { memcpy(&bits,&got,8) }
+  assert(bits==u&&p.pos==b.len)
  b.clear(); b.push("[")
  for u in [0x7ff0000000000000,0xfff0000000000000,0x7ff8000000000000]:
   v=0.0; trust { memcpy(&v,&u,8) }

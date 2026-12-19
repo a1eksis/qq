@@ -28,20 +28,11 @@ _emit_and_mask(g *AGen, rd, rn, mask uint):
  elif mask == 0xff: g.a.uxtb(rd, rn)
  elif mask == 0xffff: g.a.uxth(rd, rn)
  elif mask == 0xffffffff: g.a.mov32(rd, rn)
- else:
-  le = a64_asm.encode_logical_imm(mask)
-  if le != NO: g.a.log_imm(0x92000000, rd, rn, le)
-  else { g.a.mov_imm64(17, mask); g.a.and_(rd, rn, 17) }
+ else { le = a64_asm.encode_logical_imm(mask); if le != NO: g.a.log_imm(0x92000000, rd, rn, le) else { g.a.mov_imm64(17, mask); g.a.and_(rd, rn, 17) } }
 
-_emit_lhs_reg(g *AGen, eid uint) uint:
- pr = pinned_read(g, eid)
- if pr != 0: return pr
- a64_expr.emit_val(g, eid, 0); 0
-
+_emit_lhs_reg(g *AGen, eid uint) uint { pr = pinned_read(g, eid); if pr != 0: pr else { a64_expr.emit_val(g, eid, 0); 0 } }
 int_cc(op uint, sg bool) uint: if op == BO_EQ: a64_asm.CC_EQ elif op == BO_NE: a64_asm.CC_NE elif op == BO_LT: (if sg: a64_asm.CC_LT else: a64_asm.CC_LO) elif op == BO_LE: (if sg: a64_asm.CC_LE else: a64_asm.CC_LS) elif op == BO_GT: (if sg: a64_asm.CC_GT else: a64_asm.CC_HI) else: (if sg: a64_asm.CC_GE else: a64_asm.CC_HS)
-
 fp_cc(op uint) uint: if op == BO_EQ: a64_asm.CC_EQ elif op == BO_NE: a64_asm.CC_NE elif op == BO_LT: a64_asm.CC_MI elif op == BO_LE: a64_asm.CC_LS elif op == BO_GT: a64_asm.CC_GT else: a64_asm.CC_GE
-
 _alu_enc(op uint) uint: if op == BO_ADD: 0x8b000000 elif op == BO_SUB: 0xcb000000 elif op == BO_AND: 0x8a000000 elif op == BO_OR: 0xaa000000 elif op == BO_XOR: 0xca000000 else: 0
 
 _emit_rem_sub(g *AGen, lr, q, d uint):
@@ -113,7 +104,7 @@ is_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
   ex = sm.ctx.exprs[id]; for i..ex.c { if !is_call_free(sm, cur_fn, sm.ctx.lfields[ex.b + i].val): return false }; return true
  if k == EK_BINARY:
   op = sm.ctx.exprs[id].a; eb = sm.ctx.exprs[id].b
-  if (op == BO_EQ || op == BO_NE) && sm.is_str_like(sm.einfo[eb].ty): return false
+  if (op == BO_EQ || op == BO_NE) && sm.is_str_like(sm.einfo[eb].ty) && !a64_opt5.is_short_str_eq(sm, op, eb, sm.ctx.exprs[id].c): return false
   return is_call_free(sm, cur_fn, eb) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].c)
  if k == EK_CALL:
   ea = sm.ctx.exprs[id].a; crk = sm.einfo[ea].rk; cr1 = sm.einfo[ea].r1; iv = sm.ctx.exprs[id].ival; ed = sm.ctx.exprs[id].d
@@ -329,11 +320,15 @@ patch_br_list_here(g *AGen, base uint) uses mem: patch_br_list_to(g, base, g.a.w
 
 /// True if `cond` is a small call-free expression safe to duplicate at a `while` loop latch.
 is_small_cond(sm *tys.Sema, id, depth uint) bool:
- if depth > 3 || id == NO: return false
+ if depth > 6 || id == NO: return false
  ex = sm.ctx.exprs[id]; k = ex.kind
  if k == EK_IDENT || k == EK_INT || k == EK_BOOL || k == EK_CHAR: return true
  if k == EK_UNARY || k == EK_CAST: return is_small_cond(sm, ex.b, depth + 1)
- if k == EK_BINARY: return (is_cmp(ex.a) || (depth == 0 && (ex.a == BO_LAND || ex.a == BO_LOR))) && is_small_cond(sm, ex.b, depth + 1) && is_small_cond(sm, ex.c, depth + 1)
+ if k == EK_BINARY:
+  op = ex.a
+  if (op == BO_EQ || op == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty): return false
+  return (is_cmp(op) || op == BO_AND || op == BO_ADD || op == BO_SUB || op == BO_SHR || op == BO_SHL || (depth == 0 && (op == BO_LAND || op == BO_LOR))) && is_small_cond(sm, ex.b, depth + 1) && is_small_cond(sm, ex.c, depth + 1)
+ if k == EK_INDEX && !ex.flag: return is_small_cond(sm, ex.a, depth + 1) && is_small_cond(sm, ex.b, depth + 1)
  if k == EK_FIELD || k == EK_DEREF: return is_small_cond(sm, ex.a, depth + 1)
  false
 
@@ -343,10 +338,8 @@ _resolve_idx(g *AGen, eid, btmp, itmp uint) IdxRef:
  if sm.ctx.exprs[eid].kind != EK_INDEX || sm.ctx.exprs[eid].flag || a64_chk.idx_needs_chk(g, eid, sm.ctx.exprs[eid]): return IdxRef{}
  ea = sm.ctx.exprs[eid].a; eb = sm.ctx.exprs[eid].b
  bt = sm.einfo[ea].ty; bk = sm.tys[bt].kind; is_vb = sm.vec_buf_elem(bt) != NO
- if bk == tys.K_PTR:
-  if !can_simple(sm, ea, bt): return IdxRef{}
- elif bk == tys.K_ARRAY || bk == tys.K_SLICE || bk == tys.K_STR || bk == tys.K_BYTES || is_vb:
-  if sm.ctx.exprs[ea].kind != EK_IDENT || sm.einfo[ea].rk != tys.RK_LOCAL: return IdxRef{}
+ if bk == tys.K_PTR { if !can_simple(sm, ea, bt): return IdxRef{} }
+ elif bk == tys.K_ARRAY || bk == tys.K_SLICE || bk == tys.K_STR || bk == tys.K_BYTES || is_vb { if sm.ctx.exprs[ea].kind != EK_IDENT || sm.einfo[ea].rk != tys.RK_LOCAL: return IdxRef{} }
  else: return IdxRef{}
  ir = pinned_read(g, eb)
  ikind = if ir != 0: 1 elif can_simple(sm, eb, sm.einfo[eb].ty): 2 else: 0
@@ -362,6 +355,7 @@ _resolve_idx(g *AGen, eid, btmp, itmp uint) IdxRef:
   if bp != 0: br = bp else: _= try_emit_simple(g, ea, btmp)
   if is_vb { g.a.ldr_uoff(btmp, br, 8, 0); br = btmp }
  elif bk == tys.K_ARRAY: fp_addr(g, btmp, g.loc_off[sm.einfo[ea].r1])
+ elif is_sp_param(g, sm.einfo[ea].r1) { pr = g.loc_reg[g.sp_ptr[sm.einfo[ea].r1]]; if pr != 0: br = pr else: ld64_fp(g, btmp, g.loc_off[g.sp_ptr[sm.einfo[ea].r1]]) }
  else: ld64_fp(g, btmp, g.loc_off[sm.einfo[ea].r1])
  if ikind == 2 { _= try_emit_simple(g, eb, itmp); ir = itmp }
  elif ikind == 3 { g.a.add(itmp, pinned_read(g, sm.ctx.exprs[eb].b), pinned_read(g, sm.ctx.exprs[eb].c)); ir = itmp }
@@ -418,6 +412,12 @@ try_assign_opt(g *AGen, st Stmt, tt uint) bool uses alloc mem:
     g.a.str_fp_reg(dbl, 0, cr.br, cr.ir)
     return true
  if st.b == AO_SET:
+  ae = g.sm.ctx.exprs[st.a]
+  if ae.kind == EK_INDEX && !ae.flag && !a64_chk.idx_needs_chk(g, st.a, ae) && g.sm.tys[g.sm.einfo[ae.a].ty].kind == tys.K_ARRAY && g.sm.ctx.exprs[ae.a].kind == EK_IDENT && g.sm.einfo[ae.a].rk == tys.RK_LOCAL:
+   ci = small_imm(g.sm, ae.b)
+   if ci <= 0xfff && (can_simple(g.sm, st.c, tt) || (pinned_of(g, st.c) != 0 && g.sm.einfo[st.c].ty == tt)):
+    vr = if small_imm(g.sm, st.c) == 0: 31 elif pinned_of(g, st.c) != 0 && g.sm.einfo[st.c].ty == tt: pinned_of(g, st.c) else { _= try_emit_simple(g, st.c, 0); 0 }
+    st_fp_scalar(g, vr, g.loc_off[g.sm.einfo[ae.a].r1] + ci * sz, tt); return true
   if _is_idx_ok(g, st.a):
    if can_simple(g.sm, st.c, tt) || (pinned_of(g, st.c) != 0 && g.sm.einfo[st.c].ty == tt):
     r = _resolve_idx(g, st.a, 14, 15)
@@ -428,9 +428,7 @@ try_assign_opt(g *AGen, st Stmt, tt uint) bool uses alloc mem:
     g.a.str_reg(vr, r.br, r.ir, sz); return true
    if g.esp + 2 <= g.esp_lim && is_call_free(g.sm, g.cur_fn, st.c):
     oe = g.esp; r = _resolve_idx(g, st.a, 9 + oe, 10 + oe); g.esp = oe + 2
-    a64_expr.emit_coerce(g, st.c, tt, 0); g.esp = oe
-    g.a.str_reg(0, r.br, r.ir, sz); return true
-  ae = g.sm.ctx.exprs[st.a]
+    a64_expr.emit_coerce(g, st.c, tt, 0); g.esp = oe; g.a.str_reg(0, r.br, r.ir, sz); return true
   if ae.kind == EK_INDEX && !ae.flag && is_call_free(g.sm, g.cur_fn, ae.b):
    bty = g.sm.tys[g.sm.einfo[ae.a].ty]; bp = if bty.kind == tys.K_PTR && g.sm.vec_buf_elem(g.sm.einfo[ae.a].ty) == NO: pinned_of(g, ae.a) else: 0
    if bp != 0:
@@ -463,6 +461,7 @@ try_pinned_ao(g *AGen, pr, ao, rhs, tt uint) bool uses alloc mem:
  if ao == AO_ADD || ao == AO_SUB || ao == AO_AND || ao == AO_OR || ao == AO_XOR:
   bo = if ao == AO_ADD: BO_ADD elif ao == AO_SUB: BO_SUB elif ao == AO_AND: BO_AND elif ao == AO_OR: BO_OR else: BO_XOR
   enc = _alu_enc(bo)
+  if bo == BO_AND { re = g.sm.ctx.exprs[rhs]; if re.kind == EK_UNARY && re.a == UO_BNOT { yr = pinned_read(g, re.b); if yr != 0 { if is_w { g.a.bic_w(pr, pr, yr) } else { g.a.bic(pr, pr, yr) }; return true } } }
   if _try_shift_rhs(g, bo, enc, pr, pr, rhs, tt): return true
   if !is_w && a64_peep.try_pinned_madd(g, pr, ao, rhs): return true
   if !is_w && ao == AO_ADD && (a64_opt4.try_add_rem_const(g, pr, pr, rhs, tt, false) || a64_opt2.try_reassoc_add(g, pr, rhs, tt)): return true

@@ -17,14 +17,14 @@ _le32(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] 
 _le64(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
 
 const _CRC_M1K u32[32] = [
- 0xf891f16f as u32,0x2a52e49f as u32,0x54a5c93e as u32,0xa94b927c as u32,0x89e622b9 as u32,0xc8bd4333 as u32,0x4a0b8027 as u32,0x9417004e as u32,
- 0xf35f06dd as u32,0x3dcf0bfb as u32,0x7b9e17f6 as u32,0xf73c2fec as u32,0x35095999 as u32,0x6a12b332 as u32,0xd4256664 as u32,0x733bca89 as u32,
- 0xe6779512 as u32,0x179e2c65 as u32,0x2f3c58ca as u32,0x5e78b194 as u32,0xbcf16328 as u32,0xa293c011 as u32,0x9e568663 as u32,0xe7dc0a87 as u32,
- 0x14c9134f as u32,0x2992269e as u32,0x53244d3c as u32,0xa6489a78 as u32,0x97e032b1 as u32,0xf4b16323 as u32,0x3213c007 as u32,0x6427800e as u32
+ 0xf891f16f,0x2a52e49f,0x54a5c93e,0xa94b927c,0x89e622b9,0xc8bd4333,0x4a0b8027,0x9417004e,
+ 0xf35f06dd,0x3dcf0bfb,0x7b9e17f6,0xf73c2fec,0x35095999,0x6a12b332,0xd4256664,0x733bca89,
+ 0xe6779512,0x179e2c65,0x2f3c58ca,0x5e78b194,0xbcf16328,0xa293c011,0x9e568663,0xe7dc0a87,
+ 0x14c9134f,0x2992269e,0x53244d3c,0xa6489a78,0x97e032b1,0xf4b16323,0x3213c007,0x6427800e
 ]
 
 _crc_sh1k(v u32) u32:
- r=0 as u32; x=v as uint; m=_CRC_M1K.ptr as const *u32
+ r u32=0; x=v as uint; m=_CRC_M1K.ptr as const *u32
  // Select the contributions of two input bits without data-dependent branches.
  for b..16:
   lo=(x&1)*(m[b*2] as uint)
@@ -35,7 +35,7 @@ _crc_sh1k(v u32) u32:
 _crc32_4k(p const *byte,c u32) u32:
  b=p as uint
  p1=(b+1024) as const *byte; p2=(b+2048) as const *byte; p3=(b+3072) as const *byte
- c0=c; c1=0 as u32; c2=0 as u32; c3=0 as u32; j=0
+ c0=c; c1 u32=0; c2 u32=0; c3 u32=0; j=0
  while j<1024:
   c0=crc32_u64(c0,_le64(p,j)); c1=crc32_u64(c1,_le64(p1,j))
   c2=crc32_u64(c2,_le64(p2,j)); c3=crc32_u64(c3,_le64(p3,j))
@@ -89,7 +89,7 @@ _huff_build(lens *byte,nsym uint,allow_single bool,allow_empty bool,ht *HT,bits 
   l=lens[i] as uint
   if l>15: return false
   cnt[l]++
- cnt[0]=0; total=0; left=1 as int; offs uint[16]
+ cnt[0]=0; total=0; left int=1; offs uint[16]
  for b in 1..16:
   offs[b]=total; total+=cnt[b]
   left=left*2-(cnt[b] as int)
@@ -238,7 +238,7 @@ _inflate_huff(br *BR,out *str.Buf,out_start uint,max_out uint,lit *HT,dst *HT) u
  _EBAD
 
 _inflate_into(p const *byte,n uint,pos_p *uint,out *str.Buf,max_out uint) uint:
- br=BR{=p n pos=pos_p[0]}; out_start=out.len
+ br=BR{=p n pos=*pos_p}; out_start=out.len
  lf half[_FSIZE]; lc uint[16]; ls half[288]; df half[_FSIZE]; dc uint[16]; ds half[32]
  lit=HT{fast=lf.ptr cnt=lc.ptr sym=ls.ptr}; dst=HT{fast=df.ptr cnt=dc.ptr sym=ds.ptr}
  bfinal=0; fixed=false
@@ -264,14 +264,11 @@ _inflate_into(p const *byte,n uint,pos_p *uint,out *str.Buf,max_out uint) uint:
    rc=_inflate_huff(&br,out,out_start,max_out,&lit,&dst)
    if rc!=_OK: return rc
   else: return _EBAD
- br._rewind_bytes(); pos_p[0]=br.pos; _OK
+ br._rewind_bytes(); *pos_p=br.pos; _OK
 
 _inflate_raw(p const *byte,n uint,max_out uint) str.Buf!baddeflate|bomb uses alloc:
  out=str.buf_new(); pos=0; rc=_inflate_into(p,n,&pos,&out,max_out)
- if rc!=_OK:
-  out.close()
-  if rc==_EBOMB: fail bomb
-  fail baddeflate
+ rc==_OK else { out.close(); if rc==_EBOMB: fail bomb; fail baddeflate }
  out
 
 /// Inflates a raw RFC 1951 DEFLATE stream, failing with `bomb` if output exceeds `max_out`.
@@ -279,10 +276,10 @@ inflate(data []byte,max_out uint) str.Buf!baddeflate|bomb uses alloc: trust { _i
 inflate_str(s str,max_out uint) str.Buf!baddeflate|bomb uses alloc: trust { _inflate_raw(s.ptr,s.len,max_out)? }
 
 _skip_z(p const *byte,n uint,pos_p *uint) bool:
- i=pos_p[0]
+ i=*pos_p
  while i<n&&p[i]!=0: i++
  if i>=n: return false
- pos_p[0]=i+1; true
+ *pos_p=i+1; true
 
 _decompress_into(p const *byte,n uint,out *str.Buf,max_out uint) uint:
  if n<18: return _EBAD
@@ -320,11 +317,7 @@ _decompress_raw(p const *byte,n uint,max_out uint) str.Buf!badgzip|bomb|crc uses
  if n<16384&&hint>n*1032: hint=n*1032
  out=if hint>0: str.buf_with_cap(hint+32) else: str.buf_new()
  rc=_decompress_into(p,n,&out,max_out)
- if rc!=_OK:
-  out.close()
-  if rc==_EBOMB: fail bomb
-  if rc==_ECRC: fail crc
-  fail badgzip
+ rc==_OK else { out.close(); if rc==_EBOMB: fail bomb; if rc==_ECRC: fail crc; fail badgzip }
  out
 
 /// Decompresses an RFC 1952 gzip stream, including concatenated members.
@@ -410,7 +403,7 @@ test "DEFLATE fixed and dynamic tables, short copies and exact limits":
  use stream=deflate_str(repeated.as_str())
  use plain=inflate_str(stream.as_str(),repeated.len)?
  assert(plain.as_str()==repeated.as_str())
- assert(_inf_err(stream.ptr[..stream.len],repeated.len-1)==_EBOMB)
+ assert(_inf_err(stream[..],repeated.len-1)==_EBOMB)
 
 _rt_gz(s str) uses alloc:
  use d=deflate_str(s); use u=inflate_str(d.as_str(),s.len) !_: { assert(false); return }
@@ -455,5 +448,5 @@ test "deflate and gzip compression roundtrips":
  _rt_gz(mix.as_str())
  // Byte-slice APIs deflate/compress.
  sb byte[12] = ['q','q','q','q','q','q','q','q','1','2','3','4']
- use sd=deflate(sb[..]); use su=inflate(sd.ptr[..sd.len],16)?; assert(su.as_str()=="qqqqqqqq1234")
- use sg=compress(sb[..]); use sgu=decompress(sg.ptr[..sg.len],16)?; assert(sgu.as_str()=="qqqqqqqq1234")
+ use sd=deflate(sb[..]); use su=inflate(sd[..],16)?; assert(su.as_str()=="qqqqqqqq1234")
+ use sg=compress(sb[..]); use sgu=decompress(sg[..],16)?; assert(sgu.as_str()=="qqqqqqqq1234")

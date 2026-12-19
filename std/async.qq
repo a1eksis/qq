@@ -43,9 +43,9 @@ waker() Waker!net uses io net:
   c.set_nonblock(true) !net: ok = false
   off = 0
   while ok && off < 16:
-   if !c.poll_read(500) { ok = false; break }
+   c.poll_read(500) else { ok = false; break }
    n = trust { c.read((got.ptr as uint + off) as *byte, 16 - off) !net { ok = false; 0 } }
-   if !ok || n == 0 { ok = false; break }
+   (ok && n > 0) else { ok = false; break }
    off += n
   if ok && off == 16:
    diff byte = 0
@@ -89,7 +89,7 @@ Runtime.spawn(poll fn(uint) Step, arg uint) uint uses alloc:
  for i..tasks.len:
   t = tasks[i]
   if t.step.state == DONE:
-   trust { tasks.ptr[i] = Task{=poll arg step=ready() gen=t.gen + 1} }
+   tasks[i] = Task{=poll arg step=ready() gen=t.gen + 1}
    return i
  id = tasks.len
  tasks.push(Task{=poll arg step=ready()})
@@ -98,7 +98,7 @@ Runtime.spawn(poll fn(uint) Step, arg uint) uint uses alloc:
 /// Marks task `tid` as `DONE` so it is no longer polled (no-op if already `DONE`).
 Runtime.cancel(tid uint):
  if tid < tasks.len && tasks[tid].step.state != DONE:
-  trust { tasks.ptr[tid].step = done() }
+  tasks[tid].step = done()
 
 Runtime.active_count() uint:
  n = 0
@@ -112,13 +112,13 @@ Runtime.run()!net uses alloc io net sync:
   for i..tasks.len:
    t = tasks[i]
    if t.step.state == DONE: continue
-   if t.step.state > DONE { trust { tasks.ptr[i].step = done() }; continue }
+   if t.step.state > DONE { tasks[i].step = done(); continue }
    active++
    if t.step.state == READY || (t.step.state == PENDING_TIMER && now >= t.step.wake_ns):
     ns = t.poll(t.arg)
     cur = tasks[i]
     if cur.gen == t.gen && cur.step.state != DONE:
-     trust { tasks.ptr[i].step = if ns.state > DONE || (ns.state == PENDING_IO && (ns.fd < 0 || ns.events == 0)): done() else: ns }
+     tasks[i].step = if ns.state > DONE || (ns.state == PENDING_IO && (ns.fd < 0 || ns.events == 0)): done() else: ns
     ran = true
   if active == 0: break
   if ran: continue
@@ -126,8 +126,8 @@ Runtime.run()!net uses alloc io net sync:
   for i..tasks.len:
    t = tasks[i]
    if t.step.state == PENDING_IO:
-    if t.step.fd < 0 { trust { tasks.ptr[i].step = done() }; continue }
-    trust { tasks.ptr[i].pslot = poller.len() }
+    if t.step.fd < 0 { tasks[i].step = done(); continue }
+    tasks[i].pslot = poller.len()
     poller.add(t.step.fd, t.step.events)
    elif t.step.state == PENDING_TIMER:
     if !has_timer || t.step.wake_ns < min_wake { min_wake = t.step.wake_ns; has_timer = true }
@@ -142,7 +142,7 @@ Runtime.run()!net uses alloc io net sync:
    for i..tasks.len:
     t = tasks[i]
     if t.step.state == PENDING_IO && poller.revents(t.pslot) != 0:
-     trust { tasks.ptr[i].step = ready() }
+     tasks[i].step = ready()
   elif has_timer && min_wake > now2:
    sleep_ns(min_wake - now2)
 
@@ -166,7 +166,7 @@ test "async Waker cross-thread wakeup and cancel":
  flag = sync.atomic(0)
  ctx = WakeCtx{w=&w flag=&flag}
  use rt = runtime()
- _ = rt.spawn(_wake_poll, trust { (&ctx) as uint })
+ _ = rt.spawn(_wake_poll, (&ctx) as uint)
  use th = trust { sync.spawn(_wake_bg, (&ctx) as uint)? }
  rt.run()?
  _ = th.join()
@@ -211,16 +211,16 @@ test "async multi-wake drain, self-cancel, cancel-after-DONE, invalid-fd":
  use w = waker()?
  mc = MultiCtx{w=&w sent=sync.atomic(0) seen=sync.atomic(0) target=200}
  use rt = runtime()
- _ = rt.spawn(_multi_poll, trust { (&mc) as uint })
+ _ = rt.spawn(_multi_poll, (&mc) as uint)
  use th = trust { sync.spawn(_multi_bg, (&mc) as uint)? }
  rt.run()?
  _ = th.join()
  assert(mc.sent.load() == 200 && mc.seen.load() == 200)
  // Self-cancel inside poll must not be overwritten by returned Step; cancel after DONE is no-op.
  cc = CancelCtx{rt=&rt}
- cc.tid = rt.spawn(_self_cancel_poll, trust { (&cc) as uint })
+ cc.tid = rt.spawn(_self_cancel_poll, (&cc) as uint)
  bad_hits = 0
- bad_tid = rt.spawn(_bad_fd_poll, trust { (&bad_hits) as uint })
+ bad_tid = rt.spawn(_bad_fd_poll, (&bad_hits) as uint)
  rt.run()?
  assert(cc.hits == 1 && bad_hits == 1 && rt.active_count() == 0)
  rt.cancel(cc.tid)
@@ -230,7 +230,7 @@ test "async multi-wake drain, self-cancel, cancel-after-DONE, invalid-fd":
  // Empty run, zero/1ms timers, saturating wait_ns, slot reuse, and closed Waker guards.
  rt.run()?
  thits = 0
- t0 = rt.spawn(_timer_poll, trust { (&thits) as uint })
+ t0 = rt.spawn(_timer_poll, (&thits) as uint)
  assert(t0 == 0)
  rt.run()?
  assert(thits == 3 && rt.active_count() == 0)

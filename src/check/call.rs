@@ -159,7 +159,8 @@ impl Checker<'_> {
         if ctx.report && bt != self.types.error {
             self.suggest_member(ctx, call.arena.get_expr(call.callee).1, bt, name, true);
         }
-        self.check_args_untyped(ctx, call)
+        self.check_args_untyped(ctx, call);
+        self.failed_projection(ctx, bt)
     }
 
     fn resolve_generic_enum_base<'a>(&mut self, arena: &'a Arena, ctx: &FnCtx, base: ExprId, span: Span) -> Option<(usize, &'a str)> {
@@ -191,11 +192,12 @@ impl Checker<'_> {
                 None => (self.types.structs[sid.0 as usize].module, self.types.structs[sid.0 as usize].name.clone(), Vec::new()),
             };
             let tmpl = self.generic_methods.get(&(tmod, tname.clone(), name.to_string()))?.clone();
-            let inferred = if tmpl.type_params.is_empty() { Vec::new() } else {
+            let inferred = if tmpl.type_params.is_empty() { Some(Vec::new()) } else {
                 let rps = if tmpl.recv_type_params.is_empty() && !rargs.is_empty() { self.generic_structs[tmod].get(&tname).map_or_else(Vec::new, |g| g.type_params.clone()) } else { tmpl.recv_type_params.clone() };
                 let mut preset = Self::make_subst(&rps, &rargs);
                 self.infer_call_targs(ctx, &tmpl.type_params, &tmpl.params, call, tmpl.ret.as_ref(), &mut preset)
             };
+            let Some(inferred) = inferred else { return Some(self.types.void); };
             match self.instantiate_method(sid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
         };
         let smod = self.types.structs[sid.0 as usize].module;
@@ -213,7 +215,8 @@ impl Checker<'_> {
     fn check_generic_fn_call(&mut self, ctx: &mut FnCtx, tmod: usize, name: &str, call: &CallSite<'_>) -> TyId {
         let tmpl = self.generic_fns[tmod][name].clone();
         let mut map = FxMap::default();
-        let targs = self.infer_call_targs(ctx, &tmpl.type_params, &tmpl.params, call, tmpl.ret.as_ref(), &mut map);
+        let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, &tmpl.params, call, tmpl.ret.as_ref(), &mut map)
+            else { return self.types.void; };
         let Some(fid) = self.instantiate_fn(tmod, name, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
         if ctx.report {
             self.expr_res.insert(call.callee, ExprRes::Fn(fid));
@@ -237,7 +240,8 @@ impl Checker<'_> {
         }
         let vparams: Vec<Param> = tmpl.variants[vidx].fields.iter().map(|f| Param { name: f.name.clone(), ty: f.ty.clone(), use_fields: false, default: None, span: f.span }).collect();
         let mut map = FxMap::default();
-        let targs = self.infer_call_targs(ctx, &tmpl.type_params, &vparams, call, None, &mut map);
+        let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, &vparams, call, None, &mut map)
+            else { return self.types.void; };
         let Some(eid) = self.instantiate_enum(tmod, ename, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
         self.check_enum_ctor(ctx, eid, vidx, call)
     }
@@ -286,7 +290,7 @@ impl Checker<'_> {
         for (i, a) in call.args.iter().enumerate() {
             let exp = (i < n).then(|| match self.types.get(callee_ty) { Ty::FnPtr { params, .. } | Ty::Closure { params, .. } => params[i], _ => unreachable!() });
             let at = self.check_expr(call.arena, ctx, a.value, exp);
-            if let Some(et) = exp { self.check_compat_expr(ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+            if let Some(et) = exp { self.check_argument(ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
         }
         ret
     }
@@ -346,7 +350,7 @@ impl Checker<'_> {
             for (i, a) in call.args.iter().enumerate() {
                 let exp = (i < want).then(|| self.param_ty(pl, i));
                 let at = self.check_expr(call.arena, ctx, a.value, exp);
-                if let Some(et) = exp { self.check_compat_expr(ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+                if let Some(et) = exp { self.check_argument(ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
             }
             return;
         }
@@ -383,7 +387,7 @@ impl Checker<'_> {
             if ctx.report { order.push(pidx.unwrap_or(i)); }
             let exp = pidx.filter(|&k| k < want).map(|k| self.param_ty(pl, k));
             let at = self.check_expr(call.arena, ctx, a.value, exp);
-            if let Some(et) = exp { self.check_compat_expr(ctx, a.value, at, et, sp); }
+            if let Some(et) = exp { self.check_argument(ctx, a.value, at, et, sp); }
         }
         if ctx.report {
             if let ParamList::Fn(fid) = pl && call.args.len() < want { self.check_missing_fn_args(fid, &used, call.span); }

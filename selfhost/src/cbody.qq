@@ -282,6 +282,14 @@ _emit_assign(g *CGen, st Stmt, si tys.StmtInfo):
   if !is_pure_expr(g, st.a) { m = g.eb.len; emit_expr(g, st.a); if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") } }
   m = g.eb.len; emit_coerce(g, st.c, tt); if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
   return
+ ei = g.sm.einfo[st.a]
+ if te.kind == EK_IDENT && ei.rk == tys.RK_LOCAL && g.sm.tys[tt].kind == tys.K_INT && g.sm.tys[tt].a >= 32:
+  if st.b == AO_ADD && _try_reassoc_add(g, ei.r1, tt, st.c): return
+  if st.b == AO_SET:
+   re = g.sm.ctx.exprs[st.c]
+   if re.kind == EK_BINARY && re.a == BO_ADD:
+    if g.sm.ctx.exprs[re.b].kind == EK_IDENT && g.sm.einfo[re.b].rk == tys.RK_LOCAL && g.sm.einfo[re.b].r1 == ei.r1 && _try_reassoc_add(g, ei.r1, tt, re.c): return
+    if g.sm.ctx.exprs[re.c].kind == EK_IDENT && g.sm.einfo[re.c].rk == tys.RK_LOCAL && g.sm.einfo[re.c].r1 == ei.r1 && _try_reassoc_add(g, ei.r1, tt, re.b): return
  ml = g.eb.len; _pin_lval_eb(g, st.a, tt); nl = g.eb.len - ml
  if st.b == AO_SET:
   mr = g.eb.len; emit_coerce(g, st.c, tt); nr = g.eb.len - mr
@@ -440,3 +448,51 @@ _emit_pat_cond(g *CGen, st, sty, pid uint):
  if !pi.is_const && pi.vid == NO { wb(g, '0'); return }
  if bk_util.is_tagged_pat(g.sm, sty, pi) { w_tm(g, st); w(g, ".tag=="); wu(g, pi.vid); wb(g, 'U') }
  else { _w_scrut_u64(g, st, sty); w(g, "=="); wu(g, pi.vid); w(g, "ULL") }
+
+_reassoc_flat(g *CGen, eid, tt uint, ts *uint, nt *uint) bool:
+ ex = g.sm.ctx.exprs[eid]
+ if ex.kind == EK_BINARY && ex.a == BO_ADD && g.sm.einfo[eid].ty == tt && g.sm.einfo[ex.b].ty == tt && g.sm.einfo[ex.c].ty == tt:
+  return _reassoc_flat(g, ex.b, tt, ts, nt) && _reassoc_flat(g, ex.c, tt, ts, nt)
+ if *nt >= 8: return false
+ trust { ts[*nt] = eid }; *nt += 1; true
+
+_try_reassoc_add(g *CGen, lid, tt, rhs uint) bool:
+ terms uint[8]; deps uint[8]; offs uint[8]; lens uint[8]; nt = 0 as uint
+ if !_reassoc_flat(g, rhs, tt, terms.ptr, &nt) || nt < 2: return false
+ has_ind = false; has_dep = false; rem_i = NO; rem_d = 0 as uint
+ for i..nt:
+  d = reassoc_scan(g, terms[i], lid, 0); if d == 0: return false
+  deps[i] = d; if d == 1: has_ind = true else: has_dep = true
+  if tt == tys.T_U64 && d == 2 && rem_i == NO:
+   ex = g.sm.ctx.exprs[terms[i]]
+   if ex.kind == EK_BINARY && ex.a == BO_REM && g.sm.einfo[terms[i]].ty == tys.T_U64 && g.sm.einfo[ex.b].ty == tys.T_U64:
+    kv = const_u64(g.sm, ex.c, 64); if kv >= 3 && (kv & (kv - 1)) != 0 { rem_i = i; rem_d = kv }
+ if rem_i == NO && !(has_ind && has_dep): return false
+ if rem_i != NO:
+  m = magic.magic_u64(rem_d)
+  if m.ok:
+   rx = g.sm.ctx.exprs[terms[rem_i]].b; xt = next_tmp(g); qt = next_tmp(g); st = next_tmp(g)
+   w(g, "{\n"); m0 = g.eb.len; emit_expr(g, rx)
+   w(g, "uint64_t "); w_tm(g, xt); wb(g, '='); eb_flush(g, m0); w(g, ";\n")
+   for i..nt { if i != rem_i { offs[i] = g.eb.len; emit_expr(g, terms[i]); lens[i] = g.eb.len - offs[i] } }
+   w(g, "#if defined(__SIZEOF_INT128__)\n")
+   if m.add { q0 = next_tmp(g); w(g, "uint64_t "); w_tm(g, q0); w(g, "=(uint64_t)(((__uint128_t)"); w_tm(g, xt); wb(g, '*'); wu(g, m.magic); w(g, "ULL)>>64);\nuint64_t "); w_tm(g, qt); w(g, "=("); w_tm(g, q0); w(g, "+(("); w_tm(g, xt); wb(g, '-'); w_tm(g, q0); w(g, ")>>1))>>"); wu(g, m.shift); w(g, "U;\n") }
+   else { w(g, "uint64_t "); w_tm(g, qt); w(g, "=((uint64_t)(((__uint128_t)"); w_tm(g, xt); wb(g, '*'); wu(g, m.magic); w(g, "ULL)>>64))>>"); wu(g, m.shift); w(g, "U;\n") }
+   w(g, "#else\nuint64_t "); w_tm(g, qt); wb(g, '='); w_tm(g, xt); wb(g, '/'); wu(g, rem_d); w(g, "ULL;\n#endif\nuint64_t "); w_tm(g, st); wb(g, '=')
+   for _k..nt: wb(g, '(')
+   w_lv(g, lid)
+   for p..2 { for i..nt { if i != rem_i && deps[i] == p + 1 { w(g, "+("); eb_span_w(g, offs[i], lens[i]); w(g, "))") } } }
+   g.eb.len = m0; wb(g, '+'); w_tm(g, xt); w(g, ");\n"); w_lv(g, lid); wb(g, '=')
+   dp1 = rem_d + 1; dm1 = rem_d - 1
+   if rem_d != 0xffffffffffffffff && (dp1 & (dp1 - 1)) == 0 { wb(g, '('); w_tm(g, st); wb(g, '+'); w_tm(g, qt); w(g, ")-("); w_tm(g, qt); w(g, "<<"); wu(g, ctz(dp1)); w(g, "U)") }
+   elif rem_d >= 5 && (dm1 & (dm1 - 1)) == 0 { wb(g, '('); w_tm(g, st); wb(g, '-'); w_tm(g, qt); w(g, ")-("); w_tm(g, qt); w(g, "<<"); wu(g, ctz(dm1)); w(g, "U)") }
+   else { w_tm(g, st); w(g, "-("); w_tm(g, qt); wb(g, '*'); wu(g, rem_d); w(g, "ULL)") }
+   w(g, ";}\n"); return true
+ t = g.sm.tys[tt]; uc = if t.a == 32: "uint32_t" else: "uint64_t"
+ m0 = g.eb.len; for i..nt { offs[i] = g.eb.len; emit_expr(g, terms[i]); lens[i] = g.eb.len - offs[i] }
+ w_lv(g, lid); wb(g, '='); if t.flag { wb(g, '('); w(g, cty(g, tt)); w(g, ")(") }
+ for _k..nt: wb(g, '(')
+ wb(g, '('); w(g, uc); wb(g, ')'); w_lv(g, lid)
+ for p..2 { for i..nt { if deps[i] == p + 1 { w(g, "+("); w(g, uc); w(g, ")("); eb_span_w(g, offs[i], lens[i]); w(g, "))") } } }
+ g.eb.len = m0; if t.flag: wb(g, ')')
+ w(g, ";\n"); true

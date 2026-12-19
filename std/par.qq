@@ -18,13 +18,13 @@ _run_rwork(lo, hi, raw uint) uses mem sync { s=raw as *RangeSlot; s.w.run(lo, hi
 struct VoidJob<A>: f fn(A), arg A, slot WorkSlot
 VoidJob<A>.exec() uses alloc mem sync:
  a A
- memcpy(&a, &arg, A.size)
+ memcpy(&a, &arg, A.size); memzero(&arg, A.size)
  (f)(a); free(self)
 
 struct FnJob<A, R>: f fn(A) R, arg A, res R, slot WorkSlot
 FnJob<A, R>.exec() uses alloc mem sync:
  a A
- memcpy(&a, &arg, A.size)
+ memcpy(&a, &arg, A.size); memzero(&arg, A.size)
  res=(f)(a)
 
 _spawn(slot *WorkSlot) sync.Thread!thread uses sync:
@@ -41,8 +41,7 @@ struct Future<R>: th sync.Thread, box *byte, res_ptr *R
 
 /// Spawns a typed OS thread running `f(arg)` and returning `Future<R>` (zero `mem`).
 go<A, R>(f fn(A) R, arg A) Future<R>!thread uses alloc sync:
- jb=trust { alloc(FnJob<A, R>.size) as *FnJob<A, R> }
- trust { jb.f=f; jb.arg=arg; jb.slot.w=jb }
+ jb=trust { p=alloc(FnJob<A, R>.size) as *FnJob<A, R>; p.f=f; p.arg=arg; p.slot.w=p; p }
  th=_spawn(&jb.slot) !thread { drop_val(&jb.arg); trust { free(jb) }; fail thread }
  trust { Future<R>{=th box=jb as *byte res_ptr=&jb.res} }
 
@@ -68,10 +67,8 @@ go_void<A>(f fn(A), arg A) sync.Thread!thread uses alloc sync:
 /// Submits a typed job, closing its argument on rejection.
 pool_submit<A>(p *sync.Pool, f fn(A), arg A) bool uses alloc sync:
  jb=_void_job(f,arg)
- if trust { p.submit(_run_work, (&jb.slot) as uint) }: return true
- drop_val(&jb.arg)
- trust { free(jb) }
- false
+ (trust { p.submit(_run_work, (&jb.slot) as uint) }) else { drop_val(&jb.arg); trust { free(jb) }; return false }
+ true
 
 /// Structured thread scope: joins all spawned threads automatically on `.wait()` or `.close()` / `use`.
 struct Scope: threads vec.Vec<sync.Thread>
@@ -91,10 +88,10 @@ Scope.close() uses alloc sync: threads.close()
 struct LockGuard<T>: mu *sync.Mutex, ptr *T
 
 LockGuard<T>.as_mut() *T: ptr
-LockGuard<T>.get() T: trust { *ptr }
+LockGuard<T>.get() T: *ptr
 LockGuard<T>.set(v T):
  drop_val(ptr)
- trust { *ptr=v }
+ *ptr=v
 LockGuard<T>.close() uses sync:
  trust { if (mu as uint)!=0 { mu.unlock(); mu=0 as *sync.Mutex; ptr=0 as *T } }
 
@@ -105,7 +102,7 @@ locked<T>(v T) Locked<T> uses alloc sync: Locked<T>{mu=sync.mutex() val=v}
 
 Locked<T>.lock() LockGuard<T> uses sync:
  mu.lock()
- trust { LockGuard<T>{mu=&mu ptr=&val} }
+ LockGuard<T>{mu=&mu ptr=&val}
 
 Locked<T>.get() T uses sync { mu.lock(); out=val; mu.unlock(); out }
 _exchange<T>(slot *T,v T) T: trust { t=load(slot); *slot=v; t }
@@ -127,15 +124,15 @@ shared<T>(v T) Shared<T> uses alloc sync:
 
 Shared<T>.clone() Shared<T> uses sync panic:
  assert((p as uint)!=0)
- trust { _=p.rc.inc() }
+ _=p.rc.inc()
  Shared<T>{=p}
 
 Shared<T>.as_ref() const *T uses panic:
  assert((p as uint)!=0)
- trust { &p.val }
+ &p.val
 
-Shared<T>.get() T uses panic { assert((p as uint)!=0); trust { p.val } }
-Shared<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: trust { p.rc.load() }
+Shared<T>.get() T uses panic { assert((p as uint)!=0); p.val }
+Shared<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: p.rc.load()
 
 /// Releases this handle; if it was the final strong owner (`1 -> 0`), frees the box and returns `T` (like `Arc::into_inner`).
 Shared<T>.take_last() ?T uses alloc sync:
@@ -160,25 +157,26 @@ shared_lock<T>(v T) SharedLock<T> uses alloc sync:
 
 SharedLock<T>.clone() SharedLock<T> uses sync panic:
  assert((p as uint)!=0)
- trust { _=p.rc.inc() }
+ _=p.rc.inc()
  SharedLock<T>{=p}
 
 SharedLock<T>.lock() LockGuard<T> uses sync panic:
  assert((p as uint)!=0)
- trust { p.mu.lock(); LockGuard<T>{mu=&p.mu ptr=&p.val} }
+ p.mu.lock()
+ LockGuard<T>{mu=&p.mu ptr=&p.val}
 
 SharedLock<T>.get() T uses sync panic:
  assert((p as uint)!=0)
- trust { p.mu.lock(); out=p.val; p.mu.unlock(); out }
+ p.mu.lock(); out=p.val; p.mu.unlock(); out
 
 SharedLock<T>.set(v T) uses sync panic:
  assert((p as uint)!=0)
  if T.has_close:
-  old=trust { p.mu.lock(); t=_exchange(&p.val,v); p.mu.unlock(); t }
+  p.mu.lock(); old=_exchange(&p.val,v); p.mu.unlock()
   drop_val(&old)
- else: trust { p.mu.lock(); p.val=v; p.mu.unlock() }
+ else { p.mu.lock(); p.val=v; p.mu.unlock() }
 
-SharedLock<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: trust { p.rc.load() }
+SharedLock<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: p.rc.load()
 
 /// Releases this handle; if it was the final strong owner (`1 -> 0`), closes the mutex, frees the box, and returns `T`.
 SharedLock<T>.take_last() ?T uses alloc sync:
@@ -203,44 +201,38 @@ oneshot<T>() OneShot<T> uses alloc sync:
 
 OneShot<T>.clone() OneShot<T> uses sync panic:
  assert((p as uint)!=0)
- trust { p.mu.lock(); p.rc++; p.mu.unlock() }
+ p.mu.lock(); p.rc++; p.mu.unlock()
  OneShot<T>{=p}
 
 OneShot<T>.send(v T) bool uses sync panic:
  assert((p as uint)!=0)
- trust:
-  p.mu.lock()
-  if p.state==0 { p.val=v; p.state=1; p.cv.broadcast(); p.mu.unlock(); return true }
-  p.mu.unlock()
+ p.mu.lock()
+ if p.state==0 { p.val=v; p.state=1; p.cv.broadcast(); p.mu.unlock(); return true }
+ p.mu.unlock()
  drop_val(&v)
  false
 
 OneShot<T>.cancel() uses sync panic:
  assert((p as uint)!=0)
- trust:
-  p.mu.lock()
-  if p.state==0 { p.state=2; p.cv.broadcast() }
-  p.mu.unlock()
+ p.mu.lock()
+ if p.state==0 { p.state=2; p.cv.broadcast() }
+ p.mu.unlock()
 
 OneShot<T>.recv() ?T uses sync panic:
  assert((p as uint)!=0)
  trust:
-  got=false; out T
   p.mu.lock()
   while p.state==0&&p.rc>1: p.cv.wait(&p.mu)
-  if p.state==1 { memcpy(&out, &p.val, T.size); p.state=3; got=true }
+  if p.state==1 { out T; memcpy(&out, &p.val, T.size); p.state=3; p.mu.unlock(); return out }
   p.mu.unlock()
-  if got: return out
  none
 
 OneShot<T>.try_recv() ?T uses sync panic:
  assert((p as uint)!=0)
  trust:
-  got=false; out T
   p.mu.lock()
-  if p.state==1 { memcpy(&out, &p.val, T.size); p.state=3; got=true }
+  if p.state==1 { out T; memcpy(&out, &p.val, T.size); p.state=3; p.mu.unlock(); return out }
   p.mu.unlock()
-  if got: return out
  none
 
 OneShot<T>.close() uses alloc sync:
@@ -276,7 +268,7 @@ MapJob<T, R>.run(lo, hi uint) uses mem sync:
 map<T, R>(p *sync.Pool, src []T, dst []R, f fn(T) R) uses sync panic:
  assert(src.len==dst.len)
  if src.len==0: return
- trust { jb=MapJob<T, R>{src=src.ptr dst=dst.ptr f=f}; sl=RangeSlot{w=&jb}; sync.par_for(p, src.len, _run_rwork, (&sl) as uint) }
+ trust { jb=MapJob<T, R>{src=src.ptr dst=dst.ptr =f}; sl=RangeSlot{w=&jb}; sync.par_for(p, src.len, _run_rwork, (&sl) as uint) }
 
 struct PadSlot: v, _p0, _p1, _p2, _p3, _p4, _p5, _p6 uint
 
@@ -300,7 +292,7 @@ reduce<C>(p *sync.Pool, n uint, ctx C, chunk_fn fn(uint, uint, const *C) uint, c
  nw=p.size()
  chunks=if nw>=16: 64 else: nw*4
  if chunks>n: chunks=n
- if chunks<=1 { c0=ctx; return comb(init, trust { chunk_fn(0, n, &c0) }) }
+ if chunks<=1 { c0=ctx; return comb(init, chunk_fn(0, n, &c0)) }
  slots PadSlot[64]
  trust:
   jb=RedJob<C>{=n chunks ctx f=chunk_fn slots=&slots[0]}
@@ -315,7 +307,7 @@ struct JoinBox<A, R>: rc, state sync.Atomic, mu sync.Mutex, cv sync.Cond, f fn(A
 JoinBox<A, R>.exec() uses alloc mem sync:
  if state.cas(0, 1)==0:
   a A
-  memcpy(&a, &arg, A.size)
+  memcpy(&a, &arg, A.size); memzero(&arg, A.size)
   res=(f)(a)
   mu.lock(); state.store(2); cv.broadcast(); mu.unlock()
  if rc.sub(1)==1 { cv.close(); mu.close(); free(self) }
@@ -325,20 +317,20 @@ join2<A, B, R1, R2>(p *sync.Pool, f1 fn(A) R1, a1 A, f2 fn(B) R2, a2 B, r1 *R1, 
  trust:
   jb=alloc(JoinBox<A, R1>.size) as *JoinBox<A, R1>
   jb.rc=sync.atomic(2); jb.state=sync.atomic(0); jb.mu=sync.mutex(); jb.cv=sync.cond(); jb.f=f1; jb.arg=a1; jb.slot.w=jb
-  if !p.try_submit(_run_work, (&jb.slot) as uint) { jb.cv.close(); jb.mu.close(); free(jb); *r1=f1(a1); *r2=f2(a2); return }
+  p.try_submit(_run_work, (&jb.slot) as uint) else { a A; memcpy(&a, &jb.arg, A.size); memzero(&jb.arg, A.size); jb.cv.close(); jb.mu.close(); free(jb); *r1=f1(a); *r2=f2(a2); return }
   *r2=f2(a2)
-  if jb.state.cas(0, 1)==0: *r1=f1(a1)
+  if jb.state.cas(0, 1)==0:
+   a A; memcpy(&a, &jb.arg, A.size); memzero(&jb.arg, A.size)
+   *r1=f1(a)
   else:
    if jb.state.load()!=2: for _..1024 { if jb.state.load()==2: break }
    if jb.state.load()!=2 { jb.mu.lock(); while jb.state.load()!=2: jb.cv.wait(&jb.mu); jb.mu.unlock() }
-   memcpy(r1, &jb.res, R1.size)
+   memcpy(r1, &jb.res, R1.size); memzero(&jb.res, R1.size)
   if jb.rc.sub(1)==1 { jb.cv.close(); jb.mu.close(); free(jb) }
 
 /// Tuple-returning deadlock-free fork-join: `a, b = par.join(p, f1, x, f2, y)`.
 join<A, B, R1, R2>(p *sync.Pool, f1 fn(A) R1, a1 A, f2 fn(B) R2, a2 B) (R1, R2) uses alloc sync:
- r1 R1; r2 R2
- join2(p, f1, a1, f2, a2, &r1, &r2)
- (r1, r2)
+ trust { r1 R1; r2 R2; join2(p, f1, a1, f2, a2, &r1, &r2); (r1, r2) }
 
 // --- Self-contained zero-`mem` concurrency tests ---
 
@@ -396,10 +388,10 @@ _drop_os_now(os OneShot<uint>) uses alloc sync { os.close() }
 test "par recursive join2 deadlock-free, OneShot close wakeup, chunk overflow":
  // Nested recursive join2 saturating 1-thread and 2-thread pools completes without deadlock.
  use p1=sync.pool_new(1)?
- assert(_pfib(FibArg{p_raw=trust { p1 as uint } n=12})==144)
+ assert(_pfib(FibArg{p_raw=p1 as uint n=12})==144)
  p1.wait()
  use p2=sync.pool_new(2)?
- assert(_pfib(FibArg{p_raw=trust { p2 as uint } n=12})==144)
+ assert(_pfib(FibArg{p_raw=p2 as uint n=12})==144)
  p2.wait()
  // OneShot.close() without send wakes blocked recv() and returns none.
  use os1=oneshot<uint>()
@@ -468,7 +460,9 @@ test "par closes discarded owners exactly once":
  assert(s.strong_count()==1)
  if true:
   use os=oneshot<Shared<uint>>()
+  if _=os.try_recv(): assert(false)
   os.cancel()
+  if _=os.recv(): assert(false)
   assert(!os.send(s.clone())&&s.strong_count()==1)
  f=go(_echo_share,s.clone())?
  f.close()
@@ -477,5 +471,16 @@ test "par closes discarded owners exactly once":
  assert(pool_submit(p,_release_share,s.clone()))
  p.wait()
  assert(s.strong_count()==1)
+ // join transfers owning args cleanly across submit, steal, and submit-fail paths.
+ j1, j2=join(p, _echo_share, s.clone(), _echo_share, a.clone())
+ j1.close(); j2.close()
+ use gate=oneshot<uint>()
+ assert(pool_submit(p, |g OneShot<uint>| { _=g.recv(); g.close() }, gate.clone()))
+ w1, w2=join(p, _echo_share, s.clone(), _echo_share, a.clone())
+ w1.close(); w2.close(); gate.cancel()
+ p.wait(); assert(s.strong_count()==1&&a.strong_count()==1)
  p.jobs.shutdown()
  assert(!pool_submit(p,_release_share,s.clone())&&s.strong_count()==1)
+ k1, k2=join(p, _echo_share, s.clone(), _echo_share, a.clone())
+ k1.close(); k2.close()
+ assert(s.strong_count()==1&&a.strong_count()==1)

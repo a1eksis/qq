@@ -42,7 +42,7 @@ MutexGuard.close() uses sync { trust { if (mu as uint)!=0 { mu.unlock(); mu=0 as
 mutex() Mutex uses alloc sync: Mutex{h=trust { mutex_new() }}
 Mutex.lock() uses sync { assert(h!=0); trust { mutex_lock(h) } }
 Mutex.unlock() uses sync { assert(h!=0); trust { mutex_unlock(h) } }
-Mutex.guard() MutexGuard uses sync { lock(); trust { MutexGuard{mu=self} } }
+Mutex.guard() MutexGuard uses sync { lock(); MutexGuard{mu=self} }
 Mutex.close() uses alloc sync { mh=trust { atomic_xchg(&h,0) }; if mh!=0: trust { mutex_free(mh) } }
 
 struct Cond: h uint
@@ -63,8 +63,8 @@ RwLock.rlock() uses sync { mu.lock(); while writing||writers_wait>0: cv.wait(&mu
 RwLock.runlock() uses sync { mu.lock(); if readers>0: readers--; if readers==0: cv.broadcast(); mu.unlock() }
 RwLock.wlock() uses sync { mu.lock(); writers_wait++; while writing||readers>0: cv.wait(&mu); writers_wait--; writing=true; mu.unlock() }
 RwLock.wunlock() uses sync { mu.lock(); writing=false; cv.broadcast(); mu.unlock() }
-RwLock.rguard() RwReadGuard uses sync { rlock(); trust { RwReadGuard{rw=self} } }
-RwLock.wguard() RwWriteGuard uses sync { wlock(); trust { RwWriteGuard{rw=self} } }
+RwLock.rguard() RwReadGuard uses sync { rlock(); RwReadGuard{rw=self} }
+RwLock.wguard() RwWriteGuard uses sync { wlock(); RwWriteGuard{rw=self} }
 RwLock.close() uses alloc sync { cv.close(); mu.close() }
 
 /// Counting semaphore for bounding concurrency permits (`use _p = sem.guard()`).
@@ -76,7 +76,7 @@ Semaphore.acquire() uses sync { mu.lock(); while permits==0: cv.wait(&mu); permi
 Semaphore.try_acquire() bool uses sync { mu.lock(); if permits==0 { mu.unlock(); return false }; permits--; mu.unlock(); true }
 Semaphore.release() uses sync { mu.lock(); if permits<0xffff_ffff_ffff_ffff: permits++; cv.signal(); mu.unlock() }
 Semaphore.available() uint uses sync { mu.lock(); n=permits; mu.unlock(); n }
-Semaphore.guard() SemGuard uses sync { acquire(); trust { SemGuard{sem=self} } }
+Semaphore.guard() SemGuard uses sync { acquire(); SemGuard{sem=self} }
 Semaphore.close() uses alloc sync { cv.close(); mu.close() }
 
 struct WaitGroup: mu Mutex, cv Cond, count uint
@@ -178,24 +178,25 @@ Chan<T>._wait_empty(pos,want uint,sp *uint) uint uses sync:
   if (t&_CLOSED_BIT)!=0&&atomic_load(&wait_empty)==0&&atomic_load(&wait_full)==0: not_full.broadcast()
   mu.unlock(); res
 
-Chan<T>._send(val const *T,blk bool) bool uses sync:
+Chan<T>._send(val T,blk bool) bool uses sync:
  trust:
   pos=atomic_load(&tail)
   while true:
-   if (pos&_CLOSED_BIT)!=0: return false
+   if (pos&_CLOSED_BIT)!=0 { drop_val(&val); return false }
    i=pos&mask; if mask==_NO_MASK: i=pos%cap
    sl=&slots[i]; want=pos<<1
    dif=(atomic_load(&sl.seq) as int)-(want as int)
    if dif==0:
     old=atomic_cas(&tail,pos,pos+1)
     if old==pos:
-     memcpy(&sl.val,val,T.size)
+     sl.val=val
      atomic_store(&sl.seq,want+1)
      if atomic_load(&wait_empty)>0: _wake_r()
      return true
     pos=old
-   elif dif<0 { if !blk: return false; pos=_wait_full(pos,want,&sl.seq) }
+   elif dif<0 { if !blk { drop_val(&val); return false }; pos=_wait_full(pos,want,&sl.seq) }
    else: pos=atomic_load(&tail)
+ drop_val(&val)
  false
 
 Chan<T>._recv(blk bool) ?T uses sync:
@@ -220,8 +221,8 @@ Chan<T>._recv(blk bool) ?T uses sync:
    else: pos=atomic_load(&head)
  none
 
-Chan<T>.try_send(val T) bool uses sync { if _send(&val,false): return true; drop_val(&val); false }
-Chan<T>.send(val T) bool uses sync { if _send(&val,true): return true; drop_val(&val); false }
+Chan<T>.try_send(val T) bool uses sync: _send(val,false)
+Chan<T>.send(val T) bool uses sync: _send(val,true)
 Chan<T>.try_recv() ?T uses sync: _recv(false)
 Chan<T>.recv() ?T uses sync: _recv(true)
 
@@ -265,24 +266,21 @@ _wake_waiters(p *Pool) uses sync:
 
 _pool_worker(raw uint) uses mem sync:
  p=raw as *Pool
- while true:
-  if j=p.jobs.recv():
-   j.f(j.arg)
-   if p.pending.sub(1)==1: _wake_waiters(p)
-  else: break
+ while p.jobs.recv() as j:
+  j.f(j.arg)
+  if p.pending.sub(1)==1: _wake_waiters(p)
 
 pool_new(workers uint) *Pool!thread uses alloc io sync panic:
  nw=if workers==0: cpu_count() else: workers
  if nw==0: nw=1
  if nw>4096: nw=4096
  p=trust { alloc(Pool.size) as *Pool }
- trust:
-  p.jobs=chan<Job>(nw*16); p.threads=vec.with_cap<Thread>(nw)
-  p.pending=atomic(0); p.active=atomic(0); p.waiters=atomic(0); p.closing_f=atomic(0)
-  p.nworkers=nw; p.par_head=0; p.pmu=mutex(); p.pcv=cond()
+ p.jobs=chan<Job>(nw*16); p.threads=vec.with_cap<Thread>(nw)
+ p.pending=atomic(0); p.active=atomic(0); p.waiters=atomic(0); p.closing_f=atomic(0)
+ p.nworkers=nw; p.par_head=0; p.pmu=mutex(); p.pcv=cond()
  for _..nw:
   th=trust { spawn(_pool_worker,p as uint) !_ { p.close(); fail thread } }
-  trust { p.threads.push(th) }
+  p.threads.push(th)
  p
 
 Pool.size() uint: nworkers
@@ -291,7 +289,7 @@ Pool._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
  _=active.inc()
  if closing_f.load()!=0 { if active.sub(1)==1: _wake_waiters(self); return false }
  _=pending.inc()
- j=Job{=f arg}; ok=jobs._send(&j,blk)
+ ok=jobs._send(Job{=f arg},blk)
  if !ok&&pending.sub(1)==1: _wake_waiters(self)
  if active.sub(1)==1: _wake_waiters(self)
  ok
@@ -433,8 +431,8 @@ test "sync try_submit, par_for cancel safety, Semaphore overflow":
  pushed=0
  saw_full=false
  for _..64:
-  if trust { p1.try_submit(_inc_job,(&cnt) as uint) }: pushed++
-  else { saw_full=true; break }
+  (trust { p1.try_submit(_inc_job,(&cnt) as uint) }) else { saw_full=true; break }
+  pushed++
  assert(saw_full&&pushed==16)
  tc.gate.store(1)
  p1.wait()
@@ -478,7 +476,7 @@ test "sync Chan MPMC (cap 1, 3, 64), shutdown with blocked senders and receivers
  cr.shutdown(); tr.close()
  use co=chan<vec.Vec<uint>>(3)
  for k..4 { v=vec.new<uint>(); v.push(k+42); assert(co.try_send(v)==(k<3)) }
- if r=co.try_recv() { assert(r[0]==42); r.close() } else: trap()
+ r=co.try_recv() else { trap() }; assert(r[0]==42); r.close()
  assert(co.len_approx()==2)
 
 // The probe only runs on this thread and the counter outlives the channel.
@@ -490,5 +488,5 @@ test "sync Chan closes rejected and unread values exactly once":
  assert(!q.try_send(_DropProbe{count=p})&&n==1)
  q.shutdown(); assert(!q.send(_DropProbe{count=p})&&n==2)
  assert(!q.try_send(_DropProbe{count=p})&&n==3)
- if v=q.recv() { assert(n==3); v.close() } else: trap()
+ v=q.recv() else { trap() }; assert(n==3); v.close()
  assert(n==4); q.close(); assert(n==5)

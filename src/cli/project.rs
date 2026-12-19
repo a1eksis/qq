@@ -26,7 +26,9 @@ impl Manifest {
                 }
                 if meta.file_type().is_file() {
                     let text = fs::read_to_string(&cand).map_err(|e| format!("cannot read {}: {e}", cand.display()))?;
-                    return parse_manifest(&dir, &text).map(Some);
+                    // Popping the last relative component leaves an empty path, which canonicalize rejects.
+                    let root = if dir.as_os_str().is_empty() { Path::new(".") } else { &dir };
+                    return parse_manifest(root, &text).map(Some);
                 }
             }
             if !dir.pop() {

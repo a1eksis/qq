@@ -1,7 +1,6 @@
 use crate::common::{self, TempDir, check_dir_json};
 use qq::check::CheckOpts;
 use qq::cli::load_and_check_opts_std;
-#[cfg(unix)]
 use std::process::Command;
 
 #[test]
@@ -20,6 +19,19 @@ fn standard_library_identity() {
     let pm = evil.write("proj/main.qq", "import std/evil_mod\nf(e evil_mod.Evil) uint: e.x\n");
     let (ev_ok, _) = check_dir_json(&evil, &pm, CheckOpts::default());
     assert!(!ev_ok, "escaping std = '../evil_std' must be rejected");
+}
+
+#[test]
+fn nested_relative_input_uses_project_manifest() {
+    let project = TempDir::new("relative_manifest");
+    project.write("qq.toml", "src = \"lib\"\n");
+    project.write("lib/helper.qq", "value() uint: 7\n");
+    project.write("tests/nested/example.qq", "import helper\nf() uint: helper.value()\n");
+    let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .current_dir(&project.0)
+        .args(["check", "tests/nested/example.qq"])
+        .output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
 }
 
 #[test]

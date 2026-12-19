@@ -1,7 +1,5 @@
-use super::{collect::Checker, fx::*};
-use super::safety_borrow::{PlaceBorrow, PlaceKey};
-use super::safety_sum::SafetySummaries;
-use super::lambda::send_container_args;
+use super::{collect::Checker, fx::*, safety_borrow::{PlaceBorrow, PlaceKey}};
+use super::{lambda::send_container_args, safety_sum::SafetySummaries};
 use super::safety_util::{contains_mut_ptr, has_nonnull_default, is_send_ty};
 use super::*;
 
@@ -21,6 +19,7 @@ pub(super) struct State {
     pub deferred_paths: FxSet<(VarId, String)>,
     pub borrows: FxMap<VarId, FxSet<VarId>>,
     pub independent: FxMap<VarId, u64>,
+    pub pointers: Vec<(VarId, usize, VarId)>,
     pub fields: FxMap<(VarId, VarId), usize>,
     pub arena_borrows: FxMap<VarId, FxSet<VarId>>,
     pub glob_alias: FxMap<VarId, FxSet<u32>>,
@@ -252,6 +251,7 @@ impl Checker<'_> {
     /// Walk through arbitrary `Field`/`Deref`/`Index` chains and invalidate `owner` + `borrows` of any dereferenced ptr.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_target(&mut self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut State, mut target: ExprId, key: u32, span: Span) {
+        if !st.pointers.is_empty() && key != target.0 | (1 << 30) { self.affect_pointers(arena, target, key, span, sc, st, None); }
         if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target); }
         if (!st.fields.is_empty() || st.param_views != 0) && let Some((v, f)) = self.inline_field(arena, target, sc, st) { return self.invalidate_field(sc, st, v, None, key, span, Some(f)); }
         let (mut derefed, mut via_idx) = (false, false);

@@ -1,5 +1,4 @@
-use super::collect::Checker;
-use super::fx::*;
+use super::{collect::Checker, fx::*};
 use super::safety_state::*;
 use super::safety_sum::*;
 use super::safety_util::*;
@@ -338,6 +337,7 @@ impl Checker<'_> {
                 let is_wrap = !is_ptr && contains_mut_ptr(&self.types, pt, &mut Vec::new()) && ms;
                 if is_ptr || is_wrap {
                     let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
+                    if is_wrap && !st.pointers.is_empty() { self.mutate_wrapper(arena, pl, func, pi, key, span, sc, st); }
                     self.invalidate_target(arena, sum, sc, st, pl, key, span);
                     if sum.arena_mutates_slot(func, pi + 1) || (ms && self.in_ar_place(arena, &sum.is_ar, pl)) {
                         self.invalidate_target_arena(arena, sum, sc, st, pl);

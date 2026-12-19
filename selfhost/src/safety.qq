@@ -123,12 +123,13 @@ close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses al
    for i..st.borrows.len { if st.borrows[i].src == vid: safety_util.push_u_uniq(&bs, st.borrows[i].own) }
    if bs.len > 0 { for i..bs.len { close_vid(sc, cid, bs[i], "", fi, ln, col, st, kd, key) }; bs.close(); return }
    bs.close()
-  close_vid(sc, cid, vid, p, fi, ln, col, st, kd, key)
+  if p.len>0 { safety_field.affect_pointers(sc,st,target,cid,fi,ln,col,kd) }; close_vid(sc,cid,vid,p,fi,ln,col,st,kd,key)
  else:
   sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[target]; k = ex.kind
   if is_capture_root(sm, target) { emit_e123(sc, cid, fi, ln, col, "cannot close captured variable inside closure"); return }
   if k == EK_ADDROF { ea = ex.a; close_target(sc, cid, ea, fi, ln, col, st, kd) }
   elif k == EK_CAST { eb = ex.b; close_target(sc, cid, eb, fi, ln, col, st, kd) }
+  elif k==EK_FIELD: safety_field.close_temp_pointer(sc,st,target,cid,fi,ln,col,kd)
   elif k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { fv = ctx.lfields[eb + i].val; if safety_util.contains_mut_ptr0(sm, sm.einfo[fv].ty) { close_target(sc, cid, fv, fi, ln, col, st, kd) } } }
   elif k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { ev = ctx.ids[ea + i]; if safety_util.contains_mut_ptr0(sm, sm.einfo[ev].ty) { close_target(sc, cid, ev, fi, ln, col, st, kd) } } }
   elif k == EK_CALL || k == EK_IF || k == EK_MATCH || k == EK_TRUST || k == EK_CATCH { ow = expr_owners(sc, target, st); for i..ow.b.len { close_vid(sc, cid, ow.b[i], "", fi, ln, col, st, kd, key) }; own_close(&ow) }
@@ -258,8 +259,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, is_tail, consume_tail bool, fe *uint
    collect_place_owners(sc, sa, st, &iown.b)
   if sc.sum.is_owning_ty(sm, vt):
    emit_e123(sc, sa, fi, ln, col, "cannot move owning element out of iterator in 'for'; index with '&' instead")
-  im = sc.iter_own.len
-  for i..iown.b.len: sc.iter_own.push(iown.b[i])
+  im = sc.iter_own.len; for i..iown.b.len: sc.iter_own.push(iown.b[i])
   _safety_loop(sc, NO, vid, v2id, ie, ipa, &iown, false, sb, se, sf, sc_, sd, st, fe)
   sc.iter_own.len = im; own_close(&iown)
  elif k == SK_DEFER { sc.has_rd = true; safety_defer.register_defer(sc, sid, st) }
@@ -336,9 +336,9 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  if !sc.in_trust && st.arena.len > 0 && (safety_sum.in_ar_place(sm, &sc.sum.is_ar, sa) || safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, sa)): invalidate_target_arena(sc, st, sa)
  if is_set:
   if st.cpaths.len > 0 || tek == EK_INDEX:
-   vp = extract_var_path(sc, sa)
-   if vp.ok: state_revive_path(sc, st, vp.vid, vp.path)
+   vp = extract_var_path(sc, sa); if vp.ok: state_revive_path(sc, st, vp.vid, vp.path)
   if need_own: state_add_owners(st, rt, &own)
+  if tek==EK_FIELD && tt!=NO && sm.is_ptr(tt): safety_field.write_pointer(sc,st,sa,sc_)
  if need_own: own_close(&own)
  if vesc:
   if is_loc && (sb == AO_QQ || sb == AO_ADD || sb == AO_SUB):

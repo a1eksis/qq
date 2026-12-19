@@ -34,7 +34,7 @@ impl Checker<'_> {
             Expr::Ident(_) if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&id) => {
                 if let Some(&v) = sc.cap_vids.get(*ci) { out.insert(v); }
             }
-            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => self.collect_place_owners(arena, *base, sum, sc, st, out),
+            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => { self.pointer_roots(arena, id, sc, st, out); self.collect_place_owners(arena, *base, sum, sc, st, out); }
             Expr::Deref(inner) => {
                 let before = out.len();
                 out.extend(self.expr_owners(arena, *inner, sum, sc, st).0);
@@ -99,6 +99,7 @@ impl Checker<'_> {
                 self.collect_owners(arena, *base, sum, sc, st, out);
             }
             Expr::Field { base, name } => {
+                self.pointer_roots(arena, id, sc, st, &mut out.0);
                 if name == "ptr" { self.collect_place_owners(arena, *base, sum, sc, st, &mut out.0); }
                 else if self.is_escape_expr_ty(id) { self.collect_owners(arena, *base, sum, sc, st, out); }
             }

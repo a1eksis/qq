@@ -334,6 +334,25 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn affect_pointers(&mut self, arena: &Arena, target: ExprId, key: u32, span: Span, sc: &mut SCtx, st: &mut State, close: Option<(ExprId, &str)>) {
+        if st.pointers.is_empty() { return; }
+        let mut id = target;
+        while let Expr::Field { base, .. } = arena.get_expr(id).0 {
+            let mut roots = FxSet::default();
+            self.pointer_roots(arena, id, sc, st, &mut roots);
+            for v in roots {
+                if id == target && let Some((cid, kind)) = close { self.close_vid(cid, v, "", span, sc, st, kind, key); }
+                else {
+                    let via = if close.is_none() { self.pointer_field(arena, id, sc).map(|x| x.0) } else { None };
+                    self.invalidate_owner(sc, st, v, via, key, span);
+                    if close.is_some() { self.invalidate_arena_owner(st, v, None); }
+                }
+            }
+            id = *base;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn close_target(&mut self, arena: &Arena, call_id: ExprId, target: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, kind: &str) {
         if let Some(cn) = self.capture_root_name(arena, target) {
             self.emit_e123(sc, call_id, span, format!("cannot close captured variable '{cn}' inside closure"));
@@ -353,10 +372,22 @@ impl Checker<'_> {
                     return;
                 }
             }
+            if !path.is_empty() { self.affect_pointers(arena, target, key, span, sc, st, Some((call_id, kind))); }
             self.close_vid(call_id, vid, &path, span, sc, st, kind, key);
         } else {
             match arena.get_expr(target).0 {
                 Expr::AddrOf(inner) | Expr::Cast { inner, .. } => self.close_target(arena, call_id, *inner, span, sum, sc, st, kind),
+                Expr::Field { base, .. } if self.is_ty(target, |t| matches!(t, Ty::Ptr { .. }))
+                    && let Some(&ExprRes::FieldAccess(_, slot)) = self.expr_res.get(&target) => {
+                    self.affect_pointers(arena, target, key, span, sc, st, Some((call_id, kind)));
+                    let mark = st.pointers.len();
+                    self.pointer_value(arena, (VarId::MAX, None), *base, sum, sc, st);
+                    for i in mark..st.pointers.len() {
+                        let (_, field, owner) = st.pointers[i];
+                        if field == slot { self.close_vid(call_id, owner, "", span, sc, st, kind, key); }
+                    }
+                    st.pointers.truncate(mark);
+                }
                 Expr::StructLit { fields, .. } => for f in fields {
                     if self.expr_ty[f.value.0 as usize] != NO_TY && contains_mut_ptr(&self.types, self.expr_ty[f.value.0 as usize], &mut Vec::new()) {
                         self.close_target(arena, call_id, f.value, span, sum, sc, st, kind);

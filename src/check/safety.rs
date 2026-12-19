@@ -196,7 +196,7 @@ impl Checker<'_> {
                 if vt != NO_TY { self.check_chan_send(vt, span, sc); self.track_owned_local(vid, name, vt, span, sum, sc); }
                 st.raii.remove(&vid); st.deferred.remove(&vid);
                 st.bind(vid, esc, pa, own);
-                if let Some(v) = value { self.bind_globals(arena, vid, *v, sc, st); }
+                if let Some(v) = value { self.bind_checked_value(arena, vid, *v, sum, sc, st); }
             }
             Stmt::UseBind { name, value } => {
                 let pa = self.is_param_alias_expr(arena, *value, sum, sc, st);
@@ -206,7 +206,7 @@ impl Checker<'_> {
                 let vid = sc.def_var((3, sid.0), name);
                 if let Some(&vt) = self.stmt_var_ty.get(&sid) { self.check_chan_send(vt, span, sc); }
                 st.bind(vid, esc, pa, own);
-                self.bind_globals(arena, vid, *value, sc, st);
+                self.bind_checked_value(arena, vid, *value, sum, sc, st);
                 st.raii.insert(vid);
                 self.register_raii(arena, sid, vid, *value, span, sum, sc, st);
             }
@@ -322,7 +322,7 @@ impl Checker<'_> {
             };
             self.track_owned_local(vid, n, tt, span, sum, sc);
             st.bind(vid, val_esc, pa, own);
-            self.bind_globals(arena, vid, value, sc, st);
+            self.bind_checked_value(arena, vid, value, sum, sc, st);
             return;
         }
         if op != AssignOp::Set || !matches!(te, Expr::Ident(_)) {
@@ -340,7 +340,10 @@ impl Checker<'_> {
         self.invalidate_target(arena, sum, sc, st, target, target.0 | (1 << 30), span);
         if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target); }
         if op == AssignOp::Set && let Some((v, p)) = self.extract_var_path(arena, target, sc) { st.revive_path(v, &p); }
-        if op == AssignOp::Set && let Some(root) = self.local_root_vid(arena, target, sc) { st.add_owners(root, &own); }
+        if op == AssignOp::Set {
+            if let Some(root) = self.local_root_vid(arena, target, sc) { st.add_owners(root, &own); }
+            self.write_pointer(arena, target, value, sum, sc, st);
+        }
         if val_esc {
             if let Expr::Ident(n) = te && self.is_local_expr(target) && matches!(op, AssignOp::QQ | AssignOp::Add | AssignOp::Sub) {
                 if let Some(v) = sc.lookup(n) { st.alias.insert(v); }

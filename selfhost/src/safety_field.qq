@@ -242,3 +242,192 @@ transfers_storage(sm *Sema,id uint) bool:
  ei=sm.einfo[ex.a]
  if (ei.rk==RK_FIELD || ei.rk==RK_SELF_FIELD) && sm.vec_buf_elem(ei.ty)==T_U8: return backing(sm,ex.a)
  true
+
+// Preserve pointer fields separately from views. Mutating the pointee does
+// not invalidate the wrapper itself, and different fields can point elsewhere.
+add_pointer(st *State,e BEdge) bool uses alloc:
+ for i..st.pointers.len:
+  p=st.pointers[i]
+  if p.src==e.src && p.own==e.own && p.field==e.field: return false
+ st.pointers.push(e)
+ true
+
+_pointer_arg(sc *SCtx,st *State,vid,slot,value uint) uses alloc:
+ sm=sc.sm; ei=sm.einfo[value]
+ if ei.ty==NO || !sm.is_ptr(ei.ty): return
+ sid=sm.struct_of(ei.ty)
+ if sid==NO || !sc.sum.is_owning_ty(sm,sm.tys[ei.ty].a): return
+ ex=sm.ctx.exprs[value]
+ if ei.rk==RK_FIELD && st.pointers.len>0:
+  roots=vec.new<uint>(); pointer_roots(sc,st,value,&roots)
+  for i..roots.len: _=add_pointer(st,BEdge{src=vid own=roots[i] field=slot})
+  roots.close()
+ elif ex.kind==EK_ADDROF && sm.einfo[ex.a].rk==RK_LOCAL:
+  _=add_pointer(st,BEdge{src=vid own=sm.einfo[ex.a].r1 field=slot})
+ elif ei.rk==RK_LOCAL:
+  if ei.r1<sc.is_param.len && sc.is_param[ei.r1]!=0: _=add_pointer(st,BEdge{src=vid own=ei.r1 field=slot})
+  for i..st.borrows.len:
+   e=st.borrows[i]
+   if e.src==ei.r1:
+    _=add_pointer(st,BEdge{src=vid own=e.own field=slot})
+
+bind_pointers(sc *SCtx,st *State,vid,val uint) uses alloc:
+ sm=sc.sm; ei=sm.einfo[val]
+ if ei.ty==NO || sm.tys[ei.ty].kind!=K_STRUCT: return
+ if ei.rk==RK_LOCAL && ei.r1==vid: return
+ if st.pointers.len==0 && ei.rk==RK_LOCAL: return
+ _pointer_value(sc,st,NO,NO,val)
+ _commit_pointers(st,vid,NO)
+
+// Build with a temporary source so h=Holder{h.p} reads the old mapping.
+_commit_pointers(st *State,vid,slot uint):
+ w=0
+ for i..st.pointers.len:
+  e=st.pointers[i]
+  if e.src==vid && (slot==NO || e.field==slot): continue
+  if e.src==NO: e.src=vid
+  st.pointers[w]=e; w++
+ st.pointers.truncate(w)
+
+_pointer_tail(sc *SCtx,st *State,vid,field,s,n uint) uses alloc:
+ if n==0: return
+ ctx=sc.sm.ctx; tail=ctx.stmts[ctx.ids[s+n-1]]
+ if tail.kind==SK_EXPR: _pointer_value(sc,st,vid,field,tail.a)
+
+_pointer_value(sc *SCtx,st *State,vid,field,val uint) uses alloc:
+ sm=sc.sm; ei=sm.einfo[val]; ex=sm.ctx.exprs[val]
+ if ei.ty==NO: return
+ if field!=NO:
+  if !sm.is_ptr(ei.ty): return
+  if !(ex.kind in EK_IF,EK_MATCH,EK_CALL) { _pointer_arg(sc,st,vid,field,val); return }
+ elif sm.tys[ei.ty].kind!=K_STRUCT: return
+ if ex.kind==EK_STRUCT:
+  sid=sm.tys[ei.ty].a
+  for i..ex.c:
+   f=sm.ctx.lfields[ex.b+i]
+   ft=sm.einfo[f.val].ty
+   if ft==NO || !sm.is_ptr(ft): continue
+   k=if f.has_name: sm.field_idx(sid,f.name) else: i
+   _pointer_value(sc,st,vid,k,f.val)
+ elif ex.kind==EK_IF:
+  d=sm.ctx.ifs[ex.a]
+  _pointer_tail(sc,st,vid,field,d.th_s,d.th_n); _pointer_tail(sc,st,vid,field,d.eb_s,d.eb_n)
+  for i..d.el_n { el=sm.ctx.elifs[d.el_s+i]; _pointer_tail(sc,st,vid,field,el.b_s,el.b_n) }
+ elif ex.kind==EK_MATCH:
+  for i..ex.c { arm=sm.ctx.arms[ex.b+i]; _pointer_tail(sc,st,vid,field,arm.b_s,arm.b_n) }
+ elif ex.kind==EK_CALL:
+  ci=sm.einfo[ex.a]
+  if ci.rk!=RK_FN && ci.rk!=RK_METHOD: return
+  fm=sc.sum.ret_b[ci.r1]
+  if fm==0 && ex.ival<64: return
+  for i..ex.ival:
+   slot=safety_util.arg_to_param(sm,val,i)
+   if slot<63 && (fm&(1<<(slot+1)))==0: continue
+   arg=sm.ctx.cargs[ex.d+i].val; ty=sm.einfo[arg].ty
+   if ty==NO || !sm.is_ptr(ty): continue
+   if field!=NO { if ty==ei.ty { _pointer_value(sc,st,vid,field,arg) }; continue }
+   si=sm.structs[sm.tys[ei.ty].a]
+   for j..si.f_n { if sm.sfields[si.f_s+j].ty==ty: _pointer_value(sc,st,vid,j,arg) }
+ elif ei.rk==RK_LOCAL:
+  n=st.pointers.len
+  for i..n:
+   e=st.pointers[i]
+   if e.src==ei.r1 { e.src=vid; _=add_pointer(st,e) }
+
+_field_base(sm *Sema,id uint) uint:
+ cur=sm.ctx.exprs[id].a
+ while sm.ctx.exprs[cur].kind==EK_DEREF: cur=sm.ctx.exprs[cur].a
+ cur
+
+write_pointer(sc *SCtx,st *State,target,val uint) uses alloc:
+ sm=sc.sm; ei=sm.einfo[target]
+ if ei.rk!=RK_FIELD || ei.ty==NO || !sm.is_ptr(ei.ty): return
+ base=_field_base(sm,target); root=sm.einfo[base]
+ if root.rk!=RK_LOCAL || root.ty==NO: return
+ vid=root.r1
+ if sm.is_ptr(root.ty):
+  n=0
+  for i..st.borrows.len:
+   e=st.borrows[i]
+   if e.src==root.r1:
+    for j..st.pointers.len:
+     if st.pointers[j].src==e.own { vid=e.own; n++; break }
+  if n==0:
+   for i..st.borrows.len:
+    e=st.borrows[i]
+    if e.src==root.r1 { vid=e.own; n++ }
+  if n>1:
+   for i..st.borrows.len:
+    e=st.borrows[i]
+    if e.src==root.r1: _pointer_value(sc,st,e.own,ei.r2,val)
+   return
+ _pointer_value(sc,st,NO,ei.r2,val)
+ _commit_pointers(st,vid,ei.r2)
+
+pointer_roots(sc *SCtx,st *State,id uint,out *Vec<uint>) uses alloc:
+ if st.pointers.len==0: return
+ sm=sc.sm; ei=sm.einfo[id]
+ if ei.rk!=RK_FIELD || ei.ty==NO || !sm.is_ptr(ei.ty): return
+ base=_field_base(sm,id); root=sm.einfo[base]
+ if root.rk!=RK_LOCAL: return
+ for i..st.pointers.len:
+  e=st.pointers[i]
+  if e.field!=ei.r2: continue
+  if e.src==root.r1: safety_util.push_u_uniq(out,e.own)
+  elif root.ty!=NO && sm.is_ptr(root.ty):
+   for j..st.borrows.len:
+    b=st.borrows[j]
+    if b.src==root.r1 && b.own==e.src: safety_util.push_u_uniq(out,e.own)
+
+affect_pointers(sc *SCtx,st *State,target,cid,fi,ln,col uint,kd str) uses alloc mem io:
+ if st.pointers.len==0 || target==NO || cid==(target|(1<<30)): return
+ sm=sc.sm; cur=target; key=cid|(1<<30)
+ while sm.einfo[cur].rk==RK_FIELD:
+  if sm.einfo[cur].ty!=NO && sm.is_ptr(sm.einfo[cur].ty):
+   roots=vec.new<uint>(); pointer_roots(sc,st,cur,&roots)
+   for i..roots.len:
+    v=roots[i]
+    if cur==target && kd.len>0: safety.close_vid(sc,cid,v,"",fi,ln,col,st,kd,key)
+    else:
+     base=_field_base(sm,cur); root=sm.einfo[base]
+     via=if kd.len==0 && root.rk==RK_LOCAL: root.r1 else: NO
+     invalidate_owner(sc,st,v,via,key,fi,ln,col)
+     if kd.len>0 && st.arena.len>0: invalidate_arena_owner(st,v)
+   roots.close()
+  cur=sm.ctx.exprs[cur].a
+
+// A forwarding body that only calls h.field.method() can mutate one slot.
+_forwarded_slot(sm *Sema,fid,pi uint) uint:
+ f=&sm.fns[fid]
+ if f.body_n!=1 || f.req_n!=0 || f.ens_n!=0: return NO
+ ctx=sm.ctx; st=ctx.stmts[ctx.ids[f.body_s]]
+ if st.kind!=SK_EXPR && st.kind!=SK_RETURN: return NO
+ if st.a==NO || ctx.exprs[st.a].kind!=EK_CALL: return NO
+ ca=ctx.exprs[st.a].a; ci=sm.einfo[ca]
+ if ci.rk!=RK_METHOD || ci.r2!=0 || sm.fns[ci.r1].par_n!=0: return NO
+ recv=ctx.exprs[ca].a; ei=sm.einfo[recv]
+ if ei.rk!=RK_FIELD: return NO
+ base=sm.einfo[ctx.exprs[recv].a]
+ if base.rk==RK_LOCAL && base.r1==pi: ei.r2 else: NO
+
+// A mutation through a value argument acts on its pointers.
+mutate_wrapper(sc *SCtx,st *State,id,fid,pi,key,fi,ln,col uint) uses alloc mem io:
+ ei=sc.sm.einfo[id]
+ if ei.rk!=RK_LOCAL || ei.ty==NO || sc.sm.tys[ei.ty].kind!=K_STRUCT: return
+ slot=_forwarded_slot(sc.sm,fid,pi)
+ for i..st.pointers.len:
+  e=st.pointers[i]
+  if e.src==ei.r1 && (slot==NO || slot==e.field):
+   invalidate_owner(sc,st,e.own,NO,key,fi,ln,col)
+   if st.arena.len>0: invalidate_arena_owner(st,e.own)
+
+close_temp_pointer(sc *SCtx,st *State,target,cid,fi,ln,col uint,kd str) uses alloc mem io:
+ ei=sc.sm.einfo[target]
+ if ei.rk!=RK_FIELD || ei.ty==NO || !sc.sm.is_ptr(ei.ty): return
+ affect_pointers(sc,st,target,cid,fi,ln,col,kd)
+ mark=st.pointers.len
+ _pointer_value(sc,st,NO,NO,sc.sm.ctx.exprs[target].a)
+ for i in mark..st.pointers.len:
+  e=st.pointers[i]
+  if e.field==ei.r2: safety.close_vid(sc,cid,e.own,"",fi,ln,col,st,kd,cid|(1<<30))
+ st.pointers.truncate(mark)

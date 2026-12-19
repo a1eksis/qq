@@ -25,12 +25,9 @@ struct PlaceBorrow: grp, rk, pid uint, is_mut bool
 
 struct State:
  flags Vec<byte>
- cpaths Vec<CPath>
- dpaths Vec<CPath>
- borrows Vec<BEdge>
+ cpaths, dpaths Vec<CPath>
+ borrows, arena, glob_alias, pointers Vec<BEdge>
  independent Vec<Storage>
- arena Vec<BEdge>
- glob_alias Vec<BEdge>
  inv_own Vec<uint>
  param_views uint
  has_param_view, diverged bool
@@ -82,7 +79,7 @@ state_new(nloc uint) State uses alloc:
  State{flags=f cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<uint>()}
 
 state_close(st *State) uses alloc:
- st.independent.close(); st.flags.close(); st.cpaths.close(); st.dpaths.close(); st.borrows.close(); st.arena.close(); st.glob_alias.close(); st.inv_own.close()
+ st.pointers.close(); st.independent.close(); st.flags.close(); st.cpaths.close(); st.dpaths.close(); st.borrows.close(); st.arena.close(); st.glob_alias.close(); st.inv_own.close()
 
 _copy_pod<T>(dst *Vec<T>, src *Vec<T>) uses alloc:
  dst.clear(); n = src.len
@@ -99,6 +96,7 @@ state_reset_copy(dst *State, src *State) uses alloc:
  if src.cpaths.len > 0: _copy_pod<CPath>(&dst.cpaths, &src.cpaths) elif dst.cpaths.len > 0: dst.cpaths.clear()
  if src.dpaths.len > 0: _copy_pod<CPath>(&dst.dpaths, &src.dpaths) elif dst.dpaths.len > 0: dst.dpaths.clear()
  if src.borrows.len > 0: _copy_pod<BEdge>(&dst.borrows, &src.borrows) elif dst.borrows.len > 0: dst.borrows.clear()
+ if src.pointers.len>0: _copy_pod<BEdge>(&dst.pointers,&src.pointers) elif dst.pointers.len>0: dst.pointers.clear()
  if src.independent.len>0: _copy_pod<Storage>(&dst.independent,&src.independent) elif dst.independent.len>0: dst.independent.clear()
  if src.arena.len > 0: _copy_pod<BEdge>(&dst.arena, &src.arena) elif dst.arena.len > 0: dst.arena.clear()
  if src.glob_alias.len > 0: _copy_pod<BEdge>(&dst.glob_alias, &src.glob_alias) elif dst.glob_alias.len > 0: dst.glob_alias.clear()
@@ -168,6 +166,7 @@ state_union_chg(dst *State, src *State) bool uses alloc:
    cp = src.cpaths[i]; has = false
    for j..dst.cpaths.len { if dst.cpaths[j].vid == cp.vid && dst.cpaths[j].pid == cp.pid { has = true; break } }
    if !has { dst.cpaths.push(cp); ch = true }
+ for i..src.pointers.len { if safety_field.add_pointer(dst,src.pointers[i]): ch=true }
  if src.borrows.len > 0:
   for i..src.borrows.len:
    e = src.borrows[i]
@@ -232,7 +231,7 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint) use
     if rk == RK_LOCAL { if ei.iface_impl == NO && ei.r1 < st.flags.len && (st.flags[ei.r1] & FL_EDGED) == 0 { no_own = true } }
     elif rk != RK_SELF: no_own = true
     break
-   if k == EK_FIELD { if ex.s.len == 3 && ex.s == "ptr" { break }; cur = ex.a; d++; continue }
+   if k == EK_FIELD { if (st.pointers.len>0 && sm.is_ptr(vty)) || ex.s=="ptr" { break }; cur = ex.a; d++; continue }
    if k == EK_INDEX || k == EK_TRY { ea=ex.a; if k==EK_INDEX && safety_field.index_owns(sm,ea) { break }; cur=ea; d++; continue }
    if k == EK_CAST { cur = ex.b; d++; continue }
    if k == EK_CALL { cei = &sm.einfo[ex.a]; if (cei.rk == RK_FN || cei.rk == RK_METHOD) && sc.sum.ret_b[cei.r1] == 0 && sc.sum.ret_a[cei.r1] == 0 { no_own = true } }
@@ -396,6 +395,7 @@ invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col u
  invalidate_owner(sc, st, v, NO, key, fi, ln, col)
 
 invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint) uses alloc mem io:
+ if st.pointers.len>0: safety_field.affect_pointers(sc,st,target,key,fi,ln,col,"")
  if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target)
  if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0: return
  sm = sc.sm; cur = target; derefed = false; via_idx = false
@@ -475,6 +475,7 @@ bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
  if vid >= st.flags.len: return
  sm = sc.sm; vty = if val != NO && val < sm.einfo.len: sm.einfo[val].ty else: NO
  if vty!=NO && sm.is_ptr(vty): safety_field.bind_param_alias(sc,st,vid,val)
+ elif vty!=NO && sm.tys[vty].kind==K_STRUCT: safety_field.bind_pointers(sc,st,vid,val)
  if sm.globals.len == 0 || !(vty < sm.ty_flags.len && (sm.ty_flags[vty] & 1) != 0):
   if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)
   return

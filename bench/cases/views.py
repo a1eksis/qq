@@ -280,4 +280,59 @@ f(b bool) """ + ty + """ uses alloc panic:
             ("address", "*Hdr", "err:E122", "for h in th: if h.bad: return &th[0]", "&th[0]"),
         )
     ],
+    *[
+        Case("owner_pointer_field_" + name, "temporal", "check", expected,
+             """import std/vec
+import std/str
+struct Row: text str
+struct Table: rows vec.Vec<Row>, data str.Buf
+Table.close() uses alloc { rows.close(); data.close() }
+Table.grow() uses alloc: data.reserve(4096)
+struct Holder: p *Table
+struct Pair: a,b *Table
+wrap(t *Table) Holder: Holder{t}
+finish(h Holder) uses alloc: h.p.close()
+first(h Pair) uses alloc: h.a.close()
+inspect(t,u *Table,b bool) uses alloc panic:
+ text=t.rows[0].text
+ """ + action + "\n _=text.len\n", selfhost_strict=True)
+        for name, expected, action in (
+            ("close", "err:E130", "h=Holder{t}; h.p.close()"),
+            ("factory", "err:E130", "h=wrap(t); h.p.close()"),
+            ("temporary", "err:E130", "Holder{t}.p.close()"),
+            ("temporary_call", "err:E130", "wrap(t).p.close()"),
+            ("parameter_rebind", "err:E130", "u=t; h=Holder{u}; h.p.close()"),
+            ("pointer_choice", "err:E130", "h=Holder{if b: t else: u}; h.p.close()"),
+            ("deref", "err:E130", "h=Holder{t}; q=&h; (*q).p.close()"),
+            ("helper", "err:E130", "h=Holder{t}; finish(h)"),
+            ("grow", "err:E130", "h=Holder{t}; h.p.grow()"),
+            ("copy", "err:E130", "h=Holder{t}; a=h; h.p=u; a.p.close()"),
+            ("selected", "err:E130", "h=Pair{b=t a=u}; h.b.close()"),
+            ("sibling", "pass", "h=Pair{b=t a=u}; h.a.close()"),
+            ("forwarded", "err:E130", "h=Pair{t u}; first(h)"),
+            ("forwarded_sibling", "pass", "h=Pair{u t}; first(h)"),
+            ("conditional", "err:E130", "h=if b: Holder{t} else: Holder{u}; h.p.close()"),
+            ("branch", "err:E130", "h=Holder{t}; if b { h.p=u }; h.p.close()"),
+            ("loop", "err:E130", "h=Holder{u}; for i..2 { if b: h=Holder{t} }; h.p.close()"),
+            ("replace", "pass", "h=Holder{t}; h.p=u; h.p.close()"),
+            ("copy_slot", "err:E130", "h=Pair{u t}; h.a=h.b; h.a.close()"),
+            ("self", "err:E130", "h=Holder{t}; h=Holder{h.p}; h.p.close()"),
+            ("write_alias", "err:E130", "h=Holder{u}; q=&h; q.p=t; q.p.close()"),
+            ("read", "pass", "h=Holder{t}; _=h.p.rows.len"),
+        )
+    ],
+    Case(
+        "owner_pointer_field_local", "temporal", "check", "err:E130",
+        """import std/vec
+struct Table: rows vec.Vec<uint>
+Table.close() uses alloc: rows.close()
+struct Holder: p *Table
+f() uses alloc panic:
+ t=Table{vec.new<uint>()}
+ p=&t.rows[0]
+ h=Holder{&t}
+ h.p.close()
+ _=*p
+""", selfhost_strict=True,
+    ),
 ]

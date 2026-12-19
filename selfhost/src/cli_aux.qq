@@ -145,7 +145,7 @@ _write_atomic(sp *Pool, dst str, data str) bool uses io alloc mem:
 cmd_fmt(st, n uint) int uses io alloc mem:
  mode = fmt.FM_CANON
  chk_only = false; write_back = false
- files = vec.new<str>()
+ use files=vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if a == "--pretty": mode = fmt.FM_PRETTY
@@ -153,10 +153,13 @@ cmd_fmt(st, n uint) int uses io alloc mem:
   elif a == "--canon": mode = fmt.FM_CANON
   elif a == "--check": chk_only = true
   elif a == "-w" || a == "--write": write_back = true
-  elif str.starts_with(a, "-") { files.close(); return err_flag("fmt", a) }
+  elif str.starts_with(a, "-"): return err_flag("fmt", a)
   else: files.push(a)
- sp = pool_new()
- if files.len == 0 { ent = resolve_entry(&sp); if ent.len == 0 { files.close(); sp.close(); return 2 as int }; files.push(ent) }
+ use sp=pool_new()
+ if files.len==0:
+  ent=resolve_entry(&sp)
+  if ent.len==0: return 2
+  files.push(ent)
  diff_n = 0; fail_n = 0
  for fi..files.len:
   fp = files[fi]
@@ -165,14 +168,13 @@ cmd_fmt(st, n uint) int uses io alloc mem:
    read_ok = false
    ""
   if !read_ok { io.eprint("qq fmt: read failed: "); io.eprintln(fp); fail_n++; continue }
-  ob = fmt.format_src(raw, mode); out = ob.as_str()
+  use ob=fmt.format_src(raw,mode); out=ob.as_str()
   changed = out != raw
   if chk_only { if changed { io.println(fp); diff_n++ } }
   elif write_back { if changed && !_write_atomic(&sp, fp, out): fail_n++ }
   else: io.print(out)
-  ob.close()
   if (raw.ptr as uint) != 0: free(raw.ptr as *byte)
- files.close(); sp.close()
+
  if fail_n > 0 || (chk_only && diff_n > 0): 1 as int else: 0 as int
 
 parse_stack_limit(sub, s str, out *uint) bool uses io:
@@ -188,7 +190,7 @@ parse_stack_limit(sub, s str, out *uint) bool uses io:
 
 cmd_check(st,n uint,compact bool) int uses io alloc mem:
  as_json = false; fix = false; dry_run = false; atomic=false; dead = false; timings = false; warn_leaks = false; freestanding = false; has_sl = false; stack_limit = 0
- files = vec.new<str>()
+ use files=vec.new<str>()
  i = st
  while i < n:
   a = os.argv(i)
@@ -202,19 +204,22 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   elif a == "--warn-leaks": warn_leaks = true
   elif a == "--freestanding": freestanding = true
   elif a == "--stack-limit":
-   if i + 1 >= n { files.close(); return err_arg("check", a) }
+   if i + 1 >= n: return err_arg("check", a)
    i++
-   if !parse_stack_limit("check", os.argv(i), &stack_limit) { files.close(); return 2 as int }
+   if !parse_stack_limit("check", os.argv(i), &stack_limit): return 2
    has_sl = true
-  elif str.starts_with(a, "-") { files.close(); return err_flag("check", a) }
+  elif str.starts_with(a, "-"): return err_flag("check", a)
   else: files.push(a)
   i++
- if atomic&&(!fix||dry_run) { files.close(); io.eprintln("qq check: --atomic requires --fix without --dry-run"); return 2 as int }
+ if atomic&&(!fix||dry_run) { io.eprintln("qq check: --atomic requires --fix without --dry-run"); return 2 }
  from_mf = files.len == 0
- fsp = pool_new()
- if files.len == 0 { ent = resolve_entry(&fsp); if ent.len == 0 { files.close(); fsp.close(); return 2 as int }; files.push(ent) }
+ use fsp=pool_new()
+ if files.len==0:
+  ent=resolve_entry(&fsp)
+  if ent.len==0: return 2
+  files.push(ent)
  use edits=vec.new<load.Edit>(); use preview=str.buf_new()
- touched=vec.new<Buf>()
+ use touched=vec.new<Buf>()
  tot_ed = 0; tot_fl = 0; remaining = 8; aborted = false
  t_start = os.now_ns()
  load_ns = 0; chk_ns = 0
@@ -231,17 +236,15 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
    sm = chk.check_ex(&ctx, warn_leaks, freestanding, has_sl, stack_limit)
    t2 = os.now_ns(); chk_ns += t2 - t1
    has_err = ctx.errs > 0
-   if fix && has_err && !aborted:
-    close_checked(&sm)
-    if remaining > 0 && ctx.diags.len > 0:
-     fr = autofix.apply_fixes(&ctx, &files, from_mf,dry_run,as_json,atomic,&touched,&edits,&preview)
-     if fr.edits > 0:
-      tot_ed += fr.edits; tot_fl += fr.files
-      if !dry_run { remaining--; continue }
-   elif !has_err && dead && !aborted:
-    rr = reach.compute(&sm, sm.main_fn, false)
-    ds = reach.format_dead(&ctx, &sm, &rr)
-    rr.close()
+   if !has_err && dead && !aborted:
+    use rr=reach.compute(&sm,sm.main_fn,false)
+    ds=reach.format_dead(sm.ctx,&sm,&rr)
+   close_checked(&sm)
+   if fix && has_err && !aborted && remaining>0 && ctx.diags.len>0:
+    fr=autofix.apply_fixes(&ctx,&files,from_mf,dry_run,as_json,atomic,&touched,&edits,&preview)
+    if fr.edits>0:
+     tot_ed+=fr.edits; tot_fl+=fr.files
+     if !dry_run { remaining--; continue }
   if has_err && edits.len > 0:
    // Recheck disk once. Staged diagnostics can point past the original source.
    edits.clear(); aborted = true
@@ -260,12 +263,11 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   autofix.render_check(&ctx,compact,as_json,has_err,tot_ed,tot_fl,dry_run,ds,preview.as_str())
   break
  if timings: print_timings(load_ns, chk_ns, "", 0, os.now_ns() - t_start)
- touched.close(); files.close(); fsp.close()
- if has_err: 1 as int else: 0 as int
+ if has_err: 1 as int else: 0
 
 cmd_sigs(st,n uint,no_deps bool) int uses io alloc mem:
  no_std = false; only_pub = false; layout = false; lines = no_deps; as_json = false; timings = false
- files = vec.new<str>()
+ use files=vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if a == "--no-deps": no_deps = true
@@ -275,64 +277,62 @@ cmd_sigs(st,n uint,no_deps bool) int uses io alloc mem:
   elif a == "--lines": lines = true
   elif a == "--json": as_json = true
   elif a == "--timings": timings = true
-  elif str.starts_with(a, "-") { files.close(); return err_flag("sigs", a) }
+  elif str.starts_with(a, "-"): return err_flag("sigs", a)
   else: files.push(a)
  t0 = os.now_ns()
- fsp = pool_new(); ctx = ast.ctx_new()
- if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
+ use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+ if !resolve_cli_files(&fsp, &files): return 2
  if no_deps && !layout:
-  lok = parse_files_only(&ctx, &files); files.close(); fsp.close()
+  lok = parse_files_only(&ctx, &files)
   t1 = os.now_ns()
-  if !lok { close_ctx_srcs(&ctx); return 1 as int }
+  if !lok: return 1
   out = doc.format_sigs_ast(&ctx, sigs.SigsOpts{no_deps=true no_std=no_std layout=false lines=lines json=as_json only_pub=only_pub root_mod=""})
   t3 = os.now_ns()
   io.print(out)
   if timings: print_timings(t1 - t0, 0, "emit", t3 - t1, t3 - t0)
-  close_ctx_srcs(&ctx)
-  return 0 as int
+  return 0
  lok = load.load_files(&ctx, &files)
  rmod = if no_deps && files.len == 1: str.path_stem(files[0]) else: ""
  t1 = os.now_ns()
- if !lok { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 1 as int }
+ if !lok: return 1
  sm = chk.check(&ctx)
+ defer close_checked(&sm)
  t2 = os.now_ns()
- if ctx.errs > 0 { files.close(); fsp.close(); return 1 as int }
+ if ctx.errs > 0: return 1
  out = sigs.format_sigs_opts(&sm, sigs.SigsOpts{no_deps=no_deps no_std=no_std layout=layout lines=lines json=as_json only_pub=only_pub root_mod=rmod})
  t3 = os.now_ns()
  io.print(out)
  if timings: print_timings(t1 - t0, t2 - t1, "emit", t3 - t2, t3 - t0)
- files.close(); fsp.close()
- 0 as int
+
+ 0
 
 cmd_sym(st, n uint) int uses io alloc mem:
  dense = false; as_json = false; query = ""
- files = vec.new<str>()
+ use files=vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if a == "--dense": dense = true
   elif a == "--json": as_json = true
-  elif str.starts_with(a, "-") { files.close(); return err_flag("sym", a) }
+  elif str.starts_with(a, "-"): return err_flag("sym", a)
   elif query.len == 0: query = a
   else: files.push(a)
- if query.len == 0 { files.close(); io.eprintln("usage: qq sym <Name> [--dense] [--json] [files...]"); return 2 as int }
- fsp = pool_new(); ctx = ast.ctx_new()
- if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
- lok = load.load_files(&ctx, &files); files.close(); fsp.close()
- if !lok { close_ctx_srcs(&ctx); return 1 as int }
+ if query.len == 0 { io.eprintln("usage: qq sym <Name> [--dense] [--json] [files...]"); return 2 }
+ use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+ if !resolve_cli_files(&fsp, &files): return 2
+ lok = load.load_files(&ctx, &files)
+ if !lok: return 1
  use body = sym.find_sym(&ctx,query,dense,as_json)
  out = body.as_str()
  if out.len == 0:
-  if as_json { sb = str.buf_with_cap(query.len + 48); sb.push("{\"ok\":false,\"err\":\"not found\",\"query\":"); sigs.push_jstr(&sb, query); sb.push("}\n"); io.print(sb.as_str()); sb.close() }
+  if as_json { use sb=str.buf_with_cap(query.len+48); sb.push("{\"ok\":false,\"err\":\"not found\",\"query\":"); sigs.push_jstr(&sb, query); sb.push("}\n"); io.print(sb.as_str()) }
   else { io.eprint("not found: "); io.eprintln(query) }
-  close_ctx_srcs(&ctx)
-  return 1 as int
+  return 1
  io.print(out)
- close_ctx_srcs(&ctx)
- 0 as int
+ 0
 
 cmd_map(st,n uint,summary bool) int uses io alloc mem:
  no_edges = false; no_std = false; dead = false; lines = false; as_json = false; timings = false; only_m = ""
- files = vec.new<str>()
+ use files=vec.new<str>()
  i = st
  while i < n:
   a = os.argv(i)
@@ -345,17 +345,17 @@ cmd_map(st,n uint,summary bool) int uses io alloc mem:
   elif a == "--json": as_json = true
   elif a == "--timings": timings = true
   elif a == "-m" || a == "--module":
-   if i + 1 >= n { files.close(); return err_arg("map", a) }
+   if i + 1 >= n: return err_arg("map", a)
    i++; only_m = os.argv(i)
-  elif str.starts_with(a, "-") { files.close(); return err_flag("map", a) }
+  elif str.starts_with(a, "-"): return err_flag("map", a)
   else: files.push(a)
   i++
  t0 = os.now_ns()
- fsp = pool_new(); ctx = ast.ctx_new()
- if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
- lok = load.load_files(&ctx, &files); files.close(); fsp.close()
+ use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+ if !resolve_cli_files(&fsp, &files): return 2
+ lok = load.load_files(&ctx, &files)
  t1 = os.now_ns()
- if !lok { close_ctx_srcs(&ctx); return 1 as int }
+ if !lok: return 1
  opts = rmap.MapOpts{summary=summary module=only_m lines=lines json=as_json no_edges=no_edges no_std=no_std}
  out = ""
  ds = ""
@@ -364,53 +364,54 @@ cmd_map(st,n uint,summary bool) int uses io alloc mem:
   out = rmap.format_map(&ctx, 0 as *tys.Sema, opts)
  else:
   sm = chk.check(&ctx)
+  defer close_checked(&sm)
   t2 = os.now_ns()
-  if ctx.errs > 0: return 1 as int
+  if ctx.errs > 0: return 1
   if dead:
-   rr = reach.compute(&sm, sm.main_fn, false)
+   use rr=reach.compute(&sm,sm.main_fn,false)
    ds = reach.format_dead(sm.ctx, &sm, &rr)
-   rr.close()
-  out = rmap.format_map(&ctx, &sm, opts)
+  out = rmap.format_map(sm.ctx, &sm, opts)
  t3 = os.now_ns()
  if as_json && ds.len > 0 && out.len >= 2 && out[out.len - 2] == '}':
-  sb = str.buf_with_cap(out.len + ds.len + 16)
+  use sb=str.buf_with_cap(out.len+ds.len+16)
   sb.push(out[0..out.len - 2]); sb.push(",\"dead\":"); sigs.push_jstr(&sb, str.trim_right(ds)); sb.push("}\n")
-  io.print(sb.as_str()); sb.close()
+  io.print(sb.as_str())
  else:
   io.print(out)
   if ds.len > 0: io.print(ds)
  if timings: print_timings(t1 - t0, t2 - t1, "emit", t3 - t2, t3 - t0)
- 0 as int
+ 0
 
 cmd_doc(st, n uint) int uses io alloc mem:
  out_p = ""; has_out = false; no_deps = false; no_std = false
- files = vec.new<str>()
+ use files=vec.new<str>()
  i = st
  while i < n:
   a = os.argv(i)
   if a == "-o":
-   if i + 1 >= n { files.close(); return err_arg("doc", a) }
+   if i + 1 >= n: return err_arg("doc", a)
    i++; out_p = os.argv(i); has_out = true
   elif a == "--no-deps": no_deps = true
   elif a == "--no-std": no_std = true
-  elif str.starts_with(a, "-") { files.close(); return err_flag("doc", a) }
+  elif str.starts_with(a, "-"): return err_flag("doc", a)
   else: files.push(a)
   i++
- fsp = pool_new(); ctx = ast.ctx_new()
- if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
+ use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+ if !resolve_cli_files(&fsp, &files): return 2
  lok = load.load_files(&ctx, &files)
- if !lok { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 1 as int }
+ if !lok: return 1
  sm = chk.check(&ctx)
- if ctx.errs > 0 { files.close(); fsp.close(); return 1 as int }
+ defer close_checked(&sm)
+ if ctx.errs > 0: return 1
  md = doc.format_doc_opts(&sm, no_deps, no_std, &files)
- files.close(); fsp.close()
+
  if has_out: return if write_file_out(out_p, md, false): 0 as int else: 1 as int
  io.print(md)
- 0 as int
+ 0
 
 cmd_verify(st,n uint,brief bool) int uses io alloc mem:
  no_tests = false; as_json = false; timings = false; smt_dir = ""
- files = vec.new<str>()
+ use files=vec.new<str>()
  i = st
  while i < n:
   a = os.argv(i)
@@ -419,21 +420,22 @@ cmd_verify(st,n uint,brief bool) int uses io alloc mem:
   elif a == "--json": as_json = true
   elif a == "--timings": timings = true
   elif a == "--smt-dir":
-   if i + 1 >= n { files.close(); return err_arg("verify", a) }
+   if i + 1 >= n: return err_arg("verify", a)
    i++; smt_dir = os.argv(i)
-  elif str.starts_with(a, "-") { files.close(); return err_flag("verify", a) }
+  elif str.starts_with(a, "-"): return err_flag("verify", a)
   else: files.push(a)
   i++
  t0 = os.now_ns()
- fsp = pool_new(); ctx = ast.ctx_new()
- if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
- lok = load.load_files(&ctx, &files); files.close(); fsp.close()
+ use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+ if !resolve_cli_files(&fsp, &files): return 2
+ lok = load.load_files(&ctx, &files)
  t1 = os.now_ns()
- if !lok { close_ctx_srcs(&ctx); return 1 as int }
+ if !lok: return 1
  sm = chk.check(&ctx)
+ defer close_checked(&sm)
  t2 = os.now_ns()
- if ctx.errs > 0: return 1 as int
- res = verify.run_verify(&ctx, &sm, verify.VerOpts{brief=brief no_tests=no_tests json=as_json smt_dir=smt_dir})
+ if ctx.errs > 0: return 1
+ res = verify.run_verify(sm.ctx, &sm, verify.VerOpts{brief=brief no_tests=no_tests json=as_json smt_dir=smt_dir})
  t3 = os.now_ns()
  io.print(res.text)
  if timings: print_timings(t1 - t0, t2 - t1, "verify", t3 - t2, t3 - t0)

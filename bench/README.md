@@ -8,6 +8,7 @@ Run from the repository root with Python 3.9 or later. See the [build guide](../
 python3 -m doctest bench/measure.py
 python3 bench/query_session.py
 python3 bench/lsp_session.py
+python3 bench/cli_resources.py
 python3 bench/test_roots.py --wasm
 python3 bench/fix_edits.py --stage0 target/release/qqc
 python3 bench/safety_matrix.py --both --strict -j 1
@@ -15,6 +16,7 @@ python3 bench/diff_fuzz.py --batches 1 --jobs 1
 ```
 
 - `QQ_STD=std ./bin/qq run bench/fuzz.qq -- 100` runs 100 seeded standard library checks.
+- `cli_resources.py` builds a temporary C11 compiler with allocation counters and checks normal and error exits. Set `CC` to choose the compiler. It defaults to Clang.
 - Add `--bench` to either session script for latency measurements. Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js.
 - `python3 bench/repro_check.py --strict` compares artifacts across build environments. It uses `strings`, `bin/qq`, `bin/qq-a64` and `target/release/qqc`.
 - `python3 bench/x64_runtime.py` cross-builds Linux and Windows probes and executes them on matching hosts. Pass `--target x64-linux --runner PATH` for arithmetic under emulation. Add `--runtime` if the runner supports file operations, inherited environment variables and launching child processes. `validate_bins.py` inspects existing ELF, PE and raw files using `file` and a target-aware `objdump`.

@@ -32,6 +32,7 @@ main() uint uses mem:
 fn invalid_hooks_do_not_fall_back_to_fields() {
     for hook in ["<T>(): _=T.size", "() uint: 1", "(): 1", "()!bad: fail bad"] {
         let src = format!("{LEAF}struct Bad: field Leaf\nBad.close{hook}\nstruct Box: item Bad\n");
+        assert_error(&format!("{src}f(): x=Bad{{Leaf{{1}}}}\n"), "E116");
         assert_error(&format!("{src}f(): use x=Bad{{Leaf{{1}}}}\n"), "E116");
         assert_error(&format!("{src}f() {{ x Box; drop_val(&x) }}\n"), "E116");
     }
@@ -72,6 +73,7 @@ has<T>() bool: T.has_close
         check_src_json(&src, CheckOpts { stack_limit: Some(128), ..Default::default() })
     };
     assert!(check("assert(has<Outer>())").is_empty());
+    assert!(check("x=Outer{Leaf{1}}").contains("E136"));
     assert!(check("use x=Outer{Leaf{1}}").contains("E136"));
     assert!(check("x Outer; drop_val(&x)").contains("E136"));
 }
@@ -167,4 +169,33 @@ f() uses mem:
     for close in ["q.w.item.close()", "drop_val(&q.w.item)", "drop_val(&q.w)"] {
         assert_error(&format!("{prefix} {close}\n"), "E130");
     }
+}
+
+#[test]
+fn implicit_cleanup_follows_transfers() {
+    let src = format!("{LEAF}{}", "\
+enum E: A(Leaf), B(Leaf)
+f(e E,b bool) uses mem:
+ x=Leaf{3}
+ if b: use p=&x
+ match e { A(e): defer e.close(), _: return }
+main() uint uses mem:
+ f(E.A(Leaf{1}),true)
+ f(E.B(Leaf{2}),false)
+ trace
+");
+    let (_, _, prog) = compile_src(&src).unwrap();
+    run_all_backends("implicit_cleanup", &prog, 3132, None);
+}
+
+#[test]
+fn implicit_cleanup_effects_follow_moves_and_aliases() {
+    let pure = format!("{LEAF}relay(x Leaf) Leaf: x\n");
+    assert!(check_src_json(&pure, CheckOpts::default()).is_empty());
+    assert_error(&format!("{pure}f(): y=relay(Leaf{{1}})\n"), "E105");
+    let two = format!("{LEAF}f(x,y Leaf,c bool) uses mem:\n p=if c: &x else: &y\n");
+    assert_error(&format!("{two} p.close()\n"), "E123");
+    let discard = format!("{LEAF}f() uses mem:\n x=Leaf{{1}}\n _=Leaf{{2}}\n");
+    let json = check_src_json(&discard, CheckOpts { warn_leaks: true, ..Default::default() });
+    assert_eq!(json.matches("E131").count(), 1, "{json}");
 }

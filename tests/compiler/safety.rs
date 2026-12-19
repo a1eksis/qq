@@ -333,7 +333,7 @@ ok_mem() uses alloc mem sync:
         "leak.qq",
         "\
 import std/vec
-leaker() uses alloc:
+implicit() uses alloc:
  v = vec.new<uint>()
  v.push(1)
 clean_ret() Vec<uint> uses alloc:
@@ -353,8 +353,7 @@ main() uses alloc:
     );
     let (ok, json) = check_dir_json(&dir, &leak_p, CheckOpts { warn_leaks: true, ..Default::default() });
     assert!(ok, "warnings must not fail compilation: {json}");
-    let count = json.matches("\"code\":\"E131\"").count();
-    assert_eq!(count, 1, "expected exactly 1 E131 (leaker only), got {json}");
+    assert!(!json.contains("E131"), "implicit and explicit cleanup must suppress leak warnings: {json}");
 }
 
 #[test]

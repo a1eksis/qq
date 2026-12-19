@@ -161,12 +161,12 @@ _is_scalar_ty(g *CGen, ty uint) bool:
 
 emit_expr(g *CGen, eid uint) uses alloc mem:
  rk = trust { g.sm.einfo.ptr[eid].rk }
- if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
+ if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); emit_expr_acts(g, eid); return }
  if rk == RK_NONE:
   k0 = trust { g.sm.ctx.exprs.ptr[eid].kind }
   if k0 == EK_INT { _ew_int(g, trust { g.sm.einfo.ptr[eid].ty }, trust { g.sm.ctx.exprs.ptr[eid].ival }); return }
   if k0 == EK_BINARY { _emit_bin_bare(g, eid, trust { g.sm.ctx.exprs.ptr[eid].a }, trust { g.sm.ctx.exprs.ptr[eid].b }, trust { g.sm.ctx.exprs.ptr[eid].c }, trust { g.sm.einfo.ptr[eid].ty }, true); return }
-  if k0 == EK_CAST { emit_coerce(g, trust { g.sm.ctx.exprs.ptr[eid].b }, trust { g.sm.einfo.ptr[eid].ty }); return }
+  if k0 == EK_CAST { emit_coerce(g, trust { g.sm.ctx.exprs.ptr[eid].b }, trust { g.sm.einfo.ptr[eid].ty }); emit_expr_acts(g, eid); return }
   if k0 == EK_BOOL { ew(g, if trust { g.sm.ctx.exprs.ptr[eid].flag }: "true" else: "false"); return }
   if k0 == EK_CHAR { ew(g, "((uint8_t)"); ewu(g, trust { g.sm.ctx.exprs.ptr[eid].ival }); ew(g, "U)"); return }
  if rk == RK_FIELD:
@@ -204,7 +204,7 @@ emit_expr(g *CGen, eid uint) uses alloc mem:
   ew_tm(g, tm); return
  if k == EK_FSTR { cbi.emit_fstr(g, ex, ei); return }
  if k == EK_NONE { ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})"); return }
- if k == EK_IDENT { emit_lval(g, eid); return }
+ if k == EK_IDENT { emit_lval(g, eid); emit_expr_acts(g, eid); return }
  if k == EK_UNARY:
   it = g.sm.einfo[ex.b].ty
   if ex.a == UO_NOT { ew(g, "(!("); emit_expr(g, ex.b); ew(g, "))"); return }
@@ -214,7 +214,7 @@ emit_expr(g *CGen, eid uint) uses alloc mem:
  if k == EK_BINARY { _emit_bin_bare(g, eid, ex.a, ex.b, ex.c, ei.ty, true); return }
  if k == EK_CHAINED { _emit_chained(g, ex); return }
  if k == EK_IN { _emit_in(g, ex); return }
- if k == EK_CAST { emit_coerce(g, ex.b, ei.ty); return }
+ if k == EK_CAST { emit_coerce(g, ex.b, ei.ty); emit_expr_acts(g, eid); return }
  if k == EK_ADDROF:
   aei = g.sm.einfo[ex.a]
   if (aei.rk == RK_FIELD || aei.rk == RK_SELF_FIELD || aei.rk == RK_WITH_FIELD) && g.sm.ty_size(aei.ty) == 0:
@@ -248,7 +248,7 @@ emit_expr(g *CGen, eid uint) uses alloc mem:
   if !ex.flag: emit_lval(g, eid) else: cgen_rt.emit_chk_idx(g, ex, ei.ty)
   return
  if k == EK_SLICE { cgen_rt.emit_slice(g, ex, ei.ty); return }
- if k == EK_CALL { cbi.emit_call(g, eid, ex); return }
+ if k == EK_CALL { cbi.emit_call(g, eid, ex); emit_expr_acts(g, eid); return }
  if k == EK_STRUCT:
   sid = g.sm.tys[ei.ty].a; tm = next_tmp(g)
   w(g, "qqs_"); wu(g, sid); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
@@ -261,14 +261,14 @@ emit_expr(g *CGen, eid uint) uses alloc mem:
    if g.sm.ty_size(sf.ty) == 0:
     if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
    else { w_tm(g, tm); w(g, ".qqm_"); w(g, sf.name); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
-  ew_tm(g, tm); return
+  emit_expr_acts(g, eid); ew_tm(g, tm); return
  if k == EK_ARRAY:
   aty = g.sm.tys[ei.ty]; tm = next_tmp(g)
   w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
   for i..ex.b:
    m = g.eb.len; emit_coerce(g, g.sm.ctx.ids[ex.a + i], aty.a)
    w_tm(g, tm); w(g, ".d["); wu(g, i); w(g, "]="); eb_flush(g, m); w(g, ";\n")
-  ew_tm(g, tm); return
+  emit_expr_acts(g, eid); ew_tm(g, tm); return
  if k == EK_IF:
   if ei.ty == T_VOID { cbody.emit_if_val(g, ex.a, 0, 0, T_VOID); return }
   d = g.sm.ctx.ifs[ex.a]
@@ -291,15 +291,15 @@ emit_expr(g *CGen, eid uint) uses alloc mem:
   if rk == RK_OPT_TRY:
    m = g.eb.len; emit_expr(g, ex.a); ot = next_tmp(g)
    w(g, cty(g, ei.r1)); wb(g, ' '); w_tm(g, ot); wb(g, '='); eb_flush(g, m); w(g, ";\nif(!"); w_tm(g, ot); w(g, ".ok){\n")
-   cbody.emit_opt_none_ret(g); w(g, "}\n")
+   cbody.emit_opt_none_ret(g); w(g, "}\n"); emit_expr_acts(g, eid)
    if ei.ty != T_VOID:
     if g.sm.ty_size(ei.ty) == 0 { ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})") }
     else { ew_tm(g, ot); ew(g, ".v") }
    return
-  if !ii.fallible { emit_expr(g, ex.a); return }
+  if !ii.fallible { emit_expr(g, ex.a); emit_expr_acts(g, eid); return }
   m = g.eb.len; emit_expr(g, ex.a); rt = next_tmp(g)
   w(g, "qqr_"); wu(g, ii.ty); wb(g, ' '); w_tm(g, rt); wb(g, '='); eb_flush(g, m); w(g, ";\nif("); w_tm(g, rt); w(g, ".e!=0U){\n")
-  cbody.emit_fail_rt(g, rt); w(g, "}\n")
+  cbody.emit_fail_rt(g, rt); w(g, "}\n"); emit_expr_acts(g, eid)
   if ii.ty != T_VOID { ew_tm(g, rt); ew(g, ".v") }
   return
  if k == EK_CATCH { _emit_catch(g, ex, ei); return }

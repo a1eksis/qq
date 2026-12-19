@@ -235,7 +235,7 @@ fn foreign_fields_and_methods() {
     // method call on field of foreign std invariant struct requires MEM
     dir.rejects("hdr", "import std/http\nf(r *http.Resp) uses alloc: r.headers.push(\"x\")\n", "E105");
     dir.rejects("wg", "import std/sync\nf(wg *sync.WaitGroup) uses sync: wg.mu.lock()\n", "E105");
-    dir.accepts("buf_ok", "import std/str\nstruct Wrap: b str.Buf\nf() uses alloc:\n b = str.buf_new(); b.push(\"a\"); b.close()\n w = Wrap{b=str.buf_new()}; w.b.push(\"b\"); w.b.close()\n");
+    dir.accepts("buf_ok", "import std/str\nstruct Wrap: b str.Buf\nf() uses alloc:\n b = str.buf_new(); b.push(\"a\"); b.close()\n w = Wrap{b=str.buf_new()}; w.b.push(\"b\"); drop_val(&w)\n");
 }
 
 #[test]

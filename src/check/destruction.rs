@@ -17,6 +17,7 @@ enum Cleanup {
 pub(crate) struct Destructors {
     by_type: HashMap<TyId, Cleanup>,
     pub(crate) helpers: HashMap<FnId, TyId>,
+    pub(crate) implicit: super::implicit::Plans,
 }
 
 impl Destructors {
@@ -59,7 +60,7 @@ impl Checker<'_> {
         }
     }
 
-    fn explicit_close(&self, ty: TyId) -> bool {
+    pub(super) fn explicit_close(&self, ty: TyId) -> bool {
         self.declared_close(self.types.get(ty)) != Cleanup::Trivial
     }
 

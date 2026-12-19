@@ -1,7 +1,7 @@
 /// Deterministic C11 code generator: preamble, types, runtime, globals, functions, main.
 
 import ast.*; import pool.*; import tys.*
-struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid uint
+struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid, flag_lid uint
 
 struct CGen:
  sm *Sema
@@ -28,6 +28,7 @@ is_addr(g *CGen, eid uint) bool:
 
 is_pure_expr(g *CGen, eid uint) bool:
  sm = g.sm
+ if drop_plan.expr_acts(sm, eid).1 > 0: return false
  if trust { sm.einfo.ptr[eid].fallible }: return false
  rk = trust { sm.einfo.ptr[eid].rk }
  if rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_CONST || rk == RK_FNVAL || rk == RK_CONST_ARR: return true
@@ -52,6 +53,7 @@ is_pure_expr(g *CGen, eid uint) bool:
 
 can_inline_c(g *CGen, eid uint) bool:
  sm = g.sm
+ if drop_plan.expr_acts(sm, eid).1 > 0: return false
  if trust { sm.einfo.ptr[eid].fallible }: return false
  rk = trust { sm.einfo.ptr[eid].rk }
  if rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_CONST || rk == RK_FNVAL || rk == RK_CONST_ARR || rk == RK_ENUM_VAL || rk == RK_CAPTURE: return true
@@ -226,6 +228,20 @@ w_tm(g *CGen, tid uint) uses alloc mem: _bf_q4(&g.out, 't', tid)
 ew_lv(g *CGen, lid uint) uses alloc mem: _bf_q4(&g.eb, 'v', lid)
 ew_tm(g *CGen, tid uint) uses alloc mem: _bf_q4(&g.eb, 't', tid)
 next_tmp(g *CGen) uint { id = g.tmp; g.tmp++; id }
+
+w_flag_set(g *CGen, fl uint, val byte) uses alloc mem { w_lv(g, fl); w(g, if val != 0: "=true;\n" else: "=false;\n") }
+emit_expr_acts(g *CGen, eid uint) uses alloc mem { s, n = drop_plan.expr_acts(g.sm, eid); for i..n { a = g.sm.drops.flag_acts[s + i]; w_flag_set(g, a.flag_lid, a.val) } }
+emit_stmt_acts(g *CGen, sid uint) uses alloc mem { s, n = drop_plan.stmt_acts(g.sm, sid); for i..n { a = g.sm.drops.flag_acts[s + i]; w_flag_set(g, a.flag_lid, a.val) } }
+push_imp(g *CGen, lid uint, init_live bool) uses alloc mem:
+ if g.cur_fn == NO: return
+ ld = drop_plan.loc_drop(g.sm, g.cur_fn, lid)
+ if ld.kind == drop_plan.DROP_NONE || ld.cfid == NO: return
+ if ld.flag_lid != NO: w_flag_set(g, ld.flag_lid, if init_live: 1 else: 0)
+ g.clean.push(Cleanup{is_use=true is_ptr=false s=0 n=0 lid=lid cfid=ld.cfid flag_lid=if ld.flag_lid != NO: ld.flag_lid + 1 else: 0})
+emit_rep_drop(g *CGen, ra drop_plan.RepAct) uses alloc mem:
+ if ra.cfid == NO || ra.kind == drop_plan.REP_NONE: return
+ if ra.kind == drop_plan.REP_FLAG && ra.flag_lid != NO { w(g, "if("); w_lv(g, ra.flag_lid); wb(g, ')') }
+ w(g, "qqf_"); wu(g, ra.cfid); w(g, "(&"); w_lv(g, ra.lid); w(g, ");\n")
 
 w_rvar(g *CGen, rk, rid uint) uses alloc mem:
  if rk == 1: w_lv(g, rid)

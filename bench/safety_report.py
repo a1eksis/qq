@@ -70,10 +70,13 @@ def check(qq, seed, cwd):
     assert d["unsafe_blocks"] == 1 and d["mem_calls"] == 2, d
     assert report("bad(): assert(false)\n", 1)["disproved"] == 1
     assert report("div(n uint) uint: 1/n\n")["unresolved_obligations"] == 1
-    d = report(OWNER)
+    assert report(OWNER)["possible_leaks"] == 0
+    assert not run("c", "--warn-leaks", "--json").get("warnings")
+    discarded = OWNER.replace("x=Handle", "_=Handle")
+    d = report(discarded)
     assert d["possible_leaks"] == 1
     warn, = d["warnings"]
-    assert (warn["code"], warn["file"], warn["line"], warn["col"]) == ("E131", "main.qq", 4, 2)
+    assert (warn["code"], warn["file"], warn["line"], warn["col"]) == ("E131", "main.qq", 4, 4)
     assert run("c", "--warn-leaks", "--json")["warnings"] == [warn]
     for command in (("c", "--warn-leaks"), ("check", "--warn-leaks"), ("safety",)):
         out, err = run(*command)
@@ -101,7 +104,11 @@ def check(qq, seed, cwd):
         clean = same(query, "c", "safety", "x main", "s", "safety")
         assert clean["ok"] and clean["possible_leaks"] == 0
         dep.write_text("value() uint: 1\n" + OWNER)
+        assert same(query, "safety", "c", "safety")["possible_leaks"] == 0
+        dep.write_text("value() uint: 1\n" + discarded)
         assert same(query, "safety", "c", "safety")["possible_leaks"] == 1
+        dep.write_text("value() uint: 1\n" + OWNER + " x.close()\n x.close()\n")
+        assert same(query, "safety", "c", "safety")["ownership_errors"] == 1
         dep.write_text("value(\n")
         assert not same(query, "safety", "c")["ok"]
         dep.write_text("value() uint: 1\n")

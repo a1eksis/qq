@@ -52,25 +52,22 @@ impl Checker<'_> {
         let Some(limit) = self.stack_limit else { return };
         let nf = self.fns.len();
         let mut info: Vec<FnInfo> = (0..nf).map(|_| FnInfo { cur: 16, ret_ty: NO_TY, ..Default::default() }).collect();
-        for bi in 0..self.fn_bodies.len() {
-            let fi = self.fn_bodies[bi].0.0 as usize;
-            let (reqs, ens, body) = (
-                std::mem::take(&mut self.fn_bodies[bi].2),
-                std::mem::take(&mut self.fn_bodies[bi].3),
-                std::mem::take(&mut self.fn_bodies[bi].4),
-            );
+        for (fid, _, reqs, ens, body) in &self.fn_bodies {
+            let fi = fid.0 as usize;
             let mut root_s = FxSet::default();
             if self.fns[fi].recv.is_some() || self.fns[fi].recv_enum.is_some() { root_s.insert("self".into()); }
             for (pn, _, _) in &self.fns[fi].params { root_s.insert(pn.clone()); }
             let mut fi_info = FnInfo { cur: 16, ret_ty: self.fns[fi].ret, scopes: vec![root_s], ..Default::default() };
-            for &r in &reqs { self.scan_expr_stack(arena, r, &mut fi_info); }
-            self.scan_stmts_stack(arena, &body, &mut fi_info);
-            for &e in &ens { self.scan_expr_stack(arena, e, &mut fi_info); }
+            for &r in reqs { self.scan_expr_stack(arena, r, &mut fi_info); }
+            self.scan_stmts_stack(arena, body, &mut fi_info);
+            for &e in ens { self.scan_expr_stack(arena, e, &mut fi_info); }
             if self.drops.helpers.contains_key(&self.fns[fi].id) {
                 fi_info.callees.extend(self.eff_callees[fi].iter().map(|&(id, _, _)| FnId(id as u32)));
             }
             info[fi] = fi_info;
-            (self.fn_bodies[bi].2, self.fn_bodies[bi].3, self.fn_bodies[bi].4) = (reqs, ens, body);
+        }
+        for owner in &self.drops.implicit.owners {
+            if let Some(method) = owner.method { info[owner.caller.0 as usize].callees.push(method); }
         }
         let mut frames = vec![0u64; nf];
         for fi in 0..nf {

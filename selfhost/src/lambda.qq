@@ -124,7 +124,7 @@ check_generic_ref(fc *FnCtx, id uint, ex Expr, as_cal bool) uint uses alloc mem 
  if fc.report && (f.fallible || f.err_n > 0):
   err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot convert fallible function to function pointer")
  sm.einfo[id].rk = RK_FNVAL; sm.einfo[id].r1 = fid
- cexpr.fn_ptr_ty(sm, fid)
+ infer.fn_ptr_ty(fc, fid)
 
 lam_fctx(sm *Sema, fid, mi, ss, sn uint, in_pr bool) FnCtx uses alloc mem:
  FnCtx{=sm fn_id=fid module=mi recv=NO sub_s=ss sub_n=sn scopes=vec.with_cap<ScopeVar>(8) inf_ret=T_VOID in_probe=in_pr ret_lid=NO cg_seen=map.u64_new() eff_seen=map.u64_new()}
@@ -157,8 +157,9 @@ check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
   bt = check_block(&lctx, ex.c, ex.d, er)
   rty = if er != NO: er else: bt
   lctx.close()
-  ps = sm.push_tids(&ptys); pn = ptys.len; ptys.close()
-  return sm.mk_fnptr(ps, pn, rty)
+  if !fc.in_fp || er!=NO || !infer.contains_void(sm,rty):
+   ps = sm.push_tids(&ptys); pn = ptys.len; ptys.close()
+   return sm.mk_fnptr(ps, pn, rty)
  fid = NO
  if ex_f = sm.lam_map.get(id):
   fid = ex_f; f0 = sm.fns[fid]
@@ -168,6 +169,7 @@ check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
   for i..ex.b { sm.fparams.push(FnParam{name=sm.ctx.lam_params[ex.a + i].name ty=ptys[i]}) }
   sm.fns.push(FnInfo{module=fc.module file=ex.file line=ex.line col=ex.col recv=NO name=nm par_s=ps par_n=ex.b ret=if er != NO: er else: T_VOID ret_inf=er == NO is_priv=true sub_s=fc.sub_s sub_n=fc.sub_n body_s=ex.c body_n=ex.d ret_lid=NO})
   sm.lam_map.set(id, fid)
+  if fc.in_probe && infer.defer_callback(fc,fid) { ptys.close(); return T_VOID }
   lctx = lam_fctx(sm, fid, fc.module, fc.sub_s, fc.sub_n, false); lctx.in_inf_ret_tail = er == NO
   for i..ex.b { _=lctx.define(sm.ctx.lam_params[ex.a + i].name, ptys[i]) }
   bt = check_block(&lctx, ex.c, ex.d, er)
@@ -180,7 +182,7 @@ check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
  if fc.report && (f.fallible || f.err_n > 0):
   err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot convert fallible lambda to function pointer")
  sm.einfo[id].rk = RK_FNVAL; sm.einfo[id].r1 = fid
- cexpr.fn_ptr_ty(sm, fid)
+ infer.fn_ptr_ty(fc, fid)
 
 intern_tuple(sm *Sema, elems_in Vec<uint>) uint uses alloc mem:
  elems = elems_in

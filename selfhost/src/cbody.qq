@@ -2,78 +2,65 @@
 
 import ast.*; import cgen.*; import cval.*
 emit_fn_body(g *CGen, fid uint) uses alloc mem:
- g.cur_fn = fid; g.tmp = 0; g.lbl = 0
- g.clean.clear()
- g.lbase = 0
- f = g.sm.fns[fid]
+ g.cur_fn = fid; g.tmp = 0; g.lbl = 0; g.clean.clear(); g.lbase = 0; f = g.sm.fns[fid]
+ fs, fn_ = drop_plan.fn_flags(g.sm, fid)
+ for fi..fn_ { w(g, "bool "); w_lv(g, fs + fi); w(g, "=false;\n") }
+ for pi..f.par_n: push_imp(g, pi, true)
  if !g.release:
-  for i..f.req_n:
-   m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.req_s + i])
-   w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(2);\n")
+  for i..f.req_n { m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.req_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(2);\n") }
  if f.ret != tys.T_VOID && f.body_n > 0:
   for i..f.body_n - 1: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
-  lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]
-  lst = g.sm.ctx.stmts[lsid]
+  lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = g.sm.ctx.stmts[lsid]
   if lst.kind == SK_EXPR || lst.kind == SK_IF || lst.kind == SK_MATCH || lst.kind == SK_TRUST:
    rk = if f.ret_lid != NO: 1 as uint else: 2 as uint
    rid = if f.ret_lid != NO: f.ret_lid else: next_tmp(g)
-   w(g, cty(g, f.ret)); wb(g, ' '); w_rvar(g, rk, rid); w(g, "={0};\n")
+   w(g, cty(g, f.ret)); wb(g, ' '); w_rvar(g, rk, rid); w(g, "={0};\n"); sk = ast.NO
    if lst.kind == SK_EXPR:
-    m = g.eb.len; emit_coerce(g, lst.a, f.ret)
+    sk = drop_plan.ret_skip_lid(g.sm, fid, lst.a); m = g.eb.len; emit_coerce(g, lst.a, f.ret)
     if g.eb.len > m { w_rvar(g, rk, rid); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
    elif lst.kind == SK_IF: emit_if_val(g, lst.a, rk, rid, f.ret)
    elif lst.kind == SK_TRUST: emit_block_val(g, lst.a, lst.b, rk, rid, f.ret)
    else: emit_match_val(g, lst.a, lst.b, lst.c, rk, rid, f.ret)
-   _emit_ens_ret(g, rk, rid, false)
-   return
-  emit_stmt(g, lsid)
-  emit_cleanups(g, 0)
-  _emit_default_ret(g)
-  return
+   _emit_ens_ret(g, rk, rid, false, sk); return
+  emit_stmt(g, lsid); emit_cleanups(g, 0); _emit_default_ret(g); return
  for i..f.body_n: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
  if !g.release && f.ens_n > 0:
-  for i..f.ens_n:
-   m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i])
-   w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n")
- emit_cleanups(g, 0)
- _emit_default_ret(g)
+  for i..f.ens_n { m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
+ emit_cleanups(g, 0); _emit_default_ret(g)
 
 _emit_default_ret(g *CGen):
  f = g.sm.fns[g.cur_fn]
  if f.fallible { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){0};\n") }
  elif f.ret != tys.T_VOID { w(g, "return ("); w(g, cty(g, f.ret)); w(g, "){0};\n") }
 
-_emit_ens_ret(g *CGen, rk, rid uint, declare_ret bool):
+_emit_ens_ret(g *CGen, rk, rid uint, declare_ret bool, skip_lid uint = ast.NO):
  f = g.sm.fns[g.cur_fn]
  if !g.release && f.ens_n > 0:
   if declare_ret && f.ret_lid != NO && f.ret != tys.T_VOID:
    w(g, cty(g, f.ret)); wb(g, ' '); w_lv(g, f.ret_lid); wb(g, '='); w_rvar(g, rk, rid); w(g, ";\n")
-  for i..f.ens_n:
-   m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i])
-   w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n")
- emit_cleanups(g, 0)
+  for i..f.ens_n { m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
+ emit_cleanups(g, 0, skip_lid)
  if f.fallible { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){"); w_rvar(g, rk, rid); w(g, ",0U};\n") }
  else { w(g, "return "); w_rvar(g, rk, rid); w(g, ";\n") }
 
 emit_fail_u(g *CGen, h uint) uses alloc mem:
- emit_cleanups(g, 0)
- f = g.sm.fns[g.cur_fn]
+ emit_cleanups(g, 0); f = g.sm.fns[g.cur_fn]
  if f.ret == tys.T_VOID { w(g, "return (qqr_"); wu(g, tys.T_VOID); w(g, "){"); wu(g, h); w(g, "U};\n") }
  else { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){.e="); wu(g, h); w(g, "U};\n") }
 
 emit_fail_rt(g *CGen, rtid uint) uses alloc mem:
- emit_cleanups(g, 0)
- f = g.sm.fns[g.cur_fn]
+ emit_cleanups(g, 0); f = g.sm.fns[g.cur_fn]
  if f.ret == tys.T_VOID { w(g, "return (qqr_"); wu(g, tys.T_VOID); w(g, "){"); w_tm(g, rtid); w(g, ".e};\n") }
  else { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){.e="); w_tm(g, rtid); w(g, ".e};\n") }
 
-emit_cleanups(g *CGen, base uint) uses alloc mem:
+emit_cleanups(g *CGen, base uint, skip_lid uint = ast.NO) uses alloc mem:
  i = g.clean.len
  while i > base:
-  i--
-  cl = g.clean[i]
+  i--; cl = g.clean[i]
   if cl.is_use:
+   if cl.lid != ast.NO && cl.lid == skip_lid: continue
    if cl.cfid != NO:
+    if cl.flag_lid != 0 { w(g, "if("); w_lv(g, cl.flag_lid - 1); wb(g, ')') }
     w(g, "qqf_"); wu(g, cl.cfid); wb(g, '(')
     if !cl.is_ptr: wb(g, '&')
     if cl.lid == ast.NO: w_tm(g, cl.s) else: w_lv(g, cl.lid)
@@ -81,39 +68,30 @@ emit_cleanups(g *CGen, base uint) uses alloc mem:
   else:
    saved = g.clean.len; tail = vec.with_cap<Cleanup>(saved - i)
    for k in i..saved: tail.push(g.clean[k])
-   g.clean.len = i
-   emit_block(g, cl.s, cl.n)
-   g.clean.len = i
+   g.clean.len = i; emit_block(g, cl.s, cl.n); g.clean.len = i
    for k..tail.len: g.clean.push(tail[k])
    tail.close()
 
 emit_block(g *CGen, s uint, n uint) uses alloc mem:
- base = g.clean.len
- w(g, "{\n")
+ base = g.clean.len; w(g, "{\n")
  for i..n: emit_stmt(g, g.sm.ctx.ids[s + i])
- emit_cleanups(g, base)
- g.clean.len = base
- w(g, "}\n")
+ emit_cleanups(g, base); g.clean.len = base; w(g, "}\n")
 
-emit_block_val(g *CGen, s uint, n uint, rk, rid uint, rty uint) uses alloc mem:
- base = g.clean.len
- w(g, "{\n")
+emit_block_val(g *CGen, s uint, n uint, rk, rid uint, rty uint, bbase uint = ast.NO) uses alloc mem:
+ base = if bbase != ast.NO: bbase else: g.clean.len; sk = ast.NO; w(g, "{\n")
  if n > 0:
   for i..n - 1: emit_stmt(g, g.sm.ctx.ids[s + i])
-  lsid = g.sm.ctx.ids[s + n - 1]
-  lst = g.sm.ctx.stmts[lsid]
+  lsid = g.sm.ctx.ids[s + n - 1]; lst = g.sm.ctx.stmts[lsid]
   if rty != tys.T_VOID && rk != 0:
    if lst.kind == SK_EXPR:
-    m = g.eb.len; emit_coerce(g, lst.a, rty)
+    sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, lst.a); m = g.eb.len; emit_coerce(g, lst.a, rty)
     if g.eb.len > m { w_rvar(g, rk, rid); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
    elif lst.kind == SK_IF: emit_if_val(g, lst.a, rk, rid, rty)
    elif lst.kind == SK_MATCH: emit_match_val(g, lst.a, lst.b, lst.c, rk, rid, rty)
    elif lst.kind == SK_TRUST: emit_block_val(g, lst.a, lst.b, rk, rid, rty)
    else: emit_stmt(g, lsid)
   else: emit_stmt(g, lsid)
- emit_cleanups(g, base)
- g.clean.len = base
- w(g, "}\n")
+ emit_cleanups(g, base, sk); g.clean.len = base; w(g, "}\n")
 
 _emit_invs(g *CGen, st Stmt):
  if g.release || st.f == 0: return
@@ -136,17 +114,16 @@ emit_stmt(g *CGen, sid uint) uses alloc mem:
    m = g.eb.len; emit_coerce(g, st.b, si.var_ty)
    w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '='); eb_flush(g, m); w(g, ";\n")
   else { w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); w(g, "={0};\n") }
-  return
- if k == SK_ASSIGN { _emit_assign(g, st, si); return }
+  push_imp(g, si.var_id, st.b != NO); return
+ if k == SK_ASSIGN { _emit_assign(g, sid, st, si); return }
  if k == SK_INCDEC:
   tt = g.sm.einfo[st.a].ty; t = g.sm.tys[tt]
   ml = g.eb.len; _pin_lval_eb(g, st.a, tt); nl = g.eb.len - ml
   if t.kind == tys.K_INT && !t.flag && t.a >= 32:
-   eb_span_w(g, ml, nl); w(g, if st.flag: "++;\n" else: "--;\n"); g.eb.len = ml; return
-  mr = g.eb.len; ewb(g, '1')
-  op = if st.flag: BO_ADD else: BO_SUB
+   eb_span_w(g, ml, nl); w(g, if st.flag: "++;\n" else: "--;\n"); g.eb.len = ml; emit_stmt_acts(g, sid); return
+  mr = g.eb.len; ewb(g, '1'); op = if st.flag: BO_ADD else: BO_SUB
   eb_span_w(g, ml, nl); wb(g, '='); w_bin_spans(g, op, tt, ml, nl, mr, 1); w(g, ";\n")
-  g.eb.len = ml; return
+  g.eb.len = ml; emit_stmt_acts(g, sid); return
  if k == SK_RETURN { _emit_return(g, st.a); return }
  if k == SK_FAIL { emit_fail_u(g, pool.fnv1a_32(st.s)); return }
  if k == SK_GUARD:
@@ -176,10 +153,11 @@ emit_stmt(g *CGen, sid uint) uses alloc mem:
    w(g, "if(!("); eb_flush(g, m); w(g, "))break;\n")
   base = g.clean.len; w(g, "{\n")
   if st.flag:
+   emit_stmt_acts(g, sid)
    w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '=')
    if g.sm.is_opt(ct) && g.sm.ty_size(si.var_ty) == 0 { w(g, "{0}") }
    else { w_tm(g, ctm); if g.sm.is_opt(ct): w(g, ".v") }
-   w(g, ";\n")
+   w(g, ";\n"); push_imp(g, si.var_id, true)
    if !g.release && st.f > 0 { _emit_invs(g, st); g.cont_lbl = g.lbl; g.lbl++ }
   for i..st.c: emit_stmt(g, g.sm.ctx.ids[st.b + i])
   emit_cleanups(g, base); g.clean.len = base
@@ -216,7 +194,7 @@ emit_stmt(g *CGen, sid uint) uses alloc mem:
  if k == SK_FOR_ITER { _emit_for_iter(g, st, si); return }
  if k == SK_TRUST { emit_block(g, st.a, st.b); return }
  if k == SK_MATCH { emit_match_val(g, st.a, st.b, st.c, 0, 0, tys.T_VOID); return }
- if k == SK_DEFER { g.clean.push(Cleanup{is_use=false is_ptr=false s=st.a n=st.b lid=0 cfid=NO}); return }
+ if k == SK_DEFER { emit_stmt_acts(g, sid); g.clean.push(Cleanup{is_use=false is_ptr=false s=st.a n=st.b lid=0 cfid=NO flag_lid=0}); return }
  if k == SK_WITH:
   if si.var_id != NO:
    m = g.eb.len; emit_expr(g, st.a)
@@ -225,22 +203,25 @@ emit_stmt(g *CGen, sid uint) uses alloc mem:
  if k == SK_USE:
   m = g.eb.len; emit_expr(g, st.a)
   w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '='); eb_flush(g, m); w(g, ";\n")
-  g.clean.push(Cleanup{is_use=true is_ptr=si.flag s=0 n=0 lid=si.var_id cfid=si.extra}); return
+  emit_stmt_acts(g, sid); g.clean.push(Cleanup{is_use=true is_ptr=si.flag s=0 n=0 lid=si.var_id cfid=si.extra flag_lid=0}); return
  if k == SK_UNPACK:
   m = g.eb.len; emit_expr(g, st.c)
   if si.var_id == NO || si.var_ty == NO || g.sm.tys[si.var_ty].kind != tys.K_STRUCT { g.eb.len = m; return }
-  tm = next_tmp(g)
-  w(g, cty(g, si.var_ty)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+  tm = next_tmp(g); w(g, cty(g, si.var_ty)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
   sti = g.sm.structs[g.sm.tys[si.var_ty].a]
   for j..si.extra:
-   ul = g.sm.tids[si.var_id + j]
-   if ul == NO: continue
-   sf = g.sm.sfields[sti.f_s + j]
-   is_decl = j < 64 && (si.var2_id & (1 << j)) != 0
+   ul = g.sm.tids[si.var_id + j]; if ul == NO: continue
+   sf = g.sm.sfields[sti.f_s + j]; is_decl = j < 64 && (si.var2_id & (1 << j)) != 0
+   ra = if is_decl: drop_plan.RepAct{lid=NO cfid=NO flag_lid=NO} else: drop_plan.rep_act(g.sm, sid, j)
+   if ra.lid != NO: emit_rep_drop(g, ra)
    if is_decl { w(g, cty(g, sf.ty)); wb(g, ' ') }
    w_lv(g, ul); wb(g, '=')
    if g.sm.ty_size(sf.ty) == 0 { if is_decl: w(g, "{0};\n") else { wb(g, '('); w(g, cty(g, sf.ty)); w(g, "){0};\n") } }
    else { w_tm(g, tm); w(g, ".qqm_"); w(g, sf.name); w(g, ";\n") }
+   if is_decl: push_imp(g, ul, true)
+   elif ra.flag_lid != NO: w_flag_set(g, ra.flag_lid, 1)
+  us, un = drop_plan.unp_drops_of(g.sm, sid)
+  for k..un { ud = g.sm.drops.unp_drops[us + k]; if ud.cfid != NO { w(g, "qqf_"); wu(g, ud.cfid); w(g, "(&"); w_tm(g, tm); w(g, ".qqm_"); w(g, g.sm.sfields[sti.f_s + ud.idx].name); w(g, ");\n") } }
 
 emit_opt_none_ret(g *CGen) uses alloc mem:
  f = g.sm.fns[g.cur_fn]; emit_cleanups(g, 0)
@@ -249,9 +230,9 @@ emit_opt_none_ret(g *CGen) uses alloc mem:
 _emit_return(g *CGen, eid uint):
  f = g.sm.fns[g.cur_fn]
  if eid != NO && f.ret != tys.T_VOID:
-  m = g.eb.len; emit_coerce(g, eid, f.ret); rt = next_tmp(g)
+  sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, eid); m = g.eb.len; emit_coerce(g, eid, f.ret); rt = next_tmp(g)
   wb(g, '{'); w(g, cty(g, f.ret)); wb(g, ' '); w_tm(g, rt); wb(g, '='); eb_flush(g, m); w(g, ";\n")
-  _emit_ens_ret(g, 2, rt, true); w(g, "}\n")
+  _emit_ens_ret(g, 2, rt, true, sk); w(g, "}\n")
  else:
   if !g.release && f.ens_n > 0:
    for i..f.ens_n { m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
@@ -268,7 +249,7 @@ _pin_lval_eb(g *CGen, eid, tt uint):
  w(g, cty(g, tt)); w(g, " *"); w_tm(g, lp); w(g, "=&("); eb_flush(g, m); w(g, ");\n")
  ew(g, "(*"); ew_tm(g, lp); ewb(g, ')')
 
-_emit_assign(g *CGen, st Stmt, si tys.StmtInfo):
+_emit_assign(g *CGen, sid uint, st Stmt, si tys.StmtInfo):
  te = g.sm.ctx.exprs[st.a]
  if te.kind == EK_IDENT && te.s == "_":
   m = g.eb.len; emit_expr(g, st.c)
@@ -276,13 +257,22 @@ _emit_assign(g *CGen, st Stmt, si tys.StmtInfo):
   return
  if si.is_new:
   m = g.eb.len; emit_coerce(g, st.c, si.var_ty)
-  w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '='); eb_flush(g, m); w(g, ";\n"); return
+  w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+  push_imp(g, si.var_id, true); return
  tt = g.sm.einfo[st.a].ty
  if g.sm.ty_size(tt) == 0:
   if !is_pure_expr(g, st.a) { m = g.eb.len; emit_expr(g, st.a); if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") } }
   m = g.eb.len; emit_coerce(g, st.c, tt); if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
-  return
+  emit_stmt_acts(g, sid); return
  ei = g.sm.einfo[st.a]
+ if st.b == AO_SET && te.kind == EK_IDENT && ei.rk == tys.RK_LOCAL:
+  ra = drop_plan.rep_act(g.sm, sid, 0)
+  if ra.lid != NO:
+   m = g.eb.len; emit_coerce(g, st.c, tt); rt = next_tmp(g)
+   wb(g, '{'); w(g, cty(g, tt)); wb(g, ' '); w_tm(g, rt); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+   emit_rep_drop(g, ra); w_lv(g, ra.lid); wb(g, '='); w_tm(g, rt); w(g, ";\n")
+   if ra.flag_lid != NO: w_flag_set(g, ra.flag_lid, 1)
+   w(g, "}\n"); return
  if te.kind == EK_IDENT && ei.rk == tys.RK_LOCAL && g.sm.tys[tt].kind == tys.K_INT && g.sm.tys[tt].a >= 32:
   if st.b == AO_ADD && _try_reassoc_add(g, ei.r1, tt, st.c): return
   if st.b == AO_SET:
@@ -293,24 +283,21 @@ _emit_assign(g *CGen, st Stmt, si tys.StmtInfo):
  ml = g.eb.len; _pin_lval_eb(g, st.a, tt); nl = g.eb.len - ml
  if st.b == AO_SET:
   mr = g.eb.len; emit_coerce(g, st.c, tt); nr = g.eb.len - mr
-  eb_span_w(g, ml, nl); wb(g, '='); eb_span_w(g, mr, nr); w(g, ";\n")
-  g.eb.len = ml; return
+  eb_span_w(g, ml, nl); wb(g, '='); eb_span_w(g, mr, nr); w(g, ";\n"); g.eb.len = ml; emit_stmt_acts(g, sid); return
  if st.b == AO_QQ:
   w(g, "if(!("); eb_span_w(g, ml, nl); w(g, ").ok){\n")
   ut = g.sm.unwrap_opt(tt); mr = g.eb.len; emit_coerce(g, st.c, ut); nr = g.eb.len - mr
   if g.sm.ty_size(ut) == 0 { w(g, "(void)("); eb_span_w(g, mr, nr); w(g, ");(") }
   else { wb(g, '('); eb_span_w(g, ml, nl); w(g, ").v="); eb_span_w(g, mr, nr); w(g, ";(") }
-  eb_span_w(g, ml, nl); w(g, ").ok=1;\n}\n")
-  g.eb.len = ml; return
+  eb_span_w(g, ml, nl); w(g, ").ok=1;\n}\n"); g.eb.len = ml; emit_stmt_acts(g, sid); return
  if st.b == AO_MAX || st.b == AO_MIN:
   mr = g.eb.len; emit_coerce(g, st.c, tt); nr = g.eb.len - mr; rt = next_tmp(g)
   wb(g, '{'); w(g, cty(g, tt)); wb(g, ' '); w_tm(g, rt); wb(g, '='); eb_span_w(g, mr, nr); w(g, ";if("); w_tm(g, rt)
   wb(g, if st.b == AO_MAX: '>' else: '<'); eb_span_w(g, ml, nl); wb(g, ')'); eb_span_w(g, ml, nl); wb(g, '='); w_tm(g, rt); w(g, ";}\n")
-  g.eb.len = ml; return
+  g.eb.len = ml; emit_stmt_acts(g, sid); return
  bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
  mr = g.eb.len; emit_expr(g, st.c); nr = g.eb.len - mr
- eb_span_w(g, ml, nl); wb(g, '='); w_bin_spans(g, bop, tt, ml, nl, mr, nr); w(g, ";\n")
- g.eb.len = ml
+ eb_span_w(g, ml, nl); wb(g, '='); w_bin_spans(g, bop, tt, ml, nl, mr, nr); w(g, ";\n"); g.eb.len = ml; emit_stmt_acts(g, sid)
 
 _emit_for_iter(g *CGen, st Stmt, si tys.StmtInfo):
  it_ty = g.sm.einfo[st.a].ty; m = g.eb.len; emit_expr(g, st.a); it_t = next_tmp(g)
@@ -341,54 +328,46 @@ _emit_for_iter(g *CGen, st Stmt, si tys.StmtInfo):
  g.lbase = olb; g.cont_lbl = ocl; g.cont_used = ocu
 
 emit_if_val(g *CGen, id uint, rk, rid uint, rty uint) uses alloc mem:
- d = g.sm.ctx.ifs[id]; w(g, "{\n")
- ct = g.sm.einfo[d.cond].ty
+ d = g.sm.ctx.ifs[id]; w(g, "{\n"); ct = g.sm.einfo[d.cond].ty; b0 = g.clean.len
  if d.has_bind:
   m = g.eb.len; emit_expr(g, d.cond); ctm = next_tmp(g)
-  w(g, cty(g, ct)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, m); w(g, ";\nif(")
-  w_truthy_tm(g, ctm, ct); w(g, "){\n")
-  vty = g.sm.if_ty[id]
-  w(g, cty(g, vty)); wb(g, ' '); w_lv(g, g.sm.if_var[id]); wb(g, '=')
-  if g.sm.is_opt(ct) && g.sm.ty_size(vty) == 0 { w(g, "{0}") }
-  else { w_tm(g, ctm); if g.sm.is_opt(ct): w(g, ".v") }
-  w(g, ";\n")
+  w(g, cty(g, ct)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, m); w(g, ";\nif("); w_truthy_tm(g, ctm, ct); w(g, "){\n")
+  fl = drop_plan.branch_act(g.sm, drop_plan.BR_IF, id); if fl != NO: w_flag_set(g, fl, 0)
+  vty = g.sm.if_ty[id]; vid = g.sm.if_var[id]; w(g, cty(g, vty)); wb(g, ' '); w_lv(g, vid); wb(g, '=')
+  if g.sm.is_opt(ct) && g.sm.ty_size(vty) == 0 { w(g, "{0}") } else { w_tm(g, ctm); if g.sm.is_opt(ct): w(g, ".v") }
+  w(g, ";\n"); push_imp(g, vid, true)
  else { m = g.eb.len; emit_cond(g, d.cond); w(g, "if("); eb_flush(g, m); w(g, "){\n") }
- emit_block_val(g, d.th_s, d.th_n, rk, rid, rty); wb(g, '}')
+ emit_block_val(g, d.th_s, d.th_n, rk, rid, rty, b0); wb(g, '}')
  for i..d.el_n:
-  eid = d.el_s + i; el = g.sm.ctx.elifs[eid]; w(g, "else{\n")
-  ect = g.sm.einfo[el.cond].ty
+  eid = d.el_s + i; el = g.sm.ctx.elifs[eid]; w(g, "else{\n"); ect = g.sm.einfo[el.cond].ty; eb0 = g.clean.len
   if el.has_bind:
    m = g.eb.len; emit_expr(g, el.cond); ctm = next_tmp(g)
-   w(g, cty(g, ect)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, m); w(g, ";\nif(")
-   w_truthy_tm(g, ctm, ect); w(g, "){\n")
-   vty = g.sm.elif_ty[eid]
-   w(g, cty(g, vty)); wb(g, ' '); w_lv(g, g.sm.elif_var[eid]); wb(g, '=')
-   if g.sm.is_opt(ect) && g.sm.ty_size(vty) == 0 { w(g, "{0}") }
-   else { w_tm(g, ctm); if g.sm.is_opt(ect): w(g, ".v") }
-   w(g, ";\n")
+   w(g, cty(g, ect)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, m); w(g, ";\nif("); w_truthy_tm(g, ctm, ect); w(g, "){\n")
+   fl = drop_plan.branch_act(g.sm, drop_plan.BR_ELIF, eid); if fl != NO: w_flag_set(g, fl, 0)
+   vty = g.sm.elif_ty[eid]; vid = g.sm.elif_var[eid]; w(g, cty(g, vty)); wb(g, ' '); w_lv(g, vid); wb(g, '=')
+   if g.sm.is_opt(ect) && g.sm.ty_size(vty) == 0 { w(g, "{0}") } else { w_tm(g, ctm); if g.sm.is_opt(ect): w(g, ".v") }
+   w(g, ";\n"); push_imp(g, vid, true)
   else { m = g.eb.len; emit_cond(g, el.cond); w(g, "if("); eb_flush(g, m); w(g, "){\n") }
-  emit_block_val(g, el.b_s, el.b_n, rk, rid, rty); wb(g, '}')
+  emit_block_val(g, el.b_s, el.b_n, rk, rid, rty, eb0); wb(g, '}')
  if d.eb_n > 0 { w(g, "else"); emit_block_val(g, d.eb_s, d.eb_n, rk, rid, rty) }
  for _i..d.el_n: wb(g, '}')
  w(g, "}\n")
 
 emit_match_val(g *CGen, scrut, a_s, a_n uint, rk, rid uint, rty uint) uses alloc mem:
- m = g.eb.len; emit_expr(g, scrut)
- sty = g.sm.einfo[scrut].ty
+ m = g.eb.len; emit_expr(g, scrut); sty = g.sm.einfo[scrut].ty
  deref = g.sm.is_ptr(sty) && g.sm.tys[g.sm.tys[sty].a].kind == tys.K_ENUM
  if deref: sty = g.sm.tys[sty].a
- st = next_tmp(g)
- wb(g, '{'); w(g, cty(g, sty)); wb(g, ' '); w_tm(g, st); wb(g, '=')
+ st = next_tmp(g); wb(g, '{'); w(g, cty(g, sty)); wb(g, ' '); w_tm(g, st); wb(g, '=')
  if deref { w(g, "(*("); eb_flush(g, m); w(g, "))") } else: eb_flush(g, m)
  w(g, ";\n")
  for i..a_n:
-  ar = g.sm.ctx.arms[a_s + i]
+  arm_idx = a_s + i; ar = g.sm.ctx.arms[arm_idx]; b0 = g.clean.len
   if i > 0: w(g, "else ")
   w(g, "if(")
   if ar.p_n == 0: wb(g, '0')
-  else:
-   for j..ar.p_n { if j > 0: w(g, "||"); _emit_pat_cond(g, st, sty, ar.p_s + j) }
+  else: for j..ar.p_n { if j > 0: w(g, "||"); _emit_pat_cond(g, st, sty, ar.p_s + j) }
   w(g, "){\n")
+  fl = drop_plan.branch_act(g.sm, drop_plan.BR_MATCH, arm_idx); if fl != NO: w_flag_set(g, fl, 0)
   if ar.p_n == 1:
    pi = g.sm.pinfo[ar.p_s]
    if pi.b_n > 0 && !pi.is_const:
@@ -396,11 +375,20 @@ emit_match_val(g *CGen, scrut, a_s, a_n uint, rk, rid uint, rty uint) uses alloc
      pb = g.sm.pbinds[pi.b_s + bi]
      if pb.var_id != NO:
       w(g, cty(g, pb.ty)); wb(g, ' '); w_lv(g, pb.var_id); wb(g, '=')
-      if g.sm.ty_size(pb.ty) == 0 { w(g, "{0};\n") }
-      else { w_tm(g, st); w(g, ".u.v"); wu(g, pi.vid); w(g, ".f"); wu(g, bi); w(g, ";\n") }
+      if g.sm.ty_size(pb.ty) == 0 { w(g, "{0};\n") } else { w_tm(g, st); w(g, ".u.v"); wu(g, pi.vid); w(g, ".f"); wu(g, bi); w(g, ";\n") }
+      push_imp(g, pb.var_id, true)
   elif ar.p_n > 1:
    _emit_or_binds(g, st, ar)
-  emit_block_val(g, ar.b_s, ar.b_n, rk, rid, rty); wb(g, '}')
+   pi0 = g.sm.pinfo[ar.p_s]
+   if !pi0.is_const { for bi..pi0.b_n { vid = g.sm.pbinds[pi0.b_s + bi].var_id; if vid != NO: push_imp(g, vid, true) } }
+  ms, mn = drop_plan.match_drops_of(g.sm, arm_idx)
+  for k..mn:
+   ud = g.sm.drops.unp_drops[ms + k]
+   if ud.cfid != NO:
+    vid = ud.idx >> 16; bi = ud.idx & 0xffff
+    if ar.p_n > 1 { w(g, "if("); w_tm(g, st); w(g, ".tag=="); wu(g, vid); w(g, "U)") }
+    w(g, "qqf_"); wu(g, ud.cfid); w(g, "(&"); w_tm(g, st); w(g, ".u.v"); wu(g, vid); w(g, ".f"); wu(g, bi); w(g, ");\n")
+  emit_block_val(g, ar.b_s, ar.b_n, rk, rid, rty, b0); wb(g, '}')
  w(g, "\n}\n")
 
 _emit_or_binds(g *CGen, st uint, ar MatchArm):

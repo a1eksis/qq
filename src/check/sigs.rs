@@ -73,6 +73,10 @@ impl Checked {
                             parts.push(format!("\"type_params\":{}", json_str_arr(type_params.iter().map(String::as_str))));
                         }
                         if !variants.is_empty() { parts.push(format!("\"variants\":{vs}")); }
+                        let payloads: Vec<_> = variants.iter().filter(|v| !v.fields.is_empty()).map(|v| {
+                            format!("{{{},\"fields\":[{}]}}", json_kv("name", &v.name), json_fields(&v.fields).join(","))
+                        }).collect();
+                        if !payloads.is_empty() { parts.push(format!("\"payloads\":[{}]", payloads.join(","))); }
                         enums.push(self.json_item(mi, name, &parts.join(",")));
                     }
                     Decl::Struct { name, type_params, packed, fields, .. } if !name.starts_with('_') => {
@@ -87,7 +91,7 @@ impl Checked {
                             }).collect()
                         } else {
                             parts.push(format!("\"type_params\":{}", json_str_arr(type_params.iter().map(String::as_str))));
-                            fields.iter().map(|f| json_param(&f.name, &fmt_type_expr(&f.ty), false)).collect()
+                            json_fields(fields)
                         };
                         if !fs.is_empty() { parts.push(format!("\"fields\":[{}]", fs.join(","))); }
                         structs.push(self.json_item(mi, name, &parts.join(",")));
@@ -386,6 +390,10 @@ fn json_str_arr<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 fn json_kv(k: &str, v: &str) -> String { format!("\"{k}\":\"{}\"", json_esc(v)) }
+fn json_fields(fields: &[FieldDecl]) -> Vec<String> {
+    fields.iter().map(|f| json_param(&f.name, &fmt_type_expr(&f.ty), false)).collect()
+}
+
 fn json_param(name: &str, ty: &str, uf: bool) -> String { format!("{{{},{}{}}}", json_kv("name", name), json_kv("ty", ty), if uf { ",\"use\":true" } else { "" }) }
 fn push_fn_tail<'a>(p: &mut Vec<String>, ps: &[String], ret: &str, errs: impl IntoIterator<Item = &'a str>, effs: impl IntoIterator<Item = &'a str>, trust: (bool, bool)) {
     if !ps.is_empty() { p.push(format!("\"params\":[{}]", ps.join(","))); }

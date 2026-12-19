@@ -50,10 +50,13 @@ _is_comment_only(line str) bool:
  while i < line.len && (line[i] == ' ' || line[i] == '\t'): i++
  i + 1 < line.len && line[i] == '/' && line[i + 1] == '/'
 
-_is_id_b(b byte) bool:
- ('a' <= b <= 'z') || ('A' <= b <= 'Z') || ('0' <= b <= '9') || b == '_'
+_is_id_start(b byte) bool:
+ ('a' <= b <= 'z') || ('A' <= b <= 'Z') || b == '_'
 
-// An identifier can follow an integer without space. Only its end must be a token boundary.
+_is_id_b(b byte) bool:
+ _is_id_start(b) || ('0' <= b <= '9')
+
+// An identifier can follow an integer without space, never another letter or `_`.
 has_name(src, name str) bool:
  // Bound the work for overlapping matches of long identifiers.
  if name.len==0 || name.len>=64: return str.contains(src,name)
@@ -62,7 +65,7 @@ has_name(src, name str) bool:
   pos=str.find(src[i..],name) else return false
   i+=pos
   end=i+name.len
-  if end==src.len || !_is_id_b(src[end]): return true
+  if (i==0 || !_is_id_start(src[i-1])) && (end==src.len || !_is_id_b(src[end])): return true
   i++
  false
 
@@ -138,11 +141,11 @@ find_sym(ctx *Ctx, query str, dense, json bool) Buf uses alloc:
 select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Buf uses alloc:
  sb = str.buf_new()
  if query.len == 0: return sb
+ use li = LineIdx{}
  for mi..ctx.mods.len:
   m = ctx.mods[mi]
   if m.file >= ctx.files.len: continue
   li_built = false
-  li = LineIdx{}
   fobj = ctx.files[m.file]
   for di..m.decl_n:
    dl = &ctx.decls[m.decl_s + di]
@@ -158,8 +161,7 @@ select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Bu
    if kind.len == 0: continue
    found.push(DeclId{mi m.decl_s+di})
    if !li_built:
-    li.close()
-    li = build_lines(fobj.src)
+    build_lines_into(fobj.src, &li)
     li_built = true
    l1 = dl.line
    next_l = if di + 1 < m.decl_n: ctx.decls[m.decl_s + di + 1].line else: 0
@@ -188,8 +190,7 @@ select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Bu
     sb.push(nm); sb.push(")\n")
     sb.push(code)
     if !has_nl: sb.push_byte('\n')
-   if budget>0 && sb.len>budget-4 { li.close(); return sb }
-  li.close()
+   if budget>0 && sb.len>budget-4: return sb
  sb
 
 /// Splits `q` into optional `(mod, qual, name)` (supporting `a`, `a.b`, `a.b.c`).

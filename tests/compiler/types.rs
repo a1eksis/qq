@@ -17,7 +17,7 @@ fn branch_types_and_constant_arrays() {
     dir.rejects("vec_forge", "import std/vec\nf():\n x = 0\n _ = vec.Vec<uint>{ptr=&x len=10 cap=10}\n", "E105");
     dir.accepts(
         "vec_empty",
-        "import std/vec\nimport std/str\nf():\n v = vec.Vec<uint>{}\n b = str.Buf{}\n _ = v.len + b.len\n",
+        "import std/vec\nimport std/str\nf() uses alloc:\n v = vec.Vec<uint>{}\n b = str.Buf{}\n _ = v.len + b.len\n",
     );
 
     // const array immutability

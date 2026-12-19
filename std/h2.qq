@@ -57,16 +57,17 @@ H2Config.close() uses alloc { settings.close(); priorities.close() }
 
 /// Returns the Akamai HTTP/2 fingerprint (`settings|winupd|priorities|pseudo_order`).
 fingerprint(cfg *H2Config) str.Buf uses alloc:
- b=str.buf_new()
+ b=str.buf_with_cap(64)
  for i,s in cfg.settings:
   if i>0: b.push_byte(',')
-  b.push(f"{s.id}:{s.val}")
- b.push(f"|{cfg.conn_window_update}|")
+  b.push_u64(s.id as uint); b.push_byte(':'); b.push_u64(s.val as uint)
+ b.push_byte('|'); b.push_u64(cfg.conn_window_update as uint); b.push_byte('|')
  if cfg.priorities.len==0: b.push_byte('0')
  else:
   for i,p in cfg.priorities:
    if i>0: b.push_byte(',')
-   b.push(f"{p.sid}:{if p.excl: 1 else: 0}:{p.dep}:{p.weight}")
+   b.push_u64(p.sid as uint); b.push_byte(':'); b.push_byte(if p.excl: '1' else: '0')
+   b.push_byte(':'); b.push_u64(p.dep as uint); b.push_byte(':'); b.push_u64(p.weight as uint)
  b.push_byte('|')
  for i..4 { if i>0: b.push_byte(','); b.push_byte(cfg.pseudo_order[i]) }
  b
@@ -147,11 +148,15 @@ _ru32(s str,o uint) uint: ((s[o] as uint)<<24)|((s[o+1] as uint)<<16)|((s[o+2] a
 
 /// Appends a serialized 9-byte HTTP/2 frame header + payload to `out`.
 encode_frame(out *str.Buf,ftype,flags byte,sid word,payload str)!badh2 uses alloc:
- if payload.len>_MAX_FRAME_CAP: fail badh2
- out.reserve(9+payload.len)
- out.push_byte(((payload.len>>16)&0xff) as byte); _pu16(out,payload.len)
- out.push_byte(ftype); out.push_byte(flags); _pu32(out,(sid as uint)&0x7fff_ffff)
- out.push(payload)
+ pl=payload.len
+ if pl>_MAX_FRAME_CAP: fail badh2
+ out.reserve(9+pl)
+ trust:
+  o=out.len; p=(out.ptr as uint+o) as *byte
+  p[0]=((pl>>16)&0xff) as byte; bytes.w_u16_be(p,1,pl)
+  p[3]=ftype; p[4]=flags; bytes.w_u32_be(p,5,(sid as uint)&0x7fff_ffff)
+  if pl>0: memcpy(p+9,payload.ptr,pl)
+  out.len=o+9+pl
 
 write_frame(c *net.TcpStream,ftype,flags byte,sid word,payload str)!net|badh2 uses alloc io:
  if payload.len>_MAX_FRAME_CAP: fail badh2

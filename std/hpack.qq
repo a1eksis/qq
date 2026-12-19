@@ -19,9 +19,21 @@ _st_blob() str: ":authority:methodGET:methodPOST:path/:path/index.html:schemehtt
 
 const _ST_END half[62]=[0,10,20,31,37,53,64,76,86,96,106,116,126,136,146,160,188,203,216,222,249,252,257,270,283,302,318,334,348,364,377,389,395,399,403,409,416,420,424,432,449,462,470,489,502,506,514,526,544,563,568,575,582,593,599,609,634,651,661,665,668,684]
 const _ST_VAL byte[17]=[0,0,3,4,1,11,4,5,3,3,3,3,3,3,3,0,13]
-// First-byte displacements hash the 52 distinct static names into 52 slots.
-const _OFFSET byte[32]=[0,0,0,16,5,5,18,0,14,29,0,0,19,8,0,0,10,0,33,40,2,10,7,35,0,0,9,0,0,0,0,0]
-const _NAME byte[52]=[28,46,42,41,25,39,54,4,43,51,45,37,59,22,38,57,20,27,58,26,19,32,1,2,6,35,29,21,50,31,60,48,23,55,36,47,61,18,8,30,40,44,33,17,34,16,24,56,15,53,49,52]
+// First-byte displacements hash the 52 distinct static names into 64 slots (zero division).
+const _OFFSET byte[32]=[0,0,0,1,0,9,0,0,23,0,0,0,16,18,0,0,7,0,4,31,1,1,59,5,0,0,2,0,0,0,0,0]
+const _NAME byte[64]=[21,57,0,0,0,0,46,54,0,33,0,0,0,0,48,58,43,37,31,0,34,1,50,4,59,53,25,30,32,41,55,45,49,20,24,23,22,2,6,28,18,44,19,52,17,42,16,38,39,47,15,35,8,51,27,60,26,56,61,36,0,0,40,29]
+
+// Direct 8-bit ASCII output table for canonical 5..8-bit codes (x < 254).
+const _HUF_B byte[256] = [
+ 48,48,48,48,48,48,48,48,49,49,49,49,49,49,49,49,50,50,50,50,50,50,50,50,97,97,97,97,97,97,97,97,
+ 99,99,99,99,99,99,99,99,101,101,101,101,101,101,101,101,105,105,105,105,105,105,105,105,111,111,111,111,111,111,111,111,
+ 115,115,115,115,115,115,115,115,116,116,116,116,116,116,116,116,32,32,32,32,37,37,37,37,45,45,45,45,46,46,46,46,
+ 47,47,47,47,51,51,51,51,52,52,52,52,53,53,53,53,54,54,54,54,55,55,55,55,56,56,56,56,57,57,57,57,
+ 61,61,61,61,65,65,65,65,95,95,95,95,98,98,98,98,100,100,100,100,102,102,102,102,103,103,103,103,104,104,104,104,
+ 108,108,108,108,109,109,109,109,110,110,110,110,112,112,112,112,114,114,114,114,117,117,117,117,58,58,66,66,67,67,68,68,
+ 69,69,70,70,71,71,72,72,73,73,74,74,75,75,76,76,77,77,78,78,79,79,80,80,81,81,82,82,83,83,84,84,
+ 85,85,86,86,87,87,89,89,106,106,107,107,113,113,118,118,119,119,120,120,121,121,122,122,38,42,44,59,88,90,0,0,
+]
 
 const _HUF_CNT byte[31] = [0,0,0,0,0,10,26,32,6,0,5,3,2,6,2,3,0,0,0,3,8,13,26,29,12,4,15,19,29,0,4]
 
@@ -62,9 +74,9 @@ static_val(idx uint) str:
 _name_idx(name str) uint:
  n=name.len
  if n==0||n>27: return 0
- slot=(n*10+(name[n-1] as uint)+(_OFFSET[name[0]&31] as uint))%52
+ slot=(n*9+(name[n-1] as uint)+(_OFFSET[name[0]&31] as uint))&63
  i=_NAME[slot] as uint
- if static_name(i)==name: i else: 0
+ if i!=0&&static_name(i)==name: i else: 0
 
 /// Encodes an RFC 7541 §5.1 integer with `prefix_bits` (1..=8) and high bits `first_mask`.
 enc_int(b *str.Buf,prefix_bits uint,first_mask byte,val uint) uses alloc:
@@ -166,34 +178,90 @@ DynTable.close() uses alloc { entries.close(); pool.close(); head=0; size=0; max
 
 const _DEFAULT_MAX_BYTES = 65536
 
+_le32(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
+_le64(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+
 _huf_dec(raw str,out *str.Buf,max_rem uint) bool uses alloc:
  start=out.len; out.reserve(if raw.len>max_rem/2: max_rem else: raw.len*2)
- i=0; bits=0; buf=0
  trust:
   rp=raw.ptr as const *byte; rn=raw.len
   optr=out.ptr; olen=start; ocap=out.cap; lim=start+max_rem
+  stop=if ocap<lim: ocap else: lim
+  hb=_HUF_B.ptr as const *byte
   hsym=_HUF_SYM.ptr as const *byte; hcnt=_HUF_CNT.ptr as const *byte
+  bp=0
+  while (bp>>3)+8<=rn&&olen+7<=stop:
+   buf=bswap64(_le64(rp,bp>>3))<<(bp&7)
+   x=buf>>56
+   if x<254:
+    nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
+    optr[olen]=hb[x]; buf<<=nb; bp+=nb; olen++
+    x=buf>>56
+    if x<254:
+     nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
+     optr[olen]=hb[x]; buf<<=nb; bp+=nb; olen++
+     x=buf>>56
+     if x<254:
+      nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
+      optr[olen]=hb[x]; buf<<=nb; bp+=nb; olen++
+      x=buf>>56
+      if x<254:
+       nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
+       optr[olen]=hb[x]; buf<<=nb; bp+=nb; olen++
+       x=buf>>56
+       if x<254:
+        nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
+        optr[olen]=hb[x]; buf<<=nb; bp+=nb; olen++
+        x=buf>>56
+        if x<254:
+         nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
+         optr[olen]=hb[x]; buf<<=nb; bp+=nb; olen++
+         x=buf>>56
+         if x<254:
+          nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
+          optr[olen]=hb[x]; bp+=nb; olen++
+          continue
+   // Decode one >=10-bit symbol right from `bp` and continue the fast loop.
+   if (bp>>3)+8>rn: break
+   buf=bswap64(_le64(rp,bp>>3))<<(bp&7)
+   n=10; first=1016; sym=74
+   while n<=30:
+    c=hcnt[n] as uint; code=buf>>(64-n)
+    if code<first+c { sym+=code-first; break }
+    sym+=c; first=(first+c)<<1; n++
+   if sym>=256 { out.len=olen; return false }
+   optr[olen]=hsym[sym]; olen++; bp+=n
+  // Tail (<8 input bytes remaining, or near output cap/limit).
+  i=bp>>3; sk=bp&7; buf=0; bits=0
+  if rn-i>=4 { buf=(bswap32(_le32(rp,i) as u32) as uint)<<32; bits=32; i+=4 }
+  while i<rn&&bits<56 { buf|=(rp[i] as uint)<<(56-bits); bits+=8; i++ }
+  buf<<=sk; bits-=sk
   while true:
-   while bits<30&&i<rn:
-    buf|=(rp[i] as uint)<<(56-bits); bits+=8; i++
+   if i==rn:
+    while bits>=8&&olen<stop:
+     x=buf>>56
+     if x>=254: break
+     n=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
+     optr[olen]=hb[x]; olen++; buf<<=n; bits-=n
+   else:
+    while bits<30&&i<rn { buf|=(rp[i] as uint)<<(56-bits); bits+=8; i++ }
    if bits==0 { out.len=olen; return true }
    if bits<=7&&(buf>>(64-bits))==(1<<bits)-1 { out.len=olen; return true }
-   x=buf>>56; n=0; sym=0
-   // Canonical 5..8-bit ranges cover the first 74 symbols.
-   if x<80 { n=5; sym=x>>3 }
-   elif x<184 { n=6; sym=(x>>2)-10 }
-   elif x<248 { n=7; sym=(x>>1)-56 }
-   elif x<254 { n=8; sym=x-180 }
+   x=buf>>56
+   if x<254:
+    n=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
+    if n>bits||olen>=lim { out.len=olen; return false }
+    if olen==ocap { out.len=olen; out.reserve(64); optr=out.ptr; ocap=out.cap; stop=if ocap<lim: ocap else: lim }
+    optr[olen]=hb[x]; olen++; buf<<=n; bits-=n
    else:
     n=10; first=1016; sym=74
     while n<=30:
      c=hcnt[n] as uint; code=buf>>(64-n)
      if code<first+c { sym+=code-first; break }
      sym+=c; first=(first+c)<<1; n++
-   if n>bits||sym>=256||olen>=lim { out.len=olen; return false }
-   if olen==ocap { out.len=olen; out.reserve(64); optr=out.ptr; ocap=out.cap }
-   optr[olen]=hsym[sym]; olen++
-   buf<<=n; bits-=n
+    if n>bits||sym>=256||olen>=lim { out.len=olen; return false }
+    if olen==ocap { out.len=olen; out.reserve(64); optr=out.ptr; ocap=out.cap; stop=if ocap<lim: ocap else: lim }
+    optr[olen]=hsym[sym]; olen++; buf<<=n; bits-=n
  true
 
 _dec_str(s str,pos *uint,out *str.Buf,rem uint) bool uses alloc:
@@ -230,7 +298,9 @@ _dec_block_inner(dt *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs
    updates++; continue
   if cnt>=max_hdrs: return false
   pair=(b&0x80)!=0; inc=(b&0xc0)==0x40
-  idx=dec_int(data,&pos,if pair: 7 elif inc: 6 else: 4) else return false
+  pb=if pair: 7 elif inc: 6 else: 4
+  mp=(1<<pb)-1; v=(b as uint)&mp
+  idx=if v<mp { pos++; v } else: dec_int(data,&pos,pb) else return false
   no=out.len; rem=max_bytes-(no-base); nl=0
   if idx>0:
    nl=_push_entry(dt,idx,pair,out,rem) else return false

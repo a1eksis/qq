@@ -212,7 +212,7 @@ emit_val(g *XGen, eid, dst uint) uses alloc mem:
   g.a.mov_ri64(R8, ex.s.len); g.a.store(RAX, 0, RCX, 8); g.a.store(RAX, 8, R8, 8); return
  if k == EK_FSTR { x64_call.emit_fstr(g, ex, ei, dst); return }
  if k == EK_NONE { d = if dst != 0: dst else: alloc_tmp_ty(g, ei.ty); emit_zero_fp(g, d, g.sm.ty_size(ei.ty)); fp_addr(g, RAX, d); return }
- if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); return }
+ if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); if k == EK_IDENT { emit_expr_acts(g, eid) }; return }
  if k == EK_UNARY:
   emit_val(g, ex.b, 0); it = g.sm.einfo[ex.b].ty
   if ex.a == UO_NOT { g.a.test_(RAX, RAX); g.a.setcc(CC_E, RAX); g.a.movzx8(RAX, RAX) }
@@ -226,7 +226,7 @@ emit_val(g *XGen, eid, dst uint) uses alloc mem:
  if k == EK_BINARY { _emit_bin(g, ex, ei.ty); return }
  if k == EK_CHAINED { _emit_chained(g, ex); return }
  if k == EK_IN { _emit_in(g, ex); return }
- if k == EK_CAST { emit_coerce(g, ex.b, ei.ty, dst); return }
+ if k == EK_CAST { emit_coerce(g, ex.b, ei.ty, dst); emit_expr_acts(g, eid); return }
  if k == EK_ADDROF { emit_addr(g, ex.a); if bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g); return }
  if k == EK_FIELD:
   if ei.rk == tys.RK_SLICE_LEN:
@@ -243,8 +243,8 @@ emit_val(g *XGen, eid, dst uint) uses alloc mem:
   return
  if k == EK_SLICE { _emit_slice(g, ex, ei.ty, dst); return }
  if k == EK_CALL { x64_call.emit_call(g, eid, ex, dst); return }
- if k == EK_STRUCT { _emit_struct(g, ex, ei, dst); return }
- if k == EK_ARRAY { _emit_array(g, ex, ei.ty, dst); return }
+ if k == EK_STRUCT { _emit_struct(g, ex, ei, dst); emit_expr_acts(g, eid); return }
+ if k == EK_ARRAY { _emit_array(g, ex, ei.ty, dst); emit_expr_acts(g, eid); return }
  if k == EK_IF:
   if ei.ty == tys.T_VOID { x64_stmt.emit_if_val(g, ex.a, 0, tys.T_VOID); return }
   if is_scalar(g.sm, ei.ty) { x64_stmt.emit_if_val(g, ex.a, VAL_RAX, ei.ty); return }
@@ -266,14 +266,14 @@ emit_val(g *XGen, eid, dst uint) uses alloc mem:
    if isz <= 0x7fffffff: g.a.load(RCX, RAX, isz as int, 1) else { add_const(g, R10, RAX, isz); g.a.load(RCX, R10, 0, 1) }
    g.a.test_(RCX, RCX); j_ok = g.a.jcc_rel32(CC_NE)
    x64_stmt.emit_default_ret(g); g.a.patch_here(j_ok)
-   if ei.ty == tys.T_VOID: return
+   if ei.ty == tys.T_VOID { emit_expr_acts(g, eid); return }
    if sc { ld_scalar(g, RAX, RAX, ei.ty) }
    elif dst != 0 { fp_addr(g, R10, dst); emit_copy(g, R10, RAX, isz); fp_addr(g, RAX, dst) }
-   return
+   emit_expr_acts(g, eid); return
   emit_val(g, ex.a, dst)
-  if !g.sm.einfo[ex.a].fallible: return
+  if !g.sm.einfo[ex.a].fallible { emit_expr_acts(g, eid); return }
   g.a.mov_rr32(RDX, RDX); g.a.test_(RDX, RDX); j_ok = g.a.jcc_rel32(CC_E)
-  x64_stmt.emit_fail_rdx(g); g.a.patch_here(j_ok); return
+  x64_stmt.emit_fail_rdx(g); g.a.patch_here(j_ok); emit_expr_acts(g, eid); return
  if k == EK_CATCH { _emit_catch(g, ex, ei, dst); return }
  if k == EK_COALESCE { _emit_coalesce(g, ex, ei.ty, dst); return }
 

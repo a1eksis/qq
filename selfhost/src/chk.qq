@@ -13,10 +13,10 @@ struct FnCtx:
  depth uint
  withs Vec<WithVar>
  next_lid, inf_ret uint
- has_inf, inf_ret_ca bool
+ has_inf, inf_ret_ca, has_callbacks, value_return bool
  raised Vec<str>
  eff, decl_eff, drop_eff, loop_d, trust_n uint
- report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, in_probe bool
+ report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, in_probe bool
  ret_lid uint
  cg_head, eff_head Vec<uint>
  cg_edges Vec<CgEdge>
@@ -68,18 +68,13 @@ FnCtx.record_call(callee uint,drop bool=false) uses alloc mem:
 FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
  scopes.len = 0; depth = 0; withs.len = 0
- next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false
+ next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false; value_return = false; discard_tail = false
  raised.len = 0; eff = 0; drop_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO
  in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; trust_n = 0
 
-FnCtx.close() uses alloc:
- scopes.close(); withs.close(); raised.close()
- cg_head.close(); cg_edges.close(); eff_head.close(); eff_edges.close(); cg_seen.close(); eff_seen.close()
-
+FnCtx.close() uses alloc { scopes.close(); withs.close(); raised.close(); cg_head.close(); cg_edges.close(); eff_head.close(); eff_edges.close(); cg_seen.close(); eff_seen.close() }
 check(ctx *Ctx) Sema uses alloc mem io: check_ex(ctx,false,false,false,0)
-check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint) Sema uses alloc mem io:
- sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit)
- sm
+check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint) Sema uses alloc mem io { sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit); sm }
 
 check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint) uses alloc mem io:
  coll.reg_mods(sm); coll.reg_shells(sm); coll.resolve_aliases(sm)
@@ -104,13 +99,17 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint) uses a
    if any_mono || fi >= saw_diag.len || saw_diag[fi] != 0: _=_check_fn(&fc, fi)
    else:
     f = fc.sm.fns[fi]
-    if !f.is_priv && !f.is_test { ec = if f.is_mono && f.sub_n > 0: f.inf_eff & (~f.drop_eff) else: f.inf_eff; miss = (ec & (~f.decl_eff)) & EFF_ENF; if miss != 0: _report_miss_eff(fc.sm, fi, miss) }
+    if !f.is_priv && !f.is_test { ec = if f.is_mono && f.sub_n > 0: f.inf_eff & (~f.drop_eff) else: f.inf_eff; miss = (ec & (~f.decl_eff)) & EFF_ENF; if miss != 0: report_miss_eff(fc.sm, fi, miss) }
    fi++
   _=coll.step_mono_se(fc.sm, ms0, me0, true)
   if layout.valid(fc.sm, pending):
-   drop_plan.materialize_bodies(fc.sm)
-   safety.check_safety_cg(fc.sm, &fc.cg_head, &fc.cg_edges, warn_leaks, freestanding); safety_stack.check_stack_limit(fc.sm, has_sl, stack_limit)
+   safety.check_safety_cg(fc.sm, &fc.cg_head, &fc.cg_edges, warn_leaks, false)
+   drop_plan.finalize_implicit_drops(&fc); drop_plan.materialize_bodies(fc.sm)
+   check_freestanding(fc.sm, freestanding); safety_stack.check_stack_limit(fc.sm, has_sl, stack_limit)
  saw_diag.close(); fc.close()
+
+check_new_fns(fc *FnCtx, from uint) uses alloc mem io:
+ i = from; while i < fc.sm.fns.len { if !drop_plan.is_helper(fc.sm, i): _=_check_fn(fc, i); i++ }
 
 _record_rev(sm *Sema, revs *Vec<uint>, idx, fi, ln, col uint, old_sil bool) bool uses alloc mem io:
  n = sm.globals.len + sm.fns.len; while revs.len < n: revs.push(0)
@@ -147,13 +146,14 @@ _infer_bodies(fc *FnCtx, saw_diag *Vec<byte>) bool uses alloc mem io:
      sm.globals[gi].ty = gt
      if !_record_rev(sm, &revs, gi, g.file, g.line, g.col, fc.old_sil): return false
      chg = true
-  if chg && next != 0 { for di..dirty.len: dirty[di] = 1; next = 0 }
+  if chg && next != 0 { for di..dirty.len: dirty[di] = 1; pending.len = 0; next = 0 }
   if has_ext: _check_externs(fc, false)
   while next < sm.fns.len || phead < pending.len:
    while dirty.len < sm.fns.len: dirty.push(1)
    while saw_diag.len < sm.fns.len: saw_diag.push(0)
    fi = if next < sm.fns.len { next++; next - 1 } else { phead++; pending[phead - 1] }
    dirty[fi] = 0; pe = sm.ctx.errs; d0 = sm.ctx.diags.len; sm.mono_limit_hit = false
+   sm.fns[fi].pending_global=false
    if _check_fn(fc, fi):
     f0 = sm.fns[fi]
     if !_record_rev(sm, &revs, ng + fi, f0.file, f0.line, f0.col, fc.old_sil): return false
@@ -162,7 +162,7 @@ _infer_bodies(fc *FnCtx, saw_diag *Vec<byte>) bool uses alloc mem io:
    saw_diag[fi] = if fc.need_rep || se > 0 || sm.mono_limit_hit: 1 else: 0
    sm.ctx.errs = pe + nd
   pending.len = 0; phead = 0
-  if !roots || !chg: return true
+  if (!roots || !chg) && !infer.resume_callbacks(fc,&dirty,&pending): return true
 
 _new_fctx(sm *Sema) FnCtx uses alloc mem:
  nf = sm.fns.len; cap_m = if nf > 64: nf * 4 else: 0
@@ -222,7 +222,7 @@ _report_miss_errs(sm *Sema, fid uint, raised *Vec<str>):
   err_fix_at(sm.ctx,"E104",f.file,f.line,f.col,msg,FX_ADD_ERR,fd.err_at as uint,ms)
  else: err_code(sm.ctx,"E104",f.file,f.line,f.col,msg)
 
-_report_miss_eff(sm *Sema, fid uint, miss uint):
+report_miss_eff(sm *Sema, fid uint, miss uint) uses alloc mem io:
  f = sm.fns[fid]; ms = fmt_eff(&sm.ctx.sp, miss)
  hint = if (miss & EFF_MEM) != 0 && cexpr.stmts_mutate_vb_len(sm, f.module, f.body_s, f.body_n): " (use .truncate() or .clear())" else: ""
  msg = pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' performs undeclared effect(s): "), ms, hint)
@@ -252,6 +252,8 @@ _check_fn(fc *FnCtx, fid uint) bool:
  fc.in_inf_ret_tail = false
  chg = false
  if f.ret_inf:
+  if tail==T_VOID && !fc.value_return && infer.void_tail(sm.ctx,f.body_s,f.body_n):
+   sm.fns[fid].settled_void=true
   if tail != T_VOID && tail != T_ERR:
    merge_inf_ret(fc, tail, f.body_s, f.body_n, f.file, f.line, f.col)
   if fc.has_inf && fc.inf_ret != T_ERR && fc.inf_ret != sm.fns[fid].ret { sm.fns[fid].ret = fc.inf_ret; chg = true }
@@ -282,7 +284,7 @@ _check_fn(fc *FnCtx, fid uint) bool:
   else: _report_miss_errs(sm, fid, &fc.raised)
  if !fc.in_fp && !f.is_priv && !f.is_test:
   miss = (fc.eff & (~f.decl_eff)) & EFF_ENF
-  if miss != 0: _report_miss_eff(sm, fid, miss)
+  if miss != 0: report_miss_eff(sm, fid, miss)
  if fc.has_trust && !sm.fns.ptr[fid].has_trust: sm.fns.ptr[fid].has_trust = true
  sm.fns.ptr[fid].has_arena_trust = fc.has_arena_trust; sm.fns.ptr[fid].trust_n = fc.trust_n; sm.fns.ptr[fid].nlocals = fc.next_lid; sm.fns.ptr[fid].ret_lid = fc.ret_lid
  sm.mono_depth = prev_md
@@ -305,7 +307,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  ctx = fc.sm.ctx; k = ctx.stmts[sid].kind
  if k == SK_EXPR:
   sa = ctx.stmts[sid].a
-  t = cexpr.check_expr_m(fc, sa, tail_exp, if tail_exp == NO && !fc.in_inf_ret_tail: 8 else: 0)
+  t = cexpr.check_expr_m(fc, sa, tail_exp, if fc.discard_tail || (tail_exp == NO && !fc.in_inf_ret_tail): 8 else: 0)
   if tail_exp != NO && t != T_VOID && t != T_ERR: return ccall.check_iface_box(fc, sa, t, tail_exp, ctx.stmts[sid].file, ctx.stmts[sid].line, ctx.stmts[sid].col)
   return t
  if k == SK_IF: return check_if(fc, ctx.stmts[sid].a, tail_exp, false)
@@ -398,6 +400,7 @@ _check_ret(fc *FnCtx, eid, fi, ln, col uint):
  if eid == NO:
   if fc.report && !f.ret_inf && f.ret != T_VOID && f.ret != T_ERR: err_code(fc.sm.ctx, "E116", f.file, f.line, f.col, "missing return value")
   return
+ fc.value_return=true
  exp = if f.ret_inf: NO else: f.ret
  vt = cexpr.check_expr(fc, eid, exp); ex = fc.sm.ctx.exprs[eid]
  if exp != NO: _=ccall.check_iface_box(fc, eid, vt, exp, ex.file, ex.line, ex.col)

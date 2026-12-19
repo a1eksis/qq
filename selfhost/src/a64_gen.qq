@@ -1,7 +1,7 @@
 /// Direct AST-to-AArch64 Mach-O backend driver, frame/slot helpers, and entry point.
 
 import a64_asm.*; import a64_linux.*; import ast.*
-struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid uint
+struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid, flag_lid uint
 struct LoopCtx: brk_s, cnt_s, cbase uint
 struct SroaLoc: lid, pt, w, n uint, fidx_off, ty_flid uint[12]
 
@@ -98,15 +98,9 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked bool) A
  if init_fix != NO: g.a.words[init_fix] = encode_bl((g.init_pos as int) - (init_fix as int))
  g
 
-_close_gen(g *AGen):
- g.a.close(); g.ro.close(); g.ro_map.close()
- g.glob_off.close(); g.fn_pos.close(); g.ca_off.close(); g.loc_off.close(); g.loc_ty.close()
- g.loc_reg.close(); g.loc_wt.close(); g.loc_nopin.close(); g.sp_ptr.close(); g.sp_len.close(); g.sc_s.close(); g.sc_e.close(); g.sc_cpts.close(); g.sc_wpts.close(); g.sc_spb.close()
- g.clean.close(); g.loops.close(); g.sroa.close(); g.brks.close(); g.cnts.close(); g.scr.close(); g.brs.close(); g.crc_stubs.close(); g.ep_patches.close(); g.ep_brs.close(); g.trap_brs.close(); g.elid.close(); g.ty_sz.close(); g.ty_sc.close(); g.peep_ts.close(); g.peep_mp.close(); g.peep_b.close()
-
 emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf uses alloc mem:
  g = _emit_body(sm, entry, release, is_test, false, unchecked)
- if g.has_err || g.a.overflow { _close_gen(&g); return str.buf_new() }
+ if g.has_err || g.a.overflow { drop_val(&g); return str.buf_new() }
  imps = vec.new<str>()
  need_fmt = is_test || (entry != NO && sm.fns[entry].fallible)
  rt = a64_rt.emit_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, &imps, &g.ro)
@@ -148,27 +142,26 @@ emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf us
  cp = g.a.words.ptr as const *byte
  out = if g.has_err || g.a.overflow: str.buf_new() else: a64_macho.build_macho(&lay, cp, code_len, &g.ro, &sorted, rt.data_sz, lay.code_off + main_pos * 4)
  sym_map.close(); sorted.close(); imps.close()
- rt.rt_pos.close(); rt.rt_imp.close()
- _close_gen(&g)
+ drop_val(&rt); drop_val(&g)
  out
 
 emit_linux_elf_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) LinkOut uses alloc mem:
  g = _emit_body(sm, entry, release, is_test, false, unchecked)
- if g.has_err || g.a.overflow { _close_gen(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
+ if g.has_err || g.a.overflow { drop_val(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
  need_fmt = is_test || (entry != NO && sm.fns[entry].fallible)
  lrt = emit_linux_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, &g.ro)
- if !lrt.ok { lrt.rt.rt_pos.close(); lrt.rt.rt_imp.close(); _close_gen(&g); return LinkOut{ok=false err=lrt.err buf=str.buf_new()} }
+ if !lrt.ok { em = lrt.err; drop_val(&lrt); drop_val(&g); return LinkOut{ok=false err=em buf=str.buf_new()} }
  imps = vec.new<str>(); main_pos = _emit_main(&g, entry, is_test, true, lrt.rt.argc_off, lrt.rt.fmt_pos, NO, &imps); imps.close()
  need_hwc_rt = (g.rt_used & ((1 << a64_rt.RT_CRC32_SW) | (1 << a64_rt.RT_SHA256_BLOCK))) != 0
  start_pos = emit_start(&g.a, lrt.rt.argc_off, if need_hwc_rt: g.hwc_off else: NO, main_pos)
  out = link_elf64(&g.a, &g.fn_pos, &lrt.rt, &g.ro, start_pos * 4)
- lrt.rt.rt_pos.close(); lrt.rt.rt_imp.close(); _close_gen(&g)
+ drop_val(&lrt); drop_val(&g)
  out
 
 emit_raw_ex(sm *tys.Sema, entry uint, release, unchecked bool) LinkOut uses alloc mem:
  g = _emit_body(sm, entry, release, false, true, unchecked)
- if g.has_err || g.a.overflow { _close_gen(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
- out = link_raw(&g.a, &g.fn_pos, &g.ro, g.glob_sz); _close_gen(&g); out
+ if g.has_err || g.a.overflow { drop_val(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
+ out = link_raw(&g.a, &g.fn_pos, &g.ro, g.glob_sz); drop_val(&g); out
 
 _ext_sym(sm *tys.Sema, xid uint) str:
  lnk = sm.externs[xid].link
@@ -235,6 +228,15 @@ st_loc(g *AGen, rs, lid, ty uint) uses alloc:
  if r != 0 { mov_norm(g, r, rs, ty); return }
  st_fp_scalar(g, rs, g.loc_off[lid], ty)
 st_param_loc(g *AGen, rs, lid, ty uint) uses alloc { r = g.loc_reg[lid]; if r != 0: g.a.mov_reg(r, rs) else: st_fp_scalar(g, rs, g.loc_off[lid], ty) }
+set_drop_flag(g *AGen, fl uint, val byte) uses alloc { if fl != NO { g.a.movz(17, val as uint, 0); st_fp_scalar(g, 17, g.loc_off[fl], tys.T_BOOL) } }
+emit_expr_acts(g *AGen, eid uint) uses alloc { s, n = drop_plan.expr_acts(g.sm, eid); for i..n { a = g.sm.drops.flag_acts[s + i]; set_drop_flag(g, a.flag_lid, a.val) } }
+emit_stmt_acts(g *AGen, sid uint) uses alloc { s, n = drop_plan.stmt_acts(g.sm, sid); for i..n { a = g.sm.drops.flag_acts[s + i]; set_drop_flag(g, a.flag_lid, a.val) } }
+push_imp(g *AGen, lid uint, init_live bool) uses alloc:
+ if g.cur_fn == NO: return
+ ld = drop_plan.loc_drop(g.sm, g.cur_fn, lid)
+ if ld.kind == drop_plan.DROP_NONE || ld.cfid == NO: return
+ if ld.flag_lid != NO: set_drop_flag(g, ld.flag_lid, if init_live: 1 else: 0)
+ g.clean.push(Cleanup{is_use=true is_ptr=false s=0 n=0 lid=lid cfid=ld.cfid flag_lid=if ld.flag_lid != NO: ld.flag_lid + 1 else: 0})
 
 ld_self(g *AGen, rt uint) uses alloc { if g.self_reg != 0 { if g.self_reg != rt: g.a.mov_reg(rt, g.self_reg) } else: ld64_fp(g, rt, g.self_off) }
 st_self(g *AGen, rs uint) uses alloc { if g.self_reg != 0 { if g.self_reg != rs: g.a.mov_reg(g.self_reg, rs) } else: st64_fp(g, rs, g.self_off) }
@@ -311,10 +313,11 @@ _emit_fn(g *AGen, fid uint):
  g.cur_fn = fid; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false
  g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.sp_ptr.clear(); g.sp_len.clear()
  if a64_inl.is_bitcast_fn(g.sm, fid) { if ty_size_c(g, f.ret) == 4 { if g.sm.is_signed(f.ret): g.a.sxtw(0, 0) else: g.a.mov32(0, 0) }; g.a.ret(); return }
- if a64_tco.try_emit_shrinkwrap(g, fid) || a64_peep.try_emit_tiny_leaf(g, fid) || a64_opt5.try_emit_cold_guard(g, fid): return
+ has_dr = drop_plan.fn_has_drops(g.sm, fid)
+ if !has_dr && (a64_tco.try_emit_shrinkwrap(g, fid) || a64_peep.try_emit_tiny_leaf(g, fid) || a64_opt5.try_emit_cold_guard(g, fid)): return
  a64_reg.plan_fn(g, fid)
  g.tco_pos = NO; g.tco_acc_reg = 0
- tk = a64_tco.plan_tco(g, fid)
+ tk = if has_dr: 0 else: a64_tco.plan_tco(g, fid)
  if tk == 2 { g.tco_acc_reg = 19 + g.n_saved; g.n_saved++; g.tco_pos = 0 }
  elif tk == 1: g.tco_pos = 0
  a64_opt3.assign_hoisted(g)
@@ -344,7 +347,7 @@ _emit_fn(g *AGen, fid uint):
  no_fp = (g.leaf_mask & 4096) == 0 && g.tmax == base_sz && nslots_in <= 8
  try_fl = no_fp && (g.leaf_mask & 64) != 0 && g.n_saved == 0 && g.tco_pos == NO && g.hwc_reg == 0
  try_csp = no_fp && !try_fl; try_lcsp = try_csp && (g.leaf_mask & 64) != 0 && g.n_saved > 0 && g.hwc_reg == 0
- pre_skip = if !try_fl: a64_tco.try_emit_pre_guards(g, fid) else: 0
+ pre_skip = if !try_fl && !has_dr: a64_tco.try_emit_pre_guards(g, fid) else: 0
  sw = g.a.words.len; sf = g.a.fixups.len; st_tr = g.trap_brs.len; sov = g.a.overflow; serr = g.has_err; sv_tco = g.tco_pos
  for pass..3:
   g.frameless = try_fl && pass == 0; g.compact_sp = !g.frameless && try_csp; g.used_fp = false; g.bail_fp = false; g.shared_ep = !g.frameless

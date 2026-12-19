@@ -5,13 +5,24 @@ struct SigsOpts: no_deps, no_std, layout, lines, json, only_pub bool, root_mod s
 struct LineIdx: offs Vec<uint>, nlines uint
 LineIdx.close() uses alloc: offs.close()
 
+/// Populates 0-based byte-start offsets for every line in `src`, reusing `li.offs`.
+build_lines_into(src str, li *LineIdx) uses alloc:
+ li.offs.clear()
+ need = src.len / 32 + 4
+ if li.offs.cap < need: li.offs.reserve(need - li.offs.cap)
+ li.offs.push(0)
+ pos = 0
+ while pos < src.len:
+  off = str.index_of_byte(src[pos..], '\n') else break
+  pos += off + 1
+  li.offs.push(pos)
+ li.nlines = if src.len == 0: 0 elif src[src.len - 1] == '\n': li.offs.len - 1 else: li.offs.len
+
 /// Builds 0-based byte-start offsets for every line in `src` (single O(N) pass).
 build_lines(src str) LineIdx uses alloc:
- offs = vec.with_cap<uint>(src.len / 32 + 4); offs.push(0)
- for i..src.len:
-  if src[i] == '\n': offs.push(i + 1)
- nl = if src.len == 0: 0 elif src[src.len - 1] == '\n': offs.len - 1 else: offs.len
- LineIdx{=offs nlines=nl}
+ li = LineIdx{offs=vec.with_cap<uint>(src.len / 32 + 4)}
+ build_lines_into(src, &li)
+ li
 
 /// Returns the 1-based line `ln` without its trailing `\n` or `\r\n`.
 get_line(src str, li const *LineIdx, ln uint) str:
@@ -384,6 +395,7 @@ _j_decls(sm *Sema, mi uint, m Mod, opts SigsOpts, sb *Buf):
    if ei.is_tagged: sb.push(",\"tagged\":true")
    if opts.layout { sb.push(",\"size\":"); sb.push_u64(ei.size); sb.push(",\"align\":"); sb.push_u64(ei.align) }
    if ei.v_n > 0 { sb.push(",\"variants\":["); for i..ei.v_n { if i > 0: sb.push_byte(','); push_jstr(sb, sm.evars[ei.v_s + i].name) }; sb.push_byte(']') }
+   if ei.is_tagged: doc.j_payloads(sm.ctx,dl,sb)
    jline(sb, dl.line, opts.lines); sb.push_byte('}')
  if se: sb.push_byte(']')
  for di..m.decl_n:

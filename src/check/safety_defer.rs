@@ -12,6 +12,7 @@ pub(super) type RetSnap = (Span, ExprId, OwnerPair, Vec<VarId>, Option<usize>);
 
 #[derive(Clone)]
 pub(super) enum Cleanup {
+    Implicit(VarId),
     Raii { cid: ExprId, bind_vid: VarId, ty: TyId, targets: Vec<(VarId, String)>, span: Span },
     Defer {
         sid: StmtId,
@@ -23,14 +24,14 @@ pub(super) enum Cleanup {
     },
 }
 
-pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool, warn_leaks: bool) -> SCtx {
+pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool) -> SCtx {
     SCtx {
-        decl_vids: FxMap::default(), vid_name: Vec::new(), scopes: vec![FxMap::default()],
+        auto: Default::default(), decl_vids: FxMap::default(), vid_name: Vec::new(), scopes: vec![FxMap::default()],
         self_vid: None, cap_vids: Vec::new(), params: FxMap::default(), with_roots: FxMap::default(),
-        esc_ret, in_trust: false, fn_has_mem, skip_send, warn_leaks,
+        esc_ret, in_trust: false, fn_has_mem, skip_send,
         loops: Vec::new(), iter_owners: Vec::new(), match_owners: Vec::new(), index_roots: Vec::new(), cleanups: Vec::new(),
-        tail_owners: FxMap::default(), ret_snap: None, defer_base: 0, owned_scopes: Vec::new(),
-        seen_owned: FxSet::default(), seen_e114: FxSet::default(), seen_e122: FxSet::default(), seen_e123: FxSet::default(),
+        tail_owners: FxMap::default(), ret_snap: None, defer_base: 0,
+        seen_e114: FxSet::default(), seen_e122: FxSet::default(), seen_e123: FxSet::default(),
         seen_e130: FxSet::default(), seen_e131: FxSet::default(), seen_e132: FxSet::default(), seen_e134: FxSet::default(),
     }
 }
@@ -50,18 +51,31 @@ pub(super) fn merge_ret_snap(dst: &mut Option<RetSnap>, src: Option<RetSnap>) {
 
 impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn register_raii(&self, arena: &Arena, sid: StmtId, bind_vid: VarId, value: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
+    pub(super) fn register_raii(&mut self, arena: &Arena, sid: StmtId, bind_vid: VarId, value: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
         if !self.stmt_close.contains_key(&sid) { return; }
         let ptr = self.is_ty(value, |t| matches!(t, Ty::Ptr { .. }));
         let targets = if ptr { self.snapshot_raii_targets(arena, value, sum, sc, st) } else { Vec::new() };
+        if targets.len() > 1 { self.check_close_roots(sc, st, value, span, targets.iter().map(|t| t.0)); }
         if (!ptr || !targets.is_empty()) && let Some(top) = sc.cleanups.last_mut() {
-            top.push(Cleanup::Raii { cid: ExprId(sid.0 | (1 << 29)), bind_vid, ty: self.expr_ty[value.0 as usize], targets, span });
+            // Transfer responsibility as soon as the initializer succeeds.
+            top.push(Cleanup::Raii { cid: value, bind_vid, ty: self.expr_ty[value.0 as usize], targets, span });
         }
     }
 
     fn snapshot_raii_targets(&self, arena: &Arena, target: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Vec<(VarId, String)> {
         if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&target) && let Some(&v) = sc.cap_vids.get(*ci) {
             return vec![(v, String::new())];
+        }
+        if !st.live.is_empty() && self.is_ty(target, |t| matches!(t, Ty::Ptr { .. })) {
+            let roots = self.pointer_values(arena, target, sum, sc, st);
+            if !roots.is_empty() {
+                let mut targets = Vec::new();
+                for (v, _, via) in roots {
+                    let item = (v, via.map_or_else(String::new, |p| p.path.clone()));
+                    if !targets.contains(&item) { targets.push(item); }
+                }
+                return targets;
+            }
         }
         if let Some((vid, path)) = self.extract_var_path(arena, target, sc) {
             let is_ptr = path.is_empty() && self.is_ty(target, |t| matches!(t, Ty::Ptr { .. }));
@@ -132,7 +146,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_cleanup_borrow(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, vid: VarId, ty: TyId, id: ExprId, span: Span, sum: &SafetySummaries, whole: bool) {
+    pub(super) fn check_cleanup_borrow(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, vid: VarId, ty: TyId, id: ExprId, span: Span, sum: &SafetySummaries, whole: bool) {
         if let Some(&owner) = st.invalidated.get(&vid) {
             if whole && self.drops_no_views(ty) { return; }
             if super::safety_util::is_send_ty(&self.types, self.mod_meta(), ty, &mut Vec::new()) { return; }
@@ -156,6 +170,7 @@ impl Checker<'_> {
 
     fn run_cleanup_item(&mut self, arena: &Arena, item: &Cleanup, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
         match item {
+            Cleanup::Implicit(v) => self.drop_local(arena, sc, st, sum, *v, None),
             Cleanup::Raii { cid, bind_vid, ty, targets, span } => {
                 st.raii.remove(bind_vid);
                 let inner = match *self.types.get(*ty) { Ty::Ptr { inner, .. } => inner, _ => *ty };
@@ -175,11 +190,10 @@ impl Checker<'_> {
             Cleanup::Defer { sid, scopes, with_roots, in_trust, managed, managed_paths } => {
                 for v in managed { st.deferred.remove(v); }
                 for mp in managed_paths { st.deferred_paths.remove(mp); }
-                let (os, ow, ot, ol, od) = (
+                let (os, ow, ot, od) = (
                     std::mem::replace(&mut sc.scopes, scopes.clone()),
                     std::mem::replace(&mut sc.with_roots, with_roots.clone()),
                     std::mem::replace(&mut sc.in_trust, *in_trust),
-                    std::mem::replace(&mut sc.warn_leaks, false),
                     std::mem::replace(&mut st.diverged, false),
                 );
                 let outer = std::mem::replace(&mut sc.defer_base, sc.cleanups.len());
@@ -188,7 +202,7 @@ impl Checker<'_> {
                     self.safety_block(arena, body, sum, sc, st, false, false, &mut dfe);
                 }
                 sc.defer_base = outer;
-                (sc.scopes, sc.with_roots, sc.in_trust, sc.warn_leaks, st.diverged) = (os, ow, ot, ol, od);
+                (sc.scopes, sc.with_roots, sc.in_trust, st.diverged) = (os, ow, ot, od);
             }
         }
     }
@@ -256,9 +270,21 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_cleanups_checking_ret(&mut self, arena: &Arena, from_depth: usize, snap: Option<&RetSnap>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
         if from_depth >= sc.cleanups.len() || sc.cleanups[from_depth..].iter().all(Vec::is_empty) { return; }
+        // A move can invalidate a view already packed with its owner. No cleanup ran to invalidate it.
+        if snap.is_some() && sc.cleanups[from_depth..].iter().flatten().all(|c| {
+            matches!(c, Cleanup::Implicit(v) if st.live.get(v).is_none_or(|bits| bits & super::implicit::LIVE == 0))
+        }) {
+            return self.run_cleanups_to(arena, from_depth, sum, sc, st, fe);
+        }
         // A nested defer may itself contain a value-producing block.
         let sent = RET_SENTINEL - sc.defer_base as VarId;
-        if let Some((_, _, own, _, field)) = snap {
+        let mut prior = FxMap::default();
+        if let Some((_, _, own, vids, field)) = snap {
+            // A view already packed with its moved owner can coexist with an
+            // unrelated defer. Only invalidations caused by this cleanup count.
+            if !st.invalidated.is_empty() {
+                prior.extend(vids.iter().filter_map(|v| st.invalidated.get(v).map(|&owner| (*v, owner))));
+            }
             if !own.0.is_empty() { st.borrows.insert(sent, own.0.clone()); }
             if !own.1.is_empty() { st.arena_borrows.insert(sent, own.1.clone()); }
             if let Some(&root) = own.0.iter().next() && let Some(f) = field {
@@ -275,7 +301,9 @@ impl Checker<'_> {
             if let Some(&v) = vids.iter().find(|v| st.closed.contains(v)) {
                 let nm = sc.name_of(v).to_string();
                 self.emit_e123(sc, ExprId(eid.0 | (1 << 28)), *span, format!("returned value '{nm}' is closed by 'defer'/'use' before returning"));
-            } else if let Some(own) = sent_inv.or_else(|| vids.iter().find_map(|v| st.invalidated.get(v).copied()))
+            } else if let Some(own) = sent_inv.or_else(|| {
+                vids.iter().find_map(|v| st.invalidated.get(v).filter(|&o| prior.get(v) != Some(o)).copied())
+            })
                 && !sc.seen_e122.contains(&(span.file.0, span.start)) {
                 let on = sc.name_of(own).to_string();
                 self.emit_e130(sc, eid.0 | (1 << 28), *span, format!("value is invalidated by 'defer'/'use' cleanup of '{on}'"));
@@ -302,6 +330,7 @@ impl Checker<'_> {
                 if self.partial_drop(st, v, "", self.expr_ty[id.0 as usize]) {
                     self.emit_e123(sc, id, sp, format!("cannot move '{n}' with a closed field"));
                 }
+                self.drops.implicit.take(arena, sc, st, v, id);
                 st.moved.insert(v);
                 self.invalidate_owner(sc, st, v, None, id.0 | (1 << 30), sp);
                 self.invalidate_arena_owner(st, v, None);
@@ -357,6 +386,7 @@ impl Checker<'_> {
                         suffix.push_str(rest);
                     }
                     let skip = self.pointer_borrower(arena, id, sc);
+                    if roots.len() > 1 { self.check_close_roots(sc, st, cid, span, roots.iter().map(|r| r.0)); }
                     let mut seen = FxSet::default();
                     for (v, _, origin) in roots {
                         if root.as_ref().is_some_and(|p| p.0 == v) { continue; }
@@ -402,6 +432,7 @@ impl Checker<'_> {
                 if st.moved.contains(&vid) { self.emit_e123(sc, call_id, span, format!("use of moved owning value '{nm}'")); }
                 else if st.closed.contains(&vid) { self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed variable '{nm}'")); }
                 if let Some(bs) = st.borrows.get(&vid).cloned() && !bs.is_empty() {
+                    if bs.len() > 1 { self.check_close_roots(sc, st, call_id, span, bs.iter().copied()); }
                     for o in bs {
                         for p in self.close_paths(st, vid, o) { self.close_vid(call_id, o, &p, span, sc, st, kind, key, Some(vid)); }
                         if o != vid { st.invalidated.insert(vid, o); }
@@ -431,7 +462,9 @@ impl Checker<'_> {
                     }
                 },
                 Expr::Call { .. } | Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. } | Expr::Catch { .. } => {
-                    for o in self.expr_owners(arena, target, sum, sc, st).0 { self.close_vid(call_id, o, "", span, sc, st, kind, key, None); }
+                    let owners = self.expr_owners(arena, target, sum, sc, st).0;
+                    if owners.len() > 1 { self.check_close_roots(sc, st, call_id, span, owners.iter().copied()); }
+                    for o in owners { self.close_vid(call_id, o, "", span, sc, st, kind, key, None); }
                 }
                 _ => {}
             }
@@ -450,6 +483,12 @@ impl Checker<'_> {
         else if st.is_path_deferred(vid, path) { self.emit_e123(sc, call_id, span, format!("cannot manually {kind} '{nm}{path}' (already scheduled in 'defer')")); }
         else if self.already_closed(call_id, vid, path, st, kind) {
             self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed '{nm}{path}'"));
+        }
+        if path.is_empty() {
+            if sc.auto.conditional && st.live.contains_key(&vid) {
+                self.emit_e123(sc, call_id, span, format!("helper may leave '{nm}' only conditionally closed"));
+            }
+            self.drops.implicit.disarm(sc, st, vid, call_id);
         }
         st.mark_path_closed(vid, path);
         if path.is_empty() && matches!(kind, "free" | "realloc") { st.freed.insert(vid); }

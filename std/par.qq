@@ -67,7 +67,7 @@ go_void<A>(f fn(A), arg A) sync.Thread!thread uses alloc sync:
 /// Submits a typed job, closing its argument on rejection.
 pool_submit<A>(p *sync.Pool, f fn(A), arg A) bool uses alloc sync:
  jb=_void_job(f,arg)
- (trust { p.submit(_run_work, (&jb.slot) as uint) }) else { drop_val(&jb.arg); trust { free(jb) }; return false }
+ trust { p.submit(_run_work, (&jb.slot) as uint) } else { drop_val(&jb.arg); trust { free(jb) }; return false }
  true
 
 /// Structured thread scope: joins all spawned threads automatically on `.wait()` or `.close()` / `use`.
@@ -340,10 +340,10 @@ struct RpcReq: x uint, reply OneShot<uint>
 
 _inc_lock(a AddArg) uses alloc sync panic:
  for _..a.n { use g=a.lk.lock(); g.set(g.get()+1) }
- a.lk.close()
+ drop_val(&a)
 _rpc_srv(r RpcReq) uses alloc sync panic:
  _=r.reply.send(r.x*3+1)
- r.reply.close()
+ drop_val(&r)
 
 test "par go, Scope, Locked, Shared, SharedLock, OneShot, map, reduce, join2":
  use f=go(|x| x*x, 12)?
@@ -403,13 +403,10 @@ test "par recursive join2 deadlock-free, OneShot close wakeup, chunk overflow":
  use t2=go_void(_drop_os_now, os2.clone())?
  _=t2.join()
  if _=os2.recv(): assert(false)
- tx_r=os2.clone(); assert(tx_r.send(88)); tx_r.close(); assert((os2.recv() ?? 0)==88)
+ if true { use tx_r=os2.clone(); assert(tx_r.send(88)) }; assert((os2.recv() ?? 0)==88)
  // 3-handle OneShot: dropping 1 of 2 senders does NOT cancel remaining sender.
  use os3=oneshot<uint>()
- tx_a=os3.clone(); tx_b=os3.clone()
- tx_a.close()
- assert(tx_b.send(77))
- tx_b.close()
+ if true { tx_a=os3.clone(); use tx_b=os3.clone(); tx_a.close(); assert(tx_b.send(77)) }
  assert((os3.recv() ?? 0)==77)
  // Overflow-free chunk split for huge n (1<<62 + 17 and u64::MAX).
  big=(1<<62)+17
@@ -441,9 +438,7 @@ test "par closes discarded owners exactly once":
   use l=locked(s.clone())
   l.set(a.clone())
   assert(s.strong_count()==1&&a.strong_count()==2)
-  old=l.swap(b.clone())
-  assert(a.strong_count()==2&&b.strong_count()==2)
-  old.close()
+  if true { use _old=l.swap(b.clone()); assert(a.strong_count()==2&&b.strong_count()==2) }
   use g=l.lock()
   g.set(c.clone())
   assert(b.strong_count()==1&&c.strong_count()==2)
@@ -464,23 +459,20 @@ test "par closes discarded owners exactly once":
   os.cancel()
   if _=os.recv(): assert(false)
   assert(!os.send(s.clone())&&s.strong_count()==1)
- f=go(_echo_share,s.clone())?
- f.close()
+ if true { use _f=go(_echo_share,s.clone())? }
  assert(s.strong_count()==1)
  use p=sync.pool_new(1)?
  assert(pool_submit(p,_release_share,s.clone()))
  p.wait()
  assert(s.strong_count()==1)
  // join transfers owning args cleanly across submit, steal, and submit-fail paths.
- j1, j2=join(p, _echo_share, s.clone(), _echo_share, a.clone())
- j1.close(); j2.close()
+ if true { use _j=join(p, _echo_share, s.clone(), _echo_share, a.clone()) }
  use gate=oneshot<uint>()
  assert(pool_submit(p, |g OneShot<uint>| { _=g.recv(); g.close() }, gate.clone()))
- w1, w2=join(p, _echo_share, s.clone(), _echo_share, a.clone())
- w1.close(); w2.close(); gate.cancel()
+ if true { use _w=join(p, _echo_share, s.clone(), _echo_share, a.clone()) }
+ gate.cancel()
  p.wait(); assert(s.strong_count()==1&&a.strong_count()==1)
  p.jobs.shutdown()
  assert(!pool_submit(p,_release_share,s.clone())&&s.strong_count()==1)
- k1, k2=join(p, _echo_share, s.clone(), _echo_share, a.clone())
- k1.close(); k2.close()
+ if true { use _k=join(p, _echo_share, s.clone(), _echo_share, a.clone()) }
  assert(s.strong_count()==1&&a.strong_count()==1)

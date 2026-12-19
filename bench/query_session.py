@@ -64,12 +64,16 @@ def same(query, *requests):
     return live
 
 
-def check(qq, cwd):
-    main = cwd / "main.qq"
+def check_sigs(qq, cwd):
     dep = cwd / "helper.qq"
-    mf = cwd / "qq.toml"
-    main.write_text("""struct Box<T>: val T
+    dep.write_text("enum Event: Moved(int)\n")
+    (cwd / "main.qq").write_text("""import helper
+struct Box<T>: val T
 enum Tag<T>: Some(T), End
+enum Event: Stop, Moved(x, y uint), Label(str)
+enum Switch: Off, On
+enum Empty {}
+enum _Hidden: Secret(str)
 Box.value() T: val
 Tag<T>.present() bool: match self { Tag.Some(_): true, Tag.End: false }
 echo(x Tag<Box<byte>>) Tag<Box<byte>>: x
@@ -77,12 +81,32 @@ Box<X>.other<U>(x U) U: x
 """)
     for flags in (["--no-deps"], [], ["--layout"]):
         raw = subprocess.check_output([qq, "sigs", "--json", *flags, "main.qq"], cwd=cwd, timeout=10)
-        mod = json.loads(raw)["modules"][0]
-        assert mod["structs"][0]["type_params"] == mod["enums"][0]["type_params"] == ["T"]
+        mods = {m["name"]: m for m in json.loads(raw)["modules"]}
+        mod = mods["main"]
+        enums = {e["name"]: e for e in mod["enums"]}
+        assert mod["structs"][0]["type_params"] == enums["Tag"]["type_params"] == ["T"]
+        assert enums["Tag"]["payloads"] == [{"name": "Some", "fields": [{"name": "_0", "ty": "T"}]}]
+        assert enums["Event"]["variants"] == ["Stop", "Moved", "Label"]
+        assert enums["Event"]["payloads"] == [
+            {"name": "Moved", "fields": [{"name": "x", "ty": "uint"}, {"name": "y", "ty": "uint"}]},
+            {"name": "Label", "fields": [{"name": "_0", "ty": "str"}]},
+        ]
+        assert "payloads" not in enums["Switch"] and "payloads" not in enums["Empty"]
+        if "--no-deps" not in flags:
+            assert "_Hidden" not in enums
+            assert mods["helper"]["enums"][0]["payloads"] == [{"name": "Moved", "fields": [{"name": "_0", "ty": "int"}]}]
         fns = {f["name"]: f for f in mod["fns"]}
         assert fns["Box.value"]["type_params"] == fns["Tag.present"]["type_params"] == ["T"]
         assert fns["Box.other"]["type_params"] == ["X", "U"]
         assert fns["echo"]["params"][0]["ty"] == fns["echo"]["ret"] == "Tag<Box<byte>>"
+    dep.unlink()
+
+
+def check(qq, cwd):
+    check_sigs(qq, cwd)
+    main = cwd / "main.qq"
+    dep = cwd / "helper.qq"
+    mf = cwd / "qq.toml"
     original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"
     main.write_text(original)
     with session(qq, cwd, "main.qq") as query:

@@ -15,11 +15,11 @@ struct RW:
  hits *Vec<RefHit>
  cals *Vec<CalRef>
 
-_set_loc(w *RW, nm, ty str) uses alloc mem { if nm.len > 0 && ty.len > 0 { w.lvals.push(ty); w.locals.set(nm, w.lvals.len) } }
-_res_alias(aliases const *map.StrMap, avals const *Vec<str>, nm str) str uses mem { if v = aliases.get(nm): return avals[v - 1]; nm }
+_set_loc(w *RW, nm, ty str) uses alloc { if nm.len > 0 && ty.len > 0 { w.lvals.push(ty); w.locals.set(nm, w.lvals.len) } }
+_res_alias(aliases const *map.StrMap, avals const *Vec<str>, nm str) str { if v = aliases.get(nm): return avals[v - 1]; nm }
 _add_hit(w *RW, fi, ln, col uint) uses alloc { if ln > 0 && fi < w.ctx.files.len: w.hits.push(RefHit{=fi line=ln =col encl=w.encl}) }
 
-_rw_ty(w *RW, tid, ln, col uint) uses alloc mem:
+_rw_ty(w *RW, tid, ln, col uint) uses alloc:
  if w.mode != 0 || tid == NO || tid >= w.ctx.tys.len: return
  te = w.ctx.tys[tid]; k = te.kind
  if k == TE_NAMED:
@@ -36,7 +36,7 @@ _rw_ty(w *RW, tid, ln, col uint) uses alloc mem:
   if te.flag && te.s == w.q_name && w.q_qual.len == 0: _add_hit(w, w.cur_fi, ln, col)
  elif k in TE_FNPTR, TE_CLOSURE, TE_TUPLE { for i..te.b { _rw_ty(w, w.ctx.ids[te.a + i], ln, col) }; if k in TE_FNPTR, TE_CLOSURE: _rw_ty(w, te.c, ln, col) }
 
-_rw_pat(w *RW, p_s, p_n, ln, col uint) uses alloc mem:
+_rw_pat(w *RW, p_s, p_n, ln, col uint) uses alloc:
  if w.mode != 0: return
  for i..p_n:
   pt = w.ctx.pats[p_s + i]
@@ -45,13 +45,13 @@ _rw_pat(w *RW, p_s, p_n, ln, col uint) uses alloc mem:
   elif w.q_qual.len > 0 && pt.s.len == w.q_qual.len + 1 + w.q_name.len && pt.s[w.q_qual.len] == '.' && pt.s[0..w.q_qual.len] == w.q_qual && pt.s[w.q_qual.len + 1..pt.s.len] == w.q_name:
    _add_hit(w, w.cur_fi, ln, col)
 
-_rw_if(w *RW, id, d uint) uses alloc mem:
+_rw_if(w *RW, id, d uint) uses alloc:
  if id >= w.ctx.ifs.len: return
  df = w.ctx.ifs[id]; _rw_e(w, df.cond, d + 1); _rw_ss(w, df.th_s, df.th_n, d + 1)
  for i..df.el_n { el = w.ctx.elifs[df.el_s + i]; _rw_e(w, el.cond, d + 1); _rw_ss(w, el.b_s, el.b_n, d + 1) }
  _rw_ss(w, df.eb_s, df.eb_n, d + 1)
 
-_rw_ss(w *RW, s, n, d uint) uses alloc mem:
+_rw_ss(w *RW, s, n, d uint) uses alloc:
  if d > 256: return
  for i..n:
   if s + i >= w.ctx.ids.len: return
@@ -74,7 +74,7 @@ _rw_ss(w *RW, s, n, d uint) uses alloc mem:
   elif k == SK_MATCH { _rw_e(w, st.a, d + 1); for j..st.c { ar = w.ctx.arms[st.b + j]; _rw_pat(w, ar.p_s, ar.p_n, ar.line, ar.col); _rw_ss(w, ar.b_s, ar.b_n, d + 1) } }
   elif k == SK_DEFER || k == SK_TRUST: _rw_ss(w, st.a, st.b, d + 1)
 
-_match_field(w *RW, ex Expr) bool uses mem:
+_match_field(w *RW, ex Expr) bool:
  if ex.s != w.q_name: return false
  if w.q_qual.len == 0: return true
  has_bi = ex.a < w.ctx.exprs.len && w.ctx.exprs[ex.a].kind == EK_IDENT
@@ -86,7 +86,7 @@ _match_field(w *RW, ex Expr) bool uses mem:
  if ti = w.locals.get(bn): return w.lvals[ti - 1] == w.q_qual
  !(w.mods.has(bn) || w.aliases.has(bn))
 
-_rw_e(w *RW, id, d uint) uses alloc mem:
+_rw_e(w *RW, id, d uint) uses alloc:
  if id == NO || id >= w.ctx.exprs.len || d > 256: return
  ex = w.ctx.exprs[id]; k = ex.kind
  if k<=EK_NONE: return
@@ -121,7 +121,7 @@ _rw_e(w *RW, id, d uint) uses alloc mem:
  elif k == EK_GENERIC_REF { _rw_e(w, ex.a, d + 1); for i..ex.c { _rw_ty(w, w.ctx.ids[ex.b + i], ex.line, ex.col) } }
  elif k == EK_LAMBDA { for i..ex.b { lp = w.ctx.lam_params[ex.a + i]; if lp.ty != NO: _rw_ty(w, lp.ty, lp.line, lp.col) }; _rw_ss(w, ex.c, ex.d, d + 1) }
 
-_setup_imps(w *RW, m Mod) uses alloc mem:
+_setup_imps(w *RW, m Mod) uses alloc:
  w.aliases.clear(); w.avals.clear(); w.bare_mod_ok = w.q_qual.len > 0 && !w.q_is_type && m.name == w.q_qual
  for ii..m.imp_n:
   imp = w.ctx.imports[m.imp_s + ii]; st = str.path_stem(imp.path)
@@ -134,7 +134,7 @@ _setup_imps(w *RW, m Mod) uses alloc mem:
     it = w.ctx.imp_items[imp.item_s + ji]
     if it.name == w.q_name && (w.q_qual.len == 0 || (!w.q_is_type && st == w.q_qual)): _add_hit(w, m.file, it.line, it.col)
 
-_seed_fn(w *RW, m Mod, fd FnDecl) uses alloc mem:
+_seed_fn(w *RW, m Mod, fd FnDecl) uses alloc:
  w.locals.clear(); w.lvals.clear(); w.cur_recv = fd.recv
  if fd.recv.len > 0:
   _set_loc(w, "self", fd.recv)
@@ -198,14 +198,14 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
  _sort_dedup_hits(ctx, hits)
 
 _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_json bool, sb *Buf) uses alloc:
- fi=NO; li=LineIdx{}
+ fi=NO; use li=LineIdx{}
  shown = if limit == 0 || hits.len <= limit: hits.len else: limit
  if as_json: sb.push_byte('[')
  for i..shown:
   if budget > 0 && sb.len > budget: break
   h = hits[i]
   fobj=ctx.files[h.fi]
-  if fi!=h.fi { fi=h.fi; li.close(); li=build_lines(fobj.src) }
+  if fi!=h.fi { fi=h.fi; build_lines_into(fobj.src,&li) }
   ls=str.trim(get_line(fobj.src,&li,h.line))
   if as_json:
    if i > 0: sb.push_byte(',')
@@ -214,12 +214,11 @@ _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_jso
   else { sb.push(fobj.path); sb.push_byte(':'); sb.push_u64(h.line); sb.push(" ("); sb.push(h.encl); sb.push("): "); sb.push(ls); sb.push_byte('\n') }
  if as_json: sb.push_byte(']')
  elif shown < hits.len { sb.push("... +"); sb.push_u64(hits.len - shown); sb.push(" more\n") }
- li.close()
 
 push_jstr_u(sb *Buf, ln, col uint) uses alloc { sb.push_u64(ln); sb.push(",\"col\":"); sb.push_u64(col) }
-_set_uniq(mp *map.StrMap, k str, v uint) uses alloc mem { if _ = mp.get(k): mp.set(k, NO) else: mp.set(k, v) }
+_set_uniq(mp *map.StrMap, k str, v uint) uses alloc { if _ = mp.get(k): mp.set(k, NO) else: mp.set(k, v) }
 
-_collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str>) uses alloc mem:
+_collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str>) uses alloc:
  use mods = map.str_new(); use qmap = map.str_new(); use bmap = map.str_new(); use mmap = map.str_new()
  use slots=vec.new<sym.DeclId>()
  use aliases = map.str_new(); use locals = map.str_new(); use avals = vec.new<str>(); use lvals = vec.new<str>()

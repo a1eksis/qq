@@ -46,6 +46,11 @@ _u64_le(p const *byte,o uint) uint:
 
 _cstr_len(p const *byte,off uint,max uint) uint:
  i=0
+ while max-i>=8:
+  w=_u64_le(p,off+i)
+  m=(w-0x0101_0101_0101_0101)&(~w)&0x8080_8080_8080_8080
+  if m!=0: return i+(ctz(m)>>3)
+  i+=8
  while i<max&&p[off+i]!=0: i++
  i
 
@@ -91,21 +96,22 @@ _parse_into(s str,max_entries uint,max_total uint,names *str.Buf,entries *vec.Ve
  p=s.ptr; n=s.len
  pos=0; zeros=0; seen=0; total=0; pax_path=""
  while pos<n:
-  // Single-pass 64-word SWAR: simultaneously detects all-zero EOF block & computes 512B header checksum.
+  // Each lane sums 128 bytes. Even paired lanes fit in 16 bits, so zero also detects EOF blocks.
   hp=((p as uint)+pos) as const *byte
-  or_all=0; acc0=0; acc1=0; k=0
+  acc=0; k=0; mask=0x00ff_00ff_00ff_00ff
   while k<512:
-   w=_u64_le(hp,k); or_all|=w
-   acc0+=w&0x00ff_00ff_00ff_00ff; acc1+=(w>>8)&0x00ff_00ff_00ff_00ff
-   k+=8
-  if or_all==0:
+   w0=_u64_le(hp,k); w1=_u64_le(hp,k+8); w2=_u64_le(hp,k+16); w3=_u64_le(hp,k+24)
+   acc+=(w0&mask)+(w1&mask)+(w2&mask)+(w3&mask)
+   acc+=((w0>>8)&mask)+((w1>>8)&mask)+((w2>>8)&mask)+((w3>>8)&mask)
+   k+=32
+  if acc==0:
    zeros++; pos+=512
    if zeros==2: return if pax_path.len>0: _EBAD else: _OK
    continue
   if zeros>0: return _EBAD
   want_chk=_parse_octal_p(hp,148,8,false) else return _EBAD
-  acc=acc0+acc1
-  sum=(acc&0xffff)+((acc>>16)&0xffff)+((acc>>32)&0xffff)+(acc>>48)
+  pairs=acc+(acc>>16)
+  sum=(pairs&0xffff)+((pairs>>32)&0xffff)
   wcw=_u64_le(hp,148)
   c0=(wcw&0x00ff_00ff_00ff_00ff)+((wcw>>8)&0x00ff_00ff_00ff_00ff)
   sum=sum+256-((c0*0x0001_0001_0001_0001)>>48)
@@ -132,7 +138,7 @@ _parse_into(s str,max_entries uint,max_total uint,names *str.Buf,entries *vec.Ve
    nml=_cstr_len(hp,0,100); nm=s[pos..pos+nml]
    has_pre=false
    // Only POSIX ustar ("ustar\0") carries a 155B prefix at 345; GNU "ustar  \0" does not.
-   if _u32_le(hp,257)==0x61747375&&hp[261]=='r'&&hp[262]==0:
+   if hp[345]!=0&&_u32_le(hp,257)==0x61747375&&hp[261]=='r'&&hp[262]==0:
     prl=_cstr_len(hp,345,155)
     if prl>0:
      has_pre=true; names.push(s[pos+345..pos+345+prl])
@@ -180,32 +186,39 @@ parse_str(s str,max_entries uint,max_total uint) Archive!badtar|unsafe|limit use
 parse(data []byte,max_entries uint,max_total uint) Archive!badtar|unsafe|limit uses alloc:
  parse_str(if data.len==0: "" else: data as str,max_entries,max_total)?
 
-_put_oct(h []byte,off uint,width uint,val uint):
- i=width-1; h[off+i]=0; v=val
- while i>0 { i--; h[off+i]=('0' as uint+(v&7)) as byte; v>>=3 }
+_push_zeros(b *str.Buf,n uint) uses alloc { b.reserve(n); for _..n: b.push_byte(0) }
 
-_push_zeros(b *str.Buf,n uint) uses alloc:
- if n==0: return
- b.reserve(n)
- trust { memzero(((b.ptr as uint)+b.len) as *byte,n); b.len+=n }
+_put_oct_p(h *byte,off,width,val uint) uint:
+ i=width-1; h[off+i]=0; v=val; s=0
+ while i>0 { i--; d=48+(v&7); h[off+i]=d as byte; s+=d; v>>=3 }
+ s
 
 _emit_ustar(b *str.Buf,name str,prefix str,add_slash bool,tf byte,mode uint,body str) uses alloc:
- h byte[512]
- for i..name.len: h[i]=name[i]
- if add_slash: h[name.len]='/'
- for i..prefix.len: h[345+i]=prefix[i]
- _put_oct(h[..],100,8,mode); _put_oct(h[..],108,8,0); _put_oct(h[..],116,8,0)
- _put_oct(h[..],124,12,body.len); _put_oct(h[..],136,12,0)
- for i in 148..156: h[i]=' '
- h[156]=tf; mag="ustar"
- for i..5: h[257+i]=mag[i]
- h[263]='0'; h[264]='0'; sum=0
- for i..512: sum+=h[i] as uint
- _put_oct(h[..],148,7,sum); h[155]=' '
- b.push(h[..] as str)
- if body.len>0:
-  b.push(body); rem=body.len&511
-  if rem>0: _push_zeros(b,512-rem)
+ rem=body.len&511; pad=if rem>0: 512-rem else: 0
+ total=512+body.len+pad
+ b.reserve(total)
+ trust:
+  base=b.len; h=((b.ptr as uint)+base) as *byte
+  memzero(h,512)
+  sum=2111+(tf as uint)
+  if name.len>0:
+   memcpy(h,name.ptr,name.len)
+   for i..name.len: sum+=name.ptr[i] as uint
+  if add_slash { h[name.len]='/'; sum+=47 }
+  if prefix.len>0:
+   memcpy(((h as uint)+345) as *byte,prefix.ptr,prefix.len)
+   for i..prefix.len: sum+=prefix.ptr[i] as uint
+  sum+=_put_oct_p(h,100,8,mode)
+  memcpy(((h as uint)+108) as *byte,"0000000\x000000000\x00".ptr,16)
+  sum+=_put_oct_p(h,124,12,body.len)
+  memcpy(((h as uint)+136) as *byte,"00000000000\x00        ".ptr,20)
+  h[156]=tf
+  memcpy(((h as uint)+257) as *byte,"ustar\x0000".ptr,8)
+  _=_put_oct_p(h,148,7,sum); h[155]=' '
+  if body.len>0:
+   memcpy(((h as uint)+512) as *byte,body.ptr,body.len)
+   if pad>0: memzero(((h as uint)+512+body.len) as *byte,pad)
+  b.len=base+total
 
 /// Safe POSIX ustar archive builder. Call `finish()` to finalize or `close()` to discard.
 struct Writer: buf str.Buf
@@ -226,7 +239,12 @@ Writer._add(name str,data str,is_dir bool,mode uint)!badtar uses alloc:
   // Count the directory slash in the 100-byte name.
   lo=plen-101; lo max=1
   hi=end-1; hi min=156
-  rel=str.last_index_of_byte(name[lo..hi],'/') else badtar
+  rel=str.last_index_of_byte(name[lo..hi],'/') else {
+   // For a directory the prefix separator itself can supply the trailing slash.
+   is_dir&&end<=155 else badtar
+   _emit_ustar(&buf,"",short_nm,false,'5',mode,data)
+   return
+  }
   split=lo+rel
   pre=name[..split]; short_nm=name[split+1..end]
  _emit_ustar(&buf,short_nm,pre,is_dir,if is_dir: '5' else: '0',mode,data)
@@ -257,7 +275,7 @@ _tar_err(s str,me uint,mt uint) uint:
 
 _rechk(b *str.Buf):
  sum=0; for i in 148..156 { b[i]=' ' }; for i..512 { sum+=b[i] as uint }
- _put_oct(b[..512],148,7,sum); b[155]=' '
+ _=_put_oct_p(b.ptr,148,7,sum); b[155]=' '
 
 _raw_tar(b *str.Buf,name str,prefix str,tf byte,mode uint,body str) uses alloc:
  _emit_ustar(b,name,prefix,false,tf,mode,body)
@@ -268,6 +286,19 @@ _build_sample_tar() str.Buf!badtar uses alloc:
  use b512=str.repeat("X",512)
  w.add_file("exact512.bin",b512.as_str())?
  w.finish()
+
+test "tar USTAR byte sums for full name and prefix fields":
+ use dir=str.repeat("é",49); dir.push("x")
+ use full=str.repeat("p",155); full.push(f"/{dir.as_str()}y")
+ use body=str.repeat("x",513)
+ use w=writer_new()
+ w.add_dir(dir.as_str(),0o700)?
+ w.add_file(full.as_str(),body.as_str(),0o640)?
+ use raw=w.finish()
+ // Reference octal checksums from Python tarfile.USTAR_FORMAT with mtime=0.
+ assert(raw.len==3072&&raw[148..154] as str=="051056"&&raw[660..666] as str=="113110")
+ use a=parse_str(raw.as_str(),2,513)?
+ assert(a.entry_name(0)==dir.as_str()&&a.entry_name(1)==full.as_str()&&a.entry_data(1)==body.as_str())
 
 test "tar Writer, ustar prefix splitting, and roundtrip":
  // Returning finish() from a function with `use w = writer_new()` must transfer ownership cleanly.
@@ -315,6 +346,17 @@ test "tar Writer, ustar prefix splitting, and roundtrip":
  assert(bad==9)
  wb.add_dir(lp.as_str()[..255])?
  assert(wb.buf[99]=='/'&&wb.buf[345..500] as str==lp.as_str()[..155])
+
+test "tar USTAR prefix-only directory":
+ use dir=str.repeat("d",100)
+ use full=str.repeat("p",54); full.push(f"/{dir.as_str()}")
+ use w=writer_new()
+ w.add_dir(dir.as_str())?
+ w.add_dir(full.as_str())?
+ use raw=w.finish()
+ assert(raw[0]==0&&raw[512]==0&&raw[857..1012] as str==full.as_str())
+ use a=parse_str(raw.as_str(),2,0)?
+ assert(a.len()==2&&a.entries[0].is_dir&&a.entry_name(0)==dir.as_str()&&a.entry_name(1)==full.as_str())
 
 test "tar path safety, pax, gnu rejection, and malformed headers":
  assert(is_safe_rel_path("a/b.txt")&&is_safe_rel_path("./pkg/hi.txt")&&is_safe_rel_path("pkg/")&&is_safe_rel_path("a/..b"))

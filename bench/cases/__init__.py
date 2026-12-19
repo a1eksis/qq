@@ -50,7 +50,7 @@ def build_cases() -> list[Case]:
     from . import spatial, arithmetic, constants, limits, types, effects
     from . import declarations, initialization, moves, defer, escapes
     from . import aliasing, invalidation, views, fields, guards
-    from . import closures, destruction
+    from . import closures, destruction, implicit, wire
 
     return [
         *spatial.CASES,
@@ -71,4 +71,6 @@ def build_cases() -> list[Case]:
         *guards.CASES,
         *closures.CASES,
         *destruction.CASES,
+        *implicit.CASES,
+        *wire.CASES,
     ]

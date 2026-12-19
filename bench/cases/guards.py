@@ -47,7 +47,7 @@ struct Holder: v Pool
 f1() uint uses alloc:
  a = Holder{v=pool_new()}
  s = a.v.take(2)
- a.v.close()
+ drop_val(&a)
  s.len
 f2() uint uses alloc:
  use a = pool_new()

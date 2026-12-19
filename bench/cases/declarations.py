@@ -19,7 +19,7 @@ CASES = [
         "c15_foreign_struct_empty_ok", "cap", "check", "pass",
         """import std/str
 import std/vec
-f():
+f() uses alloc:
  v = vec.Vec<uint>{}
  b = str.Buf{}
  _ = v.len + b.len
@@ -112,7 +112,7 @@ g():
     ),
     Case(
         "a5_c2_user_wrap_buf_ok", "cap", "check", "pass",
-        "import std/str\nstruct Wrap: b str.Buf\nf() uses alloc:\n w = Wrap{b=str.buf_new()}\n w.b.push(\"b\")\n w.b.close()\n",
+        "import std/str\nstruct Wrap: b str.Buf\nf() uses alloc:\n w = Wrap{b=str.buf_new()}\n w.b.push(\"b\")\n drop_val(&w)\n",
         selfhost_strict=True,
     ),
     Case(

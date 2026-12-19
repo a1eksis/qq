@@ -73,4 +73,36 @@ impl Checker<'_> {
             if !changed { break; }
         }
     }
+    pub(super) fn report_effects(&mut self, arena: &crate::ast::Arena) {
+        for (fid, mi, _, _, body) in &self.fn_bodies {
+            let fi = fid.0 as usize;
+            let f = &self.fns[fi];
+            if f.is_private || f.is_test { continue; }
+            let used = f.inferred_effects.diff(self.drop_only.get(&fi).copied().unwrap_or(Effects::EMPTY));
+            let missing = Effects(used.diff(f.declared_effects).0 & Effects::ENFORCED.0);
+            if !missing.is_empty() {
+                let effects = missing.format();
+                let hint = if missing.0 & Effects::MEM.0 != 0 && self.stmts_mutate_vec_buf_len(arena, *mi, body) { " (use .truncate() or .clear())" } else { "" };
+                let msg = format!("function '{}' performs undeclared effect(s): {effects}{hint}", f.display_name(&self.types));
+                let (start, at) = self.header_ends.get(fi).copied().unwrap_or_default();
+                let prefix = if start == at { " uses " } else { " " };
+                super::sigs::emit_fn_fix(self.sm, self.diags, "E105", f.span, msg, at, &format!("{prefix}{effects}"));
+            }
+        }
+        // A generic implementation can acquire effects through implicit cleanup.
+        for (idx, (iid, sid, fns)) in self.vtables.iter().enumerate() {
+            let iface = &self.types.ifaces[iid.0 as usize];
+            for (m, &fid) in iface.methods.iter().zip(fns) {
+                let sig = &self.fns[fid.0 as usize];
+                let extra = Effects(sig.effective_effects().0 & Effects::ENFORCED.0).diff(m.effects);
+                if extra.is_empty() { continue; }
+                let sname = &self.types.structs[sid.0 as usize].name;
+                let msg = format!("method '{sname}.{}' performs effect(s) '{}' not declared on '{}'", m.name, extra.format(), iface.name);
+                let span = self.expr_iface_box.iter().filter(|&(_, &vt)| vt as usize == idx)
+                    .map(|(&id, _)| arena.get_expr(id).1).min_by_key(|s| (s.file.0, s.start));
+                self.diags.error("E116", span.unwrap_or(sig.span), msg);
+                break;
+            }
+        }
+    }
 }

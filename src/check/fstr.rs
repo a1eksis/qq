@@ -8,7 +8,7 @@ use super::fx::FnCtx;
 use super::ExprRes;
 
 // Keep simple operands off the cleanup path, as in selfhost fstr._expr_may_mut.
-fn may_exit(a: &Arena, id: ExprId) -> bool {
+pub(super) fn may_exit(a: &Arena, id: ExprId) -> bool {
     match a.get_expr(id).0 {
         Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::None
         | Expr::Ident(_) | Expr::DotIdent(_) | Expr::GenericRef { .. } => false,

@@ -99,7 +99,7 @@ impl Lowerer<'_> {
         // A surrounding use binding takes ownership only after every interpolation succeeds.
         let base = self.cleanups.len();
         if let Some(method) = close_fn {
-            self.cleanups.push(Cleanup::Close { var_loc: VarLoc::AddrRef(sret, ty), is_ptr: false, method });
+            self.cleanups.push(Cleanup::Close { var_loc: VarLoc::AddrRef(sret, ty), is_ptr: false, method, flag: None });
         }
         let result = self.fill_fstr(buf_new, part_fns, fparts, sret);
         if !pending || result.is_none() { self.cleanups.truncate(base); }

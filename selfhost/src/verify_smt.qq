@@ -9,10 +9,18 @@ I64_MAX = (0x7fff_ffff_ffff_ffff) as int; I64_MIN = (0x8000_0000_0000_0000) as i
 I0 = 0 as int; I1 = 1 as int; IM1 = -1
 R_EQ = 1; R_NE = 2; R_LTU = 3; R_LEU = 4; R_LTS = 5; R_LES = 6
 CM_UNK = 0; CM_TRUE = 1; CM_FALSE = 2
+MAX_LOC = 64; MAX_FSLOTS = 32; MAX_RELS = 48; MAX_OFFS = 8; MAX_STEPS = 64
+FK_SELF = 1; FK_SELF_F = 2; FK_LOC_F = 3; FK_LOC_FF = 4
 
 struct Tnum: val, mask uint
 struct Val: lo, hi uint, slo, shi int, tn Tnum
 struct Pair: ok bool, a, b Val
+struct Rel: a, op, b uint
+struct OffRel: a, k, b uint, no_wrap bool
+struct FSlot: kind, root, f1, f2 uint, is_len, is_mem bool
+struct Walk: has_obs, mem, brk, want_mut, vmem, collect_fs bool, addr, mask, self_mask, vmask uint
+struct Env: nloc uint, vals Vec<Val>, rels Vec<Rel>, offs Vec<OffRel>, bloom uint, dead, over, br bool
+Env.close() uses alloc { vals.close(); rels.close(); offs.close() }
 struct Ob: fn_name str, line, kind, status uint, detail str
 struct RepStats: proved, disproved, unknown, assumed, elidable uint, cert str, brief, json bool
 struct _BG: st, kind uint, fn_name, det str, head, tail uint
@@ -150,6 +158,218 @@ refine_pair(r uint, a Val, b Val) Pair:
  else { na.shi = _smin(na.shi, b.shi); nb.slo = _smax(nb.slo, a.slo) }
  na = v_tighten(na); nb = v_tighten(nb); Pair{ok=!v_empty_p(na) && !v_empty_p(nb) a=na b=nb}
 
+canon_rel(a, op, b uint) Rel { if (op == R_EQ || op == R_NE) && a > b: Rel{=a=b op b=a} else: Rel{=a op b} }
+inv_bo(op uint) uint { if op == BO_EQ: BO_NE elif op == BO_NE: BO_EQ elif op == BO_LT: BO_GE elif op == BO_LE: BO_GT elif op == BO_GT: BO_LE else: BO_LT }
+bo_rel(op uint, sg bool) uint { if op == BO_EQ: R_EQ elif op == BO_NE: R_NE elif op == BO_LT: (if sg: R_LTS else: R_LTU) else: (if sg: R_LES else: R_LEU) }
+env_has(e *Env, a, op, b uint) bool { if e.rels.len == 0 { return false }; c = canon_rel(a, op, b); bm = (1 << (c.a & 63)) | (1 << (c.b & 63)); if (e.bloom & bm) != bm { return false }; for r in e.rels { if r.a == c.a && r.op == c.op && r.b == c.b { return true } }; false }
+_ord_chk(e *Env, x uint, r uint, y uint, lt uint, le uint) uint { if env_has(e, x, lt, y) { if r in lt, le, R_NE { return CM_TRUE }; if r == R_EQ { return CM_FALSE } }; if env_has(e, y, lt, x) { if r == R_NE { return CM_TRUE }; if r in R_EQ, lt, le { return CM_FALSE } }; if r == le && env_has(e, x, le, y) { return CM_TRUE }; if r == lt && env_has(e, y, le, x) { return CM_FALSE }; CM_UNK }
+env_check_only(e *Env, x uint, r uint, y uint) uint { if x == y || env_has(e, x, R_EQ, y) { return if r in R_EQ, R_LEU, R_LES: CM_TRUE else: CM_FALSE }; u = _ord_chk(e, x, r, y, R_LTU, R_LEU); if u != CM_UNK { return u }; s = _ord_chk(e, x, r, y, R_LTS, R_LES); if s != CM_UNK { return s }; if env_has(e, x, R_NE, y) { return if r == R_NE: CM_TRUE elif r == R_EQ: CM_FALSE else: CM_UNK }; CM_UNK }
+env_check_rel(e *Env, x uint, r uint, y uint) uint { cv = cmp_val(r, e.vals[x], e.vals[y]); if cv != CM_UNK: cv else: env_check_only(e, x, r, y) }
+_pder(der []Rel, dn *uint, r Rel) { if *dn < 8 { der[*dn] = r; *dn += 1 } }
+_trans(a Rel, b Rel, lt uint, le uint, der []Rel, dn *uint) { if !((a.op == lt || a.op == le) && (b.op == lt || b.op == le)) { return }; op = if a.op == lt || b.op == lt: lt else: le; if a.b == b.a && a.a != b.b { _pder(der, dn, canon_rel(a.a, op, b.b)) }; if b.b == a.a && b.a != a.b { _pder(der, dn, canon_rel(b.a, op, a.b)) }; if a.op == le && b.op == le && a.b == b.a && a.a == b.b { _pder(der, dn, canon_rel(a.a, R_EQ, a.b)) } }
+_eqsub(x uint, y uint, r Rel, der []Rel, dn *uint) { if r.a == x && r.b != y { _pder(der, dn, canon_rel(y, r.op, r.b)) } elif r.a == y && r.b != x { _pder(der, dn, canon_rel(x, r.op, r.b)) }; if r.b == x && r.a != y { _pder(der, dn, canon_rel(r.a, r.op, y)) } elif r.b == y && r.a != x { _pder(der, dn, canon_rel(r.a, r.op, x)) } }
+env_add_rel(e *Env, a, op, b uint) bool uses alloc:
+ if e.dead || a >= e.vals.len || b >= e.vals.len { return !e.dead }
+ work Rel[48]
+ der Rel[8]
+ work[0] = canon_rel(a, op, b); wl = 1; steps = 0
+ while wl > 0:
+  wl--; f = work[wl]
+  if f.a == f.b { if f.op in R_LTU, R_LTS, R_NE { e.dead = true; return false }; continue }
+  if env_check_only(e, f.a, f.op, f.b) == CM_FALSE { e.dead = true; return false }
+  pr = refine_pair(f.op, e.vals[f.a], e.vals[f.b])
+  if !pr.ok { e.dead = true; return false }
+  e.vals[f.a] = pr.a; e.vals[f.b] = pr.b
+  if e.rels.len >= MAX_RELS || env_has(e, f.a, f.op, f.b) || steps >= MAX_STEPS { continue }
+  steps++
+  dn = 0
+  if f.op == R_NE { if env_has(e, f.a, R_LEU, f.b) { _pder(der[..], &dn, Rel{a=f.a op=R_LTU b=f.b}) }; if env_has(e, f.b, R_LEU, f.a) { _pder(der[..], &dn, Rel{a=f.b op=R_LTU b=f.a}) }; if env_has(e, f.a, R_LES, f.b) { _pder(der[..], &dn, Rel{a=f.a op=R_LTS b=f.b}) }; if env_has(e, f.b, R_LES, f.a) { _pder(der[..], &dn, Rel{a=f.b op=R_LTS b=f.a}) } }
+  elif f.op == R_LEU && env_has(e, f.a, R_NE, f.b) { _pder(der[..], &dn, Rel{a=f.a op=R_LTU b=f.b}) }
+  elif f.op == R_LES && env_has(e, f.a, R_NE, f.b) { _pder(der[..], &dn, Rel{a=f.a op=R_LTS b=f.b}) }
+  for p in e.rels { if dn >= 8 { break }; if f.op == R_EQ { _eqsub(f.a, f.b, p, der[..], &dn) } elif p.op == R_EQ { _eqsub(p.a, p.b, f, der[..], &dn) } else { _trans(f, p, R_LTU, R_LEU, der[..], &dn); _trans(f, p, R_LTS, R_LES, der[..], &dn) } }
+  e.rels.push(f); e.bloom |= (1 << (f.a & 63)) | (1 << (f.b & 63))
+  for j..dn { if wl < 48 { work[wl] = der[j]; wl++ } }
+ true
+env_add_off(e *Env, a, k, b uint, nw bool) uses alloc:
+ if e.dead || a >= e.vals.len || b >= e.vals.len || k == 0 || k > 64 { return }
+ for i..e.offs.len { o = &e.offs[i]; if o.a == a && o.k == k && o.b == b { if nw { o.no_wrap = true }; return } }
+ if e.offs.len < MAX_OFFS { e.offs.push(OffRel{=a k b no_wrap=nw}) }
+env_check_off(e *Env, a, k, b uint) bool:
+ for i..e.offs.len:
+  o = e.offs[i]
+  if o.a == a && (o.b == b || env_check_rel(e, o.b, R_LEU, b) == CM_TRUE) && (o.k == k || (o.no_wrap && o.k >= k)): return true
+ false
+env_kill_rels(e *Env, sl uint):
+ if e.offs.len > 0 { j = 0; while j < e.offs.len { o = e.offs[j]; if o.a == sl || o.b == sl { _ = e.offs.swap_remove(j) } else { j++ } } }
+ if e.rels.len == 0 || (e.bloom & (1 << (sl & 63))) == 0 { return }
+ i = 0; nb = 0
+ while i < e.rels.len { r = e.rels[i]; if r.a == sl || r.b == sl { _ = e.rels.swap_remove(i) } else { nb |= (1 << (r.a & 63)) | (1 << (r.b & 63)); i++ } }
+ e.bloom = nb
+env_set(e *Env, sl uint, val Val):
+ if e.dead || sl >= e.vals.len { return }
+ if v_empty_p(val) { e.dead = true; return }
+ if v_eq(e.vals[sl], val) { return }
+ e.vals[sl] = val; if e.rels.len == 0 || (e.bloom & (1 << (sl & 63))) == 0 { return }
+ chg = 1 << (sl & 63)
+ for _..2:
+  nchg = 0
+  for i..e.rels.len:
+   r = e.rels[i]
+   if (chg & ((1 << (r.a & 63)) | (1 << (r.b & 63)))) == 0 { continue }
+   pr = refine_pair(r.op, e.vals[r.a], e.vals[r.b]); if !pr.ok { e.dead = true; return }
+   if !v_eq(pr.a, e.vals[r.a]) { e.vals[r.a] = pr.a; nchg |= 1 << (r.a & 63) }
+   if !v_eq(pr.b, e.vals[r.b]) { e.vals[r.b] = pr.b; nchg |= 1 << (r.b & 63) }
+  if nchg == 0 { break }; chg = nchg
+env_assign(e *Env, sl uint, val Val) { if sl < e.vals.len { env_kill_rels(e, sl); env_set(e, sl, val) } }
+_env_has_off(e *Env, o OffRel) uint { for x in e.offs { if x.a == o.a && x.k == o.k && x.b == o.b { return if x.no_wrap: 2 else: 1 } }; 0 }
+_kr_add(kr []Rel, kn *uint, nb *uint, r Rel) { c = canon_rel(r.a, r.op, r.b); for k..*kn { x = kr[k]; if x.a == c.a && x.op == c.op && x.b == c.b { return } }; if *kn < MAX_RELS { kr[*kn] = c; *kn += 1; *nb |= (1 << (c.a & 63)) | (1 << (c.b & 63)) } }
+_join_side(src *Env, other *Env, kr []Rel, kn *uint, nb *uint):
+ for r in src.rels:
+  if r.a >= other.vals.len || r.b >= other.vals.len { continue }
+  if env_check_rel(other, r.a, r.op, r.b) == CM_TRUE { _kr_add(kr, kn, nb, r); continue }
+  if (r.op in R_EQ, R_LTU) && env_check_rel(other, r.a, R_LEU, r.b) == CM_TRUE { _kr_add(kr, kn, nb, Rel{a=r.a op=R_LEU b=r.b}) }
+  if r.op == R_EQ && env_check_rel(other, r.b, R_LEU, r.a) == CM_TRUE { _kr_add(kr, kn, nb, Rel{a=r.b op=R_LEU b=r.a}) }
+  if (r.op in R_EQ, R_LTS) && env_check_rel(other, r.a, R_LES, r.b) == CM_TRUE { _kr_add(kr, kn, nb, Rel{a=r.a op=R_LES b=r.b}) }
+  if r.op == R_EQ && env_check_rel(other, r.b, R_LES, r.a) == CM_TRUE { _kr_add(kr, kn, nb, Rel{a=r.b op=R_LES b=r.a}) }
+env_join_into(a *Env, b *Env) uses alloc:
+ if b.dead { return }
+ if a.dead:
+  a.vals.clear(); if a.vals.cap < b.vals.len { a.vals.reserve(b.vals.len) }
+  if b.vals.len > 0 { trust { memcpy(a.vals.ptr as *byte, b.vals.ptr as const *byte, b.vals.len * Val.size); a.vals.len = b.vals.len } }
+  a.rels.clear(); for x in b.rels { a.rels.push(x) }
+  a.offs.clear(); for o in b.offs { a.offs.push(o) }; a.nloc = b.nloc; a.bloom = b.bloom; a.dead = false; a.over = b.over; a.br = b.br; return
+ kr Rel[48]; kn = 0; nb = 0; _join_side(a, b, kr[..], &kn, &nb); _join_side(b, a, kr[..], &kn, &nb)
+ a.rels.clear(); for i..kn { a.rels.push(kr[i]) }; a.bloom = nb
+ for i..a.vals.len { av = &a.vals[i]; bv = &b.vals[i]; if av.lo != bv.lo || av.hi != bv.hi || av.slo != bv.slo || av.shi != bv.shi || av.tn.val != bv.tn.val || av.tn.mask != bv.tn.mask { a.vals[i] = v_join(*av, *bv) } }
+ ow = 0; for i..a.offs.len { o = a.offs[i]; h = _env_has_off(b, o); if h > 0 { o.no_wrap = o.no_wrap && h == 2; a.offs[ow] = o; ow++ } }
+ a.offs.truncate(ow); a.over = a.over || b.over; a.br = a.br || b.br
+
+is_pure_bi(b uint) bool { b == BI_CAST || b == BI_SIZEOF || b == BI_ALIGNOF || b == BI_ALIGN_UP || b == BI_ASSERT || b == BI_LOAD || (b >= BI_CRC32_U8 && b <= BI_BSWAP64) || b == BI_UMULH }
+is_scalar(sm *Sema, t uint) bool { sm.is_int(t) || t == T_BOOL || sm.is_ptr(t) }
+is_ind_cal(rk uint) bool { !(rk in RK_FN, RK_EXTERN, RK_BUILTIN, RK_ENUM_VAL, RK_METHOD, RK_IFACE_CALL) }
+root_loc(ctx *Ctx, sm *Sema, id uint) uint { cur = id; d = 0; while cur != NO && d < 32 { ex = &ctx.exprs[cur]; ei = &sm.einfo[cur]; if ex.kind == EK_IDENT && ei.rk == RK_LOCAL { return ei.r1 }; if ex.kind in EK_FIELD, EK_INDEX, EK_SLICE { cur = ex.a } else { return NO }; d++ }; NO }
+root_self(ctx *Ctx, sm *Sema, id uint) uint { cur = id; d = 0; while cur != NO && d < 32 { ex = &ctx.exprs[cur]; ei = &sm.einfo[cur]; if ex.kind == EK_IDENT && ei.rk == RK_SELF_FIELD { return ei.r2 }; if ex.kind in EK_FIELD, EK_INDEX, EK_SLICE { cur = ex.a } else { return NO }; d++ }; NO }
+lhs_mem(ctx *Ctx, sm *Sema, id uint) bool { cur = id; d = 0; while cur != NO && d < 32 { ex = &ctx.exprs[cur]; if ex.kind == EK_DEREF { return true }; if ex.kind in EK_FIELD, EK_INDEX { bt = sm.einfo[ex.a].ty; if sm.is_ptr(bt) || (ex.kind == EK_INDEX && (sm.is_slice_like(bt) || sm.vec_buf_elem(bt) != NO)) { return true }; cur = ex.a } else { return false }; d++ }; true }
+match_fs(ctx *Ctx, sm *Sema, id, nloc uint, is_len bool) FSlot:
+ if id == NO || id >= ctx.exprs.len { return FSlot{} }
+ ex = &ctx.exprs[id]; ei = &sm.einfo[id]
+ if ex.kind == EK_IDENT && ei.rk == RK_SELF_FIELD { return FSlot{kind=FK_SELF f1=ei.r2 f2=NO is_len=is_len is_mem=true} }
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && ex.a < ctx.exprs.len:
+  be = &ctx.exprs[ex.a]; bi = &sm.einfo[ex.a]
+  if be.kind == EK_IDENT && bi.rk == RK_LOCAL && bi.r1 < nloc { return FSlot{kind=FK_LOC_F root=bi.r1 f1=ei.r2 f2=NO is_len=is_len is_mem=ei.r3 != 0} }
+  if be.kind == EK_IDENT && bi.rk == RK_SELF_FIELD { return FSlot{kind=FK_SELF_F f1=bi.r2 f2=ei.r2 is_len=is_len is_mem=true} }
+  if be.kind == EK_FIELD && bi.rk == RK_FIELD && be.a < ctx.exprs.len { b2 = &ctx.exprs[be.a]; bi2 = &sm.einfo[be.a]; if b2.kind == EK_IDENT && bi2.rk == RK_LOCAL && bi2.r1 < nloc { return FSlot{kind=FK_LOC_FF root=bi2.r1 f1=bi.r2 f2=ei.r2 is_len=is_len is_mem=(ei.r3 != 0) || (bi.r3 != 0)} } }
+ FSlot{}
+add_fs(fs_v *Vec<FSlot>, fs FSlot) uses alloc { if fs.kind == 0 || fs_v.len >= MAX_FSLOTS { return }; for x in *fs_v { if x.kind == fs.kind && x.root == fs.root && x.f1 == fs.f1 && x.f2 == fs.f2 && x.is_len == fs.is_len { return } }; fs_v.push(fs) }
+_fast_ex(ctx *Ctx, sm *Sema, id uint, div_only bool) bool:
+ if id == NO { return false }
+ ex = &ctx.exprs[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c
+ if k in EK_UNARY, EK_CAST { return _fast_ex(ctx, sm, eb, div_only) }
+ if k in EK_DEREF, EK_TRY, EK_FIELD, EK_ADDROF { return _fast_ex(ctx, sm, ea, div_only) }
+ if k == EK_BINARY { if ea in BO_DIV, BO_REM { ty = &sm.tys[sm.einfo[id].ty]; if ty.kind == K_INT { ce = &ctx.exprs[ec]; if div_only { if ce.kind != EK_INT { return true } } elif !(!ty.flag && ty.a == 64 && ce.kind == EK_INT && ce.ival != 0) { return true } } }; return _fast_ex(ctx, sm, eb, div_only) || _fast_ex(ctx, sm, ec, div_only) }
+ if k == EK_INDEX { if !div_only && !ex.flag { bt = sm.einfo[ea].ty; bty = sm.tys[bt]; bek = ctx.exprs[ea].kind; bi = sm.einfo[ea]; has_b = bty.kind == K_ARRAY || bek == EK_STR || bek == EK_ARRAY || (bek == EK_IDENT && ((bi.rk == RK_LOCAL && bi.r1 < MAX_LOC) || bi.rk == RK_SELF_FIELD)) || (bek == EK_FIELD && bi.rk == RK_FIELD); if has_b && (bty.kind == K_ARRAY || sm.is_slice_like(bt) || sm.vec_buf_elem(bt) != NO) { ix = &ctx.exprs[eb]; if !(bty.kind == K_ARRAY && ix.kind == EK_INT && ix.ival < bty.b && !sm.is_signed(sm.einfo[eb].ty)) { return true } } }; return _fast_ex(ctx, sm, ea, div_only) || _fast_ex(ctx, sm, eb, div_only) }
+ if k == EK_SLICE { return _fast_ex(ctx, sm, ea, div_only) || _fast_ex(ctx, sm, eb, div_only) || _fast_ex(ctx, sm, ec, div_only) }
+ if k == EK_COALESCE { return _fast_ex(ctx, sm, ea, div_only) || _fast_ex(ctx, sm, eb, div_only) }
+ if k == EK_FSTR { for i..ec { pe = ctx.ids[ea + i]; if pe != NO && _fast_ex(ctx, sm, pe, div_only) { return true } }; return false }
+ if k in EK_CHAINED, EK_ARRAY { for i..eb { if _fast_ex(ctx, sm, ctx.ids[ea + i], div_only) { return true } }; return false }
+ if k == EK_IN { if _fast_ex(ctx, sm, ea, div_only) { return true }; for i..ec { if _fast_ex(ctx, sm, ctx.ids[eb + i], div_only) { return true } }; return false }
+ if k == EK_STRUCT { for i..ec { if _fast_ex(ctx, sm, ctx.lfields[eb + i].val, div_only) { return true } }; return false }
+ if k == EK_CALL { ed = ex.d; eiv = ex.ival; ci = &sm.einfo[ea]; rk = ci.rk; if (rk in RK_METHOD, RK_IFACE_CALL) && ctx.exprs[ea].kind == EK_FIELD { if _fast_ex(ctx, sm, ctx.exprs[ea].a, div_only) { return true } } elif is_ind_cal(rk) { if _fast_ex(ctx, sm, ea, div_only) { return true } }; for i..eiv { if _fast_ex(ctx, sm, ctx.cargs[ed + i].val, div_only) { return true } }; return false }
+ if k == EK_IF { return _fast_if(ctx, sm, ea, div_only) }
+ if k == EK_MATCH { return _fast_match(ctx, sm, ea, eb, ec, div_only) }
+ if k == EK_TRUST { return fast_blk(ctx, sm, ea, eb, div_only) }
+ if k == EK_CATCH { if _fast_ex(ctx, sm, ea, div_only) { return true }; for i..ec { ca = ctx.carms[eb + i]; if fast_blk(ctx, sm, ca.b_s, ca.b_n, div_only) { return true } }; return false }
+ false
+_fast_if(ctx *Ctx, sm *Sema, if_id uint, div_only bool) bool { ifd = ctx.ifs[if_id]; if _fast_ex(ctx, sm, ifd.cond, div_only) || fast_blk(ctx, sm, ifd.th_s, ifd.th_n, div_only) { return true }; for i..ifd.el_n { el = ctx.elifs[ifd.el_s + i]; if _fast_ex(ctx, sm, el.cond, div_only) || fast_blk(ctx, sm, el.b_s, el.b_n, div_only) { return true } }; fast_blk(ctx, sm, ifd.eb_s, ifd.eb_n, div_only) }
+_fast_match(ctx *Ctx, sm *Sema, sc, a_s, a_n uint, div_only bool) bool { if _fast_ex(ctx, sm, sc, div_only) { return true }; for j..a_n { ar = ctx.arms[a_s + j]; if fast_blk(ctx, sm, ar.b_s, ar.b_n, div_only) { return true } }; false }
+fast_blk(ctx *Ctx, sm *Sema, s, n uint, div_only bool) bool:
+ for i..n:
+  st = &ctx.stmts[ctx.ids[s + i]]; k = st.kind; sa = st.a; sb = st.b; sc = st.c
+  if k in SK_EXPR, SK_RETURN, SK_WITH, SK_USE, SK_INCDEC { if _fast_ex(ctx, sm, sa, div_only) { return true } }
+  elif k == SK_DECL { if _fast_ex(ctx, sm, sb, div_only) { return true } }
+  elif k == SK_UNPACK { if _fast_ex(ctx, sm, sc, div_only) { return true } }
+  elif k in SK_ASSIGN, SK_GUARD { if _fast_ex(ctx, sm, sa, div_only) || _fast_ex(ctx, sm, sc, div_only) { return true } }
+  elif k == SK_IF { if _fast_if(ctx, sm, sa, div_only) { return true } }
+  elif k == SK_MATCH { if _fast_match(ctx, sm, sa, sb, sc, div_only) { return true } }
+  elif k == SK_WHILE { se = st.e; sf = st.f; if _fast_ex(ctx, sm, sa, div_only) || fast_blk(ctx, sm, sb, sc, div_only) { return true }; for q..sf { if _fast_ex(ctx, sm, ctx.ids[se + q], div_only) { return true } } }
+  elif k in SK_FOR_RANGE, SK_FOR_ITER { sd = st.d; se = st.e; sf = st.f; if _fast_ex(ctx, sm, sa, div_only) || _fast_ex(ctx, sm, sb, div_only) || fast_blk(ctx, sm, sc, sd, div_only) { return true }; for q..sf { if _fast_ex(ctx, sm, ctx.ids[se + q], div_only) { return true } } }
+  elif k == SK_TRUST { if fast_blk(ctx, sm, sa, sb, div_only) { return true } }
+ false
+_pure_ex(ctx *Ctx, sm *Sema, pf *Vec<byte>, id, dep uint) bool:
+ if id == NO { return true }
+ ex = &ctx.exprs[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c
+ if k in EK_UNARY, EK_CAST { return _pure_ex(ctx, sm, pf, eb, dep) }
+ if k in EK_DEREF, EK_TRY, EK_FIELD, EK_ADDROF { return _pure_ex(ctx, sm, pf, ea, dep) }
+ if k == EK_BINARY { return _pure_ex(ctx, sm, pf, eb, dep) && _pure_ex(ctx, sm, pf, ec, dep) }
+ if k in EK_INDEX, EK_COALESCE { return _pure_ex(ctx, sm, pf, ea, dep) && _pure_ex(ctx, sm, pf, eb, dep) }
+ if k == EK_SLICE { return _pure_ex(ctx, sm, pf, ea, dep) && _pure_ex(ctx, sm, pf, eb, dep) && _pure_ex(ctx, sm, pf, ec, dep) }
+ if k == EK_FSTR { for i..ec { if !_pure_ex(ctx, sm, pf, ctx.ids[ea + i], dep) { return false } }; return true }
+ if k in EK_CHAINED, EK_ARRAY { for i..eb { if !_pure_ex(ctx, sm, pf, ctx.ids[ea + i], dep) { return false } }; return true }
+ if k == EK_IN { if !_pure_ex(ctx, sm, pf, ea, dep) { return false }; for i..ec { if !_pure_ex(ctx, sm, pf, ctx.ids[eb + i], dep) { return false } }; return true }
+ if k == EK_STRUCT { for i..ec { if !_pure_ex(ctx, sm, pf, ctx.lfields[eb + i].val, dep) { return false } }; return true }
+ if k == EK_CALL { ed = ex.d; eiv = ex.ival; ci = &sm.einfo[ea]; ok = if ci.rk == RK_BUILTIN: is_pure_bi(ci.r1) elif ci.rk == RK_FN: fn_is_pure(ctx, sm, pf, ci.r1, dep + 1) else: false; if !ok { return false }; for i..eiv { if !_pure_ex(ctx, sm, pf, ctx.cargs[ed + i].val, dep) { return false } }; return true }
+ if k == EK_IF { ifd = ctx.ifs[ea]; if !_pure_ex(ctx, sm, pf, ifd.cond, dep) || !_pure_blk(ctx, sm, pf, ifd.th_s, ifd.th_n, dep) { return false }; for i..ifd.el_n { el = ctx.elifs[ifd.el_s + i]; if !_pure_ex(ctx, sm, pf, el.cond, dep) || !_pure_blk(ctx, sm, pf, el.b_s, el.b_n, dep) { return false } }; return _pure_blk(ctx, sm, pf, ifd.eb_s, ifd.eb_n, dep) }
+ if k == EK_MATCH { if !_pure_ex(ctx, sm, pf, ea, dep) { return false }; for j..ec { ar = ctx.arms[eb + j]; if !_pure_blk(ctx, sm, pf, ar.b_s, ar.b_n, dep) { return false } }; return true }
+ !(k in EK_TRUST, EK_CATCH)
+_pure_blk(ctx *Ctx, sm *Sema, pf *Vec<byte>, s, n, dep uint) bool:
+ for i..n:
+  st = &ctx.stmts[ctx.ids[s + i]]; k = st.kind; sa = st.a; sb = st.b; sc = st.c
+  if k in SK_USE, SK_TRUST, SK_DEFER { return false }
+  if k in SK_EXPR, SK_RETURN, SK_WITH, SK_INCDEC { if !_pure_ex(ctx, sm, pf, sa, dep) { return false } }
+  elif k == SK_DECL { if !_pure_ex(ctx, sm, pf, sb, dep) { return false } }
+  elif k == SK_UNPACK { if !_pure_ex(ctx, sm, pf, sc, dep) { return false } }
+  elif k in SK_ASSIGN, SK_GUARD { if !_pure_ex(ctx, sm, pf, sa, dep) || !_pure_ex(ctx, sm, pf, sc, dep) { return false } }
+  elif k == SK_IF { ifd = ctx.ifs[sa]; if !_pure_ex(ctx, sm, pf, ifd.cond, dep) || !_pure_blk(ctx, sm, pf, ifd.th_s, ifd.th_n, dep) { return false }; for j..ifd.el_n { el = ctx.elifs[ifd.el_s + j]; if !_pure_ex(ctx, sm, pf, el.cond, dep) || !_pure_blk(ctx, sm, pf, el.b_s, el.b_n, dep) { return false } }; if !_pure_blk(ctx, sm, pf, ifd.eb_s, ifd.eb_n, dep) { return false } }
+  elif k == SK_MATCH { if !_pure_ex(ctx, sm, pf, sa, dep) { return false }; for j..sc { ar = ctx.arms[sb + j]; if !_pure_blk(ctx, sm, pf, ar.b_s, ar.b_n, dep) { return false } } }
+  elif k == SK_WHILE { if !_pure_ex(ctx, sm, pf, sa, dep) || !_pure_blk(ctx, sm, pf, sb, sc, dep) { return false } }
+  elif k in SK_FOR_RANGE, SK_FOR_ITER { sd = st.d; if !_pure_ex(ctx, sm, pf, sa, dep) || !_pure_ex(ctx, sm, pf, sb, dep) || !_pure_blk(ctx, sm, pf, sc, sd, dep) { return false } }
+ true
+fn_is_pure(ctx *Ctx, sm *Sema, pf *Vec<byte>, fid, dep uint) bool:
+ if fid >= pf.len || dep > 6 { return false }; st = pf[fid]; if st != 0 { return st == 2 }; f = sm.fns[fid]
+ if f.recv != NO || f.has_trust || f.calls_extern || (f.inf_eff & (EFF_MEM | EFF_ALLOC | EFF_IO | EFF_NET | EFF_MMIO | EFF_SYNC)) != 0 { pf[fid] = 3; return false }
+ for i..f.par_n { pt = sm.fparams[f.par_s + i].ty; if !(sm.is_int(pt) || pt == T_BOOL || pt == T_STR || sm.tys[pt].kind == K_FLOAT) { pf[fid] = 3; return false } }
+ pf[fid] = 1; ok = _pure_blk(ctx, sm, pf, f.body_s, f.body_n, dep); pf[fid] = if ok: 2 else: 3; ok
+walk_ex(ctx *Ctx, sm *Sema, pf *Vec<byte>, id uint, w *Walk, dir bool, fsv *Vec<FSlot>, nloc uint) uses alloc:
+ if id == NO { return }
+ ex = &ctx.exprs[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c
+ if k == EK_IDENT { ei = sm.einfo[id]; if !w.want_mut { if ei.rk == RK_LOCAL && ei.r1 < 64 && sm.is_ptr(ei.ty) && sm.vec_buf_elem(ei.ty) != NO { w.addr |= 1 << ei.r1 }; if w.collect_fs && ei.rk == RK_SELF_FIELD && is_scalar(sm, ei.ty) { add_fs(fsv, match_fs(ctx, sm, id, nloc, false)) } } }
+ elif k in EK_UNARY, EK_CAST { walk_ex(ctx, sm, pf, eb, w, dir, fsv, nloc) }
+ elif k in EK_DEREF, EK_TRY { walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc) }
+ elif k == EK_FIELD { if w.collect_fs { ei = sm.einfo[id]; if (ei.rk == RK_SLICE_LEN && ei.r1 == NO) || (ei.rk == RK_FIELD && ex.s == "len" && sm.vec_buf_elem(sm.einfo[ea].ty) != NO) { add_fs(fsv, match_fs(ctx, sm, ea, nloc, true)) } elif ei.rk == RK_FIELD && is_scalar(sm, ei.ty) { add_fs(fsv, match_fs(ctx, sm, id, nloc, false)) } }; walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc) }
+ elif k == EK_ADDROF { if !w.want_mut { rl = root_loc(ctx, sm, ea); if rl < 64 { w.addr |= 1 << rl } }; walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc) }
+ elif k == EK_BINARY { if !w.want_mut && !w.has_obs && (ea in BO_DIV, BO_REM) && sm.tys[sm.einfo[id].ty].kind == K_INT { w.has_obs = true }; walk_ex(ctx, sm, pf, eb, w, dir, fsv, nloc); walk_ex(ctx, sm, pf, ec, w, dir, fsv, nloc) }
+ elif k == EK_INDEX { if !w.want_mut && !ex.flag { bt = sm.einfo[ea].ty; bk = sm.tys[bt].kind; if bk == K_ARRAY || sm.is_slice_like(bt) || sm.vec_buf_elem(bt) != NO { w.has_obs = true; if w.collect_fs && bk != K_ARRAY { add_fs(fsv, match_fs(ctx, sm, ea, nloc, true)) } } }; walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc); walk_ex(ctx, sm, pf, eb, w, dir, fsv, nloc) }
+ elif k == EK_SLICE { walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc); walk_ex(ctx, sm, pf, eb, w, dir, fsv, nloc); walk_ex(ctx, sm, pf, ec, w, dir, fsv, nloc) }
+ elif k == EK_COALESCE { walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc); walk_ex(ctx, sm, pf, eb, w, dir, fsv, nloc) }
+ elif k == EK_FSTR { for i..ec { pe = ctx.ids[ea + i]; if pe != NO: walk_ex(ctx, sm, pf, pe, w, dir, fsv, nloc) } }
+ elif k in EK_CHAINED, EK_ARRAY { for i..eb { walk_ex(ctx, sm, pf, ctx.ids[ea + i], w, dir, fsv, nloc) } }
+ elif k == EK_IN { walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc); for i..ec { walk_ex(ctx, sm, pf, ctx.ids[eb + i], w, dir, fsv, nloc) } }
+ elif k == EK_STRUCT { for i..ec { walk_ex(ctx, sm, pf, ctx.lfields[eb + i].val, w, dir, fsv, nloc) } }
+ elif k == EK_CALL { ed = ex.d; eiv = ex.ival; ci = &sm.einfo[ea]; rk = ci.rk; r1 = ci.r1; if !w.want_mut && !w.has_obs && rk == RK_BUILTIN && r1 == BI_ASSERT { w.has_obs = true }; if w.want_mut && !((rk == RK_BUILTIN && is_pure_bi(r1)) || (rk == RK_FN && fn_is_pure(ctx, sm, pf, r1, 0))) { w.mem = true }; if (rk in RK_METHOD, RK_IFACE_CALL) && ctx.exprs[ea].kind == EK_FIELD { ra = ctx.exprs[ea].a; rl = root_loc(ctx, sm, ra); if rl < 64 { if w.want_mut { w.mask |= 1 << rl } else { w.addr |= 1 << rl } }; walk_ex(ctx, sm, pf, ra, w, dir, fsv, nloc) } elif is_ind_cal(rk) { walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc) }; for i..eiv { walk_ex(ctx, sm, pf, ctx.cargs[ed + i].val, w, dir, fsv, nloc) } }
+ elif k == EK_IF { _walk_if(ctx, sm, pf, ea, w, dir, fsv, nloc) }
+ elif k == EK_MATCH { _walk_match(ctx, sm, pf, ea, eb, ec, w, dir, fsv, nloc) }
+ elif k == EK_TRUST { walk_blk(ctx, sm, pf, ea, eb, w, dir, fsv, nloc) }
+ elif k == EK_CATCH { walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc); for i..ec { ca = ctx.carms[eb + i]; walk_blk(ctx, sm, pf, ca.b_s, ca.b_n, w, dir, fsv, nloc) } }
+_walk_if(ctx *Ctx, sm *Sema, pf *Vec<byte>, if_id uint, w *Walk, dir bool, fsv *Vec<FSlot>, nloc uint) uses alloc { ifd = ctx.ifs[if_id]; walk_ex(ctx, sm, pf, ifd.cond, w, dir, fsv, nloc); if w.want_mut && ifd.has_bind && sm.if_var[if_id] < 64 { w.mask |= 1 << sm.if_var[if_id] }; walk_blk(ctx, sm, pf, ifd.th_s, ifd.th_n, w, dir, fsv, nloc); for i..ifd.el_n { el = ctx.elifs[ifd.el_s + i]; walk_ex(ctx, sm, pf, el.cond, w, dir, fsv, nloc); if w.want_mut && el.has_bind && sm.elif_var[ifd.el_s + i] < 64 { w.mask |= 1 << sm.elif_var[ifd.el_s + i] }; walk_blk(ctx, sm, pf, el.b_s, el.b_n, w, dir, fsv, nloc) }; walk_blk(ctx, sm, pf, ifd.eb_s, ifd.eb_n, w, dir, fsv, nloc) }
+_walk_match(ctx *Ctx, sm *Sema, pf *Vec<byte>, sc uint, a_s uint, a_n uint, w *Walk, dir bool, fsv *Vec<FSlot>, nloc uint) uses alloc { walk_ex(ctx, sm, pf, sc, w, dir, fsv, nloc); for j..a_n { ar = ctx.arms[a_s + j]; if w.want_mut { for q..ar.p_n { pi = &sm.pinfo[ar.p_s + q]; for r..pi.b_n { pb = sm.pbinds[pi.b_s + r]; if pb.var_id < 64 { w.mask |= 1 << pb.var_id } } } }; walk_blk(ctx, sm, pf, ar.b_s, ar.b_n, w, dir, fsv, nloc) } }
+walk_blk(ctx *Ctx, sm *Sema, pf *Vec<byte>, s uint, n uint, w *Walk, dir bool, fsv *Vec<FSlot>, nloc uint) uses alloc:
+ for i..n:
+  sid = ctx.ids[s + i]; st = &ctx.stmts[sid]; k = st.kind; sa = st.a; sb = st.b; sc = st.c
+  if k == SK_BREAK && dir { w.brk = true }
+  elif k in SK_EXPR, SK_RETURN, SK_WITH { walk_ex(ctx, sm, pf, sa, w, dir, fsv, nloc) }
+  elif k == SK_USE { walk_ex(ctx, sm, pf, sa, w, dir, fsv, nloc); if w.want_mut { w.mem = true }; si = sm.sinfo[sid]; ul = si.var_id; if ul < 64 { if sm.is_ptr(si.var_ty) { w.addr |= 1 << ul }; if w.want_mut { w.mask |= 1 << ul } } }
+  elif k == SK_DECL { if w.want_mut && sm.sinfo[sid].var_id < 64 { w.mask |= 1 << sm.sinfo[sid].var_id }; walk_ex(ctx, sm, pf, sb, w, dir, fsv, nloc) }
+  elif k == SK_UNPACK { si = &sm.sinfo[sid]; if w.want_mut && si.var_id != NO { for j..si.extra { ul = sm.tids[si.var_id + j]; if ul < 64 { w.mask |= 1 << ul } } }; walk_ex(ctx, sm, pf, sc, w, dir, fsv, nloc) }
+  elif k in SK_ASSIGN, SK_INCDEC { if k == SK_ASSIGN && (sb in AO_DIV, AO_REM) { w.has_obs = true }; if w.want_mut { rl = root_loc(ctx, sm, sa); if rl < 64 && ctx.exprs[sa].kind != EK_INDEX { w.mask |= 1 << rl }; rs = root_self(ctx, sm, sa); if rs != NO { if ctx.exprs[sa].kind == EK_IDENT && rs < 64 { w.self_mask |= 1 << rs } else { w.mem = true } }; if lhs_mem(ctx, sm, sa) { w.mem = true } }; walk_ex(ctx, sm, pf, sa, w, dir, fsv, nloc); if k == SK_ASSIGN { walk_ex(ctx, sm, pf, sc, w, dir, fsv, nloc) } }
+  elif k == SK_GUARD { if dir && sb == GK_BREAK { w.brk = true }; walk_ex(ctx, sm, pf, sa, w, dir, fsv, nloc); walk_ex(ctx, sm, pf, sc, w, dir, fsv, nloc) }
+  elif k == SK_IF { _walk_if(ctx, sm, pf, sa, w, dir, fsv, nloc) }
+  elif k == SK_MATCH { _walk_match(ctx, sm, pf, sa, sb, sc, w, dir, fsv, nloc) }
+  elif k == SK_WHILE { se = st.e; sf = st.f; if w.want_mut && st.flag && sm.sinfo[sid].var_id < 64 { w.mask |= 1 << sm.sinfo[sid].var_id }; if sf > 0 { w.has_obs = true; for q..sf { walk_ex(ctx, sm, pf, ctx.ids[se + q], w, false, fsv, nloc) } }; walk_ex(ctx, sm, pf, sa, w, false, fsv, nloc); walk_blk(ctx, sm, pf, sb, sc, w, false, fsv, nloc) }
+  elif k in SK_FOR_RANGE, SK_FOR_ITER { sd = st.d; se = st.e; sf = st.f; if w.want_mut { si = &sm.sinfo[sid]; if si.var_id < 64 { w.mask |= 1 << si.var_id }; if k == SK_FOR_ITER && st.flag && si.var2_id < 64 { w.mask |= 1 << si.var2_id } }; if sf > 0 { w.has_obs = true; for q..sf { walk_ex(ctx, sm, pf, ctx.ids[se + q], w, false, fsv, nloc) } }; walk_ex(ctx, sm, pf, sa, w, false, fsv, nloc); walk_ex(ctx, sm, pf, sb, w, false, fsv, nloc); walk_blk(ctx, sm, pf, sc, sd, w, false, fsv, nloc) }
+  elif k == SK_DEFER { walk_blk(ctx, sm, pf, sa, sb, w, false, fsv, nloc) }
+  elif k == SK_TRUST { walk_blk(ctx, sm, pf, sa, sb, w, dir, fsv, nloc) }
+emask(ctx *Ctx, sm *Sema, id uint, w *Walk) { if id == NO || w.vmem { return }; ex = &ctx.exprs[id]; ei = &sm.einfo[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c; if ei.rk == RK_CONST || (k in EK_INT, EK_CHAR, EK_BOOL, EK_STR) { return }; if k == EK_IDENT && ei.rk == RK_LOCAL { if ei.r1 < 64 { w.vmask |= 1 << ei.r1 } else { w.vmem = true } } elif k == EK_FIELD && ei.rk == RK_SLICE_LEN && ei.r1 == NO && ctx.exprs[ea].kind == EK_IDENT && sm.einfo[ea].rk == RK_LOCAL && sm.einfo[ea].r1 < 64 { w.vmask |= 1 << sm.einfo[ea].r1 } elif k in EK_UNARY, EK_CAST { emask(ctx, sm, eb, w) } elif k == EK_BINARY { emask(ctx, sm, eb, w); emask(ctx, sm, ec, w) } elif k == EK_CHAINED { for i..eb { emask(ctx, sm, ctx.ids[ea + i], w) } } else { w.vmem = true } }
+
 kind_name(k uint) str { if k == OK_DIV: "div" elif k == OK_MOD: "mod" elif k == OK_BOUNDS: "bounds" elif k == OK_REQ: "req" elif k == OK_ENS: "ens" elif k == OK_ASSERT: "assert" elif k == OK_INV: "inv" else: "ffi_axiom" }
 status_name(s uint) str { if s == ST_PROVED: "proved" elif s == ST_DISPROVED: "disproved" elif s == ST_UNKNOWN: "unknown" else: "assumed" }
 _is_boiler(d str) bool { d.len == 0 || d in "precondition assumed", "condition proved", "could not prove", "unreachable" }
@@ -195,14 +415,10 @@ _emit_bv(e *Smt, id uint):
  else { _decl_u(e) }
  e.depth--
 
-_mk_dir_ok(d str) uses io:
- fs.make_dir(d) !_:
-  return
-_write_ok(p str, data str) uses io:
- fs.write_all(p, data) !_:
-  return
+_mk_dir_ok(d str) uses io { fs.make_dir(d) !_: return }
+_write_ok(p str, data str) uses io { fs.write_all(p, data) !_: return }
 
-smt_emit(ctx *Ctx, sm *Sema, g SmtGoal, pc *Vec<uint>, pn *Vec<bool>, pv *Vec<bool>) uses alloc mem io:
+smt_emit(ctx *Ctx, sm *Sema, g SmtGoal, pc *Vec<uint>, pn *Vec<bool>, pv *Vec<bool>) uses alloc io:
  if g.idx == 0 { _mk_dir_ok(g.dir) }
  use em = Smt{=ctx sm decls=str.buf_with_cap(256) out=str.buf_with_cap(512)}
  for i..pc.len { if pv[i] { em.out.push(if pn[i]: "(assert (not " else: "(assert "); _emit_bool(&em, pc[i]); em.out.push(if pn[i]: "))\n" else: ")\n") } }
@@ -227,10 +443,7 @@ smt_emit(ctx *Ctx, sm *Sema, g SmtGoal, pc *Vec<uint>, pn *Vec<bool>, pv *Vec<bo
  _san(&pb, g.fn_name); pb.push(f"_{kind_name(g.kind)}_s{g.idx}.smt2")
  _write_ok(pb.as_str(), full.as_str())
 
-_hu(h *crypto.Sha256, v uint):
- b byte[8]
- for i..8 { b[i] = ((v >> (i * 8)) & 0xff) as byte }
- h.update(b.ptr as const *byte, 8)
+_hu(h *crypto.Sha256, v uint) { b byte[8]; for i..8 { b[i] = ((v >> (i * 8)) & 0xff) as byte }; h.update(b.ptr as const *byte, 8) }
 _hs(h *crypto.Sha256, s str) { _hu(h, s.len); if s.len > 0 { h.update(s.ptr, s.len) } }
 cert_hash_fn(h *crypto.Sha256, ctx *Ctx, f FnInfo, fn_name str) uses mem:
  _hs(h, "fn"); _hs(h, fn_name); _hs(h, if f.file < ctx.files.len: ctx.files[f.file].path else: "")
@@ -238,51 +451,34 @@ cert_hash_fn(h *crypto.Sha256, ctx *Ctx, f FnInfo, fn_name str) uses mem:
  for i..f.req_n { ex = ctx.exprs[ctx.ids[f.req_s + i]]; _hu(h, ex.kind); _hu(h, ex.line); _hu(h, ex.col) }
  for i..f.ens_n { ex = ctx.exprs[ctx.ids[f.ens_s + i]]; _hu(h, ex.kind); _hu(h, ex.line); _hu(h, ex.col) }
  for i..f.body_n { st = ctx.stmts[ctx.ids[f.body_s + i]]; _hu(h, st.kind); _hu(h, st.line); _hu(h, st.col) }
-
 cert_hash_ext(h *crypto.Sha256, ctx *Ctx, ex ExtInfo) uses mem:
  _hs(h, "ext"); _hs(h, ex.name); _hs(h, ex.link); _hu(h, ex.par_n); _hu(h, ex.ret); _hu(h, ex.req_n); _hu(h, ex.ens_n)
  for i..ex.req_n { e = ctx.exprs[ctx.ids[ex.req_s + i]]; _hu(h, e.kind); _hu(h, e.line); _hu(h, e.col) }
  for i..ex.ens_n { e = ctx.exprs[ctx.ids[ex.ens_s + i]]; _hu(h, e.kind); _hu(h, e.line); _hu(h, e.col) }
-
 cert_finish(h *crypto.Sha256, obs *Vec<Ob>, sp *pool.Pool) str uses alloc mem:
  use lines = vec.with_cap<str>(obs.len)
  for i..obs.len { o = obs[i]; lb = str.buf_with_cap(o.fn_name.len + 32); lb.push(f"{o.fn_name}|{kind_name(o.kind)}|{o.line}|{status_name(o.status)}\n"); lines.push(sp.take(&lb)) }
- pool.sort_strs(&lines); _hs(h, "obs")
- for s in lines { _hs(h, s) }
- dig byte[32]
- h.finish(dig.ptr); hb = str.buf_with_cap(64); hb.push_hex_bytes(dig.ptr as const *byte, 32); sp.take(&hb)
-
-_fmt_brief(obs *Vec<Ob>, sb *Buf) uses alloc mem:
- use gsp = pool.pool_new(); use gmap = map.str_new(); use grps = vec.new<_BG>()
- use nxt = vec.with_cap<uint>(obs.len)
+ pool.sort_strs(&lines); _hs(h, "obs"); for s in lines { _hs(h, s) }
+ dig byte[32]; h.finish(dig.ptr); hb = str.buf_with_cap(64); hb.push_hex_bytes(dig.ptr as const *byte, 32); sp.take(&hb)
+_fmt_brief(obs *Vec<Ob>, sb *Buf) uses alloc:
+ use gsp = pool.pool_new(); use gmap = map.str_new(); use grps = vec.new<_BG>(); use nxt = vec.with_cap<uint>(obs.len)
  for _..obs.len: nxt.push(NO)
  use kb = str.buf_with_cap(96)
  for i..obs.len:
-  o = obs[i]
-  if !(o.status in ST_DISPROVED, ST_UNKNOWN): continue
+  o = obs[i]; if !(o.status in ST_DISPROVED, ST_UNKNOWN): continue
   det = if o.status == ST_DISPROVED && !_is_boiler(o.detail): o.detail else: ""
-  kb.clear(); kb.push_byte(if o.status == ST_DISPROVED: '!' else: '?')
-  kb.push_byte(('0' as uint + o.kind) as byte); kb.push_byte(1); kb.push(o.fn_name)
+  kb.clear(); kb.push_byte(if o.status == ST_DISPROVED: '!' else: '?'); kb.push_byte(('0' as uint + o.kind) as byte); kb.push_byte(1); kb.push(o.fn_name)
   if det.len > 0 { kb.push_byte(1); kb.push(det) }
-  if gi = gmap.get(kb.as_str()):
-   g = grps[gi]; nxt[g.tail] = i; g.tail = i; grps[gi] = g
-  else:
-   gi = grps.len; gmap.set(gsp.dup(kb.as_str()), gi)
-   grps.push(_BG{=det st=o.status kind=o.kind fn_name=o.fn_name head=i tail=i})
+  if gi = gmap.get(kb.as_str()) { g = grps[gi]; nxt[g.tail] = i; g.tail = i; grps[gi] = g }
+  else { gi = grps.len; gmap.set(gsp.dup(kb.as_str()), gi); grps.push(_BG{=det st=o.status kind=o.kind fn_name=o.fn_name head=i tail=i}) }
  use lns = vec.new<uint>()
  for g in grps:
-  lns.clear(); cur = g.head
-  while cur != NO { lns.push(obs[cur].line); cur = nxt[cur] }
+  lns.clear(); cur = g.head; while cur != NO { lns.push(obs[cur].line); cur = nxt[cur] }
   lns.sort_by(|a, b| if *a < *b: -1 elif *a > *b: 1 else: 0)
-  pfx = if g.st == ST_DISPROVED: "!" else: "?"
-  sb.push(f"{pfx} {g.fn_name} {kind_name(g.kind)}@")
-  for k..lns.len:
-   if k > 0 && lns[k] == lns[k - 1]: continue
-   if k > 0: sb.push_byte(',')
-   sb.push_u64(lns[k])
+  sb.push_byte(if g.st == ST_DISPROVED: '!' else: '?'); sb.push(f" {g.fn_name} {kind_name(g.kind)}@")
+  for k..lns.len { if k > 0 && lns[k] == lns[k - 1]: continue; if k > 0: sb.push_byte(','); sb.push_u64(lns[k]) }
   if g.det.len > 0: sb.push(f" {g.det}")
   sb.push_byte('\n')
-
 fmt_report(obs *Vec<Ob>, st RepStats, sp *pool.Pool) str uses alloc mem:
  sb = str.buf_with_cap(if st.brief: 128 + (st.disproved + st.unknown) * 16 else: 192 + obs.len * 64)
  short = if st.cert.len > 12: st.cert[..12] else: st.cert
@@ -292,11 +488,7 @@ fmt_report(obs *Vec<Ob>, st RepStats, sp *pool.Pool) str uses alloc mem:
   for i..obs.len { o = obs[i]; if st.brief && (o.status in ST_PROVED, ST_ASSUMED) { continue }; sb.push(if cnt == 0: ",\"obligations\":[{\"fn\":\"" else: ",{\"fn\":\""); sigs.push_json_esc(&sb, o.fn_name); sb.push(f"\",\"line\":{o.line},\"kind\":\"{kind_name(o.kind)}\",\"status\":\"{status_name(o.status)}\""); if !_is_boiler(o.detail) { sb.push(",\"detail\":\""); sigs.push_json_esc(&sb, o.detail); sb.push_byte('"') }; sb.push_byte('}'); cnt++ }
   if cnt > 0 { sb.push_byte(']') }
   sb.push("}\n"); return sp.take(&sb)
- if st.brief: _fmt_brief(obs, &sb)
- else:
-  for i..obs.len:
-   o = obs[i]
-   sb.push(f"[{status_name(o.status)}] {o.fn_name}:{o.line} {kind_name(o.kind)}"); if !_is_boiler(o.detail) { sb.push(f": {o.detail}") }; sb.push_byte('\n')
+ if st.brief { _fmt_brief(obs, &sb) } else { for i..obs.len { o = obs[i]; sb.push(f"[{status_name(o.status)}] {o.fn_name}:{o.line} {kind_name(o.kind)}"); if !_is_boiler(o.detail) { sb.push(f": {o.detail}") }; sb.push_byte('\n') } }
  if st.brief { sb.push(f"ok={st.proved} fail={st.disproved} unk={st.unknown} asm={st.assumed} elidable={st.elidable} cert={short}\n") }
  else { sb.push(f"verify: {st.proved} proved, {st.disproved} disproved, {st.unknown} unknown, {st.assumed} assumed ({st.elidable} elidable) cert={short}\n") }
  sp.take(&sb)

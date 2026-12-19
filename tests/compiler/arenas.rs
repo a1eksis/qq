@@ -98,7 +98,7 @@ take_both(s str, a *Pool) uint uses alloc:
  a.reset()
  n
 ";
-    dir.accepts("ar_sib", &format!("{pool_hdr}f() uint uses alloc:\n c = Ctx{{sp=pool_new() n=0}}\n s = c.sp.take(2)\n bump_n(&c)\n r = use_both(&c, s)\n c.sp.close()\n r\n"));
+    dir.accepts("ar_sib", &format!("{pool_hdr}f() uint uses alloc:\n c = Ctx{{sp=pool_new() n=0}}\n s = c.sp.take(2)\n bump_n(&c)\n r = use_both(&c, s)\n drop_val(&c)\n r\n"));
     dir.rejects(
         "ar_reset",
         &format!(

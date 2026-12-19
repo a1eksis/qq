@@ -17,7 +17,7 @@ pub(super) const MODE_STMT: u8 = 8;
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
 #[derive(Default)]
-pub(super) struct FxHasher(u64);
+pub(crate) struct FxHasher(u64);
 
 impl FxHasher {
     #[inline]
@@ -119,15 +119,20 @@ pub(super) struct FnCtx {
     pub has_arena_trust: bool,
     pub declares_mem: bool,
     pub in_inf_ret_tail: bool,
+    // A discarded branch may still have a type hint from an earlier arm.
+    pub discard_tail: bool,
     pub called_extern: bool,
     pub trust_blocks: u32,
     pub report: bool,
     pub in_probe: bool,
+    pub value_return: bool,
 }
 
 impl FnCtx {
     pub fn reset(&mut self, fn_id: Option<FnId>, module: usize, recv: Option<StructId>, report: bool) {
         (self.fn_id, self.module, self.recv, self.recv_enum, self.report) = (fn_id, module, recv, None, report);
+        self.value_return = false;
+        self.discard_tail = false;
         self.scopes.clear(); self.captures.clear(); self.scope_marks.clear(); self.withs.clear();
         if !self.type_subst.is_empty() { self.type_subst.clear(); }
         (self.used_effects, self.drop_effects) = (Effects::EMPTY, Effects::EMPTY);
@@ -174,12 +179,6 @@ impl Checker<'_> {
             ImplicitField::SelfField(sid, idx) => ExprRes::SelfField(sid, idx),
             ImplicitField::WithField(wi, sid, idx) => ExprRes::WithField(ctx.withs[wi].0.clone(), sid, idx),
         }
-    }
-
-    pub(super) fn fn_ptr_ty(&mut self, fid: FnId) -> TyId {
-        let s = &self.fns[fid.0 as usize];
-        let (params, ret) = (s.params.iter().map(|p| p.1).collect(), s.ret);
-        self.types.fn_ptr(params, ret)
     }
 
     #[inline]
@@ -281,10 +280,6 @@ impl Checker<'_> {
             }
             if sig.ret != m.ret {
                 return Err(format!("method '{sname}.{}' returns '{}', '{iname}' expects '{}'", m.name, self.types.display(sig.ret), self.types.display(m.ret)));
-            }
-            let extra = Effects(sig.effective_effects().0 & Effects::ENFORCED.0).diff(m.effects);
-            if !extra.is_empty() {
-                return Err(format!("method '{sname}.{}' performs effect(s) '{}' not declared on '{iname}'", m.name, extra.format()));
             }
             fns.push(fid);
         }

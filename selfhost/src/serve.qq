@@ -2,21 +2,228 @@
 import ast.*; import cli_aux.*; import tys: seed_types
 
 _MAX_LINE=4096
+_MAX_XCACHE=64
+
+struct WorkerArg: vp *VerifyPool, idx uint
+
+struct VerifyPool:
+ mu,cv_go,cv_done uint
+ gen,done,nthreads,ok uint
+ stop,tried bool
+ files *Vec<File>
+ tids,bptrs,bcaps uint[3]
+ bufs Vec<Buf>
+ w0,w1,w2 WorkerArg
+
+struct Watch:
+ ready bool
+ wp pool.Pool
+ req_files,miss_paths,watch_dirs,dir_raws Vec<str>
+ mf_path,mf_src str
+ max_file uint
 
 struct Session:
  sm tys.Sema
  plan query_cache.Plan
- check_out,safety_out,sig Buf
+ watch Watch
+ vpool VerifyPool
+ check_out,safety_out,sig,scratch,x_buf Buf
+ x_map map.StrMap
+ x_vals Vec<str>
+ x_pool pool.Pool
  valid bool
 
-Session.close() uses alloc mem:
+Watch.clear() uses alloc:
+ ready=false; req_files.clear(); miss_paths.clear(); watch_dirs.clear(); dir_raws.clear()
+ mf_path=""; mf_src=""; max_file=0; wp.rewind(pool.PoolMark{})
+
+Watch.close() uses alloc:
+ req_files.close(); miss_paths.close(); watch_dirs.close(); dir_raws.close(); wp.close()
+
+_file_same_buf(path,src str,ptr *byte,cap uint) bool uses io mem:
+ if fs.path_kind(path)!=fs.PK_FILE: return false
+ fd=open_fd(path,0,0)
+ if fd<0: return false
+ need=src.len+1
+ if need>cap { _=close_fd(fd as uint); return false }
+ got=0; ok=true
+ while got<need:
+  r=read_fd(fd as uint,(ptr as uint+got) as *byte,need-got)
+  if r<0||(r as uint)>need-got { ok=false; break }
+  if r==0: break
+  got+=r as uint
+ _=close_fd(fd as uint)
+ ok && got==src.len && (ptr[..got] as str)==src
+
+_file_same(path,src str,scratch *Buf) bool uses io alloc mem:
+ need=src.len+1
+ if scratch.cap<need: scratch.reserve(need)
+ _file_same_buf(path,src,scratch.ptr,scratch.cap)
+
+_vp_worker(arg uint) uses io mem sync:
+ wa=arg as *WorkerArg; vp=wa.vp; idx=wa.idx; seen=0
+ while true:
+  mutex_lock(vp.mu)
+  while vp.gen==seen && !vp.stop: cond_wait(vp.cv_go,vp.mu)
+  if vp.stop { mutex_unlock(vp.mu); return }
+  seen=vp.gen; fs_ptr=vp.files; nt=vp.nthreads+1; bp=vp.bptrs[idx] as *byte; bc=vp.bcaps[idx]
+  mutex_unlock(vp.mu)
+  ok=true; i=idx; n=fs_ptr.len
+  while i<n:
+   if !_file_same_buf(fs_ptr[i].path,fs_ptr[i].src,bp,bc) { ok=false; break }
+   i+=nt
+  mutex_lock(vp.mu)
+  if !ok: vp.ok=0
+  vp.done++
+  if vp.done==vp.nthreads: cond_signal(vp.cv_done)
+  mutex_unlock(vp.mu)
+
+VerifyPool.ensure(need uint) uses alloc io mem sync:
+ if !tried:
+  tried=true
+  nc=cpu_count()
+  want=if nc<=1: 0 elif nc>=4: 3 else: nc-1
+  if want>0:
+   mu=mutex_new(); cv_go=cond_new(); cv_done=cond_new()
+   w0=WorkerArg{vp=self idx=0}; w1=WorkerArg{vp=self idx=1}; w2=WorkerArg{vp=self idx=2}
+   for k..want:
+    b=str.buf_with_cap(need); bufs.push(b)
+    wa=if k==0: (&w0) as uint elif k==1: (&w1) as uint else: (&w2) as uint
+    h=thread_spawn(_vp_worker,wa)
+    if h==0: break
+    tids[nthreads]=h; nthreads++
+   if nthreads==0:
+    cond_free(cv_done); cond_free(cv_go); mutex_free(mu); mu=0; cv_go=0; cv_done=0; bufs.close(); return
+ for k..nthreads:
+  if bufs[k].cap<need: bufs[k].reserve(need)
+  bptrs[k]=bufs[k].ptr as uint; bcaps[k]=bufs[k].cap
+
+VerifyPool.start(files *Vec<File>,max_len uint,scratch *Buf) bool uses alloc io mem sync:
+ need=max_len+1
+ if scratch.cap<need: scratch.reserve(need)
+ if files.len>=32: ensure(need)
+ if nthreads==0: return false
+ mutex_lock(mu)
+ self.files=files; ok=1; done=0; gen++
+ cond_broadcast(cv_go)
+ mutex_unlock(mu)
+ true
+
+VerifyPool.finish(pre_ok bool,scratch *Buf) bool uses io mem sync:
+ main_ok=pre_ok
+ if main_ok:
+  fs=self.files; i=nthreads; nt=nthreads+1; n=fs.len
+  while i<n:
+   if !_file_same_buf(fs[i].path,fs[i].src,scratch.ptr,scratch.cap) { main_ok=false; break }
+   i+=nt
+ mutex_lock(mu)
+ while done<nthreads: cond_wait(cv_done,mu)
+ res=ok!=0 && main_ok
+ mutex_unlock(mu)
+ res
+
+VerifyPool.close() uses alloc mem sync:
+ if nthreads>0:
+  mutex_lock(mu); stop=true; cond_broadcast(cv_go); mutex_unlock(mu)
+  for k..nthreads: _=thread_join(tids[k])
+  nthreads=0
+ if mu!=0 { cond_free(cv_done); cond_free(cv_go); mutex_free(mu); mu=0; cv_go=0; cv_done=0 }
+ bufs.close()
+
+_add_watch_dir(dirs *Vec<str>,wp *pool.Pool,d str) uses alloc:
+ if d.len==0: return
+ for x in *dirs { if x==d: return }
+ dirs.push(wp.dup(d))
+
+Watch.capture(ctx const *Ctx,files *Vec<str>,sp *pool.Pool) uses alloc mem io:
+ clear()
+ if ctx.files.len==0: return
+ for i..files.len: req_files.push(wp.dup(pool.norm_path(sp,files[i])))
+ fdir=if files.len>0: str.path_dir(files[0]) else: "."
+ dir=pool.norm_path(sp,fdir)
+ for _..32:
+  cand=pkg_cache.join_raw(sp,dir,"qq.toml")
+  k=fs.path_kind(cand)
+  if k==fs.PK_MISSING: miss_paths.push(wp.dup(cand))
+  elif k==fs.PK_FILE:
+   text=fs.read_all(cand) !_: return
+   mf_path=wp.dup(cand); mf_src=wp.dup(text); pkg_cache.free_str(text)
+   lp=pkg_cache.join_raw(sp,dir,"qq.lock")
+   if fs.path_kind(lp)!=fs.PK_MISSING: return
+   miss_paths.push(wp.dup(lp))
+   break
+  else: return
+  if dir in "/",".": break
+  nd=str.path_dir(dir)
+  if nd==dir: break
+  dir=nd
+ mf=load.discover_manifest(sp,fdir)
+ if mf.err.len>0: return
+ for i..files.len: _add_watch_dir(&watch_dirs,&wp,pool.norm_path(sp,str.path_dir(files[i])))
+ if mf.found { _add_watch_dir(&watch_dirs,&wp,mf.src_dir); _add_watch_dir(&watch_dirs,&wp,mf.root) }
+ sdir=load.find_std_dir(sp,mf)
+ if sdir.len>0: _add_watch_dir(&watch_dirs,&wp,sdir)
+ for i..ctx.files.len:
+  f=&ctx.files[i]
+  if f.src.len>max_file: max_file=f.src.len
+  _add_watch_dir(&watch_dirs,&wp,str.path_dir(f.path))
+ for mi..ctx.mods.len:
+  m=ctx.mods[mi]
+  for ii..m.imp_n:
+   ip=ctx.imports[m.imp_s+ii].path
+   while str.starts_with(ip,"./"): ip=ip[2..]
+   if _=str.index_of_byte(ip,'/'):
+    if str.starts_with(ip,"std/") && !str.contains(ip[4..],"/"):
+     for di..watch_dirs.len:
+      if watch_dirs[di]!=sdir && fs.path_kind(pkg_cache.join_raw(sp,watch_dirs[di],"std"))!=fs.PK_MISSING: return
+    else: return
+ for i..watch_dirs.len:
+  d=watch_dirs[i]
+  if fs.path_kind(d)!=fs.PK_DIR: return
+  raw=sys_read_dir(d) else return
+  dir_raws.push(wp.dup(raw))
+  pkg_cache.free_str(raw)
+ ready=true
+
+Watch.same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool,scratch *Buf) bool uses alloc mem io sync:
+ if !ready || files.len!=req_files.len: return false
+ for i..files.len:
+  if pool.norm_path(sp,files[i])!=req_files[i]: return false
+ par=vp.start(&ctx.files,max_file,scratch)
+ ok=true
+ for i..miss_paths.len:
+  if fs.path_kind(miss_paths[i])!=fs.PK_MISSING { ok=false; break }
+ if ok && mf_path.len>0 && !_file_same(mf_path,mf_src,scratch): ok=false
+ if ok:
+  for i..watch_dirs.len:
+   d=watch_dirs[i]
+   if fs.path_kind(d)!=fs.PK_DIR { ok=false; break }
+   raw=sys_read_dir(d) else { ok=false; break }
+   same=raw==dir_raws[i]
+   pkg_cache.free_str(raw)
+   if !same { ok=false; break }
+ if par: return vp.finish(ok,scratch)
+ if !ok: return false
+ for i..ctx.files.len:
+  if !_file_same_buf(ctx.files[i].path,ctx.files[i].src,scratch.ptr,scratch.cap): return false
+ true
+
+Session._clear_caches() uses alloc:
+ check_out.clear(); safety_out.clear(); sig.clear()
+ x_map.clear(); x_vals.clear(); x_pool.rewind(pool.PoolMark{})
+
+Session.close() uses alloc mem sync:
+ vpool.close()
+ watch.close()
  plan.close()
  close_checked(&sm)
- check_out.close(); safety_out.close(); sig.close()
+ check_out.close(); safety_out.close(); sig.close(); scratch.close(); x_buf.close()
+ x_map.close(); x_vals.close(); x_pool.close()
 
 // Keep the large tables allocated across revisions. Every index restarts at zero.
 _clear_checker(sm *tys.Sema) uses alloc mem:
  sm.ty_flags.clear(); sm.mod_has_enum.clear(); sm.fn_mdepth.clear(); sm.st_mdepth.clear(); sm.en_mdepth.clear(); sm.mono_rep.clear(); sm.lam_map.clear(); sm.tup_map.clear()
+ sm.drops.by_ty.clear(); sm.drops.call_fn.clear(); sm.drops.h_fids.clear(); sm.drops.h_tys.clear(); sm.drops.h_cs.clear(); sm.drops.h_cn.clear(); sm.drops.h_cp.clear(); sm.drops.h_map.clear()
  with sm
  sm.tys.clear(); vec_elem.clear(); tcache.clear(); ucache.clear(); tids.clear(); strs.clear()
  structs.clear(); sfields.clear(); enums.clear(); evars.clear(); vfields.clear()
@@ -40,18 +247,16 @@ Session.same_roots(files *Vec<str>,sp *pool.Pool) bool uses alloc mem io:
  if files.len>ctx.files.len: return false
  for i..files.len:
   path=pool.norm_path(sp,files[i])
-  if path!=ctx.files[i].path || fs.path_kind(path)!=fs.PK_FILE: return false
-  data=fs.read_all(path) !_ { return false }
-  same=data==ctx.files[i].src
-  pkg_cache.free_str(data)
-  if !same: return false
+  if path!=ctx.files[i].path || !_file_same(path,ctx.files[i].src,&scratch): return false
  true
 
-Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io:
+Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io sync:
  ctx=sm.ctx
- use edits=vec.new<load.Edit>()
  // A failed dependency can still leave every requested root complete.
  if roots && (valid || files.len<=plan.edges.len) && same_roots(files,sp): return true
+ if !roots && valid && plan.edges.len>0 && plan.edges.len==ctx.files.len && watch.same(ctx,files,sp,&vpool,&scratch): return true
+ watch.clear()
+ use edits=vec.new<load.Edit>()
  if roots || plan.edges.len==0: plan.rewind(ctx,0)
  elif !valid: plan.rewind(ctx,plan.edges.len)
  ctx.quiet=true
@@ -60,11 +265,14 @@ Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io
   n=plan.edges.len
   for i..3:
    valid=load.load_plan(ctx,files,edits.as_slice(),&plan)
-   if valid && i==0 && n>0 && n==plan.edges.len: return true
+   if valid && i==0 && n>0 && n==plan.edges.len:
+    watch.capture(ctx,files,sp)
+    return true
    if valid || plan.mismatch==NO: break
    // A second mismatch means the prefix itself changed during the retry.
    plan.rewind(ctx,if i==0: plan.mismatch else: 0)
- check_out.clear(); safety_out.clear(); sig.clear()
+  if valid && plan.edges.len==ctx.files.len: watch.capture(ctx,files,sp)
+ _clear_caches()
  valid
 
 // The checker expands default arguments in place. Context must see the original call.
@@ -81,6 +289,8 @@ Session.check(report bool) uses alloc mem io:
   ctx.exprs[c.id].ival=c.n
  ctx.original_calls.clear()
  if !report: autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out)
+ dst=if report: &safety_out else: &check_out
+ if !str.is_utf8(dst.as_str()) { dst.clear(); _error(dst,"invalid UTF-8 result") }
  _clear_checker(&sm)
  plan.rewind(ctx,plan.edges.len)
 
@@ -102,7 +312,7 @@ _text(out *Buf,s str) uses alloc:
  sigs.push_jstr(out,s)
  out.push("}\n")
 
-Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) uses alloc mem io:
+Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc mem io sync:
  pos=0; op=_word(line,&pos)
  name=if op=="x": _word(line,&pos) else: ""
  opt=_word(line,&pos)
@@ -113,41 +323,56 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) uses alloc mem io
  elif opt.len>0: bad=true
  if bad || !(op in "c","s","x","safety") || (op=="x" && name.len==0):
   _error(out,"expected c | safety | s | x Name [-b N]")
-  return
+  return false
  msg=resolve_inputs(sp,files)
- if msg.len>0 { _error(out,msg); return }
+ if msg.len>0 { _error(out,msg); return false }
  ctx=sm.ctx
  if !refresh(files,sp,op=="s"):
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out)
   else: _error(out,"cannot load project")
-  return
+  return false
  if op in "c","safety":
   check(op=="safety")
   out.push(if op=="c": check_out.as_str() else: safety_out.as_str())
+  return true
  elif op=="s":
-  if sig.len==0: sig.push(doc.format_sigs_ast(ctx,sigs.SigsOpts{no_deps=true lines=true roots=files.len}))
-  _text(out,sig.as_str())
- else:
-  use b=str.buf_new()
-  if refs.format_context(ctx,name,true,false,25,cap,&b): _text(out,b.as_str())
-  else: _error(out,"not found")
+  if sig.len==0:
+   use s=str.buf_new()
+   _text(&s,doc.format_sigs_ast(ctx,sigs.SigsOpts{no_deps=true lines=true roots=files.len}))
+   if str.is_utf8(s.as_str()): sig.push(s.as_str())
+   else { _error(out,"invalid UTF-8 result"); return true }
+  out.push(sig.as_str())
+  return true
+ xk_s=pool.join3(sp,name,":",pool.fmt_u(sp,cap))
+ if idx=x_map.get(xk_s):
+  out.push(x_vals[idx])
+  return true
+ x_buf.clear()
+ if refs.format_context(ctx,name,true,false,25,cap,&x_buf): _text(out,x_buf.as_str())
+ else: _error(out,"not found")
+ if !str.is_utf8(out.as_str()) { out.clear(); _error(out,"invalid UTF-8 result"); return true }
+ if x_vals.len<_MAX_XCACHE:
+  xk=x_pool.dup(xk_s); xv=x_pool.dup(out.as_str())
+  nidx=x_vals.len; x_map.set(xk,nidx); x_vals.push(xv)
+ true
 
-_reply(sess *Session,line str,long bool,st,n uint) bool uses alloc mem io:
- use out=str.buf_new()
- if long: _error(&out,"request exceeds 4096 bytes")
- elif !str.is_utf8(line): _error(&out,"invalid UTF-8 request")
+_reply(sess *Session,line str,long bool,st,n uint,out *Buf) bool uses alloc mem io sync:
+ out.clear()
+ if long: _error(out,"request exceeds 4096 bytes")
+ elif !str.is_utf8(line): _error(out,"invalid UTF-8 request")
  else:
   use sp=pool.pool_new()
   use files=vec.with_cap<str>(n-st)
   for i in st..n: files.push(os.argv(i))
-  sess.query(line,&files,&sp,&out)
-  if !str.is_utf8(out.as_str()) { out.clear(); _error(&out,"invalid UTF-8 result") }
+  verified=sess.query(line,&files,&sp,out)
+  if !verified && !str.is_utf8(out.as_str()) { out.clear(); _error(out,"invalid UTF-8 result") }
  io.write_all_fd(1,out.as_str())
 
-run(st,n uint) int uses io alloc mem:
+run(st,n uint) int uses io alloc mem sync:
  for i in st..n { if str.starts_with(os.argv(i),"-"): return err_flag("serve",os.argv(i)) }
  ctx=ctx_new(); defer close_ctx_srcs(&ctx)
- use sess=Session{sm=tys.sema_new(&ctx) plan=query_cache.new(true)}
+ use sess=Session{sm=tys.sema_new(&ctx) plan=query_cache.new(true) watch=Watch{wp=pool.pool_new()} x_map=map.str_new() x_pool=pool.pool_new()}
+ use out=str.buf_new()
  use line=str.buf_new()
  data byte[4096]; long=false
  while true:
@@ -162,8 +387,8 @@ run(st,n uint) int uses io alloc mem:
    if len>_MAX_LINE-line.len: long=true
    if !long: line.push(left[..len])
    if len==left.len: break
-   if !_reply(&sess,line.as_str(),long,st,n): return 1
+   if !_reply(&sess,line.as_str(),long,st,n,&out): return 1
    line.clear(); long=false
    pos+=len+1
- if (long||line.len>0) && !_reply(&sess,line.as_str(),long,st,n): return 1
+ if (long||line.len>0) && !_reply(&sess,line.as_str(),long,st,n,&out): return 1
  0

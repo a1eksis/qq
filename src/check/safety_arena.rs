@@ -19,6 +19,7 @@ pub(super) struct SafetySummaries {
     pub fn_stores_arg: Vec<Box<[u64]>>,
     pub fn_stores_global: Vec<u64>,
     pub fn_closes_arg: Vec<u64>,
+    pub fn_must_close_arg: Vec<u64>,
     pub fn_mutates_param: Vec<u64>,
     pub fn_arena_mut: Vec<u64>,
     pub fn_backing_mut: Vec<u64>,
@@ -27,6 +28,7 @@ pub(super) struct SafetySummaries {
 }
 
 impl SafetySummaries {
+    #[inline] pub(super) fn must_close_slot(&self, fid: FnId, slot: usize) -> bool { slot < 64 && self.fn_must_close_arg[fid.0 as usize] & (1u64 << slot) != 0 }
     #[inline] pub(super) fn stores_into(&self, fid: FnId, dst: usize, src: usize) -> bool { dst >= 64 || src >= 64 || self.fn_stores_arg[fid.0 as usize].get(dst).is_some_and(|row| row & (1u64 << src) != 0) }
     #[inline] pub(super) fn stores_to_global(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_stores_global[fid.0 as usize] & (1u64 << slot)) != 0 }
     #[inline] pub(super) fn closes_slot(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_closes_arg[fid.0 as usize] & (1u64 << slot)) != 0 }

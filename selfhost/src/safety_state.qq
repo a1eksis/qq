@@ -1,16 +1,9 @@
 /// Safety analysis state, path-overlap tracking, and target invalidation helpers.
 
 import ast.*; import safety_util.*; import tys.*
-FL_CLOSED = 1 as byte
-FL_MOVED = 2 as byte
-FL_ALIAS = 4 as byte
-FL_PAL = 8 as byte
-FL_RAII = 16 as byte
-FL_DEFER = 32 as byte
-FL_FLOW = 15 as byte
-FL_RD = 48 as byte
-FL_EDGED = 64 as byte
-CK_RAII = 1; CK_DEFER = 2
+FL_CLOSED = 1 as byte; FL_MOVED = 2 as byte; FL_ALIAS = 4 as byte; FL_PAL = 8 as byte
+FL_RAII = 16 as byte; FL_DEFER = 32 as byte; FL_FLOW = 15 as byte; FL_RD = 48 as byte; FL_EDGED = 64 as byte
+CK_RAII = 1; CK_DEFER = 2; CK_IMP = 3
 
 struct Storage: vid, mask uint, isolated bool
 struct BEdge: src, own, field uint
@@ -26,7 +19,7 @@ struct PlaceKey: grp, rk, pid uint
 struct PlaceBorrow: grp, rk, pid uint, is_mut bool
 
 struct State:
- flags Vec<byte>
+ flags, live Vec<byte>
  cpaths, dpaths Vec<CPath>
  borrows, arena, glob_alias Vec<BEdge>
  pointers Vec<Pointer>
@@ -41,7 +34,8 @@ struct SCtx:
  sm *Sema
  sum *safety_sum.SafetySum
  sp *pool.Pool
- nloc, self_vid, fid, defer_base uint
+ dl drop_live.LiveCtx
+ nloc, self_vid, fid, defer_base, skip_ret_vid uint
  is_param Vec<byte>
  with_has Vec<byte>
  with_roots Vec<WithRoot>
@@ -68,7 +62,9 @@ struct SCtx:
  born Vec<uint>; lseq, cloop uint
 
 own_new() OwnPair: OwnPair{b=vec.new<uint>() a=vec.new<uint>()}
-own_close(o *OwnPair) uses alloc { o.b.close(); o.a.close() }
+OwnPair.close() uses alloc { b.close(); a.close() }
+own_close(o *OwnPair) uses alloc: o.close()
+RetSnap.close() uses alloc { own.close(); vids.close() }
 
 own_clone(o *OwnPair) OwnPair uses alloc:
  r = OwnPair{b=vec.with_cap<uint>(o.b.len) a=vec.with_cap<uint>(o.a.len)}
@@ -77,12 +73,13 @@ own_clone(o *OwnPair) OwnPair uses alloc:
  r
 
 state_new(nloc uint) State uses alloc:
- f = vec.with_cap<byte>(nloc)
- for _i..nloc: f.push(0)
- State{flags=f cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<uint>()}
+ f = vec.with_cap<byte>(nloc); lv = vec.with_cap<byte>(nloc)
+ for _i..nloc { f.push(0); lv.push(0) }
+ State{flags=f live=lv cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<uint>()}
 
-state_close(st *State) uses alloc:
- st.pointers.close(); st.independent.close(); st.flags.close(); st.cpaths.close(); st.dpaths.close(); st.borrows.close(); st.arena.close(); st.glob_alias.close(); st.inv_own.close()
+State.close() uses alloc:
+ pointers.close(); independent.close(); flags.close(); live.close(); cpaths.close(); dpaths.close(); borrows.close(); arena.close(); glob_alias.close(); inv_own.close()
+state_close(st *State) uses alloc: st.close()
 
 _copy_pod<T>(dst *Vec<T>, src *Vec<T>) uses alloc:
  dst.clear(); n = src.len
@@ -92,10 +89,11 @@ _copy_pod<T>(dst *Vec<T>, src *Vec<T>) uses alloc:
 
 state_reset_copy(dst *State, src *State) uses alloc:
  n = src.flags.len
- if n == 0 { if dst.flags.len > 0: dst.flags.clear() }
+ if n == 0 { if dst.flags.len > 0: dst.flags.clear(); if dst.live.len > 0: dst.live.clear() }
  else:
   if dst.flags.cap < n { dst.flags.clear(); dst.flags.reserve(n) }
   trust { memcpy(dst.flags.ptr, src.flags.ptr, n); dst.flags.len = n }
+  if src.live.len > 0 { if dst.live.cap < src.live.len { dst.live.clear(); dst.live.reserve(src.live.len) }; trust { memcpy(dst.live.ptr, src.live.ptr, src.live.len); dst.live.len = src.live.len } } elif dst.live.len > 0: dst.live.clear()
  if src.cpaths.len > 0: _copy_pod<CPath>(&dst.cpaths, &src.cpaths) elif dst.cpaths.len > 0: dst.cpaths.clear()
  if src.dpaths.len > 0: _copy_pod<CPath>(&dst.dpaths, &src.dpaths) elif dst.dpaths.len > 0: dst.dpaths.clear()
  if src.borrows.len > 0: _copy_pod<BEdge>(&dst.borrows, &src.borrows) elif dst.borrows.len > 0: dst.borrows.clear()
@@ -159,6 +157,7 @@ state_union_chg(dst *State, src *State) bool uses alloc:
  ch = safety_field.merge_storage(dst,src); n = dst.flags.len
  if n > 0 && src.flags.len >= n:
   trust { if _or_flags(dst.flags.ptr, src.flags.ptr, n): ch = true }
+ if drop_live.union_live(dst, src): ch = true
  if src.cpaths.len > 0:
   for i..src.cpaths.len:
    cp = src.cpaths[i]; has = false
@@ -324,22 +323,14 @@ saturate_state(sc *SCtx, st *State) uses alloc:
  st.independent.clear()
  for v..sc.nloc:
   if v < st.flags.len: st.flags[v] = st.flags[v] | FL_ALIAS
+  if v < st.live.len && st.live[v] != 0: st.live[v] = drop_live.LV_BOTH
  for i..st.borrows.len: _=state_set_inv(st, st.borrows[i].src, st.borrows[i].own, false)
  for i..st.arena.len: _=state_set_inv(st, st.arena[i].src, st.arena[i].own, false)
 
-new_sctx(sm *Sema, sum *safety_sum.SafetySum, sp *pool.Pool) SCtx uses alloc mem:
- SCtx{sm=sm sum=sum sp=sp nloc=0 self_vid=NO fid=NO defer_base=0 is_param=vec.new<byte>() with_has=vec.new<byte>() with_roots=vec.new<WithRoot>() lid_name=vec.new<str>() seen_owned=vec.new<byte>() cp_strs=vec.new<str>() cp_map=map.str_new() esc_ret=false in_trust=false fn_has_mem=false skip_send=true warn_leaks=false names_built=false has_rd=false loops=vec.new<LoopEdges>() iter_own=vec.new<uint>() idx_own=vec.new<uint>() match_own=vec.new<uint>() cleanups=vec.new<Cleanup>() cl_paths=vec.new<CPath>() cl_vids=vec.new<uint>() ret_snap=RetSnap{has=false fi=0 ln=0 col=0 eid=0 own=own_new() vids=vec.new<uint>()} owned=vec.new<OwnedItem>() seen_e114=map.u64_new() seen_e122=map.u64_new() seen_e123=map.u64_new() seen_e130=map.u64_new() seen_e131=map.u64_new() seen_e132=map.u64_new() seen_e134=map.u64_new() spool=vec.new<State>() al_grps=vec.new<PlaceBorrow>() al_muts=vec.new<PlaceBorrow>() al_reads=vec.new<PlaceKey>() al_arena=vec.new<PlaceKey>() al_paths=vec.new<str>() c_bp=vec.new<uint>() c_ap=vec.new<uint>() c_obs=vec.new<uint>() c_obn=vec.new<uint>() c_oas=vec.new<uint>() c_oan=vec.new<uint>() tmp_u=vec.new<uint>() c_segs=vec.new<str>() tmp_own=own_new() born=vec.new<uint>() lseq=0 cloop=0}
+new_sctx() SCtx uses alloc mem:
+ trust { SCtx{sm=0 as *Sema sum=0 as *safety_sum.SafetySum sp=0 as *pool.Pool dl=drop_live.live_new() nloc=0 self_vid=NO fid=NO defer_base=0 skip_ret_vid=NO is_param=vec.new<byte>() with_has=vec.new<byte>() with_roots=vec.new<WithRoot>() lid_name=vec.new<str>() seen_owned=vec.new<byte>() cp_strs=vec.new<str>() cp_map=map.str_new() esc_ret=false in_trust=false fn_has_mem=false skip_send=true warn_leaks=false names_built=false has_rd=false loops=vec.new<LoopEdges>() iter_own=vec.new<uint>() idx_own=vec.new<uint>() match_own=vec.new<uint>() cleanups=vec.new<Cleanup>() cl_paths=vec.new<CPath>() cl_vids=vec.new<uint>() ret_snap=RetSnap{has=false fi=0 ln=0 col=0 eid=0 own=own_new() vids=vec.new<uint>()} owned=vec.new<OwnedItem>() seen_e114=map.u64_new() seen_e122=map.u64_new() seen_e123=map.u64_new() seen_e130=map.u64_new() seen_e131=map.u64_new() seen_e132=map.u64_new() seen_e134=map.u64_new() spool=vec.new<State>() al_grps=vec.new<PlaceBorrow>() al_muts=vec.new<PlaceBorrow>() al_reads=vec.new<PlaceKey>() al_arena=vec.new<PlaceKey>() al_paths=vec.new<str>() c_bp=vec.new<uint>() c_ap=vec.new<uint>() c_obs=vec.new<uint>() c_obn=vec.new<uint>() c_oas=vec.new<uint>() c_oan=vec.new<uint>() tmp_u=vec.new<uint>() c_segs=vec.new<str>() tmp_own=own_new() born=vec.new<uint>() lseq=0 cloop=0} }
 
-close_sctx(sc *SCtx) uses alloc:
- while sc.loops.len > 0 { le = pop_loop(&sc.loops); state_close(&le.brk); state_close(&le.cont) }
- while sc.spool.len > 0 { sp_ = safety_defer.pop_state(&sc.spool); state_close(&sp_) }
- sc.spool.close(); sc.al_grps.close(); sc.al_muts.close(); sc.al_reads.close(); sc.al_arena.close(); sc.al_paths.close()
- sc.c_bp.close(); sc.c_ap.close(); sc.c_obs.close(); sc.c_obn.close(); sc.c_oas.close(); sc.c_oan.close(); sc.tmp_u.close(); sc.c_segs.close(); own_close(&sc.tmp_own); sc.born.close()
- sc.is_param.close(); sc.with_has.close(); sc.with_roots.close(); sc.lid_name.close(); sc.seen_owned.close(); sc.cp_strs.close(); sc.cp_map.close()
- sc.loops.close(); sc.iter_own.close(); sc.idx_own.close(); sc.match_own.close(); sc.cleanups.close(); sc.cl_paths.close(); sc.cl_vids.close()
- own_close(&sc.ret_snap.own); sc.ret_snap.vids.close(); sc.owned.close()
- sc.seen_e114.close(); sc.seen_e122.close(); sc.seen_e123.close(); sc.seen_e130.close()
- sc.seen_e131.close(); sc.seen_e132.close(); sc.seen_e134.close()
+close_sctx(sc *SCtx) uses alloc: drop_val(sc)
 
 lname(sc *SCtx, vid uint) str uses alloc:
  if vid != NO && vid == sc.self_vid: return "self"

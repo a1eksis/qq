@@ -64,12 +64,14 @@ impl Checker<'_> {
             lctx.reset(None, ctx.module, None, false);
             lctx.in_probe = true;
             lctx.type_subst = ctx.type_subst.clone();
-            lctx.captures = fn_caps;
+            lctx.captures = fn_caps.clone();
             lctx.push_scope();
             for (lp, &pt) in params.iter().zip(&ptys) { lctx.scopes.push((lp.name.clone(), pt)); }
             let bt = self.check_block(arena, &mut lctx, body, exp_ret);
             let rty = exp_ret.unwrap_or_else(|| lctx.inferred_ret.unwrap_or(bt));
-            return self.types.closure(ptys, rty, exp_eff.unwrap_or(lctx.used_effects));
+            if exp_ret.is_some() || !self.contains_void(rty) {
+                return self.types.closure(ptys, rty, exp_eff.unwrap_or(lctx.used_effects));
+            }
         }
         let key = (id, ptys.clone());
         let env_ty = self.types.ptr(false, self.types.u8_);
@@ -108,7 +110,6 @@ impl Checker<'_> {
             let rty = exp_ret.unwrap_or_else(|| lctx.inferred_ret.unwrap_or(bt));
             let s = &mut self.fns[fid.0 as usize];
             s.ret = rty;
-            s.ret_inferred = false;
             s.inferred_effects = lctx.used_effects;
             fid
         };
@@ -128,6 +129,7 @@ impl Checker<'_> {
             let cap_info: Vec<(String, Option<usize>, bool)> = caps.iter().map(|(n, _, oc, s)| (n.clone(), *oc, *s)).collect();
             self.expr_res.insert(id, ExprRes::Closure { thunk: fid, captures: cap_info });
         }
+        if self.pending_callback(fid) { return self.types.void; }
         let rty = self.fns[fid.0 as usize].ret;
         let out_eff = if let Some(ee) = exp_eff { ee } else { feff };
         let _ = NO_TY;

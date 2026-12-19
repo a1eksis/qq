@@ -5,6 +5,7 @@ mod destruction;
 mod expr;
 mod fmt;
 mod fstr;
+mod implicit;
 mod lower;
 mod opt;
 mod opt_loop;

@@ -47,6 +47,7 @@ pub(super) struct Checker<'a> {
     pub fn_type_subst: FxMap<FnId, FxMap<String, TyId>>,
     pub pending_mono: Vec<PendingMono>,
     pub callers: Vec<Vec<u32>>,
+    pub callbacks: super::infer::Callbacks,
     pub eff_callees: Vec<Vec<(usize, bool, bool)>>,
     pub drop_only: FxMap<usize, Effects>,
     pub header_ends: Vec<(u32, u32)>,
@@ -105,7 +106,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         generic_methods: FxMap::default(), mono_structs: FxMap::default(), mono_enums: FxMap::default(),
         mono_fns: FxMap::default(), mono_methods: FxMap::default(), mono_enum_methods: FxMap::default(), lambda_fns: FxMap::default(), fn_captures: FxMap::default(), tuple_map: FxMap::default(), fn_type_subst: FxMap::default(),
         header_ends: Vec::new(), excluded: FxMap::default(),
-        pending_mono: Vec::new(), callers: Vec::new(), eff_callees: Vec::new(), drop_only: FxMap::default(), dirty: Vec::new(),
+        pending_mono: Vec::new(), callers: Vec::new(), callbacks: Default::default(), eff_callees: Vec::new(), drop_only: FxMap::default(), dirty: Vec::new(),
         reported_cycles: FxSet::default(), reported_gen_sigs: FxSet::default(), mono_depth: 0, mono_limit_hit: false, fn_mono_depth: FxMap::default(), ty_mono_depth: FxMap::default(),
         expr_ty: Vec::new(), expr_has_err: Vec::new(), expr_err: FxMap::default(),
         expr_res: HashMap::new(), call_arg_order: HashMap::new(),
@@ -131,7 +132,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
     c.expr_ty = vec![NO_TY; arena.exprs.len()];
     c.expr_has_err = vec![false; arena.exprs.len()];
     let mut ctx = FnCtx::default();
-    if let Err(span) = c.infer_bodies(&mut arena, &mut ctx) {
+    if let Err(span) = c.infer_bodies(&mut arena, &mut ctx, 0) {
         c.diags.error("E116", span, "type inference did not converge, add an explicit type");
     } else {
         c.propagate_effects();
@@ -147,7 +148,8 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         c.stmt_var_ty.reserve(arena.stmts.len() / 2);
         c.check_bodies_report(&mut arena, &mut ctx);
         if c.types.structs.len() + c.types.enums.len() > ntypes { c.check_type_cycles(); }
-        if c.reported_cycles.is_empty() { c.check_safety(&arena); }
+        if c.reported_cycles.is_empty() { c.complete_drops(&mut arena, &mut ctx); }
+        c.report_effects(&arena);
         c.check_freestanding();
         c.check_stack_limit(&arena);
     }
@@ -197,16 +199,6 @@ impl Checker<'_> {
     #[inline]
     pub(super) fn is_dup(&self, mi: usize, di: usize) -> bool {
         !self.dup_decls.is_empty() && self.dup_decls.contains(&(mi, di))
-    }
-
-    #[inline]
-    pub(super) fn record_caller(&mut self, ctx: &FnCtx, callee: FnId) {
-        if !ctx.report && let Some(caller) = ctx.fn_id {
-            let list = &mut self.callers[callee.0 as usize];
-            let id = caller.0;
-            if list.last().is_none_or(|&last| last < id) { list.push(id); }
-            else if list.last() != Some(&id) && let Err(i) = list.binary_search(&id) { list.insert(i, id); }
-        }
     }
 
     #[inline]

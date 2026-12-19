@@ -43,6 +43,10 @@ Vec<T>.last() ?T:
  if len==0: return none
  trust { *(ptr+(len-1)*T.size) }
 
+/// Borrows an element without copying it, or returns none outside the vector.
+Vec<T>.at(i uint) ?const *T:
+ if i<len: &self[i] else: none
+
 Vec<T>.get(i uint) T:
  assert(i<len)
  trust { *(ptr+i*T.size) }
@@ -112,14 +116,19 @@ Vec<T>.all(pred Fn(const *T) bool) bool:
  true
 
 /// Keeps elements where `pred(&elem)` is true in order; drops removed elements if `T.has_close`.
-Vec<T>.retain(pred Fn(const *T) bool) uses alloc:
+Vec<T>.retain(pred Fn(const *T) bool):
  w=0
- for r..len:
+ // Find the first hole. Every retained element after it must move.
+ while w<len&&pred(&self[w] as const *T): w++
+ if w==len: return
+ if T.has_close: drop_val(&self[w])
+ for r in w+1..len:
   pr=trust { ptr+r*T.size }
-  if pred(pr as const *T):
-   if w!=r: trust { memcpy(ptr+w*T.size,pr,T.size) }
-   w++
-  elif T.has_close: drop_val(pr)
+  if !pred(pr as const *T):
+   if T.has_close: drop_val(pr)
+   continue
+  trust { memcpy(ptr+w*T.size,pr,T.size) }
+  w++
  len=w
 
 Vec<T>._swap(i,j uint):
@@ -174,7 +183,7 @@ Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
     _swap(root,ch); root=ch
 
 test "generic Vec<uint> and Vec<byte>":
- v=new<uint>()
+ use v=new<uint>()
  assert(v.is_empty())
  if _=v.last(): assert(false)
  for i..20: v.push(i*3)
@@ -191,12 +200,10 @@ test "generic Vec<uint> and Vec<byte>":
  v.reverse()
  sl=v.as_slice()
  assert(sl.len==5&&sl[0]==5&&sl[1]==4&&sl[2]==3&&sl[3]==2&&sl[4]==1)
- v.close()
- b=with_cap<byte>(4)
+ use b=with_cap<byte>(4)
  b.push('o'); b.push('k'); b.set(1,'!')
  b.reverse()
  assert(b.len==2&&b.get(0)=='!'&&b.get(1)=='o')
- b.close()
  // Nested Vec<Vec<uint>> — auto-drops inner Vecs via Vec.close() + drop_val!
  use vv=new<Vec<uint>>()
  i0=new<uint>(); i0.push(42); i0.push(99); vv.push(i0)
@@ -231,13 +238,26 @@ test "Vec transfers removed owners and closes discarded ones once":
  v.truncate(5); v.reverse(); assert(n==0)
  b=v.swap_remove(1); assert(b.n==4&&n==0)
  b.close(); assert(n==4)
- a=v.pop() else { trap() }; assert(a.n==2&&n==4); a.close()
+ a=v.pop() else trap(); assert(a.n==2&&n==4); a.close()
  v.set(1,_Probe{p 16}); assert(n==7)
  v.truncate(1); assert(n==23)
  v.clear(); v.clear(); assert(n==31)
  v.push(_Probe{p 32}); v.push(_Probe{p 64})
  v.retain(|x| x.n==64); assert(n==63)
  v.close(); assert(n==127)
+
+test "Vec borrows owners and compacts after the first rejection":
+ n=0; seen=0; v=new<_Probe>()
+ if _=v.at(0): assert(false)
+ for i..5: v.push(_Probe{(&n) as uint 1<<i})
+ if _=v.at(v.len): assert(false)
+ p=v.at(3) else trap()
+ assert(p.n==8&&n==0)
+ v.retain(|x| { seen+=x.n; (x.n&10)==0 })
+ assert(seen==31&&n==10&&v.len==3)
+ q=v.at(1) else trap()
+ assert(q.n==4&&v[0].n==1&&v[2].n==16)
+ v.close(); assert(n==31)
 
 // A copied byte block must never become an extra owner of a record.
 struct _SortOwner: drops,key uint, tail byte[113]

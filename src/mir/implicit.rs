@@ -1,0 +1,135 @@
+//! Emit the checker's cleanup plan. Only mixed control paths need a flag.
+use crate::ast::{ExprId, StmtId};
+use crate::check::implicit::{Binding, LIVE};
+use crate::mir::lower::{Cleanup, Lowerer, Val, VarLoc};
+use crate::mir::{Inst, Local, fn_is_fallible};
+use crate::types::{FnId, Ty, TyId};
+
+impl Lowerer<'_> {
+    pub(super) fn bind_cond_var(&mut self, cond: ExprId, bind: Option<(&str, Option<TyId>)>, val: Val, val_ty: TyId) {
+        let site = crate::check::implicit::Binding::Cond(cond);
+        if let Some((bn, hint)) = bind && (bn != "_" || self.c.drops.implicit.by_site.contains_key(&site)) {
+            let ty = hint.filter(|&t| t != self.c.types.error).unwrap_or(val_ty);
+            let loc = self.bind_var_shadow(bn, ty);
+            self.write_var(loc, val, val_ty);
+            self.bind_drop(site, loc);
+        }
+    }
+
+    pub(super) fn bind_drop(&mut self, site: Binding, loc: VarLoc) {
+        let plans = &self.c.drops.implicit;
+        let Some(&idx) = plans.by_site.get(&site) else { return };
+        let owner = plans.owners[idx];
+        let Some(method) = owner.method else { return };
+        let flag = owner.flag.then(|| {
+            let r = self.const_u64(u64::from(owner.armed));
+            self.drop_flags.insert(idx, r);
+            r
+        });
+        if owner.exits & LIVE != 0 {
+            self.cleanups.push(Cleanup::Close { var_loc: loc, is_ptr: false, method, flag });
+        }
+    }
+
+    pub(super) fn drop_before_write(&mut self, site: Binding, loc: VarLoc) {
+        let plans = &self.c.drops.implicit;
+        let Some(&(idx, state)) = plans.writes.get(&site) else { return };
+        let Some(method) = plans.owners[idx].method else { return };
+        let flag = self.drop_flags.get(&idx).copied();
+        if state & LIVE != 0 {
+            self.run_drop(loc, false, method, if state == LIVE { None } else { flag });
+        }
+        if let Some(r) = flag { self.emit(Inst::Const(r, 1)); }
+    }
+
+    pub(super) fn apply_owner_changes(&mut self, id: ExprId) {
+        if self.drop_flags.is_empty() { return; }
+        if let Some(changes) = self.c.drops.implicit.changes.get(&id) {
+            for &(idx, live) in changes {
+                if let Some(&r) = self.drop_flags.get(&idx) { self.emit(Inst::Const(r, u64::from(live))); }
+            }
+        }
+    }
+
+    pub(super) fn arm_mutation(&mut self, sid: StmtId) {
+        if !self.terminated && !self.drop_flags.is_empty()
+            && let Some(idx) = self.c.drops.implicit.mutations.get(&sid)
+            && let Some(&r) = self.drop_flags.get(idx) {
+            self.emit(Inst::Const(r, 1));
+        }
+    }
+
+    pub(super) fn run_drop(&mut self, loc: VarLoc, is_ptr: bool, method: FnId, flag: Option<Local>) {
+        let end = flag.map(|cond| {
+            let (run, end) = (self.new_block(), self.new_block());
+            self.branch(cond, run, end);
+            self.switch_to(run);
+            end
+        });
+        let recv = match loc {
+            VarLoc::Reg(r, _) if is_ptr => r,
+            VarLoc::Reg(r, ty) => {
+                let slot = self.alloc_slot_ty(ty);
+                let a = self.stack_addr(slot);
+                self.store_scalar(a, r, ty);
+                a
+            }
+            _ => {
+                let a = self.var_addr(loc);
+                if is_ptr { self.load_scalar(a, loc.ty(), false) } else { a }
+            }
+        };
+        let err = fn_is_fallible(&self.c.fns[method.0 as usize]).then(|| self.new_local());
+        self.emit(Inst::Call { dst: None, err, func: method, args: vec![recv] });
+        if let Some(end) = end {
+            self.jump(end);
+            self.switch_to(end);
+        }
+    }
+
+    pub(super) fn lower_unpack(&mut self, stmt: StmtId, names: &[String], value: ExprId) {
+        let c = self.c;
+        let Some(v) = self.lower_expr_ok(value) else { return };
+        let Ty::Struct(sid) = *c.types.get(c.ty_of(value)) else { return };
+        let fields = &c.types.structs[sid.0 as usize].fields;
+        for (i, (nm, field)) in names.iter().zip(fields).enumerate() {
+            let site = Binding::Local(stmt, i);
+            if nm == "_" {
+                self.close_ignored(site, v.as_addr(), field.offset, field.ty);
+                continue;
+            }
+            let addr = self.field_addr(v.as_addr(), sid, i);
+            let fv = self.read_addr(addr, field.ty);
+            let loc = self.lookup_var(nm).unwrap_or_else(|| self.bind_var(nm, field.ty));
+            self.drop_before_write(site, loc);
+            self.write_var(loc, fv, field.ty);
+            self.bind_drop(site, loc);
+        }
+    }
+}
+
+impl Lowerer<'_> {
+    pub(super) fn close_ignored(&mut self, site: Binding, addr: Local, offset: u64, ty: crate::types::TyId) {
+        let plans = &self.c.drops.implicit;
+        if let Some(&idx) = plans.by_site.get(&site) && let Some(method) = plans.owners[idx].method {
+            let field = self.add_imm(addr, offset);
+            self.run_drop(VarLoc::AddrRef(field, ty), false, method, None);
+        }
+    }
+
+    pub(super) fn activate_payload(&mut self, key: crate::check::implicit::Arm, pat: &crate::ast::Pattern) {
+        use crate::ast::Pattern;
+        if let Some(idx) = self.c.drops.implicit.arm_moves.get(&key)
+            && let Some(&flag) = self.drop_flags.get(idx) {
+            self.emit(Inst::Const(flag, 0));
+        }
+        let p = match pat { Pattern::Or(ps) => ps.first().unwrap_or(pat), _ => pat };
+        if let Pattern::Variant { binds, .. } = p {
+            for (i, name) in binds.iter().enumerate() {
+                if name != "_" && let Some(loc) = self.lookup_var(name) {
+                    self.bind_drop(Binding::Payload(key, i), loc);
+                }
+            }
+        }
+    }
+}

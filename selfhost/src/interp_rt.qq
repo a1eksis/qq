@@ -22,7 +22,7 @@ TRAP_ASSERT = 0x01; TRAP_REQ = 0x02; TRAP_ENS = 0x03; TRAP_TRAP = 0x04; TRAP_BOU
 TRAP_DIV0 = 0x10; TRAP_UNHANDLED = 0x11; TRAP_OOM = 0x12; TRAP_UNSUP = 0x1f
 TRAP_MEM = 0x20; TRAP_STACK = 0x21; TRAP_LIMIT = 0x22; TRAP_CALL = 0x23; TRAP_DENIED = 0x24
 
-struct Cleanup: is_use, is_ptr bool, s, n, off, cfid uint
+struct Cleanup: is_use, is_ptr bool, s, n, off, cfid, lid, flag_lid uint
 struct Chunk: off, len, cap uint, live bool
 
 struct Vm:
@@ -32,7 +32,7 @@ struct Vm:
  allow_os,redirect bool
  steps, max_steps uint
  flow, code, err_tag, ret_val uint
- cur_fn, lay_s, self_slot uint
+ cur_fn, lay_s, self_slot, ret_skip_lid uint
  glob_off, ca_off, argv_p, argv_n Vec<uint>
  chunks Vec<Chunk>
  heap_live Vec<byte>
@@ -151,7 +151,7 @@ vm_new(sm *Sema, argv []str, allow_os bool) Vm uses alloc mem:
  vm = Vm{
   sm=sm mem=raw sp=STACK_TOP fp=STACK_TOP hp=GLOB_BASE heap_start=MEM_END ro_start=GLOB_BASE ro_hp=GLOB_BASE ro_end=GLOB_BASE call_depth=0 next_sync=1
   allow_os=allow_os
-  steps=0 max_steps=STEP_LIMIT flow=FL_NONE code=0 err_tag=0 ret_val=0 cur_fn=NO lay_s=0 self_slot=0
+  steps=0 max_steps=STEP_LIMIT flow=FL_NONE code=0 err_tag=0 ret_val=0 cur_fn=NO lay_s=0 self_slot=0 ret_skip_lid=NO
   glob_off=vec.with_cap<uint>(sm.globals.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len) argv_p=vec.with_cap<uint>(argv.len) argv_n=vec.with_cap<uint>(argv.len)
   chunks=vec.new<Chunk>() heap_live=vec.new<byte>()
   ro_map=map.str_new() fds=vec.new<int>() socks=vec.new<int>()
@@ -415,3 +415,71 @@ _bi_sha256(vm *Vm, a0, a1 uint) uses mem:
  sp = mem_w(vm, a0, 32); if vm.flow != FL_NONE: return
  bp = mem_r(vm, a1, 64); if vm.flow != FL_NONE: return
  sha256_block(sp as *word, bp as const *byte)
+
+set_drop_flag(vm *Vm, fl uint, val byte) uses mem { if fl != NO && vm.flow == FL_NONE: wr_u8(vm, loc_addr(vm, fl), val as uint) }
+apply_expr_acts(vm *Vm, eid uint) uses mem:
+ if vm.cur_fn == NO || vm.flow != FL_NONE: return
+ s, n = drop_plan.expr_acts(vm.sm, eid)
+ for i..n { a = vm.sm.drops.flag_acts[s + i]; set_drop_flag(vm, a.flag_lid, a.val) }
+apply_stmt_acts(vm *Vm, sid uint) uses mem:
+ if vm.cur_fn == NO || vm.flow != FL_NONE: return
+ s, n = drop_plan.stmt_acts(vm.sm, sid)
+ for i..n { a = vm.sm.drops.flag_acts[s + i]; set_drop_flag(vm, a.flag_lid, a.val) }
+push_imp(vm *Vm, lid uint, init_live bool) uses alloc mem:
+ if vm.cur_fn == NO || vm.flow != FL_NONE: return
+ ld = drop_plan.loc_drop(vm.sm, vm.cur_fn, lid)
+ if ld.kind == drop_plan.DROP_NONE || ld.cfid == NO: return
+ if ld.flag_lid != NO: set_drop_flag(vm, ld.flag_lid, if init_live: 1 else: 0)
+ vm.clean.push(Cleanup{is_use=true is_ptr=false s=0 n=0 off=vm.lay_offs[vm.lay_s + lid] cfid=ld.cfid lid=lid + 1 flag_lid=if ld.flag_lid != NO: ld.flag_lid + 1 else: 0})
+
+add_lay(vm *Vm, cur, sz, al uint) uint:
+ a = if al < 8: 8 elif al > 16: 16 else: al; s = if sz == 0: 8 else: sz
+ if cur > MEM_SIZE - (a - 1) { trap(vm, TRAP_OOM); return 0 }
+ off = pool.align_u(cur, a); if s > MEM_SIZE - off { trap(vm, TRAP_OOM); return 0 }
+ off + s
+
+pack_lay(vm *Vm, lt, rv *Vec<uint>, has_self bool, ret_ty uint, has_ret_lid bool) uint uses alloc mem:
+ cur = if has_self: 8 else: 0
+ if ret_ty != T_VOID && !has_ret_lid { cur = add_lay(vm, cur, vm.sm.ty_size(ret_ty), vm.sm.ty_align(ret_ty)); if vm.flow != FL_NONE: return 0 }
+ for i..lt.len:
+  t = lt[i]; sz = vm.sm.ty_size(t); s = if sz == 0: 8 else: sz
+  cur = add_lay(vm, cur, sz, vm.sm.ty_align(t)); if vm.flow != FL_NONE: return 0
+  vm.lay_offs.push(cur - s)
+ if rv != 0 as *Vec<uint> && rv.len > 0:
+  if vm.expr_off.len == 0 { vm.expr_off.reserve(vm.sm.ctx.exprs.len); for _k..vm.sm.ctx.exprs.len: vm.expr_off.push(NO) }
+  for i..rv.len:
+   rid = rv[i]; if rid >= vm.expr_off.len || vm.expr_off[rid] != NO: continue
+   rt = vm.sm.einfo[rid].ty; sz = vm.sm.ty_size(rt); s = if sz == 0: 8 else: sz
+   cur = add_lay(vm, cur, sz, vm.sm.ty_align(rt)); if vm.flow != FL_NONE: return 0
+   vm.expr_off[rid] = cur - s
+ if cur > MEM_SIZE - 15 { trap(vm, TRAP_OOM); return 0 }
+ pool.align_u(cur, 16)
+
+truthy(vm *Vm, v, ct uint) bool uses mem:
+ if vm.sm.is_opt(ct): rd_u8(vm, v + vm.sm.ty_size(vm.sm.unwrap_opt(ct))) != 0 else: v != 0
+
+bind_cond(vm *Vm, ct, lid, vt, cv uint) uses mem:
+ la = loc_addr(vm, lid)
+ if vm.sm.is_opt(ct):
+  if is_scalar(vm.sm, vt) { sv = rd_scalar(vm, cv, vt); wr_scalar(vm, la, vt, sv) }
+  else: mem_copy(vm, la, cv, vm.sm.ty_size(vt))
+ else: wr_scalar(vm, la, vt, cv)
+
+loop_done(vm *Vm) bool:
+ if vm.flow == FL_BREAK { vm.flow = FL_NONE; return true }
+ if vm.flow == FL_CONT { vm.flow = FL_NONE; return false }
+ vm.flow != FL_NONE
+
+pat_hit(vm *Vm, sa, sty, pid uint) bool uses alloc mem:
+ pt = vm.sm.ctx.pats[pid]; k = pt.kind
+ if k == PK_WILD: return true
+ if k == PK_RANGE { lo_u, span_u, md = fstr.pat_range_bounds(pt, vm.sm.is_signed(sty)); return if md == 0: false elif md == 2: true else: (rd_scalar(vm, sa, sty) - lo_u) <= span_u }
+ if k == PK_STR { sp_ = rd_u64(vm, sa); sn_ = rd_u64(vm, sa + 8); ro_ = intern_ro(vm, pt.s); return str_eq_g(vm, sp_, sn_, ro_, pt.s.len) }
+ want = 0
+ if k == PK_INT: want = if pt.neg: 0 - pt.ival else: pt.ival
+ elif k == PK_CHAR: want = pt.ival
+ else:
+  pi = vm.sm.pinfo[pid]; if !pi.is_const && pi.vid == NO: return false
+  want = pi.vid
+  if bk_util.is_tagged_pat(vm.sm, sty, pi): return rd_scalar(vm, sa, T_U32) == want
+ rd_scalar(vm, sa, sty) == want

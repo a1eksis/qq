@@ -378,7 +378,7 @@ main() uses alloc panic:
  b=Box{ids=vec.new<uint>()}
  push(&b)
  assert(b.ids.len==2 && b.ids[0]==1 && b.ids[1]==2)
- b.ids.close()
+ drop_val(&b)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
@@ -466,3 +466,19 @@ Box.run() uses alloc: save(add())
 """, selfhost_strict=True,
     ),
 ]
+
+CASES.append(Case(
+    "buffer_self_append", "temporal", "run", "pass",
+    """import std/str
+check(n uint) uses alloc:
+ use b=str.buf_with_cap(n)
+ b.push("abcd")
+ trust { b.push(b.as_str()[1..3]) }
+ assert(b.as_str()=="abcdbc")
+ trust { b.push(b.as_str()) }
+ assert(b.as_str()=="abcdbcabcdbc")
+main() uses alloc:
+ check(4)
+ check(16)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+))

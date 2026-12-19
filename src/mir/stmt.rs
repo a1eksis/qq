@@ -1,7 +1,7 @@
 use crate::ast::{AssignOp, BinOp, Expr, ExprId, GuardAction, Stmt, StmtId};
-use crate::check::ExprRes;
+use crate::check::{ExprRes, implicit::Binding};
 use crate::mir::lower::{Cleanup, Lowerer, TailDest, Val, VarLoc};
-use crate::mir::{Inst, Local, MBinOp, TRAP_DIV0};
+use crate::mir::{Inst, Local, MBinOp, TRAP_DIV0, Term};
 use crate::types::{Ty, TyId, hash_err_tag};
 use std::collections::HashMap;
 
@@ -18,31 +18,26 @@ impl Lowerer<'_> {
     pub(super) fn lower_tail(&mut self, stmts: &[StmtId], dest: TailDest) {
         self.scopes.push(HashMap::new());
         let cd = self.cleanups.len();
-        if stmts.is_empty() {
-            if let TailDest::Store(rv) = dest {
-                self.zero_var(rv);
-            }
+        let Some((&last, body)) = stmts.split_last() else {
+            if let TailDest::Store(rv) = dest { self.zero_var(rv); }
             self.finish_scope(cd);
             return;
-        }
-        self.lower_stmts(&stmts[..stmts.len() - 1]);
+        };
+        self.lower_stmts(body);
         if !self.terminated {
-            let last = stmts[stmts.len() - 1];
             let arena = &self.c.program.arena;
             match arena.get_stmt(last).0 {
                 Stmt::Expr(e) => match dest {
                     TailDest::None => self.lower_expr_discard(*e),
-                    TailDest::Return(rt) => {
-                        let et = self.c.ty_of(*e);
-                        if let Some(cv) = self.lower_expr_ok(*e).and_then(|v| self.coerce_ok(v, et, rt)) {
-                            self.emit_return_ok(Some(cv));
-                        }
+                    // A void expression in a value position must diverge, even
+                    // when lowering creates a syntactic join after the exit.
+                    _ if self.c.ty_of(*e) == self.c.types.void => {
+                        self.lower_expr_discard(*e);
+                        self.terminate(Term::Unreachable);
                     }
+                    TailDest::Return(rt) => self.lower_return(Some(*e), rt),
                     TailDest::Store(rv) => {
-                        let et = self.c.ty_of(*e);
-                        if let Some(v) = self.lower_expr_ok(*e) {
-                            self.write_var(rv, v, et);
-                        }
+                        if let Some(v) = self.lower_expr_ok(*e) { self.write_var(rv, v, self.c.ty_of(*e)); }
                     }
                 },
                 Stmt::If { cond_bind, cond, then_body, elifs, else_body }
@@ -83,10 +78,12 @@ impl Lowerer<'_> {
                     if let Some(v) = self.lower_expr_ok(ve) {
                         let loc = self.bind_var(name, ty);
                         self.write_var(loc, v, vt);
+                        self.bind_drop(Binding::Local(sid, 0), loc);
                     }
                 } else {
                     let loc = self.bind_var(name, ty);
                     self.zero_var(loc);
+                    self.bind_drop(Binding::Local(sid, 0), loc);
                 }
             }
             Stmt::Assign { target, op, value } => {
@@ -103,13 +100,14 @@ impl Lowerer<'_> {
                     if let Some(v) = self.lower_expr_ok(*value) {
                         let loc = self.bind_var(name, bind_ty);
                         self.write_var(loc, v, vt);
+                        self.bind_drop(Binding::Local(sid, 0), loc);
                     }
                     return;
                 }
-                self.lower_assign(*target, *op, *value);
+                self.lower_assign(sid, *target, *op, *value);
             }
             Stmt::IncDec { target, inc } => self.lower_inc_dec(*target, *inc),
-            Stmt::Return(opt_e) => self.lower_return(*opt_e),
+            Stmt::Return(opt_e) => self.lower_return(*opt_e, self.sig.ret),
             Stmt::Fail(tag) => {
                 let el = self.const_u64(u64::from(hash_err_tag(tag)));
                 self.emit_return_err(el);
@@ -153,35 +151,26 @@ impl Lowerer<'_> {
                 self.write_var(loc, v, vt);
                 if let Some(&method) = c.stmt_close.get(&sid) {
                     let is_ptr = matches!(c.types.get(bt), Ty::Ptr { .. });
-                    self.cleanups.push(Cleanup::Close { var_loc: loc, is_ptr, method });
+                    self.cleanups.push(Cleanup::Close { var_loc: loc, is_ptr, method, flag: None });
                 }
             }
-            Stmt::Unpack { names, value } => {
-                let vt = c.ty_of(*value);
-                if let Some(v) = self.lower_expr_ok(*value) && let Ty::Struct(sid) = *c.types.get(vt) {
-                    let bp = v.as_addr();
-                    let sfields = &c.types.structs[sid.0 as usize].fields;
-                    for (i, nm) in names.iter().enumerate() {
-                        if nm == "_" || i >= sfields.len() { continue; }
-                        let fty = sfields[i].ty;
-                        let fa = self.field_addr(bp, sid, i);
-                        let fv = self.read_addr(fa, fty);
-                        let loc = self.lookup_var(nm).unwrap_or_else(|| self.bind_var(nm, fty));
-                        self.write_var(loc, fv, fty);
-                    }
-                }
-            }
+            Stmt::Unpack { names, value } => self.lower_unpack(sid, names, *value),
         }
+        self.arm_mutation(sid);
     }
 
-    fn lower_return(&mut self, opt_e: Option<ExprId>) {
-        if let Some(e) = opt_e {
-            let et = self.c.ty_of(e);
-            if let Some(cv) = self.lower_expr_ok(e).and_then(|v| self.coerce_ok(v, et, self.sig.ret)) {
-                self.emit_return_ok(Some(cv));
-            }
-        } else {
-            self.emit_return_ok(None);
+    fn lower_return(&mut self, opt_e: Option<ExprId>, rt: TyId) {
+        let Some(e) = opt_e else { self.emit_return_ok(None); return };
+        let et = self.c.ty_of(e);
+        let none = matches!(self.c.program.arena.get_expr(e).0, Expr::None);
+        if let Ty::Opt(inner) = *self.c.types.get(rt)
+            && (none || et == inner && self.c.types.is_scalar(et))
+        {
+            // Evaluate first, then initialize the entire option, including padding, before cleanup.
+            let value = if none { None } else { self.lower_expr_ok(e) };
+            if !self.terminated { self.emit_opt_return(value); }
+        } else if let Some(cv) = self.lower_expr_ok(e).and_then(|v| self.coerce_ok(v, et, rt)) {
+            self.emit_return_ok(Some(cv));
         }
     }
 
@@ -194,7 +183,7 @@ impl Lowerer<'_> {
                 let el = self.const_u64(u64::from(hash_err_tag(tag)));
                 self.emit_return_err(el);
             }
-            GuardAction::Return(v) => self.lower_return(*v),
+            GuardAction::Return(v) => self.lower_return(*v, self.sig.ret),
             GuardAction::Break => self.emit_loop_jump(true),
             GuardAction::Continue => self.emit_loop_jump(false),
         }
@@ -245,7 +234,7 @@ impl Lowerer<'_> {
         self.store_scalar(addr, nv, tt);
     }
 
-    fn lower_assign(&mut self, target: ExprId, op: AssignOp, value: ExprId) {
+    fn lower_assign(&mut self, sid: StmtId, target: ExprId, op: AssignOp, value: ExprId) {
         let (tt, vt) = (self.c.ty_of(target), self.c.ty_of(value));
         if op == AssignOp::QQ {
             self.lower_assign_qq(target, tt, value, vt);
@@ -253,7 +242,10 @@ impl Lowerer<'_> {
         }
         if op == AssignOp::Set {
             if let Some(loc) = self.lookup_local_target(target) {
-                if let Some(v) = self.lower_expr_ok(value) { self.write_var(loc, v, vt); }
+                if let Some(v) = self.lower_expr_ok(value) {
+                    self.drop_before_write(Binding::Local(sid, 0), loc);
+                    self.write_var(loc, v, vt);
+                }
             } else if self.target_has_index_or_slice(target) {
                 if let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) && let Some(addr) = self.lvalue_ok(target) { self.store_val(addr, cv, tt); }
             } else if let Some(addr) = self.lvalue_ok(target) && let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) { self.store_val(addr, cv, tt); }

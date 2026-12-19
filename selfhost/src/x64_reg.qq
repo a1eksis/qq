@@ -320,6 +320,10 @@ plan_fn(g *XGen, fid uint) uses alloc:
   if f.ens_n > 0: sc.has_cl = true
  _scan_stmts(g, &sc, f.body_s, f.body_n, 0)
  if !g.release { sc.pt++; for i..f.ens_n: _scan_e(g, &sc, g.sm.ctx.ids[f.ens_s + i], 0) }
+ if drop_plan.fn_has_drops(g.sm, fid):
+  sc.has_cl = true; sc.uses_r89 = true; _call_pt(g, &sc)
+  fs, fn_ = drop_plan.fn_flags(g.sm, fid); for fi..fn_ { _rec(g, &sc, fs + fi, T_BOOL, 1); _nopin(g, &sc, fs + fi) }
+  ds, dn = drop_plan.fn_locs(g.sm, fid); for di..dn { if drop_plan.is_local_drop_active(g.sm, fid, di): _nopin(g, &sc, di) }
  for i..g.loc_ty.len:
   g.loc_reg.push(0); ty = g.loc_ty[i]
   if !is_scalar(g.sm, ty) || g.sm.ty_size(ty) == 0 || g.sm.ty_size(ty) > 8: g.loc_nopin[i] = 1
@@ -342,9 +346,11 @@ pinned_of(g *XGen, eid uint) uint:
 pinned_read(g *XGen, eid uint) uint:
  sm = g.sm; cur = eid; ex = sm.ctx.exprs[cur]
  while ex.kind == EK_CAST:
+  if drop_plan.expr_acts(sm, cur).1 > 0: return 0
   b = ex.b
   if !is_noop_cast(sm, sm.einfo[b].ty, sm.einfo[cur].ty): return 0
   cur = b; ex = sm.ctx.exprs[cur]
+ if drop_plan.expr_acts(sm, cur).1 > 0: return 0
  ei = sm.einfo[cur]
  if ex.kind == EK_IDENT:
   if ei.rk == RK_LOCAL && ei.r1 < g.loc_reg.len: return g.loc_reg[ei.r1]
@@ -352,6 +358,7 @@ pinned_read(g *XGen, eid uint) uint:
  0
 
 can_simple(sm *Sema, eid, pt uint) bool:
+ if drop_plan.expr_acts(sm, eid).1 > 0: return false
  et = sm.einfo[eid].ty
  if et != pt || !is_scalar(sm, et) || sm.is_float(et): return false
  k = sm.ctx.exprs[eid].kind

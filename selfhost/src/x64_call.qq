@@ -40,6 +40,7 @@ emit_call(g *XGen, eid uint, ex ast.Expr, dst uint) uses alloc mem:
  elif ci.rk == RK_ENUM_VAL: _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst)
  else: _emit_ind_call(g, ex, ci.ty, dst)
  g.clean.len = cb
+ emit_expr_acts(g, eid)
 
 _SLOT_ADDR = (1 as uint) << 62
 _SLOT_IMM = (1 as uint) << 61
@@ -261,13 +262,10 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
  if bid == BI_REALLOC { ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64); g.a.mov_rr(x64_rt_linux.arg_reg(w, 1), RAX); ld64_fp(g, x64_rt_linux.arg_reg(w, 0), ps); call_rt(g, RT_REALLOC); return }
  if bid == BI_FREE { _rt1(g, ex, ast.NO, RT_FREE); return }
  if bid == BI_EXIT { _rt1(g, ex, T_U64, RT_EXIT); return }
- if bid == BI_PRINT_U { _rt1(g, ex, T_U64, RT_PRINT_U); return }
- if bid == BI_PRINT_I { _rt1(g, ex, T_I64, RT_PRINT_I); return }
- if bid == BI_PRINT_F { _rt1(g, ex, T_F64, RT_PRINT_F); return }
- if bid == BI_CLOSE_FD { _rt1(g, ex, T_U64, RT_CLOSE_FD); return }
- if bid == BI_FILE_SIZE { _rt1(g, ex, T_U64, RT_FILE_SIZE); return }
- if bid == BI_ARGS_LEN { call_rt(g, RT_ARGS_LEN); return }
- if bid == BI_CPU_COUNT { call_rt(g, RT_CPU_COUNT); return }
+ if bid == BI_PRINT_U || bid == BI_PRINT_I || bid == BI_PRINT_F || bid == BI_CLOSE_FD || bid == BI_FILE_SIZE:
+  _rt1(g, ex, if bid == BI_PRINT_I: T_I64 elif bid == BI_PRINT_F: T_F64 else: T_U64, if bid == BI_PRINT_U: RT_PRINT_U elif bid == BI_PRINT_I: RT_PRINT_I elif bid == BI_PRINT_F: RT_PRINT_F elif bid == BI_CLOSE_FD: RT_CLOSE_FD else: RT_FILE_SIZE); return
+ if bid == BI_ARGS_LEN || bid == BI_CPU_COUNT || bid == BI_GETPID || bid == BI_CLOCK_NS:
+  call_rt(g, if bid == BI_ARGS_LEN: RT_ARGS_LEN elif bid == BI_CPU_COUNT: RT_CPU_COUNT elif bid == BI_GETPID: RT_GETPID else: RT_CLOCK_NS); return
  if bid == BI_TCP_ACCEPT || bid == BI_TCP_PORT:
   _rt1(g, ex, T_I64, if bid == BI_TCP_ACCEPT: RT_TCP_ACCEPT else: RT_TCP_PORT); return
  if bid == BI_TCP_LISTEN || bid == BI_TCP_CONN:
@@ -281,8 +279,6 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
    ty = if bid == BI_FD_NB: (if i == 0: T_I64 else: T_BOOL) elif i == 4: T_I64 elif i == 3: T_U64 else: ast.NO
    slots.push(_ev_slot(g, ex, i, ty))
   _dispatch_slots(g, &slots, false, 0, FX_RT, if bid == BI_FD_NB: RT_FD_NB else: RT_POLL); return
- if bid == BI_GETPID { call_rt(g, RT_GETPID); return }
- if bid == BI_CLOCK_NS { call_rt(g, RT_CLOCK_NS); return }
  if bid == BI_SLEEP_NS { _rt1(g, ex, T_U64, RT_SLEEP_NS); return }
  if bid == BI_ARG || bid == BI_GETENV || bid == BI_REALPATH || bid == BI_READ_DIR:
   d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
@@ -368,6 +364,10 @@ _emit_isa_bi(g *XGen, ex ast.Expr, bid, cty uint) bool:
  if bid == BI_AT_CAS:
   ps = _ev_slot(g, ex, 0, ast.NO); es = _ev_slot(g, ex, 1, T_U64); _ev(g, ex, 2, T_U64)
   g.a.mov_rr(RCX, RAX); ld64_fp(g, RAX, es); ld64_fp(g, R10, ps); g.a.lock_cmpxchg(R10, RCX); return true
+ if bid == BI_TH_SPAWN { _ev(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64); g.a.mov_ri64(RAX, 0); return true }
+ if bid == BI_MU_NEW || bid == BI_CV_NEW { g.a.mov_ri64(RAX, 1); return true }
+ if bid == BI_MU_FREE || bid == BI_MU_LOCK || bid == BI_MU_UNLOCK || bid == BI_CV_FREE || bid == BI_CV_SIG || bid == BI_CV_BCAST { _ev(g, ex, 0, T_U64); return true }
+ if bid == BI_TH_JOIN || bid == BI_CV_WAIT { for i..ex.ival { _ev(g, ex, i, T_U64) }; call_trap(g, 0x1f); return true }
  if bid == BI_DROP_VAL:
   if cty != ast.NO:
    cf = g.sm.fns[cty]; hs = !is_scalar(g.sm, cf.ret) && cf.ret != T_VOID
@@ -460,3 +460,39 @@ emit_params_reg(g *XGen, f *FnInfo, has_sret bool, nslots, n_arg, sbase uint) us
   if dr != 0 { if sl >= n_arg: g.a.load(dr, RBP, (sbase + (sl - n_arg) * 8) as int, 8); norm_reg(g, dr, pt) }
   sl++
  srcs.close(); dsts.close(); done.close()
+
+call_close_slot(g *XGen, lo, cfid uint, is_ptr bool) uses alloc:
+ cf = g.sm.fns[cfid]; hs = !is_scalar(g.sm, cf.ret) && cf.ret != T_VOID
+ a0 = x64_rt_linux.arg_reg(g.is_win, if hs: 1 else: 0)
+ if hs { td = alloc_tmp_ty(g, cf.ret); fp_addr(g, x64_rt_linux.arg_reg(g.is_win, 0), td) }
+ if is_ptr: ld64_fp(g, a0, lo) else: fp_addr(g, a0, lo)
+ ci = g.a.call_rel32(); g.a.add_fix(FX_FN, ci, cfid)
+
+emit_rep_drop(g *XGen, ra drop_plan.RepAct) uses alloc:
+ if ra.cfid == ast.NO || ra.kind == drop_plan.REP_NONE: return
+ j_sk = ast.NO
+ if ra.kind == drop_plan.REP_FLAG && ra.flag_lid != ast.NO { ld_fp_scalar(g, R11, g.loc_off[ra.flag_lid], T_BOOL); g.a.test_(R11, R11); j_sk = g.a.jcc_rel32(CC_E) }
+ call_close_slot(g, g.loc_off[ra.lid], ra.cfid, false)
+ if j_sk != ast.NO: g.a.patch_here(j_sk)
+
+emit_rep_assign(g *XGen, ra drop_plan.RepAct, rhs, tt uint) uses alloc mem:
+ ts = alloc_tmp_ty(g, tt); x64_expr.emit_coerce(g, rhs, tt, if is_scalar(g.sm, tt): 0 else: ts)
+ if is_scalar(g.sm, tt): st_fp_scalar(g, RAX, ts, tt)
+ emit_rep_drop(g, ra)
+ if is_scalar(g.sm, tt) { ld_fp_scalar(g, RAX, ts, tt); st_fp_scalar(g, RAX, g.loc_off[ra.lid], tt) }
+ else: emit_copy_fp(g, g.loc_off[ra.lid], ts, g.sm.ty_size(tt))
+ if ra.flag_lid != ast.NO: set_drop_flag(g, ra.flag_lid, 1)
+
+emit_unp_drops(g *XGen, sid, ts, sti_fs uint) uses alloc:
+ us, un = drop_plan.unp_drops_of(g.sm, sid)
+ for k..un { ud = g.sm.drops.unp_drops[us + k]; if ud.cfid != ast.NO: call_close_slot(g, ts - g.sm.sfields[sti_fs + ud.idx].off, ud.cfid, false) }
+
+emit_match_drops(g *XGen, arm_idx, sslot, sty, p_n uint) uses alloc:
+ ms, mn = drop_plan.match_drops_of(g.sm, arm_idx)
+ for k..mn:
+  ud = g.sm.drops.unp_drops[ms + k]; if ud.cfid == ast.NO: continue
+  vid = ud.idx >> 16; bi = ud.idx & 0xffff; v = g.sm.evars[g.sm.enums[g.sm.tys[sty].a].v_s + vid]; foff = g.sm.vfields[v.f_s + bi].off
+  j_sk = ast.NO
+  if p_n > 1 { ld_fp_scalar(g, R11, sslot, T_U32); g.a.mov_ri64(RCX, vid); g.a.cmp(R11, RCX); j_sk = g.a.jcc_rel32(CC_NE) }
+  call_close_slot(g, sslot - foff, ud.cfid, false)
+  if j_sk != ast.NO: g.a.patch_here(j_sk)

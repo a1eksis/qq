@@ -291,7 +291,7 @@ impl Checker<'_> {
         }
     }
 
-    fn is_div_call(&self, arena: &Arena, id: ExprId) -> bool {
+    pub(super) fn is_div_call(&self, arena: &Arena, id: ExprId) -> bool {
         let is_af = || matches!(arena.get_expr(id).0, Expr::Call { args, .. } if args.len() == 1 && args[0].name.is_none() && matches!(arena.get_expr(args[0].value).0, Expr::Bool(false)));
         match self.expr_res.get(&id) {
             Some(ExprRes::Builtin(Builtin::Trap | Builtin::Rt(RuntimeFn::Exit))) => true,

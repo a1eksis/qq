@@ -157,7 +157,7 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
   a64_opt4.emit_zero_fp(g, d, g.sm.ty_size(ei.ty))
   if dst == 0: fp_addr(g, 0, d)
   return
- if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); return }
+ if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); if k == EK_IDENT { emit_expr_acts(g, eid) }; return }
  if k == EK_UNARY:
   it = g.sm.einfo[ex.b].ty; ur = if !g.sm.is_float(it): a64_reg.pinned_read(g, ex.b) else: 0
   if ur == 0: emit_val(g, ex.b, 0)
@@ -171,7 +171,7 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
  if k == EK_BINARY { _emit_bin(g, eid, ex, ei.ty); return }
  if k == EK_CHAINED { _emit_chained(g, ex); return }
  if k == EK_IN { a64_opt2.emit_in_val(g, ex); return }
- if k == EK_CAST { emit_coerce(g, ex.b, ei.ty, dst); return }
+ if k == EK_CAST { emit_coerce(g, ex.b, ei.ty, dst); emit_expr_acts(g, eid); return }
  if k == EK_ADDROF { emit_addr(g, ex.a); if a64_chk.rval_root(g.sm, ex.a) != NO: pin_tmp(g); return }
  if k == EK_FIELD:
   if ei.rk == RK_SLICE_LEN:
@@ -215,7 +215,7 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
    reset_tmp(g, mf)
   if dst != 0 { if !direct: a64_opt4.emit_copy_fp_fp(g, dst, ts, si.size) }
   else { fp_addr(g, 0, ts) }
-  return
+  emit_expr_acts(g, eid); return
  if k == EK_ARRAY:
   aty = g.sm.tys[ei.ty]; esz = g.sm.ty_size(aty.a); tot = esz * aty.b
   direct = dst != 0 && (ex.b == 0 || dst >= g.tmp_base || (dst >= g.fresh_lo && dst + tot <= g.fresh_hi))
@@ -235,10 +235,10 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
    reset_tmp(g, mf)
   if dst != 0 { if !direct: a64_opt4.emit_copy_fp_fp(g, dst, ts, tot) }
   else { fp_addr(g, 0, ts) }
-  return
+  emit_expr_acts(g, eid); return
  if k == EK_IF:
   if ei.ty == T_VOID { a64_stmt.emit_if_val(g, ex.a, 0, T_VOID); return }
-  if a64_inl.try_emit_csel(g, ex.a, ei.ty): return
+  if (g.cur_fn == NO || !drop_plan.fn_has_drops(g.sm, g.cur_fn)) && a64_inl.try_emit_csel(g, ex.a, ei.ty): return
   if is_scalar(g.sm, ei.ty) { a64_stmt.emit_if_val(g, ex.a, NO, ei.ty); return }
   d = if dst != 0: dst else: alloc_tmp_ty(g, ei.ty)
   ifd = g.sm.ctx.ifs[ex.a]
@@ -260,12 +260,12 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
   a64_stmt.emit_block_val(g, ex.a, ex.b, d, ei.ty); if dst == 0 { fp_addr(g, 0, d) }; return
  if k == EK_TRY:
   if ei.rk == RK_OPT_TRY:
-   if a64_call.emit_reg_opt_call(g, ex.a) { j_ok = g.a.reserve(); a64_stmt.emit_default_ret(g); g.a.patch_cbnz_here(j_ok, 1); return }
+   if a64_call.emit_reg_opt_call(g, ex.a) { j_ok = g.a.reserve(); a64_stmt.emit_default_ret(g); g.a.patch_cbnz_here(j_ok, 1); emit_expr_acts(g, eid); return }
    isz = g.sm.ty_size(ei.ty); sc = is_scalar(g.sm, ei.ty)
    emit_val(g, ex.a, 0); os = alloc_tmp(g, 8, 8); st64_fp(g, 0, os)
    g.a.add_sub_const(14, 0, isz, 16, false); g.a.ldr_uoff(1, 14, 1, 0)
    g.a.cmp_imm(1, 0); j_ok = g.a.reserve()
-   a64_stmt.emit_default_ret(g); g.a.patch_cc_here(j_ok, a64_asm.CC_NE)
+   a64_stmt.emit_default_ret(g); g.a.patch_cc_here(j_ok, a64_asm.CC_NE); emit_expr_acts(g, eid)
    if ei.ty == T_VOID: return
    ld64_fp(g, 15, os)
    if sc { ld_scalar(g, 0, 15, ei.ty) }
@@ -273,11 +273,10 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
    else { g.a.mov_reg(0, 15) }
    return
   emit_val(g, ex.a, dst)
-  if !g.sm.einfo[ex.a].fallible: return
+  if !g.sm.einfo[ex.a].fallible { emit_expr_acts(g, eid); return }
   j_ok = g.a.reserve()
   a64_stmt.emit_fail_x1(g)
-  g.a.patch_cbz_w_here(j_ok, 1)
-  return
+  g.a.patch_cbz_w_here(j_ok, 1); emit_expr_acts(g, eid); return
  if k == EK_CATCH { _emit_catch(g, ex, ei, dst); return }
  if k == EK_COALESCE { _emit_coalesce(g, ex, ei.ty, dst); return }
 
@@ -463,3 +462,34 @@ _emit_coalesce(g *AGen, ex Expr, ty, dst uint):
  g.a.patch_b_here(j_end)
  if sc { fp_addr(g, 14, d); ld_scalar(g, 0, 14, ty) }
  elif dst == 0 { fp_addr(g, 0, d) }
+
+emit_rep_drop(g *AGen, ra drop_plan.RepAct) uses alloc:
+ if ra.cfid == NO || ra.kind == drop_plan.REP_NONE: return
+ j_sk = NO
+ if ra.kind == drop_plan.REP_FLAG && ra.flag_lid != NO { ld_fp_scalar(g, 17, g.loc_off[ra.flag_lid], T_BOOL); j_sk = g.a.reserve() }
+ fp_addr(g, 0, g.loc_off[ra.lid]); ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, ra.cfid, 0, false)
+ if j_sk != NO: g.a.patch_cbz_here(j_sk, 17)
+
+emit_rep_assign(g *AGen, ra drop_plan.RepAct, rhs, tt uint) uses alloc mem:
+ ts = alloc_tmp_ty(g, tt); emit_coerce(g, rhs, tt, if is_scalar(g.sm, tt): 0 else: ts)
+ if is_scalar(g.sm, tt): st_fp_scalar(g, 0, ts, tt)
+ emit_rep_drop(g, ra)
+ if is_scalar(g.sm, tt) { ld_fp_scalar(g, 0, ts, tt); st_fp_scalar(g, 0, g.loc_off[ra.lid], tt) }
+ else { a64_opt4.emit_copy_fp_fp(g, g.loc_off[ra.lid], ts, g.sm.ty_size(tt)) }
+ if ra.flag_lid != NO: set_drop_flag(g, ra.flag_lid, 1)
+
+emit_unp_drops(g *AGen, sid, ts, sti_fs uint) uses alloc:
+ us, un = drop_plan.unp_drops_of(g.sm, sid)
+ for k..un:
+  ud = g.sm.drops.unp_drops[us + k]
+  if ud.cfid != NO { fp_addr(g, 0, ts + g.sm.sfields[sti_fs + ud.idx].off); ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, ud.cfid, 0, false) }
+
+emit_match_drops(g *AGen, arm_idx, sslot, sty, p_n uint) uses alloc:
+ ms, mn = drop_plan.match_drops_of(g.sm, arm_idx)
+ for k..mn:
+  ud = g.sm.drops.unp_drops[ms + k]; if ud.cfid == NO: continue
+  vid = ud.idx >> 16; bi = ud.idx & 0xffff; v = g.sm.evars[g.sm.enums[g.sm.tys[sty].a].v_s + vid]; foff = g.sm.vfields[v.f_s + bi].off
+  j_sk = NO
+  if p_n > 1 { ld_fp_scalar(g, 16, sslot, T_U32); g.a.mov_imm64(17, vid); g.a.cmp(16, 17); j_sk = g.a.reserve() }
+  fp_addr(g, 0, sslot + foff); ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, ud.cfid, 0, false)
+  if j_sk != NO: g.a.patch_cc_here(j_sk, a64_asm.CC_NE)

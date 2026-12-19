@@ -1,6 +1,13 @@
 /// Expression-level safety checking, two-phase call checking, and nested-call mutation collection.
 
 import ast.*; import safety_state.*; import tys.*
+_lazy_expr(sc *SCtx, eid uint, st *State, consume bool) bool uses alloc mem io:
+ if !sc.dl.active: return safety_expr(sc, eid, st, false, consume)
+ bs = safety_defer.state_take_clone(sc, st); pd = sc.dl.defer_eid; sc.dl.defer_eid = NO
+ r = safety_expr(sc, eid, &bs, false, consume); sc.dl.defer_eid = pd
+ if !bs.diverged: _=state_union_chg(st, &bs)
+ safety_defer.state_put(sc, bs); r
+
 safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool, projected bool=false) bool uses alloc mem io:
  if id == NO: return false
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
@@ -72,7 +79,7 @@ safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool, projected bool=
  if k == EK_BINARY:
   op = ex.a; eb = ex.b; ec = ex.c
   le = if ctx.exprs[eb].kind > EK_NONE: safety_expr(sc, eb, st, false, false) else: false
-  re = if ctx.exprs[ec].kind > EK_NONE: safety_expr(sc, ec, st, false, false) else: false
+  re = if ctx.exprs[ec].kind > EK_NONE: (if op == BO_LAND || op == BO_LOR: _lazy_expr(sc, ec, st, false) else: safety_expr(sc, ec, st, false, false)) else: false
   esc = (op == BO_ADD || op == BO_SUB) && (le || re)
   if ret_pos && esc && !st.diverged && sc.esc_ret:
    emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
@@ -83,12 +90,12 @@ safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool, projected bool=
    emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
   return esc
  dfe = 0
- if k == EK_IF { ea = ex.a; return safety.safety_if(sc, ea, st, ret_pos, consume, &dfe) }
- if k == EK_MATCH { ea = ex.a; eb = ex.b; ec = ex.c; return safety.safety_match(sc, ea, eb, ec, st, ret_pos, consume, &dfe) }
+ if k == EK_IF { pd = sc.dl.defer_eid; sc.dl.defer_eid = NO; r = safety.safety_if(sc, ex.a, st, ret_pos, consume, &dfe); sc.dl.defer_eid = pd; return r }
+ if k == EK_MATCH { pd = sc.dl.defer_eid; sc.dl.defer_eid = NO; r = safety.safety_match(sc, ex.a, ex.b, ex.c, st, ret_pos, consume, &dfe); sc.dl.defer_eid = pd; return r }
  if k == EK_TRUST:
-  ea = ex.a; eb = ex.b; prev = sc.in_trust; sc.in_trust = true
+  ea = ex.a; eb = ex.b; prev = sc.in_trust; pd = sc.dl.defer_eid; sc.in_trust = true; sc.dl.defer_eid = NO
   r = safety.safety_block(sc, ea, eb, st, ret_pos, consume, &dfe)
-  sc.in_trust = prev; return r
+  sc.in_trust = prev; sc.dl.defer_eid = pd; return r
  ea = ex.a; eb = ex.b; ec = ex.c; fi = ex.file; ln = ex.line; col = ex.col; esc = false
  if k == EK_ADDROF:
   if !sc.in_trust && st.arena.len > 0 && !sm.is_const_ptr(sm.einfo[id].ty) && safety_sum.in_ar_place(sm, &sc.sum.is_ar, ea): invalidate_target_arena(sc, st, ea)
@@ -108,7 +115,7 @@ safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool, projected bool=
   esc = safety_expr(sc, eb, st, false, consume)
   if !esc && ctx.exprs[eb].kind == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(sm.einfo[id].ty)): esc = true
  elif k == EK_UNARY: _=safety_expr(sc, eb, st, false, false)
- elif k == EK_TRY: esc = safety_expr(sc, ea, st, false, consume)
+ elif k == EK_TRY { pd = sc.dl.defer_eid; sc.dl.defer_eid = NO; esc = safety_expr(sc, ea, st, false, consume); sc.dl.defer_eid = pd; drop_live.on_try_exit(sc, st) }
  elif k == EK_DEREF:
   _=safety_expr(sc, ea, st, false, false)
   if consume && sc.sum.is_owning_expr(sm, id): safety.consume_place(sc, id, st)
@@ -118,6 +125,7 @@ safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool, projected bool=
   sid = if sm.tys[ty].kind == K_STRUCT: sm.tys[ty].a else: NO
   if sid != NO && !sc.in_trust && !sc.fn_has_mem && ty < sm.ty_flags.len && (sm.ty_flags[ty] & 4) != 0: safety_borrow.check_struct_lit_init(sc, sid, ty, ctx.exprs[id], fi, ln, col)
   if ec >= 2: safety_alias.check_sibling_list_aliasing(sc, id, true, st)
+  pm = sc.dl.pend_vid.len; pd = sc.dl.defer_eid; sc.dl.defer_eid = id
   for i..ec:
    lv = ctx.lfields[eb + i].val
    if safety_expr(sc, lv, st, false, true): esc = true
@@ -125,6 +133,7 @@ safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool, projected bool=
     lf = &ctx.lfields[eb + i]; f_s = sm.structs[sid].f_s; f_n = sm.structs[sid].f_n
     fk = if lf.has_name: sm.field_idx(sid, lf.name) else: i
     if fk < f_n && sm.is_slice_like(sm.unwrap_opts(sm.sfields[f_s + fk].ty)): esc = true
+  drop_live.end_late(sc, id, pm, pd, st)
  elif k == EK_SLICE:
   esc = safety_expr(sc, ea, st, false, false)
   if !esc:
@@ -137,26 +146,30 @@ safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool, projected bool=
   if ec != NO: safety.check_index_arg(sc, ea, ec, st)
  elif k == EK_ARRAY:
   if eb >= 2: safety_alias.check_sibling_list_aliasing(sc, id, false, st)
+  pm = sc.dl.pend_vid.len; pd = sc.dl.defer_eid; sc.dl.defer_eid = id
   for i..eb { if safety_expr(sc, ctx.ids[ea + i], st, false, true): esc = true }
+  drop_live.end_late(sc, id, pm, pd, st)
   if (ret_pos && sc.esc_ret) || sm.is_slice_like(sm.einfo[id].ty): esc = true
  elif k == EK_COALESCE:
-  le = safety_expr(sc, ea, st, false, consume); re = safety_expr(sc, eb, st, false, consume); esc = le || re
+  le = safety_expr(sc, ea, st, false, consume); re = _lazy_expr(sc, eb, st, consume); esc = le || re
  elif k == EK_FSTR:
   for i..ec { pe = ctx.ids[ea + i]; if pe != NO: _=safety_expr(sc, pe, st, false, false) }
  elif k == EK_CHAINED:
-  for i..eb: _=safety_expr(sc, ctx.ids[ea + i], st, false, false)
+  for i..eb { if i < 2: _=safety_expr(sc, ctx.ids[ea + i], st, false, false) else: _=_lazy_expr(sc, ctx.ids[ea + i], st, false) }
  elif k == EK_IN:
   _=safety_expr(sc, ea, st, false, false)
-  for i..ec: _=safety_expr(sc, ctx.ids[eb + i], st, false, false)
+  for i..ec { if i == 0: _=safety_expr(sc, ctx.ids[eb], st, false, false) else: _=_lazy_expr(sc, ctx.ids[eb + i], st, false) }
  elif k == EK_CATCH:
-  ie = safety_expr(sc, ea, st, false, consume)
-  bst = safety_defer.state_take_clone(sc, st); ae = false
+  pd = sc.dl.defer_eid; sc.dl.defer_eid = NO; ie = safety_expr(sc, ea, st, false, consume)
+  bst = safety_defer.state_take_clone(sc, st); ae = false; has_w = false
   for i..ec:
-   ca = &ctx.carms[eb + i]; cs_ = ca.b_s; cn_ = ca.b_n; ast_ = safety_defer.state_take_clone(sc, &bst)
+   ca = &ctx.carms[eb + i]; if ca.is_wild: has_w = true
+   cs_ = ca.b_s; cn_ = ca.b_n; ast_ = safety_defer.state_take_clone(sc, &bst)
    if safety.safety_block(sc, cs_, cn_, &ast_, ret_pos, consume, &dfe): ae = true
    if !ast_.diverged: _=state_union_chg(st, &ast_)
    safety_defer.state_put(sc, ast_)
-  safety_defer.state_put(sc, bst)
+  if !has_w && ex.flag: drop_live.on_try_exit(sc, &bst)
+  safety_defer.state_put(sc, bst); sc.dl.defer_eid = pd
   if ret_pos && ie && !st.diverged && sc.esc_ret:
    emit_e122(sc, fi, ln, col, "cannot return reference/slice to local stack variable (dangling pointer)")
   return ie || ae
@@ -263,7 +276,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  need_own = eival > 0 && (rk == RK_IFACE_CALL || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.stores.has(r1) || sm.fns[r1].par_n >= 64)))
  big_a = eival > 64; am = 0; aes = if big_a: vec.with_cap<byte>(eival) else: vec.new<byte>()
  bpm = sc.c_bp.len; apm = sc.c_ap.len; om = sc.c_obs.len
- any_esc = false
+ any_esc = false; pm = sc.dl.pend_vid.len; pd = sc.dl.defer_eid; sc.dl.defer_eid = id
  for ai..eival:
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
   if ak <= EK_NONE && !big_a && !need_own: continue
@@ -278,7 +291,9 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
     sc.c_oas.push(sc.c_ap.len); sc.c_oan.push(ow.a.len); for k..ow.a.len { sc.c_ap.push(ow.a[k]) }
     own_close(&ow)
    else { sc.c_obs.push(0); sc.c_obn.push(0); sc.c_oas.push(0); sc.c_oan.push(0) }
+ drop_live.end_late(sc, id, pm, pd, st)
  key = id | (1 << 30); ret = false
+ if sc.dl.active: drop_live.arm_call_args(sc, id, rk, r1, ea, ed, eival, st)
  if rk == RK_METHOD || rk == RK_FN:
   fid = r1; fm = sc.sum.ret_b[fid] | sc.sum.ret_a[fid]; rv = NO; can_st = false; rvid = NO
   if rk == RK_METHOD:
@@ -297,8 +312,13 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
       if rtmp || (!rp && rvid != NO && rvid < sc.is_param.len && sc.is_param[rvid] == 0) || (rvid != NO && rvid < st.flags.len && (st.flags[rvid] & (FL_ALIAS | FL_RD)) != 0): recv_is_local = true
      if recv_is_local && sc.sum.stores_to_global(fid, 0):
       emit_e122(sc, fi, ln, col, "cannot call method storing receiver reference to local stack variable in a global")
-    if sc.sum.closes_slot(fid, 0): safety.close_target(sc, id, rv, fi, ln, col, st, "close")
+    if sc.sum.closes_slot(fid, 0):
+     amb = !sc.sum.must_closes_slot(fid, 0)
+     if amb { drop_live.check_ambig_close(sc, id, rv, fi, ln, col, st); sc.dl.in_ambig = true }
+     safety.close_target(sc, id, rv, fi, ln, col, st, "close")
+     if amb: sc.dl.in_ambig = false
     elif sc.sum.mut_self[fid] != 0:
+     drop_live.note_arm(sc, false, id, rv, st)
      invalidate_target(sc, st, rv, key, fi, ln, col)
      if st.arena.len > 0 && (sc.sum.arena_mutates_slot(fid, 0) || safety_sum.in_ar_place(sm, &sc.sum.is_ar, rv)): invalidate_target_arena(sc, st, rv)
      elif st.arena.len>0 && (sc.sum.backing_mut[fid]&1)!=0: safety_field.invalidate_storage(sc,st,rv)
@@ -314,7 +334,11 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
    if need_loop:
     for ai..eival:
      pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; ae = _ae_at(am, &aes, ai); at = sm.einfo[av].ty
-     if sc.sum.closes_slot(fid, pi + 1) && at != NO && !sc.sum.is_owning_ty(sm, at) && safety_util.contains_mut_ptr0(sm, at): safety.close_target(sc, id, av, fi, ln, col, st, "close")
+     if sc.sum.closes_slot(fid, pi + 1) && at != NO && !sc.sum.is_owning_ty(sm, at) && safety_util.contains_mut_ptr0(sm, at):
+      amb = !sc.sum.must_closes_slot(fid, pi + 1)
+      if amb { drop_live.check_ambig_close(sc, id, av, fi, ln, col, st); sc.dl.in_ambig = true }
+      safety.close_target(sc, id, av, fi, ln, col, st, "close")
+      if amb: sc.dl.in_ambig = false
      if ae && sc.sum.stores_to_global(fid, pi + 1): emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function storing it in a global")
      if can_st && sc.sum.stores_into(fid, 0, pi + 1):
       if ae: safety_borrow.taint_escape_target(sc, st, rv, fi, ln, col)
@@ -324,7 +348,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  elif rk == RK_IFACE_CALL:
   ret = safety_arena.safety_iface_call(sc, safety_arena.ICallMeta{id=id a=ce_a b=r1 c=r2 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, om, st)
  elif rk == RK_BUILTIN:
-  if r1 == BI_TRAP || r1 == BI_EXIT: st.diverged = true
+  if drop_live.is_div_bi(ctx, r1, ed, eival): st.diverged = true
   elif r1 == BI_SHA256_BLOCK && eival > 0: invalidate_target(sc, st, _unwrap_addr(ctx, ctx.cargs[ed].val), key, fi, ln, col)
  elif rk == RK_ENUM_VAL: ret = any_esc
  else:

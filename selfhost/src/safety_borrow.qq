@@ -418,10 +418,15 @@ track_owned_local(sc *SCtx, lid uint, nm str, ty, fi, ln, col uint) uses alloc:
   sc.seen_owned[lid] = 1
   sc.owned.push(OwnedItem{lid=lid fi=fi ln=ln col=col})
 
+warn_discard_owning(sc *SCtx, eid uint) uses alloc mem io:
+ if !sc.warn_leaks || eid == NO || !sc.sum.is_owning_expr(sc.sm, eid): return
+ if safety_util.set_has_add(&sc.seen_e131, (1 << 56) | eid) { ex = sc.sm.ctx.exprs[eid]; safety_util.emit_warn_e131(sc.sm.ctx, ex.file, ex.line, ex.col, "discarded owning value may leak without calling '.close()'") }
+
 warn_unclosed_range(sc *SCtx, st *State, s, e uint) uses alloc mem io:
  mask = FL_CLOSED | FL_MOVED | FL_RAII | FL_DEFER
  for i in s..e:
   it = sc.owned[i]
+  if it.lid < sc.dl.elig.len && sc.dl.elig[it.lid] != 0: continue
   if it.lid < st.flags.len && (st.flags[it.lid] & mask) == 0:
    k = (it.lid << 32) ^ (it.fi << 20) ^ (it.ln << 8) ^ it.col
    if safety_util.set_has_add(&sc.seen_e131, k):

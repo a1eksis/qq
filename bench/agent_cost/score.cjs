@@ -1,0 +1,67 @@
+// Count the source actually emitted on each attempt, including failed tasks.
+const fs = require('node:fs')
+const path = require('node:path')
+const assert = require('node:assert/strict')
+const tokenizer = process.env.QQ_TIKTOKEN_PATH
+const { getEncoding } = require(tokenizer ? path.resolve(tokenizer) : 'js-tiktoken')
+
+function score(rows) {
+  const seen = new Set()
+  const runs = new Map()
+  for (const [i, { run, task, result, attempts }] of rows.entries()) {
+    const key = JSON.stringify([run, task])
+    const valid = [run, task].every(s => typeof s === 'string' && s.trim()) &&
+      ['pass', 'fail', 'unsupported'].includes(result) &&
+      Array.isArray(attempts) && attempts.every(s => typeof s === 'string') &&
+      (result !== 'pass' || attempts.length > 0) &&
+      (result !== 'unsupported' || attempts.length === 0)
+    if (!valid || seen.has(key)) throw new Error('Invalid or duplicate trial on line ' + (i + 1))
+    seen.add(key)
+    if (!runs.has(run)) runs.set(run, { run, tasks: 0, unsupported: 0, first_pass: 0, verified: 0, attempts: 0 })
+    const group = runs.get(run)
+    if (result === 'unsupported') {
+      group.unsupported++
+      continue
+    }
+    group.tasks++
+    group.attempts += attempts.length
+    if (result === 'pass') {
+      group.verified++
+      if (attempts.length === 1) group.first_pass++
+    }
+  }
+  for (const name of ['cl100k_base', 'o200k_base']) {
+    const enc = getEncoding(name)
+    for (const group of runs.values()) group[name] = { initial: 0, repairs: 0 }
+    for (const { run, attempts } of rows) {
+      const counts = runs.get(run)[name]
+      attempts.forEach((s, i) => {
+        counts[i ? 'repairs' : 'initial'] += enc.encode(s, [], []).length
+      })
+    }
+    for (const group of runs.values()) {
+      const counts = group[name]
+      counts.source_per_verified = group.verified ? (counts.initial + counts.repairs) / group.verified : null
+    }
+  }
+  return [...runs.values()]
+}
+
+if (process.argv[2] === '--test') {
+  const row = { run: 'qq', task: 'one', result: 'pass', attempts: ['x'] }
+  const [a, b] = score([row, { ...row, task: 'two', attempts: ['x', 'y'] },
+    { ...row, task: 'three', result: 'fail' }, { ...row, run: 'other', result: 'fail' },
+    { ...row, task: 'four', result: 'unsupported', attempts: [] }])
+  assert.deepEqual([a.tasks, a.unsupported, a.first_pass, a.verified, a.attempts], [3, 1, 1, 2, 4])
+  assert.deepEqual(a.cl100k_base, { initial: 3, repairs: 1, source_per_verified: 2 })
+  assert.deepEqual(a.o200k_base, a.cl100k_base)
+  assert.equal(b.o200k_base.source_per_verified, null)
+  assert.throws(() => score([row, row]), /duplicate/)
+  assert.throws(() => score([{ ...row, attempts: [] }]), /Invalid/)
+} else {
+  const lines = fs.readFileSync(0, 'utf8').trim().split(/\r?\n/)
+  const rows = lines.map((line, i) => {
+    try { return JSON.parse(line) } catch { throw new Error('Invalid JSON on line ' + (i + 1)) }
+  })
+  console.log(JSON.stringify(score(rows), null, 2))
+}

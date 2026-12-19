@@ -1,6 +1,6 @@
 /// Pure-qq RFC 1951 DEFLATE and RFC 1952 gzip encoder: 32 KiB sliding-window
 /// 4-byte hash-chain LZ77 with 8-byte wide match extension, lazy matching,
-/// fixed-Huffman LUT bitwriter, and automatic stored-block fallback.
+/// direct length/distance/literal LUT bitwriter, and automatic stored-block fallback.
 
 import std/str
 
@@ -11,31 +11,64 @@ const _WMASK = 32767
 const _CHUNK = 65535
 const _MAX_CHAIN = 8
 
-// RFC 1951 §3.2.6 literals, ((width-8) << 9) | reversed code.
+// RFC 1951 §3.2.6 literals: (width << 9) | reversed code.
 const _LIT_LUT half[256] = [
- 12,140,76,204,44,172,108,236,28,156,92,220,60,188,124,252,
- 2,130,66,194,34,162,98,226,18,146,82,210,50,178,114,242,
- 10,138,74,202,42,170,106,234,26,154,90,218,58,186,122,250,
- 6,134,70,198,38,166,102,230,22,150,86,214,54,182,118,246,
- 14,142,78,206,46,174,110,238,30,158,94,222,62,190,126,254,
- 1,129,65,193,33,161,97,225,17,145,81,209,49,177,113,241,
- 9,137,73,201,41,169,105,233,25,153,89,217,57,185,121,249,
- 5,133,69,197,37,165,101,229,21,149,85,213,53,181,117,245,
- 13,141,77,205,45,173,109,237,29,157,93,221,61,189,125,253,
- 531,787,659,915,595,851,723,979,563,819,691,947,627,883,755,1011,
- 523,779,651,907,587,843,715,971,555,811,683,939,619,875,747,1003,
- 539,795,667,923,603,859,731,987,571,827,699,955,635,891,763,1019,
- 519,775,647,903,583,839,711,967,551,807,679,935,615,871,743,999,
- 535,791,663,919,599,855,727,983,567,823,695,951,631,887,759,1015,
- 527,783,655,911,591,847,719,975,559,815,687,943,623,879,751,1007,
- 543,799,671,927,607,863,735,991,575,831,703,959,639,895,767,1023,
+ 4108,4236,4172,4300,4140,4268,4204,4332,4124,4252,4188,4316,4156,4284,4220,4348,
+ 4098,4226,4162,4290,4130,4258,4194,4322,4114,4242,4178,4306,4146,4274,4210,4338,
+ 4106,4234,4170,4298,4138,4266,4202,4330,4122,4250,4186,4314,4154,4282,4218,4346,
+ 4102,4230,4166,4294,4134,4262,4198,4326,4118,4246,4182,4310,4150,4278,4214,4342,
+ 4110,4238,4174,4302,4142,4270,4206,4334,4126,4254,4190,4318,4158,4286,4222,4350,
+ 4097,4225,4161,4289,4129,4257,4193,4321,4113,4241,4177,4305,4145,4273,4209,4337,
+ 4105,4233,4169,4297,4137,4265,4201,4329,4121,4249,4185,4313,4153,4281,4217,4345,
+ 4101,4229,4165,4293,4133,4261,4197,4325,4117,4245,4181,4309,4149,4277,4213,4341,
+ 4109,4237,4173,4301,4141,4269,4205,4333,4125,4253,4189,4317,4157,4285,4221,4349,
+ 4627,4883,4755,5011,4691,4947,4819,5075,4659,4915,4787,5043,4723,4979,4851,5107,
+ 4619,4875,4747,5003,4683,4939,4811,5067,4651,4907,4779,5035,4715,4971,4843,5099,
+ 4635,4891,4763,5019,4699,4955,4827,5083,4667,4923,4795,5051,4731,4987,4859,5115,
+ 4615,4871,4743,4999,4679,4935,4807,5063,4647,4903,4775,5031,4711,4967,4839,5095,
+ 4631,4887,4759,5015,4695,4951,4823,5079,4663,4919,4791,5047,4727,4983,4855,5111,
+ 4623,4879,4751,5007,4687,4943,4815,5071,4655,4911,4783,5039,4719,4975,4847,5103,
+ 4639,4895,4767,5023,4703,4959,4831,5087,4671,4927,4799,5055,4735,4991,4863,5119,
 ]
 
-// Length prefixes (symbols 257..284), followed by the extra bits.
-// Length 258 has its own 8-bit code (285).
-const _LEN_LUT byte[28] = [
- 64,32,96,16,80,48,112,8,72,40,104,24,88,56,
- 120,4,68,36,100,20,84,52,116,3,131,67,195,35,
+// Direct length codes for ml in 3..=258: ((nbits - 7) << 13) | (prefix | extra_bits).
+const _LEN_CODE half[256] = [
+ 64,32,96,16,80,48,112,8,8264,8392,8232,8360,8296,8424,8216,8344,
+ 16472,16600,16728,16856,16440,16568,16696,16824,16504,16632,16760,16888,16388,16516,16644,16772,
+ 24644,24772,24900,25028,25156,25284,25412,25540,24612,24740,24868,24996,25124,25252,25380,25508,
+ 24676,24804,24932,25060,25188,25316,25444,25572,24596,24724,24852,24980,25108,25236,25364,25492,
+ 32852,32980,33108,33236,33364,33492,33620,33748,33876,34004,34132,34260,34388,34516,34644,34772,
+ 32820,32948,33076,33204,33332,33460,33588,33716,33844,33972,34100,34228,34356,34484,34612,34740,
+ 32884,33012,33140,33268,33396,33524,33652,33780,33908,34036,34164,34292,34420,34548,34676,34804,
+ 40963,41219,41475,41731,41987,42243,42499,42755,43011,43267,43523,43779,44035,44291,44547,44803,
+ 49283,49539,49795,50051,50307,50563,50819,51075,51331,51587,51843,52099,52355,52611,52867,53123,
+ 53379,53635,53891,54147,54403,54659,54915,55171,55427,55683,55939,56195,56451,56707,56963,57219,
+ 49219,49475,49731,49987,50243,50499,50755,51011,51267,51523,51779,52035,52291,52547,52803,53059,
+ 53315,53571,53827,54083,54339,54595,54851,55107,55363,55619,55875,56131,56387,56643,56899,57155,
+ 49347,49603,49859,50115,50371,50627,50883,51139,51395,51651,51907,52163,52419,52675,52931,53187,
+ 53443,53699,53955,54211,54467,54723,54979,55235,55491,55747,56003,56259,56515,56771,57027,57283,
+ 49187,49443,49699,49955,50211,50467,50723,50979,51235,51491,51747,52003,52259,52515,52771,53027,
+ 53283,53539,53795,54051,54307,54563,54819,55075,55331,55587,55843,56099,56355,56611,56867,8355,
+]
+
+// Direct distance codes for dist in 1..=256: ((nbits - 5) << 12) | (prefix | extra_bits).
+const _DIST_LUT half[256] = [
+ 0,16,8,24,4100,4132,4116,4148,8204,8236,8268,8300,8220,8252,8284,8316,
+ 12290,12322,12354,12386,12418,12450,12482,12514,12306,12338,12370,12402,12434,12466,12498,12530,
+ 16394,16426,16458,16490,16522,16554,16586,16618,16650,16682,16714,16746,16778,16810,16842,16874,
+ 16410,16442,16474,16506,16538,16570,16602,16634,16666,16698,16730,16762,16794,16826,16858,16890,
+ 20486,20518,20550,20582,20614,20646,20678,20710,20742,20774,20806,20838,20870,20902,20934,20966,
+ 20998,21030,21062,21094,21126,21158,21190,21222,21254,21286,21318,21350,21382,21414,21446,21478,
+ 20502,20534,20566,20598,20630,20662,20694,20726,20758,20790,20822,20854,20886,20918,20950,20982,
+ 21014,21046,21078,21110,21142,21174,21206,21238,21270,21302,21334,21366,21398,21430,21462,21494,
+ 24590,24622,24654,24686,24718,24750,24782,24814,24846,24878,24910,24942,24974,25006,25038,25070,
+ 25102,25134,25166,25198,25230,25262,25294,25326,25358,25390,25422,25454,25486,25518,25550,25582,
+ 25614,25646,25678,25710,25742,25774,25806,25838,25870,25902,25934,25966,25998,26030,26062,26094,
+ 26126,26158,26190,26222,26254,26286,26318,26350,26382,26414,26446,26478,26510,26542,26574,26606,
+ 24606,24638,24670,24702,24734,24766,24798,24830,24862,24894,24926,24958,24990,25022,25054,25086,
+ 25118,25150,25182,25214,25246,25278,25310,25342,25374,25406,25438,25470,25502,25534,25566,25598,
+ 25630,25662,25694,25726,25758,25790,25822,25854,25886,25918,25950,25982,26014,26046,26078,26110,
+ 26142,26174,26206,26238,26270,26302,26334,26366,26398,26430,26462,26494,26526,26558,26590,26622,
 ]
 
 const _DIST_REV byte[30] = [
@@ -45,141 +78,180 @@ const _DIST_REV byte[30] = [
 _le32(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
 _le64(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
 
-_put32(dst *byte,o uint,v uint):
- dst[o]=(v&0xff) as byte; dst[o+1]=((v>>8)&0xff) as byte
- dst[o+2]=((v>>16)&0xff) as byte; dst[o+3]=((v>>24)&0xff) as byte
-
 _hash4(v,mask uint) uint: ((v*2654435761)>>(32-_HBITS))&mask
 
-_ins(p const *byte,pos uint,base uint,head *u32,prev *u32,mask uint):
- h=_hash4(_le32(p,pos),mask)
- prev[pos&_WMASK]=head[h]
- head[h]=(pos-base+1) as u32
-
-_match_len(p const *byte,a uint,b uint,max_len uint) uint:
- // The first four bytes already match. Start two bytes in so a full
- // 258-byte match ends at a word boundary with no byte-at-a-time tail.
- k=2
+_match_len(p const *byte,a,b,max_len uint) uint:
+ // Bytes 0..3 already match (_le32 == cur4).
+ k=4
  while max_len-k>=8:
   d=_le64(p,a+k)^_le64(p,b+k)
   if d!=0: return k+(ctz(d)>>3)
   k+=8
+ if max_len>=8:
+  t=max_len-8
+  d=_le64(p,a+t)^_le64(p,b+t)
+  if d!=0: return t+(ctz(d)>>3)
+  return max_len
  while k<max_len&&p[a+k]==p[b+k]: k++
  k
 
-_find_chain(p const *byte,pos uint,end uint,base uint,prev *u32,v0 uint,cur4 uint,min_len uint,max_chain uint,out_dist *uint) uint:
- rem=end-pos
- max_len=if rem>258: 258 else: rem
- if max_len<=min_len: return 0
- // The caller passes a nonzero, in-window head. Each link goes further back.
- v=v0; best_l=min_len; best_d=0; steps=max_chain
- while v!=0&&steps>0:
-  steps--
-  cand=base+v-1
-  if pos-cand>_WSIZE: break
-  if p[cand+best_l]==p[pos+best_l]&&_le32(p,cand)==cur4:
-   ml=_match_len(p,cand,pos,max_len)
-   if ml>best_l:
-    best_l=ml; best_d=pos-cand
-    if best_l>=max_len||best_l>=64: break
-  v=prev[cand&_WMASK] as uint
- *out_dist=best_d
- if best_d==0: 0 else: best_l
+// Returns packed `(best_len << 16) | best_dist`, or 0 if no match beats `min_len`.
+_find_chain(p const *byte,pos,max_len uint,prev const *u32,v0,cur4,min_mc uint) uint:
+ best_l=min_mc&0xffff; steps=min_mc>>16
+ if max_len<=best_l: return 0
+ lim_v=if pos>=_WSIZE: pos-_WSIZE+1 else: 1
+ v=v0; best_d=0
+ if best_l==3:
+  while v>=lim_v&&steps>0:
+   steps--; cand=v-1
+   if _le32(p,cand)==cur4:
+    best_l=_match_len(p,cand,pos,max_len); best_d=pos-cand
+    if best_l>=max_len||best_l>=64: return (best_l<<16)|best_d
+    v=prev[cand&_WMASK] as uint
+    break
+   v=prev[cand&_WMASK] as uint
+ if v>=lim_v&&steps>0:
+  end_b=p[pos+best_l]
+  while v>=lim_v&&steps>0:
+   steps--; cand=v-1
+   if p[cand+best_l]==end_b&&_le32(p,cand)==cur4:
+    ml=_match_len(p,cand,pos,max_len)
+    if ml>best_l:
+     best_l=ml; best_d=pos-cand
+     if best_l>=max_len||best_l>=64: break
+     end_b=p[pos+best_l]
+   v=prev[cand&_WMASK] as uint
+ if best_d==0: 0 else: (best_l<<16)|best_d
 
 /// Appends a raw RFC 1951 DEFLATE stream for `p[0..n]` onto `out`.
 deflate_into(p const *byte,n uint,out *str.Buf) uses alloc mem:
- if n==0:
-  out.reserve(2)
-  out.ptr[out.len]=3; out.ptr[out.len+1]=0; out.len+=2
+ if n<5:
+  out.reserve(8)
+  op=out.ptr; ol=out.len; lit_lut=_LIT_LUT.ptr as const *half
+  bb=3; bn=3
+  for i..n { le=lit_lut[p[i] as uint] as uint; bb|=(le&0x1ff)<<bn; bn+=le>>9 }
+  bn+=7
+  while bn>=8 { op[ol]=(bb&0xff) as byte; ol++; bb>>=8; bn-=8 }
+  if bn>0 { op[ol]=(bb&0xff) as byte; ol++ }
+  out.len=ol
   return
  lit_lut=_LIT_LUT.ptr as const *half
- len_lut=_LEN_LUT.ptr as const *byte
+ len_code=_LEN_CODE.ptr as const *half
+ dist_lut=_DIST_LUT.ptr as const *half
  drev=_DIST_REV.ptr as const *byte
  // Use four times the next power of two, bounded by 256 and _HSIZE.
  hs=if n>=4096: _HSIZE elif n<64: 256 else: 4<<(64-clz(n))
  mask=hs-1; slots=if n<_WSIZE: n else: _WSIZE
- slab=if n>=5: alloc((hs+slots)*4) else: 0 as *byte
+ slab=alloc((hs+slots)*4)
  head=slab as *u32
- prev=if (slab as uint)!=0: ((slab as uint)+hs*4) as *u32 else: 0 as *u32
- if (slab as uint)!=0: memzero(slab,hs*4)
- base=0; chunk_start=0; bb=0; bn=0
+ prev=((slab as uint)+hs*4) as *u32
+ memzero(slab,hs*4)
+ base=0; pb=p; chunk_start=0; bb=0; bn=0
  while chunk_start<n:
   chunk_end=chunk_start+_CHUNK
   if chunk_end>n: chunk_end=n
   chunk_len=chunk_end-chunk_start
   bfinal=if chunk_end==n: 1 else: 0
-  if (slab as uint)!=0&&chunk_start-base>=0x4000_0000:
-   memzero(slab,hs*4); base=chunk_start
+  if chunk_start-base>=0x4000_0000:
+   memzero(slab,hs*4); base=chunk_start; pb=((p as uint)+base) as const *byte
   out.reserve(chunk_len+(chunk_len>>3)+32)
   optr=out.ptr; olen=out.len
   while bn>=8 { optr[olen]=(bb&0xff) as byte; olen++; bb>>=8; bn-=8 }
   blk_start=olen; saved_bb=bb; saved_bn=bn
   bb|=(bfinal|2)<<bn; bn+=3
-  pos=chunk_start; miss=0
-  while pos<chunk_end:
-   if (slab as uint)!=0&&chunk_end-pos>=4:
-    cur4=_le32(p,pos); h=_hash4(cur4,mask); v=head[h] as uint
-    ml=0; dist=0
-    idx=pos-base+1
-    if v!=0&&idx-v<=_WSIZE:
+  pos=chunk_start-base; cend=chunk_end-base; miss=0
+  lim4=if cend>=4: cend-3 else: pos
+  while pos<lim4:
+   cur4=_le32(pb,pos); h=_hash4(cur4,mask); v=head[h] as uint
+   res=0; idx=pos+1
+   if v!=0&&idx-v<=_WSIZE:
+    c0=v-1
+    if _le32(pb,c0)==cur4||(miss<32&&(prev[c0&_WMASK] as uint)!=0):
      mc=if miss>=32: 1 elif miss>=8: 4 else: _MAX_CHAIN
-     ml=_find_chain(p,pos,chunk_end,base,prev,v,cur4,3,mc,&dist)
-    prev[pos&_WMASK]=v as u32
-    head[h]=idx as u32
-    if ml>=4:
-     if ml<32&&chunk_end-pos>=5:
-      nc4=_le32(p,pos+1); nh=_hash4(nc4,mask); nv=head[nh] as uint
-      if nv!=0&&idx+1-nv<=_WSIZE:
-       ndist=0
-       nml=_find_chain(p,pos+1,chunk_end,base,prev,nv,nc4,ml,4,&ndist)
-       if nml>ml:
-        le=lit_lut[p[pos] as uint] as uint
-        bb|=(le&0x1ff)<<bn; bn+=8+(le>>9)
-        if bn>=32 { _put32(optr,olen,bb); olen+=4; bb>>=32; bn-=32 }
-        pos++
-        prev[pos&_WMASK]=nv as u32
-        head[nh]=(idx+1) as u32
-        ml=nml; dist=ndist
-     if ml==258 { bb|=0xa3<<bn; bn+=8 }
-     elif ml<=10 { bb|=(len_lut[ml-3] as uint)<<bn; bn+=7 }
+     rem=cend-pos; mlim=if rem>258: 258 else: rem
+     res=_find_chain(pb,pos,mlim,prev,v,cur4,(mc<<16)|3)
+   prev[pos&_WMASK]=v as u32
+   head[h]=idx as u32
+   if res!=0:
+    ml=res>>16; dist=res&0xffff; ins_from=pos+1
+    if ml<32&&pos+1+ml<cend:
+     nc4=_le32(pb,pos+1); nh=_hash4(nc4,mask); nv=head[nh] as uint
+     if nv!=0&&idx+1-nv<=_WSIZE:
+      nc0=nv-1
+      nres=if pb[nc0+ml]==pb[pos+1+ml]||(prev[nc0&_WMASK] as uint)!=0:
+       nrem=cend-(pos+1); nmlim=if nrem>258: 258 else: nrem
+       _find_chain(pb,pos+1,nmlim,prev,nv,nc4,(4<<16)|ml)
+      else: 0
+      if nres!=0:
+       le=lit_lut[pb[pos] as uint] as uint
+       bb|=(le&0x1ff)<<bn; bn+=le>>9
+       if bn>=32 { w32=bb as u32; memcpy((optr as uint+olen) as *byte,&w32,4); olen+=4; bb>>=32; bn-=32 }
+       pos++
+       prev[pos&_WMASK]=nv as u32
+       head[nh]=(idx+1) as u32
+       ml=nres>>16; dist=nres&0xffff; ins_from=pos+1
+      else:
+       prev[(pos+1)&_WMASK]=nv as u32
+       head[nh]=(idx+1) as u32
+       ins_from=pos+2
      else:
-      // Four length symbols per extra-bit count after the first eight.
-      x=ml-3; eb=61-clz(x)
-      sym=(eb<<2)+(x>>eb); w=if sym<23: 7 else: 8
-      bb|=((len_lut[sym] as uint)|((x&((1<<eb)-1))<<w))<<bn
-      bn+=w+eb
-     if dist<=4:
-      bb|=(drev[dist-1] as uint)<<bn; bn+=5
-     else:
-      d=dist-1; deb=62-clz(d)
-      dsym=((deb+1)<<1)+((d>>deb)&1)
-      bb|=((drev[dsym] as uint)|((d&((1<<deb)-1))<<5))<<bn
-      bn+=5+deb
-     if bn>=32 { _put32(optr,olen,bb); olen+=4; bb>>=32; bn-=32 }
-     end_m=pos+ml
-     j=pos+1; lim_j=if ml<=16: end_m else: pos+4
-     while j<lim_j&&j+4<=n { _ins(p,j,base,head,prev,mask); j++ }
-     if ml>16:
-      if end_m+2<=n: _ins(p,end_m-2,base,head,prev,mask)
-      if end_m+3<=n: _ins(p,end_m-1,base,head,prev,mask)
-     pos=end_m; miss=0
-     continue
-    // Adaptive skip on incompressible runs (capped at 8 bytes so >=11B repeats still match).
-    if miss>=32:
-     step=1+(miss>>5)
-     if step>8: step=8
-     if step>chunk_end-pos: step=chunk_end-pos
-     for _..step:
-      le=lit_lut[p[pos] as uint] as uint
-      bb|=(le&0x1ff)<<bn; bn+=8+(le>>9)
-      if bn>=32 { _put32(optr,olen,bb); olen+=4; bb>>=32; bn-=32 }
-      pos++
-     miss+=step
-     continue
-   le=lit_lut[p[pos] as uint] as uint
-   bb|=(le&0x1ff)<<bn; bn+=8+(le>>9)
-   if bn>=32 { _put32(optr,olen,bb); olen+=4; bb>>=32; bn-=32 }
+      prev[(pos+1)&_WMASK]=nv as u32
+      head[nh]=(idx+1) as u32
+      ins_from=pos+2
+    lc=len_code[ml-3] as uint
+    bb|=(lc&0x1fff)<<bn; bn+=7+(lc>>13)
+    if dist<=256:
+     dc=dist_lut[dist-1] as uint
+     bb|=(dc&0xfff)<<bn; bn+=5+(dc>>12)
+    else:
+     d=dist-1; deb=62-clz(d)
+     dsym=((deb+1)<<1)+((d>>deb)&1)
+     bb|=((drev[dsym] as uint)|((d&((1<<deb)-1))<<5))<<bn
+     bn+=5+deb
+    if bn>=32 { w32=bb as u32; memcpy((optr as uint+olen) as *byte,&w32,4); olen+=4; bb>>=32; bn-=32 }
+    end_m=pos+ml
+    j=ins_from; lim_j=if ml<=16: end_m else: pos+4
+    rn=n-base
+    if lim_j+4>rn: lim_j=if rn>=4: rn-3 else: 0
+    while j<lim_j:
+     ih=_hash4(_le32(pb,j),mask)
+     prev[j&_WMASK]=head[ih]
+     head[ih]=(j+1) as u32
+     j++
+    if ml>16:
+     if end_m+2<=rn:
+      j2=end_m-2; ih2=_hash4(_le32(pb,j2),mask); prev[j2&_WMASK]=head[ih2]; head[ih2]=(j2+1) as u32
+     if end_m+3<=rn:
+      j3=end_m-1; ih3=_hash4(_le32(pb,j3),mask); prev[j3&_WMASK]=head[ih3]; head[ih3]=(j3+1) as u32
+    pos=end_m; miss=0
+    continue
+   // Adaptive skip on incompressible runs (capped at 8 bytes so >=11B repeats still match).
+   if miss>=32:
+    step=1+(miss>>5)
+    if step>8: step=8
+    if step>cend-pos: step=cend-pos
+    rem_s=step
+    while rem_s>=3:
+     le0=lit_lut[pb[pos] as uint] as uint; bb|=(le0&0x1ff)<<bn; bn+=le0>>9
+     le1=lit_lut[pb[pos+1] as uint] as uint; bb|=(le1&0x1ff)<<bn; bn+=le1>>9
+     le2=lit_lut[pb[pos+2] as uint] as uint; bb|=(le2&0x1ff)<<bn; bn+=le2>>9
+     if bn>=32 { w32=bb as u32; memcpy((optr as uint+olen) as *byte,&w32,4); olen+=4; bb>>=32; bn-=32 }
+     pos+=3; rem_s-=3
+    while rem_s>0:
+     le=lit_lut[pb[pos] as uint] as uint; bb|=(le&0x1ff)<<bn; bn+=le>>9
+     if bn>=32 { w32=bb as u32; memcpy((optr as uint+olen) as *byte,&w32,4); olen+=4; bb>>=32; bn-=32 }
+     pos++; rem_s--
+    miss+=step
+    continue
+   le=lit_lut[pb[pos] as uint] as uint
+   bb|=(le&0x1ff)<<bn; bn+=le>>9
+   if bn>=32 { w32=bb as u32; memcpy((optr as uint+olen) as *byte,&w32,4); olen+=4; bb>>=32; bn-=32 }
    pos++; miss++
+  while pos<cend:
+   le=lit_lut[pb[pos] as uint] as uint
+   bb|=(le&0x1ff)<<bn; bn+=le>>9
+   if bn>=32 { w32=bb as u32; memcpy((optr as uint+olen) as *byte,&w32,4); olen+=4; bb>>=32; bn-=32 }
+   pos++
   // EOB (symbol 256) is 7 zero bits.
   bn+=7
   while bn>=8 { optr[olen]=(bb&0xff) as byte; olen++; bb>>=8; bn-=8 }
@@ -190,16 +262,15 @@ deflate_into(p const *byte,n uint,out *str.Buf) uses alloc mem:
    bb|=bfinal<<bn; bn+=3
    while bn>=8 { optr[olen]=(bb&0xff) as byte; olen++; bb>>=8; bn-=8 }
    if bn>0 { optr[olen]=(bb&0xff) as byte; olen++; bb=0; bn=0 }
-   optr[olen]=(chunk_len&0xff) as byte; optr[olen+1]=((chunk_len>>8)&0xff) as byte
-   nlen=chunk_len^0xffff
-   optr[olen+2]=(nlen&0xff) as byte; optr[olen+3]=((nlen>>8)&0xff) as byte
+   hdr=(chunk_len&0xffff)|(((chunk_len^0xffff)&0xffff)<<16)
+   w32=hdr as u32; memcpy((optr as uint+olen) as *byte,&w32,4)
    olen+=4
    memcpy((optr as uint+olen) as *byte,(p as uint+chunk_start) as const *byte,chunk_len)
    olen+=chunk_len
   out.len=olen
   chunk_start=chunk_end
  if bn>0 { out.ptr[out.len]=(bb&0xff) as byte; out.len++ }
- if (slab as uint)!=0: free(slab)
+ free(slab)
 
 /// Encodes `data` into a raw RFC 1951 DEFLATE stream (caller calls `close()`).
 deflate(data []byte) str.Buf uses alloc:
@@ -216,6 +287,12 @@ deflate_str(s str) str.Buf uses alloc:
 _crc32_fast(p const *byte,n uint) uint:
  if n==0: return 0
  c=0xffffffff as u32; i=0
+ while n-i>=32:
+  c=crc32_u64(c,_le64(p,i))
+  c=crc32_u64(c,_le64(p,i+8))
+  c=crc32_u64(c,_le64(p,i+16))
+  c=crc32_u64(c,_le64(p,i+24))
+  i+=32
  while n-i>=8 { c=crc32_u64(c,_le64(p,i)); i+=8 }
  if n-i>=4 { c=crc32_u32(c,_le32(p,i) as u32); i+=4 }
  while i<n { c=crc32_u8(c,p[i]); i++ }
@@ -232,8 +309,8 @@ compress_raw(p const *byte,n uint,crc uint) str.Buf uses alloc mem:
  op[8]=0; op[9]=0xff; out.len=10
  deflate_into(p,n,&out)
  out.reserve(8)
- _put32(out.ptr,out.len,crc&0xffffffff)
- _put32(out.ptr,out.len+4,n&0xffffffff)
+ trl=(crc&0xffffffff)|((n&0xffffffff)<<32)
+ memcpy((out.ptr as uint+out.len) as *byte,&trl,8)
  out.len+=8
  out
 

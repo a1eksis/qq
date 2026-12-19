@@ -1,6 +1,6 @@
 use crate::ast::ExprId;
 use crate::mir::lower::{Cleanup, Lowerer, Val, VarLoc};
-use crate::mir::{BasicBlock, BlockId, Inst, Local, MBinOp, MUnOp, TRAP_ENS, TRAP_UNHANDLED_ERR, Term, fn_is_fallible};
+use crate::mir::{BasicBlock, BlockId, Inst, Local, MBinOp, MUnOp, TRAP_ENS, TRAP_UNHANDLED_ERR, Term};
 use crate::types::{Layout, MAX_TYPE_BYTES, Ty, TyId};
 use std::collections::HashMap;
 
@@ -423,17 +423,7 @@ impl Lowerer<'_> {
                 self.lower_stmts(&stmts);
                 self.finish_scope(cd);
             }
-            Cleanup::Close { var_loc, is_ptr, method } => {
-                let recv = match var_loc {
-                    VarLoc::Reg(r, _) => r,
-                    loc => {
-                        let a = self.var_addr(loc);
-                        if is_ptr { self.load_scalar(a, loc.ty(), false) } else { a }
-                    }
-                };
-                let err = fn_is_fallible(&self.c.fns[method.0 as usize]).then(|| self.new_local());
-                self.emit(Inst::Call { dst: None, err, func: method, args: vec![recv] });
-            }
+            Cleanup::Close { var_loc, is_ptr, method, flag } => self.run_drop(var_loc, is_ptr, method, flag),
         }
     }
 

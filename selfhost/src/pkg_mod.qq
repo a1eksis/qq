@@ -7,7 +7,7 @@ is_pkg_cmd(cmd str) bool:
 resolve_dep_dir(sp *Pool, root str, name str, verify bool, err *str) str uses io alloc mem:
  pkg_resolve.resolve_dep_dir(sp, root, name, verify, err)
 
-_print_err(msg str, as_json bool) int uses io alloc mem: pkg_cache.print_err(msg, as_json, 1)
+_print_err(msg str, as_json bool) int uses io alloc: pkg_cache.print_err(msg, as_json, 1)
 
 run_pkg(cmd str, st uint, n uint) int uses io alloc mem:
  use sp = pool_new()
@@ -46,14 +46,14 @@ _run(sp *Pool, cmd str, st uint, n uint) int uses io alloc mem:
  if cmd == "info": return _cmd_info(sp, root, &pos, as_json)
  _print_err("unknown_cmd", as_json)
 
-_check_allow(sp *Pool, pkgs *Vec<LockedPkg>, allow_mask uint, err *str) bool uses alloc mem:
+_check_allow(sp *Pool, pkgs *Vec<LockedPkg>, allow_mask uint, err *str) bool uses alloc:
  for i..pkgs.len:
-  p = &pkgs.ptr[i]; ok = false
+  p = &pkgs[i]; ok = false
   pm = pkg_audit.eff_parse_list(p.effects, ' ', &ok)
   if !ok || (pm & (~allow_mask)) != 0 { *err = join3(sp, p.name, " effect_denied:", p.effects); return false }
  true
 
-_prune_added_pins(deps *Vec<Dep>, added *Vec<Dep>, pins *Vec<LockedPkg>) uses alloc mem:
+_prune_added_pins(deps *Vec<Dep>, added *Vec<Dep>, pins *Vec<LockedPkg>) uses alloc:
  use am = map.str_new()
  for i..added.len: am.set(added[i].name, 1)
  use pm = map.str_new()
@@ -66,10 +66,10 @@ _prune_added_pins(deps *Vec<Dep>, added *Vec<Dep>, pins *Vec<LockedPkg>) uses al
  while qi < q.len:
   nm = q[qi]; qi++
   if pi = pm.get(nm):
-   nd = pins.ptr[pi].deps.len
+   nd = pins[pi].deps.len
    for di..nd:
-    dn = pins.ptr[pi].deps[di]
-    if !am.has(dn) && !keep.has(dn) && pm.has(dn) { trust { keep.set(dn, 1); q.push(dn) } }
+    dn = pins[pi].deps[di]
+    if !am.has(dn) && !keep.has(dn) && pm.has(dn) { keep.set(dn, 1); q.push(dn) }
  // Resolution rebuilds the name index and sorts the final lockfile.
  i=pins.len
  while i>0:
@@ -107,7 +107,7 @@ _cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool,
   for i..added.len:
    if i > 0: sb.push_byte(',')
    pi = find_pkg(&ro.pkgs, added[i].name)
-   if pi != ast.NO: push_pkg_json(&sb, &ro.pkgs.ptr[pi])
+   if pi != ast.NO: push_pkg_json(&sb, &ro.pkgs[pi])
   sb.push("]}"); io.println(sb.as_str())
  else:
   tag = if dry: "dry " else: "ok "
@@ -115,7 +115,7 @@ _cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool,
   for i..added.len:
    pi = find_pkg(&ro.pkgs, added[i].name)
    if pi == ast.NO: continue
-   p = &ro.pkgs.ptr[pi]
+   p = &ro.pkgs[pi]
    sb.clear(); sb.push(f"{tag}{p.name}@{p.ver} sha={p.sha[..12]} uses={p.effects}")
    io.println(sb.as_str())
  0
@@ -170,11 +170,11 @@ _cmd_list(sp *Pool, root str, as_json bool) int uses io alloc mem:
  use sb = str.buf_new()
  if as_json:
   sb.push_byte('[')
-  for i..pkgs.len { if i > 0: sb.push_byte(','); push_pkg_json(&sb, &pkgs.ptr[i]) }
+  for i..pkgs.len { if i > 0: sb.push_byte(','); push_pkg_json(&sb, &pkgs[i]) }
   sb.push_byte(']'); io.println(sb.as_str())
  else:
   for i..pkgs.len:
-   p = &pkgs.ptr[i]
+   p = &pkgs[i]
    sb.clear(); sb.push(f"{p.name} {p.ver} {p.effects} {p.sha[..12]}")
    if p.deps.len > 0:
     sb.push(" -> ")
@@ -189,7 +189,7 @@ _cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem:
  use sb = str.buf_new()
  if as_json: sb.push("{\"bad\":[")
  for i..pkgs.len:
-  p = &pkgs.ptr[i]; ve = ""
+  p = &pkgs[i]; ve = ""
   if !pkg_cache.verify_cached(sp, p.sha, &ve):
    if as_json:
     if fails > 0: sb.push_byte(',')
@@ -212,7 +212,7 @@ _cmd_info(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
  pi = find_pkg(&pkgs, nm)
  if pi == ast.NO: return _print_err(join2(sp, "not_found:", nm), as_json)
- p = &pkgs.ptr[pi]
+ p = &pkgs[pi]
  if !pkg_cache.verify_cached(sp, p.sha, &err): return _print_err(err, as_json)
  use sigs_v = vec.new<str>()
  if !pkg_audit.collect_sigs(sp, pkg_cache.pkg_cache_dir(sp, p.sha), &sigs_v, &err): return _print_err(err, as_json)

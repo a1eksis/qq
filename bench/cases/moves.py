@@ -47,7 +47,7 @@ f() uses alloc:
     Case(
         "t09_move_out_of_index", "temporal", "check", "err:E123",
         """import std/vec
-f(vv vec.Vec<vec.Vec<uint>>):
+f(vv vec.Vec<vec.Vec<uint>>) uses alloc:
  w = vv[0]
  _ = w
 """,
@@ -100,7 +100,7 @@ f1() uses alloc:
  v = vec.new<uint>()
  drop_it(&v)
  v.push(1)
-f2(a vec.Vec<uint>[2]):
+f2(a vec.Vec<uint>[2]) uses alloc:
  for x in a: _ = x.len
 """,
         min_count=2,

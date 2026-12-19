@@ -1,8 +1,8 @@
 ---
 name: qq
-description: Write, inspect, verify, package, format, compile, and diff-test qq v0.6 code.
+description: Write, inspect, verify, package, format, compile, and diff-test qq v0.7 code.
 ---
-# qq v0.6
+# qq v0.7
 Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and serve use bin/qq.
 
 ## CLI
@@ -10,7 +10,7 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 - `qq serve [files...]` keeps the unchanged module prefix parsed across edits. Send one line per query (`c`, `s`, `x Name [-b N]`, `safety`). Read one JSON line (ok, errors/err or out). EOF exits.
 - `qq safety [--json] [files...]` aggregates `trust` + `trust arena`, typed `mem` ops (incl. instantiated generics), `E131` leak hints, ownership errors, and `proved`/`disproved`/`unknown`/`assumed` counts (`ok` may include `unknown`/`assumed`; check errors emit `null` verify counts).
 - `qq m` = map --summary, `qq s` = sigs --no-deps --lines (parse only unless --layout), `qq x Name` = context --dense Name (definition, callees, refs). Add -b N to cap text at N UTF-8 bytes (min 4, ... marks omissions).
-- `qq s --json` includes generic declarations and `type_params`. Methods list receiver parameters first.
+- `qq s --json` includes generic declarations, `type_params`, and optional enum variant payload metadata (while keeping `variants` names stable). Methods list receiver parameters first.
 - `qq c` = check --compact. Add --warn-leaks, --freestanding or --stack-limit N. --fix handles E104/E105 and E112 calls. Review JSON errors[].suggest ({p,s} byte replacement) for unique name corrections. --fix never applies suggestions.
 - `qq c --fix --dry-run --json` previews one pass. Apply `edits` in order, replacing UTF-8 bytes [p[0],p[1]) in file with s. `qq c --fix --atomic` rechecks in memory before replacing each file, with best-effort rollback on write failure.
 - `qq v` = verify --brief, `qq t` = test --fail-only, `qq d` = test --diff --fail-only. Only the requested files run tests. Include dependencies explicitly to run their tests. Filter with -k S. Example `qq d std/str.qq`. With --json, child logs go to stderr and unsupported interpreter tests count as skipped.
@@ -30,7 +30,7 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 - Types: byte(u8) half(u16) word(u32) uint(u64,default) i8 i16 i32 int(i64) f32 f64 bool void str bytes []T T[N] ?T *T (const *T) fn(A)R. Generics, tagged enums, structural iface (16B {data,vtbl}, &x coerces, no impl).
 
 ## Safety, Errors, Effects (no GC, no lifetimes)
-- `use b=str.buf_new()` calls b.close() on scope exit; structural cleanup automatically drops inline owning struct/tuple fields (reverse), active enum payloads, present `?T`, and `T[N]` (`N>0`, `T[0]` no-op) across `use`, `T.has_close`, `drop_val(&x)` (always evaluates operand once), and `Vec<Owning>`. `b.push(f"{name}={v}")` appends directly when safe. `str.fmt_u64(v,out)` borrows the tail of out (at least str.digits10(v) bytes).
+- **Automatic deterministic destruction (M3a + M3b-1):** Owning named locals, by-value params, `if`/`elif`/`while` optional binds, and by-value `match` payload binds automatically close on every exit path (normal return, `?`, `break`, `continue`, replacement `b = rhs`, unpack `_`) with zero-cost `DROP_STATIC` (incl. direct-return `skip_lid`) or compact drop flags (`DROP_FLAG`) across conditional moves, explicit `.close()`/`drop_val(&x)`, short-circuit ops, and `match` arms. Structural cleanup drops inline owning struct/tuple fields (reverse), active enum payloads, present `?T`, and `T[N]` (`N>0`, `T[0]` no-op) across automatic drops, `use`, `T.has_close`, `drop_val(&x)` (evaluates operand once), and `Vec<Owning>`. Ambiguous multi-owner closes and partial-field closes of structural owners fail `E123`; `E131` flags remaining discarded owning temps (`_ = mk()`). `b.push(f"{name}={v}")` appends directly when safe. `str.fmt_u64(v,out)` borrows the tail of out (at least str.digits10(v) bytes).
 - Bounds checks (trap 0x05) on slices/arrays/Vec[i]/Buf[i] stay ON in --release (--unchecked opts out); req/ens/inv strip in --release.
 - trust { ... } masks mem only; trust arena { ... } marks bump-arena returns (invalidated on reset/close).
 - Strict cast whitelist: int->*T, int->enum, str->bytes require mem; str literals do not coerce to bytes without mem/trust. Foreign std ptr-owning and opaque structs block field writes and non-empty literals without mem; sync.{Mutex,Cond,Thread} and net.* also block empty {}/uninit.
@@ -42,4 +42,4 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 ## Builtins & Stdlib
 - `json.push_f64(&buf,n)` writes a round-tripping decimal. NaN and infinities return false and leave buf unchanged.
 - Pure: crc32_u8/u32/u64 popcnt clz ctz bswap32/64 umulh. Effectful: sys_random(io mem), sha256_block(mem), asm_u32(mmio, const word). x86_64-raw excludes sys_random.
-- std: async bytes cli crypto fs gzip h2 hpack http io json json_ext log map(fixed default, opt-in keyed or random) math mem(Arena.dup trust arena, uses alloc) net os par path rand regex regex_ext sort str(Buf.truncate) sync tar testing time tls toml url vec(Vec.truncate).
+- std: async bytes cli crypto fs gzip gzip_enc h2 hpack http io json json_ext log map(fixed default, opt-in keyed or random) math mem(Arena.dup trust arena, uses alloc) net(read_into) os par path pq(FIPS 203 ML-KEM-768, 0 trust) rand regex regex_ext sha3(FIPS 202 SHA3/SHAKE/Keccak-256, 0 trust) sort str(Buf.truncate) sync tar testing time tls toml url vec(Vec.at ?const *T, inferred Vec.retain, Vec.truncate).

@@ -167,6 +167,9 @@ plan_fn(g *WGen, fid, sl0 uint) uses alloc mem:
  for i..f.req_n: _scan_e(g, g.sm.ctx.ids[f.req_s + i])
  for i..f.ens_n: _scan_e(g, g.sm.ctx.ids[f.ens_s + i])
  _scan_s(g, f.body_s, f.body_n)
+ if drop_plan.fn_has_drops(g.sm, fid):
+  fs, fn_ = drop_plan.fn_flags(g.sm, fid); for fi..fn_ { _rec(g, fs + fi, T_BOOL); _wr(g, fs + fi, 2) }
+  _, ln = drop_plan.fn_locs(g.sm, fid); for dl..ln { if drop_plan.is_local_drop_active(g.sm, fid, dl): _nopin(g, dl) }
  for _i..g.loc_ty.len: g.loc_i32.push(NO)
  if f.recv != NO && !g.self_nopin && g.self_rd >= 5:
   g.self_i32 = g.ti0 + 1 + g.n_pi32; g.n_pi32++
@@ -310,7 +313,8 @@ is_simple_cmp(g *WGen, eid uint) bool:
  ex.kind == EK_BINARY && is_cmp(ex.a) && !g.sm.is_str_like(g.sm.einfo[ex.b].ty) && !g.sm.is_float(g.sm.unify(g.sm.einfo[ex.b].ty, g.sm.einfo[ex.c].ty)) && is_pure_cheap(g, ex.b) && is_pure_cheap(g, ex.c)
 
 is_pure_cheap(g *WGen, eid uint) bool:
- sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; k = ex.kind
+ sm = g.sm; if drop_plan.expr_acts(sm, eid).1 > 0: return false
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; k = ex.kind
  if k == EK_INT || k == EK_BOOL || k == EK_CHAR || k == EK_FLOAT || k == EK_STR: return true
  if ei.rk == RK_CONST || ei.rk == RK_FNVAL || ei.rk == RK_CONST_ARR || (ei.rk == RK_ENUM_VAL && !sm.enums[ei.r1].is_tagged): return true
  if k == EK_IDENT && ((ei.rk == RK_LOCAL && is_prom(g, ei.r1)) || (ei.rk == RK_SELF && g.self_wloc != NO)): return true
@@ -366,7 +370,7 @@ emit_coalesce(g *WGen, ex Expr, ty, dst uint) uses alloc mem:
  ot = g.sm.einfo[ex.a].ty
  if !g.sm.is_opt(ot) { wasm_expr.emit_val(g, ex.a, dst); return }
  isz = g.sm.ty_size(ty); sc = is_scalar(g.sm, ty); ae = g.sm.ctx.exprs[ex.a]
- if sc && ((ae.kind == EK_IDENT && g.sm.einfo[ex.a].rk == RK_LOCAL) || ae.kind == EK_CALL):
+ if sc && drop_plan.expr_acts(g.sm, ex.a).1 == 0 && ((ae.kind == EK_IDENT && g.sm.einfo[ex.a].rk == RK_LOCAL) || ae.kind == EK_CALL):
   od = if ae.kind == EK_IDENT: g.loc_off[g.sm.einfo[ex.a].r1] else { td = alloc_tmp_ty(g, ot); wasm_expr.emit_val(g, ex.a, td); emit_drop_fp(g); td }
   lget(&g.b, g.fp_loc); mem_op(&g.b, I32_LD8_U, 0, od + isz); begin_if(g, I64)
   lget(&g.b, g.fp_loc); ld_scalar_at(g, ty, od); wasm_enc.op(&g.b, ELSE); wasm_expr.emit_coerce(g, ex.b, ty, NO)
@@ -485,3 +489,12 @@ emit_sync_bi(g *WGen, ex Expr, bid uint) bool uses alloc mem:
  if bid == BI_MU_NEW || bid == BI_CV_NEW { i64c(&g.b, 1); return true }
  if bid == BI_MU_FREE || bid == BI_MU_LOCK || bid == BI_MU_UNLOCK || bid == BI_CV_FREE || bid == BI_CV_SIG || bid == BI_CV_BCAST { wasm_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, T_U64, NO); wasm_enc.op(&g.b, DROP); return true }
  false
+emit_rep_drop(g *WGen, ra drop_plan.RepAct) uses alloc:
+ if ra.cfid == NO || ra.kind == drop_plan.REP_NONE: return
+ flg = ra.kind == drop_plan.REP_FLAG && ra.flag_lid != NO
+ if flg: begin_flag_if(g, ra.flag_lid)
+ call_close_slot(g, g.loc_off[ra.lid], ra.cfid, false, NO); if flg: end_blk(g)
+emit_rep_assign(g *WGen, ra drop_plan.RepAct, rhs, tt uint) uses alloc mem:
+ ts = alloc_tmp_ty(g, tt); wasm_expr.emit_into_fp(g, rhs, tt, ts); emit_rep_drop(g, ra)
+ emit_copy_fp(g, g.loc_off[ra.lid], ts, g.sm.ty_size(tt))
+ if ra.flag_lid != NO: set_drop_flag(g, ra.flag_lid, 1)

@@ -67,7 +67,7 @@ impl Checker<'_> {
         }
         if let Some(&gid) = self.global_map[tmi].get(name) {
             self.check_privacy(ctx.module, tmi, name, call.span, ctx.report);
-            let gt = self.globals[gid.0 as usize].ty;
+            let gt = self.global_ty(ctx, gid);
             ctx.used_effects = ctx.used_effects.union(Effects::MEM);
             if ctx.report { self.expr_res.insert(call.callee, ExprRes::Global(gid)); }
             self.expr_ty[call.callee.0 as usize] = gt;
@@ -216,7 +216,7 @@ impl Checker<'_> {
         let tmpl = self.generic_fns[tmod][name].clone();
         let mut map = FxMap::default();
         let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, &tmpl.params, call, tmpl.ret.as_ref(), &mut map)
-            else { return self.types.void; };
+            else { self.note_void_call(ctx, call, &tmpl); return self.types.void; };
         let Some(fid) = self.instantiate_fn(tmod, name, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
         if ctx.report {
             self.expr_res.insert(call.callee, ExprRes::Fn(fid));

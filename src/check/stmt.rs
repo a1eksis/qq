@@ -34,9 +34,9 @@ impl Checker<'_> {
         let ens = std::mem::take(&mut self.fn_bodies[bi].3);
         let body = std::mem::take(&mut self.fn_bodies[bi].4);
         let fi = fid.0 as usize;
-        let (recv, recv_enum, old_ret, ret_inferred, has_exp_errs, is_priv, is_test, decl_eff, sig_span) = {
+        let (recv, recv_enum, old_ret, ret_inferred, has_exp_errs, decl_eff, sig_span) = {
             let s = &self.fns[fi];
-            (s.recv, s.recv_enum, s.ret, s.ret_inferred, s.errs_explicit.is_some(), s.is_private, s.is_test, s.declared_effects, s.span)
+            (s.recv, s.recv_enum, s.ret, s.ret_inferred, s.errs_explicit.is_some(), s.declared_effects, s.span)
         };
         let prev_mono = self.mono_depth;
         self.mono_depth = u32::from(self.fn_mono_depth.get(&fid).copied().unwrap_or(0));
@@ -68,6 +68,7 @@ impl Checker<'_> {
         let tail_ty = self.check_block(arena, ctx, &body, (!ret_inferred).then_some(old_ret));
         ctx.in_inf_ret_tail = false;
         if ret_inferred {
+            if !report && !ctx.value_return && tail_ty == self.types.void { self.callbacks.observe_tail(fi, arena, &body); }
             if tail_ty != self.types.void && tail_ty != self.types.error {
                 let sp = body.last().map_or(sig_span, |&s| arena.get_stmt(s).1);
                 self.merge_inferred_ret(ctx, tail_ty, body.last().copied(), arena, sp);
@@ -118,17 +119,6 @@ impl Checker<'_> {
             }
         }
 
-        if report && !is_priv && !is_test {
-            let missing = Effects(ctx.used_effects.diff(decl_eff).0 & Effects::ENFORCED.0);
-            if !missing.is_empty() {
-                let effects = missing.format();
-                let hint = if missing.0 & Effects::MEM.0 != 0 && self.stmts_mutate_vec_buf_len(arena, mi, &self.fn_bodies[bi].4) { " (use .truncate() or .clear())" } else { "" };
-                let msg = format!("function '{}' performs undeclared effect(s): {effects}{hint}", self.fns[fi].display_name(&self.types));
-                let (start, at) = self.header_ends.get(fi).copied().unwrap_or_default();
-                let prefix = if start == at { " uses " } else { " " };
-                emit_fn_fix(self.sm, self.diags, "E105", sig_span, msg, at, &format!("{prefix}{effects}"));
-            }
-        }
         changed
     }
 
@@ -181,7 +171,7 @@ impl Checker<'_> {
         let (st, span) = arena.get_stmt(sid);
         match st {
             Stmt::Expr(e) => {
-                let m = if tail_exp.is_none() && !ctx.in_inf_ret_tail { MODE_STMT } else { MODE_VAL };
+                let m = if ctx.discard_tail || (tail_exp.is_none() && !ctx.in_inf_ret_tail) { MODE_STMT } else { MODE_VAL };
                 let t = self.check_expr_inner(arena, ctx, *e, tail_exp, m);
                 if let Some(exp) = tail_exp && t != self.types.void && t != self.types.error {
                     let exp_in = self.types.unwrap_opt(exp).unwrap_or(exp);
@@ -380,6 +370,7 @@ impl Checker<'_> {
     }
 
     fn check_return_val(&mut self, arena: &Arena, ctx: &mut FnCtx, val: Option<ExprId>, span: Span) {
+        ctx.value_return |= val.is_some();
         if ctx.in_defer && ctx.report { self.diags.error("E116", span, "'return' is not allowed inside a 'defer' block"); }
         let Some(fid) = ctx.fn_id else { return };
         let (ret, ret_inferred) = (self.fns[fid.0 as usize].ret, self.fns[fid.0 as usize].ret_inferred);

@@ -74,7 +74,7 @@ impl Checker<'_> {
                 }
                 a
             }
-            Expr::ChainedCmp { vals, .. } => { for &x in vals { self.safety_expr(arena, x, sum, sc, st, false, false); } false }
+            Expr::ChainedCmp { vals, .. } => { self.lazy_operands(arena, vals, 2, sum, sc, st, false); false }
             Expr::Cast { inner, .. } => {
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, false, consume);
                 let t = self.expr_ty[id.0 as usize];
@@ -82,12 +82,7 @@ impl Checker<'_> {
             }
             Expr::Try(inner) => {
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, false, consume);
-                if matches!(self.expr_res.get(&id), Some(ExprRes::OptTry)) && (!sc.cleanups.is_empty() || sc.warn_leaks) {
-                    let mut gs = st.clone();
-                    let mut dfe = 0u64;
-                    self.run_cleanups_checking_ret(arena, 0, None, sum, sc, &mut gs, &mut dfe);
-                    self.warn_all_leaks(&gs, sc);
-                }
+                self.check_exit(arena, sum, sc, st);
                 ie
             }
             Expr::Unary { inner, .. } => { self.safety_expr(arena, *inner, sum, sc, st, false, false); false }
@@ -139,14 +134,21 @@ impl Checker<'_> {
                 if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                 be && self.is_escape_expr_ty(id)
             }
-            Expr::Coalesce { lhs, rhs } => self.safety_expr(arena, *lhs, sum, sc, st, false, consume) | self.safety_expr(arena, *rhs, sum, sc, st, false, consume),
+            Expr::Coalesce { lhs, rhs } => self.lazy_operands(arena, &[*lhs, *rhs], 1, sum, sc, st, consume),
+            Expr::Binary { op: BinOp::LogAnd | BinOp::LogOr, lhs, rhs } => {
+                self.lazy_operands(arena, &[*lhs, *rhs], 1, sum, sc, st, false); false
+            }
             Expr::Binary { op, lhs, rhs } => {
                 let (le, re) = (self.safety_expr(arena, *lhs, sum, sc, st, false, false), self.safety_expr(arena, *rhs, sum, sc, st, false, false));
                 matches!(op, BinOp::Add | BinOp::Sub) && (le || re)
             }
-            Expr::InList { val, items } => { self.safety_expr(arena, *val, sum, sc, st, false, false); for &x in items { self.safety_expr(arena, x, sum, sc, st, false, false); } false }
-            Expr::Catch { inner, arms, .. } => {
+            Expr::InList { val, items } => {
+                self.safety_expr(arena, *val, sum, sc, st, false, false);
+                self.lazy_operands(arena, items, 1, sum, sc, st, false); false
+            }
+            Expr::Catch { inner, arms, propagate } => {
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, false, consume);
+                if *propagate { self.check_exit(arena, sum, sc, st); }
                 let base_st = st.clone();
                 let mut ae = false;
                 for a in arms {
@@ -272,8 +274,9 @@ impl Checker<'_> {
                 if recv_is_local && sum.stores_to_global(*func, 0) {
                     self.emit_e122(sc, span, "cannot call method storing receiver reference to local stack variable in a global".into());
                 }
-                if sum.closes_slot(*func, 0) { self.close_target(arena, id, *recv, span, sum, sc, st, "close"); }
+                if sum.closes_slot(*func, 0) { self.close_argument(arena, id, *recv, *func, 0, span, sum, sc, st); }
                 else if sum.fn_mutates_self[func.0 as usize] {
+                    self.arm_call(arena, *recv, id, sc, st);
                     self.invalidate_target(arena, sum, sc, st, *recv, key, span);
                     if sum.arena_mutates_slot(*func, 0) || self.in_ar_place(arena, &sum.is_ar, *recv) { self.invalidate_target_arena(arena, sum, sc, st, *recv); }
                     else if sum.fn_backing_mut[func.0 as usize] & 1 != 0 { self.invalidate_storage(arena, sum, sc, st, *recv); }
@@ -284,7 +287,7 @@ impl Checker<'_> {
                 return self.safety_iface_call(arena, id, *recv, *iface, *method, args, ord.as_deref(), &arg_escs, &arg_owns, any_esc, recv_esc, key, span, sum, sc, st);
             }
             Some(ExprRes::Fn(func)) => return self.check_call_args(arena, id, *func, None, args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st),
-            Some(ExprRes::Builtin(Builtin::Trap | Builtin::Rt(RuntimeFn::Exit))) => { st.diverged = true; return false; }
+            Some(ExprRes::Builtin(_)) if self.is_div_call(arena, id) => { st.diverged = true; return false; }
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Sha256Block))) => if let Some(a0) = args.first() {
                 let pl = if let Expr::AddrOf(p) = arena.get_expr(a0.value).0 { *p } else { a0.value };
                 self.invalidate_target(arena, sum, sc, st, pl, key, span);
@@ -312,7 +315,7 @@ impl Checker<'_> {
             let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
             let at = self.expr_ty[args[ai].value.0 as usize];
             if sum.closes_slot(func, pi + 1) && at != NO_TY && !sum.is_owning_ty(&self.types, at) && contains_mut_ptr(&self.types, at, &mut Vec::new()) {
-                self.close_target(arena, id, args[ai].value, span, sum, sc, st, "close");
+                self.close_argument(arena, id, args[ai].value, func, pi+1, span, sum, sc, st);
             }
             if ae && sum.stores_to_global(func, pi + 1) {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into function storing it in a global".into());
@@ -337,6 +340,7 @@ impl Checker<'_> {
                 let is_wrap = !is_ptr && contains_mut_ptr(&self.types, pt, &mut Vec::new()) && ms;
                 if is_ptr || is_wrap {
                     let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
+                    if ms && !sum.closes_slot(func, pi + 1) { self.arm_call(arena, pl, id, sc, st); }
                     if is_wrap { self.mutate_wrapper(arena, pl, func, pi, key, span, sum, sc, st); }
                     self.invalidate_target(arena, sum, sc, st, pl, key, span);
                     if sum.arena_mutates_slot(func, pi + 1) || (ms && self.in_ar_place(arena, &sum.is_ar, pl)) {
@@ -368,17 +372,6 @@ impl Checker<'_> {
                 }
             }
         }
-    }
-
-    // An unqualified method call is recorded as Fn with no receiver expression.
-    // Keep its self borrow in the same group as an explicit method receiver.
-    pub(super) fn implicit_borrow(&self, res: Option<&ExprRes>, sum: &SafetySummaries, sc: &SCtx) -> Option<(super::safety_borrow::PlaceBorrow, bool)> {
-        let Some(&ExprRes::Fn(f)) = res else { return None };
-        let vid = sc.self_vid?;
-        let sig = &self.fns[f.0 as usize];
-        if sig.recv.is_none() && sig.recv_enum.is_none() { return None; }
-        let arena_slot = !sum.closes_slot(f, 0) && !sum.arena_mutates_slot(f, 0);
-        Some(((format!("#{vid}"), "self".into(), String::new(), sum.fn_mutates_self[f.0 as usize]), arena_slot))
     }
 
     #[allow(clippy::too_many_arguments)]

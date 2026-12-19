@@ -5,7 +5,7 @@ use crate::types::{EnumId, Ty, TyId};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
-enum Scrut {
+pub(super) enum Scrut {
     Scalar(Local, Option<EnumId>, bool),
     Tagged { addr: Local, tag: Local, eid: EnumId },
     Str(Local),
@@ -33,11 +33,12 @@ impl Lowerer<'_> {
             let Some(bound) = self.lower_cond_or_bind(bind.is_some(), bcond, then_bb, next_bb) else { reached_else = false; break; };
             self.switch_to(then_bb);
             self.scopes.push(HashMap::new());
+            let cd = self.cleanups.len();
             if let Some((bval, bty)) = bound {
-                self.bind_cond_var(bind, bval, bty);
+                self.bind_cond_var(bcond, bind, bval, bty);
             }
             self.lower_tail(body, dest);
-            self.scopes.pop();
+            self.finish_scope(cd);
             if !self.terminated {
                 self.jump(join_bb);
                 any_joined = true;
@@ -60,14 +61,6 @@ impl Lowerer<'_> {
             self.switch_to(join_bb);
         } else {
             self.terminated = true;
-        }
-    }
-
-    fn bind_cond_var(&mut self, bind: Option<(&str, Option<TyId>)>, val: Val, val_ty: TyId) {
-        if let Some((bn, hint)) = bind && bn != "_" {
-            let ty = hint.filter(|&t| t != self.c.types.error).unwrap_or(val_ty);
-            let loc = self.bind_var_shadow(bn, ty);
-            self.write_var(loc, val, val_ty);
         }
     }
 
@@ -112,7 +105,7 @@ impl Lowerer<'_> {
         self.switch_to(head_bb);
         let Some(bound) = self.lower_cond_or_bind(bind.is_some(), cond, body_bb, exit_bb) else { return };
         self.lower_loop_body(body_bb, head_bb, exit_bb, invs, None, body, |s| {
-            if let Some((bval, bty)) = bound { s.bind_cond_var(bind, bval, bty); }
+            if let Some((bval, bty)) = bound { s.bind_cond_var(cond, bind, bval, bty); }
         });
         self.switch_to(exit_bb);
     }
@@ -222,16 +215,19 @@ impl Lowerer<'_> {
         let (mut had_wild, mut any_joined) = (false, false);
         self.jump(next_bb);
 
-        for arm in arms {
+        for (i, arm) in arms.iter().enumerate() {
+            let key = (scrut_expr, i);
             self.switch_to(next_bb);
             let (arm_bb, fall_bb) = (self.new_block(), self.new_block());
             had_wild |= matches!(arm.pat, Pattern::Wild);
             self.scopes.push(HashMap::new());
-            self.emit_pat_branch(scrut, &arm.pat, arm_bb, fall_bb);
+            self.emit_pat_branch(scrut, &arm.pat, arm_bb, fall_bb, key);
             self.switch_to(arm_bb);
-            self.bind_tagged_fields(scrut, &arm.pat);
+            let cd = self.cleanups.len();
+            self.bind_tagged_fields(scrut, &arm.pat, key, 0);
+            self.activate_payload(key, &arm.pat);
             self.lower_tail(&arm.body, dest);
-            self.scopes.pop();
+            self.finish_scope(cd);
             if !self.terminated {
                 self.jump(join_bb);
                 any_joined = true;
@@ -258,14 +254,18 @@ impl Lowerer<'_> {
         }
     }
 
-    fn bind_tagged_fields(&mut self, scrut: Scrut, pat: &Pattern) {
+    fn bind_tagged_fields(&mut self, scrut: Scrut, pat: &Pattern, key: crate::check::implicit::Arm, alt: usize) {
         let (Scrut::Tagged { addr, eid, .. }, Pattern::Variant { name, binds, .. }) = (scrut, pat) else { return };
         if binds.is_empty() { return; }
         let en = &self.c.types.enums[eid.0 as usize];
         let Some(vidx) = en.variant_index(name) else { return };
         let fields = &en.variants[vidx].fields;
         for (i, bname) in binds.iter().enumerate() {
-            if bname != "_" && let Some(&(_, fty, foff)) = fields.get(i) {
+            if let Some(&(_, fty, foff)) = fields.get(i) {
+                if bname == "_" {
+                    self.close_ignored(crate::check::implicit::Binding::Ignored(key, alt, i), addr, foff, fty);
+                    continue;
+                }
                 let fa = self.add_imm(addr, foff);
                 let fv = self.read_addr(fa, fty);
                 let loc = self.bind_var(bname, fty);
@@ -280,7 +280,7 @@ impl Lowerer<'_> {
         self.branch(eq, hit_bb, miss_bb);
     }
 
-    fn emit_pat_branch(&mut self, scrut: Scrut, pat: &Pattern, hit_bb: BlockId, miss_bb: BlockId) {
+    fn emit_pat_branch(&mut self, scrut: Scrut, pat: &Pattern, hit_bb: BlockId, miss_bb: BlockId, key: crate::check::implicit::Arm) {
         let scalar = match scrut {
             Scrut::Scalar(v, eid, signed) => Some((v, eid, signed)),
             Scrut::Tagged { tag, eid, .. } => Some((tag, Some(eid), false)),
@@ -331,10 +331,10 @@ impl Lowerer<'_> {
                     // Load from the matched variant before all alternatives join the same body.
                     let extract = matches!(p, Pattern::Variant { binds, .. } if binds.iter().any(|b| b != "_"));
                     let target = if extract { self.new_block() } else { hit_bb };
-                    self.emit_pat_branch(scrut, p, target, next);
+                    self.emit_pat_branch(scrut, p, target, next, key);
                     if extract {
                         self.switch_to(target);
-                        self.bind_tagged_fields(scrut, p);
+                        self.bind_tagged_fields(scrut, p, key, i);
                         self.jump(hit_bb);
                     }
                     if i + 1 < ps.len() { self.switch_to(next); }

@@ -195,7 +195,7 @@ f() uint uses alloc:
  sl = s.v.as_slice()
  s.sneaky()
  n = sl[0]
- s.v.close()
+ drop_val(&s)
  n
 """,
         selfhost_strict=True,
@@ -365,4 +365,22 @@ f() uint uses alloc:
 """,
         selfhost_strict=True,
     ),
+]
+
+CASES += [
+    Case("vec_at_" + name, "temporal", "check", expected,
+         """import std/vec
+peek(v *vec.Vec<uint>) uint uses alloc:
+ p=v.at(0) else return 4
+ """ + action + """
+ *p
+""", selfhost_strict=True)
+    for name, action, expected in (
+        ("read", "_=v.len", "pass"),
+        ("const", "*p=3", "err:E114"),
+        ("growth", "v.push(9)", "err:E130"),
+        ("reserve", "v.reserve(10)", "err:E130"),
+        ("pop", "_=v.pop()", "err:E130"),
+        ("retain", "v.retain(|x| *x==0)", "err:E130"),
+    )
 ]

@@ -42,9 +42,21 @@ item_str(d *Doc,off uint,n uint) str:
  assert(off<=d.pool.len&&n<=d.pool.len-off)
  d.pool.as_str()[off..off+n]
 
+// Bit 0: safe in strings, 1: bare key, 2: bad ctrl, 3: bare val, 4: group bare val.
+const _CH byte[256] = [
+ 4,4,4,4,4,4,4,4,4,8,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
+ 9,25,0,1,25,25,25,0,25,25,25,25,9,27,25,25,27,27,27,27,27,27,27,27,27,27,25,25,25,9,25,25,
+ 25,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,9,24,9,25,27,
+ 25,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,9,25,9,25,4,
+ 25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,
+ 25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,
+ 25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,
+ 25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,
+]
+
 _is_hws(c byte) bool: c==' '||c=='\t'
-_is_bad_ctrl(c byte) bool: (c<0x20&&c!='\t')||c==0x7f
-_is_bare(c byte) bool: ('a'<=c<='z')||('A'<=c<='Z')||('0'<=c<='9')||c=='_'||c=='-'
+_is_bad_ctrl(c byte) bool: (_CH[c as uint]&4)!=0
+_is_bare(c byte) bool: (_CH[c as uint]&2)!=0
 _skip_hws(s str,p *uint) { i=*p; while i<s.len&&_is_hws(s[i]): i++; *p=i }
 
 _skip_ws_nl(s str,p,ln *uint) bool:
@@ -94,13 +106,15 @@ _read_str(s str,p *uint,pool *str.Buf,mode uint) ?_Span:
  if q!='"'&&q!='\'': return none
  i++; st=i; saved=pool.len
  while i<s.len:
+  while i<s.len&&(_CH[s[i] as uint]&1)!=0: i++
+  if i>=s.len: return none
   c=s[i]
   if c==q:
    *p=i+1
    if mode==_SKIP: return _Span{}
    if mode==_BORROW&&saved==pool.len: return _Span{off=st len=i-st borrowed=true}
    pool.push(s[st..i]); return _Span{off=saved len=pool.len-saved borrowed=false}
-  if _is_bad_ctrl(c): return none
+  if (_CH[c as uint]&4)!=0: return none
   if c=='\\'&&q=='"':
    if mode!=_SKIP: pool.push(s[st..i])
    i++
@@ -125,18 +139,36 @@ struct _Key: parent,off,len,kind uint
 struct _Keys: ids map.U64Map, parts vec.Vec<_Key>
 
 _keys() _Keys: _Keys{ids=map.u64_new() parts=vec.new<_Key>()}
-_Keys.close() uses alloc { ids.close(); parts.close() }
 
 _Keys._add(ps str,off,parent,kind uint) ?uint:
- // A single key needs no hash allocation.
- if parts.len==0 { parts.push(_Key{=parent off len=ps.len-off =kind}); return 1 }
+ seg=ps[off..]
+ // Small key scopes (inline tables <= 8 keys) scan linearly with zero U64Map allocation.
+ if ids.len==0&&parts.len<8:
+  j=parts.len
+  while j>0:
+   j--
+   k=parts.get(j)
+   if k.parent!=parent||k.len!=seg.len||ps[k.off..k.off+k.len]!=seg: continue
+   if k.kind==TK_KV||kind==TK_KV: return none
+   if kind==_IMPLICIT||(kind==_DOTTED&&k.kind==_DOTTED): return j+1
+   if kind==TK_ARRAY_TABLE&&k.kind==TK_ARRAY_TABLE: break
+   if k.kind!=_IMPLICIT||kind==TK_ARRAY_TABLE: return none
+   k.kind=kind; parts.set(j,k); return j+1
+  parts.push(_Key{=parent off len=seg.len =kind}); return parts.len
  if ids.len==0:
-  k=parts.get(0); ids.set(str.hash(ps[k.off..k.off+k.len])^k.parent,1)
- seg=ps[off..]; h=str.hash(seg)^parent
+  for j..parts.len:
+   k=parts.get(j); ks=ps[k.off..k.off+k.len]; kh=str.hash(ks)^k.parent
+   while true:
+    eid=ids.get(kh) else break
+    ek=parts.get(eid-1)
+    if ek.parent==k.parent&&ek.len==k.len&&ps[ek.off..ek.off+ek.len]==ks: break
+    kh++
+   ids.set(kh,j+1)
+ h=str.hash(seg)^parent
  while true:
   id=ids.get(h) else break
   k=parts.get(id-1)
-  if k.parent!=parent||ps[k.off..k.off+k.len]!=seg { h++; continue }
+  if k.parent!=parent||k.len!=seg.len||ps[k.off..k.off+k.len]!=seg { h++; continue }
   if k.kind==TK_KV||kind==TK_KV: return none
   if kind==_IMPLICIT||(kind==_DOTTED&&k.kind==_DOTTED): return id
   // A new array element must get a fresh ID, including for its child tables.
@@ -194,12 +226,13 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
    else:
     i=start
     while i<s.len:
+     while i<s.len&&(_CH[s[i] as uint]&16)!=0: i++
+     if i>=s.len: break
      b=s[i]
      // Date-times can use a space between the date and time.
      if b==' '&&i-start==10&&s[start+4]=='-'&&s[start+7]=='-'&&s.len-i>3&&s[i+3]==':' { i++; continue }
      if b in ',','}',']','#','\r','\n',' ','\t': break
-     if (b in '"','\'','[','{','=')||_is_bad_ctrl(b): return false
-     i++
+     return false
     if i==start: return false
     *p=i
    _Span{off=start len=*p-start borrowed=true}
@@ -255,9 +288,8 @@ _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool:
     pool.push(src[vs..pos])
    else:
     vs=pos
-    while pos<src.len&&src[pos]!='\n'&&src[pos]!='\r'&&src[pos]!='#':
-     if src[pos]=='"'||src[pos]=='\''||_is_bad_ctrl(src[pos]): return false
-     pos++
+    while pos<src.len&&(_CH[src[pos] as uint]&8)!=0: pos++
+    if pos<src.len&&src[pos]!='\n'&&src[pos]!='\r'&&src[pos]!='#': return false
     ve=pos
     while ve>vs&&_is_hws(src[ve-1]): ve--
     if ve==vs: return false
@@ -270,7 +302,9 @@ _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool:
 /// Bare scalars remain untyped. Escaped NULs are valid, so check paths separately.
 parse(src str) Doc!badtoml uses alloc:
  str.is_utf8(src) else badtoml
- items=vec.new<Item>(); pool=str.buf_new()
+ est=src.len>>5; if est<16 { est=16 } elif est>8192 { est=8192 }
+ pcap=if src.len<64: 64 elif src.len>65536: 65536 else: src.len
+ items=vec.with_cap<Item>(est); pool=str.buf_with_cap(pcap)
  _parse_into(src,&items,&pool) else { items.close(); pool.close(); fail badtoml }
  Doc{=items pool}
 

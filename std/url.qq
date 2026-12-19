@@ -19,7 +19,7 @@ const _CLASS byte[256]=[
 
 _is_unres(c byte) bool: _CLASS[c]!=17
 
-_is_sub_delim(c byte) bool: c in '!','$','&','\'','(',')','*','+',',',';','='
+_is_sub_delim(c byte) bool: c<64&&((0x2800_1fd2_0000_0000>>(c as uint))&1)!=0
 
 _is_ipv4(s str) bool:
  i=0; octs=0
@@ -84,13 +84,14 @@ _parse_port(s str) ?uint:
  if v==0||v>65535: return none
  v
 
+_u32_le(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
 _u64_le(p const *byte,o uint) uint:
  (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
 
 /// Parses `http://host[:port][/path][?query]` or `https://...` (strips `#fragment`).
 /// Rejects control chars, whitespace, userinfo (`@`), backslashes, empty hosts, and ports outside `1..=65535`.
 parse(s str) Url!badurl:
- n=s.len; ok=true
+ n=s.len; ok=true; scheme=""; port=0; i=0
  trust:
   p=s.ptr as const *byte; k=0
   while n-k>=8:
@@ -100,11 +101,11 @@ parse(s str) Url!badurl:
    k+=8
   if ok:
    while k<n { c=p[k]; if c<=0x20||c>=0x7f||c=='\\' { ok=false; break }; k++ }
+  if ok:
+   if n>=8&&(_u64_le(p,0)|0x0000_0020_2020_2020)==0x2f2f_3a73_7074_7468 { scheme="https"; port=443; i=8 }
+   elif n>=7&&(_u32_le(p,0)|0x2020_2020)==0x7074_7468&&p[4]==':'&&p[5]=='/'&&p[6]=='/' { scheme="http"; port=80; i=7 }
+   else: ok=false
  ok else badurl
- scheme=""; port=0; i=0
- if n>=7&&str.eq_ignore_ascii(s[..7],"http://") { scheme="http"; port=80; i=7 }
- elif n>=8&&str.eq_ignore_ascii(s[..8],"https://") { scheme="https"; port=443; i=8 }
- else: fail badurl
  ae=n
  for k in i..n { c=s[k]; if c=='/'||c=='?'||c=='#' { ae=k; break } }
  auth=s[i..ae]
@@ -244,7 +245,7 @@ test "url parse, encode/decode, and query":
  for k..256:
   c=k as byte; all[k]=c
   exp_u=('A'<=c<='Z')||('a'<=c<='z')||('0'<=c<='9')||c=='-'||c=='_'||c=='.'||c=='~'
-  assert(_is_unres(c)==exp_u)
+  assert(_is_unres(c)==exp_u&&_is_sub_delim(c)==(c in '!','$','&','\'','(',')','*','+',',',';','='))
   exp_h=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint elif exp_u: 16 else: 17
   assert(_CLASS[k]==exp_h)
  use ea=encode(all[0..256] as str)

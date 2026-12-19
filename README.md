@@ -24,11 +24,15 @@ qq is written in qq. The bootstrap compiler uses Rust with no external crates.
 
 ## Try it
 
-With Rust 2024 and Cargo installed, run the hello example in the interpreter.
+Use Cargo and a Rust toolchain that supports edition 2024. Run the hello example in the interpreter.
 
 ```sh
 cargo run --release --bin qqc -- run -t interp examples/hello.qq
 ```
+
+The program prints `hello from qq`. Save the first code block as `square.qq` and run `cargo run --release --bin qqc -- test square.qq` to check your first edit.
+
+On Apple Silicon macOS, [bootstrap the self-hosted compiler](CONTRIBUTING.md#build-and-test) for direct machine code, persistent queries and [JSON diagnostics](CONTRIBUTING.md#integrate-with-qq).
 
 See the [language reference](SPEC.md), [agent guide](skills/qq/SKILL.md), and [build and test guide](CONTRIBUTING.md).
 

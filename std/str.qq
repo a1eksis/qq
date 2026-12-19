@@ -256,16 +256,15 @@ Buf.push_byte(b byte) uses alloc:
  trust { ptr[len]=b }; len++
 
 Buf.push(s str) uses alloc:
- if s.len==0: return
+ n=s.len; if n==0: return
  assert(len<=cap)
- pb=ptr as uint; sp=trust { s.ptr as uint }; off=sp-pb
- aliased=pb!=0&&sp>=pb&&off<cap
- if aliased: assert(off<=len&&s.len<=len-off)
- if s.len>cap-len: reserve(s.len)
+ src=trust { s.ptr }; pb=ptr as uint; sp=src as uint; off=sp-pb
+ aliased=off<cap&&sp>=pb&&pb!=0
+ if aliased: assert(off<=len&&n<=len-off)
  trust:
-  src=if aliased: (ptr+off) as const *byte else: s.ptr
-  memcpy(ptr+len,src,s.len)
- len+=s.len
+  if n>cap-len { reserve(n); if aliased: src=ptr+off }
+  memcpy(ptr+len,src,n)
+ len+=n
 
 const _POW10 uint[_]=[0,10,100,1000,10000,100000,1000000,10000000,100000000,1000000000,10000000000,100000000000,1000000000000,10000000000000,100000000000000,1000000000000000,10000000000000000,100000000000000000,1000000000000000000,10000000000000000000]
 // The fixed-point estimate matches floor(bits*log10(2)) for widths 0..64.
@@ -486,8 +485,8 @@ test "str helpers, parsing, and utf8":
  assert(jn.as_str()=="a--b-"&&rp.as_str()=="a==b==c"&&rp0.as_str()=="abc"&&rep.as_str()=="ababab"&&bl.as_str()=="hi\n")
  use fb=buf_new(); fb.push_bool(true); fb.push_byte(','); fb.push_f64(3.5); fb.push_byte(','); fb.push_f64(-0.0); fb.push_byte(','); fb.push_f64(1e20)
  assert(fb.as_str()=="true,3.5,-0,1e+20")
- if kv=split_once("a=b=c","=") { k,v=kv; assert(k=="a"&&v=="b=c") } else: assert(false)
- if pq=rsplit_once("a/b/c","/") { p,q=pq; assert(p=="a/b"&&q=="c") } else: assert(false)
+ k,v=split_once("a=b=c","=") else trap(); assert(k=="a"&&v=="b=c")
+ p,q=rsplit_once("a/b/c","/") else trap(); assert(p=="a/b"&&q=="c")
  if _=split_once("abc",":"): assert(false)
  assert(parse_u64("12345678")?==12345678&&parse_u64("00000001")?==1&&parse_u64("99999999")?==99999999&&parse_u64("123456789")?==123456789&&parse_u64("0000000000000000000012345678")?==12345678)
  assert(parse_u64("12345678_90123456")?==1234567890123456&&_bad_u64("1234567a")&&_bad_u64("1234567/")&&_bad_u64("1234567:"))

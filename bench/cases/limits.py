@@ -327,6 +327,68 @@ make(): Item{7}
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
+        "inference_callback", "cap", "run", "pass",
+        """struct Item: n uint
+main():
+ p=make
+ assert(read(p)==17)
+ assert(read(|| make())==17)
+ assert(apply(|x| make())==17)
+ base=16
+ assert(apply(|x| Item{base+x})==17)
+make(): build(empty)
+empty(): _=0
+build<T>(f fn() T) { _=f(); Item{17} }
+read<T>(f fn() T): f().n
+apply<T>(f Fn(uint) T): f(1).n
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "inference_global_callback", "cap", "run", "pass",
+        """struct Item: n uint
+mut cb=empty
+main() uses mem: assert(read(make)==17)
+make() uses mem: build(cb)
+empty(): _=0
+build<T>(f fn() T) { _=f(); Item{17} }
+read<T>(f fn() T): f().n
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "inference_callback_cycle", "cap", "check", "pass",
+        """struct Item: n uint
+main(): assert(read(make)==17)
+make(): build(a)
+build<T>(f fn() T) { _=f(); Item{17} }
+a(): if false: b()
+b(): a()
+read<T>(f fn() T): f().n
+""", selfhost_strict=True,
+    ),
+    *[
+        Case("inference_callback_mixed_" + form, "cap", "run", "pass",
+             """struct Item: n uint
+main(): assert(read(make)==17)
+make(): build(empty)
+empty(): """ + prefix + """run(make)
+build<T>(f fn() T): Item{17}
+run<T>(f fn() T): _=f()
+read<T>(f fn() T): f().n
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
+        for form, prefix in (("tail", ""), ("return", "return "))
+    ],
+    Case(
+        "inference_callback_void_field", "cap", "check", "err:E109",
+        "main(): _=read(empty)\nempty(): _=0\nread<T>(f fn() T): f().n\n", selfhost_strict=True,
+    ),
+    Case(
+        "inference_callback_effect", "cap", "check", "err:E105",
+        """main(): _=read(make)
+make() uses io { puts("io"); 17 }
+read<T>(f fn() T): f()
+""", selfhost_strict=True,
+    ),
+    Case(
         "inference_error_chain", "cap", "check", "err:E104",
         "bad() !other: e0()?\n" + "".join(f"!e{i}(): e{i+1}()?\n" for i in range(32)) + "!e32(): fail late\n",
         must_contain=("late",), selfhost_strict=True,

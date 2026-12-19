@@ -26,14 +26,16 @@ TcpStream.read(buf *byte,n uint) uint!net uses io mem:
  r>=0&&(r as uint)<=n else net
  r as uint
 
+/// Reads up to buf.len bytes. Zero means EOF or an empty buffer.
+TcpStream.read_into(buf bytes) uint!net uses io: trust { read(buf.ptr,buf.len)? }
+
 TcpStream.read_exact(buf bytes)!net|eof uses io:
  fd>=0 else net
  off=0
  while off<buf.len:
-  r=trust { read_fd(fd as uint,((buf.ptr as uint)+off) as *byte,buf.len-off) }
-  r>=0&&(r as uint)<=buf.len-off else net
+  r=read_into(buf[off..])?
   if r==0: fail eof
-  off+=r as uint
+  off+=r
 
 TcpStream.write(buf const *byte,n uint) uint!net uses io mem:
  fd>=0 else net
@@ -134,12 +136,21 @@ test "net loopback, NUL host guard, invalid port, Poller 0-count, and short-read
  use pl=poller()
  assert(pl.len()==0&&pl.wait(0)?==0&&pl.revents(0)==0)
  fd0 int[1] = [0]; ev0 uint[1] = [0]; rv0 uint[1] = [0]
- assert((trust { poll_fds(fd0.ptr,ev0.ptr,rv0.ptr,0,0) })==0)
- // Short-read / multi-chunk read_exact + Poller readable event.
+ assert(poll_fds(fd0.ptr,ev0.ptr,rv0.ptr,0,0)==0)
+ // Queue only two bytes for a three-byte destination and preserve its neighbors.
+ buf byte[5] = ['[','_','_','!',']']
+ assert(s.read_into(buf[..0])?==0)
+ s.read_exact(buf[..0])?
+ assert(c.write_str("xy")?==2)
+ n=0
+ while n<2:
+  r=s.read_into(buf[1+n..4])?
+  assert(r>0&&r<=2-n)
+  n+=r
+ assert(buf[..] as str=="[xy!]")
+ // Multi-chunk read_exact + Poller readable event.
  assert(c.write_str("he")?==2&&c.write_str("llo")?==3&&c.write_str("")?==0&&s.poll_read(1000))
  pl.add(s.fd,POLL_IN); assert(pl.wait(1000)?==1&&(pl.revents(0)&POLL_IN)!=0)
- buf byte[5]
- s.read_exact(buf[..0])?
  s.read_exact(buf[..])?
  assert(buf[..] as str=="hello")
  // Partial chunk followed by close -> read_exact must fail eof.
@@ -148,11 +159,12 @@ test "net loopback, NUL host guard, invalid port, Poller 0-count, and short-read
  c.close()
  got_eof=false
  s.read_exact(buf[..]) !eof: got_eof=true !net: assert(false)
- assert(got_eof)
+ assert(got_eof&&s.read_into(buf[..])?==0)
  // Closed fd == -1 guards.
  use sc=TcpStream{fd=-1}; assert(!sc.poll_read(0))
  w_err=false; _=sc.write_str("") !net { w_err=true; 0 }; assert(w_err)
- wa_err=false; trust { sc.write_all(buf.ptr,0) !net: wa_err=true }; assert(wa_err)
+ wa_err=false; sc.write_all(buf.ptr,0) !net { wa_err=true }; assert(wa_err)
+ ri_err=false; _=sc.read_into(buf[..0]) !net { ri_err=true; 0 }; assert(ri_err)
  re_err=false
  sc.read_exact(buf[..0]) !net: re_err=true !eof: assert(false)
  assert(re_err)

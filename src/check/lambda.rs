@@ -120,8 +120,10 @@ impl Checker<'_> {
             lctx.push_scope();
             for (lp, &pt) in params.iter().zip(&ptys) { lctx.scopes.push((lp.name.clone(), pt)); }
             let bt = self.check_block(arena, &mut lctx, body, exp_ret);
-            let rty = exp_ret.unwrap_or(bt);
-            return self.types.fn_ptr(ptys, rty);
+            let rty = exp_ret.unwrap_or_else(|| lctx.inferred_ret.unwrap_or(bt));
+            if exp_ret.is_some() || !self.contains_void(rty) {
+                return self.types.fn_ptr(ptys, rty);
+            }
         }
         let key = (id, ptys.clone());
         let fid = if let Some(&existing) = self.lambda_fns.get(&key) {
@@ -154,7 +156,6 @@ impl Checker<'_> {
             let rty = exp_ret.unwrap_or_else(|| lctx.inferred_ret.unwrap_or(bt));
             let s = &mut self.fns[fid.0 as usize];
             s.ret = rty;
-            s.ret_inferred = false;
             s.inferred_effects = lctx.used_effects;
             fid
         };
@@ -302,23 +303,28 @@ impl Checker<'_> {
             _ => Vec::new(),
         };
         for (i, nm) in names.iter().enumerate() {
-            if nm == "_" { continue; }
             let ft = elems.get(i).copied().unwrap_or(NO_TY);
+            let key = super::implicit::Binding::Local(sid, i);
+            if nm == "_" {
+                if ft != NO_TY && sum.is_owning_ty(&self.types, ft) { self.drop_ignored(sc, key, ft, span); }
+                continue;
+            }
             let f_esc = ft != NO_TY && super::safety_util::is_escape_ty(&self.types, ft, &mut Vec::new());
             if let Some(vid) = sc.lookup(nm) {
                 if st.raii.contains(&vid) || st.deferred.contains(&vid) {
                     self.emit_e123(sc, value, span, format!("cannot reassign '{nm}' while managed by 'use'/'defer'"));
                 }
+                self.drop_local(arena, sc, st, sum, vid, Some(key));
                 self.invalidate_owner(sc, st, vid, Some(vid), value.0 | (1 << 30), span);
-                if ft != NO_TY { self.check_chan_send(ft, span, sc); self.track_owned_local(vid, nm, ft, span, sum, sc); }
+                if ft != NO_TY { self.check_chan_send(ft, span, sc); }
                 st.bind(vid, esc && f_esc, pa && f_esc, if f_esc { own.clone() } else { Default::default() });
                 if f_esc { self.bind_globals(arena, vid, value, sc, st); }
             } else {
-                let vid = sc.def_var((4, sid.0.wrapping_mul(64).wrapping_add(i as u32)), nm);
+                let vid = sc.def_var(((1 << 31) | i as u32, sid.0), nm);
+                self.track_local(sc, st, sum, key, vid, ft, span, true);
                 if ft != NO_TY {
                     *fe = fe.saturating_add(self.types.layout(ft).size.max(1));
                     self.check_chan_send(ft, span, sc);
-                    self.track_owned_local(vid, nm, ft, span, sum, sc);
                 }
                 st.bind(vid, esc && f_esc, pa && f_esc, if f_esc { own.clone() } else { Default::default() });
                 if f_esc { self.bind_globals(arena, vid, value, sc, st); }

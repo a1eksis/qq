@@ -19,14 +19,8 @@ r_u64_be(p const *byte,o uint) uint uses mem: bswap64(r_u64_le(p,o))
 
 /// Raw little-endian unaligned-safe writers (caller ensures bounds).
 w_u16_le(p *byte,o,v uint) uses mem { p[o]=v as byte; p[o+1]=(v>>8) as byte }
-w_u32_le(p *byte,o,v uint) uses mem:
- p[o]=v as byte; p[o+1]=(v>>8) as byte
- p[o+2]=(v>>16) as byte; p[o+3]=(v>>24) as byte
-w_u64_le(p *byte,o,v uint) uses mem:
- // Normalize byte order in a local so p+o needs no alignment.
- one=1; first byte; memcpy(&first,&one,1)
- if first==0: v=bswap64(v)
- memcpy(p+o,&v,8)
+w_u32_le(p *byte,o,v uint) uses mem { w=v as word; memcpy(p+o,&w,4) }
+w_u64_le(p *byte,o,v uint) uses mem: memcpy(p+o,&v,8)
 
 /// Raw big-endian unaligned-safe writers (caller ensures bounds).
 w_u16_be(p *byte,o,v uint) uses mem { p[o]=(v>>8) as byte; p[o+1]=v as byte }
@@ -94,8 +88,16 @@ index_of(hay,needle bytes) ?uint: str.find(hay as str,needle as str)
 
 /// Sets every byte of `a` to `v`.
 fill(a bytes,v byte):
- if a.len>=128&&v==0: trust { memzero(a.ptr,a.len) }
- else: for i..a.len: a[i]=v
+ n=a.len
+ if n>=32&&v==0 { trust { memzero(a.ptr,n) }; return }
+ if n>=16:
+  trust:
+   w=(v as uint)*0x0101_0101_0101_0101; p=a.ptr; i=0
+   while n-i>=16 { memcpy(p+i,&w,8); memcpy(p+i+8,&w,8); i+=16 }
+   while n-i>=8 { memcpy(p+i,&w,8); i+=8 }
+   while i<n { p[i]=v; i++ }
+  return
+ for i..n: a[i]=v
 
 /// Copies `min(dst.len, src.len)` bytes from `src` into `dst` (overlap-safe) and returns the count copied.
 copy_slice(dst,src bytes) uint:
@@ -117,6 +119,12 @@ copy_within(a bytes,dst,src,n uint):
 reverse(a bytes):
  if a.len<2: return
  lo=0; hi=a.len-1
+ if a.len>=16:
+  trust:
+   p=a.ptr
+   while lo+15<=hi:
+    w0=bswap64(r_u64_le(p,lo)); w1=bswap64(r_u64_le(p,hi-7))
+    w_u64_le(p,lo,w1); w_u64_le(p,hi-7,w0); lo+=8; hi-=8
  while lo<hi { t=a[lo]; a[lo]=a[hi]; a[hi]=t; lo++; hi-- }
 
 test "bytes endian readers/writers, Writer, and slices":
@@ -149,6 +157,11 @@ test "bytes endian readers/writers, Writer, and slices":
  assert(starts_with(c[..],c2[..2])&&ends_with(c[..],c2[3..])&&!starts_with(c[..2],c2[..]))
  assert((index_of(c[..],c2[2..4]) ?? 99)==2&&(index_of(c[..],c2[..0]) ?? 99)==0&&(index_of(c[..2],c2[..]) ?? 99)==99)
  reverse(c[..]); assert(c[0]==5&&c[1]==4&&c[2]==3&&c[3]==2&&c[4]==1)
+ rv byte[33]; for ln in [15,16,17,18,31,32,33]:
+  for k..ln { rv[k]=k as byte }
+  reverse(rv[..ln]); for k..ln { assert(rv[k]==(ln-1-k) as byte) }
+  fill(rv[..ln],0x3c); for k..ln { assert(rv[k]==0x3c) }
+  fill(rv[..ln],0); for k..ln { assert(rv[k]==0) }
  ov byte[5] = [1,2,3,4,5]; copy_within(ov[..],1,0,3); assert(ov[0]==1&&ov[1]==1&&ov[2]==2&&ov[3]==3&&ov[4]==5)
  copy_within(ov[..],0,1,3); assert(ov[0]==1&&ov[1]==2&&ov[2]==3&&ov[3]==3&&ov[4]==5)
  copied=trust { copy_slice(ov.ptr[1..5],ov.ptr[..5]) }; assert(copied==4&&ov[1]==1&&ov[2]==2&&ov[4]==3)

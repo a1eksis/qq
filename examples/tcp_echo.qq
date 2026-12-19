@@ -6,31 +6,31 @@ import std/async
 
 struct Srv:
  ln net.TcpListener
+ frame_len uint
  ok bool
-
-Srv.close() uses io: ln.close()
 
 _echo_server(raw uint):
  s = raw as *Srv
  use c = s.ln.accept() !_: return
  buf byte[64]
- n = c.read(buf.ptr, 64) !_: return
- if n > 0:
-  c.write_all(buf.ptr, n) !_: return
-  s.ok = true
+ frame = buf[..s.frame_len]
+ c.read_exact(frame) !_: return
+ _ = c.write_str(frame as str) !_: return
+ s.ok = true
 
 test "tcp loopback echo":
  ln = net.listen("127.0.0.1", 0) !_: trap()
  port = ln.port() !_: trap()
  assert(port > 0)
- use srv = Srv{=ln}
+ msg = "ping-qq"
+ use srv = Srv{=ln frame_len=msg.len}
  use th = sync.spawn(_echo_server, (&srv) as uint) !_: trap()
  use cli = net.connect("127.0.0.1", port) !_: trap()
- msg = "ping-qq"
- cli.write_all(msg.ptr, msg.len) !_: trap()
+ _ = cli.write_str(msg) !_: trap()
  buf byte[64]
- n = cli.read(buf.ptr, 64) !_: trap()
- assert(n == msg.len && buf[..n] as str == msg)
+ echo = buf[..msg.len]
+ cli.read_exact(echo) !_: trap()
+ assert(echo as str == msg)
  _=th.join()
  assert(srv.ok)
 

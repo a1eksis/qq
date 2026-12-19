@@ -110,14 +110,27 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn bind_pat(&self, p: &Pattern, sty: TyId, sp: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, esc: bool, pa: bool, own: &OwnerPair, root: Option<VarId>, binds_own: &mut bool) {
+    pub(super) fn bind_pat(&mut self, arena: &Arena, arm: super::implicit::Arm, a: &MatchArm, sty: TyId, sum: &SafetySummaries,
+                            sc: &mut SCtx, st: &mut State, esc: bool, pa: bool, own: &OwnerPair, root: Option<VarId>) {
+        use super::implicit::Binding;
         if sty == NO_TY { return; }
         let Some((eid, borrowed)) = self.types.enum_id_of(sty) else { return };
-        bindings(p, &self.types.enums[eid.0 as usize], &mut |i, b, ty| {
-            let bv = sc.def_var((8 + i as u32, sp.start), b);
+        let alts = match &a.pat { Pattern::Or(ps) => ps.as_slice(), p => std::slice::from_ref(p) };
+        let Some(first) = alts.first() else { return };
+        let en = &self.types.enums[eid.0 as usize];
+        let takes = !borrowed && binding_layout(first, en).any(|(b, t)| b != "_" && sum.is_owning_ty(&self.types, t));
+        if takes {
+            // A wildcard keeps its owner. Transfer only when this arm extracts a payload.
+            sc.auto.arm = Some(arm);
+            self.consume_place(arena, arm.0, sum, sc, st);
+            sc.auto.arm = None;
+        }
+        let en = &self.types.enums[eid.0 as usize];
+        let mut owners_to_bind = Vec::new();
+        bindings(first, en, &mut |i, b, ty| {
+            let bv = sc.def_var((8 + i as u32, a.span.start), b);
             if sum.is_owning_ty(&self.types, ty) {
-                // A shallow copy through *Enum can only be read within the arm.
-                if borrowed { sc.match_owners.push(bv); } else { *binds_own = true; }
+                if borrowed { sc.match_owners.push(bv); } else { owners_to_bind.push((i, bv, ty)); }
             } else if !is_escape_ty(&self.types, ty, &mut Vec::new()) {
                 st.bind(bv, false, false, OwnerPair::default());
                 return;
@@ -127,6 +140,15 @@ impl Checker<'_> {
                 && sum.is_owning_ty(&self.types, inner) { owners.0.insert(v); }
             st.bind(bv, esc, pa, owners);
         });
+        if !takes { return; }
+        let mut ignored = Vec::new();
+        for (j, p) in alts.iter().enumerate() {
+            for (i, (b, t)) in binding_layout(p, en).enumerate() {
+                if b == "_" && sum.is_owning_ty(&self.types, t) { ignored.push((j, i, t)); }
+            }
+        }
+        for (j, i, ty) in ignored { self.drop_ignored(sc, Binding::Ignored(arm, j, i), ty, a.span); }
+        for (i, v, ty) in owners_to_bind { self.track_local(sc, st, sum, Binding::Payload(arm, i), v, ty, a.span, true); }
     }
 }
 

@@ -110,7 +110,7 @@ read(c *Cursor,i uint) bool uses panic:
  r.ready
 main() uses alloc panic:
  t=Table{vec.new<Row>()}
- defer t.rows.close()
+ defer drop_val(&t)
  t.rows.push(Row{7 true})
  c=Cursor{&t 0}
  assert(read(&c,0))
@@ -215,7 +215,7 @@ f() uses alloc panic:
  c=Config{vec.new<Row>()}
  use client=open(&c)
  client.send(&c)
- c.rows.close()
+ drop_val(&c)
 """, selfhost_strict=True)
         for name, body in (
             ("record", "n=0; for i..c.rows.len { r=c.rows[i]; n=r.n }"),
@@ -234,7 +234,7 @@ f() uses alloc panic:
  c=Config{vec.new<Row>()}
  v=get(&c)
  c.rows.reserve(4096)
- _=""" + read + "\n c.rows.close()\n", selfhost_strict=True)
+ _=""" + read + "\n drop_val(&c)\n", selfhost_strict=True)
         for name, ty, value, read in (
             ("address", "*Row", "&c.rows[0]", "v.n"),
             ("member", "*uint", "&c.rows[0].n", "*v"),
@@ -254,7 +254,7 @@ Config.open() Client uses alloc:
 f(c Config) uses alloc:
  v=c.open()
  v.send(&c)
-""", selfhost_strict=True)
+""", allow_extra=("E130",) if expected == "err:E132" else (), selfhost_strict=True)
         for name, ty, expected, body in (
             ("iter_number", "uint", "pass", "x=0; for n in rows { x=n }; Client{x str.buf_new()}"),
             ("iter_view", "str", "err:E132", 'x=""; for n in rows { x=n }; Client{x str.buf_new()}'),
@@ -265,7 +265,7 @@ f(c Config) uses alloc:
     Case(
         "w122_deep_indices", "temporal", "check", "pass",
         "import std/vec\n" + deep_types + f"""struct S70: value vec.Vec<uint>[16]
-f(x S0) uses alloc:
+f(x *S0) uses alloc:
  {deep_field}[13].close()
  {deep_field}[1].close()
 """, selfhost_strict=True,

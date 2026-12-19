@@ -109,15 +109,21 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   ty = if ex.flag: lambda.check_tuple_lit(fc, id, ex, ein) else: _check_struct_lit(fc, id, ex, ein)
  elif k == EK_ARRAY:
   ty = _check_arr_lit(fc, ex, ein)
- elif k == EK_IF:
-  ty = check_if(fc, ex.a, exp, true)
-  if safety_chk.if_has_const_arr(fc.sm, ex.a): fc.sm.einfo[id].is_const_arr = true
- elif k == EK_MATCH:
-  ty = check_match(fc, ex.a, ex.b, ex.c, exp, true)
-  if safety_chk.match_has_const_arr(fc.sm, ex.b, ex.c): fc.sm.einfo[id].is_const_arr = true
- elif k == EK_TRUST:
-  ty = check_trust(fc, ex.a, ex.b, exp, ex.flag)
-  if safety_chk.block_has_const_arr(fc.sm, ex.a, ex.b): fc.sm.einfo[id].is_const_arr = true
+ elif k in EK_IF, EK_MATCH, EK_TRUST, EK_CATCH:
+  // A discarded branch may still have a type hint from an earlier arm.
+  prev_tail=fc.in_inf_ret_tail; prev_discard=fc.discard_tail
+  fc.discard_tail=(mode & 12)!=0; fc.in_inf_ret_tail=!fc.discard_tail
+  if k == EK_IF:
+   ty = check_if(fc, ex.a, exp, true)
+   if safety_chk.if_has_const_arr(fc.sm, ex.a): fc.sm.einfo[id].is_const_arr = true
+  elif k == EK_MATCH:
+   ty = check_match(fc, ex.a, ex.b, ex.c, exp, true)
+   if safety_chk.match_has_const_arr(fc.sm, ex.b, ex.c): fc.sm.einfo[id].is_const_arr = true
+  elif k == EK_TRUST:
+   ty = check_trust(fc, ex.a, ex.b, exp, ex.flag)
+   if safety_chk.block_has_const_arr(fc.sm, ex.a, ex.b): fc.sm.einfo[id].is_const_arr = true
+  else: ty = _check_catch(fc, id, ex, exp, mode)
+  fc.in_inf_ret_tail=prev_tail; fc.discard_tail=prev_discard
  elif k == EK_GENERIC_REF: ty = lambda.check_generic_ref(fc, id, ex, as_cal)
  elif k == EK_FSTR: ty = fstr.check_fstr(fc, id, ex)
  elif k == EK_LAMBDA: ty = lambda.check_lambda(fc, id, ex, exp)
@@ -126,7 +132,6 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if fc.in_defer && fc.report && (fc.sm.einfo[ex.a].fallible || fc.sm.is_opt(ty)): err_code(ctx,"E116",ex.file,ex.line,ex.col,"'?' cannot exit a 'defer' block")
   if !fc.sm.einfo[ex.a].fallible && fc.sm.is_opt(ty): ty = lambda.check_opt_try(fc, id, ex, ty)
   else { en = fc.sm.einfo[ex.a].err_n; es = fc.sm.einfo[ex.a].err_s; for j..en: fc.add_err(fc.sm.strs[es + j]) }
- elif k == EK_CATCH: ty = _check_catch(fc, id, ex, exp, mode)
  elif k == EK_COALESCE:
   if fc.sm.ctx.exprs[ex.a].kind == EK_NONE && exp == NO:
    rt = check_expr(fc, ex.b, NO)
@@ -171,18 +176,13 @@ resolve_type_node(fc *FnCtx, eid uint) uint uses alloc mem io:
  if ex.kind == EK_GENERIC_REF: return lambda.resolve_generic_type_node(fc, ex)
  NO
 
-fn_ptr_ty(sm *Sema, fid uint) uint uses alloc mem:
- f = sm.fns[fid]; ps = sm.tids.len
- for i..f.par_n: sm.tids.push(sm.fparams[f.par_s + i].ty)
- sm.mk_fnptr(ps, f.par_n, f.ret)
-
 check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, ein, mode uint, fi uint, ln uint, col uint) uint uses alloc mem io:
  as_cal = (mode & 1) != 0; kb byte[128]; mk = pool.key_mi_buf(kb, tmi, nm, &fc.sm.ctx.sp)
  if fc.sm.glob_map.len > 0:
   if gid = fc.sm.glob_map.get(mk):
    mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
    fc.eff |= EFF_MEM; fc.sm.einfo[id].rk = RK_GLOBAL; fc.sm.einfo[id].r1 = gid
-   return fc.sm.globals[gid].ty
+   return infer.global_type(fc,gid)
  if !as_cal && fc.sm.const_map.len > 0:
   if cid = fc.sm.const_map.get(mk):
    return consts.check_const_ref(fc, id, tmi, nm, cid, ein, mode, fi, ln, col)
@@ -196,7 +196,7 @@ check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, ein, mode uint, fi uint, ln 
   if as_cal { fc.sm.einfo[id].rk = RK_FN; fc.sm.einfo[id].r1 = fid; return fc.sm.fns[fid].ret }
   fc.record_call(fid); f = fc.sm.fns[fid]; fc.eff |= safety_util.fn_eff(f)
   if fc.report && (f.fallible || f.err_n > 0): err_code(fc.sm.ctx, "E116", fi, ln, col, "cannot convert fallible function to function pointer")
-  fc.sm.einfo[id].rk = RK_FNVAL; fc.sm.einfo[id].r1 = fid; return fn_ptr_ty(fc.sm, fid)
+  fc.sm.einfo[id].rk = RK_FNVAL; fc.sm.einfo[id].r1 = fid; return infer.fn_ptr_ty(fc, fid)
  if xid = fc.sm.ext_map.get(mk):
   mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
   if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", fi, ln, col, "extern function must be called directly") }; return T_ERR }
@@ -428,7 +428,7 @@ _check_arr_lit(fc *FnCtx, ex Expr, ein uint) uint:
 
 _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
  disc = mode & 12; it = check_expr_m(fc, ex.a, exp, 2 | disc); ii = fc.sm.einfo[ex.a]
- need_val = exp != NO || disc == 0; fc.sm.einfo[id].r4 = if need_val: 0 else: 1
+ need_val = disc == 0; fc.sm.einfo[id].r4 = if need_val: 0 else: 1
  has_ca = ii.is_const_arr
  rem = vec.with_cap<str>(ii.err_n)
  for j..ii.err_n: rem.push(fc.sm.strs[ii.err_s + j])

@@ -128,7 +128,7 @@ hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses 
  elif klen>64: sha256(key,klen,kbuf.ptr as *byte)
  elif klen>0: memcpy(kbuf.ptr,key,klen)
  for i..8: kbuf[i]^=0x3636_3636_3636_3636
- _sha256_iv(h.ptr); sha256_block(h.ptr,kbuf.ptr as const *byte)
+ memcpy(h.ptr,_SHA256_IV.ptr,32); sha256_block(h.ptr,kbuf.ptr as const *byte)
  i=0
  while mlen-i>=64 { sha256_block(h.ptr,(msg as uint+i) as const *byte); i+=64 }
  rem=mlen-i
@@ -141,7 +141,7 @@ hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses 
  _sha256_store(h.ptr,blk.ptr as *byte)
  blk[4]=0x80; blk[5]=0; blk[6]=0; blk[7]=0x0003_0000_0000_0000
  for j..8: kbuf[j]^=0x6a6a_6a6a_6a6a_6a6a
- _sha256_iv(h.ptr); sha256_block(h.ptr,kbuf.ptr as const *byte); sha256_block(h.ptr,blk.ptr as const *byte)
+ memcpy(h.ptr,_SHA256_IV.ptr,32); sha256_block(h.ptr,kbuf.ptr as const *byte); sha256_block(h.ptr,blk.ptr as const *byte)
  _sha256_store(h.ptr,out)
  kp=kbuf.ptr as uint; qp=blk.ptr as uint; hp=h.ptr as uint
  for w..8 { store((kp+w*8) as *uint,0); store((qp+w*8) as *uint,0); store((hp+w*4) as *u32,0) }
@@ -162,34 +162,36 @@ hmac_sha256_hex_buf(key,msg str) str.Buf uses alloc:
 hkdf_sha256(ikm,salt,info str,out []byte)!badlen:
  if out.len>8160: fail badlen
  if out.len==0: return
- prk byte[32]; kbuf u64[8]; ipad u64[8]; opad u64[8]; t byte[32]; obuf byte[64]; ctr byte[1]
+ prk byte[32]; pad u64[8]; hip u32[8]; hop u32[8]; t byte[32]; obuf byte[64]; ctr byte[1]
  trust:
   hmac_sha256(salt.ptr,salt.len,ikm.ptr,ikm.len,prk.ptr)
-  memcpy(kbuf.ptr,prk.ptr,32)
-  for i..8 { ipad[i]=kbuf[i]^0x3636_3636_3636_3636; opad[i]=kbuf[i]^0x5c5c_5c5c_5c5c_5c5c }
+  memcpy(pad.ptr,prk.ptr,32)
+  for i..8: pad[i]^=0x3636_3636_3636_3636
+  _sha256_iv(hip.ptr); sha256_block(hip.ptr,pad.ptr as const *byte)
+  for i..8: pad[i]^=0x6a6a_6a6a_6a6a_6a6a
+  _sha256_iv(hop.ptr); sha256_block(hop.ptr,pad.ptr as const *byte)
   obuf[32]=0x80; obuf[62]=0x03
   pos=0; tlen=0; c=1; st=sha256_init()
   while pos<out.len:
-   _sha256_iv(st.h.ptr); st.blen=0; st.total=64
-   sha256_block(st.h.ptr,ipad.ptr as const *byte)
+   memcpy(st.h.ptr,hip.ptr,32); st.blen=0; st.total=64
    if tlen>0: st.update(t.ptr,tlen)
    if info.len>0: st.update(info.ptr,info.len)
    ctr[0]=c as byte; st.update(ctr.ptr,1); st._finish_raw(obuf.ptr)
-   _sha256_iv(st.h.ptr)
-   sha256_block(st.h.ptr,opad.ptr as const *byte)
-   sha256_block(st.h.ptr,obuf.ptr)
-   _sha256_store(st.h.ptr,t.ptr)
+   memcpy(st.h.ptr,hop.ptr,32); sha256_block(st.h.ptr,obuf.ptr); _sha256_store(st.h.ptr,t.ptr)
    rem=out.len-pos; take=if rem<32: rem else: 32
    memcpy((out.ptr as uint+pos) as *byte,t.ptr,take)
    pos+=take; tlen=32; c++
-  ct_zero(prk.ptr,32); ct_zero(kbuf.ptr as *byte,64); ct_zero(ipad.ptr as *byte,64)
-  ct_zero(opad.ptr as *byte,64); ct_zero(t.ptr,32); ct_zero(obuf.ptr,64); ct_zero((&st) as *byte,Sha256.size)
+  ct_zero(prk.ptr,32); ct_zero(pad.ptr as *byte,64); ct_zero(hip.ptr as *byte,32)
+  ct_zero(hop.ptr as *byte,32); ct_zero(t.ptr,32); ct_zero(obuf.ptr,64); ct_zero((&st) as *byte,Sha256.size)
 
 /// Constant-time equality comparison of `a[0..n]` and `b[0..n]` (no early exit).
 ct_eq(a const *byte,b const *byte,n uint) bool uses mem:
- diff byte=0
- for i..n: diff|=a[i]^b[i]
- diff==0
+ d0=0; d1=0; i=0
+ while n-i>=16 { d0|=_u64_le(a,i)^_u64_le(b,i); d1|=_u64_le(a,i+8)^_u64_le(b,i+8); i+=16 }
+ d0|=d1
+ while n-i>=8 { d0|=_u64_le(a,i)^_u64_le(b,i); i+=8 }
+ while i<n { d0|=(a[i]^b[i]) as uint; i++ }
+ d0==0
 
 /// Constant-time equality comparison of strings `a` and `b` (no early exit on equal lengths).
 ct_eq_str(a,b str) bool:
@@ -443,6 +445,8 @@ test "hmac-sha256 RFC 4231 and hkdf RFC 5869":
 
 test "ct_eq, ct_zero, hex, and RFC 4648 base64/base64url":
  assert(ct_eq("abc".ptr,"abc".ptr,3)&&!ct_eq("abc".ptr,"abd".ptr,3)&&ct_eq("x".ptr,"y".ptr,0))
+ ca byte[39]; cb byte[39]; for i..39 { ca[i]=i as byte; cb[i]=i as byte }
+ assert(ct_eq(ca.ptr,cb.ptr,39)); for i..39 { cb[i]^=0x80; assert(!ct_eq(ca.ptr,cb.ptr,39)); cb[i]^=0x80 }
  assert(ct_eq_str("abc","abc")&&!ct_eq_str("abc","abd")&&!ct_eq_str("abc","ab")&&ct_eq_str("",""))
  use hx0=hex_encode_str(""); use hx1=hex_encode_str("Ab\xff"); assert(hx0.len==0&&hx1.as_str()=="4162ff")
  use b640=b64_encode_str(""); use b641=b64_encode_str("foobar"); assert(b640.len==0&&b641.as_str()=="Zm9vYmFy")

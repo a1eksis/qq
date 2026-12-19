@@ -223,7 +223,7 @@ get(c *Config) *uint uses panic: c.rows[0].child.p
 f() uses alloc panic:
  c=Config{vec.new<Row>()}
  p=get(&c)
- c.rows.close()
+ drop_val(&c)
  _=*p
 """, selfhost_strict=True,
     ),
@@ -298,11 +298,9 @@ enum Owned: V(str.Buf), N
 enum Borrow: V(*str.Buf,uint), N
 read(e *Owned) uint: match e { Owned.V(x): x.as_str().len, _: 0 }
 count(e *Owned) uint: match e { Owned.V(x): x.len, _: 0 }
-take(e *Borrow) uint uses alloc:
+take(e *Borrow) uint:
  match e:
-  Borrow.V(x,n):
-   x.close()
-   n
+  Borrow.V(x,n): n+x.len
   _: 0
 main() uses alloc:
  e=Owned.V(str.repeat("a",3))
@@ -310,7 +308,8 @@ main() uses alloc:
  match e { Owned.V(x): x.close(), _: return }
  b=str.repeat("b",1)
  t=Borrow.V(&b,42)
- assert(take(&t)==42)
+ assert(take(&t)==43)
+ match t { Borrow.V(x,_): x.close(), _: return }
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     *[
@@ -347,7 +346,33 @@ clean(p *Pair) uses mem:
  x=&p.a; y=&p.b
  x.close()
  y.close()
-main() uses mem { p=Pair{Item{1} Item{2}}; clean(&p); assert(n==12) }
+Pair.close() uses mem: clean(self)
+main() uses mem { p=Pair{Item{1} Item{2}}; p.close(); assert(n==12) }
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+]
+
+CASES += [
+    Case(
+        "return_view_with_owner", "temporal", "run", "pass",
+        """import std/str
+struct Pack: view str, raw str.Buf
+wrap(raw str.Buf) Pack uses alloc:
+ use side=str.buf_new()
+ s=raw.as_str()
+ trust { Pack{s raw} }
+main() uses alloc:
+ use p=wrap(str.repeat("ok",2))
+ assert(p.view=="okok"&&p.raw.as_str()==p.view)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "return_view_with_owner_other_closed", "temporal", "check", "err:E130",
+        """import std/str
+struct Pack: view, other str, raw str.Buf
+wrap(raw,side str.Buf) Pack uses alloc:
+ a=raw.as_str(); b=side.as_str()
+ trust { Pack{a b raw} }
+""", selfhost_strict=True,
     ),
 ]

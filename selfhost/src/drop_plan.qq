@@ -3,23 +3,109 @@
 import ast.*; import tys.*
 CL_UNKNOWN = 0 as byte; CL_TRIVIAL = 1 as byte; CL_NEEDED = 2 as byte
 CL_CALL = 3 as byte; CL_UNBOUND = 4 as byte; CL_LIMIT = 5 as byte
+DROP_NONE = 0 as byte; DROP_STATIC = 1 as byte; DROP_FLAG = 2 as byte
+REP_NONE = 0 as byte; REP_STATIC = 1 as byte; REP_FLAG = 2 as byte
+ACT_DISARM = 0 as byte; ACT_ARM = 1 as byte
+BR_IF = 0; BR_ELIF = 1; BR_MATCH = 2; MATCH_UNP_TAG = 1 << 40
+
+struct LocDrop: ty, cfid, flag_lid, fi, ln, col uint, kind byte, is_param, no_init, has_rep bool
+struct FlagAct: flag_lid uint, val byte
+struct RepAct: fid, lid, cfid, flag_lid uint, kind byte
+struct UnpDrop: fid, idx, ty, cfid, fi, ln, col uint
 
 struct Drops:
  by_ty Vec<byte>
  call_fn Vec<uint>
  h_fids, h_tys, h_cs, h_cn, h_cp Vec<uint>
  h_map map.U64Map
+ fn_has_drop Vec<byte>
+ fn_loc_s, fn_loc_n, fn_flag_s, fn_flag_n, fn_cf_s, fn_cf_n, fn_cfs Vec<uint>
+ loc_drops Vec<LocDrop>
+ expr_act_map, stmt_act_map, branch_act_map, rep_map, unp_map map.U64Map
+ flag_acts Vec<FlagAct>
+ rep_acts Vec<RepAct>
+ unp_drops Vec<UnpDrop>
 
 drops_new() Drops uses alloc mem:
  Drops{
   by_ty=vec.new<byte>() call_fn=vec.new<uint>()
   h_fids=vec.new<uint>() h_tys=vec.new<uint>() h_cs=vec.new<uint>() h_cn=vec.new<uint>() h_cp=vec.new<uint>()
   h_map=map.u64_new()
+  fn_has_drop=vec.new<byte>() fn_loc_s=vec.new<uint>() fn_loc_n=vec.new<uint>() fn_flag_s=vec.new<uint>() fn_flag_n=vec.new<uint>() fn_cf_s=vec.new<uint>() fn_cf_n=vec.new<uint>() fn_cfs=vec.new<uint>()
+  loc_drops=vec.new<LocDrop>()
+  expr_act_map=map.u64_new() stmt_act_map=map.u64_new() branch_act_map=map.u64_new() rep_map=map.u64_new() unp_map=map.u64_new()
+  flag_acts=vec.new<FlagAct>() rep_acts=vec.new<RepAct>() unp_drops=vec.new<UnpDrop>()
  }
 
 Drops.close() uses alloc:
  by_ty.close(); call_fn.close()
  h_fids.close(); h_tys.close(); h_cs.close(); h_cn.close(); h_cp.close(); h_map.close()
+ fn_has_drop.close(); fn_loc_s.close(); fn_loc_n.close(); fn_flag_s.close(); fn_flag_n.close(); fn_cf_s.close(); fn_cf_n.close(); fn_cfs.close()
+ loc_drops.close(); expr_act_map.close(); stmt_act_map.close(); branch_act_map.close(); rep_map.close(); unp_map.close()
+ flag_acts.close(); rep_acts.close(); unp_drops.close()
+
+fn_has_drops(sm *Sema, fid uint) bool: fid < sm.drops.fn_has_drop.len && sm.drops.fn_has_drop[fid] != 0
+
+fn_flags(sm *Sema, fid uint) (uint, uint):
+ if fid < sm.drops.fn_flag_n.len: (sm.drops.fn_flag_s[fid], sm.drops.fn_flag_n[fid]) else: (0, 0)
+
+fn_locs(sm *Sema, fid uint) (uint, uint):
+ if fid < sm.drops.fn_loc_n.len: (sm.drops.fn_loc_s[fid], sm.drops.fn_loc_n[fid]) else: (0, 0)
+
+loc_drop(sm *Sema, fid, lid uint) LocDrop:
+ if fid < sm.drops.fn_loc_n.len && lid < sm.drops.fn_loc_n[fid]: sm.drops.loc_drops[sm.drops.fn_loc_s[fid] + lid]
+ else: LocDrop{ty=NO cfid=NO flag_lid=NO}
+
+is_local_drop_active(sm *Sema, fid, lid uint) bool:
+ if fid >= sm.drops.fn_loc_n.len || lid >= sm.drops.fn_loc_n[fid]: return false
+ ld = sm.drops.loc_drops[sm.drops.fn_loc_s[fid] + lid]
+ ld.kind != DROP_NONE || ld.has_rep
+
+expr_acts(sm *Sema, eid uint) (uint, uint):
+ if sm.drops.expr_act_map.len == 0: return (0, 0)
+ if pk = sm.drops.expr_act_map.get(eid): return (pk >> 32, pk & 0xffffffff)
+ (0, 0)
+
+stmt_acts(sm *Sema, sid uint) (uint, uint):
+ if sm.drops.stmt_act_map.len == 0: return (0, 0)
+ if pk = sm.drops.stmt_act_map.get(sid): return (pk >> 32, pk & 0xffffffff)
+ (0, 0)
+
+branch_act(sm *Sema, kind, id uint) uint:
+ if sm.drops.branch_act_map.len == 0: return NO
+ sm.drops.branch_act_map.get((kind << 32) | id) ?? NO
+
+rep_act(sm *Sema, sid, slot uint) RepAct:
+ if sm.drops.rep_map.len == 0: return RepAct{lid=NO cfid=NO flag_lid=NO}
+ if idx = sm.drops.rep_map.get((sid << 16) | slot): return sm.drops.rep_acts[idx]
+ RepAct{lid=NO cfid=NO flag_lid=NO}
+
+unp_drops_of(sm *Sema, sid uint) (uint, uint):
+ if sm.drops.unp_map.len == 0: return (0, 0)
+ if pk = sm.drops.unp_map.get(sid): return (pk >> 32, pk & 0xffffffff)
+ (0, 0)
+
+match_drops_of(sm *Sema, arm_idx uint) (uint, uint): unp_drops_of(sm, MATCH_UNP_TAG | arm_idx)
+
+ret_skip_lid(sm *Sema, fid, eid uint) uint:
+ if eid == NO || fid >= sm.drops.fn_loc_n.len || sm.drops.fn_loc_n[fid] == 0: return NO
+ ex = sm.ctx.exprs[eid]
+ if ex.kind == EK_IDENT && sm.einfo[eid].rk == RK_LOCAL:
+  lid = sm.einfo[eid].r1
+  if lid < sm.drops.fn_loc_n[fid] && sm.drops.loc_drops[sm.drops.fn_loc_s[fid] + lid].kind != DROP_NONE: return lid
+ NO
+
+match_has_imp(sm *Sema, fid, a_s, a_n uint) bool:
+ if !fn_has_drops(sm, fid): return false
+ for i..a_n:
+  if branch_act(sm, BR_MATCH, a_s + i) != NO || match_drops_of(sm, a_s + i).1 > 0: return true
+  ar = sm.ctx.arms[a_s + i]
+  if ar.p_n > 0:
+   pi = sm.pinfo[ar.p_s]
+   for bi..pi.b_n:
+    vid = sm.pbinds[pi.b_s + bi].var_id
+    if vid != NO && loc_drop(sm, fid, vid).kind != DROP_NONE: return true
+ false
 
 helper_idx(sm *Sema, fid uint) uint:
  if sm.drops.h_fids.len == 0: return NO
@@ -359,3 +445,42 @@ already_closed(sc *safety_state.SCtx, cid, vid uint, path str, st *safety_state.
     ht = helper_ty(sm, cei.r2)
     if ht != NO: return partial_drop(sc, st, vid, path, ht)
  safety_state.state_is_path_closed(sc, st, vid, path)
+
+_fn_miss_eff(f FnInfo) uint:
+ if f.is_priv || f.is_test: return 0
+ ec = if f.is_mono && f.sub_n > 0: f.inf_eff & (~f.drop_eff) else: f.inf_eff
+ (ec & (~f.decl_eff)) & EFF_ENF
+
+finalize_implicit_drops(fc *chk.FnCtx) uses alloc mem io:
+ sm = fc.sm; nf = sm.fns.len
+ if sm.drops.fn_has_drop.len == 0: return
+ use old_miss = vec.with_cap<uint>(nf); for fi..nf: old_miss.push(_fn_miss_eff(sm.fns[fi]))
+ use cfs = vec.new<uint>(); fi = 0; fc.in_fp = true; fc.report = true; fc.in_trust = false
+ while fi < nf:
+  if fi < sm.drops.fn_has_drop.len && sm.drops.fn_has_drop[fi] != 0:
+   cfs.clear(); fc.fn_id = fi; ls = sm.drops.fn_loc_s[fi]; ln = sm.drops.fn_loc_n[fi]
+   for lid..ln:
+    ld = sm.drops.loc_drops[ls + lid]
+    if ld.kind == DROP_NONE && !ld.has_rep: continue
+    cf = lookup_close_fn(fc, ld.ty, ld.fi, ld.ln, ld.col)
+    if cf != NO { msg = invalid_close(sm, cf); if msg.len > 0 { err_code(sm.ctx, "E116", ld.fi, ld.ln, ld.col, msg) }; sm.drops.loc_drops[ls + lid].cfid = cf; fc.record_call(cf, true); safety_util.push_u_uniq(&cfs, cf) }
+   for ui..sm.drops.unp_drops.len:
+    ud = sm.drops.unp_drops[ui]
+    if ud.fid != fi: continue
+    cf = lookup_close_fn(fc, ud.ty, ud.fi, ud.ln, ud.col)
+    if cf != NO { msg = invalid_close(sm, cf); if msg.len > 0 { err_code(sm.ctx, "E116", ud.fi, ud.ln, ud.col, msg) }; sm.drops.unp_drops[ui].cfid = cf; fc.record_call(cf, true); safety_util.push_u_uniq(&cfs, cf) }
+   sm.drops.fn_cf_s[fi] = sm.drops.fn_cfs.len; sm.drops.fn_cf_n[fi] = cfs.len; for ci..cfs.len: sm.drops.fn_cfs.push(cfs[ci])
+  fi++
+ for ri..sm.drops.rep_acts.len { r = sm.drops.rep_acts[ri]; sm.drops.rep_acts[ri].cfid = sm.drops.loc_drops[sm.drops.fn_loc_s[r.fid] + r.lid].cfid }
+ if sm.fns.len > nf: chk.check_new_fns(fc, nf)
+ fc.in_fp = false; safety_util.propagate_effects(fc)
+ for ii..sm.iimpls.len:
+  imp = sm.iimpls[ii]; inf = sm.ifaces[imp.iid]
+  for j..inf.im_n:
+   im = sm.imethods[inf.im_s + j]; f2 = sm.fns[sm.tids[imp.fids_s + j]]
+   if ((safety_util.fn_eff(f2) & EFF_ENF) & (~im.eff)) != 0:
+    err_code(sm.ctx, "E116", f2.file, f2.line, f2.col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' performs undeclared effect") })
+ for fi2..nf:
+  if is_helper(sm, fi2): continue
+  nm = _fn_miss_eff(sm.fns[fi2]); om = old_miss[fi2]; diff = nm & (~om)
+  if diff != 0: chk.report_miss_eff(sm, fi2, if om == 0: nm else: diff)

@@ -36,6 +36,22 @@ QQ_STD=std ./bin/qq c selfhost/src/main.qq
 QQ_STD=std ./bin/qq d examples/*.qq examples/multi/main.qq std/*.qq
 ```
 
+## Integrate with qq
+
+Pin the compiler and `std/` to the same revision. The command and output formats are experimental. Use `./bin/qq --version` to identify the release and `./bin/qq help COMMAND` for its flags.
+
+```sh
+./bin/qq c --json examples/hello.qq
+./bin/qq check --fix --dry-run --json examples/hello.qq
+printf 'c\ns\nx main -b 512\nsafety\n' | ./bin/qq serve examples/hello.qq
+```
+
+- `qq c --json` returns one JSON object. Check `ok` and route diagnostics by `code`. Treat messages as display text and tolerate additional fields. The Rust bootstrap command `qqc check --json` emits individual diagnostic records and can be silent on success.
+- A dry run reports proposed edits without writing changes. Each edit has a `file`, a half-open byte range `p` and replacement text `s`. Apply edits to the original bytes in descending offset order per file. A proposed fix can still return a failing check status. Use `qq check --fix --atomic` to recheck before writing.
+- `qq serve` reads one UTF-8 request per line and writes one JSON reply per request. Send `c` for a check, `s` for signatures, `x NAME -b N` for context or `safety` for a safety report. Close stdin to end the session. A successful safety report can still contain unresolved obligations.
+
+Run the [protocol checks](bench/README.md#checks) when changing diagnostics, edits or the query session.
+
 ## Propose a change
 
 - Include a small test that demonstrates the behavior. For a compiler change, check both implementations and each affected backend.

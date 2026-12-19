@@ -72,6 +72,8 @@ def eval_check(qq_bin: str, case: Case, src: str, env: dict[str, str], cwd: str 
 
     if case.expected == "pass":
         if cp.returncode == 0:
+            if case.must_not_contain_re and re.search(case.must_not_contain_re, out):
+                return RunResult(False, "unexpected diagnostic", out)
             return RunResult(True, "ok", out)
         tag = ",".join(codes) if codes else _fmt_rc(cp.returncode)
         return RunResult(False, f"FAIL({tag})", out)

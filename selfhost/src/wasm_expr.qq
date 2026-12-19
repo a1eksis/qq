@@ -21,7 +21,7 @@ emit_store_val(g *WGen, eid, ty uint) uses alloc mem:
 is_addr(g *WGen, eid uint) bool { k = g.sm.ctx.exprs[eid].kind; ei = g.sm.einfo[eid]; !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !g.sm.ctx.exprs[eid].flag) || k == EK_DEREF) }
 
 emit_val_i32_off(g *WGen, eid uint) uint uses alloc mem:
- if is_addr(g, eid) && !is_scalar(g.sm, g.sm.einfo[eid].ty): return emit_addr_i32_off(g, eid)
+ if is_addr(g, eid) && !is_scalar(g.sm, g.sm.einfo[eid].ty) && drop_plan.expr_acts(g.sm, eid).1 == 0: return emit_addr_i32_off(g, eid)
  emit_coerce_i32(g, eid, g.sm.einfo[eid].ty); 0
 
 _ptr_i32_loc(g *WGen, ei tys.ExprInfo) uint:
@@ -216,7 +216,7 @@ emit_val(g *WGen, eid, dst uint) uses alloc mem:
   if dst == NO && sz <= 32 && g.zero_ro != 0 { i64c(&g.b, g.zero_ro); return }
   d = if dst != NO: dst else: alloc_tmp_ty(g, ei.ty)
   emit_zero_fp(g, d, sz); fp_addr(g, d); return
- if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); return }
+ if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); if k == EK_IDENT { emit_expr_acts(g, eid) }; return }
  if k == EK_UNARY:
   it = g.sm.einfo[ex.b].ty
   if ex.a == UO_NOT:
@@ -232,7 +232,7 @@ emit_val(g *WGen, eid, dst uint) uses alloc mem:
  if k == EK_BINARY { _emit_bin(g, eid, ex, ei.ty); return }
  if k == EK_CHAINED { wasm_reg.emit_chained(g, eid, ex); return }
  if k == EK_IN { wasm_reg.emit_in(g, ex); return }
- if k == EK_CAST { emit_coerce(g, ex.b, ei.ty, dst); return }
+ if k == EK_CAST { emit_coerce(g, ex.b, ei.ty, dst); emit_expr_acts(g, eid); return }
  if k == EK_ADDROF { emit_addr(g, ex.a); if bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g); return }
  if k == EK_FIELD:
   if ei.rk == tys.RK_SLICE_LEN:
@@ -248,18 +248,18 @@ emit_val(g *WGen, eid, dst uint) uses alloc mem:
   if !ex.flag: _load_lval(g, eid, ei.ty, dst) else: wasm_iface.emit_chk_idx(g, ex, ei.ty, dst)
   return
  if k == EK_SLICE { wasm_iface.emit_slice(g, ex, ei.ty, dst); return }
- if k == EK_CALL { cb = g.clean.len; _emit_call(g, eid, ex, dst); g.clean.len = cb; return }
+ if k == EK_CALL { cb = g.clean.len; _emit_call(g, eid, ex, dst); g.clean.len = cb; emit_expr_acts(g, eid); return }
  if k == EK_STRUCT:
   si = g.sm.structs[g.sm.tys[ei.ty].a]; direct = _dst_ok(g, dst); ts = if direct: dst else: alloc_tmp_ty(g, ei.ty); ws = 0
   for i..ex.c { fi = g.sm.tids[ei.ord_s + i]; if fi != NO: ws += g.sm.ty_size(g.sm.sfields[si.f_s + fi].ty) }
   if ws != si.size: emit_zero_fp(g, ts, si.size)
   for i..ex.c { fi = g.sm.tids[ei.ord_s + i]; if fi != NO { sf = g.sm.sfields[si.f_s + fi]; mf = g.tcur; mw = g.wcur; _store_field(g, ts + sf.off, g.sm.ctx.lfields[ex.b + i].val, sf.ty); reset_tmp(g, mf); g.wcur = mw } }
-  _finish_agg(g, ts, if direct: NO else: dst, si.size); return
+  _finish_agg(g, ts, if direct: NO else: dst, si.size); emit_expr_acts(g, eid); return
  if k == EK_ARRAY:
   aty = g.sm.tys[ei.ty]; esz = g.sm.ty_size(aty.a); direct = _dst_ok(g, dst); ts = if direct: dst else: alloc_tmp_ty(g, ei.ty)
   if ex.b < aty.b: emit_zero_fp(g, ts, esz * aty.b)
   for i..ex.b { mf = g.tcur; mw = g.wcur; _store_field(g, ts + i * esz, g.sm.ctx.ids[ex.a + i], aty.a); reset_tmp(g, mf); g.wcur = mw }
-  _finish_agg(g, ts, if direct: NO else: dst, esz * aty.b); return
+  _finish_agg(g, ts, if direct: NO else: dst, esz * aty.b); emit_expr_acts(g, eid); return
  if k == EK_IF || k == EK_MATCH || k == EK_TRUST:
   if ei.ty == tys.T_VOID:
    if k == EK_IF: wasm_stmt.emit_if_val(g, ex.a, NO, tys.T_VOID) elif k == EK_TRUST: wasm_stmt.emit_block(g, ex.a, ex.b) else: wasm_stmt.emit_match_val(g, ex.a, ex.b, ex.c, NO, tys.T_VOID)
@@ -278,17 +278,14 @@ emit_val(g *WGen, eid, dst uint) uses alloc mem:
    emit_val(g, ex.a, NO); ltee(&g.b, oloc)
    emit_wrap(g); mem_op(&g.b, I32_LD8_U, 0, isz)
    wasm_enc.op(&g.b, I32_EQZ); begin_if(g, VOID); wasm_stmt.emit_default_ret(g); end_blk(g)
-   if ei.ty == tys.T_VOID: return
+   if ei.ty == tys.T_VOID { emit_expr_acts(g, eid); return }
    if sc { lget(&g.b, oloc); emit_wrap(g); ld_scalar_at(g, ei.ty, 0) }
    elif dst != NO { fp_addr_i32(g, dst); lget(&g.b, oloc); emit_wrap(g); emit_copy_n(g, isz); fp_addr(g, dst) }
    else { lget(&g.b, oloc) }
-   return
+   emit_expr_acts(g, eid); return
   emit_val(g, ex.a, dst)
-  if g.sm.einfo[ex.a].fallible:
-   gget(&g.b, GLOB_ERR); begin_if(g, VOID)
-   gget(&g.b, GLOB_ERR); wasm_stmt.emit_fail_i32(g)
-   end_blk(g)
-  return
+  if g.sm.einfo[ex.a].fallible { gget(&g.b, GLOB_ERR); begin_if(g, VOID); gget(&g.b, GLOB_ERR); wasm_stmt.emit_fail_i32(g); end_blk(g) }
+  emit_expr_acts(g, eid); return
  if k == EK_CATCH { wasm_iface.emit_catch(g, ex, ei, dst); return }
  if k == EK_COALESCE { wasm_reg.emit_coalesce(g, ex, ei.ty, dst); return }
 
@@ -491,3 +488,13 @@ _emit_bi(g *WGen, ex Expr, rty, bid, cty, dst uint):
   elif !bk_util.pure_drop(g.sm, g.sm.ctx.cargs[ex.d].val) { _ev(g, ex, 0, NO); wasm_enc.op(&g.b, DROP) }
   return
  fail_err(g, pool.join_u(&g.sm.ctx.sp, "wasm: unsupported builtin #", bid))
+emit_unp_drops(g *WGen, sid, ts, sti_fs uint) uses alloc:
+ us, un = drop_plan.unp_drops_of(g.sm, sid)
+ for k..un { ud = g.sm.drops.unp_drops[us + k]; if ud.cfid != NO: call_close_slot(g, ts + g.sm.sfields[sti_fs + ud.idx].off, ud.cfid, false, NO) }
+emit_match_drops(g *WGen, arm_idx, sslot, sty, p_n uint) uses alloc:
+ ms, mn = drop_plan.match_drops_of(g.sm, arm_idx)
+ for k..mn:
+  ud = g.sm.drops.unp_drops[ms + k]; if ud.cfid == NO: continue
+  vid = ud.idx >> 16; bi = ud.idx & 0xffff; foff = g.sm.vfields[g.sm.evars[g.sm.enums[g.sm.tys[sty].a].v_s + vid].f_s + bi].off
+  if p_n > 1 { lget(&g.b, g.fp_loc); mem_op(&g.b, I32_LD, 0, sslot); if vid == 0 { wasm_enc.op(&g.b, I32_EQZ) } else { i32c_u(&g.b, vid); wasm_enc.op(&g.b, I32_EQ) }; begin_if(g, VOID) }
+  call_close_slot(g, sslot + foff, ud.cfid, false, NO); if p_n > 1: end_blk(g)

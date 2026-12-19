@@ -135,6 +135,8 @@ main() uint:
     assert!(sigs_ast.contains("add3(a, b = 10, c = 20) uint"), "sigs ast: {sigs_ast}");
     assert!(sigs_ast.contains("msg str = \"ok\""), "sigs str default: {sigs_ast}");
     let sigs_json = checked.format_sigs_json();
+    assert!(sigs_json.contains(r#""variants":["Fast","Slow"]}"#));
+    assert!(sigs_json.contains(r#""variants":["Empty","Val"],"payloads":[{"name":"Val","fields":[{"name":"n","ty":"uint"}]}]"#));
     assert!(sigs_json.contains("\"name\":\"add3\""), "sigs json: {sigs_json}");
     assert!(sigs_json.contains("\"params\":[{\"name\":\"a\",\"ty\":\"uint\"},{\"name\":\"b\",\"ty\":\"uint\"},{\"name\":\"c\",\"ty\":\"uint\"}]"), "json schema compat: {sigs_json}");
 

@@ -15,6 +15,7 @@ pub(super) struct State {
     pub freed: FxSet<VarId>,
     pub closed_paths: FxSet<(VarId, String)>,
     pub moved: FxSet<VarId>,
+    pub live: FxMap<VarId, u8>,
     pub alias: FxSet<VarId>,
     pub param_alias: FxSet<VarId>,
     pub raii: FxSet<VarId>,
@@ -47,6 +48,7 @@ impl State {
         if !b.moved.is_empty() { self.moved.extend(b.moved.iter().copied()); }
         if !b.alias.is_empty() { self.alias.extend(b.alias.iter().copied()); }
         if !b.param_alias.is_empty() { self.param_alias.extend(b.param_alias.iter().copied()); }
+        for (&v, &bits) in &b.live { *self.live.entry(v).or_default() |= bits; }
         self.merge_fields(b);
         merge_borrows(&mut self.borrows, &b.borrows);
         merge_borrows(&mut self.arena_borrows, &b.arena_borrows);
@@ -141,22 +143,20 @@ pub(super) struct SCtx {
     pub in_trust: bool,
     pub fn_has_mem: bool,
     pub skip_send: bool,
-    pub warn_leaks: bool,
     pub loops: Vec<LoopEdges>,
     pub iter_owners: Vec<FxSet<VarId>>,
     pub match_owners: Vec<VarId>,
     pub index_roots: Vec<FxSet<VarId>>,
     pub cleanups: Vec<Vec<super::safety_defer::Cleanup>>,
+    pub auto: super::implicit::Locals,
     pub tail_owners: FxMap<ExprId, OwnerPair>,
     pub ret_snap: Option<super::safety_defer::RetSnap>,
     pub defer_base: usize,
-    pub owned_scopes: Vec<Vec<(VarId, Span)>>,
-    pub seen_owned: FxSet<VarId>,
     pub seen_e114: FxSet<u32>,
     pub seen_e122: FxSet<(u32, u32)>,
     pub seen_e123: FxSet<u32>,
     pub seen_e130: FxSet<u32>,
-    pub seen_e131: FxSet<(VarId, u32)>,
+    pub seen_e131: FxSet<ExprId>,
     pub seen_e132: FxSet<u32>,
     pub seen_e134: FxSet<(u32, u32)>,
 }
@@ -461,23 +461,24 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn track_owned_local(&self, vid: VarId, name: &str, ty: TyId, span: Span, sum: &SafetySummaries, sc: &mut SCtx) {
-        if !sc.warn_leaks || name == "_" || sc.params.contains_key(&vid) || sc.seen_owned.contains(&vid) { return; }
-        if ty != NO_TY && sum.is_owning_ty(&self.types, ty) && let Some(top) = sc.owned_scopes.last_mut() { sc.seen_owned.insert(vid); top.push((vid, span)); }
+    // An unqualified method call is recorded as Fn with no receiver expression.
+    // Keep its self borrow in the same group as an explicit method receiver.
+    pub(super) fn implicit_borrow(&self, res: Option<&ExprRes>, sum: &SafetySummaries, sc: &SCtx) -> Option<(super::safety_borrow::PlaceBorrow, bool)> {
+        let Some(&ExprRes::Fn(f)) = res else { return None };
+        let vid = sc.self_vid?;
+        let sig = &self.fns[f.0 as usize];
+        if sig.recv.is_none() && sig.recv_enum.is_none() { return None; }
+        let arena_slot = !sum.closes_slot(f, 0) && !sum.arena_mutates_slot(f, 0);
+        Some(((format!("#{vid}"), "self".into(), String::new(), sum.fn_mutates_self[f.0 as usize]), arena_slot))
     }
 
-    pub(super) fn warn_unclosed_slice(&mut self, items: &[(VarId, Span)], st: &State, sc: &SCtx, seen: &mut FxSet<(VarId, u32)>) {
-        for &(vid, sp) in items {
-            if !st.closed.contains(&vid) && !st.moved.contains(&vid) && !st.raii.contains(&vid) && !st.deferred.contains(&vid) && seen.insert((vid, sp.start)) {
-                self.diags.warn("E131", sp, format!("owning variable '{}' may leak without calling '.close()'", sc.name_of(vid)));
-            }
+    // Discarded rvalues have no binding to register for scope cleanup.
+    pub(super) fn warn_discard(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, id: ExprId, explicit: bool) {
+        if !self.warn_leaks || !sum.is_owning_expr(&self.types, &self.expr_ty, id) { return; }
+        let (expr, span) = arena.get_expr(id);
+        let fresh = matches!(expr, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_) | Expr::Try(_) | Expr::FStr(_));
+        if (fresh || (explicit && !matches!(expr, Expr::None))) && sc.seen_e131.insert(id) {
+            self.diags.warn("E131", span, "discarded owning value may leak, bind it for automatic cleanup");
         }
-    }
-
-    pub(super) fn warn_all_leaks(&mut self, st: &State, sc: &mut SCtx) {
-        if !sc.warn_leaks { return; }
-        let mut seen = std::mem::take(&mut sc.seen_e131);
-        for scope in &sc.owned_scopes { self.warn_unclosed_slice(scope, st, sc, &mut seen); }
-        sc.seen_e131 = seen;
     }
 }

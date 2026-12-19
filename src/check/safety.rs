@@ -1,4 +1,5 @@
 use super::collect::Checker;
+use super::implicit::Binding;
 use super::fx::*;
 use super::safety_defer::{merge_ret_snap, new_sctx};
 use super::lambda::is_par_mod;
@@ -15,22 +16,21 @@ struct LoopParts<'b> {
     v0_esc: bool,
     v0_pa: bool,
     v0_owners: OwnerPair,
-    consume_cond: bool,
     filter: Option<ExprId>,
     invs: &'b [ExprId],
     body: &'b [StmtId],
 }
 
 impl Checker<'_> {
-    pub(super) fn check_safety(&mut self, arena: &Arena) {
+    pub(super) fn check_safety(&mut self, arena: &Arena, start: usize) {
         let sum = self.compute_summaries(arena);
         let mut seen = Vec::new();
-        for gi in 0..self.globals.len() {
+        for gi in 0..if start == 0 { self.globals.len() } else { 0 } {
             let (gt, init, gspan, gmod, gname) = {
                 let g = &self.globals[gi];
                 (g.ty, g.init, g.span, g.module, g.name.clone())
             };
-            let mut sc = new_sctx(false, false, is_sync_mod(self.mod_meta(), gmod) || is_par_mod(self.mod_meta(), gmod), false);
+            let mut sc = new_sctx(false, false, is_sync_mod(self.mod_meta(), gmod) || is_par_mod(self.mod_meta(), gmod));
             if init.is_none() {
                 if has_nonnull_default(&self.types, self.mod_meta(), gt, &mut Vec::new()) {
                     self.diags.error("E133", gspan, format!("uninitialized global '{gname}' contains non-null pointer, interface, or fn pointer '{}'", self.types.display(gt)));
@@ -44,16 +44,17 @@ impl Checker<'_> {
                 self.safety_expr(arena, ie, &sum, &mut sc, &mut st, false, false);
             }
         }
-        for bi in 0..self.fn_bodies.len() {
+        for bi in start..self.fn_bodies.len() {
             let fi = self.fn_bodies[bi].0.0 as usize;
             seen.clear();
-            let (ret, fn_has_mem, is_main, skip_send, sig_span, has_recv) = {
+            let (ret, fn_has_mem, skip_send, sig_span, has_recv) = {
                 let s = &self.fns[fi];
                 let mm = self.mod_meta();
-                (s.ret, s.declared_effects.0 & Effects::MEM.0 != 0, s.recv.is_none() && s.recv_enum.is_none() && s.name == "main", is_sync_mod(mm, s.module) || is_par_mod(mm, s.module), s.span, s.recv.is_some() || s.recv_enum.is_some())
+                (s.ret, s.declared_effects.0 & Effects::MEM.0 != 0, is_sync_mod(mm, s.module) || is_par_mod(mm, s.module), s.span, s.recv.is_some() || s.recv_enum.is_some())
             };
             let esc_ret = is_escape_ty(&self.types, ret, &mut seen);
-            let mut sc = new_sctx(esc_ret, fn_has_mem, skip_send, self.warn_leaks && !is_main);
+            let mut sc = new_sctx(esc_ret, fn_has_mem, skip_send);
+            sc.auto.caller = Some(self.fns[fi].id);
             if has_recv {
                 let sv = sc.def_var((0, 0), "self");
                 sc.self_vid = Some(sv);
@@ -72,6 +73,7 @@ impl Checker<'_> {
                 seen.clear();
                 let is_ref = is_escape_ty(&self.types, *pt, &mut seen) || sum.is_owning_ty(&self.types, *pt);
                 sc.params.insert(pv, is_ref);
+                self.track_local(&mut sc, &mut st, &sum, Binding::Param(self.fns[fi].id, pi), pv, *pt, sig_span, true);
                 if is_ref { self.track_enum_param(&sum, &mut st, pv, *pt); }
                 if matches!(self.types.struct_id_of(*pt), Some((_, true))) { st.seed_pointer_param(pv); }
                 self.check_chan_send(*pt, sig_span, &mut sc);
@@ -88,10 +90,23 @@ impl Checker<'_> {
         }
     }
 
-    // A field chain reads the final place. A closed sibling must not block access through its parent.
+    // Join skipped paths only at the end. Later operands see every mutation
+    // made by earlier operands on the path that actually reaches them.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, ret_pos: bool, consume: bool) -> bool {
-        self.read_expr(arena, id, sum, sc, st, ret_pos, consume, false)
+    pub(super) fn lazy_operands(&mut self, arena: &Arena, args: &[ExprId], required: usize, sum: &SafetySummaries,
+                                sc: &mut SCtx, st: &mut State, consume: bool) -> bool {
+        let mut skipped = None;
+        let mut escapes = false;
+        for (i, &id) in args.iter().enumerate() {
+            if i >= required && (consume || super::fstr::may_exit(arena, id)) {
+                State::merge_into(&mut skipped, st.clone());
+            }
+            escapes |= self.safety_expr(arena, id, sum, sc, st, false, consume);
+        }
+        if let Some(prev) = skipped {
+            if st.diverged { *st = prev; } else { st.union_from(&prev); }
+        }
+        escapes
     }
 
     pub(super) fn safety_place(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, _fe: &mut u64) -> bool {
@@ -130,11 +145,10 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_block(&mut self, arena: &Arena, stmts: &[StmtId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, tail_ret: bool, consume_tail: bool, fe: &mut u64) -> bool {
         sc.scopes.push(FxMap::default());
-        sc.cleanups.push(Vec::new());
+        sc.cleanups.push(std::mem::take(&mut sc.auto.bindings));
         let saved_rd = (!st.raii.is_empty() || !st.deferred.is_empty() || !st.deferred_paths.is_empty()
             || stmts.iter().any(|s| matches!(arena.get_stmt(*s).0, Stmt::UseBind { .. } | Stmt::Defer(_))))
             .then(|| (st.raii.clone(), st.deferred.clone(), st.deferred_paths.clone()));
-        if sc.warn_leaks { sc.owned_scopes.push(Vec::new()); }
         let mut last = false;
         for (i, &sid) in stmts.iter().enumerate() {
             if st.diverged { break; }
@@ -155,14 +169,6 @@ impl Checker<'_> {
             self.run_cleanups_checking_ret(arena, d, snap.as_ref(), sum, sc, st, fe);
         }
         sc.cleanups.pop();
-        if sc.warn_leaks && let Some(scope) = sc.owned_scopes.pop() {
-            if !st.diverged {
-                let mut seen = std::mem::take(&mut sc.seen_e131);
-                self.warn_unclosed_slice(&scope, st, sc, &mut seen);
-                sc.seen_e131 = seen;
-            }
-            for (v, _) in scope { sc.seen_owned.remove(&v); }
-        }
         if let Some((r, d, dp)) = saved_rd { (st.raii, st.deferred, st.deferred_paths) = (r, d, dp); }
         sc.scopes.pop();
         last && !st.diverged
@@ -173,6 +179,7 @@ impl Checker<'_> {
         let (node, span) = arena.get_stmt(sid);
         match node {
             Stmt::Expr(e) => {
+                if !is_tail && !consume_tail { self.warn_discard(arena, sc, sum, *e, false); }
                 let r = self.safety_expr(arena, *e, sum, sc, st, is_tail, consume_tail);
                 if is_tail && !st.diverged && !matches!(arena.get_expr(*e).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. }) {
                     sc.ret_snap = self.capture_ret_snap(arena, *e, sum, sc, st);
@@ -200,9 +207,10 @@ impl Checker<'_> {
                 let vt_in = if vt != NO_TY { self.types.unwrap_opts(vt) } else { NO_TY };
                 if let Some(v) = value && matches!(arena.get_expr(*v).0, Expr::ArrayLit(_)) && vt_in != NO_TY && self.types.is_slice_like(vt_in) { esc = true; }
                 let vid = sc.def_var((2, sid.0), name);
-                if vt != NO_TY { self.check_chan_send(vt, span, sc); self.track_owned_local(vid, name, vt, span, sum, sc); }
+                if vt != NO_TY { self.check_chan_send(vt, span, sc); }
                 st.raii.remove(&vid); st.deferred.remove(&vid);
                 st.bind(vid, esc, pa, own);
+                self.track_local(sc, st, sum, Binding::Local(sid, 0), vid, vt, span, value.is_some());
                 if let Some(v) = value { self.bind_checked_value(arena, vid, *v, sum, sc, st); }
             }
             Stmt::UseBind { name, value } => {
@@ -221,6 +229,7 @@ impl Checker<'_> {
             Stmt::Assign { target, op, value } => self.safety_assign(arena, sid, *target, *op, *value, span, sum, sc, st, fe),
             Stmt::IncDec { target, .. } => {
                 self.safety_expr(arena, *target, sum, sc, st, false, false);
+                self.arm_write(arena, *target, sid, sc, st);
                 self.invalidate_target(arena, sum, sc, st, *target, target.0 | (1 << 30), span);
                 if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, *target) || self.ty_has_ar_expr(&sum.has_ar, *target)) { self.invalidate_target_arena(arena, sum, sc, st, *target); }
             }
@@ -236,7 +245,6 @@ impl Checker<'_> {
             Stmt::Return(val) => {
                 let snap = val.and_then(|v| { self.safety_expr(arena, v, sum, sc, st, true, true); self.capture_ret_snap(arena, v, sum, sc, st) });
                 self.run_cleanups_checking_ret(arena, 0, snap.as_ref(), sum, sc, st, fe);
-                self.warn_all_leaks(st, sc);
                 st.diverged = true;
             }
             Stmt::Fail(_) => { self.run_cleanups_to(arena, 0, sum, sc, st, fe); st.diverged = true; }
@@ -249,7 +257,6 @@ impl Checker<'_> {
                         let mut gs = st.clone();
                         let snap = v.and_then(|e| { self.safety_expr(arena, e, sum, sc, &mut gs, true, true); self.capture_ret_snap(arena, e, sum, sc, &gs) });
                         self.run_cleanups_checking_ret(arena, 0, snap.as_ref(), sum, sc, &mut gs, fe);
-                        self.warn_all_leaks(&gs, sc);
                     }
                     GuardAction::Fail(_) => { let mut gs = st.clone(); self.run_cleanups_to(arena, 0, sum, sc, &mut gs, fe); }
                     GuardAction::Break | GuardAction::Continue => { let mut gs = st.clone(); self.loop_jump(arena, matches!(action, GuardAction::Break), sum, sc, &mut gs, fe); }
@@ -259,13 +266,12 @@ impl Checker<'_> {
                 return self.safety_if(arena, &IfParts { cond_bind, cond: *cond, then_body, elifs, else_body }, sum, sc, st, is_tail, consume_tail, fe),
             Stmt::Match { scrut, arms } => return self.safety_match(arena, *scrut, arms, sum, sc, st, is_tail, consume_tail, fe),
             Stmt::While { bind, cond, invs, body } => {
-                let cc = bind.is_some() && self.stmt_var_ty.get(&sid).is_some_and(|&t| sum.is_owning_ty(&self.types, t));
-                self.safety_loop(arena, &LoopParts { sid, cond: Some(*cond), vars: [bind.as_deref(), None], v0_esc: false, v0_pa: false, v0_owners: Default::default(), consume_cond: cc, filter: None, invs, body }, sum, sc, st, fe);
+                self.safety_loop(arena, &LoopParts { sid, cond: Some(*cond), vars: [bind.as_deref(), None], v0_esc: false, v0_pa: false, v0_owners: Default::default(), filter: None, invs, body }, sum, sc, st, fe);
             }
             Stmt::ForRange { var, start, end, invs, body, .. } => {
                 self.safety_expr(arena, *start, sum, sc, st, false, false);
                 self.safety_expr(arena, *end, sum, sc, st, false, false);
-                self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), None], v0_esc: false, v0_pa: false, v0_owners: Default::default(), consume_cond: false, filter: None, invs, body }, sum, sc, st, fe);
+                self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), None], v0_esc: false, v0_pa: false, v0_owners: Default::default(), filter: None, invs, body }, sum, sc, st, fe);
             }
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
                 let ipa = self.is_param_alias_expr(arena, *iter, sum, sc, st);
@@ -280,7 +286,7 @@ impl Checker<'_> {
                     self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for'; index with '&' instead".into());
                 }
                 sc.iter_owners.push(iown.0.clone());
-                self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), idx_var.as_deref()], v0_esc: ie, v0_pa: ipa, v0_owners: iown, consume_cond: false, filter: *filter, invs, body }, sum, sc, st, fe);
+                self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), idx_var.as_deref()], v0_esc: ie, v0_pa: ipa, v0_owners: iown, filter: *filter, invs, body }, sum, sc, st, fe);
                 sc.iter_owners.pop();
             }
             Stmt::Defer(body) => self.register_defer(arena, sid, body, sc, st),
@@ -309,6 +315,7 @@ impl Checker<'_> {
         if pushed { sc.index_roots.pop(); }
 
         let te = arena.get_expr(target).0;
+        if matches!(te, Expr::Ident(n) if n == "_") { self.warn_discard(arena, sc, sum, value, true); }
         let tt = self.expr_ty[target.0 as usize];
         let tt_in = if tt != NO_TY { self.types.unwrap_opts(tt) } else { NO_TY };
         if op == AssignOp::Set && matches!(arena.get_expr(value).0, Expr::ArrayLit(_)) && tt_in != NO_TY && self.types.is_slice_like(tt_in) { val_esc = true; }
@@ -319,15 +326,17 @@ impl Checker<'_> {
                     if st.raii.contains(&v) || st.deferred.contains(&v) {
                         self.emit_e123(sc, target, span, format!("cannot reassign '{n}' while managed by 'use'/'defer'"));
                     }
+                    self.drop_local(arena, sc, st, sum, v, Some(Binding::Local(sid, 0)));
                     self.invalidate_owner(sc, st, v, Some(v), target.0 | (1 << 30), span);
                     v
                 }
                 None => {
                     if tt != NO_TY { *fe = fe.saturating_add(self.types.layout(tt).size.max(1)); }
-                    sc.def_var((1, sid.0), n)
+                    let v = sc.def_var((1, sid.0), n);
+                    self.track_local(sc, st, sum, Binding::Local(sid, 0), v, tt, span, true);
+                    v
                 }
             };
-            self.track_owned_local(vid, n, tt, span, sum, sc);
             st.bind(vid, val_esc, pa, own);
             self.bind_checked_value(arena, vid, value, sum, sc, st);
             return;
@@ -344,6 +353,7 @@ impl Checker<'_> {
                 self.safety_expr(arena, target, sum, sc, st, false, false);
             }
         }
+        self.arm_write(arena, target, sid, sc, st);
         self.invalidate_target(arena, sum, sc, st, target, target.0 | (1 << 30), span);
         if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target); }
         if op == AssignOp::Set && let Some((v, p)) = self.extract_var_path(arena, target, sc) { st.revive_path(v, &p); }
@@ -371,8 +381,7 @@ impl Checker<'_> {
         let mut s_then = st.clone();
         sc.scopes.push(FxMap::default());
         if let Some(b) = p.cond_bind {
-            if self.is_ty(p.cond, |t| matches!(t, Ty::Opt(i) if sum.is_owning_ty(&self.types, *i))) { self.consume_place(arena, p.cond, sum, sc, &mut s_then); }
-            let bv = sc.def_var((4, p.cond.0), b);
+            let bv = self.bind_condition(arena, p.cond, b, sum, sc, &mut s_then);
             s_then.bind(bv, ce, cpa, cown);
         }
         sc.ret_snap = None;
@@ -388,8 +397,7 @@ impl Checker<'_> {
             let mut se = cur.clone();
             sc.scopes.push(FxMap::default());
             if let Some(b) = eb {
-                if self.is_ty(*ec, |t| matches!(t, Ty::Opt(i) if sum.is_owning_ty(&self.types, *i))) { self.consume_place(arena, *ec, sum, sc, &mut se); }
-                let bv = sc.def_var((4, ec.0), b);
+                let bv = self.bind_condition(arena, *ec, b, sum, sc, &mut se);
                 se.bind(bv, ece, epa, eown);
             }
             sc.ret_snap = None;
@@ -419,13 +427,11 @@ impl Checker<'_> {
         let root = if spa && sown.0.is_empty() { self.local_root_vid(arena, scrut, sc) } else { None };
         let st_ty = self.expr_ty[scrut.0 as usize];
         let (mut acc, mut esc, mut rsnap) = (None, false, None);
-        for a in arms {
+        for (i, a) in arms.iter().enumerate() {
             let mut sa = st.clone();
             sc.scopes.push(FxMap::default());
             let mark = sc.match_owners.len();
-            let mut binds_own = false;
-            self.bind_pat(&a.pat, st_ty, a.span, sum, sc, &mut sa, se, spa, &sown, root, &mut binds_own);
-            if binds_own { self.consume_place(arena, scrut, sum, sc, &mut sa); }
+            self.bind_pat(arena, (scrut, i), a, st_ty, sum, sc, &mut sa, se, spa, &sown, root);
             sc.ret_snap = None;
             esc |= self.safety_block(arena, &a.body, sum, sc, &mut sa, is_tail, consume_tail, fe);
             if is_tail && !sa.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
@@ -445,9 +451,7 @@ impl Checker<'_> {
         let mut cur = st.clone();
         let mut brk = State::default();
         let mut converged = false;
-        let sw = sc.warn_leaks;
         for iter in 0..16 {
-            sc.warn_leaks = sw && iter == 0;
             let mut ls = cur.clone();
             sc.scopes.push(FxMap::default());
             let (v0e, v0pa, v0o) = match lp.cond {
@@ -455,14 +459,14 @@ impl Checker<'_> {
                     let pa = self.is_param_alias_expr(arena, c, sum, sc, &ls);
                     let e = self.safety_expr(arena, c, sum, sc, &mut ls, false, false);
                     let o = self.expr_owners(arena, c, sum, sc, &ls);
-                    if lp.consume_cond { self.consume_place(arena, c, sum, sc, &mut ls); }
                     (e, pa, o)
                 }
                 None => (lp.v0_esc, lp.v0_pa, lp.v0_owners.clone()),
             };
             for (k, v) in lp.vars.into_iter().enumerate() {
                 if let Some(vn) = v {
-                    let vid = sc.def_var((if lp.cond.is_some() { 5 } else { 6 + k as u32 }, lp.sid.0), vn);
+                    let vid = if let Some(c) = lp.cond { self.bind_condition(arena, c, vn, sum, sc, &mut ls) }
+                        else { sc.def_var((6 + k as u32, lp.sid.0), vn) };
                     ls.bind(vid, k == 0 && v0e, k == 0 && v0pa, if k == 0 { v0o.clone() } else { Default::default() });
                 }
             }
@@ -480,7 +484,6 @@ impl Checker<'_> {
             cur.union_from(&edges.cont);
             if cur == before { converged = true; break; }
         }
-        sc.warn_leaks = sw;
         if !converged { sc.saturate_state(&mut cur); }
         let (raii, deferred) = (std::mem::take(&mut st.raii), std::mem::take(&mut st.deferred));
         *st = cur;

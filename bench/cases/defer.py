@@ -44,13 +44,14 @@ main(): assert((go() !bad: 11)==11)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
-        "t25_warn_leaks", "temporal", "check", "warn:E131",
+        "t25_implicit_no_leak", "temporal", "check", "pass",
         """import std/vec
 f() uses alloc:
  v = vec.new<uint>()
  v.push(1)
 """,
         check_flags=("--warn-leaks",),
+        must_not_contain_re=r"\bE131\b",
         selfhost_strict=True,
     ),
     Case(
@@ -179,7 +180,7 @@ main() uses panic:
         selfhost_strict=True,
     ),
     Case(
-        "w12_opt_try_owning_leak_warn", "temporal", "check", "warn:E131",
+        "w12_opt_try_implicit_no_leak", "temporal", "check", "pass",
         """import std/str
 _get(x uint) ?uint: if x > 0: x else: none
 f(x uint) ?uint uses alloc:
@@ -188,6 +189,7 @@ f(x uint) ?uint uses alloc:
  v + b.len
 """,
         check_flags=("--warn-leaks",),
+        must_not_contain_re=r"\bE131\b",
         selfhost_strict=True,
     ),
     Case(
@@ -213,13 +215,14 @@ main() uses alloc panic:
         selfhost_strict=True,
     ),
     Case(
-        "w24_fstr_leak_warn", "temporal", "check", "warn:E131",
+        "w24_fstr_implicit_no_leak", "temporal", "check", "pass",
         """import std/str
 f(n uint) uint uses alloc:
  b = f"n={n}"
  b.len
 """,
         check_flags=("--warn-leaks",),
+        must_not_contain_re=r"\bE131\b",
         selfhost_strict=True,
     ),
     Case(
@@ -231,6 +234,7 @@ f() uint uses alloc:
  a.len + b.len
 """,
         check_flags=("--warn-leaks",),
+        must_not_contain_re=r"\bE131\b",
         selfhost_strict=True,
     ),
 ]

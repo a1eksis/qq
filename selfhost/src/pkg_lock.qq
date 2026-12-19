@@ -24,7 +24,7 @@ sort_locked(v *Vec<LockedPkg>): v.sort_by(|a, b| str.cmp(a.name, b.name))
 _empty_pkg() LockedPkg: LockedPkg{deps=vec.new<str>()}
 _empty_idx() IdxVer: IdxVer{deps=vec.new<str>()}
 
-_check_pkg(sp *Pool, cur *LockedPkg, seen *map.StrMap, err *str) bool uses alloc mem:
+_check_pkg(sp *Pool, cur *LockedPkg, seen *map.StrMap, err *str) bool uses alloc:
  if !is_valid_pkg_name(cur.name) { *err = join2(sp, "lock_bad_pkg:", cur.name); return false }
  if cur.source.len == 0 { *err = join2(sp, "lock_no_src:", cur.name); return false }
  if !pkg_cache.is_valid_sha256(cur.sha) { *err = join2(sp, "lock_bad_sha:", cur.name); return false }
@@ -37,7 +37,7 @@ _check_pkg(sp *Pool, cur *LockedPkg, seen *map.StrMap, err *str) bool uses alloc
  seen.set(cur.name, 1)
  true
 
-_check_idx(sp *Pool, cur *IdxVer, seen *map.StrMap, err *str) bool uses alloc mem:
+_check_idx(sp *Pool, cur *IdxVer, seen *map.StrMap, err *str) bool uses alloc:
  if cur.num.len == 0 || cur.source.len == 0 { *err = "idx_missing_field"; return false }
  if seen.has(cur.num) { *err = join2(sp, "idx_dup_ver:", cur.num); return false }
  seen.set(cur.num, 1)
@@ -78,7 +78,7 @@ read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str)
  cur = _empty_pkg(); k = ""; v = ""
  while true:
   st = it.step(sp, &k, &v, err)
-  if st == 0 { sort_locked(out); return true }
+  if st == 0 { cur.close(); sort_locked(out); return true }
   if st == 3: break
   if st == 1:
    if !_check_pkg(sp, &cur, &seen, err): break
@@ -102,7 +102,7 @@ write_lockfile(sp *Pool, root str, pkgs *Vec<LockedPkg>, err *str) bool uses io 
  use sb = str.buf_new()
  sb.push("# qq.lock v1 — deterministic; do not hand-edit\n")
  for i..pkgs.len:
-  p = &pkgs.ptr[i]
+  p = &pkgs[i]
   sort_strs(&p.deps); dedup_strs(&p.deps)
   sb.push("\n[[pkg]]\nname = "); json.push_str(&sb, p.name)
   sb.push("\nversion = "); json.push_str(&sb, p.ver)
@@ -122,7 +122,7 @@ parse_index(sp *Pool, text str, out *Vec<IdxVer>, err *str) bool uses alloc mem:
  cur = _empty_idx(); k = ""; v = ""
  while true:
   st = it.step(sp, &k, &v, err)
-  if st == 0 { return true }
+  if st == 0 { cur.close(); return true }
   if st == 3: break
   if st == 1:
    if !_check_idx(sp, &cur, &seen, err): break
@@ -147,7 +147,7 @@ find_pkg(pkgs *Vec<LockedPkg>, name str) uint:
   if pkgs[i].name == name: return i
  ast.NO
 
-push_pkg_json(sb *Buf, p *LockedPkg) uses alloc mem:
+push_pkg_json(sb *Buf, p *LockedPkg) uses alloc:
  sb.push("{\"name\":"); json.push_str(sb, p.name)
  sb.push(",\"ver\":"); json.push_str(sb, p.ver)
  sb.push(",\"sha\":"); json.push_str(sb, p.sha[..12])

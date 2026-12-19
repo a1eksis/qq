@@ -74,6 +74,85 @@ _param(ctx *Ctx,fd *FnDecl,ca CallArg,i uint,variant bool) uint:
  if i>=fd.par_n: return NO
  if variant: ctx.fields[start+i].ty else: ctx.params[start+i].ty
 
+// A discarded call can introduce a cycle even when the caller cannot
+// return a value. The statement checker separately tracks explicit returns.
+void_tail(ctx *Ctx, s, n uint) bool:
+ while n>0:
+  st=ctx.stmts[ctx.ids[s+n-1]]
+  if st.kind==SK_TRUST { s=st.a; n=st.b; continue }
+  if st.kind!=SK_IF: return !(st.kind in SK_EXPR,SK_MATCH)
+  d=ctx.ifs[st.a]
+  if d.eb_n==0: return true
+  if !void_tail(ctx,d.th_s,d.th_n): return false
+  for i..d.el_n:
+   el=ctx.elifs[d.el_s+i]
+   if !void_tail(ctx,el.b_s,el.b_n): return false
+  s=d.eb_s; n=d.eb_n
+ true
+
+// Delay an inferred function value until its producer settles. The unresolved
+// result is not enough information to specialize a generic for fn() void.
+defer_callback(fc *FnCtx, fid uint) bool uses alloc:
+ f=&fc.sm.fns[fid]
+ if !fc.in_fp || !f.ret_inf || f.settled_void || !contains_void(fc.sm,f.ret): return false
+ fc.sm.fns[fid].deferred_callback=true; fc.has_callbacks=true
+ true
+
+fn_ptr_ty(fc *FnCtx, fid uint) uint uses alloc mem:
+ if defer_callback(fc,fid): return T_VOID
+ sm=fc.sm; f=&sm.fns[fid]
+ base=f.par_s; n=f.par_n; ret=f.ret; ps=sm.tids.len
+ for i..n: sm.tids.push(sm.fparams[base+i].ty)
+ sm.mk_fnptr(ps,n,ret)
+
+global_type(fc *FnCtx, gid uint) uint uses alloc:
+ g=&fc.sm.globals[gid]; ty=g.ty
+ if fc.in_fp && fc.fn_id!=NO && g.ty_inf && contains_void(fc.sm,ty):
+  fc.sm.fns[fc.fn_id].pending_global=true
+ ty
+
+// Use the drained queue as scratch for the transitive walk. Only direct
+// callers need a retry after a producer actually settles.
+_callers(fc *FnCtx, fid uint, dirty *Vec<byte>, pending *Vec<uint>, walk bool):
+ head=pending.len
+ while true:
+  if fid<fc.cg_head.len:
+   ei=fc.cg_head[fid]
+   while ei!=NO:
+    e=fc.cg_edges[ei]; ei=e.next
+    if dirty[e.caller]==0 { dirty[e.caller]=1; pending.push(e.caller) }
+  if !walk || head==pending.len: return
+  fid=pending[head]; head++
+
+resume_callbacks(fc *FnCtx, dirty *Vec<byte>, pending *Vec<uint>) bool uses alloc:
+ if !fc.has_callbacks: return false
+ sm=fc.sm; use wait=vec.new<uint>()
+ for i..sm.fns.len:
+  if sm.fns[i].deferred_callback && contains_void(sm,sm.fns[i].ret): wait.push(i)
+ if wait.len==0: return false
+ if wait.len>1:
+  for i..sm.fns.len:
+   if sm.fns[i].pending_global && dirty[i]==0:
+    dirty[i]=1; pending.push(i); _callers(fc,i,dirty,pending,true)
+  last=wait[0]
+  for i..wait.len:
+   fid=wait[i]
+   if dirty[fid]==0 { last=fid; _callers(fc,fid,dirty,pending,true) }
+  // Prefer providers independent of unresolved globals or other callbacks.
+  // For cycles the last fresh traversal started in a source component.
+  n=0
+  for i..wait.len:
+   if dirty[wait[i]]==0 || sm.fns[wait[i]].settled_void { wait[n]=wait[i]; n++ }
+  if n==0 { wait[0]=last; n=1 }
+  wait.truncate(n)
+  for i..pending.len: dirty[pending[i]]=0
+  pending.clear()
+ for i..wait.len:
+  fid=wait[i]
+  sm.fns[fid].settled_void=true; sm.fns[fid].deferred_callback=false
+  _callers(fc,fid,dirty,pending,false)
+ true
+
 // A provisional void can be nested in an array or tuple literal. Callback
 // results and pointees are separate types and do not make an argument void.
 contains_void(sm *Sema, t uint) bool uses alloc:
@@ -109,6 +188,7 @@ _pending(fc *FnCtx, ex *Expr) uint:
   for i..ex.ival:
    a=fc.sm.ctx.cargs[ex.d+i].val
    if fc.sm.ctx.exprs[a].kind!=EK_LAMBDA: _=cexpr.check_expr(fc,a,NO)
+   elif fid=fc.sm.lam_map.get(a): fc.record_caller(fid)
  value_error(fc,ex.a)
 
 _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp uint,variant bool=false) ?Vec<uint> uses alloc mem io:
@@ -141,6 +221,7 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp uint,variant bool=false) ?Vec<uin
    pt=_param(ctx,fd,ca,i,variant)
    hint=if pt!=NO: _resolve_fnptr_hint(fc,pt,ts,tn,&targs,ex.file,ex.line,ex.col) else: NO
    at=cexpr.check_expr(fc,ca.val,hint)
+   if at==T_VOID { pending=true; continue }
    if pt!=NO: _unify_tp(sm,pt,at,ts,tn,&targs)
  fc.report = sr; fc.in_probe = sp; fc.eff = se; fc.raised.len = srl; fc.trust_n = stn; fc.has_trust = sht
  if fc.fn_id != NO && fc.fn_id < fc.eff_head.len: fc.eff_head[fc.fn_id] = seh
@@ -148,11 +229,45 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp uint,variant bool=false) ?Vec<uin
  for i..tn { if targs[i] == NO: targs[i] = T_U64 }
  targs
 
+// In a callback cycle a generic can discard its result before its
+// type arguments settle. Exclude blocks that could hide early returns.
+_straight(ctx *Ctx, id uint) bool:
+ ex=ctx.exprs[id]
+ if ex.kind==EK_FIELD: return _straight(ctx,ex.a)
+ if ex.kind!=EK_CALL: return ex.kind in EK_IDENT,EK_INT,EK_FLOAT,EK_BOOL,EK_STR,EK_CHAR,EK_NONE,EK_DOTIDENT
+ if !_straight(ctx,ex.a): return false
+ for i..ex.ival { if !_straight(ctx,ctx.cargs[ex.d+i].val): return false }
+ true
+
+_void_template(ctx *Ctx, fd *FnDecl) bool:
+ if fd.ret!=NO: return ctx.tys[fd.ret].kind==TE_VOID
+ if fd.req_n!=0 || fd.ens_n!=0: return false
+ for i..fd.body_n:
+  st=ctx.stmts[ctx.ids[fd.body_s+i]]
+  if st.kind==SK_ASSIGN:
+   if !_straight(ctx,st.a) || !_straight(ctx,st.c): return false
+  elif st.kind==SK_DECL:
+   if st.b!=NO && !_straight(ctx,st.b): return false
+  elif st.kind==SK_EXPR && i+1<fd.body_n:
+   if !_straight(ctx,st.a): return false
+  elif st.kind!=SK_RETURN || st.a!=NO: return false
+ true
+
+_pending_gen(fc *FnCtx, id uint, ex *Expr, fd *FnDecl) uint:
+ ty=_pending(fc,ex)
+ if !fc.in_fp || fc.in_probe || fc.fn_id==NO: return ty
+ ctx=fc.sm.ctx; f=&fc.sm.fns[fc.fn_id]
+ if !f.ret_inf || f.body_n!=1 || f.req_n!=0 || f.ens_n!=0: return ty
+ st=ctx.stmts[ctx.ids[f.body_s]]
+ if st.a==id && (st.kind in SK_EXPR,SK_RETURN) && _straight(ctx,id) && _void_template(ctx,fd):
+  fc.sm.fns[fc.fn_id].settled_void=true
+ ty
+
 infer_gen_call(fc *FnCtx, id uint, ex Expr, tmi uint, nm str, exp uint) uint uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; kb byte[128]
  tidx = sm.gfn_map.get(pool.key_mi_buf(kb, tmi, nm, &ctx.sp)) ?? 0
  fd = ctx.fndecls[ctx.decls[sm.gfns[tidx].decl_idx].a]
- targs = _infer_targs(fc, &ex, &fd, exp) else return _pending(fc,&ex)
+ targs = _infer_targs(fc, &ex, &fd, exp) else return _pending_gen(fc,id,&ex,&fd)
  fid = ccall.inst_fn_c(fc, tmi, nm, targs, ex.file, ex.line, ex.col)
  if fid==NO: return ccall.check_args_err(fc,ex)
  sm.einfo[ex.a].rk = RK_FN; sm.einfo[ex.a].r1 = fid

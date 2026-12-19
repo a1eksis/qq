@@ -15,6 +15,10 @@ impl Checker<'_> {
         let as_callee = mode & MODE_CALLEE != 0;
         if matches!(e, Expr::Call { .. } | Expr::Catch { .. }) { self.clear_expr_err(id); }
         let exp_in = self.unwrap_exp(expected);
+        let saved_tail = (ctx.in_inf_ret_tail, ctx.discard_tail);
+        let disc = mode & (MODE_DISCARD | MODE_STMT);
+        let block = matches!(e, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. } | Expr::Catch { .. });
+        if block { (ctx.in_inf_ret_tail, ctx.discard_tail) = (disc == 0, disc != 0); }
         let ty = match e {
             Expr::Int(v) => {
                 let t = exp_in.filter(|&t| self.types.is_int(t)).unwrap_or(self.types.u64_);
@@ -118,7 +122,7 @@ impl Checker<'_> {
                 r
             }
             Expr::Try(inner) => {
-                let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | (mode & (MODE_DISCARD | MODE_STMT)));
+                let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | disc);
                 if ctx.in_defer && ctx.report && (self.expr_has_err[inner.0 as usize] || self.types.is_opt(it)) {
                     self.diags.error("E116", span, "'?' cannot exit a 'defer' block");
                 }
@@ -129,10 +133,8 @@ impl Checker<'_> {
                 else { it }
             }
             Expr::Catch { inner, arms, propagate } => {
-                let disc = mode & (MODE_DISCARD | MODE_STMT);
                 let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | disc);
                 let mut rem = self.expr_err.get(inner).cloned().unwrap_or_default();
-                let need_val = expected.is_some() || disc == 0;
                 let mut has_ca = self.const_arr_exprs.contains(inner);
                 for arm in arms {
                     match &arm.tag {
@@ -140,10 +142,10 @@ impl Checker<'_> {
                         None => rem.clear(),
                     }
                     ctx.push_scope();
-                    let at = self.check_block(arena, ctx, &arm.body, (need_val && it != self.types.void).then_some(it));
+                    let at = self.check_block(arena, ctx, &arm.body, (disc == 0 && it != self.types.void).then_some(it));
                     ctx.pop_scope();
                     has_ca |= self.block_has_const_arr(arena, &arm.body);
-                    if ctx.report && need_val && it != self.types.void && it != self.types.error && !self.stmts_diverge(arena, &arm.body) {
+                    if ctx.report && disc == 0 && it != self.types.void && it != self.types.error && !self.stmts_diverge(arena, &arm.body) {
                         let aspan = arm.body.last().map_or(span, |s| arena.get_stmt(*s).1);
                         if at == self.types.void {
                             self.diags.error("E116", aspan, format!("catch arm must yield a value of type '{}' or diverge", self.types.display(it)));
@@ -193,10 +195,9 @@ impl Checker<'_> {
             Expr::GenericRef { base, type_args } => self.check_generic_ref(arena, ctx, id, *base, type_args, as_callee),
             Expr::Lambda { params, body } => self.check_lambda(arena, ctx, id, params, body, expected),
         };
+        if block { (ctx.in_inf_ret_tail, ctx.discard_tail) = saved_tail; }
         self.expr_ty[id.0 as usize] = ty;
-        if matches!(self.types.get(ty), Ty::Array { .. }) && self.is_const_lvalue(arena, ctx, id) {
-            self.const_arr_exprs.insert(id);
-        }
+        if matches!(self.types.get(ty), Ty::Array { .. }) && self.is_const_lvalue(arena, ctx, id) { self.const_arr_exprs.insert(id); }
         if ctx.report && mode & (MODE_ALLOW_ERR | MODE_DISCARD) == 0 && self.expr_has_err[id.0 as usize]
             && let Some(errs) = self.expr_err.get(&id).cloned() && !errs.is_empty()
         { super::sigs::emit_e112(self.sm, self.diags, span, &errs); }
@@ -229,7 +230,7 @@ impl Checker<'_> {
             self.check_privacy(ctx.module, tmi, name, span, ctx.report);
             ctx.used_effects = ctx.used_effects.union(Effects::MEM);
             if ctx.report { self.expr_res.insert(id, ExprRes::Global(gid)); }
-            return Some(self.globals[gid.0 as usize].ty);
+            return Some(self.global_ty(ctx, gid));
         }
         if let Some(&(ct, cv, _)) = self.consts[tmi].get(name) {
             return Some(self.check_const_ref(ctx, id, tmi, name, ct, cv, exp, span));

@@ -2,7 +2,7 @@ use crate::common::{TempDir, compile_src, load_dir_main, run_all_backends};
 use qq::backend::c11;
 use qq::cli::load_and_check;
 use qq::interp;
-use qq::mir::TRAP_BOUNDS;
+use qq::mir::{TRAP_ASSERT, TRAP_BOUNDS};
 use std::path::PathBuf;
 
 #[test]
@@ -349,4 +349,82 @@ fn hello_does_not_load_prelude() {
         .unwrap_or_else(|(sm, d)| panic!("{}", d.render_json(&sm)));
     assert!(!checked.mod_names.contains_key("vec"), "hello must not load std/vec");
     assert!(!checked.mod_names.contains_key("str"), "hello must not load std/str");
+}
+
+#[test]
+fn optional_scalar_returns_snapshot_before_cleanup() {
+    let src = r#"
+pick(p *uint, mode uint) ?uint uses mem:
+ defer { *p+=1 }
+ if mode==0: return none
+ if mode==1: return *p
+ *p
+relay(p *uint, mode uint) ?uint uses mem:
+ defer { *p+=10 }
+ pick(p,mode)?
+route(x ?byte, mode uint, p *uint) ?uint uses mem:
+ if mode==0: return none
+ v=x?
+ if mode==1: return none
+ defer { *p+=1 }
+ if mode==2: return none
+ v as uint
+clean(x ?uint, tag byte) bool uses mem:
+ b=(&x) as const *byte
+ if b[8]!=tag: return false
+ if tag==0: for j..8 { if b[j]!=0: return false }
+ for j..7 { if b[9+j]!=0: return false }
+ true
+main() uint uses mem panic:
+ n=0
+ zero=relay(&n,1); some=relay(&n,2); missing=relay(&n,0)
+ assert((zero ?? 9)==0&&(some ?? 9)==11&&(missing ?? 9)==9)
+ assert(clean(zero,1)&&clean(some,1)&&clean(missing,0))
+ count=0
+ assert(clean(route(1,0,&count),0)&&clean(route(none,3,&count),0))
+ assert(clean(route(1,1,&count),0)&&count==0)
+ assert(clean(route(1,2,&count),0)&&count==1)
+ assert((route(0,3,&count) ?? 1)==0&&count==2)
+ n
+"#;
+    let (_, _, prog) = compile_src(src).expect("compile optional returns");
+    let pick = prog.fns.iter().find(|f| f.name == "test_pick").unwrap();
+    assert_eq!(pick.frame_size, 0, "a scalar option needs no temporary return slot");
+    let route = prog.fns.iter().find(|f| f.name == "test_route").unwrap();
+    assert!(route.frame_size <= 16, "only the by-value parameter needs a slot");
+    run_all_backends("optional_return", &prog, 33, None);
+}
+
+#[test]
+fn aggregate_fallback_assertions() {
+    let src = r#"
+struct Item: n uint
+enum Side: Left, Right
+pick(s Side) Item:
+ (match s { Side.Left: return Item{7}, Side.Right: return Item{8} })
+pair(ok bool) ?(uint, uint): if ok: (1, 2) else: none
+item(ok bool) Item!bad:
+ if !ok: fail bad
+ Item{4}
+early(ok bool) uint:
+ a,b=pair(ok) else { return 9 }
+ x=item(false) !_ { return a+b }
+ x.n
+exercise(a_ok, b_ok bool) uint uses panic:
+ a,b=pair(a_ok) else { assert(false) }
+ x=item(b_ok) !_ { assert(false) }
+ y=item(false) !_ { Item{5} }
+ assert(early(true)==3 && early(false)==9)
+ assert(pick(.Right).n==8)
+ a+b+x.n+y.n
+"#;
+    for (pair_ok, item_ok, trap) in [
+        (true, true, None),
+        (false, true, Some(TRAP_ASSERT)),
+        (true, false, Some(TRAP_ASSERT)),
+    ] {
+        let src = format!("{src}main() uint uses panic: exercise({pair_ok},{item_ok})\n");
+        let (_, _, prog) = compile_src(&src).expect("compile aggregate fallback");
+        run_all_backends("aggregate_fallback", &prog, 12, trap);
+    }
 }

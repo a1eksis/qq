@@ -115,8 +115,7 @@ impl Lowerer<'_> {
                 let (ok_bb, none_bb) = (self.new_block(), self.new_block());
                 self.branch(has, ok_bb, none_bb);
                 self.switch_to(none_bb);
-                let z = self.zero_val(self.sig.ret);
-                self.emit_return_ok(Some(z));
+                self.emit_opt_return(None);
                 self.switch_to(ok_bb);
                 let pv = if discard { Val::Void } else { self.read_addr(src, inner_ty) };
                 (pv, None)
@@ -124,8 +123,9 @@ impl Lowerer<'_> {
                 (if discard || self.terminated { Val::Void } else { v }, None)
             }
         } else {
-            (self.lower_expr_val(e, ty).unwrap_or(Val::Void), None)
+            (self.lower_expr_val(e, ty, discard).unwrap_or(Val::Void), None)
         };
+        if !self.terminated { self.apply_owner_changes(id); }
         if !discard && !self.terminated && let Some(&vt_idx) = c.expr_iface_box.get(&id) && !c.types.is_opt(ty) {
             match val {
                 Val::Scalar(p) => return (self.box_iface(p, vt_idx), err),
@@ -196,12 +196,12 @@ impl Lowerer<'_> {
         })
     }
 
-    fn alloc_expr_dest(&mut self, ty: TyId) -> (Option<VarLoc>, TailDest) {
-        let rv = (ty != self.c.types.void && ty != self.c.types.error).then(|| self.alloc_var_loc(ty, false));
+    fn alloc_expr_dest(&mut self, ty: TyId, discard: bool) -> (Option<VarLoc>, TailDest) {
+        let rv = (!discard && ty != self.c.types.void && ty != self.c.types.error).then(|| self.alloc_var_loc(ty, false));
         (rv, rv.map_or(TailDest::None, TailDest::Store))
     }
 
-    fn lower_expr_val(&mut self, e: &Expr, ty: TyId) -> Option<Val> {
+    fn lower_expr_val(&mut self, e: &Expr, ty: TyId, discard: bool) -> Option<Val> {
         let c = self.c;
         Some(match e {
             Expr::Int(v) => Val::Scalar(self.const_int(*v, ty)),
@@ -253,19 +253,19 @@ impl Lowerer<'_> {
                 Val::Addr(dst)
             }
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => {
-                let (rv, dest) = self.alloc_expr_dest(ty);
+                let (rv, dest) = self.alloc_expr_dest(ty, discard);
                 self.lower_if(cond_bind.as_deref().map(|n| (n, None)), *cond, then_body, elifs, else_body, dest);
                 if self.terminated { return None; }
                 rv.map_or(Val::Void, |r| self.read_var(r))
             }
             Expr::MatchExpr { scrut, arms } => {
-                let (rv, dest) = self.alloc_expr_dest(ty);
+                let (rv, dest) = self.alloc_expr_dest(ty, discard);
                 self.lower_match(*scrut, arms, dest);
                 if self.terminated { return None; }
                 rv.map_or(Val::Void, |r| self.read_var(r))
             }
             Expr::Trust { body, .. } => {
-                let (rv, dest) = self.alloc_expr_dest(ty);
+                let (rv, dest) = self.alloc_expr_dest(ty, discard);
                 self.lower_tail(body, dest);
                 if self.terminated { return None; }
                 rv.map_or(Val::Void, |r| self.read_var(r))
@@ -426,7 +426,7 @@ impl Lowerer<'_> {
         let (iv, err_opt) = self.lower_expr_inner(inner, true, discard);
         if self.terminated { return (Val::Void, None); }
         let Some(el) = err_opt else { return (iv, None) };
-        let (res_var, dest) = if discard { (None, TailDest::None) } else { self.alloc_expr_dest(ty) };
+        let (res_var, dest) = self.alloc_expr_dest(ty, discard);
         let has_wild = arms.iter().any(|a| a.tag.is_none());
         let out_err = (!has_wild && !propagate && catch_err).then(|| {
             let z = self.const_u64(0);

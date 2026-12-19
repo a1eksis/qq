@@ -1,5 +1,11 @@
 from . import Case, ALL_RT_INTERP_PROFILES, DEV_RT_PROFILES, NAT_O3_PROFILES, INTERP_ONLY_PROFILE
 
+_CATCH = """struct Item: n uint
+item() Item!bad: fail bad
+scalar() uint!bad: fail bad
+noop(): _=0
+"""
+
 CASES = [
     Case(
         "a01_div_zero", "arith", "run", "trap:0x10",
@@ -140,6 +146,40 @@ main() uint: 42
 """,
         check_flags=("--stack-limit", "64"),
         selfhost_strict=True,
+    ),
+    *[
+        Case("catch_value_" + name, "arith", "check", "err:E116",
+             _CATCH + "probe():\n x=" + expr + "\n _=x\n", selfhost_strict=True)
+        for name, expr in (
+            ("if_first", "if true { item() !_ { noop() } } else { Item{7} }"),
+            ("if_last", "if false { Item{7} } else { item() !_ { noop() } }"),
+            ("match", "match 0 { 0: scalar() !_ { noop() }, _: 7 }"),
+            ("trust", "trust { item() !_ { noop() } }"),
+            ("nested", "item() catch { _: trust { item() catch { _: noop() } } }"),
+            ("projection", "(trust { item() !_ { noop() } }).n"),
+            ("mismatch", "if true { scalar() !_ { Item{1} } } else { 7 }"),
+        )
+    ],
+    Case(
+        "catch_discard_type_mismatch", "arith", "check", "err:E116",
+        'probe(): _=if true { 1 } else { "x" }\n', selfhost_strict=True,
+    ),
+    Case(
+        "catch_discarded_blocks", "arith", "run", "pass",
+        _CATCH + """add(p *uint, d uint) uses mem: *p+=d
+pick(ok bool) uint:
+ x=if ok { scalar() !_ { return 9 } } else { 4 }
+ x
+main() uses mem panic:
+ n=0
+ _=if true { item() !_ { add(&n,1) } } else { Item{7} }
+ _=if false { Item{7} } else { item() !_ { add(&n,2) } }
+ _=match 0 { 1: Item{7}, _: item() !_ { add(&n,4) } }
+ _=trust { item() !_ { add(&n,8) } }
+ _=item() catch { _: scalar() catch { _: add(&n,16) } }
+ y=trust { item() !_ { Item{7} } }
+ assert(n==31 && y.n==7 && pick(true)==9 && pick(false)==4)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
         "a4_04_catch_discard_ok", "arith", "run", "pass",

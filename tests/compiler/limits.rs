@@ -358,3 +358,26 @@ fn generic_global_reads_use_declared_order_and_final_types() {
         crate::common::run_all_backends(name, &prog, want, None);
     }
 }
+
+#[test]
+fn callback_results_wait_for_their_producer() {
+    let defs = "\
+struct Item: n uint
+empty(): _=0
+make(): build(empty)
+build<T>(f fn() T) { _=f(); Item{17} }
+read<T>(f fn() T): f().n
+apply<T>(f Fn(uint) T): f(1).n
+";
+    let body = "\
+main() uint:
+ p=make
+ n=16
+ read(p)+read(|| make())+apply(|x| make())+apply(|x| Item{n+x})
+";
+    for (name, src) in [("cb_front", format!("{body}{defs}")), ("cb_back", format!("{defs}{body}"))] {
+        let (_, _, prog) = compile_src(&src).unwrap();
+        crate::common::run_all_backends(name, &prog, 68, None);
+    }
+    assert_error(&format!("{defs}main(): _=read(empty)\n"), "E109");
+}

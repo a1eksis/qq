@@ -1,0 +1,281 @@
+//! Plan destruction on the same paths that check borrowing and moves.
+use super::collect::Checker;
+use super::fx::{FxMap, NO_TY};
+use super::safety_defer::Cleanup;
+use super::safety_state::{SCtx, State, VarId};
+use super::safety_sum::SafetySummaries;
+use super::*;
+
+// A merged state can contain both possibilities. Never infer liveness by
+// negating the may-have-moved bit used to reject reads.
+pub(crate) const LIVE: u8 = 1;
+const DEAD: u8 = 2;
+
+pub(crate) type Arm = (ExprId, usize);
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub(crate) enum Binding {
+    Param(FnId, usize),
+    Cond(ExprId),
+    Payload(Arm, usize),
+    Ignored(Arm, usize, usize),
+    Local(StmtId, usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Owner {
+    pub caller: FnId,
+    pub span: Span,
+    pub ty: TyId,
+    pub method: Option<FnId>,
+    pub armed: bool,
+    pub exits: u8,
+    pub flag: bool,
+    pub trusted: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Plans {
+    pub owners: Vec<Owner>,
+    pub by_site: FxMap<Binding, usize>,
+    pub arm_moves: FxMap<Arm, usize>,
+    pub changes: FxMap<ExprId, Vec<(usize, bool)>>,
+    pub writes: FxMap<Binding, (usize, u8)>,
+    pub mutations: FxMap<StmtId, usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Locals {
+    pub caller: Option<FnId>,
+    pub bindings: Vec<Cleanup>,
+    pub ids: FxMap<VarId, usize>,
+    pub conditional: bool,
+    pub arm: Option<Arm>,
+    dispatch: Option<ExprId>,
+    pending: Vec<VarId>,
+}
+
+impl Plans {
+    fn record(&mut self, id: ExprId, index: usize, live: bool) {
+        let changes = self.changes.entry(id).or_default();
+        if !changes.contains(&(index, live)) { changes.push((index, live)); }
+    }
+
+    pub(super) fn disarm(&mut self, sc: &SCtx, st: &mut State, v: VarId, id: ExprId) {
+        if let Some(bit) = st.live.get_mut(&v) {
+            *bit = DEAD;
+            self.record(id, sc.auto.ids[&v], false);
+        }
+    }
+
+    pub(super) fn take(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, v: VarId, id: ExprId) {
+        let Some(state) = st.live.get_mut(&v) else { return };
+        if let Some(arm) = sc.auto.arm {
+            *state = DEAD;
+            self.arm_moves.insert(arm, sc.auto.ids[&v]);
+            return;
+        }
+        // The callee only owns its arguments once the last one has succeeded.
+        if let Some(parent) = sc.auto.dispatch {
+            let direct = |mut e: ExprId| {
+                while let Expr::Cast { inner, .. } = arena.get_expr(e).0 { e = *inner; }
+                e == id
+            };
+            let arg = match arena.get_expr(parent).0 {
+                Expr::Call { args, .. } => args.iter().any(|a| direct(a.value)),
+                Expr::StructLit { fields, .. } => fields.iter().any(|a| direct(a.value)),
+                Expr::ArrayLit(items) => items.iter().copied().any(direct),
+                _ => false,
+            };
+            if arg {
+                sc.auto.pending.push(v);
+                return;
+            }
+        }
+        self.disarm(sc, st, v, id);
+    }
+}
+
+impl Checker<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn safety_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, ret: bool, take: bool) -> bool {
+        if st.live.is_empty() || !matches!(arena.get_expr(id).0, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_)) {
+            return self.read_expr(arena, id, sum, sc, st, ret, take, false);
+        }
+        let prev = sc.auto.dispatch.replace(id);
+        let mark = sc.auto.pending.len();
+        let result = self.read_expr(arena, id, sum, sc, st, ret, take, false);
+        while sc.auto.pending.len() > mark {
+            let v = sc.auto.pending.pop().unwrap();
+            self.drops.implicit.disarm(sc, st, v, id);
+        }
+        sc.auto.dispatch = prev;
+        result
+    }
+
+    pub(super) fn drop_ignored(&mut self, sc: &SCtx, site: Binding, ty: TyId, span: Span) {
+        let Some(caller) = sc.auto.caller else { return };
+        if self.drops.implicit.by_site.contains_key(&site) { return; }
+        let Some(method) = self.lookup_close_fn(ty, span, true) else { return };
+        let p = &mut self.drops.implicit;
+        p.by_site.insert(site, p.owners.len());
+        p.owners.push(Owner { caller, span, ty, method: Some(method), armed: true, exits: LIVE, flag: false, trusted: sc.in_trust });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn track_local(&mut self, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries, site: Binding,
+                               var: VarId, ty: TyId, span: Span, armed: bool) {
+        let Some(caller) = sc.auto.caller else { return };
+        if ty == NO_TY || !sum.is_owning_ty(&self.types, ty) { return; }
+        let plans = &mut self.drops.implicit;
+        let idx = *plans.by_site.entry(site).or_insert_with(|| {
+            let idx = plans.owners.len();
+            plans.owners.push(Owner { caller, span, ty, method: None, armed, exits: 0, flag: false, trusted: sc.in_trust });
+            idx
+        });
+        sc.auto.ids.insert(var, idx);
+        st.live.insert(var, if armed { LIVE } else { DEAD });
+        let item = Cleanup::Implicit(var);
+        if matches!(site, Binding::Local(..)) {
+            sc.cleanups.last_mut().unwrap().push(item);
+        } else {
+            sc.auto.bindings.push(item);
+        }
+    }
+
+    pub(super) fn bind_condition(&mut self, arena: &Arena, id: ExprId, name: &str, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> VarId {
+        let ty = self.expr_ty[id.0 as usize];
+        // Resolve the source before shadowing it in "if x=x".
+        let var = sc.intern_vid((4, id.0), name);
+        if ty != NO_TY && let Ty::Opt(inner) = *self.types.get(ty) && sum.is_owning_ty(&self.types, inner) {
+            self.consume_place(arena, id, sum, sc, st);
+            self.track_local(sc, st, sum, Binding::Cond(id), var, inner, arena.get_expr(id).1, true);
+        }
+        sc.scopes.last_mut().unwrap().insert(name.to_string(), var);
+        var
+    }
+
+    pub(super) fn arm_call(&mut self, arena: &Arena, place: ExprId, id: ExprId, sc: &SCtx, st: &mut State) {
+        if !st.live.is_empty() && let Some(v) = self.local_root_vid(arena, place, sc)
+            && let Some(bit) = st.live.get_mut(&v) && *bit != LIVE {
+            *bit = LIVE;
+            self.drops.implicit.record(id, sc.auto.ids[&v], true);
+        }
+    }
+
+    pub(super) fn arm_write(&mut self, arena: &Arena, place: ExprId, sid: StmtId, sc: &SCtx, st: &mut State) {
+        if !st.live.is_empty() && let Some(v) = self.local_root_vid(arena, place, sc)
+            && let Some(bit) = st.live.get_mut(&v) && *bit != LIVE {
+            *bit = LIVE;
+            self.drops.implicit.mutations.insert(sid, sc.auto.ids[&v]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drop_local(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries,
+                             v: VarId, replace: Option<Binding>) {
+        let Some(bits) = st.live.remove(&v) else { return };
+        let idx = sc.auto.ids[&v];
+        let plans = &mut self.drops.implicit;
+        let owner = &mut plans.owners[idx];
+        if let Some(site) = replace {
+            let write = plans.writes.entry(site).or_insert((idx, 0));
+            write.1 |= bits;
+            owner.flag |= write.1 == (LIVE | DEAD);
+            st.live.insert(v, LIVE);
+        } else {
+            owner.exits |= bits;
+            owner.flag |= owner.exits == (LIVE | DEAD);
+        }
+        if bits & LIVE == 0 { return; }
+        let (ty, span) = (owner.ty, owner.span);
+        let id = ExprId(v | (1 << 28));
+        if owner.method.is_none() {
+            let Some(method) = self.lookup_close_fn(ty, span, true) else { return };
+            self.drops.implicit.owners[idx].method = Some(method);
+        }
+        if self.partial_drop(st, v, "", ty) || (self.explicit_close(ty) && st.closed_paths.iter().any(|(p, _)| *p == v)) {
+            self.emit_e123(sc, id, span, format!("cannot implicitly close '{}' with a closed field", sc.name_of(v)));
+        }
+        self.check_cleanup_borrow(arena, sc, st, v, ty, id, span, sum, true);
+        if replace.is_none() {
+            let active = std::mem::take(&mut sc.iter_owners);
+            self.invalidate_owner(sc, st, v, None, id.0, span);
+            sc.iter_owners = active;
+            self.invalidate_arena_owner(st, v, None);
+            st.closed.insert(v);
+        }
+    }
+}
+
+impl Checker<'_> {
+    pub(super) fn check_exit(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
+        if sc.cleanups.iter().any(|scope| !scope.is_empty()) {
+            let mut fail = st.clone();
+            self.run_cleanups_checking_ret(arena, 0, None, sum, sc, &mut fail, &mut 0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn close_argument(&mut self, arena: &Arena, id: ExprId, arg: ExprId, fid: FnId, slot: usize,
+                                  span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        let old = std::mem::replace(&mut sc.auto.conditional, !sum.must_close_slot(fid, slot));
+        self.close_target(arena, id, arg, span, sum, sc, st, "close");
+        sc.auto.conditional = old;
+    }
+
+    // A first call to a generic close method can itself create new owners.
+    // Only process newly appended bodies; never charge a pure ownership transfer.
+    pub(super) fn complete_drops(&mut self, arena: &mut Arena, ctx: &mut super::fx::FnCtx) {
+        let mut start = 0;
+        while start < self.fn_bodies.len() || start == 0 {
+            let end = self.fn_bodies.len();
+            self.check_safety(arena, start);
+            if end == self.fn_bodies.len() { break; }
+            self.flush_pending_mono(arena);
+            if let Err(span) = self.infer_bodies(arena, ctx, end) {
+                self.diags.error("E116", span, "type inference did not converge, add an explicit type");
+                return;
+            }
+            self.propagate_effects();
+            let mut i = end;
+            while i < self.fn_bodies.len() {
+                self.check_fn(arena, ctx, i, true);
+                self.flush_pending_mono(arena);
+                i += 1;
+            }
+            start = end;
+        }
+        let mut needed = false;
+        for owner in &self.drops.implicit.owners {
+            let Some(method) = owner.method else { continue };
+            if let Some(msg) = self.invalid_close(method) {
+                self.diags.error("E116", owner.span, msg);
+            }
+            let edge = (method.0 as usize, owner.trusted, true);
+            let edges = &mut self.eff_callees[owner.caller.0 as usize];
+            if !edges.contains(&edge) { edges.push(edge); }
+            needed = true;
+        }
+        if needed {
+            self.propagate_effects();
+            if !self.diags.has_errors() {
+                for gi in 0..self.globals.len() { self.check_global_init(arena, ctx, gi, true); }
+            }
+        }
+    }
+}
+
+impl Checker<'_> {
+    // A may-alias set does not identify which owner actually lost its cleanup.
+    pub(super) fn check_close_roots(&mut self, sc: &mut SCtx, st: &State, id: ExprId, span: Span, mut roots: impl Iterator<Item = VarId>) {
+        if st.live.is_empty() { return; }
+        let Some(first) = roots.next() else { return };
+        for v in roots {
+            if v != first && (st.live.contains_key(&first) || st.live.contains_key(&v)) {
+                self.emit_e123(sc, id, span, "ambiguous cleanup target, close each owner in its own branch".into());
+                return;
+            }
+        }
+    }
+}

@@ -42,9 +42,10 @@ parent(p str) str: dir(p)
 
 /// Returns `p` with its extension replaced by `new_ext` (leading `.` optional; `""` strips).
 with_ext(p,new_ext str) str.Buf uses alloc:
- out=str.buf_new(); n=_strip_slash(p); b=base(p[..n])
- if b.len==0||b=="."||b==".." { out.push(p); return out }
- out.push(p[..n-_ext(b).len])
+ n=_strip_slash(p); b=base(p[..n])
+ if b.len==0||b=="."||b==".." { out=str.buf_with_cap(p.len); out.push(p); return out }
+ base_n=n-_ext(b).len
+ out=str.buf_with_cap(base_n+new_ext.len+1); out.push(p[..base_n])
  if new_ext.len>0:
   if new_ext[0]!='.': out.push_byte('.')
   out.push(new_ext)
@@ -52,22 +53,25 @@ with_ext(p,new_ext str) str.Buf uses alloc:
 
 /// Joins `a` and `b` with a single `/` (if `b` is absolute, returns a copy of `b`).
 join(a,b str) str.Buf uses alloc:
- out=str.buf_new()
- if b.len==0 { out.push(a); return out }
- if a.len>0&&!is_abs(b): out.push(f"{a[.._strip_slash(a)]}/")
- out.push(b); out
+ if b.len==0 { out=str.buf_with_cap(a.len); out.push(a); return out }
+ if a.len==0||is_abs(b) { out=str.buf_with_cap(b.len); out.push(b); return out }
+ an=_strip_slash(a)
+ out=str.buf_with_cap(an+1+b.len); out.push(a[..an]); out.push_byte('/'); out.push(b); out
 
 /// Joins `a`, `b`, and `c` with single `/` separators.
 join3(a,b,c str) str.Buf uses alloc:
  if b.len==0||is_abs(c): return join(a,c)
- out=join(a,b)
- if c.len>0 { out.truncate(_strip_slash(out.as_str())); out.push(f"/{c}") }
- out
+ if c.len==0: return join(a,b)
+ if a.len==0||is_abs(b): return join(b,c)
+ an=_strip_slash(a); bn=_strip_slash(b)
+ out=str.buf_with_cap(an+bn+c.len+2); out.push(a[..an]); out.push_byte('/')
+ if bn>0 { out.push(b[..bn]); out.push_byte('/') }
+ out.push(c); out
 
 /// Normalizes `p` lexically: collapses `//`, drops `.`, resolves `a/..`,
 /// preserves leading `/` for absolute paths and leading `..` for relative paths.
 norm(p str) str.Buf uses alloc:
- out=str.buf_new()
+ out=str.buf_with_cap(if p.len==0: 1 else: p.len)
  abs=is_abs(p)
  if abs: out.push_byte('/')
  // Leading .. and the root slash cannot be removed.
@@ -96,7 +100,9 @@ norm(p str) str.Buf uses alloc:
 /// and paths containing only `.` segments).
 is_safe_rel(p str) bool:
  if p.len==0||p[0]=='/'||p[0]=='\\': return false
- n=_strip_slash(p); i=0; segs=0; has_real=false
+ n=if p[p.len-1]=='/': p.len-1 else: p.len
+ if n==0||p[n-1]=='/': return false
+ i=0; segs=0; has_real=false
  while i<n:
   s=i
   while i<n&&p[i]!='/':
@@ -120,7 +126,7 @@ test "path helpers, norm, and is_safe_rel":
  assert(n1.as_str()=="/a/c"&&n2.as_str()=="/"&&n3.as_str()=="."&&n4.as_str()=="../.."&&n5.as_str()=="."&&n6.as_str()=="../b")
  assert(is_safe_rel("a/b.qq")&&is_safe_rel("./pkg/x")&&is_safe_rel("dir/")&&is_safe_rel("a/..b"))
  assert(!is_safe_rel("")&&!is_safe_rel("/")&&!is_safe_rel(".")&&!is_safe_rel("./"))
- assert(!is_safe_rel("../a")&&!is_safe_rel("a/../b")&&!is_safe_rel("a/..")&&!is_safe_rel("a//b"))
+ assert(!is_safe_rel("../a")&&!is_safe_rel("a/../b")&&!is_safe_rel("a/..")&&!is_safe_rel("a//b")&&!is_safe_rel("dir//"))
  assert(!is_safe_rel("a\\b")&&!is_safe_rel("C:x")&&!is_safe_rel("a\nb")&&!is_safe_rel("a\rb"))
  nul byte[3] = ['a',0,'b']
  assert(!is_safe_rel(nul[..] as str))

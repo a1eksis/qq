@@ -50,7 +50,7 @@ impl VarLoc {
 #[derive(Debug, Clone)]
 pub(super) enum Cleanup {
     Defer(Vec<StmtId>),
-    Close { var_loc: VarLoc, is_ptr: bool, method: FnId },
+    Close { var_loc: VarLoc, is_ptr: bool, method: FnId, flag: Option<Local> },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -114,10 +114,12 @@ pub(super) struct Lowerer<'a> {
     pub(super) terminated: bool,
     pub(super) params: Vec<Local>,
     pub(super) sret_local: Option<Local>,
+    none_exit: Option<BlockId>,
     pub(super) self_local: Option<Local>,
     pub(super) addr_taken: HashSet<String>,
     pub(super) scopes: Vec<HashMap<String, VarLoc>>,
     pub(super) cleanups: Vec<Cleanup>,
+    pub(super) drop_flags: HashMap<usize, Local>,
     pub(super) pending_cleanups: Vec<Cleanup>,
     pub(super) in_cleanup: bool,
     pub(super) cleanup_base: usize,
@@ -140,10 +142,35 @@ impl<'a> Lowerer<'a> {
             c: ctx.c, sig, module: sig.module, ens, vt_offsets: ctx.vt_offsets, ca_offsets: ctx.ca_offsets, rodata, release: ctx.release, unchecked: ctx.unchecked,
             locals: 0, frame_size: 0, frame_overflow: false,
             blocks: vec![BasicBlock { id: BlockId(0), insts: Vec::new(), term: Term::Unreachable }],
-            cur: BlockId(0), terminated: false, params: Vec::new(), sret_local: None, self_local: None,
+            cur: BlockId(0), terminated: false, params: Vec::new(), sret_local: None, none_exit: None, self_local: None,
+            drop_flags: HashMap::new(),
             addr_taken, scopes: vec![HashMap::new()], cleanups: Vec::new(), pending_cleanups: Vec::new(),
             in_cleanup: false, cleanup_base: 0, cleanup_end: 0, loops: Vec::new(), fallible: fn_is_fallible(sig),
         }
+    }
+
+    pub(super) fn emit_opt_return(&mut self, value: Option<Val>) {
+        let dst = self.sret_local.expect("optional return slot");
+        let inner = self.c.types.unwrap_opt(self.sig.ret).expect("optional return type");
+        // Share absent returns only when no postcondition or pending cleanup can run.
+        if value.is_none() && self.cleanups.is_empty() && !self.in_cleanup && (self.release || self.ens.is_empty()) {
+            if let Some(bb) = self.none_exit { self.jump(bb); return; }
+            let bb = self.new_block();
+            self.none_exit = Some(bb);
+            self.jump(bb);
+            self.switch_to(bb);
+        }
+        if self.c.types.is_scalar(inner) && self.scalar_bytes(inner) == 8 {
+            // Zero the full tag word including padding, and the payload only when absent.
+            let zero = self.const_u64(0);
+            let tag = self.opt_tag_addr(dst, inner);
+            self.store_scalar(tag, zero, self.c.types.u64_);
+            if value.is_none() { self.store_scalar(dst, zero, self.c.types.u64_); }
+        } else {
+            self.zero_var(VarLoc::AddrRef(dst, self.sig.ret));
+        }
+        if let Some(v) = value { self.write_opt_some(dst, v, inner); }
+        self.emit_return_ok(Some(Val::Addr(dst)));
     }
 
     fn push_param(&mut self) -> Local {
@@ -348,9 +375,10 @@ fn lower_fn(ctx: &LowerCtx<'_>, sig: &FnSig, reqs: &[ExprId], ens: &[ExprId], bo
         let pty = checked.types.tys.iter().enumerate().find_map(|(i, t)| matches!(*t, Ty::Ptr { inner, .. } if *checked.types.get(inner) == Ty::Enum(eid)).then_some(TyId(i as u32))).unwrap_or(checked.types.u64_);
         l.bind_param("self", p, pty);
     }
-    for (pname, pty, _) in &sig.params {
+    for (i, (pname, pty, _)) in sig.params.iter().enumerate() {
         let p = l.push_param();
         l.bind_param(pname, p, *pty);
+        l.bind_drop(crate::check::implicit::Binding::Param(sig.id, i), l.lookup_var(pname).unwrap());
     }
     if !release {
         for &r in reqs {

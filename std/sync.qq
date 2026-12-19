@@ -132,12 +132,12 @@ chan<T>(cap uint) Chan<T> uses alloc sync panic:
  Chan<T>{slots=sl cap=c mask=mk mu=mutex() not_empty=cond() not_full=cond()}
 
 Chan<T>.len_approx() uint uses sync:
- t=(trust { atomic_load(&tail) })&(~_CLOSED_BIT)
+ t=trust { atomic_load(&tail) }&(~_CLOSED_BIT)
  h=trust { atomic_load(&head) }
  d=if t>=h: t-h else: 0
  if d>cap: cap else: d
 
-Chan<T>.is_closed() bool uses sync: ((trust { atomic_load(&tail) })&_CLOSED_BIT)!=0
+Chan<T>.is_closed() bool uses sync: (trust { atomic_load(&tail) }&_CLOSED_BIT)!=0
 Chan<T>._wake_r() uses sync { mu.lock(); not_empty.broadcast(); mu.unlock() }
 Chan<T>._wake_s() uses sync { mu.lock(); not_full.broadcast(); mu.unlock() }
 
@@ -238,7 +238,7 @@ Chan<T>.shutdown() uses sync { _mark_closed(); mu.lock(); not_empty.broadcast();
 Chan<T>.close() uses alloc sync:
  if mu.h==0: return
  _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast()
- while (trust { atomic_load(&wait_empty)+atomic_load(&wait_full) })>0: not_full.wait(&mu)
+ while trust { atomic_load(&wait_empty)+atomic_load(&wait_full) }>0: not_full.wait(&mu)
  if T.has_close:
   h=trust { atomic_load(&head) }; ft=trust { atomic_load(&tail) }&(~_CLOSED_BIT)
   while h<ft:
@@ -425,13 +425,13 @@ test "sync try_submit, par_for cancel safety, Semaphore overflow":
  // try_submit returns false without blocking when a 1-worker pool queue is full.
  use p1=pool_new(1)?
  tc=_TryCtx{started=atomic(0) gate=atomic(0) done=atomic(0)}
- assert(trust { p1.try_submit(_block_job,(&tc) as uint) })
+ assert(p1.try_submit(_block_job,(&tc) as uint))
  while tc.started.load()==0: _=0
  cnt=atomic(0)
  pushed=0
  saw_full=false
  for _..64:
-  (trust { p1.try_submit(_inc_job,(&cnt) as uint) }) else { saw_full=true; break }
+  p1.try_submit(_inc_job,(&cnt) as uint) else { saw_full=true; break }
   pushed++
  assert(saw_full&&pushed==16)
  tc.gate.store(1)
@@ -440,13 +440,13 @@ test "sync try_submit, par_for cancel safety, Semaphore overflow":
  // par_for cancel loop preserves unrelated queued jobs (even with busy workers).
  use p2=pool_new(2)?
  tc2=_TryCtx{started=atomic(0) gate=atomic(0) done=atomic(0)}
- assert(trust { p2.try_submit(_block_job,(&tc2) as uint) })
- assert(trust { p2.try_submit(_block_job,(&tc2) as uint) })
+ assert(p2.try_submit(_block_job,(&tc2) as uint))
+ assert(p2.try_submit(_block_job,(&tc2) as uint))
  while tc2.started.load()<2: _=0
  ucnt=atomic(0)
- for _..8: assert(trust { p2.try_submit(_inc_job,(&ucnt) as uint) })
+ for _..8: assert(p2.try_submit(_inc_job,(&ucnt) as uint))
  psum=atomic(0)
- trust { par_for(p2,200,_sum_range,(&psum) as uint) }
+ par_for(p2,200,_sum_range,(&psum) as uint)
  assert(psum.load()==200)
  tc2.gate.store(1)
  p2.wait()
@@ -463,20 +463,16 @@ test "sync Chan MPMC (cap 1, 3, 64), shutdown with blocked senders and receivers
  for cap in caps:
   use ch=chan<uint>(cap); tot=atomic(0); n=500
   p0=_MpmcArg{ch=&ch base=1 cnt=n sum=&tot}; p1=_MpmcArg{ch=&ch base=1+n cnt=n sum=&tot}
-  tp0=spawn(_mpmc_prod,(&p0) as uint) !_ { trap() }; tp1=spawn(_mpmc_prod,(&p1) as uint) !_ { trap() }
-  tc0=spawn(_mpmc_cons,(&p0) as uint) !_ { trap() }; tc1=spawn(_mpmc_cons,(&p1) as uint) !_ { trap() }
-  tp0.close(); tp1.close(); ch.shutdown(); tc0.close(); tc1.close()
+  if true { use tc0=spawn(_mpmc_cons,(&p0) as uint)?; use tc1=spawn(_mpmc_cons,(&p1) as uint)?; defer: ch.shutdown(); use tp0=spawn(_mpmc_prod,(&p0) as uint)?; use tp1=spawn(_mpmc_prod,(&p1) as uint)? }
   assert(tot.load()==(2*n)*(2*n+1)/2&&ch.is_closed()&&ch.len_approx()==0&&!ch.try_send(1))
  use cw=chan<uint>(1); assert(cw.try_send(7)&&!cw.try_send(8))
- tw=spawn(_wait_sender,(&cw) as uint) !_ { trap() }
- while (trust { atomic_load(&cw.wait_full) })==0: _=0
- cw.shutdown(); tw.close(); assert((cw.recv()??0)==7)
- use cr=chan<uint>(1); tr=spawn(_wait_recver,(&cr) as uint) !_ { trap() }
- while (trust { atomic_load(&cr.wait_empty) })==0: _=0
- cr.shutdown(); tr.close()
+ if true { use _tw=spawn(_wait_sender,(&cw) as uint)?; while atomic_load(&cw.wait_full)==0: _=0; cw.shutdown() }
+ assert((cw.recv()??0)==7)
+ use cr=chan<uint>(1)
+ if true { use _tr=spawn(_wait_recver,(&cr) as uint)?; while atomic_load(&cr.wait_empty)==0: _=0; cr.shutdown() }
  use co=chan<vec.Vec<uint>>(3)
  for k..4 { v=vec.new<uint>(); v.push(k+42); assert(co.try_send(v)==(k<3)) }
- r=co.try_recv() else { trap() }; assert(r[0]==42); r.close()
+ use r=co.try_recv() else trap(); assert(r[0]==42)
  assert(co.len_approx()==2)
 
 // The probe only runs on this thread and the counter outlives the channel.
@@ -488,5 +484,5 @@ test "sync Chan closes rejected and unread values exactly once":
  assert(!q.try_send(_DropProbe{count=p})&&n==1)
  q.shutdown(); assert(!q.send(_DropProbe{count=p})&&n==2)
  assert(!q.try_send(_DropProbe{count=p})&&n==3)
- v=q.recv() else { trap() }; assert(n==3); v.close()
+ v=q.recv() else trap(); assert(n==3); v.close()
  assert(n==4); q.close(); assert(n==5)

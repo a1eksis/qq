@@ -25,6 +25,23 @@ python3 bench/diff_fuzz.py --batches 1 --jobs 1
 
 The safety runner groups its fixtures by subject in [cases/](cases/). Run one case with `python3 bench/safety_matrix.py --both --strict -j 1 -k open_fd_excl`. The differential runner saves a failing program under `.local/bench/failures/` and prints its seed and path. Pass `--stage0 PATH` or `--qq PATH` to compare specific compiler builds.
 
+## Source cost per verified solution
+
+Record one JSON line per trial. Give each compiler, model and configuration its own `run` label and use the same task IDs, acceptance tests and retry budget for every run. Each `attempts` entry contains exactly the source or patch the agent emitted that turn. Stop at the first verified pass. Use `pass` for verified solutions, `fail` for unsuccessful trials and `unsupported` with an empty attempts list for unavailable capabilities. Use a distinct task ID for each repetition.
+
+```json
+{"run":"qq","task":"square","result":"pass","attempts":["square(x) uint:x+x","square(x) uint:x*x"]}
+```
+
+This illustrative record assumes a test caught the incorrect first implementation. Verify solutions independently. The scorer reads data only and never executes submissions. Keep transcripts under `.local/`.
+
+```sh
+node bench/agent_cost/score.cjs --test
+node bench/agent_cost/score.cjs < .local/attempts.jsonl
+```
+
+The scorer uses `js-tiktoken` with `cl100k_base` and `o200k_base`. Set `QQ_TIKTOKEN_PATH` to its package directory if installed outside this checkout. For each run, `tasks` counts supported trials. `first_pass` counts those verified in one attempt. `source_per_verified` divides all initial and repair tokens, including failed trials, by verified successes. It is `null` for zero successes. Report prompt, diagnostic, reasoning and billing data separately.
+
 ## Performance
 
 ```sh

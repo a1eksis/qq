@@ -51,7 +51,7 @@ emit_copy_n(g *WGen, n uint) uses alloc:
  elif n == 16 && g.copy16_fn != NO: call(&g.b, g.copy16_fn)
  elif g.mcpy_fn != NO { i32c_u(&g.b, n); call(&g.b, g.mcpy_fn) }
  else { i32c_u(&g.b, n); mem_copy(&g.b) }
-emit_zero_n(g *WGen, n uint) uses alloc { if g.mzero_fn != NO { i32c_u(&g.b, n); call(&g.b, g.mzero_fn) } else { i32c(&g.b, 0 as int); i32c_u(&g.b, n); mem_fill(&g.b) } }
+emit_zero_n(g *WGen, n uint) uses alloc { if g.mzero_fn != NO { i32c_u(&g.b, n); call(&g.b, g.mzero_fn) } else { i32c(&g.b, 0); i32c_u(&g.b, n); mem_fill(&g.b) } }
 emit_zero_fp(g *WGen, off, n uint) uses alloc:
  if n == 0: return
  if n == 1 || n == 2 || n == 4 || n == 8 { lget(&g.b, g.fp_loc); i64c(&g.b, 0); mem_op(&g.b, if n == 1: I64_ST8 elif n == 2: I64_ST16 elif n == 4: I64_ST32 else: I64_ST, 0, off); return }
@@ -221,7 +221,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool) WasmOut use
  for i..fn_tids.len: uleb(&sec, fn_tids[i])
  section(&out, SEC_FUNC, &sec); sec.len = 0
  if g.table_fns.len > 0 || g.has_ind:
-  uleb(&sec, 1); sec.push_byte(FUNCREF as byte); sec.push_byte(0); uleb(&sec, g.table_fns.len)
+  uleb(&sec, 1); sec.push_byte(FUNCREF); sec.push_byte(0); uleb(&sec, g.table_fns.len)
   section(&out, SEC_TABLE, &sec); sec.len = 0
  uleb(&sec, 1); sec.push_byte(0); uleb(&sec, init_pages)
  section(&out, SEC_MEM, &sec); sec.len = 0
@@ -237,7 +237,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool) WasmOut use
  if is_test: put_exp(&sec, "__qq_test_run", 0, tr_fn) else { put_exp(&sec, "main", 0, mw_fn); put_exp(&sec, "_start", 0, sw_fn) }
  section(&out, SEC_EXPORT, &sec); sec.len = 0
  if g.table_fns.len > 0:
-  uleb(&sec, 1); sec.push_byte(0); i32c(&sec, 0 as int); sec.push_byte(END as byte)
+  uleb(&sec, 1); sec.push_byte(0); i32c(&sec, 0); sec.push_byte(END)
   uleb(&sec, g.table_fns.len)
   for i..g.table_fns.len: uleb(&sec, g.fn_base + g.fn_slot[g.table_fns[i]])
   section(&out, SEC_ELEM, &sec); sec.len = 0
@@ -260,7 +260,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool) WasmOut use
  else { if need_mw: _emit_main_wrap(&g, entry, &sec); if need_sw: _emit_start_wrap(&g, entry, mw_fn, &sec) }
  section(&out, SEC_CODE, &sec); sec.len = 0
  if g.ro.len > 1:
-  uleb(&sec, 1); sec.push_byte(0); i32c_u(&sec, RODATA_BASE); sec.push_byte(END as byte)
+  uleb(&sec, 1); sec.push_byte(0); i32c_u(&sec, RODATA_BASE); sec.push_byte(END)
   uleb(&sec, g.ro.len); sec.push(g.ro.as_str())
   section(&out, SEC_DATA, &sec)
  em = g.err
@@ -396,8 +396,8 @@ _walk_e(g *WGen, id uint):
 _wrap_body(g *WGen, sec *Buf, restore_at_end bool):
  tail_ret = !restore_at_end && g.b.len > 0 && g.last_ret_pos == g.b.len
  fsz = pool.align_u(g.tmax, 16); use fb = str.buf_with_cap(g.b.len + 32)
- fb.push_byte(2); uleb(&fb, 3 + g.n_pi32); fb.push_byte(I32 as byte)
- uleb(&fb, 2 + g.n_prom + g.wmax); fb.push_byte(I64 as byte)
+ fb.push_byte(2); uleb(&fb, 3 + g.n_pi32); fb.push_byte(I32)
+ uleb(&fb, 2 + g.n_prom + g.wmax); fb.push_byte(I64)
  if fsz > 0 && (g.has_call || restore_at_end):
   gget(&fb, GLOB_SP); ltee(&fb, g.psp_loc); i32c_u(&fb, fsz)
   op(&fb, I32_SUB); ltee(&fb, g.fp_loc); gset(&fb, GLOB_SP)
@@ -456,7 +456,7 @@ _emit_sret_call(b *Buf, g *WGen, fid, tmp_loc uint):
  gset(b, GLOB_SP); gget(b, GLOB_SP); op(b, I64_ZEXT32)
  call(b, g.fn_base + g.fn_slot[fid]); lget(b, tmp_loc); gset(b, GLOB_SP)
 
-_emit_main_wrap(g *WGen, entry uint, sec *Buf) { b = str.buf_with_cap(32); b.push_byte(1); b.push_byte(1); b.push_byte(I32 as byte); _emit_sret_call(&b, g, entry, 0); op(&b, END); put_body(sec, &b); b.close() }
+_emit_main_wrap(g *WGen, entry uint, sec *Buf) { b = str.buf_with_cap(32); b.push_byte(1); b.push_byte(1); b.push_byte(I32); _emit_sret_call(&b, g, entry, 0); op(&b, END); put_body(sec, &b); b.close() }
 
 _emit_start_wrap(g *WGen, entry, mw_fn uint, sec *Buf):
  ef = g.sm.fns[entry]; b = str.buf_with_cap(24); b.push_byte(0)
@@ -466,23 +466,23 @@ _emit_start_wrap(g *WGen, entry, mw_fn uint, sec *Buf):
  op(&b, END); put_body(sec, &b); b.close()
 
 _emit_test_run(g *WGen, tests *Vec<uint>, sec *Buf):
- b = str.buf_with_cap(tests.len * 36 + 32); b.push_byte(1); b.push_byte(1); b.push_byte(I32 as byte)
+ b = str.buf_with_cap(tests.len * 36 + 32); b.push_byte(1); b.push_byte(1); b.push_byte(I32)
  for ti..tests.len:
   fid = tests[ti]; tf = g.sm.fns[fid]
-  lget(&b, 0); i32c(&b, 0 as int); op(&b, I32_LT_S)
+  lget(&b, 0); i32c(&b, 0); op(&b, I32_LT_S)
   lget(&b, 0); i32c_u(&b, ti); op(&b, I32_EQ); op(&b, I32_OR)
   op(&b, IF); op(&b, VOID)
-  if g.glob_sz > 0 { i32c_u(&b, g.glob_base); i32c(&b, 0 as int); i32c_u(&b, g.glob_sz); mem_fill(&b) }
+  if g.glob_sz > 0 { i32c_u(&b, g.glob_base); i32c(&b, 0); i32c_u(&b, g.glob_sz); mem_fill(&b) }
   if g.has_init: call(&b, g.init_fn)
-  i32c(&b, 0 as int); gset(&b, GLOB_ERR)
+  i32c(&b, 0); gset(&b, GLOB_ERR)
   if has_sret_ty(g.sm, tf.ret): _emit_sret_call(&b, g, fid, 1)
   else { call(&b, g.fn_base + g.fn_slot[fid]); if tf.ret != T_VOID: op(&b, DROP) }
   gget(&b, GLOB_ERR); op(&b, IF); op(&b, VOID)
-  i32c(&b, 1 as int); op(&b, RET); op(&b, END)
-  lget(&b, 0); i32c(&b, 0 as int); op(&b, I32_GE_S)
-  op(&b, IF); op(&b, VOID); i32c(&b, 0 as int); op(&b, RET); op(&b, END)
+  i32c(&b, 1); op(&b, RET); op(&b, END)
+  lget(&b, 0); i32c(&b, 0); op(&b, I32_GE_S)
+  op(&b, IF); op(&b, VOID); i32c(&b, 0); op(&b, RET); op(&b, END)
   op(&b, END)
- lget(&b, 0); i32c(&b, 0 as int); op(&b, I32_LT_S)
- op(&b, IF); op(&b, I32); i32c(&b, 0 as int)
- op(&b, ELSE); i32c(&b, 3 as int); op(&b, END); op(&b, END)
+ lget(&b, 0); i32c(&b, 0); op(&b, I32_LT_S)
+ op(&b, IF); op(&b, I32); i32c(&b, 0)
+ op(&b, ELSE); i32c(&b, 3); op(&b, END); op(&b, END)
  put_body(sec, &b); b.close()

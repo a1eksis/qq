@@ -14,7 +14,7 @@ emit_fstr(g *XGen, ex ast.Expr, ei ExprInfo, dst uint) uses alloc mem:
   if pe == ast.NO:
    ls = g.sm.ctx.strs[ex.b + i]; stmp = alloc_tmp(g, 16, 8); ro = intern_ro(g, ls)
    fp_addr(g, RAX, stmp); x64_rt_linux.lea_ro(&g.a, R10, ro); g.a.mov_ri64(R11, ls.len)
-   g.a.store(RAX, 0 as int, R10, 8); g.a.store(RAX, 8 as int, R11, 8); g.a.mov_rr(r1, RAX)
+   g.a.store(RAX, 0, R10, 8); g.a.store(RAX, 8, R11, 8); g.a.mov_rr(r1, RAX)
   else:
    pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
    if g.sm.is_ptr(pt):
@@ -159,9 +159,9 @@ _emit_iface_call(g *XGen, ex ast.Expr, ei, ci ExprInfo, dst uint):
      x64_expr.emit_val(g, be.b, 0); g.a.shl_i(RAX, 4)
      fp_addr(g, R10, g.loc_off[g.sm.einfo[be.a].r1]); g.a.add(RAX, R10); fast_arr = true
    if !fast_arr: x64_expr.emit_val(g, base, 0)
-   g.a.load(R11, RAX, 8 as int, 8)
+   g.a.load(R11, RAX, 8, 8)
    g.a.load(R11, R11, (ci.r2 * 8) as int, 8)
-   g.a.load(x64_rt_linux.arg_reg(w, 0), RAX, 0 as int, 8)
+   g.a.load(x64_rt_linux.arg_reg(w, 0), RAX, 0, 8)
    for pi..im.par_n:
     ar = x64_rt_linux.arg_reg(w, 1 + pi)
     if pi >= ex.ival: g.a.mov_ri64(ar, 0)
@@ -170,7 +170,7 @@ _emit_iface_call(g *XGen, ex ast.Expr, ei, ci ExprInfo, dst uint):
  sret_d = 0; use slots = vec.with_cap<uint>(im.par_n + 2)
  if has_sret { sret_d = if dst != 0: dst else: alloc_tmp_ty(g, im.ret); slots.push(_SLOT_ADDR | sret_d) }
  base = g.sm.ctx.exprs[ex.a].a; x64_expr.emit_val(g, base, 0)
- g.a.load(R11, RAX, 8 as int, 8); g.a.load(R11, R11, (ci.r2 * 8) as int, 8); g.a.load(RAX, RAX, 0 as int, 8)
+ g.a.load(R11, RAX, 8, 8); g.a.load(R11, R11, (ci.r2 * 8) as int, 8); g.a.load(RAX, RAX, 0, 8)
  fns = alloc_tmp(g, 8, 8); st64_fp(g, R11, fns)
  rs = alloc_tmp(g, 8, 8); st64_fp(g, RAX, rs); slots.push(rs)
  ab = slots.len
@@ -184,7 +184,7 @@ _emit_iface_call(g *XGen, ex ast.Expr, ei, ci ExprInfo, dst uint):
 _emit_ind_call(g *XGen, ex ast.Expr, cty_id, dst uint):
  cty = g.sm.tys[cty_id]; is_cl = cty.kind == K_CLOSURE; rt = if is_cl: clos_ret(cty) else: cty.c
  x64_expr.emit_val(g, ex.a, 0); envs = 0
- if is_cl { g.a.load(RCX, RAX, 8 as int, 8); g.a.load(RAX, RAX, 0 as int, 8); envs = alloc_tmp(g, 8, 8); st64_fp(g, RCX, envs) }
+ if is_cl { g.a.load(RCX, RAX, 8, 8); g.a.load(RAX, RAX, 0, 8); envs = alloc_tmp(g, 8, 8); st64_fp(g, RCX, envs) }
  fns = alloc_tmp(g, 8, 8); st64_fp(g, RAX, fns)
  has_sret = !is_scalar(g.sm, rt) && rt != T_VOID
  sret_d = 0; use slots = vec.with_cap<uint>(cty.b + 2)
@@ -220,8 +220,8 @@ _rt_str(g *XGen, ex ast.Expr, rtid uint):
  ae = g.sm.ctx.cargs[ex.d].val; ax = g.sm.ctx.exprs[ae]
  if ax.kind == ast.EK_STR { ro = intern_ro(g, ax.s); x64_rt_linux.lea_ro(&g.a, x64_rt_linux.arg_reg(g.is_win, 0), ro); g.a.mov_ri64(x64_rt_linux.arg_reg(g.is_win, 1), ax.s.len); call_rt(g, rtid); return }
  _ev(g, ex, 0, T_STR)
- g.a.load(x64_rt_linux.arg_reg(g.is_win, 0), RAX, 0 as int, 8)
- g.a.load(x64_rt_linux.arg_reg(g.is_win, 1), RAX, 8 as int, 8)
+ g.a.load(x64_rt_linux.arg_reg(g.is_win, 0), RAX, 0, 8)
+ g.a.load(x64_rt_linux.arg_reg(g.is_win, 1), RAX, 8, 8)
  call_rt(g, rtid)
 
 _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
@@ -254,8 +254,8 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
  if bid == BI_ALIGN_UP:
   xs = _ev_slot(g, ex, 0, T_U64); _ev(g, ex, 1, T_U64)
   g.a.mov_rr(RCX, RAX); ld64_fp(g, RAX, xs)
-  g.a.cmp_i(RCX, 1 as int); j_le = g.a.jcc_rel32(CC_BE)
-  g.a.sub_i(RCX, 1 as int); g.a.add(RAX, RCX); g.a.not_(RCX); g.a.and_(RAX, RCX)
+  g.a.cmp_i(RCX, 1); j_le = g.a.jcc_rel32(CC_BE)
+  g.a.sub_i(RCX, 1); g.a.add(RAX, RCX); g.a.not_(RCX); g.a.and_(RAX, RCX)
   g.a.patch_here(j_le); return
  if bid == BI_ALLOC { _rt1(g, ex, T_U64, RT_ALLOC); return }
  if bid == BI_REALLOC { ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64); g.a.mov_rr(x64_rt_linux.arg_reg(w, 1), RAX); ld64_fp(g, x64_rt_linux.arg_reg(w, 0), ps); call_rt(g, RT_REALLOC); return }
@@ -273,7 +273,7 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
  if bid == BI_TCP_LISTEN || bid == BI_TCP_CONN:
   ss = _ev_slot(g, ex, 0, T_STR); _ev(g, ex, 1, T_U64)
   g.a.mov_rr(x64_rt_linux.arg_reg(w, 2), RAX); ld64_fp(g, R10, ss)
-  g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0 as int, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8 as int, 8)
+  g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8, 8)
   call_rt(g, if bid == BI_TCP_LISTEN: RT_TCP_LISTEN else: RT_TCP_CONN); return
  if bid == BI_FD_NB || bid == BI_POLL:
   use slots = vec.with_cap<uint>(ex.ival)
@@ -288,8 +288,8 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
   d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
   if bid == BI_ARG: _rt1(g, ex, T_U64, RT_ARG)
   else: _rt_str(g, ex, if bid == BI_GETENV: RT_GETENV elif bid == BI_REALPATH: RT_REALPATH else: RT_READ_DIR)
-  fp_addr(g, R10, d); g.a.store(R10, 0 as int, RAX, 8); g.a.store(R10, 8 as int, RDX, 8)
-  if bid != BI_ARG { g.a.test_(RAX, RAX); g.a.setcc(CC_NE, R11); g.a.store(R10, 16 as int, R11, 1) }
+  fp_addr(g, R10, d); g.a.store(R10, 0, RAX, 8); g.a.store(R10, 8, RDX, 8)
+  if bid != BI_ARG { g.a.test_(RAX, RAX); g.a.setcc(CC_NE, R11); g.a.store(R10, 16, R11, 1) }
   g.a.mov_rr(RAX, R10); return
  if bid == BI_PUTS || bid == BI_EPUTS { _rt_str(g, ex, if bid == BI_PUTS: RT_PUTS else: RT_EPUTS); return }
  if bid == BI_FILE_EXISTS || bid == BI_REMOVE_FILE || bid == BI_MKDIR || bid == BI_CHMOD_EXEC || bid == BI_PATH_KIND || bid == BI_REMOVE_DIR:
@@ -298,13 +298,13 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
  if bid == BI_RENAME:
   s0 = _ev_slot(g, ex, 0, T_STR); s1 = _ev_slot(g, ex, 1, T_STR)
   ld64_fp(g, R10, s0); ld64_fp(g, R11, s1)
-  g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0 as int, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8 as int, 8)
-  g.a.load(x64_rt_linux.arg_reg(w, 2), R11, 0 as int, 8); g.a.load(x64_rt_linux.arg_reg(w, 3), R11, 8 as int, 8)
+  g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8, 8)
+  g.a.load(x64_rt_linux.arg_reg(w, 2), R11, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 3), R11, 8, 8)
   call_rt(g, RT_RENAME); return
  if bid == BI_OPEN_FD:
   ss = _ev_slot(g, ex, 0, T_STR); fs_ = _ev_slot(g, ex, 1, T_U64); ms = _ev_slot(g, ex, 2, T_U64)
   ld64_fp(g, R10, ss)
-  g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0 as int, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8 as int, 8)
+  g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8, 8)
   ld64_fp(g, x64_rt_linux.arg_reg(w, 2), fs_); ld64_fp(g, x64_rt_linux.arg_reg(w, 3), ms)
   call_rt(g, RT_OPEN_FD); return
  if bid == BI_WRITE_FD || bid == BI_READ_FD || bid == BI_RUN_PROC:
@@ -332,20 +332,20 @@ _emit_isa_bi(g *XGen, ex ast.Expr, bid, cty uint) bool:
   g.a.mov_ri64(RCX, bits); g.a.mov_ri64(R10, 0xedb88320)
   lp = g.a.pos()
   g.a.mov_rr(RDX, RAX); g.a.shr_i(RAX, 1)
-  g.a.and_i(RDX, 1 as int); j_ev = g.a.jcc_rel32(CC_E)
+  g.a.and_i(RDX, 1); j_ev = g.a.jcc_rel32(CC_E)
   g.a.xor_(RAX, R10)
-  g.a.patch_here(j_ev); g.a.sub_i(RCX, 1 as int); g.a.jcc_pos(CC_NE, lp)
+  g.a.patch_here(j_ev); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp)
   g.a.mov_rr32(RAX, RAX); return true
  if bid == BI_POPCNT:
   _ev(g, ex, 0, T_U64); g.a.mov_ri64(RCX, 0)
   lp = g.a.pos()
   g.a.test_(RAX, RAX); j_dn = g.a.jcc_rel32(CC_E)
-  g.a.lea(RDX, RAX, -1 as int); g.a.and_(RAX, RDX)
-  g.a.add_i(RCX, 1 as int); g.a.jmp_pos(lp)
+  g.a.lea(RDX, RAX, -1); g.a.and_(RAX, RDX)
+  g.a.add_i(RCX, 1); g.a.jmp_pos(lp)
   g.a.patch_here(j_dn); g.a.mov_rr(RAX, RCX); return true
  if bid == BI_CLZ || bid == BI_CTZ:
   _ev(g, ex, 0, T_U64); g.a.test_(RAX, RAX); j_z = g.a.jcc_rel32(CC_E)
-  if bid == BI_CLZ { g.a.bsr(RAX, RAX); g.a.xor_i(RAX, 63 as int) } else { g.a.bsf(RAX, RAX) }
+  if bid == BI_CLZ { g.a.bsr(RAX, RAX); g.a.xor_i(RAX, 63) } else { g.a.bsf(RAX, RAX) }
   j_dn = g.a.jmp_rel32(); g.a.patch_here(j_z); g.a.mov_ri64(RAX, 64); g.a.patch_here(j_dn); return true
  if bid == BI_BSWAP32 { _ev(g, ex, 0, T_U32); g.a.bswap32(RAX); return true }
  if bid == BI_BSWAP64 { _ev(g, ex, 0, T_U64); g.a.bswap64(RAX); return true }
@@ -359,7 +359,7 @@ _emit_isa_bi(g *XGen, ex ast.Expr, bid, cty uint) bool:
   ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, ast.NO)
   g.a.mov_rr(x64_rt_linux.arg_reg(g.is_win, 1), RAX); ld64_fp(g, x64_rt_linux.arg_reg(g.is_win, 0), ps)
   call_rt(g, RT_SHA256_BLOCK); return true
- if bid == BI_AT_LOAD { _ev(g, ex, 0, ast.NO); g.a.load(RAX, RAX, 0 as int, 8); return true }
+ if bid == BI_AT_LOAD { _ev(g, ex, 0, ast.NO); g.a.load(RAX, RAX, 0, 8); return true }
  if bid == BI_AT_STORE || bid == BI_AT_ADD || bid == BI_AT_SUB || bid == BI_AT_XCHG:
   ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64); ld64_fp(g, R10, ps)
   if bid == BI_AT_STORE || bid == BI_AT_XCHG: g.a.xchg_m(R10, RAX)
@@ -384,7 +384,7 @@ emit_u64_to_fp(a *Asm, dbl bool) uses alloc:
  a.test_(RAX, RAX); jb = a.jcc_rel32(CC_S)
  a.cvtsi2s(dbl, 0, RAX); jd = a.jmp_rel32()
  a.patch_here(jb); a.mov_rr(RCX, RAX); a.shr_i(RAX, 1)
- a.and_i(RCX, 1 as int); a.or_(RAX, RCX)
+ a.and_i(RCX, 1); a.or_(RAX, RCX)
  a.cvtsi2s(dbl, 0, RAX); a.fp_bin(dbl, SSE_ADD, 0, 0)
  a.patch_here(jd); a.mov_rx(dbl, RAX, 0)
 
@@ -418,7 +418,7 @@ emit_fp_to_u64(a *Asm, dbl bool) uses alloc:
 
 /// Signed `RAX / RCX` (or `%`) guarding `INT64_MIN / -1` against x86 `#DE`.
 emit_sdiv_checked(a *Asm, rem bool) uses alloc:
- a.cmp_i(RCX, -1 as int); j_div = a.jcc_rel32(CC_NE)
+ a.cmp_i(RCX, -1); j_div = a.jcc_rel32(CC_NE)
  if rem: a.mov_ri64(RAX, 0) else: a.neg(RAX)
  j_d = a.jmp_rel32(); a.patch_here(j_div); a.cqo(); a.idiv(RCX)
  if rem: a.mov_rr(RAX, RDX)

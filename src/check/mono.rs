@@ -167,7 +167,7 @@ impl Checker<'_> {
             TypeExpr::Closure { params, ret, effects } => {
                 let ps = params.iter().map(|p| self.resolve_type_impl(mi, p, span, subst, report)).collect();
                 let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(mi, r, span, subst, report));
-                let ef = effects.iter().fold(Effects::EMPTY, |a, e| Effects::from_name(e).map_or(a, |b| a.union(b)));
+                let ef = self.parse_effects(effects, span, report);
                 self.types.closure(ps, rt, ef)
             }
             TypeExpr::Tuple(elems) => { let es: Vec<TyId> = elems.iter().map(|e| self.resolve_type_impl(mi, e, span, subst, report)).collect(); self.intern_tuple(&es, span) }

@@ -369,31 +369,33 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_type(&mut self) -> TypeExpr {
+    pub(super) fn parse_type(&mut self) -> TypeExpr { self.parse_type_in(false) }
+
+    fn parse_type_in(&mut self, named: bool) -> TypeExpr {
         if !self.enter_nest() { return TypeExpr::Void; }
-        let r = self.parse_type_inner(); self.depth -= 1; r
+        let r = self.parse_type_inner(named); self.depth -= 1; r
     }
 
-    fn parse_type_inner(&mut self) -> TypeExpr {
+    fn parse_type_inner(&mut self, named: bool) -> TypeExpr {
         if self.eat(&TokKind::Question) {
-            return TypeExpr::Opt(Box::new(self.parse_type()));
+            return TypeExpr::Opt(Box::new(self.parse_type_in(named)));
         }
         if self.eat(&TokKind::QLBrack) {
-            return TypeExpr::Opt(Box::new(self.parse_bracket_type()));
+            return TypeExpr::Opt(Box::new(self.parse_bracket_type(named)));
         }
         if self.eat(&TokKind::Const) {
             self.expect(&TokKind::Star, "`*` after `const`");
-            return TypeExpr::Ptr { is_const: true, inner: Box::new(self.parse_type()) };
+            return TypeExpr::Ptr { is_const: true, inner: Box::new(self.parse_type_in(named)) };
         }
         if self.eat(&TokKind::Star) {
             let is_const = self.eat(&TokKind::Const);
-            return TypeExpr::Ptr { is_const, inner: Box::new(self.parse_type()) };
+            return TypeExpr::Ptr { is_const, inner: Box::new(self.parse_type_in(named)) };
         }
         if self.eat(&TokKind::LBrack) {
-            return self.parse_bracket_type();
+            return self.parse_bracket_type(named);
         }
-        if self.eat(&TokKind::Fn) { return self.parse_fn_ptr_type(false); }
-        if matches!(&self.cur().kind, TokKind::Ident(s) if s == "Fn") && self.peek(1).kind == TokKind::LParen { self.bump(); return self.parse_fn_ptr_type(true); }
+        if self.eat(&TokKind::Fn) { return self.parse_fn_ptr_type(false, named); }
+        if matches!(&self.cur().kind, TokKind::Ident(s) if s == "Fn") && self.peek(1).kind == TokKind::LParen { self.bump(); return self.parse_fn_ptr_type(true, named); }
         if self.eat(&TokKind::LParen) {
             let elems = self.parse_csv(&TokKind::RParen, |p| Some(p.parse_type()));
             self.expect(&TokKind::RParen, "`)`");
@@ -434,13 +436,13 @@ impl Parser<'_> {
         base
     }
 
-    fn parse_bracket_type(&mut self) -> TypeExpr {
+    fn parse_bracket_type(&mut self, named: bool) -> TypeExpr {
         if self.eat(&TokKind::RBrack) {
-            return TypeExpr::Slice(Box::new(self.parse_type()));
+            return TypeExpr::Slice(Box::new(self.parse_type_in(named)));
         }
         let len = self.parse_array_len();
         self.expect(&TokKind::RBrack, "`]`");
-        TypeExpr::Array { inner: Box::new(self.parse_type()), len }
+        TypeExpr::Array { inner: Box::new(self.parse_type_in(named)), len }
     }
 
     fn parse_array_len(&mut self) -> ArrayLen {
@@ -462,16 +464,13 @@ impl Parser<'_> {
         out
     }
 
-    fn parse_fn_ptr_type(&mut self, is_clos: bool) -> TypeExpr {
+    fn parse_fn_ptr_type(&mut self, is_clos: bool, named: bool) -> TypeExpr {
         self.expect(&TokKind::LParen, "`(`");
         let params = self.parse_csv(&TokKind::RParen, |p| Some(p.parse_type()));
         self.expect(&TokKind::RParen, "`)`");
-        let ret = self.parse_opt_ret().map(Box::new);
+        let ret = self.parse_opt_ret(named).map(Box::new);
         if !is_clos { return TypeExpr::FnPtr { params, ret }; }
-        let mut effects = Vec::new();
-        if self.eat(&TokKind::Uses) {
-            while let TokKind::Ident(s) = &self.cur().kind { effects.push(s.clone()); self.bump(); self.eat(&TokKind::Comma); }
-        }
+        let effects = self.parse_effects(true, named);
         TypeExpr::Closure { params, ret, effects }
     }
 

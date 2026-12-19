@@ -415,4 +415,45 @@ bad(q *sync.Chan<Hook>) uses alloc sync: q.close()
 """,
         must_contain=("function 'bad'", "mem"), selfhost_strict=True,
     ),
+    Case(
+        "fn_effects_nested_params", "cap", "check", "pass",
+        """apply(cb Fn(Fn() uint uses io, uint) uint uses alloc, left, right uint, mem=3) uint uses alloc:
+ cb(|| 1, left+right)+mem
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "fn_effects_optional_default", "cap", "check", "pass",
+        """apply(cb ?Fn() uint uses io, mem=none) uint uses io mem:
+ if f=cb: return f()
+ 0
+f() uint uses io mem: apply()
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "fn_effects_retain_mem", "cap", "check", "err:E105",
+        """apply(cb Fn() uint uses io, mem, out uint) uint uses io: cb()+out
+""",
+        must_contain=("mem",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "fn_effects_unknown", "cap", "check", "err:E101",
+        """apply<T>(cb Fn(T) T uses io typo, arg T) T uses io: cb(arg)
+f() uint uses io: apply(|x| x, 1)
+""",
+        must_contain=("unknown effect 'typo'",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "decl_effects_unknown", "cap", "check", "err:E101",
+        """iface I: call() uses bad_iface
+extern ext() uses bad_extern
+f() uses bad_fn: _=1
+""",
+        must_contain=("unknown effect 'bad_iface'", "unknown effect 'bad_extern'", "unknown effect 'bad_fn'"),
+        min_count=3,
+        selfhost_strict=True,
+    ),
 ]

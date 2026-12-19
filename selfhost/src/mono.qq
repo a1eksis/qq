@@ -68,6 +68,11 @@ check_priv(sm *Sema, fm uint, tm uint, nm str, fi uint, ln uint, col uint, rep b
  if rep && fm != tm && pool.is_priv(nm):
   err_code(sm.ctx, "E113", fi, ln, col, join3(&sm.ctx.sp, "'", nm, "' is private"))
 
+resolve_effect(ctx *Ctx, name str, fi, ln, col uint, rep bool) uint uses alloc mem io:
+ bit = eff_bit(name)
+ if bit == 0 && rep: err_code(ctx, "E101", fi, ln, col, join3(&ctx.sp, "unknown effect '", name, "'"))
+ bit
+
 resolve_ty(sm *Sema, mi uint, te_id uint, ss uint, sn uint, fi uint, ln uint, col uint, rep bool) uint uses alloc mem io:
  te = sm.ctx.tys[te_id]
  k = te.kind
@@ -150,7 +155,7 @@ resolve_ty(sm *Sema, mi uint, te_id uint, ss uint, sn uint, fi uint, ln uint, co
    ps.push(resolve_ty(sm, mi, sm.ctx.ids[te.a + i], ss, sn, fi, ln, col, rep))
   p_s = sm.push_tids(&ps); p_n = ps.len; ps.close()
   rt = if te.c == NO: T_VOID else: resolve_ty(sm, mi, te.c, ss, sn, fi, ln, col, rep)
-  return if k == TE_CLOSURE: sm.mk_closure(p_s, p_n, rt, closure.parse_eff_str(te.s)) else: sm.mk_fnptr(p_s, p_n, rt)
+  return if k == TE_CLOSURE: sm.mk_closure(p_s, p_n, rt, closure.parse_eff_str(te.s, sm.ctx, fi, ln, col, rep)) else: sm.mk_fnptr(p_s, p_n, rt)
  if k == TE_TUPLE:
   es = vec.with_cap<uint>(te.b)
   for i..te.b: es.push(resolve_ty(sm, mi, sm.ctx.ids[te.a + i], ss, sn, fi, ln, col, rep))
@@ -349,9 +354,9 @@ resolve_err_set(sm *Sema, mi uint, ea_s uint, ea_n uint, es_s uint, es_n uint) V
   out.len = w
  out
 
-parse_effs(sm *Sema, s uint, n uint) uint:
+parse_effs(sm *Sema, s, n, fi, ln, col uint, rep bool) uint uses alloc mem io:
  e = 0
- for i..n: e |= eff_bit(sm.ctx.strs[s + i])
+ for i..n: e |= resolve_effect(sm.ctx, sm.ctx.strs[s + i], fi, ln, col, rep)
  e
 
 build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_mono bool) uint uses alloc mem io:
@@ -376,7 +381,7 @@ build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_m
  if fd.has_err:
   ev = resolve_err_set(sm, mi, fd.ea_s, fd.ea_n, fd.es_s, fd.es_n)
   een = ev.len; ees = sm.push_strs(ev)
- deff = parse_effs(sm, fd.eff_s, fd.eff_n)
+ deff = parse_effs(sm, fd.eff_s, fd.eff_n, fd.file, fd.line, fd.col, true)
  rqs = fd.req_s; rqn = fd.req_n
  ens_ = fd.ens_s; enn = fd.ens_n
  bds = fd.body_s; bdn = fd.body_n

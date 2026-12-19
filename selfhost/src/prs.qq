@@ -330,25 +330,25 @@ Parser.try_targs() ?Span uses alloc mem io:
   if eat_tgt() { tdepth--; ctx.silent = mk.silent; return commit_ids(m) }
  none
 
-Parser.parse_ty() uint uses alloc mem io:
+Parser.parse_ty(named bool = false) uint uses alloc mem io:
  if !enter(): return add_te(ctx, TyExpr{kind=TE_NAMED s="uint" s2=""})
- r = _parse_ty_in(); leave(); r
+ r = _parse_ty_in(named); leave(); r
 
-Parser._parse_ty_in() uint uses alloc mem io:
+Parser._parse_ty_in(named bool) uint uses alloc mem io:
  if eat(TK_QUESTION):
-  return add_te(ctx, TyExpr{kind=TE_OPT a=parse_ty() s="" s2=""})
+  return add_te(ctx, TyExpr{kind=TE_OPT a=parse_ty(named) s="" s2=""})
  if eat(TK_QLBRACK):
-  return add_te(ctx, TyExpr{kind=TE_OPT a=parse_brack_ty() s="" s2=""})
+  return add_te(ctx, TyExpr{kind=TE_OPT a=parse_brack_ty(named) s="" s2=""})
  if eat(TK_CONST):
   _=expect(TK_STAR, "`*`")
-  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty() s="" s2="" flag=true})
+  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty(named) s="" s2="" flag=true})
  if eat(TK_STAR):
   ic = eat(TK_CONST)
-  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty() s="" s2="" flag=ic})
+  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty(named) s="" s2="" flag=ic})
  if eat(TK_LBRACK):
-  return parse_brack_ty()
- if eat(TK_FN): return parse_fnptr_ty(false)
- if at_id() && cur().text == "Fn" && peek_kind(1) == TK_LPAREN { bump(); return parse_fnptr_ty(true) }
+  return parse_brack_ty(named)
+ if eat(TK_FN): return parse_fnptr_ty(false, named)
+ if at_id() && cur().text == "Fn" && peek_kind(1) == TK_LPAREN { bump(); return parse_fnptr_ty(true, named) }
  if eat(TK_LPAREN):
   m = sc.ids.len
   while !at(TK_RPAREN) && !at(TK_EOF) { bef = pos; ty = parse_ty(); sc.ids.push(ty); _=eat(TK_COMMA); if pos == bef: bump() }
@@ -392,23 +392,23 @@ Parser.finish_arr_ty(inner uint) uint uses alloc mem io:
  _=eat(TK_RBRACK)
  add_te(ctx, TyExpr{kind=TE_ARRAY a=inner s="" s2=""})
 
-Parser.parse_brack_ty() uint uses alloc mem io:
+Parser.parse_brack_ty(named bool) uint uses alloc mem io:
  if eat(TK_RBRACK):
-  return add_te(ctx, TyExpr{kind=TE_SLICE a=parse_ty() s="" s2=""})
+  return add_te(ctx, TyExpr{kind=TE_SLICE a=parse_ty(named) s="" s2=""})
  if pos < toks.len:
   k = toks[pos].kind
   if k == TK_INT:
    n = toks[pos].ival; pos++
    _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty() b=n s="" s2=""})
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty(named) b=n s="" s2=""})
   if k == TK_IDENT:
    cn = toks[pos].text; pos++
    _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty() s=cn s2="" flag=true})
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty(named) s=cn s2="" flag=true})
  perr("expected array length or `]`")
  add_te(ctx, TyExpr{kind=TE_VOID s="" s2=""})
 
-Parser.parse_fnptr_ty(is_clos bool) uint uses alloc mem io:
+Parser.parse_fnptr_ty(is_clos, named bool) uint uses alloc mem io:
  _=expect(TK_LPAREN, "`(`")
  m = sc.ids.len
  while !at(TK_RPAREN) && !at(TK_EOF):
@@ -417,19 +417,29 @@ Parser.parse_fnptr_ty(is_clos bool) uint uses alloc mem io:
   _=eat(TK_COMMA)
   if pos == bef: bump()
  _=expect(TK_RPAREN, "`)`")
- rt = parse_opt_ret()
+ rt = parse_opt_ret(named)
  sp = commit_ids(m)
  if !is_clos: return add_te(ctx, TyExpr{kind=TE_FNPTR a=sp.s b=sp.n c=rt s="" s2=""})
  es = ""
  if eat(TK_USES):
   sb = str.buf_new()
-  while at_id() { if sb.len > 0: sb.push_byte(' '); sb.push(bump_str()); _=eat(TK_COMMA) }
+  while at_id() && !at_clause_kw("req", false) && !at_clause_kw("ens", false) && peek_kind(1) != TK_LPAREN:
+   // A typed or defaulted parameter may be named `mem`. Only the callback can default to none.
+   if named && sb.len > 0:
+    def = peek_kind(1) == TK_EQ
+    value = 2
+    while def && peek_kind(value) == TK_LPAREN: value++
+    if (def && peek_kind(value) != TK_NONE) || peek_kind(1) == TK_COLON || starts_ty_at(pos + 1): break
+   if sb.len > 0: sb.push_byte(' ')
+   sb.push(bump_str())
+   if at(TK_COMMA) && (peek_kind(1) != TK_IDENT || tys.eff_bit(peek(1).text) == 0 || starts_ty_at(pos + 1)): break
+   _=eat(TK_COMMA)
   es = ctx.sp.take(&sb)
  add_te(ctx, TyExpr{kind=TE_CLOSURE a=sp.s b=sp.n c=rt s=es s2=""})
 
-Parser.parse_opt_ret() uint uses alloc mem io:
+Parser.parse_opt_ret(named bool = false) uint uses alloc mem io:
  arr = eat(TK_ARROW)
- if arr || starts_ty(): return parse_ty()
+ if arr || starts_ty(): return parse_ty(named)
  NO
 
 Parser.def_uint() uint uses alloc:

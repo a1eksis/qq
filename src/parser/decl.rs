@@ -224,12 +224,12 @@ impl Parser<'_> {
         }
         let (name, _) = self.expect_member_ident("interface method name");
         let params = self.parse_paren_params(false);
-        let ret = self.parse_opt_ret();
+        let ret = self.parse_opt_ret(false);
         let suffix_bang = self.eat(&TokKind::Bang);
         if suffix_bang && self.at_ident() {
             let _ = self.parse_err_set();
         }
-        let effects = self.parse_effects();
+        let effects = self.parse_effects(false, false);
         if prefix_bang || suffix_bang {
             self.diags.error("E019", msp, "fallible methods are not allowed in `iface` declarations");
         }
@@ -300,8 +300,8 @@ impl Parser<'_> {
         };
         let (name, _) = self.expect_ident("extern function name");
         let params = self.parse_paren_params(false);
-        let ret = self.parse_opt_ret();
-        let effects = self.parse_effects();
+        let ret = self.parse_opt_ret(false);
+        let effects = self.parse_effects(false, false);
         let (reqs, ens) = self.parse_contracts(false);
         Decl::ExternFn { name, link_name, params, ret, effects, reqs, ens, doc, span: self.span_from(start) }
     }
@@ -325,7 +325,7 @@ impl Parser<'_> {
             && !(stop_at_rparen && self.at(&TokKind::RParen))
         {
             if !pending.is_empty() && (self.eat(&TokKind::Colon) || self.starts_explicit_type()) {
-                let ty = self.parse_type();
+                let ty = self.parse_type_in(true);
                 drain_typed(&mut pending, ty, out, mk_field);
                 self.eat(&TokKind::Comma);
                 return;
@@ -344,18 +344,29 @@ impl Parser<'_> {
         drain_typed(&mut pending, default_uint(), out, mk_field);
     }
 
-    pub(super) fn parse_opt_ret(&mut self) -> Option<TypeExpr> {
+    pub(super) fn parse_opt_ret(&mut self, named: bool) -> Option<TypeExpr> {
         let arrow = self.eat(&TokKind::Arrow);
-        (arrow || self.starts_explicit_type()).then(|| self.parse_type())
+        (arrow || self.starts_explicit_type()).then(|| self.parse_type_in(named))
     }
 
-    fn parse_effects(&mut self) -> Vec<String> {
+    pub(super) fn parse_effects(&mut self, closure: bool, named: bool) -> Vec<String> {
+        use crate::types::Effects;
         let mut effects = Vec::new();
-        if self.eat(&TokKind::Uses) {
-            while self.at_ident() && !self.at_clause_kw("req", false) && !self.at_clause_kw("ens", false) && self.peek(1).kind != TokKind::LParen {
-                effects.push(self.expect_ident("effect name").0);
-                self.eat(&TokKind::Comma);
+        if !self.eat(&TokKind::Uses) { return effects; }
+        while self.at_ident() && !self.at_clause_kw("req", false) && !self.at_clause_kw("ens", false) && self.peek(1).kind != TokKind::LParen {
+            // A typed or defaulted parameter may be named `mem`. Only the callback can default to none.
+            if named && !effects.is_empty() {
+                let default = self.peek(1).kind == TokKind::Eq;
+                let mut value = 2;
+                while default && self.peek(value).kind == TokKind::LParen { value += 1; }
+                if (default && self.peek(value).kind != TokKind::None) || self.peek(1).kind == TokKind::Colon || self.starts_type_at(self.pos + 1) { break; }
             }
+            effects.push(self.expect_ident("effect name").0);
+            if closure && self.at(&TokKind::Comma) {
+                let TokKind::Ident(next) = &self.peek(1).kind else { break };
+                if Effects::from_name(next).is_none() || self.starts_type_at(self.pos + 1) { break; }
+            }
+            self.eat(&TokKind::Comma);
         }
         effects
     }
@@ -384,7 +395,7 @@ impl Parser<'_> {
             (None, Vec::new(), first, first_tp)
         };
         let params = self.parse_paren_params(true);
-        let ret = self.parse_opt_ret();
+        let ret = self.parse_opt_ret(false);
         let mut err_set = None;
         if self.eat(&TokKind::Bang) {
             fallible = true;
@@ -393,7 +404,7 @@ impl Parser<'_> {
             }
         }
         let err_at = self.prev_span.end;
-        let effects = self.parse_effects();
+        let effects = self.parse_effects(false, false);
         let header_ends = (err_at, self.prev_span.end);
         let (mut reqs, mut ens) = self.parse_contracts(true);
         let body = if self.at(&TokKind::Match) {
@@ -458,7 +469,7 @@ impl Parser<'_> {
                 drain_typed(&mut pending, default_uint(), &mut out, mk_param);
             }
             if !pending.is_empty() && !use_fields && (self.eat(&TokKind::Colon) || self.starts_explicit_type()) {
-                let ty = self.parse_type();
+                let ty = self.parse_type_in(true);
                 drain_typed(&mut pending, ty, &mut out, mk_param);
                 self.maybe_parse_default(allow_defaults, &mut out);
                 self.eat(&TokKind::Comma);
@@ -468,7 +479,7 @@ impl Parser<'_> {
                 let (n, sp) = self.expect_ident("parameter name");
                 pending.push((n, use_fields, sp));
                 if self.eat(&TokKind::Colon) || self.starts_explicit_type() {
-                    let ty = self.parse_type();
+                    let ty = self.parse_type_in(true);
                     drain_typed(&mut pending, ty, &mut out, mk_param);
                     self.maybe_parse_default(allow_defaults, &mut out);
                 } else if allow_defaults && self.at(&TokKind::Eq) {

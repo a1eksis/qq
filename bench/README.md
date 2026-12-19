@@ -9,6 +9,7 @@ python3 -m doctest bench/measure.py
 python3 bench/query_session.py
 python3 bench/lsp_session.py
 python3 bench/cli_resources.py
+python3 bench/safety_report.py --qqc target/release/qqc
 python3 bench/test_roots.py --wasm
 python3 bench/fix_edits.py --stage0 target/release/qqc
 python3 bench/safety_matrix.py --both --strict -j 1
@@ -16,6 +17,7 @@ python3 bench/diff_fuzz.py --batches 1 --jobs 1
 ```
 
 - `QQ_STD=std ./bin/qq run bench/fuzz.qq -- 100` runs 100 seeded standard library checks.
+- `safety_report.py` compares `qq safety --json` and the live `safety` request against `audit`, `check` and `verify`. Unknown and assumed obligations can remain after a successful check.
 - `cli_resources.py` builds a temporary C11 compiler with allocation counters and checks normal and error exits. Set `CC` to choose the compiler. It defaults to Clang.
 - Add `--bench` to either session script for latency measurements. Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js.
 - `python3 bench/repro_check.py --strict` compares artifacts across build environments. It uses `strings`, `bin/qq`, `bin/qq-a64` and `target/release/qqc`.

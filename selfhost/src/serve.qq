@@ -6,13 +6,13 @@ _MAX_LINE=4096
 struct Session:
  sm tys.Sema
  plan query_cache.Plan
- check_out,sig Buf
+ check_out,safety_out,sig Buf
  valid bool
 
 Session.close() uses alloc mem:
  plan.close()
  close_checked(&sm)
- check_out.close(); sig.close()
+ check_out.close(); safety_out.close(); sig.close()
 
 // Keep the large tables allocated across revisions. Every index restarts at zero.
 _clear_checker(sm *tys.Sema) uses alloc mem:
@@ -64,22 +64,23 @@ Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io
    if valid || plan.mismatch==NO: break
    // A second mismatch means the prefix itself changed during the retry.
    plan.rewind(ctx,if i==0: plan.mismatch else: 0)
- check_out.clear(); sig.clear()
+ check_out.clear(); safety_out.clear(); sig.clear()
  valid
 
 // The checker expands default arguments in place. Context must see the original call.
-Session.check() uses alloc mem io:
- if check_out.len>0: return
+Session.check(report bool) uses alloc mem io:
+ if (report&&safety_out.len>0)||(!report&&check_out.len>0): return
  ctx=sm.ctx
  ctx.parsed_exprs=ctx.exprs.len
- chk.check_into(&sm,false,false,false,0)
+ if report: _=safety_report.report(&sm,true,&safety_out)
+ else: chk.check_into(&sm,false,false,false,0)
  ctx.parsed_exprs=0
  for i..ctx.original_calls.len:
   c=ctx.original_calls[ctx.original_calls.len-1-i]
   ctx.exprs[c.id].d=c.start
   ctx.exprs[c.id].ival=c.n
  ctx.original_calls.clear()
- autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out)
+ if !report: autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out)
  _clear_checker(&sm)
  plan.rewind(ctx,plan.edges.len)
 
@@ -110,23 +111,19 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) uses alloc mem io
   cap=str.parse_u64(_word(line,&pos)) !_ { 0 }
   bad=cap<4 || _word(line,&pos).len>0
  elif opt.len>0: bad=true
- if bad || !(op in "c","s","x") || (op=="x" && name.len==0):
-  _error(out,"expected c | s | x Name [-b N]")
+ if bad || !(op in "c","s","x","safety") || (op=="x" && name.len==0):
+  _error(out,"expected c | safety | s | x Name [-b N]")
   return
- if files.len==0:
-  ent,msg=project_entry(sp)
-  if msg.len>0 { _error(out,msg); return }
-  files.push(ent)
- else:
-  for i..files.len: files[i]=resolve_cli_file(sp,files[i])
+ msg=resolve_inputs(sp,files)
+ if msg.len>0 { _error(out,msg); return }
  ctx=sm.ctx
  if !refresh(files,sp,op=="s"):
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out)
   else: _error(out,"cannot load project")
   return
- if op=="c":
-  check()
-  out.push(check_out.as_str())
+ if op in "c","safety":
+  check(op=="safety")
+  out.push(if op=="c": check_out.as_str() else: safety_out.as_str())
  elif op=="s":
   if sig.len==0: sig.push(doc.format_sigs_ast(ctx,sigs.SigsOpts{no_deps=true lines=true roots=files.len}))
   _text(out,sig.as_str())

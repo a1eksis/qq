@@ -1,0 +1,96 @@
+/// One checked project, including dependencies. Unknown obligations are not proofs.
+import ast.*; import tys.*; import cli_aux.*
+
+struct Ops: calls, raw, casts, globals uint
+
+_ptr(sm *Sema,id uint) bool:
+ if id>=sm.einfo.len: return false
+ t=sm.einfo[id].ty
+ t<sm.tys.len&&sm.is_ptr(t)
+
+_mem_call(sm *Sema,id uint) bool:
+ e=sm.einfo[id]
+ if e.rk==RK_EXTERN: return true
+ if e.rk==RK_BUILTIN: return (pkg_audit.builtin_effects(e.r1)&EFF_MEM)!=0
+ if e.rk in RK_FN,RK_METHOD: return (safety_util.fn_eff(sm.fns[e.r1])&EFF_MEM)!=0
+ if e.rk==RK_IFACE_CALL: return (sm.imethods[sm.ifaces[e.r1].im_s+e.r2].eff&EFF_MEM)!=0
+ if e.ty>=sm.tys.len: return false
+ t=sm.tys[e.ty]
+ t.kind==K_CLOSURE&&(clos_eff(t)&EFF_MEM)!=0
+
+// Count typed operation sites, including concrete generic bodies. A cast can wrap another operation.
+_operations(sm *Sema) Ops:
+ ctx=sm.ctx; o=Ops{}
+ for id..ctx.exprs.len:
+  if id>=sm.einfo.len: break
+  ei=&sm.einfo[id]
+  if ei.mem_cast: o.casts++
+  if ei.rk==RK_GLOBAL: o.globals++
+  if ei.rk==RK_SLICE_PTR: o.raw++
+  ex=&ctx.exprs[id]; k=ex.kind
+  if k==EK_CALL:
+   if ex.a<sm.einfo.len&&_mem_call(sm,ex.a): o.calls++
+  elif k in EK_INDEX,EK_SLICE:
+   if _ptr(sm,ex.a): o.raw++
+  elif k==EK_BINARY&&(ex.a in BO_ADD,BO_SUB):
+   if _ptr(sm,ex.b)||_ptr(sm,ex.c): o.raw++
+  elif k==EK_ADDROF&&ex.a<sm.einfo.len&&safety_chk.is_packed_unaligned_field(sm,ex.a): o.raw++
+ for i..ctx.stmts.len:
+  st=&ctx.stmts[i]
+  if (st.kind==SK_INCDEC||st.kind==SK_ASSIGN&&(st.b in AO_ADD,AO_SUB))&&_ptr(sm,st.a): o.raw++
+ o
+
+report(sm *Sema,json bool,out *Buf) bool uses alloc mem io:
+ ctx=sm.ctx
+ a=audit.count(ctx)
+ chk.check_into(sm,true,false,false,0)
+ owners=0
+ for i..ctx.diags.len:
+  if ctx.diags[i].code in "E122","E123","E130","E132","E133","E134": owners++
+ checked=ctx.errs==0
+ v=verify.VerRes{}; ops=Ops{}
+ if checked:
+  ops=_operations(sm)
+  v=verify.run_verify(ctx,sm,verify.VerOpts{counts_only=true})
+ ok=checked&&v.disproved==0
+ blocks=a.trusted+a.arena
+ total=ops.calls+ops.raw+ops.casts+ops.globals
+ if json:
+  out.push(if ok: "{\"ok\":true" else: "{\"ok\":false")
+  out.push(f",\"unsafe_blocks\":{blocks},\"trust_arena\":{a.arena},\"uses_mem\":{a.uses_mem},\"extern\":{a.external},\"axioms\":{a.axioms}")
+  out.push(f",\"ownership_errors\":{owners},\"possible_leaks\":{ctx.warnings.len}")
+  if checked:
+   out.push(f",\"unchecked_operations\":{total},\"mem_calls\":{ops.calls},\"raw_pointer_ops\":{ops.raw},\"mem_casts\":{ops.casts},\"global_accesses\":{ops.globals}")
+   out.push(f",\"proved\":{v.proved},\"disproved\":{v.disproved},\"unresolved_obligations\":{v.unknown},\"assumed\":{v.assumed}")
+  else: out.push(",\"unchecked_operations\":null,\"unresolved_obligations\":null")
+  autofix.diagnostics_json(ctx,!checked,out)
+  out.push("}\n")
+ else:
+  out.push(f"trust={blocks} arena={a.arena} mem={a.uses_mem} extern={a.external} ownership_errors={owners} possible_leaks={ctx.warnings.len}")
+  if checked: out.push(f" unchecked={total} proved={v.proved} disproved={v.disproved} unknown={v.unknown} assumed={v.assumed}")
+  else: out.push(" verification=skipped")
+  out.push_byte('\n')
+ ok
+
+run(st,n uint) int uses io alloc mem:
+ use sp=pool.pool_new()
+ use files=vec.new<str>()
+ json=false; msg=""
+ for i in st..n:
+  a=os.argv(i)
+  if a=="--json": json=true
+  elif str.starts_with(a,"-"): msg=pool.join2(&sp,"qq safety: unknown flag ",a)
+  else: files.push(a)
+ if msg.len==0: msg=resolve_inputs(&sp,&files)
+ ctx=ctx_new(); defer close_ctx_srcs(&ctx)
+ ctx.quiet=json
+ use out=str.buf_new()
+ if msg.len>0: _=load.load_error(&ctx,msg)
+ if msg.len>0||!load.load_files(&ctx,&files):
+  if json { autofix.check_json(&ctx,true,0,"","",&out); io.print(out.as_str()) }
+  return if msg.len>0: 2 else: 1
+ sm=sema_new(&ctx)
+ ok=report(&sm,json,&out)
+ close_checked(&sm)
+ io.print(out.as_str())
+ if ok: 0 else: 1

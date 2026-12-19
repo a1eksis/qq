@@ -61,16 +61,16 @@ def check(qq, tmp):
         assert r.returncode == code and r.stderr.endswith("\nlive=0\n"), (args, r.returncode, r.stderr[-400:])
 
     hello = "examples/hello.qq"
-    for cmd in ("c", "sigs", "m", "map --json --dead", "doc", "v", "x main", "run -t interp"):
+    for cmd in ("c", "sigs", "m", "map --json --dead", "doc", "v", "safety --json", "x main", "run -t interp"):
         run(*cmd.split(), hello)
     for target in ("aarch64", "x64-linux", "wasm32", "c11"):
         run("build", "-t", target, "-o", tmp / "out", hello)
-    run("serve", hello, stdin="c\ns\nx main\n" * 3)
+    run("serve", hello, stdin="c\nsafety\ns\nx main\n" * 3)
     run("c", "--dead", ENTRY)
     bad = tmp / "bad.qq"
     for src in ("main(\n", "main(): bad\n"):
         bad.write_text(src)
-        for cmd in ("c", "sigs", "map", "doc", "verify", "run", "test"):
+        for cmd in ("c", "sigs", "map", "doc", "verify", "safety", "run", "test"):
             run(cmd, bad, code=1)
         run("build", "-o", tmp / "out", bad, code=1)
 

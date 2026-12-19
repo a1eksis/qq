@@ -3,7 +3,7 @@
 import ast.*; import tys.*; import verify_smt.*
 MAX_LOC = 64; MAX_RELS = 32; MAX_STEPS = 48
 
-struct VerOpts: brief, no_tests, json bool, smt_dir str
+struct VerOpts: brief, no_tests, json, counts_only bool, smt_dir str
 struct VerRes: proved, disproved, unknown, assumed uint, text str
 struct Ev: v Val, slot uint
 struct Rel: a, op, b uint
@@ -203,7 +203,16 @@ _havoc_mem(v *Ver, e *Env) { if !v.peek { _havoc_mask(v, e, v.addr_mask); e.over
 _havoc_mut(v *Ver, e *Env, w Walk) { _havoc_mask(v, e, w.mask); if w.mem { _havoc_mem(v, e) } elif w.mask != 0 { e.over = true } }
 _run_defers(v *Ver, e *Env, base uint) { if v.peek || e.dead || v.defers.len <= base { return }; i = v.defers.len; while i > base { i--; d = v.defers[i]; if d.is_use { _havoc_mem(v, e); if d.lid < e.nloc { _kill_loc(v, e, d.lid, false) } } else { w = Walk{want_mut=true}; _walk_blk(v.ctx, v.sm, d.s, d.n, &w, false); _havoc_mut(v, e, w) } } }
 
-_rec(v *Ver, e *Env, kind uint, ln uint, st uint, det str, eid uint, g SmtGoal) uses alloc mem { if v.peek || e.dead { return }; eff = if st == ST_DISPROVED && (e.over || e.br): ST_UNKNOWN else: st; el = eff == ST_PROVED && kind != OK_REQ && kind != OK_FFI; if v.track_elid && eid < v.elid.len && (kind in OK_DIV, OK_MOD, OK_BOUNDS) { if eff == ST_PROVED && v.elid[eid] == 0 { v.elid[eid] = 1; v.elid_trail.push(eid) } elif eff != ST_PROVED { v.elid[eid] = 2 } }; if !v.want_obs { return }; v.obs.push(Ob{=fn_name=v.fn_name line=ln kind status=eff detail=if eff == ST_DISPROVED: det else: ""}); if eff == ST_PROVED { v.proved++ } elif eff == ST_DISPROVED { v.disproved++ } elif eff == ST_UNKNOWN { v.unknown++ } else { v.assumed++ }; if el { v.elidable++ }; if v.opts.smt_dir.len > 0 && eff != ST_ASSUMED { g.dir = v.opts.smt_dir; g.fn_name = v.fn_name; g.fid = v.fid; g.kind = kind; g.idx = v.smt_idx; v.smt_idx++; v.smt_q.push(g); v.smt_ps.push(v.spc.len); v.smt_pn.push(v.pc.len); for i..v.pc.len { v.spc.push(v.pc[i]); v.spn.push(v.pn[i]); v.spv.push(v.pv[i]) } } }
+_rec(v *Ver, e *Env, kind uint, ln uint, st uint, det str, eid uint, g SmtGoal) uses alloc mem:
+ if v.peek || e.dead: return
+ eff = if st == ST_DISPROVED && (e.over || e.br): ST_UNKNOWN else: st
+ el = eff == ST_PROVED && kind != OK_REQ && kind != OK_FFI
+ if v.track_elid && eid < v.elid.len && (kind in OK_DIV, OK_MOD, OK_BOUNDS) { if eff == ST_PROVED && v.elid[eid] == 0 { v.elid[eid] = 1; v.elid_trail.push(eid) } elif eff != ST_PROVED { v.elid[eid] = 2 } }
+ if !v.want_obs: return
+ if !v.opts.counts_only: v.obs.push(Ob{=fn_name=v.fn_name line=ln kind status=eff detail=if eff == ST_DISPROVED: det else: ""})
+ if eff == ST_PROVED { v.proved++ } elif eff == ST_DISPROVED { v.disproved++ } elif eff == ST_UNKNOWN { v.unknown++ } else { v.assumed++ }
+ if el: v.elidable++
+ if v.opts.smt_dir.len > 0 && eff != ST_ASSUMED { g.dir = v.opts.smt_dir; g.fn_name = v.fn_name; g.fid = v.fid; g.kind = kind; g.idx = v.smt_idx; v.smt_idx++; v.smt_q.push(g); v.smt_ps.push(v.spc.len); v.smt_pn.push(v.pc.len); for i..v.pc.len { v.spc.push(v.pc[i]); v.spn.push(v.pn[i]); v.spv.push(v.pv[i]) } }
 _check_div(v *Ver, e *Env, eid uint, av Val, bv Val, ea uint, eb uint, rem bool, tid uint, ln uint) uses alloc mem:
  ty = v.sm.tys[tid]
  if ty.kind != K_INT { return }
@@ -452,10 +461,22 @@ run_verify(ctx *Ctx, sm *Sema, opts VerOpts) VerRes uses alloc mem io:
  for xi..sm.externs.len:
   ex = sm.externs[xi]
   if ex.req_n == 0 && ex.ens_n == 0 { continue }
+  if opts.counts_only { v.assumed+=ex.req_n+ex.ens_n; continue }
   cert_hash_ext(&h, ctx, ex)
   for j..ex.req_n { re = ctx.ids[ex.req_s + j]; v.obs.push(Ob{fn_name=ex.name line=ctx.exprs[re].line kind=OK_FFI status=ST_ASSUMED detail="extern req"}); v.assumed++ }
   for j..ex.ens_n { ee = ctx.ids[ex.ens_s + j]; v.obs.push(Ob{fn_name=ex.name line=ctx.exprs[ee].line kind=OK_FFI status=ST_ASSUMED detail="extern ens"}); v.assumed++ }
- for fid..sm.fns.len { f = sm.fns[fid]; if opts.no_tests && f.is_test { continue }; nm = if f.recv != NO: pool.join3(&ctx.sp, sm.recv_name(f.recv), ".", f.name) else: f.name; cert_hash_fn(&h, ctx, f, nm); _verify_fn(&v, fid, f, nm) }
+ for fid..sm.fns.len:
+  f=sm.fns[fid]
+  if opts.no_tests && f.is_test: continue
+  name=f.name
+  if !opts.counts_only:
+   if f.recv!=NO: name=pool.join3(&ctx.sp,sm.recv_name(f.recv),".",f.name)
+   cert_hash_fn(&h,ctx,f,name)
+  _verify_fn(&v,fid,f,name)
+ if opts.counts_only:
+  counts=VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed}
+  _ver_close(&v)
+  return counts
  if v.smt_q.len > 0:
   use tpc = vec.new<uint>(); use tpn = vec.new<bool>(); use tpv = vec.new<bool>()
   for i..v.smt_q.len { tpc.clear(); tpn.clear(); tpv.clear(); ps = v.smt_ps[i]; pl = v.smt_pn[i]; for j..pl { tpc.push(v.spc[ps + j]); tpn.push(v.spn[ps + j]); tpv.push(v.spv[ps + j]) }; smt_emit(ctx, sm, v.smt_q[i], &tpc, &tpn, &tpv) }

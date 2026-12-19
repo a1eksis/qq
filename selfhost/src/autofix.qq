@@ -153,8 +153,20 @@ _fix_str(sb *Buf, kind uint, arg str):
  sb.push(if kind == FX_ADD_EFF || kind == FX_MORE_EFF: "add_eff:" elif kind == FX_ADD_ERR: "add_err:" else: "add_try:")
  sigs.push_json_esc(sb, arg); sb.push_byte('"')
 
-check_json(ctx *Ctx,has_err bool,fixed_n uint,ds,preview str,sb *Buf) uses alloc mem:
- sb.push(if has_err: "{\"ok\":false" else: "{\"ok\":true")
+_diagnostic(ctx *Ctx,d Diag,sb *Buf) uses alloc mem:
+ fp = if d.file < ctx.files.len: ctx.files[d.file].path else: "<input>"
+ cd = if d.code.len > 0: d.code else: "E100"
+ sb.push("{\"code\":"); sigs.push_jstr(sb, cd)
+ sb.push(",\"file\":"); sigs.push_jstr(sb, fp)
+ sb.push(",\"line\":"); sb.push_u64(d.line); sb.push(",\"col\":"); sb.push_u64(d.col)
+ sb.push(",\"msg\":"); sigs.push_jstr(sb, d.msg)
+ if d.fix_kind != FX_NONE: _fix_str(sb, d.fix_kind, d.fix_arg)
+ elif d.suggest_end>0:
+  sb.push(",\"suggest\":{\"p\":["); sb.push_u64(d.fix_at); sb.push_byte(','); sb.push_u64(d.suggest_end)
+  sb.push("],\"s\":"); sigs.push_jstr(sb,d.fix_arg); sb.push_byte('}')
+ sb.push_byte('}')
+
+diagnostics_json(ctx *Ctx,has_err bool,sb *Buf) uses alloc mem:
  if ctx.diags.len > 0 || has_err:
   sb.push(",\"errors\":[")
   if ctx.diags.len == 0:
@@ -162,19 +174,18 @@ check_json(ctx *Ctx,has_err bool,fixed_n uint,ds,preview str,sb *Buf) uses alloc
   else:
    for i..ctx.diags.len:
     if i > 0: sb.push_byte(',')
-    d = ctx.diags[i]
-    fp = if d.file < ctx.files.len: ctx.files[d.file].path else: "<input>"
-    cd = if d.code.len > 0: d.code else: "E100"
-    sb.push("{\"code\":"); sigs.push_jstr(sb, cd)
-    sb.push(",\"file\":"); sigs.push_jstr(sb, fp)
-    sb.push(",\"line\":"); sb.push_u64(d.line); sb.push(",\"col\":"); sb.push_u64(d.col)
-    sb.push(",\"msg\":"); sigs.push_jstr(sb, d.msg)
-    if d.fix_kind != FX_NONE: _fix_str(sb, d.fix_kind, d.fix_arg)
-    elif d.suggest_end>0:
-     sb.push(",\"suggest\":{\"p\":["); sb.push_u64(d.fix_at); sb.push_byte(','); sb.push_u64(d.suggest_end)
-     sb.push("],\"s\":"); sigs.push_jstr(sb,d.fix_arg); sb.push_byte('}')
-    sb.push_byte('}')
+    _diagnostic(ctx,ctx.diags[i],sb)
   sb.push_byte(']')
+ if ctx.warnings.len>0:
+  sb.push(",\"warnings\":[")
+  for i..ctx.warnings.len:
+   if i>0: sb.push_byte(',')
+   _diagnostic(ctx,ctx.warnings[i],sb)
+  sb.push_byte(']')
+
+check_json(ctx *Ctx,has_err bool,fixed_n uint,ds,preview str,sb *Buf) uses alloc mem:
+ sb.push(if has_err: "{\"ok\":false" else: "{\"ok\":true")
+ diagnostics_json(ctx,has_err,sb)
  if fixed_n > 0 { sb.push(",\"fixed\":"); sb.push_u64(fixed_n) }
  if preview.len>0 { sb.push(",\"edits\":["); sb.push(preview); sb.push_byte(']') }
  if ds.len > 0 { sb.push(",\"dead\":"); sigs.push_jstr(sb, str.trim_right(ds)) }
@@ -186,6 +197,10 @@ render_check(ctx *Ctx, compact, as_json, has_err bool, fixed_n, fixed_f uint, dr
   check_json(ctx,has_err,fixed_n,ds,preview,&sb)
   io.print(sb.as_str()); sb.close()
   return
+ if ctx.quiet:
+  for i..ctx.warnings.len:
+   d=ctx.warnings[i]
+   safety_util.print_leak(ctx,d.file,d.line,d.col,d.msg)
  if compact:
   sb = str.buf_with_cap(128)
   i = 0

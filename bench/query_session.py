@@ -25,10 +25,10 @@ def session(qq, cwd, *entries):
 
         def request(line, fresh=False):
             if fresh:
-                args = ["c", "--json"] if line == "c" else line.split()
+                args = [line, "--json"] if line in ("c", "safety") else line.split()
                 one = subprocess.run([qq, *args, *entries], cwd=cwd, env=env, capture_output=True, timeout=15)
                 assert not one.stderr, (line, one.stderr[:500])
-                if line == "c":
+                if line in ("c", "safety"):
                     result = json.loads(one.stdout)
                     assert result["ok"] == (one.returncode == 0)
                     return result
@@ -187,7 +187,7 @@ def timings(qq, cwd, n):
              "edit dep": (dep, source, late, "c"),
              "edit dep x": (dep, source, late, "x pstmt.parse_block -b 2048")}
     with session(qq, cwd, ENTRY) as query:
-        for cmd in ("c", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
+        for cmd in ("c", "safety", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
             line = edits[cmd][3] if cmd in edits else cmd
             assert same(query, line)["ok"]
             live, cold = [], []

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Cross-check safety summaries against standalone checks, audit, verify and live edits."""
+import argparse
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+from query_session import ROOT, same, session
+
+OWNER = """struct Handle: n uint
+Handle.close(): n=0
+f():
+ x=Handle{1}
+"""
+MEM = """mut G uint=0
+readp(p *uint) uint uses mem:
+ G=load(p)
+ G
+count(p *uint) uint: trust {readp(p)}
+value(p *uint) uint: trust arena {load(p)}
+raw(p *uint,n uint) uint uses mem:
+ t=n as *uint
+ q=p+1
+ q++
+ q-=1
+ q[0]+t[1]
+"""
+
+
+def check(qq, seed, cwd):
+    env = dict(os.environ, QQ_STD=str(ROOT / "std"))
+    main, dep = cwd / "main.qq", cwd / "helper.qq"
+
+    def run(*args, exe=qq, code=0):
+        r = subprocess.run([exe, *args, main.name], cwd=cwd, env=env, capture_output=True, timeout=15)
+        assert r.returncode == code, (args, r.returncode, r.stdout[:500], r.stderr[:500])
+        if "--json" in args:
+            assert not r.stderr, (args, r.stderr[:500])
+            return json.loads(r.stdout)
+        return r.stdout, r.stderr
+
+    def report(src, code=0):
+        main.write_text(src)
+        data = run("safety", "--json", code=code)
+        assert data["ok"] == (code == 0), data
+        if seed:
+            assert run("safety", "--json", exe=seed, code=code) == data
+        if data.get("unchecked_operations") is None:
+            assert code == 1 and data["errors"]
+            return data
+        audit = run("audit", "--summary", "--json")
+        verify = run("verify", "--brief", "--json", code=code)
+        for key in ("trust_arena", "uses_mem", "extern", "axioms"):
+            assert data[key] == audit[key], (key, data, audit)
+        assert data["unsafe_blocks"] == audit["trust"] + audit["trust_arena"]
+        for key in ("proved", "disproved", "assumed"):
+            assert data[key] == verify[key], (key, data, verify)
+        assert data["unresolved_obligations"] == verify["unknown"]
+        parts = ("mem_calls", "raw_pointer_ops", "mem_casts", "global_accesses")
+        assert data["unchecked_operations"] == sum(data[k] for k in parts)
+        assert data["possible_leaks"] == len(data.get("warnings", []))
+        return data
+
+    d = report(MEM)
+    assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"]) == (2, 1, 2)
+    assert (d["mem_calls"], d["raw_pointer_ops"], d["mem_casts"], d["global_accesses"]) == (3, 5, 1, 2), d
+    d = report("get<T>(p *T) T: trust {load(p)}\nf(p *uint,b *byte) uint: get<uint>(p)+(get<byte>(b) as uint)\n")
+    assert d["unsafe_blocks"] == 1 and d["mem_calls"] == 2, d
+    assert report("bad(): assert(false)\n", 1)["disproved"] == 1
+    assert report("div(n uint) uint: 1/n\n")["unresolved_obligations"] == 1
+    d = report(OWNER)
+    assert d["possible_leaks"] == 1
+    warn, = d["warnings"]
+    assert (warn["code"], warn["file"], warn["line"], warn["col"]) == ("E131", "main.qq", 4, 2)
+    assert run("c", "--warn-leaks", "--json")["warnings"] == [warn]
+    for command in (("c", "--warn-leaks"), ("check", "--warn-leaks"), ("safety",)):
+        out, err = run(*command)
+        assert err.count(b"warning[E131]") == 1
+        if command == ("safety",):
+            assert b"possible_leaks=1" in out
+    assert report(OWNER + " x.close()\n")["possible_leaks"] == 0
+    d = report(OWNER + " x.close()\n x.close()\n", 1)
+    assert d["ownership_errors"] == 1 and d["errors"][0]["code"] == "E123", d
+    assert d["unchecked_operations"] is None and d["unresolved_obligations"] is None
+    d = report('f() uses alloc:\n use b=str.buf_new()\n s=b.as_str()\n b.push("abc")\n _=s.len\n', 1)
+    assert d["ownership_errors"] == 1 and d["errors"][0]["code"] == "E130", d
+    report("f(\n", 1)
+    main.unlink()
+    assert run("safety", "--json", code=1)["errors"][0]["code"] == "E001"
+
+    for args in (["--json"], ["--bad", "--json"]):
+        p = subprocess.run([qq, "safety", *args], cwd=cwd, env=env, capture_output=True, timeout=10)
+        assert p.returncode == 2 and not p.stderr, p
+        assert json.loads(p.stdout)["errors"][0]["code"] == "E001"
+
+    main.write_text("answer(n uint=1) uint: n\nmain(): assert(helper.value()==answer())\n")
+    dep.write_text("value() uint: 1\n")
+    with session(qq, cwd, main.name) as query:
+        clean = same(query, "c", "safety", "x main", "s", "safety")
+        assert clean["ok"] and clean["possible_leaks"] == 0
+        dep.write_text("value() uint: 1\n" + OWNER)
+        assert same(query, "safety", "c", "safety")["possible_leaks"] == 1
+        dep.write_text("value(\n")
+        assert not same(query, "safety", "c")["ok"]
+        dep.write_text("value() uint: 1\n")
+        assert same(query, "x main", "safety") == clean
+        main.write_text(MEM)
+        assert same(query, "safety", "s", "c", "safety")["unchecked_operations"] == 11
+        assert not query("safety unknown")["ok"]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        check(args.qq.resolve(), args.qqc and args.qqc.resolve(), Path(tmp))
+    print("safety report checks passed")

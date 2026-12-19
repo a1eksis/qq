@@ -129,7 +129,7 @@ _Keys.close() uses alloc { ids.close(); parts.close() }
 
 _Keys._add(ps str,off,parent,kind uint) ?uint:
  // A single key needs no hash allocation.
- if parts.len==0 { parts.push(_Key{parent=parent off=off len=ps.len-off kind=kind}); return 1 }
+ if parts.len==0 { parts.push(_Key{=parent off len=ps.len-off =kind}); return 1 }
  if ids.len==0:
   k=parts.get(0); ids.set(str.hash(ps[k.off..k.off+k.len])^k.parent,1)
  seg=ps[off..]; h=str.hash(seg)^parent
@@ -143,7 +143,7 @@ _Keys._add(ps str,off,parent,kind uint) ?uint:
   if kind==TK_ARRAY_TABLE&&k.kind==TK_ARRAY_TABLE: break
   if k.kind!=_IMPLICIT||kind==TK_ARRAY_TABLE: return none
   k.kind=kind; parts.set(id-1,k); return id
- parts.push(_Key{parent=parent off=off len=seg.len kind=kind})
+ parts.push(_Key{=parent off len=seg.len =kind})
  ids.set(h,parts.len); parts.len
 
 _Keys._read(s str,p *uint,pool *str.Buf,parent,kind uint) ?uint:
@@ -203,7 +203,7 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
     if i==start: return false
     *p=i
    _Span{off=start len=*p-start borrowed=true}
-  if out=fields: out.push(_Entry{off=ko len=kl val=val})
+  if out=fields: out.push(_Entry{off=ko len=kl =val})
   if !_space(s,p,ln,arr)||*p>=s.len: return false
   if s[*p]==end: break
   if s[*p]!=',': return false
@@ -230,7 +230,7 @@ _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool:
    pos++
    if arr { if pos>=src.len||src[pos]!=']': return false; pos++ }
    cur_so=start; cur_sl=pool.len-start
-   items.push(Item{kind=kind sec_off=start sec_len=cur_sl key_off=0 key_len=0 val_off=0 val_len=0 line=start_ln has_sec=true})
+   items.push(Item{=kind sec_off=start sec_len=cur_sl line=start_ln has_sec=true})
   else:
    id=keys._read(src,&pos,pool,section,TK_KV) else return false
    if pos>=src.len||src[pos]!='=': return false
@@ -272,7 +272,7 @@ parse(src str) Doc!badtoml uses alloc:
  str.is_utf8(src) else badtoml
  items=vec.new<Item>(); pool=str.buf_new()
  if !_parse_into(src,&items,&pool) { items.close(); pool.close(); fail badtoml }
- Doc{items=items pool=pool}
+ Doc{=items pool}
 
 /// Returned text borrows the input or pool. Keep both intact while using the result.
 /// Unquotes a single TOML basic `"..."` or literal `'...'` string.
@@ -338,50 +338,44 @@ parse_inline_table(raw str,out *vec.Vec<Kv>,pool *str.Buf)!badtoml uses alloc:
  pool_s=pool.len
  if !_tbl_into(raw,out,pool) { pool.truncate(pool_s); fail badtoml }
 
-_is_bad(s str) bool:
- d=parse(s) !badtoml: return true
- d.close(); false
+_is_bad(s str) bool { use _=parse(s) !badtoml: return true; false }
 
 test "toml manifest, lockfile, arrays, inline tables, and errors":
  src="# qq.toml\nname = \"qqc\"\nversion = '0.2.0' # lit\nport = 8080\nok = true\nmsg = \"hi\\n#notcomment\\t\\\"q\\\"\"\n\n[deps]\nhttp = { ver = \"1.0.0\", path = \"../x\", opt = true }\n\"quoted.k\" = \"v\"\n\n[[pkg]]\nname = \"net\"\ntags = [\"a\", \"b\\nc\", 'd',]\n"
- d=parse(src)?
- assert((d.get("","name") ?? "")=="qqc"&&(d.get("","version") ?? "")=="0.2.0")
- assert((d.get("","port") ?? "")=="8080"&&(d.get("","ok") ?? "")=="true")
+ use d=parse(src)?
+ assert((d.get("","name") ?? "")=="qqc"&&(d.get("","version") ?? "")=="0.2.0"&&(d.get("","port") ?? "")=="8080"&&(d.get("","ok") ?? "")=="true")
  assert((d.get("","msg") ?? "")=="hi\n#notcomment\t\"q\""&&(d.get("deps","quoted.k") ?? "")=="v")
- pool=str.buf_new(); kvs=vec.new<Kv>()
+ use pool=str.buf_new(); use kvs=vec.new<Kv>()
  parse_inline_table(d.get("deps","http") ?? "",&kvs,&pool)?
- assert(kvs.len==3&&kvs.get(0).key=="ver"&&kvs.get(0).val=="1.0.0")
- assert(kvs.get(1).key=="path"&&kvs.get(1).val=="../x"&&kvs.get(2).key=="opt"&&kvs.get(2).val=="true")
- kvs.close(); pool.close()
- ap=str.buf_new(); arr=vec.new<str>()
+ assert(kvs.len==3&&kvs.get(0).key=="ver"&&kvs.get(0).val=="1.0.0"&&kvs.get(1).key=="path"&&kvs.get(1).val=="../x"&&kvs.get(2).key=="opt"&&kvs.get(2).val=="true")
+ use ap=str.buf_new(); use arr=vec.new<str>()
  parse_str_array(d.get("pkg","tags") ?? "",&arr,&ap)?
- assert(arr.len==3&&arr.get(0)=="a"&&arr.get(1)=="b\nc"&&arr.get(2)=="d"); arr.close(); ap.close()
+ assert(arr.len==3&&arr.get(0)=="a"&&arr.get(1)=="b\nc"&&arr.get(2)=="d")
  found_at=false
  for i..d.len(): if d.kind(i)==TK_ARRAY_TABLE&&d.section(i)=="pkg": found_at=true
- assert(found_at); d.close()
+ assert(found_at)
  assert(_is_bad("[]")&&_is_bad("[[]]")&&_is_bad("[a")&&_is_bad("[[a]")&&_is_bad("[a]]"))
  assert(_is_bad("[a.]")&&_is_bad("[.a]")&&_is_bad("= 1")&&_is_bad("k")&&_is_bad("k ="))
  assert(_is_bad("k = \"unterm")&&_is_bad("k = 'unterm")&&_is_bad("k = \"a\\xb\""))
  assert(_is_bad("k = [1, 2")&&_is_bad("k = { a = 1")&&_is_bad("k = { a = 1\n}"))
  assert(_is_bad("k = \"a\" junk")&&_is_bad("k = \"a\nb\""))
- du=parse("u = \"\\u0041\\u00e9\\u2603\\U0001F600\\u0000\"\n\"\\u006b\" = \"ok\"\n")?
+ use du=parse("u = \"\\u0041\\u00e9\\u2603\\U0001F600\\u0000\"\n\"\\u006b\" = \"ok\"\n")?
  wantu byte[11] = [0x41,0xc3,0xa9,0xe2,0x98,0x83,0xf0,0x9f,0x98,0x80,0x00]
- assert((du.get("","u") ?? "")==wantu[0..11] as str&&(du.get("","k") ?? "")=="ok"); du.close()
- assert(_is_bad("k = \"\\uD800\"")&&_is_bad("k = \"\\uDFFF\"")&&_is_bad("k = \"\\U00110000\""))
- assert(_is_bad("k = \"\\u12\"")&&_is_bad("k = \"\\u00GG\"")&&_is_bad("k = \"\\U0001F60\""))
+ assert((du.get("","u") ?? "")==wantu[0..11] as str&&(du.get("","k") ?? "")=="ok")
+ assert(_is_bad("k = \"\\uD800\"")&&_is_bad("k = \"\\uDFFF\"")&&_is_bad("k = \"\\U00110000\"")&&_is_bad("k = \"\\u12\"")&&_is_bad("k = \"\\u00GG\"")&&_is_bad("k = \"\\U0001F60\""))
  // [""] cannot spoof root "", duplicate keys rejected, quoted vs dotted keys distinguished, escapes in arrays, bare \r and 0x7f rejected.
- de=parse("name = \"root\"\n\"a.b\" = \"q\"\na.b = \"d\"\n[\"\"]\nname = \"spoof\"\n")?
- assert((de.get("","name") ?? "")=="root"&&(de.get("","a.b") ?? "")=="q"&&(de.get("a","b") ?? "")=="d"); de.close()
- de2=parse("[\"\"]\nk = \"v\"\n")?; if _=de2.get("","k") { assert(false) }; de2.close()
- da=parse("[[pkg]]\nname = \"a\"\n[[pkg]]\nname = \"b\"\n")?; assert(da.len()==4); da.close()
+ use de=parse("name = \"root\"\n\"a.b\" = \"q\"\na.b = \"d\"\n[\"\"]\nname = \"spoof\"\n")?
+ assert((de.get("","name") ?? "")=="root"&&(de.get("","a.b") ?? "")=="q"&&(de.get("a","b") ?? "")=="d")
+ use de2=parse("[\"\"]\nk = \"v\"\n")?; if _=de2.get("","k") { assert(false) }
+ use da=parse("[[pkg]]\nname = \"a\"\n[[pkg]]\nname = \"b\"\n")?; assert(da.len()==4)
  assert(_is_bad("k = 1\nk = 2\n")&&_is_bad("k = 1\n\"k\" = 2\n")&&_is_bad("a.b = 1\n[a]\nb = 2\n")&&_is_bad("a = 1\na.b = 2\n"))
  assert(_is_bad("[a]\nk = 1\nk = 2\n")&&_is_bad("[[p]]\nk = 1\nk = 2\n")&&_is_bad("[a]\nx = 1\n[a]\ny = 2\n"))
  assert(_is_bad("k = [\"\\x41\"]\n")&&_is_bad("k = [\"\\uD800\"]\n")&&_is_bad("k = { a = \"\\q\" }\n"))
  assert(_is_bad("k = 1\r")&&_is_bad("k = 1\rname = 2\n")&&_is_bad("k = \"a\x7fb\"\n")&&_is_bad("k = 'a\x7fb'\n")&&_is_bad("# bad\x7f\nk = 1\n"))
- dcrlf=parse("k = \"ok\"\r\n[t]\r\nv = 1\r\n")?; assert((dcrlf.get("","k") ?? "")=="ok"&&(dcrlf.get("t","v") ?? "")=="1"); dcrlf.close()
- ip=str.buf_new(); ik=vec.new<Kv>(); it_bad=false; ip.push("keep")
+ use dcrlf=parse("k = \"ok\"\r\n[t]\r\nv = 1\r\n")?; assert((dcrlf.get("","k") ?? "")=="ok"&&(dcrlf.get("t","v") ?? "")=="1")
+ use ip=str.buf_new(); use ik=vec.new<Kv>(); it_bad=false; ip.push("keep")
  parse_inline_table("{ a = 1, \"a\" = 2 }",&ik,&ip) !badtoml: it_bad=true
- assert(it_bad&&ik.len==0&&ip.as_str()=="keep"); ip.close(); ik.close()
+ assert(it_bad&&ik.len==0&&ip.as_str()=="keep")
 
 test "toml key scopes and utf8":
  assert(_is_bad("x=1\n[x]")&&_is_bad("[x]\n[[x]]")&&_is_bad("[[x]]\n[x]")&&_is_bad("x=[]\n[[x]]"))

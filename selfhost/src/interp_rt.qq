@@ -38,18 +38,13 @@ struct Vm:
  heap_live Vec<byte>
  ro_map map.StrMap
  fds, socks Vec<int>
- fn_lay_s, fn_lay_n, fn_lay_sz, lay_offs, astack Vec<uint>
+ fn_lay_s, fn_lay_n, fn_lay_sz, lay_offs, expr_off, astack Vec<uint>
  addr_taken Vec<byte>
  clean Vec<Cleanup>
  stdout, stderr Buf
 
-is_scalar(sm *Sema, ty uint) bool:
- if ty == NO || ty == T_ERR || ty == T_VOID || ty == T_BOOL: return true
- t = sm.tys[ty]
- if t.kind == K_INT || t.kind == K_FLOAT || t.kind == K_PTR || t.kind == K_FNPTR: return true
- t.kind == K_ENUM && !sm.enums[t.a].is_tagged
-
-has_sret(sm *Sema, ty uint) bool: !is_scalar(sm, ty) && ty != T_VOID
+is_scalar(sm *Sema, ty uint) bool: bk_util.is_scalar(sm, ty)
+has_sret(sm *Sema, ty uint) bool: bk_util.has_sret(sm, ty)
 trap(vm *Vm, c uint) { if vm.flow == FL_NONE { vm.flow = FL_TRAP; vm.code = c } }
 step_n(vm *Vm, n uint) { if n > vm.max_steps || vm.steps > vm.max_steps - n { vm.steps = vm.max_steps; trap(vm, TRAP_LIMIT) } else { vm.steps += n } }
 step(vm *Vm) { step_n(vm, 1) }
@@ -106,14 +101,7 @@ wr_u8(vm *Vm, addr, v uint) uses mem:
  if vm.flow != FL_NONE: return
  p[0] = (v & 0xff) as byte
 
-norm_val(sm *Sema, v, ty uint) uint:
- t = sm.tys[ty]
- if t.kind == K_BOOL: return if v != 0: 1 else: 0
- if t.kind == K_INT:
-  if t.a == 8: return if t.flag: ((v as i8) as int) as uint else: v & 0xff
-  if t.a == 16: return if t.flag: ((v as i16) as int) as uint else: v & 0xffff
-  if t.a == 32: return if t.flag: ((v as i32) as int) as uint else: v & 0xffffffff
- v
+norm_val(sm *Sema, v, ty uint) uint: bk_util.norm_const(v, sm.tys[ty])
 
 rd_scalar(vm *Vm, addr, ty uint) uint uses mem:
  sz = vm.sm.ty_size(ty)
@@ -168,7 +156,7 @@ vm_new(sm *Sema, argv []str, allow_os bool) Vm uses alloc mem:
   chunks=vec.new<Chunk>() heap_live=vec.new<byte>()
   ro_map=map.str_new() fds=vec.new<int>() socks=vec.new<int>()
   fn_lay_s=vec.with_cap<uint>(sm.fns.len) fn_lay_n=vec.with_cap<uint>(sm.fns.len) fn_lay_sz=vec.with_cap<uint>(sm.fns.len)
-  lay_offs=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.with_cap<byte>(sm.fns.len) clean=vec.new<Cleanup>()
+  lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.with_cap<byte>(sm.fns.len) clean=vec.new<Cleanup>()
   stdout=str.buf_new() stderr=str.buf_new()
  }
  for _i..sm.fns.len { vm.fn_lay_s.push(NO); vm.fn_lay_n.push(0); vm.fn_lay_sz.push(0); vm.addr_taken.push(0) }
@@ -211,7 +199,7 @@ vm_close(vm *Vm) uses alloc io mem:
  interp_net.close_all_socks(vm)
  free(vm.mem)
  vm.glob_off.close(); vm.ca_off.close(); vm.argv_p.close(); vm.argv_n.close(); vm.ro_map.close(); vm.fds.close(); vm.socks.close()
- vm.fn_lay_s.close(); vm.fn_lay_n.close(); vm.fn_lay_sz.close(); vm.lay_offs.close()
+ vm.fn_lay_s.close(); vm.fn_lay_n.close(); vm.fn_lay_sz.close(); vm.lay_offs.close(); vm.expr_off.close()
  vm.astack.close(); vm.addr_taken.close(); vm.clean.close(); vm.chunks.close(); vm.heap_live.close()
 
 /// Formats IEEE-754 f64 bits matching C `printf("%.15g", v)`.

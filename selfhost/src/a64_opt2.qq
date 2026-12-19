@@ -1,160 +1,7 @@
-/// Round-6a AArch64 optimizations: in-place `stur`/`ldur` STLF forwarding peephole,
-/// frameless leaf verifier, pure 64-bit add reassociation, and spilled param shuffle.
+/// Round-6a AArch64 optimizations: frameless leaf verifier, pure 64-bit add reassociation,
+/// spilled param shuffle, 4x scalar reduction unrolling, and direct-branch / jump-table match.
 
 import a64_gen.*; import a64_asm.*; import ast.*
-
-_sext(v, bits uint) int { sh = 64 - bits; ((v << sh) as int) >> sh }
-
-// Returns: 0 = no-op, 1 = writes `rd`, 2 = writes `rd` and `rt2`, 3 = clear all cached slots.
-_classify(w uint) uint:
- g5 = (w >> 25) & 15
- if g5 == 8 || g5 == 9 { b = w & 0x1f800000; return if b == 0x11000000 || b == 0x12800000 || b == 0x12000000 || b == 0x13000000 || (w & 0x1f000000) == 0x10000000 || (w & 0x1fa00000) == 0x13800000: 1 else: 3 }
- if g5 == 5 || g5 == 13: return if (w & 0x1f000000) == 0x0a000000 || (w & 0x1f200000) == 0x0b000000 || (w & 0x1fe00000) == 0x0b200000 || (w & 0x1fe00800) == 0x1a800000 || (w & 0x1fe00000) == 0x1ac00000 || (w & 0x5fe00000) == 0x5ac00000 || (w & 0x1f000000) == 0x1b000000: 1 else: 3
- if (g5 & 5) == 4: return if (w & 0x00c00000) != 0 && ((w & 0x3f000000) == 0x39000000 || (w & 0x3f200c00) == 0x38200800 || (w & 0x3f200c00) == 0x38000000): 1 elif (w & 0x3fc00000) == 0x29400000: 2 else: 3
- if w == 0xd503201f || (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000: 0 else: 3
-
-_clear_v(sv *uint, vany, rmask *uint):
- if *vany != 0 { trust { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0 }; *vany = 0; *rmask = 0 }
-
-_kill_r(sb *byte, sv *uint, vany, rmask *uint, r uint):
- if r == 29 { _clear_v(sv, vany, rmask); return }
- if r >= 31: return
- rb_bit = (1 as uint) << r
- if (*rmask & rb_bit) == 0: return
- *rmask ^= rb_bit
- rb = r as byte; va = *vany
- for wi..4:
-  if (va & ((1 as uint) << wi)) == 0: continue
-  v = trust { sv[wi] }; rem = v; base = wi << 6
-  while rem != 0:
-   k = ctz(rem); rem &= rem - 1
-   if (trust { sb[base + k] } & 31) == rb: v ^= (1 as uint) << k
-  trust { sv[wi] = v }
-  if v == 0: va ^= (1 as uint) << wi
- *vany = va
-
-/// In-place 1-for-1 intra-block forwarding of 8B-aligned 64/32/8-bit `str`/`ldr [x29, #off]` (`0..2040B`)
-/// and redundant `mov`/`uxtb` elimination. Never deletes/shifts words; clears state at branch targets & fixups.
-peep_fn(a *Asm, ts *Vec<uint>, pb *Vec<byte>, fn_start, sf uint) uses alloc mem:
- if a.words.len <= fn_start + 1: return
- n = a.words.len - fn_start
- nw = (n + 63) >> 6
- if ts.cap < nw: ts.reserve(nw - ts.len)
- ts.len = nw
- wp = trust { (a.words.ptr as uint + fn_start * 4) as *word }
- tp = ts.ptr
- trust { for _k..nw: tp[_k] = 0 }
- has_work = false; has_z8 = false; pm1 = 0 as uint
- for i..n:
-  w = trust { wp[i] as uint }
-  if (w & 0x3fc003e0) == 0x394003a0 { has_work = true; pm1 = 0; continue }
-  if (w & 0xfffffc00) == 0x53001c00 && (w & 31) == ((w >> 5) & 31) { has_work = true; has_z8 = true; pm1 = 0; continue }
-  if (w & 0xffe0ffe0) == 0xaa0003e0:
-   d1 = w & 31; s1 = (w >> 16) & 31
-   if d1 < 31 && s1 < 31:
-    if d1 == s1 { has_work = true }
-    elif pm1 != 0 { d0 = (pm1 >> 5) - 1; s0 = pm1 & 31; if (d1 == s0 && s1 == d0) || (d1 == d0 && s1 == s0) || s1 == d0 { has_work = true } }
-    pm1 = if d1 == 29: 0 else: ((d1 + 1) << 5) | s1
-   else: pm1 = 0
-   continue
-  pm1 = 0
-  if (w & 0x18000000) == 0x10000000:
-   d = 0 as int; is_br = false
-   if (w & 0x7c000000) == 0x14000000 { d = _sext(w & 0x03ffffff, 26); is_br = true }
-   elif (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 { d = _sext((w >> 5) & 0x7ffff, 19); is_br = true }
-   elif (w & 0x7e000000) == 0x36000000 { d = _sext((w >> 5) & 0x3fff, 14); is_br = true }
-   elif (w & 0x9f000000) == 0x10000000 { d = _sext((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3), 21) >> 2; is_br = true }
-   if is_br:
-    t = (i as int) + d
-    if t >= 0 && (t as uint) < n { u = t as uint; trust { tp[u >> 6] |= (1 as uint) << (u & 63) } }
- if !has_work: return
- for fi in sf..a.fixups.len:
-  fx = a.fixups[fi]
-  if fx.idx >= fn_start && fx.idx < fn_start + n:
-   u = fx.idx - fn_start
-   trust { tp[u >> 6] |= (1 as uint) << (u & 63) }
-   if (fx.kind == FX_RO || fx.kind == FX_GLOB || fx.kind == FX_FNADDR) && u + 1 < n:
-    u2 = u + 1; trust { tp[u2 >> 6] |= (1 as uint) << (u2 & 63) }
- wp = trust { (a.words.ptr as uint + fn_start * 4) as *word }
- sv uint[4] = [0, 0, 0, 0]; sb = pb.ptr
- vany = 0 as uint; rmask = 0 as uint; pmov = 0 as uint; z8 = 0 as uint
- for i..n:
-  if vany != 0 || pmov != 0 || z8 != 0:
-   mw = trust { tp[i >> 6] }
-   if (mw & ((1 as uint) << (i & 63))) != 0 { _clear_v(sv.ptr, &vany, &rmask); pmov = 0; z8 = 0 }
-  w = trust { wp[i] as uint }
-  op_fp = w & 0x3fc003e0
-  if op_fp == 0x390003a0:
-   pmov = 0; sz = w >> 30; boff = ((w >> 10) & 0xfff) << sz; rt = w & 31
-   if boff < 2048:
-    si = boff >> 3; wi = si >> 6; sbit = (1 as uint) << (si & 63)
-    if sz != 1 && (boff & 7) == 0:
-     wt = if sz == 3: 0 elif sz == 2: 1 else: 2
-     trust { sb[si] = ((wt << 5) | rt) as byte }; sv[wi] |= sbit; vany |= (1 as uint) << wi
-     if rt < 31: rmask |= (1 as uint) << rt
-    else { sv[wi] &= ~sbit; if sv[wi] == 0: vany &= ~((1 as uint) << wi) }
-  elif op_fp == 0x394003a0:
-   pmov = 0; sz = w >> 30; boff = ((w >> 10) & 0xfff) << sz; rt = w & 31
-   if sz != 1 && boff < 2048 && (boff & 7) == 0:
-    si = boff >> 3; wi = si >> 6; sbit = (1 as uint) << (si & 63)
-    wt = if sz == 3: 0 elif sz == 2: 1 else: 2
-    hit = false
-    if (sv[wi] & sbit) != 0 && rt < 31:
-     ent = trust { sb[si] } as uint; cw = ent >> 5; cr = ent & 31
-     if cw <= wt:
-      hit = true
-      if cr == 31 { trust { wp[i] = (0xd2800000 | rt) as word }; _kill_r(sb, sv.ptr, &vany, &rmask, rt) }
-      elif wt == 0:
-       trust { wp[i] = (if rt == cr: 0xd503201f else: 0xaa0003e0 | (cr << 16) | rt) as word }
-       if rt != cr { _kill_r(sb, sv.ptr, &vany, &rmask, rt); if rt != 29 { pmov = ((rt + 1) << 5) | cr } }
-      elif wt == 1 { trust { wp[i] = (0x2a0003e0 | (cr << 16) | rt) as word }; _kill_r(sb, sv.ptr, &vany, &rmask, rt) }
-      else { trust { wp[i] = (if rt == cr && (z8 & ((1 as uint) << cr)) != 0: 0xd503201f else: 0x53001c00 | (cr << 5) | rt) as word }; _kill_r(sb, sv.ptr, &vany, &rmask, rt) }
-    if !hit:
-     if rt == 29 { _clear_v(sv.ptr, &vany, &rmask) }
-     elif rt < 31 { if vany != 0: _kill_r(sb, sv.ptr, &vany, &rmask, rt); trust { sb[si] = ((wt << 5) | rt) as byte }; sv[wi] |= sbit; vany |= (1 as uint) << wi; rmask |= (1 as uint) << rt }
-   elif vany != 0: _kill_r(sb, sv.ptr, &vany, &rmask, rt)
-   if has_z8 { if rt == 29 { z8 = 0 } elif rt < 31 { if sz == 0 { z8 |= (1 as uint) << rt } else { z8 &= ~((1 as uint) << rt) } } }
-  elif (w & 0xffe0ffe0) == 0xaa0003e0:
-   d1 = w & 31; s1 = (w >> 16) & 31
-   if d1 < 31 && s1 < 31:
-    if d1 == s1: trust { wp[i] = 0xd503201f as word }
-    elif pmov != 0:
-     d0 = (pmov >> 5) - 1; s0 = pmov & 31
-     if (d1 == s0 && s1 == d0) || (d1 == d0 && s1 == s0): trust { wp[i] = 0xd503201f as word }
-     elif s1 == d0 && d1 != d0 && d1 != s0:
-      trust { wp[i] = (0xaa0003e0 | (s0 << 16) | d1) as word }
-      if vany != 0: _kill_r(sb, sv.ptr, &vany, &rmask, d1)
-      pmov = if d1 == 29: 0 else: ((d1 + 1) << 5) | s0
-     else { if vany != 0: _kill_r(sb, sv.ptr, &vany, &rmask, d1); pmov = if d1 == 29: 0 else: ((d1 + 1) << 5) | s1 }
-    else { if vany != 0: _kill_r(sb, sv.ptr, &vany, &rmask, d1); pmov = if d1 == 29: 0 else: ((d1 + 1) << 5) | s1 }
-   else { pmov = 0; if vany != 0 && d1 < 31: _kill_r(sb, sv.ptr, &vany, &rmask, d1) }
-   if has_z8 { if d1 == 29 { z8 = 0 } elif d1 < 31 { if s1 == 31 || (z8 & ((1 as uint) << s1)) != 0 { z8 |= (1 as uint) << d1 } else { z8 &= ~((1 as uint) << d1) } } }
-  elif w == 0xd503201f: continue
-  elif has_z8 && (w & 0xfffffc00) == 0x53001c00:
-   pmov = 0; rd = w & 31; rn = (w >> 5) & 31
-   if rd == rn && rd < 31 && (z8 & ((1 as uint) << rd)) != 0: trust { wp[i] = 0xd503201f as word }
-   else:
-    if vany != 0: _kill_r(sb, sv.ptr, &vany, &rmask, rd)
-    if rd == 29: z8 = 0 elif rd < 31: z8 |= (1 as uint) << rd
-  else:
-   pmov = 0
-   if vany != 0 || has_z8:
-    if (w & 0x7c000000) == 0x14000000 { _clear_v(sv.ptr, &vany, &rmask); z8 = 0; continue }
-    if (w & 0xff000010) == 0x54000000 || (w & 0x7c000000) == 0x34000000: continue
-    k = _classify(w)
-    if k == 1:
-     rd = w & 31
-     if vany != 0 { if rd == 29 { _clear_v(sv.ptr, &vany, &rmask) } elif rd < 31 && (rmask & ((1 as uint) << rd)) != 0: _kill_r(sb, sv.ptr, &vany, &rmask, rd) }
-     if has_z8:
-      if rd == 29: z8 = 0
-      elif rd < 31:
-       is_z8 = (w & 0xffc00000) == 0x39400000 || (w & 0xffe00c00) == 0x38600800 || (w & 0xffe00c00) == 0x38400000 || ((w & 0xffff0000) == 0x92400000 && ((w >> 10) & 63) <= 7) || ((w & 0xffe00000) == 0xd2800000 && ((w >> 5) & 0xffff) <= 0xff) || (w & 0xffff0fe0) == 0x9a9f07e0
-       if is_z8: z8 |= (1 as uint) << rd else: z8 &= ~((1 as uint) << rd)
-    elif k == 2:
-     r1 = w & 31; r2 = (w >> 10) & 31
-     if vany != 0 { _kill_r(sb, sv.ptr, &vany, &rmask, r1); _kill_r(sb, sv.ptr, &vany, &rmask, r2) }
-     if has_z8 { if r1 == 29 || r2 == 29 { z8 = 0 } else { if r1 < 31 { z8 &= ~((1 as uint) << r1) }; if r2 < 31 { z8 &= ~((1 as uint) << r2) } } }
-    elif k == 3 { _clear_v(sv.ptr, &vany, &rmask); z8 = 0 }
 
 /// True if emitted code `sw..` / fixups `sf..` contains no call fixup or `bl`/`blr` branch.
 frameless_ok(a *Asm, sw, sf uint) bool:
@@ -216,9 +63,9 @@ shuffle_params_spill(g *AGen, fid uint, has_sret bool, nslots uint) uses alloc m
   ld64_fp(g, 15, g.scr[rb + sl]); sl++
   if is_sp_param(g, i): a64_opt3.load_sp_param(g, i, 15)
   elif is_ptr_param(g, i): st_ptr_param(g, i, 15)
-  elif is_scalar(g.sm, pt): st_loc(g, 15, i, pt)
+  elif is_scalar(g.sm, pt): st_param_loc(g, 15, i, pt)
   else { fp_addr(g, 14, g.loc_off[i]); emit_copy(g, 14, 15, g.sm.ty_size(pt)) }
- g.scr.len = rb; g.tcur = m_raw
+ g.scr.len = rb; reset_tmp(g, m_raw)
 
 // --- 4x scalar accumulator unrolling for pure counted integer reduction loops ---
 _u4_uses(sm *tys.Sema, id, bad uint) bool uses mem:
@@ -420,8 +267,86 @@ emit_br_list(g *AGen, cond uint, on_true bool) uses alloc mem:
   if drop > 0 { for i in mid..g.brs.len { g.brs[i - drop] = g.brs[i] }; g.brs.len -= drop }
   return
  if k == EK_CHAINED && ex.d > 0 && _try_br_chained(g, ex, on_true): return
+ if k == EK_IN && ex.c > 0 && try_br_in(g, ex, on_true): return
  br = a64_opt.emit_br_if(g, cond, on_true)
  g.brs.push((br.idx << 10) | (br.cc << 5) | br.reg)
+
+_load_in_str(g *AGen, eid, rptr, rlen uint, tmp *uint) uses alloc mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_STR { ro = intern_ro(g, ex.s); a64_rt.emit_ro_addr(&g.a, rptr, ro); if ex.s.len == 0: g.a.movz(rlen, 0, 0) else: g.a.mov_imm64(rlen, ex.s.len); return }
+ if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL:
+  lid = ei.r1
+  if is_sp_param(g, lid) { ld_loc(g, rptr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, rlen, g.sp_len[lid], tys.T_U64); return }
+  off = g.loc_off[lid]
+  if off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(rptr, rlen, FP, off as int); return }
+  fp_addr(g, 14, off); g.a.ldp_off(rptr, rlen, 14, 0 as int); return
+ if *tmp == 0 { *tmp = alloc_tmp(g, 16, 8) }
+ a64_expr.emit_val(g, eid, *tmp)
+ if *tmp <= 504 && (*tmp & 7) == 0 { g.used_fp = true; g.a.ldp_off(rptr, rlen, FP, *tmp as int) }
+ else { fp_addr(g, 15, *tmp); g.a.ldp_off(rptr, rlen, 15, 0 as int) }
+
+/// Emits fast direct-branch `x in a, b, c` for scalars and strings onto `g.brs`.
+try_br_in(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
+ sm = g.sm; vt = sm.einfo[ex.a].ty
+ if ex.c == 0 || sm.is_float(vt): return false
+ if sm.is_str_like(vt):
+  ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+  sp_lid = if ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL && is_sp_param(g, aei.r1): aei.r1 else: NO
+  vs = 0
+  if sp_lid == NO:
+   if ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL: vs = g.loc_off[aei.r1]
+   else { vs = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, ex.a, vs) }
+  hb = g.brs.len; rs = 0
+  for i..ex.c:
+   it = sm.ctx.ids[ex.b + i]; last = i + 1 == ex.c
+   _load_in_str(g, it, 2, 3, &rs)
+   if sp_lid != NO { ld_loc(g, 0, g.sp_ptr[sp_lid], tys.T_U64); ld_loc(g, 1, g.sp_len[sp_lid], tys.T_U64) }
+   elif vs <= 504 && (vs & 7) == 0 { g.used_fp = true; g.a.ldp_off(0, 1, FP, vs as int) }
+   else { fp_addr(g, 14, vs); g.a.ldp_off(0, 1, 14, 0 as int) }
+   call_rt(g, a64_rt.RT_STR_EQ)
+   g.brs.push((g.a.reserve() << 10) | ((if !on_true && last: 16 else: 17) << 5))
+  if !on_true && ex.c > 1:
+   mid = g.brs.len - 1; here = g.a.words.len
+   for k in hb..mid: a64_opt.patch_br_word(&g.a, g.brs[k], here)
+   g.brs[hb] = g.brs[mid]; g.brs.len = hb + 1
+  return true
+ if !is_scalar(sm, vt): return false
+ all_cf = true
+ for i..ex.c { if !a64_opt.is_call_free(sm, g.cur_fn, sm.ctx.ids[ex.b + i]) { all_cf = false; break } }
+ vr = a64_reg.pinned_read(g, ex.a)
+ if vr != 0 && vr < 19 && !all_cf: vr = 0
+ used_esp = false; vs = 0
+ if vr == 0:
+  if all_cf && g.esp < g.esp_lim { p0 = g.a.pos(); a64_expr.emit_val(g, ex.a, 0); vr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, vr, p0); used_esp = true }
+  else { vs = alloc_tmp_ty(g, vt); a64_expr.emit_val(g, ex.a, 0); st_fp_scalar(g, 0, vs, vt) }
+ hb = g.brs.len
+ for i..ex.c:
+  it = sm.ctx.ids[ex.b + i]; last = i + 1 == ex.c; br_eq = on_true || !last
+  cr = vr
+  if cr == 0 { ld_fp_scalar(g, 14, vs, vt); cr = 14 }
+  imm = a64_reg.small_imm(sm, it)
+  if imm == 0 { g.brs.push((g.a.reserve() << 10) | ((if br_eq: 16 else: 17) << 5) | cr); continue }
+  if imm <= 0xfff { g.a.cmp_imm(cr, imm) }
+  else:
+   qr = a64_reg.pinned_read(g, it)
+   if qr != 0: g.a.cmp(cr, qr)
+   elif a64_reg.try_emit_simple(g, it, 1): g.a.cmp(cr, 1)
+   else { a64_expr.emit_val(g, it, 0); if vr == 0 { ld_fp_scalar(g, 14, vs, vt); cr = 14 }; g.a.cmp(cr, 0) }
+  g.brs.push((g.a.reserve() << 10) | ((if br_eq: CC_EQ else: CC_NE) << 5))
+ if used_esp: g.esp--
+ if !on_true && ex.c > 1:
+  mid = g.brs.len - 1; here = g.a.words.len
+  for k in hb..mid: a64_opt.patch_br_word(&g.a, g.brs[k], here)
+  g.brs[hb] = g.brs[mid]; g.brs.len = hb + 1
+ true
+
+emit_in_val(g *AGen, ex Expr) uses alloc mem:
+ hb = g.brs.len
+ if try_br_in(g, ex, true):
+  g.a.movz(0, 0, 0); j_end = g.a.reserve()
+  a64_opt.patch_br_list_here(g, hb)
+  g.a.movz(0, 1, 0); g.a.patch_b_here(j_end); return
+ g.a.movz(0, 0, 0)
 
 // --- Direct-branch & dense jump-table scalar/tagged-enum `match` emission ---
 arm_is_wild(sm *tys.Sema, ar MatchArm, sg bool) bool uses mem:
@@ -441,7 +366,7 @@ emit_pat_br(g *AGen, sr, sty, pid uint, on_hit bool) uses alloc mem:
   cr = if lo_u != 0 { g.a.add_sub_const(16, sr, lo_u, 17, true); 16 } else: sr
   if sp_u <= 0xfff: g.a.cmp_imm(cr, sp_u) else { hr = a64_reg.load_imm64(g, 17, sp_u); g.a.cmp(cr, hr) }
   g.brs.push((g.a.reserve() << 10) | ((if on_hit: CC_LS else: CC_HI) << 5)); return
- want = if k == PK_INT: a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, sm.tys[sty]) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if !pi.is_const && pi.vid == NO { if !on_hit: g.brs.push((g.a.reserve() << 10) | (18 << 5)); return }; pi.vid }
+ want = if k == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if !pi.is_const && pi.vid == NO { if !on_hit: g.brs.push((g.a.reserve() << 10) | (18 << 5)); return }; pi.vid }
  if want == 0: g.brs.push((g.a.reserve() << 10) | ((if on_hit: 16 else: 17) << 5) | sr)
  else { if want <= 0xfff: g.a.cmp_imm(sr, want) else { hr = a64_reg.load_imm64(g, 17, want); g.a.cmp(sr, hr) }; g.brs.push((g.a.reserve() << 10) | ((if on_hit: CC_EQ else: CC_NE) << 5)) }
 
@@ -460,7 +385,7 @@ try_emit_match_jtab(g *AGen, sr, sslot, sty, a_s, a_n, rslot, rty uint, is_tag b
    pid = ar.p_s + j; pt = sm.ctx.pats[pid]; k = pt.kind; lo = 0 as uint; hi = 0 as uint
    if k == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, sg); if md == 0: continue; if md != 1 || sp_u > 127: return false; lo = lo_u; hi = lo_u + sp_u }
    elif k == PK_INT || k == PK_CHAR || k == PK_VAR:
-    lo = if k == PK_INT: a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, t) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if (!pi.is_const && pi.vid == NO) || (is_tag && pi.is_const): return false; pi.vid }
+    lo = if k == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if (!pi.is_const && pi.vid == NO) || (is_tag && pi.is_const): return false; pi.vid }
     hi = lo
    else: return false
    if !has_v { mn = lo; mx = hi; has_v = true } else { if _jlt(lo, mn, sg): mn = lo; if _jlt(mx, hi, sg): mx = hi }
@@ -472,7 +397,7 @@ try_emit_match_jtab(g *AGen, sr, sslot, sty, a_s, a_n, rslot, rty uint, is_tag b
   for j..ar.p_n:
    pid = ar.p_s + j; pt = sm.ctx.pats[pid]; k = pt.kind
    if k == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, sg); if md == 1 { for q..(sp_u + 1) { ix = (lo_u - mn) + q; if tbl[ix] == (255 as byte) { tbl[ix] = i as byte; used[i] = 1 as byte; ncov++ } } } }
-   else { v = if k == PK_INT: a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, t) elif k == PK_CHAR: pt.ival else: sm.pinfo[pid].vid; ix = v - mn; if tbl[ix] == (255 as byte) { tbl[ix] = i as byte; used[i] = 1 as byte; ncov++ } }
+   else { v = if k == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) elif k == PK_CHAR: pt.ival else: sm.pinfo[pid].vid; ix = v - mn; if tbl[ix] == (255 as byte) { tbl[ix] = i as byte; used[i] = 1 as byte; ncov++ } }
  if ncov * 3 < span + 1: return false
  ir = if mn == 0: sr else { if (0 - mn) <= 0xfff: g.a.add_imm(16, sr, 0 - mn) else: g.a.add_sub_const(16, sr, mn, 17, true); 16 }
  g.a.cmp_imm(ir, span); j_def = g.a.reserve()

@@ -1,4 +1,5 @@
 use super::collect::*;
+use super::consts::MODE_CMP;
 use super::fx::*;
 use super::stmt::IfParts;
 use super::*;
@@ -30,7 +31,7 @@ impl Checker<'_> {
                 expected.filter(|&t| self.types.is_opt(t)).unwrap_or_else(|| self.types.opt(self.types.u64_))
             }
             Expr::DotIdent(vname) => self.check_dot_ident(ctx, id, vname, exp_in, as_callee, span),
-            Expr::Ident(name) => self.check_ident(ctx, id, name, exp_in, as_callee, span),
+            Expr::Ident(name) => self.check_ident(ctx, id, name, exp_in, mode, span),
             Expr::ArrayLit(elems) => self.check_array_lit(arena, ctx, elems, exp_in),
             Expr::Unary { op, inner } if *op == UnOp::Neg && matches!(arena.get_expr(*inner).0, Expr::Int(_)) => {
                 let Expr::Int(v) = *arena.get_expr(*inner).0 else { unreachable!() };
@@ -40,28 +41,22 @@ impl Checker<'_> {
                 t
             }
             Expr::Unary { op, inner } => {
-                let it = self.check_expr(arena, ctx, *inner, if *op == UnOp::Not { Some(self.types.bool_) } else { exp_in.or(expected) });
-                if ctx.report && matches!(op, UnOp::Neg | UnOp::BitNot) && matches!(self.types.get(it), Ty::Ptr { .. }) {
-                    self.diags.error("E116", span, "invalid unary operator on pointer type");
+                if *op == UnOp::Neg && let Some(t) = self.try_neg_untyped(arena, ctx, *inner, exp_in, mode, span) { t } else {
+                    let it = self.check_expr(arena, ctx, *inner, if *op == UnOp::Not { Some(self.types.bool_) } else { exp_in.or(expected) });
+                    if ctx.report && matches!(op, UnOp::Neg | UnOp::BitNot) && matches!(self.types.get(it), Ty::Ptr { .. }) {
+                        self.diags.error("E116", span, "invalid unary operator on pointer type");
+                    }
+                    if *op == UnOp::Not { self.types.bool_ } else { it }
                 }
-                if *op == UnOp::Not { self.types.bool_ } else { it }
             }
             Expr::Binary { op, lhs, rhs } => self.check_binary(arena, ctx, *op, *lhs, *rhs, exp_in, span),
-            Expr::ChainedCmp { vals, .. } => {
-                let mut prev = None;
-                for &v in vals {
-                    let vt = self.check_expr(arena, ctx, v, prev);
-                    if let Some(pt) = prev { self.check_cmp_signs(ctx, pt, vt, arena.get_expr(v).1); }
-                    if prev.is_none() && !matches!(arena.get_expr(v).0, Expr::Int(_) | Expr::Float(_)) { prev = Some(vt); }
-                }
-                self.types.bool_
-            }
+            Expr::ChainedCmp { vals, .. } => self.check_chained_cmp(arena, ctx, vals),
             Expr::InList { val, items } => {
                 let vt = self.check_expr(arena, ctx, *val, None);
-                for &it in items { self.check_expr(arena, ctx, it, Some(vt)); }
+                for &it in items { self.check_expr_inner(arena, ctx, it, Some(vt), MODE_CMP); }
                 self.types.bool_
             }
-            Expr::Field { base, name } => self.check_field(arena, ctx, id, *base, name, as_callee),
+            Expr::Field { base, name } => self.check_field(arena, ctx, id, *base, name, (exp_in, mode)),
             Expr::Call { .. } => self.check_call(arena, ctx, id, expected),
             Expr::Index { base, idx, checked } => {
                 let bt = self.check_expr(arena, ctx, *base, None);
@@ -227,7 +222,8 @@ impl Checker<'_> {
         }
     }
 
-    fn check_mod_value(&mut self, ctx: &mut FnCtx, id: ExprId, tmi: usize, name: &str, as_callee: bool, span: Span) -> Option<TyId> {
+    fn check_mod_value(&mut self, ctx: &mut FnCtx, id: ExprId, tmi: usize, name: &str, exp: (Option<TyId>, u8), span: Span) -> Option<TyId> {
+        let as_callee = exp.1 & MODE_CALLEE != 0;
         if let Some(&gid) = self.global_map[tmi].get(name) {
             self.check_privacy(ctx.module, tmi, name, span, ctx.report);
             ctx.used_effects = ctx.used_effects.union(Effects::MEM);
@@ -235,9 +231,7 @@ impl Checker<'_> {
             return Some(self.globals[gid.0 as usize].ty);
         }
         if let Some(&(ct, cv, _)) = self.consts[tmi].get(name) {
-            self.check_privacy(ctx.module, tmi, name, span, ctx.report);
-            if ctx.report { let r = self.const_res(ct, cv); self.expr_res.insert(id, r); }
-            return Some(ct);
+            return Some(self.check_const_ref(ctx, id, tmi, name, ct, cv, exp, span));
         }
         if let Some(&idx) = self.const_array_map[tmi].get(name) {
             self.check_privacy(ctx.module, tmi, name, span, ctx.report);
@@ -275,7 +269,8 @@ impl Checker<'_> {
         None
     }
 
-    fn check_ident(&mut self, ctx: &mut FnCtx, id: ExprId, name: &str, exp_in: Option<TyId>, as_callee: bool, span: Span) -> TyId {
+    fn check_ident(&mut self, ctx: &mut FnCtx, id: ExprId, name: &str, exp_in: Option<TyId>, mode: u8, span: Span) -> TyId {
+        let as_callee = mode & MODE_CALLEE != 0;
         if let Some(t) = ctx.lookup(name) { if ctx.report { self.expr_res.insert(id, ExprRes::Local(name.to_string())); } return t; }
         if let Some((ci, t, is_s)) = ctx.lookup_capture(name) { if ctx.report { self.expr_res.insert(id, ExprRes::Capture(ci, is_s)); } return t; }
         if let Some(im) = self.lookup_implicit_field(ctx, name) {
@@ -289,9 +284,9 @@ impl Checker<'_> {
             if ctx.report { self.expr_res.insert(id, ExprRes::Fn(fid)); }
             return self.fns[fid.0 as usize].ret;
         }
-        if let Some(t) = self.check_mod_value(ctx, id, ctx.module, name, as_callee, span) { return t; }
+        if let Some(t) = self.check_mod_value(ctx, id, ctx.module, name, (exp_in, mode), span) { return t; }
         match self.resolve_imported_mod(ctx.module, name, span, ctx.report, Self::has_value) {
-            Ok(Some(tmi)) => if let Some(t) = self.check_mod_value(ctx, id, tmi, name, as_callee, span) { return t; },
+            Ok(Some(tmi)) => if let Some(t) = self.check_mod_value(ctx, id, tmi, name, (exp_in, mode), span) { return t; },
             Err(()) => return self.types.error,
             Ok(None) => {}
         }
@@ -308,8 +303,8 @@ impl Checker<'_> {
         self.types.error
     }
 
-    fn check_field(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, base: ExprId, name: &str, as_callee: bool) -> TyId {
-        let span = arena.get_expr(id).1;
+    fn check_field(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, base: ExprId, name: &str, exp: (Option<TyId>, u8)) -> TyId {
+        let (span, as_callee) = (arena.get_expr(id).1, exp.1 & MODE_CALLEE != 0);
         if (name == "size" || name == "align" || name == "has_close") && let Some(ty) = self.resolve_type_expr_node(arena, ctx, base) {
             if name == "has_close" { let h = u64::from(self.lookup_close_fn(ty, span, false).is_some()); if ctx.report { self.expr_res.insert(id, ExprRes::Const(h)); } return self.types.bool_; }
             if ctx.report { let r = self.size_align_res(ty, name == "size"); self.expr_res.insert(id, r); }
@@ -321,7 +316,7 @@ impl Checker<'_> {
         }
         if self.diags.items.len() != prev_d { return self.types.error; }
         if let Some((tmi, _)) = self.as_mod_prefix(arena, ctx, base) {
-            if let Some(t) = self.check_mod_value(ctx, id, tmi, name, as_callee, span) { return t; }
+            if let Some(t) = self.check_mod_value(ctx, id, tmi, name, exp, span) { return t; }
             if ctx.report { self.suggest_name(ctx, span, name, Some(tmi), as_callee); }
             return self.types.error;
         }
@@ -363,7 +358,7 @@ impl Checker<'_> {
         self.types.error
     }
 
-    fn check_cmp_signs(&mut self, ctx: &FnCtx, lt: TyId, rt: TyId, span: Span) {
+    pub(super) fn check_cmp_signs(&mut self, ctx: &FnCtx, lt: TyId, rt: TyId, span: Span) {
         if ctx.report && self.types.is_int(lt) && self.types.is_int(rt)
             && !self.types.can_widen(lt, rt) && !self.types.can_widen(rt, lt)
         {
@@ -374,16 +369,19 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     fn check_binary(&mut self, arena: &Arena, ctx: &mut FnCtx, op: BinOp, lhs: ExprId, rhs: ExprId, exp_in: Option<TyId>, span: Span) -> TyId {
         if matches!(op, BinOp::Div | BinOp::Rem) { ctx.used_effects = ctx.used_effects.union(Effects::DIV); }
-        let is_cmp = op.is_cmp() || matches!(op, BinOp::LogAnd | BinOp::LogOr);
+        if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+            self.check_expr(arena, ctx, lhs, Some(self.types.bool_));
+            self.check_expr(arena, ctx, rhs, Some(self.types.bool_));
+            return self.types.bool_;
+        }
+        let is_cmp = op.is_cmp();
         let arith_exp = (!is_cmp).then_some(exp_in).flatten().filter(|&t| self.types.is_int(t) || self.types.is_float(t));
-        let lhs_lit = matches!(arena.get_expr(lhs).0, Expr::Int(_) | Expr::Float(_) | Expr::None | Expr::DotIdent(_))
-            || matches!(arena.get_expr(lhs).0, Expr::Unary { op: UnOp::Neg, inner } if matches!(arena.get_expr(*inner).0, Expr::Int(_) | Expr::Float(_)));
-        let (lt, rt) = if arith_exp.is_none() && lhs_lit {
+        let (lt, rt) = if arith_exp.is_none() && self.is_flex_lit(arena, ctx, lhs) && !self.is_pos_flex(arena, ctx, rhs) {
             let rt = self.check_expr(arena, ctx, rhs, None);
-            (self.check_expr(arena, ctx, lhs, Some(rt)), rt)
+            (self.check_expr_inner(arena, ctx, lhs, Some(rt), MODE_CMP), rt)
         } else {
             let lt = self.check_expr(arena, ctx, lhs, arith_exp);
-            (lt, self.check_expr(arena, ctx, rhs, Some(lt)))
+            (lt, self.check_expr_inner(arena, ctx, rhs, Some(lt), MODE_CMP))
         };
         let (lp, rp) = (matches!(self.types.get(lt), Ty::Ptr { .. }), matches!(self.types.get(rt), Ty::Ptr { .. }));
         if lp || rp {

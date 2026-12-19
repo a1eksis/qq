@@ -1,23 +1,56 @@
 use super::collect::Checker;
-use super::fx::{ConstVal, NO_TY};
+use super::fx::{ConstVal, FnCtx, NO_TY};
 use super::*;
 
-impl Checker<'_> {
-    pub(super) fn recompute_global_offsets(&mut self, report: bool) {
-        let (mut off, limit) = (0u64, i32::MAX as u64);
-        for g in &mut self.globals {
-            let l = self.types.layout(g.ty);
-            off = align_up(off, l.align.max(1));
-            g.offset = off.min(limit) as u32;
-            off = off.saturating_add(l.size);
-            if off > limit {
-                if report { self.diags.error("E117", g.span, format!("total globals size exceeds {} bytes at '{}'", i32::MAX, g.name)); }
-                off = limit;
-            }
-        }
-        self.globals_size = align_up(off, 16).min(limit & !15) as u32;
-    }
+pub(super) const MODE_CMP: u8 = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExactInt { pub mag: u64, pub neg: bool, pub ovf: bool }
+
+impl ExactInt {
+    pub(super) const fn u64(v: u64) -> Self { Self { mag: v, neg: false, ovf: false } }
+    pub(super) const fn neg(self) -> Self { Self { mag: self.mag, neg: self.mag != 0 && !self.neg, ovf: self.ovf } }
+    pub(super) const fn raw(self) -> u64 { if self.neg { 0u64.wrapping_sub(self.mag) } else { self.mag } }
+    pub(super) const fn to_i128(self) -> i128 { if self.neg { -(self.mag as i128) } else { self.mag as i128 } }
+    pub(super) const fn fits(self, bits: u8, signed: bool) -> bool {
+        if self.ovf { return false; }
+        if signed { let lim = 1u64 << (bits - 1); if self.neg { self.mag <= lim } else { self.mag < lim } }
+        else { (!self.neg || self.mag == 0) && (bits >= 64 || self.mag < (1u64 << bits)) }
+    }
+    fn from_i64(v: i64, ovf: bool) -> Self {
+        if v < 0 { Self { mag: 0u64.wrapping_sub(v as u64), neg: true, ovf } } else { Self { mag: v as u64, neg: false, ovf } }
+    }
+    fn add(a: Self, b: Self) -> Self {
+        if a.ovf || b.ovf { return Self { mag: 0, neg: false, ovf: true }; }
+        if a.neg == b.neg { let (mag, ovf) = a.mag.overflowing_add(b.mag); Self { mag, neg: (mag != 0 || ovf) && a.neg, ovf } }
+        else if a.mag == b.mag { Self::u64(0) }
+        else if a.mag > b.mag { Self { mag: a.mag - b.mag, neg: a.neg, ovf: false } }
+        else { Self { mag: b.mag - a.mag, neg: b.neg, ovf: false } }
+    }
+    fn mul(a: Self, b: Self) -> Self {
+        if a.ovf || b.ovf { return Self { mag: 0, neg: false, ovf: true }; }
+        if a.mag == 0 || b.mag == 0 { return Self::u64(0); }
+        let p = u128::from(a.mag) * u128::from(b.mag);
+        Self { mag: p as u64, neg: a.neg != b.neg, ovf: p > u128::from(u64::MAX) }
+    }
+    fn div_rem(a: Self, b: Self, rem: bool) -> Option<Self> {
+        if b.mag == 0 && !b.ovf { return None; }
+        if a.ovf || b.ovf { return Some(Self { mag: 0, neg: false, ovf: true }); }
+        let mag = if rem { a.mag % b.mag } else { a.mag / b.mag };
+        Some(Self { mag, neg: mag != 0 && if rem { a.neg } else { a.neg != b.neg }, ovf: false })
+    }
+    fn cmp_ord(a: Self, b: Self) -> std::cmp::Ordering {
+        match (a.neg, b.neg) {
+            (true, false) => std::cmp::Ordering::Less, (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => b.mag.cmp(&a.mag), (false, false) => a.mag.cmp(&b.mag),
+        }
+    }
+    fn disp(self) -> String { if self.ovf { "overflow".into() } else if self.neg { format!("-{}", self.mag) } else { format!("{}", self.mag) } }
+}
+
+type EvalRes = (ConstVal, TyId, Option<ExactInt>);
+
+impl Checker<'_> {
     pub(super) fn step_consts(&mut self, arena: &Arena, modules: &[Module], report: bool) -> bool {
         let mut changed = false;
         for (mi, m) in modules.iter().enumerate() {
@@ -37,22 +70,27 @@ impl Checker<'_> {
             return self.step_const_array(arena, mi, name, te, *value, *span, report);
         }
         let prev_d = self.diags.items.len();
-        if let Some((cv, inf_ty)) = self.eval_const(arena, mi, *value, report) {
+        if let Some((cv, inf_ty, exact)) = self.eval_const(arena, mi, *value, report) {
+            let has_ty = ty.is_some();
             let cty = ty.as_ref().map_or(inf_ty, |t| self.resolve_type_impl(mi, t, *span, None, report));
             if cty == self.types.error { return false; }
             if self.const_disallowed_ty(cty) {
                 if report { self.diags.error("E116", *span, format!("constant '{name}' must have a scalar or fieldless enum type")); }
                 return false;
             }
-            let raw = match self.cast_const(cv, cty) {
-                ConstVal::Float(f) => f.to_bits(),
-                ConstVal::Int(v) => v as u64,
+            if has_ty && report { self.check_const_target(&format!("constant '{name}'"), cv, inf_ty, exact, cty, *span); }
+            let raw = if !has_ty && let Some(ex) = exact { ex.raw() } else {
+                match self.cast_const(cv, cty) { ConstVal::Float(f) => f.to_bits(), ConstVal::Int(v) => v as u64 }
             };
             let entry = (cty, raw, name.starts_with('_'));
-            if self.consts[mi].get(name) != Some(&entry) {
+            let ex_val = (!has_ty).then_some(exact).flatten();
+            let changed = self.consts[mi].get(name) != Some(&entry) || self.const_untyped[mi].get(name).copied() != ex_val;
+            if changed {
                 self.consts[mi].insert(name.clone(), entry);
-                return true;
+                if let Some(ex) = ex_val { self.const_untyped[mi].insert(name.clone(), ex); }
+                else { self.const_untyped[mi].remove(name); }
             }
+            return changed;
         } else if report {
             if let Some(t) = ty { self.resolve_type_impl(mi, t, *span, None, true); }
             if self.diags.items.len() == prev_d {
@@ -117,20 +155,14 @@ impl Checker<'_> {
             let (ee, esp) = arena.get_expr(el);
             if !report && matches!(ee, Expr::Int(_) | Expr::Bool(_) | Expr::Float(_) | Expr::Char(_)) { continue; }
             let ep = self.diags.items.len();
-            let Some((cv, et)) = self.eval_const(arena, mi, el, report) else {
+            let Some((cv, et, exact)) = self.eval_const(arena, mi, el, report) else {
                 if report && self.diags.items.len() == ep {
                     self.diags.error("E124", esp, "const array element must be a compile-time constant");
                 }
                 return false;
             };
             if !report { continue; }
-            match ee {
-                Expr::Int(v) => self.check_int_lit_range(*v, false, inner_ty, esp),
-                Expr::Unary { op: UnOp::Neg, inner: ui } => if let Expr::Int(v) = arena.get_expr(*ui).0 {
-                    self.check_int_lit_range(*v, true, inner_ty, esp);
-                },
-                _ => {}
-            }
+            if !self.check_const_target("const array element", cv, et, exact, inner_ty, esp) { return false; }
             if !self.pack_const_elem(&mut bytes, kind, inner_ty, cv, et, esp) { return false; }
         }
         let cty = self.types.array(inner_ty, n);
@@ -192,16 +224,17 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn eval_const(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool) -> Option<(ConstVal, TyId)> {
+    pub(super) fn eval_const(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool) -> Option<EvalRes> {
         let (e, span) = arena.get_expr(id);
         match e {
-            Expr::Int(v) => Some((ConstVal::Int(*v as i128), self.types.u64_)),
-            Expr::Float(f) => Some((ConstVal::Float(*f), self.types.f64_)),
-            Expr::Bool(b) => Some((ConstVal::Int(i128::from(*b)), self.types.bool_)),
-            Expr::Char(c) => Some((ConstVal::Int(*c as i128), self.types.u8_)),
+            Expr::Int(v) => Some((ConstVal::Int(*v as i128), self.types.u64_, Some(ExactInt::u64(*v)))),
+            Expr::Float(f) => Some((ConstVal::Float(*f), self.types.f64_, None)),
+            Expr::Bool(b) => Some((ConstVal::Int(i128::from(*b)), self.types.bool_, None)),
+            Expr::Char(c) => Some((ConstVal::Int(*c as i128), self.types.u8_, None)),
             Expr::Ident(n) => {
-                let (ct, raw, _) = self.lookup_const_val(mi, n, span, report).ok()??;
-                Some((self.const_val_of(ct, raw), ct))
+                let (tmi, ct, raw) = self.lookup_const_mod(mi, n, span, report).ok()??;
+                let ex = self.const_untyped[tmi].get(n).copied();
+                Some((ex.map_or_else(|| self.const_val_of(ct, raw), |e| ConstVal::Int(e.to_i128())), ct, ex))
             }
             Expr::Field { base, name } => self.eval_const_field(arena, mi, *base, name, span, report),
             Expr::Call { callee, type_args, args } if type_args.is_empty() && (args.len() == 1 || args.len() == 2) => {
@@ -209,52 +242,60 @@ impl Checker<'_> {
                 if args.len() == 1 && (n == "sizeof" || n == "alignof") && args[0].name.is_none() {
                     let ty = self.eval_const_type(arena, mi, args[0].value, report)?;
                     let l = self.types.layout(ty);
-                    return Some((ConstVal::Int((if n == "sizeof" { l.size } else { l.align }) as i128), self.types.u64_));
+                    return Some((ConstVal::Int((if n == "sizeof" { l.size } else { l.align }) as i128), self.types.u64_, None));
                 }
                 if args.len() == 2 && n == "umulh" && args[0].name.is_none() && args[1].name.is_none() {
-                    let (ConstVal::Int(a), at) = self.eval_const(arena, mi, args[0].value, report)? else { return None };
-                    let (ConstVal::Int(b), bt) = self.eval_const(arena, mi, args[1].value, report)? else { return None };
+                    let (ConstVal::Int(a), at, _) = self.eval_const(arena, mi, args[0].value, report)? else { return None };
+                    let (ConstVal::Int(b), bt, _) = self.eval_const(arena, mi, args[1].value, report)? else { return None };
                     if self.types.is_int(at) && !self.types.is_signed(at) && self.types.is_int(bt) && !self.types.is_signed(bt) {
                         let hi = ((u128::from(a as u64) * u128::from(b as u64)) >> 64) as u64;
-                        return Some((ConstVal::Int(i128::from(hi)), self.types.u64_));
+                        return Some((ConstVal::Int(i128::from(hi)), self.types.u64_, None));
                     }
                 }
                 None
             }
             Expr::Cast { ty, inner } => {
-                let (cv, _) = self.eval_const(arena, mi, *inner, report)?;
+                let (cv, _, _) = self.eval_const(arena, mi, *inner, report)?;
                 let tt = self.resolve_type_impl(mi, ty, span, None, report);
                 if tt == self.types.error { return None; }
                 if self.const_disallowed_ty(tt) {
                     if report { self.diags.error("E116", span, "cannot cast to non-scalar type in constant expression"); }
                     return None;
                 }
-                Some((self.cast_const(cv, tt), tt))
+                Some((self.cast_const(cv, tt), tt, None))
             }
             Expr::Unary { op, inner } => {
-                let (cv, mut ty) = self.eval_const(arena, mi, *inner, report)?;
-                let value = match (op, cv) {
-                    (UnOp::Neg, ConstVal::Int(v)) => {
-                        if matches!(arena.get_expr(*inner).0, Expr::Int(_)) { ty = self.types.i64_; }
-                        ConstVal::Int(v.wrapping_neg())
+                let (cv, ty, ex) = self.eval_const(arena, mi, *inner, report)?;
+                match (op, cv, ex) {
+                    (UnOp::Neg, ConstVal::Int(_), Some(e)) => {
+                        let ne = e.neg();
+                        let nt = if ne.neg || e.mag == 0 { self.types.i64_ } else { self.types.u64_ };
+                        Some((ConstVal::Int(ne.to_i128()), nt, Some(ne)))
                     }
-                    (UnOp::Neg, ConstVal::Float(f)) => ConstVal::Float(-f),
-                    (UnOp::BitNot, ConstVal::Int(v)) => ConstVal::Int(!v),
-                    (UnOp::Not, ConstVal::Int(v)) => return Some((ConstVal::Int(i128::from(v == 0)), self.types.bool_)),
-                    _ => return None,
-                };
-                Some((self.cast_const(value, ty), ty))
+                    (UnOp::Neg, ConstVal::Int(v), None) => Some((self.cast_const(ConstVal::Int(v.wrapping_neg()), ty), ty, None)),
+                    (UnOp::Neg, ConstVal::Float(f), _) => Some((self.cast_const(ConstVal::Float(-f), ty), ty, None)),
+                    (UnOp::BitNot, ConstVal::Int(v), _) => Some((self.cast_const(ConstVal::Int(!v), ty), ty, None)),
+                    (UnOp::Not, ConstVal::Int(v), _) => Some((ConstVal::Int(i128::from(v == 0)), self.types.bool_, None)),
+                    _ => None,
+                }
             }
             Expr::Binary { op, lhs, rhs } => {
-                let (lv, lt) = self.eval_const(arena, mi, *lhs, report)?;
-                let (rv, rt) = self.eval_const(arena, mi, *rhs, report)?;
-                let ty = if matches!(op, BinOp::Shl | BinOp::Shr) || matches!(arena.get_expr(*rhs).0, Expr::Int(_)) { lt }
-                    else if matches!(arena.get_expr(*lhs).0, Expr::Int(_)) { rt }
-                    else { self.unify_ty(lt, rt) };
-                self.eval_const_bin(*op, lv, rv, ty)
+                let (lv, lt, le) = self.eval_const(arena, mi, *lhs, report)?;
+                let (rv, rt, re) = self.eval_const(arena, mi, *rhs, report)?;
+                if let (Some(a), Some(b)) = (le, re) { return self.eval_exact_bin(*op, a, b, lt, rt); }
+                let ty = if matches!(op, BinOp::Shl | BinOp::Shr) { lt }
+                    else if le.is_some() { rt } else if re.is_some() { lt } else { self.unify_ty(lt, rt) };
+                self.eval_const_bin(*op, lv, rv, ty).map(|(v, t)| (v, t, None))
             }
             _ => None,
         }
+    }
+
+    fn lookup_const_mod(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Result<Option<(usize, TyId, u64)>, ()> {
+        if let Some(&(ct, raw, _)) = self.consts[mi].get(name) { return Ok(Some((mi, ct, raw))); }
+        if let Some(tmi) = self.resolve_imported_mod(mi, name, span, report, Self::has_const)?
+            && let Some(&(ct, raw, _)) = self.consts[tmi].get(name) { return Ok(Some((tmi, ct, raw))); }
+        Ok(None)
     }
 
     fn eval_const_type(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool) -> Option<TyId> {
@@ -271,17 +312,17 @@ impl Checker<'_> {
         }
     }
 
-    fn const_array_len(&self, mi: usize, name: &str) -> Option<(ConstVal, TyId)> {
+    fn const_array_len(&self, mi: usize, name: &str) -> Option<EvalRes> {
         let &idx = self.const_array_map[mi].get(name)?;
         if let Ty::Array { len, .. } = *self.types.get(self.const_arrays[idx as usize].ty) {
-            Some((ConstVal::Int(len as i128), self.types.u64_))
+            Some((ConstVal::Int(len as i128), self.types.u64_, None))
         } else { None }
     }
 
-    fn eval_const_field(&mut self, arena: &Arena, mi: usize, base: ExprId, name: &str, span: Span, report: bool) -> Option<(ConstVal, TyId)> {
+    fn eval_const_field(&mut self, arena: &Arena, mi: usize, base: ExprId, name: &str, span: Span, report: bool) -> Option<EvalRes> {
         if (name == "size" || name == "align") && let Some(ty) = self.eval_const_type(arena, mi, base, report) {
             let l = self.types.layout(ty);
-            return Some((ConstVal::Int((if name == "size" { l.size } else { l.align }) as i128), self.types.u64_));
+            return Some((ConstVal::Int((if name == "size" { l.size } else { l.align }) as i128), self.types.u64_, None));
         }
         match arena.get_expr(base).0 {
             Expr::Ident(bn) => {
@@ -297,12 +338,13 @@ impl Checker<'_> {
                         if report { self.diags.error("E116", span, format!("payload enum variant '{name}' cannot be used in a constant expression")); }
                         return None;
                     }
-                    return Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid))));
+                    return Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid)), None));
                 }
                 let tmi = self.lookup_module(mi, bn)?;
                 let &(ct, raw, is_priv) = self.consts[tmi].get(name)?;
                 if is_priv && !self.check_privacy(mi, tmi, name, span, report) { return None; }
-                Some((self.const_val_of(ct, raw), ct))
+                let ex = self.const_untyped[tmi].get(name).copied();
+                Some((ex.map_or_else(|| self.const_val_of(ct, raw), |e| ConstVal::Int(e.to_i128())), ct, ex))
             }
             Expr::Field { base: mb, name: en } => {
                 let (Expr::Ident(m), _) = arena.get_expr(*mb) else { return None };
@@ -315,87 +357,101 @@ impl Checker<'_> {
                     if report { self.diags.error("E116", span, format!("payload enum variant '{name}' cannot be used in a constant expression")); }
                     return None;
                 }
-                Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid))))
+                Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid)), None))
             }
             _ => None,
         }
     }
 
-    pub(super) fn check_asm_u32_call(&mut self, ctx: &mut super::fx::FnCtx, call: &super::call::CallSite<'_>) -> TyId {
-        ctx.used_effects = ctx.used_effects.union(Effects::MMIO);
-        self.check_arity(ctx, "asm_u32", 1, call.args.len(), call.span);
-        if let Some(a0) = call.args.first() {
-            let sp = call.arena.get_expr(a0.value).1;
-            let prev_d = self.diags.items.len();
-            let at = self.check_expr(call.arena, ctx, a0.value, Some(self.types.u32_));
-            self.check_compat_expr(ctx, a0.value, at, self.types.u32_, sp);
-            let is_local = self.expr_uses_local_or_implicit(call.arena, ctx, a0.value);
-            let mut word = 0u32;
-            match (!is_local).then(|| self.eval_const(call.arena, ctx.module, a0.value, false)).flatten() {
-                Some((ConstVal::Int(v), _)) if (0..=u32::MAX as i128).contains(&v) => word = v as u32,
-                Some((ConstVal::Int(v), _)) if ctx.report && self.diags.items.len() == prev_d => {
-                    self.diags.error("E116", sp, format!("asm_u32 instruction {v} out of range for 'word'"));
-                }
-                Some((ConstVal::Int(_), _)) => {}
-                _ if ctx.report => self.diags.error("E124", sp, "asm_u32 argument must be a compile-time constant 'word'"),
-                _ => {}
+    fn check_const_target(&mut self, label: &str, cv: ConstVal, inf_ty: TyId, exact: Option<ExactInt>, cty: TyId, span: Span) -> bool {
+        let mis = |s: &Self| format!("{label} type mismatch: expected '{}', got '{}'", s.types.display(cty), s.types.display(inf_ty));
+        match *self.types.get(cty) {
+            Ty::Int { bits, signed } => {
+                if matches!(cv, ConstVal::Float(_)) || !self.types.is_int(inf_ty) { self.diags.error("E116", span, mis(self)); return false; }
+                if let Some(ex) = exact {
+                    if !ex.fits(bits, signed) {
+                        self.diags.error("E116", span, format!("{label} value {} out of range for '{}'", ex.disp(), self.types.display(cty)));
+                        return false;
+                    }
+                } else if !self.types.can_widen(inf_ty, cty) { self.diags.error("E116", span, mis(self)); return false; }
             }
-            if ctx.report { self.expr_res.insert(call.id, ExprRes::Builtin(Builtin::AsmU32(word))); }
+            Ty::Float { .. } if !matches!(cv, ConstVal::Float(_)) => { self.diags.error("E116", span, mis(self)); return false; }
+            Ty::Bool if inf_ty != self.types.bool_ => { self.diags.error("E116", span, mis(self)); return false; }
+            Ty::Enum(_) if inf_ty != cty => { self.diags.error("E116", span, mis(self)); return false; }
+            _ => {}
         }
-        self.types.void
+        true
     }
 
-    fn expr_uses_local_or_implicit(&self, arena: &Arena, ctx: &super::fx::FnCtx, id: ExprId) -> bool {
-        match arena.get_expr(id).0 {
-            Expr::Ident(n) => ctx.lookup(n).is_some() || self.lookup_implicit_field(ctx, n).is_some(),
-            Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Try(inner)
-            | Expr::AddrOf(inner) | Expr::Deref(inner) => self.expr_uses_local_or_implicit(arena, ctx, *inner),
-            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => {
-                self.expr_uses_local_or_implicit(arena, ctx, *lhs) || self.expr_uses_local_or_implicit(arena, ctx, *rhs)
-            }
-            Expr::Field { base, .. } => self.expr_uses_local_or_implicit(arena, ctx, *base),
-            Expr::Call { args, .. } => args.iter().any(|a| self.expr_uses_local_or_implicit(arena, ctx, a.value)),
-            _ => false,
-        }
+    fn exact_fits_ty(&self, ex: ExactInt, ty: TyId) -> bool {
+        matches!(*self.types.get(ty), Ty::Int { bits, signed } if ex.fits(bits, signed))
     }
 
-    pub(super) fn check_extern_contracts(&mut self, arena: &mut Arena, ctx: &mut super::fx::FnCtx, report: bool) {
-        for ei in 0..self.externs.len() {
-            if self.externs[ei].reqs.is_empty() && self.externs[ei].ens.is_empty() { continue; }
-            let reqs = std::mem::take(&mut self.externs[ei].reqs);
-            let ens = std::mem::take(&mut self.externs[ei].ens);
-            let (mi, ret) = (self.externs[ei].module, self.externs[ei].ret);
-            ctx.reset(None, mi, None, report);
-            for (pn, pt) in &self.externs[ei].params { ctx.define(pn, *pt); }
-            for &r in &reqs { self.check_cond(arena, ctx, r, None, None); }
-            if !ens.is_empty() && ret != self.types.void { ctx.define("ret", ret); }
-            for &e in &ens { self.check_cond(arena, ctx, e, None, None); }
-            (self.externs[ei].reqs, self.externs[ei].ens) = (reqs, ens);
-            self.flush_pending_mono(arena);
+    pub(super) fn resolve_exact_int(&mut self, ctx: &FnCtx, ex: ExactInt, def_ty: TyId, exp: (Option<TyId>, u8), span: Span, label: &str) -> TyId {
+        let (exp_in, mode) = exp;
+        if let Some(et) = exp_in && let Ty::Int { bits, signed } = *self.types.get(et) {
+            if ex.fits(bits, signed) { return et; }
+            if mode & MODE_CMP != 0 {
+                if self.types.can_widen(et, def_ty) && self.exact_fits_ty(ex, def_ty) { return def_ty; }
+                if signed && ex.fits(64, true) { return self.types.i64_; }
+            }
+            if ctx.report { self.diags.error("E116", span, format!("integer constant '{label}' ({}) out of range for '{}'", ex.disp(), self.types.display(et))); }
+            return et;
         }
+        if ctx.report && !self.exact_fits_ty(ex, def_ty) {
+            self.diags.error("E116", span, format!("integer constant '{label}' ({}) out of range for '{}'", ex.disp(), self.types.display(def_ty)));
+        }
+        def_ty
     }
 
-    pub(super) fn check_global_init(&mut self, arena: &Arena, ctx: &mut super::fx::FnCtx, gi: usize, report: bool) -> bool {
-        let Some(init) = self.globals[gi].init else { return false };
-        let (mi, inferred, gty, sp) = (self.globals[gi].module, self.global_inferred[gi], self.globals[gi].ty, self.globals[gi].span);
-        ctx.reset(None, mi, None, report);
-        let vt = self.check_expr(arena, ctx, init, (!inferred).then_some(gty));
-        if inferred {
-            if vt != self.types.error && vt != self.types.void && vt != gty {
-                self.globals[gi].ty = vt;
-                return true;
-            }
-        } else {
-            self.check_compat_expr(ctx, init, vt, gty, sp);
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_const_ref(&mut self, ctx: &FnCtx, id: ExprId, tmi: usize, name: &str, ct: TyId, cv: u64, exp: (Option<TyId>, u8), span: Span) -> TyId {
+        self.check_privacy(ctx.module, tmi, name, span, ctx.report);
+        if let Some(&ex) = self.const_untyped[tmi].get(name) {
+            let ty = self.resolve_exact_int(ctx, ex, ct, exp, span, name);
+            if ctx.report { self.expr_res.insert(id, ExprRes::Const(ex.raw())); }
+            return ty;
         }
-        if report {
-            let bad = Effects(ctx.used_effects.0 & Effects::ENFORCED.0);
-            if !bad.is_empty() { self.diags.error("E105", sp, format!("global '{}' initializer performs disallowed effect(s): {}", self.globals[gi].name, bad.format())); }
-            if self.freestanding && (ctx.called_extern || (ctx.used_effects.0 & super::safety_util::FS_FORBID.0) != 0) {
-                self.diags.error("E135", sp, format!("global '{}' initializer is disallowed in --freestanding mode", self.globals[gi].name));
-            }
+        if ctx.report { let r = self.const_res(ct, cv); self.expr_res.insert(id, r); }
+        ct
+    }
+
+    fn eval_exact_bin(&self, op: BinOp, a: ExactInt, b: ExactInt, lt: TyId, rt: TyId) -> Option<EvalRes> {
+        if op.is_cmp() {
+            let ord = ExactInt::cmp_ord(a, b);
+            let r = match op {
+                BinOp::Eq => !a.ovf && !b.ovf && ord.is_eq(), BinOp::Ne => a.ovf || b.ovf || ord.is_ne(),
+                BinOp::Lt => ord.is_lt(), BinOp::Le => ord.is_le(), BinOp::Gt => ord.is_gt(), BinOp::Ge => ord.is_ge(), _ => false,
+            };
+            return Some((ConstVal::Int(i128::from(r)), self.types.bool_, None));
         }
-        false
+        if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+            let (az, bz) = (a.mag != 0 || a.ovf, b.mag != 0 || b.ovf);
+            let r = if op == BinOp::LogAnd { az && bz } else { az || bz };
+            return Some((ConstVal::Int(i128::from(r)), self.types.bool_, None));
+        }
+        if !a.neg && !b.neg && !a.ovf && !b.ovf && lt != self.types.i64_ && rt != self.types.i64_ {
+            let (x, y) = (a.mag, b.mag);
+            let r = match op {
+                BinOp::Add => x.wrapping_add(y), BinOp::Sub => x.wrapping_sub(y), BinOp::Mul => x.wrapping_mul(y),
+                BinOp::Div if y != 0 => x / y, BinOp::Rem if y != 0 => x % y,
+                BinOp::And => x & y, BinOp::Or => x | y, BinOp::Xor => x ^ y,
+                BinOp::Shl => x.wrapping_shl((y as u32) & 63), BinOp::Shr => x.wrapping_shr((y as u32) & 63),
+                _ => return None,
+            };
+            return Some((ConstVal::Int(i128::from(r)), self.types.u64_, Some(ExactInt::u64(r))));
+        }
+        let ex = match op {
+            BinOp::Add => ExactInt::add(a, b), BinOp::Sub => ExactInt::add(a, b.neg()), BinOp::Mul => ExactInt::mul(a, b),
+            BinOp::Div | BinOp::Rem => ExactInt::div_rem(a, b, op == BinOp::Rem)?,
+            BinOp::And => ExactInt::from_i64((a.raw() & b.raw()) as i64, a.ovf || b.ovf),
+            BinOp::Or => ExactInt::from_i64((a.raw() | b.raw()) as i64, a.ovf || b.ovf),
+            BinOp::Xor => ExactInt::from_i64((a.raw() ^ b.raw()) as i64, a.ovf || b.ovf),
+            BinOp::Shl => ExactInt::from_i64((a.raw() as i64).wrapping_shl((b.raw() as u32) & 63), a.ovf || b.ovf),
+            BinOp::Shr => ExactInt::from_i64((a.raw() as i64).wrapping_shr((b.raw() as u32) & 63), a.ovf || b.ovf),
+            _ => return None,
+        };
+        Some((ConstVal::Int(ex.to_i128()), self.types.i64_, Some(ex)))
     }
 
     fn eval_const_bin(&self, op: BinOp, lv: ConstVal, rv: ConstVal, ty: TyId) -> Option<(ConstVal, TyId)> {

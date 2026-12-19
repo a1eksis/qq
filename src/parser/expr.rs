@@ -10,6 +10,14 @@ impl Parser<'_> {
         let pb = self.in_brace; self.in_brace = true; let r = f(self); self.in_brace = pb; r
     }
 
+    fn with_delim<T>(&mut self, in_call_arg: bool, stop_at_as: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let (pi, pv) = (self.in_inline_if(), self.val_end());
+        self.set_in_inline_if(false); self.set_val_end(0);
+        let r = self.with_flags(in_call_arg, stop_at_as, f);
+        self.set_in_inline_if(pi); self.set_val_end(pv);
+        r
+    }
+
     pub(super) fn parse_expr(&mut self) -> ExprId {
         let sp = self.cur().span; if !self.enter_nest() { return self.expr(Expr::Int(0), sp); }
         let r = self.parse_expr_inner(); self.depth -= 1; r
@@ -31,7 +39,8 @@ impl Parser<'_> {
 
     fn parse_catch_arms(&mut self) -> Vec<CatchArm> {
         if self.eat(&TokKind::LBrace) {
-            let mut arms = Vec::new();
+            let (mut arms, pi) = (Vec::new(), self.in_inline_if());
+            self.set_in_inline_if(false);
             while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
                 self.skip_nl_and_docs();
                 if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) { break; }
@@ -45,13 +54,16 @@ impl Parser<'_> {
                 self.eat(&TokKind::Semi); self.eat(&TokKind::Comma);
                 if self.pos == before { self.bump(); }
             }
+            self.set_in_inline_if(pi);
             self.expect(&TokKind::RBrace, "`}`");
             return arms;
         }
         let tag = if self.at_ident() && self.peek(1).kind == TokKind::Colon {
             let (s, _) = self.expect_ident("tag"); self.bump(); (s != "_").then_some(s)
         } else { None };
+        let pv = self.val_end(); self.set_val_end(0);
         let stmt = self.with_flags(false, false, Self::parse_stmt);
+        self.set_val_end(pv);
         vec![CatchArm { tag, body: vec![stmt] }]
     }
 
@@ -225,6 +237,7 @@ impl Parser<'_> {
     fn try_parse_generic_postfix(&mut self, expr: ExprId, start: Span) -> Option<ExprId> {
         let mark = self.save();
         let type_args = self.try_parse_type_args()?;
+        if self.pending_eq() { self.restore(mark); return None; }
         if self.at(&TokKind::LParen) {
             return Some(self.parse_call_suffix(expr, type_args, start));
         }
@@ -253,7 +266,8 @@ impl Parser<'_> {
         }
         let ok_ref = matches!(self.cur().kind, TokKind::Dot | TokKind::Comma | TokKind::RParen | TokKind::RBrack
             | TokKind::RBrace | TokKind::Semi | TokKind::Newline | TokKind::Dedent | TokKind::Eof | TokKind::As | TokKind::EqEq | TokKind::BangEq)
-            || (self.at_ident() && matches!(self.peek(1).kind, TokKind::Eq | TokKind::Colon));
+            || (self.at_ident() && matches!(self.peek(1).kind, TokKind::Eq | TokKind::Colon))
+            || (self.at(&TokKind::Eq) && self.cur().ws_before && matches!(self.peek(1).kind, TokKind::Ident(_)));
         if ok_ref {
             return Some(self.expr(Expr::GenericRef { base: expr, type_args }, start));
         }
@@ -272,7 +286,7 @@ impl Parser<'_> {
     fn parse_index_or_slice(&mut self, base: ExprId, start: Span) -> ExprId {
         let checked = self.eat(&TokKind::QLBrack);
         if !checked { self.bump(); }
-        let kind = self.with_flags(false, false, |p| {
+        let kind = self.with_delim(false, false, |p| {
             if !checked && (p.eat(&TokKind::DotDot) || p.eat(&TokKind::Colon)) {
                 Expr::Slice { base, start: None, end: (!p.at(&TokKind::RBrack)).then(|| p.parse_expr()) }
             } else {
@@ -307,9 +321,9 @@ impl Parser<'_> {
         self.expr(Expr::Catch { inner, arms, propagate: true }, start)
     }
 
-    fn parse_named_list(&mut self, close: &TokKind, shorthand: bool) -> Vec<(Option<String>, ExprId)> {
+    fn parse_named_list(&mut self, close: &TokKind, mut shorthand: bool) -> Vec<(Option<String>, ExprId)> {
         let (is_struct, mut out) = (*close == TokKind::RBrace, Vec::new());
-        self.with_flags(true, false, |p| {
+        self.with_delim(true, false, |p| {
             while !p.at(close) && !p.at(&TokKind::Eof) {
                 p.skip_nl_and_docs();
                 if p.at(close) || p.at(&TokKind::Eof) { break; }
@@ -320,6 +334,7 @@ impl Parser<'_> {
                     p.eat(&TokKind::Comma);
                     continue;
                 }
+                if item_sh { shorthand = true; }
                 let tight_sh = is_struct && p.peek(1).kind == TokKind::Eq && p.peek(1).ws_before
                     && !p.peek(2).ws_before && matches!(p.peek(2).kind, TokKind::Ident(_));
                 let mut name = if item_sh || tight_sh { None } else {
@@ -332,7 +347,7 @@ impl Parser<'_> {
                 };
                 let start = p.pos;
                 let value = p.parse_bound_value();
-                if (shorthand || item_sh) && name.is_none() {
+                if shorthand && name.is_none() {
                     let (expr, span) = p.arena.get_expr(value);
                     if let Expr::Ident(n) = expr && p.pos == start + 1 { name = Some(n.clone()); }
                     else { p.diags.error("E018", span, "expected a field name or name=value"); }
@@ -377,29 +392,29 @@ impl Parser<'_> {
             TokKind::LBrack => self.parse_array_lit(start),
             TokKind::LBrace => self.parse_struct_lit(start, None),
             TokKind::If => {
-                let p = self.with_brace(Self::parse_if_parts);
+                let p = self.with_brace(|p| p.parse_if_parts(true));
                 let e = Expr::IfExpr { cond_bind: p.cond_bind, cond: p.cond, then_body: p.then_body, elifs: p.elifs, else_body: p.else_body };
                 self.expr(e, start)
             }
             TokKind::Match => {
-                let (scrut, arms) = self.with_brace(Self::parse_match_parts);
+                let (scrut, arms) = self.with_brace(|p| p.parse_match_parts(true));
                 self.expr(Expr::MatchExpr { scrut, arms }, start)
             }
             TokKind::Trust => {
                 self.bump();
                 let is_arena = matches!(&self.cur().kind, TokKind::Ident(s) if s == "arena");
                 if is_arena { self.bump(); }
-                let body = self.with_brace(Self::parse_block);
+                let body = self.with_brace(|p| p.parse_block_in(true, false));
                 self.expr(Expr::Trust { is_arena, body }, start)
             }
             TokKind::Pipe | TokKind::OrOr => self.parse_lambda(start),
             TokKind::LParen => {
                 if let Some(cast) = self.try_parse_paren_cast(start) { return cast; }
                 self.bump();
-                let first = self.with_flags(false, false, Self::parse_bound_value);
+                let first = self.with_delim(false, false, Self::parse_bound_value);
                 if self.eat(&TokKind::Comma) {
                     let mut fields = vec![LitField { name: None, value: first }];
-                    let rest = self.with_flags(true, false, |p| p.parse_csv(&TokKind::RParen, |p| Some(p.parse_bound_value())));
+                    let rest = self.with_delim(true, false, |p| p.parse_csv(&TokKind::RParen, |p| Some(p.parse_bound_value())));
                     for value in rest { fields.push(LitField { name: None, value }); }
                     self.expect(&TokKind::RParen, "`)`");
                     return self.expr(Expr::StructLit { ty: Some(TypeExpr::Tuple(Vec::new())), fields }, start);
@@ -440,7 +455,7 @@ impl Parser<'_> {
 
     fn parse_array_lit(&mut self, start: Span) -> ExprId {
         self.bump();
-        let items = self.with_flags(true, false, |p| p.parse_csv(&TokKind::RBrack, |p| Some(p.parse_bound_value())));
+        let items = self.with_delim(true, false, |p| p.parse_csv(&TokKind::RBrack, |p| Some(p.parse_bound_value())));
         self.expect(&TokKind::RBrack, "`]`");
         self.expr(Expr::ArrayLit(items), start)
     }

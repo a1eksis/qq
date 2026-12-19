@@ -44,7 +44,7 @@ Event.kb(k str,v bool) uses alloc mem { _key(&buf,k); buf.push_bool(v) }
 Event.ki(k str,v int) uses alloc mem { _key(&buf,k); buf.push_i64(v) }
 Event.kf(k str,v f64) uses alloc mem:
  _key(&buf,k)
- if v-v!=0.0: buf.push("null") else: buf.push_f64(v)
+ if !json.push_f64(&buf,v): buf.push("null")
 
 Event.close() uses alloc: buf.close()
 
@@ -60,19 +60,19 @@ Event.emit_fd(fd int) uses alloc io mem:
  buf.close()
 
 Event.emit() uses alloc io mem: emit_fd(2)
-debug(msg str) uses alloc io mem { if enabled(DEBUG) { e=event("debug",msg); e.emit() } }
-info(msg str) uses alloc io mem { if enabled(INFO) { e=event("info",msg); e.emit() } }
-warn(msg str) uses alloc io mem { if enabled(WARN) { e=event("warn",msg); e.emit() } }
-err(msg str) uses alloc io mem { if enabled(ERR) { e=event("err",msg); e.emit() } }
+debug(msg str) uses alloc io mem { if enabled(DEBUG) { use e=event("debug",msg); e.emit() } }
+info(msg str) uses alloc io mem { if enabled(INFO) { use e=event("info",msg); e.emit() } }
+warn(msg str) uses alloc io mem { if enabled(WARN) { use e=event("warn",msg); e.emit() } }
+err(msg str) uses alloc io mem { if enabled(ERR) { use e=event("err",msg); e.emit() } }
 
 test "log NDJSON escaping, non-finite floats, and level filtering":
  use e=event("info","a\x08b\x0cc\"d\\e\nf\rg\th\x01")
  imin=(0x8000_0000_0000_0000) as int
  e.ks("k","\x08\x0c"); e.ku("u",7); e.ki("i",-3); e.ki("mn",imin); e.kb("b",true)
- e.kf("f",1.5); e.kf("nf",0.0/0.0); e.kf("inf",1.0/0.0)
+ e.kf("f",1.5); e.kf("e",1e23); e.kf("nf",0.0/0.0); e.kf("inf",1.0/0.0)
  e.buf.push_byte('}'); s=e.buf.as_str()
  assert(json.validate(s))
- assert(str.ends_with(s,",\"lvl\":\"info\",\"msg\":\"a\\bb\\fc\\\"d\\\\e\\nf\\rg\\th\\u0001\",\"k\":\"\\b\\f\",\"u\":7,\"i\":-3,\"mn\":-9223372036854775808,\"b\":true,\"f\":1.5,\"nf\":null,\"inf\":null}"))
+ assert(str.ends_with(s,",\"lvl\":\"info\",\"msg\":\"a\\bb\\fc\\\"d\\\\e\\nf\\rg\\th\\u0001\",\"k\":\"\\b\\f\",\"u\":7,\"i\":-3,\"mn\":-9223372036854775808,\"b\":true,\"f\":1.5,\"e\":1e23,\"nf\":null,\"inf\":null}"))
  // Level filtering and parsing.
  set_level(WARN); assert(get_level()==WARN&&!enabled(DEBUG)&&!enabled(INFO)&&enabled(WARN)&&enabled(ERR))
  info("suppressed")
@@ -82,4 +82,4 @@ test "log NDJSON escaping, non-finite floats, and level filtering":
  assert((parse_level("DEBUG") ?? 9)==DEBUG&&(parse_level("Warning") ?? 9)==WARN&&(parse_level("ERROR") ?? 9)==ERR&&(parse_level("off") ?? 9)==OFF)
  if _=parse_level("bogus"): assert(false)
  // Negative fd emit_fd safely closes without writing to invalid fd.
- e2=event("warn","drop"); e2.emit_fd(-1)
+ use e2=event("warn","drop"); e2.emit_fd(-1)

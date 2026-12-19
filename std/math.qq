@@ -98,38 +98,41 @@ _ldexp(x f64,exp int) f64:
 
 /// IEEE-754 square root (handles `-0.0`, negatives -> NaN, `+Inf`, subnormals, `DBL_MAX`).
 sqrt(x f64) f64:
- if is_nan(x)||x==0.0: return x
- if x<0.0: return nan()
- if is_inf(x): return x
+ b=f64_bits(x)
+ if (b&_EXP)==_EXP: return if (b&_MANT)!=0||(b&_SIGN)==0: x else: nan()
+ if (b&0x7fff_ffff_ffff_ffff)==0: return x
+ if (b&_SIGN)!=0: return nan()
  v=x; scale=1.0
- if f64_bits(v)<(1<<52) { v*=18014398509481984.0; scale=1.0/134217728.0 }
- g=f64_from_bits((f64_bits(v)>>1)+(511<<52)+(1<<51))
- for _i..6: g=0.5*(g+v/g)
+ if b<(1<<52) { v*=18014398509481984.0; b=f64_bits(v); scale=1.0/134217728.0 }
+ g=f64_from_bits((b>>1)+(511<<52)+(1<<51))
+ for _..6: g=0.5*(g+v/g)
  g*scale
 
 /// Natural exponential `e^(hi + lo)` (accurate to `< 1 ULP`, including subnormals down to `-745`).
 _exp2(hi,lo f64) f64:
- if is_nan(hi): return hi
+ if hi!=hi: return hi
  if hi>=709.782712893384: return inf()
  if hi<=-745.1332191019412: return 0.0
  if hi==0.0&&lo==0.0: return 1.0
- kf=round(hi*1.44269504088896340736)
+ t=hi*1.44269504088896340736
+ k=(t+(if t>=0.0: 0.5 else: -0.5)) as int
+ kf=k as f64
  r=((hi-kf*_LN2_HI)-kf*_LN2_LO)+lo
  p=1.0/6227020800.0
  p=p*r+1.0/479001600.0; p=p*r+1.0/39916800.0; p=p*r+1.0/3628800.0
  p=p*r+1.0/362880.0; p=p*r+1.0/40320.0; p=p*r+1.0/5040.0
  p=p*r+1.0/720.0; p=p*r+1.0/120.0; p=p*r+1.0/24.0
  p=p*r+1.0/6.0; p=p*r+0.5; p=p*r+1.0; y=p*r+1.0
- _ldexp(y,kf as int)
+ if k>=-1022&&k<=1023: y*f64_from_bits(((k+1023) as uint)<<52) else: _ldexp(y,k)
 
 /// Natural exponential `e^x`.
 exp(x f64) f64: _exp2(x,0.0)
 
 /// High-precision `(hi, lo)` natural logarithm for finite `x > 0` (used by `ln` and `pow`).
 _ln2(x f64) (f64,f64):
- v=x; adj int = 0
- if f64_bits(v)<(1<<52) { v*=18014398509481984.0; adj=-54 }
- b=f64_bits(v); k=((b>>52) as int)-1023+adj
+ b=f64_bits(x); adj int = 0
+ if b<(1<<52) { b=f64_bits(x*18014398509481984.0); adj=-54 }
+ k=((b>>52) as int)-1023+adj
  m=f64_from_bits((b&_MANT)|(1023<<52))
  if m>1.4142135623730951 { m*=0.5; k++ }
  u=(m-1.0)/(m+1.0); s=u*u
@@ -143,11 +146,11 @@ _ln2(x f64) (f64,f64):
 
 /// Natural logarithm `ln(x)` (IEEE-754 edge cases + subnormals + `1e300`/`1e-300`).
 ln(x f64) f64:
- if is_nan(x): return x
+ if x!=x: return x
  if x<0.0: return nan()
  if x==0.0: return -inf()
- if is_inf(x): return x
  if x==1.0: return 0.0
+ if x>1.7976931348623157e308: return x
  t=_ln2(x)
  t.0+t.1
 
@@ -183,19 +186,15 @@ pow(x,y f64) f64:
  r=_exp2(p1,e1)
  if neg: -r else: r
 
-_mul128(a,b uint) (uint,uint):
- al=a&0xffff_ffff; ah=a>>32; bl=b&0xffff_ffff; bh=b>>32
- p0=al*bl; p1=al*bh; p2=ah*bl; p3=ah*bh
- mid=(p0>>32)+(p1&0xffff_ffff)+(p2&0xffff_ffff)
- (p3+(p1>>32)+(p2>>32)+(mid>>32),(p0&0xffff_ffff)|(mid<<32))
-
 /// Range reduction `x = q * (pi/2) + r` with `|r| <= pi/4` (Cody-Waite + Payne-Hanek).
 _trig_red(x f64) (uint,f64):
- ax=abs_f(x)
+ ax=if x<0.0: -x else: x
  if ax<1048576.0:
-  kf=round(x*0.63661977236758134308)
+  t=x*0.63661977236758134308
+  k=(t+(if t>=0.0: 0.5 else: -0.5)) as int
+  kf=k as f64
   r=((x-kf*_PIO2_1)-kf*_PIO2_2)-kf*_PIO2_3
-  return (((kf as int) as uint)&3,r)
+  return ((k as uint)&3,r)
  b=f64_bits(ax); e=((b>>52)&0x7ff)-1023; m=(b&_MANT)|(1<<52)
  p=if e>=54: e-54 else: 0
  wi=p>>6; bo=p&63
@@ -206,11 +205,11 @@ _trig_red(x f64) (uint,f64):
  h0=if bo==0: w0 else: (w0<<bo)|(w1>>(64-bo))
  h1=if bo==0: w1 else: (w1<<bo)|(w2>>(64-bo))
  h2=if bo==0: w2 else: (w2<<bo)|(w3>>(64-bo))
- a2=_mul128(m,h2); a1=_mul128(m,h1); a0=_mul128(m,h0)
- p1=a1.1+a2.0; c1=if p1<a1.1: 1 else: 0
- s2=a0.1+a1.0; c2=if s2<a0.1: 1 else: 0
+ a2h=umulh(m,h2); a1h=umulh(m,h1); a1l=m*h1; a0h=umulh(m,h0); a0l=m*h0
+ p1=a1l+a2h; c1=(p1<a1l) as uint
+ s2=a0l+a1h; c2=(s2<a0l) as uint
  p2=s2+c1; if p2<s2: c2++
- p3=a0.0+c2
+ p3=a0h+c2
  fb=192+p+52-e
  q=0; top=0
  if fb==190 { q=(p2>>62)&3; top=(p2<<2)|(p1>>62) }
@@ -238,13 +237,13 @@ _cos_k(r f64) f64:
  1.0+s*p
 
 sin(x f64) f64:
- if !is_finite(x): return nan()
+ if x-x!=0.0: return nan()
  if x==0.0: return x
  q,r=_trig_red(x)
  if q==0: _sin_k(r) elif q==1: _cos_k(r) elif q==2: -_sin_k(r) else: -_cos_k(r)
 
 cos(x f64) f64:
- if !is_finite(x): return nan()
+ if x-x!=0.0: return nan()
  if x==0.0: return 1.0
  q,r=_trig_red(x)
  if q==0: _cos_k(r) elif q==1: -_sin_k(r) elif q==2: -_cos_k(r) else: _sin_k(r)

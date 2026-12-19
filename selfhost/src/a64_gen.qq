@@ -11,10 +11,10 @@ struct AGen:
  ro Buf
  ro_map map.StrMap
  glob_off, fn_pos, ca_off Vec<uint>
- glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
+ glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
  has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, is_raw, shared_ep bool
  hc_v, hc_r uint[4]
- loc_off, loc_ty, loc_reg, loc_wt, sp_ptr, sp_len, sc_s, sc_e, sc_cpts, sc_wpts, ty_sz, peep_ts Vec<uint>
+ loc_off, loc_ty, loc_reg, loc_wt, sp_ptr, sp_len, sc_s, sc_e, sc_cpts, sc_wpts, ty_sz, peep_ts, peep_mp Vec<uint>
  loc_nopin, sc_spb, ty_sc, peep_b Vec<byte>
  clean Vec<Cleanup>
  loops Vec<LoopCtx>
@@ -44,7 +44,7 @@ is_ropt(g *AGen, ty uint) bool: if ty < g.ty_sc.len: (g.ty_sc[ty] & 2) != 0 else
 
 _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked bool) AGen:
  r = reach.compute(sm, entry, is_test)
- wcap = sm.ctx.stmts.len * 8; if wcap < 4096: wcap = 4096
+ wcap = sm.ctx.stmts.len * 12; if wcap < 4096: wcap = 4096
  rcap = if sm.ctx.stmts.len > 4096: sm.ctx.stmts.len else: 4096
  nt = sm.tys.len; tsz = vec.with_cap<uint>(nt); tsc = vec.with_cap<byte>(nt)
  for ti..nt { tsz.push(sm.ty_size(ti)); tsc.push(((if is_scalar(sm, ti): 1 else: 0) | (if is_reg_opt(sm, ti): 2 else: 0)) as byte) }
@@ -52,9 +52,9 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked bool) A
  g = AGen{
   sm=sm a=asm_with_cap(wcap) ro=str.buf_with_cap(rcap) ro_map=map.str_new()
   glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.with_cap<uint>(sm.fns.len + sm.iimpls.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len)
-  glob_sz=0 init_pos=0 rt_used=0 cur_fn=NO sret_off=0 self_off=0 arg_sp_off=0 sret_reg=0 self_reg=0 tcur=0 tmax=0 tmp_base=NO fresh_lo=0 fresh_hi=0 n_saved=0 tco_pos=NO tco_acc_reg=0 esp=0 esp_lim=5 hc_n=0 leaf_mask=0 hwc_off=NO hwc_reg=0
+  glob_sz=0 init_pos=0 rt_used=0 cur_fn=NO sret_off=0 self_off=0 arg_sp_off=0 sret_reg=0 self_reg=0 tcur=0 tmax=0 tpin=0 tmp_base=NO fresh_lo=0 fresh_hi=0 n_saved=0 tco_pos=NO tco_acc_reg=0 esp=0 esp_lim=5 hc_n=0 leaf_mask=0 hwc_off=NO hwc_reg=0
   has_trap=false release=release unchecked=unchecked no_div_chk=false has_err=false frameless=false compact_sp=false used_fp=false bail_fp=false need_hwc=false is_raw=is_raw shared_ep=false
-  loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() sp_ptr=vec.new<uint>() sp_len=vec.new<uint>() sc_s=vec.with_cap<uint>(32) sc_e=vec.with_cap<uint>(32) sc_cpts=vec.with_cap<uint>(32) sc_wpts=vec.with_cap<uint>(32) ty_sz=tsz peep_ts=vec.with_cap<uint>(64)
+  loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() sp_ptr=vec.new<uint>() sp_len=vec.new<uint>() sc_s=vec.with_cap<uint>(32) sc_e=vec.with_cap<uint>(32) sc_cpts=vec.with_cap<uint>(32) sc_wpts=vec.with_cap<uint>(32) ty_sz=tsz peep_ts=vec.with_cap<uint>(64) peep_mp=vec.with_cap<uint>(256)
   loc_nopin=vec.new<byte>() sc_spb=vec.with_cap<byte>(8) ty_sc=tsc peep_b=pb
   clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() sroa=vec.with_cap<SroaLoc>(8)
   brks=vec.new<uint>() cnts=vec.new<uint>() scr=vec.with_cap<uint>(64) brs=vec.with_cap<uint>(32) crc_stubs=vec.new<uint>() ep_patches=vec.with_cap<uint>(8) ep_brs=vec.with_cap<uint>(8) trap_brs=vec.with_cap<uint>(8)
@@ -79,8 +79,11 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked bool) A
  g.glob_sz = goff; consts.intern_const_arrs(sm, &r.ca_live, &g.ro, &g.ca_off)
  init_fix = if is_raw: emit_raw_entry(&g.a, entry) else: NO
  for fid..sm.fns.len:
+  if g.trap_brs.len > 0 && g.a.pos() - (g.trap_brs[0] >> 16) > 190000: a64_chk.flush_trap_stubs(&g)
+  if g.release && r.fn_live[fid]: g.a.align16()
   g.fn_pos.push(g.a.pos())
   if r.fn_live[fid] && !g.has_err && !g.a.overflow: _emit_fn(&g, fid)
+ a64_chk.flush_trap_stubs(&g)
  g.init_pos = g.a.pos()
  _emit_init(&g, &r.glob_live)
  // Zero-reloc PIE-safe interface vtables as 1-word `b <method>` jump tables at `fn_pos[fns.len + ii]`.
@@ -99,7 +102,7 @@ _close_gen(g *AGen):
  g.a.close(); g.ro.close(); g.ro_map.close()
  g.glob_off.close(); g.fn_pos.close(); g.ca_off.close(); g.loc_off.close(); g.loc_ty.close()
  g.loc_reg.close(); g.loc_wt.close(); g.loc_nopin.close(); g.sp_ptr.close(); g.sp_len.close(); g.sc_s.close(); g.sc_e.close(); g.sc_cpts.close(); g.sc_wpts.close(); g.sc_spb.close()
- g.clean.close(); g.loops.close(); g.sroa.close(); g.brks.close(); g.cnts.close(); g.scr.close(); g.brs.close(); g.crc_stubs.close(); g.ep_patches.close(); g.ep_brs.close(); g.trap_brs.close(); g.elid.close(); g.ty_sz.close(); g.ty_sc.close(); g.peep_ts.close(); g.peep_b.close()
+ g.clean.close(); g.loops.close(); g.sroa.close(); g.brks.close(); g.cnts.close(); g.scr.close(); g.brs.close(); g.crc_stubs.close(); g.ep_patches.close(); g.ep_brs.close(); g.trap_brs.close(); g.elid.close(); g.ty_sz.close(); g.ty_sc.close(); g.peep_ts.close(); g.peep_mp.close(); g.peep_b.close()
 
 emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf uses alloc mem:
  g = _emit_body(sm, entry, release, is_test, false, unchecked)
@@ -125,33 +128,23 @@ emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf us
  code_vm = a64_macho.TEXT_VMADDR + lay.code_off
  stubs_vm = a64_macho.TEXT_VMADDR + lay.stubs_off
  ro_vm = a64_macho.TEXT_VMADDR + lay.ro_off
- for fi..g.a.fixups.len:
-  fx = g.a.fixups[fi]
-  pc = code_vm + fx.idx * 4
+ fx_n = g.a.fixups.len
+ for fi..fx_n:
+  fx = trust { g.a.fixups.ptr[fi] }; idx = fx.idx
   if fx.kind == FX_FN:
-   d = (g.fn_pos[fx.a] as int) - (fx.idx as int); g.a.chk26(d)
-   g.a.words[fx.idx] = if fx.tail: encode_b(d) else: encode_bl(d)
+   d = (trust { g.fn_pos.ptr[fx.a] } as int) - (idx as int)
+   if d < -33554432 || d > 33554431: g.a.overflow = true
+   trust { g.a.words.ptr[idx] = ((if fx.tail: 0x14000000 else: 0x94000000) | ((d as uint) & 0x03ffffff)) as word }
+  elif fx.kind == FX_RO: g.a.patch_adrp_add(idx, fx.b, code_vm + idx * 4, ro_vm + fx.a)
+  elif fx.kind == FX_TRAP: trust { g.a.words.ptr[idx] = (0x94000000 | ((((rt.trap_pos as int) - (idx as int)) as uint) & 0x03ffffff)) as word }
+  elif fx.kind == FX_GLOB: g.a.patch_adrp_add(idx, fx.b, code_vm + idx * 4, lay.data_vm + fx.a)
   elif fx.kind == FX_RT:
    rp = rt.rt_pos[fx.a]
-   if rp != NO:
-    g.a.words[fx.idx] = encode_bl((rp as int) - (fx.idx as int))
-   else:
-    si = sym_map.get(imps[rt.rt_imp[fx.a]]) ?? 0
-    _patch_stub(&g.a, fx.idx, pc, stubs_vm, si, false)
-  elif fx.kind == FX_EXT:
-   si = sym_map.get(_ext_sym(sm, fx.a)) ?? 0
-   _patch_stub(&g.a, fx.idx, pc, stubs_vm, si, false)
-  elif fx.kind == FX_IMP:
-   si = sym_map.get(imps[fx.a]) ?? 0
-   _patch_stub(&g.a, fx.idx, pc, stubs_vm, si, fx.tail)
-  elif fx.kind == FX_TRAP:
-   g.a.words[fx.idx] = encode_bl((rt.trap_pos as int) - (fx.idx as int))
-  elif fx.kind == FX_RO:
-   g.a.patch_adrp_add(fx.idx, fx.b, pc, ro_vm + fx.a)
-  elif fx.kind == FX_GLOB:
-   g.a.patch_adrp_add(fx.idx, fx.b, pc, lay.data_vm + fx.a)
-  elif fx.kind == FX_FNADDR:
-   g.a.patch_adrp_add(fx.idx, fx.b, pc, code_vm + g.fn_pos[fx.a] * 4)
+   if rp != NO: trust { g.a.words.ptr[idx] = encode_bl((rp as int) - (idx as int)) }
+   else { si = sym_map.get(imps[rt.rt_imp[fx.a]]) ?? 0; _patch_stub(&g.a, idx, code_vm + idx * 4, stubs_vm, si, false) }
+  elif fx.kind == FX_EXT { si = sym_map.get(_ext_sym(sm, fx.a)) ?? 0; _patch_stub(&g.a, idx, code_vm + idx * 4, stubs_vm, si, false) }
+  elif fx.kind == FX_IMP { si = sym_map.get(imps[fx.a]) ?? 0; _patch_stub(&g.a, idx, code_vm + idx * 4, stubs_vm, si, fx.tail) }
+  elif fx.kind == FX_FNADDR: g.a.patch_adrp_add(idx, fx.b, code_vm + idx * 4, code_vm + trust { g.fn_pos.ptr[fx.a] } * 4)
  cp = g.a.words.ptr as const *byte
  out = if g.has_err || g.a.overflow: str.buf_new() else: a64_macho.build_macho(&lay, cp, code_len, &g.ro, &sorted, rt.data_sz, lay.code_off + main_pos * 4)
  sym_map.close(); sorted.close(); imps.close()
@@ -194,6 +187,8 @@ alloc_tmp(g *AGen, sz, al uint) uint:
  g.tcur = nxt; if nxt > g.tmax { g.tmax = nxt; if g.frameless || g.compact_sp { g.used_fp = true; g.bail_fp = true } }; off
 
 alloc_tmp_ty(g *AGen, ty uint) uint: alloc_tmp(g, ty_size_c(g, ty), g.sm.ty_align(ty))
+pin_tmp(g *AGen) { if g.tcur > g.tpin: g.tpin = g.tcur }
+reset_tmp(g *AGen, m uint) { g.tcur = if m < g.tpin: g.tpin else: m }
 
 fp_addr(g *AGen, rd, off uint) uses alloc { g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }; g.a.add_sub_const(rd, FP, off, X16, false) }
 
@@ -239,6 +234,7 @@ st_loc(g *AGen, rs, lid, ty uint) uses alloc:
  r = g.loc_reg[lid]
  if r != 0 { mov_norm(g, r, rs, ty); return }
  st_fp_scalar(g, rs, g.loc_off[lid], ty)
+st_param_loc(g *AGen, rs, lid, ty uint) uses alloc { r = g.loc_reg[lid]; if r != 0: g.a.mov_reg(r, rs) else: st_fp_scalar(g, rs, g.loc_off[lid], ty) }
 
 ld_self(g *AGen, rt uint) uses alloc { if g.self_reg != 0 { if g.self_reg != rt: g.a.mov_reg(rt, g.self_reg) } else: ld64_fp(g, rt, g.self_off) }
 st_self(g *AGen, rs uint) uses alloc { if g.self_reg != 0 { if g.self_reg != rs: g.a.mov_reg(g.self_reg, rs) } else: st64_fp(g, rs, g.self_off) }
@@ -313,7 +309,8 @@ patch_frame(g *AGen, p uint) uses alloc mem: a64_opt4.patch_pos_frame(g, p)
 _emit_fn(g *AGen, fid uint):
  f = g.sm.fns[fid]
  g.cur_fn = fid; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false
- g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.trap_brs.clear(); g.sp_ptr.clear(); g.sp_len.clear()
+ g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.sp_ptr.clear(); g.sp_len.clear()
+ if a64_inl.is_bitcast_fn(g.sm, fid) { if ty_size_c(g, f.ret) == 4 { if g.sm.is_signed(f.ret): g.a.sxtw(0, 0) else: g.a.mov32(0, 0) }; g.a.ret(); return }
  if a64_tco.try_emit_shrinkwrap(g, fid) || a64_peep.try_emit_tiny_leaf(g, fid) || a64_opt5.try_emit_cold_guard(g, fid): return
  a64_reg.plan_fn(g, fid)
  g.tco_pos = NO; g.tco_acc_reg = 0
@@ -322,7 +319,7 @@ _emit_fn(g *AGen, fid uint):
  elif tk == 1: g.tco_pos = 0
  a64_opt3.assign_hoisted(g)
  base_sz = 16 + pool.align_u(g.n_saved, 2) * 8
- g.tcur = base_sz; g.tmax = base_sz; g.sret_off = 0; g.self_off = 0; g.arg_sp_off = 0
+ g.tcur = base_sz; g.tmax = base_sz; g.tpin = base_sz; g.sret_off = 0; g.self_off = 0; g.arg_sp_off = 0
  has_sret = fn_has_sret(g.sm, f.ret, f.fallible)
  nslots_in = (if has_sret: 1 else: 0) + (if f.recv != NO: 1 else: 0) + f.par_n
  if has_sret && g.sret_reg == 0: g.sret_off = alloc_tmp(g, 8, 8)
@@ -333,7 +330,7 @@ _emit_fn(g *AGen, fid uint):
   for i..g.loc_ty.len:
    if g.loc_reg[i] != 0 || is_sp_param(g, i) || is_ptr_param(g, i) || is_sroa_loc(g, i) || (i >= f.nlocals && g.loc_wt[i] == 0): continue
    if (pl == 0) == is_scalar(g.sm, g.loc_ty[i]) { lo = alloc_tmp_ty(g, g.loc_ty[i]); g.loc_off[i] = lo }
- g.tmp_base = g.tmax; need_raw = false; any_agg = false; min_pin = 9
+ g.tmp_base = g.tmax; pin_tmp(g); need_raw = false; any_agg = false; min_pin = 9
  if g.sret_reg >= 2 && g.sret_reg < min_pin: min_pin = g.sret_reg
  if g.self_reg >= 2 && g.self_reg < min_pin: min_pin = g.self_reg
  for i..f.par_n:
@@ -347,9 +344,9 @@ _emit_fn(g *AGen, fid uint):
  no_fp = (g.leaf_mask & 4096) == 0 && g.tmax == base_sz && nslots_in <= 8
  try_fl = no_fp && (g.leaf_mask & 64) != 0 && g.n_saved == 0 && g.tco_pos == NO && g.hwc_reg == 0
  try_csp = no_fp && !try_fl; try_lcsp = try_csp && (g.leaf_mask & 64) != 0 && g.n_saved > 0 && g.hwc_reg == 0
- sw = g.a.words.len; sf = g.a.fixups.len; sov = g.a.overflow; serr = g.has_err; sv_tco = g.tco_pos
+ sw = g.a.words.len; sf = g.a.fixups.len; st_tr = g.trap_brs.len; sov = g.a.overflow; serr = g.has_err; sv_tco = g.tco_pos
  for pass..3:
-  g.frameless = try_fl && pass == 0; g.compact_sp = !g.frameless && try_csp; g.used_fp = false; g.bail_fp = false; g.shared_ep = !g.frameless && g.n_saved >= 2
+  g.frameless = try_fl && pass == 0; g.compact_sp = !g.frameless && try_csp; g.used_fp = false; g.bail_fp = false; g.shared_ep = !g.frameless
   if g.compact_sp && try_lcsp { g.leaf_mask |= 8192 } else { g.leaf_mask &= ~8192 }
   if nslots_in > 8: g.a.mov_sp(17, 31)
   fp_patch = if g.frameless: 0 else: begin_frame(g)
@@ -368,7 +365,7 @@ _emit_fn(g *AGen, fid uint):
     sl++
     if is_sp_param(g, i): a64_opt3.load_sp_param(g, i, r)
     elif is_ptr_param(g, i): st_ptr_param(g, i, r)
-    elif is_scalar(g.sm, pt): st_loc(g, r, i, pt)
+    elif is_scalar(g.sm, pt): st_param_loc(g, r, i, pt)
     else: a64_opt4.emit_copy_fp_dst(g, g.loc_off[i], r, g.sm.ty_size(pt))
   elif !a64_peep.try_shuffle_params_reg(g, f, has_sret, any_agg, nslots_in):
    a64_opt2.shuffle_params_spill(g, fid, has_sret, nslots_in)
@@ -378,15 +375,16 @@ _emit_fn(g *AGen, fid uint):
   if g.tco_pos != NO { g.a.align16(); g.tco_pos = g.a.pos() }
   a64_stmt.emit_fn_body(g, fid); a64_opt4.flush_epilog(g)
   if g.crc_stubs.len > 0: a64_crc.flush_crc_stubs(g)
+  rx1 = f.fallible || is_ropt(g, f.ret)
   if g.frameless:
-   if g.tmax == base_sz && !g.used_fp && a64_opt2.frameless_ok(&g.a, sw, sf) { a64_opt2.peep_fn(&g.a, &g.peep_ts, &g.peep_b, ps, sf); a64_chk.flush_trap_stubs(g); return }
+   if g.tmax == base_sz && !g.used_fp && a64_opt2.frameless_ok(&g.a, sw, sf) { a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return }
    try_csp = g.tmax == base_sz && !g.used_fp
   elif g.compact_sp:
-   if g.tmax == base_sz && !g.used_fp && (!try_lcsp || a64_opt2.frameless_ok(&g.a, sw, sf)) { a64_opt2.peep_fn(&g.a, &g.peep_ts, &g.peep_b, ps, sf); a64_chk.flush_trap_stubs(g); return }
+   if g.tmax == base_sz && !g.used_fp && (!try_lcsp || a64_opt2.frameless_ok(&g.a, sw, sf)) { a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return }
    if try_lcsp { try_lcsp = false; try_csp = g.tmax == base_sz && !g.used_fp } else { try_csp = false }
-  else { a64_opt2.peep_fn(&g.a, &g.peep_ts, &g.peep_b, ps, sf); patch_frame(g, fp_patch); a64_chk.flush_trap_stubs(g); return }
-  g.a.words.len = sw; g.a.fixups.len = sf; g.a.no_retarget = sw; g.a.overflow = sov; g.has_err = serr; g.tco_pos = sv_tco; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false; g.shared_ep = false; g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.trap_brs.clear()
-  g.tcur = base_sz; g.tmax = base_sz; g.esp = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
+  else { a64_opt4.patch_pos_frame_ex(g, fp_patch, true); a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return }
+  g.a.words.len = sw; g.a.fixups.len = sf; g.trap_brs.len = st_tr; g.a.no_retarget = sw; g.a.overflow = sov; g.has_err = serr; g.tco_pos = sv_tco; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false; g.shared_ep = false; g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear()
+  g.tcur = base_sz; g.tmax = base_sz; g.tpin = base_sz; g.esp = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
 
 _emit_init(g *AGen, glive *Vec<bool>):
  g.cur_fn = NO; g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear(); g.sp_ptr.clear(); g.sp_len.clear()
@@ -396,9 +394,9 @@ _emit_init(g *AGen, glive *Vec<bool>):
   if !glive[gi]: continue
   gv = g.sm.globals[gi].val
   if gv != NO: a64_reg.scan_expr(g, gv, 0)
- g.tcur = 16; g.tmax = 16; g.sret_off = 0; g.self_off = 0
+ g.tcur = 16; g.tmax = 16; g.tpin = 16; g.sret_off = 0; g.self_off = 0
  for i..g.loc_ty.len { g.loc_reg.push(0); lo = alloc_tmp_ty(g, g.loc_ty[i]); g.loc_off.push(lo) }
- g.tmp_base = g.tmax; g.fresh_lo = 0; g.fresh_hi = 0; fp_patch = begin_frame(g)
+ g.tmp_base = g.tmax; pin_tmp(g); g.fresh_lo = 0; g.fresh_hi = 0; fp_patch = begin_frame(g)
  for gi..g.sm.globals.len:
   if !glive[gi]: continue
   gl = g.sm.globals[gi]
@@ -414,7 +412,7 @@ _emit_init(g *AGen, glive *Vec<bool>):
    a64_rt.emit_glob_addr(&g.a, 14, g.glob_off[gi])
    ld64_fp(g, 15, ts)
    emit_copy(g, 14, 15, g.sm.ty_size(gl.ty))
-  g.tcur = m
+  reset_tmp(g, m)
  emit_epilog(g)
  if g.crc_stubs.len > 0: a64_crc.flush_crc_stubs(g)
  a64_chk.flush_trap_stubs(g)

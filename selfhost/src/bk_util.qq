@@ -1,0 +1,72 @@
+/// Shared pure backend helpers across C11, interpreter, WASM32, and x86-64.
+
+import ast.*; import tys.*
+
+struct OptU: ok bool, v uint
+
+is_scalar(sm *Sema, ty uint) bool:
+ if ty == NO || ty == T_ERR || ty == T_VOID || ty == T_BOOL: return true
+ t = sm.tys[ty]
+ if t.kind in K_INT,K_FLOAT,K_PTR,K_FNPTR: return true
+ t.kind == K_ENUM && !sm.enums[t.a].is_tagged
+
+has_sret(sm *Sema, ty uint) bool: !is_scalar(sm, ty) && ty != T_VOID
+is_seq_kind(k uint) bool: k in K_ARRAY,K_SLICE,K_STR,K_BYTES
+
+norm_const(v uint, t Ty) uint:
+ if t.kind == K_BOOL: return if v != 0: 1 else: 0
+ if t.kind != K_INT: return v
+ if t.a == 8: return if t.flag: ((v as i8) as int) as uint else: v & 0xff
+ if t.a == 16: return if t.flag: ((v as i16) as int) as uint else: v & 0xffff
+ if t.a == 32: return if t.flag: ((v as i32) as int) as uint else: v & 0xffffffff
+ v
+
+const_u64(sm *Sema, eid uint) OptU:
+ if eid == NO || eid >= sm.einfo.len: return OptU{}
+ ei = sm.einfo[eid]; t = sm.tys[ei.ty]; tk = t.kind
+ if tk != K_INT && tk != K_BOOL && !(tk == K_ENUM && !sm.enums[t.a].is_tagged): return OptU{}
+ if ei.rk == RK_CONST && ei.r2 == 0: return OptU{ok=true v=norm_const(ei.r1, t)}
+ if ei.rk == RK_ENUM_VAL && !sm.enums[ei.r1].is_tagged: return OptU{ok=true v=ei.r2}
+ ex = sm.ctx.exprs[eid]; k = ex.kind
+ if k == EK_INT || k == EK_CHAR: return OptU{ok=true v=norm_const(if k == EK_CHAR: ex.ival & 0xff else: ex.ival, t)}
+ if k == EK_BOOL: return OptU{ok=true v=if ex.flag: 1 else: 0}
+ if k == EK_UNARY && ex.a == UO_NEG && tk == K_INT:
+  c = const_u64(sm, ex.b)
+  if c.ok: return OptU{ok=true v=norm_const(0 - c.v, t)}
+ if k == EK_CAST:
+  bk = sm.tys[sm.einfo[ex.b].ty].kind
+  if bk == K_INT || bk == K_BOOL:
+   c = const_u64(sm, ex.b)
+   if c.ok: return OptU{ok=true v=norm_const(c.v, t)}
+ OptU{}
+
+idx_const_ok(sm *Sema, ieid, len uint) bool:
+ if ieid >= sm.ctx.exprs.len || ieid >= sm.einfo.len: return false
+ ix = sm.ctx.exprs[ieid]
+ if ix.kind != EK_INT || ix.ival >= len: return false
+ t = sm.tys[sm.einfo[ieid].ty]
+ if t.kind != K_INT || t.a == 0: return false
+ if t.flag: ix.ival < ((1 as uint) << (t.a - 1)) elif t.a < 64: ix.ival < ((1 as uint) << t.a) else: true
+
+inv_cmp(op uint) uint:
+ match op:
+  BO_EQ: BO_NE
+  BO_NE: BO_EQ
+  BO_LT: BO_GE
+  BO_LE: BO_GT
+  BO_GT: BO_LE
+  _: BO_LT
+
+/// Returns `NO` if `eid` denotes a stable lvalue address; otherwise returns the root rvalue `ExprId` whose storage must be pinned.
+rval_root(sm *Sema, eid uint) uint:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ei.rk in RK_LOCAL,RK_GLOBAL,RK_CONST_ARR,RK_SELF,RK_SELF_FIELD,RK_WITH_FIELD: return NO
+ if ei.rk == RK_CAPTURE: return if ei.r2 == 0: NO else: eid
+ if ex.kind == EK_DEREF: return NO
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD: return if ei.r3 != 0: NO else: rval_root(sm, ex.a)
+ if ex.kind == EK_INDEX && !ex.flag: return if sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY: rval_root(sm, ex.a) else: NO
+ eid
+
+/// Returns `true` if scalar pattern `pid` matches via a 64-bit equality check against `want`; `false` for wild/range/str/tagged/impossible.
+is_tagged_pat(sm *Sema, sty uint, pi PatInfo) bool:
+ !pi.is_const && sm.tys[sty].kind == K_ENUM && sm.enums[sm.tys[sty].a].is_tagged

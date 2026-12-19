@@ -1,4 +1,5 @@
 use super::collect::*;
+use super::consts::{ExactInt, MODE_CMP};
 use super::fx::*;
 use super::*;
 
@@ -400,5 +401,94 @@ impl Checker<'_> {
             for t in call.type_args { self.resolve_type_ctx(ctx, t, call.span); }
             self.diags.error("E111", call.span, "non-generic call takes no type arguments");
         }
+    }
+
+    pub(super) fn check_asm_u32_call(&mut self, ctx: &mut FnCtx, call: &CallSite<'_>) -> TyId {
+        ctx.used_effects = ctx.used_effects.union(Effects::MMIO);
+        self.check_arity(ctx, "asm_u32", 1, call.args.len(), call.span);
+        if let Some(a0) = call.args.first() {
+            let (sp, prev_d) = (call.arena.get_expr(a0.value).1, self.diags.items.len());
+            let at = self.check_expr(call.arena, ctx, a0.value, Some(self.types.u32_));
+            self.check_compat_expr(ctx, a0.value, at, self.types.u32_, sp);
+            let mut word = 0u32;
+        match (!self.expr_uses_local_or_implicit(call.arena, ctx, a0.value)).then(|| self.eval_const(call.arena, ctx.module, a0.value, false)).flatten() {
+            Some((ConstVal::Int(v), _, ex)) if ex.map_or((0..=u32::MAX as i128).contains(&v), |e| e.fits(32, false)) => word = v as u32,
+            Some((ConstVal::Int(v), _, _)) if ctx.report && self.diags.items.len() == prev_d => self.diags.error("E116", sp, format!("asm_u32 instruction {v} out of range for 'word'")),
+            Some((ConstVal::Int(_), _, _)) => {}
+            _ if ctx.report => self.diags.error("E124", sp, "asm_u32 argument must be a compile-time constant 'word'"),
+            _ => {}
+        }
+            if ctx.report { self.expr_res.insert(call.id, ExprRes::Builtin(Builtin::AsmU32(word))); }
+        }
+        self.types.void
+    }
+
+    fn expr_uses_local_or_implicit(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        match arena.get_expr(id).0 {
+            Expr::Ident(n) => ctx.lookup(n).is_some() || self.lookup_implicit_field(ctx, n).is_some(),
+            Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Try(inner)
+            | Expr::AddrOf(inner) | Expr::Deref(inner) => self.expr_uses_local_or_implicit(arena, ctx, *inner),
+            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => {
+                self.expr_uses_local_or_implicit(arena, ctx, *lhs) || self.expr_uses_local_or_implicit(arena, ctx, *rhs)
+            }
+            Expr::Field { base, .. } => self.expr_uses_local_or_implicit(arena, ctx, *base),
+            Expr::Call { args, .. } => args.iter().any(|a| self.expr_uses_local_or_implicit(arena, ctx, a.value)),
+            _ => false,
+        }
+    }
+
+    fn lookup_untyped_expr<'a>(&self, arena: &'a Arena, ctx: &FnCtx, id: ExprId) -> Option<(usize, &'a str, ExactInt)> {
+        match arena.get_expr(id).0 {
+            Expr::Ident(n) => {
+                if ctx.lookup(n).is_some() || ctx.lookup_capture(n).is_some()
+                    || self.lookup_implicit_field(ctx, n).is_some() || self.global_map[ctx.module].contains_key(n) { return None; }
+                if let Some(&ex) = self.const_untyped[ctx.module].get(n) { return Some((ctx.module, n, ex)); }
+                if self.consts[ctx.module].contains_key(n) || self.const_array_map[ctx.module].contains_key(n) { return None; }
+                let tmi = self.find_imported_mod_ro(ctx.module, n, Self::has_value).ok()??;
+                (!self.global_map[tmi].contains_key(n)).then(|| self.const_untyped[tmi].get(n).map(|&ex| (tmi, n.as_str(), ex))).flatten()
+            }
+            Expr::Field { base, name } => {
+                let (tmi, _) = self.as_mod_prefix(arena, ctx, *base)?;
+                (!self.global_map[tmi].contains_key(name)).then(|| self.const_untyped[tmi].get(name).map(|&ex| (tmi, name.as_str(), ex))).flatten()
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn try_neg_untyped(&mut self, arena: &Arena, ctx: &FnCtx, inner: ExprId, exp_in: Option<TyId>, mode: u8, span: Span) -> Option<TyId> {
+        let (tmi, name, ex) = self.lookup_untyped_expr(arena, ctx, inner)?;
+        let et = exp_in.filter(|&t| self.types.is_int(t) && (self.types.is_signed(t) || ex.neg))?;
+        let name = name.to_string();
+        self.check_privacy(ctx.module, tmi, &name, arena.get_expr(inner).1, ctx.report);
+        let nex = ex.neg();
+        let def_ty = if nex.neg || ex.mag == 0 { self.types.i64_ } else { self.types.u64_ };
+        let ty = self.resolve_exact_int(ctx, nex, def_ty, (Some(et), mode), span, &name);
+        self.expr_ty[inner.0 as usize] = ty;
+        if ctx.report { self.expr_res.insert(inner, ExprRes::Const(ex.raw())); }
+        Some(ty)
+    }
+
+    pub(super) fn is_pos_flex(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        matches!(arena.get_expr(id).0, Expr::Int(_) | Expr::Float(_)) || self.lookup_untyped_expr(arena, ctx, id).is_some_and(|(_, _, ex)| !ex.neg)
+    }
+
+    pub(super) fn is_flex_lit(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        match arena.get_expr(id).0 {
+            Expr::Int(_) | Expr::Float(_) | Expr::None | Expr::DotIdent(_) => true,
+            Expr::Unary { op: UnOp::Neg, inner } => matches!(arena.get_expr(*inner).0, Expr::Int(_) | Expr::Float(_)) || self.lookup_untyped_expr(arena, ctx, *inner).is_some(),
+            _ => self.lookup_untyped_expr(arena, ctx, id).is_some(),
+        }
+    }
+
+    pub(super) fn check_chained_cmp(&mut self, arena: &Arena, ctx: &mut FnCtx, vals: &[ExprId]) -> TyId {
+        let (mut prev, mut skip) = (None, None);
+        for (i, &v) in vals.iter().enumerate() { if !self.is_flex_lit(arena, ctx, v) { prev = Some(self.check_expr(arena, ctx, v, None)); skip = Some(i); break; } }
+        for (i, &v) in vals.iter().enumerate() {
+            if skip == Some(i) { continue; }
+            let vt = self.check_expr_inner(arena, ctx, v, prev, MODE_CMP);
+            if let Some(pt) = prev { self.check_cmp_signs(ctx, pt, vt, arena.get_expr(v).1); }
+            if prev.is_none() && !self.is_pos_flex(arena, ctx, v) { prev = Some(vt); }
+        }
+        self.types.bool_
     }
 }

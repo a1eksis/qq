@@ -5,15 +5,18 @@ import ast.*; import tys.*; import wasm_enc.*; import wasm_gen.*
 WLOC_TAG = (1 as uint) << 62
 WLOC_MASK = WLOC_TAG - 1
 
-struct OptU: ok bool, v uint
-
 is_prom(g *WGen, lid uint) bool: lid < g.loc_wloc.len && g.loc_wloc[lid] != NO
 alloc_i64(g *WGen) uint { s = g.wbase + g.wcur; g.wcur++; if g.wcur > g.wmax { g.wmax = g.wcur }; s }
 ld_self(g *WGen) uses alloc { if g.self_wloc != NO: w_lget(g, g.self_wloc) else: ld_fp(g, g.self_off) }
 ld_loc(g *WGen, lid, ty uint) uses alloc { if is_prom(g, lid): w_lget(g, g.loc_wloc[lid]) else { lget(&g.b, g.fp_loc); ld_scalar_at(g, ty, g.loc_off[lid]) } }
 
+w_set_loc(g *WGen, lid uint) uses alloc:
+ wl = g.loc_wloc[lid]
+ if lid < g.loc_i32.len && g.loc_i32[lid] != NO { ltee(&g.b, wl); wasm_enc.op(&g.b, I32_WRAP); w_lset(g, g.loc_i32[lid]) }
+ else: w_lset(g, wl)
+
 emit_into_loc(g *WGen, eid, ty, lid uint) uses alloc mem:
- if is_prom(g, lid) { wasm_expr.emit_coerce(g, eid, ty, NO); w_lset(g, g.loc_wloc[lid]) }
+ if is_prom(g, lid) { wasm_expr.emit_coerce(g, eid, ty, NO); w_set_loc(g, lid) }
  else: wasm_expr.emit_into_fp(g, eid, ty, g.loc_off[lid])
 
 emit_into_slot(g *WGen, eid, ty, slot uint) uses alloc mem:
@@ -21,41 +24,22 @@ emit_into_slot(g *WGen, eid, ty, slot uint) uses alloc mem:
  else: wasm_expr.emit_into_fp(g, eid, ty, slot)
 
 ctz_u64(v uint) uint: if v == 0: 0 else: ctz(v)
-
-norm_const(v uint, t tys.Ty) uint:
- if t.kind == K_BOOL: return if v != 0: 1 else: 0
- if t.kind != K_INT: return v
- if t.a == 8: return if t.flag: ((v as i8) as int) as uint else: v & 0xff
- if t.a == 16: return if t.flag: ((v as i16) as int) as uint else: v & 0xffff
- if t.a == 32: return if t.flag: ((v as i32) as int) as uint else: v & 0xffffffff
- v
-
-const_u64(sm *Sema, eid uint) OptU:
- if eid == NO || eid >= sm.einfo.len: return OptU{}
- et = sm.einfo[eid].ty; t = sm.tys[et]
- if t.kind != K_INT && t.kind != K_BOOL: return OptU{}
- if sm.einfo[eid].rk == RK_CONST && sm.einfo[eid].r2 == 0: return OptU{ok=true v=norm_const(sm.einfo[eid].r1, t)}
- ex = sm.ctx.exprs[eid]; k = ex.kind
- if k == EK_INT || k == EK_CHAR: return OptU{ok=true v=norm_const(if k == EK_CHAR: ex.ival & 0xff else: ex.ival, t)}
- if k == EK_BOOL: return OptU{ok=true v=if ex.flag: 1 else: 0}
- if k == EK_UNARY && ex.a == UO_NEG && t.kind == K_INT:
-  c = const_u64(sm, ex.b)
-  if c.ok: return OptU{ok=true v=norm_const(0 - c.v, t)}
- if k == EK_CAST:
-  eb = ex.b; bk = sm.tys[sm.einfo[eb].ty].kind
-  if bk == K_INT || bk == K_BOOL:
-   c = const_u64(sm, eb)
-   if c.ok: return OptU{ok=true v=norm_const(c.v, t)}
- OptU{}
+norm_const(v uint, t tys.Ty) uint: bk_util.norm_const(v, t)
+const_u64(sm *Sema, eid uint) bk_util.OptU: bk_util.const_u64(sm, eid)
 
 is_nz_const(sm *Sema, eid, ty uint) bool:
  c = const_u64(sm, eid)
  c.ok && norm_const(c.v, sm.tys[ty]) != 0
 
-_ensure(g *WGen, lid uint) { while g.loc_ty.len <= lid { g.loc_ty.push(T_U64); g.loc_nopin.push(0); g.loc_used.push(0) } }
+_ensure(g *WGen, lid uint) { while g.loc_ty.len <= lid { g.loc_ty.push(T_U64); g.loc_nopin.push(0); g.loc_used.push(0); g.loc_wr.push(0); g.loc_rd.push(0) } }
 _rec(g *WGen, lid, ty uint) { if lid != NO { _ensure(g, lid); g.loc_ty[lid] = ty; g.loc_used[lid] = 1 } }
 _use(g *WGen, lid uint) { if lid != NO { _ensure(g, lid); g.loc_used[lid] = 1 } }
 _nopin(g *WGen, lid uint) { if lid != NO { _ensure(g, lid); g.loc_nopin[lid] = 1; g.loc_used[lid] = 1 } }
+_wr(g *WGen, lid, n uint) { if lid != NO { _ensure(g, lid); g.loc_wr[lid] += n } }
+_rd_ptr(g *WGen, id uint):
+ aei = g.sm.einfo[id]; w = if g.scan_d > 0: 6 else: 1
+ if aei.rk == RK_SELF: g.self_rd += w
+ elif aei.rk == RK_LOCAL { _ensure(g, aei.r1); g.loc_rd[aei.r1] += w }
 
 _mark_addr(g *WGen, eid uint):
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
@@ -72,41 +56,41 @@ _scan_s(g *WGen, s, n uint):
   sid = g.sm.ctx.ids[s + i]; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
   if k == SK_EXPR: _scan_e(g, st.a)
   elif k == SK_INCDEC:
-   aei = g.sm.einfo[st.a]; if aei.rk == RK_SELF { g.self_nopin = true } elif aei.rk == RK_LOCAL && aei.r1 == g.p0_lid { g.p0_mut = true }
+   aei = g.sm.einfo[st.a]; if aei.rk == RK_SELF { g.self_nopin = true } elif aei.rk == RK_LOCAL { _wr(g, aei.r1, 2) }
    _scan_e(g, st.a)
   elif k == SK_WITH:
-   if si.var_id != NO { _rec(g, si.var_id, si.var_ty); if !g.sm.is_ptr(si.var_ty): _nopin(g, si.var_id) }
+   if si.var_id != NO { _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, 2); if !g.sm.is_ptr(si.var_ty): _nopin(g, si.var_id) }
    _scan_e(g, st.a)
   elif k == SK_USE:
-   _rec(g, si.var_id, si.var_ty)
+   _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, 2)
    if !si.flag: _nopin(g, si.var_id)
    _scan_e(g, st.a)
-  elif k == SK_DECL { _rec(g, si.var_id, si.var_ty); if st.b != NO: _scan_e(g, st.b) }
+  elif k == SK_DECL { _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, if st.b != NO && g.scan_d == 0: 1 else: 2); if st.b != NO: _scan_e(g, st.b) }
   elif k == SK_UNPACK:
    if si.var_id != NO && si.var_ty != NO && g.sm.tys[si.var_ty].kind == K_STRUCT:
     sti = g.sm.structs[g.sm.tys[si.var_ty].a]
-    for j..si.extra: _rec(g, g.sm.tids[si.var_id + j], g.sm.sfields[sti.f_s + j].ty)
+    for j..si.extra { ul = g.sm.tids[si.var_id + j]; _rec(g, ul, g.sm.sfields[sti.f_s + j].ty); _wr(g, ul, 2) }
    _scan_e(g, st.c)
   elif k == SK_ASSIGN:
-   if si.is_new: _rec(g, si.var_id, si.var_ty)
-   aei = g.sm.einfo[st.a]; if aei.rk == RK_SELF { g.self_nopin = true } elif aei.rk == RK_LOCAL && aei.r1 == g.p0_lid { g.p0_mut = true }
+   if si.is_new { _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, if g.scan_d == 0: 1 else: 2) }
+   else { aei = g.sm.einfo[st.a]; if aei.rk == RK_SELF { g.self_nopin = true } elif aei.rk == RK_LOCAL { _wr(g, aei.r1, 2) } }
    _scan_e(g, st.a); _scan_e(g, st.c)
   elif k == SK_RETURN { if st.a != NO: _scan_e(g, st.a) }
   elif k == SK_GUARD { _scan_e(g, st.a); if st.b == GK_RETURN && st.c != NO: _scan_e(g, st.c) }
   elif k == SK_IF: _scan_if(g, st.a)
-  elif k == SK_WHILE { _scan_e(g, st.a); if st.flag: _rec(g, si.var_id, si.var_ty); _scan_invs(g, st); _scan_s(g, st.b, st.c) }
-  elif k == SK_FOR_RANGE { _scan_e(g, st.a); _scan_e(g, st.b); _rec(g, si.var_id, T_U64); _scan_invs(g, st); _scan_s(g, st.c, st.d) }
-  elif k == SK_FOR_ITER { _scan_e(g, st.a); if st.flag: _rec(g, si.var2_id, T_U64); _rec(g, si.var_id, si.var_ty); if st.b != NO: _scan_e(g, st.b); _scan_invs(g, st); _scan_s(g, st.c, st.d) }
+  elif k == SK_WHILE { g.scan_d++; _scan_e(g, st.a); if st.flag { _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, 2) }; _scan_invs(g, st); _scan_s(g, st.b, st.c); g.scan_d-- }
+  elif k == SK_FOR_RANGE { _scan_e(g, st.a); _scan_e(g, st.b); _rec(g, si.var_id, T_U64); _wr(g, si.var_id, 2); g.scan_d++; _scan_invs(g, st); _scan_s(g, st.c, st.d); g.scan_d-- }
+  elif k == SK_FOR_ITER { _scan_e(g, st.a); if st.flag { _rec(g, si.var2_id, T_U64); _wr(g, si.var2_id, 2) }; _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, 2); g.scan_d++; if st.b != NO { _scan_e(g, st.b) }; _scan_invs(g, st); _scan_s(g, st.c, st.d); g.scan_d-- }
   elif k == SK_MATCH: _scan_m(g, st.a, st.b, st.c)
   elif k == SK_DEFER || k == SK_TRUST: _scan_s(g, st.a, st.b)
 
 _scan_if(g *WGen, id uint):
  d = g.sm.ctx.ifs[id]; _scan_e(g, d.cond)
- if d.has_bind: _rec(g, g.sm.if_var[id], g.sm.if_ty[id])
+ if d.has_bind { _rec(g, g.sm.if_var[id], g.sm.if_ty[id]); _wr(g, g.sm.if_var[id], 2) }
  _scan_s(g, d.th_s, d.th_n)
  for i..d.el_n:
   eid = d.el_s + i; el = g.sm.ctx.elifs[eid]; _scan_e(g, el.cond)
-  if el.has_bind: _rec(g, g.sm.elif_var[eid], g.sm.elif_ty[eid])
+  if el.has_bind { _rec(g, g.sm.elif_var[eid], g.sm.elif_ty[eid]); _wr(g, g.sm.elif_var[eid], 2) }
   _scan_s(g, el.b_s, el.b_n)
  _scan_s(g, d.eb_s, d.eb_n)
 
@@ -116,33 +100,31 @@ _scan_m(g *WGen, sc, a_s, a_n uint):
   ar = g.sm.ctx.arms[a_s + i]
   for j..ar.p_n:
    pi = g.sm.pinfo[ar.p_s + j]
-   for bi..pi.b_n { pb = g.sm.pbinds[pi.b_s + bi]; _rec(g, pb.var_id, pb.ty) }
+   for bi..pi.b_n { pb = g.sm.pbinds[pi.b_s + bi]; _rec(g, pb.var_id, pb.ty); _wr(g, pb.var_id, 2) }
   _scan_s(g, ar.b_s, ar.b_n)
-
-_chk_p0(g *WGen, id uint) { aei = g.sm.einfo[id]; if (aei.rk == RK_SELF && g.p0_lid == NO) || (aei.rk == RK_LOCAL && aei.r1 == g.p0_lid): g.p0_uses++ }
 
 _scan_e(g *WGen, id uint):
  ex = g.sm.ctx.exprs[id]; ei = g.sm.einfo[id]; k = ex.kind
  if k == EK_IDENT:
   if ei.rk == RK_LOCAL: _use(g, ei.r1)
   elif ei.rk == RK_CAPTURE: _use(g, 0)
-  elif ei.rk == RK_SELF_FIELD { if g.p0_lid == NO: g.p0_uses++ }
-  elif ei.rk == RK_WITH_FIELD { _use(g, ei.r1); if ei.r3 == 0 { _nopin(g, ei.r1) } elif ei.r1 == g.p0_lid { g.p0_uses++ } }
+  elif ei.rk == RK_SELF_FIELD { g.self_rd += if g.scan_d > 0: 6 else: 1 }
+  elif ei.rk == RK_WITH_FIELD { _use(g, ei.r1); if ei.r3 == 0 { _nopin(g, ei.r1) } else { _ensure(g, ei.r1); g.loc_rd[ei.r1] += if g.scan_d > 0: 6 else: 1 } }
   return
  if k == EK_UNARY || k == EK_CAST: _scan_e(g, ex.b)
  elif k == EK_BINARY { _scan_e(g, ex.b); _scan_e(g, ex.c) }
  elif k == EK_INDEX:
   bt = g.sm.einfo[ex.a].ty; bk = g.sm.tys[bt].kind
-  if !ex.flag && bk == K_ARRAY { _mark_addr(g, ex.a) } elif bk == K_PTR && g.sm.vec_buf_elem(bt) == NO { _chk_p0(g, ex.a) }
+  if !ex.flag && bk == K_ARRAY { _mark_addr(g, ex.a) } elif bk == K_PTR && g.sm.vec_buf_elem(bt) == NO { _rd_ptr(g, ex.a) }
   _scan_e(g, ex.a); _scan_e(g, ex.b)
  elif k == EK_COALESCE { _scan_e(g, ex.a); _scan_e(g, ex.b) }
  elif k == EK_CHAINED { for i..ex.b: _scan_e(g, g.sm.ctx.ids[ex.a + i]) }
  elif k == EK_IN { _scan_e(g, ex.a); for i..ex.c: _scan_e(g, g.sm.ctx.ids[ex.b + i]) }
  elif k == EK_ADDROF { _mark_addr(g, ex.a); _scan_e(g, ex.a) }
- elif k == EK_DEREF || k == EK_TRY { if k == EK_DEREF { _chk_p0(g, ex.a) }; _scan_e(g, ex.a) }
+ elif k == EK_DEREF || k == EK_TRY { if k == EK_DEREF { _rd_ptr(g, ex.a) }; _scan_e(g, ex.a) }
  elif k == EK_FIELD:
   if ei.rk == RK_SLICE_PTR && ei.r1 != 0: _mark_addr(g, ex.a)
-  elif ei.rk == RK_FIELD { if ei.r3 == 0: _mark_addr(g, ex.a) else: _chk_p0(g, ex.a) }
+  elif ei.rk == RK_FIELD { if ei.r3 == 0: _mark_addr(g, ex.a) else: _rd_ptr(g, ex.a) }
   _scan_e(g, ex.a)
  elif k == EK_SLICE { _scan_e(g, ex.a); if ex.b != NO { _scan_e(g, ex.b) }; if ex.c != NO { _scan_e(g, ex.c) } }
  elif k == EK_CALL:
@@ -176,20 +158,29 @@ _scan_e(g *WGen, id uint):
 
 _can_prom(g *WGen, lid uint) bool: g.loc_nopin[lid] == 0 && is_scalar(g.sm, g.loc_ty[lid]) && g.sm.ty_size(g.loc_ty[lid]) >= 1 && g.sm.ty_size(g.loc_ty[lid]) <= 8
 
-/// Scans function `fid`, assigns native WASM i64 locals for non-address-taken scalars, and emits param spills if needed.
+/// Scans function `fid`, assigns native WASM i64 locals and cached i32 pointer shadows, and emits param spills if needed.
 plan_fn(g *WGen, fid, sl0 uint) uses alloc mem:
  f = g.sm.fns[fid]
- if f.recv != NO { g.p0_lid = NO } elif f.par_n > 0 && g.sm.is_ptr(g.sm.fparams[f.par_s].ty) { g.p0_lid = 0 } else { g.p0_mut = true }
- for _i..f.nlocals { g.loc_ty.push(T_U64); g.loc_nopin.push(0); g.loc_used.push(0) }
+ for _i..f.nlocals { g.loc_ty.push(T_U64); g.loc_nopin.push(0); g.loc_used.push(0); g.loc_wr.push(0); g.loc_rd.push(0) }
  for i..f.par_n: _rec(g, i, g.sm.fparams[f.par_s + i].ty)
- if f.ret_lid != NO: _rec(g, f.ret_lid, f.ret)
+ if f.ret_lid != NO { _rec(g, f.ret_lid, f.ret); _wr(g, f.ret_lid, 2) }
  for i..f.req_n: _scan_e(g, g.sm.ctx.ids[f.req_s + i])
  for i..f.ens_n: _scan_e(g, g.sm.ctx.ids[f.ens_s + i])
  _scan_s(g, f.body_s, f.body_n)
- if !g.p0_mut && g.p0_uses >= 5 && (if g.p0_lid == NO: !g.self_nopin else: _can_prom(g, 0)):
-  g.p0_i32 = g.ti0 + 1; g.t0++; g.t1++
-  pw = if g.p0_lid == NO: sl0 else: sl0 + (if f.recv != NO: 1 else: 0)
-  lget(&g.b, pw); wasm_enc.op(&g.b, I32_WRAP); lset(&g.b, g.p0_i32)
+ for _i..g.loc_ty.len: g.loc_i32.push(NO)
+ if f.recv != NO && !g.self_nopin && g.self_rd >= 5:
+  g.self_i32 = g.ti0 + 1 + g.n_pi32; g.n_pi32++
+  lget(&g.b, sl0); wasm_enc.op(&g.b, I32_WRAP); w_lset(g, g.self_i32)
+ pbase = sl0 + (if f.recv != NO: 1 else: 0)
+ for i..g.loc_ty.len:
+  if g.n_pi32 >= 8: break
+  if !_can_prom(g, i) || !g.sm.is_ptr(g.loc_ty[i]): continue
+  if i < f.par_n && g.loc_wr[i] == 0 && g.loc_rd[i] >= 5:
+   s32 = g.ti0 + 1 + g.n_pi32; g.n_pi32++; g.loc_i32[i] = s32
+   lget(&g.b, pbase + i); wasm_enc.op(&g.b, I32_WRAP); w_lset(g, s32)
+  elif i >= f.par_n && g.loc_wr[i] == 1 && g.loc_rd[i] >= 6:
+   g.loc_i32[i] = g.ti0 + 1 + g.n_pi32; g.n_pi32++
+ g.t0 += g.n_pi32; g.t1 += g.n_pi32
  sl = sl0
  if f.recv != NO:
   if !g.self_nopin: g.self_wloc = sl
@@ -219,8 +210,7 @@ plan_init(g *WGen) uses alloc mem:
   else { lo = alloc_tmp_ty(g, g.loc_ty[i]); g.loc_wloc.push(NO); g.loc_off.push(lo) }
  g.wbase = base + g.n_prom
 
-inv_cmp(op uint) uint:
- if op == BO_EQ: BO_NE elif op == BO_NE: BO_EQ elif op == BO_LT: BO_GE elif op == BO_LE: BO_GT elif op == BO_GT: BO_LE else: BO_LT
+inv_cmp(op uint) uint: bk_util.inv_cmp(op)
 
 /// Compares `[lhs: i64, rhs: i64]` -> `[res: i32]` (uses `g.t1` for floats).
 emit_cmp_i32(g *WGen, op, ty uint) uses alloc:
@@ -257,7 +247,7 @@ emit_cond_i32(g *WGen, eid uint, neg bool) uses alloc mem:
  if k == EK_BINARY:
   op = ex.a
   if op == BO_LAND || op == BO_LOR:
-   if _pure_cond(g, ex.c) && (_is_01_cond(g, ex.b) || ((op == BO_LOR) != neg)):
+   if is_pure_cond(g, ex.c) && (_is_01_cond(g, ex.b) || ((op == BO_LOR) != neg)):
     emit_cond_i32(g, ex.b, neg); emit_cond_i32(g, ex.c, neg)
     wasm_enc.op(&g.b, if (op == BO_LAND) != neg: I32_AND else: I32_OR); return
    emit_cond_i32(g, ex.b, false); begin_if(g, I32)
@@ -306,14 +296,18 @@ _try_ld_u8_i32(g *WGen, eid uint) bool:
  off = wasm_expr.emit_addr_i32_off(g, eid); mem_op(&g.b, I32_LD8_U, 0, off); true
 
 _is_01_cond(g *WGen, eid uint) bool { k = g.sm.ctx.exprs[eid].kind; k == EK_BOOL || k == EK_BINARY || k == EK_CHAINED || k == EK_IN || (k == EK_UNARY && g.sm.ctx.exprs[eid].a == UO_NOT) }
-_pure_cond(g *WGen, eid uint) bool:
+is_pure_cond(g *WGen, eid uint) bool:
  ex = g.sm.ctx.exprs[eid]; k = ex.kind
  if k == EK_BOOL: return true
- if k == EK_UNARY && ex.a == UO_NOT: return _pure_cond(g, ex.b)
+ if k == EK_UNARY && ex.a == UO_NOT: return is_pure_cond(g, ex.b)
  if k == EK_BINARY:
-  if ex.a == BO_LAND || ex.a == BO_LOR: return _pure_cond(g, ex.b) && _pure_cond(g, ex.c)
+  if ex.a == BO_LAND || ex.a == BO_LOR: return is_pure_cond(g, ex.b) && is_pure_cond(g, ex.c)
   if is_cmp(ex.a) && !g.sm.is_str_like(g.sm.einfo[ex.b].ty) && !g.sm.is_float(g.sm.unify(g.sm.einfo[ex.b].ty, g.sm.einfo[ex.c].ty)): return is_pure_cheap(g, ex.b) && is_pure_cheap(g, ex.c)
  is_pure_cheap(g, eid) && !g.sm.is_opt(g.sm.einfo[eid].ty)
+
+is_simple_cmp(g *WGen, eid uint) bool:
+ ex = g.sm.ctx.exprs[eid]
+ ex.kind == EK_BINARY && is_cmp(ex.a) && !g.sm.is_str_like(g.sm.einfo[ex.b].ty) && !g.sm.is_float(g.sm.unify(g.sm.einfo[ex.b].ty, g.sm.einfo[ex.c].ty)) && is_pure_cheap(g, ex.b) && is_pure_cheap(g, ex.c)
 
 is_pure_cheap(g *WGen, eid uint) bool:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; k = ex.kind
@@ -332,11 +326,11 @@ try_emit_if_scalar(g *WGen, if_id, ty uint) bool uses alloc mem:
  if is_pure_cheap(g, ts.a) && is_pure_cheap(g, es.a):
   wasm_expr.emit_coerce(g, ts.a, ty, NO); wasm_expr.emit_coerce(g, es.a, ty, NO)
   emit_cond_i32(g, d.cond, false); wasm_enc.op(&g.b, SELECT)
-  g.tcur = m; g.wcur = mw; return true
+  reset_tmp(g, m); g.wcur = mw; return true
  emit_cond_i32(g, d.cond, false); begin_if(g, I64)
- wasm_expr.emit_coerce(g, ts.a, ty, NO); g.tcur = m; g.wcur = mw
+ wasm_expr.emit_coerce(g, ts.a, ty, NO); reset_tmp(g, m); g.wcur = mw
  wasm_enc.op(&g.b, ELSE); wasm_expr.emit_coerce(g, es.a, ty, NO)
- end_blk(g); g.tcur = m; g.wcur = mw; true
+ end_blk(g); reset_tmp(g, m); g.wcur = mw; true
 
 /// Emits integer `/` or `%` with const power-of-2 strength reduction and verified/const div-by-zero elision.
 emit_div_rem(g *WGen, lhs_eid, rhs_eid, op, ty, eid uint, is_wloc bool, wloc uint) uses alloc mem:
@@ -373,7 +367,7 @@ emit_coalesce(g *WGen, ex Expr, ty, dst uint) uses alloc mem:
  if !g.sm.is_opt(ot) { wasm_expr.emit_val(g, ex.a, dst); return }
  isz = g.sm.ty_size(ty); sc = is_scalar(g.sm, ty); ae = g.sm.ctx.exprs[ex.a]
  if sc && ((ae.kind == EK_IDENT && g.sm.einfo[ex.a].rk == RK_LOCAL) || ae.kind == EK_CALL):
-  od = if ae.kind == EK_IDENT: g.loc_off[g.sm.einfo[ex.a].r1] else { td = alloc_tmp_ty(g, ot); wasm_expr.emit_val(g, ex.a, td); wasm_enc.op(&g.b, DROP); td }
+  od = if ae.kind == EK_IDENT: g.loc_off[g.sm.einfo[ex.a].r1] else { td = alloc_tmp_ty(g, ot); wasm_expr.emit_val(g, ex.a, td); emit_drop_fp(g); td }
   lget(&g.b, g.fp_loc); mem_op(&g.b, I32_LD8_U, 0, od + isz); begin_if(g, I64)
   lget(&g.b, g.fp_loc); ld_scalar_at(g, ty, od); wasm_enc.op(&g.b, ELSE); wasm_expr.emit_coerce(g, ex.b, ty, NO)
   end_blk(g); return

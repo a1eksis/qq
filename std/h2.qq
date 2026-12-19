@@ -8,31 +8,11 @@ import std/net
 import std/str
 import std/vec
 
-const FT_DATA = 0
-const FT_HEADERS = 1
-const FT_PRIORITY = 2
-const FT_RST = 3
-const FT_SETTINGS = 4
-const FT_PUSH_PROMISE = 5
-const FT_PING = 6
-const FT_GOAWAY = 7
-const FT_WINUPD = 8
-const FT_CONT = 9
-
-const FL_END_STREAM = 1
-const FL_ACK = 1
-const FL_END_HEADERS = 4
-const FL_PADDED = 8
-const FL_PRIORITY = 0x20
-
-const SET_HDR_TBL = 1
-const SET_PUSH = 2
-const SET_MAX_STREAMS = 3
-const SET_INIT_WIN = 4
-const SET_MAX_FRAME = 5
-const SET_MAX_HDR_LIST = 6
-const SET_NO_RFC7540 = 9
-
+const FT_DATA = 0; const FT_HEADERS = 1; const FT_PRIORITY = 2; const FT_RST = 3; const FT_SETTINGS = 4
+const FT_PUSH_PROMISE = 5; const FT_PING = 6; const FT_GOAWAY = 7; const FT_WINUPD = 8; const FT_CONT = 9
+const FL_END_STREAM = 1; const FL_ACK = 1; const FL_END_HEADERS = 4; const FL_PADDED = 8; const FL_PRIORITY = 0x20
+const SET_HDR_TBL = 1; const SET_PUSH = 2; const SET_MAX_STREAMS = 3; const SET_INIT_WIN = 4
+const SET_MAX_FRAME = 5; const SET_MAX_HDR_LIST = 6; const SET_NO_RFC7540 = 9
 const _MAX_FRAME_CAP = 0x00ff_ffff
 
 /// 24-byte RFC 9113 HTTP/2 client connection preface.
@@ -53,10 +33,7 @@ struct H2Config:
 /// Returns an ergonomic HTTP/2 default config (`m,a,s,p` order, standard `SETTINGS`).
 default_config() H2Config uses alloc:
  ss=vec.with_cap<Setting>(4)
- ss.push(Setting{id=1 val=65536})
- ss.push(Setting{id=2 val=0})
- ss.push(Setting{id=4 val=6291456})
- ss.push(Setting{id=6 val=262144})
+ ss.push(Setting{id=1 val=65536}); ss.push(Setting{id=2 val=0}); ss.push(Setting{id=4 val=6291456}); ss.push(Setting{id=6 val=262144})
  H2Config{settings=ss conn_window_update=15663105 pseudo_order=['m','a','s','p']}
 
 /// Sets pseudo-header emission order; `order` must be a permutation of `"masp"`.
@@ -125,31 +102,40 @@ _enc_lower_hdr(out *str.Buf,name,val str) uses alloc:
 /// Encodes request pseudo-headers in exact `cfg.pseudo_order`, then regular headers.
 encode_req_headers(cfg *H2Config,r *H2Req) str.Buf uses alloc:
  out=str.buf_with_cap(if r.hdr_buf.len>4096: 256 else: 64+r.hdr_buf.len)
- for c in cfg.pseudo_order:
+ po=if cfg.pseudo_order[0]==0: "masp" else: cfg.pseudo_order[..] as str
+ for c in po:
   if c=='m': hpack.enc_header(&out,":method",r.method,false)
-  elif c=='a': hpack.enc_header(&out,":authority",r.authority,false)
   elif c=='s': hpack.enc_header(&out,":scheme",r.scheme,false)
-  else: hpack.enc_header(&out,":path",r.path,false)
+  elif c=='p': hpack.enc_header(&out,":path",r.path,false)
+  elif r.authority.len>0: hpack.enc_header(&out,":authority",r.authority,false)
  ps=r.hdr_buf.as_str(); n=r.hdrs.len
  ord=if r.header_order.len>0: r.header_order else: cfg.header_order
- if ord.len==0:
-  for h in r.hdrs { _enc_lower_hdr(&out,hpack.hdr_name(ps,h),hpack.hdr_val(ps,h)) }
+ if ord.len==0 { for h in r.hdrs { _enc_lower_hdr(&out,hpack.hdr_name(ps,h),hpack.hdr_val(ps,h)) }; return out }
+ if n<=64:
+  sent_m=0; p=0
+  while p<ord.len:
+   s=p; while p<ord.len&&ord[p]!=',': p++
+   tok=str.trim(ord[s..p])
+   if tok.len>0:
+    for i,h in r.hdrs:
+     bit=1<<i; if (sent_m&bit)!=0: continue
+     nm=hpack.hdr_name(ps,h)
+     if str.eq_ignore_ascii(nm,tok) { _enc_lower_hdr(&out,nm,hpack.hdr_val(ps,h)); sent_m|=bit }
+   if p<ord.len: p++
+  for i,h in r.hdrs { if (sent_m&(1<<i))==0: _enc_lower_hdr(&out,hpack.hdr_name(ps,h),hpack.hdr_val(ps,h)) }
   return out
- use sent=vec.with_cap<byte>(n)
- for _i..n: sent.push(0)
+ use sent=vec.with_cap<byte>(n); for _..n: sent.push(0)
  p=0
  while p<ord.len:
-  s=p
-  while p<ord.len&&ord[p]!=',': p++
+  s=p; while p<ord.len&&ord[p]!=',': p++
   tok=str.trim(ord[s..p])
   if tok.len>0:
    for i,h in r.hdrs:
     if sent[i]!=0: continue
     nm=hpack.hdr_name(ps,h)
-    if str.eq_ignore_ascii(nm,tok) { _enc_lower_hdr(&out,nm,hpack.hdr_val(ps,h)); sent[i]=1 }
+    if str.eq_ignore_ascii(nm,tok) { _enc_lower_hdr(&out,nm,hpack.hdr_val(ps,h)); sent.set(i,1) }
   if p<ord.len: p++
- for i,h in r.hdrs:
-  if sent[i]==0: _enc_lower_hdr(&out,hpack.hdr_name(ps,h),hpack.hdr_val(ps,h))
+ for i,h in r.hdrs { if sent[i]==0: _enc_lower_hdr(&out,hpack.hdr_name(ps,h),hpack.hdr_val(ps,h)) }
  out
 
 struct Frame: ftype, flags byte, sid word, payload str.Buf
@@ -253,9 +239,12 @@ _valid_h2_val(v str) bool:
 _is_conn_hdr(nm str) bool:
  str.eq_ignore_ascii(nm,"connection")||str.eq_ignore_ascii(nm,"keep-alive")||str.eq_ignore_ascii(nm,"proxy-connection")||str.eq_ignore_ascii(nm,"transfer-encoding")||str.eq_ignore_ascii(nm,"upgrade")
 
+_valid_pseudo(s str) bool { for c in s { if c<=0x20||c>=0x7f: return false }; true }
+
 _valid_req(r *H2Req) bool:
  if r.method.len==0||r.scheme.len==0||r.path.len==0: return false
- if !_valid_h2_val(r.method)||!_valid_h2_val(r.authority)||!_valid_h2_val(r.scheme)||!_valid_h2_val(r.path): return false
+ for c in r.method { if !_is_tchar_low(if 'A'<=c<='Z': c+32 else: c): return false }
+ if !_valid_pseudo(r.authority)||!_valid_pseudo(r.scheme)||!_valid_pseudo(r.path): return false
  ps=r.hdr_buf.as_str()
  for h in r.hdrs:
   nm=hpack.hdr_name(ps,h); vl=hpack.hdr_val(ps,h)
@@ -311,8 +300,18 @@ _send_inner(c *net.TcpStream,peer_mf *word,local_mf uint,dt *hpack.DynTable,sid 
   if dep==(sid as uint): return 2
   fl|=FL_PRIORITY as byte; _pu32(&pay,dep|(if hp.excl: 0x8000_0000 else: 0)); pay.push_byte(hp.weight)
  pay.push(hb.as_str())
- if pay.len>(*peer_mf as uint): return 2
- write_frame(c,FT_HEADERS as byte,fl,sid,pay.as_str()) !net { return 1 } !badh2 { return 2 }
+ mfu=*peer_mf as uint; ps_all=pay.as_str()
+ if ps_all.len<=mfu:
+  write_frame(c,FT_HEADERS as byte,fl,sid,ps_all) !net { return 1 } !badh2 { return 2 }
+ else:
+  if mfu<6: return 2
+  write_frame(c,FT_HEADERS as byte,(fl&(~(FL_END_HEADERS as byte))),sid,ps_all[..mfu]) !net { return 1 } !badh2 { return 2 }
+  ho=mfu
+  while ho<ps_all.len:
+   rem=ps_all.len-ho; ch=if rem<mfu: rem else: mfu; ho2=ho+ch
+   cfl=if ho2==ps_all.len: FL_END_HEADERS as byte else: 0
+   write_frame(c,FT_CONT as byte,cfl,sid,ps_all[ho..ho2]) !net { return 1 } !badh2 { return 2 }
+   ho=ho2
  if r.body.len>0:
   bo=0; mfu=*peer_mf as uint
   while bo<r.body.len:
@@ -437,6 +436,22 @@ test "h2 fingerprint, pseudo/header ordering, and loopback h2c":
  assert((_parse_status3("200") ?? 0)==200&&(_parse_status3("99") ?? 0)==0&&(_parse_status3("101") ?? 0)==0&&(_parse_status3("0200") ?? 0)==0&&(_parse_status3("600") ?? 0)==0)
  use brq=request("GET","e","http","/"); brq.header("Connection","keep-alive"); assert(!_valid_req(&brq))
  use brq2=request("GET","e","http","/"); brq2.header("TE","trailers"); assert(_valid_req(&brq2)); brq2.header("TE","gzip"); assert(!_valid_req(&brq2))
+ use brq3=request("GET /","e","http","/"); assert(!_valid_req(&brq3))
+ use brq4=request("GET","a b","http","/"); assert(!_valid_req(&brq4))
+ use brq5=request("GET","e","ht tp","/"); assert(!_valid_req(&brq5))
+ use brq6=request("GET","e","http","/a b"); assert(!_valid_req(&brq6))
+ // Empty authority omitted & zero-init H2Config defaults to m,a,s,p; outgoing HEADERS+CONTINUATION fragmentation.
+ use zcfg=H2Config{}; use rna=request("GET","","http","/na"); use zblk=encode_req_headers(&zcfg,&rna)
+ use zdb=str.buf_new(); use zdh=vec.new<hpack.Hdr>(); hpack.decode_block(zblk.as_str(),8,&zdb,&zdh)?
+ assert(zdh.len==3&&hpack.hdr_name(zdb.as_str(),zdh[0])==":method"&&hpack.hdr_name(zdb.as_str(),zdh[1])==":scheme"&&hpack.hdr_name(zdb.as_str(),zdh[2])==":path")
+ use bigv=str.repeat("v",20000); use rbig=request("GET","e","http","/big"); rbig.header("x-big",bigv.as_str())
+ cli.peer_max_frame=16384
+ use hb_ok=str.buf_new(); hpack.enc_header(&hb_ok,":status","200",false)
+ write_frame(&srv,FT_HEADERS as byte,(FL_END_HEADERS|FL_END_STREAM) as byte,7,hb_ok.as_str())?
+ use resp4=cli.send(&cfg,&rbig,64)?; assert(resp4.status==200)
+ use _s3=read_frame(&srv,16384)?; use _sa=read_frame(&srv,16384)?; use _s5=read_frame(&srv,16384)?
+ use rf1=read_frame(&srv,16384)?; use rf2=read_frame(&srv,16384)?
+ assert(rf1.sid==7&&rf1.ftype==FT_HEADERS&&(rf1.flags&FL_END_HEADERS)==0&&rf2.sid==7&&rf2.ftype==FT_CONT&&(rf2.flags&FL_END_HEADERS)!=0)
  use eh=str.buf_new(); _enc_lower_hdr(&eh,"x-low","1"); _enc_lower_hdr(&eh,"Authorization","tok")
  long_nm="X-Long-Header-Name-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-END"
  _enc_lower_hdr(&eh,long_nm,"v"); use edb=str.buf_new(); use edh=vec.new<hpack.Hdr>()

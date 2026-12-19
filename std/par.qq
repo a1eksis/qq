@@ -44,7 +44,7 @@ go<A, R>(f fn(A) R, arg A) Future<R>!thread uses alloc sync:
  jb=trust { alloc(FnJob<A, R>.size) as *FnJob<A, R> }
  trust { jb.f=f; jb.arg=arg; jb.slot.w=jb }
  th=_spawn(&jb.slot) !thread { drop_val(&jb.arg); trust { free(jb) }; fail thread }
- trust { Future<R>{th=th box=jb as *byte res_ptr=&jb.res} }
+ trust { Future<R>{=th box=jb as *byte res_ptr=&jb.res} }
 
 /// Joins the thread, frees its box, and returns `R`.
 Future<R>.join() R uses alloc sync panic:
@@ -128,7 +128,7 @@ shared<T>(v T) Shared<T> uses alloc sync:
 Shared<T>.clone() Shared<T> uses sync panic:
  assert((p as uint)!=0)
  trust { _=p.rc.inc() }
- Shared<T>{p=p}
+ Shared<T>{=p}
 
 Shared<T>.as_ref() const *T uses panic:
  assert((p as uint)!=0)
@@ -161,7 +161,7 @@ shared_lock<T>(v T) SharedLock<T> uses alloc sync:
 SharedLock<T>.clone() SharedLock<T> uses sync panic:
  assert((p as uint)!=0)
  trust { _=p.rc.inc() }
- SharedLock<T>{p=p}
+ SharedLock<T>{=p}
 
 SharedLock<T>.lock() LockGuard<T> uses sync panic:
  assert((p as uint)!=0)
@@ -204,7 +204,7 @@ oneshot<T>() OneShot<T> uses alloc sync:
 OneShot<T>.clone() OneShot<T> uses sync panic:
  assert((p as uint)!=0)
  trust { p.mu.lock(); p.rc++; p.mu.unlock() }
- OneShot<T>{p=p}
+ OneShot<T>{=p}
 
 OneShot<T>.send(v T) bool uses sync panic:
  assert((p as uint)!=0)
@@ -249,7 +249,7 @@ OneShot<T>.close() uses alloc sync:
  bp.mu.lock()
  bp.rc--
  rem=bp.rc
- if rem==1&&bp.state==0 { bp.state=2; bp.cv.broadcast() }
+ if rem==1&&bp.state==0: bp.cv.broadcast()
  bp.mu.unlock()
  if rem==0:
   if bp.state==1: drop_val(&bp.val)
@@ -264,7 +264,7 @@ ForJob<C>.run(lo, hi uint) uses mem sync { (f)(lo, hi, &ctx) }
 for_each<C>(p *sync.Pool, n uint, ctx C, f fn(uint, uint, const *C)) uses sync:
  if n==0: return
  trust:
-  jb=ForJob<C>{ctx=ctx f=f}
+  jb=ForJob<C>{=ctx f}
   sl=RangeSlot{w=&jb}
   sync.par_for(p, n, _run_rwork, (&sl) as uint)
 
@@ -303,7 +303,7 @@ reduce<C>(p *sync.Pool, n uint, ctx C, chunk_fn fn(uint, uint, const *C) uint, c
  if chunks<=1 { c0=ctx; return comb(init, trust { chunk_fn(0, n, &c0) }) }
  slots PadSlot[64]
  trust:
-  jb=RedJob<C>{n=n chunks=chunks ctx=ctx f=chunk_fn slots=&slots[0]}
+  jb=RedJob<C>{=n chunks ctx f=chunk_fn slots=&slots[0]}
   sl=RangeSlot{w=&jb}
   sync.par_for(p, chunks, _run_rwork, (&sl) as uint)
  acc=init
@@ -329,7 +329,7 @@ join2<A, B, R1, R2>(p *sync.Pool, f1 fn(A) R1, a1 A, f2 fn(B) R2, a2 B, r1 *R1, 
   *r2=f2(a2)
   if jb.state.cas(0, 1)==0: *r1=f1(a1)
   else:
-   if jb.state.load()!=2: for _s..1024 { if jb.state.load()==2: break }
+   if jb.state.load()!=2: for _..1024 { if jb.state.load()==2: break }
    if jb.state.load()!=2 { jb.mu.lock(); while jb.state.load()!=2: jb.cv.wait(&jb.mu); jb.mu.unlock() }
    memcpy(r1, &jb.res, R1.size)
   if jb.rc.sub(1)==1 { jb.cv.close(); jb.mu.close(); free(jb) }
@@ -347,7 +347,7 @@ struct SumCtx: scale uint
 struct RpcReq: x uint, reply OneShot<uint>
 
 _inc_lock(a AddArg) uses alloc sync panic:
- for _i..a.n { use g=a.lk.lock(); g.set(g.get()+1) }
+ for _..a.n { use g=a.lk.lock(); g.set(g.get()+1) }
  a.lk.close()
 _rpc_srv(r RpcReq) uses alloc sync panic:
  _=r.reply.send(r.x*3+1)
@@ -359,9 +359,9 @@ test "par go, Scope, Locked, Shared, SharedLock, OneShot, map, reduce, join2":
  use sl=shared_lock<uint>(0)
  if true:
   use sc=scope()
-  for _w..2: sc.go(_inc_lock, AddArg{lk=sl.clone() n=250})?
+  for _..2: sc.go(_inc_lock, AddArg{lk=sl.clone() n=250})?
   sc.wait(); sc.wait(); assert(sl.get()==500&&sl.strong_count()==1)
-  for _w..2: sc.go(_inc_lock, AddArg{lk=sl.clone() n=250})?
+  for _..2: sc.go(_inc_lock, AddArg{lk=sl.clone() n=250})?
  assert(sl.get()==1000&&sl.strong_count()==1)
  use lk=locked<uint>(10)
  if true { use g=lk.lock(); g.set(g.get()+32) }
@@ -406,11 +406,12 @@ test "par recursive join2 deadlock-free, OneShot close wakeup, chunk overflow":
  use t1=go_void(_drop_os, os1.clone())?
  if _=os1.recv(): assert(false)
  _=t1.join()
- // Sender closes before recv() also returns none immediately.
+ // Sender closes before recv() returns none immediately, and sole owner can still re-clone & send.
  use os2=oneshot<uint>()
  use t2=go_void(_drop_os_now, os2.clone())?
  _=t2.join()
  if _=os2.recv(): assert(false)
+ tx_r=os2.clone(); assert(tx_r.send(88)); tx_r.close(); assert((os2.recv() ?? 0)==88)
  // 3-handle OneShot: dropping 1 of 2 senders does NOT cancel remaining sender.
  use os3=oneshot<uint>()
  tx_a=os3.clone(); tx_b=os3.clone()

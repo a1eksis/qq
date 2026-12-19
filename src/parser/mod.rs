@@ -11,6 +11,11 @@ use crate::types::is_scalar_type_name;
 
 pub(super) const MAX_NEST: u32 = 512;
 pub(super) const MAX_CHAIN: u32 = 256;
+const TD_MASK: usize = 0xffff;
+const FLAG_PEQ: usize = 1 << 16;
+const FLAG_IIF: usize = 1 << 17;
+const VE_SHIFT: u32 = 18;
+const VE_MASK: usize = 3 << 18;
 
 #[derive(Clone, Copy)]
 pub(super) struct Mark { pub(super) pos: usize, pub(super) prev_span: Span, pub(super) diags_len: usize, pub(super) pending_gt: bool, pub(super) type_arg_depth: usize, pub(super) depth: u32 }
@@ -24,17 +29,22 @@ pub(super) struct FrameOpts {
     pub(super) allow_comma: bool,
     pub(super) require_delim: bool,
     pub(super) require_indent: bool,
+    pub(super) val_block: bool,
+    pub(super) if_branch: bool,
 }
 
 impl FrameOpts {
-    const fn new(mode: BlockMode, allow_comma: bool, require_delim: bool, require_indent: bool) -> Self {
-        Self { mode, allow_comma, require_delim, require_indent }
+    const fn new(mode: BlockMode, allow_comma: bool, require_delim: bool, require_indent: bool, val_block: bool, if_branch: bool) -> Self {
+        Self { mode, allow_comma, require_delim, require_indent, val_block, if_branch }
     }
 }
 
-pub(super) const BLOCK_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, false, true, true);
-pub(super) const ITEMS_OPTS: FrameOpts = FrameOpts::new(BlockMode::MultiInline, true, false, false);
-pub(super) const MATCH_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, true, true, true);
+pub(super) const BLOCK_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, false, true, true, false, false);
+pub(super) const VAL_BLOCK_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, false, true, true, true, false);
+pub(super) const IF_BLOCK_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, false, true, true, false, true);
+pub(super) const IF_VAL_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, false, true, true, true, true);
+pub(super) const ITEMS_OPTS: FrameOpts = FrameOpts::new(BlockMode::MultiInline, true, false, false, false, false);
+pub(super) const MATCH_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, true, true, true, false, false);
 
 pub struct Parser<'a> {
     pub(super) tokens: &'a [Token],
@@ -51,28 +61,13 @@ pub struct Parser<'a> {
     pub diags: &'a mut DiagBag,
 }
 
-pub fn parse_module(
-    name: String,
-    file: FileId,
-    tokens: &[Token],
-    arena: &mut Arena,
-    diags: &mut DiagBag,
-) -> Module {
+pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Arena, diags: &mut DiagBag) -> Module {
     let first_diag = diags.items.len();
     let init = tokens.first().map_or(0, |t| t.span.start as usize);
     let mut p = Parser {
-        tokens,
-        pos: 0,
-        prev_span: Span::new(file, init, init),
-        no_inline_catch: false,
-        stop_at_as: false,
-        in_call_arg: false,
-        in_brace: false,
-        pending_gt: false,
-        type_arg_depth: 0,
-        depth: 0,
-        arena,
-        diags,
+        tokens, pos: 0, prev_span: Span::new(file, init, init),
+        no_inline_catch: false, stop_at_as: false, in_call_arg: false, in_brace: false,
+        pending_gt: false, type_arg_depth: 0, depth: 0, arena, diags,
     };
     let (mut imports, mut decls) = (Vec::new(), Vec::new());
     p.skip_nl();
@@ -105,11 +100,20 @@ pub(crate) fn is_upper_ident(s: &str) -> bool {
 }
 
 impl Parser<'_> {
+    pub(super) fn tdepth(&self) -> usize { self.type_arg_depth & TD_MASK }
+    pub(super) fn set_tdepth(&mut self, d: usize) { self.type_arg_depth = (self.type_arg_depth & !TD_MASK) | (d & TD_MASK); }
+    pub(super) fn pending_eq(&self) -> bool { (self.type_arg_depth & FLAG_PEQ) != 0 }
+    pub(super) fn set_pending_eq(&mut self, v: bool) { if v { self.type_arg_depth |= FLAG_PEQ; } else { self.type_arg_depth &= !FLAG_PEQ; } }
+    pub(super) fn in_inline_if(&self) -> bool { (self.type_arg_depth & FLAG_IIF) != 0 }
+    pub(super) fn set_in_inline_if(&mut self, v: bool) { if v { self.type_arg_depth |= FLAG_IIF; } else { self.type_arg_depth &= !FLAG_IIF; } }
+    pub(super) fn val_end(&self) -> u8 { ((self.type_arg_depth & VE_MASK) >> VE_SHIFT) as u8 }
+    pub(super) fn set_val_end(&mut self, v: u8) { self.type_arg_depth = (self.type_arg_depth & !VE_MASK) | (((v as usize) & 3) << VE_SHIFT); }
+
     pub(super) fn cur(&self) -> &Token { self.peek(0) }
     pub(super) fn peek(&self, off: usize) -> &Token { self.tokens.get(self.pos.saturating_add(off)).unwrap_or(&EOF_TOKEN) }
-    pub(super) fn at(&self, k: &TokKind) -> bool { &self.cur().kind == k }
-    pub(super) fn at_ident(&self) -> bool { matches!(self.cur().kind, TokKind::Ident(_)) }
-    pub(super) fn at_member_ident(&self) -> bool { matches!(self.cur().kind, TokKind::Ident(_) | TokKind::With) }
+    pub(super) fn at(&self, k: &TokKind) -> bool { if self.pending_eq() { *k == TokKind::Eq } else { &self.cur().kind == k } }
+    pub(super) fn at_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_)) }
+    pub(super) fn at_member_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_) | TokKind::With) }
     pub(super) fn expect_member_ident(&mut self, what: &str) -> (String, Span) {
         if self.at(&TokKind::With) { let sp = self.bump().span; return ("with".into(), sp); }
         self.expect_ident(what)
@@ -176,27 +180,20 @@ impl Parser<'_> {
     }
 
     pub(super) fn bump(&mut self) -> Token {
+        if self.pending_eq() { self.set_pending_eq(false); return Token { kind: TokKind::Eq, span: self.prev_span, ws_before: false }; }
         let t = self.cur().clone();
         self.prev_span = t.span;
-        if !matches!(t.kind, TokKind::Eof) {
-            self.pos += 1;
-        }
+        if !matches!(t.kind, TokKind::Eof) { self.pos += 1; }
         t
     }
 
     pub(super) fn eat(&mut self, k: &TokKind) -> bool {
-        if self.at(k) {
-            self.bump();
-            true
-        } else {
-            false
-        }
+        if self.pending_eq() { if *k == TokKind::Eq { self.set_pending_eq(false); return true; } return false; }
+        if self.at(k) { self.bump(); true } else { false }
     }
 
     pub(super) fn expect(&mut self, k: &TokKind, what: &str) -> Span {
-        if self.at(k) {
-            self.bump().span
-        } else {
+        if self.eat(k) { self.prev_span } else {
             let sp = self.cur().span;
             if self.pos >= self.tokens.len() && self.diags.items.last().is_some_and(|d| d.code == "E020") { return sp; }
             self.diags.error("E010", sp, format!("expected {what}, found {:?}", self.cur().kind));
@@ -205,53 +202,29 @@ impl Parser<'_> {
     }
 
     pub(super) fn expect_ident(&mut self, what: &str) -> (String, Span) {
-        if let TokKind::Ident(s) = &self.cur().kind {
-            let s = s.clone();
-            (s, self.bump().span)
-        } else {
-            let sp = self.cur().span;
-            self.diags.error("E011", sp, format!("expected {what}, found {:?}", self.cur().kind));
-            (String::new(), sp)
-        }
+        if !self.pending_eq() && let TokKind::Ident(s) = &self.cur().kind { let s = s.clone(); (s, self.bump().span) }
+        else { let sp = self.cur().span; self.diags.error("E011", sp, format!("expected {what}, found {:?}", self.cur().kind)); (String::new(), sp) }
     }
 
-    pub(super) fn skip_nl(&mut self) {
-        while matches!(self.cur().kind, TokKind::Newline | TokKind::Semi) {
-            self.bump();
-        }
-    }
-
-    pub(super) fn skip_nl_and_docs(&mut self) {
-        while matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) {
-            self.bump();
-        }
-    }
+    pub(super) fn skip_nl(&mut self) { while !self.pending_eq() && matches!(self.cur().kind, TokKind::Newline | TokKind::Semi) { self.bump(); } }
+    pub(super) fn skip_nl_and_docs(&mut self) { while !self.pending_eq() && matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) { self.bump(); } }
 
     pub(super) fn collect_docs(&mut self) -> String {
         let mut lines = Vec::new();
         loop {
             self.skip_nl();
-            if let TokKind::Doc(s) = &self.cur().kind {
-                lines.push(s.clone());
-                self.bump();
-            } else {
-                break;
-            }
+            if let TokKind::Doc(s) = &self.cur().kind { lines.push(s.clone()); self.bump(); } else { break; }
         }
         lines.join("\n")
     }
 
     pub(super) fn at_stmt_end(&self) -> bool {
-        matches!(
-            self.cur().kind,
-            TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof
-        )
+        !self.pending_eq() && matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof)
     }
 
     pub(super) fn recover_line(&mut self) {
-        while !matches!(self.cur().kind, TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
-            self.bump();
-        }
+        self.set_pending_eq(false);
+        while !matches!(self.cur().kind, TokKind::Newline | TokKind::Dedent | TokKind::Eof) { self.bump(); }
         self.skip_nl();
     }
 
@@ -285,37 +258,29 @@ impl Parser<'_> {
         opts: FrameOpts,
         mut parse_item: impl FnMut(&mut Self) -> Option<T>,
     ) -> Vec<T> {
-        let (mut items, prev_brace) = (Vec::new(), self.in_brace);
+        let (mut items, prev_brace, prev_iif, prev_ve) = (Vec::new(), self.in_brace, self.in_inline_if(), self.val_end());
         if self.eat(&TokKind::LBrace) {
-            self.in_brace = true;
+            self.in_brace = true; self.set_in_inline_if(false); self.set_val_end(u8::from(opts.val_block));
             while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
                 self.skip_nl_and_docs();
-                if opts.allow_comma && self.eat(&TokKind::Comma) {
-                    continue;
-                }
-                if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
-                    break;
-                }
+                if opts.allow_comma && self.eat(&TokKind::Comma) { continue; }
+                if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) { break; }
                 self.push_framed_item(opts, &mut items, &mut parse_item, false);
             }
-            self.in_brace = prev_brace;
+            self.in_brace = prev_brace; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
             self.expect(&TokKind::RBrace, "`}`");
             return items;
         }
         if !self.eat(&TokKind::Colon) {
-            if opts.require_delim {
-                self.expect(&TokKind::Colon, "`:` or `{`");
-            }
+            if opts.require_delim { self.expect(&TokKind::Colon, "`:` or `{`"); }
             return items;
         }
         if self.eat(&TokKind::Newline) {
-            self.in_brace = false;
+            self.in_brace = false; self.set_in_inline_if(false); self.set_val_end(if opts.val_block { 2 } else { 0 });
             if self.eat(&TokKind::Indent) {
                 while !matches!(self.cur().kind, TokKind::Dedent | TokKind::Eof) {
                     self.skip_nl_and_docs();
-                    if matches!(self.cur().kind, TokKind::Dedent | TokKind::Eof) {
-                        break;
-                    }
+                    if matches!(self.cur().kind, TokKind::Dedent | TokKind::Eof) { break; }
                     self.push_framed_item(opts, &mut items, &mut parse_item, true);
                     let prev_ok = self.pos > 0
                         && matches!(self.tokens[self.pos - 1].kind, TokKind::Dedent | TokKind::Newline | TokKind::Semi);
@@ -328,28 +293,27 @@ impl Parser<'_> {
             } else if opts.require_indent {
                 self.diags.error("E016", self.cur().span, "expected indented block");
             }
-            self.in_brace = prev_brace;
+            self.in_brace = prev_brace; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
             return items;
         }
         if opts.mode == BlockMode::SingleInline {
-            if !self.at_stmt_end()
-                && let Some(v) = parse_item(self)
-            {
+            if opts.if_branch { self.set_in_inline_if(true); }
+            self.set_val_end(if opts.val_block { 3 } else { 0 });
+            if !self.at_stmt_end() && let Some(v) = parse_item(self) {
                 items.push(v);
                 if !prev_brace && !opts.allow_comma && self.at(&TokKind::Semi) {
                     self.diags.error("E017", self.cur().span, "use `{ ... }` for multiple statements after `:`");
                 }
             }
+            self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
         } else {
-            while !self.at_stmt_end() {
-                self.push_framed_item(opts, &mut items, &mut parse_item, false);
-            }
+            while !self.at_stmt_end() { self.push_framed_item(opts, &mut items, &mut parse_item, false); }
         }
         items
     }
 
     pub(super) fn starts_explicit_type(&self) -> bool {
-        !self.pending_gt && self.starts_type_at(self.pos)
+        !self.pending_gt && !self.pending_eq() && self.starts_type_at(self.pos)
     }
 
     fn starts_type_at(&self, i: usize) -> bool {
@@ -397,35 +361,30 @@ impl Parser<'_> {
         if self.eat(&TokKind::Fn) { return self.parse_fn_ptr_type(false, named); }
         if matches!(&self.cur().kind, TokKind::Ident(s) if s == "Fn") && self.peek(1).kind == TokKind::LParen { self.bump(); return self.parse_fn_ptr_type(true, named); }
         if self.eat(&TokKind::LParen) {
+            let saved_td = self.tdepth(); self.set_tdepth(0);
             let elems = self.parse_csv(&TokKind::RParen, |p| Some(p.parse_type()));
+            self.set_tdepth(saved_td);
             self.expect(&TokKind::RParen, "`)`");
             if elems.len() == 1 { return elems.into_iter().next().unwrap(); }
             return TypeExpr::Tuple(elems);
         }
         let (first, _) = self.expect_ident("type name");
-        let (module, name) = if !self.pending_gt && self.eat(&TokKind::Dot) {
+        let (module, name) = if !self.pending_gt && !self.pending_eq() && self.eat(&TokKind::Dot) {
             (Some(first), self.expect_ident("qualified type name").0)
         } else {
             (None, first)
         };
-        if module.is_none() && name == "void" {
-            return TypeExpr::Void;
-        }
-        let mut base = if !self.pending_gt
-            && !is_scalar_type_name(&name)
-            && self.at(&TokKind::Lt)
-            && !self.cur().ws_before
+        if module.is_none() && name == "void" { return TypeExpr::Void; }
+        let mut base = if !self.pending_gt && !self.pending_eq() && !is_scalar_type_name(&name)
+            && self.at(&TokKind::Lt) && !self.cur().ws_before
             && let Some(args) = self.try_parse_type_args()
         {
             TypeExpr::Generic { module, name, args }
         } else {
-            match module {
-                Some(m) => TypeExpr::Qual(m, name),
-                None => TypeExpr::Named(name),
-            }
+            match module { Some(m) => TypeExpr::Qual(m, name), None => TypeExpr::Named(name) }
         };
         let mut steps = 0;
-        while !self.pending_gt && self.at(&TokKind::LBrack) && !self.cur().ws_before {
+        while !self.pending_gt && !self.pending_eq() && self.at(&TokKind::LBrack) && !self.cur().ws_before {
             if !self.step_chain(&mut steps) { break; }
             self.bump();
             let len = self.parse_array_len();
@@ -466,33 +425,39 @@ impl Parser<'_> {
 
     fn parse_fn_ptr_type(&mut self, is_clos: bool, named: bool) -> TypeExpr {
         self.expect(&TokKind::LParen, "`(`");
+        let saved_td = self.tdepth(); self.set_tdepth(0);
         let params = self.parse_csv(&TokKind::RParen, |p| Some(p.parse_type()));
+        self.set_tdepth(saved_td);
         self.expect(&TokKind::RParen, "`)`");
         let ret = self.parse_opt_ret(named).map(Box::new);
         if !is_clos { return TypeExpr::FnPtr { params, ret }; }
-        let effects = self.parse_effects(true, named);
+        let effects = if self.pending_gt || self.pending_eq() { Vec::new() } else { self.parse_effects(true, named) };
         TypeExpr::Closure { params, ret, effects }
     }
 
     fn eat_type_gt(&mut self) -> bool {
         if self.pending_gt { self.pending_gt = false; return true; }
         if self.eat(&TokKind::Gt) { return true; }
-        if self.type_arg_depth > 1 && self.at(&TokKind::Shr) { self.bump(); self.pending_gt = true; return true; }
+        if !self.pending_eq() {
+            if self.at(&TokKind::GtEq) { self.bump(); self.set_pending_eq(true); return true; }
+            if self.tdepth() > 1 && self.at(&TokKind::Shr) { self.bump(); self.pending_gt = true; return true; }
+            if self.tdepth() > 1 && self.at(&TokKind::ShrEq) { self.bump(); self.pending_gt = true; self.set_pending_eq(true); return true; }
+        }
         false
     }
 
     pub(super) fn try_parse_type_args(&mut self) -> Option<Vec<TypeExpr>> {
-        if self.pending_gt || !self.at(&TokKind::Lt) { return None; }
+        if self.pending_gt || self.pending_eq() || !self.at(&TokKind::Lt) { return None; }
         let mark = self.save();
-        self.bump(); self.type_arg_depth += 1;
+        self.bump(); self.set_tdepth(self.tdepth() + 1);
         let mut args = Vec::new();
         loop {
             if !self.starts_explicit_type() { self.restore(mark); return None; }
             args.push(self.parse_type());
             if self.diags.items.len() != mark.diags_len { self.restore(mark); return None; }
-            if self.eat_type_gt() { self.type_arg_depth -= 1; return Some(args); }
+            if self.eat_type_gt() { self.set_tdepth(self.tdepth() - 1); return Some(args); }
             if !self.eat(&TokKind::Comma) { self.restore(mark); return None; }
-            if self.eat_type_gt() { self.type_arg_depth -= 1; return Some(args); }
+            if self.eat_type_gt() { self.set_tdepth(self.tdepth() - 1); return Some(args); }
         }
     }
 }

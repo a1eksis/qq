@@ -70,8 +70,7 @@ _mark_addr(g *XGen, sc *Scan, eid uint):
  elif ex.kind == EK_FIELD && ei.rk == RK_FIELD && ei.r3 == 0: _mark_addr(g, sc, ex.a)
  elif ex.kind == EK_INDEX && !ex.flag && g.sm.tys[g.sm.einfo[ex.a].ty].kind == K_ARRAY: _mark_addr(g, sc, ex.a)
 
-_big_ty(sm *Sema, ty uint) bool:
- ty != NO && !is_scalar(sm, ty) && sm.ty_size(ty) > 64
+_big_ty(sm *Sema, ty uint) bool: ty != NO && !is_scalar(sm, ty) && sm.ty_size(ty) > 32
 
 _is_leaf_bi(sm *Sema, bid, rty uint, ex Expr) bool:
  if bid == BI_CAST || bid == BI_ALIGN_UP || bid == BI_ASM_U32 || bid == BI_UMULH: return true
@@ -272,39 +271,27 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
  lf_n = 0
  if !g.is_win { lf_pool[0] = RDI; lf_pool[1] = RSI; lf_n = 2 }
  if is_lf && !sc.uses_r89 { lf_pool[lf_n] = R8; lf_pool[lf_n + 1] = R9; lf_n += 2 }
- cands = vec.with_cap<uint>(n + 1)
- pinned = vec.with_cap<uint>(n + 1)
+ use cands = vec.with_cap<uint>(n + 1); use pinned = vec.with_cap<uint>(n + 1)
  for i..n { if g.loc_nopin[i] == 0 && g.sc_s[i] != NO && g.loc_wt[i] > 1: cands.push(i) }
  if f.recv != NO && !sc.self_nopin && sc.self_wt > 1: cands.push(n)
- n_arg = if g.is_win: 4 else: 6
- sret_sh = if has_sret: 1 else: 0
- self_sh = sret_sh + (if f.recv != NO: 1 else: 0)
+ n_arg = if g.is_win: 4 else: 6; sret_sh = if has_sret: 1 else: 0; self_sh = sret_sh + (if f.recv != NO: 1 else: 0)
  while true:
   best = NO; bw = 1
   for ci..cands.len:
-   id = cands[ci]
-   cr = if id < n: g.loc_reg[id] else: g.self_reg
-   cw = if id < n: g.loc_wt[id] else: sc.self_wt
+   id = cands[ci]; cr = if id < n: g.loc_reg[id] else: g.self_reg; cw = if id < n: g.loc_wt[id] else: sc.self_wt
    if cr == 0 && cw > bw { bw = cw; best = id }
   if best == NO: break
-  bs = if best < n: g.sc_s[best] else: sc.self_s
-  be = if best < n: g.sc_e[best] else: sc.self_e
-  used = 0 as uint
+  bs = if best < n: g.sc_s[best] else: sc.self_s; be = if best < n: g.sc_e[best] else: sc.self_e; used = 0 as uint
   for pi..pinned.len:
-   j = pinned[pi]
-   js = if j < n: g.sc_s[j] else: sc.self_s
-   je = if j < n: g.sc_e[j] else: sc.self_e
+   j = pinned[pi]; js = if j < n: g.sc_s[j] else: sc.self_s; je = if j < n: g.sc_e[j] else: sc.self_e
    if !(je < bs || be < js) { jr = if j < n: g.loc_reg[j] else: g.self_reg; used |= (1 as uint) << jr }
   pref = NO
   if is_lf:
    if best == n && sret_sh < n_arg: pref = x64_rt_linux.arg_reg(g.is_win, sret_sh)
    elif best < f.par_n && self_sh + best < n_arg: pref = x64_rt_linux.arg_reg(g.is_win, self_sh + best)
-  no_call = is_lf || (!sc.has_cl && !_crosses(&g.sc_cpts, bs, be))
-  got = 0
+  no_call = is_lf || (!sc.has_cl && !_crosses(&g.sc_cpts, bs, be)); got = 0
   if no_call && lf_n > 0: got = _pick_pool(lf_pool, lf_n, used, pref)
-  if got == 0:
-   got = _pick_pool(cs_pool, cs_n, used, NO)
-   if got != 0: _add_saved(g, got)
+  if got == 0 { got = _pick_pool(cs_pool, cs_n, used, NO); if got != 0: _add_saved(g, got) }
   if best < n: g.loc_reg[best] = if got != 0: got else: 255
   else: g.self_reg = if got != 0: got else: 255
   if got != 0: pinned.push(best)
@@ -313,7 +300,6 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
   for pi..pinned.len { j = pinned[pi]; jr = if j < n: g.loc_reg[j] else: g.self_reg; used_all |= (1 as uint) << jr }
   sr = _pick_pool(lf_pool, lf_n, used_all, x64_rt_linux.arg_reg(g.is_win, 0))
   if sr != 0: g.sret_reg = sr
- cands.close(); pinned.close()
  for i..n { if g.loc_reg[i] == 255: g.loc_reg[i] = 0 }
  if g.self_reg == 255: g.self_reg = 0
 
@@ -335,13 +321,9 @@ plan_fn(g *XGen, fid uint) uses alloc:
  _scan_stmts(g, &sc, f.body_s, f.body_n, 0)
  if !g.release { sc.pt++; for i..f.ens_n: _scan_e(g, &sc, g.sm.ctx.ids[f.ens_s + i], 0) }
  for i..g.loc_ty.len:
-  g.loc_reg.push(0)
-  ty = g.loc_ty[i]
-  if !is_scalar(g.sm, ty) { g.loc_nopin[i] = 1; continue }
-  sz = g.sm.ty_size(ty)
-  if sz == 0 || sz > 8: g.loc_nopin[i] = 1
- has_sret = !is_scalar(g.sm, f.ret) && f.ret != T_VOID
- _color_fn(g, &f, &sc, has_sret)
+  g.loc_reg.push(0); ty = g.loc_ty[i]
+  if !is_scalar(g.sm, ty) || g.sm.ty_size(ty) == 0 || g.sm.ty_size(ty) > 8: g.loc_nopin[i] = 1
+ _color_fn(g, &f, &sc, !is_scalar(g.sm, f.ret) && f.ret != T_VOID)
 
 // --- Fast operand queries (no-op casts, pinned regs, simple scalar emission into `rd` using only `rd`/`R10`) ---
 is_noop_cast(sm *Sema, fr, to uint) bool:
@@ -380,8 +362,14 @@ can_simple(sm *Sema, eid, pt uint) bool:
  if rk == RK_ENUM_VAL && !sm.enums[sm.einfo[eid].r1].is_tagged: return true
  if k == EK_INT || k == EK_CHAR || k == EK_BOOL: return true
  if k == EK_IDENT && (rk == RK_LOCAL || rk == RK_SELF): return true
- if k == EK_IDENT && rk == RK_SELF_FIELD:
-  return sm.sfields[sm.structs[sm.einfo[eid].r1].f_s + sm.einfo[eid].r2].off <= 0x7fffffff
+ if k == EK_IDENT && rk == RK_SELF_FIELD: return sm.sfields[sm.structs[sm.einfo[eid].r1].f_s + sm.einfo[eid].r2].off <= 0x7fffffff
+ if k == EK_IDENT && rk == RK_WITH_FIELD: return sm.sfields[sm.structs[sm.einfo[eid].r4].f_s + sm.einfo[eid].r2].off <= 0x7fffffff
+ if k == EK_ADDROF:
+  ea = sm.ctx.exprs[eid].a; aex = sm.ctx.exprs[ea]; aei = sm.einfo[ea]
+  if aex.kind == EK_IDENT && aei.rk == RK_LOCAL: return true
+  if aex.kind == EK_IDENT && aei.rk == RK_SELF_FIELD: return sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off <= 0x7fffffff
+  if aex.kind == EK_FIELD && aei.rk == RK_FIELD && sm.ctx.exprs[aex.a].kind == EK_IDENT && sm.einfo[aex.a].rk == RK_LOCAL:
+   return sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off <= 0x7fffffff
  if k == EK_FIELD:
   ea = sm.ctx.exprs[eid].a
   if rk == RK_SLICE_LEN && sm.einfo[eid].r1 != NO: return true
@@ -410,10 +398,26 @@ try_emit_simple(g *XGen, eid, rd uint) bool uses alloc:
  if k == EK_IDENT && rk == RK_SELF { ld_self(g, rd); return true }
  if k == EK_IDENT && rk == RK_SELF_FIELD:
   off = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off
+  if off <= 0x7fffffff { br = if g.self_reg != 0: g.self_reg else: R10; if g.self_reg == 0: ld64_fp(g, R10, g.self_off); _ld_off_scalar(g, rd, br, off, et); return true }
+ if k == EK_IDENT && rk == RK_WITH_FIELD:
+  off = sm.sfields[sm.structs[ei.r4].f_s + ei.r2].off
   if off <= 0x7fffffff:
-   br = if g.self_reg != 0: g.self_reg else: R10
-   if g.self_reg == 0: ld64_fp(g, R10, g.self_off)
+   if ei.r3 == 0 { ld_fp_scalar(g, rd, g.loc_off[ei.r1] - off, et); return true }
+   br = if ei.r1 < g.loc_reg.len && g.loc_reg[ei.r1] != 0: g.loc_reg[ei.r1] else: R10
+   if br == R10: ld_loc(g, R10, ei.r1, T_U64)
    _ld_off_scalar(g, rd, br, off, et); return true
+ if k == EK_ADDROF:
+  ea = sm.ctx.exprs[eid].a; aex = sm.ctx.exprs[ea]; aei = sm.einfo[ea]
+  if aex.kind == EK_IDENT && aei.rk == RK_LOCAL { fp_addr(g, rd, g.loc_off[aei.r1]); return true }
+  if aex.kind == EK_IDENT && aei.rk == RK_SELF_FIELD:
+   off = sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off
+   if off <= 0x7fffffff { ld_self(g, rd); add_const(g, rd, rd, off); return true }
+  if aex.kind == EK_FIELD && aei.rk == RK_FIELD && sm.ctx.exprs[aex.a].kind == EK_IDENT && sm.einfo[aex.a].rk == RK_LOCAL:
+   off = sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off
+   if off <= 0x7fffffff:
+    lid = sm.einfo[aex.a].r1
+    if aei.r3 == 0 { fp_addr(g, rd, g.loc_off[lid] - off); return true }
+    ld_loc(g, rd, lid, sm.einfo[aex.a].ty); add_const(g, rd, rd, off); return true
  if k == EK_FIELD:
   ea = sm.ctx.exprs[eid].a
   if rk == RK_SLICE_LEN && ei.r1 != NO { g.a.mov_ri64(rd, ei.r1); return true }

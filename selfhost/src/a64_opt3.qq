@@ -4,7 +4,7 @@
 
 import a64_gen.*; import a64_asm.*; import a64_reg.*; import ast.*
 
-_can_retarget_x0(w uint) bool:
+can_retarget_x0(w uint) bool:
  if (w & 0x3f800000) == 0x11000000 || (w & 0x3f200000) == 0x0b000000 || (w & 0x3fe00000) == 0x0b200000: return true
  if (w & 0x1f800000) == 0x12000000 && (w & 0x60000000) != 0x60000000: return true
  if (w & 0x1f000000) == 0x0a000000 && (w & 0x60000000) != 0x60000000: return true
@@ -13,14 +13,14 @@ _can_retarget_x0(w uint) bool:
  if (w & 0x5fa00000) == 0x13800000 || (w & 0x7fe04000) == 0x1ac00000 || (w & 0x7fe00000) == 0x5ac00000: return true
  if (w & 0x7f000000) == 0x1b000000 || (w & 0x7fe00800) == 0x1a800000: return true
  if (w & 0x3fc00000) == 0x39400000 || (w & 0x3fe00c00) == 0x38600800 || (w & 0x3fe00c00) == 0x38400000: return true
- (w & 0x7fbffc00) == 0x1e260000 || (w & 0xfffffc00) == 0x0e013c00
+ (w & 0x7fbffc00) == 0x1e260000 || (w & 0xffbefc00) == 0x9e380000 || (w & 0xfffffc00) == 0x0e013c00
 
 /// Patches the last instruction emitted since `p0` from `Rd = X0` to `Rd = rd` when sound.
 retarget_x0(a *Asm, rd, p0 uint) bool uses mem:
  if rd == 0 || rd >= 31 || a.words.len <= p0 || a.no_retarget >= a.words.len: return false
  idx = a.words.len - 1
  w = a.words[idx] as uint
- if (w & 31) != 0 || !_can_retarget_x0(w): return false
+ if (w & 31) != 0 || !can_retarget_x0(w): return false
  if (w & 0xffe0ffe0) == 0xaa0003e0 && ((w >> 16) & 31) == rd && a.no_retarget < idx:
   a.words.len = idx; return true
  a.words[idx] = (w | rd) as word
@@ -40,7 +40,7 @@ mov_norm_from_x0(g *AGen, rd, p0, ty uint) uses alloc mem:
   if (w & 31) == 0:
    ok = false
    if t.kind == tys.K_BOOL:
-    ok = (w & 0xffff0fff) == 0x9a9f07e0 || w == 0xd2800000 || w == 0xd2800020
+    ok = (w & 0xffff0fff) == 0x9a9f07e0 || (w & 0xfffffc1f) == 0x92400000 || w == 0xd2800000 || w == 0xd2800020
    elif t.kind == tys.K_INT:
     if t.a == 8:
      ok = if t.flag: (w & 0xfffffc1f) == 0x93401c00 else: (w & 0xfffffc1f) == 0x53001c00 || (w & 0xffc0001f) == 0x39400000 || (w & 0xffe00c1f) == 0x38600800 || (w & 0xffe00c1f) == 0x38400000
@@ -54,7 +54,7 @@ mov_norm_from_x0(g *AGen, rd, p0, ty uint) uses alloc mem:
 /// Stores `X0` (emitted since `p0`) into local `lid` (retargeting `Rd` when `lid` is pinned).
 st_loc_from_x0(g *AGen, lid, ty, p0 uint) uses alloc mem:
  r = g.loc_reg[lid]
- if r != 0 { mov_norm_from_x0(g, r, p0, ty); return }
+ if r != 0 { if g.sm.tys[ty].kind == tys.K_BOOL { mov_from_x0(&g.a, r, p0) } else { mov_norm_from_x0(g, r, p0, ty) }; return }
  st_fp_scalar(g, 0, g.loc_off[lid], ty)
 
 /// Fuses trailing `MUL X0, Rn, Rm` with `+ sr` / `- sr` into `MADD`/`MSUB X0, Rn, Rm, sr`.
@@ -107,7 +107,7 @@ try_br_tst(g *AGen, lhs, op uint, on_true bool) a64_opt.BrFix uses alloc mem:
  a64_opt.BrFix{idx=NO}
 
 /// Fast raw-pointer slice `p[lo..hi]` / `p[..hi]` without stack spills or `madd x2, x1, 1, x2`.
-try_fast_slice(g *AGen, ex Expr, ty, d uint) bool uses alloc mem:
+try_fast_slice(g *AGen, ex Expr, ty, d, dst uint) bool uses alloc mem:
  sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
  if bty.kind != tys.K_PTR || sm.vec_buf_elem(bt) != NO || ex.c == NO: return false
  bp = pinned_read(g, ex.a)
@@ -135,6 +135,7 @@ try_fast_slice(g *AGen, ex Expr, ty, d uint) bool uses alloc mem:
   else: g.a.add_lsl(14, bp, lr, 3)
  elif limm == 0: g.a.mov_reg(14, bp)
  else: g.a.add_sub_const(14, bp, limm * esz, 16, false)
+ if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(14, 15, FP, d as int); if dst == 0 { fp_addr(g, 0, d) }; return true }
  fp_addr(g, 0, d)
  g.a.stp_off(14, 15, 0, 0 as int)
  true

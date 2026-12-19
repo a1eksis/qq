@@ -131,11 +131,12 @@ _need_space(mode uint, ptc uint, ps str, had_ws bool, ctc uint, cs str) bool:
  if ptc == _TC_NONE: return false
  lb = ps[ps.len - 1]
  fb = cs[0]
- if _would_fuse(lb, fb): return true
+ if !(ps == ">>" && (cs == ">" || cs == ">>") && !had_ws) && _would_fuse(lb, fb): return true
  // Never glue `r` to `"..."`, or `max`/`min` to `=`.
  if ptc == _TC_WORD && ps == "r" && fb == '"': return true
  if ptc == _TC_WORD && (ps == "max" || ps == "min") && cs == "=" && had_ws: return true
  // Preserve whitespace sensitivity on `{`, `<`, `(`, `[`, `?` and `!`, `*`, `&`, `-`.
+ if ptc == _TC_WORD && ps == "else" && ctc == _TC_LBRACE && mode == FM_PRETTY: return true
  if ctc == _TC_LBRACE && had_ws: return true
  if (fb == '<' || fb == '(' || fb == '[' || fb == '?') && had_ws:
   // Only safe to drop space before `(` / `[` after `,` `;` `=` `:` or binary ops in compact modes.
@@ -149,9 +150,9 @@ _need_space(mode uint, ptc uint, ps str, had_ws bool, ctc uint, cs str) bool:
  if ctc == _TC_MAXEQ: return had_ws || ptc == _TC_WORD || ptc == _TC_CLOSE
  // Never put space right after `(` `[` or right before `)` `]` `,` `;`.
  if ptc == _TC_OPEN || ctc == _TC_CLOSE || ctc == _TC_SEP: return false
- if ptc == _TC_TIGHT && (ps == "*" || ps == "&" || ps == "-" || ps == "!" || ps == "?" || ps == "<" || ps == ">"):
+ if ptc == _TC_TIGHT && (ps == "*" || ps == "&" || ps == "-" || ps == "!" || ps == "?" || ps == "<" || ps == ">" || ps == ">>"):
   return had_ws
- if ctc == _TC_TIGHT && (cs == "*" || cs == "&" || cs == "-" || cs == "!" || cs == ">" || cs == "?"):
+ if ctc == _TC_TIGHT && (cs == "*" || cs == "&" || cs == "-" || cs == "!" || cs == ">" || cs == ">>" || cs == "?"):
   if mode == FM_PRETTY:
    if _is_pad_pretty(ps, 0, ps.len, ptc) || ptc == _TC_SEP || ptc == _TC_COLON: return true
   if mode != FM_PRETTY && (ptc == _TC_EQ || ptc == _TC_MAXEQ || ptc == _TC_BIN || ptc == _TC_SEP):
@@ -183,6 +184,7 @@ _fmt_code_line(line str, mode uint, sb *Buf):
  saw_ws = false
  braces = 0
  prev_sh = false
+ ang = 0
  while i < line.len:
   b = line[i]
   if _is_ws(b):
@@ -220,6 +222,10 @@ _fmt_code_line(line str, mode uint, sb *Buf):
    elif _is_eq_op(line, st, ln): tc = _TC_EQ
    elif _is_bin_op(line, st, ln): tc = _TC_BIN
   cs = line[st..i]
+  if tc == _TC_TIGHT && cs == "<" && !saw_ws && ptc == _TC_WORD: ang++
+  elif ang >= 2 && tc == _TC_BIN && cs == ">>" { tc = _TC_TIGHT; ang -= 2 }
+  elif ang > 0 && tc == _TC_TIGHT && cs == ">": ang--
+  elif ang > 0 && ((tc == _TC_SEP && cs == ";") || tc == _TC_LBRACE || tc == _TC_RBRACE || tc == _TC_COLON || tc == _TC_EQ || (tc == _TC_BIN && (cs == "&&" || cs == "||"))): ang = 0
   cur_sh = braces > 0 && tc == _TC_EQ && cs == "=" && i < line.len && _is_id0(line[i]) && (ptc == _TC_LBRACE || saw_ws)
   if !prev_sh && ((cur_sh && saw_ws) || _need_space(mode, ptc, ps, saw_ws, tc, cs)): sb.push_byte(' ')
   sb.push(cs)

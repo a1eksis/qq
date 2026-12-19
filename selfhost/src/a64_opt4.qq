@@ -62,20 +62,28 @@ _patch_sp_adj(g *AGen, idx, fsz uint, is_sub bool) uses alloc:
   d = (th as int) - (idx as int); g.a.chk26(d); g.a.words[idx] = encode_b(d)
 
 /// Patches prologue `sub sp, sp, #fsz` and all epilogue `add sp, sp, #fsz` for positive-FP frames.
-patch_pos_frame(g *AGen, p uint) uses alloc mem:
+/// When `can_del` is true (compacted by `a64_opt6`), fuses `fsz <= 512` prologues into `stp_pre`
+/// and `fsz <= 504` epilogues into `ldp_post`, marking the eliminated word `0` (`DEL`).
+patch_pos_frame(g *AGen, p uint) uses alloc mem: patch_pos_frame_ex(g, p, false)
+
+patch_pos_frame_ex(g *AGen, p uint, can_del bool) uses alloc mem:
  fsz = pool.align_u(g.tmax, 16)
  if fsz >= (1 << 28) { g.has_err = true; return }
- _patch_sp_adj(g, p, fsz, true)
- for i..g.ep_patches.len: _patch_sp_adj(g, g.ep_patches[i], fsz, false)
+ if can_del && fsz <= 512 && p + 1 < g.a.words.len && g.a.words[p + 1] == (0xa9007bfd as word):
+  q = ((0 - (fsz as int)) >> 3) as uint
+  g.a.words[p] = (0xa9800000 | ((q & 0x7f) << 15) | (30 << 10) | (31 << 5) | 29) as word
+  g.a.words[p + 1] = 0 as word
+ else: _patch_sp_adj(g, p, fsz, true)
+ for i..g.ep_patches.len:
+  ep = g.ep_patches[i]
+  if can_del && fsz <= 504 && ep > 0 && g.a.words[ep - 1] == (0xa9407bfd as word):
+   q = (fsz >> 3) & 0x7f
+   g.a.words[ep - 1] = (0xa8c00000 | (q << 15) | (30 << 10) | (31 << 5) | 29) as word
+   g.a.words[ep] = 0 as word
+  else: _patch_sp_adj(g, ep, fsz, false)
  g.ep_patches.clear()
 
-_alu64_enc(op uint) uint:
- if op == BO_ADD: 0x8b000000
- elif op == BO_SUB: 0xcb000000
- elif op == BO_AND: 0x8a000000
- elif op == BO_OR: 0xaa000000
- elif op == BO_XOR: 0xca000000
- else: 0
+_alu64_enc(op uint) uint: if op == BO_ADD: 0x8b000000 elif op == BO_SUB: 0xcb000000 elif op == BO_AND: 0x8a000000 elif op == BO_OR: 0xaa000000 elif op == BO_XOR: 0xca000000 else: 0
 
 /// Fuses a trailing 64-bit `lsr/asr/lsl/ror X0, Rn, #k` (emitted since `p1`) with `rd = ra <op> X0`
 /// into a single shifted-register ALU instruction `op rd, ra, Rn, sh #k`.
@@ -135,7 +143,7 @@ try_add_rem_const(g *AGen, dst, base, rhs, tt uint, base_dead bool) bool uses al
   dm1 = d - 1
   if (dm1 & (dm1 - 1)) == 0:
    g.a.sub(16, sum_r, 15); g.a.rrr_shift(0xcb000000, dst, 16, 15, 0, ctz64(dm1)); return true
- dr = load_imm64(g, 17, d)
+ dr = load_imm64(g, 16, d)
  g.a.msub(dst, 15, dr, sum_r)
  true
 
@@ -225,12 +233,20 @@ _emit_fld_store_val(g *AGen, br, off, sz, val_e, tt uint) uses alloc mem:
  if can_simple(g.sm, val_e, tt) { _= try_emit_simple(g, val_e, 1); g.a.str_uoff(1, br, sz, off); return }
  a64_expr.emit_coerce(g, val_e, tt, 0); g.a.str_uoff(0, br, sz, off)
 
-/// Direct `[base, #off]` store for `p.a.b = val`, `self.out.len = val`, `s.f = val`, `arr[i].f = val`.
+/// Direct `[base, #off]` store / `+=` / `-=` for `p.a.b = val`, `self.out.len += n`, `s.f = val`.
 try_field_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:
- if st.b != AO_SET || !is_scalar(g.sm, tt): return false
- sz = g.sm.ty_size(tt)
- fc = fold_field(g.sm, st.a)
+ if !is_scalar(g.sm, tt): return false
+ sz = g.sm.ty_size(tt); fc = fold_field(g.sm, st.a)
  if fc.kind == 0: return false
+ if (st.b == AO_ADD || st.b == AO_SUB) && g.sm.tys[tt].kind == tys.K_INT && (fc.kind == 1 || fc.kind == 3) && _uoff_ok(sz, fc.off):
+  br = if fc.kind == 1: g.self_reg else: pinned_read(g, fc.base)
+  if br != 0 && (br >= 19 || a64_opt.is_call_free(g.sm, g.cur_fn, st.c)):
+   imm = small_imm(g.sm, st.c); qr = if imm > 0xfff && g.sm.einfo[st.c].ty == tt: pinned_read(g, st.c) else: 0
+   if imm <= 0xfff { _ld_uoff_sc(g, 1, br, fc.off, tt); if st.b == AO_ADD { g.a.add_imm(1, 1, imm) } else { g.a.sub_imm(1, 1, imm) } }
+   elif qr != 0 { _ld_uoff_sc(g, 1, br, fc.off, tt); if st.b == AO_ADD { g.a.add(1, 1, qr) } else { g.a.sub(1, 1, qr) } }
+   else { a64_expr.emit_coerce(g, st.c, tt, 0); _ld_uoff_sc(g, 1, br, fc.off, tt); if st.b == AO_ADD { g.a.add(1, 1, 0) } else { g.a.sub(1, 1, 0) } }
+   norm_reg(g, 1, tt); g.a.str_uoff(1, br, sz, fc.off); return true
+ if st.b != AO_SET: return false
  if fc.kind == 2:
   if is_sp_param(g, fc.base) || is_ptr_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
   lo = g.loc_off[fc.base] + fc.off

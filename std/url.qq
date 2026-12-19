@@ -84,19 +84,31 @@ _parse_port(s str) ?uint:
  if v==0||v>65535: return none
  v
 
+_u64_le(p const *byte,o uint) uint:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+
 /// Parses `http://host[:port][/path][?query]` or `https://...` (strips `#fragment`).
 /// Rejects control chars, whitespace, userinfo (`@`), backslashes, empty hosts, and ports outside `1..=65535`.
 parse(s str) Url!badurl:
- for c in s:
-  if c<=0x20||c>=0x7f||c=='\\': fail badurl
+ n=s.len; ok=true
+ trust:
+  p=s.ptr as const *byte; k=0
+  while n-k>=8:
+   w=_u64_le(p,k); bs=w^0x5c5c_5c5c_5c5c_5c5c
+   m=(w|(w-0x2121_2121_2121_2121)|(w+0x0101_0101_0101_0101)|((bs-0x0101_0101_0101_0101)&(~bs)))&0x8080_8080_8080_8080
+   if m!=0 { ok=false; break }
+   k+=8
+  if ok:
+   while k<n { c=p[k]; if c<=0x20||c>=0x7f||c=='\\' { ok=false; break }; k++ }
+ ok else badurl
  scheme=""; port=0; i=0
- if s.len>=7&&str.eq_ignore_ascii(s[..7],"http://") { scheme="http"; port=80; i=7 }
- elif s.len>=8&&str.eq_ignore_ascii(s[..8],"https://") { scheme="https"; port=443; i=8 }
+ if n>=7&&str.eq_ignore_ascii(s[..7],"http://") { scheme="http"; port=80; i=7 }
+ elif n>=8&&str.eq_ignore_ascii(s[..8],"https://") { scheme="https"; port=443; i=8 }
  else: fail badurl
- ae=s.len
- for k in i..s.len:
-  c=s[k]
-  if c in '/','?','#' { ae=k; break }
+ ae=n
+ trust:
+  p=s.ptr as const *byte
+  for k in i..n { c=p[k]; if c=='/'||c=='?'||c=='#' { ae=k; break } }
  auth=s[i..ae]
  auth.len>0 else badurl
  host=""
@@ -138,7 +150,7 @@ encode(s str) str.Buf uses alloc:
    rl=i-run
    if rl+3>cap-o { b.len=o; b.reserve(rl+3); bp=b.ptr; cap=b.cap }
    if rl>0 { memcpy(bp+o,p+run,rl); o+=rl }
-   bp[o]='%'; bp[o+1]=hp[(c>>4)&15]; bp[o+2]=hp[c&15]; o+=3
+   bp[o]='%'; bp[o+1]=hp[c>>4]; bp[o+2]=hp[c&15]; o+=3
    i++; run=i
   rl=i-run
   if rl>0:
@@ -156,11 +168,12 @@ decode(s str) str.Buf!badurl uses alloc:
  trust:
   p=s.ptr as const *byte; bp=b.ptr; hl=_CLASS.ptr as const *byte
   while i<n:
-   if p[i]!='%':
-    if n-i<=32 { bp[o]=p[i]; i++; o++; continue }
-    ln=str.index_of_byte(s[i..],'%') ?? (n-i)
-    memcpy(bp+o,p+i,ln); o+=ln; i+=ln
-    if i==n: break
+   while n-i>=8:
+    w=_u64_le(p,i); q=w^0x2525_2525_2525_2525
+    if (((q-0x0101_0101_0101_0101)&(~q))&0x8080_8080_8080_8080)!=0: break
+    memcpy(bp+o,&w,8); o+=8; i+=8
+   while i<n&&p[i]!='%' { bp[o]=p[i]; o++; i++ }
+   if i==n: break
    if n-i<3 { b.close(); fail badurl }
    hi=hl[p[i+1]]; lo=hl[p[i+2]]
    if (hi|lo)>15 { b.close(); fail badurl }
@@ -186,20 +199,12 @@ query_get(query,key str) ?str:
 
 /// Returns the percent-decoded value for `key`, failing `badurl` if missing or malformed.
 query_get_dec(query,key str) str.Buf!badurl uses alloc:
- if raw=query_get(query,key): return decode(raw)?
- fail badurl
+ raw=query_get(query,key) else badurl
+ decode(raw)?
 
-_bad_url(s str) bool:
- _=parse(s) !badurl: return true
- false
-
-_bad_dec(s str) bool:
- b=decode(s) !badurl: return true
- b.close(); false
-
-_bad_qd(q,k str) bool uses alloc:
- b=query_get_dec(q,k) !badurl: return true
- b.close(); false
+_bad_url(s str) bool { _=parse(s) !badurl: return true; false }
+_bad_dec(s str) bool { use _=decode(s) !badurl: return true; false }
+_bad_qd(q,k str) bool uses alloc { use _=query_get_dec(q,k) !badurl: return true; false }
 
 test "url parse, encode/decode, and query":
  u=parse("http://example.com")?
@@ -226,11 +231,14 @@ test "url parse, encode/decode, and query":
  u4=parse("HTTP://example.com")?; u5=parse("HtTpS://a:444/p")?
  assert(u4.scheme=="http"&&u4.port==80&&u5.scheme=="https"&&u5.port==444)
  assert(_bad_url("http://a\r\n/b")&&_bad_url("http://a b")&&_bad_url("http://u@evil")&&_bad_url("http://a\\b")&&_bad_url("http://[a[b]:80"))
- // Strict RFC 3986 IPv6 & reg-name validation.
+ // Strict RFC 3986 IPv6, IPv4-mapped IPv6, fragment-before-query, & reg-name validation.
  u6=parse("http://[2001:db8::ffff:192.0.2.128]/p")?; assert(u6.host=="2001:db8::ffff:192.0.2.128")
- u6b=parse("http://[::]/")?; assert(u6b.host=="::")
- assert(_bad_url("http://[foo]/")&&_bad_url("http://[:::]")&&_bad_url("http://[1::2::3]")&&_bad_url("http://[1:2]"))
- assert(_bad_url("http://[:1]")&&_bad_url("http://[1:]")&&_bad_url("http://[12345::1]")&&_bad_url("http://[::1")&&_bad_url("http://[::1]x"))
+ u6b=parse("http://[::]/")?; u6c=parse("http://[::1.2.3.4]/")?; u6d=parse("http://[1:2:3:4:5:6:1.2.3.4]/")?
+ u6e=parse("http://[1:2:3:4:5:6:7::]/")?; u6f=parse("http://example.com:80#frag?notq")?
+ assert(u6b.host=="::"&&u6c.host=="::1.2.3.4"&&u6d.host=="1:2:3:4:5:6:1.2.3.4"&&u6e.host=="1:2:3:4:5:6:7::"&&u6f.path=="/"&&u6f.query=="")
+ assert(_bad_url("http://[foo]/")&&_bad_url("http://[:::]")&&_bad_url("http://[1::2::3]")&&_bad_url("http://[1:2]")&&_bad_url("http://[1.2.3.4]/"))
+ assert(_bad_url("http://[1:2:3:4:5:6::1.2.3.4]/")&&_bad_url("http://[1:2:3:4:5:6:1.2.3.4:5]/")&&_bad_url("http://[::.1.2.3.4]/")&&_bad_url("http://[1:2:3:4:5:6:7:8::]/"))
+ assert(_bad_url("http://[:1]")&&_bad_url("http://[1:]")&&_bad_url("http://[::1:]")&&_bad_url("http://[12345::1]")&&_bad_url("http://[::1")&&_bad_url("http://[::1]x"))
  assert(_bad_url("http://[::1.2.3.256]")&&_bad_url("http://a]b/")&&_bad_url("http://a<b/")&&_bad_url("http://a\"b/")&&_bad_url("http://a%ZZ/")&&_bad_url("http://ex.com/a\\b"))
  assert(_bad_dec("%")&&_bad_dec("%2")&&_bad_dec("%ZZ")&&_bad_dec("abc%2g"))
  // Exhaustive 256-byte LUT equivalence & roundtrip check.

@@ -4,7 +4,7 @@ import std/vec
 
 struct Atomic: v uint
 
-atomic(v uint) Atomic: Atomic{v=v}
+atomic(v uint) Atomic: Atomic{=v}
 Atomic.load() uint uses sync: trust { atomic_load(&v) }
 Atomic.store(x uint) uses sync: trust { atomic_store(&v,x) }
 Atomic.add(x uint) uint uses sync: trust { atomic_add(&v,x) }
@@ -16,7 +16,7 @@ Atomic.dec() uint uses sync: trust { atomic_sub(&v,1) }
 
 struct SpinLock: state uint
 
-spinlock() SpinLock: SpinLock{state=0}
+spinlock() SpinLock: SpinLock{}
 SpinLock.lock() uses sync { trust { while atomic_xchg(&state,1)!=0 { while atomic_load(&state)!=0: _=0 } } }
 SpinLock.unlock() uses sync: trust { atomic_store(&state,0) }
 
@@ -58,7 +58,7 @@ struct RwReadGuard: rw *RwLock
 struct RwWriteGuard: rw *RwLock
 RwReadGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.runlock(); rw=0 as *RwLock } } }
 RwWriteGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.wunlock(); rw=0 as *RwLock } } }
-rwlock() RwLock uses alloc sync: RwLock{mu=mutex() cv=cond() readers=0 writers_wait=0 writing=false}
+rwlock() RwLock uses alloc sync: RwLock{mu=mutex() cv=cond()}
 RwLock.rlock() uses sync { mu.lock(); while writing||writers_wait>0: cv.wait(&mu); readers++; mu.unlock() }
 RwLock.runlock() uses sync { mu.lock(); if readers>0: readers--; if readers==0: cv.broadcast(); mu.unlock() }
 RwLock.wlock() uses sync { mu.lock(); writers_wait++; while writing||readers>0: cv.wait(&mu); writers_wait--; writing=true; mu.unlock() }
@@ -80,7 +80,7 @@ Semaphore.guard() SemGuard uses sync { acquire(); trust { SemGuard{sem=self} } }
 Semaphore.close() uses alloc sync { cv.close(); mu.close() }
 
 struct WaitGroup: mu Mutex, cv Cond, count uint
-waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond() count=0}
+waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond()}
 WaitGroup.add(n uint) uses sync panic { mu.lock(); if n>(0xffff_ffff_ffff_ffff-count) { mu.unlock(); trap() }; count+=n; mu.unlock() }
 WaitGroup.done() uses sync { mu.lock(); if count>0: count--; if count==0: cv.broadcast(); mu.unlock() }
 WaitGroup.wait() uses sync { mu.lock(); while count>0: cv.wait(&mu); mu.unlock() }
@@ -88,12 +88,12 @@ WaitGroup.close() uses alloc sync { cv.close(); mu.close() }
 
 /// Reusable N-party synchronization barrier (clamps `n == 0` to `1`).
 struct Barrier: mu Mutex, cv Cond, n, count, gen uint
-barrier(n uint) Barrier uses alloc sync: Barrier{mu=mutex() cv=cond() n=(if n==0: 1 else: n) count=0 gen=0}
+barrier(n uint) Barrier uses alloc sync: Barrier{mu=mutex() cv=cond() n=(if n==0: 1 else: n)}
 Barrier.wait() uses sync { if n<=1: return; mu.lock(); g=gen; count++; if count>=n { count=0; gen++; cv.broadcast() } else { while gen==g: cv.wait(&mu) }; mu.unlock() }
 Barrier.close() uses alloc sync { cv.close(); mu.close() }
 
 struct Thread: h uint
-spawn(f fn(uint),arg uint) Thread!thread uses mem sync { h=thread_spawn(f,arg); h!=0 else thread; Thread{h=h} }
+spawn(f fn(uint),arg uint) Thread!thread uses mem sync { h=thread_spawn(f,arg); h!=0 else thread; Thread{=h} }
 Thread.join() int uses sync { th=trust { atomic_xchg(&h,0) }; if th==0: return 0; trust { thread_join(th) } }
 /// Joins an unjoined thread on `use` scope exit.
 Thread.close() uses sync: _=join()
@@ -129,7 +129,7 @@ chan<T>(cap uint) Chan<T> uses alloc sync panic:
  sl=trust { alloc(c*_CSlot<T>.size) as *_CSlot<T> }
  trust { for i..c: sl[i].seq=i<<1 }
  mk=if (c&(c-1))==0: c-1 else: _NO_MASK
- Chan<T>{slots=sl cap=c mask=mk head=0 tail=0 wait_empty=0 wait_full=0 mu=mutex() not_empty=cond() not_full=cond()}
+ Chan<T>{slots=sl cap=c mask=mk mu=mutex() not_empty=cond() not_full=cond()}
 
 Chan<T>.len_approx() uint uses sync:
  t=(trust { atomic_load(&tail) })&(~_CLOSED_BIT)
@@ -143,7 +143,7 @@ Chan<T>._wake_s() uses sync { mu.lock(); not_full.broadcast(); mu.unlock() }
 
 Chan<T>._wait_full(pos,want uint,sp *uint) uint uses sync:
  trust:
-  for _s..32:
+  for _..32:
    if ((atomic_load(sp) as int)-(want as int))>=0: return pos
   t=atomic_load(&tail)
   if t!=pos: return t
@@ -159,7 +159,7 @@ Chan<T>._wait_full(pos,want uint,sp *uint) uint uses sync:
 
 Chan<T>._wait_empty(pos,want uint,sp *uint) uint uses sync:
  trust:
-  for _s..32:
+  for _..32:
    if ((atomic_load(sp) as int)-(want as int))>=0: return pos
   t=atomic_load(&tail)
   if (t&_CLOSED_BIT)!=0&&pos>=(t&(~_CLOSED_BIT)): return _NO_MASK
@@ -280,7 +280,7 @@ pool_new(workers uint) *Pool!thread uses alloc io sync panic:
   p.jobs=chan<Job>(nw*16); p.threads=vec.with_cap<Thread>(nw)
   p.pending=atomic(0); p.active=atomic(0); p.waiters=atomic(0); p.closing_f=atomic(0)
   p.nworkers=nw; p.par_head=0; p.pmu=mutex(); p.pcv=cond()
- for _i..nw:
+ for _..nw:
   th=trust { spawn(_pool_worker,p as uint) !_ { p.close(); fail thread } }
   trust { p.threads.push(th) }
  p
@@ -291,7 +291,7 @@ Pool._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
  _=active.inc()
  if closing_f.load()!=0 { if active.sub(1)==1: _wake_waiters(self); return false }
  _=pending.inc()
- j=Job{f=f arg=arg}; ok=jobs._send(&j,blk)
+ j=Job{=f arg}; ok=jobs._send(&j,blk)
  if !ok&&pending.sub(1)==1: _wake_waiters(self)
  if active.sub(1)==1: _wake_waiters(self)
  ok
@@ -352,7 +352,7 @@ par_for(p *Pool,n uint,f fn(uint, uint, uint),ctx uint) uses mem sync:
  if chunk<4096: chunk=(n-1)/nw+1
  if chunk==0: chunk=1
  sub=nw-1
- st=ParState{next=atomic(0) _p0=0 _p1=0 _p2=0 _p3=0 _p4=0 _p5=0 _p6=0 helpers=atomic(0) n=n chunk=chunk ctx=ctx rem_claims=sub link=0 f=f}
+ st=ParState{next=atomic(0) helpers=atomic(0) =n =chunk =ctx rem_claims=sub =f}
  arg=(&st) as uint
  _=p.active.inc()
  if p.closing_f.load()!=0:
@@ -374,7 +374,7 @@ par_for(p *Pool,n uint,f fn(uint, uint, uint),ctx uint) uses mem sync:
   if cur!=0: (cur as *ParState).link=st.link
  p.pmu.unlock()
  if st.helpers.load()>0:
-  for _s..2048: if st.helpers.load()==0: break
+  for _..2048: if st.helpers.load()==0: break
  if st.helpers.load()>0:
   p.pmu.lock(); _=p.waiters.inc()
   while st.helpers.load()>0: p.pcv.wait(&p.pmu)
@@ -384,19 +384,16 @@ par_for(p *Pool,n uint,f fn(uint, uint, uint),ctx uint) uses mem sync:
 _bo_worker(raw uint) uses mem sync panic:
  a=raw as *uint
  bar=a[0] as *Barrier; on=a[1] as *Once; inits=a[2] as *Atomic; hits=a[3] as *Atomic; val=a[4] as *Atomic
- for _r..3 { _=hits.inc(); bar.wait() }
+ for _..3 { _=hits.inc(); bar.wait() }
  if on.begin() { _=inits.inc(); val.store(42); on.finish() }
  assert(val.load()==42)
 
 test "sync Barrier, Once, Cancel, RwLock, Semaphore, MutexGuard, Pool":
- b0=barrier(0); b0.wait(); b0.close()
- bar=barrier(2); on=once(); inits=atomic(0); hits=atomic(0); val=atomic(0)
+ use b0=barrier(0); b0.wait()
+ use bar=barrier(2); on=once(); inits=atomic(0); hits=atomic(0); val=atomic(0)
  args uint[5] = [(&bar) as uint,(&on) as uint,(&inits) as uint,(&hits) as uint,(&val) as uint]
- t=spawn(_bo_worker,args.ptr as uint)?
- _bo_worker(args.ptr as uint)
- t.close()
+ if true { use _t=spawn(_bo_worker,args.ptr as uint)?; _bo_worker(args.ptr as uint) }
  assert(hits.load()==6&&inits.load()==1&&val.load()==42&&!on.begin())
- bar.close()
  c=cancel(); assert(!c.is_canceled()); c.trigger(); assert(c.is_canceled()); c.reset(); assert(!c.is_canceled())
  use mu=mutex()
  if true { use _g=mu.guard(); _=1 }
@@ -435,7 +432,7 @@ test "sync try_submit, par_for cancel safety, Semaphore overflow":
  cnt=atomic(0)
  pushed=0
  saw_full=false
- for _i..64:
+ for _..64:
   if trust { p1.try_submit(_inc_job,(&cnt) as uint) }: pushed++
   else { saw_full=true; break }
  assert(saw_full&&pushed==16)
@@ -449,7 +446,7 @@ test "sync try_submit, par_for cancel safety, Semaphore overflow":
  assert(trust { p2.try_submit(_block_job,(&tc2) as uint) })
  while tc2.started.load()<2: _=0
  ucnt=atomic(0)
- for _k..8: assert(trust { p2.try_submit(_inc_job,(&ucnt) as uint) })
+ for _..8: assert(trust { p2.try_submit(_inc_job,(&ucnt) as uint) })
  psum=atomic(0)
  trust { par_for(p2,200,_sum_range,(&psum) as uint) }
  assert(psum.load()==200)
@@ -466,24 +463,23 @@ _wait_recver(raw uint) uses mem sync panic { ch=raw as *Chan<uint>; if _v=ch.rec
 test "sync Chan MPMC (cap 1, 3, 64), shutdown with blocked senders and receivers":
  caps uint[3] = [1,3,64]
  for cap in caps:
-  ch=chan<uint>(cap); tot=atomic(0); n=500
+  use ch=chan<uint>(cap); tot=atomic(0); n=500
   p0=_MpmcArg{ch=&ch base=1 cnt=n sum=&tot}; p1=_MpmcArg{ch=&ch base=1+n cnt=n sum=&tot}
   tp0=spawn(_mpmc_prod,(&p0) as uint) !_ { trap() }; tp1=spawn(_mpmc_prod,(&p1) as uint) !_ { trap() }
   tc0=spawn(_mpmc_cons,(&p0) as uint) !_ { trap() }; tc1=spawn(_mpmc_cons,(&p1) as uint) !_ { trap() }
   tp0.close(); tp1.close(); ch.shutdown(); tc0.close(); tc1.close()
   assert(tot.load()==(2*n)*(2*n+1)/2&&ch.is_closed()&&ch.len_approx()==0&&!ch.try_send(1))
-  ch.close()
- cw=chan<uint>(1); assert(cw.try_send(7)&&!cw.try_send(8))
+ use cw=chan<uint>(1); assert(cw.try_send(7)&&!cw.try_send(8))
  tw=spawn(_wait_sender,(&cw) as uint) !_ { trap() }
  while (trust { atomic_load(&cw.wait_full) })==0: _=0
- cw.shutdown(); tw.close(); assert((cw.recv()??0)==7); cw.close()
- cr=chan<uint>(1); tr=spawn(_wait_recver,(&cr) as uint) !_ { trap() }
+ cw.shutdown(); tw.close(); assert((cw.recv()??0)==7)
+ use cr=chan<uint>(1); tr=spawn(_wait_recver,(&cr) as uint) !_ { trap() }
  while (trust { atomic_load(&cr.wait_empty) })==0: _=0
- cr.shutdown(); tr.close(); cr.close()
- co=chan<vec.Vec<uint>>(3)
+ cr.shutdown(); tr.close()
+ use co=chan<vec.Vec<uint>>(3)
  for k..4 { v=vec.new<uint>(); v.push(k+42); assert(co.try_send(v)==(k<3)) }
  if r=co.try_recv() { assert(r[0]==42); r.close() } else: trap()
- assert(co.len_approx()==2); co.close()
+ assert(co.len_approx()==2)
 
 // The probe only runs on this thread and the counter outlives the channel.
 struct _DropProbe: count uint

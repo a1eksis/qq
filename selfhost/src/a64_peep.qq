@@ -200,7 +200,7 @@ try_shuffle_params_reg(g *AGen, f tys.FnInfo, has_sret, any_agg bool, nslots uin
  for i..f.par_n:
   if is_sp_param(g, i): a64_opt3.load_sp_param(g, i, 9 + sl)
   elif is_ptr_param(g, i): st_ptr_param(g, i, 9 + sl)
-  else: st_loc(g, 9 + sl, i, g.sm.fparams[f.par_s + i].ty)
+  else: st_param_loc(g, 9 + sl, i, g.sm.fparams[f.par_s + i].ty)
   sl++
  true
 
@@ -305,7 +305,7 @@ try_emit_match_cinc(g *AGen, scrut, a_s, a_n uint) bool uses alloc mem:
     lo = lo_u; sp = span_u
    elif k == PK_INT || k == PK_CHAR || k == PK_VAR:
     want = 0
-    if k == PK_INT: want = a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, t)
+    if k == PK_INT: want = if pt.neg: 0 - pt.ival else: pt.ival
     elif k == PK_CHAR: want = pt.ival
     else { pi = sm.pinfo[pid]; if !pi.is_const && pi.vid == NO { continue }; want = pi.vid }
     if want > 0xfff: return false
@@ -482,6 +482,10 @@ _scan_hoist_e(g *AGen, fid, id, hd uint):
   d = g.sm.ctx.ifs[ex.a]; _scan_hoist_e(g, fid, d.cond, hd)
   if d.th_n == 1: _scan_hoist_e(g, fid, g.sm.ctx.stmts[g.sm.ctx.ids[d.th_s]].a, hd)
   if d.eb_n == 1: _scan_hoist_e(g, fid, g.sm.ctx.stmts[g.sm.ctx.ids[d.eb_s]].a, hd)
+ elif k == EK_CALL:
+  ci = g.sm.einfo[ex.a]
+  if ci.rk == tys.RK_BUILTIN && ci.r1 == tys.BI_UMULH:
+   for ai..ex.ival { scan_hoist_op(g, BO_MUL, g.sm.ctx.cargs[ex.d + ai].val, tys.T_U64) }
 
 /// Scans inlined leaf function `fid` inside a loop for hoistable 64-bit constants.
 scan_hoist_fn(g *AGen, fid, hd uint) uses mem:

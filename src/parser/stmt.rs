@@ -3,7 +3,7 @@ use crate::lexer::TokKind;
 use crate::span::Span;
 use crate::types::is_scalar_type_name;
 
-use super::{BLOCK_OPTS, MATCH_OPTS, Parser, is_upper_ident};
+use super::{BLOCK_OPTS, IF_BLOCK_OPTS, IF_VAL_OPTS, MATCH_OPTS, Parser, VAL_BLOCK_OPTS, is_upper_ident};
 
 pub(super) type ElifBranch = (Option<String>, ExprId, Vec<StmtId>);
 
@@ -16,9 +16,15 @@ pub(super) struct IfParts {
 }
 
 impl Parser<'_> {
-    pub(super) fn parse_block(&mut self) -> Vec<StmtId> {
+    pub(super) fn parse_block(&mut self) -> Vec<StmtId> { self.parse_block_in(false, false) }
+
+    pub(super) fn parse_block_in(&mut self, val_block: bool, if_branch: bool) -> Vec<StmtId> {
         if !self.enter_nest() { return Vec::new(); }
-        let r = self.with_flags(false, false, |p| p.parse_framed(BLOCK_OPTS, |p| Some(p.parse_stmt())));
+        let opts = match (val_block, if_branch) {
+            (true, true) => IF_VAL_OPTS, (true, false) => VAL_BLOCK_OPTS,
+            (false, true) => IF_BLOCK_OPTS, (false, false) => BLOCK_OPTS,
+        };
+        let r = self.with_flags(false, false, |p| p.parse_framed(opts, |p| Some(p.parse_stmt())));
         self.depth -= 1; r
     }
 
@@ -31,119 +37,128 @@ impl Parser<'_> {
     fn parse_stmt_inner(&mut self) -> StmtId {
         let start = self.cur().span;
         match &self.cur().kind {
-            TokKind::Return => {
-                self.bump();
-                let val = self.parse_opt_return_val();
-                self.stmt(Stmt::Return(val), start)
-            }
-            TokKind::Fail => {
-                self.bump();
-                let (tag, _) = self.expect_ident("error tag");
-                self.stmt(Stmt::Fail(tag), start)
-            }
-            TokKind::Break => {
-                self.bump();
-                self.stmt(Stmt::Break, start)
-            }
-            TokKind::Continue => {
-                self.bump();
-                self.stmt(Stmt::Continue, start)
-            }
+            TokKind::Return => { self.bump(); let val = self.parse_opt_return_val(); self.stmt(Stmt::Return(val), start) }
+            TokKind::Fail => { self.bump(); let (tag, _) = self.expect_ident("error tag"); self.stmt(Stmt::Fail(tag), start) }
+            TokKind::Break => { self.bump(); self.stmt(Stmt::Break, start) }
+            TokKind::Continue => { self.bump(); self.stmt(Stmt::Continue, start) }
             TokKind::Defer => {
                 self.bump();
-                let body = if self.at(&TokKind::LBrace) || self.at(&TokKind::Colon) {
-                    self.parse_block()
-                } else {
-                    vec![self.parse_stmt()]
+                let body = if self.at(&TokKind::LBrace) || self.at(&TokKind::Colon) { self.parse_block() } else {
+                    let pv = self.val_end(); self.set_val_end(0); let s = self.parse_stmt(); self.set_val_end(pv); vec![s]
                 };
                 self.stmt(Stmt::Defer(body), start)
             }
-            TokKind::Trust => {
-                self.bump();
-                let is_arena = self.eat_arena();
-                let body = self.parse_block();
-                self.stmt(Stmt::Trust { is_arena, body }, start)
-            }
-            TokKind::With => {
-                self.bump();
-                let e = self.parse_expr();
-                self.stmt(Stmt::With(e), start)
-            }
-            TokKind::Use => {
-                self.bump();
-                let (name, _) = self.expect_ident("variable name");
-                self.expect(&TokKind::Eq, "`=`");
-                let value = self.parse_bound_value();
-                self.stmt(Stmt::UseBind { name, value }, start)
-            }
+            TokKind::Trust => { self.bump(); let is_arena = self.eat_arena(); let body = self.parse_block(); self.stmt(Stmt::Trust { is_arena, body }, start) }
+            TokKind::With => { self.bump(); let e = self.parse_expr(); self.stmt(Stmt::With(e), start) }
+            TokKind::Use => { self.bump(); let (name, _) = self.expect_ident("variable name"); self.expect(&TokKind::Eq, "`=`"); let value = self.parse_bound_value(); self.stmt(Stmt::UseBind { name, value }, start) }
             TokKind::If => self.parse_if(start),
             TokKind::While => self.parse_while(start),
             TokKind::For => self.parse_for(start),
-            TokKind::Match => self.parse_match(start),
+            TokKind::Match => self.parse_match_in(start, false),
             _ => self.parse_expr_or_decl_stmt(start),
         }
     }
 
     fn parse_opt_return_val(&mut self) -> Option<ExprId> {
-        let stop = self.at_stmt_end()
-            || matches!(self.cur().kind, TokKind::Comma | TokKind::RParen | TokKind::RBrack | TokKind::Else | TokKind::Elif);
+        let stop = self.at_stmt_end() || matches!(self.cur().kind, TokKind::Comma | TokKind::RParen | TokKind::RBrack | TokKind::Else | TokKind::Elif);
         (!stop).then(|| self.parse_bound_value())
     }
 
     fn eat_guard_else(&mut self) -> bool {
-        self.at(&TokKind::Else)
-            && !matches!(self.peek(1).kind, TokKind::Colon | TokKind::LBrace)
-            && self.eat(&TokKind::Else)
+        self.at(&TokKind::Else) && self.peek(1).kind != TokKind::Colon
+            && !(self.in_inline_if() && self.peek(1).kind == TokKind::LBrace) && self.eat(&TokKind::Else)
     }
 
-    // x = opt else tag  =>  x = if $v = opt: $v else: fail tag
+    fn at_val_tail(&self) -> bool {
+        let ve = self.val_end();
+        if ve == 0 { return false; }
+        if ve == 3 { return true; }
+        let mut i = 0;
+        while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) { i += 1; }
+        if ve == 1 { matches!(self.peek(i).kind, TokKind::RBrace | TokKind::Eof) }
+        else { matches!(self.peek(i).kind, TokKind::Dedent | TokKind::Eof) }
+    }
+
+    fn expr_terminates(&self, eid: ExprId) -> bool {
+        match self.arena.get_expr(eid).0 {
+            Expr::Call { callee, .. } => matches!(self.arena.get_expr(*callee).0, Expr::Ident(s) if s == "trap" || s == "exit"),
+            Expr::IfExpr { then_body, elifs, else_body, .. } => !else_body.is_empty() && self.block_terminates(then_body) && self.block_terminates(else_body) && elifs.iter().all(|(_, _, b)| self.block_terminates(b)),
+            Expr::MatchExpr { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.block_terminates(&a.body)),
+            Expr::Trust { body, .. } => self.block_terminates(body),
+            _ => false,
+        }
+    }
+
+    fn block_terminates(&self, stmts: &[StmtId]) -> bool {
+        stmts.iter().rev().any(|&sid| match self.arena.get_stmt(sid).0 {
+            Stmt::Return(_) | Stmt::Fail(_) | Stmt::Break | Stmt::Continue => true,
+            Stmt::Expr(e) => self.expr_terminates(*e),
+            Stmt::Trust { body, .. } => self.block_terminates(body),
+            Stmt::If { then_body, elifs, else_body, .. } => !else_body.is_empty() && self.block_terminates(then_body) && self.block_terminates(else_body) && elifs.iter().all(|(_, _, b)| self.block_terminates(b)),
+            Stmt::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.block_terminates(&a.body)),
+            _ => false,
+        })
+    }
+
+    fn wrap_opt_else(&mut self, cond: ExprId, else_body: Vec<StmtId>, start: Span) -> ExprId {
+        let v = self.expr(Expr::Ident("$v".into()), start);
+        let then_body = vec![self.stmt(Stmt::Expr(v), start)];
+        self.expr(Expr::IfExpr { cond_bind: Some("$v".into()), cond, then_body, elifs: vec![], else_body }, start)
+    }
+
+    // x = opt else tag / { ... }  =>  x = if $v = opt: $v else: ...
     pub(super) fn parse_bound_value(&mut self) -> ExprId {
         let start = self.cur().span;
         let cond = self.parse_expr();
         if !self.eat_guard_else() { return cond; }
-        let exit = match self.cur().kind {
-            TokKind::Return | TokKind::Break | TokKind::Continue | TokKind::Fail => self.parse_stmt(),
-            _ => {
-                let (tag, sp) = self.expect_ident("error tag");
-                self.stmt(Stmt::Fail(tag), sp)
-            }
+        let else_body = if self.at(&TokKind::LBrace) {
+            let esp = self.cur().span;
+            let body = self.parse_block();
+            if body.is_empty() { self.diags.error("E018", esp, "guard 'else' block cannot be empty"); }
+            body
+        } else {
+            let exit = match self.cur().kind {
+                TokKind::Return | TokKind::Break | TokKind::Continue | TokKind::Fail => self.parse_stmt(),
+                _ => { let (tag, sp) = self.expect_ident("error tag"); self.stmt(Stmt::Fail(tag), sp) }
+            };
+            vec![exit]
         };
-        let v = self.expr(Expr::Ident("$v".into()), start);
-        let then_body = vec![self.stmt(Stmt::Expr(v), start)];
-        self.expr(Expr::IfExpr {
-            cond_bind: Some("$v".into()), cond, then_body, elifs: vec![], else_body: vec![exit],
-        }, start)
+        self.wrap_opt_else(cond, else_body, start)
     }
 
     fn parse_expr_or_decl_stmt(&mut self, start: Span) -> StmtId {
-        if let Some(sid) = self.try_parse_unpack(start) {
-            return sid;
-        }
-        if let Some(sid) = self.try_parse_typed_decl(start) {
-            return sid;
-        }
+        if let Some(sid) = self.try_parse_unpack(start) { return sid; }
+        if let Some(sid) = self.try_parse_typed_decl(start) { return sid; }
         let lhs = self.parse_expr();
-        if self.eat(&TokKind::PlusPlus) {
-            return self.stmt(Stmt::IncDec { target: lhs, inc: true }, start);
-        }
-        if self.eat(&TokKind::MinusMinus) {
-            return self.stmt(Stmt::IncDec { target: lhs, inc: false }, start);
-        }
-        if let Some(op) = self.eat_assign_op() {
-            let value = self.parse_bound_value();
-            return self.stmt(Stmt::Assign { target: lhs, op, value }, start);
-        }
+        if self.eat(&TokKind::PlusPlus) { return self.stmt(Stmt::IncDec { target: lhs, inc: true }, start); }
+        if self.eat(&TokKind::MinusMinus) { return self.stmt(Stmt::IncDec { target: lhs, inc: false }, start); }
+        if let Some(op) = self.eat_assign_op() { let value = self.parse_bound_value(); return self.stmt(Stmt::Assign { target: lhs, op, value }, start); }
         if self.eat_guard_else() {
-            let action = if self.eat(&TokKind::Return) {
-                GuardAction::Return(self.parse_opt_return_val())
-            } else if self.eat(&TokKind::Break) {
-                GuardAction::Break
-            } else if self.eat(&TokKind::Continue) {
-                GuardAction::Continue
-            } else {
-                self.eat(&TokKind::Fail);
-                GuardAction::Fail(self.expect_ident("error tag").0)
-            };
+            let esp = self.cur().span;
+            if self.at(&TokKind::LBrace) {
+                let body = self.parse_block();
+                if self.at_val_tail() {
+                    if body.is_empty() { self.diags.error("E018", esp, "guard 'else' block cannot be empty"); }
+                    let e = self.wrap_opt_else(lhs, body, start);
+                    return self.stmt(Stmt::Expr(e), start);
+                }
+                if !self.block_terminates(&body) { self.diags.error("E018", esp, "guard 'else' block must exit via return, fail, break, or continue"); }
+                return self.stmt(Stmt::If { cond_bind: None, cond: lhs, then_body: vec![], elifs: vec![], else_body: body }, start);
+            }
+            let action = if self.eat(&TokKind::Return) { GuardAction::Return(self.parse_opt_return_val()) }
+                else if self.eat(&TokKind::Break) { GuardAction::Break }
+                else if self.eat(&TokKind::Continue) { GuardAction::Continue }
+                else { self.eat(&TokKind::Fail); GuardAction::Fail(self.expect_ident("error tag").0) };
+            if self.at_val_tail() {
+                let exit = match action {
+                    GuardAction::Return(v) => self.stmt(Stmt::Return(v), esp),
+                    GuardAction::Break => self.stmt(Stmt::Break, esp),
+                    GuardAction::Continue => self.stmt(Stmt::Continue, esp),
+                    GuardAction::Fail(t) => self.stmt(Stmt::Fail(t), esp),
+                };
+                let e = self.wrap_opt_else(lhs, vec![exit], start);
+                return self.stmt(Stmt::Expr(e), start);
+            }
             return self.stmt(Stmt::Guard { cond: lhs, action }, start);
         }
         self.stmt(Stmt::Expr(lhs), start)
@@ -178,15 +193,9 @@ impl Parser<'_> {
             && self.peek(2).kind != TokKind::Const;
         let mark = self.save();
         self.bump();
-        if !self.starts_explicit_type() {
-            self.restore(mark);
-            return None;
-        }
+        if !self.starts_explicit_type() { self.restore(mark); return None; }
         let ty = self.parse_type();
-        if self.diags.items.len() != mark.diags_len {
-            self.restore(mark);
-            return None;
-        }
+        if self.diags.items.len() != mark.diags_len { self.restore(mark); return None; }
         if self.eat(&TokKind::Eq) {
             let value = Some(self.parse_bound_value());
             return Some(self.stmt(Stmt::DeclVar { name, ty, value }, start));
@@ -200,28 +209,20 @@ impl Parser<'_> {
 
     fn eat_assign_op(&mut self) -> Option<AssignOp> {
         let op = match self.cur().kind {
-            TokKind::Eq | TokKind::ColonEq => AssignOp::Set,
-            TokKind::PlusEq => AssignOp::Add,
-            TokKind::MinusEq => AssignOp::Sub,
-            TokKind::StarEq => AssignOp::Mul,
-            TokKind::SlashEq => AssignOp::Div,
-            TokKind::PctEq => AssignOp::Rem,
-            TokKind::AndEq => AssignOp::And,
-            TokKind::OrEq => AssignOp::Or,
-            TokKind::CaretEq => AssignOp::Xor,
-            TokKind::ShlEq => AssignOp::Shl,
-            TokKind::ShrEq => AssignOp::Shr,
-            TokKind::QQEq => AssignOp::QQ,
-            TokKind::MaxEq => AssignOp::Max,
-            TokKind::MinEq => AssignOp::Min,
+            TokKind::Eq | TokKind::ColonEq => AssignOp::Set, TokKind::PlusEq => AssignOp::Add,
+            TokKind::MinusEq => AssignOp::Sub, TokKind::StarEq => AssignOp::Mul,
+            TokKind::SlashEq => AssignOp::Div, TokKind::PctEq => AssignOp::Rem,
+            TokKind::AndEq => AssignOp::And, TokKind::OrEq => AssignOp::Or,
+            TokKind::CaretEq => AssignOp::Xor, TokKind::ShlEq => AssignOp::Shl,
+            TokKind::ShrEq => AssignOp::Shr, TokKind::QQEq => AssignOp::QQ,
+            TokKind::MaxEq => AssignOp::Max, TokKind::MinEq => AssignOp::Min,
             _ => return None,
         };
-        self.bump();
-        Some(op)
+        self.bump(); Some(op)
     }
 
     pub(super) fn at_clause_kw(&self, kw: &str, in_body: bool) -> bool {
-        if !matches!(&self.cur().kind, TokKind::Ident(s) if s == kw) { return false; }
+        if self.pending_eq() || !matches!(&self.cur().kind, TokKind::Ident(s) if s == kw) { return false; }
         if !in_body { return true; }
         match &self.peek(1).kind {
             TokKind::Ident(s) => !is_scalar_type_name(s) && (!is_upper_ident(s) || (!matches!(
@@ -268,24 +269,27 @@ impl Parser<'_> {
         (None, e)
     }
 
-    pub(super) fn parse_if_parts(&mut self) -> IfParts {
+    pub(super) fn parse_if_parts(&mut self, val_block: bool) -> IfParts {
+        let nested = self.in_inline_if();
         self.bump();
+        self.set_in_inline_if(false);
         let (cond_bind, cond) = self.parse_cond_maybe_bind();
-        let then_body = self.parse_block();
+        self.set_in_inline_if(nested);
+        let then_body = self.parse_block_in(val_block, true);
         let (mut elifs, mut else_body) = (Vec::new(), Vec::new());
         loop {
+            if nested && self.pos > 0 && self.tokens[self.pos - 1].kind == TokKind::Dedent { break; }
             let saved = self.save();
-            self.skip_nl();
+            if !nested { self.skip_nl(); }
             if self.eat(&TokKind::Elif) {
+                self.set_in_inline_if(false);
                 let (b, c) = self.parse_cond_maybe_bind();
-                elifs.push((b, c, self.parse_block()));
+                self.set_in_inline_if(nested);
+                elifs.push((b, c, self.parse_block_in(val_block, true)));
             } else if self.eat(&TokKind::Else) {
-                else_body = self.parse_block();
+                else_body = self.parse_block_in(val_block, false);
                 break;
-            } else {
-                self.restore(saved);
-                break;
-            }
+            } else { self.restore(saved); break; }
         }
         IfParts { cond_bind, cond, then_body, elifs, else_body }
     }
@@ -295,7 +299,7 @@ impl Parser<'_> {
     }
 
     fn parse_if(&mut self, start: Span) -> StmtId {
-        let p = self.parse_if_parts();
+        let p = self.parse_if_parts(false);
         self.stmt(Stmt::If { cond_bind: p.cond_bind, cond: p.cond, then_body: p.then_body, elifs: p.elifs, else_body: p.else_body }, start)
     }
 
@@ -357,17 +361,15 @@ impl Parser<'_> {
         self.stmt(Stmt::ForIter { idx_var, var, iter, filter, invs, body }, start)
     }
 
-    pub(super) fn parse_match_parts(&mut self) -> (ExprId, Vec<MatchArm>) {
+    pub(super) fn parse_match_parts(&mut self, val_block: bool) -> (ExprId, Vec<MatchArm>) {
         self.bump();
         let scrut = self.parse_expr();
-        let arms = self.with_flags(false, false, |p| {
-            p.parse_framed(MATCH_OPTS, |p| Some(p.parse_match_arm()))
-        });
+        let arms = self.with_flags(false, false, |p| p.parse_framed(MATCH_OPTS, |p| Some(p.parse_match_arm(val_block))));
         (scrut, arms)
     }
 
-    pub(super) fn parse_match(&mut self, start: Span) -> StmtId {
-        let (scrut, arms) = self.parse_match_parts();
+    pub(super) fn parse_match_in(&mut self, start: Span, val_block: bool) -> StmtId {
+        let (scrut, arms) = self.parse_match_parts(val_block);
         self.stmt(Stmt::Match { scrut, arms }, start)
     }
 
@@ -393,14 +395,17 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_match_arm(&mut self) -> MatchArm {
+    fn parse_match_arm(&mut self, val_block: bool) -> MatchArm {
         let asp = self.cur().span;
         let pat = self.parse_pattern();
         let body = if self.eat(&TokKind::FatArrow) {
-            if self.at(&TokKind::LBrace) { self.parse_block() } else { vec![self.parse_stmt()] }
+            if self.at(&TokKind::LBrace) { self.parse_block_in(val_block, false) } else {
+                let pv = self.val_end(); self.set_val_end(if val_block { 3 } else { 0 });
+                let s = self.parse_stmt(); self.set_val_end(pv); vec![s]
+            }
         } else {
             if self.at_match_brace_block() { self.bump(); }
-            self.parse_block()
+            self.parse_block_in(val_block, false)
         };
         MatchArm { pat, body, span: self.span_from(asp) }
     }

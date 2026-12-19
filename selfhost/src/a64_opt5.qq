@@ -75,9 +75,9 @@ try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
   if f.recv != NO { if g.self_reg > 9 + sl && g.self_reg < 9 + nslots: return false; sl++ }
   for i..f.par_n { r = if is_ptr_param(g, i): g.loc_reg[g.sp_ptr[i]] else: g.loc_reg[i]; if r > 9 + sl && r < 9 + nslots: return false; sl++ }
  base_sz = 16 + pool.align_u(g.n_saved, 2) * 8
- g.tcur = base_sz; g.tmax = base_sz; g.tmp_base = base_sz; g.fresh_lo = 0; g.fresh_hi = 0; g.sret_off = 0; g.self_off = 0; g.arg_sp_off = 0; g.tco_pos = NO; g.tco_acc_reg = 0
+ g.tcur = base_sz; g.tmax = base_sz; g.tpin = base_sz; g.tmp_base = base_sz; g.fresh_lo = 0; g.fresh_hi = 0; g.sret_off = 0; g.self_off = 0; g.arg_sp_off = 0; g.tco_pos = NO; g.tco_acc_reg = 0
  for _i..g.loc_ty.len: g.loc_off.push(0)
- sw = g.a.words.len; sf = g.a.fixups.len; sov = g.a.overflow; serr = g.has_err
+ sw = g.a.words.len; sf = g.a.fixups.len; st_tr = g.trap_brs.len; sov = g.a.overflow; serr = g.has_err
  g.frameless = g.n_saved == 0; g.compact_sp = g.n_saved > 0; g.used_fp = false; g.bail_fp = false
  if g.compact_sp: g.leaf_mask |= 8192
  if !g.frameless: _= begin_frame(g)
@@ -85,12 +85,12 @@ try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
  if !need_raw:
   sl = 0
   if f.recv != NO { st_self(g, sl); sl++ }
-  for i..f.par_n { if is_ptr_param(g, i) { st_ptr_param(g, i, sl) } elif g.loc_reg[i] != 0 { st_loc(g, sl, i, sm.fparams[f.par_s + i].ty) }; sl++ }
+  for i..f.par_n { if is_ptr_param(g, i) { st_ptr_param(g, i, sl) } elif g.loc_reg[i] != 0 { st_param_loc(g, sl, i, sm.fparams[f.par_s + i].ty) }; sl++ }
  else:
   for k..nslots: g.a.mov_reg(9 + k, k)
   sl = 0
   if f.recv != NO { st_self(g, 9 + sl); sl++ }
-  for i..f.par_n { if is_ptr_param(g, i) { st_ptr_param(g, i, 9 + sl) } elif g.loc_reg[i] != 0 { st_loc(g, 9 + sl, i, sm.fparams[f.par_s + i].ty) }; sl++ }
+  for i..f.par_n { if is_ptr_param(g, i) { st_ptr_param(g, i, 9 + sl) } elif g.loc_reg[i] != 0 { st_param_loc(g, 9 + sl, i, sm.fparams[f.par_s + i].ty) }; sl++ }
  j_cold = g.brs.len
  a64_opt2.emit_br_list(g, d.cond, true)
  after_cold = g.a.pos(); g.a.no_retarget = after_cold
@@ -100,7 +100,7 @@ try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
  if g.tmax != base_sz || g.used_fp || g.bail_fp || !a64_opt2.frameless_ok(&g.a, sw, sf):
   g.a.words.len = sw; g.a.fixups.len = sf; g.a.no_retarget = sw; g.a.overflow = sov; g.has_err = serr
   g.brs.len = j_cold; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false
-  g.crc_stubs.clear(); g.ep_patches.clear(); g.trap_brs.clear(); g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear()
+  g.crc_stubs.clear(); g.ep_patches.clear(); g.trap_brs.len = st_tr; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear()
   return false
  // Emit out-of-line cold call stub saving FP/LR + caller-saved live incoming param/self regs.
  a64_opt.patch_br_list_here(g, j_cold)
@@ -139,8 +139,8 @@ try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
   pi += 2
  g.a.ldp_post(29, 30, 31, cfsz as int)
  g.a.b((after_cold as int) - (g.a.pos() as int))
- a64_opt2.peep_fn(&g.a, &g.peep_ts, &g.peep_b, ps, sf)
- a64_chk.flush_trap_stubs(g)
+ a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, is_ropt(g, f.ret))
+ g.a.no_retarget = g.a.words.len
  true
 
 // --- 2. 32B/iter NEON multi-range / literal byte classifier (`byte_scan` & `match c:`) ---
@@ -232,7 +232,7 @@ try_neon_classify_bytes(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) use
    for j..ar.p_n:
     pt = sm.ctx.pats[ar.p_s + j]; lo = 0; hi = 0
     if pt.kind == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, false); if md == 0 { continue }; if md != 1 || lo_u + sp_u > 255 { return }; lo = lo_u; hi = lo_u + sp_u }
-    elif pt.kind == PK_INT || pt.kind == PK_CHAR { w = if pt.kind == PK_INT: a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, ct) else: pt.ival; if w > 255 { return }; lo = w; hi = w }
+    elif pt.kind == PK_INT || pt.kind == PK_CHAR { w = if pt.kind == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) else: pt.ival; if w > 255 { return }; lo = w; hi = w }
     else: return
     if xrk == 0 { continue }
     if na >= 4: return

@@ -91,10 +91,13 @@ dec_int(s str,pos *uint,prefix_bits uint) ?uint:
  *pos=i; v
 
 /// Encodes a raw literal RFC 7541 §5.2 string (H=0).
-enc_str(b *str.Buf,s str) uses alloc { enc_int(b,7,0,s.len); b.push(s) }
+enc_str(b *str.Buf,s str) uses alloc:
+ if s.len<127 { b.reserve(1+s.len); b.push_byte(s.len as byte); b.push(s); return }
+ enc_int(b,7,0,s.len); b.push(s)
 
 /// Encodes an indexed header field (1-based `idx`).
-enc_indexed(b *str.Buf,idx uint) uses alloc: enc_int(b,7,0x80,idx)
+enc_indexed(b *str.Buf,idx uint) uses alloc:
+ if idx<127: b.push_byte((0x80|idx) as byte) else: enc_int(b,7,0x80,idx)
 
 _literal(b *str.Buf,idx uint,name,val str,mask byte) uses alloc:
  enc_int(b,if mask==0x40: 6 else: 4,mask,idx)
@@ -166,35 +169,41 @@ const _DEFAULT_MAX_BYTES = 65536
 _huf_dec(raw str,out *str.Buf,max_rem uint) bool uses alloc:
  start=out.len; out.reserve(if raw.len>max_rem/2: max_rem else: raw.len*2)
  i=0; bits=0; buf=0
- while true:
-  while bits<30&&i<raw.len:
-   buf|=(raw[i] as uint)<<(56-bits); bits+=8; i++
-  if bits==0: return true
-  if bits<=7&&(buf>>(64-bits))==(1<<bits)-1: return true
-  x=buf>>56; n=0; sym=0
-  // Canonical 5..8-bit ranges cover the first 74 symbols.
-  if x<80 { n=5; sym=x>>3 }
-  elif x<184 { n=6; sym=(x>>2)-10 }
-  elif x<248 { n=7; sym=(x>>1)-56 }
-  elif x<254 { n=8; sym=x-180 }
-  else:
-   n=10; first=1016; sym=74
-   while n<=30:
-    c=_HUF_CNT[n] as uint; code=buf>>(64-n)
-    if code<first+c { sym+=code-first; break }
-    sym+=c; first=(first+c)<<1; n++
-  if n>bits||sym>=256||out.len-start>=max_rem: return false
-  out.push_byte(_HUF_SYM[sym])
-  buf<<=n; bits-=n
+ trust:
+  rp=raw.ptr as const *byte; rn=raw.len
+  optr=out.ptr; olen=start; ocap=out.cap; lim=start+max_rem
+  hsym=_HUF_SYM.ptr as const *byte; hcnt=_HUF_CNT.ptr as const *byte
+  while true:
+   while bits<30&&i<rn:
+    buf|=(rp[i] as uint)<<(56-bits); bits+=8; i++
+   if bits==0 { out.len=olen; return true }
+   if bits<=7&&(buf>>(64-bits))==(1<<bits)-1 { out.len=olen; return true }
+   x=buf>>56; n=0; sym=0
+   // Canonical 5..8-bit ranges cover the first 74 symbols.
+   if x<80 { n=5; sym=x>>3 }
+   elif x<184 { n=6; sym=(x>>2)-10 }
+   elif x<248 { n=7; sym=(x>>1)-56 }
+   elif x<254 { n=8; sym=x-180 }
+   else:
+    n=10; first=1016; sym=74
+    while n<=30:
+     c=hcnt[n] as uint; code=buf>>(64-n)
+     if code<first+c { sym+=code-first; break }
+     sym+=c; first=(first+c)<<1; n++
+   if n>bits||sym>=256||olen>=lim { out.len=olen; return false }
+   if olen==ocap { out.len=olen; out.reserve(64); optr=out.ptr; ocap=out.cap }
+   optr[olen]=hsym[sym]; olen++
+   buf<<=n; bits-=n
  true
 
 _dec_str(s str,pos *uint,out *str.Buf,rem uint) bool uses alloc:
  i=*pos
- n=dec_int(s,pos,7) else return false
- p=*pos
+ if i>=s.len: return false
+ b0=s[i] as uint; huf=(b0&0x80)!=0; n=b0&127; p=i+1
+ if n==127 { n=dec_int(s,pos,7) else return false; p=*pos }
  if n>s.len-p: return false
  *pos=p+n
- if (s[i]&0x80)!=0: return _huf_dec(s[p..p+n],out,rem)
+ if huf: return _huf_dec(s[p..p+n],out,rem)
  if n>rem: return false
  out.push(s[p..p+n]); true
 
@@ -308,9 +317,9 @@ test "hpack int codec, static/dynamic table, huffman, and roundtrip":
  assert(_hpack_bad(c41,2))
  // Decompression bomb guard: tiny indexed repeat expanding past max_bytes fails cleanly without leaking/partial state.
  use bomb=str.buf_new(); use big=str.buf_new()
- for _i..500: big.push_byte('a')
+ for _..500: big.push_byte('a')
  enc_lit_inc(&bomb,0,"x-b",big.as_str())
- for _i..200: enc_indexed(&bomb,62)
+ for _..200: enc_indexed(&bomb,62)
  assert(_hpack_bad(bomb.as_str(),256))
  use dtb=dyn_table(4096); use ob2=str.buf_new(); use oh2=vec.new<Hdr>(); ok_lim=true
  decode_block_dyn_lim(&dtb,bomb.as_str(),256,600,&ob2,&oh2) !badhpack: ok_lim=false
@@ -352,7 +361,13 @@ test "hpack RFC 7541 edge cases: overflow, size updates, huffman EOS, eviction":
  decode_block_dyn(&dt0,sr.as_str(),8,&srb,&srh)?
  assert(srh.len==1&&hdr_name(srb.as_str(),srh[0])=="ab"&&hdr_val(srb.as_str(),srh[0]).len==34&&dt0.size==68)
  dt0.add("ab","01234567890123456789012345678901234"); assert(dt0.size==0)
- // Trigger _compact() (>64 evictions).
+ // Empty Huffman string + >=127-byte literal string roundtrip + >64 evictions compaction.
+ use l128=str.repeat("z",128); use eb2=str.buf_new(); enc_header(&eb2,"x-long",l128.as_str(),false)
+ use ob3=str.buf_new(); use oh3=vec.new<Hdr>()
+ decode_block(eb2.as_str(),8,&ob3,&oh3)?
+ assert(oh3.len==1&&hdr_name(ob3.as_str(),oh3[0])=="x-long"&&hdr_val(ob3.as_str(),oh3[0])==l128.as_str())
+ ob3.clear(); oh3.clear(); decode_block("\x00\x01a\x80",8,&ob3,&oh3)?
+ assert(oh3.len==1&&hdr_val(ob3.as_str(),oh3[0])=="")
  use dtc=dyn_table(128)
- for _k..80: dtc.add("key","value")
+ for _..80: dtc.add("key","value")
  assert(dtc.size<=128&&dtc.head<64)

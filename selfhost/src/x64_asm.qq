@@ -29,10 +29,11 @@ struct Fix: kind, off, a uint
 struct Asm:
  code Buf
  fixes Vec<Fix>
+ last_patch uint
  overflow bool
 
 asm_new() Asm uses alloc:
- Asm{code=str.buf_with_cap(4096) fixes=vec.with_cap<Fix>(512) overflow=false}
+ Asm{code=str.buf_with_cap(4096) fixes=vec.with_cap<Fix>(512) last_patch=0xffffffffffffffff overflow=false}
 
 Asm.close() uses alloc:
  code.close()
@@ -73,11 +74,7 @@ Asm._mem_rm(reg, base uint, disp int):
 Asm._f7(ext, r uint):
  _rex(true, 0, 0, r, false); u8(0xf7); _modrm(3, ext, r)
 
-ctz64(v uint) uint:
- if v == 0: return 64
- n = 0; x = v
- while (x & 1) == 0 { n++; x >>= 1 }
- n
+ctz64(v uint) uint: if v == 0: 64 else: ctz(v)
 
 Asm.nop() uses alloc: u8(0x90)
 Asm.align_nop(al uint) uses alloc:
@@ -294,7 +291,10 @@ Asm.jmp_r(r uint) uses alloc:
  _rex(false, 0, 0, r, false); u8(0xff); _modrm(3, 4, r)
 Asm.call_rip() uint uses alloc:
  u8(0xff); u8(0x15); rel32_slot()
+Asm.leave_() uses alloc: u8(0xc9)
 Asm.ret_() uses alloc: u8(0xc3)
+Asm.jmp_rel8(rel uint) uses alloc { u8(0xeb); u8(rel) }
+Asm.jcc_rel8(cc, rel uint) uses alloc { u8(0x70 | (cc & 15)); u8(rel) }
 Asm.rep_movsb() uses alloc { u8(0xf3); u8(0xa4) }
 Asm.syscall_() uses alloc:
  u8(0x0f); u8(0x05)
@@ -314,7 +314,7 @@ Asm.patch_rel32(off, target uint) bool:
  put32_at(off, diff as uint)
  true
 
-Asm.patch_here(off uint): _= patch_rel32(off, code.len)
+Asm.patch_here(off uint) { last_patch = code.len; _= patch_rel32(off, code.len) }
 
 Asm.patch_vm(off, code_vm, target_vm uint) bool:
  diff = (target_vm as int) - ((code_vm + off + 4) as int)
@@ -323,8 +323,12 @@ Asm.patch_vm(off, code_vm, target_vm uint) bool:
  true
 
 Asm.jmp_pos(target uint) uses alloc:
+ d = (target as int) - ((code.len + 2) as int)
+ if d >= ((0 as int) - (128 as int)) && d <= (127 as int) { jmp_rel8(d as uint); return }
  p = jmp_rel32(); _= patch_rel32(p, target)
 Asm.jcc_pos(cc, target uint) uses alloc:
+ d = (target as int) - ((code.len + 2) as int)
+ if d >= ((0 as int) - (128 as int)) && d <= (127 as int) { jcc_rel8(cc, d as uint); return }
  p = jcc_rel32(cc); _= patch_rel32(p, target)
 Asm.call_pos(target uint) uses alloc:
  p = call_rel32(); _= patch_rel32(p, target)

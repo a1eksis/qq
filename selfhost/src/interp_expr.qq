@@ -11,6 +11,18 @@ eval_into(vm *Vm, eid, ty, addr uint) uses alloc mem io sync net:
 
 _is_addr(vm *Vm, eid uint) bool { k = vm.sm.ctx.exprs[eid].kind; ei = vm.sm.einfo[eid]; !(ei.rk == RK_CAPTURE && ei.r2 != 0) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !vm.sm.ctx.exprs[eid].flag) || k == EK_DEREF) }
 
+_rval_slot(vm *Vm, eid, ty uint) uint:
+ if vm.cur_fn == NO: return interp_mem.vm_alloc(vm, vm.sm.ty_size(ty))
+ if eid < vm.expr_off.len && vm.expr_off[eid] != NO: return vm.fp + vm.expr_off[eid]
+ NO
+
+_eval_rval_addr(vm *Vm, eid uint) uint:
+ ty = vm.sm.einfo[eid].ty; pin = _rval_slot(vm, eid, ty)
+ if vm.flow != FL_NONE: return 0
+ if pin != NO { eval_into(vm, eid, ty, pin); return pin }
+ if is_scalar(vm.sm, ty) { ts = sp_alloc(vm, vm.sm.ty_size(ty), vm.sm.ty_align(ty)); if vm.flow != FL_NONE { return 0 }; eval_into(vm, eid, ty, ts); return ts }
+ eval_val(vm, eid, NO)
+
 eval_addr(vm *Vm, eid uint) uint uses alloc mem io sync net:
  ex = vm.sm.ctx.exprs[eid]; ei = vm.sm.einfo[eid]
  if ei.rk == RK_LOCAL: return loc_addr(vm, ei.r1)
@@ -27,13 +39,13 @@ eval_addr(vm *Vm, eid uint) uint uses alloc mem io sync net:
   return b + vm.sm.sfields[vm.sm.structs[ei.r4].f_s + ei.r2].off
  if ex.kind == EK_DEREF: return eval_val(vm, ex.a, NO)
  if ex.kind == EK_FIELD && ei.rk == RK_FIELD:
-  b = if ei.r3 != 0: eval_val(vm, ex.a, NO) elif _is_addr(vm, ex.a): eval_addr(vm, ex.a) else: eval_val(vm, ex.a, NO)
+  b = if ei.r3 != 0: eval_val(vm, ex.a, NO) elif _is_addr(vm, ex.a): eval_addr(vm, ex.a) else: _eval_rval_addr(vm, ex.a)
   return b + vm.sm.sfields[vm.sm.structs[ei.r1].f_s + ei.r2].off
  if ex.kind == EK_INDEX && !ex.flag:
   bt = vm.sm.einfo[ex.a].ty; bty = vm.sm.tys[bt]
   base = 0; ln = 0; has_ln = false
   if bty.kind == K_PTR && vm.sm.vec_buf_elem(bt) == NO: base = eval_val(vm, ex.a, NO)
-  elif bty.kind == K_ARRAY { base = if _is_addr(vm, ex.a): eval_addr(vm, ex.a) else: eval_val(vm, ex.a, NO); ln = bty.b; has_ln = true }
+  elif bty.kind == K_ARRAY { base = if _is_addr(vm, ex.a): eval_addr(vm, ex.a) else: _eval_rval_addr(vm, ex.a); ln = bty.b; has_ln = true }
   else { sa = eval_val(vm, ex.a, NO); if vm.flow != FL_NONE: return 0; base = rd_u64(vm, sa); ln = rd_u64(vm, sa + 8); has_ln = true }
   if vm.flow != FL_NONE: return 0
   idx = eval_val(vm, ex.b, NO)
@@ -42,8 +54,7 @@ eval_addr(vm *Vm, eid uint) uint uses alloc mem io sync net:
   esz = vm.sm.ty_size(ei.ty)
   if esz > 0 && idx > (0xffffffffffffffff / esz) { interp_rt.trap(vm, TRAP_MEM); return 0 }
   return base + idx * esz
- if is_scalar(vm.sm, ei.ty) { ts = sp_alloc(vm, vm.sm.ty_size(ei.ty), vm.sm.ty_align(ei.ty)); if vm.flow != FL_NONE { return 0 }; eval_into(vm, eid, ei.ty, ts); return ts }
- eval_val(vm, eid, NO)
+ _eval_rval_addr(vm, eid)
 
 eval_coerce(vm *Vm, eid, to, dst uint) uint uses alloc mem io sync net:
  fr = vm.sm.einfo[eid].ty
@@ -65,7 +76,7 @@ eval_coerce(vm *Vm, eid, to, dst uint) uint uses alloc mem io sync net:
  if a.kind == K_ARRAY && (b.kind == K_SLICE || b.kind == K_STR || b.kind == K_BYTES):
   d = if dst != NO: dst else: sp_alloc(vm, 16, 8)
   if vm.flow != FL_NONE: return 0
-  ap = eval_val(vm, eid, NO)
+  ap = eval_addr(vm, eid)
   if vm.flow == FL_NONE { wr_u64(vm, d, ap); wr_u64(vm, d + 8, a.b) }
   return d
  if (vm.sm.is_str_like(fr) && vm.sm.is_str_like(to)) || (a.kind == K_CLOSURE && b.kind == K_CLOSURE): return eval_val(vm, eid, dst)
@@ -183,7 +194,9 @@ eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
   mem_copy(vm, d, ts, si.size); vm.sp = msp; return d
  if k == EK_ARRAY:
   aty = vm.sm.tys[ei.ty]; esz = vm.sm.ty_size(aty.a); tot = esz * aty.b
-  d = if dst != NO: dst else: sp_alloc(vm, tot, vm.sm.ty_align(ei.ty))
+  pin = if dst == NO: _rval_slot(vm, eid, ei.ty) else: NO
+  if vm.flow != FL_NONE: return 0
+  d = if dst != NO: dst elif pin != NO: pin else: sp_alloc(vm, tot, vm.sm.ty_align(ei.ty))
   if vm.flow != FL_NONE: return 0
   msp = vm.sp; ts = sp_alloc(vm, tot, vm.sm.ty_align(ei.ty))
   if vm.flow != FL_NONE: return 0
@@ -225,23 +238,13 @@ eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
 eval_bin_op(vm *Vm, op, lv, rv, ty uint) uint uses mem:
  t = vm.sm.tys[ty]
  if t.kind == K_FLOAT:
-  if t.a == 64:
-   a = _u_to_f64(lv); b = _u_to_f64(rv)
-   if op == BO_EQ: return if a == b: 1 else: 0
-   if op == BO_NE: return if a != b: 1 else: 0
-   if op == BO_LT: return if a < b: 1 else: 0
-   if op == BO_LE: return if a <= b: 1 else: 0
-   if op == BO_GT: return if a > b: 1 else: 0
-   if op == BO_GE: return if a >= b: 1 else: 0
-   return _f64_to_u(if op == BO_ADD: a + b elif op == BO_SUB: a - b elif op == BO_MUL: a * b else: a / b)
-  a = _u_to_f32(lv); b = _u_to_f32(rv)
-  if op == BO_EQ: return if a == b: 1 else: 0
-  if op == BO_NE: return if a != b: 1 else: 0
-  if op == BO_LT: return if a < b: 1 else: 0
-  if op == BO_LE: return if a <= b: 1 else: 0
-  if op == BO_GT: return if a > b: 1 else: 0
-  if op == BO_GE: return if a >= b: 1 else: 0
-  return _f32_to_u(if op == BO_ADD: a + b elif op == BO_SUB: a - b elif op == BO_MUL: a * b else: a / b)
+  dbl = t.a == 64; a = if dbl: _u_to_f64(lv) else: _u_to_f32(lv) as f64; b = if dbl: _u_to_f64(rv) else: _u_to_f32(rv) as f64
+  if is_cmp(op):
+   ok = match op { BO_EQ: a == b, BO_NE: a != b, BO_LT: a < b, BO_LE: a <= b, BO_GT: a > b, _: a >= b }
+   return if ok: 1 else: 0
+  if dbl: return _f64_to_u(match op { BO_ADD: a + b, BO_SUB: a - b, BO_MUL: a * b, _: a / b })
+  a3 = _u_to_f32(lv); b3 = _u_to_f32(rv)
+  return _f32_to_u(match op { BO_ADD: a3 + b3, BO_SUB: a3 - b3, BO_MUL: a3 * b3, _: a3 / b3 })
  if (op == BO_DIV || op == BO_REM) && rv == 0 { interp_rt.trap(vm, TRAP_DIV0); return 0 }
  consts.eval_int_op(vm.sm, op, lv, rv, ty)
 
@@ -308,7 +311,8 @@ _eval_slice(vm *Vm, ex Expr, ty, dst uint) uint:
  d = if dst != NO: dst else: sp_alloc(vm, 16, 8)
  if vm.flow != FL_NONE: return 0
  bt = vm.sm.einfo[ex.a].ty; bty = vm.sm.tys[bt]; is_vb = vm.sm.vec_buf_elem(bt) != NO
- bv = eval_val(vm, ex.a, NO); if vm.flow != FL_NONE: return 0
+ bv = if bty.kind == K_ARRAY: eval_addr(vm, ex.a) else: eval_val(vm, ex.a, NO)
+ if vm.flow != FL_NONE: return 0
  base = if (bty.kind == K_PTR && !is_vb) || bty.kind == K_ARRAY: bv else: rd_u64(vm, bv)
  has_ln = bty.kind != K_PTR || is_vb
  ln = if bty.kind == K_ARRAY: bty.b elif has_ln: rd_u64(vm, bv + 8) else: 0

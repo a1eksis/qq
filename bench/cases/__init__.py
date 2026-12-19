@@ -47,7 +47,7 @@ class Case:
 
 
 def build_cases() -> list[Case]:
-    from . import spatial, arithmetic, limits, types, effects
+    from . import spatial, arithmetic, constants, limits, types, effects
     from . import declarations, initialization, moves, defer, escapes
     from . import aliasing, invalidation, views, fields, guards
     from . import closures
@@ -55,6 +55,7 @@ def build_cases() -> list[Case]:
     return [
         *spatial.CASES,
         *arithmetic.CASES,
+        *constants.CASES,
         *limits.CASES,
         *types.CASES,
         *effects.CASES,

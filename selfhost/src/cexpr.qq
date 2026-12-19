@@ -26,7 +26,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  as_cal = (mode & 1) != 0; allow_err = (mode & 6) != 0
  ex = ctx.exprs[id]; ty = T_ERR
  if k == EK_DOTIDENT: ty = _check_dot_ident(fc, id, ex, ein)
- elif k == EK_IDENT: ty = _check_ident(fc, id, ex, ein, as_cal)
+ elif k == EK_IDENT: ty = _check_ident(fc, id, ex, ein, mode)
  elif k == EK_UNARY:
   if ex.a == UO_NOT { _=check_expr(fc, ex.b, T_BOOL); ty = T_BOOL }
   elif ex.a == UO_NEG && fc.sm.ctx.exprs[ex.b].kind == EK_INT:
@@ -34,6 +34,8 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    fc.sm.einfo[ex.b].ty = ue
    safety_util.check_int_lit_range(fc.sm, fc.sm.ctx.exprs[ex.b].ival, true, ue, ex.file, ex.line, ex.col, fc.report)
    ty = ue
+  elif ex.a == UO_NEG && consts.try_neg_untyped(fc, ex.b, ein, mode, ex.file, ex.line, ex.col) != NO:
+   ty = fc.sm.einfo[ex.b].ty
   else:
    ty = check_expr(fc, ex.b, if ein != NO: ein else: exp)
    if fc.report && (ex.a == UO_NEG || ex.a == UO_BNOT) && fc.sm.is_ptr(ty): err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "invalid unary operator on pointer type")
@@ -43,17 +45,18 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   prev = NO; skip = NO
   for i..ex.b:
    vid = fc.sm.ctx.ids[ex.a + i]
-   if !_is_lit(fc.sm, vid):
+   if !consts.is_flex_lit(fc, vid):
     prev = check_expr(fc, vid, NO); skip = i; break
   for i..ex.b:
    if i == skip: continue
    vid = fc.sm.ctx.ids[ex.a + i]
-   vt = check_expr(fc, vid, prev)
-   if prev == NO && !_is_plain_lit(fc.sm, vid): prev = vt
+   vt = check_expr_m(fc, vid, prev, consts.MODE_CMP)
+   if prev != NO { vex = fc.sm.ctx.exprs[vid]; safety_util.check_mixed_cmp(fc.sm, prev, vt, vex.file, vex.line, vex.col, fc.report) }
+   if prev == NO && !consts.is_pos_flex(fc, vid): prev = vt
   ty = T_BOOL
  elif k == EK_IN:
   vt = check_expr(fc, ex.a, NO)
-  for i..ex.c: _=check_expr(fc, fc.sm.ctx.ids[ex.b + i], vt)
+  for i..ex.c: _=check_expr_m(fc, fc.sm.ctx.ids[ex.b + i], vt, consts.MODE_CMP)
   ty = T_BOOL
  elif k == EK_CAST:
   ty = mono.resolve_ty(fc.sm, fc.module, ex.a, fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report)
@@ -72,7 +75,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if itt.kind == K_PTR: ty = itt.a
   else { if fc.report && it != T_ERR { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot dereference non-pointer type") }; ty = T_ERR }
  elif k == EK_FIELD:
-  ty = _check_field(fc, id, ex, as_cal)
+  ty = _check_field(fc, id, ex, ein, mode)
  elif k == EK_CALL:
   ty = ccall.check_call(fc, id, ex, exp)
   crk = fc.sm.einfo[ex.a].rk
@@ -172,8 +175,8 @@ fn_ptr_ty(sm *Sema, fid uint) uint uses alloc mem:
  for i..f.par_n: sm.tids.push(sm.fparams[f.par_s + i].ty)
  sm.mk_fnptr(ps, f.par_n, f.ret)
 
-check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, as_cal bool, fi uint, ln uint, col uint) uint uses alloc mem io:
- kb byte[128]; mk = pool.key_mi_buf(kb, tmi, nm, &fc.sm.ctx.sp)
+check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, ein, mode uint, fi uint, ln uint, col uint) uint uses alloc mem io:
+ as_cal = (mode & 1) != 0; kb byte[128]; mk = pool.key_mi_buf(kb, tmi, nm, &fc.sm.ctx.sp)
  if fc.sm.glob_map.len > 0:
   if gid = fc.sm.glob_map.get(mk):
    mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
@@ -181,10 +184,7 @@ check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, as_cal bool, fi uint, ln uin
    return fc.sm.globals[gid].ty
  if !as_cal && fc.sm.const_map.len > 0:
   if cid = fc.sm.const_map.get(mk):
-   mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
-   ci = fc.sm.consts[cid]
-   fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = ci.val; fc.sm.einfo[id].rs = ci.ftxt; fc.sm.einfo[id].r2 = if ci.is_float: 1 else: 0
-   return ci.ty
+   return consts.check_const_ref(fc, id, tmi, nm, cid, ein, mode, fi, ln, col)
  if !as_cal && fc.sm.const_arr_map.len > 0:
   if caid = fc.sm.const_arr_map.get(mk):
    mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
@@ -192,25 +192,18 @@ check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, as_cal bool, fi uint, ln uin
    return fc.sm.const_arrs[caid].ty
  if fid = fc.sm.fn_map.get(mk):
   mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
-  if as_cal:
-   fc.sm.einfo[id].rk = RK_FN
-   fc.sm.einfo[id].r1 = fid
-   return fc.sm.fns[fid].ret
-  fc.record_call(fid)
-  f = fc.sm.fns[fid]
-  fc.eff |= safety_util.fn_eff(f)
+  if as_cal { fc.sm.einfo[id].rk = RK_FN; fc.sm.einfo[id].r1 = fid; return fc.sm.fns[fid].ret }
+  fc.record_call(fid); f = fc.sm.fns[fid]; fc.eff |= safety_util.fn_eff(f)
   if fc.report && (f.fallible || f.err_n > 0): err_code(fc.sm.ctx, "E116", fi, ln, col, "cannot convert fallible function to function pointer")
-  fc.sm.einfo[id].rk = RK_FNVAL; fc.sm.einfo[id].r1 = fid
-  return fn_ptr_ty(fc.sm, fid)
+  fc.sm.einfo[id].rk = RK_FNVAL; fc.sm.einfo[id].r1 = fid; return fn_ptr_ty(fc.sm, fid)
  if xid = fc.sm.ext_map.get(mk):
   mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
   if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", fi, ln, col, "extern function must be called directly") }; return T_ERR }
-  fc.sm.einfo[id].rk = RK_EXTERN
-  fc.sm.einfo[id].r1 = xid
-  return fc.sm.externs[xid].ret
+  fc.sm.einfo[id].rk = RK_EXTERN; fc.sm.einfo[id].r1 = xid; return fc.sm.externs[xid].ret
  NO
 
-_check_ident(fc *FnCtx, id uint, ex Expr, ein uint, as_cal bool) uint:
+_check_ident(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
+ as_cal = (mode & 1) != 0
  if ex.s == "self" && fc.recv != NO { fc.sm.einfo[id].rk = RK_SELF; rt_ = fc.sm.recv_ty(fc.recv); return fc.sm.mk_ptr(false, rt_) }
  if fc.cap_n > 0 { ci = closure.lookup_capture(fc, ex.s); if ci != NO { cp = fc.sm.caps[fc.cap_s + ci]; fc.sm.einfo[id].rk = RK_CAPTURE; fc.sm.einfo[id].r1 = ci; fc.sm.einfo[id].r2 = if cp.is_self: 1 else: 0; return cp.ty } }
  wi = find_with_field(fc, ex.s)
@@ -231,33 +224,21 @@ _check_ident(fc *FnCtx, id uint, ex Expr, ein uint, as_cal bool) uint:
    mfid = fc.sm.method_map.get(pool.key_mi_buf(kb, fc.recv, ex.s, &fc.sm.ctx.sp)) ?? ccall.lookup_method_c(fc, fc.recv, ex.s, vec.new<uint>(), ex.file, ex.line, ex.col)
    if mfid != NO { fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid; fc.sm.einfo[id].r2 = 1; return fc.sm.fns[mfid].ret }
    if fc.sm.mono_limit_hit: return T_ERR
- mv = check_mod_val(fc, id, fc.module, ex.s, as_cal, ex.file, ex.line, ex.col)
+ mv = check_mod_val(fc, id, fc.module, ex.s, ein, mode, ex.file, ex.line, ex.col)
  if mv != NO: return mv
  itmi = imports.resolve_imported(fc.sm, fc.module, ex.s, if as_cal: imports.PK_CALLABLE else: imports.PK_VALUE, ex.file, ex.line, ex.col, fc.report)
  if itmi == imports.IMP_AMBIG: return T_ERR
  if itmi != NO:
-  mv2 = check_mod_val(fc, id, itmi, ex.s, as_cal, ex.file, ex.line, ex.col)
+  mv2 = check_mod_val(fc, id, itmi, ex.s, ein, mode, ex.file, ex.line, ex.col)
   if mv2 != NO: return mv2
  if ein != NO && fc.sm.tys[ein].kind == K_ENUM:
-  eid = fc.sm.tys[ein].a
-  vi = fc.sm.var_idx(eid, ex.s)
-  if vi != NO:
-   fc.sm.einfo[id].rk = RK_ENUM_VAL
-   fc.sm.einfo[id].r1 = eid
-   fc.sm.einfo[id].r2 = vi
-   return ein
+  eid = fc.sm.tys[ein].a; vi = fc.sm.var_idx(eid, ex.s)
+  if vi != NO { fc.sm.einfo[id].rk = RK_ENUM_VAL; fc.sm.einfo[id].r1 = eid; fc.sm.einfo[id].r2 = vi; return ein }
  if as_cal:
   bid = builtin_id(ex.s)
-  if bid != 0:
-   fc.sm.einfo[id].rk = RK_BUILTIN
-   fc.sm.einfo[id].r1 = bid
-   return T_U64
+  if bid != 0 { fc.sm.einfo[id].rk = RK_BUILTIN; fc.sm.einfo[id].r1 = bid; return T_U64 }
   sc = scalar_by_name(ex.s)
-  if sc != NO && sc != T_VOID:
-   fc.sm.einfo[id].rk = RK_BUILTIN
-   fc.sm.einfo[id].r1 = BI_CAST
-   fc.sm.einfo[id].r2 = sc
-   return sc
+  if sc != NO && sc != T_VOID { fc.sm.einfo[id].rk = RK_BUILTIN; fc.sm.einfo[id].r1 = BI_CAST; fc.sm.einfo[id].r2 = sc; return sc }
  if fc.report: suggest.name(fc,ex,NO,as_cal)
  T_ERR
 
@@ -298,12 +279,14 @@ as_mod_prefix(fc *FnCtx,eid uint) uint uses alloc mem io:
  if tmi!=NO&&shadows_type(fc,ex.s): return NO
  tmi
 
-_check_field(fc *FnCtx, id uint, ex Expr, as_cal bool) uint:
- if ex.s == "size" || ex.s == "align" || ex.s == "has_close":
-  rt = resolve_type_node(fc, ex.a)
-  if rt != NO:
-   if ex.s == "has_close" { hc = if lambda.lookup_close_fn(fc, rt, ex.file, ex.line, ex.col) != NO: 1 else: 0; fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = hc; return T_BOOL }
-   fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = if ex.s == "size": fc.sm.ty_size(rt) else: fc.sm.ty_align(rt); return T_U64
+_ty_prop(fc *FnCtx, id, ty uint, ex Expr) uint:
+ if ex.s == "has_close" { hc = if lambda.lookup_close_fn(fc, ty, ex.file, ex.line, ex.col) != NO: 1 else: 0; fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = hc; return T_BOOL }
+ fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = if ex.s == "size": fc.sm.ty_size(ty) else: fc.sm.ty_align(ty); T_U64
+
+_check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
+ as_cal = (mode & 1) != 0
+ is_prop = ex.s in "size","align","has_close"
+ if is_prop { rt = resolve_type_node(fc, ex.a); if rt != NO: return _ty_prop(fc, id, rt, ex) }
  be = fc.sm.ctx.exprs[ex.a]; bt = NO; loc = NO
  if be.kind == EK_IDENT:
   loc = fc.lookup(be.s)
@@ -331,7 +314,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, as_cal bool) uint:
    if geid!=NO: return _named_variant(fc,id,ex,geid)
   tmi = as_mod_prefix(fc, ex.a)
   if tmi != NO:
-   mv = check_mod_val(fc, id, tmi, ex.s, as_cal, ex.file, ex.line, ex.col)
+   mv = check_mod_val(fc, id, tmi, ex.s, ein, mode, ex.file, ex.line, ex.col)
    if mv != NO: return mv
    if fc.report: suggest.name(fc,ex,tmi,as_cal)
    return T_ERR
@@ -378,48 +361,20 @@ _check_field(fc *FnCtx, id uint, ex Expr, as_cal bool) uint:
    mono.check_priv(fc.sm, fc.module, fc.sm.enums[eid_m].module, ex.s, ex.file, ex.line, ex.col, fc.report)
    fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid; fc.sm.einfo[id].r2 = 0; return fc.sm.fns[mfid].ret
   if fc.sm.mono_limit_hit: return T_ERR
- if (ex.s == "size" || ex.s == "align" || ex.s == "has_close") && bt != T_ERR:
-  if ex.s == "has_close" { hc = if lambda.lookup_close_fn(fc, bt, ex.file, ex.line, ex.col) != NO: 1 else: 0; fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = hc; return T_BOOL }
-  fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = if ex.s == "size": fc.sm.ty_size(bt) else: fc.sm.ty_align(bt); return T_U64
- if fc.report && bt != T_ERR:
-  suggest.member(fc,ex,bt,as_cal)
+ if is_prop && bt != T_ERR: return _ty_prop(fc, id, bt, ex)
+ if fc.report && bt != T_ERR: suggest.member(fc,ex,bt,as_cal)
  T_ERR
-
-_is_plain_lit(sm *Sema, eid uint) bool:
- k = sm.ctx.exprs[eid].kind
- k == EK_INT || k == EK_FLOAT
-
-_is_lit(sm *Sema, eid uint) bool:
- ex = sm.ctx.exprs[eid]
- k = ex.kind
- if k == EK_INT || k == EK_FLOAT || k == EK_NONE || k == EK_DOTIDENT: return true
- if k == EK_UNARY && ex.a == UO_NEG:
-  bk = sm.ctx.exprs[ex.b].kind
-  return bk == EK_INT || bk == EK_FLOAT
- false
 
 _check_bin(fc *FnCtx, ex Expr, ein uint) uint:
  op = ex.a
  if op == BO_DIV || op == BO_REM: fc.eff |= EFF_DIV
- if op == BO_LAND || op == BO_LOR:
-  _=check_expr(fc, ex.b, T_BOOL)
-  _=check_expr(fc, ex.c, T_BOOL)
-  return T_BOOL
- ic = is_cmp(op)
- aexp = if !ic && ein != NO && (fc.sm.is_int(ein) || fc.sm.is_float(ein)): ein else: NO
- llit = _is_lit(fc.sm, ex.b)
- lt = T_ERR
- rt = T_ERR
- if aexp == NO && llit && !_is_plain_lit(fc.sm, ex.c):
-  rt = check_expr(fc, ex.c, NO)
-  lt = check_expr(fc, ex.b, rt)
- else:
-  lt = check_expr(fc, ex.b, aexp)
-  rt = check_expr(fc, ex.c, lt)
+ if op == BO_LAND || op == BO_LOR { _=check_expr(fc, ex.b, T_BOOL); _=check_expr(fc, ex.c, T_BOOL); return T_BOOL }
+ ic = is_cmp(op); aexp = if !ic && ein != NO && (fc.sm.is_int(ein) || fc.sm.is_float(ein)): ein else: NO
+ lt = T_ERR; rt = T_ERR
+ if aexp == NO && consts.is_flex_lit(fc, ex.b) && !consts.is_pos_flex(fc, ex.c) { rt = check_expr(fc, ex.c, NO); lt = check_expr_m(fc, ex.b, rt, consts.MODE_CMP) }
+ else { lt = check_expr(fc, ex.b, aexp); rt = check_expr_m(fc, ex.c, lt, consts.MODE_CMP) }
  safety_util.check_ptr_bin(fc, lt, rt, op, ex.file, ex.line, ex.col)
- if ic:
-  safety_util.check_mixed_cmp(fc.sm, lt, rt, ex.file, ex.line, ex.col, fc.report)
-  return T_BOOL
+ if ic { safety_util.check_mixed_cmp(fc.sm, lt, rt, ex.file, ex.line, ex.col, fc.report); return T_BOOL }
  if op == BO_SHL || op == BO_SHR || !fc.sm.can_widen(lt, rt): lt else: rt
 
 _check_struct_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint:

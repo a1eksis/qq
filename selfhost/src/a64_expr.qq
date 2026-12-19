@@ -49,7 +49,7 @@ emit_coerce(g *AGen, eid, to, dst uint) uses alloc mem:
   return
  if a.kind == K_ARRAY && (b.kind == K_SLICE || b.kind == K_STR || b.kind == K_BYTES):
   d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
-  emit_val(g, eid, 0)
+  emit_val(g, eid, 0); if a64_chk.rval_root(g.sm, eid) != NO: pin_tmp(g)
   fp_addr(g, 14, d); g.a.str_uoff(0, 14, 8, 0)
   g.a.mov_imm64(1, a.b); g.a.str_uoff(1, 14, 8, 8)
   if dst == 0: g.a.mov_reg(0, 14)
@@ -84,6 +84,9 @@ emit_cast_scalar(g *AGen, fr, to uint) uses alloc:
   dbl = b.a == 64
   if a.flag: g.a.scvtf(dbl, 0, 0) else: g.a.ucvtf(dbl, 0, 0)
   g.a.fmov_from(dbl, 0, 0); return
+ if b.kind == K_BOOL && g.a.words.len > 0 && g.a.no_retarget < g.a.words.len:
+  lw = g.a.words[g.a.words.len - 1] as uint
+  if (lw & 0xfffffc1f) == 0x92400000 || (lw & 0xffff0fff) == 0x9a9f07e0: return
  norm_reg(g, 0, to)
 
 _emit_float_lit(g *AGen, s str, ty uint):
@@ -108,7 +111,7 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]
  ei = g.sm.einfo[eid]
  k = ex.kind
- if ei.rk == RK_CONST { g.a.mov_imm64(0, ei.r1); norm_reg(g, 0, ei.ty); return }
+ if ei.rk == RK_CONST { cv = a64_chk.norm_const(ei.r1, g.sm.tys[ei.ty]); hr = if cv > 0xffff: a64_reg.find_hoisted(g, cv) else: 0; if hr != 0: g.a.mov_reg(0, hr) else: g.a.mov_imm64(0, cv); return }
  if ei.rk == RK_FNVAL:
   i = g.a.reserve_pair(); g.a.add_fix(a64_asm.FX_FNADDR, i, ei.r1, 0, false); return
  if ei.rk == RK_CLOSURE:
@@ -131,7 +134,7 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
   d = if dst != 0: dst else: alloc_tmp_ty(g, ei.ty)
   fp_addr(g, 14, d); emit_zero(g, 14, en.size)
   fp_addr(g, 0, d); g.a.mov_imm64(1, ei.r2); g.a.str_uoff(1, 0, 4, 0); return
- if k == EK_INT { g.a.mov_imm64(0, ex.ival); norm_reg(g, 0, ei.ty); return }
+ if k == EK_INT { cv = a64_chk.norm_const(ex.ival, g.sm.tys[ei.ty]); hr = if cv > 0xffff: a64_reg.find_hoisted(g, cv) else: 0; if hr != 0: g.a.mov_reg(0, hr) else: g.a.mov_imm64(0, cv); return }
  if k == EK_FLOAT { _emit_float_lit(g, ex.s, ei.ty); return }
  if k == EK_BOOL { g.a.movz(0, if ex.flag: 1 else: 0, 0); return }
  if k == EK_CHAR { g.a.movz(0, ex.ival & 0xff, 0); return }
@@ -167,9 +170,9 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
   return
  if k == EK_BINARY { _emit_bin(g, eid, ex, ei.ty); return }
  if k == EK_CHAINED { _emit_chained(g, ex); return }
- if k == EK_IN { _emit_in(g, ex); return }
+ if k == EK_IN { a64_opt2.emit_in_val(g, ex); return }
  if k == EK_CAST { emit_coerce(g, ex.b, ei.ty, dst); return }
- if k == EK_ADDROF { emit_addr(g, ex.a); return }
+ if k == EK_ADDROF { emit_addr(g, ex.a); if a64_chk.rval_root(g.sm, ex.a) != NO: pin_tmp(g); return }
  if k == EK_FIELD:
   if ei.rk == RK_SLICE_LEN:
    if ei.r1 != NO: g.a.mov_imm64(0, ei.r1)
@@ -177,7 +180,7 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
    elif !a64_opt4.try_load_field_to(g, eid, 0, T_U64) { emit_val(g, ex.a, 0); g.a.ldr_uoff(0, 0, 8, 8) }
    return
   if ei.rk == RK_SLICE_PTR:
-   if ei.r1 != 0: emit_addr(g, ex.a)
+   if ei.r1 != 0 { emit_addr(g, ex.a); if a64_chk.rval_root(g.sm, ex.a) != NO: pin_tmp(g) }
    elif g.sm.ctx.exprs[ex.a].kind == EK_IDENT && g.sm.einfo[ex.a].rk == RK_LOCAL && is_sp_param(g, g.sm.einfo[ex.a].r1): ld_loc(g, 0, g.sp_ptr[g.sm.einfo[ex.a].r1], T_U64)
    elif !a64_opt4.try_load_field_to(g, eid, 0, T_U64) { emit_val(g, ex.a, 0); g.a.ldr_uoff(0, 0, 8, 0) }
    return
@@ -209,7 +212,7 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
      if vr != 0 && g.sm.einfo[ve].ty == sf.ty: st_fp_scalar(g, vr, ts + sf.off, sf.ty)
      else { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, 0, ts + sf.off, sf.ty) }
    else: emit_coerce(g, ve, sf.ty, ts + sf.off)
-   g.tcur = mf
+   reset_tmp(g, mf)
   if dst != 0 { if !direct: a64_opt4.emit_copy_fp_fp(g, dst, ts, si.size) }
   else { fp_addr(g, 0, ts) }
   return
@@ -229,7 +232,7 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
      if vr != 0 && g.sm.einfo[ve].ty == aty.a: st_fp_scalar(g, vr, ts + i * esz, aty.a)
      else { emit_coerce(g, ve, aty.a, 0); st_fp_scalar(g, 0, ts + i * esz, aty.a) }
    else: emit_coerce(g, ve, aty.a, ts + i * esz)
-   g.tcur = mf
+   reset_tmp(g, mf)
   if dst != 0 { if !direct: a64_opt4.emit_copy_fp_fp(g, dst, ts, tot) }
   else { fp_addr(g, 0, ts) }
   return
@@ -269,9 +272,9 @@ emit_val(g *AGen, eid, dst uint) uses alloc mem:
    return
   emit_val(g, ex.a, dst)
   if !g.sm.einfo[ex.a].fallible: return
-  g.a.mov32(1, 1); j_ok = g.a.reserve()
+  j_ok = g.a.reserve()
   a64_stmt.emit_fail_x1(g)
-  g.a.patch_cbz_here(j_ok, 1)
+  g.a.patch_cbz_w_here(j_ok, 1)
   return
  if k == EK_CATCH { _emit_catch(g, ex, ei, dst); return }
  if k == EK_COALESCE { _emit_coalesce(g, ex, ei.ty, dst); return }
@@ -367,30 +370,6 @@ _emit_chained(g *AGen, ex Expr):
  g.a.patch_b_here(j_end)
  g.scr.len = fb
 
-_emit_in(g *AGen, ex Expr):
- vt = g.sm.einfo[ex.a].ty
- vs = alloc_tmp_ty(g, vt)
- emit_val(g, ex.a, if is_scalar(g.sm, vt): 0 else: vs)
- if is_scalar(g.sm, vt): st_fp_scalar(g, 0, vs, vt)
- hb = g.scr.len
- for i..ex.c:
-  it = g.sm.ctx.ids[ex.b + i]
-  if g.sm.is_str_like(vt):
-   rs = alloc_tmp(g, 16, 8); emit_val(g, it, rs)
-   fp_addr(g, 14, vs); g.a.ldr_uoff(0, 14, 8, 0); g.a.ldr_uoff(1, 14, 8, 8)
-   fp_addr(g, 15, rs); g.a.ldr_uoff(2, 15, 8, 0); g.a.ldr_uoff(3, 15, 8, 8)
-   call_rt(g, a64_rt.RT_STR_EQ)
-  else:
-   emit_val(g, it, 0); g.a.mov_reg(1, 0)
-   ld_fp_scalar(g, 0, vs, vt)
-   g.a.cmp(0, 1); g.a.cset(0, a64_asm.CC_EQ)
-  g.scr.push(g.a.reserve())
- g.a.movz(0, 0, 0); j_end = g.a.reserve()
- for i in hb..g.scr.len: g.a.patch_cbnz_here(g.scr[i], 0)
- g.a.movz(0, 1, 0)
- g.a.patch_b_here(j_end)
- g.scr.len = hb
-
 _emit_chk_idx(g *AGen, ex Expr, ty, dst uint):
  d = if dst != 0: dst else: alloc_tmp_ty(g, ty)
  fp_addr(g, 14, d); emit_zero(g, 14, g.sm.ty_size(ty))
@@ -403,7 +382,7 @@ _emit_chk_idx(g *AGen, ex Expr, ty, dst uint):
  g.a.cmp(0, 16); j_oob = g.a.reserve()
  if bty.kind != K_ARRAY: g.a.ldr_uoff(1, 1, 8, 0)
  inn = g.sm.unwrap_opt(ty); esz = g.sm.ty_size(inn)
- g.a.mov_imm64(16, esz); g.a.madd(15, 0, 16, 1)
+ a64_chk.emit_scale_add(&g.a, 15, 1, 0, 16, esz)
  fp_addr(g, 14, d); emit_copy(g, 14, 15, esz)
  fp_addr(g, 14, d); g.a.add_sub_const(14, 14, esz, 16, false)
  g.a.movz(1, 1, 0); g.a.str_uoff(1, 14, 1, 0)
@@ -428,13 +407,13 @@ _emit_catch(g *AGen, ex Expr, ei ExprInfo, dst uint):
   ca = g.sm.ctx.carms[ex.b + i]
   if ca.is_wild:
    has_w = true
-   g.a.movz(0, 0, 0); st64_fp(g, 0, es)
+   st64_fp(g, 31, es)
    a64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)
    g.scr.push(g.a.reserve())
    break
   ld64_fp(g, 1, es); g.a.mov_imm64(16, pool.fnv1a_32(ca.tag))
   g.a.cmp(1, 16); j_nx = g.a.reserve()
-  g.a.movz(0, 0, 0); st64_fp(g, 0, es)
+  st64_fp(g, 31, es)
   a64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)
   g.scr.push(g.a.reserve())
   g.a.patch_cc_here(j_nx, a64_asm.CC_NE)

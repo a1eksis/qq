@@ -7,7 +7,8 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 
 ## CLI
 - `qq help CMD` lists flags. Presets accept the same flags and files as their expansions, including --json.
-- `qq serve [files...]` keeps the unchanged module prefix parsed across edits. Send one line per query (`c`, `s`, `x Name [-b N]`). Read one JSON line (ok, errors/err or out). EOF exits.
+- `qq serve [files...]` keeps the unchanged module prefix parsed across edits. Send one line per query (`c`, `s`, `x Name [-b N]`, `safety`). Read one JSON line (ok, errors/err or out). EOF exits.
+- `qq safety [--json] [files...]` aggregates `trust` + `trust arena`, typed `mem` ops (incl. instantiated generics), `E131` leak hints, ownership errors, and `proved`/`disproved`/`unknown`/`assumed` counts (`ok` may include `unknown`/`assumed`; check errors emit `null` verify counts).
 - `qq m` = map --summary, `qq s` = sigs --no-deps --lines (parse only unless --layout), `qq x Name` = context --dense Name (definition, callees, refs). Add -b N to cap text at N UTF-8 bytes (min 4, ... marks omissions).
 - `qq s --json` includes generic declarations and `type_params`. Methods list receiver parameters first.
 - `qq c` = check --compact. Add --warn-leaks, --freestanding or --stack-limit N. --fix handles E104/E105 and E112 calls. Review JSON errors[].suggest ({p,s} byte replacement) for unique name corrections. --fix never applies suggestions.
@@ -20,9 +21,9 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 ## Syntax & Types
 - Peer and std auto-resolve mod.sym; optional import p [as a], import m.*, import m: A, B. Lazy prelude: Vec, Buf. _name is private.
 - x=e binds mutable local; mut g=0 global; const K T[N]=[...] or T[_] immutable rodata. Flat methods: T.m(x): at col 0 (fields bare). a, b *T types BOTH as *T. Unbraced `: a; b` outside braces is rejected (E017).
-- Unwrap `?T` once with `x=opt else tag`, `x=opt else return v`, `else break`, `else continue`, `return opt else tag/fail`, or expression-position `(opt else tag)` / `f(opt else tag)`. Also works with `use x`, `x T`, `a,b` and assignment. Use `opt ?? v` for a fallback.
-- Compact edits: a=b, omit space after comma, T{}, for _..n:, s[a..], x in A,B, omit trailing uint params, `_: {}` empty match arms. OR-patterns `a|b` may bind whenever every branch binds the same name/type set (any order, no duplicates; wildcards may differ).
-- `Pt{=y x}` expands to `Pt{y=y x=x}`, `Pt{=y x=e}` and mid-literal `Resp{status=s =raw}` mix explicit and shorthand fields, `Pt{y x}` stays positional. Each field once (E108).
+- Unwrap `?T` once with `x=opt else tag`, `x=opt else return v`, `else break`, `else continue`, `else { ... }` (terminating or fallback value), `return opt else ...`, tail expression-body `opt else ...`, or `(opt else ...)`. Terminating block guards `cond else { ...; return }` also work (empty/non-terminating guard raises `E018`). Use `opt ?? v` for a fallback.
+- Compact edits: a=b, omit space after comma, T{}, for _..n:, s[a..], x in A,B, omit trailing uint params, `_: {}` empty match arms, nested `Foo<Bar<A, B>>()` / `x Box<Pair<uint, int>>=v` without spaces. Unannotated integer `const` (`MAX=255`, `NEG=-1`) narrows contextually when mathematically in range (out-of-range raises `E116`; typed `const K uint=1` stays strict). OR-patterns `a|b` may bind whenever every branch binds the same name/type set (any order, no duplicates; wildcards may differ).
+- `Pt{=y x}` expands to `Pt{y=y x=x}`, `Pt{=y x=e}` and mid-literal `Resp{status=s =raw}` mix explicit and shorthand fields (shorthand stays active after `=field`), `Pt{y x}` stays positional. Each field once (E108).
 - `f(b=g() a=h())` runs g then h. Positional args keep their index. Unknown or duplicate named args fail E121.
 - Trailing defaults must be constant. `scale(x,k=3) uint: x*k` accepts scale(2) or scale(2,4). Function pointers require all arguments.
 - `Box.Data(x)` infers `Box<T>` from a typed payload or expected result. Use `b Box<byte> = Box.Empty()` for a payload-free variant.

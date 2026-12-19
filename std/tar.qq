@@ -71,7 +71,7 @@ _parse_pax(rec str,is_global bool,pax_path *str) uint:
   while i<n&&rec[i]>='0'&&rec[i]<='9':
    if rlen>0x0fff_ffff_ffff_ffff: return _EBAD
    rlen=rlen*10+((rec[i]-'0') as uint); has_d=true; i++
-  if !has_d||i>=n||rec[i]!=' '||rlen<5||rlen>n-start: return _EBAD
+  if !has_d||rec[start]=='0'||i>=n||rec[i]!=' '||rlen<(i-start)+4||rlen>n-start: return _EBAD
   end=start+rlen
   if rec[end-1]!='\n': return _EBAD
   ks=i+1; eq=ks
@@ -352,6 +352,12 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"17 linkpath=/etc\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"13 size=9999\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"99 badpax\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ // PAX leading-zero / too-short record length rejected; prefix + empty name rejected for file, accepted for dir.
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"07 a=b\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"005 a=\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"","dir",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"","dir",'5',0o755,""); _push_zeros(&b0,1024)
+ use apd=parse_str(b0.as_str(),8,64)?; assert(apd.len()==1&&apd.entry_name(0)=="dir"&&apd.entries[0].is_dir)
  // Dangling PAX path before EOF must fail; GNU "ustar  \0" must not misread offset 345 as prefix.
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"14 path=a.txt\n"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  b0.clear(); _raw_tar(&b0,"gnu.txt","ignored",'0',0o644,"ok"); _push_zeros(&b0,1024)

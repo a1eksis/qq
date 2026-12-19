@@ -1,9 +1,63 @@
 /// Constant evaluation, pure `.rodata` const fixed arrays, and shared float literal parsing.
 
 import ast.*; import pool.*; import tys.*
-struct CVal: ok bool, ty, val uint, ftxt str, is_fl bool
+MODE_CMP = 16
+struct CVal: ok bool, ty, val, mag uint, ftxt str, is_fl, untyped, is_neg, ovf bool
 
 _cbad() CVal: CVal{ok=false ty=T_ERR val=0 ftxt="" is_fl=false}
+
+_exact_raw(mag uint, neg bool) uint: if neg: 0 - mag else: mag
+
+exact_fits(mag uint, neg, ovf bool, bits uint, sg bool) bool:
+ if ovf: return false
+ if sg { lim = 1 << (bits - 1); return if neg: mag <= lim else: mag < lim }
+ (!neg || mag == 0) && (bits >= 64 || mag < (1 << bits))
+
+_exact_fits_ty(sm *Sema, mag uint, neg, ovf bool, ty uint) bool:
+ t = sm.tys[ty]; t.kind == K_INT && exact_fits(mag, neg, ovf, t.a, t.flag)
+
+_exact_add(am uint, an, ao bool, bm uint, bn, bo bool) CVal:
+ if ao || bo: return CVal{ok=true ty=T_I64 untyped=true ovf=true}
+ if an == bn { s = am + bm; ov = s < am; ng = (s != 0 || ov) && an; return CVal{ok=true ty=T_I64 val=_exact_raw(s, ng) mag=s untyped=true is_neg=ng ovf=ov} }
+ if am == bm: return CVal{ok=true ty=T_I64 val=0 mag=0 untyped=true}
+ if am > bm { d = am - bm; return CVal{ok=true ty=T_I64 val=_exact_raw(d, an) mag=d untyped=true is_neg=an} }
+ d = bm - am; CVal{ok=true ty=T_I64 val=_exact_raw(d, bn) mag=d untyped=true is_neg=bn}
+
+_exact_mul(am uint, an, ao bool, bm uint, bn, bo bool) CVal:
+ if ao || bo: return CVal{ok=true ty=T_I64 untyped=true ovf=true}
+ if am == 0 || bm == 0: return CVal{ok=true ty=T_I64 val=0 mag=0 untyped=true}
+ p = am * bm; ov = umulh(am, bm) != 0; ng = an != bn
+ CVal{ok=true ty=T_I64 val=_exact_raw(p, ng) mag=p untyped=true is_neg=ng ovf=ov}
+
+_exact_div_rem(am uint, an, ao bool, bm uint, bn, bo, rem bool) CVal:
+ if bm == 0 && !bo: return _cbad()
+ if ao || bo: return CVal{ok=true ty=T_I64 untyped=true ovf=true}
+ m = if rem: am % bm else: am / bm; ng = m != 0 && (if rem: an else: an != bn)
+ CVal{ok=true ty=T_I64 val=_exact_raw(m, ng) mag=m untyped=true is_neg=ng}
+
+_exact_cmp(op, am uint, an, ao bool, bm uint, bn, bo bool) uint:
+ if op == BO_EQ: return if !ao && !bo && an == bn && am == bm: 1 else: 0
+ if op == BO_NE: return if ao || bo || an != bn || am != bm: 1 else: 0
+ lt = if an != bn: an elif an: am > bm else: am < bm
+ eq = an == bn && am == bm
+ if op == BO_LT: (if lt: 1 else: 0) elif op == BO_LE: (if lt || eq: 1 else: 0) elif op == BO_GT: (if !lt && !eq: 1 else: 0) elif op == BO_GE: (if !lt: 1 else: 0) else: 0
+
+_eval_exact_bin(sm *Sema, op uint, lv, rv CVal) CVal:
+ if is_cmp(op): return CVal{ok=true ty=T_BOOL val=_exact_cmp(op, lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf)}
+ if !lv.is_neg && !rv.is_neg && !lv.ovf && !rv.ovf && lv.ty != T_I64 && rv.ty != T_I64:
+  if (op == BO_DIV || op == BO_REM) && rv.mag == 0: return _cbad()
+  r = eval_int_op(sm, op, lv.mag, rv.mag, T_U64)
+  return CVal{ok=true ty=T_U64 val=r mag=r untyped=true}
+ if op == BO_ADD: return _exact_add(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf)
+ if op == BO_SUB: return _exact_add(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.mag != 0 && !rv.is_neg, rv.ovf)
+ if op == BO_MUL: return _exact_mul(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf)
+ if op == BO_DIV || op == BO_REM: return _exact_div_rem(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf, op == BO_REM)
+ r = eval_int_op(sm, op, lv.val, rv.val, T_I64)
+ ng = (r as int) < (0 as int); m = if ng: 0 - r else: r
+ CVal{ok=true ty=T_I64 val=r mag=m untyped=true is_neg=ng ovf=lv.ovf || rv.ovf}
+
+_cval_from_ci(ci ConstInfo) CVal:
+ CVal{ok=true ty=ci.ty val=ci.val mag=ci.mag ftxt=ci.ftxt is_fl=ci.is_float untyped=ci.untyped is_neg=ci.is_neg ovf=ci.ovf}
 
 parse_f64(s str) f64:
  if v=json_ext.parse_f64_str(s): return v
@@ -60,7 +114,7 @@ _eval_const_field(sm *Sema, mi uint, ex Expr, rep bool) CVal uses alloc mem io:
    if cid = sm.const_map.get(key_mi_buf(kb, tmi, ex.s, &sm.ctx.sp)):
     mono.check_priv(sm, mi, tmi, ex.s, ex.file, ex.line, ex.col, rep)
     ci = sm.consts[cid]
-    if ci.ready: return CVal{ok=true ty=ci.ty val=ci.val ftxt=ci.ftxt is_fl=ci.is_float}
+    if ci.ready: return _cval_from_ci(ci)
  elif be.kind == EK_FIELD:
   b2 = sm.ctx.exprs[be.a]
   if b2.kind == EK_IDENT:
@@ -114,7 +168,7 @@ _cast_const(sm *Sema, cv CVal, ty uint) CVal:
 eval_const(sm *Sema, mi uint, eid uint, rep bool) CVal uses alloc mem io:
  ex = sm.ctx.exprs[eid]
  k = ex.kind
- if k == EK_INT: return CVal{ok=true ty=T_U64 val=ex.ival ftxt="" is_fl=false}
+ if k == EK_INT: return CVal{ok=true ty=T_U64 val=ex.ival mag=ex.ival ftxt="" untyped=true}
  if k == EK_BOOL: return CVal{ok=true ty=T_BOOL val=if ex.flag: 1 else: 0 ftxt="" is_fl=false}
  if k == EK_CHAR: return CVal{ok=true ty=T_U8 val=ex.ival & 0xff ftxt="" is_fl=false}
  if k == EK_FLOAT { f = parse_f64(ex.s); return CVal{ok=true ty=T_F64 val=load(&f as *uint) ftxt=ex.s is_fl=true} }
@@ -122,7 +176,7 @@ eval_const(sm *Sema, mi uint, eid uint, rep bool) CVal uses alloc mem io:
   cid = imports.lookup_const(sm, mi, ex.s, ex.file, ex.line, ex.col, rep)
   if cid != NO:
    ci = sm.consts[cid]
-   if ci.ready: return CVal{ok=true ty=ci.ty val=ci.val ftxt=ci.ftxt is_fl=ci.is_float}
+   if ci.ready: return _cval_from_ci(ci)
   return _cbad()
  if k == EK_FIELD: return _eval_const_field(sm, mi, ex, rep)
  if k == EK_CALL && ex.c == 0:
@@ -144,8 +198,10 @@ eval_const(sm *Sema, mi uint, eid uint, rep bool) CVal uses alloc mem io:
    if iv.is_fl:
     txt = if str.starts_with(iv.ftxt, "-"): iv.ftxt[1..] else: join2(&sm.ctx.sp, "-", iv.ftxt)
     return CVal{ok=true ty=iv.ty val=iv.val ^ (1 << (sm.tys[iv.ty].a - 1)) ftxt=txt is_fl=true}
-   ty = if sm.ctx.exprs[ex.b].kind == EK_INT: T_I64 else: iv.ty
-   return CVal{ok=true ty=ty val=interp_rt.norm_val(sm, 0 - iv.val, ty) ftxt="" is_fl=false}
+   if iv.untyped:
+    nneg = iv.mag != 0 && !iv.is_neg; nty = if nneg || iv.mag == 0: T_I64 else: T_U64
+    return CVal{ok=true ty=nty val=_exact_raw(iv.mag, nneg) mag=iv.mag ftxt="" untyped=true is_neg=nneg ovf=iv.ovf}
+   return CVal{ok=true ty=iv.ty val=interp_rt.norm_val(sm, 0 - iv.val, iv.ty) ftxt="" is_fl=false}
   if ex.a == UO_BNOT: return CVal{ok=true ty=iv.ty val=interp_rt.norm_val(sm, ~iv.val, iv.ty) ftxt="" is_fl=false}
   if ex.a == UO_NOT: return CVal{ok=true ty=T_BOOL val=if iv.val == 0: 1 else: 0 ftxt="" is_fl=false}
  if k == EK_CAST:
@@ -162,8 +218,10 @@ eval_const(sm *Sema, mi uint, eid uint, rep bool) CVal uses alloc mem io:
   rv = eval_const(sm, mi, ex.c, rep)
   if !lv.ok || !rv.ok || lv.is_fl || rv.is_fl: return _cbad()
   op = ex.a
-  if op == BO_LAND || op == BO_LOR || ((op == BO_DIV || op == BO_REM) && rv.val == 0): return _cbad()
-  ty = if op == BO_SHL || op == BO_SHR || sm.ctx.exprs[ex.c].kind == EK_INT: lv.ty elif sm.ctx.exprs[ex.b].kind == EK_INT: rv.ty else: sm.unify(lv.ty, rv.ty)
+  if op == BO_LAND || op == BO_LOR: return _cbad()
+  if lv.untyped && rv.untyped: return _eval_exact_bin(sm, op, lv, rv)
+  if (op == BO_DIV || op == BO_REM) && rv.val == 0: return _cbad()
+  ty = if op == BO_SHL || op == BO_SHR: lv.ty elif lv.untyped: rv.ty elif rv.untyped: lv.ty else: sm.unify(lv.ty, rv.ty)
   res = eval_int_op(sm, op, lv.val, rv.val, ty)
   return CVal{ok=true ty=if is_cmp(op): T_BOOL else: ty val=res ftxt="" is_fl=false}
  _cbad()
@@ -171,19 +229,28 @@ eval_const(sm *Sema, mi uint, eid uint, rep bool) CVal uses alloc mem io:
 _push_le(out *Vec<byte>, v uint, nbytes uint) uses alloc:
  for i..nbytes: out.push(((v >> (i * 8)) & 0xff) as byte)
 
-_check_int_lit_range(ctx *Ctx, el_id uint, bits uint, sg bool) bool:
- ex = ctx.exprs[el_id]
- is_neg = false; v = 0; is_lit = false
- if ex.kind == EK_INT { v = ex.ival; is_lit = true }
- elif ex.kind == EK_UNARY && ex.a == UO_NEG && ctx.exprs[ex.b].kind == EK_INT:
-  is_neg = true; v = ctx.exprs[ex.b].ival; is_lit = true
- if !is_lit: return true
- if !sg:
-  if is_neg && v > 0: return false
-  if bits < 64 && v >= (1 << bits): return false
+_err_ty(sm *Sema, fi, ln, col uint, a, b str, ty uint) uses alloc mem io:
+ tn = sm.fmt_ty(ty); sb = str.buf_new(); sb.push(a); sb.push(b); sb.push(tn); sb.push_byte('\'')
+ msg = sm.ctx.sp.take(&sb); err_code(sm.ctx, "E116", fi, ln, col, msg)
+
+_err_rng(sm *Sema, fi, ln, col uint, nm str, mag uint, neg, ovf bool, ty uint) uses alloc mem io:
+ tn = sm.fmt_ty(ty); sb = str.buf_new(); sb.push("integer constant '"); sb.push(nm); sb.push("' (")
+ if ovf: sb.push("overflow") else { if neg: sb.push_byte('-'); sb.push_u64(mag) }
+ sb.push(") out of range for '"); sb.push(tn); sb.push_byte('\'')
+ msg = sm.ctx.sp.take(&sb); err_code(sm.ctx, "E116", fi, ln, col, msg)
+
+_check_const_target(sm *Sema, label str, cv CVal, cty, fi, ln, col uint) bool uses alloc mem io:
+ t = sm.tys[cty]
+ if t.kind == K_INT:
+  if cv.is_fl || !sm.is_int(cv.ty) { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
+  if cv.untyped:
+   if !exact_fits(cv.mag, cv.is_neg, cv.ovf, t.a, t.flag) { _err_ty(sm, fi, ln, col, label, " out of range for '", cty); return false }
+  elif !sm.can_widen(cv.ty, cty) { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
   return true
- lim = 1 << (bits - 1)
- if is_neg: v <= lim else: v < lim
+ if t.kind == K_FLOAT && !cv.is_fl { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
+ if t.kind == K_BOOL && cv.ty != T_BOOL { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
+ if t.kind == K_ENUM && cv.ty != cty { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
+ true
 
 _step_const_array(sm *Sema, mi uint, dl Decl, mk str, rep bool) bool uses alloc mem io:
  if !rep && sm.const_arr_map.has(mk): return false
@@ -223,24 +290,10 @@ _step_const_array(sm *Sema, mi uint, dl Decl, mk str, rep bool) bool uses alloc 
    if rep: err_code(ctx, "E124", elex.file, elex.line, elex.col, "const array element is not constant")
    ok = false; break
   if !rep: continue
-  if ek == K_BOOL:
-   if cv.ty != T_BOOL:
-    err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element type mismatch (expected bool)")
-    ok = false; break
-   sm.const_bytes.push(if cv.val != 0: 1 as byte else: 0 as byte)
-  elif ek == K_FLOAT:
-   if !cv.is_fl:
-    err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element type mismatch (expected float)")
-    ok = false; break
-   _push_le(&sm.const_bytes, interp_expr.eval_cast_scalar(sm, cv.val, cv.ty, et), esz)
-  else:
-   if cv.is_fl || cv.ty == T_BOOL:
-    err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element type mismatch (expected int)")
-    ok = false; break
-   if !_check_int_lit_range(ctx, el_id, ety.a, ety.flag):
-    err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element out of range")
-    ok = false; break
-   _push_le(&sm.const_bytes, cv.val, esz)
+  if !_check_const_target(sm, "const array element", cv, et, elex.file, elex.line, elex.col) { ok = false; break }
+  if ek == K_BOOL: sm.const_bytes.push(if cv.val != 0: 1 as byte else: 0 as byte)
+  elif ek == K_FLOAT: _push_le(&sm.const_bytes, interp_expr.eval_cast_scalar(sm, cv.val, cv.ty, et), esz)
+  else: _push_le(&sm.const_bytes, cv.val, esz)
  if !ok { sm.const_bytes.truncate(bs); return false }
  bn = sm.const_bytes.len - bs
  if id = sm.const_arr_map.get(mk):
@@ -277,17 +330,102 @@ step_const(sm *Sema, mi uint, dl Decl, rep bool) bool uses alloc mem io:
    else:
     err_code(sm.ctx, "E124", dl.file, dl.line, dl.col, join3(&sm.ctx.sp, "cannot evaluate const '", dl.name, "'"))
   return false
- ct = if dl.ty != NO: mono.resolve_ty(sm, mi, dl.ty, 0, 0, dl.file, dl.line, dl.col, rep) else: cv.ty
+ has_ty = dl.ty != NO
+ ct = if has_ty: mono.resolve_ty(sm, mi, dl.ty, 0, 0, dl.file, dl.line, dl.col, rep) else: cv.ty
  if ct == T_ERR: return false
  if safety_chk.const_disallowed_ty(sm, ct):
   if rep: err_code(sm.ctx, "E116", dl.file, dl.line, dl.col, trust { join3(&sm.ctx.sp, "constant '", dl.name, "' must have a scalar type") })
   return false
- if ct != cv.ty: cv = _cast_const(sm, cv, ct)
+ if has_ty && rep: _=_check_const_target(sm, "constant", cv, ct, dl.file, dl.line, dl.col)
+ ut = !has_ty && cv.untyped
+ mag = if ut: cv.mag else: 0; ng = if ut: cv.is_neg else: false; ov = if ut: cv.ovf else: false
+ if has_ty && ct != cv.ty: cv = _cast_const(sm, cv, ct)
  cur = sm.consts[cid]
- if !cur.ready || cur.val != cv.val || cur.ty != ct || cur.ftxt != cv.ftxt:
-  sm.consts[cid] = ConstInfo{ty=ct val=cv.val ftxt=cv.ftxt is_float=cv.is_fl is_priv=cur.is_priv ready=true}
+ if !cur.ready || cur.val != cv.val || cur.ty != ct || cur.ftxt != cv.ftxt || cur.untyped != ut || cur.mag != mag || cur.is_neg != ng || cur.ovf != ov:
+  sm.consts[cid] = ConstInfo{ty=ct val=cv.val mag=mag ftxt=cv.ftxt is_float=cv.is_fl is_priv=cur.is_priv ready=true untyped=ut is_neg=ng ovf=ov}
   return true
  false
+
+_resolve_exact_int(fc *chk.FnCtx, mag uint, neg, ovf bool, def_ty, ein, mode, fi, ln, col uint, nm str) uint uses alloc mem io:
+ sm = fc.sm
+ if ein != NO && sm.is_int(ein):
+  t = sm.tys[ein]
+  if exact_fits(mag, neg, ovf, t.a, t.flag): return ein
+  if (mode & MODE_CMP) != 0:
+   if sm.can_widen(ein, def_ty) && _exact_fits_ty(sm, mag, neg, ovf, def_ty): return def_ty
+   if t.flag && exact_fits(mag, neg, ovf, 64, true): return T_I64
+  if fc.report: _err_rng(sm, fi, ln, col, nm, mag, neg, ovf, ein)
+  return ein
+ if fc.report && !_exact_fits_ty(sm, mag, neg, ovf, def_ty): _err_rng(sm, fi, ln, col, nm, mag, neg, ovf, def_ty)
+ def_ty
+
+check_const_ref(fc *chk.FnCtx, id, tmi uint, nm str, cid, ein, mode, fi, ln, col uint) uint uses alloc mem io:
+ sm = fc.sm
+ mono.check_priv(sm, fc.module, tmi, nm, fi, ln, col, fc.report)
+ ci = sm.consts[cid]
+ if ci.untyped:
+  ty = _resolve_exact_int(fc, ci.mag, ci.is_neg, ci.ovf, ci.ty, ein, mode, fi, ln, col, nm)
+  sm.einfo[id].rk = RK_CONST; sm.einfo[id].r1 = _exact_raw(ci.mag, ci.is_neg); sm.einfo[id].rs = ""; sm.einfo[id].r2 = 0
+  return ty
+ sm.einfo[id].rk = RK_CONST; sm.einfo[id].r1 = ci.val; sm.einfo[id].rs = ci.ftxt; sm.einfo[id].r2 = if ci.is_float: 1 else: 0
+ ci.ty
+
+_lookup_untyped(fc *chk.FnCtx, eid uint, out_mod *uint) uint uses alloc mem io:
+ sm = fc.sm
+ if sm.const_map.len == 0: return NO
+ ex = sm.ctx.exprs[eid]; kb byte[128]
+ if ex.kind == EK_IDENT:
+  if fc.lookup(ex.s) != NO || (fc.cap_n > 0 && closure.lookup_capture(fc, ex.s) != NO) || cexpr.find_with_field(fc, ex.s) != NO || (fc.recv < RECV_ENUM && sm.field_idx(fc.recv, ex.s) != NO): return NO
+  lk = key_mi_buf(kb, fc.module, ex.s, &sm.ctx.sp)
+  if sm.glob_map.has(lk): return NO
+  if cid = sm.const_map.get(lk):
+   if sm.consts[cid].untyped { *out_mod = fc.module; return cid }
+   return NO
+  if sm.const_arr_map.has(lk): return NO
+  itmi = imports.resolve_imported(sm, fc.module, ex.s, imports.PK_VALUE, 0, 0, 0, false)
+  if itmi >= imports.IMP_AMBIG: return NO
+  ik = key_mi_buf(kb, itmi, ex.s, &sm.ctx.sp)
+  if sm.glob_map.has(ik): return NO
+  if cid = sm.const_map.get(ik):
+   if sm.consts[cid].untyped { *out_mod = itmi; return cid }
+  return NO
+ if ex.kind == EK_FIELD:
+  tmi = cexpr.as_mod_prefix(fc, ex.a)
+  if tmi == NO: return NO
+  mk = key_mi_buf(kb, tmi, ex.s, &sm.ctx.sp)
+  if sm.glob_map.has(mk): return NO
+  if cid = sm.const_map.get(mk):
+   if sm.consts[cid].untyped { *out_mod = tmi; return cid }
+ NO
+
+try_neg_untyped(fc *chk.FnCtx, inner, ein, mode, fi, ln, col uint) uint uses alloc mem io:
+ sm = fc.sm
+ if ein == NO || !sm.is_int(ein): return NO
+ tmi = NO; cid = _lookup_untyped(fc, inner, &tmi)
+ if cid == NO: return NO
+ ci = sm.consts[cid]
+ if !sm.is_signed(ein) && !ci.is_neg: return NO
+ iex = sm.ctx.exprs[inner]
+ mono.check_priv(sm, fc.module, tmi, iex.s, iex.file, iex.line, iex.col, fc.report)
+ nneg = ci.mag != 0 && !ci.is_neg; def_ty = if nneg || ci.mag == 0: T_I64 else: T_U64
+ ty = _resolve_exact_int(fc, ci.mag, nneg, ci.ovf, def_ty, ein, mode, fi, ln, col, iex.s)
+ sm.einfo[inner].ty = ty; sm.einfo[inner].rk = RK_CONST; sm.einfo[inner].r1 = _exact_raw(ci.mag, ci.is_neg); sm.einfo[inner].rs = ""; sm.einfo[inner].r2 = 0
+ ty
+
+is_pos_flex(fc *chk.FnCtx, eid uint) bool uses alloc mem io:
+ k = fc.sm.ctx.exprs[eid].kind
+ if k in EK_INT,EK_FLOAT: return true
+ tmi = NO; cid = _lookup_untyped(fc, eid, &tmi)
+ cid != NO && !fc.sm.consts[cid].is_neg
+
+is_flex_lit(fc *chk.FnCtx, eid uint) bool uses alloc mem io:
+ ex = fc.sm.ctx.exprs[eid]; k = ex.kind
+ if k in EK_INT,EK_FLOAT,EK_NONE,EK_DOTIDENT: return true
+ if k == EK_UNARY && ex.a == UO_NEG:
+  bk = fc.sm.ctx.exprs[ex.b].kind
+  if bk in EK_INT,EK_FLOAT: return true
+  tmi = NO; return _lookup_untyped(fc, ex.b, &tmi) != NO
+ tmi = NO; _lookup_untyped(fc, eid, &tmi) != NO
 
 /// Returns true if `eid` refers to an immutable location (const, const array, `str`, or `const *`).
 is_const_lval(fc *chk.FnCtx, eid uint) bool:

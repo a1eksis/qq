@@ -161,10 +161,7 @@ rename(old str,new str)!io uses io: !_has_nul(old)&&!_has_nul(new)&&sys_rename(o
 remove_dir(path str)!io uses io: !_has_nul(path)&&sys_rmdir(path)==0 else io
 
 /// Resolves canonical absolute path (caller frees `s.ptr as *byte`).
-real_path(path str) str!io uses io alloc:
- !_has_nul(path) else io
- s=sys_realpath(path) else io
- s
+real_path(path str) str!io uses io alloc { !_has_nul(path) else io; return sys_realpath(path) else io }
 
 /// Lists directory entries (excluding `.` and `..`). Single heap allocation.
 list_dir(path str) DirList!io uses io alloc:
@@ -242,7 +239,7 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  rnd byte[16]
  dfd=-1
  tlen=0
- for _i..16:
+ for _..16:
   if (trust { sys_random(rnd.ptr,16) })!=0: fail io
   trust { memcpy(tbuf.ptr,dir.ptr,dir.len) }
   pos=dir.len
@@ -287,7 +284,7 @@ write_atomic(path,data str)!open|write|io uses io alloc: write_atomic_ex(path,da
 write_atomic_ex(path,data str,mode uint,exec_bit bool)!open|write|io uses io alloc:
  if path.len==0||path[path.len-1]=='/'||_has_nul(path)||!_can_replace(path): fail io
  use tb=str.buf_new()
- for _i..16:
+ for _..16:
   tb.clear(); _push_join(&tb,str.path_dir(path),".qq.tmp.")
   _push_rand_hex(&tb,16)?
   tp=tb.as_str()
@@ -314,7 +311,7 @@ temp_dir_new(prefix str) str.Buf!io uses io alloc:
  _valid_prefix(prefix) else io
  base=os.temp_dir()
  b=str.buf_new()
- for _i..16:
+ for _..16:
   b.clear(); _push_join(&b,base,prefix)
   _push_rand_hex(&b,8) !io { b.close(); fail io }
   dp=b.as_str()
@@ -377,11 +374,16 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  n=fr.read(buf[..])?
  assert(n==7&&(buf[..7] as str)=="abcdef!")
  assert(fr.read(buf[..])?==0)
- // Atomic replace + create_excl (O_EXCL refuses existing file without truncating).
+ // Atomic replace + write_atomic_ex (custom mode/exec + dir/missing-parent rejection) + create_excl.
  write_atomic(p,"atomic-v2")?
  dup_ex=false; use ex=create_excl(p) !open { dup_ex=true; File{fd=-1} }; assert(dup_ex)
  use b2=read_buf(p)?
  assert(b2.as_str()=="atomic-v2")
+ write_atomic_ex(p,"atomic-v3",0o644,true)?
+ use b3=read_buf(p)?; assert(b3.as_str()=="atomic-v3")
+ wa_dir=false; write_atomic(td.as_str(),"x") !io { wa_dir=true } !_ { assert(false) }; assert(wa_dir)
+ use wa_mp=str.buf_new(); _push_join(&wa_mp,td.as_str(),"no_such_dir/f.txt")
+ wa_no=false; write_atomic(wa_mp.as_str(),"x") !open { wa_no=true } !_ { assert(false) }; assert(wa_no)
  // temp_file_path format & prefix validation.
  use tf=temp_file_path("qq_tf_")?
  assert(str.contains(tf.as_str(),"qq_tf_"))

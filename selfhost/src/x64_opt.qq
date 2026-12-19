@@ -3,37 +3,9 @@
 
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*
 
-struct OptU: ok bool, v uint
-
 fits_i32(v uint) bool: v <= 0x7fffffff || v >= 0xffffffff80000000
-
-_norm_const(v uint, t Ty) uint:
- if t.kind == K_BOOL: return if v != 0: 1 else: 0
- if t.kind != K_INT: return v
- if t.a == 8 { m = v & 0xff; return if t.flag && (m & 0x80) != 0: m | 0xffffffffffffff00 else: m }
- if t.a == 16 { m = v & 0xffff; return if t.flag && (m & 0x8000) != 0: m | 0xffffffffffff0000 else: m }
- if t.a == 32 { m = v & 0xffffffff; return if t.flag && (m & 0x80000000) != 0: m | 0xffffffff00000000 else: m }
- v
-
-const_u64(sm *Sema, eid uint) OptU:
- et = sm.einfo[eid].ty; t = sm.tys[et]; tk = t.kind
- if tk != K_INT && tk != K_BOOL && !(tk == K_ENUM && !sm.enums[t.a].is_tagged): return OptU{}
- ei = sm.einfo[eid]
- if ei.rk == RK_CONST && ei.r2 == 0: return OptU{ok=true v=_norm_const(ei.r1, t)}
- if ei.rk == RK_ENUM_VAL && !sm.enums[ei.r1].is_tagged: return OptU{ok=true v=ei.r2}
- ex = sm.ctx.exprs[eid]; k = ex.kind
- if k == EK_INT: return OptU{ok=true v=_norm_const(ex.ival, t)}
- if k == EK_CHAR: return OptU{ok=true v=_norm_const(ex.ival & 0xff, t)}
- if k == EK_BOOL: return OptU{ok=true v=if ex.flag: 1 else: 0}
- if k == EK_UNARY && ex.a == UO_NEG && tk == K_INT:
-  c = const_u64(sm, ex.b)
-  if c.ok: return OptU{ok=true v=_norm_const(0 - c.v, t)}
- if k == EK_CAST:
-  bk = sm.tys[sm.einfo[ex.b].ty].kind
-  if bk == K_INT || bk == K_BOOL:
-   c = const_u64(sm, ex.b)
-   if c.ok: return OptU{ok=true v=_norm_const(c.v, t)}
- OptU{}
+_norm_const(v uint, t Ty) uint: bk_util.norm_const(v, t)
+const_u64(sm *Sema, eid uint) bk_util.OptU: bk_util.const_u64(sm, eid)
 
 is_call_free(sm *Sema, id uint) bool:
  if id == NO: return true
@@ -260,7 +232,9 @@ emit_br_list(g *XGen, cond uint, on_true bool) uses alloc mem:
  ct = g.sm.einfo[cond].ty
  if g.sm.is_opt(ct):
   isz = g.sm.ty_size(g.sm.unwrap_opt(ct))
-  x64_expr.emit_val(g, cond, 0); add_const(g, R10, RAX, isz); g.a.load(RAX, R10, 0 as int, 1)
+  x64_expr.emit_val(g, cond, 0)
+  if isz <= 0x7fffffff: g.a.load(RAX, RAX, isz as int, 1)
+  else { add_const(g, R10, RAX, isz); g.a.load(RAX, R10, 0 as int, 1) }
   g.a.test_(RAX, RAX); g.brs.push(g.a.jcc_rel32(if on_true: CC_NE else: CC_E)); return
  ex = g.sm.ctx.exprs[cond]; k = ex.kind
  if k == EK_UNARY && ex.a == UO_NOT { emit_br_list(g, ex.b, !on_true); return }
@@ -268,12 +242,11 @@ emit_br_list(g *XGen, cond uint, on_true bool) uses alloc mem:
   is_and = ex.a == BO_LAND
   if is_and != on_true { emit_br_list(g, ex.b, on_true); emit_br_list(g, ex.c, on_true); return }
   b0 = g.brs.len; emit_br_list(g, ex.b, !on_true)
-  sk = vec.with_cap<uint>(g.brs.len - b0)
+  use sk = vec.with_cap<uint>(g.brs.len - b0)
   for i in b0..g.brs.len: sk.push(g.brs[i])
-  g.brs.len = b0
-  emit_br_list(g, ex.c, on_true)
+  g.brs.len = b0; emit_br_list(g, ex.c, on_true)
   for i..sk.len: g.a.patch_here(sk[i])
-  sk.close(); return
+  return
  if k == EK_BINARY && is_cmp(ex.a):
   lt = g.sm.einfo[ex.b].ty; rt = g.sm.einfo[ex.c].ty
   if !(g.sm.is_str_like(lt) && g.sm.is_str_like(rt)):
@@ -356,13 +329,7 @@ _fill_idx(g *XGen, br uint, is_arr bool, aoff, idx_e, sc, esz uint) IdxSpec:
  if is_call_free(g.sm, idx_e): return IdxSpec{ok=true br=br ir=RAX sc=sc esz=esz disp=base_d is_arr=is_arr arr_off=aoff}
  IdxSpec{}
 
-idx_const_ok(sm *Sema, ieid, len uint) bool:
- if ieid >= sm.ctx.exprs.len || ieid >= sm.einfo.len: return false
- ix = sm.ctx.exprs[ieid]
- if ix.kind != EK_INT || ix.ival >= len: return false
- t = sm.tys[sm.einfo[ieid].ty]
- if t.kind != K_INT || t.a == 0: return false
- if t.flag: ix.ival < ((1 as uint) << (t.a - 1)) elif t.a < 64: ix.ival < ((1 as uint) << t.a) else: true
+idx_const_ok(sm *Sema, ieid, len uint) bool: bk_util.idx_const_ok(sm, ieid, len)
 
 _emit_idx_reg(g *XGen, idx_e, dst uint):
  ie = g.sm.ctx.exprs[idx_e]
@@ -424,6 +391,37 @@ try_idx_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
   x64_expr.emit_bin_op(g, bop, tt)
   if sp.ir == RAX { ie = g.sm.ctx.exprs[idx_e]; g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0 as int); ir = R10 }
   g.a.store_idx(sp.br, ir, sp.sc, sp.disp, RAX, sp.esz); return true
+ false
+
+_store_rhs(g *XGen, eid, tt uint) uint:
+ sr = if g.sm.einfo[eid].ty == tt: pinned_read(g, eid) else: 0
+ if sr != 0: sr else { x64_expr.emit_coerce(g, eid, tt, 0); RAX }
+
+/// Direct scalar field/global store without spilling the target address to a stack slot.
+try_field_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
+ if st.b != AO_SET || !is_scalar(g.sm, tt) || !is_call_free(g.sm, st.c): return false
+ sz = g.sm.ty_size(tt); if sz == 0: return false
+ sm = g.sm; te = sm.ctx.exprs[st.a]; ei = sm.einfo[st.a]; rk = ei.rk
+ if te.kind == EK_IDENT && rk == RK_SELF_FIELD:
+  off = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off; if off > 0x7fffffff: return false
+  sr = _store_rhs(g, st.c, tt); br = if g.self_reg != 0: g.self_reg else: R10
+  if g.self_reg == 0: ld64_fp(g, R10, g.self_off)
+  g.a.store(br, off as int, sr, sz); return true
+ if te.kind == EK_IDENT && rk == RK_GLOBAL:
+  sr = _store_rhs(g, st.c, tt); x64_rt_linux.lea_glob(&g.a, R10, g.glob_off[ei.r1]); g.a.store(R10, 0 as int, sr, sz); return true
+ if te.kind == EK_IDENT && rk == RK_WITH_FIELD:
+  off = sm.sfields[sm.structs[ei.r4].f_s + ei.r2].off; if off > 0x7fffffff: return false
+  sr = _store_rhs(g, st.c, tt)
+  if ei.r3 == 0 { st_fp_scalar(g, sr, g.loc_off[ei.r1] - off, tt); return true }
+  br = if ei.r1 < g.loc_reg.len && g.loc_reg[ei.r1] != 0: g.loc_reg[ei.r1] else: R10
+  if br == R10: ld_loc(g, R10, ei.r1, T_U64)
+  g.a.store(br, off as int, sr, sz); return true
+ if te.kind == EK_FIELD && rk == RK_FIELD && sm.ctx.exprs[te.a].kind == EK_IDENT && sm.einfo[te.a].rk == RK_LOCAL:
+  off = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off; if off > 0x7fffffff: return false
+  sr = _store_rhs(g, st.c, tt); lid = sm.einfo[te.a].r1
+  if ei.r3 == 0 { st_fp_scalar(g, sr, g.loc_off[lid] - off, tt); return true }
+  br = pinned_of(g, te.a); if br == 0 { ld_loc(g, R10, lid, sm.einfo[te.a].ty); br = R10 }
+  g.a.store(br, off as int, sr, sz); return true
  false
 
 // --- Direct scalar local assignment (zero `aslot` spill, direct register-imm / register-reg ops) ---

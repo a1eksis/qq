@@ -5,7 +5,7 @@ use crate::ast::{
 use crate::lexer::TokKind;
 use crate::span::Span;
 
-use super::{BLOCK_OPTS, ITEMS_OPTS, Parser};
+use super::{BLOCK_OPTS, ITEMS_OPTS, Parser, VAL_BLOCK_OPTS};
 
 fn default_uint() -> TypeExpr {
     TypeExpr::Named("uint".into())
@@ -345,6 +345,7 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_opt_ret(&mut self, named: bool) -> Option<TypeExpr> {
+        if self.pending_gt || self.pending_eq() { return None; }
         let arrow = self.eat(&TokKind::Arrow);
         (arrow || self.starts_explicit_type()).then(|| self.parse_type_in(named))
     }
@@ -407,43 +408,24 @@ impl Parser<'_> {
         let effects = self.parse_effects(false, false);
         let header_ends = (err_at, self.prev_span.end);
         let (mut reqs, mut ens) = self.parse_contracts(true);
+        let has_ret = ret.as_ref().is_some_and(|t| !matches!(t, TypeExpr::Void));
         let body = if self.at(&TokKind::Match) {
-            let msp = self.cur().span;
-            vec![self.parse_match(msp)]
+            let msp = self.cur().span; vec![self.parse_match_in(msp, has_ret)]
         } else {
-            self.parse_fn_body(&mut reqs, &mut ens)
+            self.parse_fn_body(&mut reqs, &mut ens, has_ret)
         };
         FnDecl {
-            recv, recv_type_params,
-            name,
-            type_params,
-            fallible,
-            params,
-            ret,
-            err_set, header_ends,
-            effects,
-            reqs,
-            ens,
-            body,
-            doc,
-            span: self.span_from(start),
+            recv, recv_type_params, name, type_params, fallible, params, ret,
+            err_set, header_ends, effects, reqs, ens, body, doc, span: self.span_from(start),
         }
     }
 
-    fn parse_fn_body(&mut self, reqs: &mut Vec<ExprId>, ens: &mut Vec<ExprId>) -> Vec<StmtId> {
-        let mut started = false;
+    fn parse_fn_body(&mut self, reqs: &mut Vec<ExprId>, ens: &mut Vec<ExprId>, has_ret: bool) -> Vec<StmtId> {
+        let (mut started, opts) = (false, if has_ret { VAL_BLOCK_OPTS } else { BLOCK_OPTS });
         self.with_flags(false, false, |p| {
-            p.parse_framed(BLOCK_OPTS, |p| {
-                if !started && p.at_clause_kw("req", true) {
-                    p.bump();
-                    reqs.push(p.parse_expr());
-                    return None;
-                }
-                if !started && p.at_clause_kw("ens", true) {
-                    p.bump();
-                    ens.push(p.parse_expr());
-                    return None;
-                }
+            p.parse_framed(opts, |p| {
+                if !started && p.at_clause_kw("req", true) { p.bump(); reqs.push(p.parse_expr()); return None; }
+                if !started && p.at_clause_kw("ens", true) { p.bump(); ens.push(p.parse_expr()); return None; }
                 started = true;
                 Some(p.parse_stmt())
             })

@@ -22,7 +22,7 @@ RT_SYS_RANDOM = 27; RT_COUNT = 28
 
 // Control & variable opcodes
 UNREACHABLE = 0x00; BLOCK = 0x02; LOOP = 0x03; IF = 0x04; ELSE = 0x05
-END = 0x0b; BR = 0x0c; BR_IF = 0x0d; RET = 0x0f
+END = 0x0b; BR = 0x0c; BR_IF = 0x0d; BR_TABLE = 0x0e; RET = 0x0f
 CALL = 0x10; CALL_IND = 0x11; DROP = 0x1a; SELECT = 0x1b
 LGET = 0x20; LSET = 0x21; LTEE = 0x22; GGET = 0x23; GSET = 0x24
 
@@ -89,6 +89,8 @@ sig_code(st *SigTab, c uint) uint uses alloc mem:
  elif c == 9 { b.push_byte(0); b.push_byte(1); b.push_byte(i6) }
  elif c == 10 { b.push_byte(1); b.push_byte(i3); b.push_byte(0) }
  elif c == 12 { b.push_byte(2); b.push_byte(i6); b.push_byte(i6); b.push_byte(1); b.push_byte(i3) }
+ elif c == 13 { b.push_byte(3); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(0) }
+ elif c == 14 { b.push_byte(1); b.push_byte(i6); b.push_byte(1); b.push_byte(i3) }
  else { b.push_byte(3); b.push_byte(i6); b.push_byte(i6); b.push_byte(i3); b.push_byte(1); b.push_byte(i6) }
  _sig_intern(st, &b)
 
@@ -167,6 +169,7 @@ gget(b *Buf, i uint) uses alloc { b.push_byte(GGET as byte); uleb(b, i) }
 gset(b *Buf, i uint) uses alloc { b.push_byte(GSET as byte); uleb(b, i) }
 br(b *Buf, d uint) uses alloc { b.push_byte(BR as byte); uleb(b, d) }
 br_if(b *Buf, d uint) uses alloc { b.push_byte(BR_IF as byte); uleb(b, d) }
+br_table(b *Buf, tbl *Vec<uint>, def uint) uses alloc { b.push_byte(BR_TABLE as byte); uleb(b, tbl.len); for i..tbl.len: uleb(b, tbl[i]); uleb(b, def) }
 call(b *Buf, i uint) uses alloc { b.push_byte(CALL as byte); uleb(b, i) }
 call_ind(b *Buf, tid uint) uses alloc { b.push_byte(CALL_IND as byte); uleb(b, tid); b.push_byte(0) }
 mem_op(b *Buf, oc, align, off uint) uses alloc { b.push_byte(oc as byte); uleb(b, align); uleb(b, off) }
@@ -224,13 +227,39 @@ emit_realloc(sec *Buf, af, ff uint) uses alloc mem:
  lget(&b, 1); call(&b, af); ltee(&b, 3); lget(&b, 0); lget(&b, 2); mem_copy(&b)
  lget(&b, 0); call(&b, ff); lget(&b, 3); op(&b, END); put_body(sec, &b); b.close()
 
+emit_copy16(sec *Buf) uses alloc mem:
+ use b = str.buf_with_cap(28); b.push_byte(0)
+ lget(&b, 0); lget(&b, 1); mem_op(&b, I64_LD, 0, 0); mem_op(&b, I64_ST, 0, 0)
+ lget(&b, 0); lget(&b, 1); mem_op(&b, I64_LD, 0, 8); mem_op(&b, I64_ST, 0, 8)
+ op(&b, END); put_body(sec, &b)
+
+emit_mcpy(sec *Buf) uses alloc mem:
+ use b = str.buf_with_cap(16); b.push_byte(0)
+ lget(&b, 0); lget(&b, 1); lget(&b, 2); mem_copy(&b); op(&b, END); put_body(sec, &b)
+
+emit_mzero(sec *Buf) uses alloc mem:
+ use b = str.buf_with_cap(16); b.push_byte(0)
+ lget(&b, 0); i32c(&b, 0 as int); lget(&b, 1); mem_fill(&b); op(&b, END); put_body(sec, &b)
+
+emit_chk_u32(sec *Buf, trap_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(28); b.push_byte(0)
+ lget(&b, 0); i64c(&b, 0xffffffff); op(&b, I64_GT_U); if_oom(&b, trap_fn)
+ lget(&b, 0); op(&b, I32_WRAP); op(&b, END); put_body(sec, &b)
+
 emit_str_eq(sec *Buf) uses alloc mem:
- b = str.buf_with_cap(64); b.push_byte(1); b.push_byte(1); b.push_byte(I32 as byte)
+ use b = str.buf_with_cap(96); b.push_byte(1); b.push_byte(1); b.push_byte(I32 as byte)
  lget(&b, 1); lget(&b, 3); op(&b, I32_NE); op(&b, IF); op(&b, VOID); i32c(&b, 0 as int); op(&b, RET); op(&b, END)
+ op(&b, BLOCK); op(&b, VOID); op(&b, LOOP); op(&b, VOID)
+ lget(&b, 4); i32c(&b, 8 as int); op(&b, I32_ADD); lget(&b, 1); op(&b, I32_GT_U); br_if(&b, 1)
+ lget(&b, 0); lget(&b, 4); op(&b, I32_ADD); mem_op(&b, I64_LD, 0, 0)
+ lget(&b, 2); lget(&b, 4); op(&b, I32_ADD); mem_op(&b, I64_LD, 0, 0)
+ op(&b, I64_NE); op(&b, IF); op(&b, VOID); i32c(&b, 0 as int); op(&b, RET); op(&b, END)
+ lget(&b, 4); i32c(&b, 8 as int); op(&b, I32_ADD); lset(&b, 4); br(&b, 0)
+ op(&b, END); op(&b, END)
  op(&b, BLOCK); op(&b, VOID); op(&b, LOOP); op(&b, VOID)
  lget(&b, 4); lget(&b, 1); op(&b, I32_GE_U); br_if(&b, 1)
  lget(&b, 0); lget(&b, 4); op(&b, I32_ADD); mem_op(&b, I32_LD8_U, 0, 0)
  lget(&b, 2); lget(&b, 4); op(&b, I32_ADD); mem_op(&b, I32_LD8_U, 0, 0)
  op(&b, I32_NE); op(&b, IF); op(&b, VOID); i32c(&b, 0 as int); op(&b, RET); op(&b, END)
  lget(&b, 4); i32c(&b, 1 as int); op(&b, I32_ADD); lset(&b, 4); br(&b, 0)
- op(&b, END); op(&b, END); i32c(&b, 1 as int); op(&b, END); put_body(sec, &b); b.close()
+ op(&b, END); op(&b, END); i32c(&b, 1 as int); op(&b, END); put_body(sec, &b)

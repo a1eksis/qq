@@ -10,6 +10,7 @@ pub(super) struct Checker<'a> {
     pub globals_size: u32,
     pub externs: Vec<ExternInfo>,
     pub consts: Vec<FxMap<String, (TyId, u64, bool)>>,
+    pub const_untyped: Vec<FxMap<String, super::consts::ExactInt>>,
     pub const_arrays: Vec<ConstArrayInfo>,
     pub const_array_map: Vec<FxMap<String, u32>>,
     pub sel_imports: Vec<FxMap<String, Vec<usize>>>,
@@ -92,7 +93,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
     let mut c = Checker {
         types: TypeArena::new(), fns: Vec::new(), fn_bodies: Vec::new(),
         globals: Vec::new(), global_inferred: Vec::new(), globals_size: 0, externs: Vec::new(),
-        consts: vec_fx(nm), const_arrays: Vec::new(), const_array_map: vec_fx(nm),
+        consts: vec_fx(nm), const_untyped: vec_fx(nm), const_arrays: Vec::new(), const_array_map: vec_fx(nm),
         sel_imports: vec_fx(nm), glob_imports: vec![Vec::new(); nm],
         err_aliases: FxMap::default(), known_aliases: FxSet::default(),
         dup_decls: FxSet::default(), mod_names: FxMap::default(), mod_name_list, mod_is_std,
@@ -477,5 +478,20 @@ impl Checker<'_> {
         self.fn_map[mi].insert(f.name.clone(), id);
         self.fns.push(sig);
         self.fn_bodies.push((id, mi, f.reqs.clone(), f.ens.clone(), f.body.clone()));
+    }
+
+    pub(super) fn recompute_global_offsets(&mut self, report: bool) {
+        let (mut off, limit) = (0u64, i32::MAX as u64);
+        for g in &mut self.globals {
+            let l = self.types.layout(g.ty);
+            off = align_up(off, l.align.max(1));
+            g.offset = off.min(limit) as u32;
+            off = off.saturating_add(l.size);
+            if off > limit {
+                if report { self.diags.error("E117", g.span, format!("total globals size exceeds {} bytes at '{}'", i32::MAX, g.name)); }
+                off = limit;
+            }
+        }
+        self.globals_size = align_up(off, 16).min(limit & !15) as u32;
     }
 }

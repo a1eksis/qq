@@ -462,4 +462,37 @@ impl Checker<'_> {
             self.unify_arm(arena, ctx, (res, res_ca, res_div), et, p.else_body, req_c, strict_void, arena.get_expr(p.cond).1).0
         }
     }
+
+    pub(super) fn check_extern_contracts(&mut self, arena: &mut Arena, ctx: &mut FnCtx, report: bool) {
+        for ei in 0..self.externs.len() {
+            if self.externs[ei].reqs.is_empty() && self.externs[ei].ens.is_empty() { continue; }
+            let (reqs, ens) = (std::mem::take(&mut self.externs[ei].reqs), std::mem::take(&mut self.externs[ei].ens));
+            let (mi, ret) = (self.externs[ei].module, self.externs[ei].ret);
+            ctx.reset(None, mi, None, report);
+            for (pn, pt) in &self.externs[ei].params { ctx.define(pn, *pt); }
+            for &r in &reqs { self.check_cond(arena, ctx, r, None, None); }
+            if !ens.is_empty() && ret != self.types.void { ctx.define("ret", ret); }
+            for &e in &ens { self.check_cond(arena, ctx, e, None, None); }
+            (self.externs[ei].reqs, self.externs[ei].ens) = (reqs, ens);
+            self.flush_pending_mono(arena);
+        }
+    }
+
+    pub(super) fn check_global_init(&mut self, arena: &Arena, ctx: &mut FnCtx, gi: usize, report: bool) -> bool {
+        let Some(init) = self.globals[gi].init else { return false };
+        let (mi, inferred, gty, sp) = (self.globals[gi].module, self.global_inferred[gi], self.globals[gi].ty, self.globals[gi].span);
+        ctx.reset(None, mi, None, report);
+        let vt = self.check_expr(arena, ctx, init, (!inferred).then_some(gty));
+        if inferred {
+            if vt != self.types.error && vt != self.types.void && vt != gty { self.globals[gi].ty = vt; return true; }
+        } else { self.check_compat_expr(ctx, init, vt, gty, sp); }
+        if report {
+            let bad = Effects(ctx.used_effects.0 & Effects::ENFORCED.0);
+            if !bad.is_empty() { self.diags.error("E105", sp, format!("global '{}' initializer performs disallowed effect(s): {}", self.globals[gi].name, bad.format())); }
+            if self.freestanding && (ctx.called_extern || (ctx.used_effects.0 & super::safety_util::FS_FORBID.0) != 0) {
+                self.diags.error("E135", sp, format!("global '{}' initializer is disallowed in --freestanding mode", self.globals[gi].name));
+            }
+        }
+        false
+    }
 }

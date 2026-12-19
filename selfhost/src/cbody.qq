@@ -419,21 +419,24 @@ _emit_or_binds(g *CGen, st uint, ar MatchArm):
    if bj != NO { w_lv(g, pb.var_id); wb(g, '='); w_tm(g, st); w(g, ".u.v"); wu(g, pij.vid); w(g, ".f"); wu(g, bj); w(g, ";\n") }
   w(g, "}\n")
 
+_w_scrut_u64(g *CGen, st, sty uint):
+ w(g, "(uint64_t)"); if g.sm.is_signed(sty): w(g, "(int64_t)")
+ w_tm(g, st)
+
 _emit_pat_cond(g *CGen, st, sty, pid uint):
  pt = g.sm.ctx.pats[pid]; k = pt.kind
  if k == PK_WILD { wb(g, '1'); return }
  if k == PK_RANGE:
   lo_u, span_u, md = fstr.pat_range_bounds(pt, g.sm.is_signed(sty))
   if md != 1 { wb(g, if md == 2: '1' else: '0'); return }
-  w(g, "((uint64_t)"); if g.sm.is_signed(sty): w(g, "(int64_t)")
-  w_tm(g, st); wb(g, '-'); wu(g, lo_u); w(g, "ULL)<="); wu(g, span_u); w(g, "ULL"); return
+  wb(g, '('); _w_scrut_u64(g, st, sty); wb(g, '-'); wu(g, lo_u); w(g, "ULL)<="); wu(g, span_u); w(g, "ULL"); return
  if k == PK_INT:
-  w_tm(g, st); w(g, "==("); w(g, cty(g, sty)); wb(g, ')')
+  _w_scrut_u64(g, st, sty); w(g, "==")
   if pt.neg { w(g, "(0ULL-"); wu(g, pt.ival); w(g, "ULL)") } else { wu(g, pt.ival); w(g, "ULL") }
   return
- if k == PK_CHAR { w_tm(g, st); w(g, "=="); wu(g, pt.ival); wb(g, 'U'); return }
+ if k == PK_CHAR { _w_scrut_u64(g, st, sty); w(g, "=="); wu(g, pt.ival); w(g, "ULL"); return }
  if k == PK_STR { w(g, "qq_str_eq("); w_tm(g, st); w(g, ",(qqt_str){(uint8_t*)"); w_cstr(g, pt.s); wb(g, ','); wu(g, pt.s.len); w(g, "ULL})"); return }
  pi = g.sm.pinfo[pid]
  if !pi.is_const && pi.vid == NO { wb(g, '0'); return }
- if !pi.is_const && g.sm.tys[sty].kind == tys.K_ENUM && g.sm.enums[g.sm.tys[sty].a].is_tagged { w_tm(g, st); w(g, ".tag=="); wu(g, pi.vid); wb(g, 'U') }
- else { w_tm(g, st); w(g, "=="); wu(g, pi.vid); w(g, "ULL") }
+ if bk_util.is_tagged_pat(g.sm, sty, pi) { w_tm(g, st); w(g, ".tag=="); wu(g, pi.vid); wb(g, 'U') }
+ else { _w_scrut_u64(g, st, sty); w(g, "=="); wu(g, pi.vid); w(g, "ULL") }

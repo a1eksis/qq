@@ -264,7 +264,6 @@ _push_jcase(jb *Buf, cnt *uint, fpath,tname str,ok,skipped bool):
  if skipped: jb.push(",\"skipped\":true")
  jb.push(if ok&&!skipped: ",\"ok\":true}" else: ",\"ok\":false}")
 
-struct TestCase: idx,fid uint
 _cmd_test(st,n uint,cmd str) int:
  fl = _parse_flags("test", st, n, false, true)
  if cmd!="test": fl.fail_only=true
@@ -278,8 +277,14 @@ _cmd_test(st,n uint,cmd str) int:
  diff_tgt = if fl.target == "native": "aarch64" else: "native"
  total = 0; failed = 0; skips=0; jcnt = 0
  jb = str.buf_with_cap(if fl.as_json: 256 else: 0)
+ use roots = map.str_new()
  for fi..fl.files.len:
   fpath = fl.files[fi]
+  if fl.files.len > 1 && fs.is_file(fpath):
+   key = pkg_cache.canon(&paths, fpath)
+   if key.len > 0:
+    if roots.has(key): continue
+    roots.set(key, 1)
   ctx = ast.ctx_new(); defer close_ctx_srcs(&ctx)
   one = vec.with_cap<str>(1); one.push(fpath)
   lok = load.load_files(&ctx, &one); one.close()
@@ -295,13 +300,13 @@ _cmd_test(st,n uint,cmd str) int:
    if fl.as_json: _push_jcase(&jb, &jcnt, fpath, "<check>", false,false)
    else { io.print("  FAIL  "); io.print(fpath); io.println("  [check error]") }
    continue
-  use cases=vec.new<TestCase>()
-  raw_i = 0
+  // Only the root module was requested. The drivers number the remaining tests in order.
+  use cases=vec.new<uint>()
   for i..sm.fns.len:
    f = sm.fns[i]
    if !f.is_test: continue
-   if fl.filter.len == 0 || str.contains(f.name, fl.filter): cases.push(TestCase{raw_i i})
-   raw_i++
+   if f.module == 0 && (fl.filter.len == 0 || str.contains(f.name, fl.filter)): cases.push(i)
+   else: sm.fns[i].is_test = false
   if cases.len==0: continue
   use sp=pool_new()
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" else: "")
@@ -314,7 +319,7 @@ _cmd_test(st,n uint,cmd str) int:
   if !bok:
    total += cases.len; failed += cases.len
    for ti..cases.len:
-    if fl.as_json: _push_jcase(&jb, &jcnt, fpath, sm.fns[cases[ti].fid].name, false,false)
+    if fl.as_json: _push_jcase(&jb, &jcnt, fpath, sm.fns[cases[ti]].name, false,false)
     elif ti == 0 { io.print("  FAIL  "); io.print(fpath); io.println("  [compile error]") }
    if !use_interp: _ = remove_file(bin)
    if js_p.len > 0: _ = remove_file(js_p)
@@ -322,22 +327,22 @@ _cmd_test(st,n uint,cmd str) int:
    continue
   for ti..cases.len:
    total++
-   tc=cases[ti]; idx_s=fmt_u(&sp,tc.idx)
+   fid=cases[ti]; idx_s=fmt_u(&sp,ti)
    ok=false; skipped=false
    if use_interp:
-    if res=interp.test_fn(&sm,tc.fid,fl.as_json): ok=res
+    if res=interp.test_fn(&sm,fid,fl.as_json): ok=res
     else { skipped=true; ok=true }
    else: ok=_exec_test_idx(wasm,fl.as_json,bin,js_p,idx_s)==(0 as int)
    if ok&&fl.diff:
     ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==(0 as int)
-    if ok&&!use_interp: ok=interp.test_fn(&sm,tc.fid,fl.as_json) ?? true
+    if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json) ?? true
    if !ok { failed++; skipped=false }
    elif skipped: skips++
    if fl.as_json:
-    if !fl.fail_only||!ok: _push_jcase(&jb,&jcnt,fpath,sm.fns[tc.fid].name,ok,skipped)
+    if !fl.fail_only||!ok: _push_jcase(&jb,&jcnt,fpath,sm.fns[fid].name,ok,skipped)
    elif !fl.fail_only || !ok:
     io.print(if skipped: "  SKIP  " elif ok: "  PASS  " else: "  FAIL  ")
-    io.print(fpath); io.print(" :: \""); io.print(sm.fns[tc.fid].name); io.println("\"")
+    io.print(fpath); io.print(" :: \""); io.print(sm.fns[fid].name); io.println("\"")
   if !use_interp: _ = remove_file(bin)
   if js_p.len > 0: _ = remove_file(js_p)
   if dbin.len > 0: _ = remove_file(dbin)

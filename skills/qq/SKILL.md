@@ -12,7 +12,7 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 - `qq s --json` includes generic declarations and `type_params`. Methods list receiver parameters first.
 - `qq c` = check --compact. Add --warn-leaks, --freestanding or --stack-limit N. --fix handles E104/E105 and E112 calls. Review JSON errors[].suggest ({p,s} byte replacement) for unique name corrections. --fix never applies suggestions.
 - `qq c --fix --dry-run --json` previews one pass. Apply `edits` in order, replacing UTF-8 bytes [p[0],p[1]) in file with s. `qq c --fix --atomic` rechecks in memory before replacing each file, with best-effort rollback on write failure.
-- `qq v` = verify --brief, `qq t` = test --fail-only, `qq d` = test --diff --fail-only. Filter with -k S. Example `qq d std/str.qq`. With --json, child logs go to stderr and unsupported interpreter tests count as skipped.
+- `qq v` = verify --brief, `qq t` = test --fail-only, `qq d` = test --diff --fail-only. Only the requested files run tests. Include dependencies explicitly to run their tests. Filter with -k S. Example `qq d std/str.qq`. With --json, child logs go to stderr and unsupported interpreter tests count as skipped.
 - `qq map -m M --lines` | sym Name|T.m [--dense] | std [mod] | fmt -w|--pretty|--dense|--check
 - `qq get pkg[@v]|path:..|git:u#rev` | sync | list | pkg-verify. SHA-256 locks, $QQ_CACHE or ~/.qq/pkg.
 - `qq build -t aarch64|aarch64-linux|x86_64-linux|x86_64-windows|wasm32|aarch64-raw|x86_64-raw|c11|native` [-O0..-O3] [--release] [--unchecked] [--freestanding] [--stack-limit N]. aarch64 emits signed Mach-O directly, native uses clang.

@@ -8,6 +8,7 @@ Run from the repository root with Python 3.9 or later. See the [build guide](../
 python3 -m doctest bench/measure.py
 python3 bench/query_session.py
 python3 bench/lsp_session.py
+python3 bench/test_roots.py --wasm
 python3 bench/fix_edits.py --stage0 target/release/qqc
 python3 bench/safety_matrix.py --both --strict -j 1
 python3 bench/diff_fuzz.py --batches 1 --jobs 1

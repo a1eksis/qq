@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Check test selection, duplicate labels, file attribution and filtered dispatch."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def check(exe, cwd, cmd, args, expected, *, rust=False, details=None):
+    command = [str(exe), cmd, '--json', *args]
+    result = subprocess.run(command, cwd=cwd, text=True, capture_output=True, timeout=45)
+    data = [json.loads(line) for line in result.stdout.splitlines()]
+    if not data:
+        raise AssertionError((command, result.returncode, result.stderr))
+    summary = data[-1]
+    cases = data[:-1] if rust else summary.get('cases', [])
+    bad = sum(not row[2] for row in expected)
+    visible = [row for row in expected if not row[2] or cmd == 'test']
+    actual = [(row['file'], row['test' if rust else 'name'], row['ok']) for row in cases]
+    counts = tuple(summary[key] for key in ('total', 'passed', 'failed'))
+    mismatch = actual != visible or counts != (len(expected), len(expected)-bad, bad)
+    if mismatch or result.returncode != int(bool(bad)):
+        raise AssertionError((command, visible, result.returncode, result.stdout, result.stderr))
+    if details and not all(details in row['detail'] for row in cases):
+        raise AssertionError((command, details, cases))
+
+
+def run(qq, qqc, cwd, wasm):
+    (cwd/'other').mkdir()
+    (cwd/'dep.qq').write_text('value() uint: 7\ntest "same": assert(false)\ntest "imported only": assert(false)\n')
+    (cwd/'root.qq').write_text('import dep\ntest "same": assert(dep.value()==7)\ntest "same": assert(true)\n')
+    (cwd/'other/root.qq').write_text('test "same": assert(true)\n')
+    (cwd/'baddep.qq').write_text('test "type error": missing_name()\n')
+    (cwd/'bad.qq').write_text('import baddep\ntest "selected": assert(true)\n')
+    (cwd/'empty.qq').write_text('import dep\nf() uint: dep.value()\n')
+    (cwd/'dispatch.qq').write_text('import dep\ntest "skip me": assert(false)\ntest "selected": assert(dep.value()==7)\n')
+    (cwd/'filtered.qq').write_text('extern unused_unresolved() uint\ntest "excluded": assert(unused_unresolved()==1)\ntest "selected": assert(true)\n')
+    (cwd/'native.qq').write_text('''import std/sync
+_worker(x uint): _=x
+test "worker":
+ use t=sync.spawn(_worker,0)?
+ _=t.join()
+test "selected": assert(true)
+''')
+    paths = ['root.qq', 'other/root.qq', './root.qq', 'root.qq', str(cwd/'root.qq')]
+    selected = [('root.qq', 'same', True)]*2 + [('other/root.qq', 'same', True)]
+    imported = [('dep.qq', name, False) for name in ('same', 'imported only')]
+    dispatch = [('dispatch.qq', 'selected', True)]
+    for exe, rust, flags in ((qqc, True, []), (qq, False, ['-t', 'interp'])):
+        error = '<compile>' if rust else '<check>'
+        check(exe, cwd, 'test', [*flags, '-k', 'selected', 'bad.qq'], [('bad.qq', error, False)], rust=rust)
+        check(exe, cwd, 'test', [*flags, *paths], selected, rust=rust)
+        check(exe, cwd, 'test', [*flags, 'empty.qq'], [], rust=rust)
+        check(exe, cwd, 'test', [*flags, '-k', 'imported', 'root.qq'], [], rust=rust)
+        check(exe, cwd, 'test', [*flags, *paths, 'dep.qq'], selected + imported, rust=rust)
+        check(exe, cwd, 'test', [*flags, '-k', 'selected', 'dispatch.qq'], dispatch, rust=rust)
+    for target in ['aarch64', 'native'] + (['wasm'] if wasm else []):
+        check(qq, cwd, 'test', ['-t', target, '-k', 'selected', 'dispatch.qq'], dispatch)
+        check(qq, cwd, 'test', ['-t', target, '--diff', '-k', 'selected', 'filtered.qq'], [('filtered.qq', 'selected', True)])
+    check(qqc, cwd, 'test', ['--diff', '-k', 'selected', 'dispatch.qq'], dispatch, rust=True, details='2/2 match')
+    check(qqc, cwd, 'test', ['--diff', '-k', 'selected', 'filtered.qq'], [('filtered.qq', 'selected', True)], rust=True, details='2/2 match')
+    check(qqc, cwd, 'test', ['-k', 'selected', 'native.qq'], [('native.qq', 'selected', True)], rust=True, details='steps')
+    for cmd in ('t', 'd'):
+        check(qq, cwd, cmd, ['-k', 'selected', 'dispatch.qq'], dispatch)
+        check(qq, cwd, cmd, ['-k', 'same', 'root.qq', 'dep.qq'], selected[:2] + imported[:1])
+
+    (cwd/'qq.toml').write_text('name = "testroots"\nversion = "0.1.0"\nentry = "root.qq"\n')
+    for exe, rust, flags in ((qqc, True, []), (qq, False, ['-t', 'interp'])):
+        entry = str((cwd/'root.qq').resolve()) if rust else 'root.qq'
+        check(exe, cwd, 'test', flags, [(entry, 'same', True)]*2, rust=rust)
+
+
+if __name__ == '__main__':
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument('--qq', type=Path, default=Path('bin/qq'))
+    args.add_argument('--stage0', type=Path, default=Path('target/release/qqc'))
+    args.add_argument('--wasm', action='store_true', help='include the Node WebAssembly runner')
+    opts = args.parse_args()
+    os.environ['QQ_STD'] = str(Path(os.getenv('QQ_STD','std')).resolve())
+    with tempfile.TemporaryDirectory(prefix='qq_test_roots_') as td:
+        run(opts.qq.resolve(), opts.stage0.resolve(), Path(td), opts.wasm)
+    print('Test selection checks passed')

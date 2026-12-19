@@ -33,7 +33,7 @@ The complete bootstrap targets Apple Silicon macOS with Xcode Command Line Tools
 ```sh
 ./selfhost/bootstrap.sh --install
 QQ_STD=std ./bin/qq c selfhost/src/main.qq
-QQ_STD=std ./bin/qq d examples/*.qq std/*.qq
+QQ_STD=std ./bin/qq d examples/*.qq examples/multi/main.qq std/*.qq
 ```
 
 ## Propose a change

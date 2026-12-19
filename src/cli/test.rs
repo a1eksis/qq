@@ -5,6 +5,7 @@ use crate::interp;
 use crate::mir::{Inst, MirProgram, reachable_fns};
 use crate::span::json_esc;
 use crate::types::FnId;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -49,8 +50,11 @@ pub fn cmd_test(args: &[String]) -> i32 {
 
     let (mut total, mut failed) = (0usize, 0usize);
 
+    let mut roots = HashSet::new();
     for (fi, file) in files.iter().enumerate() {
-        let (_, mir) = match compile_mir(std::slice::from_ref(file), CompileOpts { release, unchecked, opt: true, warn_leaks, ..Default::default() }, None) {
+        if files.len() > 1 && fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
+            && let Ok(path) = file.canonicalize() && !roots.insert(path) { continue; }
+        let (checked, mut mir) = match compile_mir(std::slice::from_ref(file), CompileOpts { release, unchecked, opt: true, warn_leaks, ..Default::default() }, None) {
             Ok(x) => x,
             Err(_) => {
                 total += 1;
@@ -59,6 +63,10 @@ pub fn cmd_test(args: &[String]) -> i32 {
                 continue;
             }
         };
+        // Each compilation has one root, module 0. Its selected tests form the C dispatch table.
+        mir.tests.retain(|(name, fid)| checked.fns[fid.0 as usize].module == 0
+            && filter.as_ref().is_none_or(|s| name.contains(s)));
+        drop(checked);
         if mir.tests.is_empty() {
             continue;
         }
@@ -76,9 +84,6 @@ pub fn cmd_test(args: &[String]) -> i32 {
         }
 
         for (ti, (tname, fid)) in mir.tests.iter().enumerate() {
-            if let Some(ref fsub) = filter && !tname.contains(fsub.as_str()) {
-                continue;
-            }
             total += 1;
             let idx_s = ti.to_string();
             let (mut ok, mut notes) = (true, Vec::new());

@@ -1,0 +1,480 @@
+/// AArch64 call (direct, method, indirect, extern, tagged enum) and builtin emission.
+
+import a64_gen.*; import a64_rt.*; import tys.*
+emit_fstr(g *AGen, ex ast.Expr, ei ExprInfo, dst uint) uses alloc mem:
+ est = fstr_push.fstr_est(g.sm.ctx, ex); guard = ei.r2 != ast.NO
+ d = if dst != 0 && !(guard && fstr_push.ret_slot(g.sm, g.cur_fn, dst, &g.loc_off)): dst else: alloc_tmp_ty(g, ei.ty)
+ if guard: g.clean.push(Cleanup{is_use=true lid=ast.NO s=d cfid=ei.r2})
+ fp_addr(g, 0, d); g.a.mov_imm64(1, est); bi0 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi0, ei.r1, 0, false)
+ for i..ex.c:
+  pfid = g.sm.tids[ei.ord_s + i]; pe = g.sm.ctx.ids[ex.a + i]
+  if pe == ast.NO:
+   ls = g.sm.ctx.strs[ex.b + i]; stmp = alloc_tmp(g, 16, 8); ro = intern_ro(g, ls)
+   fp_addr(g, 1, stmp); a64_rt.emit_ro_addr(&g.a, 2, ro); g.a.mov_imm64(3, ls.len)
+   g.a.str_uoff(2, 1, 8, 0); g.a.str_uoff(3, 1, 8, 8)
+  else:
+   pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
+   if g.sm.is_ptr(pt):
+    if g.sm.is_ptr(g.sm.einfo[pe].ty): a64_expr.emit_val(g, pe, 0) else: a64_expr.emit_addr(g, pe)
+    g.a.mov_reg(1, 0)
+   elif is_scalar(g.sm, pt) { a64_expr.emit_coerce(g, pe, pt, 0); g.a.mov_reg(1, 0) }
+   else { at = alloc_tmp_ty(g, pt); a64_expr.emit_coerce(g, pe, pt, at); fp_addr(g, 1, at) }
+   code = fstr.parse_fspec(g.sm.ctx.strs[ex.b + i])
+   if (code & 0x10000) != 0: g.a.mov_imm64(2, fstr.fspec_arg(code, g.sm.is_signed(g.sm.einfo[pe].ty)))
+  fp_addr(g, 0, d); bi = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi, pfid, 0, false)
+ if guard && ei.r3 == 0: g.clean.len--
+ if dst != 0 && d != dst { fp_addr(g, 14, dst); fp_addr(g, 15, d); emit_copy(g, 14, 15, g.sm.ty_size(ei.ty)); d = dst }
+ fp_addr(g, 0, d)
+
+emit_call(g *AGen, eid uint, ex ast.Expr, dst uint) uses alloc mem:
+ cb = g.clean.len
+ ei = g.sm.einfo[eid]
+ ci = g.sm.einfo[ex.a]
+ if ei.rk == RK_PUSH_FSTR: fstr_push.emit_a64(g, ex, ei, ci)
+ elif ci.rk == RK_FN || ci.rk == RK_METHOD: _emit_fn_call(g, ex, ei, ci, dst)
+ elif ci.rk == RK_IFACE_CALL: _emit_iface_call(g, ex, ei, ci, dst)
+ elif ci.rk == RK_EXTERN: _emit_ext_call(g, ex, ei, ci.r1)
+ elif ci.rk == RK_BUILTIN: _emit_bi(g, ex, ei.ty, ci.r1, ci.r2, dst)
+ elif ci.rk == RK_ENUM_VAL: _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst)
+ else: _emit_ind_call(g, ex, ci.ty, dst)
+ g.clean.len = cb
+
+_load_slot(g *AGen, rd, sv uint):
+ tag = sv >> 62; v = sv & (((1 as uint) << 62) - 1)
+ if tag == 1: g.a.mov_reg(rd, v)
+ elif tag == 2: fp_addr(g, rd, v)
+ else: ld64_fp(g, rd, v)
+
+_dispatch_slots(g *AGen, base, n uint, is_ind bool, last_p0 uint, fn_slot, fx_kind, fx_id uint):
+ extra = 0
+ if n > 8:
+  extra = pool.align_u((n - 8) * 8, 16)
+  g.a.add_sub_const(31, 31, extra, 16, true)
+  for k in 8..n:
+   _load_slot(g, 17, g.scr[base + k])
+   off = (k - 8) * 8
+   if off <= 32760: g.a.str_uoff(17, 31, 8, off)
+   else { g.a.add_sub_const(16, 31, off, 16, false); g.a.str_uoff(17, 16, 8, 0) }
+ if last_p0 != ast.NO && n > 0: a64_opt3.mov_from_x0(&g.a, n, last_p0)
+ lim = if n < 8: n else: 8
+ for k..lim: _load_slot(g, k, g.scr[base + k])
+ if is_ind { ld64_fp(g, 16, fn_slot); g.a.blr(16) }
+ else { i = g.a.reserve(); g.a.add_fix(fx_kind, i, fx_id, 0, false) }
+ if extra > 0: g.a.add_sub_const(31, 31, extra, 16, false)
+
+// Evaluate in source order, then dispatch in parameter order. Returns `p0` if last arg lives in `X0`, else `NO`.
+_emit_args(g *AGen, ex ast.Expr, ei ExprInfo, ps, nslots, last_call uint) uint:
+ ab = g.scr.len; mapped = ei.ord_s != 0
+ if mapped { for _..ex.ival { g.scr.push(0) } }
+ for ai..ex.ival:
+  pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai)
+  pt = g.sm.fparams[ps + pi].ty; av = g.sm.ctx.cargs[ex.d + ai].val; slot = 0
+  if is_scalar(g.sm, pt):
+   p0 = g.a.pos(); a64_expr.emit_coerce(g, av, pt, 0)
+   if !mapped && ai + 1 == ex.ival && nslots <= 8: return p0
+   if ai + 1 >= last_call && g.esp < g.esp_lim:
+    sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0); slot = sr | ((1 as uint) << 62)
+   else { slot = alloc_tmp(g, 8, 8); st64_fp(g, 0, slot) }
+  else:
+   av_e = g.sm.ctx.exprs[av]; av_ei = g.sm.einfo[av]
+   if ai + 1 >= last_call && av_e.kind == ast.EK_IDENT && av_ei.rk == RK_LOCAL && av_ei.ty == pt && !is_sp_param(g, av_ei.r1):
+    slot = g.loc_off[av_ei.r1] | ((2 as uint) << 62)
+   else { at = alloc_tmp_ty(g, pt); a64_expr.emit_coerce(g, av, pt, at); slot = at | ((2 as uint) << 62) }
+  if mapped: g.scr[ab + pi] = slot else: g.scr.push(slot)
+ ast.NO
+
+_emit_fn_call(g *AGen, ex ast.Expr, ei, ci ExprInfo, dst uint):
+ fid = ci.r1; f = g.sm.fns[fid]
+ if f.body_n >= 1 && f.body_n <= 2 && f.par_n <= 4 && !f.fallible && (a64_inl.try_inline_call(g, ex, ei, ci, dst) || a64_inl.try_inline_void(g, ex, ei, ci)): return
+ has_sret = !is_scalar(g.sm, f.ret) && f.ret != T_VOID
+ is_m = ci.rk == RK_METHOD
+ nslots = (if has_sret: 1 else: 0) + (if is_m: 1 else: 0) + f.par_n
+ if nslots <= 8:
+  // Fast register-arg call (note: backend ABI passes `sret` in slot 0 / `X0`).
+  ok = true; ns_idx = ast.NO; self_imm = false
+  if is_m:
+   if ci.r2 != 0: self_imm = true
+   else:
+    base = g.sm.ctx.exprs[ex.a].a; be = g.sm.ctx.exprs[base]; bei = g.sm.einfo[base]
+    if g.sm.is_ptr(bei.ty) { if !a64_reg.can_simple(g.sm, base, bei.ty): ns_idx = 0 }
+    elif be.kind == ast.EK_IDENT && bei.rk == RK_LOCAL: self_imm = true
+    else: ns_idx = 0
+  for pi..f.par_n:
+   pt = g.sm.fparams[f.par_s + pi].ty
+   if !is_scalar(g.sm, pt) { ok = false; break }
+   ai = if pi < ei.ord_n: g.sm.tids[ei.ord_s + pi] else: ast.NO
+   if ai < ex.ival:
+    av = g.sm.ctx.cargs[ex.d + ai].val
+    if !a64_reg.can_simple(g.sm, av, pt):
+     if ns_idx == ast.NO && (((!is_m || self_imm) && pi == 0) || a64_opt.is_call_free(g.sm, g.cur_fn, av)): ns_idx = 1 + pi
+     else { ok = false; break }
+  if ok && (ei.ord_s == 0 || ns_idx == ast.NO):
+   self_r = if has_sret: 1 else: 0; arg_b = self_r + (if is_m: 1 else: 0)
+   sret_d = if has_sret: (if dst != 0: dst else: alloc_tmp_ty(g, f.ret)) else: 0
+   if ns_idx == 0:
+    base = g.sm.ctx.exprs[ex.a].a; p0 = g.a.pos()
+    if g.sm.is_ptr(g.sm.einfo[base].ty): a64_expr.emit_val(g, base, 0)
+    else: a64_expr.emit_addr(g, base)
+    a64_opt3.mov_from_x0(&g.a, self_r, p0)
+   elif ns_idx != ast.NO:
+    pi = ns_idx - 1; pt = g.sm.fparams[f.par_s + pi].ty; ai = g.sm.tids[ei.ord_s + pi]; p0 = g.a.pos()
+    a64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, 0); a64_opt3.mov_from_x0(&g.a, arg_b + pi, p0)
+   if has_sret: fp_addr(g, 0, sret_d)
+   if is_m && ns_idx != 0:
+    if ci.r2 != 0: ld_self(g, self_r)
+    else:
+     base = g.sm.ctx.exprs[ex.a].a
+     if g.sm.is_ptr(g.sm.einfo[base].ty): _= a64_reg.try_emit_simple(g, base, self_r)
+     else: fp_addr(g, self_r, g.loc_off[g.sm.einfo[base].r1])
+   for pi..f.par_n:
+    if ns_idx == 1 + pi: continue
+    ai = if pi < ei.ord_n: g.sm.tids[ei.ord_s + pi] else: ast.NO
+    if ai >= ex.ival: g.a.movz(arg_b + pi, 0, 0)
+    else: _= a64_reg.try_emit_simple(g, g.sm.ctx.cargs[ex.d + ai].val, arg_b + pi)
+   i = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, i, fid, 0, false)
+   return
+ sret_d = 0; sb = g.scr.len; old_esp = g.esp; last_p0 = ast.NO; last_call = 0
+ for ai..ex.ival:
+  pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai)
+  pt = g.sm.fparams[f.par_s + pi].ty
+  if !is_scalar(g.sm, pt) || !a64_opt.is_call_free(g.sm, g.cur_fn, g.sm.ctx.cargs[ex.d + ai].val): last_call = ai + 1
+ if has_sret:
+  sret_d = if dst != 0: dst else: alloc_tmp_ty(g, f.ret)
+  g.scr.push(sret_d | ((2 as uint) << 62))
+ if ci.rk == RK_METHOD:
+  if ci.r2 != 0: g.scr.push(if g.self_reg != 0: g.self_reg | ((1 as uint) << 62) else: g.self_off)
+  else:
+   base = g.sm.ctx.exprs[ex.a].a; be = g.sm.ctx.exprs[base]; bei = g.sm.einfo[base]
+   if !g.sm.is_ptr(bei.ty) && be.kind == ast.EK_IDENT && bei.rk == RK_LOCAL:
+    g.scr.push(g.loc_off[bei.r1] | ((2 as uint) << 62))
+   else:
+    p0 = g.a.pos()
+    if g.sm.is_ptr(bei.ty): a64_expr.emit_val(g, base, 0)
+    else: a64_expr.emit_addr(g, base)
+    if f.par_n == 0 && nslots <= 8: last_p0 = p0
+    elif last_call == 0 && g.esp < g.esp_lim { sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0); g.scr.push(sr | ((1 as uint) << 62)) }
+    else { rs = alloc_tmp(g, 8, 8); st64_fp(g, 0, rs); g.scr.push(rs) }
+ if f.par_n != 0: last_p0 = _emit_args(g, ex, ei, f.par_s, nslots, last_call)
+ _dispatch_slots(g, sb, g.scr.len - sb, false, last_p0, 0, a64_asm.FX_FN, fid)
+ g.scr.len = sb; g.esp = old_esp
+
+_emit_iface_call(g *AGen, ex ast.Expr, ei, ci ExprInfo, dst uint):
+ im = g.sm.imethods[g.sm.ifaces[ci.r1].im_s + ci.r2]
+ has_sret = !is_scalar(g.sm, im.ret) && im.ret != T_VOID
+ if !has_sret && 1 + im.par_n <= 8:
+  ok = true
+  for pi..im.par_n:
+   pt = g.sm.fparams[im.par_s + pi].ty; ai = if pi < ei.ord_n: g.sm.tids[ei.ord_s + pi] else: ast.NO
+   if !is_scalar(g.sm, pt) || (ai < ex.ival && !a64_reg.can_simple(g.sm, g.sm.ctx.cargs[ex.d + ai].val, pt)) { ok = false; break }
+  if ok:
+   base = g.sm.ctx.exprs[ex.a].a; be = g.sm.ctx.exprs[base]
+   if be.kind == ast.EK_INDEX && !be.flag && !a64_chk.idx_needs_chk(g, base, be) && g.sm.is_iface(g.sm.einfo[base].ty) && g.sm.ctx.exprs[be.a].kind == ast.EK_IDENT && g.sm.einfo[be.a].rk == RK_LOCAL && g.sm.tys[g.sm.einfo[be.a].ty].kind == K_ARRAY:
+    a64_expr.emit_val(g, be.b, 0); fp_addr(g, 14, g.loc_off[g.sm.einfo[be.a].r1]); g.a.add_lsl(0, 14, 0, 4)
+   else: a64_expr.emit_val(g, base, 0)
+   g.a.ldr_uoff(17, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+   if ci.r2 != 0: g.a.add_sub_const(17, 17, ci.r2 * 4, 16, false)
+   for pi..im.par_n:
+    ai = if pi < ei.ord_n: g.sm.tids[ei.ord_s + pi] else: ast.NO
+    if ai >= ex.ival: g.a.movz(1 + pi, 0, 0) else: _= a64_reg.try_emit_simple(g, g.sm.ctx.cargs[ex.d + ai].val, 1 + pi)
+   g.a.blr(17); return
+ sret_d = 0; sb = g.scr.len; nslots = (if has_sret: 1 else: 0) + 1 + im.par_n; last_p0 = ast.NO
+ if has_sret:
+  sret_d = if dst != 0: dst else: alloc_tmp_ty(g, im.ret)
+  g.scr.push(sret_d | ((2 as uint) << 62))
+ base = g.sm.ctx.exprs[ex.a].a
+ a64_expr.emit_val(g, base, 0)
+ g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+ g.a.add_sub_const(1, 1, ci.r2 * 4, 16, false)
+ fns = alloc_tmp(g, 8, 8); st64_fp(g, 1, fns)
+ if im.par_n == 0 && nslots <= 8: last_p0 = g.a.pos()
+ else { rs = alloc_tmp(g, 8, 8); st64_fp(g, 0, rs); g.scr.push(rs) }
+ if im.par_n != 0: last_p0 = _emit_args(g, ex, ei, im.par_s, nslots, im.par_n + 1)
+ _dispatch_slots(g, sb, g.scr.len - sb, true, last_p0, fns, 0, 0)
+ g.scr.len = sb
+
+_emit_ind_call(g *AGen, ex ast.Expr, cty_id, dst uint):
+ cty = g.sm.tys[cty_id]; is_cl = cty.kind == K_CLOSURE; rt = if is_cl: clos_ret(cty) else: cty.c
+ a64_expr.emit_val(g, ex.a, 0)
+ envs = 0
+ if is_cl:
+  g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+  envs = alloc_tmp(g, 8, 8); st64_fp(g, 1, envs)
+ fns = alloc_tmp(g, 8, 8); st64_fp(g, 0, fns)
+ has_sret = !is_scalar(g.sm, rt) && rt != T_VOID
+ sret_d = 0; sb = g.scr.len; nslots = (if has_sret: 1 else: 0) + (if is_cl: 1 else: 0) + ex.ival; last_p0 = ast.NO
+ if has_sret:
+  sret_d = if dst != 0: dst else: alloc_tmp_ty(g, rt)
+  g.scr.push(sret_d | ((2 as uint) << 62))
+ if is_cl: g.scr.push(envs)
+ for i..ex.ival:
+  pt = if i < cty.b: g.sm.tids[cty.a + i] else: ast.NO
+  av = g.sm.ctx.cargs[ex.d + i].val
+  if pt != ast.NO && !is_scalar(g.sm, pt):
+   at = alloc_tmp_ty(g, pt); a64_expr.emit_coerce(g, av, pt, at)
+   g.scr.push(at | ((2 as uint) << 62))
+  else:
+   p0 = g.a.pos(); a64_expr.emit_coerce(g, av, pt, 0)
+   if i + 1 == ex.ival && nslots <= 8: last_p0 = p0
+   else { aslot = alloc_tmp(g, 8, 8); st64_fp(g, 0, aslot); g.scr.push(aslot) }
+ _dispatch_slots(g, sb, g.scr.len - sb, true, last_p0, fns, 0, 0)
+ g.scr.len = sb
+
+_emit_ext_call(g *AGen, ex ast.Expr, ei ExprInfo, xid uint):
+ xe = g.sm.externs[xid]; sb = g.scr.len
+ for _..xe.par_n: g.scr.push(0)
+ for ai..ex.ival:
+  pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai)
+  pt = g.sm.tids[xe.par_s + pi]
+  a64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, 0)
+  slot = alloc_tmp(g, 8, 8); st64_fp(g, 0, slot); g.scr[sb + pi] = slot
+ nf = 0
+ for pi..xe.par_n:
+  pt = g.sm.tids[xe.par_s + pi]; slot = g.scr[sb + pi]
+  if nf < 8 && g.sm.is_float(pt):
+   ld64_fp(g, 16, slot); g.a.fmov_to(g.sm.tys[pt].a == 64, nf, 16); nf++
+  else: g.scr[sb + pi - nf] = slot
+ g.scr.len -= nf
+ _dispatch_slots(g, sb, g.scr.len - sb, false, ast.NO, 0, a64_asm.FX_EXT, xid)
+ g.scr.len = sb
+ if g.sm.is_float(xe.ret): g.a.fmov_from(g.sm.tys[xe.ret].a == 64, 0, 0)
+ elif xe.ret != T_VOID: norm_reg(g, 0, xe.ret)
+
+_emit_enum_call(g *AGen, ex ast.Expr, ei ExprInfo, eid, vi, dst uint):
+ en = g.sm.enums[eid]
+ if !en.is_tagged { g.a.mov_imm64(0, vi); return }
+ d = if dst != 0: dst else: alloc_tmp_ty(g, ei.ty)
+ fp_addr(g, 14, d); emit_zero(g, 14, en.size)
+ fp_addr(g, 14, d); g.a.mov_imm64(1, vi); g.a.str_uoff(1, 14, 4, 0)
+ v = g.sm.evars[en.v_s + vi]
+ for i..ex.ival:
+  vf = g.sm.vfields[v.f_s + g.sm.arg_slot(ei.ord_s, ei.ord_n, i)]
+  mf = g.tcur
+  a64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + i].val, vf.ty, 0)
+  fp_addr(g, 14, d); g.a.add_sub_const(14, 14, vf.off, 16, false)
+  if is_scalar(g.sm, vf.ty): st_scalar(g, 0, 14, vf.ty)
+  else: emit_copy(g, 14, 0, g.sm.ty_size(vf.ty))
+  g.tcur = mf
+ fp_addr(g, 0, d)
+
+_ev(g *AGen, ex ast.Expr, i, to uint):
+ a64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + i].val, to, 0)
+
+_ev_slot(g *AGen, ex ast.Expr, i, to uint) uint:
+ _ev(g, ex, i, to)
+ s = alloc_tmp(g, 8, 8); st64_fp(g, 0, s); s
+
+_emit_bi(g *AGen, ex ast.Expr, rty, bid, cty, dst uint):
+ if bid == BI_CAST:
+  av = g.sm.ctx.cargs[ex.d].val
+  a64_expr.emit_coerce(g, av, cty, dst); return
+ if bid == BI_LOAD:
+  _ev(g, ex, 0, ast.NO)
+  if is_scalar(g.sm, rty): ld_scalar(g, 0, 0, rty)
+  elif dst != 0 { fp_addr(g, 14, dst); emit_copy(g, 14, 0, g.sm.ty_size(rty)); fp_addr(g, 0, dst) }
+  return
+ if bid == BI_STORE:
+  pe = g.sm.ctx.cargs[ex.d].val; pt = g.sm.tys[g.sm.einfo[pe].ty].a
+  if is_scalar(g.sm, pt) && g.esp < g.esp_lim && a64_opt.is_call_free(g.sm, g.cur_fn, g.sm.ctx.cargs[ex.d + 1].val):
+   p0 = g.a.pos(); _ev(g, ex, 0, ast.NO); sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0)
+   _ev(g, ex, 1, pt); g.esp--; st_scalar(g, 0, sr, pt); return
+  ps = _ev_slot(g, ex, 0, ast.NO)
+  if is_scalar(g.sm, pt):
+   _ev(g, ex, 1, pt); ld64_fp(g, 14, ps); st_scalar(g, 0, 14, pt)
+  else:
+   vs = _ev_slot(g, ex, 1, pt); ld64_fp(g, 14, ps); ld64_fp(g, 15, vs)
+   emit_copy(g, 14, 15, g.sm.ty_size(pt))
+  return
+ if bid == BI_MEMZERO:
+  zc = a64_opt.const_u64(g.sm, g.sm.ctx.cargs[ex.d + 1].val)
+  if zc.ok && zc.v <= 128 { _ev(g, ex, 0, ast.NO); emit_zero(g, 0, zc.v); return }
+  ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64)
+  g.a.mov_reg(2, 0); ld64_fp(g, 0, ps); g.a.movz(1, 0, 0)
+  j_z = g.a.reserve(); call_rt(g, RT_MEMSET); g.a.patch_cbz_here(j_z, 2); return
+ if bid == BI_MEMCPY:
+  mc = a64_opt.const_u64(g.sm, g.sm.ctx.cargs[ex.d + 2].val)
+  if mc.ok && mc.v <= 32:
+   if g.esp < g.esp_lim && a64_opt.is_call_free(g.sm, g.cur_fn, g.sm.ctx.cargs[ex.d + 1].val):
+    p0 = g.a.pos(); _ev(g, ex, 0, ast.NO); sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0)
+    _ev(g, ex, 1, ast.NO); g.esp--; a64_opt2.emit_memmove_small(g, sr, 0, mc.v); return
+   ds = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, ast.NO); ld64_fp(g, 14, ds)
+   a64_opt2.emit_memmove_small(g, 14, 0, mc.v); return
+  ds = _ev_slot(g, ex, 0, ast.NO); ss = _ev_slot(g, ex, 1, ast.NO); _ev(g, ex, 2, T_U64)
+  g.a.mov_reg(2, 0); ld64_fp(g, 0, ds); ld64_fp(g, 1, ss)
+  j_z = g.a.reserve(); call_rt(g, RT_MEMMOVE); g.a.patch_cbz_here(j_z, 2); return
+ if bid == BI_ASSERT { a64_chk.emit_assert_one(g, g.sm.ctx.cargs[ex.d].val, 1); return }
+ if bid == BI_TRAP { call_trap(g, 0); return }
+ if bid == BI_ALIGN_UP:
+  xs = _ev_slot(g, ex, 0, T_U64); _ev(g, ex, 1, T_U64)
+  g.a.mov_reg(1, 0); ld64_fp(g, 0, xs)
+  g.a.cmp_imm(1, 1); j_le = g.a.reserve()
+  g.a.sub_imm(2, 1, 1); g.a.add(0, 0, 2); g.a.mvn(2, 2); g.a.and_(0, 0, 2)
+  g.a.patch_cc_here(j_le, a64_asm.CC_LS); return
+ if bid == BI_ALLOC { _ev(g, ex, 0, T_U64); call_rt(g, RT_ALLOC); return }
+ if bid == BI_REALLOC { ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64); g.a.mov_reg(1, 0); ld64_fp(g, 0, ps); call_rt(g, RT_REALLOC); return }
+ if bid == BI_FREE { _ev(g, ex, 0, ast.NO); call_rt(g, RT_FREE); return }
+ if bid == BI_EXIT { _ev(g, ex, 0, T_U64); call_rt(g, RT_EXIT); return }
+ if bid == BI_PRINT_U { _ev(g, ex, 0, T_U64); call_rt(g, RT_PRINT_U); return }
+ if bid == BI_PRINT_I { _ev(g, ex, 0, T_I64); call_rt(g, RT_PRINT_I); return }
+ if bid == BI_PRINT_F { _ev(g, ex, 0, T_F64); call_rt(g, RT_PRINT_F); return }
+ if bid == BI_CLOSE_FD { _ev(g, ex, 0, T_U64); call_rt(g, RT_CLOSE_FD); return }
+ if bid == BI_FILE_SIZE { _ev(g, ex, 0, T_U64); call_rt(g, RT_FILE_SIZE); return }
+ if bid == BI_ARGS_LEN { call_rt(g, RT_ARGS_LEN); return }
+ if bid == BI_CLOCK_NS { call_rt(g, RT_CLOCK_NS); return }
+ if bid == BI_ARG:
+  d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
+  _ev(g, ex, 0, T_U64); call_rt(g, RT_ARG)
+  fp_addr(g, 14, d); g.a.str_uoff(0, 14, 8, 0); g.a.str_uoff(1, 14, 8, 8); g.a.mov_reg(0, 14); return
+ if bid == BI_GETENV:
+  d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
+  _ev(g, ex, 0, T_STR); g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+  call_rt(g, RT_GETENV)
+  fp_addr(g, 14, d); g.a.str_uoff(0, 14, 8, 0); g.a.str_uoff(1, 14, 8, 8)
+  g.a.cmp_imm(0, 0); g.a.cset(2, a64_asm.CC_NE); g.a.str_uoff(2, 14, 1, 16); g.a.mov_reg(0, 14); return
+ if bid == BI_PUTS || bid == BI_EPUTS:
+  _ev(g, ex, 0, T_STR); g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+  call_rt(g, if bid == BI_PUTS: RT_PUTS else: RT_EPUTS); return
+ if bid == BI_FILE_EXISTS || bid == BI_REMOVE_FILE || bid == BI_MKDIR || bid == BI_CHMOD_EXEC:
+  _ev(g, ex, 0, T_STR); g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+  rt = if bid == BI_FILE_EXISTS: RT_FILE_EXISTS elif bid == BI_REMOVE_FILE: RT_REMOVE_FILE elif bid == BI_MKDIR: RT_MKDIR else: RT_CHMOD_EXEC
+  call_rt(g, rt); return
+ if bid == BI_OPEN_FD:
+  ss = _ev_slot(g, ex, 0, T_STR); fs_ = _ev_slot(g, ex, 1, T_U64); _ev(g, ex, 2, T_U64)
+  g.a.mov_reg(3, 0); ld64_fp(g, 2, fs_); ld64_fp(g, 14, ss)
+  g.a.ldr_uoff(0, 14, 8, 0); g.a.ldr_uoff(1, 14, 8, 8)
+  call_rt(g, RT_OPEN_FD); return
+ if bid == BI_WRITE_FD || bid == BI_READ_FD:
+  a0 = _ev_slot(g, ex, 0, T_U64); a1 = _ev_slot(g, ex, 1, ast.NO); _ev(g, ex, 2, T_U64)
+  g.a.mov_reg(2, 0); ld64_fp(g, 0, a0); ld64_fp(g, 1, a1)
+  call_rt(g, if bid == BI_WRITE_FD: RT_WRITE_FD else: RT_READ_FD); return
+ if bid == BI_RUN_PROC:
+  a0 = _ev_slot(g, ex, 0, ast.NO); a1 = _ev_slot(g, ex, 1, ast.NO); _ev(g, ex, 2, T_U64)
+  g.a.mov_reg(2, 0); ld64_fp(g, 0, a0); ld64_fp(g, 1, a1)
+  call_rt(g, RT_RUN_PROC); return
+ if bid == BI_GETPID { call_rt(g, RT_GETPID); return }
+ if bid == BI_PATH_KIND || bid == BI_REMOVE_DIR:
+  _ev(g, ex, 0, T_STR); g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+  call_rt(g, if bid == BI_PATH_KIND: RT_PATH_KIND else: RT_RMDIR); return
+ if bid == BI_RENAME:
+  os = _ev_slot(g, ex, 0, T_STR); _ev(g, ex, 1, T_STR)
+  g.a.ldr_uoff(2, 0, 8, 0); g.a.ldr_uoff(3, 0, 8, 8)
+  ld64_fp(g, 14, os); g.a.ldr_uoff(0, 14, 8, 0); g.a.ldr_uoff(1, 14, 8, 8)
+  call_rt(g, RT_RENAME); return
+ if bid == BI_READ_DIR || bid == BI_REALPATH:
+  d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
+  _ev(g, ex, 0, T_STR); g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+  call_rt(g, if bid == BI_READ_DIR: RT_READ_DIR else: RT_REALPATH)
+  fp_addr(g, 14, d); g.a.str_uoff(0, 14, 8, 0); g.a.str_uoff(1, 14, 8, 8)
+  g.a.cmp_imm(0, 0); g.a.cset(2, a64_asm.CC_NE); g.a.str_uoff(2, 14, 1, 16); g.a.mov_reg(0, 14); return
+ if try_emit_isa_to(g, ex, bid, cty, 0): return
+ _emit_v3_bi(g, ex, bid)
+
+_isa_arg0(g *AGen, ex ast.Expr, t0 uint) uint:
+ e0 = g.sm.ctx.cargs[ex.d].val
+ p0 = if g.sm.einfo[e0].ty == t0: a64_reg.pinned_of(g, e0) else: 0
+ if p0 != 0: return p0
+ _ev(g, ex, 0, t0); 0
+
+/// Emits inline ISA builtins (`crc32_*`, `popcnt`, `clz`, `ctz`, `bswap*`, `sys_random`, `asm_u32`) into `rd`.
+try_emit_isa_to(g *AGen, ex ast.Expr, bid, cty, rd uint) bool uses alloc mem:
+ if bid >= BI_CRC32_U8 && bid <= BI_CRC32_U64:
+  t1 = if bid == BI_CRC32_U8: T_U8 elif bid == BI_CRC32_U32: T_U32 else: T_U64
+  e0 = g.sm.ctx.cargs[ex.d].val; e1 = g.sm.ctx.cargs[ex.d + 1].val
+  p0 = if g.sm.einfo[e0].ty == T_U32: a64_reg.pinned_of(g, e0) else: 0
+  r0 = 0; r1 = 1
+  if a64_reg.can_simple(g.sm, e1, t1):
+   if p0 != 0: r0 = p0 else: _ev(g, ex, 0, T_U32)
+   p1 = a64_reg.pinned_of(g, e1)
+   if p1 != 0: r1 = p1 else: _= a64_reg.try_emit_simple(g, e1, 1)
+  elif p0 != 0 && a64_opt.is_call_free(g.sm, g.cur_fn, e1):
+   _ev(g, ex, 1, t1); r0 = p0; r1 = 0
+  elif g.esp < g.esp_lim && a64_opt.is_call_free(g.sm, g.cur_fn, e1):
+   p0 = g.a.pos(); _ev(g, ex, 0, T_U32); sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0)
+   _ev(g, ex, 1, t1); g.esp--; r0 = sr; r1 = 0
+  else:
+   cs = _ev_slot(g, ex, 0, T_U32); _ev(g, ex, 1, t1); ld64_fp(g, 17, cs); r0 = 17; r1 = 0
+  a64_crc.emit_crc_op(g, bid, rd, r0, r1)
+  return true
+ if bid == BI_POPCNT { s = _isa_arg0(g, ex, T_U64); g.a.fmov_to(true, 0, s); g.a.cnt_8b(0, 0); g.a.addv_8b(0, 0); g.a.umov_b0(rd, 0); return true }
+ if bid == BI_CLZ { s = _isa_arg0(g, ex, T_U64); g.a.clz(rd, s); return true }
+ if bid == BI_CTZ { s = _isa_arg0(g, ex, T_U64); g.a.rbit(16, s); g.a.clz(rd, 16); return true }
+ if bid == BI_BSWAP32 { s = _isa_arg0(g, ex, T_U32); g.a.rev32(rd, s); return true }
+ if bid == BI_BSWAP64 { s = _isa_arg0(g, ex, T_U64); g.a.rev64(rd, s); return true }
+ if bid == BI_SYS_RANDOM { ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64); g.a.mov_reg(1, 0); ld64_fp(g, 0, ps); call_rt(g, RT_SYS_RANDOM); return true }
+ if bid == BI_ASM_U32 { g.a.emit(cty); return true }
+ if bid == BI_SHA256_BLOCK { ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, ast.NO); g.a.mov_reg(1, 0); ld64_fp(g, 0, ps); call_rt(g, RT_SHA256_BLOCK); return true }
+ if bid == BI_DROP_VAL { if cty != ast.NO { _ev(g, ex, 0, ast.NO); ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, cty, 0, false) }; return true }
+ false
+
+_at_addr(g *AGen, e0 uint) uint uses alloc:
+ pr = a64_reg.pinned_read(g, e0)
+ if pr != 0: return pr
+ sm = g.sm; ex0 = sm.ctx.exprs[e0]
+ if ex0.kind == ast.EK_ADDROF:
+  ae = sm.ctx.exprs[ex0.a]; aei = sm.einfo[ex0.a]
+  if ae.kind == ast.EK_IDENT && aei.rk == RK_SELF_FIELD:
+   off = sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off; br = self_base(g, 14)
+   if off == 0: return br
+   g.a.add_sub_const(14, br, off, 16, false); return 14
+  if ae.kind == ast.EK_IDENT && aei.rk == RK_LOCAL { fp_addr(g, 14, g.loc_off[aei.r1]); return 14 }
+ if a64_reg.try_emit_simple(g, e0, 14): return 14
+ 0
+
+_at_u64_simp(g *AGen, eid uint) bool: (a64_reg.pinned_read(g, eid) != 0 && a64_reg.is_noop_cast(g.sm, g.sm.einfo[eid].ty, T_U64)) || a64_reg.can_simple(g.sm, eid, T_U64)
+
+_at_u64_emit(g *AGen, eid, tmp uint) uint uses alloc:
+ pr = a64_reg.pinned_read(g, eid)
+ if pr != 0 && a64_reg.is_noop_cast(g.sm, g.sm.einfo[eid].ty, T_U64): return pr
+ _= a64_reg.try_emit_simple(g, eid, tmp); tmp
+
+_at_addr_or_eval(g *AGen, ex ast.Expr, e0, dst uint) uint uses alloc mem:
+ ar = _at_addr(g, e0)
+ if ar != 0: return ar
+ p0 = g.a.pos(); _ev(g, ex, 0, ast.NO); a64_opt3.mov_from_x0(&g.a, dst, p0); dst
+
+_emit_v3_bi(g *AGen, ex ast.Expr, bid uint):
+ // Inline ARMv8.1 LSE atomics (zero-spill register address; never clobbers live X9..X13 or leaf X2).
+ if bid == BI_AT_LOAD { ar = _at_addr(g, g.sm.ctx.cargs[ex.d].val); if ar != 0 { g.a.ldar(0, ar) } else { _ev(g, ex, 0, ast.NO); g.a.ldar(0, 0) }; return }
+ if bid == BI_AT_STORE || bid == BI_AT_ADD || bid == BI_AT_SUB || bid == BI_AT_XCHG:
+  e0 = g.sm.ctx.cargs[ex.d].val; e1 = g.sm.ctx.cargs[ex.d + 1].val; ar = 0; vr = 0
+  if _at_u64_simp(g, e1) { ar = _at_addr_or_eval(g, ex, e0, 14); vr = _at_u64_emit(g, e1, 1) }
+  elif g.esp < g.esp_lim && a64_opt.is_call_free(g.sm, g.cur_fn, e1):
+   sr = 9 + g.esp; g.esp++; ar = _at_addr_or_eval(g, ex, e0, sr); if ar != sr { g.a.mov_reg(sr, ar); ar = sr }
+   _ev(g, ex, 1, T_U64); g.esp--; vr = 0
+  else { a0 = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64); ld64_fp(g, 14, a0); ar = 14; vr = 0 }
+  if bid == BI_AT_STORE { g.a.stlr(vr, ar); return }
+  if bid == BI_AT_SUB { g.a.neg(1, vr); vr = 1 } elif vr == 0 { g.a.mov_reg(1, 0); vr = 1 }
+  if bid == BI_AT_XCHG: g.a.swpal(vr, 0, ar) else: g.a.ldaddal(vr, 0, ar)
+  return
+ if bid == BI_AT_CAS:
+  e0 = g.sm.ctx.cargs[ex.d].val; e1 = g.sm.ctx.cargs[ex.d + 1].val; e2 = g.sm.ctx.cargs[ex.d + 2].val
+  if _at_u64_simp(g, e1) && _at_u64_simp(g, e2):
+   ar = _at_addr_or_eval(g, ex, e0, 14); v1 = _at_u64_emit(g, e1, 0); if v1 != 0 { g.a.mov_reg(0, v1) }
+   v2 = _at_u64_emit(g, e2, 1); g.a.casal(0, v2, ar); return
+  if g.esp + 2 <= g.esp_lim && a64_opt.is_call_free(g.sm, g.cur_fn, e1) && a64_opt.is_call_free(g.sm, g.cur_fn, e2):
+   s0 = 9 + g.esp; g.esp++; ar = _at_addr_or_eval(g, ex, e0, s0); if ar != s0 { g.a.mov_reg(s0, ar) }
+   p1 = g.a.pos(); _ev(g, ex, 1, T_U64); s1 = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, s1, p1)
+   _ev(g, ex, 2, T_U64); g.esp -= 2; g.a.mov_reg(1, 0); g.a.mov_reg(0, s1); g.a.casal(0, 1, s0); return
+  a0 = _ev_slot(g, ex, 0, ast.NO); a1 = _ev_slot(g, ex, 1, T_U64); _ev(g, ex, 2, T_U64)
+  g.a.mov_reg(15, 0); ld64_fp(g, 0, a1); ld64_fp(g, 14, a0); g.a.casal(0, 15, 14); return
+ // 0-arg, 1-arg, 2-arg, str+port, and 5-arg sync/thread/net runtime thunks.
+ if bid == BI_CPU_COUNT { call_rt(g, RT_CPU_COUNT); return }
+ if bid == BI_MU_NEW { call_rt(g, RT_MU_NEW); return }
+ if bid == BI_CV_NEW { call_rt(g, RT_CV_NEW); return }
+ if bid == BI_TH_JOIN || bid == BI_SLEEP_NS || bid == BI_MU_FREE || bid == BI_MU_LOCK || bid == BI_MU_UNLOCK || bid == BI_CV_FREE || bid == BI_CV_SIG || bid == BI_CV_BCAST || bid == BI_TCP_PORT || bid == BI_TCP_ACCEPT:
+  _ev(g, ex, 0, ast.NO)
+  rt = if bid == BI_TH_JOIN: RT_TH_JOIN elif bid == BI_SLEEP_NS: RT_SLEEP_NS elif bid == BI_MU_FREE: RT_MU_FREE elif bid == BI_MU_LOCK: RT_MU_LOCK elif bid == BI_MU_UNLOCK: RT_MU_UNLOCK elif bid == BI_CV_FREE: RT_CV_FREE elif bid == BI_CV_SIG: RT_CV_SIG elif bid == BI_CV_BCAST: RT_CV_BCAST elif bid == BI_TCP_PORT: RT_TCP_PORT else: RT_TCP_ACCEPT
+  call_rt(g, rt); return
+ if bid == BI_TH_SPAWN || bid == BI_CV_WAIT || bid == BI_FD_NB:
+  a0 = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, ast.NO)
+  g.a.mov_reg(1, 0); ld64_fp(g, 0, a0)
+  rt = if bid == BI_TH_SPAWN: RT_TH_SPAWN elif bid == BI_CV_WAIT: RT_CV_WAIT else: RT_FD_NB
+  call_rt(g, rt); return
+ if bid == BI_TCP_LISTEN || bid == BI_TCP_CONN:
+  ss = _ev_slot(g, ex, 0, T_STR); _ev(g, ex, 1, T_U64)
+  g.a.mov_reg(2, 0); ld64_fp(g, 14, ss); g.a.ldr_uoff(0, 14, 8, 0); g.a.ldr_uoff(1, 14, 8, 8)
+  call_rt(g, if bid == BI_TCP_LISTEN: RT_TCP_LISTEN else: RT_TCP_CONN); return
+ if bid == BI_POLL:
+  a0 = _ev_slot(g, ex, 0, ast.NO); a1 = _ev_slot(g, ex, 1, ast.NO); a2 = _ev_slot(g, ex, 2, ast.NO); a3 = _ev_slot(g, ex, 3, ast.NO)
+  _ev(g, ex, 4, T_I64); g.a.mov_reg(4, 0)
+  ld64_fp(g, 0, a0); ld64_fp(g, 1, a1); ld64_fp(g, 2, a2); ld64_fp(g, 3, a3)
+  call_rt(g, RT_POLL)

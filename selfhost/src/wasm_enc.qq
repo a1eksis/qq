@@ -1,0 +1,236 @@
+/// Binary WebAssembly 32-bit section, LEB128, signature, opcode, and runtime-helper encoder.
+
+// Value & block types
+I32 = 0x7f; I64 = 0x7e; F64 = 0x7c; FUNCREF = 0x70; VOID = 0x40
+
+// Fixed memory layout, global indices, and trap codes
+RODATA_BASE = 0x1000; STACK_SIZE = 4194304; PAGE_SIZE = 65536
+GLOB_SP = 0; GLOB_ERR = 1; GLOB_HP = 2; GLOB_FL = 3
+TRAP_DIV0 = 0x10; TRAP_UNHANDLED = 0x11; TRAP_OOM = 0x12
+
+// Section IDs
+SEC_TYPE = 1; SEC_IMPORT = 2; SEC_FUNC = 3; SEC_TABLE = 4; SEC_MEM = 5
+SEC_GLOBAL = 6; SEC_EXPORT = 7; SEC_ELEM = 9; SEC_CODE = 10; SEC_DATA = 11
+
+// Host runtime import slots
+RT_PUTS = 0; RT_EPUTS = 1; RT_PRINT_U = 2; RT_PRINT_I = 3; RT_PRINT_F = 4
+RT_EXIT = 5; RT_WRITE_FD = 6; RT_READ_FD = 7; RT_OPEN_FD = 8; RT_CLOSE_FD = 9
+RT_FILE_SIZE = 10; RT_FILE_EXISTS = 11; RT_REMOVE_FILE = 12; RT_MKDIR = 13; RT_CHMOD_EXEC = 14
+RT_ARGS_LEN = 15; RT_ARG_PTR = 16; RT_ARG_LEN = 17; RT_RUN_PROC = 18; RT_GETENV = 19; RT_CLOCK_NS = 20
+RT_PATH_KIND = 21; RT_READ_DIR = 22; RT_RENAME = 23; RT_REMOVE_DIR = 24; RT_REAL_PATH = 25; RT_GET_PID = 26
+RT_SYS_RANDOM = 27; RT_COUNT = 28
+
+// Control & variable opcodes
+UNREACHABLE = 0x00; BLOCK = 0x02; LOOP = 0x03; IF = 0x04; ELSE = 0x05
+END = 0x0b; BR = 0x0c; BR_IF = 0x0d; RET = 0x0f
+CALL = 0x10; CALL_IND = 0x11; DROP = 0x1a; SELECT = 0x1b
+LGET = 0x20; LSET = 0x21; LTEE = 0x22; GGET = 0x23; GSET = 0x24
+
+// Memory & constant opcodes
+I32_LD = 0x28; I64_LD = 0x29; I32_LD8_U = 0x2d
+I64_LD8_S = 0x30; I64_LD8_U = 0x31; I64_LD16_S = 0x32; I64_LD16_U = 0x33
+I64_LD32_S = 0x34; I64_LD32_U = 0x35
+I32_ST = 0x36; I64_ST = 0x37; I64_ST8 = 0x3c; I64_ST16 = 0x3d; I64_ST32 = 0x3e
+MEM_SIZE = 0x3f; MEM_GROW = 0x40
+I32_CONST = 0x41; I64_CONST = 0x42
+
+// Comparison opcodes
+I32_EQZ = 0x45; I32_EQ = 0x46; I32_NE = 0x47; I32_LT_S = 0x48; I32_LT_U = 0x49
+I32_GT_U = 0x4b; I32_GE_U = 0x4f
+I64_EQZ = 0x50; I64_EQ = 0x51; I64_NE = 0x52; I64_LT_S = 0x53; I64_LT_U = 0x54
+I64_GT_S = 0x55; I64_GT_U = 0x56; I64_LE_S = 0x57; I64_LE_U = 0x58
+I64_GE_S = 0x59; I64_GE_U = 0x5a
+F32_EQ = 0x5b; F32_NE = 0x5c; F32_LT = 0x5d; F32_GT = 0x5e; F32_LE = 0x5f; F32_GE = 0x60
+F64_EQ = 0x61; F64_NE = 0x62; F64_LT = 0x63; F64_GT = 0x64; F64_LE = 0x65; F64_GE = 0x66
+
+// Numeric & conversion opcodes
+I32_ADD = 0x6a; I32_SUB = 0x6b; I32_MUL = 0x6c; I32_AND = 0x71; I32_OR = 0x72; I32_SHL = 0x74; I32_SHR_U = 0x76
+I64_CLZ = 0x79; I64_CTZ = 0x7a; I64_POPCNT = 0x7b
+I64_ADD = 0x7c; I64_SUB = 0x7d; I64_MUL = 0x7e; I64_DIV_S = 0x7f; I64_DIV_U = 0x80
+I64_REM_S = 0x81; I64_REM_U = 0x82; I64_AND = 0x83; I64_OR = 0x84; I64_XOR = 0x85
+I64_SHL = 0x86; I64_SHR_S = 0x87; I64_SHR_U = 0x88
+F32_NEG = 0x8c; F32_ADD = 0x92; F32_SUB = 0x93; F32_MUL = 0x94; F32_DIV = 0x95
+F64_NEG = 0x9a; F64_ADD = 0xa0; F64_SUB = 0xa1; F64_MUL = 0xa2; F64_DIV = 0xa3
+I32_WRAP = 0xa7; I64_SEXT32 = 0xac; I64_ZEXT32 = 0xad
+F32_CVT_S = 0xb4; F32_CVT_U = 0xb5; F32_DEMOTE = 0xb6
+F64_CVT_S = 0xb9; F64_CVT_U = 0xba; F64_PROMOTE = 0xbb
+I32_REINT_F32 = 0xbc; I64_REINT_F64 = 0xbd; F32_REINT_I32 = 0xbe; F64_REINT_I64 = 0xbf
+I64_EXT8_S = 0xc2; I64_EXT16_S = 0xc3; I64_EXT32_S = 0xc4
+TRUNC_SAT_F32_S = 0x04; TRUNC_SAT_F32_U = 0x05; TRUNC_SAT_F64_S = 0x06; TRUNC_SAT_F64_U = 0x07
+
+struct SigTab: sp pool.Pool, keys Vec<str>, m map.StrMap
+
+sig_new() SigTab: SigTab{sp=pool.pool_new() keys=vec.new<str>() m=map.str_new()}
+sig_close(st *SigTab) uses alloc { st.keys.close(); st.m.close(); st.sp.close() }
+
+_sig_intern(st *SigTab, raw *Buf) uint:
+ s = raw.as_str()
+ if id = st.m.get(s) { raw.close(); return id }
+ id = st.keys.len; k = st.sp.dup(s); st.keys.push(k); st.m.set(k, id); raw.close(); id
+
+sig_i64(st *SigTab, np uint, has_ret bool) uint uses alloc mem:
+ b = str.buf_with_cap(np + 6); b.push_byte(0x60); uleb(&b, np)
+ for _i..np: b.push_byte(I64 as byte)
+ if has_ret { b.push_byte(1); b.push_byte(I64 as byte) } else: b.push_byte(0)
+ _sig_intern(st, &b)
+
+sig_code(st *SigTab, c uint) uint uses alloc mem:
+ b = str.buf_with_cap(10); b.push_byte(0x60)
+ i3 = I32 as byte; i6 = I64 as byte; f6 = F64 as byte
+ if c == 0 { b.push_byte(2); b.push_byte(i3); b.push_byte(i3); b.push_byte(0) }
+ elif c == 1 { b.push_byte(1); b.push_byte(i6); b.push_byte(0) }
+ elif c == 2 { b.push_byte(1); b.push_byte(f6); b.push_byte(0) }
+ elif c == 3 { b.push_byte(3); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(1); b.push_byte(i3) }
+ elif c == 4 { b.push_byte(4); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(1); b.push_byte(i3) }
+ elif c == 5 { b.push_byte(1); b.push_byte(i3); b.push_byte(1); b.push_byte(i3) }
+ elif c == 6 { b.push_byte(1); b.push_byte(i3); b.push_byte(1); b.push_byte(i6) }
+ elif c == 7 { b.push_byte(2); b.push_byte(i3); b.push_byte(i3); b.push_byte(1); b.push_byte(i3) }
+ elif c == 8 { b.push_byte(0); b.push_byte(1); b.push_byte(i3) }
+ elif c == 9 { b.push_byte(0); b.push_byte(1); b.push_byte(i6) }
+ elif c == 10 { b.push_byte(1); b.push_byte(i3); b.push_byte(0) }
+ elif c == 12 { b.push_byte(2); b.push_byte(i6); b.push_byte(i6); b.push_byte(1); b.push_byte(i3) }
+ else { b.push_byte(3); b.push_byte(i6); b.push_byte(i6); b.push_byte(i3); b.push_byte(1); b.push_byte(i6) }
+ _sig_intern(st, &b)
+
+rt_name(r uint) str:
+ match r:
+  RT_PUTS: "print_str"
+  RT_EPUTS: "eprint_str"
+  RT_PRINT_U: "print_u64"
+  RT_PRINT_I: "print_i64"
+  RT_PRINT_F: "print_f64"
+  RT_EXIT: "exit"
+  RT_WRITE_FD: "write_fd"
+  RT_READ_FD: "read_fd"
+  RT_OPEN_FD: "open_fd"
+  RT_CLOSE_FD: "close_fd"
+  RT_FILE_SIZE: "file_size"
+  RT_FILE_EXISTS: "file_exists"
+  RT_REMOVE_FILE: "remove_file"
+  RT_MKDIR: "mkdir"
+  RT_CHMOD_EXEC: "chmod_exec"
+  RT_ARGS_LEN: "args_len"
+  RT_ARG_PTR: "arg_ptr"
+  RT_ARG_LEN: "arg_len"
+  RT_RUN_PROC: "run_proc"
+  RT_GETENV: "getenv"
+  RT_CLOCK_NS: "clock_ns"
+  RT_PATH_KIND: "path_kind"
+  RT_READ_DIR: "read_dir"
+  RT_RENAME: "rename_path"
+  RT_REMOVE_DIR: "remove_dir"
+  RT_REAL_PATH: "real_path"
+  RT_GET_PID: "get_pid"
+  _: "sys_random"
+
+rt_sc(r uint) uint:
+ if r <= RT_EPUTS: 0
+ elif r <= RT_PRINT_I || r == RT_EXIT: 1
+ elif r == RT_PRINT_F: 2
+ elif r == RT_WRITE_FD || r == RT_READ_FD || r == RT_RUN_PROC || r == RT_GETENV || r == RT_READ_DIR || r == RT_REAL_PATH: 3
+ elif r == RT_OPEN_FD || r == RT_RENAME: 4
+ elif r == RT_CLOSE_FD || r == RT_ARG_PTR || r == RT_ARG_LEN: 5
+ elif r == RT_FILE_SIZE: 6
+ elif (r >= RT_FILE_EXISTS && r <= RT_CHMOD_EXEC) || r == RT_PATH_KIND || r == RT_REMOVE_DIR || r == RT_SYS_RANDOM: 7
+ elif r == RT_ARGS_LEN || r == RT_GET_PID: 8
+ else: 9
+
+op(b *Buf, c uint) uses alloc: b.push_byte(c as byte)
+
+uleb(b *Buf, v uint) uses alloc:
+ x = v
+ while true:
+  bt = x & 0x7f; x >>= 7
+  if x != 0: b.push_byte((bt | 0x80) as byte) else { b.push_byte(bt as byte); return }
+
+sleb(b *Buf, v int) uses alloc:
+ x = v
+ while true:
+  bt = (x as uint) & 0x7f; x >>= 7 as int
+  if (x == (0 as int) && (bt & 0x40) == 0) || (x == (-1 as int) && (bt & 0x40) != 0) { b.push_byte(bt as byte); return }
+  b.push_byte((bt | 0x80) as byte)
+
+f32(b *Buf, bits uint) uses alloc { for i..4: b.push_byte(((bits >> (i * 8)) & 0xff) as byte) }
+f64(b *Buf, bits uint) uses alloc { f32(b, bits); f32(b, bits >> 32) }
+put_str(b *Buf, s str) uses alloc mem { uleb(b, s.len); b.push(s) }
+put_header(b *Buf) uses alloc { b.push_byte(0); b.push_byte(0x61); b.push_byte(0x73); b.push_byte(0x6d); b.push_byte(1); b.push_byte(0); b.push_byte(0); b.push_byte(0) }
+section(out *Buf, id uint, payload *Buf) uses alloc mem { out.push_byte(id as byte); uleb(out, payload.len); out.push(payload.as_str()) }
+put_body(sec *Buf, body *Buf) uses alloc mem { uleb(sec, body.len); sec.push(body.as_str()) }
+put_exp(sec *Buf, nm str, k, idx uint) uses alloc mem { put_str(sec, nm); sec.push_byte(k as byte); uleb(sec, idx) }
+i32c(b *Buf, v int) uses alloc { b.push_byte(I32_CONST as byte); sleb(b, (v as i32) as int) }
+i32c_u(b *Buf, v uint) uses alloc { b.push_byte(I32_CONST as byte); sleb(b, (v as i32) as int) }
+i64c(b *Buf, v uint) uses alloc { b.push_byte(I64_CONST as byte); sleb(b, v as int) }
+lget(b *Buf, i uint) uses alloc { b.push_byte(LGET as byte); uleb(b, i) }
+lset(b *Buf, i uint) uses alloc { b.push_byte(LSET as byte); uleb(b, i) }
+ltee(b *Buf, i uint) uses alloc { b.push_byte(LTEE as byte); uleb(b, i) }
+gget(b *Buf, i uint) uses alloc { b.push_byte(GGET as byte); uleb(b, i) }
+gset(b *Buf, i uint) uses alloc { b.push_byte(GSET as byte); uleb(b, i) }
+br(b *Buf, d uint) uses alloc { b.push_byte(BR as byte); uleb(b, d) }
+br_if(b *Buf, d uint) uses alloc { b.push_byte(BR_IF as byte); uleb(b, d) }
+call(b *Buf, i uint) uses alloc { b.push_byte(CALL as byte); uleb(b, i) }
+call_ind(b *Buf, tid uint) uses alloc { b.push_byte(CALL_IND as byte); uleb(b, tid); b.push_byte(0) }
+mem_op(b *Buf, oc, align, off uint) uses alloc { b.push_byte(oc as byte); uleb(b, align); uleb(b, off) }
+mem_copy(b *Buf) uses alloc { b.push_byte(0xfc); b.push_byte(0x0a); b.push_byte(0); b.push_byte(0) }
+mem_fill(b *Buf) uses alloc { b.push_byte(0xfc); b.push_byte(0x0b); b.push_byte(0) }
+mem_size(b *Buf) uses alloc { b.push_byte(MEM_SIZE as byte); b.push_byte(0) }
+mem_grow(b *Buf) uses alloc { b.push_byte(MEM_GROW as byte); b.push_byte(0) }
+trunc_sat(b *Buf, sub uint) uses alloc { b.push_byte(0xfc); uleb(b, sub) }
+mut_i32_global(sec *Buf, init uint) uses alloc { sec.push_byte(I32 as byte); sec.push_byte(1); i32c_u(sec, init); sec.push_byte(END as byte) }
+if_oom(b *Buf, trap_fn uint) uses alloc { op(b, IF); op(b, VOID); i32c_u(b, TRAP_OOM); call(b, trap_fn); op(b, UNREACHABLE); op(b, END) }
+
+emit_last_err(sec *Buf) uses alloc mem { b = str.buf_with_cap(6); b.push_byte(0); gget(&b, GLOB_ERR); op(&b, END); put_body(sec, &b); b.close() }
+emit_chk_idx_fn(sec *Buf, trap_fn uint) uses alloc mem:
+ b = str.buf_with_cap(20); b.push_byte(0)
+ lget(&b, 0); lget(&b, 1); op(&b, I64_GE_U)
+ op(&b, IF); op(&b, VOID); i32c(&b, 5 as int); call(&b, trap_fn); op(&b, UNREACHABLE); op(&b, END)
+ lget(&b, 0); op(&b, I32_WRAP); op(&b, END); put_body(sec, &b); b.close()
+
+emit_alloc(sec *Buf, trap_fn uint, has_fl bool) uses alloc mem:
+ // (sz: i32) -> i32; locals 1:asz, 2:cur, 3:prev, 4:next, 5:need
+ b = str.buf_with_cap(128); b.push_byte(1); b.push_byte(5); b.push_byte(I32 as byte)
+ lget(&b, 0); i32c_u(&b, 0x7fffffe0); op(&b, I32_GT_U); if_oom(&b, trap_fn)
+ lget(&b, 0); i32c(&b, 15 as int); op(&b, I32_ADD); i32c(&b, -16 as int); op(&b, I32_AND); ltee(&b, 1)
+ op(&b, I32_EQZ); op(&b, IF); op(&b, VOID); i32c(&b, 16 as int); lset(&b, 1); op(&b, END)
+ if has_fl:
+  gget(&b, GLOB_FL); lset(&b, 2); i32c(&b, 0 as int); lset(&b, 3)
+  op(&b, BLOCK); op(&b, VOID); op(&b, LOOP); op(&b, VOID)
+  lget(&b, 2); op(&b, I32_EQZ); br_if(&b, 1)
+  lget(&b, 2); mem_op(&b, I32_LD, 0, 0); lget(&b, 1); op(&b, I32_GE_U); op(&b, IF); op(&b, VOID)
+  lget(&b, 3); op(&b, I32_EQZ); op(&b, IF); op(&b, VOID)
+  lget(&b, 2); mem_op(&b, I32_LD, 0, 4); gset(&b, GLOB_FL)
+  op(&b, ELSE); lget(&b, 3); lget(&b, 2); mem_op(&b, I32_LD, 0, 4); mem_op(&b, I32_ST, 0, 4); op(&b, END)
+  lget(&b, 2); i32c(&b, 16 as int); op(&b, I32_ADD); op(&b, RET); op(&b, END)
+  lget(&b, 2); lset(&b, 3); lget(&b, 2); mem_op(&b, I32_LD, 0, 4); lset(&b, 2)
+  br(&b, 0); op(&b, END); op(&b, END)
+ gget(&b, GLOB_HP); ltee(&b, 2); lget(&b, 1); i32c(&b, 16 as int); op(&b, I32_ADD); op(&b, I32_ADD); ltee(&b, 4)
+ lget(&b, 2); op(&b, I32_LT_U); lget(&b, 4); i32c(&b, -65536 as int); op(&b, I32_GT_U); op(&b, I32_OR); if_oom(&b, trap_fn)
+ lget(&b, 4); i32c_u(&b, 65535); op(&b, I32_ADD); i32c(&b, 16 as int); op(&b, I32_SHR_U); ltee(&b, 5)
+ mem_size(&b); op(&b, I32_GT_U); op(&b, IF); op(&b, VOID)
+ lget(&b, 5); mem_size(&b); op(&b, I32_SUB); mem_grow(&b); i32c(&b, -1 as int); op(&b, I32_EQ); if_oom(&b, trap_fn)
+ op(&b, END); lget(&b, 2); lget(&b, 1); mem_op(&b, I32_ST, 0, 0); lget(&b, 4); gset(&b, GLOB_HP)
+ lget(&b, 2); i32c(&b, 16 as int); op(&b, I32_ADD); op(&b, END); put_body(sec, &b); b.close()
+
+emit_free(sec *Buf) uses alloc mem:
+ b = str.buf_with_cap(32); b.push_byte(0)
+ lget(&b, 0); op(&b, I32_EQZ); op(&b, IF); op(&b, VOID); op(&b, RET); op(&b, END)
+ lget(&b, 0); i32c(&b, 16 as int); op(&b, I32_SUB); gget(&b, GLOB_FL); mem_op(&b, I32_ST, 0, 4)
+ lget(&b, 0); i32c(&b, 16 as int); op(&b, I32_SUB); gset(&b, GLOB_FL); op(&b, END); put_body(sec, &b); b.close()
+
+emit_realloc(sec *Buf, af, ff uint) uses alloc mem:
+ b = str.buf_with_cap(64); b.push_byte(1); b.push_byte(2); b.push_byte(I32 as byte)
+ lget(&b, 0); op(&b, I32_EQZ); op(&b, IF); op(&b, VOID); lget(&b, 1); call(&b, af); op(&b, RET); op(&b, END)
+ lget(&b, 0); i32c(&b, 16 as int); op(&b, I32_SUB); mem_op(&b, I32_LD, 0, 0); ltee(&b, 2)
+ lget(&b, 1); op(&b, I32_GE_U); op(&b, IF); op(&b, VOID); lget(&b, 0); op(&b, RET); op(&b, END)
+ lget(&b, 1); call(&b, af); ltee(&b, 3); lget(&b, 0); lget(&b, 2); mem_copy(&b)
+ lget(&b, 0); call(&b, ff); lget(&b, 3); op(&b, END); put_body(sec, &b); b.close()
+
+emit_str_eq(sec *Buf) uses alloc mem:
+ b = str.buf_with_cap(64); b.push_byte(1); b.push_byte(1); b.push_byte(I32 as byte)
+ lget(&b, 1); lget(&b, 3); op(&b, I32_NE); op(&b, IF); op(&b, VOID); i32c(&b, 0 as int); op(&b, RET); op(&b, END)
+ op(&b, BLOCK); op(&b, VOID); op(&b, LOOP); op(&b, VOID)
+ lget(&b, 4); lget(&b, 1); op(&b, I32_GE_U); br_if(&b, 1)
+ lget(&b, 0); lget(&b, 4); op(&b, I32_ADD); mem_op(&b, I32_LD8_U, 0, 0)
+ lget(&b, 2); lget(&b, 4); op(&b, I32_ADD); mem_op(&b, I32_LD8_U, 0, 0)
+ op(&b, I32_NE); op(&b, IF); op(&b, VOID); i32c(&b, 0 as int); op(&b, RET); op(&b, END)
+ lget(&b, 4); i32c(&b, 1 as int); op(&b, I32_ADD); lset(&b, 4); br(&b, 0)
+ op(&b, END); op(&b, END); i32c(&b, 1 as int); op(&b, END); put_body(sec, &b); b.close()

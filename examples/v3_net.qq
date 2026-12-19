@@ -1,0 +1,53 @@
+/// Loopback TCP + cooperative async reactor test.
+
+import std/net
+import std/sync
+import std/async
+
+struct Srv:
+ ln net.TcpListener
+ ok bool
+
+_echo_server(raw uint):
+ s = raw as *Srv
+ use c = s.ln.accept() !_: return
+ buf byte[64]
+ n = c.read(buf.ptr, 64) !_: return
+ if n > 0:
+  c.write_all(buf.ptr, n) !_: return
+  s.ok = true
+
+test "tcp loopback echo":
+ ln = net.listen("127.0.0.1", 0) !_: trap()
+ port = ln.port() !_: trap()
+ assert(port > 0)
+ srv = Srv{=ln}
+ th = sync.spawn(_echo_server, (&srv) as uint) !_: trap()
+ use cli = net.connect("127.0.0.1", port) !_: trap()
+ msg = "ping-qq"
+ cli.write_all(msg.ptr, msg.len) !_: trap()
+ buf byte[64]
+ n = cli.read(buf.ptr, 64) !_: trap()
+ assert(n == msg.len && buf[..n] as str == msg)
+ _=th.join()
+ srv.ln.close()
+ assert(srv.ok)
+
+struct AsyncCnt:
+ step uint
+ sum uint
+
+_tick(raw uint) async.Step uses mem:
+ c = raw as *AsyncCnt
+ c.sum += c.step
+ c.step++
+ if c.step <= 5: async.ready() else: async.done()
+
+test "async cooperative runtime":
+ use rt = async.runtime()
+ c1 = AsyncCnt{step=1}
+ c2 = AsyncCnt{step=1}
+ rt.spawn(_tick, (&c1) as uint)
+ rt.spawn(_tick, (&c2) as uint)
+ rt.run() !_: trap()
+ assert(c1.sum == 15 && c2.sum == 15)

@@ -1,0 +1,497 @@
+use super::collect::*;
+use super::fx::*;
+use super::*;
+use crate::mir::sanitize_name;
+
+pub(super) struct InferInput<'a> { pub arena: &'a Arena, pub tparams: &'a [String], pub params: &'a [Param], pub args: &'a [CallArg], pub arg_tys: &'a [TyId], pub ret_exp: Option<(&'a TypeExpr, TyId)> }
+
+impl Checker<'_> {
+    pub(super) fn flush_pending_mono(&mut self, arena: &mut Arena) {
+        if self.pending_mono.is_empty() { return; }
+        for pm in std::mem::take(&mut self.pending_mono) {
+            let (reqs, ens, body) = (self.clone_exprs(arena, &pm.reqs, pm.mi, &pm.subst), self.clone_exprs(arena, &pm.ens, pm.mi, &pm.subst), self.clone_stmts(arena, &pm.body, pm.mi, &pm.subst));
+            let defs = std::mem::take(&mut self.fns[pm.fid.0 as usize].defaults);
+            if !defs.is_empty() { self.fns[pm.fid.0 as usize].defaults = defs.into_iter().map(|d| d.map(|e| self.clone_expr(arena, e, pm.mi, &pm.subst))).collect(); }
+            let slot = &mut self.fn_bodies[pm.fid.0 as usize]; (slot.2, slot.3, slot.4) = (reqs, ens, body);
+        }
+        self.expr_ty.resize(arena.exprs.len(), NO_TY); self.expr_has_err.resize(arena.exprs.len(), false);
+    }
+
+    pub(super) fn step_mono_types_from(&mut self, min_s: usize, min_e: usize, report: bool) -> bool {
+        if self.mono_structs.is_empty() && self.mono_enums.is_empty() { return false; }
+        let mut changed = false;
+        let mut slist: Vec<_> = self.mono_structs.iter().filter(|(_, v)| v.0 as usize >= min_s).map(|(k, &v)| (v, k.clone())).collect();
+        slist.sort_by_key(|(id, _)| id.0);
+        let prev = self.mono_depth;
+        for (sid, (mi, name, args)) in slist {
+            if let Some(t) = self.generic_structs[mi].get(&name).cloned() {
+                self.mono_depth = u32::from(self.ty_mono_depth.get(&TypeNode::Struct(sid)).copied().unwrap_or(0));
+                let s = Self::make_subst(&t.type_params, &args);
+                let rep = report && self.reported_gen_sigs.insert((mi, format!("s:{}", sid.0)));
+                changed |= self.layout_struct(sid, mi, &t.fields, Some(&s), rep);
+            }
+        }
+        let mut elist: Vec<_> = self.mono_enums.iter().filter(|(_, v)| v.0 as usize >= min_e).map(|(k, &v)| (v, k.clone())).collect();
+        elist.sort_by_key(|(id, _)| id.0);
+        for (eid, (mi, name, args)) in elist {
+            if let Some(t) = self.generic_enums[mi].get(&name).cloned() {
+                self.mono_depth = u32::from(self.ty_mono_depth.get(&TypeNode::Enum(eid)).copied().unwrap_or(0));
+                let s = Self::make_subst(&t.type_params, &args);
+                let rep = report && self.reported_gen_sigs.insert((mi, format!("e:{}", eid.0)));
+                changed |= self.layout_enum(eid, mi, &t.variants, Some(&s), rep);
+            }
+        }
+        self.mono_depth = prev;
+        changed
+    }
+
+    pub(super) fn check_type_cycles(&mut self) {
+        let mut color = FxMap::default();
+        for i in 0..self.types.structs.len() { self.dfs_type(TypeNode::Struct(StructId(i as u32)), &mut color); }
+        for i in 0..self.types.enums.len() { self.dfs_type(TypeNode::Enum(EnumId(i as u32)), &mut color); }
+    }
+
+    fn dfs_type(&mut self, node: TypeNode, color: &mut FxMap<TypeNode, u8>) {
+        match color.get(&node).copied().unwrap_or(0) {
+            1 => {
+                if self.reported_cycles.insert(node) {
+                    let (name, span) = match node {
+                        TypeNode::Struct(s) => (self.types.structs[s.0 as usize].name.clone(), self.struct_spans[s.0 as usize]),
+                        TypeNode::Enum(e) => (self.types.enums[e.0 as usize].name.clone(), self.enum_spans[e.0 as usize]),
+                    };
+                    self.diags.error("E117", span, format!("recursive by-value type '{name}'"));
+                }
+                return;
+            }
+            2 => return,
+            _ => {}
+        }
+        color.insert(node, 1);
+        let mut deps = Vec::new();
+        match node {
+            TypeNode::Struct(s) => for f in &self.types.structs[s.0 as usize].fields { self.collect_val_deps(f.ty, &mut deps); },
+            TypeNode::Enum(e) => for v in &self.types.enums[e.0 as usize].variants { for f in &v.fields { self.collect_val_deps(f.1, &mut deps); } },
+        }
+        for d in deps { self.dfs_type(d, color); }
+        color.insert(node, 2);
+    }
+
+    fn collect_val_deps(&self, ty: TyId, out: &mut Vec<TypeNode>) {
+        match *self.types.get(ty) {
+            Ty::Struct(s) => out.push(TypeNode::Struct(s)),
+            Ty::Enum(e) => out.push(TypeNode::Enum(e)),
+            Ty::Array { inner, .. } | Ty::Opt(inner) => self.collect_val_deps(inner, out),
+            _ => {}
+        }
+    }
+
+    pub(super) fn make_subst(params: &[String], args: &[TyId]) -> FxMap<String, TyId> {
+        params.iter().zip(args.iter().copied()).map(|(p, a)| (p.clone(), a)).collect()
+    }
+
+    pub(super) fn push_struct_shell(&mut self, mi: usize, name: String, packed: bool, origin: Option<MonoKey>, span: Span) -> StructId {
+        let id = StructId(self.types.structs.len() as u32);
+        self.types.structs.push(StructInfo {
+            module: mi, name: name.clone(), generic_origin: origin, packed,
+            fields: Vec::new(), layout: Layout { size: 0, align: 1 },
+        });
+        self.struct_map[mi].insert(name, id);
+        self.struct_spans.push(span);
+        self.method_map.push(FxMap::default());
+        id
+    }
+
+    pub(super) fn push_enum_shell(&mut self, mi: usize, name: String, variants: &[EnumVariant], span: Span) -> EnumId {
+        let id = EnumId(self.types.enums.len() as u32);
+        let is_tagged = variants.iter().any(|v| !v.fields.is_empty());
+        let vinfos = variants.iter().map(|v| EnumVariantInfo { name: v.name.clone(), fields: Vec::new() }).collect();
+        self.types.enums.push(EnumInfo { module: mi, name: name.clone(), generic_origin: None, variants: vinfos, is_tagged, layout: Layout { size: 4, align: 4 } });
+        self.enum_map[mi].insert(name, id);
+        self.enum_spans.push(span);
+        id
+    }
+
+    pub(super) fn build_fn_sig(&mut self, id: FnId, mi: usize, recv: Option<StructId>, name: String, f: &FnDecl, subst: Option<&FxMap<String, TyId>>) -> FnSig {
+        let report = subst.is_none() || self.reported_gen_sigs.insert((mi, format!("f:{}", id.0)));
+        let params = f.params.iter().map(|p| (p.name.clone(), self.resolve_type_impl(mi, &p.ty, p.span, subst, report), p.use_fields)).collect();
+        let (ret, ret_inferred) = f.ret.as_ref().map_or((self.types.void, true), |t| (self.resolve_type_impl(mi, t, f.span, subst, report), false));
+        self.record_header(id, mi, f);
+        let errs_explicit = f.err_set.as_ref().map(|e| self.resolve_err_set(mi, e, f.span, true, report));
+        let (errs, declared_effects) = (errs_explicit.clone().unwrap_or_default(), self.parse_effects(&f.effects, f.span, report));
+        let defaults = super::defaults::extract_param_defaults(f);
+        FnSig { id, module: mi, recv, recv_enum: None, name, params, defaults, ret, ret_inferred, fallible: f.fallible || errs_explicit.is_some(), errs_explicit, errs, declared_effects, inferred_effects: Effects::EMPTY, is_test: false, is_private: f.name.starts_with('_'), has_trust: false, has_arena_trust: false, trust_blocks: 0, doc: f.doc.clone(), span: f.span }
+    }
+
+    pub(super) fn resolve_type_ctx(&mut self, ctx: &FnCtx, te: &TypeExpr, span: Span) -> TyId {
+        let subst = (!ctx.type_subst.is_empty()).then_some(&ctx.type_subst);
+        self.resolve_type_impl(ctx.module, te, span, subst, ctx.report)
+    }
+
+    #[inline]
+    pub(super) fn resolve_local_type(&mut self, mi: usize, name: &str) -> Option<TyId> {
+        self.types.scalar_by_name(name).or_else(|| self.lookup_user_type(mi, name))
+    }
+
+    #[inline]
+    pub(super) fn lookup_user_type(&mut self, mi: usize, name: &str) -> Option<TyId> {
+        if let Some(&sid) = self.struct_map[mi].get(name) { return Some(self.types.intern(Ty::Struct(sid))); }
+        if let Some(&eid) = self.enum_map[mi].get(name) { return Some(self.types.intern(Ty::Enum(eid))); }
+        self.iface_map[mi].get(name).copied().map(|iid| self.types.intern(Ty::Iface(iid)))
+    }
+
+    pub(super) fn resolve_type_impl(&mut self, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool) -> TyId {
+        match te {
+            TypeExpr::Void => self.types.void,
+            TypeExpr::Named(n) => {
+                if let Some(s) = subst && let Some(&t) = s.get(n) { return t; }
+                match self.resolve_unqual_type(mi, n, span, report) {
+                    Ok(Some(ty)) => ty,
+                    Err(()) => self.types.error,
+                    Ok(None) => { if report { self.diags.error("E102", span, format!("unknown type '{n}'")); } self.types.error }
+                }
+            }
+            TypeExpr::Qual(m, n) => {
+                if let Some(tmi) = self.lookup_module(mi, m) && let Some(ty) = self.lookup_user_type(tmi, n) {
+                    let from_subst = subst.is_some_and(|s| s.values().any(|&v| v == ty));
+                    if !from_subst && !n.contains('$') { self.check_privacy(mi, tmi, n, span, report); }
+                    return ty;
+                }
+                if report { self.diags.error("E102", span, format!("unknown type '{m}.{n}'")); }
+                self.types.error
+            }
+            TypeExpr::Generic { module, name, args } => {
+                let tmi = match module {
+                    Some(m) => match self.lookup_module(mi, m) {
+                        Some(t) => t,
+                        None => { if report { self.diags.error("E102", span, format!("unknown type '{m}.{name}'")); } return self.types.error; }
+                    },
+                    None => if self.has_generic_type(mi, name) { mi } else {
+                        match self.resolve_imported_mod(mi, name, span, report, Self::has_generic_type) {
+                            Ok(Some(t)) => t,
+                            Ok(None) => self.resolve_prelude_mod(mi, name, Self::has_generic_type).unwrap_or(mi),
+                            Err(()) => return self.types.error,
+                        }
+                    },
+                };
+                let rargs: Vec<TyId> = args.iter().map(|a| self.resolve_type_impl(mi, a, span, subst, report)).collect();
+                if self.generic_structs[tmi].contains_key(name) {
+                    self.check_privacy(mi, tmi, name, span, report);
+                    self.instantiate_struct(tmi, name, &rargs, span, report).map_or(self.types.error, |sid| self.types.intern(Ty::Struct(sid)))
+                } else if self.generic_enums[tmi].contains_key(name) {
+                    self.check_privacy(mi, tmi, name, span, report);
+                    self.instantiate_enum(tmi, name, &rargs, span, report).map_or(self.types.error, |eid| self.types.intern(Ty::Enum(eid)))
+                } else {
+                    if report { self.diags.error("E102", span, format!("unknown generic type '{name}'")); }
+                    self.types.error
+                }
+            }
+            TypeExpr::Ptr { is_const, inner } => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.ptr(*is_const, it) }
+            TypeExpr::Slice(inner) => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.slice(it) }
+            TypeExpr::Opt(inner) => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.opt(it) }
+            TypeExpr::Array { inner, len } => {
+                let it = self.resolve_type_impl(mi, inner, span, subst, report);
+                let n = match len {
+                    ArrayLen::Lit(v) => *v,
+                    ArrayLen::Const(cn) => match self.lookup_const_val(mi, cn, span, report) {
+                        Ok(Some((_, raw, _))) => raw,
+                        Err(()) => 0,
+                        Ok(None) => { if report { self.diags.error("E108", span, format!("unknown array length constant '{cn}'")); } 0 }
+                    },
+                };
+                let esz = self.types.layout(it).size;
+                if it != self.types.error && esz.checked_mul(n).is_none_or(|s| s > MAX_TYPE_BYTES) {
+                    if report { self.diags.error("E117", span, "array type exceeds maximum size of 1 GiB"); }
+                    return self.types.array(it, 0);
+                }
+                self.types.array(it, n)
+            }
+            TypeExpr::FnPtr { params, ret } => { let ps = params.iter().map(|p| self.resolve_type_impl(mi, p, span, subst, report)).collect(); let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(mi, r, span, subst, report)); self.types.fn_ptr(ps, rt) }
+            TypeExpr::Closure { params, ret, effects } => {
+                let ps = params.iter().map(|p| self.resolve_type_impl(mi, p, span, subst, report)).collect();
+                let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(mi, r, span, subst, report));
+                let ef = effects.iter().fold(Effects::EMPTY, |a, e| Effects::from_name(e).map_or(a, |b| a.union(b)));
+                self.types.closure(ps, rt, ef)
+            }
+            TypeExpr::Tuple(elems) => { let es: Vec<TyId> = elems.iter().map(|e| self.resolve_type_impl(mi, e, span, subst, report)).collect(); self.intern_tuple(&es, span) }
+        }
+    }
+
+    pub(super) fn pad_type_args(&mut self, name: &str, params: &[String], args: &[TyId], span: Span, report: bool) -> Vec<TyId> {
+        if report && args.len() != params.len() {
+            self.diags.error("E111", span, format!("'{name}' expects {} type argument(s), got {}", params.len(), args.len()));
+        }
+        let mut out = args.to_vec();
+        out.resize(params.len(), self.types.error);
+        out
+    }
+
+    pub(super) fn instantiate_struct(&mut self, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<StructId> {
+        let tmpl = self.generic_structs[tmpl_mod][name].clone();
+        let args = self.pad_type_args(name, &tmpl.type_params, args, span, report);
+        let key = (tmpl_mod, name.to_string(), args.clone());
+        if let Some(&sid) = self.mono_structs.get(&key) { return Some(sid); }
+        if !self.check_mono_limit(&args, span, report) { return None; }
+        let mangled = self.try_mangle(name, &args, span, report)?;
+        let sid = self.push_struct_shell(tmpl_mod, mangled, tmpl.packed, Some(key.clone()), tmpl.span);
+        self.mono_structs.insert(key, sid);
+        self.mono_depth += 1;
+        self.ty_mono_depth.insert(TypeNode::Struct(sid), self.mono_depth as u16);
+        let subst = Self::make_subst(&tmpl.type_params, &args);
+        self.layout_struct(sid, tmpl_mod, &tmpl.fields, Some(&subst), report);
+        self.mono_depth -= 1;
+        Some(sid)
+    }
+
+    pub(super) fn instantiate_enum(&mut self, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<EnumId> {
+        let tmpl = self.generic_enums[tmpl_mod][name].clone();
+        let args = self.pad_type_args(name, &tmpl.type_params, args, span, report);
+        let key = (tmpl_mod, name.to_string(), args.clone());
+        if let Some(&eid) = self.mono_enums.get(&key) { return Some(eid); }
+        if !self.check_mono_limit(&args, span, report) { return None; }
+        let mangled = self.try_mangle(name, &args, span, report)?;
+        let eid = self.push_enum_shell(tmpl_mod, mangled, &tmpl.variants, tmpl.span);
+        self.types.enums[eid.0 as usize].generic_origin = Some(key.clone());
+        self.mono_enums.insert(key, eid);
+        self.mono_depth += 1;
+        self.ty_mono_depth.insert(TypeNode::Enum(eid), self.mono_depth as u16);
+        let subst = Self::make_subst(&tmpl.type_params, &args);
+        self.layout_enum(eid, tmpl_mod, &tmpl.variants, Some(&subst), report);
+        self.mono_depth -= 1;
+        Some(eid)
+    }
+
+    pub(super) fn instantiate_fn(&mut self, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<FnId> {
+        let tmpl = self.generic_fns[tmpl_mod][name].clone();
+        let args = self.pad_type_args(name, &tmpl.type_params, args, span, report);
+        let key = (tmpl_mod, name.to_string(), args.clone());
+        if let Some(&fid) = self.mono_fns.get(&key) { return Some(fid); }
+        if !self.check_mono_limit(&args, span, report) { return None; }
+        let mangled = self.try_mangle(name, &args, span, report)?;
+        let subst = Self::make_subst(&tmpl.type_params, &args);
+        let fid = FnId(self.fns.len() as u32);
+        self.mono_fns.insert(key, fid);
+        self.push_mono_fn(fid, tmpl_mod, None, mangled, &tmpl, subst);
+        Some(fid)
+    }
+
+    #[inline]
+    pub(super) fn lookup_method(&mut self, sid: StructId, method_name: &str, extra_args: &[TyId], span: Span, report: bool) -> Option<FnId> {
+        self.mono_limit_hit = false;
+        if extra_args.is_empty() && let Some(&fid) = self.method_map[sid.0 as usize].get(method_name) { return Some(fid); }
+        if self.generic_methods.is_empty() { return None; }
+        self.instantiate_method(sid, method_name, extra_args, span, report)
+    }
+
+    pub(super) fn instantiate_method(&mut self, sid: StructId, method_name: &str, extra_args: &[TyId], span: Span, report: bool) -> Option<FnId> {
+        self.mono_limit_hit = false;
+        let (tmpl_mod, tmpl_name, recv_args) = match &self.types.structs[sid.0 as usize].generic_origin {
+            Some(o) => o.clone(),
+            None => (self.types.structs[sid.0 as usize].module, self.types.structs[sid.0 as usize].name.clone(), Vec::new()),
+        };
+        let tmpl = self.generic_methods.get(&(tmpl_mod, tmpl_name.clone(), method_name.to_string()))?.clone();
+        let rparams = if tmpl.recv_type_params.is_empty() && !recv_args.is_empty() {
+            self.generic_structs[tmpl_mod].get(&tmpl_name).map_or_else(Vec::new, |g| g.type_params.clone())
+        } else { tmpl.recv_type_params.clone() };
+        let extra = self.pad_type_args(method_name, &tmpl.type_params, extra_args, span, report);
+        let key = (sid, method_name.to_string(), extra.clone());
+        if let Some(&fid) = self.mono_methods.get(&key) { return Some(fid); }
+        if !self.check_mono_limit(&recv_args, span, report) || !self.check_mono_limit(&extra, span, report) { return None; }
+        let mangled = if extra.is_empty() { method_name.to_string() } else { self.try_mangle(method_name, &extra, span, report)? };
+        let mut subst = Self::make_subst(&rparams, &recv_args);
+        subst.extend(Self::make_subst(&tmpl.type_params, &extra));
+        let fid = FnId(self.fns.len() as u32);
+        self.mono_methods.insert(key, fid);
+        if extra.is_empty() { self.method_map[sid.0 as usize].insert(method_name.to_string(), fid); }
+        self.push_mono_fn(fid, tmpl_mod, Some(sid), mangled, &tmpl, subst);
+        Some(fid)
+    }
+
+    pub(super) fn push_mono_fn(&mut self, fid: FnId, mi: usize, recv: Option<StructId>, name: String, tmpl: &FnDecl, subst: FxMap<String, TyId>) {
+        self.mono_depth += 1;
+        self.fn_mono_depth.insert(fid, self.mono_depth as u16);
+        let sig = self.build_fn_sig(fid, mi, recv, name, tmpl, Some(&subst));
+        self.mono_depth -= 1;
+        self.fns.push(sig);
+        self.fn_bodies.push((fid, mi, Vec::new(), Vec::new(), Vec::new()));
+        self.dirty.push(true);
+        self.callers.push(Vec::new());
+        self.eff_callees.push(Vec::new());
+        self.fn_type_subst.insert(fid, subst.clone());
+        self.pending_mono.push(PendingMono { fid, mi, reqs: tmpl.reqs.clone(), ens: tmpl.ens.clone(), body: tmpl.body.clone(), subst });
+    }
+
+    pub(super) fn try_mangle(&mut self, base: &str, args: &[TyId], span: Span, report: bool) -> Option<String> {
+        let mut out = base.to_string();
+        for &a in args { if out.len() > 4096 { break; } out.push('$'); self.mangle_ty(a, &mut out); }
+        if out.len() > 4096 { self.emit_mono_limit(span, report); None } else { Some(out) }
+    }
+
+    fn mangle_ty(&self, ty: TyId, out: &mut String) {
+        if out.len() > 4096 { return; }
+        match self.types.get(ty) {
+            Ty::Error => out.push_str("err"), Ty::Void => out.push_str("void"), Ty::Bool => out.push_str("bool"),
+            Ty::Str => out.push_str("str"), Ty::Bytes => out.push_str("bytes"),
+            Ty::Int { bits, signed } => out.push_str(&format!("{}{bits}", if *signed { 'i' } else { 'u' })),
+            Ty::Float { bits } => out.push_str(&format!("f{bits}")),
+            Ty::Ptr { is_const, inner } => { out.push_str(if *is_const { "cptr_" } else { "ptr_" }); self.mangle_ty(*inner, out); }
+            Ty::Slice(inner) => { out.push_str("slice_"); self.mangle_ty(*inner, out); }
+            Ty::Opt(inner) => { out.push_str("opt_"); self.mangle_ty(*inner, out); }
+            Ty::Array { inner, len } => { out.push_str(&format!("arr_{len}_")); self.mangle_ty(*inner, out); }
+            Ty::Struct(sid) => out.push_str(&sanitize_name(&self.types.structs[sid.0 as usize].name)),
+            Ty::Enum(eid) => out.push_str(&sanitize_name(&self.types.enums[eid.0 as usize].name)),
+            Ty::Iface(iid) => out.push_str(&sanitize_name(&self.types.ifaces[iid.0 as usize].name)),
+            Ty::FnPtr { params, ret } => { out.push_str("fn"); for &p in params { out.push('_'); self.mangle_ty(p, out); } out.push('_'); self.mangle_ty(*ret, out); }
+            Ty::Closure { params, ret, effects } => { out.push_str(&format!("cl{}_", effects.0)); for &p in params { self.mangle_ty(p, out); out.push('_'); } self.mangle_ty(*ret, out); }
+        }
+    }
+
+    fn ty_to_type_expr(&self, ty: TyId, from_mod: usize) -> TypeExpr {
+        let qual = |m: usize, n: &str| if m == from_mod { TypeExpr::Named(n.to_string()) } else { TypeExpr::Qual(self.mod_name_list[m].clone(), n.to_string()) };
+        match self.types.get(ty) {
+            Ty::Void | Ty::Error => TypeExpr::Void,
+            Ty::Bool => TypeExpr::Named("bool".into()),
+            Ty::Int { bits, signed: false } => TypeExpr::Named(format!("u{bits}")),
+            Ty::Int { bits, signed: true } => TypeExpr::Named(format!("i{bits}")),
+            Ty::Float { bits } => TypeExpr::Named(format!("f{bits}")),
+            Ty::Str => TypeExpr::Named("str".into()),
+            Ty::Bytes => TypeExpr::Named("bytes".into()),
+            Ty::Ptr { is_const, inner } => TypeExpr::Ptr { is_const: *is_const, inner: Box::new(self.ty_to_type_expr(*inner, from_mod)) },
+            Ty::Slice(inner) => TypeExpr::Slice(Box::new(self.ty_to_type_expr(*inner, from_mod))),
+            Ty::Array { inner, len } => TypeExpr::Array { inner: Box::new(self.ty_to_type_expr(*inner, from_mod)), len: ArrayLen::Lit(*len) },
+            Ty::Opt(inner) => TypeExpr::Opt(Box::new(self.ty_to_type_expr(*inner, from_mod))),
+            Ty::Struct(sid) => {
+                let si = &self.types.structs[sid.0 as usize];
+                if si.name.starts_with("__tup$") {
+                    TypeExpr::Tuple(si.fields.iter().map(|f| self.ty_to_type_expr(f.ty, from_mod)).collect())
+                } else { qual(si.module, &si.name) }
+            }
+            Ty::Enum(eid) => { let ei = &self.types.enums[eid.0 as usize]; qual(ei.module, &ei.name) }
+            Ty::Iface(iid) => { let ii = &self.types.ifaces[iid.0 as usize]; qual(ii.module, &ii.name) }
+            Ty::FnPtr { params, ret } => TypeExpr::FnPtr { params: params.iter().map(|&p| self.ty_to_type_expr(p, from_mod)).collect(), ret: (*ret != self.types.void).then(|| Box::new(self.ty_to_type_expr(*ret, from_mod))) },
+            Ty::Closure { params, ret, effects } => TypeExpr::Closure { params: params.iter().map(|&p| self.ty_to_type_expr(p, from_mod)).collect(), ret: (*ret != self.types.void).then(|| Box::new(self.ty_to_type_expr(*ret, from_mod))), effects: effects.names().into_iter().map(String::from).collect() },
+        }
+    }
+
+    fn subst_te(&self, te: &TypeExpr, mi: usize, s: &FxMap<String, TyId>) -> TypeExpr {
+        match te {
+            TypeExpr::Named(n) => s.get(n).map_or_else(|| TypeExpr::Named(n.clone()), |&t| self.ty_to_type_expr(t, mi)),
+            TypeExpr::Qual(m, n) => TypeExpr::Qual(m.clone(), n.clone()),
+            TypeExpr::Generic { module, name, args } => TypeExpr::Generic { module: module.clone(), name: name.clone(), args: args.iter().map(|a| self.subst_te(a, mi, s)).collect() },
+            TypeExpr::Ptr { is_const, inner } => TypeExpr::Ptr { is_const: *is_const, inner: Box::new(self.subst_te(inner, mi, s)) },
+            TypeExpr::Slice(i) => TypeExpr::Slice(Box::new(self.subst_te(i, mi, s))),
+            TypeExpr::Array { inner, len } => TypeExpr::Array { inner: Box::new(self.subst_te(inner, mi, s)), len: len.clone() },
+            TypeExpr::Opt(i) => TypeExpr::Opt(Box::new(self.subst_te(i, mi, s))),
+            TypeExpr::FnPtr { params, ret } => TypeExpr::FnPtr { params: params.iter().map(|p| self.subst_te(p, mi, s)).collect(), ret: ret.as_ref().map(|r| Box::new(self.subst_te(r, mi, s))) },
+            TypeExpr::Closure { params, ret, effects } => TypeExpr::Closure { params: params.iter().map(|p| self.subst_te(p, mi, s)).collect(), ret: ret.as_ref().map(|r| Box::new(self.subst_te(r, mi, s))), effects: effects.clone() },
+            TypeExpr::Tuple(es) => TypeExpr::Tuple(es.iter().map(|e| self.subst_te(e, mi, s)).collect()),
+            TypeExpr::Void => TypeExpr::Void,
+        }
+    }
+
+    fn clone_stmts(&self, a: &mut Arena, ids: &[StmtId], mi: usize, s: &FxMap<String, TyId>) -> Vec<StmtId> { ids.iter().map(|&id| self.clone_stmt(a, id, mi, s)).collect() }
+    fn clone_exprs(&self, a: &mut Arena, ids: &[ExprId], mi: usize, s: &FxMap<String, TyId>) -> Vec<ExprId> { ids.iter().map(|&id| self.clone_expr(a, id, mi, s)).collect() }
+    fn clone_arms(&self, a: &mut Arena, arms: &[MatchArm], mi: usize, s: &FxMap<String, TyId>) -> Vec<MatchArm> { arms.iter().map(|x| MatchArm { pat: x.pat.clone(), body: self.clone_stmts(a, &x.body, mi, s), span: x.span }).collect() }
+    fn clone_elifs(&self, a: &mut Arena, elifs: Vec<(Option<String>, ExprId, Vec<StmtId>)>, mi: usize, s: &FxMap<String, TyId>) -> Vec<(Option<String>, ExprId, Vec<StmtId>)> {
+        elifs.into_iter().map(|(b, c, bd)| (b, self.clone_expr(a, c, mi, s), self.clone_stmts(a, &bd, mi, s))).collect()
+    }
+
+    fn clone_stmt(&self, a: &mut Arena, id: StmtId, mi: usize, s: &FxMap<String, TyId>) -> StmtId {
+        let (st, span) = (a.get_stmt(id).0.clone(), a.get_stmt(id).1);
+        let ns = match st {
+            Stmt::Assign { target, op, value } => Stmt::Assign { target: self.clone_expr(a, target, mi, s), op, value: self.clone_expr(a, value, mi, s) },
+            Stmt::IncDec { target, inc } => Stmt::IncDec { target: self.clone_expr(a, target, mi, s), inc },
+            Stmt::DeclVar { name, ty, value } => Stmt::DeclVar { name, ty: self.subst_te(&ty, mi, s), value: value.map(|v| self.clone_expr(a, v, mi, s)) },
+            Stmt::Expr(e) => Stmt::Expr(self.clone_expr(a, e, mi, s)),
+            Stmt::Return(v) => Stmt::Return(v.map(|e| self.clone_expr(a, e, mi, s))),
+            Stmt::Guard { cond, action } => Stmt::Guard { cond: self.clone_expr(a, cond, mi, s), action: match action { GuardAction::Return(v) => GuardAction::Return(v.map(|e| self.clone_expr(a, e, mi, s))), o => o } },
+            Stmt::If { cond_bind, cond, then_body, elifs, else_body } => Stmt::If { cond_bind, cond: self.clone_expr(a, cond, mi, s), then_body: self.clone_stmts(a, &then_body, mi, s), elifs: self.clone_elifs(a, elifs, mi, s), else_body: self.clone_stmts(a, &else_body, mi, s) },
+            Stmt::While { bind, cond, invs, body } => Stmt::While { bind, cond: self.clone_expr(a, cond, mi, s), invs: self.clone_exprs(a, &invs, mi, s), body: self.clone_stmts(a, &body, mi, s) },
+            Stmt::ForRange { var, start, end, inclusive, invs, body } => Stmt::ForRange { var, start: self.clone_expr(a, start, mi, s), end: self.clone_expr(a, end, mi, s), inclusive, invs: self.clone_exprs(a, &invs, mi, s), body: self.clone_stmts(a, &body, mi, s) },
+            Stmt::ForIter { idx_var, var, iter, filter, invs, body } => Stmt::ForIter { idx_var, var, iter: self.clone_expr(a, iter, mi, s), filter: filter.map(|f| self.clone_expr(a, f, mi, s)), invs: self.clone_exprs(a, &invs, mi, s), body: self.clone_stmts(a, &body, mi, s) },
+            Stmt::Match { scrut, arms } => Stmt::Match { scrut: self.clone_expr(a, scrut, mi, s), arms: self.clone_arms(a, &arms, mi, s) },
+            Stmt::Defer(body) => Stmt::Defer(self.clone_stmts(a, &body, mi, s)),
+            Stmt::Trust { is_arena, body } => Stmt::Trust { is_arena, body: self.clone_stmts(a, &body, mi, s) },
+            Stmt::With(e) => Stmt::With(self.clone_expr(a, e, mi, s)),
+            Stmt::UseBind { name, value } => Stmt::UseBind { name, value: self.clone_expr(a, value, mi, s) },
+            Stmt::Unpack { names, value } => Stmt::Unpack { names, value: self.clone_expr(a, value, mi, s) },
+            other @ (Stmt::Fail(_) | Stmt::Break | Stmt::Continue) => other,
+        };
+        a.stmt(ns, span)
+    }
+
+    fn clone_expr(&self, a: &mut Arena, id: ExprId, mi: usize, s: &FxMap<String, TyId>) -> ExprId {
+        let (e, span) = (a.get_expr(id).0.clone(), a.get_expr(id).1);
+        let ne = match e {
+            Expr::ArrayLit(es) => Expr::ArrayLit(self.clone_exprs(a, &es, mi, s)),
+            Expr::FStr(ps) => Expr::FStr(ps.into_iter().map(|p| match p { FPart::Lit(b) => FPart::Lit(b), FPart::Expr(e, sp) => FPart::Expr(self.clone_expr(a, e, mi, s), sp) }).collect()),
+            Expr::Unary { op, inner } => Expr::Unary { op, inner: self.clone_expr(a, inner, mi, s) },
+            Expr::Binary { op, lhs, rhs } => Expr::Binary { op, lhs: self.clone_expr(a, lhs, mi, s), rhs: self.clone_expr(a, rhs, mi, s) },
+            Expr::ChainedCmp { vals, ops } => Expr::ChainedCmp { vals: self.clone_exprs(a, &vals, mi, s), ops },
+            Expr::InList { val, items } => Expr::InList { val: self.clone_expr(a, val, mi, s), items: self.clone_exprs(a, &items, mi, s) },
+            Expr::Call { callee, type_args, args } => Expr::Call {
+                callee: self.clone_expr(a, callee, mi, s),
+                type_args: type_args.iter().map(|t| self.subst_te(t, mi, s)).collect(),
+                args: args.into_iter().map(|x| CallArg { name: x.name, value: self.clone_expr(a, x.value, mi, s) }).collect(),
+            },
+            Expr::Field { base, name } => Expr::Field { base: self.clone_expr(a, base, mi, s), name },
+            Expr::Index { base, idx, checked } => Expr::Index { base: self.clone_expr(a, base, mi, s), idx: self.clone_expr(a, idx, mi, s), checked },
+            Expr::Slice { base, start, end } => Expr::Slice { base: self.clone_expr(a, base, mi, s), start: start.map(|x| self.clone_expr(a, x, mi, s)), end: end.map(|x| self.clone_expr(a, x, mi, s)) },
+            Expr::Cast { ty, inner } => Expr::Cast { ty: self.subst_te(&ty, mi, s), inner: self.clone_expr(a, inner, mi, s) },
+            Expr::StructLit { ty, fields } => Expr::StructLit { ty: ty.as_ref().map(|t| self.subst_te(t, mi, s)), fields: fields.into_iter().map(|f| LitField { name: f.name, value: self.clone_expr(a, f.value, mi, s) }).collect() },
+            Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => Expr::IfExpr { cond_bind, cond: self.clone_expr(a, cond, mi, s), then_body: self.clone_stmts(a, &then_body, mi, s), elifs: self.clone_elifs(a, elifs, mi, s), else_body: self.clone_stmts(a, &else_body, mi, s) },
+            Expr::MatchExpr { scrut, arms } => Expr::MatchExpr { scrut: self.clone_expr(a, scrut, mi, s), arms: self.clone_arms(a, &arms, mi, s) },
+            Expr::Trust { is_arena, body } => Expr::Trust { is_arena, body: self.clone_stmts(a, &body, mi, s) },
+            Expr::Try(i) => Expr::Try(self.clone_expr(a, i, mi, s)),
+            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.clone_expr(a, inner, mi, s), arms: arms.into_iter().map(|x| CatchArm { tag: x.tag, body: self.clone_stmts(a, &x.body, mi, s) }).collect(), propagate },
+            Expr::Coalesce { lhs, rhs } => Expr::Coalesce { lhs: self.clone_expr(a, lhs, mi, s), rhs: self.clone_expr(a, rhs, mi, s) },
+            Expr::AddrOf(i) => Expr::AddrOf(self.clone_expr(a, i, mi, s)),
+            Expr::Deref(i) => Expr::Deref(self.clone_expr(a, i, mi, s)),
+            Expr::GenericRef { base, type_args } => Expr::GenericRef {
+                base: self.clone_expr(a, base, mi, s),
+                type_args: type_args.iter().map(|t| self.subst_te(t, mi, s)).collect(),
+            },
+            Expr::Lambda { params, body } => Expr::Lambda {
+                params: params.into_iter().map(|p| LambdaParam { name: p.name, ty: p.ty.map(|t| self.subst_te(&t, mi, s)), span: p.span }).collect(),
+                body: self.clone_stmts(a, &body, mi, s),
+            },
+            lit => lit,
+        };
+        a.expr(ne, span)
+    }
+
+    pub(super) fn infer_type_args(&self, inp: &InferInput<'_>, out: &mut FxMap<String, TyId>) -> Vec<TyId> {
+        for want_lit in [false, true] {
+            for (i, (a, &at)) in inp.args.iter().zip(inp.arg_tys).enumerate() {
+                let is_lit = matches!(inp.arena.get_expr(a.value).0, Expr::Int(_) | Expr::Float(_) | Expr::None);
+                if is_lit != want_lit { continue; }
+                let pidx = a.name.as_ref().and_then(|an| inp.params.iter().position(|p| p.name == *an)).unwrap_or(i);
+                if let Some(p) = inp.params.get(pidx) { self.match_type_expr(inp.tparams, &p.ty, at, out); }
+            }
+        }
+        if let Some((rte, exp)) = inp.ret_exp { self.match_type_expr(inp.tparams, rte, exp, out); }
+        inp.tparams.iter().map(|tp| out.get(tp).copied().unwrap_or(self.types.u64_)).collect()
+    }
+
+    fn match_type_expr(&self, tparams: &[String], pat: &TypeExpr, actual: TyId, out: &mut FxMap<String, TyId>) {
+        if actual == NO_TY || actual == self.types.error { return; }
+        match (pat, self.types.get(actual)) {
+            (TypeExpr::Named(n), _) if tparams.iter().any(|p| p == n) => { out.entry(n.clone()).or_insert(actual); }
+            (TypeExpr::Ptr { inner: pi, .. }, Ty::Ptr { inner: ai, .. })
+            | (TypeExpr::Slice(pi), Ty::Slice(ai) | Ty::Array { inner: ai, .. })
+            | (TypeExpr::Array { inner: pi, .. }, Ty::Array { inner: ai, .. })
+            | (TypeExpr::Opt(pi), Ty::Opt(ai)) => self.match_type_expr(tparams, pi, *ai, out),
+            (TypeExpr::Slice(pi), Ty::Str | Ty::Bytes) => self.match_type_expr(tparams, pi, self.types.u8_, out),
+            (TypeExpr::Generic { name, args, .. }, Ty::Struct(sid)) => if let Some((_, tn, aa)) = &self.types.structs[sid.0 as usize].generic_origin && tn == name {
+                for (p, &a) in args.iter().zip(aa) { self.match_type_expr(tparams, p, a, out); }
+            },
+            (TypeExpr::FnPtr { params: pp, ret: pr }, Ty::FnPtr { params: ap, ret: ar })
+            | (TypeExpr::Closure { params: pp, ret: pr, .. }, Ty::Closure { params: ap, ret: ar, .. }) => {
+                for (p, &a) in pp.iter().zip(ap) { self.match_type_expr(tparams, p, a, out); }
+                if let Some(r) = pr { self.match_type_expr(tparams, r, *ar, out); }
+            }
+            (TypeExpr::Tuple(pe), Ty::Struct(sid)) if self.types.structs[sid.0 as usize].name.starts_with("__tup$") =>
+                for (p, f) in pe.iter().zip(&self.types.structs[sid.0 as usize].fields) { self.match_type_expr(tparams, p, f.ty, out); },
+            _ => {}
+        }
+    }
+}

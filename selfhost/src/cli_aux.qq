@@ -1,0 +1,428 @@
+/// Shared CLI helpers and analysis/tooling subcommands (`fmt`, `check`, `sigs`, `sym`, `map`, `doc`, `verify`).
+
+import pool.*
+/// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
+tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
+ d = os.temp_dir()
+ if d.len > 1 && d[d.len - 1] == '/': d = d[0..d.len - 1]
+ for _t..64:
+  cand = join3(sp, join3(sp, d, "/qq_", tag), "_", join2(sp, pkg_cache.random_hex(sp), ext))
+  if fs.path_kind(cand) == fs.PK_MISSING: return cand
+ join3(sp, join3(sp, d, "/qq_", tag), "_", join2(sp, pkg_cache.random_hex(sp), ext))
+
+_push_ms(sb *Buf, ns uint):
+ cs = (ns + 5000) / 10000
+ sb.push_u64(cs / 100); sb.push_byte('.')
+ frac = cs % 100
+ if frac < 10: sb.push_byte('0')
+ sb.push_u64(frac); sb.push("ms")
+
+print_timings(load_ns, chk_ns uint, lbl str, third_ns, tot_ns uint) uses io alloc mem:
+ sb = str.buf_with_cap(128)
+ sb.push("timings: load="); _push_ms(&sb, load_ns)
+ sb.push(" check="); _push_ms(&sb, chk_ns)
+ if lbl.len > 0 { sb.push_byte(' '); sb.push(lbl); sb.push_byte('='); _push_ms(&sb, third_ns) }
+ sb.push(" total="); _push_ms(&sb, tot_ns)
+ io.eprintln(sb.as_str()); sb.close()
+
+project_entry(sp *Pool) (str,str) uses io alloc mem:
+ mf=load.discover_manifest(sp,".")
+ if mf.err.len>0: return ("",mf.err)
+ if mf.found && fs.exists(mf.entry): return (mf.entry,"")
+ ("","qq: no input file(s) and no qq.toml found")
+
+resolve_entry(sp *Pool) str uses io alloc mem:
+ ent,msg=project_entry(sp)
+ if msg.len>0: io.eprintln(msg)
+ ent
+
+find_cli_std_dir(sp *Pool) str uses io alloc mem:
+ td = load.find_trusted_std_dir(sp)
+ if td.len > 0: return td
+ mf = load.discover_manifest(sp, ".")
+ if mf.err.len>0: return ""
+ load.find_std_dir(sp, mf)
+
+resolve_cli_file(sp *Pool, arg str) str uses io alloc mem:
+ if arg.len == 0 || fs.path_kind(arg) != fs.PK_MISSING: return arg
+ if str.starts_with(arg, "std/"):
+  sub = arg[4..arg.len]
+  if sub.len > 0 && pkg_cache.is_safe_rel_path(sub):
+   sd = find_cli_std_dir(sp)
+   if sd.len > 0:
+    base = pkg_cache.join_raw(sp, sd, sub)
+    if str.ends_with(sub, ".qq"):
+     if fs.path_kind(base) != fs.PK_MISSING: return base
+    else:
+     c1 = join2(sp, base, ".qq")
+     if fs.path_kind(c1) != fs.PK_MISSING: return c1
+     if fs.path_kind(base) != fs.PK_MISSING: return base
+ arg
+
+resolve_cli_files(sp *Pool, files *Vec<str>) bool uses io alloc mem:
+ if files.len == 0:
+  ent = resolve_entry(sp)
+  if ent.len == 0: return false
+  files.push(ent)
+  return true
+ for i..files.len: files[i] = resolve_cli_file(sp, files[i])
+ true
+
+parse_files_only(ctx *ast.Ctx, files *Vec<str>) bool uses io alloc mem:
+ for i..files.len:
+  np = norm_path(&ctx.sp, files[i])
+  k = fs.path_kind(np)
+  if k==fs.PK_LINK: return load.load_error(ctx,join2(&ctx.sp,"qq: symlinked file rejected: ",np))
+  if k!=fs.PK_FILE: return load.load_error(ctx,join2(&ctx.sp,"qq: cannot read ",np))
+  src=fs.read_all(np) !_ { return load.load_error(ctx,join2(&ctx.sp,"qq: cannot read ",np)) }
+  if !str.is_utf8(src) { pkg_cache.free_str(src); return load.load_error(ctx,join2(&ctx.sp,"qq: invalid UTF-8 source: ",np)) }
+  fi = ctx.files.len
+  ctx.files.push(ast.File{path=np src=src})
+  toks=lex.lex_vec(ctx,fi,src)
+  _ = prs.parse_module(ctx, ctx.sp.dup(str.path_stem(np)), fi, toks)
+ ctx.errs == 0
+
+close_ctx_srcs(ctx *ast.Ctx) uses alloc mem:
+ for i..ctx.files.len: pkg_cache.free_str(ctx.files[i].src)
+ ctx.close()
+
+// Release the checker tables retained by check_ex between test files and fix passes.
+close_checked(sm *tys.Sema) uses alloc:
+ sm.ty_flags.close(); sm.mod_has_enum.close(); sm.fn_mdepth.close(); sm.st_mdepth.close(); sm.en_mdepth.close(); sm.mono_rep.close(); sm.lam_map.close(); sm.tup_map.close()
+ with sm
+ sm.tys.close(); vec_elem.close(); tcache.close(); ucache.close(); tids.close(); strs.close()
+ structs.close(); sfields.close(); enums.close(); evars.close(); vfields.close()
+ ifaces.close(); imethods.close(); iimpls.close(); iimpl_map.close()
+ fns.close(); fparams.close(); substs.close(); caps.close()
+ globals.close(); externs.close(); consts.close(); const_arrs.close(); const_bytes.close(); const_arr_map.close()
+ imp_nodes.close(); sel_head.close(); glob_head.close(); has_imp.close(); ealiases.close()
+ mod_map.close(); alias_map.close(); struct_map.close(); enum_map.close(); iface_map.close(); fn_map.close(); method_map.close()
+ glob_map.close(); ext_map.close(); const_map.close(); ealias_map.close()
+ gstructs.close(); genums.close(); gfns.close(); gmethods.close()
+ gstruct_map.close(); genum_map.close(); gfn_map.close(); gmethod_map.close(); gfn_names.close(); poly_mnames.close()
+ mono_s.close(); mono_e.close(); mono_f.close(); mono_m.close()
+ einfo.close(); sinfo.close(); pinfo.close(); pbinds.close()
+ if_var.close(); if_ty.close(); elif_var.close(); elif_ty.close()
+
+valid_output(out str, k int) bool uses io:
+ if k == fs.PK_FILE || k == fs.PK_MISSING: return true
+ io.eprint(if k == fs.PK_LINK: "qq: refusing to write symlink: " else: "qq: not a regular file: ")
+ io.eprintln(out)
+ false
+
+write_file_out(out str, data str, exec_bit bool) bool uses io alloc:
+ k = fs.path_kind(out)
+ if !valid_output(out, k): return false
+ // Without stat mode bits, keep replacements private until explicitly made executable.
+ mode = if k == fs.PK_FILE: 0o600 else: 0o644
+ fs.write_atomic_ex(out, data, mode, exec_bit) !_ { io.eprint("qq: write failed: "); io.eprintln(out); return false }
+ true
+
+write_buf_out(out str, ok bool, err str, b *Buf, exec_bit bool) bool uses io alloc:
+ if !ok { b.close(); io.eprint("qq: "); io.eprintln(err); return false }
+ w = write_file_out(out, b.as_str(), exec_bit)
+ b.close()
+ w
+
+err_flag(sub str, fl str) int uses io:
+ io.eprint("qq "); io.eprint(sub); io.eprint(": unknown flag "); io.eprintln(fl)
+ 2 as int
+
+err_arg(sub str, fl str) int uses io:
+ io.eprint("qq "); io.eprint(sub); io.eprint(": missing value for "); io.eprintln(fl)
+ 2 as int
+
+_write_atomic(sp *Pool, dst str, data str) bool uses io alloc mem:
+ if fs.path_kind(dst) == fs.PK_LINK { io.eprint("qq fmt: refusing to write symlink: "); io.eprintln(dst); return false }
+ err = ""
+ if pkg_cache.write_atomic(sp, dst, data, &err): return true
+ io.eprint("qq fmt: write failed: "); io.eprintln(dst)
+ false
+
+cmd_fmt(st, n uint) int uses io alloc mem:
+ mode = fmt.FM_CANON
+ chk_only = false; write_back = false
+ files = vec.new<str>()
+ for i in st..n:
+  a = os.argv(i)
+  if a == "--pretty": mode = fmt.FM_PRETTY
+  elif a == "--dense": mode = fmt.FM_DENSE
+  elif a == "--canon": mode = fmt.FM_CANON
+  elif a == "--check": chk_only = true
+  elif a == "-w" || a == "--write": write_back = true
+  elif str.starts_with(a, "-") { files.close(); return err_flag("fmt", a) }
+  else: files.push(a)
+ sp = pool_new()
+ if files.len == 0 { ent = resolve_entry(&sp); if ent.len == 0 { files.close(); sp.close(); return 2 as int }; files.push(ent) }
+ diff_n = 0; fail_n = 0
+ for fi..files.len:
+  fp = files[fi]
+  read_ok = true
+  raw = fs.read_all(fp) !_:
+   read_ok = false
+   ""
+  if !read_ok { io.eprint("qq fmt: read failed: "); io.eprintln(fp); fail_n++; continue }
+  ob = fmt.format_src(raw, mode); out = ob.as_str()
+  changed = out != raw
+  if chk_only { if changed { io.println(fp); diff_n++ } }
+  elif write_back { if changed && !_write_atomic(&sp, fp, out): fail_n++ }
+  else: io.print(out)
+  ob.close()
+  if (raw.ptr as uint) != 0: free(raw.ptr as *byte)
+ files.close(); sp.close()
+ if fail_n > 0 || (chk_only && diff_n > 0): 1 as int else: 0 as int
+
+parse_stack_limit(sub, s str, out *uint) bool uses io:
+ if s.len == 0 { io.eprint("qq "); io.eprint(sub); io.eprintln(": invalid --stack-limit '' (expected unsigned bytes)"); return false }
+ v = 0; mx = ~0
+ for i..s.len:
+  c = s[i] as uint
+  if c < ('0' as uint) || c > ('9' as uint) { io.eprint("qq "); io.eprint(sub); io.eprint(": invalid --stack-limit '"); io.eprint(s); io.eprintln("' (expected unsigned bytes)"); return false }
+  d = c - ('0' as uint)
+  if v > (mx - d) / 10 { io.eprint("qq "); io.eprint(sub); io.eprint(": invalid --stack-limit '"); io.eprint(s); io.eprintln("' (expected unsigned bytes)"); return false }
+  v = v * 10 + d
+ *out = v; true
+
+cmd_check(st,n uint,compact bool) int uses io alloc mem:
+ as_json = false; fix = false; dry_run = false; atomic=false; dead = false; timings = false; warn_leaks = false; freestanding = false; has_sl = false; stack_limit = 0
+ files = vec.new<str>()
+ i = st
+ while i < n:
+  a = os.argv(i)
+  if a == "--compact" || a == "-c": compact = true
+  elif a == "--json": as_json = true
+  elif a == "--fix": fix = true
+  elif a=="--atomic": atomic=true
+  elif a == "--dry-run": dry_run = true
+  elif a == "--dead": dead = true
+  elif a == "--timings": timings = true
+  elif a == "--warn-leaks": warn_leaks = true
+  elif a == "--freestanding": freestanding = true
+  elif a == "--stack-limit":
+   if i + 1 >= n { files.close(); return err_arg("check", a) }
+   i++
+   if !parse_stack_limit("check", os.argv(i), &stack_limit) { files.close(); return 2 as int }
+   has_sl = true
+  elif str.starts_with(a, "-") { files.close(); return err_flag("check", a) }
+  else: files.push(a)
+  i++
+ if atomic&&(!fix||dry_run) { files.close(); io.eprintln("qq check: --atomic requires --fix without --dry-run"); return 2 as int }
+ from_mf = files.len == 0
+ fsp = pool_new()
+ if files.len == 0 { ent = resolve_entry(&fsp); if ent.len == 0 { files.close(); fsp.close(); return 2 as int }; files.push(ent) }
+ use edits=vec.new<load.Edit>(); use preview=str.buf_new()
+ touched=vec.new<Buf>()
+ tot_ed = 0; tot_fl = 0; max_p = if fix && !dry_run: 9 else: 1
+ t_start = os.now_ns()
+ load_ns = 0; chk_ns = 0
+ has_err = false
+ for pass..max_p:
+  t0 = os.now_ns()
+  ctx = ast.ctx_new(); defer close_ctx_srcs(&ctx)
+  ctx.quiet = compact || as_json || fix
+  lok = load.load_edits(&ctx,&files,edits.as_slice())
+  t1 = os.now_ns(); load_ns += t1 - t0
+  if !lok:
+   has_err = true
+   autofix.render_check(&ctx, compact, as_json, true, if atomic: 0 else: tot_ed, tot_fl, dry_run, "","")
+   break
+  sm = chk.check_ex(&ctx, warn_leaks, freestanding, has_sl, stack_limit)
+  t2 = os.now_ns(); chk_ns += t2 - t1
+  has_err = ctx.errs > 0
+  ds = ""
+  if fix && has_err && ctx.diags.len > 0 && (dry_run||pass+1<max_p):
+   close_checked(&sm)
+   fr = autofix.apply_fixes(&ctx, &files, from_mf,dry_run,as_json,atomic,&touched,&edits,&preview)
+   if fr.edits > 0:
+    tot_ed += fr.edits; tot_fl += fr.files
+    if !dry_run: continue
+  elif !has_err && dead:
+   rr = reach.compute(&sm, sm.main_fn, false)
+   ds = reach.format_dead(&ctx, &sm, &rr)
+   rr.close()
+  if atomic&&edits.len>0:
+   if !has_err&&!autofix.publish(edits.as_slice()):
+    ast.err_code(&ctx,"E001",0,1,1,"fix aborted: source changed or output failed")
+    has_err=true
+   if has_err: tot_ed=0
+  autofix.render_check(&ctx,compact,as_json,has_err,tot_ed,tot_fl,dry_run,ds,preview.as_str())
+  break
+ if timings: print_timings(load_ns, chk_ns, "", 0, os.now_ns() - t_start)
+ touched.close(); files.close(); fsp.close()
+ if has_err: 1 as int else: 0 as int
+
+cmd_sigs(st,n uint,no_deps bool) int uses io alloc mem:
+ no_std = false; only_pub = false; layout = false; lines = no_deps; as_json = false; timings = false
+ files = vec.new<str>()
+ for i in st..n:
+  a = os.argv(i)
+  if a == "--no-deps": no_deps = true
+  elif a == "--no-std": no_std = true
+  elif a == "--pub": only_pub = true
+  elif a == "--layout": layout = true
+  elif a == "--lines": lines = true
+  elif a == "--json": as_json = true
+  elif a == "--timings": timings = true
+  elif str.starts_with(a, "-") { files.close(); return err_flag("sigs", a) }
+  else: files.push(a)
+ t0 = os.now_ns()
+ fsp = pool_new(); ctx = ast.ctx_new()
+ if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
+ if no_deps && !layout:
+  lok = parse_files_only(&ctx, &files); files.close(); fsp.close()
+  t1 = os.now_ns()
+  if !lok { close_ctx_srcs(&ctx); return 1 as int }
+  out = doc.format_sigs_ast(&ctx, sigs.SigsOpts{no_deps=true no_std=no_std layout=false lines=lines json=as_json only_pub=only_pub root_mod=""})
+  t3 = os.now_ns()
+  io.print(out)
+  if timings: print_timings(t1 - t0, 0, "emit", t3 - t1, t3 - t0)
+  close_ctx_srcs(&ctx)
+  return 0 as int
+ lok = load.load_files(&ctx, &files)
+ rmod = if no_deps && files.len == 1: str.path_stem(files[0]) else: ""
+ t1 = os.now_ns()
+ if !lok { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 1 as int }
+ sm = chk.check(&ctx)
+ t2 = os.now_ns()
+ if ctx.errs > 0 { files.close(); fsp.close(); return 1 as int }
+ out = sigs.format_sigs_opts(&sm, sigs.SigsOpts{no_deps=no_deps no_std=no_std layout=layout lines=lines json=as_json only_pub=only_pub root_mod=rmod})
+ t3 = os.now_ns()
+ io.print(out)
+ if timings: print_timings(t1 - t0, t2 - t1, "emit", t3 - t2, t3 - t0)
+ files.close(); fsp.close()
+ 0 as int
+
+cmd_sym(st, n uint) int uses io alloc mem:
+ dense = false; as_json = false; query = ""
+ files = vec.new<str>()
+ for i in st..n:
+  a = os.argv(i)
+  if a == "--dense": dense = true
+  elif a == "--json": as_json = true
+  elif str.starts_with(a, "-") { files.close(); return err_flag("sym", a) }
+  elif query.len == 0: query = a
+  else: files.push(a)
+ if query.len == 0 { files.close(); io.eprintln("usage: qq sym <Name> [--dense] [--json] [files...]"); return 2 as int }
+ fsp = pool_new(); ctx = ast.ctx_new()
+ if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
+ lok = load.load_files(&ctx, &files); files.close(); fsp.close()
+ if !lok { close_ctx_srcs(&ctx); return 1 as int }
+ use body = sym.find_sym(&ctx,query,dense,as_json)
+ out = body.as_str()
+ if out.len == 0:
+  if as_json { sb = str.buf_with_cap(query.len + 48); sb.push("{\"ok\":false,\"err\":\"not found\",\"query\":"); sigs.push_jstr(&sb, query); sb.push("}\n"); io.print(sb.as_str()); sb.close() }
+  else { io.eprint("not found: "); io.eprintln(query) }
+  close_ctx_srcs(&ctx)
+  return 1 as int
+ io.print(out)
+ close_ctx_srcs(&ctx)
+ 0 as int
+
+cmd_map(st,n uint,summary bool) int uses io alloc mem:
+ no_edges = false; no_std = false; dead = false; lines = false; as_json = false; timings = false; only_m = ""
+ files = vec.new<str>()
+ i = st
+ while i < n:
+  a = os.argv(i)
+  if a == "--summary" || a == "-s": summary = true
+  elif a == "--no-edges": no_edges = true
+  elif a == "--no-std": no_std = true
+  elif a == "--dead": dead = true
+  elif a == "--no-verify": _ = 0
+  elif a == "--lines": lines = true
+  elif a == "--json": as_json = true
+  elif a == "--timings": timings = true
+  elif a == "-m" || a == "--module":
+   if i + 1 >= n { files.close(); return err_arg("map", a) }
+   i++; only_m = os.argv(i)
+  elif str.starts_with(a, "-") { files.close(); return err_flag("map", a) }
+  else: files.push(a)
+  i++
+ t0 = os.now_ns()
+ fsp = pool_new(); ctx = ast.ctx_new()
+ if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
+ lok = load.load_files(&ctx, &files); files.close(); fsp.close()
+ t1 = os.now_ns()
+ if !lok { close_ctx_srcs(&ctx); return 1 as int }
+ opts = rmap.MapOpts{summary=summary module=only_m lines=lines json=as_json no_edges=no_edges no_std=no_std}
+ out = ""
+ ds = ""
+ t2 = t1
+ if summary && !as_json && !dead:
+  out = rmap.format_map(&ctx, 0 as *tys.Sema, opts)
+ else:
+  sm = chk.check(&ctx)
+  t2 = os.now_ns()
+  if ctx.errs > 0: return 1 as int
+  if dead:
+   rr = reach.compute(&sm, sm.main_fn, false)
+   ds = reach.format_dead(sm.ctx, &sm, &rr)
+   rr.close()
+  out = rmap.format_map(&ctx, &sm, opts)
+ t3 = os.now_ns()
+ if as_json && ds.len > 0 && out.len >= 2 && out[out.len - 2] == '}':
+  sb = str.buf_with_cap(out.len + ds.len + 16)
+  sb.push(out[0..out.len - 2]); sb.push(",\"dead\":"); sigs.push_jstr(&sb, str.trim_right(ds)); sb.push("}\n")
+  io.print(sb.as_str()); sb.close()
+ else:
+  io.print(out)
+  if ds.len > 0: io.print(ds)
+ if timings: print_timings(t1 - t0, t2 - t1, "emit", t3 - t2, t3 - t0)
+ 0 as int
+
+cmd_doc(st, n uint) int uses io alloc mem:
+ out_p = ""; has_out = false; no_deps = false; no_std = false
+ files = vec.new<str>()
+ i = st
+ while i < n:
+  a = os.argv(i)
+  if a == "-o":
+   if i + 1 >= n { files.close(); return err_arg("doc", a) }
+   i++; out_p = os.argv(i); has_out = true
+  elif a == "--no-deps": no_deps = true
+  elif a == "--no-std": no_std = true
+  elif str.starts_with(a, "-") { files.close(); return err_flag("doc", a) }
+  else: files.push(a)
+  i++
+ fsp = pool_new(); ctx = ast.ctx_new()
+ if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
+ lok = load.load_files(&ctx, &files)
+ if !lok { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 1 as int }
+ sm = chk.check(&ctx)
+ if ctx.errs > 0 { files.close(); fsp.close(); return 1 as int }
+ md = doc.format_doc_opts(&sm, no_deps, no_std, &files)
+ files.close(); fsp.close()
+ if has_out: return if write_file_out(out_p, md, false): 0 as int else: 1 as int
+ io.print(md)
+ 0 as int
+
+cmd_verify(st,n uint,brief bool) int uses io alloc mem:
+ no_tests = false; as_json = false; timings = false; smt_dir = ""
+ files = vec.new<str>()
+ i = st
+ while i < n:
+  a = os.argv(i)
+  if a == "--brief" || a == "-b": brief = true
+  elif a == "--no-tests": no_tests = true
+  elif a == "--json": as_json = true
+  elif a == "--timings": timings = true
+  elif a == "--smt-dir":
+   if i + 1 >= n { files.close(); return err_arg("verify", a) }
+   i++; smt_dir = os.argv(i)
+  elif str.starts_with(a, "-") { files.close(); return err_flag("verify", a) }
+  else: files.push(a)
+  i++
+ t0 = os.now_ns()
+ fsp = pool_new(); ctx = ast.ctx_new()
+ if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 as int }
+ lok = load.load_files(&ctx, &files); files.close(); fsp.close()
+ t1 = os.now_ns()
+ if !lok { close_ctx_srcs(&ctx); return 1 as int }
+ sm = chk.check(&ctx)
+ t2 = os.now_ns()
+ if ctx.errs > 0: return 1 as int
+ res = verify.run_verify(&ctx, &sm, verify.VerOpts{brief=brief no_tests=no_tests json=as_json smt_dir=smt_dir})
+ t3 = os.now_ns()
+ io.print(res.text)
+ if timings: print_timings(t1 - t0, t2 - t1, "verify", t3 - t2, t3 - t0)
+ if res.disproved > 0: 1 as int else: 0 as int

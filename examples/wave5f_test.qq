@@ -1,0 +1,116 @@
+/// Wave 5F end-to-end tests: zero-alloc `buf.push(f"...")` append fusion & const-only trailing default parameters.
+
+import std/str
+
+const DEF_SCALE = 10
+enum Mode: fast safe
+
+_step(n *uint, d uint) uint:
+ *n = *n * 10 + d
+ *n
+
+_fail_if(flag bool) uint!bad:
+ if flag: fail bad
+ 7
+
+_push_fallible(b *str.Buf, do_fail bool) void!bad uses alloc:
+ b.push(f"v={_fail_if(do_fail)?}")
+
+_append_kv(out *str.Buf, k, v str, n uint) uses alloc:
+ out.push(f"{k}={v}:{n:02x}")
+
+_add_def(a, b = 5, c = DEF_SCALE) uint: a + b * c
+
+_cfg_fn(tag str, n = 1, neg int = -3, flag bool = false, m Mode = Mode.safe) uint:
+ base = n + (if neg < 0: (0 - neg) as uint else: neg as uint)
+ base + tag.len + (if flag: 100 else: 0) + (match m { .fast: 1; .safe: 2 })
+
+_id_def<T>(x T, add = 2) uint: (x as uint) + add
+
+_mut_str(s *str) str:
+ *s = "after"
+ "mut"
+
+_grow_buf(p *str.Buf) uint uses alloc:
+ p.push("B")
+ 7
+
+_def65(
+ p0=1,p1=1,p2=1,p3=1,p4=1,p5=1,p6=1,p7=1,p8=1,p9=1,
+ p10=1,p11=1,p12=1,p13=1,p14=1,p15=1,p16=1,p17=1,p18=1,p19=1,
+ p20=1,p21=1,p22=1,p23=1,p24=1,p25=1,p26=1,p27=1,p28=1,p29=1,
+ p30=1,p31=1,p32=1,p33=1,p34=1,p35=1,p36=1,p37=1,p38=1,p39=1,
+ p40=1,p41=1,p42=1,p43=1,p44=1,p45=1,p46=1,p47=1,p48=1,p49=1,
+ p50=1,p51=1,p52=1,p53=1,p54=1,p55=1,p56=1,p57=1,p58=1,p59=1,
+ p60=1,p61=1,p62=1,p63=1,p64=5
+) uint:
+ p0+p1+p2+p3+p4+p5+p6+p7+p8+p9+p10+p11+p12+p13+p14+p15+p16+p17+p18+p19+p20+p21+p22+p23+p24+p25+p26+p27+p28+p29+p30+p31+p32+p33+p34+p35+p36+p37+p38+p39+p40+p41+p42+p43+p44+p45+p46+p47+p48+p49+p50+p51+p52+p53+p54+p55+p56+p57+p58+p59+p60+p61+p62+p63+p64
+
+struct Box<T>: val T
+Box<T>.scaled(k = 3) uint: (val as uint) * k
+_box_sz_def(n uint = Box<word>.size) uint: n
+
+test "push_fstr_scalar_and_pre_eval":
+ use b = str.buf_new()
+ b.push("hi:")
+ b.push(f"len={b.len} x={42} hex={255:04X} b={true}")
+ assert(b.as_str() == "hi:len=3 x=42 hex=00FF b=true")
+ b.push(s=f"!")
+ assert(b.as_str() == "hi:len=3 x=42 hex=00FF b=true!")
+
+test "push_fstr_aliasing_and_early_exit":
+ use b = str.buf_new()
+ b.push("abcde")
+ b.push(f"|d:{b.as_str()}")
+ assert(b.as_str() == "abcde|d:abcde")
+ s = b.as_str()
+ b.push(f"|i:{s}")
+ assert(b.as_str() == "abcde|d:abcde|i:abcde|d:abcde")
+ sub = b[1..4]
+ b.push(f"|s:{sub}")
+ assert(b.as_str() == "abcde|d:abcde|i:abcde|d:abcde|s:bcd")
+ use b2 = str.buf_new()
+ b2.push("xy")
+ b2.push(f"-{b2}")
+ assert(b2.as_str() == "xy-xy")
+ use out = str.buf_new()
+ _append_kv(&out, "id", "ok", 10)
+ assert(out.as_str() == "id=ok:0a")
+ use b3 = str.buf_new()
+ b3.push("keep")
+ failed = false
+ _push_fallible(&b3, true) !bad { failed = true }
+ assert(failed && b3.as_str() == "keep")
+ _push_fallible(&b3, false) !bad { failed = true }
+ assert(b3.as_str() == "keepv=7")
+ use b4 = str.buf_new()
+ sv = "before"
+ b4.push(f"{sv}|{_mut_str(&sv)}|{sv}")
+ assert(b4.as_str() == "before|mut|after")
+ use src5 = str.buf_with_cap(8)
+ src5.push("A")
+ use dst5 = str.buf_new()
+ dst5.push(f"{src5}{_grow_buf(&src5)}{src5}")
+ assert(dst5.as_str() == "A7AB")
+
+test "default_params_positional_named_generic_and_fnptr":
+ assert(_add_def(2) == 52 && _add_def(2, 3) == 32 && _add_def(2, 3, 4) == 14)
+ assert(_add_def(c=2 a=7) == 17)
+ n = 0
+ assert(_add_def(c=_step(&n, 2) a=_step(&n, 1)) == 21 + 5 * 2 && n == 21)
+ assert(_cfg_fn("ab") == 8 && _cfg_fn("ab", flag=true m=Mode.fast) == 107)
+ assert(_id_def<byte>(7) == 9 && _id_def<byte>(7, 10) == 17)
+ bx = Box<byte>{val=4}
+ assert(bx.scaled() == 12 && bx.scaled(5) == 20)
+ fp = _add_def
+ assert(fp(1, 2, 3) == 7)
+ assert(_def65() == 69 && _def65(p64=10) == 74 && _box_sz_def() == 4)
+
+_inline_inc(n uint) uint: n+1
+_fmt_inline(n uint, v ?uint) ?uint uses alloc:
+ use b=f"{_inline_inc(n)}={v?}"
+ b.len
+
+test "fstr_cleanup_across_inline_call":
+ assert((_fmt_inline(3,none) ?? 0)==0)
+ assert((_fmt_inline(3,7) ?? 0)==3)

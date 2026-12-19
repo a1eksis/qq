@@ -1,0 +1,69 @@
+/// Integration tests for compile-time formatted strings (`f"..."`) and scoped capturing closures (`Fn(...)`).
+
+import str
+
+struct Counter:
+ base uint
+
+Counter.apply(f Fn(uint) uint) uint: f(self.base)
+
+Counter.bump_via_closure(delta uint) uint:
+ add = |x uint| { self.base += x; self.base }
+ add(delta)
+
+_apply_u(x uint, f Fn(uint) uint) uint: f(x)
+_apply_gen<T, R>(x T, f Fn(T) R) R: f(x)
+_apply_alloc<T, R>(x T, f Fn(T) R uses alloc) R uses alloc: f(x)
+_run_void(f Fn() void): f()
+_run_io(f Fn() void uses io) uses io: f()
+
+_fmt_pair<A, B>(a A, b B) str.Buf uses alloc:
+ f"({a}, {b})"
+
+_make_pair_fn(off uint, f Fn(uint) (uint, uint)) (uint, uint): f(off)
+
+test "fstr formatting and generics":
+ nm = "qq"; n = 41; neg = -7 as int; v = 255; ch = 65 as byte; ok = true
+ use b0 = f"hi {nm}! n={n + 1} neg={neg} hex={v:x} ch={ch:c} ok={ok} {{braces}}"
+ assert(b0.as_str() == "hi qq! n=42 neg=-7 hex=ff ch=A ok=true {braces}")
+ use inner = str.buf_new(); inner.push("abc")
+ use b1 = f"inner=[{inner}] tag={if ok: "Y" else: "N"}"
+ assert(b1.as_str() == "inner=[abc] tag=Y")
+ assert(inner.as_str() == "abc") // borrowing Buf did not move/close it
+ use p0 = _fmt_pair(10, "ten")
+ assert(p0.as_str() == "(10, ten)")
+ use pf = f"pi={3.14}"
+ assert(str.starts_with(pf.as_str(), "pi=3.14"))
+
+test "capturing closures read mutate nest generic method":
+ // Non-capturing coercion to Fn(...)
+ assert(_apply_u(7, |x| x * 6) == 42)
+ // Capturing outer local + generic type inference
+ base = 100
+ assert(_apply_gen(23, |x| x + base) == 123)
+ // Mutating captured local across loop iterations
+ acc = 0
+ for i..5:
+  _run_void(|| { acc += i + 1 })
+ assert(acc == 15)
+ // Nested multi-level capture
+ k = 3
+ outer = |a uint| {
+  inner = |b uint| a * k + b + base
+  inner(5)
+ }
+ assert(outer(4) == 117)
+ // Effect subtyping: pure closure widened to `Fn() void uses io`
+ touched = 0
+ _run_io(|| { touched = 99 })
+ assert(touched == 99)
+ // Method `self` capture (read + mutate)
+ c = Counter{base=10}
+ assert(c.apply(|x| x + k) == 13)
+ assert(c.bump_via_closure(5) == 15)
+ assert(c.base == 15)
+ // Aggregate (tuple) return from capturing closure + f-string inside closure
+ p, q = _make_pair_fn(8, |d| (d + k, d * k))
+ assert(p == 11 && q == 24)
+ use msg = _apply_alloc(7, |n| f"val={n + k}")
+ assert(msg.as_str() == "val=10")

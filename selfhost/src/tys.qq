@@ -1,0 +1,489 @@
+/// Interned concrete type arena and semantic resolution tables.
+
+import ast.*
+T_ERR = 0; T_VOID = 1; T_BOOL = 2; T_U8 = 3; T_U16 = 4; T_U32 = 5; T_U64 = 6
+T_I8 = 7; T_I16 = 8; T_I32 = 9; T_I64 = 10; T_F32 = 11; T_F64 = 12; T_STR = 13; T_BYTES = 14
+K_ERR = 0; K_VOID = 1; K_BOOL = 2; K_INT = 3; K_FLOAT = 4; K_STR = 5; K_BYTES = 6
+K_PTR = 7; K_SLICE = 8; K_ARRAY = 9; K_OPT = 10; K_STRUCT = 11; K_ENUM = 12; K_FNPTR = 13; K_IFACE = 14; K_CLOSURE = 15
+EFF_MEM = 1; EFF_ALLOC = 2; EFF_IO = 4; EFF_NET = 8; EFF_MMIO = 16; EFF_PANIC = 32; EFF_DIV = 64; EFF_SYNC = 128; EFF_ENF = 191; RECV_ENUM = 0x40000000
+RK_NONE = 0; RK_LOCAL = 1; RK_SELF_FIELD = 2; RK_WITH_FIELD = 3; RK_SELF = 4; RK_GLOBAL = 5
+RK_CONST = 6; RK_FN = 7; RK_FNVAL = 8; RK_EXTERN = 9; RK_BUILTIN = 10; RK_METHOD = 11
+RK_FIELD = 12; RK_SLICE_LEN = 13; RK_SLICE_PTR = 14; RK_ENUM_VAL = 15; RK_OPT_NONE = 16; RK_IFACE_CALL = 17; RK_CONST_ARR = 18; RK_OPT_TRY = 19; RK_CLOSURE = 20; RK_CAPTURE = 21; RK_PUSH_FSTR = 22
+
+BI_SIZEOF = 1; BI_ALIGNOF = 2; BI_CAST = 3; BI_LOAD = 4; BI_STORE = 5; BI_MEMZERO = 6; BI_MEMCPY = 7
+BI_PUTS = 8; BI_EPUTS = 9; BI_PRINT_U = 10; BI_PRINT_I = 11; BI_PRINT_F = 12
+BI_ALLOC = 13; BI_REALLOC = 14; BI_FREE = 15; BI_WRITE_FD = 16; BI_READ_FD = 17
+BI_OPEN_FD = 18; BI_CLOSE_FD = 19; BI_FILE_SIZE = 20; BI_FILE_EXISTS = 21; BI_REMOVE_FILE = 22
+BI_MKDIR = 23; BI_CHMOD_EXEC = 24; BI_ARGS_LEN = 25; BI_ARG = 26; BI_RUN_PROC = 27
+BI_GETENV = 28; BI_CLOCK_NS = 29; BI_EXIT = 30; BI_ASSERT = 31; BI_TRAP = 32; BI_ALIGN_UP = 33
+BI_PATH_KIND = 34; BI_READ_DIR = 35; BI_RENAME = 36; BI_REMOVE_DIR = 37; BI_REALPATH = 38; BI_GETPID = 39
+BI_AT_LOAD = 40; BI_AT_STORE = 41; BI_AT_ADD = 42; BI_AT_SUB = 43; BI_AT_XCHG = 44; BI_AT_CAS = 45
+BI_TH_SPAWN = 46; BI_TH_JOIN = 47; BI_SLEEP_NS = 48; BI_CPU_COUNT = 49
+BI_MU_NEW = 50; BI_MU_FREE = 51; BI_MU_LOCK = 52; BI_MU_UNLOCK = 53
+BI_CV_NEW = 54; BI_CV_FREE = 55; BI_CV_WAIT = 56; BI_CV_SIG = 57; BI_CV_BCAST = 58
+BI_TCP_LISTEN = 59; BI_TCP_PORT = 60; BI_TCP_ACCEPT = 61; BI_TCP_CONN = 62; BI_FD_NB = 63; BI_POLL = 64
+BI_CRC32_U8 = 65; BI_CRC32_U32 = 66; BI_CRC32_U64 = 67; BI_POPCNT = 68; BI_CLZ = 69
+BI_CTZ = 70; BI_BSWAP32 = 71; BI_BSWAP64 = 72; BI_SYS_RANDOM = 73; BI_ASM_U32 = 74; BI_SHA256_BLOCK = 75; BI_DROP_VAL = 76; BI_COUNT = 77
+
+struct Ty: kind, a, b, c uint, flag bool
+struct SField: name str, ty, off uint
+struct SInfo:
+ module, orig_mod, orig_s, orig_n, decl_idx, sub_s, f_s, f_n, size, align uint
+ name, orig_name str
+ is_mono, is_packed bool
+struct VField: name str, ty, off uint
+struct VInfo: name str, f_s, f_n uint
+struct EInfo:
+ module, orig_mod, orig_s, orig_n, decl_idx, sub_s, v_s, v_n, size, align uint
+ name, orig_name str
+ is_mono, is_tagged bool
+struct FnParam: name str, ty, def_e uint, use_fields, has_def bool
+struct CapItem: name str, ty, outer_lid, outer_cap uint, is_self, is_const bool
+struct Subst: name str, ty uint
+struct FnInfo:
+ module, file, line, col, recv uint
+ name str
+ par_s, par_n, ret uint
+ ret_inf, fallible, has_err_exp, is_test, is_priv, is_mono, has_trust, has_arena_trust, calls_extern bool
+ decl word // one-based FnDecl index, zero for synthetic functions
+ exp_e_s, exp_e_n, err_s, err_n, decl_eff, inf_eff, drop_eff, trust_n uint
+ sub_s, sub_n, req_s, req_n, ens_s, ens_n, body_s, body_n, nlocals, ret_lid, cap_s, cap_n uint
+struct GlobInfo:
+ module, ty, val, file, line, col uint
+ name str
+ ty_inf, is_priv bool
+struct ExtInfo:
+ module, par_s, par_n, ast_par_s, ret, eff, req_s, req_n, ens_s, ens_n uint
+ name, link str
+ is_priv bool
+struct ImInfo: name str, par_s, par_n, ret, eff uint
+struct IfaceInfo: name str, module, im_s, im_n, file, line, col uint
+struct IfaceImpl: iid, sid, fids_s, fids_n uint
+struct ConstInfo: ty, val uint, ftxt str, is_float, is_priv, ready bool
+struct ConstArrInfo: module uint, name str, ty, elem_ty, len, align, byte_s, byte_n uint, is_priv bool
+struct ImpNode: tmi, next uint
+struct ErrAlias: s, n uint, ready bool
+struct GenTmpl: module, decl_idx uint
+struct ExprInfo: ty, rk, r1, r2, r3, r4, iface_impl uint, rs str, fallible, is_const_arr bool, err_s, err_n, ord_s, ord_n uint
+struct StmtInfo: var_id, var2_id, var_ty, extra uint, is_new, flag bool
+struct PatBind: var_id, ty uint
+struct PatInfo: vid, b_s, b_n uint, is_const bool
+
+struct Sema:
+ ctx *Ctx; tys Vec<Ty>; ty_flags Vec<byte>; vec_elem Vec<uint>; tcache map.StrMap; ucache map.U64Map
+ tids Vec<uint>; strs Vec<str>; structs Vec<SInfo>; sfields Vec<SField>
+ enums Vec<EInfo>; evars Vec<VInfo>; vfields Vec<VField>
+ ifaces Vec<IfaceInfo>; imethods Vec<ImInfo>; iimpls Vec<IfaceImpl>; iimpl_map map.U64Map
+ fns Vec<FnInfo>; fparams Vec<FnParam>; substs Vec<Subst>; caps Vec<CapItem>
+ globals Vec<GlobInfo>; externs Vec<ExtInfo>; consts Vec<ConstInfo>
+ const_arrs Vec<ConstArrInfo>; const_bytes Vec<byte>; const_arr_map map.StrMap
+ imp_nodes Vec<ImpNode>; sel_head map.StrMap; glob_head Vec<uint>; has_imp, mod_has_enum Vec<byte>
+ ealiases Vec<ErrAlias>
+ mod_map, alias_map, struct_map, enum_map, iface_map, fn_map, method_map map.StrMap
+ glob_map, ext_map, const_map, ealias_map map.StrMap
+ gstructs, genums, gfns, gmethods Vec<GenTmpl>
+ gstruct_map, genum_map, gfn_map, gmethod_map, gfn_names, poly_mnames map.StrMap
+ mono_s, mono_e, mono_f, mono_m map.StrMap
+ einfo Vec<ExprInfo>; sinfo Vec<StmtInfo>; pinfo Vec<PatInfo>; pbinds Vec<PatBind>
+ if_var, if_ty, elif_var, elif_ty Vec<uint>
+ main_fn, mono_depth, gfn_bloom uint; mono_limit_hit bool; poly_mname1 str
+ fn_mdepth, st_mdepth, en_mdepth, mono_rep, lam_map map.U64Map; tup_map map.StrMap
+
+sema_new(ctx *Ctx) Sema uses alloc mem:
+ sm = Sema{=
+  ctx tcache=map.str_new() ucache=map.u64_new() iimpl_map=map.u64_new() const_arr_map=map.str_new() sel_head=map.str_new()
+  mod_map=map.str_new() alias_map=map.str_new() struct_map=map.str_new() enum_map=map.str_new() iface_map=map.str_new()
+  fn_map=map.str_new() method_map=map.str_new() glob_map=map.str_new() ext_map=map.str_new()
+  const_map=map.str_new() ealias_map=map.str_new()
+  gstruct_map=map.str_new() genum_map=map.str_new() gfn_map=map.str_new() gmethod_map=map.str_new() gfn_names=map.str_new() poly_mnames=map.str_new()
+  mono_s=map.str_new() mono_e=map.str_new() mono_f=map.str_new() mono_m=map.str_new() main_fn=NO poly_mname1=""
+  fn_mdepth=map.u64_new() st_mdepth=map.u64_new() en_mdepth=map.u64_new() mono_rep=map.u64_new() lam_map=map.u64_new() tup_map=map.str_new()
+ }
+ seed_types(&sm)
+ sm
+
+seed_types(sm *Sema) uses alloc mem:
+ _=sm.intern("err", Ty{kind=K_ERR})
+ _=sm.intern("void", Ty{kind=K_VOID})
+ _=sm.intern("bool", Ty{kind=K_BOOL})
+ _=sm.intern("u8", Ty{kind=K_INT a=8})
+ _=sm.intern("u16", Ty{kind=K_INT a=16})
+ _=sm.intern("u32", Ty{kind=K_INT a=32})
+ _=sm.intern("u64", Ty{kind=K_INT a=64})
+ _=sm.intern("i8", Ty{kind=K_INT a=8 flag=true})
+ _=sm.intern("i16", Ty{kind=K_INT a=16 flag=true})
+ _=sm.intern("i32", Ty{kind=K_INT a=32 flag=true})
+ _=sm.intern("i64", Ty{kind=K_INT a=64 flag=true})
+ _=sm.intern("f32", Ty{kind=K_FLOAT a=32})
+ _=sm.intern("f64", Ty{kind=K_FLOAT a=64})
+ _=sm.intern("str", Ty{kind=K_STR})
+ _=sm.intern("bytes", Ty{kind=K_BYTES})
+ for i..64: sm.tids.push(i)
+
+Sema.intern(key str, t Ty) uint uses alloc mem:
+ if id = tcache.get(key): return id
+ id = tys.len
+ tys.push(t)
+ tcache.set(key, id)
+ id
+
+Sema._intern_u(key uint, t Ty) uint:
+ if id = ucache.get(key): return id
+ id = tys.len
+ tys.push(t)
+ ucache.set(key, id)
+ id
+
+Sema.mk_ptr(ic bool, inn uint) uint uses alloc mem: _intern_u(((if ic: 2 else: 1) << 32) | inn, Ty{kind=K_PTR a=inn flag=ic})
+Sema.mk_slice(inn uint) uint uses alloc mem: _intern_u((3 << 32) | inn, Ty{kind=K_SLICE a=inn})
+Sema.mk_array(inn uint, ln uint) uint uses alloc mem:
+ sb = str.buf_new(); sb.push("ar:"); sb.push_u64(inn); sb.push_byte(':'); sb.push_u64(ln)
+ intern(ctx.sp.take(&sb), Ty{kind=K_ARRAY a=inn b=ln})
+Sema.mk_opt(inn uint) uint uses alloc mem: _intern_u((4 << 32) | inn, Ty{kind=K_OPT a=inn})
+Sema.mk_struct(sid uint) uint uses alloc mem:
+ while vec_elem.len <= sid: vec_elem.push(NO - 1)
+ _intern_u((5 << 32) | sid, Ty{kind=K_STRUCT a=sid})
+Sema.mk_enum(eid uint) uint uses alloc mem: _intern_u((6 << 32) | eid, Ty{kind=K_ENUM a=eid})
+Sema.mk_iface(iid uint) uint uses alloc mem: _intern_u((7 << 32) | iid, Ty{kind=K_IFACE a=iid})
+
+Sema.intern_iface_impl(iid uint, sid uint, fids *Vec<uint>) uint uses alloc mem:
+ k = (iid << 32) | sid
+ if idx = iimpl_map.get(k): return idx
+ fs = push_tids(fids)
+ idx = iimpls.len
+ iimpls.push(IfaceImpl{=iid sid fids_s=fs fids_n=fids.len})
+ iimpl_map.set(k, idx)
+ idx
+
+clos_ret(t Ty) uint: t.c & 0xffffffff
+clos_eff(t Ty) uint: t.c >> 32
+
+Sema.mk_fnptr(ps uint, pn uint, rt uint) uint uses alloc mem:
+ sb = str.buf_new(); sb.push("fn:")
+ for i..pn { sb.push_u64(tids[ps + i]); sb.push_byte(',') }
+ sb.push_byte('>'); sb.push_u64(rt)
+ intern(ctx.sp.take(&sb), Ty{kind=K_FNPTR a=ps b=pn c=rt})
+
+Sema.mk_closure(ps, pn, rt, ef uint) uint uses alloc mem:
+ sb = str.buf_new(); sb.push("cl:"); sb.push_u64(ef); sb.push_byte(':')
+ for i..pn { sb.push_u64(tids[ps + i]); sb.push_byte(',') }
+ sb.push_byte('>'); sb.push_u64(rt)
+ intern(ctx.sp.take(&sb), Ty{kind=K_CLOSURE a=ps b=pn c=(rt & 0xffffffff) | (ef << 32)})
+
+// Calls store parameter→argument followed by argument→parameter. Zero selects identity.
+Sema.arg_slot(order, n, i uint) uint:
+ if order == 0 || i >= n: i else: tids[order + n + i]
+
+Sema.push_tids(tmp *Vec<uint>) uint uses alloc:
+ st = tids.len
+ for i..tmp.len: tids.push(tmp[i])
+ st
+
+Sema.push_strs(tmp Vec<str>) uint uses alloc:
+ t = tmp; st = strs.len
+ for i..t.len: strs.push(t[i])
+ t.close(); st
+
+Sema.sync_tables() uses alloc:
+ if einfo.len < ctx.exprs.len:
+  o = einfo.len; n = ctx.exprs.len; einfo.reserve(n - o)
+  trust:
+   memzero((&einfo.ptr[o]) as *byte, (n - o) * ExprInfo.size)
+   for i in o..n { einfo.ptr[i].ty = T_VOID; einfo.ptr[i].iface_impl = NO }
+   einfo.len = n
+ if sinfo.len < ctx.stmts.len:
+  o = sinfo.len; n = ctx.stmts.len; sinfo.reserve(n - o)
+  trust:
+   memzero((&sinfo.ptr[o]) as *byte, (n - o) * StmtInfo.size)
+   for i in o..n { sinfo.ptr[i].var_id = NO; sinfo.ptr[i].var2_id = NO; sinfo.ptr[i].var_ty = T_VOID; sinfo.ptr[i].extra = NO }
+   sinfo.len = n
+ if if_var.len < ctx.ifs.len:
+  o = if_var.len; n = ctx.ifs.len; if_var.reserve(n - o); if_ty.reserve(n - o)
+  trust { for i in o..n { if_var.ptr[i] = NO; if_ty.ptr[i] = T_VOID }; if_var.len = n; if_ty.len = n }
+ if elif_var.len < ctx.elifs.len:
+  o = elif_var.len; n = ctx.elifs.len; elif_var.reserve(n - o); elif_ty.reserve(n - o)
+  trust { for i in o..n { elif_var.ptr[i] = NO; elif_ty.ptr[i] = T_VOID }; elif_var.len = n; elif_ty.len = n }
+ if pinfo.len < ctx.pats.len:
+  o = pinfo.len; n = ctx.pats.len; pinfo.reserve(n - o)
+  trust { memzero((&pinfo.ptr[o]) as *byte, (n - o) * PatInfo.size); for i in o..n { pinfo.ptr[i].vid = NO }; pinfo.len = n }
+
+Sema.is_int(id uint) bool: tys[id].kind == K_INT
+Sema.is_float(id uint) bool: tys[id].kind == K_FLOAT
+Sema.is_signed(id uint) bool: tys[id].kind == K_INT && tys[id].flag
+Sema.is_opt(id uint) bool: tys[id].kind == K_OPT
+Sema.is_ptr(id uint) bool: tys[id].kind == K_PTR
+Sema.is_const_ptr(id uint) bool: tys[id].kind == K_PTR && tys[id].flag
+Sema.is_iface(id uint) bool: tys[id].kind == K_IFACE
+Sema.is_str_like(id uint) bool { t = tys[id]; t.kind == K_STR || t.kind == K_BYTES || (t.kind == K_SLICE && t.a == T_U8) }
+Sema.is_slice_like(id uint) bool { k = tys[id].kind; k == K_STR || k == K_BYTES || k == K_SLICE }
+Sema.unwrap_opt(id uint) uint: if tys[id].kind == K_OPT: tys[id].a else: id
+Sema.unwrap_opts(id uint) uint { c = id; while tys[c].kind == K_OPT { c = tys[c].a }; c }
+
+Sema.elem_ty(id uint) uint:
+ t = tys[id]
+ if t.kind == K_STR || t.kind == K_BYTES: return T_U8
+ if t.kind == K_SLICE || t.kind == K_ARRAY || t.kind == K_PTR: return t.a
+ NO
+
+Sema.struct_of(id uint) uint:
+ t = tys[id]
+ if t.kind == K_STRUCT: return t.a
+ if t.kind == K_PTR && tys[t.a].kind == K_STRUCT: return tys[t.a].a
+ NO
+
+Sema.enum_of(id uint) uint:
+ t = tys[id]
+ if t.kind == K_ENUM: return t.a
+ if t.kind == K_PTR && tys[t.a].kind == K_ENUM: return tys[t.a].a
+ NO
+
+Sema.recv_ty(r uint) uint uses alloc mem: if r >= RECV_ENUM: mk_enum(r - RECV_ENUM) else: mk_struct(r)
+Sema.recv_name(r uint) str: if r >= RECV_ENUM: enums[r - RECV_ENUM].name else: structs[r].name
+Sema.recv_is_mono(r uint) bool: if r >= RECV_ENUM: enums[r - RECV_ENUM].is_mono else: structs[r].is_mono
+
+Sema._calc_vb(sid uint) uint:
+ si = structs[sid]
+ if si.f_n < 2 || si.module >= ctx.mods.len: return NO
+ f0 = sfields[si.f_s]; f1 = sfields[si.f_s + 1]
+ if f0.name != "ptr" || f1.name != "len" || f0.off != 0 || f1.off != 8: return NO
+ pt = tys[f0.ty]
+ if pt.kind != K_PTR || !ctx.mods[si.module].is_std: return NO
+ mn = ctx.mods[si.module].name
+ if (mn == "vec" || mn == "std_vec" || mn == "std/vec") && si.is_mono && si.orig_name == "Vec": return pt.a
+ if (mn == "str" || mn == "std_str" || mn == "std/str") && !si.is_mono && si.name == "Buf": return T_U8
+ NO
+
+Sema.vec_buf_elem(bt uint) uint:
+ if bt == T_ERR || bt == NO: return NO
+ t = tys[bt]
+ inn = if t.kind == K_PTR: tys[t.a] else: t
+ if inn.kind != K_STRUCT: return NO
+ sid = inn.a
+ if sid < vec_elem.len { c = vec_elem[sid]; if c != NO - 1: return c }
+ r = _calc_vb(sid)
+ if sid < vec_elem.len:
+  si = structs[sid]
+  if si.f_n == 1: vec_elem[sid] = NO
+  elif si.f_n >= 2 { ft0 = sfields[si.f_s].ty; if ft0 != T_ERR && !(tys[ft0].kind == K_PTR && tys[ft0].a == T_ERR): vec_elem[sid] = r }
+ r
+
+Sema.ty_size(id uint) uint:
+ t = tys[id]
+ match t.kind:
+  K_ERR | K_VOID: 0
+  K_BOOL: 1
+  K_INT | K_FLOAT: t.a / 8
+  K_PTR | K_FNPTR: 8
+  K_STR | K_BYTES | K_SLICE | K_IFACE | K_CLOSURE: 16
+  K_ENUM: enums[t.a].size
+  K_STRUCT: structs[t.a].size
+  K_ARRAY: safety_util.sat_mul_sz(ty_size(t.a), t.b)
+  K_OPT:
+   ial = ty_align(t.a)
+   al = if ial > 8: ial else: 8
+   sz = pool.align_u(ty_size(t.a) + 1, al)
+   if sz < 16: 16 else: sz
+  _: 0
+
+Sema.ty_align(id uint) uint:
+ t = tys[id]
+ match t.kind:
+  K_INT | K_FLOAT: t.a / 8
+  K_PTR | K_FNPTR | K_STR | K_BYTES | K_SLICE | K_IFACE | K_CLOSURE: 8
+  K_ENUM: enums[t.a].align
+  K_STRUCT: structs[t.a].align
+  K_ARRAY: ty_align(t.a)
+  K_OPT:
+   ial = ty_align(t.a)
+   if ial > 8: ial else: 8
+  _: 1
+
+Sema.can_widen(fr uint, to uint) bool:
+ if fr == to || fr == T_ERR || to == T_ERR: return true
+ a = tys[fr]; b = tys[to]
+ if a.kind == K_INT && b.kind == K_INT:
+  if !a.flag && !b.flag: return a.a <= b.a
+  if a.flag && b.flag: return a.a <= b.a
+  if !a.flag && b.flag: return a.a < b.a
+  return false
+ if a.kind == K_FLOAT && b.kind == K_FLOAT: return a.a == 32 && b.a == 64
+ if a.kind == K_PTR && b.kind == K_PTR && b.flag: return a.a == b.a
+ if a.kind == K_ARRAY && (b.kind == K_BYTES || b.kind == K_STR) && a.a == T_U8: return true
+ if a.kind == K_ARRAY && b.kind == K_SLICE: return a.a == b.a
+ if a.kind == K_BYTES && b.kind == K_STR: return true
+ if a.kind == K_SLICE && a.a == T_U8 && (b.kind == K_BYTES || b.kind == K_STR): return true
+ if a.kind == K_BYTES && b.kind == K_SLICE && b.a == T_U8: return true
+ if a.kind == K_CLOSURE && b.kind == K_CLOSURE:
+  if a.b != b.b || clos_ret(a) != clos_ret(b) || ((clos_eff(a) & (~clos_eff(b))) & EFF_ENF) != 0: return false
+  for i..a.b { if tids[a.a + i] != tids[b.a + i]: return false }
+  return true
+ if b.kind == K_OPT: return can_widen(fr, b.a)
+ false
+
+Sema.unify(a uint, b uint) uint:
+ if a == T_VOID || a == T_ERR: return b
+ if b == T_VOID || b == T_ERR: return a
+ if can_widen(a, b): return b
+ a
+
+Sema.lookup_mod(from_m uint, nm str) uint uses alloc mem:
+ if alias_map.len > 0 { kb byte[128]; if mi = alias_map.get(pool.key_mi_buf(kb, from_m, nm, &ctx.sp)) { return mi } }
+ if mi = mod_map.get(nm): return mi
+ NO
+
+Sema.lookup_user_ty(mi uint, nm str) uint uses alloc mem:
+ kb byte[128]; k = pool.key_mi_buf(kb, mi, nm, &ctx.sp)
+ if sid = struct_map.get(k): return mk_struct(sid)
+ if eid = enum_map.get(k): return mk_enum(eid)
+ if iid = iface_map.get(k): return mk_iface(iid)
+ NO
+
+Sema.add_gfn_name(nm str) uses alloc mem:
+ if nm.len == 0: return
+ h = ((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63
+ gfn_bloom |= 1 << h
+ gfn_names.set(nm, 1)
+
+Sema.add_poly_mname(nm str) uses alloc mem:
+ if poly_mnames.len == 0: poly_mname1 = nm
+ poly_mnames.set(nm, 1)
+
+Sema.may_be_gfn(nm str) bool uses mem:
+ n = nm.len
+ if gfn_bloom == 0 || n == 0: return false
+ h = ((n * 31) ^ (nm[0] as uint) ^ (nm[n - 1] as uint)) & 63
+ (gfn_bloom & (1 << h)) != 0 && gfn_names.has(nm)
+
+Sema.may_be_poly_m(nm str) bool uses mem:
+ if poly_mnames.len == 0: return false
+ if poly_mnames.len == 1: return nm == poly_mname1
+ poly_mnames.has(nm)
+
+Sema.field_idx(sid uint, nm str) uint:
+ fs = structs[sid].f_s; fn_ = structs[sid].f_n; nlen = nm.len
+ b0 = if nlen > 0: nm[0] else: 0
+ for i..fn_:
+  sn = sfields[fs + i].name
+  if sn.len == nlen && (nlen == 0 || (sn[0] == b0 && (nlen == 1 || sn == nm))): return i
+ NO
+
+Sema.var_idx(eid uint, nm str) uint:
+ ei = enums[eid]
+ for i..ei.v_n:
+  if evars[ei.v_s + i].name == nm: return i
+ NO
+
+Sema.imethod_idx(iid uint, nm str) uint:
+ inf = ifaces[iid]
+ for i..inf.im_n:
+  if imethods[inf.im_s + i].name == nm: return i
+ NO
+
+Sema.fmt_ty(id uint) str uses alloc mem:
+ t = tys[id]
+ match t.kind:
+  K_ERR: "<err>"
+  K_VOID: "void"
+  K_BOOL: "bool"
+  K_STR: "str"
+  K_BYTES: "bytes"
+  K_INT:
+   if !t.flag: (if t.a == 8: "byte" elif t.a == 16: "half" elif t.a == 32: "word" else: "uint")
+   elif t.a == 64: "int"
+   else: pool.join_u(&ctx.sp, "i", t.a)
+  K_FLOAT: if t.a == 32: "f32" else: "f64"
+  K_PTR: pool.join2(&ctx.sp, if t.flag: "const *" else: "*", fmt_ty(t.a))
+  K_SLICE: pool.join2(&ctx.sp, "[]", fmt_ty(t.a))
+  K_OPT: pool.join2(&ctx.sp, "?", fmt_ty(t.a))
+  K_ARRAY:
+   sb = str.buf_new()
+   sb.push(fmt_ty(t.a)); sb.push_byte('['); sb.push_u64(t.b); sb.push_byte(']')
+   ctx.sp.take(&sb)
+  K_STRUCT:
+   si = structs[t.a]
+   if !str.starts_with(si.name, "__tup$"): return si.name
+   sb = str.buf_new(); sb.push_byte('(')
+   for i..si.f_n { if i > 0: sb.push(", "); sb.push(fmt_ty(sfields[si.f_s + i].ty)) }
+   sb.push_byte(')'); ctx.sp.take(&sb)
+  K_ENUM: enums[t.a].name
+  K_IFACE: ifaces[t.a].name
+  K_FNPTR | K_CLOSURE:
+   sb = str.buf_new(); sb.push(if t.kind == K_CLOSURE: "Fn(" else: "fn(")
+   for i..t.b { if i > 0: sb.push(", "); sb.push(fmt_ty(tids[t.a + i])) }
+   sb.push_byte(')'); rt = if t.kind == K_CLOSURE: clos_ret(t) else: t.c
+   if rt != T_VOID { sb.push_byte(' '); sb.push(fmt_ty(rt)) }
+   if t.kind == K_CLOSURE && clos_eff(t) != 0 { sb.push(" uses "); sb.push(safety_util.fmt_eff(&ctx.sp, clos_eff(t))) }
+   ctx.sp.take(&sb)
+  _: "?"
+
+scalar_by_name(nm str) uint:
+ n = nm.len
+ if n < 2 || n > 5: return NO
+ b = nm[0]
+ if n == 2:
+  if nm[1] != '8': NO elif b == 'u': T_U8 elif b == 'i': T_I8 else: NO
+ elif n == 3:
+  if b == 'u': (if nm == "u64": T_U64 elif nm == "u32": T_U32 elif nm == "u16": T_U16 else: NO)
+  elif b == 'i': (if nm == "int" || nm == "i64": T_I64 elif nm == "i32": T_I32 elif nm == "i16": T_I16 else: NO)
+  elif b == 'f': (if nm == "f64": T_F64 elif nm == "f32": T_F32 else: NO)
+  elif nm == "str": T_STR
+  else: NO
+ elif n == 4:
+  if b == 'u': (if nm == "uint": T_U64 else: NO)
+  elif b == 'b': (if nm == "bool": T_BOOL elif nm == "byte": T_U8 else: NO)
+  elif b == 'w': (if nm == "word": T_U32 else: NO)
+  elif b == 'v': (if nm == "void": T_VOID else: NO)
+  elif nm == "half": T_U16
+  else: NO
+ elif b == 'b': (if nm == "bytes": T_BYTES else: NO)
+ elif b == 'u': (if nm == "usize": T_U64 else: NO)
+ elif nm == "isize": T_I64
+ else: NO
+
+eff_bit(nm str) uint:
+ if nm == "mem": EFF_MEM elif nm == "alloc": EFF_ALLOC elif nm == "io": EFF_IO elif nm == "net": EFF_NET elif nm == "mmio": EFF_MMIO elif nm == "panic" || nm == "trap": EFF_PANIC elif nm == "div": EFF_DIV elif nm == "sync": EFF_SYNC else: 0
+
+builtin_id(nm str) uint:
+ n = nm.len
+ if n < 3 || n > 15: return 0
+ match nm[0]:
+  'a':
+   if n == 3 && nm == "arg": BI_ARG
+   elif n == 5 && nm == "alloc": BI_ALLOC
+   elif n == 6 && nm == "assert": BI_ASSERT
+   elif n == 7: (if nm == "alignof": BI_ALIGNOF elif nm == "asm_u32": BI_ASM_U32 else: 0)
+   elif n == 8: (if nm == "align_up": BI_ALIGN_UP elif nm == "args_len": BI_ARGS_LEN else: 0)
+   elif n == 10: (if nm == "atomic_add": BI_AT_ADD elif nm == "atomic_cas": BI_AT_CAS elif nm == "atomic_sub": BI_AT_SUB else: 0)
+   elif n == 11: (if nm == "atomic_load": BI_AT_LOAD elif nm == "atomic_xchg": BI_AT_XCHG else: 0)
+   elif n == 12 && nm == "atomic_store": BI_AT_STORE
+   else: 0
+  'b': if n == 7: (if nm == "bswap32": BI_BSWAP32 elif nm == "bswap64": BI_BSWAP64 else: 0) else: 0
+  'c':
+   if n == 3: (if nm == "clz": BI_CLZ elif nm == "ctz": BI_CTZ else: 0)
+   elif n == 8: (if nm == "clock_ns": BI_CLOCK_NS elif nm == "close_fd": BI_CLOSE_FD elif nm == "cond_new": BI_CV_NEW elif nm == "crc32_u8": BI_CRC32_U8 else: 0)
+   elif n == 9: (if nm == "cond_free": BI_CV_FREE elif nm == "cond_wait": BI_CV_WAIT elif nm == "cpu_count": BI_CPU_COUNT elif nm == "crc32_u32": BI_CRC32_U32 elif nm == "crc32_u64": BI_CRC32_U64 else: 0)
+   elif n == 10 && nm == "chmod_exec": BI_CHMOD_EXEC
+   elif n == 11 && nm == "cond_signal": BI_CV_SIG
+   elif n == 14 && nm == "cond_broadcast": BI_CV_BCAST
+   else: 0
+  'd': if n == 8 && nm == "drop_val": BI_DROP_VAL else: 0
+  'e': if n == 4 && nm == "exit": BI_EXIT elif n == 5 && nm == "eputs": BI_EPUTS else: 0
+  'f': if n == 4 && nm == "free": BI_FREE elif n == 9 && nm == "file_size": BI_FILE_SIZE elif n == 11 && nm == "file_exists": BI_FILE_EXISTS elif n == 15 && nm == "fd_set_nonblock": BI_FD_NB else: 0
+  'g': if n == 6 && nm == "getenv": BI_GETENV else: 0
+  'l': if n == 4 && nm == "load": BI_LOAD else: 0
+  'm': if n == 5 && nm == "mkdir": BI_MKDIR elif n == 6 && nm == "memcpy": BI_MEMCPY elif n == 7 && nm == "memzero": BI_MEMZERO elif n == 9 && nm == "mutex_new": BI_MU_NEW elif n == 10: (if nm == "mutex_free": BI_MU_FREE elif nm == "mutex_lock": BI_MU_LOCK else: 0) elif n == 12 && nm == "mutex_unlock": BI_MU_UNLOCK else: 0
+  'o': if n == 7 && nm == "open_fd": BI_OPEN_FD else: 0
+  'p': if n == 4 && nm == "puts": BI_PUTS elif n == 6 && nm == "popcnt": BI_POPCNT elif n == 7: (if nm == "print_u": BI_PRINT_U elif nm == "print_i": BI_PRINT_I elif nm == "print_f": BI_PRINT_F else: 0) elif n == 8 && nm == "poll_fds": BI_POLL else: 0
+  'r': if n == 7: (if nm == "realloc": BI_REALLOC elif nm == "read_fd": BI_READ_FD else: 0) elif n == 8 && nm == "run_proc": BI_RUN_PROC elif n == 11 && nm == "remove_file": BI_REMOVE_FILE else: 0
+  's':
+   if n == 5 && nm == "store": BI_STORE
+   elif n == 6 && nm == "sizeof": BI_SIZEOF
+   elif n == 8 && nm == "sleep_ns": BI_SLEEP_NS
+   elif n == 9 && nm == "sys_rmdir": BI_REMOVE_DIR
+   elif n == 10: (if nm == "sys_getpid": BI_GETPID elif nm == "sys_random": BI_SYS_RANDOM elif nm == "sys_rename": BI_RENAME else: 0)
+   elif n == 12: (if nm == "sha256_block": BI_SHA256_BLOCK elif nm == "sys_read_dir": BI_READ_DIR elif nm == "sys_realpath": BI_REALPATH else: 0)
+   elif n == 13 && nm == "sys_path_kind": BI_PATH_KIND
+   else: 0
+  't': if n == 4 && nm == "trap": BI_TRAP elif n == 10: (if nm == "tcp_accept": BI_TCP_ACCEPT elif nm == "tcp_listen": BI_TCP_LISTEN else: 0) elif n == 11: (if nm == "tcp_connect": BI_TCP_CONN elif nm == "thread_join": BI_TH_JOIN else: 0) elif n == 12 && nm == "thread_spawn": BI_TH_SPAWN elif n == 14 && nm == "tcp_local_port": BI_TCP_PORT else: 0
+  'w': if n == 8 && nm == "write_fd": BI_WRITE_FD else: 0
+  _: 0

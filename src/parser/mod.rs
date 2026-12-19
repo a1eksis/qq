@@ -1,0 +1,499 @@
+mod decl;
+mod expr;
+mod fstr;
+mod stmt;
+
+use crate::ast::{Arena, ArrayLen, Expr, ExprId, Module, Stmt, StmtId, TypeExpr};
+use crate::lexer::token::EOF_TOKEN;
+use crate::lexer::{TokKind, Token};
+use crate::span::{DiagBag, FileId, Span};
+use crate::types::is_scalar_type_name;
+
+pub(super) const MAX_NEST: u32 = 512;
+pub(super) const MAX_CHAIN: u32 = 256;
+
+#[derive(Clone, Copy)]
+pub(super) struct Mark { pub(super) pos: usize, pub(super) prev_span: Span, pub(super) diags_len: usize, pub(super) pending_gt: bool, pub(super) type_arg_depth: usize, pub(super) depth: u32 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockMode { SingleInline, MultiInline }
+
+#[derive(Clone, Copy)]
+pub(super) struct FrameOpts {
+    pub(super) mode: BlockMode,
+    pub(super) allow_comma: bool,
+    pub(super) require_delim: bool,
+    pub(super) require_indent: bool,
+}
+
+impl FrameOpts {
+    const fn new(mode: BlockMode, allow_comma: bool, require_delim: bool, require_indent: bool) -> Self {
+        Self { mode, allow_comma, require_delim, require_indent }
+    }
+}
+
+pub(super) const BLOCK_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, false, true, true);
+pub(super) const ITEMS_OPTS: FrameOpts = FrameOpts::new(BlockMode::MultiInline, true, false, false);
+pub(super) const MATCH_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, true, true, true);
+
+pub struct Parser<'a> {
+    pub(super) tokens: &'a [Token],
+    pub(super) pos: usize,
+    pub(super) prev_span: Span,
+    pub(super) no_inline_catch: bool,
+    pub(super) stop_at_as: bool,
+    pub(super) in_call_arg: bool,
+    pub(super) in_brace: bool,
+    pub(super) pending_gt: bool,
+    pub(super) type_arg_depth: usize,
+    pub(super) depth: u32,
+    pub arena: &'a mut Arena,
+    pub diags: &'a mut DiagBag,
+}
+
+pub fn parse_module(
+    name: String,
+    file: FileId,
+    tokens: &[Token],
+    arena: &mut Arena,
+    diags: &mut DiagBag,
+) -> Module {
+    let first_diag = diags.items.len();
+    let init = tokens.first().map_or(0, |t| t.span.start as usize);
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        prev_span: Span::new(file, init, init),
+        no_inline_catch: false,
+        stop_at_as: false,
+        in_call_arg: false,
+        in_brace: false,
+        pending_gt: false,
+        type_arg_depth: 0,
+        depth: 0,
+        arena,
+        diags,
+    };
+    let (mut imports, mut decls) = (Vec::new(), Vec::new());
+    p.skip_nl();
+    while !p.at(&TokKind::Eof) {
+        let before = p.pos;
+        let doc = p.collect_docs();
+        if p.at(&TokKind::Eof) { break; }
+        if p.at(&TokKind::Import) {
+            imports.push(p.parse_import());
+        } else if let Some(d) = p.parse_decl(doc) {
+            decls.push(d);
+        }
+        p.skip_nl();
+        if p.pos == before && !p.at(&TokKind::Eof) {
+            p.bump();
+            p.recover_line();
+        }
+    }
+    if let Some(i) = p.diags.items[first_diag..].iter().position(|d| d.code == "E020") {
+        // The nesting guard consumed the rest of the module. Ignore missing delimiters on unwind.
+        p.diags.items.truncate(first_diag + i + 1);
+        decls.clear();
+    }
+    Module { name, file, is_std: false, imports, decls }
+}
+
+pub(crate) fn is_upper_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.first().is_some_and(u8::is_ascii_uppercase) || (b.first() == Some(&b'_') && b.get(1).is_some_and(u8::is_ascii_uppercase))
+}
+
+impl Parser<'_> {
+    pub(super) fn cur(&self) -> &Token { self.peek(0) }
+    pub(super) fn peek(&self, off: usize) -> &Token { self.tokens.get(self.pos.saturating_add(off)).unwrap_or(&EOF_TOKEN) }
+    pub(super) fn at(&self, k: &TokKind) -> bool { &self.cur().kind == k }
+    pub(super) fn at_ident(&self) -> bool { matches!(self.cur().kind, TokKind::Ident(_)) }
+    pub(super) fn at_member_ident(&self) -> bool { matches!(self.cur().kind, TokKind::Ident(_) | TokKind::With) }
+    pub(super) fn expect_member_ident(&mut self, what: &str) -> (String, Span) {
+        if self.at(&TokKind::With) { let sp = self.bump().span; return ("with".into(), sp); }
+        self.expect_ident(what)
+    }
+
+    pub(super) fn save(&self) -> Mark {
+        Mark { pos: self.pos, prev_span: self.prev_span, diags_len: self.diags.items.len(), pending_gt: self.pending_gt, type_arg_depth: self.type_arg_depth, depth: self.depth }
+    }
+
+    pub(super) fn restore(&mut self, m: Mark) {
+        (self.pos, self.prev_span, self.pending_gt, self.type_arg_depth, self.depth) = (m.pos, m.prev_span, m.pending_gt, m.type_arg_depth, m.depth);
+        self.diags.items.truncate(m.diags_len);
+    }
+
+    pub(super) fn enter_nest(&mut self) -> bool {
+        if self.depth >= MAX_NEST {
+            let sp = self.cur().span;
+            self.diags.error("E020", sp, format!("nesting depth exceeds maximum of {MAX_NEST}"));
+            self.pos = self.tokens.len();
+            return false;
+        }
+        self.depth += 1; true
+    }
+
+    pub(super) fn step_chain(&mut self, steps: &mut u32) -> bool {
+        if *steps >= MAX_CHAIN || self.depth >= MAX_NEST {
+            let sp = self.cur().span;
+            self.diags.error("E020", sp, "expression nesting depth exceeds limit");
+            self.pos = self.tokens.len();
+            return false;
+        }
+        *steps += 1; self.depth += 1; true
+    }
+
+    pub(super) fn span_from(&self, start: Span) -> Span {
+        if self.prev_span.file == start.file {
+            Span { file: start.file, start: start.start, end: start.end.max(self.prev_span.end) }
+        } else {
+            start
+        }
+    }
+
+    pub(super) fn expr(&mut self, e: Expr, start: Span) -> ExprId {
+        let sp = self.span_from(start);
+        self.arena.expr(e, sp)
+    }
+
+    pub(super) fn stmt(&mut self, s: Stmt, start: Span) -> StmtId {
+        let sp = self.span_from(start);
+        self.arena.stmt(s, sp)
+    }
+
+    pub(super) fn with_flags<T>(
+        &mut self,
+        in_call_arg: bool,
+        stop_at_as: bool,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let (pc, pa) = (self.in_call_arg, self.stop_at_as);
+        (self.in_call_arg, self.stop_at_as) = (in_call_arg, stop_at_as);
+        let res = f(self);
+        (self.in_call_arg, self.stop_at_as) = (pc, pa);
+        res
+    }
+
+    pub(super) fn bump(&mut self) -> Token {
+        let t = self.cur().clone();
+        self.prev_span = t.span;
+        if !matches!(t.kind, TokKind::Eof) {
+            self.pos += 1;
+        }
+        t
+    }
+
+    pub(super) fn eat(&mut self, k: &TokKind) -> bool {
+        if self.at(k) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn expect(&mut self, k: &TokKind, what: &str) -> Span {
+        if self.at(k) {
+            self.bump().span
+        } else {
+            let sp = self.cur().span;
+            if self.pos >= self.tokens.len() && self.diags.items.last().is_some_and(|d| d.code == "E020") { return sp; }
+            self.diags.error("E010", sp, format!("expected {what}, found {:?}", self.cur().kind));
+            sp
+        }
+    }
+
+    pub(super) fn expect_ident(&mut self, what: &str) -> (String, Span) {
+        if let TokKind::Ident(s) = &self.cur().kind {
+            let s = s.clone();
+            (s, self.bump().span)
+        } else {
+            let sp = self.cur().span;
+            self.diags.error("E011", sp, format!("expected {what}, found {:?}", self.cur().kind));
+            (String::new(), sp)
+        }
+    }
+
+    pub(super) fn skip_nl(&mut self) {
+        while matches!(self.cur().kind, TokKind::Newline | TokKind::Semi) {
+            self.bump();
+        }
+    }
+
+    pub(super) fn skip_nl_and_docs(&mut self) {
+        while matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) {
+            self.bump();
+        }
+    }
+
+    pub(super) fn collect_docs(&mut self) -> String {
+        let mut lines = Vec::new();
+        loop {
+            self.skip_nl();
+            if let TokKind::Doc(s) = &self.cur().kind {
+                lines.push(s.clone());
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub(super) fn at_stmt_end(&self) -> bool {
+        matches!(
+            self.cur().kind,
+            TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof
+        )
+    }
+
+    pub(super) fn recover_line(&mut self) {
+        while !matches!(self.cur().kind, TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
+            self.bump();
+        }
+        self.skip_nl();
+    }
+
+    fn push_framed_item<T>(
+        &mut self,
+        opts: FrameOpts,
+        out: &mut Vec<T>,
+        parse_item: &mut impl FnMut(&mut Self) -> Option<T>,
+        recover_line: bool,
+    ) {
+        let before = self.pos;
+        if let Some(v) = parse_item(self) {
+            out.push(v);
+        }
+        if opts.allow_comma {
+            self.eat(&TokKind::Comma);
+        }
+        self.eat(&TokKind::Semi);
+        if self.pos == before {
+            if recover_line {
+                self.recover_line();
+            } else {
+                self.bump();
+            }
+        }
+    }
+
+    /// Parses a `{ ... }`, `:\n<Indent> ... <Dedent>`, or `: inline` block with progress guards.
+    pub(super) fn parse_framed<T>(
+        &mut self,
+        opts: FrameOpts,
+        mut parse_item: impl FnMut(&mut Self) -> Option<T>,
+    ) -> Vec<T> {
+        let (mut items, prev_brace) = (Vec::new(), self.in_brace);
+        if self.eat(&TokKind::LBrace) {
+            self.in_brace = true;
+            while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
+                self.skip_nl_and_docs();
+                if opts.allow_comma && self.eat(&TokKind::Comma) {
+                    continue;
+                }
+                if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
+                    break;
+                }
+                self.push_framed_item(opts, &mut items, &mut parse_item, false);
+            }
+            self.in_brace = prev_brace;
+            self.expect(&TokKind::RBrace, "`}`");
+            return items;
+        }
+        if !self.eat(&TokKind::Colon) {
+            if opts.require_delim {
+                self.expect(&TokKind::Colon, "`:` or `{`");
+            }
+            return items;
+        }
+        if self.eat(&TokKind::Newline) {
+            self.in_brace = false;
+            if self.eat(&TokKind::Indent) {
+                while !matches!(self.cur().kind, TokKind::Dedent | TokKind::Eof) {
+                    self.skip_nl_and_docs();
+                    if matches!(self.cur().kind, TokKind::Dedent | TokKind::Eof) {
+                        break;
+                    }
+                    self.push_framed_item(opts, &mut items, &mut parse_item, true);
+                    let prev_ok = self.pos > 0
+                        && matches!(self.tokens[self.pos - 1].kind, TokKind::Dedent | TokKind::Newline | TokKind::Semi);
+                    if opts.mode == BlockMode::SingleInline && !opts.allow_comma && !self.at_stmt_end() && !prev_ok {
+                        self.diags.error("E010", self.cur().span, format!("unexpected token {:?}", self.cur().kind));
+                        self.recover_line();
+                    }
+                }
+                self.eat(&TokKind::Dedent);
+            } else if opts.require_indent {
+                self.diags.error("E016", self.cur().span, "expected indented block");
+            }
+            self.in_brace = prev_brace;
+            return items;
+        }
+        if opts.mode == BlockMode::SingleInline {
+            if !self.at_stmt_end()
+                && let Some(v) = parse_item(self)
+            {
+                items.push(v);
+                if !prev_brace && !opts.allow_comma && self.at(&TokKind::Semi) {
+                    self.diags.error("E017", self.cur().span, "use `{ ... }` for multiple statements after `:`");
+                }
+            }
+        } else {
+            while !self.at_stmt_end() {
+                self.push_framed_item(opts, &mut items, &mut parse_item, false);
+            }
+        }
+        items
+    }
+
+    pub(super) fn starts_explicit_type(&self) -> bool {
+        !self.pending_gt && self.starts_type_at(self.pos)
+    }
+
+    fn starts_type_at(&self, i: usize) -> bool {
+        let cur = self.tokens.get(i).unwrap_or(&EOF_TOKEN);
+        match &cur.kind {
+            TokKind::Star | TokKind::Const | TokKind::LBrack | TokKind::Question | TokKind::QLBrack | TokKind::Fn => true,
+            TokKind::LParen => self.starts_type_at(i + 1),
+            TokKind::Ident(s) => {
+                let p1 = self.tokens.get(i + 1).unwrap_or(&EOF_TOKEN);
+                let p2 = self.tokens.get(i + 2).unwrap_or(&EOF_TOKEN);
+                is_scalar_type_name(s)
+                    || is_upper_ident(s)
+                    || p1.kind == TokKind::LBrack
+                    || (p1.kind == TokKind::Dot && matches!(&p2.kind, TokKind::Ident(t) if is_upper_ident(t)))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn parse_type(&mut self) -> TypeExpr {
+        if !self.enter_nest() { return TypeExpr::Void; }
+        let r = self.parse_type_inner(); self.depth -= 1; r
+    }
+
+    fn parse_type_inner(&mut self) -> TypeExpr {
+        if self.eat(&TokKind::Question) {
+            return TypeExpr::Opt(Box::new(self.parse_type()));
+        }
+        if self.eat(&TokKind::QLBrack) {
+            return TypeExpr::Opt(Box::new(self.parse_bracket_type()));
+        }
+        if self.eat(&TokKind::Const) {
+            self.expect(&TokKind::Star, "`*` after `const`");
+            return TypeExpr::Ptr { is_const: true, inner: Box::new(self.parse_type()) };
+        }
+        if self.eat(&TokKind::Star) {
+            let is_const = self.eat(&TokKind::Const);
+            return TypeExpr::Ptr { is_const, inner: Box::new(self.parse_type()) };
+        }
+        if self.eat(&TokKind::LBrack) {
+            return self.parse_bracket_type();
+        }
+        if self.eat(&TokKind::Fn) { return self.parse_fn_ptr_type(false); }
+        if matches!(&self.cur().kind, TokKind::Ident(s) if s == "Fn") && self.peek(1).kind == TokKind::LParen { self.bump(); return self.parse_fn_ptr_type(true); }
+        if self.eat(&TokKind::LParen) {
+            let elems = self.parse_csv(&TokKind::RParen, |p| Some(p.parse_type()));
+            self.expect(&TokKind::RParen, "`)`");
+            if elems.len() == 1 { return elems.into_iter().next().unwrap(); }
+            return TypeExpr::Tuple(elems);
+        }
+        let (first, _) = self.expect_ident("type name");
+        let (module, name) = if !self.pending_gt && self.eat(&TokKind::Dot) {
+            (Some(first), self.expect_ident("qualified type name").0)
+        } else {
+            (None, first)
+        };
+        if module.is_none() && name == "void" {
+            return TypeExpr::Void;
+        }
+        let mut base = if !self.pending_gt
+            && !is_scalar_type_name(&name)
+            && self.at(&TokKind::Lt)
+            && !self.cur().ws_before
+            && let Some(args) = self.try_parse_type_args()
+        {
+            TypeExpr::Generic { module, name, args }
+        } else {
+            match module {
+                Some(m) => TypeExpr::Qual(m, name),
+                None => TypeExpr::Named(name),
+            }
+        };
+        let mut steps = 0;
+        while !self.pending_gt && self.at(&TokKind::LBrack) && !self.cur().ws_before {
+            if !self.step_chain(&mut steps) { break; }
+            self.bump();
+            let len = self.parse_array_len();
+            self.expect(&TokKind::RBrack, "`]`");
+            base = TypeExpr::Array { inner: Box::new(base), len };
+        }
+        self.depth -= steps;
+        base
+    }
+
+    fn parse_bracket_type(&mut self) -> TypeExpr {
+        if self.eat(&TokKind::RBrack) {
+            return TypeExpr::Slice(Box::new(self.parse_type()));
+        }
+        let len = self.parse_array_len();
+        self.expect(&TokKind::RBrack, "`]`");
+        TypeExpr::Array { inner: Box::new(self.parse_type()), len }
+    }
+
+    fn parse_array_len(&mut self) -> ArrayLen {
+        match &self.cur().kind {
+            TokKind::Int(v) => { let v = *v; self.bump(); ArrayLen::Lit(v) }
+            TokKind::Ident(s) => { let s = s.clone(); self.bump(); ArrayLen::Const(s) }
+            _ => { self.diags.error("E015", self.cur().span, "expected array length integer or constant"); ArrayLen::Lit(0) }
+        }
+    }
+
+    pub(super) fn parse_csv<T>(&mut self, close: &TokKind, mut f: impl FnMut(&mut Self) -> Option<T>) -> Vec<T> {
+        let mut out = Vec::new();
+        while !self.at(close) && !self.at(&TokKind::Eof) {
+            let before = self.pos;
+            if let Some(v) = f(self) { out.push(v); }
+            self.eat(&TokKind::Comma);
+            if self.pos == before { self.bump(); }
+        }
+        out
+    }
+
+    fn parse_fn_ptr_type(&mut self, is_clos: bool) -> TypeExpr {
+        self.expect(&TokKind::LParen, "`(`");
+        let params = self.parse_csv(&TokKind::RParen, |p| Some(p.parse_type()));
+        self.expect(&TokKind::RParen, "`)`");
+        let ret = self.parse_opt_ret().map(Box::new);
+        if !is_clos { return TypeExpr::FnPtr { params, ret }; }
+        let mut effects = Vec::new();
+        if self.eat(&TokKind::Uses) {
+            while let TokKind::Ident(s) = &self.cur().kind { effects.push(s.clone()); self.bump(); self.eat(&TokKind::Comma); }
+        }
+        TypeExpr::Closure { params, ret, effects }
+    }
+
+    fn eat_type_gt(&mut self) -> bool {
+        if self.pending_gt { self.pending_gt = false; return true; }
+        if self.eat(&TokKind::Gt) { return true; }
+        if self.type_arg_depth > 1 && self.at(&TokKind::Shr) { self.bump(); self.pending_gt = true; return true; }
+        false
+    }
+
+    pub(super) fn try_parse_type_args(&mut self) -> Option<Vec<TypeExpr>> {
+        if self.pending_gt || !self.at(&TokKind::Lt) { return None; }
+        let mark = self.save();
+        self.bump(); self.type_arg_depth += 1;
+        let mut args = Vec::new();
+        loop {
+            if !self.starts_explicit_type() { self.restore(mark); return None; }
+            args.push(self.parse_type());
+            if self.diags.items.len() != mark.diags_len { self.restore(mark); return None; }
+            if self.eat_type_gt() { self.type_arg_depth -= 1; return Some(args); }
+            if !self.eat(&TokKind::Comma) { self.restore(mark); return None; }
+            if self.eat_type_gt() { self.type_arg_depth -= 1; return Some(args); }
+        }
+    }
+}

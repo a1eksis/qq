@@ -1,0 +1,499 @@
+use crate::ast::{BinOp, CallArg, CatchArm, Expr, ExprId, LambdaParam, LitField, Stmt, TypeExpr, UnOp};
+use crate::lexer::TokKind;
+use crate::span::Span;
+use crate::types::is_scalar_type_name;
+
+use super::{Parser, is_upper_ident};
+
+impl Parser<'_> {
+    pub(super) fn parse_expr(&mut self) -> ExprId {
+        let sp = self.cur().span; if !self.enter_nest() { return self.expr(Expr::Int(0), sp); }
+        let r = self.parse_expr_inner(); self.depth -= 1; r
+    }
+
+    fn parse_expr_inner(&mut self) -> ExprId {
+        let mut lhs = self.parse_bin(1);
+        let mut steps = 0;
+        while self.eat(&TokKind::QQ) {
+            if !self.step_chain(&mut steps) { break; }
+            let rhs = self.parse_bin(1);
+            let start = self.arena.get_expr(lhs).1;
+            lhs = self.expr(Expr::Coalesce { lhs, rhs }, start);
+        }
+        self.depth -= steps;
+        if self.eat(&TokKind::Catch) { let arms = self.parse_catch_arms(); let propagate = self.eat(&TokKind::Question); let start = self.arena.get_expr(lhs).1; lhs = self.expr(Expr::Catch { inner: lhs, arms, propagate }, start); }
+        lhs
+    }
+
+    fn parse_catch_arms(&mut self) -> Vec<CatchArm> {
+        if self.eat(&TokKind::LBrace) {
+            let mut arms = Vec::new();
+            while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
+                self.skip_nl_and_docs();
+                if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) { break; }
+                let before = self.pos;
+                let tag = match &self.cur().kind {
+                    TokKind::Ident(s) => { let s = s.clone(); self.bump(); (s != "_").then_some(s) }
+                    _ => None,
+                };
+                let pb = self.in_brace; self.in_brace = true;
+                let body = self.parse_block();
+                self.in_brace = pb;
+                arms.push(CatchArm { tag, body });
+                self.eat(&TokKind::Semi); self.eat(&TokKind::Comma);
+                if self.pos == before { self.bump(); }
+            }
+            self.expect(&TokKind::RBrace, "`}`");
+            return arms;
+        }
+        let tag = if self.at_ident() && self.peek(1).kind == TokKind::Colon {
+            let (s, _) = self.expect_ident("tag"); self.bump(); (s != "_").then_some(s)
+        } else { None };
+        let stmt = self.with_flags(false, false, Self::parse_stmt);
+        vec![CatchArm { tag, body: vec![stmt] }]
+    }
+
+    fn peek_binop(&self) -> Option<BinOp> {
+        Some(match self.cur().kind {
+            TokKind::OrOr => BinOp::LogOr,
+            TokKind::AndAnd => BinOp::LogAnd,
+            TokKind::EqEq => BinOp::Eq,
+            TokKind::BangEq => BinOp::Ne,
+            TokKind::Lt => BinOp::Lt,
+            TokKind::LtEq => BinOp::Le,
+            TokKind::Gt => BinOp::Gt,
+            TokKind::GtEq => BinOp::Ge,
+            TokKind::Pipe => BinOp::Or,
+            TokKind::Caret => BinOp::Xor,
+            TokKind::Amp => BinOp::And,
+            TokKind::Shl => BinOp::Shl,
+            TokKind::Shr => BinOp::Shr,
+            TokKind::Plus => BinOp::Add,
+            TokKind::Minus => BinOp::Sub,
+            TokKind::Star => BinOp::Mul,
+            TokKind::Slash => BinOp::Div,
+            TokKind::Pct => BinOp::Rem,
+            _ => return None,
+        })
+    }
+
+    /// Single precedence-climbing loop reusing `BinOp::prec()`.
+    fn parse_bin(&mut self, min_prec: u8) -> ExprId {
+        let mut lhs = self.parse_cast();
+        let mut steps = 0;
+        loop {
+            if min_prec <= 3 && self.eat(&TokKind::In) {
+                if !self.step_chain(&mut steps) { break; }
+                lhs = self.parse_in_list(lhs);
+                continue;
+            }
+            let Some(op) = self.peek_binop().filter(|o| o.prec() >= min_prec) else { break };
+            if !self.step_chain(&mut steps) { break; }
+            self.bump();
+            let start = self.arena.get_expr(lhs).1;
+            if op.is_cmp() {
+                let (mut vals, mut ops) = (vec![lhs, self.parse_bin(4)], vec![op]);
+                while let Some(next_op) = self.peek_binop() && next_op.is_cmp() {
+                    self.bump(); ops.push(next_op); vals.push(self.parse_bin(4));
+                }
+                let node = if ops.len() == 1 { Expr::Binary { op: ops[0], lhs: vals[0], rhs: vals[1] } } else { Expr::ChainedCmp { vals, ops } };
+                lhs = self.expr(node, start);
+            } else {
+                let rhs = self.parse_bin(op.prec() + 1);
+                lhs = self.expr(Expr::Binary { op, lhs, rhs }, start);
+            }
+        }
+        self.depth -= steps;
+        lhs
+    }
+
+    fn parse_in_list(&mut self, val: ExprId) -> ExprId {
+        let items = if self.eat(&TokKind::LParen) {
+            let v = self.with_flags(false, false, |p| p.parse_csv(&TokKind::RParen, |p| Some(p.parse_bin(4))));
+            self.expect(&TokKind::RParen, "`)`");
+            v
+        } else {
+            let mut v = vec![self.parse_bin(4)];
+            while !self.in_call_arg && self.eat(&TokKind::Comma) {
+                v.push(self.parse_bin(4));
+            }
+            v
+        };
+        let start = self.arena.get_expr(val).1;
+        self.expr(Expr::InList { val, items }, start)
+    }
+
+    fn parse_cast(&mut self) -> ExprId {
+        let mut lhs = self.parse_unary();
+        let mut steps = 0;
+        while self.at(&TokKind::As) && !(self.stop_at_as && self.at_cond_as_bind()) {
+            if !self.step_chain(&mut steps) { break; }
+            self.bump();
+            let ty = self.parse_type();
+            let start = self.arena.get_expr(lhs).1;
+            lhs = self.expr(Expr::Cast { ty, inner: lhs }, start);
+        }
+        self.depth -= steps;
+        lhs
+    }
+
+    fn parse_unary(&mut self) -> ExprId {
+        let sp = self.cur().span; if !self.enter_nest() { return self.expr(Expr::Int(0), sp); }
+        let r = self.parse_unary_inner(); self.depth -= 1; r
+    }
+
+    fn parse_unary_inner(&mut self) -> ExprId {
+        let start = self.cur().span;
+        let op = match self.cur().kind {
+            TokKind::Minus => Some(UnOp::Neg),
+            TokKind::Tilde => Some(UnOp::BitNot),
+            TokKind::Bang => Some(UnOp::Not),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.bump();
+            let inner = self.parse_unary();
+            return self.expr(Expr::Unary { op, inner }, start);
+        }
+        if self.eat(&TokKind::Amp) {
+            let inner = self.parse_unary();
+            return self.expr(Expr::AddrOf(inner), start);
+        }
+        if self.eat(&TokKind::Star) {
+            // Only `*uint(x)` (scalar type) casts and derefs; `*Foo(x)` derefs the call `Foo(x)`.
+            let is_scalar_ptr_cast = matches!(&self.cur().kind, TokKind::Ident(s) if is_scalar_type_name(s))
+                && self.peek(1).kind == TokKind::LParen
+                && !self.peek(1).ws_before;
+            if is_scalar_ptr_cast {
+                let ty = self.parse_type();
+                self.expect(&TokKind::LParen, "`(`");
+                let inner = self.with_flags(false, false, Self::parse_expr);
+                self.expect(&TokKind::RParen, "`)`");
+                let ptr_ty = TypeExpr::Ptr { is_const: false, inner: Box::new(ty) };
+                let cast = self.expr(Expr::Cast { ty: ptr_ty, inner }, start);
+                return self.expr(Expr::Deref(cast), start);
+            }
+            let inner = self.parse_unary();
+            return self.expr(Expr::Deref(inner), start);
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> ExprId {
+        let start = self.cur().span;
+        let mut expr = self.parse_primary();
+        let mut steps = 0;
+        loop {
+            let next = if self.eat(&TokKind::Dot) {
+                let name = if let TokKind::Int(k) = self.cur().kind { self.bump(); format!("_{k}") } else { self.expect_member_ident("field or method name").0 };
+                self.expr(Expr::Field { base: expr, name }, start)
+            } else if self.eat(&TokKind::QDot) {
+                let inner = self.expr(Expr::Try(expr), start);
+                let name = if let TokKind::Int(k) = self.cur().kind { self.bump(); format!("_{k}") } else { self.expect_member_ident("field or method name").0 };
+                self.expr(Expr::Field { base: inner, name }, start)
+            } else if self.at(&TokKind::LBrace) && !self.cur().ws_before && let Some(ty) = self.expr_as_type(expr) {
+                self.parse_struct_lit(start, Some(ty))
+            } else if self.at(&TokKind::Lt) && !self.cur().ws_before && self.can_have_type_args(expr) {
+                let Some(n) = self.try_parse_generic_postfix(expr, start) else { break };
+                n
+            } else if self.at(&TokKind::LParen) && !self.cur().ws_before {
+                self.parse_call_suffix(expr, Vec::new(), start)
+            } else if self.at(&TokKind::QLBrack) || (self.at(&TokKind::LBrack) && !self.cur().ws_before) {
+                self.parse_index_or_slice(expr, start)
+            } else if self.eat(&TokKind::Question) {
+                self.expr(Expr::Try(expr), start)
+            } else if !self.no_inline_catch && self.at_inline_catch() {
+                self.parse_inline_catch(expr, start)
+            } else {
+                break;
+            };
+            expr = next;
+            if !self.step_chain(&mut steps) { break; }
+        }
+        self.depth -= steps;
+        expr
+    }
+
+    fn can_have_type_args(&self, id: ExprId) -> bool {
+        match self.arena.get_expr(id).0 {
+            Expr::Ident(s) => !is_scalar_type_name(s),
+            Expr::Field { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn expr_as_type(&self, id: ExprId) -> Option<TypeExpr> {
+        match self.arena.get_expr(id).0 {
+            Expr::Ident(s) if is_upper_ident(s) => Some(TypeExpr::Named(s.clone())),
+            Expr::Field { base, name } if is_upper_ident(name) => {
+                match self.arena.get_expr(*base).0 {
+                    Expr::Ident(m) => Some(TypeExpr::Qual(m.clone(), name.clone())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn try_parse_generic_postfix(&mut self, expr: ExprId, start: Span) -> Option<ExprId> {
+        let mark = self.save();
+        let type_args = self.try_parse_type_args()?;
+        if self.at(&TokKind::LParen) {
+            return Some(self.parse_call_suffix(expr, type_args, start));
+        }
+        if self.at(&TokKind::LBrace)
+            && !self.cur().ws_before
+            && let Some(base_ty) = self.expr_as_type(expr)
+        {
+            let (module, name) = match base_ty {
+                TypeExpr::Named(n) => (None, n),
+                TypeExpr::Qual(m, n) => (Some(m), n),
+                _ => {
+                    self.restore(mark);
+                    return None;
+                }
+            };
+            return Some(self.parse_struct_lit(start, Some(TypeExpr::Generic { module, name, args: type_args })));
+        }
+        if self.at(&TokKind::Dot)
+            && matches!(self.peek(1).kind, TokKind::Ident(_) | TokKind::With)
+            && self.peek(2).kind == TokKind::LParen
+        {
+            self.bump();
+            let (name, _) = self.expect_member_ident("method name");
+            let callee = self.expr(Expr::Field { base: expr, name }, start);
+            return Some(self.parse_call_suffix(callee, type_args, start));
+        }
+        let ok_ref = matches!(self.cur().kind, TokKind::Dot | TokKind::Comma | TokKind::RParen | TokKind::RBrack
+            | TokKind::RBrace | TokKind::Semi | TokKind::Newline | TokKind::Dedent | TokKind::Eof | TokKind::As | TokKind::EqEq | TokKind::BangEq)
+            || (self.at_ident() && matches!(self.peek(1).kind, TokKind::Eq | TokKind::Colon));
+        if ok_ref {
+            return Some(self.expr(Expr::GenericRef { base: expr, type_args }, start));
+        }
+        self.restore(mark);
+        None
+    }
+
+    fn parse_call_suffix(&mut self, callee: ExprId, type_args: Vec<TypeExpr>, start: Span) -> ExprId {
+        self.bump();
+        let args = self.parse_named_list(&TokKind::RParen, false).into_iter()
+            .map(|(name, value)| CallArg { name, value }).collect();
+        self.expect(&TokKind::RParen, "`)`");
+        self.expr(Expr::Call { callee, type_args, args }, start)
+    }
+
+    fn parse_index_or_slice(&mut self, base: ExprId, start: Span) -> ExprId {
+        let checked = self.eat(&TokKind::QLBrack);
+        if !checked {
+            self.bump();
+        }
+        let kind = self.with_flags(false, false, |p| {
+            let open_slice = !checked && (p.eat(&TokKind::DotDot) || p.eat(&TokKind::Colon));
+            if open_slice {
+                let end = (!p.at(&TokKind::RBrack)).then(|| p.parse_expr());
+                Expr::Slice { base, start: None, end }
+            } else {
+                let first = p.parse_expr();
+                if !checked && (p.eat(&TokKind::DotDot) || p.eat(&TokKind::Colon)) {
+                    let end = (!p.at(&TokKind::RBrack)).then(|| p.parse_expr());
+                    Expr::Slice { base, start: Some(first), end }
+                } else {
+                    Expr::Index { base, idx: first, checked }
+                }
+            }
+        });
+        self.expect(&TokKind::RBrack, "`]`");
+        self.expr(kind, start)
+    }
+
+    fn at_inline_catch(&self) -> bool {
+        self.at(&TokKind::Bang)
+            && matches!(self.peek(1).kind, TokKind::Ident(_))
+            && matches!(self.peek(2).kind, TokKind::Colon | TokKind::LBrace)
+    }
+
+    fn parse_inline_catch(&mut self, inner: ExprId, start: Span) -> ExprId {
+        let mut arms = Vec::new();
+        while self.at_inline_catch() {
+            self.bump();
+            let (tag, _) = self.expect_ident("error tag");
+            if self.at(&TokKind::Colon) && self.peek(1).kind == TokKind::LBrace { self.bump(); }
+            let prev = self.no_inline_catch;
+            self.no_inline_catch = true;
+            let body = self.parse_block();
+            self.no_inline_catch = prev;
+            arms.push(CatchArm { tag: (tag != "_").then_some(tag), body });
+        }
+        self.expr(Expr::Catch { inner, arms, propagate: true }, start)
+    }
+
+    fn parse_named_list(&mut self, close: &TokKind, shorthand: bool) -> Vec<(Option<String>, ExprId)> {
+        self.with_flags(true, false, |p| {
+            p.parse_csv(close, |p| {
+                p.skip_nl_and_docs();
+                if p.at(close) || p.at(&TokKind::Eof) { return None; }
+                let mut name = match &p.cur().kind {
+                    TokKind::Ident(n) if matches!(p.peek(1).kind, TokKind::Eq | TokKind::Colon) => { let n = n.clone(); p.bump(); p.bump(); Some(n) }
+                    TokKind::MaxEq => { p.bump(); Some("max".into()) }
+                    TokKind::MinEq => { p.bump(); Some("min".into()) }
+                    _ => None,
+                };
+                let start = p.pos;
+                let value = p.parse_expr();
+                if shorthand && name.is_none() {
+                    let (expr, span) = p.arena.get_expr(value);
+                    if let Expr::Ident(n) = expr && p.pos == start + 1 { name = Some(n.clone()); }
+                    else { p.diags.error("E018", span, "expected a field name or name=value"); }
+                }
+                Some((name, value))
+            })
+        })
+    }
+
+    fn parse_primary(&mut self) -> ExprId {
+        let sp = self.cur().span; if !self.enter_nest() { return self.expr(Expr::Int(0), sp); }
+        let r = self.parse_primary_inner(); self.depth -= 1; r
+    }
+
+    fn parse_primary_inner(&mut self) -> ExprId {
+        let start = self.cur().span;
+        let simple = match &self.cur().kind {
+            TokKind::Int(v) => Some(Expr::Int(*v)),
+            TokKind::Float(v) => Some(Expr::Float(*v)),
+            TokKind::True => Some(Expr::Bool(true)),
+            TokKind::False => Some(Expr::Bool(false)),
+            TokKind::Char(c) => Some(Expr::Char(*c)),
+            TokKind::Str(b) => Some(Expr::Str(b.clone())),
+            TokKind::None => Some(Expr::None),
+            TokKind::Ident(s) => Some(Expr::Ident(s.clone())),
+            _ => None,
+        };
+        if let Some(node) = simple {
+            self.bump();
+            return self.arena.expr(node, start);
+        }
+        match &self.cur().kind {
+            TokKind::Dot => {
+                self.bump();
+                let (s, _) = self.expect_ident("enum variant");
+                self.expr(Expr::DotIdent(s), start)
+            }
+            TokKind::FStr(raw) => { let raw = raw.clone(); self.bump(); self.parse_fstr(&raw, start) }
+            TokKind::LBrack => self.parse_array_lit(start),
+            TokKind::LBrace => self.parse_struct_lit(start, None),
+            TokKind::If => {
+                let pb = self.in_brace; self.in_brace = true;
+                let p = self.parse_if_parts();
+                self.in_brace = pb;
+                let e = Expr::IfExpr {
+                    cond_bind: p.cond_bind, cond: p.cond, then_body: p.then_body,
+                    elifs: p.elifs, else_body: p.else_body,
+                };
+                self.expr(e, start)
+            }
+            TokKind::Match => {
+                let pb = self.in_brace; self.in_brace = true;
+                let (scrut, arms) = self.parse_match_parts();
+                self.in_brace = pb;
+                self.expr(Expr::MatchExpr { scrut, arms }, start)
+            }
+            TokKind::Trust => {
+                self.bump();
+                let is_arena = matches!(&self.cur().kind, TokKind::Ident(s) if s == "arena");
+                if is_arena { self.bump(); }
+                let pb = self.in_brace; self.in_brace = true; let body = self.parse_block(); self.in_brace = pb;
+                self.expr(Expr::Trust { is_arena, body }, start)
+            }
+            TokKind::Pipe | TokKind::OrOr => self.parse_lambda(start),
+            TokKind::LParen => {
+                if let Some(cast) = self.try_parse_paren_cast(start) { return cast; }
+                self.bump();
+                let first = self.with_flags(false, false, Self::parse_expr);
+                if self.eat(&TokKind::Comma) {
+                    let mut fields = vec![LitField { name: None, value: first }];
+                    let rest = self.with_flags(true, false, |p| p.parse_csv(&TokKind::RParen, |p| Some(p.parse_expr())));
+                    for value in rest { fields.push(LitField { name: None, value }); }
+                    self.expect(&TokKind::RParen, "`)`");
+                    return self.expr(Expr::StructLit { ty: Some(TypeExpr::Tuple(Vec::new())), fields }, start);
+                }
+                self.expect(&TokKind::RParen, "`)`");
+                first
+            }
+            _ => {
+                self.diags.error("E018", start, format!("expected expression, found {:?}", self.cur().kind));
+                self.bump();
+                self.arena.expr(Expr::Int(0), start)
+            }
+        }
+    }
+
+    fn try_parse_paren_cast(&mut self, start: Span) -> Option<ExprId> {
+        let starts_cast_ty = match &self.peek(1).kind {
+            TokKind::Const | TokKind::LBrack | TokKind::Question | TokKind::QLBrack | TokKind::Fn => true,
+            TokKind::Star => match &self.peek(2).kind {
+                TokKind::Const | TokKind::Star | TokKind::LBrack | TokKind::Question | TokKind::Fn => true,
+                TokKind::Ident(s) => is_scalar_type_name(s) || is_upper_ident(s),
+                _ => false,
+            },
+            TokKind::Ident(s) => is_scalar_type_name(s),
+            _ => false,
+        };
+        if !starts_cast_ty { return None; }
+        let mark = self.save();
+        self.bump();
+        let ty = self.parse_type();
+        let can_follow = matches!(self.peek(1).kind, TokKind::Ident(_) | TokKind::Int(_) | TokKind::Float(_) | TokKind::Char(_) | TokKind::Str(_)
+            | TokKind::True | TokKind::False | TokKind::None | TokKind::LParen | TokKind::LBrace | TokKind::Tilde | TokKind::Bang | TokKind::Amp);
+        if self.diags.items.len() != mark.diags_len || !self.at(&TokKind::RParen) || !can_follow { self.restore(mark); return None; }
+        self.bump();
+        let inner = self.parse_unary();
+        Some(self.expr(Expr::Cast { ty, inner }, start))
+    }
+
+    fn parse_array_lit(&mut self, start: Span) -> ExprId {
+        self.bump();
+        let items = self.with_flags(true, false, |p| p.parse_csv(&TokKind::RBrack, |p| Some(p.parse_expr())));
+        self.expect(&TokKind::RBrack, "`]`");
+        self.expr(Expr::ArrayLit(items), start)
+    }
+
+    fn parse_struct_lit(&mut self, start: Span, ty: Option<TypeExpr>) -> ExprId {
+        self.expect(&TokKind::LBrace, "`{`");
+        self.skip_nl_and_docs();
+        let shorthand = self.eat(&TokKind::Eq);
+        let fields = self.parse_named_list(&TokKind::RBrace, shorthand).into_iter()
+            .map(|(name, value)| LitField { name, value }).collect::<Vec<_>>();
+        if shorthand && fields.is_empty() { self.diags.error("E018", start, "expected a field after '='"); }
+        self.expect(&TokKind::RBrace, "`}`");
+        self.expr(Expr::StructLit { ty, fields }, start)
+    }
+
+    fn parse_lambda(&mut self, start: Span) -> ExprId {
+        let mut params = Vec::new();
+        if !self.eat(&TokKind::OrOr) {
+            self.bump(); // `|`
+            let mut pending: Vec<(String, Span)> = Vec::new();
+            while !matches!(self.cur().kind, TokKind::Pipe | TokKind::Eof) {
+                let bef = self.pos; let (name, psp) = self.expect_ident("lambda parameter");
+                if self.eat(&TokKind::Comma) { pending.push((name, psp)); continue; }
+                let ty = if self.at(&TokKind::Pipe) { None } else { self.eat(&TokKind::Colon); Some(self.parse_type()) };
+                for (pn, ps) in pending.drain(..) { params.push(LambdaParam { name: pn, ty: ty.clone(), span: ps }); }
+                params.push(LambdaParam { name, ty, span: psp });
+                if !self.eat(&TokKind::Comma) && self.pos == bef { self.bump(); }
+            }
+            for (pn, ps) in pending { params.push(LambdaParam { name: pn, ty: None, span: ps }); }
+            self.expect(&TokKind::Pipe, "`|`");
+        }
+        let body = if self.at(&TokKind::LBrace) {
+            let pb = self.in_brace; self.in_brace = true;
+            let b = self.parse_block();
+            self.in_brace = pb;
+            b
+        } else {
+            let e = self.parse_expr();
+            let sp = self.arena.get_expr(e).1;
+            vec![self.arena.stmt(Stmt::Expr(e), sp)]
+        };
+        self.expr(Expr::Lambda { params, body }, start)
+    }
+}

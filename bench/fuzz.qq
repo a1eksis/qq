@@ -1,0 +1,480 @@
+import std/bytes
+import std/crypto
+import std/gzip
+import std/h2
+import std/hpack
+import std/http
+import std/io
+import std/json
+import std/map
+import std/os
+import std/path
+import std/rand
+import std/regex
+import std/sort
+import std/str
+import std/tar
+import std/tls
+import std/toml
+import std/url
+import std/vec
+
+_fail_it(tag str, it uint) uses io alloc:
+ b = str.buf_new()
+ b.push("FUZZ_FAIL ")
+ b.push(tag)
+ b.push(" it=")
+ b.push_u64(it)
+ io.println(b.as_str())
+ b.close()
+ assert(false)
+
+_gen_s2(rng *rand.Rng, dst []byte, ascii bool) str:
+ hn = rng.below(dst.len + 1)
+ rng.fill(dst[0..hn])
+ if ascii:
+  for i..hn: dst[i] = (32 + (dst[i] as uint % 95)) as byte
+ dst[0..hn] as str
+
+_fill_esc(rng *rand.Rng, dst []byte):
+ hex = "0123456789abcdefABCDEF"
+ esc = "nrt\"\\bf/"
+ p = 0; n = dst.len
+ while p < n:
+  r = rng.next(); k = r & 7
+  if k == 0 && p + 6 <= n:
+   dst[p] = '\\'; dst[p + 1] = 'u'
+   for j..4: dst[p + 2 + j] = hex[(r >> (4 + j * 5)) % hex.len]
+   p += 6
+  elif k == 1 && p + 10 <= n:
+   dst[p] = '\\'; dst[p + 1] = 'U'; dst[p + 2] = '0'; dst[p + 3] = '0'
+   dst[p + 4] = if (r & 8) == 0: '0' else: '1'
+   for j..5: dst[p + 5 + j] = hex[(r >> (6 + j * 5)) % hex.len]
+   p += 10
+  elif k == 2 && p + 2 <= n:
+   dst[p] = '\\'; dst[p + 1] = esc[(r >> 4) % esc.len]
+   p += 2
+  elif k == 3 && p + 12 <= n:
+   dst[p] = '\\'; dst[p + 1] = 'u'; dst[p + 2] = 'd'; dst[p + 3] = '8'
+   dst[p + 4] = hex[(r >> 4) & 15]; dst[p + 5] = hex[(r >> 8) & 15]
+   dst[p + 6] = '\\'; dst[p + 7] = 'u'; dst[p + 8] = 'd'
+   dst[p + 9] = hex[12 + ((r >> 12) & 3)]
+   dst[p + 10] = hex[(r >> 14) & 15]; dst[p + 11] = hex[(r >> 18) & 15]
+   p += 12
+  else:
+   dst[p] = (32 + ((r >> 4) % 95)) as byte; p += 1
+
+_patch_tar(buf []byte, it uint):
+ if (it & 64) != 0:
+  buf[156] = if (it & 128) == 0: 'x' else: 'g'
+  if (it & 256) != 0:
+   for j in 124..134: buf[j] = '0'
+   buf[134] = '4'; buf[135] = 0
+ for j in 148..156: buf[j] = 32
+ cs = 0
+ for j..512: cs += buf[j] as uint
+ for j..6: buf[148 + j] = (48 + ((cs >> (15 - j * 3)) & 7)) as byte
+ buf[154] = 0; buf[155] = 32
+
+_fuzz_http(rng *rand.Rng, s str, it uint) uses io alloc:
+ rb = str.buf_new()
+ r = rng.next()
+ if (it & 64) == 0:
+  rb.push(s)
+ else:
+  eol = if (r & 3) == 1: "\n" elif (r & 3) == 2: "\r" else: "\r\n"
+  rb.push(if (r & 4) == 0: "HTTP/1.1 200 OK" else: "POST /p HTTP/1.1")
+  rb.push(eol)
+  if (r & 8) != 0: rb.push("Transfer-Encoding: gzip, chunked") else: rb.push("Transfer-Encoding: chunked")
+  rb.push(eol)
+  if (r & 16) != 0 { rb.push("Content-Length: "); rb.push_u64(s.len); rb.push(eol) }
+  rb.push(eol)
+  ck = (r >> 5) & 7
+  if ck == 0:
+   rb.push_hex(s.len)
+   if (r & 256) != 0: rb.push(";ext=1;foo=\"bar\"")
+   rb.push(eol); rb.push(s); rb.push(eol)
+   rb.push("0"); rb.push(eol)
+   if (r & 512) != 0 { rb.push("X-Trailer: ok"); rb.push(eol) }
+   rb.push(eol)
+  elif ck == 1:
+   rb.push("zz"); rb.push(eol); rb.push(s)
+  elif ck == 2:
+   rb.push("ffffffffffffffff"); rb.push(eol); rb.push("abc")
+  elif ck == 3:
+   rb.push("100000000"); rb.push(eol); rb.push(s)
+  elif ck == 4:
+   rb.push("-1"); rb.push(eol); rb.push(s)
+  elif ck == 5:
+   rb.push("0;ext="); rb.push(s); rb.push(eol); rb.push("Bad-Tr"); rb.push(eol); rb.push(eol)
+  else:
+   rb.push(s)
+ if (r & 4) == 0:
+  rp = http.parse_resp_buf(rb, 4096) !_: http.Resp{}
+  if rp.body_off > rp.raw.len || rp.body_len > rp.raw.len - rp.body_off: _fail_it("http_rb", it)
+  rp.close()
+ else:
+  rq = http.parse_req_buf(rb, 4096) !_: http.Req{}
+  if rq.body_off > rq.raw.len || rq.body_len > rq.raw.len - rq.body_off: _fail_it("http_qb", it)
+  rq.close()
+
+_fuzz_url(rng *rand.Rng, s str, hb *str.Buf, it uint) uses io alloc:
+ hb.clear()
+ r = rng.next()
+ if (it & 64) == 0:
+  hb.push(s)
+ else:
+  m = r & 3
+  hb.push(if m == 0: "https://" elif m == 1: "http://" elif m == 2: "ws://" else: "")
+  hm = (r >> 2) & 3
+  hb.push(if hm == 0: "[::1]" elif hm == 1: "[::1" elif hm == 2: "ex.com" else: "")
+  pm = (r >> 4) & 3
+  hb.push(if pm == 0: ":8080" elif pm == 1: ":65536" elif pm == 2: ":99999999999999999999" else: "")
+  p1 = if s.len > 24: s[0..24] else: s
+  hb.push("/"); hb.push(p1)
+  if (r & 64) != 0: hb.push("\r\nX: 1")
+  if (r & 128) != 0: hb.push("%2")
+  hb.push("?k="); hb.push(p1); hb.push("&a=%ZZ#"); hb.push(p1)
+ u = hb.as_str()
+ pu = url.parse(u) !_: url.Url{}
+ _ = url.query_get(pu.query, "k"); _ = url.query_get(u, "a")
+ qd = url.query_get_dec(pu.query, "k") !_: str.buf_new()
+ qd.close()
+ qd2 = url.query_get_dec(u, "a") !_: str.buf_new()
+ qd2.close()
+ du = url.decode(u) !_: str.buf_new()
+ du.close()
+ enc = url.encode(s)
+ dec_ok = true
+ dec = url.decode(enc.as_str()) !_ { dec_ok = false; str.buf_new() }
+ if !dec_ok || dec.as_str() != s: _fail_it("url_rt", it)
+ dec.close(); enc.close()
+
+_re_tok(i uint) str:
+ if i < 7:
+  return if i == 0: "{0,3}" elif i == 1: "{2,5}" elif i == 2: "{2,}" elif i == 3: "{999999}" elif i == 4: "*?" elif i == 5: "+?" else: "??"
+ if i < 14:
+  return if i == 7: "\\b" elif i == 8: "\\B" elif i == 9: "(?i)" elif i == 10: "(?s)" elif i == 11: "(?m)" elif i == 12: "(?i:a|b)" else: "(?:ab)"
+ if i == 14: "(a+)" elif i == 15: "[a-z]" elif i == 16: "[^x]" elif i == 17: "." elif i == 18: "^" elif i == 19: "$" else: "a|b"
+
+_fuzz_regex(rng *rand.Rng, s str, buf2 []byte, hb *str.Buf, it uint, crafted bool) uses io alloc:
+ hb.clear()
+ if !crafted && s.len <= 40:
+  hb.push(s)
+ else:
+  nt = 1 + rng.below(7)
+  for j..nt:
+   if hb.len >= 40: break
+   hb.push(_re_tok(rng.below(21)))
+ ok = true
+ rx = regex.compile(hb.as_str()) !_ { ok = false; regex.Regex{} }
+ s2 = _gen_s2(rng, buf2, (it & 64) != 0)
+ if ok:
+  _ = rx.is_match(s2); _ = rx.find(s2)
+  fa = rx.find_all(s2)
+  for j..fa.len:
+   m = fa[j]
+   if m.start > m.end || m.end > s2.len: _fail_it("re_fa", it)
+  fa.close()
+  if cp = rx.captures(s2):
+   for g..cp.count: _ = cp.get(g, s2)
+  rp = rx.replace_all(s2, "[$0:$1:$$]")
+  rp.close()
+  sp = rx.split(s2)
+  sp.close()
+ rx.close()
+ es = regex.escape(s)
+ es.close()
+
+_fuzz_json(rng *rand.Rng, s str, hb *str.Buf, bb *str.Buf, is_u bool, it uint) uses io alloc:
+ _ = json.validate(s); _ = json.obj_get(s, "key")
+ _ = json.arr_len(s); _ = json.arr_get(s, rng.below(4))
+ jp0 = json.parser(s); _ = jp0.parse_u64()
+ jp1 = json.parser(s); _ = jp1.parse_i64()
+ jp2 = json.parser(s); _ = jp2.parse_f64()
+ jp3 = json.parser(s); bb.clear(); _ = jp3.parse_str(bb)
+ if (it & 48) == 0:
+  fk = (it >> 6) & 7
+  fs = if fk == 0: "01" elif fk == 1: "1e9999" elif fk == 2: "1e-9999" elif fk == 3: "-0" elif fk == 4: "-0.0e+0" elif fk == 5: "1.7976931348623157e308" elif fk == 6: "1e+999999999" else: "00.5"
+  jpf = json.parser(fs); _ = jpf.parse_f64(); _ = json.validate(fs)
+ hb.clear(); json.push_str(hb, s)
+ if is_u:
+  if !json.validate(hb.as_str()): _fail_it("json_val", it)
+  jp4 = json.parser(hb.as_str()); bb.clear()
+  if !jp4.parse_str(bb) || bb.as_str() != s: _fail_it("json_rt", it)
+ pb = json.pretty(s, rng.below(5)) !_: str.buf_new()
+ pb.close()
+ if (it & 255) == 10:
+  hb.clear()
+  d = 64 + rng.below(192)
+  for j..d: hb.push_byte('[')
+  hb.push_byte('1')
+  for j..d: hb.push_byte(']')
+  _ = json.validate(hb.as_str()); _ = json.arr_len(hb.as_str())
+  dp = json.pretty(hb.as_str(), 2) !_: str.buf_new()
+  dp.close()
+
+_fuzz_crypto(rng *rand.Rng, s str, buf2 []byte, hb *str.Buf, bb *str.Buf, okm []byte, it uint) uses io alloc mem:
+ hb.clear(); bb.clear()
+ _ = crypto.hex_decode(s, hb); _ = crypto.b64_decode(s, bb)
+ s2 = _gen_s2(rng, buf2, false)
+ hm = crypto.hmac_sha256_str(s, s2)
+ if hm.len != 32: _fail_it("hmac_len", it)
+ hm.close()
+ hh = crypto.hmac_sha256_hex_buf(s, s2)
+ if hh.len != 64: _fail_it("hmac_hex", it)
+ hh.close()
+ hb.clear(); bb.clear()
+ crypto.b64url_encode(s, hb)
+ if !crypto.b64url_decode(hb.as_str(), bb) || bb.as_str() != s: _fail_it("b64url_rt", it)
+ crypto.hkdf_sha256(s, s2, "inf", okm[0..0]) !_: _fail_it("hkdf0", it)
+ hl = rng.below(257)
+ crypto.hkdf_sha256(s, s2, "inf", okm[0..hl]) !_: _fail_it("hkdf", it)
+ big_ok = true
+ crypto.hkdf_sha256(s, s2, "inf", okm[0..8161]) !badlen: big_ok = false
+ if big_ok: _fail_it("hkdf_big", it)
+ cb byte[64]
+ for j..64: cb[j] = 0xa5
+ off = rng.below(8); cl = rng.below(49)
+ trust { crypto.ct_zero(((&cb[0] as uint) + off) as *byte, cl) }
+ for j..64:
+  want byte = if j >= off && j < off + cl: 0 else: 0xa5
+  if cb[j] != want: _fail_it("ct_zero", it)
+
+_fuzz_sort_map(rng *rand.Rng, s str, it uint) uses io alloc mem:
+ sa uint[16]
+ sn = rng.below(17)
+ for j..sn: sa[j] = rng.next()
+ sort.slice_u64(sa[0..sn])
+ for j in 1..sn:
+  if sa[j - 1] > sa[j]: _fail_it("sort", it)
+ k0 = rng.next(); k1 = rng.next()
+ _ = map.siphash13(k0, k1, s)
+ mp = map.u64_new_keyed(k0, k1)
+ keys uint[24]
+ for j..24:
+  kk = rng.next()
+  if (j & 3) == 0: kk &= 7
+  vv = rng.next()
+  keys[j] = kk
+  mp.set(kk, vv)
+  if got = mp.get(kk):
+   if got != vv: _fail_it("map_get", it)
+  else: _fail_it("map_miss", it)
+ for j..12:
+  _ = mp.remove(keys[j])
+  if _ = mp.get(keys[j]): _fail_it("map_del", it)
+ mp.clear()
+ if mp.len != 0: _fail_it("map_clr", it)
+ mp.set(42, 99)
+ if (mp.get(42) ?? 0) != 99: _fail_it("map_re", it)
+ mp.close()
+ kbuf byte[72]
+ for j..24:
+  kbuf[j * 3] = (97 + j) as byte
+  kbuf[j * 3 + 1] = (48 + (rng.next() & 7)) as byte
+  kbuf[j * 3 + 2] = (48 + (j % 10)) as byte
+ sm = map.str_new_keyed(k0, k1)
+ for j..24:
+  ks = kbuf[j * 3..j * 3 + 3] as str
+  sm.set(ks, j + 1)
+  if (sm.get(ks) ?? 0) != j + 1: _fail_it("smap_get", it)
+ for j..12:
+  ks = kbuf[j * 3..j * 3 + 3] as str
+  _ = sm.remove(ks)
+  if _ = sm.get(ks): _fail_it("smap_del", it)
+ sm.clear()
+ if sm.len != 0: _fail_it("smap_clr", it)
+ sm.set(s, 7)
+ if (sm.get(s) ?? 0) != 7: _fail_it("smap_re", it)
+ sm.close()
+
+_fuzz_str_bytes(rng *rand.Rng, s str, buf2 []byte, it uint) uses io alloc mem:
+ s2 = _gen_s2(rng, buf2, (it & 64) != 0)
+ from = if s2.len > 6: s2[0..6] else: s2
+ to = if s2.len > 12: s2[0..12] else: s2
+ lo = str.to_lower(s); up = str.to_upper(s)
+ if lo.len != s.len || up.len != s.len || !str.eq_ignore_ascii(lo.as_str(), up.as_str()): _fail_it("case", it)
+ lo.close(); up.close()
+ _ = str.count(s, from)
+ if rf = str.rfind(s, from):
+  if rf + from.len > s.len: _fail_it("rfind", it)
+ _ = str.strip_prefix(s, from); _ = str.strip_suffix(s, from)
+ sb = str.split_byte(s, (rng.next() & 0xff) as byte)
+ sb.close()
+ ra = str.replace_all(s, from, to)
+ ra.close()
+ ov byte[32]; ref byte[32]
+ for j..32 { b = rng.next() as byte; ov[j] = b; ref[j] = b }
+ doff = rng.below(24); soff = rng.below(24)
+ dlen = rng.below(33 - doff); slen = rng.below(33 - soff)
+ en = if dlen < slen: dlen else: slen
+ bytes.copy_within(ov[0..32], doff, soff, en)
+ for j..32:
+  eb = if j >= doff && j < doff + en: ref[soff + (j - doff)] else: ref[j]
+  if ov[j] != eb: _fail_it("copy_v", it)
+ rn = rng.below(33)
+ for j..rn: ov[j] = ref[j]
+ bytes.reverse(ov[0..rn]); bytes.reverse(ov[0..rn])
+ for j..rn:
+  if ov[j] != ref[j]: _fail_it("rev", it)
+ ns = rng.below(rn + 1); _ = bytes.index_of(ref[0..rn], ov[ns..rn])
+ uo = rng.below(25); uv = rng.next()
+ bytes.write_u64_be(ov[0..32], uo, uv)
+ if bytes.read_u64_be(ov[0..32], uo) != uv: _fail_it("u64be", it)
+
+_check_tls(rec str, rnd []byte, sid []byte, ks []byte, r uint, it uint) uses io alloc:
+ cfg = tls.parse_client_hello(rec) !badtls: return
+ defer cfg.close()
+ j3 = tls.ja3_str(&cfg); j3.close()
+ j3h = tls.ja3_hash(&cfg); if j3h.len != 32 { _fail_it("ja3h", it) }; j3h.close()
+ j4 = tls.ja4_str(&cfg, (r & 4) != 0, (r & 8) != 0); if j4.len < 10 { _fail_it("ja4", it) }; j4.close()
+ ok = true
+ use enc = tls.encode_client_hello(&cfg, rnd, sid, ks) !badtls { ok = false; str.buf_new() }
+ if ok:
+  es = enc.as_str()
+  if es.len < 47 || es[0] != 0x16 || es[5] != 0x01 || ((((es[3] as uint) << 8) | (es[4] as uint)) + 5 != es.len): _fail_it("tls_enc", it)
+
+_fuzz_tls(rng *rand.Rng, s str, hb *str.Buf, it uint) uses io alloc:
+ r = rng.next(); rnd byte[32]; sid byte[32]; ks byte[32]
+ slen = if (r & 16) == 0: 32 else: rng.below(33)
+ rng.fill(rnd[0..32]); rng.fill(sid[0..slen]); rng.fill(ks[0..32])
+ sub = (it >> 6) & 3
+ if sub == 0:
+  _check_tls(s, rnd[0..32], sid[0..slen], ks[0..0], r, it)
+ elif sub == 1:
+  hb.clear(); hl = s.len + 4
+  if (it & 256) == 0 { hb.push_byte(0x16); hb.push_byte(0x03); hb.push_byte(0x01); hb.push_byte(((hl >> 8) & 0xff) as byte); hb.push_byte((hl & 0xff) as byte) }
+  hb.push_byte(0x01); hb.push_byte(0); hb.push_byte(((s.len >> 8) & 0xff) as byte); hb.push_byte((s.len & 0xff) as byte); hb.push(s)
+  _check_tls(hb.as_str(), rnd[0..32], sid[0..slen], ks[0..0], r, it)
+ else:
+  dcfg = tls.default_config("ex.com")
+  dcfg.set_grease((r & 1) != 0, r as word); dcfg.set_padding(if (r & 2) != 0: 256 else: 0)
+  if (r & 32) != 0: dcfg.add_raw_ext((0x1234 + (r & 7)) as half, if s.len > 16: s[0..16] else: s)
+  use raw_ch = tls.encode_client_hello(&dcfg, rnd[0..32], sid[0..slen], ks[0..32]) !badtls: str.buf_new()
+  dcfg.close()
+  ml = if raw_ch.len <= 512: raw_ch.len else: 512
+  m byte[512]; rs = raw_ch.as_str()
+  for j..ml: m[j] = rs[j]
+  if sub == 3 && ml > 0:
+   for _j..(1 + rng.below(3)): m[rng.below(ml)] ^= (1 + rng.below(255)) as byte
+   if (r & 64) != 0: ml = rng.below(ml + 1)
+  st = if (it & 256) != 0 && ml > 5: 5 else: 0
+  _check_tls(m[st..ml] as str, rnd[0..32], sid[0..slen], ks[0..0], r, it)
+
+_fuzz_hpack(rng *rand.Rng, s str, hb *str.Buf, it uint) uses io alloc:
+ r = rng.next()
+ use dt = hpack.dyn_table(if (r & 1) == 0: 4096 else: 256)
+ use ob = str.buf_new(); use oh = vec.new<hpack.Hdr>()
+ ob.push("pre"); oh.push(hpack.Hdr{noff=0 nlen=3 voff=0 vlen=3})
+ for rd..2:
+  hb.clear()
+  if rd == 1: hb.push(s)
+  else:
+   k = (r >> 1) & 7; pl = if s.len > 30: 30 else: s.len
+   if k == 0 { hb.push_byte((0x80 | (r & 127)) as byte); hb.push(s) }
+   elif k == 1 { hb.push_byte((0x20 | (r & 31)) as byte); hb.push_byte(0x40); hb.push_byte((0x80 | pl) as byte); hb.push(s[0..pl]); hb.push_byte((0x80 | pl) as byte); hb.push(s[0..pl]) }
+   elif k == 2 || k == 3 { hb.push_byte(if k == 2: 0xff else: 0x7f); for _j..11 { hb.push_byte(0xff) }; hb.push_byte(0x01) }
+   else { hb.push_byte(if k == 4: 0x40 elif k == 5: 0x10 else: 0x00); hb.push_byte(0x01); hb.push_byte('x'); hb.push_byte((if (r & 16) != 0: 0x80 | pl else: pl) as byte); hb.push(s[0..pl]) }
+  sb = ob.len; sh = oh.len; ok = true
+  hpack.decode_block_dyn(&dt, hb.as_str(), 64, &ob, &oh) !badhpack { ok = false }
+  if !ok:
+   if ob.len != sb || oh.len != sh: _fail_it("hp_rb", it)
+  else:
+   if oh.len - sh > 64: _fail_it("hp_max", it)
+   ps = ob.as_str()
+   for j in sh..oh.len:
+    h = oh.get(j)
+    if h.noff > ob.len || h.nlen > ob.len - h.noff || h.voff > ob.len || h.vlen > ob.len - h.voff: _fail_it("hp_bnd", it)
+    _ = hpack.hdr_name(ps, h); _ = hpack.hdr_val(ps, h)
+
+_fuzz_h2(rng *rand.Rng, s str, hb *str.Buf, it uint) uses io alloc:
+ r = rng.next()
+ use cfg = h2.default_config()
+ cfg.set_pseudo_order(if (r & 3) == 0: "masp" elif (r & 3) == 1: "mspa" elif (r & 3) == 2: "psam" else: "amsp") !badh2 { _fail_it("h2_po", it) }
+ bad_ok = false
+ cfg.set_pseudo_order(if (r & 4) == 0: "mass" else: "mas") !badh2 { bad_ok = true }
+ if !bad_ok: _fail_it("h2_pob", it)
+ cfg.set_pseudo_order(s) !badh2 { bad_ok = false }
+ cfg.add_setting((1 + (r & 7)) as half, r as word); cfg.add_priority(3 as word, 0 as word, (r & 8) != 0, (r & 255) as byte)
+ fp = h2.fingerprint(&cfg); if fp.len == 0 { _fail_it("h2_fp", it) }; fp.close()
+ pth = if s.len > 0 && s.len <= 32: s else: "/"
+ use rq = h2.request("GET", "ex.com", "https", pth)
+ rq.header("User-Agent", "qq"); rq.header("Authorization", "tok"); rq.header("X-Fuzz", if s.len <= 32: s else: s[0..32])
+ rq.set_header_order(if (r & 16) == 0: "x-fuzz,user-agent,authorization" else: pth)
+ use he = h2.encode_req_headers(&cfg, &rq)
+ use ob = str.buf_new(); use oh = vec.new<hpack.Hdr>()
+ hpack.decode_block(he.as_str(), 32, &ob, &oh) !badhpack { _fail_it("h2_rt", it) }
+ if oh.len != 7: _fail_it("h2_cnt", it)
+ hb.clear(); h2.encode_frame(hb, (r & 15) as byte, (r >> 4) as byte, r as word, s) !badh2 { _fail_it("h2_ef", it) }
+ if hb.len != 9 + s.len: _fail_it("h2_fl", it)
+ hb.clear(); h2.encode_frame(hb, 1 as byte, 4 as byte, 1 as word, he.as_str()) !badh2 { _fail_it("h2_ef2", it) }
+
+main() uses io alloc mem panic:
+ iters = 50000
+ if os.argc() > 1:
+  iters = str.parse_u64(os.argv(1)) !_: 50000
+  if iters == 0: iters = 50000
+ rng = rand.rng(0xdeadbeef_cafebabe)
+ buf byte[1024]; buf2 byte[64]; okm byte[8161]
+ use hb = str.buf_new(); use bb = str.buf_new()
+ alph = "{}[]():,=\"'\\/\r\n\t.*+?|^$0123456789abcdeEfFuUdD-x"
+ for it..iters:
+  n = rng.below(256)
+  rng.fill(buf[0..n])
+  // 0: printable ASCII, 1: structured, 2: raw bytes, 3: escape-heavy (decorrelated from k = it & 15)
+  mode = (it >> 4) & 3
+  if mode == 0:
+   for i..n: buf[i] = (32 + (buf[i] as uint % 95)) as byte
+  elif mode == 1:
+   for i..n: buf[i] = alph[buf[i] as uint % alph.len]
+  elif mode == 3:
+   _fill_esc(&rng, buf[0..n])
+   if n >= 2 && (it & 1) != 0 { buf[0] = '"'; buf[n - 1] = '"' }
+  s = buf[0..n] as str
+  is_u = str.is_utf8(s)
+  _ = str.parse_u64(s); _ = str.parse_i64(s)
+  _ = path.is_safe_rel(s)
+  pn = path.norm(s); pn.close()
+  sp = if n > 0: rng.below(n + 1) else: 0
+  if gzip.crc32_str(s) != gzip.crc32_update(gzip.crc32_str(s[0..sp]), buf[sp..n]): _fail_it("crc32", it)
+  k = it & 15
+  if k == 0:
+   t = toml.parse(s) !_: toml.Doc{}
+   t.close()
+   ta = vec.new<str>(); tp = str.buf_new()
+   toml.parse_str_array(s, &ta, &tp) !_: {}
+   ta.close(); tp.close()
+   tt = vec.new<toml.Kv>(); tp2 = str.buf_new()
+   toml.parse_inline_table(s, &tt, &tp2) !_: {}
+   tt.close(); tp2.close()
+   tp3 = str.buf_new()
+   _ = toml.unquote(s, &tp3) !_: ""
+   tp3.close()
+  elif k == 1:
+   if n >= 10 && (it & 64) != 0 { buf[0] = 0x1f; buf[1] = 0x8b; buf[2] = 8 }
+   gb = gzip.decompress_str(buf[0..n] as str, 65536) !_: str.buf_new()
+   gb.close()
+  elif k == 2:
+   ib = gzip.inflate_str(s, 65536) !_: str.buf_new()
+   ib.close()
+  elif k == 3:
+   tn = if (it & 64) == 0: 512 else: 1024
+   rng.fill(buf[0..tn])
+   if (it & 512) != 0: _patch_tar(buf[0..tn], it)
+   ar = tar.parse_str(buf[0..tn] as str, 64, 65536) !_: tar.Archive{data="" names=str.buf_new() entries=vec.new<tar.Entry>()}
+   ar.close()
+  elif k == 4 || k == 5: _fuzz_regex(&rng, s, buf2[0..64], &hb, it, k == 5)
+  elif k == 6: _fuzz_crypto(&rng, s, buf2[0..64], &hb, &bb, okm[0..8161], it)
+  elif k == 7: _fuzz_http(&rng, s, it)
+  elif k == 8: _fuzz_tls(&rng, s, &hb, it)
+  elif k == 9: _fuzz_url(&rng, s, &hb, it)
+  elif k == 10 || k == 15: _fuzz_json(&rng, s, &hb, &bb, is_u, it)
+  elif k == 11: _fuzz_str_bytes(&rng, s, buf2[0..64], it)
+  elif k == 12: _fuzz_sort_map(&rng, s, it)
+  elif k == 13: _fuzz_hpack(&rng, s, &hb, it)
+  elif k == 14: _fuzz_h2(&rng, s, &hb, it)
+ ob = str.buf_new()
+ ob.push("FUZZ_"); ob.push_u64(iters); ob.push("_OK")
+ io.println(ob.as_str())
+ ob.close()

@@ -1,0 +1,490 @@
+/// TLS `ClientHello` wire encoder/parser (RFC 8446 / 5246 / 8701 GREASE),
+/// ergonomic-by-default customizable `TlsConfig`, and JA3/JA4 fingerprinting.
+/// Note: full TLS 1.3 record-layer AEAD/ECDHE/X.509 transport is not yet implemented in pure `qq`.
+/// Zero `uses mem` in any public API.
+
+import std/bytes
+import std/crypto
+import std/str
+import std/vec
+
+const VER_10 = 0x0301; const VER_11 = 0x0302; const VER_12 = 0x0303; const VER_13 = 0x0304
+const CS_AES_128_GCM_SHA256 = 0x1301; const CS_AES_256_GCM_SHA384 = 0x1302; const CS_CHACHA20_POLY1305 = 0x1303
+const CS_ECDHE_ECDSA_AES_128_GCM = 0xc02b; const CS_ECDHE_RSA_AES_128_GCM = 0xc02f
+const CS_ECDHE_ECDSA_AES_256_GCM = 0xc02c; const CS_ECDHE_RSA_AES_256_GCM = 0xc030
+const CS_ECDHE_ECDSA_CHACHA20 = 0xcca9; const CS_ECDHE_RSA_CHACHA20 = 0xcca8
+const EXT_SNI = 0; const EXT_GROUPS = 10; const EXT_EC_FMT = 11; const EXT_SIG_ALGS = 13; const EXT_ALPN = 16
+const EXT_PADDING = 21; const EXT_EMS = 23; const EXT_CERT_COMP = 27; const EXT_TICKET = 35
+const EXT_SUP_VERS = 43; const EXT_PSK_MODES = 45; const EXT_KEY_SHARE = 51; const EXT_ALPS = 17513
+const EXT_RENEG = 65281; const EXT_GREASE = 0x0a0a
+const GRP_P256 = 23; const GRP_P384 = 24; const GRP_P521 = 25; const GRP_X25519 = 29; const GRP_X25519MLKEM768 = 4588
+
+const _MD5_K word[64] = [
+ 0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+ 0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+ 0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+ 0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
+]
+const _MD5_S word[16] = [7,12,17,22, 5,9,14,20, 4,11,16,23, 6,10,15,21]
+
+/// Custom raw extension payload span backed by `TlsConfig.raw_buf`.
+struct RawExt: id half, off, len uint
+
+/// TLS `ClientHello` configuration (`sni` and `alpn` borrow caller strings). Call `close()`.
+struct TlsConfig:
+ record_ver, client_ver half
+ sni str
+ versions, ciphers, ext_order, groups, sig_algs, key_share_groups, cert_comp vec.Vec<half>
+ ec_formats, psk_modes vec.Vec<byte>
+ alpn vec.Vec<str>
+ raw_exts vec.Vec<RawExt>
+ raw_buf str.Buf
+ session_id_len, pad_to uint
+ grease bool, grease_seed word
+
+/// True iff `v` is an RFC 8701 GREASE codepoint (`0x?a?a` with equal bytes).
+is_grease(v half) bool: (v&0x0f0f)==0x0a0a&&((v>>8)==(v&0xff))
+
+_grease_at(seed word,slot uint) half: ((((((seed as uint)+slot*3)&0x0f)<<4)|0x0a)*0x0101) as half
+_sub_g(v half,on bool,seed word,slot *uint) half:
+ if on&&is_grease(v) { g=_grease_at(seed,*slot); *slot=*slot+1; return g }
+ v
+
+_empty_cfg(sni str) TlsConfig: TlsConfig{record_ver=0x0301 client_ver=0x0303 sni=sni versions=vec.new<half>() ciphers=vec.new<half>() ext_order=vec.new<half>() groups=vec.new<half>() sig_algs=vec.new<half>() key_share_groups=vec.new<half>() cert_comp=vec.new<half>() ec_formats=vec.new<byte>() psk_modes=vec.new<byte>() alpn=vec.new<str>() raw_exts=vec.new<RawExt>() raw_buf=str.buf_new() session_id_len=32 grease=false grease_seed=0 pad_to=0}
+
+/// Returns a sane TLS 1.3 + 1.2 `ClientHello` config with standard AEAD suites.
+default_config(sni str) TlsConfig uses alloc:
+ c=_empty_cfg(sni)
+ vs half[2] = [0x0304,0x0303]; c.set_versions(vs[..])
+ cs half[9] = [0x1301,0x1302,0x1303,0xc02b,0xc02f,0xc02c,0xc030,0xcca9,0xcca8]; c.set_ciphers(cs[..])
+ es half[11] = [0,23,65281,10,11,35,16,13,51,45,43]; c.set_ext_order(es[..])
+ gs half[3] = [29,23,24]; c.set_groups(gs[..])
+ sa half[8] = [0x0403,0x0804,0x0401,0x0503,0x0805,0x0501,0x0806,0x0601]; c.set_sig_algs(sa[..])
+ ks half[1] = [29]; c.set_key_shares(ks[..])
+ c.ec_formats.push(0); c.psk_modes.push(1); c.alpn.push("h2"); c.alpn.push("http/1.1")
+ c
+
+_set_h(v *vec.Vec<half>,s []half) uses alloc { v.clear(); for x in s: v.push(x) }
+TlsConfig.set_ciphers(s []half) uses alloc: _set_h(&ciphers,s)
+TlsConfig.set_ext_order(s []half) uses alloc: _set_h(&ext_order,s)
+TlsConfig.set_groups(s []half) uses alloc: _set_h(&groups,s)
+TlsConfig.set_sig_algs(s []half) uses alloc: _set_h(&sig_algs,s)
+TlsConfig.set_versions(s []half) uses alloc: _set_h(&versions,s)
+TlsConfig.set_key_shares(s []half) uses alloc: _set_h(&key_share_groups,s)
+TlsConfig.set_cert_comp(s []half) uses alloc: _set_h(&cert_comp,s)
+TlsConfig.clear_alpn(): alpn.clear()
+TlsConfig.add_alpn(proto str) uses alloc: alpn.push(proto)
+TlsConfig.set_grease(on bool,seed word) { grease=on; grease_seed=seed }
+TlsConfig.set_padding(target uint): pad_to=target
+
+TlsConfig.add_raw_ext(id half,data str) uses alloc:
+ off=raw_buf.len; raw_buf.push(data)
+ raw_exts.push(RawExt{id=id off=off len=data.len})
+
+TlsConfig.close() uses alloc:
+ versions.close(); ciphers.close(); ext_order.close(); groups.close(); sig_algs.close()
+ key_share_groups.close(); cert_comp.close(); ec_formats.close(); psk_modes.close()
+ alpn.close(); raw_exts.close(); raw_buf.close()
+
+_pu16(b *str.Buf,v uint) uses alloc { b.push_byte(((v>>8)&0xff) as byte); b.push_byte((v&0xff) as byte) }
+_pu24(b *str.Buf,v uint) uses alloc { b.push_byte(((v>>16)&0xff) as byte); _pu16(b,v) }
+_ru16(s str,o uint) uint: ((s[o] as uint)<<8)|(s[o+1] as uint)
+
+_raw_ext(cfg *TlsConfig,id half) ?str:
+ for r in cfg.raw_exts: if r.id==id: return if r.len==0: "" else: cfg.raw_buf.as_str()[r.off..r.off+r.len]
+ none
+
+_sni_ok(s str) bool:
+ if s.len==0||s.len>255: return false
+ for c in s { if c<=0x20||c>=0x7f: return false }
+ true
+
+_emit_u8_list(b *str.Buf,v *vec.Vec<byte>) bool uses alloc { if v.len>255: return false; b.push_byte(v.len as byte); for x in v: b.push_byte(x); true }
+_emit_u16_list(b *str.Buf,v *vec.Vec<half>,pb uint,on bool,seed word,gs *uint) bool uses alloc:
+ mx=if pb==1: 127 else: 32766
+ if v.len>mx: return false
+ if pb==1: b.push_byte((v.len*2) as byte) else: _pu16(b,v.len*2)
+ for x in v: _pu16(b,_sub_g(x,on,seed,gs) as uint)
+ true
+
+_grp_klen(g half) uint: match g { 29: 32, 23: 65, 24: 97, 25: 133, 4588: 1216, _: 0 }
+
+_ks_wire_ok(ks []byte,grps *vec.Vec<half>) bool:
+ o=0; gi=0
+ while o<ks.len:
+  if ks.len-o<4: return false
+  wg=bytes.read_u16_be(ks,o) as half; kl=bytes.read_u16_be(ks,o+2); o+=4
+  if kl==0||kl>ks.len-o: return false
+  if !is_grease(wg) { el=_grp_klen(wg); if el>0&&kl!=el: return false }
+  if grps.len>0:
+   if gi>=grps.len: return false
+   eg=grps[gi]
+   if is_grease(eg) { if !is_grease(wg): return false } elif wg!=eg: return false
+   gi++
+  o+=kl
+ grps.len==0||gi==grps.len
+
+TlsConfig._g(v half,slot *uint) uint: _sub_g(v,grease,grease_seed,slot) as uint
+
+_emit_ext(cfg *TlsConfig,eid half,key_shares bytes,gs *uint,out *str.Buf) bool uses alloc:
+ if is_grease(eid) { _pu16(out,cfg._g(eid,gs)); _pu16(out,0); return true }
+ use body=str.buf_new()
+ if eid==EXT_SNI:
+  if cfg.sni.len==0: return true
+  if !_sni_ok(cfg.sni): return false
+  _pu16(&body,cfg.sni.len+3); body.push_byte(0); _pu16(&body,cfg.sni.len); body.push(cfg.sni)
+ elif eid==EXT_GROUPS { if cfg.groups.len==0: return true; if !_emit_u16_list(&body,&cfg.groups,2,cfg.grease,cfg.grease_seed,gs): return false }
+ elif eid==EXT_EC_FMT { if cfg.ec_formats.len==0: return true; if !_emit_u8_list(&body,&cfg.ec_formats): return false }
+ elif eid==EXT_SIG_ALGS { if cfg.sig_algs.len==0: return true; if !_emit_u16_list(&body,&cfg.sig_algs,2,false,0,gs): return false }
+ elif eid==EXT_ALPN:
+  if cfg.alpn.len==0: return true
+  tot=0; for a in cfg.alpn { if a.len==0||a.len>255 { return false }; tot+=a.len+1 }
+  if tot>65533: return false
+  _pu16(&body,tot); for a in cfg.alpn { body.push_byte(a.len as byte); body.push(a) }
+ elif eid==EXT_SUP_VERS { if cfg.versions.len==0: return true; if !_emit_u16_list(&body,&cfg.versions,1,cfg.grease,cfg.grease_seed,gs): return false }
+ elif eid==EXT_PSK_MODES { if cfg.psk_modes.len==0: return true; if !_emit_u8_list(&body,&cfg.psk_modes): return false }
+ elif eid==EXT_CERT_COMP { if cfg.cert_comp.len==0: return true; if !_emit_u16_list(&body,&cfg.cert_comp,1,false,0,gs): return false }
+ elif eid==EXT_KEY_SHARE:
+  use kb=str.buf_new()
+  if key_shares.len>0&&cfg.key_share_groups.len==0:
+   if !_ks_wire_ok(key_shares,&cfg.key_share_groups): return false
+   kb.push(key_shares[..] as str)
+  elif key_shares.len>0:
+   ng=0; need=0; known=true
+   for g in cfg.key_share_groups { if !is_grease(g) { ng++; el=_grp_klen(g); if el==0 { known=false } else { need+=el } } }
+   if (known&&ng>0&&key_shares.len==need)||(!known&&ng==1&&key_shares.len<=65535&&!_ks_wire_ok(key_shares,&cfg.key_share_groups)):
+    ko=0
+    for g in cfg.key_share_groups:
+     if is_grease(g) { _pu16(&kb,cfg._g(g,gs)); _pu16(&kb,1); kb.push_byte(0); continue }
+     kl=if known: _grp_klen(g) else: key_shares.len-ko
+     if kl==0||kl>key_shares.len-ko: return false
+     _pu16(&kb,g as uint); _pu16(&kb,kl); kb.push(key_shares[ko..ko+kl] as str); ko+=kl
+    if ko!=key_shares.len: return false
+   elif _ks_wire_ok(key_shares,&cfg.key_share_groups): kb.push(key_shares[..] as str)
+   else: return false
+  else:
+   for g in cfg.key_share_groups { if is_grease(g) { _pu16(&kb,cfg._g(g,gs)); _pu16(&kb,1); kb.push_byte(0) } }
+  if kb.len>65533: return false
+  _pu16(&body,kb.len); body.push(kb.as_str())
+ elif rv=_raw_ext(cfg,eid): body.push(rv)
+ elif eid==EXT_RENEG: body.push_byte(0)
+ elif eid==EXT_EMS||eid==EXT_TICKET: _=0
+ else: return true
+ if body.len>65535: return false
+ _pu16(out,eid as uint); _pu16(out,body.len); out.push(body.as_str()); true
+
+/// Encodes a TLS `ClientHello` record (5-byte record header + handshake + body).
+/// `key_shares`: empty, raw bytes matching `key_share_groups`, or wire `KeyShareEntry` list.
+encode_client_hello(cfg *TlsConfig,random32,session_id,key_shares bytes) str.Buf!badtls uses alloc:
+ if cfg.pad_to>16384||random32.len!=32||session_id.len>32||cfg.ciphers.len==0||cfg.ciphers.len>32767: fail badtls
+ use eb=str.buf_new()
+ gs=0; pad_pos=0xffff_ffff
+ for i..cfg.ext_order.len:
+  eid=cfg.ext_order[i]
+  if eid==(EXT_PADDING as half) { pad_pos=eb.len; continue }
+  if !_emit_ext(cfg,eid,key_shares,&gs,&eb): fail badtls
+ base_body=2+32+1+session_id.len+2+cfg.ciphers.len*2+2+2; cur_hs=4+base_body+eb.len
+ if cfg.pad_to>cur_hs&&cfg.pad_to-cur_hs>=4:
+  plen=cfg.pad_to-cur_hs-4; ins=if pad_pos<=eb.len: pad_pos else: eb.len
+  use tail=str.buf_new()
+  if ins<eb.len: tail.push(eb.as_str()[ins..])
+  eb.truncate(ins); _pu16(&eb,EXT_PADDING); _pu16(&eb,plen)
+  for _z..plen: eb.push_byte(0)
+  if tail.len>0: eb.push(tail.as_str())
+ if eb.len>65535: fail badtls
+ ch_len=base_body+eb.len; hs_len=4+ch_len
+ if hs_len>16384: fail badtls
+ out=str.buf_with_cap(5+hs_len)
+ out.push_byte(0x16); _pu16(&out,cfg.record_ver as uint); _pu16(&out,hs_len)
+ out.push_byte(0x01); _pu24(&out,ch_len); _pu16(&out,cfg.client_ver as uint)
+ out.push(random32[..] as str)
+ out.push_byte(session_id.len as byte)
+ if session_id.len>0: out.push(session_id[..] as str)
+ _pu16(&out,cfg.ciphers.len*2)
+ for c in cfg.ciphers: _pu16(&out,cfg._g(c,&gs))
+ out.push_byte(1); out.push_byte(0)
+ _pu16(&out,eb.len); out.push(eb.as_str())
+ out
+
+_parse_u16_list(ed str,pref_bytes uint,out *vec.Vec<half>,has_g *bool) bool uses alloc:
+ if ed.len<pref_bytes: return false
+ ln=if pref_bytes==1: ed[0] as uint else: _ru16(ed,0)
+ if ln==0||(ln&1)!=0||ln!=ed.len-pref_bytes: return false
+ o=pref_bytes
+ while o<ed.len { v=_ru16(ed,o) as half; if is_grease(v): *has_g=true; out.push(v); o+=2 }
+ true
+
+_parse_u8_list(ed str,out *vec.Vec<byte>) bool uses alloc { if ed.len<2||(ed[0] as uint)==0||(ed[0] as uint)!=ed.len-1: return false; for i in 1..ed.len: out.push(ed[i]); true }
+_no_dup_h(v *vec.Vec<half>) bool uses alloc:
+ if v.len<=1: return true
+ use chk=vec.with_cap<half>(v.len); for e in v { chk.push(e) }; _sort_h(&chk)
+ for i in 1..chk.len: if chk[i]==chk[i-1]: return false
+ true
+
+/// Parses a single TLS record header (`0x14..0x17`, len <= 16384), returning `(type, ver, frag)`.
+parse_record(rec str) ?(byte,half,str):
+ if rec.len<5: return none
+ ct=rec[0]; rl=_ru16(rec,3)
+ if ct<0x14||ct>0x17||rl>16384||rl!=rec.len-5: return none
+ (ct,_ru16(rec,1) as half,rec[5..5+rl])
+
+/// Parses a TLS Alert record (`0x15`, 2-byte payload), returning `(level, description)`.
+parse_alert(rec str) ?(byte,byte):
+ ct,_,frag=parse_record(rec)?
+ if ct!=0x15||frag.len!=2||(frag[0]!=1&&frag[0]!=2): return none
+ (frag[0],frag[1])
+
+_unwrap_hs(rec str,htype byte) ?str:
+ hs=if rec.len>0&&rec[0]==0x16 { ct,_,frag=parse_record(rec)?; if ct!=0x16: return none; frag } else: rec
+ if hs.len<4||hs[0]!=htype: return none
+ hl=((hs[1] as uint)<<16)|_ru16(hs,2)
+ if hl>16380||hl!=hs.len-4: return none
+ hs[4..4+hl]
+
+/// Parsed TLS 1.2/1.3 `ServerHello` summary (`is_hrr` set for RFC 8446 HelloRetryRequest).
+struct ServerHello: version, cipher, selected_ver, key_share_group half, session_id_len uint, is_hrr bool
+
+/// Parses a TLS `ServerHello` record (or bare `0x02` handshake), rejecting truncation/malformed extensions.
+parse_server_hello(rec str) ServerHello!badtls uses alloc:
+ b=if v=_unwrap_hs(rec,0x02): v else: fail badtls
+ if b.len<38: fail badtls
+ sh=ServerHello{version=_ru16(b,0) as half is_hrr=b[2..34]=="\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"}
+ o=34; sl=b[o] as uint; o++; if sl>32||b.len-o<sl+3: fail badtls
+ sh.session_id_len=sl; o+=sl; sh.cipher=_ru16(b,o) as half; o+=2; if b[o]!=0 { fail badtls }; o++
+ if o==b.len: return sh
+ if b.len-o<2||_ru16(b,o)!=b.len-o-2: fail badtls
+ o+=2; use seen=vec.new<half>()
+ while o<b.len:
+  if b.len-o<4: fail badtls
+  eid=_ru16(b,o) as half; xn=_ru16(b,o+2); o+=4; if xn>b.len-o: fail badtls
+  ed=if xn==0: "" else: b[o..o+xn]; o+=xn; seen.push(eid)
+  if eid==EXT_SUP_VERS { if ed.len!=2: fail badtls; sh.selected_ver=_ru16(ed,0) as half }
+  elif eid==EXT_KEY_SHARE:
+   if sh.is_hrr { if ed.len!=2: fail badtls; sh.key_share_group=_ru16(ed,0) as half }
+   else { if ed.len<5: fail badtls; g=_ru16(ed,0) as half; kl=_ru16(ed,2); if kl==0||kl!=ed.len-4: fail badtls; sh.key_share_group=g }
+ if !_no_dup_h(&seen): fail badtls
+ sh
+
+/// Validates a TLS `Certificate` (`0x0b`) record/handshake (`tls13` selects RFC 8446 framing) and returns cert count.
+parse_cert_list(rec str,tls13 bool) uint!badtls:
+ b=if v=_unwrap_hs(rec,0x0b): v else: fail badtls
+ o=0; if tls13 { if b.len<1: fail badtls; cl=b[0] as uint; o=1; if cl>b.len-o: fail badtls; o+=cl }
+ if b.len-o<3: fail badtls
+ tot=((b[o] as uint)<<16)|_ru16(b,o+1); o+=3; if tot!=b.len-o: fail badtls
+ cnt=0
+ while o<b.len:
+  if b.len-o<3: fail badtls
+  cn=((b[o] as uint)<<16)|_ru16(b,o+1); o+=3; if cn==0||cn>b.len-o: fail badtls
+  o+=cn; cnt++
+  if tls13 { if b.len-o<2: fail badtls; el=_ru16(b,o); o+=2; if el>b.len-o: fail badtls; o+=el }
+ cnt
+
+_parse_ch_inner(rec str,cfg *TlsConfig) bool uses alloc:
+ if rec.len>=5&&rec[0]==0x16: cfg.record_ver=_ru16(rec,1) as half
+ b=if v=_unwrap_hs(rec,0x01): v else: return false
+ if b.len<35: return false
+ cfg.client_ver=_ru16(b,0) as half; o=34; sl=b[o] as uint; o++
+ if sl>32||sl>b.len-o: return false
+ cfg.session_id_len=sl; o+=sl; if b.len-o<2: return false
+ cl=_ru16(b,o); o+=2; if cl==0||(cl&1)!=0||cl>b.len-o: return false
+ ce=o+cl; while o<ce { cv=_ru16(b,o) as half; if is_grease(cv): cfg.grease=true; cfg.ciphers.push(cv); o+=2 }
+ if b.len-o<1: return false
+ cml=b[o] as uint; o++; if cml==0||cml>b.len-o { return false }; o+=cml
+ if o==b.len: return true
+ if b.len-o<2||_ru16(b,o)!=b.len-o-2 { return false }; o+=2
+ while o<b.len:
+  if b.len-o<4: return false
+  eid=_ru16(b,o) as half; xn=_ru16(b,o+2); o+=4; if xn>b.len-o: return false
+  ed=if xn==0: "" else: b[o..o+xn]; o+=xn; cfg.ext_order.push(eid)
+  if is_grease(eid): cfg.grease=true
+  elif eid==EXT_SNI:
+   if ed.len<5||_ru16(ed,0)!=ed.len-2||ed[2]!=0: return false
+   nl=_ru16(ed,3); if nl==0||nl!=ed.len-5||!_sni_ok(ed[5..5+nl]) { return false }; cfg.sni=ed[5..5+nl]
+  elif eid==EXT_GROUPS { if !_parse_u16_list(ed,2,&cfg.groups,&cfg.grease): return false }
+  elif eid==EXT_EC_FMT { if !_parse_u8_list(ed,&cfg.ec_formats): return false }
+  elif eid==EXT_SIG_ALGS { g2=false; if !_parse_u16_list(ed,2,&cfg.sig_algs,&g2): return false }
+  elif eid==EXT_ALPN:
+   if ed.len<3||_ru16(ed,0)==0||_ru16(ed,0)!=ed.len-2: return false
+   ao=2; while ao<ed.len { al=ed[ao] as uint; ao++; if al==0||al>ed.len-ao { return false }; cfg.alpn.push(ed[ao..ao+al]); ao+=al }
+  elif eid==EXT_CERT_COMP { g2=false; if !_parse_u16_list(ed,1,&cfg.cert_comp,&g2): return false }
+  elif eid==EXT_SUP_VERS { if !_parse_u16_list(ed,1,&cfg.versions,&cfg.grease): return false }
+  elif eid==EXT_PSK_MODES { if !_parse_u8_list(ed,&cfg.psk_modes): return false }
+  elif eid==EXT_KEY_SHARE:
+   if ed.len<2||_ru16(ed,0)!=ed.len-2: return false
+   ko=2; while ko<ed.len { if ed.len-ko<4 { return false }; kg=_ru16(ed,ko) as half; if is_grease(kg) { cfg.grease=true }; cfg.key_share_groups.push(kg); kl=_ru16(ed,ko+2); ko+=4; if kl==0||kl>ed.len-ko { return false }; ko+=kl }
+  elif eid==EXT_PADDING { for c in ed { if c!=0: return false } }
+  elif eid==EXT_EMS { if ed.len!=0: return false }
+  elif eid==EXT_TICKET { if ed.len>0: cfg.add_raw_ext(eid,ed) }
+  elif eid==EXT_RENEG { if ed.len!=1||ed[0]!=0: cfg.add_raw_ext(eid,ed) }
+  else: cfg.add_raw_ext(eid,ed)
+ _no_dup_h(&cfg.ext_order)
+
+/// Parses a raw TLS record (or bare `0x01` Handshake message) into `TlsConfig` (borrows `rec`).
+parse_client_hello(rec str) TlsConfig!badtls uses alloc:
+ cfg=_empty_cfg("")
+ if !_parse_ch_inner(rec,&cfg) { cfg.close(); fail badtls }
+ cfg
+
+_push_dec_list(b *str.Buf,v *vec.Vec<half>) uses alloc:
+ first=true
+ for x in v:
+  if is_grease(x): continue
+  if !first: b.push_byte('-')
+  b.push_u64(x as uint); first=false
+
+/// Returns the JA3 fingerprint string (GREASE excluded).
+ja3_str(cfg *TlsConfig) str.Buf uses alloc:
+ b=str.buf_new()
+ b.push_u64(cfg.client_ver as uint); b.push_byte(',')
+ _push_dec_list(&b,&cfg.ciphers); b.push_byte(',')
+ _push_dec_list(&b,&cfg.ext_order); b.push_byte(',')
+ _push_dec_list(&b,&cfg.groups); b.push_byte(',')
+ for i,f in cfg.ec_formats { if i>0: b.push_byte('-'); b.push_u64(f as uint) }
+ b
+
+_rotl32(x,n uint) uint: ((x<<n)|(x>>(32-n)))&0xffff_ffff
+
+/// RFC 1321 MD5 lowercase hex — for standard JA3 fingerprinting ONLY (NOT cryptographic security).
+_md5_hex(s str) str.Buf uses alloc:
+ n=s.len; pad_len=((n+9+63)/64)*64; use msg=str.buf_with_cap(pad_len)
+ msg.push(s); msg.push_byte(0x80)
+ while msg.len<pad_len-8: msg.push_byte(0)
+ bits=n<<3; for i..8: msg.push_byte(((bits>>(i*8))&0xff) as byte)
+ ms=msg.as_str(); a0=0x67452301; b0=0xefcdab89; c0=0x98badcfe; d0=0x10325476; m uint[16]; off=0
+ while off<pad_len:
+  for j..16 { p=off+j*4; m[j]=(ms[p] as uint)|((ms[p+1] as uint)<<8)|((ms[p+2] as uint)<<16)|((ms[p+3] as uint)<<24) }
+  a=a0; b=b0; c=c0; d=d0
+  for i..64:
+   f=0; g=0
+   if i<16 { f=(b&c)|((~b)&d); g=i } elif i<32 { f=(d&b)|((~d)&c); g=(5*i+1)&15 } elif i<48 { f=b^c^d; g=(3*i+5)&15 } else { f=c^(b|(~d)); g=(7*i)&15 }
+   tmp=d; d=c; c=b; sum=(a+(f&0xffff_ffff)+(_MD5_K[i] as uint)+m[g])&0xffff_ffff
+   b=(b+_rotl32(sum,_MD5_S[((i>>4)<<2)|(i&3)] as uint))&0xffff_ffff; a=tmp
+  a0=(a0+a)&0xffff_ffff; b0=(b0+b)&0xffff_ffff; c0=(c0+c)&0xffff_ffff; d0=(d0+d)&0xffff_ffff; off+=64
+ out=str.buf_with_cap(32); hx="0123456789abcdef"; st uint[4] = [a0,b0,c0,d0]
+ for w in st { for k..4 { bv=(w>>(k*8))&0xff; out.push_byte(hx[bv>>4]); out.push_byte(hx[bv&15]) } }
+ out
+
+/// Returns the 32-char lowercase hex MD5 JA3 hash.
+ja3_hash(cfg *TlsConfig) str.Buf uses alloc { use j=ja3_str(cfg); _md5_hex(j.as_str()) }
+
+_sort_h(v *vec.Vec<half>): v.sort_by(|a,b| (*a as int)-(*b as int))
+
+_push_hex4_csv(b *str.Buf,v *vec.Vec<half>,skip_sni_alpn bool) uint uses alloc:
+ hx="0123456789abcdef"; cnt=0
+ for x in v:
+  if is_grease(x)||(skip_sni_alpn&&(x==0||x==16)): continue
+  if cnt>0: b.push_byte(',')
+  u=x as uint
+  b.push_byte(hx[(u>>12)&15]); b.push_byte(hx[(u>>8)&15]); b.push_byte(hx[(u>>4)&15]); b.push_byte(hx[u&15])
+  cnt++
+ cnt
+
+_push_sha12(out *str.Buf,s str) uses alloc:
+ if s.len==0 { out.push("000000000000"); return }
+ use h=crypto.sha256_hex_buf(s)
+ out.push(h.as_str()[..12])
+
+_is_alnum(c byte) bool: ('0'<=c<='9')||('A'<=c<='Z')||('a'<=c<='z')
+_push_d2(b *str.Buf,n uint) uses alloc { c=if n>99: 99 else: n; b.push_byte(('0' as uint+c/10) as byte); b.push_byte(('0' as uint+c%10) as byte) }
+
+/// Returns the FoxIO JA4 fingerprint (`<t|q><ver><d|i><cc2><ec2><alpn2>_<b12>_<c12>`).
+ja4_str(cfg *TlsConfig,is_ip,is_quic bool) str.Buf uses alloc:
+ out=str.buf_with_cap(36)
+ out.push_byte(if is_quic: 'q' else: 't')
+ mv half = 0
+ for v in cfg.versions { if !is_grease(v)&&0x0300<=v<=0x0304&&v>mv: mv=v }
+ if mv==0: mv=cfg.client_ver
+ out.push(match mv { 0x0304: "13", 0x0303: "12", 0x0302: "11", 0x0301: "10", 0x0300: "s3", _: "00" })
+ out.push_byte(if is_ip||cfg.sni.len==0: 'i' else: 'd')
+ cc=0; for c in cfg.ciphers: if !is_grease(c): cc++
+ ec=0; for e in cfg.ext_order: if !is_grease(e): ec++
+ _push_d2(&out,cc); _push_d2(&out,ec)
+ if cfg.alpn.len==0||cfg.alpn[0].len==0: out.push("00")
+ else:
+  a=cfg.alpn[0]; c0=a[0]; c1=a[a.len-1]; hx="0123456789abcdef"
+  if _is_alnum(c0)&&_is_alnum(c1) { out.push_byte(c0); out.push_byte(c1) }
+  else { out.push_byte(hx[(c0 as uint)>>4]); out.push_byte(hx[(c1 as uint)&15]) }
+ out.push_byte('_')
+ use sc=vec.with_cap<half>(cfg.ciphers.len); use se=vec.with_cap<half>(cfg.ext_order.len)
+ use bb=str.buf_new(); use cb=str.buf_new(); use sb=str.buf_new()
+ for c in cfg.ciphers: sc.push(c)
+ _sort_h(&sc); _=_push_hex4_csv(&bb,&sc,false); _push_sha12(&out,bb.as_str())
+ out.push_byte('_')
+ for e in cfg.ext_order: se.push(e)
+ _sort_h(&se); ne=_push_hex4_csv(&cb,&se,true); ns=_push_hex4_csv(&sb,&cfg.sig_algs,false)
+ if ne==0: out.push("000000000000")
+ else:
+  if ns>0 { cb.push_byte('_'); cb.push(sb.as_str()) }
+  _push_sha12(&out,cb.as_str())
+ out
+
+_tls_bad(s str) bool uses alloc { c=parse_client_hello(s) !badtls: return true; c.close(); false }
+_sh_bad(s str) bool uses alloc { _=parse_server_hello(s) !badtls: return true; false }
+_cert_bad(s str,t13 bool) bool { _=parse_cert_list(s,t13) !badtls: return true; false }
+_enc_bad(cfg *TlsConfig,rnd,sid,ks bytes) bool uses alloc { w=encode_client_hello(cfg,rnd,sid,ks) !badtls: return true; w.close(); false }
+
+test "tls ClientHello, ServerHello, Alert, Cert, GREASE, JA3, JA4":
+ use m0=_md5_hex(""); use m1=_md5_hex("abc")
+ assert(m0.as_str()=="d41d8cd98f00b204e9800998ecf8427e"&&m1.as_str()=="900150983cd24fb0d6963f7d28e17f72")
+ assert(is_grease(0x0a0a)&&is_grease(0xfafa)&&!is_grease(0x0a1a)&&!is_grease(0x1301))
+ use cfg=default_config("example.com"); cfg.add_raw_ext(EXT_ALPS as half,"\x00\x03\x02h2")
+ cfg.ext_order.push(EXT_ALPS as half); cfg.set_padding(512)
+ rnd byte[32]; sid byte[32]; ks byte[32]; for i..32 { rnd[i]=i as byte; sid[i]=(i+1) as byte; ks[i]=(i+2) as byte }
+ use wire=encode_client_hello(&cfg,rnd[..],sid[..],ks[..])?; assert(wire.len==5+512&&wire[0]==0x16)
+ use parsed=parse_client_hello(wire.as_str())?
+ assert(parsed.sni=="example.com"&&parsed.ciphers.len==9&&parsed.ciphers[0]==0x1301&&parsed.alpn.len==2&&parsed.alpn[0]=="h2"&&parsed.alpn[1]=="http/1.1"&&parsed.key_share_groups.len==1&&parsed.key_share_groups[0]==29&&(_raw_ext(&parsed,EXT_ALPS as half) ?? "")=="\x00\x03\x02h2")
+ use j4=ja4_str(&parsed,false,false); use j4q=ja4_str(&parsed,true,true)
+ assert(str.starts_with(j4.as_str(),"t13d0913h2_")&&j4.len==36&&str.starts_with(j4q.as_str(),"q13i0913h2_"))
+ // Custom cipher/ext/sig_alg/group ordering preservation + GREASE exclusion in JA3/JA4.
+ use gcfg=default_config("a.io"); gcfg.set_grease(true,7)
+ gcfg.ciphers.push(EXT_GREASE as half); gcfg.ext_order.push(EXT_GREASE as half); gcfg.groups.push(EXT_GREASE as half); gcfg.versions.push(EXT_GREASE as half)
+ use w2=encode_client_hello(&gcfg,rnd[..],sid[..0],ks[..0])?; use p2=parse_client_hello(w2.as_str())?
+ assert(p2.grease&&is_grease(p2.ciphers[9])&&is_grease(p2.groups[3])&&is_grease(p2.versions[2]))
+ use d0=default_config("a.io")
+ use h1=ja3_hash(&d0); use h2=ja3_hash(&p2); use a1=ja4_str(&d0,false,false); use a2=ja4_str(&p2,false,false)
+ assert(h1.as_str()==h2.as_str()&&a1.as_str()==a2.as_str())
+ cs2 half[2] = [0x1303,0x1301]; es2 half[4] = [43,13,10,0]; gs2 half[2] = [24,29]; sa2 half[2] = [0x0804,0x0403]
+ use ocfg=default_config("ord.io"); ocfg.set_ciphers(cs2[..]); ocfg.set_ext_order(es2[..]); ocfg.set_groups(gs2[..]); ocfg.set_sig_algs(sa2[..])
+ use ow=encode_client_hello(&ocfg,rnd[..],sid[..0],ks[..0])?; use op=parse_client_hello(ow.as_str())?
+ assert(op.ciphers[0]==0x1303&&op.ciphers[1]==0x1301&&op.ext_order[0]==43&&op.ext_order[3]==0&&op.groups[0]==24&&op.sig_algs[0]==0x0804)
+ // JA4 empty/SSL3/non-alnum ALPN edges + empty lists omitted cleanly + explicit EXT_PADDING.
+ use ec=_empty_cfg(""); ec.add_alpn("http/1.1"); use ej=ja4_str(&ec,false,false); assert(ej.as_str()=="t12i0000h1_000000000000_000000000000")
+ ec.clear_alpn(); ec.add_alpn("\xab\xcd"); ec.client_ver=0x0300; ec.sig_algs.push(0x0403)
+ use ej2=ja4_str(&ec,false,false); assert(ej2.as_str()=="ts3i0000ad_000000000000_000000000000")
+ use minc=default_config(""); minc.groups.clear(); minc.versions.clear(); minc.sig_algs.clear(); minc.ec_formats.clear(); minc.psk_modes.clear(); minc.clear_alpn()
+ minc.ext_order.push(EXT_PADDING as half); minc.set_padding(256)
+ use wm=encode_client_hello(&minc,rnd[..],sid[..0],ks[..32])?; assert(wm.len==5+256)
+ use pm=parse_client_hello(wm.as_str())?; assert(pm.sni==""&&pm.groups.len==0&&pm.versions.len==0)
+ // Rejections: SNI >255B/NUL, ALPN empty/>255B, pad_to>16384, bad key_share, dup ext, trailing byte, non-zero padding, empty SNI ext, rl>16384.
+ use big256=str.repeat("a",256)
+ use sni_long=default_config(big256.as_str()); use sni_nul=default_config("a\x00b")
+ assert(_enc_bad(&sni_long,rnd[..],sid[..0],ks[..])&&_enc_bad(&sni_nul,rnd[..],sid[..0],ks[..]))
+ use alpn0=default_config("a.io"); alpn0.clear_alpn(); alpn0.add_alpn("")
+ use alpn256=default_config("a.io"); alpn256.clear_alpn(); alpn256.add_alpn(big256.as_str())
+ assert(_enc_bad(&alpn0,rnd[..],sid[..0],ks[..])&&_enc_bad(&alpn256,rnd[..],sid[..0],ks[..]))
+ cfg.set_padding(1_000_000); assert(_enc_bad(&cfg,rnd[..],sid[..0],ks[..])); cfg.set_padding(0); assert(_enc_bad(&cfg,rnd[..],sid[..0],ks[..30]))
+ cfg.ext_order.push(EXT_EMS as half); use wdup=encode_client_hello(&cfg,rnd[..],sid[..0],ks[..])?; assert(_tls_bad(wdup.as_str()))
+ use d1=default_config("x.io"); use w1=encode_client_hello(&d1,rnd[..],sid[..0],ks[..])?; w1.push_byte(0); assert(_tls_bad(w1.as_str()))
+ use bsni=str.buf_new(); bsni.push("\x01\x00\x00\x34\x03\x03"); for _i..32 { bsni.push_byte(0) }
+ bsni.push("\x00\x00\x02\x13\x01\x01\x00\x00\x09\x00\x00\x00\x05\x00\x03\x00\x00\x00"); assert(_tls_bad(bsni.as_str()))
+ use bpad=str.buf_new(); bpad.push("\x01\x00\x00\x30\x03\x03"); for _i..32 { bpad.push_byte(0) }
+ bpad.push("\x00\x00\x02\x13\x01\x01\x00\x00\x05\x00\x15\x00\x01\x01"); assert(_tls_bad(bpad.as_str()))
+ assert(_tls_bad("")&&_tls_bad("\x16\x03\x01\x40\x01\x01\x00\x00\x00")&&_tls_bad("\x16\x03\x01\x00\x20\x01")&&_tls_bad("\x17\x03\x03\x00\x01a"))
+ // Alert, ServerHello (TLS 1.3 + HRR + truncated), and Certificate (TLS 1.2/1.3 + truncated) parsing.
+ if al=parse_alert("\x15\x03\x03\x00\x02\x02\x28") { lv,dc=al; assert(lv==2&&dc==40) } else: assert(false)
+ if _=parse_alert("\x15\x03\x03\x00\x01\x02"): assert(false)
+ if _=parse_alert("\x15\x03\x03\x00\x02\x09\x28"): assert(false)
+ if _=parse_record("\x16\x03\x03\x40\x01"): assert(false)
+ use shb=str.buf_new(); shb.push("\x16\x03\x03\x00\x3a\x02\x00\x00\x36\x03\x03"); for _i..32 { shb.push_byte(1) }
+ shb.push("\x00\x13\x01\x00\x00\x0e\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x04\x00\x1d\x00\x00")
+ assert(_sh_bad(shb.as_str()))
+ use shok=str.buf_new(); shok.push("\x16\x03\x03\x00\x3b\x02\x00\x00\x37\x03\x03"); for _i..32 { shok.push_byte(1) }
+ shok.push("\x00\x13\x01\x00\x00\x0f\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x05\x00\x1d\x00\x01\xaa")
+ sho=parse_server_hello(shok.as_str())?; assert(sho.cipher==0x1301&&sho.selected_ver==0x0304&&sho.key_share_group==29&&!sho.is_hrr)
+ assert(_sh_bad(shok.as_str()[..20]))
+ use hrr=str.buf_new(); hrr.push("\x02\x00\x00\x34\x03\x03\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c\x00\x13\x01\x00\x00\x0c\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x02\x00\x1d")
+ hrro=parse_server_hello(hrr.as_str())?; assert(hrro.is_hrr&&hrro.key_share_group==29)
+ assert(parse_cert_list("\x0b\x00\x00\x0d\x00\x00\x0a\x00\x00\x02ab\x00\x00\x02cd",false)?==2)
+ assert(parse_cert_list("\x0b\x00\x00\x0b\x00\x00\x00\x07\x00\x00\x02ab\x00\x00",true)?==1)
+ assert(_cert_bad("\x0b\x00\x00\x08\x00\x00\x05\x00\x00\x04ab",false)&&_cert_bad("\x0b\x00\x00\x06\x00\x00\x03\x00\x00\x00",false))
+ use sv=vec.new<half>(); for i..64 { sv.push((64-i) as half) }; _sort_h(&sv); assert(sv[0]==1&&sv[63]==64)

@@ -1,0 +1,79 @@
+/// Monotonic timestamps (`Instant`) and durations (`Dur`) with saturating
+/// arithmetic, constructors, and zero-float millisecond formatting.
+
+import std/str
+
+const _U64_MAX = 0xffff_ffff_ffff_ffff
+
+/// Monotonic timestamp in nanoseconds.
+struct Instant: ns uint
+
+/// Elapsed duration in nanoseconds.
+struct Dur: ns uint
+
+_sat_mul(a,b uint) uint:
+ if b==0: return 0
+ if a>_U64_MAX/b: return _U64_MAX
+ a*b
+
+_sat_add(a,b uint) uint: if a>_U64_MAX-b: _U64_MAX else: a+b
+
+/// Returns the current monotonic timestamp.
+now() Instant uses io: Instant{ns=clock_ns()}
+
+/// Returns the duration elapsed since `self` (saturates at 0).
+Instant.elapsed() Dur uses io { t=clock_ns(); Dur{ns=if t>=ns: t-ns else: 0} }
+
+/// Returns `self - earlier` (saturates at 0 if `earlier` is later).
+Instant.since(earlier Instant) Dur: Dur{ns=if ns>=earlier.ns: ns-earlier.ns else: 0}
+
+/// Returns `self + d` (saturates on overflow).
+Instant.add(d Dur) Instant: Instant{ns=_sat_add(ns,d.ns)}
+
+/// Constructs a `Dur` from nanoseconds, microseconds, milliseconds, or seconds (saturating).
+from_ns(v uint) Dur: Dur{ns=v}
+from_us(v uint) Dur: Dur{ns=_sat_mul(v,1000)}
+from_ms(v uint) Dur: Dur{ns=_sat_mul(v,1_000_000)}
+from_sec(v uint) Dur: Dur{ns=_sat_mul(v,1_000_000_000)}
+
+Dur.is_zero() bool: ns==0
+Dur.add(o Dur) Dur: Dur{ns=_sat_add(ns,o.ns)}
+Dur.sub(o Dur) Dur: Dur{ns=if ns>=o.ns: ns-o.ns else: 0}
+Dur.as_ns() uint: ns
+Dur.as_us() uint: ns/1000
+Dur.as_ms() uint: ns/1_000_000
+Dur.as_sec() uint: ns/1_000_000_000
+Dur.as_f64_ms() f64: (ns as f64)/1_000_000.0
+
+sleep(d Dur) uses sync: if d.ns>0: sleep_ns(d.ns)
+sleep_ms(ms uint) uses sync: if ms>0: sleep_ns(_sat_mul(ms,1_000_000))
+sleep_us(us uint) uses sync: if us>0: sleep_ns(_sat_mul(us,1000))
+
+/// Appends the duration formatted as `<whole>.<2-digit>ms` (e.g. `12.34ms`), no floats.
+Dur.fmt_ms(b *str.Buf) uses alloc:
+ whole=ns/1_000_000; frac=(ns%1_000_000)/10_000
+ b.push_u64(whole); b.push_byte('.'); b.push_uint_fmt(frac,2); b.push("ms")
+
+test "time Instant, Dur saturation, and fmt_ms":
+ t0=now(); t1=now()
+ assert(t1.ns>=t0.ns&&t0.since(t1).is_zero())
+ assert(Instant{ns=100}.since(Instant{ns=40}).as_ns()==60)
+ assert(Instant{ns=40}.since(Instant{ns=100}).as_ns()==0)
+ assert(Instant{ns=_U64_MAX-5}.add(from_ns(10)).ns==_U64_MAX)
+ _=t0.elapsed()
+ assert(from_ns(42).as_ns()==42&&from_ns(0).is_zero()&&!from_ns(1).is_zero())
+ assert(from_us(5).as_ns()==5000&&from_us(5).as_us()==5)
+ assert(from_ms(12).as_us()==12_000&&from_ms(12).as_ms()==12)
+ assert(from_sec(3).as_ms()==3000&&from_sec(3).as_sec()==3)
+ assert(from_ms(5).add(from_ms(7)).as_ms()==12&&from_ms(5).sub(from_ms(9)).is_zero())
+ assert(from_ns(_U64_MAX).add(from_ns(1)).as_ns()==_U64_MAX)
+ sleep(from_ns(0)); sleep_us(0); sleep_ms(0)
+ assert(from_us(_U64_MAX).as_ns()==_U64_MAX&&from_ms(_U64_MAX).as_ns()==_U64_MAX&&from_sec(_U64_MAX).as_ns()==_U64_MAX)
+ assert(from_ns(12_345_678).as_f64_ms()>12.34&&from_ns(12_345_678).as_f64_ms()<12.35)
+ use b=str.buf_new()
+ from_ns(12_340_000).fmt_ms(&b); assert(b.as_str()=="12.34ms"); b.clear()
+ from_ns(5_070_000).fmt_ms(&b); assert(b.as_str()=="5.07ms"); b.clear()
+ from_ns(10_000).fmt_ms(&b); assert(b.as_str()=="0.01ms"); b.clear()
+ from_ns(9_999).fmt_ms(&b); assert(b.as_str()=="0.00ms"); b.clear()
+ from_ns(0).fmt_ms(&b); assert(b.as_str()=="0.00ms"); b.clear()
+ from_ns(_U64_MAX).fmt_ms(&b); assert(b.as_str()=="18446744073709.55ms")

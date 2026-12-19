@@ -1,0 +1,479 @@
+/// Call, generic-call, and builtin checking.
+
+import ast.*; import cexpr.*; import tys.*
+inst_fn_c(fc *chk.FnCtx, tmi uint, nm str, targs Vec<uint>, fi, ln, col uint) uint uses alloc mem io:
+ os = fc.sm.ctx.silent; if fc.in_fp { fc.sm.ctx.silent = fc.old_sil }
+ r = mono.inst_fn(fc.sm, tmi, nm, targs, fi, ln, col, fc.report); fc.sm.ctx.silent = os; r
+
+lookup_method_c(fc *chk.FnCtx, sid uint, nm str, targs Vec<uint>, fi, ln, col uint) uint uses alloc mem io:
+ os = fc.sm.ctx.silent; if fc.in_fp { fc.sm.ctx.silent = fc.old_sil }
+ r = mono.lookup_method(fc.sm, sid, nm, targs, fi, ln, col, fc.report); fc.sm.ctx.silent = os; r
+
+check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
+ // Handle explicit generic calls (`f<T>(...)`, `mod.f<T>(...)`, `x.m<T>(...)`)
+ if ex.c > 0:
+  return _check_gen_call(fc, id, ex)
+ // Check un-annotated generic function call (`identity(99)`) before check_expr_raw
+ ce = fc.sm.ctx.exprs[ex.a]
+ if ce.kind == EK_IDENT || ce.kind == EK_FIELD:
+  if fc.sm.may_be_gfn(ce.s):
+   if ce.kind == EK_IDENT && fc.lookup(ce.s) == NO && (fc.cap_n == 0 || closure.lookup_capture(fc, ce.s) == NO) && find_with_field(fc, ce.s) == NO:
+    kb byte[128]
+    if fc.sm.gfn_map.has(pool.key_mi_buf(kb, fc.module, ce.s, &fc.sm.ctx.sp)):
+     return lambda.infer_gen_call(fc, id, ex, fc.module, ce.s, exp)
+    if fc.module < fc.sm.has_imp.len && fc.sm.has_imp[fc.module] != 0 && !imports.has_sym(fc.sm, fc.module, ce.s, imports.PK_VALUE) && (fc.recv == NO || fc.recv >= RECV_ENUM || fc.sm.field_idx(fc.recv, ce.s) == NO):
+     gtmi = imports.resolve_imported(fc.sm, fc.module, ce.s, imports.PK_CALLABLE, ce.file, ce.line, ce.col, false)
+     if gtmi < imports.IMP_AMBIG && fc.sm.gfn_map.has(pool.key_mi_buf(kb, gtmi, ce.s, &fc.sm.ctx.sp)):
+      return lambda.infer_gen_call(fc, id, ex, gtmi, ce.s, exp)
+   elif ce.kind == EK_FIELD && fc.sm.ctx.exprs[ce.a].kind == EK_IDENT:
+    tmi = as_mod_prefix(fc, ce.a); kb byte[128]
+    if tmi != NO && fc.sm.gfn_map.has(pool.key_mi_buf(kb, tmi, ce.s, &fc.sm.ctx.sp)):
+     return lambda.infer_gen_call(fc, id, ex, tmi, ce.s, exp)
+  if fc.sm.may_be_poly_m(ce.s):
+   if ce.kind == EK_IDENT && fc.recv != NO && fc.lookup(ce.s) == NO && find_with_field(fc, ce.s) == NO:
+    mt = lambda.try_infer_method_call(fc, id, ex, fc.recv, true, ce.s, exp)
+    if mt != NO: return mt
+   elif ce.kind == EK_FIELD && as_mod_prefix(fc, ce.a) == NO:
+    sr = fc.report; se = fc.eff; srl = fc.raised.len; fc.report = false
+    bt0 = check_expr(fc, ce.a, NO)
+    fc.report = sr; fc.eff = se; fc.raised.len = srl
+    sid0 = fc.sm.struct_of(bt0); eid0 = fc.sm.enum_of(bt0)
+    rid0 = if sid0 != NO: sid0 elif eid0 != NO: RECV_ENUM | eid0 else: NO
+    if rid0 != NO && lambda.has_gen_method(fc.sm, rid0, ce.s):
+     _=check_expr(fc, ce.a, NO)
+     mt = lambda.try_infer_method_call(fc, id, ex, rid0, false, ce.s, exp)
+     if mt != NO: return mt
+ ct = check_expr_m(fc, ex.a, exp, 1)
+ ci = fc.sm.einfo[ex.a]
+ rk = ci.rk
+ if rk == RK_FN || rk == RK_METHOD:
+  if rk == RK_METHOD && ci.r2 == 0: safety_chk.check_std_field_write(fc, ce.a)
+  return finish_fn_call(fc, id, ex, ci.r1)
+ if rk == RK_EXTERN:
+  return _finish_ext_call(fc, id, ex, ci.r1)
+ if rk == RK_BUILTIN:
+  return _check_builtin(fc, id, ex, ci.r1, ci.r2)
+ if rk == RK_ENUM_VAL:
+  return _finish_enum_call(fc, id, ex, ci.r1, ci.r2)
+ if rk == RK_IFACE_CALL:
+  safety_chk.check_std_field_write(fc, ce.a)
+  return _finish_iface_call(fc, id, ex, ci.r1, ci.r2)
+ cty = fc.sm.tys[ct]
+ if cty.kind == K_FNPTR || cty.kind == K_CLOSURE:
+  for i..ex.ival:
+   pt = if i < cty.b: fc.sm.tids[cty.a + i] else: NO
+   av = fc.sm.ctx.cargs[ex.d + i].val
+   at = check_expr(fc, av, pt)
+   if i + 1 < ex.ival: fstr.guard_arg(fc, av, ex.d + i + 1, ex.d + ex.ival)
+   if pt != NO: _=check_iface_box(fc, av, at, pt, ex.file, ex.line, ex.col)
+  if fc.report && ex.ival != cty.b: err_code(fc.sm.ctx, "E111", ex.file, ex.line, ex.col, if cty.kind == K_CLOSURE: "wrong argument count calling closure" else: "wrong argument count calling function pointer")
+  if cty.kind == K_CLOSURE { fc.eff |= clos_eff(cty); return clos_ret(cty) }
+  return cty.c
+ if fc.report&&ct!=T_ERR: err_code(fc.sm.ctx,"E110",ex.file,ex.line,ex.col,"cannot call a non-function value")
+ _chk_args_err(fc,ex)
+
+_chk_args_err(fc *chk.FnCtx, ex Expr) uint:
+ for i..ex.ival: _=check_expr(fc, fc.sm.ctx.cargs[ex.d + i].val, NO)
+ T_ERR
+
+_check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
+ targs = vec.with_cap<uint>(ex.c)
+ for i..ex.c:
+  targs.push(mono.resolve_ty(fc.sm, fc.module, fc.sm.ctx.ids[ex.b + i], fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report))
+ ce = fc.sm.ctx.exprs[ex.a]
+ if ce.kind==EK_IDENT&&fc.lookup(ce.s)==NO&&(fc.cap_n==0||closure.lookup_capture(fc,ce.s)==NO):
+  kb byte[128]; gk = pool.key_mi_buf(kb, fc.module, ce.s, &fc.sm.ctx.sp)
+  if _ = fc.sm.gfn_map.get(gk):
+   fid = inst_fn_c(fc, fc.module, ce.s, targs, ex.file, ex.line, ex.col)
+   if fid == NO: return _chk_args_err(fc, ex)
+   fc.sm.einfo[ex.a].rk = RK_FN
+   fc.sm.einfo[ex.a].r1 = fid
+   return finish_fn_call(fc, id, ex, fid)
+  if fc.recv != NO:
+   before=fc.sm.ctx.errs
+   mfid = lookup_method_c(fc, fc.recv, ce.s, targs, ex.file, ex.line, ex.col)
+   if mfid != NO:
+    fc.sm.einfo[ex.a].rk = RK_METHOD
+    fc.sm.einfo[ex.a].r1 = mfid
+    fc.sm.einfo[ex.a].r2 = 1
+    return finish_fn_call(fc, id, ex, mfid)
+   if fc.sm.mono_limit_hit||fc.sm.ctx.errs!=before: return _chk_args_err(fc,ex)
+   targs = vec.with_cap<uint>(ex.c)
+   for i..ex.c: targs.push(mono.resolve_ty(fc.sm, fc.module, fc.sm.ctx.ids[ex.b + i], fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report))
+  gtmi = imports.resolve_imported(fc.sm, fc.module, ce.s, imports.PK_GFN, ce.file, ce.line, ce.col, fc.report)
+  if gtmi==imports.IMP_AMBIG { targs.close(); return _chk_args_err(fc,ex) }
+  if gtmi < imports.IMP_AMBIG:
+   fid = inst_fn_c(fc, gtmi, ce.s, targs, ex.file, ex.line, ex.col)
+   if fid == NO: return _chk_args_err(fc, ex)
+   fc.sm.einfo[ex.a].rk = RK_FN
+   fc.sm.einfo[ex.a].r1 = fid
+   return finish_fn_call(fc, id, ex, fid)
+ elif ce.kind == EK_FIELD:
+  tmi = as_mod_prefix(fc, ce.a); kb byte[128]
+  if tmi != NO && fc.sm.gfn_map.has(pool.key_mi_buf(kb, tmi, ce.s, &fc.sm.ctx.sp)):
+   mono.check_priv(fc.sm, fc.module, tmi, ce.s, ex.file, ex.line, ex.col, fc.report)
+   fid = inst_fn_c(fc, tmi, ce.s, targs, ex.file, ex.line, ex.col)
+   if fid == NO: return _chk_args_err(fc, ex)
+   fc.sm.einfo[ex.a].rk = RK_FN
+   fc.sm.einfo[ex.a].r1 = fid
+   return finish_fn_call(fc, id, ex, fid)
+  if tmi==NO:
+   before=fc.sm.ctx.errs
+   geid=lambda.try_inst_gen_enum(fc,ce.a,ex.b,ex.c,ex.file,ex.line,ex.col)
+   if geid!=NO:
+    targs.close(); vi=fc.sm.var_idx(geid,ce.s)
+    if vi==NO:
+     if fc.report: suggest.variant(fc,ce,geid)
+     return _chk_args_err(fc,ex)
+    fc.sm.einfo[ex.a].rk=RK_ENUM_VAL; fc.sm.einfo[ex.a].r1=geid; fc.sm.einfo[ex.a].r2=vi
+    return _finish_enum_call(fc,id,ex,geid,vi)
+   if fc.sm.ctx.errs!=before { targs.close(); return _chk_args_err(fc,ex) }
+   bt=check_expr(fc,ce.a,NO)
+   sid=fc.sm.struct_of(bt); eid=fc.sm.enum_of(bt)
+   rid=if sid!=NO: sid elif eid!=NO: RECV_ENUM|eid else: NO
+   if rid!=NO:
+    mfid=lookup_method_c(fc,rid,ce.s,targs,ex.file,ex.line,ex.col)
+    if mfid!=NO:
+     mono.check_priv(fc.sm,fc.module,fc.sm.fns[mfid].module,ce.s,ce.file,ce.line,ce.col,fc.report)
+     safety_chk.check_std_field_write(fc,ce.a)
+     fc.sm.einfo[ex.a].rk=RK_METHOD; fc.sm.einfo[ex.a].r1=mfid; fc.sm.einfo[ex.a].r2=0
+     return finish_fn_call(fc,id,ex,mfid)
+   else: targs.close()
+   if fc.report&&bt!=T_ERR&&fc.sm.ctx.errs==before: suggest.member(fc,ce,bt,true)
+   return _chk_args_err(fc,ex)
+ targs.close()
+ ct=check_expr_m(fc,ex.a,NO,1)
+ if fc.report&&ct!=T_ERR:
+  k=fc.sm.einfo[ex.a].rk
+  if (k in RK_LOCAL,RK_CAPTURE,RK_GLOBAL,RK_FIELD)&&!(fc.sm.tys[ct].kind in K_FNPTR,K_CLOSURE):
+   err_code(fc.sm.ctx,"E110",ce.file,ce.line,ce.col,"cannot call a non-function value")
+  else: err_code(fc.sm.ctx,"E111",ce.file,ce.line,ce.col,"non-generic call takes no type arguments")
+ _chk_args_err(fc,ex)
+
+_check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str):
+ sm = fc.sm; ci = sm.einfo[ex.a]; k = ci.rk
+ allow_def = k == RK_FN || k == RK_METHOD
+ os = 0; bad_arg = false
+ if fc.report && (ex.ival > n || (!allow_def && ex.ival != n)):
+  err_code(sm.ctx, "E111", ex.file, ex.line, ex.col, pool.join3(&sm.ctx.sp, if k == RK_ENUM_VAL: "wrong argument count constructing '" else: "wrong argument count calling '", name, "'"))
+ for i..ex.ival:
+  ca = sm.ctx.cargs[ex.d + i]; pi = if i < n: i else: NO
+  if os == 0 && (ca.has_name || n > 64):
+   os = sm.tids.len; sm.tids.reserve(2*n)
+   for j..n: sm.tids.push(if j < i: j else: NO)
+   for j..n: sm.tids.push(j)
+  if ca.has_name:
+   pi = NO
+   for j..n:
+    nm = if k == RK_ENUM_VAL: sm.vfields[ps + j].name elif k == RK_EXTERN: sm.ctx.params[sm.externs[ci.r1].ast_par_s + j].name else: sm.fparams[ps + j].name
+    if nm == ca.name { pi = j; break }
+  if os != 0:
+   if (pi == NO && ca.has_name) || (pi != NO && sm.tids[os + pi] != NO):
+    bad_arg = true
+    if fc.report:
+     at = sm.ctx.exprs[ca.val]
+     msg = if !ca.has_name: "argument already provided" else: pool.join3(&sm.ctx.sp, if pi == NO: "unknown named argument '" else: "duplicate named argument '", ca.name, "'")
+     err_code(sm.ctx, "E121", ex.file, at.line, at.col, msg)
+   elif pi != NO && i < n:
+    sm.tids[os + pi] = i
+    sm.tids[os + n + i] = pi
+  pt = if pi == NO: NO elif k == RK_ENUM_VAL: sm.vfields[ps + pi].ty elif k == RK_EXTERN: sm.tids[ps + pi] else: sm.fparams[ps + pi].ty
+  if allow_def && ca.is_def:
+   coll.check_def_expr_in_callee(sm, ci.r1, ca.val, pt, fc.report)
+  else:
+   vt = check_expr(fc, ca.val, pt)
+   if i + 1 < ex.ival && k != RK_ENUM_VAL: fstr.guard_arg(fc, ca.val, ex.d + i + 1, ex.d + ex.ival)
+   if pt != NO: _=check_iface_box(fc, ca.val, vt, pt, ex.file, ex.line, ex.col)
+ if allow_def && ex.ival < n:
+  coll.materialize_defaults(fc, id, ex, ci.r1, ps, n, &os, bad_arg)
+ sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = n
+
+finish_fn_call(fc *chk.FnCtx, id uint, ex Expr, fid uint) uint uses alloc mem io:
+ f = fc.sm.fns[fid]
+ safety_util.apply_effects(fc,fid,false)
+ if fc.sm.einfo[ex.a].rk == RK_METHOD:
+  if ex.ival != 0 && fc.sm.einfo[ex.a].r2 == 0: fstr.guard_arg(fc, fc.sm.ctx.exprs[ex.a].a, ex.d, ex.d + ex.ival)
+  if fstr.can_fuse_push(fc.sm, fid, ex): return fstr.check_push_fstr(fc, id, ex, fid)
+ _check_args(fc, id, ex, f.par_s, f.par_n, f.name)
+ f2 = fc.sm.fns[fid]
+ if f2.fallible:
+  fc.sm.einfo[id].fallible = true
+  fc.sm.einfo[id].err_s = if f2.has_err_exp: f2.exp_e_s else: f2.err_s
+  fc.sm.einfo[id].err_n = if f2.has_err_exp: f2.exp_e_n else: f2.err_n
+ f2.ret
+
+_finish_ext_call(fc *chk.FnCtx, id uint, ex Expr, xid uint) uint:
+ xe = fc.sm.externs[xid]
+ fc.eff |= xe.eff | EFF_MEM
+ if fc.report { if fc.fn_id != NO { fc.sm.fns[fc.fn_id].calls_extern = true } else { fc.called_extern = true } }
+ _check_args(fc, id, ex, xe.par_s, xe.par_n, xe.name)
+ xe.ret
+
+_finish_enum_call(fc *chk.FnCtx, id uint, ex Expr, eid uint, vi uint) uint:
+ v = fc.sm.evars[fc.sm.enums[eid].v_s + vi]
+ _check_args(fc, id, ex, v.f_s, v.f_n, v.name)
+ fc.sm.mk_enum(eid)
+
+check_iface_box(fc *chk.FnCtx, eid uint, fr uint, to uint, fi uint, ln uint, col uint) uint uses alloc mem io:
+ if fr == T_ERR || to == T_ERR || to == NO: return fr
+ sm = fc.sm
+ if fc.report && sm.is_const_ptr(fr) && sm.is_ptr(to) && !sm.is_const_ptr(to):
+  err_code(sm.ctx, "E116", fi, ln, col, "cannot pass 'const' pointer where mutable pointer is expected")
+  return to
+ tin = sm.unwrap_opts(to)
+ if fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && eid != NO && sm.einfo.ptr[eid].is_const_arr && (sm.tys.ptr[tin].kind == K_SLICE || sm.tys.ptr[tin].kind == K_BYTES):
+  err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
+  return to
+ if fr == to || fr == tin || sm.can_widen(fr, to): return fr
+ if !sm.is_iface(tin):
+  if fc.report: err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "type mismatch: expected '", sm.fmt_ty(to), "', got '"), sm.fmt_ty(fr), "'") })
+  return fr
+ ft = sm.tys[fr]
+ iid = sm.tys[tin].a
+ if ft.kind == K_PTR && sm.tys[ft.a].kind == K_STRUCT:
+  if ft.flag:
+   if fc.report: err_code(sm.ctx, "E116", fi, ln, col, "cannot box const pointer into interface")
+   return tin
+  lambda.ensure_iface_methods(sm, sm.tys[ft.a].a, iid, fi, ln, col)
+  if fc.report:
+   if fc.in_fp: fc.need_rep = true
+   else { ii = _satisfies_iface(sm, sm.tys[ft.a].a, iid, fi, ln, col); if ii != NO { sm.einfo[eid].iface_impl = ii } }
+  return tin
+ if fc.report && ft.kind == K_STRUCT:
+  err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot coerce '", sm.structs.ptr[ft.a].name, "' to interface (pass pointer)") })
+ elif fc.report:
+  err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot coerce '", sm.fmt_ty(fr), "' to interface") })
+ tin
+
+_satisfies_iface(sm *Sema, sid uint, iid uint, fi uint, ln uint, col uint) uint:
+ k = (iid << 32) | sid
+ if idx = sm.iimpl_map.get(k): return idx
+ inf = sm.ifaces[iid]; snm = sm.structs[sid].name
+ fids = vec.with_cap<uint>(inf.im_n); ok = true
+ for j..inf.im_n:
+  im = sm.imethods[inf.im_s + j]; kb byte[128]
+  fid = trust { sm.method_map.get(pool.key_mi_buf(kb, sid, im.name, &sm.ctx.sp)) } ?? NO
+  if fid == NO { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, snm, " missing interface method ", im.name) }); ok = false; break }
+  fn_ = sm.fns[fid]
+  if fn_.fallible || fn_.err_n > 0 { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' cannot be fallible") }); ok = false; break }
+  if fn_.par_n != im.par_n { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' param count mismatch") }); ok = false; break }
+  for pi..im.par_n:
+   if sm.fparams.ptr[fn_.par_s + pi].ty != sm.fparams.ptr[im.par_s + pi].ty { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' param type mismatch") }); ok = false; break }
+  if !ok: break
+  if fn_.ret != im.ret { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' return type mismatch") }); ok = false; break }
+  feff = safety_util.fn_eff(fn_)
+  if ((feff & EFF_ENF) & (~im.eff)) != 0 { err_code(sm.ctx, "E105", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' performs undeclared effect") }); ok = false; break }
+  fids.push(fid)
+ res = if ok: sm.intern_iface_impl(iid, sid, &fids) else: NO
+ fids.close()
+ res
+
+_finish_iface_call(fc *chk.FnCtx, id uint, ex Expr, iid uint, mi uint) uint:
+ im = fc.sm.imethods[fc.sm.ifaces[iid].im_s + mi]
+ fc.eff |= im.eff
+ _check_args(fc, id, ex, im.par_s, im.par_n, im.name)
+ im.ret
+
+_arity(fc *chk.FnCtx, ex Expr, want uint):
+ if fc.report && ex.ival != want: err_code(fc.sm.ctx, "E111", ex.file, ex.line, ex.col, "wrong argument count for builtin")
+
+_chk_mut_ptr(fc *chk.FnCtx, ex Expr, at uint):
+ if !fc.report: return
+ t = fc.sm.tys[at]
+ if t.kind == K_PTR && t.flag: err_code(fc.sm.ctx, "E114", ex.file, ex.line, ex.col, "free/realloc cannot accept 'const' pointer")
+ elif t.kind != K_PTR && at != T_ERR: err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "free/realloc expects a non-const pointer")
+
+_chk_fd(fc *chk.FnCtx, ex Expr, at uint):
+ if fc.report && at != T_ERR && !fc.sm.is_int(at): err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "fd argument must be 'int' or 'uint'")
+
+_arg(fc *chk.FnCtx, ex Expr, i uint, exp uint) uint:
+ if i < ex.ival: check_expr(fc, fc.sm.ctx.cargs[ex.d + i].val, exp) else: T_ERR
+
+_is_const_scope(fc *chk.FnCtx, eid uint) bool:
+ ex = fc.sm.ctx.exprs[eid]; k = ex.kind
+ if k == EK_IDENT:
+  rk = fc.sm.einfo[eid].rk
+  if rk == RK_LOCAL || rk == RK_SELF || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_GLOBAL: return false
+  return fc.lookup(ex.s) == NO && find_with_field(fc, ex.s) == NO && (fc.recv == NO || fc.recv >= RECV_ENUM || fc.sm.field_idx(fc.recv, ex.s) == NO)
+ if k == EK_UNARY || k == EK_CAST: return _is_const_scope(fc, ex.b)
+ if k == EK_BINARY: return _is_const_scope(fc, ex.b) && _is_const_scope(fc, ex.c)
+ if k == EK_FIELD: return _is_const_scope(fc, ex.a)
+ true
+
+_check_builtin(fc *chk.FnCtx, id uint, ex Expr, bid uint, cty uint) uint:
+ if bid == BI_SIZEOF || bid == BI_ALIGNOF:
+  t = T_ERR
+  if ex.ival > 0:
+   av = fc.sm.ctx.cargs[ex.d].val
+   t = resolve_type_node(fc, av)
+   if t == NO: t = check_expr(fc, av, NO)
+  v = if bid == BI_SIZEOF: fc.sm.ty_size(t) else: fc.sm.ty_align(t)
+  fc.sm.einfo[id].rk = RK_CONST
+  fc.sm.einfo[id].r1 = v
+  return T_U64
+ if bid == BI_CAST:
+  at = _arg(fc, ex, 0, NO)
+  a0 = if ex.ival > 0: fc.sm.ctx.cargs[ex.d].val else: NO
+  if safety_chk.cast_needs_mem(fc, a0, at, cty): fc.eff |= EFF_MEM
+  return cty
+ if bid == BI_LOAD:
+  fc.eff |= EFF_MEM
+  pt = _arg(fc, ex, 0, NO)
+  ptt = fc.sm.tys[pt]
+  return if ptt.kind == K_PTR: ptt.a else: T_U64
+ if bid == BI_STORE:
+  fc.eff |= EFF_MEM
+  pt = _arg(fc, ex, 0, NO)
+  ptt = fc.sm.tys[pt]
+  et = if ptt.kind == K_PTR: ptt.a else: NO
+  _=_arg(fc, ex, 1, et)
+  return T_VOID
+ if bid == BI_MEMZERO:
+  fc.eff |= EFF_MEM
+  _=_arg(fc, ex, 0, NO); _=_arg(fc, ex, 1, T_U64)
+  return T_VOID
+ if bid == BI_MEMCPY:
+  fc.eff |= EFF_MEM
+  _=_arg(fc, ex, 0, NO); _=_arg(fc, ex, 1, NO); _=_arg(fc, ex, 2, T_U64)
+  return T_VOID
+ if bid == BI_ALLOC:
+  fc.eff |= EFF_ALLOC | EFF_MEM
+  _=_arg(fc, ex, 0, T_U64)
+  return fc.sm.mk_ptr(false, T_U8)
+ if bid == BI_REALLOC:
+  fc.eff |= EFF_ALLOC | EFF_MEM
+  _arity(fc, ex, 2); a0 = _arg(fc, ex, 0, NO); _chk_mut_ptr(fc, ex, a0); _=_arg(fc, ex, 1, T_U64)
+  return fc.sm.mk_ptr(false, T_U8)
+ if bid == BI_FREE:
+  fc.eff |= EFF_ALLOC | EFF_MEM
+  _arity(fc, ex, 1); a0 = _arg(fc, ex, 0, NO); _chk_mut_ptr(fc, ex, a0)
+  return T_VOID
+ if bid == BI_PUTS || bid == BI_EPUTS:
+  fc.eff |= EFF_IO; _=_arg(fc, ex, 0, T_STR); return T_VOID
+ if bid == BI_PRINT_U:
+  fc.eff |= EFF_IO; _=_arg(fc, ex, 0, T_U64); return T_VOID
+ if bid == BI_PRINT_I:
+  fc.eff |= EFF_IO; _=_arg(fc, ex, 0, T_I64); return T_VOID
+ if bid == BI_PRINT_F:
+  fc.eff |= EFF_IO; _=_arg(fc, ex, 0, T_F64); return T_VOID
+ if bid == BI_WRITE_FD || bid == BI_READ_FD:
+  fc.eff |= EFF_IO | EFF_MEM
+  bp = fc.sm.mk_ptr(bid == BI_WRITE_FD, T_U8)
+  a0 = _arg(fc, ex, 0, T_U64); _chk_fd(fc, ex, a0); p1 = _arg(fc, ex, 1, bp)
+  if ex.ival > 1: _=check_iface_box(fc, fc.sm.ctx.cargs[ex.d + 1].val, p1, bp, ex.file, ex.line, ex.col)
+  _=_arg(fc, ex, 2, T_U64)
+  return T_I64
+ if bid == BI_OPEN_FD:
+  fc.eff |= EFF_IO
+  _=_arg(fc, ex, 0, T_STR); _=_arg(fc, ex, 1, T_U64); _=_arg(fc, ex, 2, T_U64)
+  return T_I64
+ if bid == BI_CLOSE_FD || bid == BI_FILE_SIZE:
+  fc.eff |= EFF_IO; a0 = _arg(fc, ex, 0, T_U64); _chk_fd(fc, ex, a0); return T_I64
+ if bid == BI_FILE_EXISTS:
+  fc.eff |= EFF_IO; _=_arg(fc, ex, 0, T_STR); return T_BOOL
+ if bid == BI_REMOVE_FILE || bid == BI_MKDIR || bid == BI_CHMOD_EXEC || bid == BI_PATH_KIND || bid == BI_REMOVE_DIR:
+  fc.eff |= EFF_IO; _arity(fc, ex, 1); _=_arg(fc, ex, 0, T_STR); return T_I64
+ if bid == BI_RENAME:
+  fc.eff |= EFF_IO; _arity(fc, ex, 2); _=_arg(fc, ex, 0, T_STR); _=_arg(fc, ex, 1, T_STR); return T_I64
+ if bid == BI_ARGS_LEN || bid == BI_CLOCK_NS || bid == BI_GETPID:
+  fc.eff |= EFF_IO; _arity(fc, ex, 0); return T_U64
+ if bid == BI_ARG:
+  fc.eff |= EFF_IO; _=_arg(fc, ex, 0, T_U64); return T_STR
+ if bid == BI_RUN_PROC:
+  fc.eff |= EFF_IO | EFF_MEM
+  pu = fc.sm.mk_ptr(false, T_U64)
+  _=_arg(fc, ex, 0, pu); _=_arg(fc, ex, 1, pu); _=_arg(fc, ex, 2, T_U64)
+  return T_I64
+ if bid == BI_GETENV:
+  fc.eff |= EFF_IO; _=_arg(fc, ex, 0, T_STR); return fc.sm.mk_opt(T_STR)
+ if bid == BI_READ_DIR || bid == BI_REALPATH:
+  fc.eff |= EFF_IO | EFF_ALLOC; _arity(fc, ex, 1); _=_arg(fc, ex, 0, T_STR); return fc.sm.mk_opt(T_STR)
+ if bid == BI_AT_LOAD:
+  fc.eff |= EFF_MEM | EFF_SYNC; _arity(fc, ex, 1); pu = fc.sm.mk_ptr(false, T_U64); _=_arg(fc, ex, 0, pu); return T_U64
+ if bid == BI_AT_STORE:
+  fc.eff |= EFF_MEM | EFF_SYNC; _arity(fc, ex, 2); pu = fc.sm.mk_ptr(false, T_U64); _=_arg(fc, ex, 0, pu); _=_arg(fc, ex, 1, T_U64); return T_VOID
+ if bid == BI_AT_ADD || bid == BI_AT_SUB || bid == BI_AT_XCHG:
+  fc.eff |= EFF_MEM | EFF_SYNC; _arity(fc, ex, 2); pu = fc.sm.mk_ptr(false, T_U64); _=_arg(fc, ex, 0, pu); _=_arg(fc, ex, 1, T_U64); return T_U64
+ if bid == BI_AT_CAS:
+  fc.eff |= EFF_MEM | EFF_SYNC; _arity(fc, ex, 3); pu = fc.sm.mk_ptr(false, T_U64); _=_arg(fc, ex, 0, pu); _=_arg(fc, ex, 1, T_U64); _=_arg(fc, ex, 2, T_U64); return T_U64
+ if bid == BI_TH_SPAWN:
+  fc.eff |= EFF_SYNC | EFF_MEM; _arity(fc, ex, 2)
+  t0 = _arg(fc, ex, 0, NO); _=_arg(fc, ex, 1, T_U64)
+  if fc.report && t0 != T_U64 && t0 != T_ERR:
+   ft = fc.sm.tys[t0]
+   if ft.kind != K_FNPTR || ft.b != 1 || fc.sm.tids[ft.a] != T_U64 || ft.c != T_VOID:
+    err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "thread_spawn expects 'fn(uint)' or 'uint'")
+  return T_U64
+ if bid == BI_TH_JOIN:
+  fc.eff |= EFF_SYNC | EFF_MEM; _arity(fc, ex, 1); _=_arg(fc, ex, 0, T_U64); return T_I64
+ if bid == BI_SLEEP_NS:
+  fc.eff |= EFF_SYNC; _arity(fc, ex, 1); _=_arg(fc, ex, 0, T_U64); return T_VOID
+ if bid == BI_MU_LOCK || bid == BI_MU_UNLOCK || bid == BI_CV_SIG || bid == BI_CV_BCAST:
+  fc.eff |= EFF_SYNC | EFF_MEM; _arity(fc, ex, 1); _=_arg(fc, ex, 0, T_U64); return T_VOID
+ if bid == BI_CPU_COUNT:
+  fc.eff |= EFF_IO; _arity(fc, ex, 0); return T_U64
+ if bid == BI_MU_NEW || bid == BI_CV_NEW:
+  fc.eff |= EFF_ALLOC | EFF_SYNC | EFF_MEM; _arity(fc, ex, 0); return T_U64
+ if bid == BI_MU_FREE || bid == BI_CV_FREE:
+  fc.eff |= EFF_ALLOC | EFF_SYNC | EFF_MEM; _arity(fc, ex, 1); _=_arg(fc, ex, 0, T_U64); return T_VOID
+ if bid == BI_CV_WAIT:
+  fc.eff |= EFF_SYNC | EFF_MEM; _arity(fc, ex, 2); _=_arg(fc, ex, 0, T_U64); _=_arg(fc, ex, 1, T_U64); return T_VOID
+ if bid == BI_TCP_LISTEN || bid == BI_TCP_CONN:
+  fc.eff |= EFF_NET; _arity(fc, ex, 2); _=_arg(fc, ex, 0, T_STR); _=_arg(fc, ex, 1, T_U64); return T_I64
+ if bid == BI_TCP_PORT || bid == BI_TCP_ACCEPT:
+  fc.eff |= EFF_NET; _arity(fc, ex, 1); _=_arg(fc, ex, 0, T_I64); return T_I64
+ if bid == BI_FD_NB:
+  fc.eff |= EFF_NET; _arity(fc, ex, 2); _=_arg(fc, ex, 0, T_I64); _=_arg(fc, ex, 1, T_BOOL); return T_I64
+ if bid == BI_POLL:
+  fc.eff |= EFF_NET | EFF_MEM; _arity(fc, ex, 5)
+  pu = fc.sm.mk_ptr(false, T_U64)
+  pi = fc.sm.mk_ptr(false, T_I64); _=_arg(fc, ex, 0, pi); _=_arg(fc, ex, 1, pu); _=_arg(fc, ex, 2, pu); _=_arg(fc, ex, 3, T_U64); _=_arg(fc, ex, 4, T_I64)
+  return T_I64
+ if bid == BI_CRC32_U8 || bid == BI_CRC32_U32 || bid == BI_CRC32_U64:
+  t1 = if bid == BI_CRC32_U8: T_U8 elif bid == BI_CRC32_U32: T_U32 else: T_U64
+  _arity(fc, ex, 2); _=_arg(fc, ex, 0, T_U32); _=_arg(fc, ex, 1, t1); return T_U32
+ if bid == BI_POPCNT || bid == BI_CLZ || bid == BI_CTZ || bid == BI_BSWAP64:
+  _arity(fc, ex, 1); _=_arg(fc, ex, 0, T_U64); return T_U64
+ if bid == BI_BSWAP32:
+  _arity(fc, ex, 1); _=_arg(fc, ex, 0, T_U32); return T_U32
+ if bid == BI_SYS_RANDOM:
+  fc.eff |= EFF_MEM | EFF_IO; _arity(fc, ex, 2)
+  pb = fc.sm.mk_ptr(false, T_U8); p0 = _arg(fc, ex, 0, pb)
+  if ex.ival > 0 { _=check_iface_box(fc, fc.sm.ctx.cargs[ex.d].val, p0, pb, ex.file, ex.line, ex.col) }
+  _=_arg(fc, ex, 1, T_U64); return T_I64
+ if bid == BI_ASM_U32:
+  fc.eff |= EFF_MMIO; _arity(fc, ex, 1)
+  if ex.ival > 0:
+   av = fc.sm.ctx.cargs[ex.d].val; aex = fc.sm.ctx.exprs[av]
+   prev_e = fc.sm.ctx.errs; _=check_expr(fc, av, T_U32)
+   cv = consts.eval_const(fc.sm, fc.module, av, false)
+   if _is_const_scope(fc, av) && cv.ok && !cv.is_fl && fc.sm.is_int(cv.ty):
+    if cv.val <= 0xffffffff { fc.sm.einfo[ex.a].r2 = cv.val; fc.sm.einfo[id].r2 = cv.val }
+    elif fc.report && fc.sm.ctx.errs == prev_e: err_code(fc.sm.ctx, "E116", aex.file, aex.line, aex.col, "asm_u32 instruction out of range for 'word'")
+   elif fc.report && fc.sm.ctx.errs == prev_e:
+    err_code(fc.sm.ctx, "E124", aex.file, aex.line, aex.col, "asm_u32 argument must be a compile-time constant 'word'")
+  return T_VOID
+ if bid == BI_SHA256_BLOCK:
+  fc.eff |= EFF_MEM; _arity(fc, ex, 2)
+  pw = fc.sm.mk_ptr(false, T_U32); cpb = fc.sm.mk_ptr(true, T_U8)
+  if ex.ival > 0:
+   a0 = fc.sm.ctx.cargs[ex.d].val; e0 = fc.sm.ctx.exprs[a0]; t0 = check_expr(fc, a0, pw)
+   if fc.report && t0 != T_ERR:
+    tt0 = fc.sm.tys[t0]
+    if tt0.kind == K_PTR && tt0.flag: err_code(fc.sm.ctx, "E114", e0.file, e0.line, e0.col, "'sha256_block' cannot write through 'const' pointer")
+    elif tt0.kind != K_PTR || tt0.a != T_U32: err_code(fc.sm.ctx, "E116", e0.file, e0.line, e0.col, "'sha256_block' expects '*word' as argument 1")
+  if ex.ival > 1:
+   a1 = fc.sm.ctx.cargs[ex.d + 1].val; e1 = fc.sm.ctx.exprs[a1]; t1 = check_expr(fc, a1, cpb)
+   _=check_iface_box(fc, a1, t1, cpb, e1.file, e1.line, e1.col)
+  for i in 2..ex.ival: _=check_expr(fc, fc.sm.ctx.cargs[ex.d + i].val, NO)
+  return T_VOID
+ if bid == BI_EXIT:
+  fc.eff |= EFF_IO; _=_arg(fc, ex, 0, T_U64); return T_VOID
+ if bid == BI_ASSERT:
+  _=_arg(fc, ex, 0, T_BOOL); return T_VOID
+ if bid == BI_TRAP:
+  fc.eff |= EFF_PANIC; return T_VOID
+ if bid == BI_ALIGN_UP:
+  _=_arg(fc, ex, 0, T_U64); _=_arg(fc, ex, 1, T_U64); return T_U64
+ if bid == BI_DROP_VAL: return lambda.check_drop_val(fc, id, ex)
+ T_ERR

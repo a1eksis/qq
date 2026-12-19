@@ -1,0 +1,313 @@
+/// Zero-subprocess `.tar.gz` extraction and hardened `curl`/`git`/`file://` fetchers.
+
+import pkg_cache.*; import pool.*
+MAX_GZ_BYTES = 64 * 1024 * 1024
+MAX_TAR_BYTES = 128 * 1024 * 1024
+MAX_TAR_ENTRIES = 50000
+MAX_INDEX_BYTES = 4 * 1024 * 1024
+
+is_https(u str) bool:
+ str.starts_with(u, "https://")
+
+is_http_plain(u str) bool:
+ str.starts_with(u, "http://")
+
+file_url_path(sp *Pool, u str) str uses alloc mem:
+ if str.starts_with(u, "file://localhost/"):
+  return join2(sp, "/", u[17..u.len])
+ if str.starts_with(u, "file://"):
+  return sp.dup(u[7..u.len])
+ ""
+
+validate_git_url(url str, allow_file bool, err *str) int uses mem:
+ if url.len == 0 || url[0] == '-':
+  *err = "bad_git_url"; return -1
+ for b in url:
+  if b == 0 || str.is_space(b) { *err = "bad_git_url"; return -1 }
+ if is_http_plain(url) { *err = "insecure_http"; return -1 }
+ if str.starts_with(url, "https://") || str.starts_with(url, "ssh://"):
+  return 0
+ if str.starts_with(url, "git@"):
+  rest = url[4..url.len]
+  host = if sl = str.index_of_byte(rest, '/'): rest[0..sl] else: rest
+  if host.len == 0 || str.contains(host, "::") { *err = "bad_git_url"; return -1 }
+  return 0
+ if str.starts_with(url, "file://"):
+  if !allow_file { *err = "git_file_denied"; return -1 }
+  return 1
+ *err = "git_scheme_denied"
+ -1
+
+validate_git_rev(rev str, err *str) bool uses mem:
+ if rev.len == 0 || rev[0] == '-' { *err = "bad_git_rev"; return false }
+ if str.contains(rev, "..") { *err = "bad_git_rev"; return false }
+ for b in rev:
+  if b == 0 || b == ':' || str.is_space(b) { *err = "bad_git_rev"; return false }
+ true
+
+_read_capped(path str, max_bytes uint, read_err str, big_err str, out *Buf, err *str) bool uses io alloc mem:
+ out.clear()
+ fd = open_fd(path, 0, 0)
+ if fd < 0 { *err = read_err; return false }
+ sz = file_size(fd as uint)
+ if sz > (max_bytes as int) { _=close_fd(fd as uint); *err = big_err; return false }
+ tmp byte[16384]
+ while true:
+  r = read_fd(fd as uint, tmp.ptr, 16384)
+  if r < 0 || r > 16384 { _=close_fd(fd as uint); *err = read_err; return false }
+  if r == 0: break
+  n = r as uint
+  if n > max_bytes - out.len { _=close_fd(fd as uint); *err = big_err; return false }
+  out.push(tmp[0..n] as str)
+ _=close_fd(fd as uint)
+ true
+
+_curl_download(url str, dst str, max_sz str, err *str) bool uses io alloc mem:
+ if is_http_plain(url) { *err = "insecure_http"; return false }
+ if !is_https(url) { *err = "url_scheme_denied"; return false }
+ av = vec.new<str>()
+ av.push("curl"); av.push("-fsSL")
+ av.push("--proto"); av.push("=https")
+ av.push("--proto-redir"); av.push("=https")
+ av.push("--connect-timeout"); av.push("15")
+ av.push("--max-time"); av.push("120")
+ av.push("--max-filesize"); av.push(max_sz)
+ av.push("-o"); av.push(dst)
+ av.push("--"); av.push(url)
+ rc = os.exec(av.as_slice())
+ av.close()
+ if rc != 0 { *err = "curl_fail"; return false }
+ true
+
+fetch_index_text(sp *Pool, url str, err *str) str uses io alloc mem:
+ fp = file_url_path(sp, url)
+ if fp.len > 0:
+  if !require_real_file(sp, fp, err): return ""
+  rb = str.buf_new()
+  if !_read_capped(fp, MAX_INDEX_BYTES, "read_index", "index_too_big", &rb, err) { rb.close(); return "" }
+  return sp.take(&rb)
+ if is_http_plain(url) { *err = "insecure_http"; return "" }
+ if !is_https(url) { *err = "reg_scheme_denied"; return "" }
+ td = make_unique_dir(sp, os.temp_dir(), "qq_idx", err)
+ if td.len == 0: return ""
+ dst = join_raw(sp, td, "idx.toml")
+ if !_curl_download(url, dst, "4194304", err) || !require_real_file(sp, dst, err):
+  _=fs.remove_all(td); return ""
+ rb = str.buf_new()
+ ok = _read_capped(dst, MAX_INDEX_BYTES, "read_index", "index_too_big", &rb, err)
+ _=fs.remove_all(td)
+ if !ok { rb.close(); return "" }
+ sp.take(&rb)
+
+_ensure_parents(sp *Pool, root str, rel str, include_last bool, err *str) str uses io alloc mem:
+ cur = sp.dup(root)
+ i = 0
+ while i < rel.len:
+  st = i
+  while i < rel.len && rel[i] != '/': i++
+  seg = rel[st..i]
+  if i < rel.len: i++
+  if seg.len == 0 || seg == ".": continue
+  more = has_rel_seg(rel[i..rel.len])
+  cur = join_raw(sp, cur, seg)
+  if more || include_last:
+   k = fs.path_kind(cur)
+   if k == fs.PK_MISSING:
+    ok = true
+    fs.make_dir(cur) !_: ok = false
+    if !ok { *err = "tar_mkdir"; return "" }
+   elif k != fs.PK_DIR:
+    *err = if k == fs.PK_LINK: "tar_symlink" else: "tar_collision"
+    return ""
+  else:
+   k = fs.path_kind(cur)
+   if k != fs.PK_MISSING { *err = if k == fs.PK_LINK: "tar_symlink" else: "tar_dup"; return "" }
+ cur
+
+// Isolated in-process gzip/tar call sites (matched against live std/gzip.qq & std/tar.qq).
+//   gzip.decompress_str(s str, max_out uint) str.Buf!badgzip|bomb|crc uses alloc
+//   tar.parse_str(s str, max_entries uint, max_total uint) tar.Archive!badtar|unsafe|limit uses alloc
+//   tar.Archive.entry_name(i) str, entry_data(i) str, entries.ptr[i].is_dir bool, close()
+extract_tgz(sp *Pool, archive str, dest str, err *str) bool uses io alloc mem:
+ if !require_real_file(sp, archive, err): return false
+ if !require_real_dir(sp, dest, err): return false
+ gz_buf = str.buf_new()
+ if !_read_capped(archive, MAX_GZ_BYTES, "read_tgz", "tgz_too_big", &gz_buf, err) { gz_buf.close(); return false }
+ tar_buf = gzip.decompress_str(gz_buf.as_str(), MAX_GZ_BYTES) !_:
+  gz_buf.close()
+  *err = "bad_gzip"; return false
+ gz_buf.close()
+ ar = tar.parse_str(tar_buf.as_str(), MAX_TAR_ENTRIES, MAX_TAR_BYTES) !_:
+  tar_buf.close(); *err = "bad_tar"; return false
+ ok = true
+ for i..ar.len():
+  nm = ar.entry_name(i)
+  if !is_safe_rel_path(nm) { *err = "tar_unsafe_path"; ok = false; break }
+  if ar.entries[i].is_dir:
+   if has_rel_seg(nm):
+    if _ensure_parents(sp, dest, nm, true, err).len == 0 { ok = false; break }
+  else:
+   if !has_rel_seg(nm) { *err = "tar_empty_name"; ok = false; break }
+   tgt = _ensure_parents(sp, dest, nm, false, err)
+   if tgt.len == 0 { ok = false; break }
+   if fs.path_kind(tgt) != fs.PK_MISSING { *err = "tar_dup"; ok = false; break }
+   wok = true
+   fs.write_all(tgt, ar.entry_data(i)) !_: wok = false
+   if !wok { *err = "tar_write"; ok = false; break }
+ ar.close()
+ tar_buf.close()
+ ok
+
+pick_extracted_root(sp *Pool, extract str, exp_sha str, err *str) str uses io alloc mem:
+ dl = fs.list_dir(extract) !_:
+  *err = "readdir"; return ""
+ cnt = 0
+ only_nm = ""
+ only_dir = false
+ ok = true
+ for i..dl.names.len:
+  nm = dl.names[i]
+  if nm == "." || nm == "..": continue
+  p = join_raw(sp, extract, nm)
+  k = fs.path_kind(p)
+  if k == fs.PK_LINK { *err = "tar_symlink"; ok = false; break }
+  if nm == ".DS_Store" || nm == "pax_global_header" || str.starts_with(nm, "._"): continue
+  cnt++
+  if cnt == 1 { only_nm = sp.dup(nm); only_dir = k == fs.PK_DIR }
+ dl.close()
+ if !ok: return ""
+ if cnt == 1 && only_dir && only_nm != "src":
+  inner = join_raw(sp, extract, only_nm)
+  if exp_sha.len > 0:
+   te = ""
+   if hash_dir(sp, inner, &te) != exp_sha:
+    te2 = ""
+    if hash_dir(sp, extract, &te2) == exp_sha: return sp.dup(extract)
+  return inner
+ sp.dup(extract)
+
+_file_under_reg(sp *Pool, reg_dir str, fp str, err *str) str uses io alloc mem:
+ rn = pkg_manifest.strip_trail_slash(norm_path(sp, reg_dir))
+ fn_ = norm_path(sp, fp)
+ base = ""; rel = ""
+ if rn.len > 0 && fn_.len > rn.len && str.starts_with(fn_, rn) && fn_[rn.len] == '/':
+  base = reg_dir; rel = fn_[rn.len + 1..fn_.len]
+ else:
+  rc_r = fs.real_path(reg_dir) !_: ""
+  fc_r = if fs.path_kind(fp) == fs.PK_FILE: fs.real_path(fp) !_: "" else: ""
+  if rc_r.len > 0 && fc_r.len > 0:
+   rc = pkg_manifest.strip_trail_slash(rc_r)
+   if fc_r.len > rc.len && str.starts_with(fc_r, rc) && fc_r[rc.len] == '/':
+    base = sp.dup(rc); rel = sp.dup(fc_r[rc.len + 1..fc_r.len])
+  if (rc_r.ptr as uint) != 0: free(rc_r.ptr as *byte)
+  if (fc_r.ptr as uint) != 0: free(fc_r.ptr as *byte)
+ if rel.len == 0 { *err = "url_outside_reg"; return "" }
+ require_under(sp, base, rel, false, err)
+
+/// Fetches a registry `[[version]].source` (`dir:`, `tar:`, `url:`) into a staging dir. Sets `tmp_out` for cleanup.
+materialize_source(sp *Pool, base str, src str, exp_sha str, tmp_out *str, err *str) str uses io alloc mem:
+ *tmp_out = ""
+ reg_dir = file_url_path(sp, base)
+ if str.starts_with(src, "dir:"):
+  if reg_dir.len == 0 { *err = "dir_needs_file_reg"; return "" }
+  return require_under(sp, reg_dir, src[4..src.len], true, err)
+ td = make_unique_dir(sp, os.temp_dir(), "qq_tar", err)
+ if td.len == 0: return ""
+ *tmp_out = td
+ arc = ""
+ if str.starts_with(src, "url:") || is_https(src) || is_http_plain(src):
+  u = if str.starts_with(src, "url:"): src[4..src.len] else: src
+  if is_http_plain(u) { *err = "insecure_http"; return "" }
+  if reg_dir.len == 0 && !is_https(u) { *err = "remote_url_denied"; return "" }
+  fp = file_url_path(sp, u)
+  if fp.len > 0:
+   arc = _file_under_reg(sp, reg_dir, fp, err)
+   if arc.len == 0: return ""
+  else:
+   dst = join_raw(sp, td, "pkg.tgz")
+   if !_curl_download(u, dst, "67108864", err): return ""
+   arc = dst
+ elif str.starts_with(src, "tar:") || str.ends_with(src, ".tar.gz") || str.ends_with(src, ".tgz"):
+  rel = if str.starts_with(src, "tar:"): src[4..src.len] else: src
+  if !is_safe_rel_path(rel) || !has_rel_seg(rel) { *err = "unsafe_path"; return "" }
+  if reg_dir.len > 0:
+   arc = require_under(sp, reg_dir, rel, false, err)
+   if arc.len == 0: return ""
+  else:
+   dst = join_raw(sp, td, "pkg.tgz")
+   if !_curl_download(join3(sp, base, "/", rel), dst, "67108864", err): return ""
+   arc = dst
+ else:
+  *err = "bad_idx_source"; return ""
+ ext = join_raw(sp, td, "out")
+ mok = true
+ fs.make_dir(ext) !_: mok = false
+ if !mok { *err = "mkdir_ext"; return "" }
+ if !extract_tgz(sp, arc, ext, err): return ""
+ pick_extracted_root(sp, ext, exp_sha, err)
+
+fetch_url_tgz(sp *Pool, url str, exp_sha str, tmp_out *str, err *str) str uses io alloc mem:
+ *tmp_out = ""
+ if is_http_plain(url) { *err = "insecure_http"; return "" }
+ if !is_https(url) { *err = "url_scheme_denied"; return "" }
+ td = make_unique_dir(sp, os.temp_dir(), "qq_url", err)
+ if td.len == 0: return ""
+ *tmp_out = td
+ dst = join_raw(sp, td, "pkg.tgz")
+ if !_curl_download(url, dst, "67108864", err): return ""
+ ext = join_raw(sp, td, "out")
+ mok = true
+ fs.make_dir(ext) !_: mok = false
+ if !mok { *err = "mkdir_ext"; return "" }
+ if !extract_tgz(sp, dst, ext, err): return ""
+ pick_extracted_root(sp, ext, exp_sha, err)
+
+_git_run(cwd str, allow_file bool, sub str, a1 str, a2 str, a3 str, a4 str, a5 str, a6 str, a7 str) int uses io alloc:
+ av = vec.new<str>()
+ av.push("git")
+ if cwd.len > 0 { av.push("-C"); av.push(cwd) }
+ av.push("-c"); av.push(if allow_file: "protocol.file.allow=always" else: "protocol.file.allow=never")
+ av.push("-c"); av.push("protocol.ext.allow=never")
+ av.push("-c"); av.push("core.symlinks=false")
+ av.push("-c"); av.push("core.fsmonitor=false")
+ av.push("-c"); av.push("core.hooksPath=/dev/null")
+ av.push("-c"); av.push("submodule.recurse=false")
+ av.push(sub)
+ if a1.len > 0: av.push(a1)
+ if a2.len > 0: av.push(a2)
+ if a3.len > 0: av.push(a3)
+ if a4.len > 0: av.push(a4)
+ if a5.len > 0: av.push(a5)
+ if a6.len > 0: av.push(a6)
+ if a7.len > 0: av.push(a7)
+ rc = os.exec(av.as_slice())
+ av.close()
+ rc
+
+/// Clones `url` at `rev` with hardened git flags into a fresh temp dir. Sets `tmp_out` for caller cleanup.
+clone_git(sp *Pool, url str, rev str, direct bool, tmp_out *str, err *str) str uses io alloc mem:
+ *tmp_out = ""
+ uf = validate_git_url(url, direct, err)
+ if uf < 0: return ""
+ if !validate_git_rev(rev, err): return ""
+ af = uf == 1
+ td = make_unique_dir(sp, os.temp_dir(), "qq_git", err)
+ if td.len == 0: return ""
+ *tmp_out = td
+ r1 = join_raw(sp, td, "r1")
+ if rev == "HEAD":
+  if _git_run("", af, "clone", "--depth", "1", "--quiet", "--", url, r1, "") != 0:
+   *err = "git_clone_fail"; return ""
+  return r1
+ if _git_run("", af, "clone", "--depth", "1", "--branch", rev, "--", url, r1) == 0:
+  return r1
+ r2 = join_raw(sp, td, "r2")
+ if _git_run("", af, "clone", "--depth", "1", "--quiet", "--", url, r2, "") != 0:
+  *err = "git_clone_fail"; return ""
+ if _git_run(r2, af, "checkout", "--quiet", rev, "--", "", "", "", "") == 0: return r2
+ if _git_run(r2, af, "fetch", "--depth", "1", "--quiet", "origin", rev, "", "") == 0:
+  if _git_run(r2, af, "checkout", "--quiet", "FETCH_HEAD", "--", "", "", "", "") == 0: return r2
+ _=_git_run(r2, af, "fetch", "--unshallow", "--quiet", "", "", "", "", "")
+ if _git_run(r2, af, "checkout", "--quiet", rev, "--", "", "", "", "") != 0:
+  *err = "git_checkout_fail"; return ""
+ r2

@@ -1,0 +1,284 @@
+/// PikeVM execution engine and bytecode helpers backing `std/regex`.
+/// Runs in `O(|pat| * |s| * nslots)` time with leftmost-first priority and an
+/// explicit heap epsilon-DFS stack (zero recursion, zero backtracking, zero ReDoS).
+
+import std/str
+import std/vec
+
+const OP_CHAR = 1
+const OP_ANY = 2
+const OP_CLASS = 3
+const OP_BOL = 4
+const OP_EOL = 5
+const OP_JMP = 6
+const OP_SPLIT = 7
+const OP_MATCH = 8
+const OP_SAVE = 9
+const OP_WB = 10
+const OP_NWB = 11
+
+const MAX_CAPS = 16
+const MAX_SLOTS = 32
+const NO_CAP = 0xffff_ffff_ffff_ffff
+const _UNDO_BIT = 0x8000_0000_0000_0000
+
+/// Single compiled NFA instruction.
+struct Op: kind, a, b uint
+
+is_word(b byte) bool:
+ ('0'<=b<='9')||('A'<=b<='Z')||('a'<=b<='z')||b=='_'
+
+lower_ascii(c uint) uint:
+ if c>=65&&c<=90: c+32 else: c
+
+cls_new(cs *vec.Vec<uint>) uint uses alloc:
+ id=cs.len>>2
+ for _i..4: cs.push(0)
+ id
+
+cls_set(cs *vec.Vec<uint>,id,b uint) uses mem:
+ cs.ptr[(id<<2)+(b>>6)]|=1<<(b&63)
+
+cls_set_ci(cs *vec.Vec<uint>,id,b uint,ci bool) uses mem:
+ cls_set(cs,id,b)
+ if ci&&((b>=65&&b<=90)||(b>=97&&b<=122)): cls_set(cs,id,b^32)
+
+cls_has(cs *vec.Vec<uint>,id,b uint) bool uses mem:
+ (cs.ptr[(id<<2)+(b>>6)]&(1<<(b&63)))!=0
+
+cls_inv(cs *vec.Vec<uint>,id uint) uses mem:
+ for k..4: cs.ptr[(id<<2)+k]^=0xffff_ffff_ffff_ffff
+
+cls_add_shorthand(cs *vec.Vec<uint>,id uint,ch byte) bool uses mem:
+ neg=ch=='D'||ch=='W'||ch=='S'
+ lc=if neg: ch+32 else: ch
+ if lc!='d'&&lc!='w'&&lc!='s': return false
+ for b..256:
+  m=if lc=='d': b>=48&&b<=57
+  elif lc=='w': (b>=48&&b<=57)||(b>=65&&b<=90)||(b>=97&&b<=122)||b==95
+  else: b==32||b==9||b==10||b==13||b==11||b==12
+  if neg: m=!m
+  if m: cls_set(cs,id,b)
+ true
+
+ins_op(ops *vec.Vec<Op>,idx uint,op Op) uses alloc mem:
+ ops.push(op)
+ i=ops.len-1
+ while i>idx { ops.ptr[i]=ops.ptr[i-1]; i-- }
+ ops.ptr[idx]=op
+ for k..ops.len:
+  if k==idx: continue
+  thr=if k<idx: idx+1 else: idx
+  o=ops.ptr[k]
+  if o.kind==OP_JMP&&o.a>=thr: ops.ptr[k].a=o.a+1
+  elif o.kind==OP_SPLIT:
+   if o.a>=thr: ops.ptr[k].a=o.a+1
+   if o.b>=thr: ops.ptr[k].b=o.b+1
+
+clone_ops(ops *vec.Vec<Op>,s,e,max_ops uint) bool uses alloc mem:
+ ln=e-s
+ if ln>max_ops-ops.len: return false
+ base=ops.len
+ for k..ln:
+  o=ops.ptr[s+k]
+  if o.kind==OP_JMP: o.a=o.a-s+base
+  elif o.kind==OP_SPLIT { o.a=o.a-s+base; o.b=o.b-s+base }
+  ops.push(o)
+ true
+
+mk_split(first,second uint,lazy bool) Op:
+ if lazy: Op{kind=OP_SPLIT a=second b=first} else: Op{kind=OP_SPLIT a=first b=second}
+
+eps_closure(ops *vec.Vec<Op>,start uint,at_bol,at_eol bool,live uint) uint uses mem:
+ m=1<<start
+ while true:
+  add=0; t=m
+  while t!=0:
+   pc=ctz(t); t&=t-1; o=ops.ptr[pc]
+   if o.kind==OP_JMP: add|=1<<o.a
+   elif o.kind==OP_SPLIT: add|=(1<<o.a)|(1<<o.b)
+   elif o.kind==OP_SAVE: add|=1<<(pc+1)
+   elif o.kind==OP_BOL&&at_bol: add|=1<<(pc+1)
+   elif o.kind==OP_EOL&&at_eol: add|=1<<(pc+1)
+  if (add&(~m))==0: break
+  m|=add
+ m&live
+
+verify_ops(ops *vec.Vec<Op>,ncls uint) bool uses mem:
+ n=ops.len
+ for pc..n:
+  o=ops.ptr[pc]; k=o.kind
+  if k==OP_JMP { if o.a>=n: return false }
+  elif k==OP_SPLIT { if o.a>=n||o.b>=n: return false }
+  elif k==OP_MATCH: _=0
+  else:
+   if pc+1>=n: return false
+   if k==OP_CHAR&&o.a>=256: return false
+   if k==OP_CLASS&&o.a>=ncls: return false
+   if k==OP_SAVE&&o.a>=MAX_SLOTS: return false
+ true
+
+/// Escapes all regex metacharacters in `s` with a leading backslash.
+escape(s str) str.Buf uses alloc:
+ b=str.buf_with_cap(if s.len>65536: 256 else: s.len)
+ for c in s:
+  if c in '\\','.','+','*','?','(',')','|','[',']','{','}','^','$': b.push_byte('\\')
+  b.push_byte(c)
+ b
+
+/// Zero-alloc wildcard glob (`*` matches 0+ bytes, `?` matches any 1 byte).
+glob(pat,s str) bool:
+ pi=0; si=0; sp=pat.len+1; ss=0
+ while si<s.len:
+  if pi<pat.len&&(pat[pi]=='?'||pat[pi]==s[si]) { pi++; si++ }
+  elif pi<pat.len&&pat[pi]=='*' { sp=pi; ss=si; pi++ }
+  elif sp<=pat.len { pi=sp+1; ss++; si=ss }
+  else: return false
+ while pi<pat.len&&pat[pi]=='*': pi++
+ pi==pat.len
+
+_u64_le(p const *byte,o uint) uint:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+
+scan_b1(p const *byte,pos,slen uint,b0 byte) uint uses mem:
+ p0=(b0 as uint)*0x0101_0101_0101_0101
+ while pos<slen&&slen-pos>=8:
+  x=_u64_le(p,pos)^p0; m=((x-0x0101_0101_0101_0101)&(~x))&0x8080_8080_8080_8080
+  if m!=0: return pos+(ctz(m)>>3)
+  pos+=8
+ while pos<slen&&p[pos]!=b0: pos++
+ pos
+
+scan_b2(p const *byte,pos,slen uint,b0,b1 byte) uint uses mem:
+ p0=(b0 as uint)*0x0101_0101_0101_0101; p1=(b1 as uint)*0x0101_0101_0101_0101
+ while pos<slen&&slen-pos>=8:
+  w=_u64_le(p,pos)
+  x0=w^p0; m0=((x0-0x0101_0101_0101_0101)&(~x0))&0x8080_8080_8080_8080
+  x1=w^p1; m1=((x1-0x0101_0101_0101_0101)&(~x1))&0x8080_8080_8080_8080
+  m=m0|m1
+  if m!=0: return pos+(ctz(m)>>3)
+  pos+=8
+ while pos<slen&&p[pos]!=b0&&p[pos]!=b1: pos++
+ pos
+
+scan_b3(p const *byte,pos,slen uint,b0,b1,b2 byte) uint uses mem:
+ p0=(b0 as uint)*0x0101_0101_0101_0101; p1=(b1 as uint)*0x0101_0101_0101_0101; p2=(b2 as uint)*0x0101_0101_0101_0101
+ while pos<slen&&slen-pos>=8:
+  w=_u64_le(p,pos)
+  x0=w^p0; m0=((x0-0x0101_0101_0101_0101)&(~x0))&0x8080_8080_8080_8080
+  x1=w^p1; m1=((x1-0x0101_0101_0101_0101)&(~x1))&0x8080_8080_8080_8080
+  x2=w^p2; m2=((x2-0x0101_0101_0101_0101)&(~x2))&0x8080_8080_8080_8080
+  m=m0|m1|m2
+  if m!=0: return pos+(ctz(m)>>3)
+  pos+=8
+ while pos<slen&&p[pos]!=b0&&p[pos]!=b1&&p[pos]!=b2: pos++
+ pos
+
+/// Extracts mandatory case-sensitive literal prefix (up to 32B) from compiled ops.
+/// Sets bit 8 (`0x100`) if the entire regex is an exact literal (`<= 32` bytes).
+extract_pfx(ops *vec.Vec<Op>,out *byte) uint uses mem:
+ pc=0; steps=0; plen=0; n=ops.len
+ while pc<n&&steps<64:
+  steps++; o=ops.ptr[pc]
+  if o.kind==OP_SAVE: pc++
+  elif o.kind==OP_JMP: pc=o.a
+  elif o.kind==OP_CHAR&&o.b==0:
+   if plen>=32: return plen
+   out[plen]=o.a as byte; plen++; pc++
+  elif o.kind==OP_MATCH: return if plen>0: plen|0x100 else: 0
+  else: break
+ plen
+
+_add_thread(ops *vec.Vec<Op>,s str,sp,pc,gen,nslots uint,seen,lst,sl,work,stk,uv *uint,ln *uint):
+ top=0; ut=0
+ stk[0]=pc; top=1
+ while top>0:
+  top--; cmd=stk[top]
+  if (cmd&_UNDO_BIT)!=0 { ut--; work[cmd&31]=uv[ut]; continue }
+  p=cmd
+  if seen[p]==gen: continue
+  seen[p]=gen; o=ops.ptr[p]; k=o.kind
+  if k==OP_JMP { stk[top]=o.a; top++ }
+  elif k==OP_SPLIT { stk[top]=o.b; top++; stk[top]=o.a; top++ }
+  elif k==OP_SAVE:
+   if o.a<nslots { uv[ut]=work[o.a]; ut++; work[o.a]=sp; stk[top]=_UNDO_BIT|o.a; top++ }
+   stk[top]=p+1; top++
+  elif k==OP_BOL:
+   if sp==0||(o.a!=0&&s[sp-1]=='\n') { stk[top]=p+1; top++ }
+  elif k==OP_EOL:
+   if sp==s.len||(o.a!=0&&s[sp]=='\n') { stk[top]=p+1; top++ }
+  elif k==OP_WB||k==OP_NWB:
+   wb=(sp>0&&is_word(s[sp-1]))!=(sp<s.len&&is_word(s[sp]))
+   if wb==(k==OP_WB) { stk[top]=p+1; top++ }
+  else:
+   idx=ln[0]; lst[idx]=p; ln[0]=idx+1
+   base=p*nslots
+   for j..nslots: sl[base+j]=work[j]
+
+_pike_exec(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str,cur,nxt,seen,csl,nsl,stk,uv *uint) bool uses mem:
+ n=ops.len; slen=s.len; sp=start_pos; raw=s.ptr as const *byte
+ for i..n { seen[i]=0 }
+ work uint[32]
+ clen=0; nlen=0; cgen=1; matched=false
+ while true:
+  if !matched:
+   if clen==0&&pfx.len>0:
+    if off=str.find(s[sp..slen],pfx): sp+=off else: break
+   work[0]=sp; for j in 1..nslots: work[j]=NO_CAP
+   _add_thread(ops,s,sp,0,cgen,nslots,seen,cur,csl,work.ptr,stk,uv,&clen)
+  if clen==0 { if matched||sp==slen: break; cgen++; sp++; continue }
+  ngen=cgen+1; nlen=0
+  for i..clen:
+   p=cur[i]; o=ops.ptr[p]
+   if o.kind==OP_MATCH:
+    base=p*nslots; for j..nslots: out[j]=csl[base+j]
+    out[1]=sp; matched=true; break
+   if sp<slen:
+    ch=raw[sp] as uint
+    ok=if o.kind==OP_CHAR: (if o.b!=0: lower_ascii(ch)==o.a else: ch==o.a)
+    elif o.kind==OP_ANY: o.a!=0||ch!=10
+    elif o.kind==OP_CLASS: cls_has(classes,o.a,ch)
+    else: false
+    if ok:
+     base=p*nslots; for j..nslots: work[j]=csl[base+j]
+     _add_thread(ops,s,sp+1,p+1,ngen,nslots,seen,nxt,nsl,work.ptr,stk,uv,&nlen)
+  tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
+  if sp==slen: break
+  sp++
+ matched
+
+_pike_s16(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str) bool uses mem:
+ cur uint[16]; nxt uint[16]; seen uint[16]; csl uint[96]; nsl uint[96]; stk uint[34]; uv uint[17]
+ _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
+
+_pike_s64(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str) bool uses mem:
+ cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[512]; nsl uint[512]; stk uint[130]; uv uint[65]
+ _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
+
+_pike_s64_lg(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str) bool uses mem:
+ cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[2048]; nsl uint[2048]; stk uint[130]; uv uint[65]
+ _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
+
+/// Executes leftmost-first PikeVM from `start_pos` with optional literal prefix skip.
+/// Uses zero-alloc stack buffers for `n <= 64` and a single heap block for larger NFAs.
+pike_run_pfx(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str) bool uses alloc mem:
+ n=ops.len
+ if n==0||start_pos>s.len||nslots<2||nslots>MAX_SLOTS: return false
+ nsl_sz=n*nslots
+ if n<=16&&nsl_sz<=96: return _pike_s16(ops,classes,s,start_pos,nslots,out,pfx)
+ if n<=64&&nsl_sz<=512: return _pike_s64(ops,classes,s,start_pos,nslots,out,pfx)
+ if n<=64: return _pike_s64_lg(ops,classes,s,start_pos,nslots,out,pfx)
+ tot=n*3+nsl_sz*2+n*2+2+n+1
+ blk=alloc(tot*8) as *uint
+ b=blk as uint
+ cur=blk; nxt=(b+n*8) as *uint; seen=(b+n*16) as *uint
+ csl=(b+n*24) as *uint; nsl=(b+(n*3+nsl_sz)*8) as *uint
+ stk=(b+(n*3+nsl_sz*2)*8) as *uint; uv=(b+(n*5+2+nsl_sz*2)*8) as *uint
+ ok=_pike_exec(ops,classes,s,start_pos,nslots,out,pfx,cur,nxt,seen,csl,nsl,stk,uv)
+ free(blk as *byte)
+ ok
+
+/// Executes leftmost-first PikeVM from `start_pos`, storing `nslots` capture offsets
+/// (`0,1` = full match, `2k,2k+1` = group `k`) in `out`. Returns `true` iff matched.
+pike_run(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint) bool uses alloc mem:
+ pike_run_pfx(ops,classes,s,start_pos,nslots,out,"")

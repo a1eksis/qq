@@ -1,0 +1,284 @@
+use super::collect::Checker;
+use super::fx::*;
+use super::*;
+
+impl Checker<'_> {
+    #[inline]
+    pub(super) fn vec_buf_elem(&self, id: TyId) -> Option<(StructId, bool, TyId)> {
+        vec_buf_elem_with(&self.types, id, |mi| &self.mod_name_list[mi], |mi| self.mod_is_std[mi])
+    }
+
+    pub(super) fn register_modules(&mut self, modules: &[Module]) {
+        for (mi, m) in modules.iter().enumerate() { self.mod_names.insert(m.name.clone(), mi); }
+        for (mi, m) in modules.iter().enumerate() {
+            for imp in &m.imports {
+                let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
+                let alias = imp.alias.as_deref().unwrap_or(last);
+                let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else {
+                    if imp.items != ImportItems::None {
+                        self.diags.error("E108", imp.span, format!("unknown module '{}'", imp.path));
+                    }
+                    continue;
+                };
+                self.mod_aliases[mi].insert(alias.to_string(), tmi);
+                match &imp.items {
+                    ImportItems::None => {}
+                    ImportItems::All => {
+                        if tmi != mi && !self.glob_imports[mi].contains(&tmi) {
+                            self.glob_imports[mi].push(tmi);
+                        }
+                    }
+                    ImportItems::List(items) => {
+                        for (name, _) in items {
+                            if name.is_empty() || name.starts_with('_') { continue; }
+                            let entry = self.sel_imports[mi].entry(name.clone()).or_default();
+                            if !entry.contains(&tmi) { entry.push(tmi); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn validate_selective_imports(&mut self, modules: &[Module]) {
+        for m in modules {
+            for imp in &m.imports {
+                let ImportItems::List(items) = &imp.items else { continue };
+                let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
+                let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else { continue };
+                let mname = &self.mod_name_list[tmi];
+                for (name, sp) in items {
+                    if name.is_empty() { continue; }
+                    if name.starts_with('_') {
+                        self.diags.error("E113", *sp, format!("cannot import private symbol '{name}' from '{mname}'"));
+                    } else if !self.mod_has_any_symbol(tmi, name)
+                        && !modules[tmi].decls.iter().any(|d| matches!(d, Decl::Const { name: n, .. } if n == name))
+                    {
+                        self.diags.error("E108", *sp, format!("module '{mname}' has no symbol '{name}'"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline] pub(super) fn has_const(&self, mi: usize, name: &str) -> bool { self.consts[mi].contains_key(name) }
+    #[inline] pub(super) fn has_const_array(&self, mi: usize, name: &str) -> bool { self.const_array_map[mi].contains_key(name) }
+    #[inline] pub(super) fn has_global(&self, mi: usize, name: &str) -> bool { self.global_map[mi].contains_key(name) }
+    #[inline] pub(super) fn has_enum(&self, mi: usize, name: &str) -> bool { self.enum_map[mi].contains_key(name) }
+    #[inline] pub(super) fn has_generic_enum(&self, mi: usize, name: &str) -> bool { self.generic_enums[mi].contains_key(name) }
+    #[inline] pub(super) fn has_err_alias(&self, mi: usize, name: &str) -> bool { self.known_aliases.contains(&(mi, name.to_string())) }
+
+    #[inline]
+    pub(super) fn has_non_fn_value(&self, mi: usize, name: &str) -> bool {
+        self.global_map[mi].contains_key(name) || self.consts[mi].contains_key(name) || self.const_array_map[mi].contains_key(name)
+    }
+
+    #[inline]
+    pub(super) fn has_value(&self, mi: usize, name: &str) -> bool {
+        self.has_non_fn_value(mi, name) || self.fn_map[mi].contains_key(name) || self.extern_map[mi].contains_key(name)
+    }
+
+    #[inline]
+    pub(super) fn has_callable(&self, mi: usize, name: &str) -> bool {
+        self.fn_map[mi].contains_key(name) || self.generic_fns[mi].contains_key(name)
+            || self.extern_map[mi].contains_key(name) || self.global_map[mi].contains_key(name)
+    }
+
+    #[inline]
+    pub(super) fn has_type(&self, mi: usize, name: &str) -> bool {
+        self.struct_map[mi].contains_key(name) || self.enum_map[mi].contains_key(name) || self.iface_map[mi].contains_key(name)
+    }
+
+    #[inline]
+    pub(super) fn has_generic_type(&self, mi: usize, name: &str) -> bool {
+        self.generic_structs[mi].contains_key(name) || self.generic_enums[mi].contains_key(name)
+    }
+
+    fn mod_has_any_symbol(&self, mi: usize, name: &str) -> bool {
+        self.has_value(mi, name) || self.generic_fns[mi].contains_key(name)
+            || self.has_type(mi, name) || self.has_generic_type(mi, name) || self.has_err_alias(mi, name)
+    }
+
+    pub(super) fn find_imported_mod_ro(
+        &self,
+        mi: usize,
+        name: &str,
+        pred: fn(&Self, usize, &str) -> bool,
+    ) -> Result<Option<usize>, (usize, usize)> {
+        if name.starts_with('_') || (self.sel_imports[mi].is_empty() && self.glob_imports[mi].is_empty()) {
+            return Ok(None);
+        }
+        if let Some(list) = self.sel_imports[mi].get(name) {
+            let mut found = None;
+            for &tmi in list {
+                if pred(self, tmi, name) {
+                    if let Some(prev) = found && prev != tmi { return Err((prev, tmi)); }
+                    found = Some(tmi);
+                }
+            }
+            if found.is_some() { return Ok(found); }
+        }
+        let mut found = None;
+        for &tmi in &self.glob_imports[mi] {
+            if tmi != mi && pred(self, tmi, name) {
+                if let Some(prev) = found && prev != tmi { return Err((prev, tmi)); }
+                found = Some(tmi);
+            }
+        }
+        Ok(found)
+    }
+
+    pub(super) fn resolve_imported_mod(
+        &mut self,
+        mi: usize,
+        name: &str,
+        span: Span,
+        report: bool,
+        pred: fn(&Self, usize, &str) -> bool,
+    ) -> Result<Option<usize>, ()> {
+        match self.find_imported_mod_ro(mi, name, pred) {
+            Ok(v) => Ok(v),
+            Err((a, b)) => {
+                if report {
+                    let (ma, mb) = (&self.mod_name_list[a], &self.mod_name_list[b]);
+                    self.diags.error("E118", span, format!("ambiguous symbol '{name}', qualify as '{ma}.{name}' or '{mb}.{name}'"));
+                }
+                Err(())
+            }
+        }
+    }
+
+    pub(super) fn resolve_prelude_mod(&self, mi: usize, name: &str, pred: fn(&Self, usize, &str) -> bool) -> Option<usize> {
+        let (std_alt, short) = match name {
+            "Vec" => ("std_vec", "vec"),
+            "Buf" => ("std_str", "str"),
+            _ => return None,
+        };
+        let &tmi = self.mod_names.get(std_alt).or_else(|| self.mod_names.get(short))?;
+        (tmi != mi && self.mod_is_std[tmi] && pred(self, tmi, name)).then_some(tmi)
+    }
+
+    pub(super) fn resolve_unqual_type(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Result<Option<TyId>, ()> {
+        if let Some(ty) = self.resolve_local_type(mi, name) { return Ok(Some(ty)); }
+        if let Some(tmi) = self.resolve_imported_mod(mi, name, span, report, Self::has_type)? {
+            return Ok(self.lookup_user_type(tmi, name));
+        }
+        if let Some(tmi) = self.resolve_prelude_mod(mi, name, Self::has_type) {
+            return Ok(self.lookup_user_type(tmi, name));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn lookup_const_val(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Result<Option<(TyId, u64, bool)>, ()> {
+        if let Some(&v) = self.consts[mi].get(name) { return Ok(Some(v)); }
+        if let Some(tmi) = self.resolve_imported_mod(mi, name, span, report, Self::has_const)? {
+            return Ok(self.consts[tmi].get(name).copied());
+        }
+        Ok(None)
+    }
+
+    pub(super) fn lookup_err_alias_any(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Option<Option<ErrSet>> {
+        let key = (mi, name.to_string());
+        if let Some(a) = self.err_aliases.get(&key) { return Some(Some(a.clone())); }
+        if self.known_aliases.contains(&key) { return Some(None); }
+        match self.resolve_imported_mod(mi, name, span, report, Self::has_err_alias) {
+            Ok(Some(tmi)) => Some(self.err_aliases.get(&(tmi, name.to_string())).cloned()),
+            Ok(None) => None,
+            Err(()) => Some(None),
+        }
+    }
+
+    pub(super) fn is_const_array_expr(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        match arena.get_expr(id).0 {
+            Expr::Ident(n) => {
+                if ctx.lookup(n).is_some() || self.lookup_implicit_field(ctx, n).is_some()
+                    || self.global_map[ctx.module].contains_key(n) || self.consts[ctx.module].contains_key(n)
+                { return false; }
+                if self.const_array_map[ctx.module].contains_key(n) { return true; }
+                matches!(self.find_imported_mod_ro(ctx.module, n, Self::has_const_array), Ok(Some(_)))
+            }
+            Expr::Field { base, name } => self.as_mod_prefix(arena, ctx, *base)
+                .is_some_and(|(tmi, _)| self.const_array_map[tmi].contains_key(name)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn check_assign_const_or_import(&mut self, ctx: &mut FnCtx, target: ExprId, name: &str, span: Span) -> Option<Result<TyId, ()>> {
+        if self.const_array_map[ctx.module].contains_key(name) {
+            if ctx.report { self.diags.error("E114", span, format!("cannot assign to constant '{name}'")); }
+            return Some(Err(()));
+        }
+        if self.has_value(ctx.module, name) { return None; }
+        match self.resolve_imported_mod(ctx.module, name, span, ctx.report, Self::has_global) {
+            Ok(Some(tmi)) => {
+                let gid = self.global_map[tmi][name];
+                ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+                if ctx.report { self.expr_res.insert(target, ExprRes::Global(gid)); }
+                return Some(Ok(self.globals[gid.0 as usize].ty));
+            }
+            Err(()) => return Some(Err(())),
+            Ok(None) => {}
+        }
+        if matches!(self.find_imported_mod_ro(ctx.module, name, |s, m, n| s.has_const(m, n) || s.has_const_array(m, n)), Ok(Some(_))) {
+            if ctx.report { self.diags.error("E114", span, format!("cannot assign to constant '{name}'")); }
+            return Some(Err(()));
+        }
+        None
+    }
+
+    pub(super) fn resolve_all_err_aliases(&mut self, modules: &[Module]) {
+        if self.known_aliases.is_empty() { return; }
+        let mut exprs: FxMap<(usize, String), (ErrSetExpr, Span)> = FxMap::default();
+        for (mi, m) in modules.iter().enumerate() {
+            for (di, d) in m.decls.iter().enumerate() {
+                if !self.is_dup(mi, di) && let Decl::ErrAlias { name, expr, span, .. } = d {
+                    exprs.insert((mi, name.clone()), (expr.clone(), *span));
+                }
+            }
+        }
+        let (mut color, mut cyclic) = (FxMap::default(), FxSet::default());
+        for key in exprs.keys() { self.dfs_err_alias(key, &exprs, &mut color, &mut cyclic); }
+        for key in &cyclic {
+            if let Some((_, span)) = exprs.get(key) {
+                self.diags.error("E117", *span, format!("cyclic error alias '{}'", key.1));
+            }
+            self.err_aliases.insert(key.clone(), ErrSet::new());
+        }
+        for _ in 0..=exprs.len() {
+            let mut changed = false;
+            for (key, (expr, span)) in &exprs {
+                if cyclic.contains(key) { continue; }
+                let set = self.resolve_err_set(key.0, expr, *span, false, false);
+                if self.err_aliases.get(key) != Some(&set) {
+                    self.err_aliases.insert(key.clone(), set);
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+        for (key, (_, span)) in &exprs {
+            for tag in self.err_aliases.get(key).cloned().unwrap_or_default() {
+                self.register_tag_checked(&tag, *span, true);
+            }
+        }
+    }
+
+    fn dfs_err_alias(&self, key: &(usize, String), exprs: &FxMap<(usize, String), (ErrSetExpr, Span)>, color: &mut FxMap<(usize, String), u8>, cyclic: &mut FxSet<(usize, String)>) -> bool {
+        match color.get(key).copied().unwrap_or(0) {
+            1 => { cyclic.insert(key.clone()); return true; }
+            2 => return cyclic.contains(key),
+            _ => {}
+        }
+        color.insert(key.clone(), 1);
+        let mut hit = false;
+        if let Some((expr, _)) = exprs.get(key) {
+            for t in expr.add.iter().chain(&expr.sub) {
+                let nk = (key.0, t.clone());
+                if exprs.contains_key(&nk) && self.dfs_err_alias(&nk, exprs, color, cyclic) { hit = true; }
+            }
+        }
+        if hit { cyclic.insert(key.clone()); }
+        color.insert(key.clone(), 2);
+        hit
+    }
+}

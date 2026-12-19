@@ -1,0 +1,320 @@
+/// Value domain (`Tnum` + signed/unsigned interval), `QF_BV` SMT-LIB2 emitter, SHA-256 cert, and formatter.
+
+import ast.*; import tys.*
+ST_PROVED = 1; ST_DISPROVED = 2; ST_UNKNOWN = 3; ST_ASSUMED = 4
+OK_DIV = 1; OK_MOD = 2; OK_BOUNDS = 3; OK_REQ = 4; OK_ENS = 5; OK_ASSERT = 6; OK_INV = 7; OK_FFI = 8
+GL_BOOL = 1; GL_NZ = 2; GL_SDIV = 3; GL_BOUNDS = 4
+U64_MAX = 0xffff_ffff_ffff_ffff; SIGN_BIT = 0x8000_0000_0000_0000
+I64_MAX = (0x7fff_ffff_ffff_ffff) as int; I64_MIN = (0x8000_0000_0000_0000) as int
+I0 = 0 as int; I1 = 1 as int; IM1 = -1 as int
+R_EQ = 1; R_NE = 2; R_LTU = 3; R_LEU = 4; R_LTS = 5; R_LES = 6
+CM_UNK = 0; CM_TRUE = 1; CM_FALSE = 2
+
+struct Tnum: val, mask uint
+struct Val: lo, hi uint, slo, shi int, tn Tnum
+struct Pair: ok bool, a, b Val
+struct Ob: fn_name str, line, kind, status uint, detail str, elidable bool
+struct RepStats: proved, disproved, unknown, assumed, elidable uint, cert str, brief, json bool
+struct _BG: st, kind uint, fn_name, det str, head, tail, cnt uint
+struct SmtGoal: dir, fn_name str, fid, kind, idx, gl, e1, e2, bits, clen, ret_lid, ret_expr uint, sg, has_clen bool
+struct Smt: ctx *Ctx, sm *Sema, decls, out Buf, vmask, lmask, fresh, depth uint
+
+umin(a uint, b uint) uint { if a < b: a else: b }
+_umax(a uint, b uint) uint { if a > b: a else: b }
+_smin(a int, b int) int { if a < b: a else: b }
+_smax(a int, b int) int { if a > b: a else: b }
+_sadd_ok(a int, b int) bool { !((b > I0 && a > I64_MAX - b) || (b < I0 && a < I64_MIN - b)) }
+_ssub_ok(a int, b int) bool { !((b < I0 && a > I64_MAX + b) || (b > I0 && a < I64_MIN + b)) }
+smin_u(b uint) uint { if b == 8: 0xffff_ffff_ffff_ff80 elif b == 16: 0xffff_ffff_ffff_8000 elif b == 32: 0xffff_ffff_8000_0000 else: SIGN_BIT }
+smax_u(b uint) uint { if b == 8: 0x7f elif b == 16: 0x7fff elif b == 32: 0x7fff_ffff else: 0x7fff_ffff_ffff_ffff }
+wmask(b uint) uint { if b == 8: 0xff elif b == 16: 0xffff elif b == 32: 0xffff_ffff else: U64_MAX }
+smin_w(b uint) int { smin_u(b) as int }
+_msb(x uint) uint { x |= x >> 1; x |= x >> 2; x |= x >> 4; x |= x >> 8; x |= x >> 16; x |= x >> 32; x }
+_tn_top() Tnum { Tnum{val=0 mask=U64_MAX} }
+_tn_rng(lo uint, hi uint) Tnum { b = _msb(lo ^ hi); Tnum{val=lo & (~b) mask=b} }
+_tn_join(a Tnum, b Tnum) Tnum { m = a.mask | b.mask | (a.val ^ b.val); Tnum{val=a.val & (~m) mask=m} }
+_tn_and(a Tnum, b Tnum) Tnum { v = a.val & b.val; Tnum{val=v mask=((a.val | a.mask) & (b.val | b.mask)) & (~v)} }
+_tn_or(a Tnum, b Tnum) Tnum { v = a.val | b.val; Tnum{val=v mask=(a.mask | b.mask) & (~v)} }
+_tn_xor(a Tnum, b Tnum) Tnum { m = a.mask | b.mask; Tnum{val=(a.val ^ b.val) & (~m) mask=m} }
+_tn_add(a Tnum, b Tnum) Tnum { sv = a.val + b.val; mu = ((a.mask + b.mask + sv) ^ sv) | a.mask | b.mask; Tnum{val=sv & (~mu) mask=mu} }
+_tn_sub(a Tnum, b Tnum) Tnum { dv = a.val - b.val; mu = ((dv + a.mask) ^ (dv - b.mask)) | a.mask | b.mask; Tnum{val=dv & (~mu) mask=mu} }
+_tn_mul(a Tnum, b Tnum) Tnum:
+ if a.mask == 0 && b.mask == 0 { return Tnum{val=a.val * b.val mask=0} }
+ if a.mask == U64_MAX && b.mask == U64_MAX { return _tn_top() }
+ av = a.val; am = a.mask; bv = b.val; bm = b.mask; acc = Tnum{val=0 mask=0}
+ while av != 0 || am != 0 { if (av & 1) != 0 { acc = _tn_add(acc, Tnum{val=0 mask=bm}) } elif (am & 1) != 0 { acc = _tn_add(acc, Tnum{val=0 mask=bv | bm}) }; av >>= 1; am >>= 1; bv <<= 1; bm <<= 1 }
+ _tn_add(acc, Tnum{val=a.val * b.val mask=0})
+
+v_top() Val { Val{lo=0 hi=U64_MAX slo=I64_MIN shi=I64_MAX tn=_tn_top()} }
+v_empty() Val { Val{lo=1 hi=0 slo=I1 shi=I0 tn=Tnum{val=0 mask=0}} }
+v_exact(x uint) Val { Val{lo=x hi=x slo=x as int shi=x as int tn=Tnum{val=x mask=0}} }
+v_bool() Val { Val{lo=0 hi=1 slo=I0 shi=I1 tn=Tnum{val=0 mask=1}} }
+v_empty_p(v Val) bool { v.lo > v.hi || v.slo > v.shi }
+v_top_p(v Val) bool { v.lo == 0 && v.hi == U64_MAX && v.slo == I64_MIN && v.shi == I64_MAX && v.tn.mask == U64_MAX }
+v_eq(a Val, b Val) bool { a.lo == b.lo && a.hi == b.hi && a.slo == b.slo && a.shi == b.shi && a.tn.val == b.tn.val && a.tn.mask == b.tn.mask }
+v_u(lo uint, hi uint) Val { if lo > hi: v_empty() elif lo == 0 && hi == U64_MAX: v_top() else: v_tighten(Val{lo=lo hi=hi slo=I64_MIN shi=I64_MAX tn=_tn_top()}) }
+v_s(slo int, shi int) Val { if slo > shi: v_empty() elif slo == I64_MIN && shi == I64_MAX: v_top() else: v_tighten(Val{lo=0 hi=U64_MAX slo=slo shi=shi tn=_tn_top()}) }
+v_tn(t Tnum) Val { v_tighten(Val{lo=0 hi=U64_MAX slo=I64_MIN shi=I64_MAX tn=t}) }
+v_bnot(a Val, bits uint, sg bool) Val { v_trunc(v_tn(Tnum{val=(~a.tn.val) & (~a.tn.mask) mask=a.tn.mask}), bits, sg) }
+v_join(a Val, b Val) Val { if v_empty_p(a): b elif v_empty_p(b): a else: Val{lo=umin(a.lo, b.lo) hi=_umax(a.hi, b.hi) slo=_smin(a.slo, b.slo) shi=_smax(a.shi, b.shi) tn=_tn_join(a.tn, b.tn)} }
+v_for_ty(sm *Sema, tid uint) Val { t = sm.tys[tid]; if t.kind == K_BOOL: v_bool() elif t.kind == K_INT: v_trunc(v_top(), t.a, t.flag) else: v_top() }
+
+v_tighten(v Val) Val:
+ if v_empty_p(v) { return v_empty() }
+ if v_top_p(v) { return v }
+ for _i..2:
+  prev = v
+  if v.lo != 0 || v.hi != U64_MAX:
+   rt = _tn_rng(v.lo, v.hi)
+   if ((v.tn.val ^ rt.val) & (~v.tn.mask) & (~rt.mask)) != 0 { return v_empty() }
+   mu = v.tn.mask & rt.mask; v.tn = Tnum{val=(v.tn.val | rt.val) & (~mu) mask=mu}
+  v.lo = _umax(v.lo, v.tn.val); v.hi = umin(v.hi, v.tn.val | v.tn.mask)
+  if v.lo > v.hi { return v_empty() }
+  if v.slo >= I0 || v.shi < I0 { v.lo = _umax(v.lo, v.slo as uint); v.hi = umin(v.hi, v.shi as uint) }
+  else:
+   if v.lo > (v.shi as uint) { v.lo = _umax(v.lo, v.slo as uint); v.shi = IM1 }
+   if v.hi < (v.slo as uint) { v.hi = umin(v.hi, v.shi as uint); v.slo = I0 }
+  if v_empty_p(v) { return v_empty() }
+  ls = v.lo as int; hs = v.hi as int
+  if (ls >= I0) == (hs >= I0) { v.slo = _smax(v.slo, ls); v.shi = _smin(v.shi, hs) }
+  else:
+   if v.slo > hs { v.slo = _smax(v.slo, ls); v.hi = 0x7fff_ffff_ffff_ffff }
+   if v.shi < ls { v.shi = _smin(v.shi, hs); v.lo = SIGN_BIT }
+  tslo = if (v.tn.mask & SIGN_BIT) == 0: v.tn.val as int else: (v.tn.val | SIGN_BIT) as int
+  tshi = if (v.tn.mask & SIGN_BIT) == 0: (v.tn.val | v.tn.mask) as int else: (v.tn.val | (v.tn.mask & (~SIGN_BIT))) as int
+  v.slo = _smax(v.slo, tslo); v.shi = _smin(v.shi, tshi)
+  if v_empty_p(v) { return v_empty() }
+  if v_eq(v, prev) { break }
+ if v.lo == v.hi { xs = v.lo as int; return if xs >= v.slo && xs <= v.shi && ((v.lo & (~v.tn.mask)) == v.tn.val): v_exact(v.lo) else: v_empty() }
+ if v.slo == v.shi { x = v.slo as uint; return if x >= v.lo && x <= v.hi && ((x & (~v.tn.mask)) == v.tn.val): v_exact(x) else: v_empty() }
+ v
+
+v_meet(a Val, b Val) Val:
+ if v_empty_p(a) || v_empty_p(b) { return v_empty() }
+ if v_top_p(b) || v_eq(a, b) { return a }
+ if v_top_p(a) { return b }
+ if ((a.tn.val ^ b.tn.val) & (~a.tn.mask) & (~b.tn.mask)) != 0 { return v_empty() }
+ mu = a.tn.mask & b.tn.mask
+ v_tighten(Val{lo=_umax(a.lo, b.lo) hi=umin(a.hi, b.hi) slo=_smax(a.slo, b.slo) shi=_smin(a.shi, b.shi) tn=Tnum{val=(a.tn.val | b.tn.val) & (~mu) mask=mu}})
+
+v_trunc(v Val, bits uint, sg bool) Val:
+ if v_empty_p(v) || bits == 0 || bits >= 64 { return v }
+ m = wmask(bits)
+ if !sg { return if v.hi <= m: v else: v_tn(Tnum{val=v.tn.val & m mask=v.tn.mask & m}) }
+ smx = (m >> 1) as int; smn = (~(m >> 1)) as int; sh = 64 - bits
+ if v.slo >= smn && v.shi <= smx { return v }
+ v_tighten(Val{lo=0 hi=U64_MAX slo=smn shi=smx tn=Tnum{val=(((v.tn.val << sh) as int) >> sh) as uint mask=(((v.tn.mask << sh) as int) >> sh) as uint}})
+
+v_bin(op uint, a Val, b Val, sg bool, bits uint) Val:
+ if v_empty_p(a) || v_empty_p(b) { return v_empty() }
+ r = v_top()
+ if op == BO_ADD:
+  uok = a.hi <= U64_MAX - b.hi; sok = _sadd_ok(a.slo, b.slo) && _sadd_ok(a.shi, b.shi)
+  r = v_tighten(Val{lo=if uok: a.lo + b.lo else: 0 hi=if uok: a.hi + b.hi else: U64_MAX slo=if sok: a.slo + b.slo else: I64_MIN shi=if sok: a.shi + b.shi else: I64_MAX tn=_tn_add(a.tn, b.tn)})
+ elif op == BO_SUB:
+  uok = a.lo >= b.hi; sok = _ssub_ok(a.slo, b.shi) && _ssub_ok(a.shi, b.slo)
+  r = v_tighten(Val{lo=if uok: a.lo - b.hi else: 0 hi=if uok: a.hi - b.lo else: U64_MAX slo=if sok: a.slo - b.shi else: I64_MIN shi=if sok: a.shi - b.slo else: I64_MAX tn=_tn_sub(a.tn, b.tn)})
+ elif op == BO_MUL:
+  uok = a.hi == 0 || b.hi <= U64_MAX / a.hi; ulo = if uok: a.lo * b.lo else: 0; uhi = if uok: a.hi * b.hi else: U64_MAX; slo = I64_MIN; shi = I64_MAX
+  if a.lo == a.hi && b.lo == b.hi { slo = (a.lo * b.lo) as int; shi = slo } elif uok && a.slo >= I0 && b.slo >= I0 && uhi <= 0x7fff_ffff_ffff_ffff { slo = ulo as int; shi = uhi as int }
+  r = v_tighten(Val{lo=ulo hi=uhi slo=slo shi=shi tn=_tn_mul(a.tn, b.tn)})
+ elif op == BO_AND { r = v_tighten(Val{lo=0 hi=umin(a.hi, b.hi) slo=I64_MIN shi=I64_MAX tn=_tn_and(a.tn, b.tn)}) }
+ elif op == BO_OR { r = v_tighten(Val{lo=_umax(a.lo, b.lo) hi=U64_MAX slo=I64_MIN shi=I64_MAX tn=_tn_or(a.tn, b.tn)}) }
+ elif op == BO_XOR { r = v_tn(_tn_xor(a.tn, b.tn)) }
+ elif op == BO_SHL && b.lo == b.hi:
+  s = b.lo & 63
+  if s == 0 { r = a } else { ok = (a.hi >> (64 - s)) == 0; r = v_tighten(Val{lo=if ok: a.lo << s else: 0 hi=if ok: a.hi << s else: U64_MAX slo=I64_MIN shi=I64_MAX tn=Tnum{val=a.tn.val << s mask=a.tn.mask << s}}) }
+ elif op == BO_SHR && b.lo == b.hi:
+  s = b.lo & 63
+  if !sg { r = v_tighten(Val{lo=a.lo >> s hi=a.hi >> s slo=I64_MIN shi=I64_MAX tn=Tnum{val=a.tn.val >> s mask=a.tn.mask >> s}}) } else { r = v_tighten(Val{lo=0 hi=U64_MAX slo=a.slo >> s shi=a.shi >> s tn=Tnum{val=((a.tn.val as int) >> s) as uint mask=((a.tn.mask as int) >> s) as uint}}) }
+ elif op == BO_SHR && !sg { r = v_u(0, a.hi) }
+ elif op == BO_DIV:
+  if b.hi == 0 { return v_empty() }
+  if !sg { r = v_u(a.lo / b.hi, a.hi / (if b.lo == 0: 1 else: b.lo)) } elif a.slo == a.shi && b.slo == b.shi && b.slo != I0 && !(a.slo == smin_w(bits) && b.slo == IM1) { r = v_exact((a.slo / b.slo) as uint) } elif b.slo > I0 { r = v_s(a.slo / (if a.slo < I0: b.slo else: b.shi), a.shi / (if a.shi < I0: b.shi else: b.slo)) }
+ elif op == BO_REM:
+  if b.hi == 0 { return v_empty() }
+  if !sg { r = if a.lo == a.hi && b.lo == b.hi: v_exact(a.lo % b.lo) else: v_u(0, umin(a.hi, b.hi - 1)) } elif a.slo == a.shi && b.slo == b.shi && b.slo != I0 && !(a.slo == smin_w(bits) && b.slo == IM1) { r = v_exact((a.slo % b.slo) as uint) } elif b.slo > I0 { r = v_s(if a.slo >= I0: I0 else: I1 - b.shi, if a.shi <= I0: I0 else: b.shi - I1) }
+ v_trunc(r, bits, sg)
+
+v_minmax(a Val, b Val, mx bool, sg bool) Val { if sg: (if mx: v_s(_smax(a.slo, b.slo), _smax(a.shi, b.shi)) else: v_s(_smin(a.slo, b.slo), _smin(a.shi, b.shi))) elif mx: v_u(_umax(a.lo, b.lo), _umax(a.hi, b.hi)) else: v_u(umin(a.lo, b.lo), umin(a.hi, b.hi)) }
+cmp_val(r uint, a Val, b Val) uint { if r == R_EQ: (if a.lo == a.hi && b.lo == b.hi && a.lo == b.lo: CM_TRUE elif v_empty_p(v_meet(a, b)): CM_FALSE else: CM_UNK) elif r == R_NE: (if a.lo == a.hi && b.lo == b.hi && a.lo == b.lo: CM_FALSE elif v_empty_p(v_meet(a, b)): CM_TRUE else: CM_UNK) elif r == R_LTU: (if a.hi < b.lo: CM_TRUE elif a.lo >= b.hi: CM_FALSE else: CM_UNK) elif r == R_LEU: (if a.hi <= b.lo: CM_TRUE elif a.lo > b.hi: CM_FALSE else: CM_UNK) elif r == R_LTS: (if a.shi < b.slo: CM_TRUE elif a.slo >= b.shi: CM_FALSE else: CM_UNK) elif a.shi <= b.slo: CM_TRUE elif a.slo > b.shi: CM_FALSE else: CM_UNK }
+_excl_u(a Val, k uint) Val { if a.lo == k && a.hi == k { return v_empty() }; if a.lo == k { a.lo = k + 1 } elif a.hi == k { a.hi = k - 1 }; ks = k as int; if a.slo == ks && a.shi == ks { return v_empty() }; if a.slo == ks { a.slo = ks + I1 } elif a.shi == ks { a.shi = ks - I1 }; a }
+refine_pair(r uint, a Val, b Val) Pair:
+ na = a; nb = b
+ if r == R_EQ { m = v_meet(a, b); na = m; nb = m }
+ elif r == R_NE { if b.lo == b.hi { na = _excl_u(na, b.lo) }; if a.lo == a.hi { nb = _excl_u(nb, a.lo) } }
+ elif r == R_LTU { if b.hi == 0 || a.lo == U64_MAX { return Pair{ok=false a=v_empty() b=v_empty()} }; na.hi = umin(na.hi, b.hi - 1); nb.lo = _umax(nb.lo, a.lo + 1) }
+ elif r == R_LEU { na.hi = umin(na.hi, b.hi); nb.lo = _umax(nb.lo, a.lo) }
+ elif r == R_LTS { if b.shi == I64_MIN || a.slo == I64_MAX { return Pair{ok=false a=v_empty() b=v_empty()} }; na.shi = _smin(na.shi, b.shi - I1); nb.slo = _smax(nb.slo, a.slo + I1) }
+ else { na.shi = _smin(na.shi, b.shi); nb.slo = _smax(nb.slo, a.slo) }
+ na = v_tighten(na); nb = v_tighten(nb); Pair{ok=!v_empty_p(na) && !v_empty_p(nb) a=na b=nb}
+
+kind_name(k uint) str { if k == OK_DIV: "div" elif k == OK_MOD: "mod" elif k == OK_BOUNDS: "bounds" elif k == OK_REQ: "req" elif k == OK_ENS: "ens" elif k == OK_ASSERT: "assert" elif k == OK_INV: "inv" else: "ffi_axiom" }
+status_name(s uint) str { if s == ST_PROVED: "proved" elif s == ST_DISPROVED: "disproved" elif s == ST_UNKNOWN: "unknown" else: "assumed" }
+_is_boiler(d str) bool { d.len == 0 || d == "precondition assumed" || d == "condition proved" || d == "could not prove" || d == "unreachable" }
+_hex(n uint) byte { h = "0123456789abcdef"; h[n & 15] }
+_bv64(sb *Buf, v uint) { sb.push("#x"); i = 16; while i > 0 { i--; sb.push_byte(_hex(v >> (i * 4))) } }
+_san(sb *Buf, s str) { n = umin(s.len, 64); if n == 0 { sb.push("fn"); return }; for i..n { c = s[i]; sb.push_byte(if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_': c else: '_') } }
+_decl_u(e *Smt) { id = e.fresh; e.fresh++; e.decls.push("(declare-const u_"); e.decls.push_u64(id); e.decls.push(" (_ BitVec 64))\n"); e.out.push("u_"); e.out.push_u64(id) }
+_decl_s(e *Smt, lid uint, il bool) { if lid >= 64 { _decl_u(e); return }; bit = 1 << lid; pf = if il: "l_" else: "v_"; seen = if il: (e.lmask & bit) != 0 else: (e.vmask & bit) != 0; if !seen { if il { e.lmask |= bit } else { e.vmask |= bit }; e.decls.push("(declare-const "); e.decls.push(pf); e.decls.push_u64(lid); e.decls.push(" (_ BitVec 64))\n") }; e.out.push(pf); e.out.push_u64(lid) }
+_is_cmp(op uint) bool { op >= BO_EQ && op <= BO_GE }
+_cmp_op(op uint, sg bool) str { if op == BO_EQ: "=" elif op == BO_NE: "distinct" elif op == BO_LT: (if sg: "bvslt" else: "bvult") elif op == BO_LE: (if sg: "bvsle" else: "bvule") elif op == BO_GT: (if sg: "bvsgt" else: "bvugt") else: (if sg: "bvsge" else: "bvuge") }
+_bin_nm(op uint, sg bool) str { if op == BO_ADD: "bvadd" elif op == BO_SUB: "bvsub" elif op == BO_MUL: "bvmul" elif op == BO_DIV: (if sg: "bvsdiv" else: "bvudiv") elif op == BO_REM: (if sg: "bvsrem" else: "bvurem") elif op == BO_AND: "bvand" elif op == BO_OR: "bvor" elif op == BO_XOR: "bvxor" else: "" }
+_emit_cmp(e *Smt, op uint, ea uint, eb uint) { ta = e.sm.einfo[ea].ty; tb = e.sm.einfo[eb].ty; ut = e.sm.unify(ta, tb); sg = e.sm.is_signed(ut); uty = e.sm.tys[ut]; wr = uty.kind == K_INT && uty.a < 64 && ta != tb; e.out.push_byte('('); e.out.push(_cmp_op(op, sg)); e.out.push_byte(' '); if wr { _wrap_o(e, uty.a, sg) }; _emit_bv(e, ea); if wr { _wrap_c(e, uty.a, sg) }; e.out.push_byte(' '); if wr { _wrap_o(e, uty.a, sg) }; _emit_bv(e, eb); if wr { _wrap_c(e, uty.a, sg) }; e.out.push_byte(')') }
+_emit_ite(e *Smt, id uint) { e.out.push("(ite "); _emit_bool(e, id); e.out.push(" #x0000000000000001 #x0000000000000000)") }
+_wrap_o(e *Smt, b uint, sg bool) { if b == 0 || b >= 64 { return }; if sg { e.out.push("((_ sign_extend "); e.out.push_u64(64 - b); e.out.push(") ((_ extract "); e.out.push_u64(b - 1); e.out.push(" 0) ") } else { e.out.push("(bvand ") } }
+_wrap_c(e *Smt, b uint, sg bool) { if b == 0 || b >= 64 { return }; if sg { e.out.push("))") } else { e.out.push_byte(' '); _bv64(&e.out, wmask(b)); e.out.push_byte(')') } }
+
+_emit_bool(e *Smt, id uint):
+ if id == NO || e.depth > 32 { e.out.push("(distinct "); _decl_u(e); e.out.push(" #x0000000000000000)"); return }
+ e.depth++; ex = e.ctx.exprs[id]; k = ex.kind
+ if k == EK_BOOL { e.out.push(if ex.flag: "true" else: "false") }
+ elif k == EK_UNARY && ex.a == UO_NOT { e.out.push("(not "); _emit_bool(e, ex.b); e.out.push_byte(')') }
+ elif k == EK_BINARY && (ex.a == BO_LAND || ex.a == BO_LOR) { e.out.push(if ex.a == BO_LAND: "(and " else: "(or "); _emit_bool(e, ex.b); e.out.push_byte(' '); _emit_bool(e, ex.c); e.out.push_byte(')') }
+ elif k == EK_BINARY && _is_cmp(ex.a) { _emit_cmp(e, ex.a, ex.b, ex.c) }
+ elif k == EK_CHAINED && ex.d > 0 && ex.b > ex.d { if ex.d > 1 { e.out.push("(and ") }; for i..ex.d { if i > 0 { e.out.push_byte(' ') }; _emit_cmp(e, e.ctx.ids[ex.c + i], e.ctx.ids[ex.a + i], e.ctx.ids[ex.a + i + 1]) }; if ex.d > 1 { e.out.push_byte(')') } }
+ else { e.out.push("(distinct "); _emit_bv(e, id); e.out.push(" #x0000000000000000)") }
+ e.depth--
+
+_emit_bv(e *Smt, id uint):
+ if id == NO || e.depth > 32 { _decl_u(e); return }
+ e.depth++; ex = e.ctx.exprs[id]; ei = e.sm.einfo[id]; k = ex.kind
+ if ei.rk == RK_CONST && ei.r2 == 0 { ty = e.sm.tys[ei.ty]; cv = if ty.kind == K_INT: v_trunc(v_exact(ei.r1), ty.a, ty.flag).lo else: ei.r1; _bv64(&e.out, cv) }
+ elif k == EK_INT || k == EK_CHAR { ty = e.sm.tys[ei.ty]; cv = if ty.kind == K_INT: v_trunc(v_exact(ex.ival), ty.a, ty.flag).lo else: ex.ival; _bv64(&e.out, cv) }
+ elif k == EK_BOOL { _bv64(&e.out, if ex.flag: 1 else: 0) }
+ elif k == EK_IDENT && ei.rk == RK_LOCAL { _decl_s(e, ei.r1, false) }
+ elif k == EK_FIELD && ei.rk == RK_SLICE_LEN { if ei.r1 != NO { _bv64(&e.out, ei.r1) } elif e.ctx.exprs[ex.a].kind == EK_IDENT && e.sm.einfo[ex.a].rk == RK_LOCAL { _decl_s(e, e.sm.einfo[ex.a].r1, true) } else { _decl_u(e) } }
+ elif k == EK_UNARY && (ex.a == UO_NEG || ex.a == UO_BNOT) { ty = e.sm.tys[ei.ty]; w = if ty.kind == K_INT: ty.a else: 64; _wrap_o(e, w, ty.flag); e.out.push(if ex.a == UO_NEG: "(bvneg " else: "(bvnot "); _emit_bv(e, ex.b); e.out.push_byte(')'); _wrap_c(e, w, ty.flag) }
+ elif k == EK_BINARY && !_is_cmp(ex.a) && ex.a != BO_LAND && ex.a != BO_LOR:
+  ty = e.sm.tys[ei.ty]
+  if ty.kind != K_INT { _decl_u(e) }
+  elif ex.a == BO_SHL || ex.a == BO_SHR { _wrap_o(e, ty.a, ty.flag); e.out.push(if ex.a == BO_SHL: "(bvshl " elif ty.flag: "(bvashr " else: "(bvlshr "); _emit_bv(e, ex.b); e.out.push(" (bvand "); _emit_bv(e, ex.c); e.out.push(" #x000000000000003f))"); _wrap_c(e, ty.a, ty.flag) }
+  else { nm = _bin_nm(ex.a, ty.flag); if nm.len == 0 { _decl_u(e) } else { _wrap_o(e, ty.a, ty.flag); e.out.push_byte('('); e.out.push(nm); e.out.push_byte(' '); _emit_bv(e, ex.b); e.out.push_byte(' '); _emit_bv(e, ex.c); e.out.push_byte(')'); _wrap_c(e, ty.a, ty.flag) } }
+ elif k == EK_CAST || (k == EK_CALL && e.sm.einfo[ex.a].rk == RK_BUILTIN && e.sm.einfo[ex.a].r1 == BI_CAST && ex.ival >= 1) { ty = e.sm.tys[ei.ty]; src = if k == EK_CAST: ex.b else: e.ctx.cargs[ex.d].val; if ty.kind == K_INT { _wrap_o(e, ty.a, ty.flag); _emit_bv(e, src); _wrap_c(e, ty.a, ty.flag) } elif ty.kind == K_BOOL { _emit_ite(e, src) } else { _emit_bv(e, src) } }
+ elif k == EK_UNARY || k == EK_BINARY || k == EK_CHAINED { _emit_ite(e, id) }
+ else { _decl_u(e) }
+ e.depth--
+
+_mk_dir_ok(d str) uses io:
+ fs.make_dir(d) !_:
+  return
+_write_ok(p str, data str) uses io:
+ fs.write_all(p, data) !_:
+  return
+
+smt_emit(ctx *Ctx, sm *Sema, g SmtGoal, pc *Vec<uint>, pn *Vec<bool>, pv *Vec<bool>) uses alloc mem io:
+ if g.idx == 0 { _mk_dir_ok(g.dir) }
+ em = Smt{ctx=ctx sm=sm decls=str.buf_with_cap(256) out=str.buf_with_cap(512) vmask=0 lmask=0 fresh=0 depth=0}
+ for i..pc.len { if pv[i] { em.out.push(if pn[i]: "(assert (not " else: "(assert "); _emit_bool(&em, pc[i]); em.out.push(if pn[i]: "))\n" else: ")\n") } }
+ if g.ret_lid != NO && g.ret_expr != NO { em.out.push("(assert (= "); _decl_s(&em, g.ret_lid, false); em.out.push_byte(' '); _emit_bv(&em, g.ret_expr); em.out.push("))\n") }
+ em.out.push("(assert (not ")
+ if g.gl == GL_BOOL { _emit_bool(&em, g.e1) }
+ elif g.gl == GL_NZ { em.out.push("(distinct "); _emit_bv(&em, g.e1); em.out.push(" #x0000000000000000)") }
+ elif g.gl == GL_SDIV { em.out.push("(and (distinct "); _emit_bv(&em, g.e2); em.out.push(" #x0000000000000000) (not (and (= "); _emit_bv(&em, g.e1); em.out.push_byte(' '); _bv64(&em.out, smin_u(g.bits)); em.out.push(") (= "); _emit_bv(&em, g.e2); em.out.push(" #xffffffffffffffff))))") }
+ else { if g.sg { em.out.push("(and (bvsge "); _emit_bv(&em, g.e1); em.out.push(" #x0000000000000000) ") }; em.out.push("(bvult "); _emit_bv(&em, g.e1); em.out.push_byte(' '); if g.has_clen { _bv64(&em.out, g.clen) } elif g.e2 != NO && ctx.exprs[g.e2].kind == EK_IDENT && sm.einfo[g.e2].rk == RK_LOCAL { _decl_s(&em, sm.einfo[g.e2].r1, true) } else { _decl_u(&em) }; em.out.push(if g.sg: "))" else: ")") }
+ em.out.push("))\n")
+ full = str.buf_with_cap(em.decls.len + em.out.len + 256)
+ full.push("(set-option :produce-models true)\n(set-logic QF_BV)\n; "); _san(&full, g.fn_name); full.push_byte(' '); full.push(kind_name(g.kind)); full.push_byte('\n'); full.push(em.decls.as_str())
+ f = sm.fns[g.fid]; np = umin(f.par_n, 64)
+ for i..np:
+  if (em.vmask & (1 << i)) == 0 { continue }
+  ty = sm.tys[sm.fparams[f.par_s + i].ty]
+  if ty.kind == K_BOOL { full.push("(assert (bvule v_"); full.push_u64(i); full.push(" #x0000000000000001))\n") }
+  elif ty.kind == K_INT && ty.a > 0 && ty.a < 64 { if ty.flag { full.push("(assert (and (bvsge v_"); full.push_u64(i); full.push_byte(' '); _bv64(&full, smin_u(ty.a)); full.push(") (bvsle v_"); full.push_u64(i); full.push_byte(' '); _bv64(&full, smax_u(ty.a)); full.push(")))\n") } else { full.push("(assert (bvule v_"); full.push_u64(i); full.push_byte(' '); _bv64(&full, wmask(ty.a)); full.push("))\n") } }
+ full.push(em.out.as_str()); full.push("(check-sat)\n(exit)\n")
+ pb = str.buf_with_cap(g.dir.len + 96); pb.push(g.dir)
+ if g.dir.len > 0 && g.dir[g.dir.len - 1] != '/' { pb.push_byte('/') }
+ _san(&pb, g.fn_name); pb.push_byte('_'); pb.push(kind_name(g.kind)); pb.push("_s"); pb.push_u64(g.idx); pb.push(".smt2")
+ _write_ok(pb.as_str(), full.as_str()); pb.close(); full.close(); em.decls.close(); em.out.close()
+
+_hu(h *crypto.Sha256, v uint):
+ b byte[8]
+ for i..8 { b[i] = ((v >> (i * 8)) & 0xff) as byte }
+ h.update(b.ptr as const *byte, 8)
+_hs(h *crypto.Sha256, s str) { _hu(h, s.len); if s.len > 0 { h.update(s.ptr, s.len) } }
+cert_hash_fn(h *crypto.Sha256, ctx *Ctx, f FnInfo, fn_name str) uses mem:
+ _hs(h, "fn"); _hs(h, fn_name); _hs(h, if f.file < ctx.files.len: ctx.files[f.file].path else: "")
+ _hu(h, f.line); _hu(h, f.col); _hu(h, f.par_n); _hu(h, f.ret); _hu(h, f.req_n); _hu(h, f.ens_n); _hu(h, f.body_n)
+ for i..f.req_n { ex = ctx.exprs[ctx.ids[f.req_s + i]]; _hu(h, ex.kind); _hu(h, ex.line); _hu(h, ex.col) }
+ for i..f.ens_n { ex = ctx.exprs[ctx.ids[f.ens_s + i]]; _hu(h, ex.kind); _hu(h, ex.line); _hu(h, ex.col) }
+ for i..f.body_n { st = ctx.stmts[ctx.ids[f.body_s + i]]; _hu(h, st.kind); _hu(h, st.line); _hu(h, st.col) }
+
+cert_hash_ext(h *crypto.Sha256, ctx *Ctx, ex ExtInfo) uses mem:
+ _hs(h, "ext"); _hs(h, ex.name); _hs(h, ex.link); _hu(h, ex.par_n); _hu(h, ex.ret); _hu(h, ex.req_n); _hu(h, ex.ens_n)
+ for i..ex.req_n { e = ctx.exprs[ctx.ids[ex.req_s + i]]; _hu(h, e.kind); _hu(h, e.line); _hu(h, e.col) }
+ for i..ex.ens_n { e = ctx.exprs[ctx.ids[ex.ens_s + i]]; _hu(h, e.kind); _hu(h, e.line); _hu(h, e.col) }
+
+cert_finish(h *crypto.Sha256, obs *Vec<Ob>, sp *pool.Pool) str uses alloc mem:
+ lines = vec.with_cap<str>(obs.len)
+ for i..obs.len { o = obs[i]; lb = str.buf_with_cap(o.fn_name.len + 32); lb.push(o.fn_name); lb.push_byte('|'); lb.push(kind_name(o.kind)); lb.push_byte('|'); lb.push_u64(o.line); lb.push_byte('|'); lb.push(status_name(o.status)); lb.push_byte('\n'); lines.push(sp.take(&lb)) }
+ pool.sort_strs(&lines); _hs(h, "obs")
+ for i..lines.len { _hs(h, lines[i]) }
+ lines.close()
+ dig byte[32]
+ h.finish(dig.ptr); hb = str.buf_with_cap(64); hb.push_hex_bytes(dig.ptr as const *byte, 32); sp.take(&hb)
+
+_sift_u(v *Vec<uint>, root, end uint):
+ r = root
+ while r * 2 + 1 < end:
+  c = r * 2 + 1
+  if c + 1 < end && v[c] < v[c + 1]: c++
+  if v[r] >= v[c]: return
+  t = v[r]; v[r] = v[c]; v[c] = t; r = c
+
+_sort_u(v *Vec<uint>):
+ n = v.len
+ if n <= 1: return
+ i = n / 2
+ while i > 0 { i--; _sift_u(v, i, n) }
+ e = n
+ while e > 1 { e--; t = v[0]; v[0] = v[e]; v[e] = t; _sift_u(v, 0, e) }
+
+_fmt_brief(obs *Vec<Ob>, sb *Buf) uses alloc mem:
+ gsp = pool.pool_new(); gmap = map.str_new(); grps = vec.new<_BG>()
+ nxt = vec.with_cap<uint>(obs.len)
+ for _i..obs.len: nxt.push(NO)
+ kb = str.buf_with_cap(96)
+ for i..obs.len:
+  o = obs[i]
+  if o.status != ST_DISPROVED && o.status != ST_UNKNOWN: continue
+  det = if o.status == ST_DISPROVED && !_is_boiler(o.detail): o.detail else: ""
+  kb.clear(); kb.push_byte(if o.status == ST_DISPROVED: '!' else: '?')
+  kb.push_byte(('0' as uint + o.kind) as byte); kb.push_byte(1 as byte); kb.push(o.fn_name)
+  if det.len > 0 { kb.push_byte(1 as byte); kb.push(det) }
+  if gi = gmap.get(kb.as_str()):
+   g = grps[gi]; nxt[g.tail] = i; g.tail = i; g.cnt++; grps[gi] = g
+  else:
+   gi = grps.len; gmap.set(gsp.dup(kb.as_str()), gi)
+   grps.push(_BG{st=o.status kind=o.kind fn_name=o.fn_name det=det head=i tail=i cnt=1})
+ lns = vec.new<uint>()
+ for gi..grps.len:
+  g = grps[gi]; lns.clear(); cur = g.head
+  while cur != NO { lns.push(obs[cur].line); cur = nxt[cur] }
+  _sort_u(&lns)
+  sb.push(if g.st == ST_DISPROVED: "! " else: "? ")
+  sb.push(g.fn_name); sb.push_byte(' '); sb.push(kind_name(g.kind)); sb.push_byte('@')
+  for k..lns.len:
+   if k > 0 && lns[k] == lns[k - 1]: continue
+   if k > 0: sb.push_byte(',')
+   sb.push_u64(lns[k])
+  if g.det.len > 0 { sb.push_byte(' '); sb.push(g.det) }
+  sb.push_byte('\n')
+ lns.close(); kb.close(); nxt.close(); grps.close(); gmap.close(); gsp.close()
+
+fmt_report(obs *Vec<Ob>, st RepStats, sp *pool.Pool) str uses alloc mem:
+ sb = str.buf_with_cap(if st.brief: 128 + (st.disproved + st.unknown) * 16 else: 192 + obs.len * 64)
+ short = if st.cert.len > 12: st.cert[0..12] else: st.cert
+ if st.json:
+  sb.push("{\"proved\":"); sb.push_u64(st.proved); sb.push(",\"disproved\":"); sb.push_u64(st.disproved); sb.push(",\"unknown\":"); sb.push_u64(st.unknown); sb.push(",\"assumed\":"); sb.push_u64(st.assumed); sb.push(",\"elidable\":"); sb.push_u64(st.elidable); sb.push(",\"cert\":\""); sb.push(st.cert); sb.push_byte('"')
+  cnt = 0
+  for i..obs.len { o = obs[i]; if st.brief && (o.status == ST_PROVED || o.status == ST_ASSUMED) { continue }; sb.push(if cnt == 0: ",\"obligations\":[" else: ","); sb.push("{\"fn\":\""); sigs.push_json_esc(&sb, o.fn_name); sb.push("\",\"line\":"); sb.push_u64(o.line); sb.push(",\"kind\":\""); sb.push(kind_name(o.kind)); sb.push("\",\"status\":\""); sb.push(status_name(o.status)); sb.push_byte('"'); if !_is_boiler(o.detail) { sb.push(",\"detail\":\""); sigs.push_json_esc(&sb, o.detail); sb.push_byte('"') }; sb.push_byte('}'); cnt++ }
+  if cnt > 0 { sb.push_byte(']') }
+  sb.push("}\n"); return sp.take(&sb)
+ if st.brief: _fmt_brief(obs, &sb)
+ else:
+  for i..obs.len:
+   o = obs[i]
+   sb.push_byte('['); sb.push(status_name(o.status)); sb.push("] "); sb.push(o.fn_name); sb.push_byte(':'); sb.push_u64(o.line); sb.push_byte(' '); sb.push(kind_name(o.kind)); if !_is_boiler(o.detail) { sb.push(": "); sb.push(o.detail) }; sb.push_byte('\n')
+ if st.brief { sb.push("ok="); sb.push_u64(st.proved); sb.push(" fail="); sb.push_u64(st.disproved); sb.push(" unk="); sb.push_u64(st.unknown); sb.push(" asm="); sb.push_u64(st.assumed); sb.push(" elidable="); sb.push_u64(st.elidable); sb.push(" cert="); sb.push(short); sb.push_byte('\n') }
+ else { sb.push("verify: "); sb.push_u64(st.proved); sb.push(" proved, "); sb.push_u64(st.disproved); sb.push(" disproved, "); sb.push_u64(st.unknown); sb.push(" unknown, "); sb.push_u64(st.assumed); sb.push(" assumed ("); sb.push_u64(st.elidable); sb.push(" elidable) cert="); sb.push(short); sb.push_byte('\n') }
+ sp.take(&sb)

@@ -1,0 +1,499 @@
+/// Safety analysis state, path-overlap tracking, and target invalidation helpers.
+
+import ast.*; import safety_util.*; import tys.*
+FL_CLOSED = 1 as byte
+FL_MOVED = 2 as byte
+FL_ALIAS = 4 as byte
+FL_PAL = 8 as byte
+FL_RAII = 16 as byte
+FL_DEFER = 32 as byte
+FL_FLOW = 15 as byte
+FL_RD = 48 as byte
+FL_EDGED = 64 as byte
+CK_RAII = 1; CK_DEFER = 2
+
+struct Storage: vid, mask uint
+struct BEdge: src, own, field uint
+struct CPath: vid, pid uint
+struct OwnPair: b, a Vec<uint>
+struct OwnedItem: lid, fi, ln, col uint
+struct Cleanup: kind, cid, bind_vid, fi, ln, col, sid, p_s, p_n, v_s, v_n uint, in_trust bool
+struct RetSnap: has bool, fi, ln, col, eid, field uint, own OwnPair, vids Vec<uint>
+struct WithRoot: is_param_esc, is_local_esc bool, vid uint
+struct PlaceKey: grp, rk, pid uint
+struct PlaceBorrow: grp, rk, pid uint, is_mut bool
+
+struct State:
+ flags Vec<byte>
+ cpaths Vec<CPath>
+ dpaths Vec<CPath>
+ borrows Vec<BEdge>
+ independent Vec<Storage>
+ arena Vec<BEdge>
+ glob_alias Vec<BEdge>
+ inv_own Vec<uint>
+ param_views uint
+ has_param_view, diverged bool
+
+struct LoopEdges: cleanup_depth uint, brk, cont State, has_brk, has_cont bool
+
+struct SCtx:
+ sm *Sema
+ sum *safety_sum.SafetySum
+ sp *pool.Pool
+ nloc, self_vid, fid, defer_base uint
+ is_param Vec<byte>
+ with_has Vec<byte>
+ with_roots Vec<WithRoot>
+ lid_name Vec<str>
+ seen_owned Vec<byte>
+ cp_strs Vec<str>
+ cp_map map.StrMap
+ esc_ret, in_trust, fn_has_mem, skip_send, warn_leaks, names_built, has_rd bool
+ loops Vec<LoopEdges>
+ iter_own, idx_own, match_own Vec<uint>
+ cleanups Vec<Cleanup>
+ cl_paths Vec<CPath>
+ cl_vids Vec<uint>
+ ret_snap RetSnap
+ owned Vec<OwnedItem>
+ seen_e114, seen_e122, seen_e123, seen_e130, seen_e131, seen_e132, seen_e134 map.U64Map
+ spool Vec<State>
+ al_grps, al_muts Vec<PlaceBorrow>
+ al_reads, al_arena Vec<PlaceKey>
+ al_paths Vec<str>
+ c_bp, c_ap, c_obs, c_obn, c_oas, c_oan, tmp_u Vec<uint>
+ c_segs Vec<str>
+ tmp_own OwnPair
+ born Vec<uint>; lseq, cloop uint
+
+own_new() OwnPair: OwnPair{b=vec.new<uint>() a=vec.new<uint>()}
+own_close(o *OwnPair) uses alloc { o.b.close(); o.a.close() }
+
+own_clone(o *OwnPair) OwnPair uses alloc:
+ r = OwnPair{b=vec.with_cap<uint>(o.b.len) a=vec.with_cap<uint>(o.a.len)}
+ for i..o.b.len: r.b.push(o.b[i])
+ for i..o.a.len: r.a.push(o.a[i])
+ r
+
+state_new(nloc uint) State uses alloc:
+ f = vec.with_cap<byte>(nloc)
+ for _i..nloc: f.push(0)
+ State{flags=f cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<uint>()}
+
+state_close(st *State) uses alloc:
+ st.independent.close(); st.flags.close(); st.cpaths.close(); st.dpaths.close(); st.borrows.close(); st.arena.close(); st.glob_alias.close(); st.inv_own.close()
+
+_copy_pod<T>(dst *Vec<T>, src *Vec<T>) uses alloc:
+ dst.clear(); n = src.len
+ if n == 0: return
+ if dst.cap < n: dst.reserve(n)
+ trust { memcpy(dst.ptr as *byte, src.ptr as const *byte, n * T.size); dst.len = n }
+
+state_reset_copy(dst *State, src *State) uses alloc:
+ n = src.flags.len
+ if n == 0 { if dst.flags.len > 0: dst.flags.clear() }
+ else:
+  if dst.flags.cap < n { dst.flags.clear(); dst.flags.reserve(n) }
+  trust { memcpy(dst.flags.ptr, src.flags.ptr, n); dst.flags.len = n }
+ if src.cpaths.len > 0: _copy_pod<CPath>(&dst.cpaths, &src.cpaths) elif dst.cpaths.len > 0: dst.cpaths.clear()
+ if src.dpaths.len > 0: _copy_pod<CPath>(&dst.dpaths, &src.dpaths) elif dst.dpaths.len > 0: dst.dpaths.clear()
+ if src.borrows.len > 0: _copy_pod<BEdge>(&dst.borrows, &src.borrows) elif dst.borrows.len > 0: dst.borrows.clear()
+ if src.independent.len>0: _copy_pod<Storage>(&dst.independent,&src.independent) elif dst.independent.len>0: dst.independent.clear()
+ if src.arena.len > 0: _copy_pod<BEdge>(&dst.arena, &src.arena) elif dst.arena.len > 0: dst.arena.clear()
+ if src.glob_alias.len > 0: _copy_pod<BEdge>(&dst.glob_alias, &src.glob_alias) elif dst.glob_alias.len > 0: dst.glob_alias.clear()
+ if src.inv_own.len > 0: _copy_pod<uint>(&dst.inv_own, &src.inv_own) elif dst.inv_own.len > 0: dst.inv_own.clear()
+ dst.has_param_view=src.has_param_view; dst.param_views=src.param_views; dst.diverged = src.diverged
+
+pop_loop(v *Vec<LoopEdges>) LoopEdges uses alloc:
+ assert(v.len > 0)
+ v.truncate(v.len - 1)
+ res = LoopEdges{cleanup_depth=0 brk=state_new(0) cont=state_new(0) has_brk=false has_cont=false}
+ trust { memcpy((&res) as *byte, (&v.ptr[v.len]) as *byte, LoopEdges.size) }
+ res
+
+path_covers(sh, lg str) bool:
+ if sh.len == 0: return true
+ if lg.len < sh.len || !str.starts_with(lg, sh): return false
+ lg.len == sh.len || lg[sh.len] == '.' || lg[sh.len] == '['
+
+paths_overlap(a, b str) bool:
+ if a.len <= b.len: path_covers(a, b) else: path_covers(b, a)
+
+state_set_inv(st *State, lid, own uint, overwrite bool) bool uses alloc:
+ if lid==NO: return false
+ while st.inv_own.len<=lid: st.inv_own.push(NO)
+ if overwrite || st.inv_own[lid] == NO:
+  ch = st.inv_own[lid] != own
+  st.inv_own[lid] = own
+  return ch
+ false
+
+// A join with an unprojected or different incoming field widens to the whole root.
+merge_edge(v *Vec<BEdge>, e BEdge) bool uses alloc:
+ for i..v.len:
+  if v[i].src!=e.src || v[i].own!=e.own: continue
+  if v[i].field==0 || v[i].field==e.field: return false
+  v[i].field=0
+  return true
+ v.push(e)
+ true
+
+state_add_edge(v *Vec<BEdge>, src, own uint) bool uses alloc: merge_edge(v,BEdge{src=src own=own})
+
+state_clear_edges(v *Vec<BEdge>, lid uint):
+ if v.len == 0: return
+ w = 0
+ for i..v.len { if v[i].src != lid { v[w] = v[i]; w++ } }
+ v.truncate(w)
+
+_or_flags(dp *byte, sp *byte, n uint) bool uses mem:
+ ch = false; i = 0
+ while i + 8 <= n:
+  dw = *((dp + i) as *uint); nw = dw | (*((sp + i) as *uint) & 0x0f0f0f0f0f0f0f0f)
+  if nw != dw { *((dp + i) as *uint) = nw; ch = true }
+  i += 8
+ while i < n:
+  nf = dp[i] | (sp[i] & FL_FLOW)
+  if nf != dp[i] { dp[i] = nf; ch = true }
+  i++
+ ch
+
+state_union_chg(dst *State, src *State) bool uses alloc:
+ ch = safety_field.merge_storage(dst,src); n = dst.flags.len
+ if n > 0 && src.flags.len >= n:
+  trust { if _or_flags(dst.flags.ptr, src.flags.ptr, n): ch = true }
+ if src.cpaths.len > 0:
+  for i..src.cpaths.len:
+   cp = src.cpaths[i]; has = false
+   for j..dst.cpaths.len { if dst.cpaths[j].vid == cp.vid && dst.cpaths[j].pid == cp.pid { has = true; break } }
+   if !has { dst.cpaths.push(cp); ch = true }
+ if src.borrows.len > 0:
+  for i..src.borrows.len:
+   e = src.borrows[i]
+   if merge_edge(&dst.borrows, e) { if e.src < n { dst.flags[e.src] = dst.flags[e.src] | FL_EDGED }; ch = true }
+ if src.arena.len > 0:
+  for i..src.arena.len:
+   e = src.arena[i]
+   if state_add_edge(&dst.arena, e.src, e.own) { if e.src < n { dst.flags[e.src] = dst.flags[e.src] | FL_EDGED }; ch = true }
+ if src.glob_alias.len > 0:
+  for i..src.glob_alias.len:
+   e = src.glob_alias[i]
+   if state_add_edge(&dst.glob_alias, e.src, e.own) { if e.src < n { dst.flags[e.src] = dst.flags[e.src] | FL_EDGED }; ch = true }
+ for i..src.inv_own.len:
+  if src.inv_own[i] != NO && state_set_inv(dst, i, src.inv_own[i], false): ch = true
+ ch
+
+state_edge_union(dst *State, has *bool, src *State) uses alloc:
+ if !*has { *has = true; state_reset_copy(dst, src) }
+ else: _=state_union_chg(dst, src)
+
+loop_edge(sc *SCtx, is_brk bool, st *State) uses alloc:
+ if sc.loops.len == 0: return
+ i = sc.loops.len - 1
+ if is_brk:
+  if !sc.loops[i].has_brk { nb = safety_defer.state_take_clone(sc, st); sc.loops[i].brk = nb; sc.loops[i].has_brk = true }
+  else: _=state_union_chg(&sc.loops[i].brk, st)
+ elif !sc.loops[i].has_cont { nc = safety_defer.state_take_clone(sc, st); sc.loops[i].cont = nc; sc.loops[i].has_cont = true }
+ else: _=state_union_chg(&sc.loops[i].cont, st)
+
+state_bind_ref(st *State, vid uint, is_esc, is_pa bool, o *OwnPair) uses alloc:
+ if vid >= st.flags.len: return
+ safety_field.forget_storage(st,vid)
+ fl = st.flags[vid]; had_e = (fl & FL_EDGED) != 0
+ nf = fl & (~(FL_FLOW | FL_EDGED))
+ if is_esc: nf = nf | FL_ALIAS
+ if is_pa: nf = nf | FL_PAL
+ if o.b.len > 0 || o.a.len > 0: nf = nf | FL_EDGED
+ st.flags[vid] = nf
+ if st.cpaths.len > 0:
+  w = 0
+  for i..st.cpaths.len { if st.cpaths[i].vid != vid { st.cpaths[w] = st.cpaths[i]; w++ } }
+  st.cpaths.truncate(w)
+ if vid < st.inv_own.len: st.inv_own[vid] = NO
+ if had_e { state_clear_edges(&st.borrows, vid); state_clear_edges(&st.arena, vid); state_clear_edges(&st.glob_alias, vid) }
+ for i..o.b.len: st.borrows.push(BEdge{src=vid own=o.b[i]})
+ for i..o.a.len: st.arena.push(BEdge{src=vid own=o.a[i]})
+
+state_bind(st *State, vid uint, is_esc, is_pa bool, own OwnPair) uses alloc:
+ o = own; state_bind_ref(st, vid, is_esc, is_pa, &o); own_close(&o)
+
+state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint) uses alloc:
+ if vid >= st.flags.len: return
+ sm = sc.sm; vty = if val != NO && val < sm.einfo.len: sm.einfo[val].ty else: NO
+ no_own = val == NO || !(vty < sm.ty_flags.len && (sm.ty_flags[vty] & 1) != 0)
+ if !no_own:
+  cur = val; d = 0
+  while cur != NO && d < 16:
+   ex = &sm.ctx.exprs[cur]; k = ex.kind
+   if k <= EK_NONE { no_own = true; break }
+   if k == EK_IDENT:
+    ei = &sm.einfo[cur]; rk = ei.rk
+    if rk == RK_LOCAL { if ei.iface_impl == NO && ei.r1 < st.flags.len && (st.flags[ei.r1] & FL_EDGED) == 0 { no_own = true } }
+    elif rk != RK_SELF: no_own = true
+    break
+   if k == EK_FIELD { if ex.s.len == 3 && ex.s == "ptr" { break }; if ex.s.len == 3 && ex.s == "len" { no_own = true; break }; cur = ex.a; d++; continue }
+   if k == EK_INDEX || k == EK_TRY { cur = ex.a; d++; continue }
+   if k == EK_CAST { cur = ex.b; d++; continue }
+   if k == EK_CALL { cei = &sm.einfo[ex.a]; if (cei.rk == RK_FN || cei.rk == RK_METHOD) && sc.sum.ret_b[cei.r1] == 0 && sc.sum.ret_a[cei.r1] == 0 { no_own = true } }
+   break
+ if no_own:
+  fl = st.flags[vid]
+  if (fl & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0 { nf = fl & (~FL_FLOW); if is_esc { nf = nf | FL_ALIAS }; if is_pa { nf = nf | FL_PAL }; st.flags[vid] = nf; return }
+  e = own_new(); state_bind_ref(st, vid, is_esc, is_pa, &e); return
+ o = own_new()
+ trust { memcpy((&o) as *byte, (&sc.tmp_own) as const *byte, OwnPair.size); memzero((&sc.tmp_own) as *byte, OwnPair.size) }
+ o.b.clear(); o.a.clear()
+ safety_borrow.collect_owners(sc, val, st, &o)
+ state_bind_ref(st, vid, is_esc, is_pa, &o)
+ if o.a.len==0:
+  if o.b.len>0: safety_field.bind_storage(sc,st,vid,val)
+  for i..o.b.len:
+   f=safety_field.borrow(sc,st,val,o.b[i])
+   if f>0: st.borrows[st.borrows.len-o.b.len+i].field=f
+ trust { memcpy((&sc.tmp_own) as *byte, (&o) as const *byte, OwnPair.size); memzero((&o) as *byte, OwnPair.size) }
+
+state_add_borrow(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if state_add_edge(&st.borrows, vid, own) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
+state_add_arena(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if state_add_edge(&st.arena, vid, own) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
+
+state_add_owners(st *State, vid uint, own *OwnPair) uses alloc:
+ if vid >= st.flags.len: return
+ if own.b.len == 0 && own.a.len == 0: return
+ safety_field.forget_storage(st,vid)
+ for i..own.b.len: _=state_add_edge(&st.borrows, vid, own.b[i])
+ for i..own.a.len: _=state_add_edge(&st.arena, vid, own.a[i])
+ st.flags[vid] = st.flags[vid] | FL_EDGED
+
+intern_cpath(sc *SCtx, path str) uint uses alloc mem:
+ if id = sc.cp_map.get(path): return id
+ id = sc.cp_strs.len; s = sc.sp.dup(path); sc.cp_strs.push(s); sc.cp_map.set(s, id); id
+
+state_is_path_closed(sc *SCtx, st *State, vid uint, path str) bool:
+ if vid < st.flags.len && (st.flags[vid] & FL_CLOSED) != 0: return true
+ for i..st.cpaths.len:
+  cp = st.cpaths[i]
+  if cp.vid == vid && paths_overlap(sc.cp_strs[cp.pid], path): return true
+ false
+
+state_mark_path_closed(sc *SCtx, st *State, vid uint, path str) uses alloc mem:
+ if vid >= st.flags.len: return
+ if path.len == 0 { st.flags[vid] = st.flags[vid] | FL_CLOSED; return }
+ pid = intern_cpath(sc, path)
+ for i..st.cpaths.len:
+  if st.cpaths[i].vid == vid && st.cpaths[i].pid == pid: return
+ st.cpaths.push(CPath{vid=vid pid=pid})
+
+state_is_path_deferred(sc *SCtx, st *State, vid uint, path str) bool:
+ if path.len == 0 && vid < st.flags.len && (st.flags[vid] & FL_DEFER) != 0: return true
+ for i..st.dpaths.len:
+  dp = st.dpaths[i]
+  if dp.vid == vid && paths_overlap(sc.cp_strs[dp.pid], path): return true
+ false
+
+state_add_dpath(sc *SCtx, st *State, vid uint, path str) uint uses alloc mem:
+ if vid >= st.flags.len: return NO
+ pid = intern_cpath(sc, path)
+ for i..st.dpaths.len { if st.dpaths[i].vid == vid && st.dpaths[i].pid == pid { return NO } }
+ st.dpaths.push(CPath{vid=vid pid=pid}); pid
+
+state_rem_dpath(st *State, vid, pid uint):
+ w = 0
+ for i..st.dpaths.len { dp = st.dpaths[i]; if !(dp.vid == vid && dp.pid == pid) { st.dpaths[w] = dp; w++ } }
+ st.dpaths.truncate(w)
+
+state_revive_path(sc *SCtx, st *State, vid uint, path str):
+ if vid >= st.flags.len: return
+ if path.len == 0:
+  st.flags[vid] = st.flags[vid] & (~FL_CLOSED)
+  if st.cpaths.len > 0:
+   w = 0
+   for i..st.cpaths.len:
+    if st.cpaths[i].vid != vid { st.cpaths[w] = st.cpaths[i]; w++ }
+   st.cpaths.truncate(w)
+ elif st.cpaths.len > 0:
+  w = 0
+  for i..st.cpaths.len:
+   cp = st.cpaths[i]
+   if !(cp.vid == vid && path_covers(path, sc.cp_strs[cp.pid])) { st.cpaths[w] = cp; w++ }
+  st.cpaths.truncate(w)
+
+save_rd(st *State) Vec<byte> uses alloc { r = vec.with_cap<byte>(st.flags.len); for i..st.flags.len { r.push(st.flags[i] & FL_RD) }; r }
+restore_rd(st *State, saved *Vec<byte>) { n = if st.flags.len < saved.len: st.flags.len else: saved.len; for i..n { st.flags[i] = (st.flags[i] & (~FL_RD)) | saved[i] } }
+has_any_rd(st *State) bool { if st.dpaths.len > 0 { return true }; for i..st.flags.len { if (st.flags[i] & FL_RD) != 0 { return true } }; false }
+save_dp(st *State) Vec<CPath> uses alloc { r = vec.with_cap<CPath>(st.dpaths.len); for i..st.dpaths.len { r.push(st.dpaths[i]) }; r }
+restore_dp(st *State, saved *Vec<CPath>) uses alloc { st.dpaths.clear(); for i..saved.len { st.dpaths.push(saved[i]) } }
+
+saturate_state(sc *SCtx, st *State) uses alloc:
+ st.independent.clear()
+ for v..sc.nloc:
+  if v < st.flags.len: st.flags[v] = st.flags[v] | FL_ALIAS
+ for i..st.borrows.len: _=state_set_inv(st, st.borrows[i].src, st.borrows[i].own, false)
+ for i..st.arena.len: _=state_set_inv(st, st.arena[i].src, st.arena[i].own, false)
+
+new_sctx(sm *Sema, sum *safety_sum.SafetySum, sp *pool.Pool) SCtx uses alloc mem:
+ SCtx{sm=sm sum=sum sp=sp nloc=0 self_vid=NO fid=NO defer_base=0 is_param=vec.new<byte>() with_has=vec.new<byte>() with_roots=vec.new<WithRoot>() lid_name=vec.new<str>() seen_owned=vec.new<byte>() cp_strs=vec.new<str>() cp_map=map.str_new() esc_ret=false in_trust=false fn_has_mem=false skip_send=true warn_leaks=false names_built=false has_rd=false loops=vec.new<LoopEdges>() iter_own=vec.new<uint>() idx_own=vec.new<uint>() match_own=vec.new<uint>() cleanups=vec.new<Cleanup>() cl_paths=vec.new<CPath>() cl_vids=vec.new<uint>() ret_snap=RetSnap{has=false fi=0 ln=0 col=0 eid=0 own=own_new() vids=vec.new<uint>()} owned=vec.new<OwnedItem>() seen_e114=map.u64_new() seen_e122=map.u64_new() seen_e123=map.u64_new() seen_e130=map.u64_new() seen_e131=map.u64_new() seen_e132=map.u64_new() seen_e134=map.u64_new() spool=vec.new<State>() al_grps=vec.new<PlaceBorrow>() al_muts=vec.new<PlaceBorrow>() al_reads=vec.new<PlaceKey>() al_arena=vec.new<PlaceKey>() al_paths=vec.new<str>() c_bp=vec.new<uint>() c_ap=vec.new<uint>() c_obs=vec.new<uint>() c_obn=vec.new<uint>() c_oas=vec.new<uint>() c_oan=vec.new<uint>() tmp_u=vec.new<uint>() c_segs=vec.new<str>() tmp_own=own_new() born=vec.new<uint>() lseq=0 cloop=0}
+
+close_sctx(sc *SCtx) uses alloc:
+ while sc.loops.len > 0 { le = pop_loop(&sc.loops); state_close(&le.brk); state_close(&le.cont) }
+ while sc.spool.len > 0 { sp_ = safety_defer.pop_state(&sc.spool); state_close(&sp_) }
+ sc.spool.close(); sc.al_grps.close(); sc.al_muts.close(); sc.al_reads.close(); sc.al_arena.close(); sc.al_paths.close()
+ sc.c_bp.close(); sc.c_ap.close(); sc.c_obs.close(); sc.c_obn.close(); sc.c_oas.close(); sc.c_oan.close(); sc.tmp_u.close(); sc.c_segs.close(); own_close(&sc.tmp_own); sc.born.close()
+ sc.is_param.close(); sc.with_has.close(); sc.with_roots.close(); sc.lid_name.close(); sc.seen_owned.close(); sc.cp_strs.close(); sc.cp_map.close()
+ sc.loops.close(); sc.iter_own.close(); sc.idx_own.close(); sc.match_own.close(); sc.cleanups.close(); sc.cl_paths.close(); sc.cl_vids.close()
+ own_close(&sc.ret_snap.own); sc.ret_snap.vids.close(); sc.owned.close()
+ sc.seen_e114.close(); sc.seen_e122.close(); sc.seen_e123.close(); sc.seen_e130.close()
+ sc.seen_e131.close(); sc.seen_e132.close(); sc.seen_e134.close()
+
+lname(sc *SCtx, vid uint) str uses alloc:
+ if vid != NO && vid == sc.self_vid: return "self"
+ if !sc.names_built && sc.fid != NO:
+  sc.names_built = true
+  while sc.lid_name.len < sc.nloc: sc.lid_name.push("")
+  f = sc.sm.fns[sc.fid]
+  for pi..f.par_n { if pi < sc.nloc { sc.lid_name[pi] = sc.sm.fparams[f.par_s + pi].name } }
+  safety_borrow.build_lid_names(sc, f)
+ if vid < sc.lid_name.len && sc.lid_name[vid].len > 0: sc.lid_name[vid] else: "?"
+
+with_vid(sc *SCtx, wlid uint) uint:
+ if wlid < sc.with_has.len && sc.with_has[wlid] != 0 && sc.with_roots[wlid].vid != NO: return sc.with_roots[wlid].vid
+ wlid
+
+emit_e122(sc *SCtx, fi, ln, col uint, msg str) uses alloc mem io { if set_has_add(&sc.seen_e122, (fi << 36) ^ (ln << 12) ^ col) { err_code(sc.sm.ctx, "E122", fi, ln, col, msg) } }
+emit_e123(sc *SCtx, eid, fi, ln, col uint, msg str) uses alloc mem io { if set_has_add(&sc.seen_e123, eid) { err_code(sc.sm.ctx, "E123", fi, ln, col, msg) } }
+emit_e130(sc *SCtx, key, fi, ln, col uint, msg str) uses alloc mem io { if set_has_add(&sc.seen_e130, key) { err_code(sc.sm.ctx, "E130", fi, ln, col, msg) } }
+emit_e132(sc *SCtx, key, fi, ln, col uint, msg str) uses alloc mem io { if set_has_add(&sc.seen_e132, key) { err_code(sc.sm.ctx, "E132", fi, ln, col, msg) } }
+
+invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint) uses alloc mem io:
+ _invalidate_field(sc,st,own,skip,key,fi,ln,col,0)
+
+_invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint) uses alloc mem io:
+ safety_field.forget_storage(st,own)
+ if sc.match_own.len > 0 && has_u(&sc.match_own, own):
+  emit_e123(sc, key, fi, ln, col, "cannot move or mutate an owning payload through an enum pointer"); return
+ if sc.idx_own.len > 0 && has_u(&sc.idx_own, own):
+  nm = lname(sc, own); emit_e132(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while indexing it") })
+ if sc.iter_own.len > 0 && has_u(&sc.iter_own, own):
+  nm = lname(sc, own); emit_e130(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while iterating over it") })
+ for i..st.borrows.len:
+  e = st.borrows[i]
+  if field!=0 && e.field!=0 && field!=e.field { if e.own==own && own<64 && e.field==safety_field.PARAM_VEC { st.param_views|=1<<own }; continue }
+  if e.src != own && e.src != skip && e.own == own: _=state_set_inv(st, e.src, own, true)
+
+invalidate_arena_owner_skip(st *State, own, skip uint) uses alloc:
+ for i..st.arena.len:
+  e = st.arena[i]
+  if e.src != own && e.src != skip && e.own == own: _=state_set_inv(st, e.src, own, true)
+
+invalidate_arena_owner(st *State, own uint) uses alloc: invalidate_arena_owner_skip(st, own, NO)
+
+invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col uint) uses alloc mem io:
+ if st.has_param_view && (expand || (v<st.flags.len && (st.flags[v]&FL_PAL)!=0)): safety_field.invalidate_param_views(st,v)
+ if expand && st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
+  m = sc.tmp_u.len
+  for i..st.borrows.len { if st.borrows[i].src == v: sc.tmp_u.push(st.borrows[i].own) }
+  for i in m..sc.tmp_u.len: invalidate_owner(sc, st, sc.tmp_u[i], v, key, fi, ln, col)
+  sc.tmp_u.truncate(m)
+ invalidate_owner(sc, st, v, NO, key, fi, ln, col)
+
+invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint) uses alloc mem io:
+ if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0: return
+ sm = sc.sm; cur = target; derefed = false; via_idx = false; d = 0
+ field=safety_field.slot(sc,st,target)
+ if field!=0:
+  _invalidate_field(sc,st,sm.einfo[sm.ctx.exprs[target].a].r1,NO,key,fi,ln,col,field)
+  return
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ei = &sm.einfo[cur]; rk = ei.rk
+  if rk == RK_SELF_FIELD || rk == RK_SELF:
+   safety_field.invalidate_param_views(st,NO)
+   if sc.self_vid != NO: invalidate_owner(sc, st, sc.self_vid, NO, key, fi, ln, col)
+   return
+  if rk == RK_WITH_FIELD { safety_field.invalidate_param_views(st,NO); v = with_vid(sc, ei.r1); invalidate_vid_deep(sc, st, v, derefed, key, fi, ln, col); return }
+  ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_IDENT:
+   if rk == RK_LOCAL { r1 = ei.r1; ty = ei.ty; invalidate_vid_deep(sc, st, r1, derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty)), key, fi, ln, col) }
+   elif ex.s!="_": safety_field.invalidate_param_views(st,NO)
+   return
+  if k == EK_DEREF { derefed = true; cur = ex.a }
+  elif k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { derefed = true }; cur = ex.a }
+  elif k == EK_INDEX:
+   bt = sm.einfo[ex.a].ty; bk = sm.tys[bt].kind
+   if bk == K_PTR || bk == K_SLICE || bk == K_BYTES: derefed = true
+   via_idx = true; cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_ADDROF: cur = ex.a
+  elif k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { fv = sm.ctx.lfields[eb + i].val; if contains_mut_ptr0(sm, sm.einfo[fv].ty) { invalidate_target(sc, st, fv, key, fi, ln, col) } }; return }
+  elif k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { ev = sm.ctx.ids[ea + i]; if contains_mut_ptr0(sm, sm.einfo[ev].ty) { invalidate_target(sc, st, ev, key, fi, ln, col) } }; return }
+  else { safety_field.invalidate_param_views(st,NO); ow = safety_borrow.expr_owners(sc, target, st); for i..ow.b.len { invalidate_owner(sc, st, ow.b[i], NO, key, fi, ln, col) }; own_close(&ow); return }
+  d++
+
+invalidate_target_arena(sc *SCtx, st *State, target uint) uses alloc:
+ if st.arena.len == 0: return
+ owns = vec.new<uint>(); safety_borrow.collect_place_owners(sc, target, st, &owns)
+ ow = safety_borrow.expr_owners(sc, target, st)
+ for i..ow.b.len: push_u_uniq(&owns, ow.b[i])
+ own_close(&ow)
+ for i..owns.len: invalidate_arena_owner(st, owns[i])
+ owns.close()
+
+_tail_globals(sc *SCtx, s, n uint, st *State, out *Vec<uint>) uses alloc:
+ if n == 0: return
+ ls = &sc.sm.ctx.stmts[sc.sm.ctx.ids[s + n - 1]]
+ if ls.kind == SK_EXPR { a = ls.a; expr_globals(sc, a, st, out) }
+
+expr_globals(sc *SCtx, eid uint, st *State, out *Vec<uint>) uses alloc:
+ if sc.sm.globals.len == 0: return
+ sm = sc.sm; ctx = sm.ctx; id = eid
+ while id != NO:
+  ei = &sm.einfo[id]
+  if ei.rk == RK_GLOBAL { push_u_uniq(out, ei.r1); return }
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k <= EK_NONE: return
+  if k == EK_IDENT:
+   if ei.rk == RK_LOCAL && st.glob_alias.len > 0:
+    v = ei.r1
+    if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
+     for i..st.glob_alias.len { if st.glob_alias[i].src == v { push_u_uniq(out, st.glob_alias[i].own) } }
+   return
+  if k == EK_ADDROF || k == EK_TRY || k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_DEREF { id = ex.a; continue }
+  if k == EK_CAST { id = ex.b; continue }
+  if k == EK_COALESCE { ea = ex.a; eb = ex.b; expr_globals(sc, ea, st, out); id = eb; continue }
+  if k == EK_BINARY { if ex.a == BO_ADD || ex.a == BO_SUB { eb = ex.b; ec = ex.c; expr_globals(sc, eb, st, out); id = ec; continue }; return }
+  if k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { expr_globals(sc, ctx.ids[ea + i], st, out) }; return }
+  if k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { expr_globals(sc, ctx.lfields[eb + i].val, st, out) }; return }
+  if k == EK_IF:
+   d = &ctx.ifs[ex.a]; ts = d.th_s; tn = d.th_n; es = d.eb_s; en = d.eb_n; ls_ = d.el_s; ln_ = d.el_n
+   _tail_globals(sc, ts, tn, st, out); _tail_globals(sc, es, en, st, out)
+   for i..ln_ { el = &ctx.elifs[ls_ + i]; bs = el.b_s; bn = el.b_n; _tail_globals(sc, bs, bn, st, out) }
+   return
+  if k == EK_MATCH { eb = ex.b; ec = ex.c; for i..ec { ar = &ctx.arms[eb + i]; bs = ar.b_s; bn = ar.b_n; _tail_globals(sc, bs, bn, st, out) }; return }
+  if k == EK_CATCH { ea = ex.a; eb = ex.b; ec = ex.c; expr_globals(sc, ea, st, out); for i..ec { ca = &ctx.carms[eb + i]; bs = ca.b_s; bn = ca.b_n; _tail_globals(sc, bs, bn, st, out) }; return }
+  if k == EK_TRUST { ea = ex.a; eb = ex.b; _tail_globals(sc, ea, eb, st, out) }
+  return
+
+bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
+ if vid >= st.flags.len: return
+ sm = sc.sm; vty = if val != NO && val < sm.einfo.len: sm.einfo[val].ty else: NO
+ if sm.globals.len == 0 || !(vty < sm.ty_flags.len && (sm.ty_flags[vty] & 1) != 0):
+  if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)
+  return
+ if st.glob_alias.len == 0 && val < sm.ctx.exprs.len && sm.ctx.exprs[val].kind == EK_IDENT && sm.einfo[val].rk != RK_GLOBAL: return
+ gs = vec.new<uint>(); expr_globals(sc, val, st, &gs)
+ if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)
+ if gs.len > 0 { for i..gs.len { st.glob_alias.push(BEdge{src=vid own=gs[i]}) }; st.flags[vid] = st.flags[vid] | FL_EDGED }
+ gs.close()
+
+local_root_vid(sm *Sema, id uint) uint:
+ cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ex = &sm.ctx.exprs[cur]; k = ex.kind; ea = ex.a
+  if k == EK_IDENT: return if is_local_expr(sm, cur): sm.einfo[cur].r1 else: NO
+  if k == EK_FIELD && sm.tys[sm.einfo[ea].ty].kind == K_STRUCT: cur = ea
+  elif k == EK_INDEX:
+   bt = sm.einfo[ea].ty
+   if sm.tys[bt].kind == K_ARRAY || sm.vec_buf_elem(bt) != NO: cur = ea else: return NO
+  elif k == EK_ADDROF: cur = ea
+  elif k == EK_CAST: cur = ex.b
+  else: return NO
+  d++
+ NO

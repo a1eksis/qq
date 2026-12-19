@@ -1,0 +1,456 @@
+/// Pure-`.qq` reference interpreter runtime: flat sandboxed memory, allocator, fds, and builtins.
+
+import ast.*; import tys.*
+MEM_BASE = 0x10000000
+MEM_SIZE = 16777216
+STACK_LIM = 0x10001000
+STACK_TOP = 0x10200000
+GLOB_BASE = 0x10200000
+MEM_END = 0x11000000
+STEP_LIMIT = 50000000
+MAX_DEPTH = 1024
+MAX_OUT = 4194304
+MAX_FDS = 64
+MAX_SLEEP_NS = 10000000000
+RO_PAD = 524288
+
+// Flow control tags
+FL_NONE = 0; FL_RET = 1; FL_FAIL = 2; FL_BREAK = 3; FL_CONT = 4; FL_TRAP = 5; FL_EXIT = 6
+
+// Trap codes
+TRAP_ASSERT = 0x01; TRAP_REQ = 0x02; TRAP_ENS = 0x03; TRAP_TRAP = 0x04; TRAP_BOUNDS = 0x05
+TRAP_DIV0 = 0x10; TRAP_UNHANDLED = 0x11; TRAP_OOM = 0x12; TRAP_UNSUP = 0x1f
+TRAP_MEM = 0x20; TRAP_STACK = 0x21; TRAP_LIMIT = 0x22; TRAP_CALL = 0x23; TRAP_DENIED = 0x24
+
+struct Cleanup: is_use, is_ptr bool, s, n, off, cfid uint
+struct Chunk: off, len, cap uint, live bool
+
+struct Vm:
+ sm *Sema
+ mem *byte
+ sp, fp, hp, heap_start, ro_start, ro_hp, ro_end, call_depth, next_sync uint
+ allow_os,redirect bool
+ steps, max_steps uint
+ flow, code, err_tag, ret_val uint
+ cur_fn, lay_s, self_slot uint
+ glob_off, ca_off, argv_p, argv_n Vec<uint>
+ chunks Vec<Chunk>
+ heap_live Vec<byte>
+ ro_map map.StrMap
+ fds, socks Vec<int>
+ fn_lay_s, fn_lay_n, fn_lay_sz, lay_offs, astack Vec<uint>
+ addr_taken Vec<byte>
+ clean Vec<Cleanup>
+ stdout, stderr Buf
+
+is_scalar(sm *Sema, ty uint) bool:
+ if ty == NO || ty == T_ERR || ty == T_VOID || ty == T_BOOL: return true
+ t = sm.tys[ty]
+ if t.kind == K_INT || t.kind == K_FLOAT || t.kind == K_PTR || t.kind == K_FNPTR: return true
+ t.kind == K_ENUM && !sm.enums[t.a].is_tagged
+
+has_sret(sm *Sema, ty uint) bool: !is_scalar(sm, ty) && ty != T_VOID
+trap(vm *Vm, c uint) { if vm.flow == FL_NONE { vm.flow = FL_TRAP; vm.code = c } }
+step_n(vm *Vm, n uint) { if n > vm.max_steps || vm.steps > vm.max_steps - n { vm.steps = vm.max_steps; trap(vm, TRAP_LIMIT) } else { vm.steps += n } }
+step(vm *Vm) { step_n(vm, 1) }
+loc_addr(vm *Vm, lid uint) uint: vm.fp + vm.lay_offs[vm.lay_s + lid]
+
+mem_r(vm *Vm, addr, n uint) *byte uses mem:
+ if n == 0: return vm.mem
+ if addr < STACK_LIM || addr > MEM_END || n > MEM_END - addr { trap(vm, TRAP_MEM); return 0 as *byte }
+ interp_mem.check_live(vm, addr, n)
+ if vm.flow != FL_NONE: return 0 as *byte
+ (vm.mem as uint + (addr - MEM_BASE)) as *byte
+
+mem_w(vm *Vm, addr, n uint) *byte uses mem:
+ p = mem_r(vm, addr, n)
+ if vm.flow != FL_NONE || n == 0: return p
+ if vm.ro_end > vm.ro_start && addr < vm.ro_end && addr + n > vm.ro_start { trap(vm, TRAP_MEM); return 0 as *byte }
+ p
+
+mem_str(vm *Vm, addr, n uint) str uses mem:
+ if n == 0: return ""
+ p = mem_r(vm, addr, n)
+ if vm.flow != FL_NONE: return ""
+ p[0..n] as str
+
+mem_copy(vm *Vm, dst, src, n uint) uses mem:
+ step_n(vm, 1 + (n >> 6))
+ if vm.flow != FL_NONE || n == 0: return
+ dp = mem_w(vm, dst, n); sp = mem_r(vm, src, n)
+ if vm.flow == FL_NONE: memcpy(dp, sp, n)
+
+mem_zero(vm *Vm, dst, n uint) uses mem:
+ step_n(vm, 1 + (n >> 6))
+ if vm.flow != FL_NONE || n == 0: return
+ dp = mem_w(vm, dst, n)
+ if vm.flow == FL_NONE: memzero(dp, n)
+
+rd_u64(vm *Vm, addr uint) uint uses mem:
+ p = mem_r(vm, addr, 8)
+ if vm.flow != FL_NONE: return 0
+ v = 0; memcpy(&v as *byte, p, 8); v
+
+wr_u64(vm *Vm, addr, v uint) uses mem:
+ p = mem_w(vm, addr, 8)
+ if vm.flow != FL_NONE: return
+ x = v; memcpy(p, &x as *byte, 8)
+
+rd_u8(vm *Vm, addr uint) uint uses mem:
+ p = mem_r(vm, addr, 1)
+ if vm.flow != FL_NONE: return 0
+ p[0] as uint
+
+wr_u8(vm *Vm, addr, v uint) uses mem:
+ p = mem_w(vm, addr, 1)
+ if vm.flow != FL_NONE: return
+ p[0] = (v & 0xff) as byte
+
+norm_val(sm *Sema, v, ty uint) uint:
+ t = sm.tys[ty]
+ if t.kind == K_BOOL: return if v != 0: 1 else: 0
+ if t.kind == K_INT:
+  if t.a == 8: return if t.flag: ((v as i8) as int) as uint else: v & 0xff
+  if t.a == 16: return if t.flag: ((v as i16) as int) as uint else: v & 0xffff
+  if t.a == 32: return if t.flag: ((v as i32) as int) as uint else: v & 0xffffffff
+ v
+
+rd_scalar(vm *Vm, addr, ty uint) uint uses mem:
+ sz = vm.sm.ty_size(ty)
+ if sz == 0: return 0
+ p = mem_r(vm, addr, sz)
+ if vm.flow != FL_NONE: return 0
+ v = 0; memcpy(&v as *byte, p, sz)
+ norm_val(vm.sm, v, ty)
+
+wr_scalar(vm *Vm, addr, ty, v uint) uses mem:
+ sz = vm.sm.ty_size(ty)
+ if sz == 0: return
+ p = mem_w(vm, addr, sz)
+ if vm.flow != FL_NONE: return
+ x = v; memcpy(p, &x as *byte, sz)
+
+sp_alloc(vm *Vm, sz, al uint) uint:
+ a = if al < 8: 8 elif al > 16: 16 else: al
+ s = if sz == 0: 8 else: sz
+ if s > vm.sp || vm.sp - s < STACK_LIM { trap(vm, TRAP_STACK); return STACK_LIM }
+ ns = (vm.sp - s) & (0 - a)
+ if ns < STACK_LIM { trap(vm, TRAP_STACK); return STACK_LIM }
+ vm.sp = ns; ns
+
+vm_bump(vm *Vm, sz, al uint) uint:
+ a = if al < 1: 1 else: al
+ if a - 1 > MEM_END || vm.hp > MEM_END - (a - 1) { trap(vm, TRAP_OOM); return 0 }
+ base = pool.align_u(vm.hp, a)
+ if sz > MEM_END - base { trap(vm, TRAP_OOM); return 0 }
+ vm.hp = base + sz; base
+
+intern_ro(vm *Vm, s str) uint uses alloc mem:
+ if s.len == 0: return 0
+ if off = vm.ro_map.get(s): return off
+ if s.len >= MEM_SIZE { trap(vm, TRAP_OOM); return 0 }
+ need = s.len + 1; p = 0
+ if need <= vm.ro_end - vm.ro_hp { p = vm.ro_hp; vm.ro_hp += need }
+ else { trap(vm, TRAP_LIMIT); return 0 }
+ if vm.flow != FL_NONE: return 0
+ dp = mem_r(vm, p, need)
+ if vm.flow != FL_NONE: return 0
+ memcpy(dp, s.ptr, s.len); dp[s.len] = 0
+ vm.ro_map.set(s, p); p
+
+vm_new(sm *Sema, argv []str, allow_os bool) Vm uses alloc mem:
+ raw = alloc(MEM_SIZE); memzero(raw, MEM_SIZE)
+ vm = Vm{
+  sm=sm mem=raw sp=STACK_TOP fp=STACK_TOP hp=GLOB_BASE heap_start=MEM_END ro_start=GLOB_BASE ro_hp=GLOB_BASE ro_end=GLOB_BASE call_depth=0 next_sync=1
+  allow_os=allow_os
+  steps=0 max_steps=STEP_LIMIT flow=FL_NONE code=0 err_tag=0 ret_val=0 cur_fn=NO lay_s=0 self_slot=0
+  glob_off=vec.with_cap<uint>(sm.globals.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len) argv_p=vec.with_cap<uint>(argv.len) argv_n=vec.with_cap<uint>(argv.len)
+  chunks=vec.new<Chunk>() heap_live=vec.new<byte>()
+  ro_map=map.str_new() fds=vec.new<int>() socks=vec.new<int>()
+  fn_lay_s=vec.with_cap<uint>(sm.fns.len) fn_lay_n=vec.with_cap<uint>(sm.fns.len) fn_lay_sz=vec.with_cap<uint>(sm.fns.len)
+  lay_offs=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.with_cap<byte>(sm.fns.len) clean=vec.new<Cleanup>()
+  stdout=str.buf_new() stderr=str.buf_new()
+ }
+ for _i..sm.fns.len { vm.fn_lay_s.push(NO); vm.fn_lay_n.push(0); vm.fn_lay_sz.push(0); vm.addr_taken.push(0) }
+ for ei..sm.einfo.len { if (sm.einfo[ei].rk == RK_FNVAL || sm.einfo[ei].rk == RK_CLOSURE) && sm.einfo[ei].r1 < vm.addr_taken.len { vm.addr_taken[sm.einfo[ei].r1] = 1 } }
+ goff = 0; lim = MEM_END - GLOB_BASE
+ for gi..sm.globals.len:
+  gt = sm.globals[gi].ty; al = sm.ty_align(gt); a = if al < 1: 1 else: al; sz = sm.ty_size(gt)
+  if a - 1 > lim || goff > lim - (a - 1) { trap(&vm, TRAP_OOM); return vm }
+  goff = pool.align_u(goff, a); vm.glob_off.push(goff)
+  if sz > lim - goff { trap(&vm, TRAP_OOM); return vm }
+  goff += sz
+ if goff > lim - 15 { trap(&vm, TRAP_OOM); return vm }
+ vm.hp = pool.align_u(GLOB_BASE + goff, 16); vm.ro_start = vm.hp
+ for ci..sm.const_arrs.len:
+  ca = sm.const_arrs[ci]
+  gp = vm_bump(&vm, if ca.byte_n == 0: 1 else: ca.byte_n, ca.align)
+  if vm.flow != FL_NONE: break
+  if ca.byte_n > 0: memcpy(mem_r(&vm, gp, ca.byte_n), (sm.const_bytes.ptr as uint + ca.byte_s) as const *byte, ca.byte_n)
+  vm.ca_off.push(gp)
+ for i..argv.len:
+  s = argv[i]
+  if s.len >= MEM_SIZE { trap(&vm, TRAP_OOM); break }
+  gp = vm_bump(&vm, s.len + 1, 1)
+  if vm.flow != FL_NONE: break
+  dp = mem_r(&vm, gp, s.len + 1)
+  if s.len > 0: memcpy(dp, s.ptr, s.len)
+  dp[s.len] = 0; vm.argv_p.push(gp); vm.argv_n.push(s.len)
+ vm.ro_hp = vm.hp
+ rem = if MEM_END > vm.hp: MEM_END - vm.hp else: 0
+ pad = if rem > RO_PAD + 65536: RO_PAD elif rem > 32: rem >> 2 else: 0
+ re = pool.align_u(vm.ro_hp + pad, 16)
+ vm.ro_end = if re <= MEM_END: re else: vm.ro_hp
+ vm.hp = vm.ro_end; vm.heap_start = vm.ro_end
+ vm
+
+/// Releases VM memory, tables, and any open guest fds (caller takes ownership of stdout/stderr).
+vm_close(vm *Vm) uses alloc io mem:
+ for i..vm.fds.len:
+  if vm.fds[i] >= 0: _=close_fd(vm.fds[i])
+ interp_net.close_all_socks(vm)
+ free(vm.mem)
+ vm.glob_off.close(); vm.ca_off.close(); vm.argv_p.close(); vm.argv_n.close(); vm.ro_map.close(); vm.fds.close(); vm.socks.close()
+ vm.fn_lay_s.close(); vm.fn_lay_n.close(); vm.fn_lay_sz.close(); vm.lay_offs.close()
+ vm.astack.close(); vm.addr_taken.close(); vm.clean.close(); vm.chunks.close(); vm.heap_live.close()
+
+/// Formats IEEE-754 f64 bits matching C `printf("%.15g", v)`.
+push_f64_g15(b *Buf, bits uint) uses alloc mem:
+ neg = (bits >> 63) != 0; eb = (bits >> 52) & 0x7ff; fb = bits & 0xfffffffffffff
+ if eb == 0x7ff { b.push(if fb != 0: "nan" elif neg: "-inf" else: "inf"); return }
+ if neg: b.push_byte('-')
+ if eb == 0 && fb == 0 { b.push_byte('0'); return }
+ bv = bits & 0x7fffffffffffffff; x = load(&bv as *f64); e10 int = 0
+ while x >= 1e16 { x /= 1e16; e10 += 16 }
+ while x >= 1e4 { x /= 1e4; e10 += 4 }
+ while x >= 10.0 { x /= 10.0; e10 += 1 }
+ while x < 1e-16 { x *= 1e16; e10 -= 16 }
+ while x < 1e-4 { x *= 1e4; e10 -= 4 }
+ while x < 1.0 { x *= 10.0; e10 -= 1 }
+ m = (x * 1e14 + 0.5) as uint
+ if m >= 1000000000000000 { m = 100000000000000; e10 += 1 }
+ digs byte[16]; i = 15
+ while i > 0 { i--; digs[i] = ('0' as uint + m % 10) as byte; m /= 10 }
+ ln = 15
+ while ln > 1 && digs[ln - 1] == '0': ln--
+ if e10 < -4 || e10 >= 15:
+  b.push_byte(digs[0])
+  if ln > 1 { b.push_byte('.'); for j in 1..ln: b.push_byte(digs[j]) }
+  b.push_byte('e'); b.push_byte(if e10 < 0: '-' else: '+')
+  ae = if e10 < 0: (0 - (e10 as uint)) else: (e10 as uint)
+  if ae < 10: b.push_byte('0')
+  b.push_u64(ae); return
+ if e10 < 0:
+  b.push("0."); z = (0 - (e10 as uint)) - 1
+  for _j..z: b.push_byte('0')
+  for j..ln: b.push_byte(digs[j])
+  return
+ il = (e10 as uint) + 1
+ if il >= ln { for j..ln: b.push_byte(digs[j]); for _j..(il - ln): b.push_byte('0') }
+ else { for j..il: b.push_byte(digs[j]); b.push_byte('.'); for j in il..ln: b.push_byte(digs[j]) }
+
+str_eq_g(vm *Vm, p1, n1, p2, n2 uint) bool uses mem:
+ if n1 != n2: return false
+ step_n(vm, 1 + (n1 >> 6))
+ if vm.flow != FL_NONE: return false
+ if n1 == 0: return true
+ a = mem_r(vm, p1, n1); b = mem_r(vm, p2, n2)
+ if vm.flow != FL_NONE: return false
+ for i..n1 { if a[i] != b[i]: return false }
+ true
+
+rd_gstr(vm *Vm, sa uint) str uses mem { p = rd_u64(vm, sa); n = rd_u64(vm, sa + 8); if vm.flow != FL_NONE: return ""; mem_str(vm, p, n) }
+_get_fd(vm *Vm, gfd uint) int { if gfd < 3 || gfd - 3 >= vm.fds.len: return -1; vm.fds[gfd - 3] }
+
+_ret_opt_str(vm *Vm, opt ?str, dst uint, free_host bool) uint:
+ d = if dst != NO: dst else: sp_alloc(vm, 24, 8)
+ if s = opt:
+  if vm.flow != FL_NONE { if free_host && s.ptr as uint != 0: free(s.ptr as *byte); return 0 }
+  if s.len >= MEM_SIZE { trap(vm, TRAP_OOM); if free_host && s.ptr as uint != 0 { free(s.ptr as *byte) }; return 0 }
+  gp = interp_mem.vm_alloc(vm, s.len + 1)
+  if vm.flow != FL_NONE { if free_host && s.ptr as uint != 0 { free(s.ptr as *byte) }; return 0 }
+  if s.len > 0:
+   dp = mem_w(vm, gp, s.len)
+   if vm.flow != FL_NONE { if free_host && s.ptr as uint != 0 { free(s.ptr as *byte) }; return 0 }
+   memcpy(dp, s.ptr, s.len)
+  wr_u8(vm, gp + s.len, 0); wr_u64(vm, d, gp); wr_u64(vm, d + 8, s.len); wr_u8(vm, d + 16, 1)
+  if free_host && s.ptr as uint != 0: free(s.ptr as *byte)
+ else { if vm.flow == FL_NONE { wr_u64(vm, d, 0); wr_u64(vm, d + 8, 0); wr_u8(vm, d + 16, 0) } }
+ d
+
+// Keep child logs off the JSON stream. All arguments stay separate from the script.
+exec_child(args []str,redirect bool) int uses alloc io:
+ if !redirect: return os.exec(args)
+ if args.len==0||str.starts_with(args[0],"-"): return -1
+ use av=vec.with_cap<str>(args.len+4)
+ av.push("/bin/sh"); av.push("-c"); av.push("exec \"$@\" >&2"); av.push("qq-test")
+ for a in args: av.push(a)
+ os.exec(av.as_slice())
+
+_bi_run_proc(vm *Vm, ptrs, lens, argc uint) uint:
+ if argc == 0 || argc > 65536: return (-1 as int) as uint
+ _=mem_r(vm, ptrs, argc * 8); _=mem_r(vm, lens, argc * 8)
+ if vm.flow != FL_NONE: return 0
+ use args=vec.with_cap<str>(argc)
+ for i..argc:
+  step(vm); if vm.flow!=FL_NONE: return 0
+  gp=rd_u64(vm,ptrs+i*8); gn=rd_u64(vm,lens+i*8)
+  arg_s=mem_str(vm,gp,gn)
+  if vm.flow!=FL_NONE: return 0
+  args.push(arg_s)
+ exec_child(args.as_slice(),vm.redirect) as uint
+
+_push_out(vm *Vm, is_err bool, s str, nl bool):
+ need = s.len + (if nl: 1 else: 0)
+ cur = if is_err: vm.stderr.len else: vm.stdout.len
+ if need > MAX_OUT || cur > MAX_OUT - need { trap(vm, TRAP_LIMIT); return }
+ if is_err { vm.stderr.push(s); if nl { vm.stderr.push_byte('\n') } }
+ else { vm.stdout.push(s); if nl { vm.stdout.push_byte('\n') } }
+
+req_os(vm *Vm) bool:
+ if !vm.allow_os { trap(vm, TRAP_DENIED); return false }
+ true
+
+call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst uint) uint uses alloc mem io sync:
+ if bid == BI_PUTS || bid == BI_EPUTS:
+  s = rd_gstr(vm, a0)
+  if vm.flow == FL_NONE: _push_out(vm, bid == BI_EPUTS, s, true)
+  return 0
+ if bid == BI_PRINT_U || bid == BI_PRINT_I || bid == BI_PRINT_F:
+  if vm.stdout.len + 64 > MAX_OUT { trap(vm, TRAP_LIMIT); return 0 }
+  if bid == BI_PRINT_U: vm.stdout.push_u64(a0)
+  elif bid == BI_PRINT_I: vm.stdout.push_i64(a0 as int)
+  else: push_f64_g15(&vm.stdout, a0)
+  vm.stdout.push_byte('\n'); return 0
+ if bid == BI_ALLOC: return interp_mem.vm_alloc(vm, a0)
+ if bid == BI_REALLOC: return interp_mem.vm_realloc(vm, a0, a1)
+ if bid == BI_FREE { interp_mem.vm_free(vm, a0); return 0 }
+ if bid == BI_MEMZERO { mem_zero(vm, a0, a1); return 0 }
+ if bid == BI_MEMCPY { mem_copy(vm, a0, a1, a2); return 0 }
+ if bid == BI_ASSERT { if a0 == 0: trap(vm, TRAP_ASSERT); return 0 }
+ if bid == BI_TRAP { trap(vm, TRAP_TRAP); return 0 }
+ if bid == BI_EXIT { vm.flow = FL_EXIT; vm.code = a0; return 0 }
+ if bid == BI_ALIGN_UP: return if a1 <= 1: a0 else: (a0 + a1 - 1) & (0 - a1)
+ if bid == BI_WRITE_FD:
+  if a0 == 1 || a0 == 2:
+   s = mem_str(vm, a1, a2)
+   if vm.flow == FL_NONE: _push_out(vm, a0 == 2, s, false)
+   return if vm.flow == FL_NONE: a2 else: 0
+  if !req_os(vm): return 0
+  p = mem_r(vm, a1, a2); if vm.flow != FL_NONE: return 0
+  if a0 >= interp_net.SOCK_FD_BASE: return interp_net.sock_write(vm, a0, p, a2)
+  hfd = _get_fd(vm, a0); if hfd < 0: return (-1 as int) as uint
+  return if a2 == 0: 0 else: (write_fd(hfd, p, a2) as uint)
+ if bid == BI_READ_FD:
+  if !req_os(vm): return 0
+  p = mem_w(vm, a1, a2); if vm.flow != FL_NONE: return 0
+  if a0 >= interp_net.SOCK_FD_BASE: return interp_net.sock_read(vm, a0, p, a2)
+  hfd = _get_fd(vm, a0); if hfd < 0: return (-1 as int) as uint
+  return if a2 == 0: 0 else: (read_fd(hfd, p, a2) as uint)
+ if bid == BI_OPEN_FD:
+  if !req_os(vm): return 0
+  slot = NO
+  for i..vm.fds.len { if vm.fds[i] < 0 { slot = i; break } }
+  if slot == NO && vm.fds.len >= MAX_FDS { trap(vm, TRAP_LIMIT); return (-1 as int) as uint }
+  s = rd_gstr(vm, a0); if vm.flow != FL_NONE: return 0
+  if a1 > 4: return (-1 as int) as uint
+  hfd = open_fd(s, a1, a2); if hfd < 0: return (-1 as int) as uint
+  if slot != NO { vm.fds[slot] = hfd; return 3 + slot }
+  gfd = 3 + vm.fds.len; vm.fds.push(hfd); return gfd
+ if bid == BI_CLOSE_FD:
+  if !req_os(vm): return 0
+  if a0 >= interp_net.SOCK_FD_BASE: return interp_net.sock_close(vm, a0)
+  hfd = _get_fd(vm, a0); if hfd < 0: return (-1 as int) as uint
+  vm.fds[a0 - 3] = -1; return close_fd(hfd) as uint
+ if bid == BI_FILE_SIZE { if !req_os(vm) { return 0 }; hfd = _get_fd(vm, a0); return if hfd < 0: ((-1 as int) as uint) else: (file_size(hfd) as uint) }
+ if bid == BI_FILE_EXISTS { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow == FL_NONE && file_exists(s): 1 else: 0 }
+ if bid == BI_REMOVE_FILE { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (remove_file(s) as uint) }
+ if bid == BI_MKDIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (mkdir(s) as uint) }
+ if bid == BI_CHMOD_EXEC { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (chmod_exec(s) as uint) }
+ if bid == BI_PATH_KIND { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (sys_path_kind(s) as uint) }
+ if bid == BI_REMOVE_DIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (sys_rmdir(s) as uint) }
+ if bid == BI_RENAME { if !req_os(vm) { return 0 }; s0 = rd_gstr(vm, a0); s1 = rd_gstr(vm, a1); return if vm.flow != FL_NONE: 0 else: (sys_rename(s0, s1) as uint) }
+ if bid == BI_GETENV { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, getenv(s), dst, false) }
+ if bid == BI_READ_DIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, sys_read_dir(s), dst, true) }
+ if bid == BI_REALPATH { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, sys_realpath(s), dst, true) }
+ if bid == BI_ARGS_LEN: return vm.argv_p.len
+ if bid == BI_ARG:
+  d = if dst != NO: dst else: sp_alloc(vm, 16, 8)
+  if vm.flow != FL_NONE: return 0
+  if a0 < vm.argv_p.len { wr_u64(vm, d, vm.argv_p[a0]); wr_u64(vm, d + 8, vm.argv_n[a0]) }
+  else { wr_u64(vm, d, 0); wr_u64(vm, d + 8, 0) }
+  return d
+ if bid == BI_RUN_PROC { if !req_os(vm) { return 0 }; return _bi_run_proc(vm, a0, a1, a2) }
+ if bid == BI_CLOCK_NS { if !req_os(vm) { return 0 }; return clock_ns() }
+ if bid == BI_GETPID { if !req_os(vm) { return 0 }; return sys_getpid() }
+ if bid == BI_CPU_COUNT { if !req_os(vm) { return 0 }; return cpu_count() }
+ if bid == BI_SLEEP_NS:
+  if !req_os(vm): return 0
+  if a0 > MAX_SLEEP_NS { trap(vm, TRAP_LIMIT); return 0 }
+  sleep_ns(a0); return 0
+ if bid == BI_AT_LOAD: return rd_u64(vm, a0)
+ if bid == BI_AT_STORE { wr_u64(vm, a0, a1); return 0 }
+ if bid >= BI_AT_ADD && bid <= BI_AT_CAS:
+  old = rd_u64(vm, a0); if vm.flow != FL_NONE: return 0
+  nv = if bid == BI_AT_ADD: old + a1 elif bid == BI_AT_SUB: old - a1 elif bid == BI_AT_XCHG: a1 elif old == a1: a2 else: old
+  wr_u64(vm, a0, nv); return old
+ if bid == BI_MU_NEW || bid == BI_CV_NEW { h = vm.next_sync; vm.next_sync++; return h }
+ if bid == BI_MU_FREE || bid == BI_MU_LOCK || bid == BI_MU_UNLOCK || bid == BI_CV_FREE || bid == BI_CV_SIG || bid == BI_CV_BCAST: return 0
+ if bid == BI_CRC32_U8: return _crc32_n(a0, a1 & 0xff, 8)
+ if bid == BI_CRC32_U32: return _crc32_n(a0, a1 & 0xffffffff, 32)
+ if bid == BI_CRC32_U64: return _crc32_n(a0, a1, 64)
+ if bid == BI_POPCNT: return _popcnt64(a0)
+ if bid == BI_CLZ: return _clz64(a0)
+ if bid == BI_CTZ: return _ctz64(a0)
+ if bid == BI_BSWAP32: return _bswap64(a0) >> 32
+ if bid == BI_BSWAP64: return _bswap64(a0)
+ if bid == BI_SYS_RANDOM: return _bi_sys_random(vm, a0, a1)
+ if bid == BI_SHA256_BLOCK { _bi_sha256(vm, a0, a1); return 0 }
+ trap(vm, TRAP_UNSUP); 0
+
+_crc32_n(c, v, bits uint) uint:
+ x = (c & 0xffffffff) ^ v
+ for _i..bits: x = (x >> 1) ^ (if (x & 1) != 0: 0xedb88320 else: 0)
+ x & 0xffffffff
+
+_popcnt64(x uint) uint:
+ c = 0; v = x
+ while v != 0 { v &= v - 1; c++ }
+ c
+
+_clz64(x uint) uint:
+ if x == 0: return 64
+ c = 0; v = x
+ while (v & 0x8000000000000000) == 0 { v <<= 1; c++ }
+ c
+
+_ctz64(x uint) uint:
+ if x == 0: return 64
+ c = 0; v = x
+ while (v & 1) == 0 { v >>= 1; c++ }
+ c
+
+_bswap64(x uint) uint:
+ r = 0; v = x
+ for _i..8 { r = (r << 8) | (v & 0xff); v >>= 8 }
+ r
+
+_bi_sys_random(vm *Vm, a0, a1 uint) uint uses mem io:
+ if !req_os(vm) || a1 == 0: return 0
+ dp = mem_w(vm, a0, a1); if vm.flow != FL_NONE: return 0
+ step_n(vm, 1 + (a1 >> 6)); if vm.flow != FL_NONE: return 0
+ fd = open_fd("/dev/urandom", 0, 0)
+ if fd < 0: return (-1 as int) as uint
+ got = 0
+ while got < a1:
+  step(vm); if vm.flow != FL_NONE { _=close_fd(fd); return 0 }
+  r = read_fd(fd, (dp as uint + got) as *byte, a1 - got)
+  if r <= 0 { _=close_fd(fd); return (-1 as int) as uint }
+  got += r as uint
+ _=close_fd(fd); 0
+
+_bi_sha256(vm *Vm, a0, a1 uint) uses mem:
+ step_n(vm, 64); if vm.flow != FL_NONE: return
+ sp = mem_w(vm, a0, 32); if vm.flow != FL_NONE: return
+ bp = mem_r(vm, a1, 64); if vm.flow != FL_NONE: return
+ a64_sha2.compress_block(sp, bp as const *byte)

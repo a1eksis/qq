@@ -1,0 +1,499 @@
+/// String inspection, RFC 3629 UTF-8 validation, overflow-checked parsing,
+/// hashing, and a growable `Buf` builder.
+
+import std/vec
+
+const _U64_MAX_DIV10 = 1844674407370955161
+const _U64_MAX_DIV100M = 184467440737
+const _I64_MAX_U = 0x7fff_ffff_ffff_ffff
+const _I64_MIN_MAG = 0x8000_0000_0000_0000
+const _U64_MAX = 0xffff_ffff_ffff_ffff
+const _SWAR_ONES = 0x0101_0101_0101_0101
+const _SWAR_HIGH = 0x8080_8080_8080_8080
+
+is_space(b byte) bool: b in ' ','\t','\r','\n'
+is_digit(b byte) bool: '0'<=b<='9'
+is_alpha(b byte) bool: ('a'<=b<='z')||('A'<=b<='Z')||b=='_'
+is_alnum(b byte) bool: is_alpha(b)||is_digit(b)
+is_hex(b byte) bool: is_digit(b)||('a'<=b<='f')||('A'<=b<='F')
+eq(a,b str) bool: a==b
+
+/// Lexicographic unsigned-byte comparison returning `-1`, `0`, or `1`.
+cmp(a,b str) int:
+ n=if a.len<b.len: a.len else: b.len
+ for i..n { if a[i]<b[i]: return -1; if a[i]>b[i]: return 1 }
+ if a.len<b.len: -1 elif a.len>b.len: 1 else: 0
+
+starts_with(s,pre str) bool: pre.len<=s.len&&s[0..pre.len]==pre
+ends_with(s,suf str) bool: suf.len<=s.len&&s[s.len-suf.len..]==suf
+strip_prefix(s,pre str) str: if starts_with(s,pre): s[pre.len..] else: s
+strip_suffix(s,suf str) str: if ends_with(s,suf): s[0..s.len-suf.len] else: s
+
+eq_ignore_ascii(a,b str) bool:
+ if a.len!=b.len: return false
+ for i..a.len:
+  ca=a[i]; cb=b[i]
+  if 'A'<=ca<='Z': ca+=32
+  if 'A'<=cb<='Z': cb+=32
+  if ca!=cb: return false
+ true
+
+_u64_le(p const *byte,o uint) uint:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+
+_splat(ch byte) uint: (ch as uint)*_SWAR_ONES
+// Only the first set lane is exact. Reverse before subtraction for a last hit.
+_hits(x uint) uint: ((x-_SWAR_ONES)&(~x))&_SWAR_HIGH
+// After the first miss, prefer a mismatch distinct from the first byte for the next probe.
+_mismatch(h,q str,i uint) uint { d=1; while d+1<q.len&&(h[i+d]==q[d]||q[d]==q[0]) { d++ }; d }
+_skip_run(q str,pat uint) uint { i=q.len-1; while i>8&&trust { _u64_le(q.ptr,i-7) }==pat { i-=8 }; i }
+
+index_of_byte(s str,ch byte) ?uint:
+ i=0; n=s.len; pat=_splat(ch)
+ trust:
+  p=s.ptr; while n-i>=8:
+   m=_hits(_u64_le(p,i)^pat)
+   if m!=0: return i+(ctz(m)>>3)
+   i+=8
+  while i<n { if p[i]==ch: return i; i++ }
+ none
+
+last_index_of_byte(s str,ch byte) ?uint:
+ i=s.len; pat=_splat(ch)
+ while i>=8:
+  m=_hits(bswap64(trust { _u64_le(s.ptr,i-8) })^pat)
+  if m!=0: return i-1-(ctz(m)>>3)
+  i-=8
+ while i>0 { i--; if s[i]==ch: return i }
+ none
+
+// Use Two-Way once failed long comparisons total more than hay.len bytes.
+_two_way(h,q str,start uint,back bool) ?uint:
+ n=q.len; cut=0; period=1; step=1; h0=0; q0=0
+ if back { step=_U64_MAX; h0=h.len-1; q0=n-1 } // -1 stride in wrapping uint
+ // Maximal suffix in each lexicographic order. cut is the right half's start.
+ for rev..2:
+  a=0; b=0; k=1; p=1
+  while b+k<n:
+   x=q[q0+(b+k)*step]; y=q[q0+(a+k-1)*step]
+   if x==y { if k==p { b+=p; k=1 } else: k++ }
+   elif (x<y)==(rev==0) { b+=k; k=1; p=b+1-a }
+   else { b++; a=b; k=1; p=1 }
+  if a>=cut { cut=a; period=p }
+ keep=0; known=0; i=start; left=if back: n-period-cut else: 0
+ if q[left..left+cut]==q[left+period..left+period+cut]: keep=n-period
+ else { period=n-cut+1; period max=cut }
+ while i<=h.len-n:
+  k=if cut>known: cut else: known; while k<n&&h[h0+(i+k)*step]==q[q0+k*step]: k++
+  if k<n { i+=k+1-cut; known=0; continue }
+  k=cut; while k>known&&h[h0+(i+k-1)*step]==q[q0+(k-1)*step]: k--
+  if k<=known: return if back: h.len-n-i else: i
+  known=keep; i+=period
+ none
+
+/// Returns byte index of first occurrence of `needle` in `hay` (or `none`).
+find(hay,needle str) ?uint:
+ nl=needle.len; if nl==0 { return 0 }; if nl>hay.len: return none
+ if nl==1: return index_of_byte(hay,needle[0])
+ first=needle[0]; p0=_splat(first); span=if nl>=16: _skip_run(needle,p0) else: nl-1; while span>1&&needle[span]==first: span--
+ orig=span; p1=_splat(needle[span]); lim=hay.len-nl+1; i=0; cost=0
+ trust:
+  hp=hay.ptr; while lim-i>=8:
+   x=(_u64_le(hp,i)^p0)|(_u64_le(hp,i+span)^p1); m=_hits(x)
+   if m==0 { i+=8; continue }
+   i+=ctz(m)>>3; if nl==2||hay[i..i+nl]==needle: return i
+   if nl>=64&&cost>=lim: return _two_way(hay,needle,i+1,false)
+   span=if cost==0: _mismatch(hay,needle,i) else: orig; p1=_splat(needle[span])
+   cost+=nl; i++
+  while i<lim { if hp[i]==first&&hp[i+span]==needle[span]&&(nl==2||hay[i..i+nl]==needle): return i; i++ }
+ none
+
+contains(hay,needle str) bool: if _=find(hay,needle): true else: false
+split_once(s,sep str) ?(str,str) { i=find(s,sep)?; (s[0..i],s[i+sep.len..]) }
+rsplit_once(s,sep str) ?(str,str) { i=rfind(s,sep)?; (s[0..i],s[i+sep.len..]) }
+
+/// Returns byte index of last occurrence of `needle` in `hay` (or `none`).
+rfind(hay,needle str) ?uint:
+ nl=needle.len; if nl==0 { return hay.len }; if nl>hay.len: return none
+ if nl==1: return last_index_of_byte(hay,needle[0])
+ first=needle[0]; p0=_splat(first); span=if nl>=16: _skip_run(needle,p0) else: nl-1; while span>1&&needle[span]==first: span--
+ i=hay.len-nl+1; cost=0; if i>=64: i=1+last_index_of_byte(hay[span..span+i],needle[span])?
+ orig=span; p1=_splat(needle[span])
+ trust:
+  hp=hay.ptr; while i>=8:
+   x=(_u64_le(hp,i-8)^p0)|(_u64_le(hp,i-8+span)^p1); m=_hits(bswap64(x))
+   if m==0 { i-=8; continue }
+   i-=1+(ctz(m)>>3); if nl==2||hay[i..i+nl]==needle: return i
+   if nl>=64&&cost>hay.len-nl: return _two_way(hay,needle,hay.len-nl+1-i,true)
+   span=if cost==0: _mismatch(hay,needle,i) else: orig; p1=_splat(needle[span])
+   cost+=nl
+  while i>0 { i--; if hp[i]==first&&hp[i+span]==needle[span]&&(nl==2||hay[i..i+nl]==needle): return i }
+ none
+
+/// Counts non-overlapping occurrences of `needle` in `hay` (`hay.len + 1` for empty `needle`).
+count(hay,needle str) uint:
+ nl=needle.len; c=0; i=0; if nl==0: return if hay.len==_U64_MAX: _U64_MAX else: hay.len+1
+ if nl>1:
+  while find(hay[i..],needle) as off { c++; i+=off+nl; while hay.len-i>=nl&&hay[i..i+nl]==needle { c++; i+=nl } }
+  return c
+ // Clear high bits before adding, to count exact hits without cross-byte carries.
+ pat=_splat(needle[0]); low=~_SWAR_HIGH
+ while hay.len-i>=8:
+  x=trust { _u64_le(hay.ptr,i) }^pat; c+=popcnt(~(x|((x&low)+low))&_SWAR_HIGH); i+=8
+ while i<hay.len { if hay[i]==needle[0]: c++; i++ }
+ c
+
+trim_left(s str) str { lo=0; while lo<s.len&&is_space(s[lo]): lo++; s[lo..] }
+trim_right(s str) str { hi=s.len; while hi>0&&is_space(s[hi-1]): hi--; s[0..hi] }
+trim(s str) str: trim_right(trim_left(s))
+_is_cont(b byte) bool: (b&0xc0)==0x80
+
+/// Strict RFC 3629 UTF-8 validator (rejects overlongs, surrogates, > U+10FFFF,
+/// truncated sequences, and stray continuation bytes).
+is_utf8(s str) bool:
+ i=0; n=s.len
+ trust:
+  p=s.ptr as const *byte
+  while i<n:
+   b=p[i]
+   if b<0x80:
+    if n-i<8 { while i<n&&p[i]<0x80 { i++ }; continue }
+    m=_u64_le(p,i)&_SWAR_HIGH
+    if m==0:
+     while n-i>=32&&((_u64_le(p,i)|_u64_le(p,i+8)|_u64_le(p,i+16)|_u64_le(p,i+24))&_SWAR_HIGH)==0: i+=32
+     while n-i>=8 { m=_u64_le(p,i)&_SWAR_HIGH; if m!=0 { break }; i+=8 }
+     if m==0: continue
+    i+=ctz(m)>>3; b=p[i]
+   if b<0xc2||b>0xf4||n-i<2: return false
+   c=p[i+1]; if !_is_cont(c): return false
+   if b<0xe0: i+=2
+   elif n-i<3||!_is_cont(p[i+2]): return false
+   elif b<0xf0 { if (b==0xe0&&c<0xa0)||(b==0xed&&c>=0xa0): return false; i+=3 }
+   elif n-i<4||!_is_cont(p[i+3])||(b==0xf0&&c<0x90)||(b==0xf4&&c>=0x90): return false
+   else: i+=4
+ true
+
+/// 64-bit FNV-1a hash.
+hash(s str) { h=0xcbf29ce484222325; for b in s { h^=b; h*=0x100000001b3 }; h }
+
+_swar8(d uint) uint:
+ a=((d*2561)>>8)&0x00ff_00ff_00ff_00ff
+ ((((a*6553601)>>16)&0x0000_ffff_0000_ffff)*0x0000_2710_0000_0001)>>32
+
+/// Parses exactly eight decimal digits at offset i, without separators.
+read_digits8(s str,i uint) ?uint:
+ if i>s.len||s.len-i<8: return none
+ d=trust { _u64_le(s.ptr,i) }^0x3030_3030_3030_3030
+ if ((d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: none else: _swar8(d)
+
+_parse_u64_slow(p const *byte,n uint)!badint:
+ v=0; i=0; has_dig=false
+ while n-i>=8&&v<_U64_MAX_DIV100M:
+  d=_u64_le(p,i)^0x3030_3030_3030_3030
+  if ((d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: break
+  v=v*100000000+_swar8(d); has_dig=true; i+=8
+ while i<n:
+  b=p[i]; i++
+  if b=='_': continue
+  d=(b-'0') as uint; d<=9 else badint
+  v<_U64_MAX_DIV10||(v==_U64_MAX_DIV10&&d<=5) else badint
+  v=v*10+d; has_dig=true
+ has_dig else badint
+ v
+
+/// Parses an unsigned base-10 integer (allows `_` separators) with overflow check.
+parse_u64(s str)!badint:
+ n=s.len; n>0 else badint
+ trust:
+  p=s.ptr as const *byte
+  if n>19: return _parse_u64_slow(p,n)?
+  v=0; i=0
+  if n>=16:
+   d0=_u64_le(p,0)^0x3030_3030_3030_3030; d1=_u64_le(p,8)^0x3030_3030_3030_3030
+   if (((d0|(d0+0x0606_0606_0606_0606))|(d1|(d1+0x0606_0606_0606_0606)))&0xf0f0_f0f0_f0f0_f0f0)!=0: return _parse_u64_slow(p,n)?
+   v=_swar8(d0)*100000000+_swar8(d1)
+   if n==16: return v
+   i=16
+  elif n>=8:
+   d0=_u64_le(p,0)^0x3030_3030_3030_3030
+   if ((d0|(d0+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: return _parse_u64_slow(p,n)?
+   v=_swar8(d0)
+   if n==8: return v
+   i=8
+  else: return _parse_u64_slow(p,n)?
+  while i<n:
+   b=p[i]; d=(b-'0') as uint
+   if d<=9: v=v*10+d
+   elif b!='_': fail badint
+   i++
+  v
+
+/// Parses a signed base-10 integer with exact `i64::MIN..=i64::MAX` range check.
+parse_i64(s str) int!badint:
+ s.len>0 else badint; neg=s[0]=='-'; start=if neg: 1 else: 0
+ start<s.len else badint; u=parse_u64(s[start..])?
+ if neg { u<=_I64_MIN_MAG else badint; (0-u) as int }
+ else { u<=_I64_MAX_U else badint; u as int }
+
+/// Growable mutable byte/string builder.
+struct Buf: ptr *byte, len,cap uint
+buf_new() Buf: Buf{}
+_oom() uses alloc { p=trust { alloc(_U64_MAX) }; assert((p as uint)==0x10) }
+
+buf_with_cap(cap uint) Buf uses alloc:
+ if cap==0: return buf_new()
+ if cap>_I64_MAX_U: _oom()
+ Buf{=ptr=trust { alloc(cap) } cap}
+
+Buf.reserve(extra uint) uses alloc:
+ if extra>_U64_MAX-len: _oom()
+ need=len+extra
+ if need<=cap: return
+ nc=if cap<64: 64 elif cap>_I64_MAX_U: need else: cap*2
+ nc max=need
+ if nc>_I64_MAX_U: _oom()
+ ptr=trust { realloc(ptr,nc) }; cap=nc
+
+Buf.push_byte(b byte) uses alloc:
+ if len==cap: reserve(1)
+ trust { ptr[len]=b }; len++
+
+Buf.push(s str) uses alloc:
+ if s.len==0: return
+ assert(len<=cap)
+ pb=ptr as uint; sp=trust { s.ptr as uint }; off=sp-pb
+ aliased=pb!=0&&sp>=pb&&off<cap
+ if aliased: assert(off<=len&&s.len<=len-off)
+ if s.len>cap-len: reserve(s.len)
+ trust:
+  src=if aliased: (ptr+off) as const *byte else: s.ptr
+  memcpy(ptr+len,src,s.len)
+ len+=s.len
+
+const _POW10 uint[_]=[0,10,100,1000,10000,100000,1000000,10000000,100000000,1000000000,10000000000,100000000000,1000000000000,10000000000000,100000000000000,1000000000000000,10000000000000000,100000000000000000,1000000000000000000,10000000000000000000]
+// The fixed-point estimate matches floor(bits*log10(2)) for widths 0..64.
+digits10(v uint) uint { k=((64-clz(v))*1233)>>12; k+((v>=_POW10[k]) as uint) }
+/// Writes decimal digits into the tail of out and returns a borrowed slice.
+fmt_u64(v uint,out []byte) str req out.len>=digits10(v):
+ i=out.len
+ digits="00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+ while v>=1000:
+  r=v%10000; v/=10000; i-=4; a=(r/100)*2; b=(r%100)*2
+  out[i]=digits[a]; out[i+1]=digits[a+1]; out[i+2]=digits[b]; out[i+3]=digits[b+1]
+ while v>=10 { k=(v%100)*2; v/=100; i-=2; out[i]=digits[k]; out[i+1]=digits[k+1] }
+ if v!=0||i==out.len { i--; out[i]=('0' as uint+v) as byte }
+ out[i..] as str
+
+Buf.push_u64(v uint) uses alloc:
+ if v<100:
+  if v>=10 { t=(v*103)>>10; push_byte(('0' as uint+t) as byte); v-=t*10 }
+  push_byte(('0' as uint+v) as byte); return
+ n=digits10(v); if cap-len<n: reserve(n)
+ len+=n; _=fmt_u64(v,self[len-n..])
+
+Buf.push_i64(v int) uses alloc { if v<0 { push_byte('-'); push_u64(0-(v as uint)) } else: push_u64(v as uint) }
+Buf.push_hex(v uint) uses alloc: push_uint_fmt(v,1<<8)
+
+/// Formats unsigned integer `v` with packed `spec = (kind << 8) | width` (kind: 0=dec, 1=hex, 2=HEX, 3=bin).
+Buf.push_uint_fmt(v,spec uint) uses alloc:
+ kind=spec>>8; n=spec&255
+ if kind==0:
+  if n<=2 { if n==2&&v<10: push_byte('0'); push_u64(v); return }
+  d=digits10(v); n max=d; reserve(n); o=len; len+=n
+  for i..n-d: self[o+i]='0'
+  _=fmt_u64(v,self[o..]); return
+ dig=if kind==2: "0123456789ABCDEF" else: "0123456789abcdef"
+ step=if kind==3: 1 else: 4; mask=(1<<step)-1
+ n max=if kind==3: 64-clz(v|1) else: (67-clz(v|1))>>2
+ reserve(n); len+=n
+ trust { for i..n { ptr[len-1-i]=dig.ptr[v&mask]; v>>=step } }
+
+/// Formats signed integer `v` zero-padded to minimum total width `w` (including leading `-`).
+Buf.push_int_fmt(v int,w uint) uses alloc:
+ if v<0 { push_byte('-'); push_uint_fmt(0-(v as uint),if w>1: w-1 else: 0) }
+ else { push_uint_fmt(v as uint,w) }
+
+/// Appends `n` bytes from `data` as `2 * n` lowercase hexadecimal ASCII characters.
+Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem:
+ if n==0: return
+ if n>_I64_MAX_U: _oom()
+ pb=ptr as uint; dp=data as uint; off=dp-pb
+ aliased=pb!=0&&dp>=pb&&off<cap
+ if aliased: assert(off<=len&&n<=len-off)
+ reserve(n*2)
+ src=if aliased: (ptr+off) as const *byte else: data
+ hex="0123456789abcdef"; o=len
+ for i..n { b=src[i]; ptr[o]=hex[b>>4]; ptr[o+1]=hex[b&15]; o+=2 }
+ len=o
+
+Buf.as_str() str: if len==0: "" else: trust { ptr[..len] as str }
+
+/// Appends `s` escaped for a C11 double-quoted string literal (without quotes).
+Buf.push_esc_c(s str) uses alloc:
+ for b in s:
+  if b in '\\','"' { push_byte('\\'); push_byte(b) }
+  elif b in '\n','\r','\t' { push_byte('\\'); push_byte(if b=='\n': 'n' elif b=='\r': 'r' else: 't') }
+  elif 32<=b<=126: push_byte(b)
+  else { push_byte('\\'); push_byte('0'+(b>>6)); push_byte('0'+((b>>3)&7)); push_byte('0'+(b&7)) }
+
+/// Returns directory portion of a slash-separated path (or `"."`).
+path_dir(p str) str: if i=last_index_of_byte(p,'/'): (if i==0: "/" else: p[0..i]) else: "."
+
+/// Returns filename stem without directory or trailing `.qq`.
+path_stem(p str) str:
+ start=if i=last_index_of_byte(p,'/'): i+1 else: 0
+ strip_suffix(p[start..],".qq")
+
+Buf.push_bool(b bool) uses alloc: push(if b: "true" else: "false")
+Buf.push_buf(other const *Buf) uses alloc: push(other.as_str())
+Buf.push_f64(v f64) uses alloc:
+ bits=trust { x=v; load(&x as *uint) }
+ neg=(bits>>63)!=0; exp=(bits>>52)&0x7ff; frac=bits&0x000fffffffffffff
+ if exp==0x7ff { if frac!=0 { push("NaN"); return }; if neg { push_byte('-') }; push("inf"); return }
+ if neg { push_byte('-'); v=-v }
+ if v==0.0 { push_byte('0'); return }
+ e int=0; sci=v<0.0001||v>=1000000000000000.0
+ if sci:
+  while v>=1e16 { v/=1e16; e+=16 }
+  while v>=10.0 { v/=10.0; e+=1 }
+  while v<1e-16 { v*=1e16; e-=16 }
+  while v<1.0 { v*=10.0; e-=1 }
+ iv=v as uint; f6=((v-(iv as f64))*1000000.0+0.5) as uint
+ if f6>=1000000 { iv++; f6=0; if sci&&iv>=10 { iv=1; e+=1 } }
+ push_u64(iv)
+ if f6>0:
+  push_byte('.'); d byte[6]; i=6; x=f6
+  while i>0 { i--; d[i]=('0' as uint+x%10) as byte; x/=10 }
+  n=6; while n>0&&d[n-1]=='0': n--
+  for j..n: push_byte(d[j])
+ if sci { push_byte('e'); if e>=0 { push_byte('+') }; push_i64(e) }
+
+Buf.push_line(s str) uses alloc { push(s); push_byte('\n') }
+Buf.truncate(n uint): if n<len: len=n
+Buf.clear(): len=0
+Buf.close() uses alloc { if (ptr as uint)!=0 { trust { free(ptr); ptr=0 as *byte }; len=0; cap=0 } }
+
+_ascii_case(s str,low byte) Buf uses alloc:
+ out=buf_with_cap(s.len); out.len=s.len
+ for i,c in s: out[i]=if low<=c<=low+25: c^32 else: c
+ out
+
+to_lower(s str) Buf uses alloc: _ascii_case(s,'A')
+to_upper(s str) Buf uses alloc: _ascii_case(s,'a')
+
+/// Splits `s` on `ch`, returning at least one slice (e.g. `""` -> `[""]`).
+split_byte(s str,ch byte) vec.Vec<str> uses alloc:
+ out=vec.new<str>(); i=0
+ while index_of_byte(s[i..],ch) as off { out.push(s[i..i+off]); i+=off+1 }
+ out.push(s[i..]); out
+
+/// Streams each `ch`-delimited slice of `s` to `f` without allocation.
+split_each(s str,ch byte,f Fn(str) void):
+ i=0
+ while index_of_byte(s[i..],ch) as off { f(s[i..i+off]); i+=off+1 }
+ f(s[i..])
+
+/// Streams lines of `s` (stripping `\r\n` or `\n`, omitting trailing empty line) to `f` without allocation.
+lines_each(s str,f Fn(str) void):
+ i=0
+ while i<s.len:
+  end=if off=index_of_byte(s[i..],'\n'): i+off else: s.len
+  f(if end>i&&s[end-1]=='\r': s[i..end-1] else: s[i..end])
+  i=end+1
+
+join(parts []str,sep str) Buf uses alloc:
+ if parts.len==0: return buf_new()
+ gaps=parts.len-1
+ if gaps>0&&sep.len>_I64_MAX_U/gaps: _oom()
+ tot=gaps*sep.len
+ for p in parts { if p.len>_I64_MAX_U-tot: _oom(); tot+=p.len }
+ out=buf_with_cap(tot)
+ for i,p in parts { if i>0: out.push(sep); out.push(p) }
+ out
+
+/// Replaces all non-overlapping occurrences of `from` with `to` (returns copy if `from` is empty).
+replace_all(s,from,to str) Buf uses alloc:
+ out=buf_with_cap(s.len); i=0
+ if from.len>0: while find(s[i..],from) as off { out.push(s[i..i+off]); out.push(to); i+=off+from.len }
+ out.push(s[i..]); out
+
+repeat(s str,n uint) Buf uses alloc:
+ if s.len==0||n==0: return buf_new()
+ if n>_I64_MAX_U/s.len: _oom()
+ total=s.len*n; out=buf_with_cap(total); out.push(s)
+ // Disjoint prefix copies fit the reserved capacity.
+ while out.len<total:
+  rem=total-out.len; take=if rem<out.len: rem else: out.len
+  trust { memcpy(out.ptr+out.len,out.ptr,take) }
+  out.len+=take
+ out
+
+_bad_u64(s str) bool { ok=true; _=parse_u64(s) !_: ok=false; !ok }
+_bad_i64(s str) bool { ok=true; _=parse_i64(s) !_: ok=false; !ok }
+
+test "str helpers, parsing, and utf8":
+ assert(eq("abc","abc")&&!eq("abc","abd"))
+ assert(cmp("abc","abc")==0&&cmp("ab","abc")==-1&&cmp("b","a")==1)
+ assert(starts_with("hello.qq","hel")&&ends_with("hello.qq",".qq"))
+ assert((find("abcdef","cde") ?? 99)==2&&(find("abc","") ?? 99)==0)
+ assert((find("abc","z") ?? 99)==99&&(find("ab","abc") ?? 99)==99)
+ assert((rfind("bcddxxxxxx","bdd") ?? 99)==99&&(last_index_of_byte("bcxxxxxx",'b') ?? 99)==0)
+ assert(!contains("bcddxxxxxx","bdd")&&(find("bcddxxxxxxbdd","bdd") ?? 99)==10)
+ assert(contains("abcdef","cde")&&!contains("abcdef","xyz"))
+ use run=repeat("ab",128); use pat=repeat("ab",32); pat.push("bbab")
+ assert(!contains(run.as_str(),pat.as_str())&&(rfind(run.as_str(),pat.as_str()) ?? 999)==999)
+ run.push_buf(&pat); run.push_buf(&pat); run.push("abababab")
+ assert((find(run.as_str(),pat.as_str()) ?? 0)==256&&(rfind(run.as_str(),pat.as_str()) ?? 0)==324)
+ assert(trim_left("  hi \n")=="hi \n"&&trim_right("  hi \n")=="  hi"&&trim("  hi \n")=="hi")
+ assert((index_of_byte("abc",'b') ?? 9)==1&&(last_index_of_byte("aba",'a') ?? 9)==2)
+ assert(parse_u64("0")?==0&&parse_u64("1_234")?==1234)
+ assert(parse_u64("18446744073709551615")?==0xffff_ffff_ffff_ffff)
+ assert(_bad_u64("")&&_bad_u64("+")&&_bad_u64("-")&&_bad_u64("_")&&_bad_u64("12a"))
+ assert(_bad_u64("18446744073709551616")&&_bad_u64("99999999999999999999"))
+ assert(parse_i64("-99")?==-99&&parse_i64("0")?==0)
+ assert(parse_i64("9223372036854775807")?==(_I64_MAX_U as int))
+ assert(parse_i64("-9223372036854775808")?==(_I64_MIN_MAG as int))
+ assert(_bad_i64("")&&_bad_i64("+")&&_bad_i64("-")&&_bad_i64("-_")&&_bad_i64("1x"))
+ assert(_bad_i64("9223372036854775808")&&_bad_i64("-9223372036854775809"))
+ // RFC 3629 UTF-8 valid & invalid sequences.
+ assert(is_utf8("1234567🐧")&&!is_utf8("0123456789abcdef0123456789abcde\xf0\x9f\x90"))
+ assert(is_utf8("")&&is_utf8("hello ASCII 123"))
+ v2 byte[2]=[0xc3,0xa9]; v3 byte[3]=[0xe2,0x82,0xac]; v4 byte[4]=[0xf0,0x9f,0x98,0x80]; vmax byte[4]=[0xf4,0x8f,0xbf,0xbf]
+ assert(is_utf8(v2[0..2] as str)&&is_utf8(v3[0..3] as str)&&is_utf8(v4[0..4] as str)&&is_utf8(vmax[0..4] as str))
+ ov2 byte[2]=[0xc0,0xaf]; ov3 byte[3]=[0xe0,0x9f,0xbf]; ov4 byte[4]=[0xf0,0x8f,0xbf,0xbf]
+ sur byte[3]=[0xed,0xa0,0x80]; hi byte[4]=[0xf4,0x90,0x80,0x80]; cont byte[1]=[0x80]
+ assert(!is_utf8(ov2[0..2] as str)&&!is_utf8(ov3[0..3] as str)&&!is_utf8(ov4[0..4] as str)&&!is_utf8(sur[0..3] as str)&&!is_utf8(hi[0..4] as str)&&!is_utf8(cont[0..1] as str))
+ assert(!is_utf8(v2[0..1] as str)&&!is_utf8(v3[0..2] as str)&&!is_utf8(v4[0..3] as str))
+ use b=buf_new()
+ dec byte[21]; dec[0]='!'; assert(fmt_u64(_U64_MAX,dec)=="18446744073709551615"&&dec[0]=='!')
+ assert(digits10(0)==1&&digits10(9999)==4&&digits10(10000)==5&&digits10(_U64_MAX)==20)
+ b.push_u64(_U64_MAX); b.push_hex(0); assert(b.as_str()=="184467440737095516150"); b.clear()
+ b.push("x="); b.push_u64(42); b.push(" y="); b.push_i64(-7); b.push(" h=0x"); b.push_hex(0x2f); assert(b.as_str()=="x=42 y=-7 h=0x2f")
+ b.clear(); raw byte[3]=[0x00,0xab,0xff]; b.push_hex_bytes(raw.ptr,3); assert(b.as_str()=="00abff")
+ b.clear(); b.push_uint_fmt(7,2); b.push_uint_fmt(123,6); assert(b.as_str()=="07000123")
+ b.clear(); b.push_uint_fmt(0x2a,(1<<8)|4); b.push_byte(','); b.push_uint_fmt(0xdead,(2<<8)|6); b.push_byte(','); b.push_uint_fmt(5,(3<<8)|4); b.push_byte(','); b.push_int_fmt(-5,4)
+ assert(b.as_str()=="002a,00DEAD,0101,-005")
+ cnt=0; tot=0; split_each("a,,bc",',',|p| { cnt++; tot+=p.len }); assert(cnt==3&&tot==3)
+ lcnt=0; ltot=0; lines_each("hi\r\nworld\n",|ln| { lcnt++; ltot+=ln.len }); assert(lcnt==2&&ltot==7)
+ lcnt2=0; lines_each("",|_| { lcnt2++ }); assert(lcnt2==0)
+ assert(eq_ignore_ascii("AbC1","aBc1")&&!eq_ignore_ascii("ab","abc")&&!eq_ignore_ascii("ab","ac"))
+ assert(strip_prefix("pre_x","pre_")=="x"&&strip_prefix("x","pre_")=="x"&&strip_suffix("x.qq",".qq")=="x"&&strip_suffix("x",".qq")=="x")
+ assert((rfind("ababa","aba") ?? 99)==2&&(rfind("abc","") ?? 99)==3&&(rfind("abc","z") ?? 99)==99&&count("ababa","aba")==1&&count("aaaa","aa")==2&&count("ab","")==3)
+ use tl=to_lower("Hi!Z"); use tu=to_upper("Hi!a"); assert(tl.as_str()=="hi!z"&&tu.as_str()=="HI!A")
+ use sp=split_byte("a,,b,",','); assert(sp.len==4&&sp.get(0)=="a"&&sp.get(1)==""&&sp.get(2)=="b"&&sp.get(3)=="")
+ use jn=join(sp.as_slice(),"-"); use rp=replace_all("a-b-c","-","=="); use rp0=replace_all("abc","","x"); use rep=repeat("ab",3); use bl=buf_new(); bl.push_line("hi")
+ assert(jn.as_str()=="a--b-"&&rp.as_str()=="a==b==c"&&rp0.as_str()=="abc"&&rep.as_str()=="ababab"&&bl.as_str()=="hi\n")
+ use fb=buf_new(); fb.push_bool(true); fb.push_byte(','); fb.push_f64(3.5); fb.push_byte(','); fb.push_f64(-0.0); fb.push_byte(','); fb.push_f64(1e20)
+ assert(fb.as_str()=="true,3.5,-0,1e+20")
+ if kv=split_once("a=b=c","=") { k,v=kv; assert(k=="a"&&v=="b=c") } else: assert(false)
+ if pq=rsplit_once("a/b/c","/") { p,q=pq; assert(p=="a/b"&&q=="c") } else: assert(false)
+ if _=split_once("abc",":"): assert(false)
+ assert(parse_u64("12345678")?==12345678&&parse_u64("00000001")?==1&&parse_u64("99999999")?==99999999&&parse_u64("123456789")?==123456789&&parse_u64("0000000000000000000012345678")?==12345678)
+ assert(parse_u64("12345678_90123456")?==1234567890123456&&_bad_u64("1234567a")&&_bad_u64("1234567/")&&_bad_u64("1234567:"))
+ assert((find("aaaaaaaaaaaaab","aab") ?? 99)==11&&(find("0123456789abcdef","89") ?? 99)==8&&(find("0123456789abcdef","ef") ?? 99)==14)
+ assert((find("0123456789abcdef","0123456789abcdef") ?? 99)==0&&(find("0123456789abcdef","0123456789abcdeg") ?? 99)==99)
+ assert(is_utf8("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+ ec=buf_new(); ec_raw byte[4]=[0x00,0x0b,'F',0xff]; ec.push_esc_c(ec_raw[0..4] as str)
+ assert(ec.as_str()=="\\000\\013F\\377"); ec.close()
+ hb=buf_with_cap(3); hb.push("ABC"); trust { hb.push_hex_bytes(hb.ptr,hb.len) }
+ assert(hb.as_str()=="ABC414243"); hb.close()

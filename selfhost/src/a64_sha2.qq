@@ -1,0 +1,111 @@
+/// ARMv8-A+SHA2 single-block SHA-256 leaf thunk (`x0 = st`, `x1 = blk`), shared `K[64]` table,
+/// and scalar reference compression helper (used by the interpreter).
+
+import a64_asm.*
+const K word[64] = [
+ 0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+ 0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+ 0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+ 0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+ 0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+ 0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+ 0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+ 0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+]
+
+/// Returns the `i`-th FIPS 180-4 SHA-256 round constant as `uint`.
+k_word(i uint) uint: K[i] as uint
+
+_ldr_q(a *Asm, qt, xn, off16 uint) uses alloc: a.emit(0x3dc00000 | (off16 << 10) | (xn << 5) | qt)
+_str_q(a *Asm, qt, xn, off16 uint) uses alloc: a.emit(0x3d800000 | (off16 << 10) | (xn << 5) | qt)
+_rev32(a *Asm, vd, vn uint) uses alloc: a.emit(0x6e200800 | (vn << 5) | vd)
+_add_4s(a *Asm, vd, vn, vm uint) uses alloc: a.emit(0x4ea08400 | (vm << 16) | (vn << 5) | vd)
+_mov_v(a *Asm, vd, vn uint) uses alloc: a.emit(0x4ea01c00 | (vn << 16) | (vn << 5) | vd)
+_sha256h(a *Asm, qd, qn, vm uint) uses alloc: a.emit(0x5e004000 | (vm << 16) | (qn << 5) | qd)
+_sha256h2(a *Asm, qd, qn, vm uint) uses alloc: a.emit(0x5e005000 | (vm << 16) | (qn << 5) | qd)
+_sha256su0(a *Asm, vd, vn uint) uses alloc: a.emit(0x5e282800 | (vn << 5) | vd)
+_sha256su1(a *Asm, vd, vn, vm uint) uses alloc: a.emit(0x5e006000 | (vm << 16) | (vn << 5) | vd)
+
+/// Compact unaligned- and overlap-safe scalar FIPS 180-4 single-block thunk (`x0 = st`, `x1 = blk`).
+_emit_sha256_scalar(a *Asm, k_off uint) uses alloc:
+ a.stp_pre(29, 30, 31, -16 as int); a.mov_sp(29, 31); a.sub_imm(31, 31, 384)
+ for k..5: a.stp_off(19 + k * 2, 20 + k * 2, 31, (288 + k * 16) as int)
+ a.mov_reg(19, 0); a.mov_sp(2, 31); a64_rt.emit_ro_addr(a, 20, k_off)
+ for k..8 { a.ldr_uoff(3, 19, 4, k * 4); a.str_uoff(3, 2, 4, 256 + k * 4) }
+ a.movz(3, 0, 0)
+ lp_b = a.pos()
+ a.add(4, 2, 3); a.ldr_reg_u(5, 1, 3, 4); a.rev32(5, 5); a.str_uoff(5, 4, 4, 0)
+ a.add_imm(3, 3, 4); a.cmp_imm(3, 64); a.b_cc(CC_LO, (lp_b as int) - (a.pos() as int))
+ lp_s = a.pos()
+ a.add(4, 2, 3); a.ldur_w(5, 4, 4, -60 as int); a.ldur_w(6, 4, 4, -8 as int)
+ a.ror32(7, 5, 7); a.ror32(8, 5, 18); a.rrr(0x4a000000, 7, 7, 8); a.lsr_imm_w(8, 5, 3); a.rrr(0x4a000000, 7, 7, 8)
+ a.ror32(8, 6, 17); a.ror32(9, 6, 19); a.rrr(0x4a000000, 8, 8, 9); a.lsr_imm_w(9, 6, 10); a.rrr(0x4a000000, 8, 8, 9)
+ a.ldur_w(9, 4, 4, -64 as int); a.ldur_w(10, 4, 4, -28 as int)
+ a.rrr(0x0b000000, 7, 7, 8); a.rrr(0x0b000000, 9, 9, 10); a.rrr(0x0b000000, 7, 7, 9); a.str_uoff(7, 4, 4, 0)
+ a.add_imm(3, 3, 4); a.cmp_imm(3, 256); a.b_cc(CC_LO, (lp_s as int) - (a.pos() as int))
+ for k..8: a.ldr_uoff(21 + k, 2, 4, 256 + k * 4)
+ a.movz(3, 0, 0)
+ lp_r = a.pos()
+ a.ror32(5, 25, 6); a.ror32(6, 25, 11); a.rrr(0x4a000000, 5, 5, 6); a.ror32(6, 25, 25); a.rrr(0x4a000000, 5, 5, 6)
+ a.rrr(0x0a000000, 6, 25, 26); a.bic_w(7, 27, 25); a.rrr(0x4a000000, 6, 6, 7)
+ a.rrr(0x0b000000, 5, 5, 28); a.rrr(0x0b000000, 5, 5, 6)
+ a.ldr_reg_u(6, 20, 3, 4); a.rrr(0x0b000000, 5, 5, 6)
+ a.ldr_reg_u(6, 2, 3, 4); a.rrr(0x0b000000, 5, 5, 6)
+ a.ror32(6, 21, 2); a.ror32(7, 21, 13); a.rrr(0x4a000000, 6, 6, 7); a.ror32(7, 21, 22); a.rrr(0x4a000000, 6, 6, 7)
+ a.rrr(0x0a000000, 7, 21, 22); a.rrr(0x0a000000, 8, 21, 23); a.rrr(0x4a000000, 7, 7, 8)
+ a.rrr(0x0a000000, 8, 22, 23); a.rrr(0x4a000000, 7, 7, 8); a.rrr(0x0b000000, 6, 6, 7)
+ a.mov32(28, 27); a.mov32(27, 26); a.mov32(26, 25); a.rrr(0x0b000000, 25, 24, 5)
+ a.mov32(24, 23); a.mov32(23, 22); a.mov32(22, 21); a.rrr(0x0b000000, 21, 5, 6)
+ a.add_imm(3, 3, 4); a.cmp_imm(3, 256); a.b_cc(CC_LO, (lp_r as int) - (a.pos() as int))
+ for k..8 { a.ldr_uoff(3, 2, 4, 256 + k * 4); a.rrr(0x0b000000, 3, 3, 21 + k); a.str_uoff(3, 19, 4, k * 4) }
+ for k..5: a.ldp_off(19 + k * 2, 20 + k * 2, 31, (288 + k * 16) as int)
+ a.mov_sp(31, 29); a.ldp_post(29, 30, 31, 16 as int); a.ret()
+
+/// Emits SHA-256 single-block thunk: runtime `hwcaps` bit 1 guarded ARMv8-A+SHA2 path
+/// with scalar fallback, or direct scalar when `hwc_off == ast.NO` (`aarch64-raw`).
+emit_sha256_block(a *Asm, ro *Buf, hwc_off uint) uint uses alloc:
+ pad_to(ro, 16)
+ k_off = ro.len
+ for i..64: put32(ro, K[i] as uint)
+ entry = a.pos()
+ if hwc_off == ast.NO { _emit_sha256_scalar(a, k_off); return entry }
+ a64_rt.emit_glob_addr(a, 16, hwc_off); a.ldr_uoff(16, 16, 4, 0)
+ j_sw = a.reserve()
+ a64_rt.emit_ro_addr(a, X2, k_off)
+ _ldr_q(a, 0, 0, 0); _ldr_q(a, 1, 0, 1); _mov_v(a, 2, 0); _mov_v(a, 3, 1)
+ for j..4 { _ldr_q(a, 4 + j, 1, j); _rev32(a, 4 + j, 4 + j) }
+ for r..4:
+  for j..4 { _ldr_q(a, 16 + j, 2, r * 4 + j); _add_4s(a, 16 + j, 4 + j, 16 + j) }
+  for j..4:
+   _mov_v(a, 20, 0); _sha256h(a, 0, 1, 16 + j); _sha256h2(a, 1, 20, 16 + j)
+   if r < 3 { _sha256su0(a, 4 + j, 4 + ((j + 1) & 3)); _sha256su1(a, 4 + j, 4 + ((j + 2) & 3), 4 + ((j + 3) & 3)) }
+ _add_4s(a, 0, 0, 2); _add_4s(a, 1, 1, 3)
+ _str_q(a, 0, 0, 0); _str_q(a, 1, 0, 1)
+ a.ret()
+ a.patch_tbz_here(j_sw, 16, 1)
+ _emit_sha256_scalar(a, k_off)
+ entry
+
+_rotr(x word, n uint) word: (x >> n) | (x << (32 - n))
+
+/// Scalar FIPS 180-4 single-block compression (unaligned- and overlap-safe via bounce buffers).
+compress_block(sp *byte, bp const *byte) uses mem:
+ h word[8]; b byte[64]; w word[64]
+ memcpy(h.ptr as *byte, sp as const *byte, 32)
+ memcpy(b.ptr, bp, 64)
+ for i..16:
+  w[i] = ((b[i * 4] as word) << 24) | ((b[i * 4 + 1] as word) << 16) | ((b[i * 4 + 2] as word) << 8) | (b[i * 4 + 3] as word)
+ for i in 16..64:
+  x0 = w[i - 15]; x1 = w[i - 2]
+  s0 = _rotr(x0, 7) ^ _rotr(x0, 18) ^ (x0 >> 3)
+  s1 = _rotr(x1, 17) ^ _rotr(x1, 19) ^ (x1 >> 10)
+  w[i] = w[i - 16] + s0 + w[i - 7] + s1
+ a = h[0]; bb = h[1]; c = h[2]; d = h[3]; e = h[4]; f = h[5]; g = h[6]; hh = h[7]
+ for i..64:
+  s1 = _rotr(e, 6) ^ _rotr(e, 11) ^ _rotr(e, 25)
+  t1 = hh + s1 + ((e & f) ^ ((~e) & g)) + K[i] + w[i]
+  s0 = _rotr(a, 2) ^ _rotr(a, 13) ^ _rotr(a, 22)
+  t2 = s0 + ((a & bb) ^ (a & c) ^ (bb & c))
+  hh = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2
+ h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh
+ memcpy(sp, h.ptr as const *byte, 32)

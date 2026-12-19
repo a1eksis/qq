@@ -1,0 +1,499 @@
+/// Expression type checking and symbol resolution.
+
+import ast.*; import chk.*; import tys.*
+check_expr(fc *FnCtx, id uint, exp uint) uint uses alloc mem io:
+ check_expr_m(fc, id, exp, 0)
+
+check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
+ ctx = fc.sm.ctx; k = ctx.exprs[id].kind
+ fc.sm.einfo[id].fallible = false; fc.sm.einfo[id].err_n = 0; fc.sm.einfo[id].is_const_arr = false
+ ein = if exp == NO: NO else: fc.sm.unwrap_opts(exp)
+ if k == EK_INT:
+  ty = if ein != NO && fc.sm.is_int(ein): ein else: T_U64
+  if ty != T_U64: safety_util.check_int_lit_range(fc.sm, ctx.exprs[id].ival, false, ty, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, fc.report)
+  fc.sm.einfo[id].ty = ty; return ty
+ if k == EK_BOOL { fc.sm.einfo[id].ty = T_BOOL; return T_BOOL }
+ if k == EK_STR { ty = if ein == T_BYTES && (fc.in_trust || (fc.decl_eff & EFF_MEM) != 0): T_BYTES else: T_STR; fc.sm.einfo[id].ty = ty; return ty }
+ if k == EK_FLOAT { ty = if ein != NO && fc.sm.is_float(ein): ein else: T_F64; fc.sm.einfo[id].ty = ty; return ty }
+ if k == EK_CHAR { if fc.report && ctx.exprs[id].ival > 255 { err_code(ctx, "E116", ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "character literal out of byte range") }; fc.sm.einfo[id].ty = T_U8; return T_U8 }
+ if k == EK_NONE { fc.sm.einfo[id].rk = RK_OPT_NONE; ty = if exp != NO && fc.sm.is_opt(exp): exp else: fc.sm.mk_opt(T_U64); fc.sm.einfo[id].ty = ty; return ty }
+ if k == EK_IDENT:
+  idx = fc.lookup(ctx.exprs[id].s)
+  if idx != NO:
+   sv = fc.scopes[idx]; fc.sm.einfo[id].rk = RK_LOCAL; fc.sm.einfo[id].r1 = sv.lid; fc.sm.einfo[id].ty = sv.ty
+   if fc.sm.tys[sv.ty].kind == K_ARRAY && sv.is_const: fc.sm.einfo[id].is_const_arr = true
+   return sv.ty
+ as_cal = (mode & 1) != 0; allow_err = (mode & 6) != 0
+ ex = ctx.exprs[id]; ty = T_ERR
+ if k == EK_DOTIDENT: ty = _check_dot_ident(fc, id, ex, ein)
+ elif k == EK_IDENT: ty = _check_ident(fc, id, ex, ein, as_cal)
+ elif k == EK_UNARY:
+  if ex.a == UO_NOT { _=check_expr(fc, ex.b, T_BOOL); ty = T_BOOL }
+  elif ex.a == UO_NEG && fc.sm.ctx.exprs[ex.b].kind == EK_INT:
+   ue = if ein != NO && fc.sm.is_int(ein): ein else: T_I64
+   fc.sm.einfo[ex.b].ty = ue
+   safety_util.check_int_lit_range(fc.sm, fc.sm.ctx.exprs[ex.b].ival, true, ue, ex.file, ex.line, ex.col, fc.report)
+   ty = ue
+  else:
+   ty = check_expr(fc, ex.b, if ein != NO: ein else: exp)
+   if fc.report && (ex.a == UO_NEG || ex.a == UO_BNOT) && fc.sm.is_ptr(ty): err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "invalid unary operator on pointer type")
+ elif k == EK_BINARY:
+  ty = _check_bin(fc, ex, ein)
+ elif k == EK_CHAINED:
+  prev = NO; skip = NO
+  for i..ex.b:
+   vid = fc.sm.ctx.ids[ex.a + i]
+   if !_is_lit(fc.sm, vid):
+    prev = check_expr(fc, vid, NO); skip = i; break
+  for i..ex.b:
+   if i == skip: continue
+   vid = fc.sm.ctx.ids[ex.a + i]
+   vt = check_expr(fc, vid, prev)
+   if prev == NO && !_is_plain_lit(fc.sm, vid): prev = vt
+  ty = T_BOOL
+ elif k == EK_IN:
+  vt = check_expr(fc, ex.a, NO)
+  for i..ex.c: _=check_expr(fc, fc.sm.ctx.ids[ex.b + i], vt)
+  ty = T_BOOL
+ elif k == EK_CAST:
+  ty = mono.resolve_ty(fc.sm, fc.module, ex.a, fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report)
+  is_if = fc.sm.is_iface(ty)
+  it = check_expr(fc, ex.b, if is_if || ty == T_STR: ty else: NO)
+  if is_if: _=ccall.check_iface_box(fc, ex.b, it, ty, ex.file, ex.line, ex.col)
+  elif safety_chk.cast_needs_mem(fc, ex.b, it, ty): fc.eff |= EFF_MEM
+ elif k == EK_ADDROF:
+  it = check_expr(fc, ex.a, NO); ic = safety_util.is_const_lval(fc, ex.a)
+  if !ic: safety_chk.check_std_field_write(fc, ex.a)
+  if safety_chk.is_packed_unaligned_field(fc.sm, ex.a): fc.eff |= EFF_MEM
+  ty = fc.sm.mk_ptr(ic, it)
+ elif k == EK_DEREF:
+  it = check_expr(fc, ex.a, NO)
+  itt = fc.sm.tys[it]
+  if itt.kind == K_PTR: ty = itt.a
+  else { if fc.report && it != T_ERR { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot dereference non-pointer type") }; ty = T_ERR }
+ elif k == EK_FIELD:
+  ty = _check_field(fc, id, ex, as_cal)
+ elif k == EK_CALL:
+  ty = ccall.check_call(fc, id, ex, exp)
+  crk = fc.sm.einfo[ex.a].rk
+  if crk == RK_FN || crk == RK_METHOD: fc.record_call(fc.sm.einfo[ex.a].r1)
+ elif k == EK_INDEX:
+  bt = check_expr(fc, ex.a, NO)
+  _=check_expr(fc, ex.b, T_U64)
+  et = fc.sm.vec_buf_elem(bt)
+  if et == NO:
+   if fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
+   et = fc.sm.elem_ty(bt)
+  if et == NO { if fc.report && bt != T_ERR { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot index non-indexable type") }; et = T_ERR }
+  ty = if ex.flag: fc.sm.mk_opt(et) else: et
+ elif k == EK_SLICE:
+  bt = check_expr(fc, ex.a, NO); vbe = fc.sm.vec_buf_elem(bt)
+  if vbe == NO && fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
+  if ex.b != NO: _=check_expr(fc, ex.b, T_U64)
+  if ex.c != NO: _=check_expr(fc, ex.c, T_U64)
+  if vbe != NO: ty = if ein == T_STR && vbe == T_U8: T_STR else: fc.sm.mk_slice(vbe)
+  elif bt == T_STR: ty = T_STR
+  else:
+   et = fc.sm.elem_ty(bt)
+   if et == NO: et = T_U8
+   if ein == T_STR && et == T_U8: ty = T_STR
+   else:
+    if fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && (fc.sm.einfo[ex.a].is_const_arr || safety_util.is_const_lval(fc, ex.a)):
+     err_code(fc.sm.ctx, "E114", ex.file, ex.line, ex.col, "cannot slice immutable 'const' array into mutable slice")
+    ty = fc.sm.mk_slice(et)
+ elif k == EK_STRUCT:
+  ty = if ex.flag: lambda.check_tuple_lit(fc, id, ex, ein) else: _check_struct_lit(fc, id, ex, ein)
+ elif k == EK_ARRAY:
+  ty = _check_arr_lit(fc, ex, ein)
+ elif k == EK_IF:
+  ty = check_if(fc, ex.a, exp, true)
+  if safety_chk.if_has_const_arr(fc.sm, ex.a): fc.sm.einfo[id].is_const_arr = true
+ elif k == EK_MATCH:
+  ty = check_match(fc, ex.a, ex.b, ex.c, exp, true)
+  if safety_chk.match_has_const_arr(fc.sm, ex.b, ex.c): fc.sm.einfo[id].is_const_arr = true
+ elif k == EK_TRUST:
+  ty = check_trust(fc, ex.a, ex.b, exp, ex.flag)
+  if safety_chk.block_has_const_arr(fc.sm, ex.a, ex.b): fc.sm.einfo[id].is_const_arr = true
+ elif k == EK_GENERIC_REF: ty = lambda.check_generic_ref(fc, id, ex, as_cal)
+ elif k == EK_FSTR: ty = fstr.check_fstr(fc, id, ex)
+ elif k == EK_LAMBDA: ty = lambda.check_lambda(fc, id, ex, exp)
+ elif k == EK_TRY:
+  ty = check_expr_m(fc, ex.a, exp, 2 | (mode & 12))
+  if fc.in_defer && fc.report && (fc.sm.einfo[ex.a].fallible || fc.sm.is_opt(ty)): err_code(ctx,"E116",ex.file,ex.line,ex.col,"'?' cannot exit a 'defer' block")
+  if !fc.sm.einfo[ex.a].fallible && fc.sm.is_opt(ty): ty = lambda.check_opt_try(fc, id, ex, ty)
+  else { en = fc.sm.einfo[ex.a].err_n; es = fc.sm.einfo[ex.a].err_s; for j..en: fc.add_err(fc.sm.strs[es + j]) }
+ elif k == EK_CATCH: ty = _check_catch(fc, id, ex, exp, mode)
+ elif k == EK_COALESCE:
+  if fc.sm.ctx.exprs[ex.a].kind == EK_NONE && exp == NO:
+   rt = check_expr(fc, ex.b, NO)
+   ot = fc.sm.mk_opt(rt); _=check_expr(fc, ex.a, ot)
+   ty = rt
+  else:
+   lexp = if exp == NO: NO elif fc.sm.is_opt(exp): exp else: fc.sm.mk_opt(exp)
+   lt = check_expr(fc, ex.a, lexp)
+   uw = fc.sm.unwrap_opt(lt)
+   rt = check_expr(fc, ex.b, uw)
+   rex = fc.sm.ctx.exprs[ex.b]; _=ccall.check_iface_box(fc, ex.b, rt, uw, rex.file, rex.line, rex.col)
+   ty = uw
+  if fc.sm.einfo[ex.a].is_const_arr || fc.sm.einfo[ex.b].is_const_arr: fc.sm.einfo[id].is_const_arr = true
+ fc.sm.einfo[id].ty = ty
+ ica = fc.sm.tys[ty].kind == K_ARRAY && safety_util.is_const_lval(fc, id)
+ if ica: fc.sm.einfo[id].is_const_arr = true
+ if fc.report && !allow_err && fc.sm.einfo[id].fallible:
+  safety_chk.emit_e112(fc, ex)
+ ty
+
+find_with_field(fc *FnCtx, nm str) uint:
+ i = fc.withs.len
+ while i > 0:
+  i--
+  if fc.sm.field_idx(fc.withs[i].sid, nm) != NO: return i
+ NO
+
+resolve_type_node(fc *FnCtx, eid uint) uint uses alloc mem io:
+ ex = fc.sm.ctx.exprs[eid]
+ if ex.kind == EK_IDENT:
+  st = mono.subst_lookup(fc.sm, fc.sub_s, fc.sub_n, ex.s)
+  if st != NO: return st
+  sc = scalar_by_name(ex.s)
+  if sc != NO: return sc
+  ut = imports.resolve_unqual_ty(fc.sm, fc.module, ex.s, ex.file, ex.line, ex.col, false)
+  return if ut == T_ERR: NO else: ut
+ if ex.kind == EK_FIELD:
+  be = fc.sm.ctx.exprs[ex.a]
+  if be.kind == EK_IDENT:
+   tmi = fc.sm.lookup_mod(fc.module, be.s)
+   if tmi != NO: return fc.sm.lookup_user_ty(tmi, ex.s)
+ if ex.kind == EK_GENERIC_REF: return lambda.resolve_generic_type_node(fc, ex)
+ NO
+
+fn_ptr_ty(sm *Sema, fid uint) uint uses alloc mem:
+ f = sm.fns[fid]; ps = sm.tids.len
+ for i..f.par_n: sm.tids.push(sm.fparams[f.par_s + i].ty)
+ sm.mk_fnptr(ps, f.par_n, f.ret)
+
+check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, as_cal bool, fi uint, ln uint, col uint) uint uses alloc mem io:
+ kb byte[128]; mk = pool.key_mi_buf(kb, tmi, nm, &fc.sm.ctx.sp)
+ if fc.sm.glob_map.len > 0:
+  if gid = fc.sm.glob_map.get(mk):
+   mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
+   fc.eff |= EFF_MEM; fc.sm.einfo[id].rk = RK_GLOBAL; fc.sm.einfo[id].r1 = gid
+   return fc.sm.globals[gid].ty
+ if !as_cal && fc.sm.const_map.len > 0:
+  if cid = fc.sm.const_map.get(mk):
+   mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
+   ci = fc.sm.consts[cid]
+   fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = ci.val; fc.sm.einfo[id].rs = ci.ftxt; fc.sm.einfo[id].r2 = if ci.is_float: 1 else: 0
+   return ci.ty
+ if !as_cal && fc.sm.const_arr_map.len > 0:
+  if caid = fc.sm.const_arr_map.get(mk):
+   mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
+   fc.sm.einfo[id].rk = RK_CONST_ARR; fc.sm.einfo[id].r1 = caid
+   return fc.sm.const_arrs[caid].ty
+ if fid = fc.sm.fn_map.get(mk):
+  mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
+  if as_cal:
+   fc.sm.einfo[id].rk = RK_FN
+   fc.sm.einfo[id].r1 = fid
+   return fc.sm.fns[fid].ret
+  fc.record_call(fid)
+  f = fc.sm.fns[fid]
+  fc.eff |= safety_util.fn_eff(f)
+  if fc.report && (f.fallible || f.err_n > 0): err_code(fc.sm.ctx, "E116", fi, ln, col, "cannot convert fallible function to function pointer")
+  fc.sm.einfo[id].rk = RK_FNVAL; fc.sm.einfo[id].r1 = fid
+  return fn_ptr_ty(fc.sm, fid)
+ if xid = fc.sm.ext_map.get(mk):
+  mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
+  if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", fi, ln, col, "extern function must be called directly") }; return T_ERR }
+  fc.sm.einfo[id].rk = RK_EXTERN
+  fc.sm.einfo[id].r1 = xid
+  return fc.sm.externs[xid].ret
+ NO
+
+_check_ident(fc *FnCtx, id uint, ex Expr, ein uint, as_cal bool) uint:
+ if ex.s == "self" && fc.recv != NO { fc.sm.einfo[id].rk = RK_SELF; rt_ = fc.sm.recv_ty(fc.recv); return fc.sm.mk_ptr(false, rt_) }
+ if fc.cap_n > 0 { ci = closure.lookup_capture(fc, ex.s); if ci != NO { cp = fc.sm.caps[fc.cap_s + ci]; fc.sm.einfo[id].rk = RK_CAPTURE; fc.sm.einfo[id].r1 = ci; fc.sm.einfo[id].r2 = if cp.is_self: 1 else: 0; return cp.ty } }
+ wi = find_with_field(fc, ex.s)
+ if wi != NO:
+  wv = fc.withs[wi]
+  fi = fc.sm.field_idx(wv.sid, ex.s)
+  fc.sm.einfo[id].rk = RK_WITH_FIELD; fc.sm.einfo[id].r1 = wv.lid; fc.sm.einfo[id].r2 = fi
+  fc.sm.einfo[id].r3 = if wv.is_ptr: 1 else: 0; fc.sm.einfo[id].r4 = wv.sid
+  ft = fc.sm.sfields[fc.sm.structs[wv.sid].f_s + fi].ty
+  safety_chk.check_std_ptr_field(fc, wv.sid, ft)
+  return ft
+ if fc.recv != NO:
+  if fc.recv < RECV_ENUM:
+   fi = fc.sm.field_idx(fc.recv, ex.s)
+   if fi != NO { fc.sm.einfo[id].rk = RK_SELF_FIELD; fc.sm.einfo[id].r1 = fc.recv; fc.sm.einfo[id].r2 = fi; return fc.sm.sfields[fc.sm.structs[fc.recv].f_s + fi].ty }
+  if as_cal:
+   kb byte[128]
+   mfid = fc.sm.method_map.get(pool.key_mi_buf(kb, fc.recv, ex.s, &fc.sm.ctx.sp)) ?? ccall.lookup_method_c(fc, fc.recv, ex.s, vec.new<uint>(), ex.file, ex.line, ex.col)
+   if mfid != NO { fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid; fc.sm.einfo[id].r2 = 1; return fc.sm.fns[mfid].ret }
+   if fc.sm.mono_limit_hit: return T_ERR
+ mv = check_mod_val(fc, id, fc.module, ex.s, as_cal, ex.file, ex.line, ex.col)
+ if mv != NO: return mv
+ itmi = imports.resolve_imported(fc.sm, fc.module, ex.s, if as_cal: imports.PK_CALLABLE else: imports.PK_VALUE, ex.file, ex.line, ex.col, fc.report)
+ if itmi == imports.IMP_AMBIG: return T_ERR
+ if itmi != NO:
+  mv2 = check_mod_val(fc, id, itmi, ex.s, as_cal, ex.file, ex.line, ex.col)
+  if mv2 != NO: return mv2
+ if ein != NO && fc.sm.tys[ein].kind == K_ENUM:
+  eid = fc.sm.tys[ein].a
+  vi = fc.sm.var_idx(eid, ex.s)
+  if vi != NO:
+   fc.sm.einfo[id].rk = RK_ENUM_VAL
+   fc.sm.einfo[id].r1 = eid
+   fc.sm.einfo[id].r2 = vi
+   return ein
+ if as_cal:
+  bid = builtin_id(ex.s)
+  if bid != 0:
+   fc.sm.einfo[id].rk = RK_BUILTIN
+   fc.sm.einfo[id].r1 = bid
+   return T_U64
+  sc = scalar_by_name(ex.s)
+  if sc != NO && sc != T_VOID:
+   fc.sm.einfo[id].rk = RK_BUILTIN
+   fc.sm.einfo[id].r1 = BI_CAST
+   fc.sm.einfo[id].r2 = sc
+   return sc
+ if fc.report: suggest.name(fc,ex,NO,as_cal)
+ T_ERR
+
+_variant(sm *Sema,id,eid,vi uint) uint:
+ sm.einfo[id].rk=RK_ENUM_VAL
+ sm.einfo[id].r1=eid; sm.einfo[id].r2=vi
+ sm.mk_enum(eid)
+
+_check_dot_ident(fc *FnCtx, id uint, ex Expr, ein uint) uint:
+ sm=fc.sm
+ expected=if ein!=NO&&sm.tys[ein].kind==K_ENUM: sm.tys[ein].a else: NO
+ if expected!=NO:
+  vi=sm.var_idx(expected,ex.s)
+  if vi!=NO: return _variant(sm,id,expected,vi)
+ for eid..sm.enums.len:
+  if sm.enums[eid].module!=fc.module: continue
+  vi=sm.var_idx(eid,ex.s)
+  if vi!=NO: return _variant(sm,id,eid,vi)
+ if fc.report: suggest.variant(fc,ex,expected)
+ T_ERR
+
+_named_variant(fc *FnCtx,id uint,ex Expr,eid uint) uint:
+ vi=fc.sm.var_idx(eid,ex.s)
+ if vi!=NO: return _variant(fc.sm,id,eid,vi)
+ if fc.report: suggest.variant(fc,ex,eid)
+ T_ERR
+
+_shadowed(fc *FnCtx,nm str) bool:
+ if nm=="self"||find_with_field(fc,nm)!=NO||(fc.recv<RECV_ENUM&&fc.sm.field_idx(fc.recv,nm)!=NO): return true
+ kb byte[128]; lk=pool.key_mi_buf(kb,fc.module,nm,&fc.sm.ctx.sp)
+ if fc.sm.glob_map.has(lk)||fc.sm.const_map.has(lk)||fc.sm.const_arr_map.has(lk): return true
+ imports.resolve_imported(fc.sm,fc.module,nm,imports.PK_ASSIGN,0,0,0,false)<imports.IMP_AMBIG
+
+as_mod_prefix(fc *FnCtx,eid uint) uint uses alloc mem io:
+ ex=fc.sm.ctx.exprs[eid]
+ if ex.kind!=EK_IDENT||fc.lookup(ex.s)!=NO: return NO
+ tmi=fc.sm.lookup_mod(fc.module,ex.s)
+ if tmi!=NO&&_shadowed(fc,ex.s): return NO
+ tmi
+
+_check_field(fc *FnCtx, id uint, ex Expr, as_cal bool) uint:
+ if ex.s == "size" || ex.s == "align" || ex.s == "has_close":
+  rt = resolve_type_node(fc, ex.a)
+  if rt != NO:
+   if ex.s == "has_close" { hc = if lambda.lookup_close_fn(fc, rt, ex.file, ex.line, ex.col) != NO: 1 else: 0; fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = hc; return T_BOOL }
+   fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = if ex.s == "size": fc.sm.ty_size(rt) else: fc.sm.ty_align(rt); return T_U64
+ be = fc.sm.ctx.exprs[ex.a]; bt = NO; loc = NO
+ if be.kind == EK_IDENT:
+  loc = fc.lookup(be.s)
+  if loc != NO && (fc.module >= fc.sm.mod_has_enum.len || fc.sm.mod_has_enum[fc.module] == (0 as byte)):
+   sv = fc.scopes[loc]; fc.sm.einfo[ex.a].fallible = false; fc.sm.einfo[ex.a].err_n = 0; fc.sm.einfo[ex.a].is_const_arr = false
+   fc.sm.einfo[ex.a].rk = RK_LOCAL; fc.sm.einfo[ex.a].r1 = sv.lid; fc.sm.einfo[ex.a].ty = sv.ty; bt = sv.ty
+ if bt == NO:
+  if fc.sm.enum_map.len>0&&be.kind==EK_IDENT&&loc==NO:
+   kb byte[128]
+   enid=fc.sm.enum_map.get(pool.key_mi_buf(kb,fc.module,be.s,&fc.sm.ctx.sp)) ?? NO
+   if enid==NO:
+    etmi=imports.resolve_imported(fc.sm,fc.module,be.s,imports.PK_ENUM,be.file,be.line,be.col,false)
+    if etmi<imports.IMP_AMBIG: enid=fc.sm.enum_map.get(pool.key_mi_buf(kb,etmi,be.s,&fc.sm.ctx.sp)) ?? NO
+   if enid!=NO&&!_shadowed(fc,be.s): return _named_variant(fc,id,ex,enid)
+  elif fc.sm.enum_map.len>0&&be.kind==EK_FIELD:
+   tmi=as_mod_prefix(fc,be.a)
+   if tmi!=NO:
+    kb byte[128]
+    if enid=fc.sm.enum_map.get(pool.key_mi_buf(kb,tmi,be.s,&fc.sm.ctx.sp)):
+     if tmi!=fc.module&&pool.is_priv(be.s) { mono.check_priv(fc.sm,fc.module,tmi,be.s,be.file,be.line,be.col,fc.report); return T_ERR }
+     return _named_variant(fc,id,ex,enid)
+  elif fc.sm.genum_map.len > 0 && be.kind == EK_GENERIC_REF:
+   geid = lambda.try_inst_gen_enum(fc, be.a, be.b, be.c, ex.file, ex.line, ex.col)
+   if geid!=NO: return _named_variant(fc,id,ex,geid)
+  tmi = as_mod_prefix(fc, ex.a)
+  if tmi != NO:
+   mv = check_mod_val(fc, id, tmi, ex.s, as_cal, ex.file, ex.line, ex.col)
+   if mv != NO: return mv
+   if fc.report: suggest.name(fc,ex,tmi,as_cal)
+   return T_ERR
+  bt = check_expr(fc, ex.a, NO)
+ bty = fc.sm.tys[bt]
+ if (ex.s == "len" || ex.s == "ptr") && (fc.sm.is_slice_like(bt) || bty.kind == K_ARRAY):
+  if ex.s == "len" { fc.sm.einfo[id].rk = RK_SLICE_LEN; fc.sm.einfo[id].r1 = if bty.kind == K_ARRAY: bty.b else: NO; return T_U64 }
+  fc.eff |= EFF_MEM
+  fc.sm.einfo[id].rk = RK_SLICE_PTR; fc.sm.einfo[id].r1 = if bty.kind == K_ARRAY: 1 else: 0
+  et = fc.sm.elem_ty(bt)
+  if et == NO: et = T_U8
+  return fc.sm.mk_ptr(bt == T_STR || safety_util.is_const_lval(fc, ex.a), et)
+ if bty.kind == K_IFACE:
+  iid = bty.a; mi = fc.sm.imethod_idx(iid, ex.s)
+  if mi != NO:
+   mono.check_priv(fc.sm, fc.module, fc.sm.ifaces[iid].module, ex.s, ex.file, ex.line, ex.col, fc.report)
+   fc.sm.einfo[id].rk = RK_IFACE_CALL; fc.sm.einfo[id].r1 = iid; fc.sm.einfo[id].r2 = mi
+   return fc.sm.imethods[fc.sm.ifaces[iid].im_s + mi].ret
+ sid = fc.sm.struct_of(bt)
+ if sid != NO:
+  kb byte[128]
+  if as_cal:
+   if mfid0 = fc.sm.method_map.get(pool.key_mi_buf(kb, sid, ex.s, &fc.sm.ctx.sp)):
+    mono.check_priv(fc.sm, fc.module, fc.sm.structs[sid].module, ex.s, ex.file, ex.line, ex.col, fc.report)
+    fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid0; fc.sm.einfo[id].r2 = 0; return fc.sm.fns[mfid0].ret
+  fi = fc.sm.field_idx(sid, ex.s)
+  if fi != NO:
+   fc.sm.einfo[id].rk = RK_FIELD; fc.sm.einfo[id].r1 = sid; fc.sm.einfo[id].r2 = fi; fc.sm.einfo[id].r3 = if fc.sm.is_ptr(bt): 1 else: 0
+   ft = fc.sm.sfields[fc.sm.structs[sid].f_s + fi].ty; safety_chk.check_std_ptr_field(fc, sid, ft); return ft
+  fc.sm.mono_limit_hit = false
+  mfid = if as_cal: NO else: (fc.sm.method_map.get(pool.key_mi_buf(kb, sid, ex.s, &fc.sm.ctx.sp)) ?? NO)
+  if mfid == NO: mfid = ccall.lookup_method_c(fc, sid, ex.s, vec.new<uint>(), ex.file, ex.line, ex.col)
+  if mfid != NO:
+   if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "method must be called") }; return T_ERR }
+   mono.check_priv(fc.sm, fc.module, fc.sm.structs[sid].module, ex.s, ex.file, ex.line, ex.col, fc.report)
+   fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid; fc.sm.einfo[id].r2 = 0; return fc.sm.fns[mfid].ret
+  if fc.sm.mono_limit_hit: return T_ERR
+ eid_m = fc.sm.enum_of(bt)
+ if eid_m != NO:
+  kb byte[128]; fc.sm.mono_limit_hit = false; rid = RECV_ENUM | eid_m
+  mfid = fc.sm.method_map.get(pool.key_mi_buf(kb, rid, ex.s, &fc.sm.ctx.sp)) ?? ccall.lookup_method_c(fc, rid, ex.s, vec.new<uint>(), ex.file, ex.line, ex.col)
+  if mfid != NO:
+   if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "method must be called") }; return T_ERR }
+   mono.check_priv(fc.sm, fc.module, fc.sm.enums[eid_m].module, ex.s, ex.file, ex.line, ex.col, fc.report)
+   fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid; fc.sm.einfo[id].r2 = 0; return fc.sm.fns[mfid].ret
+  if fc.sm.mono_limit_hit: return T_ERR
+ if (ex.s == "size" || ex.s == "align" || ex.s == "has_close") && bt != T_ERR:
+  if ex.s == "has_close" { hc = if lambda.lookup_close_fn(fc, bt, ex.file, ex.line, ex.col) != NO: 1 else: 0; fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = hc; return T_BOOL }
+  fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = if ex.s == "size": fc.sm.ty_size(bt) else: fc.sm.ty_align(bt); return T_U64
+ if fc.report && bt != T_ERR:
+  suggest.member(fc,ex,bt,as_cal)
+ T_ERR
+
+_is_plain_lit(sm *Sema, eid uint) bool:
+ k = sm.ctx.exprs[eid].kind
+ k == EK_INT || k == EK_FLOAT
+
+_is_lit(sm *Sema, eid uint) bool:
+ ex = sm.ctx.exprs[eid]
+ k = ex.kind
+ if k == EK_INT || k == EK_FLOAT || k == EK_NONE || k == EK_DOTIDENT: return true
+ if k == EK_UNARY && ex.a == UO_NEG:
+  bk = sm.ctx.exprs[ex.b].kind
+  return bk == EK_INT || bk == EK_FLOAT
+ false
+
+_check_bin(fc *FnCtx, ex Expr, ein uint) uint:
+ op = ex.a
+ if op == BO_DIV || op == BO_REM: fc.eff |= EFF_DIV
+ if op == BO_LAND || op == BO_LOR:
+  _=check_expr(fc, ex.b, T_BOOL)
+  _=check_expr(fc, ex.c, T_BOOL)
+  return T_BOOL
+ ic = is_cmp(op)
+ aexp = if !ic && ein != NO && (fc.sm.is_int(ein) || fc.sm.is_float(ein)): ein else: NO
+ llit = _is_lit(fc.sm, ex.b)
+ lt = T_ERR
+ rt = T_ERR
+ if aexp == NO && llit && !_is_plain_lit(fc.sm, ex.c):
+  rt = check_expr(fc, ex.c, NO)
+  lt = check_expr(fc, ex.b, rt)
+ else:
+  lt = check_expr(fc, ex.b, aexp)
+  rt = check_expr(fc, ex.c, lt)
+ safety_util.check_ptr_bin(fc, lt, rt, op, ex.file, ex.line, ex.col)
+ if ic:
+  safety_util.check_mixed_cmp(fc.sm, lt, rt, ex.file, ex.line, ex.col, fc.report)
+  return T_BOOL
+ if op == BO_SHL || op == BO_SHR || !fc.sm.can_widen(lt, rt): lt else: rt
+
+_check_struct_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint:
+ st = if ex.a != NO: mono.resolve_ty(fc.sm, fc.module, ex.a, fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report) else: ein
+ if st == NO || fc.sm.tys[st].kind != K_STRUCT:
+  for i..ex.c: _=check_expr(fc, fc.sm.ctx.lfields[ex.b + i].val, NO)
+  if fc.report && st != T_ERR: err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "struct literal on non-struct")
+  return T_ERR
+ sid = fc.sm.tys[st].a
+ safety_chk.check_foreign_struct_lit(fc, sid, ex)
+ si = fc.sm.structs[sid]; n = ex.c; os = 0; seen = 0
+ for i..n:
+  lf = fc.sm.ctx.lfields[ex.b + i]
+  fi = if !lf.has_name: (if i < si.f_n: i else: NO) elif i < si.f_n && fc.sm.sfields[si.f_s + i].name == lf.name: i else: fc.sm.field_idx(sid, lf.name)
+  if os == 0 && (fi != i || i >= 64):
+   os = fc.sm.tids.len; for j..n { fc.sm.tids.push(j) }
+  if os != 0: fc.sm.tids[os + i] = fi
+  if fc.report && fi != NO:
+   bit = 1 << (fi & 63)
+   if (seen & bit) != 0:
+    for j..i:
+     if fc.sm.tids[os + j] == fi { err_code(fc.sm.ctx, "E108", ex.file, lf.line, lf.col, pool.join3(&fc.sm.ctx.sp, "duplicate struct field '", fc.sm.sfields[si.f_s + fi].name, "'")); break }
+   seen |= bit
+  ft = if fi != NO: fc.sm.sfields[si.f_s + fi].ty else: NO
+  vt = check_expr(fc, lf.val, ft)
+  if fi != NO: _=ccall.check_iface_box(fc, lf.val, vt, ft, ex.file, lf.line, lf.col)
+  if fi == NO && fc.report:
+   err_code(fc.sm.ctx, "E108", ex.file, lf.line, lf.col, pool.join3(&fc.sm.ctx.sp, "unknown struct field '", lf.name, "'"))
+ fc.sm.einfo[id].ord_s = os; fc.sm.einfo[id].ord_n = n
+ st
+
+_check_arr_lit(fc *FnCtx, ex Expr, ein uint) uint:
+ ee = NO
+ if ein != NO:
+  et = fc.sm.tys[ein]
+  if et.kind == K_ARRAY || et.kind == K_SLICE: ee = et.a
+  elif et.kind == K_BYTES || et.kind == K_STR: ee = T_U8
+ if ex.b == 0: return fc.sm.mk_array(if ee != NO: ee else: T_U64, 0)
+ ft = check_expr(fc, fc.sm.ctx.ids[ex.a], ee)
+ ety = if ee != NO: ee else: ft
+ if ee != NO: _=ccall.check_iface_box(fc, fc.sm.ctx.ids[ex.a], ft, ee, ex.file, ex.line, ex.col)
+ for i in 1..ex.b:
+  el = fc.sm.ctx.ids[ex.a + i]
+  t = check_expr(fc, el, ety)
+  if ee == NO && fc.sm.can_widen(ety, t): ety = t
+  else: _=ccall.check_iface_box(fc, el, t, ety, ex.file, ex.line, ex.col)
+ safety_chk.check_arr_const(fc, ex.a, ex.b, ety)
+ fc.sm.mk_array(ety, ex.b)
+
+_check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
+ disc = mode & 12; it = check_expr_m(fc, ex.a, exp, 2 | disc); ii = fc.sm.einfo[ex.a]
+ need_val = exp != NO || disc == 0; fc.sm.einfo[id].r4 = if need_val: 0 else: 1
+ has_ca = ii.is_const_arr
+ rem = vec.with_cap<str>(ii.err_n)
+ for j..ii.err_n: rem.push(fc.sm.strs[ii.err_s + j])
+ has_wild = false
+ for i..ex.c:
+  ca = fc.sm.ctx.carms[ex.b + i]
+  if ca.is_wild { rem.len = 0; has_wild = true }
+  else:
+   w = 0
+   for j..rem.len { if rem[j] != ca.tag { rem[w] = rem[j]; w++ } }
+   rem.len = w
+  fc.push_scope()
+  at = check_block(fc, ca.b_s, ca.b_n, if need_val && it != T_VOID: it else: NO)
+  fc.pop_scope()
+  if safety_chk.check_catch_arm(fc, it, at, ca.b_s, ca.b_n, need_val, ex.file, ex.line, ex.col): has_ca = true
+ if has_ca: fc.sm.einfo[id].is_const_arr = true
+ if ex.flag:
+  if fc.in_defer && fc.report && rem.len>0: err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"'?' cannot exit a 'defer' block")
+  for j..rem.len: fc.add_err(rem[j])
+ elif ii.fallible && !has_wild && (rem.len > 0 || ii.err_n == 0):
+  fc.sm.einfo[id].fallible = true
+  rn = rem.len; rs = fc.sm.push_strs(rem)
+  fc.sm.einfo[id].err_s = rs; fc.sm.einfo[id].err_n = rn
+  return it
+ rem.close()
+ it

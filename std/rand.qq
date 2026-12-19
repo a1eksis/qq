@@ -1,0 +1,129 @@
+/// Fast deterministic `xoshiro256**` PRNG seeded via `splitmix64` (non-crypto)
+/// plus OS CSPRNG seeding helpers and unbiased Lemire range sampling.
+
+import std/math
+
+struct Rng: s u64[4]
+
+_splitmix64(x *uint) uint:
+ z=x[0]+0x9e37_79b9_7f4a_7c15; x[0]=z
+ z=(z^(z>>30))*0xbf58_476d_1ce4_e5b9
+ z=(z^(z>>27))*0x94d0_49bb_1331_11eb
+ z^(z>>31)
+
+_mul128(a,b uint) (uint,uint):
+ al=a&0xffff_ffff; ah=a>>32; bl=b&0xffff_ffff; bh=b>>32
+ p0=al*bl; p1=al*bh; p2=ah*bl; p3=ah*bh
+ mid=(p0>>32)+(p1&0xffff_ffff)+(p2&0xffff_ffff)
+ (p3+(p1>>32)+(p2>>32)+(mid>>32),(p0&0xffff_ffff)|(mid<<32))
+
+/// Creates a new `Rng` deterministically seeded from `seed` via `splitmix64`.
+rng(seed uint) Rng:
+ st=seed
+ trust:
+  s0=_splitmix64(&st); s1=_splitmix64(&st); s2=_splitmix64(&st); s3=_splitmix64(&st)
+  if (s0|s1|s2|s3)==0: s0=1
+  Rng{s=[s0,s1,s2,s3]}
+
+/// Returns the next uniformly distributed 64-bit unsigned integer.
+Rng.next() uint:
+ if (s[0]|s[1]|s[2]|s[3])==0:
+  st=0x9e37_79b9_7f4a_7c15
+  trust { s[0]=_splitmix64(&st); s[1]=_splitmix64(&st); s[2]=_splitmix64(&st); s[3]=_splitmix64(&st) }
+ res=math.rotl(s[1]*5,7)*9; t=s[1]<<17
+ s[2]^=s[0]; s[3]^=s[1]; s[1]^=s[2]; s[0]^=s[3]; s[2]^=t; s[3]=math.rotl(s[3],45)
+ res
+
+Rng.u32() uint: next()>>32
+
+/// Returns an unbiased uniform integer in `[0, bound)` via Lemire's method (`0` if `bound <= 1`).
+Rng.below(bound uint) uint:
+ if bound<=1: return 0
+ if (bound&(bound-1))==0: return next()&(bound-1)
+ p=_mul128(next(),bound)
+ if p.1<bound:
+  t=(0-bound)%bound
+  while p.1<t: p=_mul128(next(),bound)
+ p.0
+
+/// Returns an unbiased uniform signed integer in `[lo, hi)` (returns `lo` if `hi <= lo`).
+Rng.range(lo,hi int) int: if hi<=lo: lo else: ((lo as uint)+below((hi as uint)-(lo as uint))) as int
+
+/// Returns a uniform double in `[0.0, 1.0)` using 53 bits of precision.
+Rng.f64_01() f64: ((next()>>11) as f64)*(1.0/9007199254740992.0)
+
+/// Fills `buf` with pseudorandom bytes.
+Rng.fill(buf []byte):
+ i=0
+ while buf.len-i>=8:
+  v=next()
+  for k..8: buf[i+k]=((v>>(k*8))&0xff) as byte
+  i+=8
+ if i<buf.len:
+  v=next(); k=0
+  while i<buf.len { buf[i]=((v>>(k*8))&0xff) as byte; i++; k++ }
+
+/// Shuffles `a[0..n]` uniformly in place (Fisher-Yates).
+Rng.shuffle_u64(a *uint,n uint) uses mem:
+ if n<=1: return
+ i=n-1
+ while i>0 { j=below(i+1); t=a[i]; a[i]=a[j]; a[j]=t; i-- }
+
+/// Fills `buf` with OS CSPRNG bytes (`getentropy` / `crypto.randomFillSync`).
+fill_random(buf []byte)!rand uses io:
+ if buf.len==0: return
+ (trust { sys_random(buf.ptr,buf.len) })>=0 else rand
+
+/// Creates a new `Rng` seeded directly with 256 bits from the OS CSPRNG.
+seed_os() Rng!rand uses io:
+ raw byte[32]; fill_random(raw[..])?
+ st u64[4]
+ for k..4:
+  v=0
+  for b..8: v|=(raw[k*8+b] as uint)<<(b*8)
+  st[k]=v
+ trust { memzero(raw.ptr,32) }
+ if (st[0]|st[1]|st[2]|st[3])==0: st[0]=1
+ Rng{s=st}
+
+test "rand xoshiro256** determinism, Lemire ranges, and shuffle":
+ r1=rng(0); r2=rng(0); r3=rng(1); same=true
+ for _i..16 { a=r1.next(); assert(a==r2.next()); if a!=r3.next(): same=false }
+ assert(!same)
+ // Default zero-initialized Rng auto-seeds safely instead of sticking at 0.
+ rz=Rng{}; assert(rz.next()!=0||rz.next()!=0)
+ prev=r1.next(); diff=0
+ for _i..32 { v=r1.next(); if v!=prev: diff++; prev=v; assert(r1.u32()<=0xffff_ffff) }
+ assert(diff>28&&r1.below(0)==0&&r1.below(1)==0&&r1.below(2)<2)
+ assert(r1.range(0,0)==0&&r1.range(0,1)==0&&r1.range(5,5)==5&&r1.range(9,2)==9)
+ imin=(0x8000_0000_0000_0000) as int; imax=(0x7fff_ffff_ffff_ffff) as int
+ _=r1.range(imin,imax); assert(r1.below(0xffff_ffff_ffff_ffff)<0xffff_ffff_ffff_ffff)
+ // Unbiased Lemire distribution sanity across odd bound (3) and power-of-two (8).
+ c3 uint[3]
+ for _i..300:
+  b3=r1.below(3); assert(b3<3); c3[b3]++
+  assert(r1.below(8)<8&&r1.below(17)<17)
+  x=r1.range(-10,10); assert(x>=-10&&x<10)
+  f=r1.f64_01(); assert(f>=0.0&&f<1.0)
+ assert(c3[0]>60&&c3[1]>60&&c3[2]>60)
+ buf byte[19]; r1.fill(buf[..0]); r1.fill(buf[..]); nz=0
+ for c in buf: if c!=0: nz++
+ assert(nz>0)
+ arr uint[32]; sum_in=0
+ for i..32 { arr[i]=i*13+7; sum_in+=arr[i] }
+ r1.shuffle_u64(arr.ptr,0); r1.shuffle_u64(arr.ptr,1)
+ r1.shuffle_u64(arr.ptr,32); sum_out=0; moved=0
+ for i,v in arr { sum_out+=v; if v!=i*13+7: moved++ }
+ assert(sum_in==sum_out&&moved>0)
+ ra byte[32]; rb byte[32]; fill_random(ra[..0])?; fill_random(ra[..])?; fill_random(rb[..])?
+ rnz=0; rdiff=0
+ for i..32 { if ra[i]!=0: rnz++; if ra[i]!=rb[i]: rdiff++ }
+ assert(rnz>0&&rdiff>0)
+ big1 byte[300]; big2 byte[300]; fill_random(big1[..])?; fill_random(big2[..])?
+ bnz=0; bdiff=0; tdiff=0
+ for i..300 { if big1[i]!=0: bnz++; if big1[i]!=big2[i]: bdiff++ }
+ for i in 256..300: if big1[i]!=big2[i]: tdiff++
+ assert(bnz>0&&bdiff>0&&tdiff>0)
+ os1=seed_os()?; os2=seed_os()?; sdiff=0
+ for _i..4: if os1.next()!=os2.next(): sdiff++
+ assert(sdiff>0)

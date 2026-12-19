@@ -1,0 +1,316 @@
+/// Fast, idempotent, syntax-preserving `.qq` formatter (`canon`, `pretty`, `dense`).
+
+FM_CANON = 0
+FM_PRETTY = 1
+FM_DENSE = 2
+
+// Token classes for whitespace-safe intra-line formatting.
+_TC_NONE = 0
+_TC_WORD = 1     // identifier, keyword, number
+_TC_LIT = 2      // "...", '...', r"..."
+_TC_OPEN = 3     // ( [
+_TC_CLOSE = 4    // ) ]
+_TC_LBRACE = 5   // {
+_TC_RBRACE = 6   // }
+_TC_SEP = 7      // , ;
+_TC_COLON = 8    // :
+_TC_EQ = 9       // = == != <= >= += -= *= /= %= &= |= ^= <<= >>= ??= ??
+_TC_MAXEQ = 10   // max= min= (must keep ws before when after_lhs)
+_TC_BIN = 11     // && || << >> + / % ^ |
+_TC_TIGHT = 12   // . .. ?. ?[ ++ -- -> => @ ~ ! ? * & - < >
+
+_is_ws(b byte) bool: b == ' ' || b == '\t' || b == '\r'
+_is_id0(b byte) bool: ('a' <= b <= 'z') || ('A' <= b <= 'Z') || b == '_'
+_is_id(b byte) bool: _is_id0(b) || ('0' <= b <= '9')
+_is_dig(b byte) bool: '0' <= b <= '9'
+
+/// Scans past a quoted literal starting at `i` (`"` or `'`); if `raw`, `\` does not escape.
+_scan_quote(s str, i uint, q byte, raw bool) uint:
+ j = i + 1
+ while j < s.len:
+  b = s[j]
+  if !raw && b == '\\' && j + 1 < s.len { j += 2; continue }
+  j++
+  if b == q: break
+ j
+
+/// Finds byte index of line-comment `//` outside string/char literals, or `s.len`.
+find_comment(s str) uint:
+ i = 0
+ prev_id = false
+ while i < s.len:
+  b = s[i]
+  if b == 'r' && !prev_id && i + 1 < s.len && s[i + 1] == '"':
+   i = _scan_quote(s, i + 1, '"', true)
+   prev_id = false
+   continue
+  if b == '"' || b == '\'':
+   i = _scan_quote(s, i, b, false)
+   prev_id = false
+   continue
+  if b == '/' && i + 1 < s.len && s[i + 1] == '/':
+   return i
+  prev_id = _is_id(b)
+  i++
+ s.len
+
+_at(s str, i uint) byte:
+ if i < s.len: s[i] else: 0
+
+_is_eq_op(s str, st uint, ln uint) bool:
+ if ln == 1: return s[st] == '='
+ if ln == 3: return s[st] != '.' // <<= >>= ??= (not ..=)
+ a = s[st]; b = s[st + 1]
+ (b == '=' && a != ':') || (a == '?' && b == '?')
+
+_is_bin_op(s str, st uint, ln uint) bool:
+ if ln == 2:
+  a = s[st]; b = s[st + 1]
+  return (a == '&' && b == '&') || (a == '|' && b == '|') || (a == '<' && b == '<') || (a == '>' && b == '>')
+ if ln == 1:
+  a = s[st]
+  return a == '+' || a == '/' || a == '%' || a == '^' || a == '|'
+ false
+
+_scan_num(s str, st uint) uint:
+ i = st + 1
+ is_hex = s[st] == '0' && i < s.len && (s[i] == 'x' || s[i] == 'X')
+ while i < s.len:
+  b = s[i]
+  if _is_id(b):
+   if !is_hex && (b == 'e' || b == 'E') && i + 1 < s.len && (s[i + 1] == '+' || s[i + 1] == '-'):
+    i += 2
+    continue
+   i++
+  elif b == '.' && i + 1 < s.len && _is_dig(s[i + 1]):
+   i++
+  else:
+   break
+ i
+
+_scan_punct(s str, st uint) uint:
+ a = s[st]; b = _at(s, st + 1); c = _at(s, st + 2)
+ if (a == '?' && b == '?' && c == '=') || (a == '<' && b == '<' && c == '=') || (a == '>' && b == '>' && c == '=') || (a == '.' && b == '.' && c == '='):
+  return 3
+ if (a == '=' && b == '=') || (a == '!' && b == '=') || (a == '<' && b == '=') || (a == '>' && b == '='): return 2
+ if (a == '&' && b == '&') || (a == '|' && b == '|') || (a == '<' && b == '<') || (a == '>' && b == '>'): return 2
+ if (a == '.' && b == '.') || (a == '?' && b == '.') || (a == '?' && b == '[') || (a == '?' && b == '?'): return 2
+ if (a == '+' && b == '+') || (a == '-' && b == '-') || (a == ':' && b == '=') || (a == '-' && b == '>'): return 2
+ if (a == '=' && b == '>') || (b == '=' && (a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '&' || a == '|' || a == '^')):
+  return 2
+ 1
+
+/// True if placing byte `b` immediately after byte `a` could fuse into a different token.
+_would_fuse(a byte, b byte) bool:
+ if _is_id(a) && _is_id(b): return true
+ if a == '/' && b == '/': return true
+ if a == '+' && (b == '+' || b == '='): return true
+ if a == '-' && (b == '-' || b == '=' || b == '>'): return true
+ if a == '<' && (b == '<' || b == '='): return true
+ if a == '>' && (b == '>' || b == '='): return true
+ if a == '=' && (b == '=' || b == '>'): return true
+ if a == '!' && b == '=': return true
+ if a == '&' && (b == '&' || b == '='): return true
+ if a == '|' && (b == '|' || b == '='): return true
+ if a == '?' && (b == '?' || b == '[' || b == '.'): return true
+ if a == '.' && b == '.': return true
+ if a == ':' && b == '=': return true
+ if (a == '*' || a == '/' || a == '%' || a == '^') && b == '=': return true
+ false
+
+_is_pad_pretty(s str, st uint, ln uint, tc uint) bool:
+ if tc == _TC_EQ || tc == _TC_MAXEQ: return true
+ if tc != _TC_BIN: return false
+ // Keep `/` and `|` spacing untouched so `import a/b` and `!err1|err2` stay clean.
+ !(ln == 1 && (s[st] == '/' || s[st] == '|'))
+
+_is_compact_op(tc uint) bool:
+ tc == _TC_EQ || tc == _TC_BIN
+
+_need_space(mode uint, ptc uint, ps str, had_ws bool, ctc uint, cs str) bool:
+ if ptc == _TC_NONE: return false
+ lb = ps[ps.len - 1]
+ fb = cs[0]
+ if _would_fuse(lb, fb): return true
+ // Never glue `r` to `"..."`, or `max`/`min` to `=`.
+ if ptc == _TC_WORD && ps == "r" && fb == '"': return true
+ if ptc == _TC_WORD && (ps == "max" || ps == "min") && cs == "=" && had_ws: return true
+ // Preserve whitespace sensitivity on `{`, `<`, `(`, `[`, `?` and `!`, `*`, `&`, `-`.
+ if ctc == _TC_LBRACE && had_ws: return true
+ if (fb == '<' || fb == '(' || fb == '[' || fb == '?') && had_ws:
+  // Only safe to drop space before `(` / `[` after `,` `;` `=` `:` or binary ops in compact modes.
+  if mode == FM_PRETTY: return !(ptc == _TC_OPEN)
+  if ptc == _TC_OPEN || ptc == _TC_SEP || ptc == _TC_EQ || ptc == _TC_MAXEQ || ptc == _TC_BIN: return false
+  if ptc == _TC_COLON && mode == FM_DENSE: return false
+  return true
+ if ctc == _TC_OPEN || ctc == _TC_LBRACE:
+  if !had_ws: return false
+ // `max=` / `min=` requires whitespace before when following an identifier/`]`/`)`.
+ if ctc == _TC_MAXEQ: return had_ws || ptc == _TC_WORD || ptc == _TC_CLOSE
+ // Never put space right after `(` `[` or right before `)` `]` `,` `;`.
+ if ptc == _TC_OPEN || ctc == _TC_CLOSE || ctc == _TC_SEP: return false
+ if ptc == _TC_TIGHT && (ps == "*" || ps == "&" || ps == "-" || ps == "!" || ps == "?" || ps == "<" || ps == ">"):
+  return had_ws
+ if ctc == _TC_TIGHT && (cs == "*" || cs == "&" || cs == "-" || cs == "!" || cs == ">" || cs == "?"):
+  if mode == FM_PRETTY:
+   if _is_pad_pretty(ps, 0, ps.len, ptc) || ptc == _TC_SEP || ptc == _TC_COLON: return true
+  if mode != FM_PRETTY && (ptc == _TC_EQ || ptc == _TC_MAXEQ || ptc == _TC_BIN || ptc == _TC_SEP):
+   return false
+  return had_ws
+ if ctc == _TC_COLON: return false
+ if ptc == _TC_COLON:
+  if mode == FM_DENSE: return false
+  return true
+ if ptc == _TC_LBRACE:
+  if mode == FM_DENSE || mode == FM_CANON: return false
+  return had_ws
+ if ctc == _TC_RBRACE:
+  if mode == FM_DENSE || mode == FM_CANON: return false
+  return had_ws
+ if mode == FM_PRETTY:
+  if ptc == _TC_SEP: return true
+  if _is_pad_pretty(ps, 0, ps.len, ptc) || _is_pad_pretty(cs, 0, cs.len, ctc): return true
+  return had_ws
+ // FM_CANON and FM_DENSE: pack around unambiguous separators and binary/assign ops.
+ if ptc == _TC_SEP || ptc == _TC_MAXEQ: return false
+ if _is_compact_op(ptc) || _is_compact_op(ctc): return false
+ had_ws
+
+_fmt_code_line(line str, mode uint, sb *Buf):
+ i = 0
+ ptc = _TC_NONE
+ ps = ""
+ saw_ws = false
+ while i < line.len:
+  b = line[i]
+  if _is_ws(b):
+   saw_ws = true
+   i++
+   continue
+  st = i
+  tc = _TC_TIGHT
+  if b == 'r' && i + 1 < line.len && line[i + 1] == '"':
+   i = _scan_quote(line, i + 1, '"', true)
+   tc = _TC_LIT
+  elif b == '"' || b == '\'':
+   i = _scan_quote(line, i, b, false)
+   tc = _TC_LIT
+  elif _is_id0(b):
+   while i < line.len && _is_id(line[i]): i++
+   w = line[st..i]
+   if (w == "max" || w == "min") && saw_ws && (ptc == _TC_WORD || ptc == _TC_CLOSE) && _at(line, i) == '=' && _at(line, i + 1) != '=':
+    i++
+    tc = _TC_MAXEQ
+   else:
+    tc = _TC_WORD
+  elif _is_dig(b):
+   i = _scan_num(line, st)
+   tc = _TC_WORD
+  else:
+   ln = _scan_punct(line, st)
+   i = st + ln
+   if ln == 1 && (b == '(' || b == '['): tc = _TC_OPEN
+   elif ln == 1 && (b == ')' || b == ']'): tc = _TC_CLOSE
+   elif ln == 1 && b == '{': tc = _TC_LBRACE
+   elif ln == 1 && b == '}': tc = _TC_RBRACE
+   elif ln == 1 && (b == ',' || b == ';'): tc = _TC_SEP
+   elif ln == 1 && b == ':': tc = _TC_COLON
+   elif _is_eq_op(line, st, ln): tc = _TC_EQ
+   elif _is_bin_op(line, st, ln): tc = _TC_BIN
+  cs = line[st..i]
+  if _need_space(mode, ptc, ps, saw_ws, tc, cs): sb.push_byte(' ')
+  sb.push(cs)
+  ptc = tc
+  ps = cs
+  saw_ws = false
+
+_indent_of(line str) uint:
+ col = 0
+ for i..line.len:
+  b = line[i]
+  if b == ' ': col++
+  elif b == '\t': col += 4
+  else: break
+ col
+
+_indent_depth_code(istack *Vec<uint>, ind uint) uint:
+ top = istack[istack.len - 1]
+ if ind > top:
+  istack.push(ind)
+  return istack.len - 1
+ while istack.len > 1 && istack[istack.len - 1] > ind:
+  istack.len--
+ if istack[istack.len - 1] < ind:
+  istack.push(ind)
+ istack.len - 1
+
+_MAX_INDENT_DEPTH = 64
+
+_indent_depth_comment(istack *Vec<uint>, ind uint) uint:
+ if ind == 0: return 0
+ if ind > istack[istack.len - 1]: return istack.len
+ lo = 0; hi = istack.len - 1
+ while lo < hi:
+  mid = lo + ((hi - lo) >> 1)
+  if istack[mid] < ind: lo = mid + 1 else: hi = mid
+ lo
+
+_push_indent(sb *Buf, depth uint, unit uint):
+ d = if depth > _MAX_INDENT_DEPTH: _MAX_INDENT_DEPTH else: depth
+ n = d * unit
+ pad = "                                "
+ while n >= pad.len { sb.push(pad); n -= pad.len }
+ if n > 0: sb.push(pad[0..n])
+
+/// Formats `src` using `FM_CANON` (0), `FM_PRETTY` (1), or `FM_DENSE` (2).
+/// Returns an owned `str` (caller may `free(s.ptr as *byte)` when `s.len > 0`).
+format_src(src str, mode uint) Buf uses alloc mem:
+ unit = if mode == FM_PRETTY: 4 else: 1
+ cap = if mode == FM_PRETTY: src.len + (src.len >> 2) + 32 else: src.len + 16
+ sb = str.buf_with_cap(cap)
+ istack = vec.with_cap<uint>(16)
+ istack.push(0)
+ prev_blank = true
+ i = 0
+ while i < src.len:
+  ls = i
+  while i < src.len && src[i] != '\n': i++
+  le = i
+  if i < src.len: i++
+  if le > ls && src[le - 1] == '\r': le--
+  raw = src[ls..le]
+  ws_end = 0
+  while ws_end < raw.len && (raw[ws_end] == ' ' || raw[ws_end] == '\t'): ws_end++
+  body = raw[ws_end..raw.len]
+  if body.len == 0:
+   if mode != FM_DENSE && !prev_blank && sb.len > 0:
+    sb.push_byte('\n')
+    prev_blank = true
+   continue
+  ind = _indent_of(raw)
+  cpos = find_comment(body)
+  code = str.trim_right(body[0..cpos])
+  has_cmt = cpos < body.len
+  cmt = if has_cmt: str.trim_right(body[cpos..body.len]) else: ""
+  is_doc = has_cmt && str.starts_with(cmt, "///")
+  if code.len == 0:
+   if mode == FM_DENSE && !is_doc: continue
+   d = _indent_depth_comment(&istack, ind)
+   _push_indent(&sb, d, unit)
+   sb.push(cmt)
+   sb.push_byte('\n')
+   prev_blank = false
+   continue
+  d = _indent_depth_code(&istack, ind)
+  _push_indent(&sb, d, unit)
+  _fmt_code_line(code, mode, &sb)
+  if has_cmt && (mode != FM_DENSE || is_doc):
+   sb.push_byte(' ')
+   sb.push(cmt)
+  sb.push_byte('\n')
+  prev_blank = false
+ istack.close()
+ // Strip trailing blank line, keeping a single trailing `\n` when non-empty.
+ while sb.len > 1 && sb[sb.len - 1] == '\n' && sb[sb.len - 2] == '\n':
+  sb.len--
+ sb

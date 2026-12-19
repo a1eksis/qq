@@ -1,0 +1,127 @@
+// Scope-aware suggestions are offered for review, never applied by --fix.
+use super::collect::Checker;
+use super::fx::FnCtx;
+use super::*;
+
+fn near(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() < 3 || a.len().abs_diff(b.len()) > 1 { return false; }
+    let i = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if a.len() > b.len() { return a[i + 1..] == b[i..]; }
+    if a.len() < b.len() { return a[i..] == b[i + 1..]; }
+    i < a.len() && (a[i + 1..] == b[i + 1..] ||
+        (i + 1 < a.len() && a[i] == b[i + 1] && a[i + 1] == b[i] && a[i + 2..] == b[i + 2..]))
+}
+
+#[derive(Default)]
+struct Choice<'a> {
+    want: &'a str,
+    hit: Option<String>,
+    ambiguous: bool,
+}
+
+impl<'a> Choice<'a> {
+    fn new(want: &'a str) -> Self { Self { want, ..Self::default() } }
+
+    fn add(&mut self, s: &str) {
+        if self.ambiguous || self.hit.as_deref() == Some(s) || !near(self.want, s) { return; }
+        if self.hit.is_some() { self.ambiguous = true; }
+        else { self.hit = Some(s.into()); }
+    }
+
+    fn report(self, c: &mut Checker<'_>, code: &'static str, span: Span, msg: String) {
+        let end = span.end as usize;
+        if !self.ambiguous && let Some(hit) = self.hit
+            && let Some(start) = end.checked_sub(self.want.len())
+            && c.sm.files.get(span.file.0 as usize).and_then(|f| f.src.get(start..end)) == Some(self.want)
+        {
+            c.diags.suggest(code, Span::new(span.file, start, end), msg, hit);
+        } else { c.diags.error(code, span, msg); }
+    }
+
+    fn fields(&mut self, c: &Checker<'_>, ctx: &FnCtx, sid: StructId, call: bool) {
+        let info = &c.types.structs[sid.0 as usize];
+        let visible = |n: &str| info.module == ctx.module || !n.starts_with('_');
+        if call {
+            for n in c.method_map[sid.0 as usize].keys() {
+                if visible(n) { self.add(n); }
+            }
+            let name = info.generic_origin.as_ref().map_or(&info.name, |(_, n, _)| n);
+            for (mi, recv, n) in c.generic_methods.keys() {
+                if *mi == info.module && recv == name && visible(n) { self.add(n); }
+            }
+        } else {
+            for f in &info.fields { if visible(&f.name) { self.add(&f.name); } }
+        }
+    }
+}
+
+impl Checker<'_> {
+    pub(super) fn suggest_name(&mut self, ctx: &FnCtx, span: Span, name: &str, module: Option<usize>, call: bool) {
+        let mut choice = Choice::new(name);
+        let mi = module.unwrap_or(ctx.module);
+        if module.is_none() {
+            for (n, t) in ctx.scopes.iter().map(|(n, t)| (n, t)).chain(ctx.captures.iter().map(|(n, t, _)| (n, t))) {
+                if !call || matches!(self.types.get(*t), Ty::FnPtr { .. } | Ty::Closure { .. }) { choice.add(n); }
+            }
+            if let Some(s) = ctx.recv { choice.fields(self, ctx, s, call); }
+            if !call { for (_, s) in &ctx.withs { choice.fields(self, ctx, *s, false); } }
+        }
+        let mut add = |n: &String| if ctx.module == mi || !n.starts_with('_') { choice.add(n); };
+        self.fn_map[mi].keys().for_each(&mut add);
+        if call {
+            self.generic_fns[mi].keys().for_each(&mut add);
+            self.extern_map[mi].keys().for_each(&mut add);
+        } else {
+            self.global_map[mi].keys().for_each(&mut add);
+            self.consts[mi].keys().for_each(&mut add);
+            self.const_array_map[mi].keys().for_each(&mut add);
+        }
+        let kind = if call { "function" } else if module.is_some() { "symbol" } else { "identifier" };
+        choice.report(self, "E108", span, format!("undefined {kind} '{name}'"));
+    }
+
+    pub(super) fn suggest_member(&mut self, ctx: &FnCtx, span: Span, ty: TyId, name: &str, call: bool) {
+        let mut choice = Choice::new(name);
+        if let Some((sid, _)) = self.types.struct_id_of(ty) {
+            choice.fields(self, ctx, sid, call);
+        } else if !call && (self.types.is_slice_like(ty) || matches!(self.types.get(ty), Ty::Array { .. })) {
+            choice.add("len"); choice.add("ptr");
+        } else if call && let Some((eid, _)) = self.types.enum_id_of(ty) {
+            for (id, n) in self.enum_method_map.keys() {
+                if *id == eid && (!n.starts_with('_') || self.types.enums[id.0 as usize].module == ctx.module) { choice.add(n); }
+            }
+        }
+        let kind = if call { "method" } else { "field or method" };
+        let msg = format!("type '{}' has no {kind} '{name}'", self.types.display(ty));
+        choice.report(self, "E109", span, msg);
+    }
+
+    pub(super) fn suggest_ctor(&mut self, span: Span, name: &str, variants: &[EnumVariant]) {
+        let mut choice = Choice::new(name);
+        for v in variants { choice.add(&v.name); }
+        choice.report(self, "E107", span, format!("unknown enum variant '{name}'"));
+    }
+
+    pub(super) fn suggest_variant(&mut self, span: Span, name: &str, eid: Option<EnumId>) {
+        let mut choice = Choice::new(name);
+        if let Some(id) = eid {
+            for v in &self.types.enums[id.0 as usize].variants { choice.add(&v.name); }
+        }
+        choice.report(self, "E107", span, format!("unknown enum variant '{name}'"));
+    }
+
+    pub(super) fn checked_variant(&mut self, ctx: &FnCtx, eid: EnumId, name: &str, span: Span) -> Option<(EnumId, usize)> {
+        let idx = self.types.enums[eid.0 as usize].variant_index(name);
+        if ctx.report && idx.is_none() {
+            let e = &self.types.enums[eid.0 as usize];
+            if e.module == ctx.module || !e.name.starts_with('_') { self.suggest_variant(span, name, Some(eid)); }
+        }
+        idx.map(|i| (eid, i))
+    }
+
+    pub(super) fn suggest_dot(&mut self, span: Span, name: &str, expected: Option<TyId>) {
+        let eid = expected.and_then(|t| if let Ty::Enum(e) = self.types.get(t) { Some(*e) } else { None });
+        self.suggest_variant(span, name, eid);
+    }
+}

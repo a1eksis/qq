@@ -1,0 +1,375 @@
+/// Markdown API documentation generator for `qq doc`.
+
+import ast.*; import pool.*; import sigs.*
+strip_doc(raw str) str:
+ t = str.trim_left(raw)
+ if !str.starts_with(t, "///"): return ""
+ rest = t[3..t.len]
+ if rest.len > 0 && rest[0] == ' ': rest = rest[1..rest.len]
+ str.trim_right(rest)
+
+_is_doc_line(raw str) bool:
+ str.starts_with(str.trim_left(raw), "///")
+
+_emit_doc_range(src str, li *LineIdx, st, en uint, sb *Buf) bool:
+ while st < en && strip_doc(get_line(src, li, st)).len == 0: st++
+ while en > st && strip_doc(get_line(src, li, en - 1)).len == 0: en--
+ if st >= en: return false
+ prev_blank = false
+ for cur in st..en:
+  t = strip_doc(get_line(src, li, cur))
+  if t.len == 0:
+   if prev_blank: continue
+   prev_blank = true
+  else: prev_blank = false
+  sb.push(t); sb.push_byte('\n')
+ true
+
+_emit_doc_above(src str, li *LineIdx, ln uint, sb *Buf) bool:
+ if ln <= 1: return false
+ st = ln
+ while st > 1:
+  if !_is_doc_line(get_line(src, li, st - 1)): break
+  st--
+ if st == ln: return false
+ _emit_doc_range(src, li, st, ln, sb)
+
+_emit_mod_doc(src str, li *LineIdx, first_decl_line uint, sb *Buf) bool:
+ if li.nlines == 0 || !_is_doc_line(get_line(src, li, 1)): return false
+ end = 1
+ while end <= li.nlines && _is_doc_line(get_line(src, li, end)):
+  end++
+ // If immediately attached to the first decl, leave it for that decl.
+ if first_decl_line > 0 && end == first_decl_line: return false
+ _emit_doc_range(src, li, 1, end, sb)
+
+_fmt_fn_decl(sm *tys.Sema, mi uint, dl ast.Decl, sb *Buf) bool:
+ fd = sm.ctx.fndecls[dl.a]
+ if pool.is_priv(fd.name): return false
+ if fd.recv.len > 0 && pool.is_priv(fd.recv): return false
+ is_gen = fd.tp_n > 0 || fd.rtp_n > 0 || (fd.recv.len > 0 && sm.gstruct_map.has(pool.key_mi(&sm.ctx.sp, mi, fd.recv)))
+ if is_gen:
+  fmt_gen_fn_to(sm.ctx, fd, sb)
+  return true
+ fid = lookup_fn_id(sm, mi, fd)
+ if fid == ast.NO: return false
+ f = sm.fns[fid]
+ if f.is_test || f.is_priv || f.is_mono: return false
+ fmt_fn_sig_to(sm, f, sb)
+ true
+
+format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str uses alloc mem:
+ roots = map.str_new(); dsp = pool.pool_new()
+ if no_deps:
+  for i..root_files.len: roots.set(norm_path(&dsp, root_files[i]), 1)
+ est = sm.fns.len * 80 + sm.structs.len * 96 + 256
+ sb = str.buf_with_cap(est); tmp = str.buf_with_cap(128); need_gap = false
+ for mi..sm.ctx.mods.len:
+  m = sm.ctx.mods[mi]
+  if no_std && is_std_mod(sm.ctx, m): continue
+  if no_deps && !(m.file < sm.ctx.files.len && roots.has(sm.ctx.files[m.file].path)): continue
+  if sb.len > 0 { sb.push_byte('\n'); need_gap = false }
+  sb.push("# "); sb.push(m.name); sb.push_byte('\n')
+  has_src = m.file < sm.ctx.files.len
+  src = if has_src: sm.ctx.files[m.file].src else: ""
+  li = build_lines(src)
+  first_ln = if m.decl_n > 0: sm.ctx.decls[m.decl_s].line else: 0
+  if has_src && _emit_mod_doc(src, &li, first_ln, &sb): need_gap = true
+  for di..m.decl_n:
+   dl = sm.ctx.decls[m.decl_s + di]
+   if dl.kind == ast.DK_TEST || dl.kind == 0: continue
+   if dl.kind != ast.DK_FN && pool.is_priv(dl.name): continue
+   tmp.clear()
+   ok = if dl.kind == ast.DK_FN: _fmt_fn_decl(sm, mi, dl, &tmp) else: fmt_decl_sig_to(sm, mi, dl, true, true, &tmp)
+   if !ok: continue
+   if need_gap { sb.push_byte('\n'); need_gap = false }
+   sb.push("### `"); sb.push(tmp.as_str()); sb.push("`\n")
+   if has_src && _emit_doc_above(src, &li, dl.line, &sb): need_gap = true
+  li.offs.close()
+ tmp.close(); roots.close(); dsp.close()
+ sm.ctx.sp.take(&sb)
+
+// --- Fast AST-only trust scan, expr formatting, and `sigs --no-deps` ---
+
+_bop_str(op uint) str:
+ match op:
+  BO_LOR: "||"
+  BO_LAND: "&&"
+  BO_EQ: "=="
+  BO_NE: "!="
+  BO_LT: "<"
+  BO_LE: "<="
+  BO_GT: ">"
+  BO_GE: ">="
+  BO_OR: "|"
+  BO_XOR: "^"
+  BO_AND: "&"
+  BO_SHL: "<<"
+  BO_SHR: ">>"
+  BO_ADD: "+"
+  BO_SUB: "-"
+  BO_MUL: "*"
+  BO_DIV: "/"
+  BO_REM: "%"
+  _: "?"
+
+_t_if(ctx *Ctx, id, d uint, m *uint):
+ if id >= ctx.ifs.len || *m == 3: return
+ df = ctx.ifs[id]; _t_e(ctx, df.cond, d + 1, m); _t_ss(ctx, df.th_s, df.th_n, d + 1, m)
+ for i..df.el_n { el = ctx.elifs[df.el_s + i]; _t_e(ctx, el.cond, d + 1, m); _t_ss(ctx, el.b_s, el.b_n, d + 1, m) }
+ _t_ss(ctx, df.eb_s, df.eb_n, d + 1, m)
+
+_t_ss(ctx *Ctx, s, n, d uint, m *uint):
+ if d > 256 || *m == 3: return
+ for i..n:
+  if *m == 3: return
+  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
+  if k == SK_TRUST { *m = *m | (if st.flag: 3 else: 1); _t_ss(ctx, st.a, st.b, d + 1, m) }
+  elif k == SK_IF: _t_if(ctx, st.a, d + 1, m)
+  elif k == SK_WHILE { _t_e(ctx, st.a, d + 1, m); _t_ss(ctx, st.b, st.c, d + 1, m) }
+  elif k == SK_FOR_RANGE || k == SK_FOR_ITER { _t_e(ctx, st.a, d + 1, m); _t_e(ctx, st.b, d + 1, m); _t_ss(ctx, st.c, st.d, d + 1, m) }
+  elif k == SK_MATCH { _t_e(ctx, st.a, d + 1, m); for j..st.c { _t_ss(ctx, ctx.arms[st.b + j].b_s, ctx.arms[st.b + j].b_n, d + 1, m) } }
+  elif k == SK_DEFER: _t_ss(ctx, st.a, st.b, d + 1, m)
+  elif k == SK_ASSIGN { _t_e(ctx, st.a, d + 1, m); _t_e(ctx, st.c, d + 1, m) }
+  elif k == SK_DECL: _t_e(ctx, st.b, d + 1, m)
+  elif k == SK_GUARD { _t_e(ctx, st.a, d + 1, m); if st.b == GK_RETURN: _t_e(ctx, st.c, d + 1, m) }
+  elif k == SK_EXPR || k == SK_INCDEC || k == SK_WITH || k == SK_USE || k == SK_RETURN: _t_e(ctx, st.a, d + 1, m)
+  elif k == SK_UNPACK: _t_e(ctx, st.c, d + 1, m)
+
+_t_e(ctx *Ctx, id, d uint, m *uint):
+ if id == NO || id >= ctx.exprs.len || d > 256 || *m == 3: return
+ ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_TRUST { *m = *m | (if ex.flag: 3 else: 1); _t_ss(ctx, ex.a, ex.b, d + 1, m) }
+ elif k == EK_UNARY || k == EK_CAST: _t_e(ctx, ex.b, d + 1, m)
+ elif k == EK_BINARY { _t_e(ctx, ex.b, d + 1, m); _t_e(ctx, ex.c, d + 1, m) }
+ elif k == EK_INDEX || k == EK_COALESCE { _t_e(ctx, ex.a, d + 1, m); _t_e(ctx, ex.b, d + 1, m) }
+ elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY || k == EK_FIELD: _t_e(ctx, ex.a, d + 1, m)
+ elif k == EK_SLICE { _t_e(ctx, ex.a, d + 1, m); _t_e(ctx, ex.b, d + 1, m); _t_e(ctx, ex.c, d + 1, m) }
+ elif k == EK_CALL { _t_e(ctx, ex.a, d + 1, m); for i..ex.ival { _t_e(ctx, ctx.cargs[ex.d + i].val, d + 1, m) } }
+ elif k == EK_FSTR { for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _t_e(ctx, pe, d + 1, m) } }
+ elif k == EK_CHAINED || k == EK_ARRAY { for i..ex.b { _t_e(ctx, ctx.ids[ex.a + i], d + 1, m) } }
+ elif k == EK_IN { _t_e(ctx, ex.a, d + 1, m); for i..ex.c { _t_e(ctx, ctx.ids[ex.b + i], d + 1, m) } }
+ elif k == EK_STRUCT { for i..ex.c { _t_e(ctx, ctx.lfields[ex.b + i].val, d + 1, m) } }
+ elif k == EK_IF: _t_if(ctx, ex.a, d + 1, m)
+ elif k == EK_MATCH { _t_e(ctx, ex.a, d + 1, m); for j..ex.c { _t_ss(ctx, ctx.arms[ex.b + j].b_s, ctx.arms[ex.b + j].b_n, d + 1, m) } }
+ elif k == EK_CATCH { _t_e(ctx, ex.a, d + 1, m); for j..ex.c { _t_ss(ctx, ctx.carms[ex.b + j].b_s, ctx.carms[ex.b + j].b_n, d + 1, m) } }
+ elif k == EK_GENERIC_REF: _t_e(ctx, ex.a, d + 1, m)
+ elif k == EK_LAMBDA: _t_ss(ctx, ex.c, ex.d, d + 1, m)
+
+scan_trust(ctx *Ctx, s, n uint) uint:
+ m = 0; _t_ss(ctx, s, n, 0, &m); m
+
+// Source literals need qq escapes, including for embedded NUL and non-UTF-8 bytes.
+_literal_byte(sb *Buf,b,q byte):
+ if b==q||b=='\\' { sb.push_byte('\\'); sb.push_byte(b) }
+ elif b in '\n','\r','\t' { sb.push_byte('\\'); sb.push_byte(if b=='\n': 'n' elif b=='\r': 'r' else: 't') }
+ elif 32<=b<127: sb.push_byte(b)
+ else { sb.push("\\x"); if b<16: sb.push_byte('0'); sb.push_hex(b as uint) }
+
+fmt_expr_to(ctx *Ctx, id, d uint, sb *Buf) uses alloc mem:
+ if id == NO || id >= ctx.exprs.len || d > 16 { sb.push("..."); return }
+ ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_INT: sb.push_u64(ex.ival)
+ elif k == EK_FLOAT: sb.push(ex.s)
+ elif k == EK_BOOL: sb.push(if ex.flag: "true" else: "false")
+ elif k == EK_CHAR { sb.push_byte('\''); _literal_byte(sb,ex.ival as byte,'\''); sb.push_byte('\'') }
+ elif k == EK_STR:
+  sb.push_byte('"')
+  utf8=str.is_utf8(ex.s)
+  for b in ex.s { if utf8&&b>=128: sb.push_byte(b) else: _literal_byte(sb,b,'"') }
+  sb.push_byte('"')
+ elif k == EK_NONE: sb.push("none")
+ elif k == EK_IDENT: sb.push(ex.s)
+ elif k == EK_DOTIDENT { sb.push_byte('.'); sb.push(ex.s) }
+ elif k == EK_UNARY { sb.push(if ex.a == UO_NEG: "-" elif ex.a == UO_BNOT: "~" else: "!"); fmt_expr_to(ctx, ex.b, d + 1, sb) }
+ elif k == EK_BINARY:
+  if d>0: sb.push_byte('(')
+  fmt_expr_to(ctx, ex.b, d + 1, sb); sb.push_byte(' '); sb.push(_bop_str(ex.a)); sb.push_byte(' '); fmt_expr_to(ctx, ex.c, d + 1, sb)
+  if d>0: sb.push_byte(')')
+ elif k == EK_GENERIC_REF:
+  fmt_expr_to(ctx,ex.a,d+1,sb); sb.push_byte('<')
+  for i..ex.c { if i>0: sb.push(", "); fmt_te_to(ctx,ctx.ids[ex.b+i],sb) }
+  sb.push_byte('>')
+ elif k == EK_CHAINED { for i..ex.b { if i > 0 { sb.push_byte(' '); sb.push(_bop_str(ctx.ids[ex.c + i - 1])); sb.push_byte(' ') }; fmt_expr_to(ctx, ctx.ids[ex.a + i], d + 1, sb) } }
+ elif k == EK_CAST { sb.push_byte('('); fmt_expr_to(ctx, ex.b, d + 1, sb); sb.push(" as "); fmt_te_to(ctx, ex.a, sb); sb.push_byte(')') }
+ elif k == EK_FIELD { fmt_expr_to(ctx, ex.a, d + 1, sb); sb.push_byte('.'); sb.push(ex.s) }
+ elif k == EK_CALL { fmt_expr_to(ctx, ex.a, d + 1, sb); sb.push_byte('('); for i..ex.ival { if i > 0: sb.push(", "); fmt_expr_to(ctx, ctx.cargs[ex.d + i].val, d + 1, sb) }; sb.push_byte(')') }
+ elif k == EK_INDEX { fmt_expr_to(ctx, ex.a, d + 1, sb); sb.push_byte('['); fmt_expr_to(ctx, ex.b, d + 1, sb); sb.push_byte(']') }
+ else: sb.push("...")
+
+_push_contracts(ctx *Ctx, rs, rn, es, en uint, sb *Buf):
+ for i..rn { sb.push(" req "); fmt_expr_to(ctx, ctx.ids[rs + i], 0, sb) }
+ for i..en { sb.push(" ens "); fmt_expr_to(ctx, ctx.ids[es + i], 0, sb) }
+
+fmt_ast_fn_to(ctx *Ctx, fd FnDecl, sb *Buf) uses alloc mem:
+ if fd.recv.len > 0 { sb.push(fd.recv); push_targs(ctx, fd.rtp_s, fd.rtp_n, sb); sb.push_byte('.') }
+ sb.push(fd.name); push_targs(ctx, fd.tp_s, fd.tp_n, sb)
+ fmt_ast_params(ctx, fd.par_s, fd.par_n, false, sb)
+ if !is_void_te(ctx, fd.ret) { sb.push_byte(' '); fmt_te_to(ctx, fd.ret, sb) }
+ if fd.ea_n > 0 { sb.push_byte('!'); for i..fd.ea_n { if i > 0: sb.push_byte('|'); sb.push(ctx.strs[fd.ea_s + i]) } }
+ elif fd.fallible: sb.push_byte('!')
+ if fd.eff_n > 0 { sb.push(" uses"); for i..fd.eff_n { sb.push_byte(' '); sb.push(ctx.strs[fd.eff_s + i]) } }
+ _push_contracts(ctx, fd.req_s, fd.req_n, fd.ens_s, fd.ens_n, sb)
+ push_trust_tag(scan_trust(ctx, fd.body_s, fd.body_n), sb)
+
+_is_simple_val(ctx *Ctx, id uint) bool:
+ if id == NO || id >= ctx.exprs.len: return false
+ k = ctx.exprs[id].kind
+ k == EK_INT || k == EK_FLOAT || k == EK_BOOL || k == EK_CHAR || k == EK_STR || k == EK_UNARY || k == EK_IDENT || k == EK_BINARY || k == EK_CAST
+
+fmt_ast_decl_to(ctx *Ctx, dl Decl, only_pub bool, sb *Buf) bool uses alloc mem:
+ k = dl.kind
+ if k == DK_CONST:
+  sb.push("const "); sb.push(dl.name)
+  if dl.ty != NO && ctx.tys[dl.ty].kind == TE_ARRAY { sb.push_byte(' '); fmt_te_to(ctx, dl.ty, sb); return true }
+  if dl.ty != NO && !is_uint_te(ctx, dl.ty) { sb.push_byte(':'); fmt_te_to(ctx, dl.ty, sb) }
+  if _is_simple_val(ctx, dl.val) { sb.push_byte('='); fmt_expr_to(ctx, dl.val, 0, sb) }
+  return true
+ elif k == DK_GLOBAL:
+  sb.push("mut "); sb.push(dl.name)
+  if dl.ty != NO && !is_uint_te(ctx, dl.ty) { sb.push_byte(' '); fmt_te_to(ctx, dl.ty, sb) }
+  return true
+ elif k == DK_ERRALIAS:
+  sb.push("type "); sb.push(dl.name); sb.push_byte('=')
+  for i..dl.b { if i > 0: sb.push_byte('|'); sb.push(ctx.strs[dl.a + i]) }
+  for i..dl.d { sb.push_byte('-'); sb.push(ctx.strs[dl.c + i]) }
+  return true
+ elif k == DK_EXTERN:
+  sb.push("extern ")
+  if dl.link.len > 0 && dl.link != dl.name { sb.push_byte('"'); sb.push(dl.link); sb.push("\" ") }
+  sb.push(dl.name); fmt_ast_params(ctx, dl.a, dl.b, false, sb)
+  if !is_void_te(ctx, dl.ty) { sb.push_byte(' '); fmt_te_to(ctx, dl.ty, sb) }
+  if dl.d > 0 { sb.push(" uses"); for i..dl.d { sb.push_byte(' '); sb.push(ctx.strs[dl.c + i]) } }
+  if dl.val != NO && dl.val < ctx.ext_clauses.len { ec = ctx.ext_clauses[dl.val]; _push_contracts(ctx, ec.req_s, ec.req_n, ec.ens_s, ec.ens_n, sb) }
+  return true
+ elif k == DK_STRUCT: return fmt_ast_struct(ctx, dl, only_pub, false, sb)
+ elif k == DK_ENUM:
+  sb.push("enum "); sb.push(dl.name); push_targs(ctx, dl.a, dl.b, sb); sb.push(": ")
+  for i..dl.d:
+   if i > 0: sb.push_byte(' ')
+   v = ctx.variants[dl.c + i]; sb.push(v.name)
+   if v.f_n > 0 { sb.push_byte('('); for j..v.f_n { if j > 0: sb.push(", "); vf = ctx.fields[v.f_s + j]; sb.push(vf.name); sb.push_byte(' '); fmt_te_to(ctx, vf.ty, sb) }; sb.push_byte(')') }
+  return true
+ elif k == DK_IFACE:
+  sb.push("iface "); sb.push(dl.name)
+  if dl.b > 0:
+   sb.push(": ")
+   for i..dl.b:
+    if i > 0: sb.push("; ")
+    im = ctx.imethods[dl.a + i]; sb.push(im.name); fmt_ast_params(ctx, im.par_s, im.par_n, false, sb)
+    if !is_void_te(ctx, im.ret) { sb.push_byte(' '); fmt_te_to(ctx, im.ret, sb) }
+    if im.eff_n > 0 { sb.push(" uses"); for j..im.eff_n { sb.push_byte(' '); sb.push(ctx.strs[im.eff_s + j]) } }
+  return true
+ false
+
+_skip_ast_fn(fd FnDecl, only_pub bool) bool:
+ only_pub && (is_priv(fd.name) || (fd.recv.len > 0 && is_priv(fd.recv)))
+
+_j_te(ctx *Ctx, tid uint, sb *Buf):
+ tb = str.buf_with_cap(24); fmt_te_to(ctx, tid, &tb); push_jstr(sb, tb.as_str()); tb.close()
+
+_j_expr_arr(ctx *Ctx, key str, s, n uint, sb *Buf):
+ if n == 0: return
+ sb.push(",\""); sb.push(key); sb.push("\":[")
+ eb = str.buf_with_cap(32)
+ for i..n { if i > 0: sb.push_byte(','); eb.clear(); fmt_expr_to(ctx, ctx.ids[s + i], 0, &eb); push_jstr(sb, eb.as_str()) }
+ eb.close(); sb.push_byte(']')
+
+_fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
+ sb.push("{\"modules\":["); fm = true
+ for mi..ctx.mods.len:
+  if opts.no_std && is_std_mod(ctx, ctx.mods[mi]): continue
+  if !fm: sb.push_byte(',')
+  fm = false; m = ctx.mods[mi]; sb.push("{\"name\":"); push_jstr(sb, m.name)
+  if opts.lines && m.file < ctx.files.len { sb.push(",\"file\":"); push_jstr(sb, ctx.files[m.file].path) }
+  sc = false; sg = false; se = false; ss = false; sf = false
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_CONST || (opts.only_pub && is_priv(dl.name)): continue
+   j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
+   if dl.ty != NO { sb.push(",\"ty\":"); _j_te(ctx, dl.ty, sb) }
+   if _is_simple_val(ctx, dl.val) { vb = str.buf_with_cap(16); fmt_expr_to(ctx, dl.val, 0, &vb); sb.push(",\"val\":"); push_jstr(sb, vb.as_str()); vb.close() }
+   jline(sb, dl.line, opts.lines); sb.push_byte('}')
+  if sc: sb.push_byte(']')
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_GLOBAL || (opts.only_pub && is_priv(dl.name)): continue
+   j_open(sb, &sg, "globals"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":")
+   if dl.ty != NO: _j_te(ctx, dl.ty, sb) else: sb.push("\"uint\"")
+   jline(sb, dl.line, opts.lines); sb.push_byte('}')
+  if sg: sb.push_byte(']')
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_ENUM || (opts.only_pub && is_priv(dl.name)): continue
+   j_open(sb, &se, "enums"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
+   if dl.d > 0 { sb.push(",\"variants\":["); for i..dl.d { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.variants[dl.c + i].name) }; sb.push_byte(']') }
+   jline(sb, dl.line, opts.lines); sb.push_byte('}')
+  if se: sb.push_byte(']')
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_STRUCT || (opts.only_pub && is_priv(dl.name)): continue
+   j_open(sb, &ss, "structs"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
+   if dl.flag: sb.push(",\"packed\":true")
+   ff = false
+   for i..dl.d:
+    fl = ctx.fields[dl.c + i]
+    if opts.only_pub && is_priv(fl.name): continue
+    j_open(sb, &ff, "fields"); sb.push("{\"name\":"); push_jstr(sb, fl.name); sb.push(",\"ty\":"); _j_te(ctx, fl.ty, sb); sb.push_byte('}')
+   if ff: sb.push_byte(']')
+   jline(sb, dl.line, opts.lines); sb.push_byte('}')
+  if ss: sb.push_byte(']')
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_FN: continue
+   fd = ctx.fndecls[dl.a]
+   if _skip_ast_fn(fd, opts.only_pub): continue
+   j_open(sb, &sf, "fns"); sb.push("{\"name\":\"")
+   if fd.recv.len > 0 { push_json_esc(sb, fd.recv); sb.push_byte('.') }
+   push_json_esc(sb, fd.name); sb.push_byte('"')
+   if fd.par_n > 0:
+    sb.push(",\"params\":[")
+    for i..fd.par_n { if i > 0: sb.push_byte(','); p = ctx.params[fd.par_s + i]; sb.push("{\"name\":"); push_jstr(sb, p.name); sb.push(",\"ty\":"); _j_te(ctx, p.ty, sb); if p.use_fields: sb.push(",\"use\":true"); sb.push_byte('}') }
+    sb.push_byte(']')
+   if !is_void_te(ctx, fd.ret) { sb.push(",\"ret\":"); _j_te(ctx, fd.ret, sb) }
+   if fd.ea_n > 0 { sb.push(",\"errs\":["); for i..fd.ea_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.ea_s + i]) }; sb.push_byte(']') }
+   elif fd.fallible: sb.push(",\"errs\":[\"*\"]")
+   tm = scan_trust(ctx, fd.body_s, fd.body_n)
+   if (tm & 1) != 0: sb.push(if (tm & 2) != 0: ",\"trust\":true,\"arena\":true" else: ",\"trust\":true")
+   if fd.eff_n > 0 { sb.push(",\"uses\":["); for i..fd.eff_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.eff_s + i]) }; sb.push_byte(']') }
+   _j_expr_arr(ctx, "req", fd.req_s, fd.req_n, sb); _j_expr_arr(ctx, "ens", fd.ens_s, fd.ens_n, sb)
+   jline(sb, fd.line, opts.lines); sb.push_byte('}')
+  if sf: sb.push_byte(']')
+  sb.push_byte('}')
+ sb.push("]}\n")
+
+/// Fast AST-only signature formatter (no transitive dep loading, no type checking).
+format_sigs_ast(ctx *Ctx, opts SigsOpts) str uses alloc mem:
+ sb = str.buf_with_cap(ctx.decls.len * 48 + 256)
+ if opts.json { _fmt_ast_json(ctx, opts, &sb); return ctx.sp.take(&sb) }
+ pref = shared_dir_prefix(ctx, opts, true)
+ if pref.len > 0 { sb.push("# dir: "); sb.push(pref[0..pref.len - 1]); sb.push_byte('\n') }
+ for mi..ctx.mods.len:
+  if opts.roots>0 && mi>=opts.roots: break
+  m = ctx.mods[mi]
+  if opts.no_std && is_std_mod(ctx, m): continue
+  push_mod_hdr_p(ctx, m, opts.lines, pref, &sb)
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind == DK_FN || dl.kind == DK_TEST || (opts.only_pub && is_priv(dl.name)): continue
+   if fmt_ast_decl_to(ctx, dl, opts.only_pub, &sb) { push_loc_p(ctx, &sb, dl.file, m.file, dl.line, opts.lines, pref); sb.push_byte('\n') }
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_FN: continue
+   fd = ctx.fndecls[dl.a]
+   if _skip_ast_fn(fd, opts.only_pub): continue
+   fmt_ast_fn_to(ctx, fd, &sb); push_loc_p(ctx, &sb, fd.file, m.file, fd.line, opts.lines, pref); sb.push_byte('\n')
+ ctx.sp.take(&sb)
+
+/// Counts public types and functions/methods in AST module `mid`.
+count_pub_ast(ctx *Ctx, mid uint, ntypes, nfns *uint):
+ m = ctx.mods[mid]; nt = 0; nf = 0
+ for di..m.decl_n:
+  dc = ctx.decls[m.decl_s + di]
+  if (dc.kind == DK_STRUCT || dc.kind == DK_ENUM || dc.kind == DK_IFACE || dc.kind == DK_ERRALIAS) && !is_priv(dc.name): nt++
+  elif dc.kind == DK_FN { fd = ctx.fndecls[dc.a]; if !is_priv(fd.name) && !(fd.recv.len > 0 && is_priv(fd.recv)): nf++ }
+ *ntypes = nt; *nfns = nf

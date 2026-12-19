@@ -1,0 +1,499 @@
+/// Interprocedural safety summaries: owning structs, mutates-self/param, borrow/arena flow, global stores, closes.
+
+import ast.*; import safety_util.*; import tys.*
+struct SafetySum:
+ owning, is_ar, has_ar, has_st, mut_self Vec<byte>
+ ret_b, ret_a, stores_global, closes_arg, closes_ptr, mut_param, arena_mut, iface_cl, iface_sg Vec<uint>
+ stores Vec<half>; fnptr_glob map.U64Map; has_any_ar bool
+
+SafetySum.close() uses alloc:
+ owning.close(); is_ar.close(); has_ar.close(); has_st.close(); mut_self.close(); ret_b.close(); ret_a.close()
+ stores.close(); stores_global.close(); closes_arg.close(); closes_ptr.close(); mut_param.close(); arena_mut.close()
+ iface_cl.close(); iface_sg.close(); fnptr_glob.close()
+
+SafetySum.stores_into(fid, dst, src uint) bool: dst >= 16 || src >= 16 || (stores[fid * 16 + dst] & ((1 << src) as half)) != 0
+SafetySum.stores_to_global(fid, slot uint) bool: slot >= 64 || (stores_global[fid] & (1 << slot)) != 0
+SafetySum.closes_slot(fid, slot uint) bool: slot >= 64 || (closes_arg[fid] & (1 << slot)) != 0
+SafetySum.mutates_slot(fid, slot uint) bool: slot >= 64 || (mut_param[fid] & (1 << slot)) != 0
+SafetySum.arena_mutates_slot(fid, slot uint) bool: slot >= 64 || (arena_mut[fid] & (1 << slot)) != 0
+SafetySum.is_arena_slot(fid, slot uint) bool: slot < 64 && !closes_slot(fid, slot) && !arena_mutates_slot(fid, slot) && (ret_a[fid] & (1 << slot)) != 0
+
+SafetySum._is_owning(sm *Sema, ty, depth uint) bool:
+ if ty == NO || ty == T_ERR || depth > 32: return false
+ t = sm.tys[ty]; k = t.kind
+ if k == K_STRUCT: return t.a < owning.len && owning[t.a] != 0
+ if k == K_ARRAY || k == K_OPT: return _is_owning(sm, t.a, depth + 1)
+ if k == K_ENUM:
+  vs = sm.enums[t.a].v_s; vn = sm.enums[t.a].v_n
+  for i..vn { fs = sm.evars[vs + i].f_s; fn_ = sm.evars[vs + i].f_n; for j..fn_ { if _is_owning(sm, sm.vfields[fs + j].ty, depth + 1) { return true } } }
+ false
+
+SafetySum.is_owning_ty(sm *Sema, ty uint) bool: if ty < sm.ty_flags.len: (sm.ty_flags[ty] & 8) != 0 else: _is_owning(sm, ty, 0)
+SafetySum.is_owning_expr(sm *Sema, id uint) bool: id < sm.einfo.len && is_owning_ty(sm, sm.einfo[id].ty)
+
+struct FlowCtx:
+ sm *Sema; sum *SafetySum
+ env_b, env_a, direct, read_stamp, any_m Vec<uint>
+ has_alloc, in_arena_trust, has_store, used_fp, any_a, has_dir bool
+ all_params, ret, ret_a, glob, close, close_p, mut_p, ar_m, last_a, stamp, loop_depth, max_chg_read uint
+ store half[16]
+
+_add_env(fl *FlowCtx, lid, vb, va uint):
+ if lid < fl.env_b.len && (vb != 0 || va != 0):
+  nb = fl.env_b[lid] | vb; na = fl.env_a[lid] | va
+  if nb != fl.env_b[lid] || na != fl.env_a[lid]:
+   fl.env_b[lid] = nb; fl.env_a[lid] = na
+   if na != 0: fl.any_a = true
+   if fl.loop_depth > 0 { rs = fl.read_stamp[lid]; if rs > fl.max_chg_read { fl.max_chg_read = rs } }
+
+_add_dir(fl *FlowCtx, lid, dm uint):
+ if dm != 0 && lid < fl.direct.len:
+  nd = fl.direct[lid] | dm
+  if nd != fl.direct[lid] { fl.direct[lid] = nd; if fl.loop_depth > 0 { rs = fl.read_stamp[lid]; if rs > fl.max_chg_read { fl.max_chg_read = rs } } }
+
+_expand_store(fl *FlowCtx, dm, vm uint):
+ d = dm & 0xffff; v16 = (vm & 0xffff) as half
+ if d == 0 || v16 == 0: return
+ fl.has_store = true; i = 0
+ while d != 0 { if (d & 1) != 0 { fl.store[i] = fl.store[i] | v16 }; d >>= 1; i++ }
+_bind_arm_mask(fl *FlowCtx, a_idx, mb, ma uint):
+ sm = fl.sm; ar = &sm.ctx.arms[a_idx]
+ for j..ar.p_n:
+  pi = &sm.pinfo[ar.p_s + j]
+  for bi..pi.b_n:
+   pb = sm.pbinds[pi.b_s + bi]
+   if pb.var_id == NO: continue
+   _add_env(fl, pb.var_id, mb, ma)
+   if sm.is_ptr(pb.ty): _add_dir(fl, pb.var_id, mb)
+in_ar_place(sm *Sema, is_ar *Vec<byte>, id uint) bool: safety_arena.in_ar_place(sm, is_ar, id)
+ty_has_ar_expr(sm *Sema, has_ar *Vec<byte>, id uint) bool { t = sm.einfo[id].ty; t != NO && safety_arena.ty_has_ar_c(sm, has_ar, t) }
+
+_loop_flow(fl *FlowCtx, sid, imb, ima uint) uses alloc:
+ sm = fl.sm; ctx = sm.ctx; st = &ctx.stmts[sid]; sk = st.kind
+ any_max = fl.max_chg_read; fl.loop_depth++
+ for _it..8:
+  fl.stamp++; my_s = fl.stamp; fl.max_chg_read = 0
+  if sk == SK_WHILE:
+   lid = if st.flag: sm.sinfo[sid].var_id else: NO
+   if lid != NO { cb = _expr_flow(fl, st.a); _add_env(fl, lid, cb, fl.last_a) }
+   elif ctx.exprs[st.a].kind > EK_DOTIDENT: _expr_eff(fl, st.a)
+   for q..st.f { ie = ctx.ids[st.e + q]; if ctx.exprs[ie].kind > EK_DOTIDENT: _expr_eff(fl, ie) }
+   _=_stmts_flow(fl, st.b, st.c, false)
+  elif sk == SK_FOR_RANGE:
+   for q..st.f { ie = ctx.ids[st.e + q]; if ctx.exprs[ie].kind > EK_DOTIDENT: _expr_eff(fl, ie) }
+   _=_stmts_flow(fl, st.c, st.d, false)
+  else:
+   lid = sm.sinfo[sid].var_id
+   if lid != NO: _add_env(fl, lid, imb, ima)
+   if st.b != NO && ctx.exprs[st.b].kind > EK_DOTIDENT: _expr_eff(fl, st.b)
+   for q..st.f { ie = ctx.ids[st.e + q]; if ctx.exprs[ie].kind > EK_DOTIDENT: _expr_eff(fl, ie) }
+   _=_stmts_flow(fl, st.c, st.d, false)
+  if fl.max_chg_read > any_max: any_max = fl.max_chg_read
+  if fl.max_chg_read < my_s { fl.max_chg_read = any_max; fl.loop_depth--; return }
+ nl = fl.env_b.len; top = ~0
+ for i..nl { fl.env_b[i] = fl.all_params; fl.env_a[i] = 0 }
+ fl.ret |= fl.all_params; fl.ret_a = 0
+ for k..16: fl.store[k] = 0xffff as half
+ fl.has_store = true; fl.glob = top; fl.close = top; fl.close_p = top; fl.mut_p = top; fl.ar_m = top
+ fl.max_chg_read = fl.stamp; fl.loop_depth--
+
+_direct_mask(fl *FlowCtx, id uint) uint:
+ if !fl.has_dir || id == NO: return 0
+ sm = fl.sm; k = sm.ctx.exprs[id].kind
+ if k == EK_IDENT:
+  ei = &sm.einfo[id]
+  if ei.rk == RK_LOCAL { r1 = ei.r1; if r1 < fl.direct.len { if fl.loop_depth > 0 { fl.read_stamp[r1] = fl.stamp }; return fl.direct[r1] }; return 0 }
+  return if ei.rk == RK_SELF: 1 else: 0
+ if k == EK_FIELD || k == EK_BINARY || k == EK_DEREF || k == EK_SLICE || k == EK_STRUCT || k == EK_ARRAY || k == EK_UNARY || k == EK_FSTR: return 0
+ safety_arena.direct_mask_ext(fl, id, false, 0)
+
+_place_mask(fl *FlowCtx, id uint) uint:
+ sm = fl.sm; cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ei = &sm.einfo[cur]; rk = ei.rk
+  if rk == RK_SELF_FIELD || rk == RK_SELF: return 1
+  if rk == RK_LOCAL || rk == RK_WITH_FIELD:
+   r1 = ei.r1
+   if r1 < fl.env_b.len { if fl.loop_depth > 0 { fl.read_stamp[r1] = fl.stamp }; return fl.env_b[r1] | fl.env_a[r1] }
+   return 0
+  ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_ADDROF: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB): return _place_mask(fl, ex.b) | _place_mask(fl, ex.c)
+  else: return 0
+  d++
+ 0
+
+_if_flow(fl *FlowCtx, id uint, tail bool) uint uses alloc:
+ sm = fl.sm; d = &sm.ctx.ifs[id]
+ if d.has_bind { cb = _expr_flow(fl, d.cond); if id < sm.if_var.len && sm.if_var[id] != NO { _add_env(fl, sm.if_var[id], cb, fl.last_a) } }
+ elif sm.ctx.exprs[d.cond].kind > EK_DOTIDENT: _expr_eff(fl, d.cond)
+ mb = _stmts_flow(fl, d.th_s, d.th_n, tail); ma = fl.last_a
+ for i..d.el_n:
+  eid = d.el_s + i; el = &sm.ctx.elifs[eid]
+  if el.has_bind { ecb = _expr_flow(fl, el.cond); if eid < sm.elif_var.len && sm.elif_var[eid] != NO { _add_env(fl, sm.elif_var[eid], ecb, fl.last_a) } }
+  elif sm.ctx.exprs[el.cond].kind > EK_DOTIDENT: _expr_eff(fl, el.cond)
+  mb |= _stmts_flow(fl, el.b_s, el.b_n, tail); ma |= fl.last_a
+ mb |= _stmts_flow(fl, d.eb_s, d.eb_n, tail); fl.last_a |= ma; mb
+
+_match_flow(fl *FlowCtx, scrut, a_s, a_n uint, tail bool) uint uses alloc:
+ sm = fl.sm; mb = _expr_flow(fl, scrut); ma = fl.last_a; has_m = mb != 0 || ma != 0; ab = 0; aa = 0
+ for i..a_n:
+  ai = a_s + i; ar = &sm.ctx.arms[ai]
+  if has_m: _bind_arm_mask(fl, ai, mb, ma)
+  ab |= _stmts_flow(fl, ar.b_s, ar.b_n, tail); aa |= fl.last_a
+ fl.last_a = aa; ab
+
+_stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
+ sm = fl.sm; ctx = sm.ctx; lb = 0; la = 0
+ for i..n:
+  it = i + 1 == n; is_t = tail && it; sid = ctx.ids[s + i]; st = &ctx.stmts[sid]; k = st.kind
+  if k == SK_EXPR:
+   sa = st.a
+   if !it { if ctx.exprs[sa].kind > EK_DOTIDENT { _expr_eff(fl, sa) }; lb = 0; la = 0; continue }
+   vb = _expr_flow(fl, sa); va = fl.last_a
+   if is_t { if fl.in_arena_trust && fl.has_alloc && (vb & 1) != 0 { fl.ret |= vb & (~1); fl.ret_a |= va | 1 } else { fl.ret |= vb; fl.ret_a |= va } }
+   lb = vb; la = va
+  elif k == SK_ASSIGN:
+   sa = st.a; sc_ = st.c; s_lit = ctx.exprs[sc_].kind <= EK_NONE
+   vb = if s_lit: 0 else: _expr_flow(fl, sc_); va = if s_lit: 0 else: fl.last_a
+   rk = sm.einfo[sa].rk
+   if rk == RK_LOCAL:
+    if vb != 0 || va != 0 { r1 = sm.einfo[sa].r1; _add_env(fl, r1, vb, va); dm = _direct_mask(fl, sc_); _add_dir(fl, r1, dm) }
+   elif rk == RK_SELF_FIELD:
+    vu = vb | va; sct = sm.einfo[sc_].ty
+    if vu != 0 && sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0: _expand_store(fl, 1, vu)
+    fl.mut_p |= 1
+    if fl.sum.has_any_ar && (fl.ar_m & 1) == 0 && !fl.in_arena_trust && (in_ar_place(sm, &fl.sum.is_ar, sa) || safety_arena.ty_has_ar_c(sm, &fl.sum.has_ar, sm.einfo[sa].ty)): fl.ar_m |= 1
+   elif rk == RK_GLOBAL:
+    vu = vb | va; sct = sm.einfo[sc_].ty
+    if vu != 0 && sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0: fl.glob |= vu
+   else:
+    cur = sa; dp = 0
+    while dp < 32 && (ctx.exprs[cur].kind == EK_FIELD || ctx.exprs[cur].kind == EK_INDEX):
+     ca = ctx.exprs[cur].a; bk = sm.tys[sm.einfo[ca].ty].kind
+     if bk != K_STRUCT && bk != K_ARRAY: break
+     cur = ca; dp++
+    is_lv = ctx.exprs[cur].kind == EK_IDENT && is_local_expr(sm, cur)
+    sak = ctx.exprs[sa].kind
+    if !(sak <= EK_IDENT || (sak == EK_FIELD && ctx.exprs[ctx.exprs[sa].a].kind <= EK_IDENT)): _expr_eff(fl, sa)
+    sct = sm.einfo[sc_].ty; sc_esc = sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0
+    if is_lv:
+     if (vb != 0 || va != 0) && sc_esc: _add_env(fl, sm.einfo[cur].r1, vb, va)
+    else:
+     pm = _place_mask(fl, sa); fl.mut_p |= pm
+     if (vb != 0 || va != 0) && sc_esc:
+      vu = vb | va
+      if safety_arena.is_global_place(sm, sa): fl.glob |= vu
+      _expand_store(fl, pm, vu)
+     if pm != 0 && fl.sum.has_any_ar && (fl.ar_m & pm) != pm && !fl.in_arena_trust && (in_ar_place(sm, &fl.sum.is_ar, sa) || safety_arena.ty_has_ar_c(sm, &fl.sum.has_ar, sm.einfo[sa].ty)): fl.ar_m |= pm
+   lb = 0; la = 0
+  elif k == SK_IF { lb = _if_flow(fl, st.a, is_t); la = fl.last_a }
+  elif k == SK_RETURN:
+   sa = st.a
+   if sa != NO && ctx.exprs[sa].kind > EK_NONE:
+    eb = _expr_flow(fl, sa); ea = fl.last_a
+    if fl.in_arena_trust && fl.has_alloc && (eb & 1) != 0 { fl.ret |= eb & (~1); fl.ret_a |= ea | 1 } else { fl.ret |= eb; fl.ret_a |= ea }
+   lb = 0; la = 0
+  elif k == SK_DECL || k == SK_USE:
+   ve = if k == SK_DECL: st.b else: st.a
+   if ve != NO && (k == SK_USE || ctx.exprs[ve].kind > EK_NONE):
+    mb = _expr_flow(fl, ve); ma = fl.last_a; lid = sm.sinfo[sid].var_id
+    dm = if mb != 0 || ma != 0: _direct_mask(fl, ve) else: 0
+    if lid != NO { _add_env(fl, lid, mb, ma); _add_dir(fl, lid, dm) }
+    if k == SK_USE && sm.is_ptr(sm.einfo[ve].ty):
+     cf = sm.sinfo[sid].extra
+     if cf != NO:
+      fl.close |= dm; fl.mut_p |= mb | ma
+      if !fl.in_arena_trust && sm.fns[cf].recv < fl.sum.has_ar.len && fl.sum.has_ar[sm.fns[cf].recv] != 0: fl.ar_m |= mb
+   lb = 0; la = 0
+  elif k == SK_WITH:
+   mb = _expr_flow(fl, st.a); lid = sm.sinfo[sid].var_id
+   if lid != NO: _add_env(fl, lid, mb, fl.last_a)
+   lb = 0; la = 0
+  elif k == SK_UNPACK:
+   mb = _expr_flow(fl, st.c); ma = fl.last_a; dm = if mb != 0 || ma != 0: _direct_mask(fl, st.c) else: 0
+   ui = &sm.sinfo[sid]
+   if ui.var_id != NO: for j..ui.extra { lid = sm.tids[ui.var_id + j]; if lid != NO { _add_env(fl, lid, mb, ma); _add_dir(fl, lid, dm) } }
+   lb = 0; la = 0
+  elif k == SK_INCDEC:
+   sa = st.a
+   if sm.einfo[sa].rk != RK_LOCAL:
+    if ctx.exprs[sa].kind > EK_DOTIDENT: _expr_eff(fl, sa)
+    pm = _place_mask(fl, sa); fl.mut_p |= pm
+    if pm != 0 && fl.sum.has_any_ar && (fl.ar_m & pm) != pm && !fl.in_arena_trust && (in_ar_place(sm, &fl.sum.is_ar, sa) || safety_arena.ty_has_ar_c(sm, &fl.sum.has_ar, sm.einfo[sa].ty)): fl.ar_m |= pm
+   lb = 0; la = 0
+  elif k == SK_GUARD:
+   if ctx.exprs[st.a].kind > EK_DOTIDENT: _expr_eff(fl, st.a)
+   if st.b == GK_RETURN && st.c != NO && ctx.exprs[st.c].kind > EK_NONE:
+    eb = _expr_flow(fl, st.c); ea = fl.last_a
+    if fl.in_arena_trust && fl.has_alloc && (eb & 1) != 0 { fl.ret |= eb & (~1); fl.ret_a |= ea | 1 } else { fl.ret |= eb; fl.ret_a |= ea }
+   lb = 0; la = 0
+  elif k == SK_MATCH { lb = _match_flow(fl, st.a, st.b, st.c, is_t); la = fl.last_a }
+  elif k == SK_WHILE { _loop_flow(fl, sid, 0, 0); lb = 0; la = 0 }
+  elif k == SK_FOR_RANGE { if ctx.exprs[st.a].kind > EK_DOTIDENT { _expr_eff(fl, st.a) }; if ctx.exprs[st.b].kind > EK_DOTIDENT { _expr_eff(fl, st.b) }; _loop_flow(fl, sid, 0, 0); lb = 0; la = 0 }
+  elif k == SK_FOR_ITER { imb = _expr_flow(fl, st.a); _loop_flow(fl, sid, imb, fl.last_a); lb = 0; la = 0 }
+  elif k == SK_DEFER { _=_stmts_flow(fl, st.a, st.b, false); lb = 0; la = 0 }
+  elif k == SK_TRUST:
+   prev = fl.in_arena_trust; fl.in_arena_trust = prev || st.flag
+   rb = _stmts_flow(fl, st.a, st.b, is_t); ra = fl.last_a
+   if fl.in_arena_trust && fl.has_alloc && (rb & 1) != 0 { rb = rb & (~1); ra = ra | 1 }
+   fl.in_arena_trust = prev; lb = rb; la = ra
+  else { lb = 0; la = 0 }
+ fl.last_a = la; lb
+
+_call_flow(fl *FlowCtx, id, recv, fid, ed, eival uint) uint uses alloc:
+ if fl.sum.has_st[fid] != 0 || eival >= 16: return _call_flow_st(fl, id, recv, fid, ed, eival)
+ _call_flow_in(fl, id, recv, fid, ed, eival, trust { 0 as *uint }, false)
+_call_flow_st(fl *FlowCtx, id, recv, fid, ed, eival uint) uint uses alloc { slots uint[16]; _call_flow_in(fl, id, recv, fid, ed, eival, trust { &slots[0] }, true) }
+
+_call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots *uint, has_st bool) uint uses alloc:
+ sm = fl.sm; ctx = sm.ctx; sum = fl.sum; any_m = fl.any_m[fid]
+ if !has_st && any_m == 0:
+  if recv != NO && ctx.exprs[recv].kind > EK_DOTIDENT: _expr_eff(fl, recv)
+  for ai..eival { av = ctx.cargs[ed + ai].val; if ctx.exprs[av].kind > EK_DOTIDENT: _expr_eff(fl, av) }
+  fl.last_a = 0; return 0
+ fm = sum.ret_b[fid]; fa = sum.ret_a[fid]; fg = sum.stores_global[fid]; fc = sum.closes_arg[fid]; fcp = sum.closes_ptr[fid]; fmp = sum.mut_param[fid]; fam = sum.arena_mut[fid]
+ has_r = sm.fns[fid].recv != NO
+ rmb = 0; rma = 0
+ if recv == NO { if has_r: rmb = 1 }
+ elif !has_st && (any_m & 1) == 0 { if ctx.exprs[recv].kind > EK_DOTIDENT: _expr_eff(fl, recv) }
+ else { rmb = _expr_flow(fl, recv); rma = fl.last_a }
+ rmu = rmb | rma
+ if has_st: trust { slots[0] = rmu }
+ ob = 0; oa = 0; hi_all = 0; gdst = if has_st && recv != NO && safety_arena.is_global_place(sm, recv): 1 else: 0
+ if (any_m & 1) != 0:
+  if (fm & 1) != 0 { ob |= rmb; oa |= rma }
+  if (fa & 1) != 0: oa |= rmu
+  if (fg & 1) != 0: fl.glob |= rmu
+  if (fmp & 1) != 0: fl.mut_p |= rmu
+  if rmb != 0 && (fl.ar_m & rmb) != rmb && !fl.in_arena_trust && ((fam & 1) != 0 || (sum.has_any_ar && (fmp & 1) != 0 && recv != NO && in_ar_place(sm, &sum.is_ar, recv))): fl.ar_m |= rmb
+  if (fc & 1) != 0: safety_arena.call_close_recv(fl, recv, has_r, (fcp & 1) != 0)
+ args_m = any_m & (~1)
+ for ai..eival:
+  av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
+  if ak <= EK_NONE: continue
+  if !has_st && args_m == 0 { if ak > EK_DOTIDENT: _expr_eff(fl, av); continue }
+  amb = _expr_flow(fl, av); ama = fl.last_a; au = amb | ama
+  if !has_st && au == 0: continue
+  pi = arg_to_param(sm, id, ai)
+  if has_st && pi < 15 && safety_arena.is_global_place(sm, av): gdst |= 1 << (pi + 1)
+  if au == 0: continue
+  if has_st { if pi < 15 { trust { slots[pi + 1] = slots[pi + 1] | au } } else { hi_all |= au } }
+  if pi < 63:
+   bit = 1 << (pi + 1)
+   if (any_m & bit) != 0:
+    if (fm & bit) != 0 { ob |= amb; oa |= ama }
+    if (fa & bit) != 0: oa |= au
+    if (fg & bit) != 0: fl.glob |= au
+    if (fmp & bit) != 0: fl.mut_p |= au
+    if amb != 0 && (fl.ar_m & amb) != amb && !fl.in_arena_trust && ((fam & bit) != 0 || (sum.has_any_ar && (fmp & bit) != 0 && in_ar_place(sm, &sum.is_ar, av))): fl.ar_m |= amb
+    if (fc & bit) != 0 { wr = (fcp & bit) != 0; dm = safety_arena.direct_mask_ext(fl, av, wr, 0); fl.close |= dm; if wr: fl.close_p |= dm }
+ if has_st && sum.has_st[fid] != 0:
+  base = fid * 16
+  for d..16:
+   row = sum.stores[base + d] as uint; s = 0; is_gd = (gdst & (1 << d)) != 0
+   while row != 0 { if (row & 1) != 0 { sv = trust { slots[s] }; _expand_store(fl, trust { slots[d] }, sv); if is_gd { fl.glob |= sv } }; row >>= 1; s++ }
+ if hi_all != 0:
+  any = hi_all
+  for k..16: any |= trust { slots[k] }
+  _expand_store(fl, any, any); fl.glob |= hi_all; fl.mut_p |= hi_all
+  if !fl.in_arena_trust: fl.ar_m |= hi_all
+ fl.last_a = oa; ob
+
+_expr_eff(fl *FlowCtx, eid uint) uses alloc:
+ ctx = fl.sm.ctx; id = eid
+ while id != NO:
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k <= EK_DOTIDENT: return
+  if k == EK_FIELD || k == EK_DEREF || k == EK_TRY { id = ex.a; continue }
+  if k == EK_UNARY || k == EK_CAST { id = ex.b; continue }
+  if k == EK_BINARY { eb = ex.b; ec = ex.c; if ctx.exprs[eb].kind > EK_DOTIDENT { _expr_eff(fl, eb) }; id = ec; continue }
+  if k == EK_INDEX { ea = ex.a; eb = ex.b; if ctx.exprs[eb].kind > EK_DOTIDENT { _expr_eff(fl, eb) }; id = ea; continue }
+  if k == EK_SLICE { ea = ex.a; eb = ex.b; ec = ex.c; if eb != NO && ctx.exprs[eb].kind > EK_DOTIDENT { _expr_eff(fl, eb) }; if ec != NO && ctx.exprs[ec].kind > EK_DOTIDENT { _expr_eff(fl, ec) }; id = ea; continue }
+  if k == EK_ADDROF { if fl.sum.has_any_ar { _=_expr_flow(fl, id); return }; id = ex.a; continue }
+  if k == EK_COALESCE { ea = ex.a; eb = ex.b; if ctx.exprs[ea].kind > EK_DOTIDENT { _expr_eff(fl, ea) }; id = eb; continue }
+  if k == EK_STRUCT { eb = ex.b; ec = ex.c; for j..ec { lv = ctx.lfields[eb + j].val; if ctx.exprs[lv].kind > EK_DOTIDENT { _expr_eff(fl, lv) } }; return }
+  if k == EK_ARRAY || k == EK_CHAINED { ea = ex.a; eb = ex.b; for j..eb { ev = ctx.ids[ea + j]; if ctx.exprs[ev].kind > EK_DOTIDENT { _expr_eff(fl, ev) } }; return }
+  if k == EK_FSTR { ea = ex.a; ec = ex.c; for j..ec { pe = ctx.ids[ea + j]; if pe != NO && ctx.exprs[pe].kind > EK_DOTIDENT { _expr_eff(fl, pe) } }; return }
+  if k == EK_IN { ea = ex.a; eb = ex.b; ec = ex.c; if ctx.exprs[ea].kind > EK_DOTIDENT { _expr_eff(fl, ea) }; for j..ec { ie = ctx.ids[eb + j]; if ctx.exprs[ie].kind > EK_DOTIDENT { _expr_eff(fl, ie) } }; return }
+  _=_expr_flow(fl, id); return
+
+_expr_flow(fl *FlowCtx, eid uint) uint uses alloc:
+ sm = fl.sm; ctx = sm.ctx; id = eid
+ while id != NO:
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k <= EK_NONE { fl.last_a = 0; return 0 }
+  if k == EK_IDENT:
+   ei = &sm.einfo[id]; rk = ei.rk
+   if rk == RK_LOCAL || rk == RK_WITH_FIELD:
+    r1 = ei.r1
+    if r1 < fl.env_b.len { if fl.loop_depth > 0 { fl.read_stamp[r1] = fl.stamp }; fl.last_a = fl.env_a[r1]; return fl.env_b[r1] }
+    fl.last_a = 0; return 0
+   fl.last_a = 0; return if rk == RK_SELF_FIELD || rk == RK_SELF: 1 else: 0
+  if k == EK_FIELD:
+   ea = ex.a
+   if ex.s.len == 3 && ex.s == "len" { if ctx.exprs[ea].kind > EK_DOTIDENT { _expr_eff(fl, ea) }; fl.last_a = 0; return 0 }
+   id = ea; continue
+  if k == EK_CALL:
+   ea = ex.a; ed = ex.d; eival = ex.ival; cei = &sm.einfo[ea]; rk = cei.rk
+   if rk == RK_FN: return _call_flow(fl, id, NO, cei.r1, ed, eival)
+   if rk == RK_METHOD: return _call_flow(fl, id, if cei.r2 == 1: NO else: ctx.exprs[ea].a, cei.r1, ed, eival)
+   if rk == RK_BUILTIN:
+    bid = cei.r1
+    if bid == BI_STORE && eival == 2:
+     a0 = ctx.cargs[ed].val; dmb = _expr_flow(fl, a0); dma = fl.last_a; vmb = _expr_flow(fl, ctx.cargs[ed + 1].val); vma = fl.last_a
+     if safety_arena.is_global_place(sm, a0): fl.glob |= vmb | vma
+     fl.mut_p |= dmb | dma; if !fl.in_arena_trust && safety_arena.is_ar_bi(sm, &fl.sum.is_ar, &fl.sum.has_ar, a0) { fl.ar_m |= dmb }; _expand_store(fl, dmb | dma, vmb | vma); fl.last_a = 0; return 0
+    if bid == BI_FREE && eival == 1:
+     av = ctx.cargs[ed].val; mb = _expr_flow(fl, av); ma = fl.last_a
+     fl.mut_p |= mb | ma; if !fl.in_arena_trust && safety_arena.is_ar_bi(sm, &fl.sum.is_ar, &fl.sum.has_ar, av) { fl.ar_m |= mb }; fl.close |= _direct_mask(fl, av); fl.last_a = 0; return 0
+    if bid == BI_DROP_VAL && eival == 1 { cf = cei.r2; if cf == NO { fl.last_a = 0; return 0 }; av = ctx.cargs[ed].val; ocl = fl.close; oclp = fl.close_p; rb = _call_flow(fl, id, av, cf, ed, 0); if !safety_arena.is_direct_drop(fl, av) { fl.close = ocl; fl.close_p = oclp }; return rb }
+    if bid == BI_LOAD || bid == BI_CAST { if eival > 0 { id = ctx.cargs[ed].val; continue }; fl.last_a = 0; return 0 }
+    mi = if bid == BI_REALLOC || safety_arena.is_mut_bi0(bid): 0 elif bid == BI_READ_FD: 1 elif bid == BI_POLL: 2 else: NO
+    for ai..eival { av = ctx.cargs[ed + ai].val; if ai == mi { mb = _expr_flow(fl, av); fl.mut_p |= mb | fl.last_a; if !fl.in_arena_trust && safety_arena.is_ar_bi(sm, &fl.sum.is_ar, &fl.sum.has_ar, av) { fl.ar_m |= mb } } elif ctx.exprs[av].kind > EK_IDENT { _=_expr_flow(fl, av) } }
+    fl.last_a = 0; return 0
+   if rk == RK_ENUM_VAL { ab = 0; aa = 0; for ai..eival { av = ctx.cargs[ed + ai].val; if ctx.exprs[av].kind > EK_NONE { ab |= _expr_flow(fl, av); aa |= fl.last_a } }; fl.last_a = aa; return ab }
+   all = 0; c_m = 0; g = 0; cg = true; top = ~0; gm = top
+   if rk == RK_IFACE_CALL:
+    rmb = _expr_flow(fl, ctx.exprs[ea].a); all = rmb | fl.last_a
+    cg = (sm.imethods[sm.ifaces[cei.r1].im_s + cei.r2].eff & EFF_MEM) != 0
+    if cg: g = all
+   else:
+    cmb = _expr_flow(fl, ea); cma = fl.last_a; ct = if ea < sm.einfo.len: cei.ty else: NO
+    if rk != RK_EXTERN { if ct == NO || (sm.tys[ct].kind != K_FNPTR && sm.tys[ct].kind != K_CLOSURE) { for ai..eival { av = ctx.cargs[ed + ai].val; if ctx.exprs[av].kind > EK_IDENT: _=_expr_flow(fl, av) }; fl.last_a = 0; return 0 }; fl.used_fp = true; gm = fl.sum.fnptr_glob.get(ct) ?? top; if sm.tys[ct].kind == K_CLOSURE { c_m = cmb | cma } }
+   for ai..eival:
+    av = ctx.cargs[ed + ai].val; if ctx.exprs[av].kind <= EK_NONE { continue }
+    amb = _expr_flow(fl, av); au = amb | fl.last_a; all |= au
+    if cg && is_escape_expr_ty(sm, av) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0): g |= au
+   fl.mut_p |= all | c_m; fl.glob |= g; if !fl.in_arena_trust { fl.ar_m |= all | c_m }; _expand_store(fl, all, all); fl.last_a = 0; return if is_escape_expr_ty(sm, id): all | c_m else: all
+  if k == EK_BINARY:
+   op = ex.a; eb = ex.b; ec = ex.c
+   if op == BO_ADD || op == BO_SUB:
+    ab = if ctx.exprs[eb].kind > EK_NONE: _expr_flow(fl, eb) else: 0; aa = if ctx.exprs[eb].kind > EK_NONE: fl.last_a else: 0
+    bb = if ctx.exprs[ec].kind > EK_NONE: _expr_flow(fl, ec) else: 0; ba = if ctx.exprs[ec].kind > EK_NONE: fl.last_a else: 0
+    fl.last_a = aa | ba; return ab | bb
+   if ctx.exprs[eb].kind > EK_DOTIDENT: _expr_eff(fl, eb)
+   if ctx.exprs[ec].kind > EK_DOTIDENT: _expr_eff(fl, ec)
+   fl.last_a = 0; return 0
+  if k == EK_INDEX { ea = ex.a; eb = ex.b; if ctx.exprs[eb].kind > EK_DOTIDENT { _expr_eff(fl, eb) }; id = ea; continue }
+  if k == EK_ADDROF { ea = ex.a; if fl.sum.has_any_ar && !fl.in_arena_trust && !sm.is_const_ptr(sm.einfo[id].ty) && in_ar_place(sm, &fl.sum.is_ar, ea) { fl.ar_m |= _place_mask(fl, ea) }; id = ea; continue }
+  if k == EK_DEREF || k == EK_TRY { id = ex.a; continue }
+  if k == EK_CAST { id = ex.b; continue }
+  if k == EK_UNARY { if ctx.exprs[ex.b].kind > EK_DOTIDENT { _expr_eff(fl, ex.b) }; fl.last_a = 0; return 0 }
+  if k == EK_SLICE { ea = ex.a; eb = ex.b; ec = ex.c; if eb != NO && ctx.exprs[eb].kind > EK_DOTIDENT { _expr_eff(fl, eb) }; if ec != NO && ctx.exprs[ec].kind > EK_DOTIDENT { _expr_eff(fl, ec) }; id = ea; continue }
+  if k == EK_COALESCE { ab = _expr_flow(fl, ex.a); aa = fl.last_a; bb = _expr_flow(fl, ex.b); fl.last_a |= aa; return ab | bb }
+  if k == EK_STRUCT { ab = 0; aa = 0; for j..ex.c { lv = ctx.lfields[ex.b + j].val; if ctx.exprs[lv].kind > EK_NONE { ab |= _expr_flow(fl, lv); aa |= fl.last_a } }; fl.last_a = aa; return ab }
+  if k == EK_FSTR { for j..ex.c { pe = ctx.ids[ex.a + j]; if pe != NO && ctx.exprs[pe].kind > EK_DOTIDENT { _expr_eff(fl, pe) } }; fl.last_a = 0; return 0 }
+  if k == EK_ARRAY { ab = 0; aa = 0; for j..ex.b { ev = ctx.ids[ex.a + j]; if ctx.exprs[ev].kind > EK_NONE { ab |= _expr_flow(fl, ev); aa |= fl.last_a } }; fl.last_a = aa; return ab }
+  if k == EK_CHAINED { for j..ex.b { ce = ctx.ids[ex.a + j]; if ctx.exprs[ce].kind > EK_DOTIDENT { _expr_eff(fl, ce) } }; fl.last_a = 0; return 0 }
+  if k == EK_IN { if ctx.exprs[ex.a].kind > EK_DOTIDENT { _expr_eff(fl, ex.a) }; for j..ex.c { ie = ctx.ids[ex.b + j]; if ctx.exprs[ie].kind > EK_DOTIDENT { _expr_eff(fl, ie) } }; fl.last_a = 0; return 0 }
+  if k == EK_IF: return _if_flow(fl, ex.a, false)
+  if k == EK_MATCH: return _match_flow(fl, ex.a, ex.b, ex.c, false)
+  if k == EK_CATCH { ab = _expr_flow(fl, ex.a); aa = fl.last_a; for j..ex.c { ca = &ctx.carms[ex.b + j]; ab |= _stmts_flow(fl, ca.b_s, ca.b_n, false); aa |= fl.last_a }; fl.last_a = aa; return ab }
+  if k == EK_TRUST { prev = fl.in_arena_trust; fl.in_arena_trust = prev || ex.flag; rb = _stmts_flow(fl, ex.a, ex.b, false); ra = fl.last_a; if fl.in_arena_trust && fl.has_alloc && (rb & 1) != 0 { rb = rb & (~1); ra = ra | 1 }; fl.in_arena_trust = prev; fl.last_a = ra; return rb }
+  fl.last_a = 0; return 0
+ fl.last_a = 0; 0
+
+compute_summaries_cg(sm *Sema, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>) SafetySum uses alloc mem:
+ ns = sm.structs.len; nf = sm.fns.len
+ out = SafetySum{owning=vec.with_cap<byte>(ns) is_ar=vec.with_cap<byte>(ns) has_ar=vec.with_cap<byte>(ns) has_st=vec.with_cap<byte>(nf) mut_self=vec.with_cap<byte>(nf) ret_b=vec.with_cap<uint>(nf) ret_a=vec.with_cap<uint>(nf) stores=vec.with_cap<half>(nf * 16) stores_global=vec.with_cap<uint>(nf) closes_arg=vec.with_cap<uint>(nf) closes_ptr=vec.with_cap<uint>(nf) mut_param=vec.with_cap<uint>(nf) arena_mut=vec.with_cap<uint>(nf) iface_cl=vec.new<uint>() iface_sg=vec.new<uint>() fnptr_glob=map.u64_new() has_any_ar=false}
+ safety_arena.zero_bvec(&out.is_ar, ns); safety_arena.zero_bvec(&out.has_ar, ns)
+ for fi..nf { rv = sm.fns[fi].recv; if rv != NO && sm.fns[fi].has_arena_trust && rv < ns { out.is_ar[rv] = 1; out.has_ar[rv] = 1; out.has_any_ar = true } }
+ kb byte[128]
+ for i..ns:
+  own = false
+  if fid = trust { sm.method_map.get(pool.key_mi_buf(kb, i, "close", &sm.ctx.sp)) } { if sm.fns[fid].par_n == 0 { own = true } }
+  if !own && sm.structs[i].is_mono:
+   if ti = trust { sm.gmethod_map.get(pool.key_mi2(&sm.ctx.sp, sm.structs[i].orig_mod, sm.structs[i].orig_name, "close")) } { fd = &sm.ctx.fndecls[sm.ctx.decls[sm.gmethods[ti].decl_idx].a]; if fd.par_n == 0 && fd.tp_n == 0 { own = true } }
+  out.owning.push(if own: 1 else: 0)
+ safety_arena.zero_bvec(&out.has_st, nf); safety_arena.zero_bvec(&out.mut_self, nf)
+ safety_arena.zero_uvec(&out.ret_b, nf); safety_arena.zero_uvec(&out.ret_a, nf); safety_arena.zero_uvec(&out.stores_global, nf); safety_arena.zero_uvec(&out.closes_arg, nf); safety_arena.zero_uvec(&out.closes_ptr, nf); safety_arena.zero_uvec(&out.mut_param, nf); safety_arena.zero_uvec(&out.arena_mut, nf)
+ if nf > 0 { trust { memzero(out.stores.ptr as *byte, nf * 32); out.stores.len = nf * 16 } }
+ it_o = if ns < 64: ns + 1 else: 65
+ for _p..it_o:
+  ch = false
+  for i..ns { if out.owning[i] == 0 { fs = sm.structs[i].f_s; fn_ = sm.structs[i].f_n; for j..fn_ { if out._is_owning(sm, sm.sfields[fs + j].ty, 0) { out.owning[i] = 1; ch = true; break } } } }
+  if !ch: break
+ if out.has_any_ar:
+  for _p..it_o:
+   ch = false
+   for i..ns { if out.has_ar[i] == 0 { fs = sm.structs[i].f_s; fn_ = sm.structs[i].f_n; for j..fn_ { if safety_arena.ty_has_ar(sm, &out.has_ar, sm.sfields[fs + j].ty, 0) { out.has_ar[i] = 1; ch = true; break } } } }
+   if !ch: break
+ for ti..sm.ty_flags.len:
+  b = sm.ty_flags[ti]; tk = sm.tys[ti].kind
+  if out._is_owning(sm, ti, 0): b = b | 8
+  if out.has_any_ar && safety_arena.ty_has_ar(sm, &out.has_ar, ti, 0): b = b | 16
+  if tk == K_ARRAY { b = b | 64 } elif tk == K_PTR { b = b | 128 }
+  sm.ty_flags[ti] = b
+ _flow_fp(sm, &out, cg_head, cg_edges)
+ safety_arena.compute_iface_summaries(sm, &out.closes_arg, &out.stores_global, &out.iface_cl, &out.iface_sg)
+ for fi..nf: out.mut_self[fi] = if sm.fns[fi].recv != NO && (out.mut_param[fi] & 1) != 0: 1 else: 0
+ out
+
+_flow_fp(sm *Sema, out *SafetySum, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>) uses alloc mem:
+ nf = sm.fns.len; ns = sm.structs.len
+ ord = vec.with_cap<uint>(nf); pos = vec.with_cap<uint>(nf); safety_arena.topo_order(nf, cg_head, cg_edges, &ord, &pos)
+ esc_ret = vec.with_cap<byte>(nf); todo = vec.with_cap<byte>(nf); ntodo = vec.with_cap<byte>(nf); uses_fp = vec.with_cap<byte>(nf)
+ for fi..nf { todo.push(1); ntodo.push(0); uses_fp.push(0); rt = sm.fns[fi].ret; esc_ret.push(if rt < sm.ty_flags.len && (sm.ty_flags[rt] & 1) != 0: 1 else: 0) }
+ fl = FlowCtx{sm=sm sum=out env_b=vec.with_cap<uint>(64) env_a=vec.with_cap<uint>(64) direct=vec.with_cap<uint>(64) read_stamp=vec.with_cap<uint>(64) any_m=vec.with_cap<uint>(nf) has_alloc=false in_arena_trust=false has_store=false used_fp=false any_a=false has_dir=false all_params=0 ret=0 ret_a=0 glob=0 close=0 close_p=0 mut_p=0 ar_m=0 last_a=0 stamp=0 loop_depth=0 max_chg_read=0 store=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
+ safety_arena.zero_uvec(&fl.any_m, nf)
+ fpc = safety_arena.init_fnptr_cache(sm)
+ conv_f = false; need_z = false; need_za = false; need_zd = false
+ _=safety_arena.update_fnptr_glob(sm, &fpc, &out.stores_global, &out.fnptr_glob)
+ for _p..64:
+  ch = false; fp_sg_chg = false
+  if nf > 0 { trust { memzero(ntodo.ptr, nf) } }
+  for step..nf:
+   fi = ord[step]
+   if todo[fi] == 0: continue
+   f = &sm.fns[fi]; nl = f.nlocals; f_recv = f.recv; f_pn = f.par_n; f_ps = f.par_s; f_bs = f.body_s; f_bn = f.body_n; f_eff = f.decl_eff | f.inf_eff; ic = if f_recv != NO && f_pn == 0 && f.name == "close": 1 else: 0
+   ap = if f_recv != NO: 1 else: 0
+   if (ap == 0 && f_pn == 0) || (f_bn == 0 && ic == 0): continue
+   safety_arena.zero_uvec(&fl.env_b, nl)
+   if need_za { safety_arena.zero_uvec(&fl.env_a, nl); need_za = false } else { safety_arena.grow_uvec(&fl.env_a, nl) }
+   if need_zd { safety_arena.zero_uvec(&fl.direct, nl); need_zd = false } else { safety_arena.grow_uvec(&fl.direct, nl) }
+   safety_arena.grow_uvec(&fl.read_stamp, nl)
+   has_d = f_recv != NO
+   for pi..f_pn:
+    if pi >= 63 { ap = ~0; break }
+    if pi >= nl: break
+    pt = sm.fparams[f_ps + pi].ty; bit = 1 << (pi + 1); ptf = if pt < sm.ty_flags.len: sm.ty_flags[pt] else: 0
+    if (ptf & 1) != 0 { fl.env_b[pi] = bit; ap |= bit }
+    if (ptf & 130) != 0 { fl.direct[pi] = bit; ap |= bit; has_d = true }
+   if ap == 0: continue
+   if has_d: need_zd = true
+   fl.all_params = ap; fl.has_alloc = f_recv != NO && (f_eff & EFF_ALLOC) != 0; fl.has_dir = has_d; fl.any_a = false
+   fl.in_arena_trust = false; fl.has_store = false; fl.used_fp = false; fl.ret = 0; fl.ret_a = 0; fl.glob = 0; fl.close = ic; fl.close_p = 0; fl.mut_p = ic; fl.loop_depth = 0; fl.max_chg_read = 0
+   fl.ar_m = if ic != 0 && f_recv < ns && fl.sum.has_ar[f_recv] != 0: 1 else: 0
+   if need_z { for k..16 { fl.store[k] = 0 }; need_z = false }
+   _=_stmts_flow(&fl, f_bs, f_bn, true)
+   if fl.any_a: need_za = true
+   if fl.used_fp: uses_fp[fi] = 1
+   need_z = fl.has_store
+   rm = if esc_ret[fi] != 0: fl.ret else: 0; ra = if esc_ret[fi] != 0: fl.ret_a else: 0
+   rg = fl.glob; rc = fl.close; rcp = fl.close_p; rmp = fl.mut_p; ram = fl.ar_m; base = fi * 16; s = fl.sum
+   sd = rm != s.ret_b[fi] || ra != s.ret_a[fi] || rg != s.stores_global[fi] || rc != s.closes_arg[fi] || rcp != s.closes_ptr[fi] || rmp != s.mut_param[fi] || ram != s.arena_mut[fi]
+   hs_old = s.has_st[fi] != 0
+   if !sd && (fl.has_store || hs_old) { for k..16 { if fl.store[k] != s.stores[base + k] { sd = true; break } } }
+   if sd:
+    if rg != s.stores_global[fi] && fi < fpc.in_fp.len && fpc.in_fp[fi] != 0: fp_sg_chg = true
+    s.ret_b[fi] = rm; s.ret_a[fi] = ra; s.stores_global[fi] = rg; s.closes_arg[fi] = rc; s.closes_ptr[fi] = rcp; s.mut_param[fi] = rmp; s.arena_mut[fi] = ram
+    fl.any_m[fi] = rm | ra | rg | rc | rmp | ram
+    if fl.has_store || hs_old { for k..16 { s.stores[base + k] = fl.store[k] }; s.has_st[fi] = if fl.has_store: 1 else: 0 }
+    ch = true
+    if fi < cg_head.len:
+     ei = cg_head[fi]
+     while ei != NO { c = cg_edges[ei].caller; if c < nf { if pos[c] > step { todo[c] = 1 } else { ntodo[c] = 1 } }; ei = cg_edges[ei].next }
+  if fp_sg_chg && safety_arena.update_fnptr_glob(sm, &fpc, &out.stores_global, &out.fnptr_glob) { ch = true; for fi..nf { if uses_fp[fi] != 0 { ntodo[fi] = 1 } } }
+  if !ch { conv_f = true; break }
+  if nf > 0 { trust { memcpy(todo.ptr, ntodo.ptr as const *byte, nf) } }
+ fl.env_b.close(); fl.env_a.close(); fl.direct.close(); fl.read_stamp.close(); fl.any_m.close()
+ if !conv_f:
+  top = ~0
+  for fi..nf:
+   out.ret_b[fi] = top; out.ret_a[fi] = 0; out.stores_global[fi] = top; out.closes_arg[fi] = top; out.closes_ptr[fi] = top; out.mut_param[fi] = top; out.arena_mut[fi] = top; out.has_st[fi] = 1
+   for k..16: out.stores[fi * 16 + k] = 0xffff as half
+  _=safety_arena.update_fnptr_glob(sm, &fpc, &out.stores_global, &out.fnptr_glob)
+ safety_arena.fnptr_cache_close(&fpc)
+ esc_ret.close(); todo.close(); ntodo.close(); uses_fp.close(); ord.close(); pos.close()

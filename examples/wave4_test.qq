@@ -1,0 +1,129 @@
+/// Comprehensive Wave 4 feature & safety test:
+/// - Direct Vec<T> & str.Buf iteration (`for x in v`, `for i, x in v`) and slicing (`v[lo..hi]`)
+/// - Inclusive `..=` for loops (including u64::MAX, empty, continue/break/defer)
+/// - Range patterns (`lo..=hi` and `lo..hi`) in `match` (byte, uint, signed int, multi-pattern, empty)
+/// - Extended `f"..."` format specs (`:X`, `:b`, `:0N`, `:0Nx`, `:0NX`, `:0Nb`, signed padding, `else:`)
+/// - Scoped closure combinators (`Vec.find_by`, `any`, `all`, `retain` with auto-drop, `sort_by`, `str.split_each`, `str.lines_each`)
+
+import std/str
+import std/vec
+
+struct Pt: x, y uint
+
+_classify_byte(c byte) uint:
+ match c:
+  '0'..='9' => 1
+  'a'..='z' | 'A'..='Z' | '_' => 2
+  0..32 => 3
+  _ => 4
+
+_classify_i64(n int) uint:
+ match n:
+  -9223372036854775808..=-1000 => 1
+  -100..=-1 => 2
+  0..10 => 3
+  10..=100 => 4
+  200..=100 => 99 // empty range, never matches
+  _ => 5
+
+_slice_param(v *vec.Vec<uint>) []uint: v[1..3]
+_sum_incl<T>(v *vec.Vec<uint>, hi uint) uint:
+ s = 0
+ for i in 0..=hi: s += v[i]
+ s
+
+test "Wave 4 Vec/Buf iter & slice":
+ use v = vec.new<uint>()
+ for i..=4: v.push(i * 10)
+ sum = 0; wsum = 0
+ for x in v: sum += x
+ for i, x in v: wsum += i * x
+ assert(sum == 100 && wsum == 300)
+ sl = v[1..4]
+ assert(sl.len == 3 && sl[0] == 10 && sl[1] == 20 && sl[2] == 30)
+ sl_all = v[..]
+ assert(sl_all.len == 5 && sl_all[4] == 40)
+ sl_p = _slice_param(&v)
+ assert(sl_p.len == 2 && sl_p[0] == 10 && sl_p[1] == 20)
+ // Non-scalar struct Vec<Pt>
+ use pts = vec.new<Pt>()
+ pts.push(Pt{x=1 y=2}); pts.push(Pt{x=3 y=4}); pts.push(Pt{x=5 y=6})
+ px = 0; py = 0
+ for i, p in pts { px += p.x + i; py += p.y }
+ assert(px == 12 && py == 12)
+ psl = pts[1..]
+ assert(psl.len == 2 && psl[0].x == 3 && psl[1].y == 6)
+ // str.Buf iteration and slicing (both []byte and str coercion)
+ use b = str.buf_new()
+ b.push("hello world")
+ spaces = 0; hi_idx = 0
+ for i, c in b { if c == ' ': spaces++; hi_idx = i }
+ assert(spaces == 1 && hi_idx == 10)
+ s0 str = b[..5]
+ s1 str = b[6..]
+ assert(s0 == "hello" && s1 == "world")
+ bs = b[..5]
+ assert(bs.len == 5 && bs[0] == 'h' && bs[4] == 'o')
+
+test "Wave 4 inclusive ranges and match range patterns":
+ // 0..=5, lo..=hi, empty hi < lo, single lo == hi
+ s = 0
+ for i..=5: s += i
+ assert(s == 15)
+ s2 = 0
+ for i in 3..=3: s2 += i
+ assert(s2 == 3)
+ s3 = 0
+ for i in 5..=2: s3 += i
+ assert(s3 == 0)
+ // UINT64_MAX boundary without overflow or infinite loop
+ umax = 0xffff_ffff_ffff_ffff
+ ucnt = 0; usum = 0
+ for i in (umax - 2)..=umax { ucnt++; usum += (i - (umax - 2)) }
+ assert(ucnt == 3 && usum == 3)
+ // continue, break, and defer inside inclusive loop
+ csum = 0; dcnt = 0
+ for i in 0..=6:
+  defer { dcnt++ }
+  if i % 2 == 1: continue
+  if i == 6: break
+  csum += i
+ assert(csum == 6 && dcnt == 7)
+ // Generic function cloning inclusive range
+ use gv = vec.new<uint>()
+ gv.push(2); gv.push(4); gv.push(6)
+ assert(_sum_incl<uint>(&gv, 2) == 12)
+ // Match range patterns
+ assert(_classify_byte('0') == 1 && _classify_byte('9') == 1)
+ assert(_classify_byte('a') == 2 && _classify_byte('Z') == 2 && _classify_byte('_') == 2)
+ assert(_classify_byte('\n') == 3 && _classify_byte(' ') == 4)
+ assert(_classify_i64(-10000) == 1 && _classify_i64(-100) == 2 && _classify_i64(-1) == 2)
+ assert(_classify_i64(0) == 3 && _classify_i64(9) == 3 && _classify_i64(10) == 4 && _classify_i64(100) == 4)
+ assert(_classify_i64(150) == 5)
+ u = 255
+ ur = match u { 0..=127 => 1, 128..255 => 2, 255..=255 => 3, _ => 4 }
+ assert(ur == 3)
+
+test "Wave 4 extended f-string specs and stdlib closure combinators":
+ v = 0x2a; h = 0xdead; b = 5; neg = -5 as int; pos = 7 as int
+ use f1 = f"{v:X}|{b:b}|{v:04x}|{h:06X}|{b:08b}|{pos:04}|{neg:04}"
+ assert(f1.as_str() == "2A|101|002a|00DEAD|00000101|0007|-005")
+ flag = false
+ x = 99
+ use f2 = f"val={if flag: 1 else: x}"
+ assert(f2.as_str() == "val=99")
+ // Vec closure combinators + str streaming closures
+ use nums = vec.new<uint>()
+ for i..=10: nums.push(10 - i)
+ nums.sort_by(|a, b| if *a < *b: -1 elif *a > *b: 1 else: 0)
+ assert(nums[0] == 0 && nums[10] == 10)
+ lo = 3; hi = 7
+ nums.retain(|p| *p >= lo && *p <= hi)
+ assert(nums.len == 5 && nums.all(|p| *p >= lo && *p <= hi))
+ assert((nums.find_by(|p| *p == 5) ?? 99) == 2)
+ parts = 0; chars = 0
+ str.split_each("alpha:beta:gamma", ':', |s| { parts++; chars += s.len })
+ assert(parts == 3 && chars == 14)
+ lines = 0
+ str.lines_each("a\r\nb\nc\n", |ln| { assert(ln.len == 1); lines++ })
+ assert(lines == 3)

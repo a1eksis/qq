@@ -1,0 +1,74 @@
+/// Resolve dependent layouts and reject recursive by-value types.
+import ast.*; import tys.*
+
+// Reverse long forward chains after the usual short fixed point. A bounded
+// pass count also covers cycles through array lengths and size constants.
+resolve(sm *Sema) uint uses alloc mem io:
+ limit = sm.ctx.decls.len + 8; pending = 0
+ if limit > 512: limit = 512
+ for pass..limit:
+  source = coll.step_types(sm, false, pass == 8)
+  chg = source != NO
+  if chg: pending = source
+  if coll.step_mono_types(sm, false): chg = true
+  if coll.step_consts(sm, false): chg = true
+  if !chg || (pass == 8 && !valid(sm, NO, false)): return NO
+ pending
+
+struct Frame: node, field, variant uint
+
+_next(sm *Sema, f *Frame) uint:
+ if f.node < sm.structs.len:
+  s = sm.structs[f.node]
+  if f.field == s.f_n: return NO
+  f.field++
+  return sm.sfields[s.f_s + f.field - 1].ty
+ e = sm.enums[f.node - sm.structs.len]
+ while f.variant < e.v_n:
+  v = sm.evars[e.v_s + f.variant]
+  if f.field < v.f_n:
+   f.field++
+   return sm.vfields[v.f_s + f.field - 1].ty
+  f.variant++; f.field = 0
+ NO
+
+_report(sm *Sema, node uint, stack *Vec<Frame>) uses alloc mem io:
+ // A synthetic tuple has no declaration. Point at its enclosing type.
+ i = stack.len
+ while node < sm.structs.len && sm.structs[node].module == NO:
+  if i == 0: return
+  i--; node = stack[i].node
+ idx = if node < sm.structs.len: sm.structs[node].decl_idx else: sm.enums[node - sm.structs.len].decl_idx
+ d = sm.ctx.decls[idx]
+ err_code(sm.ctx, "E117", d.file, d.line, d.col, pool.join3(&sm.ctx.sp, "recursive by-value type '", d.name, "'"))
+
+// Use an explicit DFS stack. Only arrays and optionals embed their element
+// by value. Pointers, slices and function signatures terminate a path.
+valid(sm *Sema, pending uint, report bool=true) bool uses alloc mem io:
+ ns = sm.structs.len; n = ns + sm.enums.len
+ color = vec.with_cap<byte>(n); for _i..n: color.push(0)
+ stack = vec.new<Frame>(); ok = true
+ for root..n:
+  if color[root] != 0 || (root < ns && sm.structs[root].module == NO): continue
+  color[root] = 1; stack.push(Frame{node=root})
+  while stack.len > 0:
+   i = stack.len - 1
+   ty = _next(sm, &stack[i])
+   if ty == NO:
+    color[stack[i].node] = 2; stack.truncate(i)
+    continue
+   t = sm.tys[ty]
+   while t.kind == K_ARRAY || t.kind == K_OPT: t = sm.tys[t.a]
+   if t.kind != K_STRUCT && t.kind != K_ENUM: continue
+   next = if t.kind == K_STRUCT: t.a else: ns + t.a
+   if color[next] == 0:
+    color[next] = 1; stack.push(Frame{node=next})
+   elif color[next] == 1:
+    color[next] = 3; ok = false
+    if report: _report(sm, next, &stack)
+ stack.close(); color.close()
+ if pending != NO && sm.ctx.errs == 0:
+  d = sm.ctx.decls[pending]
+  err_code(sm.ctx, "E117", d.file, d.line, d.col, "type layout did not converge")
+  return false
+ ok

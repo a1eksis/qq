@@ -1,0 +1,285 @@
+use super::collect::Checker;
+use super::fx::*;
+use super::sigs::fmt_type_expr;
+use super::*;
+
+pub(super) fn extract_param_defaults(f: &FnDecl) -> Vec<Option<ExprId>> {
+    if f.params.iter().any(|p| p.default.is_some()) {
+        f.params.iter().map(|p| p.default).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+// Reject executable defaults even when the template is never instantiated.
+fn const_template(arena: &Arena, id: ExprId) -> bool {
+    match arena.get_expr(id).0 {
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None
+        | Expr::DotIdent(_) | Expr::Ident(_) => true,
+        Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Field { base: inner, .. }
+        | Expr::GenericRef { base: inner, .. } => const_template(arena, *inner),
+        Expr::Binary { lhs, rhs, .. } => const_template(arena, *lhs) && const_template(arena, *rhs),
+        Expr::Call { callee, args, .. } if args.len() == 1 => {
+            matches!(arena.get_expr(*callee).0, Expr::Ident(n) if n == "sizeof" || n == "alignof")
+        }
+        _ => false,
+    }
+}
+
+impl Checker<'_> {
+    pub(super) fn validate_fn_decl_defaults(&mut self, arena: &Arena, f: &FnDecl) {
+        let template = !f.type_params.is_empty() || !f.recv_type_params.is_empty();
+        let mut seen_default = false;
+        for p in &f.params {
+            if let Some(id) = p.default {
+                if template && !const_template(arena, id) {
+                    self.diags.error("E108", arena.get_expr(id).1, "default parameter value must be a compile-time constant");
+                }
+                seen_default = true;
+            } else if seen_default {
+                self.diags.error(
+                    "E108",
+                    p.span,
+                    format!("parameter '{}' without default cannot follow parameter with default", p.name),
+                );
+            }
+        }
+    }
+
+    pub(super) fn check_fn_defaults(&mut self, arena: &Arena, fi: usize, report: bool) {
+        let (fid, mi) = (self.fns[fi].id, self.fns[fi].module);
+        let n = self.fns[fi].defaults.len();
+        let mut dctx = FnCtx::default();
+        dctx.reset(None, mi, None, report);
+        if let Some(s) = self.fn_type_subst.get(&fid) {
+            dctx.type_subst.clone_from(s);
+        }
+        for pi in 0..n {
+            let Some(def_id) = self.fns[fi].defaults[pi] else { continue };
+            let pt = self.fns[fi].params[pi].1;
+            let sp = arena.get_expr(def_id).1;
+            dctx.used_effects = Effects::EMPTY;
+            if !self.is_const_default_expr(arena, mi, def_id, pt, &dctx.type_subst) {
+                if report {
+                    self.diags.error("E108", sp, "default parameter value must be a compile-time constant");
+                }
+                continue;
+            }
+            let dt = self.check_expr(arena, &mut dctx, def_id, Some(pt));
+            if report && (dctx.used_effects.0 & Effects::ENFORCED.0) != 0 {
+                self.diags.error("E108", sp, "default parameter value must be a compile-time constant");
+            } else {
+                self.check_compat_expr(&dctx, def_id, dt, pt, sp);
+            }
+        }
+    }
+
+    pub(super) fn check_fn_pos_arity(&mut self, fid: FnId, want: usize, got: usize, span: Span) {
+        if got == want { return; }
+        let s = &self.fns[fid.0 as usize];
+        if got < want && (got..want).all(|i| s.default_of(i).is_some()) { return; }
+        let label = s.display_name(&self.types);
+        let min_req = (0..want).filter(|&i| s.default_of(i).is_none()).count();
+        let msg = if got < want && min_req < want {
+            format!("'{label}' expects at least {min_req} argument(s), got {got}")
+        } else {
+            format!("'{label}' expects {want} argument(s), got {got}")
+        };
+        self.diags.error("E111", span, msg);
+    }
+
+    pub(super) fn check_missing_fn_args(&mut self, fid: FnId, used: &[bool], span: Span) {
+        let s = &self.fns[fid.0 as usize];
+        for (i, &u) in used.iter().enumerate() {
+            if !u && s.default_of(i).is_none() {
+                let pname = s.params[i].0.clone();
+                let label = s.display_name(&self.types);
+                self.diags.error("E111", span, format!("missing required argument '{pname}' in call to '{label}'"));
+            }
+        }
+    }
+
+    fn is_const_default_expr(&self, arena: &Arena, mi: usize, id: ExprId, exp_ty: TyId, subst: &FxMap<String, TyId>) -> bool {
+        match arena.get_expr(id).0 {
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None => true,
+            Expr::Unary { op: UnOp::Neg | UnOp::Not | UnOp::BitNot, inner } => {
+                self.is_const_default_expr(arena, mi, *inner, exp_ty, subst)
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.is_const_default_expr(arena, mi, *lhs, NO_TY, subst)
+                    && self.is_const_default_expr(arena, mi, *rhs, NO_TY, subst)
+            }
+            Expr::Cast { inner, .. } => self.is_const_default_expr(arena, mi, *inner, NO_TY, subst),
+            Expr::Ident(n) => {
+                if self.consts[mi].contains_key(n)
+                    || matches!(self.find_imported_mod_ro(mi, n, Self::has_const), Ok(Some(_)))
+                {
+                    return true;
+                }
+                if exp_ty != NO_TY
+                    && let Ty::Enum(eid) = *self.types.get(self.types.unwrap_opts(exp_ty))
+                    && let Some(vi) = self.types.enums[eid.0 as usize].variant_index(n)
+                {
+                    return self.types.enums[eid.0 as usize].variants[vi].fields.is_empty();
+                }
+                false
+            }
+            Expr::DotIdent(vname) => {
+                let exp_in = (exp_ty != NO_TY).then(|| self.types.unwrap_opts(exp_ty));
+                self.resolve_dot_variant(mi, vname, exp_in)
+                    .is_some_and(|(eid, vi)| self.types.enums[eid.0 as usize].variants[vi].fields.is_empty())
+            }
+            Expr::Field { base, name } => self.is_const_default_field(arena, mi, *base, name, subst),
+            Expr::Call { callee, args, .. } if args.len() == 1 => {
+                matches!(arena.get_expr(*callee).0, Expr::Ident(n) if n == "sizeof" || n == "alignof")
+                    && self.is_const_type_node(arena, mi, args[0].value, subst)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_const_type_node(&self, arena: &Arena, mi: usize, id: ExprId, subst: &FxMap<String, TyId>) -> bool {
+        match arena.get_expr(id).0 {
+            Expr::Ident(n) => {
+                subst.contains_key(n)
+                    || self.types.scalar_by_name(n).is_some()
+                    || self.has_type(mi, n)
+                    || matches!(self.find_imported_mod_ro(mi, n, Self::has_type), Ok(Some(_)))
+                    || self.resolve_prelude_mod(mi, n, Self::has_type).is_some()
+            }
+            Expr::Field { base, name } => {
+                matches!(arena.get_expr(*base).0, Expr::Ident(m) if self.lookup_module(mi, m).is_some_and(|tmi| self.has_type(tmi, name)))
+            }
+            Expr::GenericRef { base, .. } => match arena.get_expr(*base).0 {
+                Expr::Ident(n) => {
+                    self.has_generic_type(mi, n)
+                        || matches!(self.find_imported_mod_ro(mi, n, Self::has_generic_type), Ok(Some(_)))
+                        || self.resolve_prelude_mod(mi, n, Self::has_generic_type).is_some()
+                }
+                Expr::Field { base: mb, name } => {
+                    matches!(arena.get_expr(*mb).0, Expr::Ident(m) if self.lookup_module(mi, m).is_some_and(|tmi| self.has_generic_type(tmi, name)))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn enum_unit_variant(&self, eid: EnumId, name: &str) -> bool {
+        self.types.enums[eid.0 as usize]
+            .variant_index(name)
+            .is_some_and(|vi| self.types.enums[eid.0 as usize].variants[vi].fields.is_empty())
+    }
+
+    fn is_const_default_field(&self, arena: &Arena, mi: usize, base: ExprId, name: &str, subst: &FxMap<String, TyId>) -> bool {
+        if matches!(name, "size" | "align" | "has_close") && self.is_const_type_node(arena, mi, base, subst) {
+            return true;
+        }
+        match arena.get_expr(base).0 {
+            Expr::Ident(bn) => {
+                if let Some(&eid) = self.enum_map[mi].get(bn) && self.enum_unit_variant(eid, name) {
+                    return true;
+                }
+                if let Ok(Some(tmi)) = self.find_imported_mod_ro(mi, bn, Self::has_enum)
+                    && let Some(&eid) = self.enum_map[tmi].get(bn)
+                    && self.enum_unit_variant(eid, name)
+                {
+                    return true;
+                }
+                self.lookup_module(mi, bn).is_some_and(|tmi| self.consts[tmi].contains_key(name))
+            }
+            Expr::Field { base: mb, name: en } => {
+                let Expr::Ident(m) = arena.get_expr(*mb).0 else { return false };
+                let Some(tmi) = self.lookup_module(mi, m) else { return false };
+                self.enum_map[tmi].get(en).is_some_and(|&eid| self.enum_unit_variant(eid, name))
+            }
+            Expr::GenericRef { base: gb, .. } => {
+                let target = match arena.get_expr(*gb).0 {
+                    Expr::Ident(en) => self.generic_enums[mi].get(en).or_else(|| {
+                        self.find_imported_mod_ro(mi, en, Self::has_generic_enum)
+                            .ok()
+                            .flatten()
+                            .and_then(|tmi| self.generic_enums[tmi].get(en))
+                    }),
+                    Expr::Field { base: mb, name: en } => match arena.get_expr(*mb).0 {
+                        Expr::Ident(m) => self.lookup_module(mi, m).and_then(|tmi| self.generic_enums[tmi].get(en)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                target.is_some_and(|ge| ge.variants.iter().any(|v| v.name == name && v.fields.is_empty()))
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn fmt_default_expr(arena: &Arena, id: ExprId, sm: Option<&SourceMap>) -> String {
+    let sp = arena.get_expr(id).1;
+    if let Some(sm) = sm
+        && let Some(f) = sm.files.get(sp.file.0 as usize)
+        && let Some(txt) = f.src.get(sp.start as usize..(sp.end as usize).min(f.src.len()))
+    {
+        let t = txt.trim();
+        if !t.is_empty() { return t.to_string(); }
+    }
+    fmt_const_expr_ast(arena, id)
+}
+
+fn fmt_const_expr_ast(arena: &Arena, id: ExprId) -> String {
+    let operand = |e| {
+        let v = fmt_const_expr_ast(arena, e);
+        if matches!(arena.get_expr(e).0, Expr::Binary { .. } | Expr::Cast { .. }) { format!("({v})") } else { v }
+    };
+    match arena.get_expr(id).0 {
+        Expr::Int(v) => v.to_string(),
+        Expr::Float(f) => format!("{f:?}"),
+        Expr::Bool(b) => if *b { "true" } else { "false" }.into(),
+        Expr::Char(c) => match *c {
+            b'\n' => "'\\n'".into(), b'\r' => "'\\r'".into(), b'\t' => "'\\t'".into(),
+            b'\'' => "'\\''".into(), b'\\' => "'\\\\'".into(), b'\0' => "'\\0'".into(),
+            32..=126 => format!("'{}'", *c as char),
+            b => format!("'\\x{b:02x}'"),
+        },
+        Expr::Str(bs) => {
+            let mut s = String::from("\"");
+            for &b in bs {
+                match b {
+                    b'\n' => s.push_str("\\n"), b'\r' => s.push_str("\\r"), b'\t' => s.push_str("\\t"),
+                    b'"' => s.push_str("\\\""), b'\\' => s.push_str("\\\\"),
+                    32..=126 => s.push(b as char),
+                    _ => s.push_str(&format!("\\x{b:02x}")),
+                }
+            }
+            s.push('"');
+            s
+        }
+        Expr::None => "none".into(),
+        Expr::Ident(n) => n.clone(),
+        Expr::DotIdent(n) => format!(".{n}"),
+        Expr::Field { base, name } => format!("{}.{name}", fmt_const_expr_ast(arena, *base)),
+        Expr::GenericRef { base, type_args } => {
+            let args = type_args.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ");
+            format!("{}<{args}>", fmt_const_expr_ast(arena, *base))
+        }
+        Expr::Unary { op, inner } => {
+            let p = match op { UnOp::Neg => "-", UnOp::Not => "!", UnOp::BitNot => "~" };
+            format!("{p}{}", operand(*inner))
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            let o = match op {
+                BinOp::Add => "+", BinOp::Sub => "-", BinOp::Mul => "*", BinOp::Div => "/", BinOp::Rem => "%",
+                BinOp::And => "&", BinOp::Or => "|", BinOp::Xor => "^", BinOp::Shl => "<<", BinOp::Shr => ">>",
+                BinOp::Eq => "==", BinOp::Ne => "!=", BinOp::Lt => "<", BinOp::Le => "<=", BinOp::Gt => ">",
+                BinOp::Ge => ">=", BinOp::LogAnd => "&&", BinOp::LogOr => "||",
+            };
+            format!("{} {o} {}", operand(*lhs), operand(*rhs))
+        }
+        Expr::Cast { ty, inner } => format!("{} as {}", operand(*inner), fmt_type_expr(ty)),
+        Expr::Call { callee, args, .. } => {
+            let a = args.iter().map(|x| fmt_const_expr_ast(arena, x.value)).collect::<Vec<_>>().join(", ");
+            format!("{}({a})", fmt_const_expr_ast(arena, *callee))
+        }
+        _ => "...".into(),
+    }
+}

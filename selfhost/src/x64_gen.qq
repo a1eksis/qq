@@ -1,0 +1,491 @@
+/// Direct AST-to-x86-64 backend driver (Linux ELF64, Windows PE32+, and freestanding raw).
+/// Supports SysV AMD64 (`!is_win`) and Win64 (`is_win`) ABIs, register pinning, frameless leaves, and vtables.
+
+import tys.*; import x64_asm.*; import x64_rt_linux.*
+_MAX_FRAME = 0x7fff0000
+
+struct X64Out:
+ ok bool
+ err str
+ data Buf
+
+struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid uint
+struct LoopCtx: brk_s, cnt_s, cbase uint
+
+struct XGen:
+ sm *Sema
+ a Asm
+ ro Buf
+ ro_map map.StrMap
+ glob_off, fn_pos, ca_off, vtbl_off Vec<uint>
+ glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, sret_reg, self_reg, tcur, tmax, n_saved uint
+ saved_regs uint[8]
+ has_trap, need_chkstk, release, unchecked, is_win, is_raw, frameless, is_lf, uses_r89 bool
+ err str
+ loc_off, loc_ty, loc_reg, loc_wt, sc_s, sc_e, sc_cpts Vec<uint>
+ loc_nopin Vec<byte>
+ clean Vec<Cleanup>
+ loops Vec<LoopCtx>
+ brks, cnts, brs Vec<uint>
+ elid Vec<bool>
+
+is_elid(g *XGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
+
+is_scalar(sm *Sema, ty uint) bool:
+ if ty == ast.NO || ty == T_ERR || ty == T_VOID || ty == T_BOOL: return true
+ t = sm.tys[ty]
+ if t.kind == K_INT || t.kind == K_FLOAT || t.kind == K_PTR || t.kind == K_FNPTR: return true
+ if t.kind == K_ENUM: return !sm.enums[t.a].is_tagged
+ false
+
+set_err(g *XGen, msg str):
+ if g.err.len == 0: g.err = msg
+
+_fail(g *XGen, msg str) X64Out:
+ _close_gen(g)
+ X64Out{ok=false err=msg data=str.buf_new()}
+
+_close_gen(g *XGen):
+ g.a.close(); g.ro.close(); g.ro_map.close()
+ g.glob_off.close(); g.fn_pos.close(); g.ca_off.close(); g.vtbl_off.close()
+ g.loc_off.close(); g.loc_ty.close(); g.loc_reg.close(); g.loc_wt.close(); g.loc_nopin.close()
+ g.sc_s.close(); g.sc_e.close(); g.sc_cpts.close()
+ g.clean.close(); g.loops.close(); g.brks.close(); g.cnts.close(); g.brs.close(); g.elid.close()
+
+_init_gen(sm *Sema, release, is_win, is_raw, unchecked bool) XGen:
+ g = XGen{
+  sm=sm a=asm_new() ro=str.buf_with_cap(4096) ro_map=map.str_new()
+  glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.with_cap<uint>(sm.fns.len)
+  ca_off=vec.with_cap<uint>(sm.const_arrs.len) vtbl_off=vec.with_cap<uint>(sm.iimpls.len)
+  glob_sz=0 init_pos=0 rt_used=0 cur_fn=ast.NO sret_off=0 self_off=0 sret_reg=0 self_reg=0 tcur=0 tmax=0 n_saved=0
+  has_trap=false need_chkstk=false release=release unchecked=unchecked is_win=is_win is_raw=is_raw frameless=false is_lf=false uses_r89=false err=""
+  loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() loc_nopin=vec.new<byte>()
+  sc_s=vec.with_cap<uint>(32) sc_e=vec.with_cap<uint>(32) sc_cpts=vec.with_cap<uint>(32)
+  clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>()
+  brks=vec.new<uint>() cnts=vec.new<uint>() brs=vec.with_cap<uint>(32) elid=vec.new<bool>()
+ }
+ g.ro.push_byte(0)
+ for _i..sm.fns.len: g.fn_pos.push(0)
+ g
+
+_emit_reach_fns(g *XGen, entry uint, is_test bool):
+ if !is_test && entry >= g.sm.fns.len { set_err(g, "x86_64 entry function not found"); return }
+ r = reach.compute(g.sm, entry, is_test)
+ if !g.unchecked { g.elid = verify.compute_elidable_live(g.sm.ctx, g.sm, &r.fn_live, false, !g.release) }
+ goff = 0
+ for gi..g.sm.globals.len:
+  if !r.glob_live[gi] { g.glob_off.push(0); continue }
+  gt = g.sm.globals[gi].ty; al = g.sm.ty_align(gt)
+  if al < 1: al = 1
+  goff = pool.align_u(goff, al)
+  g.glob_off.push(goff); goff += g.sm.ty_size(gt)
+ for ii..g.sm.iimpls.len:
+  imp = g.sm.iimpls[ii]
+  if imp.fids_n > 0 && !r.fn_live[g.sm.tids[imp.fids_s]] { g.vtbl_off.push(ast.NO); continue }
+  goff = pool.align_u(goff, 8)
+  g.vtbl_off.push(goff); goff += imp.fids_n * 8
+ g.glob_sz = goff
+ consts.intern_const_arrs(g.sm, &r.ca_live, &g.ro, &g.ca_off)
+ for fid..g.sm.fns.len:
+  if !r.fn_live[fid]: continue
+  g.a.align_nop(16)
+  g.fn_pos[fid] = g.a.pos()
+  _emit_fn(g, fid)
+  if g.err.len > 0 { r.close(); return }
+ g.a.align_nop(16)
+ g.init_pos = g.a.pos()
+ _emit_init(g, &r.glob_live)
+ r.close()
+
+_patch_all(g *XGen, rpos *Vec<uint>, trap_pos, chk_pos, code_vm, ro_vm, data_vm, iat_vm, bc_vm uint) bool:
+ for i..g.a.fixes.len:
+  fx = g.a.fixes[i]
+  if fx.kind == FX_FN || fx.kind == FX_FNADDR:
+   if !g.a.patch_rel32(fx.off, g.fn_pos[fx.a]): return false
+  elif fx.kind == FX_RT:
+   rp = rpos[fx.a]
+   if rp == ast.NO || !g.a.patch_rel32(fx.off, rp): return false
+  elif fx.kind == FX_TRAP:
+   if !g.a.patch_rel32(fx.off, trap_pos): return false
+  elif fx.kind == FX_CHKSTK:
+   if !g.a.patch_rel32(fx.off, chk_pos): return false
+  elif fx.kind == FX_RO:
+   if !g.a.patch_vm(fx.off, code_vm, ro_vm + fx.a): return false
+  elif fx.kind == FX_GLOB:
+   if !g.a.patch_vm(fx.off, code_vm, data_vm + fx.a): return false
+  elif fx.kind == FX_IAT:
+   if !g.a.patch_vm(fx.off, code_vm, iat_vm + fx.a * 8): return false
+  elif fx.kind == FX_IAT_BC:
+   if !g.a.patch_vm(fx.off, code_vm, bc_vm + fx.a * 8): return false
+ !g.a.overflow
+
+emit_linux_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out uses alloc mem:
+ g = _init_gen(sm, release, false, false, unchecked)
+ _emit_reach_fns(&g, entry, is_test)
+ if g.err.len > 0: return _fail(&g, g.err)
+ main_pos = _emit_main(&g, entry, is_test)
+ rt = emit_runtime(&g.a, g.glob_sz, g.rt_used, g.has_trap, &g.ro)
+ if rt.err.len > 0 { rt.rt_pos.close(); return _fail(&g, rt.err) }
+ start_off = emit_start(&g.a, main_pos, rt.argc_off)
+ lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, g.a.pos(), g.ro.len, 0)
+ ok = _patch_all(&g, &rt.rt_pos, rt.trap_pos, 0, lay.text_va, lay.ro_va, lay.bss_va, 0, 0)
+ rt.rt_pos.close()
+ if !ok: return _fail(&g, "x86_64-linux rel32 fixup overflow")
+ out = elf64.emit_elf64(elf64.EM_X86_64, elf64.BASE_VA, elf64.PAGE_X64, start_off, g.a.code.as_str(), g.ro.as_str(), "", rt.data_sz)
+ _close_gen(&g)
+ X64Out{ok=true err="" data=out}
+
+emit_windows_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out uses alloc mem:
+ g = _init_gen(sm, release, true, false, unchecked)
+ _emit_reach_fns(&g, entry, is_test)
+ if g.err.len > 0: return _fail(&g, g.err)
+ main_pos = _emit_main(&g, entry, is_test)
+ imps = vec.new<str>(); bc = vec.new<str>()
+ rt = x64_rt_win.emit_runtime(&g.a, g.glob_sz, g.rt_used, g.has_trap, g.need_chkstk, &imps, &bc, &g.ro)
+ if rt.err.len > 0 { rt.rt_pos.close(); imps.close(); bc.close(); return _fail(&g, rt.err) }
+ ent_off = x64_rt_win.emit_entry(&g.a, &imps, main_pos)
+ lay = pe.compute_layout(g.a.pos(), g.ro.len, 0, rt.data_sz, &imps, &bc) !_:
+  rt.rt_pos.close(); imps.close(); bc.close(); return _fail(&g, "x86_64-windows PE32+ layout overflow")
+ ok = _patch_all(&g, &rt.rt_pos, rt.trap_pos, rt.chkstk_pos, pe.IMAGE_BASE + lay.text_rva, pe.IMAGE_BASE + lay.ro_rva, pe.IMAGE_BASE + lay.data_rva, pe.IMAGE_BASE + lay.iat_rva, pe.IMAGE_BASE + lay.bc_iat_rva)
+ rt.rt_pos.close()
+ if !ok { imps.close(); bc.close(); return _fail(&g, "x86_64-windows rel32 fixup overflow") }
+ out = pe.emit_pe(&lay, ent_off, g.a.code.as_str(), g.ro.as_str(), "", rt.data_sz, &imps, &bc) !_:
+  imps.close(); bc.close(); return _fail(&g, "x86_64-windows PE32+ emit overflow")
+ imps.close(); bc.close(); _close_gen(&g)
+ X64Out{ok=true err="" data=out}
+
+emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem:
+ g = _init_gen(sm, release, false, true, unchecked)
+ if entry >= sm.fns.len: return _fail(&g, "x86_64-raw entry function not found")
+ g.a.push(RBP); g.a.mov_rr(RBP, RSP)
+ init_c = g.a.call_rel32()
+ ef = sm.fns[entry]
+ if !is_scalar(sm, ef.ret) && ef.ret != T_VOID:
+  rsz = pool.align_u(sm.ty_size(ef.ret), 16)
+  if rsz > 0: g.a.sub_i(RSP, rsz as int)
+  g.a.mov_rr(RDI, RSP)
+ ent_c = g.a.call_rel32(); g.a.add_fix(FX_FN, ent_c, entry)
+ g.a.mov_rr(RSP, RBP); g.a.pop(RBP); g.a.ret_()
+ _emit_reach_fns(&g, entry, false)
+ if g.err.len > 0: return _fail(&g, g.err)
+ _= g.a.patch_rel32(init_c, g.init_pos)
+ raw_ok = (1 << RT_MEMMOVE) | (1 << RT_MEMSET) | (1 << RT_STR_EQ) | (1 << RT_SHA256_BLOCK)
+ if (g.rt_used & (~raw_ok)) != 0: return _fail(&g, "x86_64-raw does not support OS runtime op")
+ rpos = vec.with_cap<uint>(RT_COUNT)
+ for _i..x64_asm.RT_COUNT: rpos.push(ast.NO)
+ if (g.rt_used & (1 << RT_MEMMOVE)) != 0: rpos[RT_MEMMOVE] = emit_memmove(&g.a, false)
+ if (g.rt_used & (1 << RT_MEMSET)) != 0: rpos[RT_MEMSET] = emit_memset(&g.a, false)
+ if (g.rt_used & (1 << RT_STR_EQ)) != 0: rpos[RT_STR_EQ] = emit_str_eq(&g.a, false)
+ if (g.rt_used & (1 << RT_SHA256_BLOCK)) != 0: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(&g.a, &g.ro, false)
+ g.a.align_nop(16)
+ ro_off = g.a.pos()
+ glob_off = pool.align_u(ro_off + g.ro.len, 16)
+ ok = _patch_all(&g, &rpos, 0, 0, 0, ro_off, glob_off, 0, 0)
+ rpos.close()
+ if !ok: return _fail(&g, "x86_64-raw rel32 fixup overflow")
+ tot = glob_off + g.glob_sz
+ out = str.buf_with_cap(tot)
+ if tot > 0 { memzero(out.ptr, tot); out.len = tot }
+ if g.a.code.len > 0: memcpy(out.ptr, g.a.code.ptr, g.a.code.len)
+ if g.ro.len > 0: memcpy((out.ptr as uint + ro_off) as *byte, g.ro.ptr, g.ro.len)
+ _close_gen(&g)
+ X64Out{ok=true err="" data=out}
+
+// --- Frame, slot, and pinned-register helpers ---
+alloc_tmp(g *XGen, sz, al uint) uint:
+ a = if al < 8: 8 elif al > 16: 16 else: al
+ s = if sz == 0: 8 else: sz
+ if s > _MAX_FRAME || g.tcur > _MAX_FRAME - s { set_err(g, "x86_64 stack frame overflow"); return g.tcur }
+ off = pool.align_u(g.tcur + s, a)
+ g.tcur = off
+ if off > g.tmax: g.tmax = off
+ off
+
+alloc_tmp_ty(g *XGen, ty uint) uint: alloc_tmp(g, g.sm.ty_size(ty), g.sm.ty_align(ty))
+
+fp_addr(g *XGen, rd, off uint) uses alloc:
+ if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }
+ g.a.lea(rd, RBP, (0 as int) - (off as int))
+
+ld64_fp(g *XGen, rt, off uint) uses alloc:
+ if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }
+ g.a.load(rt, RBP, (0 as int) - (off as int), 8)
+
+st64_fp(g *XGen, rt, off uint) uses alloc:
+ if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }
+ g.a.store(RBP, (0 as int) - (off as int), rt, 8)
+
+add_const(g *XGen, rd, rn, off uint) uses alloc:
+ if off == 0 { g.a.mov_rr(rd, rn); return }
+ if off <= 0x7fffffff: g.a.lea(rd, rn, off as int)
+ else { g.a.mov_rr(rd, rn); g.a.mov_ri64(R11, off); g.a.add(rd, R11) }
+
+ld_scalar(g *XGen, rt, addr, ty uint) uses alloc:
+ sz = g.sm.ty_size(ty)
+ if sz == 0 { g.a.mov_ri64(rt, 0); return }
+ if g.sm.is_signed(ty): g.a.load_s(rt, addr, 0 as int, sz) else: g.a.load(rt, addr, 0 as int, sz)
+
+st_scalar(g *XGen, rt, addr, ty uint) uses alloc:
+ sz = g.sm.ty_size(ty)
+ if sz == 0: return
+ g.a.store(addr, 0 as int, rt, sz)
+
+ld_fp_scalar(g *XGen, rt, off, ty uint) uses alloc:
+ sz = g.sm.ty_size(ty)
+ if sz == 0 { g.a.mov_ri64(rt, 0); return }
+ if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }
+ if g.sm.is_signed(ty): g.a.load_s(rt, RBP, (0 as int) - (off as int), sz) else: g.a.load(rt, RBP, (0 as int) - (off as int), sz)
+
+st_fp_scalar(g *XGen, rs, off, ty uint) uses alloc:
+ sz = g.sm.ty_size(ty)
+ if sz == 0: return
+ if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }
+ g.a.store(RBP, (0 as int) - (off as int), rs, sz)
+
+mov_norm(g *XGen, rd, rs, ty uint) uses alloc:
+ t = g.sm.tys[ty]
+ if t.kind == K_BOOL { g.a.test_(rs, rs); g.a.setcc(CC_NE, rd); g.a.movzx8(rd, rd); return }
+ if t.kind == K_INT:
+  if t.a == 8 { if t.flag: g.a.movsx8(rd, rs) else: g.a.movzx8(rd, rs); return }
+  if t.a == 16 { if t.flag: g.a.movsx16(rd, rs) else: g.a.movzx16(rd, rs); return }
+  if t.a == 32 { if t.flag: g.a.movsx32(rd, rs) else: g.a.mov_rr32(rd, rs); return }
+ g.a.mov_rr(rd, rs)
+
+norm_reg(g *XGen, rt, ty uint) uses alloc:
+ t = g.sm.tys[ty]
+ if t.kind == K_BOOL || (t.kind == K_INT && t.a < 64): mov_norm(g, rt, rt, ty)
+
+ld_loc(g *XGen, rd, lid, ty uint) uses alloc:
+ if lid < g.loc_reg.len && g.loc_reg[lid] != 0 { g.a.mov_rr(rd, g.loc_reg[lid]); return }
+ ld_fp_scalar(g, rd, g.loc_off[lid], ty)
+
+st_loc(g *XGen, rs, lid, ty uint) uses alloc:
+ if lid < g.loc_reg.len && g.loc_reg[lid] != 0 { mov_norm(g, g.loc_reg[lid], rs, ty); return }
+ st_fp_scalar(g, rs, g.loc_off[lid], ty)
+
+ld_self(g *XGen, rd uint) uses alloc { if g.self_reg != 0: g.a.mov_rr(rd, g.self_reg) else: ld64_fp(g, rd, g.self_off) }
+st_self(g *XGen, rs uint) uses alloc { if g.self_reg != 0: g.a.mov_rr(g.self_reg, rs) else: st64_fp(g, rs, g.self_off) }
+ld_sret(g *XGen, rd uint) uses alloc { if g.sret_reg != 0: g.a.mov_rr(rd, g.sret_reg) else: ld64_fp(g, rd, g.sret_off) }
+st_sret(g *XGen, rs uint) uses alloc { if g.sret_reg != 0: g.a.mov_rr(g.sret_reg, rs) else: st64_fp(g, rs, g.sret_off) }
+
+call_rt(g *XGen, rtid uint) uses alloc:
+ g.rt_used |= (1 << rtid)
+ p = g.a.call_rel32()
+ g.a.add_fix(FX_RT, p, rtid)
+
+call_trap(g *XGen, code uint) uses alloc:
+ if g.is_raw { g.a.ud2(); return }
+ g.has_trap = true
+ g.a.mov_ri64(arg_reg(g.is_win, 0), code)
+ p = g.a.call_rel32()
+ g.a.add_fix(FX_TRAP, p, 0)
+ g.a.ud2()
+
+emit_copy(g *XGen, dst, src, n uint) uses alloc:
+ if n == 0: return
+ if dst == R11 && src == R10 { g.a.mov_rr(RCX, R10); g.a.mov_rr(R10, R11); g.a.mov_rr(R11, RCX) }
+ elif dst == R11 { g.a.mov_rr(R10, dst); g.a.mov_rr(R11, src) }
+ else { g.a.mov_rr(R11, src); g.a.mov_rr(R10, dst) }
+ if n <= 64:
+  o = 0
+  while o + 8 <= n { g.a.load(RCX, R11, o as int, 8); g.a.store(R10, o as int, RCX, 8); o += 8 }
+  while o + 4 <= n { g.a.load(RCX, R11, o as int, 4); g.a.store(R10, o as int, RCX, 4); o += 4 }
+  while o + 2 <= n { g.a.load(RCX, R11, o as int, 2); g.a.store(R10, o as int, RCX, 2); o += 2 }
+  while o < n { g.a.load(RCX, R11, o as int, 1); g.a.store(R10, o as int, RCX, 1); o++ }
+  return
+ g.a.mov_rr(arg_reg(g.is_win, 0), R10); g.a.mov_rr(arg_reg(g.is_win, 1), R11)
+ g.a.mov_ri64(arg_reg(g.is_win, 2), n); call_rt(g, RT_MEMMOVE)
+
+emit_zero(g *XGen, dst, n uint) uses alloc:
+ if n == 0: return
+ g.a.mov_rr(R10, dst)
+ if n <= 64:
+  g.a.mov_ri64(R11, 0); o = 0
+  while o + 8 <= n { g.a.store(R10, o as int, R11, 8); o += 8 }
+  while o + 4 <= n { g.a.store(R10, o as int, R11, 4); o += 4 }
+  while o + 2 <= n { g.a.store(R10, o as int, R11, 2); o += 2 }
+  while o < n { g.a.store(R10, o as int, R11, 1); o++ }
+  return
+ g.a.mov_rr(arg_reg(g.is_win, 0), R10); g.a.mov_ri64(arg_reg(g.is_win, 1), 0)
+ g.a.mov_ri64(arg_reg(g.is_win, 2), n); call_rt(g, RT_MEMSET)
+
+intern_ro(g *XGen, s str) uint uses alloc mem:
+ if s.len == 0: return 0
+ if off = g.ro_map.get(s): return off
+ off = g.ro.len; g.ro.push(s); g.ro.push_byte(0); g.ro_map.set(s, off); off
+
+emit_epilog(g *XGen) uses alloc:
+ if g.frameless { g.a.ret_(); return }
+ if g.n_saved == 0: g.a.mov_rr(RSP, RBP)
+ else:
+  g.a.lea(RSP, RBP, (0 as int) - ((g.n_saved * 8) as int))
+  i = g.n_saved
+  while i > 0 { i--; g.a.pop(g.saved_regs[i]) }
+ g.a.pop(RBP); g.a.ret_()
+
+_begin_frame(g *XGen) uint:
+ g.a.push(RBP); g.a.mov_rr(RBP, RSP)
+ for i..g.n_saved: g.a.push(g.saved_regs[i])
+ p = g.a.pos(); nres = if g.is_win: 10 else: 7
+ for _i..nres: g.a.nop()
+ p
+
+_patch_frame(g *XGen, p uint):
+ sh = if g.is_win: 32 else: 0
+ save_sz = g.n_saved * 8
+ if g.tmax > _MAX_FRAME - sh { set_err(g, "x86_64 stack frame too large"); return }
+ tot = pool.align_u(g.tmax + sh, 16)
+ sub = if tot > save_sz: tot - save_sz else: 0
+ nres = if g.is_win: 10 else: 7
+ if sub == 0 { g.a.nop_pad_at(p, nres); return }
+ if g.is_win && sub >= 4096:
+  g.need_chkstk = true
+  g.a.code[p] = 0xb8 as byte; g.a.put32_at(p + 1, sub)
+  g.a.code[p + 5] = 0xe8 as byte; g.a.add_fix(FX_CHKSTK, p + 6, 0)
+ elif sub <= 127:
+  g.a.code[p] = 0x48 as byte; g.a.code[p + 1] = 0x83 as byte; g.a.code[p + 2] = 0xec as byte
+  g.a.code[p + 3] = sub as byte
+  g.a.nop_pad_at(p + 4, nres - 4)
+ else:
+  g.a.code[p] = 0x48 as byte; g.a.code[p + 1] = 0x81 as byte; g.a.code[p + 2] = 0xec as byte
+  g.a.put32_at(p + 3, sub)
+  if nres > 7: g.a.nop_pad_at(p + 7, nres - 7)
+
+_frameless_fixes_ok(a *Asm, sf uint) bool:
+ for i in sf..a.fixes.len:
+  k = a.fixes[i].kind
+  if k == FX_FN || k == FX_RT || k == FX_TRAP || k == FX_CHKSTK: return false
+ true
+
+_emit_fn(g *XGen, fid uint):
+ f = g.sm.fns[fid]
+ g.cur_fn = fid; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
+ x64_reg.plan_fn(g, fid)
+ save_sz = g.n_saved * 8
+ g.tcur = save_sz; g.tmax = save_sz; g.sret_off = 0; g.self_off = 0
+ has_sret = !is_scalar(g.sm, f.ret) && f.ret != T_VOID
+ if has_sret && g.sret_reg == 0: g.sret_off = alloc_tmp(g, 8, 8)
+ if f.recv != ast.NO && g.self_reg == 0: g.self_off = alloc_tmp(g, 8, 8)
+ for i..g.loc_ty.len:
+  if g.loc_reg[i] != 0: g.loc_off.push(0)
+  else { lo = alloc_tmp_ty(g, g.loc_ty[i]); g.loc_off.push(lo) }
+ any_agg = false
+ for i..f.par_n { if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty): any_agg = true }
+ nslots = (if has_sret: 1 else: 0) + (if f.recv != ast.NO: 1 else: 0) + f.par_n
+ n_arg = if g.is_win: 4 else: 6
+ sbase = if g.is_win: 48 else: 16
+ try_fl = g.is_lf && g.n_saved == 0 && g.tmax == 0 && !any_agg && nslots <= n_arg
+ sw = g.a.code.len; sf = g.a.fixes.len; sov = g.a.overflow
+ for pass..2:
+  g.frameless = try_fl && pass == 0
+  fp_p = if g.frameless: 0 else: _begin_frame(g)
+  if !any_agg: x64_call.emit_params_reg(g, &f, has_sret, nslots, n_arg, sbase)
+  else:
+   raw = vec.with_cap<uint>(nslots); m_raw = g.tcur
+   for k..nslots:
+    ro = alloc_tmp(g, 8, 8); raw.push(ro)
+    if k < n_arg: st64_fp(g, arg_reg(g.is_win, k), ro)
+    else { g.a.load(R11, RBP, (sbase + (k - n_arg) * 8) as int, 8); st64_fp(g, R11, ro) }
+   sl = 0
+   if has_sret { ld64_fp(g, R11, raw[sl]); st_sret(g, R11); sl++ }
+   if f.recv != ast.NO { ld64_fp(g, R11, raw[sl]); st_self(g, R11); sl++ }
+   for i..f.par_n:
+    pt = g.sm.fparams[f.par_s + i].ty; ld64_fp(g, R11, raw[sl]); sl++
+    if is_scalar(g.sm, pt): st_loc(g, R11, i, pt)
+    else { fp_addr(g, R10, g.loc_off[i]); emit_copy(g, R10, R11, g.sm.ty_size(pt)) }
+   raw.close(); g.tcur = m_raw
+  x64_stmt.emit_fn_body(g, fid)
+  if g.frameless:
+   if g.tmax == 0 && _frameless_fixes_ok(&g.a, sf): return
+   g.a.code.len = sw; g.a.fixes.len = sf; g.a.overflow = sov; g.frameless = false
+   g.tcur = save_sz; g.tmax = save_sz; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
+  else { _patch_frame(g, fp_p); return }
+
+_emit_init(g *XGen, glive *Vec<bool>):
+ g.cur_fn = ast.NO; g.n_saved = 0; g.self_reg = 0; g.sret_reg = 0; g.frameless = false; g.is_lf = false; g.uses_r89 = false
+ g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear()
+ g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
+ has_gi = false
+ for gi..g.sm.globals.len:
+  if !glive[gi]: continue
+  gv = g.sm.globals[gi].val
+  if gv != ast.NO { has_gi = true; x64_reg.scan_init_expr(g, gv) }
+ g.tcur = 0; g.tmax = 0; g.sret_off = 0; g.self_off = 0
+ for i..g.loc_ty.len { g.loc_reg.push(0); lo = alloc_tmp_ty(g, g.loc_ty[i]); g.loc_off.push(lo) }
+ g.frameless = !has_gi
+ fp_p = if g.frameless: 0 else: _begin_frame(g)
+ for ii..g.sm.iimpls.len:
+  vo = g.vtbl_off[ii]
+  if vo == ast.NO: continue
+  imp = g.sm.iimpls[ii]
+  if imp.fids_n == 0: continue
+  lea_glob(&g.a, R10, vo)
+  for j..imp.fids_n:
+   p = g.a.lea_rip(RAX); g.a.add_fix(FX_FNADDR, p, g.sm.tids[imp.fids_s + j])
+   g.a.store(R10, (j * 8) as int, RAX, 8)
+ if has_gi:
+  for gi..g.sm.globals.len:
+   if !glive[gi]: continue
+   gl = g.sm.globals[gi]
+   if gl.val == ast.NO: continue
+   m = g.tcur
+   if is_scalar(g.sm, gl.ty):
+    x64_expr.emit_coerce(g, gl.val, gl.ty, 0)
+    lea_glob(&g.a, R10, g.glob_off[gi]); st_scalar(g, RAX, R10, gl.ty)
+   else:
+    x64_expr.emit_coerce(g, gl.val, gl.ty, 0)
+    ts = alloc_tmp(g, 8, 8); st64_fp(g, RAX, ts)
+    lea_glob(&g.a, R10, g.glob_off[gi]); ld64_fp(g, R11, ts)
+    emit_copy(g, R10, R11, g.sm.ty_size(gl.ty))
+   g.tcur = m
+ emit_epilog(g)
+ if !g.frameless: _patch_frame(g, fp_p)
+
+_emit_main(g *XGen, entry uint, is_test bool) uint:
+ g.a.align_nop(16)
+ sh = if g.is_win: 32 else: 0
+ pos = prolog(&g.a, 1, R12, 0, 0, sh)
+ if !is_test:
+  g.a.call_pos(g.init_pos)
+  ef = g.sm.fns[entry]
+  if !is_scalar(g.sm, ef.ret) && ef.ret != T_VOID:
+   rsz = pool.align_u(g.sm.ty_size(ef.ret) + sh, 16)
+   if rsz > 0: g.a.sub_i(RSP, rsz as int)
+   g.a.lea(arg_reg(g.is_win, 0), RSP, sh as int)
+  ci = g.a.call_rel32(); g.a.add_fix(FX_FN, ci, entry)
+  j_err = ast.NO
+  if ef.fallible:
+   g.a.mov_rr32(RDX, RDX); g.a.test_(RDX, RDX); j_ok = g.a.jcc_rel32(CC_E)
+   g.a.mov_ri64(RAX, 1); j_err = g.a.jmp_rel32(); g.a.patch_here(j_ok)
+  if g.sm.is_int(ef.ret): g.a.movzx8(RAX, RAX) else: g.a.mov_ri64(RAX, 0)
+  if j_err != ast.NO: g.a.patch_here(j_err)
+ else:
+  g.a.mov_ri64(R12, 0xffffffffffffffff)
+  call_rt(g, RT_ARGS_LEN); g.a.cmp_i(RAX, 2 as int); j_all = g.a.jcc_rel32(CC_B)
+  g.a.mov_ri64(arg_reg(g.is_win, 0), 1); call_rt(g, RT_ARG)
+  g.a.mov_ri64(R12, 0); g.a.mov_ri64(RCX, 0)
+  lp = g.a.pos()
+  g.a.cmp(RCX, RDX); j_pe = g.a.jcc_rel32(CC_AE)
+  g.a.load_idx(R8, RAX, RCX, 0, 0 as int, 1)
+  g.a.sub_i(R8, ('0' as uint) as int); g.a.imul_i(R12, R12, 10 as int)
+  g.a.add(R12, R8); g.a.add_i(RCX, 1 as int); g.a.jmp_pos(lp)
+  g.a.patch_here(j_pe); g.a.patch_here(j_all)
+  dones = vec.new<uint>(); ti = 0
+  for fi..g.sm.fns.len:
+   if !g.sm.fns[fi].is_test: continue
+   g.a.test_(R12, R12); j_run = g.a.jcc_rel32(CC_L)
+   g.a.mov_ri64(RCX, ti); g.a.cmp(R12, RCX); j_skip = g.a.jcc_rel32(CC_NE)
+   g.a.patch_here(j_run); g.a.call_pos(g.init_pos)
+   ci = g.a.call_rel32(); g.a.add_fix(FX_FN, ci, fi)
+   g.a.mov_rr32(RDX, RDX); g.a.test_(RDX, RDX); j_ok = g.a.jcc_rel32(CC_E)
+   g.a.mov_ri64(RAX, 1); dones.push(g.a.jmp_rel32()); g.a.patch_here(j_ok)
+   g.a.test_(R12, R12); j_cont = g.a.jcc_rel32(CC_L)
+   g.a.mov_ri64(RAX, 0); dones.push(g.a.jmp_rel32())
+   g.a.patch_here(j_cont); g.a.patch_here(j_skip); ti++
+  g.a.test_(R12, R12); j_z = g.a.jcc_rel32(CC_L)
+  g.a.mov_ri64(RAX, 3); dones.push(g.a.jmp_rel32())
+  g.a.patch_here(j_z); g.a.mov_ri64(RAX, 0)
+  for i..dones.len: g.a.patch_here(dones[i])
+  dones.close()
+ epilog(&g.a, 1, R12, 0, 0)
+ pos

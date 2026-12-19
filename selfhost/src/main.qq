@@ -1,0 +1,360 @@
+/// Unified pure-`qq` CLI entry point (`qq` v0.6.0).
+
+import cli_aux.*; import pool.*
+struct Flags:
+ target, opt, out, filter str
+ release, unchecked, has_out, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl bool
+ stack_limit uint
+ files, pargs Vec<str>
+
+_usage():
+ io.eprintln("qq 0.6.0 <cmd> [flags] [files...]   qq help <cmd>")
+ io.eprintln("c=check --compact | t=test --fail-only | d=test --diff --fail-only")
+ io.eprintln("s=sigs --no-deps --lines | m=map --summary | x=context --dense | v=verify --brief")
+ io.eprintln("build | run | sym Name | refs Name | std [mod] | fmt | doc | audit | init | serve | lsp | version")
+ io.eprintln("get | add | rm | sync | tidy | list | pkg-verify | cache | info")
+
+main() int uses io alloc mem sync net:
+ n = os.argc()
+ if n <= 1 { _usage(); return 0 as int }
+ cmd = os.argv(1)
+ if cmd in "-h","--help" { _usage(); return 0 as int }
+ if cmd == "help":
+  if n >= 3: return refs.cmd_help(os.argv(2))
+  _usage(); return 0 as int
+ if cmd in "-V","--version","version" { io.println("qq 0.6.0"); return 0 as int }
+ for hi in 2..n:
+  ha = os.argv(hi)
+  if ha == "--": break
+  if ha in "-h","--help": return refs.cmd_help(cmd)
+ if pkg_mod.is_pkg_cmd(cmd): return pkg_mod.run_pkg(cmd, 2, n)
+ if cmd == "init":
+  if n < 3 { io.eprintln("usage: qq init <name>"); return 2 as int }
+  return init.run_init(os.argv(2))
+ if cmd == "serve": return serve.run(2,n)
+ if cmd == "lsp": return lsp.run_lsp()
+ if cmd == "fmt": return cmd_fmt(2, n)
+ if cmd in "check","c": return cmd_check(2,n,cmd=="c")
+ if cmd in "sigs","s": return cmd_sigs(2,n,cmd=="s")
+ if cmd == "sym": return cmd_sym(2, n)
+ if cmd == "std": return refs.cmd_std(2, n)
+ if cmd == "refs": return refs.cmd_refs(2, n)
+ if cmd in "context","x": return refs.cmd_context(2,n,cmd=="x")
+ if cmd == "audit": return audit.cmd_audit(2, n)
+ if cmd in "map","m": return cmd_map(2,n,cmd=="m")
+ if cmd == "doc": return cmd_doc(2, n)
+ if cmd in "verify","v": return cmd_verify(2,n,cmd=="v")
+ if cmd == "build": return _cmd_build(2, n)
+ if cmd == "run": return _cmd_run(2, n)
+ if cmd in "test","t","d": return _cmd_test(2,n,cmd)
+ io.eprint("qq: unknown command '"); io.eprint(cmd); io.eprintln("'")
+ _usage()
+ 2 as int
+
+_is_a64(t str) bool: t == "aarch64" || t == "arm64" || t == "macho" || t == "fast"
+_is_x64_lin(t str) bool: t == "x86_64-linux" || t == "x64-linux"
+_is_x64_win(t str) bool: t == "x86_64-windows" || t == "x64-windows" || t == "pe"
+_is_x64_raw(t str) bool: t == "x86_64-raw" || t == "x64-raw"
+_is_wasm(t str) bool: t == "wasm32" || t == "wasm"
+_is_run_tgt(t str) bool: _is_a64(t) || t == "native" || _is_wasm(t) || t == "interp"
+
+_def_out(t str) str:
+ if t == "c11": "a.c"
+ elif _is_wasm(t): "a.wasm"
+ elif t == "aarch64-raw" || _is_x64_raw(t): "a.bin"
+ elif _is_x64_win(t): "a.exe"
+ else: "a.out"
+
+_close_flags(fl *Flags):
+ fl.files.close(); fl.pargs.close()
+
+_parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
+ fl = Flags{target="aarch64" opt="2" files=vec.new<str>() pargs=vec.new<str>()}
+ opt_exp = false
+ i = st
+ while i < n:
+  a = os.argv(i)
+  if a == "--":
+   j = i + 1
+   while j < n { fl.pargs.push(os.argv(j)); j++ }
+   break
+  elif a == "-t" || a == "--target":
+   if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
+   i++; fl.target = os.argv(i)
+  elif allow_out && a == "-o":
+   if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
+   i++; fl.out = os.argv(i); fl.has_out = true
+  elif is_test && a == "-k":
+   if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
+   i++; fl.filter = os.argv(i)
+  elif a == "--release":
+   fl.release = true
+   if !opt_exp: fl.opt = "3"
+  elif str.starts_with(a, "-O") && a.len >= 3:
+   fl.opt = a[2..a.len]; opt_exp = true
+  elif a == "--unchecked": fl.unchecked = true
+  elif a == "--freestanding": fl.freestanding = true
+  elif !is_test && a == "--stack-limit":
+   if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
+   i++
+   if !parse_stack_limit(sub, os.argv(i), &fl.stack_limit) { fl.target = "ERR"; return fl }
+   fl.has_sl = true
+  elif a == "--warn-leaks": fl.warn_leaks = true
+  elif a == "--timings": fl.timings = true
+  elif is_test && a == "--fail-only": fl.fail_only = true
+  elif is_test && a == "--json": fl.as_json = true
+  elif is_test && a == "--diff": fl.diff = true
+  elif a == "--no-opt": _ = 0
+  elif str.starts_with(a, "-") { _ = err_flag(sub, a); fl.target = "ERR"; return fl }
+  else: fl.files.push(a)
+  i++
+ fl
+
+_compile_c_bin(sp *Pool, c_src str, out str, opt str) bool:
+ if !valid_output(out, fs.path_kind(out)): return false
+ is_mac = fs.is_dir("/System/Library/CoreServices")
+ td = pkg_cache.canon(sp, os.temp_dir())
+ if td.len == 0 { io.eprintln("qq: cannot resolve temp dir"); return false }
+ derr = ""; stage_dir = pkg_cache.make_unique_dir(sp, td, "qq_link", &derr)
+ if stage_dir.len == 0 { io.eprintln("qq: failed to create link staging dir"); return false }
+ tmp_c = join2(sp, stage_dir, "/qq.c"); link_out = join2(sp, stage_dir, "/qq")
+ if !write_file_out(tmp_c, c_src, false):
+  fs.remove_all(stage_dir) !_: _ = 0
+  return false
+ oflag = join2(sp, "-O", opt)
+ av = vec.with_cap<str>(20)
+ av.push("clang"); av.push("-std=c11"); av.push(oflag); av.push("-fno-strict-aliasing")
+ if opt == "2" || opt == "3": av.push("-ffp-contract=fast")
+ if is_mac: av.push("-Wl,-reproducible")
+ hdr = if c_src.len > 1024: c_src[0..1024] else: c_src
+ if str.contains(hdr, "#include <pthread.h>"): av.push("-pthread")
+ av.push("-Wno-unused-label"); av.push("-Wno-unused-variable"); av.push("-Wno-unused-function")
+ av.push("-Wno-incompatible-pointer-types"); av.push("-Wno-incompatible-pointer-types-discards-qualifiers")
+ av.push("-Wno-pointer-sign"); av.push("-Wno-address-of-packed-member"); av.push("-Wno-parentheses-equality")
+ av.push(tmp_c); av.push("-o"); av.push(link_out)
+ if !is_mac: av.push("-lm")
+ rc = os.exec(av.as_slice())
+ av.close()
+ ok = rc == (0 as int) && valid_output(out, fs.path_kind(out))
+ if ok && (!fs.is_file(link_out) || sys_rename(link_out, out) != (0 as int)):
+  fs.copy_file_ex(link_out, out, true) !_ { io.eprint("qq: move failed: "); io.eprintln(out); ok = false }
+ fs.remove_all(stage_dir) !_: _ = 0
+ ok
+
+_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str) int:
+ if _is_a64(tgt):
+  b = a64_gen.emit_macho_ex(sm, entry, release, is_test, unchecked)
+  return if write_buf_out(out, b.len > 0, "aarch64: frame/branch out of range", &b, true): 0 as int else: 1 as int
+ if tgt == "aarch64-linux":
+  r = a64_gen.emit_linux_elf_ex(sm, entry, release, is_test, unchecked)
+  return if write_buf_out(out, r.ok, r.err, &r.buf, true): 0 as int else: 1 as int
+ if tgt == "aarch64-raw":
+  r = a64_gen.emit_raw_ex(sm, entry, release, unchecked)
+  return if write_buf_out(out, r.ok, r.err, &r.buf, false): 0 as int else: 1 as int
+ if _is_x64_lin(tgt):
+  r = x64_gen.emit_linux_ex(sm, entry, release, is_test, unchecked)
+  return if write_buf_out(out, r.ok, r.err, &r.data, true): 0 as int else: 1 as int
+ if _is_x64_win(tgt):
+  r = x64_gen.emit_windows_ex(sm, entry, release, is_test, unchecked)
+  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
+ if _is_x64_raw(tgt):
+  r = x64_gen.emit_raw_ex(sm, entry, release, unchecked)
+  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
+ if _is_wasm(tgt):
+  r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked)
+  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
+ if tgt == "c11":
+  return if write_file_out(out, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), false): 0 as int else: 1 as int
+ if tgt == "native":
+  return if _compile_c_bin(sp, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), out, opt): 0 as int else: 1 as int
+ io.eprint("qq: unsupported target "); io.eprintln(tgt)
+ 2 as int
+
+_write_wasm_runner(sp *Pool, wasm_p str, is_test bool) str:
+ js = wasm_node.node_runner(wasm_p, is_test)
+ js_p = tmp_path(sp, "wr", ".cjs")
+ ok = write_file_out(js_p, js.as_str(), false)
+ js.close()
+ if !ok { _ = remove_file(js_p); return "" }
+ js_p
+
+_cmd_build(st, n uint) int:
+ fl = _parse_flags("build", st, n, true, false)
+ if fl.target == "ERR" { _close_flags(&fl); return 2 as int }
+ t0 = os.now_ns()
+ ctx = ast.ctx_new()
+ if fl.files.len == 0 { ent = resolve_entry(&ctx.sp); if ent.len == 0 { _close_flags(&fl); return 2 as int }; fl.files.push(ent) }
+ lok = load.load_files(&ctx, &fl.files)
+ t1 = os.now_ns()
+ if !lok { _close_flags(&fl); return 1 as int }
+ sm = chk.check_ex(&ctx, fl.warn_leaks, fl.freestanding, fl.has_sl, fl.stack_limit)
+ t2 = os.now_ns()
+ if ctx.errs > 0 { _close_flags(&fl); return 1 as int }
+ if sm.main_fn == ast.NO { io.eprintln("qq build: no `main()` function found"); _close_flags(&fl); return 1 as int }
+ out = if fl.has_out: fl.out else: _def_out(fl.target)
+ rc = _emit_target(&ctx.sp, &sm, sm.main_fn, fl.target, fl.opt, fl.release, false, fl.unchecked, out)
+ t3 = os.now_ns()
+ if fl.timings: print_timings(t1 - t0, t2 - t1, "emit", t3 - t2, t3 - t0)
+ _close_flags(&fl)
+ rc
+
+_cmd_run(st, n uint) int:
+ fl = _parse_flags("run", st, n, false, false)
+ if fl.target == "ERR" { _close_flags(&fl); return 2 as int }
+ if !_is_run_tgt(fl.target) { io.eprint("qq run: unsupported target "); io.eprintln(fl.target); _close_flags(&fl); return 2 as int }
+ t0 = os.now_ns()
+ ctx = ast.ctx_new()
+ if fl.files.len == 0 { ent = resolve_entry(&ctx.sp); if ent.len == 0 { _close_flags(&fl); return 2 as int }; fl.files.push(ent) }
+ lok = load.load_files(&ctx, &fl.files)
+ t1 = os.now_ns()
+ if !lok { _close_flags(&fl); return 1 as int }
+ sm = chk.check_ex(&ctx, fl.warn_leaks, fl.freestanding, fl.has_sl, fl.stack_limit)
+ t2 = os.now_ns()
+ if ctx.errs > 0 { _close_flags(&fl); return 1 as int }
+ if sm.main_fn == ast.NO { io.eprintln("qq run: no `main()` function found"); _close_flags(&fl); return 1 as int }
+ if fl.target == "interp":
+  iav = vec.with_cap<str>(fl.pargs.len + 1)
+  iav.push(if fl.files.len > 0: fl.files[0] else: "qq")
+  for i..fl.pargs.len: iav.push(fl.pargs[i])
+  ir = interp.run_fn_os(&sm, sm.main_fn, iav.as_slice())
+  iav.close()
+  t3 = os.now_ns()
+  if fl.timings: print_timings(t1 - t0, t2 - t1, "run", t3 - t2, t3 - t0)
+  if ir.stdout.len > 0: io.print(ir.stdout.as_str())
+  if ir.stderr.len > 0: io.eprint(ir.stderr.as_str())
+  rc = if ir.ok: ir.code as int elif ir.unsupported { io.eprintln("qq run: unsupported op in interp (use -t aarch64|native)"); 2 as int } else { io.eprint("qq trap "); io.eprintln(fmt_u(&ctx.sp, ir.code)); 1 as int }
+  ir.close(); _close_flags(&fl)
+  return rc
+ wasm = _is_wasm(fl.target)
+ rsp = pool_new()
+ art = tmp_path(&rsp, "run", if wasm: ".wasm" else: "")
+ erc = _emit_target(&rsp, &sm, sm.main_fn, fl.target, fl.opt, fl.release, false, fl.unchecked, art)
+ t3 = os.now_ns()
+ if fl.timings: print_timings(t1 - t0, t2 - t1, "emit", t3 - t2, t3 - t0)
+ if erc != (0 as int) { _ = remove_file(art); rsp.close(); _close_flags(&fl); return erc }
+ js_p = ""
+ av = vec.with_cap<str>(fl.pargs.len + 2)
+ if wasm:
+  js_p = _write_wasm_runner(&rsp, art, false)
+  if js_p.len == 0 { av.close(); _ = remove_file(art); rsp.close(); _close_flags(&fl); return 1 as int }
+  av.push("node"); av.push(js_p)
+ else:
+  av.push(art)
+ for i..fl.pargs.len: av.push(fl.pargs[i])
+ rc = os.exec(av.as_slice())
+ av.close()
+ _ = remove_file(art)
+ if js_p.len > 0: _ = remove_file(js_p)
+ rsp.close()
+ _close_flags(&fl)
+ rc
+
+_exec_test_idx(wasm,redirect bool,bin,js_p,idx_s str) int:
+ if wasm:
+  av str[3] = ["node", js_p, idx_s]
+  return interp_rt.exec_child(av,redirect)
+ av str[2] = [bin, idx_s]
+ interp_rt.exec_child(av,redirect)
+
+_push_jcase(jb *Buf, cnt *uint, fpath,tname str,ok,skipped bool):
+ if *cnt > 0: jb.push_byte(',')
+ *cnt = *cnt + 1
+ jb.push("{\"file\":"); sigs.push_jstr(jb, fpath)
+ jb.push(",\"name\":"); sigs.push_jstr(jb, tname)
+ if skipped: jb.push(",\"skipped\":true")
+ jb.push(if ok&&!skipped: ",\"ok\":true}" else: ",\"ok\":false}")
+
+struct TestCase: idx,fid uint
+_cmd_test(st,n uint,cmd str) int:
+ fl = _parse_flags("test", st, n, false, true)
+ if cmd!="test": fl.fail_only=true
+ if cmd=="d": fl.diff=true
+ if fl.target == "ERR" { _close_flags(&fl); return 2 as int }
+ if !_is_run_tgt(fl.target) { io.eprint("qq test: unsupported target "); io.eprintln(fl.target); _close_flags(&fl); return 2 as int }
+ use paths=pool_new()
+ if fl.files.len == 0 { ent = resolve_entry(&paths); if ent.len == 0 { _close_flags(&fl); return 2 as int }; fl.files.push(ent) }
+ wasm = _is_wasm(fl.target)
+ use_interp = fl.target == "interp"
+ diff_tgt = if fl.target == "native": "aarch64" else: "native"
+ total = 0; failed = 0; skips=0; jcnt = 0
+ jb = str.buf_with_cap(if fl.as_json: 256 else: 0)
+ for fi..fl.files.len:
+  fpath = fl.files[fi]
+  ctx = ast.ctx_new(); defer close_ctx_srcs(&ctx)
+  one = vec.with_cap<str>(1); one.push(fpath)
+  lok = load.load_files(&ctx, &one); one.close()
+  if !lok:
+   total++; failed++
+   if fl.as_json: _push_jcase(&jb, &jcnt, fpath, "<parse>", false,false)
+   else { io.print("  FAIL  "); io.print(fpath); io.println("  [parse error]") }
+   continue
+  sm = chk.check_ex(&ctx, fl.warn_leaks, fl.freestanding, fl.has_sl, fl.stack_limit)
+  defer close_checked(&sm)
+  if ctx.errs > 0:
+   total++; failed++
+   if fl.as_json: _push_jcase(&jb, &jcnt, fpath, "<check>", false,false)
+   else { io.print("  FAIL  "); io.print(fpath); io.println("  [check error]") }
+   continue
+  use cases=vec.new<TestCase>()
+  raw_i = 0
+  for i..sm.fns.len:
+   f = sm.fns[i]
+   if !f.is_test: continue
+   if fl.filter.len == 0 || str.contains(f.name, fl.filter): cases.push(TestCase{raw_i i})
+   raw_i++
+  if cases.len==0: continue
+  use sp=pool_new()
+  bin = tmp_path(&sp, "tst", if wasm: ".wasm" else: "")
+  js_p = ""; dbin = ""
+  bok = if use_interp: true else: _emit_target(&sp, &sm, ast.NO, fl.target, "0", fl.release, true, fl.unchecked, bin) == (0 as int)
+  if bok && wasm { js_p = _write_wasm_runner(&sp, bin, true); if js_p.len == 0: bok = false }
+  if bok && fl.diff:
+   dbin = tmp_path(&sp, "tdf", "")
+   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin) != (0 as int): bok = false
+  if !bok:
+   total += cases.len; failed += cases.len
+   for ti..cases.len:
+    if fl.as_json: _push_jcase(&jb, &jcnt, fpath, sm.fns[cases[ti].fid].name, false,false)
+    elif ti == 0 { io.print("  FAIL  "); io.print(fpath); io.println("  [compile error]") }
+   if !use_interp: _ = remove_file(bin)
+   if js_p.len > 0: _ = remove_file(js_p)
+   if dbin.len > 0: _ = remove_file(dbin)
+   continue
+  for ti..cases.len:
+   total++
+   tc=cases[ti]; idx_s=fmt_u(&sp,tc.idx)
+   ok=false; skipped=false
+   if use_interp:
+    if res=interp.test_fn(&sm,tc.fid,fl.as_json): ok=res
+    else { skipped=true; ok=true }
+   else: ok=_exec_test_idx(wasm,fl.as_json,bin,js_p,idx_s)==(0 as int)
+   if ok&&fl.diff:
+    ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==(0 as int)
+    if ok&&!use_interp: ok=interp.test_fn(&sm,tc.fid,fl.as_json) ?? true
+   if !ok { failed++; skipped=false }
+   elif skipped: skips++
+   if fl.as_json:
+    if !fl.fail_only||!ok: _push_jcase(&jb,&jcnt,fpath,sm.fns[tc.fid].name,ok,skipped)
+   elif !fl.fail_only || !ok:
+    io.print(if skipped: "  SKIP  " elif ok: "  PASS  " else: "  FAIL  ")
+    io.print(fpath); io.print(" :: \""); io.print(sm.fns[tc.fid].name); io.println("\"")
+  if !use_interp: _ = remove_file(bin)
+  if js_p.len > 0: _ = remove_file(js_p)
+  if dbin.len > 0: _ = remove_file(dbin)
+ passed=total-failed-skips
+ use sb=str.buf_with_cap(128)
+ if fl.as_json:
+  sb.push("{\"total\":"); sb.push_u64(total); sb.push(",\"passed\":"); sb.push_u64(passed)
+  sb.push(",\"failed\":"); sb.push_u64(failed)
+  if skips>0 { sb.push(",\"skipped\":"); sb.push_u64(skips) }
+  if jb.len>0 { sb.push(",\"cases\":["); io.print(sb.as_str()); io.print(jb.as_str()); sb.clear(); sb.push_byte(']') }
+  sb.push_byte('}')
+ else:
+  if failed==0&&fl.fail_only { sb.push("ok "); sb.push_u64(passed) }
+  else:
+   sb.push_u64(total); sb.push(" tests, "); sb.push_u64(passed)
+   sb.push(" passed, "); sb.push_u64(failed); sb.push(" failed")
+  if skips>0 { sb.push(", "); sb.push_u64(skips); sb.push(" skipped") }
+ io.println(sb.as_str())
+ jb.close(); _close_flags(&fl)
+ if failed > 0: 1 as int else: 0 as int

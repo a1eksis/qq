@@ -1,0 +1,363 @@
+/// RFC 7541 HPACK header compression: 61-entry static table, dynamic table,
+/// overflow-safe integer codec, canonical Huffman decoder, and header codec.
+/// Zero `uses mem` in any public API.
+
+import std/str
+import std/vec
+
+/// Header span `(noff..noff+nlen, voff..voff+vlen)` backed by an external `str.Buf`.
+struct Hdr: noff, nlen, voff, vlen uint
+
+/// RFC 7541 FIFO dynamic table with bounded memory compaction. Call `close()`.
+struct DynTable:
+ entries vec.Vec<Hdr>
+ head uint
+ pool str.Buf
+ size, max_size, hard_max uint
+
+_st_blob() str: ":authority:methodGET:methodPOST:path/:path/index.html:schemehttp:schemehttps:status200:status204:status206:status304:status400:status404:status500accept-charsetaccept-encodinggzip, deflateaccept-languageaccept-rangesacceptaccess-control-allow-originageallowauthorizationcache-controlcontent-dispositioncontent-encodingcontent-languagecontent-lengthcontent-locationcontent-rangecontent-typecookiedateetagexpectexpiresfromhostif-matchif-modified-sinceif-none-matchif-rangeif-unmodified-sincelast-modifiedlinklocationmax-forwardsproxy-authenticateproxy-authorizationrangerefererrefreshretry-afterserverset-cookiestrict-transport-securitytransfer-encodinguser-agentvaryviawww-authenticate"
+
+const _ST_END half[62]=[0,10,20,31,37,53,64,76,86,96,106,116,126,136,146,160,188,203,216,222,249,252,257,270,283,302,318,334,348,364,377,389,395,399,403,409,416,420,424,432,449,462,470,489,502,506,514,526,544,563,568,575,582,593,599,609,634,651,661,665,668,684]
+const _ST_VAL byte[17]=[0,0,3,4,1,11,4,5,3,3,3,3,3,3,3,0,13]
+// First-byte displacements hash the 52 distinct static names into 52 slots.
+const _OFFSET byte[32]=[0,0,0,16,5,5,18,0,14,29,0,0,19,8,0,0,10,0,33,40,2,10,7,35,0,0,9,0,0,0,0,0]
+const _NAME byte[52]=[28,46,42,41,25,39,54,4,43,51,45,37,59,22,38,57,20,27,58,26,19,32,1,2,6,35,29,21,50,31,60,48,23,55,36,47,61,18,8,30,40,44,33,17,34,16,24,56,15,53,49,52]
+
+const _HUF_CNT byte[31] = [0,0,0,0,0,10,26,32,6,0,5,3,2,6,2,3,0,0,0,3,8,13,26,29,12,4,15,19,29,0,4]
+
+const _HUF_SYM byte[256] = [
+ 48,49,50,97,99,101,105,111,115,116,32,37,45,46,47,51,52,53,54,55,56,57,61,65,95,98,100,102,103,104,108,109,
+ 110,112,114,117,58,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,89,106,107,113,118,
+ 119,120,121,122,38,42,44,59,88,90,33,34,40,41,63,39,43,124,35,62,0,36,64,91,93,126,94,125,60,96,123,92,
+ 195,208,128,130,131,162,184,194,224,226,153,161,167,172,176,177,179,209,216,217,227,229,230,129,132,133,134,136,146,154,156,160,
+ 163,164,169,170,173,178,181,185,186,187,189,190,196,198,228,232,233,1,135,137,138,139,140,141,143,147,149,150,151,152,155,157,
+ 158,165,166,168,174,175,180,182,183,188,191,197,231,239,9,142,144,145,148,159,171,206,215,225,236,237,199,207,234,235,192,193,
+ 200,201,202,205,210,213,218,219,238,240,242,243,255,203,204,211,212,214,221,222,223,241,244,245,246,247,248,250,251,252,253,254,
+ 2,3,4,5,6,7,8,11,12,14,15,16,17,18,19,20,21,23,24,25,26,27,28,29,30,31,127,220,249,10,13,22
+]
+
+const _U64_MAX = 0xffff_ffff_ffff_ffff
+
+_span(pool str,o,n uint) str:
+ if n==0: return ""
+ assert(o<=pool.len&&n<=pool.len-o)
+ pool[o..o+n]
+
+/// Returns the header name / value slice backed by `pool` (`out_buf.as_str()`).
+hdr_name(pool str,h Hdr) str: _span(pool,h.noff,h.nlen)
+hdr_val(pool str,h Hdr) str: _span(pool,h.voff,h.vlen)
+
+_vlen(i uint) uint: if i<=16: _ST_VAL[i] as uint else: 0
+
+/// Static table names and values use indices 1..61. Invalid indices return "".
+static_name(idx uint) str:
+ if idx<1||idx>61: return ""
+ _st_blob()[_ST_END[idx-1] as uint..(_ST_END[idx] as uint)-_vlen(idx)]
+
+static_val(idx uint) str:
+ if idx<2||idx>16: return ""
+ hi=_ST_END[idx] as uint
+ _st_blob()[hi-_vlen(idx)..hi]
+
+_name_idx(name str) uint:
+ n=name.len
+ if n==0||n>27: return 0
+ slot=(n*10+(name[n-1] as uint)+(_OFFSET[name[0]&31] as uint))%52
+ i=_NAME[slot] as uint
+ if static_name(i)==name: i else: 0
+
+/// Encodes an RFC 7541 §5.1 integer with `prefix_bits` (1..=8) and high bits `first_mask`.
+enc_int(b *str.Buf,prefix_bits uint,first_mask byte,val uint) uses alloc:
+ assert(prefix_bits>=1&&prefix_bits<=8)
+ mp=(1<<prefix_bits)-1; fm=(first_mask as uint)&(~mp)
+ if val<mp { b.push_byte((fm|val) as byte); return }
+ b.push_byte((fm|mp) as byte); rem=val-mp
+ while rem>=128 { b.push_byte(((rem&127)|128) as byte); rem>>=7 }
+ b.push_byte(rem as byte)
+
+/// Decodes an RFC 7541 §5.1 integer from `s[*pos..]` (overflow-safe; `prefix_bits` 1..=8).
+dec_int(s str,pos *uint,prefix_bits uint) ?uint:
+ i=*pos
+ if prefix_bits<1||prefix_bits>8||i>=s.len: return none
+ mp=(1<<prefix_bits)-1; v=(s[i] as uint)&mp; i++
+ if v<mp { *pos=i; return v }
+ m=0
+ while true:
+  if i>=s.len||m>=64: return none
+  bv=s[i] as uint; i++; low=bv&127
+  if low>((_U64_MAX-v)>>m): return none
+  v+=low<<m; m+=7
+  if (bv&128)==0: break
+ *pos=i; v
+
+/// Encodes a raw literal RFC 7541 §5.2 string (H=0).
+enc_str(b *str.Buf,s str) uses alloc { enc_int(b,7,0,s.len); b.push(s) }
+
+/// Encodes an indexed header field (1-based `idx`).
+enc_indexed(b *str.Buf,idx uint) uses alloc: enc_int(b,7,0x80,idx)
+
+_literal(b *str.Buf,idx uint,name,val str,mask byte) uses alloc:
+ enc_int(b,if mask==0x40: 6 else: 4,mask,idx)
+ if idx==0: enc_str(b,name)
+ enc_str(b,val)
+
+/// Use name_idx=0 for a literal name.
+enc_lit_noidx(b *str.Buf,name_idx uint,name,val str) uses alloc: _literal(b,name_idx,name,val,0)
+/// Never index secrets such as authorization or cookie.
+enc_lit_never(b *str.Buf,name_idx uint,name,val str) uses alloc: _literal(b,name_idx,name,val,0x10)
+/// Encode with incremental indexing.
+enc_lit_inc(b *str.Buf,name_idx uint,name,val str) uses alloc: _literal(b,name_idx,name,val,0x40)
+
+/// Encodes a header using exact/name static-table hits or literal (honors `never_index`).
+enc_header(b *str.Buf,name,val str,never_index bool) uses alloc:
+ hit=_name_idx(name)
+ if never_index { enc_lit_never(b,hit,name,val); return }
+ if hit!=0:
+  for i in hit..62:
+   if i!=hit&&static_name(i)!=name: break
+   if static_val(i)==val { enc_indexed(b,i); return }
+   if i>=14: break
+ enc_lit_noidx(b,hit,name,val)
+
+/// Creates an empty dynamic table bounded by `hard_max` bytes (RFC 7541 default 4096).
+dyn_table(hard_max uint) DynTable: DynTable{entries=vec.new<Hdr>() head=0 pool=str.buf_new() size=0 max_size=hard_max hard_max=hard_max}
+
+DynTable._compact() uses alloc:
+ // Live entries occupy one suffix in FIFO order.
+ cut=entries[head].noff; n=entries.len-head
+ np=str.buf_with_cap(pool.len-cut)
+ np.push(pool.as_str()[cut..])
+ for i..n:
+  h=entries[i+head]; h.noff-=cut; h.voff-=cut
+  entries.set(i,h)
+ entries.truncate(n); head=0; pool.close(); pool=np
+
+DynTable._evict(target uint) uses alloc:
+ while size>target&&head<entries.len:
+  h=entries.get(head); es=h.nlen+h.vlen+32
+  size=if size>es: size-es else: 0
+  head++
+ lim=if hard_max>(_U64_MAX-1024)/2: _U64_MAX else: hard_max*2+1024
+ if head==entries.len { entries.clear(); pool.clear(); head=0; size=0 }
+ elif (head>64&&head>=entries.len-head)||pool.len>lim: _compact()
+
+DynTable.set_max(m uint) bool uses alloc:
+ if m>hard_max: return false
+ max_size=m; _evict(m); true
+
+DynTable.add(name,val str) uses alloc:
+ if name.len>_U64_MAX-32||val.len>_U64_MAX-32-name.len { _evict(0); return }
+ es=name.len+val.len+32
+ if es>max_size { _evict(0); return }
+ _evict(max_size-es)
+ no=pool.len; pool.push(name); vo=pool.len; pool.push(val)
+ entries.push(Hdr{noff=no nlen=name.len voff=vo vlen=val.len})
+ size+=es
+
+DynTable.get(di uint) ?Hdr:
+ live=entries.len-head
+ if di<1||di>live: return none
+ entries.get(entries.len-di)
+
+DynTable.close() uses alloc { entries.close(); pool.close(); head=0; size=0; max_size=0; hard_max=0 }
+
+const _DEFAULT_MAX_BYTES = 65536
+
+_huf_dec(raw str,out *str.Buf,max_rem uint) bool uses alloc:
+ start=out.len; out.reserve(if raw.len>max_rem/2: max_rem else: raw.len*2)
+ i=0; bits=0; buf=0
+ while true:
+  while bits<30&&i<raw.len:
+   buf|=(raw[i] as uint)<<(56-bits); bits+=8; i++
+  if bits==0: return true
+  if bits<=7&&(buf>>(64-bits))==(1<<bits)-1: return true
+  x=buf>>56; n=0; sym=0
+  // Canonical 5..8-bit ranges cover the first 74 symbols.
+  if x<80 { n=5; sym=x>>3 }
+  elif x<184 { n=6; sym=(x>>2)-10 }
+  elif x<248 { n=7; sym=(x>>1)-56 }
+  elif x<254 { n=8; sym=x-180 }
+  else:
+   n=10; first=1016; sym=74
+   while n<=30:
+    c=_HUF_CNT[n] as uint; code=buf>>(64-n)
+    if code<first+c { sym+=code-first; break }
+    sym+=c; first=(first+c)<<1; n++
+  if n>bits||sym>=256||out.len-start>=max_rem: return false
+  out.push_byte(_HUF_SYM[sym])
+  buf<<=n; bits-=n
+ true
+
+_dec_str(s str,pos *uint,out *str.Buf,rem uint) bool uses alloc:
+ i=*pos
+ n=if v=dec_int(s,pos,7): v else: return false
+ p=*pos
+ if n>s.len-p: return false
+ *pos=p+n
+ if (s[i]&0x80)!=0: return _huf_dec(s[p..p+n],out,rem)
+ if n>rem: return false
+ out.push(s[p..p+n]); true
+
+// Both tables store each name and value contiguously.
+_push_entry(dt *DynTable,idx uint,pair bool,out *str.Buf,rem uint) ?uint uses alloc:
+ pool=_st_blob(); o=0; nl=0; vl=0
+ if idx<=61:
+  o=_ST_END[idx-1] as uint; vl=_vlen(idx); nl=(_ST_END[idx] as uint)-o-vl
+ else:
+  h=if v=dt.get(idx-61): v else: return none
+  pool=dt.pool.as_str(); o=h.noff; nl=h.nlen; vl=h.vlen
+ n=if pair: nl+vl else: nl
+ if n>rem: return none
+ out.push(_span(pool,o,n)); nl
+
+_dec_block_inner(dt *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs *vec.Vec<Hdr>) bool uses alloc:
+ pos=0; cnt=0; updates=0; base=out.len
+ while pos<data.len:
+  b=data[pos]
+  if (b&0xe0)==0x20:
+   if cnt!=0||updates==2: return false
+   ns=if v=dec_int(data,&pos,5): v else: return false
+   if (updates==1&&ns<dt.max_size)||!dt.set_max(ns): return false
+   updates++; continue
+  if cnt>=max_hdrs: return false
+  pair=(b&0x80)!=0; inc=(b&0xc0)==0x40
+  idx=if v=dec_int(data,&pos,if pair: 7 elif inc: 6 else: 4): v else: return false
+  no=out.len; rem=max_bytes-(no-base); nl=0
+  if idx>0:
+   nl=if v=_push_entry(dt,idx,pair,out,rem): v else: return false
+  else:
+   if pair||!_dec_str(data,&pos,out,rem): return false
+   nl=out.len-no
+  vo=no+nl
+  if !pair&&!_dec_str(data,&pos,out,rem-nl): return false
+  h=Hdr{no nl vo out.len-vo}
+  if inc:
+   ps=out.as_str(); dt.add(hdr_name(ps,h),hdr_val(ps,h))
+  hdrs.push(h); cnt++
+ true
+
+/// Decodes at most `max_bytes` bytes of header names and values.
+/// A malformed block rolls back both outputs. Discard its compression context.
+decode_block_dyn_lim(dt *DynTable,data str,max_hdrs,max_bytes uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:
+ sb=out_buf.len; sh=out_hdrs.len
+ if !_dec_block_inner(dt,data,max_hdrs,max_bytes,out_buf,out_hdrs) { out_buf.truncate(sb); out_hdrs.truncate(sh); fail badhpack }
+
+/// Decodes an HPACK header block against `dt` (default 64 KiB decoded byte budget).
+decode_block_dyn(dt *DynTable,data str,max_hdrs uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:
+ decode_block_dyn_lim(dt,data,max_hdrs,_DEFAULT_MAX_BYTES,out_buf,out_hdrs)?
+
+/// Decodes an HPACK header block using a fresh 4096-byte dynamic table.
+decode_block(data str,max_hdrs uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:
+ dt=dyn_table(4096)
+ defer dt.close()
+ decode_block_dyn(&dt,data,max_hdrs,out_buf,out_hdrs)?
+
+_hpack_bad(s str,lim uint) bool uses alloc:
+ use b=str.buf_new(); use hs=vec.new<Hdr>()
+ ok=true
+ decode_block(s,lim,&b,&hs) !badhpack: ok=false
+ !ok&&b.len==0&&hs.len==0
+
+test "hpack int codec, static/dynamic table, huffman, and roundtrip":
+ assert(static_name(1)==":authority"&&static_val(1)==""&&static_name(2)==":method"&&static_val(2)=="GET")
+ assert(static_name(16)=="accept-encoding"&&static_val(16)=="gzip, deflate"&&static_name(61)=="www-authenticate")
+ assert(static_name(0)==""&&static_name(62)=="")
+ // RFC 7541 C.1.1 (10 with 5-bit prefix) & C.1.2 (1337 with 5-bit prefix) & C.1.3 (42 with 8-bit prefix).
+ ib=str.buf_new()
+ enc_int(&ib,5,0,10); enc_int(&ib,5,0,1337); enc_int(&ib,8,0,42); enc_int(&ib,1,0x80,0)
+ is=ib.as_str(); assert(is.len==6&&is[0]==10&&is[1]==31&&is[2]==154&&is[3]==10&&is[4]==42&&is[5]==0x80)
+ p=0
+ assert((dec_int(is,&p,5) ?? 999)==10&&(dec_int(is,&p,5) ?? 999)==1337&&(dec_int(is,&p,8) ?? 999)==42&&(dec_int(is,&p,1) ?? 999)==0)
+ ib.close()
+ for prefix in 1..9:
+  use top=str.buf_new()
+  enc_int(&top,prefix,0,_U64_MAX)
+  pos=0
+  assert((dec_int(top.as_str(),&pos,prefix) ?? 0)==_U64_MAX&&pos==top.len)
+ // Overflowing integer rejected.
+ ov byte[11] = [0x1f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x02]
+ op=0; if _=dec_int(ov[0..11] as str,&op,5): assert(false)
+ assert(op==0)
+ // Encode/decode preserving exact header order + never_index on authorization.
+ eb=str.buf_new()
+ for i in 1..62:
+  nm=static_name(i); v=static_val(i)
+  enc_header(&eb,nm,v,false)
+  assert(eb.len==1&&eb[0]==(128+i) as byte)
+  eb.clear(); enc_header(&eb,nm,v,true)
+  assert((eb[0]&0xf0)==0x10)
+  eb.clear()
+ enc_header(&eb,":method","GET",false); enc_header(&eb,":path","/x",false)
+ enc_header(&eb,"authorization","Bearer tok",true); enc_header(&eb,"x-custom","v1",false)
+ enc_lit_inc(&eb,0,"x-dyn","d1"); enc_indexed(&eb,62)
+ ob=str.buf_new(); hs=vec.new<Hdr>()
+ decode_block(eb.as_str(),16,&ob,&hs)?
+ ps=ob.as_str(); assert(hs.len==6)
+ assert(hdr_name(ps,hs.get(0))==":method"&&hdr_val(ps,hs.get(0))=="GET")
+ assert(hdr_name(ps,hs.get(1))==":path"&&hdr_val(ps,hs.get(1))=="/x")
+ assert(hdr_name(ps,hs.get(2))=="authorization"&&hdr_val(ps,hs.get(2))=="Bearer tok")
+ assert(hdr_name(ps,hs.get(3))=="x-custom"&&hdr_val(ps,hs.get(3))=="v1")
+ assert(hdr_name(ps,hs.get(4))=="x-dyn"&&hdr_val(ps,hs.get(4))=="d1")
+ assert(hdr_name(ps,hs.get(5))=="x-dyn"&&hdr_val(ps,hs.get(5))=="d1")
+ eb.close(); ob.close(); hs.close()
+ // RFC 7541 C.4.1 Huffman-encoded :authority www.example.com.
+ c41="\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"
+ hb=str.buf_new(); hh=vec.new<Hdr>()
+ decode_block(c41,8,&hb,&hh)?
+ hps=hb.as_str(); assert(hh.len==4&&hdr_name(hps,hh.get(3))==":authority"&&hdr_val(hps,hh.get(3))=="www.example.com")
+ hb.close(); hh.close()
+ // Invalid indices, update order/count, excess padding, EOS and header budget.
+ for s in ["\x80","\xc0","\x82\x20","\x21\x20","\x20\x21\x22","\x01\x81\x00","\x01\x81\xff","\x01\x84\xff\xff\xff\xff"]:
+  assert(_hpack_bad(s,8))
+ assert(_hpack_bad(c41,2))
+ // Decompression bomb guard: tiny indexed repeat expanding past max_bytes fails cleanly without leaking/partial state.
+ bomb=str.buf_new(); big=str.buf_new()
+ for _i..500: big.push_byte('a')
+ enc_lit_inc(&bomb,0,"x-b",big.as_str())
+ for _i..200: enc_indexed(&bomb,62)
+ assert(_hpack_bad(bomb.as_str(),256))
+ dtb=dyn_table(4096); ob2=str.buf_new(); oh2=vec.new<Hdr>(); ok_lim=true
+ decode_block_dyn_lim(&dtb,bomb.as_str(),256,600,&ob2,&oh2) !badhpack: ok_lim=false
+ assert(!ok_lim&&ob2.len==0&&oh2.len==0)
+ dtb.close(); ob2.close(); oh2.close(); big.close(); bomb.close()
+ // Overflow-safe _evict when hard_max is near _U64_MAX.
+ dth=dyn_table(_U64_MAX); dth.add("k","v"); dth._evict(0); assert(dth.size==0); dth.close()
+
+test "hpack RFC 7541 edge cases: overflow, size updates, huffman EOS, eviction":
+ // Truncated & overflowing varints across prefix widths 1..8.
+ for pfx in 1..9:
+  b byte[12] = [0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x02,0x00]
+  p=0; if _=dec_int(b[0..11] as str,&p,pfx): assert(false)
+  assert(p==0)
+  t byte[2] = [0xff,0x80]; p2=0
+  if _=dec_int(t[0..2] as str,&p2,pfx): assert(false)
+  assert(p2==0)
+ // Dynamic table size update > hard_max (both 1st and 2nd update) rejected; shrink+grow accepted.
+ use over1=str.buf_new(); enc_int(&over1,5,0x20,4097); assert(_hpack_bad(over1.as_str(),8))
+ use over2=str.buf_new(); enc_int(&over2,5,0x20,64); enc_int(&over2,5,0x20,4097); assert(_hpack_bad(over2.as_str(),8))
+ use sg=str.buf_new(); enc_int(&sg,5,0x20,0); enc_int(&sg,5,0x20,128); enc_lit_inc(&sg,0,"a","b")
+ use dt_sg=dyn_table(4096); use ob_sg=str.buf_new(); use oh_sg=vec.new<Hdr>()
+ decode_block_dyn(&dt_sg,sg.as_str(),8,&ob_sg,&oh_sg)?
+ assert(dt_sg.max_size==128&&dt_sg.size==34&&oh_sg.len==1)
+ // Huffman EOS & padding edges: non-all-1s padding, >7-bit padding, 30-bit EOS, truncated code.
+ for bad_h in ["\x00\x01a\x81\x03","\x00\x01a\x82\xfd\xff","\x00\x01a\x82\x07\xff","\x00\x01a\x84\xff\xff\xff\xfe","\x00\x01a\x81\xfe","\x00\x01a\x84\xff\xff\xff\xf0"]:
+  assert(_hpack_bad(bad_h,8))
+ // Valid 3-bit padding ('0'+111=0x07), 0-bit padding ('Z'=0xfd), and 30-bit symbol ('\n'+11=0xfffffff3).
+ use hb2=str.buf_new(); use hh2=vec.new<Hdr>()
+ decode_block("\x00\x01a\x81\x07\x00\x01b\x81\xfd\x00\x01c\x84\xff\xff\xff\xf3",8,&hb2,&hh2)?
+ s2=hb2.as_str(); assert(hh2.len==3&&hdr_val(s2,hh2.get(0))=="0"&&hdr_val(s2,hh2.get(1))=="Z"&&hdr_val(s2,hh2.get(2))=="\n")
+ // Empty header name & value (literal + indexed) and eviction/compaction boundaries.
+ use eb0=str.buf_new(); use eh0=vec.new<Hdr>(); use dt0=dyn_table(68)
+ decode_block_dyn(&dt0,"\x40\x00\x00\x00\x00\x00",8,&eb0,&eh0)?
+ assert(eh0.len==2&&hdr_name(eb0.as_str(),eh0.get(0))==""&&dt0.size==32)
+ // Exact fit (32+36=68), FIFO eviction, oversize (69>68 evicts all), and RFC 7541 §4.4 self-referential name eviction.
+ dt0.add("ab","cd"); assert(dt0.size==68)
+ use sr=str.buf_new(); enc_lit_inc(&sr,62,"","0123456789012345678901234567890123")
+ use srb=str.buf_new(); use srh=vec.new<Hdr>()
+ decode_block_dyn(&dt0,sr.as_str(),8,&srb,&srh)?
+ assert(srh.len==1&&hdr_name(srb.as_str(),srh.get(0))=="ab"&&hdr_val(srb.as_str(),srh.get(0)).len==34&&dt0.size==68)
+ dt0.add("ab","01234567890123456789012345678901234"); assert(dt0.size==0)
+ // Trigger _compact() (>64 evictions).
+ use dtc=dyn_table(128)
+ for _k..80: dtc.add("key","value")
+ assert(dtc.size<=128&&dtc.head<64)

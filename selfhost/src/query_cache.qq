@@ -1,0 +1,125 @@
+/// Source-derived import candidates and AST checkpoints for repeated project queries.
+import ast.*; import pool.*
+
+struct Checkpoint:
+ imports,imp_items,decls,fndecls,fields,params,variants uint
+ imethods,ext_clauses,strs,ids,tys,exprs,stmts,ifs,elifs uint
+ pats,arms,carms,cargs,lfields,lam_params uint
+ strings,keys PoolMark
+
+struct Edges: first,n,prelude uint, end Checkpoint
+struct Plan: keep bool, mismatch uint, edges Vec<Edges>, names Vec<str>, keys Pool
+
+new(keep bool) Plan: Plan{keep=keep keys=pool_new()}
+Plan.close() uses alloc { edges.close(); names.close(); keys.close() }
+
+Plan.matches(ctx const *Ctx,i uint,path,name,src str,trusted bool) bool:
+ f=ctx.files[i]; m=ctx.mods[i]
+ f.path==path && m.name==name && m.is_std==trusted && f.src==src
+
+// Save only complete, error-free modules. Keep names independent of parser scratch.
+Plan.record(ctx const *Ctx,mask uint,refs const *Vec<str>) uses alloc:
+ first=names.len
+ for i..refs.len: names.push(keys.dup(refs[i]))
+ with ctx
+ mark=Checkpoint{
+  imports=imports.len imp_items=imp_items.len decls=decls.len fndecls=fndecls.len
+  fields=fields.len params=params.len variants=variants.len imethods=imethods.len
+  ext_clauses=ext_clauses.len strs=strs.len ids=ids.len tys=tys.len exprs=exprs.len
+  stmts=stmts.len ifs=ifs.len elifs=elifs.len pats=pats.len arms=arms.len carms=carms.len
+  cargs=cargs.len lfields=lfields.len lam_params=lam_params.len strings=sp.mark() keys=keys.mark()
+ }
+ edges.push(Edges{first refs.len mask mark})
+
+// Keep only the unchanged prefix. Parsed modules and checker clones append to the same arenas.
+Plan.rewind(ctx *Ctx,n uint) uses alloc mem:
+ for i in n..ctx.files.len: pkg_cache.free_str(ctx.files[i].src)
+ if n<edges.len: names.truncate(edges[n].first)
+ edges.truncate(n)
+ p=if n==0: Checkpoint{} else: edges[n-1].end
+ with ctx
+ files.truncate(n); mods.truncate(n)
+ imports.truncate(p.imports); imp_items.truncate(p.imp_items); decls.truncate(p.decls)
+ fndecls.truncate(p.fndecls); fields.truncate(p.fields); params.truncate(p.params); variants.truncate(p.variants)
+ imethods.truncate(p.imethods); ext_clauses.truncate(p.ext_clauses); strs.truncate(p.strs); ids.truncate(p.ids)
+ tys.truncate(p.tys); exprs.truncate(p.exprs); stmts.truncate(p.stmts); ifs.truncate(p.ifs); elifs.truncate(p.elifs)
+ pats.truncate(p.pats); arms.truncate(p.arms); carms.truncate(p.carms); cargs.truncate(p.cargs)
+ lfields.truncate(p.lfields); lam_params.truncate(p.lam_params)
+ diags.clear(); fix_index.clear(); errs=0; silent=false
+ sp.rewind(p.strings); keys.rewind(p.keys)
+
+struct RefAcc { ctx *Ctx, seen *map.StrMap, rmap *map.StrMap, miss *map.StrMap, out *Vec<str>, gen uint, fm bool }
+
+collect(ra *RefAcc,m Mod,pe,ps_s uint) uses alloc mem:
+ ctx=ra.ctx
+ for ei in pe..ctx.exprs.len:
+  ex = ctx.exprs[ei]
+  if ex.kind == EK_FIELD:
+   be = ctx.exprs[ex.a]
+   if be.kind == EK_IDENT && !is_upper(be.s): _add_ref(ra, be.s)
+  elif ex.kind == EK_CAST: _collect_te(ra, ex.a)
+  elif ex.kind == EK_STRUCT && ex.a != NO: _collect_te(ra, ex.a)
+  elif ex.kind == EK_CALL || ex.kind == EK_GENERIC_REF:
+   for ti..ex.c: _collect_te(ra, ctx.ids[ex.b + ti])
+  elif ex.kind == EK_LAMBDA:
+   for li..ex.b { lt = ctx.lam_params[ex.a + li].ty; if lt != NO: _collect_te(ra, lt) }
+  elif ex.kind == EK_FSTR: _add_ref(ra, "str")
+ for si in ps_s..ctx.stmts.len:
+  st = ctx.stmts[si]
+  if st.kind == SK_DECL: _collect_te(ra, st.a)
+ for di..m.decl_n: _collect_decl(ra, ctx.decls[m.decl_s + di])
+ if m.imp_n>0:
+  w=0
+  for j..ra.out.len:
+   r=ra.out[j]
+   if !_is_imported(ctx,m.imp_s,m.imp_n,r) { ra.out[w]=r; w++ }
+  ra.out.truncate(w)
+ sort_strs(ra.out)
+
+_is_imported(ctx *Ctx, imp_s uint, imp_n uint, name str) bool:
+ for ii..imp_n:
+  imp = ctx.imports[imp_s + ii]
+  if imp.alias == name: return true
+  last = path_base(imp.path)
+  if str.ends_with(last, ".qq"): last = last[0..last.len - 3]
+  if last == name: return true
+ false
+
+_add_ref(ra *RefAcc, s str) uses alloc mem:
+ if s.len == 0 || s == "self" || (ra.rmap.get(s) ?? 0) == ra.gen: return
+ ra.rmap.set(s, ra.gen)
+ if ra.seen.has(s) || (ra.fm && ra.miss.has(s)): return
+ ra.out.push(s)
+
+_collect_decl(ra *RefAcc, dl Decl) uses alloc mem:
+ ctx = ra.ctx; k = dl.kind
+ if (k == DK_CONST || k == DK_GLOBAL) && dl.ty != NO: _collect_te(ra, dl.ty)
+ elif k == DK_STRUCT:
+  for i..dl.d: _collect_te(ra, ctx.fields[dl.c + i].ty)
+ elif k == DK_ENUM:
+  for i..dl.d:
+   v = ctx.variants[dl.c + i]
+   for j..v.f_n: _collect_te(ra, ctx.fields[v.f_s + j].ty)
+ elif k == DK_EXTERN:
+  for i..dl.b: _collect_te(ra, ctx.params[dl.a + i].ty)
+  if dl.ty != NO: _collect_te(ra, dl.ty)
+ elif k == DK_IFACE:
+  for i..dl.b:
+   im = ctx.imethods[dl.a + i]
+   for j..im.par_n: _collect_te(ra, ctx.params[im.par_s + j].ty)
+   if im.ret != NO: _collect_te(ra, im.ret)
+ elif k == DK_FN:
+  fd = ctx.fndecls[dl.a]
+  for i..fd.par_n: _collect_te(ra, ctx.params[fd.par_s + i].ty)
+  if fd.ret != NO: _collect_te(ra, fd.ret)
+
+_collect_te(ra *RefAcc, tid uint) uses alloc mem:
+ ctx = ra.ctx; te = ctx.tys[tid]; k = te.kind
+ if k == TE_QUAL: _add_ref(ra, te.s)
+ elif k == TE_GENERIC:
+  _add_ref(ra, te.s)
+  for i..te.b: _collect_te(ra, ctx.ids[te.a + i])
+ elif k == TE_PTR || k == TE_SLICE || k == TE_ARRAY || k == TE_OPT: _collect_te(ra, te.a)
+ elif k == TE_FNPTR || k == TE_CLOSURE || k == TE_TUPLE:
+  for i..te.b: _collect_te(ra, ctx.ids[te.a + i])
+  if (k == TE_FNPTR || k == TE_CLOSURE) && te.c != NO: _collect_te(ra, te.c)

@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""Permanent bit-for-bit reproducibility check suite for `qq`.
+
+Builds identical fixtures across two contrasting environments (`dir_a/proj` vs
+`dir_b/other_name`, distinct TZ/LC_ALL/USER/HOME/TMPDIR/SOURCE_DATE_EPOCH) with
+both identical and distinct `-o` basenames, plus consecutive runs 1s apart,
+`qq` vs `qq-a64` parity, Stage 0 `qqc`, `selfhost` self-compile, tooling outputs,
+`strings` path-leak checks, and PE32+ `TimeDateStamp == 0`.
+
+Usage:
+  python3 bench/repro_check.py
+  python3 bench/repro_check.py --skip-stage0 --skip-selfhost
+  python3 bench/repro_check.py --qq ./bin/qq --qq-a64 ./bin/qq-a64 --stage0 ./target/release/qqc --strict
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Optional
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STD_DIR = os.path.join(ROOT, "std")
+DEFAULT_QQ = os.path.join(ROOT, "bin", "qq")
+DEFAULT_QQ_A64 = os.path.join(ROOT, "bin", "qq-a64")
+DEFAULT_STAGE0 = os.path.join(ROOT, "target", "release", "qqc")
+SELFHOST_MAIN = os.path.join(ROOT, "selfhost", "src", "main.qq")
+VERIFY_EX = os.path.join(ROOT, "examples", "v3_verify.qq")
+
+HELLO_SRC = 'main() uses io:\n puts("hello from qq")\n'
+
+BARE_SRC = """\
+const K word[4] = [1, 2, 3, 4]
+addk(x uint) uint: x + (K[x & 3] as uint)
+main() uint: addk(40)
+"""
+
+SUB_SRC = "val() uint: 123\n"
+
+MM_SRC = """\
+import sub
+const K word[2] = [1, 2]
+main() uses io:
+ assert(sub.val() == 123)
+ _ = K[0]
+ puts("ok")
+"""
+
+RICH_SRC = """\
+import std/crypto
+import std/io
+
+const K word[4] = [0x11, 0x22, 0x33, 0x44]
+
+iface Acc:
+ add(v uint) uint
+
+struct Sum:
+ total uint
+
+Sum.add(v uint) uint:
+ total += v
+ total
+
+/// Compute a tagged value.
+helper(a Acc, x uint) uint uses panic req x > 0:
+ assert(x > 0)
+ if x == 999999: trap()
+ a.add(x) + (K[x & 3] as uint)
+
+main() uses io alloc mem panic:
+ s = Sum{total=7}
+ r = helper(&s, 5)
+ d byte[32]
+ crypto.sha256_str("repro", &d[0])
+ puts("ok")
+ _ = r + (d[0] as uint)
+"""
+
+ERR_SRC = "f(): _ = 0 as *int\n"
+DEP_SRC = "/// Local path dependency.\nmagic() uint: 42\n"
+
+DIRECT_TARGETS = (
+    "aarch64",
+    "aarch64-linux",
+    "aarch64-raw",
+    "x86_64-linux",
+    "x86_64-windows",
+    "x86_64-raw",
+    "wasm32",
+)
+
+
+@dataclass
+class Row:
+    name: str
+    status: str  # PASS | FAIL | SKIP
+    sha_a: str
+    sha_b: str
+    detail: str
+
+
+def sha12(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+def diff_summary(da: bytes, db: bytes) -> str:
+    n = min(len(da), len(db))
+    diffs = [i for i in range(n) if da[i] != db[i]]
+    total = len(diffs) + abs(len(da) - len(db))
+    ranges: list[list[int]] = []
+    for i in diffs:
+        if not ranges or i > ranges[-1][1] + 1:
+            ranges.append([i, i])
+        else:
+            ranges[-1][1] = i
+    rstr = ", ".join(f"0x{a:x}..0x{b:x}" for a, b in ranges[:4])
+    if len(ranges) > 4:
+        rstr += f" +{len(ranges) - 4}"
+    if len(da) != len(db):
+        return f"{total:,} B diff ({len(da):,} vs {len(db):,}; {rstr})"
+    return f"{total:,} B diff ({rstr})"
+
+
+def make_env(home: str, tmp: str, tz: str, lc: str, user: str, sde: int) -> dict[str, str]:
+    os.makedirs(home, exist_ok=True)
+    os.makedirs(tmp, exist_ok=True)
+    return {
+        "PATH": os.environ["PATH"],
+        "QQ_STD": STD_DIR,
+        "TZ": tz,
+        "LC_ALL": lc,
+        "LANG": lc,
+        "USER": user,
+        "LOGNAME": user,
+        "HOME": home,
+        "TMPDIR": tmp,
+        "SOURCE_DATE_EPOCH": str(sde),
+    }
+
+
+def setup_proj(d: str) -> None:
+    os.makedirs(os.path.join(d, "dep"), exist_ok=True)
+    for rel, txt in (
+        ("hello.qq", HELLO_SRC),
+        ("bare.qq", BARE_SRC),
+        ("sub.qq", SUB_SRC),
+        ("mm.qq", MM_SRC),
+        ("rich.qq", RICH_SRC),
+        ("err.qq", ERR_SRC),
+        ("bad.qq", 'f() uint: "text"\n'),
+        ("suite.qq", 'test "filtered": assert(false)\ntest "cli": puts("test output")\n'),
+        ("skip.qq", 'extern getpid() i32 uses io\ntest "foreign": _=getpid()\n'),
+        ("fix.qq", 'main(): puts("preview")\n'),
+        ("dep/lib.qq", DEP_SRC),
+        ("dep/qq.toml", 'name = "dep"\nversion = "0.1.0"\n'),
+        ("qq.toml", 'name = "proj"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "dep" }\n'),
+    ):
+        with open(os.path.join(d, rel), "w", encoding="utf-8") as fh:
+            fh.write(txt)
+
+
+def run(cmd: list[str], cwd: str, env: dict[str, str], timeout: float = 60.0) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+
+
+def compare_files(name: str, cmd_a: list[str], pa: str, cmd_b: list[str], pb: str,
+                  cwd_a: str, cwd_b: str, ea: dict[str, str], eb: dict[str, str]) -> Row:
+    for p in (pa, pb):
+        if os.path.exists(p):
+            os.unlink(p)
+    ra = run(cmd_a, cwd_a, ea)
+    rb = run(cmd_b, cwd_b, eb)
+    if ra.returncode != 0 or rb.returncode != 0:
+        msg = (ra.stderr or ra.stdout if ra.returncode else rb.stderr or rb.stdout).decode("utf-8", "replace").strip()
+        msg = msg.splitlines()[0][:80] if msg else "no output"
+        return Row(name, "FAIL", "—", "—", f"rc={ra.returncode}/{rb.returncode}: {msg}")
+    da = open(pa, "rb").read()
+    db = open(pb, "rb").read()
+    ha, hb = sha12(da), sha12(db)
+    if da == db:
+        return Row(name, "PASS", ha, hb, f"{len(da):,} B")
+    return Row(name, "FAIL", ha, hb, diff_summary(da, db))
+
+
+def compare_stdout(name: str, cmd_a: list[str], cmd_b: list[str],
+                   cwd_a: str, cwd_b: str, ea: dict[str, str], eb: dict[str, str],
+                   expect_rc: Optional[int] = 0, expect_json: Optional[dict] = None) -> Row:
+    ra = run(cmd_a, cwd_a, ea)
+    rb = run(cmd_b, cwd_b, eb)
+    if expect_rc is not None and (ra.returncode != expect_rc or rb.returncode != expect_rc):
+        return Row(name, "FAIL", "—", "—", f"rc={ra.returncode}/{rb.returncode} (want {expect_rc})")
+    da, db = ra.stdout + b"\x00" + ra.stderr, rb.stdout + b"\x00" + rb.stderr
+    ha, hb = sha12(da), sha12(db)
+    if da != db:
+        return Row(name, "FAIL", ha, hb, diff_summary(da, db))
+    if "--json" in cmd_a:
+        try:
+            data = json.loads(ra.stdout)
+        except ValueError as err:
+            return Row(name, "FAIL", ha, hb, f"invalid JSON: {err}")
+        if expect_json and (not isinstance(data, dict) or any(data.get(k) != v for k, v in expect_json.items())):
+            return Row(name, "FAIL", ha, hb, f"unexpected result: {str(data)[:240]}")
+    return Row(name, "PASS", ha, hb, f"{len(ra.stdout):,} B")
+
+
+def check_strings_leak(path: str, label: str) -> Row:
+    r = subprocess.run(["strings", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        return Row(f"strings:{label}", "FAIL", "—", "—", f"strings rc={r.returncode}")
+    hits = [ln for ln in r.stdout.splitlines() if "/Users/" in ln or "/tmp/" in ln]
+    h = sha12(open(path, "rb").read())
+    if not hits:
+        return Row(f"strings:{label}", "PASS", h, "—", "0 /Users/ or /tmp/ hits")
+    return Row(f"strings:{label}", "FAIL", h, "—", f"{len(hits)} hits (e.g. {hits[0][:50]})")
+
+
+def check_pe_timestamp(path: str) -> Row:
+    data = open(path, "rb").read()
+    h = sha12(data)
+    if len(data) < 0x40:
+        return Row("pe:TimeDateStamp", "FAIL", h, "—", "truncated PE")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe + 24 > len(data) or data[pe:pe + 4] != b"PE\x00\x00":
+        return Row("pe:TimeDateStamp", "FAIL", h, "—", "bad PE signature")
+    ts = struct.unpack_from("<I", data, pe + 8)[0]
+    if ts == 0:
+        return Row("pe:TimeDateStamp", "PASS", h, "—", "0x00000000")
+    return Row("pe:TimeDateStamp", "FAIL", h, "—", f"0x{ts:08x} != 0")
+
+
+def is_exec(p: Optional[str]) -> bool:
+    return bool(p and os.path.isfile(p) and os.access(p, os.X_OK))
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="qq bit-for-bit reproducibility check suite")
+    ap.add_argument("--qq", default=DEFAULT_QQ, help=f"Primary qq binary (default {DEFAULT_QQ})")
+    ap.add_argument("--qq-a64", default=DEFAULT_QQ_A64, help=f"Direct-ARM64 qq binary (default {DEFAULT_QQ_A64})")
+    ap.add_argument("--stage0", default=DEFAULT_STAGE0, help=f"Stage 0 qqc binary (default {DEFAULT_STAGE0})")
+    ap.add_argument("--skip-stage0", action="store_true", help="Skip Stage 0 qqc checks")
+    ap.add_argument("--skip-selfhost", action="store_true", help="Skip selfhost/src/main.qq self-compile checks")
+    ap.add_argument("--include-selfhost", action="store_true", help="Force-enable selfhost self-compile checks")
+    ap.add_argument("--strict", action="store_true", help="Treat missing optional binaries/fixtures as FAIL")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    qq = os.path.abspath(args.qq)
+    qq_a64 = os.path.abspath(args.qq_a64) if args.qq_a64 else ""
+    stage0 = os.path.abspath(args.stage0) if args.stage0 else ""
+    if not is_exec(qq):
+        print(f"error: qq binary not found or not executable: {qq}", file=sys.stderr)
+        return 2
+
+    rows: list[Row] = []
+    t0 = time.monotonic()
+    tmp = tempfile.mkdtemp(prefix="qq_repro_")
+    try:
+        da = os.path.join(tmp, "dir_a", "proj")
+        db = os.path.join(tmp, "dir_b", "other_name")
+        oa = os.path.join(tmp, "out_a")
+        ob = os.path.join(tmp, "out_b")
+        os.makedirs(oa); os.makedirs(ob)
+        setup_proj(da); setup_proj(db)
+        ea = make_env(f"{tmp}/home_a", f"{tmp}/tmp_a", "UTC", "C", "alice", 1700000000)
+        eb = make_env(f"{tmp}/home_b", f"{tmp}/tmp_b", "Asia/Tokyo", "en_US.UTF-8", "bob", 1800000000)
+
+        def add_skip(name: str, reason: str) -> None:
+            rows.append(Row(name, "FAIL" if args.strict else "SKIP", "—", "—", reason))
+
+        # 1. All 7 direct targets (hello/bare), same & diff basename
+        for t in DIRECT_TARGETS:
+            src = "bare.qq" if t.endswith("-raw") else "hello.qq"
+            pa = f"{oa}/d_{t}_alpha"
+            rows.append(compare_files(f"{src}:{t}:same", [qq, "build", "-t", t, src, "-o", pa], pa,
+                                      [qq, "build", "-t", t, src, "-o", f"{ob}/d_{t}_alpha"], f"{ob}/d_{t}_alpha", da, db, ea, eb))
+            rows.append(compare_files(f"{src}:{t}:diff", [qq, "build", "-t", t, src, "-o", pa], pa,
+                                      [qq, "build", "-t", t, src, "-o", f"{ob}/d_{t}_beta"], f"{ob}/d_{t}_beta", da, db, ea, eb))
+
+        # PE32+ TimeDateStamp == 0
+        pe_path = f"{oa}/d_x86_64-windows_alpha"
+        if os.path.isfile(pe_path):
+            rows.append(check_pe_timestamp(pe_path))
+
+        # 1b. Multi-module (const + assert) & rich (iface + std/crypto + req + trap) fixtures
+        for t in ("aarch64", "aarch64-linux", "x86_64-linux", "x86_64-windows", "wasm32", "c11"):
+            pa, pb = f"{oa}/mm_{t}_alpha", f"{ob}/mm_{t}_beta"
+            rows.append(compare_files(f"mm.qq:{t}:diff", [qq, "build", "-t", t, "mm.qq", "-o", pa], pa,
+                                      [qq, "build", "-t", t, "mm.qq", "-o", pb], pb, da, db, ea, eb))
+        for t in ("aarch64", "aarch64-linux", "c11"):
+            pa, pb = f"{oa}/rich_{t}_alpha", f"{ob}/rich_{t}_beta"
+            rows.append(compare_files(f"rich.qq:{t}:diff", [qq, "build", "-t", t, "rich.qq", "-o", pa], pa,
+                                      [qq, "build", "-t", t, "rich.qq", "-o", pb], pb, da, db, ea, eb))
+
+        # 2. c11 & native (-O0, -O2, -O3 --release) on bin/qq
+        for lbl, flags in (
+            ("c11", ("-t", "c11")),
+            ("native-O0", ("-t", "native", "-O0")),
+            ("native-O2", ("-t", "native", "-O2")),
+            ("native-O3", ("-t", "native", "-O3", "--release")),
+        ):
+            pa = f"{oa}/h_{lbl}_alpha"
+            rows.append(compare_files(f"hello.qq:{lbl}:same", [qq, "build", *flags, "hello.qq", "-o", pa], pa,
+                                      [qq, "build", *flags, "hello.qq", "-o", f"{ob}/h_{lbl}_alpha"], f"{ob}/h_{lbl}_alpha", da, db, ea, eb))
+            rows.append(compare_files(f"hello.qq:{lbl}:diff", [qq, "build", *flags, "hello.qq", "-o", pa], pa,
+                                      [qq, "build", *flags, "hello.qq", "-o", f"{ob}/h_{lbl}_beta"], f"{ob}/h_{lbl}_beta", da, db, ea, eb))
+
+        rows.append(compare_files("hello.qq:c11:abs-path", [qq, "build", "-t", "c11", f"{da}/hello.qq", "-o", f"{oa}/abs.c"], f"{oa}/abs.c",
+                                  [qq, "build", "-t", "c11", f"{db}/hello.qq", "-o", f"{ob}/abs.c"], f"{ob}/abs.c", da, db, ea, eb))
+
+        # 3. Consecutive runs 1s apart in Env A (identical output path)
+        consec_targets = (
+            ("aarch64", ("-t", "aarch64")),
+            ("x86_64-windows", ("-t", "x86_64-windows")),
+            ("c11", ("-t", "c11")),
+            ("native-O0", ("-t", "native", "-O0")),
+            ("native-O3", ("-t", "native", "-O3", "--release")),
+        )
+        for lbl, flags in consec_targets:
+            p = f"{oa}/con_{lbl}"
+            run([qq, "build", *flags, "hello.qq", "-o", p], da, ea)
+            if os.path.isfile(p):
+                os.link(p, f"{p}.ref")  # Keep the old inode to catch in-place writes.
+        time.sleep(1.05)
+        for lbl, flags in consec_targets:
+            p = f"{oa}/con_{lbl}"
+            ref = f"{p}.ref"
+            r = run([qq, "build", *flags, "hello.qq", "-o", p], da, ea)
+            if r.returncode != 0 or not os.path.isfile(ref) or not os.path.isfile(p):
+                rows.append(Row(f"consec-1s:{lbl}", "FAIL", "—", "—", f"rc={r.returncode}"))
+            elif os.path.samefile(p, ref):
+                rows.append(Row(f"consec-1s:{lbl}", "FAIL", "—", "—", "rewrote previous output in place"))
+            else:
+                d1, d2 = open(ref, "rb").read(), open(p, "rb").read()
+                h1, h2 = sha12(d1), sha12(d2)
+                rows.append(Row(f"consec-1s:{lbl}", "PASS" if d1 == d2 else "FAIL", h1, h2,
+                                f"{len(d1):,} B" if d1 == d2 else diff_summary(d1, d2)))
+
+        # 4. bin/qq vs bin/qq-a64 across all 7 direct targets + c11
+        if is_exec(qq_a64):
+            for t in (*DIRECT_TARGETS, "c11"):
+                src = "bare.qq" if t.endswith("-raw") else "hello.qq"
+                pa, pb = f"{oa}/vs_{t}", f"{ob}/vs_{t}"
+                rows.append(compare_files(f"qq-vs-a64:{t}", [qq, "build", "-t", t, src, "-o", pa], pa,
+                                          [qq_a64, "build", "-t", t, src, "-o", pb], pb, da, da, ea, ea))
+        else:
+            add_skip("qq-vs-a64:*", f"missing {qq_a64}")
+
+        # 5. Stage 0 qqc (c11, native-O0, native-O3)
+        if args.skip_stage0:
+            rows.append(Row("stage0:*", "SKIP", "—", "—", "--skip-stage0"))
+        elif is_exec(stage0):
+            for lbl, flags in (
+                ("c11", ("-t", "c11")),
+                ("native-O0", ("-t", "native", "-O0")),
+                ("native-O3", ("-t", "native", "-O3", "--release")),
+            ):
+                pa = f"{oa}/s0_{lbl}_alpha"
+                rows.append(compare_files(f"stage0:{lbl}:same", [stage0, "build", *flags, "hello.qq", "-o", pa], pa,
+                                          [stage0, "build", *flags, "hello.qq", "-o", f"{ob}/s0_{lbl}_alpha"], f"{ob}/s0_{lbl}_alpha", da, db, ea, eb))
+                rows.append(compare_files(f"stage0:{lbl}:diff", [stage0, "build", *flags, "hello.qq", "-o", pa], pa,
+                                          [stage0, "build", *flags, "hello.qq", "-o", f"{ob}/s0_{lbl}_beta"], f"{ob}/s0_{lbl}_beta", da, db, ea, eb))
+        else:
+            add_skip("stage0:*", f"missing {stage0}")
+
+        # 6. Selfhost self-compile (c11, aarch64, wasm32)
+        do_selfhost = args.include_selfhost or (not args.skip_selfhost)
+        if not do_selfhost:
+            rows.append(Row("selfhost:*", "SKIP", "—", "—", "--skip-selfhost"))
+        elif os.path.isfile(SELFHOST_MAIN):
+            for t in ("c11", "aarch64", "wasm32"):
+                pa, pb = f"{oa}/sh_{t}_alpha", f"{ob}/sh_{t}_beta"
+                rows.append(compare_files(f"selfhost:{t}:diff", [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pa], pa,
+                                          [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pb], pb, da, db, ea, eb))
+        else:
+            add_skip("selfhost:*", f"missing {SELFHOST_MAIN}")
+
+        # 7. Tooling outputs
+        for lbl, targs, erc in (
+            ("tool:sigs", ["sigs", "--no-deps", "rich.qq"], 0),
+            ("tool:sigs-lines-json", ["sigs", "--lines", "--json", "mm.qq"], 0),
+            ("tool:map", ["map", "rich.qq"], 0),
+            ("tool:map-summary", ["map", "--summary", "rich.qq"], 0),
+            ("tool:map-lines-json", ["map", "--lines", "--json", "mm.qq"], 0),
+            ("tool:fmt", ["fmt", "rich.qq"], 0),
+            ("tool:check-json-ok", ["check", "--json", "mm.qq"], 0),
+            ("tool:check-json-err", ["check", "--json", "err.qq"], 1),
+        ):
+            rows.append(compare_stdout(lbl, [qq, *targs], [qq, *targs], da, db, ea, eb, expect_rc=erc))
+
+        # Presets preserve status, stdout and stderr, including diagnostics.
+        for key, full, tail, rc in (
+            ("c", ["check", "--compact"], ["err.qq"], 1),
+            ("t", ["test", "--fail-only"], ["-t", "interp", "-k", "cli", "bare.qq", "suite.qq"], 0),
+            ("d", ["test", "--diff", "--fail-only"], ["-t", "interp", "-k", "cli", "--json", "suite.qq"], 0),
+            ("s", ["sigs", "--no-deps", "--lines"], ["mm.qq"], 0),
+            ("m", ["map", "--summary"], ["rich.qq"], 0),
+            ("x", ["context", "--dense"], ["helper", "rich.qq"], 0),
+            ("v", ["verify", "--brief"], ["bare.qq"], 0),
+        ):
+            rows.append(compare_stdout(f"tool:preset-{key}", [qq, key, *tail], [qq, *full, *tail],
+                                       da, db, ea, eb, expect_rc=rc))
+
+        cmd = [qq, "test", "-t", "interp", "--json", "suite.qq", "skip.qq", "err.qq"]
+        rows.append(compare_stdout("tool:test-json-mixed", cmd, cmd, da, db, ea, eb, expect_rc=1, expect_json={
+            "total": 4, "passed": 1, "failed": 2, "skipped": 1,
+            "cases": [{"file": "suite.qq", "name": "filtered", "ok": False},
+                      {"file": "suite.qq", "name": "cli", "ok": True},
+                      {"file": "skip.qq", "name": "foreign", "skipped": True, "ok": False},
+                      {"file": "err.qq", "name": "<check>", "ok": False}],
+        }))
+        cmd = [qq, "c", "--fix", "--dry-run", "--json", "fix.qq"]
+        rows.append(compare_stdout("tool:fix-json-preview", cmd, cmd, da, db, ea, eb, expect_rc=1,
+                                   expect_json={"ok": False, "fixed": 1,
+                                                "edits": [{"file": "fix.qq", "p": [6, 6], "s": " uses io"}]}))
+        for label, extra, rc, want in (
+            ("reject", ["bad.qq"], 1, b'main(): puts("preview")\n'),
+            ("accept", [], 0, b'main() uses io: puts("preview")\n'),
+        ):
+            cmd = [qq, "c", "--fix", "--atomic", "--json", "fix.qq", *extra]
+            row = compare_stdout(f"tool:fix-{label}", cmd, cmd, da, db, ea, eb, expect_rc=rc,
+                                 expect_json={"ok": False} if rc else {"ok": True, "fixed": 1})
+            if any((Path(d) / "fix.qq").read_bytes() != want for d in (da, db)):
+                row = Row(row.name, "FAIL", "—", "—", "unexpected source after repair")
+            rows.append(row)
+        cmd = [qq, "x", "helper", "-b", "32", "rich.qq"]
+        row = compare_stdout("tool:context-budget", cmd, cmd, da, db, ea, eb)
+        sample = run(cmd, da, ea).stdout
+        if len(sample) > 32 or not sample.endswith(b"...\n") or b"helper" not in sample:
+            row = Row(row.name, "FAIL", "—", "—", "unexpected bounded context")
+        rows.append(row)
+
+        rows.append(compare_files("tool:doc", [qq, "doc", "-o", f"{oa}/doc.md", "rich.qq"], f"{oa}/doc.md",
+                                  [qq, "doc", "-o", f"{ob}/doc.md", "rich.qq"], f"{ob}/doc.md", da, db, ea, eb))
+
+        if os.path.isfile(VERIFY_EX):
+            sa, sb = f"{oa}/smt", f"{ob}/smt"
+            os.makedirs(sa); os.makedirs(sb)
+            rva = run([qq, "verify", "--smt-dir", sa, VERIFY_EX], da, ea)
+            rvb = run([qq, "verify", "--smt-dir", sb, VERIFY_EX], db, eb)
+            fa, fb = sorted(os.listdir(sa)), sorted(os.listdir(sb))
+            if rva.returncode != 0 or rvb.returncode != 0:
+                rows.append(Row("tool:verify-smt", "FAIL", "—", "—", f"rc={rva.returncode}/{rvb.returncode}"))
+            else:
+                ba = rva.stdout + b"".join(f.encode() + open(f"{sa}/{f}", "rb").read() for f in fa)
+                bb = rvb.stdout + b"".join(f.encode() + open(f"{sb}/{f}", "rb").read() for f in fb)
+                ha, hb = sha12(ba), sha12(bb)
+                if ba == bb and fa == fb:
+                    rows.append(Row("tool:verify-smt", "PASS", ha, hb, f"{len(fa)} .smt2 files"))
+                else:
+                    rows.append(Row("tool:verify-smt", "FAIL", ha, hb, f"files={len(fa)}/{len(fb)} {diff_summary(ba, bb)}"))
+        else:
+            add_skip("tool:verify-smt", f"missing {VERIFY_EX}")
+
+        rows.append(compare_files("tool:sync-lock", [qq, "sync"], f"{da}/qq.lock",
+                                  [qq, "sync"], f"{db}/qq.lock", da, db, ea, eb))
+
+        # 8. strings leak checks on bin/qq and bin/qq-a64
+        rows.append(check_strings_leak(qq, "qq"))
+        if is_exec(qq_a64):
+            rows.append(check_strings_leak(qq_a64, "qq-a64"))
+        else:
+            add_skip("strings:qq-a64", f"missing {qq_a64}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    elapsed = time.monotonic() - t0
+    print("| Check | Status | SHA-256 A | SHA-256 B | Detail |")
+    print("|---|---|---|---|---|")
+    passed = failed = skipped = 0
+    for r in rows:
+        if r.status == "PASS":
+            passed += 1
+        elif r.status == "FAIL":
+            failed += 1
+        else:
+            skipped += 1
+        print(f"| `{r.name}` | {r.status} | `{r.sha_a}` | `{r.sha_b}` | {r.detail} |")
+    print(f"\nTotal: {len(rows)} checks — {passed} PASS, {failed} FAIL, {skipped} SKIP ({elapsed:.2f}s)")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

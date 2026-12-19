@@ -1,0 +1,461 @@
+/// Strict parsers & deterministic serializers for `qq.toml`, `qq.lock`, and sparse registry indexes.
+
+import pool.*
+SPEC_VER = 1
+SPEC_PATH = 2
+SPEC_GIT = 3
+SPEC_URL = 4
+
+struct Dep:
+ name str
+ kind uint
+ val str
+ rev str
+
+struct PkgMeta:
+ name str
+ ver str
+ src str
+
+is_valid_pkg_name(s str) bool:
+ if s.len == 0 || s.len > 64: return false
+ if !('a' <= s[0] <= 'z'): return false
+ for i in 1..s.len:
+  b = s[i]
+  if !('a' <= b <= 'z' || '0' <= b <= '9' || b == '_' || b == '-'): return false
+ true
+
+strip_trail_slash(s str) str:
+ hi = s.len
+ while hi > 0 && s[hi - 1] == '/': hi--
+ s[0..hi]
+
+normalize_source(sp *Pool, src str) str uses alloc mem:
+ if str.starts_with(src, "registry:"):
+  rest = src[9..src.len]
+  if h = str.last_index_of_byte(rest, '#'):
+   b = strip_trail_slash(rest[0..h])
+   return join3(sp, "registry:", b, rest[h..rest.len])
+ sp.dup(src)
+
+read_text(sp *Pool, path str, err *str) str uses io alloc mem:
+ if !pkg_cache.require_real_file(sp, path, err): return ""
+ raw = fs.read_all(path) !_:
+  *err = join2(sp, "read:", path)
+  return ""
+ out = sp.dup(raw)
+ if (raw.ptr as uint) != 0: free(raw.ptr as *byte)
+ out
+
+discover_root(sp *Pool, start str, err *str) str uses io alloc mem:
+ dir = if start == ".":
+  cw = os.cwd() !_:
+   *err = "cwd_fail"
+   return ""
+  s = sp.dup(cw)
+  if (cw.ptr as uint) != 0: free(cw.ptr as *byte)
+  norm_path(sp, s)
+ else: norm_path(sp, start)
+ for _d..64:
+  cand = pkg_cache.join_raw(sp, dir, "qq.toml")
+  if fs.path_kind(cand) != fs.PK_MISSING: return dir
+  if dir == "/" || dir == ".": break
+  nd = str.path_dir(dir)
+  if nd == dir: break
+  dir = nd
+ *err = "no_qq_toml"
+ ""
+
+// --- Quote-aware inline TOML helpers ---
+
+struct QState:
+ dq bool
+ sq bool
+ esc bool
+
+QState.step(b byte) bool:
+ if esc { esc = false; return true }
+ if dq:
+  if b == '\\': esc = true
+  elif b == '"': dq = false
+  return true
+ if sq:
+  if b == '\'': sq = false
+  return true
+ if b == '"' { dq = true; return true }
+ if b == '\'' { sq = true; return true }
+ false
+
+strip_comment(s str) str:
+ q = QState{dq=false sq=false esc=false}
+ for i, b in s:
+  if !q.step(b) && b == '#': return s[0..i]
+ s
+
+find_eq(s str) ?uint:
+ q = QState{dq=false sq=false esc=false}
+ for i, b in s:
+  if !q.step(b) && b == '=': return i
+ none
+
+_hex_d(b byte) uint:
+ if '0' <= b <= '9': (b - '0') as uint
+ elif 'a' <= b <= 'f': (b - 'a' + 10) as uint
+ elif 'A' <= b <= 'F': (b - 'A' + 10) as uint
+ else: 99
+
+_push_utf8(sb *Buf, cp uint) uses alloc:
+ if cp < 0x80: sb.push_byte(cp as byte)
+ elif cp < 0x800:
+  sb.push_byte((0xc0 | (cp >> 6)) as byte)
+  sb.push_byte((0x80 | (cp & 0x3f)) as byte)
+ elif cp < 0x10000:
+  sb.push_byte((0xe0 | (cp >> 12)) as byte)
+  sb.push_byte((0x80 | ((cp >> 6) & 0x3f)) as byte)
+  sb.push_byte((0x80 | (cp & 0x3f)) as byte)
+ elif cp <= 0x10ffff:
+  sb.push_byte((0xf0 | (cp >> 18)) as byte)
+  sb.push_byte((0x80 | ((cp >> 12) & 0x3f)) as byte)
+  sb.push_byte((0x80 | ((cp >> 6) & 0x3f)) as byte)
+  sb.push_byte((0x80 | (cp & 0x3f)) as byte)
+
+unquote_checked(sp *Pool, raw str, ok *bool) str uses alloc mem:
+ *ok = true
+ s = str.trim(raw)
+ for b in s:
+  if b == 0 { *ok = false; return "" }
+ if s.len >= 2 && s[0] == '\'' && s[s.len - 1] == '\'':
+  return sp.dup(s[1..s.len - 1])
+ if s.len < 2 || s[0] != '"' || s[s.len - 1] != '"':
+  return sp.dup(s)
+ sb = str.buf_with_cap(s.len)
+ i = 1
+ en = s.len - 1
+ while i < en:
+  c = s[i]; i++
+  if c != '\\' { sb.push_byte(c); continue }
+  if i >= en { *ok = false; break }
+  e = s[i]; i++
+  if e == 'n': sb.push_byte('\n')
+  elif e == 'r': sb.push_byte('\r')
+  elif e == 't': sb.push_byte('\t')
+  elif e == 'b': sb.push_byte(8)
+  elif e == 'f': sb.push_byte(12)
+  elif e == '"': sb.push_byte('"')
+  elif e == '\\': sb.push_byte('\\')
+  elif e == 'u' || e == 'U':
+   nd = if e == 'u': 4 else: 8
+   if i + nd > en { *ok = false; break }
+   cp = 0; hok = true
+   for _k..nd:
+    d = _hex_d(s[i]); i++
+    if d == 99: hok = false
+    else: cp = (cp << 4) | d
+   if !hok || cp == 0 || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff { *ok = false; break }
+   _push_utf8(&sb, cp)
+  else { *ok = false; break }
+ if !(*ok) { sb.close(); return "" }
+ sp.take(&sb)
+
+unquote(sp *Pool, raw str) str uses alloc mem:
+ ok = true
+ unquote_checked(sp, raw, &ok)
+
+_split_commas(s str, out *Vec<str>) uses alloc:
+ q = QState{dq=false sq=false esc=false}
+ depth = 0
+ st = 0
+ for i, b in s:
+  if q.step(b): continue
+  if b == '[' || b == '{': depth++
+  elif (b == ']' || b == '}') && depth > 0: depth--
+  elif b == ',' && depth == 0:
+   out.push(s[st..i])
+   st = i + 1
+ out.push(s[st..s.len])
+
+parse_str_arr(sp *Pool, raw str, out *Vec<str>) bool uses alloc mem:
+ s = str.trim(raw)
+ if s.len < 2 || s[0] != '[' || s[s.len - 1] != ']': return false
+ parts = vec.new<str>()
+ _split_commas(s[1..s.len - 1], &parts)
+ for i..parts.len:
+  t = str.trim(parts[i])
+  if t.len > 0:
+   uok = true; u = unquote_checked(sp, t, &uok)
+   if !uok { parts.close(); return false }
+   out.push(u)
+ parts.close()
+ true
+
+_hdr_name(ln str) str:
+ if ln.len >= 4 && ln[0] == '[' && ln[1] == '[' && ln[ln.len - 1] == ']' && ln[ln.len - 2] == ']':
+  return ""
+ if ln.len >= 2 && ln[0] == '[' && ln[ln.len - 1] == ']':
+  return str.trim(ln[1..ln.len - 1])
+ ""
+
+arr_hdr_name(ln str) str:
+ if ln.len >= 4 && ln[0] == '[' && ln[1] == '[' && ln[ln.len - 1] == ']' && ln[ln.len - 2] == ']':
+  return str.trim(ln[2..ln.len - 2])
+ ""
+
+/// Returns the next non-empty, comment-stripped, trimmed TOML line (or `""` at EOF).
+next_toml_line(text str, pos *uint) str uses mem:
+ i = *pos
+ while i < text.len:
+  ls = i
+  while i < text.len && text[i] != '\n': i++
+  ln = str.trim(strip_comment(text[ls..i]))
+  if i < text.len: i++
+  if ln.len > 0 { *pos = i; return ln }
+ *pos = i; ""
+
+read_meta(sp *Pool, dir str, err *str) PkgMeta uses io alloc mem:
+ m = PkgMeta{name="" ver="" src=""}
+ p = pkg_cache.join_raw(sp, dir, "qq.toml")
+ if fs.path_kind(p) == fs.PK_MISSING: return m
+ text = read_text(sp, p, err)
+ if (*err).len > 0: return m
+ i = 0
+ while true:
+  ln = next_toml_line(text, &i)
+  if ln.len == 0: break
+  if ln[0] == '[': break
+  if eq = find_eq(ln):
+   ko = true; vo = true
+   k = unquote_checked(sp, ln[0..eq], &ko)
+   v = unquote_checked(sp, ln[eq + 1..ln.len], &vo)
+   if !ko || !vo { *err = "bad_escape"; return m }
+   if v.len == 0: continue
+   if k == "name": m.name = v
+   elif k == "version": m.ver = v
+   elif k == "src" || k == "src_dir": m.src = v
+ m
+
+_parse_dep_val(sp *Pool, name str, raw str) Dep uses alloc mem:
+ s = str.trim(raw)
+ bad = Dep{name="" kind=0 val="" rev=""}
+ if s.len >= 2 && s[0] == '{' && s[s.len - 1] == '}':
+  parts = vec.new<str>()
+  _split_commas(s[1..s.len - 1], &parts)
+  seen = map.str_new()
+  has_p = false; pv = ""
+  has_g = false; gv = ""
+  has_r = false; rv = "HEAD"
+  has_u = false; uv = ""
+  has_v = false; vv = ""
+  ok = true
+  for i..parts.len:
+   t = str.trim(parts[i])
+   if t.len == 0: continue
+   if eq = find_eq(t):
+    ko = true; vo = true
+    k = unquote_checked(sp, t[0..eq], &ko)
+    v = unquote_checked(sp, t[eq + 1..t.len], &vo)
+    if !ko || !vo || seen.has(k) { ok = false; break }
+    seen.set(k, 1)
+    if k == "path" { has_p = true; pv = v }
+    elif k == "git" { has_g = true; gv = v }
+    elif k == "rev" { has_r = true; rv = v }
+    elif k == "url" { has_u = true; uv = v }
+    elif k == "version" { has_v = true; vv = v }
+   else { ok = false; break }
+  parts.close(); seen.close()
+  if !ok: return bad
+  if has_p && pv.len > 0: return Dep{name=name kind=SPEC_PATH val=pv rev=""}
+  if has_g && gv.len > 0: return Dep{name=name kind=SPEC_GIT val=gv rev=if has_r: rv else: "HEAD"}
+  if has_u && uv.len > 0: return Dep{name=name kind=SPEC_URL val=uv rev=""}
+  if has_v && vv.len > 0: return Dep{name=name kind=SPEC_VER val=vv rev=""}
+  return bad
+ vo = true
+ v = unquote_checked(sp, s, &vo)
+ if !vo || v.len == 0: return bad
+ Dep{name=name kind=SPEC_VER val=v rev=""}
+
+sort_deps(v *Vec<Dep>):
+ i = 1
+ while i < v.len:
+  key = v[i]; j = i
+  while j > 0 && str_lt(key.name, v[j - 1].name):
+   v[j] = v[j - 1]; j--
+  v[j] = key; i++
+
+read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str) bool uses io alloc mem:
+ p = pkg_cache.join_raw(sp, dir, "qq.toml")
+ if fs.path_kind(p) == fs.PK_MISSING: return true
+ text = read_text(sp, p, err)
+ if (*err).len > 0: return false
+ parse_deps_str(sp, text, out, err)
+
+parse_deps_str(sp *Pool, text str, out *Vec<Dep>, err *str) bool uses alloc mem:
+ in_root = true; in_d = false; saw_d = false
+ seen = map.str_new()
+ i = 0
+ while true:
+  ln = next_toml_line(text, &i)
+  if ln.len == 0: break
+  if ln[0] == '[' && ln[ln.len - 1] == ']':
+   in_root = false
+   if _hdr_name(ln) == "deps":
+    if saw_d { seen.close(); *err = "dup_deps_section"; return false }
+    saw_d = true; in_d = true
+   else: in_d = false
+   continue
+  if !in_d:
+   if in_root:
+    if rq = find_eq(ln):
+     rv = str.trim(ln[rq + 1..ln.len])
+     if rv.len > 0 && (rv[0] == '"' || rv[0] == '\''):
+      vo = true; _=unquote_checked(sp, rv, &vo)
+      if !vo { seen.close(); *err = "bad_escape"; return false }
+   continue
+  eq = if x = find_eq(ln): x else:
+   seen.close(); *err = "bad_dep_line"; return false
+  ko = true; k = unquote_checked(sp, ln[0..eq], &ko)
+  if !ko { seen.close(); *err = "bad_escape"; return false }
+  if !is_valid_pkg_name(k) { seen.close(); *err = join2(sp, "bad_pkg:", k); return false }
+  if seen.has(k) { seen.close(); *err = join2(sp, "dup_dep:", k); return false }
+  d = _parse_dep_val(sp, k, ln[eq + 1..ln.len])
+  if d.kind == 0 { seen.close(); *err = join2(sp, "bad_spec:", k); return false }
+  seen.set(k, 1)
+  out.push(d)
+ seen.close()
+ sort_deps(out)
+ true
+
+_fmt_dep_line(sp *Pool, d Dep) str uses alloc mem:
+ sb = str.buf_new()
+ sb.push(d.name); sb.push(" = ")
+ if d.kind == SPEC_VER: json.push_str(&sb, d.val)
+ elif d.kind == SPEC_PATH { sb.push("{ path = "); json.push_str(&sb, d.val); sb.push(" }") }
+ elif d.kind == SPEC_GIT { sb.push("{ git = "); json.push_str(&sb, d.val); sb.push(", rev = "); json.push_str(&sb, d.rev); sb.push(" }") }
+ else { sb.push("{ url = "); json.push_str(&sb, d.val); sb.push(" }") }
+ sp.take(&sb)
+
+_split_lines(text str, out *Vec<str>) uses alloc:
+ i = 0
+ while i < text.len:
+  st = i
+  while i < text.len && text[i] != '\n': i++
+  le = i
+  if le > st && text[le - 1] == '\r': le--
+  out.push(text[st..le])
+  if i < text.len: i++
+
+_edit_deps(sp *Pool, toml_path str, name str, has_new bool, nd Dep, err *str) bool uses io alloc mem:
+ text = if fs.path_kind(toml_path) == fs.PK_MISSING: "" else: read_text(sp, toml_path, err)
+ if (*err).len > 0: return false
+ lines = vec.new<str>()
+ _split_lines(text, &lines)
+ ds = ast.NO; de = lines.len
+ for i..lines.len:
+  ln = str.trim(strip_comment(lines[i]))
+  if ln.len >= 2 && ln[0] == '[' && ln[ln.len - 1] == ']':
+   if _hdr_name(ln) == "deps":
+    if ds != ast.NO { lines.close(); *err = "dup_deps_section"; return false }
+    ds = i
+   elif ds != ast.NO && de == lines.len: de = i
+ sb = str.buf_new()
+ if ds == ast.NO:
+  if !has_new { lines.close(); sb.close(); return true }
+  for i..lines.len { sb.push(lines[i]); sb.push_byte('\n') }
+  if lines.len > 0 && str.trim(lines[lines.len - 1]).len > 0: sb.push_byte('\n')
+  sb.push("[deps]\n"); sb.push(_fmt_dep_line(sp, nd)); sb.push_byte('\n')
+ else:
+  body = vec.new<str>()
+  wrote = false
+  for i in (ds + 1)..de:
+   raw = lines[i]
+   ln = str.trim(strip_comment(raw))
+   if eq = find_eq(ln):
+    k = unquote(sp, ln[0..eq])
+    if k == name:
+     if has_new && !wrote { body.push(_fmt_dep_line(sp, nd)); wrote = true }
+     continue
+    if has_new && !wrote && str_lt(name, k):
+     body.push(_fmt_dep_line(sp, nd)); wrote = true
+   body.push(raw)
+  if has_new && !wrote:
+   ins = body.len
+   while ins > 0 && str.trim(body[ins - 1]).len == 0: ins--
+   body.push("")
+   j = body.len - 1
+   while j > ins { body[j] = body[j - 1]; j-- }
+   body[ins] = _fmt_dep_line(sp, nd)
+  non_empty = false
+  for i..body.len:
+   if str.trim(body[i]).len > 0: non_empty = true
+  for i..ds { sb.push(lines[i]); sb.push_byte('\n') }
+  if non_empty:
+   sb.push(lines[ds]); sb.push_byte('\n')
+   for i..body.len { sb.push(body[i]); sb.push_byte('\n') }
+  body.close()
+  for i in de..lines.len { sb.push(lines[i]); sb.push_byte('\n') }
+ lines.close()
+ ok = pkg_cache.write_atomic(sp, toml_path, sb.as_str(), err)
+ sb.close()
+ ok
+
+upsert_dep(sp *Pool, toml_path str, d Dep, err *str) bool uses io alloc mem:
+ _edit_deps(sp, toml_path, d.name, true, d, err)
+
+remove_dep(sp *Pool, toml_path str, name str, err *str) bool uses io alloc mem:
+ _edit_deps(sp, toml_path, name, false, Dep{name="" kind=0 val="" rev=""}, err)
+
+/// Parses `name`, `name@ver`, `name=path:..`, `name=git:url#rev`, `name=url:https://..`, `path:..`, `../dir`, `git:url#rev`.
+parse_cli_spec(sp *Pool, raw str, root str, alias str, err *str) Dep uses io alloc mem:
+ bad = Dep{name="" kind=0 val="" rev=""}
+ nm = alias
+ rest = raw
+ if eq = str.index_of_byte(raw, '='):
+  if eq > 0 && !str.starts_with(raw, "path:") && !str.starts_with(raw, "git:") && !str.starts_with(raw, "url:"):
+   if nm.len == 0: nm = raw[0..eq]
+   rest = raw[eq + 1..raw.len]
+ if str.starts_with(rest, "path:"):
+  p = rest[5..rest.len]
+  if p.len == 0 { *err = "empty_path"; return bad }
+  if nm.len == 0:
+   ap = if p[0] == '/': p else: pkg_cache.join_raw(sp, root, p)
+   m = read_meta(sp, ap, err)
+   if (*err).len > 0: return bad
+   nm = if m.name.len > 0: m.name else: path_base(norm_path(sp, ap))
+  if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
+  return Dep{name=sp.dup(nm) kind=SPEC_PATH val=sp.dup(p) rev=""}
+ if str.starts_with(rest, "git:"):
+  gr = rest[4..rest.len]
+  u = gr; rv = "HEAD"
+  if h = str.last_index_of_byte(gr, '#'):
+   u = gr[0..h]; rv = gr[h + 1..gr.len]
+   if rv.len == 0 { *err = "empty_rev"; return bad }
+  if u.len == 0 { *err = "empty_git"; return bad }
+  if nm.len == 0:
+   tr = strip_trail_slash(u)
+   seg = path_base(tr)
+   if c = str.last_index_of_byte(seg, ':'): seg = seg[c + 1..seg.len]
+   if str.ends_with(seg, ".git"): seg = seg[0..seg.len - 4]
+   nm = seg
+  if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
+  return Dep{name=sp.dup(nm) kind=SPEC_GIT val=sp.dup(u) rev=sp.dup(rv)}
+ if str.starts_with(rest, "url:"):
+  u = rest[4..rest.len]
+  if u.len == 0 { *err = "empty_url"; return bad }
+  if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
+  return Dep{name=sp.dup(nm) kind=SPEC_URL val=sp.dup(u) rev=""}
+ if str.contains(rest, "/") || rest == "." || rest == "..":
+  ap = if rest[0] == '/': rest else: pkg_cache.join_raw(sp, root, rest)
+  if fs.path_kind(ap) != fs.PK_DIR { *err = join2(sp, "missing:", rest); return bad }
+  if nm.len == 0:
+   m = read_meta(sp, ap, err)
+   if (*err).len > 0: return bad
+   nm = if m.name.len > 0: m.name else: path_base(norm_path(sp, ap))
+  if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
+  return Dep{name=sp.dup(nm) kind=SPEC_PATH val=sp.dup(rest) rev=""}
+ if at = str.index_of_byte(rest, '@'):
+  pn = rest[0..at]; pv = rest[at + 1..rest.len]
+  if nm.len == 0: nm = pn
+  if pv.len == 0 || !is_valid_pkg_name(nm) { *err = "bad_spec"; return bad }
+  return Dep{name=sp.dup(nm) kind=SPEC_VER val=sp.dup(pv) rev=""}
+ if nm.len == 0: nm = rest
+ if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
+ Dep{name=sp.dup(nm) kind=SPEC_VER val="latest" rev=""}

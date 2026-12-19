@@ -1,0 +1,474 @@
+use super::call::CallSite;
+use super::collect::*;
+use super::fx::*;
+use super::mono::InferInput;
+use super::safety_state::SCtx;
+use super::safety_util::{ModMeta, is_send_ty, std_short_name};
+use super::*;
+
+#[inline]
+pub(super) fn is_par_mod(m: ModMeta<'_>, mi: usize) -> bool { std_short_name(m, mi) == Some("par") }
+
+pub(super) fn is_std_pod(m: ModMeta<'_>, mi: usize, name: &str) -> bool {
+    matches!(
+        (std_short_name(m, mi), name),
+        (Some("http"), "Header") | (Some("url"), "Url") | (Some("regex"), "Match" | "Captures")
+        | (Some("regex_ext"), "Op") | (Some("time"), "Instant" | "Dur") | (Some("toml"), "Item" | "Kv")
+        | (Some("tar"), "Entry") | (Some("rand"), "Rng") | (Some("async"), "Step" | "Task")
+        | (Some("sync"), "Job") | (Some("h2"), "Setting" | "Prio") | (Some("hpack"), "Hdr")
+        | (Some("tls"), "RawExt")
+    )
+}
+
+pub(super) fn send_container_args<'a>(types: &'a TypeArena, m: ModMeta<'_>, ty: TyId) -> Option<(&'a str, &'a [TyId])> {
+    let Ty::Struct(sid) = *types.get(ty) else { return None };
+    let (mi, orig, args) = types.structs[sid.0 as usize].generic_origin.as_ref()?;
+    let ok = (orig == "Chan" && args.len() == 1 && std_short_name(m, *mi) == Some("sync"))
+        || (is_par_mod(m, *mi) && matches!(orig.as_str(), "Future" | "Locked" | "Shared" | "SharedLock" | "OneShot" | "VoidJob" | "FnJob" | "JoinBox"));
+    ok.then_some((orig.as_str(), args.as_slice()))
+}
+
+impl Checker<'_> {
+    pub(super) fn resolve_generic_type_node(&mut self, arena: &Arena, ctx: &FnCtx, base: ExprId, type_args: &[TypeExpr], span: Span) -> Option<TyId> {
+        let (module, name) = match arena.get_expr(base).0 {
+            Expr::Ident(n) => (None, n.clone()),
+            Expr::Field { base: mb, name } => { let (_, m) = self.as_mod_prefix(arena, ctx, *mb)?; (Some(m.to_string()), name.clone()) }
+            _ => return None,
+        };
+        Some(self.resolve_type_ctx(ctx, &TypeExpr::Generic { module, name, args: type_args.to_vec() }, span))
+    }
+
+    pub(super) fn infer_call_targs(&mut self, ctx: &mut FnCtx, tparams: &[String], params: &[Param], call: &CallSite<'_>, ret: Option<&TypeExpr>, preset: &mut FxMap<String, TyId>) -> Vec<TyId> {
+        if !call.type_args.is_empty() {
+            return call.type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, call.span)).collect();
+        }
+        let (sr, sp, se, ser, stb) = (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs.clone(), ctx.trust_blocks);
+        let sec = ctx.fn_id.map(|f| self.eff_callees[f.0 as usize].len());
+        (ctx.report, ctx.in_probe) = (false, true);
+        let mut arg_tys = vec![self.types.error; call.args.len()];
+        let mut has_lam = false;
+        for (i, a) in call.args.iter().enumerate() {
+            if matches!(call.arena.get_expr(a.value).0, Expr::Lambda { .. }) { has_lam = true; }
+            else { arg_tys[i] = self.check_expr(call.arena, ctx, a.value, None); }
+        }
+        if has_lam {
+            let inp0 = InferInput { arena: call.arena, tparams, params, args: call.args, arg_tys: &arg_tys, ret_exp: ret.zip(call.expected) };
+            let _ = self.infer_type_args(&inp0, preset);
+            for (i, a) in call.args.iter().enumerate() {
+                if !matches!(call.arena.get_expr(a.value).0, Expr::Lambda { .. }) { continue; }
+                let pidx = a.name.as_ref().and_then(|an| params.iter().position(|p| p.name == *an)).unwrap_or(i);
+                let hint = params.get(pidx).and_then(|p| self.resolve_fnptr_hint(ctx, &p.ty, preset, call.span));
+                arg_tys[i] = self.check_expr(call.arena, ctx, a.value, hint);
+            }
+        }
+        (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs, ctx.trust_blocks) = (sr, sp, se, ser, stb);
+        if let (Some(f), Some(len)) = (ctx.fn_id, sec) { self.eff_callees[f.0 as usize].truncate(len); }
+        let inp = InferInput { arena: call.arena, tparams, params, args: call.args, arg_tys: &arg_tys, ret_exp: ret.zip(call.expected) };
+        self.infer_type_args(&inp, preset)
+    }
+    pub(super) fn check_generic_ref(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, base: ExprId, type_args: &[TypeExpr], as_callee: bool) -> TyId {
+        let span = arena.get_expr(id).1;
+        let resolved: Vec<TyId> = type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, span)).collect();
+        let target = match arena.get_expr(base).0 {
+            Expr::Ident(n) => {
+                if self.generic_fns[ctx.module].contains_key(n) {
+                    Some((ctx.module, n.clone()))
+                } else {
+                    self.resolve_imported_mod(ctx.module, n, span, ctx.report, Self::has_callable)
+                        .ok()
+                        .flatten()
+                        .filter(|&tmi| self.generic_fns[tmi].contains_key(n))
+                        .map(|tmi| (tmi, n.clone()))
+                }
+            }
+            Expr::Field { base: mb, name } => self.as_mod_prefix(arena, ctx, *mb).and_then(|(tmi, _)| {
+                self.generic_fns[tmi].contains_key(name).then(|| (tmi, name.clone()))
+            }),
+            _ => None,
+        };
+        let Some((tmi, name)) = target else {
+            if ctx.report {
+                self.diags.error("E108", span, "generic type arguments require a generic function or type");
+            }
+            return self.types.error;
+        };
+        self.check_privacy(ctx.module, tmi, &name, span, ctx.report);
+        let Some(fid) = self.instantiate_fn(tmi, &name, &resolved, span, ctx.report) else {
+            return self.types.error;
+        };
+        if as_callee {
+            self.record_caller(ctx, fid);
+            if ctx.report { self.expr_res.insert(id, ExprRes::Fn(fid)); }
+            return self.fns[fid.0 as usize].ret;
+        }
+        self.record_call(ctx, fid);
+        let feff = self.fns[fid.0 as usize].effective_effects();
+        ctx.used_effects = ctx.used_effects.union(feff);
+        if ctx.report {
+            let sig = &self.fns[fid.0 as usize];
+            if sig.fallible || !sig.errs.is_empty() {
+                self.diags.error("E116", span, format!("cannot convert fallible function '{}' to function pointer", sig.display_name(&self.types)));
+            }
+            self.expr_res.insert(id, ExprRes::FnVal(fid));
+        }
+        self.fn_ptr_ty(fid)
+    }
+
+    pub(super) fn check_lambda(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, params: &[LambdaParam], body: &[StmtId], expected: Option<TyId>) -> TyId {
+        let span = arena.get_expr(id).1;
+        let (exp_params, exp_ret, exp_clos, exp_fnptr): (Vec<TyId>, Option<TyId>, Option<Effects>, bool) = match expected.map(|t| self.types.get(self.types.unwrap_opts(t)).clone()) {
+            Some(Ty::FnPtr { params: ep, ret: er }) => (ep, (er != NO_TY && er != self.types.error).then_some(er), None, true),
+            Some(Ty::Closure { params: ep, ret: er, effects }) => (ep, (er != NO_TY && er != self.types.error).then_some(er), Some(effects), false),
+            _ => (Vec::new(), None, None, false),
+        };
+        let mut ptys = Vec::with_capacity(params.len());
+        let mut missing = false;
+        for (i, lp) in params.iter().enumerate() {
+            let pt = if let Some(te) = &lp.ty {
+                self.resolve_type_ctx(ctx, te, lp.span)
+            } else if let Some(&et) = exp_params.get(i).filter(|&&t| t != NO_TY && t != self.types.error) {
+                et
+            } else {
+                missing = true;
+                if ctx.report { self.diags.error("E116", lp.span, format!("cannot infer type for lambda parameter '{}'; add a type annotation", lp.name)); }
+                self.types.error
+            };
+            ptys.push(pt);
+        }
+        if missing { return self.types.error; }
+        if !exp_fnptr {
+            let caps = self.find_lambda_captures(arena, ctx, params, body);
+            if exp_clos.is_some() || !caps.is_empty() {
+                return self.check_closure_lambda(arena, ctx, id, params, ptys, body, caps, exp_ret, exp_clos, span);
+            }
+        }
+        if ctx.in_probe {
+            let mut lctx = FnCtx::default();
+            lctx.reset(None, ctx.module, None, false);
+            lctx.in_probe = true;
+            lctx.type_subst = ctx.type_subst.clone();
+            lctx.push_scope();
+            for (lp, &pt) in params.iter().zip(&ptys) { lctx.scopes.push((lp.name.clone(), pt)); }
+            let bt = self.check_block(arena, &mut lctx, body, exp_ret);
+            let rty = exp_ret.unwrap_or(bt);
+            return self.types.fn_ptr(ptys, rty);
+        }
+        let key = (id, ptys.clone());
+        let fid = if let Some(&existing) = self.lambda_fns.get(&key) {
+            existing
+        } else {
+            let fid = FnId(self.fns.len() as u32);
+            let name = format!("__lam_{}", fid.0);
+            let mut lctx = FnCtx::default();
+            lctx.reset(Some(fid), ctx.module, None, false);
+            lctx.type_subst = ctx.type_subst.clone();
+            lctx.push_scope();
+            for (lp, &pt) in params.iter().zip(&ptys) { lctx.scopes.push((lp.name.clone(), pt)); }
+            let sig_params = params.iter().zip(&ptys).map(|(lp, &pt)| (lp.name.clone(), pt, false)).collect();
+            let sig = FnSig {
+                id: fid, module: ctx.module, recv: None, recv_enum: None, name, params: sig_params, defaults: Vec::new(),
+                ret: exp_ret.unwrap_or(self.types.void), ret_inferred: exp_ret.is_none(),
+                fallible: false, errs_explicit: None, errs: ErrSet::new(),
+                declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
+                is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
+                trust_blocks: 0, doc: String::new(), span,
+            };
+            self.fns.push(sig);
+            self.fn_bodies.push((fid, ctx.module, Vec::new(), Vec::new(), body.to_vec()));
+            self.dirty.push(true);
+            self.callers.push(Vec::new());
+            self.eff_callees.push(Vec::new());
+            if !ctx.type_subst.is_empty() { self.fn_type_subst.insert(fid, ctx.type_subst.clone()); }
+            self.lambda_fns.insert(key, fid);
+            let bt = self.check_block(arena, &mut lctx, body, exp_ret);
+            let rty = exp_ret.unwrap_or_else(|| lctx.inferred_ret.unwrap_or(bt));
+            let s = &mut self.fns[fid.0 as usize];
+            s.ret = rty;
+            s.ret_inferred = false;
+            s.inferred_effects = lctx.used_effects;
+            fid
+        };
+        self.record_call(ctx, fid);
+        let feff = self.fns[fid.0 as usize].effective_effects();
+        ctx.used_effects = ctx.used_effects.union(feff);
+        if ctx.report {
+            let sig = &self.fns[fid.0 as usize];
+            if sig.fallible || !sig.errs.is_empty() {
+                self.diags.error("E116", span, "cannot convert fallible lambda to function pointer");
+            }
+            self.expr_res.insert(id, ExprRes::FnVal(fid));
+        }
+        self.fn_ptr_ty(fid)
+    }
+
+    pub(super) fn ensure_iface_methods(&mut self, sid: StructId, iid: IfaceId, span: Span) {
+        if self.types.structs[sid.0 as usize].generic_origin.is_none() { return; }
+        let missing: Vec<String> = self.types.ifaces[iid.0 as usize].methods.iter()
+            .filter(|m| !self.method_map[sid.0 as usize].contains_key(&m.name))
+            .map(|m| m.name.clone())
+            .collect();
+        for mn in missing {
+            let _ = self.lookup_method(sid, &mn, &[], span, false);
+        }
+    }
+
+    pub(super) fn check_par_call_send(&mut self, func: FnId, span: Span, sc: &mut SCtx) {
+        if sc.in_trust || sc.fn_has_mem || sc.skip_send { return; }
+        let sig = &self.fns[func.0 as usize];
+        let mm = self.mod_meta();
+        if !is_par_mod(mm, sig.module) { return; }
+        let base_nm = sig.name.split('$').next().unwrap_or(&sig.name);
+        let check = matches!(base_nm, "go" | "go_void" | "pool_submit" | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot");
+        if !check { return; }
+        let Some(subst) = self.fn_type_subst.get(&func) else { return };
+        let mut tys: Vec<(&str, TyId)> = subst.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        tys.sort_by_key(|(k, _)| *k);
+        let bad: Vec<TyId> = tys.into_iter().map(|(_, t)| t).filter(|&t| !is_send_ty(&self.types, mm, t, &mut Vec::new())).collect();
+        if let Some(bt) = bad.first().copied() && sc.seen_e134.insert((span.file.0, span.start)) {
+            let lbl = base_nm.to_string();
+            let dt = self.types.display(bt);
+            self.diags.error("E134", span, format!("'par.{lbl}' requires a Send type argument, got '{dt}'"));
+        }
+    }
+
+    pub(super) fn intern_tuple(&mut self, elems: &[TyId], span: Span) -> TyId {
+        let sid = if let Some(&id) = self.tuple_map.get(elems) {
+            id
+        } else {
+            let mut name = String::from("__tup");
+            for &e in elems { name.push('$'); name.push_str(&e.0.to_string()); }
+            let id = self.push_struct_shell(0, name, false, None, span);
+            self.types.structs[id.0 as usize].fields = elems.iter().enumerate()
+                .map(|(i, &ty)| StructFieldInfo { name: format!("_{i}"), ty, offset: 0 }).collect();
+            self.tuple_map.insert(elems.to_vec(), id);
+            id
+        };
+        // A forward-declared element can change layout while retaining its type ID.
+        let (mut off, mut max_al) = (0u64, 1u64);
+        for (i, &ty) in elems.iter().enumerate() {
+            let lay = self.types.layout(ty); let al = lay.align.max(1);
+            off = align_up(off, al);
+            self.types.structs[sid.0 as usize].fields[i].offset = off;
+            off = off.saturating_add(lay.size); max_al = max_al.max(al);
+        }
+        self.types.structs[sid.0 as usize].layout = Layout { size: align_up(off, max_al), align: max_al };
+        self.types.intern(Ty::Struct(sid))
+    }
+
+    pub(super) fn check_tuple_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, fields: &[LitField], expected: Option<TyId>, span: Span) -> TyId {
+        let exp_elems: Option<Vec<TyId>> = self.unwrap_exp(expected).and_then(|et| match *self.types.get(et) {
+            Ty::Struct(sid) if self.types.structs[sid.0 as usize].name.starts_with("__tup$") && self.types.structs[sid.0 as usize].fields.len() == fields.len() => {
+                Some(self.types.structs[sid.0 as usize].fields.iter().map(|f| f.ty).collect())
+            }
+            _ => None,
+        });
+        let mut tys = Vec::with_capacity(fields.len());
+        for (i, lf) in fields.iter().enumerate() {
+            let exp_i = exp_elems.as_ref().and_then(|v| v.get(i).copied());
+            let vt = self.check_expr(arena, ctx, lf.value, exp_i);
+            let fty = if let Some(et) = exp_i {
+                self.check_compat_expr(ctx, lf.value, vt, et, arena.get_expr(lf.value).1);
+                et
+            } else { vt };
+            tys.push(fty);
+        }
+        self.intern_tuple(&tys, span)
+    }
+
+    pub(super) fn check_unpack(&mut self, arena: &Arena, ctx: &mut FnCtx, names: &[String], value: ExprId, span: Span) {
+        let vt = self.check_expr(arena, ctx, value, None);
+        let elems: Vec<TyId> = match *self.types.get(vt) {
+            Ty::Struct(sid) if self.types.structs[sid.0 as usize].name.starts_with("__tup$") => {
+                self.types.structs[sid.0 as usize].fields.iter().map(|f| f.ty).collect()
+            }
+            _ => {
+                if ctx.report && vt != self.types.error {
+                    self.diags.error("E116", span, format!("cannot unpack non-tuple type '{}'", self.types.display(vt)));
+                }
+                vec![self.types.error; names.len()]
+            }
+        };
+        if ctx.report && elems.len() != names.len() && vt != self.types.error {
+            self.diags.error("E116", span, format!("tuple unpack expects {} binding(s), got {}", elems.len(), names.len()));
+        }
+        for (i, nm) in names.iter().enumerate() {
+            if nm == "_" { continue; }
+            let ft = elems.get(i).copied().unwrap_or(self.types.error);
+            if let Some(prev) = ctx.lookup(nm) {
+                if ctx.report && prev != self.types.error && ft != self.types.error && !self.types.can_widen(ft, prev) {
+                    self.diags.error("E116", span, format!("type mismatch unpacking '{nm}': expected '{}', got '{}'", self.types.display(prev), self.types.display(ft)));
+                }
+            } else {
+                ctx.define(nm, ft);
+            }
+        }
+    }
+
+    pub(super) fn check_opt_try(&mut self, ctx: &mut FnCtx, id: ExprId, it: TyId, span: Span) -> TyId {
+        let Ty::Opt(inner_ty) = *self.types.get(it) else { return it };
+        let ok = ctx.fn_id.is_some_and(|fid| {
+            let s = &self.fns[fid.0 as usize];
+            !s.is_test && matches!(self.types.get(s.ret), Ty::Opt(_))
+        });
+        if !ok {
+            if ctx.report {
+                let rdisp = ctx.fn_id.map_or_else(|| "void".into(), |fid| self.types.display(self.fns[fid.0 as usize].ret));
+                self.diags.error("E116", span, format!("cannot use '?' on optional type in function returning '{rdisp}'"));
+            }
+            return inner_ty;
+        }
+        if ctx.report { self.expr_res.insert(id, ExprRes::OptTry); }
+        inner_ty
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State, fe: &mut u64) {
+        let pa = self.is_param_alias_expr(arena, value, sum, sc, st);
+        let esc = self.safety_expr(arena, value, sum, sc, st, false, true);
+        let own = self.expr_owners(arena, value, sum, sc, st);
+        let vt = self.expr_ty[value.0 as usize];
+        let elems: Vec<TyId> = match *self.types.get(vt) {
+            Ty::Struct(stid) => self.types.structs[stid.0 as usize].fields.iter().map(|f| f.ty).collect(),
+            _ => Vec::new(),
+        };
+        for (i, nm) in names.iter().enumerate() {
+            if nm == "_" { continue; }
+            let ft = elems.get(i).copied().unwrap_or(NO_TY);
+            let f_esc = ft != NO_TY && super::safety_util::is_escape_ty(&self.types, ft, &mut Vec::new());
+            if let Some(vid) = sc.lookup(nm) {
+                if st.raii.contains(&vid) || st.deferred.contains(&vid) {
+                    self.emit_e123(sc, value, span, format!("cannot reassign '{nm}' while managed by 'use'/'defer'"));
+                }
+                self.invalidate_owner(sc, st, vid, Some(vid), value.0 | (1 << 30), span);
+                if ft != NO_TY { self.check_chan_send(ft, span, sc); self.track_owned_local(vid, nm, ft, span, sum, sc); }
+                st.bind(vid, esc && f_esc, pa && f_esc, if f_esc { own.clone() } else { Default::default() });
+                if f_esc { self.bind_globals(arena, vid, value, sc, st); }
+            } else {
+                let vid = sc.def_var((4, sid.0.wrapping_mul(64).wrapping_add(i as u32)), nm);
+                if ft != NO_TY {
+                    *fe = fe.saturating_add(self.types.layout(ft).size.max(1));
+                    self.check_chan_send(ft, span, sc);
+                    self.track_owned_local(vid, nm, ft, span, sum, sc);
+                }
+                st.bind(vid, esc && f_esc, pa && f_esc, if f_esc { own.clone() } else { Default::default() });
+                if f_esc { self.bind_globals(arena, vid, value, sc, st); }
+            }
+        }
+    }
+
+    pub(super) fn register_method_decl(&mut self, mi: usize, rn: &str, f: &FnDecl) {
+        if self.generic_structs[mi].get(rn).is_some_and(|g| g.fields.iter().any(|fd| fd.name == f.name))
+            || self.struct_map[mi].get(rn).is_some_and(|&sid| self.types.structs[sid.0 as usize].fields.iter().any(|fd| fd.name == f.name))
+        {
+            self.diags.error("E116", f.span, format!("method '{rn}.{}' conflicts with field of the same name", f.name)); return;
+        }
+        if self.generic_enums[mi].get(rn).is_some_and(|g| g.variants.iter().any(|v| v.name == f.name))
+            || self.enum_map[mi].get(rn).is_some_and(|&eid| self.types.enums[eid.0 as usize].variants.iter().any(|v| v.name == f.name))
+        {
+            self.diags.error("E116", f.span, format!("method '{rn}.{}' conflicts with variant of the same name", f.name)); return;
+        }
+        let is_gen_recv = !f.recv_type_params.is_empty() || self.generic_structs[mi].contains_key(rn) || self.generic_enums[mi].contains_key(rn);
+        if is_gen_recv || !f.type_params.is_empty() {
+            if !is_gen_recv && !self.struct_map[mi].contains_key(rn) && !self.enum_map[mi].contains_key(rn) {
+                self.diags.error("E100", f.span, format!("unknown receiver type '{rn}'"));
+            } else { self.generic_methods.insert((mi, rn.to_string(), f.name.clone()), f.clone()); }
+            return;
+        }
+        let id = FnId(self.fns.len() as u32);
+        if let Some(&sid) = self.struct_map[mi].get(rn) {
+            let sig = self.build_fn_sig(id, mi, Some(sid), f.name.clone(), f, None);
+            self.method_map[sid.0 as usize].insert(f.name.clone(), id);
+            self.fns.push(sig); self.fn_bodies.push((id, mi, f.reqs.clone(), f.ens.clone(), f.body.clone()));
+        } else if let Some(&eid) = self.enum_map[mi].get(rn) {
+            let mut sig = self.build_fn_sig(id, mi, None, f.name.clone(), f, None);
+            sig.recv_enum = Some(eid);
+            self.enum_method_map.insert((eid, f.name.clone()), id);
+            self.fns.push(sig); self.fn_bodies.push((id, mi, f.reqs.clone(), f.ens.clone(), f.body.clone()));
+        } else { self.diags.error("E100", f.span, format!("unknown receiver type '{rn}'")); }
+    }
+
+    pub(super) fn lookup_enum_method(&mut self, eid: EnumId, name: &str, extra_args: &[TyId], span: Span, report: bool) -> Option<FnId> {
+        self.mono_limit_hit = false;
+        if extra_args.is_empty() && let Some(&fid) = self.enum_method_map.get(&(eid, name.to_string())) { return Some(fid); }
+        if self.generic_methods.is_empty() { return None; }
+        let (tmod, tname, rargs) = match &self.types.enums[eid.0 as usize].generic_origin {
+            Some(o) => o.clone(),
+            None => (self.types.enums[eid.0 as usize].module, self.types.enums[eid.0 as usize].name.clone(), Vec::new()),
+        };
+        let tmpl = self.generic_methods.get(&(tmod, tname.clone(), name.to_string()))?.clone();
+        let rparams = if tmpl.recv_type_params.is_empty() && !rargs.is_empty() {
+            self.generic_enums[tmod].get(&tname).map_or_else(Vec::new, |g| g.type_params.clone())
+        } else { tmpl.recv_type_params.clone() };
+        let extra = self.pad_type_args(name, &tmpl.type_params, extra_args, span, report);
+        let key = (eid, name.to_string(), extra.clone());
+        if let Some(&fid) = self.mono_enum_methods.get(&key) { return Some(fid); }
+        if !self.check_mono_limit(&rargs, span, report) || !self.check_mono_limit(&extra, span, report) { return None; }
+        let mangled = if extra.is_empty() { name.to_string() } else { self.try_mangle(name, &extra, span, report)? };
+        let mut subst = Self::make_subst(&rparams, &rargs);
+        subst.extend(Self::make_subst(&tmpl.type_params, &extra));
+        let fid = FnId(self.fns.len() as u32);
+        self.mono_enum_methods.insert(key, fid);
+        if extra.is_empty() { self.enum_method_map.insert((eid, name.to_string()), fid); }
+        self.push_mono_fn(fid, tmod, None, mangled, &tmpl, subst);
+        self.fns[fid.0 as usize].recv_enum = Some(eid);
+        Some(fid)
+    }
+
+    pub(super) fn try_enum_method_call(&mut self, ctx: &mut FnCtx, recv: Option<ExprId>, eid: EnumId, name: &str, call: &super::call::CallSite<'_>) -> Option<TyId> {
+        let fid = if call.type_args.is_empty() && let Some(&f) = self.enum_method_map.get(&(eid, name.to_string())) { f }
+        else if !call.type_args.is_empty() {
+            let extra: Vec<TyId> = call.type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, call.span)).collect();
+            match self.lookup_enum_method(eid, name, &extra, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| { self.check_args_untyped(ctx, call); self.types.error }) }
+        } else {
+            if self.generic_methods.is_empty() { return None; }
+            let (tmod, tname, rargs) = match &self.types.enums[eid.0 as usize].generic_origin {
+                Some(o) => o.clone(),
+                None => (self.types.enums[eid.0 as usize].module, self.types.enums[eid.0 as usize].name.clone(), Vec::new()),
+            };
+            let tmpl = self.generic_methods.get(&(tmod, tname.clone(), name.to_string()))?.clone();
+            let inferred = if tmpl.type_params.is_empty() { Vec::new() } else {
+                let rps = if tmpl.recv_type_params.is_empty() && !rargs.is_empty() { self.generic_enums[tmod].get(&tname).map_or_else(Vec::new, |g| g.type_params.clone()) } else { tmpl.recv_type_params.clone() };
+                let mut preset = Self::make_subst(&rps, &rargs);
+                self.infer_call_targs(ctx, &tmpl.type_params, &tmpl.params, call, tmpl.ret.as_ref(), &mut preset)
+            };
+            match self.lookup_enum_method(eid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| { self.check_args_untyped(ctx, call); self.types.error }) }
+        };
+        let emod = self.types.enums[eid.0 as usize].module;
+        self.check_privacy(ctx.module, emod, name, call.span, ctx.report);
+        if ctx.report {
+            let res = recv.map_or(ExprRes::Fn(fid), |r| ExprRes::MethodCall { recv: r, func: fid });
+            self.expr_res.insert(call.callee, res.clone());
+            self.expr_res.insert(call.id, res);
+        }
+        Some(self.finish_fn_call(ctx, fid, call))
+    }
+
+    pub(super) fn lookup_close_fn(&mut self, ty: TyId, span: Span, report: bool) -> Option<FnId> {
+        let cf = match *self.types.get(ty) {
+            Ty::Struct(sid) => self.lookup_method(sid, "close", &[], span, report),
+            Ty::Enum(eid) => self.lookup_enum_method(eid, "close", &[], span, report),
+            _ => None,
+        }?;
+        self.fns[cf.0 as usize].params.is_empty().then_some(cf)
+    }
+
+    pub(super) fn check_drop_val(&mut self, ctx: &mut FnCtx, call: &super::call::CallSite<'_>) -> TyId {
+        self.check_arity(ctx, "drop_val", 1, call.args.len(), call.span);
+        let mut cfid = None;
+        if let Some(a0) = call.args.first() {
+            let pt = self.check_expr(call.arena, ctx, a0.value, None);
+            match *self.types.get(pt) {
+                Ty::Ptr { is_const: true, .. } if ctx.report => self.diags.error("E114", call.arena.get_expr(a0.value).1, "'drop_val' requires a mutable pointer"),
+                Ty::Ptr { is_const: false, inner } => if let Some(cf) = self.lookup_close_fn(inner, call.span, ctx.report) {
+                    cfid = Some(cf);
+                    self.apply_close(ctx, cf, call.span, true);
+                },
+                _ if ctx.report && pt != self.types.error => self.diags.error("E116", call.arena.get_expr(a0.value).1, format!("'drop_val' expects '*T', got '{}'", self.types.display(pt))),
+                _ => {}
+            }
+        }
+        for a in call.args.iter().skip(1) { self.check_expr(call.arena, ctx, a.value, None); }
+        if ctx.report { self.expr_res.insert(call.id, ExprRes::Builtin(Builtin::DropVal(cfid))); }
+        self.types.void
+    }
+}

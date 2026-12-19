@@ -1,0 +1,500 @@
+use crate::ast::{
+    Decl, EnumVariant, ErrSetExpr, ExprId, FieldDecl, FnDecl, IfaceMethod, ImportDecl, ImportItems, Param,
+    StmtId, TypeExpr,
+};
+use crate::lexer::TokKind;
+use crate::span::Span;
+
+use super::{BLOCK_OPTS, ITEMS_OPTS, Parser};
+
+fn default_uint() -> TypeExpr {
+    TypeExpr::Named("uint".into())
+}
+
+fn drain_typed<T>(
+    pending: &mut Vec<(String, bool, Span)>,
+    ty: TypeExpr,
+    out: &mut Vec<T>,
+    mut mk: impl FnMut(String, TypeExpr, bool, Span) -> T,
+) {
+    for (name, flag, span) in pending.drain(..) {
+        out.push(mk(name, ty.clone(), flag, span));
+    }
+}
+
+fn mk_field(name: String, ty: TypeExpr, _: bool, span: Span) -> FieldDecl {
+    FieldDecl { name, ty, span }
+}
+
+fn mk_param(name: String, ty: TypeExpr, use_fields: bool, span: Span) -> Param {
+    Param { name, ty, use_fields, default: None, span }
+}
+
+impl Parser<'_> {
+    pub(super) fn parse_import(&mut self) -> ImportDecl {
+        let start = self.bump().span;
+        let path = if let TokKind::Str(b) = &self.cur().kind {
+            let s = String::from_utf8_lossy(b).into_owned();
+            self.bump();
+            s
+        } else {
+            let (mut p, _) = self.expect_ident("module path");
+            while self.eat(&TokKind::Slash) {
+                p.push('/');
+                p.push_str(&self.expect_ident("module path segment").0);
+            }
+            p
+        };
+        let (alias, items) = if self.eat(&TokKind::Dot) {
+            self.expect(&TokKind::Star, "`*`");
+            (None, ImportItems::All)
+        } else if self.eat(&TokKind::Colon) {
+            let mut list = vec![self.expect_ident("imported symbol")];
+            while self.eat(&TokKind::Comma) && !self.at_stmt_end() {
+                list.push(self.expect_ident("imported symbol"));
+            }
+            (None, ImportItems::List(list))
+        } else {
+            (self.eat(&TokKind::As).then(|| self.expect_ident("import alias").0), ImportItems::None)
+        };
+        ImportDecl { path, alias, items, span: self.span_from(start) }
+    }
+
+    pub(super) fn parse_decl(&mut self, doc: String) -> Option<Decl> {
+        let start = self.cur().span;
+        self.eat(&TokKind::Pub);
+        match &self.cur().kind {
+            TokKind::Test => Some(self.parse_test(start)),
+            TokKind::Enum => Some(self.parse_enum(start, doc)),
+            TokKind::Iface => Some(self.parse_iface(start, doc)),
+            TokKind::Type => Some(self.parse_err_alias(start, doc)),
+            TokKind::Packed => {
+                self.bump();
+                self.eat(&TokKind::Struct);
+                Some(self.parse_struct(start, true, doc))
+            }
+            TokKind::Struct => {
+                self.bump();
+                Some(self.parse_struct(start, false, doc))
+            }
+            TokKind::Const => {
+                self.bump();
+                Some(self.parse_const(start, doc))
+            }
+            TokKind::Mut => {
+                self.bump();
+                Some(self.parse_global(start, doc))
+            }
+            TokKind::Extern => {
+                self.bump();
+                Some(self.parse_extern(start, doc))
+            }
+            TokKind::Fn => {
+                self.bump();
+                let fallible = self.eat(&TokKind::Bang);
+                Some(Decl::Fn(self.parse_fn(start, fallible, doc)))
+            }
+            TokKind::Bang => {
+                self.bump();
+                Some(Decl::Fn(self.parse_fn(start, true, doc)))
+            }
+            TokKind::Ident(_) => {
+                if self.is_fn_decl() {
+                    Some(Decl::Fn(self.parse_fn(start, false, doc)))
+                } else {
+                    Some(self.parse_const(start, doc))
+                }
+            }
+            _ => {
+                self.diags.error("E012", start, format!("unexpected token at top level: {:?}", self.cur().kind));
+                self.bump();
+                self.recover_line();
+                None
+            }
+        }
+    }
+
+    fn is_fn_decl(&mut self) -> bool {
+        let mark = self.save();
+        self.bump();
+        self.skip_type_param_list();
+        let ok = if self.at(&TokKind::LParen) {
+            true
+        } else if self.eat(&TokKind::Dot) && self.at_member_ident() {
+            self.bump();
+            self.skip_type_param_list();
+            self.at(&TokKind::LParen)
+        } else {
+            false
+        };
+        self.restore(mark);
+        ok
+    }
+
+    fn skip_type_param_list(&mut self) {
+        let mark = self.save();
+        if !self.eat(&TokKind::Lt) {
+            return;
+        }
+        let mut count = 0usize;
+        while self.at_ident() {
+            self.bump();
+            count += 1;
+            if !self.eat(&TokKind::Comma) {
+                break;
+            }
+        }
+        if count == 0 || !self.eat(&TokKind::Gt) {
+            self.restore(mark);
+        }
+    }
+
+    fn parse_type_params(&mut self) -> Vec<String> {
+        if !self.eat(&TokKind::Lt) { return Vec::new(); }
+        let out = self.parse_csv(&TokKind::Gt, |p| { let (tp, _) = p.expect_ident("type parameter"); (!tp.is_empty()).then_some(tp) });
+        self.expect(&TokKind::Gt, "`>`");
+        out
+    }
+
+    fn parse_test(&mut self, start: Span) -> Decl {
+        self.bump();
+        let name = if let TokKind::Str(b) = &self.cur().kind {
+            let s = String::from_utf8_lossy(b).into_owned();
+            self.bump();
+            s
+        } else {
+            self.diags.error("E013", self.cur().span, "expected test name string");
+            "unnamed".into()
+        };
+        let body = self.parse_block();
+        Decl::Test { name, body, span: self.span_from(start) }
+    }
+
+    fn parse_enum(&mut self, start: Span, doc: String) -> Decl {
+        self.bump();
+        let (name, _) = self.expect_ident("enum name");
+        let type_params = self.parse_type_params();
+        let variants = self.parse_framed(ITEMS_OPTS, Self::parse_enum_variant);
+        Decl::Enum { name, type_params, variants, doc, span: self.span_from(start) }
+    }
+
+    fn parse_enum_variant(&mut self) -> Option<EnumVariant> {
+        if !self.at_ident() {
+            self.expect_ident("enum variant");
+            return None;
+        }
+        let (name, vsp) = self.expect_ident("enum variant");
+        let mut fields = Vec::new();
+        if self.eat(&TokKind::LParen) {
+            while !matches!(self.cur().kind, TokKind::RParen | TokKind::Eof) {
+                let before = self.pos;
+                if self.starts_explicit_type()
+                    && !(self.at_ident() && self.peek(1).kind == TokKind::Colon)
+                {
+                    let fsp = self.cur().span;
+                    let ty = self.parse_type();
+                    fields.push(FieldDecl { name: format!("_{}", fields.len()), ty, span: self.span_from(fsp) });
+                    self.eat(&TokKind::Comma);
+                } else {
+                    self.parse_field_group(&mut fields, true);
+                }
+                if self.pos == before {
+                    self.bump();
+                }
+            }
+            self.expect(&TokKind::RParen, "`)`");
+        }
+        Some(EnumVariant { name, fields, span: self.span_from(vsp) })
+    }
+
+    fn parse_iface(&mut self, start: Span, doc: String) -> Decl {
+        self.bump();
+        let (name, _) = self.expect_ident("interface name");
+        let methods = self.parse_framed(ITEMS_OPTS, Self::parse_iface_method);
+        Decl::Iface { name, methods, doc, span: self.span_from(start) }
+    }
+
+    fn parse_iface_method(&mut self) -> Option<IfaceMethod> {
+        let msp = self.cur().span;
+        self.eat(&TokKind::Fn);
+        let prefix_bang = self.eat(&TokKind::Bang);
+        if !self.at_member_ident() {
+            self.diags.error("E019", msp, format!("expected interface method name, found {:?}", self.cur().kind));
+            return None;
+        }
+        let (name, _) = self.expect_member_ident("interface method name");
+        let params = self.parse_paren_params(false);
+        let ret = self.parse_opt_ret();
+        let suffix_bang = self.eat(&TokKind::Bang);
+        if suffix_bang && self.at_ident() {
+            let _ = self.parse_err_set();
+        }
+        let effects = self.parse_effects();
+        if prefix_bang || suffix_bang {
+            self.diags.error("E019", msp, "fallible methods are not allowed in `iface` declarations");
+        }
+        Some(IfaceMethod { name, params, ret, effects, span: self.span_from(msp) })
+    }
+
+    fn parse_err_alias(&mut self, start: Span, doc: String) -> Decl {
+        self.bump();
+        let (name, _) = self.expect_ident("error alias name");
+        self.expect(&TokKind::Eq, "`=`");
+        let expr = self.parse_err_set();
+        Decl::ErrAlias { name, expr, doc, span: self.span_from(start) }
+    }
+
+    fn parse_err_set(&mut self) -> ErrSetExpr {
+        let (mut add, mut sub) = (Vec::new(), Vec::new());
+        let (first, _) = self.expect_ident("error tag");
+        if !first.is_empty() {
+            add.push(first);
+        }
+        loop {
+            let dst = if self.eat(&TokKind::Pipe) {
+                &mut add
+            } else if self.eat(&TokKind::Minus) {
+                &mut sub
+            } else {
+                break;
+            };
+            let (t, _) = self.expect_ident("error tag");
+            if !t.is_empty() {
+                dst.push(t);
+            }
+        }
+        ErrSetExpr { add, sub }
+    }
+
+    fn parse_opt_decl_type(&mut self) -> Option<TypeExpr> {
+        if self.eat(&TokKind::Colon) || (!self.at(&TokKind::Eq) && !self.at_stmt_end()) {
+            Some(self.parse_type())
+        } else {
+            None
+        }
+    }
+
+    fn parse_const(&mut self, start: Span, doc: String) -> Decl {
+        let (name, _) = self.expect_ident("constant name");
+        let ty = self.parse_opt_decl_type();
+        self.expect(&TokKind::Eq, "`=`");
+        let value = self.parse_expr();
+        Decl::Const { name, ty, value, doc, span: self.span_from(start) }
+    }
+
+    fn parse_global(&mut self, start: Span, doc: String) -> Decl {
+        let (name, _) = self.expect_ident("global name");
+        let ty = self.parse_opt_decl_type();
+        let value = self.eat(&TokKind::Eq).then(|| self.parse_expr());
+        Decl::Global { name, ty, value, doc, span: self.span_from(start) }
+    }
+
+    fn parse_extern(&mut self, start: Span, doc: String) -> Decl {
+        self.eat(&TokKind::Fn);
+        let link_name = if let TokKind::Str(b) = &self.cur().kind {
+            let s = String::from_utf8_lossy(b).into_owned();
+            self.bump();
+            Some(s)
+        } else {
+            None
+        };
+        let (name, _) = self.expect_ident("extern function name");
+        let params = self.parse_paren_params(false);
+        let ret = self.parse_opt_ret();
+        let effects = self.parse_effects();
+        let (reqs, ens) = self.parse_contracts(false);
+        Decl::ExternFn { name, link_name, params, ret, effects, reqs, ens, doc, span: self.span_from(start) }
+    }
+
+    fn parse_struct(&mut self, start: Span, packed: bool, doc: String) -> Decl {
+        let (name, _) = self.expect_ident("struct name");
+        let type_params = self.parse_type_params();
+        let mut fields = Vec::new();
+        self.parse_framed(ITEMS_OPTS, |p| {
+            p.parse_field_group(&mut fields, false);
+            None::<()>
+        });
+        Decl::Struct { name, type_params, packed, fields, doc, span: self.span_from(start) }
+    }
+
+    /// Parses `a b c` (default uint), `a b c u16`, `a: u16`, `ident byte[16]`, or `p *Task`.
+    fn parse_field_group(&mut self, out: &mut Vec<FieldDecl>, stop_at_rparen: bool) {
+        let mut pending = Vec::new();
+        while !self.at_stmt_end()
+            && !self.at(&TokKind::RBrace)
+            && !(stop_at_rparen && self.at(&TokKind::RParen))
+        {
+            if !pending.is_empty() && (self.eat(&TokKind::Colon) || self.starts_explicit_type()) {
+                let ty = self.parse_type();
+                drain_typed(&mut pending, ty, out, mk_field);
+                self.eat(&TokKind::Comma);
+                return;
+            }
+            if self.at_ident() {
+                let (n, sp) = self.expect_ident("field name");
+                pending.push((n, false, sp));
+                self.eat(&TokKind::Comma);
+            } else {
+                if pending.is_empty() {
+                    self.diags.error("E011", self.cur().span, format!("expected field name, found {:?}", self.cur().kind));
+                }
+                break;
+            }
+        }
+        drain_typed(&mut pending, default_uint(), out, mk_field);
+    }
+
+    pub(super) fn parse_opt_ret(&mut self) -> Option<TypeExpr> {
+        let arrow = self.eat(&TokKind::Arrow);
+        (arrow || self.starts_explicit_type()).then(|| self.parse_type())
+    }
+
+    fn parse_effects(&mut self) -> Vec<String> {
+        let mut effects = Vec::new();
+        if self.eat(&TokKind::Uses) {
+            while self.at_ident() && !self.at_req_kw(false) && self.peek(1).kind != TokKind::LParen {
+                effects.push(self.expect_ident("effect name").0);
+                self.eat(&TokKind::Comma);
+            }
+        }
+        effects
+    }
+
+    fn at_req_kw(&self, in_body: bool) -> bool {
+        if !matches!(&self.cur().kind, TokKind::Ident(s) if s == "req") { return false; }
+        if !in_body { return true; }
+        match &self.peek(1).kind {
+            TokKind::Ident(s) => !crate::types::is_scalar_type_name(s) && !super::is_upper_ident(s),
+            TokKind::Int(_) | TokKind::Float(_) | TokKind::Char(_) | TokKind::Str(_)
+            | TokKind::True | TokKind::False | TokKind::None | TokKind::Bang | TokKind::Tilde => true,
+            TokKind::LParen => self.peek(1).ws_before,
+            TokKind::Star => !self.peek(2).ws_before,
+            _ => false,
+        }
+    }
+
+    fn parse_contracts(&mut self, skip_nl: bool) -> (Vec<ExprId>, Vec<ExprId>) {
+        let (mut reqs, mut ens) = (Vec::new(), Vec::new());
+        while self.at_req_kw(false) || self.at(&TokKind::Ens) {
+            let is_req = self.at_req_kw(false);
+            self.bump();
+            let e = self.parse_expr();
+            (if is_req { &mut reqs } else { &mut ens }).push(e);
+            if skip_nl {
+                self.skip_nl();
+            }
+        }
+        (reqs, ens)
+    }
+
+    fn parse_fn(&mut self, start: Span, mut fallible: bool, doc: String) -> FnDecl {
+        let (first, _) = self.expect_ident("function name");
+        let first_tp = self.parse_type_params();
+        let (recv, recv_type_params, name, type_params) = if self.eat(&TokKind::Dot) {
+            let (m, _) = self.expect_member_ident("method name");
+            (Some(first), first_tp, m, self.parse_type_params())
+        } else {
+            (None, Vec::new(), first, first_tp)
+        };
+        let params = self.parse_paren_params(true);
+        let ret = self.parse_opt_ret();
+        let mut err_set = None;
+        if self.eat(&TokKind::Bang) {
+            fallible = true;
+            if self.at_ident() {
+                err_set = Some(self.parse_err_set());
+            }
+        }
+        let err_at = self.prev_span.end;
+        let effects = self.parse_effects();
+        let header_ends = (err_at, self.prev_span.end);
+        let (mut reqs, mut ens) = self.parse_contracts(true);
+        let body = if self.at(&TokKind::Match) {
+            let msp = self.cur().span;
+            vec![self.parse_match(msp)]
+        } else {
+            self.parse_fn_body(&mut reqs, &mut ens)
+        };
+        FnDecl {
+            recv, recv_type_params,
+            name,
+            type_params,
+            fallible,
+            params,
+            ret,
+            err_set, header_ends,
+            effects,
+            reqs,
+            ens,
+            body,
+            doc,
+            span: self.span_from(start),
+        }
+    }
+
+    fn parse_fn_body(&mut self, reqs: &mut Vec<ExprId>, ens: &mut Vec<ExprId>) -> Vec<StmtId> {
+        let mut started = false;
+        self.with_flags(false, false, |p| {
+            p.parse_framed(BLOCK_OPTS, |p| {
+                if !started && p.at_req_kw(true) {
+                    p.bump();
+                    reqs.push(p.parse_expr());
+                    return None;
+                }
+                if !started && p.eat(&TokKind::Ens) {
+                    ens.push(p.parse_expr());
+                    return None;
+                }
+                started = true;
+                Some(p.parse_stmt())
+            })
+        })
+    }
+
+    fn maybe_parse_default(&mut self, allow: bool, out: &mut [Param]) {
+        if allow && self.eat(&TokKind::Eq) {
+            let start = self.cur().span;
+            let def = self.with_flags(true, false, Self::parse_expr);
+            self.arena.exprs[def.0 as usize].1 = self.span_from(start);
+            if let Some(p) = out.last_mut() { p.default = Some(def); }
+        }
+    }
+
+    fn parse_paren_params(&mut self, allow_defaults: bool) -> Vec<Param> {
+        self.expect(&TokKind::LParen, "`(`");
+        let mut out = Vec::new();
+        let mut pending = Vec::new();
+        while !matches!(self.cur().kind, TokKind::RParen | TokKind::Eof) {
+            let use_fields = self.eat(&TokKind::Use);
+            if use_fields && !pending.is_empty() {
+                drain_typed(&mut pending, default_uint(), &mut out, mk_param);
+            }
+            if !pending.is_empty() && !use_fields && (self.eat(&TokKind::Colon) || self.starts_explicit_type()) {
+                let ty = self.parse_type();
+                drain_typed(&mut pending, ty, &mut out, mk_param);
+                self.maybe_parse_default(allow_defaults, &mut out);
+                self.eat(&TokKind::Comma);
+                continue;
+            }
+            if self.at_ident() {
+                let (n, sp) = self.expect_ident("parameter name");
+                pending.push((n, use_fields, sp));
+                if self.eat(&TokKind::Colon) || self.starts_explicit_type() {
+                    let ty = self.parse_type();
+                    drain_typed(&mut pending, ty, &mut out, mk_param);
+                    self.maybe_parse_default(allow_defaults, &mut out);
+                } else if allow_defaults && self.at(&TokKind::Eq) {
+                    drain_typed(&mut pending, default_uint(), &mut out, mk_param);
+                    self.maybe_parse_default(true, &mut out);
+                }
+                self.eat(&TokKind::Comma);
+            } else {
+                self.diags.error("E014", self.cur().span, format!("unexpected token in parameter list: {:?}", self.cur().kind));
+                self.bump();
+            }
+        }
+        drain_typed(&mut pending, default_uint(), &mut out, mk_param);
+        self.expect(&TokKind::RParen, "`)`");
+        out
+    }
+}

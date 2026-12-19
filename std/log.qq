@@ -1,0 +1,88 @@
+/// Agent-first structured NDJSON runtime logger (one compact JSON line per event)
+/// with level filtering, RFC 8259 JSON escaping, and short-write handling.
+
+import std/json
+import std/str
+
+const DEBUG = 0
+const INFO = 1
+const WARN = 2
+const ERR = 3
+const OFF = 4
+
+mut _min_lvl = DEBUG
+
+/// Sets/gets the global minimum log level (`DEBUG`..`OFF`).
+set_level(lvl uint) uses mem { _min_lvl=lvl }
+get_level() uint uses mem: _min_lvl
+enabled(lvl uint) bool uses mem: lvl>=_min_lvl&&_min_lvl<OFF
+
+level_name(lvl uint) str:
+ if lvl==DEBUG: "debug" elif lvl==INFO: "info" elif lvl==WARN: "warn" elif lvl==ERR: "err" else: "off"
+
+parse_level(s str) ?uint:
+ if str.eq_ignore_ascii(s,"debug"): return DEBUG
+ if str.eq_ignore_ascii(s,"info"): return INFO
+ if str.eq_ignore_ascii(s,"warn")||str.eq_ignore_ascii(s,"warning"): return WARN
+ if str.eq_ignore_ascii(s,"err")||str.eq_ignore_ascii(s,"error"): return ERR
+ if str.eq_ignore_ascii(s,"off"): return OFF
+ none
+
+struct Event: buf str.Buf
+
+_key(b *str.Buf,k str) uses alloc mem { b.push_byte(','); json.push_str(b,k); b.push_byte(':') }
+
+/// Begin a structured log event with monotonic timestamp, level, and message.
+event(lvl,msg str) Event uses alloc io mem:
+ b=str.buf_with_cap(128)
+ b.push("{\"ts\":"); b.push_u64(clock_ns())
+ b.push(",\"lvl\":"); json.push_str(&b,lvl)
+ b.push(",\"msg\":"); json.push_str(&b,msg)
+ Event{buf=b}
+
+Event.ks(k,v str) uses alloc mem { _key(&buf,k); json.push_str(&buf,v) }
+Event.ku(k str,v uint) uses alloc mem { _key(&buf,k); buf.push_u64(v) }
+Event.kb(k str,v bool) uses alloc mem { _key(&buf,k); buf.push(if v: "true" else: "false") }
+Event.ki(k str,v int) uses alloc mem { _key(&buf,k); buf.push_i64(v) }
+Event.kf(k str,v f64) uses alloc mem:
+ _key(&buf,k)
+ if v-v!=0.0: buf.push("null") else: buf.push_f64(v)
+
+Event.close() uses alloc: buf.close()
+
+Event.emit_fd(fd int) uses alloc io mem:
+ if buf.len==0 { buf.close(); return }
+ buf.push("}\n"); s=buf.as_str()
+ if fd>=0:
+  off=0
+  while off<s.len:
+   r=write_fd(fd as uint,(s.ptr as uint+off) as const *byte,s.len-off)
+   if r<=0||(r as uint)>s.len-off: break
+   off+=r as uint
+ buf.close()
+
+Event.emit() uses alloc io mem: emit_fd(2)
+debug(msg str) uses alloc io mem { if enabled(DEBUG) { e=event("debug",msg); e.emit() } }
+info(msg str) uses alloc io mem { if enabled(INFO) { e=event("info",msg); e.emit() } }
+warn(msg str) uses alloc io mem { if enabled(WARN) { e=event("warn",msg); e.emit() } }
+err(msg str) uses alloc io mem { if enabled(ERR) { e=event("err",msg); e.emit() } }
+
+test "log NDJSON escaping, non-finite floats, and level filtering":
+ e=event("info","a\x08b\x0cc\"d\\e\nf\rg\th\x01")
+ imin=(0x8000_0000_0000_0000) as int
+ e.ks("k","\x08\x0c"); e.ku("u",7); e.ki("i",-3); e.ki("mn",imin); e.kb("b",true)
+ e.kf("f",1.5); e.kf("nf",0.0/0.0); e.kf("inf",1.0/0.0)
+ e.buf.push_byte('}'); s=e.buf.as_str()
+ assert(json.validate(s))
+ assert(str.ends_with(s,",\"lvl\":\"info\",\"msg\":\"a\\bb\\fc\\\"d\\\\e\\nf\\rg\\th\\u0001\",\"k\":\"\\b\\f\",\"u\":7,\"i\":-3,\"mn\":-9223372036854775808,\"b\":true,\"f\":1.5,\"nf\":null,\"inf\":null}"))
+ e.close()
+ // Level filtering and parsing.
+ set_level(WARN); assert(get_level()==WARN&&!enabled(DEBUG)&&!enabled(INFO)&&enabled(WARN)&&enabled(ERR))
+ info("suppressed")
+ set_level(OFF); assert(!enabled(ERR)&&!enabled(OFF)); err("suppressed")
+ set_level(DEBUG); assert(enabled(DEBUG))
+ assert(level_name(DEBUG)=="debug"&&level_name(INFO)=="info"&&level_name(WARN)=="warn"&&level_name(ERR)=="err"&&level_name(OFF)=="off")
+ assert((parse_level("DEBUG") ?? 9)==DEBUG&&(parse_level("Warning") ?? 9)==WARN&&(parse_level("ERROR") ?? 9)==ERR&&(parse_level("off") ?? 9)==OFF)
+ if _=parse_level("bogus"): assert(false)
+ // Negative fd emit_fd safely closes without writing to invalid fd.
+ e2=event("warn","drop"); e2.emit_fd(-1)

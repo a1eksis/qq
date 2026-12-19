@@ -1,0 +1,265 @@
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct FileId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span {
+    pub file: FileId,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Span {
+    pub fn new(file: FileId, start: usize, end: usize) -> Self {
+        Self { file, start: start as u32, end: end as u32 }
+    }
+}
+
+pub struct SourceFile {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub src: String,
+    line_starts: Vec<u32>,
+}
+
+impl SourceFile {
+    pub fn new(name: String, path: Option<PathBuf>, src: String) -> Self {
+        let mut line_starts = vec![0u32];
+        for (i, b) in src.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push((i + 1) as u32);
+            }
+        }
+        Self {
+            name,
+            path,
+            src,
+            line_starts,
+        }
+    }
+
+    pub(crate) fn line_number(&self, offset: u32) -> usize {
+        self.line_starts.partition_point(|&start| start <= offset)
+    }
+
+    /// Returns the one-based line and character column for a byte offset.
+    pub fn line_col(&self, offset: u32) -> (usize, usize) {
+        let line = self.line_number(offset);
+        let start = self.line_start(line);
+        let clamped = (offset as usize).min(self.src.len()).max(start);
+        let col = self.src.get(start..clamped).map_or(clamped - start, |s| s.chars().count()) + 1;
+        (line, col)
+    }
+
+    // Separate '?' from a following '??' or '?['. A plain index must stay plain.
+    pub(crate) fn try_marks(&self, span: Span) -> Option<[(usize, &'static str); 2]> {
+        let (a, b) = (span.start as usize, span.end as usize);
+        if !self.src.get(a..b)?.ends_with(')') { return None; }
+        Some(match self.src.as_bytes().get(b) {
+            Some(b'[') => [(a, "("), (b, "?)")],
+            Some(b'?') => [(a, ""), (b, "? ")],
+            _ => [(a, ""), (b, "?")],
+        })
+    }
+
+    pub(crate) fn try_fix(&self, span: Span) -> Option<Fix> {
+        let [(a, left), (b, right)] = self.try_marks(span)?;
+        let line = self.line_number(span.start);
+        let old = self.src[a..b].to_string();
+        let new = format!("{left}{old}{right}");
+        Some(Fix { line, at: a, old, new })
+    }
+
+    fn line_start(&self, line: usize) -> usize { self.line_starts[line - 1] as usize }
+
+    pub fn line_text(&self, line_1: usize) -> &str {
+        if line_1 == 0 || line_1 > self.line_starts.len() {
+            return "";
+        }
+        let start = self.line_start(line_1);
+        let end = self
+            .line_starts
+            .get(line_1)
+            .map_or(self.src.len(), |&v| v as usize);
+        self.src[start..end].trim_end_matches(['\r', '\n'])
+    }
+}
+
+#[derive(Default)]
+pub struct SourceMap {
+    pub files: Vec<SourceFile>,
+}
+
+impl SourceMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, name: impl Into<String>, path: Option<PathBuf>, src: String) -> FileId {
+        let id = FileId(self.files.len() as u32);
+        self.files.push(SourceFile::new(name.into(), path, src));
+        id
+    }
+
+    pub fn get(&self, id: FileId) -> &SourceFile {
+        &self.files[id.0 as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Error,
+    Warning,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Fix {
+    pub line: usize,
+    pub at: usize,
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Diag {
+    pub level: Level,
+    pub code: &'static str,
+    pub span: Span,
+    pub msg: String,
+    pub hint: Option<String>,
+    pub fix: Option<Fix>,
+}
+
+#[derive(Default, Clone)]
+pub struct DiagBag {
+    pub items: Vec<Diag>,
+}
+
+impl DiagBag {
+    fn push(&mut self, level: Level, code: &'static str, span: Span, msg: impl Into<String>, hint: Option<String>, fix: Option<Fix>) {
+        self.items.push(Diag {
+            level,
+            code,
+            span,
+            msg: msg.into(),
+            hint,
+            fix,
+        });
+    }
+
+    pub fn error(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
+        self.push(Level::Error, code, span, msg, None, None);
+    }
+
+    pub fn warn(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
+        self.push(Level::Warning, code, span, msg, None, None);
+    }
+
+    pub(crate) fn suggest(&mut self, code: &'static str, span: Span, msg: String, name: String) {
+        self.push(Level::Error, code, span, format!("{msg} (try '{name}')"), Some(name), None);
+    }
+
+    pub fn error_fix(&mut self, code: &'static str, span: Span, msg: impl Into<String>, fix: Fix) {
+        self.push(Level::Error, code, span, msg, None, Some(fix));
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.items.iter().any(|d| d.level == Level::Error)
+    }
+
+    pub fn render_human(&self, sm: &SourceMap) -> String {
+        let mut out = String::new();
+        for d in &self.items {
+            if (d.span.file.0 as usize) >= sm.files.len() {
+                out.push_str(&format!("{}[{}]: {}\n", d.level.as_str(), d.code, d.msg));
+                continue;
+            }
+            let f = sm.get(d.span.file);
+            let (line, col) = f.line_col(d.span.start);
+            out.push_str(&format!(
+                "{}:{line}:{col}: {}[{}]: {}\n",
+                f.name,
+                d.level.as_str(),
+                d.code,
+                d.msg
+            ));
+            let text = f.line_text(line);
+            if !text.is_empty() {
+                let gw = line.to_string().len().max(4);
+                let width = ((d.span.end.saturating_sub(d.span.start)) as usize).max(1);
+                let pad = " ".repeat(col.saturating_sub(1));
+                let max_w = text.chars().count().saturating_sub(col - 1).max(1);
+                let carets = "^".repeat(width.min(max_w));
+                out.push_str(&format!("{line:>gw$} | {text}\n{} | {pad}{carets}\n", " ".repeat(gw)));
+            }
+            if let Some(ref fx) = d.fix {
+                let what = if fx.old.is_empty() { "insert".into() } else { format!("replace `{}` with", fx.old) };
+                out.push_str(&format!("fix (line {}, byte {}): {what} `{}`\n", fx.line, fx.at, fx.new));
+            }
+        }
+        out
+    }
+
+    pub fn render_json(&self, sm: &SourceMap) -> String {
+        let mut out = String::new();
+        for d in &self.items {
+            let (fname, line, col) = if (d.span.file.0 as usize) < sm.files.len() {
+                let f = sm.get(d.span.file);
+                let (l, c) = f.line_col(d.span.start);
+                (f.name.as_str(), l, c)
+            } else {
+                ("<unknown>", 1, 1)
+            };
+            out.push_str(&format!(
+                "{{\"level\":\"{}\",\"code\":\"{}\",\"file\":\"{}\",\"line\":{line},\"col\":{col},\"msg\":\"{}\"",
+                d.level.as_str(),
+                d.code,
+                json_esc(fname),
+                json_esc(&d.msg),
+            ));
+            if let Some(ref h) = d.hint {
+                out.push_str(&format!(",\"suggest\":{{\"p\":[{},{}],\"s\":\"{}\"}}", d.span.start, d.span.end, json_esc(h)));
+            }
+            if let Some(ref fx) = d.fix {
+                let at = fx.at;
+                out.push_str(&format!(
+                    ",\"fix\":{{\"line\":{},\"p\":[{at},{}],\"old\":\"{}\",\"new\":\"{}\"}}",
+                    fx.line, at + fx.old.len(),
+                    json_esc(&fx.old),
+                    json_esc(&fx.new)
+                ));
+            }
+            out.push_str("}\n");
+        }
+        out
+    }
+}
+
+/// Shared string escaping for JSON and `qq` string/char literals.
+pub fn json_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}

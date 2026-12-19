@@ -1,0 +1,121 @@
+/// Shared static zero-libc ELF64 executable linker (x86-64 and AArch64).
+/// Emits 3 program headers (RX PT_LOAD, page-separated RW PT_LOAD, RW PT_GNU_STACK)
+/// plus `.text`, `.rodata`, `.data`, `.bss`, and `.shstrtab` section headers.
+
+import a64_asm: put16, put32, put64
+EM_X86_64 = 62
+EM_AARCH64 = 183
+PAGE_X64 = 0x1000
+PAGE_A64 = 0x10000
+BASE_VA = 0x400000
+
+_EHDR_SZ = 64
+_PHDR_SZ = 56
+_SHDR_SZ = 64
+_PT_LOAD = 1
+_PT_GNU_STACK = 0x6474e551
+_PF_X = 1
+_PF_W = 2
+_PF_R = 4
+_SHT_PROGBITS = 1
+_SHT_STRTAB = 3
+_SHT_NOBITS = 8
+_SHF_WRITE = 1
+_SHF_ALLOC = 2
+_SHF_EXEC = 4
+
+struct Layout:
+ text_off, text_va, ro_off, ro_va, data_off, data_va, bss_va uint
+
+align_up(v, a uint) uint: pool.align_u(v, a)
+
+compute_layout(base_va, page_sz, text_len, ro_len, data_len uint) Layout:
+ pg = if page_sz < 1: PAGE_X64 else: page_sz
+ text_off = align_up(_EHDR_SZ + 3 * _PHDR_SZ, 16)
+ ro_off = align_up(text_off + text_len, 16)
+ rx_end = ro_off + ro_len
+ rw_page = align_up(rx_end, pg)
+ data_off = if data_len > 0: rw_page else: 0
+ data_va = base_va + rw_page
+ bss_va = if data_len > 0: align_up(data_va + data_len, 16) else: data_va
+ Layout{
+  text_off=text_off text_va=base_va + text_off
+  ro_off=ro_off ro_va=base_va + ro_off
+  data_off=data_off data_va=data_va bss_va=bss_va
+ }
+
+_pad_off(b *Buf, off uint):
+ while b.len < off: b.push_byte(0)
+
+_put_phdr(b *Buf, kind, flags, off, va, fsz, msz, al uint):
+ put32(b, kind); put32(b, flags); put64(b, off); put64(b, va)
+ put64(b, va); put64(b, fsz); put64(b, msz); put64(b, al)
+
+_put_shdr(b *Buf, name, kind, flags, addr, off, sz, al uint):
+ put32(b, name); put32(b, kind); put64(b, flags); put64(b, addr)
+ put64(b, off); put64(b, sz); put32(b, 0); put32(b, 0); put64(b, al); put64(b, 0)
+
+_build_shstrtab() Buf:
+ s = str.buf_with_cap(40)
+ s.push_byte(0)
+ s.push(".text"); s.push_byte(0)
+ s.push(".rodata"); s.push_byte(0)
+ s.push(".data"); s.push_byte(0)
+ s.push(".bss"); s.push_byte(0)
+ s.push(".shstrtab"); s.push_byte(0)
+ s
+
+emit_elf64(machine, base_va, page_sz, entry_off uint, text, ro, data str, bss_sz uint) Buf uses alloc mem:
+ pg = if page_sz < 1: PAGE_X64 else: page_sz
+ l = compute_layout(base_va, pg, text.len, ro.len, data.len)
+ rx_end = l.ro_off + ro.len
+ data_end = if data.len > 0: l.data_off + data.len else: rx_end
+ shstr = _build_shstrtab()
+ str_off = align_up(data_end, 8)
+ shoff = align_up(str_off + shstr.len, 8)
+ shnum = 6
+ bss_end = (l.bss_va - l.data_va) + bss_sz
+ rw_msz = align_up(if bss_end < 16: 16 else: bss_end, pg)
+
+ b = str.buf_with_cap(shoff + shnum * _SHDR_SZ)
+ // ELF64 header (64 bytes)
+ b.push_byte(0x7f); b.push("ELF")
+ b.push_byte(2); b.push_byte(1); b.push_byte(1); b.push_byte(0)
+ for _i..8: b.push_byte(0)
+ put16(&b, 2) // ET_EXEC
+ put16(&b, machine)
+ put32(&b, 1) // EV_CURRENT
+ put64(&b, l.text_va + entry_off)
+ put64(&b, _EHDR_SZ)
+ put64(&b, shoff)
+ put32(&b, 0)
+ put16(&b, _EHDR_SZ); put16(&b, _PHDR_SZ); put16(&b, 3)
+ put16(&b, _SHDR_SZ); put16(&b, shnum); put16(&b, 5)
+
+ // Program headers: RX load, RW load (W^X separated across pg), non-exec stack
+ _put_phdr(&b, _PT_LOAD, _PF_R | _PF_X, 0, base_va, rx_end, rx_end, pg)
+ _put_phdr(&b, _PT_LOAD, _PF_R | _PF_W, l.data_off, l.data_va, data.len, rw_msz, pg)
+ _put_phdr(&b, _PT_GNU_STACK, _PF_R | _PF_W, 0, 0, 0, 0, 16)
+
+ // Section payloads
+ _pad_off(&b, l.text_off)
+ if text.len > 0: b.push(text)
+ _pad_off(&b, l.ro_off)
+ if ro.len > 0: b.push(ro)
+ if data.len > 0:
+  _pad_off(&b, l.data_off)
+  b.push(data)
+ _pad_off(&b, str_off)
+ b.push(shstr.as_str())
+ _pad_off(&b, shoff)
+
+ // Section headers: 0=NULL, 1=.text, 2=.rodata, 3=.data, 4=.bss, 5=.shstrtab
+ d_shoff = if data.len > 0: l.data_off else: rx_end
+ _put_shdr(&b, 0, 0, 0, 0, 0, 0, 0)
+ _put_shdr(&b, 1, _SHT_PROGBITS, _SHF_ALLOC | _SHF_EXEC, l.text_va, l.text_off, text.len, 16)
+ _put_shdr(&b, 7, _SHT_PROGBITS, _SHF_ALLOC, l.ro_va, l.ro_off, ro.len, 16)
+ _put_shdr(&b, 15, _SHT_PROGBITS, _SHF_ALLOC | _SHF_WRITE, l.data_va, d_shoff, data.len, 16)
+ _put_shdr(&b, 21, _SHT_NOBITS, _SHF_ALLOC | _SHF_WRITE, l.bss_va, data_end, bss_sz, 16)
+ _put_shdr(&b, 26, _SHT_STRTAB, 0, 0, str_off, shstr.len, 1)
+ shstr.close()
+ b

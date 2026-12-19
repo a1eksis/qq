@@ -1,0 +1,58 @@
+/// OS process, argument, environment, and monotonic clock helpers.
+
+import std/vec
+
+_has_nul(s str) bool:
+ for c in s: if c==0: return true
+ false
+
+argc() uses io: args_len()
+argv(i) str uses io: arg(i)
+now_ns() uses io: clock_ns()
+env(name str) ?str uses io: if name.len==0||_has_nul(name): none else: getenv(name)
+env_or(name,def str) str uses io: env(name) ?? def
+pid() uint uses io: sys_getpid()
+
+/// Returns all process arguments as an owned `Vec<str>` (caller calls `close()`).
+args_all() vec.Vec<str> uses io alloc:
+ n=args_len()
+ v=vec.with_cap<str>(n)
+ for i..n: v.push(arg(i))
+ v
+
+cwd() str!io uses io alloc:
+ if s=sys_realpath("."): return s
+ fail io
+
+temp_dir() str uses io:
+ if d=getenv("TMPDIR"):
+  if d.len>0: return d
+ "/tmp"
+
+/// Spawns a subprocess with an explicit `[]str` argv (no shell). Returns exit code or -1.
+exec(argv_s []str) int uses io alloc:
+ if argv_s.len==0||argv_s[0].len==0||argv_s.len>(0x7fff_ffff_ffff_ffff/8): return -1
+ for s in argv_s: if _has_nul(s): return -1
+ trust:
+  ptrs=alloc(argv_s.len*8) as *uint
+  lens=alloc(argv_s.len*8) as *uint
+  for i,s in argv_s { ptrs[i]=s.ptr as uint; lens[i]=s.len }
+  rc=run_proc(ptrs,lens,argv_s.len)
+  free(ptrs); free(lens)
+  rc
+
+test "os clock, args, env NUL guard, and exec NUL guard":
+ t1=now_ns(); t2=now_ns()
+ assert(t2>=t1&&pid()>0&&temp_dir().len>0)
+ assert(env_or("QQ_NONEXISTENT_ENV_VAR_XYZ","fallback")=="fallback")
+ if _=env(""): assert(false)
+ if _=env("PATH\x00evil"): assert(false)
+ if _=env("HOME\x00x"): assert(false)
+ assert(env_or("PATH\x00evil","fb")=="fb")
+ a0 str[1] = [""]
+ a1 str[1] = ["/bin/echo\x00bad"]
+ a2 str[2] = ["/bin/echo","ok\x00trunc"]
+ assert(exec(a0[..0])==-1&&exec(a0[..])==-1&&exec(a1[..])==-1&&exec(a2[..])==-1)
+ use av=args_all()
+ assert(av.len==argc())
+ if av.len>0: assert(av[0]==argv(0))

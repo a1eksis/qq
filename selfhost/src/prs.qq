@@ -1,0 +1,426 @@
+/// Recursive-descent parser core: state, lookahead, backtracking, and type parsing.
+
+import ast.*; import tok.*
+MAX_NEST = 512
+
+struct Mark:
+ pos uint
+ errs uint
+ silent bool
+ pending_gt bool
+ tdepth uint
+ depth uint
+
+struct PendItem: name str, flag bool, line, col uint
+struct Frame: kind, mode, bef uint, saved_brace bool
+
+struct Scratch:
+ ids, ids2, ids3 Vec<uint>
+ strs, strs2 Vec<str>
+ cargs Vec<CallArg>
+ params Vec<Param>
+ fields Vec<Field>
+ lfields Vec<LitField>
+ pend Vec<PendItem>
+ elifs Vec<Elif>
+ arms Vec<MatchArm>
+ pats Vec<Pat>
+ carms Vec<CatchArm>
+ imps Vec<Import>
+ dcls Vec<Decl>
+ vars Vec<Variant>
+ imeths Vec<IfaceMethod>
+ iitems Vec<ImpItem>
+ lps Vec<LamParam>
+
+scratch_new() Scratch: Scratch{}
+
+scratch_close(sc *Scratch) uses alloc:
+ sc.ids.close(); sc.ids2.close(); sc.ids3.close(); sc.strs.close(); sc.strs2.close()
+ sc.cargs.close(); sc.params.close(); sc.fields.close(); sc.lfields.close()
+ sc.pend.close(); sc.elifs.close(); sc.arms.close(); sc.pats.close(); sc.carms.close()
+ sc.imps.close(); sc.dcls.close(); sc.vars.close(); sc.imeths.close(); sc.iitems.close(); sc.lps.close()
+
+commit<T>(dst *Vec<T>, src *Vec<T>, m uint) Span uses alloc:
+ s = dst.len; n = src.len - m
+ if n > 0:
+  dst.reserve(n)
+  // SAFETY: T is POD whose str fields point into ctx.files/ctx.sp, outliving Scratch; dst has >= n reserved.
+  trust:
+   if T.size > 0: memcpy((dst.ptr as uint + s * T.size) as *byte, (src.ptr as uint + m * T.size) as const *byte, n * T.size)
+   dst.len = s + n
+  src.truncate(m)
+ Span{=s n}
+
+struct Parser:
+ ctx *Ctx
+ sc *Scratch
+ file uint
+ toks []Tok
+ pos uint
+ no_icatch, stop_as, in_arg, in_brace, pending_gt, depth_hit bool
+ tdepth, depth uint
+
+struct Span: s, n uint
+
+parse_module(ctx *Ctx, name str, file uint, toks Vec<Tok>) uint uses alloc mem io:
+ sc = scratch_new()
+ mid = parse_module_with(ctx, name, file, &toks, &sc)
+ toks.close()
+ scratch_close(&sc)
+ mid
+
+// SAFETY: Scratch and toks outlive Parser; all str fields stored inside Scratch point into ctx.files/ctx.sp.
+_parse_mod_raw(ctx *Ctx, name str, file uint, toks_addr, toks_len, sc_addr uint) uint uses alloc mem io:
+ sp = trust { sc_addr as *Scratch }
+ ts = trust { (toks_addr as *Tok)[0..toks_len] }
+ p = Parser{=ctx sc=sp file toks=ts}
+ p._parse_mod(name)
+
+parse_module_with(ctx *Ctx, name str, file uint, toks *Vec<Tok>, sc *Scratch) uint uses alloc mem io:
+ _parse_mod_raw(ctx, name, file, trust { toks.ptr as uint }, toks.len, trust { sc as uint })
+
+Parser.one_id(x uint) Span uses alloc { s = ctx.ids.len; ctx.ids.push(x); Span{=s n=1} }
+Parser.commit_ids(m uint) Span uses alloc: commit<uint>(&ctx.ids, &sc.ids, m)
+Parser.commit_strs(m uint) Span uses alloc: commit<str>(&ctx.strs, &sc.strs, m)
+
+Parser.open_frame(mode uint, ind_err str) Frame uses alloc mem io:
+ sb = in_brace
+ if eat(TK_LBRACE) { if mode == 1: in_brace = true; return Frame{=kind=1 mode saved_brace=sb} }
+ if eat(TK_COLON):
+  if eat(TK_NL):
+   if mode != 0: in_brace = false
+   if eat(TK_INDENT): return Frame{=kind=2 mode saved_brace=sb}
+   if ind_err.len > 0: perr(ind_err)
+   return Frame{=mode saved_brace=sb}
+  return Frame{=kind=if mode == 0: 4 else: 3 mode saved_brace=sb}
+ if mode != 0: perr("expected `:` or `{`")
+ Frame{=mode saved_brace=sb}
+
+Parser.frame_next(fr *Frame) bool:
+ if fr.kind == 1:
+  while !at(TK_RBRACE) && !at(TK_EOF) { skip_nl_doc(); if !eat(TK_COMMA): break }
+  if at(TK_RBRACE) || at(TK_EOF): return false
+  fr.bef = pos; return true
+ if fr.kind == 2:
+  skip_nl_doc()
+  if at(TK_DEDENT) || at(TK_EOF): return false
+  fr.bef = pos; return true
+ if fr.kind == 3 || fr.kind == 4:
+  if at_stmt_end(): return false
+  fr.bef = pos; return true
+ false
+
+Parser.frame_step(fr *Frame) uses alloc mem io:
+ if fr.kind == 3:
+  if fr.mode == 1 && !fr.saved_brace && at(TK_SEMI) && !depth_hit:
+   t = cur(); err_code(ctx, "E017", file, t.line, t.col, "use `{ ... }` for multiple statements after `:`")
+  fr.kind = 0; return
+ if fr.mode != 1: _=eat(TK_COMMA)
+ _=eat(TK_SEMI)
+ if pos == fr.bef { if fr.kind == 2: recover_line() else: bump() }
+
+Parser.close_frame(fr Frame) uses alloc mem io:
+ if fr.kind == 1: _=expect(TK_RBRACE, "`}`")
+ elif fr.kind == 2: _=eat(TK_DEDENT)
+ if fr.mode == 1: in_brace = fr.saved_brace
+
+Parser._parse_mod(name str) uint uses alloc mem io:
+ im = sc.imps.len; dm = sc.dcls.len
+ skip_nl()
+ while !at(TK_EOF):
+  bef = pos
+  skip_nl_doc()
+  if at(TK_EOF): break
+  if at(TK_IMPORT): sc.imps.push(pdecl.parse_import(self))
+  else { d = pdecl.parse_decl(self); if d.kind != 0: sc.dcls.push(d) }
+  skip_nl()
+  if pos == bef && !at(TK_EOF) { bump(); recover_line() }
+ if depth_hit: sc.dcls.truncate(dm)
+ is_ = commit<Import>(&ctx.imports, &sc.imps, im)
+ ds = commit<Decl>(&ctx.decls, &sc.dcls, dm)
+ mid = ctx.mods.len
+ ctx.mods.push(Mod{=name file imp_s=is_.s imp_n=is_.n decl_s=ds.s decl_n=ds.n})
+ mid
+
+Parser.eof_tok() Tok:
+ Tok{kind=TK_EOF line=1 col=1 text=""}
+
+Parser.peek(off uint) Tok:
+ idx = pos + off
+ if idx < toks.len: toks[idx] else: eof_tok()
+
+Parser.cur() Tok:
+ if pos < toks.len: toks[pos] else: eof_tok()
+
+Parser.peek_kind(off uint) uint:
+ idx = pos + off
+ if idx < toks.len: toks[idx].kind else: TK_EOF
+
+Parser.at(k uint) bool:
+ if pos < toks.len: toks[pos].kind == k else: k == TK_EOF
+
+Parser.at_tight(k uint) bool:
+ pos < toks.len && toks[pos].kind == k && !toks[pos].ws
+
+Parser.cur_line() uint: if pos < toks.len: toks[pos].line else: 1
+Parser.cur_col() uint: if pos < toks.len: toks[pos].col else: 1
+
+Parser.at_id() bool:
+ pos < toks.len && toks[pos].kind == TK_IDENT
+
+Parser.at_member_id() bool:
+ pos < toks.len && (toks[pos].kind == TK_IDENT || toks[pos].kind == TK_WITH)
+
+Parser.at_req_kw(in_body bool) bool:
+ if pos >= toks.len || toks[pos].kind != TK_IDENT || toks[pos].text != "req": return false
+ if !in_body: return true
+ if pos + 1 >= toks.len: return false
+ t1 = toks[pos + 1]; k1 = t1.kind
+ if k1 == TK_IDENT: return !pool.is_scalar_name(t1.text) && !pool.is_upper(t1.text)
+ if k1 == TK_LPAREN: return t1.ws
+ if k1 == TK_STAR: return pos + 2 < toks.len && !toks[pos + 2].ws
+ k1 == TK_INT || k1 == TK_FLOAT || k1 == TK_CHAR || k1 == TK_STR || k1 == TK_TRUE || k1 == TK_FALSE || k1 == TK_NONE || k1 == TK_BANG || k1 == TK_TILDE
+
+Parser.bump() Tok:
+ if pos >= toks.len: return eof_tok()
+ t = toks[pos]
+ if t.kind != TK_EOF: pos++
+ t
+
+Parser.eat(k uint) bool:
+ if pos < toks.len:
+  if toks[pos].kind != k: return false
+  if k != TK_EOF: pos++
+  return true
+ k == TK_EOF
+
+Parser.perr(msg str) uses alloc mem io:
+ if depth_hit: return
+ if pos < toks.len: err(ctx, file, toks[pos].line, toks[pos].col, msg)
+ else: err(ctx, file, 1, 1, msg)
+
+Parser.expect(k uint, what str) bool uses alloc mem io:
+ if eat(k): return true
+ msg = pool.join2(&ctx.sp, "expected ", what)
+ perr(msg)
+ false
+
+_tok_str(a, n uint) str: trust { (a as const *byte)[0..n] as str }
+
+Parser.bump_str() str uses alloc:
+ if pos >= toks.len: return ""
+ // SAFETY: Tok.text points into ctx.files/ctx.sp, which outlive Parser.
+ trust:
+  s = toks[pos].text
+  if toks[pos].kind != TK_EOF: pos++
+  _tok_str(s.ptr as uint, s.len)
+
+Parser.expect_id(what str) str uses alloc mem io:
+ if pos < toks.len && toks[pos].kind == TK_IDENT:
+  trust { s = toks[pos].text; pos++; return _tok_str(s.ptr as uint, s.len) }
+ msg = pool.join2(&ctx.sp, "expected ", what)
+ perr(msg)
+ ""
+
+Parser.expect_member_id(what str) str uses alloc mem io:
+ if pos < toks.len && toks[pos].kind == TK_WITH { pos++; return "with" }
+ expect_id(what)
+
+Parser.skip_nl():
+ while pos < toks.len:
+  k = toks[pos].kind
+  if k != TK_NL && k != TK_SEMI: break
+  pos++
+
+Parser.skip_nl_doc():
+ while pos < toks.len:
+  k = toks[pos].kind
+  if k != TK_NL && k != TK_SEMI && k != TK_DOC: break
+  pos++
+
+Parser.at_stmt_end() bool:
+ if pos >= toks.len: return true
+ k = toks[pos].kind
+ k == TK_NL || k == TK_SEMI || k == TK_DEDENT || k == TK_RBRACE || k == TK_EOF
+
+Parser.recover_line():
+ while pos < toks.len:
+  k = toks[pos].kind
+  if k == TK_NL || k == TK_DEDENT || k == TK_EOF: break
+  pos++
+ skip_nl()
+
+Parser.enter() bool uses alloc mem io:
+ if depth_hit || depth >= MAX_NEST:
+  if !ctx.silent && !depth_hit { depth_hit = true; t = cur(); err_code(ctx, "E020", file, t.line, t.col, "nesting depth limit exceeded"); pos = toks.len }
+  return false
+ depth++; true
+
+Parser.leave():
+ if depth > 0: depth--
+
+Parser.bad_e() uint uses alloc:
+ t = cur(); add_e(ctx, mk_e(EK_INT, file, t.line, t.col))
+
+Parser.save() Mark:
+ Mark{=pos errs=ctx.errs silent=ctx.silent pending_gt tdepth depth}
+
+Parser.restore(m Mark):
+ pos = m.pos
+ ctx.errs = m.errs
+ ctx.silent = m.silent
+ pending_gt = m.pending_gt
+ tdepth = m.tdepth
+ depth = m.depth
+
+Parser.starts_ty() bool:
+ !pending_gt && starts_ty_at(pos)
+
+Parser.starts_ty_at(i uint) bool:
+ if i >= toks.len: return false
+ k = toks[i].kind
+ if k == TK_STAR || k == TK_CONST || k == TK_LBRACK || k == TK_QUESTION || k == TK_QLBRACK || k == TK_FN:
+  return true
+ if k == TK_LPAREN: return starts_ty_at(i + 1)
+ if k == TK_IDENT:
+  tx = toks[i].text
+  if pool.is_scalar_name(tx) || pool.is_upper(tx): return true
+  if i + 1 < toks.len:
+   k1 = toks[i + 1].kind
+   if k1 == TK_LBRACK: return true
+   if k1 == TK_DOT && i + 2 < toks.len && toks[i + 2].kind == TK_IDENT && pool.is_upper(toks[i + 2].text):
+    return true
+ false
+
+Parser.eat_tgt() bool:
+ if pending_gt:
+  pending_gt = false
+  return true
+ if eat(TK_GT): return true
+ if tdepth > 1 && pos < toks.len && toks[pos].kind == TK_SHR:
+  pos++
+  pending_gt = true
+  return true
+ false
+
+Parser.try_targs() ?Span uses alloc mem io:
+ if pending_gt || !at(TK_LT): return none
+ mk = save()
+ ctx.silent = true
+ pos++
+ tdepth++
+ m = sc.ids.len
+ while true:
+  if !starts_ty() { sc.ids.truncate(m); restore(mk); return none }
+  ty = parse_ty(); sc.ids.push(ty)
+  if ctx.errs != mk.errs { sc.ids.truncate(m); restore(mk); return none }
+  if eat_tgt() { tdepth--; ctx.silent = mk.silent; return commit_ids(m) }
+  if !eat(TK_COMMA) { sc.ids.truncate(m); restore(mk); return none }
+  if eat_tgt() { tdepth--; ctx.silent = mk.silent; return commit_ids(m) }
+ none
+
+Parser.parse_ty() uint uses alloc mem io:
+ if !enter(): return add_te(ctx, TyExpr{kind=TE_NAMED s="uint" s2=""})
+ r = _parse_ty_in(); leave(); r
+
+Parser._parse_ty_in() uint uses alloc mem io:
+ if eat(TK_QUESTION):
+  return add_te(ctx, TyExpr{kind=TE_OPT a=parse_ty() s="" s2=""})
+ if eat(TK_QLBRACK):
+  return add_te(ctx, TyExpr{kind=TE_OPT a=parse_brack_ty() s="" s2=""})
+ if eat(TK_CONST):
+  _=expect(TK_STAR, "`*`")
+  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty() s="" s2="" flag=true})
+ if eat(TK_STAR):
+  ic = eat(TK_CONST)
+  return add_te(ctx, TyExpr{kind=TE_PTR a=parse_ty() s="" s2="" flag=ic})
+ if eat(TK_LBRACK):
+  return parse_brack_ty()
+ if eat(TK_FN): return parse_fnptr_ty(false)
+ if at_id() && cur().text == "Fn" && peek_kind(1) == TK_LPAREN { bump(); return parse_fnptr_ty(true) }
+ if eat(TK_LPAREN):
+  m = sc.ids.len
+  while !at(TK_RPAREN) && !at(TK_EOF) { bef = pos; ty = parse_ty(); sc.ids.push(ty); _=eat(TK_COMMA); if pos == bef: bump() }
+  _=expect(TK_RPAREN, "`)`")
+  if sc.ids.len == m + 1 { r = sc.ids[m]; sc.ids.truncate(m); return r }
+  sp = commit_ids(m); return add_te(ctx, TyExpr{kind=TE_TUPLE a=sp.s b=sp.n s="" s2=""})
+ first = expect_id("type name")
+ md = ""
+ nm = first
+ if !pending_gt && eat(TK_DOT):
+  md = first
+  nm = expect_id("qualified type name")
+ if md.len == 0 && nm == "void":
+  return add_te(ctx, TyExpr{kind=TE_VOID s="" s2=""})
+ base = NO
+ if !pending_gt && !pool.is_scalar_name(nm) && pos < toks.len && toks[pos].kind == TK_LT && !toks[pos].ws:
+  if sp = try_targs():
+   base = add_te(ctx, TyExpr{kind=TE_GENERIC a=sp.s b=sp.n s=md s2=nm})
+ if base == NO:
+  if md.len > 0:
+   base = add_te(ctx, TyExpr{kind=TE_QUAL s=md s2=nm})
+  else:
+   base = add_te(ctx, TyExpr{kind=TE_NAMED s=nm s2=""})
+ while !pending_gt && pos < toks.len && toks[pos].kind == TK_LBRACK && !toks[pos].ws:
+  pos++
+  base = finish_arr_ty(base)
+ base
+
+Parser.finish_arr_ty(inner uint) uint uses alloc mem io:
+ if pos < toks.len:
+  k = toks[pos].kind
+  if k == TK_INT:
+   n = toks[pos].ival; pos++
+   _=expect(TK_RBRACK, "`]`")
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=inner b=n s="" s2=""})
+  if k == TK_IDENT:
+   cn = toks[pos].text; pos++
+   _=expect(TK_RBRACK, "`]`")
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=inner s=cn s2="" flag=true})
+ perr("expected array length")
+ _=eat(TK_RBRACK)
+ add_te(ctx, TyExpr{kind=TE_ARRAY a=inner s="" s2=""})
+
+Parser.parse_brack_ty() uint uses alloc mem io:
+ if eat(TK_RBRACK):
+  return add_te(ctx, TyExpr{kind=TE_SLICE a=parse_ty() s="" s2=""})
+ if pos < toks.len:
+  k = toks[pos].kind
+  if k == TK_INT:
+   n = toks[pos].ival; pos++
+   _=expect(TK_RBRACK, "`]`")
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty() b=n s="" s2=""})
+  if k == TK_IDENT:
+   cn = toks[pos].text; pos++
+   _=expect(TK_RBRACK, "`]`")
+   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty() s=cn s2="" flag=true})
+ perr("expected array length or `]`")
+ add_te(ctx, TyExpr{kind=TE_VOID s="" s2=""})
+
+Parser.parse_fnptr_ty(is_clos bool) uint uses alloc mem io:
+ _=expect(TK_LPAREN, "`(`")
+ m = sc.ids.len
+ while !at(TK_RPAREN) && !at(TK_EOF):
+  bef = pos
+  ty = parse_ty(); sc.ids.push(ty)
+  _=eat(TK_COMMA)
+  if pos == bef: bump()
+ _=expect(TK_RPAREN, "`)`")
+ rt = parse_opt_ret()
+ sp = commit_ids(m)
+ if !is_clos: return add_te(ctx, TyExpr{kind=TE_FNPTR a=sp.s b=sp.n c=rt s="" s2=""})
+ es = ""
+ if eat(TK_USES):
+  sb = str.buf_new()
+  while at_id() { if sb.len > 0: sb.push_byte(' '); sb.push(bump_str()); _=eat(TK_COMMA) }
+  es = ctx.sp.take(&sb)
+ add_te(ctx, TyExpr{kind=TE_CLOSURE a=sp.s b=sp.n c=rt s=es s2=""})
+
+Parser.parse_opt_ret() uint uses alloc mem io:
+ arr = eat(TK_ARROW)
+ if arr || starts_ty(): return parse_ty()
+ NO
+
+Parser.def_uint() uint uses alloc:
+ add_te(ctx, TyExpr{kind=TE_NAMED s="uint" s2=""})

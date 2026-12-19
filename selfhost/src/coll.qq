@@ -1,0 +1,335 @@
+/// Declaration collection, error-alias resolution, and layout stepping.
+
+import ast.*; import pool.*; import tys.*
+reg_mods(sm *Sema) uses alloc mem:
+ for mi..sm.ctx.mods.len:
+  sm.mod_map.set(sm.ctx.mods[mi].name, mi)
+ imports.reg_imports(sm)
+
+reg_shells(sm *Sema) uses alloc mem:
+ for _i..sm.ctx.mods.len: sm.mod_has_enum.push(0)
+ for mi..sm.ctx.mods.len:
+  m = sm.ctx.mods[mi]
+  for di..m.decl_n:
+   idx = m.decl_s + di
+   dl = sm.ctx.decls[idx]
+   k = dl.kind
+   mk = key_mi(&sm.ctx.sp, mi, dl.name)
+   if k == DK_STRUCT:
+    if dl.b == 0:
+     sid = sm.structs.len
+     sm.structs.push(SInfo{module=mi decl_idx=idx name=dl.name orig_name="" is_packed=dl.flag align=1})
+     sm.struct_map.set(mk, sid)
+    else:
+     gid = sm.gstructs.len
+     sm.gstructs.push(GenTmpl{module=mi decl_idx=idx})
+     sm.gstruct_map.set(mk, gid)
+   elif k == DK_ENUM:
+    if dl.b == 0:
+     eid = sm.enums.len
+     sm.enums.push(EInfo{module=mi decl_idx=idx name=dl.name orig_name="" size=4 align=4})
+     sm.enum_map.set(mk, eid); sm.mod_has_enum[mi] = 1
+    else:
+     gid = sm.genums.len
+     sm.genums.push(GenTmpl{module=mi decl_idx=idx})
+     sm.genum_map.set(mk, gid)
+   elif k == DK_IFACE:
+    iid = sm.ifaces.len
+    sm.ifaces.push(IfaceInfo{name=dl.name module=mi file=dl.file line=dl.line col=dl.col})
+    sm.iface_map.set(mk, iid)
+   elif k == DK_ERRALIAS:
+    aid = sm.ealiases.len
+    sm.ealiases.push(ErrAlias{})
+    sm.ealias_map.set(mk, aid)
+   elif k == DK_CONST:
+    if dl.ty != NO && sm.ctx.tys[dl.ty].kind == TE_ARRAY: continue
+    cid = sm.consts.len
+    sm.consts.push(ConstInfo{ty=T_U64 ftxt="" is_priv=pool.is_priv(dl.name)})
+    sm.const_map.set(mk, cid)
+
+resolve_aliases(sm *Sema) uses alloc mem:
+ kb byte[128]
+ for _p..16:
+  chg = false
+  for mi..sm.ctx.mods.len:
+   m = sm.ctx.mods[mi]
+   for di..m.decl_n:
+    dl = sm.ctx.decls[m.decl_s + di]
+    if dl.kind != DK_ERRALIAS: continue
+    aid = sm.ealias_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)) ?? NO
+    if aid == NO: continue
+    ev = mono.resolve_err_set(sm, mi, dl.a, dl.b, dl.c, dl.d)
+    cur = sm.ealiases[aid]
+    diff = !cur.ready || cur.n != ev.len
+    if !diff:
+     for i..ev.len:
+      if sm.strs[cur.s + i] != ev[i] { diff = true; break }
+    if diff:
+     en = ev.len; es = sm.push_strs(ev)
+     sm.ealiases[aid].s = es
+     sm.ealiases[aid].n = en
+     sm.ealiases[aid].ready = true
+     chg = true
+    else: ev.close()
+  if !chg: break
+
+step_types(sm *Sema, rep, reverse bool) uint uses alloc mem io:
+ chg = NO; kb byte[128]
+ for mi..sm.ctx.mods.len:
+  m = sm.ctx.mods[mi]
+  for j..m.decl_n:
+   di = if reverse: m.decl_n - j - 1 else: j
+   dl = sm.ctx.decls[m.decl_s + di]
+   if dl.kind == DK_STRUCT && dl.b == 0:
+    if sid = sm.struct_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)):
+     if mono.layout_struct(sm, sid, mi, dl.c, dl.d, 0, 0, dl.file, rep): chg = m.decl_s + di
+   elif dl.kind == DK_ENUM && dl.b == 0:
+    if eid = sm.enum_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)):
+     if mono.layout_enum(sm, eid, mi, dl.c, dl.d, 0, 0, dl.file, rep): chg = m.decl_s + di
+   elif dl.kind == DK_IFACE:
+    if iid = sm.iface_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)):
+     if _step_iface(sm, iid, mi, dl, rep): chg = m.decl_s + di
+ chg
+
+_step_iface(sm *Sema, iid uint, mi uint, dl Decl, rep bool) bool:
+ if dl.b == 0: return false
+ cur = sm.ifaces[iid]
+ fresh = cur.im_n == 0
+ chg = fresh
+ if fresh:
+  ms = sm.imethods.len
+  for j..dl.b:
+   im = sm.ctx.imethods[dl.a + j]
+   ps = sm.fparams.len
+   for pi..im.par_n:
+    pr = sm.ctx.params[im.par_s + pi]
+    sm.fparams.push(FnParam{name=pr.name ty=T_ERR def_e=NO})
+   sm.imethods.push(ImInfo{name=im.name par_s=ps par_n=im.par_n ret=T_VOID})
+  sm.ifaces[iid].im_s = ms; sm.ifaces[iid].im_n = dl.b
+ ms = sm.ifaces[iid].im_s
+ for j..dl.b:
+  im = sm.ctx.imethods[dl.a + j]
+  mi_ = sm.imethods[ms + j]
+  for pi..im.par_n:
+   pr = sm.ctx.params[im.par_s + pi]
+   pt = mono.resolve_ty(sm, mi, pr.ty, 0, 0, dl.file, pr.line, pr.col, rep)
+   if sm.fparams[mi_.par_s + pi].ty != pt { sm.fparams[mi_.par_s + pi].ty = pt; chg = true }
+  rt = if im.ret == NO: T_VOID else: mono.resolve_ty(sm, mi, im.ret, 0, 0, dl.file, im.line, im.col, rep)
+  ef = mono.parse_effs(sm, im.eff_s, im.eff_n)
+  if sm.imethods[ms + j].ret != rt || sm.imethods[ms + j].eff != ef:
+   sm.imethods[ms + j].ret = rt; sm.imethods[ms + j].eff = ef; chg = true
+ chg
+
+step_mono_types(sm *Sema, rep bool) bool uses alloc mem io: step_mono_from(sm, 0, rep)
+
+step_mono_from(sm *Sema, min_s uint, rep bool) bool uses alloc mem io: step_mono_se(sm, min_s, 0, rep)
+
+step_mono_se(sm *Sema, min_s, min_e uint, rep bool) bool uses alloc mem io:
+ chg = false; prev = sm.mono_depth; si = min_s
+ while si < sm.structs.len:
+  info = sm.structs[si]
+  if info.is_mono:
+   sm.mono_depth = sm.st_mdepth.get(si) ?? 0
+   dl = sm.ctx.decls[info.decl_idx]
+   if mono.layout_struct(sm, si, info.orig_mod, dl.c, dl.d, info.sub_s, dl.b, dl.file, rep): chg = true
+  si++
+ ei = min_e
+ while ei < sm.enums.len:
+  einfo = sm.enums[ei]
+  if einfo.is_mono:
+   sm.mono_depth = sm.en_mdepth.get(ei) ?? 0
+   dl = sm.ctx.decls[einfo.decl_idx]
+   if mono.layout_enum(sm, ei, einfo.orig_mod, dl.c, dl.d, einfo.sub_s, dl.b, dl.file, rep): chg = true
+  ei++
+ sm.mono_depth = prev
+ chg
+
+step_consts(sm *Sema, rep bool) bool uses alloc mem io:
+ consts.step_consts(sm, rep)
+
+reg_vals_fns(sm *Sema) uses alloc mem io:
+ kb byte[128]
+ for mi..sm.ctx.mods.len:
+  m = sm.ctx.mods[mi]
+  for di..m.decl_n:
+   idx = m.decl_s + di
+   dl = sm.ctx.decls[idx]
+   k = dl.kind
+   if k == DK_EXTERN:
+    pv = vec.with_cap<uint>(dl.b)
+    for j..dl.b:
+     pr = sm.ctx.params[dl.a + j]
+     pv.push(mono.resolve_ty(sm, mi, pr.ty, 0, 0, dl.file, pr.line, pr.col, true))
+    ps = sm.push_tids(&pv); pn = pv.len; pv.close()
+    rt = if dl.ty == NO: T_VOID else: mono.resolve_ty(sm, mi, dl.ty, 0, 0, dl.file, dl.line, dl.col, true)
+    ef = mono.parse_effs(sm, dl.c, dl.d)
+    rqs = 0; rqn = 0; ens_ = 0; enn = 0
+    if dl.val != NO:
+     ec = sm.ctx.ext_clauses[dl.val]
+     rqs = ec.req_s; rqn = ec.req_n; ens_ = ec.ens_s; enn = ec.ens_n
+    xid = sm.externs.len
+    sm.externs.push(ExtInfo{module=mi name=dl.name link=if dl.link.len > 0: dl.link else: dl.name par_s=ps par_n=pn ast_par_s=dl.a ret=rt eff=ef req_s=rqs req_n=rqn ens_s=ens_ ens_n=enn is_priv=pool.is_priv(dl.name)})
+    sm.ext_map.set(key_mi(&sm.ctx.sp, mi, dl.name), xid)
+   elif k == DK_GLOBAL:
+    gt = T_U64; ginf = true
+    if dl.ty != NO:
+     gt = mono.resolve_ty(sm, mi, dl.ty, 0, 0, dl.file, dl.line, dl.col, true)
+     ginf = false
+    gid = sm.globals.len
+    sm.globals.push(GlobInfo{module=mi name=dl.name ty=gt ty_inf=ginf val=dl.val is_priv=pool.is_priv(dl.name) file=dl.file line=dl.line col=dl.col})
+    sm.glob_map.set(key_mi(&sm.ctx.sp, mi, dl.name), gid)
+   elif k == DK_FN:
+    fd = sm.ctx.fndecls[dl.a]
+    if fd.recv.len > 0:
+     is_gm = fd.rtp_n > 0 || fd.tp_n > 0 || sm.gstruct_map.has(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)) || sm.genum_map.has(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp))
+     if is_gm:
+      _check_param_defaults(sm, fd, true)
+      if gsi = sm.gstruct_map.get(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)):
+       gdl = sm.ctx.decls[sm.gstructs[gsi].decl_idx]
+       for fi..gdl.d:
+        if sm.ctx.fields[gdl.c + fi].name == fd.name { err_code(sm.ctx, "E116", fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "method '", fd.name, "' conflicts with field of the same name")); break }
+      elif gei = sm.genum_map.get(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)):
+       gdl = sm.ctx.decls[sm.genums[gei].decl_idx]
+       for vi..gdl.d:
+        if sm.ctx.variants[gdl.c + vi].name == fd.name { err_code(sm.ctx, "E116", fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "method '", fd.name, "' conflicts with variant of the same name")); break }
+      gid = sm.gmethods.len
+      sm.gmethods.push(GenTmpl{module=mi decl_idx=idx})
+      sm.gmethod_map.set(key_mi2(&sm.ctx.sp, mi, fd.recv, fd.name), gid)
+      if fd.tp_n > 0: sm.add_poly_mname(fd.name)
+     else:
+      rid = NO
+      _check_param_defaults(sm, fd, false)
+      if sid = sm.struct_map.get(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)):
+       if sm.field_idx(sid, fd.name) != NO:
+        err_code(sm.ctx, "E116", fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "method '", fd.name, "' conflicts with field of the same name"))
+       rid = sid
+      elif eid = sm.enum_map.get(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)):
+       if sm.var_idx(eid, fd.name) != NO:
+        err_code(sm.ctx, "E116", fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "method '", fd.name, "' conflicts with variant of the same name"))
+       rid = RECV_ENUM | eid
+      if rid == NO:
+       err(sm.ctx, fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "unknown receiver type '", fd.recv, "'"))
+       continue
+      fid = mono.build_fn(sm, mi, rid, fd.name, dl.a, 0, 0, false)
+      sm.method_map.set(key_mi(&sm.ctx.sp, rid, fd.name), fid)
+    elif fd.tp_n > 0:
+     _check_param_defaults(sm, fd, true)
+     gid = sm.gfns.len
+     sm.gfns.push(GenTmpl{module=mi decl_idx=idx})
+     sm.gfn_map.set(key_mi(&sm.ctx.sp, mi, fd.name), gid)
+     sm.add_gfn_name(fd.name)
+    else:
+     _check_param_defaults(sm, fd, false)
+     fid = mono.build_fn(sm, mi, NO, fd.name, dl.a, 0, 0, false)
+     sm.fn_map.set(key_mi(&sm.ctx.sp, mi, fd.name), fid)
+     if fd.name == "main" && (sm.main_fn == NO || mi == 0):
+      sm.main_fn = fid
+   elif k == DK_TEST:
+    sm.fns.push(FnInfo{
+     module=mi file=dl.file line=dl.line col=dl.col recv=NO name=dl.name
+     ret=T_VOID fallible=true decl_eff=0xff is_test=true
+     body_s=dl.a body_n=dl.b ret_lid=NO
+    })
+ sm.sync_tables()
+ for fi..sm.fns.len: validate_fn_defaults(sm, fi)
+
+_is_const_ast(ctx *Ctx, id uint) bool:
+ if id == NO || id >= ctx.exprs.len: return false
+ ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_INT || k == EK_FLOAT || k == EK_BOOL || k == EK_CHAR || k == EK_STR || k == EK_NONE || k == EK_DOTIDENT || k == EK_IDENT || k == EK_GENERIC_REF: return true
+ if k == EK_UNARY: return (ex.a == UO_NEG || ex.a == UO_NOT || ex.a == UO_BNOT) && _is_const_ast(ctx, ex.b)
+ if k == EK_BINARY: return _is_const_ast(ctx, ex.b) && _is_const_ast(ctx, ex.c)
+ if k == EK_CAST: return _is_const_ast(ctx, ex.b)
+ if k == EK_FIELD: return _is_const_ast(ctx, ex.a)
+ if k == EK_CALL && ex.ival == 1 && ctx.exprs[ex.a].kind == EK_IDENT:
+  cn = ctx.exprs[ex.a].s
+  return cn == "sizeof" || cn == "alignof"
+ false
+
+_is_const_resolved(fc *chk.FnCtx, id uint) bool uses alloc mem io:
+ sm=fc.sm
+ if id == NO || id >= sm.ctx.exprs.len || id >= sm.einfo.len: return false
+ ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
+ if k == EK_INT || k == EK_FLOAT || k == EK_BOOL || k == EK_CHAR || k == EK_STR || k == EK_NONE: return true
+ if k == EK_DOTIDENT || k == EK_IDENT || k == EK_FIELD:
+  if ei.rk == RK_CONST: return true
+  if ei.rk == RK_ENUM_VAL: return sm.evars[sm.enums[ei.r1].v_s + ei.r2].f_n == 0
+  return false
+ if k == EK_UNARY || k == EK_CAST: return _is_const_resolved(fc, ex.b)
+ if k == EK_BINARY: return _is_const_resolved(fc, ex.b) && _is_const_resolved(fc, ex.c)
+ if k == EK_CALL: return ei.rk == RK_CONST && cexpr.resolve_type_node(fc, sm.ctx.cargs[ex.d].val) != NO
+ false
+
+_check_param_defaults(sm *Sema, fd FnDecl, is_gen bool) uses alloc mem io:
+ seen_def = false
+ for i..fd.par_n:
+  p = sm.ctx.params[fd.par_s + i]
+  if p.def_e != NO:
+   seen_def = true
+   if is_gen && !_is_const_ast(sm.ctx, p.def_e):
+    de = sm.ctx.exprs[p.def_e]
+    err_code(sm.ctx, "E108", de.file, de.line, de.col, "default parameter value must be a compile-time constant")
+  elif seen_def:
+   err_code(sm.ctx, "E108", fd.file, p.line, p.col, join3(&sm.ctx.sp, "parameter '", p.name, "' without default cannot follow parameter with default"))
+
+_mk_def_fctx(sm *Sema, f FnInfo, rep bool) chk.FnCtx uses alloc mem:
+ chk.FnCtx{=sm fn_id=NO module=f.module recv=NO sub_s=f.sub_s sub_n=f.sub_n inf_ret=T_VOID report=rep ret_lid=NO cg_seen=map.u64_new() eff_seen=map.u64_new()}
+
+check_def_expr_in_callee(sm *Sema, fid, eid, pt uint, rep bool) uses alloc mem io:
+ f = sm.fns[fid]
+ dfc = _mk_def_fctx(sm, f, rep)
+ dt = cexpr.check_expr(&dfc, eid, pt)
+ if pt != NO { de = sm.ctx.exprs[eid]; _=ccall.check_iface_box(&dfc, eid, dt, pt, de.file, de.line, de.col) }
+ dfc.close()
+
+validate_fn_defaults(sm *Sema, fid uint) uses alloc mem io:
+ f = sm.fns[fid]
+ for i..f.par_n:
+  fp = sm.fparams[f.par_s + i]
+  if !fp.has_def: continue
+  de = sm.ctx.exprs[fp.def_e]
+  if !_is_const_ast(sm.ctx, fp.def_e):
+   err_code(sm.ctx, "E108", de.file, de.line, de.col, "default parameter value must be a compile-time constant")
+   continue
+  dfc = _mk_def_fctx(sm, f, false)
+  _=cexpr.check_expr(&dfc, fp.def_e, fp.ty)
+  ok = _is_const_resolved(&dfc, fp.def_e) && (dfc.eff & EFF_ENF) == 0
+  if !ok:
+   err_code(sm.ctx, "E108", de.file, de.line, de.col, "default parameter value must be a compile-time constant")
+  else:
+   dfc.report = true; dfc.eff = 0
+   dt = cexpr.check_expr(&dfc, fp.def_e, fp.ty)
+   _=ccall.check_iface_box(&dfc, fp.def_e, dt, fp.ty, de.file, de.line, de.col)
+  dfc.close()
+
+materialize_defaults(fc *chk.FnCtx, id uint, ex Expr, fid, ps, n uint, os *uint, bad_arg bool) uses alloc mem io:
+ sm = fc.sm; o = *os; miss = false
+ for pi..n:
+  filled = if o != 0: sm.tids[o + pi] != NO else: pi < ex.ival
+  if !filled && !sm.fparams[ps + pi].has_def { miss = true; break }
+ if miss:
+  if fc.report: err_code(sm.ctx, "E111", ex.file, ex.line, ex.col, join3(&sm.ctx.sp, "wrong argument count calling '", sm.fns[fid].name, "'"))
+  return
+ if bad_arg || !fc.report: return
+ if o == 0 && n > 64:
+  o = sm.tids.len; sm.tids.reserve(2 * n)
+  for j..n: sm.tids.push(if j < ex.ival: j else: NO)
+  for j..n: sm.tids.push(j)
+  *os = o
+ nv = vec.with_cap<CallArg>(n)
+ for i..ex.ival: nv.push(sm.ctx.cargs[ex.d + i])
+ for pi..n:
+  filled = if o != 0: sm.tids[o + pi] != NO else: pi < ex.ival
+  if filled: continue
+  fp = sm.fparams[ps + pi]
+  ceid = clone.clone_expr(sm.ctx, fp.def_e)
+  sm.sync_tables()
+  nv.push(CallArg{name=if o != 0: fp.name else: "" has_name=o != 0 is_def=true val=ceid})
+  if o != 0 { ai = nv.len - 1; sm.tids[o + pi] = ai; sm.tids[o + n + ai] = pi }
+  check_def_expr_in_callee(sm, fid, ceid, fp.ty, false)
+ nd = sm.ctx.cargs.len
+ for i..nv.len: sm.ctx.cargs.push(nv[i])
+ nv.close()
+ // Sessions restore only calls from the parsed AST, excluding checker-generated clones.
+ if id<sm.ctx.parsed_exprs: sm.ctx.original_calls.push(DefaultCall{id ex.d ex.ival})
+ sm.ctx.exprs[id].d = nd; sm.ctx.exprs[id].ival = n

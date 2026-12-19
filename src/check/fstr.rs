@@ -1,0 +1,193 @@
+use crate::ast::{Arena, Expr, ExprId, FPart};
+use crate::span::Span;
+use crate::types::{Effects, FnId, StructId, Ty, TyId};
+
+use super::call::CallSite;
+use super::collect::Checker;
+use super::fx::FnCtx;
+use super::ExprRes;
+
+// Keep simple operands off the cleanup path, as in selfhost fstr._expr_may_mut.
+fn may_exit(a: &Arena, id: ExprId) -> bool {
+    match a.get_expr(id).0 {
+        Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::None
+        | Expr::Ident(_) | Expr::DotIdent(_) | Expr::GenericRef { .. } => false,
+        Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Field { base: inner, .. }
+        | Expr::AddrOf(inner) | Expr::Deref(inner) => may_exit(a, *inner),
+        Expr::Index { base: l, idx: r, .. } | Expr::Binary { lhs: l, rhs: r, .. }
+        | Expr::Coalesce { lhs: l, rhs: r } => may_exit(a, *l) || may_exit(a, *r),
+        Expr::Slice { base, start, end } => may_exit(a, *base) || start.is_some_and(|x| may_exit(a, x)) || end.is_some_and(|x| may_exit(a, x)),
+        _ => true,
+    }
+}
+
+impl<'a> Checker<'a> {
+    // Guard only freshly constructed temporaries. Existing owners, including
+    // those passed by address, keep their lexical cleanup and are never armed here.
+    pub(super) fn guard_call_temps(&mut self, ctx: &FnCtx, call: &CallSite<'_>) {
+        let a = call.arena;
+        let mut guard = |arg, start| {
+            let id = match a.get_expr(arg).0 { Expr::AddrOf(x) => *x, _ => arg };
+            let (Expr::FStr(_), span) = a.get_expr(id) else { return };
+            if matches!(self.expr_res.get(&call.id), Some(ExprRes::EnumConstruct(..) | ExprRes::Builtin(_))) { return; }
+            if !call.args[start..].iter().any(|x| may_exit(a, x.value)) { return; }
+            let ty = self.expr_ty[id.0 as usize];
+            if ty == super::fx::NO_TY { return; }
+            let Ty::Struct(sid) = *self.types.get(ty) else { return };
+            if !self.is_str_buf(sid) { return; }
+            if let Some(cf) = self.lookup_close_fn(ty, span, false) {
+                self.record_call(ctx, cf);
+                if ctx.report && let Some(ExprRes::FStr { close_fn, pending, .. }) = self.expr_res.get_mut(&id) {
+                    *close_fn = Some(cf);
+                    *pending = true;
+                }
+            }
+        };
+        if let Expr::Field { base, .. } = a.get_expr(call.callee).0 { guard(*base, 0); }
+        for (i, arg) in call.args[..call.args.len() - 1].iter().enumerate() { guard(arg.value, i + 1); }
+    }
+
+    pub(super) fn is_str_buf(&self, sid: StructId) -> bool {
+        let si = &self.types.structs[sid.0 as usize];
+        self.mod_is_std[si.module]
+            && si.name == "Buf"
+            && matches!(self.mod_name_list[si.module].as_str(), "str" | "std_str" | "std/str")
+    }
+
+    pub(super) fn check_fstr(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, parts: &[FPart], span: Span) -> TyId {
+        let Some(&smi) = self.mod_names.get("str").or_else(|| self.mod_names.get("std/str")).or_else(|| self.mod_names.get("std_str")) else {
+            if ctx.report { self.diags.error("E108", span, "f-string requires 'std/str' module"); }
+            return self.types.error;
+        };
+        let Some(&buf_new) = self.fn_map[smi].get("buf_with_cap") else {
+            if ctx.report { self.diags.error("E108", span, "f-string requires 'str.buf_with_cap'"); }
+            return self.types.error;
+        };
+        let Some(&buf_sid) = self.struct_map[smi].get("Buf") else {
+            if ctx.report { self.diags.error("E108", span, "f-string requires 'str.Buf'"); }
+            return self.types.error;
+        };
+        let buf_ty = self.types.intern(Ty::Struct(buf_sid));
+        self.record_call(ctx, buf_new);
+        ctx.used_effects = ctx.used_effects.union(Effects::ALLOC);
+        let (pfns, _) = self.check_fstr_parts(arena, ctx, buf_sid, buf_new, parts, span);
+        let close_fn = if self.is_str_buf(buf_sid) && parts.iter().any(|p| matches!(p, FPart::Expr(x, _) if may_exit(arena, *x))) {
+            self.lookup_close_fn(buf_ty, span, false)
+        } else { None };
+        if let Some(f) = close_fn { self.record_call(ctx, f); }
+        if ctx.report { self.expr_res.insert(id, ExprRes::FStr { buf_new, parts: pfns, close_fn, pending: false }); }
+        buf_ty
+    }
+
+    pub(super) fn try_push_fstr(
+        &mut self,
+        ctx: &mut FnCtx,
+        recv: Option<ExprId>,
+        sid: StructId,
+        push_fn: FnId,
+        name: &str,
+        call: &CallSite<'_>,
+    ) -> Option<TyId> {
+        if name != "push"
+            || !call.type_args.is_empty()
+            || call.args.len() != 1
+            || !call.args[0].name.as_deref().is_none_or(|n| n == "s")
+            || !self.is_str_buf(sid)
+        {
+            return None;
+        }
+        let arg_id = call.args[0].value;
+        let (Expr::FStr(parts), fspan) = call.arena.get_expr(arg_id) else { return None };
+        let smi = self.types.structs[sid.0 as usize].module;
+        let Some(&buf_new) = self.fn_map[smi].get("buf_with_cap") else {
+            if ctx.report { self.diags.error("E108", fspan, "f-string requires 'str.buf_with_cap'"); }
+            return Some(self.types.void);
+        };
+        self.record_call(ctx, push_fn);
+        ctx.used_effects = ctx.used_effects.union(Effects::ALLOC);
+        let (pfns, need_alias_check) = self.check_fstr_parts(call.arena, ctx, sid, buf_new, parts, fspan);
+        let push_buf = self.lookup_method(sid, "push_buf", &[], call.span, false).unwrap_or(buf_new);
+        let close_fn = self.lookup_method(sid, "close", &[], call.span, false).unwrap_or(buf_new);
+        if need_alias_check {
+            self.record_call(ctx, buf_new);
+            self.record_call(ctx, push_buf);
+            self.record_call(ctx, close_fn);
+        }
+        self.expr_ty[arg_id.0 as usize] = self.types.void;
+        if ctx.report {
+            self.expr_res.insert(call.id, ExprRes::PushFStr {
+                recv, push_fn, buf_sid: sid, buf_new, push_buf, close_fn, parts: pfns, need_alias_check,
+            });
+        }
+        Some(self.types.void)
+    }
+
+    fn check_fstr_parts(
+        &mut self,
+        arena: &Arena,
+        ctx: &mut FnCtx,
+        buf_sid: StructId,
+        fallback: FnId,
+        parts: &[FPart],
+        span: Span,
+    ) -> (Vec<FnId>, bool) {
+        let mut pfns: Vec<FnId> = Vec::with_capacity(parts.len());
+        let mut need_alias_check = false;
+        for p in parts {
+            let mname: Option<&str> = match p {
+                FPart::Lit(_) => Some("push"),
+                FPart::Expr(eid, spec) => {
+                    let et = self.check_expr(arena, ctx, *eid, None);
+                    let esp = arena.get_expr(*eid).1;
+                    if et == self.types.error {
+                        None
+                    } else if *spec == 0x20000 {
+                        if ctx.report { self.diags.error("E116", esp, "invalid format specifier in f-string"); }
+                        None
+                    } else if (*spec & 0x10000) != 0 {
+                        if !self.types.is_int(et) {
+                            if ctx.report { self.diags.error("E116", esp, format!("numeric format specifier requires integer type, got '{}'", self.types.display(et))); }
+                            None
+                        } else if ((*spec >> 8) & 0xff) == 0 && matches!(self.types.get(et), Ty::Int { signed: true, .. }) {
+                            Some("push_int_fmt")
+                        } else {
+                            Some("push_uint_fmt")
+                        }
+                    } else if *spec == u32::from(b'x') {
+                        if self.types.is_int(et) { Some("push_hex") } else {
+                            if ctx.report { self.diags.error("E116", esp, format!("format ':x' requires integer type, got '{}'", self.types.display(et))); }
+                            None
+                        }
+                    } else if *spec == u32::from(b'c') {
+                        if self.types.is_int(et) { Some("push_byte") } else {
+                            if ctx.report { self.diags.error("E116", esp, format!("format ':c' requires integer/byte type, got '{}'", self.types.display(et))); }
+                            None
+                        }
+                    } else {
+                        match *self.types.get(et) {
+                            Ty::Str | Ty::Bytes => { need_alias_check = true; Some("push") }
+                            Ty::Slice(inn) if inn == self.types.u8_ => { need_alias_check = true; Some("push") }
+                            Ty::Bool => Some("push_bool"),
+                            Ty::Int { signed: true, .. } => Some("push_i64"),
+                            Ty::Int { signed: false, .. } => Some("push_u64"),
+                            Ty::Float { .. } => Some("push_f64"),
+                            Ty::Struct(s) if s == buf_sid => { need_alias_check = true; Some("push_buf") }
+                            Ty::Ptr { inner, .. } if matches!(*self.types.get(inner), Ty::Struct(s) if s == buf_sid) => {
+                                need_alias_check = true;
+                                Some("push_buf")
+                            }
+                            _ => {
+                                if ctx.report { self.diags.error("E116", esp, format!("cannot format type '{}' in f-string", self.types.display(et))); }
+                                None
+                            }
+                        }
+                    }
+                }
+            };
+            let fid = mname.and_then(|m| self.lookup_method(buf_sid, m, &[], span, false)).unwrap_or(fallback);
+            if mname.is_some() { self.record_call(ctx, fid); }
+            pfns.push(fid);
+        }
+        (pfns, need_alias_check)
+    }
+}

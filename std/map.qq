@@ -1,0 +1,481 @@
+/// Fast SwissTable-tagged open-addressing hash maps (`StrMap` and `U64Map`).
+/// Aligned 8-byte SWAR control groups: `0x00` = empty, `0x01` = tombstone, `0x80 | h2` = live.
+/// Single contiguous allocation (`ctrl` + aligned entry payload) per map.
+/// Deterministic fast keyed Wyhash-style default hash; opt-in random/keyed DoS-resistant mode (`*_new_keyed` / `*_new_random`).
+
+const _MAX_CAP = 1 << 56
+const _U64_MAX = 0xffff_ffff_ffff_ffff
+const _WY_SEED = 0xa076_1d64_78bd_642f
+const _WY_K1 = 0xe703_7ed1_a0b4_28db
+const _WY_M1 = 0xd6e8_feb8_6659_fd93
+const _WY_M2 = 0x9e37_79b9_7f4a_7c15
+const _SWAR_ONES = 0x0101_0101_0101_0101
+const _SWAR_HIGH = 0x8080_8080_8080_8080
+
+_u32_le(p const *byte,o uint) uint:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
+
+_u64_le(p const *byte,o uint) uint:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+
+_swar_eq(w,pat uint) uint { x=w^pat; ((x-_SWAR_ONES)&(~x))&_SWAR_HIGH }
+_swar_empty(w uint) uint: (~(w|(w<<7)))&_SWAR_HIGH
+_swar_tomb(w uint) uint: ((~w)&(w<<7))&_SWAR_HIGH
+_mix64(x uint) uint { v=(x^(x>>29))*_WY_M1; v^(v>>32) }
+_mix64_s(x,s uint) uint { v=((x^(x>>29))^s)*_WY_M1; v^(v>>32) }
+_mix64_2(x uint) uint { v=(x^(x>>31))*_WY_M2; v^(v>>32) }
+
+_hash_bytes(p const *byte,n,seed uint) uint:
+ if n>16:
+  h1=seed^n; h2=seed^_WY_K1; i=0
+  while n-i>16:
+   h1=(h1^_u64_le(p,i))*_WY_M1
+   h2=(h2^_u64_le(p,i+8))*_WY_M2
+   i+=16
+  h1=(h1^_u64_le(p,n-16))*_WY_M1
+  h2=(h2^_u64_le(p,n-8))*_WY_M2
+  return _mix64(h1^h2)
+ if n>=8:
+  w0=_u64_le(p,0)^seed^n; w1=_u64_le(p,n-8)^_WY_K1
+  v=((w0^(w0>>31))*_WY_M1)^((w1^(w1>>31))*_WY_M2)
+  return v^(v>>32)
+ if n>=4:
+  return _mix64((seed^n)^((_u32_le(p,0)<<32)|_u32_le(p,n-4)))
+ if n>0:
+  return _mix64((seed^n)^(((p[0] as uint)<<16)|((p[n>>1] as uint)<<8)|(p[n-1] as uint)))
+ _mix64(seed)
+
+_sip13_raw(k0,k1 uint,p const *byte,n uint) uint:
+ v0=k0^0x736f6d6570736575; v1=k1^0x646f72616e646f6d
+ v2=k0^0x6c7967656e657261; v3=k1^0x7465646279746573
+ i=0
+ while n-i>=8:
+  m=_u64_le(p,i); v3^=m
+  v0+=v1; v1=(v1<<13)|(v1>>51); v1^=v0; v0=(v0<<32)|(v0>>32)
+  v2+=v3; v3=(v3<<16)|(v3>>48); v3^=v2
+  v0+=v3; v3=(v3<<21)|(v3>>43); v3^=v0
+  v2+=v1; v1=(v1<<17)|(v1>>47); v1^=v2; v2=(v2<<32)|(v2>>32)
+  v0^=m; i+=8
+ b=(n&0xff)<<56; k=0
+ while i<n { b|=(p[i] as uint)<<(k<<3); i++; k++ }
+ v3^=b
+ v0+=v1; v1=(v1<<13)|(v1>>51); v1^=v0; v0=(v0<<32)|(v0>>32)
+ v2+=v3; v3=(v3<<16)|(v3>>48); v3^=v2
+ v0+=v3; v3=(v3<<21)|(v3>>43); v3^=v0
+ v2+=v1; v1=(v1<<17)|(v1>>47); v1^=v2; v2=(v2<<32)|(v2>>32)
+ v0^=b; v2^=0xff
+ for _r..3:
+  v0+=v1; v1=(v1<<13)|(v1>>51); v1^=v0; v0=(v0<<32)|(v0>>32)
+  v2+=v3; v3=(v3<<16)|(v3>>48); v3^=v2
+  v0+=v3; v3=(v3<<21)|(v3>>43); v3^=v0
+  v2+=v1; v1=(v1<<17)|(v1>>47); v1^=v2; v2=(v2<<32)|(v2>>32)
+ v0^v1^v2^v3
+
+/// Keyed SipHash-1-3 PRF over `s` (matches Aumasson-Bernstein & Rust `SipHasher13`).
+siphash13(k0,k1 uint,s str) uint: trust { _sip13_raw(k0,k1,s.ptr,s.len) }
+
+_rand_keys(k0 *uint,k1 *uint) bool uses io:
+ raw uint[2]
+ ok=trust { sys_random(raw.ptr as *byte,16) }>=0
+ trust { if ok { p=raw.ptr as const *byte; k0[0]=_u64_le(p,0); k1[0]=_u64_le(p,8) }; store(raw.ptr,0); store((raw.ptr as uint+8) as *uint,0) }
+ ok
+
+_oom() uses alloc:
+ p=alloc(_U64_MAX)
+ assert((p as uint)==0x10)
+
+_cap_for(need uint,is_str bool) uint:
+ nc=16
+ while nc<=_MAX_CAP:
+  lim=if is_str: nc-(nc>>3) else: nc-(nc>>2)
+  if lim>=need: return nc
+  if nc==_MAX_CAP: break
+  nc*=2
+ _U64_MAX
+
+_memeq(a const *byte,b const *byte,n uint) bool:
+ if a==b||n==0: return true
+ if n>=8:
+  if _u64_le(a,0)!=_u64_le(b,0)||_u64_le(a,n-8)!=_u64_le(b,n-8): return false
+  i=8
+  while n-i>8 { if _u64_le(a,i)!=_u64_le(b,i): return false; i+=8 }
+  return true
+ if n>=4: return _u32_le(a,0)==_u32_le(b,0)&&_u32_le(a,n-4)==_u32_le(b,n-4)
+ a[0]==b[0]&&a[n>>1]==b[n>>1]&&a[n-1]==b[n-1]
+
+/// Open-addressing string-to-uint map (stores borrowed `str` keys + cached 64-bit hashes).
+struct StrMap:
+ ctrl *uint
+ ents *uint
+ len,cap,fill,seed,k1 uint
+ keyed bool
+
+str_new() StrMap: trust { StrMap{ctrl=0 as *uint ents=0 as *uint len=0 cap=0 fill=0 seed=_WY_SEED k1=_WY_K1 keyed=false} }
+str_map() StrMap: str_new()
+str_new_keyed(k0,k1 uint) StrMap: trust { StrMap{ctrl=0 as *uint ents=0 as *uint len=0 cap=0 fill=0 seed=k0 k1=k1 keyed=true} }
+
+str_new_random() StrMap!rand uses io:
+ k0=0; k1=0
+ if !_rand_keys(&k0,&k1): fail rand
+ str_new_keyed(k0,k1)
+
+str_with_cap(cap uint) StrMap uses alloc mem:
+ if cap==0: return str_new()
+ m=str_new(); m._grow(_cap_for(cap,true)); m
+
+StrMap._grow(nc uint) uses alloc mem:
+ if nc<16||nc>_MAX_CAP||nc>(_U64_MAX/33): _oom()
+ raw=alloc(nc*33); memzero(raw,nc)
+ nctrl=raw as *uint; ne=(raw as uint+nc) as *uint
+ gmask=(nc>>3)-1; oc=ctrl; oe=ents; ocap=cap; ng=ocap>>3
+ for gi..ng:
+  w=oc[gi]; lm=w&_SWAR_HIGH
+  while lm!=0:
+   os=ctz(lm)>>3; lm&=lm-1
+   ob=((gi<<3)+os)<<2
+   kp=oe[ob]; kl=oe[ob+1]; v=oe[ob+2]; h=oe[ob+3]
+   g=h&gmask; cw=nctrl[g]
+   while (cw as int)<0 { g=(g+1)&gmask; cw=nctrl[g] }
+   ns=8-(clz(cw)>>3)
+   nctrl[g]=cw|(((w>>(os<<3))&0xff)<<(ns<<3))
+   nb=((g<<3)+ns)<<2
+   ne[nb]=kp; ne[nb+1]=kl; ne[nb+2]=v; ne[nb+3]=h
+ if ocap>0: free(oc as *byte)
+ ctrl=nctrl; ents=ne; cap=nc; fill=len
+
+StrMap._rehash() uses alloc mem:
+ if cap==0: _grow(16)
+ elif len==0 { memzero(ctrl as *byte,cap); fill=0 }
+ elif len*2<cap: _grow(cap)
+ else: _grow(cap*2)
+
+StrMap._set_tomb(kp const *byte,kl,val,h uint) uses mem:
+ gmask=(cap>>3)-1; c=ctrl; e=ents
+ tag=0x80|(h>>57); tpat=tag*_SWAR_ONES
+ g=h&gmask; tomb=cap; w=0; os=0
+ while true:
+  w=c[g]; em=_swar_eq(w,tpat)
+  while em!=0:
+   b=((g<<3)+(ctz(em)>>3))<<2
+   if e[b+3]==h&&e[b+1]==kl&&_memeq(e[b] as const *byte,kp,kl) { e[b+2]=val; return }
+   em&=em-1
+  if tomb==cap:
+   em=_swar_tomb(w)
+   if em!=0: tomb=(g<<3)+(ctz(em)>>3)
+  em=_swar_empty(w)
+  if em!=0 { os=ctz(em)>>3; break }
+  g=(g+1)&gmask
+ nb=0
+ if tomb<cap:
+  tg=tomb>>3; ts=(tomb&7)<<3
+  c[tg]=(c[tg]&(~(0xff<<ts)))|(tag<<ts)
+  nb=tomb<<2
+ else:
+  c[g]=w|(tag<<(os<<3))
+  nb=((g<<3)+os)<<2; fill++
+ e[nb]=kp as uint; e[nb+1]=kl; e[nb+2]=val; e[nb+3]=h; len++
+
+StrMap.set(key str,val uint) uses alloc mem:
+ if fill>=cap-(cap>>3): _rehash()
+ kp=key.ptr; kl=key.len
+ h=if keyed: _sip13_raw(seed,k1,kp,kl) else: _hash_bytes(kp,kl,seed)
+ if fill>len { _set_tomb(kp,kl,val,h); return }
+ gmask=(cap>>3)-1; c=ctrl; e=ents
+ tag=0x80|(h>>57); tpat=tag*_SWAR_ONES
+ g=h&gmask
+ while true:
+  w=c[g]; em=_swar_eq(w,tpat)
+  while em!=0:
+   b=((g<<3)+(ctz(em)>>3))<<2
+   if e[b+3]==h&&e[b+1]==kl&&_memeq(e[b] as const *byte,kp,kl) { e[b+2]=val; return }
+   em&=em-1
+  em=(~w)&_SWAR_HIGH
+  if em!=0:
+   os=ctz(em)>>3
+   c[g]=w|(tag<<(os<<3))
+   nb=((g<<3)+os)<<2
+   e[nb]=kp as uint; e[nb+1]=kl; e[nb+2]=val; e[nb+3]=h; fill++; len++; return
+  g=(g+1)&gmask
+
+StrMap.get(key str) ?uint uses mem:
+ if len==0: return none
+ kp=key.ptr; kl=key.len
+ h=if keyed: _sip13_raw(seed,k1,kp,kl) else: _hash_bytes(kp,kl,seed)
+ gmask=(cap>>3)-1; c=ctrl; e=ents
+ tpat=(0x80|(h>>57))*_SWAR_ONES; g=h&gmask
+ while true:
+  w=c[g]; em=_swar_eq(w,tpat)
+  while em!=0:
+   b=((g<<3)+(ctz(em)>>3))<<2
+   if e[b+3]==h&&e[b+1]==kl&&_memeq(e[b] as const *byte,kp,kl): return e[b+2]
+   em&=em-1
+  if _swar_empty(w)!=0: return none
+  g=(g+1)&gmask
+ none
+
+StrMap.has(key str) bool uses mem: if _=get(key): true else: false
+
+StrMap.remove(key str) bool uses mem:
+ if len==0: return false
+ kp=key.ptr; kl=key.len
+ h=if keyed: _sip13_raw(seed,k1,kp,kl) else: _hash_bytes(kp,kl,seed)
+ gmask=(cap>>3)-1; c=ctrl; e=ents
+ tpat=(0x80|(h>>57))*_SWAR_ONES; g=h&gmask
+ while true:
+  w=c[g]; em=_swar_eq(w,tpat)
+  while em!=0:
+   os=ctz(em)>>3; b=((g<<3)+os)<<2
+   if e[b+3]==h&&e[b+1]==kl&&_memeq(e[b] as const *byte,kp,kl):
+    sh=os<<3
+    if _swar_empty(w)!=0 { c[g]=w&(~(0xff<<sh)); fill-- }
+    else: c[g]=(w&(~(0xff<<sh)))|(1<<sh)
+    len--; return true
+   em&=em-1
+  if _swar_empty(w)!=0: return false
+  g=(g+1)&gmask
+ false
+
+StrMap.clear():
+ if cap>0 { trust { memzero(ctrl as *byte,cap) }; len=0; fill=0 }
+
+StrMap.close() uses alloc:
+ if cap>0 { trust { free(ctrl as *byte); ctrl=0 as *uint; ents=0 as *uint }; cap=0; len=0; fill=0 }
+
+/// Open-addressing uint-to-uint map.
+struct U64Map:
+ ctrl *uint
+ kv *uint
+ len,cap,fill,seed,k1 uint
+ keyed bool
+
+u64_new() U64Map: trust { U64Map{ctrl=0 as *uint kv=0 as *uint len=0 cap=0 fill=0 seed=_WY_SEED k1=_WY_K1 keyed=false} }
+u64_map() U64Map: u64_new()
+u64_new_keyed(k0,k1 uint) U64Map: trust { U64Map{ctrl=0 as *uint kv=0 as *uint len=0 cap=0 fill=0 seed=k0 k1=k1 keyed=true} }
+
+u64_new_random() U64Map!rand uses io:
+ k0=0; k1=0
+ if !_rand_keys(&k0,&k1): fail rand
+ u64_new_keyed(k0,k1)
+
+u64_with_cap(cap uint) U64Map uses alloc:
+ if cap==0: return u64_new()
+ m=u64_new(); trust { m._grow(_cap_for(cap,false)) }; m
+
+U64Map._grow(nc uint) uses alloc mem:
+ if nc<16||nc>_MAX_CAP||nc>(_U64_MAX/17): _oom()
+ raw=alloc(nc*17); memzero(raw,nc)
+ nctrl=raw as *uint; nkv=(raw as uint+nc) as *uint
+ gmask=(nc>>3)-1; oc=ctrl; okv=kv; ocap=cap; sd=seed; is_k=keyed; k1v=k1; ng=ocap>>3
+ if !is_k:
+  for gi..ng:
+   w=oc[gi]; lm=w&_SWAR_HIGH
+   while lm!=0:
+    os=ctz(lm)>>3; lm&=lm-1
+    ob=((gi<<3)+os)<<1; k=okv[ob]; v=okv[ob+1]
+    g=_mix64_s(k,sd)&gmask; cw=nctrl[g]
+    while (cw as int)<0 { g=(g+1)&gmask; cw=nctrl[g] }
+    ns=8-(clz(cw)>>3)
+    nctrl[g]=cw|(((w>>(os<<3))&0xff)<<(ns<<3))
+    nb=((g<<3)+ns)<<1; nkv[nb]=k; nkv[nb+1]=v
+ else:
+  for gi..ng:
+   w=oc[gi]; lm=w&_SWAR_HIGH
+   while lm!=0:
+    os=ctz(lm)>>3; lm&=lm-1
+    ob=((gi<<3)+os)<<1; k=okv[ob]; v=okv[ob+1]
+    g=_mix64_2(_mix64_s(k,sd)^k1v)&gmask; cw=nctrl[g]
+    while (cw as int)<0 { g=(g+1)&gmask; cw=nctrl[g] }
+    ns=8-(clz(cw)>>3)
+    nctrl[g]=cw|(((w>>(os<<3))&0xff)<<(ns<<3))
+    nb=((g<<3)+ns)<<1; nkv[nb]=k; nkv[nb+1]=v
+ if ocap>0: free(oc as *byte)
+ ctrl=nctrl; kv=nkv; cap=nc; fill=len
+
+U64Map._rehash() uses alloc mem:
+ if cap==0: _grow(16)
+ elif len==0 { memzero(ctrl as *byte,cap); fill=0 }
+ elif len*2<cap: _grow(cap)
+ else: _grow(cap*2)
+
+U64Map._set_tomb(key,val,h uint) uses mem:
+ gmask=(cap>>3)-1; c=ctrl; p=kv
+ tag=0x80|(h>>57); tpat=tag*_SWAR_ONES
+ g=h&gmask; tomb=cap; w=0; os=0
+ while true:
+  w=c[g]; em=_swar_eq(w,tpat)
+  while em!=0:
+   b=((g<<3)+(ctz(em)>>3))<<1
+   if p[b]==key { p[b+1]=val; return }
+   em&=em-1
+  if tomb==cap:
+   em=_swar_tomb(w)
+   if em!=0: tomb=(g<<3)+(ctz(em)>>3)
+  em=_swar_empty(w)
+  if em!=0 { os=ctz(em)>>3; break }
+  g=(g+1)&gmask
+ nb=0
+ if tomb<cap:
+  tg=tomb>>3; ts=(tomb&7)<<3
+  c[tg]=(c[tg]&(~(0xff<<ts)))|(tag<<ts)
+  nb=tomb<<1
+ else:
+  c[g]=w|(tag<<(os<<3))
+  nb=((g<<3)+os)<<1; fill++
+ p[nb]=key; p[nb+1]=val; len++
+
+U64Map.set(key,val uint) uses alloc:
+ trust:
+  if fill>=cap-(cap>>2): _rehash()
+  h=_mix64_s(key,seed)
+  if keyed: h=_mix64_2(h^k1)
+  if fill>len { _set_tomb(key,val,h); return }
+  gmask=(cap>>3)-1; c=ctrl; p=kv
+  tag=0x80|(h>>57); tpat=tag*_SWAR_ONES
+  g=h&gmask
+  while true:
+   w=c[g]; em=_swar_eq(w,tpat)
+   while em!=0:
+    b=((g<<3)+(ctz(em)>>3))<<1
+    if p[b]==key { p[b+1]=val; return }
+    em&=em-1
+   em=(~w)&_SWAR_HIGH
+   if em!=0:
+    os=ctz(em)>>3
+    c[g]=w|(tag<<(os<<3))
+    nb=((g<<3)+os)<<1
+    p[nb]=key; p[nb+1]=val; fill++; len++; return
+   g=(g+1)&gmask
+
+U64Map.get(key uint) ?uint:
+ if len==0: return none
+ trust:
+  h=_mix64_s(key,seed)
+  if keyed: h=_mix64_2(h^k1)
+  gmask=(cap>>3)-1; c=ctrl; p=kv
+  tpat=(0x80|(h>>57))*_SWAR_ONES; g=h&gmask
+  while true:
+   w=c[g]; em=_swar_eq(w,tpat)
+   while em!=0:
+    b=((g<<3)+(ctz(em)>>3))<<1
+    if p[b]==key: return p[b+1]
+    em&=em-1
+   if _swar_empty(w)!=0: return none
+   g=(g+1)&gmask
+ none
+
+U64Map.has(key uint) bool: if _=get(key): true else: false
+
+U64Map.remove(key uint) bool:
+ if len==0: return false
+ trust:
+  h=_mix64_s(key,seed)
+  if keyed: h=_mix64_2(h^k1)
+  gmask=(cap>>3)-1; c=ctrl; p=kv
+  tpat=(0x80|(h>>57))*_SWAR_ONES; g=h&gmask
+  while true:
+   w=c[g]; em=_swar_eq(w,tpat)
+   while em!=0:
+    os=ctz(em)>>3; b=((g<<3)+os)<<1
+    if p[b]==key:
+     sh=os<<3
+     if _swar_empty(w)!=0 { c[g]=w&(~(0xff<<sh)); fill-- }
+     else: c[g]=(w&(~(0xff<<sh)))|(1<<sh)
+     len--; return true
+    em&=em-1
+   if _swar_empty(w)!=0: return false
+   g=(g+1)&gmask
+ false
+
+U64Map.clear():
+ if cap>0 { trust { memzero(ctrl as *byte,cap) }; len=0; fill=0 }
+
+U64Map.close() uses alloc:
+ if cap>0 { trust { free(ctrl as *byte); ctrl=0 as *uint; kv=0 as *uint }; cap=0; len=0; fill=0 }
+
+test "StrMap, U64Map, clear, and keyed SipHash-1-3":
+ sm=str_new(); sm.set("alpha",1); sm.set("beta",2); sm.set("alpha",10)
+ assert((sm.get("alpha") ?? 0)==10&&(sm.get("beta") ?? 0)==2&&(sm.get("gamma") ?? 99)==99)
+ assert(sm.has("alpha")&&!sm.has("gamma")&&sm.len==2)
+ assert(sm.remove("alpha")&&!sm.remove("alpha")&&!sm.has("alpha")&&sm.len==1)
+ sm.set("alpha",77); assert((sm.get("alpha") ?? 0)==77&&sm.len==2)
+ sc=sm.cap; sm.clear(); assert(sm.len==0&&sm.cap==sc&&!sm.has("alpha")&&!sm.has("beta"))
+ sm.set("beta",9); assert((sm.get("beta") ?? 0)==9); sm.close()
+ sm2=str_with_cap(0); assert(sm2.cap==0&&!sm2.remove("x")&&(sm2.get("x") ?? 5)==5); sm2.close()
+ sm1=str_with_cap(1); assert(sm1.cap==16); sm1.set("",42); assert((sm1.get("") ?? 0)==42&&sm1.remove("")&&!sm1.has("")); sm1.close()
+ um=u64_with_cap(8); assert(um.cap==16)
+ for i..100: um.set(i*7,i*i)
+ assert(um.len==100&&(um.get(49) ?? 0)==49&&um.has(49)&&(um.get(3) ?? 999)==999&&!um.has(3))
+ for i..50: assert(um.remove(i*7))
+ assert(um.len==50)
+ for i..50: assert(!um.has(i*7)&&!um.remove(i*7))
+ for i in 50..100: assert((um.get(i*7) ?? 9999)==i*i)
+ // Tombstone storm: 2000 insert-delete cycles must not grow cap unboundedly or corrupt survivors.
+ cap_before=um.cap
+ for r..2000 { um.set(10000+r,r); assert(um.remove(10000+r)) }
+ assert(um.cap<=cap_before*2&&um.len==50)
+ for i in 50..100: assert((um.get(i*7) ?? 9999)==i*i)
+ // Boundary keys: 0, u64::MAX, 1, u64::MAX - 1; reuse after clear & close.
+ um.set(0,12345); um.set(_U64_MAX,99999); um.set(1,11); um.set(_U64_MAX-1,88)
+ assert((um.get(0) ?? 0)==12345&&(um.get(_U64_MAX) ?? 0)==99999&&(um.get(_U64_MAX-1) ?? 0)==88&&um.len==54)
+ assert(um.remove(0)&&um.remove(_U64_MAX)&&!um.has(0)&&!um.has(_U64_MAX))
+ uc=um.cap; um.clear(); assert(um.len==0&&um.cap==uc&&!um.has(1))
+ um.set(_U64_MAX,7); assert((um.get(_U64_MAX) ?? 0)==7); um.close()
+ um0=u64_with_cap(0); um1=u64_with_cap(1); assert(um0.cap==0&&um1.cap==16&&!um0.remove(0)); um0.close(); um1.close()
+ // Official Aumasson-Bernstein SipHash-1-3 test vectors (key 00..0f, lens 0,1,7,8,15,16,63).
+ k0=0x0706050403020100; k1=0x0f0e0d0c0b0a0908
+ msg byte[63]; for i..63 { msg[i]=i as byte }
+ assert(siphash13(k0,k1,msg[0..0] as str)==0xabac0158050fc4dc)
+ assert(siphash13(k0,k1,msg[0..1] as str)==0xc9f49bf37d57ca93)
+ assert(siphash13(k0,k1,msg[0..7] as str)==0xd3927d989bb11140)
+ assert(siphash13(k0,k1,msg[0..8] as str)==0x369095118d299a8e)
+ assert(siphash13(k0,k1,msg[0..15] as str)==0xd320d86d2a519956)
+ assert(siphash13(k0,k1,msg[0..16] as str)==0xcc4fdd1a7d908b66)
+ assert(siphash13(k0,k1,msg[0..63] as str)==0x9d199062b7bbb3a8)
+ assert(siphash13(0,0,"")==0xd1fba762150c532c&&siphash13(0,0,"abc")==0xc03bc3a0042630f2)
+ sk=str_new_keyed(0,0); assert(sk.keyed); sk.set("a",1); sk.set("b",2); assert((sk.get("b") ?? 0)==2); sk.close()
+ sr=str_new_random()?; sr2=str_new_random()?; assert(sr.keyed&&(sr.seed!=sr2.seed||sr.k1!=sr2.k1))
+ sr.set("k",42); assert((sr.get("k") ?? 0)==42); sr.clear(); assert(sr.keyed&&sr.len==0&&!sr.has("k"))
+ sr.set("k",7); assert((sr.get("k") ?? 0)==7); sr.close(); sr2.close()
+ uk=u64_new_keyed(k0,k1); for i..40 { uk.set(i*13,i) }; assert((uk.get(26) ?? 0)==2); uk.close()
+ ur=u64_new_random()?; ur2=u64_new_random()?; assert(ur.keyed&&(ur.seed!=ur2.seed||ur.k1!=ur2.k1))
+ for i..200 { ur.set(i*17+3,i*3+1) }
+ assert(ur.len==200&&(ur.get(100*17+3) ?? 0)==301)
+ for i..150 { assert(ur.remove(i*17+3)) }
+ for i..100 { ur.set(50000+i,i) }
+ assert(ur.len==150&&(ur.get(170*17+3) ?? 0)==511&&!ur.has(3))
+ ur.close(); ur2.close()
+ // StrMap length-boundary _memeq, tombstone storm & aliasing stress (lens 0..35).
+ st=str_new(); assert(!st.keyed&&st.seed==_WY_SEED)
+ buf byte[64]; for i..64 { buf[i]=('a' as uint+(i%26)) as byte }
+ buf2 byte[64]; for i..64 { buf2[i]=buf[i] }
+ for l..36 { st.set(buf[0..l] as str,l+100) }
+ assert(st.len==36)
+ for l..36:
+  assert((st.get(buf[0..l] as str) ?? 0)==l+100&&(st.get(buf2[0..l] as str) ?? 0)==l+100)
+  if l>0:
+   mi=l>>1; buf2[mi]^=1; assert(!st.has(buf2[0..l] as str)); buf2[mi]^=1
+ // Update existing key via distinct equal slice (aliasing) + tombstone storm.
+ st.set(buf2[0..16] as str,777); assert(st.len==36&&(st.get(buf[0..16] as str) ?? 0)==777)
+ for l..24 { assert(st.remove(buf[0..l] as str)) }
+ sc2=st.cap
+ kb byte[8]
+ for r..300:
+  for j..8 { kb[j]=('A' as uint+((r>>(j*2))&15)) as byte }
+  ks=kb[0..8] as str; st.set(ks,r); assert((st.get(ks) ?? 9999)==r&&st.remove(ks))
+ assert(st.cap<=sc2*2&&st.len==12)
+ for l in 24..36 { assert((st.get(buf[0..l] as str) ?? 0)==l+100) }
+ // Verify _cap_for overflow returns _U64_MAX without wraparound.
+ assert(_cap_for(_U64_MAX,false)==_U64_MAX&&_cap_for(_U64_MAX,true)==_U64_MAX)
+ st.close()
+ // Force full-group tombstones (cap=16 -> 2 groups of 8, 12 live keys), update past tombstones, zero-alloc empty rehash.
+ tm=u64_with_cap(12); assert(tm.cap==16)
+ for i..12 { tm.set(i+1,i*10) }
+ assert(tm.len==12&&tm.cap==16)
+ for i..6 { assert(tm.remove(i+1)) }
+ for i in 6..12 { tm.set(i+1,i*100) }
+ assert(tm.len==6)
+ for i in 6..12 { assert((tm.get(i+1) ?? 0)==i*100&&tm.remove(i+1)) }
+ assert(tm.len==0)
+ for i..12 { tm.set(100+i,i) }
+ assert(tm.len==12&&tm.cap==16)
+ tm.close()

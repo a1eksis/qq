@@ -1,0 +1,108 @@
+/// Scalar FIPS 180-4 single-block SHA-256 leaf thunk for x86-64 (SysV, Win64, and freestanding raw).
+/// Reuses `a64_sha2.k_word` for `K[64]` in 16-byte-aligned `.rodata`, uses stack bounce buffers
+/// (`h[8]` = 32B, `w[64]` = 256B, `b[64]` = 64B) for unaligned/overlap safety with zero red zone,
+/// and preserves all callee-saved GPRs (`rbx, rbp, r12..r15`, plus `rdi, rsi` on Win64).
+
+import x64_asm.*
+
+_FRAME = 360 // 32 (h) + 256 (w) + 64 (b) + 8 (keeps RSP 16B-aligned after even push count)
+_OFF_W = 32
+_OFF_B = 288
+
+_emit_k_table(ro *Buf) uint:
+ while (ro.len & 15) != 0: ro.push_byte(0)
+ off = ro.len
+ for i..64: a64_asm.put32(ro, a64_sha2.k_word(i))
+ off
+
+/// Emits `sha256_block(st *word, blk const *byte)` thunk; returns entry byte offset in `a.code`.
+emit_sha256_block(a *Asm, ro *Buf, is_win bool) uint uses alloc:
+ k_off = _emit_k_table(ro)
+ entry = a.pos()
+ a.push(RBX); a.push(RBP); a.push(R12); a.push(R13); a.push(R14); a.push(R15)
+ if is_win { a.push(RDI); a.push(RSI); a.mov_rr(RDI, RCX); a.mov_rr(RSI, RDX) }
+ a.sub_i(RSP, _FRAME as int)
+ a.mov_rr(RBP, RDI)
+
+ // Copy h[8] (32B) and b[64] (64B) into stack bounce buffers (unaligned- and overlap-safe).
+ for i..4 { a.load(RAX, RBP, (i * 8) as int, 8); a.store(RSP, (i * 8) as int, RAX, 8) }
+ for i..8 { a.load(RAX, RSI, (i * 8) as int, 8); a.store(RSP, (_OFF_B + i * 8) as int, RAX, 8) }
+
+ // Big-endian decode b[0..64] -> w[0..16].
+ a.mov_ri64(RCX, 0)
+ lp_w0 = a.pos()
+ a.lea_idx(RAX, RSP, RCX, 2, _OFF_B as int)
+ a.load(RAX, RAX, 0 as int, 4)
+ a.bswap32(RAX)
+ a.lea_idx(RDX, RSP, RCX, 2, _OFF_W as int)
+ a.store(RDX, 0 as int, RAX, 4)
+ a.add_i(RCX, 1 as int)
+ a.cmp_i(RCX, 16 as int)
+ a.jcc_pos(CC_B, lp_w0)
+
+ // Expand message schedule w[16..64] (`RCX` is already 16).
+ lp_w1 = a.pos()
+ a.lea_idx(RSI, RSP, RCX, 2, _OFF_W as int)
+ a.load(RDX, RSI, -60 as int, 4) // w[i-15]
+ a.mov_rr32(RAX, RDX); a.ror32_i(RAX, 7)
+ a.mov_rr32(RBX, RDX); a.ror32_i(RBX, 18); a.xor32(RAX, RBX)
+ a.shr32_i(RDX, 3); a.xor32(RAX, RDX)
+ a.load(RDX, RSI, -64 as int, 4); a.add32(RAX, RDX) // + w[i-16]
+ a.load(RDX, RSI, -28 as int, 4); a.add32(RAX, RDX) // + w[i-7]
+ a.load(RBX, RSI, -8 as int, 4) // w[i-2]
+ a.mov_rr32(RDX, RBX); a.ror32_i(RDX, 17)
+ a.mov_rr32(RDI, RBX); a.ror32_i(RDI, 19); a.xor32(RDX, RDI)
+ a.shr32_i(RBX, 10); a.xor32(RDX, RBX)
+ a.add32(RAX, RDX)
+ a.store(RSI, 0 as int, RAX, 4)
+ a.add_i(RCX, 1 as int)
+ a.cmp_i(RCX, 64 as int)
+ a.jcc_pos(CC_B, lp_w1)
+
+ // Load working state a..h into R8..R15 and &K[0] into RDI.
+ for i..8: a.load(R8 + i, RSP, (i * 4) as int, 4)
+ kp = a.lea_rip(RDI); a.add_fix(FX_RO, kp, k_off)
+
+ // 64 FIPS 180-4 compression rounds.
+ a.mov_ri64(RCX, 0)
+ lp_r = a.pos()
+ // s1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25) -> RAX
+ a.mov_rr32(RAX, R12); a.ror32_i(RAX, 6)
+ a.mov_rr32(RDX, R12); a.ror32_i(RDX, 11); a.xor32(RAX, RDX)
+ a.mov_rr32(RDX, R12); a.ror32_i(RDX, 25); a.xor32(RAX, RDX)
+ // ch = (e & f) ^ ((~e) & g) -> RDX
+ a.mov_rr32(RDX, R12); a.and32(RDX, R13)
+ a.mov_rr32(RBX, R12); a.not32(RBX); a.and32(RBX, R14); a.xor32(RDX, RBX)
+ // t1 = s1 + ch + h + K[i] + w[i] -> RAX
+ a.add32(RAX, RDX); a.add32(RAX, R15)
+ a.lea_idx(RSI, RDI, RCX, 2, 0 as int); a.load(RDX, RSI, 0 as int, 4); a.add32(RAX, RDX)
+ a.lea_idx(RSI, RSP, RCX, 2, _OFF_W as int); a.load(RDX, RSI, 0 as int, 4); a.add32(RAX, RDX)
+ // s0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22) -> RBX
+ a.mov_rr32(RBX, R8); a.ror32_i(RBX, 2)
+ a.mov_rr32(RDX, R8); a.ror32_i(RDX, 13); a.xor32(RBX, RDX)
+ a.mov_rr32(RDX, R8); a.ror32_i(RDX, 22); a.xor32(RBX, RDX)
+ // maj = (a & b) ^ (a & c) ^ (b & c) -> RDX; t2 = s0 + maj -> RBX
+ a.mov_rr32(RDX, R8); a.and32(RDX, R9)
+ a.mov_rr32(RSI, R8); a.and32(RSI, R10); a.xor32(RDX, RSI)
+ a.mov_rr32(RSI, R9); a.and32(RSI, R10); a.xor32(RDX, RSI)
+ a.add32(RBX, RDX)
+ // Rotate state: h=g, g=f, f=e, e=d+t1, d=c, c=b, b=a, a=t1+t2.
+ a.mov_rr32(R15, R14); a.mov_rr32(R14, R13); a.mov_rr32(R13, R12)
+ a.mov_rr32(R12, R11); a.add32(R12, RAX)
+ a.mov_rr32(R11, R10); a.mov_rr32(R10, R9); a.mov_rr32(R9, R8)
+ a.mov_rr32(R8, RAX); a.add32(R8, RBX)
+ a.add_i(RCX, 1 as int)
+ a.cmp_i(RCX, 64 as int)
+ a.jcc_pos(CC_B, lp_r)
+
+ // Accumulate into h[0..8] and write back to st (RBP).
+ for i..8:
+  off = (i * 4) as int
+  a.load(RAX, RSP, off, 4); a.add32(RAX, R8 + i); a.store(RSP, off, RAX, 4)
+ for i..4 { a.load(RAX, RSP, (i * 8) as int, 8); a.store(RBP, (i * 8) as int, RAX, 8) }
+
+ a.add_i(RSP, _FRAME as int)
+ if is_win { a.pop(RSI); a.pop(RDI) }
+ a.pop(R15); a.pop(R14); a.pop(R13); a.pop(R12); a.pop(RBP); a.pop(RBX)
+ a.ret_()
+ entry

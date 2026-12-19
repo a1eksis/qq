@@ -1,0 +1,146 @@
+use super::collect::Checker;
+use super::fx::{FnCtx, NO_TY};
+use super::safety_state::{OwnerPair, SCtx, State, VarId};
+use super::safety_sum::SafetySummaries;
+use super::safety_util::is_escape_ty;
+use super::*;
+
+impl Checker<'_> {
+    pub(super) fn check_match(&mut self, arena: &Arena, ctx: &mut FnCtx, scrut: ExprId, arms: &[MatchArm], tail_exp: Option<TyId>, is_expr: bool) -> TyId {
+        let st0 = self.check_expr(arena, ctx, scrut, None);
+        let st = match *self.types.get(st0) { Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Enum(_)) => inner, _ => st0 };
+        let req_c = is_expr || tail_exp.is_some_and(|t| t != self.types.void) || ctx.in_inf_ret_tail;
+        let strict_void = is_expr || tail_exp.is_some_and(|t| t != self.types.void);
+        let (mut res, mut res_ca, mut res_div) = (self.types.void, false, true);
+        for arm in arms {
+            ctx.push_scope();
+            self.check_pattern(ctx, st, &arm.pat, arm.span, true);
+            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
+            let at = self.check_block(arena, ctx, &arm.body, exp);
+            ctx.pop_scope();
+            (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), at, &arm.body, req_c, strict_void, arm.span);
+        }
+        if ctx.report && req_c && self.check_nonnull_ty(tail_exp.unwrap_or(res)) && !super::safety_util::match_is_exhaustive(&self.types, st, arms) {
+            self.diags.error("E116", arena.get_expr(scrut).1, format!("non-exhaustive match producing non-null type '{}'", self.types.display(tail_exp.unwrap_or(res))));
+        }
+        res
+    }
+
+    // Only a plain constant can stand in for a missing variant. A leading dot
+    // or payload binding is always an explicit variant pattern.
+    fn pattern_const(&mut self, ctx: &FnCtx, st: TyId, name: &str, span: Span) -> bool {
+        let ty = if let Some((prefix, nm)) = name.split_once('.') {
+            let Some(mi) = self.lookup_module(ctx.module, prefix) else { return false };
+            let Some(&(ty, _, _)) = self.consts[mi].get(nm) else { return false };
+            if !self.check_privacy(ctx.module, mi, nm, span, ctx.report) { return true; }
+            ty
+        } else {
+            match self.lookup_const_val(ctx.module, name, span, ctx.report) {
+                Ok(Some((ty, _, _))) => ty,
+                Ok(None) => return false,
+                Err(()) => return true, // Already diagnosed ambiguity.
+            }
+        };
+        if let Ty::Enum(eid) = *self.types.get(st)
+            && (self.types.enums[eid.0 as usize].is_tagged || (ty != st && !self.types.is_int(ty)))
+        {
+            self.diags.error("E116", span, format!("constant '{name}' cannot match this enum"));
+        }
+        true
+    }
+
+    fn check_pattern(&mut self, ctx: &mut FnCtx, scrut_ty: TyId, pat: &Pattern, span: Span, bind: bool) {
+        match pat {
+            Pattern::Or(ps) => {
+                let before = self.diags.items.len();
+                for (i, p) in ps.iter().enumerate() { self.check_pattern(ctx, scrut_ty, p, span, bind && i == 0); }
+                if ctx.report && self.diags.items.len() == before && let Ty::Enum(eid) = *self.types.get(scrut_ty) {
+                    let en = &self.types.enums[eid.0 as usize];
+                    if ps.windows(2).any(|w| !binding_layout(&w[0], en).eq(binding_layout(&w[1], en))) {
+                        self.diags.error("E116", span, "match alternatives must have identical names and field types through the last named binding");
+                    }
+                }
+            }
+            Pattern::Variant { name, dot, binds } => {
+                if let Ty::Enum(eid) = *self.types.get(scrut_ty) {
+                    if let Some(vidx) = self.types.enums[eid.0 as usize].variant_index(name) {
+                        let fields = &self.types.enums[eid.0 as usize].variants[vidx].fields;
+                        let nf = fields.len();
+                        if ctx.report && !binds.is_empty() && binds.len() != nf {
+                            self.diags.error("E111", span, format!("variant '{name}' has {nf} field(s), pattern binds {}", binds.len()));
+                        }
+                        for (i, b) in binds.iter().enumerate() {
+                            if bind && b != "_" { ctx.define(b, fields.get(i).map_or(self.types.error, |f| f.1)); }
+                        }
+                    } else if ctx.report && (*dot || !binds.is_empty() || !self.pattern_const(ctx, scrut_ty, name, span)) {
+                        self.diags.error("E107", span, format!("unknown enum variant '{name}'"));
+                    }
+                } else if ctx.report && scrut_ty != self.types.error {
+                    if *dot || !binds.is_empty() || (name.contains('.') && !self.pattern_const(ctx, scrut_ty, name, span)) {
+                        self.diags.error("E107", span, format!("variant pattern '{name}' cannot match '{}'", self.types.display(scrut_ty)));
+                    } else if !name.contains('.') && name != "true" && name != "false" {
+                        let _ = self.lookup_const_val(ctx.module, name, span, true);
+                    }
+                }
+            }
+            Pattern::Range { .. } => if ctx.report && scrut_ty != self.types.error && !self.types.is_int(scrut_ty) { self.diags.error("E116", span, "range pattern requires integer or byte scrutinee"); },
+            Pattern::Int(_) | Pattern::Char(_) | Pattern::Str(_) => {
+                if ctx.report && let Ty::Enum(eid) = *self.types.get(scrut_ty)
+                    && (matches!(pat, Pattern::Str(_)) || self.types.enums[eid.0 as usize].is_tagged)
+                {
+                    self.diags.error("E116", span, "literal pattern cannot match this enum");
+                }
+            }
+            Pattern::Wild => {}
+        }
+    }
+
+    // Keep the caller's identity across copies of borrowed enum payload pointers.
+    pub(super) fn track_enum_param(&self, sum: &SafetySummaries, st: &mut State, vid: VarId, ty: TyId) {
+        let et = match *self.types.get(ty) { Ty::Ptr { inner, .. } => inner, _ => ty };
+        if matches!(self.types.get(et), Ty::Enum(_)) && (et != ty || !sum.is_owning_ty(&self.types, et))
+            && super::safety_arena::ty_has_mut_owning_ptr(&self.types, sum, et, &mut Vec::new())
+        {
+            st.borrows.entry(vid).or_default().insert(vid);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_pat(&self, p: &Pattern, sty: TyId, sp: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, esc: bool, pa: bool, own: &OwnerPair, root: Option<VarId>, binds_own: &mut bool) {
+        if sty == NO_TY { return; }
+        let Some((eid, borrowed)) = self.types.enum_id_of(sty) else { return };
+        bindings(p, &self.types.enums[eid.0 as usize], &mut |i, b, ty| {
+            let bv = sc.def_var((8 + i as u32, sp.start), b);
+            if sum.is_owning_ty(&self.types, ty) {
+                // A shallow copy through *Enum can only be read within the arm.
+                if borrowed { sc.match_owners.push(bv); } else { *binds_own = true; }
+            } else if !is_escape_ty(&self.types, ty, &mut Vec::new()) {
+                st.bind(bv, false, false, OwnerPair::default());
+                return;
+            }
+            let mut owners = own.clone();
+            if owners.0.is_empty() && let Some(v) = root && let Ty::Ptr { inner, .. } = *self.types.get(ty)
+                && sum.is_owning_ty(&self.types, inner) { owners.0.insert(v); }
+            st.bind(bv, esc, pa, owners);
+        });
+    }
+}
+
+// QQ and the C backend can disagree on the sizes of empty fields and optionals.
+// Require identical types through the last named field across alternatives.
+fn binding_layout<'a>(p: &'a Pattern, en: &'a EnumInfo) -> impl Iterator<Item = (&'a str, TyId)> {
+    let mut names: &[String] = &[];
+    let mut fields: &[(String, TyId, u64)] = &[];
+    if let Pattern::Variant { name, binds, .. } = p && let Some(vi) = en.variant_index(name) {
+        names = binds;
+        fields = &en.variants[vi].fields;
+    }
+    let n = names.iter().rposition(|b| b != "_").map_or(0, |i| i + 1);
+    names.iter().take(n).zip(fields).map(|(b, (_, ty, _))| (b.as_str(), *ty))
+}
+
+pub(super) fn bindings(p: &Pattern, en: &EnumInfo, f: &mut impl FnMut(usize, &str, TyId)) {
+    // Equivalent bindings are installed once, just as in MIR lowering.
+    let p = match p { Pattern::Or(ps) => ps.first().unwrap_or(p), _ => p };
+    for (i, (b, ty)) in binding_layout(p, en).enumerate() { if b != "_" { f(i, b, ty); } }
+}

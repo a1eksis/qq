@@ -1,0 +1,494 @@
+/// C11 expression emission, lvalues, casts, coercions, and binary ops (zero-alloc direct to g.eb / g.out).
+
+import ast.*; import cgen.*; import tys.*
+emit_truthy(g *CGen, eid uint) uses alloc mem:
+ if g.sm.is_opt(g.sm.einfo[eid].ty) { ewb(g, '('); emit_expr(g, eid); ew(g, ").ok") }
+ else: emit_expr(g, eid)
+
+emit_cond(g *CGen, eid uint) uses alloc mem:
+ if trust { g.sm.ctx.exprs.ptr[eid].kind } == EK_BINARY && trust { g.sm.ctx.exprs.ptr[eid].a } == BO_EQ:
+  eb = trust { g.sm.ctx.exprs.ptr[eid].b }; ec = trust { g.sm.ctx.exprs.ptr[eid].c }
+  lt = trust { g.sm.einfo.ptr[eb].ty }; rt = trust { g.sm.einfo.ptr[ec].ty }
+  if !(g.sm.is_str_like(lt) && g.sm.is_str_like(rt)):
+   _emit_bin_bare(g, eid, BO_EQ, eb, ec, trust { g.sm.einfo.ptr[eid].ty }, false); return
+ emit_truthy(g, eid)
+
+w_truthy_tm(g *CGen, tid, ty uint) uses alloc mem:
+ w_tm(g, tid)
+ if g.sm.is_opt(ty): w(g, ".ok")
+
+is_addr(g *CGen, eid uint) bool:
+ ex = &g.sm.ctx.exprs[eid]; ei = &g.sm.einfo[eid]
+ k = ex.kind; rk = ei.rk
+ if rk == RK_ENUM_VAL || rk == RK_CONST || rk == RK_FNVAL || rk == RK_SLICE_LEN || rk == RK_SLICE_PTR || (rk == RK_CAPTURE && ei.r2 != 0): return false
+ if (rk == RK_FIELD || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD) && g.sm.ty_size(ei.ty) == 0: return false
+ k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !ex.flag) || k == EK_DEREF
+
+emit_lval(g *CGen, eid uint) uses alloc mem:
+ rk = trust { g.sm.einfo.ptr[eid].rk }
+ if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
+ if rk == RK_SELF { ew(g, "qqv_self"); return }
+ if rk == RK_GLOBAL { ew(g, "qqg_"); ewu(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
+ if rk == RK_CONST_ARR { ew(g, "qqc_"); ewu(g, trust { g.sm.einfo.ptr[eid].r1 }); ew(g, ".a"); return }
+ ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
+ if rk == RK_CAPTURE:
+  ts = cty(g, ei.ty)
+  if ei.r2 != 0: ew(g, "((") else: ew(g, "(*(")
+  ew(g, ts)
+  if ei.r2 != 0: ew(g, ")(uintptr_t)((uint64_t*)qqv_0)[") else: ew(g, "*)(uintptr_t)((uint64_t*)qqv_0)[")
+  ewu(g, ei.r1); ew(g, "])"); return
+ if rk == RK_SELF_FIELD:
+  if g.sm.ty_size(ei.ty) == 0 { ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})"); return }
+  ew(g, "qqv_self->qqm_"); ew(g, g.sm.sfields[g.sm.structs[ei.r1].f_s + ei.r2].name); return
+ if rk == RK_WITH_FIELD:
+  if g.sm.ty_size(ei.ty) == 0 { ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})"); return }
+  ew_lv(g, ei.r1)
+  ew(g, if ei.r3 != 0: "->qqm_" else: ".qqm_")
+  ew(g, g.sm.sfields[g.sm.structs[ei.r4].f_s + ei.r2].name); return
+ if ex.kind == EK_DEREF:
+  if g.sm.ty_size(ei.ty) == 0:
+   if !is_pure_expr(g, ex.a) { m = g.eb.len; emit_expr(g, ex.a); w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
+   ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})"); return
+  ew(g, "(*("); emit_expr(g, ex.a); ew(g, "))"); return
+ if ex.kind == EK_FIELD && rk == RK_FIELD:
+  if g.sm.ty_size(ei.ty) == 0:
+   if !is_pure_expr(g, ex.a) { m = g.eb.len; emit_expr(g, ex.a); w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
+   ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})"); return
+  fnm = g.sm.sfields[g.sm.structs[ei.r1].f_s + ei.r2].name
+  ewb(g, '(')
+  if ei.r3 != 0 { emit_expr(g, ex.a); ew(g, ")->qqm_") }
+  else { if is_addr(g, ex.a): emit_lval(g, ex.a) else: emit_expr(g, ex.a); ew(g, ").qqm_") }
+  ew(g, fnm); return
+ if ex.kind == EK_INDEX && !ex.flag { cgen_rt.emit_index(g, eid, ex); return }
+ emit_expr(g, eid)
+
+emit_coerce(g *CGen, eid uint, to uint) uses alloc mem:
+ fr = trust { g.sm.einfo.ptr[eid].ty }
+ if to == NO || to == T_ERR || to == T_VOID || fr == T_ERR || fr == T_VOID || fr == to { emit_expr(g, eid); return }
+ a = g.sm.tys[fr]; b = g.sm.tys[to]
+ if b.kind == K_OPT && a.kind != K_OPT:
+  if g.sm.ty_size(b.a) == 0:
+   m = g.eb.len; emit_coerce(g, eid, b.a)
+   if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
+   ew(g, "(("); ew(g, cty(g, to)); ew(g, "){.ok=1})"); return
+  ew(g, "(("); ew(g, cty(g, to)); ew(g, "){.v="); emit_coerce(g, eid, b.a); ew(g, ",.ok=1})"); return
+ if b.kind == K_IFACE && a.kind != K_IFACE:
+  ii = g.sm.einfo[eid].iface_impl
+  if ii != NO { ew(g, "((qqi_fat){(void*)("); emit_expr(g, eid); ew(g, "),qqiv_"); ewu(g, ii); ew(g, "})"); return }
+ if a.kind == K_ARRAY && (b.kind == K_SLICE || b.kind == K_STR || b.kind == K_BYTES):
+  if is_addr(g, eid):
+   ew(g, "(("); ew(g, cty(g, to)); ew(g, "){("); ew(g, cty(g, a.a)); ew(g, "*)(")
+   emit_lval(g, eid); ew(g, ").d,"); ewu(g, a.b); ew(g, "ULL})"); return
+  m = g.eb.len; emit_expr(g, eid); at = next_tmp(g)
+  w(g, cty(g, fr)); wb(g, ' '); w_tm(g, at); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+  ew(g, "(("); ew(g, cty(g, to)); ew(g, "){("); ew(g, cty(g, a.a)); ew(g, "*)")
+  ew_tm(g, at); ew(g, ".d,"); ewu(g, a.b); ew(g, "ULL})"); return
+ if (g.sm.is_str_like(fr) && g.sm.is_str_like(to)) || (a.kind == K_CLOSURE && b.kind == K_CLOSURE) { emit_expr(g, eid); return }
+ emit_cast_expr(g, eid, fr, to)
+
+emit_cast_expr(g *CGen, eid uint, fr uint, to uint) uses alloc mem:
+ if fr == to || to == T_ERR || to == T_VOID || (g.sm.is_str_like(fr) && g.sm.is_str_like(to)) { emit_expr(g, eid); return }
+ a = g.sm.tys[fr]; b = g.sm.tys[to]
+ if a.kind == K_CLOSURE && b.kind == K_CLOSURE { emit_expr(g, eid); return }
+ if a.kind == K_OPT && b.kind == K_BOOL { ewb(g, '('); emit_expr(g, eid); ew(g, ").ok!=0"); return }
+ tc = cty(g, to)
+ if a.kind == K_FLOAT && b.kind == K_INT:
+  ew(g, "(("); ew(g, tc); ewb(g, ')'); ew(g, if b.flag: "qq_f2i((double)(" else: "qq_f2u((double)(")
+  emit_expr(g, eid); ew(g, ")))"); return
+ if a.kind == K_PTR && b.kind == K_INT:
+  ew(g, "(("); ew(g, tc); ew(g, ")(uintptr_t)("); emit_expr(g, eid); ew(g, "))"); return
+ if a.kind == K_INT && b.kind == K_PTR:
+  ew(g, "(("); ew(g, tc); ew(g, ")(uintptr_t)(uint64_t)("); emit_expr(g, eid); ew(g, "))"); return
+ ew(g, "(("); ew(g, tc); ew(g, ")("); emit_expr(g, eid); ew(g, "))")
+
+_unsigned_cty(bits uint) str: if bits <= 32: "uint32_t" else: "uint64_t"
+_uwidth_cty(bits uint) str: if bits == 8: "uint8_t" elif bits == 16: "uint16_t" elif bits == 32: "uint32_t" else: "uint64_t"
+_mask_bits(v, bits uint) uint: if bits == 8: v & 0xff elif bits == 16: v & 0xffff elif bits == 32: v & 0xffffffff else: v
+_ctz(v uint) uint { k = 0 as uint; x = v; while (x & 1) == 0 { x >>= 1; k++ }; k }
+_bin_sym(op uint) str:
+ if op == BO_ADD: "+" elif op == BO_SUB: "-" elif op == BO_MUL: "*" elif op == BO_DIV: "/"
+ elif op == BO_AND: "&" elif op == BO_OR: "|" elif op == BO_XOR: "^"
+ elif op == BO_EQ: "==" elif op == BO_NE: "!=" elif op == BO_LT: "<" elif op == BO_LE: "<=" elif op == BO_GT: ">" elif op == BO_GE: ">=" else: "+"
+
+_ew_int(g *CGen, ty, v uint) uses alloc mem:
+ if ty == T_U64 { ewu(g, v); ew(g, "ULL"); return }
+ if ty == T_U32 && v <= 0xffffffff { ewu(g, v); ewb(g, 'U'); return }
+ ew(g, "(("); ew(g, cty(g, ty)); ewb(g, ')'); ewu(g, v); ew(g, "ULL)")
+
+_const_u64(sm *Sema, eid, bits uint) uint:
+ ex = &sm.ctx.exprs[eid]; ei = &sm.einfo[eid]
+ v = 0 as uint
+ if ei.rk == RK_CONST:
+  if ei.r2 != 0: return 0
+  v = ei.r1
+ elif ex.kind == EK_INT:
+  v = ex.ival
+ else: return 0
+ t = &sm.tys[ei.ty]
+ if t.kind != K_INT || t.flag: return 0
+ v = _mask_bits(v, t.a)
+ if v == 0 || _mask_bits(v, bits) != v: return 0
+ v
+
+_emit_lhs(g *CGen, ltm, ex_b uint) uses alloc mem:
+ if ltm != NO: ew_tm(g, ltm) else: emit_expr(g, ex_b)
+
+w_bin_spans(g *CGen, op, ty, ml, nl, mr, nr uint) uses alloc mem:
+ t = g.sm.tys[ty]; tc = cty(g, ty)
+ if t.kind == K_PTR && (op == BO_ADD || op == BO_SUB):
+  w(g, "(("); w(g, tc); w(g, ")((uintptr_t)("); eb_span_w(g, ml, nl)
+  w(g, if op == BO_ADD: ")+(uintptr_t)(" else: ")-(uintptr_t)("); eb_span_w(g, mr, nr); w(g, ")))"); return
+ if t.kind == K_INT && (op == BO_ADD || op == BO_SUB || op == BO_MUL):
+  uc = _unsigned_cty(t.a); sym = if op == BO_ADD: "+" elif op == BO_SUB: "-" else: "*"
+  w(g, "(("); w(g, tc); w(g, ")(("); w(g, uc); w(g, ")("); eb_span_w(g, ml, nl); w(g, ")"); w(g, sym)
+  w(g, "("); w(g, uc); w(g, ")("); eb_span_w(g, mr, nr); w(g, ")))"); return
+ if t.kind == K_INT && (op == BO_DIV || op == BO_REM):
+  ic = if t.flag: "int64_t" else: "uint64_t"
+  if g.no_div_chk:
+   w(g, "(("); w(g, tc); w(g, ")((("); w(g, ic); w(g, ")("); eb_span_w(g, ml, nl)
+   w(g, if op == BO_DIV: "))/((" else: "))%(("); w(g, ic); w(g, ")("); eb_span_w(g, mr, nr); w(g, "))))"); return
+  fn_ = if t.flag: (if op == BO_DIV: "qq_sdiv" else: "qq_srem") else: (if op == BO_DIV: "qq_udiv" else: "qq_urem")
+  w(g, "(("); w(g, tc); w(g, ")"); w(g, fn_); w(g, "(("); w(g, ic); w(g, ")("); eb_span_w(g, ml, nl)
+  w(g, "),("); w(g, ic); w(g, ")("); eb_span_w(g, mr, nr); w(g, ")))"); return
+ if op == BO_SHL || op == BO_SHR:
+  if op == BO_SHR && t.kind == K_INT && t.flag:
+   w(g, "(("); w(g, tc); w(g, ")qq_shrs((int64_t)("); w(g, tc); w(g, ")("); eb_span_w(g, ml, nl)
+   w(g, "),(uint64_t)("); eb_span_w(g, mr, nr); w(g, ")))"); return
+  w(g, "(("); w(g, tc); w(g, ")(((uint64_t)")
+  if t.kind == K_INT && t.a < 64 { wb(g, '('); w(g, _uwidth_cty(t.a)); wb(g, ')') }
+  wb(g, '('); eb_span_w(g, ml, nl)
+  w(g, if op == BO_SHL: "))<<(((uint64_t)(" else: "))>>(((uint64_t)("); eb_span_w(g, mr, nr); w(g, "))&63)))"); return
+ sym = _bin_sym(op)
+ if is_cmp(op):
+  if t.kind == K_INT { w(g, "((("); w(g, tc); w(g, ")("); eb_span_w(g, ml, nl); w(g, "))"); w(g, sym); w(g, "(("); w(g, tc); w(g, ")("); eb_span_w(g, mr, nr); w(g, ")))") }
+  else { w(g, "(("); eb_span_w(g, ml, nl); w(g, ")"); w(g, sym); w(g, "("); eb_span_w(g, mr, nr); w(g, "))") }
+ else:
+  w(g, "(("); w(g, tc); w(g, ")(("); eb_span_w(g, ml, nl); w(g, ")"); w(g, sym); w(g, "("); eb_span_w(g, mr, nr); w(g, ")))")
+
+_is_scalar_ty(g *CGen, ty uint) bool:
+ if ty == NO || ty == T_ERR || ty == T_VOID: return false
+ t = &g.sm.tys[ty]
+ if t.kind == K_BOOL || t.kind == K_INT || t.kind == K_FLOAT || t.kind == K_PTR || t.kind == K_FNPTR: return true
+ t.kind == K_ENUM && !g.sm.enums[t.a].is_tagged
+
+is_pure_expr(g *CGen, eid uint) bool:
+ sm = g.sm
+ if trust { sm.einfo.ptr[eid].fallible }: return false
+ rk = trust { sm.einfo.ptr[eid].rk }
+ if rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_CONST || rk == RK_FNVAL || rk == RK_CONST_ARR: return true
+ k = trust { sm.ctx.exprs.ptr[eid].kind }
+ if k == EK_INT || k == EK_FLOAT || k == EK_BOOL || k == EK_CHAR: return true
+ if rk == RK_ENUM_VAL: return !sm.enums[trust { sm.einfo.ptr[eid].r1 }].is_tagged
+ if k == EK_IDENT: return false
+ if k == EK_UNARY || k == EK_CAST: return is_pure_expr(g, trust { sm.ctx.exprs.ptr[eid].b })
+ if k == EK_BINARY:
+  op = trust { sm.ctx.exprs.ptr[eid].a }
+  if op == BO_LAND || op == BO_LOR || op == BO_DIV || op == BO_REM: return false
+  eb = trust { sm.ctx.exprs.ptr[eid].b }
+  if (op == BO_EQ || op == BO_NE) && sm.is_str_like(trust { sm.einfo.ptr[eb].ty }): return false
+  return is_pure_expr(g, eb) && is_pure_expr(g, trust { sm.ctx.exprs.ptr[eid].c })
+ if k == EK_FIELD:
+  if rk == RK_SLICE_LEN && trust { sm.einfo.ptr[eid].r1 } != NO: return true
+  return (rk == RK_FIELD || rk == RK_SLICE_LEN) && is_pure_expr(g, trust { sm.ctx.exprs.ptr[eid].a })
+ if k == EK_INDEX && !(trust { sm.ctx.exprs.ptr[eid].flag }):
+  ex = sm.ctx.exprs[eid]; bt = trust { sm.einfo.ptr[ex.a].ty }; tk = sm.tys[bt].kind
+  return (tk == K_ARRAY || (tk == K_PTR && sm.vec_buf_elem(bt) == NO) || g.unchecked) && !cgen_rt.idx_needs_chk(g, eid, ex) && is_pure_expr(g, ex.a) && is_pure_expr(g, ex.b)
+ false
+
+emit_expr(g *CGen, eid uint) uses alloc mem:
+ rk = trust { g.sm.einfo.ptr[eid].rk }
+ if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
+ if rk == RK_NONE:
+  k0 = trust { g.sm.ctx.exprs.ptr[eid].kind }
+  if k0 == EK_INT { _ew_int(g, trust { g.sm.einfo.ptr[eid].ty }, trust { g.sm.ctx.exprs.ptr[eid].ival }); return }
+  if k0 == EK_BINARY { _emit_bin_bare(g, eid, trust { g.sm.ctx.exprs.ptr[eid].a }, trust { g.sm.ctx.exprs.ptr[eid].b }, trust { g.sm.ctx.exprs.ptr[eid].c }, trust { g.sm.einfo.ptr[eid].ty }, true); return }
+  if k0 == EK_CAST { emit_coerce(g, trust { g.sm.ctx.exprs.ptr[eid].b }, trust { g.sm.einfo.ptr[eid].ty }); return }
+  if k0 == EK_BOOL { ew(g, if trust { g.sm.ctx.exprs.ptr[eid].flag }: "true" else: "false"); return }
+  if k0 == EK_CHAR { ew(g, "((uint8_t)"); ewu(g, trust { g.sm.ctx.exprs.ptr[eid].ival }); ew(g, "U)"); return }
+ if rk == RK_FIELD:
+  ty0 = trust { g.sm.einfo.ptr[eid].ty }
+  if g.sm.ty_size(ty0) != 0:
+   r1 = trust { g.sm.einfo.ptr[eid].r1 }; r2 = trust { g.sm.einfo.ptr[eid].r2 }; r3 = trust { g.sm.einfo.ptr[eid].r3 }
+   ea = trust { g.sm.ctx.exprs.ptr[eid].a }
+   ewb(g, '(')
+   if r3 != 0 { emit_expr(g, ea); ew(g, ")->qqm_") }
+   else { if is_addr(g, ea): emit_lval(g, ea) else: emit_expr(g, ea); ew(g, ").qqm_") }
+   ew(g, g.sm.sfields[g.sm.structs[r1].f_s + r2].name); return
+ if rk == RK_SELF { ew(g, "qqv_self"); return }
+ if rk == RK_SELF_FIELD:
+  ty0 = trust { g.sm.einfo.ptr[eid].ty }
+  if g.sm.ty_size(ty0) != 0 { r1 = trust { g.sm.einfo.ptr[eid].r1 }; r2 = trust { g.sm.einfo.ptr[eid].r2 }; ew(g, "qqv_self->qqm_"); ew(g, g.sm.sfields[g.sm.structs[r1].f_s + r2].name); return }
+ if rk == RK_GLOBAL { ew(g, "qqg_"); ewu(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
+ if rk == RK_CONST:
+  if trust { g.sm.einfo.ptr[eid].r2 } != 0:
+   ew(g, if trust { g.sm.einfo.ptr[eid].ty } == T_F32: "((union{uint32_t u;float f;}){" else: "((union{uint64_t u;double f;}){")
+   ewu(g, trust { g.sm.einfo.ptr[eid].r1 }); ew(g, "ULL}).f"); return
+  _ew_int(g, trust { g.sm.einfo.ptr[eid].ty }, trust { g.sm.einfo.ptr[eid].r1 }); return
+ ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; k = ex.kind
+ if rk == RK_FNVAL { ew(g, "qqf_"); ewu(g, ei.r1); return }
+ if rk == RK_CLOSURE { cbi.emit_closure(g, ei); return }
+ if rk == RK_ENUM_VAL:
+  if g.sm.enums[ei.r1].is_tagged { ew(g, "((qqe_"); ewu(g, ei.r1); ew(g, "){.tag="); ewu(g, ei.r2); ew(g, "U})") }
+  else { ewu(g, ei.r2); ewb(g, 'U') }
+  return
+ if k == EK_FLOAT:
+  if ei.ty == T_F64: ew(g, ex.s) else { ew(g, "((float)("); ew(g, ex.s); ew(g, "))") }
+  return
+ if k == EK_STR:
+  tm = next_tmp(g)
+  w(g, "qqt_str "); w_tm(g, tm); w(g, "={(uint8_t*)"); w_cstr(g, ex.s); wb(g, ','); wu(g, ex.s.len); w(g, "ULL};\n")
+  ew_tm(g, tm); return
+ if k == EK_FSTR { cbi.emit_fstr(g, ex, ei); return }
+ if k == EK_NONE { ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})"); return }
+ if k == EK_IDENT { emit_lval(g, eid); return }
+ if k == EK_UNARY:
+  it = g.sm.einfo[ex.b].ty
+  if ex.a == UO_NOT { ew(g, "(!("); emit_expr(g, ex.b); ew(g, "))"); return }
+  if ex.a == UO_BNOT { ew(g, "(("); ew(g, cty(g, it)); ew(g, ")(~("); emit_expr(g, ex.b); ew(g, ")))"); return }
+  if g.sm.is_float(it) { ew(g, "(-("); emit_expr(g, ex.b); ew(g, "))"); return }
+  ew(g, "(("); ew(g, cty(g, it)); ew(g, ")(0ULL-(uint64_t)("); emit_expr(g, ex.b); ew(g, ")))"); return
+ if k == EK_BINARY { _emit_bin_bare(g, eid, ex.a, ex.b, ex.c, ei.ty, true); return }
+ if k == EK_CHAINED { _emit_chained(g, ex); return }
+ if k == EK_IN { _emit_in(g, ex); return }
+ if k == EK_CAST { emit_coerce(g, ex.b, ei.ty); return }
+ if k == EK_ADDROF:
+  aei = g.sm.einfo[ex.a]
+  if (aei.rk == RK_FIELD || aei.rk == RK_SELF_FIELD || aei.rk == RK_WITH_FIELD) && g.sm.ty_size(aei.ty) == 0:
+   asid = if aei.rk == RK_WITH_FIELD: aei.r4 else: aei.r1
+   foff = g.sm.sfields[g.sm.structs[asid].f_s + aei.r2].off
+   ew(g, "(("); ew(g, cty(g, aei.ty)); ew(g, "*)((uint8_t*)(")
+   if aei.rk == RK_SELF_FIELD: ew(g, "qqv_self")
+   elif aei.rk == RK_WITH_FIELD { if aei.r3 == 0: ewb(g, '&'); ew_lv(g, aei.r1) }
+   else:
+    aex = g.sm.ctx.exprs[ex.a]
+    if aei.r3 != 0: emit_expr(g, aex.a)
+    elif is_addr(g, aex.a) { ew(g, "&("); emit_lval(g, aex.a); ewb(g, ')') }
+    else { m = g.eb.len; emit_expr(g, aex.a); tm = next_tmp(g); w(g, cty(g, g.sm.einfo[aex.a].ty)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n"); ewb(g, '&'); ew_tm(g, tm) }
+   ew(g, ")+"); ewu(g, foff); ew(g, "ULL))"); return
+  if is_addr(g, ex.a) { ew(g, "(&("); emit_lval(g, ex.a); ew(g, "))"); return }
+  m = g.eb.len; emit_expr(g, ex.a); tm = next_tmp(g)
+  w(g, cty(g, g.sm.einfo[ex.a].ty)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+  ewb(g, '&'); ew_tm(g, tm); return
+ if k == EK_DEREF { emit_lval(g, eid); return }
+ if k == EK_FIELD:
+  if rk == RK_SLICE_LEN:
+   if ei.r1 != NO { ewu(g, ei.r1); ew(g, "ULL"); return }
+   ewb(g, '('); emit_expr(g, ex.a); ew(g, ").len"); return
+  if rk == RK_SLICE_PTR:
+   ewb(g, '(')
+   if ei.r1 != 0 { if is_addr(g, ex.a): emit_lval(g, ex.a) else: emit_expr(g, ex.a); ew(g, ").d") }
+   else { emit_expr(g, ex.a); ew(g, ").ptr") }
+   return
+  emit_lval(g, eid); return
+ if k == EK_INDEX:
+  if !ex.flag: emit_lval(g, eid) else: cgen_rt.emit_chk_idx(g, ex, ei.ty)
+  return
+ if k == EK_SLICE { cgen_rt.emit_slice(g, ex, ei.ty); return }
+ if k == EK_CALL { cbi.emit_call(g, eid, ex); return }
+ if k == EK_STRUCT:
+  sid = g.sm.tys[ei.ty].a; tm = next_tmp(g)
+  w(g, "qqs_"); wu(g, sid); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
+  si = g.sm.structs[sid]
+  for i..ex.c:
+   fi = g.sm.tids[ei.ord_s + i]
+   if fi == NO: continue
+   sf = g.sm.sfields[si.f_s + fi]
+   m = g.eb.len; emit_coerce(g, g.sm.ctx.lfields[ex.b + i].val, sf.ty)
+   if g.sm.ty_size(sf.ty) == 0:
+    if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
+   else { w_tm(g, tm); w(g, ".qqm_"); w(g, sf.name); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
+  ew_tm(g, tm); return
+ if k == EK_ARRAY:
+  aty = g.sm.tys[ei.ty]; tm = next_tmp(g)
+  w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
+  for i..ex.b:
+   m = g.eb.len; emit_coerce(g, g.sm.ctx.ids[ex.a + i], aty.a)
+   w_tm(g, tm); w(g, ".d["); wu(g, i); w(g, "]="); eb_flush(g, m); w(g, ";\n")
+  ew_tm(g, tm); return
+ if k == EK_IF:
+  if ei.ty == T_VOID { cbody.emit_if_val(g, ex.a, 0, 0, T_VOID); return }
+  d = g.sm.ctx.ifs[ex.a]
+  if !d.has_bind && d.el_n == 0 && d.th_n == 1 && d.eb_n == 1 && _is_scalar_ty(g, ei.ty):
+   ts = g.sm.ctx.stmts[g.sm.ctx.ids[d.th_s]]; es = g.sm.ctx.stmts[g.sm.ctx.ids[d.eb_s]]
+   if ts.kind == SK_EXPR && es.kind == SK_EXPR && is_pure_expr(g, ts.a) && is_pure_expr(g, es.a):
+    ew(g, "(("); emit_truthy(g, d.cond); ew(g, ")?("); emit_coerce(g, ts.a, ei.ty); ew(g, "):("); emit_coerce(g, es.a, ei.ty); ew(g, "))"); return
+  tm = next_tmp(g); w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
+  cbody.emit_if_val(g, ex.a, 2, tm, ei.ty); ew_tm(g, tm); return
+ if k == EK_MATCH:
+  if ei.ty == T_VOID { cbody.emit_match_val(g, ex.a, ex.b, ex.c, 0, 0, T_VOID); return }
+  tm = next_tmp(g); w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
+  cbody.emit_match_val(g, ex.a, ex.b, ex.c, 2, tm, ei.ty); ew_tm(g, tm); return
+ if k == EK_TRUST:
+  if ei.ty == T_VOID { cbody.emit_block(g, ex.a, ex.b); return }
+  tm = next_tmp(g); w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
+  cbody.emit_block_val(g, ex.a, ex.b, 2, tm, ei.ty); ew_tm(g, tm); return
+ if k == EK_TRY:
+  ii = g.sm.einfo[ex.a]
+  if rk == RK_OPT_TRY:
+   m = g.eb.len; emit_expr(g, ex.a); ot = next_tmp(g)
+   w(g, cty(g, ei.r1)); wb(g, ' '); w_tm(g, ot); wb(g, '='); eb_flush(g, m); w(g, ";\nif(!"); w_tm(g, ot); w(g, ".ok){\n")
+   cbody.emit_opt_none_ret(g); w(g, "}\n")
+   if ei.ty != T_VOID:
+    if g.sm.ty_size(ei.ty) == 0 { ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})") }
+    else { ew_tm(g, ot); ew(g, ".v") }
+   return
+  if !ii.fallible { emit_expr(g, ex.a); return }
+  m = g.eb.len; emit_expr(g, ex.a); rt = next_tmp(g)
+  w(g, "qqr_"); wu(g, ii.ty); wb(g, ' '); w_tm(g, rt); wb(g, '='); eb_flush(g, m); w(g, ";\nif("); w_tm(g, rt); w(g, ".e!=0U){\n")
+  cbody.emit_fail_rt(g, rt); w(g, "}\n")
+  if ii.ty != T_VOID { ew_tm(g, rt); ew(g, ".v") }
+  return
+ if k == EK_CATCH { _emit_catch(g, ex, ei); return }
+ if k == EK_COALESCE:
+  lt = g.sm.einfo[ex.a].ty
+  if !g.sm.is_opt(lt) { emit_expr(g, ex.a); return }
+  m = g.eb.len; emit_expr(g, ex.a); tm = next_tmp(g); ot = next_tmp(g)
+  w(g, cty(g, lt)); wb(g, ' '); w_tm(g, ot); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+  w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\nif("); w_tm(g, ot); w(g, ".ok){")
+  if g.sm.ty_size(ei.ty) > 0 { w_tm(g, tm); wb(g, '='); w_tm(g, ot); w(g, ".v;") }
+  w(g, "}else{\n")
+  mr = g.eb.len; emit_coerce(g, ex.b, ei.ty)
+  if g.eb.len > mr { w_tm(g, tm); wb(g, '='); eb_flush(g, mr); wb(g, ';') }
+  w(g, "\n}\n"); ew_tm(g, tm); return
+ ewb(g, '0')
+
+_emit_bin_bare(g *CGen, eid, op, eb, ec, ty uint, wrap bool):
+ if op == BO_LAND || op == BO_LOR:
+  tm = next_tmp(g)
+  w(g, "bool "); w_tm(g, tm); w(g, if op == BO_LAND: "=false;\n{\n" else: "=true;\n{\n")
+  ml = g.eb.len; if op == BO_LAND: emit_cond(g, eb) else: emit_truthy(g, eb)
+  w(g, if op == BO_LAND: "if(" else: "if(!("); eb_flush(g, ml); w(g, if op == BO_LAND: "){\n" else: ")){\n")
+  mr = g.eb.len; emit_truthy(g, ec)
+  w_tm(g, tm); wb(g, '='); eb_flush(g, mr); w(g, ";\n}\n}\n"); ew_tm(g, tm); return
+ lt = trust { g.sm.einfo.ptr[eb].ty }; rt = trust { g.sm.einfo.ptr[ec].ty }
+ ltm = NO
+ if trust { g.sm.ctx.exprs.ptr[eb].kind } > EK_NONE && !is_pure_expr(g, ec):
+  m = g.eb.len; emit_expr(g, eb); ltm = next_tmp(g)
+  w(g, cty(g, lt)); wb(g, ' '); w_tm(g, ltm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+ if (op == BO_EQ || op == BO_NE) && g.sm.is_str_like(lt) && g.sm.is_str_like(rt):
+  if op == BO_NE: ew(g, "(!")
+  ew(g, "qq_str_eq("); _emit_lhs(g, ltm, eb); ewb(g, ','); emit_expr(g, ec); ewb(g, ')')
+  if op == BO_NE: ewb(g, ')')
+  return
+ if (op == BO_ADD || op == BO_SUB) && (g.sm.is_ptr(lt) || g.sm.is_ptr(rt)):
+  ew(g, "(("); ew(g, cty(g, ty)); ew(g, ")((uintptr_t)("); _emit_lhs(g, ltm, eb)
+  ew(g, if op == BO_ADD: ")+(uintptr_t)(" else: ")-(uintptr_t)("); emit_expr(g, ec); ew(g, ")))"); return
+ op_ty = if is_cmp(op): g.sm.unify(lt, rt) else: ty
+ t = g.sm.tys[op_ty]; same = lt == rt && lt == op_ty
+ if t.kind == K_INT && (op == BO_ADD || op == BO_SUB || op == BO_MUL):
+  sym = if op == BO_ADD: "+" elif op == BO_SUB: "-" else: "*"
+  if same && !t.flag && t.a >= 32:
+   ew(g, "(("); _emit_lhs(g, ltm, eb); ewb(g, ')'); ew(g, sym); ewb(g, '('); emit_expr(g, ec); ew(g, "))"); return
+  uc = _unsigned_cty(t.a)
+  ew(g, "(("); ew(g, cty(g, op_ty)); ew(g, ")(("); ew(g, uc); ew(g, ")("); _emit_lhs(g, ltm, eb); ewb(g, ')'); ew(g, sym)
+  ewb(g, '('); ew(g, uc); ew(g, ")("); emit_expr(g, ec); ew(g, ")))"); return
+ if t.kind == K_INT && (op == BO_DIV || op == BO_REM):
+  if !t.flag:
+   k = _const_u64(g.sm, ec, t.a)
+   if k != 0:
+    wt = if t.a == 64: "uint64_t" else: "uint32_t"
+    sfx = if t.a == 64: "ULL))" else: "U))"
+    ew(g, "(("); ew(g, cty(g, op_ty)); ew(g, ")((("); ew(g, wt); ew(g, ")("); _emit_lhs(g, ltm, eb); ew(g, "))")
+    if (k & (k - 1)) == 0:
+     if op == BO_DIV { ew(g, ">>"); ewu(g, _ctz(k)); ew(g, "U))") }
+     else { ewb(g, '&'); ewu(g, k - 1); ew(g, sfx) }
+    else { ew(g, if op == BO_DIV: "/" else: "%"); ewu(g, k); ew(g, sfx) }
+    return
+  ic = if t.flag: "int64_t" else: "uint64_t"
+  if is_elid(g, eid):
+   ew(g, "(("); ew(g, cty(g, op_ty)); ew(g, ")((("); ew(g, ic); ew(g, ")("); _emit_lhs(g, ltm, eb)
+   ew(g, if op == BO_DIV: "))/((" else: "))%(("); ew(g, ic); ew(g, ")("); emit_expr(g, ec); ew(g, "))))"); return
+  fn_ = if t.flag: (if op == BO_DIV: "qq_sdiv" else: "qq_srem") else: (if op == BO_DIV: "qq_udiv" else: "qq_urem")
+  ew(g, "(("); ew(g, cty(g, op_ty)); ewb(g, ')'); ew(g, fn_); ew(g, "(("); ew(g, ic); ew(g, ")("); _emit_lhs(g, ltm, eb)
+  ew(g, "),("); ew(g, ic); ew(g, ")("); emit_expr(g, ec); ew(g, ")))"); return
+ if op == BO_SHL || op == BO_SHR:
+  tc = cty(g, op_ty)
+  if op == BO_SHR && t.kind == K_INT && t.flag:
+   ew(g, "(("); ew(g, tc); ew(g, ")qq_shrs((int64_t)("); ew(g, tc); ew(g, ")("); _emit_lhs(g, ltm, eb)
+   ew(g, "),(uint64_t)("); emit_expr(g, ec); ew(g, ")))"); return
+  ew(g, "(("); ew(g, tc); ew(g, ")(((uint64_t)")
+  if t.kind == K_INT && t.a < 64 { ewb(g, '('); ew(g, _uwidth_cty(t.a)); ewb(g, ')') }
+  ewb(g, '('); _emit_lhs(g, ltm, eb)
+  ew(g, if op == BO_SHL: "))<<(((uint64_t)(" else: "))>>(((uint64_t)("); emit_expr(g, ec); ew(g, "))&63)))"); return
+ sym = _bin_sym(op)
+ if is_cmp(op):
+  if wrap: ewb(g, '(')
+  if t.kind == K_INT && !same:
+   tc = cty(g, op_ty)
+   ew(g, "(("); ew(g, tc); ew(g, ")("); _emit_lhs(g, ltm, eb); ew(g, "))"); ew(g, sym)
+   ew(g, "(("); ew(g, tc); ew(g, ")("); emit_expr(g, ec); ew(g, "))")
+  else { ewb(g, '('); _emit_lhs(g, ltm, eb); ewb(g, ')'); ew(g, sym); ewb(g, '('); emit_expr(g, ec); ewb(g, ')') }
+  if wrap: ewb(g, ')')
+  return
+ if same && t.kind == K_INT && !t.flag && t.a >= 32:
+  ew(g, "(("); _emit_lhs(g, ltm, eb); ewb(g, ')'); ew(g, sym); ewb(g, '('); emit_expr(g, ec); ew(g, "))"); return
+ ew(g, "(("); ew(g, cty(g, op_ty)); ew(g, ")(("); _emit_lhs(g, ltm, eb); ewb(g, ')'); ew(g, sym); ewb(g, '('); emit_expr(g, ec); ew(g, ")))")
+
+_emit_chained(g *CGen, ex Expr):
+ tm = next_tmp(g)
+ w(g, "bool "); w_tm(g, tm); w(g, "=false;\n{\n")
+ v0 = g.sm.ctx.ids[ex.a]; prev_t = g.sm.einfo[v0].ty; prev = next_tmp(g)
+ m0 = g.eb.len; emit_expr(g, v0)
+ w(g, cty(g, prev_t)); wb(g, ' '); w_tm(g, prev); wb(g, '='); eb_flush(g, m0); w(g, ";\n")
+ for i..ex.d:
+  vid = g.sm.ctx.ids[ex.a + i + 1]; op = g.sm.ctx.ids[ex.c + i]
+  cur_t = g.sm.einfo[vid].ty; cur = next_tmp(g)
+  mc = g.eb.len; emit_expr(g, vid)
+  w(g, cty(g, cur_t)); wb(g, ' '); w_tm(g, cur); wb(g, '='); eb_flush(g, mc); w(g, ";\n")
+  ml = g.eb.len; ew_tm(g, prev); nl = g.eb.len - ml
+  mr = g.eb.len; ew_tm(g, cur); nr = g.eb.len - mr
+  if i + 1 == ex.d { w_tm(g, tm); wb(g, '='); w_bin_spans(g, op, g.sm.unify(prev_t, cur_t), ml, nl, mr, nr); w(g, ";\n") }
+  else { w(g, "if("); w_bin_spans(g, op, g.sm.unify(prev_t, cur_t), ml, nl, mr, nr); w(g, "){\n") }
+  g.eb.len = ml; prev = cur; prev_t = cur_t
+ for _i..ex.d - 1: w(g, "}\n")
+ w(g, "}\n"); ew_tm(g, tm)
+
+_emit_in(g *CGen, ex Expr):
+ vt = g.sm.einfo[ex.a].ty; m = g.eb.len; emit_expr(g, ex.a)
+ tv = next_tmp(g); tm = next_tmp(g)
+ w(g, cty(g, vt)); wb(g, ' '); w_tm(g, tv); wb(g, '='); eb_flush(g, m); w(g, ";\nbool "); w_tm(g, tm); w(g, "=false;\n")
+ for i..ex.c:
+  w(g, "if(!"); w_tm(g, tm); w(g, "){\n")
+  mi = g.eb.len; emit_expr(g, g.sm.ctx.ids[ex.b + i])
+  w(g, "if(")
+  if g.sm.is_str_like(vt) { w(g, "qq_str_eq("); w_tm(g, tv); wb(g, ','); eb_flush(g, mi); wb(g, ')') }
+  else { w_tm(g, tv); w(g, "=="); eb_flush(g, mi) }
+  w(g, ")"); w_tm(g, tm); w(g, "=true;\n}\n")
+ ew_tm(g, tm)
+
+_emit_catch(g *CGen, ex Expr, ei ExprInfo):
+ ii = g.sm.einfo[ex.a]
+ if !ii.fallible { emit_expr(g, ex.a); return }
+ m = g.eb.len; emit_expr(g, ex.a); rt = next_tmp(g)
+ w(g, "qqr_"); wu(g, ii.ty); wb(g, ' '); w_tm(g, rt); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+ if ei.fallible && !ex.flag:
+  res = next_tmp(g)
+  w(g, "qqr_"); wu(g, ii.ty); wb(g, ' '); w_tm(g, res); wb(g, '='); w_tm(g, rt); w(g, ";\nif("); w_tm(g, rt); w(g, ".e!=0U){\n")
+  ork = if ei.r4 == 0 && ii.ty != T_VOID: 3 else: 0
+  for i..ex.c:
+   ca = g.sm.ctx.carms[ex.b + i]
+   if i > 0: w(g, "else ")
+   if ca.is_wild { wb(g, '{'); w_tm(g, res); w(g, ".e=0U;"); cbody.emit_block_val(g, ca.b_s, ca.b_n, ork, res, ii.ty); wb(g, '}'); break }
+   w(g, "if("); w_tm(g, rt); w(g, ".e=="); wu(g, pool.fnv1a_32(ca.tag)); w(g, "U){")
+   w_tm(g, res); w(g, ".e=0U;"); cbody.emit_block_val(g, ca.b_s, ca.b_n, ork, res, ii.ty); wb(g, '}')
+  w(g, "}\n"); ew_tm(g, res); return
+ out_id = NO; ork = 0 as uint
+ if ii.ty != T_VOID:
+  out_id = next_tmp(g); ork = 2
+  w(g, cty(g, ii.ty)); wb(g, ' '); w_tm(g, out_id); w(g, "={0};\nif("); w_tm(g, rt); w(g, ".e==0U){"); w_tm(g, out_id); wb(g, '='); w_tm(g, rt); w(g, ".v;}\nelse{\n")
+ else { w(g, "if("); w_tm(g, rt); w(g, ".e!=0U){\n") }
+ has_w = false; ark = if ei.r4 == 0: ork else: 0
+ for i..ex.c:
+  ca = g.sm.ctx.carms[ex.b + i]
+  if i > 0: w(g, "else ")
+  if ca.is_wild { has_w = true; cbody.emit_block_val(g, ca.b_s, ca.b_n, ark, out_id, ii.ty); break }
+  w(g, "if("); w_tm(g, rt); w(g, ".e=="); wu(g, pool.fnv1a_32(ca.tag)); w(g, "U)")
+  cbody.emit_block_val(g, ca.b_s, ca.b_n, ark, out_id, ii.ty)
+ if !has_w:
+  if ex.c > 0: w(g, "else ")
+  w(g, "{\n")
+  if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible: cbody.emit_fail_rt(g, rt)
+  else: w(g, "qq_trap(0x11);\n")
+  w(g, "}\n")
+ w(g, "}\n")
+ if out_id != NO: ew_tm(g, out_id)

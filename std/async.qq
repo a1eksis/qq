@@ -1,0 +1,243 @@
+/// Zero-`mem` cooperative async reactor backed by `std/net.Poller`, monotonic timers,
+/// task cancellation, and a portable cross-thread `Waker` bridging OS threads (`std/sync`, `std/par`) into the event loop.
+
+import std/vec
+import std/net
+import std/sync
+
+READY = 0
+PENDING_IO = 1
+PENDING_TIMER = 2
+DONE = 3
+
+struct Step:
+ state uint
+ fd int
+ events uint
+ wake_ns uint
+
+ready() Step: Step{state=READY fd=-1 events=0 wake_ns=0}
+done() Step: Step{state=DONE fd=-1 events=0 wake_ns=0}
+wait_read(fd int) Step: Step{state=PENDING_IO fd=fd events=net.POLL_IN wake_ns=0}
+wait_write(fd int) Step: Step{state=PENDING_IO fd=fd events=net.POLL_OUT wake_ns=0}
+wait_ns(ns uint) Step uses io:
+ now = clock_ns()
+ wake = if ns > (0xffff_ffff_ffff_ffff - now): 0xffff_ffff_ffff_ffff else: now + ns
+ Step{state=PENDING_TIMER fd=-1 events=0 wake_ns=wake}
+
+/// Portable cross-thread wakeup handle (non-blocking loopback TCP pair). Call `close()` or bind with `use`.
+struct Waker: rx, tx net.TcpStream
+
+/// Creates an authenticated non-blocking cross-thread `Waker` usable with `async.wait_read(w.fd())`.
+waker() Waker!net uses io net:
+ nonce byte[16]
+ (trust { sys_random(nonce.ptr, 16) }) == 0 else net
+ ln = net.listen("127.0.0.1", 0)?
+ port = ln.port() !net { ln.close(); fail net }
+ tx = net.connect("127.0.0.1", port) !net { ln.close(); fail net }
+ trust { tx.write_all(nonce.ptr, 16) !net { tx.close(); ln.close(); fail net } }
+ got byte[16]
+ for _a..16:
+  c = ln.accept() !net { ln.close(); tx.close(); fail net }
+  ok = true
+  c.set_nonblock(true) !net: ok = false
+  off = 0
+  while ok && off < 16:
+   if !c.poll_read(500) { ok = false; break }
+   n = trust { c.read((got.ptr as uint + off) as *byte, 16 - off) !net { ok = false; 0 } }
+   if !ok || n == 0 { ok = false; break }
+   off += n
+  if ok && off == 16:
+   diff byte = 0
+   for j..16: diff |= got[j] ^ nonce[j]
+   if diff == 0:
+    ln.close()
+    tx.set_nonblock(true) !net { c.close(); tx.close(); fail net }
+    return Waker{rx=c tx=tx}
+  c.close()
+ ln.close()
+ tx.close()
+ fail net
+
+Waker.fd() int: rx.fd
+
+/// Signals the event loop from any OS thread (non-blocking; ignores `EAGAIN` if wakeup bytes are already queued).
+Waker.wake() bool uses io sync:
+ if tx.fd < 0: return false
+ b byte[1] = [119]
+ r = trust { write_fd(tx.fd as uint, b.ptr, 1) }
+ r >= 0 || r == -1
+
+/// Drains all queued wakeup bytes on the event-loop thread before re-arming `wait_read(w.fd())`.
+Waker.drain() uses io sync:
+ if rx.fd < 0: return
+ buf byte[256]
+ while (trust { read_fd(rx.fd as uint, buf.ptr, 256) }) > 0: continue
+
+Waker.close() uses io { rx.close(); tx.close() }
+
+struct Task:
+ poll fn(uint) Step
+ arg uint
+ step Step
+ pslot, gen uint
+
+struct Runtime: tasks vec.Vec<Task>, poller net.Poller
+
+runtime() Runtime uses alloc: Runtime{tasks=vec.new<Task>() poller=net.poller()}
+
+/// Spawns a task and returns its slot ID (reusing completed slots).
+Runtime.spawn(poll fn(uint) Step, arg uint) uint uses alloc:
+ for i..tasks.len:
+  t = tasks[i]
+  if t.step.state == DONE:
+   trust { tasks.ptr[i] = Task{poll=poll arg=arg step=ready() pslot=0 gen=t.gen + 1} }
+   return i
+ id = tasks.len
+ tasks.push(Task{poll=poll arg=arg step=ready() pslot=0 gen=0})
+ id
+
+/// Marks task `tid` as `DONE` so it is no longer polled (no-op if already `DONE`).
+Runtime.cancel(tid uint):
+ if tid < tasks.len && tasks[tid].step.state != DONE:
+  trust { tasks.ptr[tid].step = done() }
+
+Runtime.active_count() uint:
+ n = 0
+ for t in tasks:
+  if t.step.state != DONE: n++
+ n
+
+Runtime.run()!net uses alloc io net sync:
+ while true:
+  active = 0; ran = false; now = clock_ns()
+  for i..tasks.len:
+   t = tasks[i]
+   if t.step.state == DONE: continue
+   if t.step.state > DONE { trust { tasks.ptr[i].step = done() }; continue }
+   active++
+   if t.step.state == READY || (t.step.state == PENDING_TIMER && now >= t.step.wake_ns):
+    ns = t.poll(t.arg)
+    cur = tasks[i]
+    if cur.gen == t.gen && cur.step.state != DONE:
+     trust { tasks.ptr[i].step = if ns.state > DONE || (ns.state == PENDING_IO && (ns.fd < 0 || ns.events == 0)): done() else: ns }
+    ran = true
+  if active == 0: break
+  if ran: continue
+  poller.clear(); min_wake = 0; has_timer = false
+  for i..tasks.len:
+   t = tasks[i]
+   if t.step.state == PENDING_IO:
+    if t.step.fd < 0 { trust { tasks.ptr[i].step = done() }; continue }
+    trust { tasks.ptr[i].pslot = poller.len() }
+    poller.add(t.step.fd, t.step.events)
+   elif t.step.state == PENDING_TIMER:
+    if !has_timer || t.step.wake_ns < min_wake { min_wake = t.step.wake_ns; has_timer = true }
+  now2 = clock_ns(); timeout int = -1
+  if has_timer:
+   if min_wake <= now2: timeout = 0
+   else:
+    ms = ((min_wake - now2 - 1) / 1_000_000) + 1
+    timeout = (if ms > 0x7fff_ffff: 0x7fff_ffff else: ms) as int
+  if poller.len() > 0:
+   _=poller.wait(timeout)?
+   for i..tasks.len:
+    t = tasks[i]
+    if t.step.state == PENDING_IO && poller.revents(t.pslot) != 0:
+     trust { tasks.ptr[i].step = ready() }
+  elif has_timer && min_wake > now2:
+   sleep_ns(min_wake - now2)
+
+Runtime.close() uses alloc { tasks.close(); poller.close() }
+
+struct WakeCtx: w *Waker, flag *sync.Atomic, hits uint
+
+_wake_poll(raw uint) Step uses io mem sync:
+ c = raw as *WakeCtx
+ if c.flag.load() != 0 { c.w.drain(); c.hits++; return done() }
+ wait_read(c.w.fd())
+
+_wake_bg(raw uint) uses io mem sync:
+ c = raw as *WakeCtx
+ sleep_ns(2_000_000)
+ c.flag.store(1)
+ _ = c.w.wake()
+
+test "async Waker cross-thread wakeup and cancel":
+ use w = waker()?
+ flag = sync.atomic(0)
+ ctx = WakeCtx{w=&w flag=&flag hits=0}
+ use rt = runtime()
+ _ = rt.spawn(_wake_poll, trust { (&ctx) as uint })
+ use th = trust { sync.spawn(_wake_bg, (&ctx) as uint)? }
+ rt.run()?
+ _ = th.join()
+ assert(ctx.hits == 1 && flag.load() == 1)
+
+struct MultiCtx: w *Waker, sent, seen sync.Atomic, target uint
+_multi_poll(raw uint) Step uses io mem sync:
+ c = raw as *MultiCtx
+ c.w.drain()
+ s = c.sent.load()
+ c.seen.store(s)
+ if s >= c.target: return done()
+ wait_read(c.w.fd())
+
+_multi_bg(raw uint) uses io mem sync:
+ c = raw as *MultiCtx
+ for _i..c.target:
+  _ = c.sent.inc()
+  _ = c.w.wake()
+  while c.seen.load() <= _i: _ = 0
+
+struct CancelCtx: rt *Runtime, tid, hits uint
+_self_cancel_poll(raw uint) Step uses mem:
+ c = raw as *CancelCtx
+ c.hits++
+ c.rt.cancel(c.tid)
+ ready()
+
+_bad_fd_poll(raw uint) Step uses mem:
+ p = raw as *uint
+ *p = *p + 1
+ wait_read(-1)
+
+_timer_poll(raw uint) Step uses io mem:
+ p = raw as *uint
+ n = *p
+ *p = n + 1
+ if n == 0: wait_ns(0) elif n == 1: wait_ns(1_000_000) else: done()
+
+test "async multi-wake drain, self-cancel, cancel-after-DONE, invalid-fd":
+ // Multi-round cross-thread wake/drain stress test (zero lost wakeups).
+ use w = waker()?
+ mc = MultiCtx{w=&w sent=sync.atomic(0) seen=sync.atomic(0) target=200}
+ use rt = runtime()
+ _ = rt.spawn(_multi_poll, trust { (&mc) as uint })
+ use th = trust { sync.spawn(_multi_bg, (&mc) as uint)? }
+ rt.run()?
+ _ = th.join()
+ assert(mc.sent.load() == 200 && mc.seen.load() == 200)
+ // Self-cancel inside poll must not be overwritten by returned Step; cancel after DONE is no-op.
+ cc = CancelCtx{rt=&rt tid=0 hits=0}
+ cc.tid = rt.spawn(_self_cancel_poll, trust { (&cc) as uint })
+ bad_hits = 0
+ bad_tid = rt.spawn(_bad_fd_poll, trust { (&bad_hits) as uint })
+ rt.run()?
+ assert(cc.hits == 1 && bad_hits == 1 && rt.active_count() == 0)
+ rt.cancel(cc.tid)
+ rt.cancel(bad_tid)
+ rt.cancel(999)
+ assert(rt.active_count() == 0)
+ // Empty run, zero/1ms timers, saturating wait_ns, slot reuse, and closed Waker guards.
+ rt.run()?
+ thits = 0
+ t0 = rt.spawn(_timer_poll, trust { (&thits) as uint })
+ assert(t0 == 0)
+ rt.run()?
+ assert(thits == 3 && rt.active_count() == 0)
+ sat = wait_ns(0xffff_ffff_ffff_ffff)
+ assert(sat.state == PENDING_TIMER && sat.wake_ns == 0xffff_ffff_ffff_ffff)
+ use wc = trust { Waker{rx=net.TcpStream{fd=-1} tx=net.TcpStream{fd=-1}} }
+ assert(!wc.wake())
+ wc.drain()

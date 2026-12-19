@@ -1,0 +1,336 @@
+/// Direct-AArch64 spatial bounds checks (`TRAP_BOUNDS = 0x05`) and contract/invariant checks (`TRAP_INV = 0x06`).
+
+import a64_expr.*; import a64_gen.*; import ast.*
+TRAP_BOUNDS = 5
+TRAP_INV = 6
+
+/// True for length-carrying sequence types subject to bounds checks (raw pointers remain unchecked).
+is_seq_kind(k uint) bool: k == tys.K_ARRAY || k == tys.K_SLICE || k == tys.K_STR || k == tys.K_BYTES
+
+/// True when `ieid` is an integer literal strictly in-bounds for a fixed array of `len` elements without wrap/sign flip.
+idx_const_ok(sm *tys.Sema, ieid, len uint) bool uses mem:
+ if ieid >= sm.ctx.exprs.len || ieid >= sm.einfo.len: return false
+ ix = sm.ctx.exprs[ieid]
+ if ix.kind != EK_INT || ix.ival >= len: return false
+ it = sm.einfo[ieid].ty
+ if it >= sm.tys.len: return false
+ t = sm.tys[it]
+ if t.kind != tys.K_INT || t.a == 0: return false
+ if t.flag: return ix.ival < ((1 as uint) << (t.a - 1))
+ if t.a < 64: return ix.ival < ((1 as uint) << t.a)
+ true
+
+/// True when an unchecked-syntax `EK_INDEX` (`!ex.flag`) still requires a runtime bounds check.
+idx_needs_chk(g *AGen, eid uint, ex Expr) bool uses mem:
+ if g.unchecked || is_elid(g, eid) || ex.a >= g.sm.einfo.len: return false
+ bt = g.sm.einfo[ex.a].ty
+ if bt >= g.sm.tys.len: return false
+ if g.sm.vec_buf_elem(bt) != NO: return true
+ bty = g.sm.tys[bt]
+ if !is_seq_kind(bty.kind): return false
+ !(bty.kind == tys.K_ARRAY && idx_const_ok(g.sm, ex.b, bty.b))
+
+/// True if the program contains any non-trivial sequence `EK_INDEX` needing verifier elision analysis.
+has_seq_idx(sm *tys.Sema) bool uses mem:
+ for i..sm.ctx.exprs.len:
+  ex = &sm.ctx.exprs[i]
+  if ex.kind == EK_INDEX && !ex.flag && ex.a < sm.einfo.len:
+   bt = sm.einfo[ex.a].ty
+   if bt < sm.tys.len:
+    bty = sm.tys[bt]; exb = ex.b
+    if sm.vec_buf_elem(bt) != NO || (is_seq_kind(bty.kind) && !(bty.kind == tys.K_ARRAY && idx_const_ok(sm, exb, bty.b))): return true
+ false
+
+/// Queues a cold branch at word `wi` (`cc < 16`: `b.cc`, `16`: `cbz`, `17`: `cbnz`) to a shared per-fn trap stub.
+push_trap_br(g *AGen, wi, code, cc, reg uint) uses alloc:
+ g.trap_brs.push((wi << 16) | ((code & 63) << 10) | ((cc & 31) << 5) | (reg & 31))
+
+/// Emits shared per-function cold trap stubs (1 per distinct trap code) and patches all queued `trap_brs`.
+flush_trap_stubs(g *AGen) uses alloc mem:
+ if g.trap_brs.len == 0: return
+ done = 0 as uint
+ for i..g.trap_brs.len:
+  code = (g.trap_brs[i] >> 10) & 63
+  bit = (1 as uint) << code
+  if (done & bit) != 0: continue
+  done |= bit
+  pos = g.a.pos()
+  call_trap(g, code)
+  for j in i..g.trap_brs.len:
+   w = g.trap_brs[j]
+   if ((w >> 10) & 63) == code:
+    a64_opt.patch_br_to(&g.a, a64_opt.BrFix{idx=w >> 16 cc=(w >> 5) & 31 reg=w & 31}, pos)
+ g.trap_brs.clear()
+
+/// Emits a fused condition test branching NOT-TAKEN to a shared cold trap stub when `cond` is false.
+emit_assert_one(g *AGen, cond, code uint) uses alloc mem:
+ bf = a64_opt.emit_br_if(g, cond, false)
+ push_trap_br(g, bf.idx, code, bf.cc, bf.reg)
+
+/// Emits a reserved branch word and queues it to jump to the shared per-fn cold trap stub for `code`.
+emit_trap_br(g *AGen, code, cc, reg uint) uses alloc:
+ wi = g.a.reserve()
+ push_trap_br(g, wi, code, cc, reg)
+
+emit_bounds_reg(g *AGen, ir, lr uint) uses alloc:
+ g.a.cmp(ir, lr); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HS, 0)
+
+emit_bounds_imm(g *AGen, ir, len uint) uses alloc:
+ if len <= 0xfff: g.a.cmp_imm(ir, len)
+ else { g.a.mov_imm64(16, len); g.a.cmp(ir, 16) }
+ emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HS, 0)
+
+_emit_seq_hdr(g *AGen, ex_a, br, lr uint, chk bool) uses alloc mem:
+ sm = g.sm; ea = sm.ctx.exprs[ex_a]; aei = sm.einfo[ex_a]; bt = aei.ty; bty = sm.tys[bt]
+ if bty.kind == tys.K_PTR:
+  bp = a64_reg.pinned_read(g, ex_a)
+  if bp == 0 { emit_val(g, ex_a, 0); bp = 0 }
+  if chk: g.a.ldp_off(br, lr, bp, 0 as int) else: g.a.ldr_uoff(br, bp, 8, 0)
+  return
+ if ea.kind == EK_IDENT && aei.rk == tys.RK_LOCAL:
+  lid = aei.r1
+  if is_sp_param(g, lid) { ld_loc(g, br, g.sp_ptr[lid], tys.T_U64); if chk { ld_loc(g, lr, g.sp_len[lid], tys.T_U64) }; return }
+  off = g.loc_off[lid]
+  if chk && off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(br, lr, 29, off as int); return }
+  ld64_fp(g, br, off); if chk { ld64_fp(g, lr, off + 8) }; return
+ fc = a64_opt4.fold_field(sm, ex_a)
+ if fc.kind != 0 && fc.off <= 504 && (fc.off & 7) == 0:
+  if fc.kind == 1 { p = self_base(g, 16); if chk { g.a.ldp_off(br, lr, p, fc.off as int) } else { g.a.ldr_uoff(br, p, 8, fc.off) }; return }
+  if fc.kind == 2 && !is_sp_param(g, fc.base) && g.loc_reg[fc.base] == 0:
+   lo = g.loc_off[fc.base] + fc.off
+   if chk && lo <= 504 && (lo & 7) == 0 { g.used_fp = true; g.a.ldp_off(br, lr, 29, lo as int); return }
+   ld64_fp(g, br, lo); if chk { ld64_fp(g, lr, lo + 8) }; return
+  if fc.kind == 3:
+   p = a64_reg.pinned_read(g, fc.base)
+   if p == 0 { emit_val(g, fc.base, 0); p = 0 }
+   if chk { g.a.ldp_off(br, lr, p, fc.off as int) } else { g.a.ldr_uoff(br, p, 8, fc.off) }; return
+ emit_val(g, ex_a, 0)
+ if chk: g.a.ldp_off(br, lr, 0, 0 as int) else: g.a.ldr_uoff(br, 0, 8, 0)
+
+_emit_idx_scale(g *AGen, br, ir, esz uint) uses alloc:
+ if esz == 0 { if br != 0: g.a.mov_reg(0, br) }
+ elif esz == 1: g.a.add(0, br, ir)
+ elif esz == 2: g.a.add_lsl(0, br, ir, 1)
+ elif esz == 4: g.a.add_lsl(0, br, ir, 2)
+ elif esz == 8: g.a.add_lsl(0, br, ir, 3)
+ elif esz == 16: g.a.add_lsl(0, br, ir, 4)
+ elif esz == 24 { g.a.add_lsl(16, ir, ir, 1); g.a.add_lsl(0, br, 16, 3) }
+ elif esz == 32 { g.a.lsl_imm(16, ir, 5); g.a.add(0, br, 16) }
+ elif esz == 64 { g.a.lsl_imm(16, ir, 6); g.a.add(0, br, 16) }
+ else { g.a.mov_imm64(16, esz); g.a.madd(0, ir, 16, br) }
+
+/// Emits address of `EK_INDEX` (`!ex.flag`) into `X0`, trapping `TRAP_BOUNDS` unless elided or raw pointer.
+/// Preserves `X3..X13` on the returning path and evaluates `ex.a` and `ex.b` strictly once left-to-right.
+emit_idx_addr(g *AGen, eid uint, ex Expr, ety uint) uses alloc mem:
+ sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; esz = sm.ty_size(ety)
+ chk = idx_needs_chk(g, eid, ex); is_arr = bty.kind == tys.K_ARRAY
+ is_raw_ptr = bty.kind == tys.K_PTR && sm.vec_buf_elem(bt) == NO
+ c = a64_reg.small_imm(sm, ex.b)
+ pr_i = a64_reg.pinned_of(g, ex.b)
+ simp = c <= 0xfff || pr_i != 0 || a64_reg.can_simple(sm, ex.b, sm.einfo[ex.b].ty)
+ need = if chk && !is_arr && !is_raw_ptr: 2 else: 1
+ use_esp = !simp && g.esp + need <= g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.b)
+ br = if use_esp: 9 + g.esp else: 1
+ lr = if use_esp && need == 2: 10 + g.esp else: 15
+ bp_keep = false
+ if is_raw_ptr:
+  bp = a64_reg.pinned_of(g, ex.a)
+  if bp != 0 && (simp || bp >= 19 || a64_opt.is_call_free(sm, g.cur_fn, ex.b)) { br = bp; use_esp = false; bp_keep = true }
+  else { emit_val(g, ex.a, 0); g.a.mov_reg(br, 0) }
+ elif is_arr:
+  if is_addr(g, ex.a): emit_addr(g, ex.a) else: emit_val(g, ex.a, 0)
+  g.a.mov_reg(br, 0)
+ else: _emit_seq_hdr(g, ex.a, br, lr, chk)
+ if c <= 0xfff:
+  if chk && !is_arr && !is_raw_ptr { g.a.cmp_imm(lr, c); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LS, 0) }
+  elif chk && is_arr { g.a.movz(0, c, 0); emit_bounds_imm(g, 0, bty.b) }
+  g.a.add_sub_const(0, br, c * esz, 16, false); return
+ ir = pr_i
+ if ir == 0:
+  if simp { _= a64_reg.try_emit_simple(g, ex.b, 0); ir = 0 }
+  elif bp_keep { emit_val(g, ex.b, 0); ir = 0 }
+  elif use_esp { g.esp += need; emit_val(g, ex.b, 0); g.esp -= need; ir = 0 }
+  else:
+   bs = alloc_tmp(g, 8, 8); st64_fp(g, br, bs)
+   ls = if chk && !is_arr && !is_raw_ptr: alloc_tmp(g, 8, 8) else: 0
+   if ls != 0: st64_fp(g, lr, ls)
+   emit_val(g, ex.b, 0)
+   if ls != 0: ld64_fp(g, 15, ls)
+   ld64_fp(g, 1, bs); br = 1; lr = 15; ir = 0
+ if chk && !is_raw_ptr { if is_arr: emit_bounds_imm(g, ir, bty.b) else: emit_bounds_reg(g, ir, lr) }
+ _emit_idx_scale(g, br, ir, esz)
+
+/// Fast-paths checked scalar `EK_INDEX` (`!ex.flag`) directly into `rd` via `ldr [br, ir, lsl #s]` / `ldr [br, #off]`.
+try_idx_load_chk(g *AGen, eid, rd uint) bool uses alloc mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_INDEX || ex.flag: return false
+ ty = sm.einfo[eid].ty
+ if !is_scalar(sm, ty): return false
+ sz = sm.ty_size(ty)
+ if sz != 1 && sz != 2 && sz != 4 && sz != 8: return false
+ bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
+ is_arr = bty.kind == tys.K_ARRAY; is_raw_ptr = bty.kind == tys.K_PTR && sm.vec_buf_elem(bt) == NO
+ chk = idx_needs_chk(g, eid, ex)
+ c = a64_reg.small_imm(sm, ex.b); pr_i = a64_reg.pinned_of(g, ex.b)
+ simp = c <= 0xfff || pr_i != 0 || a64_reg.can_simple(sm, ex.b, sm.einfo[ex.b].ty)
+ bp = if is_raw_ptr: a64_reg.pinned_of(g, ex.a) else: 0
+ bp_keep = bp != 0 && (simp || bp >= 19 || a64_opt.is_call_free(sm, g.cur_fn, ex.b))
+ need = if chk && !is_arr && !is_raw_ptr: 2 else: 1
+ use_esp = !simp && !bp_keep && g.esp + need <= g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.b)
+ if !simp && !bp_keep && !use_esp: return false
+ br = if bp_keep: bp elif use_esp: 9 + g.esp else: 14
+ lr = if use_esp && need == 2: 10 + g.esp else: 15
+ if is_raw_ptr:
+  if !bp_keep { emit_val(g, ex.a, 0); g.a.mov_reg(br, 0) }
+ elif is_arr:
+  if is_addr(g, ex.a): emit_addr(g, ex.a) else: emit_val(g, ex.a, 0)
+  g.a.mov_reg(br, 0)
+ else: _emit_seq_hdr(g, ex.a, br, lr, chk)
+ if c <= 0xfff:
+  if chk && !is_arr && !is_raw_ptr { g.a.cmp_imm(lr, c); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LS, 0) }
+  elif chk && is_arr { g.a.movz(0, c, 0); emit_bounds_imm(g, 0, bty.b) }
+  boff = c * sz
+  if boff <= sz * 4095: g.a.ldr_uoff(rd, br, sz, boff)
+  else { g.a.add_sub_const(16, br, boff, 16, false); g.a.ldr_uoff(rd, 16, sz, 0) }
+ else:
+  ir = pr_i
+  if ir == 0:
+   if simp { _= a64_reg.try_emit_simple(g, ex.b, 0); ir = 0 }
+   elif bp_keep { emit_val(g, ex.b, 0); ir = 0 }
+   else { g.esp += need; emit_val(g, ex.b, 0); g.esp -= need; ir = 0 }
+  if chk && !is_raw_ptr { if is_arr: emit_bounds_imm(g, ir, bty.b) else: emit_bounds_reg(g, ir, lr) }
+  g.a.ldr_reg(rd, br, ir, sz)
+ if sm.is_signed(ty) { if sz == 1: g.a.sxtb(rd, rd) elif sz == 2: g.a.sxth(rd, rd) elif sz == 4: g.a.sxtw(rd, rd) }
+ true
+
+/// Emits `EK_SLICE` (`a[lo..hi]`) into `dst` (or a new 16B stack slot), returning its address in `X0`.
+/// For non-pointer sequences when `!g.unchecked`, enforces `lo <=u hi && hi <=u len` (`TRAP_BOUNDS`).
+emit_slice(g *AGen, ex Expr, ty, dst uint) uses alloc mem:
+ d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
+ if a64_opt3.try_fast_slice(g, ex, ty, d): return
+ sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; is_vb = sm.vec_buf_elem(bt) != NO
+ // Fast path for unchecked raw-pointer `ptr[0..len]` (e.g. `_sstr`): zero stack spills.
+ if bty.kind == tys.K_PTR && !is_vb && (ex.b == NO || a64_reg.small_imm(sm, ex.b) == 0) && ex.c != NO && g.esp < g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.c):
+  pr = a64_reg.pinned_read(g, ex.a)
+  if pr == 0 { p0 = g.a.pos(); emit_val(g, ex.a, 0); pr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, pr, p0); emit_coerce(g, ex.c, tys.T_U64, 0); g.esp-- }
+  else { emit_coerce(g, ex.c, tys.T_U64, 0) }
+  if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(pr, 0, 29, d as int); fp_addr(g, 0, d); return }
+  fp_addr(g, 14, d); g.a.stp_off(pr, 0, 14, 0 as int); g.a.mov_reg(0, 14); return
+ if bty.kind == tys.K_ARRAY && is_addr(g, ex.a): emit_addr(g, ex.a)
+ else: emit_val(g, ex.a, 0)
+ ps = alloc_tmp(g, 8, 8); ls = alloc_tmp(g, 8, 8)
+ if bty.kind == tys.K_PTR && !is_vb { st64_fp(g, 0, ps); g.a.movz(1, 0, 0); st64_fp(g, 1, ls) }
+ elif bty.kind == tys.K_ARRAY { st64_fp(g, 0, ps); g.a.mov_imm64(1, bty.b); st64_fp(g, 1, ls) }
+ else { g.a.ldp_off(1, 17, 0, 0 as int); st64_fp(g, 1, ps); st64_fp(g, 17, ls) }
+ ss = alloc_tmp(g, 8, 8)
+ if ex.b != NO { emit_coerce(g, ex.b, tys.T_U64, 0); st64_fp(g, 0, ss) }
+ else { g.a.movz(0, 0, 0); st64_fp(g, 0, ss) }
+ if ex.c != NO: emit_coerce(g, ex.c, tys.T_U64, 0)
+ else: ld64_fp(g, 0, ls)
+ ld64_fp(g, 1, ss)
+ if !g.unchecked && (is_seq_kind(bty.kind) || is_vb):
+  ld64_fp(g, 14, ls)
+  g.a.cmp(1, 0); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0)
+  g.a.cmp(0, 14); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0)
+ ld64_fp(g, 17, ps)
+ g.a.sub(15, 0, 1)
+ esz = sm.ty_size(sm.elem_ty(ty))
+ if esz == 1: g.a.add(17, 17, 1)
+ elif esz == 2: g.a.add_lsl(17, 17, 1, 1)
+ elif esz == 4: g.a.add_lsl(17, 17, 1, 2)
+ elif esz == 8: g.a.add_lsl(17, 17, 1, 3)
+ elif esz == 16: g.a.add_lsl(17, 17, 1, 4)
+ else { g.a.mov_imm64(14, esz); g.a.madd(17, 1, 14, 17) }
+ if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(17, 15, 29, d as int); fp_addr(g, 0, d); return }
+ fp_addr(g, 0, d); g.a.stp_off(17, 15, 0, 0 as int)
+
+/// Emits dev-mode contract/invariant assertions `ids[s..s+n]` trapping `code` when false.
+emit_asserts(g *AGen, s, n, code uint) uses alloc mem:
+ if g.release || n == 0: return
+ for i..n:
+  m = g.tcur
+  emit_assert_one(g, g.sm.ctx.ids[s + i], code)
+  g.tcur = m
+
+/// Emits dev-mode loop invariant checks (`TRAP_INV = 0x06`) for `st`.
+emit_invs(g *AGen, st Stmt) uses alloc mem: emit_asserts(g, st.e, st.f, TRAP_INV)
+
+/// Normalizes constant bits `v` to integer/bool type `t` (masking or sign-extending narrow widths).
+norm_const(v uint, t tys.Ty) uint:
+ if t.kind == tys.K_BOOL: return if v != 0: 1 else: 0
+ if t.kind == tys.K_INT:
+  if t.a == 8: return if t.flag: ((v as i8) as int) as uint else: v & 0xff
+  if t.a == 16: return if t.flag: ((v as i16) as int) as uint else: v & 0xffff
+  if t.a == 32: return if t.flag: ((v as i32) as int) as uint else: v & 0xffffffff
+ v
+
+_wr_if(sm *tys.Sema, id, lid uint) bool uses mem:
+ d = sm.ctx.ifs[id]
+ if is_written_e(sm, d.cond, lid) || is_written(sm, d.th_s, d.th_n, lid) || is_written(sm, d.eb_s, d.eb_n, lid): return true
+ for j..d.el_n:
+  el = sm.ctx.elifs[d.el_s + j]
+  if is_written_e(sm, el.cond, lid) || is_written(sm, el.b_s, el.b_n, lid): return true
+ false
+
+_wr_es(sm *tys.Sema, s, n, lid uint) bool uses mem:
+ for i..n { if is_written_e(sm, sm.ctx.ids[s + i], lid): return true }
+ false
+
+/// Conservatively true if expression `id` may mutate or take the address of local `lid`.
+is_written_e(sm *tys.Sema, id, lid uint) bool uses mem:
+ if id == NO || id >= sm.ctx.exprs.len: return false
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k == EK_ADDROF:
+  ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+  return (ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL && aei.r1 == lid) || is_written_e(sm, ex.a, lid)
+ if k == EK_UNARY || k == EK_CAST: return is_written_e(sm, ex.b, lid)
+ if k == EK_DEREF || k == EK_FIELD || k == EK_TRY: return is_written_e(sm, ex.a, lid)
+ if k == EK_BINARY: return is_written_e(sm, ex.b, lid) || is_written_e(sm, ex.c, lid)
+ if k == EK_INDEX || k == EK_COALESCE: return is_written_e(sm, ex.a, lid) || is_written_e(sm, ex.b, lid)
+ if k == EK_SLICE: return is_written_e(sm, ex.a, lid) || is_written_e(sm, ex.b, lid) || is_written_e(sm, ex.c, lid)
+ if k == EK_CALL:
+  if is_written_e(sm, ex.a, lid): return true
+  for i..ex.ival { if is_written_e(sm, sm.ctx.cargs[ex.d + i].val, lid): return true }
+  return false
+ if k == EK_FSTR { for i..ex.c { pe = sm.ctx.ids[ex.a + i]; if pe != NO && is_written_e(sm, pe, lid) { return true } }; return false }
+ if k == EK_CHAINED || k == EK_ARRAY: return _wr_es(sm, ex.a, ex.b, lid)
+ if k == EK_IN: return is_written_e(sm, ex.a, lid) || _wr_es(sm, ex.b, ex.c, lid)
+ if k == EK_STRUCT:
+  for i..ex.c { if is_written_e(sm, sm.ctx.lfields[ex.b + i].val, lid): return true }
+  return false
+ if k == EK_IF: return _wr_if(sm, ex.a, lid)
+ if k == EK_MATCH:
+  if is_written_e(sm, ex.a, lid): return true
+  for i..ex.c { ar = sm.ctx.arms[ex.b + i]; if is_written(sm, ar.b_s, ar.b_n, lid): return true }
+  return false
+ if k == EK_TRUST: return is_written(sm, ex.a, ex.b, lid)
+ if k == EK_CATCH:
+  if is_written_e(sm, ex.a, lid): return true
+  for i..ex.c { ca = sm.ctx.carms[ex.b + i]; if is_written(sm, ca.b_s, ca.b_n, lid): return true }
+ false
+
+/// Conservatively true if local `lid` may be assigned, incremented, or address-taken in statements `s..s+n`.
+is_written(sm *tys.Sema, s, n, lid uint) bool uses mem:
+ for i..n:
+  st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
+  if k == SK_ASSIGN || k == SK_INCDEC:
+   te = sm.ctx.exprs[st.a]; tei = sm.einfo[st.a]
+   if (te.kind == EK_IDENT && tei.rk == tys.RK_LOCAL && tei.r1 == lid) || is_written_e(sm, st.a, lid): return true
+   if k == SK_ASSIGN && is_written_e(sm, st.c, lid): return true
+  elif k == SK_EXPR || k == SK_WITH || k == SK_USE: if is_written_e(sm, st.a, lid) { return true }
+  elif k == SK_DECL: if st.b != NO && is_written_e(sm, st.b, lid) { return true }
+  elif k == SK_UNPACK:
+   si = sm.sinfo[sm.ctx.ids[s + i]]
+   if si.var_id != NO { for j..si.extra { if sm.tids[si.var_id + j] == lid: return true } }
+   if is_written_e(sm, st.c, lid): return true
+  elif k == SK_RETURN: if st.a != NO && is_written_e(sm, st.a, lid) { return true }
+  elif k == SK_GUARD: if is_written_e(sm, st.a, lid) || (st.b == GK_RETURN && st.c != NO && is_written_e(sm, st.c, lid)) { return true }
+  elif k == SK_IF: if _wr_if(sm, st.a, lid) { return true }
+  elif k == SK_WHILE: if is_written_e(sm, st.a, lid) || _wr_es(sm, st.e, st.f, lid) || is_written(sm, st.b, st.c, lid) { return true }
+  elif k == SK_FOR_RANGE: if is_written_e(sm, st.a, lid) || is_written_e(sm, st.b, lid) || _wr_es(sm, st.e, st.f, lid) || is_written(sm, st.c, st.d, lid) { return true }
+  elif k == SK_FOR_ITER: if is_written_e(sm, st.a, lid) || (st.b != NO && is_written_e(sm, st.b, lid)) || _wr_es(sm, st.e, st.f, lid) || is_written(sm, st.c, st.d, lid) { return true }
+  elif k == SK_MATCH:
+   if is_written_e(sm, st.a, lid): return true
+   for j..st.c { ar = sm.ctx.arms[st.b + j]; if is_written(sm, ar.b_s, ar.b_n, lid): return true }
+  elif k == SK_DEFER || k == SK_TRUST: if is_written(sm, st.a, st.b, lid) { return true }
+ false

@@ -1,0 +1,108 @@
+/// `allow_os`-gated TCP networking and `poll_fds` builtins for the pure-`.qq` interpreter.
+
+import ast.*; import interp_rt.*; import tys.*
+
+SOCK_FD_BASE = 100
+MAX_SOCKS = 64
+MAX_POLL_FDS = 256
+MAX_POLL_MS = 10000
+
+sock_get(vm *Vm, gfd uint) int:
+ if gfd < SOCK_FD_BASE || gfd - SOCK_FD_BASE >= vm.socks.len: return -1
+ vm.socks[gfd - SOCK_FD_BASE]
+
+_alloc_slot(vm *Vm) uint:
+ for i..vm.socks.len:
+  if vm.socks[i] < 0: return i
+ if vm.socks.len >= MAX_SOCKS { trap(vm, TRAP_LIMIT); return NO }
+ vm.socks.len
+
+_store_sock(vm *Vm, slot uint, hfd int) uint uses alloc:
+ if slot < vm.socks.len { vm.socks[slot] = hfd } else { vm.socks.push(hfd) }
+ SOCK_FD_BASE + slot
+
+close_all_socks(vm *Vm) uses io:
+ for i..vm.socks.len:
+  if vm.socks[i] >= 0 { _=close_fd(vm.socks[i]); vm.socks[i] = -1 }
+
+sock_write(vm *Vm, gfd uint, p *byte, n uint) uint uses mem io:
+ hfd = sock_get(vm, gfd)
+ if hfd < 0: return (-1 as int) as uint
+ if n == 0: return 0
+ write_fd(hfd, p, n) as uint
+
+sock_read(vm *Vm, gfd uint, p *byte, n uint) uint uses mem io:
+ hfd = sock_get(vm, gfd)
+ if hfd < 0: return (-1 as int) as uint
+ if n == 0: return 0
+ read_fd(hfd, p, n) as uint
+
+sock_close(vm *Vm, gfd uint) uint uses io:
+ hfd = sock_get(vm, gfd)
+ if hfd < 0: return (-1 as int) as uint
+ vm.socks[gfd - SOCK_FD_BASE] = -1
+ close_fd(hfd) as uint
+
+_bi_poll(vm *Vm, fp, ep, rp, n, to uint) uint uses alloc mem net:
+ if n > MAX_POLL_FDS { trap(vm, TRAP_LIMIT); return 0 }
+ bytes = n * 8
+ _=mem_r(vm, fp, bytes); _=mem_r(vm, ep, bytes); _=mem_w(vm, rp, bytes)
+ if vm.flow != FL_NONE: return 0
+ step_n(vm, 1 + n)
+ if vm.flow != FL_NONE: return 0
+ hf = vec.with_cap<int>(n); he = vec.with_cap<uint>(n); hr = vec.with_cap<uint>(n); bad = vec.with_cap<byte>(n)
+ bad_cnt = 0
+ for i..n:
+  gfd_u = rd_u64(vm, fp + i * 8); gfd = gfd_u as int; ev = rd_u64(vm, ep + i * 8)
+  if gfd < 0 { hf.push(-1); bad.push(0) }
+  else:
+   hfd = sock_get(vm, gfd_u)
+   if hfd >= 0 { hf.push(hfd); bad.push(0) }
+   else { hf.push(-1); bad.push(1); bad_cnt++ }
+  he.push(ev); hr.push(0)
+ ti = to as int
+ t int = if bad_cnt > 0: 0 elif ti < 0 || ti > (MAX_POLL_MS as int): MAX_POLL_MS as int else: ti
+ rc = poll_fds(hf.ptr, he.ptr, hr.ptr, n, t)
+ ret = (-1 as int) as uint
+ if rc >= 0:
+  for i..n:
+   out = if bad[i] != 0: 4 else: hr[i]
+   wr_u64(vm, rp + i * 8, out)
+  ret = (rc as uint) + bad_cnt
+ hf.close(); he.close(); hr.close(); bad.close()
+ ret
+
+call_net_bi(vm *Vm, bid, a0, a1, a2, a3, a4 uint) uint uses alloc mem io net:
+ if !req_os(vm): return 0
+ if bid == BI_TCP_LISTEN:
+  if a1 > 65535: return (-1 as int) as uint
+  h = rd_gstr(vm, a0); if vm.flow != FL_NONE: return 0
+  slot = _alloc_slot(vm); if slot == NO: return 0
+  hfd = tcp_listen(h, a1)
+  if hfd < 0: return (-1 as int) as uint
+  return _store_sock(vm, slot, hfd)
+ if bid == BI_TCP_CONN:
+  if a1 > 65535: return (-1 as int) as uint
+  h = rd_gstr(vm, a0); if vm.flow != FL_NONE: return 0
+  if h.len == 0: return (-1 as int) as uint
+  slot = _alloc_slot(vm); if slot == NO: return 0
+  hfd = tcp_connect(h, a1)
+  if hfd < 0: return (-1 as int) as uint
+  return _store_sock(vm, slot, hfd)
+ if bid == BI_TCP_PORT:
+  hfd = sock_get(vm, a0)
+  if hfd < 0: return (-1 as int) as uint
+  return tcp_local_port(hfd) as uint
+ if bid == BI_TCP_ACCEPT:
+  hfd = sock_get(vm, a0)
+  if hfd < 0: return (-1 as int) as uint
+  slot = _alloc_slot(vm); if slot == NO: return 0
+  cfd = tcp_accept(hfd)
+  if cfd < 0: return (-1 as int) as uint
+  return _store_sock(vm, slot, cfd)
+ if bid == BI_FD_NB:
+  hfd = sock_get(vm, a0)
+  if hfd < 0: return (-1 as int) as uint
+  return fd_set_nonblock(hfd, a1 != 0) as uint
+ if bid == BI_POLL: return _bi_poll(vm, a0, a1, a2, a3, a4)
+ trap(vm, TRAP_UNSUP); 0

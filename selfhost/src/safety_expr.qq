@@ -1,0 +1,463 @@
+/// Expression-level safety checking, two-phase call checking, and nested-call mutation collection.
+
+import ast.*; import safety_state.*; import tys.*
+safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool) bool uses alloc mem io:
+ if id == NO: return false
+ sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
+ if k <= EK_NONE: return false
+ if k == EK_IDENT:
+  ei = &sm.einfo[id]; rk = ei.rk; ety = ei.ty; esc = false
+  if rk == RK_LOCAL:
+   v = ei.r1; fl byte = 0
+   if v < st.flags.len:
+    fl = st.flags[v]
+    if (fl & (FL_CLOSED | FL_MOVED)) != 0:
+     fi = ex.file; ln = ex.line; col = ex.col; nm = ex.s
+     if (fl & FL_CLOSED) != 0: emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "use of closed/freed variable '", nm, "'") })
+     else: emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "use of moved owning value '", nm, "'") })
+    elif v < st.inv_own.len && st.inv_own[v] != NO:
+     fi = ex.file; ln = ex.line; col = ex.col; nm = ex.s; own = st.inv_own[v]
+     msg = trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "use of '", nm, "' invalidated by mutation of '"), lname(sc, own), "'") }
+     emit_e130(sc, id, fi, ln, col, msg)
+   if consume && ety < sm.ty_flags.len && (sm.ty_flags[ety] & 8) != 0: safety.consume_place(sc, id, st)
+   esc = (ety < sm.ty_flags.len && (sm.ty_flags[ety] & 64) != 0) || (fl & FL_ALIAS) != 0
+  elif rk == RK_SELF_FIELD || rk == RK_WITH_FIELD:
+   r1 = ei.r1; etf = if ety < sm.ty_flags.len: sm.ty_flags[ety] else: 0
+   if consume && (etf & 8) != 0: safety.consume_place(sc, id, st)
+   if rk == RK_WITH_FIELD && (etf & 1) != 0:
+    if r1 < sc.with_has.len && sc.with_has[r1] != 0:
+     wr = sc.with_roots[r1]
+     esc = wr.is_local_esc || (wr.vid != NO && wr.vid < st.flags.len && (st.flags[wr.vid] & FL_ALIAS) != 0)
+  elif rk == RK_CAPTURE:
+   if consume && ety < sm.ty_flags.len && (sm.ty_flags[ety] & 8) != 0: safety.consume_place(sc, id, st)
+  if ret_pos && esc && !st.diverged && sc.esc_ret:
+   emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
+  return esc
+ if k == EK_FIELD:
+  ea = ex.a; is_ptr_f = ex.s.len == 3 && ex.s == "ptr"; id_ty = sm.einfo[id].ty
+  itf = if id_ty < sm.ty_flags.len: sm.ty_flags[id_ty] else: 0
+  be = false; done = false
+  if st.inv_own.len > 0 && !is_ptr_f && sm.einfo[id].rk==RK_FIELD && (itf & 1) == 0:
+   eaty = sm.einfo[ea].ty
+   if !(eaty < sm.ty_flags.len && (sm.ty_flags[eaty] & 128) != 0) && can_skip_e130(sm, ea):
+    fi = ex.file; ln = ex.line; col = ex.col; vp = safety_borrow.extract_var_path(sc, ea)
+    if vp.ok:
+     cur = ea; d_ = 0
+     while cur != NO && cur < ctx.exprs.len && d_ < 32:
+      ce = &ctx.exprs[cur]; ck = ce.kind
+      if ck == EK_FIELD || ck == EK_DEREF: cur = ce.a
+      elif ck == EK_CAST: cur = ce.b
+      elif ck == EK_INDEX { ca = ce.a; cb = ce.b; safety.check_index_arg(sc, ca, cb, st); cur = ca }
+      elif ck == EK_SLICE { ca = ce.a; cb = ce.b; cc = ce.c; if cb != NO { safety.check_index_arg(sc, ca, cb, st) }; if cc != NO { safety.check_index_arg(sc, ca, cc, st) }; cur = ca }
+      else: break
+      d_++
+     done = true; v = vp.vid
+     if v < st.flags.len:
+      fl = st.flags[v]
+      if (fl & FL_CLOSED) != 0 { nm = lname(sc, v); emit_e123(sc, ea, fi, ln, col, trust { pool.join3(&ctx.sp, "use of closed/freed variable '", nm, "'") }) }
+      elif (fl & FL_MOVED) != 0 { nm = lname(sc, v); emit_e123(sc, ea, fi, ln, col, trust { pool.join3(&ctx.sp, "use of moved owning value '", nm, "'") }) }
+      be = (fl & FL_ALIAS) != 0
+  if !done: be = safety_expr(sc, ea, st, false, false)
+  if st.cpaths.len > 0:
+   fp = safety_borrow.extract_var_path(sc, id)
+   if fp.ok && fp.path.len > 0 && state_is_path_closed(sc, st, fp.vid, fp.path):
+    msg = trust { pool.join3(&ctx.sp, pool.join2(&ctx.sp, "use of closed field '", lname(sc, fp.vid)), fp.path, "'") }
+    emit_e123(sc, id, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, msg)
+  if consume && (itf & 8) != 0: safety.consume_place(sc, id, st)
+  esc = (be && (is_ptr_f || (itf & 1) != 0)) || ((itf & 64) != 0 && local_root_vid(sm, id) != NO)
+  if ret_pos && esc && !st.diverged && sc.esc_ret:
+   emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
+  return esc
+ if k == EK_BINARY:
+  op = ex.a; eb = ex.b; ec = ex.c
+  le = if ctx.exprs[eb].kind > EK_NONE: safety_expr(sc, eb, st, false, false) else: false
+  re = if ctx.exprs[ec].kind > EK_NONE: safety_expr(sc, ec, st, false, false) else: false
+  esc = (op == BO_ADD || op == BO_SUB) && (le || re)
+  if ret_pos && esc && !st.diverged && sc.esc_ret:
+   emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
+  return esc
+ if k == EK_CALL:
+  esc = _safety_call(sc, id, st)
+  if ret_pos && esc && !st.diverged && sc.esc_ret:
+   emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
+  return esc
+ dfe = 0
+ if k == EK_IF { ea = ex.a; return safety.safety_if(sc, ea, st, ret_pos, consume, &dfe) }
+ if k == EK_MATCH { ea = ex.a; eb = ex.b; ec = ex.c; return safety.safety_match(sc, ea, eb, ec, st, ret_pos, consume, &dfe) }
+ if k == EK_TRUST:
+  ea = ex.a; eb = ex.b; prev = sc.in_trust; sc.in_trust = true
+  r = safety.safety_block(sc, ea, eb, st, ret_pos, consume, &dfe)
+  sc.in_trust = prev; return r
+ ea = ex.a; eb = ex.b; ec = ex.c; fi = ex.file; ln = ex.line; col = ex.col; esc = false
+ if k == EK_ADDROF:
+  if !sc.in_trust && st.arena.len > 0 && !sm.is_const_ptr(sm.einfo[id].ty) && safety_sum.in_ar_place(sm, &sc.sum.is_ar, ea): invalidate_target_arena(sc, st, ea)
+  esc = safety.safety_place(sc, ea, st)
+ elif k == EK_INDEX:
+  be = safety_expr(sc, ea, st, false, false)
+  safety.check_index_arg(sc, ea, eb, st)
+  if st.cpaths.len > 0:
+   ip = safety_borrow.extract_var_path(sc, id)
+   if ip.ok && ip.path.len > 0 && state_is_path_closed(sc, st, ip.vid, ip.path):
+    msg = trust { pool.join3(&ctx.sp, pool.join2(&ctx.sp, "use of closed element '", lname(sc, ip.vid)), ip.path, "'") }
+    emit_e123(sc, id, fi, ln, col, msg)
+  id_ty = sm.einfo[id].ty; itf = if id_ty < sm.ty_flags.len: sm.ty_flags[id_ty] else: 0
+  if consume && (itf & 8) != 0: safety.consume_place(sc, id, st)
+  esc = be && (itf & 1) != 0
+ elif k == EK_CAST:
+  esc = safety_expr(sc, eb, st, false, consume)
+  if !esc && ctx.exprs[eb].kind == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(sm.einfo[id].ty)): esc = true
+ elif k == EK_UNARY: _=safety_expr(sc, eb, st, false, false)
+ elif k == EK_TRY: esc = safety_expr(sc, ea, st, false, consume)
+ elif k == EK_DEREF:
+  _=safety_expr(sc, ea, st, false, false)
+  if consume && sc.sum.is_owning_expr(sm, id): safety.consume_place(sc, id, st)
+ elif k == EK_STRUCT:
+  ty = sm.einfo[id].ty
+  if !sc.skip_send: safety_borrow.check_chan_send(sc, ty, fi, ln, col)
+  sid = if sm.tys[ty].kind == K_STRUCT: sm.tys[ty].a else: NO
+  if sid != NO && !sc.in_trust && !sc.fn_has_mem && ty < sm.ty_flags.len && (sm.ty_flags[ty] & 4) != 0: safety_borrow.check_struct_lit_init(sc, sid, ty, ctx.exprs[id], fi, ln, col)
+  if ec >= 2: safety_alias.check_sibling_list_aliasing(sc, id, true, st)
+  for i..ec:
+   lv = ctx.lfields[eb + i].val
+   if safety_expr(sc, lv, st, false, true): esc = true
+   if !esc && ctx.exprs[lv].kind == EK_ARRAY && sid != NO:
+    lf = &ctx.lfields[eb + i]; f_s = sm.structs[sid].f_s; f_n = sm.structs[sid].f_n
+    fk = if lf.has_name: sm.field_idx(sid, lf.name) else: i
+    if fk < f_n && sm.is_slice_like(sm.unwrap_opts(sm.sfields[f_s + fk].ty)): esc = true
+ elif k == EK_SLICE:
+  esc = safety_expr(sc, ea, st, false, false)
+  if !esc:
+   bt = sm.einfo[ea].ty
+   if sm.vec_buf_elem(bt) != NO:
+    is_ptr = sm.is_ptr(bt); r = local_root_vid(sm, ea)
+    is_temp = r == NO && !is_ptr && safety_borrow.escape_store_target(sc, st, ea, true).len == 0
+    if is_temp || (!is_ptr && r != NO && r < sc.is_param.len && sc.is_param[r] == 0) || (r != NO && r < st.flags.len && (st.flags[r] & (FL_ALIAS | FL_RD)) != 0): esc = true
+  if eb != NO: safety.check_index_arg(sc, ea, eb, st)
+  if ec != NO: safety.check_index_arg(sc, ea, ec, st)
+ elif k == EK_ARRAY:
+  if eb >= 2: safety_alias.check_sibling_list_aliasing(sc, id, false, st)
+  for i..eb { if safety_expr(sc, ctx.ids[ea + i], st, false, true): esc = true }
+  if (ret_pos && sc.esc_ret) || sm.is_slice_like(sm.einfo[id].ty): esc = true
+ elif k == EK_COALESCE:
+  le = safety_expr(sc, ea, st, false, consume); re = safety_expr(sc, eb, st, false, consume); esc = le || re
+ elif k == EK_FSTR:
+  for i..ec { pe = ctx.ids[ea + i]; if pe != NO: _=safety_expr(sc, pe, st, false, false) }
+ elif k == EK_CHAINED:
+  for i..eb: _=safety_expr(sc, ctx.ids[ea + i], st, false, false)
+ elif k == EK_IN:
+  _=safety_expr(sc, ea, st, false, false)
+  for i..ec: _=safety_expr(sc, ctx.ids[eb + i], st, false, false)
+ elif k == EK_CATCH:
+  ie = safety_expr(sc, ea, st, false, consume)
+  bst = safety_defer.state_take_clone(sc, st); ae = false
+  for i..ec:
+   ca = &ctx.carms[eb + i]; cs_ = ca.b_s; cn_ = ca.b_n; ast_ = safety_defer.state_take_clone(sc, &bst)
+   if safety.safety_block(sc, cs_, cn_, &ast_, ret_pos, consume, &dfe): ae = true
+   if !ast_.diverged: _=state_union_chg(st, &ast_)
+   safety_defer.state_put(sc, &ast_)
+  safety_defer.state_put(sc, &bst)
+  if ret_pos && ie && !st.diverged && sc.esc_ret:
+   emit_e122(sc, fi, ln, col, "cannot return reference/slice to local stack variable (dangling pointer)")
+  return ie || ae
+ elif k == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE:
+  cs = sm.einfo[id].r3; cn = sm.einfo[id].r4
+  for ci..cn:
+   cp = sm.caps[cs + ci]
+   if !cp.is_self && cp.outer_cap == NO && cp.outer_lid < st.flags.len:
+    fl = st.flags[cp.outer_lid]
+    if (fl & FL_CLOSED) != 0: emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "closure captures closed/freed variable '", cp.name, "'") })
+    elif (fl & FL_MOVED) != 0: emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "closure captures moved owning value '", cp.name, "'") })
+    elif cp.outer_lid < st.inv_own.len && st.inv_own[cp.outer_lid] != NO:
+     on = lname(sc, st.inv_own[cp.outer_lid])
+     emit_e130(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "use of '", cp.name, "' invalidated by mutation of '"), on, "'") })
+  esc = cn > 0
+ if ret_pos && esc && !st.diverged && sc.esc_ret:
+  emit_e122(sc, fi, ln, col, "cannot return reference/slice to local stack variable (dangling pointer)")
+ esc
+
+can_skip_e130(sm *Sema, id uint) bool:
+ cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  t = sm.einfo[cur].ty
+  if t == NO: return false
+  tk = sm.tys[t].kind
+  if tk == K_PTR || tk == K_SLICE || tk == K_STR || tk == K_BYTES || tk == K_IFACE || tk == K_CLOSURE || sm.vec_buf_elem(t) != NO: return false
+  ex = sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_IDENT: return tk == K_STRUCT
+  if k == EK_FIELD || k == EK_INDEX: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else: return false
+  d++
+ false
+
+add_flat_own(sc *SCtx, st *State, vid, oidx uint) uses alloc:
+ if vid >= st.flags.len: return
+ bs = sc.c_obs[oidx]; bn = sc.c_obn[oidx]; as_ = sc.c_oas[oidx]; an = sc.c_oan[oidx]
+ for i..bn: state_add_borrow(st, vid, sc.c_bp[bs + i])
+ for i..an: state_add_arena(st, vid, sc.c_ap[as_ + i])
+
+_unwrap_addr(ctx *Ctx, id uint) uint:
+ ex = &ctx.exprs[id]
+ if ex.kind == EK_ADDROF: ex.a else: id
+
+_inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
+ if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0 && st.arena.len == 0: return
+ sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival
+ fi = ex.file; ln = ex.line; col = ex.col; key = id | (1 << 30)
+ f_pn = sm.fns[fid].par_n; f_ps = sm.fns[fid].par_s; has_ar = st.arena.len > 0
+ for ai..eival:
+  pi = safety_util.arg_to_param(sm, id, ai)
+  if pi < f_pn:
+   pty = sm.fparams[f_ps + pi].ty; pt = sm.tys[pty]
+   is_p = pt.kind == K_PTR && !pt.flag
+   ms = sc.sum.mutates_slot(fid, pi + 1)
+   if is_p || (ms && safety_util.contains_mut_ptr0(sm, pty)):
+    pl = _unwrap_addr(ctx, ctx.cargs[ed + ai].val)
+    invalidate_target(sc, st, pl, key, fi, ln, col)
+    if has_ar && (sc.sum.arena_mutates_slot(fid, pi + 1) || (ms && safety_sum.in_ar_place(sm, &sc.sum.is_ar, pl))):
+     invalidate_target_arena(sc, st, pl)
+
+_ae_at(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 else: aes[i] != 0
+
+_taint_mut_args(sc *SCtx, id, fid, am uint, aes *Vec<byte>, om uint, st *State) uses alloc mem io:
+ sm = sc.sm; f_pn = sm.fns[fid].par_n
+ if sc.sum.has_st[fid] == 0 && f_pn < 16: return
+ ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col; f_ps = sm.fns[fid].par_s
+ for ai..eival:
+  pi = safety_util.arg_to_param(sm, id, ai)
+  if pi < f_pn:
+   pty = sm.fparams[f_ps + pi].ty; pt = sm.tys[pty]
+   if pt.kind == K_PTR && !pt.flag && safety_util.can_store_escape(sm, pty):
+    pl = _unwrap_addr(ctx, ctx.cargs[ed + ai].val)
+    pvid = local_root_vid(sm, pl)
+    for j..eival:
+     if j == ai: continue
+     pj = safety_util.arg_to_param(sm, id, j)
+     if sc.sum.stores_into(fid, pi + 1, pj + 1):
+      if _ae_at(am, aes, j): safety_borrow.taint_escape_target(sc, st, pl, fi, ln, col)
+      if pvid != NO && om + j < sc.c_obn.len: add_flat_own(sc, st, pvid, om + j)
+
+_safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]
+ ea = ex.a; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col
+ if !sc.skip_send: safety_borrow.check_chan_send(sc, sm.einfo[id].ty, fi, ln, col)
+ ce = &ctx.exprs[ea]; ck = ce.kind; ce_a = ce.a; cei = &sm.einfo[ea]; rk = cei.rk; r1 = cei.r1; r2 = cei.r2
+ if !sc.skip_send && (rk == RK_FN || rk == RK_METHOD): lambda.check_par_call_send(sc, r1, fi, ln, col)
+ if rk == RK_METHOD && eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close":
+  if !sc.in_trust && !sc.fn_has_mem: safety_arena.check_const_method_call(sc, id, ce_a, r1, fi, ln, col, true)
+  safety.close_target(sc, id, ce_a, fi, ln, col, st, "close"); return false
+ if rk == RK_IFACE_CALL && eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close":
+  safety.close_target(sc, id, ce_a, fi, ln, col, st, "close"); return false
+ if rk == RK_BUILTIN:
+  if r1 == BI_FREE && eival == 1 { safety.close_target(sc, id, safety_util.peel_casts(ctx, ctx.cargs[ed].val), fi, ln, col, st, "free"); return false }
+  if r1 == BI_REALLOC && eival == 2 { _=safety_expr(sc, ctx.cargs[ed + 1].val, st, false, false); safety.close_target(sc, id, safety_util.peel_casts(ctx, ctx.cargs[ed].val), fi, ln, col, st, "realloc"); return false }
+  if r1 == BI_DROP_VAL && eival == 1 { if r2 != NO { safety.close_target(sc, id, ctx.cargs[ed].val, fi, ln, col, st, "close") } else { _=safety_expr(sc, ctx.cargs[ed].val, st, false, false) }; return false }
+  if r1 == BI_SIZEOF || r1 == BI_ALIGNOF: return false
+ if rk == RK_CONST: return false
+ safety_alias.check_call_aliasing(sc, id, st)
+ resc = false
+ if ck != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: resc = safety_expr(sc, ea, st, false, false)
+ need_own = eival > 0 && (rk == RK_IFACE_CALL || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.has_st[r1] != 0 || sm.fns[r1].par_n >= 16)))
+ big_a = eival > 64; am = 0; aes = if big_a: vec.with_cap<byte>(eival) else: vec.new<byte>()
+ bpm = sc.c_bp.len; apm = sc.c_ap.len; om = sc.c_obs.len
+ any_esc = false
+ for ai..eival:
+  av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
+  if ak <= EK_NONE && !big_a && !need_own: continue
+  ae = if ak <= EK_NONE: false else: safety_expr(sc, av, st, false, true)
+  if ae { any_esc = true; if ai < 64 { am |= 1 << ai } }
+  if big_a: aes.push(if ae: 1 else: 0)
+  if need_own:
+   avt = sm.einfo[av].ty
+   if ak > EK_NONE && avt < sm.ty_flags.len && (sm.ty_flags[avt] & 1) != 0:
+    ow = safety_borrow.expr_owners(sc, av, st)
+    sc.c_obs.push(sc.c_bp.len); sc.c_obn.push(ow.b.len); for k..ow.b.len { sc.c_bp.push(ow.b[k]) }
+    sc.c_oas.push(sc.c_ap.len); sc.c_oan.push(ow.a.len); for k..ow.a.len { sc.c_ap.push(ow.a[k]) }
+    own_close(&ow)
+   else { sc.c_obs.push(0); sc.c_obn.push(0); sc.c_oas.push(0); sc.c_oan.push(0) }
+ key = id | (1 << 30); ret = false
+ if rk == RK_METHOD || rk == RK_FN:
+  fid = r1; fm = sc.sum.ret_b[fid] | sc.sum.ret_a[fid]; rv = NO; can_st = false; rvid = NO
+  if rk == RK_METHOD:
+   rv = if r2 == 1: NO else: ce_a
+   need_rl = (fm & 1) != 0 || (rv != NO && sc.sum.stores_to_global(fid, 0))
+   need_cst = rv != NO && eival > 0 && (sc.sum.has_st[fid] != 0 || eival >= 15 || sm.fns[fid].par_n >= 15)
+   if need_cst: can_st = safety_util.can_store_escape(sm, sm.einfo[rv].ty)
+   if rv != NO && (need_rl || (can_st && need_own)): rvid = local_root_vid(sm, rv)
+   recv_is_local = resc
+   if rv != NO:
+    if !sc.in_trust && !sc.fn_has_mem: safety_arena.check_const_method_call(sc, id, rv, fid, fi, ln, col, false)
+    if need_rl:
+     if !recv_is_local:
+      rp = sm.is_ptr(sm.einfo[rv].ty)
+      rtmp = rvid == NO && !rp && safety_borrow.escape_store_target(sc, st, rv, true).len == 0
+      if rtmp || (!rp && rvid != NO && rvid < sc.is_param.len && sc.is_param[rvid] == 0) || (rvid != NO && rvid < st.flags.len && (st.flags[rvid] & (FL_ALIAS | FL_RD)) != 0): recv_is_local = true
+     if recv_is_local && sc.sum.stores_to_global(fid, 0):
+      emit_e122(sc, fi, ln, col, "cannot call method storing receiver reference to local stack variable in a global")
+    if sc.sum.closes_slot(fid, 0): safety.close_target(sc, id, rv, fi, ln, col, st, "close")
+    elif sc.sum.mut_self[fid] != 0:
+     invalidate_target(sc, st, rv, key, fi, ln, col)
+     if st.arena.len > 0 && (sc.sum.arena_mutates_slot(fid, 0) || safety_sum.in_ar_place(sm, &sc.sum.is_ar, rv)): invalidate_target_arena(sc, st, rv)
+   if (fm & 1) != 0 && recv_is_local: ret = true
+  if eival > 0:
+   _inval_mut_args(sc, id, fid, st)
+   need_loop = any_esc || (sc.sum.closes_arg[fid] & (~1)) != 0 || eival >= 15 || sm.fns[fid].par_n >= 15 || (can_st && sc.sum.has_st[fid] != 0)
+   if need_loop:
+    for ai..eival:
+     pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; ae = _ae_at(am, &aes, ai); at = sm.einfo[av].ty
+     if sc.sum.closes_slot(fid, pi + 1) && at != NO && !sc.sum.is_owning_ty(sm, at) && safety_util.contains_mut_ptr0(sm, at): safety.close_target(sc, id, av, fi, ln, col, st, "close")
+     if ae && sc.sum.stores_to_global(fid, pi + 1): emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function storing it in a global")
+     if can_st && sc.sum.stores_into(fid, 0, pi + 1):
+      if ae: safety_borrow.taint_escape_target(sc, st, rv, fi, ln, col)
+      if need_own && rvid != NO: add_flat_own(sc, st, rvid, om + ai)
+     if ae && pi < 63 && (fm & (1 << (pi + 1))) != 0: ret = true
+   _taint_mut_args(sc, id, fid, am, &aes, om, st)
+ elif rk == RK_IFACE_CALL:
+  ret = safety_arena.safety_iface_call(sc, safety_arena.ICallMeta{id=id a=ce_a b=r1 c=r2 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, om, st)
+ elif rk == RK_BUILTIN:
+  if r1 == BI_TRAP || r1 == BI_EXIT: st.diverged = true
+  elif r1 == BI_SHA256_BLOCK && eival > 0: invalidate_target(sc, st, _unwrap_addr(ctx, ctx.cargs[ed].val), key, fi, ln, col)
+ elif rk == RK_ENUM_VAL: ret = any_esc
+ else:
+  cty = sm.einfo[ea].ty
+  if sm.tys[cty].kind == K_FNPTR || sm.tys[cty].kind == K_CLOSURE:
+   ret = safety_arena.safety_fnptr_call(sc, safety_arena.ICallMeta{id=id a=cty b=ea c=0 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, st)
+ if big_a: aes.close()
+ if need_own { sc.c_bp.truncate(bpm); sc.c_ap.truncate(apm); sc.c_obs.truncate(om); sc.c_obn.truncate(om); sc.c_oas.truncate(om); sc.c_oan.truncate(om) }
+ ret
+
+collect_expr_muts(sc *SCtx, grp, eid uint, st *State) uses alloc:
+ sm = sc.sm; ctx = sm.ctx; id = eid
+ while id != NO:
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k <= EK_DOTIDENT: return
+  if k == EK_FIELD || k == EK_DEREF || k == EK_TRY || k == EK_ADDROF { id = ex.a; continue }
+  if k == EK_UNARY || k == EK_CAST { id = ex.b; continue }
+  if k == EK_BINARY { eb = ex.b; ec = ex.c; collect_expr_muts(sc, grp, eb, st); id = ec; continue }
+  if k == EK_COALESCE { ea = ex.a; eb = ex.b; collect_expr_muts(sc, grp, ea, st); id = eb; continue }
+  if k == EK_INDEX { ea = ex.a; eb = ex.b; safety_alias.collect_place_keys(sc, grp, id, st, false); collect_expr_muts(sc, grp, eb, st); id = ea; continue }
+  if k == EK_SLICE { ea = ex.a; eb = ex.b; ec = ex.c; safety_alias.collect_place_keys(sc, grp, ea, st, false); collect_expr_muts(sc, grp, eb, st); collect_expr_muts(sc, grp, ec, st); id = ea; continue }
+  if k == EK_TRUST { ea = ex.a; eb = ex.b; _collect_stmts_muts(sc, grp, ea, eb, st); return }
+  if k == EK_CALL:
+   ea = ex.a; ed = ex.d; eival = ex.ival
+   ce = &ctx.exprs[ea]; ck = ce.kind; ce_a = ce.a; cei = &sm.einfo[ea]; rk = cei.rk; r1 = cei.r1; r2 = cei.r2
+   is_cl = eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close"
+   if rk == RK_METHOD:
+    is_ar = sc.sum.is_arena_slot(r1, 0) && (r2 == 1 || !safety_sum.in_ar_place(sm, &sc.sum.is_ar, ce_a))
+    if r2 == 0:
+     if is_cl || (sc.sum.mut_self[r1] != 0 && !is_ar): safety_alias.push_recv_borrows(sc, grp, ce_a, true, st, true)
+     collect_expr_muts(sc, grp, ce_a, st)
+    elif sc.self_vid != NO && (is_cl || (sc.sum.mut_self[r1] != 0 && !is_ar)):
+     sc.al_muts.push(PlaceBorrow{grp=grp rk=sc.self_vid pid=0 is_mut=true})
+   elif rk == RK_IFACE_CALL { safety_alias.push_recv_borrows(sc, grp, ce_a, true, st, true); collect_expr_muts(sc, grp, ce_a, st) }
+   elif rk == RK_BUILTIN && (r1 == BI_FREE || r1 == BI_REALLOC || (r1 == BI_DROP_VAL && r2 != NO)):
+    if eival > 0: safety_alias.push_arg_borrows(sc, grp, safety_util.peel_casts(ctx, ctx.cargs[ed].val), true, st, true)
+   elif ck != EK_IDENT: collect_expr_muts(sc, grp, ea, st)
+   for ai..eival:
+    pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val
+    ar_arg = false; fn_muts = true
+    if rk == RK_FN || rk == RK_METHOD:
+     ar_arg = sc.sum.is_arena_slot(r1, pi + 1) && !safety_sum.in_ar_place(sm, &sc.sum.is_ar, av)
+     fn_muts = sc.sum.mutates_slot(r1, pi + 1)
+    if fn_muts && safety_alias.call_arg_is_mut(sm, ea, pi) && !ar_arg: safety_alias.push_arg_borrows(sc, grp, av, true, st, true)
+    elif fn_muts && safety_util.is_escape_expr_ty(sm, av):
+     s0 = sc.al_muts.len; safety_alias.push_arg_borrows(sc, grp, av, false, st, true)
+     w = s0
+     for j in s0..sc.al_muts.len { if sc.al_muts[j].is_mut { sc.al_muts[w] = sc.al_muts[j]; w++ } }
+     sc.al_muts.truncate(w)
+    collect_expr_muts(sc, grp, av, st)
+   return
+  if k == EK_FSTR { ea = ex.a; ec = ex.c; for i..ec { pe = ctx.ids[ea + i]; if pe != NO: collect_expr_muts(sc, grp, pe, st) }; return }
+  if k == EK_ARRAY || k == EK_CHAINED { ea = ex.a; eb = ex.b; for i..eb { collect_expr_muts(sc, grp, ctx.ids[ea + i], st) }; return }
+  if k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { collect_expr_muts(sc, grp, ctx.lfields[eb + i].val, st) }; return }
+  if k == EK_IN { ea = ex.a; eb = ex.b; ec = ex.c; collect_expr_muts(sc, grp, ea, st); for i..ec { collect_expr_muts(sc, grp, ctx.ids[eb + i], st) }; return }
+  if k == EK_IF:
+   d = &ctx.ifs[ex.a]; dc = d.cond; ts = d.th_s; tn = d.th_n; ls_ = d.el_s; ln_ = d.el_n; es = d.eb_s; en = d.eb_n
+   collect_expr_muts(sc, grp, dc, st); _collect_stmts_muts(sc, grp, ts, tn, st)
+   for i..ln_ { el = &ctx.elifs[ls_ + i]; ec_ = el.cond; bs = el.b_s; bn = el.b_n; collect_expr_muts(sc, grp, ec_, st); _collect_stmts_muts(sc, grp, bs, bn, st) }
+   _collect_stmts_muts(sc, grp, es, en, st); return
+  if k == EK_MATCH { ea = ex.a; eb = ex.b; ec = ex.c; collect_expr_muts(sc, grp, ea, st); for i..ec { ar = &ctx.arms[eb + i]; bs = ar.b_s; bn = ar.b_n; _collect_stmts_muts(sc, grp, bs, bn, st) }; return }
+  if k == EK_CATCH { ea = ex.a; eb = ex.b; ec = ex.c; collect_expr_muts(sc, grp, ea, st); for i..ec { ca = &ctx.carms[eb + i]; bs = ca.b_s; bn = ca.b_n; _collect_stmts_muts(sc, grp, bs, bn, st) } }
+  return
+
+_collect_stmts_muts(sc *SCtx, grp, s, n uint, st *State) uses alloc:
+ ctx = sc.sm.ctx
+ for i..n:
+  st0 = &ctx.stmts[ctx.ids[s + i]]; k = st0.kind; a = st0.a; b = st0.b; c = st0.c; d_ = st0.d
+  if k == SK_ASSIGN { safety_alias.push_keys(sc, grp, a, true, st, true); collect_expr_muts(sc, grp, a, st); collect_expr_muts(sc, grp, c, st) }
+  elif k == SK_INCDEC { safety_alias.push_keys(sc, grp, a, true, st, true); collect_expr_muts(sc, grp, a, st) }
+  elif k == SK_EXPR || k == SK_USE || k == SK_WITH || k == SK_RETURN: collect_expr_muts(sc, grp, a, st)
+  elif k == SK_DECL: collect_expr_muts(sc, grp, b, st)
+  elif k == SK_UNPACK: collect_expr_muts(sc, grp, c, st)
+  elif k == SK_GUARD { collect_expr_muts(sc, grp, a, st); if b == GK_RETURN { collect_expr_muts(sc, grp, c, st) } }
+  elif k == SK_IF:
+   d = &ctx.ifs[a]; dc = d.cond; ts = d.th_s; tn = d.th_n; ls_ = d.el_s; ln_ = d.el_n; es = d.eb_s; en = d.eb_n
+   collect_expr_muts(sc, grp, dc, st); _collect_stmts_muts(sc, grp, ts, tn, st)
+   for j..ln_ { el = &ctx.elifs[ls_ + j]; ec_ = el.cond; bs = el.b_s; bn = el.b_n; collect_expr_muts(sc, grp, ec_, st); _collect_stmts_muts(sc, grp, bs, bn, st) }
+   _collect_stmts_muts(sc, grp, es, en, st)
+  elif k == SK_WHILE { collect_expr_muts(sc, grp, a, st); _collect_stmts_muts(sc, grp, b, c, st) }
+  elif k == SK_FOR_RANGE { collect_expr_muts(sc, grp, a, st); collect_expr_muts(sc, grp, b, st); _collect_stmts_muts(sc, grp, c, d_, st) }
+  elif k == SK_FOR_ITER { collect_expr_muts(sc, grp, a, st); if b != NO { collect_expr_muts(sc, grp, b, st) }; _collect_stmts_muts(sc, grp, c, d_, st) }
+  elif k == SK_MATCH { collect_expr_muts(sc, grp, a, st); for j..c { ar = &ctx.arms[b + j]; bs = ar.b_s; bn = ar.b_n; _collect_stmts_muts(sc, grp, bs, bn, st) } }
+  elif k == SK_DEFER || k == SK_TRUST: _collect_stmts_muts(sc, grp, a, b, st)
+
+is_pure_ret_expr(sc *SCtx, eid, d uint) bool:
+ if eid == NO: return true
+ sm = sc.sm; ctx = sm.ctx; id = eid; dp = d
+ while dp < 12:
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k <= EK_NONE: return true
+  ty = sm.einfo[id].ty; own = ty < sm.ty_flags.len && (sm.ty_flags[ty] & 8) != 0
+  if k == EK_IDENT: return !own
+  if k == EK_FIELD || k == EK_DEREF || k == EK_TRY { if own { return false }; id = ex.a; dp++; continue }
+  if k == EK_CAST { if own { return false }; id = ex.b; dp++; continue }
+  if k == EK_UNARY { id = ex.b; dp++; continue }
+  if k == EK_BINARY { eb = ex.b; ec = ex.c; return is_pure_ret_expr(sc, eb, dp + 1) && is_pure_ret_expr(sc, ec, dp + 1) }
+  if k == EK_INDEX || k == EK_COALESCE { if own { return false }; ea = ex.a; eb = ex.b; return is_pure_ret_expr(sc, ea, dp + 1) && is_pure_ret_expr(sc, eb, dp + 1) }
+  if k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { if !is_pure_ret_expr(sc, ctx.lfields[eb + i].val, dp + 1) { return false } }; return true }
+  if k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { if !is_pure_ret_expr(sc, ctx.ids[ea + i], dp + 1) { return false } }; return true }
+  return false
+ false
+
+is_nondiv_expr(sm *Sema, eid, d uint) bool:
+ if eid == NO: return true
+ ctx = sm.ctx; id = eid; dp = d
+ while dp < 12:
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k <= EK_DOTIDENT: return true
+  if k == EK_FIELD || k == EK_DEREF || k == EK_TRY || k == EK_ADDROF { id = ex.a; dp++; continue }
+  if k == EK_UNARY || k == EK_CAST { id = ex.b; dp++; continue }
+  if k == EK_BINARY { eb = ex.b; ec = ex.c; return is_nondiv_expr(sm, eb, dp + 1) && is_nondiv_expr(sm, ec, dp + 1) }
+  if k == EK_INDEX || k == EK_COALESCE { ea = ex.a; eb = ex.b; return is_nondiv_expr(sm, ea, dp + 1) && is_nondiv_expr(sm, eb, dp + 1) }
+  if k == EK_SLICE { ea = ex.a; eb = ex.b; ec = ex.c; return is_nondiv_expr(sm, ea, dp + 1) && is_nondiv_expr(sm, eb, dp + 1) && is_nondiv_expr(sm, ec, dp + 1) }
+  if k == EK_CALL:
+   ea = ex.a; ed = ex.d; eival = ex.ival; cei = &sm.einfo[ea]
+   if cei.rk == RK_BUILTIN && (cei.r1 == BI_TRAP || cei.r1 == BI_EXIT): return false
+   if ctx.exprs[ea].kind != EK_IDENT && !is_nondiv_expr(sm, ea, dp + 1): return false
+   for i..eival { if !is_nondiv_expr(sm, ctx.cargs[ed + i].val, dp + 1) { return false } }
+   return true
+  if k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { if !is_nondiv_expr(sm, ctx.lfields[eb + i].val, dp + 1) { return false } }; return true }
+  if k == EK_ARRAY || k == EK_CHAINED { ea = ex.a; eb = ex.b; for i..eb { if !is_nondiv_expr(sm, ctx.ids[ea + i], dp + 1) { return false } }; return true }
+  if k == EK_FSTR { ea = ex.a; ec = ex.c; for i..ec { if !is_nondiv_expr(sm, ctx.ids[ea + i], dp + 1) { return false } }; return true }
+  if k == EK_IN { ea = ex.a; eb = ex.b; ec = ex.c; if !is_nondiv_expr(sm, ea, dp + 1) { return false }; for i..ec { if !is_nondiv_expr(sm, ctx.ids[eb + i], dp + 1) { return false } }; return true }
+  return false
+ false
+
+is_mono_block(sc *SCtx, s, n uint, st *State) bool:
+ sm = sc.sm; ctx = sm.ctx
+ for i..n:
+  s0 = &ctx.stmts[ctx.ids[s + i]]; sk = s0.kind
+  if sk == SK_EXPR || sk == SK_INCDEC { if !is_nondiv_expr(sm, s0.a, 0) { return false } }
+  elif sk == SK_ASSIGN:
+   sa = s0.a; sc_ = s0.c
+   if s0.b != AO_SET { if !is_nondiv_expr(sm, sa, 0) || !is_nondiv_expr(sm, sc_, 0) { return false } }
+   elif sc.warn_leaks || st.cpaths.len > 0 || !is_nondiv_expr(sm, sc_, 0): return false
+   else:
+    tek = ctx.exprs[sa].kind
+    if tek == EK_FIELD { if !is_nondiv_expr(sm, sa, 0) { return false } }
+    elif st.inv_own.len == 0 && tek == EK_IDENT && safety_util.is_local_expr(sm, sa):
+     v = sm.einfo[sa].r1
+     if v >= st.flags.len || (st.flags[v] & (FL_FLOW | FL_EDGED)) != 0: return false
+    else: return false
+  else: return false
+ true

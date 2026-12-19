@@ -1,0 +1,414 @@
+/// Zero-libc Linux x86-64 syscall runtime thunks + `_start` and shared x86-64 helpers.
+/// Unsupported runtime ops (`getenv`, `print_f`, `run_proc`, etc.) return an error string.
+
+import x64_asm.*
+_SYS_READ = 0; _SYS_WRITE = 1; _SYS_CLOSE = 3; _SYS_FSTAT = 5
+_SYS_MMAP = 9; _SYS_MUNMAP = 11; _SYS_ACCESS = 21; _SYS_MREMAP = 25; _SYS_NANOSLEEP = 35; _SYS_GETPID = 39
+_SYS_CLOCK_GETTIME = 228; _SYS_EXIT_GROUP = 231; _SYS_OPENAT = 257
+_SYS_MKDIRAT = 258; _SYS_NEWFSTATAT = 262; _SYS_UNLINKAT = 263; _SYS_RENAMEAT = 264; _SYS_FCHMODAT = 268; _SYS_GETRANDOM = 318
+_AT_FDCWD = 0xffffffffffffff9c // -100
+U64_MAX = 0xffffffffffffffff
+_TRAP_OOM = 0x12
+
+struct RtOut:
+ argc_off, data_sz, trap_pos, chkstk_pos uint
+ rt_pos Vec<uint>
+ err str
+
+rt_err(rpos Vec<uint>, msg str) RtOut: RtOut{argc_off=0 data_sz=0 trap_pos=0 chkstk_pos=0 rt_pos=rpos err=msg}
+emit_print_int_prep(a *Asm, fmt_pos, off, vreg, ereg uint, signed bool) uses alloc:
+ a.mov_ri64(RAX, '\n' as uint); a.store(RSP, off as int, RAX, 1)
+ if signed { a.mov_ri64(R8, 0); a.test_(vreg, vreg); jp = a.jcc_rel32(CC_GE); a.neg(vreg); a.mov_ri64(R8, 1); a.patch_here(jp) }
+ a.lea(ereg, RSP, off as int); a.call_pos(fmt_pos)
+ if signed { a.test_(R8, R8); jn = a.jcc_rel32(CC_E); a.sub_i(RAX, 1 as int); a.mov_ri64(RCX, '-' as uint); a.store(RAX, 0 as int, RCX, 1); a.add_i(RDX, 1 as int); a.patch_here(jn) }
+
+// --- Shared ABI & runtime helpers (also used by x64_rt_win and x64_gen) ---
+arg_reg(is_win bool, k uint) uint:
+ if is_win:
+  match k:
+   0: RCX
+   1: RDX
+   2: R8
+   _: R9
+ else:
+  match k:
+   0: RDI
+   1: RSI
+   2: RDX
+   3: RCX
+   4: R8
+   _: R9
+
+ro_add(ro *Buf, s str) uint uses alloc mem:
+ off = ro.len; ro.push(s); off
+
+lea_ro(a *Asm, dst, off uint) uses alloc:
+ p = a.lea_rip(dst); a.add_fix(FX_RO, p, off)
+
+lea_glob(a *Asm, dst, off uint) uses alloc:
+ p = a.lea_rip(dst); a.add_fix(FX_GLOB, p, off)
+
+prolog(a *Asm, nsave uint, r0, r1, r2, locals uint) uint uses alloc:
+ p = a.pos()
+ a.push(RBP); a.mov_rr(RBP, RSP)
+ if nsave >= 1: a.push(r0)
+ if nsave >= 2: a.push(r1)
+ if nsave >= 3: a.push(r2)
+ sb = nsave * 8
+ sub = pool.align_u(sb + locals, 16) - sb
+ if sub > 0: a.sub_i(RSP, sub as int)
+ p
+
+epilog(a *Asm, nsave uint, r0, r1, r2 uint) uses alloc:
+ if nsave == 0: a.mov_rr(RSP, RBP)
+ else:
+  a.lea(RSP, RBP, (0 as int) - ((nsave * 8) as int))
+  if nsave >= 3: a.pop(r2)
+  if nsave >= 2: a.pop(r1)
+  a.pop(r0)
+ a.pop(RBP); a.ret_()
+
+trap_oom(a *Asm, arg0, trap_pos uint) uses alloc:
+ a.mov_ri64(arg0, _TRAP_OOM); a.call_pos(trap_pos); a.ud2()
+
+/// Leaf: format unsigned `val_r` backwards ending at `end_r`. Returns `(RAX=start, RDX=len)`; keeps `R8`.
+emit_fmt_u64(a *Asm, val_r, end_r uint) uint uses alloc:
+ p = a.pos()
+ a.mov_rr(R11, end_r); a.mov_rr(RAX, val_r)
+ a.mov_rr(R9, R11); a.mov_ri64(R10, 10)
+ lp = a.pos()
+ a.mov_ri64(RDX, 0); a.div(R10); a.add_i(RDX, ('0' as uint) as int)
+ a.sub_i(R9, 1 as int); a.store(R9, 0 as int, RDX, 1)
+ a.test_(RAX, RAX); a.jcc_pos(CC_NE, lp)
+ a.mov_rr(RDX, R11); a.sub(RDX, R9)
+ a.mov_rr(RAX, R9); a.ret_()
+ p
+
+/// Allocate NUL-terminated copy of `(ptr, len)` in `(a0, a1)`; traps `TRAP_OOM` on `len == u64::MAX`/OOM.
+emit_cstr(a *Asm, a0, a1, alloc_pos, trap_pos, shadow uint) uint uses alloc:
+ p = prolog(a, 2, R12, R13, 0, shadow)
+ a.mov_rr(R12, a0); a.mov_rr(R13, a1)
+ a.cmp_i(a1, -1 as int); j_ovf = a.jcc_rel32(CC_E)
+ a.lea(a0, a1, 1 as int); a.call_pos(alloc_pos)
+ a.mov_ri64(RCX, 0)
+ lp = a.pos()
+ a.cmp(RCX, R13); j_d = a.jcc_rel32(CC_AE)
+ a.lea_idx(RDX, R12, RCX, 0, 0 as int)
+ a.load(RDX, RDX, 0 as int, 1)
+ a.lea_idx(R8, RAX, RCX, 0, 0 as int)
+ a.store(R8, 0 as int, RDX, 1)
+ a.add_i(RCX, 1 as int); a.jmp_pos(lp)
+ a.patch_here(j_d)
+ a.mov_ri64(RDX, 0); a.lea_idx(R8, RAX, R13, 0, 0 as int)
+ a.store(R8, 0 as int, RDX, 1)
+ epilog(a, 2, R12, R13, 0)
+ a.patch_here(j_ovf); trap_oom(a, a0, trap_pos)
+ p
+
+emit_memmove(a *Asm, is_win bool) uint uses alloc:
+ p = a.pos()
+ a.mov_rr(R10, arg_reg(is_win, 0))
+ a.mov_rr(R11, arg_reg(is_win, 1))
+ a.mov_rr(R9, arg_reg(is_win, 2))
+ a.test_(R9, R9); j0 = a.jcc_rel32(CC_E)
+ a.cmp(R10, R11); j1 = a.jcc_rel32(CC_E); jbwd = a.jcc_rel32(CC_A)
+ lf8 = a.pos()
+ a.cmp_i(R9, 8 as int); lf1j = a.jcc_rel32(CC_B)
+ a.load(RAX, R11, 0 as int, 8); a.store(R10, 0 as int, RAX, 8)
+ a.add_i(R11, 8 as int); a.add_i(R10, 8 as int); a.sub_i(R9, 8 as int); a.jmp_pos(lf8)
+ a.patch_here(lf1j); a.test_(R9, R9); jf = a.jcc_rel32(CC_E)
+ lf1 = a.pos()
+ a.load(RAX, R11, 0 as int, 1); a.store(R10, 0 as int, RAX, 1)
+ a.add_i(R11, 1 as int); a.add_i(R10, 1 as int); a.sub_i(R9, 1 as int); a.jcc_pos(CC_NE, lf1)
+ js = a.jmp_rel32()
+ a.patch_here(jbwd); a.add(R10, R9); a.add(R11, R9)
+ lb8 = a.pos()
+ a.cmp_i(R9, 8 as int); lb1j = a.jcc_rel32(CC_B)
+ a.sub_i(R11, 8 as int); a.sub_i(R10, 8 as int)
+ a.load(RAX, R11, 0 as int, 8); a.store(R10, 0 as int, RAX, 8)
+ a.sub_i(R9, 8 as int); a.jmp_pos(lb8)
+ a.patch_here(lb1j); a.test_(R9, R9); jb = a.jcc_rel32(CC_E)
+ lb1 = a.pos()
+ a.sub_i(R11, 1 as int); a.sub_i(R10, 1 as int)
+ a.load(RAX, R11, 0 as int, 1); a.store(R10, 0 as int, RAX, 1)
+ a.sub_i(R9, 1 as int); a.jcc_pos(CC_NE, lb1)
+ a.patch_here(j0); a.patch_here(j1); a.patch_here(jf); a.patch_here(js); a.patch_here(jb)
+ a.ret_()
+ p
+
+emit_memset(a *Asm, is_win bool) uint uses alloc:
+ p = a.pos()
+ a.mov_rr(R10, arg_reg(is_win, 0))
+ a.movzx8(RAX, arg_reg(is_win, 1))
+ a.mov_rr(R9, arg_reg(is_win, 2))
+ a.mov_ri64(R11, 0x0101010101010101); a.imul(RAX, R11)
+ l8 = a.pos()
+ a.cmp_i(R9, 8 as int); l1j = a.jcc_rel32(CC_B)
+ a.store(R10, 0 as int, RAX, 8); a.add_i(R10, 8 as int); a.sub_i(R9, 8 as int); a.jmp_pos(l8)
+ a.patch_here(l1j); a.test_(R9, R9); jd = a.jcc_rel32(CC_E)
+ l1 = a.pos()
+ a.store(R10, 0 as int, RAX, 1); a.add_i(R10, 1 as int); a.sub_i(R9, 1 as int); a.jcc_pos(CC_NE, l1)
+ a.patch_here(jd); a.ret_()
+ p
+
+emit_str_eq(a *Asm, is_win bool) uint uses alloc:
+ p = a.pos()
+ a0 = arg_reg(is_win, 0); a1 = arg_reg(is_win, 1); a2 = arg_reg(is_win, 2); a3 = arg_reg(is_win, 3)
+ a.cmp(a1, a3); j_ne = a.jcc_rel32(CC_NE)
+ a.test_(a1, a1); j_eq = a.jcc_rel32(CC_E)
+ a.mov_rr(R10, a0); a.mov_rr(R11, a2); a.mov_rr(RAX, a1)
+ lp = a.pos()
+ a.sub_i(RAX, 1 as int)
+ a.lea_idx(R8, R10, RAX, 0, 0 as int); a.load(R8, R8, 0 as int, 1)
+ a.lea_idx(R9, R11, RAX, 0, 0 as int); a.load(R9, R9, 0 as int, 1)
+ a.cmp(R8, R9); j_ne2 = a.jcc_rel32(CC_NE)
+ a.test_(RAX, RAX); a.jcc_pos(CC_NE, lp)
+ a.patch_here(j_eq); a.mov_ri64(RAX, 1); a.ret_()
+ a.patch_here(j_ne); a.patch_here(j_ne2); a.mov_ri64(RAX, 0); a.ret_()
+ p
+
+// --- Linux x86-64 syscalls ---
+rt_bit(m, id uint) bool: (m & (1 << id)) != 0
+_sys(a *Asm, n uint):
+ a.mov_ri64(RAX, n); a.syscall_()
+_norm(a *Asm, null_err bool):
+ a.cmp_i(RAX, -4095 as int)
+ if null_err { j = a.jcc_rel32(CC_B); a.mov_ri64(RAX, 0); a.patch_here(j) }
+ else { a.mov_ri64(RCX, U64_MAX); a.cmovcc(CC_AE, RAX, RCX) }
+
+_leaf_sys(a *Asm, n uint) uint:
+ p = a.pos(); _sys(a, n); _norm(a, false); a.ret_(); p
+
+emit_start(a *Asm, main_pos, argc_off uint) uint uses alloc:
+ a.align_nop(16)
+ p = a.pos()
+ a.load(RDI, RSP, 0 as int, 8); a.lea(RSI, RSP, 8 as int)
+ lea_glob(a, RDX, argc_off)
+ a.store(RDX, 0 as int, RDI, 8); a.store(RDX, 8 as int, RSI, 8)
+ a.mov_ri64(RBP, 0); a.and_i(RSP, -16 as int)
+ a.call_pos(main_pos)
+ a.mov_rr(RDI, RAX); _sys(a, _SYS_EXIT_GROUP); a.ud2()
+ p
+
+emit_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses alloc mem:
+ rpos = vec.with_cap<uint>(RT_COUNT)
+ for _i..x64_asm.RT_COUNT: rpos.push(ast.NO)
+ if rt_bit(used, RT_GETENV): return rt_err(rpos, "x86_64-linux does not support runtime: getenv")
+ if rt_bit(used, RT_PRINT_F): return rt_err(rpos, "x86_64-linux does not support runtime: print_f")
+ if rt_bit(used, RT_RUN_PROC): return rt_err(rpos, "x86_64-linux does not support runtime: run_proc")
+ if (used & (1 | (U64_MAX << RT_COUNT))) != 0: return rt_err(rpos, "x86_64-linux does not support requested runtime op")
+ argc_off = pool.align_u(glob_sz, 16)
+ need_cstr = rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR)
+ need_alloc = need_cstr || rt_bit(used, RT_ALLOC) || rt_bit(used, RT_REALLOC)
+ need_free = need_cstr || rt_bit(used, RT_FREE)
+ need_fmt = rt_bit(used, RT_PRINT_U) || rt_bit(used, RT_PRINT_I)
+ trap_pos = if has_trap || need_alloc: _emit_trap(a, ro) else: 0
+ alloc_pos = if need_alloc: _emit_alloc(a, trap_pos) else: 0
+ free_pos = if need_free: _emit_free(a) else: 0
+ cstr_pos = if need_cstr: emit_cstr(a, RDI, RSI, alloc_pos, trap_pos, 0) else: 0
+ fmt_pos = if need_fmt: emit_fmt_u64(a, RDI, RSI) else: 0
+ if rt_bit(used, RT_ALLOC): rpos[RT_ALLOC] = alloc_pos
+ if rt_bit(used, RT_FREE): rpos[RT_FREE] = free_pos
+ if rt_bit(used, RT_REALLOC): rpos[RT_REALLOC] = _emit_realloc(a, alloc_pos, trap_pos)
+ if rt_bit(used, RT_EXIT) { p = a.pos(); _sys(a, _SYS_EXIT_GROUP); a.ud2(); rpos[RT_EXIT] = p }
+ if rt_bit(used, RT_READ_FD): rpos[RT_READ_FD] = _leaf_sys(a, _SYS_READ)
+ if rt_bit(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _leaf_sys(a, _SYS_WRITE)
+ if rt_bit(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _leaf_sys(a, _SYS_CLOSE)
+ if rt_bit(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, cstr_pos, free_pos)
+ if rt_bit(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a)
+ if rt_bit(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_access(a, cstr_pos, free_pos)
+ if rt_bit(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_at(a, cstr_pos, free_pos, _SYS_UNLINKAT, 0, false)
+ if rt_bit(used, RT_MKDIR): rpos[RT_MKDIR] = _emit_at(a, cstr_pos, free_pos, _SYS_MKDIRAT, 0o755, false)
+ if rt_bit(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = _emit_at(a, cstr_pos, free_pos, _SYS_FCHMODAT, 0o755, true)
+ if rt_bit(used, RT_REMOVE_DIR): rpos[RT_REMOVE_DIR] = _emit_at(a, cstr_pos, free_pos, _SYS_UNLINKAT, 0x200, false)
+ if rt_bit(used, RT_PATH_KIND): rpos[RT_PATH_KIND] = _emit_path_kind(a, cstr_pos, free_pos)
+ if rt_bit(used, RT_RENAME): rpos[RT_RENAME] = _emit_rename(a, cstr_pos, free_pos)
+ if rt_bit(used, RT_GETPID): rpos[RT_GETPID] = _leaf_sys(a, _SYS_GETPID)
+ if rt_bit(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
+ if rt_bit(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)
+ if rt_bit(used, RT_PUTS) || rt_bit(used, RT_EPUTS):
+  nl = ro_add(ro, "\n")
+  if rt_bit(used, RT_PUTS): rpos[RT_PUTS] = _emit_puts(a, 1, nl)
+  if rt_bit(used, RT_EPUTS): rpos[RT_EPUTS] = _emit_puts(a, 2, nl)
+ if rt_bit(used, RT_PRINT_U): rpos[RT_PRINT_U] = _emit_print_int(a, fmt_pos, false)
+ if rt_bit(used, RT_PRINT_I): rpos[RT_PRINT_I] = _emit_print_int(a, fmt_pos, true)
+ if rt_bit(used, RT_ARGS_LEN) { p = a.pos(); lea_glob(a, RAX, argc_off); a.load(RAX, RAX, 0 as int, 8); a.ret_(); rpos[RT_ARGS_LEN] = p }
+ if rt_bit(used, RT_ARG): rpos[RT_ARG] = _emit_arg(a, argc_off)
+ if rt_bit(used, RT_MEMMOVE): rpos[RT_MEMMOVE] = emit_memmove(a, false)
+ if rt_bit(used, RT_MEMSET): rpos[RT_MEMSET] = emit_memset(a, false)
+ if rt_bit(used, RT_STR_EQ): rpos[RT_STR_EQ] = emit_str_eq(a, false)
+ if rt_bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
+ if rt_bit(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(a, ro, false)
+ for id in 1..x64_asm.RT_COUNT:
+  if rt_bit(used, id) && rpos[id] == ast.NO: return rt_err(rpos, "x86_64-linux does not support requested runtime op")
+ RtOut{argc_off=argc_off data_sz=argc_off + 16 trap_pos=trap_pos chkstk_pos=0 rt_pos=rpos err=""}
+
+_emit_trap(a *Asm, ro *Buf) uint:
+ msg = ro_add(ro, "qq trap\n")
+ p = a.pos()
+ a.mov_ri64(RDI, 2); lea_ro(a, RSI, msg); a.mov_ri64(RDX, 8); _sys(a, _SYS_WRITE)
+ a.mov_ri64(RDI, 1); _sys(a, _SYS_EXIT_GROUP); a.ud2()
+ p
+
+_emit_alloc(a *Asm, trap_pos uint) uint:
+ p = a.pos()
+ a.push(R12)
+ a.test_(RDI, RDI); j_nz = a.jcc_rel32(CC_NE); a.mov_ri64(RDI, 1); a.patch_here(j_nz)
+ a.mov_rr(R12, RDI); a.test_(R12, R12); j_o0 = a.jcc_rel32(CC_S)
+ a.add_i(R12, 4111 as int); a.and_i(R12, -4096 as int)
+ a.mov_ri64(RDI, 0); a.mov_rr(RSI, R12); a.mov_ri64(RDX, 3)
+ a.mov_ri64(R10, 0x22); a.mov_ri64(R8, U64_MAX); a.mov_ri64(R9, 0)
+ _sys(a, _SYS_MMAP); _norm(a, true); a.test_(RAX, RAX); j_o1 = a.jcc_rel32(CC_E)
+ a.store(RAX, 0 as int, R12, 8); a.add_i(RAX, 16 as int); a.pop(R12); a.ret_()
+ a.patch_here(j_o0); a.patch_here(j_o1); trap_oom(a, RDI, trap_pos)
+ p
+
+_emit_free(a *Asm) uint:
+ p = a.pos()
+ a.test_(RDI, RDI); jd = a.jcc_rel32(CC_E)
+ a.sub_i(RDI, 16 as int); a.load(RSI, RDI, 0 as int, 8); _sys(a, _SYS_MUNMAP)
+ a.patch_here(jd); a.ret_()
+ p
+
+_emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
+ p = a.pos()
+ a.test_(RDI, RDI); j_null = a.jcc_rel32(CC_E)
+ _= prolog(a, 2, R12, R13, 0, 0)
+ a.test_(RSI, RSI); j_nz = a.jcc_rel32(CC_NE); a.mov_ri64(RSI, 1); a.patch_here(j_nz)
+ a.mov_rr(R12, RSI); a.test_(R12, R12); j_o0 = a.jcc_rel32(CC_S)
+ a.sub_i(RDI, 16 as int); a.load(R13, RDI, 0 as int, 8)
+ a.add_i(R12, 4111 as int); a.and_i(R12, -4096 as int)
+ a.cmp(R12, R13); j_same = a.jcc_rel32(CC_E)
+ a.mov_rr(RSI, R13); a.mov_rr(RDX, R12); a.mov_ri64(R10, 1)
+ _sys(a, _SYS_MREMAP); _norm(a, true); a.test_(RAX, RAX); j_o1 = a.jcc_rel32(CC_E)
+ a.store(RAX, 0 as int, R12, 8); a.add_i(RAX, 16 as int); j_ok = a.jmp_rel32()
+ a.patch_here(j_same); a.lea(RAX, RDI, 16 as int)
+ a.patch_here(j_ok); epilog(a, 2, R12, R13, 0)
+ a.patch_here(j_o0); a.patch_here(j_o1); trap_oom(a, RDI, trap_pos)
+ a.patch_here(j_null); a.mov_rr(RDI, RSI); a.jmp_pos(alloc_pos)
+ p
+
+_emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:
+ p = prolog(a, 2, R12, R13, 0, 0)
+ a.mov_rr(R12, RDX); a.mov_rr(R13, RCX); a.call_pos(cstr_pos)
+ a.mov_rr(RSI, RAX); a.mov_ri64(RDX, 0)
+ a.cmp_i(R12, 1 as int); j1 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x241); a.patch_here(j1)
+ a.cmp_i(R12, 2 as int); j2 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x42); a.patch_here(j2)
+ a.cmp_i(R12, 3 as int); j3 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x441); a.patch_here(j3)
+ a.cmp_i(R12, 4 as int); j4 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0xc1); a.patch_here(j4)
+ a.test_(R13, R13); jm = a.jcc_rel32(CC_NE); a.mov_ri64(R13, 0o644); a.patch_here(jm)
+ a.mov_rr(R12, RSI); a.mov_ri64(RDI, _AT_FDCWD); a.mov_rr(R10, R13)
+ _sys(a, _SYS_OPENAT); _norm(a, false); a.mov_rr(R13, RAX)
+ a.mov_rr(RDI, R12); a.call_pos(free_pos); a.mov_rr(RAX, R13)
+ epilog(a, 2, R12, R13, 0)
+ p
+
+_emit_access(a *Asm, cstr_pos, free_pos uint) uint:
+ p = prolog(a, 2, R12, R13, 0, 0)
+ a.call_pos(cstr_pos); a.mov_rr(R12, RAX); a.mov_rr(RDI, RAX)
+ a.mov_ri64(RSI, 0); _sys(a, _SYS_ACCESS)
+ a.test_(RAX, RAX); a.setcc(CC_E, R13); a.movzx8(R13, R13)
+ a.mov_rr(RDI, R12); a.call_pos(free_pos); a.mov_rr(RAX, R13)
+ epilog(a, 2, R12, R13, 0)
+ p
+
+_emit_at(a *Asm, cstr_pos, free_pos, num, a2 uint, zero_r10 bool) uint:
+ p = prolog(a, 2, R12, R13, 0, 0)
+ a.call_pos(cstr_pos); a.mov_rr(R12, RAX)
+ a.mov_ri64(RDI, _AT_FDCWD); a.mov_rr(RSI, RAX); a.mov_ri64(RDX, a2)
+ if zero_r10: a.mov_ri64(R10, 0)
+ _sys(a, num); _norm(a, false); a.mov_rr(R13, RAX)
+ a.mov_rr(RDI, R12); a.call_pos(free_pos); a.mov_rr(RAX, R13)
+ epilog(a, 2, R12, R13, 0)
+ p
+
+_emit_file_size(a *Asm) uint:
+ p = a.pos()
+ a.sub_i(RSP, 144 as int); a.mov_rr(RSI, RSP); _sys(a, _SYS_FSTAT)
+ a.cmp_i(RAX, -4095 as int); je = a.jcc_rel32(CC_AE)
+ a.load(RAX, RSP, 48 as int, 8); a.add_i(RSP, 144 as int); a.ret_()
+ a.patch_here(je); a.mov_ri64(RAX, U64_MAX); a.add_i(RSP, 144 as int); a.ret_()
+ p
+
+_emit_clock_ns(a *Asm) uint:
+ p = a.pos()
+ a.sub_i(RSP, 16 as int); a.mov_ri64(RDI, 1); a.mov_rr(RSI, RSP)
+ _sys(a, _SYS_CLOCK_GETTIME)
+ a.load(RAX, RSP, 0 as int, 8); a.imul_i(RAX, RAX, 1000000000 as int)
+ a.load(RCX, RSP, 8 as int, 8); a.add(RAX, RCX)
+ a.add_i(RSP, 16 as int); a.ret_()
+ p
+
+_emit_sys_random(a *Asm) uint:
+ p = a.pos()
+ a.mov_rr(R8, RDI); a.mov_rr(R9, RSI)
+ lp = a.pos()
+ a.test_(R9, R9); j_ok = a.jcc_rel32(CC_E)
+ a.mov_rr(RDI, R8); a.mov_rr(RSI, R9); a.mov_ri64(RDX, 0); _sys(a, _SYS_GETRANDOM)
+ a.cmp_i(RAX, -4 as int); a.jcc_pos(CC_E, lp)
+ a.test_(RAX, RAX); j_err = a.jcc_rel32(CC_LE)
+ a.add(R8, RAX); a.sub(R9, RAX); a.jmp_pos(lp)
+ a.patch_here(j_ok); a.mov_ri64(RAX, 0); a.ret_()
+ a.patch_here(j_err); a.mov_ri64(RAX, U64_MAX); a.ret_()
+ p
+
+_emit_sleep_ns(a *Asm) uint:
+ p = a.pos()
+ a.mov_rr(RAX, RDI); a.mov_ri64(RDX, 0); a.mov_ri64(RCX, 1000000000); a.div(RCX)
+ a.push(RDX); a.push(RAX); a.mov_rr(RDI, RSP); a.mov_ri64(RSI, 0)
+ _sys(a, _SYS_NANOSLEEP); a.add_i(RSP, 16 as int); a.ret_()
+ p
+
+_emit_puts(a *Asm, fd, nl uint) uint:
+ p = a.pos()
+ a.mov_rr(RDX, RSI); a.mov_rr(RSI, RDI); a.mov_ri64(RDI, fd); _sys(a, _SYS_WRITE)
+ a.mov_ri64(RDI, fd); lea_ro(a, RSI, nl); a.mov_ri64(RDX, 1); _sys(a, _SYS_WRITE)
+ a.ret_()
+ p
+
+_emit_print_int(a *Asm, fmt_pos uint, signed bool) uint:
+ p = prolog(a, 0, 0, 0, 0, 32)
+ emit_print_int_prep(a, fmt_pos, 31, RDI, RSI, signed)
+ a.add_i(RDX, 1 as int); a.mov_rr(RSI, RAX); a.mov_ri64(RDI, 1); _sys(a, _SYS_WRITE)
+ epilog(a, 0, 0, 0, 0)
+ p
+
+/// Returns `(RAX = ptr, RDX = len)` for `argv[RDI]`, or `(0, 0)` if out of bounds.
+_emit_arg(a *Asm, argc_off uint) uint:
+ p = a.pos()
+ lea_glob(a, RAX, argc_off); a.load(RCX, RAX, 0 as int, 8)
+ a.cmp(RDI, RCX); j_oob = a.jcc_rel32(CC_AE)
+ a.load(RCX, RAX, 8 as int, 8)
+ a.lea_idx(RCX, RCX, RDI, 3, 0 as int); a.load(RCX, RCX, 0 as int, 8)
+ a.mov_ri64(RDX, 0)
+ lp = a.pos()
+ a.lea_idx(R8, RCX, RDX, 0, 0 as int); a.load(R8, R8, 0 as int, 1)
+ a.test_(R8, R8); jd = a.jcc_rel32(CC_E)
+ a.add_i(RDX, 1 as int); a.jmp_pos(lp)
+ a.patch_here(jd); a.mov_rr(RAX, RCX); a.ret_()
+ a.patch_here(j_oob); a.mov_ri64(RAX, 0); a.mov_ri64(RDX, 0); a.ret_()
+ p
+
+_emit_path_kind(a *Asm, cstr_pos, free_pos uint) uint:
+ p = prolog(a, 2, R12, R13, 0, 144)
+ a.call_pos(cstr_pos); a.mov_rr(R12, RAX)
+ a.mov_ri64(RDI, _AT_FDCWD); a.mov_rr(RSI, R12); a.mov_rr(RDX, RSP); a.mov_ri64(R10, 0x100)
+ _sys(a, _SYS_NEWFSTATAT); a.cmp_i(RAX, -4095 as int); je = a.jcc_rel32(CC_AE)
+ a.load(RAX, RSP, 24 as int, 4); a.and_i(RAX, 0xf000 as int); a.mov_ri64(R13, 0)
+ a.cmp_i(RAX, 0x8000 as int); j1 = a.jcc_rel32(CC_NE); a.mov_ri64(R13, 1); a.patch_here(j1)
+ a.cmp_i(RAX, 0x4000 as int); j2 = a.jcc_rel32(CC_NE); a.mov_ri64(R13, 2); a.patch_here(j2)
+ a.cmp_i(RAX, 0xa000 as int); j3 = a.jcc_rel32(CC_NE); a.mov_ri64(R13, 3); a.patch_here(j3)
+ jd = a.jmp_rel32(); a.patch_here(je); a.mov_ri64(R13, U64_MAX); a.patch_here(jd)
+ a.mov_rr(RDI, R12); a.call_pos(free_pos); a.mov_rr(RAX, R13)
+ epilog(a, 2, R12, R13, 0)
+ p
+
+_emit_rename(a *Asm, cstr_pos, free_pos uint) uint:
+ p = prolog(a, 3, RBX, R12, R13, 0)
+ a.mov_rr(R12, RDX); a.mov_rr(R13, RCX); a.call_pos(cstr_pos); a.mov_rr(RBX, RAX)
+ a.mov_rr(RDI, R12); a.mov_rr(RSI, R13); a.call_pos(cstr_pos); a.mov_rr(R12, RAX)
+ a.mov_ri64(RDI, _AT_FDCWD); a.mov_rr(RSI, RBX); a.mov_ri64(RDX, _AT_FDCWD); a.mov_rr(R10, R12)
+ _sys(a, _SYS_RENAMEAT); _norm(a, false); a.mov_rr(R13, RAX)
+ a.mov_rr(RDI, RBX); a.call_pos(free_pos); a.mov_rr(RDI, R12); a.call_pos(free_pos)
+ a.mov_rr(RAX, R13); epilog(a, 3, RBX, R12, R13)
+ p

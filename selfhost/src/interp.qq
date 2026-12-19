@@ -1,0 +1,492 @@
+/// Pure-`.qq` reference interpreter driver, call frames, layout caching, and statement executor.
+
+import ast.*; import interp_expr.*; import interp_rt.*
+struct RunRes:
+ ok, unsupported bool
+ code, err_tag, val uint
+ stdout, stderr Buf
+
+RunRes.close() uses alloc { stdout.close(); stderr.close() }
+
+/// Runs `entry` in sandboxed mode (`allow_os = false`, denying host FS/net/proc ops).
+run_fn(sm *tys.Sema, entry uint, argv []str) RunRes uses alloc mem io sync net: _run_fn(sm,entry,argv,false,false)
+
+/// Runs `entry` with host OS/FS/net/process builtins enabled (used by CLI `qq run`/`test -t interp`).
+run_fn_os(sm *tys.Sema, entry uint, argv []str) RunRes uses alloc mem io sync net: _run_fn(sm,entry,argv,true,false)
+
+test_fn(sm *tys.Sema,entry uint,redirect bool) ?bool uses alloc mem io sync net:
+ use argv=vec.new<str>()
+ use ir=_run_fn(sm,entry,argv.as_slice(),true,redirect)
+ if ir.unsupported: none else: ir.ok&&ir.code==0
+
+_run_fn(sm *tys.Sema, entry uint, argv []str, allow_os,redirect bool) RunRes uses alloc mem io sync net:
+ if entry == NO || entry >= sm.fns.len:
+  return RunRes{ok=false unsupported=false code=TRAP_MEM err_tag=0 val=0 stdout=str.buf_new() stderr=str.buf_new()}
+ vm = vm_new(sm, argv, allow_os); vm.redirect=redirect
+ if vm.flow == FL_NONE: _init_globals(&vm)
+ sr = 0
+ ef = sm.fns[entry]
+ hs = has_sret(sm, ef.ret)
+ if vm.flow == FL_NONE && hs: sr = sp_alloc(&vm, sm.ty_size(ef.ret), sm.ty_align(ef.ret))
+ if vm.flow == FL_NONE: call_fn(&vm, entry, 0, 0, 0, sr)
+ ok = false; unsup = false; code = 0; etag = 0; val = 0
+ if vm.flow == FL_NONE || vm.flow == FL_RET:
+  ok = true; val = if hs: 0 else: vm.ret_val
+  code = if sm.is_int(ef.ret): (val & 0xff) else: 0
+ elif vm.flow == FL_EXIT { ok = true; val = vm.code; code = vm.code & 0xff }
+ elif vm.flow == FL_FAIL { code = 1; etag = vm.err_tag }
+ elif vm.flow == FL_TRAP { code = vm.code; unsup = vm.code == TRAP_UNSUP }
+ so = str.buf_new(); se = str.buf_new()
+ trust { memcpy((&so) as *byte, (&vm.stdout) as *byte, Buf.size); memcpy((&se) as *byte, (&vm.stderr) as *byte, Buf.size) }
+ vm_close(&vm)
+ RunRes{ok=ok unsupported=unsup code=code err_tag=etag val=val stdout=so stderr=se}
+
+_rec_loc(lt *Vec<uint>, lid, ty uint):
+ if lid == NO: return
+ while lt.len <= lid: lt.push(tys.T_U64)
+ lt[lid] = ty
+
+_loc_s(sm *tys.Sema, lt *Vec<uint>, s, n uint):
+ for i..n:
+  sid = sm.ctx.ids[s + i]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; k = st.kind
+  if k == SK_EXPR || k == SK_INCDEC: _loc_e(sm, lt, st.a)
+  elif k == SK_WITH || k == SK_USE { _rec_loc(lt, si.var_id, si.var_ty); _loc_e(sm, lt, st.a) }
+  elif k == SK_DECL { _rec_loc(lt, si.var_id, si.var_ty); if st.b != NO: _loc_e(sm, lt, st.b) }
+  elif k == SK_UNPACK:
+   if si.var_id != NO && si.var_ty != NO && sm.tys[si.var_ty].kind == tys.K_STRUCT { sti = sm.structs[sm.tys[si.var_ty].a]; for j..si.extra { _rec_loc(lt, sm.tids[si.var_id + j], sm.sfields[sti.f_s + j].ty) } }
+   _loc_e(sm, lt, st.c)
+  elif k == SK_ASSIGN { if si.is_new: _rec_loc(lt, si.var_id, si.var_ty); _loc_e(sm, lt, st.a); _loc_e(sm, lt, st.c) }
+  elif k == SK_RETURN { if st.a != NO: _loc_e(sm, lt, st.a) }
+  elif k == SK_GUARD { _loc_e(sm, lt, st.a); if st.b == GK_RETURN && st.c != NO: _loc_e(sm, lt, st.c) }
+  elif k == SK_IF: _loc_if(sm, lt, st.a)
+  elif k == SK_WHILE { _loc_e(sm, lt, st.a); if st.flag { _rec_loc(lt, si.var_id, si.var_ty) }; for q..st.f { _loc_e(sm, lt, sm.ctx.ids[st.e + q]) }; _loc_s(sm, lt, st.b, st.c) }
+  elif k == SK_FOR_RANGE { _loc_e(sm, lt, st.a); _loc_e(sm, lt, st.b); _rec_loc(lt, si.var_id, tys.T_U64); for q..st.f { _loc_e(sm, lt, sm.ctx.ids[st.e + q]) }; _loc_s(sm, lt, st.c, st.d) }
+  elif k == SK_FOR_ITER { _loc_e(sm, lt, st.a); if st.flag { _rec_loc(lt, si.var2_id, tys.T_U64) }; _rec_loc(lt, si.var_id, si.var_ty); if st.b != NO { _loc_e(sm, lt, st.b) }; for q..st.f { _loc_e(sm, lt, sm.ctx.ids[st.e + q]) }; _loc_s(sm, lt, st.c, st.d) }
+  elif k == SK_MATCH: _loc_m(sm, lt, st.a, st.b, st.c)
+  elif k == SK_DEFER || k == SK_TRUST: _loc_s(sm, lt, st.a, st.b)
+
+_loc_if(sm *tys.Sema, lt *Vec<uint>, id uint):
+ d = sm.ctx.ifs[id]; _loc_e(sm, lt, d.cond)
+ if d.has_bind: _rec_loc(lt, sm.if_var[id], sm.if_ty[id])
+ _loc_s(sm, lt, d.th_s, d.th_n)
+ for i..d.el_n:
+  eid = d.el_s + i; el = sm.ctx.elifs[eid]; _loc_e(sm, lt, el.cond)
+  if el.has_bind: _rec_loc(lt, sm.elif_var[eid], sm.elif_ty[eid])
+  _loc_s(sm, lt, el.b_s, el.b_n)
+ _loc_s(sm, lt, d.eb_s, d.eb_n)
+
+_loc_m(sm *tys.Sema, lt *Vec<uint>, sc, a_s, a_n uint):
+ _loc_e(sm, lt, sc)
+ for i..a_n:
+  ar = sm.ctx.arms[a_s + i]
+  for j..ar.p_n:
+   pi = sm.pinfo[ar.p_s + j]
+   for bi..pi.b_n { pb = sm.pbinds[pi.b_s + bi]; _rec_loc(lt, pb.var_id, pb.ty) }
+  _loc_s(sm, lt, ar.b_s, ar.b_n)
+
+_loc_e(sm *tys.Sema, lt *Vec<uint>, id uint):
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k == EK_UNARY || k == EK_CAST: _loc_e(sm, lt, ex.b)
+ elif k == EK_BINARY { _loc_e(sm, lt, ex.b); _loc_e(sm, lt, ex.c) }
+ elif k == EK_INDEX || k == EK_COALESCE { _loc_e(sm, lt, ex.a); _loc_e(sm, lt, ex.b) }
+ elif k == EK_CHAINED { for i..ex.b: _loc_e(sm, lt, sm.ctx.ids[ex.a + i]) }
+ elif k == EK_IN { _loc_e(sm, lt, ex.a); for i..ex.c: _loc_e(sm, lt, sm.ctx.ids[ex.b + i]) }
+ elif k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD || k == EK_TRY: _loc_e(sm, lt, ex.a)
+ elif k == EK_SLICE { _loc_e(sm, lt, ex.a); if ex.b != NO: _loc_e(sm, lt, ex.b); if ex.c != NO: _loc_e(sm, lt, ex.c) }
+ elif k == EK_CALL { _loc_e(sm, lt, ex.a); for i..ex.ival: _loc_e(sm, lt, sm.ctx.cargs[ex.d + i].val) }
+ elif k == EK_STRUCT { for i..ex.c: _loc_e(sm, lt, sm.ctx.lfields[ex.b + i].val) }
+ elif k == EK_FSTR { for i..ex.c { pe = sm.ctx.ids[ex.a + i]; if pe != NO: _loc_e(sm, lt, pe) } }
+ elif k == EK_LAMBDA && sm.einfo[id].rk == tys.RK_CLOSURE { ei = sm.einfo[id]; if ei.r2 != NO && ei.ord_s != NO: _rec_loc(lt, ei.r2, ei.ord_s) }
+ elif k == EK_ARRAY { for i..ex.b: _loc_e(sm, lt, sm.ctx.ids[ex.a + i]) }
+ elif k == EK_IF: _loc_if(sm, lt, ex.a)
+ elif k == EK_MATCH: _loc_m(sm, lt, ex.a, ex.b, ex.c)
+ elif k == EK_TRUST: _loc_s(sm, lt, ex.a, ex.b)
+ elif k == EK_CATCH { _loc_e(sm, lt, ex.a); for i..ex.c { ca = sm.ctx.carms[ex.b + i]; _loc_s(sm, lt, ca.b_s, ca.b_n) } }
+
+_add_lay(vm *Vm, cur, sz, al uint) uint:
+ a = if al < 8: 8 elif al > 16: 16 else: al
+ s = if sz == 0: 8 else: sz
+ if cur > MEM_SIZE - (a - 1) { interp_rt.trap(vm, TRAP_OOM); return 0 }
+ off = pool.align_u(cur, a)
+ if s > MEM_SIZE - off { interp_rt.trap(vm, TRAP_OOM); return 0 }
+ off + s
+
+_pack_lay(vm *Vm, lt *Vec<uint>, has_self bool, ret_ty uint, has_ret_lid bool) uint:
+ cur = if has_self: 8 else: 0
+ if ret_ty != tys.T_VOID && !has_ret_lid:
+  cur = _add_lay(vm, cur, vm.sm.ty_size(ret_ty), vm.sm.ty_align(ret_ty))
+  if vm.flow != FL_NONE: return 0
+ for i..lt.len:
+  t = lt[i]; sz = vm.sm.ty_size(t); al = vm.sm.ty_align(t)
+  s = if sz == 0: 8 else: sz
+  cur = _add_lay(vm, cur, sz, al)
+  if vm.flow != FL_NONE: return 0
+  vm.lay_offs.push(cur - s)
+ if cur > MEM_SIZE - 15 { interp_rt.trap(vm, TRAP_OOM); return 0 }
+ pool.align_u(cur, 16)
+
+_ret_slot_addr(vm *Vm, f tys.FnInfo) uint:
+ if f.ret_lid != NO: return loc_addr(vm, f.ret_lid)
+ cur = if f.recv != NO: 8 else: 0
+ al = vm.sm.ty_align(f.ret); a = if al < 8: 8 elif al > 16: 16 else: al
+ vm.fp + pool.align_u(cur, a)
+
+_build_fn_lay(vm *Vm, fid uint):
+ sm = vm.sm; f = sm.fns[fid]; lt = vec.with_cap<uint>(f.nlocals)
+ for _i..f.nlocals: lt.push(tys.T_U64)
+ for i..f.par_n: _rec_loc(&lt, i, sm.fparams[f.par_s + i].ty)
+ if f.ret_lid != NO: _rec_loc(&lt, f.ret_lid, f.ret)
+ for i..f.req_n: _loc_e(sm, &lt, sm.ctx.ids[f.req_s + i])
+ for i..f.ens_n: _loc_e(sm, &lt, sm.ctx.ids[f.ens_s + i])
+ _loc_s(sm, &lt, f.body_s, f.body_n)
+ ls = vm.lay_offs.len; fsz = _pack_lay(vm, &lt, f.recv != NO, f.ret, f.ret_lid != NO)
+ vm.fn_lay_s[fid] = ls; vm.fn_lay_n[fid] = lt.len; vm.fn_lay_sz[fid] = fsz
+ lt.close()
+
+_init_globals(vm *Vm):
+ sm = vm.sm; has = false; lt = vec.new<uint>()
+ for gi..sm.globals.len { gv = sm.globals[gi].val; if gv != NO { has = true; _loc_e(sm, &lt, gv) } }
+ if !has { lt.close(); return }
+ ls = vm.lay_offs.len; fsz = _pack_lay(vm, &lt, false, tys.T_VOID, true); lt.close()
+ osp = vm.sp; vm.lay_s = ls; vm.cur_fn = NO
+ vm.fp = if fsz > 0: sp_alloc(vm, fsz, 16) else: vm.sp
+ if vm.flow == FL_NONE && fsz > 0: mem_zero(vm, vm.fp, fsz)
+ for gi..sm.globals.len:
+  if vm.flow != FL_NONE: break
+  gl = sm.globals[gi]; if gl.val == NO: continue
+  msp = vm.sp; eval_into(vm, gl.val, gl.ty, GLOB_BASE + vm.glob_off[gi]); vm.sp = msp
+ vm.sp = osp
+
+call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint) uses alloc mem io sync net:
+ if vm.call_depth >= MAX_DEPTH { interp_rt.trap(vm, TRAP_STACK); return }
+ vm.call_depth++
+ if vm.fn_lay_s[fid] == NO: _build_fn_lay(vm, fid)
+ if vm.flow != FL_NONE { vm.call_depth--; return }
+ f = vm.sm.fns[fid]; fsz = vm.fn_lay_sz[fid]
+ osp = vm.sp; ofp = vm.fp; ols = vm.lay_s; oself = vm.self_slot; ofn = vm.cur_fn; ocb = vm.clean.len
+ nfp = if fsz > 0: sp_alloc(vm, fsz, 16) else: vm.sp
+ if vm.flow != FL_NONE { vm.call_depth--; return }
+ if fsz > 0: mem_zero(vm, nfp, fsz)
+ vm.fp = nfp; vm.lay_s = vm.fn_lay_s[fid]; vm.cur_fn = fid
+ vm.self_slot = if f.recv != NO: nfp else: 0
+ if f.recv != NO: wr_u64(vm, vm.self_slot, self_v)
+ for i..arg_n:
+  pt = vm.sm.fparams[f.par_s + i].ty; la = loc_addr(vm, i); av = vm.astack[arg_s + i]
+  if is_scalar(vm.sm, pt): wr_scalar(vm, la, pt, av)
+  else: mem_copy(vm, la, av, vm.sm.ty_size(pt))
+ for i..f.req_n:
+  if vm.flow != FL_NONE: break
+  msp = vm.sp; v = eval_val(vm, vm.sm.ctx.ids[f.req_s + i], NO); vm.sp = msp
+  if vm.flow == FL_NONE && v == 0: interp_rt.trap(vm, TRAP_REQ)
+ if vm.flow == FL_NONE:
+  rs = if f.ret != tys.T_VOID: _ret_slot_addr(vm, f) else: NO
+  if f.ret != tys.T_VOID && f.body_n > 0:
+   for i..f.body_n - 1 { exec_stmt(vm, vm.sm.ctx.ids[f.body_s + i]); if vm.flow != FL_NONE: break }
+   if vm.flow == FL_NONE:
+    lsid = vm.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = vm.sm.ctx.stmts[lsid]; msp = vm.sp
+    if lst.kind == SK_EXPR: eval_into(vm, lst.a, f.ret, rs)
+    elif lst.kind == SK_IF: exec_if_val(vm, lst.a, rs, f.ret)
+    elif lst.kind == SK_MATCH: exec_match_val(vm, lst.a, lst.b, lst.c, rs, f.ret)
+    elif lst.kind == SK_TRUST: exec_block_val(vm, lst.a, lst.b, rs, f.ret)
+    else: exec_stmt(vm, lsid)
+    vm.sp = msp
+  else:
+   for i..f.body_n { exec_stmt(vm, vm.sm.ctx.ids[f.body_s + i]); if vm.flow != FL_NONE: break }
+  if vm.flow == FL_NONE || vm.flow == FL_RET:
+   vm.flow = FL_NONE
+   for i..f.ens_n:
+    msp = vm.sp; v = eval_val(vm, vm.sm.ctx.ids[f.ens_s + i], NO); vm.sp = msp
+    if vm.flow != FL_NONE: break
+    if v == 0 { interp_rt.trap(vm, TRAP_ENS); break }
+   if vm.flow == FL_NONE: _exec_cleanups(vm, ocb)
+   if vm.flow == FL_NONE && f.ret != tys.T_VOID:
+    if is_scalar(vm.sm, f.ret): vm.ret_val = rd_scalar(vm, rs, f.ret)
+    else { mem_copy(vm, sret, rs, vm.sm.ty_size(f.ret)); vm.ret_val = sret }
+   elif vm.flow == FL_NONE: vm.ret_val = 0
+  elif vm.flow == FL_FAIL: _exec_cleanups(vm, ocb)
+ vm.clean.len = ocb; vm.sp = osp; vm.fp = ofp; vm.lay_s = ols; vm.self_slot = oself; vm.cur_fn = ofn; vm.call_depth--
+
+_exec_cleanups(vm *Vm, base uint):
+ sf = vm.flow; setag = vm.err_tag
+ if sf == FL_TRAP || sf == FL_EXIT { vm.clean.len = base; return }
+ vm.flow = FL_NONE; vm.err_tag = 0
+ i = vm.clean.len
+ while i > base:
+  i--; cl = vm.clean[i]
+  if cl.is_use:
+   if cl.cfid != NO:
+    cf = vm.sm.fns[cl.cfid]; msp = vm.sp
+    rv = if cl.s != 0: cl.s elif cl.is_ptr: rd_u64(vm, vm.fp + cl.off) else: (vm.fp + cl.off)
+    sr = if has_sret(vm.sm, cf.ret): sp_alloc(vm, vm.sm.ty_size(cf.ret), vm.sm.ty_align(cf.ret)) else: 0
+    if vm.flow == FL_NONE: call_fn(vm, cl.cfid, rv, 0, 0, sr)
+    vm.sp = msp
+  else:
+   saved = vm.clean.len; tail = vec.with_cap<Cleanup>(saved - i)
+   for k in i..saved: tail.push(vm.clean[k])
+   vm.clean.len = i
+   exec_block(vm, cl.s, cl.n)
+   vm.clean.len = i
+   for k..tail.len: vm.clean.push(tail[k])
+   tail.close()
+  if vm.flow == FL_TRAP || vm.flow == FL_EXIT { vm.clean.len = base; return }
+ vm.clean.len = base
+ if vm.flow == FL_NONE { vm.flow = sf; vm.err_tag = setag }
+
+exec_block(vm *Vm, s, n uint) uses alloc mem io sync net:
+ base = vm.clean.len
+ for i..n { exec_stmt(vm, vm.sm.ctx.ids[s + i]); if vm.flow != FL_NONE: break }
+ _exec_cleanups(vm, base)
+
+exec_block_val(vm *Vm, s, n, rslot, rty uint) uses alloc mem io sync net:
+ base = vm.clean.len
+ if n > 0:
+  for i..n - 1 { exec_stmt(vm, vm.sm.ctx.ids[s + i]); if vm.flow != FL_NONE: break }
+  if vm.flow == FL_NONE:
+   lsid = vm.sm.ctx.ids[s + n - 1]; lst = vm.sm.ctx.stmts[lsid]; msp = vm.sp
+   if rty != tys.T_VOID && rslot != NO:
+    if lst.kind == SK_EXPR: eval_into(vm, lst.a, rty, rslot)
+    elif lst.kind == SK_IF: exec_if_val(vm, lst.a, rslot, rty)
+    elif lst.kind == SK_MATCH: exec_match_val(vm, lst.a, lst.b, lst.c, rslot, rty)
+    elif lst.kind == SK_TRUST: exec_block_val(vm, lst.a, lst.b, rslot, rty)
+    else: exec_stmt(vm, lsid)
+   else: exec_stmt(vm, lsid)
+   vm.sp = msp
+ _exec_cleanups(vm, base)
+
+_truthy(vm *Vm, v, ct uint) bool:
+ if vm.sm.is_opt(ct): rd_u8(vm, v + vm.sm.ty_size(vm.sm.unwrap_opt(ct))) != 0 else: v != 0
+
+_exec_return(vm *Vm, eid uint):
+ f = vm.sm.fns[vm.cur_fn]
+ if eid != NO && f.ret != tys.T_VOID:
+  rs = _ret_slot_addr(vm, f); eval_into(vm, eid, f.ret, rs)
+  if vm.flow != FL_NONE: return
+ vm.flow = FL_RET
+
+exec_opt_none_ret(vm *Vm) uses mem:
+ f = vm.sm.fns[vm.cur_fn]
+ if f.ret != tys.T_VOID: mem_zero(vm, _ret_slot_addr(vm, f), vm.sm.ty_size(f.ret))
+ vm.flow = FL_RET
+
+_bind_cond(vm *Vm, ct, lid, vt, cv uint):
+ la = loc_addr(vm, lid)
+ if vm.sm.is_opt(ct):
+  if is_scalar(vm.sm, vt) { sv = rd_scalar(vm, cv, vt); wr_scalar(vm, la, vt, sv) }
+  else: mem_copy(vm, la, cv, vm.sm.ty_size(vt))
+ else: wr_scalar(vm, la, vt, cv)
+
+exec_stmt(vm *Vm, sid uint) uses alloc mem io sync net:
+ step(vm); if vm.flow != FL_NONE: return
+ msp = vm.sp; st = vm.sm.ctx.stmts[sid]; si = vm.sm.sinfo[sid]; k = st.kind
+ if k == SK_EXPR: _=eval_val(vm, st.a, NO)
+ elif k == SK_DECL:
+  la = loc_addr(vm, si.var_id)
+  if st.b != NO: eval_into(vm, st.b, si.var_ty, la) else: mem_zero(vm, la, vm.sm.ty_size(si.var_ty))
+ elif k == SK_ASSIGN: _exec_assign(vm, st, si)
+ elif k == SK_INCDEC:
+  tt = vm.sm.einfo[st.a].ty; a = eval_addr(vm, st.a)
+  if vm.flow == FL_NONE:
+   v = rd_scalar(vm, a, tt)
+   if vm.flow == FL_NONE: wr_scalar(vm, a, tt, norm_val(vm.sm, if st.flag: v + 1 else: v - 1, tt))
+ elif k == SK_RETURN: _exec_return(vm, st.a)
+ elif k == SK_FAIL { vm.flow = FL_FAIL; vm.err_tag = pool.fnv1a_32(st.s) }
+ elif k == SK_GUARD:
+  v = eval_val(vm, st.a, NO)
+  if vm.flow == FL_NONE && !_truthy(vm, v, vm.sm.einfo[st.a].ty) && vm.flow == FL_NONE:
+   if st.b == GK_FAIL { vm.flow = FL_FAIL; vm.err_tag = pool.fnv1a_32(st.s) }
+   elif st.b == GK_RETURN: _exec_return(vm, st.c)
+   elif st.b == GK_BREAK: vm.flow = FL_BREAK
+   elif st.b == GK_CONT: vm.flow = FL_CONT
+ elif k == SK_BREAK: vm.flow = FL_BREAK
+ elif k == SK_CONT: vm.flow = FL_CONT
+ elif k == SK_IF: exec_if_val(vm, st.a, NO, tys.T_VOID)
+ elif k == SK_WHILE:
+  ct = vm.sm.einfo[st.a].ty
+  while true:
+   step(vm); if vm.flow != FL_NONE: break
+   lsp = vm.sp; cv = eval_val(vm, st.a, NO)
+   if vm.flow != FL_NONE { vm.sp = lsp; break }
+   ok = _truthy(vm, cv, ct); if vm.flow != FL_NONE || !ok { vm.sp = lsp; break }
+   if st.flag: _bind_cond(vm, ct, si.var_id, si.var_ty, cv)
+   vm.sp = lsp; if vm.flow != FL_NONE: break
+   exec_block(vm, st.b, st.c)
+   if vm.flow == FL_BREAK { vm.flow = FL_NONE; break }
+   if vm.flow == FL_CONT: vm.flow = FL_NONE
+   elif vm.flow != FL_NONE: break
+ elif k == SK_FOR_RANGE:
+  la = loc_addr(vm, si.var_id)
+  cur = eval_coerce(vm, st.a, tys.T_U64, NO); if vm.flow != FL_NONE { vm.sp = msp; return }
+  end = eval_coerce(vm, st.b, tys.T_U64, NO); vm.sp = msp
+  if vm.flow != FL_NONE: return
+  if st.flag && cur > end: return
+  wr_u64(vm, la, cur)
+  while true:
+   step(vm); if vm.flow != FL_NONE: break
+   iv = rd_u64(vm, la); if !st.flag && iv >= end: break
+   exec_block(vm, st.c, st.d)
+   if vm.flow == FL_BREAK { vm.flow = FL_NONE; break }
+   if vm.flow == FL_CONT: vm.flow = FL_NONE
+   elif vm.flow != FL_NONE: break
+   iv2 = rd_u64(vm, la); if st.flag && iv2 >= end { break }; wr_u64(vm, la, iv2 + 1)
+ elif k == SK_FOR_ITER: _exec_for_iter(vm, st, si)
+ elif k == SK_TRUST: exec_block(vm, st.a, st.b)
+ elif k == SK_MATCH: exec_match_val(vm, st.a, st.b, st.c, NO, tys.T_VOID)
+ elif k == SK_DEFER: vm.clean.push(Cleanup{is_use=false is_ptr=false s=st.a n=st.b off=0 cfid=NO})
+ elif k == SK_WITH { if si.var_id != NO: eval_into(vm, st.a, si.var_ty, loc_addr(vm, si.var_id)) }
+ elif k == SK_USE:
+  la = loc_addr(vm, si.var_id); eval_into(vm, st.a, si.var_ty, la)
+  if vm.flow == FL_NONE: vm.clean.push(Cleanup{is_use=true is_ptr=si.flag s=0 n=0 off=la - vm.fp cfid=si.extra})
+ elif k == SK_UNPACK:
+  if si.var_id == NO || si.var_ty == NO || vm.sm.tys[si.var_ty].kind != tys.K_STRUCT { _=eval_val(vm, st.c, NO) }
+  else:
+   ts = sp_alloc(vm, vm.sm.ty_size(si.var_ty), vm.sm.ty_align(si.var_ty))
+   if vm.flow == FL_NONE:
+    eval_into(vm, st.c, si.var_ty, ts)
+    if vm.flow == FL_NONE:
+     sti = vm.sm.structs[vm.sm.tys[si.var_ty].a]
+     for j..si.extra { ul = vm.sm.tids[si.var_id + j]; if ul != NO { sf = vm.sm.sfields[sti.f_s + j]; mem_copy(vm, loc_addr(vm, ul), ts + sf.off, vm.sm.ty_size(sf.ty)) } }
+ vm.sp = msp
+
+_exec_assign(vm *Vm, st Stmt, si tys.StmtInfo):
+ te = vm.sm.ctx.exprs[st.a]
+ if te.kind == EK_IDENT && te.s == "_" { _=eval_val(vm, st.c, NO); return }
+ if si.is_new { eval_into(vm, st.c, si.var_ty, loc_addr(vm, si.var_id)); return }
+ tt = vm.sm.einfo[st.a].ty; a = eval_addr(vm, st.a)
+ if vm.flow != FL_NONE: return
+ if st.b == AO_SET:
+  if is_scalar(vm.sm, tt): eval_into(vm, st.c, tt, a)
+  else:
+   sz = vm.sm.ty_size(tt); ts = sp_alloc(vm, sz, vm.sm.ty_align(tt))
+   if vm.flow != FL_NONE: return
+   eval_into(vm, st.c, tt, ts)
+   if vm.flow == FL_NONE: mem_copy(vm, a, ts, sz)
+  return
+ if st.b == AO_QQ:
+  inn = vm.sm.unwrap_opt(tt); isz = vm.sm.ty_size(inn)
+  if rd_u8(vm, a + isz) != 0 || vm.flow != FL_NONE: return
+  eval_into(vm, st.c, inn, a)
+  if vm.flow == FL_NONE: wr_u8(vm, a + isz, 1)
+  return
+ rv = eval_coerce(vm, st.c, tt, NO); if vm.flow != FL_NONE: return
+ lv = rd_scalar(vm, a, tt); if vm.flow != FL_NONE: return
+ if st.b == AO_MAX || st.b == AO_MIN:
+  take = eval_bin_op(vm, if st.b == AO_MAX: BO_GT else: BO_LT, rv, lv, tt) != 0
+  if vm.flow == FL_NONE && take: wr_scalar(vm, a, tt, rv)
+  return
+ bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
+ res = eval_bin_op(vm, bop, lv, rv, tt)
+ if vm.flow == FL_NONE: wr_scalar(vm, a, tt, res)
+
+_exec_for_iter(vm *Vm, st Stmt, si tys.StmtInfo):
+ it_ty = vm.sm.einfo[st.a].ty; ity = vm.sm.tys[it_ty]
+ islot = sp_alloc(vm, vm.sm.ty_size(it_ty), vm.sm.ty_align(it_ty))
+ if vm.flow != FL_NONE: return
+ eval_into(vm, st.a, it_ty, islot); if vm.flow != FL_NONE: return
+ src = if ity.kind == tys.K_PTR: rd_u64(vm, islot) else: islot
+ base = if ity.kind == tys.K_ARRAY: islot else: rd_u64(vm, src)
+ ln = if ity.kind == tys.K_ARRAY: ity.b else: rd_u64(vm, src + 8)
+ if vm.flow != FL_NONE: return
+ va = loc_addr(vm, si.var_id); esz = vm.sm.ty_size(si.var_ty); idx = 0
+ while idx < ln:
+  step(vm); if vm.flow != FL_NONE: break
+  if st.flag: wr_u64(vm, loc_addr(vm, si.var2_id), idx)
+  if esz > 0 && idx > (0xffffffffffffffff / esz) { interp_rt.trap(vm, TRAP_MEM); break }
+  ea = base + idx * esz
+  if is_scalar(vm.sm, si.var_ty) { sv = rd_scalar(vm, ea, si.var_ty); wr_scalar(vm, va, si.var_ty, sv) }
+  else: mem_copy(vm, va, ea, esz)
+  if vm.flow != FL_NONE: break
+  skip = false
+  if st.b != NO:
+   fsp = vm.sp; fv = eval_val(vm, st.b, NO); vm.sp = fsp
+   if vm.flow != FL_NONE: break
+   skip = fv == 0
+  if !skip:
+   exec_block(vm, st.c, st.d)
+   if vm.flow == FL_BREAK { vm.flow = FL_NONE; break }
+   if vm.flow == FL_CONT: vm.flow = FL_NONE
+   elif vm.flow != FL_NONE: break
+  idx++
+
+exec_if_val(vm *Vm, id, rslot, rty uint) uses alloc mem io sync net:
+ d = vm.sm.ctx.ifs[id]; msp = vm.sp
+ ct = vm.sm.einfo[d.cond].ty; cv = eval_val(vm, d.cond, NO)
+ if vm.flow != FL_NONE { vm.sp = msp; return }
+ if _truthy(vm, cv, ct) && vm.flow == FL_NONE:
+  if d.has_bind: _bind_cond(vm, ct, vm.sm.if_var[id], vm.sm.if_ty[id], cv)
+  vm.sp = msp; if vm.flow == FL_NONE: exec_block_val(vm, d.th_s, d.th_n, rslot, rty)
+  return
+ vm.sp = msp; if vm.flow != FL_NONE: return
+ for i..d.el_n:
+  eid = d.el_s + i; el = vm.sm.ctx.elifs[eid]
+  ect = vm.sm.einfo[el.cond].ty; ecv = eval_val(vm, el.cond, NO)
+  if vm.flow != FL_NONE { vm.sp = msp; return }
+  if _truthy(vm, ecv, ect) && vm.flow == FL_NONE:
+   if el.has_bind: _bind_cond(vm, ect, vm.sm.elif_var[eid], vm.sm.elif_ty[eid], ecv)
+   vm.sp = msp; if vm.flow == FL_NONE: exec_block_val(vm, el.b_s, el.b_n, rslot, rty)
+   return
+  vm.sp = msp; if vm.flow != FL_NONE: return
+ if d.eb_n > 0: exec_block_val(vm, d.eb_s, d.eb_n, rslot, rty)
+
+_pat_hit(vm *Vm, sa, sty, pid uint) bool:
+ pt = vm.sm.ctx.pats[pid]; k = pt.kind
+ if k == PK_WILD: return true
+ if k == PK_RANGE { lo_u, span_u, md = fstr.pat_range_bounds(pt, vm.sm.is_signed(sty)); return if md == 0: false elif md == 2: true else: (rd_scalar(vm, sa, sty) - lo_u) <= span_u }
+ if k == PK_STR { sp_ = rd_u64(vm, sa); sn_ = rd_u64(vm, sa + 8); ro_ = intern_ro(vm, pt.s); return str_eq_g(vm, sp_, sn_, ro_, pt.s.len) }
+ want = 0
+ if k == PK_INT: want = if pt.neg: 0 - pt.ival else: pt.ival
+ elif k == PK_CHAR: want = pt.ival
+ else:
+  pi = vm.sm.pinfo[pid]; if pi.vid == NO: return false
+  want = pi.vid
+  if !pi.is_const && vm.sm.tys[sty].kind == tys.K_ENUM && vm.sm.enums[vm.sm.tys[sty].a].is_tagged:
+   return rd_scalar(vm, sa, tys.T_U32) == want
+ rd_scalar(vm, sa, sty) == want
+
+exec_match_val(vm *Vm, scrut, a_s, a_n, rslot, rty uint) uses alloc mem io sync net:
+ sty = vm.sm.einfo[scrut].ty
+ is_ep = sty != NO && sty != tys.T_ERR && vm.sm.tys[sty].kind == tys.K_PTR && vm.sm.tys[vm.sm.tys[sty].a].kind == tys.K_ENUM
+ if is_ep: sty = vm.sm.tys[sty].a
+ sa = sp_alloc(vm, vm.sm.ty_size(sty), vm.sm.ty_align(sty))
+ if vm.flow != FL_NONE: return
+ if is_ep { pa = eval_val(vm, scrut, NO); if vm.flow == FL_NONE: mem_copy(vm, sa, pa, vm.sm.ty_size(sty)) }
+ else: eval_into(vm, scrut, sty, sa)
+ if vm.flow != FL_NONE: return
+ for i..a_n:
+  ar = vm.sm.ctx.arms[a_s + i]; hit = false
+  for j..ar.p_n { if _pat_hit(vm, sa, sty, ar.p_s + j) { hit = true; break }; if vm.flow != FL_NONE: return }
+  if !hit: continue
+  for j..ar.p_n:
+   pi = vm.sm.pinfo[ar.p_s + j]
+   if pi.b_n > 0 && !pi.is_const:
+    en = vm.sm.enums[vm.sm.tys[sty].a]; v = vm.sm.evars[en.v_s + pi.vid]
+    for bi..pi.b_n:
+     pb = vm.sm.pbinds[pi.b_s + bi]
+     if pb.var_id != NO:
+      fa = sa + vm.sm.vfields[v.f_s + bi].off; la = loc_addr(vm, pb.var_id)
+      if is_scalar(vm.sm, pb.ty) { sv = rd_scalar(vm, fa, pb.ty); wr_scalar(vm, la, pb.ty, sv) }
+      else: mem_copy(vm, la, fa, vm.sm.ty_size(pb.ty))
+  exec_block_val(vm, ar.b_s, ar.b_n, rslot, rty); return
+
+eval_closure(vm *Vm, ei tys.ExprInfo, dst uint) uint uses alloc mem:
+ d = if dst != NO: dst else: sp_alloc(vm, 16, 8)
+ if vm.flow != FL_NONE: return 0
+ ea = 0
+ if ei.r4 > 0:
+  ea = loc_addr(vm, ei.r2)
+  for ci..ei.r4:
+   cp = vm.sm.caps[ei.r3 + ci]
+   p = 0
+   if cp.outer_cap != NO { ea0 = rd_u64(vm, loc_addr(vm, 0)); p = rd_u64(vm, ea0 + cp.outer_cap * 8) }
+   elif cp.is_self: p = rd_u64(vm, vm.self_slot)
+   else: p = loc_addr(vm, cp.outer_lid)
+   if vm.flow != FL_NONE: return 0
+   wr_u64(vm, ea + ci * 8, p)
+ wr_u64(vm, d, ei.r1 + 1); wr_u64(vm, d + 8, ea); d
+
+// While argument evaluation can still exit, synthetic use entries hold the
+// temporary's address. Once evaluation succeeds the caller relinquishes them.
+finish_args(vm *Vm, base uint) uses alloc mem io sync net:
+ if vm.flow == FL_NONE { vm.clean.len = base; return }
+ ret = vm.ret_val
+ _exec_cleanups(vm, base)
+ vm.ret_val = ret

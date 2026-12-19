@@ -1,0 +1,35 @@
+PAGE_SIZE=4096
+
+struct PageAlloc: next end free_head
+
+PageAlloc.alloc()!memory uses mem:
+ if addr=free_head:
+  free_head=load(addr as *uint)
+  return addr
+ aligned=(next+PAGE_SIZE-1)&-PAGE_SIZE
+ aligned+PAGE_SIZE<=end else memory
+ next=aligned+PAGE_SIZE
+ aligned
+
+PageAlloc.free(addr) uses mem:
+ store(addr as *uint,free_head)
+ free_head=addr
+
+PageAlloc.alloc_zero()!memory uses mem:
+ addr=alloc()?
+ memzero(addr as *byte,PAGE_SIZE)
+ addr
+
+test "page allocator aligns, reuses, and zeroes":
+ buf byte[32768]
+ base=buf.ptr as uint
+ p=PageAlloc{next=base end=base+buf.size}
+ a=p.alloc()?
+ assert((a&(PAGE_SIZE-1))==0)
+ b=p.alloc()?
+ assert(b==a+PAGE_SIZE)
+ store((a+16) as *uint,0xdeadbeef)
+ p.free(a)
+ c=p.alloc_zero()?
+ assert(c==a)
+ assert(load((c+16) as *uint)==0)

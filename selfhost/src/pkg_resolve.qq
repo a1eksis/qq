@@ -1,0 +1,335 @@
+/// Deterministic BFS transitive dependency resolver with strict lockfile pinning and cycle checks.
+
+import pkg_lock.*; import pkg_manifest.*; import pool.*
+struct QItem:
+ name str
+ kind uint
+ val str
+ rev str
+ from_dir str
+ direct bool
+ allow_path bool
+
+struct ResOut:
+ ok bool
+ err str
+ pkgs Vec<LockedPkg>
+ cached uint
+ fetched uint
+
+_env_reg(sp *Pool) str uses io alloc mem:
+ if v = os.env("QQ_REGISTRY"):
+  t = strip_trail_slash(str.trim(v))
+  if t.len > 0: return sp.dup(t)
+ ""
+
+_rel_path(sp *Pool, base str, tgt str) str uses alloc mem:
+ bn = norm_path(sp, base)
+ tn = norm_path(sp, tgt)
+ bs = vec.new<str>(); ts = vec.new<str>()
+ i = 0
+ while i < bn.len:
+  st = i
+  while i < bn.len && bn[i] != '/': i++
+  if i > st: bs.push(bn[st..i])
+  if i < bn.len: i++
+ i = 0
+ while i < tn.len:
+  st = i
+  while i < tn.len && tn[i] != '/': i++
+  if i > st: ts.push(tn[st..i])
+  if i < tn.len: i++
+ c = 0
+ while c < bs.len && c < ts.len && bs[c] == ts[c]: c++
+ sb = str.buf_new()
+ for _k in c..bs.len:
+  if sb.len > 0: sb.push_byte('/')
+  sb.push("..")
+ for k in c..ts.len:
+  if sb.len > 0: sb.push_byte('/')
+  sb.push(ts[k])
+ bs.close(); ts.close()
+ if sb.len == 0: sb.push_byte('.')
+ sp.take(&sb)
+
+_path_src(sp *Pool, root str, it QItem) str uses io alloc mem:
+ if it.direct: return join2(sp, "path:", it.val)
+ ap = if it.val.len > 0 && it.val[0] == '/': it.val else: pkg_cache.join_raw(sp, it.from_dir, it.val)
+ rb = fs.real_path(root) !_: ""
+ rt = fs.real_path(ap) !_: ""
+ rel = if rb.len > 0 && rt.len > 0: _rel_path(sp, rb, rt) else: norm_path(sp, ap)
+ if (rb.ptr as uint) != 0: free(rb.ptr as *byte)
+ if (rt.ptr as uint) != 0: free(rt.ptr as *byte)
+ join2(sp, "path:", rel)
+
+_matches_src(sp *Pool, root str, it QItem, locked_src str, reg_env str) bool uses io alloc mem:
+ norm = normalize_source(sp, locked_src)
+ if it.kind == SPEC_PATH: return norm == _path_src(sp, root, it)
+ if it.kind == SPEC_GIT:
+  if it.rev.len == 0: return false
+  return norm == join3(sp, join2(sp, "git:", it.val), "#", it.rev)
+ if it.kind == SPEC_URL: return norm == join2(sp, "url:", it.val)
+ if !str.starts_with(norm, "registry:"): return false
+ rest = norm[9..norm.len]
+ h = if x = str.last_index_of_byte(rest, '#'): x else: return false
+ base = rest[0..h]; frag = rest[h + 1..rest.len]
+ if reg_env.len > 0 && base != reg_env: return false
+ pre = join2(sp, it.name, "@")
+ if it.val == "latest": return str.starts_with(frag, pre)
+ frag == join2(sp, pre, it.val)
+
+_cmp_ver(a str, b str) int:
+ ac = if x = str.index_of_byte(a, '-'): a[0..x] else: a
+ ap = if x = str.index_of_byte(a, '-'): a[x + 1..a.len] else: ""
+ bc = if x = str.index_of_byte(b, '-'): b[0..x] else: b
+ bp = if x = str.index_of_byte(b, '-'): b[x + 1..b.len] else: ""
+ if ac.len > 0 && ac[0] == 'v': ac = ac[1..ac.len]
+ if bc.len > 0 && bc[0] == 'v': bc = bc[1..bc.len]
+ ia = 0; ib = 0
+ while ia < ac.len || ib < bc.len:
+  sa = ia; while ia < ac.len && ac[ia] != '.': ia++
+  sb_ = ib; while ib < bc.len && bc[ib] != '.': ib++
+  pa = if ia > sa: ac[sa..ia] else: "0"
+  pb = if ib > sb_: bc[sb_..ib] else: "0"
+  if ia < ac.len: ia++
+  if ib < bc.len: ib++
+  oka = true; na = str.parse_u64(pa) !_ { oka = false; 0 }
+  okb = true; nb = str.parse_u64(pb) !_ { okb = false; 0 }
+  if oka && okb:
+   if na < nb: return -1
+   if na > nb: return 1
+  else:
+   c = str.cmp(pa, pb)
+   if c != 0: return c
+ if ap.len == 0 && bp.len > 0: return 1
+ if ap.len > 0 && bp.len == 0: return -1
+ if ap.len > 0: return str.cmp(ap, bp)
+ str.cmp(a, b)
+
+_dfs_cycle(pkgs const *Vec<LockedPkg>, pm *map.StrMap, idx uint, col *Vec<uint>, err *str) bool uses alloc mem:
+ col[idx] = 1
+ nd = pkgs[idx].deps.len
+ for i..nd:
+  dn = pkgs[idx].deps[i]
+  if di = pm.get(dn):
+   c = col[di]
+   if c == 1 { *err = "cycle"; return false }
+   if c == 0 && !_dfs_cycle(pkgs, pm, di, col, err): return false
+ col[idx] = 2
+ true
+
+_spec_from_locked(lp const *LockedPkg, name str) Dep:
+ s = lp.source
+ if str.starts_with(s, "path:"): return Dep{name=name kind=SPEC_PATH val=s[5..s.len] rev=""}
+ if str.starts_with(s, "git:"):
+  r = s[4..s.len]
+  if h = str.last_index_of_byte(r, '#'): return Dep{name=name kind=SPEC_GIT val=r[0..h] rev=r[h + 1..r.len]}
+  return Dep{name=name kind=SPEC_GIT val=r rev="HEAD"}
+ if str.starts_with(s, "url:"): return Dep{name=name kind=SPEC_URL val=s[4..s.len] rev=""}
+ v = lp.ver
+ if str.starts_with(s, "registry:"):
+  if h = str.last_index_of_byte(s, '#'):
+   f = s[h + 1..s.len]
+   if a = str.last_index_of_byte(f, '@'): v = f[a + 1..f.len]
+ Dep{name=name kind=SPEC_VER val=v rev=""}
+
+_reuse_cached(sp *Pool, root str, pin_idx uint, pins const *Vec<LockedPkg>, pmap *map.StrMap, q *Vec<QItem>, ro *ResOut, rmap *map.StrMap) bool uses io alloc mem:
+ lp = &pins.ptr[pin_idx]
+ if !pkg_cache.verify_cached(sp, lp.sha, &ro.err): return false
+ cdir = pkg_cache.pkg_cache_dir(sp, lp.sha)
+ eff = pkg_audit.audit_effects(sp, cdir, &ro.err)
+ if eff.len == 0: return false
+ if eff != lp.effects { ro.err = join3(sp, "lock_effects_mismatch:", lp.name, join2(sp, "=", eff)); return false }
+ cdeps = vec.new<Dep>()
+ if !read_deps(sp, cdir, &cdeps, &ro.err) { cdeps.close(); return false }
+ cseen = map.str_new(); cnames = vec.new<str>()
+ bad = false
+ for ci..cdeps.len:
+  cd = cdeps[ci]
+  if cd.kind == SPEC_PATH { ro.err = "remote_path"; bad = true; break }
+  cseen.set(cd.name, 1); cnames.push(cd.name)
+  q.push(QItem{name=cd.name kind=cd.kind val=cd.val rev=cd.rev from_dir=root direct=false allow_path=false})
+ cdeps.close()
+ if !bad:
+  for di..lp.deps.len:
+   dn = sp.dup(lp.deps[di])
+   if cseen.has(dn): continue
+   if dli = pmap.get(dn):
+    ds = _spec_from_locked(&pins.ptr[dli], dn)
+    if ds.kind == SPEC_PATH { ro.err = "remote_path"; bad = true; break }
+    cseen.set(dn, 1); cnames.push(dn)
+    dv = sp.dup(ds.val); dr = sp.dup(ds.rev)
+    q.push(QItem{name=dn kind=ds.kind val=dv rev=dr from_dir=root direct=false allow_path=false})
+   else { ro.err = join2(sp, "lock_missing_dep:", dn); bad = true; break }
+ cseen.close()
+ if bad { cnames.close(); return false }
+ sort_strs(&cnames); dedup_strs(&cnames)
+ ln = sp.dup(lp.name); lv = sp.dup(lp.ver); ls = sp.dup(normalize_source(sp, lp.source)); lsh = sp.dup(lp.sha)
+ rmap.set(ln, ro.pkgs.len)
+ ro.pkgs.push(LockedPkg{name=ln ver=lv source=ls sha=lsh effects=eff deps=cnames})
+ ro.cached++
+ true
+
+resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins bool, use_cache bool, strict bool) ResOut uses io alloc mem:
+ ro = ResOut{ok=false err="" pkgs=vec.new<LockedPkg>() cached=0 fetched=0}
+ reg_env = _env_reg(sp)
+ pmap = map.str_new()
+ if use_pins:
+  for i..pins.len: pmap.set(pins[i].name, i)
+ rmap = map.str_new()
+ q = vec.new<QItem>()
+ sort_deps(deps)
+ for i..deps.len:
+  d = deps[i]
+  q.push(QItem{name=d.name kind=d.kind val=d.val rev=d.rev from_dir=root direct=true allow_path=true})
+ qi = 0
+ while qi < q.len:
+  it = q[qi]; qi++
+  if !is_valid_pkg_name(it.name) { ro.err = "bad_pkg"; break }
+  if it.kind == SPEC_PATH && !it.allow_path { ro.err = join2(sp, "remote_path:", it.name); break }
+  if it.kind == SPEC_GIT:
+   if pkg_fetch.validate_git_url(it.val, it.direct, &ro.err) < 0: break
+   if !pkg_fetch.validate_git_rev(it.rev, &ro.err): break
+  if ei = rmap.get(it.name):
+   if _matches_src(sp, root, it, ro.pkgs[ei].source, reg_env): continue
+   ro.err = join2(sp, "conflict:", it.name); break
+  pi = ast.NO
+  if use_pins:
+   if li = pmap.get(it.name):
+    lp = &pins.ptr[li]
+    if !pkg_cache.is_valid_sha256(lp.sha) { ro.err = "bad_lock_sha"; break }
+    if _matches_src(sp, root, it, lp.source, reg_env): pi = li
+    elif strict { ro.err = join2(sp, "drift:", it.name); break }
+  if use_cache && pi != ast.NO && it.kind != SPEC_PATH:
+   lp = &pins.ptr[pi]
+   if fs.path_kind(pkg_cache.pkg_cache_dir(sp, lp.sha)) != fs.PK_MISSING:
+    if !_reuse_cached(sp, root, pi, pins, &pmap, &q, &ro, &rmap): break
+    continue
+  exp_sha = if pi != ast.NO: pins[pi].sha else: ""
+  src_dir = ""; tmp_dir = ""; src_str = ""; ver_str = ""; child_base = ""; child_allow = false
+  idx_deps = vec.new<Dep>()
+  if it.kind == SPEC_PATH:
+   ap = if it.val.len > 0 && it.val[0] == '/': it.val else: pkg_cache.join_raw(sp, it.from_dir, it.val)
+   if !pkg_cache.require_real_dir(sp, ap, &ro.err) { idx_deps.close(); break }
+   src_dir = ap; src_str = _path_src(sp, root, it); child_base = ap; child_allow = true
+  elif it.kind == SPEC_GIT:
+   src_dir = pkg_fetch.clone_git(sp, it.val, it.rev, it.direct, &tmp_dir, &ro.err)
+   if src_dir.len == 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); idx_deps.close(); break }
+   src_str = join3(sp, join2(sp, "git:", it.val), "#", it.rev)
+   if it.rev != "HEAD": ver_str = sp.dup(it.rev)
+  elif it.kind == SPEC_URL:
+   src_dir = pkg_fetch.fetch_url_tgz(sp, it.val, exp_sha, &tmp_dir, &ro.err)
+   if src_dir.len == 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); idx_deps.close(); break }
+   src_str = join2(sp, "url:", it.val)
+  else:
+   base = reg_env
+   if pi != ast.NO:
+    ls = pins[pi].source
+    if str.starts_with(ls, "registry:"):
+     if h = str.last_index_of_byte(ls, '#'): base = strip_trail_slash(ls[9..h])
+   if base.len == 0 { ro.err = "no_registry"; idx_deps.close(); break }
+   iu = join3(sp, base, "/index/", join2(sp, it.name, ".toml"))
+   itxt = pkg_fetch.fetch_index_text(sp, iu, &ro.err)
+   if ro.err.len > 0 { idx_deps.close(); break }
+   vers = vec.new<IdxVer>()
+   if !parse_index(sp, itxt, &vers, &ro.err) { vers.close(); idx_deps.close(); break }
+   if vers.len == 0 { ro.err = join2(sp, "no_versions:", it.name); vers.close(); idx_deps.close(); break }
+   want = if it.val == "latest" && pi != ast.NO: _spec_from_locked(&pins.ptr[pi], it.name).val else: it.val
+   ci = ast.NO
+   if want == "latest":
+    ci = 0
+    for vi in 1..vers.len:
+     if _cmp_ver(vers[vi].num, vers[ci].num) > 0: ci = vi
+   else:
+    for vi..vers.len:
+     if vers[vi].num == want { ci = vi; break }
+   if ci == ast.NO { ro.err = join2(sp, "no_ver:", want); vers.close(); idx_deps.close(); break }
+   ch = &vers.ptr[ci]
+   src_str = join3(sp, join2(sp, "registry:", base), "#", join3(sp, it.name, "@", ch.num))
+   if pi != ast.NO && normalize_source(sp, pins[pi].source) != src_str:
+    ro.err = join2(sp, "drift:", it.name); vers.close(); idx_deps.close(); break
+   if ch.sha.len > 0 && exp_sha.len > 0 && ch.sha != exp_sha:
+    ro.err = join2(sp, "sha_conflict:", it.name); vers.close(); idx_deps.close(); break
+   chk_sha = if exp_sha.len > 0: exp_sha else: ch.sha
+   src_dir = pkg_fetch.materialize_source(sp, base, ch.source, chk_sha, &tmp_dir, &ro.err)
+   if src_dir.len == 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); vers.close(); idx_deps.close(); break }
+   ver_str = sp.dup(ch.num)
+   if ch.sha.len > 0: exp_sha = sp.dup(ch.sha)
+   for di..ch.deps.len:
+    ds = str.trim(ch.deps[di])
+    dn = ds; dv = "latest"
+    if a = str.index_of_byte(ds, '@') { dn = str.trim(ds[0..a]); dv = str.trim(ds[a + 1..ds.len]) }
+    if dv.len == 0: dv = "latest"
+    if !is_valid_pkg_name(dn) { ro.err = "bad_idx_dep"; break }
+    idx_deps.push(Dep{name=sp.dup(dn) kind=SPEC_VER val=sp.dup(dv) rev=""})
+   vers.close()
+   if ro.err.len > 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); idx_deps.close(); break }
+  sha = pkg_cache.store_dir(sp, src_dir, exp_sha, &ro.err)
+  if tmp_dir.len > 0: _=fs.remove_all(tmp_dir)
+  if sha.len == 0 { idx_deps.close(); break }
+  cdir = pkg_cache.pkg_cache_dir(sp, sha)
+  if it.kind != SPEC_VER:
+   mt = read_meta(sp, cdir, &ro.err)
+   if ro.err.len > 0 { idx_deps.close(); break }
+   if mt.ver.len > 0: ver_str = mt.ver
+  if ver_str.len == 0: ver_str = "0.0.0"
+  eff = pkg_audit.audit_effects(sp, cdir, &ro.err)
+  if eff.len == 0 { idx_deps.close(); break }
+  if strict && pi != ast.NO && eff != pins[pi].effects { ro.err = join3(sp, "lock_effects_mismatch:", it.name, join2(sp, "=", eff)); idx_deps.close(); break }
+  mdeps = vec.new<Dep>()
+  if !read_deps(sp, cdir, &mdeps, &ro.err) { mdeps.close(); idx_deps.close(); break }
+  it_name = sp.dup(it.name)
+  cbase = if child_base.len > 0: sp.dup(child_base) else: cdir
+  cseen = map.str_new(); cnames = vec.new<str>()
+  for di..idx_deps.len:
+   cd = idx_deps[di]
+   cseen.set(cd.name, 1); cnames.push(cd.name)
+   q.push(QItem{name=cd.name kind=cd.kind val=cd.val rev=cd.rev from_dir=cdir direct=false allow_path=false})
+  idx_deps.close()
+  bad_c = false
+  for di..mdeps.len:
+   cd = mdeps[di]
+   if cseen.has(cd.name): continue
+   if !child_allow && cd.kind == SPEC_PATH { ro.err = "remote_path"; bad_c = true; break }
+   cseen.set(cd.name, 1); cnames.push(cd.name)
+   q.push(QItem{name=cd.name kind=cd.kind val=cd.val rev=cd.rev from_dir=cbase direct=false allow_path=child_allow})
+  mdeps.close(); cseen.close()
+  if bad_c { cnames.close(); break }
+  sort_strs(&cnames); dedup_strs(&cnames)
+  rmap.set(it_name, ro.pkgs.len)
+  ro.pkgs.push(LockedPkg{name=it_name ver=ver_str source=src_str sha=sha effects=eff deps=cnames})
+  ro.fetched++
+ if ro.err.len == 0:
+  col = vec.with_cap<uint>(ro.pkgs.len)
+  for _k..ro.pkgs.len: col.push(0)
+  for k..ro.pkgs.len:
+   if col[k] == 0 && !_dfs_cycle(&ro.pkgs, &rmap, k, &col, &ro.err): break
+  col.close()
+ if ro.err.len == 0:
+  sort_locked(&ro.pkgs)
+  ro.ok = true
+ pmap.close(); rmap.close(); q.close()
+ ro
+
+/// Resolves a locked dependency's verified `src/` dir (or `""` if not found; sets `err` on failure).
+resolve_dep_dir(sp *Pool, root str, name str, verify bool, err *str) str uses io alloc mem:
+ pkgs = vec.new<LockedPkg>(); has_l = false
+ if !read_lockfile(sp, root, &pkgs, &has_l, err) { pkgs.close(); return "" }
+ deps = vec.new<Dep>()
+ if !read_deps(sp, root, &deps, err) { pkgs.close(); deps.close(); return "" }
+ li = find_pkg(&pkgs, name)
+ di = ast.NO
+ for i..deps.len:
+  if deps[i].name == name { di = i; break }
+ if li == ast.NO:
+  if di != ast.NO: *err = "not_locked"
+  pkgs.close(); deps.close(); return ""
+ lp = &pkgs.ptr[li]
+ if di != ast.NO:
+  d = deps[di]
+  it = QItem{name=d.name kind=d.kind val=d.val rev=d.rev from_dir=root direct=true allow_path=true}
+  if !_matches_src(sp, root, it, lp.source, "") { *err = "drift"; pkgs.close(); deps.close(); return "" }
+ lsha = sp.dup(lp.sha)
+ pkgs.close(); deps.close()
+ if verify && !pkg_cache.verify_cached(sp, lsha, err): return ""
+ pkg_cache.pkg_src_dir(sp, lsha, err)

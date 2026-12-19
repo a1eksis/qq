@@ -1,0 +1,172 @@
+/// AST cloning for monomorphized functions (gives every instance unique ExprId/StmtId).
+
+import ast.*
+clone_stmts(ctx *Ctx, s uint, n uint) uint uses alloc:
+ if n == 0: return 0
+ tmp = vec.with_cap<uint>(n)
+ for i..n: tmp.push(clone_stmt(ctx, ctx.ids[s + i]))
+ st = push_ids(ctx, &tmp)
+ tmp.close()
+ st
+
+clone_exprs(ctx *Ctx, s uint, n uint) uint uses alloc:
+ if n == 0: return 0
+ tmp = vec.with_cap<uint>(n)
+ for i..n: tmp.push(clone_expr(ctx, ctx.ids[s + i]))
+ st = push_ids(ctx, &tmp)
+ tmp.close()
+ st
+
+clone_opt_e(ctx *Ctx, id uint) uint uses alloc:
+ if id == NO: NO else: clone_expr(ctx, id)
+
+clone_if(ctx *Ctx, id uint) uint uses alloc:
+ d = ctx.ifs[id]
+ nc = clone_expr(ctx, d.cond)
+ nth = clone_stmts(ctx, d.th_s, d.th_n)
+ els = vec.with_cap<Elif>(d.el_n)
+ for i..d.el_n:
+  el = ctx.elifs[d.el_s + i]
+  ec = clone_expr(ctx, el.cond)
+  eb = clone_stmts(ctx, el.b_s, el.b_n)
+  els.push(Elif{bind=el.bind has_bind=el.has_bind cond=ec b_s=eb b_n=el.b_n})
+ nel_s = ctx.elifs.len
+ for i..els.len: ctx.elifs.push(els[i])
+ els.close()
+ neb = clone_stmts(ctx, d.eb_s, d.eb_n)
+ nid = ctx.ifs.len
+ ctx.ifs.push(IfData{bind=d.bind has_bind=d.has_bind cond=nc th_s=nth th_n=d.th_n el_s=nel_s el_n=d.el_n eb_s=neb eb_n=d.eb_n})
+ nid
+
+clone_arms(ctx *Ctx, s uint, n uint) uint uses alloc:
+ if n == 0: return 0
+ av = vec.with_cap<MatchArm>(n)
+ for i..n:
+  ar = ctx.arms[s + i]
+  nps = ctx.pats.len
+  for j..ar.p_n: ctx.pats.push(ctx.pats[ar.p_s + j])
+  nb = clone_stmts(ctx, ar.b_s, ar.b_n)
+  av.push(MatchArm{p_s=nps p_n=ar.p_n b_s=nb b_n=ar.b_n line=ar.line col=ar.col})
+ st = ctx.arms.len
+ for i..av.len: ctx.arms.push(av[i])
+ av.close()
+ st
+
+clone_stmt(ctx *Ctx, id uint) uint uses alloc:
+ st = ctx.stmts[id]
+ ns = st
+ k = st.kind
+ if k == SK_EXPR:
+  ns.a = clone_expr(ctx, st.a)
+ elif k == SK_DECL:
+  ns.b = clone_opt_e(ctx, st.b)
+ elif k == SK_ASSIGN:
+  ns.a = clone_expr(ctx, st.a)
+  ns.c = clone_expr(ctx, st.c)
+ elif k == SK_INCDEC:
+  ns.a = clone_expr(ctx, st.a)
+ elif k == SK_RETURN:
+  ns.a = clone_opt_e(ctx, st.a)
+ elif k == SK_GUARD:
+  ns.a = clone_expr(ctx, st.a)
+  if st.b == GK_RETURN: ns.c = clone_opt_e(ctx, st.c)
+ elif k == SK_IF:
+  ns.a = clone_if(ctx, st.a)
+ elif k == SK_WHILE:
+  ns.a = clone_expr(ctx, st.a)
+  ns.b = clone_stmts(ctx, st.b, st.c)
+  if st.f > 0: ns.e = clone_exprs(ctx, st.e, st.f)
+ elif k == SK_FOR_RANGE:
+  ns.a = clone_expr(ctx, st.a)
+  ns.b = clone_expr(ctx, st.b)
+  ns.c = clone_stmts(ctx, st.c, st.d)
+  if st.f > 0: ns.e = clone_exprs(ctx, st.e, st.f)
+ elif k == SK_FOR_ITER:
+  ns.a = clone_expr(ctx, st.a)
+  ns.b = clone_opt_e(ctx, st.b)
+  ns.c = clone_stmts(ctx, st.c, st.d)
+  if st.f > 0: ns.e = clone_exprs(ctx, st.e, st.f)
+ elif k == SK_MATCH:
+  ns.a = clone_expr(ctx, st.a)
+  ns.b = clone_arms(ctx, st.b, st.c)
+ elif k == SK_DEFER || k == SK_TRUST:
+  ns.a = clone_stmts(ctx, st.a, st.b)
+ elif k == SK_WITH || k == SK_USE:
+  ns.a = clone_expr(ctx, st.a)
+ elif k == SK_UNPACK:
+  ns.c = clone_expr(ctx, st.c)
+ add_s(ctx, ns)
+
+clone_expr(ctx *Ctx, id uint) uint uses alloc:
+ ex = ctx.exprs[id]
+ ne = ex
+ k = ex.kind
+ if k == EK_UNARY || k == EK_CAST:
+  ne.b = clone_expr(ctx, ex.b)
+ elif k == EK_BINARY || k == EK_INDEX || k == EK_COALESCE:
+  if k == EK_BINARY:
+   ne.b = clone_expr(ctx, ex.b)
+   ne.c = clone_expr(ctx, ex.c)
+  else:
+   ne.a = clone_expr(ctx, ex.a)
+   ne.b = clone_expr(ctx, ex.b)
+ elif k == EK_CHAINED:
+  ne.a = clone_exprs(ctx, ex.a, ex.b)
+ elif k == EK_IN:
+  ne.a = clone_expr(ctx, ex.a)
+  ne.b = clone_exprs(ctx, ex.b, ex.c)
+ elif k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD || k == EK_TRY:
+  ne.a = clone_expr(ctx, ex.a)
+ elif k == EK_SLICE:
+  ne.a = clone_expr(ctx, ex.a)
+  ne.b = clone_opt_e(ctx, ex.b)
+  ne.c = clone_opt_e(ctx, ex.c)
+ elif k == EK_CALL:
+  ne.a = clone_expr(ctx, ex.a)
+  av = vec.with_cap<CallArg>(ex.ival)
+  for i..ex.ival:
+   ca = ctx.cargs[ex.d + i]
+   av.push(CallArg{name=ca.name has_name=ca.has_name is_def=ca.is_def val=clone_expr(ctx, ca.val)})
+  nst = ctx.cargs.len
+  for i..av.len: ctx.cargs.push(av[i])
+  av.close()
+  ne.d = nst
+ elif k == EK_STRUCT:
+  fv = vec.with_cap<LitField>(ex.c)
+  for i..ex.c:
+   lf = ctx.lfields[ex.b + i]
+   fv.push(LitField{name=lf.name has_name=lf.has_name val=clone_expr(ctx, lf.val) line=lf.line col=lf.col})
+  nst = ctx.lfields.len
+  for i..fv.len: ctx.lfields.push(fv[i])
+  fv.close()
+  ne.b = nst
+ elif k == EK_ARRAY:
+  ne.a = clone_exprs(ctx, ex.a, ex.b)
+ elif k == EK_FSTR:
+  nv = vec.with_cap<uint>(ex.c)
+  for i..ex.c { oe = ctx.ids[ex.a + i]; nv.push(if oe == NO: NO else: clone_expr(ctx, oe)) }
+  nst = ctx.ids.len; for i..nv.len: ctx.ids.push(nv[i])
+  nv.close(); ne.a = nst
+ elif k == EK_IF:
+  ne.a = clone_if(ctx, ex.a)
+ elif k == EK_MATCH:
+  ne.a = clone_expr(ctx, ex.a)
+  ne.b = clone_arms(ctx, ex.b, ex.c)
+ elif k == EK_TRUST:
+  ne.a = clone_stmts(ctx, ex.a, ex.b)
+ elif k == EK_GENERIC_REF:
+  ne.a = clone_expr(ctx, ex.a)
+ elif k == EK_LAMBDA:
+  ne.c = clone_stmts(ctx, ex.c, ex.d)
+ elif k == EK_CATCH:
+  ne.a = clone_expr(ctx, ex.a)
+  cv = vec.with_cap<CatchArm>(ex.c)
+  for i..ex.c:
+   ca = ctx.carms[ex.b + i]
+   nb = clone_stmts(ctx, ca.b_s, ca.b_n)
+   cv.push(CatchArm{tag=ca.tag is_wild=ca.is_wild b_s=nb b_n=ca.b_n})
+  nst = ctx.carms.len
+  for i..cv.len: ctx.carms.push(cv[i])
+  cv.close()
+  ne.b = nst
+ add_e(ctx, ne)

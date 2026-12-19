@@ -1,0 +1,466 @@
+/// Semantic checker driver, lexical scope context, and statement checking.
+
+import ast.*; import safety_util.*; import tys.*
+struct ScopeVar: name str, ty, lid, depth uint, is_const bool
+struct WithVar: lid, sid, depth uint, is_ptr bool
+struct CgEdge: caller, next uint
+struct EffEdge: callee, next uint, in_trust, drop bool
+
+struct FnCtx:
+ sm *Sema
+ fn_id, module, recv, sub_s, sub_n, cap_s, cap_n uint
+ scopes Vec<ScopeVar>
+ depth uint
+ withs Vec<WithVar>
+ next_lid, inf_ret uint
+ has_inf, inf_ret_ca bool
+ raised Vec<str>
+ eff, decl_eff, drop_eff, loop_d, trust_n uint
+ report, in_fp, old_sil, need_rep, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, in_probe bool
+ ret_lid uint
+ cg_head, eff_head Vec<uint>
+ cg_edges Vec<CgEdge>
+ eff_edges Vec<EffEdge>
+ cg_seen, eff_seen map.U64Map
+
+FnCtx.push_scope(): depth++
+
+FnCtx.pop_scope():
+ while scopes.len > 0 && scopes[scopes.len - 1].depth == depth: scopes.truncate(scopes.len - 1)
+ while withs.len > 0 && withs[withs.len - 1].depth == depth: withs.truncate(withs.len - 1)
+ if depth > 0: depth--
+
+FnCtx.define_c(nm str, ty uint, ic bool) uint uses alloc { lid = next_lid; next_lid++; scopes.push(ScopeVar{=name=nm ty lid depth is_const=ic}); lid }
+
+FnCtx.define(nm str, ty uint) uint uses alloc: define_c(nm, ty, false)
+
+FnCtx.lookup(nm str) uint:
+ i = scopes.len; nlen = nm.len
+ b0 = if nlen > 0: nm[0] else: 0
+ b1 = if nlen > 1: nm[1] else: 0
+ while i > 0:
+  i--; sv = &scopes[i]; sn = sv.name
+  if sn.len == nlen && (nlen == 0 || (sn[0] == b0 && (nlen == 1 || (sn[1] == b1 && (nlen == 2 || sn == nm))))): return i
+ NO
+
+FnCtx.add_err(tg str) uses alloc:
+ if tg.len == 0: return
+ for i..raised.len { if raised[i] == tg { return } }
+ raised.push(tg)
+
+FnCtx.record_caller(callee uint) uses alloc mem:
+ if !in_fp || !report || fn_id == NO: return
+ k = (callee << 32) | fn_id
+ if cg_seen.has(k): return
+ cg_seen.set(k, 1)
+ while cg_head.len <= callee: cg_head.push(NO)
+ ei = cg_edges.len; cg_edges.push(CgEdge{caller=fn_id next=cg_head[callee]}); cg_head[callee] = ei
+
+FnCtx.record_call(callee uint,drop bool=false) uses alloc mem:
+ record_caller(callee)
+ if !in_fp || !report || fn_id == NO: return
+ k = (fn_id << 34) | (callee << 2) | ((drop as uint)<<1) | (in_trust as uint)
+ if eff_seen.has(k): return
+ eff_seen.set(k, 1)
+ while eff_head.len <= fn_id: eff_head.push(NO)
+ ni = eff_edges.len; eff_edges.push(EffEdge{=callee next=eff_head[fn_id] in_trust drop}); eff_head[fn_id] = ni
+
+FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
+ fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
+ scopes.len = 0; depth = 0; withs.len = 0
+ next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false
+ raised.len = 0; eff = 0; drop_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO
+ in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; trust_n = 0
+
+FnCtx.close() uses alloc:
+ scopes.close(); withs.close(); raised.close()
+ cg_head.close(); cg_edges.close(); eff_head.close(); eff_edges.close(); cg_seen.close(); eff_seen.close()
+
+check(ctx *Ctx) Sema uses alloc mem io: check_ex(ctx,false,false,false,0)
+check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint) Sema uses alloc mem io:
+ sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit)
+ sm.ty_flags.close(); sm.mod_has_enum.close(); sm.fn_mdepth.close(); sm.st_mdepth.close(); sm.en_mdepth.close(); sm.mono_rep.close(); sm.lam_map.close(); sm.tup_map.close()
+ sm
+
+check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint) uses alloc mem io:
+ coll.reg_mods(sm); coll.reg_shells(sm); coll.resolve_aliases(sm)
+ pending = layout.resolve(sm)
+ _=coll.step_types(sm, true, false); _=coll.step_mono_types(sm, true); ms0 = sm.structs.len; me0 = sm.enums.len
+ _=coll.step_consts(sm, true); coll.reg_vals_fns(sm); imports.validate_imports(sm); sm.sync_tables()
+ fc = _new_fctx(sm)
+ dirty = vec.with_cap<byte>(fc.sm.fns.len); saw_diag = vec.with_cap<byte>(fc.sm.fns.len)
+ for _i..fc.sm.fns.len { dirty.push(1); saw_diag.push(0) }
+ has_inf_g = false
+ for gi..fc.sm.globals.len { if fc.sm.globals[gi].ty_inf && fc.sm.globals[gi].val != NO { has_inf_g = true } }
+ old_sil = fc.sm.ctx.silent; fc.old_sil = old_sil; fc.sm.ctx.silent = true; fc.in_fp = true; mr0 = fc.sm.mono_rep.len
+ for pass..16:
+  pf = fc.sm.fns.len; ps = fc.sm.structs.len
+  chg = false
+  if coll.step_mono_types(fc.sm, false):
+   chg = true
+   for di..dirty.len: dirty[di] = 1
+  if pass == 0 || has_inf_g:
+   gchg = false
+   for gi..fc.sm.globals.len:
+    g = fc.sm.globals[gi]
+    if g.val != NO && (pass == 0 || g.ty_inf):
+     gt = _check_global(&fc, gi, false)
+     if g.ty_inf && gt != T_ERR && gt != T_VOID && gt != fc.sm.globals[gi].ty:
+      fc.sm.globals[gi].ty = gt; gchg = true; chg = true
+   if gchg:
+    for di..dirty.len: dirty[di] = 1
+  if pass == 0: _check_externs(&fc, false)
+  fi = 0
+  while fi < fc.sm.fns.len:
+   while dirty.len < fc.sm.fns.len: dirty.push(1)
+   while saw_diag.len < fc.sm.fns.len: saw_diag.push(0)
+   if dirty[fi] != 0:
+    dirty[fi] = 0; pe = fc.sm.ctx.errs; d0 = fc.sm.ctx.diags.len; fc.sm.mono_limit_hit = false
+    if _check_fn(&fc, fi):
+     chg = true
+     if fi < fc.cg_head.len:
+      ei = fc.cg_head[fi]
+      while ei != NO { ed = fc.cg_edges[ei]; while dirty.len <= ed.caller { dirty.push(1) }; dirty[ed.caller] = 1; ei = ed.next }
+    nd = fc.sm.ctx.diags.len - d0; se = (fc.sm.ctx.errs - pe) - nd
+    saw_diag[fi] = if fc.need_rep || se > 0 || fc.sm.mono_limit_hit: 1 else: 0
+    fc.sm.ctx.errs = pe + nd
+   fi++
+  if fc.sm.fns.len > pf || fc.sm.structs.len > ps: chg = true
+  if !chg: break
+ any_mono = fc.sm.mono_rep.len > mr0
+ if any_mono: clear_u64map(&fc.sm.mono_rep)
+ fc.in_fp = false; fc.sm.ctx.silent = old_sil
+ propagate_effects(&fc); _=coll.step_mono_se(fc.sm, ms0, me0, true); ms0 = fc.sm.structs.len; me0 = fc.sm.enums.len
+ for gi..fc.sm.globals.len:
+  if fc.sm.globals[gi].val != NO:
+   _=_check_global(&fc, gi, true)
+   if freestanding: check_glob_fs(fc.sm, gi, fc.eff, fc.called_extern)
+ _check_externs(&fc, true)
+ fi = 0
+ while fi < fc.sm.fns.len:
+  if any_mono || fi >= saw_diag.len || saw_diag[fi] != 0: _=_check_fn(&fc, fi)
+  else:
+   f = fc.sm.fns[fi]
+   if !f.is_priv && !f.is_test { ec = if f.is_mono: f.inf_eff & (~f.drop_eff) else: f.inf_eff; miss = (ec & (~f.decl_eff)) & EFF_ENF; if miss != 0: _report_miss_eff(fc.sm, fi, miss) }
+  fi++
+ _=coll.step_mono_se(fc.sm, ms0, me0, true)
+ if layout.valid(fc.sm, pending):
+  safety.check_safety_cg(fc.sm, &fc.cg_head, &fc.cg_edges, warn_leaks, freestanding); safety_stack.check_stack_limit(fc.sm, has_sl, stack_limit)
+ dirty.close(); saw_diag.close(); fc.close()
+
+_new_fctx(sm *Sema) FnCtx uses alloc mem:
+ nf = sm.fns.len; cap_m = if nf > 64: nf * 4 else: 0
+ FnCtx{=sm fn_id=NO recv=NO scopes=vec.with_cap<ScopeVar>(32) inf_ret=T_VOID ret_lid=NO
+  cg_head=vec.with_cap<uint>(nf) eff_head=vec.with_cap<uint>(nf)
+  cg_edges=vec.with_cap<CgEdge>(cap_m) eff_edges=vec.with_cap<EffEdge>(cap_m)
+  cg_seen=map.u64_with_cap(cap_m) eff_seen=map.u64_with_cap(cap_m)}
+
+_check_externs(fc *FnCtx, rep bool):
+ sm = fc.sm
+ for xi..sm.externs.len:
+  ex = sm.externs[xi]
+  if ex.req_n == 0 && ex.ens_n == 0: continue
+  if sm.einfo.len < sm.ctx.exprs.len || sm.sinfo.len < sm.ctx.stmts.len: sm.sync_tables()
+  fc._reset(NO, ex.module, NO, 0, 0, rep)
+  for j..ex.par_n: _=fc.define(sm.ctx.params[ex.ast_par_s + j].name, sm.tids[ex.par_s + j])
+  for j..ex.req_n: _=check_cond(fc, sm.ctx.ids[ex.req_s + j])
+  if ex.ens_n > 0 && ex.ret != T_VOID: _=fc.define("ret", ex.ret)
+  for j..ex.ens_n: _=check_cond(fc, sm.ctx.ids[ex.ens_s + j])
+
+_check_invs(fc *FnCtx, st Stmt):
+ for ii..st.f: _=check_cond(fc, fc.sm.ctx.ids[st.e + ii])
+
+_check_global(fc *FnCtx, gi uint, rep bool) uint:
+ sm = fc.sm
+ g = sm.globals[gi]
+ if sm.einfo.len < sm.ctx.exprs.len || sm.sinfo.len < sm.ctx.stmts.len: sm.sync_tables()
+ fc._reset(NO, g.module, NO, 0, 0, rep)
+ t = cexpr.check_expr(fc, g.val, if g.ty_inf: NO else: g.ty)
+ if !g.ty_inf: _=ccall.check_iface_box(fc, g.val, t, g.ty, g.file, g.line, g.col)
+ if rep && (fc.eff & EFF_ENF) != 0 { g2 = sm.globals.ptr[gi]; err_code(sm.ctx, "E105", g2.file, g2.line, g2.col, trust { pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "global '", g2.name, "' initializer cannot perform effect(s): "), fmt_eff(&sm.ctx.sp, fc.eff & EFF_ENF)) }) }
+ t
+
+_report_miss_errs(sm *Sema, fid uint, raised *Vec<str>):
+ f = sm.fns[fid]; sb = str.buf_with_cap(32)
+ for i..raised.len:
+  tg = raised[i]; ok = false
+  for j..f.exp_e_n:
+   if sm.strs[f.exp_e_s + j] == tg { ok = true; break }
+  if !ok { if sb.len > 0: sb.push_byte('|'); sb.push(tg) }
+ if sb.len == 0 { sb.close(); return }
+ ms = sm.ctx.sp.take(&sb)
+ msg = pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' raises undeclared error(s): "), ms)
+ if f.decl!=0:
+  fd=sm.ctx.fndecls[(f.decl as uint)-1]
+  if fd.es_n>0:
+   use excluded=mono.resolve_err_set(sm,f.module,fd.es_s,fd.es_n,0,0)
+   for i..excluded.len:
+    for j..raised.len:
+     if excluded[i]==raised[j] { err_code(sm.ctx,"E104",f.file,f.line,f.col,msg); return }
+  err_fix_at(sm.ctx,"E104",f.file,f.line,f.col,msg,FX_ADD_ERR,fd.err_at as uint,ms)
+ else: err_code(sm.ctx,"E104",f.file,f.line,f.col,msg)
+
+_report_miss_eff(sm *Sema, fid uint, miss uint):
+ f = sm.fns[fid]; ms = fmt_eff(&sm.ctx.sp, miss)
+ msg = pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' performs undeclared effect(s): "), ms)
+ if f.decl==0 { err_code(sm.ctx,"E105",f.file,f.line,f.col,msg); return }
+ fd=&sm.ctx.fndecls[(f.decl as uint)-1]
+ fk=if fd.eff_at==fd.err_at: FX_ADD_EFF else: FX_MORE_EFF
+ err_fix_at(sm.ctx,"E105",f.file,f.line,f.col,msg,fk,fd.eff_at as uint,ms)
+
+_check_fn(fc *FnCtx, fid uint) bool:
+ sm = fc.sm; prev_md = sm.mono_depth; sm.mono_depth = sm.fn_mdepth.get(fid) ?? 0
+ if sm.einfo.len < sm.ctx.exprs.len || sm.sinfo.len < sm.ctx.stmts.len: sm.sync_tables()
+ f = sm.fns[fid]
+ fc._reset(fid, f.module, f.recv, f.sub_s, f.sub_n, true); fc.decl_eff = f.decl_eff; fc.cap_s = f.cap_s; fc.cap_n = f.cap_n
+ for i..f.par_n:
+  pr = sm.fparams[f.par_s + i]
+  lid = fc.define(pr.name, pr.ty)
+  if pr.use_fields:
+   sid = sm.struct_of(pr.ty)
+   if sid != NO: fc.withs.push(WithVar{=lid sid is_ptr=sm.is_ptr(pr.ty)})
+ for i..f.req_n:
+  _=check_cond(fc, sm.ctx.ids[f.req_s + i])
+ fc.in_inf_ret_tail = f.ret_inf
+ tail = check_block(fc, f.body_s, f.body_n, if f.ret_inf: NO else: f.ret)
+ fc.in_inf_ret_tail = false
+ chg = false
+ if f.ret_inf:
+  if tail != T_VOID && tail != T_ERR:
+   merge_inf_ret(fc, tail, f.body_s, f.body_n, f.file, f.line, f.col)
+  if fc.has_inf && fc.inf_ret != T_ERR && fc.inf_ret != sm.fns[fid].ret { sm.fns[fid].ret = fc.inf_ret; chg = true }
+  if sm.fns[fid].ret != T_VOID: safety_chk.check_nonnull_fn_ret(sm, fid, sm.fns[fid].ret, f.body_s, f.body_n, f.file, f.line, f.col)
+ elif f.ret != T_VOID: safety_chk.check_fn_tail(fc, fid, f.ret, tail, f.body_s, f.body_n, f.file, f.line, f.col)
+ fr = sm.fns[fid].ret
+ if f.ens_n > 0 && fr != T_VOID:
+  fc.ret_lid = fc.define("ret", fr)
+ for i..f.ens_n:
+  _=check_cond(fc, sm.ctx.ids[f.ens_s + i])
+ sm.fns[fid].inf_eff = fc.eff | fc.drop_eff
+ sm.fns[fid].drop_eff = fc.drop_eff & (~(fc.eff|f.decl_eff))
+ if fc.raised.len > 1: pool.sort_strs(&fc.raised)
+ if !f.has_err_exp && !f.is_test:
+  if fc.raised.len > 0 && !sm.fns[fid].fallible:
+   sm.fns[fid].fallible = true; chg = true
+  cur = sm.fns[fid]
+  ed = cur.err_n != fc.raised.len
+  if !ed:
+   for i..fc.raised.len:
+    if sm.strs[cur.err_s + i] != fc.raised[i] { ed = true; break }
+  if ed:
+   es = sm.strs.len
+   for i..fc.raised.len: sm.strs.push(fc.raised[i])
+   sm.fns[fid].err_s = es; sm.fns[fid].err_n = fc.raised.len
+   chg = true
+ elif f.has_err_exp:
+  if fc.in_fp { if safety_chk.has_miss_err(sm, fid, &fc.raised) { fc.need_rep = true } }
+  else: _report_miss_errs(sm, fid, &fc.raised)
+ if !fc.in_fp && !f.is_priv && !f.is_test:
+  miss = (fc.eff & (~f.decl_eff)) & EFF_ENF
+  if miss != 0: _report_miss_eff(sm, fid, miss)
+ if fc.has_trust && !sm.fns.ptr[fid].has_trust: sm.fns.ptr[fid].has_trust = true
+ sm.fns.ptr[fid].has_arena_trust = fc.has_arena_trust; sm.fns.ptr[fid].trust_n = fc.trust_n; sm.fns.ptr[fid].nlocals = fc.next_lid; sm.fns.ptr[fid].ret_lid = fc.ret_lid
+ sm.mono_depth = prev_md
+ chg
+
+check_trust(fc *FnCtx, s, n, tail_exp uint, is_arena bool) uint uses alloc mem io:
+ pe = fc.eff; pt = fc.in_trust; fc.eff = 0; fc.in_trust = true; fc.has_trust = true; fc.trust_n++
+ if is_arena: fc.has_arena_trust = true
+ fc.push_scope(); res = check_block(fc, s, n, tail_exp); fc.pop_scope()
+ fc.eff = pe | (fc.eff & (~EFF_MEM)); fc.in_trust = pt; res
+
+check_block(fc *FnCtx, s uint, n uint, tail_exp uint) uint uses alloc mem io:
+ sw = fc.withs.len; si = fc.in_inf_ret_tail; last = T_VOID
+ for i..n:
+  it = i + 1 == n; fc.in_inf_ret_tail = si && it
+  last = check_stmt(fc, fc.sm.ctx.ids[s + i], if it: tail_exp else: NO)
+ fc.in_inf_ret_tail = si; fc.withs.len = sw; last
+
+check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
+ ctx = fc.sm.ctx; k = ctx.stmts[sid].kind
+ if k == SK_EXPR:
+  sa = ctx.stmts[sid].a
+  t = cexpr.check_expr_m(fc, sa, tail_exp, if tail_exp == NO && !fc.in_inf_ret_tail: 8 else: 0)
+  if tail_exp != NO && t != T_VOID && t != T_ERR: return ccall.check_iface_box(fc, sa, t, tail_exp, ctx.stmts[sid].file, ctx.stmts[sid].line, ctx.stmts[sid].col)
+  return t
+ if k == SK_IF: return check_if(fc, ctx.stmts[sid].a, tail_exp, false)
+ if k == SK_RETURN { _check_ret(fc, ctx.stmts[sid].a, ctx.stmts[sid].file, ctx.stmts[sid].line, ctx.stmts[sid].col); return T_VOID }
+ st = ctx.stmts[sid]
+ if k == SK_DECL:
+  vt = mono.resolve_ty(fc.sm, fc.module, st.a, fc.sub_s, fc.sub_n, st.file, st.line, st.col, fc.report)
+  if st.b != NO:
+   et = cexpr.check_expr(fc, st.b, vt)
+   _=ccall.check_iface_box(fc, st.b, et, vt, st.file, st.line, st.col)
+  elif safety_chk.has_no_empty_std(fc.sm, fc.module, vt, 0): fc.eff |= EFF_MEM
+  vid = fc.define(st.s, vt); fc.sm.sinfo[sid].var_id = vid
+  fc.sm.sinfo[sid].var_ty = vt
+  return T_VOID
+ if k == SK_ASSIGN { _check_assign(fc, sid, st); return T_VOID }
+ if k == SK_INCDEC:
+  tt = cexpr.check_expr(fc, st.a, NO); safety_chk.check_std_field_write(fc, st.a)
+  if fc.sm.is_ptr(tt): fc.eff |= EFF_MEM
+  if fc.report && is_const_lval(fc, st.a): err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, "cannot mutate constant")
+  return T_VOID
+ if k == SK_GUARD: _=check_cond(fc, st.a)
+ if k == SK_FAIL || (k == SK_GUARD && st.b == GK_FAIL):
+  if fc.in_defer && fc.report: err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "'fail' cannot exit a 'defer' block")
+  fc.add_err(st.s)
+  return T_VOID
+ if k == SK_GUARD && st.b == GK_RETURN { _check_ret(fc, st.c, st.file, st.line, st.col); return T_VOID }
+ if k == SK_BREAK || k == SK_CONT || k == SK_GUARD:
+  if fc.report && fc.loop_d == 0:
+   err_code(fc.sm.ctx, if fc.in_defer: "E116" else: "E119", st.file, st.line, st.col, if fc.in_defer: "'break'/'continue' cannot exit a 'defer' block" else: "'break'/'continue' used outside of a loop")
+  return T_VOID
+ if k == SK_WHILE:
+  ct = check_cond(fc, st.a, st.s)
+  fc.push_scope()
+  if st.flag { bt = fc.sm.unwrap_opt(ct); vid = fc.define(st.s, bt); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = bt }
+  _check_invs(fc, st); fc.loop_d++; _=check_block(fc, st.b, st.c, NO); fc.loop_d--; fc.pop_scope()
+  return T_VOID
+ if k == SK_FOR_RANGE:
+  _=cexpr.check_expr(fc, st.a, T_U64); _=cexpr.check_expr(fc, st.b, T_U64)
+  fc.push_scope()
+  vid = fc.define_c(st.s, T_U64, true); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = T_U64
+  _check_invs(fc, st); fc.loop_d++; _=check_block(fc, st.c, st.d, NO); fc.loop_d--; fc.pop_scope()
+  return T_VOID
+ if k == SK_FOR_ITER:
+  it = cexpr.check_expr(fc, st.a, NO); et = fc.sm.vec_buf_elem(it); if et == NO: et = fc.sm.elem_ty(it)
+  if et == NO: et = T_U64
+  fc.push_scope()
+  if st.flag { v2 = fc.define_c(st.s2, T_U64, true); fc.sm.sinfo[sid].var2_id = v2 }
+  vid = fc.define_c(st.s, et, true); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = et
+  if st.b != NO: _=check_cond(fc, st.b)
+  _check_invs(fc, st); fc.loop_d++; _=check_block(fc, st.c, st.d, NO); fc.loop_d--; fc.pop_scope()
+  return T_VOID
+ if k == SK_TRUST: return check_trust(fc, st.a, st.b, tail_exp, st.flag)
+ if k == SK_MATCH: return check_match(fc, st.a, st.b, st.c, tail_exp, false)
+ if k == SK_DEFER:
+  sl = fc.loop_d; sd = fc.in_defer; fc.loop_d = 0; fc.in_defer = true
+  fc.push_scope(); _=check_block(fc, st.a, st.b, NO); fc.pop_scope()
+  fc.loop_d = sl; fc.in_defer = sd
+  return T_VOID
+ if k == SK_WITH:
+  et = cexpr.check_expr(fc, st.a, NO)
+  st_id = fc.sm.struct_of(et)
+  if st_id != NO:
+   lid = fc.define("__w", et)
+   ip = fc.sm.is_ptr(et)
+   fc.withs.push(WithVar{=lid sid=st_id is_ptr=ip depth=fc.depth})
+   fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = et
+   fc.sm.sinfo[sid].extra = st_id; fc.sm.sinfo[sid].flag = ip
+  return T_VOID
+ if k == SK_UNPACK { lambda.check_unpack(fc, sid, st); return T_VOID }
+ if k == SK_USE:
+  vt = cexpr.check_expr(fc, st.a, NO)
+  lid = fc.define(st.s, vt)
+  fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = vt
+  inn = if fc.sm.is_ptr(vt): fc.sm.tys[vt].a else: vt
+  cf = lambda.lookup_close_fn(fc, inn, st.file, st.line, st.col)
+  if cf != NO:
+   if fc.report && fc.sm.is_const_ptr(vt): err_code(ctx,"E114",st.file,st.line,st.col,"'use' cannot close through a const pointer")
+   lambda.apply_close(fc,cf,st.file,st.line,st.col,false)
+  fc.sm.sinfo[sid].extra = cf; fc.sm.sinfo[sid].flag = fc.sm.is_ptr(vt)
+  return T_VOID
+ T_VOID
+
+_check_ret(fc *FnCtx, eid, fi, ln, col uint):
+ if fc.in_defer && fc.report: err_code(fc.sm.ctx, "E116", fi, ln, col, "'return' is not allowed inside a 'defer' block")
+ if fc.fn_id == NO: return
+ f = fc.sm.fns[fc.fn_id]
+ if eid == NO:
+  if fc.report && !f.ret_inf && f.ret != T_VOID && f.ret != T_ERR: err_code(fc.sm.ctx, "E116", f.file, f.line, f.col, "missing return value")
+  return
+ exp = if f.ret_inf: NO else: f.ret
+ vt = cexpr.check_expr(fc, eid, exp); ex = fc.sm.ctx.exprs[eid]
+ if exp != NO: _=ccall.check_iface_box(fc, eid, vt, exp, ex.file, ex.line, ex.col)
+ if f.ret_inf && vt != T_ERR: merge_inf_ret_e(fc, vt, eid, ex.file, ex.line, ex.col)
+
+_check_assign(fc *FnCtx, sid uint, st Stmt):
+ fc.sm.sinfo[sid].is_new = false
+ if st.b == AO_DIV || st.b == AO_REM: fc.eff |= EFF_DIV
+ te = fc.sm.ctx.exprs[st.a]
+ if te.kind == EK_IDENT:
+  if te.s == "_" { _=cexpr.check_expr_m(fc, st.c, NO, 4); return }
+  idx = fc.lookup(te.s)
+  tt = NO
+  if idx != NO:
+   sv = fc.scopes[idx]; tt = sv.ty
+   if fc.report && sv.is_const: err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, pool.join3(&fc.sm.ctx.sp, "cannot assign to loop variable '", te.s, "'"))
+   fc.sm.einfo[st.a].rk = RK_LOCAL; fc.sm.einfo[st.a].r1 = sv.lid
+  elif fc.cap_n > 0 && closure.lookup_capture(fc, te.s) != NO:
+   ci = closure.lookup_capture(fc, te.s); cp = fc.sm.caps[fc.cap_s + ci]; tt = cp.ty
+   if fc.report && cp.is_const: err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, pool.join3(&fc.sm.ctx.sp, "cannot assign to immutable captured variable '", te.s, "'"))
+   fc.sm.einfo[st.a].rk = RK_CAPTURE; fc.sm.einfo[st.a].r1 = ci; fc.sm.einfo[st.a].r2 = if cp.is_self: 1 else: 0
+  else:
+   kb byte[128]; wi = cexpr.find_with_field(fc, te.s)
+   if wi != NO:
+    wv = fc.withs[wi]; fi = fc.sm.field_idx(wv.sid, te.s)
+    tt = fc.sm.sfields[fc.sm.structs[wv.sid].f_s + fi].ty
+    safety_chk.check_std_ptr_field(fc, wv.sid, tt)
+    if safety_chk.is_foreign_std_invariant(fc.sm, fc.module, wv.sid): fc.eff |= EFF_MEM
+    fc.sm.einfo[st.a].rk = RK_WITH_FIELD; fc.sm.einfo[st.a].r1 = wv.lid
+    fc.sm.einfo[st.a].r2 = fi; fc.sm.einfo[st.a].r3 = if wv.is_ptr: 1 else: 0
+    fc.sm.einfo[st.a].r4 = wv.sid
+   elif fc.recv != NO && fc.recv < RECV_ENUM && fc.sm.field_idx(fc.recv, te.s) != NO:
+    fi = fc.sm.field_idx(fc.recv, te.s)
+    tt = fc.sm.sfields[fc.sm.structs[fc.recv].f_s + fi].ty
+    fc.sm.einfo[st.a].rk = RK_SELF_FIELD; fc.sm.einfo[st.a].r1 = fc.recv; fc.sm.einfo[st.a].r2 = fi
+   elif gid = fc.sm.glob_map.get(pool.key_mi_buf(kb, fc.module, te.s, &fc.sm.ctx.sp)):
+    fc.eff |= EFF_MEM; tt = fc.sm.globals[gid].ty
+    fc.sm.einfo[st.a].rk = RK_GLOBAL; fc.sm.einfo[st.a].r1 = gid
+   elif imports.check_assign_sym(fc, st, te.s, &tt):
+    if tt == T_ERR { _=cexpr.check_expr(fc, st.c, NO); return }
+   else:
+    if st.b != AO_SET:
+     if fc.report: err_code(fc.sm.ctx, "E108", st.file, st.line, st.col, pool.join3(&fc.sm.ctx.sp, "undeclared '", te.s, "'"))
+     _=cexpr.check_expr(fc, st.c, NO)
+     return
+    vt = cexpr.check_expr(fc, st.c, NO)
+    lid = fc.define(te.s, vt)
+    fc.sm.einfo[st.a].ty = vt; fc.sm.einfo[st.a].rk = RK_LOCAL; fc.sm.einfo[st.a].r1 = lid
+    fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = vt; fc.sm.sinfo[sid].is_new = true
+    return
+  fc.sm.einfo[st.a].ty = tt
+  check_ptr_assign(fc, tt, st.b, st.file, st.line, st.col)
+  safety_chk.check_assign_rhs(fc, tt, st.b, st.c, st.file, st.line, st.col)
+  return
+ tt = cexpr.check_expr(fc, st.a, NO); safety_chk.check_std_field_write(fc, st.a)
+ check_ptr_assign(fc, tt, st.b, st.file, st.line, st.col)
+ if fc.report && is_const_lval(fc, st.a): err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, "cannot mutate constant")
+ safety_chk.check_assign_rhs(fc, tt, st.b, st.c, st.file, st.line, st.col)
+
+check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io:
+ d = fc.sm.ctx.ifs[id]; ct = check_cond(fc, d.cond, d.bind, tail_exp)
+ fc.push_scope()
+ if d.has_bind { bt = fc.sm.unwrap_opt(ct); vid = fc.define(d.bind, bt); fc.sm.if_var[id] = vid; fc.sm.if_ty[id] = bt }
+ sv = is_expr || (tail_exp != NO && tail_exp != T_VOID); rc = sv || fc.in_inf_ret_tail
+ res = safety_chk.arm_init(fc.sm, check_block(fc, d.th_s, d.th_n, tail_exp), d.th_s, d.th_n); fc.pop_scope()
+ for i..d.el_n:
+  eid = d.el_s + i; el = fc.sm.ctx.elifs[eid]; ect = check_cond(fc, el.cond, el.bind)
+  fc.push_scope()
+  if el.has_bind { bt = fc.sm.unwrap_opt(ect); vid = fc.define(el.bind, bt); fc.sm.elif_var[eid] = vid; fc.sm.elif_ty[eid] = bt }
+  eexp = if tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: NO
+  et = check_block(fc, el.b_s, el.b_n, eexp); fc.pop_scope()
+  cex = fc.sm.ctx.exprs[el.cond]; res = safety_chk.unify_arm(fc, res, et, el.b_s, el.b_n, rc, sv, cex.file, cex.line, cex.col)
+ if d.eb_n == 0:
+  if fc.report && is_expr && has_nonnull_default0(fc.sm, res.ty) { cex0 = fc.sm.ctx.exprs[d.cond]; err_code(fc.sm.ctx, "E116", cex0.file, cex0.line, cex0.col, "missing 'else' branch producing non-null type") }
+  return T_VOID
+ fc.push_scope()
+ eexp = if tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: NO
+ ebt = check_block(fc, d.eb_s, d.eb_n, eexp); fc.pop_scope()
+ cex0 = fc.sm.ctx.exprs[d.cond]; safety_chk.unify_arm(fc, res, ebt, d.eb_s, d.eb_n, rc, sv, cex0.file, cex0.line, cex0.col).ty
+
+check_match(fc *FnCtx, scrut uint, a_s uint, a_n uint, tail_exp uint, is_expr bool) uint uses alloc mem io:
+ st = cexpr.check_expr(fc, scrut, NO); res = safety_chk.ArmRes{ty=T_VOID}
+ if st != NO && st != T_ERR && fc.sm.is_ptr(st) && fc.sm.tys[fc.sm.tys[st].a].kind == K_ENUM: st = fc.sm.tys[st].a
+ sv = is_expr || (tail_exp != NO && tail_exp != T_VOID); rc = sv || fc.in_inf_ret_tail
+ for i..a_n:
+  ar = fc.sm.ctx.arms[a_s + i]; fc.push_scope()
+  patterns.check_arm(fc, st, ar, fc.sm.ctx.exprs[scrut].file)
+  eexp = if tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: NO
+  at = check_block(fc, ar.b_s, ar.b_n, eexp); fc.pop_scope()
+  res = if i == 0: safety_chk.arm_init(fc.sm, at, ar.b_s, ar.b_n) else: safety_chk.unify_arm(fc, res, at, ar.b_s, ar.b_n, rc, sv, fc.sm.ctx.exprs[scrut].file, ar.line, ar.col)
+ rt = if tail_exp != NO: tail_exp else: res.ty
+ if fc.report && rc && has_nonnull_default0(fc.sm, rt) && !match_is_exhaustive(fc.sm, st, a_s, a_n):
+  sex = fc.sm.ctx.exprs[scrut]; err_code(fc.sm.ctx, "E116", sex.file, sex.line, sex.col, "non-exhaustive match producing non-null type")
+ res.ty

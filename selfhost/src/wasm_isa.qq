@@ -1,0 +1,95 @@
+/// On-demand WASM32 software helpers for `crc32_u8/u32/u64` and `bswap32/bswap64`.
+
+import wasm_enc.*
+/// `(crc: i64, val: i64, bits: i32) -> i64` (IEEE 802.3 reflected polynomial `0xedb88320`).
+emit_crc32(sec *Buf) uses alloc mem:
+ b = str.buf_with_cap(64); b.push_byte(0)
+ lget(&b, 0); i64c(&b, 0xffffffff); op(&b, I64_AND)
+ lget(&b, 1); op(&b, I64_XOR); lset(&b, 0)
+ op(&b, BLOCK); op(&b, VOID)
+ op(&b, LOOP); op(&b, VOID)
+ lget(&b, 2); op(&b, I32_EQZ); br_if(&b, 1)
+ lget(&b, 0); i64c(&b, 1); op(&b, I64_SHR_U)
+ i64c(&b, 0); i64c(&b, 0xedb88320)
+ lget(&b, 0); i64c(&b, 1); op(&b, I64_AND)
+ op(&b, I64_EQZ); op(&b, SELECT)
+ op(&b, I64_XOR); lset(&b, 0)
+ lget(&b, 2); i32c(&b, 1 as int); op(&b, I32_SUB); lset(&b, 2)
+ br(&b, 0); op(&b, END); op(&b, END)
+ lget(&b, 0); i64c(&b, 0xffffffff); op(&b, I64_AND)
+ op(&b, END); put_body(sec, &b); b.close()
+
+/// `(x: i64) -> i64` byte-swap (callers shift right by 32 for `bswap32`).
+emit_bswap64(sec *Buf) uses alloc mem:
+ // locals: 1: res (i64), 2: i (i32)
+ b = str.buf_with_cap(64); b.push_byte(2)
+ b.push_byte(1); b.push_byte(I64 as byte)
+ b.push_byte(1); b.push_byte(I32 as byte)
+ i32c(&b, 8 as int); lset(&b, 2)
+ op(&b, LOOP); op(&b, VOID)
+ lget(&b, 1); i64c(&b, 8); op(&b, I64_SHL)
+ lget(&b, 0); i64c(&b, 0xff); op(&b, I64_AND)
+ op(&b, I64_OR); lset(&b, 1)
+ lget(&b, 0); i64c(&b, 8); op(&b, I64_SHR_U); lset(&b, 0)
+ lget(&b, 2); i32c(&b, 1 as int); op(&b, I32_SUB)
+ ltee(&b, 2); br_if(&b, 0); op(&b, END)
+ lget(&b, 1); op(&b, END); put_body(sec, &b); b.close()
+
+_rotr(b *Buf, loc uint, n int) uses alloc { lget(b, loc); i32c(b, n); op(b, 0x78) }
+
+/// `(st: i32, blk: i32)` FIPS 180-4 SHA-256 single-block compression using LE `K[64]` at `k_base`.
+emit_sha256_block(sec *Buf, k_base uint) uses alloc mem:
+ // locals: 2=W, 3=I, 4=T1, 5=T2, 6..13=A..H
+ b = str.buf_with_cap(512); b.push_byte(1); b.push_byte(12); b.push_byte(I32 as byte)
+ gget(&b, GLOB_SP); i32c(&b, 256 as int); op(&b, 0x6b); ltee(&b, 2); gset(&b, GLOB_SP)
+ // Load w[0..16] big-endian from blk (align=0, copies before updating st).
+ op(&b, 0x03); op(&b, VOID)
+ lget(&b, 2); lget(&b, 3); op(&b, 0x6a)
+ lget(&b, 1); lget(&b, 3); op(&b, 0x6a); ltee(&b, 4)
+ mem_op(&b, 0x2d, 0, 0); i32c(&b, 24 as int); op(&b, 0x74)
+ lget(&b, 4); mem_op(&b, 0x2d, 0, 1); i32c(&b, 16 as int); op(&b, 0x74); op(&b, 0x72)
+ lget(&b, 4); mem_op(&b, 0x2d, 0, 2); i32c(&b, 8 as int); op(&b, 0x74); op(&b, 0x72)
+ lget(&b, 4); mem_op(&b, 0x2d, 0, 3); op(&b, 0x72)
+ mem_op(&b, 0x36, 0, 0)
+ lget(&b, 3); i32c(&b, 4 as int); op(&b, 0x6a); ltee(&b, 3)
+ i32c(&b, 64 as int); op(&b, 0x49); br_if(&b, 0); op(&b, 0x0b)
+ // Expand w[16..64].
+ i32c(&b, 0 as int); lset(&b, 3)
+ op(&b, 0x03); op(&b, VOID)
+ lget(&b, 2); lget(&b, 3); op(&b, 0x6a); ltee(&b, 4)
+ lget(&b, 4); mem_op(&b, 0x28, 0, 0)
+ lget(&b, 4); mem_op(&b, 0x28, 0, 4); lset(&b, 5)
+ _rotr(&b, 5, 7 as int); _rotr(&b, 5, 18 as int); op(&b, 0x73)
+ lget(&b, 5); i32c(&b, 3 as int); op(&b, 0x76); op(&b, 0x73); op(&b, 0x6a)
+ lget(&b, 4); mem_op(&b, 0x28, 0, 36); op(&b, 0x6a)
+ lget(&b, 4); mem_op(&b, 0x28, 0, 56); lset(&b, 5)
+ _rotr(&b, 5, 17 as int); _rotr(&b, 5, 19 as int); op(&b, 0x73)
+ lget(&b, 5); i32c(&b, 10 as int); op(&b, 0x76); op(&b, 0x73); op(&b, 0x6a)
+ mem_op(&b, 0x36, 0, 64)
+ lget(&b, 3); i32c(&b, 4 as int); op(&b, 0x6a); ltee(&b, 3)
+ i32c(&b, 192 as int); op(&b, 0x49); br_if(&b, 0); op(&b, 0x0b)
+ for j..8 { lget(&b, 0); mem_op(&b, 0x28, 0, j * 4); lset(&b, 6 + j) }
+ // 64 compression rounds.
+ i32c(&b, 0 as int); lset(&b, 3)
+ op(&b, 0x03); op(&b, VOID)
+ lget(&b, 13)
+ _rotr(&b, 10, 6 as int); _rotr(&b, 10, 11 as int); op(&b, 0x73); _rotr(&b, 10, 25 as int); op(&b, 0x73); op(&b, 0x6a)
+ lget(&b, 10); lget(&b, 11); op(&b, 0x71)
+ lget(&b, 10); i32c(&b, -1 as int); op(&b, 0x73); lget(&b, 12); op(&b, 0x71); op(&b, 0x73); op(&b, 0x6a)
+ lget(&b, 3); mem_op(&b, 0x28, 0, k_base); op(&b, 0x6a)
+ lget(&b, 2); lget(&b, 3); op(&b, 0x6a); mem_op(&b, 0x28, 0, 0); op(&b, 0x6a)
+ lset(&b, 4)
+ _rotr(&b, 6, 2 as int); _rotr(&b, 6, 13 as int); op(&b, 0x73); _rotr(&b, 6, 22 as int); op(&b, 0x73)
+ lget(&b, 6); lget(&b, 7); op(&b, 0x71)
+ lget(&b, 6); lget(&b, 8); op(&b, 0x71); op(&b, 0x73)
+ lget(&b, 7); lget(&b, 8); op(&b, 0x71); op(&b, 0x73); op(&b, 0x6a)
+ lset(&b, 5)
+ lget(&b, 12); lset(&b, 13); lget(&b, 11); lset(&b, 12); lget(&b, 10); lset(&b, 11)
+ lget(&b, 9); lget(&b, 4); op(&b, 0x6a); lset(&b, 10)
+ lget(&b, 8); lset(&b, 9); lget(&b, 7); lset(&b, 8); lget(&b, 6); lset(&b, 7)
+ lget(&b, 4); lget(&b, 5); op(&b, 0x6a); lset(&b, 6)
+ lget(&b, 3); i32c(&b, 4 as int); op(&b, 0x6a); ltee(&b, 3)
+ i32c(&b, 256 as int); op(&b, 0x49); br_if(&b, 0); op(&b, 0x0b)
+ for j..8 { lget(&b, 0); lget(&b, 0); mem_op(&b, 0x28, 0, j * 4); lget(&b, 6 + j); op(&b, 0x6a); mem_op(&b, 0x36, 0, j * 4) }
+ lget(&b, 2); i32c(&b, 256 as int); op(&b, 0x6a); gset(&b, GLOB_SP)
+ op(&b, 0x0b); put_body(sec, &b); b.close()

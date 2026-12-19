@@ -1,0 +1,219 @@
+/// Source edits and compact/JSON diagnostic rendering for `qq check`.
+
+import ast.*; import pool.*
+struct FixRes: edits uint, files uint
+
+_can_write(fp str) bool uses io:
+ if fs.path_kind(fp) != fs.PK_FILE: return false
+ fd = open_fd(fp, 2, 0)
+ if fd < (0 as int): return false
+ _ = close_fd(fd as uint)
+ true
+
+_replace(fp,expected,data str) bool:
+ if !_can_write(fp): return false
+ raw=fs.read_all(fp) !_: return false
+ same=raw==expected; pkg_cache.free_str(raw)
+ if !same: return false
+ fs.write_atomic(fp,data) !_: return false
+ true
+
+// Roll back earlier writes only if their contents still match our proposals.
+publish(edits []load.Edit) bool uses alloc mem io:
+ for i..edits.len:
+  e=&edits[i]
+  if _replace(e.path.as_str(),e.before.as_str(),e.after.as_str()): continue
+  j=i
+  while j>0:
+   j--; old=&edits[j]
+   if !_replace(old.path.as_str(),old.after.as_str(),old.before.as_str()) { io.eprint("qq: rollback failed: "); io.eprintln(old.path.as_str()) }
+  return false
+ true
+
+_stage(edits *Vec<load.Edit>,path,before,after str):
+ for i..edits.len:
+  if edits[i].path.as_str()==path { edits[i].after.clear(); edits[i].after.push(after); return }
+ edits.push(load.Edit{str.repeat(path,1) str.repeat(before,1) str.repeat(after,1)})
+
+struct Insert: at, kind, diag uint
+
+// Use original offsets so nested, grouped and multiline calls stay independent.
+_collect(ctx const *Ctx,fi uint,li const *sigs.LineIdx,marks *Vec<Insert>) uint:
+ raw=ctx.files[fi].src; n=0
+ for i..ctx.diags.len:
+  d=&ctx.diags[i]; p=d.fix_at; k=d.fix_kind
+  if d.file!=fi||k==FX_NONE||p==0||p>raw.len: continue
+  if k!=FX_ADD_TRY: marks.push(Insert{p k i})
+  elif raw[p-1]!=')': continue
+  elif p<raw.len&&raw[p]=='[':
+   // Keep ordinary indexing distinct from checked indexing.
+   if d.line==0||d.line>li.nlines||d.col==0: continue
+   start=li.offs[d.line-1]+d.col-1
+   if start>=p: continue
+   marks.push(Insert{start k i}); marks.push(Insert{p k i})
+  else: marks.push(Insert{p k i})
+  n++
+ // Put error tags before a new uses clause at the same position.
+ if marks.len>1: marks.sort_by(|a,b| if a.at==b.at: (b.kind as int)-(a.kind as int) else: (a.at as int)-(b.at as int))
+ n
+
+_append(sb *Buf,ctx const *Ctx,v []Insert):
+ for i..v.len:
+  k=v[i].kind; d=&ctx.diags[v[i].diag]
+  if k==FX_ADD_TRY:
+   raw=ctx.files[d.file].src; p=d.fix_at
+   if v[i].at!=p: sb.push_byte('(')
+   else:
+    sb.push_byte('?')
+    if p<raw.len&&raw[p]=='[': sb.push_byte(')')
+    elif p<raw.len&&raw[p]=='?': sb.push_byte(' ')
+   continue
+  if k==FX_ADD_ERR: sb.push_byte('|')
+  elif k==FX_MORE_EFF||k==FX_ADD_EFF:
+   if k==FX_ADD_EFF&&(i==0||v[i-1].kind!=k): sb.push(" uses ")
+   else: sb.push_byte(' ')
+  sb.push(d.fix_arg)
+
+// Emit non-overlapping byte insertions in descending order for direct replay.
+_preview(sb *Buf,ctx const *Ctx,fp str,v []Insert):
+ use ins=str.buf_new()
+ end=v.len
+ while end>0:
+  j=end-1; p=v[j].at
+  while j>0&&v[j-1].at==p: j--
+  ins.clear(); _append(&ins,ctx,v[j..end])
+  if sb.len>0: sb.push_byte(',')
+  sb.push("{\"file\":"); sigs.push_jstr(sb,fp); sb.push(",\"p\":[")
+  sb.push_u64(p); sb.push_byte(','); sb.push_u64(p)
+  sb.push("],\"s\":"); sigs.push_jstr(sb,ins.as_str()); sb.push_byte('}')
+  end=j
+
+/// Applies structured fixes in `ctx.diags` to requested writable regular files (never `std/` unless explicit).
+apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_json,atomic bool, touched *Vec<Buf>, edits *Vec<load.Edit>, preview *Buf) FixRes uses io alloc mem:
+ use scratch=pool_new(); sp=&scratch
+ res = FixRes{edits=0 files=0}
+ exp = map.str_new()
+ for i..req_files.len:
+  rf = req_files[i]
+  if fs.path_kind(rf) == fs.PK_FILE:
+   cr = pkg_cache.canon(sp, rf)
+   if cr.len > 0: exp.set(cr, 1)
+ mroot = if from_manifest && req_files.len > 0: pkg_cache.canon(sp, str.path_dir(norm_path(sp, req_files[0]))) else: ""
+ for fi..ctx.files.len:
+  fp = ctx.files[fi].path
+  has_fx = false
+  for di..ctx.diags.len:
+   d = ctx.diags[di]
+   if d.file == fi && d.fix_kind != FX_NONE && d.fix_at > 0 { has_fx = true; break }
+  if !has_fx: continue
+  if fs.path_kind(fp) != fs.PK_FILE: continue
+  np = pkg_cache.canon(sp, fp)
+  if np.len == 0: continue
+  is_exp = exp.has(np)
+  if sigs.is_std_path(np) && !is_exp: continue
+  if !is_exp && (!from_manifest || mroot.len == 0 || !pkg_cache.path_within(np, mroot)): continue
+  raw=ctx.files[fi].src
+  li = sigs.build_lines(raw)
+  use marks=vec.new<Insert>()
+  fe=_collect(ctx,fi,&li,&marks)
+  if fe>0:
+   wok=true; v=marks.as_slice()
+   if dry_run&&as_json: _preview(preview,ctx,fp,v)
+   else:
+    use ob=str.buf_with_cap(if dry_run: 128 else: raw.len+fe*4)
+    pos=0; j=0; ln=0
+    while j<v.len:
+     p=v[j].at; k=j+1
+     while k<v.len&&v[k].at==p: k++
+     if dry_run:
+      while ln+1<li.nlines&&li.offs[ln+1]<=p: ln++
+      if ob.len==0: pos=li.offs[ln]
+     ob.push(raw[pos..p]); _append(&ob,ctx,v[j..k]); pos=p; j=k
+     if dry_run:
+      end=li.offs[ln]+sigs.get_line(raw,&li,ln+1).len
+      if j==v.len||v[j].at>end:
+       ob.push(raw[pos..end]); use msg=f"fix {fp}:{ln+1}: {ob.as_str()}"
+       io.println(msg.as_str()); ob.clear()
+    if !dry_run:
+     ob.push(raw[pos..])
+     if atomic: _stage(edits,fp,raw,ob.as_str())
+     else: wok=_replace(fp,raw,ob.as_str())
+   if wok:
+    res.edits += fe
+    seen=false
+    for i..touched.len { if touched[i].as_str()==np { seen=true; break } }
+    if !seen { touched.push(str.repeat(np,1)); res.files++ }
+  li.offs.close()
+ exp.close()
+ res
+
+_fix_str(sb *Buf, kind uint, arg str):
+ sb.push(",\"fix\":\"")
+ sb.push(if kind == FX_ADD_EFF || kind == FX_MORE_EFF: "add_eff:" elif kind == FX_ADD_ERR: "add_err:" else: "add_try:")
+ sigs.push_json_esc(sb, arg); sb.push_byte('"')
+
+check_json(ctx *Ctx,has_err bool,fixed_n uint,ds,preview str,sb *Buf) uses alloc mem:
+ sb.push(if has_err: "{\"ok\":false" else: "{\"ok\":true")
+ if ctx.diags.len > 0 || has_err:
+  sb.push(",\"errors\":[")
+  if ctx.diags.len == 0:
+   sb.push("{\"code\":\"E001\",\"file\":\"<input>\",\"line\":1,\"col\":1,\"msg\":\"lex error\"}")
+  else:
+   for i..ctx.diags.len:
+    if i > 0: sb.push_byte(',')
+    d = ctx.diags[i]
+    fp = if d.file < ctx.files.len: ctx.files[d.file].path else: "<input>"
+    cd = if d.code.len > 0: d.code else: "E100"
+    sb.push("{\"code\":"); sigs.push_jstr(sb, cd)
+    sb.push(",\"file\":"); sigs.push_jstr(sb, fp)
+    sb.push(",\"line\":"); sb.push_u64(d.line); sb.push(",\"col\":"); sb.push_u64(d.col)
+    sb.push(",\"msg\":"); sigs.push_jstr(sb, d.msg)
+    if d.fix_kind != FX_NONE: _fix_str(sb, d.fix_kind, d.fix_arg)
+    elif d.suggest_end>0:
+     sb.push(",\"suggest\":{\"p\":["); sb.push_u64(d.fix_at); sb.push_byte(','); sb.push_u64(d.suggest_end)
+     sb.push("],\"s\":"); sigs.push_jstr(sb,d.fix_arg); sb.push_byte('}')
+    sb.push_byte('}')
+  sb.push_byte(']')
+ if fixed_n > 0 { sb.push(",\"fixed\":"); sb.push_u64(fixed_n) }
+ if preview.len>0 { sb.push(",\"edits\":["); sb.push(preview); sb.push_byte(']') }
+ if ds.len > 0 { sb.push(",\"dead\":"); sigs.push_jstr(sb, str.trim_right(ds)) }
+ sb.push("}\n")
+
+render_check(ctx *Ctx, compact, as_json, has_err bool, fixed_n, fixed_f uint, dry_run bool, ds,preview str) uses io alloc mem:
+ if as_json:
+  sb = str.buf_with_cap(128 + ctx.diags.len * 96 + ds.len)
+  check_json(ctx,has_err,fixed_n,ds,preview,&sb)
+  io.print(sb.as_str()); sb.close()
+  return
+ if compact:
+  sb = str.buf_with_cap(128)
+  i = 0
+  while i < ctx.diags.len:
+   fi = ctx.diags[i].file
+   fp = if fi < ctx.files.len: ctx.files[fi].path else: "<input>"
+   j = i + 1
+   while j < ctx.diags.len && ctx.diags[j].file == fi: j++
+   if j - i == 1:
+    d = ctx.diags[i]
+    cd = if d.code.len > 0: d.code else: "E100"
+    sb.clear(); sb.push(fp); sb.push_byte(':'); sb.push_u64(d.line); sb.push_byte(':'); sb.push_u64(d.col)
+    sb.push_byte(' '); sb.push(cd); sb.push_byte(' '); sb.push(d.msg)
+    io.println(sb.as_str())
+   else:
+    io.println(fp)
+    for k in i..j:
+     d = ctx.diags[k]
+     cd = if d.code.len > 0: d.code else: "E100"
+     sb.clear(); sb.push_byte(' '); sb.push_u64(d.line); sb.push_byte(':'); sb.push_u64(d.col)
+     sb.push_byte(' '); sb.push(cd); sb.push_byte(' '); sb.push(d.msg)
+     io.println(sb.as_str())
+   i = j
+  sb.close()
+ elif ctx.quiet:
+  for i..ctx.diags.len: print_diag(ctx, ctx.diags[i])
+ if fixed_n > 0:
+  sb = str.buf_with_cap(48)
+  sb.push(if dry_run: "would fix " else: "fixed "); sb.push_u64(fixed_n)
+  sb.push(" issue(s) in "); sb.push_u64(fixed_f); sb.push(" file(s)")
+  io.println(sb.as_str()); sb.close()
+ if ds.len > 0: io.print(ds)

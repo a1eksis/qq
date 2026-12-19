@@ -1,0 +1,309 @@
+/// Extended macOS libSystem.B.dylib AArch64 runtime thunks: threads, sync, and TCP/poll networking.
+/// Ported from `src/backend/aarch64/runtime_ext.rs` (exact Darwin ARM64 ABI & overflow/OOM guards).
+
+import a64_asm.*; import a64_rt.*
+_has(used, id uint) bool: (used & (1 << id)) != 0
+
+_oom(a *Asm, j, reg, trap_pos uint):
+ a.patch_cbz_here(j, reg)
+ a.movz(0, 0x12, 0)
+ a.bl_pos(trap_pos)
+
+_save1(a *Asm, frame, base uint) uint:
+ p = a.pos()
+ a.sub_imm(31, 31, frame)
+ a.stp_off(29, 30, 31, base as int)
+ p
+
+_rest1(a *Asm, frame, base uint):
+ a.ldp_off(29, 30, 31, base as int)
+ a.add_imm(31, 31, frame)
+ a.ret()
+
+_save2(a *Asm, frame, base uint) uint:
+ p = _save1(a, frame, base)
+ a.stp_off(19, 20, 31, (base + 16) as int)
+ p
+
+_rest2(a *Asm, frame, base uint):
+ a.ldp_off(19, 20, 31, (base + 16) as int)
+ _rest1(a, frame, base)
+
+_save3(a *Asm, frame, base uint) uint:
+ p = _save2(a, frame, base)
+ a.stp_off(21, 22, 31, (base + 32) as int)
+ p
+
+_rest3(a *Asm, frame, base uint):
+ a.ldp_off(21, 22, 31, (base + 32) as int)
+ _rest2(a, frame, base)
+
+_set_sockopt_one(a *Asm, imps *Vec<str>, fd_r, one_off, opt uint):
+ a.movz(0, 1, 0); a.str_uoff(0, 31, 4, one_off)
+ a.mov_reg(0, fd_r); a.movz(1, 0xffff, 0); a.movz(2, opt, 0)
+ a.add_imm(3, 31, one_off); a.movz(4, 4, 0); call_imp(a, imps, "_setsockopt")
+
+_init_sockaddr(a *Asm, port_r uint):
+ a.stp_off(31, 31, 31, 0 as int)
+ a.movz(2, 16, 0); a.str_uoff(2, 31, 1, 0) // sin_len = 16
+ a.movz(2, 2, 0); a.str_uoff(2, 31, 1, 1)  // sin_family = AF_INET
+ a.rev16(2, port_r); a.str_uoff(2, 31, 2, 2) // sin_port = htons(port)
+
+/// Emits used v0.3 sync/thread/net thunks and direct import forwards into `rpos`/`rimp`.
+emit_ext(a *Asm, used, cstr_pos, trap_pos uint, imps *Vec<str>, rpos *Vec<uint>, rimp *Vec<uint>) uses alloc mem:
+ if _has(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_thread_spawn(a, imps, trap_pos)
+ if _has(used, RT_TH_JOIN):
+  p = _save1(a, 16, 0)
+  a.movz(1, 0, 0); call_imp(a, imps, "_pthread_join")
+  a.cmp32(0, 31); a.movz(1, 0, 0); a.movn(2, 0, 0); a.csel(0, 1, 2, CC_EQ)
+  _rest1(a, 16, 0)
+  rpos[RT_TH_JOIN] = p
+ if _has(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a, imps)
+ if _has(used, RT_CPU_COUNT):
+  p = _save1(a, 16, 0)
+  a.movz(0, 58, 0) // _SC_NPROCESSORS_ONLN on macOS
+  call_imp(a, imps, "_sysconf")
+  a.cmp_imm(0, 1); a.movz(1, 1, 0); a.csel(0, 0, 1, CC_GE)
+  _rest1(a, 16, 0)
+  rpos[RT_CPU_COUNT] = p
+ if _has(used, RT_MU_NEW): rpos[RT_MU_NEW] = _emit_sync_new(a, imps, trap_pos, "_pthread_mutex_init")
+ if _has(used, RT_MU_FREE): rpos[RT_MU_FREE] = _emit_sync_free(a, imps, "_pthread_mutex_destroy")
+ if _has(used, RT_MU_LOCK): rimp[RT_MU_LOCK] = intern_imp(imps, "_pthread_mutex_lock")
+ if _has(used, RT_MU_UNLOCK): rimp[RT_MU_UNLOCK] = intern_imp(imps, "_pthread_mutex_unlock")
+ if _has(used, RT_CV_NEW): rpos[RT_CV_NEW] = _emit_sync_new(a, imps, trap_pos, "_pthread_cond_init")
+ if _has(used, RT_CV_FREE): rpos[RT_CV_FREE] = _emit_sync_free(a, imps, "_pthread_cond_destroy")
+ if _has(used, RT_CV_WAIT): rimp[RT_CV_WAIT] = intern_imp(imps, "_pthread_cond_wait")
+ if _has(used, RT_CV_SIG): rimp[RT_CV_SIG] = intern_imp(imps, "_pthread_cond_signal")
+ if _has(used, RT_CV_BCAST): rimp[RT_CV_BCAST] = intern_imp(imps, "_pthread_cond_broadcast")
+ if _has(used, RT_TCP_LISTEN): rpos[RT_TCP_LISTEN] = _emit_tcp_listen(a, imps, cstr_pos)
+ if _has(used, RT_TCP_PORT): rpos[RT_TCP_PORT] = _emit_tcp_local_port(a, imps)
+ if _has(used, RT_TCP_ACCEPT): rpos[RT_TCP_ACCEPT] = _emit_tcp_accept(a, imps)
+ if _has(used, RT_TCP_CONN): rpos[RT_TCP_CONN] = _emit_tcp_connect(a, imps, cstr_pos)
+ if _has(used, RT_FD_NB): rpos[RT_FD_NB] = _emit_fd_set_nonblock(a, imps)
+ if _has(used, RT_POLL): rpos[RT_POLL] = _emit_poll_fds(a, imps, trap_pos)
+ if _has(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a, imps)
+
+_emit_thread_spawn(a *Asm, imps *Vec<str>, trap_pos uint) uint:
+ tramp = _save2(a, 32, 0)
+ a.ldp_off(19, 20, 0, 0 as int)
+ call_imp(a, imps, "_free")
+ a.mov_reg(0, 20); a.blr(19); a.movz(0, 0, 0)
+ _rest2(a, 32, 0)
+ p = _save3(a, 64, 16) // [0]=tid
+ a.mov_reg(19, 0); a.mov_reg(20, 1)
+ a.movz(0, 16, 0); call_imp(a, imps, "_malloc"); a.mov_reg(21, 0)
+ j_oom = a.reserve()
+ a.stp_off(19, 20, 21, 0 as int)
+ a.str_uoff(31, 31, 8, 0)
+ a.mov_sp(0, 31); a.movz(1, 0, 0)
+ a.adr(2, ((tramp as int) - (a.pos() as int)) * (4 as int))
+ a.mov_reg(3, 21); call_imp(a, imps, "_pthread_create")
+ a.cmp32(0, 31); j_ok = a.reserve()
+ a.mov_reg(0, 21); call_imp(a, imps, "_free"); a.movz(0, 0, 0)
+ j_done = a.reserve()
+ a.patch_cc_here(j_ok, CC_EQ)
+ a.ldr_uoff(0, 31, 8, 0)
+ a.patch_b_here(j_done)
+ _rest3(a, 64, 16)
+ _oom(a, j_oom, 21, trap_pos)
+ p
+
+_emit_sleep_ns(a *Asm, imps *Vec<str>) uint:
+ p = _save1(a, 32, 16) // [0..16]=timespec
+ a.mov_imm64(1, 1_000_000_000)
+ a.udiv(2, 0, 1); a.msub(3, 2, 1, 0)
+ a.stp_off(2, 3, 31, 0 as int)
+ a.mov_sp(0, 31); a.movz(1, 0, 0); call_imp(a, imps, "_nanosleep")
+ _rest1(a, 32, 16)
+ p
+
+_emit_sync_new(a *Asm, imps *Vec<str>, trap_pos uint, sym str) uint:
+ p = _save2(a, 32, 0)
+ a.movz(0, 64, 0) // >= sizeof(pthread_mutex_t)=64, sizeof(pthread_cond_t)=48
+ call_imp(a, imps, "_malloc"); a.mov_reg(19, 0)
+ j_oom = a.reserve()
+ a.movz(1, 0, 0); call_imp(a, imps, sym)
+ a.cmp32(0, 31); j_ok = a.reserve()
+ a.mov_reg(0, 19); call_imp(a, imps, "_free")
+ a.movz(0, 0x12, 0); a.bl_pos(trap_pos)
+ a.patch_cc_here(j_ok, CC_EQ)
+ a.mov_reg(0, 19)
+ _rest2(a, 32, 0)
+ _oom(a, j_oom, 19, trap_pos)
+ p
+
+_emit_sync_free(a *Asm, imps *Vec<str>, sym str) uint:
+ p = _save2(a, 32, 0)
+ a.mov_reg(19, 0); j_null = a.reserve()
+ call_imp(a, imps, sym); a.mov_reg(0, 19); call_imp(a, imps, "_free")
+ a.patch_cbz_here(j_null, 19)
+ _rest2(a, 32, 0)
+ p
+
+_emit_tcp_accept(a *Asm, imps *Vec<str>) uint:
+ p = _save2(a, 48, 16) // [0]=one
+ a.movz(1, 0, 0); a.movz(2, 0, 0); call_imp(a, imps, "_accept")
+ a.sxtw(19, 0); a.cmp_imm(19, 0); j_bad = a.reserve()
+ _set_sockopt_one(a, imps, 19, 0, 0x1022) // SO_NOSIGPIPE
+ a.patch_cc_here(j_bad, CC_LT)
+ a.mov_reg(0, 19)
+ _rest2(a, 48, 16)
+ p
+
+_emit_tcp_listen(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
+ p = _save3(a, 80, 32) // [0..16]=sa, [16]=one
+ a.movz(3, 0xffff, 0); a.cmp(2, 3); j_bad_port = a.reserve()
+ a.mov_reg(19, 0); a.mov_reg(20, 1); a.mov_reg(21, 2)
+ _init_sockaddr(a, 21)
+ j_any = a.reserve()
+ a.mov_reg(0, 19); a.mov_reg(1, 20); a.bl_pos(cstr_pos); a.mov_reg(22, 0)
+ a.movz(0, 2, 0); a.mov_reg(1, 22); a.add_imm(2, 31, 4); call_imp(a, imps, "_inet_pton")
+ a.mov_reg(21, 0); a.mov_reg(0, 22); call_imp(a, imps, "_free")
+ a.movz(1, 1, 0); a.cmp32(21, 1); j_bad_addr = a.reserve()
+ a.patch_cbz_here(j_any, 20)
+ a.movz(0, 2, 0); a.movz(1, 1, 0); a.movz(2, 0, 0); call_imp(a, imps, "_socket")
+ a.sxtw(22, 0); a.cmp_imm(22, 0); j_bad_sock = a.reserve()
+ _set_sockopt_one(a, imps, 22, 16, 4)      // SO_REUSEADDR
+ _set_sockopt_one(a, imps, 22, 16, 0x1022) // SO_NOSIGPIPE
+ a.mov_reg(0, 22); a.mov_sp(1, 31); a.movz(2, 16, 0); call_imp(a, imps, "_bind")
+ a.sxtw(0, 0); a.cmp_imm(0, 0); j_bad_bind = a.reserve()
+ a.mov_reg(0, 22); a.movz(1, 128, 0); call_imp(a, imps, "_listen")
+ a.sxtw(0, 0); a.cmp_imm(0, 0); j_bad_lstn = a.reserve()
+ a.mov_reg(0, 22); j_done = a.reserve()
+ a.patch_cc_here(j_bad_bind, CC_LT)
+ a.patch_cc_here(j_bad_lstn, CC_LT)
+ a.mov_reg(0, 22); call_imp(a, imps, "_close")
+ a.patch_cc_here(j_bad_addr, CC_NE)
+ a.patch_cc_here(j_bad_sock, CC_LT)
+ a.patch_cc_here(j_bad_port, CC_HI)
+ a.movn(0, 0, 0)
+ a.patch_b_here(j_done)
+ _rest3(a, 80, 32)
+ p
+
+_emit_tcp_local_port(a *Asm, imps *Vec<str>) uint:
+ p = _save1(a, 48, 32) // [0..16]=sa, [16]=len
+ a.movz(1, 16, 0); a.str_uoff(1, 31, 4, 16)
+ a.mov_sp(1, 31); a.add_imm(2, 31, 16); call_imp(a, imps, "_getsockname")
+ a.sxtw(0, 0); a.cmp_imm(0, 0); j_fail = a.reserve()
+ a.ldr_uoff(0, 31, 2, 2); a.rev16(0, 0); a.uxth(0, 0); j_done = a.reserve()
+ a.patch_cc_here(j_fail, CC_LT); a.movn(0, 0, 0)
+ a.patch_b_here(j_done)
+ _rest1(a, 48, 32)
+ p
+
+_emit_tcp_connect(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
+ p = _save3(a, 128, 80) // [0..16]=sa, [16..64]=hints(48B), [64]=res/one
+ a.movz(3, 0xffff, 0); a.cmp(2, 3); j_bad_port = a.reserve()
+ a.mov_reg(21, 2); a.bl_pos(cstr_pos); a.mov_reg(19, 0)
+ _init_sockaddr(a, 21)
+ a.movz(0, 2, 0); a.mov_reg(1, 19); a.add_imm(2, 31, 4); call_imp(a, imps, "_inet_pton")
+ a.movz(1, 1, 0); a.cmp32(0, 1); j_have = a.reserve()
+ a.stp_off(31, 31, 31, 16 as int); a.stp_off(31, 31, 31, 32 as int); a.stp_off(31, 31, 31, 48 as int)
+ a.str_uoff(31, 31, 8, 64)
+ a.movz(0, 2, 0); a.str_uoff(0, 31, 4, 20) // ai_family = AF_INET
+ a.movz(0, 1, 0); a.str_uoff(0, 31, 4, 24) // ai_socktype = SOCK_STREAM
+ a.mov_reg(0, 19); a.movz(1, 0, 0); a.add_imm(2, 31, 16); a.add_imm(3, 31, 64)
+ call_imp(a, imps, "_getaddrinfo")
+ a.cmp32(0, 31); j_gai_err = a.reserve()
+ a.ldr_uoff(20, 31, 8, 64); j_gai_null = a.reserve()
+ a.ldr_uoff(1, 20, 8, 32); a.ldr_uoff(2, 1, 4, 4); a.str_uoff(2, 31, 4, 4) // ai_addr->sin_addr
+ a.mov_reg(0, 20); call_imp(a, imps, "_freeaddrinfo")
+ a.patch_cc_here(j_have, CC_EQ)
+ a.mov_reg(0, 19); call_imp(a, imps, "_free")
+ a.movz(0, 2, 0); a.movz(1, 1, 0); a.movz(2, 0, 0); call_imp(a, imps, "_socket")
+ a.sxtw(22, 0); a.cmp_imm(22, 0); j_bad_sock = a.reserve()
+ _set_sockopt_one(a, imps, 22, 64, 0x1022) // SO_NOSIGPIPE
+ a.mov_reg(0, 22); a.mov_sp(1, 31); a.movz(2, 16, 0); call_imp(a, imps, "_connect")
+ a.sxtw(0, 0); a.cmp_imm(0, 0); j_bad_conn = a.reserve()
+ a.mov_reg(0, 22); j_done = a.reserve()
+ a.patch_cc_here(j_bad_conn, CC_LT)
+ a.mov_reg(0, 22); call_imp(a, imps, "_close")
+ j_ret_neg = a.reserve()
+ a.patch_cc_here(j_gai_err, CC_NE)
+ a.patch_cbz_here(j_gai_null, 20)
+ a.mov_reg(0, 19); call_imp(a, imps, "_free")
+ a.patch_cc_here(j_bad_sock, CC_LT)
+ a.patch_cc_here(j_bad_port, CC_HI)
+ a.patch_b_here(j_ret_neg)
+ a.movn(0, 0, 0)
+ a.patch_b_here(j_done)
+ _rest3(a, 128, 80)
+ p
+
+_emit_fd_set_nonblock(a *Asm, imps *Vec<str>) uint:
+ // `_fcntl` is variadic on macOS ARM64 -> 3rd arg at `[sp, #0]`.
+ p = _save2(a, 48, 16)
+ a.mov_reg(19, 0); a.mov_reg(20, 1)
+ a.str_uoff(31, 31, 8, 0); a.movz(1, 3, 0); call_imp(a, imps, "_fcntl") // F_GETFL
+ a.sxtw(2, 0); a.cmp_imm(2, 0); j_fail = a.reserve()
+ a.movz(3, 4, 0) // O_NONBLOCK = 0x4
+ a.orr(4, 2, 3); a.mvn(5, 3); a.and_(5, 2, 5)
+ a.cmp_imm(20, 0); a.csel(2, 4, 5, CC_NE)
+ a.str_uoff(2, 31, 8, 0); a.mov_reg(0, 19); a.movz(1, 4, 0); call_imp(a, imps, "_fcntl") // F_SETFL
+ a.sxtw(0, 0); j_done = a.reserve()
+ a.patch_cc_here(j_fail, CC_LT); a.movn(0, 0, 0)
+ a.patch_b_here(j_done)
+ _rest2(a, 48, 16)
+ p
+
+_emit_poll_fds(a *Asm, imps *Vec<str>, trap_pos uint) uint:
+ p = _save3(a, 320, 256) // [0..256]=32 inline pollfds
+ a.stp_off(23, 24, 31, 304 as int)
+ a.mov_reg(19, 0); a.mov_reg(20, 1); a.mov_reg(21, 2); a.mov_reg(22, 3); a.mov_reg(23, 4)
+ a.movz(9, 0x1000, 1); a.cmp(22, 9); j_big = a.reserve() // reject count > (1 << 28)
+ a.mov_sp(24, 31)
+ a.cmp_imm(22, 32); j_stack = a.reserve()
+ a.lsl_imm(0, 22, 3); call_imp(a, imps, "_malloc"); a.mov_reg(24, 0)
+ j_oom = a.reserve()
+ a.patch_cc_here(j_stack, CC_LS)
+ j_empty0 = a.reserve()
+ a.movz(9, 0, 0)
+ flp = a.pos()
+ a.ldr_reg_lsl3(10, 19, 9); a.add_lsl(11, 24, 9, 3); a.str_uoff(10, 11, 4, 0)
+ a.ldr_reg_lsl3(10, 20, 9)
+ a.movz(14, 1, 0); a.and_(12, 10, 14) // 1 -> POLLIN(1)
+ a.movz(14, 2, 0); a.and_(13, 10, 14); a.lsl_imm(13, 13, 1); a.orr(12, 12, 13) // 2 -> POLLOUT(4)
+ a.str_uoff(12, 11, 2, 4); a.str_uoff(31, 11, 2, 6)
+ a.add_imm(9, 9, 1); a.cmp(9, 22); a.b_cc(CC_LO, (flp as int) - (a.pos() as int))
+ a.patch_cbz_here(j_empty0, 22)
+ a.mov_reg(0, 24); a.mov_reg(1, 22); a.mov_reg(2, 23); call_imp(a, imps, "_poll")
+ a.sxtw(23, 0); a.cmp_imm(23, 0); j_err = a.reserve()
+ j_empty1 = a.reserve()
+ a.movz(9, 0, 0)
+ rlp = a.pos()
+ a.add_lsl(11, 24, 9, 3); a.ldr_uoff(10, 11, 2, 6)
+ a.movz(14, 1, 0); a.and_(12, 10, 14) // POLLIN(1) -> 1
+ a.movz(14, 0x1c, 0); a.and_(13, 10, 14); a.lsr_imm(13, 13, 1); a.orr(12, 12, 13) // 4/8/16 -> 2/4/8
+ a.movz(14, 0x20, 0); a.and_(13, 10, 14); a.lsr_imm(13, 13, 3); a.orr(12, 12, 13) // POLLNVAL(0x20) -> 4
+ a.str_reg_lsl3(12, 21, 9)
+ a.add_imm(9, 9, 1); a.cmp(9, 22); a.b_cc(CC_LO, (rlp as int) - (a.pos() as int))
+ a.patch_cc_here(j_err, CC_LT)
+ a.patch_cbz_here(j_empty1, 22)
+ a.cmp_imm(22, 32); j_nofree = a.reserve()
+ a.mov_reg(0, 24); call_imp(a, imps, "_free")
+ a.patch_cc_here(j_nofree, CC_LS)
+ a.mov_reg(0, 23); j_done = a.reserve()
+ a.patch_cc_here(j_big, CC_HI)
+ a.movn(0, 0, 0)
+ a.patch_b_here(j_done)
+ a.ldp_off(23, 24, 31, 304 as int)
+ _rest3(a, 320, 256)
+ _oom(a, j_oom, 24, trap_pos)
+ p
+
+_emit_sys_random(a *Asm, imps *Vec<str>) uint:
+ p = _save3(a, 48, 0)
+ a.mov_reg(19, 0); a.mov_reg(20, 1)
+ lp = a.pos()
+ j_ok = a.reserve()
+ a.movz(21, 256, 0); a.cmp(20, 21); a.csel(21, 20, 21, CC_LO)
+ a.mov_reg(0, 19); a.mov_reg(1, 21); call_imp(a, imps, "_getentropy")
+ a.cmp32(0, 31); j_err = a.reserve()
+ a.add(19, 19, 21); a.sub(20, 20, 21)
+ a.b((lp as int) - (a.pos() as int))
+ a.patch_cbz_here(j_ok, 20); a.movz(0, 0, 0); j_done = a.reserve()
+ a.patch_cc_here(j_err, CC_NE); a.movn(0, 0, 0)
+ a.patch_b_here(j_done)
+ _rest3(a, 48, 0)
+ p

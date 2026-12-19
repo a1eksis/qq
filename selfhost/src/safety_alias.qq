@@ -1,0 +1,400 @@
+/// Call-site aliasing XOR mutability and nested-call sibling mutation analysis (E132).
+
+import ast.*; import safety_state.*; import tys.*
+RK_TAG_GLOB = 4611686018427387904 // 1 << 62
+RK_TAG_SELF = 9223372036854775808 // 1 << 63
+
+_vid_rk(v uint) uint: if v == NO: RK_TAG_SELF else: v
+
+_rk_name(sc *SCtx, rk uint) str uses alloc:
+ if rk == RK_TAG_SELF: "self" elif (rk & RK_TAG_GLOB) != 0: sc.sm.globals[rk & (~RK_TAG_GLOB)].name else: lname(sc, rk)
+
+_push_pb(sc *SCtx, to_mut bool, pb PlaceBorrow) uses alloc { if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb) }
+_push_pk(sc *SCtx, to_ar bool, pk PlaceKey) uses alloc { if to_ar: sc.al_arena.push(pk) else: sc.al_reads.push(pk) }
+_add_ap(sc *SCtx, p str) uint uses alloc { if p.len == 0 { return 0 }; sc.al_paths.push(p); sc.al_paths.len }
+_ap_overlap(sc *SCtx, a, b uint) bool { a == 0 || b == 0 || paths_overlap(sc.al_paths[a - 1], sc.al_paths[b - 1]) }
+
+_join_al_path(sc *SCtx, start uint) str uses alloc:
+ n = sc.c_segs.len
+ if n <= start: return ""
+ if n == start + 1: return sc.c_segs[start]
+ tot = 0; i = n; first = true
+ while i > start:
+  i--; sg = sc.c_segs[i]
+  if !first && sg.len > 0 && sg[0] != '[': tot++
+  tot += sg.len; first = false
+ if tot == 0: return ""
+ p = sc.sp.alloc_bytes(tot); off = 0; i = n; first = true
+ trust:
+  while i > start:
+   i--; sg = sc.c_segs[i]
+   if !first && sg.len > 0 && sg[0] != '[' { p[off] = '.'; off++ }
+   if sg.len > 0 { memcpy((p as uint + off) as *byte, sg.ptr, sg.len); off += sg.len }
+   first = false
+  p[0..tot] as str
+
+collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
+ sm = sc.sm; ctx = sm.ctx; smk = sc.c_segs.len; cur = id; d = 0
+ while cur != NO && cur < ctx.exprs.len && d < 32:
+  ei = &sm.einfo[cur]; rk = ei.rk
+  if rk == RK_SELF_FIELD:
+   fnm = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].name
+   sc.c_segs.push(fnm)
+   pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
+   _push_pk(sc, to_ar, PlaceKey{grp=grp rk=_vid_rk(sc.self_vid) pid=pid}); return
+  if rk == RK_SELF:
+   pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
+   _push_pk(sc, to_ar, PlaceKey{grp=grp rk=_vid_rk(sc.self_vid) pid=pid}); return
+  if rk == RK_GLOBAL:
+   r1 = ei.r1; pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
+   _push_pk(sc, to_ar, PlaceKey{grp=grp rk=RK_TAG_GLOB | r1 pid=pid}); return
+  if rk == RK_WITH_FIELD:
+   fnm = sm.sfields[sm.structs[ei.r4].f_s + ei.r2].name
+   sc.c_segs.push(fnm)
+   v = with_vid(sc, ei.r1); pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
+   _push_pk(sc, to_ar, PlaceKey{grp=grp rk=v pid=pid})
+   if st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
+    for i..st.borrows.len { if st.borrows[i].src == v { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=st.borrows[i].own pid=0}) } }
+   return
+  ex = &ctx.exprs[cur]; k = ex.kind
+  if k == EK_IDENT && rk == RK_LOCAL:
+   v = ei.r1; ety = ei.ty; pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
+   if sm.is_ptr(ety) && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
+    if pid != 0 && st.borrows.len > 0:
+     for i..st.borrows.len { if st.borrows[i].src == v { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=st.borrows[i].own pid=0}) } }
+    if st.glob_alias.len > 0:
+     for i..st.glob_alias.len { if st.glob_alias[i].src == v { gi = st.glob_alias[i].own; _push_pk(sc, to_ar, PlaceKey{grp=grp rk=RK_TAG_GLOB | gi pid=pid}) } }
+   _push_pk(sc, to_ar, PlaceKey{grp=grp rk=v pid=pid}); return
+  if k == EK_FIELD { sc.c_segs.push(ex.s); cur = ex.a }
+  elif k == EK_INDEX:
+   ix = &ctx.exprs[ex.b]
+   if ix.kind == EK_INT { iv = ix.ival; cur = ex.a; sc.c_segs.push(trust { pool.join3(sc.sp, "[", pool.fmt_u(sc.sp, iv), "]") }) }
+   else { sc.c_segs.truncate(smk); cur = ex.a }
+  elif k == EK_DEREF:
+   ea = ex.a; sc.c_segs.truncate(smk)
+   m = if to_ar: sc.al_arena.len else: sc.al_reads.len
+   collect_place_keys(sc, grp, ea, st, to_ar)
+   if to_ar { for i in m..sc.al_arena.len { sc.al_arena[i].pid = 0 } }
+   else { for i in m..sc.al_reads.len { sc.al_reads[i].pid = 0 } }
+   if st.borrows.len > 0:
+    bs = vec.new<uint>(); safety_borrow.collect_ptr_borrows(sc, ea, st, &bs)
+    for i..bs.len: _push_pk(sc, to_ar, PlaceKey{grp=grp rk=bs[i] pid=0})
+    bs.close()
+   return
+  elif k == EK_CAST: cur = ex.b
+  else { break }
+  d++
+ sc.c_segs.truncate(smk)
+
+push_keys(sc *SCtx, grp, id uint, is_mut bool, st *State, to_mut bool) uses alloc:
+ m = sc.al_reads.len; collect_place_keys(sc, grp, id, st, false)
+ for i in m..sc.al_reads.len { k = sc.al_reads[i]; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=k.rk pid=k.pid is_mut=is_mut}) }
+ sc.al_reads.truncate(m)
+
+push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses alloc:
+ bef = if to_mut: sc.al_muts.len else: sc.al_grps.len
+ push_keys(sc, grp, r, rm, st, to_mut)
+ cur_n = if to_mut: sc.al_muts.len else: sc.al_grps.len
+ if st.borrows.len > 0:
+  bs = vec.new<uint>()
+  if !safety_field.independent_receiver(sc,st,r): safety_borrow.collect_ptr_borrows(sc, r, st, &bs)
+  if cur_n == bef && bs.len == 0:
+   ow = safety_borrow.expr_owners(sc, r, st)
+   for i..ow.b.len: bs.push(ow.b[i])
+   own_close(&ow)
+  for i..bs.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=bs[i] pid=0 is_mut=rm})
+  bs.close()
+ elif cur_n == bef:
+  ow = safety_borrow.expr_owners(sc, r, st)
+  for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=ow.b[i] pid=0 is_mut=rm})
+  own_close(&ow)
+ if sc.sm.globals.len > 0:
+  if !(st.glob_alias.len == 0 && sc.sm.ctx.exprs[r].kind == EK_IDENT && sc.sm.einfo[r].rk != RK_GLOBAL):
+   gs = vec.new<uint>(); expr_globals(sc, r, st, &gs)
+   for i..gs.len { gi = gs[i]; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=rm}) }
+   gs.close()
+
+_is_mut_ptr_ty(sm *Sema, t uint) bool: t != NO && sm.tys[t].kind == K_PTR && !sm.tys[t].flag
+_is_mut_arg_ty(sm *Sema, t uint) bool { if t == NO { return false }; ty = sm.tys[t]; (ty.kind == K_PTR && !ty.flag) || ty.kind == K_SLICE || ty.kind == K_BYTES }
+
+call_arg_is_mut(sm *Sema, callee uint, pi uint) bool uses alloc:
+ cei = &sm.einfo[callee]; rk = cei.rk
+ if rk == RK_FN || rk == RK_METHOD:
+  f = &sm.fns[cei.r1]; return pi < f.par_n && _is_mut_arg_ty(sm, sm.fparams[f.par_s + pi].ty)
+ if rk == RK_IFACE_CALL:
+  im = &sm.imethods[sm.ifaces[cei.r1].im_s + cei.r2]; return pi < im.par_n && _is_mut_arg_ty(sm, sm.fparams[im.par_s + pi].ty)
+ if rk == RK_EXTERN:
+  xe = &sm.externs[cei.r1]; return pi < xe.par_n && _is_mut_arg_ty(sm, sm.tids[xe.par_s + pi])
+ if rk == RK_ENUM_VAL:
+  ev = &sm.evars[sm.enums[cei.r1].v_s + cei.r2]; return pi < ev.f_n && safety_util.contains_mut_ptr0(sm, sm.vfields[ev.f_s + pi].ty)
+ if rk == RK_BUILTIN:
+  bid = cei.r1
+  if bid == BI_DROP_VAL: return cei.r2 != NO && pi == 0
+  if bid == BI_STORE || bid == BI_MEMZERO || bid == BI_MEMCPY || bid == BI_FREE || bid == BI_REALLOC || bid == BI_SYS_RANDOM || bid == BI_SHA256_BLOCK: return pi == 0
+  if bid == BI_READ_FD: return pi == 1
+  if bid == BI_POLL: return pi == 2
+  return false
+ ct = cei.ty
+ if ct != NO && (sm.tys[ct].kind == K_FNPTR || sm.tys[ct].kind == K_CLOSURE):
+  ft = sm.tys[ct]; return pi < ft.b && _is_mut_arg_ty(sm, sm.tids[ft.a + pi])
+ false
+
+_push_agg_elem(sc *SCtx, grp, e uint, eff_mut bool, st *State, to_mut bool) uses alloc:
+ et = sc.sm.einfo[e].ty
+ em = eff_mut || _is_mut_ptr_ty(sc.sm, et) || sc.sm.is_iface(et)
+ push_arg_borrows(sc, grp, e, em, st, to_mut)
+
+push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) uses alloc:
+ sm = sc.sm; ctx = sm.ctx; ei = &sm.einfo[arg]; ex = &ctx.exprs[arg]; k = ex.kind; ty = ei.ty; rk = ei.rk; r1 = ei.r1
+ em = is_mut || ei.iface_impl != NO || sm.is_iface(ty)
+ if k == EK_ADDROF { ea = ex.a; push_keys(sc, grp, ea, em, st, to_mut); return }
+ if k == EK_FIELD && ex.s.len == 3 && ex.s == "ptr":
+  ea = ex.a; brk = sm.einfo[ea].rk
+  if brk == RK_SELF_FIELD || brk == RK_GLOBAL:
+   bt = sm.einfo[ea].ty
+   if sm.tys[bt].kind == K_ARRAY || sm.vec_buf_elem(bt) != NO { push_keys(sc, grp, ea, em, st, to_mut); return }
+ if k == EK_CAST { eb = ex.b; push_arg_borrows(sc, grp, eb, em, st, to_mut); return }
+ if k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { _push_agg_elem(sc, grp, ctx.lfields[eb + i].val, em, st, to_mut) }; return }
+ if k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { _push_agg_elem(sc, grp, ctx.ids[ea + i], em, st, to_mut) }; return }
+ if k == EK_CALL && sm.einfo[ex.a].rk == RK_ENUM_VAL:
+  ed = ex.d; iv = ex.ival
+  for i..iv: _push_agg_elem(sc, grp, ctx.cargs[ed + i].val, em, st, to_mut)
+  return
+ if !(ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0): return
+ mt = em || sm.is_iface(ty)
+ if k == EK_IDENT && rk == RK_LOCAL:
+  v = r1; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=v pid=0 is_mut=mt})
+  if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
+   for i..st.borrows.len { if st.borrows[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=st.borrows[i].own pid=0 is_mut=mt}) } }
+   for i..st.glob_alias.len { if st.glob_alias[i].src == v { gi = st.glob_alias[i].own; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=mt}) } }
+  return
+ ow = safety_borrow.expr_owners(sc, arg, st)
+ for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=ow.b[i] pid=0 is_mut=mt})
+ own_close(&ow)
+ if sc.sm.globals.len > 0:
+  gs = vec.new<uint>(); expr_globals(sc, arg, st, &gs)
+  for i..gs.len { gi = gs[i]; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=mt}) }
+  gs.close()
+
+_push_arena_own(sc *SCtx, grp, id uint, st *State) uses alloc:
+ if st.arena.len == 0 && !sc.sum.has_any_ar: return
+ sm = sc.sm; ty = sm.einfo[id].ty
+ if !(ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0): return
+ k = sm.ctx.exprs[id].kind
+ if k == EK_IDENT:
+  if st.arena.len > 0 && sm.einfo[id].rk == RK_LOCAL:
+   v = sm.einfo[id].r1
+   if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
+    for i..st.arena.len { if st.arena[i].src == v { sc.al_arena.push(PlaceKey{grp=grp rk=st.arena[i].own pid=0}) } }
+  return
+ if st.arena.len == 0 && k == EK_ADDROF && sm.ctx.exprs[sm.ctx.exprs[id].a].kind == EK_IDENT: return
+ ow = safety_borrow.expr_owners(sc, id, st)
+ for i..ow.a.len: sc.al_arena.push(PlaceKey{grp=grp rk=ow.a[i] pid=0})
+ own_close(&ow)
+
+_is_no_mut_no_read(sm *Sema, eid, d uint) bool:
+ ctx = sm.ctx; id = eid; dp = d
+ while dp < 16:
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k <= EK_DOTIDENT: return true
+  if k == EK_FIELD || k == EK_DEREF || k == EK_TRY || k == EK_ADDROF { id = ex.a; dp++; continue }
+  if k == EK_UNARY || k == EK_CAST { id = ex.b; dp++; continue }
+  if k == EK_BINARY { eb = ex.b; ec = ex.c; return _is_no_mut_no_read(sm, eb, dp + 1) && _is_no_mut_no_read(sm, ec, dp + 1) }
+  if k == EK_COALESCE { ea = ex.a; eb = ex.b; return _is_no_mut_no_read(sm, ea, dp + 1) && _is_no_mut_no_read(sm, eb, dp + 1) }
+  return false
+ false
+
+_is_no_mut(sm *Sema, eid, d uint) bool:
+ ctx = sm.ctx; id = eid; dp = d
+ while dp < 16:
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k <= EK_DOTIDENT: return true
+  if k == EK_FIELD || k == EK_DEREF || k == EK_TRY || k == EK_ADDROF { id = ex.a; dp++; continue }
+  if k == EK_UNARY || k == EK_CAST { id = ex.b; dp++; continue }
+  if k == EK_BINARY { eb = ex.b; ec = ex.c; return _is_no_mut(sm, eb, dp + 1) && _is_no_mut(sm, ec, dp + 1) }
+  if k == EK_INDEX || k == EK_COALESCE { ea = ex.a; eb = ex.b; return _is_no_mut(sm, ea, dp + 1) && _is_no_mut(sm, eb, dp + 1) }
+  if k == EK_SLICE { ea = ex.a; eb = ex.b; ec = ex.c; return _is_no_mut(sm, ea, dp + 1) && (eb == NO || _is_no_mut(sm, eb, dp + 1)) && (ec == NO || _is_no_mut(sm, ec, dp + 1)) }
+  return false
+ false
+
+_arg_is_empty(sm *Sema, eid uint) bool:
+ ctx = sm.ctx; id = eid; dp = 0
+ while dp < 16:
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k <= EK_NONE: return true
+  ei = &sm.einfo[id]; ty = ei.ty
+  if ei.iface_impl != NO || (ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0): return false
+  if k == EK_IDENT: return true
+  if k == EK_CAST { id = ex.b; dp++; continue }
+  if k == EK_FIELD: return !(ex.s.len == 3 && ex.s == "ptr") && _is_no_mut_no_read(sm, ex.a, 0)
+  if k == EK_UNARY: return _is_no_mut_no_read(sm, ex.b, 0)
+  if k == EK_DEREF || k == EK_TRY: return _is_no_mut_no_read(sm, ex.a, 0)
+  if k == EK_BINARY: return _is_no_mut_no_read(sm, ex.b, 0) && _is_no_mut_no_read(sm, ex.c, 0)
+  return false
+ false
+
+_arg_can_mut(sm *Sema, eid uint, pmut bool) bool:
+ if pmut: return true
+ ctx = sm.ctx; cur = eid; dp = 0
+ while dp < 16:
+  ei = &sm.einfo[cur]
+  if ei.iface_impl != NO || sm.is_iface(ei.ty): return true
+  ex = &ctx.exprs[cur]; k = ex.kind
+  if k == EK_CAST { cur = ex.b; dp++; continue }
+  if k == EK_STRUCT || k == EK_ARRAY || k == EK_CALL: return true
+  return !_is_no_mut(sm, cur, 0)
+ true
+
+report_aliasing(sc *SCtx, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>, check_pairs bool, fi, ln, col uint) uses alloc mem io:
+ gn = sc.al_grps.len; mn = sc.al_muts.len; rn = sc.al_reads.len; an = sc.al_arena.len
+ if gn == gm && mn == mm: return
+ hit = NO
+ if check_pairs && gn > gm:
+  for i in gm..gn:
+   a = sc.al_grps[i]
+   for j in (i + 1)..gn:
+    b = sc.al_grps[j]
+    if a.grp != b.grp && (a.is_mut || b.is_mut) && a.rk == b.rk && _ap_overlap(sc, a.pid, b.pid) { hit = a.rk; break }
+   if hit != NO: break
+  if hit == NO && an > am:
+   for i in am..an:
+    a = sc.al_arena[i]
+    for j in gm..gn:
+     b = sc.al_grps[j]
+     as_ = if b.grp < 64: (amask & (1 << b.grp)) != 0 else: b.grp < arena_slot.len && arena_slot[b.grp] != 0
+     if a.grp != b.grp && b.is_mut && !as_ && a.rk == b.rk && _ap_overlap(sc, a.pid, b.pid) { hit = a.rk; break }
+    if hit != NO: break
+ if hit == NO:
+  for i in mm..mn:
+   m = sc.al_muts[i]
+   for j in gm..gn:
+    a = sc.al_grps[j]
+    if m.grp != a.grp && m.rk == a.rk && _ap_overlap(sc, m.pid, a.pid) { hit = m.rk; break }
+   if hit != NO: break
+   for j in rm..rn:
+    r = sc.al_reads[j]
+    if m.grp != r.grp && m.rk == r.rk && _ap_overlap(sc, m.pid, r.pid) { hit = m.rk; break }
+   if hit != NO: break
+   for j in am..an:
+    a = sc.al_arena[j]
+    if m.grp != a.grp && m.rk == a.rk && _ap_overlap(sc, m.pid, a.pid) { hit = m.rk; break }
+   if hit != NO: break
+ if hit != NO:
+  msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot borrow '", _rk_name(sc, hit), "' as mutable while also borrowed in the same call") }
+  emit_e132(sc, id, fi, ln, col, msg)
+
+check_sibling_list_aliasing(sc *SCtx, id uint, is_st bool, st *State) uses alloc mem io:
+ if sc.in_trust: return
+ sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; n = if is_st: ex.c else: ex.b
+ if n < 2: return
+ ea = ex.a; eb = ex.b; fi = ex.file; ln = ex.line; col = ex.col
+ gm = sc.al_grps.len; mm = sc.al_muts.len; rm = sc.al_reads.len; am = sc.al_arena.len; pm = sc.al_paths.len
+ slots = vec.new<byte>()
+ for i..n:
+  e = if is_st: ctx.lfields[eb + i].val else: ctx.ids[ea + i]
+  ek = ctx.exprs[e].kind
+  if ek <= EK_NONE: continue
+  et = sm.einfo[e].ty
+  em = et < sm.ty_flags.len && (sm.ty_flags[et] & 2) != 0
+  push_arg_borrows(sc, i, e, em, st, false)
+  if ek != EK_IDENT: safety_expr.collect_expr_muts(sc, i, e, st)
+  _push_arena_own(sc, i, e, st)
+ report_aliasing(sc, id, gm, mm, rm, am, 0, &slots, true, fi, ln, col)
+ sc.al_grps.truncate(gm); sc.al_muts.truncate(mm); sc.al_reads.truncate(rm); sc.al_arena.truncate(am); sc.al_paths.truncate(pm); slots.close()
+
+_unedged_vid(sc *SCtx, st *State, id uint) uint:
+ sm = sc.sm; ctx = sm.ctx; cur = id; d = 0
+ if ctx.exprs[cur].kind == EK_ADDROF: cur = ctx.exprs[cur].a
+ while d < 16:
+  ex = &ctx.exprs[cur]; k = ex.kind
+  if k == EK_IDENT:
+   ei = &sm.einfo[cur]; rk = ei.rk
+   if rk == RK_LOCAL { v = ei.r1; return if v < 63 && v < st.flags.len && (st.flags[v] & FL_EDGED) == 0: v else: NO }
+   if rk == RK_SELF || rk == RK_SELF_FIELD: return if sc.self_vid == NO || (sc.self_vid < st.flags.len && (st.flags[sc.self_vid] & FL_EDGED) == 0): 63 else: NO
+   return NO
+  if k == EK_FIELD && !(ex.s.len == 3 && ex.s == "ptr") { cur = ex.a; d++; continue }
+  return NO
+ NO
+
+check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
+ if sc.in_trust: return
+ sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ea = ex.a; ed = ex.d; eival = ex.ival
+ cei = &sm.einfo[ea]; rk = cei.rk; r1 = cei.r1; r2 = cei.r2
+ ng = eival + (if rk == RK_METHOD || rk == RK_IFACE_CALL: 1 else: 0)
+ if ng <= 1: return
+ if rk == RK_FN || rk == RK_METHOD || rk == RK_BUILTIN || rk == RK_ENUM_VAL:
+  ne = 0; any_m = false; all_u = true; seen_v = 0
+  if rk == RK_METHOD:
+   ne = 1
+   if sc.sum.mut_self[r1] != 0 || (r2 == 0 && !_is_no_mut(sm, ctx.exprs[ea].a, 0)): any_m = true
+   rv0 = if r2 == 1: (if sc.self_vid == NO || (sc.self_vid < st.flags.len && (st.flags[sc.self_vid] & FL_EDGED) == 0): 63 else: NO) else: _unedged_vid(sc, st, ctx.exprs[ea].a)
+   if rv0 != NO: seen_v = 1 << rv0 else: all_u = false
+  for ai..eival:
+   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
+   if ak <= EK_NONE: continue
+   if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 1) != 0) { continue } }
+   elif _arg_is_empty(sm, av): continue
+   ne++
+   if all_u:
+    uv = _unedged_vid(sc, st, av)
+    if uv != NO && (seen_v & (1 << uv)) == 0: seen_v |= 1 << uv else: all_u = false
+   if !any_m:
+    pi = safety_util.arg_to_param(sm, id, ai)
+    if _arg_can_mut(sm, av, call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av)): any_m = true
+   if ne >= 2 && any_m && !all_u: break
+  if ne <= 1 || !any_m || all_u: return
+ elif rk == RK_IFACE_CALL || rk == RK_EXTERN || (cei.ty != NO && (sm.tys[cei.ty].kind == K_FNPTR || sm.tys[cei.ty].kind == K_CLOSURE)):
+  all_u = true; seen_v = 0
+  if rk == RK_IFACE_CALL:
+   rv0 = _unedged_vid(sc, st, ctx.exprs[ea].a)
+   if rv0 != NO: seen_v = 1 << rv0 else: all_u = false
+  if all_u:
+   for ai..eival:
+    av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
+    if ak <= EK_NONE: continue
+    if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 1) != 0) { continue } }
+    elif _arg_is_empty(sm, av): continue
+    uv = _unedged_vid(sc, st, av)
+    if uv != NO && (seen_v & (1 << uv)) == 0: seen_v |= 1 << uv else { all_u = false; break }
+   if all_u: return
+ fi = ex.file; ln = ex.line; col = ex.col
+ gm = sc.al_grps.len; mm = sc.al_muts.len; rm = sc.al_reads.len; am = sc.al_arena.len; pm = sc.al_paths.len
+ g = 0
+ if rk == RK_METHOD:
+  rm_ = sc.sum.mut_self[r1] != 0
+  if r2 == 0:
+   rv = ctx.exprs[ea].a; push_recv_borrows(sc, g, rv, rm_, st, false)
+   if ctx.exprs[rv].kind != EK_IDENT: safety_expr.collect_expr_muts(sc, g, rv, st)
+   _push_arena_own(sc, g, rv, st)
+  elif sc.self_vid != NO: sc.al_grps.push(PlaceBorrow{grp=g rk=sc.self_vid pid=0 is_mut=rm_})
+  g++
+ elif rk == RK_IFACE_CALL:
+  rv = ctx.exprs[ea].a; push_recv_borrows(sc, g, rv, true, st, false)
+  if ctx.exprs[rv].kind != EK_IDENT: safety_expr.collect_expr_muts(sc, g, rv, st)
+  _push_arena_own(sc, g, rv, st)
+  g++
+ for ai..eival:
+  av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
+  if ak <= EK_NONE || _arg_is_empty(sm, av) { g++; continue }
+  pi = safety_util.arg_to_param(sm, id, ai)
+  push_arg_borrows(sc, g, av, call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av), st, false)
+  if ak != EK_IDENT: safety_expr.collect_expr_muts(sc, g, av, st)
+  _push_arena_own(sc, g, av, st)
+  g++
+ amask = 0; slots = vec.new<byte>()
+ if sc.al_arena.len > am:
+  is_fn_m = rk == RK_FN || rk == RK_METHOD; gg = 0
+  if rk == RK_METHOD:
+   ar_r = !sc.sum.closes_slot(r1, 0) && !sc.sum.arena_mutates_slot(r1, 0) && (r2 == 1 || !safety_sum.in_ar_place(sm, &sc.sum.is_ar, ctx.exprs[ea].a))
+   if ar_r: amask |= 1
+   if ng > 64: slots.push(if ar_r: 1 else: 0)
+   gg++
+  elif rk == RK_IFACE_CALL { if ng > 64 { slots.push(0) }; gg++ }
+  for ai..eival:
+   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
+   ar_a = ak > EK_NONE && is_fn_m && !sc.sum.closes_slot(r1, safety_util.arg_to_param(sm, id, ai) + 1) && !sc.sum.arena_mutates_slot(r1, safety_util.arg_to_param(sm, id, ai) + 1) && !safety_sum.in_ar_place(sm, &sc.sum.is_ar, av)
+   if ar_a && gg < 64: amask |= 1 << gg
+   if ng > 64: slots.push(if ar_a: 1 else: 0)
+   gg++
+ report_aliasing(sc, id, gm, mm, rm, am, amask, &slots, true, fi, ln, col)
+ sc.al_grps.truncate(gm); sc.al_muts.truncate(mm); sc.al_reads.truncate(rm); sc.al_arena.truncate(am); sc.al_paths.truncate(pm); slots.close()

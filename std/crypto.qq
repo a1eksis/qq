@@ -1,0 +1,484 @@
+/// Standards-verified cryptography and binary-to-text encodings:
+/// - SHA-256 (FIPS 180-4, hardware `sha256_block`, streaming & one-shot, zero heap alloc)
+/// - HMAC-SHA256 (RFC 2104, 8-byte XOR pads, zero heap alloc) + HKDF-SHA256 (RFC 5869)
+/// - Constant-time comparison (`ct_eq`), select (`ct_select`), and 8-byte wipe (`ct_zero`)
+/// - Base64 & URL-safe Base64 (strict RFC 4648 §4/§5, rejects non-zero pad bits)
+/// - Hex encoding & strict decoding
+
+import std/str
+
+const _HEX_LUT half[256] = [
+ 0x3030,0x3130,0x3230,0x3330,0x3430,0x3530,0x3630,0x3730,0x3830,0x3930,0x6130,0x6230,0x6330,0x6430,0x6530,0x6630,
+ 0x3031,0x3131,0x3231,0x3331,0x3431,0x3531,0x3631,0x3731,0x3831,0x3931,0x6131,0x6231,0x6331,0x6431,0x6531,0x6631,
+ 0x3032,0x3132,0x3232,0x3332,0x3432,0x3532,0x3632,0x3732,0x3832,0x3932,0x6132,0x6232,0x6332,0x6432,0x6532,0x6632,
+ 0x3033,0x3133,0x3233,0x3333,0x3433,0x3533,0x3633,0x3733,0x3833,0x3933,0x6133,0x6233,0x6333,0x6433,0x6533,0x6633,
+ 0x3034,0x3134,0x3234,0x3334,0x3434,0x3534,0x3634,0x3734,0x3834,0x3934,0x6134,0x6234,0x6334,0x6434,0x6534,0x6634,
+ 0x3035,0x3135,0x3235,0x3335,0x3435,0x3535,0x3635,0x3735,0x3835,0x3935,0x6135,0x6235,0x6335,0x6435,0x6535,0x6635,
+ 0x3036,0x3136,0x3236,0x3336,0x3436,0x3536,0x3636,0x3736,0x3836,0x3936,0x6136,0x6236,0x6336,0x6436,0x6536,0x6636,
+ 0x3037,0x3137,0x3237,0x3337,0x3437,0x3537,0x3637,0x3737,0x3837,0x3937,0x6137,0x6237,0x6337,0x6437,0x6537,0x6637,
+ 0x3038,0x3138,0x3238,0x3338,0x3438,0x3538,0x3638,0x3738,0x3838,0x3938,0x6138,0x6238,0x6338,0x6438,0x6538,0x6638,
+ 0x3039,0x3139,0x3239,0x3339,0x3439,0x3539,0x3639,0x3739,0x3839,0x3939,0x6139,0x6239,0x6339,0x6439,0x6539,0x6639,
+ 0x3061,0x3161,0x3261,0x3361,0x3461,0x3561,0x3661,0x3761,0x3861,0x3961,0x6161,0x6261,0x6361,0x6461,0x6561,0x6661,
+ 0x3062,0x3162,0x3262,0x3362,0x3462,0x3562,0x3662,0x3762,0x3862,0x3962,0x6162,0x6262,0x6362,0x6462,0x6562,0x6662,
+ 0x3063,0x3163,0x3263,0x3363,0x3463,0x3563,0x3663,0x3763,0x3863,0x3963,0x6163,0x6263,0x6363,0x6463,0x6563,0x6663,
+ 0x3064,0x3164,0x3264,0x3364,0x3464,0x3564,0x3664,0x3764,0x3864,0x3964,0x6164,0x6264,0x6364,0x6464,0x6564,0x6664,
+ 0x3065,0x3165,0x3265,0x3365,0x3465,0x3565,0x3665,0x3765,0x3865,0x3965,0x6165,0x6265,0x6365,0x6465,0x6565,0x6665,
+ 0x3066,0x3166,0x3266,0x3366,0x3466,0x3566,0x3666,0x3766,0x3866,0x3966,0x6166,0x6266,0x6366,0x6466,0x6566,0x6666
+]
+
+const _B64_DEC byte[256] = [
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,62,0xff,0xff,0xff,63,52,53,54,55,56,57,58,59,60,61,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,0xff,0xff,0xff,0xff,0xff,
+ 0xff,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff
+]
+
+const _B64U_DEC byte[256] = [
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,62,0xff,0xff,52,53,54,55,56,57,58,59,60,61,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,0xff,0xff,0xff,0xff,63,
+ 0xff,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff
+]
+
+const _SHA256_IV u32[8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]
+
+_u64_le(p const *byte,o uint) uint:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+
+_sha256_store(h const *u32,out *byte) uses mem:
+ for i..4:
+  w=(bswap32(h[i*2]) as uint)|((bswap32(h[i*2+1]) as uint)<<32)
+  memcpy((out as uint+i*8) as *byte,&w,8)
+
+/// Streaming FIPS 180-4 SHA-256 hasher (zero heap allocation).
+struct Sha256:
+ h u32[8]
+ buf byte[64]
+ blen, total uint
+
+/// Initializes a new SHA-256 state.
+sha256_init() Sha256: Sha256{h=_SHA256_IV blen=0 total=0}
+
+Sha256.update(data const *byte,n uint) uses mem:
+ assert(n<=0x1fff_ffff_ffff_ffff-total)
+ total+=n; i=0
+ if blen>0:
+  need=64-blen
+  take=if n<need: n else: need
+  if take>0: memcpy((buf.ptr as uint+blen) as *byte,data,take)
+  blen+=take; i=take
+  if blen<64: return
+  sha256_block(h.ptr,buf.ptr); blen=0
+ while n-i>=64:
+  sha256_block(h.ptr,(data as uint+i) as const *byte); i+=64
+ rem=n-i
+ if rem>0: memcpy(buf.ptr,(data as uint+i) as const *byte,rem)
+ blen=rem
+
+_sha256_iv(h *u32) uses mem: memcpy(h,_SHA256_IV.ptr,32)
+
+/// Resets the SHA-256 state to the initial IV and clears buffered bytes.
+Sha256.reset():
+ trust { _sha256_iv(h.ptr); memzero(buf.ptr,64) }
+ blen=0; total=0
+
+Sha256._finish_raw(out *byte) uses mem:
+ bits=total<<3
+ buf[blen]=0x80; blen++
+ if blen>56:
+  if blen<64: memzero((buf.ptr as uint+blen) as *byte,64-blen)
+  sha256_block(h.ptr,buf.ptr); blen=0
+ if blen<56: memzero((buf.ptr as uint+blen) as *byte,56-blen)
+ buf[56]=((bits>>56)&0xff) as byte; buf[57]=((bits>>48)&0xff) as byte
+ buf[58]=((bits>>40)&0xff) as byte; buf[59]=((bits>>32)&0xff) as byte
+ buf[60]=((bits>>24)&0xff) as byte; buf[61]=((bits>>16)&0xff) as byte
+ buf[62]=((bits>>8)&0xff) as byte; buf[63]=(bits&0xff) as byte
+ sha256_block(h.ptr,buf.ptr)
+ _sha256_store(h.ptr,out)
+
+Sha256.finish(out *byte) uses mem { _finish_raw(out); reset() }
+
+/// Computes the 32-byte FIPS 180-4 SHA-256 digest of `data[0..n]` into `out[0..32]`.
+sha256(data const *byte,n uint,out *byte) uses mem:
+ st=sha256_init(); st.update(data,n); st._finish_raw(out)
+
+/// Computes the 32-byte FIPS 180-4 SHA-256 digest of string `s` into `out[0..32]`.
+sha256_str(s str,out *byte) uses mem: sha256(s.ptr,s.len,out)
+
+/// Writes 64 lowercase hex ASCII bytes of the SHA-256 digest into `out[0..64]`.
+sha256_hex(data const *byte,n uint,out *byte) uses mem:
+ dig byte[32]; sha256(data,n,dig.ptr); hex_encode(dig.ptr,32,out)
+
+/// Returns an owned 64-byte lowercase hex SHA-256 digest of `s` (caller calls `close()`).
+sha256_hex_buf(s str) str.Buf uses alloc:
+ b=str.buf_with_cap(64)
+ trust { sha256_hex(s.ptr,s.len,b.ptr); b.len=64 }
+ b
+
+/// Computes the 32-byte RFC 2104 HMAC-SHA256 tag into `out[0..32]` (zero heap alloc).
+hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses mem:
+ assert(mlen<=0x1fff_ffff_ffff_ffbf)
+ kbuf u64[8]; blk u64[8]; h u32[8]
+ if klen==32: memcpy(kbuf.ptr,key,32)
+ elif klen>64: sha256(key,klen,kbuf.ptr as *byte)
+ elif klen>0: memcpy(kbuf.ptr,key,klen)
+ for i..8: kbuf[i]^=0x3636_3636_3636_3636
+ _sha256_iv(h.ptr); sha256_block(h.ptr,kbuf.ptr as const *byte)
+ i=0
+ while mlen-i>=64 { sha256_block(h.ptr,(msg as uint+i) as const *byte); i+=64 }
+ rem=mlen-i
+ if rem>0: memcpy(blk.ptr,(msg as uint+i) as const *byte,rem)
+ (blk.ptr as *byte)[rem]=0x80
+ if rem>=56 { sha256_block(h.ptr,blk.ptr as const *byte); memzero(blk.ptr,56) }
+ blk[7]=bswap64((mlen+64)<<3)
+ sha256_block(h.ptr,blk.ptr as const *byte)
+ // Outer hash is always 64B opad + 32B inner = 96B (768 bits = 0x0300): direct 2-block compress.
+ _sha256_store(h.ptr,blk.ptr as *byte)
+ blk[4]=0x80; blk[5]=0; blk[6]=0; blk[7]=0x0003_0000_0000_0000
+ for j..8: kbuf[j]^=0x6a6a_6a6a_6a6a_6a6a
+ _sha256_iv(h.ptr); sha256_block(h.ptr,kbuf.ptr as const *byte); sha256_block(h.ptr,blk.ptr as const *byte)
+ _sha256_store(h.ptr,out)
+ kp=kbuf.ptr as uint; qp=blk.ptr as uint; hp=h.ptr as uint
+ for w..8 { store((kp+w*8) as *uint,0); store((qp+w*8) as *uint,0); store((hp+w*4) as *u32,0) }
+
+/// Returns an owned 32-byte HMAC-SHA256 tag for `(key, msg)` (caller calls `close()`).
+hmac_sha256_str(key,msg str) str.Buf uses alloc:
+ b=str.buf_with_cap(32)
+ trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,b.ptr); b.len=32 }
+ b
+
+/// Returns an owned 64-byte lowercase hex HMAC-SHA256 tag (caller calls `close()`).
+hmac_sha256_hex_buf(key,msg str) str.Buf uses alloc:
+ tag byte[32]; b=str.buf_with_cap(64)
+ trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,tag.ptr); hex_encode(tag.ptr,32,b.ptr); ct_zero(tag.ptr,32); b.len=64 }
+ b
+
+/// RFC 5869 HKDF-SHA256 (extract + expand, zero heap alloc; fails `badlen` if `out.len > 8160`).
+hkdf_sha256(ikm,salt,info str,out []byte)!badlen:
+ if out.len>8160: fail badlen
+ if out.len==0: return
+ prk byte[32]; kbuf u64[8]; ipad u64[8]; opad u64[8]; t byte[32]; obuf byte[64]; ctr byte[1]
+ trust:
+  hmac_sha256(salt.ptr,salt.len,ikm.ptr,ikm.len,prk.ptr)
+  memcpy(kbuf.ptr,prk.ptr,32)
+  for i..8 { ipad[i]=kbuf[i]^0x3636_3636_3636_3636; opad[i]=kbuf[i]^0x5c5c_5c5c_5c5c_5c5c }
+  obuf[32]=0x80; obuf[62]=0x03
+  pos=0; tlen=0; c=1; st=sha256_init()
+  while pos<out.len:
+   _sha256_iv(st.h.ptr); st.blen=0; st.total=64
+   sha256_block(st.h.ptr,ipad.ptr as const *byte)
+   if tlen>0: st.update(t.ptr,tlen)
+   if info.len>0: st.update(info.ptr,info.len)
+   ctr[0]=c as byte; st.update(ctr.ptr,1); st._finish_raw(obuf.ptr)
+   _sha256_iv(st.h.ptr)
+   sha256_block(st.h.ptr,opad.ptr as const *byte)
+   sha256_block(st.h.ptr,obuf.ptr)
+   _sha256_store(st.h.ptr,t.ptr)
+   rem=out.len-pos; take=if rem<32: rem else: 32
+   memcpy((out.ptr as uint+pos) as *byte,t.ptr,take)
+   pos+=take; tlen=32; c++
+  ct_zero(prk.ptr,32); ct_zero(kbuf.ptr as *byte,64); ct_zero(ipad.ptr as *byte,64)
+  ct_zero(opad.ptr as *byte,64); ct_zero(t.ptr,32); ct_zero(obuf.ptr,64); ct_zero((&st) as *byte,Sha256.size)
+
+/// Constant-time equality comparison of `a[0..n]` and `b[0..n]` (no early exit).
+ct_eq(a const *byte,b const *byte,n uint) bool uses mem:
+ diff=0 as byte
+ for i..n: diff|=a[i]^b[i]
+ diff==0
+
+/// Constant-time equality comparison of strings `a` and `b` (no early exit on equal lengths).
+ct_eq_str(a,b str) bool:
+ if a.len!=b.len: return false
+ if a.len==0: return true
+ trust { ct_eq(a.ptr,b.ptr,a.len) }
+
+/// Branchless constant-time select: returns `a` if `cond`, else `b`.
+ct_select(cond bool,a,b uint) uint: b^((a^b)&(0-(cond as uint)))
+
+/// Wipes `p[0..n]` via 8-byte aligned volatile stores (byte prefix/tail for alignment/remainder).
+ct_zero(p *byte,n uint) uses mem:
+ base=p as uint; i=0
+ while i<n&&((base+i)&7)!=0 { store((base+i) as *byte,0); i++ }
+ while n-i>=8 { store((base+i) as *uint,0); i+=8 }
+ while i<n { store((base+i) as *byte,0); i++ }
+
+/// Encodes `src[0..n]` as `2 * n` lowercase hexadecimal ASCII bytes into `out`.
+hex_encode(src const *byte,n uint,out *byte) uses mem:
+ lut=_HEX_LUT.ptr as const *half; i=0; o=0; tmp u64[2]
+ while n-i>=8:
+  tmp[0]=(lut[src[i] as uint] as uint)|((lut[src[i+1] as uint] as uint)<<16)|((lut[src[i+2] as uint] as uint)<<32)|((lut[src[i+3] as uint] as uint)<<48)
+  tmp[1]=(lut[src[i+4] as uint] as uint)|((lut[src[i+5] as uint] as uint)<<16)|((lut[src[i+6] as uint] as uint)<<32)|((lut[src[i+7] as uint] as uint)<<48)
+  memcpy((out as uint+o) as *byte,tmp.ptr,16)
+  i+=8; o+=16
+ while n-i>=4:
+  w=(lut[src[i] as uint] as uint)|((lut[src[i+1] as uint] as uint)<<16)|((lut[src[i+2] as uint] as uint)<<32)|((lut[src[i+3] as uint] as uint)<<48)
+  memcpy((out as uint+o) as *byte,&w,8)
+  i+=4; o+=8
+ while i<n:
+  h=lut[src[i] as uint]
+  memcpy((out as uint+o) as *byte,&h,2)
+  i++; o+=2
+
+/// Returns an owned lowercase hexadecimal encoding of `s` (caller calls `close()`).
+hex_encode_str(s str) str.Buf uses alloc:
+ if s.len==0: return str.buf_new()
+ assert(s.len<=0x3fff_ffff_ffff_ffff)
+ b=str.buf_with_cap(s.len<<1)
+ trust { hex_encode(s.ptr,s.len,b.ptr); b.len=s.len<<1 }
+ b
+
+_hex_nib(c byte) uint:
+ match c:
+  '0'..='9': (c-'0') as uint
+  'a'..='f': (c-'a'+10) as uint
+  'A'..='F': (c-'A'+10) as uint
+  _: 0xff
+
+/// Strictly decodes hexadecimal string `s` into `dst` (rejects odd length / non-hex; leaves `dst.len` unchanged).
+hex_decode(s str,dst *str.Buf) bool uses alloc:
+ n=s.len
+ if (n&1)!=0: return false
+ if n==0: return true
+ dst.reserve(n>>1)
+ trust:
+  sp=s.ptr; out=dst.ptr; o=dst.len; i=0; bad=0
+  m5f=0x5f5f_5f5f_5f5f_5f5f; m76=0x7676_7676_7676_7676; m79=0x7979_7979_7979_7979
+  while n-i>=16:
+   x=_u64_le(sp,i); t0=(x&0x7f7f_7f7f_7f7f_7f7f)^0x3030_3030_3030_3030
+   t1=(x&m5f)^0x4040_4040_4040_4040
+   bad|=x|((t0+m76)&((t1+m79)|(~(t1+0x7f7f_7f7f_7f7f_7f7f))))
+   t0=x&0x4040_4040_4040_4040; t1=(x&0x0f0f_0f0f_0f0f_0f0f)+(t0>>3)+(t0>>6)
+   t1=((t1*4097)>>8)&0x00ff_00ff_00ff_00ff
+   t1=(t1|(t1>>8))&0x0000_ffff_0000_ffff; b0=(t1|(t1>>16))&0xffff_ffff
+   x=_u64_le(sp,i+8); t0=(x&0x7f7f_7f7f_7f7f_7f7f)^0x3030_3030_3030_3030
+   t1=(x&m5f)^0x4040_4040_4040_4040
+   bad|=x|((t0+m76)&((t1+m79)|(~(t1+0x7f7f_7f7f_7f7f_7f7f))))
+   t0=x&0x4040_4040_4040_4040; t1=(x&0x0f0f_0f0f_0f0f_0f0f)+(t0>>3)+(t0>>6)
+   t1=((t1*4097)>>8)&0x00ff_00ff_00ff_00ff
+   t1=(t1|(t1>>8))&0x0000_ffff_0000_ffff
+   w=b0|(((t1|(t1>>16))&0xffff_ffff)<<32)
+   memcpy((out as uint+o) as *byte,&w,8)
+   o+=8; i+=16
+  if (bad&0x8080_8080_8080_8080)!=0: return false
+  while i<n:
+   hi=_hex_nib(sp[i]); lo=_hex_nib(sp[i+1])
+   if ((hi|lo)&0x80)!=0: return false
+   out[o]=((hi<<4)|lo) as byte; o++; i+=2
+  dst.len=o
+ true
+
+_b64_enc(src const *byte,n uint,dst *str.Buf,alpha str,pad bool) uses alloc mem:
+ if n==0: return
+ assert(n<=0x1fff_ffff_ffff_ffff)
+ dst.reserve(((n+2)/3)*4)
+ ap=alpha.ptr; out=dst.ptr; o=dst.len; i=0
+ while n-i>=8:
+  v=bswap64(_u64_le(src,i))
+  w=(ap[v>>58] as uint)|((ap[(v>>52)&63] as uint)<<8)|((ap[(v>>46)&63] as uint)<<16)|((ap[(v>>40)&63] as uint)<<24)|((ap[(v>>34)&63] as uint)<<32)|((ap[(v>>28)&63] as uint)<<40)|((ap[(v>>22)&63] as uint)<<48)|((ap[(v>>16)&63] as uint)<<56)
+  memcpy((out as uint+o) as *byte,&w,8)
+  o+=8; i+=6
+ while n-i>=3:
+  v=((src[i] as uint)<<16)|((src[i+1] as uint)<<8)|(src[i+2] as uint)
+  out[o]=ap[(v>>18)&63]; out[o+1]=ap[(v>>12)&63]; out[o+2]=ap[(v>>6)&63]; out[o+3]=ap[v&63]
+  o+=4; i+=3
+ rem=n-i
+ if rem==1:
+  v=(src[i] as uint)<<16; out[o]=ap[(v>>18)&63]; out[o+1]=ap[(v>>12)&63]; o+=2
+  if pad { out[o]='='; out[o+1]='='; o+=2 }
+ elif rem==2:
+  v=((src[i] as uint)<<16)|((src[i+1] as uint)<<8)
+  out[o]=ap[(v>>18)&63]; out[o+1]=ap[(v>>12)&63]; out[o+2]=ap[(v>>6)&63]; o+=3
+  if pad { out[o]='='; o++ }
+ dst.len=o
+
+/// Encodes `src[0..n]` using RFC 4648 standard Base64 with `=` padding into `dst`.
+b64_encode(src const *byte,n uint,dst *str.Buf) uses alloc mem: _b64_enc(src,n,dst,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",true)
+
+/// Returns an owned RFC 4648 standard Base64 encoding of `s` (caller calls `close()`).
+b64_encode_str(s str) str.Buf uses alloc:
+ b=str.buf_new()
+ trust { b64_encode(s.ptr,s.len,&b) }
+ b
+
+/// Encodes `s` using RFC 4648 §5 URL-safe Base64 without padding into `dst`.
+b64url_encode(s str,dst *str.Buf) uses alloc: trust { _b64_enc(s.ptr,s.len,dst,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",false) }
+
+_b64_dec_raw(s str,dst *str.Buf,lp const *byte,padded bool) bool uses alloc mem:
+ n=s.len
+ if n==0: return true
+ rem=n&3
+ if padded&&rem!=0: return false
+ if !padded&&rem==1: return false
+ dst.reserve(((n>>2)*3)+(if rem>0: rem-1 else: 0))
+ sp=s.ptr; out=dst.ptr; o=dst.len; i=0; bad=0
+ lim=if padded: n-4 else: n-rem
+ while lim-i>=16:
+  c=_u64_le(sp,i)
+  v0=lp[c&0xff] as uint; v1=lp[(c>>8)&0xff] as uint; v2=lp[(c>>16)&0xff] as uint; v3=lp[(c>>24)&0xff] as uint
+  bad|=v0|v1|v2|v3; t0=(v0<<18)|(v1<<12)|(v2<<6)|v3
+  v0=lp[(c>>32)&0xff] as uint; v1=lp[(c>>40)&0xff] as uint; v2=lp[(c>>48)&0xff] as uint; v3=lp[c>>56] as uint
+  bad|=v0|v1|v2|v3; t1=(v0<<18)|(v1<<12)|(v2<<6)|v3
+  c=_u64_le(sp,i+8)
+  v0=lp[c&0xff] as uint; v1=lp[(c>>8)&0xff] as uint; v2=lp[(c>>16)&0xff] as uint; v3=lp[(c>>24)&0xff] as uint
+  bad|=v0|v1|v2|v3; t2=(v0<<18)|(v1<<12)|(v2<<6)|v3
+  v0=lp[(c>>32)&0xff] as uint; v1=lp[(c>>40)&0xff] as uint; v2=lp[(c>>48)&0xff] as uint; v3=lp[c>>56] as uint
+  bad|=v0|v1|v2|v3; t3=(v0<<18)|(v1<<12)|(v2<<6)|v3
+  w8=bswap64((t0<<40)|(t1<<16)|(t2>>8))
+  w4=bswap32((((t2&0xff)<<24)|t3) as u32)
+  memcpy((out as uint+o) as *byte,&w8,8)
+  memcpy((out as uint+o+8) as *byte,&w4,4)
+  o+=12; i+=16
+ if (bad&0x80)!=0: return false
+ while i<lim:
+  v0=lp[sp[i] as uint] as uint; v1=lp[sp[i+1] as uint] as uint; v2=lp[sp[i+2] as uint] as uint; v3=lp[sp[i+3] as uint] as uint
+  if ((v0|v1|v2|v3)&0x80)!=0: return false
+  t=(v0<<18)|(v1<<12)|(v2<<6)|v3
+  out[o]=(t>>16) as byte; out[o+1]=((t>>8)&0xff) as byte; out[o+2]=(t&0xff) as byte
+  o+=3; i+=4
+ if !padded&&rem==0 { dst.len=o; return true }
+ v0=lp[sp[lim] as uint]; v1=lp[sp[lim+1] as uint]
+ if ((v0|v1)&0x80)!=0: return false
+ if (padded&&sp[lim+2]=='=')||(!padded&&rem==2):
+  if (padded&&sp[lim+3]!='=')||(v1&0x0f)!=0: return false
+  out[o]=(v0<<2)|(v1>>4); dst.len=o+1; return true
+ v2=lp[sp[lim+2] as uint]
+ if (v2&0x80)!=0: return false
+ if (padded&&sp[lim+3]=='=')||(!padded&&rem==3):
+  if (v2&0x03)!=0: return false
+  out[o]=(v0<<2)|(v1>>4); out[o+1]=((v1&0x0f)<<4)|(v2>>2); dst.len=o+2; return true
+ v3=lp[sp[lim+3] as uint]
+ if (v3&0x80)!=0: return false
+ out[o]=(v0<<2)|(v1>>4); out[o+1]=((v1&0x0f)<<4)|(v2>>2); out[o+2]=((v2&0x03)<<6)|v3
+ dst.len=o+3; true
+
+/// Strictly decodes RFC 4648 standard Base64 (with padding) into `dst`.
+b64_decode(s str,dst *str.Buf) bool uses alloc: trust { _b64_dec_raw(s,dst,_B64_DEC.ptr as const *byte,true) }
+
+/// Strictly decodes RFC 4648 §5 URL-safe Base64 (unpadded) into `dst`.
+b64url_decode(s str,dst *str.Buf) bool uses alloc: trust { _b64_dec_raw(s,dst,_B64U_DEC.ptr as const *byte,false) }
+
+_check_sha(msg,want str):
+ out byte[64]; sha256_hex(msg.ptr,msg.len,out.ptr); assert(out[..] as str==want)
+
+_check_b64(raw,enc str) uses alloc:
+ use b=str.buf_new(); b64_encode(raw.ptr,raw.len,&b); assert(b.as_str()==enc)
+ use d=str.buf_new(); assert(b64_decode(enc,&d)&&d.as_str()==raw)
+
+test "sha256 NIST FIPS 180-4 vectors":
+ _check_sha("","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+ _check_sha("abc","ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+ _check_sha("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq","248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+ _check_sha("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu","cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")
+ st=sha256_init(); st.update("a".ptr,1); st.update("bc".ptr,2)
+ dig byte[32]; hx byte[64]; st.finish(dig.ptr); hex_encode(dig.ptr,32,hx.ptr)
+ assert(hx[..] as str=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+ // Reuse after finish() and after reset() mid-stream.
+ st.update("abc".ptr,3); st.finish(dig.ptr); hex_encode(dig.ptr,32,hx.ptr)
+ assert(hx[..] as str=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+ st.update("garbage".ptr,7); st.reset(); st.finish(dig.ptr); hex_encode(dig.ptr,32,hx.ptr)
+ assert(hx[..] as str=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+ // Padding block boundaries: 55B, 56B, 63B, 64B, 65B + multi-chunk streaming.
+ aa byte[65]; for i..65: aa[i]='a'
+ _check_sha(aa[..55] as str,"9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318")
+ _check_sha(aa[..56] as str,"b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a")
+ _check_sha(aa[..63] as str,"7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34")
+ _check_sha(aa[..64] as str,"ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+ _check_sha(aa[..65] as str,"635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
+ st.update(aa.ptr,1); st.update(aa.ptr,0); st.update(aa.ptr,63); st.update(aa.ptr,1); st.finish(dig.ptr); hex_encode(dig.ptr,32,hx.ptr)
+ assert(hx[..] as str=="635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
+
+test "hmac-sha256 RFC 4231 and hkdf RFC 5869":
+ tag byte[32]; hx byte[64]
+ k1 byte[20]; for i..20: k1[i]=0x0b
+ hmac_sha256(k1.ptr,20,"Hi There".ptr,8,tag.ptr); hex_encode(tag.ptr,32,hx.ptr)
+ assert(hx[..] as str=="b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+ use hh=hmac_sha256_hex_buf("Jefe","what do ya want for nothing?")
+ assert(hh.as_str()=="5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+ use hs=hmac_sha256_str("Jefe","what do ya want for nothing?")
+ assert(hs.len==32&&hs[0]==0x5b&&hs[31]==0x43)
+ k3 byte[20]; m3 byte[50]; for i..20 { k3[i]=0xaa }; for i..50 { m3[i]=0xdd }
+ hmac_sha256(k3.ptr,20,m3.ptr,50,tag.ptr); hex_encode(tag.ptr,32,hx.ptr)
+ assert(hx[..] as str=="773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+ k6 byte[131]; for i..131 { k6[i]=0xaa }
+ m6="Test Using Larger Than Block-Size Key - Hash Key First"
+ hmac_sha256(k6.ptr,131,m6.ptr,m6.len,tag.ptr); hex_encode(tag.ptr,32,hx.ptr)
+ assert(hx[..] as str=="60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+ // Verify hmac_sha256 across inner padding boundary rem=55/56/63/64 (RFC 4231 TC7: 131B key, 152B msg).
+ m7="This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+ hmac_sha256(k6.ptr,131,m7.ptr,m7.len,tag.ptr); hex_encode(tag.ptr,32,hx.ptr)
+ assert(hx[..] as str=="9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
+ // RFC 5869 TC1 & TC3 + badlen.
+ ikm byte[22]; for i..22 { ikm[i]=0x0b }
+ salt byte[13]; for i..13 { salt[i]=i as byte }
+ info byte[10]; for i..10 { info[i]=(0xf0+i) as byte }
+ okm byte[42]; ohx byte[84]
+ hkdf_sha256(ikm[..] as str,salt[..] as str,info[..] as str,okm[..])?
+ hex_encode(okm.ptr,42,ohx.ptr)
+ assert(ohx[..] as str=="3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+ hkdf_sha256(ikm[..] as str,"","",okm[..])?
+ hex_encode(okm.ptr,42,ohx.ptr)
+ assert(ohx[..] as str=="8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+ // RFC 5869 TC2 (80B IKM, 80B salt, 80B info, 82B OKM), empty out, max 8160B, and badlen 8161B.
+ ikm2 byte[80]; salt2 byte[80]; info2 byte[80]; okm2 byte[82]
+ for i..80 { ikm2[i]=i as byte; salt2[i]=(0x60+i) as byte; info2[i]=(0xb0+i) as byte }
+ hkdf_sha256(ikm2[..] as str,salt2[..] as str,info2[..] as str,okm2[..])?
+ use oh2=hex_encode_str(okm2[..] as str)
+ assert(oh2.as_str()=="b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87")
+ hkdf_sha256("a","","",okm[0..0])?
+ big byte[8161]; hkdf_sha256("a","","",big[..8160])?
+ bad_l=false; hkdf_sha256("a","","",big[..]) !badlen: bad_l=true
+ assert(bad_l)
+
+test "ct_eq, ct_zero, hex, and RFC 4648 base64/base64url":
+ assert(ct_eq("abc".ptr,"abc".ptr,3)&&!ct_eq("abc".ptr,"abd".ptr,3)&&ct_eq("x".ptr,"y".ptr,0))
+ assert(ct_eq_str("abc","abc")&&!ct_eq_str("abc","abd")&&!ct_eq_str("abc","ab")&&ct_eq_str("",""))
+ use hx0=hex_encode_str(""); use hx1=hex_encode_str("Ab\xff"); assert(hx0.len==0&&hx1.as_str()=="4162ff")
+ use b640=b64_encode_str(""); use b641=b64_encode_str("foobar"); assert(b640.len==0&&b641.as_str()=="Zm9vYmFy")
+ _check_b64("",""); _check_b64("f","Zg=="); _check_b64("fo","Zm8="); _check_b64("foo","Zm9v")
+ _check_b64("foob","Zm9vYg=="); _check_b64("fooba","Zm9vYmE="); _check_b64("foobar","Zm9vYmFy")
+ use d=str.buf_new(); d.push_byte('!')
+ assert(!b64_decode("Zg=",&d)&&!b64_decode("Z===",&d)&&!b64_decode("Zg==Zg==",&d))
+ assert(!b64_decode("Zh==",&d)&&!b64_decode("Zm9=",&d)&&!b64_decode("Zm!v",&d)&&!b64_decode("=m9v",&d))
+ assert(!b64_decode("Zg=A",&d)&&!b64_decode("====",&d)&&!b64_decode("A",&d)&&b64_decode("",&d)&&d.len==1)
+ // RFC 4648 §5 unpadded base64url (0xfb 0xff 0xfe -> -__-).
+ use ub=str.buf_new(); ur byte[3] = [0xfb,0xff,0xfe]
+ b64url_encode(ur[..] as str,&ub); assert(ub.as_str()=="-__-")
+ b64url_encode("f",&ub); assert(ub.as_str()=="-__-Zg")
+ use ud=str.buf_new()
+ assert(b64url_decode("-__-",&ud)&&ud.as_str()==ur[..] as str)
+ ud.clear(); assert(b64url_decode("Zg",&ud)&&ud.as_str()=="f")
+ ud.clear(); assert(b64url_decode("Zm8",&ud)&&ud.as_str()=="fo")
+ assert(!b64url_decode("Z",&ud)&&!b64url_decode("Zg==",&ud)&&!b64url_decode("+/+/",&ud)&&!b64url_decode("Zh",&ud)&&!b64url_decode("Zm9",&ud)&&!b64url_decode("AAAAA",&ud))
+ assert(b64url_decode("",&ud)&&hex_decode("",&d)&&d.len==1)
+ assert(hex_decode("00AbFf",&d)&&d.len==4&&d[1]==0&&d[2]==0xab&&d[3]==0xff)
+ assert(!hex_decode("0",&d)&&!hex_decode("0g",&d)&&d.len==4)
+ zp byte[31]; for i..31 { zp[i]=0x5a }
+ ct_zero((zp.ptr as uint+3) as *byte,23)
+ assert(zp[2]==0x5a&&zp[3]==0&&zp[25]==0&&zp[26]==0x5a)
+ assert(ct_select(true,0x11,0x22)==0x11&&ct_select(false,0x11,0x22)==0x22)
+ use hb=sha256_hex_buf("abc"); assert(hb.as_str()=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+ raw_d byte[32]; sha256_str("abc",raw_d.ptr); assert(raw_d[0]==0xba&&raw_d[31]==0xad)
+ // Unaligned hex_encode + full 256-byte LUT check + multi-block b64/b64url roundtrip (0..48B).
+ all256 byte[256]; for i..256 { all256[i]=i as byte }
+ hbuf byte[513]; hex_encode(all256.ptr,256,(hbuf.ptr as uint+1) as *byte)
+ use dh=str.buf_new(); assert(hex_decode(hbuf[1..] as str,&dh)&&dh.len==256&&ct_eq(dh.ptr,all256.ptr,256))
+ use eb=str.buf_new(); use db=str.buf_new()
+ for ln..49:
+  eb.clear(); db.clear()
+  b64_encode(all256.ptr,ln,&eb); assert(b64_decode(eb.as_str(),&db)&&db.len==ln&&ct_eq(db.ptr,all256.ptr,ln))
+  eb.clear(); db.clear()
+  b64url_encode(all256[..ln] as str,&eb); assert(b64url_decode(eb.as_str(),&db)&&db.len==ln&&ct_eq(db.ptr,all256.ptr,ln))
+ // Exhaustive 256-byte SWAR hex validator check + invalid byte inside 16-char b64 fast block.
+ db.clear(); db.push_byte('!'); assert(!b64_decode("AAAAAAAAAAAAAAAAAAA!",&db)&&db.len==1)
+ hx16 byte[16]; for j..16: hx16[j]='0'
+ for b..256:
+  hx16[7]=b as byte; db.clear()
+  assert(hex_decode(hx16[..] as str,&db)==str.is_hex(b as byte))

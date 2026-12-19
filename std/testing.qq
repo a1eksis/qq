@@ -1,0 +1,70 @@
+/// Compact agent-first test assertions (printing `FAIL <msg>: got <g> want <w>`
+/// to stderr before trapping) and a deterministic byte-buffer fuzz driver.
+
+import std/io
+import std/str
+import std/rand
+
+_eprint_u(v uint):
+ if v==0 { io.eprint("0"); return }
+ tmp byte[24]; n=24; x=v
+ while x>0 { n--; tmp[n]=('0' as uint+x%10) as byte; x/=10 }
+ io.eprint(tmp[n..] as str)
+
+_eprint_i(v int):
+ if v<0 { io.eprint("-"); _eprint_u(0-(v as uint)) }
+ else: _eprint_u(v as uint)
+
+_fail_hdr(msg str) { io.eprint("FAIL "); io.eprint(msg); io.eprint(": got ") }
+_fail_u(msg str,got uint,op str,want uint) uses io panic { _fail_hdr(msg); _eprint_u(got); io.eprint(op); _eprint_u(want); io.eprint("\n"); trap() }
+_fail_i(msg str,got int,op str,want int) uses io panic { _fail_hdr(msg); _eprint_i(got); io.eprint(op); _eprint_i(want); io.eprint("\n"); trap() }
+_fail_s(msg,got,op,want str) uses io panic { _fail_hdr(msg); io.eprint(got); io.eprint(op); io.eprintln(want); trap() }
+
+ok(cond bool,msg str) uses io panic: if !cond { io.eprint("FAIL "); io.eprintln(msg); trap() }
+eq_u(got,want uint,msg str) uses io panic: if got!=want: _fail_u(msg,got," want ",want)
+eq_u64(got,want uint,msg str) uses io panic: eq_u(got,want,msg)
+ne_u(got,bad uint,msg str) uses io panic: if got==bad: _fail_u(msg,got," want != ",bad)
+neq_u64(got,bad uint,msg str) uses io panic: ne_u(got,bad,msg)
+lt_u(got,bound uint,msg str) uses io panic: if !(got<bound): _fail_u(msg,got," want < ",bound)
+le_u(got,bound uint,msg str) uses io panic: if !(got<=bound): _fail_u(msg,got," want <= ",bound)
+gt_u(got,bound uint,msg str) uses io panic: if !(got>bound): _fail_u(msg,got," want > ",bound)
+ge_u(got,bound uint,msg str) uses io panic: if !(got>=bound): _fail_u(msg,got," want >= ",bound)
+eq_i(got,want int,msg str) uses io panic: if got!=want: _fail_i(msg,got," want ",want)
+eq_i64(got,want int,msg str) uses io panic: eq_i(got,want,msg)
+ne_i(got,bad int,msg str) uses io panic: if got==bad: _fail_i(msg,got," want != ",bad)
+lt_i(got,bound int,msg str) uses io panic: if !(got<bound): _fail_i(msg,got," want < ",bound)
+le_i(got,bound int,msg str) uses io panic: if !(got<=bound): _fail_i(msg,got," want <= ",bound)
+eq_s(got,want str,msg str) uses io panic: if got!=want: _fail_s(msg,got," want ",want)
+eq_str(got,want str,msg str) uses io panic: eq_s(got,want,msg)
+ne_s(got,bad str,msg str) uses io panic: if got==bad: _fail_s(msg,got," want != ",bad)
+contains(hay,needle str,msg str) uses io panic: if !str.contains(hay,needle): _fail_s(msg,hay," want contains ",needle)
+contains_str(hay,needle str,msg str) uses io panic: contains(hay,needle,msg)
+eq_bool(got,want bool,msg str) uses io panic: if got!=want: _fail_s(msg,if got: "true" else: "false"," want ",if want: "true" else: "false")
+
+/// Deterministic fuzz harness: invokes `f` `iters` times with a reused buffer of
+/// random length `0..=max_len` filled with pseudorandom bytes from `seed`.
+fuzz_bytes(seed,iters,max_len uint,f fn([]byte)) uses alloc:
+ r=rand.rng(seed)
+ use b=str.buf_with_cap(if max_len>0: max_len else: 1)
+ for _i..iters:
+  n=if max_len==0: 0 else: r.below(max_len+1)
+  sl=trust { b.ptr[..n] }
+  if n>0: r.fill(sl)
+  f(sl)
+
+mut _facc uint = 0
+_fuzz_check(s []byte) { assert(s.len<=32); for b in s: _facc=_facc*131+(b as uint) }
+_fuzz_zero(s []byte): assert(s.len==0)
+
+test "test assertions and fuzz_bytes":
+ imin=(0x8000_0000_0000_0000) as int; imax=(0x7fff_ffff_ffff_ffff) as int
+ umax=0xffff_ffff_ffff_ffff
+ ok(true,"ok"); eq_u(42,42,"u"); eq_u64(umax,umax,"u64"); ne_u(1,2,"ne"); neq_u64(0,umax,"neq")
+ eq_i(imin,imin,"imin"); eq_i64(imax,imax,"imax"); ne_i(-1,0,"nei"); lt_i(imin,0,"lti"); le_i(-7,-7,"lei")
+ eq_s("qq","qq","s"); eq_str("","","empty"); ne_s("a","b","nes"); eq_bool(true,true,"bt"); eq_bool(false,false,"bf")
+ contains("hello world","world","sub"); contains_str("abc","","empty_sub")
+ lt_u(3,4,"lt"); le_u(4,4,"le"); gt_u(5,4,"gt"); ge_u(4,4,"ge")
+ _facc=0; fuzz_bytes(123,50,32,_fuzz_check); h1=_facc
+ _facc=0; fuzz_bytes(123,50,32,_fuzz_check); h2=_facc
+ assert(h1==h2&&h1!=0)
+ fuzz_bytes(123,10,0,_fuzz_zero); fuzz_bytes(123,0,32,_fuzz_zero)

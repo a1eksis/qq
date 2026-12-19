@@ -1,0 +1,270 @@
+/// Selective/wildcard import resolution, validation, and lazy prelude (`Vec`, `Buf`).
+
+import ast.*; import pool.*; import tys.*
+IMP_AMBIG = 0xfffffffe
+
+PK_ANY = 1
+PK_VALUE = 2
+PK_CALLABLE = 3
+PK_TYPE = 4
+PK_GTYPE = 5
+PK_ENUM = 6
+PK_CONST = 7
+PK_CONST_ARR = 8
+PK_GLOBAL = 9
+PK_GFN = 10
+PK_ERRALIAS = 11
+PK_ASSIGN = 12
+
+resolve_imp_mod(sm *Sema, imp_path str) uint uses alloc mem:
+ last = path_base(imp_path)
+ if str.ends_with(last, ".qq"): last = last[0..last.len - 3]
+ if m0 = sm.mod_map.get(imp_path): return m0
+ if str.starts_with(imp_path, "std/"):
+  if ms = sm.mod_map.get(join2(&sm.ctx.sp, "std_", last)): return ms
+ sm.mod_map.get(last) ?? NO
+
+_list_has(sm *Sema, head uint, tmi uint) bool:
+ cur = head
+ while cur != NO:
+  nd = sm.imp_nodes[cur]
+  if nd.tmi == tmi: return true
+  cur = nd.next
+ false
+
+_push_node(sm *Sema, head uint, tmi uint) uint uses alloc:
+ if _list_has(sm, head, tmi): return head
+ id = sm.imp_nodes.len
+ sm.imp_nodes.push(ImpNode{tmi=tmi next=head})
+ id
+
+/// Registers module-level aliases plus selective (`: A, B`) and wildcard (`.*`) imports.
+reg_imports(sm *Sema) uses alloc mem:
+ nm = sm.ctx.mods.len
+ for _i..nm { sm.glob_head.push(NO); sm.has_imp.push(0) }
+ for mi..nm:
+  m = sm.ctx.mods[mi]
+  for ii..m.imp_n:
+   imp = sm.ctx.imports[m.imp_s + ii]
+   last = path_base(imp.path)
+   if str.ends_with(last, ".qq"): last = last[0..last.len - 3]
+   al = if imp.alias.len > 0: imp.alias else: last
+   tmi = resolve_imp_mod(sm, imp.path)
+   if tmi == NO: continue
+   sm.alias_map.set(key_mi(&sm.ctx.sp, mi, al), tmi)
+   if imp.kind == IK_ALL:
+    nh = _push_node(sm, sm.glob_head[mi], tmi); sm.glob_head[mi] = nh
+    sm.has_imp[mi] = 1
+   elif imp.kind == IK_LIST:
+    for j..imp.item_n:
+     it = sm.ctx.imp_items[imp.item_s + j]
+     if is_priv(it.name): continue
+     sk = key_mi(&sm.ctx.sp, mi, it.name)
+     cur = sm.sel_head.get(sk) ?? NO
+     nh = _push_node(sm, cur, tmi); sm.sel_head.set(sk, nh)
+    sm.has_imp[mi] = 1
+
+_has_sym_buf(sm *Sema, tmi uint, nm str, pk uint, kbuf []byte) bool uses alloc mem:
+ mk = key_mi_buf(kbuf, tmi, nm, &sm.ctx.sp)
+ if pk == PK_CONST: return sm.const_map.has(mk)
+ if pk == PK_CONST_ARR: return sm.const_arr_map.has(mk)
+ if pk == PK_GLOBAL: return sm.glob_map.has(mk)
+ if pk == PK_ENUM: return sm.enum_map.has(mk)
+ if pk == PK_GFN: return sm.gfn_map.has(mk)
+ if pk == PK_ERRALIAS: return sm.ealias_map.has(mk)
+ if pk == PK_TYPE: return sm.struct_map.has(mk) || sm.enum_map.has(mk) || sm.iface_map.has(mk)
+ if pk == PK_GTYPE: return sm.gstruct_map.has(mk) || sm.genum_map.has(mk)
+ if pk == PK_ASSIGN: return sm.glob_map.has(mk) || sm.const_map.has(mk) || sm.const_arr_map.has(mk)
+ if pk == PK_VALUE: return sm.glob_map.has(mk) || sm.const_map.has(mk) || sm.const_arr_map.has(mk) || sm.fn_map.has(mk) || sm.ext_map.has(mk)
+ if pk == PK_CALLABLE: return sm.glob_map.has(mk) || sm.fn_map.has(mk) || sm.gfn_map.has(mk) || sm.ext_map.has(mk)
+ // PK_ANY
+ if sm.struct_map.has(mk) || sm.enum_map.has(mk) || sm.iface_map.has(mk): return true
+ if sm.gstruct_map.has(mk) || sm.genum_map.has(mk) || sm.ealias_map.has(mk): return true
+ sm.glob_map.has(mk) || sm.const_map.has(mk) || sm.const_arr_map.has(mk) || sm.fn_map.has(mk) || sm.gfn_map.has(mk) || sm.ext_map.has(mk)
+
+has_sym(sm *Sema, tmi uint, nm str, pk uint) bool uses alloc mem:
+ kbuf byte[128]
+ _has_sym_buf(sm, tmi, nm, pk, kbuf)
+
+/// Validates selective/wildcard import targets after all declarations are registered.
+validate_imports(sm *Sema) uses alloc mem io:
+ ctx = sm.ctx
+ for mi..ctx.mods.len:
+  m = ctx.mods[mi]
+  for ii..m.imp_n:
+   imp = ctx.imports[m.imp_s + ii]
+   if imp.kind == IK_NONE: continue
+   tmi = resolve_imp_mod(sm, imp.path)
+   if tmi == NO:
+    err_code(ctx, "E108", m.file, imp.line, imp.col, trust { join3(&ctx.sp, "unknown module '", imp.path, "'") })
+    continue
+   if imp.kind != IK_LIST: continue
+   mnm = ctx.mods[tmi].name
+   for j..imp.item_n:
+    it = ctx.imp_items[imp.item_s + j]
+    if is_priv(it.name):
+     err_code(ctx, "E113", m.file, it.line, it.col, trust { join3(&ctx.sp, "cannot import private symbol '", it.name, "'") })
+    elif !has_sym(sm, tmi, it.name, PK_ANY):
+     msg = trust { join2(&ctx.sp, join3(&ctx.sp, "module '", mnm, "' has no symbol '"), join2(&ctx.sp, it.name, "'")) }
+     err_code(ctx, "E108", m.file, it.line, it.col, msg)
+
+_scan_ro(sm *Sema, head uint, nm str, pk uint, out1 *uint) uint:
+ kbuf byte[128]
+ hit0 = NO; hit1 = NO; cur = head
+ while cur != NO:
+  nd = sm.imp_nodes[cur]
+  if _has_sym_buf(sm, nd.tmi, nm, pk, kbuf):
+   if hit0 == NO: hit0 = nd.tmi
+   elif hit0 != nd.tmi && hit1 == NO: hit1 = nd.tmi
+  cur = nd.next
+ *out1 = hit1; hit0
+
+_scan_list(sm *Sema, head uint, nm str, pk uint, fi, ln, col uint, rep bool) uint:
+ hit1 = NO
+ hit0 = _scan_ro(sm, head, nm, pk, &hit1)
+ if hit1 != NO:
+  if rep:
+   sp = &sm.ctx.sp
+   a = sm.ctx.mods[hit0].name; b = sm.ctx.mods[hit1].name
+   if str_lt(b, a) { tmp = a; a = b; b = tmp }
+   p1 = join3(sp, "ambiguous symbol '", nm, "', qualify as '")
+   p2 = join3(sp, a, ".", nm)
+   p3 = join3(sp, "' or '", b, join3(sp, ".", nm, "'"))
+   err_code(sm.ctx, "E118", fi, ln, col, join3(sp, p1, p2, p3))
+  return IMP_AMBIG
+ hit0
+
+/// Resolves an unqualified symbol via selective (`: X`) then wildcard (`.*`) imports.
+/// Returns target module index, `ast.NO` if not found, or `IMP_AMBIG` if ambiguous (`E118` emitted).
+resolve_imported(sm *Sema, mi uint, nm str, pk uint, fi, ln, col uint, rep bool) uint uses alloc mem io:
+ if mi >= sm.has_imp.len || sm.has_imp[mi] == 0 || is_priv(nm): return NO
+ if sm.sel_head.len > 0:
+  kbuf byte[128]
+  sk = key_mi_buf(kbuf, mi, nm, &sm.ctx.sp)
+  if sh = sm.sel_head.get(sk):
+   r = _scan_list(sm, sh, nm, pk, fi, ln, col, rep)
+   if r != NO: return r
+ gh = sm.glob_head[mi]
+ if gh == NO: return NO
+ _scan_list(sm, gh, nm, pk, fi, ln, col, rep)
+
+/// Resolves lazy prelude `Vec` -> `std/vec` and `Buf` -> `std/str` if loaded.
+resolve_prelude(sm *Sema, mi uint, nm str, pk uint) uint uses alloc mem:
+ if nm == "Vec":
+  if t = sm.mod_map.get("std_vec"):
+   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk): return t
+  if t = sm.mod_map.get("vec"):
+   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk): return t
+ elif nm == "Buf":
+  if t = sm.mod_map.get("std_str"):
+   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk): return t
+  if t = sm.mod_map.get("str"):
+   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk): return t
+ NO
+
+/// Resolves an unqualified non-generic user type (local -> imports -> prelude).
+/// Returns concrete `TyId`, `tys.T_ERR` on ambiguity, or `ast.NO` if not found.
+resolve_unqual_ty(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint uses alloc mem io:
+ ut = sm.lookup_user_ty(mi, nm)
+ if ut != NO: return ut
+ itmi = resolve_imported(sm, mi, nm, PK_TYPE, fi, ln, col, rep)
+ if itmi == IMP_AMBIG: return T_ERR
+ if itmi != NO: return sm.lookup_user_ty(itmi, nm)
+ ptmi = resolve_prelude(sm, mi, nm, PK_TYPE)
+ if ptmi != NO: return sm.lookup_user_ty(ptmi, nm)
+ NO
+
+lookup_const(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint uses alloc mem io:
+ kbuf byte[128]
+ k0 = key_mi_buf(kbuf, mi, nm, &sm.ctx.sp)
+ if cid = sm.const_map.get(k0): return cid
+ itmi = resolve_imported(sm, mi, nm, PK_CONST, fi, ln, col, rep)
+ if itmi == IMP_AMBIG || itmi == NO: return NO
+ k1 = key_mi_buf(kbuf, itmi, nm, &sm.ctx.sp)
+ sm.const_map.get(k1) ?? NO
+
+lookup_const_arr(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint uses alloc mem io:
+ if sm.const_arr_map.len == 0: return NO
+ kbuf byte[128]
+ k0 = key_mi_buf(kbuf, mi, nm, &sm.ctx.sp)
+ if ca = sm.const_arr_map.get(k0): return ca
+ itmi = resolve_imported(sm, mi, nm, PK_CONST_ARR, fi, ln, col, rep)
+ if itmi == IMP_AMBIG || itmi == NO: return NO
+ k1 = key_mi_buf(kbuf, itmi, nm, &sm.ctx.sp)
+ sm.const_arr_map.get(k1) ?? NO
+
+lookup_err_alias(sm *Sema, mi uint, nm str) uint uses alloc mem:
+ if sm.ealias_map.len == 0: return NO
+ kbuf byte[128]
+ k0 = key_mi_buf(kbuf, mi, nm, &sm.ctx.sp)
+ if aid = sm.ealias_map.get(k0): return aid
+ if mi >= sm.has_imp.len || sm.has_imp[mi] == 0 || is_priv(nm): return NO
+ h1 = NO; itmi = NO
+ if sm.sel_head.len > 0:
+  if sh = sm.sel_head.get(k0): itmi = _scan_ro(sm, sh, nm, PK_ERRALIAS, &h1)
+ if itmi == NO && h1 == NO && sm.glob_head[mi] != NO: itmi = _scan_ro(sm, sm.glob_head[mi], nm, PK_ERRALIAS, &h1)
+ if h1 != NO || itmi == NO: return NO
+ k1 = key_mi_buf(kbuf, itmi, nm, &sm.ctx.sp)
+ sm.ealias_map.get(k1) ?? NO
+
+/// Returns true if `nm` is a local or imported global/const (handling `st.a` & `E114`/`E118`).
+/// Sets `*out_ty` to target type if assignable global, else `tys.T_ERR` if handled as error.
+check_assign_sym(fc *chk.FnCtx, st Stmt, nm str, out_ty *uint) bool uses alloc mem io:
+ sm = fc.sm
+ kbuf byte[128]
+ lk = key_mi_buf(kbuf, fc.module, nm, &sm.ctx.sp)
+ if sm.const_map.has(lk) || sm.const_arr_map.has(lk):
+  if fc.report: err_code(sm.ctx, "E114", st.file, st.line, st.col, join3(&sm.ctx.sp, "cannot assign to constant '", nm, "'"))
+  *out_ty = T_ERR
+  return true
+ itmi = resolve_imported(sm, fc.module, nm, PK_ASSIGN, st.file, st.line, st.col, fc.report)
+ if itmi == NO: return false
+ if itmi == IMP_AMBIG { *out_ty = T_ERR; return true }
+ rk = key_mi_buf(kbuf, itmi, nm, &sm.ctx.sp)
+ if gid = sm.glob_map.get(rk):
+  fc.eff |= EFF_MEM
+  sm.einfo[st.a].rk = RK_GLOBAL
+  sm.einfo[st.a].r1 = gid
+  *out_ty = sm.globals[gid].ty
+  return true
+ if fc.report: err_code(sm.ctx, "E114", st.file, st.line, st.col, join3(&sm.ctx.sp, "cannot assign to constant '", nm, "'"))
+ *out_ty = T_ERR
+ true
+
+mod_shadows_prelude(ctx *Ctx, m Mod, sym str) bool:
+ for di..m.decl_n:
+  dl = ctx.decls[m.decl_s + di]
+  if dl.kind == DK_TEST: continue
+  if dl.kind == DK_FN && ctx.fndecls[dl.a].recv.len > 0: continue
+  if dl.name == sym: return true
+ for ii..m.imp_n:
+  imp = ctx.imports[m.imp_s + ii]
+  if imp.kind != IK_LIST: continue
+  for j..imp.item_n:
+   if ctx.imp_items[imp.item_s + j].name == sym: return true
+ false
+
+/// Returns bitmask of lazy stdlib prelude modules referenced by `m`: bit 0 = `vec`, bit 1 = `str`.
+collect_prelude_refs(ctx *Ctx, m Mod, pe uint, pt uint) uint:
+ mask = 0
+ for ti in pt..ctx.tys.len:
+  te = ctx.tys[ti]
+  if te.kind == TE_NAMED:
+   if te.s == "Vec": mask |= 1
+   elif te.s == "Buf": mask |= 2
+  elif te.kind == TE_GENERIC && te.s.len == 0:
+   if te.s2 == "Vec": mask |= 1
+   elif te.s2 == "Buf": mask |= 2
+  if mask == 3: break
+ if mask != 3:
+  for ei in pe..ctx.exprs.len:
+   ex = ctx.exprs[ei]
+   if ex.kind == EK_IDENT:
+    if ex.s == "Vec": mask |= 1
+    elif ex.s == "Buf": mask |= 2
+   if mask == 3: break
+ if (mask & 1) != 0 && (m.name == "vec" || m.name == "std_vec" || mod_shadows_prelude(ctx, m, "Vec")):
+  mask &= ~1
+ if (mask & 2) != 0 && (m.name == "str" || m.name == "std_str" || mod_shadows_prelude(ctx, m, "Buf")):
+  mask &= ~2
+ mask

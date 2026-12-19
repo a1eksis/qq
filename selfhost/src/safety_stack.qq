@@ -1,0 +1,327 @@
+/// Static worst-case stack usage bound check (`--stack-limit N`, `E136`).
+
+import ast.*; import tys.*
+struct SlScan:
+ cur, ret_ty uint
+ c_s, c_n uint
+ ind_ex uint
+ addr *Vec<byte>
+ seen *Vec<byte>
+
+struct SlDfs:
+ sm *Sema
+ limit uint
+ cpool *Vec<uint>
+ cs, cn, ind, frames *Vec<uint>
+ color Vec<byte>
+ state Vec<byte> // 0=unvisited, 1=unbounded, 2=bounded
+ memo Vec<uint>
+ ch_s, ch_n, ch_pool, stk Vec<uint>
+ rep_cyc, rep_ind Vec<byte>
+
+_sat_add(a, b uint) uint:
+ mx = ~0
+ if a > mx - b: mx else: a + b
+
+_sat_align(v, a uint) uint:
+ al = if a < 1: 1 else: a
+ rem = v % al
+ if rem == 0: v else: _sat_add(v, al - rem)
+
+_add_slot(sm *Sema, cur *uint, ty uint):
+ if ty == NO || ty == T_VOID || ty == T_ERR: return
+ sz = sm.ty_size(ty)
+ if sz > 0: *cur = _sat_add(_sat_align(*cur, sm.ty_align(ty)), sz)
+
+_add_callee(sc *SlScan, cpool *Vec<uint>, fid uint) uses alloc:
+ if fid < sc.seen.len && sc.seen[fid] == 0:
+  sc.seen[fid] = 1; cpool.push(fid); sc.c_n++
+
+_is_scalar(sm *Sema, ty uint) bool: interp_rt.is_scalar(sm, ty)
+
+_add_nonscalar(sm *Sema, id uint, cur *uint):
+ et = sm.einfo[id].ty
+ if et != NO && et != T_VOID && !_is_scalar(sm, et): _add_slot(sm, cur, et)
+
+_add_opt_coerce(sm *Sema, cur *uint, fr, to uint):
+ if to != NO && fr != NO && fr != to && sm.tys[to].kind == K_OPT: _add_slot(sm, cur, to)
+
+_scan_call_coercions(sm *Sema, id uint, ex Expr, cur *uint):
+ cei = sm.einfo[ex.a]; rk = cei.rk
+ for ai..ex.ival:
+  av = sm.ctx.cargs[ex.d + ai].val; pi = safety_util.arg_to_param(sm, id, ai); pt = NO
+  if (rk == RK_FN || rk == RK_METHOD) && pi < sm.fns[cei.r1].par_n: pt = sm.fparams[sm.fns[cei.r1].par_s + pi].ty
+  elif rk == RK_IFACE_CALL { im = sm.imethods[sm.ifaces[cei.r1].im_s + cei.r2]; if pi < im.par_n { pt = sm.fparams[im.par_s + pi].ty } }
+  elif rk == RK_EXTERN && pi < sm.externs[cei.r1].par_n: pt = sm.tids[sm.externs[cei.r1].par_s + pi]
+  elif rk == RK_ENUM_VAL { ev = sm.evars[sm.enums[cei.r1].v_s + cei.r2]; if pi < ev.f_n { pt = sm.vfields[ev.f_s + pi].ty } }
+  elif rk != RK_BUILTIN && cei.ty != NO && (sm.tys[cei.ty].kind == K_FNPTR || sm.tys[cei.ty].kind == K_CLOSURE) && pi < sm.tys[cei.ty].b: pt = sm.tids[sm.tys[cei.ty].a + pi]
+  _add_opt_coerce(sm, cur, sm.einfo[av].ty, pt)
+
+_scan_stmts(sm *Sema, s, n uint, sc *SlScan, cpool *Vec<uint>) uses alloc mem:
+ ctx = sm.ctx
+ for i..n:
+  sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind; si = sm.sinfo[sid]
+  if k == SK_DECL:
+   if si.var_ty != NO && si.var_id != NO: _add_slot(sm, &sc.cur, si.var_ty)
+   if st.b != NO { _add_opt_coerce(sm, &sc.cur, sm.einfo[st.b].ty, si.var_ty); _scan_expr(sm, st.b, sc, cpool) }
+  elif k == SK_USE:
+   if si.var_ty != NO:
+    _add_slot(sm, &sc.cur, si.var_ty)
+    if si.extra != NO: _add_callee(sc, cpool, si.extra)
+   _scan_expr(sm, st.a, sc, cpool)
+  elif k == SK_WITH:
+   if si.var_id != NO && si.var_ty != NO && !sm.is_ptr(si.var_ty): _add_slot(sm, &sc.cur, si.var_ty)
+   _scan_expr(sm, st.a, sc, cpool)
+  elif k == SK_UNPACK:
+   if si.var_ty != NO && sm.tys[si.var_ty].kind == K_STRUCT:
+    _add_slot(sm, &sc.cur, si.var_ty); stinfo = sm.structs[sm.tys[si.var_ty].a]
+    if si.var_id != NO: for j..si.extra { if j < 64 && (si.var2_id & (1 << j)) != 0 && sm.tids[si.var_id + j] != NO: _add_slot(sm, &sc.cur, sm.sfields[stinfo.f_s + j].ty) }
+   _scan_expr(sm, st.c, sc, cpool)
+  elif k == SK_ASSIGN:
+   te = ctx.exprs[st.a]
+   if st.b == AO_SET && te.kind == EK_IDENT:
+    if te.s == "_":
+     vt = sm.einfo[st.c].ty; vk = ctx.exprs[st.c].kind
+     if vt != NO && !_is_scalar(sm, vt) && vk != EK_STRUCT && vk != EK_ARRAY: _add_slot(sm, &sc.cur, vt)
+    elif sm.einfo[st.a].rk == RK_LOCAL && si.is_new:
+     _add_slot(sm, &sc.cur, sm.einfo[st.a].ty)
+   if te.kind != EK_IDENT || te.s != "_": _add_opt_coerce(sm, &sc.cur, sm.einfo[st.c].ty, sm.einfo[st.a].ty)
+   _scan_expr(sm, st.a, sc, cpool); _scan_expr(sm, st.c, sc, cpool)
+  elif k == SK_INCDEC || k == SK_EXPR: _scan_expr(sm, st.a, sc, cpool)
+  elif k == SK_RETURN { if st.a != NO { _add_opt_coerce(sm, &sc.cur, sm.einfo[st.a].ty, sc.ret_ty); _scan_expr(sm, st.a, sc, cpool) } }
+  elif k == SK_GUARD:
+   _scan_expr(sm, st.a, sc, cpool)
+   if st.b == GK_RETURN && st.c != NO { _add_opt_coerce(sm, &sc.cur, sm.einfo[st.c].ty, sc.ret_ty); _scan_expr(sm, st.c, sc, cpool) }
+  elif k == SK_IF: _scan_if(sm, st.a, sc, cpool)
+  elif k == SK_WHILE:
+   _scan_expr(sm, st.a, sc, cpool)
+   if st.flag: _add_slot(sm, &sc.cur, si.var_ty)
+   for q..st.f: _scan_expr(sm, ctx.ids[st.e + q], sc, cpool)
+   _scan_stmts(sm, st.b, st.c, sc, cpool)
+  elif k == SK_FOR_RANGE:
+   _scan_expr(sm, st.a, sc, cpool); _scan_expr(sm, st.b, sc, cpool)
+   _add_slot(sm, &sc.cur, si.var_ty)
+   for q..st.f: _scan_expr(sm, ctx.ids[st.e + q], sc, cpool)
+   _scan_stmts(sm, st.c, st.d, sc, cpool)
+  elif k == SK_FOR_ITER:
+   _scan_expr(sm, st.a, sc, cpool)
+   _add_slot(sm, &sc.cur, si.var_ty)
+   if st.flag: _add_slot(sm, &sc.cur, T_U64)
+   if st.b != NO: _scan_expr(sm, st.b, sc, cpool)
+   for q..st.f: _scan_expr(sm, ctx.ids[st.e + q], sc, cpool)
+   _scan_stmts(sm, st.c, st.d, sc, cpool)
+  elif k == SK_MATCH: _scan_match(sm, st.a, st.b, st.c, sc, cpool)
+  elif k == SK_DEFER || k == SK_TRUST: _scan_stmts(sm, st.a, st.b, sc, cpool)
+
+_scan_if(sm *Sema, id uint, sc *SlScan, cpool *Vec<uint>) uses alloc mem:
+ d = sm.ctx.ifs[id]; _scan_expr(sm, d.cond, sc, cpool)
+ if d.has_bind && id < sm.if_ty.len: _add_slot(sm, &sc.cur, sm.if_ty[id])
+ _scan_stmts(sm, d.th_s, d.th_n, sc, cpool)
+ for i..d.el_n:
+  eid = d.el_s + i; el = sm.ctx.elifs[eid]; _scan_expr(sm, el.cond, sc, cpool)
+  if el.has_bind && eid < sm.elif_ty.len: _add_slot(sm, &sc.cur, sm.elif_ty[eid])
+  _scan_stmts(sm, el.b_s, el.b_n, sc, cpool)
+ _scan_stmts(sm, d.eb_s, d.eb_n, sc, cpool)
+
+_scan_match(sm *Sema, scrut, a_s, a_n uint, sc *SlScan, cpool *Vec<uint>) uses alloc mem:
+ _scan_expr(sm, scrut, sc, cpool)
+ for i..a_n:
+  ar = sm.ctx.arms[a_s + i]; base = sc.cur; mx = base
+  for j..ar.p_n:
+   sc.cur = base; pi = sm.pinfo[ar.p_s + j]
+   for bi..pi.b_n: _add_slot(sm, &sc.cur, sm.pbinds[pi.b_s + bi].ty)
+   if sc.cur > mx: mx = sc.cur
+  sc.cur = mx
+  _scan_stmts(sm, ar.b_s, ar.b_n, sc, cpool)
+
+_scan_expr(sm *Sema, id uint, sc *SlScan, cpool *Vec<uint>) uses alloc mem:
+ if id == NO: return
+ ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_ADDROF:
+  cur = ex.a; d = 0
+  while cur != NO && cur < ctx.exprs.len && d < 32:
+   ce = ctx.exprs[cur]; ck = ce.kind
+   if ck == EK_IDENT && sm.einfo[cur].rk == RK_LOCAL:
+    v = sm.einfo[cur].r1
+    if v < sc.addr.len: sc.addr[v] = 1
+    break
+   if ck == EK_FIELD || ck == EK_INDEX: cur = ce.a
+   else: break
+   d++
+  _scan_expr(sm, ex.a, sc, cpool)
+ elif k == EK_CALL:
+  cei = sm.einfo[ex.a]; rk = cei.rk
+  if rk == RK_FN || rk == RK_METHOD: _add_callee(sc, cpool, cei.r1)
+  elif rk == RK_IFACE_CALL { if sc.ind_ex == NO { sc.ind_ex = id } }
+  elif rk == RK_ENUM_VAL:
+   et = sm.einfo[id].ty
+   if et != NO && !_is_scalar(sm, et): _add_slot(sm, &sc.cur, et)
+  elif rk == RK_BUILTIN || rk == RK_EXTERN || rk == RK_CONST: _ = 0
+  elif cei.ty != NO && (sm.tys[cei.ty].kind == K_FNPTR || sm.tys[cei.ty].kind == K_CLOSURE):
+   if sc.ind_ex == NO: sc.ind_ex = id
+  rt = sm.einfo[id].ty
+  if rk != RK_ENUM_VAL && rk != RK_CONST && rt != NO && rt != T_VOID && !_is_scalar(sm, rt):
+   _add_slot(sm, &sc.cur, rt)
+  if ctx.exprs[ex.a].kind != EK_IDENT: _scan_expr(sm, ex.a, sc, cpool)
+  _scan_call_coercions(sm, id, ex, &sc.cur)
+  for i..ex.ival: _scan_expr(sm, ctx.cargs[ex.d + i].val, sc, cpool)
+ elif k == EK_IF { _add_nonscalar(sm, id, &sc.cur); _scan_if(sm, ex.a, sc, cpool) }
+ elif k == EK_MATCH { _add_nonscalar(sm, id, &sc.cur); _scan_match(sm, ex.a, ex.b, ex.c, sc, cpool) }
+ elif k == EK_CATCH:
+  _add_nonscalar(sm, id, &sc.cur); _scan_expr(sm, ex.a, sc, cpool)
+  for i..ex.c { ca = ctx.carms[ex.b + i]; _scan_stmts(sm, ca.b_s, ca.b_n, sc, cpool) }
+ elif k == EK_TRUST { _add_nonscalar(sm, id, &sc.cur); _scan_stmts(sm, ex.a, ex.b, sc, cpool) }
+ elif k == EK_NONE: _add_nonscalar(sm, id, &sc.cur)
+ elif k == EK_STR: sc.cur = _sat_add(_sat_align(sc.cur, 8), 16)
+ elif k == EK_UNARY || k == EK_CAST: _scan_expr(sm, ex.b, sc, cpool)
+ elif k == EK_DEREF || k == EK_TRY || k == EK_FIELD: _scan_expr(sm, ex.a, sc, cpool)
+ elif k == EK_BINARY { _scan_expr(sm, ex.b, sc, cpool); _scan_expr(sm, ex.c, sc, cpool) }
+ elif k == EK_COALESCE { _add_nonscalar(sm, id, &sc.cur); _add_opt_coerce(sm, &sc.cur, sm.einfo[ex.b].ty, sm.einfo[id].ty); _scan_expr(sm, ex.a, sc, cpool); _scan_expr(sm, ex.b, sc, cpool) }
+ elif k == EK_INDEX { _scan_expr(sm, ex.a, sc, cpool); _scan_expr(sm, ex.b, sc, cpool) }
+ elif k == EK_SLICE:
+  sc.cur = _sat_add(_sat_align(sc.cur, 8), 16)
+  _scan_expr(sm, ex.a, sc, cpool)
+  if ex.b != NO: _scan_expr(sm, ex.b, sc, cpool)
+  if ex.c != NO: _scan_expr(sm, ex.c, sc, cpool)
+ elif k == EK_FSTR:
+  et = sm.einfo[id].ty; if et != NO: _add_slot(sm, &sc.cur, et)
+  ei2 = sm.einfo[id]; _add_callee(sc, cpool, ei2.r1)
+  for i..ei2.ord_n: _add_callee(sc, cpool, sm.tids[ei2.ord_s + i])
+  for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _scan_expr(sm, pe, sc, cpool) }
+ elif k == EK_ARRAY:
+  et = sm.einfo[id].ty
+  if et != NO && !_is_scalar(sm, et): _add_slot(sm, &sc.cur, et)
+  inn = if et != NO && (sm.tys[et].kind == K_ARRAY || sm.tys[et].kind == K_SLICE): sm.tys[et].a else: NO
+  for i..ex.b { el = ctx.ids[ex.a + i]; _add_opt_coerce(sm, &sc.cur, sm.einfo[el].ty, inn); _scan_expr(sm, el, sc, cpool) }
+ elif k == EK_CHAINED:
+  for i..ex.b: _scan_expr(sm, ctx.ids[ex.a + i], sc, cpool)
+ elif k == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE:
+  sc.cur = _sat_add(_sat_align(sc.cur, 8), _sat_add(16, sm.einfo[id].r4 * 8))
+ elif k == EK_STRUCT:
+  et = sm.einfo[id].ty
+  if et != NO && !_is_scalar(sm, et): _add_slot(sm, &sc.cur, et)
+  sid = if et != NO && sm.tys[et].kind == K_STRUCT: sm.tys[et].a else: NO
+  for i..ex.c:
+   lf = ctx.lfields[ex.b + i]
+   if sid != NO { si = sm.structs[sid]; fk = if lf.has_name: sm.field_idx(sid, lf.name) else: i; if fk < si.f_n { _add_opt_coerce(sm, &sc.cur, sm.einfo[lf.val].ty, sm.sfields[si.f_s + fk].ty) } }
+   _scan_expr(sm, lf.val, sc, cpool)
+ elif k == EK_IN:
+  _scan_expr(sm, ex.a, sc, cpool)
+  for i..ex.c: _scan_expr(sm, ctx.ids[ex.b + i], sc, cpool)
+
+_fmt_chain(sm *Sema, ids *Vec<uint>, s, n uint) str uses alloc mem:
+ sb = str.buf_with_cap(64)
+ for i..n:
+  if i > 0: sb.push(" -> ")
+  sb.push(safety_util.fn_disp(sm, sm.fns[ids[s + i]]))
+ sm.ctx.sp.take(&sb)
+
+_emit_over(sm *Sema, fi, ln, col uint, nm str, tot, lim uint, ch str) uses alloc mem io:
+ sb = str.buf_with_cap(128)
+ sb.push("stack usage of '"); sb.push(nm); sb.push("' is "); sb.push_u64(tot)
+ sb.push(" bytes, exceeding --stack-limit "); sb.push_u64(lim)
+ sb.push(" (call chain: "); sb.push(ch); sb.push_byte(')')
+ msg = sm.ctx.sp.take(&sb)
+ err_code(sm.ctx, "E136", fi, ln, col, msg)
+
+_dfs(d *SlDfs, u uint) bool uses alloc mem io:
+ st = d.state[u]
+ if st != 0: return st == 2
+ if d.color[u] == 1:
+  if d.rep_cyc[u] == 0:
+   d.rep_cyc[u] = 1; pos = 0
+   for i..d.stk.len { if d.stk[i] == u { pos = i; break } }
+   cyc = vec.with_cap<uint>(d.stk.len - pos + 1)
+   for i in pos..d.stk.len: cyc.push(d.stk[i])
+   cyc.push(u); ch = _fmt_chain(d.sm, &cyc, 0, cyc.len); cyc.close()
+   sb = str.buf_with_cap(128)
+   sb.push("unbounded stack usage: recursion cycle '"); sb.push(ch)
+   sb.push("' under --stack-limit "); sb.push_u64(d.limit)
+   f = d.sm.fns[u]; msg = d.sm.ctx.sp.take(&sb)
+   err_code(d.sm.ctx, "E136", f.file, f.line, f.col, msg)
+  return false
+ d.color[u] = 1; d.stk.push(u); unb = false
+ if d.ind[u] != NO:
+  unb = true
+  if d.rep_ind[u] == 0:
+   d.rep_ind[u] = 1; ex = d.sm.ctx.exprs[d.ind[u]]
+   sb = str.buf_with_cap(128)
+   nm = safety_util.fn_disp(d.sm, d.sm.fns[u])
+   sb.push("unbounded stack usage: indirect call in '"); sb.push(nm)
+   sb.push("' under --stack-limit "); sb.push_u64(d.limit)
+   msg = d.sm.ctx.sp.take(&sb)
+   err_code(d.sm.ctx, "E136", ex.file, ex.line, ex.col, msg)
+ msub = 0; best = NO; s0 = d.cs[u]; n0 = d.cn[u]
+ for i..n0:
+  c = d.cpool[s0 + i]
+  if !_dfs(d, c): unb = true
+  elif best == NO || d.memo[c] > msub { msub = d.memo[c]; best = c }
+ d.stk.len--; d.color[u] = 2
+ if unb { d.state[u] = 1; return false }
+ ps = d.ch_pool.len; d.ch_pool.push(u); pn = 1
+ if best != NO:
+  bs = d.ch_s[best]; bn = d.ch_n[best]
+  for i..bn { cv = d.ch_pool[bs + i]; d.ch_pool.push(cv) }
+  pn += bn
+ d.ch_s[u] = ps; d.ch_n[u] = pn; d.memo[u] = _sat_add(d.frames[u], msub); d.state[u] = 2
+ true
+
+check_stack_limit(sm *Sema, has_lim bool, limit uint) uses alloc mem io:
+ if !has_lim: return
+ nf = sm.fns.len
+ cpool = vec.new<uint>(); cs = vec.with_cap<uint>(nf); cn = vec.with_cap<uint>(nf)
+ ind = vec.with_cap<uint>(nf); frames = vec.with_cap<uint>(nf)
+ seen = vec.with_cap<byte>(nf); addr = vec.new<byte>()
+ for _i..nf: seen.push(0)
+ for fi..nf:
+  f = sm.fns[fi]; addr.len = 0
+  for _k..f.par_n: addr.push(0)
+  sc = SlScan{cur=16 ret_ty=f.ret c_s=cpool.len c_n=0 ind_ex=NO addr=&addr seen=&seen}
+  for r..f.req_n: _scan_expr(sm, sm.ctx.ids[f.req_s + r], &sc, &cpool)
+  _scan_stmts(sm, f.body_s, f.body_n, &sc, &cpool)
+  for e..f.ens_n: _scan_expr(sm, sm.ctx.ids[f.ens_s + e], &sc, &cpool)
+  cur = sc.cur
+  if f.ret != NO && f.ret != T_VOID && !_is_scalar(sm, f.ret): _add_slot(sm, &cur, f.ret)
+  sbase = if f.recv != NO: 1 else: 0
+  for pi..f.par_n:
+   pt = sm.fparams[f.par_s + pi].ty
+   if pt != NO && (!_is_scalar(sm, pt) || sbase + pi >= 8 || sc.addr[pi] != 0): _add_slot(sm, &cur, pt)
+  cs.push(sc.c_s); cn.push(sc.c_n); ind.push(sc.ind_ex); frames.push(_sat_align(cur, 16))
+  for k..sc.c_n: sc.seen[cpool[sc.c_s + k]] = 0
+ d = SlDfs{sm=sm limit=limit cpool=&cpool cs=&cs cn=&cn ind=&ind frames=&frames color=vec.with_cap<byte>(nf) state=vec.with_cap<byte>(nf) memo=vec.with_cap<uint>(nf) ch_s=vec.with_cap<uint>(nf) ch_n=vec.with_cap<uint>(nf) ch_pool=vec.new<uint>() stk=vec.new<uint>() rep_cyc=vec.with_cap<byte>(nf) rep_ind=vec.with_cap<byte>(nf)}
+ for _i..nf { d.color.push(0); d.state.push(0); d.memo.push(0); d.ch_s.push(0); d.ch_n.push(0); d.rep_cyc.push(0); d.rep_ind.push(0) }
+ roots = vec.new<uint>()
+ for fi..nf { f = sm.fns[fi]; if !f.is_test && f.recv == NO && f.name == "main" { roots.push(fi) } }
+ if roots.len == 0:
+  for fi..nf { f = sm.fns[fi]; if !f.is_test && f.module == 0 { roots.push(fi) } }
+ for ri..roots.len:
+  r = roots[ri]
+  if _dfs(&d, r) && d.memo[r] > limit:
+   f = sm.fns[r]; ch = _fmt_chain(sm, &d.ch_pool, d.ch_s[r], d.ch_n[r]); nm = safety_util.fn_disp(sm, f)
+   _emit_over(sm, f.file, f.line, f.col, nm, d.memo[r], limit, ch)
+ has_gi = false; g0 = NO
+ for gi..sm.globals.len { if sm.globals[gi].val != NO { if !has_gi { has_gi = true; g0 = gi } } }
+ if has_gi:
+  addr.len = 0; gcs = vec.new<uint>()
+  gs = SlScan{cur=16 ret_ty=NO c_s=0 c_n=0 ind_ex=NO addr=&addr seen=&seen}
+  for gi..sm.globals.len { if sm.globals[gi].val != NO { _scan_expr(sm, sm.globals[gi].val, &gs, &gcs) } }
+  unb = false
+  if gs.ind_ex != NO:
+   unb = true; ex = sm.ctx.exprs[gs.ind_ex]
+   sb = str.buf_with_cap(96)
+   sb.push("unbounded stack usage: indirect call in '__qq_init' under --stack-limit "); sb.push_u64(limit)
+   msg = sm.ctx.sp.take(&sb)
+   err_code(sm.ctx, "E136", ex.file, ex.line, ex.col, msg)
+  msub = 0; best = NO
+  for k..gcs.len:
+   c = gcs[k]
+   if !_dfs(&d, c): unb = true
+   elif best == NO || d.memo[c] > msub { msub = d.memo[c]; best = c }
+  tot = _sat_align(gs.cur, 16); tot = _sat_add(tot, msub)
+  if !unb && tot > limit:
+   ch = "__qq_init"
+   if best != NO { bc = _fmt_chain(sm, &d.ch_pool, d.ch_s[best], d.ch_n[best]); ch = trust { pool.join2(&sm.ctx.sp, "__qq_init -> ", bc) } }
+   gl = sm.globals[g0]; _emit_over(sm, gl.file, gl.line, gl.col, "__qq_init", tot, limit, ch)
+  gcs.close()
+ roots.close(); d.color.close(); d.state.close(); d.memo.close(); d.ch_s.close(); d.ch_n.close(); d.ch_pool.close(); d.stk.close(); d.rep_cyc.close(); d.rep_ind.close()
+ addr.close(); seen.close(); cpool.close(); cs.close(); cn.close(); ind.close(); frames.close()

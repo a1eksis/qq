@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Check live queries against fresh processes. Add --bench for paired nanoseconds."""
+import argparse
+import json
+import os
+import select
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ENTRY = "selfhost/src/main.qq"
+
+
+@contextmanager
+def session(qq, cwd, *entries):
+    env = dict(os.environ, QQ_STD=str(ROOT / "std"))
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen([qq, "serve", *entries], cwd=cwd, env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+
+        def request(line, fresh=False):
+            if fresh:
+                args = ["c", "--json"] if line == "c" else line.split()
+                one = subprocess.run([qq, *args, *entries], cwd=cwd, env=env, capture_output=True, timeout=15)
+                assert not one.stderr, (line, one.stderr[:500])
+                if line == "c":
+                    result = json.loads(one.stdout)
+                    assert result["ok"] == (one.returncode == 0)
+                    return result
+                assert one.returncode == 0, (line, one.stdout[:500])
+                return {"ok": True, "out": one.stdout.decode()}
+            proc.stdin.write((line + "\n").encode())
+            proc.stdin.flush()
+            assert select.select([proc.stdout], [], [], 15)[0], ("timeout", line)
+            reply = proc.stdout.readline()
+            assert reply, (line, proc.poll())
+            return json.loads(reply)
+
+        try:
+            yield request
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+            assert not proc.stdout.read()
+            err.seek(0)
+            assert not err.read(500)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+
+
+def same(query, *requests):
+    for cmd in requests:
+        live = query(cmd)
+        cold = query(cmd, True)
+        assert live == cold, (cmd, str(live)[:400], str(cold)[:400])
+    return live
+
+
+def check(qq, cwd):
+    main = cwd / "main.qq"
+    dep = cwd / "helper.qq"
+    mf = cwd / "qq.toml"
+    original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"
+    main.write_text(original)
+    with session(qq, cwd, "main.qq") as query:
+        same(query, "s", "x answer", "c", "s", "x answer", "x main -b 4", "x answer --bytes 128")
+        context = same(query, "x answer")["out"]
+        head, refs = context.split("// refs (1)\n")
+        assert refs.startswith("main.qq:2 (main): ")
+        for budget in (len(head.encode()) + 4, len(context.encode()) - 1):
+            assert same(query, f"x answer -b {budget}")["out"] == head + "...\n"
+        assert same(query, f"x answer -b {len(context.encode())}")["out"] == context
+        assert "// callees (1)\nanswer(" in same(query, "x main")["out"]
+        for line in ("x", "x absent", "", "x main -b 3", "x main -b -8", "c x", "s -b 40", "m"):
+            assert not query(line)["ok"], line
+        assert query("c")["ok"]
+        for bad, code in (("18446744073709551616", "E002"), ("1e9999", "E002"),
+                          ("0x1_0000_0000_0000_0000", "E002"), ("0b2", "E002"),
+                          ("0o2" + "0" * 21, "E002"), ("0b1" + "0" * 64, "E002"),
+                          ('"unterminated', "E003"), ("'é'", "E004"), ("$", "E006"), (r'"\z"', "E007")):
+            main.write_text("main():\n _=" + bad + "\n")
+            diag = same(query, "c")["errors"][0]
+            assert (diag["code"], diag["file"], diag["line"], diag["col"]) == (code, "main.qq", 2, 4), diag
+        main.write_text('main() uses alloc:\n use x=f"v={  nope }"\n')
+        diag = same(query, "c")["errors"][0]
+        assert (diag["line"], diag["col"]) == (2, 15), diag
+        main.write_text("main():\n _=18446744073709551615\n _=0xffffffffffffffff\n _=1.7976931348623157e308\n")
+        assert same(query, "c")["ok"]
+        main.write_bytes(b"// \xff\nmain(): _=1\n")
+        assert not same(query, "c")["ok"]
+        main.write_text("answer(n uint=1) uint: n\nmain(): assert(helper.value()==answer())\n")
+        assert not same(query, "c")["ok"]
+        dep.write_text("value() uint: 1\n")
+        assert same(query, "c")["ok"]
+        # Drop the last implicit dependency immediately after a successful cached check.
+        dep.unlink()
+        assert not same(query, "c")["ok"]
+        dep.write_text("value() uint: 1\n")
+        assert same(query, "x helper.value", "c")["ok"]
+        saved = dep.stat()
+        dep.write_text("value() uint: x\n")
+        os.utime(dep, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+        assert not same(query, "x helper.value", "s", "c", "x main", "c")["ok"]
+        same(query, "s", "x helper.value")
+        dep.write_text("value(\n")
+        assert not same(query, "c")["ok"]
+        same(query, "s")
+        dep.unlink()
+        assert not same(query, "c")["ok"]
+        dep.write_text("value() uint: 2\n")
+        assert same(query, "x helper.value", "c")["ok"]
+        dep.unlink()
+        dep.symlink_to(main)
+        assert not same(query, "c")["ok"]
+        dep.unlink()
+        main.write_text(original)
+        assert same(query, "c")["ok"]
+        main.rename(dep)
+        assert not same(query, "c")["ok"]
+        main.symlink_to(dep)
+        assert not same(query, "c")["ok"]
+        main.unlink()
+        dep.rename(main)
+        assert same(query, "s", "c")["ok"]
+    dep.write_text("value() uint: 4\n")
+    with session(qq, cwd, "main.qq", "helper.qq") as query:
+        same(query, "c", "s", "x value", "x main -b 256")
+    with session(qq, cwd) as query:
+        assert not query("c")["ok"]
+        mf.write_text('entry="main.qq"\n')
+        same(query, "c", "s", "x answer")
+        mf.write_text('entry="helper.qq"\n')
+        same(query, "s", "c", "x value")
+        mf.write_text('entry="../other.qq"\n')
+        assert not query("c")["ok"]
+        mf.write_text('entry="main.qq"\n')
+        assert same(query, "c")["ok"]
+    stream = b"c\r\n\xff\n" + b" " * 4095 + b"c\n" + b"x" * 10000 + b"\nc"
+    batch = subprocess.run([qq, "serve", "main.qq"], cwd=cwd, input=stream, capture_output=True, timeout=15)
+    assert batch.returncode == 0 and not batch.stderr, batch.stderr[:500]
+    assert [json.loads(line)["ok"] for line in batch.stdout.splitlines()] == [True, False, True, False, True]
+
+
+def timings(qq, cwd, n):
+    shutil.copytree(ROOT / "selfhost/src", cwd / "selfhost/src")
+    entry = cwd / ENTRY
+    dep = entry.with_name("pstmt.qq")
+    original, source = entry.read_bytes(), dep.read_bytes()
+    changed = original.replace(b't == "wasm"', b't == "wasi"', 1)
+    late = source.replace(b"_parse_body(p, 0)", b"_parse_body(p, 1)", 1)
+    assert changed != original and late != source
+    edits = {"edit": (entry, original, changed, "c"),
+             "edit dep": (dep, source, late, "c"),
+             "edit dep x": (dep, source, late, "x pstmt.parse_block -b 2048")}
+    with session(qq, cwd, ENTRY) as query:
+        for cmd in ("c", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
+            line = edits[cmd][3] if cmd in edits else cmd
+            assert same(query, line)["ok"]
+            live, cold = [], []
+            for i in range(n):
+                if cmd in edits:
+                    target, before, after, _ = edits[cmd]
+                    target.write_bytes(before if i % 2 else after)
+                out = {}
+                for fresh in (bool(i % 2), not bool(i % 2)):
+                    start = time.perf_counter_ns()
+                    out[fresh] = query(line, fresh)
+                    (cold if fresh else live).append(time.perf_counter_ns() - start)
+                assert out[True] == out[False] and out[True]["ok"], cmd
+            if cmd in edits:
+                target.write_bytes(before)
+            print(json.dumps({"command": cmd, "pairs": n, "live_ns": statistics.median(live),
+                              "fresh_ns": statistics.median(cold)}), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--bench", action="store_true")
+    parser.add_argument("-n", type=int, default=9)
+    args = parser.parse_args()
+    if args.n < 1:
+        parser.error("choose at least one pair")
+    with tempfile.TemporaryDirectory() as tmp:
+        check(args.qq.resolve(), Path(tmp))
+        print("session checks passed", flush=True)
+    if args.bench:
+        with tempfile.TemporaryDirectory() as tmp:
+            timings(args.qq.resolve(), Path(tmp), args.n)

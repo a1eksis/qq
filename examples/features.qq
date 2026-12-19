@@ -1,0 +1,120 @@
+enum State: empty occupied dead
+
+struct Point: x,y uint
+
+test "explicit field shorthand preserves positional literals":
+ x=7; y=8
+ a=Point{=y x}; b=Point{y x}; c=Point{x=y x}
+ assert(a.x==7&&a.y==8&&b.x==8&&b.y==7&&c.x==8&&c.y==7)
+ d=Point{=y x=x+1}; e=Point{=y}
+ assert(d.x==8&&d.y==8&&e.x==0&&e.y==8)
+
+enum _Pair:
+ empty
+ pair(a uint,b byte)
+
+_step(n *uint) uint uses mem:
+ *n+=1
+ *n
+_join(a,b uint) uint: a*10+b
+
+test "named arguments run once in source order":
+ n=0
+ assert(_join(b=_step(&n) a=_step(&n))==21)
+ pair=_Pair.pair(b=_step(&n) as byte a=_step(&n))
+ match pair:
+  pair(a,b): assert(a==4&&b==3&&n==4)
+  _: assert(false)
+ assert(_join(n _step(&n))==45)
+ assert(n*10+_step(&n)==56)
+
+state_code(s State):
+ match s:
+  .empty: 0
+  .occupied: 1
+  .dead: 2
+  _: 9
+
+count_digits(s str):
+ n=0
+ for b in s if '0'<=b<='9':
+  n++
+ n
+
+max_min_sum(s bytes):
+ hi=0
+ lo=255
+ total=0
+ for b in s:
+  v=b as uint
+  hi max= v
+  lo min= v
+  total+=v
+ hi*10000+lo*100+total
+
+defer_check(out *uint) uses mem:
+ store(out,10)
+ defer:
+  cur=load(out)
+  store(out,cur+5)
+ store(out,20)
+
+test "enums, match, optionals, and checked indexing":
+ assert(state_code(.empty)==0)
+ assert(state_code(.occupied)==1)
+ assert(state_code(.dead)==2)
+ s="a1b2c39z"
+ assert(count_digits(s)==4)
+ assert((s?[0] ?? 0)=='a')
+ assert((s?[7] ?? 0)=='z')
+ assert((s?[8] ?? 99)==99)
+ if ch=s?[1]:
+  assert(ch=='1')
+ else:
+  assert(false)
+
+test "max=, min=, defer, and signed arithmetic":
+ d byte[4]
+ d[0]=3
+ d[1]=1
+ d[2]=9
+ d[3]=2
+ assert(max_min_sum(d)==90115)
+ acc=0
+ defer_check(&acc)
+ assert(acc==25)
+ a=-17 as int
+ b=5 as int
+ assert((a/b)==-3)
+ assert((a%b)==-2)
+ assert((a<b))
+
+test "float casts preserve numeric enum and boolean values, signed zeros and NaN":
+ s=State.dead
+ assert((s as f64)==2.0&&((s as f32) as uint)==2)
+ assert((true as f64)==1.0&&((true as f32) as uint)==1)
+ for x in [0.0,-0.0,-0.5,0.0/0.0]:
+  assert((x as bool)==(x!=0.0)&&((x as f32) as bool)==(x!=0.0))
+
+const _DIV=(-7 as int)/2
+const _REM=(-7 as int)%2
+const _SHR=(-8 as int)>>65
+const _WRAP=((255 as byte)+2) as uint
+const _FLOAT=State.dead as f64
+const _ROUND=(16777217.0 as f32) as f64
+const _FLAGS bool[_]=[(-0.0) as bool,0.25 as bool]
+
+test "constant operations match runtime signedness, width and rounding":
+ assert(_DIV==-3&&_REM==-1&&_SHR==-4)
+ assert(_WRAP==1&&_FLOAT==2.0&&_ROUND==16777216.0)
+ assert(!_FLAGS[0]&&_FLAGS[1])
+
+const _TINY f64[2]=[2.4703282292062327e-324,2.4703282292062328e-324]
+test "decimal literals round once, including halfway and subnormal values":
+ f=0.1 as f32
+ assert(f==0.1&&0.1==f&&f-0.1==0.0)
+ assert(0.0000000000000000001*1e19==1.0)
+ assert((0.123456789012345678*1e18) as uint==123456789012345680)
+ assert(1.00000000000000011102230246251565404236316680908203125==1.0)
+ assert(1.00000000000000011102230246251565404236316680908203126>1.0)
+ assert(_TINY[0]==0.0&&_TINY[1]>0.0)

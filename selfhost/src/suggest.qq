@@ -1,0 +1,90 @@
+/// One unambiguous spelling correction, for review only.
+
+import ast.*; import tys.*
+
+// One insertion, deletion, substitution or adjacent transposition.
+_near(a,b str) bool:
+ n=a.len; m=b.len
+ if n<3||m<2||n>m+1||m>n+1: return false
+ i=0
+ while i<n&&i<m&&a[i]==b[i]: i++
+ if n>m: return a[i+1..]==b[i..]
+ if n<m: return a[i..]==b[i+1..]
+ if i==n: return false
+ a[i+1..]==b[i+1..] || (i+1<n&&a[i]==b[i+1]&&a[i+1]==b[i]&&a[i+2..]==b[i+2..])
+
+struct Choice: want, hit str, ambiguous bool
+
+_add(c Choice,s str) Choice:
+ if c.ambiguous||s==c.hit||!_near(c.want,s): return c
+ Choice{c.want s c.hit.len>0}
+
+_report(ctx *Ctx,ex Expr,c Choice,code,prefix str):
+ msg=pool.join3(&ctx.sp,prefix,ex.s,"'")
+ if !c.ambiguous&&c.hit.len>0&&ex.file<ctx.files.len:
+  raw=ctx.files[ex.file].src
+  // Lexer names borrow the source. Exclude synthetic names outside it.
+  start=trust { (ex.s.ptr as uint)-(raw.ptr as uint) }
+  if start<=raw.len&&ex.s.len<=raw.len-start:
+   end=start+ex.s.len
+   sb=f"{msg} (try '{c.hit}')"
+   err_fix_at(ctx,code,ex.file,ex.line,ex.col,ctx.sp.take(&sb),FX_NONE,start,c.hit,end)
+   return
+ err_code(ctx,code,ex.file,ex.line,ex.col,msg)
+
+_decls(c Choice,fc const *chk.FnCtx,mi uint,recv str,call bool) Choice:
+ if mi>=fc.sm.ctx.mods.len: return c // tuple
+ ctx=fc.sm.ctx; m=ctx.mods[mi]
+ for i..m.decl_n:
+  if c.ambiguous: return c
+  d=&ctx.decls[m.decl_s+i]
+  if mi!=fc.module&&pool.is_priv(d.name): continue
+  if d.kind==DK_FN:
+   fd=&ctx.fndecls[d.a]
+   if fd.recv==recv&&(call||fd.tp_n==0): c=_add(c,fd.name)
+  elif recv.len==0&&((call&&d.kind==DK_EXTERN)||(!call&&(d.kind==DK_GLOBAL||d.kind==DK_CONST))): c=_add(c,d.name)
+ c
+
+_fields(c Choice,fc const *chk.FnCtx,sid uint,call bool) Choice:
+ sm=fc.sm; s=&sm.structs[sid]
+ if call: return _decls(c,fc,s.module,if s.is_mono: s.orig_name else: s.name,true)
+ else:
+  for i..s.f_n:
+   f=&sm.sfields[s.f_s+i]
+   if s.module==fc.module||!pool.is_priv(f.name): c=_add(c,f.name)
+ c
+
+name(fc *chk.FnCtx,ex Expr,mi uint,call bool) uses io mem alloc:
+ c=Choice{want=ex.s}
+ if mi==NO:
+  for i..fc.scopes.len:
+   v=&fc.scopes[i]
+   if !call||(v.ty!=NO&&(fc.sm.tys[v.ty].kind in K_FNPTR,K_CLOSURE)): c=_add(c,v.name)
+  for i..fc.cap_n:
+   v=&fc.sm.caps[fc.cap_s+i]
+   if !call||(v.ty!=NO&&(fc.sm.tys[v.ty].kind in K_FNPTR,K_CLOSURE)): c=_add(c,v.name)
+  if fc.recv<RECV_ENUM: c=_fields(c,fc,fc.recv,call)
+  if !call:
+   for i..fc.withs.len: c=_fields(c,fc,fc.withs[i].sid,false)
+ c=_decls(c,fc,if mi==NO: fc.module else: mi,"",call)
+ _report(fc.sm.ctx,ex,c,"E108",if call: "undefined function '" elif mi==NO: "undefined identifier '" else: "undefined symbol '")
+
+member(fc *chk.FnCtx,ex Expr,bt uint,call bool) uses io mem alloc:
+ c=Choice{want=ex.s}; sm=fc.sm; sid=sm.struct_of(bt)
+ if sid!=NO: c=_fields(c,fc,sid,call)
+ elif !call&&(sm.is_slice_like(bt)||sm.tys[bt].kind==K_ARRAY):
+  c=_add(c,"len"); c=_add(c,"ptr")
+ elif call:
+  eid=sm.enum_of(bt)
+  if eid!=NO:
+   en=&sm.enums[eid]
+   c=_decls(c,fc,en.module,if en.is_mono: en.orig_name else: en.name,true)
+ _report(sm.ctx,ex,c,"E109",if call: "no method '" else: "no field or method '")
+
+variant(fc *chk.FnCtx,ex Expr,eid uint) uses io mem alloc:
+ c=Choice{want=ex.s}; sm=fc.sm
+ if eid!=NO:
+  en=&sm.enums[eid]
+  if en.module==fc.module||!pool.is_priv(en.name):
+   for i..en.v_n: c=_add(c,sm.evars[en.v_s+i].name)
+ _report(sm.ctx,ex,c,"E107","unknown enum variant '")

@@ -1,0 +1,380 @@
+/// Strict, zero-copy, zero-subprocess POSIX ustar tar parser and writer with
+/// path-safety validation, PAX `'x'`/`'g'` handling, and entry/size bomb limits.
+
+import std/path
+import std/str
+import std/vec
+
+const _OK = 0
+const _EBAD = 1
+const _EUNSAFE = 2
+const _ELIMIT = 3
+const _MAX_MODE = 0o7777777
+const _MAX_SIZE = 0o77777777777
+
+/// Metadata for a regular file or directory entry inside an `Archive`.
+struct Entry:
+ name_off, name_len, off, size, mode uint
+ is_dir bool
+
+/// Parsed tar archive (owns `names` and `entries`; borrows `data`). Call `close()`.
+struct Archive: data str, names str.Buf, entries vec.Vec<Entry>
+
+Archive.len() uint: entries.len
+
+Archive.entry_name(i uint) str:
+ e=entries.get(i)
+ if e.name_len==0: return ""
+ assert(e.name_off<=names.len&&e.name_len<=names.len-e.name_off)
+ names.as_str()[e.name_off..e.name_off+e.name_len]
+
+Archive.entry_data(i uint) str:
+ e=entries.get(i)
+ if e.size==0: return ""
+ assert(e.off<=data.len&&e.size<=data.len-e.off)
+ data[e.off..e.off+e.size]
+
+Archive.close() uses alloc { names.close(); entries.close(); data="" }
+
+entry_name(a *Archive,i uint) str: a.entry_name(i)
+entry_data(a *Archive,i uint) str: a.entry_data(i)
+is_safe_rel_path(p str) bool: path.is_safe_rel(p)
+
+_u32_le(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
+_u64_le(p const *byte,o uint) uint:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+
+_cstr_len(p const *byte,off uint,max uint) uint:
+ i=0
+ while i<max&&p[off+i]!=0: i++
+ i
+
+_parse_octal_p(p const *byte,off uint,n uint,allow_empty bool) ?uint:
+ i=0
+ while i<n&&p[off+i]==' ': i++
+ v=0; has_dig=false
+ while i<n:
+  c=p[off+i]
+  if c==0||c==' ': break
+  if c<'0'||c>'7'||v>0x1fff_ffff_ffff_ffff: return none
+  v=(v<<3)|((c-'0') as uint); has_dig=true; i++
+ while i<n { c=p[off+i]; if c!=0&&c!=' ': return none; i++ }
+ if !has_dig: return if allow_empty: 0 else: none
+ v
+
+// Validates PAX extended header records `<len> <key>=<val>\n`.
+// Captures `path=` for `'x'` headers, rejects `linkpath=` (`_EUNSAFE`) and `size=`/malformed (`_EBAD`).
+_parse_pax(rec str,is_global bool,pax_path *str) uint:
+ i=0; n=rec.len
+ while i<n:
+  rlen=0; has_d=false; start=i
+  while i<n&&rec[i]>='0'&&rec[i]<='9':
+   if rlen>0x0fff_ffff_ffff_ffff: return _EBAD
+   rlen=rlen*10+((rec[i]-'0') as uint); has_d=true; i++
+  if !has_d||i>=n||rec[i]!=' '||rlen<5||rlen>n-start: return _EBAD
+  end=start+rlen
+  if rec[end-1]!='\n': return _EBAD
+  ks=i+1; eq=ks
+  while eq<end-1&&rec[eq]!='=': eq++
+  if eq<=ks||eq>=end-1: return _EBAD
+  key=rec[ks..eq]; val=rec[eq+1..end-1]
+  if key=="linkpath": return _EUNSAFE
+  if key=="size": return _EBAD
+  if key=="path":
+   if is_global||val.len==0: return _EBAD
+   pax_path[0]=val
+  i=end
+ _OK
+
+_parse_into(s str,max_entries uint,max_total uint,names *str.Buf,entries *vec.Vec<Entry>) uint:
+ if s.len<1024||(s.len&511)!=0: return _EBAD
+ p=s.ptr; n=s.len
+ pos=0; zeros=0; seen=0; total=0; pax_path=""
+ while pos<n:
+  // Single-pass 64-word SWAR: simultaneously detects all-zero EOF block & computes 512B header checksum.
+  hp=((p as uint)+pos) as const *byte
+  or_all=0; acc0=0; acc1=0; k=0
+  while k<512:
+   w=_u64_le(hp,k); or_all|=w
+   acc0+=w&0x00ff_00ff_00ff_00ff; acc1+=(w>>8)&0x00ff_00ff_00ff_00ff
+   k+=8
+  if or_all==0:
+   zeros++; pos+=512
+   if zeros==2: return if pax_path.len>0: _EBAD else: _OK
+   continue
+  if zeros>0: return _EBAD
+  want_chk=if wc=_parse_octal_p(hp,148,8,false): wc else: return _EBAD
+  acc=acc0+acc1
+  sum=(acc&0xffff)+((acc>>16)&0xffff)+((acc>>32)&0xffff)+(acc>>48)
+  wcw=_u64_le(hp,148)
+  c0=(wcw&0x00ff_00ff_00ff_00ff)+((wcw>>8)&0x00ff_00ff_00ff_00ff)
+  sum=sum+256-((c0*0x0001_0001_0001_0001)>>48)
+  if sum!=want_chk: return _EBAD
+  mode=if mv=_parse_octal_p(hp,100,8,true): mv else: return _EBAD
+  size=if sv=_parse_octal_p(hp,124,12,false): sv else: return _EBAD
+  data_off=pos+512
+  if size>0xffff_ffff_ffff_fe00: return _EBAD
+  padded=(size+511)&0xffff_ffff_ffff_fe00
+  if padded>n-data_off: return _EBAD
+  next_pos=data_off+padded; tf=hp[156]
+  if tf=='x'||tf=='g':
+   if seen>=max_entries||size>max_total-total: return _ELIMIT
+   prc=_parse_pax(s[data_off..data_off+size],tf=='g',&pax_path)
+   if prc!=_OK: return prc
+   seen++; total+=size; pos=next_pos; continue
+  if tf!='0'&&tf!=0&&tf!='5': return _EUNSAFE
+  is_dir=tf=='5'
+  if is_dir&&size!=0: return _EBAD
+  noff=names.len
+  if pax_path.len>0:
+   names.push(pax_path); pax_path=""
+  else:
+   nml=_cstr_len(hp,0,100); nm=s[pos..pos+nml]
+   has_pre=false
+   // Only POSIX ustar ("ustar\0") carries a 155B prefix at 345; GNU "ustar  \0" does not.
+   if _u32_le(hp,257)==0x61747375&&hp[261]=='r'&&hp[262]==0:
+    prl=_cstr_len(hp,345,155)
+    if prl>0:
+     has_pre=true; names.push(s[pos+345..pos+345+prl])
+     if hp[345+prl-1]!='/': names.push_byte('/')
+   if !has_pre&&nml>0&&hp[0]!='.'&&hp[nml-1]!='/':
+    if !is_safe_rel_path(nm): return _EUNSAFE
+    if seen>=max_entries||size>max_total-total: return _ELIMIT
+    names.push(nm); seen++; total+=size
+    entries.push(Entry{name_off=noff name_len=nml off=data_off size=size mode=mode is_dir=is_dir})
+    pos=next_pos; continue
+   names.push(nm)
+  raw_len=names.len-noff
+  if raw_len==0: return _EUNSAFE
+  full=names.ptr[noff..noff+raw_len] as str
+  if is_dir&&(full=="."||full=="./"):
+   if seen>=max_entries: return _ELIMIT
+   seen++; names.truncate(noff); pos=next_pos; continue
+  if !is_safe_rel_path(full): return _EUNSAFE
+  if !is_dir&&full[raw_len-1]=='/': return _EBAD
+  ns=noff; ne=noff+raw_len
+  while ne>ns&&names.ptr[ne-1]=='/': ne--
+  while ne-ns>=2&&names.ptr[ns]=='.'&&names.ptr[ns+1]=='/': ns+=2
+  nlen=ne-ns
+  if nlen==0: return _EUNSAFE
+  if ns>noff: for k..nlen: names.ptr[noff+k]=names.ptr[ns+k]
+  names.truncate(noff+nlen)
+  if seen>=max_entries||size>max_total-total: return _ELIMIT
+  seen++; total+=size
+  entries.push(Entry{name_off=noff name_len=nlen off=data_off size=size mode=mode is_dir=is_dir})
+  pos=next_pos
+ _EBAD
+
+/// Parses a POSIX ustar tar archive from `s` (borrowed zero-copy) with strict limits.
+parse_str(s str,max_entries uint,max_total uint) Archive!badtar|unsafe|limit uses alloc:
+ est=if s.len>=2048: (s.len-1024)>>10 else: 0
+ if est>max_entries: est=max_entries
+ if est>4096: est=4096
+ names=if est>0: str.buf_with_cap(est*24) else: str.buf_new()
+ entries=if est>0: vec.with_cap<Entry>(est) else: vec.new<Entry>()
+ rc=trust { _parse_into(s,max_entries,max_total,&names,&entries) }
+ if rc!=_OK:
+  names.close(); entries.close()
+  if rc==_EUNSAFE: fail unsafe
+  if rc==_ELIMIT: fail limit
+  fail badtar
+ Archive{data=s names=names entries=entries}
+
+/// Parses a POSIX ustar tar archive from byte slice `data` (borrowed zero-copy).
+parse(data []byte,max_entries uint,max_total uint) Archive!badtar|unsafe|limit uses alloc:
+ s=if data.len==0: "" else: trust { data.ptr[0..data.len] as str }
+ parse_str(s,max_entries,max_total)?
+
+_put_oct(h []byte,off uint,width uint,val uint):
+ i=width-1; h[off+i]=0; v=val
+ while i>0 { i--; h[off+i]=('0' as uint+(v&7)) as byte; v>>=3 }
+
+_push_zeros(b *str.Buf,n uint) uses alloc:
+ if n==0: return
+ b.reserve(n)
+ trust { memzero(((b.ptr as uint)+b.len) as *byte,n); b.len+=n }
+
+_emit_ustar(b *str.Buf,name str,prefix str,add_slash bool,tf byte,mode uint,body str) uses alloc:
+ h byte[512]
+ for i..name.len: h[i]=name[i]
+ if add_slash: h[name.len]='/'
+ for i..prefix.len: h[345+i]=prefix[i]
+ _put_oct(h[..],100,8,mode); _put_oct(h[..],108,8,0); _put_oct(h[..],116,8,0)
+ _put_oct(h[..],124,12,body.len); _put_oct(h[..],136,12,0)
+ for i in 148..156: h[i]=' '
+ h[156]=tf; mag="ustar"
+ for i..5: h[257+i]=mag[i]
+ h[263]='0'; h[264]='0'; sum=0
+ for i..512: sum+=h[i] as uint
+ _put_oct(h[..],148,7,sum); h[155]=' '
+ b.push(h[0..512] as str)
+ if body.len>0:
+  b.push(body); rem=body.len&511
+  if rem>0: _push_zeros(b,512-rem)
+
+/// Safe POSIX ustar archive builder. Call `finish()` to finalize or `close()` to discard.
+struct Writer: buf str.Buf
+
+/// Creates an empty POSIX ustar tar archive writer.
+writer_new() Writer: Writer{buf=str.buf_new()}
+
+Writer._add(name str,data str,is_dir bool,mode uint)!badtar uses alloc:
+ if mode>_MAX_MODE||data.len>_MAX_SIZE||!is_safe_rel_path(name): fail badtar
+ if !is_dir&&name[name.len-1]=='/': fail badtar
+ end=name.len
+ if is_dir: while end>0&&name[end-1]=='/': end--
+ if end==0: fail badtar
+ plen=if is_dir: end+1 else: end
+ if plen>256: fail badtar
+ pre=""; short_nm=name[0..end]
+ if plen>100:
+  min_k=if is_dir: (if end>100: end-100 else: 1) else: (if end>101: end-101 else: 1)
+  max_k=if end>=2: end-2 else: 0
+  if max_k>155: max_k=155
+  split=0; found=false
+  if max_k>=min_k:
+   k=max_k
+   while true:
+    if name[k]=='/' { split=k; found=true; break }
+    if k==min_k: break
+    k--
+  if !found: fail badtar
+  pre=name[0..split]; short_nm=name[split+1..end]
+ _emit_ustar(&buf,short_nm,pre,is_dir,if is_dir: '5' else: '0',mode,data)
+
+/// Appends a regular file entry (supports USTAR `prefix`/`name` splitting up to 256B).
+Writer.add_file(name str,data str,mode uint = 0o644)!badtar uses alloc:
+ _add(name,data,false,mode)?
+
+/// Appends a directory entry (normalizes trailing `/`, supports USTAR splitting).
+Writer.add_dir(name str,mode uint = 0o755)!badtar uses alloc:
+ _add(name,"",true,mode)?
+
+/// Appends the 1024-byte zero EOF trailer and returns the owned tar archive buffer.
+Writer.finish() str.Buf uses alloc:
+ old_len=buf.len; final_len=old_len+1024
+ trust:
+  p=if (buf.ptr as uint)!=0: realloc(buf.ptr,final_len) else: alloc(final_len)
+  memzero(((p as uint)+old_len) as *byte,1024)
+  buf.ptr=0 as *byte; buf.len=0; buf.cap=0
+  str.Buf{ptr=p len=final_len cap=final_len}
+
+/// Discards any unfinished archive buffer.
+Writer.close() uses alloc: buf.close()
+
+_tar_err(s str,me uint,mt uint) uint:
+ a=parse_str(s,me,mt) !badtar: return _EBAD !unsafe: return _EUNSAFE !limit: return _ELIMIT
+ a.close(); _OK
+
+_raw_tar(b *str.Buf,name str,prefix str,tf byte,mode uint,body str) uses alloc:
+ _emit_ustar(b,name,prefix,false,tf,mode,body)
+
+_build_sample_tar() str.Buf!badtar uses alloc:
+ use w=writer_new()
+ w.add_file("empty.txt","")?
+ use b512=str.repeat("X",512)
+ w.add_file("exact512.bin",b512.as_str())?
+ w.finish()
+
+test "tar Writer, ustar prefix splitting, and roundtrip":
+ // Returning finish() from a function with `use w = writer_new()` must transfer ownership cleanly.
+ use s0=_build_sample_tar()?
+ use as0=parse_str(s0.as_str(),8,1024)?
+ assert(as0.len()==2&&as0.entry_name(0)=="empty.txt"&&as0.entry_data(0)==""&&as0.entry_name(1)=="exact512.bin"&&as0.entry_data(1).len==512)
+ // Empty writer produces valid 1024-byte zero EOF archive.
+ w0=writer_new(); use e0=w0.finish(); w0.close()
+ assert(e0.len==1024)
+ use ae=parse_str(e0.as_str(),8,64)?; assert(ae.len()==0)
+ // Default & custom modes, checksum format, files & dirs.
+ w1=writer_new()
+ w1.add_file("a/b/c.txt","xyz")?
+ assert(w1.buf[148..154] as str=="007362"&&w1.buf[155]==' ')
+ w1.add_dir("pkg")?
+ w1.add_file("pkg/hi.txt","hello tar",0o600)?
+ // Long USTAR path (>100B, split into prefix + name, up to exact 155+1+100=256B).
+ use lp=str.repeat("seg123456/",15); lp.push("12345/"); use nm100=str.repeat("f",96); nm100.push(".txt")
+ lp.push(nm100.as_str())
+ assert(lp.len==256)
+ w1.add_file(lp.as_str(),"long-ok")?
+ use lp257=str.buf_new(); lp257.push(lp.as_str()); lp257.push_byte('x')
+ use ld=str.repeat("dir123456/",12); ld.push("sub")
+ w1.add_dir(ld.as_str(),0o700)?
+ use t1=w1.finish(); w1.close()
+ use a1=parse(t1.ptr[0..t1.len],16,1024)?
+ assert(a1.len()==5&&entry_name(&a1,0)=="a/b/c.txt"&&entry_data(&a1,0)=="xyz"&&a1.entries.ptr[0].mode==0o644)
+ assert(a1.entry_name(1)=="pkg"&&a1.entries.ptr[1].is_dir&&a1.entries.ptr[1].mode==0o755)
+ assert(a1.entry_name(2)=="pkg/hi.txt"&&a1.entry_data(2)=="hello tar"&&a1.entries.ptr[2].mode==0o600)
+ assert(a1.entry_name(3)==lp.as_str()&&a1.entry_data(3)=="long-ok")
+ assert(a1.entry_name(4)==ld.as_str()&&a1.entries.ptr[4].is_dir&&a1.entries.ptr[4].mode==0o700)
+ // Writer rejects unsafe paths, trailing slash on file, >256B or unsplittable >100B name, bad mode.
+ wb=writer_new()
+ use uns=str.repeat("a",101)
+ bad=0
+ wb.add_file("../evil","x") !badtar: bad++
+ wb.add_file("/abs","x") !badtar: bad++
+ wb.add_file("a\\b","x") !badtar: bad++
+ wb.add_file("dir/","x") !badtar: bad++
+ wb.add_file(uns.as_str(),"x") !badtar: bad++
+ wb.add_file(lp257.as_str(),"x") !badtar: bad++
+ wb.add_file("ok.txt","x",0o10000000) !badtar: bad++
+ wb.add_dir("..") !badtar: bad++
+ assert(bad==8); wb.close()
+
+test "tar path safety, pax, gnu rejection, and malformed headers":
+ assert(is_safe_rel_path("a/b.txt")&&is_safe_rel_path("./pkg/hi.txt")&&is_safe_rel_path("pkg/")&&is_safe_rel_path("a/..b"))
+ assert(!is_safe_rel_path("")&&!is_safe_rel_path("/")&&!is_safe_rel_path(".")&&!is_safe_rel_path("./"))
+ assert(!is_safe_rel_path("..")&&!is_safe_rel_path("../a")&&!is_safe_rel_path("a/../b")&&!is_safe_rel_path("a/.."))
+ assert(!is_safe_rel_path("/etc/passwd")&&!is_safe_rel_path("\\a")&&!is_safe_rel_path("a\\b")&&!is_safe_rel_path("C:a")&&!is_safe_rel_path("a//b"))
+ nul byte[3] = ['a',0,'b']; assert(!is_safe_rel_path(nul[0..3] as str))
+ // PAX metadata skip + PAX path override + ustar prefix + v7 typeflag 0.
+ use t1=str.buf_new()
+ _raw_tar(&t1,"pkg/","",'5',0o755,""); _raw_tar(&t1,"./pkg/hi.txt","",'0',0o644,"hello tar")
+ _raw_tar(&t1,"././@PaxHeader","",'x',0,"29 SCHILY.xattr.user.foo=bar\n")
+ _raw_tar(&t1,"mod.qq","pkg/sub",'0',0o600,"ok"); _raw_tar(&t1,"old.txt","",0,0o644,"v7")
+ _raw_tar(&t1,"pax","",'x',0,"21 path=pax/deep.txt\n")
+ _raw_tar(&t1,"trunc.txt","",'0',0o644,"px"); _push_zeros(&t1,1024)
+ use a1=parse_str(t1.as_str(),16,1024)?
+ assert(a1.len()==5&&a1.entry_name(0)=="pkg"&&a1.entry_name(1)=="pkg/hi.txt")
+ assert(a1.entry_name(2)=="pkg/sub/mod.qq"&&a1.entry_name(3)=="old.txt"&&a1.entry_name(4)=="pax/deep.txt"&&a1.entry_data(4)=="px")
+ assert(_tar_err(t1.as_str(),3,1024)==_ELIMIT&&_tar_err(t1.as_str(),16,12)==_ELIMIT)
+ assert(_tar_err(t1.ptr[0..511] as str,16,1024)==_EBAD&&_tar_err(t1.ptr[0..1024] as str,16,1024)==_EBAD)
+ t1.ptr[10]=t1.ptr[10]^1; assert(_tar_err(t1.as_str(),16,1024)==_EBAD)
+ // Reject symlink, hardlink, GNU longname 'L', traversal, non-zero dir, PAX linkpath/size/traversal.
+ use b0=str.buf_new(); _raw_tar(&b0,"l","",'2',0o777,""); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0.clear(); _raw_tar(&b0,"h","",'1',0o644,""); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0.clear(); _raw_tar(&b0,"././@LongLink","",'L',0,"a/b.txt"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0.clear(); _raw_tar(&b0,"../evil","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0.clear(); _raw_tar(&b0,"d/","",'5',0o755,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"18 path=../escape\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"17 linkpath=/etc\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"13 size=9999\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"99 badpax\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ // Dangling PAX path before EOF must fail; GNU "ustar  \0" must not misread offset 345 as prefix.
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"14 path=a.txt\n"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"gnu.txt","ignored",'0',0o644,"ok"); _push_zeros(&b0,1024)
+ b0.ptr[262]=' '; b0.ptr[263]=' '; b0.ptr[264]=0
+ gsum=0; for i in 148..156 { b0.ptr[i]=' ' }; for i..512 { gsum+=b0.ptr[i] as uint }
+ _put_oct(b0.ptr[0..512],148,7,gsum); b0.ptr[155]=' '
+ use ag=parse_str(b0.as_str(),8,64)?; assert(ag.len()==1&&ag.entry_name(0)=="gnu.txt"&&ag.entry_data(0)=="ok")
+ // Negative/invalid octal & size > remaining buffer (with recomputed valid checksum!).
+ b0.clear(); _raw_tar(&b0,"f.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
+ b0.ptr[124]='-' // negative size
+ sum=0; for i in 148..156 { b0.ptr[i]=' ' }; for i..512 { sum+=b0.ptr[i] as uint }
+ _put_oct(b0.ptr[0..512],148,7,sum); b0.ptr[155]=' '
+ assert(_tar_err(b0.as_str(),8,1024)==_EBAD)
+ for i in 124..135 { b0.ptr[i]='7' }; b0.ptr[135]=0 // huge octal size > remaining buffer
+ sum=0; for i in 148..156 { b0.ptr[i]=' ' }; for i..512 { sum+=b0.ptr[i] as uint }
+ _put_oct(b0.ptr[0..512],148,7,sum); b0.ptr[155]=' '
+ assert(_tar_err(b0.as_str(),8,1024)==_EBAD)
+ // Strict >=1024 length & two zero EOF blocks required; PAX 'x'/'g' size counts toward max_total.
+ use z512=str.buf_new(); _push_zeros(&z512,512)
+ assert(_tar_err("",8,64)==_EBAD&&_tar_err(z512.as_str(),8,64)==_EBAD)
+ use tnoeof=str.buf_new(); _raw_tar(&tnoeof,"a.txt","",'0',0o644,"hi")
+ assert(_tar_err(tnoeof.as_str(),8,64)==_EBAD)
+ tnoeof.push(z512.as_str()); assert(_tar_err(tnoeof.as_str(),8,64)==_EBAD)
+ tnoeof.push(z512.as_str()); use aok=parse_str(tnoeof.as_str(),8,64)?; assert(aok.len()==1)
+ use tpax=str.buf_new()
+ _raw_tar(&tpax,"pax","",'x',0,"30 comment=123456789012345678\n")
+ _raw_tar(&tpax,"gpax","",'g',0,"10 a=bcde\n")
+ _raw_tar(&tpax,"f.txt","",'0',0o644,"ok"); _push_zeros(&tpax,1024)
+ assert(_tar_err(tpax.as_str(),8,41)==_ELIMIT&&_tar_err(tpax.as_str(),8,42)==_OK)

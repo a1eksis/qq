@@ -1,0 +1,417 @@
+/// Deterministic C11 code generator: preamble, types, runtime, globals, functions, main.
+
+import ast.*; import pool.*; import tys.*
+struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid uint
+
+struct CGen:
+ sm *Sema
+ out, eb Buf
+ tmp, lbl, cont_lbl, cur_fn, lbase, bi, bi_hi uint
+ release, unchecked, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr, no_div_chk, cont_used bool
+ clean Vec<Cleanup>
+ ctys Vec<str>
+ elid Vec<bool>
+ aoff, alen, clos_lids Vec<uint>
+
+is_elid(g *CGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
+is_seq_kind(k uint) bool: k == K_ARRAY || k == K_SLICE || k == K_STR || k == K_BYTES
+
+has(g *CGen, bid uint) bool:
+ if bid < 64: (g.bi & ((1 as uint) << bid)) != 0
+ elif bid < 128: (g.bi_hi & ((1 as uint) << (bid - 64))) != 0
+ else: false
+
+_scan_used(g *CGen, r *reach.Reach, is_test bool):
+ sm = g.sm
+ bm = 0 as uint; bh = 0 as uint
+ n_ei = sm.einfo.len
+ trust:
+  ep = sm.einfo.ptr
+  for i..n_ei:
+   if ep[i].rk == RK_BUILTIN:
+    r1 = ep[i].r1
+    if r1 > 0:
+     if r1 < 64: bm |= (1 as uint) << r1
+     elif r1 < 128: bh |= (1 as uint) << (r1 - 64)
+ g.bi = bm; g.bi_hi = bh
+ nd = false; hc = false; ni = false; ns = false
+ unchk = g.unchecked
+ n_ex = sm.ctx.exprs.len
+ for i..n_ex:
+  k = trust { sm.ctx.exprs.ptr[i].kind }
+  if !nd && k == EK_BINARY:
+   ea = trust { sm.ctx.exprs.ptr[i].a }
+   if ea == BO_DIV || ea == BO_REM: nd = true
+  elif !hc && k == EK_CATCH: hc = true
+  elif !unchk && !ni && k == EK_INDEX && !(trust { sm.ctx.exprs.ptr[i].flag }):
+   ea = trust { sm.ctx.exprs.ptr[i].a }
+   if ea < n_ei:
+    bt = trust { sm.einfo.ptr[ea].ty }
+    if bt < sm.tys.len:
+     bty = sm.tys[bt]; exb = trust { sm.ctx.exprs.ptr[i].b }
+     if sm.vec_buf_elem(bt) != NO || (is_seq_kind(bty.kind) && !(bty.kind == K_ARRAY && cgen_rt.idx_const_ok(sm, exb, bty.b))): ni = true
+  elif !unchk && !ns && k == EK_SLICE:
+   ea = trust { sm.ctx.exprs.ptr[i].a }
+   if ea < n_ei:
+    bt = trust { sm.einfo.ptr[ea].ty }
+    if bt < sm.tys.len && (is_seq_kind(sm.tys[bt].kind) || sm.vec_buf_elem(bt) != NO): ns = true
+  if nd && hc && (unchk || (ni && ns)): break
+ hf = is_test; hcon = false
+ if !nd || !g.release:
+  trust:
+   sp = sm.ctx.stmts.ptr
+   for i..sm.ctx.stmts.len:
+    k = sp[i].kind
+    if !nd && k == SK_ASSIGN && (sp[i].b == AO_DIV || sp[i].b == AO_REM): nd = true
+    elif !g.release && !hcon && (k == SK_WHILE || k == SK_FOR_RANGE || k == SK_FOR_ITER) && sp[i].f > 0: hcon = true
+    if nd && (g.release || hcon): break
+ if !hf || (!g.release && !hcon):
+  trust:
+   fp = sm.fns.ptr
+   for i..sm.fns.len:
+    if fp[i].fallible: hf = true
+    if fp[i].req_n > 0 || fp[i].ens_n > 0: hcon = true
+    if hf && (g.release || hcon): break
+ nc = has(g, BI_OPEN_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_RUN_PROC) || has(g, BI_GETENV) || has(g, BI_PATH_KIND) || has(g, BI_READ_DIR) || has(g, BI_RENAME) || has(g, BI_REMOVE_DIR) || has(g, BI_REALPATH) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
+ nt = nd || ni || ns || hc || (!g.release && hcon) || nc || has(g, BI_ALLOC) || has(g, BI_REALLOC) || has(g, BI_ASSERT) || has(g, BI_TRAP) || has(g, BI_MU_NEW) || has(g, BI_CV_NEW)
+ g.need_div = nd; g.need_idx = ni; g.need_slice = ns; g.need_cstr = nc; g.need_trap = nt
+ g.need_stdio = nt || hf || has(g, BI_PUTS) || has(g, BI_EPUTS)
+
+emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool) str uses alloc mem:
+ cap = sm.ctx.stmts.len * 104
+ if cap < 8192: cap = 8192
+ ctys = vec.with_cap<str>(sm.tys.len)
+ for _i..sm.tys.len: ctys.push("")
+ g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) tmp=0 lbl=0 cont_lbl=NO cur_fn=NO lbase=0 bi=0 bi_hi=0 release=release unchecked=unchecked need_div=false need_idx=false need_slice=false need_trap=false need_stdio=false need_cstr=false no_div_chk=false cont_used=false clean=vec.new<Cleanup>() ctys=ctys elid=vec.new<bool>() aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+ r = reach.compute(sm, entry, is_test)
+ _scan_used(&g, &r, is_test)
+ if !g.unchecked && g.need_idx: g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, false, !g.release)
+ elif g.need_div: g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, true, !g.release)
+ cgen_rt.emit_preamble(&g, is_test)
+ cgen_rt.emit_types(&g)
+ _emit_runtime(&g)
+ _emit_externs(&g)
+ _emit_globals(&g, &r)
+ _emit_fn_decls(&g, &r)
+ _emit_iimpls(&g, &r)
+ _emit_fn_defs(&g, &r)
+ _emit_init(&g, &r)
+ _emit_main(&g, entry, is_test)
+ r.close(); g.clean.close(); g.ctys.close(); g.elid.close(); g.eb.close(); g.aoff.close(); g.alen.close(); g.clos_lids.close()
+ if g.out.len == 0 { g.out.close(); return "" }
+ trust arena:
+  sm.ctx.sp.chunks.push(g.out.ptr)
+  g.out.ptr[0..g.out.len] as str
+
+_bf_grow(b *Buf, need uint) uses alloc mem:
+ nc = if b.cap == 0: 64 else: b.cap * 2
+ while nc < need: nc *= 2
+ trust { b.ptr = realloc(b.ptr, nc); b.cap = nc }
+
+bf_w(b *Buf, s str) uses alloc mem:
+ n = s.len
+ if n == 0: return
+ nl = b.len + n
+ if nl > b.cap: _bf_grow(b, nl)
+ trust:
+  dst = (b.ptr as uint + b.len) as *byte
+  src = s.ptr
+  if n == 1: dst[0] = src[0]
+  elif n == 2 { dst[0] = src[0]; dst[1] = src[1] }
+  elif n == 3 { dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2] }
+  elif n == 4 { dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3] }
+  elif n <= 8 { for i..n: dst[i] = src[i] }
+  else: memcpy(dst, src, n)
+ b.len = nl
+
+bf_b(b *Buf, c byte) uses alloc mem:
+ if b.len >= b.cap: _bf_grow(b, b.len + 1)
+ trust { b.ptr[b.len] = c }
+ b.len++
+
+bf_u(b *Buf, n uint) uses alloc mem:
+ if b.len + 20 > b.cap: _bf_grow(b, b.len + 20)
+ trust:
+  p = (b.ptr as uint + b.len) as *byte
+  if n < 10 { p[0] = ('0' as uint + n) as byte; b.len += 1; return }
+  dig = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899".ptr
+  if n < 100 { o = n << 1; p[0] = dig[o]; p[1] = dig[o + 1]; b.len += 2; return }
+  if n < 1000 { h = (n * 41) >> 12; o = (n - h * 100) << 1; p[0] = ('0' as uint + h) as byte; p[1] = dig[o]; p[2] = dig[o + 1]; b.len += 3; return }
+  if n < 10000 { hi = (n * 5243) >> 19; lo = (n - hi * 100) << 1; ho = hi << 1; p[0] = dig[ho]; p[1] = dig[ho + 1]; p[2] = dig[lo]; p[3] = dig[lo + 1]; b.len += 4; return }
+  d byte[20]; dp = d.ptr; k = 0 as uint; x = n
+  while x > 0 { dp[k] = ('0' as uint + x % 10) as byte; x /= 10; k++ }
+  for i..k: p[i] = dp[k - 1 - i]
+  b.len += k
+
+_bf_q4(b *Buf, c2 byte, n uint) uses alloc mem:
+ if b.len + 24 > b.cap: _bf_grow(b, b.len + 24)
+ trust:
+  p = (b.ptr as uint + b.len) as *byte
+  p[0] = 'q'; p[1] = 'q'; p[2] = c2; p[3] = '_'
+  if n < 10 { p[4] = ('0' as uint + n) as byte; b.len += 5; return }
+  dig = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899".ptr
+  if n < 100 { o = n << 1; p[4] = dig[o]; p[5] = dig[o + 1]; b.len += 6; return }
+  if n < 1000 { h = (n * 41) >> 12; o = (n - h * 100) << 1; p[4] = ('0' as uint + h) as byte; p[5] = dig[o]; p[6] = dig[o + 1]; b.len += 7; return }
+  if n < 10000 { hi = (n * 5243) >> 19; lo = (n - hi * 100) << 1; ho = hi << 1; p[4] = dig[ho]; p[5] = dig[ho + 1]; p[6] = dig[lo]; p[7] = dig[lo + 1]; b.len += 8; return }
+ b.len += 4
+ bf_u(b, n)
+
+w(g *CGen, s str) uses alloc mem: bf_w(&g.out, s)
+wb(g *CGen, b byte) uses alloc mem: bf_b(&g.out, b)
+wu(g *CGen, n uint) uses alloc mem: bf_u(&g.out, n)
+ew(g *CGen, s str) uses alloc mem: bf_w(&g.eb, s)
+ewb(g *CGen, b byte) uses alloc mem: bf_b(&g.eb, b)
+ewu(g *CGen, n uint) uses alloc mem: bf_u(&g.eb, n)
+w_lv(g *CGen, lid uint) uses alloc mem: _bf_q4(&g.out, 'v', lid)
+w_tm(g *CGen, tid uint) uses alloc mem: _bf_q4(&g.out, 't', tid)
+ew_lv(g *CGen, lid uint) uses alloc mem: _bf_q4(&g.eb, 'v', lid)
+ew_tm(g *CGen, tid uint) uses alloc mem: _bf_q4(&g.eb, 't', tid)
+next_tmp(g *CGen) uint { id = g.tmp; g.tmp++; id }
+
+w_rvar(g *CGen, rk, rid uint) uses alloc mem:
+ if rk == 1: w_lv(g, rid)
+ elif rk == 2: w_tm(g, rid)
+ elif rk == 3 { w_tm(g, rid); w(g, ".v") }
+
+eb_span_w(g *CGen, off, n uint) uses alloc mem:
+ if n == 0: return
+ nl = g.out.len + n
+ if nl > g.out.cap: _bf_grow(&g.out, nl)
+ trust:
+  op = g.out.ptr as uint + g.out.len
+  sp = g.eb.ptr as uint + off
+  dst = op as *byte; src = sp as const *byte
+  if n <= 16 { for i..n: dst[i] = src[i] }
+  else: memcpy(dst, src, n)
+ g.out.len = nl
+
+eb_flush(g *CGen, m uint) uses alloc mem:
+ n = g.eb.len - m
+ if n > 0: eb_span_w(g, m, n)
+ g.eb.len = m
+
+eb_is_deref_tmp(g *CGen, m uint) bool:
+ n = g.eb.len - m
+ if n < 8: return false
+ trust:
+  p = (g.eb.ptr as uint + m) as const *byte
+  p[0] == '(' && p[1] == '*' && p[2] == 'q' && p[3] == 'q' && p[4] == 't' && p[5] == '_' && p[n - 1] == ')'
+
+w_retty(g *CGen, fallible bool, ret uint) uses alloc mem:
+ if fallible { _bf_q4(&g.out, 'r', ret) } else { w(g, cty(g, ret)) }
+
+cty(g *CGen, id uint) str uses alloc mem:
+ if id == NO || id == T_ERR || id == T_VOID: return "void"
+ if id < g.ctys.len && g.ctys[id].len > 0: return g.ctys[id]
+ res = _cty_raw(g, id)
+ if id < g.ctys.len: g.ctys[id] = res
+ res
+
+_cty_raw(g *CGen, id uint) str:
+ if g.sm.is_str_like(id): return "qqt_str"
+ t = g.sm.tys[id]
+ match t.kind:
+  K_BOOL: "bool"
+  K_INT:
+   if !t.flag:
+    match t.a:
+     8: "uint8_t"
+     16: "uint16_t"
+     32: "uint32_t"
+     _: "uint64_t"
+   else:
+    match t.a:
+     8: "int8_t"
+     16: "int16_t"
+     32: "int32_t"
+     _: "int64_t"
+  K_FLOAT: if t.a == 32: "float" else: "double"
+  K_PTR:
+   inn = cty(g, t.a)
+   if t.flag: join3(&g.sm.ctx.sp, "const ", inn, "*") else: join2(&g.sm.ctx.sp, inn, "*")
+  K_SLICE: join_u(&g.sm.ctx.sp, "qqsl_", id)
+  K_ARRAY: join_u(&g.sm.ctx.sp, "qqa_", id)
+  K_OPT: join_u(&g.sm.ctx.sp, "qqo_", id)
+  K_STRUCT: join_u(&g.sm.ctx.sp, "qqs_", t.a)
+  K_ENUM:
+   if g.sm.enums[t.a].is_tagged: join_u(&g.sm.ctx.sp, "qqe_", t.a) else: "uint32_t"
+  K_FNPTR: join_u(&g.sm.ctx.sp, "qqfn_", id)
+  K_IFACE: "qqi_fat"
+  K_CLOSURE: "qqt_clos"
+  _: "uint64_t"
+
+w_cstr(g *CGen, s str) uses alloc mem:
+ need = g.out.len + s.len * 4 + 2
+ if need > g.out.cap: _bf_grow(&g.out, need)
+ trust:
+  dst = g.out.ptr; k = g.out.len; src = s.ptr
+  dst[k] = '"'; k++
+  for i..s.len:
+   b = src[i]
+   if b >= 32 && b <= 126 && b != '\\' && b != '"' && b != '?' { dst[k] = b; k++ }
+   elif b == '\\' { dst[k] = '\\'; dst[k + 1] = '\\'; k += 2 }
+   elif b == '"' { dst[k] = '\\'; dst[k + 1] = '"'; k += 2 }
+   elif b == '?' { dst[k] = '\\'; dst[k + 1] = '?'; k += 2 }
+   elif b == '\n' { dst[k] = '\\'; dst[k + 1] = 'n'; k += 2 }
+   elif b == '\r' { dst[k] = '\\'; dst[k + 1] = 'r'; k += 2 }
+   elif b == '\t' { dst[k] = '\\'; dst[k + 1] = 't'; k += 2 }
+   else:
+    v = b as uint
+    dst[k] = '\\'; dst[k + 1] = ('0' as uint + ((v >> 6) & 7)) as byte
+    dst[k + 2] = ('0' as uint + ((v >> 3) & 7)) as byte; dst[k + 3] = ('0' as uint + (v & 7)) as byte
+    k += 4
+  dst[k] = '"'; k++
+  g.out.len = k
+
+_emit_runtime(g *CGen):
+ if g.need_trap: w(g, "QQ_COLD static _Noreturn void qq_trap(uint32_t c){fflush(stdout);fprintf(stderr,\"qq trap 0x%x\\n\",c);exit(1);}\n")
+ if g.need_idx: w(g, "static inline uint64_t qq_idx(uint64_t i,uint64_t n){if(QQ_UNLIKELY(i>=n))qq_trap(5);return i;}\n")
+ if g.need_slice: w(g, "static inline uint64_t qq_sl_len(uint64_t lo,uint64_t hi,uint64_t n){if(QQ_UNLIKELY(lo>hi||hi>n))qq_trap(5);return hi-lo;}\n")
+ if g.need_div:
+  w(g, "static inline uint64_t qq_udiv(uint64_t a,uint64_t b){if(QQ_UNLIKELY(!b))qq_trap(0x10);return a/b;}\n")
+  w(g, "static inline uint64_t qq_urem(uint64_t a,uint64_t b){if(QQ_UNLIKELY(!b))qq_trap(0x10);return a%b;}\n")
+  w(g, "static inline int64_t qq_sdiv(int64_t a,int64_t b){if(QQ_UNLIKELY(!b))qq_trap(0x10);return QQ_UNLIKELY(a==INT64_MIN&&b==-1)?INT64_MIN:a/b;}\n")
+  w(g, "static inline int64_t qq_srem(int64_t a,int64_t b){if(QQ_UNLIKELY(!b))qq_trap(0x10);return QQ_UNLIKELY(a==INT64_MIN&&b==-1)?0:a%b;}\n")
+ w(g, "static inline int64_t qq_shrs(int64_t a,uint64_t b){uint32_t k=(uint32_t)(b&63);return a>=0?(a>>k):~((~a)>>k);}\n")
+ w(g, "static inline int64_t qq_f2i(double d){if(d!=d)return 0;if(d>=0x1p63)return INT64_MAX;if(d<=-0x1p63)return INT64_MIN;return(int64_t)d;}\n")
+ w(g, "static inline uint64_t qq_f2u(double d){if(d!=d||d<=0.0)return 0;if(d>=0x1p64)return UINT64_MAX;return(uint64_t)d;}\n")
+ w(g, "static inline uint64_t qq_align_up(uint64_t x,uint64_t a){return a<=1?x:(x+(a-1))&~(a-1);}\n")
+ w(g, "static inline bool qq_str_eq(qqt_str a,qqt_str b){return a.len==b.len&&(a.len==0||a.ptr==b.ptr||memcmp(a.ptr,b.ptr,(size_t)a.len)==0);}\n")
+ if has(g, BI_ALLOC): w(g, "static inline QQ_MALLOC uint8_t *qq_alloc(uint64_t n){if(QQ_UNLIKELY(n>((uint64_t)((size_t)-1)>>1)))qq_trap(0x12);uint8_t *p=(uint8_t*)malloc((size_t)(n?n:1));if(QQ_UNLIKELY(!p))qq_trap(0x12);return p;}\n")
+ if has(g, BI_REALLOC): w(g, "static inline uint8_t *qq_realloc(uint8_t *p,uint64_t n){if(QQ_UNLIKELY(n>((uint64_t)((size_t)-1)>>1)))qq_trap(0x12);uint8_t *q=(uint8_t*)realloc(p,(size_t)(n?n:1));if(QQ_UNLIKELY(!q))qq_trap(0x12);return q;}\n")
+ if g.need_cstr: w(g, "static char *qq_cstr(qqt_str s){if(QQ_UNLIKELY(s.len==UINT64_MAX))qq_trap(0x12);char *r=(char*)malloc((size_t)s.len+1);if(QQ_UNLIKELY(!r))qq_trap(0x12);if(s.len)memcpy(r,s.ptr,(size_t)s.len);r[s.len]=0;return r;}\n")
+ if has(g, BI_WRITE_FD): w(g, "static int64_t qq_write_fd(uint64_t fd,const uint8_t *p,uint64_t n){if(fd==1)fflush(stdout);else if(fd==2)fflush(stderr);if(!n)return 0;ssize_t r;\n#if !defined(SO_NOSIGPIPE) && defined(MSG_NOSIGNAL)\ndo{r=send((int)fd,p,(size_t)n,MSG_NOSIGNAL);}while(r<0&&errno==EINTR);if(r<0&&errno==ENOTSOCK){do{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);}\n#else\ndo{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);\n#endif\nreturn(int64_t)r;}\n")
+ if has(g, BI_READ_FD): w(g, "static int64_t qq_read_fd(uint64_t fd,uint8_t *p,uint64_t n){return n?(int64_t)read((int)fd,p,(size_t)n):0;}\n")
+ if has(g, BI_OPEN_FD): w(g, "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic int64_t qq_open_fd(qqt_str s,uint64_t fl,uint64_t m){int of=fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):-1;if(of<0)return -1;char *r=qq_cstr(s);int fd=open(r,of,(mode_t)(m?m:0644));free(r);return(int64_t)fd;}\n")
+ if has(g, BI_FILE_SIZE): w(g, "static int64_t qq_file_size(uint64_t fd){off_t c=lseek((int)fd,0,SEEK_CUR);if(c<0)return -1;off_t e=lseek((int)fd,0,SEEK_END);lseek((int)fd,c,SEEK_SET);return(int64_t)e;}\n")
+ if has(g, BI_FILE_EXISTS): w(g, "static bool qq_file_exists(qqt_str s){char *r=qq_cstr(s);bool ok=access(r,F_OK)==0;free(r);return ok;}\n")
+ if has(g, BI_REMOVE_FILE): w(g, "static int64_t qq_remove_file(qqt_str s){char *r=qq_cstr(s);int64_t rc=(int64_t)unlink(r);free(r);return rc;}\n")
+ if has(g, BI_MKDIR): w(g, "static int64_t qq_mkdir(qqt_str s){char *r=qq_cstr(s);int64_t rc=0;if(*r){for(char *q=r+1;*q;q++)if(*q=='/'){*q=0;mkdir(r,0755);*q='/';}}if(mkdir(r,0755)!=0&&errno!=EEXIST)rc=-1;free(r);return rc;}\n")
+ if has(g, BI_CHMOD_EXEC): w(g, "static int64_t qq_chmod_exec(qqt_str s){char *r=qq_cstr(s);int64_t rc=(int64_t)chmod(r,0755);free(r);return rc;}\n")
+ if has(g, BI_PATH_KIND): w(g, "static int64_t qq_path_kind(qqt_str s){char *r=qq_cstr(s);struct stat st;int rc=lstat(r,&st);free(r);if(rc!=0)return -1;return S_ISREG(st.st_mode)?1:S_ISDIR(st.st_mode)?2:S_ISLNK(st.st_mode)?3:0;}\n")
+ if has(g, BI_READ_DIR): w(g, "static const char *qq_read_dir(qqt_str s,uint64_t *ol){char *r=qq_cstr(s);DIR *d=opendir(r);free(r);*ol=0;if(!d)return NULL;size_t cap=64,used=0;char *buf=(char*)malloc(cap);if(!buf){closedir(d);return NULL;}struct dirent *e;while((e=readdir(d))!=NULL){const char *nm=e->d_name;if(nm[0]=='.'&&(!nm[1]||(nm[1]=='.'&&!nm[2])))continue;size_t nl=strlen(nm);if(nl>=~(size_t)0-used){free(buf);closedir(d);return NULL;}size_t need=used+nl+1;if(need>cap){size_t nc=cap;while(nc<need)nc=nc<=(~(size_t)0>>1)?nc*2:need;char *nb=(char*)realloc(buf,nc);if(!nb){free(buf);closedir(d);return NULL;}buf=nb;cap=nc;}memcpy(buf+used,nm,nl);buf[used+nl]=0;used=need;}closedir(d);*ol=(uint64_t)used;return buf;}\n")
+ if has(g, BI_RENAME): w(g, "static int64_t qq_rename(qqt_str a,qqt_str b){char *ra=qq_cstr(a),*rb=qq_cstr(b);int rc=rename(ra,rb);free(ra);free(rb);return(int64_t)rc;}\n")
+ if has(g, BI_REMOVE_DIR): w(g, "static int64_t qq_rmdir(qqt_str s){char *r=qq_cstr(s);int rc=rmdir(r);free(r);return(int64_t)rc;}\n")
+ if has(g, BI_REALPATH): w(g, "static const char *qq_realpath(qqt_str s,uint64_t *ol){char *r=qq_cstr(s);char *v=realpath(r,NULL);free(r);*ol=v?(uint64_t)strlen(v):0;return v;}\n")
+ if has(g, BI_GETPID): w(g, "static uint64_t qq_getpid(void){return(uint64_t)(int64_t)getpid();}\n")
+ w(g, "static int qq_argc; static char **qq_argv;\n")
+ if has(g, BI_ARG): w(g, "static qqt_str qq_arg(uint64_t i){if(i>=(uint64_t)qq_argc)return(qqt_str){0,0};return(qqt_str){(uint8_t*)qq_argv[i],(uint64_t)strlen(qq_argv[i])};}\n")
+ if has(g, BI_RUN_PROC): w(g, "static int64_t qq_run_proc(uint64_t *ptrs,uint64_t *lens,uint64_t argc){if(!argc)return -1;if(QQ_UNLIKELY(argc>=(UINT64_MAX/sizeof(char*))-1))qq_trap(0x12);char **av=(char**)malloc(((size_t)argc+1)*sizeof(char*));if(QQ_UNLIKELY(!av))qq_trap(0x12);for(uint64_t i=0;i<argc;i++)av[i]=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)ptrs[i],lens[i]});av[argc]=NULL;fflush(stdout);fflush(stderr);pid_t pid=0;int rc=posix_spawnp(&pid,av[0],NULL,NULL,av,environ);for(uint64_t i=0;i<argc;i++)free(av[i]);free(av);if(rc!=0)return -1;int st=0;if(waitpid(pid,&st,0)<0)return -1;return WIFEXITED(st)?(int64_t)WEXITSTATUS(st):-1;}\n")
+ if has(g, BI_GETENV): w(g, "static const char *qq_getenv_raw(qqt_str s,uint64_t *ol){char *r=qq_cstr(s);const char *v=getenv(r);free(r);*ol=v?(uint64_t)strlen(v):0;return v;}\n")
+ if has(g, BI_CLOCK_NS): w(g, "static uint64_t qq_clock_ns(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return(uint64_t)ts.tv_sec*1000000000ULL+(uint64_t)ts.tv_nsec;}\n")
+ if has(g, BI_PUTS): w(g, "static inline void qq_puts(qqt_str s){if(s.len)fwrite(s.ptr,1,(size_t)s.len,stdout);fputc('\\n',stdout);}\n")
+ if has(g, BI_EPUTS): w(g, "static inline void qq_eputs(qqt_str s){if(s.len)fwrite(s.ptr,1,(size_t)s.len,stderr);fputc('\\n',stderr);}\n")
+ cgen_rt.emit_sync_net(g)
+ cgen_rt.emit_isa_helpers(g)
+
+_emit_externs(g *CGen):
+ for i..g.sm.externs.len:
+  xe = g.sm.externs[i]
+  w(g, "extern "); w(g, cty(g, xe.ret)); w(g, " qqx_"); wu(g, i); wb(g, '(')
+  if xe.par_n == 0: w(g, "void")
+  else:
+   for j..xe.par_n { if j > 0: w(g, ", "); w(g, cty(g, g.sm.tids[xe.par_s + j])) }
+  w(g, ") QQ_SYM("); w_cstr(g, xe.link); w(g, ");\n")
+
+_emit_globals(g *CGen, r *reach.Reach):
+ cgen_rt.emit_const_arrs(g, r)
+ for i..g.sm.globals.len:
+  if !r.glob_live[i]: continue
+  gl = g.sm.globals[i]
+  w(g, "static "); w(g, cty(g, gl.ty)); w(g, " qqg_"); wu(g, i); w(g, ";\n")
+
+_emit_fn_sig(g *CGen, fid uint):
+ f = g.sm.fns[fid]
+ w(g, "static "); w_retty(g, f.fallible, f.ret); w(g, " qqf_"); wu(g, fid); wb(g, '(')
+ any = false
+ if f.recv != NO { rt_ = g.sm.recv_ty(f.recv); rts = cty(g, rt_); w(g, rts); w(g, " *qqv_self"); any = true }
+ for i..f.par_n:
+  if any: w(g, ", ")
+  w(g, cty(g, g.sm.fparams[f.par_s + i].ty)); wb(g, ' '); w_lv(g, i)
+  any = true
+ if !any: w(g, "void")
+ wb(g, ')')
+
+_emit_fn_decls(g *CGen, r *reach.Reach):
+ for i..g.sm.fns.len:
+  if !r.fn_live[i]: continue
+  _emit_fn_sig(g, i); w(g, ";\n")
+
+_emit_iimpls(g *CGen, r *reach.Reach):
+ sm = g.sm
+ for i..sm.iimpls.len:
+  ii = sm.iimpls[i]
+  all = true
+  for j..ii.fids_n { if !r.fn_live[sm.tids[ii.fids_s + j]] { all = false; break } }
+  if !all: continue
+  w(g, "static const void * const qqiv_"); wu(g, i); w(g, "[] = { ")
+  if ii.fids_n == 0: w(g, "NULL")
+  else:
+   for j..ii.fids_n { if j > 0: w(g, ", "); w(g, "(const void*)qqf_"); wu(g, sm.tids[ii.fids_s + j]) }
+  w(g, " };\n")
+
+_splice_clos_envs(g *CGen, btop uint):
+ m = g.eb.len
+ i = 0 as uint
+ while i < g.clos_lids.len:
+  ew(g, "uint64_t "); ew_lv(g, g.clos_lids[i]); ewb(g, '['); ewu(g, g.clos_lids[i + 1]); ew(g, "];\n")
+  i += 2
+ ins = g.eb.len - m
+ if ins == 0: return
+ blen = g.out.len - btop; nl = g.out.len + ins
+ if nl > g.out.cap: _bf_grow(&g.out, nl)
+ trust:
+  op = g.out.ptr as uint + btop
+  sp = g.eb.ptr as uint + m
+  dst = op as *byte
+  j = blen
+  while j > 0 { j--; dst[j + ins] = dst[j] }
+  src = sp as const *byte
+  for k..ins: dst[k] = src[k]
+ g.out.len = nl; g.eb.len = m
+
+_emit_fn_defs(g *CGen, r *reach.Reach):
+ for i..g.sm.fns.len:
+  if !r.fn_live[i]: continue
+  _emit_fn_sig(g, i); w(g, " {\n")
+  btop = g.out.len; g.clos_lids.len = 0
+  cbody.emit_fn_body(g, i)
+  if g.clos_lids.len > 0: _splice_clos_envs(g, btop)
+  w(g, "}\n")
+
+_emit_init(g *CGen, r *reach.Reach):
+ w(g, "static void qq_init(void) {\n")
+ g.cur_fn = NO; g.tmp = 0; g.lbl = 0; btop = g.out.len; g.clos_lids.len = 0
+ for i..g.sm.globals.len:
+  if !r.glob_live[i]: continue
+  gl = g.sm.globals[i]
+  if gl.val != NO:
+   m = g.eb.len; cval.emit_coerce(g, gl.val, gl.ty)
+   w(g, "qqg_"); wu(g, i); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+ if g.clos_lids.len > 0: _splice_clos_envs(g, btop)
+ w(g, "}\n")
+
+_emit_main(g *CGen, entry uint, is_test bool):
+ w(g, "int main(int argc, char **argv) {\n")
+ if !is_test:
+  w(g, "qq_argc=argc; qq_argv=argv; qq_init();\n")
+  f = g.sm.fns[entry]
+  if f.fallible:
+   w_retty(g, f.fallible, f.ret); w(g, " r=qqf_"); wu(g, entry); w(g, "();\n")
+   w(g, "if(r.e){fflush(stdout);fprintf(stderr,\"qq error 0x%08x\\n\",r.e);return 1;}\n")
+   if g.sm.is_int(f.ret): w(g, "return (int)((uint64_t)r.v&255);\n") else: w(g, "return 0;\n")
+  elif f.ret != T_VOID:
+   w(g, cty(g, f.ret)); w(g, " r=qqf_"); wu(g, entry); w(g, "();\n")
+   if g.sm.is_int(f.ret): w(g, "return (int)((uint64_t)r&255);\n") else: w(g, "return 0;\n")
+  else { w(g, "qqf_"); wu(g, entry); w(g, "();\nreturn 0;\n") }
+ else:
+  w(g, "int idx=argc>=2?atoi(argv[1]):-1; qq_argc=argc>=2?argc-2:argc; qq_argv=argc>=2?argv+2:argv;\n")
+  ti = 0
+  for fi..g.sm.fns.len:
+   f = g.sm.fns[fi]
+   if !f.is_test: continue
+   w(g, "if(idx<0||idx=="); wu(g, ti); w(g, "){qq_init();qqr_"); wu(g, T_VOID)
+   w(g, " r=qqf_"); wu(g, fi); w(g, "();if(r.e){fflush(stdout);fprintf(stderr,\"error 0x%08x\\n\",r.e);return 1;}if(idx>=0)return 0;}\n")
+   ti++
+  w(g, "return idx>=0?3:0;\n")
+ w(g, "}\n")

@@ -1,0 +1,49 @@
+packed struct Elf64Hdr:
+ ident byte[16]
+ kind half
+ machine half
+ version word
+ entry
+ phoff
+ shoff
+ flags word
+ ehsize half
+ phentsize half
+ phnum half
+ shentsize half
+ shnum half
+ shstrndx half
+
+parse_elf_entry(raw bytes)!badelf|short|arch uses mem:
+ raw.len>=Elf64Hdr.size else short
+ raw[..4]=="\x7fELF" else badelf
+ h=raw.ptr as const *Elf64Hdr
+ with h
+ ident[4]==2 else badelf
+ kind in 2,3 else badelf
+ machine==183 else arch
+ 1<=phnum<=64 else badelf
+ entry
+
+test "elf64 packed layout and parse":
+ assert(Elf64Hdr.size==64)
+ raw byte[64]
+ raw[0]=0x7f
+ raw[1]='E'
+ raw[2]='L'
+ raw[3]='F'
+ raw[4]=2
+ raw[16]=2
+ raw[18]=183
+ raw[24]=0x00
+ raw[25]=0x10
+ raw[26]=0x40
+ raw[56]=3
+ e=parse_elf_entry(raw)?
+ assert(e==0x401000)
+ raw[18]=62
+ bad=parse_elf_entry(raw) catch {arch: 1 _: 2}
+ assert(bad==1)
+ raw[0]=0
+ bad2=parse_elf_entry(raw) catch {badelf: 3 _: 4}
+ assert(bad2==3)

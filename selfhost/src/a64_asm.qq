@@ -1,0 +1,361 @@
+/// ARMv8-A AArch64 instruction encoder, fixup buffer, and little/big-endian byte helpers.
+
+X0 = 0; X2 = 2; X14 = 14; X15 = 15; X16 = 16
+FP = 29; LR = 30; SP = 31; XZR = 31
+
+CC_EQ = 0x0; CC_NE = 0x1; CC_HS = 0x2; CC_LO = 0x3; CC_MI = 0x4
+CC_HI = 0x8; CC_LS = 0x9; CC_GE = 0xa; CC_LT = 0xb; CC_GT = 0xc; CC_LE = 0xd
+
+NOP word = 0xd503201f
+FP_MUL = 0x1e200800; FP_DIV = 0x1e201800; FP_ADD = 0x1e202800; FP_SUB = 0x1e203800
+
+// Fixup kinds
+FX_FN = 1; FX_RT = 2; FX_EXT = 3; FX_IMP = 4; FX_TRAP = 5; FX_RO = 6; FX_GLOB = 7; FX_FNADDR = 8
+
+struct Fixup: kind, idx, a, b uint, tail bool
+
+struct Asm:
+ words Vec<word>
+ fixups Vec<Fixup>
+ no_retarget uint
+ overflow bool
+
+asm_with_cap(wcap uint) Asm uses alloc:
+ wc = if wcap < 4096: 4096 else: wcap
+ fc = wc >> 3
+ if fc < 512: fc = 512
+ Asm{words=vec.with_cap<word>(wc) fixups=vec.with_cap<Fixup>(fc) no_retarget=0 overflow=false}
+
+asm_new() Asm uses alloc: asm_with_cap(4096)
+
+Asm.close() uses alloc:
+ words.close()
+ fixups.close()
+
+Asm.emit(w uint) uses alloc:
+ if words.len == words.cap: words.reserve(1)
+ trust { words.ptr[words.len] = (w & 0xffffffff) as word; words.len++ }
+Asm.pos() uint: words.len
+Asm.nop() uses alloc: emit(0xd503201f)
+Asm.reserve() uint uses alloc:
+ i = words.len
+ emit(0xd503201f)
+ i
+Asm.reserve_pair() uint uses alloc:
+ i = reserve()
+ nop()
+ i
+Asm.add_fix(k, idx, a, b uint, tail bool) uses alloc:
+ fixups.push(Fixup{kind=k idx=idx a=a b=b tail=tail})
+ no_retarget = words.len
+
+// --- Immediates & moves ---
+Asm.movz(rd, imm16, hw uint) uses alloc:
+ emit(0xd2800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31))
+Asm.movn(rd, imm16, hw uint) uses alloc:
+ emit(0x92800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31))
+Asm.movk(rd, imm16, hw uint) uses alloc:
+ emit(0xf2800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31))
+
+Asm.mov_imm64(rd, v uint) uses alloc:
+ if v <= 0xffff { movz(rd, v, 0); return }
+ if v >= 0xffffffffffff0000 { movn(rd, (~v) & 0xffff, 0); return }
+ if (rd & 31) != 31 { le = encode_logical_imm(v); if le != ast.NO { log_imm(0xb2000000, rd, 31, le); return } }
+ c uint[4] = [v & 0xffff, (v >> 16) & 0xffff, (v >> 32) & 0xffff, (v >> 48) & 0xffff]
+ nz = 0; nf = 0
+ for i..4:
+  if c[i] == 0: nz++
+  elif c[i] == 0xffff: nf++
+ use_n = nf > nz
+ skip = if use_n: 0xffff else: 0
+ first = true
+ for hw..4:
+  if c[hw] == skip: continue
+  if first:
+   if use_n: movn(rd, (~c[hw]) & 0xffff, hw) else: movz(rd, c[hw], hw)
+   first = false
+  else: movk(rd, c[hw], hw)
+
+Asm.mov_reg(rd, rn uint) uses alloc:
+ if rd != rn: emit(0xaa0003e0 | (rn << 16) | rd)
+Asm.mov_sp(rd, rn uint) uses alloc: add_imm(rd, rn, 0)
+Asm.mov32(rd, rn uint) uses alloc: emit(0x2a0003e0 | (rn << 16) | rd)
+
+// --- Integer ALU ---
+Asm.add_imm(rd, rn, imm12 uint) uses alloc: emit(0x91000000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd)
+Asm.add_imm_w(rd, rn, imm12 uint) uses alloc: emit(0x11000000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd)
+Asm.adds_imm(rd, rn, imm12 uint) uses alloc: emit(0xb1000000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd)
+Asm.sub_imm(rd, rn, imm12 uint) uses alloc: emit(0xd1000000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd)
+Asm.subs_imm(rd, rn, imm12 uint) uses alloc: emit(0xf1000000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd)
+Asm.sub_imm_w(rd, rn, imm12 uint) uses alloc: emit(0x51000000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd)
+Asm.add_imm_lsl12(rd, rn, imm12 uint) uses alloc: emit(0x91400000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd)
+
+Asm.add_sub_const(rd, rn, n, sc uint, is_sub bool) uses alloc:
+ bi = if is_sub: 0xd1000000 else: 0x91000000
+ bx = if is_sub: 0xcb206000 else: 0x8b206000
+ if n == 0:
+  if rd != rn: add_imm(rd, rn, 0)
+ elif n <= 0xfff:
+  emit(bi | (n << 10) | (rn << 5) | rd)
+ elif (n & 0xfff) == 0 && (n >> 12) <= 0xfff:
+  emit(bi | 0x00400000 | ((n >> 12) << 10) | (rn << 5) | rd)
+ elif n <= 0xffffff:
+  emit(bi | 0x00400000 | ((n >> 12) << 10) | (rn << 5) | rd)
+  emit(bi | ((n & 0xfff) << 10) | (rd << 5) | rd)
+ else:
+  mov_imm64(sc, n)
+  emit(bx | (sc << 16) | (rn << 5) | rd)
+
+Asm.rrr(op, rd, rn, rm uint) uses alloc: emit(op | (rm << 16) | (rn << 5) | rd)
+Asm.add(rd, rn, rm uint) uses alloc: rrr(0x8b000000, rd, rn, rm)
+Asm.sub(rd, rn, rm uint) uses alloc: rrr(0xcb000000, rd, rn, rm)
+Asm.adds(rd, rn, rm uint) uses alloc: rrr(0xab000000, rd, rn, rm)
+Asm.subs(rd, rn, rm uint) uses alloc: rrr(0xeb000000, rd, rn, rm)
+Asm.mul(rd, rn, rm uint) uses alloc: rrr(0x9b007c00, rd, rn, rm)
+Asm.umulh(rd, rn, rm uint) uses alloc: rrr(0x9bc07c00, rd, rn, rm)
+Asm.smulh(rd, rn, rm uint) uses alloc: rrr(0x9b407c00, rd, rn, rm)
+Asm.udiv(rd, rn, rm uint) uses alloc: rrr(0x9ac00800, rd, rn, rm)
+Asm.sdiv(rd, rn, rm uint) uses alloc: rrr(0x9ac00c00, rd, rn, rm)
+Asm.and_(rd, rn, rm uint) uses alloc: rrr(0x8a000000, rd, rn, rm)
+Asm.bic(rd, rn, rm uint) uses alloc: rrr(0x8a200000, rd, rn, rm)
+Asm.bic_w(rd, rn, rm uint) uses alloc: rrr(0x0a200000, rd, rn, rm)
+Asm.orr(rd, rn, rm uint) uses alloc: rrr(0xaa000000, rd, rn, rm)
+Asm.eor(rd, rn, rm uint) uses alloc: rrr(0xca000000, rd, rn, rm)
+Asm.lslv(rd, rn, rm uint) uses alloc: rrr(0x9ac02000, rd, rn, rm)
+Asm.lsrv(rd, rn, rm uint) uses alloc: rrr(0x9ac02400, rd, rn, rm)
+Asm.asrv(rd, rn, rm uint) uses alloc: rrr(0x9ac02800, rd, rn, rm)
+Asm.madd(rd, rn, rm, ra uint) uses alloc: emit(0x9b000000 | (rm << 16) | (ra << 10) | (rn << 5) | rd)
+Asm.msub(rd, rn, rm, ra uint) uses alloc: emit(0x9b008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd)
+Asm.neg(rd, rm uint) uses alloc: emit(0xcb0003e0 | (rm << 16) | rd)
+Asm.mvn(rd, rm uint) uses alloc: emit(0xaa2003e0 | (rm << 16) | rd)
+Asm.sxtb(rd, rn uint) uses alloc: emit(0x93401c00 | (rn << 5) | rd)
+Asm.sxth(rd, rn uint) uses alloc: emit(0x93403c00 | (rn << 5) | rd)
+Asm.sxtw(rd, rn uint) uses alloc: emit(0x93407c00 | (rn << 5) | rd)
+Asm.uxtb(rd, rn uint) uses alloc: emit(0x53001c00 | (rn << 5) | rd)
+Asm.uxth(rd, rn uint) uses alloc: emit(0x53003c00 | (rn << 5) | rd)
+Asm.rev16(rd, rn uint) uses alloc: emit(0x5ac00400 | (rn << 5) | rd)
+Asm.rev32(rd, rn uint) uses alloc: emit(0x5ac00800 | (rn << 5) | rd)
+Asm.rev64(rd, rn uint) uses alloc: emit(0xdac00c00 | (rn << 5) | rd)
+Asm.crc32b(rd, rn, rm uint) uses alloc: rrr(0x1ac04000, rd, rn, rm)
+Asm.crc32w(rd, rn, rm uint) uses alloc: rrr(0x1ac04800, rd, rn, rm)
+Asm.crc32x(rd, rn, rm uint) uses alloc: rrr(0x9ac04c00, rd, rn, rm)
+Asm.clz(rd, rn uint) uses alloc: emit(0xdac01000 | (rn << 5) | rd)
+Asm.rbit(rd, rn uint) uses alloc: emit(0xdac00000 | (rn << 5) | rd)
+Asm.cnt_8b(vd, vn uint) uses alloc: emit(0x0e205800 | (vn << 5) | vd)
+Asm.addv_8b(vd, vn uint) uses alloc: emit(0x0e31b800 | (vn << 5) | vd)
+Asm.umov_b0(rd, vn uint) uses alloc: emit(0x0e013c00 | (vn << 5) | rd)
+Asm.ldar(rt, rn uint) uses alloc: emit(0xc8dffc00 | (rn << 5) | rt)
+Asm.stlr(rt, rn uint) uses alloc: emit(0xc89ffc00 | (rn << 5) | rt)
+Asm.ldaddal(rs, rt, rn uint) uses alloc: emit(0xf8e00000 | (rs << 16) | (rn << 5) | rt)
+Asm.swpal(rs, rt, rn uint) uses alloc: emit(0xf8e08000 | (rs << 16) | (rn << 5) | rt)
+Asm.casal(rs, rt, rn uint) uses alloc: emit(0xc8e0fc00 | (rs << 16) | (rn << 5) | rt)
+Asm.lsl_imm(rd, rn, k uint) uses alloc:
+ kk = k & 63
+ if kk == 0: mov_reg(rd, rn) else: emit(0xd3400000 | ((64 - kk) << 16) | ((63 - kk) << 10) | (rn << 5) | rd)
+Asm.lsr_imm(rd, rn, k uint) uses alloc:
+ kk = k & 63
+ if kk == 0: mov_reg(rd, rn) else: emit(0xd340fc00 | (kk << 16) | (rn << 5) | rd)
+Asm.lsr_imm_w(rd, rn, k uint) uses alloc:
+ kk = k & 31
+ if kk == 0: mov32(rd, rn) else: emit(0x53007c00 | (kk << 16) | (rn << 5) | rd)
+Asm.asr_imm(rd, rn, k uint) uses alloc:
+ kk = k & 63
+ if kk == 0: mov_reg(rd, rn) else: emit(0x9340fc00 | (kk << 16) | (rn << 5) | rd)
+Asm.and_imm(rd, rn, n, immr, imms uint) uses alloc:
+ emit(0x92000000 | ((n & 1) << 22) | ((immr & 63) << 16) | ((imms & 63) << 10) | (rn << 5) | rd)
+Asm.log_imm(base, rd, rn, enc uint) uses alloc: emit(base | (enc << 10) | (rn << 5) | rd)
+
+/// Count trailing zero bits of non-zero `v`.
+ctz64(v uint) uint: ctz(v)
+
+/// Encodes a 64-bit ARMv8 repeating logical immediate as `(N<<12)|(immr<<6)|imms`, or `ast.NO`.
+encode_logical_imm(val uint) uint:
+ if val == 0 || val == 0xffffffffffffffff: return ast.NO
+ sz = 64
+ while sz > 2:
+  h = sz >> 1; hm = ((1 as uint) << h) - 1
+  if (val & hm) != ((val >> h) & hm): break
+  sz = h
+ mask = if sz == 64: 0xffffffffffffffff else: ((1 as uint) << sz) - 1
+ e = val & mask; ones = 0; immr = 0
+ if (e & 1) == 0:
+  k = ctz64(e); s = e >> k
+  if (s & (s + 1)) != 0: return ast.NO
+  ones = ctz64(s + 1); immr = (sz - k) & (sz - 1)
+ else:
+  ne = (~e) & mask; t = ctz64(ne); s = ne >> t
+  if (s & (s + 1)) != 0: return ast.NO
+  zeros = ctz64(s + 1); ones = sz - zeros; immr = (sz - (t + zeros)) & (sz - 1)
+ n = if sz == 64: 1 else: 0
+ imms = ((0 - (sz << 1)) & 0x3f) | (ones - 1)
+ (n << 12) | (immr << 6) | imms
+Asm.ror64(rd, rn, sh uint) uses alloc: emit(0x93c00000 | (rn << 16) | ((sh & 63) << 10) | (rn << 5) | rd)
+Asm.ror32(rd, rn, sh uint) uses alloc: emit(0x13800000 | (rn << 16) | ((sh & 31) << 10) | (rn << 5) | rd)
+Asm.rrr_shift(op, rd, rn, rm, sk, sh uint) uses alloc:
+ emit(op | ((sk & 3) << 22) | (rm << 16) | ((sh & 63) << 10) | (rn << 5) | rd)
+Asm.add_lsl(rd, rn, rm, sh uint) uses alloc: emit(0x8b000000 | (rm << 16) | ((sh & 63) << 10) | (rn << 5) | rd)
+Asm.cmp(rn, rm uint) uses alloc: emit(0xeb00001f | (rm << 16) | (rn << 5))
+Asm.cmp32(rn, rm uint) uses alloc: emit(0x6b00001f | (rm << 16) | (rn << 5))
+Asm.cmp_imm(rn, imm12 uint) uses alloc: emit(0xf100001f | ((imm12 & 0xfff) << 10) | (rn << 5))
+Asm.tst_imm(rn, enc uint) uses alloc: emit(0xf200001f | (enc << 10) | (rn << 5))
+Asm.tst_reg(rn, rm uint) uses alloc: emit(0xea00001f | (rm << 16) | (rn << 5))
+Asm.cset(rd, cc uint) uses alloc: emit(0x9a9f07e0 | (((cc ^ 1) & 0xf) << 12) | rd)
+Asm.csel(rd, rn, rm, cc uint) uses alloc: emit(0x9a800000 | (rm << 16) | ((cc & 0xf) << 12) | (rn << 5) | rd)
+
+// --- Scalar IEEE-754 floating-point ---
+Asm.fmov_to(dbl bool, fd, rn uint) uses alloc:
+ emit((if dbl: 0x9e670000 else: 0x1e270000) | (rn << 5) | fd)
+Asm.fmov_from(dbl bool, rd, fnr uint) uses alloc:
+ emit((if dbl: 0x9e660000 else: 0x1e260000) | (fnr << 5) | rd)
+Asm.fp2(base uint, dbl bool, d, n, m uint) uses alloc:
+ emit(base | (if dbl: 0x00400000 else: 0) | (m << 16) | (n << 5) | d)
+Asm.fadd(dbl bool, d, n, m uint) uses alloc: fp2(FP_ADD, dbl, d, n, m)
+Asm.fsub(dbl bool, d, n, m uint) uses alloc: fp2(FP_SUB, dbl, d, n, m)
+Asm.fmul(dbl bool, d, n, m uint) uses alloc: fp2(FP_MUL, dbl, d, n, m)
+Asm.fdiv(dbl bool, d, n, m uint) uses alloc: fp2(FP_DIV, dbl, d, n, m)
+Asm.fmadd(dbl bool, d, n, m, a uint) uses alloc:
+ emit(0x1f000000 | (if dbl: 0x00400000 else: 0) | (m << 16) | (a << 10) | (n << 5) | d)
+Asm.ldr_fp_reg(dbl bool, dt, rn, rm uint) uses alloc:
+ emit(((if dbl: 3 else: 2) << 30) | 0x3c607800 | (rm << 16) | (rn << 5) | dt)
+Asm.str_fp_reg(dbl bool, dt, rn, rm uint) uses alloc:
+ emit(((if dbl: 3 else: 2) << 30) | 0x3c207800 | (rm << 16) | (rn << 5) | dt)
+Asm.dup_2d(vd, rn uint) uses alloc: emit(0x4e080c00 | (rn << 5) | vd)
+Asm._pair_q(base, q1, q2, rn uint, off int) uses alloc:
+ q = (off >> 4) as uint
+ emit(base | ((q & 0x7f) << 15) | (q2 << 10) | (rn << 5) | q1)
+Asm.ldp_q_off(q1, q2, rn uint, off int) uses alloc: _pair_q(0xad400000, q1, q2, rn, off)
+Asm.ldp_q_post(q1, q2, rn uint, off int) uses alloc: _pair_q(0xacc00000, q1, q2, rn, off)
+Asm.stp_q_off(q1, q2, rn uint, off int) uses alloc: _pair_q(0xad000000, q1, q2, rn, off)
+Asm.stp_q_post(q1, q2, rn uint, off int) uses alloc: _pair_q(0xac800000, q1, q2, rn, off)
+Asm.fmla_2d(vd, vn, vm uint) uses alloc: emit(0x4e60cc00 | (vm << 16) | (vn << 5) | vd)
+Asm.fmla_2d_elem(vd, vn, vm, lane uint) uses alloc: emit(0x4fc01000 | ((lane & 1) << 11) | ((vm & 15) << 16) | ((vn & 31) << 5) | (vd & 31))
+Asm.dup_d_lane1(dd, vn uint) uses alloc: emit(0x5e180400 | ((vn & 31) << 5) | (dd & 31))
+Asm.ldr_d_uoff(dt, rn, off uint) uses alloc: emit(0xfd400000 | (((off >> 3) & 0xfff) << 10) | ((rn & 31) << 5) | (dt & 31))
+Asm.ldr_d_post(dt, rn uint, off int) uses alloc: emit(0xfc400400 | (((off as uint) & 0x1ff) << 12) | ((rn & 31) << 5) | (dt & 31))
+Asm.str_d_post(dt, rn uint, off int) uses alloc: emit(0xfc000400 | (((off as uint) & 0x1ff) << 12) | ((rn & 31) << 5) | (dt & 31))
+Asm.ucvtf_fix_d(rd, rn, fbits uint) uses alloc: emit(0x9e430000 | (((64 - fbits) & 63) << 10) | ((rn & 31) << 5) | (rd & 31))
+Asm.movi_16b_0(vd uint) uses alloc: emit(0x4f00e400 | vd)
+Asm.dup_16b(vd, rn uint) uses alloc: emit(0x4e010c00 | (rn << 5) | vd)
+Asm.cmeq_16b_0(vd, vn uint) uses alloc: emit(0x4e209800 | (vn << 5) | vd)
+Asm.cmeq_16b(vd, vn, vm uint) uses alloc: emit(0x6e208c00 | (vm << 16) | (vn << 5) | vd)
+Asm.sub_16b(vd, vn, vm uint) uses alloc: emit(0x6e208400 | (vm << 16) | (vn << 5) | vd)
+Asm.add_16b(vd, vn, vm uint) uses alloc: emit(0x4e208400 | (vm << 16) | (vn << 5) | vd)
+Asm.uaddlv_16b(vd, vn uint) uses alloc: emit(0x6e303800 | (vn << 5) | vd)
+Asm.umov_h0(rd, vn uint) uses alloc: emit(0x0e023c00 | (vn << 5) | rd)
+Asm.fneg(dbl bool, d, n uint) uses alloc: emit(0x1e214000 | (if dbl: 0x00400000 else: 0) | (n << 5) | d)
+Asm.fcmp(dbl bool, n, m uint) uses alloc: emit(0x1e202000 | (if dbl: 0x00400000 else: 0) | (m << 16) | (n << 5))
+Asm.scvtf(dbl bool, d, n uint) uses alloc: emit(0x9e220000 | (if dbl: 0x00400000 else: 0) | (n << 5) | d)
+Asm.ucvtf(dbl bool, d, n uint) uses alloc: emit(0x9e230000 | (if dbl: 0x00400000 else: 0) | (n << 5) | d)
+Asm.fcvtzs(dbl bool, d, n uint) uses alloc: emit(0x9e380000 | (if dbl: 0x00400000 else: 0) | (n << 5) | d)
+Asm.fcvtzu(dbl bool, d, n uint) uses alloc: emit(0x9e390000 | (if dbl: 0x00400000 else: 0) | (n << 5) | d)
+Asm.fcvt_d_s(d, n uint) uses alloc: emit(0x1e22c000 | (n << 5) | d)
+Asm.fcvt_s_d(d, n uint) uses alloc: emit(0x1e624000 | (n << 5) | d)
+
+// --- Memory ---
+
+Asm.ldr_uoff(rt, rn, w, off uint) uses alloc:
+ s = if w == 8: 3 elif w == 4: 2 elif w == 2: 1 else: 0
+ emit((s << 30) | 0x39400000 | (((off >> s) & 0xfff) << 10) | (rn << 5) | rt)
+Asm.str_uoff(rt, rn, w, off uint) uses alloc:
+ s = if w == 8: 3 elif w == 4: 2 elif w == 2: 1 else: 0
+ emit((s << 30) | 0x39000000 | (((off >> s) & 0xfff) << 10) | (rn << 5) | rt)
+Asm.ldr_reg(rt, rn, rm, w uint) uses alloc:
+ s = if w == 8: 3 elif w == 4: 2 elif w == 2: 1 else: 0
+ sc = if s > 0: 1 else: 0
+ emit((s << 30) | 0x38606800 | (rm << 16) | (sc << 12) | (rn << 5) | rt)
+Asm.ldr_reg_u(rt, rn, rm, w uint) uses alloc:
+ s = if w == 8: 3 elif w == 4: 2 elif w == 2: 1 else: 0
+ emit((s << 30) | 0x38606800 | (rm << 16) | (rn << 5) | rt)
+Asm.str_reg(rt, rn, rm, w uint) uses alloc:
+ s = if w == 8: 3 elif w == 4: 2 elif w == 2: 1 else: 0
+ sc = if s > 0: 1 else: 0
+ emit((s << 30) | 0x38206800 | (rm << 16) | (sc << 12) | (rn << 5) | rt)
+Asm.ldr_reg_lsl3(rt, rn, rm uint) uses alloc: emit(0xf8607800 | (rm << 16) | (rn << 5) | rt)
+Asm.str_reg_lsl3(rt, rn, rm uint) uses alloc: emit(0xf8207800 | (rm << 16) | (rn << 5) | rt)
+Asm.ldur(rt, rn uint, off int) uses alloc: emit(0xf8400000 | (((off as uint) & 0x1ff) << 12) | (rn << 5) | rt)
+Asm.stur(rt, rn uint, off int) uses alloc: emit(0xf8000000 | (((off as uint) & 0x1ff) << 12) | (rn << 5) | rt)
+Asm.ldur_w(rt, rn, w uint, off int) uses alloc:
+ s = if w == 8: 3 elif w == 4: 2 elif w == 2: 1 else: 0
+ emit((s << 30) | 0x38400000 | (((off as uint) & 0x1ff) << 12) | (rn << 5) | rt)
+Asm.stur_w(rt, rn, w uint, off int) uses alloc:
+ s = if w == 8: 3 elif w == 4: 2 elif w == 2: 1 else: 0
+ emit((s << 30) | 0x38000000 | (((off as uint) & 0x1ff) << 12) | (rn << 5) | rt)
+
+Asm._pair(base, r1, r2, rn uint, off int) uses alloc:
+ q = (off >> 3) as uint
+ emit(base | ((q & 0x7f) << 15) | (r2 << 10) | (rn << 5) | r1)
+Asm.stp_pre(r1, r2, rn uint, off int) uses alloc: _pair(0xa9800000, r1, r2, rn, off)
+Asm.ldp_post(r1, r2, rn uint, off int) uses alloc: _pair(0xa8c00000, r1, r2, rn, off)
+Asm.stp_off(r1, r2, rn uint, off int) uses alloc: _pair(0xa9000000, r1, r2, rn, off)
+Asm.ldp_off(r1, r2, rn uint, off int) uses alloc: _pair(0xa9400000, r1, r2, rn, off)
+
+// --- Branches & PC-relative ---
+encode_adr(rd uint, off int) word:
+ u = off as uint
+ (0x10000000 | ((u & 3) << 29) | (((u >> 2) & 0x7ffff) << 5) | rd) as word
+encode_adrp(rd uint, pages int) word:
+ u = pages as uint
+ (0x90000000 | ((u & 3) << 29) | (((u >> 2) & 0x7ffff) << 5) | rd) as word
+encode_b(imm int) word: (0x14000000 | ((imm as uint) & 0x03ffffff)) as word
+encode_bl(imm int) word: (0x94000000 | ((imm as uint) & 0x03ffffff)) as word
+encode_b_cond(cc uint, imm int) word: (0x54000000 | (((imm as uint) & 0x7ffff) << 5) | (cc & 0xf)) as word
+encode_cbz(rt uint, imm int) word: (0xb4000000 | (((imm as uint) & 0x7ffff) << 5) | rt) as word
+encode_cbnz(rt uint, imm int) word: (0xb5000000 | (((imm as uint) & 0x7ffff) << 5) | rt) as word
+encode_cbz_w(rt uint, imm int) word: (0x34000000 | (((imm as uint) & 0x7ffff) << 5) | rt) as word
+encode_tbz(rt, bit uint, imm int, nz bool) word:
+ ((((bit >> 5) & 1) << 31) | (if nz: 0x37000000 else: 0x36000000) | ((bit & 31) << 19) | (((imm as uint) & 0x3fff) << 5) | (rt & 31)) as word
+
+Asm.chk14(imm int): if imm < (-8192 as int) || imm >= (8192 as int) { overflow = true }
+Asm.chk19(imm int): if imm < (-262144 as int) || imm >= (262144 as int) { overflow = true }
+Asm.chk26(imm int): if imm < (-33554432 as int) || imm >= (33554432 as int) { overflow = true }
+Asm.adr(rd uint, off int) uses alloc: emit(encode_adr(rd, off) as uint)
+Asm.b(imm int) uses alloc { chk26(imm); emit(encode_b(imm) as uint) }
+Asm.bl(imm int) uses alloc { chk26(imm); emit(encode_bl(imm) as uint) }
+Asm.b_cc(cc uint, imm int) uses alloc { chk19(imm); emit(encode_b_cond(cc, imm) as uint) }
+Asm.cbz(rt uint, imm int) uses alloc { chk19(imm); emit(encode_cbz(rt, imm) as uint) }
+Asm.cbnz(rt uint, imm int) uses alloc { chk19(imm); emit(encode_cbnz(rt, imm) as uint) }
+Asm.tbz(rt, bit uint, imm int) uses alloc { chk14(imm); emit(encode_tbz(rt, bit, imm, false) as uint) }
+Asm.blr(rn uint) uses alloc: emit(0xd63f0000 | (rn << 5))
+Asm.br(rn uint) uses alloc: emit(0xd61f0000 | (rn << 5))
+Asm.ret() uses alloc: emit(0xd65f03c0)
+Asm.brk(imm16 uint) uses alloc: emit(0xd4200000 | ((imm16 & 0xffff) << 5))
+
+Asm.patch_b_here(idx uint) { d = (words.len as int) - (idx as int); chk26(d); words[idx] = encode_b(d); no_retarget = words.len }
+Asm.patch_cc_here(idx, cc uint) { d = (words.len as int) - (idx as int); chk19(d); words[idx] = encode_b_cond(cc, d); no_retarget = words.len }
+Asm.patch_cbz_here(idx, rt uint) { d = (words.len as int) - (idx as int); chk19(d); words[idx] = encode_cbz(rt, d); no_retarget = words.len }
+Asm.patch_cbz_w_here(idx, rt uint) { d = (words.len as int) - (idx as int); chk19(d); words[idx] = encode_cbz_w(rt, d); no_retarget = words.len }
+Asm.patch_cbnz_here(idx, rt uint) { d = (words.len as int) - (idx as int); chk19(d); words[idx] = encode_cbnz(rt, d); no_retarget = words.len }
+Asm.patch_tbz_here(idx, rt, bit uint) { d = (words.len as int) - (idx as int); chk14(d); words[idx] = encode_tbz(rt, bit, d, false); no_retarget = words.len }
+Asm.align16() uses alloc:
+ if (words.len & 3) != 0 { while (words.len & 3) != 0: emit(0xd503201f); no_retarget = words.len }
+Asm.bl_pos(target uint) uses alloc: bl((target as int) - (words.len as int))
+
+Asm.patch_adrp_add(idx, rd, pc, target uint):
+ mask = ~(0xfff as uint)
+ pages = (((target & mask) as int) - ((pc & mask) as int)) >> 12
+ words[idx] = encode_adrp(rd, pages)
+ words[idx + 1] = (0x91000000 | ((target & 0xfff) << 10) | (rd << 5) | rd) as word
+
+// --- Byte-buffer helpers ---
+put16(b *Buf, v uint) uses alloc:
+ b.push_byte((v & 0xff) as byte)
+ b.push_byte(((v >> 8) & 0xff) as byte)
+
+put32(b *Buf, v uint) uses alloc:
+ b.push_byte((v & 0xff) as byte); b.push_byte(((v >> 8) & 0xff) as byte)
+ b.push_byte(((v >> 16) & 0xff) as byte); b.push_byte(((v >> 24) & 0xff) as byte)
+
+put64(b *Buf, v uint) uses alloc:
+ put32(b, v & 0xffffffff); put32(b, (v >> 32) & 0xffffffff)
+
+put32_be(b *Buf, v uint) uses alloc:
+ b.push_byte(((v >> 24) & 0xff) as byte); b.push_byte(((v >> 16) & 0xff) as byte)
+ b.push_byte(((v >> 8) & 0xff) as byte); b.push_byte((v & 0xff) as byte)
+
+put64_be(b *Buf, v uint) uses alloc:
+ put32_be(b, (v >> 32) & 0xffffffff); put32_be(b, v & 0xffffffff)
+
+pad_to(b *Buf, al uint) uses alloc:
+ rem = b.len % al
+ if rem != 0:
+  for _i..(al - rem): b.push_byte(0)

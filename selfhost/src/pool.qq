@@ -1,0 +1,187 @@
+/// Stable bump-allocated string pool and deterministic utility helpers.
+
+CHUNK_SZ = 65536
+
+struct Pool:
+ chunks Vec<*byte>
+ cur *byte
+ used uint
+ cap uint
+
+pool_new() Pool:
+ trust { Pool{chunks=vec.new<*byte>() cur=0 as *byte} }
+
+Pool.alloc_bytes(n uint) *byte uses alloc:
+ trust arena:
+  need = if n == 0: 1 else: n
+  if need > cap-used:
+   sz = if need > CHUNK_SZ: need else: CHUNK_SZ
+   p = alloc(sz)
+   chunks.push(p)
+   cur = p
+   used = 0
+   cap = sz
+  out = (cur as uint + used) as *byte
+  used += need
+  out
+
+Pool.dup(s str) str uses alloc:
+ if s.len == 0: return ""
+ p = alloc_bytes(s.len)
+ trust:
+  memcpy(p, s.ptr, s.len)
+  p[0..s.len] as str
+
+Pool.take(b *Buf) str uses alloc:
+ s = dup(b.as_str())
+ b.close()
+ s
+
+struct PoolMark: n,used,cap uint
+Pool.mark() PoolMark: PoolMark{chunks.len used cap}
+
+// Only rewind to a live mark of this pool after discarding all later views.
+Pool.rewind(m PoolMark) uses alloc:
+ assert(m.n<=chunks.len && m.used<=m.cap)
+ for i in m.n..chunks.len:
+  p=chunks[i]; trust { free(p) }
+ chunks.truncate(m.n)
+ cur=if m.n==0: trust { 0 as *byte } else: chunks[m.n-1]
+ used=m.used; cap=m.cap
+
+Pool.close() uses alloc { rewind(PoolMark{}); chunks.close() }
+
+_copy(dst *byte, off uint, s str) uint:
+ if s.len > 0: memcpy((dst as uint + off) as *byte, s.ptr, s.len)
+ off + s.len
+
+join2(sp *Pool, a str, b str) str uses alloc mem:
+ n = a.len + b.len; assert(n>=a.len)
+ if n == 0: return ""
+ p = sp.alloc_bytes(n)
+ off = _copy(p, 0, a)
+ _=_copy(p, off, b)
+ p[0..n] as str
+
+join3(sp *Pool, a str, b str, d str) str uses alloc mem:
+ ab=a.len+b.len; n=ab+d.len; assert(ab>=a.len&&n>=ab)
+ if n == 0: return ""
+ p = sp.alloc_bytes(n)
+ off = _copy(p, 0, a)
+ off = _copy(p, off, b)
+ _=_copy(p, off, d)
+ p[0..n] as str
+
+fmt_u(sp *Pool,n uint) str uses alloc mem:
+ size=str.digits10(n)
+ str.fmt_u64(n,sp.alloc_bytes(size)[..size])
+
+join_u(sp *Pool,a str,n uint) str uses alloc mem: join_su(sp,a,n,"")
+join_su(sp *Pool,a str,n uint,b str) str uses alloc mem:
+ end=a.len+str.digits10(n); tot=end+b.len; assert(end>=a.len&&tot>=end)
+ p=sp.alloc_bytes(tot)
+ _=_copy(p,0,a); _=str.fmt_u64(n,p[a.len..end]); _=_copy(p,end,b)
+ p[..tot] as str
+
+fnv1a_32(s str) uint:
+ h = 0x811c9dc5
+ for b in s:
+  h = ((h ^ (b as uint)) * 0x01000193) & 0xffffffff
+ if h == 0: 1 else: h
+
+align_u(v uint, a uint) uint:
+ if a <= 1: return v
+ align_up(v, a)
+
+is_upper(s str) bool:
+ (s.len > 0 && 'A' <= s[0] <= 'Z') || (s.len > 1 && s[0] == '_' && 'A' <= s[1] <= 'Z')
+
+is_priv(s str) bool:
+ s.len > 0 && s[0] == '_'
+
+is_scalar_name(s str) bool:
+ n = s.len
+ if n < 2 || n > 5: return false
+ b = s[0]
+ if n == 2: s[1] == '8' && (b == 'u' || b == 'i')
+ elif n == 3:
+  if b == 'u': s == "u64" || s == "u32" || s == "u16"
+  elif b == 'i': s == "int" || s == "i64" || s == "i32" || s == "i16"
+  elif b == 'f': s == "f64" || s == "f32"
+  else: s == "str"
+ elif n == 4:
+  if b == 'u': s == "uint" elif b == 'b': s == "bool" || s == "byte" elif b == 'w': s == "word" elif b == 'v': s == "void" else: s == "half"
+ elif b == 'b': s == "bytes"
+ elif b == 'u': s == "usize"
+ else: s == "isize"
+
+str_lt(a str, b str) bool: str.cmp(a, b) < (0 as int)
+
+sort_strs(v *Vec<str>):
+ i = 1
+ while i < v.len:
+  key = v[i]
+  j = i
+  while j > 0 && str_lt(key, v[j - 1]):
+   v[j] = v[j - 1]
+   j--
+  v[j] = key
+  i++
+
+dedup_strs(v *Vec<str>):
+ if v.len <= 1: return
+ w = 1
+ for i in 1..v.len:
+  if v[i] != v[w - 1]:
+   v[w] = v[i]
+   w++
+ v.truncate(w)
+
+path_join(sp *Pool, a str, b str) str uses alloc mem:
+ if b.len > 0 && b[0] == '/': return norm_path(sp, b)
+ if a.len == 0 || a == ".": return norm_path(sp, b)
+ raw = if a[a.len - 1] == '/': join2(sp, a, b) else: join3(sp, a, "/", b)
+ norm_path(sp, raw)
+
+norm_path(sp *Pool, p str) str uses alloc mem:
+ b = path.norm(p)
+ sp.take(&b)
+
+path_base(p str) str: if p.len > 0 && p[p.len - 1] == '/': "" else: path.base(p)
+
+_write_mi(p *byte, mi uint, name str) str uses mem:
+ v = mi
+ memcpy(p, (&v) as const *byte, 8)
+ n = name.len
+ if n > 0: memcpy((p as uint + 8) as *byte, name.ptr, n)
+ p[0..(8 + n)] as str
+
+key_mi(sp *Pool, mi uint, name str) str uses alloc mem:
+ _write_mi(sp.alloc_bytes(8 + name.len), mi, name)
+
+key_mi_buf(buf []byte, mi uint, name str, sp *Pool) str uses alloc mem:
+ if buf.len >= 8 && name.len <= buf.len - 8:
+  return _write_mi(buf.ptr, mi, name)
+ _write_mi(sp.alloc_bytes(8 + name.len), mi, name)
+
+key_mi2(sp *Pool, mi uint, a str, b str) str uses alloc mem:
+ first=9+a.len; tot=first+b.len; assert(first>=a.len&&tot>=first)
+ p=sp.alloc_bytes(tot)
+ off=_write_mi(p,mi,a).len; p[off]='.'
+ _=_copy(p,off+1,b)
+ p[..tot] as str
+
+put16(b *Buf, v uint) uses alloc:
+ b.push_byte((v & 0xff) as byte); b.push_byte(((v >> 8) & 0xff) as byte)
+
+put32(b *Buf, v uint) uses alloc:
+ b.push_byte((v & 0xff) as byte); b.push_byte(((v >> 8) & 0xff) as byte)
+ b.push_byte(((v >> 16) & 0xff) as byte); b.push_byte(((v >> 24) & 0xff) as byte)
+
+put64(b *Buf, v uint) uses alloc:
+ put32(b, v & 0xffffffff); put32(b, (v >> 32) & 0xffffffff)
+
+pad_to(b *Buf, align uint) uses alloc:
+ if align <= 1: return
+ rem = b.len % align
+ if rem != 0 { for _i..(align - rem): b.push_byte(0) }

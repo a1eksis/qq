@@ -1,0 +1,289 @@
+/// Checker-facing safety helpers: cast whitelist, std struct invariants, const-array/arm/catch/tail typing.
+
+import ast.*; import safety_util.*; import tys.*
+struct ArmRes: ty uint, ca, div bool
+
+const_disallowed_ty(sm *Sema, ty uint) bool:
+ if ty == NO: return true
+ t = sm.tys[ty]; k = t.kind
+ !(k == K_INT || k == K_FLOAT || k == K_BOOL || (k == K_ENUM && !sm.enums[t.a].is_tagged))
+
+_is_div_call(sm *Sema, id uint) bool:
+ if id >= sm.ctx.exprs.len: return false
+ ex = sm.ctx.exprs[id]
+ if ex.kind != EK_CALL: return false
+ cei = sm.einfo[ex.a]
+ cei.rk == RK_BUILTIN && (cei.r1 == BI_TRAP || cei.r1 == BI_EXIT)
+
+expr_diverges(sm *Sema, id uint) bool uses alloc:
+ if id == NO: return false
+ if _is_div_call(sm, id): return true
+ ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_IF:
+  d = ctx.ifs[ex.a]
+  if d.eb_n == 0 || !stmts_diverge(sm, d.th_s, d.th_n) || !stmts_diverge(sm, d.eb_s, d.eb_n): return false
+  for i..d.el_n { el = ctx.elifs[d.el_s + i]; if !stmts_diverge(sm, el.b_s, el.b_n) { return false } }
+  return true
+ if k == EK_MATCH:
+  st = sm.einfo[ex.a].ty
+  if st == NO || !match_is_exhaustive(sm, st, ex.b, ex.c): return false
+  for i..ex.c { ar = ctx.arms[ex.b + i]; if !stmts_diverge(sm, ar.b_s, ar.b_n) { return false } }
+  return true
+ if k == EK_TRUST: return stmts_diverge(sm, ex.a, ex.b)
+ if k == EK_CATCH:
+  if !expr_diverges(sm, ex.a): return false
+  for i..ex.c { ca = ctx.carms[ex.b + i]; if !stmts_diverge(sm, ca.b_s, ca.b_n) { return false } }
+  return true
+ false
+
+stmts_diverge(sm *Sema, s, n uint) bool uses alloc:
+ ctx = sm.ctx
+ for i..n:
+  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
+  if k == SK_RETURN || k == SK_FAIL || k == SK_BREAK || k == SK_CONT: return true
+  if k == SK_EXPR && expr_diverges(sm, st.a): return true
+  if k == SK_IF:
+   d = ctx.ifs[st.a]
+   ok = d.eb_n > 0 && stmts_diverge(sm, d.th_s, d.th_n) && stmts_diverge(sm, d.eb_s, d.eb_n)
+   if ok:
+    for j..d.el_n { el = ctx.elifs[d.el_s + j]; if !stmts_diverge(sm, el.b_s, el.b_n) { ok = false; break } }
+   if ok: return true
+  elif k == SK_MATCH:
+   sty = sm.einfo[st.a].ty
+   if sty != NO && match_is_exhaustive(sm, sty, st.b, st.c):
+    ok = true
+    for j..st.c { ar = ctx.arms[st.b + j]; if !stmts_diverge(sm, ar.b_s, ar.b_n) { ok = false; break } }
+    if ok: return true
+  elif k == SK_TRUST && stmts_diverge(sm, st.a, st.b): return true
+ false
+
+block_has_const_arr(sm *Sema, s, n uint) bool:
+ if n == 0: return false
+ ctx = sm.ctx; ls = ctx.stmts[ctx.ids[s + n - 1]]; k = ls.kind
+ if k == SK_EXPR: return ls.a < sm.einfo.len && sm.einfo[ls.a].is_const_arr
+ if k == SK_TRUST: return block_has_const_arr(sm, ls.a, ls.b)
+ if k == SK_IF:
+  d = ctx.ifs[ls.a]
+  if block_has_const_arr(sm, d.th_s, d.th_n) || block_has_const_arr(sm, d.eb_s, d.eb_n): return true
+  for i..d.el_n { el = ctx.elifs[d.el_s + i]; if block_has_const_arr(sm, el.b_s, el.b_n) { return true } }
+  return false
+ if k == SK_MATCH:
+  for i..ls.c { ar = ctx.arms[ls.b + i]; if block_has_const_arr(sm, ar.b_s, ar.b_n) { return true } }
+ false
+
+if_has_const_arr(sm *Sema, id uint) bool:
+ d = sm.ctx.ifs[id]
+ if block_has_const_arr(sm, d.th_s, d.th_n) || block_has_const_arr(sm, d.eb_s, d.eb_n): return true
+ for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if block_has_const_arr(sm, el.b_s, el.b_n) { return true } }
+ false
+
+match_has_const_arr(sm *Sema, a_s, a_n uint) bool:
+ for i..a_n { ar = sm.ctx.arms[a_s + i]; if block_has_const_arr(sm, ar.b_s, ar.b_n) { return true } }
+ false
+
+check_tail_compat(fc *chk.FnCtx, bs, bn, fr, to, fi, ln, col uint) uses alloc mem io:
+ sm = fc.sm
+ if !fc.report || fr == T_ERR || to == T_ERR || to == NO: return
+ tin = sm.unwrap_opts(to); tk = sm.tys[tin].kind
+ if !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && (tk == K_SLICE || tk == K_BYTES) && block_has_const_arr(sm, bs, bn):
+  err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
+  return
+ if bn > 0:
+  ls = sm.ctx.stmts[sm.ctx.ids[bs + bn - 1]]
+  if ls.kind == SK_EXPR { _=ccall.check_iface_box(fc, ls.a, fr, to, ls.file, ls.line, ls.col); return }
+ if !sm.can_widen(fr, to):
+  msg = trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "type mismatch: expected '", sm.fmt_ty(to), "', got '"), sm.fmt_ty(fr), "'") }
+  err_code(sm.ctx, "E116", fi, ln, col, msg)
+
+arm_init(sm *Sema, ty, bs, bn uint) ArmRes uses alloc:
+ ArmRes{ty=ty ca=block_has_const_arr(sm, bs, bn) div=ty == T_VOID && stmts_diverge(sm, bs, bn)}
+
+unify_arm(fc *chk.FnCtx, a ArmRes, et, bs, bn uint, req_c, strict_v bool, fi, ln, col uint) ArmRes uses alloc mem io:
+ sm = fc.sm; e_ca = block_has_const_arr(sm, bs, bn); e_div = et == T_VOID && stmts_diverge(sm, bs, bn)
+ ca = a.ca || e_ca
+ if a.ty == T_ERR || (a.ty == T_VOID && a.div): return ArmRes{ty=et ca=ca div=e_div}
+ if et == T_ERR || e_div: return ArmRes{ty=a.ty ca=ca div=false}
+ if a.ty == T_VOID || et == T_VOID:
+  oth = if a.ty == T_VOID: et else: a.ty
+  if req_c && fc.report && (strict_v || has_nonnull_default0(sm, oth)):
+   err_code(sm.ctx, "E116", fi, ln, col, "incompatible branch types: expected value, got 'void'")
+  return ArmRes{ty=if strict_v: oth else: T_VOID ca=ca div=false}
+ u = sm.unify(a.ty, et); uin = sm.unwrap_opts(u); uk = sm.tys[uin].kind
+ if req_c && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && ca && (uk == K_SLICE || uk == K_BYTES):
+  err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
+ elif req_c && fc.report && !sm.can_widen(et, a.ty) && !sm.can_widen(a.ty, et):
+  ef = fi; el = ln; ec = col
+  if bn > 0 { ls = sm.ctx.stmts[sm.ctx.ids[bs + bn - 1]]; ef = ls.file; el = ls.line; ec = ls.col }
+  check_tail_compat(fc, bs, bn, et, a.ty, ef, el, ec)
+ ArmRes{ty=u ca=ca div=false}
+
+check_nonnull_fn_ret(sm *Sema, fid, ret, bs, bn, fi, ln, col uint) uses alloc mem io:
+ if ret == T_VOID || ret == T_ERR: return
+ if has_nonnull_default0(sm, ret) && !stmts_yield(sm, bs, bn):
+  msg = trust { pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, sm.fns[fid]), "' must return a non-null value on all paths") }
+  err_code(sm.ctx, "E116", fi, ln, col, msg)
+
+check_fn_tail(fc *chk.FnCtx, fid, ret, tail, bs, bn, fi, ln, col uint) uses alloc mem io:
+ if tail != T_VOID && bn > 0:
+  ls = fc.sm.ctx.stmts[fc.sm.ctx.ids[bs + bn - 1]]
+  check_tail_compat(fc, bs, bn, tail, ret, ls.file, ls.line, ls.col)
+ if fc.report: check_nonnull_fn_ret(fc.sm, fid, ret, bs, bn, fi, ln, col)
+
+check_catch_arm(fc *chk.FnCtx, it, at, bs, bn uint, need_val bool, fi, ln, col uint) bool uses alloc mem io:
+ sm = fc.sm
+ if fc.report && need_val && it != T_VOID && it != T_ERR && !stmts_diverge(sm, bs, bn):
+  ef = fi; el = ln; ec = col
+  if bn > 0 { ls = sm.ctx.stmts[sm.ctx.ids[bs + bn - 1]]; ef = ls.file; el = ls.line; ec = ls.col }
+  if at == T_VOID:
+   msg = trust { pool.join3(&sm.ctx.sp, "catch arm must yield a value of type '", sm.fmt_ty(it), "' or diverge") }
+   err_code(sm.ctx, "E116", ef, el, ec, msg)
+  else: check_tail_compat(fc, bs, bn, at, it, ef, el, ec)
+ block_has_const_arr(sm, bs, bn)
+
+check_arr_const(fc *chk.FnCtx, a_s, a_n, ety uint) uses alloc mem io:
+ sm = fc.sm; ein = sm.unwrap_opts(ety); ek = sm.tys[ein].kind
+ if !fc.report || fc.in_trust || (fc.decl_eff & EFF_MEM) != 0 || (ek != K_SLICE && ek != K_BYTES): return
+ for i..a_n:
+  el = sm.ctx.ids[a_s + i]
+  if sm.einfo[el].is_const_arr:
+   ex = sm.ctx.exprs[el]
+   err_code(sm.ctx, "E114", ex.file, ex.line, ex.col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
+
+_is_std_pod(ctx *Ctx, mi uint, nm str) bool:
+ m = std_short_name(ctx, mi)
+ if m == "http": nm == "Header"
+ elif m == "url": nm == "Url"
+ elif m == "regex": nm == "Match" || nm == "Captures"
+ elif m == "regex_ext": nm == "Op"
+ elif m == "time": nm == "Instant" || nm == "Dur"
+ elif m == "toml": nm == "Item" || nm == "Kv"
+ elif m == "tar": nm == "Entry"
+ elif m == "rand": nm == "Rng"
+ elif m == "async": nm == "Step" || nm == "Task"
+ elif m == "sync": nm == "Job"
+ elif m == "h2": nm == "Setting" || nm == "Prio"
+ elif m == "hpack": nm == "Hdr"
+ elif m == "tls": nm == "RawExt"
+ else: false
+
+is_foreign_std_invariant(sm *Sema, from_m, sid uint) bool uses alloc:
+ if sid >= sm.structs.len: return false
+ si = sm.structs[sid]
+ if si.module == from_m || !is_std_mod(sm.ctx, si.module): return false
+ for i..si.f_n { if sm.is_ptr(sm.sfields[si.f_s + i].ty) { return true } }
+ if is_foreign_std_no_empty(sm, from_m, sid) || !_is_std_pod(sm.ctx, si.module, si.name): return true
+ kb byte[128]
+ if fid = trust { sm.method_map.get(pool.key_mi_buf(kb, sid, "close", &sm.ctx.sp)) }:
+  if sm.fns[fid].par_n == 0: return true
+ false
+
+is_foreign_std_no_empty(sm *Sema, from_m, sid uint) bool:
+ if sid >= sm.structs.len: return false
+ si = sm.structs[sid]
+ if si.module == from_m: return false
+ m = std_short_name(sm.ctx, si.module); nm = if si.is_mono: si.orig_name else: si.name
+ if m == "sync": nm == "Mutex" || nm == "Cond" || nm == "Thread" || nm == "Barrier" || nm == "RwLock" || nm == "Semaphore" || nm == "MutexGuard" || nm == "RwReadGuard" || nm == "RwWriteGuard" || nm == "SemGuard"
+ elif m == "par": nm == "Future" || nm == "Scope" || nm == "LockGuard" || nm == "Locked" || nm == "Shared" || nm == "SharedLock" || nm == "OneShot"
+ elif m == "async": nm == "Waker"
+ elif m == "net": nm == "TcpStream" || nm == "TcpListener" || nm == "UdpSocket" || nm == "Poller"
+ elif m == "fs": nm == "File"
+ elif m == "http": nm == "Server"
+ elif m == "h2": nm == "H2Conn"
+ else: false
+
+has_no_empty_std(sm *Sema, from_m, ty, d uint) bool:
+ if ty == NO || ty == T_ERR || d > 16: return false
+ t = sm.tys[ty]; k = t.kind
+ if k == K_STRUCT:
+  if is_foreign_std_no_empty(sm, from_m, t.a): return true
+  si = sm.structs[t.a]
+  for i..si.f_n { if has_no_empty_std(sm, from_m, sm.sfields[si.f_s + i].ty, d + 1) { return true } }
+  return false
+ if k == K_ARRAY && t.b > 0: return has_no_empty_std(sm, from_m, t.a, d + 1)
+ if k == K_ENUM:
+  ei = sm.enums[t.a]
+  if ei.v_n > 0 { vi = sm.evars[ei.v_s]; for j..vi.f_n { if has_no_empty_std(sm, from_m, sm.vfields[vi.f_s + j].ty, d + 1) { return true } } }
+ false
+
+check_std_field_write(fc *chk.FnCtx, target uint) uses alloc:
+ sm = fc.sm; ex = sm.ctx.exprs[target]; k = ex.kind
+ if k == EK_FIELD:
+  sid = sm.struct_of(sm.einfo[ex.a].ty)
+  if sid != NO && is_foreign_std_invariant(sm, fc.module, sid): fc.eff |= EFF_MEM
+  else: check_std_field_write(fc, ex.a)
+ elif k == EK_INDEX || k == EK_DEREF: check_std_field_write(fc, ex.a)
+ elif k == EK_CAST: check_std_field_write(fc, ex.b)
+ elif k == EK_IDENT && fc.lookup(ex.s) == NO:
+  ei = sm.einfo[target]
+  if ei.rk == RK_WITH_FIELD && is_foreign_std_invariant(sm, fc.module, ei.r4): fc.eff |= EFF_MEM
+
+is_packed_unaligned_field(sm *Sema, id uint) bool:
+ ft = sm.einfo[id].ty
+ if ft == NO || ft == T_ERR || sm.ty_align(ft) <= 1: return false
+ cur = id; d = 0
+ while cur != NO && d < 32 && sm.ctx.exprs[cur].kind == EK_FIELD:
+  base = sm.ctx.exprs[cur].a; bt = sm.einfo[base].ty
+  sid = sm.struct_of(bt)
+  if sid != NO && sm.structs[sid].is_packed: return true
+  if bt == NO || sm.tys[bt].kind != K_STRUCT: break
+  cur = base; d++
+ false
+
+check_std_ptr_field(fc *chk.FnCtx, sid, fty uint):
+ sm = fc.sm
+ if !sm.is_ptr(fty) || sid >= sm.structs.len: return
+ smod = sm.structs[sid].module
+ if smod != fc.module && is_std_mod(sm.ctx, smod): fc.eff |= EFF_MEM
+
+check_foreign_struct_lit(fc *chk.FnCtx, sid uint, ex Expr) uses alloc:
+ sm = fc.sm
+ if (ex.c > 0 && is_foreign_std_invariant(sm, fc.module, sid)) || is_foreign_std_no_empty(sm, fc.module, sid) { fc.eff |= EFF_MEM; return }
+ si = sm.structs[sid]
+ for k..si.f_n:
+  sf = sm.sfields[si.f_s + k]; given = false
+  for i..ex.c:
+   lf = sm.ctx.lfields[ex.b + i]
+   if (if lf.has_name: lf.name == sf.name else: i == k) { given = true; break }
+  if !given && has_no_empty_std(sm, fc.module, sf.ty, 0) { fc.eff |= EFF_MEM; return }
+
+check_assign_rhs(fc *chk.FnCtx, tt, op, val, fi, ln, col uint) uses alloc mem io:
+ is_pa = fc.sm.is_ptr(tt) && (op == AO_ADD || op == AO_SUB)
+ rexp = if is_pa: T_U64 elif op == AO_QQ: fc.sm.unwrap_opt(tt) else: tt
+ vt = cexpr.check_expr(fc, val, rexp)
+ if is_pa:
+  if fc.report && vt != T_ERR && !fc.sm.is_int(vt):
+   msg = trust { pool.join3(&fc.sm.ctx.sp, "pointer offset must be an integer, got '", fc.sm.fmt_ty(vt), "'") }
+   err_code(fc.sm.ctx, "E116", fi, ln, col, msg)
+ elif op != AO_SHL && op != AO_SHR: _=ccall.check_iface_box(fc, val, vt, rexp, fi, ln, col)
+
+emit_e112(fc *chk.FnCtx, ex Expr) uses alloc mem io:
+ end=ex.end as uint
+ fk=if ex.kind==EK_CALL&&end!=0: FX_ADD_TRY else: FX_NONE
+ err_fix_at(fc.sm.ctx,"E112",ex.file,ex.line,ex.col,"unhandled fallible expression (use '?' or 'catch')",fk,end,"")
+
+has_miss_err(sm *Sema, fid uint, raised *Vec<str>) bool:
+ f = sm.fns[fid]
+ for i..raised.len:
+  tg = raised[i]; ok = false
+  for j..f.exp_e_n { if sm.strs[f.exp_e_s + j] == tg { ok = true; break } }
+  if !ok: return true
+ false
+
+_is_num_cast(t Ty) bool: t.kind == K_INT || t.kind == K_FLOAT || t.kind == K_BOOL
+_is_plain_enum(sm *Sema, t Ty) bool: t.kind == K_ENUM && !sm.enums[t.a].is_tagged
+
+/// Strict whitelist of safe casts; all other casts require `EFF_MEM`.
+cast_needs_mem(fc *chk.FnCtx, inner, fr, to uint) bool:
+ if fr == NO || to == NO || fr == T_ERR || to == T_ERR || fr == to: return false
+ sm = fc.sm; ft = sm.tys[fr]; tt = sm.tys[to]
+ if (_is_num_cast(ft) || _is_plain_enum(sm, ft)) && _is_num_cast(tt): return false
+ is_c = inner != NO && (sm.einfo[inner].is_const_arr || is_const_lval(fc, inner))
+ if (ft.kind == K_BYTES || ft.kind == K_STR) && tt.kind == K_STR: return false
+ if (ft.kind == K_SLICE || ft.kind == K_ARRAY) && ft.a == T_U8 && tt.kind == K_STR: return false
+ if (ft.kind == K_SLICE || ft.kind == K_ARRAY) && ft.a == T_U8 && tt.kind == K_BYTES && !is_c: return false
+ if ft.kind == K_BYTES && tt.kind == K_SLICE && tt.a == T_U8: return false
+ if (ft.kind == K_SLICE || ft.kind == K_ARRAY) && tt.kind == K_SLICE && ft.a == tt.a && !is_c: return false
+ if ft.kind == K_PTR && !ft.flag && tt.kind == K_PTR && tt.flag && ft.a == tt.a: return false
+ if ft.kind == K_PTR && tt.kind == K_INT: return false
+ if tt.kind == K_OPT && tt.a == fr: return false
+ true

@@ -1,0 +1,57 @@
+/// Threads, atomics, channels, and parallel worker pool tests.
+
+import std/sync
+
+struct SumCtx:
+ acc *sync.Atomic
+ n uint
+
+_add_worker(raw uint):
+ c = raw as *SumCtx
+ for i..c.n:
+  _=c.acc.add(1)
+
+struct ChanCtx:
+ ch *sync.Chan<uint>
+ count uint
+
+_prod(raw uint):
+ c = raw as *ChanCtx
+ for i in 1..=c.count:
+  _=c.ch.send(i)
+ c.ch.shutdown()
+
+_par_sum(lo, hi, raw):
+ out = raw as *sync.Atomic
+ s = 0
+ for i in lo..hi:
+  s += i
+ _=out.add(s)
+
+test "atomics and threads":
+ a = sync.atomic(0)
+ ctx = SumCtx{acc=&a n=10000}
+ t1 = sync.spawn(_add_worker, (&ctx) as uint) !_: trap()
+ t2 = sync.spawn(_add_worker, (&ctx) as uint) !_: trap()
+ t3 = sync.spawn(_add_worker, (&ctx) as uint) !_: trap()
+ t4 = sync.spawn(_add_worker, (&ctx) as uint) !_: trap()
+ _=t1.join(); _=t2.join(); _=t3.join(); _=t4.join()
+ assert(a.load() == 40000)
+ assert(a.cas(40000, 99) == 40000)
+ assert(a.load() == 99)
+
+test "bounded mpmc channel":
+ use ch = sync.chan<uint>(8)
+ cctx = ChanCtx{ch=&ch count=500}
+ t = sync.spawn(_prod, (&cctx) as uint) !_: trap()
+ sum = 0
+ while ch.recv() as v:
+  sum += v
+ _=t.join()
+ assert(sum == 500 * 501 / 2)
+
+test "worker pool par_for":
+ use p = sync.pool_new(4) !_: trap()
+ total = sync.atomic(0)
+ sync.par_for(p, 100000, _par_sum, (&total) as uint)
+ assert(total.load() == 99999 * 100000 / 2)

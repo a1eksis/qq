@@ -1,0 +1,133 @@
+/// POSIX-style path manipulation, normalization, and traversal-safety checks.
+
+import std/str
+
+_strip_slash(p str) uint:
+ n=p.len
+ while n>0&&p[n-1]=='/': n--
+ n
+
+/// Returns true iff `p` starts with `/`.
+is_abs(p str) bool: p.len>0&&p[0]=='/'
+
+/// Returns all but the last component of `p` (`"."` if none, `"/"` for root).
+dir(p str) str:
+ n=_strip_slash(p)
+ if n==0: return if p.len==0: "." else: "/"
+ if i=str.last_index_of_byte(p[..n],'/'):
+  j=_strip_slash(p[..i])
+  return if j==0: "/" else: p[..j]
+ "."
+
+/// Returns the final component of `p` (`""` if empty, `"/"` for root-only).
+base(p str) str:
+ n=_strip_slash(p)
+ if n==0&&p.len>0: return "/"
+ if i=str.last_index_of_byte(p[..n],'/'): p[i+1..n] else: p[..n]
+
+_ext(b str) str:
+ i=b.len
+ if i==2&&b=="..": return ""
+ while i>1 { i--; if b[i]=='.': return b[i..] }
+ ""
+
+/// Returns the extension of `p` including `.` (e.g. `".qq"`), or `""`.
+/// Leading-dot filenames like `".gitignore"` have extension `""`.
+ext(p str) str: _ext(base(p))
+
+/// Returns the basename of `p` without its trailing extension.
+stem(p str) str { b=base(p); b[..b.len-_ext(b).len] }
+
+/// Alias for `dir(p)`.
+parent(p str) str: dir(p)
+
+/// Returns `p` with its extension replaced by `new_ext` (leading `.` optional; `""` strips).
+with_ext(p,new_ext str) str.Buf uses alloc:
+ out=str.buf_new(); n=_strip_slash(p); b=base(p[..n])
+ if b.len==0||b=="."||b==".." { out.push(p); return out }
+ out.push(p[..n-_ext(b).len])
+ if new_ext.len>0:
+  if new_ext[0]!='.': out.push_byte('.')
+  out.push(new_ext)
+ out
+
+/// Joins `a` and `b` with a single `/` (if `b` is absolute, returns a copy of `b`).
+join(a,b str) str.Buf uses alloc:
+ out=str.buf_new()
+ if b.len==0 { out.push(a); return out }
+ if a.len>0&&!is_abs(b) { out.push(a[.._strip_slash(a)]); out.push_byte('/') }
+ out.push(b); out
+
+/// Joins `a`, `b`, and `c` with single `/` separators.
+join3(a,b,c str) str.Buf uses alloc:
+ if b.len==0||is_abs(c): return join(a,c)
+ out=join(a,b)
+ if c.len>0 { n=_strip_slash(out.as_str()); out.truncate(n); out.push_byte('/'); out.push(c) }
+ out
+
+/// Normalizes `p` lexically: collapses `//`, drops `.`, resolves `a/..`,
+/// preserves leading `/` for absolute paths and leading `..` for relative paths.
+norm(p str) str.Buf uses alloc:
+ out=str.buf_new()
+ abs=is_abs(p)
+ if abs: out.push_byte('/')
+ // Leading .. and the root slash cannot be removed.
+ keep=out.len; i=keep
+ while i<p.len:
+  if p[i]=='/' { i++; continue }
+  if p[i]=='.':
+   j=i+1
+   if j==p.len: break
+   if p[j]=='/' { i=j+1; continue }
+   if p[j]=='.'&&(j+1==p.len||p[j+1]=='/'):
+    i=j+1; if i<p.len: i++
+    if out.len>keep:
+     n=out.len; while n>keep { n--; if out[n]=='/': break }
+     out.truncate(n)
+    elif !abs { if keep>0: out.push_byte('/'); out.push(".."); keep=out.len }
+    continue
+  s=i; i+=str.index_of_byte(p[i..],'/') ?? (p.len-i)
+  if out.len>0&&out[out.len-1]!='/': out.push_byte('/')
+  out.push(p[s..i]); if i<p.len: i++
+ if out.len==0: out.push_byte('.')
+ out
+
+/// Returns true iff `p` is a safe relative path (rejects empty, leading `/` or `\`,
+/// `\`, NUL, `\r`, `\n`, `:`, empty inner `//`, any `..` segment, depth > 64,
+/// and paths containing only `.` segments).
+is_safe_rel(p str) bool:
+ if p.len==0||p[0]=='/'||p[0]=='\\': return false
+ n=_strip_slash(p); i=0; segs=0; has_real=false
+ while i<n:
+  s=i
+  while i<n&&p[i]!='/':
+   if p[i]<='\\'&&p[i] in 0,'\\','\r','\n',':': return false
+   i++
+  seg=p[s..i]; segs++
+  if seg.len==0||segs>64||seg=="..": return false
+  if seg!=".": has_real=true
+  if i<n: i++
+ has_real
+
+test "path helpers, norm, and is_safe_rel":
+ assert(is_abs("/a")&&is_abs("/")&&!is_abs("a")&&!is_abs(""))
+ assert(dir("/a/b/c")=="/a/b"&&dir("/a/")=="/"&&dir("///")=="/"&&dir("a")=="."&&dir("")=="."&&dir("a//b")=="a")
+ assert(base("/a/b/")=="b"&&base("foo.qq")=="foo.qq"&&base("///")=="/"&&base("")=="")
+ assert(ext("a/b.qq")==".qq"&&ext("a.tar.gz")==".gz"&&ext(".gitignore")==""&&ext(".a.b")==".b"&&ext("..")=="")
+ assert(stem("a/b.qq")=="b"&&stem(".gitignore")==".gitignore"&&stem("a.tar.gz")=="a.tar")
+ use j1=join("a/","b"); use j2=join("/","b"); use j3=join("a","/b"); use j4=join("","b"); use j5=join("a",""); use j6=join3("a","b/","c.qq")
+ assert(j1.as_str()=="a/b"&&j2.as_str()=="/b"&&j3.as_str()=="/b"&&j4.as_str()=="b"&&j5.as_str()=="a"&&j6.as_str()=="a/b/c.qq")
+ use n1=norm("/a/b/..//./c/"); use n2=norm("/../.."); use n3=norm("a/.."); use n4=norm("../a/../.."); use n5=norm(""); use n6=norm("a/../../b")
+ assert(n1.as_str()=="/a/c"&&n2.as_str()=="/"&&n3.as_str()=="."&&n4.as_str()=="../.."&&n5.as_str()=="."&&n6.as_str()=="../b")
+ assert(is_safe_rel("a/b.qq")&&is_safe_rel("./pkg/x")&&is_safe_rel("dir/")&&is_safe_rel("a/..b"))
+ assert(!is_safe_rel("")&&!is_safe_rel("/")&&!is_safe_rel(".")&&!is_safe_rel("./"))
+ assert(!is_safe_rel("../a")&&!is_safe_rel("a/../b")&&!is_safe_rel("a/..")&&!is_safe_rel("a//b"))
+ assert(!is_safe_rel("a\\b")&&!is_safe_rel("C:x")&&!is_safe_rel("a\nb")&&!is_safe_rel("a\rb"))
+ nul byte[3] = ['a',0,'b']
+ assert(!is_safe_rel(nul[..] as str))
+ use deep=str.buf_new()
+ for k..65 { if k>0: deep.push_byte('/'); deep.push_byte('a') }
+ assert(!is_safe_rel(deep.as_str())&&is_safe_rel(deep[..127] as str))
+ assert(parent("/a/b/c")=="/a/b"&&parent("x")==".")
+ use we1=with_ext("a/b.qq","c"); use we2=with_ext("a/b.qq",".rs"); use we3=with_ext("a/b.qq",""); use we4=with_ext("a/b","qq"); use we5=with_ext("a/.gitignore","bak")
+ assert(we1.as_str()=="a/b.c"&&we2.as_str()=="a/b.rs"&&we3.as_str()=="a/b"&&we4.as_str()=="a/b.qq"&&we5.as_str()=="a/.gitignore.bak")

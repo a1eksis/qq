@@ -1,0 +1,42 @@
+---
+name: qq
+description: Write, inspect, verify, package, format, compile, and diff-test qq v0.6 code.
+---
+# qq v0.6
+Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and serve use bin/qq.
+
+## CLI
+- `qq help CMD` lists flags. Presets accept the same flags and files as their expansions, including --json.
+- `qq serve [files...]` keeps the unchanged module prefix parsed across edits. Send one line per query (`c`, `s`, `x Name [-b N]`). Read one JSON line (ok, errors/err or out). EOF exits.
+- `qq m` = map --summary, `qq s` = sigs --no-deps --lines (parse only unless --layout), `qq x Name` = context --dense Name (definition, callees, refs). Add -b N to cap text at N UTF-8 bytes (min 4, ... marks omissions).
+- `qq c` = check --compact. Add --warn-leaks, --freestanding or --stack-limit N. --fix handles E104/E105 and E112 calls. Review JSON errors[].suggest ({p,s} byte replacement) for unique name corrections. --fix never applies suggestions.
+- `qq c --fix --dry-run --json` previews one pass. Apply `edits` in order, replacing UTF-8 bytes [p[0],p[1]) in file with s. `qq c --fix --atomic` rechecks in memory before replacing each file, with best-effort rollback on write failure.
+- `qq v` = verify --brief, `qq t` = test --fail-only, `qq d` = test --diff --fail-only. Filter with -k S. Example `qq d std/str.qq`. With --json, child logs go to stderr and unsupported interpreter tests count as skipped.
+- `qq map -m M --lines` | sym Name|T.m [--dense] | std [mod] | fmt -w|--pretty|--dense|--check
+- `qq get pkg[@v]|path:..|git:u#rev` | sync | list | pkg-verify. SHA-256 locks, $QQ_CACHE or ~/.qq/pkg.
+- `qq build -t aarch64|aarch64-linux|x86_64-linux|x86_64-windows|wasm32|aarch64-raw|x86_64-raw|c11|native` [-O0..-O3] [--release] [--unchecked] [--freestanding] [--stack-limit N]. aarch64 emits signed Mach-O directly, native uses clang.
+
+## Syntax & Types
+- Peer and std auto-resolve mod.sym; optional import p [as a], import m.*, import m: A, B. Lazy prelude: Vec, Buf. _name is private.
+- x=e binds mutable local; mut g=0 global; const K T[N]=[...] or T[_] immutable rodata. Flat methods: T.m(x): at col 0 (fields bare). a, b *T types BOTH as *T. Unbraced `: a; b` outside braces is rejected (E017).
+- Unwrap `?T` once with `x=opt else tag`, `x=opt else return v`, `else break` or `else continue`. Also works with `use x`, `x T`, `a,b` and assignment. Use `opt ?? v` for a fallback.
+- Compact edits: a=b, omit space after comma, T{}, for _..n:, s[a..], x in A,B, omit trailing uint params.
+- `Pt{=y x}` expands to `Pt{y=y x=x}`, `Pt{=y x=e}` sets x explicitly, `Pt{y x}` stays positional. Each field once (E108).
+- `f(b=g() a=h())` runs g then h. Positional args keep their index. Unknown or duplicate named args fail E121.
+- Trailing defaults must be constant. `scale(x,k=3) uint: x*k` accepts scale(2) or scale(2,4). Function pointers require all arguments.
+- Types: byte(u8) half(u16) word(u32) uint(u64,default) i8 i16 i32 int(i64) f32 f64 bool void str bytes []T T[N] ?T *T (const *T) fn(A)R. Generics, tagged enums, structural iface (16B {data,vtbl}, &x coerces, no impl).
+
+## Safety, Errors, Effects (no GC, no lifetimes)
+- `use b=str.buf_new()` calls b.close() on scope exit. `b.push(f"{name}={v}")` appends directly when safe. `str.fmt_u64(v,out)` borrows the tail of out (at least str.digits10(v) bytes).
+- Bounds checks (trap 0x05) on slices/arrays/Vec[i]/Buf[i] stay ON in --release (--unchecked opts out); req/ens/inv strip in --release.
+- trust { ... } masks mem only; trust arena { ... } marks bump-arena returns (invalidated on reset/close).
+- Strict cast whitelist: int->*T, int->enum, str->bytes require mem; str literals do not coerce to bytes without mem/trust. Foreign std ptr-owning and opaque structs block field writes and non-empty literals without mem; sync.{Mutex,Cond,Thread} and net.* also block empty {}/uninit.
+- Float to bool is nonzero (±0 false, NaN true). Bool and fieldless enum to float use numeric values.
+- Safety and limit codes (see SPEC.md for details): E020 nest/mono cap, E114 const, E117 >1GiB, E122 escape, E123 UAF/move, E130 borrow, E131 leak warn, E132 alias, E133 non-null, E134 Send, E135 freestanding, E136 stack-limit.
+- Errors: type E=a|b, E-b, !fn() or !a|b; handle with ?, catch, !tag:, or _ = ...; guard a bool with `cond else tag`.
+- Effects (uses): public fns pure by default (mem alloc io net mmio panic sync; _ infers; div informative). fn ptrs charge effects at capture. Notable: cpu_count(io), sync.spawn(mem sync), sync.pool_new(alloc io mem sync panic); alloc/realloc/free/read_fd/write_fd/run_proc include mem.
+
+## Builtins & Stdlib
+- `json.push_f64(&buf,n)` writes a round-tripping decimal. NaN and infinities return false and leave buf unchanged.
+- Pure: crc32_u8/u32/u64 popcnt clz ctz bswap32/64. Effectful: sys_random(io mem), sha256_block(mem), asm_u32(mmio, const word). x86_64-raw excludes sys_random.
+- std: async bytes cli crypto fs gzip h2 hpack http io json json_ext log map(fixed default, opt-in keyed or random) math mem(Arena.dup trust arena, uses alloc) net os par path rand regex regex_ext sort str(Buf.truncate) sync tar testing time tls toml url vec(Vec.truncate).

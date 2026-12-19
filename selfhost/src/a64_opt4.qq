@@ -1,0 +1,459 @@
+/// Direct-AArch64 Phase-6 optimizations: compact SP-relative frames, shifted-operand ALU fusion,
+/// additive `% C` reassociation, folded field addressing/loads/stores, pair field `ldp`/`stp`,
+/// and zero-temp `str` equality & aggregate assignment.
+
+import a64_gen.*; import a64_asm.*; import a64_reg.*; import ast.*
+
+/// Emits a compact SP-relative prologue (`stp x29, x30, [sp, #-fsz]!`) when `tmax == 16+save_sz` and `!used_fp`.
+begin_compact_frame(g *AGen) uses alloc:
+ fsz = pool.align_u(g.n_saved, 2) * 8 + 16
+ g.a.stp_pre(29, 30, 31, 0 - (fsz as int))
+ pi = 0
+ while pi < g.n_saved:
+  off = 16 + pi * 8
+  if pi + 1 < g.n_saved: g.a.stp_off(19 + pi, 20 + pi, 31, off as int)
+  else: g.a.str_uoff(19 + pi, 31, 8, off)
+  pi += 2
+
+/// Emits the matching compact SP-relative epilogue register restores + SP pop (without `ret`).
+emit_compact_epilog(g *AGen) uses alloc:
+ fsz = pool.align_u(g.n_saved, 2) * 8 + 16
+ pi = 0
+ while pi < g.n_saved:
+  off = 16 + pi * 8
+  if pi + 1 < g.n_saved: g.a.ldp_off(19 + pi, 20 + pi, 31, off as int)
+  else: g.a.ldr_uoff(19 + pi, 31, 8, off)
+  pi += 2
+ g.a.ldp_post(29, 30, 31, fsz as int)
+
+/// Patches prologue `sub sp, sp, #fsz` and all epilogue `add sp, sp, #fsz` for positive-FP frames.
+patch_pos_frame(g *AGen, p uint) uses alloc mem:
+ fsz = pool.align_u(g.tmax, 16)
+ if fsz >= (1 << 28) { g.has_err = true; return }
+ if fsz <= 0xfff: g.a.words[p] = (0xd10003ff | (fsz << 10)) as word
+ elif (fsz & 0xfff) == 0 && (fsz >> 12) <= 0xfff: g.a.words[p] = (0xd14003ff | ((fsz >> 12) << 10)) as word
+ else:
+  th = g.a.pos(); g.a.movz(16, fsz & 0xffff, 0); g.a.movk(16, (fsz >> 16) & 0xffff, 1)
+  g.a.emit(0xcb3063ff); g.a.b(((p + 1) as int) - (g.a.pos() as int))
+  d = (th as int) - (p as int); g.a.chk26(d); g.a.words[p] = encode_b(d)
+ for i..g.ep_patches.len:
+  ep = g.ep_patches[i]
+  if fsz <= 0xfff: g.a.words[ep] = (0x910003ff | (fsz << 10)) as word
+  elif (fsz & 0xfff) == 0 && (fsz >> 12) <= 0xfff: g.a.words[ep] = (0x914003ff | ((fsz >> 12) << 10)) as word
+  else:
+   th = g.a.pos(); g.a.movz(16, fsz & 0xffff, 0); g.a.movk(16, (fsz >> 16) & 0xffff, 1)
+   g.a.emit(0x8b3063ff); g.a.b(((ep + 1) as int) - (g.a.pos() as int))
+   d = (th as int) - (ep as int); g.a.chk26(d); g.a.words[ep] = encode_b(d)
+ g.ep_patches.clear()
+
+_alu64_enc(op uint) uint:
+ if op == BO_ADD: 0x8b000000
+ elif op == BO_SUB: 0xcb000000
+ elif op == BO_AND: 0x8a000000
+ elif op == BO_OR: 0xaa000000
+ elif op == BO_XOR: 0xca000000
+ else: 0
+
+/// Fuses a trailing 64-bit `lsr/asr/lsl/ror X0, Rn, #k` (emitted since `p1`) with `rd = ra <op> X0`
+/// into a single shifted-register ALU instruction `op rd, ra, Rn, sh #k`.
+try_fuse_shift(a *Asm, op, rd, ra, p1 uint) bool:
+ enc = _alu64_enc(op)
+ if enc == 0 || rd >= 31 || ra == 0 || ra >= 31 || a.words.len <= p1 || a.no_retarget >= a.words.len: return false
+ idx = a.words.len - 1
+ w = a.words[idx] as uint
+ if (w & 31) != 0: return false
+ rn = (w >> 5) & 31
+ if rn >= 31: return false
+ sk = 4; sh = 0
+ if (w & 0xffc0fc1f) == 0xd340fc00:
+  sh = (w >> 16) & 63
+  if sh >= 1 && sh <= 63: sk = 1
+ elif (w & 0xffc0fc1f) == 0x9340fc00:
+  sh = (w >> 16) & 63
+  if sh >= 1 && sh <= 63: sk = 2
+ elif (w & 0xffc0001f) == 0xd3400000:
+  immr = (w >> 16) & 63; imms = (w >> 10) & 63
+  if imms != 63 && immr == imms + 1 { sh = 64 - immr; sk = 0 }
+ elif (op == BO_AND || op == BO_OR || op == BO_XOR) && (w & 0xffe0001f) == 0x93c00000:
+  rm = (w >> 16) & 31; k = (w >> 10) & 63
+  if rm == rn && k >= 1 && k <= 63 { sh = k; sk = 3 }
+ if sk > 3: return false
+ a.words[idx] = (enc | (sk << 22) | (rn << 16) | (sh << 10) | (ra << 5) | rd) as word
+ true
+
+/// Reassociates 64-bit unsigned `dst = base + (x % C)` as `sum = base + x; dst = sum - q*C` (mod 2^64),
+/// overlapping `base + x` with `umulh` and using `(sum +- q) - (q << k)` for 2-cycle final reduction.
+try_add_rem_const(g *AGen, dst, base, rhs, tt uint, base_dead bool) bool uses alloc mem:
+ sm = g.sm; t = sm.tys[tt]
+ if t.kind != tys.K_INT || t.flag || t.a != 64 || dst >= 31 || base == 0 || base >= 31: return false
+ re = sm.ctx.exprs[rhs]
+ if re.kind != EK_BINARY || re.a != BO_REM || sm.einfo[rhs].ty != tt: return false
+ c = a64_opt.const_u64(sm, re.c)
+ if !c.ok || c.v < 3 || (c.v & (c.v - 1)) == 0: return false
+ m = magic.magic_u64(c.v)
+ if !m.ok: return false
+ lr = pinned_read(g, re.b)
+ if lr == 0:
+  if base < 19 && !a64_opt.is_call_free(sm, g.cur_fn, re.b): return false
+  a64_expr.emit_val(g, re.b, 0)
+ sum_r = if base != lr && (base == dst || base_dead): base else: 14
+ g.a.add(sum_r, base, lr)
+ mr = load_imm64(g, 17, m.magic)
+ if m.add:
+  g.a.umulh(15, lr, mr); g.a.sub(16, lr, 15); g.a.rrr_shift(0x8b000000, 15, 15, 16, 1, 1)
+  g.a.lsr_imm(15, 15, m.shift)
+ else { g.a.umulh(15, lr, mr); g.a.lsr_imm(15, 15, m.shift) }
+ d = c.v
+ if d != 0xffffffffffffffff:
+  dp1 = d + 1
+  if (dp1 & (dp1 - 1)) == 0:
+   g.a.add(16, sum_r, 15); g.a.rrr_shift(0xcb000000, dst, 16, 15, 0, ctz64(dp1)); return true
+ if d >= 5:
+  dm1 = d - 1
+  if (dm1 & (dm1 - 1)) == 0:
+   g.a.sub(16, sum_r, 15); g.a.rrr_shift(0xcb000000, dst, 16, 15, 0, ctz64(dm1)); return true
+ dr = load_imm64(g, 17, d)
+ g.a.msub(dst, 15, dr, sum_r)
+ true
+
+// --- Folded field-chain addressing, direct `[base, #off]` loads/stores, and `ldp`/`stp` field pairs ---
+// kind: 0 = invalid, 1 = self_base + off, 2 = local stack struct (base=lid, off), 3 = ptr expr (base=ptr_eid, off), 4 = addr/val expr (base=cur_eid, off)
+struct FldChain: kind, base, off uint
+
+fold_field(sm *tys.Sema, eid uint) FldChain:
+ cur = eid; off = 0
+ while true:
+  ex = sm.ctx.exprs[cur]; ei = sm.einfo[cur]
+  if ex.kind == EK_FIELD && ei.rk == tys.RK_FIELD:
+   fo = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off
+   off += fo
+   if ei.r3 != 0: return FldChain{kind=3 base=ex.a off=off}
+   cur = ex.a
+   continue
+  if ex.kind == EK_FIELD && ((ei.rk == tys.RK_SLICE_PTR && ei.r1 == 0) || (ei.rk == tys.RK_SLICE_LEN && ei.r1 == NO)):
+   if ei.rk == tys.RK_SLICE_LEN: off += 8
+   if sm.is_ptr(sm.einfo[ex.a].ty): return FldChain{kind=3 base=ex.a off=off}
+   cur = ex.a
+   continue
+  break
+ if cur == eid:
+  ei0 = sm.einfo[eid]
+  if sm.ctx.exprs[eid].kind == EK_IDENT && ei0.rk == tys.RK_SELF_FIELD:
+   return FldChain{kind=1 base=0 off=sm.sfields[sm.structs[ei0.r1].f_s + ei0.r2].off}
+  return FldChain{}
+ ex = sm.ctx.exprs[cur]; ei = sm.einfo[cur]
+ if ex.kind == EK_IDENT && ei.rk == tys.RK_SELF_FIELD:
+  return FldChain{kind=1 base=0 off=off + sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off}
+ if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL:
+  return FldChain{kind=2 base=ei.r1 off=off}
+ if ex.kind == EK_DEREF: return FldChain{kind=3 base=ex.a off=off}
+ FldChain{kind=4 base=cur off=off}
+
+_ld_uoff_sc(g *AGen, rd, br, off, ty uint) uses alloc:
+ sz = g.sm.ty_size(ty)
+ g.a.ldr_uoff(rd, br, sz, off)
+ if g.sm.is_signed(ty):
+  if sz == 1: g.a.sxtb(rd, rd)
+  elif sz == 2: g.a.sxth(rd, rd)
+  elif sz == 4: g.a.sxtw(rd, rd)
+
+_uoff_ok(sz, off uint) bool: (sz == 1 || sz == 2 || sz == 4 || sz == 8) && off <= sz * 4095 && (off & (sz - 1)) == 0
+
+/// Emits collapsed field-chain address into `X0` (eliminating chained `add`s); returns `true` if handled.
+try_emit_field_addr(g *AGen, eid uint) bool uses alloc mem:
+ fc = fold_field(g.sm, eid)
+ if fc.kind == 0: return false
+ if fc.kind == 1 { br = self_base(g, 0); g.a.add_sub_const(0, br, fc.off, 16, false); return true }
+ if fc.kind == 2:
+  if is_sp_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
+  fp_addr(g, 0, g.loc_off[fc.base] + fc.off); return true
+ if fc.kind == 3:
+  pr = pinned_read(g, fc.base)
+  if pr != 0 { g.a.add_sub_const(0, pr, fc.off, 16, false); return true }
+  a64_expr.emit_val(g, fc.base, 0); g.a.add_sub_const(0, 0, fc.off, 16, false); return true
+ if a64_expr.is_addr(g, fc.base): a64_expr.emit_addr(g, fc.base) else: a64_expr.emit_val(g, fc.base, 0)
+ g.a.add_sub_const(0, 0, fc.off, 16, false); true
+
+/// Emits scalar load of a field/slice-field chain directly into `rd` via `[base, #off]`.
+try_load_field_to(g *AGen, eid, rd, ty uint) bool uses alloc mem:
+ if !is_scalar(g.sm, ty): return false
+ sz = g.sm.ty_size(ty)
+ fc = fold_field(g.sm, eid)
+ if fc.kind == 0: return false
+ if fc.kind == 2:
+  if is_sp_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
+  ld_fp_scalar(g, rd, g.loc_off[fc.base] + fc.off, ty); return true
+ if !_uoff_ok(sz, fc.off): return false
+ if fc.kind == 1 { br = self_base(g, 16); _ld_uoff_sc(g, rd, br, fc.off, ty); return true }
+ if fc.kind == 3:
+  pr = pinned_read(g, fc.base)
+  if pr != 0 { _ld_uoff_sc(g, rd, pr, fc.off, ty); return true }
+  a64_expr.emit_val(g, fc.base, 0); _ld_uoff_sc(g, rd, 0, fc.off, ty); return true
+ if a64_expr.is_addr(g, fc.base): a64_expr.emit_addr(g, fc.base) else: a64_expr.emit_val(g, fc.base, 0)
+ _ld_uoff_sc(g, rd, 0, fc.off, ty); true
+
+_emit_fld_store_val(g *AGen, br, off, sz, val_e, tt uint) uses alloc mem:
+ if small_imm(g.sm, val_e) == 0 { g.a.str_uoff(31, br, sz, off); return }
+ vr = pinned_read(g, val_e)
+ if vr != 0 && g.sm.einfo[val_e].ty == tt { g.a.str_uoff(vr, br, sz, off); return }
+ if can_simple(g.sm, val_e, tt) { _= try_emit_simple(g, val_e, 1); g.a.str_uoff(1, br, sz, off); return }
+ a64_expr.emit_coerce(g, val_e, tt, 0); g.a.str_uoff(0, br, sz, off)
+
+/// Direct `[base, #off]` store for `p.a.b = val`, `self.out.len = val`, `s.f = val`, `arr[i].f = val`.
+try_field_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:
+ if st.b != AO_SET || !is_scalar(g.sm, tt): return false
+ sz = g.sm.ty_size(tt)
+ fc = fold_field(g.sm, st.a)
+ if fc.kind == 0: return false
+ if fc.kind == 2:
+  if is_sp_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
+  lo = g.loc_off[fc.base] + fc.off
+  if small_imm(g.sm, st.c) == 0 { st_fp_scalar(g, 31, lo, tt); return true }
+  vr = pinned_read(g, st.c)
+  if vr != 0 && g.sm.einfo[st.c].ty == tt { st_fp_scalar(g, vr, lo, tt); return true }
+  a64_expr.emit_coerce(g, st.c, tt, 0); st_fp_scalar(g, 0, lo, tt); return true
+ if !_uoff_ok(sz, fc.off): return false
+ if fc.kind == 1 && g.self_reg != 0 && (g.self_reg >= 19 || a64_opt.is_call_free(g.sm, g.cur_fn, st.c)):
+  _emit_fld_store_val(g, g.self_reg, fc.off, sz, st.c, tt); return true
+ if fc.kind == 3:
+  pr = pinned_read(g, fc.base)
+  if pr != 0 && (pr >= 19 || a64_opt.is_call_free(g.sm, g.cur_fn, st.c)):
+   _emit_fld_store_val(g, pr, fc.off, sz, st.c, tt); return true
+ if small_imm(g.sm, st.c) == 0 || can_simple(g.sm, st.c, tt):
+  if fc.kind == 1 { br = self_base(g, 0); if br != 0: g.a.mov_reg(0, br) }
+  elif fc.kind == 3 { a64_expr.emit_val(g, fc.base, 0) }
+  elif a64_expr.is_addr(g, fc.base) { a64_expr.emit_addr(g, fc.base) }
+  else { a64_expr.emit_val(g, fc.base, 0) }
+  _emit_fld_store_val(g, 0, fc.off, sz, st.c, tt); return true
+ if g.esp < g.esp_lim && a64_opt.is_call_free(g.sm, g.cur_fn, st.c):
+  p0 = g.a.pos()
+  if fc.kind == 1 { br = self_base(g, 0); if br != 0: g.a.mov_reg(0, br) }
+  elif fc.kind == 3 { a64_expr.emit_val(g, fc.base, 0) }
+  elif a64_expr.is_addr(g, fc.base) { a64_expr.emit_addr(g, fc.base) }
+  else { a64_expr.emit_val(g, fc.base, 0) }
+  sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0)
+  a64_expr.emit_coerce(g, st.c, tt, 0); g.esp--
+  g.a.str_uoff(0, sr, sz, fc.off); return true
+ false
+
+/// Direct `[base, #off]` load-inc/dec-store for `self.out.len++`, `p.field++`, `s.field++`.
+try_field_incdec(g *AGen, st Stmt, tt uint) bool uses alloc mem:
+ if !is_scalar(g.sm, tt): return false
+ sz = g.sm.ty_size(tt)
+ fc = fold_field(g.sm, st.a)
+ if fc.kind == 0: return false
+ if fc.kind == 2:
+  if is_sp_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
+  lo = g.loc_off[fc.base] + fc.off
+  ld_fp_scalar(g, 1, lo, tt)
+  if st.flag: g.a.add_imm(1, 1, 1) else: g.a.sub_imm(1, 1, 1)
+  norm_reg(g, 1, tt); st_fp_scalar(g, 1, lo, tt); return true
+ if !_uoff_ok(sz, fc.off): return false
+ br = 0
+ if fc.kind == 1: br = self_base(g, 0)
+ elif fc.kind == 3 { br = pinned_read(g, fc.base); if br == 0 { a64_expr.emit_val(g, fc.base, 0) } }
+ else { if a64_expr.is_addr(g, fc.base): a64_expr.emit_addr(g, fc.base) else: a64_expr.emit_val(g, fc.base, 0) }
+ _ld_uoff_sc(g, 1, br, fc.off, tt)
+ if st.flag: g.a.add_imm(1, 1, 1) else: g.a.sub_imm(1, 1, 1)
+ norm_reg(g, 1, tt); g.a.str_uoff(1, br, sz, fc.off); true
+
+_pin_fld_base(g *AGen, fc FldChain) uint:
+ if fc.kind == 1: return g.self_reg
+ if fc.kind == 3: return pinned_read(g, fc.base)
+ 0
+
+_unwrap_noop(sm *tys.Sema, eid uint) uint:
+ cur = eid
+ while sm.ctx.exprs[cur].kind == EK_CAST && is_noop_cast(sm, sm.einfo[sm.ctx.exprs[cur].b].ty, sm.einfo[cur].ty): cur = sm.ctx.exprs[cur].b
+ cur
+
+/// Coalesces two consecutive 8-byte adjacent field loads (`LDP`) or stores (`STP`) on a pinned base.
+try_emit_pair_fld(g *AGen, s, i, n uint) uint uses alloc mem:
+ if i + 1 >= n: return 0
+ sm = g.sm
+ id0 = sm.ctx.ids[s + i]; id1 = sm.ctx.ids[s + i + 1]
+ s0 = sm.ctx.stmts[id0]; s1 = sm.ctx.stmts[id1]
+ if s0.kind != SK_ASSIGN || s1.kind != SK_ASSIGN: return 0
+ si0 = sm.sinfo[id0]; si1 = sm.sinfo[id1]
+ if (!si0.is_new && s0.b != AO_SET) || (!si1.is_new && s1.b != AO_SET): return 0
+ // Pattern 1: adjacent 8B field loads into two distinct pinned regs (`LDP`).
+ r0 = if si0.is_new: g.loc_reg[si0.var_id] else: pinned_of(g, s0.a)
+ r1 = if si1.is_new: g.loc_reg[si1.var_id] else: pinned_of(g, s1.a)
+ if r0 != 0 && r1 != 0 && r0 != r1:
+  t0 = if si0.is_new: si0.var_ty else: sm.einfo[s0.a].ty
+  t1 = if si1.is_new: si1.var_ty else: sm.einfo[s1.a].ty
+  if sm.ty_size(t0) == 8 && sm.ty_size(t1) == 8 && sm.einfo[s0.c].ty == t0 && sm.einfo[s1.c].ty == t1:
+   c0 = _unwrap_noop(sm, s0.c); c1 = _unwrap_noop(sm, s1.c)
+   if sm.ty_size(sm.einfo[c0].ty) == 8 && sm.ty_size(sm.einfo[c1].ty) == 8:
+    f0 = fold_field(sm, c0); f1 = fold_field(sm, c1)
+    b0 = _pin_fld_base(g, f0); b1 = _pin_fld_base(g, f1)
+    if b0 != 0 && b0 == b1 && r0 != b0 && r1 != b0:
+     if f1.off == f0.off + 8 && f0.off <= 504 && (f0.off & 7) == 0 { g.a.ldp_off(r0, r1, b0, f0.off as int); return 2 }
+     if f0.off == f1.off + 8 && f1.off <= 504 && (f1.off & 7) == 0 { g.a.ldp_off(r1, r0, b0, f1.off as int); return 2 }
+ // Pattern 2: adjacent 8B field stores from pinned regs or zero (`STP`).
+ if !si0.is_new && !si1.is_new:
+  t0 = sm.einfo[s0.a].ty; t1 = sm.einfo[s1.a].ty
+  if is_scalar(sm, t0) && is_scalar(sm, t1) && sm.ty_size(t0) == 8 && sm.ty_size(t1) == 8:
+   f0 = fold_field(sm, s0.a); f1 = fold_field(sm, s1.a)
+   b0 = _pin_fld_base(g, f0); b1 = _pin_fld_base(g, f1)
+   if b0 != 0 && b0 == b1:
+    v0 = if small_imm(sm, s0.c) == 0: 31 elif sm.einfo[s0.c].ty == t0: pinned_of(g, s0.c) else: 0
+    v1 = if small_imm(sm, s1.c) == 0: 31 elif sm.einfo[s1.c].ty == t1: pinned_of(g, s1.c) else: 0
+    if v0 != 0 && v1 != 0:
+     if f1.off == f0.off + 8 && f0.off <= 504 && (f0.off & 7) == 0 { g.a.stp_off(v0, v1, b0, f0.off as int); return 2 }
+     if f0.off == f1.off + 8 && f1.off <= 504 && (f1.off & 7) == 0 { g.a.stp_off(v1, v0, b0, f1.off as int); return 2 }
+ 0
+
+/// Zeroes `[FP + off .. FP + off + n)` directly via `stp xzr, xzr, [x29, #off]` when in range.
+emit_zero_fp(g *AGen, off, n uint) uses alloc:
+ if n == 0: return
+ if n <= 128 && off + n <= 512 && (off & 7) == 0:
+  g.used_fp = true; o = 0
+  while o + 16 <= n { g.a.stp_off(31, 31, FP, (off + o) as int); o += 16 }
+  if o + 8 <= n { g.a.str_uoff(31, FP, 8, off + o); o += 8 }
+  if o + 4 <= n { g.a.str_uoff(31, FP, 4, off + o); o += 4 }
+  if o + 2 <= n { g.a.str_uoff(31, FP, 2, off + o); o += 2 }
+  if o < n { g.a.str_uoff(31, FP, 1, off + o) }
+  return
+ fp_addr(g, 14, off); emit_zero(g, 14, n)
+
+/// Copies `n` bytes from register `src` to `[FP + dst_off]` without `fp_addr` when in range.
+emit_copy_fp_dst(g *AGen, dst_off, src, n uint) uses alloc:
+ if n == 0: return
+ if n <= 128 && dst_off + n <= 512 && (dst_off & 7) == 0:
+  g.used_fp = true
+  sr = if src == 16 || src == 17 { g.a.mov_reg(X15, src); X15 } else: src
+  o = 0
+  while o + 16 <= n { g.a.ldp_off(16, 17, sr, o as int); g.a.stp_off(16, 17, FP, (dst_off + o) as int); o += 16 }
+  if o + 8 <= n { g.a.ldr_uoff(17, sr, 8, o); g.a.str_uoff(17, FP, 8, dst_off + o); o += 8 }
+  if o + 4 <= n { g.a.ldr_uoff(17, sr, 4, o); g.a.str_uoff(17, FP, 4, dst_off + o); o += 4 }
+  if o + 2 <= n { g.a.ldr_uoff(17, sr, 2, o); g.a.str_uoff(17, FP, 2, dst_off + o); o += 2 }
+  if o < n { g.a.ldr_uoff(17, sr, 1, o); g.a.str_uoff(17, FP, 1, dst_off + o) }
+  return
+ sr = if src == 14 { g.a.mov_reg(X15, src); X15 } else: src
+ fp_addr(g, 14, dst_off); emit_copy(g, 14, sr, n)
+
+/// Copies `n` bytes from `[FP + src_off]` to register `dst` without `fp_addr` when in range.
+emit_copy_fp_src(g *AGen, dst, src_off, n uint) uses alloc:
+ if n == 0: return
+ if n <= 128 && src_off + n <= 512 && (src_off & 7) == 0:
+  g.used_fp = true
+  dr = if dst == 16 || dst == 17 { g.a.mov_reg(X14, dst); X14 } else: dst
+  o = 0
+  while o + 16 <= n { g.a.ldp_off(16, 17, FP, (src_off + o) as int); g.a.stp_off(16, 17, dr, o as int); o += 16 }
+  if o + 8 <= n { g.a.ldr_uoff(17, FP, 8, src_off + o); g.a.str_uoff(17, dr, 8, o); o += 8 }
+  if o + 4 <= n { g.a.ldr_uoff(17, FP, 4, src_off + o); g.a.str_uoff(17, dr, 4, o); o += 4 }
+  if o + 2 <= n { g.a.ldr_uoff(17, FP, 2, src_off + o); g.a.str_uoff(17, dr, 2, o); o += 2 }
+  if o < n { g.a.ldr_uoff(17, FP, 1, src_off + o); g.a.str_uoff(17, dr, 1, o) }
+  return
+ dr = if dst == 15 { g.a.mov_reg(X14, dst); X14 } else: dst
+ fp_addr(g, 15, src_off); emit_copy(g, dr, 15, n)
+
+/// Copies `n` bytes between two frame slots `[FP + src_off] -> [FP + dst_off]` directly when in range.
+emit_copy_fp_fp(g *AGen, dst_off, src_off, n uint) uses alloc:
+ if n == 0 || dst_off == src_off: return
+ if n <= 128 && dst_off + n <= 512 && src_off + n <= 512 && (dst_off & 7) == 0 && (src_off & 7) == 0:
+  g.used_fp = true; o = 0
+  while o + 16 <= n { g.a.ldp_off(16, 17, FP, (src_off + o) as int); g.a.stp_off(16, 17, FP, (dst_off + o) as int); o += 16 }
+  if o + 8 <= n { g.a.ldr_uoff(17, FP, 8, src_off + o); g.a.str_uoff(17, FP, 8, dst_off + o); o += 8 }
+  if o + 4 <= n { g.a.ldr_uoff(17, FP, 4, src_off + o); g.a.str_uoff(17, FP, 4, dst_off + o); o += 4 }
+  if o + 2 <= n { g.a.ldr_uoff(17, FP, 2, src_off + o); g.a.str_uoff(17, FP, 2, dst_off + o); o += 2 }
+  if o < n { g.a.ldr_uoff(17, FP, 1, src_off + o); g.a.str_uoff(17, FP, 1, dst_off + o) }
+  return
+ fp_addr(g, 14, dst_off); emit_copy_fp_src(g, 14, src_off, n)
+
+/// Writes `return none`, `return ""`, `return Struct{}`, or `return local` directly to `sret` without a temp slot.
+try_ret_agg(g *AGen, eid uint) bool uses alloc mem:
+ f = g.sm.fns[g.cur_fn]; sm = g.sm
+ if f.ens_n != 0 || g.clean.len != 0 || f.ret_lid != NO || f.ret == tys.T_VOID || is_scalar(sm, f.ret): return false
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; sz = sm.ty_size(f.ret)
+ if ex.kind == EK_NONE || (ex.kind == EK_STRUCT && ei.ty == f.ret && ex.c == 0):
+  ld_sret(g, 0); emit_zero(g, 0, sz)
+  if sz > 128: ld_sret(g, 0)
+  if f.fallible: g.a.movz(1, 0, 0)
+  emit_epilog(g); return true
+ if ex.kind == EK_STR && ei.ty == f.ret:
+  ld_sret(g, 0); ro = intern_ro(g, ex.s); a64_rt.emit_ro_addr(&g.a, 1, ro)
+  if ex.s.len == 0: g.a.stp_off(1, 31, 0, 0 as int)
+  else { g.a.mov_imm64(15, ex.s.len); g.a.stp_off(1, 15, 0, 0 as int) }
+  if f.fallible: g.a.movz(1, 0, 0)
+  emit_epilog(g); return true
+ if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL && ei.ty == f.ret && !is_sp_param(g, ei.r1):
+  sr = if g.sret_reg != 0: g.sret_reg else { ld64_fp(g, 14, g.sret_off); 14 }
+  emit_copy_fp_src(g, sr, g.loc_off[ei.r1], sz)
+  if sz > 128: ld_sret(g, 0) elif sr != 0: g.a.mov_reg(0, sr)
+  if f.fallible: g.a.movz(1, 0, 0)
+  emit_epilog(g); return true
+ false
+
+/// Zero-temp non-scalar assignment (`tx = w`, `tx = ""`, `dp.text = ""`, `dp.text = tx`).
+try_fast_agg_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:
+ if st.b != AO_SET || is_scalar(g.sm, tt): return false
+ sm = g.sm; ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]; ce = sm.ctx.exprs[st.c]; cei = sm.einfo[st.c]
+ ck = ce.kind; sz = sm.ty_size(tt)
+ if ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL:
+  lid = aei.r1
+  if ck == EK_IDENT && cei.rk == tys.RK_LOCAL && cei.ty == tt && !is_sp_param(g, cei.r1):
+   emit_copy_fp_fp(g, g.loc_off[lid], g.loc_off[cei.r1], sz); return true
+  if ck == EK_STR || ck == EK_NONE || ck == EK_STRUCT || ck == EK_ARRAY || (ck == EK_IDENT && (cei.rk == tys.RK_GLOBAL || cei.rk == tys.RK_SELF_FIELD || cei.rk == tys.RK_CONST_ARR) && cei.ty == tt):
+   a64_expr.emit_coerce(g, st.c, tt, g.loc_off[lid]); return true
+ if ck == EK_STR && cei.ty == tt:
+  a64_expr.emit_addr(g, st.a)
+  ro = intern_ro(g, ce.s); a64_rt.emit_ro_addr(&g.a, 1, ro)
+  if ce.s.len == 0: g.a.stp_off(1, 31, 0, 0 as int)
+  else { g.a.mov_imm64(15, ce.s.len); g.a.stp_off(1, 15, 0, 0 as int) }
+  return true
+ if ck == EK_NONE:
+  a64_expr.emit_addr(g, st.a); emit_zero(g, 0, sz); return true
+ if ck == EK_IDENT && cei.rk == tys.RK_LOCAL && cei.ty == tt && sz <= 32 && !is_sp_param(g, cei.r1):
+  fc = fold_field(sm, st.a); soff = g.loc_off[cei.r1]
+  if sz == 16 && (fc.kind == 1 || fc.kind == 3) && fc.off <= 504 && (fc.off & 7) == 0 && soff + 16 <= 512 && (soff & 7) == 0:
+   br = if fc.kind == 1: self_base(g, 0) else: pinned_read(g, fc.base)
+   if br == 0 { a64_expr.emit_val(g, fc.base, 0); br = 0 }
+   g.used_fp = true; g.a.ldp_off(16, 17, FP, soff as int); g.a.stp_off(16, 17, br, fc.off as int); return true
+  a64_expr.emit_addr(g, st.a); emit_copy_fp_src(g, 0, soff, sz); return true
+ false
+
+_load_str_regs(g *AGen, eid, rptr, rlen uint) bool uses alloc mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_STR:
+  ro = intern_ro(g, ex.s); a64_rt.emit_ro_addr(&g.a, rptr, ro)
+  if ex.s.len == 0: g.a.movz(rlen, 0, 0) else: g.a.mov_imm64(rlen, ex.s.len)
+  return true
+ if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL:
+  lid = ei.r1
+  if is_sp_param(g, lid) { ld_loc(g, rptr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, rlen, g.sp_len[lid], tys.T_U64); return true }
+  off = g.loc_off[lid]
+  if off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(rptr, rlen, FP, off as int); return true }
+  fp_addr(g, 14, off); g.a.ldp_off(rptr, rlen, 14, 0 as int); return true
+ false
+
+_is_simple_str(sm *tys.Sema, eid uint) bool:
+ k = sm.ctx.exprs[eid].kind
+ k == EK_STR || (k == EK_IDENT && sm.einfo[eid].rk == tys.RK_LOCAL)
+
+_emit_str_len(g *AGen, eid uint) uses alloc mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_STR { g.a.mov_imm64(0, ex.s.len); return }
+ if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL:
+  lid = ei.r1
+  if is_sp_param(g, lid) { ld_loc(g, 0, g.sp_len[lid], tys.T_U64); return }
+  ld64_fp(g, 0, g.loc_off[lid] + 8); return
+ a64_expr.emit_val(g, eid, 0); g.a.ldr_uoff(0, 0, 8, 8)
+
+/// Fast zero-temp `str` equality (`s == ""` -> len check; local/literal pairs -> direct `ldp` + `RT_STR_EQ`).
+emit_str_eq(g *AGen, op, lhs, rhs uint) uses alloc mem:
+ sm = g.sm; le = sm.ctx.exprs[lhs]; re = sm.ctx.exprs[rhs]
+ if re.kind == EK_STR && re.s.len == 0:
+  _emit_str_len(g, lhs); g.a.cmp_imm(0, 0); g.a.cset(0, if op == BO_EQ: CC_EQ else: CC_NE); return
+ if le.kind == EK_STR && le.s.len == 0:
+  _emit_str_len(g, rhs); g.a.cmp_imm(0, 0); g.a.cset(0, if op == BO_EQ: CC_EQ else: CC_NE); return
+ if _is_simple_str(sm, lhs) && _is_simple_str(sm, rhs):
+  _= _load_str_regs(g, lhs, 0, 1); _= _load_str_regs(g, rhs, 2, 3)
+ else:
+  ls = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, lhs, ls)
+  if _is_simple_str(sm, rhs) { _= _load_str_regs(g, rhs, 2, 3) }
+  else { rs = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, rhs, rs); if rs <= 504 && (rs & 7) == 0 { g.used_fp = true; g.a.ldp_off(2, 3, FP, rs as int) } else { fp_addr(g, 15, rs); g.a.ldp_off(2, 3, 15, 0 as int) } }
+  if ls <= 504 && (ls & 7) == 0 { g.used_fp = true; g.a.ldp_off(0, 1, FP, ls as int) } else { fp_addr(g, 14, ls); g.a.ldp_off(0, 1, 14, 0 as int) }
+ call_rt(g, a64_rt.RT_STR_EQ)
+ if op == BO_NE { g.a.cmp_imm(0, 0); g.a.cset(0, CC_EQ) }

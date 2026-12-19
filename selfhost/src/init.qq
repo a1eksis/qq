@@ -1,0 +1,71 @@
+/// Project scaffolding for `qq init <name>`.
+
+_valid_name(s str) bool:
+ if s.len == 0 || s.len > 64: return false
+ b0 = s[0]
+ if !(('a' <= b0 <= 'z') || ('A' <= b0 <= 'Z') || b0 == '_'): return false
+ for i in 1..s.len:
+  b = s[i]
+  if !(('a' <= b <= 'z') || ('A' <= b <= 'Z') || ('0' <= b <= '9') || b == '_' || b == '-'):
+   return false
+ true
+
+_fail2(msg str, arg str, rc int) int uses io:
+ io.eprint(msg)
+ io.eprintln(arg)
+ rc
+
+run_init(name str) int uses io alloc mem:
+ if !_valid_name(name):
+  return _fail2("qq init: bad name: ", name, 2)
+ sp = pool.pool_new()
+ src_dir = pool.join2(&sp, name, "/src")
+ toml_p = pool.join2(&sp, name, "/qq.toml")
+ main_p = pool.join2(&sp, name, "/src/main.qq")
+ if fs.exists(toml_p):
+  sp.close()
+  io.eprint("qq init: exists: ")
+  io.eprint(name)
+  io.eprintln("/qq.toml")
+  return 1
+ if !fs.exists(name):
+  ok = true
+  fs.make_dir(name) !_: ok = false
+  if !ok:
+   sp.close()
+   return _fail2("qq init: mkdir failed: ", name, 1)
+ if !fs.exists(src_dir):
+  ok = true
+  fs.make_dir(src_dir) !_: ok = false
+  if !ok:
+   sp.close()
+   io.eprint("qq init: mkdir failed: ")
+   io.eprint(name)
+   io.eprintln("/src")
+   return 1
+ sb = str.buf_with_cap(name.len + 64)
+ sb.push("name = \"")
+ sb.push(name)
+ sb.push("\"\nversion = \"0.1.0\"\nentry = \"src/main.qq\"\nsrc = \"src\"\n")
+ wok = true
+ fs.write_all(toml_p, sb.as_str()) !_: wok = false
+ sb.close()
+ if !wok:
+  sp.close()
+  io.eprint("qq init: write failed: ")
+  io.eprint(name)
+  io.eprintln("/qq.toml")
+  return 1
+ if !fs.exists(main_p):
+  mok = true
+  fs.write_all(main_p, "main() int uses io:\n io.println(\"hi\")\n 0 as int\n") !_: mok = false
+  if !mok:
+   sp.close()
+   io.eprint("qq init: write failed: ")
+   io.eprint(name)
+   io.eprintln("/src/main.qq")
+   return 1
+ sp.close()
+ io.print("init ")
+ io.println(name)
+ 0

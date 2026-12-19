@@ -1,0 +1,999 @@
+#!/usr/bin/env python3
+"""Multi-backend differential fuzzer for qq.
+
+Generates randomized valid qq programs exercising arithmetic, magic div/mod,
+shifted ALU, MADD/MSUB, CSEL, short-circuit &&/||, chained comparisons, tuples,
+destructuring, optional ?, enum methods, drop_val, f-strings, capturing closures,
+defer/use, catch, slices, Vec BCE, large struct copy/zero (LDP/STP), ISA ops,
+and interfaces — then compares exact stdout + exit code across:
+  1. stage0 (`target/release/qqc build -t native --release`)
+  2. selfhost `native --release`
+  3. selfhost `aarch64` (dev)
+  4. selfhost `aarch64 --release`
+  5. selfhost `interp`
+  6. selfhost `wasm32` (executed via Node.js; all batches incl. iface)
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STAGE0 = os.path.join(REPO, "target/release/qqc")
+SELFHOST = os.path.join(REPO, "bin/qq")
+STD_DIR = os.path.join(REPO, "std")
+
+WASM_RUNNER = r"""
+const fs = require('fs');
+const bytes = fs.readFileSync(process.argv[2]);
+if (!WebAssembly.validate(bytes)) { console.error('WASM_INVALID'); process.exit(2); }
+let mem, out = '';
+const env = {
+  print_str: (p, n) => { out += Buffer.from(mem.buffer, Number(p), Number(n)).toString() + '\n'; },
+  eprint_str: (p, n) => {},
+  print_u64: (v) => { out += BigInt.asUintN(64, v).toString() + '\n'; },
+  print_i64: (v) => { out += BigInt.asIntN(64, v).toString() + '\n'; },
+  print_f64: (v) => { out += Number(v).toString() + '\n'; },
+  exit: (c) => { process.stdout.write(out); process.exit(Number(BigInt.asUintN(8, c))); },
+  trap: (c) => { console.error('WASM_TRAP:' + c); process.exit(100 + Number(c)); },
+};
+WebAssembly.instantiate(bytes, { env }).then(({ instance }) => {
+  mem = instance.exports.memory;
+  instance.exports._start();
+  process.stdout.write(out);
+}).catch(e => { console.error(e); process.exit(3); });
+"""
+
+
+def gen_arith_fn(rng: random.Random, idx: int) -> str:
+    divs = [3, 5, 7, 9, 10, 11, 13, 17, 19, 31, 63, 100, 255, 1000, 65537]
+    muls = [3, 5, 7, 9, 10, 12, 15, 17, 33, 65]
+    a0 = rng.randint(1, 10**9)
+    b0 = rng.randint(1, 10**9)
+    c0 = rng.randint(1, 10**6)
+    lines = [
+        f"_fn_{idx}(seed uint) uint:",
+        f" a = seed ^ {a0}; b = (seed * {rng.choice(muls)}) + {b0}; c = {c0}",
+        f" s = (a as int) - ({rng.randint(1000, 999999)} as int)",
+        f" h = 0x9e3779b97f4a7c15",
+    ]
+    for _ in range(rng.randint(8, 14)):
+        kind = rng.randint(0, 11)
+        if kind == 0:  # magic udiv/urem
+            d = rng.choice(divs)
+            lines.append(f" h ^= (a / {d}) + (b % {d}) * {rng.choice(muls)}")
+        elif kind == 1:  # MADD / MSUB
+            lines.append(f" a = a * {rng.choice(muls)} + b; b = c - (a & 0xffff) * {rng.choice(muls)}; h ^= a + b")
+        elif kind == 2:  # shifted ALU (commutative + non-commutative)
+            sh = rng.choice([1, 2, 3, 5, 7, 13, 31, 32, 63])
+            op = rng.choice(["+", "|", "^", "&"])
+            if rng.random() < 0.5:
+                lines.append(f" h ^= b {op} (a << {sh}); a = (b >> {sh}) {op} a")
+            else:
+                lines.append(f" h ^= (a << {sh}) {op} b; b = a {op} (b >> {sh})")
+        elif kind == 3:  # signed div/rem + abs + CNEG/CSEL
+            d = rng.choice([3, 5, 7, 9, 10, 13, -3, -7, -10])
+            lines.append(f" s = (s / ({d} as int)) + (s % ({d} as int)) + (if s < (0 as int): -s else: s)")
+            lines.append(f" h ^= s as uint")
+        elif kind == 4:  # sub-word casts u8/i8/u16/i16/u32/i32
+            t1, t2 = rng.choice([("byte", "i8"), ("half", "i16"), ("word", "i32")])
+            lines.append(f" x1 = (a as {t1}) as uint; x2 = ((b as {t2}) as int) as uint; h ^= x1 * 31 + x2")
+        elif kind == 5:  # ISA builtins
+            lines.append(f" h ^= popcnt(a) + clz(a | 1) + ctz(b | 1) + (bswap32(a as word) as uint) + bswap64(b)")
+        elif kind == 6:  # CRC32
+            lines.append(f" cr = crc32_u64(crc32_u32(crc32_u8(a as word, b as byte), c as word), h); h ^= cr as uint")
+        elif kind == 7:  # max= / min=
+            lines.append(f" t = a & 0xfff; t max= (b & 0xfff); t min= (c & 0xfff); h ^= t")
+        elif kind == 8:  # chained cmp + short-circuit
+            lo = rng.randint(0, 50)
+            hi = lo + rng.randint(10, 200)
+            lines.append(f" m = a & 255; ok = {lo} <= m <= {hi}")
+            lines.append(f" if ok && (b & 3) != 0 || (c & 7) == 3: h += 17 else: h ^= 29")
+        elif kind == 9:  # float math
+            f1 = round(rng.uniform(0.5, 50.0), 2)
+            f2 = round(rng.uniform(0.5, 50.0), 2)
+            lines.append(f" fv = ((a & 1023) as f64) * {f1} + {f2}; fv2 = (fv as f32) as f64; h ^= (fv2 as uint) + (if fv > {f2}: 3 else: 5)")
+        elif kind == 10:  # small loop with CSEL + accum
+            n = rng.randint(4, 16)
+            lines.append(f" for i..{n}: h = (h * 3 + i) ^ (if (i & 1) == 0: a + i else: b - i)")
+        else:  # dynamic divisor (non-zero)
+            lines.append(f" dv = (b & 63) + 1; h ^= (a / dv) * 9 + (a % dv) * 5")
+    lines.append(" h")
+    return "\n".join(lines)
+
+
+def gen_short_circuit_fn(rng: random.Random, idx: int) -> str:
+    v1, v2, v3 = rng.randint(0, 1), rng.randint(0, 1), rng.randint(0, 1)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint:",
+        f" hits = 0",
+        f" bump = |ret bool| {{ hits = hits * 10 + (if ret: 2 else: 1); ret }}",
+        f" r1 = if bump({str(bool(v1)).lower()}) && bump({str(bool(v2)).lower()}) || bump({str(bool(v3)).lower()}): 11 else: 22",
+        f" r2 = if bump((seed & 1) != 0) || (bump((seed & 2) != 0) && bump((seed & 4) != 0)): 33 else: 44",
+        f" ch = (seed & 15) + 5",
+        f" r3 = if 5 <= ch < 12 && bump(true): 55 elif 12 <= ch <= 20 || bump(false): 66 else: 77",
+        f" hits * 1000 + r1 * 10 + r2 + r3",
+    ])
+
+
+def gen_tuple_opt_fn(rng: random.Random, idx: int) -> str:
+    k = rng.randint(2, 19)
+    lim = rng.randint(3, 12)
+    return "\n".join([
+        f"_opt_step_{idx}(x uint) ?(uint, uint):",
+        f" if (x % {lim}) == 0: return none",
+        f" (x * {k} + 1, x ^ 0x55aa)",
+        f"_opt_chain_{idx}(x uint) ?uint:",
+        f" a, b = _opt_step_{idx}(x)?",
+        f" c, d = _opt_step_{idx}((a + b) & 63)?",
+        f" a + b * 3 + c * 5 + d",
+        f"_fn_{idx}(seed uint) uint:",
+        f" acc = 0; x = seed & 31; y = (seed >> 5) & 31",
+        f" for i..12:",
+        f"  x, y = (y + i, x ^ (i * 3))",
+        f"  v = _opt_chain_{idx}(x + i) ?? (x * 7 + y)",
+        f"  acc = acc * 31 + v",
+        f" acc ^ x ^ (y << 3)",
+    ])
+
+
+def gen_enum_drop_fn(rng: random.Random, idx: int) -> str:
+    n = rng.randint(3, 8)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc mem:",
+        f" _drop_log = 1; acc = 1",
+        f" if true:",
+        f"  use v = vec.new<Track>()",
+        f"  use bs = vec.new<str.Buf>()",
+        f"  for i..{n}:",
+        f"   v.push(Track{{id=i + 1}})",
+        f"   bs.push(f\"t={{i + (seed & 7)}}\")",
+        f"   if i == {n // 2}:",
+        f"    e = Shape.Rect(i + 2, (seed & 7) + 1)",
+        f"    acc = acc * 13 + e.area()",
+        f"  e2 = Shape.Circle((seed & 15) + 1)",
+        f"  acc = acc * 17 + e2.area() + Shape.Dot.area()",
+        f"  for i..v.len: acc ^= v[i].id * 9 + bs[i].len",
+        f" acc ^ _drop_log",
+    ])
+
+
+def gen_closure_fstr_fn(rng: random.Random, idx: int) -> str:
+    mult = rng.choice([3, 5, 7, 9, 10])
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc:",
+        f" base = (seed & 0xff) + 1; acc = 0",
+        f" for i..6:",
+        f"  _call_u(|x| {{ acc += x * {mult} + base + i; acc }}, i + 1)",
+        f" outer = |a uint| {{ inner = |b uint| a * base + b + acc; inner(7) }}",
+        f" v = outer(4)",
+        f" use s = f\"v={{v}} h={{base:x}} c={{(65 + (seed & 15)):c}} ok={{(v & 1) == 0}}\"",
+        f" h = v ^ (s.len * 131)",
+        f" for b in s.as_str(): h = h * 33 ^ (b as uint)",
+        f" h",
+    ])
+
+
+def gen_struct_copy_bce_fn(rng: random.Random, idx: int) -> str:
+    # Exercise 24B, 64B, 112B, 144B struct copy/zero (LDP/STP paths) + Vec BCE + slices
+    n = rng.randint(8, 24)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc:",
+        f" b1 = Big96{{a=[seed, seed+1, seed+2, seed+3, seed+4, seed+5, seed+6, seed+7, seed+8, seed+9, seed+10, seed+11]}}",
+        f" b2 = b1; b3 Big96; b3 = b2",
+        f" use v = vec.with_cap<uint>({n})",
+        f" for i..{n}: v.push((seed + i * 17) ^ b3.a[i % 12])",
+        f" sum = 0",
+        f" for i..v.len: sum = sum * 5 + v[i]",
+        f" sl = b3.a[2..10]",
+        f" for x in sl: sum ^= x * 3",
+        f" o = b3.a?[seed & 15] ?? 999",
+        f" sum ^ o",
+    ])
+
+
+def gen_catch_defer_fn(rng: random.Random, idx: int) -> str:
+    mod = rng.randint(2, 5)
+    return "\n".join([
+        f"_may_fail_{idx}(x uint, log *uint) uint!e1|e2:",
+        f" defer {{ *log = *log * 7 + 1 }}",
+        f" if (x % {mod}) == 0: fail e1",
+        f" defer {{ *log = *log * 7 + 2 }}",
+        f" if (x % ({mod} + 1)) == 0: fail e2",
+        f" x * 11 + 3",
+        f"_fn_{idx}(seed uint) uint:",
+        f" log = 1; acc = 0",
+        f" for i..10:",
+        f"  r = _may_fail_{idx}(seed + i, &log) !e1 {{ acc += 101; 1 }} !e2 {{ acc += 202; 2 }}",
+        f"  acc = acc * 13 + r",
+        f" acc ^ log",
+    ])
+
+
+def gen_iface_fn(rng: random.Random, idx: int) -> str:
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint:",
+        f" a = AddBox{{k=(seed & 31) + 1}}; m = MulBox{{k=(seed & 7) + 2}}",
+        f" xs Eval[2] = [&a, &m]",
+        f" acc = seed & 255",
+        f" for i..6: acc = xs[i & 1].eval(acc + i)",
+        f" acc",
+    ])
+
+
+def gen_mem_streq_edge_fn(rng: random.Random, idx: int) -> str:
+    # Brutally test inline BI_MEMCPY (overlapping forward & backward) + BI_MEMZERO guard bytes + _emit_str_eq 0..70B + odd struct sizes
+    cp_len = rng.choice([1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 48])
+    zr_len = rng.choice([0, 1, 3, 7, 8, 15, 16, 24, 31, 32, 47, 63, 64, 96, 127, 128, 129])
+    sl_len = rng.choice([0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65])
+    diff_pos = rng.choice([0, max(0, sl_len // 2), max(0, sl_len - 1)])
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses mem:",
+        f" buf byte[160]",
+        f" for i..160: buf[i] = ((seed + i * 13 + 1) & 0xff) as byte",
+        f" // Overlapping forward memcpy (dst > src) and backward memcpy (dst < src)",
+        f" memcpy((&buf[5]) as *byte, (&buf[2]) as const *byte, {cp_len})",
+        f" memcpy((&buf[1]) as *byte, (&buf[4]) as const *byte, {cp_len})",
+        f" // Guarded memzero (verify surrounding guard bytes untouched)",
+        f" zbuf byte[160]",
+        f" for i..160: zbuf[i] = 0xa5 as byte",
+        f" memzero((&zbuf[11]) as *byte, {zr_len})",
+        f" // String equality at exact boundary length {sl_len}",
+        f" s1 byte[72]; s2 byte[72]",
+        f" for i..72 {{ b = ((seed + i * 7 + 3) & 0xff) as byte; s1[i] = b; s2[i] = b }}",
+        f" eq1 = (s1[0..{sl_len}] as str) == (s2[0..{sl_len}] as str)",
+        f" s2[{diff_pos}] ^= 1 as byte",
+        f" eq2 = (s1[0..{sl_len}] as str) == (s2[0..{sl_len}] as str)",
+        f" // Odd-sized struct copy (31B, 65B, 129B)",
+        f" o1 = Odd31{{d=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,seed as byte]}}",
+        f" o2 = o1; o3 Odd31; o3 = o2",
+        f" h = (if eq1: 11 else: 3) + (if eq2: 29 else: 7) + (o3.d[30] as uint)",
+        f" for i..160: h = h * 31 + (buf[i] as uint) + (zbuf[i] as uint) * 3",
+        f" h",
+    ])
+
+
+def gen_regspill_range_fn(rng: random.Random, idx: int) -> str:
+    # 16 live locals (force reg spill on a64) + signed/unsigned chained range checks + sub-word mul/madd + edge signed values
+    lo_s = rng.choice([-100, -10, -1, 0, 5])
+    hi_s = rng.choice([-5, 0, 10, 100, 127])
+    lo_u = rng.choice([0, 1, 48, 250])
+    hi_u = rng.choice([0, 10, 57, 255])
+    k1 = rng.choice([3, 5, 6, 9, 10, 12, 18, 20])
+    k2 = rng.choice([3, 5, 9, 10])
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint:",
+        f" v0 = seed + 1; v1 = seed * 3 + 2; v2 = seed ^ 0x1234; v3 = seed + 7",
+        f" v4 = v0 + v1; v5 = v2 ^ v3; v6 = v4 * {k1}; v7 = v5 * {k2}",
+        f" v8 = v0 * v1 + v2; v9 = v3 - v4 * {k2}; v10 = (v6 & 0xffff) * {k1} + v7",
+        f" v11 = ((v0 as i8) as int) * ({k1} as int) + ((v1 as i16) as int)",
+        f" v12 = ((v2 as i32) as int) - ((v3 as i8) as int) * ({k2} as int)",
+        f" v13 = (v4 as byte) as uint; v14 = (v5 as half) as uint; v15 = (v6 as word) as uint",
+        f" r = 0",
+        f" for i..12:",
+        f"  s = ((seed + i * 19) as i8) as int",
+        f"  u = ((seed + i * 23) & 255)",
+        f"  if ({lo_s} as int) <= s <= ({hi_s} as int): r += 101",
+        f"  if ({lo_s} as int) < s < ({hi_s} as int): r += 203",
+        f"  if {lo_u} <= u <= {hi_u}: r += 307",
+        f"  if {lo_u} <= u < {hi_u}: r += 409",
+        f"  v0 += v8 ^ i; v1 ^= v9 + i; v2 += v10 - i; v3 ^= (v11 as uint) + (v12 as uint)",
+        f" imin = (-9223372036854775807 as int) - (1 as int)",
+        f" q1 = imin / (-1 as int); r1 = imin % (-1 as int)",
+        f" h = r ^ v0 ^ v1 ^ v2 ^ v3 ^ v4 ^ v5 ^ v6 ^ v7 ^ v8 ^ v9 ^ v10 ^ (v11 as uint) ^ (v12 as uint) ^ v13 ^ v14 ^ v15 ^ (q1 as uint) ^ (r1 as uint)",
+        f" h",
+    ])
+
+
+def gen_w4_incl_match_fn(rng: random.Random, idx: int) -> str:
+    lo = rng.randint(1, 12)
+    hi = lo + rng.randint(4, 14)
+    br_at = rng.randint(lo + 2, hi)
+    sk_mod = rng.choice([2, 3, 4])
+    u_lo = rng.randint(10, 80)
+    u_hi = u_lo + rng.randint(20, 90)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint:",
+        f" h = 0x517cc1b727220a95",
+        f" // Inclusive 0..=0, empty 5..=2, u64::MAX-2..=u64::MAX, shorthand ..=",
+        f" s0 = 0; for i in 0..=0: s0 += i + 7",
+        f" s1 = 0; for i in 5..=2: s1 += i + 13",
+        f" s2 = 0; for i..=6: s2 = s2 * 3 + i + 1",
+        f" umax = 0xffff_ffff_ffff_ffff",
+        f" uc = 0; us = 0",
+        f" for i in (umax - 2)..=umax {{ uc++; us += (i - (umax - 2)) * 5 + 1 }}",
+        f" // Inclusive loop with defer + continue + break",
+        f" dcnt = 0; lsum = 0",
+        f" for i in {lo}..={hi}:",
+        f"  defer {{ dcnt = dcnt * 3 + i + 1 }}",
+        f"  if (i % {sk_mod}) == 0: continue",
+        f"  if i == {br_at}: break",
+        f"  lsum = lsum * 7 + i",
+        f" h ^= (s0 * 17) ^ (s1 * 29) ^ (s2 * 31) ^ (uc * 41) ^ (us * 43) ^ dcnt ^ lsum",
+        f" // Match range patterns: byte, uint, signed int (incl. i64::MIN, multi-range, empty)",
+        f" bs byte[8] = ['0', '9', 'a', 'Z', '_', '\\n', ' ', ((seed & 0xff) as byte)]",
+        f" for b in bs:",
+        f"  mc = match b:",
+        f"   '0'..='9' => 11",
+        f"   'a'..='z' | 'A'..='Z' | '_' => 22",
+        f"   0..32 => 33",
+        f"   10..=5 => 999",
+        f"   _ => 44",
+        f"  h = h * 31 + mc",
+        f" imin = (-9223372036854775807 as int) - (1 as int)",
+        f" svs int[9] = [imin, -1000 as int, -999 as int, -100 as int, -1 as int, 0 as int, 10 as int, 100 as int, ((seed as i16) as int)]",
+        f" for sv in svs:",
+        f"  ms = match sv:",
+        f"   -9223372036854775808..=-1000 => 101",
+        f"   -100..=-1 => 202",
+        f"   0..10 | 100..=150 => 303",
+        f"   10..100 => 404",
+        f"   10..=5 => 999",
+        f"   _ => 505",
+        f"  h = h * 37 ^ ms",
+        f" uvs uint[6] = [0, 99, 100, 199, 200, seed & 511]",
+        f" for uv in uvs:",
+        f"  mu = match uv:",
+        f"   100..200 => 19",
+        f"   {u_lo}..={u_hi} | 300..350 => 29",
+        f"   10..=5 => 999",
+        f"   _ => 39",
+        f"  h = h * 41 + mu",
+        f" h",
+    ])
+
+
+def gen_w4_vec_fstr_closures_fn(rng: random.Random, idx: int) -> str:
+    n = rng.randint(8, 16)
+    sl_lo = rng.randint(1, 3)
+    sl_hi = sl_lo + rng.randint(3, 5)
+    keep_lo = rng.randint(5, 25)
+    keep_hi = keep_lo + rng.randint(40, 120)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc:",
+        f" use v = vec.new<uint>()",
+        f" for i..{n}: v.push(((seed ^ (i * 2654435761)) & 255) * 16 + i)",
+        f" sum = 0; wsum = 0",
+        f" for x in v: sum += x",
+        f" for i, x in v: wsum += (i + 1) * x",
+        f" sl = v[{sl_lo}..{sl_hi}]",
+        f" for x in sl: sum ^= x * 5",
+        f" sl2 = v[..]",
+        f" sum ^= sl2[0] + sl2[sl2.len - 1] * 3",
+        f" // Vec.sort_by, find_by, any, all, retain with closures",
+        f" v.sort_by(|a, b| if *a < *b: -1 as int elif *a > *b: 1 as int else: 0 as int)",
+        f" target = v[{n // 2}]",
+        f" fi = v.find_by(|p| *p == target) ?? 999",
+        f" has_t = v.any(|p| *p == target)",
+        f" lo_v = {keep_lo} * 16; hi_v = {keep_hi} * 16",
+        f" v.retain(|p| *p >= lo_v && *p <= hi_v)",
+        f" ok_all = v.all(|p| *p >= lo_v && *p <= hi_v)",
+        f" // str.Buf iteration + slicing + extended f-string specs",
+        f" v0 = seed & 0xffff; v1 = (seed >> 8) & 0xff; v2 = seed & 31",
+        f" neg = -(((seed & 127) + 1) as int); pos = ((seed & 63) as int)",
+        f" use fb = f\"{{v0:X}}|{{v2:b}}|{{v1:02}}|{{v0:04x}}|{{seed:08X}}|{{v2:08b}}|{{pos:04}}|{{neg:04}}\"",
+        f" bsum = 0; bwsum = 0",
+        f" for c in fb: bsum = bsum * 33 ^ (c as uint)",
+        f" for i, c in fb: bwsum += (i + 1) * (c as uint)",
+        f" bsl str = fb[0..6]",
+        f" for c in bsl: bsum ^= (c as uint) * 17",
+        f" h = sum ^ wsum ^ (fi * 131) ^ (if has_t: 7 else: 13) ^ (if ok_all: 19 else: 23) ^ bsum ^ bwsum ^ (v.len * 97)",
+        f" for x in v: h = h * 31 + x",
+        f" h",
+    ])
+
+
+def gen_w5a_regpressure_fn(rng: random.Random, idx: int) -> str:
+    # 22 live locals across non-inlined function calls + inside loop with calls + disjoint non-call locals
+    k = rng.randint(3, 19)
+    iters = rng.randint(4, 7)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint:",
+        f" // Disjoint leaf-only prefix locals (non-call-crossing interval)",
+        f" p0 = seed ^ 0x1111; p1 = seed + 0x2222; p2 = p0 * 3 + p1; p3 = p2 ^ (p1 << 2)",
+        f" p4 = p3 + p0 * 5; p5 = p4 ^ p2; p6 = p5 + p1 * 7; p7 = p6 ^ p3",
+        f" pre = p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7",
+        f" // 22 simultaneously live locals crossing non-inlined calls inside and outside loop",
+        f" v0 = pre + 1; v1 = pre ^ 3; v2 = pre + 5; v3 = pre ^ 7",
+        f" v4 = pre + 11; v5 = pre ^ 13; v6 = pre + 17; v7 = pre ^ 19",
+        f" v8 = pre + 23; v9 = pre ^ 29; v10 = pre + 31; v11 = pre ^ 37",
+        f" v12 = pre + 41; v13 = pre ^ 43; v14 = pre + 47; v15 = pre ^ 53",
+        f" v16 = pre + 59; v17 = pre ^ 61; v18 = pre + 67; v19 = pre ^ 71",
+        f" v20 = pre + 73; v21 = pre ^ 79",
+        f" c0 = _mix2(v0, v1)",
+        f" for i..{iters}:",
+        f"  t = _mix2(v2 ^ i, v3 + {k})",
+        f"  v0 += t ^ v10; v1 ^= t + v11; v2 += v12 ^ i; v3 ^= v13 + i",
+        f"  v4 += v14 ^ t; v5 ^= v15 + t; v6 += v16 ^ i; v7 ^= v17 + i",
+        f"  v8 += v18 ^ t; v9 ^= v19 + t; v20 += v0 ^ v21; v21 ^= v1 + t",
+        f"  u = _mix2(v20, v21)",
+        f"  v10 ^= u + v4; v11 += u ^ v5; v12 ^= u + v6; v13 += u ^ v7",
+        f"  v14 ^= u + v8; v15 += u ^ v9; v16 ^= u + v2; v17 += u ^ v3",
+        f"  v18 ^= u + v0; v19 += u ^ v1",
+        f" // Disjoint leaf-only suffix locals after last call",
+        f" q0 = v0 + v1 + v2 + v3 + v4 + v5; q1 = v6 + v7 + v8 + v9 + v10 + v11",
+        f" q2 = v12 + v13 + v14 + v15 + v16 + v17; q3 = v18 + v19 + v20 + v21 + c0",
+        f" (q0 * 3 ^ q1 * 5) + (q2 * 7 ^ q3 * 11)",
+    ])
+
+
+def gen_w5a_sibtail_fn(rng: random.Random, idx: int) -> str:
+    n = rng.randint(6, 18)
+    fn_n = rng.randint(4, 14)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc mem:",
+        f" _drop_log = 1",
+        f" r1 = _sib_even({n}, seed & 0xff, (seed >> 8) & 15)",
+        f" r2 = _sib_fall_a({n}, seed & 63) !_ {{ 7777 }}",
+        f" r3 = _sib_fall_a({n} + 1, 0) !_ {{ 8888 }}",
+        f" dlog = 1",
+        f" r4 = _sib_defer_a(5, seed & 31, &dlog)",
+        f" r5 = _sib_use_a(5, seed & 31)",
+        f" r6 = _sib6_a(4, seed & 15, (seed >> 4) & 15, (seed >> 8) & 15, (seed >> 12) & 15, (seed >> 16) & 15)",
+        f" r7 = _fib_sw({fn_n})",
+        f" fb = FieldBox{{b=1 as byte, ib=-1 as i8, h=2 as half, ih=-2 as i16, w=3 as word, iw=-3 as i32, u=seed + 5, iu=seed as int}}",
+        f" r8 = fb.sib_tail_to_fn(seed & 31, (seed >> 5) & 31)",
+        f" use sb = f\"sp_{{seed:x}}\"",
+        f" r9 = _sib_sp_str(sb.as_str(), seed & 15)",
+        f" r10 = _sib_leaf_x2(seed & 15, (seed >> 4) & 15, (seed >> 8) & 15)",
+        f" r1 ^ (r2 * 3) ^ (r3 * 5) ^ (r4 * 7) ^ (dlog * 11) ^ (r5 * 13) ^ (_drop_log * 17) ^ (r6 * 19) ^ (r7 * 23) ^ (r8 * 29) ^ (r9 * 31) ^ (r10 * 37)",
+    ])
+
+
+def gen_w5a_str_slice_params_fn(rng: random.Random, idx: int) -> str:
+    k = rng.randint(1, 9)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc:",
+        f" use sb = f\"ab:{{seed:x}}:cd:{{(seed ^ 0x55):04x}}:ef\"",
+        f" s = sb.as_str()",
+        f" a uint[8] = [seed, seed + 3, seed ^ 9, seed * 5 + 1, seed + 17, seed ^ 0xff, seed + 41, seed * 3]",
+        f" sl = a[0..8]",
+        f" r1 = _sp_ro_str(s, {k})",
+        f" r2 = _sp_mut_str(s, {k})",
+        f" r3 = _sp_addr_str(s, {k})",
+        f" r4 = _sp_ro_slice(sl, {k})",
+        f" r5 = _sp_mut_slice(sl, {k})",
+        f" r6 = _sp_addr_slice(sl, {k})",
+        f" r1 ^ (r2 * 3) ^ (r3 * 5) ^ (r4 * 7) ^ (r5 * 11) ^ (r6 * 13)",
+    ])
+
+
+def gen_w5a_self_methods_fn(rng: random.Random, idx: int) -> str:
+    k = rng.randint(1, 25)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint:",
+        f" fb = FieldBox{{",
+        f"  b=(seed & 0xff) as byte, ib=((seed >> 3) as i8),",
+        f"  h=(seed & 0xffff) as half, ih=((seed >> 5) as i16),",
+        f"  w=(seed as word), iw=((seed ^ 0x80000001) as i32),",
+        f"  u=seed + 17, iu=((seed as int) - (500 as int))",
+        f" }}",
+        f" r1 = fb.mutate_leaf({k})",
+        f" r2 = fb.mutate_around_call({k} + 3)",
+        f" r3 = fb.addr_self({k} + 7)",
+        f" r1 ^ (r2 * 5) ^ (r3 * 11) ^ fb.u ^ (fb.iu as uint) ^ (fb.w as uint) ^ ((fb.iw as int) as uint) ^ (fb.b as uint) ^ ((fb.ib as int) as uint) ^ (fb.h as uint) ^ ((fb.ih as int) as uint)",
+    ])
+
+
+def gen_w5a_pair_mem_fn(rng: random.Random, idx: int) -> str:
+    k = rng.randint(1, 6)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses mem:",
+        f" a uint[24]; b uint[24]",
+        f" for i..24 {{ a[i] = seed * (i + 1) ^ (i * 0x9e37); b[i] = (seed + i * 19) ^ 0x55aa }}",
+        f" r1 = _pair_ldp_stp(a.ptr, b.ptr, {k})",
+        f" // Aliased / overlapping forward and backward sequential copy (same ptr + trust aliased dst==src)",
+        f" r2 = _pair_copy_self_fwd(a.ptr, {k})",
+        f" r3 = _pair_copy_self_bwd(b.ptr, {k})",
+        f" r4 = trust {{ _pair_copy_fwd(a.ptr, (a.ptr as uint) as const *uint, {k} + 1) }}",
+        f" r5 = trust {{ _pair_copy_bwd(b.ptr, (b.ptr as uint) as const *uint, {k} + 1) }}",
+        f" r6 = _pair_copy_disjoint(b.ptr, a.ptr, {k}, {k} + 2)",
+        f" r7 = _pair_pos_off_sumidx(a.ptr, b.ptr, {k}, 2)",
+        f" // Raw pointer fast slicing p[lo..lo+K], p[0..hi], p[3..hi] (try_fast_slice)",
+        f" r8 = _fast_ptr_slices(a.ptr, {k}, {k} + 5)",
+        f" h = r1 ^ (r2 * 3) ^ (r3 * 5) ^ (r4 * 7) ^ (r5 * 11) ^ (r6 * 13) ^ (r7 * 17) ^ (r8 * 19)",
+        f" for i..24: h = h * 31 + a[i] ^ (b[i] * 3)",
+        f" h",
+    ])
+
+
+def gen_w5a_neon_count_byte_fn(rng: random.Random, idx: int) -> str:
+    # Exercise try_neon_count_byte across all critical lengths incl. >255 and >4032 (8-bit lane & 63-chunk cap)
+    lens = [0, 1, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 300, 1000]
+    pick_len = rng.choice([256, 300, 1000, 4100])
+    target = rng.choice([0, 0x5a, 0xff])
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc mem:",
+        f" use buf = str.buf_with_cap({pick_len} + 16)",
+        f" // First: ALL bytes equal to 0x5a (stress >255 and >4032 8-bit lane accumulation!)",
+        f" for i..{pick_len}: buf.push_byte(0x5a as byte)",
+        f" p1 = buf.ptr as const *byte",
+        f" h = _neon_cnt_k5a(p1, 0, {pick_len}, 7)",
+        f" h = h * 31 + _neon_cnt_str(buf.as_str(), 0x5a as byte)",
+        f" // Second: mix of 0x00, 0x5a, 0xff, and pseudo-random bytes at every boundary length",
+        f" for i..{pick_len}:",
+        f"  v = (seed + i * 17) & 3",
+        f"  buf.ptr[i] = if v == 0: (0 as byte) elif v == 1: (0x5a as byte) elif v == 2: (0xff as byte) else: ((seed + i) & 0xff) as byte",
+        f" p2 = buf.ptr as const *byte",
+        f" ls uint[17] = [{', '.join(str(x) for x in lens)}]",
+        f" for ln in ls:",
+        f"  if ln <= {pick_len}:",
+        f"   h = h * 37 + _neon_cnt_k0(p2, 0, ln, 3)",
+        f"   h = h * 41 + _neon_cnt_k5a(p2, 0, ln, 0)",
+        f"   h = h * 43 + _neon_cnt_kff_lhs(p2, 0, ln, 11)",
+        f"   h = h * 47 + _neon_cnt_str(buf[0..ln], {target} as byte)",
+        f" // Non-zero lo and empty lo > hi",
+        f" h ^= _neon_cnt_k0(p2, 13, 256, 5) * 19",
+        f" h ^= _neon_cnt_k5a(p2, 200, 50, 99) * 23",
+        f" h",
+    ])
+
+
+def gen_w5a_ifjmp_madd_tst_catch_fn(rng: random.Random, idx: int) -> str:
+    m_log = rng.choice(["0xff", "0x5555555555555555", "0x0f0f0f0f0f0f0f0f", "0x80000000", "0x8000000000000000"])
+    m_non = rng.choice(["0x1234", "0xdead", "0x10101", "0x5a"])
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc mem:",
+        f" _drop_log = 1; h = 0x123456789abcdef0",
+        f" // 1. if cond: break/continue/return WITH and WITHOUT active defer/use (try_if_direct_jmp)",
+        f" dcnt = 0",
+        f" for i..12:",
+        f"  use tr = Track{{id=i + 1}}",
+        f"  defer {{ dcnt = dcnt * 3 + i + 1 }}",
+        f"  if (i & 3) == 1: continue",
+        f"  if i == 9: break",
+        f"  h += tr.id * 17",
+        f" for i..12:",
+        f"  if (i & 1) == 0: continue",
+        f"  if i > 8: break",
+        f"  h ^= i * 29",
+        f" h ^= _ret_with_defer(seed) ^ dcnt ^ _drop_log",
+        f" // 2. mul + add / sub (64-bit & 32-bit, signed & unsigned, a - b*c vs b*c - a, non-pinned LHS for try_fuse_madd)",
+        f" a = seed + 13; b = (seed ^ 0x55aa) + 7; c = (seed & 0xfff) + 3",
+        f" m1 = (a ^ 3) + (b * c); m2 = (a ^ 5) - (b * c); m3 = (b * c) - (a ^ 5)",
+        f" m4 = a + b * c; m5 = a - b * c; m6 = b * c - a",
+        f" m7 = ((a + 1) + (b * c)) - ((c ^ 7) - (a * b))",
+        f" sa = (a as int) - (100000 as int); sb = ((b & 0xffff) as int) - (500 as int); sc = ((c & 0xff) as int) - (40 as int)",
+        f" sm1 = (sa ^ (7 as int)) + (sb * sc); sm2 = (sa ^ (7 as int)) - (sb * sc); sm3 = (sb * sc) - (sa ^ (7 as int))",
+        f" wa = a as word; wb = b as word; wc = c as word",
+        f" wm1 = ((wa ^ (3 as word)) + (wb * wc)) as uint; wm2 = ((wa ^ (3 as word)) - (wb * wc)) as uint; wm3 = ((wb * wc) - (wa ^ (3 as word))) as uint",
+        f" ia = a as i32; ib = b as i32; ic = c as i32",
+        f" im1 = (((ia ^ (3 as i32)) + (ib * ic)) as int) as uint; im2 = (((ia ^ (3 as i32)) - (ib * ic)) as int) as uint; im3 = (((ib * ic) - (ia ^ (3 as i32))) as int) as uint",
+        f" h ^= m1 ^ (m2 * 3) ^ (m3 * 5) ^ (m4 * 7) ^ (m5 * 11) ^ (m6 * 13) ^ (m7 * 19)",
+        f" h ^= (sm1 as uint) ^ ((sm2 as uint) * 3) ^ ((sm3 as uint) * 5) ^ wm1 ^ (wm2 * 7) ^ (wm3 * 11) ^ im1 ^ (im2 * 13) ^ (im3 * 17)",
+        f" // 3. (x & mask) == 0 / != 0 for 8/32/64-bit, signed/unsigned, logical & non-logical & pinned-reg & call LHS (try_br_tst)",
+        f" mreg = (seed & 0xff0f) | 1; wsum = (wa + (0xffff0000 as word)); wmreg = (mreg as word)",
+        f" b8 = (seed & 0xff) as byte; ib8 = (seed as i8)",
+        f" if (a & {m_log}) == 0: h += 101 else: h += 103",
+        f" if (a & {m_log}) != 0: h += 107 else: h += 109",
+        f" if (a & {m_non}) == 0: h += 113 else: h += 127",
+        f" if (a & mreg) == 0: h += 131 else: h += 137",
+        f" if (((a + b) ^ (c * 3)) & mreg) != 0: h += 139 else: h += 149",
+        f" if (_mix2(a, b) & mreg) == 0: h += 151 else: h += 157",
+        f" if (wsum & (0x80000000 as word)) == (0 as word): h += 163 else: h += 167",
+        f" if (wsum & (0x1234 as word)) != (0 as word): h += 173 else: h += 179",
+        f" if ((~wsum) & wmreg) == (0 as word): h += 181 else: h += 183",
+        f" if (ia & (0x80000000 as i32)) == (0 as i32): h += 185 else: h += 191",
+        f" if (sa & (0x55 as int)) != (0 as int): h += 193 else: h += 197",
+        f" if (b8 & (0x5a as byte)) == (0 as byte): h += 199 else: h += 211",
+        f" if (ib8 & (0x40 as i8)) != (0 as i8): h += 223 else: h += 227",
+        f" // 4. Fallible calls with !_ wildcard catch (try_fast_catch)",
+        f" for i..6:",
+        f"  c1 = _fall_u(seed + i) !_ {{ 9001 + i }}",
+        f"  c2 = (_fall_i32(seed + i) !_ {{ -7 as i32 }}) as int",
+        f"  c3 = if (_fall_bool(seed + i) !_ {{ true }}): 31 else: 37",
+        f"  c4 = _fall_pair(seed + i) !_ {{ Pair2{{x=13 y=29}} }}",
+        f"  h = h * 31 ^ c1 ^ (c2 as uint) ^ c3 ^ (c4.x * 7 + c4.y)",
+        f" h",
+    ])
+
+
+PREAMBLE_COMMON = """import str; import vec
+mut _drop_log uint = 1
+struct Big96: a uint[12]
+struct Odd31: d byte[31]
+struct Pair2: x, y uint
+struct Track: id uint
+Track.close() uses mem: _drop_log = _drop_log * 31 + id
+enum Shape:
+ Dot
+ Circle(r uint)
+ Rect(w uint, h uint)
+Shape.area() uint:
+ match self:
+  Dot: 1
+  Circle(r): r * r * 3
+  Rect(w, h): w * h
+_call_u(f Fn(uint) uint, x uint) uint: f(x)
+
+// Non-inlined helper (3+ stmts) for call-crossing register pressure & TST tests
+_mix2(a, b uint) uint:
+ x = (a ^ 0x9e3779b97f4a7c15) * 3 + b
+ y = (x >> 13) ^ (b * 17 + 5)
+ z = (y * 0x100000001b3) ^ x
+ z + (a & 0xff)
+
+// Wave 5A: Sibling tail calls, fallible sibling tail calls, defer/use, 6-arg, shrinkwrap fib
+_sib_even(n, acc, k uint) uint:
+ if n == 0: return acc ^ k
+ t0 = acc + k; t1 = acc ^ n; t2 = t0 + t1; t3 = t2 ^ k; t4 = t3 + n; t5 = t4 ^ t0; t6 = t5 + t1
+ return _sib_odd(n - 1, t6, k + 1)
+_sib_odd(n, acc, k uint) uint:
+ if n == 0: return acc + k * 3
+ return _sib_even(n - 1, acc ^ (n * 7 + k), k + 2)
+
+_sib_fall_a(n, acc uint) uint!e1:
+ if n == 0:
+  if (acc & 3) == 0: fail e1
+  return acc + 11
+ return _sib_fall_b(n - 1, acc * 3 + n)?
+_sib_fall_b(n, acc uint) uint!e1:
+ if n == 0:
+  if (acc & 5) == 0: fail e1
+  return acc ^ 29
+ return _sib_fall_a(n - 1, acc + n * 5)?
+
+_sib_defer_a(n, acc uint, log *uint) uint:
+ defer { *log = *log * 5 + n + 1 }
+ if n == 0: return acc + 7
+ return _sib_even(n, acc, 3)
+
+_sib_use_a(n, acc uint) uint uses alloc mem:
+ use t = Track{id=n + 10}
+ if n == 0: return acc + t.id
+ return _sib_even(n, acc + t.id, 5)
+
+_sib6_a(a, b, c, d, e, f uint) uint:
+ if a == 0: return b + c * 3 + d * 5 + e * 7 + f * 11
+ return _sib6_b(a - 1, c + 1, d + 2, e + 3, f + 4, b + 5)
+_sib6_b(a, b, c, d, e, f uint) uint:
+ if a == 0: return b * 13 ^ c * 17 ^ d * 19 ^ e * 23 ^ f * 29
+ return _sib6_a(a - 1, f + 1, b + 2, c + 3, d + 4, e + 5)
+
+_fib_sw(n uint) uint:
+ if n <= 1: return n
+ _fib_sw(n - 1) + _fib_sw(n - 2)
+
+_sib_leaf_dst(x, y, z uint) uint: x * 3 + y * 5 + z * 7 + (x ^ y ^ z)
+_sib_leaf_x2(a, b, c uint) uint:
+ // 8 locals in a leaf function forces X2 register allocation before sibling tail call
+ t0 = a + 1; t1 = b + 2; t2 = c + 3; t3 = t0 ^ t1
+ t4 = t1 + t2; t5 = t2 ^ t3; t6 = t3 + t4; t7 = t4 ^ t5 ^ t6
+ return _sib_leaf_dst(t7, t6, t5)
+_sib_sp_dst(p const *byte, n, k uint) uint uses mem:
+ if n == 0: return k
+ (p[0] as uint) * 13 + n * 7 + k
+_sib_sp_str(s str, k uint) uint uses mem:
+ return _sib_sp_dst(s.ptr, s.len, k)
+
+// Wave 5A: str / []uint read-only vs reassigned vs addr-taken parameters
+_sp_ro_str(s str, k uint) uint:
+ h = s.len * 17 + k
+ for i..s.len: h = h * 31 + (s[i] as uint)
+ h ^ (if s.len > 2: (s[1] as uint) * 13 else: 0)
+_sp_mut_str(s str, k uint) uint:
+ h = s.len
+ if s.len > 3: s = s[2..s.len]
+ h = h * 33 + _mix2(s.len, k)
+ for i..s.len: h = h * 31 + (s[i] as uint)
+ h
+_sp_addr_str(s str, k uint) uint:
+ p = &s
+ h = (*p).len * 19 + k
+ for i..(*p).len: h = h * 29 + ((*p)[i] as uint)
+ h
+_sp_ro_slice(sl []uint, k uint) uint:
+ h = sl.len * 23 + k
+ for i..sl.len: h = h * 37 ^ sl[i]
+ h
+_sp_mut_slice(sl []uint, k uint) uint:
+ h = sl.len
+ if sl.len > 2: sl = sl[1..sl.len - 1]
+ h = h * 41 ^ _mix2(sl.len, k)
+ for i..sl.len: h = h * 43 + sl[i]
+ h
+_sp_addr_slice(sl []uint, k uint) uint:
+ p = &sl
+ h = (*p).len * 53 + k
+ for i..(*p).len: h = h * 59 ^ (*p)[i]
+ h
+
+// Wave 5A: Struct methods mutating self.field (self_reg + try_self_assign + try_self_incdec)
+struct FieldBox: b byte, ib i8, h half, ih i16, w word, iw i32, u uint, iu int
+FieldBox.bump_inner(d uint) uint:
+ u = u + d * 3 + 1
+ iu = iu - (d as int)
+ w = w + (d as word)
+ iw = iw - (d as i32)
+ u ^ (w as uint) ^ (iu as uint)
+FieldBox.mutate_leaf(k uint) uint:
+ b = (k & 0xff) as byte; b++; b++; b--
+ ib = (-2 as i8); ib++; ib++; ib--
+ h = (k as half); h++; h--
+ ih = (32767 as i16); ih++; ih--
+ w = (k as word); w++; w--
+ iw = (-1 as i32); iw++; iw--
+ u = u + k; u++; u--
+ iu = iu + (k as int); iu--; iu++
+ b = 0 as byte; b++
+ u ^ (b as uint) ^ ((ib as int) as uint) ^ (h as uint) ^ ((ih as int) as uint) ^ (w as uint) ^ ((iw as int) as uint) ^ (iu as uint)
+FieldBox.mutate_around_call(k uint) uint:
+ u = u ^ k; u++; b++; ib--; w++; iw--; h++; ih--; iu++
+ mid = self.bump_inner(k + 1)
+ self.u = self.u + mid; u++; b = (mid & 0xff) as byte; w = 0 as word; w++; iw--; iu--
+ mid ^ u ^ (w as uint) ^ (b as uint) ^ ((ib as int) as uint) ^ (iu as uint)
+FieldBox.addr_self(k uint) uint:
+ p = &self
+ (*p).u = (*p).u + k
+ (*p).w = (*p).w ^ (k as word)
+ (*p).u ^ ((*p).w as uint)
+FieldBox.sib_tail_to_fn(a, b uint) uint:
+ return _sib_leaf_dst(u, a, b)
+
+// Wave 5A: LDP/STP pair loads, stores, and alias-safe sequential copies (try_emit_pair_mem)
+_pair_pos_off_sumidx(a *uint, b *uint, s, i uint) uint uses mem:
+ v0 = a[(s + i) + 2]; v1 = a[(s + i) + 3]; v2 = a[(s + i) + 4]; v3 = a[(s + i) + 5]
+ b[(s + i) + 2] = v3; b[(s + i) + 3] = v2; b[(s + i) + 4] = v1; b[(s + i) + 5] = v0
+ v0 + v1 * 3 + v2 * 5 + v3 * 7
+_fast_ptr_slices(p const *uint, lo, hi uint) uint uses mem:
+ s1 = p[lo..lo + 4]
+ s2 = p[lo..hi]
+ s3 = p[0..hi]
+ s4 = p[3..hi]
+ h = s1.len + s2.len * 3 + s3.len * 5 + s4.len * 7
+ for x in s1: h = h * 31 + x
+ for x in s2: h = h * 37 ^ x
+ for x in s3: h += x
+ for x in s4: h ^= x * 3
+ h
+_pair_ldp_stp(a *uint, b *uint, k uint) uint uses mem:
+ // Pattern 1: ascending & descending loads
+ v0 = a[k + 0]; v1 = a[k + 1]; v2 = a[k + 2]; v3 = a[k + 3]
+ w0 = b[k + 3]; w1 = b[k + 2]; w2 = b[k + 1]; w3 = b[k + 0]
+ t0 = v0 ^ w0; t1 = v1 + w1; t2 = v2 ^ w2; t3 = v3 + w3
+ // Pattern 2: ascending, descending, and duplicate-offset stores
+ a[k + 0] = t0; a[k + 1] = t1; a[k + 2] = t2; a[k + 3] = t3
+ b[k + 3] = t0; b[k + 2] = t1; b[k + 1] = t2; b[k + 0] = t3
+ b[k + 1] = t3; b[k + 2] = t0; b[k + 1] = t2
+ t0 ^ (t1 * 3) ^ (t2 * 5) ^ (t3 * 7)
+_pair_copy_self_fwd(p *uint, k uint) uint uses mem:
+ p[k + 1] = p[k + 0]
+ p[k + 2] = p[k + 1]
+ p[k + 3] = p[k + 2]
+ p[k + 4] = p[k + 3]
+ p[k + 1] ^ p[k + 2] ^ p[k + 3] ^ p[k + 4]
+_pair_copy_self_bwd(p *uint, k uint) uint uses mem:
+ p[k + 0] = p[k + 1]
+ p[k + 1] = p[k + 2]
+ p[k + 2] = p[k + 3]
+ p[k + 3] = p[k + 4]
+ p[k + 0] ^ p[k + 1] ^ p[k + 2] ^ p[k + 3]
+_pair_copy_fwd(dst *uint, src const *uint, k uint) uint uses mem:
+ dst[k + 1] = src[k + 0]
+ dst[k + 2] = src[k + 1]
+ dst[k + 3] = src[k + 2]
+ dst[k + 4] = src[k + 3]
+ dst[k + 1] ^ dst[k + 2] ^ dst[k + 3] ^ dst[k + 4]
+_pair_copy_bwd(dst *uint, src const *uint, k uint) uint uses mem:
+ dst[k + 0] = src[k + 1]
+ dst[k + 1] = src[k + 2]
+ dst[k + 2] = src[k + 3]
+ dst[k + 3] = src[k + 4]
+ dst[k + 0] ^ dst[k + 1] ^ dst[k + 2] ^ dst[k + 3]
+_pair_copy_disjoint(dst *uint, src const *uint, d, s uint) uint uses mem:
+ dst[d + 0] = src[s + 0]
+ dst[d + 1] = src[s + 1]
+ dst[d + 2] = src[s + 2]
+ dst[d + 3] = src[s + 3]
+ dst[d + 0] + dst[d + 1] + dst[d + 2] + dst[d + 3]
+
+// Wave 5A: NEON byte counting (try_neon_count_byte) + str iteration
+_neon_cnt_k0(p const *byte, lo, hi, init uint) uint uses mem:
+ c = init
+ for i in lo..hi:
+  if p[i] == 0: c++
+ c
+_neon_cnt_k5a(p const *byte, lo, hi, init uint) uint uses mem:
+ c = init
+ for i in lo..hi:
+  if p[i] == 0x5a: c++
+ c
+_neon_cnt_kff_lhs(p const *byte, lo, hi, init uint) uint uses mem:
+ c = init
+ for i in lo..hi:
+  if 0xff == p[i]: c++
+ c
+_neon_cnt_str(s str, k byte) uint:
+ c = 0
+ for b in s:
+  if b == k: c++
+ c
+
+// Wave 5A: if-return with defer + fallible helpers for try_fast_catch
+_ret_with_defer(seed uint) uint uses alloc mem:
+ use tr = Track{id=(seed & 7) + 1}
+ defer { _drop_log = _drop_log * 11 + tr.id + (seed & 15) }
+ if (seed & 1) == 0: return (seed ^ 0x55) + tr.id
+ (seed + 99) ^ tr.id
+_fall_u(x uint) uint!e1|e2:
+ if (x % 3) == 0: fail e1
+ if (x % 5) == 0: fail e2
+ x * 7 + 13
+_fall_i32(x uint) i32!e1:
+ if (x % 2) == 0: fail e1
+ ((x as i32) - (50 as i32))
+_fall_bool(x uint) bool!e1:
+ if (x % 3) == 1: fail e1
+ (x & 1) == 0
+_fall_pair(x uint) Pair2!e1:
+ if (x % 2) == 1: fail e1
+ Pair2{x=x + 3 y=x * 5}
+"""
+
+PREAMBLE_IFACE = """iface Eval: eval(x uint) uint
+struct AddBox: k uint
+AddBox.eval(x uint) uint: x + k
+struct MulBox: k uint
+MulBox.eval(x uint) uint: x * k + 1
+"""
+
+
+def build_batch_program(seed: int, n_fns: int, with_iface: bool) -> str:
+    rng = random.Random(seed)
+    gens = [
+        gen_arith_fn,
+        gen_short_circuit_fn,
+        gen_tuple_opt_fn,
+        gen_enum_drop_fn,
+        gen_closure_fstr_fn,
+        gen_struct_copy_bce_fn,
+        gen_catch_defer_fn,
+        gen_mem_streq_edge_fn,
+        gen_regspill_range_fn,
+        gen_w4_incl_match_fn,
+        gen_w4_vec_fstr_closures_fn,
+        gen_w5a_regpressure_fn,
+        gen_w5a_sibtail_fn,
+        gen_w5a_str_slice_params_fn,
+        gen_w5a_self_methods_fn,
+        gen_w5a_pair_mem_fn,
+        gen_w5a_neon_count_byte_fn,
+        gen_w5a_ifjmp_madd_tst_catch_fn,
+    ]
+    order = list(gens)
+    rng.shuffle(order)
+    if with_iface:
+        order.insert(0, gen_iface_fn)
+    parts = [PREAMBLE_COMMON]
+    if with_iface:
+        parts.append(PREAMBLE_IFACE)
+    for i in range(n_fns):
+        g = order[i % len(order)] if i < len(order) else rng.choice(order)
+        parts.append(g(rng, i))
+    main_lines = ["main() uses alloc io mem:"]
+    for i in range(n_fns):
+        s_in = rng.randint(1, 0xffffffff)
+        main_lines.append(f" print_u(_fn_{i}({s_in}))")
+    parts.append("\n".join(main_lines) + "\n")
+    return "\n\n".join(parts)
+
+
+def run_cmd(cmd: list[str], env: dict[str, str], timeout: int = 30) -> tuple[int, str, str]:
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def run_batch(batch_idx: int, seed: int, n_fns: int, with_iface: bool, tmp_root: str, wasm_js: str, env: dict[str, str]) -> tuple[int, bool, str]:
+    bdir = os.path.join(tmp_root, f"b{batch_idx}")
+    os.makedirs(bdir, exist_ok=True)
+    src = build_batch_program(seed, n_fns, with_iface)
+    qq_path = os.path.join(bdir, "prog.qq")
+    with open(qq_path, "w") as f:
+        f.write(src)
+
+    results: dict[str, tuple[int, str, str]] = {}
+    targets: list[tuple[str, list[str], str | None]] = [
+        ("stage0", [STAGE0, "build", "-t", "native", "--release", qq_path, "-o", os.path.join(bdir, "s0")], os.path.join(bdir, "s0")),
+        ("native_rel", [SELFHOST, "build", "-t", "native", "--release", qq_path, "-o", os.path.join(bdir, "nat")], os.path.join(bdir, "nat")),
+        ("a64_dev", [SELFHOST, "build", "-t", "aarch64", qq_path, "-o", os.path.join(bdir, "a64d")], os.path.join(bdir, "a64d")),
+        ("a64_rel", [SELFHOST, "build", "-t", "aarch64", "--release", qq_path, "-o", os.path.join(bdir, "a64r")], os.path.join(bdir, "a64r")),
+    ]
+    for name, bcmd, exe in targets:
+        rc, out, err = run_cmd(bcmd, env)
+        if rc != 0:
+            return batch_idx, False, f"batch {batch_idx} (seed={seed}): {name} build failed ({rc}):\n{out}{err}\nprog={qq_path}"
+        rc2, out2, err2 = run_cmd([exe], env)
+        results[name] = (rc2, out2, err2)
+
+    # Interp
+    rc_i, out_i, err_i = run_cmd([SELFHOST, "run", "-t", "interp", qq_path], env)
+    results["interp"] = (rc_i, out_i, err_i)
+
+    # WASM32 (all batches incl. iface)
+    wpath = os.path.join(bdir, "prog.wasm")
+    rc_wb, out_wb, err_wb = run_cmd([SELFHOST, "build", "-t", "wasm32", qq_path, "-o", wpath], env)
+    if rc_wb != 0:
+        return batch_idx, False, f"batch {batch_idx} (seed={seed}): wasm32 build failed ({rc_wb}):\n{out_wb}{err_wb}\nprog={qq_path}"
+    rc_w, out_w, err_w = run_cmd(["node", wasm_js, wpath], env)
+    results["wasm32"] = (rc_w, out_w, err_w)
+
+    ref = results["stage0"]
+    if ref[0] != 0:
+        return batch_idx, False, f"batch {batch_idx} (seed={seed}): stage0 runtime failed rc={ref[0]}:\n{ref[2]}\nprog={qq_path}"
+    mismatches = []
+    for name, res in results.items():
+        if res[0] != ref[0] or res[1] != ref[1]:
+            mismatches.append(f"  {name}: rc={res[0]} (ref={ref[0]}) err={res[2]!r}")
+            r_lines = ref[1].splitlines()
+            t_lines = res[1].splitlines()
+            for li in range(max(len(r_lines), len(t_lines))):
+                rl = r_lines[li] if li < len(r_lines) else "<EOF>"
+                tl = t_lines[li] if li < len(t_lines) else "<EOF>"
+                if rl != tl:
+                    mismatches.append(f"    first diff at _fn_{li}: ref={rl} vs {name}={tl}")
+                    break
+    if mismatches:
+        dump = f"/tmp/qq_diff_fuzz_fail_b{batch_idx}_s{seed}.qq"
+        shutil.copyfile(qq_path, dump)
+        return batch_idx, False, f"batch {batch_idx} (seed={seed}) MISMATCH (saved {dump}):\n" + "\n".join(mismatches)
+    shutil.rmtree(bdir, ignore_errors=True)
+    return batch_idx, True, ""
+
+
+def main() -> int:
+    global SELFHOST
+    ap = argparse.ArgumentParser(description="Multi-backend differential fuzzer for qq")
+    ap.add_argument("--qq", default=SELFHOST, help="Path to selfhost qq binary (default bin/qq)")
+    ap.add_argument("--batches", type=int, default=64, help="Number of randomized batch programs (default 64)")
+    ap.add_argument("--fns", type=int, default=16, help="Functions per batch program (default 16 -> 1024 fns total)")
+    ap.add_argument("--seed", type=int, default=20261219, help="Base PRNG seed")
+    ap.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
+    args = ap.parse_args()
+    SELFHOST = os.path.abspath(args.qq)
+
+    env = os.environ.copy()
+    env["QQ_STD"] = STD_DIR
+    tmp_root = tempfile.mkdtemp(prefix="qq_dfuzz_")
+    wasm_js = os.path.join(tmp_root, "run_wasm.js")
+    with open(wasm_js, "w") as f:
+        f.write(WASM_RUNNER)
+
+    t0 = time.monotonic()
+    ok_n = 0
+    fail_msgs: list[str] = []
+    try:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = [
+                pool.submit(run_batch, i, args.seed + i * 7919, args.fns, (i % 4 == 3), tmp_root, wasm_js, env)
+                for i in range(args.batches)
+            ]
+            for fut in as_completed(futs):
+                _, ok, msg = fut.result()
+                if ok:
+                    ok_n += 1
+                else:
+                    fail_msgs.append(msg)
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+    dt = time.monotonic() - t0
+    total_fns = args.batches * args.fns
+    iface_batches = sum(1 for i in range(args.batches) if i % 4 == 3)
+    print(
+        f"diff_fuzz: {ok_n}/{args.batches} batches ({total_fns} fns: {args.batches}x6-backend incl. wasm32 + "
+        f"{iface_batches} iface batches) — {len(fail_msgs)} mismatches in {dt:.2f}s"
+    )
+    for m in fail_msgs[:10]:
+        print(m)
+    return 0 if not fail_msgs else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

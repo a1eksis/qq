@@ -1,0 +1,64 @@
+/// Bare-metal ARM64 PL011 UART0 kernel for the QEMU `virt` machine.
+///
+/// Build (freestanding flat binary, Stage 0 or self-hosted `qq`):
+///   qq build --freestanding --stack-limit 4096 -t aarch64-raw -o kernel.bin examples/kernel_a64.qq
+///
+/// Boot on QEMU (not run locally; verified structurally + via `objdump -d`):
+///   qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
+///
+/// QEMU `virt` PL011 UART0 registers (base 0x0900_0000):
+///   +0x00  UARTDR  Data register (bits [7:0] = TX/RX byte)
+///   +0x18  UARTFR  Flag register (bit 5 = TXFF, bit 3 = BUSY)
+///   +0x30  UARTCR  Control register (UARTEN | TXE | RXE = 0x0301)
+
+const UART_DR   uint = 0x0900_0000
+const UART_FR   uint = 0x0900_0018
+const UART_CR   uint = 0x0900_0030
+const FR_TXFF   word = 0x20
+const FR_BUSY   word = 0x08
+const CR_ENABLE word = 0x0301
+
+// Architectural AArch64 encodings emitted via `asm_u32`.
+const INSN_NOP    word = 0xd503201f // nop
+const INSN_WFI    word = 0xd503207f // wfi
+const INSN_DSB_SY word = 0xd5033f9f // dsb sy
+const INSN_ISB    word = 0xd5033fdf // isb
+
+_mmio_read(addr uint) word uses mem mmio:
+ load(addr as const *word)
+
+_mmio_write(addr uint,v word) uses mem mmio:
+ store(addr as *word,v)
+
+_barrier() uses mmio:
+ asm_u32(INSN_DSB_SY)
+ asm_u32(INSN_ISB)
+
+uart_init() uses mem mmio:
+ _mmio_write(UART_CR,0)
+ _barrier()
+ _mmio_write(UART_CR,CR_ENABLE)
+ _barrier()
+
+uart_putc(b byte) uses mem mmio:
+ while (_mmio_read(UART_FR)&FR_TXFF)!=0:
+  asm_u32(INSN_NOP)
+ _mmio_write(UART_DR,b as word)
+
+uart_puts(s str) uses mem mmio:
+ for b in s: uart_putc(b)
+
+uart_flush() uses mem mmio:
+ while (_mmio_read(UART_FR)&FR_BUSY)!=0:
+  asm_u32(INSN_NOP)
+
+halt() uses mmio:
+ _barrier()
+ while true:
+  asm_u32(INSN_WFI)
+
+main() uses mem mmio:
+ uart_init()
+ uart_puts("qq-os: hello PL011\r\n")
+ uart_flush()
+ halt()

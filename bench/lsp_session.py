@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Exercise qq lsp over framed stdio. Add --bench for median request latency."""
+import argparse
+import json
+import os
+from pathlib import Path
+import select
+import statistics
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+URI = "file:///tmp/qq%20editor.qq"
+
+
+def units(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def span(line, start, end):
+    return {"start": {"line": line, "character": start}, "end": {"line": line, "character": end}}
+
+
+class Client:
+    def __init__(self, proc):
+        self.proc = proc
+        self.pending = bytearray()
+        self.request = 0
+
+    def write(self, body):
+        self.proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        self.proc.stdin.flush()
+
+    def send(self, method, params, req=None, escaped=False):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if req is not None:
+            msg["id"] = req
+        self.write(json.dumps(msg, ensure_ascii=escaped, separators=(",", ":")).encode())
+
+    def receive(self):
+        def read():
+            out = self.proc.stdout
+            assert select.select([out], [], [], 10)[0], "LSP timeout"
+            data = os.read(out.fileno(), 65536)
+            assert data, self.proc.poll()
+            self.pending.extend(data)
+
+        while b"\r\n\r\n" not in self.pending:
+            read()
+        head, _, rest = self.pending.partition(b"\r\n\r\n")
+        assert head.startswith(b"Content-Length: "), head
+        n = int(head.split(b":", 1)[1])
+        self.pending = rest
+        while len(self.pending) < n:
+            read()
+        result = json.loads(self.pending[:n])
+        del self.pending[:n]
+        assert result["jsonrpc"] == "2.0"
+        return result
+
+    def call(self, method, params):
+        self.request += 1
+        self.send(method, params, self.request)
+        reply = self.receive()
+        assert reply.get("id") == self.request, reply
+        return reply["result"]
+
+    def edit(self, kind, text="", v=None, uri=URI, escaped=False):
+        doc = {"uri": uri}
+        if v is not None and kind in ("Open", "Change"):
+            doc["version"] = v
+        args = {"textDocument": doc}
+        if kind == "Open":
+            doc.update(languageId="qq", text=text)
+        elif kind == "Change":
+            args["contentChanges"] = [{"text": text}]
+        elif kind == "Save" and text:
+            args["text"] = text
+        self.send("textDocument/did" + kind, args, escaped=escaped)
+        msg = self.receive()
+        assert msg["method"] == "textDocument/publishDiagnostics"
+        data = msg["params"]
+        assert data["uri"] == uri and data.get("version") == v, data
+        return data["diagnostics"]
+
+    def hover(self, line, ch, uri=URI):
+        args = {"textDocument": {"uri": uri}, "position": {"line": line, "character": ch}}
+        hit = self.call("textDocument/hover", args)
+        return hit["contents"]["value"] if hit else None
+
+    def fmt(self, uri=URI):
+        return self.call("textDocument/formatting", {"textDocument": {"uri": uri},
+                                                     "options": {"tabSize": 2, "insertSpaces": True}})
+
+
+def check(c):
+    line = ' _="é中🙂e\u0301"; _=foo(); _=missing_name'
+    src = "/// Returns one.\nfoo() uint: 1\nmain():\n" + line
+    bad = units(line.split("missing_name")[0])
+    col = units(line.split("foo")[0])
+    errors = c.edit("Open", src, 1)
+    assert len(errors) == 1 and errors[0]["code"] == "E108", errors
+    assert errors[0]["range"] == span(3, bad, bad + len("missing_name")), errors
+    assert c.edit("Change", src, 2, escaped=True) == c.edit("Save", v=2) == errors
+    for i in range(3):
+        tip = c.hover(3, col + i)
+        assert "foo() uint" in tip and "Returns one." in tip
+    for ch in (-1, 0.5, units(line.split("🙂")[0]) + 1, units(line), 999999):
+        assert c.hover(3, ch) is None, ch
+    assert c.fmt()[0]["range"]["end"] == {"line": 3, "character": units(line)}
+
+    # Invalid or stale notifications must not replace the current revision.
+    def change(v, text):
+        return {"textDocument": {"uri": URI, "version": v}, "contentChanges": [{"text": text}]}
+
+    for v in (1, 2, "5", 3.5, 2**31):
+        c.send("textDocument/didChange", change(v, "main(): _=0"))
+    c.send("textDocument/didChange", change(3, "\ud800"), escaped=True)
+    raw = {"jsonrpc": "2.0", "method": "textDocument/didChange", "params": change(3, "INVALID")}
+    c.write(json.dumps(raw).encode().replace(b"INVALID", b"\xff"))
+    partial = change(3, "x")
+    partial["contentChanges"][0]["range"] = span(1, 0, 3)
+    c.send("textDocument/didChange", partial)
+    assert "foo() uint" in c.hover(3, col)
+    assert c.edit("Save", v=2) == errors
+
+    for v, (text, code, end) in enumerate((("main(): _=🙂", "E006", 12), ("main(): _=", "E010", 10)), 3):
+        diag = c.edit("Change", text, v, escaped=True)[0]
+        assert diag["code"] == code and diag["range"] == span(0, 10, end), diag
+        assert not c.fmt()
+    clean = 'foo() uint: 1\nmain():\n _="foo"\n _=foo() // foo\n'
+    assert not c.edit("Change", clean, 5)
+    assert c.hover(2, 4) is None and c.hover(3, 12) is None
+    assert "foo() uint" in c.hover(3, 4)
+    expr = 'import std/str\nfoo() uint: 1\nmain() uses alloc:\n use t=f"foo {foo()}"'
+    multi = change(6, "main(): _=wrong")
+    multi["contentChanges"].append({"extra": [1, {}], "text": expr})
+    req = {"jsonrpc": "2.0", "method": "textDocument/didChange", "params": multi}
+    c.write(json.dumps(req, indent=2).replace('"text":', '"\\u0074ext":').encode())
+    assert c.receive()["params"] == {"uri": URI, "version": 6, "diagnostics": []}
+    assert c.hover(3, 9) is None and "foo() uint" in c.hover(3, 14)
+    assert not c.edit("Save", clean, 6)
+    assert "foo() uint" in c.hover(3, 4)
+    other = "file:///tmp/other/qq%20editor.qq"
+    assert not c.edit("Open", clean.replace("foo", "bar"), -2, other)
+    assert not c.edit("Close")
+    assert c.hover(0, 1) is None and not c.fmt()
+    assert "bar() uint" in c.hover(0, 1, other)
+    assert not c.edit("Open", "iface Writer: feed(x uint) uint\nmain(): _=1\n", 0)
+    assert "iface Writer" in c.hover(0, 6)
+    assert "bar() uint" in c.hover(0, 1, other)
+    assert not c.edit("Close", uri=other)
+    assert not c.edit("Close")
+
+    for eol in ("\n", "\r\n", "\r"):
+        text = eol.join(["foo() uint: 1", "main(): _=foo()", ""])
+        assert not c.edit("Open", text)
+        assert "foo() uint" in c.hover(1, 10)
+        assert c.fmt()[0]["range"]["end"] == {"line": 2, "character": 0}
+        assert not c.edit("Close")
+    assert not c.edit("Open", "")
+    assert c.fmt()[0]["range"] == span(0, 0, 0)
+    assert not c.edit("Close")
+
+
+def benchmark(c, n):
+    src = "".join(f"f{i:04d}(x uint) uint: x+{i}\n" for i in range(800)) + "main(): _=f0001(1)\n"
+    changed = src.replace("x+500", "x+900", 1)
+    assert not c.edit("Open", src)
+    for cmd in ("hover", "save", "change"):
+        times = []
+        for i in range(n):
+            start = time.perf_counter_ns()
+            if cmd == "hover":
+                assert "uint" in c.hover(799 - i % 3, 1)
+            elif cmd == "save":
+                assert not c.edit("Save")
+            else:
+                assert not c.edit("Change", src if i % 2 else changed)
+            times.append(time.perf_counter_ns() - start)
+        print(json.dumps({"command": cmd, "requests": n, "median_ns": statistics.median(times)}))
+
+
+def run(qq, n):
+    env = dict(os.environ, QQ_STD=str(ROOT / "std"))
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen([qq, "lsp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+        try:
+            c = Client(proc)
+            caps = c.call("initialize", {"capabilities": {}})["capabilities"]
+            assert caps["textDocumentSync"] == 1 and caps.get("positionEncoding", "utf-16") == "utf-16"
+            c.send("initialized", {})
+            check(c)
+            print("LSP session checks passed", flush=True)
+            if n:
+                benchmark(c, n)
+            assert c.call("shutdown", None) is None
+            c.send("exit", None)
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0 and not c.pending and not proc.stdout.read()
+            err.seek(0)
+            assert not err.read(500)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--bench", action="store_true")
+    parser.add_argument("-n", type=int, default=15)
+    args = parser.parse_args()
+    if args.n < 1:
+        parser.error("choose at least one request")
+    run(args.qq.resolve(), args.n if args.bench else 0)

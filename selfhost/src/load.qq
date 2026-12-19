@@ -1,0 +1,458 @@
+/// Manifest discovery (`qq.toml`), hardened BFS module loader, dir cache, and locked-pkg resolution.
+
+import ast.*; import pkg_cache.*; import pool.*
+struct Manifest: found bool, err,root, entry, src_dir, std_dir str
+
+_ST_NONE = 0; _ST_OK = 1; _ST_ERR = 2
+
+struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, lists Vec<fs.DirList>, canons Vec<str>, dp Pool }
+
+struct PkgInfo: name str, src_dir str, src_canon str, lock_idx uint
+
+struct PkgState:
+ root str
+ probed,has_lock,loaded bool
+ err str
+ pkgs Vec<pkg_lock.LockedPkg>
+ pkg_map,res_map map.StrMap // name -> 1 (cached miss), resolved_idx + 2
+ resolved Vec<PkgInfo>
+ pp Pool
+
+struct QMod: path str, canon str, forced str, pkg_root str, pkg_canon str, pkg_idx uint, in_std bool
+struct ImpRes: st uint, item QMod
+struct AccRes: st uint, canon str
+struct Scope:
+ dirs,roots *Vec<str>; sdir,sdir_c str; err Buf
+ dc *DirCache; ps *PkgState; seen *map.StrMap
+
+_empty_qm() QMod: QMod{pkg_idx=NO}
+_res_none() ImpRes: ImpRes{st=_ST_NONE item=_empty_qm()}
+_res_err() ImpRes: ImpRes{st=_ST_ERR item=_empty_qm()}
+_res_seen() ImpRes: ImpRes{st=_ST_OK item=_empty_qm()}
+// SAFETY: Caller guarantees the slice lives in `lsp` or `ctx.sp`/`ctx.files`, which outlive `Scope` and `q`.
+_lstr(a, n uint) str: trust { (a as const *byte)[0..n] as str }
+
+Scope.reject(a,b str,c str="") uses alloc:
+ err.push(a); err.push(b); err.push(c)
+
+load_error(ctx *Ctx,msg str) bool uses alloc mem io:
+ err_code(ctx,"E001",NO,1,1,ctx.sp.dup(msg))
+ false
+
+/// Fast join of an already-normalized directory and `stem + ".qq"` without `norm_path`.
+_join_qq(sp *Pool, dir str, stem str) str uses alloc mem:
+ if dir.len == 0 || dir == ".": return join2(sp, stem, ".qq")
+ if dir[dir.len - 1] == '/': return join3(sp, dir, stem, ".qq")
+ n = dir.len + stem.len + 4
+ p = sp.alloc_bytes(n)
+ memcpy(p, dir.ptr, dir.len); p[dir.len] = '/'
+ if stem.len > 0: memcpy((p as uint + dir.len + 1) as *byte, stem.ptr, stem.len)
+ memcpy((p as uint + dir.len + 1 + stem.len) as *byte, ".qq".ptr, 3)
+ p[0..n] as str
+
+_push_dir(dirs *Vec<str>, d str) uses alloc:
+ if d.len == 0: return
+ for i..dirs.len { if dirs[i] == d { return } }
+ dirs.push(d)
+
+_has_dir(dirs *Vec<str>, d str) bool:
+ for i..dirs.len { if dirs[i] == d { return true } }
+ false
+
+// --- Manifest discovery & parsing ---
+
+discover_manifest(sp *Pool, start str) Manifest uses alloc mem io:
+ dir = norm_path(sp, start)
+ for _d..32:
+  cand = join_raw(sp, dir, "qq.toml")
+  k = fs.path_kind(cand)
+  if k == fs.PK_LINK: return Manifest{err=join2(sp,"qqc: symlinked manifest rejected: ", cand)}
+  if k == fs.PK_FILE:
+   rok = true
+   text = fs.read_all(cand) !_ { rok = false; "" }
+   if rok:
+    m = if text.len > 0: _parse_manifest(sp, dir, text) else: Manifest{}
+    free_str(text)
+    if m.found || m.err.len>0: return m
+   else: return Manifest{err=join2(sp,"qqc: cannot read ", cand)}
+  if dir == "/" || dir == ".": break
+  nd = str.path_dir(dir)
+  if nd == dir: break
+  dir = nd
+ Manifest{}
+
+_check_mf_rel(sp *Pool, root str, rc str, key str, v str, err *str) str uses io alloc mem:
+ if !is_safe_rel_path(v) { *err=join3(sp,"qqc: qq.toml: invalid ", key, " path"); return "" }
+ _cur = root; _i = 0
+ while _i < v.len:
+  _j = _i
+  while _j < v.len && v[_j] != '/': _j++
+  if _j > _i { _cur = join_raw(sp, _cur, v[_i.._j]); if fs.path_kind(_cur) == fs.PK_LINK { *err=join3(sp,"qqc: qq.toml: symlinked ", key, " rejected"); return "" } }
+  _i = _j + 1
+ jp = path_join(sp, root, v); k = fs.path_kind(jp)
+ chk_p = jp
+ while k == fs.PK_MISSING:
+  par = str.path_dir(chk_p)
+  if par == chk_p: break
+  chk_p = par; k = fs.path_kind(chk_p)
+ c = pkg_cache.canon(sp, chk_p)
+ if c.len == 0 || !path_within(c, rc) { *err=join3(sp,"qqc: qq.toml: ", key, " escapes project root"); return "" }
+ jp
+
+_parse_manifest(sp *Pool, root str, text str) Manifest uses alloc mem io:
+ entry = "src/main.qq"; sdir = "src"; raw_std = ""; in_root = true; i = 0
+ while i < text.len:
+  ls = i
+  while i < text.len && text[i] != '\n': i++
+  le = i; if i < text.len: i++
+  line = str.trim(pkg_manifest.strip_comment(text[ls..le]))
+  if line.len == 0: continue
+  if line[0] == '[' { in_root = false; continue }
+  if !in_root: continue
+  if eq = pkg_manifest.find_eq(line):
+   ko = true; vo = true
+   k = pkg_manifest.unquote_checked(sp, line[0..eq], &ko)
+   v = pkg_manifest.unquote_checked(sp, line[eq + 1..line.len], &vo)
+   if !ko || !vo: return Manifest{err=join2(sp,"qqc: qq.toml: bad string escape in ", k)}
+   if k == "entry" && v.len > 0: entry = v
+   elif (k == "src" || k == "src_dir") && v.len > 0: sdir = v
+   elif k == "std" && v.len > 0: raw_std = v
+ rc = pkg_cache.canon(sp, root)
+ if rc.len == 0: return Manifest{err=join2(sp,"qqc: cannot resolve ", root)}
+ err=""
+ ep = _check_mf_rel(sp, root, rc, "entry", entry, &err)
+ if ep.len == 0: return Manifest{err=err}
+ sd = _check_mf_rel(sp, root, rc, "src", sdir, &err)
+ if sd.len == 0: return Manifest{err=err}
+ stdd = ""
+ if raw_std.len > 0:
+  stdd = _check_mf_rel(sp, root, rc, "std", raw_std, &err)
+  if stdd.len == 0: return Manifest{err=err}
+ Manifest{found=true root=root entry=ep src_dir=sd std_dir=stdd}
+
+find_trusted_std_dir(sp *Pool) str uses alloc mem io:
+ if ep = os.env("QQ_STD"):
+  if fs.is_dir(ep): return norm_path(sp, ep)
+ if os.argc() > 0:
+  a0 = os.argv(0)
+  if str.contains(a0, "/"):
+   ec = pkg_cache.canon(sp, a0)
+   if ec.len > 0:
+    ed = str.path_dir(ec); rels = ["../std", "../../std", "../../../std", "../share/qq/std"]
+    for r in rels:
+     c = path_join(sp, ed, r); if fs.is_dir(c) { return c }
+ ""
+
+find_std_dir(sp *Pool, mf Manifest) str uses alloc mem io:
+ td = find_trusted_std_dir(sp); if td.len > 0: return td
+ if mf.found:
+  if mf.std_dir.len > 0 && fs.is_dir(mf.std_dir): return mf.std_dir
+  lc = join_raw(sp, mf.root, "std"); if fs.path_kind(lc) == fs.PK_DIR: return lc
+ if fs.path_kind("std") == fs.PK_DIR: return "std"
+ if fs.path_kind("../std") == fs.PK_DIR: "../std" else: ""
+
+// --- Directory entry cache (`.qq` stems) ---
+
+_dc_new() DirCache: DirCache{idx=map.str_new() maps=vec.new<map.StrMap>() lists=vec.new<fs.DirList>() canons=vec.new<str>() dp=pool_new()}
+_cl_pkg(v *Vec<pkg_lock.LockedPkg>, i uint) { v[i].deps.close() }
+_dc_close(dc *DirCache) uses alloc mem:
+ dc.maps.close(); dc.lists.close(); dc.canons.close(); dc.idx.close(); dc.dp.close()
+
+_dc_has_qq(dc *DirCache, dir str, stem str) uint uses io alloc mem:
+ if v = dc.idx.get(dir):
+  if v == 1: return 0
+  if v == 0: return if fs.path_kind(_join_qq(&dc.dp, dir, stem)) != fs.PK_MISSING: 1 else: 0
+  return if dc.maps[v - 2].has(stem): v else: 0
+ dkey = dc.dp.dup(dir)
+ if !fs.is_dir(dkey) { dc.idx.set(dkey, 1); return 0 }
+ dl = fs.list_dir(dkey) !_:
+  dc.idx.set(dkey, 0)
+  return if fs.path_kind(_join_qq(&dc.dp, dkey, stem)) != fs.PK_MISSING: 1 else: 0
+ em = map.str_new()
+ for i..dl.names.len:
+  nm = dl.names[i]
+  if nm.len > 3 && str.ends_with(nm, ".qq"): em.set(nm[0..nm.len - 3], 1)
+ hit = em.has(stem)
+ dcan = pkg_cache.canon(&dc.dp, dkey)
+ slot = dc.maps.len
+ dc.maps.push(em); dc.lists.push(dl); dc.canons.push(dcan)
+ dc.idx.set(dkey, slot + 2)
+ if hit: slot + 2 else: 0
+
+// --- Lazy locked-package resolver cache ---
+
+_pkg_new(root str) PkgState:
+ PkgState{root=root probed=false has_lock=false loaded=false err="" pkgs=vec.new<pkg_lock.LockedPkg>() pkg_map=map.str_new() res_map=map.str_new() resolved=vec.new<PkgInfo>() pp=pool_new()}
+
+_pkg_close(ps *PkgState) uses alloc:
+ for i..ps.pkgs.len: _cl_pkg(&ps.pkgs, i)
+ ps.pkgs.close(); ps.pkg_map.close(); ps.res_map.close(); ps.resolved.close(); ps.pp.close()
+
+_pkg_has_lock(ps *PkgState) bool uses io alloc mem:
+ if ps.probed: return ps.has_lock
+ ps.probed = true
+ if ps.root.len == 0: return false
+ k = fs.path_kind(join_raw(&ps.pp, ps.root, "qq.lock"))
+ if k == fs.PK_MISSING: return false
+ if k != fs.PK_FILE { ps.err = "qq.lock is not a regular file"; return false }
+ ps.has_lock = true
+ true
+
+_pkg_allows_dep(ps *PkgState, owner_idx uint, dep str) bool:
+ if owner_idx == NO: return true
+ op = &ps.pkgs.ptr[owner_idx]
+ if op.name == dep: return true
+ for i..op.deps.len:
+  if op.deps[i] == dep: return true
+ false
+
+_pkg_get(ps *PkgState, name str, check_unlocked bool) uint uses io alloc mem:
+ if !pkg_manifest.is_valid_pkg_name(name): return NO
+ if v = ps.res_map.get(name): return if v == 1: NO else: v - 2
+ if !_pkg_has_lock(ps): return NO
+ if !ps.loaded:
+  ps.loaded = true; hl = false; rt = ps.pp.dup(ps.root); perr = ""
+  if !trust { pkg_lock.read_lockfile(&ps.pp, rt, &ps.pkgs, &hl, &perr) } { ps.err = perr; return NO }
+  ps.err = perr
+  for i..ps.pkgs.len: trust { ps.pkg_map.set(ps.pkgs.ptr[i].name, i) }
+ elif ps.err.len > 0: return NO
+ li = ps.pkg_map.get(name) ?? NO
+ if li == NO && !check_unlocked { ps.res_map.set(ps.pp.dup(name), 1); return NO }
+ err = ""; rt2 = ps.pp.dup(ps.root)
+ sd = pkg_mod.resolve_dep_dir(&ps.pp, rt2, name, true, &err)
+ if err.len > 0 { ps.err = err; return NO }
+ if sd.len == 0 { ps.res_map.set(ps.pp.dup(name), 1); return NO }
+ sc = pkg_cache.canon(&ps.pp, sd)
+ if sc.len == 0 { ps.err = join2(&ps.pp, "canonicalize:", sd); return NO }
+ ri = ps.resolved.len; nk = ps.pp.dup(name)
+ ps.resolved.push(PkgInfo{name=nk src_dir=sd src_canon=sc lock_idx=li})
+ ps.res_map.set(nk, ri + 2)
+ ri
+
+// --- File containment & candidate probing ---
+
+_accept_file(sp *Pool, cand str, single_root str, sc *Scope, label str, dcan str, stem str) AccRes uses io alloc mem:
+ k = fs.path_kind(cand)
+ if k == fs.PK_MISSING: return AccRes{st=_ST_NONE canon=""}
+ if k != fs.PK_FILE:
+  if k == fs.PK_LINK: sc.reject("qqc: symlinked module rejected: ", cand)
+  else: sc.reject("qqc: module is not a regular file: ", cand)
+  return AccRes{st=_ST_ERR canon=""}
+ pc = if dcan.len > 0 && stem.len > 0: _join_qq(sp, dcan, stem) else: pkg_cache.canon(sp, cand)
+ if pc.len == 0 { sc.reject("qqc: cannot resolve ", cand); return AccRes{st=_ST_ERR canon=""} }
+ ok = false
+ if single_root.len > 0: ok = path_within(pc, single_root)
+ else:
+  for i..sc.roots.len:
+   if path_within(pc, sc.roots[i]) { ok = true; break }
+ if !ok { sc.reject("qqc: import escapes allowed root: ", label); return AccRes{st=_ST_ERR canon=""} }
+ AccRes{st=_ST_OK canon=pc}
+
+_probe(sp *Pool, sc *Scope, base str, rel str, single_root str, label str, forced str, pr str, pc str, pi uint, in_std bool) ImpRes uses io alloc mem:
+ cand = ""; dcan = ""; pstem = ""
+ if _ = str.index_of_byte(rel, '/'):
+  r = if str.ends_with(rel, ".qq"): rel else: join2(sp, rel, ".qq")
+  cand = norm_path(sp, join_raw(sp, base, r))
+ else:
+  pstem = if str.ends_with(rel, ".qq"): rel[0..rel.len - 3] else: rel
+  dv = _dc_has_qq(sc.dc, base, pstem)
+  if dv == 0: return _res_none()
+  if dv >= 2: dcan = sc.dc.canons[dv - 2]
+  cand = _join_qq(sp, base, pstem)
+ if sc.seen.has(cand): return _res_seen()
+ ar = _accept_file(sp, cand, single_root, sc, label, dcan, pstem)
+ if ar.st == _ST_ERR: return _res_err()
+ if ar.st == _ST_NONE: return _res_none()
+ ImpRes{st=_ST_OK item=QMod{path=cand canon=ar.canon forced=forced pkg_root=pr pkg_canon=pc pkg_idx=pi in_std=in_std}}
+
+_probe_pair(sp *Pool, sc *Scope, d0 str, d1 str, rel str, root_c str, label str, pr str, pi uint, in_std bool) ImpRes uses io alloc mem:
+ r0 = _probe(sp, sc, d0, rel, root_c, label, "", pr, root_c, pi, in_std)
+ if r0.st != _ST_NONE || d0 == d1: return r0
+ _probe(sp, sc, d1, rel, root_c, label, "", pr, root_c, pi, in_std)
+
+_probe_user(sp *Pool, sc *Scope, cdir str, rel str, label str) ImpRes uses io alloc mem:
+ r0 = _probe(sp, sc, cdir, rel, "", label, "", "", "", NO, false)
+ if r0.st != _ST_NONE: return r0
+ for i..sc.dirs.len:
+  d = trust { x = sc.dirs[i]; _lstr(x.ptr as uint, x.len) }
+  if d == cdir: continue
+  if sc.sdir.len > 0 && d == sc.sdir:
+   sd = trust { _lstr(sc.sdir.ptr as uint, sc.sdir.len) }; sdc = trust { _lstr(sc.sdir_c.ptr as uint, sc.sdir_c.len) }
+   rs = _probe(sp, sc, d, rel, sdc, label, "", sd, sdc, NO, true)
+   if rs.st != _ST_NONE: return rs
+  else:
+   ru = _probe(sp, sc, d, rel, "", label, "", "", "", NO, false)
+   if ru.st != _ST_NONE: return ru
+ _res_none()
+
+_resolve_pkg_imp(sp *Pool, sc *Scope, pkg_name str, rest str, check_unlocked bool, label str) ImpRes uses io alloc mem:
+ ri = _pkg_get(sc.ps, pkg_name, check_unlocked)
+ if sc.ps.err.len > 0:
+  sc.reject("qqc: package integrity error for '", label, join2(sp, "': ", sc.ps.err))
+  return _res_err()
+ if ri == NO: return _res_none()
+ pi = sc.ps.resolved[ri]; psd = sp.dup(pi.src_dir); psc = sp.dup(pi.src_canon); pli = pi.lock_idx
+ if rest.len == 0:
+  fnm = sp.dup(pkg_name)
+  r0 = _probe(sp, sc, psd, "lib", psc, label, fnm, psd, psc, pli, false)
+  if r0.st != _ST_NONE: return r0
+  r1 = _probe(sp, sc, psd, pkg_name, psc, label, fnm, psd, psc, pli, false)
+  if r1.st != _ST_NONE: return r1
+  return _probe(sp, sc, psd, "main", psc, label, fnm, psd, psc, pli, false)
+ if !has_rel_seg(rest) { sc.reject("qqc: unsafe import path '", label, "'"); return _res_err() }
+ _probe(sp, sc, psd, rest, psc, label, "", psd, psc, pli, false)
+
+_resolve_imp(sp *Pool, sc *Scope, cur QMod, cdir str, imp str) ImpRes uses io alloc mem:
+ if !is_safe_rel_path(imp) || !has_rel_seg(imp):
+  sc.reject("qqc: unsafe import path '", imp, "'")
+  return _res_err()
+ is_dot = str.starts_with(imp, "./")
+ is_std = str.starts_with(imp, "std/")
+ in_pkg = cur.pkg_idx != NO
+ // Locked-package precedence for explicit imports not prefixed with `./` or `std/`.
+ if !is_dot && !is_std && !cur.in_std && sc.ps.root.len > 0:
+  pn = imp; rest = ""
+  if sl = str.index_of_byte(imp, '/') { pn = imp[0..sl]; rest = imp[sl + 1..imp.len] }
+  if _pkg_allows_dep(sc.ps, cur.pkg_idx, pn):
+   rp = _resolve_pkg_imp(sp, sc, pn, rest, !in_pkg, imp)
+   if rp.st != _ST_NONE: return rp
+ if is_std:
+  if !cur.in_std && !in_pkg { ru = _probe_user(sp, sc, cdir, imp, imp); if ru.st != _ST_NONE { return ru } }
+  if sc.sdir.len == 0: return _res_none()
+  sub = imp[4..imp.len]
+  if !has_rel_seg(sub) { sc.reject("qqc: unsafe import path '", imp, "'"); return _res_err() }
+  sd = trust { _lstr(sc.sdir.ptr as uint, sc.sdir.len) }; sdc = trust { _lstr(sc.sdir_c.ptr as uint, sc.sdir_c.len) }
+  return _probe(sp, sc, sd, sub, sdc, imp, "", sd, sdc, NO, true)
+ clean = imp
+ while str.starts_with(clean, "./"): clean = clean[2..clean.len]
+ if in_pkg: return _probe_pair(sp, sc, cdir, cur.pkg_root, clean, cur.pkg_canon, imp, cur.pkg_root, cur.pkg_idx, false)
+ if cur.in_std { sd = trust { _lstr(sc.sdir.ptr as uint, sc.sdir.len) }; sdc = trust { _lstr(sc.sdir_c.ptr as uint, sc.sdir_c.len) }; return _probe_pair(sp, sc, cdir, sd, clean, sdc, imp, sd, NO, true) }
+ _probe_user(sp, sc, cdir, clean, imp)
+
+_resolve_ref(sp *Pool, sc *Scope, cur QMod, cdir str, r str) ImpRes uses io alloc mem:
+ if !is_safe_rel_path(r): return _res_none()
+ if cur.pkg_idx != NO:
+  rp = _probe_pair(sp, sc, cdir, cur.pkg_root, r, cur.pkg_canon, r, cur.pkg_root, cur.pkg_idx, false)
+  if rp.st != _ST_NONE: return rp
+  if sc.sdir.len > 0:
+   sd = trust { _lstr(sc.sdir.ptr as uint, sc.sdir.len) }; sdc = trust { _lstr(sc.sdir_c.ptr as uint, sc.sdir_c.len) }
+   rs = _probe(sp, sc, sd, r, sdc, r, "", sd, sdc, NO, true)
+   if rs.st != _ST_NONE: return rs
+  if _pkg_allows_dep(sc.ps, cur.pkg_idx, r): return _resolve_pkg_imp(sp, sc, r, "", false, r)
+  return _res_none()
+ if cur.in_std { sd = trust { _lstr(sc.sdir.ptr as uint, sc.sdir.len) }; sdc = trust { _lstr(sc.sdir_c.ptr as uint, sc.sdir_c.len) }; return _probe_pair(sp, sc, cdir, sd, r, sdc, r, sd, NO, true) }
+ ru = _probe_user(sp, sc, cdir, r, r)
+ if ru.st != _ST_NONE: return ru
+ if sc.ps.root.len > 0: return _resolve_pkg_imp(sp, sc, r, "", false, r)
+ _res_none()
+
+// --- Main BFS loader ---
+
+struct Edit: path,before,after Buf
+Edit.close() uses alloc { path.close(); before.close(); after.close() }
+load_files(ctx *Ctx, files *Vec<str>) bool uses alloc mem io { use empty=vec.new<Edit>(); load_edits(ctx,files,empty.as_slice()) }
+
+load_edits(ctx *Ctx,files *Vec<str>,edits []Edit) bool uses alloc mem io:
+ use plan=query_cache.new(false)
+ load_plan(ctx,files,edits,&plan)
+
+/// Replay the same path, package and trust checks. Reuse only identical module inputs.
+load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool uses alloc mem io:
+ count=0; plan.mismatch=NO
+ lsp = pool_new()
+ fdir = if files.len > 0: str.path_dir(files[0]) else: "."
+ mf = discover_manifest(&lsp, fdir)
+ if mf.err.len>0 { _=load_error(ctx,mf.err); lsp.close(); return false }
+ sdir = find_std_dir(&lsp, mf); sdir_c = pkg_cache.canon(&lsp, sdir)
+ tstd = find_trusted_std_dir(&lsp); tstd_c = if tstd == sdir: sdir_c else: pkg_cache.canon(&lsp, tstd)
+ dirs = vec.new<str>(); user_roots = vec.new<str>()
+ for i..files.len:
+  ed = norm_path(&lsp, str.path_dir(files[i]))
+  _push_dir(&dirs, ed); ec = pkg_cache.canon(&lsp, ed); if ec.len > 0: _push_dir(&user_roots, ec)
+ if mf.found:
+  _push_dir(&dirs, mf.src_dir); mc1 = pkg_cache.canon(&lsp, mf.src_dir); if mc1.len > 0: _push_dir(&user_roots, mc1)
+  _push_dir(&dirs, mf.root); mc2 = pkg_cache.canon(&lsp, mf.root); if mc2.len > 0: _push_dir(&user_roots, mc2)
+ if sdir.len > 0: _push_dir(&dirs, sdir)
+ dc = _dc_new(); ps = _pkg_new(if mf.found: mf.root else: "")
+ seen_p = map.str_new(); seen_n = map.str_new(); miss = map.str_new(); rmap = map.str_new()
+ refs = vec.new<str>(); psc = prs.scratch_new(); toks = vec.with_cap<tok.Tok>(2048); ind = vec.with_cap<uint>(16); rgen = 0 as uint
+ sc = Scope{dirs=&dirs roots=&user_roots sdir=sdir sdir_c=sdir_c dc=&dc ps=&ps seen=&seen_p}
+ q = vec.new<QMod>(); ok=true
+ for i..files.len:
+  np0 = norm_path(&lsp, files[i])
+  ar=_accept_file(&lsp,np0,"",&sc,np0,"","")
+  if ar.st!=_ST_OK:
+   if ar.st==_ST_NONE: _=load_error(ctx,join2(&lsp,"qqc: cannot read ",np0))
+   ok=false; break
+  c0=ar.canon
+  ist0 = c0.len > 0 && path_within(c0, sdir_c)
+  q.push(QMod{path=np0 canon=c0 forced="" pkg_root=if ist0: sdir else: "" pkg_canon=if ist0: sdir_c else: "" pkg_idx=NO in_std=ist0})
+ qi = 0
+ while qi < q.len && ok:
+  cur = q[qi]; qi++; np = cur.path
+  if sc.seen.has(np): continue
+  canon = cur.canon
+  if sc.seen.has(canon) { sc.seen.set(np, 1); continue }
+  sc.seen.set(np, 1); sc.seen.set(canon, 1)
+  mnm = if cur.forced.len > 0: cur.forced else: str.path_stem(np)
+  if seen_n.has(mnm): mnm = join3(&lsp, path_base(str.path_dir(np)), "_", mnm)
+  seen_n.set(mnm, 1)
+  src = fs.read_all(np) !_ { ok=load_error(ctx,join2(&lsp,"qqc: cannot read ",np)); break; "" }
+  for ei..edits.len { edit=&edits[ei]
+   if edit.path.as_str()!=np: continue
+   // The context owns and frees each source, including proposed revisions.
+   data=edit.after.as_str(); p=realloc(src.ptr as *byte,data.len+1)
+   memcpy(p,data.ptr,data.len); p[data.len]=0; src=p[..data.len] as str; break }
+  mid=count; count++
+  trusted=tstd_c.len>0 && canon.len>0 && path_within(canon,tstd_c)
+  replay=mid<plan.edges.len
+  if replay && !plan.matches(ctx,mid,np,mnm,src,trusted):
+   free_str(src); plan.mismatch=mid; ok=false; break
+  pe=ctx.exprs.len; ps_s=ctx.stmts.len; pt_s=ctx.tys.len
+  if replay: free_str(src)
+  else:
+   if !str.is_utf8(src) { free_str(src); ok=load_error(ctx,join2(&lsp,"qqc: invalid UTF-8 source: ",np)); break }
+   np_c = ctx.sp.dup(np); mnm_c = ctx.sp.dup(mnm)
+   ctx.files.push(File{path=np_c src=src})
+   lex.lex_into(ctx,mid,src,&toks,&ind)
+   est = src.len / 24
+   if est > 0 { ctx.exprs.reserve(est); ctx.ids.reserve(est); ctx.stmts.reserve(est) }
+   mid = prs.parse_module_with(ctx, mnm_c, mid, &toks, &psc)
+   ctx.mods[mid].is_std = trusted
+  m = ctx.mods[mid]; cdir = str.path_dir(np)
+  for ii..m.imp_n:
+   imp_p = trust { x = ctx.imports[m.imp_s + ii].path; _lstr(x.ptr as uint, x.len) }
+   ir = _resolve_imp(&lsp, &sc, cur, cdir, imp_p)
+   if ir.st == _ST_ERR { ok = false; break }
+   if ir.st == _ST_OK && ir.item.path.len > 0: q.push(ir.item)
+  if !ok: break
+  pm=if replay: plan.edges[mid].prelude elif sdir.len>0 || plan.keep: imports.collect_prelude_refs(ctx,m,pe,pt_s) else: 0
+  if sdir.len > 0:
+   if (pm & 1) != 0 { pv = _probe(&lsp, &sc, sdir, "vec", sdir_c, "std/vec", "", sdir, sdir_c, NO, true); if pv.st == _ST_OK && pv.item.path.len > 0: q.push(pv.item) }
+   if (pm & 2) != 0 { ps2 = _probe(&lsp, &sc, sdir, "str", sdir_c, "std/str", "", sdir, sdir_c, NO, true); if ps2.st == _ST_OK && ps2.item.path.len > 0: q.push(ps2.item) }
+   if sc.err.len>0 { ok=false; break }
+  fast_miss = cur.pkg_root.len == 0 && !cur.in_std && _has_dir(sc.dirs, cdir)
+  refs.clear()
+  if replay:
+   e = &plan.edges[mid]
+   for j..e.n: refs.push(plan.names[e.first+j])
+  else:
+   rgen++
+   ra = query_cache.RefAcc{ctx=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs gen=rgen fm=fast_miss&&!plan.keep}
+   query_cache.collect(&ra,m,pe,ps_s)
+   if plan.keep && ctx.errs==0: plan.record(ctx,pm,&refs)
+  for ri..refs.len:
+   r = refs[ri]
+   if plan.keep && fast_miss && miss.has(r): continue
+   rr = _resolve_ref(&lsp, &sc, cur, cdir, r)
+   if rr.st == _ST_ERR { ok = false; break }
+   if rr.st == _ST_OK { if rr.item.path.len > 0: q.push(rr.item) }
+   elif fast_miss: miss.set(r, 1)
+ if sc.err.len>0: ok=load_error(ctx,sc.err.as_str())
+ sc.err.close()
+ prs.scratch_close(&psc); toks.close(); ind.close(); refs.close(); rmap.close()
+ _dc_close(&dc); _pkg_close(&ps)
+ seen_p.close(); seen_n.close(); miss.close()
+ q.close(); dirs.close(); user_roots.close(); lsp.close()
+ if ok && count<plan.edges.len { plan.mismatch=count; return false }
+ ok && ctx.errs == 0

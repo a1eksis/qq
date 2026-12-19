@@ -1,0 +1,328 @@
+/// Zero-alloc `buf.push(f"...")` append-fusion emitters for AArch64, x86-64, WASM32, and interpreter.
+
+import tys.*
+
+fstr_est(ctx *ast.Ctx, fex ast.Expr) uint:
+ est = 0
+ for i..fex.c { if ctx.ids[fex.a + i] == ast.NO { est += ctx.strs[fex.b + i].len } else { est += 8 } }
+ if est < 16: 16 else: est
+
+// A nested return can overwrite the return binding before running cleanups.
+ret_slot(sm *Sema, fid, dst uint, slots *Vec<uint>) bool:
+ if fid >= sm.fns.len: return false
+ lid = sm.fns[fid].ret_lid
+ lid < slots.len && slots[lid] == dst
+
+emit_a64(g *a64_gen.AGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
+ arg_eid = ei.r1; fex = g.sm.ctx.exprs[arg_eid]; fei = g.sm.einfo[arg_eid]
+ bsid = g.sm.fns[ci.r1].recv; need_alias = ei.r4 != 0
+ recv_s = a64_gen.alloc_tmp(g, 8, 8)
+ if ci.r2 != 0: a64_gen.ld_self(g, 0)
+ else:
+  base = g.sm.ctx.exprs[ex.a].a
+  if g.sm.is_ptr(g.sm.einfo[base].ty): a64_expr.emit_val(g, base, 0) else: a64_expr.emit_addr(g, base)
+ a64_gen.st64_fp(g, 0, recv_s)
+ if ei.r4 == 2:
+  tmp_s = a64_gen.alloc_tmp(g, 24, 8)
+  a64_call.emit_fstr(g, fex, fei, tmp_s)
+  a64_gen.ld64_fp(g, 0, recv_s); a64_gen.fp_addr(g, 1, tmp_s); bi1 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi1, ei.r2, 0, false)
+  a64_gen.fp_addr(g, 0, tmp_s); bi2 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi2, ei.r3, 0, false)
+  return
+ slots = vec.with_cap<uint>(fex.c); akinds = vec.with_cap<uint>(fex.c)
+ for i..fex.c:
+  pe = g.sm.ctx.ids[fex.a + i]
+  if pe == ast.NO { slots.push(0); akinds.push(0); continue }
+  pfid = g.sm.tids[fei.ord_s + i]; pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
+  ak = fstr.alias_kind(g.sm, g.sm.einfo[pe].ty, bsid)
+  if g.sm.is_ptr(pt):
+   if g.sm.is_ptr(g.sm.einfo[pe].ty): a64_expr.emit_val(g, pe, 0) else: a64_expr.emit_addr(g, pe)
+   s = a64_gen.alloc_tmp(g, 8, 8); a64_gen.st64_fp(g, 0, s); slots.push(s)
+  elif a64_gen.is_scalar(g.sm, pt):
+   a64_expr.emit_coerce(g, pe, pt, 0)
+   s = a64_gen.alloc_tmp(g, 8, 8); a64_gen.st64_fp(g, 0, s); slots.push(s)
+  else:
+   at = a64_gen.alloc_tmp_ty(g, pt); a64_expr.emit_coerce(g, pe, pt, at); slots.push(at)
+  akinds.push(ak)
+ tgt_s = recv_s; al_s = 0; tmp_s = 0
+ if need_alias:
+  est = fstr_est(g.sm.ctx, fex)
+  al_s = a64_gen.alloc_tmp(g, 8, 8); tmp_s = a64_gen.alloc_tmp(g, 24, 8); tgt_s = a64_gen.alloc_tmp(g, 8, 8)
+  a64_gen.ld64_fp(g, 2, recv_s); g.a.ldr_uoff(3, 2, 8, 0); g.a.ldr_uoff(4, 2, 8, 16); g.a.movz(5, 0, 0)
+  for i..fex.c:
+   if akinds[i] == 1:
+    a64_gen.fp_addr(g, 14, slots[i]); g.a.ldr_uoff(6, 14, 8, 8)
+    jz = g.a.reserve()
+    g.a.ldr_uoff(7, 14, 8, 0); g.a.sub(7, 7, 3); g.a.cmp(7, 4)
+    g.a.cset(7, a64_asm.CC_LO); g.a.orr(5, 5, 7)
+    g.a.patch_cbz_here(jz, 6)
+   elif akinds[i] == 2:
+    a64_gen.ld64_fp(g, 14, slots[i])
+    g.a.cmp(14, 2); g.a.cset(7, a64_asm.CC_EQ); g.a.orr(5, 5, 7)
+    g.a.ldr_uoff(6, 14, 8, 8); jz = g.a.reserve()
+    g.a.ldr_uoff(7, 14, 8, 0); g.a.sub(7, 7, 3); g.a.cmp(7, 4)
+    g.a.cset(7, a64_asm.CC_LO); g.a.orr(5, 5, 7)
+    g.a.patch_cbz_here(jz, 6)
+  a64_gen.st64_fp(g, 5, al_s); a64_gen.st64_fp(g, 2, tgt_s)
+  j_no = g.a.reserve()
+  a64_gen.fp_addr(g, 0, tmp_s); g.a.mov_imm64(1, est); bi0 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi0, fei.r1, 0, false)
+  a64_gen.fp_addr(g, 0, tmp_s); a64_gen.st64_fp(g, 0, tgt_s)
+  g.a.patch_cbz_here(j_no, 5)
+ for i..fex.c:
+  pfid = g.sm.tids[fei.ord_s + i]; pe = g.sm.ctx.ids[fex.a + i]
+  if pe == ast.NO:
+   ls = g.sm.ctx.strs[fex.b + i]; stmp = a64_gen.alloc_tmp(g, 16, 8); ro = a64_gen.intern_ro(g, ls)
+   a64_gen.fp_addr(g, 1, stmp); a64_rt.emit_ro_addr(&g.a, 2, ro); g.a.mov_imm64(3, ls.len)
+   g.a.str_uoff(2, 1, 8, 0); g.a.str_uoff(3, 1, 8, 8)
+  else:
+   pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
+   if g.sm.is_ptr(pt) || a64_gen.is_scalar(g.sm, pt): a64_gen.ld64_fp(g, 1, slots[i])
+   else: a64_gen.fp_addr(g, 1, slots[i])
+   code = fstr.parse_fspec(g.sm.ctx.strs[fex.b + i])
+   if (code & 0x10000) != 0: g.a.mov_imm64(2, fstr.fspec_arg(code, g.sm.is_signed(g.sm.einfo[pe].ty)))
+  a64_gen.ld64_fp(g, 0, tgt_s); bi = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi, pfid, 0, false)
+ if need_alias:
+  a64_gen.ld64_fp(g, 5, al_s); j_end = g.a.reserve()
+  a64_gen.ld64_fp(g, 0, recv_s); a64_gen.fp_addr(g, 1, tmp_s); bi1 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi1, ei.r2, 0, false)
+  a64_gen.fp_addr(g, 0, tmp_s); bi2 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi2, ei.r3, 0, false)
+  g.a.patch_cbz_here(j_end, 5)
+ slots.close(); akinds.close()
+
+emit_x64(g *x64_gen.XGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
+ arg_eid = ei.r1; fex = g.sm.ctx.exprs[arg_eid]; fei = g.sm.einfo[arg_eid]
+ bsid = g.sm.fns[ci.r1].recv; need_alias = ei.r4 != 0
+ r0 = x64_rt_linux.arg_reg(g.is_win, 0); r1 = x64_rt_linux.arg_reg(g.is_win, 1); r2 = x64_rt_linux.arg_reg(g.is_win, 2)
+ recv_s = x64_gen.alloc_tmp(g, 8, 8)
+ if ci.r2 != 0: x64_gen.ld64_fp(g, x64_asm.RAX, g.self_off)
+ else:
+  base = g.sm.ctx.exprs[ex.a].a
+  if g.sm.is_ptr(g.sm.einfo[base].ty): x64_expr.emit_val(g, base, 0) else: x64_expr.emit_addr(g, base)
+ x64_gen.st64_fp(g, x64_asm.RAX, recv_s)
+ if ei.r4 == 2:
+  tmp_s = x64_gen.alloc_tmp(g, 24, 8)
+  x64_call.emit_fstr(g, fex, fei, tmp_s)
+  x64_gen.ld64_fp(g, r0, recv_s); x64_gen.fp_addr(g, r1, tmp_s); p2 = g.a.call_rel32(); g.a.add_fix(x64_asm.FX_FN, p2, ei.r2)
+  x64_gen.fp_addr(g, r0, tmp_s); p3 = g.a.call_rel32(); g.a.add_fix(x64_asm.FX_FN, p3, ei.r3)
+  return
+ slots = vec.with_cap<uint>(fex.c); akinds = vec.with_cap<uint>(fex.c)
+ for i..fex.c:
+  pe = g.sm.ctx.ids[fex.a + i]
+  if pe == ast.NO { slots.push(0); akinds.push(0); continue }
+  pfid = g.sm.tids[fei.ord_s + i]; pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
+  ak = fstr.alias_kind(g.sm, g.sm.einfo[pe].ty, bsid)
+  if g.sm.is_ptr(pt):
+   if g.sm.is_ptr(g.sm.einfo[pe].ty): x64_expr.emit_val(g, pe, 0) else: x64_expr.emit_addr(g, pe)
+   s = x64_gen.alloc_tmp(g, 8, 8); x64_gen.st64_fp(g, x64_asm.RAX, s); slots.push(s)
+  elif x64_gen.is_scalar(g.sm, pt):
+   x64_expr.emit_coerce(g, pe, pt, 0)
+   s = x64_gen.alloc_tmp(g, 8, 8); x64_gen.st64_fp(g, x64_asm.RAX, s); slots.push(s)
+  else:
+   at = x64_gen.alloc_tmp_ty(g, pt); x64_expr.emit_coerce(g, pe, pt, at); slots.push(at)
+  akinds.push(ak)
+ tgt_s = recv_s; al_s = 0; tmp_s = 0
+ if need_alias:
+  est = fstr_est(g.sm.ctx, fex)
+  al_s = x64_gen.alloc_tmp(g, 8, 8); tmp_s = x64_gen.alloc_tmp(g, 24, 8); tgt_s = x64_gen.alloc_tmp(g, 8, 8)
+  x64_gen.ld64_fp(g, x64_asm.R8, recv_s); g.a.load(x64_asm.R9, x64_asm.R8, 0 as int, 8); g.a.load(x64_asm.R10, x64_asm.R8, 16 as int, 8); g.a.mov_ri64(x64_asm.R11, 0)
+  for i..fex.c:
+   if akinds[i] == 1:
+    x64_gen.fp_addr(g, x64_asm.RDX, slots[i]); g.a.load(x64_asm.RCX, x64_asm.RDX, 8 as int, 8)
+    g.a.test_(x64_asm.RCX, x64_asm.RCX); jz = g.a.jcc_rel32(x64_asm.CC_E)
+    g.a.load(x64_asm.RAX, x64_asm.RDX, 0 as int, 8); g.a.sub(x64_asm.RAX, x64_asm.R9); g.a.cmp(x64_asm.RAX, x64_asm.R10)
+    g.a.setcc(x64_asm.CC_B, x64_asm.RAX); g.a.movzx8(x64_asm.RAX, x64_asm.RAX); g.a.or_(x64_asm.R11, x64_asm.RAX)
+    g.a.patch_here(jz)
+   elif akinds[i] == 2:
+    x64_gen.ld64_fp(g, x64_asm.RDX, slots[i])
+    g.a.cmp(x64_asm.RDX, x64_asm.R8); g.a.setcc(x64_asm.CC_E, x64_asm.RAX); g.a.movzx8(x64_asm.RAX, x64_asm.RAX); g.a.or_(x64_asm.R11, x64_asm.RAX)
+    g.a.load(x64_asm.RCX, x64_asm.RDX, 8 as int, 8); g.a.test_(x64_asm.RCX, x64_asm.RCX); jz = g.a.jcc_rel32(x64_asm.CC_E)
+    g.a.load(x64_asm.RAX, x64_asm.RDX, 0 as int, 8); g.a.sub(x64_asm.RAX, x64_asm.R9); g.a.cmp(x64_asm.RAX, x64_asm.R10)
+    g.a.setcc(x64_asm.CC_B, x64_asm.RAX); g.a.movzx8(x64_asm.RAX, x64_asm.RAX); g.a.or_(x64_asm.R11, x64_asm.RAX)
+    g.a.patch_here(jz)
+  x64_gen.st64_fp(g, x64_asm.R11, al_s); x64_gen.st64_fp(g, x64_asm.R8, tgt_s)
+  g.a.test_(x64_asm.R11, x64_asm.R11); j_no = g.a.jcc_rel32(x64_asm.CC_E)
+  x64_gen.fp_addr(g, r0, tmp_s); g.a.mov_ri64(r1, est); p0 = g.a.call_rel32(); g.a.add_fix(x64_asm.FX_FN, p0, fei.r1)
+  x64_gen.fp_addr(g, x64_asm.RAX, tmp_s); x64_gen.st64_fp(g, x64_asm.RAX, tgt_s)
+  g.a.patch_here(j_no)
+ for i..fex.c:
+  pfid = g.sm.tids[fei.ord_s + i]; pe = g.sm.ctx.ids[fex.a + i]
+  if pe == ast.NO:
+   ls = g.sm.ctx.strs[fex.b + i]; stmp = x64_gen.alloc_tmp(g, 16, 8); ro = x64_gen.intern_ro(g, ls)
+   x64_gen.fp_addr(g, x64_asm.RAX, stmp); x64_rt_linux.lea_ro(&g.a, x64_asm.R10, ro); g.a.mov_ri64(x64_asm.R11, ls.len)
+   g.a.store(x64_asm.RAX, 0 as int, x64_asm.R10, 8); g.a.store(x64_asm.RAX, 8 as int, x64_asm.R11, 8); g.a.mov_rr(r1, x64_asm.RAX)
+  else:
+   pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
+   if g.sm.is_ptr(pt) || x64_gen.is_scalar(g.sm, pt): x64_gen.ld64_fp(g, r1, slots[i])
+   else: x64_gen.fp_addr(g, r1, slots[i])
+   code = fstr.parse_fspec(g.sm.ctx.strs[fex.b + i])
+   if (code & 0x10000) != 0: g.a.mov_ri64(r2, fstr.fspec_arg(code, g.sm.is_signed(g.sm.einfo[pe].ty)))
+  x64_gen.ld64_fp(g, r0, tgt_s); p1 = g.a.call_rel32(); g.a.add_fix(x64_asm.FX_FN, p1, pfid)
+ if need_alias:
+  x64_gen.ld64_fp(g, x64_asm.RAX, al_s); g.a.test_(x64_asm.RAX, x64_asm.RAX); j_end = g.a.jcc_rel32(x64_asm.CC_E)
+  x64_gen.ld64_fp(g, r0, recv_s); x64_gen.fp_addr(g, r1, tmp_s); p2 = g.a.call_rel32(); g.a.add_fix(x64_asm.FX_FN, p2, ei.r2)
+  x64_gen.fp_addr(g, r0, tmp_s); p3 = g.a.call_rel32(); g.a.add_fix(x64_asm.FX_FN, p3, ei.r3)
+  g.a.patch_here(j_end)
+ slots.close(); akinds.close()
+
+wasm_stmt_expr(g *wasm_gen.WGen, eid uint) uses alloc mem:
+ ei = g.sm.einfo[eid]
+ if ei.rk == RK_PUSH_FSTR { ex = g.sm.ctx.exprs[eid]; emit_wasm(g, ex, ei, g.sm.einfo[ex.a]); return }
+ wasm_expr.emit_val(g, eid, ast.NO)
+ if ei.ty != T_VOID && ei.ty != T_ERR: wasm_enc.op(&g.b, wasm_enc.DROP)
+
+wasm_emit_or_val(g *wasm_gen.WGen, eid, dst uint) uses alloc mem:
+ ei = g.sm.einfo[eid]
+ if ei.rk == RK_PUSH_FSTR { ex = g.sm.ctx.exprs[eid]; emit_wasm(g, ex, ei, g.sm.einfo[ex.a]); return }
+ wasm_expr.emit_val(g, eid, dst)
+
+emit_wasm(g *wasm_gen.WGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
+ arg_eid = ei.r1; fex = g.sm.ctx.exprs[arg_eid]; fei = g.sm.einfo[arg_eid]
+ bsid = g.sm.fns[ci.r1].recv; need_alias = ei.r4 != 0
+ recv_s = wasm_gen.alloc_tmp(g, 8, 8)
+ wasm_enc.lget(&g.b, g.fp_loc)
+ if ci.r2 != 0: wasm_gen.ld_fp(g, g.self_off)
+ else:
+  base = g.sm.ctx.exprs[ex.a].a
+  if g.sm.is_ptr(g.sm.einfo[base].ty): wasm_expr.emit_val(g, base, ast.NO) else: wasm_expr.emit_addr(g, base)
+ wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, recv_s)
+ if ei.r4 == 2:
+  tmp_s = wasm_gen.alloc_tmp(g, 24, 8)
+  wasm_stmt.emit_fstr(g, fex, fei, tmp_s)
+  wasm_gen.ld_fp(g, recv_s); wasm_gen.fp_addr(g, tmp_s); wasm_gen.call_fn(g, ei.r2)
+  wasm_gen.fp_addr(g, tmp_s); wasm_gen.call_fn(g, ei.r3)
+  return
+ slots = vec.with_cap<uint>(fex.c); akinds = vec.with_cap<uint>(fex.c)
+ for i..fex.c:
+  pe = g.sm.ctx.ids[fex.a + i]
+  if pe == ast.NO { slots.push(0); akinds.push(0); continue }
+  pfid = g.sm.tids[fei.ord_s + i]; pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
+  ak = fstr.alias_kind(g.sm, g.sm.einfo[pe].ty, bsid)
+  if g.sm.is_ptr(pt):
+   s = wasm_gen.alloc_tmp(g, 8, 8); wasm_enc.lget(&g.b, g.fp_loc)
+   if g.sm.is_ptr(g.sm.einfo[pe].ty): wasm_expr.emit_val(g, pe, ast.NO) else: wasm_expr.emit_addr(g, pe)
+   wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, s); slots.push(s)
+  elif wasm_gen.is_scalar(g.sm, pt):
+   s = wasm_gen.alloc_tmp(g, 8, 8); wasm_enc.lget(&g.b, g.fp_loc)
+   wasm_expr.emit_coerce(g, pe, pt, ast.NO); wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, s); slots.push(s)
+  else:
+   at = wasm_gen.alloc_tmp_ty(g, pt); wasm_expr.emit_into_fp(g, pe, pt, at); slots.push(at)
+  akinds.push(ak)
+ tgt_s = recv_s; al_s = 0; tmp_s = 0
+ if need_alias:
+  est = fstr_est(g.sm.ctx, fex)
+  al_s = wasm_gen.alloc_tmp(g, 8, 8); tmp_s = wasm_gen.alloc_tmp(g, 24, 8); tgt_s = wasm_gen.alloc_tmp(g, 8, 8)
+  wasm_gen.ld_fp(g, recv_s); wasm_enc.op(&g.b, wasm_enc.I32_WRAP); wasm_enc.ltee(&g.b, g.ti0)
+  wasm_enc.mem_op(&g.b, wasm_enc.I64_LD, 0, 0); wasm_enc.lset(&g.b, g.t0)
+  wasm_enc.lget(&g.b, g.ti0); wasm_enc.mem_op(&g.b, wasm_enc.I64_LD, 0, 16); wasm_enc.lset(&g.b, g.t1)
+  wasm_enc.i32c(&g.b, 0 as int)
+  for i..fex.c:
+   if akinds[i] == 1:
+    wasm_gen.ld_fp(g, slots[i] + 8); wasm_enc.i64c(&g.b, 0); wasm_enc.op(&g.b, wasm_enc.I64_NE)
+    wasm_gen.ld_fp(g, slots[i]); wasm_enc.lget(&g.b, g.t0); wasm_enc.op(&g.b, wasm_enc.I64_SUB)
+    wasm_enc.lget(&g.b, g.t1); wasm_enc.op(&g.b, wasm_enc.I64_LT_U)
+    wasm_enc.op(&g.b, wasm_enc.I32_AND); wasm_enc.op(&g.b, wasm_enc.I32_OR)
+   elif akinds[i] == 2:
+    wasm_gen.ld_fp(g, slots[i]); wasm_gen.ld_fp(g, recv_s); wasm_enc.op(&g.b, wasm_enc.I64_EQ)
+    wasm_gen.ld_fp(g, slots[i]); wasm_enc.op(&g.b, wasm_enc.I32_WRAP); wasm_enc.ltee(&g.b, g.ti0)
+    wasm_enc.mem_op(&g.b, wasm_enc.I64_LD, 0, 8); wasm_enc.i64c(&g.b, 0); wasm_enc.op(&g.b, wasm_enc.I64_NE)
+    wasm_enc.lget(&g.b, g.ti0); wasm_enc.mem_op(&g.b, wasm_enc.I64_LD, 0, 0)
+    wasm_enc.lget(&g.b, g.t0); wasm_enc.op(&g.b, wasm_enc.I64_SUB)
+    wasm_enc.lget(&g.b, g.t1); wasm_enc.op(&g.b, wasm_enc.I64_LT_U)
+    wasm_enc.op(&g.b, wasm_enc.I32_AND); wasm_enc.op(&g.b, wasm_enc.I32_OR); wasm_enc.op(&g.b, wasm_enc.I32_OR)
+  wasm_enc.lset(&g.b, g.ti0)
+  wasm_enc.lget(&g.b, g.fp_loc); wasm_enc.lget(&g.b, g.ti0); wasm_enc.op(&g.b, wasm_enc.I64_ZEXT32); wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, al_s)
+  wasm_enc.lget(&g.b, g.ti0); wasm_gen.begin_if(g, wasm_enc.VOID)
+  wasm_gen.fp_addr(g, tmp_s); wasm_enc.i64c(&g.b, est); wasm_gen.call_fn(g, fei.r1)
+  wasm_enc.lget(&g.b, g.fp_loc); wasm_gen.fp_addr(g, tmp_s); wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, tgt_s)
+  wasm_enc.op(&g.b, wasm_enc.ELSE)
+  wasm_enc.lget(&g.b, g.fp_loc); wasm_gen.ld_fp(g, recv_s); wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, tgt_s)
+  wasm_gen.end_blk(g)
+ for i..fex.c:
+  pfid = g.sm.tids[fei.ord_s + i]; pe = g.sm.ctx.ids[fex.a + i]
+  wasm_gen.ld_fp(g, tgt_s)
+  if pe == ast.NO:
+   ls = g.sm.ctx.strs[fex.b + i]; stmp = wasm_gen.alloc_tmp(g, 16, 8); ro = wasm_gen.intern_ro(g, ls)
+   wasm_enc.lget(&g.b, g.fp_loc); wasm_enc.i64c(&g.b, if ls.len == 0: 0 else: wasm_enc.RODATA_BASE + ro); wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, stmp)
+   wasm_enc.lget(&g.b, g.fp_loc); wasm_enc.i64c(&g.b, ls.len); wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, stmp + 8)
+   wasm_gen.fp_addr(g, stmp)
+  else:
+   pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
+   if g.sm.is_ptr(pt) || wasm_gen.is_scalar(g.sm, pt): wasm_gen.ld_fp(g, slots[i])
+   else: wasm_gen.fp_addr(g, slots[i])
+   code = fstr.parse_fspec(g.sm.ctx.strs[fex.b + i])
+   if (code & 0x10000) != 0: wasm_enc.i64c(&g.b, fstr.fspec_arg(code, g.sm.is_signed(g.sm.einfo[pe].ty)))
+  wasm_gen.call_fn(g, pfid)
+ if need_alias:
+  wasm_gen.ld_fp(g, al_s); wasm_enc.op(&g.b, wasm_enc.I32_WRAP); wasm_gen.begin_if(g, wasm_enc.VOID)
+  wasm_gen.ld_fp(g, recv_s); wasm_gen.fp_addr(g, tmp_s); wasm_gen.call_fn(g, ei.r2)
+  wasm_gen.fp_addr(g, tmp_s); wasm_gen.call_fn(g, ei.r3)
+  wasm_gen.end_blk(g)
+ slots.close(); akinds.close()
+
+eval_interp(vm *interp_rt.Vm, ex ast.Expr, ei, ci ExprInfo) uses alloc mem io sync net:
+ msp = vm.sp; cb = vm.clean.len
+ recv_ptr = if ci.r2 != 0: interp_rt.rd_u64(vm, vm.self_slot) else: (if vm.sm.is_ptr(vm.sm.einfo[vm.sm.ctx.exprs[ex.a].a].ty): interp_expr.eval_val(vm, vm.sm.ctx.exprs[ex.a].a, ast.NO) else: interp_expr.eval_addr(vm, vm.sm.ctx.exprs[ex.a].a))
+ if vm.flow == interp_rt.FL_NONE: _push_interp(vm, ei, ci, recv_ptr)
+ if vm.clean.len != cb: interp.finish_args(vm, cb)
+ vm.sp = msp
+
+_push_interp(vm *interp_rt.Vm, ei, ci ExprInfo, recv_ptr uint):
+ arg_eid = ei.r1; fex = vm.sm.ctx.exprs[arg_eid]; fei = vm.sm.einfo[arg_eid]
+ bsid = vm.sm.fns[ci.r1].recv; need_alias = ei.r4 != 0; msp0 = vm.sp
+ if ei.r4 == 2:
+  tmp_addr = interp_rt.sp_alloc(vm, 24, 8)
+  if vm.flow != interp_rt.FL_NONE { vm.sp = msp0; return }
+  bty = vm.sm.mk_struct(bsid)
+  interp_expr.eval_into(vm, arg_eid, bty, tmp_addr)
+  if vm.flow == interp_rt.FL_NONE { ab3 = vm.astack.len; vm.astack.push(tmp_addr); interp.call_fn(vm, ei.r2, recv_ptr, ab3, 1, 0); vm.astack.len = ab3 }
+  if vm.flow == interp_rt.FL_NONE: interp.call_fn(vm, ei.r3, tmp_addr, vm.astack.len, 0, 0)
+  vm.sp = msp0; return
+ vals = vec.with_cap<uint>(fex.c); akinds = vec.with_cap<uint>(fex.c)
+ for i..fex.c:
+  pe = vm.sm.ctx.ids[fex.a + i]
+  if pe == ast.NO { vals.push(0); akinds.push(0); continue }
+  pfid = vm.sm.tids[fei.ord_s + i]; pt = vm.sm.fparams[vm.sm.fns[pfid].par_s].ty
+  ak = fstr.alias_kind(vm.sm, vm.sm.einfo[pe].ty, bsid); av = 0
+  if vm.sm.is_ptr(pt): av = if vm.sm.is_ptr(vm.sm.einfo[pe].ty): interp_expr.eval_val(vm, pe, ast.NO) else: interp_expr.eval_addr(vm, pe)
+  elif interp_rt.is_scalar(vm.sm, pt): av = interp_expr.eval_coerce(vm, pe, pt, ast.NO)
+  else:
+   at = interp_rt.sp_alloc(vm, vm.sm.ty_size(pt), vm.sm.ty_align(pt))
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   interp_expr.eval_into(vm, pe, pt, at); av = at
+  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+  vals.push(av); akinds.push(ak)
+ aliased = false; target = recv_ptr; tmp_addr = 0
+ if need_alias:
+  rptr = interp_rt.rd_u64(vm, recv_ptr); rcap = interp_rt.rd_u64(vm, recv_ptr + 16)
+  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+  for i..fex.c:
+   if akinds[i] == 1:
+    tlen = interp_rt.rd_u64(vm, vals[i] + 8); tptr = interp_rt.rd_u64(vm, vals[i])
+    if tlen != 0 && (tptr - rptr) < rcap: aliased = true
+   elif akinds[i] == 2:
+    tp = vals[i]
+    if tp == recv_ptr: aliased = true
+    else:
+     tlen = interp_rt.rd_u64(vm, tp + 8); tptr = interp_rt.rd_u64(vm, tp)
+     if tlen != 0 && (tptr - rptr) < rcap: aliased = true
+  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+  if aliased:
+   est = fstr_est(vm.sm.ctx, fex); tmp_addr = interp_rt.sp_alloc(vm, 24, 8)
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   ab = vm.astack.len; vm.astack.push(est); interp.call_fn(vm, fei.r1, 0, ab, 1, tmp_addr); vm.astack.len = ab
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   target = tmp_addr
+ for i..fex.c:
+  pfid = vm.sm.tids[fei.ord_s + i]; pe = vm.sm.ctx.ids[fex.a + i]; msp = vm.sp; av = vals[i]
+  if pe == ast.NO:
+   ls = vm.sm.ctx.strs[fex.b + i]; st = interp_rt.sp_alloc(vm, 16, 8)
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   rp = interp_rt.intern_ro(vm, ls)
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   interp_rt.wr_u64(vm, st, rp); interp_rt.wr_u64(vm, st + 8, ls.len); av = st
+  ab2 = vm.astack.len; vm.astack.push(av); argc = 1
+  if pe != ast.NO { code = fstr.parse_fspec(vm.sm.ctx.strs[fex.b + i]); if (code & 0x10000) != 0 { vm.astack.push(fstr.fspec_arg(code, vm.sm.is_signed(vm.sm.einfo[pe].ty))); argc = 2 } }
+  interp.call_fn(vm, pfid, target, ab2, argc, 0); vm.astack.len = ab2; vm.sp = msp
+  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+ if aliased:
+  ab3 = vm.astack.len; vm.astack.push(tmp_addr); interp.call_fn(vm, ei.r2, recv_ptr, ab3, 1, 0); vm.astack.len = ab3
+  if vm.flow == interp_rt.FL_NONE: interp.call_fn(vm, ei.r3, tmp_addr, vm.astack.len, 0, 0)
+ vals.close(); akinds.close(); vm.sp = msp0

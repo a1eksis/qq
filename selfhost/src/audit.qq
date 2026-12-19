@@ -1,0 +1,160 @@
+/// Ultra-compact, AST-only TCB reporter (`qq audit`).
+
+import ast.*; import cli_aux.*; import pool.*; import sigs.*
+struct AItem: fi, line, col, kind uint, name str
+struct AW: ctx const *Ctx, owner str, items *Vec<AItem>, nt, na uint
+
+_add(w *AW, fi, ln, col, kind uint, nm str) uses alloc:
+ if ln > 0 && fi < w.ctx.files.len: w.items.push(AItem{fi=fi line=ln col=col kind=kind name=nm})
+
+_aw_if(w *AW, id, d uint) uses alloc:
+ if id >= w.ctx.ifs.len: return
+ df = w.ctx.ifs[id]; _aw_e(w, df.cond, d + 1); _aw_ss(w, df.th_s, df.th_n, d + 1)
+ for i..df.el_n { el = w.ctx.elifs[df.el_s + i]; _aw_e(w, el.cond, d + 1); _aw_ss(w, el.b_s, el.b_n, d + 1) }
+ _aw_ss(w, df.eb_s, df.eb_n, d + 1)
+
+_aw_ss(w *AW, s, n, d uint) uses alloc:
+ if d > 256: return
+ for i..n:
+  if s + i >= w.ctx.ids.len: return
+  sid = w.ctx.ids[s + i]
+  if sid >= w.ctx.stmts.len: continue
+  st = w.ctx.stmts[sid]; k = st.kind
+  if k == SK_TRUST { if st.flag { w.na++; _add(w, st.file, st.line, st.col, 2, w.owner) } else { w.nt++; _add(w, st.file, st.line, st.col, 1, w.owner) }; _aw_ss(w, st.a, st.b, d + 1) }
+  elif k == SK_IF: _aw_if(w, st.a, d + 1)
+  elif k == SK_WHILE { _aw_e(w, st.a, d + 1); _aw_ss(w, st.b, st.c, d + 1) }
+  elif k == SK_FOR_RANGE || k == SK_FOR_ITER { _aw_e(w, st.a, d + 1); _aw_e(w, st.b, d + 1); _aw_ss(w, st.c, st.d, d + 1) }
+  elif k == SK_MATCH { _aw_e(w, st.a, d + 1); for j..st.c { ar = w.ctx.arms[st.b + j]; _aw_ss(w, ar.b_s, ar.b_n, d + 1) } }
+  elif k == SK_DEFER: _aw_ss(w, st.a, st.b, d + 1)
+  elif k == SK_ASSIGN { _aw_e(w, st.a, d + 1); _aw_e(w, st.c, d + 1) }
+  elif k == SK_DECL: _aw_e(w, st.b, d + 1)
+  elif k == SK_GUARD { _aw_e(w, st.a, d + 1); if st.b == GK_RETURN: _aw_e(w, st.c, d + 1) }
+  elif k == SK_EXPR || k == SK_INCDEC || k == SK_WITH || k == SK_USE || k == SK_RETURN: _aw_e(w, st.a, d + 1)
+  elif k == SK_UNPACK: _aw_e(w, st.c, d + 1)
+
+_aw_e(w *AW, id, d uint) uses alloc:
+ if id == NO || id >= w.ctx.exprs.len || d > 256: return
+ ex = w.ctx.exprs[id]; k = ex.kind
+ if k == EK_TRUST { if ex.flag { w.na++; _add(w, ex.file, ex.line, ex.col, 2, w.owner) } else { w.nt++; _add(w, ex.file, ex.line, ex.col, 1, w.owner) }; _aw_ss(w, ex.a, ex.b, d + 1) }
+ elif k == EK_UNARY || k == EK_CAST: _aw_e(w, ex.b, d + 1)
+ elif k == EK_BINARY { _aw_e(w, ex.b, d + 1); _aw_e(w, ex.c, d + 1) }
+ elif k == EK_INDEX || k == EK_COALESCE { _aw_e(w, ex.a, d + 1); _aw_e(w, ex.b, d + 1) }
+ elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY || k == EK_FIELD: _aw_e(w, ex.a, d + 1)
+ elif k == EK_SLICE { _aw_e(w, ex.a, d + 1); _aw_e(w, ex.b, d + 1); _aw_e(w, ex.c, d + 1) }
+ elif k == EK_CALL { _aw_e(w, ex.a, d + 1); for i..ex.ival { _aw_e(w, w.ctx.cargs[ex.d + i].val, d + 1) } }
+ elif k == EK_FSTR { for i..ex.c { pe = w.ctx.ids[ex.a + i]; if pe != NO: _aw_e(w, pe, d + 1) } }
+ elif k == EK_CHAINED || k == EK_ARRAY { for i..ex.b { _aw_e(w, w.ctx.ids[ex.a + i], d + 1) } }
+ elif k == EK_IN { _aw_e(w, ex.a, d + 1); for i..ex.c { _aw_e(w, w.ctx.ids[ex.b + i], d + 1) } }
+ elif k == EK_STRUCT { for i..ex.c { _aw_e(w, w.ctx.lfields[ex.b + i].val, d + 1) } }
+ elif k == EK_IF: _aw_if(w, ex.a, d + 1)
+ elif k == EK_MATCH { _aw_e(w, ex.a, d + 1); for j..ex.c { ar = w.ctx.arms[ex.b + j]; _aw_ss(w, ar.b_s, ar.b_n, d + 1) } }
+ elif k == EK_CATCH { _aw_e(w, ex.a, d + 1); for j..ex.c { ca = w.ctx.carms[ex.b + j]; _aw_ss(w, ca.b_s, ca.b_n, d + 1) } }
+ elif k == EK_GENERIC_REF: _aw_e(w, ex.a, d + 1)
+ elif k == EK_LAMBDA: _aw_ss(w, ex.c, ex.d, d + 1)
+
+_item_lt(ctx const *Ctx, a, b AItem) bool:
+ if a.fi != b.fi: str_lt(ctx.files[a.fi].path, ctx.files[b.fi].path)
+ elif a.line != b.line: a.line < b.line
+ elif a.col != b.col: a.col < b.col
+ elif a.kind != b.kind: a.kind < b.kind
+ else: str_lt(a.name, b.name)
+
+_sift(ctx const *Ctx, v *Vec<AItem>, root, end uint):
+ r = root
+ while r * 2 + 1 < end:
+  c = r * 2 + 1
+  if c + 1 < end && _item_lt(ctx, v[c], v[c + 1]): c++
+  if !_item_lt(ctx, v[r], v[c]): return
+  t = v[r]; v[r] = v[c]; v[c] = t; r = c
+
+_sort_items(ctx const *Ctx, v *Vec<AItem>):
+ n = v.len
+ if n <= 1: return
+ i = n / 2
+ while i > 0 { i--; _sift(ctx, v, i, n) }
+ e = n
+ while e > 1 { e--; t = v[0]; v[0] = v[e]; v[e] = t; _sift(ctx, v, 0, e) }
+
+_kind_str(k uint) str:
+ if k == 1: "trust" elif k == 2: "trust_arena" elif k == 3: "uses_mem" else: "extern"
+
+_run_audit(wsp *Pool, ctx const *Ctx, no_std, summary, as_json bool) uses io alloc mem:
+ mids = vec.with_cap<uint>(ctx.mods.len); seen = map.str_new()
+ for mi..ctx.mods.len:
+  m = ctx.mods[mi]
+  if m.file >= ctx.files.len: continue
+  p = ctx.files[m.file].path
+  if (no_std && (m.is_std || is_std_path(p))) || seen.has(p): continue
+  seen.set(p, 1); mids.push(mi)
+ seen.close()
+ for i in 1..mids.len:
+  kv = mids[i]; kp = ctx.files[ctx.mods[kv].file].path; j = i
+  while j > 0 && str_lt(kp, ctx.files[ctx.mods[mids[j - 1]].file].path) { mids[j] = mids[j - 1]; j-- }
+  mids[j] = kv
+ items = vec.new<AItem>(); w = AW{ctx=ctx owner="" items=&items nt=0 na=0}
+ tot_l = 0; nm = 0; ne = 0; nx = 0
+ for ii..mids.len:
+  m = ctx.mods[mids[ii]]; li = build_lines(ctx.files[m.file].src); tot_l += li.nlines; li.offs.close()
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]; k = dl.kind
+   if k == DK_FN:
+    fd = ctx.fndecls[dl.a]
+    own = if fd.recv.len > 0: join3(wsp, fd.recv, ".", fd.name) else: fd.name
+    w.owner = own
+    for ei..fd.eff_n { if ctx.strs[fd.eff_s + ei] == "mem" { nm++; _add(&w, fd.file, fd.line, fd.col, 3, own); break } }
+    for ri..fd.req_n: _aw_e(&w, ctx.ids[fd.req_s + ri], 0)
+    for ei..fd.ens_n: _aw_e(&w, ctx.ids[fd.ens_s + ei], 0)
+    _aw_ss(&w, fd.body_s, fd.body_n, 0)
+   elif k == DK_EXTERN:
+    ne++; en = dl.name
+    if dl.val != NO && dl.val < ctx.ext_clauses.len:
+     ec = ctx.ext_clauses[dl.val]
+     if ec.req_n > 0 || ec.ens_n > 0 { nx++; en = join2(wsp, dl.name, if ec.req_n > 0 && ec.ens_n > 0: " [req/ens]" elif ec.req_n > 0: " [req]" else: " [ens]") }
+    _add(&w, dl.file, dl.line, dl.col, 4, en)
+   elif k == DK_CONST || k == DK_GLOBAL { w.owner = dl.name; _aw_e(&w, dl.val, 0) }
+   elif k == DK_TEST { w.owner = "test"; _aw_ss(&w, dl.a, dl.b, 0) }
+ _sort_items(ctx, &items)
+ tf = 0
+ for i..items.len { if i == 0 || items[i].fi != items[i - 1].fi: tf++ }
+ sb = str.buf_with_cap(if summary: 128 else: 128 + items.len * 48)
+ if as_json:
+  sb.push("{\"files\":"); sb.push_u64(mids.len); sb.push(",\"lines\":"); sb.push_u64(tot_l)
+  sb.push(",\"trust\":"); sb.push_u64(w.nt); sb.push(",\"trust_arena\":"); sb.push_u64(w.na)
+  sb.push(",\"uses_mem\":"); sb.push_u64(nm); sb.push(",\"extern\":"); sb.push_u64(ne)
+  sb.push(",\"axioms\":"); sb.push_u64(nx); sb.push(",\"tcb_files\":"); sb.push_u64(tf)
+  if !summary:
+   sb.push(",\"items\":[")
+   for i..items.len:
+    it = items[i]; if i > 0: sb.push_byte(',')
+    sb.push("{\"file\":\""); push_json_esc(&sb, ctx.files[it.fi].path); sb.push("\",\"line\":"); sb.push_u64(it.line)
+    sb.push(",\"kind\":\""); sb.push(_kind_str(it.kind)); sb.push("\",\"name\":\""); push_json_esc(&sb, it.name); sb.push("\"}")
+   sb.push_byte(']')
+  sb.push("}\n")
+ else:
+  sb.push("audit: "); sb.push_u64(mids.len); sb.push(" files ("); sb.push_u64(tot_l)
+  sb.push("L) | trust="); sb.push_u64(w.nt); sb.push(" arena="); sb.push_u64(w.na)
+  sb.push(" uses_mem="); sb.push_u64(nm); sb.push(" extern="); sb.push_u64(ne)
+  sb.push(" axioms="); sb.push_u64(nx); sb.push(" (tcb_files="); sb.push_u64(tf); sb.push(")\n")
+  if !summary:
+   for i..items.len { it = items[i]; sb.push(ctx.files[it.fi].path); sb.push_byte(':'); sb.push_u64(it.line); sb.push_byte(' '); sb.push(_kind_str(it.kind)); sb.push_byte(' '); sb.push(it.name); sb.push_byte('\n') }
+ io.print(sb.as_str()); sb.close(); items.close(); mids.close()
+
+/// `qq audit [--no-deps] [--no-std] [--summary] [--json] [files...]`
+cmd_audit(st, n uint) int uses io alloc mem:
+ no_deps = false; no_std = false; summary = false; as_json = false; files = vec.new<str>()
+ for i in st..n:
+  a = os.argv(i)
+  if a == "--no-deps": no_deps = true
+  elif a == "--no-std": no_std = true
+  elif a == "--summary" || a == "-s": summary = true
+  elif a == "--json": as_json = true
+  elif str.starts_with(a, "-") { files.close(); return err_flag("audit", a) }
+  else: files.push(a)
+ fsp = pool_new(); ctx = ctx_new()
+ if !resolve_cli_files(&fsp, &files) { files.close(); fsp.close(); close_ctx_srcs(&ctx); return 2 }
+ lok = if no_deps: parse_files_only(&ctx, &files) else: load.load_files(&ctx, &files)
+ files.close(); fsp.close()
+ if !lok { close_ctx_srcs(&ctx); return 1 }
+ wsp = pool_new(); _run_audit(&wsp, &ctx, no_std, summary, as_json)
+ wsp.close(); close_ctx_srcs(&ctx)
+ 0

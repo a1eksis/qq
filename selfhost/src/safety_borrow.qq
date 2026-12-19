@@ -1,0 +1,486 @@
+/// Borrow-owner tracking, close-path extraction, Send/init checks, escape-store helpers, and leak warnings.
+
+import ast.*; import safety_state.*; import tys.*
+struct VarPath: ok bool, vid uint, path str
+
+_ext_borrows(edges *Vec<BEdge>, lid uint, out *Vec<uint>) uses alloc:
+ for i..edges.len:
+  if edges[i].src == lid: safety_util.push_u_uniq(out, edges[i].own)
+
+collect_ptr_borrows(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
+ sm = sc.sm; cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ex = sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_IDENT && safety_util.is_local_expr(sm, cur):
+   _ext_borrows(&st.borrows, sm.einfo[cur].r1, out); return
+  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_STRUCT:
+   for i..ex.c: collect_ptr_borrows(sc, sm.ctx.lfields[ex.b + i].val, st, out)
+   return
+  elif k == EK_ARRAY:
+   for i..ex.b: collect_ptr_borrows(sc, sm.ctx.ids[ex.a + i], st, out)
+   return
+  elif k == EK_CALL && sm.einfo[ex.a].rk == RK_ENUM_VAL:
+   for i..ex.ival: collect_ptr_borrows(sc, sm.ctx.cargs[ex.d + i].val, st, out)
+   return
+  else: return
+  d++
+
+collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
+ sm = sc.sm; cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ei = sm.einfo[cur]; rk = ei.rk
+  if rk == RK_LOCAL:
+   safety_util.push_u_uniq(out, ei.r1); _ext_borrows(&st.borrows, ei.r1, out); return
+  if rk == RK_SELF || rk == RK_SELF_FIELD:
+   if sc.self_vid != NO: safety_util.push_u_uniq(out, sc.self_vid)
+   return
+  if rk == RK_WITH_FIELD:
+   v = with_vid(sc, ei.r1)
+   safety_util.push_u_uniq(out, v); _ext_borrows(&st.borrows, v, out); return
+  ex = sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_ADDROF || k == EK_TRY: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_DEREF:
+   b0 = out.len; ow = expr_owners(sc, ex.a, st)
+   for i..ow.b.len: safety_util.push_u_uniq(out, ow.b[i])
+   own_close(&ow)
+   collect_ptr_borrows(sc, ex.a, st, out)
+   if out.len == b0 { cur = ex.a; d++; continue }
+   return
+  elif k == EK_CALL || k == EK_STRUCT || k == EK_ARRAY || k == EK_IF || k == EK_MATCH || k == EK_CATCH || k == EK_TRUST || k == EK_COALESCE:
+   ow = expr_owners(sc, cur, st)
+   for i..ow.b.len: safety_util.push_u_uniq(out, ow.b[i])
+   own_close(&ow); return
+  else: return
+  d++
+
+_collect_owners_any(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
+ if !safety_util.is_escape_expr_ty(sc.sm, id): return
+ tmp = own_new()
+ collect_owners(sc, id, st, &tmp)
+ for i..tmp.b.len: safety_util.push_u_uniq(out, tmp.b[i])
+ for i..tmp.a.len: safety_util.push_u_uniq(out, tmp.a[i])
+ own_close(&tmp)
+ if sc.sm.is_ptr(sc.sm.einfo[id].ty): collect_place_owners(sc, id, st, out)
+
+tail_owners(sc *SCtx, s, n uint, st *State) OwnPair uses alloc:
+ out=own_new(); _collect_tail_owners(sc,s,n,st,&out); out
+
+_collect_tail_owners(sc *SCtx, s, n uint, st *State, out *OwnPair) uses alloc:
+ if n == 0: return
+ ctx = sc.sm.ctx; ls = ctx.stmts[ctx.ids[s + n - 1]]; k = ls.kind
+ if k == SK_EXPR: collect_owners(sc, ls.a, st, out)
+ elif k == SK_TRUST: _collect_tail_owners(sc, ls.a, ls.b, st, out)
+ elif k == SK_IF:
+  d = ctx.ifs[ls.a]
+  _collect_tail_owners(sc, d.th_s, d.th_n, st, out)
+  for i..d.el_n { el = ctx.elifs[d.el_s + i]; _collect_tail_owners(sc, el.b_s, el.b_n, st, out) }
+  _collect_tail_owners(sc, d.eb_s, d.eb_n, st, out)
+ elif k == SK_MATCH:
+  for i..ls.c { ar = ctx.arms[ls.b + i]; _collect_tail_owners(sc, ar.b_s, ar.b_n, st, out) }
+
+_collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnPair) uses alloc:
+ fm = sc.sum.ret_b[fid]; fa = sc.sum.ret_a[fid]
+ if fm == 0 && fa == 0: return
+ if recv != NO:
+  if (fm & 1) != 0: collect_place_owners(sc, recv, st, &out.b)
+  if (fa & 1) != 0: collect_place_owners(sc, recv, st, &out.a)
+ for ai..ex.ival:
+  pi = safety_util.arg_to_param(sc.sm, id, ai)
+  if pi < 63:
+   bit = 1 << (pi + 1); av = sc.sm.ctx.cargs[ex.d + ai].val
+   if (fm & bit) != 0: collect_owners(sc, av, st, out)
+   if (fa & bit) != 0:
+    tmp = own_new(); collect_owners(sc, av, st, &tmp)
+    for k..tmp.b.len: safety_util.push_u_uniq(&out.a, tmp.b[k])
+    for k..tmp.a.len: safety_util.push_u_uniq(&out.a, tmp.a[k])
+    own_close(&tmp)
+
+_collect_place_arena(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
+ sm = sc.sm; cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ei = sm.einfo[cur]; ex = sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_IDENT && safety_util.is_local_expr(sm, cur) { _ext_borrows(&st.arena, ei.r1, out); return }
+  if k == EK_IDENT && ei.rk == RK_WITH_FIELD { _ext_borrows(&st.arena, with_vid(sc, ei.r1), out); return }
+  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_DEREF || k == EK_ADDROF || k == EK_TRY: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else:
+   ow = expr_owners(sc, cur, st)
+   for i..ow.a.len: safety_util.push_u_uniq(out, ow.a[i])
+   own_close(&ow); return
+  d++
+
+collect_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
+ if id == NO: return
+ sm = sc.sm; ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k >= EK_INT && k <= EK_NONE: return
+ if k == EK_ADDROF { collect_place_owners(sc, ex.a, st, &out.b); _collect_place_arena(sc, ex.a, st, &out.a); return }
+ if k == EK_DEREF && sm.einfo[id].ty != NO && sm.tys[sm.einfo[id].ty].kind == K_ENUM:
+  collect_place_owners(sc, id, st, &out.b); _collect_place_arena(sc, ex.a, st, &out.a); return
+ if k == EK_IDENT && safety_util.is_local_expr(sm, id):
+  v = sm.einfo[id].r1; _ext_borrows(&st.borrows, v, &out.b); _ext_borrows(&st.arena, v, &out.a)
+  if sm.einfo[id].iface_impl != NO && sm.is_ptr(sm.einfo[id].ty): safety_util.push_u_uniq(&out.b, v)
+  return
+ if k == EK_SLICE:
+  bt = sm.einfo[ex.a].ty
+  if sm.tys[bt].kind == K_ARRAY || sm.vec_buf_elem(bt) != NO: collect_place_owners(sc, ex.a, st, &out.b)
+  collect_owners(sc, ex.a, st, out)
+  return
+ if k == EK_FIELD:
+  if ex.s == "ptr": collect_place_owners(sc, ex.a, st, &out.b)
+  elif ex.s != "len" && safety_util.is_escape_expr_ty(sm, id): collect_owners(sc, ex.a, st, out)
+  return
+ if k == EK_INDEX { if safety_util.is_escape_expr_ty(sm, id) { collect_owners(sc, ex.a, st, out) }; return }
+ if k == EK_CAST { collect_owners(sc, ex.b, st, out); return }
+ if k == EK_TRY { collect_owners(sc, ex.a, st, out); return }
+ if k == EK_COALESCE { collect_owners(sc, ex.a, st, out); collect_owners(sc, ex.b, st, out); return }
+ if k == EK_BINARY { if ex.a == BO_ADD || ex.a == BO_SUB { collect_owners(sc, ex.b, st, out); collect_owners(sc, ex.c, st, out) }; return }
+ if k == EK_ARRAY { for i..ex.b { collect_owners(sc, ctx.ids[ex.a + i], st, out) }; return }
+ if k == EK_STRUCT { for i..ex.c { collect_owners(sc, ctx.lfields[ex.b + i].val, st, out) }; return }
+ if k == EK_IF:
+  d = ctx.ifs[ex.a]
+  _collect_tail_owners(sc, d.th_s, d.th_n, st, out); _collect_tail_owners(sc, d.eb_s, d.eb_n, st, out)
+  for i..d.el_n { el = ctx.elifs[d.el_s + i]; _collect_tail_owners(sc, el.b_s, el.b_n, st, out) }
+  return
+ if k == EK_MATCH { for i..ex.c { ar = ctx.arms[ex.b + i]; _collect_tail_owners(sc, ar.b_s, ar.b_n, st, out) }; return }
+ if k == EK_CATCH:
+  collect_owners(sc, ex.a, st, out)
+  for i..ex.c { ca = ctx.carms[ex.b + i]; _collect_tail_owners(sc, ca.b_s, ca.b_n, st, out) }
+  return
+ if k == EK_TRUST { _collect_tail_owners(sc, ex.a, ex.b, st, out); return }
+ if k == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE:
+  cs = sm.einfo[id].r3; cn = sm.einfo[id].r4
+  for ci..cn:
+   cp = sm.caps[cs + ci]
+   if cp.is_self { if sc.self_vid != NO { safety_util.push_u_uniq(&out.b, sc.self_vid) } }
+   elif cp.outer_cap == NO && cp.outer_lid != NO { safety_util.push_u_uniq(&out.b, cp.outer_lid); _ext_borrows(&st.borrows, cp.outer_lid, &out.b); _ext_borrows(&st.arena, cp.outer_lid, &out.a) }
+  return
+ if k == EK_CALL:
+  cei = sm.einfo[ex.a]; rk = cei.rk
+  if rk == RK_BUILTIN:
+   bid = cei.r1
+   if (bid == BI_LOAD || bid == BI_CAST) && ex.ival > 0: collect_owners(sc, ctx.cargs[ex.d].val, st, out)
+   return
+  if rk == RK_ENUM_VAL:
+   for ai..ex.ival:
+    av = ctx.cargs[ex.d + ai].val; t = sm.einfo[av].ty
+    collect_owners(sc, av, st, out)
+    if t != NO && sm.is_ptr(t) && sc.sum.is_owning_ty(sm, sm.tys[t].a): collect_place_owners(sc, av, st, &out.b)
+   return
+  if rk == RK_METHOD { _collect_call_owners(sc, id, if cei.r2 == 1: NO else: ctx.exprs[ex.a].a, cei.r1, ex, st, out); return }
+  if rk == RK_FN { _collect_call_owners(sc, id, NO, cei.r1, ex, st, out); return }
+  if rk == RK_IFACE_CALL { collect_place_owners(sc, ctx.exprs[ex.a].a, st, &out.b) }
+  elif cei.ty != NO && sm.tys[cei.ty].kind == K_CLOSURE && safety_util.is_escape_expr_ty(sm, id): collect_owners(sc, ex.a, st, out)
+  for ai..ex.ival: _collect_owners_any(sc, ctx.cargs[ex.d + ai].val, st, &out.b)
+
+expr_owners(sc *SCtx, id uint, st *State) OwnPair uses alloc:
+ out = own_new()
+ if safety_util.is_escape_expr_ty(sc.sm, id): collect_owners(sc, id, st, &out)
+ out
+
+join_segs_rev_from(sc *SCtx, start uint) str uses alloc:
+ n = sc.c_segs.len
+ if n <= start: return ""
+ if n == start + 1: return sc.c_segs[start]
+ tot = 0; i = n
+ while i > start { i--; tot += sc.c_segs[i].len }
+ if tot == 0: return ""
+ p = sc.sp.alloc_bytes(tot); off = 0; i = n
+ trust:
+  while i > start:
+   i--; sg = sc.c_segs[i]
+   if sg.len > 0 { memcpy((p as uint + off) as *byte, sg.ptr, sg.len); off += sg.len }
+  p[0..tot] as str
+
+is_capture_root(sm *Sema, id uint) bool:
+ cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  if sm.einfo[cur].rk == RK_CAPTURE: return true
+  ex = sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_ADDROF: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else: return false
+  d++
+ false
+
+_build_vp(sp *pool.Pool, segs []str, ivs []uint, kinds []byte, n uint) str uses alloc:
+ if n == 0: return ""
+ if n == 1 && kinds[0] == 1: return trust { pool.join2(sp, ".", segs[0]) }
+ tmp byte[24]; tot = 0; i = n
+ while i > 0:
+  i--; k = kinds[i]
+  if k == 1: tot += 1 + segs[i].len
+  else { x = ivs[i]; dl = 1; while x >= 10 { x /= 10; dl++ }; tot += 2 + dl }
+ p = sp.alloc_bytes(tot); off = 0; i = n
+ trust:
+  while i > 0:
+   i--; k = kinds[i]
+   if k == 1:
+    p[off] = '.'; off++; sg = segs[i]
+    if sg.len > 0 { memcpy((p as uint + off) as *byte, sg.ptr, sg.len); off += sg.len }
+   else:
+    p[off] = '['; off++
+    x = ivs[i]; di = 24
+    if x == 0 { di = 23; tmp[23] = '0' }
+    else { while x > 0 { di--; tmp[di] = ('0' as uint + x % 10) as byte; x /= 10 } }
+    dl = 24 - di; memcpy((p as uint + off) as *byte, (tmp.ptr as uint + di) as const *byte, dl); off += dl
+    p[off] = ']'; off++
+  p[0..tot] as str
+
+extract_var_path(sc *SCtx, id uint) VarPath uses alloc:
+ sm = sc.sm; ctx = sm.ctx
+ if id < ctx.exprs.len && ctx.exprs[id].kind == EK_IDENT:
+  ei0 = sm.einfo[id]
+  if ei0.rk == RK_LOCAL: return VarPath{ok=true vid=ei0.r1 path=""}
+  if ei0.rk == RK_SELF_FIELD:
+   fnm = sm.sfields[sm.structs[ei0.r1].f_s + ei0.r2].name
+   return VarPath{ok=sc.self_vid != NO vid=sc.self_vid path=trust { pool.join2(sc.sp, ".", fnm) }}
+  return VarPath{ok=false vid=NO path=""}
+ segs str[33]; ivs uint[33]; kinds byte[33]; n = 0; cur = id; d = 0
+ while cur != NO && cur < ctx.exprs.len && d < 32:
+  ei = sm.einfo[cur]
+  if ei.rk == RK_SELF_FIELD:
+   fnm = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].name
+   segs[n] = fnm; kinds[n] = 1; n++
+   return VarPath{ok=sc.self_vid != NO vid=sc.self_vid path=_build_vp(sc.sp, segs[0..n], ivs[0..n], kinds[0..n], n)}
+  ex = ctx.exprs[cur]; k = ex.kind
+  if k == EK_IDENT:
+   if !safety_util.is_local_expr(sm, cur): return VarPath{ok=false vid=NO path=""}
+   return VarPath{ok=true vid=ei.r1 path=_build_vp(sc.sp, segs[0..n], ivs[0..n], kinds[0..n], n)}
+  if k == EK_FIELD { segs[n] = ex.s; kinds[n] = 1; n++; cur = ex.a }
+  elif k == EK_INDEX:
+   ix = ctx.exprs[ex.b]
+   if ix.kind == EK_INT { ivs[n] = ix.ival; kinds[n] = 2; n++ }
+   else { n = 0 }
+   cur = ex.a
+  else { break }
+  d++
+ VarPath{ok=false vid=NO path=""}
+
+_check_chan_rec(sc *SCtx, ty, fi, ln, col uint, seen *Vec<uint>) uses alloc mem io:
+ if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return
+ if ty < sc.sm.ty_flags.len && (sc.sm.ty_flags[ty] & 32) == 0: return
+ seen.push(ty); sm = sc.sm
+ if lambda.check_send_container(sc, ty, fi, ln, col): return
+ t = sm.tys[ty]; k = t.kind
+ if k == K_PTR || k == K_OPT || k == K_SLICE || k == K_ARRAY: _check_chan_rec(sc, t.a, fi, ln, col, seen)
+ elif k == K_STRUCT:
+  si = sm.structs[t.a]
+  for i..si.f_n: _check_chan_rec(sc, sm.sfields[si.f_s + i].ty, fi, ln, col, seen)
+ elif k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n:
+   vi = sm.evars[ei.v_s + i]
+   for j..vi.f_n: _check_chan_rec(sc, sm.vfields[vi.f_s + j].ty, fi, ln, col, seen)
+
+check_chan_send(sc *SCtx, ty, fi, ln, col uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || sc.skip_send || ty == NO || ty == T_ERR || sc.sm.tys[ty].kind <= K_BYTES: return
+ if ty < sc.sm.ty_flags.len && (sc.sm.ty_flags[ty] & 32) == 0: return
+ seen = vec.new<uint>(); _check_chan_rec(sc, ty, fi, ln, col, &seen); seen.close()
+
+check_struct_lit_init(sc *SCtx, sid, ty uint, ex Expr, fi, ln, col uint) uses alloc mem io:
+ sm = sc.sm
+ if sc.in_trust || sc.fn_has_mem || !safety_util.has_nonnull_default0(sm, ty): return
+ si = sm.structs[sid]; fn_ = si.f_n
+ if fn_ <= 64:
+  mask = 0
+  for i..ex.c:
+   lf = sm.ctx.lfields[ex.b + i]
+   k = if !lf.has_name: i elif i < fn_ && sm.sfields[si.f_s + i].name == lf.name: i else: sm.field_idx(sid, lf.name)
+   if k < fn_: mask |= 1 << k
+  full = if fn_ == 64: NO else: (1 << fn_) - 1
+  if mask == full: return
+  for k..fn_:
+   if (mask & (1 << k)) == 0:
+    sf = sm.sfields[si.f_s + k]
+    if safety_util.has_nonnull_default0(sm, sf.ty):
+     msg = trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "struct literal '", si.name, "' omits non-null field '"), sf.name, "'") }
+     err_code(sm.ctx, "E133", fi, ln, col, msg)
+  return
+ init = vec.with_cap<byte>(fn_)
+ for _i..fn_: init.push(0)
+ for i..ex.c:
+  lf = sm.ctx.lfields[ex.b + i]
+  k = if !lf.has_name: i elif i < fn_ && sm.sfields[si.f_s + i].name == lf.name: i else: sm.field_idx(sid, lf.name)
+  if k < fn_: init[k] = 1
+ for k..fn_:
+  if init[k] == 0:
+   sf = sm.sfields[si.f_s + k]
+   if safety_util.has_nonnull_default0(sm, sf.ty):
+    msg = trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "struct literal '", si.name, "' omits non-null field '"), sf.name, "'") }
+    err_code(sm.ctx, "E133", fi, ln, col, msg)
+ init.close()
+
+_is_ref_or_pal(sc *SCtx, st *State, v uint) bool:
+ (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0)
+
+escape_store_target(sc *SCtx, st *State, id uint, allow_direct bool) str uses alloc:
+ sm = sc.sm; cur = id; derefed = allow_direct; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ei = sm.einfo[cur]; rk = ei.rk
+  if rk == RK_GLOBAL: return "global variable"
+  if rk == RK_CAPTURE: return "captured outer variable"
+  if rk == RK_SELF_FIELD: return "receiver field"
+  if rk == RK_SELF: return if derefed: "dereferenced parameter" else: ""
+  if rk == RK_WITH_FIELD:
+   ip = (ei.r1 < sc.with_has.len && sc.with_has[ei.r1] != 0 && sc.with_roots[ei.r1].is_param_esc) || _is_ref_or_pal(sc, st, ei.r1)
+   return if ip: "dereferenced parameter" else: ""
+  if rk == RK_LOCAL: return if derefed && _is_ref_or_pal(sc, st, ei.r1): "dereferenced parameter" else: ""
+  ex = sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_DEREF { derefed = true; cur = ex.a }
+  elif k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { derefed = true }; cur = ex.a }
+  elif k == EK_INDEX:
+   bt = sm.einfo[ex.a].ty; bk = sm.tys[bt].kind
+   if bk == K_PTR || bk == K_SLICE || bk == K_BYTES || sm.vec_buf_elem(bt) != NO: derefed = true
+   cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else:
+   if !derefed: return ""
+   if is_param_alias_expr(sc, st, cur): return "dereferenced parameter"
+   gs = vec.new<uint>(); expr_globals(sc, cur, st, &gs); hg = gs.len > 0; gs.close()
+   return if hg: "global variable" else: ""
+  d++
+ ""
+
+taint_escape_target(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc mem io:
+ kd = escape_store_target(sc, st, target, true)
+ if kd.len > 0:
+  msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot store reference to local stack variable into ", kd, " (dangling pointer)") }
+  emit_e122(sc, fi, ln, col, msg)
+ else:
+  r = local_root_vid(sc.sm, target)
+  if r != NO && r < st.flags.len: st.flags[r] = st.flags[r] | FL_ALIAS
+
+_tail_param_alias(sc *SCtx, st *State, s, n uint) bool uses alloc:
+ if n == 0: return false
+ ls = sc.sm.ctx.stmts[sc.sm.ctx.ids[s + n - 1]]
+ ls.kind == SK_EXPR && is_param_alias_expr(sc, st, ls.a)
+
+is_param_alias_expr(sc *SCtx, st *State, id uint) bool uses alloc:
+ if id == NO || !safety_util.is_escape_expr_ty(sc.sm, id): return false
+ sm = sc.sm; ctx = sm.ctx; cur = id; d = 0
+ while cur != NO && cur < ctx.exprs.len && d < 32:
+  ei = sm.einfo[cur]; rk = ei.rk
+  if rk == RK_LOCAL: return _is_ref_or_pal(sc, st, ei.r1)
+  if rk == RK_SELF_FIELD || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_CAPTURE: return true
+  if rk == RK_WITH_FIELD: return ei.r1 < sc.with_has.len && sc.with_has[ei.r1] != 0 && sc.with_roots[ei.r1].is_param_esc
+  ex = ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_TRY: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_ADDROF:
+   return (sm.tys[sm.einfo[ex.a].ty].kind == K_STRUCT || sm.einfo[ex.a].rk == RK_CAPTURE) && escape_store_target(sc, st, ex.a, true).len > 0
+  elif k == EK_STRUCT:
+   for i..ex.c { if is_param_alias_expr(sc, st, ctx.lfields[ex.b + i].val) { return true } }
+   return false
+  elif k == EK_ARRAY:
+   for i..ex.b { if is_param_alias_expr(sc, st, ctx.ids[ex.a + i]) { return true } }
+   return false
+  elif k == EK_COALESCE: return is_param_alias_expr(sc, st, ex.a) || is_param_alias_expr(sc, st, ex.b)
+  elif k == EK_BINARY: return (ex.a == BO_ADD || ex.a == BO_SUB) && (is_param_alias_expr(sc, st, ex.b) || is_param_alias_expr(sc, st, ex.c))
+  elif k == EK_IF:
+   di = ctx.ifs[ex.a]
+   if _tail_param_alias(sc, st, di.th_s, di.th_n) || _tail_param_alias(sc, st, di.eb_s, di.eb_n): return true
+   for i..di.el_n { el = ctx.elifs[di.el_s + i]; if _tail_param_alias(sc, st, el.b_s, el.b_n) { return true } }
+   return false
+  elif k == EK_MATCH:
+   for i..ex.c { ar = ctx.arms[ex.b + i]; if _tail_param_alias(sc, st, ar.b_s, ar.b_n) { return true } }
+   return false
+  elif k == EK_TRUST: return _tail_param_alias(sc, st, ex.a, ex.b)
+  elif k == EK_CATCH:
+   if is_param_alias_expr(sc, st, ex.a): return true
+   for i..ex.c { ca = ctx.carms[ex.b + i]; if _tail_param_alias(sc, st, ca.b_s, ca.b_n) { return true } }
+   return false
+  elif k == EK_CALL:
+   cei = sm.einfo[ex.a]; crk = cei.rk
+   if crk == RK_BUILTIN:
+    b = cei.r1
+    if b == BI_ALLOC || b == BI_REALLOC || b == BI_ARG || b == BI_GETENV || b == BI_READ_DIR || b == BI_REALPATH: return false
+   if crk == RK_FN || crk == RK_METHOD:
+    fid = cei.r1; m = sc.sum.ret_b[fid] | sc.sum.ret_a[fid]
+    if crk == RK_METHOD && cei.r2 == 0 && (m & 1) != 0 && is_param_alias_expr(sc, st, ctx.exprs[ex.a].a): return true
+    for ai..ex.ival:
+     pi = safety_util.arg_to_param(sm, cur, ai)
+     if (pi >= 63 || (m & (1 << (pi + 1))) != 0) && is_param_alias_expr(sc, st, ctx.cargs[ex.d + ai].val): return true
+    return false
+   if crk == RK_IFACE_CALL && is_param_alias_expr(sc, st, ctx.exprs[ex.a].a): return true
+   for ai..ex.ival { if is_param_alias_expr(sc, st, ctx.cargs[ex.d + ai].val) { return true } }
+   return false
+  else: return false
+  d++
+ false
+
+track_owned_local(sc *SCtx, lid uint, nm str, ty, fi, ln, col uint) uses alloc:
+ if !sc.warn_leaks || nm == "_" || lid >= sc.nloc || sc.is_param[lid] != 0 || sc.seen_owned[lid] != 0: return
+ if sc.sum.is_owning_ty(sc.sm, ty):
+  sc.seen_owned[lid] = 1
+  sc.owned.push(OwnedItem{lid=lid fi=fi ln=ln col=col})
+
+warn_unclosed_range(sc *SCtx, st *State, s, e uint) uses alloc mem io:
+ mask = FL_CLOSED | FL_MOVED | FL_RAII | FL_DEFER
+ for i in s..e:
+  it = sc.owned[i]
+  if it.lid < st.flags.len && (st.flags[it.lid] & mask) == 0:
+   k = (it.lid << 32) ^ (it.fi << 20) ^ (it.ln << 8) ^ it.col
+   if safety_util.set_has_add(&sc.seen_e131, k):
+    msg = trust { pool.join3(&sc.sm.ctx.sp, "owning variable '", lname(sc, it.lid), "' may leak without calling '.close()'") }
+    safety_util.emit_warn_e131(sc.sm.ctx, it.fi, it.ln, it.col, msg)
+
+_set_nm(sc *SCtx, lid uint, nm str):
+ if lid != NO && lid < sc.lid_name.len && sc.lid_name[lid].len == 0: sc.lid_name[lid] = nm
+
+_names_e(sc *SCtx, id uint):
+ if id == NO: return
+ ctx = sc.sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_IF:
+  d = ctx.ifs[ex.a]; _names_e(sc, d.cond)
+  if d.has_bind: _set_nm(sc, sc.sm.if_var[ex.a], d.bind)
+  _names_s(sc, d.th_s, d.th_n)
+  for i..d.el_n { eid = d.el_s + i; el = ctx.elifs[eid]; _names_e(sc, el.cond); if el.has_bind { _set_nm(sc, sc.sm.elif_var[eid], el.bind) }; _names_s(sc, el.b_s, el.b_n) }
+  _names_s(sc, d.eb_s, d.eb_n)
+ elif k == EK_MATCH { _names_e(sc, ex.a); _names_arms(sc, ex.b, ex.c) }
+ elif k == EK_TRUST: _names_s(sc, ex.a, ex.b)
+ elif k == EK_CATCH { _names_e(sc, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _names_s(sc, ca.b_s, ca.b_n) } }
+ elif k == EK_CALL { _names_e(sc, ex.a); for i..ex.ival { _names_e(sc, ctx.cargs[ex.d + i].val) } }
+ elif k == EK_BINARY { _names_e(sc, ex.b); _names_e(sc, ex.c) }
+ elif k == EK_UNARY || k == EK_CAST: _names_e(sc, ex.b)
+ elif k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD || k == EK_TRY: _names_e(sc, ex.a)
+ elif k == EK_INDEX || k == EK_COALESCE { _names_e(sc, ex.a); _names_e(sc, ex.b) }
+ elif k == EK_SLICE { _names_e(sc, ex.a); _names_e(sc, ex.b); _names_e(sc, ex.c) }
+
+_names_arms(sc *SCtx, a_s, a_n uint):
+ sm = sc.sm; ctx = sm.ctx
+ for i..a_n:
+  ar = ctx.arms[a_s + i]
+  for j..ar.p_n:
+   pt = ctx.pats[ar.p_s + j]; pi = sm.pinfo[ar.p_s + j]
+   for bi..pi.b_n { if bi < pt.b_n { _set_nm(sc, sm.pbinds[pi.b_s + bi].var_id, ctx.strs[pt.b_s + bi]) } }
+  _names_s(sc, ar.b_s, ar.b_n)
+
+_names_s(sc *SCtx, s, n uint):
+ sm = sc.sm; ctx = sm.ctx
+ for i..n:
+  sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind; si = sm.sinfo[sid]
+  if k == SK_DECL { _set_nm(sc, si.var_id, st.s); _names_e(sc, st.b) }
+  elif k == SK_USE { _set_nm(sc, si.var_id, st.s); _names_e(sc, st.a) }
+  elif k == SK_UNPACK { if si.var_id != NO { for j..si.extra { _set_nm(sc, sm.tids[si.var_id + j], ctx.strs[st.a + j]) } }; _names_e(sc, st.c) }
+  elif k == SK_ASSIGN:
+   te = ctx.exprs[st.a]
+   if te.kind == EK_IDENT && safety_util.is_local_expr(sm, st.a): _set_nm(sc, sm.einfo[st.a].r1, te.s)
+   _names_e(sc, st.c)
+  elif k == SK_WHILE { _names_e(sc, st.a); if st.flag { _set_nm(sc, si.var_id, st.s) }; _names_s(sc, st.b, st.c) }
+  elif k == SK_FOR_RANGE { _set_nm(sc, si.var_id, st.s); _names_s(sc, st.c, st.d) }
+  elif k == SK_FOR_ITER { _set_nm(sc, si.var_id, st.s); if st.flag { _set_nm(sc, si.var2_id, st.s2) }; _names_s(sc, st.c, st.d) }
+  elif k == SK_IF:
+   d = ctx.ifs[st.a]; _names_e(sc, d.cond)
+   if d.has_bind: _set_nm(sc, sm.if_var[st.a], d.bind)
+   _names_s(sc, d.th_s, d.th_n)
+   for j..d.el_n { eid = d.el_s + j; el = ctx.elifs[eid]; _names_e(sc, el.cond); if el.has_bind { _set_nm(sc, sm.elif_var[eid], el.bind) }; _names_s(sc, el.b_s, el.b_n) }
+   _names_s(sc, d.eb_s, d.eb_n)
+  elif k == SK_MATCH { _names_e(sc, st.a); _names_arms(sc, st.b, st.c) }
+  elif k == SK_DEFER || k == SK_TRUST: _names_s(sc, st.a, st.b)
+  elif k == SK_EXPR || k == SK_RETURN || k == SK_WITH || k == SK_INCDEC: _names_e(sc, st.a)
+  elif k == SK_GUARD { _names_e(sc, st.a); if st.b == GK_RETURN { _names_e(sc, st.c) } }
+
+build_lid_names(sc *SCtx, f FnInfo): _names_s(sc, f.body_s, f.body_n)

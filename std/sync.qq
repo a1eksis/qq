@@ -1,0 +1,498 @@
+/// Concurrency primitives: atomics, spinlocks, once, cancel, mutex/rwlock/semaphore with RAII guards, condvars, waitgroups, barriers, channels, threads, and a high-throughput worker pool.
+
+import std/vec
+
+struct Atomic: v uint
+
+atomic(v uint) Atomic: Atomic{v=v}
+Atomic.load() uint uses sync: trust { atomic_load(&v) }
+Atomic.store(x uint) uses sync: trust { atomic_store(&v,x) }
+Atomic.add(x uint) uint uses sync: trust { atomic_add(&v,x) }
+Atomic.sub(x uint) uint uses sync: trust { atomic_sub(&v,x) }
+Atomic.xchg(x uint) uint uses sync: trust { atomic_xchg(&v,x) }
+Atomic.cas(exp uint,des uint) uint uses sync: trust { atomic_cas(&v,exp,des) }
+Atomic.inc() uint uses sync: trust { atomic_add(&v,1) }
+Atomic.dec() uint uses sync: trust { atomic_sub(&v,1) }
+
+struct SpinLock: state uint
+
+spinlock() SpinLock: SpinLock{state=0}
+SpinLock.lock() uses sync { trust { while atomic_xchg(&state,1)!=0 { while atomic_load(&state)!=0: _=0 } } }
+SpinLock.unlock() uses sync: trust { atomic_store(&state,0) }
+
+/// One-time initialization guard (0=uninit, 1=running, 2=done; zero heap allocation).
+struct Once: state Atomic
+once() Once: Once{state=atomic(0)}
+Once.begin() bool uses sync:
+ while true { s=state.load(); if s==2: return false; if s==0&&state.cas(0,1)==0: return true }
+ false
+Once.finish() uses sync: state.store(2)
+
+/// Cooperative cross-thread cancellation token (zero heap allocation, lock-free).
+struct Cancel: v Atomic
+cancel() Cancel: Cancel{v=atomic(0)}
+Cancel.trigger() uses sync: v.store(1)
+Cancel.is_canceled() bool uses sync: v.load()!=0
+Cancel.reset() uses sync: v.store(0)
+
+struct Mutex: h uint
+/// RAII mutex guard (`use _g = mu.guard()` unlocks on scope exit, `return`, `?`, `break`, `continue`).
+struct MutexGuard: mu *Mutex
+MutexGuard.close() uses sync { trust { if (mu as uint)!=0 { mu.unlock(); mu=0 as *Mutex } } }
+mutex() Mutex uses alloc sync: Mutex{h=trust { mutex_new() }}
+Mutex.lock() uses sync { assert(h!=0); trust { mutex_lock(h) } }
+Mutex.unlock() uses sync { assert(h!=0); trust { mutex_unlock(h) } }
+Mutex.guard() MutexGuard uses sync { lock(); trust { MutexGuard{mu=self} } }
+Mutex.close() uses alloc sync { mh=trust { atomic_xchg(&h,0) }; if mh!=0: trust { mutex_free(mh) } }
+
+struct Cond: h uint
+cond() Cond uses alloc sync: Cond{h=trust { cond_new() }}
+Cond.wait(m *Mutex) uses sync { assert(h!=0&&m.h!=0); trust { cond_wait(h,m.h) } }
+Cond.signal() uses sync { assert(h!=0); trust { cond_signal(h) } }
+Cond.broadcast() uses sync { assert(h!=0); trust { cond_broadcast(h) } }
+Cond.close() uses alloc sync { ch=trust { atomic_xchg(&h,0) }; if ch!=0: trust { cond_free(ch) } }
+
+/// Writer-preferring reader-writer lock (`use _r = rw.rguard()` / `use _w = rw.wguard()`).
+struct RwLock: mu Mutex, cv Cond, readers, writers_wait uint, writing bool
+struct RwReadGuard: rw *RwLock
+struct RwWriteGuard: rw *RwLock
+RwReadGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.runlock(); rw=0 as *RwLock } } }
+RwWriteGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.wunlock(); rw=0 as *RwLock } } }
+rwlock() RwLock uses alloc sync: RwLock{mu=mutex() cv=cond() readers=0 writers_wait=0 writing=false}
+RwLock.rlock() uses sync { mu.lock(); while writing||writers_wait>0: cv.wait(&mu); readers++; mu.unlock() }
+RwLock.runlock() uses sync { mu.lock(); if readers>0: readers--; if readers==0: cv.broadcast(); mu.unlock() }
+RwLock.wlock() uses sync { mu.lock(); writers_wait++; while writing||readers>0: cv.wait(&mu); writers_wait--; writing=true; mu.unlock() }
+RwLock.wunlock() uses sync { mu.lock(); writing=false; cv.broadcast(); mu.unlock() }
+RwLock.rguard() RwReadGuard uses sync { rlock(); trust { RwReadGuard{rw=self} } }
+RwLock.wguard() RwWriteGuard uses sync { wlock(); trust { RwWriteGuard{rw=self} } }
+RwLock.close() uses alloc sync { cv.close(); mu.close() }
+
+/// Counting semaphore for bounding concurrency permits (`use _p = sem.guard()`).
+struct Semaphore: mu Mutex, cv Cond, permits uint
+struct SemGuard: sem *Semaphore
+SemGuard.close() uses sync { trust { if (sem as uint)!=0 { sem.release(); sem=0 as *Semaphore } } }
+semaphore(n uint) Semaphore uses alloc sync: Semaphore{mu=mutex() cv=cond() permits=n}
+Semaphore.acquire() uses sync { mu.lock(); while permits==0: cv.wait(&mu); permits--; mu.unlock() }
+Semaphore.try_acquire() bool uses sync { mu.lock(); if permits==0 { mu.unlock(); return false }; permits--; mu.unlock(); true }
+Semaphore.release() uses sync { mu.lock(); if permits<0xffff_ffff_ffff_ffff: permits++; cv.signal(); mu.unlock() }
+Semaphore.available() uint uses sync { mu.lock(); n=permits; mu.unlock(); n }
+Semaphore.guard() SemGuard uses sync { acquire(); trust { SemGuard{sem=self} } }
+Semaphore.close() uses alloc sync { cv.close(); mu.close() }
+
+struct WaitGroup: mu Mutex, cv Cond, count uint
+waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond() count=0}
+WaitGroup.add(n uint) uses sync panic { mu.lock(); if n>(0xffff_ffff_ffff_ffff-count) { mu.unlock(); trap() }; count+=n; mu.unlock() }
+WaitGroup.done() uses sync { mu.lock(); if count>0: count--; if count==0: cv.broadcast(); mu.unlock() }
+WaitGroup.wait() uses sync { mu.lock(); while count>0: cv.wait(&mu); mu.unlock() }
+WaitGroup.close() uses alloc sync { cv.close(); mu.close() }
+
+/// Reusable N-party synchronization barrier (clamps `n == 0` to `1`).
+struct Barrier: mu Mutex, cv Cond, n, count, gen uint
+barrier(n uint) Barrier uses alloc sync: Barrier{mu=mutex() cv=cond() n=(if n==0: 1 else: n) count=0 gen=0}
+Barrier.wait() uses sync { if n<=1: return; mu.lock(); g=gen; count++; if count>=n { count=0; gen++; cv.broadcast() } else { while gen==g: cv.wait(&mu) }; mu.unlock() }
+Barrier.close() uses alloc sync { cv.close(); mu.close() }
+
+struct Thread: h uint
+spawn(f fn(uint),arg uint) Thread!thread uses mem sync { h=thread_spawn(f,arg); h!=0 else thread; Thread{h=h} }
+Thread.join() int uses sync { th=trust { atomic_xchg(&h,0) }; if th==0: return 0; trust { thread_join(th) } }
+/// Joins an unjoined thread on `use` scope exit.
+Thread.close() uses sync: _=join()
+
+const _CLOSED_BIT = 0x8000_0000_0000_0000
+const _NO_MASK = 0xffff_ffff_ffff_ffff
+
+// Even sequences mean free, odd mean published. A successful CAS gives exclusive access until the next sequence store.
+struct _CSlot<T>: seq uint, val T
+
+/// Bounded MPMC ring. A stalled reservation can delay FIFO progress. Even try_* may lock to wake sleepers.
+/// Both sends consume the value and close it on failure if T has close(). Call shutdown(), join all users, then close().
+struct Chan<T>:
+ slots *_CSlot<T>
+ cap, mask uint
+ _p0 byte[104]
+ head uint
+ _p1 byte[120]
+ tail uint
+ _p2 byte[120]
+ wait_empty uint
+ _p3 byte[120]
+ wait_full uint
+ _p4 byte[120]
+ mu Mutex
+ not_empty, not_full Cond
+
+_oom() uses alloc { p=trust { alloc(0xffff_ffff_ffff_ffff) }; assert((p as uint)==0x10) }
+
+chan<T>(cap uint) Chan<T> uses alloc sync panic:
+ c=if cap==0: 1 else: cap
+ if c>(0x7fff_ffff_ffff_ffff/_CSlot<T>.size): _oom()
+ sl=trust { alloc(c*_CSlot<T>.size) as *_CSlot<T> }
+ trust { for i..c: sl[i].seq=i<<1 }
+ mk=if (c&(c-1))==0: c-1 else: _NO_MASK
+ Chan<T>{slots=sl cap=c mask=mk head=0 tail=0 wait_empty=0 wait_full=0 mu=mutex() not_empty=cond() not_full=cond()}
+
+Chan<T>.len_approx() uint uses sync:
+ t=(trust { atomic_load(&tail) })&(~_CLOSED_BIT)
+ h=trust { atomic_load(&head) }
+ d=if t>=h: t-h else: 0
+ if d>cap: cap else: d
+
+Chan<T>.is_closed() bool uses sync: ((trust { atomic_load(&tail) })&_CLOSED_BIT)!=0
+Chan<T>._wake_r() uses sync { mu.lock(); not_empty.broadcast(); mu.unlock() }
+Chan<T>._wake_s() uses sync { mu.lock(); not_full.broadcast(); mu.unlock() }
+
+Chan<T>._wait_full(pos,want uint,sp *uint) uint uses sync:
+ trust:
+  for _s..32:
+   if ((atomic_load(sp) as int)-(want as int))>=0: return pos
+  t=atomic_load(&tail)
+  if t!=pos: return t
+  mu.lock(); _=atomic_add(&wait_full,1)
+  while true:
+   t=atomic_load(&tail)
+   if (t&_CLOSED_BIT)!=0||t!=pos||((atomic_load(sp) as int)-(want as int))>=0: break
+   not_full.wait(&mu)
+  _=atomic_sub(&wait_full,1)
+  t=atomic_load(&tail)
+  if (t&_CLOSED_BIT)!=0&&atomic_load(&wait_empty)==0&&atomic_load(&wait_full)==0: not_full.broadcast()
+  mu.unlock(); t
+
+Chan<T>._wait_empty(pos,want uint,sp *uint) uint uses sync:
+ trust:
+  for _s..32:
+   if ((atomic_load(sp) as int)-(want as int))>=0: return pos
+  t=atomic_load(&tail)
+  if (t&_CLOSED_BIT)!=0&&pos>=(t&(~_CLOSED_BIT)): return _NO_MASK
+  h=atomic_load(&head)
+  if h!=pos: return h
+  mu.lock(); _=atomic_add(&wait_empty,1)
+  while true:
+   h=atomic_load(&head)
+   if h!=pos||((atomic_load(sp) as int)-(want as int))>=0: break
+   t=atomic_load(&tail)
+   if (t&_CLOSED_BIT)!=0&&pos>=(t&(~_CLOSED_BIT)): break
+   not_empty.wait(&mu)
+  _=atomic_sub(&wait_empty,1)
+  t=atomic_load(&tail); h=atomic_load(&head)
+  res=if (t&_CLOSED_BIT)!=0&&h>=(t&(~_CLOSED_BIT)): _NO_MASK else: h
+  if (t&_CLOSED_BIT)!=0&&atomic_load(&wait_empty)==0&&atomic_load(&wait_full)==0: not_full.broadcast()
+  mu.unlock(); res
+
+Chan<T>._send(val const *T,blk bool) bool uses sync:
+ trust:
+  pos=atomic_load(&tail)
+  while true:
+   if (pos&_CLOSED_BIT)!=0: return false
+   i=pos&mask; if mask==_NO_MASK: i=pos%cap
+   sl=&slots[i]; want=pos<<1
+   dif=(atomic_load(&sl.seq) as int)-(want as int)
+   if dif==0:
+    old=atomic_cas(&tail,pos,pos+1)
+    if old==pos:
+     memcpy(&sl.val,val,T.size)
+     atomic_store(&sl.seq,want+1)
+     if atomic_load(&wait_empty)>0: _wake_r()
+     return true
+    pos=old
+   elif dif<0 { if !blk: return false; pos=_wait_full(pos,want,&sl.seq) }
+   else: pos=atomic_load(&tail)
+ false
+
+Chan<T>._recv(blk bool) ?T uses sync:
+ trust:
+  pos=atomic_load(&head)
+  while true:
+   i=pos&mask; if mask==_NO_MASK: i=pos%cap
+   sl=&slots[i]; want=(pos<<1)+1
+   dif=(atomic_load(&sl.seq) as int)-(want as int)
+   if dif==0:
+    old=atomic_cas(&head,pos,pos+1)
+    if old==pos:
+     val T; memcpy(&val,&sl.val,T.size)
+     atomic_store(&sl.seq,(pos+cap)<<1)
+     if atomic_load(&wait_full)>0: _wake_s()
+     return val
+    pos=old
+   elif dif<0:
+    if !blk: return none
+    pos=_wait_empty(pos,want,&sl.seq)
+    if pos==_NO_MASK: return none
+   else: pos=atomic_load(&head)
+ none
+
+Chan<T>.try_send(val T) bool uses sync { if _send(&val,false): return true; drop_val(&val); false }
+Chan<T>.send(val T) bool uses sync { if _send(&val,true): return true; drop_val(&val); false }
+Chan<T>.try_recv() ?T uses sync: _recv(false)
+Chan<T>.recv() ?T uses sync: _recv(true)
+
+Chan<T>._mark_closed() uses sync:
+ trust:
+  while true:
+   t=atomic_load(&tail)
+   if (t&_CLOSED_BIT)!=0: break
+   if atomic_cas(&tail,t,t|_CLOSED_BIT)==t: break
+
+Chan<T>.shutdown() uses sync { _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast(); mu.unlock() }
+
+Chan<T>.close() uses alloc sync:
+ if mu.h==0: return
+ _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast()
+ while (trust { atomic_load(&wait_empty)+atomic_load(&wait_full) })>0: not_full.wait(&mu)
+ if T.has_close:
+  h=trust { atomic_load(&head) }; ft=trust { atomic_load(&tail) }&(~_CLOSED_BIT)
+  while h<ft:
+   sl=trust { &slots[if mask!=_NO_MASK: h&mask else: h%cap] }
+   if trust { atomic_load(&sl.seq) }==(h<<1)+1: drop_val(&sl.val)
+   h++
+ trust { if (slots as uint)!=0 { free(slots as *byte); slots=0 as *_CSlot<T> } }
+ mu.unlock(); not_empty.close(); not_full.close(); mu.close()
+
+struct Job: f fn(uint), arg uint
+
+/// Fixed-size worker thread pool with lock-free atomic pending/waiter tracking.
+struct Pool:
+ jobs Chan<Job>
+ threads vec.Vec<Thread>
+ pending Atomic
+ _pa0, _pa1, _pa2, _pa3, _pa4, _pa5, _pa6 uint
+ active, waiters, closing_f Atomic
+ nworkers, par_head uint
+ pmu Mutex
+ pcv Cond
+
+_wake_waiters(p *Pool) uses sync:
+ if p.waiters.load()>0 { p.pmu.lock(); p.pcv.broadcast(); p.pmu.unlock() }
+
+_pool_worker(raw uint) uses mem sync:
+ p=raw as *Pool
+ while true:
+  if j=p.jobs.recv():
+   j.f(j.arg)
+   if p.pending.sub(1)==1: _wake_waiters(p)
+  else: break
+
+pool_new(workers uint) *Pool!thread uses alloc io sync panic:
+ nw=if workers==0: cpu_count() else: workers
+ if nw==0: nw=1
+ if nw>4096: nw=4096
+ p=trust { alloc(Pool.size) as *Pool }
+ trust:
+  p.jobs=chan<Job>(nw*16); p.threads=vec.with_cap<Thread>(nw)
+  p.pending=atomic(0); p.active=atomic(0); p.waiters=atomic(0); p.closing_f=atomic(0)
+  p.nworkers=nw; p.par_head=0; p.pmu=mutex(); p.pcv=cond()
+ for _i..nw:
+  th=trust { spawn(_pool_worker,p as uint) !_ { p.close(); fail thread } }
+  trust { p.threads.push(th) }
+ p
+
+Pool.size() uint: nworkers
+
+Pool._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
+ _=active.inc()
+ if closing_f.load()!=0 { if active.sub(1)==1: _wake_waiters(self); return false }
+ _=pending.inc()
+ j=Job{f=f arg=arg}; ok=jobs._send(&j,blk)
+ if !ok&&pending.sub(1)==1: _wake_waiters(self)
+ if active.sub(1)==1: _wake_waiters(self)
+ ok
+Pool.submit(f fn(uint),arg uint) bool uses mem sync: _sub(f,arg,true)
+Pool.try_submit(f fn(uint),arg uint) bool uses mem sync: _sub(f,arg,false)
+
+Pool.wait() uses sync:
+ if pending.load()==0: return
+ pmu.lock(); _=waiters.inc()
+ while pending.load()>0: pcv.wait(&pmu)
+ _=waiters.dec(); pmu.unlock()
+
+Pool.close() uses alloc sync:
+ closing_f.store(1)
+ pmu.lock(); _=waiters.inc()
+ while active.load()>0||pending.load()>0: pcv.wait(&pmu)
+ _=waiters.dec(); pmu.unlock()
+ jobs.shutdown()
+ threads.close(); jobs.close(); pcv.close(); pmu.close()
+ trust { free(self as *byte) }
+
+struct ParState:
+ next Atomic
+ _p0, _p1, _p2, _p3, _p4, _p5, _p6 uint
+ helpers Atomic
+ n, chunk, ctx, rem_claims, link uint
+ f fn(uint, uint, uint)
+
+_drain_par(s *ParState) uses sync:
+ n=s.n; ch=s.chunk; ctx=s.ctx; f=s.f
+ while true:
+  cur=s.next.load()
+  if cur>=n: break
+  rem=n-cur; step=if ch<rem: ch else: rem
+  if s.next.cas(cur,cur+step)==cur: f(cur,cur+step,ctx)
+
+_run_par(raw uint) uses mem sync:
+ p=raw as *Pool
+ p.pmu.lock()
+ cur=p.par_head
+ while cur!=0&&(cur as *ParState).rem_claims==0: cur=(cur as *ParState).link
+ if cur!=0 { st=cur as *ParState; st.rem_claims--; _=st.helpers.inc() }
+ p.pmu.unlock()
+ if cur==0: return
+ st=cur as *ParState
+ _drain_par(st)
+ if st.helpers.sub(1)==1: _wake_waiters(p)
+
+/// Splits `[0, n)` dynamically across `p.nworkers` threads with zero heap allocation.
+/// Safe for nested calls inside worker threads (unlinks active state once drained).
+par_for(p *Pool,n uint,f fn(uint, uint, uint),ctx uint) uses mem sync:
+ if n==0: return
+ nw=p.nworkers
+ if nw==0: nw=1
+ if nw>n: nw=n
+ if nw==1 { f(0,n,ctx); return }
+ chunk=n/(nw*16)
+ if chunk<4096: chunk=(n-1)/nw+1
+ if chunk==0: chunk=1
+ sub=nw-1
+ st=ParState{next=atomic(0) _p0=0 _p1=0 _p2=0 _p3=0 _p4=0 _p5=0 _p6=0 helpers=atomic(0) n=n chunk=chunk ctx=ctx rem_claims=sub link=0 f=f}
+ arg=(&st) as uint
+ _=p.active.inc()
+ if p.closing_f.load()!=0:
+  if p.active.sub(1)==1: _wake_waiters(p)
+  f(0,n,ctx); return
+ p.pmu.lock(); st.link=p.par_head; p.par_head=arg; p.pmu.unlock()
+ _=p.pending.add(sub)
+ pu=p as uint; pushed=0
+ while pushed<sub:
+  if p.jobs.try_send(Job{f=_run_par arg=pu}): pushed++
+  else: break
+ if sub>pushed&&p.pending.sub(sub-pushed)==sub-pushed: _wake_waiters(p)
+ _drain_par(&st)
+ p.pmu.lock()
+ if p.par_head==arg: p.par_head=st.link
+ else:
+  cur=p.par_head
+  while cur!=0&&(cur as *ParState).link!=arg: cur=(cur as *ParState).link
+  if cur!=0: (cur as *ParState).link=st.link
+ p.pmu.unlock()
+ if st.helpers.load()>0:
+  for _s..2048: if st.helpers.load()==0: break
+ if st.helpers.load()>0:
+  p.pmu.lock(); _=p.waiters.inc()
+  while st.helpers.load()>0: p.pcv.wait(&p.pmu)
+  _=p.waiters.dec(); p.pmu.unlock()
+ if p.active.sub(1)==1: _wake_waiters(p)
+
+_bo_worker(raw uint) uses mem sync panic:
+ a=raw as *uint
+ bar=a[0] as *Barrier; on=a[1] as *Once; inits=a[2] as *Atomic; hits=a[3] as *Atomic; val=a[4] as *Atomic
+ for _r..3 { _=hits.inc(); bar.wait() }
+ if on.begin() { _=inits.inc(); val.store(42); on.finish() }
+ assert(val.load()==42)
+
+test "sync Barrier, Once, Cancel, RwLock, Semaphore, MutexGuard, Pool":
+ b0=barrier(0); b0.wait(); b0.close()
+ bar=barrier(2); on=once(); inits=atomic(0); hits=atomic(0); val=atomic(0)
+ args uint[5] = [(&bar) as uint,(&on) as uint,(&inits) as uint,(&hits) as uint,(&val) as uint]
+ t=spawn(_bo_worker,args.ptr as uint)?
+ _bo_worker(args.ptr as uint)
+ t.close()
+ assert(hits.load()==6&&inits.load()==1&&val.load()==42&&!on.begin())
+ bar.close()
+ c=cancel(); assert(!c.is_canceled()); c.trigger(); assert(c.is_canceled()); c.reset(); assert(!c.is_canceled())
+ use mu=mutex()
+ if true { use _g=mu.guard(); _=1 }
+ use rw=rwlock()
+ if true { use _r1=rw.rguard(); use _r2=rw.rguard(); _=1 }
+ if true { use _w=rw.wguard(); _=1 }
+ use sem=semaphore(2)
+ assert(sem.available()==2&&sem.try_acquire()&&sem.available()==1)
+ if true { use _sg=sem.guard(); assert(!sem.try_acquire()) }
+ assert(sem.available()==1); sem.release(); assert(sem.available()==2)
+ use p=pool_new(2)?
+ assert(p.size()==2)
+ p.wait()
+
+struct _TryCtx: started, gate, done Atomic
+_block_job(raw uint) uses mem sync:
+ c=raw as *_TryCtx
+ _=c.started.inc()
+ while c.gate.load()==0: _=0
+ _=c.done.inc()
+_inc_job(raw uint) uses mem sync:
+ c=raw as *Atomic; _=c.inc()
+_sum_range(lo, hi, ctx uint) uses mem sync:
+ c=ctx as *Atomic; _=c.add(hi-lo)
+
+test "sync try_submit, par_for cancel safety, Semaphore overflow":
+ // Semaphore release saturates at uint max instead of wrapping to 0.
+ use smax=semaphore(0xffff_ffff_ffff_ffff)
+ smax.release()
+ assert(smax.available()==0xffff_ffff_ffff_ffff)
+ // try_submit returns false without blocking when a 1-worker pool queue is full.
+ use p1=pool_new(1)?
+ tc=_TryCtx{started=atomic(0) gate=atomic(0) done=atomic(0)}
+ assert(trust { p1.try_submit(_block_job,(&tc) as uint) })
+ while tc.started.load()==0: _=0
+ cnt=atomic(0)
+ pushed=0
+ saw_full=false
+ for _i..64:
+  if trust { p1.try_submit(_inc_job,(&cnt) as uint) }: pushed++
+  else { saw_full=true; break }
+ assert(saw_full&&pushed==16)
+ tc.gate.store(1)
+ p1.wait()
+ assert(tc.done.load()==1&&cnt.load()==pushed)
+ // par_for cancel loop preserves unrelated queued jobs (even with busy workers).
+ use p2=pool_new(2)?
+ tc2=_TryCtx{started=atomic(0) gate=atomic(0) done=atomic(0)}
+ assert(trust { p2.try_submit(_block_job,(&tc2) as uint) })
+ assert(trust { p2.try_submit(_block_job,(&tc2) as uint) })
+ while tc2.started.load()<2: _=0
+ ucnt=atomic(0)
+ for _k..8: assert(trust { p2.try_submit(_inc_job,(&ucnt) as uint) })
+ psum=atomic(0)
+ trust { par_for(p2,200,_sum_range,(&psum) as uint) }
+ assert(psum.load()==200)
+ tc2.gate.store(1)
+ p2.wait()
+ assert(tc2.done.load()==2&&ucnt.load()==8)
+
+struct _MpmcArg: ch *Chan<uint>, base, cnt uint, sum *Atomic
+_mpmc_prod(raw uint) uses mem sync { a=raw as *_MpmcArg; for i..a.cnt { _=a.ch.send(a.base+i) } }
+_mpmc_cons(raw uint) uses mem sync { a=raw as *_MpmcArg; s=0; while a.ch.recv() as v { s+=v }; _=a.sum.add(s) }
+_wait_sender(raw uint) uses mem sync panic { ch=raw as *Chan<uint>; assert(!ch.send(99)) }
+_wait_recver(raw uint) uses mem sync panic { ch=raw as *Chan<uint>; if _v=ch.recv(): trap() }
+
+test "sync Chan MPMC (cap 1, 3, 64), shutdown with blocked senders and receivers":
+ caps uint[3] = [1,3,64]
+ for cap in caps:
+  ch=chan<uint>(cap); tot=atomic(0); n=500
+  p0=_MpmcArg{ch=&ch base=1 cnt=n sum=&tot}; p1=_MpmcArg{ch=&ch base=1+n cnt=n sum=&tot}
+  tp0=spawn(_mpmc_prod,(&p0) as uint) !_ { trap() }; tp1=spawn(_mpmc_prod,(&p1) as uint) !_ { trap() }
+  tc0=spawn(_mpmc_cons,(&p0) as uint) !_ { trap() }; tc1=spawn(_mpmc_cons,(&p1) as uint) !_ { trap() }
+  tp0.close(); tp1.close(); ch.shutdown(); tc0.close(); tc1.close()
+  assert(tot.load()==(2*n)*(2*n+1)/2&&ch.is_closed()&&ch.len_approx()==0&&!ch.try_send(1))
+  ch.close()
+ cw=chan<uint>(1); assert(cw.try_send(7)&&!cw.try_send(8))
+ tw=spawn(_wait_sender,(&cw) as uint) !_ { trap() }
+ while (trust { atomic_load(&cw.wait_full) })==0: _=0
+ cw.shutdown(); tw.close(); assert((cw.recv()??0)==7); cw.close()
+ cr=chan<uint>(1); tr=spawn(_wait_recver,(&cr) as uint) !_ { trap() }
+ while (trust { atomic_load(&cr.wait_empty) })==0: _=0
+ cr.shutdown(); tr.close(); cr.close()
+ co=chan<vec.Vec<uint>>(3)
+ for k..4 { v=vec.new<uint>(); v.push(k+42); assert(co.try_send(v)==(k<3)) }
+ if r=co.try_recv() { assert(r[0]==42); r.close() } else: trap()
+ assert(co.len_approx()==2); co.close()
+
+// The probe only runs on this thread and the counter outlives the channel.
+struct _DropProbe: count uint
+_DropProbe.close() uses mem: (count as *uint)[0]+=1
+test "sync Chan closes rejected and unread values exactly once":
+ n=0; p=(&n) as uint; q=chan<_DropProbe>(2)
+ assert(q.send(_DropProbe{count=p})&&q.try_send(_DropProbe{count=p})&&n==0)
+ assert(!q.try_send(_DropProbe{count=p})&&n==1)
+ q.shutdown(); assert(!q.send(_DropProbe{count=p})&&n==2)
+ assert(!q.try_send(_DropProbe{count=p})&&n==3)
+ if v=q.recv() { assert(n==3); v.close() } else: trap()
+ assert(n==4); q.close(); assert(n==5)

@@ -1,0 +1,92 @@
+/// Miri-style live-heap shadow bitmap (1 bit/byte), poisoning, and allocator for `interp`.
+
+import ast.*; import interp_rt.*
+
+check_live(vm *Vm, addr, len uint) uses mem:
+ if len == 0: return
+ end = addr + len
+ if end <= vm.heap_start: return
+ if addr < vm.heap_start || end > vm.hp { trap(vm, TRAP_MEM); return }
+ b = addr - vm.heap_start; e = end - vm.heap_start
+ while b < e && (b & 7) != 0:
+  if (vm.heap_live[b >> 3] & ((1 << (b & 7)) as byte)) == 0 { trap(vm, TRAP_MEM); return }
+  b++
+ while b < e && (e & 7) != 0:
+  e--
+  if (vm.heap_live[e >> 3] & ((1 << (e & 7)) as byte)) == 0 { trap(vm, TRAP_MEM); return }
+ bi = b >> 3; ei = e >> 3
+ while bi < ei:
+  if vm.heap_live[bi] != (0xff as byte) { trap(vm, TRAP_MEM); return }
+  bi++
+
+mark_live(vm *Vm, ptr, delta, len uint, live bool):
+ if len == 0: return
+ b = ptr + delta - vm.heap_start; e = b + len
+ while b < e && (b & 7) != 0:
+  m = (1 << (b & 7)) as byte
+  if live: vm.heap_live[b >> 3] = vm.heap_live[b >> 3] | m else: vm.heap_live[b >> 3] = vm.heap_live[b >> 3] & (m ^ (0xff as byte))
+  b++
+ while b < e && (e & 7) != 0:
+  e--; m = (1 << (e & 7)) as byte
+  if live: vm.heap_live[e >> 3] = vm.heap_live[e >> 3] | m else: vm.heap_live[e >> 3] = vm.heap_live[e >> 3] & (m ^ (0xff as byte))
+ bi = b >> 3; ei = e >> 3; fill = if live: 0xff as byte else: 0
+ while bi < ei { vm.heap_live[bi] = fill; bi++ }
+
+poison_range(vm *Vm, ptr, delta, len uint) uses mem:
+ if len == 0: return
+ mark_live(vm, ptr, delta, len, false)
+ dst = (vm.mem as uint + (ptr + delta - MEM_BASE)) as *byte
+ for i..len: dst[i] = 0xfe as byte
+
+vm_alloc(vm *Vm, sz uint) uint uses alloc mem:
+ if sz > MEM_SIZE { trap(vm, TRAP_OOM); return 0 }
+ need = pool.align_u(if sz == 0: 1 else: sz, 16)
+ for i..vm.chunks.len:
+  step(vm); if vm.flow != FL_NONE: return 0
+  c = vm.chunks[i]
+  if !c.live && c.cap >= need:
+   vm.chunks[i].live = true; vm.chunks[i].len = sz
+   mark_live(vm, c.off, 0, sz, true)
+   return c.off
+ if need > MEM_SIZE - 16 { trap(vm, TRAP_OOM); return 0 }
+ p = vm_bump(vm, need + 16, 16)
+ if vm.flow != FL_NONE: return 0
+ bm = ((vm.hp - vm.heap_start) + 7) >> 3
+ while vm.heap_live.len < bm: vm.heap_live.push(0)
+ mark_live(vm, p, 0, sz, true)
+ vm.chunks.push(Chunk{off=p len=sz cap=need live=true})
+ p
+
+_find_live(vm *Vm, p uint) uint:
+ for i..vm.chunks.len:
+  step(vm); if vm.flow != FL_NONE: return NO
+  if vm.chunks[i].off == p:
+   if !vm.chunks[i].live { trap(vm, TRAP_MEM); return NO }
+   return i
+ trap(vm, TRAP_MEM); NO
+
+vm_free(vm *Vm, p uint) uses mem:
+ if p == 0: return
+ ci = _find_live(vm, p)
+ if ci == NO: return
+ old = vm.chunks[ci].len
+ vm.chunks[ci].live = false; vm.chunks[ci].len = 0
+ poison_range(vm, p, 0, old)
+
+vm_realloc(vm *Vm, p, sz uint) uint uses alloc mem:
+ if p == 0: return vm_alloc(vm, sz)
+ if sz > MEM_SIZE { trap(vm, TRAP_OOM); return 0 }
+ ci = _find_live(vm, p)
+ if ci == NO: return 0
+ old_len = vm.chunks[ci].len; old_cap = vm.chunks[ci].cap
+ if old_cap >= sz && sz > 0:
+  if sz < old_len: poison_range(vm, p, sz, old_len - sz)
+  elif sz > old_len: mark_live(vm, p, old_len, sz - old_len, true)
+  vm.chunks[ci].len = sz; return p
+ np = vm_alloc(vm, sz)
+ if vm.flow != FL_NONE: return 0
+ copy_n = if old_len < sz: old_len else: sz
+ if copy_n > 0: mem_copy(vm, np, p, copy_n)
+ vm.chunks[ci].live = false; vm.chunks[ci].len = 0
+ poison_range(vm, p, 0, old_len)
+ np

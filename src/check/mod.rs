@@ -1,0 +1,293 @@
+mod call;
+mod closure;
+mod collect;
+mod consts;
+mod defaults;
+mod effects;
+mod expr;
+mod fstr;
+mod fx;
+mod imports;
+mod lambda;
+mod mono;
+mod patterns;
+mod safety;
+mod safety_arena;
+mod safety_borrow;
+mod safety_defer;
+mod safety_expr;
+mod safety_field;
+mod safety_stack;
+mod safety_state;
+mod safety_sum;
+mod safety_util;
+mod sigs;
+mod stmt;
+mod suggest;
+
+use crate::ast::*;
+use crate::mir::RuntimeFn;
+use crate::span::{DiagBag, SourceMap, Span};
+use crate::types::*;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    Assert,
+    Trap,
+    Load,
+    Store,
+    MemZero,
+    MemCopy,
+    AlignUp,
+    SizeOf,
+    AlignOf,
+    Arg,      // arg(i) str  (combines ArgPtr + ArgLen)
+    Getenv,   // getenv(name str) ?str
+    ReadDir,  // sys_read_dir(path str) ?str
+    RealPath, // sys_realpath(path str) ?str
+    AsmU32(u32),
+    DropVal(Option<FnId>),
+    Cast(TyId),
+    Rt(RuntimeFn),
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprRes {
+    Local(String),
+    Global(GlobalId),
+    SelfField(StructId, usize),
+    WithField(String, StructId, usize),
+    Const(u64),
+    FloatConst(f64),
+    ConstArray(u32),
+    EnumVal(EnumId, u32),
+    EnumConstruct(EnumId, u32),
+    Fn(FnId),
+    FnVal(FnId),
+    ExternFn(ExternId),
+    MethodCall { recv: ExprId, func: FnId },
+    IfaceCall { recv: ExprId, iface: IfaceId, method: usize },
+    Builtin(Builtin),
+    TypeSize(u64),
+    TypeAlign(u64),
+    FieldAccess(StructId, usize),
+    SliceLen,
+    SlicePtr,
+    None,
+    OptTry,
+    FStr { buf_new: FnId, parts: Vec<FnId>, close_fn: Option<FnId>, pending: bool },
+    PushFStr {
+        recv: Option<ExprId>,
+        push_fn: FnId,
+        buf_sid: StructId,
+        buf_new: FnId,
+        push_buf: FnId,
+        close_fn: FnId,
+        parts: Vec<FnId>,
+        need_alias_check: bool,
+    },
+    Closure { thunk: FnId, captures: Vec<(String, Option<usize>, bool)> },
+    Capture(usize, bool),
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstArrayInfo {
+    pub module: usize,
+    pub name: String,
+    pub ty: TyId,
+    pub align: u32,
+    pub bytes: Vec<u8>,
+    pub is_private: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalInfo {
+    pub id: GlobalId,
+    pub module: usize,
+    pub name: String,
+    pub ty: TyId,
+    pub offset: u32,
+    pub init: Option<ExprId>,
+    pub is_private: bool,
+    pub doc: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternInfo {
+    pub id: ExternId,
+    pub module: usize,
+    pub name: String,
+    pub link_name: String,
+    pub params: Vec<(String, TyId)>,
+    pub ret: TyId,
+    pub effects: Effects,
+    pub reqs: Vec<ExprId>,
+    pub ens: Vec<ExprId>,
+    pub is_private: bool,
+    pub doc: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckOpts {
+    pub warn_leaks: bool,
+    pub freestanding: bool,
+    pub stack_limit: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnSig {
+    pub id: FnId,
+    pub module: usize,
+    pub recv: Option<StructId>,
+    pub recv_enum: Option<EnumId>,
+    pub name: String,
+    pub params: Vec<(String, TyId, bool)>,
+    pub defaults: Vec<Option<ExprId>>,
+    pub ret: TyId,
+    pub ret_inferred: bool,
+    pub fallible: bool,
+    pub errs_explicit: Option<ErrSet>,
+    pub errs: ErrSet,
+    pub declared_effects: Effects,
+    pub inferred_effects: Effects,
+    pub is_test: bool,
+    pub is_private: bool,
+    pub has_trust: bool,
+    pub has_arena_trust: bool,
+    pub trust_blocks: u32,
+    pub doc: String,
+    pub span: Span,
+}
+
+impl FnSig {
+    #[inline]
+    pub fn default_of(&self, i: usize) -> Option<ExprId> {
+        self.defaults.get(i).copied().flatten()
+    }
+
+    pub fn display_name(&self, types: &TypeArena) -> String {
+        if self.is_test {
+            return format!("test \"{}\"", self.name);
+        }
+        if let Some(sid) = self.recv { return format!("{}.{}", types.structs[sid.0 as usize].name, self.name); }
+        if let Some(eid) = self.recv_enum { return format!("{}.{}", types.enums[eid.0 as usize].name, self.name); }
+        self.name.clone()
+    }
+
+    pub fn effective_effects(&self) -> Effects {
+        if self.is_private {
+            self.inferred_effects
+        } else {
+            self.declared_effects.union(self.inferred_effects)
+        }
+    }
+}
+
+pub type FnBody = (FnId, usize, Vec<ExprId>, Vec<ExprId>, Vec<StmtId>);
+
+pub struct Checked {
+    pub program: Program,
+    pub types: TypeArena,
+    pub fns: Vec<FnSig>,
+    pub fn_bodies: Vec<FnBody>,
+    pub globals: Vec<GlobalInfo>,
+    pub globals_size: u32,
+    pub externs: Vec<ExternInfo>,
+    pub consts: HashMap<(usize, String), (TyId, u64, bool)>, // (ty, raw_u64_or_f64_bits, is_private)
+    pub const_arrays: Vec<ConstArrayInfo>,
+    pub err_aliases: HashMap<(usize, String), ErrSet>,
+    pub mod_names: HashMap<String, usize>,
+    /// Per-module import alias table: `(module_idx, alias) -> target_module_idx`.
+    pub mod_aliases: HashMap<(usize, String), usize>,
+    pub expr_ty: HashMap<ExprId, TyId>,
+    pub expr_err: HashMap<ExprId, ErrSet>,
+    pub expr_res: HashMap<ExprId, ExprRes>,
+    pub call_arg_order: HashMap<ExprId, Vec<usize>>,
+    /// Per-statement resolved variable type (for `DeclVar`, `ForRange`, `ForIter`, `If`, `While`, `UseBind`).
+    pub stmt_var_ty: HashMap<StmtId, TyId>,
+    pub stmt_close: HashMap<StmtId, FnId>,
+    /// Resolved `With` statement unique local key and struct ID.
+    pub stmt_with_key: HashMap<StmtId, (String, StructId)>,
+    /// Deterministic vtable list: `(iface_id, struct_id, method_fn_ids)` (populated in `init_fn`).
+    pub vtables: Vec<(IfaceId, StructId, Vec<FnId>)>,
+    /// Expressions coerced/cast from `*S` to an `iface` fat value -> index into `vtables`.
+    pub expr_iface_box: HashMap<ExprId, u32>,
+    /// Docs map keyed by `(module_idx, decl_name)`.
+    pub docs: HashMap<(usize, String), String>,
+}
+
+impl Checked {
+    pub fn ty_of(&self, id: ExprId) -> TyId {
+        self.expr_ty.get(&id).copied().unwrap_or(self.types.error)
+    }
+
+    pub fn lookup_module(&self, from_mod: usize, name: &str) -> Option<usize> {
+        self.mod_aliases
+            .get(&(from_mod, name.to_string()))
+            .or_else(|| self.mod_names.get(name))
+            .copied()
+    }
+
+    pub fn vec_buf_elem(&self, id: TyId) -> Option<(StructId, bool, TyId)> {
+        vec_buf_elem_with(&self.types, id, |mi| &self.program.modules[mi].name, |mi| self.program.modules[mi].is_std)
+    }
+
+    pub fn lookup_imported_const(&self, from_mod: usize, name: &str) -> Option<u64> {
+        if name.starts_with('_') { return None; }
+        let mut sel = None;
+        for imp in &self.program.modules[from_mod].imports {
+            let ImportItems::List(items) = &imp.items else { continue };
+            if !items.iter().any(|(n, _)| n == name) { continue; }
+            let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
+            let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else { continue };
+            if let Some(&(_, v, _)) = self.consts.get(&(tmi, name.to_string())) {
+                if sel.is_some_and(|(pm, _)| pm != tmi) { return None; }
+                sel = Some((tmi, v));
+            }
+        }
+        if let Some((_, v)) = sel { return Some(v); }
+        let mut glob = None;
+        for imp in &self.program.modules[from_mod].imports {
+            if imp.items != ImportItems::All { continue; }
+            let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
+            let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else { continue };
+            if tmi == from_mod { continue; }
+            if let Some(&(_, v, _)) = self.consts.get(&(tmi, name.to_string())) {
+                if glob.is_some_and(|(pm, _)| pm != tmi) { return None; }
+                glob = Some((tmi, v));
+            }
+        }
+        glob.map(|(_, v)| v)
+    }
+}
+
+pub fn vec_buf_elem_with<'a>(
+    types: &TypeArena,
+    id: TyId,
+    mod_name: impl FnOnce(usize) -> &'a str,
+    is_std: impl FnOnce(usize) -> bool,
+) -> Option<(StructId, bool, TyId)> {
+    let (sid, is_ptr) = types.struct_id_of(id)?;
+    let si = &types.structs[sid.0 as usize];
+    if si.fields.len() < 2 || si.fields[0].name != "ptr" || si.fields[1].name != "len" || !is_std(si.module) {
+        return None;
+    }
+    let mn = mod_name(si.module);
+    if matches!(mn, "vec" | "std_vec" | "std/vec")
+        && let Some((_, orig, args)) = &si.generic_origin
+        && orig == "Vec"
+        && args.len() == 1
+    {
+        return Some((sid, is_ptr, args[0]));
+    }
+    if matches!(mn, "str" | "std_str" | "std/str") && si.name == "Buf" {
+        return Some((sid, is_ptr, types.u8_));
+    }
+    None
+}
+
+pub use collect::{check, check_with_opts};
+pub use sigs::SigsOpts;

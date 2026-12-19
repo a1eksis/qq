@@ -1,0 +1,170 @@
+/// Strict `qq.lock` and sparse registry index parsers, plus deterministic `qq.lock` serializer.
+
+import pkg_manifest.*; import pool.*
+struct LockedPkg:
+ name str
+ ver str
+ source str
+ sha str
+ effects str
+ deps Vec<str>
+
+struct IdxVer:
+ num str
+ source str
+ sha str
+ deps Vec<str>
+
+swap_locked(v *Vec<LockedPkg>, a uint, b uint):
+ if a == b: return
+ assert(a < v.len && b < v.len && LockedPkg.size <= 128)
+ tmp byte[128]
+ trust:
+  pa = (&v.ptr[a]) as *byte; pb = (&v.ptr[b]) as *byte
+  memcpy(tmp.ptr, pa, LockedPkg.size); memcpy(pa, pb, LockedPkg.size); memcpy(pb, tmp.ptr, LockedPkg.size)
+
+sort_locked(v *Vec<LockedPkg>):
+ i = 1
+ while i < v.len:
+  j = i
+  while j > 0 && str_lt(v[j].name, v[j - 1].name):
+   swap_locked(v, j, j - 1); j--
+  i++
+
+_empty_pkg() LockedPkg: LockedPkg{name="" ver="" source="" sha="" effects="" deps=vec.new<str>()}
+
+_flush_pkg(sp *Pool, cur LockedPkg, out *Vec<LockedPkg>, seen *map.StrMap, err *str) bool uses alloc mem:
+ if !is_valid_pkg_name(cur.name) { *err = join2(sp, "lock_bad_pkg:", cur.name); return false }
+ if cur.source.len == 0 { *err = join2(sp, "lock_no_src:", cur.name); return false }
+ if !pkg_cache.is_valid_sha256(cur.sha) { *err = join2(sp, "lock_bad_sha:", cur.name); return false }
+ if seen.has(cur.name) { *err = join2(sp, "lock_dup_pkg:", cur.name); return false }
+ for i..cur.deps.len:
+  if !is_valid_pkg_name(cur.deps[i]) { *err = "lock_bad_dep"; return false }
+ sort_strs(&cur.deps); dedup_strs(&cur.deps)
+ if cur.ver.len == 0: cur.ver = "0.0.0"
+ if cur.effects.len == 0: cur.effects = "pure"
+ seen.set(cur.name, 1)
+ out.push(cur)
+ true
+
+read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str) bool uses io alloc mem:
+ p = pkg_cache.join_raw(sp, root, "qq.lock")
+ if fs.path_kind(p) == fs.PK_MISSING { *has_lock = false; return true }
+ *has_lock = true
+ text = read_text(sp, p, err)
+ if (*err).len > 0: return false
+ seen = map.str_new(); keys = map.str_new()
+ active = false
+ cur = LockedPkg{name="" ver="" source="" sha="" effects="" deps=vec.new<str>()}
+ i = 0; ok = true
+ while true:
+  ln = next_toml_line(text, &i)
+  if ln.len == 0: break
+  if ln[0] == '[' && ln[ln.len - 1] == ']':
+   if active:
+    fok = _flush_pkg(sp, cur, out, &seen, err)
+    cur = _empty_pkg()
+    if !fok { ok = false; break }
+   active = false; keys.close(); keys = map.str_new()
+   if arr_hdr_name(ln) == "pkg":
+    active = true
+    cur = _empty_pkg()
+   continue
+  if !active: continue
+  if eq = find_eq(ln):
+   ko = true; k = unquote_checked(sp, ln[0..eq], &ko); v = ln[eq + 1..ln.len]
+   if !ko { *err = "bad_escape"; ok = false; break }
+   if keys.has(k) { *err = join2(sp, "lock_dup_key:", k); ok = false; break }
+   keys.set(k, 1)
+   vo = true
+   if k == "name": cur.name = unquote_checked(sp, v, &vo)
+   elif k == "version": cur.ver = unquote_checked(sp, v, &vo)
+   elif k == "source": cur.source = unquote_checked(sp, v, &vo)
+   elif k == "sha256": cur.sha = unquote_checked(sp, v, &vo)
+   elif k == "effects": cur.effects = unquote_checked(sp, v, &vo)
+   elif k == "deps":
+    if !parse_str_arr(sp, v, &cur.deps) { *err = "lock_bad_deps"; ok = false; break }
+   if !vo { *err = "bad_escape"; ok = false; break }
+  else { *err = "lock_bad_line"; ok = false; break }
+ if ok && active: ok = _flush_pkg(sp, cur, out, &seen, err)
+ seen.close(); keys.close()
+ if ok: sort_locked(out)
+ ok
+
+write_lockfile(sp *Pool, root str, pkgs *Vec<LockedPkg>, err *str) bool uses io alloc mem:
+ sort_locked(pkgs)
+ sb = str.buf_new()
+ sb.push("# qq.lock v1 — deterministic; do not hand-edit\n")
+ for i..pkgs.len:
+  p = &pkgs.ptr[i]
+  sort_strs(&p.deps); dedup_strs(&p.deps)
+  sb.push("\n[[pkg]]\nname = "); json.push_str(&sb, p.name)
+  sb.push("\nversion = "); json.push_str(&sb, p.ver)
+  sb.push("\nsource = "); json.push_str(&sb, p.source)
+  sb.push("\nsha256 = "); json.push_str(&sb, p.sha)
+  sb.push("\neffects = "); json.push_str(&sb, p.effects)
+  sb.push("\ndeps = [")
+  for j..p.deps.len:
+   if j > 0: sb.push(", ")
+   json.push_str(&sb, p.deps[j])
+  sb.push("]\n")
+ ok = pkg_cache.write_atomic(sp, pkg_cache.join_raw(sp, root, "qq.lock"), sb.as_str(), err)
+ sb.close()
+ ok
+
+parse_index(sp *Pool, text str, out *Vec<IdxVer>, err *str) bool uses alloc mem:
+ seen = map.str_new(); keys = map.str_new()
+ active = false
+ cur = IdxVer{num="" source="" sha="" deps=vec.new<str>()}
+ i = 0; ok = true
+ while true:
+  ln = next_toml_line(text, &i)
+  if ln.len == 0: break
+  if ln[0] == '[' && ln[ln.len - 1] == ']':
+   if active:
+    if cur.num.len == 0 || cur.source.len == 0 { *err = "idx_missing_field"; ok = false; break }
+    if seen.has(cur.num) { *err = join2(sp, "idx_dup_ver:", cur.num); ok = false; break }
+    seen.set(cur.num, 1); out.push(cur)
+    cur = IdxVer{num="" source="" sha="" deps=vec.new<str>()}
+   active = false; keys.close(); keys = map.str_new()
+   if arr_hdr_name(ln) == "version":
+    active = true; cur = IdxVer{num="" source="" sha="" deps=vec.new<str>()}
+   continue
+  if !active: continue
+  if eq = find_eq(ln):
+   ko = true; k = unquote_checked(sp, ln[0..eq], &ko); v = ln[eq + 1..ln.len]
+   if !ko { *err = "bad_escape"; ok = false; break }
+   if keys.has(k) { *err = "idx_dup_key"; ok = false; break }
+   keys.set(k, 1)
+   vo = true
+   if k == "num": cur.num = unquote_checked(sp, v, &vo)
+   elif k == "source": cur.source = unquote_checked(sp, v, &vo)
+   elif k == "sha256":
+    s = unquote_checked(sp, v, &vo)
+    if vo && s.len > 0 && !pkg_cache.is_valid_sha256(s) { *err = "idx_bad_sha"; ok = false; break }
+    cur.sha = s
+   elif k == "deps":
+    if !parse_str_arr(sp, v, &cur.deps) { *err = "idx_bad_deps"; ok = false; break }
+   if !vo { *err = "bad_escape"; ok = false; break }
+ if ok && active:
+  if cur.num.len == 0 || cur.source.len == 0 { *err = "idx_missing_field"; ok = false }
+  elif seen.has(cur.num) { *err = join2(sp, "idx_dup_ver:", cur.num); ok = false }
+  else: out.push(cur)
+ seen.close(); keys.close()
+ ok
+
+find_pkg(pkgs *Vec<LockedPkg>, name str) uint:
+ for i..pkgs.len:
+  if pkgs[i].name == name: return i
+ ast.NO
+
+push_pkg_json(sb *Buf, p *LockedPkg) uses alloc mem:
+ sb.push("{\"name\":"); json.push_str(sb, p.name)
+ sb.push(",\"ver\":"); json.push_str(sb, p.ver)
+ sb.push(",\"sha\":"); json.push_str(sb, p.sha[0..12])
+ sb.push(",\"uses\":"); json.push_str(sb, p.effects)
+ if p.deps.len > 0:
+  sb.push(",\"deps\":[")
+  for i..p.deps.len { if i > 0: sb.push_byte(','); json.push_str(sb, p.deps[i]) }
+  sb.push_byte(']')
+ sb.push_byte('}')

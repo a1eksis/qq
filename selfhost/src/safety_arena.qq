@@ -1,0 +1,460 @@
+/// Interprocedural close-mask expansion, closed-world iface/fnptr summaries, const-receiver, and indirect-call checks.
+
+import ast.*; import safety_state.*; import safety_util.*; import tys.*
+
+_tail_dm(fl *safety_sum.FlowCtx, s, n uint, wrap bool, d uint) uint:
+ if n == 0: return 0
+ ls = &fl.sm.ctx.stmts[fl.sm.ctx.ids[s + n - 1]]
+ if ls.kind == SK_EXPR: direct_mask_ext(fl, ls.a, wrap, d) else: 0
+
+_call_dm(fl *safety_sum.FlowCtx, id, recv, fid uint, ex *Expr, wrap bool, d uint) uint:
+ sm = fl.sm; fm = fl.sum.ret_b[fid]; m = 0
+ if (fm & 1) != 0:
+  if recv == NO: m |= if sm.fns[fid].recv != NO: 1 else: 0
+  else: m |= direct_mask_ext(fl, recv, wrap, d)
+ for ai..ex.ival:
+  pi = arg_to_param(sm, id, ai)
+  if pi < 63 && (fm & (1 << (pi + 1))) != 0: m |= direct_mask_ext(fl, sm.ctx.cargs[ex.d + ai].val, wrap, d)
+ m
+
+direct_mask_ext(fl *safety_sum.FlowCtx, id uint, wrap bool, d uint) uint:
+ if id == NO || d > 64 || id >= fl.sm.ctx.exprs.len: return 0
+ sm = fl.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ei = &sm.einfo[id]; k = ex.kind
+ if ei.rk == RK_SELF: return 1
+ if k == EK_CAST: return direct_mask_ext(fl, ex.b, wrap, d + 1)
+ if k == EK_ADDROF || k == EK_TRY: return direct_mask_ext(fl, ex.a, wrap, d + 1)
+ if k == EK_INDEX && (wrap || sm.is_ptr(ei.ty)): return direct_mask_ext(fl, ex.a, true, d + 1)
+ if k == EK_IDENT && ei.rk == RK_LOCAL:
+  r1 = ei.r1
+  if fl.loop_depth > 0 && r1 < fl.read_stamp.len: fl.read_stamp[r1] = fl.stamp
+  dm = if r1 < fl.direct.len: fl.direct[r1] else: 0
+  return if wrap && r1 < fl.env_b.len: dm | fl.env_b[r1] else: dm
+ if k == EK_COALESCE: return direct_mask_ext(fl, ex.a, wrap, d + 1) | direct_mask_ext(fl, ex.b, wrap, d + 1)
+ if k == EK_STRUCT && wrap:
+  acc = 0
+  for i..ex.c: acc |= direct_mask_ext(fl, ctx.lfields[ex.b + i].val, true, d + 1)
+  return acc
+ if k == EK_ARRAY && wrap:
+  acc = 0
+  for i..ex.b: acc |= direct_mask_ext(fl, ctx.ids[ex.a + i], true, d + 1)
+  return acc
+ if k == EK_TRUST: return _tail_dm(fl, ex.a, ex.b, wrap, d + 1)
+ if k == EK_IF:
+  di = &ctx.ifs[ex.a]
+  m = _tail_dm(fl, di.th_s, di.th_n, wrap, d + 1) | _tail_dm(fl, di.eb_s, di.eb_n, wrap, d + 1)
+  for i..di.el_n { el = &ctx.elifs[di.el_s + i]; m |= _tail_dm(fl, el.b_s, el.b_n, wrap, d + 1) }
+  return m
+ if k == EK_MATCH:
+  acc = 0
+  for i..ex.c { ar = &ctx.arms[ex.b + i]; acc |= _tail_dm(fl, ar.b_s, ar.b_n, wrap, d + 1) }
+  return acc
+ if k == EK_CATCH:
+  acc = direct_mask_ext(fl, ex.a, wrap, d + 1)
+  for i..ex.c { ca = &ctx.carms[ex.b + i]; acc |= _tail_dm(fl, ca.b_s, ca.b_n, wrap, d + 1) }
+  return acc
+ if k == EK_CALL:
+  cei = &sm.einfo[ex.a]; rk = cei.rk
+  if rk == RK_ENUM_VAL && wrap:
+   acc = 0
+   for i..ex.ival: acc |= direct_mask_ext(fl, ctx.cargs[ex.d + i].val, true, d + 1)
+   return acc
+  if rk == RK_BUILTIN && (cei.r1 == BI_CAST || cei.r1 == BI_LOAD) && ex.ival > 0:
+   return direct_mask_ext(fl, ctx.cargs[ex.d].val, wrap, d + 1)
+  if rk == RK_FN && (wrap || sm.is_ptr(ei.ty)):
+   return _call_dm(fl, id, NO, cei.r1, ex, wrap, d + 1)
+  if rk == RK_METHOD && (wrap || sm.is_ptr(ei.ty)):
+   rv = if cei.r2 == 1: NO else: ctx.exprs[ex.a].a
+   return _call_dm(fl, id, rv, cei.r1, ex, wrap, d + 1)
+ 0
+
+_struct_impls_iface(sm *Sema, sid, iid uint, fns *Vec<uint>) bool uses alloc mem:
+ fns.len = 0; ii = sm.ifaces[iid]
+ for mi..ii.im_n:
+  m = sm.imethods[ii.im_s + mi]; kb byte[128]
+  fid = trust { sm.method_map.get(pool.key_mi_buf(kb, sid, m.name, &sm.ctx.sp)) ?? NO }
+  if fid == NO: return false
+  f = sm.fns[fid]
+  if f.fallible || f.err_n > 0 || f.par_n != m.par_n || f.ret != m.ret: return false
+  if ((fn_eff(f) & EFF_ENF) & (~m.eff)) != 0: return false
+  for pi..m.par_n:
+   if sm.fparams[f.par_s + pi].ty != sm.fparams[m.par_s + pi].ty: return false
+  fns.push(fid)
+ true
+
+/// Closed-world union of `(closes_mask, stores_global_mask)` across all concrete impls of each interface method.
+compute_iface_summaries(sm *Sema, cl, sg, out_cl, out_sg *Vec<uint>) uses alloc mem:
+ nm = sm.imethods.len; ni = sm.ifaces.len
+ out_cl.reserve(nm); out_sg.reserve(nm)
+ for _i..nm { out_cl.push(0); out_sg.push(0) }
+ if ni == 0: return
+ cnt = vec.with_cap<uint>(ni)
+ for _i..ni: cnt.push(0)
+ seen = map.u64_new()
+ for vi..sm.iimpls.len:
+  imp = sm.iimpls[vi]; k = (imp.iid << 32) | imp.sid
+  if set_has_add(&seen, k):
+   cnt[imp.iid] = cnt[imp.iid] + 1; ms = sm.ifaces[imp.iid].im_s
+   for mi..imp.fids_n:
+    fid = sm.tids[imp.fids_s + mi]
+    out_cl[ms + mi] = out_cl[ms + mi] | cl[fid]
+    out_sg[ms + mi] = out_sg[ms + mi] | sg[fid]
+ tmp = vec.new<uint>()
+ for iid..ni:
+  ms = sm.ifaces[iid].im_s
+  for sid..sm.structs.len:
+   k = (iid << 32) | sid
+   if seen.has(k): continue
+   if _struct_impls_iface(sm, sid, iid, &tmp):
+    seen.set(k, 1); cnt[iid] = cnt[iid] + 1
+    for mi..tmp.len:
+     fid = tmp[mi]
+     out_cl[ms + mi] = out_cl[ms + mi] | cl[fid]
+     out_sg[ms + mi] = out_sg[ms + mi] | sg[fid]
+ tmp.close(); seen.close(); top = ~0
+ for iid..ni:
+  if cnt[iid] == 0:
+   ii = sm.ifaces[iid]
+   for mi..ii.im_n:
+    m = sm.imethods[ii.im_s + mi]
+    out_cl[ii.im_s + mi] = top
+    out_sg[ii.im_s + mi] = if (m.eff & EFF_MEM) != 0: top else: 0
+ cnt.close()
+
+struct FnPtrCache: fp_tys, taken, clos Vec<uint>, in_fp Vec<byte>
+
+fnptr_cache_close(fc *FnPtrCache) uses alloc { fc.fp_tys.close(); fc.taken.close(); fc.clos.close(); fc.in_fp.close() }
+
+init_fnptr_cache(sm *Sema) FnPtrCache uses alloc mem:
+ fp_tys = vec.new<uint>(); taken = vec.new<uint>(); clos = vec.new<uint>(); in_fp = vec.new<byte>()
+ for ti..sm.tys.len { tk = sm.tys[ti].kind; if tk == K_FNPTR || tk == K_CLOSURE: fp_tys.push(ti) }
+ if fp_tys.len == 0: return FnPtrCache{fp_tys=fp_tys taken=taken clos=clos in_fp=in_fp}
+ nf = sm.fns.len
+ if nf > 0 { in_fp.reserve(nf); trust { memzero(in_fp.ptr, nf); in_fp.len = nf } }
+ en = sm.einfo.len
+ trust:
+  ep = sm.einfo.ptr; mp = in_fp.ptr
+  for ei..en:
+   rk = ep[ei].rk
+   if rk == RK_FNVAL:
+    r1 = ep[ei].r1
+    if r1 < nf && (mp[r1] & 1) == 0 { mp[r1] = mp[r1] | 1; taken.push(r1) }
+   elif rk == RK_CLOSURE:
+    r1 = ep[ei].r1
+    if r1 < nf && (mp[r1] & 2) == 0 { mp[r1] = mp[r1] | 2; clos.push(r1) }
+ FnPtrCache{fp_tys=fp_tys taken=taken clos=clos in_fp=in_fp}
+
+/// Closed-world union of `stores_global_mask` across all address-taken functions & closures matching each `FnPtr`/`Closure`.
+update_fnptr_glob(sm *Sema, fc *FnPtrCache, sg *Vec<uint>, out *map.U64Map) bool uses alloc mem:
+ if fc.fp_tys.len == 0: return false
+ top = ~0; ch = false
+ for idx..fc.fp_tys.len:
+  ti = fc.fp_tys[idx]; t = &sm.tys[ti]
+  is_cl = t.kind == K_CLOSURE; rt = if is_cl: clos_ret(*t) else: t.c
+  mask = 0; cnt = 0
+  for k..fc.taken.len:
+   fid = fc.taken[k]; s = &sm.fns[fid]
+   if s.fallible || s.err_n > 0 || s.recv != NO || s.ret != rt || s.par_n != t.b: continue
+   ok = true
+   for pi..t.b { if sm.fparams[s.par_s + pi].ty != sm.tids[t.a + pi] { ok = false; break } }
+   if ok { mask |= sg[fid]; cnt++ }
+  if is_cl:
+   for k..fc.clos.len:
+    fid = fc.clos[k]; s = &sm.fns[fid]
+    if s.fallible || s.err_n > 0 || s.recv != NO || s.ret != rt || s.par_n != t.b + 1: continue
+    ok = true
+    for pi..t.b { if sm.fparams[s.par_s + 1 + pi].ty != sm.tids[t.a + pi] { ok = false; break } }
+    if ok { mask |= if sg[fid] == top: top else: sg[fid] >> 1; cnt++ }
+  nv = if cnt == 0: top else: mask
+  if ov = out.get(ti) { if ov != nv { out.set(ti, nv); ch = true } }
+  else { out.set(ti, nv); ch = true }
+ ch
+
+is_direct_drop(fl *safety_sum.FlowCtx, id uint) bool:
+ sm = fl.sm
+ if id == NO || id >= sm.ctx.exprs.len: return false
+ ctx = sm.ctx; ex = &ctx.exprs[id]; ei = &sm.einfo[id]
+ if ex.kind == EK_IDENT:
+  if ei.rk == RK_SELF: return true
+  if ei.rk == RK_LOCAL && ei.r1 < fl.direct.len { if fl.loop_depth > 0 && ei.r1 < fl.read_stamp.len { fl.read_stamp[ei.r1] = fl.stamp }; return fl.direct[ei.r1] != 0 }
+  return false
+ if ex.kind != EK_ADDROF: return false
+ cur = ex.a; d = 0
+ while cur != NO && cur < ctx.exprs.len && d < 32:
+  cx = &ctx.exprs[cur]; ci = &sm.einfo[cur]
+  if cx.kind == EK_FIELD { if sm.is_ptr(ci.ty): return false; cur = cx.a; d++; continue }
+  if cx.kind == EK_IDENT:
+   if ci.rk == RK_SELF: return true
+   if ci.rk == RK_SELF_FIELD: return !sm.is_ptr(ci.ty)
+   if ci.rk == RK_LOCAL && ci.r1 < fl.direct.len { if fl.loop_depth > 0 && ci.r1 < fl.read_stamp.len { fl.read_stamp[ci.r1] = fl.stamp }; return fl.direct[ci.r1] != 0 }
+   return false
+  return false
+ false
+
+ty_has_mut_owning_ptr(sm *Sema, sum *safety_sum.SafetySum, ty uint, seen *Vec<uint>) bool uses alloc:
+ if ty == NO || ty == T_ERR || has_u(seen, ty): return false
+ seen.push(ty); t = sm.tys[ty]; k = t.kind
+ if k == K_PTR && !t.flag: return sum.is_owning_ty(sm, t.a) || ty_has_mut_owning_ptr(sm, sum, t.a, seen)
+ if k == K_SLICE || k == K_OPT || k == K_ARRAY: return ty_has_mut_owning_ptr(sm, sum, t.a, seen)
+ if k == K_STRUCT:
+  si = sm.structs[t.a]
+  for i..si.f_n { if ty_has_mut_owning_ptr(sm, sum, sm.sfields[si.f_s + i].ty, seen) { return true } }
+  return false
+ if k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if ty_has_mut_owning_ptr(sm, sum, sm.vfields[vi.f_s + j].ty, seen) { return true } } }
+ false
+
+ty_has_mut_owning_ptr0(sm *Sema, sum *safety_sum.SafetySum, ty uint) bool uses alloc:
+ seen = vec.new<uint>(); r = ty_has_mut_owning_ptr(sm, sum, ty, &seen); seen.close(); r
+
+/// True iff `ty` contains an external mutable handle, ignoring `std` owning containers' own backing buffers.
+has_ext_mut_ptr(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
+ if ty == NO || ty == T_ERR || has_u(seen, ty): return false
+ seen.push(ty); t = sm.tys[ty]; k = t.kind
+ if (k == K_PTR && !t.flag) || k == K_IFACE || k == K_SLICE || k == K_BYTES || k == K_CLOSURE: return true
+ if k == K_OPT || k == K_ARRAY: return has_ext_mut_ptr(sm, t.a, seen)
+ if k == K_STRUCT:
+  vb = sm.vec_buf_elem(ty)
+  if vb != NO: return has_ext_mut_ptr(sm, vb, seen)
+  ce = chan_elem_ty(sm, ty)
+  if ce != NO: return has_ext_mut_ptr(sm, ce, seen)
+  si = sm.structs[t.a]
+  if is_map_mod(sm.ctx, si.module) && (si.name == "StrMap" || si.name == "U64Map"): return false
+  for i..si.f_n { if has_ext_mut_ptr(sm, sm.sfields[si.f_s + i].ty, seen) { return true } }
+  return false
+ if k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if has_ext_mut_ptr(sm, sm.vfields[vi.f_s + j].ty, seen) { return true } } }
+ false
+
+has_ext_mut_ptr0(sm *Sema, ty uint) bool uses alloc:
+ seen = vec.new<uint>(); r = has_ext_mut_ptr(sm, ty, &seen); seen.close(); r
+
+is_const_recv(sm *Sema, id uint) bool:
+ if id == NO || id >= sm.einfo.len: return false
+ if sm.einfo[id].is_const_arr: return true
+ cur = id; d = 0
+ while cur != NO && cur < sm.einfo.len && d < 32:
+  t = sm.einfo[cur].ty
+  if t != NO && (sm.is_const_ptr(t) || sm.tys[t].kind == K_STR): return true
+  if sm.einfo[cur].rk == RK_CONST_ARR: return true
+  ex = sm.ctx.exprs[cur]; k = ex.kind
+  if (k == EK_FIELD || k == EK_INDEX) && sm.einfo[ex.a].ty != NO:
+   bt = sm.tys[sm.einfo[ex.a].ty]
+   if bt.kind == K_PTR && !bt.flag: return false
+   cur = ex.a
+  elif k == EK_DEREF: cur = ex.a
+  else: return false
+  d++
+ false
+
+check_const_method_call(sc *SCtx, id, recv, fid, fi, ln, col uint, is_close bool) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || !is_const_recv(sc.sm, recv): return
+ muts = is_close || sc.sum.mut_self[fid] != 0 || sc.sum.mutates_slot(fid, 0) || sc.sum.closes_slot(fid, 0) || sc.sum.stores_to_global(fid, 0)
+ if !muts { for d in 1..16 { if sc.sum.stores_into(fid, d, 0) { muts = true; break } } }
+ if muts && set_has_add(&sc.seen_e114, id):
+  msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot call mutating method '", sc.sm.fns[fid].name, "' on 'const' receiver") }
+  err_code(sc.sm.ctx, "E114", fi, ln, col, msg)
+
+_ae_bit(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 else: aes[i] != 0
+
+struct ICallMeta: id, a, b, c, am, key, fi, ln, col uint, any_esc, resc bool
+
+safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) bool uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx; top = ~0; id = m.id; rv = m.a; idx = sm.ifaces[m.b].im_s + m.c
+ ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival
+ fi = m.fi; ln = m.ln; col = m.col; key = m.key; any_esc = m.any_esc; resc = m.resc; am = m.am
+ cm = if idx < sc.sum.iface_cl.len: sc.sum.iface_cl[idx] else: top
+ gm = if idx < sc.sum.iface_sg.len: sc.sum.iface_sg[idx] else: top
+ rvid = local_root_vid(sm, rv)
+ r_esc = rvid != NO && rvid < st.flags.len && (st.flags[rvid] & FL_ALIAS) != 0
+ if (resc || r_esc) && (gm & 1) != 0:
+  emit_e122(sc, fi, ln, col, "cannot call interface method storing receiver reference to local stack variable in a global")
+ if (cm & 1) != 0: safety.close_target(sc, id, rv, fi, ln, col, st, "close")
+ else { invalidate_target(sc, st, rv, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, rv) }
+ if any_esc: safety_borrow.taint_escape_target(sc, st, rv, fi, ln, col)
+ for ai..eival:
+  pi = arg_to_param(sm, id, ai); av0 = ctx.cargs[ed + ai].val; ax = &ctx.exprs[av0]
+  av = if ax.kind == EK_ADDROF: ax.a else: av0
+  aty = sm.einfo[av0].ty
+  if aty != NO && sm.tys[aty].kind != K_CLOSURE && !sc.sum.is_owning_ty(sm, aty) && (pi >= 63 || (cm & (1 << (pi + 1))) != 0) && contains_mut_ptr0(sm, aty):
+   safety.close_target(sc, id, av0, fi, ln, col, st, "close")
+  elif aty != NO && contains_mut_ptr0(sm, aty):
+   invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av)
+  if any_esc && aty != NO && sm.tys[aty].kind == K_PTR && !sm.tys[aty].flag:
+   safety_borrow.taint_escape_target(sc, st, av, fi, ln, col)
+  if _ae_bit(am, aes, ai) && (pi >= 63 || (gm & (1 << (pi + 1))) != 0):
+   emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into interface method storing it in a global")
+  if rvid != NO && om + ai < sc.c_obn.len: safety_expr.add_flat_own(sc, st, rvid, om + ai)
+ any_esc || resc || r_esc
+
+safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, st *State) bool uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx; top = ~0; id = m.id; ct = m.a; callee = m.b
+ ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival
+ fi = m.fi; ln = m.ln; col = m.col; key = m.key; any_esc = m.any_esc; am = m.am
+ if sm.tys[ct].kind == K_CLOSURE:
+  c_own = safety_borrow.expr_owners(sc, callee, st)
+  cvid = local_root_vid(sm, callee)
+  for i..c_own.b.len { invalidate_owner(sc, st, c_own.b[i], cvid, key, fi, ln, col); if st.arena.len > 0: invalidate_arena_owner_skip(st, c_own.b[i], cvid) }
+  if st.arena.len > 0: for i..c_own.a.len { invalidate_arena_owner_skip(st, c_own.a[i], cvid) }
+  own_close(&c_own)
+ gm = sc.sum.fnptr_glob.get(ct) ?? top
+ for ai..eival:
+  av0 = ctx.cargs[ed + ai].val; aty = sm.einfo[av0].ty; ax = &ctx.exprs[av0]
+  av = if ax.kind == EK_ADDROF: ax.a else: av0
+  if aty != NO && !sc.sum.is_owning_ty(sm, aty) && ty_has_mut_owning_ptr0(sm, sc.sum, aty):
+   safety.close_target(sc, id, av0, fi, ln, col, st, "close")
+  elif aty != NO && contains_mut_ptr0(sm, aty):
+   invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av)
+  if any_esc && aty != NO && sm.tys[aty].kind == K_PTR && !sm.tys[aty].flag:
+   safety_borrow.taint_escape_target(sc, st, av, fi, ln, col)
+  if _ae_bit(am, aes, ai) && is_escape_expr_ty(sm, av0) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
+   emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
+ (any_esc || m.resc) && is_escape_expr_ty(sm, id)
+
+is_global_place(sm *Sema, id uint) bool:
+ cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  rk = sm.einfo[cur].rk
+  if rk == RK_GLOBAL || rk == RK_CAPTURE: return true
+  ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_ADDROF: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB) { eb = ex.b; ec = ex.c; return is_global_place(sm, eb) || is_global_place(sm, ec) }
+  else: return false
+  d++
+ false
+
+is_mut_bi0(bid uint) bool:
+ match bid:
+  BI_STORE | BI_MEMZERO | BI_MEMCPY | BI_FREE | BI_REALLOC | BI_SYS_RANDOM | BI_SHA256_BLOCK: true
+  BI_AT_STORE | BI_AT_ADD | BI_AT_SUB | BI_AT_XCHG | BI_AT_CAS: true
+  _: false
+
+ty_has_ar(sm *Sema, has_ar *Vec<byte>, ty, d uint) bool:
+ if ty == NO || ty == T_ERR || d > 16: return false
+ t = sm.tys[ty]; k = t.kind
+ if k == K_STRUCT: return t.a < has_ar.len && has_ar[t.a] != 0
+ if k == K_ARRAY || k == K_OPT: return ty_has_ar(sm, has_ar, t.a, d + 1)
+ if k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if ty_has_ar(sm, has_ar, sm.vfields[vi.f_s + j].ty, d + 1) { return true } } }
+ false
+
+ty_has_ar_c(sm *Sema, has_ar *Vec<byte>, ty uint) bool:
+ if ty < sm.ty_flags.len: (sm.ty_flags[ty] & 16) != 0 else: ty_has_ar(sm, has_ar, ty, 0)
+
+in_ar_place(sm *Sema, is_ar *Vec<byte>, id uint) bool:
+ if id < sm.ctx.exprs.len && sm.ctx.exprs[id].kind == EK_IDENT && sm.einfo[id].rk == RK_LOCAL: return false
+ cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ei = &sm.einfo[cur]
+  if ei.rk == RK_SELF_FIELD: return ei.r1 < is_ar.len && is_ar[ei.r1] != 0
+  if ei.rk == RK_WITH_FIELD: return ei.r4 < is_ar.len && is_ar[ei.r4] != 0
+  ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX:
+   sid = sm.struct_of(sm.einfo[ex.a].ty)
+   if sid != NO && sid < is_ar.len && is_ar[sid] != 0: return true
+   cur = ex.a
+  elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else: return false
+  d++
+ false
+
+is_ar_bi(sm *Sema, is_ar, has_ar *Vec<byte>, id uint) bool:
+ if in_ar_place(sm, is_ar, id): return true
+ pid = peel_casts(sm.ctx, id); t = sm.einfo[pid].ty
+ if t == NO: return false
+ tt = sm.tys[t]
+ ty_has_ar_c(sm, has_ar, t) || (tt.kind == K_PTR && ty_has_ar_c(sm, has_ar, tt.a))
+
+topo_order(nf uint, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, ord, pos *Vec<uint>) uses alloc:
+ if nf == 0: return
+ vis = vec.with_cap<byte>(nf)
+ trust { memzero(vis.ptr, nf); vis.len = nf }
+ stk_u = vec.with_cap<uint>(64); stk_e = vec.with_cap<uint>(64); lim = if cg_head.len < nf: cg_head.len else: nf
+ for r..nf:
+  if vis[r] != 0: continue
+  vis[r] = 1; stk_u.push(r); stk_e.push(if r < lim: cg_head[r] else: NO)
+  while stk_u.len > 0:
+   top = stk_u.len - 1; ei = stk_e[top]
+   if ei != NO:
+    stk_e[top] = cg_edges[ei].next; c = cg_edges[ei].caller
+    if c < nf && vis[c] == 0 { vis[c] = 1; stk_u.push(c); stk_e.push(if c < lim: cg_head[c] else: NO) }
+   else { ord.push(stk_u[top]); stk_u.truncate(top); stk_e.truncate(top) }
+ ord.reverse()
+ pos.reserve(nf); for _i..nf: pos.push(NO)
+ for i..ord.len: pos[ord[i]] = i
+ vis.close(); stk_u.close(); stk_e.close()
+
+zero_bvec(v *Vec<byte>, n uint) uses alloc { v.clear(); if n == 0 { return }; if v.cap < n { v.reserve(n) }; trust { memzero(v.ptr, n); v.len = n } }
+zero_uvec(v *Vec<uint>, n uint) uses alloc { v.clear(); if n == 0 { return }; if v.cap < n { v.reserve(n) }; trust { memzero(v.ptr as *byte, n * 8); v.len = n } }
+grow_uvec(v *Vec<uint>, n uint) uses alloc { if v.len >= n { return }; if v.cap < n { v.reserve(n) }; trust { memzero((v.ptr as uint + v.len * 8) as *byte, (n - v.len) * 8); v.len = n } }
+
+call_close_recv(fl *safety_sum.FlowCtx, recv uint, has_r, cp0 bool):
+ if recv == NO { b0 = if has_r: 1 else: 0; fl.close |= b0; if cp0 { fl.close_p |= b0 }; return }
+ sm = fl.sm; root = recv; via_pf = sm.is_ptr(sm.einfo[recv].ty)
+ while sm.ctx.exprs[root].kind == EK_FIELD { if root != recv && sm.is_ptr(sm.einfo[root].ty) { via_pf = true }; root = sm.ctx.exprs[root].a }
+ wrap = via_pf || cp0; tgt = if wrap || sm.is_ptr(sm.einfo[root].ty): root else: recv
+ dm = direct_mask_ext(fl, tgt, wrap, 0)
+ fl.close |= dm; if wrap: fl.close_p |= dm
+
+wipe_div(sc *SCtx, st *State) uses alloc:
+ hrd = sc.has_rd && has_any_rd(st)
+ rd = if hrd: save_rd(st) else: vec.new<byte>()
+ sdp = if hrd: save_dp(st) else: vec.new<CPath>()
+ if st.flags.len > 0 { trust { memzero(st.flags.ptr, st.flags.len) } }
+ st.cpaths.clear(); st.borrows.clear(); st.independent.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear(); st.has_param_view=false; st.param_views=0; st.diverged = true
+ if hrd { restore_rd(st, &rd); restore_dp(st, &sdp); rd.close(); sdp.close() }
+
+finish_join(sc *SCtx, st *State, acc *State, has_acc bool) uses alloc:
+ if !has_acc { wipe_div(sc, st); return }
+ hrd = sc.has_rd && has_any_rd(st)
+ rd = if hrd: save_rd(st) else: vec.new<byte>()
+ sdp = if hrd: save_dp(st) else: vec.new<CPath>()
+ state_reset_copy(st, acc)
+ if hrd { restore_rd(st, &rd); restore_dp(st, &sdp); rd.close(); sdp.close() }
+
+state_union_chg_loop(dst *State, src *State, born *Vec<uint>, myl uint) bool uses alloc:
+ ch = safety_field.merge_storage(dst,src); n = dst.flags.len; bl = born.len
+ if n > 0 && src.flags.len >= n:
+  i = 0
+  trust:
+   dp = dst.flags.ptr; sp = src.flags.ptr; bp = born.ptr
+   while i + 8 <= n:
+    dw = *((dp + i) as *uint); nw = dw | (*((sp + i) as *uint) & 0x0f0f0f0f0f0f0f0f)
+    if nw != dw:
+     for k..8:
+      idx = i + k
+      if idx >= bl || bp[idx] < myl { nf = dp[idx] | (sp[idx] & FL_FLOW); if nf != dp[idx] { dp[idx] = nf; ch = true } }
+    i += 8
+   while i < n:
+    if i >= bl || bp[i] < myl { nf = dp[i] | (sp[i] & FL_FLOW); if nf != dp[i] { dp[i] = nf; ch = true } }
+    i++
+ if src.cpaths.len > 0:
+  for i..src.cpaths.len:
+   cp = src.cpaths[i]
+   if cp.vid < bl && born[cp.vid] >= myl: continue
+   has = false
+   for j..dst.cpaths.len { if dst.cpaths[j].vid == cp.vid && dst.cpaths[j].pid == cp.pid { has = true; break } }
+   if !has { dst.cpaths.push(cp); ch = true }
+ if src.borrows.len > 0:
+  for i..src.borrows.len:
+   e = src.borrows[i]
+   if e.src < bl && born[e.src] >= myl: continue
+   if merge_edge(&dst.borrows, e) { if e.src < n { dst.flags[e.src] = dst.flags[e.src] | FL_EDGED }; ch = true }
+ if src.arena.len > 0:
+  for i..src.arena.len:
+   e = src.arena[i]
+   if e.src < bl && born[e.src] >= myl: continue
+   if state_add_edge(&dst.arena, e.src, e.own) { if e.src < n { dst.flags[e.src] = dst.flags[e.src] | FL_EDGED }; ch = true }
+ if src.glob_alias.len > 0:
+  for i..src.glob_alias.len:
+   e = src.glob_alias[i]
+   if e.src < bl && born[e.src] >= myl: continue
+   if state_add_edge(&dst.glob_alias, e.src, e.own) { if e.src < n { dst.flags[e.src] = dst.flags[e.src] | FL_EDGED }; ch = true }
+ for i..src.inv_own.len:
+  if i < bl && born[i] >= myl: continue
+  if src.inv_own[i] != NO && state_set_inv(dst, i, src.inv_own[i], false): ch = true
+ ch

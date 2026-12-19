@@ -1,0 +1,117 @@
+/// Resolve match patterns consistently for binding and exhaustiveness.
+
+import ast.*; import tys.*
+
+variant(sm *Sema, eid uint, name str) uint:
+ if dot = str.index_of_byte(name, '.'):
+  en = sm.enums[eid]
+  if name[0..dot] != (if en.is_mono: en.orig_name else: en.name): return NO
+  name = name[dot + 1..name.len]
+ sm.var_idx(eid, name)
+
+_const(fc *chk.FnCtx, name str, fi, ln, col uint) uint:
+ sm = fc.sm
+ if dot = str.index_of_byte(name, '.'):
+  mi = sm.lookup_mod(fc.module, name[0..dot])
+  if mi == NO: return NO
+  nm = name[dot + 1..name.len]; kb byte[128]
+  if cid = sm.const_map.get(pool.key_mi_buf(kb, mi, nm, &sm.ctx.sp)):
+   if fc.report && mi != fc.module && sm.consts[cid].is_priv:
+    err_code(sm.ctx, "E113", fi, ln, col, pool.join3(&sm.ctx.sp, "'", nm, "' is private"))
+   return cid
+  return NO
+ imports.lookup_const(sm, fc.module, name, fi, ln, col, fc.report)
+
+// C represents empty fields and some optionals differently from the
+// direct backends. Require identical field types through the last binding.
+_same_bindings(sm *Sema, eid, left, right uint) bool:
+ ctx = sm.ctx; a = ctx.pats[left]; b = ctx.pats[right]
+ n = a.b_n; m = b.b_n
+ while n > 0 && ctx.strs[a.b_s + n - 1] == "_": n--
+ while m > 0 && ctx.strs[b.b_s + m - 1] == "_": m--
+ if n != m: return false
+ if n == 0: return true
+ vs = sm.enums[eid].v_s
+ ia = sm.evars[vs + sm.pinfo[left].vid].f_s
+ ib = sm.evars[vs + sm.pinfo[right].vid].f_s
+ for i..n:
+  if ctx.strs[a.b_s + i] != ctx.strs[b.b_s + i] || sm.vfields[ia + i].ty != sm.vfields[ib + i].ty: return false
+ true
+
+check_arm(fc *chk.FnCtx, st uint, ar MatchArm, fi uint) uses alloc mem io:
+ sm = fc.sm; before = sm.ctx.errs
+ for j..ar.p_n: _check(fc, st, ar.p_s + j, fi, ar.line, ar.col, j == 0)
+ if !fc.report || ar.p_n < 2 || sm.ctx.errs != before || st == NO || sm.tys[st].kind != K_ENUM: return
+ for j in 1..ar.p_n:
+  if !_same_bindings(sm, sm.tys[st].a, ar.p_s, ar.p_s + j):
+   err_code(sm.ctx, "E116", fi, ar.line, ar.col, "match alternatives must have identical names and field types through the last named binding")
+   return
+
+_check(fc *chk.FnCtx, st uint, pid, fi, ln, col uint, bind bool) uses alloc mem io:
+ if st == NO || st == T_ERR: return
+ sm = fc.sm; pt = sm.ctx.pats[pid]
+ if pt.kind == PK_RANGE:
+  if fc.report && !sm.is_int(st): err_code(sm.ctx, "E116", fi, ln, col, "range pattern requires integer or byte scrutinee")
+  return
+ sty = sm.tys[st]
+ if pt.kind != PK_VAR:
+  if fc.report && sty.kind == K_ENUM && pt.kind != PK_WILD && (pt.kind == PK_STR || sm.enums[sty.a].is_tagged):
+   err_code(sm.ctx, "E116", fi, ln, col, "literal pattern cannot match this enum")
+  return
+ if sty.kind == K_ENUM:
+  vi = variant(sm, sty.a, pt.s)
+  if vi != NO:
+   sm.pinfo[pid].vid = vi; sm.pinfo[pid].is_const = false
+   if pt.b_n == 0: return
+   v = sm.evars[sm.enums[sty.a].v_s + vi]
+   if fc.report && pt.b_n != v.f_n:
+    msg = f"variant '{pt.s}' has {v.f_n} field(s), pattern binds {pt.b_n}"
+    err_code(sm.ctx, "E111", fi, ln, col, sm.ctx.sp.take(&msg))
+   bs = sm.pbinds.len
+   for j..pt.b_n:
+    bn = sm.ctx.strs[pt.b_s + j]
+    ft = if j < v.f_n: sm.vfields[v.f_s + j].ty else: T_ERR
+    lid = if !bind || bn == "_": NO else: fc.define(bn, ft)
+    sm.pbinds.push(PatBind{var_id=lid ty=ft})
+   sm.pinfo[pid].b_s = bs; sm.pinfo[pid].b_n = pt.b_n
+   return
+ if !pt.dot && pt.b_n == 0:
+  errs = sm.ctx.errs
+  cid = _const(fc, pt.s, fi, ln, col)
+  if sm.ctx.errs != errs: return // Import ambiguity or private constant.
+  if cid != NO:
+   c = sm.consts[cid]
+   if fc.report && sty.kind == K_ENUM && (sm.enums[sty.a].is_tagged || (c.ty != st && !sm.is_int(c.ty))):
+    err_code(sm.ctx, "E116", fi, ln, col, pool.join3(&sm.ctx.sp, "constant '", pt.s, "' cannot match this enum"))
+   sm.pinfo[pid].vid = c.val; sm.pinfo[pid].is_const = true
+   return
+  if sty.kind != K_ENUM && !str.contains(pt.s, "."): return
+ if fc.report:
+  msg = if sty.kind == K_ENUM: pool.join3(&sm.ctx.sp, "unknown enum variant '", pt.s, "'") else: pool.join3(&sm.ctx.sp, "variant pattern '", pt.s, "' cannot match non-enum type")
+  err_code(sm.ctx, "E107", fi, ln, col, msg)
+
+// An enum argument can hold a borrowed pointer to a caller-owned resource.
+// Its aliases must refer to the same owner when a payload closes it.
+track_param(sc *safety_state.SCtx, st *safety_state.State, vid, ty uint) uses alloc:
+ sm = sc.sm
+ et = if sm.is_ptr(ty): sm.tys[ty].a else: ty
+ if sm.tys[et].kind != K_ENUM || (et == ty && sc.sum.is_owning_ty(sm, et)) || !safety_arena.ty_has_mut_owning_ptr0(sm, sc.sum, et): return
+ st.flags[vid] = st.flags[vid] | safety_state.FL_EDGED
+ st.borrows.push(safety_state.BEdge{src=vid own=vid})
+
+bind_payload(sc *safety_state.SCtx, st *safety_state.State, pb PatBind, scrut uint, esc, pa bool, owners *safety_state.OwnPair) bool uses alloc:
+ sm = sc.sm; owned = sc.sum.is_owning_ty(sm, pb.ty)
+ if !owned && !safety_util.is_escape_ty0(sm, pb.ty):
+  safety_state.state_bind(st, pb.var_id, false, false, safety_state.own_new())
+  return false
+ if pa && owners.b.len == 0 && sm.is_ptr(pb.ty) && sc.sum.is_owning_ty(sm, sm.tys[pb.ty].a):
+  binding = safety_state.own_clone(owners)
+  safety_borrow.collect_place_owners(sc, scrut, st, &binding.b)
+  safety_state.state_bind(st, pb.var_id, esc, pa, binding)
+  return false
+ safety_state.state_bind_ref(st, pb.var_id, esc, pa, owners)
+ if !owned: return false
+ if !sm.is_ptr(sm.einfo[scrut].ty): return true
+ // Reading through *Enum is safe. The shallow copy cannot take ownership.
+ sc.match_own.push(pb.var_id)
+ false

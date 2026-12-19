@@ -1,0 +1,361 @@
+/// Top-level declaration parsing (imports, structs, enums, fns, consts, globals, externs, tests).
+
+import ast.*; import prs.*; import tok.*
+
+parse_import(p *Parser) Import uses alloc mem io:
+ t = p.bump()
+ ip = ""
+ if p.at(TK_STR): ip = p.bump_str()
+ else:
+  sb = str.buf_new()
+  sb.push(p.expect_id("module path"))
+  while p.eat(TK_SLASH):
+   sb.push_byte('/')
+   sb.push(p.expect_id("module segment"))
+  ip = p.ctx.sp.take(&sb)
+ if p.eat(TK_DOT):
+  _=p.expect(TK_STAR, "`*`")
+  return Import{path=ip alias="" kind=IK_ALL line=t.line col=t.col}
+ if p.eat(TK_COLON):
+  im = p.sc.iitems.len
+  while true:
+   if !p.at_id():
+    if p.sc.iitems.len == im: p.perr("expected symbol name after `:` in import")
+    break
+   nl = p.cur().line; nc = p.cur().col; ns = p.bump_str()
+   p.sc.iitems.push(ImpItem{name=ns line=nl col=nc})
+   if !p.eat(TK_COMMA): break
+  sp = commit<ImpItem>(&p.ctx.imp_items, &p.sc.iitems, im)
+  return Import{path=ip alias="" kind=IK_LIST item_s=sp.s item_n=sp.n line=t.line col=t.col}
+ al = if p.eat(TK_AS): p.expect_id("import alias") else: ""
+ Import{path=ip alias=al kind=IK_NONE line=t.line col=t.col}
+
+parse_decl(p *Parser) Decl uses alloc mem io:
+ t = Tok{line=p.cur_line() col=p.cur_col() text=""}
+ _=p.eat(TK_PUB)
+ k = p.peek_kind(0)
+ if k == TK_TEST: return _parse_test(p, t)
+ if k == TK_ENUM: return _parse_enum(p, t)
+ if k == TK_IFACE: return _parse_iface(p, t)
+ if k == TK_TYPE: return _parse_err_alias(p, t)
+ if k == TK_PACKED:
+  p.bump()
+  _=p.eat(TK_STRUCT)
+  return _parse_struct(p, t, true)
+ if k == TK_STRUCT:
+  p.bump()
+  return _parse_struct(p, t, false)
+ if k == TK_CONST:
+  p.bump()
+  return _parse_const(p, t)
+ if k == TK_MUT:
+  p.bump()
+  return _parse_global(p, t)
+ if k == TK_EXTERN:
+  p.bump()
+  return _parse_extern(p, t)
+ if k == TK_FN:
+  p.bump()
+  fb = p.eat(TK_BANG); return _parse_fn(p, t, fb)
+ if k == TK_BANG:
+  p.bump()
+  return _parse_fn(p, t, true)
+ if k == TK_IDENT:
+  if _is_fn_decl(p): return _parse_fn(p, t, false)
+  return _parse_const(p, t)
+ p.perr("unexpected token at top level")
+ p.bump()
+ p.recover_line()
+ Decl{file=p.file line=t.line col=t.col name="" link="" ty=NO val=NO}
+
+_skip_tparams(p *Parser):
+ mk = p.save()
+ if !p.eat(TK_LT): return
+ cnt = 0
+ while p.at_id():
+  p.bump()
+  cnt++
+  if !p.eat(TK_COMMA): break
+ if cnt == 0 || !p.eat(TK_GT): p.restore(mk)
+
+_is_fn_decl(p *Parser) bool:
+ mk = p.save()
+ p.bump()
+ _skip_tparams(p)
+ ok = false
+ if p.at(TK_LPAREN):
+  ok = true
+ elif p.eat(TK_DOT) && p.at_member_id():
+  p.bump()
+  _skip_tparams(p)
+  ok = p.at(TK_LPAREN)
+ p.restore(mk)
+ ok
+
+_parse_tparams(p *Parser) Span:
+ if !p.eat(TK_LT): return Span{}
+ m = p.sc.strs.len
+ while !p.at(TK_GT) && !p.at(TK_EOF):
+  bef = p.pos
+  tp = p.expect_id("type parameter")
+  if tp.len > 0: p.sc.strs.push(tp)
+  _=p.eat(TK_COMMA)
+  if p.pos == bef: p.bump()
+ _=p.expect(TK_GT, "`>`")
+ p.commit_strs(m)
+
+_parse_test(p *Parser, t Tok) Decl:
+ p.bump()
+ nm = "unnamed"
+ if p.at(TK_STR): nm = p.bump_str() else: p.perr("expected test name string")
+ bd = pstmt.parse_block(p)
+ Decl{kind=DK_TEST file=p.file line=t.line col=t.col name=nm link="" a=bd.s b=bd.n ty=NO val=NO}
+
+_parse_err_alias(p *Parser, t Tok) Decl:
+ p.bump()
+ nm = p.expect_id("error alias")
+ _=p.expect(TK_EQ, "`=`")
+ am = p.sc.strs.len; sm = p.sc.strs2.len
+ _parse_err_set(p)
+ ap = commit<str>(&p.ctx.strs, &p.sc.strs, am)
+ sp = commit<str>(&p.ctx.strs, &p.sc.strs2, sm)
+ Decl{kind=DK_ERRALIAS file=p.file line=t.line col=t.col name=nm link="" a=ap.s b=ap.n c=sp.s d=sp.n ty=NO val=NO}
+
+_parse_err_set(p *Parser):
+ first = p.expect_id("error tag")
+ if first.len > 0: p.sc.strs.push(first)
+ while true:
+  if p.eat(TK_PIPE):
+   s = p.expect_id("error tag")
+   if s.len > 0: p.sc.strs.push(s)
+  elif p.eat(TK_MINUS):
+   s = p.expect_id("error tag")
+   if s.len > 0: p.sc.strs2.push(s)
+  else: break
+
+_opt_decl_ty(p *Parser) uint:
+ if p.eat(TK_COLON) || (!p.at(TK_EQ) && !p.at_stmt_end()): return p.parse_ty()
+ NO
+
+_parse_const(p *Parser, t Tok) Decl:
+ nm = p.expect_id("constant name")
+ ty = _opt_decl_ty(p)
+ _=p.expect(TK_EQ, "`=`")
+ val = pexpr.parse_expr(p)
+ Decl{=kind=DK_CONST file=p.file line=t.line col=t.col name=nm link="" ty val}
+
+_parse_global(p *Parser, t Tok) Decl:
+ nm = p.expect_id("global name")
+ ty = _opt_decl_ty(p)
+ val = if p.eat(TK_EQ): pexpr.parse_expr(p) else: NO
+ Decl{=kind=DK_GLOBAL file=p.file line=t.line col=t.col name=nm link="" ty val}
+
+_parse_effects(p *Parser) Span:
+ if !p.eat(TK_USES): return Span{}
+ m = p.sc.strs.len
+ while p.at_id() && !p.at_req_kw(false) && p.peek_kind(1) != TK_LPAREN:
+  efn = p.expect_id("effect name"); p.sc.strs.push(efn)
+  _=p.eat(TK_COMMA)
+ p.commit_strs(m)
+
+_parse_contracts(p *Parser, skip_nl bool):
+ while p.at_req_kw(false) || p.at(TK_ENS):
+  is_r = p.at_req_kw(false)
+  p.bump()
+  ev = pexpr.parse_expr(p)
+  if is_r: p.sc.ids2.push(ev) else: p.sc.ids3.push(ev)
+  if skip_nl: p.skip_nl()
+
+_parse_extern(p *Parser, t Tok) Decl:
+ _=p.eat(TK_FN)
+ lnk = if p.at(TK_STR): p.bump_str() else: ""
+ nm = p.expect_id("extern function name")
+ ps = _parse_params(p, false)
+ rt = p.parse_opt_ret()
+ ef = _parse_effects(p)
+ rm = p.sc.ids2.len; em = p.sc.ids3.len
+ _parse_contracts(p, false)
+ cid = NO
+ if p.sc.ids2.len > rm || p.sc.ids3.len > em:
+  rq = commit<uint>(&p.ctx.ids, &p.sc.ids2, rm)
+  en = commit<uint>(&p.ctx.ids, &p.sc.ids3, em)
+  cid = p.ctx.ext_clauses.len
+  p.ctx.ext_clauses.push(ExtClause{req_s=rq.s req_n=rq.n ens_s=en.s ens_n=en.n})
+ Decl{kind=DK_EXTERN file=p.file line=t.line col=t.col name=nm link=lnk a=ps.s b=ps.n c=ef.s d=ef.n ty=rt val=cid}
+
+_parse_iface(p *Parser, t Tok) Decl:
+ p.bump()
+ nm = p.expect_id("interface name")
+ mm = p.sc.imeths.len; fr = p.open_frame(0, "")
+ while p.frame_next(&fr) { _parse_iface_method(p); p.frame_step(&fr) }
+ p.close_frame(fr)
+ im = commit<IfaceMethod>(&p.ctx.imethods, &p.sc.imeths, mm)
+ Decl{kind=DK_IFACE file=p.file line=t.line col=t.col name=nm link="" a=im.s b=im.n ty=NO val=NO}
+
+_parse_iface_method(p *Parser):
+ mt = p.cur()
+ _=p.eat(TK_FN)
+ pb = p.eat(TK_BANG)
+ if !p.at_member_id() { p.perr("expected interface method name"); return }
+ nm = p.expect_member_id("interface method name")
+ ps = _parse_params(p, false)
+ rt = p.parse_opt_ret()
+ sb = p.eat(TK_BANG)
+ if sb && p.at_id():
+  am = p.sc.strs.len; sm = p.sc.strs2.len
+  _parse_err_set(p)
+  p.sc.strs.truncate(am); p.sc.strs2.truncate(sm)
+ ef = _parse_effects(p)
+ if pb || sb: err(p.ctx, p.file, mt.line, mt.col, "fallible methods are not allowed in `iface` declarations")
+ p.sc.imeths.push(IfaceMethod{name=nm par_s=ps.s par_n=ps.n ret=rt eff_s=ef.s eff_n=ef.n line=mt.line col=mt.col})
+
+_parse_struct(p *Parser, t Tok, is_packed bool) Decl:
+ nm = p.expect_id("struct name")
+ tps = _parse_tparams(p)
+ fm = p.sc.fields.len; fr = p.open_frame(0, "")
+ while p.frame_next(&fr) { _parse_field_grp(p, false); p.frame_step(&fr) }
+ p.close_frame(fr)
+ fs_ = commit<Field>(&p.ctx.fields, &p.sc.fields, fm)
+ Decl{kind=DK_STRUCT file=p.file line=t.line col=t.col name=nm link="" a=tps.s b=tps.n c=fs_.s d=fs_.n ty=NO val=NO flag=is_packed}
+
+_parse_enum(p *Parser, t Tok) Decl:
+ p.bump()
+ nm = p.expect_id("enum name")
+ tps = _parse_tparams(p)
+ vm = p.sc.vars.len; fr = p.open_frame(0, "")
+ while p.frame_next(&fr) { _parse_variant(p); p.frame_step(&fr) }
+ p.close_frame(fr)
+ vs = commit<Variant>(&p.ctx.variants, &p.sc.vars, vm)
+ Decl{kind=DK_ENUM file=p.file line=t.line col=t.col name=nm link="" a=tps.s b=tps.n c=vs.s d=vs.n ty=NO val=NO}
+
+_parse_variant(p *Parser):
+ vt = p.cur()
+ if !p.at_id() { _=p.expect_id("enum variant"); return }
+ vn = p.bump_str()
+ fm = p.sc.fields.len
+ if p.eat(TK_LPAREN):
+  while !p.at(TK_RPAREN) && !p.at(TK_EOF):
+   bef = p.pos
+   if p.starts_ty() && !(p.at_id() && p.peek_kind(1) == TK_COLON):
+    ft = p.cur()
+    ty = p.parse_ty()
+    fnm = pool.join_u(&p.ctx.sp, "_", p.sc.fields.len - fm)
+    p.sc.fields.push(Field{=name=fnm ty line=ft.line col=ft.col})
+    _=p.eat(TK_COMMA)
+   else:
+    _parse_field_grp(p, true)
+   if p.pos == bef: p.bump()
+  _=p.expect(TK_RPAREN, "`)`")
+ fs_ = commit<Field>(&p.ctx.fields, &p.sc.fields, fm)
+ p.sc.vars.push(Variant{name=vn f_s=fs_.s f_n=fs_.n line=vt.line col=vt.col})
+
+_drain_fields(p *Parser, pm, ty uint):
+ for i in pm..p.sc.pend.len:
+  pi = p.sc.pend[i]
+  p.sc.fields.push(Field{=name=pi.name ty line=pi.line col=pi.col})
+ p.sc.pend.truncate(pm)
+
+_drain_params(p *Parser, pm, ty uint):
+ for i in pm..p.sc.pend.len:
+  pi = p.sc.pend[i]
+  p.sc.params.push(Param{=name=pi.name ty def_e=NO use_fields=pi.flag line=pi.line col=pi.col})
+ p.sc.pend.truncate(pm)
+
+_parse_def_e(p *Parser) uint:
+ pc = p.in_arg; pa = p.stop_as
+ p.in_arg = true; p.stop_as = false
+ e = pexpr.parse_expr(p)
+ p.in_arg = pc; p.stop_as = pa
+ e
+
+_parse_opt_def(p *Parser, pm uint, allow_def bool):
+ if !p.at(TK_EQ): return
+ if p.sc.pend.len > pm { dt = p.def_uint(); _drain_params(p, pm, dt) }
+ et = p.cur(); p.bump(); de = _parse_def_e(p)
+ if allow_def: p.sc.params[p.sc.params.len - 1].def_e = de
+ else: err_code(p.ctx, "E014", p.file, et.line, et.col, "default parameter values are not allowed here")
+
+_parse_field_grp(p *Parser, stop_rp bool):
+ pm = p.sc.pend.len
+ while !p.at_stmt_end() && !p.at(TK_RBRACE) && !(stop_rp && p.at(TK_RPAREN)):
+  if p.sc.pend.len > pm && (p.eat(TK_COLON) || p.starts_ty()):
+   fty = p.parse_ty(); _drain_fields(p, pm, fty); _=p.eat(TK_COMMA); return
+  if p.at_id():
+   fl = p.cur().line; fc = p.cur().col; fn_ = p.bump_str()
+   p.sc.pend.push(PendItem{name=fn_ line=fl col=fc})
+   _=p.eat(TK_COMMA)
+  else:
+   if p.sc.pend.len == pm: p.perr("expected field name")
+   break
+ if p.sc.pend.len > pm { dt = p.def_uint(); _drain_fields(p, pm, dt) }
+
+_parse_params(p *Parser, allow_def bool) Span:
+ _=p.expect(TK_LPAREN, "`(`")
+ om = p.sc.params.len; pm = p.sc.pend.len
+ while !p.at(TK_RPAREN) && !p.at(TK_EOF):
+  p.skip_nl_doc()
+  if p.at(TK_RPAREN) || p.at(TK_EOF): break
+  uf = p.eat(TK_USE)
+  if uf && p.sc.pend.len > pm { dt = p.def_uint(); _drain_params(p, pm, dt) }
+  if p.sc.pend.len > pm && !uf && (p.eat(TK_COLON) || p.starts_ty()):
+   pty = p.parse_ty(); _drain_params(p, pm, pty); _parse_opt_def(p, pm, allow_def); _=p.eat(TK_COMMA); continue
+  if p.at_id():
+   pl = p.cur().line; pc = p.cur().col; pn_ = p.bump_str()
+   p.sc.pend.push(PendItem{name=pn_ flag=uf line=pl col=pc})
+   if p.eat(TK_COLON) || p.starts_ty() { pty = p.parse_ty(); _drain_params(p, pm, pty) }
+   _parse_opt_def(p, pm, allow_def)
+   _=p.eat(TK_COMMA)
+  else:
+   p.perr("unexpected token in parameter list"); p.bump()
+ if p.sc.pend.len > pm { dt = p.def_uint(); _drain_params(p, pm, dt) }
+ _=p.expect(TK_RPAREN, "`)`")
+ commit<Param>(&p.ctx.params, &p.sc.params, om)
+
+_prev_end(p *Parser) word:
+ if p.pos==0||p.pos>p.toks.len: return 0
+ end=p.toks[p.pos-1].start+p.toks[p.pos-1].len
+ if end<=NO: end as word else: 0
+
+_parse_fn(p *Parser, t Tok, fall bool) Decl:
+ first = p.expect_id("function name")
+ ftp = _parse_tparams(p)
+ rcv = ""
+ rtp = Span{}
+ nm = first
+ tp = ftp
+ if p.eat(TK_DOT):
+  rcv = first; rtp = ftp
+  nm = p.expect_member_id("method name")
+  tp = _parse_tparams(p)
+ ps = _parse_params(p, true)
+ rt = p.parse_opt_ret()
+ is_fall = fall
+ has_e = false
+ am = p.sc.strs.len; sm = p.sc.strs2.len
+ if p.eat(TK_BANG):
+  is_fall = true
+  if p.at_id() { has_e = true; _parse_err_set(p) }
+ err_at=_prev_end(p)
+ ef = _parse_effects(p)
+ eff_at=_prev_end(p)
+ rm = p.sc.ids2.len; em = p.sc.ids3.len
+ _parse_contracts(p, true)
+ bd = Span{}
+ if p.at(TK_MATCH):
+  m0 = p.cur(); mt = Tok{kind=m0.kind line=m0.line col=m0.col text=""}
+  ms = pstmt.parse_match(p, mt); bd = p.one_id(ms)
+ else:
+  bd = pstmt.parse_fn_body(p)
+ ea = commit<str>(&p.ctx.strs, &p.sc.strs, am)
+ es = commit<str>(&p.ctx.strs, &p.sc.strs2, sm)
+ rq = commit<uint>(&p.ctx.ids, &p.sc.ids2, rm)
+ en = commit<uint>(&p.ctx.ids, &p.sc.ids3, em)
+ fid = p.ctx.fndecls.len
+ p.ctx.fndecls.push(FnDecl{
+  file=p.file line=t.line col=t.col name=nm recv=rcv
+  rtp_s=rtp.s rtp_n=rtp.n tp_s=tp.s tp_n=tp.n par_s=ps.s par_n=ps.n
+  ret=rt fallible=is_fall has_err=has_e err_at=err_at eff_at=eff_at ea_s=ea.s ea_n=ea.n es_s=es.s es_n=es.n
+  eff_s=ef.s eff_n=ef.n req_s=rq.s req_n=rq.n ens_s=en.s ens_n=en.n
+  body_s=bd.s body_n=bd.n
+ })
+ Decl{kind=DK_FN file=p.file line=t.line col=t.col name=nm link="" a=fid ty=NO val=NO}

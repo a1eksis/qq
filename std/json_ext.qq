@@ -1,0 +1,354 @@
+/// Decimal conversion shared by JSON and qq literals, plus JSON pretty-printing.
+
+import std/str
+
+// Every binary64 rounding midpoint has at most 768 significant decimal digits
+// (at most 54 bits times 5^1075). 84 words hold 768 digits plus shift space.
+struct _Mant: w word[84], n uint
+
+_Mant.mul_add(k,c uint):
+ for i..n:
+  c+=(w[i] as uint)*k
+  w[i]=c as word; c>>=32
+ if c!=0 { w[n]=c as word; n++ }
+
+_Mant.shift(k uint):
+ while k>=32 { mul_add(1<<32,0); k-=32 }
+ if k!=0: mul_add(1<<k,0)
+
+_Mant.pow5(k uint):
+ while k>=13 { mul_add(1220703125,0); k-=13 }
+ for _..k: mul_add(5,0)
+
+_Mant.bits() uint: n*32+32-clz(w[n-1] as uint)
+_Mant.cmp(b const *_Mant) int:
+ if n!=b.n: return (n-b.n) as int
+ i=n
+ while i>0:
+  i--
+  if w[i]!=b.w[i]: return ((w[i] as uint)-(b.w[i] as uint)) as int
+ 0
+
+_Mant.sub(b const *_Mant):
+ borrow=0
+ for i..n:
+  v=(w[i] as uint)-borrow
+  if i<b.n: v-=b.w[i] as uint
+  w[i]=v as word; borrow=v>>63
+ while n>0&&w[n-1]==0: n--
+
+_decimal_slow(digits str,e int) f64:
+ a=_Mant{}; b=_Mant{}
+ n=0; sticky=false; chunk=0; scale=1
+ for c in digits:
+  if c=='.'||(n==0&&c=='0'): continue
+  if n<768:
+   chunk=chunk*10+(c-'0') as uint; scale*=10; n++
+   if scale==1_000_000_000 { a.mul_add(scale,chunk); scale=1; chunk=0 }
+  elif c!='0': sticky=true
+ if scale>1: a.mul_add(scale,chunk)
+ // Correct the exponent for digits beyond the 19 in the fast path.
+ b.mul_add(1,1)
+ if n>19: e-=(n-19) as int
+ if e<0: b.pow5((-e) as uint) else: a.pow5(e as uint)
+ // Normalize a/b to [1,2), tracking powers of two separately.
+ delta=(a.bits()-b.bits()) as int
+ if delta<0: a.shift((-delta) as uint) else: b.shift(delta as uint)
+ e+=delta
+ if a.cmp(&b)<0 { a.mul_add(2,0); e-- }
+ if e>1023: return 1e308*10.0
+ if e < -1075: return 0.0
+ // One exact quotient, shortened for subnormals. Round halfway cases to even.
+ count=if e < -1022: (e+1075) as uint else: 53
+ m=0
+ for _..count:
+  m<<=1
+  if a.cmp(&b)>=0 { a.sub(&b); m++ }
+  a.mul_add(2,0)
+ cmp=a.cmp(&b)
+ if cmp>0||(cmp==0&&(sticky||(m&1)!=0)): m++
+ biased=if e > -1022: (e+1022) as uint else: 0
+ _f64_from_bits((biased<<52)+m)
+
+const _POW10 f64[23] = [1e0,1e1,1e2,1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12,1e13,1e14,1e15,1e16,1e17,1e18,1e19,1e20,1e21,1e22]
+
+// floor(10^q * 2^(63-floor(log2(10^q)))) for q=-342,-323,...,304.
+const _SCALE uint[35] = [
+ 0xeef453d6923bd65a,0x818995ce7aa0e1b2,0x8c71dcd9ba0b4925,0x9845418c345644d6,0xa5178fff668ae0b6,
+ 0xb2fe3f0b8599ef07,0xc21094364dfb5636,0xd267caa862a12d66,0xe41f3d6a7377eeca,0xf7549530e188c128,
+ 0x8613fd0145877585,0x915e2486ef32cd60,0x9d9ba7832936edc0,0xaae103b5fcd2a881,0xb94470938fa89bce,
+ 0xc8de047564d20a8b,0xd9c7dced53c72255,0xec1e4a7db69561a5,0x8000000000000000,0x8ac7230489e80000,
+ 0x96769950b50d88f4,0xa321f2d7226895c7,0xb0de65388cc8ada8,0xbfc2ef456ae276e8,0xcfe87f7cef46ff16,
+ 0xe16a1dc9d8545e94,0xf46518c2ef5b8cd1,0x847c9b5d7c2e09b7,0x8fa475791a569d10,0x9bbcc7a142b17ccb,
+ 0xa8d9d1535ce3b396,0xb7118682dbb66a77,0xc67bb4597ce2ce48,0xd732290fbacaf133,0xe950df20247c83fd
+]
+
+_mul_hi(a,b uint) uint:
+ al=a&0xffff_ffff; ah=a>>32; bl=b&0xffff_ffff; bh=b>>32
+ mid=ah*bl+((al*bl)>>32)
+ ah*bh+(mid>>32)+(((mid&0xffff_ffff)+al*bh)>>32)
+
+_scaled(digits str,m uint,e int,truncated bool) f64:
+ if e < -342: return 0.0
+ if e > 308: return 1e308*10.0
+ k=(e+342) as uint
+ r=k%19; f=(_POW10[r] as int) as uint
+ x=clz(m); y=clz(f)
+ h=_mul_hi(_mul_hi(m<<x,_SCALE[k/19]),f<<y)
+ // Each high product drops 64 bits. 1139 = 1074 + 128 - 63 (table scaling).
+ // The fixed-point floor of q*log2(10) is exact for all 35 table entries.
+ base=(((e-(r as int))*217706)>>16)+1139-((x+y) as int)
+ shift=11-clz(h)
+ if base < -(shift as int):
+  if base < -64: return 0.0
+  if base == -64 { base++; h>>=1 }
+  shift=(-base) as uint
+ biased=base+(shift as int)
+ if biased>=2046: return 1e308*10.0
+ half=1<<(shift-1); rem=h&((half<<1)-1)
+ // Two high products and the table round down by <3 units combined.
+ // Truncation after 19 significant digits adds <2^x. Resolve uncertain ties exactly.
+ // Above halfway, unsigned half-rem wraps out of the uncertainty interval.
+ if half-rem<3+(if truncated: 1<<x else: 0):
+  // If 5^j divides m, only the integer conversion rounds.
+  if !truncated&&-18<=e&&e<0:
+   j=(-e) as uint; p=((_POW10[j] as int) as uint)>>j
+   if m%p==0: return ((m/p) as f64)/((1<<j) as f64)
+  return _decimal_slow(digits,e)
+ mant=(h>>shift)+((rem>=half) as uint)
+ _f64_from_bits(((biased as uint)<<52)+mant)
+
+_f64_from_bits(u uint) f64 { v=0.0; trust { memcpy(&v,&u,8) }; v }
+
+/// Rounds a prevalidated JSON number or normalized decimal literal to nearest f64, ties to even.
+/// Returns `none` on overflow to infinity.
+parse_f64_str(s str) ?f64:
+ // At most 15 digits plus a point fit exactly before scaling.
+ if s.len<=16:
+  i=0; m=0
+  while i<s.len&&(s[i]-'0')<=9 { m=m*10+(s[i]-'0') as uint; i++ }
+  if i==s.len: return m as f64
+  if s[i]=='.':
+   i++; dot=i
+   while i<s.len&&(s[i]-'0')<=9 { m=m*10+(s[i]-'0') as uint; i++ }
+   if i==s.len: return ((m as int) as f64)/_POW10[i-dot]
+ i=0
+ read_f64(s,&i,true)
+
+/// Scans one number and advances pos only on success. Only qq literals allow leading zeros.
+read_f64(s str,pos *uint,leading_zeros bool=false) ?f64:
+ i=*pos
+ if i>=s.len: return none
+ neg=s[i]=='-'
+ if neg: i++
+ if i>=s.len: return none
+ start=i; m=(s[i]-'0') as uint; dot=0; dropped=0; i++
+ if m>9: return none
+ if !leading_zeros&&m==0&&i<s.len&&(s[i]-'0')<=9: return none
+ while i<s.len:
+  c=s[i]
+  if (c-'0')<=9:
+   if m<1_000_000_000_000_000_000: m=m*10+(c-'0') as uint
+   else: dropped++
+  elif c=='.'&&dot==0:
+   dot=i+1
+   if dot==s.len||(s[dot]-'0')>9: return none
+   while s.len-i>8&&m<100_000_000_000:
+    if tail=str.read_digits8(s,i+1) { m=m*100_000_000+tail; i+=8 }
+    else: break
+  else: break
+  i++
+ end=i; e=dropped as int
+ if dot>0: e-=(i-dot) as int
+ if i<s.len&&(s[i]|0x20)=='e':
+  i++; en=i<s.len&&s[i]=='-'
+  if en||(i<s.len&&s[i]=='+'): i++
+  if i==s.len||(s[i]-'0')>9: return none
+  p=0
+  while i<s.len&&(s[i]-'0')<=9:
+   if p<s.len+400: p=p*10+(s[i]-'0') as uint
+   i++
+  e+=if en: -(p as int) else: p as int
+ v=0.0
+ if m==0||dropped==0&&e==0: v=m as f64
+ elif dropped==0&&m<=1<<53&&-22<=e<=22:
+  // Both operands are exact, so only the final operation rounds.
+  f=(m as int) as f64
+  v=if e<0: f/_POW10[(-e) as uint] else: f*_POW10[e as uint]
+ else:
+  v=_scaled(s[start..end],m,e,dropped>0)
+  if v-v!=0.0: return none
+ *pos=i
+ if neg: -v else: v
+
+// Exact floor(log10(2^e)) throughout the binary64 exponent range.
+_log10_pow2(e int) int: (e*78913)>>18
+
+_emit_decimal(b *str.Buf,m uint,q int) uses alloc:
+ while m>=10&&m%10==0 { m/=10; q++ }
+ if q==0 { b.push_u64(m); return }
+ n=str.digits10(m) as int
+ point=q+n
+ fixed=if q>0: point elif point>0: n+1 else: 2-q
+ exp=if q<0: -q else: q
+ if fixed>n+1+(str.digits10(exp as uint) as int)+(if q<0: 1 else: 0):
+  b.push_u64(m); b.push_byte('e'); b.push_i64(q)
+ elif q>0:
+  b.push_u64(m)
+  for _..(q as uint): b.push_byte('0')
+ elif point<=0:
+  b.push("0.")
+  for _..((-point) as uint): b.push_byte('0')
+  b.push_u64(m)
+ else:
+  tmp byte[20]; s=str.fmt_u64(m,tmp)
+  b.push(s[..point as uint]); b.push_byte('.'); b.push(s[point as uint..])
+
+// Track the value and its half-ulp margin as exact ratios over a common denominator.
+_shortest_slow(out *str.Buf,m uint,e int) uses alloc:
+ a=_Mant{}; b=_Mant{}; h=_Mant{}
+ a.mul_add(1,m>>31); a.mul_add(1<<32,(m<<1)&0xffff_ffff)
+ b.mul_add(1,1); h.mul_add(1,1)
+ power=e+63-(clz(m) as int)
+ q=_log10_pow2(power)+1
+ if q<0 { a.pow5((-q) as uint); h.pow5((-q) as uint) } else: b.pow5(q as uint)
+ s=e-1-q
+ if s<0: b.shift((-s) as uint)
+ else { a.shift(s as uint); h.shift(s as uint) }
+ if a.cmp(&b)<0 { a.mul_add(10,0); h.mul_add(10,0); q-- }
+ // At a power of two above the smallest normal the lower margin is half as wide.
+ narrow=m==1<<52&&e > -1074
+ even=(m&1)==0; digits=0
+ while true:
+  while a.cmp(&b)>=0 { a.sub(&b); digits++ }
+  l=a.cmp(&h); diff _Mant
+  if narrow&&l<=0 { diff=a; diff.mul_add(2,0); l=diff.cmp(&h) }
+  diff=b; diff.sub(&a)
+  r=diff.cmp(&h)
+  low=l<0||even&&l==0; high=r<0||even&&r==0
+  if low||high:
+   cmp=a.cmp(&diff)
+   if high&&(!low||cmp>0||cmp==0&&(digits&1)!=0): digits++
+   _emit_decimal(out,digits,q); return
+  digits*=10; q--; a.mul_add(10,0); h.mul_add(10,0)
+
+// With q=floor(log10(2^e)), one ulp spans [1,10) units. Only one multiple of
+// ten can round back, so finding it also finds every shorter spelling.
+_coefficient(m uint,e,q int) uint:
+ k=(342-q) as uint; r=k%19
+ f=(_POW10[r] as int) as uint; y=clz(f)
+ // Only the writer needs the next normalized power, 10^323.
+ c=if k>=19*_SCALE.len: 0xfcf62c1dee382c42 else: _SCALE[k/19]
+ scale=_mul_hi(c,f<<y)
+ x=clz(m<<2); power=((-q-(r as int))*217706)>>16
+ shift=(((x+y) as int)-e-power-63) as uint
+ d=if m==1<<52&&e > -1074: 1 else: 2
+ lo=_mul_hi(((m<<2)-d)<<x,scale)
+ hi=_mul_hi(((m<<2)+2)<<x,scale)
+ // Products underestimate by <3 units. Return 0 for an uncertain boundary.
+ n=(((lo-1)>>shift)/10+1)*10
+ if n>((hi+2)>>shift):
+  h=_mul_hi((m<<2)<<x,scale)
+  half=1<<(shift-1); rem=h&((half<<1)-1)
+  if half-rem<3: return 0
+  n=(h>>shift)+((rem>=half) as uint)
+ if n>((lo+2)>>shift)&&n<=((hi-1)>>shift): n else: 0
+
+/// Appends a finite binary64 value with the nearest shortest round-tripping decimal.
+write_f64(b *str.Buf,v f64) bool uses alloc:
+ bits=0; trust { memcpy(&bits,&v,8) }
+ exp=(bits>>52)&2047
+ if exp==2047: return false
+ if bits>>63!=0 { b.push_byte('-'); v=-v }
+ m=bits&0x000f_ffff_ffff_ffff
+ if exp>0: m|=1<<52
+ if m==0 { b.push_byte('0'); return true }
+ e=((if exp==0: 1 else: exp) as int)-1075
+ if -52<=e<=0:
+  t=(-e) as uint
+  if (m&((1<<t)-1))==0 { _emit_decimal(b,m>>t,0); return true }
+ // Below 1e9, multiples of 1e-6 are farther apart than one ulp.
+ if v<1e9:
+  fixed=(v*1e6+0.5) as int
+  if (fixed as f64)/1e6==v { _emit_decimal(b,fixed as uint,-6); return true }
+ q=_log10_pow2(e)
+ n=_coefficient(m,e,q)
+ if n!=0: _emit_decimal(b,n,q) else: _shortest_slow(b,m,e)
+ true
+
+_push_indent(b *str.Buf,n uint) uses alloc:
+ for _i..n: b.push_byte(' ')
+
+_skip_ws(s str,i uint) uint:
+ while i<s.len&&(s[i]==0x20||s[i]==0x0a||s[i]==0x0d||s[i]==0x09): i++
+ i
+
+/// Pretty-prints a pre-validated RFC 8259 JSON document with `indent` spaces per level (capped at 16).
+pretty_valid(s str,indent uint) str.Buf uses alloc:
+ step=if indent>16: 16 else: indent
+ out=str.buf_with_cap(if s.len>65536: 256 else: s.len)
+ depth=0; i=0; n=s.len
+ while i<n:
+  c=s[i]
+  if c==0x20||c==0x0a||c==0x0d||c==0x09 { i++; continue }
+  if c=='"':
+   st=i; i++
+   while i<n:
+    sc=s[i]; i++
+    if sc=='\\'&&i<n: i++
+    elif sc=='"': break
+   out.push(s[st..i])
+  elif c=='['||c=='{':
+   out.push_byte(c); i=_skip_ws(s,i+1)
+   if i<n&&((c=='['&&s[i]==']')||(c=='{'&&s[i]=='}')) { out.push_byte(s[i]); i++ }
+   else { if depth<128: depth++; out.push_byte('\n'); _push_indent(&out,depth*step) }
+  elif c==']'||c=='}':
+   if depth>0: depth--
+   out.push_byte('\n'); _push_indent(&out,depth*step); out.push_byte(c); i++
+  elif c==',':
+   out.push(",\n"); _push_indent(&out,depth*step); i++
+  elif c==':':
+   out.push(": "); i++
+  else:
+   st=i
+   while i<n:
+    tc=s[i]
+    if tc in 0x20,0x0a,0x0d,0x09,',',':',']','}','[','{','"': break
+    i++
+   out.push(s[st..i])
+ out
+
+_check_f64(s str,want uint):
+ if v=parse_f64_str(s):
+  bits=0; trust { memcpy(&bits,&v,8) }
+  assert(bits==want)
+ else: assert(false)
+
+test "json_ext f64 exact boundaries, subnormals, and overflow":
+ _check_f64("1.7976931348623157e308",0x7fefffffffffffff)
+ _check_f64("-1.7976931348623157e308",0xffefffffffffffff)
+ _check_f64("1.7976931348623158e308",0x7fefffffffffffff)
+ if _=parse_f64_str("1.7976931348623159e308"): assert(false)
+ if _=parse_f64_str("1e309"): assert(false)
+ _check_f64("1e308",0x7fe1ccf385ebc8a0)
+ _check_f64("1e-308",0x000730d67819e8d2)
+ _check_f64("1e22",0x4480f0cf064dd592)
+ _check_f64("1e23",0x44b52d02c7e14af6)
+ _check_f64("0.1",0x3fb999999999999a)
+ _check_f64("5e-324",1)
+ _check_f64("4.9406564584124654e-324",1)
+ _check_f64("1e-324",0)
+ _check_f64("-0",0x8000000000000000)
+ _check_f64("-000000000000000001.25",0xbff4000000000000)
+ _check_f64("-1e-99999999999999999999",0x8000000000000000)
+ _check_f64("2.2250738585072014e-308",0x0010000000000000)
+ _check_f64("2.4703282292062328e-324",1)
+ _check_f64("9007199254740993.0",0x4340000000000000)
+ _check_f64("9007199254740995.0",0x4340000000000002)
+ // Midpoint at 1, then a nonzero digit beyond the retained precision.
+ use b=str.buf_new()
+ b.push("1.00000000000000011102230246251565404236316680908203125")
+ _check_f64(b.as_str(),0x3ff0000000000000)
+ for _..768: b.push_byte('0')
+ b.push_byte('1')
+ _check_f64(b.as_str(),0x3ff0000000000001)

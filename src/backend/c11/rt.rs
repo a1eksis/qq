@@ -1,0 +1,234 @@
+use super::Used;
+use crate::mir::RuntimeFn;
+
+/// C helper name for every `RuntimeFn` whose call is `name(int_args...)`.
+pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {
+    use RuntimeFn::*;
+    match func {
+        WriteFd => "qq_write_fd",
+        ReadFd => "qq_read_fd",
+        OpenFd => "qq_open_fd",
+        FileSize => "qq_file_size",
+        FileExists => "qq_file_exists",
+        RemoveFile => "qq_remove_file",
+        Mkdir => "qq_mkdir",
+        ChmodExec => "qq_chmod_exec",
+        ArgPtr => "qq_arg_ptr",
+        ArgLen => "qq_arg_len",
+        RunProc => "qq_run_proc",
+        Getenv => "qq_getenv",
+        Exit => "qq_exit",
+        AtomicLoad => "qq_at_ld",
+        AtomicStore => "qq_at_st",
+        AtomicAdd => "qq_at_add",
+        AtomicSub => "qq_at_sub",
+        AtomicXchg => "qq_at_xchg",
+        AtomicCas => "qq_cas",
+        ThreadSpawn => "qq_tspawn",
+        ThreadJoin => "qq_tjoin",
+        SleepNs => "qq_sleep_ns",
+        CpuCount => "qq_cpu_count",
+        MutexNew => "qq_mnew",
+        MutexFree => "qq_mfree",
+        MutexLock => "qq_mlock",
+        MutexUnlock => "qq_munlock",
+        CondNew => "qq_cnew",
+        CondFree => "qq_cfree",
+        CondWait => "qq_cwait",
+        CondSignal => "qq_csig",
+        CondBroadcast => "qq_cbcast",
+        TcpListen => "qq_tcp_listen",
+        TcpLocalPort => "qq_tcp_port",
+        TcpAccept => "qq_tcp_accept",
+        TcpConnect => "qq_tcp_conn",
+        FdSetNonblock => "qq_set_nb",
+        PollFds => "qq_poll",
+        PathKind => "qq_path_kind",
+        ReadDir => "qq_read_dir",
+        Rename => "qq_rename",
+        RemoveDir => "qq_rmdir",
+        RealPath => "qq_realpath",
+        GetPid => "qq_getpid",
+        Crc32U8 => "qq_crc32_u8",
+        Crc32U32 => "qq_crc32_u32",
+        Crc32U64 => "qq_crc32_u64",
+        Popcnt => "qq_popcnt",
+        Clz => "qq_clz",
+        Ctz => "qq_ctz",
+        Bswap32 => "qq_bswap32",
+        Bswap64 => "qq_bswap64",
+        SysRandom => "qq_sys_random",
+        AsmU32 => "qq_asm_u32",
+        Sha256Block => "qq_sha256_block",
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
+    use RuntimeFn::*;
+    let exit_code = if report_mode {
+        "QQ_COLD static _Noreturn void qq_exit(uint64_t c) { fflush(stdout); fprintf(stderr, \"\\x1eQQ_RET %llu 0\\n\", (unsigned long long)c); exit(0); }\n"
+    } else {
+        "QQ_COLD static _Noreturn void qq_exit(uint64_t c) { exit((int)(c & 255)); }\n"
+    };
+    let table = [
+        (u.has(Alloc), "static inline QQ_MALLOC uint8_t *qq_alloc(uint64_t n) { if (QQ_UNLIKELY(n > ((uint64_t)((size_t)-1) >> 1))) qq_trap(0x12); void *p = malloc((size_t)(n ? n : 1)); if (QQ_UNLIKELY(!p)) qq_trap(0x12); return (uint8_t*)p; }\n"),
+        (u.has(Realloc), "static inline uint8_t *qq_realloc(uint8_t *p, uint64_t n) { if (QQ_UNLIKELY(n > ((uint64_t)((size_t)-1) >> 1))) qq_trap(0x12); void *q = realloc(p, (size_t)(n ? n : 1)); if (QQ_UNLIKELY(!q)) qq_trap(0x12); return (uint8_t*)q; }\n"),
+        (u.need_cstr(), "static char *qq_cstr(uint64_t p, uint64_t n) { if (QQ_UNLIKELY(n == UINT64_MAX)) qq_trap(0x12); char *r = (char*)malloc((size_t)n + 1); if (QQ_UNLIKELY(!r)) qq_trap(0x12); if (n) memcpy(r, (const void*)(uintptr_t)p, (size_t)n); r[n] = 0; return r; }\n"),
+        (u.has(WriteFd), "static uint64_t qq_write_fd(uint64_t fd, uint64_t p, uint64_t n) { if (fd == 1) fflush(stdout); else if (fd == 2) fflush(stderr); if (!n) return 0; ssize_t r;\n#if !defined(SO_NOSIGPIPE) && defined(MSG_NOSIGNAL)\n do { r = send((int)fd, (const void*)(uintptr_t)p, (size_t)n, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR); if (r < 0 && errno == ENOTSOCK) { do { r = write((int)fd, (const void*)(uintptr_t)p, (size_t)n); } while (r < 0 && errno == EINTR); }\n#else\n do { r = write((int)fd, (const void*)(uintptr_t)p, (size_t)n); } while (r < 0 && errno == EINTR);\n#endif\n return (uint64_t)(int64_t)r; }\n"),
+        (u.has(ReadFd), "static uint64_t qq_read_fd(uint64_t fd, uint64_t p, uint64_t n) { if (!n) return 0; ssize_t r; do { r = read((int)fd, (void*)(uintptr_t)p, (size_t)n); } while (r < 0 && errno == EINTR); return (uint64_t)(int64_t)r; }\n"),
+        (u.has(OpenFd), "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic uint64_t qq_open_fd(uint64_t p, uint64_t n, uint64_t fl, uint64_t m) { int of = fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):-1; if (of < 0) return UINT64_MAX; char *r = qq_cstr(p, n); int fd = open(r, of, (mode_t)(m ? m : 0644)); free(r); return (uint64_t)(int64_t)fd; }\n"),
+        (u.has(FileSize), "static uint64_t qq_file_size(uint64_t fd) { off_t c = lseek((int)fd, 0, SEEK_CUR); if (c < 0) return UINT64_MAX; off_t e = lseek((int)fd, 0, SEEK_END); lseek((int)fd, c, SEEK_SET); return (uint64_t)(int64_t)e; }\n"),
+        (u.has(FileExists), "static uint64_t qq_file_exists(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); uint64_t ok = access(r, F_OK) == 0 ? 1 : 0; free(r); return ok; }\n"),
+        (u.has(RemoveFile), "static uint64_t qq_remove_file(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); uint64_t rc = (uint64_t)(int64_t)unlink(r); free(r); return rc; }\n"),
+        (u.has(Mkdir), "static uint64_t qq_mkdir(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); int64_t rc = 0; if (*r) { for (char *q = r + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(r, 0755); *q = '/'; } } if (mkdir(r, 0755) != 0 && errno != EEXIST) rc = -1; free(r); return (uint64_t)rc; }\n"),
+        (u.has(ChmodExec), "static uint64_t qq_chmod_exec(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); uint64_t rc = (uint64_t)(int64_t)chmod(r, 0755); free(r); return rc; }\n"),
+        (u.has(PathKind), "static uint64_t qq_path_kind(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); struct stat st; int rc = lstat(r, &st); free(r); if (rc != 0) return UINT64_MAX; return S_ISREG(st.st_mode) ? 1ULL : S_ISDIR(st.st_mode) ? 2ULL : S_ISLNK(st.st_mode) ? 3ULL : 0ULL; }\n"),
+        (u.has(ReadDir), "static uint64_t qq_read_dir(uint64_t p, uint64_t n, uint64_t ol) { char *r = qq_cstr(p, n); DIR *d = opendir(r); free(r); uint64_t len = 0; if (!d) { if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return 0; } size_t cap = 64, used = 0; char *buf = (char*)malloc(cap); if (!buf) { closedir(d); if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return 0; } struct dirent *e; while ((e = readdir(d)) != NULL) { const char *nm = e->d_name; if (nm[0] == '.' && (!nm[1] || (nm[1] == '.' && !nm[2]))) continue; size_t nl = strlen(nm); if (nl >= ~(size_t)0 - used) { free(buf); closedir(d); if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return 0; } size_t need = used + nl + 1; if (need > cap) { size_t nc = cap; while (nc < need) nc = nc <= (~(size_t)0 >> 1) ? nc * 2 : need; char *nb = (char*)realloc(buf, nc); if (!nb) { free(buf); closedir(d); if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return 0; } buf = nb; cap = nc; } memcpy(buf + used, nm, nl); buf[used + nl] = 0; used = need; } closedir(d); len = (uint64_t)used; if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return (uint64_t)(uintptr_t)buf; }\n"),
+        (u.has(Rename), "static uint64_t qq_rename(uint64_t op, uint64_t on, uint64_t np, uint64_t nn) { char *a = qq_cstr(op, on), *b = qq_cstr(np, nn); int rc = rename(a, b); free(a); free(b); return (uint64_t)(int64_t)rc; }\n"),
+        (u.has(RemoveDir), "static uint64_t qq_rmdir(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); int rc = rmdir(r); free(r); return (uint64_t)(int64_t)rc; }\n"),
+        (u.has(RealPath), "static uint64_t qq_realpath(uint64_t p, uint64_t n, uint64_t ol) { char *r = qq_cstr(p, n); char *v = realpath(r, NULL); free(r); uint64_t len = v ? (uint64_t)strlen(v) : 0; if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return v ? (uint64_t)(uintptr_t)v : 0; }\n"),
+        (u.has(GetPid), "static uint64_t qq_getpid(void) { return (uint64_t)(int64_t)getpid(); }\n"),
+        (u.need_args(), "static int qq_argc; static char **qq_argv;\n"),
+        (u.has(ArgPtr), "static inline uint64_t qq_arg_ptr(uint64_t i) { return i < (uint64_t)qq_argc ? (uint64_t)(uintptr_t)qq_argv[i] : 0; }\n"),
+        (u.has(ArgLen), "static inline uint64_t qq_arg_len(uint64_t i) { return i < (uint64_t)qq_argc ? (uint64_t)strlen(qq_argv[i]) : 0; }\n"),
+        (u.has(RunProc), "static uint64_t qq_run_proc(uint64_t ptrs, uint64_t lens, uint64_t argc) { if (!argc) return UINT64_MAX; if (QQ_UNLIKELY(argc >= (UINT64_MAX / sizeof(char*)) - 1)) qq_trap(0x12); char **av = (char**)malloc(((size_t)argc + 1) * sizeof(char*)); if (QQ_UNLIKELY(!av)) qq_trap(0x12); for (uint64_t i = 0; i < argc; i++) { uint64_t pi, li; memcpy(&pi, (const uint8_t*)(uintptr_t)ptrs + i * 8, 8); memcpy(&li, (const uint8_t*)(uintptr_t)lens + i * 8, 8); av[i] = qq_cstr(pi, li); } av[argc] = NULL; fflush(stdout); fflush(stderr); pid_t pid = 0; int rc = posix_spawnp(&pid, av[0], NULL, NULL, av, environ); for (uint64_t i = 0; i < argc; i++) free(av[i]); free(av); if (rc != 0) return UINT64_MAX; int st = 0; pid_t wr; do { wr = waitpid(pid, &st, 0); } while (wr < 0 && errno == EINTR); if (wr < 0) return UINT64_MAX; return WIFEXITED(st) ? (uint64_t)(int64_t)WEXITSTATUS(st) : UINT64_MAX; }\n"),
+        (u.has(Getenv), "static uint64_t qq_getenv(uint64_t p, uint64_t n, uint64_t ol) { char *r = qq_cstr(p, n); const char *v = getenv(r); free(r); uint64_t len = v ? (uint64_t)strlen(v) : 0; if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return v ? (uint64_t)(uintptr_t)v : 0; }\n"),
+        (u.has(ClockNs), "static uint64_t qq_clock_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec; }\n"),
+        (u.has(Exit), exit_code),
+        (u.any(&[PrintStr, EprintStr]), "static inline void qq_fputs(uint64_t p, uint64_t n, FILE *f) { if (n) fwrite((const void*)(uintptr_t)p, 1, (size_t)n, f); fputc('\\n', f); }\n"),
+    ];
+    for (cond, code) in table {
+        if cond { s.push_str(code); }
+    }
+    emit_sync_net_helpers(s, u);
+    emit_isa_helpers(s, u);
+}
+
+fn emit_sync_net_helpers(s: &mut String, u: &Used) {
+    use RuntimeFn::*;
+    if u.rt.iter().any(|r| r.is_atomic()) {
+        s.push_str(
+            "#if defined(__GNUC__) || defined(__clang__)\n\
+             static inline uint64_t qq_at_ld(uint64_t p){return __atomic_load_n((const uint64_t*)(uintptr_t)p,__ATOMIC_SEQ_CST);}\n\
+             static inline void qq_at_st(uint64_t p,uint64_t v){__atomic_store_n((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST);}\n\
+             static inline uint64_t qq_at_add(uint64_t p,uint64_t v){return __atomic_fetch_add((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST);}\n\
+             static inline uint64_t qq_at_sub(uint64_t p,uint64_t v){return __atomic_fetch_sub((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST);}\n\
+             static inline uint64_t qq_at_xchg(uint64_t p,uint64_t v){return __atomic_exchange_n((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST);}\n\
+             static inline uint64_t qq_cas(uint64_t p,uint64_t e,uint64_t d){__atomic_compare_exchange_n((uint64_t*)(uintptr_t)p,&e,d,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return e;}\n\
+             #else\n#include <stdatomic.h>\n\
+             static inline uint64_t qq_at_ld(uint64_t p){return atomic_load((_Atomic uint64_t*)(uintptr_t)p);}\n\
+             static inline void qq_at_st(uint64_t p,uint64_t v){atomic_store((_Atomic uint64_t*)(uintptr_t)p,v);}\n\
+             static inline uint64_t qq_at_add(uint64_t p,uint64_t v){return atomic_fetch_add((_Atomic uint64_t*)(uintptr_t)p,v);}\n\
+             static inline uint64_t qq_at_sub(uint64_t p,uint64_t v){return atomic_fetch_sub((_Atomic uint64_t*)(uintptr_t)p,v);}\n\
+             static inline uint64_t qq_at_xchg(uint64_t p,uint64_t v){return atomic_exchange((_Atomic uint64_t*)(uintptr_t)p,v);}\n\
+             static inline uint64_t qq_cas(uint64_t p,uint64_t e,uint64_t d){atomic_compare_exchange_strong((_Atomic uint64_t*)(uintptr_t)p,&e,d);return e;}\n\
+             #endif\n",
+        );
+    }
+    let table = [
+        (u.has(ThreadSpawn), "typedef struct { uint64_t fn, arg; } qq_ta;\nstatic void *qq_tramp(void *p) { qq_ta a = *(qq_ta*)p; free(p); ((void(*)(uint64_t))(uintptr_t)a.fn)(a.arg); return NULL; }\nstatic uint64_t qq_tspawn(uint64_t fn, uint64_t arg) { qq_ta *b = (qq_ta*)malloc(sizeof(qq_ta)); if (!b) return 0; b->fn = fn; b->arg = arg; pthread_t t; if (pthread_create(&t, NULL, qq_tramp, b) != 0) { free(b); return 0; } return (uint64_t)(uintptr_t)t; }\n"),
+        (u.has(ThreadJoin), "static uint64_t qq_tjoin(uint64_t h) { return pthread_join((pthread_t)(uintptr_t)h, NULL) == 0 ? 0ULL : UINT64_MAX; }\n"),
+        (u.has(SleepNs), "static void qq_sleep_ns(uint64_t ns) { struct timespec ts = { (time_t)(ns / 1000000000ULL), (long)(ns % 1000000000ULL) }; while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { /* retry */ } }\n"),
+        (u.has(CpuCount), "static uint64_t qq_cpu_count(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (uint64_t)n : 1ULL; }\n"),
+        (u.has(MutexNew), "static uint64_t qq_mnew(void) { pthread_mutex_t *m = (pthread_mutex_t*)malloc(sizeof(*m)); if (QQ_UNLIKELY(!m)) qq_trap(0x12); if (QQ_UNLIKELY(pthread_mutex_init(m, NULL) != 0)) { free(m); qq_trap(0x12); } return (uint64_t)(uintptr_t)m; }\n"),
+        (u.has(MutexFree), "static void qq_mfree(uint64_t m) { if (!m) return; pthread_mutex_t *p = (pthread_mutex_t*)(uintptr_t)m; pthread_mutex_destroy(p); free(p); }\n"),
+        (u.has(MutexLock), "static inline void qq_mlock(uint64_t m) { pthread_mutex_lock((pthread_mutex_t*)(uintptr_t)m); }\n"),
+        (u.has(MutexUnlock), "static inline void qq_munlock(uint64_t m) { pthread_mutex_unlock((pthread_mutex_t*)(uintptr_t)m); }\n"),
+        (u.has(CondNew), "static uint64_t qq_cnew(void) { pthread_cond_t *c = (pthread_cond_t*)malloc(sizeof(*c)); if (QQ_UNLIKELY(!c)) qq_trap(0x12); if (QQ_UNLIKELY(pthread_cond_init(c, NULL) != 0)) { free(c); qq_trap(0x12); } return (uint64_t)(uintptr_t)c; }\n"),
+        (u.has(CondFree), "static void qq_cfree(uint64_t c) { if (!c) return; pthread_cond_t *p = (pthread_cond_t*)(uintptr_t)c; pthread_cond_destroy(p); free(p); }\n"),
+        (u.has(CondWait), "static inline void qq_cwait(uint64_t c, uint64_t m) { pthread_cond_wait((pthread_cond_t*)(uintptr_t)c, (pthread_mutex_t*)(uintptr_t)m); }\n"),
+        (u.has(CondSignal), "static inline void qq_csig(uint64_t c) { pthread_cond_signal((pthread_cond_t*)(uintptr_t)c); }\n"),
+        (u.has(CondBroadcast), "static inline void qq_cbcast(uint64_t c) { pthread_cond_broadcast((pthread_cond_t*)(uintptr_t)c); }\n"),
+        (u.any(&[TcpAccept, TcpConnect]), "static void qq_nosigpipe(int fd) {\n#ifdef SO_NOSIGPIPE\n int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));\n#else\n (void)fd;\n#endif\n}\n"),
+        (u.has(TcpListen), "static uint64_t qq_tcp_listen(uint64_t hp, uint64_t hl, uint64_t port) { if (port > 65535ULL) return UINT64_MAX; int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return UINT64_MAX; int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)); struct sockaddr_in sa; memset(&sa, 0, sizeof(sa)); sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port); if (hl == 0) { sa.sin_addr.s_addr = htonl(INADDR_ANY); } else { char *h = qq_cstr(hp, hl); int ok = inet_pton(AF_INET, h, &sa.sin_addr); free(h); if (ok != 1) { close(fd); return UINT64_MAX; } } if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 || listen(fd, 128) < 0) { close(fd); return UINT64_MAX; } return (uint64_t)(int64_t)fd; }\n"),
+        (u.has(TcpLocalPort), "static uint64_t qq_tcp_port(uint64_t fd) { struct sockaddr_in sa; socklen_t sl = sizeof(sa); if (getsockname((int)fd, (struct sockaddr*)&sa, &sl) < 0) return UINT64_MAX; return (uint64_t)ntohs(sa.sin_port); }\n"),
+        (u.has(TcpAccept), "static uint64_t qq_tcp_accept(uint64_t fd) { int c; do { c = accept((int)fd, NULL, NULL); } while (c < 0 && errno == EINTR); if (c >= 0) qq_nosigpipe(c); return (uint64_t)(int64_t)c; }\n"),
+        (u.has(TcpConnect), "static uint64_t qq_tcp_conn(uint64_t hp, uint64_t hl, uint64_t port) { if (port > 65535ULL) return UINT64_MAX; char *h = qq_cstr(hp, hl); struct sockaddr_in sa; memset(&sa, 0, sizeof(sa)); sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port); if (inet_pton(AF_INET, h, &sa.sin_addr) != 1) { struct addrinfo hints, *res = NULL; memset(&hints, 0, sizeof(hints)); hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM; if (getaddrinfo(h, NULL, &hints, &res) != 0 || !res || !res->ai_addr || res->ai_addrlen < sizeof(sa)) { if (res) freeaddrinfo(res); free(h); return UINT64_MAX; } memcpy(&sa, res->ai_addr, sizeof(sa)); sa.sin_port = htons((uint16_t)port); freeaddrinfo(res); } free(h); int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return UINT64_MAX; if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) { close(fd); return UINT64_MAX; } qq_nosigpipe(fd); return (uint64_t)(int64_t)fd; }\n"),
+        (u.has(FdSetNonblock), "static uint64_t qq_set_nb(uint64_t fd, uint64_t nb) { int fl = fcntl((int)fd, F_GETFL, 0); if (fl < 0) return UINT64_MAX; return fcntl((int)fd, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK)) < 0 ? UINT64_MAX : 0ULL; }\n"),
+        (u.has(PollFds), "static uint64_t qq_poll(uint64_t fp, uint64_t ep, uint64_t rp, uint64_t n, uint64_t to) { if (n > 268435456ULL || n > ~(size_t)0 / sizeof(struct pollfd)) return UINT64_MAX; struct pollfd *pf = n ? (struct pollfd*)malloc((size_t)n * sizeof(*pf)) : NULL; if (n && !pf) return UINT64_MAX; for (uint64_t i = 0; i < n; i++) { uint64_t fd, ev; memcpy(&fd, (const uint8_t*)(uintptr_t)fp + i * 8, 8); memcpy(&ev, (const uint8_t*)(uintptr_t)ep + i * 8, 8); pf[i].fd = (int)fd; pf[i].events = (short)((ev & 1 ? POLLIN : 0) | (ev & 2 ? POLLOUT : 0)); pf[i].revents = 0; } int64_t ti = (int64_t)to; int t = ti < 0 ? -1 : ti > 2147483647LL ? 2147483647 : (int)ti; int rc; do { rc = poll(pf, (nfds_t)n, t); } while (rc < 0 && errno == EINTR); if (rc >= 0) { for (uint64_t i = 0; i < n; i++) { short rv = pf[i].revents; uint64_t out = (rv & POLLIN ? 1ULL : 0) | (rv & POLLOUT ? 2ULL : 0) | (rv & (POLLERR | POLLNVAL) ? 4ULL : 0) | (rv & POLLHUP ? 8ULL : 0); memcpy((uint8_t*)(uintptr_t)rp + i * 8, &out, 8); } } free(pf); return (uint64_t)(int64_t)rc; }\n"),
+    ];
+    for (cond, code) in table {
+        if cond { s.push_str(code); }
+    }
+}
+
+fn emit_isa_helpers(s: &mut String, u: &Used) {
+    use RuntimeFn::*;
+    if u.any(&[Crc32U8, Crc32U32, Crc32U64]) {
+        s.push_str(
+            "#if defined(__ARM_FEATURE_CRC32)\n\
+             static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){return (uint64_t)__builtin_arm_crc32b((uint32_t)c,(uint8_t)b);}\n\
+             static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){return (uint64_t)__builtin_arm_crc32w((uint32_t)c,(uint32_t)v);}\n\
+             static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){return (uint64_t)__builtin_arm_crc32d((uint32_t)c,v);}\n\
+             #else\n\
+             static inline uint64_t qq_crc32_n(uint64_t c,uint64_t v,int bits){uint64_t x=(c&0xffffffffULL)^v;for(int i=0;i<bits;i++)x=(x>>1)^((x&1ULL)?0xedb88320ULL:0ULL);return x;}\n\
+             static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){return qq_crc32_n(c,b&0xffULL,8);}\n\
+             static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){return qq_crc32_n(c,v&0xffffffffULL,32);}\n\
+             static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){return qq_crc32_n(c,v,64);}\n\
+             #endif\n",
+        );
+    }
+    if u.any(&[Popcnt, Clz, Ctz, Bswap32, Bswap64]) {
+        s.push_str(
+            "#if defined(__GNUC__) || defined(__clang__)\n\
+             static inline uint64_t qq_popcnt(uint64_t x){return (uint64_t)__builtin_popcountll(x);}\n\
+             static inline uint64_t qq_clz(uint64_t x){return x?(uint64_t)__builtin_clzll(x):64ULL;}\n\
+             static inline uint64_t qq_ctz(uint64_t x){return x?(uint64_t)__builtin_ctzll(x):64ULL;}\n\
+             static inline uint64_t qq_bswap32(uint64_t x){return (uint64_t)__builtin_bswap32((uint32_t)x);}\n\
+             static inline uint64_t qq_bswap64(uint64_t x){return (uint64_t)__builtin_bswap64(x);}\n\
+             #else\n\
+             static inline uint64_t qq_popcnt(uint64_t x){uint64_t c=0;while(x){x&=x-1;c++;}return c;}\n\
+             static inline uint64_t qq_clz(uint64_t x){if(!x)return 64ULL;uint64_t c=0;for(int i=63;i>=0&&!((x>>i)&1ULL);i--)c++;return c;}\n\
+             static inline uint64_t qq_ctz(uint64_t x){if(!x)return 64ULL;uint64_t c=0;while(!(x&1ULL)){x>>=1;c++;}return c;}\n\
+             static inline uint64_t qq_bswap64(uint64_t x){uint64_t r=0;for(int i=0;i<8;i++){r=(r<<8)|(x&0xffULL);x>>=8;}return r;}\n\
+             static inline uint64_t qq_bswap32(uint64_t x){return qq_bswap64(x)>>32;}\n\
+             #endif\n",
+        );
+    }
+    if u.has(SysRandom) {
+        s.push_str("static uint64_t qq_sys_random(uint64_t p,uint64_t n){uint8_t *b=(uint8_t*)(uintptr_t)p;while(n){size_t k=n>256ULL?256:(size_t)n;if(getentropy(b,k)!=0)return UINT64_MAX;b+=k;n-=k;}return 0ULL;}\n");
+    }
+    if u.has(AsmU32) {
+        s.push_str("#error \"asm_u32 is only supported on aarch64\"\nstatic inline void qq_asm_u32(uint64_t w){(void)w;}\n");
+    }
+    if u.has(Sha256Block) { emit_sha256_helper(s); }
+}
+
+fn emit_sha256_helper(s: &mut String) {
+    use std::fmt::Write;
+    s.push_str("static const uint32_t _qq_sk[64]={");
+    for (i, &k) in crate::sha256::K.iter().enumerate() {
+        if i > 0 { s.push(','); }
+        let _ = write!(s, "0x{k:08x}U");
+    }
+    s.push_str(
+        "};\n#if defined(__ARM_FEATURE_SHA2)\n\
+         static void qq_sha256_block(uint64_t sp,uint64_t bp){\
+         uint32_t sa[8],sb[16];memcpy(sa,(const void*)(uintptr_t)sp,32);memcpy(sb,(const void*)(uintptr_t)bp,64);\
+         uint32x4_t s0=vld1q_u32(sa),s1=vld1q_u32(sa+4),a0=s0,a1=s1,\
+         m0=vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(sb)))),\
+         m1=vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(sb+4)))),\
+         m2=vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(sb+8)))),\
+         m3=vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(sb+12))));\
+         for(int r=0;r<4;r++){const uint32_t *k=_qq_sk+r*16;\
+         uint32x4_t t,t0=vaddq_u32(m0,vld1q_u32(k)),t1=vaddq_u32(m1,vld1q_u32(k+4)),t2=vaddq_u32(m2,vld1q_u32(k+8)),t3=vaddq_u32(m3,vld1q_u32(k+12));\
+         t=s0;s0=vsha256hq_u32(s0,s1,t0);s1=vsha256h2q_u32(s1,t,t0);if(r<3)m0=vsha256su1q_u32(vsha256su0q_u32(m0,m1),m2,m3);\
+         t=s0;s0=vsha256hq_u32(s0,s1,t1);s1=vsha256h2q_u32(s1,t,t1);if(r<3)m1=vsha256su1q_u32(vsha256su0q_u32(m1,m2),m3,m0);\
+         t=s0;s0=vsha256hq_u32(s0,s1,t2);s1=vsha256h2q_u32(s1,t,t2);if(r<3)m2=vsha256su1q_u32(vsha256su0q_u32(m2,m3),m0,m1);\
+         t=s0;s0=vsha256hq_u32(s0,s1,t3);s1=vsha256h2q_u32(s1,t,t3);if(r<3)m3=vsha256su1q_u32(vsha256su0q_u32(m3,m0),m1,m2);}\
+         vst1q_u32(sa,vaddq_u32(s0,a0));vst1q_u32(sa+4,vaddq_u32(s1,a1));memcpy((void*)(uintptr_t)sp,sa,32);}\n\
+         #else\n\
+         static void qq_sha256_block(uint64_t sp,uint64_t bp){\
+         uint32_t h[8],w[64];uint8_t b[64];memcpy(h,(const void*)(uintptr_t)sp,32);memcpy(b,(const void*)(uintptr_t)bp,64);\
+         for(int i=0;i<16;i++)w[i]=((uint32_t)b[i*4]<<24)|((uint32_t)b[i*4+1]<<16)|((uint32_t)b[i*4+2]<<8)|b[i*4+3];\n\
+         #define Q_R(x,n) (((x)>>(n))|((x)<<(32-(n))))\n\
+         for(int i=16;i<64;i++){uint32_t s0=Q_R(w[i-15],7)^Q_R(w[i-15],18)^(w[i-15]>>3),s1=Q_R(w[i-2],17)^Q_R(w[i-2],19)^(w[i-2]>>10);w[i]=w[i-16]+s0+w[i-7]+s1;}\
+         uint32_t a=h[0],bb=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];\
+         for(int i=0;i<64;i++){uint32_t s1=Q_R(e,6)^Q_R(e,11)^Q_R(e,25),t1=hh+s1+((e&f)^((~e)&g))+_qq_sk[i]+w[i],\
+         s0=Q_R(a,2)^Q_R(a,13)^Q_R(a,22),t2=s0+((a&bb)^(a&c)^(bb&c));hh=g;g=f;f=e;e=d+t1;d=c;c=bb;bb=a;a=t1+t2;}\n\
+         #undef Q_R\n\
+         h[0]+=a;h[1]+=bb;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;memcpy((void*)(uintptr_t)sp,h,32);}\n\
+         #endif\n",
+    );
+}

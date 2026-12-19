@@ -1,0 +1,228 @@
+/// Generic monomorphized dynamic array `Vec<T>` with overflow-checked growth.
+
+struct Vec<T>:
+ ptr *T
+ len uint
+ cap uint
+
+_oom() uses alloc:
+ p=trust { alloc(0xffff_ffff_ffff_ffff) }
+ assert((p as uint)==0x10)
+
+new<T>() Vec<T>:
+ trust { Vec<T>{ptr=0 as *T len=0 cap=0} }
+
+with_cap<T>(cap uint) Vec<T> uses alloc:
+ if cap==0: return new<T>()
+ if T.size>0&&cap>(0x7fff_ffff_ffff_ffff/T.size): _oom()
+ p=trust { alloc(cap*T.size) as *T }
+ Vec<T>{ptr=p len=0 cap=cap}
+
+Vec<T>.reserve(extra uint) uses alloc:
+ if extra>0xffff_ffff_ffff_ffff-len: _oom()
+ need=len+extra
+ if need<=cap: return
+ nc=if cap<8: 8 elif cap>0x7fff_ffff_ffff_ffff: need else: cap*2
+ if nc<need: nc=need
+ if T.size>0&&nc>(0x7fff_ffff_ffff_ffff/T.size): _oom()
+ ptr=trust { realloc(ptr as *byte,nc*T.size) as *T }
+ cap=nc
+
+Vec<T>.push(val T) uses alloc:
+ if len==cap: reserve(1)
+ trust { *(ptr+len*T.size)=val }
+ len++
+
+Vec<T>.pop() ?T:
+ if len==0: return none
+ len--
+ // The removed slot transfers its value. A typed load retains borrow provenance.
+ trust { load(ptr+len*T.size) }
+
+Vec<T>.last() ?T:
+ if len==0: return none
+ trust { *(ptr+(len-1)*T.size) }
+
+Vec<T>.get(i uint) T:
+ assert(i<len)
+ trust { *(ptr+i*T.size) }
+
+/// Replaces an element and closes the old value if T owns it.
+Vec<T>.set(i uint,val T):
+ assert(i<len)
+ if T.has_close: drop_val(trust { ptr+i*T.size })
+ trust { *(ptr+i*T.size)=val }
+
+/// Removes and returns element at `i` in O(1), moving the last element into `i`.
+Vec<T>.swap_remove(i uint) T:
+ assert(i<len)
+ len--
+ trust:
+  pi=ptr+i*T.size
+  val=load(pi)
+  if i<len: *pi=load(ptr+len*T.size)
+  val
+
+/// Reverses elements in place in O(n).
+Vec<T>.reverse():
+ if len<=1||T.size==0: return
+ trust:
+  l=ptr; r=ptr+(len-1)*T.size
+  for i..(len>>1) { t=load(l); *l=load(r); *r=t; l=l+T.size; r=r-T.size }
+
+Vec<T>.is_empty() bool:
+ len==0
+
+/// Releases removed elements while retaining the allocation.
+Vec<T>.truncate(n uint):
+ if n>=len: return
+ if T.has_close: for i in n..len: drop_val(trust { ptr+i*T.size })
+ len=n
+
+Vec<T>.clear():
+ if T.has_close: for i..len: drop_val(trust { ptr+i*T.size })
+ len=0
+
+Vec<T>.as_slice() []T:
+ trust { ptr[0..len] }
+
+Vec<T>.close() uses alloc:
+ if (ptr as uint)!=0:
+  if T.has_close: for i..len: drop_val(trust { ptr+i*T.size })
+  trust { free(ptr as *byte); ptr=0 as *T }
+  len=0
+  cap=0
+
+Vec<T>._elem_sz() uint: T.size
+
+/// Returns first index where `pred(&elem)` is true, or `none`.
+Vec<T>.find_by(pred Fn(const *T) bool) ?uint:
+ trust:
+  base=ptr as uint
+  for i..len:
+   if pred((base+i*T.size) as const *T): return i
+ none
+
+/// Returns true iff `pred(&elem)` holds for at least one element.
+Vec<T>.any(pred Fn(const *T) bool) bool:
+ if _=find_by(pred): true else: false
+
+/// Returns true iff `pred(&elem)` holds for every element.
+Vec<T>.all(pred Fn(const *T) bool) bool:
+ trust:
+  base=ptr as uint
+  for i..len:
+   if !pred((base+i*T.size) as const *T): return false
+ true
+
+/// Keeps elements where `pred(&elem)` is true in order; drops removed elements if `T.has_close`.
+Vec<T>.retain(pred Fn(const *T) bool) uses alloc:
+ w=0
+ for r..len:
+  pr=trust { ptr+r*T.size }
+  if pred(pr as const *T):
+   if w!=r: trust { memcpy(ptr+w*T.size,pr,T.size) }
+   w++
+  elif T.has_close: drop_val(pr)
+ len=w
+
+Vec<T>._swap(i,j uint):
+ if i==j||T.size==0: return
+ trust:
+  pi=((ptr as uint)+i*T.size) as *byte; pj=((ptr as uint)+j*T.size) as *byte
+  if T.size<=64:
+   tmp byte[64]
+   memcpy(tmp.ptr,pi as const *byte,T.size); memcpy(pi,pj as const *byte,T.size); memcpy(pj,tmp.ptr as const *byte,T.size)
+  else:
+   for k..T.size { b=pi[k]; pi[k]=pj[k]; pj[k]=b }
+
+Vec<T>._sift(start,n uint,cmp Fn(const *T,const *T) int):
+ root=start
+ trust:
+  base=ptr as uint
+  while root*2+1<n:
+   ch=root*2+1
+   if ch+1<n&&cmp((base+ch*T.size) as const *T,(base+(ch+1)*T.size) as const *T)<0: ch++
+   if cmp((base+root*T.size) as const *T,(base+ch*T.size) as const *T)<0 { _swap(root,ch); root=ch }
+   else: break
+
+/// Sorts elements in place in O(n log n) worst-case time (zero allocation).
+Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
+ if len<=1: return
+ if len<=24:
+  trust:
+   base=ptr as uint
+   for i in 1..len:
+    j=i
+    while j>0&&cmp((base+(j-1)*T.size) as const *T,(base+j*T.size) as const *T)>0 { _swap(j-1,j); j-- }
+  return
+ i=len/2
+ while i>0 { i--; _sift(i,len,cmp) }
+ end=len
+ while end>1 { end--; _swap(0,end); _sift(0,end,cmp) }
+
+test "generic Vec<uint> and Vec<byte>":
+ v=new<uint>()
+ assert(v.is_empty())
+ if _=v.last(): assert(false)
+ for i..20: v.push(i*3)
+ assert(v.len==20&&!v.is_empty())
+ assert(v.get(10)==30)
+ assert((v.last() ?? 999)==57)
+ assert((v.pop() ?? 0)==57&&v.len==19)
+ assert(v.swap_remove(1)==3)
+ assert(v.len==18&&v.get(1)==54)
+ assert(v.swap_remove(17)==51&&v.len==17)
+ v.clear()
+ assert(v.is_empty()&&v.len==0)
+ v.push(1); v.push(2); v.push(3); v.push(4); v.push(5)
+ v.reverse()
+ sl=v.as_slice()
+ assert(sl.len==5&&sl[0]==5&&sl[1]==4&&sl[2]==3&&sl[3]==2&&sl[4]==1)
+ v.close()
+ b=with_cap<byte>(4)
+ b.push('o'); b.push('k'); b.set(1,'!')
+ b.reverse()
+ assert(b.len==2&&b.get(0)=='!'&&b.get(1)=='o')
+ b.close()
+ // Nested Vec<Vec<uint>> — auto-drops inner Vecs via Vec.close() + drop_val!
+ use vv=new<Vec<uint>>()
+ i0=new<uint>(); i0.push(42); i0.push(99); vv.push(i0)
+ i1=new<uint>(); i1.push(7); vv.push(i1)
+ assert(vv.len==2)
+ trust { base=vv.ptr as uint; esz=vv._elem_sz(); assert((base as *Vec<uint>).get(1)==99&&((base+esz) as *Vec<uint>).get(0)==7) }
+ // Closure combinators: find_by, any, all, retain (with auto-drop!), sort_by.
+ use cv=new<uint>()
+ for i..40: cv.push((i*17+3)%40)
+ target=25
+ assert((cv.find_by(|p| *p==target) ?? 999)<40)
+ assert(cv.any(|p| *p>30)&&cv.all(|p| *p<40)&&!cv.all(|p| *p<39))
+ min_v=10
+ cv.retain(|p| *p>=min_v)
+ assert(cv.len==30&&cv.all(|p| *p>=min_v))
+ dir=-1
+ cv.sort_by(|a,b| if *a<*b: -dir elif *a>*b: dir else: 0)
+ assert(cv.get(0)==39&&cv.get(29)==10)
+ for k in 1..cv.len: assert(cv.get(k-1)>=cv.get(k))
+ // Retain on owning Vec<Vec<uint>> drops removed inner Vecs cleanly.
+ use ov=new<Vec<uint>>()
+ for i..6 { iv=new<uint>(); iv.push(i); ov.push(iv) }
+ ov.retain(|p| p.get(0)%2==0)
+ assert(ov.len==3)
+
+// All probes use a stack counter that outlives this vector.
+struct _Probe: p,n uint
+_Probe.close() uses mem: (p as *uint)[0]+=n
+test "Vec transfers removed owners and closes discarded ones once":
+ n=0; p=(&n) as uint; v=new<_Probe>()
+ for i..4: v.push(_Probe{p 1<<i})
+ v.truncate(5); v.reverse(); assert(n==0)
+ b=v.swap_remove(1); assert(b.n==4&&n==0)
+ b.close(); assert(n==4)
+ if a=v.pop() { assert(a.n==2&&n==4); a.close() } else: trap()
+ v.set(1,_Probe{p 16}); assert(n==7)
+ v.truncate(1); assert(n==23)
+ v.clear(); v.clear(); assert(n==31)
+ v.push(_Probe{p 32}); v.push(_Probe{p 64})
+ v.retain(|x| x.n==64); assert(n==63)
+ v.close(); assert(n==127)

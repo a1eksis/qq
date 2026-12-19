@@ -1,0 +1,172 @@
+/// Persistent, read-only project queries. One command and one JSON reply per line.
+import ast.*; import cli_aux.*; import tys: seed_types
+
+_MAX_LINE=4096
+
+struct Session:
+ sm tys.Sema
+ plan query_cache.Plan
+ check_out,sig Buf
+ valid bool
+
+Session.close() uses alloc mem:
+ plan.close()
+ close_checked(&sm)
+ check_out.close(); sig.close()
+
+// Keep the large tables allocated across revisions. Every index restarts at zero.
+_clear_checker(sm *tys.Sema) uses alloc mem:
+ sm.ty_flags.clear(); sm.mod_has_enum.clear(); sm.fn_mdepth.clear(); sm.st_mdepth.clear(); sm.en_mdepth.clear(); sm.mono_rep.clear(); sm.lam_map.clear(); sm.tup_map.clear()
+ with sm
+ sm.tys.clear(); vec_elem.clear(); tcache.clear(); ucache.clear(); tids.clear(); strs.clear()
+ structs.clear(); sfields.clear(); enums.clear(); evars.clear(); vfields.clear()
+ ifaces.clear(); imethods.clear(); iimpls.clear(); iimpl_map.clear()
+ fns.clear(); fparams.clear(); substs.clear(); caps.clear()
+ globals.clear(); externs.clear(); consts.clear(); const_arrs.clear(); const_bytes.clear(); const_arr_map.clear()
+ imp_nodes.clear(); sel_head.clear(); glob_head.clear(); has_imp.clear(); ealiases.clear()
+ mod_map.clear(); alias_map.clear(); struct_map.clear(); enum_map.clear(); iface_map.clear(); fn_map.clear(); method_map.clear()
+ glob_map.clear(); ext_map.clear(); const_map.clear(); ealias_map.clear()
+ gstructs.clear(); genums.clear(); gfns.clear(); gmethods.clear()
+ gstruct_map.clear(); genum_map.clear(); gfn_map.clear(); gmethod_map.clear(); gfn_names.clear(); poly_mnames.clear()
+ mono_s.clear(); mono_e.clear(); mono_f.clear(); mono_m.clear()
+ einfo.clear(); sinfo.clear(); pinfo.clear(); pbinds.clear()
+ if_var.clear(); if_ty.clear(); elif_var.clear(); elif_ty.clear()
+ main_fn=NO; mono_depth=0; gfn_bloom=0; mono_limit_hit=false; poly_mname1=""
+ seed_types(sm)
+
+// A signatures-only query intentionally ignores transitive imports and their errors.
+Session.same_roots(files *Vec<str>,sp *pool.Pool) bool uses alloc mem io:
+ ctx=sm.ctx
+ if files.len>ctx.files.len: return false
+ for i..files.len:
+  path=pool.norm_path(sp,files[i])
+  if path!=ctx.files[i].path || fs.path_kind(path)!=fs.PK_FILE: return false
+  data=fs.read_all(path) !_ { return false }
+  same=data==ctx.files[i].src
+  pkg_cache.free_str(data)
+  if !same: return false
+ true
+
+Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io:
+ ctx=sm.ctx
+ use edits=vec.new<load.Edit>()
+ // A failed dependency can still leave every requested root complete.
+ if roots && (valid || files.len<=plan.edges.len) && same_roots(files,sp): return true
+ if roots || plan.edges.len==0: plan.rewind(ctx,0)
+ elif !valid: plan.rewind(ctx,plan.edges.len)
+ ctx.quiet=true
+ if roots: valid=parse_files_only(ctx,files)
+ else:
+  n=plan.edges.len
+  for i..3:
+   valid=load.load_plan(ctx,files,edits.as_slice(),&plan)
+   if valid && i==0 && n>0 && n==plan.edges.len: return true
+   if valid || plan.mismatch==NO: break
+   // A second mismatch means the prefix itself changed during the retry.
+   plan.rewind(ctx,if i==0: plan.mismatch else: 0)
+ check_out.clear(); sig.clear()
+ valid
+
+// The checker expands default arguments in place. Context must see the original call.
+Session.check() uses alloc mem io:
+ if check_out.len>0: return
+ ctx=sm.ctx
+ ctx.parsed_exprs=ctx.exprs.len
+ chk.check_into(&sm,false,false,false,0)
+ ctx.parsed_exprs=0
+ for i..ctx.original_calls.len:
+  c=ctx.original_calls[ctx.original_calls.len-1-i]
+  ctx.exprs[c.id].d=c.start
+  ctx.exprs[c.id].ival=c.n
+ ctx.original_calls.clear()
+ autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out)
+ _clear_checker(&sm)
+ plan.rewind(ctx,plan.edges.len)
+
+_word(s str,pos *uint) str:
+ i=*pos
+ while i<s.len && str.is_space(s[i]): i++
+ st=i
+ while i<s.len && !str.is_space(s[i]): i++
+ *pos=i
+ s[st..i]
+
+_error(out *Buf,msg str) uses alloc mem:
+ out.push("{\"ok\":false,\"err\":")
+ sigs.push_jstr(out,msg)
+ out.push("}\n")
+
+_text(out *Buf,s str) uses alloc mem:
+ out.push("{\"ok\":true,\"out\":")
+ sigs.push_jstr(out,s)
+ out.push("}\n")
+
+Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) uses alloc mem io:
+ pos=0; op=_word(line,&pos)
+ name=if op=="x": _word(line,&pos) else: ""
+ opt=_word(line,&pos)
+ cap=0; bad=false
+ if op=="x" && opt in "-b","--bytes":
+  cap=str.parse_u64(_word(line,&pos)) !_ { 0 }
+  bad=cap<4 || _word(line,&pos).len>0
+ elif opt.len>0: bad=true
+ if bad || !(op in "c","s","x") || (op=="x" && name.len==0):
+  _error(out,"expected c | s | x Name [-b N]")
+  return
+ if files.len==0:
+  ent,msg=project_entry(sp)
+  if msg.len>0 { _error(out,msg); return }
+  files.push(ent)
+ else:
+  for i..files.len: files[i]=resolve_cli_file(sp,files[i])
+ ctx=sm.ctx
+ if !refresh(files,sp,op=="s"):
+  if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out)
+  else: _error(out,"cannot load project")
+  return
+ if op=="c":
+  check()
+  out.push(check_out.as_str())
+ elif op=="s":
+  if sig.len==0: sig.push(doc.format_sigs_ast(ctx,sigs.SigsOpts{no_deps=true lines=true roots=files.len}))
+  _text(out,sig.as_str())
+ else:
+  use b=str.buf_new()
+  if refs.format_context(ctx,name,true,false,25,cap,&b): _text(out,b.as_str())
+  else: _error(out,"not found")
+
+_reply(sess *Session,line str,long bool,st,n uint) bool uses alloc mem io:
+ use out=str.buf_new()
+ if long: _error(&out,"request exceeds 4096 bytes")
+ elif !str.is_utf8(line): _error(&out,"invalid UTF-8 request")
+ else:
+  use sp=pool.pool_new()
+  use files=vec.with_cap<str>(n-st)
+  for i in st..n: files.push(os.argv(i))
+  sess.query(line,&files,&sp,&out)
+  if !str.is_utf8(out.as_str()) { out.clear(); _error(&out,"invalid UTF-8 result") }
+ stdout=fs.File{fd=1}
+ stdout.write_all(out.as_str()) !_ { return false }
+ true
+
+run(st,n uint) int uses io alloc mem:
+ for i in st..n { if str.starts_with(os.argv(i),"-"): return err_flag("serve",os.argv(i)) }
+ ctx=ctx_new(); defer close_ctx_srcs(&ctx)
+ use sess=Session{sm=tys.sema_new(&ctx) plan=query_cache.new(true)}
+ use line=str.buf_new()
+ stdin=fs.File{fd=0}; data byte[4096]; long=false
+ while true:
+  got=stdin.read(data[..]) !_ { return 1 }
+  if got==0: break
+  pos=0
+  while pos<got:
+   left=data[pos..got] as str
+   len=str.index_of_byte(left,'\n') ?? left.len
+   if len>_MAX_LINE-line.len: long=true
+   if !long: line.push(left[..len])
+   if len==left.len: break
+   if !_reply(&sess,line.as_str(),long,st,n): return 1
+   line.clear(); long=false
+   pos+=len+1
+ if (long||line.len>0) && !_reply(&sess,line.as_str(),long,st,n): return 1
+ 0

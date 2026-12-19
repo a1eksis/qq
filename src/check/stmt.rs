@@ -1,0 +1,452 @@
+use super::collect::*;
+use super::fx::*;
+use super::sigs::emit_fn_fix;
+use super::*;
+
+pub(super) struct IfParts<'b> {
+    pub cond_bind: &'b Option<String>,
+    pub cond: ExprId,
+    pub then_body: &'b [StmtId],
+    pub elifs: &'b [(Option<String>, ExprId, Vec<StmtId>)],
+    pub else_body: &'b [StmtId],
+}
+
+impl Checker<'_> {
+    pub(super) fn check_bodies_pass(&mut self, arena: &mut Arena, ctx: &mut FnCtx, check_all: bool) -> bool {
+        let mut glob_changed = false;
+        for gi in 0..self.globals.len() {
+            if check_all || self.global_inferred[gi] {
+                glob_changed |= self.check_global_init(arena, ctx, gi, false);
+                self.flush_pending_mono(arena);
+            }
+        }
+        if glob_changed { self.dirty.fill(true); }
+        if check_all { self.check_extern_contracts(arena, ctx, false); }
+        let mut any = glob_changed;
+        let mut i = 0;
+        while i < self.fn_bodies.len() {
+            if check_all || self.dirty[i] {
+                self.dirty[i] = false;
+                let changed = self.check_fn(arena, ctx, i, false);
+                self.flush_pending_mono(arena);
+                if changed {
+                    any = true;
+                    for ci in 0..self.callers[i].len() {
+                        let caller = self.callers[i][ci];
+                        self.dirty[caller] = true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        any
+    }
+
+    pub(super) fn check_bodies_report(&mut self, arena: &mut Arena, ctx: &mut FnCtx) {
+        for gi in 0..self.globals.len() {
+            self.check_global_init(arena, ctx, gi, true);
+            self.flush_pending_mono(arena);
+        }
+        self.check_extern_contracts(arena, ctx, true);
+        let mut i = 0;
+        while i < self.fn_bodies.len() {
+            self.check_fn(arena, ctx, i, true);
+            self.flush_pending_mono(arena);
+            i += 1;
+        }
+    }
+
+    fn check_fn(&mut self, arena: &Arena, ctx: &mut FnCtx, bi: usize, report: bool) -> bool {
+        let (fid, mi) = (self.fn_bodies[bi].0, self.fn_bodies[bi].1);
+        let reqs = std::mem::take(&mut self.fn_bodies[bi].2);
+        let ens = std::mem::take(&mut self.fn_bodies[bi].3);
+        let body = std::mem::take(&mut self.fn_bodies[bi].4);
+        let fi = fid.0 as usize;
+        let (recv, recv_enum, old_ret, ret_inferred, has_exp_errs, is_priv, is_test, decl_eff, sig_span) = {
+            let s = &self.fns[fi];
+            (s.recv, s.recv_enum, s.ret, s.ret_inferred, s.errs_explicit.is_some(), s.is_private, s.is_test, s.declared_effects, s.span)
+        };
+        let prev_mono = self.mono_depth;
+        self.mono_depth = u32::from(self.fn_mono_depth.get(&fid).copied().unwrap_or(0));
+        if !report { self.eff_callees[fi].clear(); }
+        ctx.reset(Some(fid), mi, recv, report);
+        ctx.recv_enum = recv_enum;
+        ctx.declares_mem = decl_eff.0 & Effects::MEM.0 != 0;
+        if !self.fns[fi].defaults.is_empty() { self.check_fn_defaults(arena, fi, report); }
+        if let Some(sid) = recv { let t = self.types.intern(Ty::Struct(sid)); let pt = self.types.ptr(false, t); ctx.define("self", pt); }
+        else if let Some(eid) = recv_enum { let t = self.types.intern(Ty::Enum(eid)); let pt = self.types.ptr(false, t); ctx.define("self", pt); }
+        let nparams = self.fns[fi].params.len();
+        for pi in 0..nparams {
+            let (pt, uf) = (self.fns[fi].params[pi].1, self.fns[fi].params[pi].2);
+            ctx.define(&self.fns[fi].params[pi].0, pt);
+            if uf && let Some((s, _)) = self.types.struct_id_of(pt) {
+                ctx.withs.push((self.fns[fi].params[pi].0.clone(), s));
+            }
+        }
+        if !self.fn_type_subst.is_empty() && let Some(s) = self.fn_type_subst.get(&fid) {
+            ctx.type_subst.clone_from(s);
+        }
+        if !self.fn_captures.is_empty() && let Some(cs) = self.fn_captures.get(&fid) {
+            ctx.captures.clone_from(cs);
+        }
+        for &r in &reqs { self.check_cond(arena, ctx, r, None, None); }
+
+        ctx.in_inf_ret_tail = ret_inferred;
+        let tail_ty = self.check_block(arena, ctx, &body, (!ret_inferred).then_some(old_ret));
+        ctx.in_inf_ret_tail = false;
+        if ret_inferred {
+            if tail_ty != self.types.void && tail_ty != self.types.error {
+                let sp = body.last().map_or(sig_span, |&s| arena.get_stmt(s).1);
+                self.merge_inferred_ret(ctx, tail_ty, body.last().copied(), arena, sp);
+            }
+            if let Some(rt) = ctx.inferred_ret && rt != self.types.error { self.fns[fi].ret = rt; }
+            let fr = self.fns[fi].ret;
+            if report && fr != self.types.void { self.check_nonnull_fn_ret(arena, fi, fr, &body, sig_span); }
+        } else if old_ret != self.types.void {
+            if tail_ty != self.types.void && let Some(&last_sid) = body.last() {
+                self.check_tail_compat(arena, ctx, &body, tail_ty, old_ret, arena.get_stmt(last_sid).1);
+            }
+            if report { self.check_nonnull_fn_ret(arena, fi, old_ret, &body, sig_span); }
+        }
+
+        if !ens.is_empty() {
+            let final_ret = self.fns[fi].ret;
+            if final_ret != self.types.void { ctx.define("ret", final_ret); }
+            for &e in &ens { self.check_cond(arena, ctx, e, None, None); }
+        }
+
+        (self.fn_bodies[bi].2, self.fn_bodies[bi].3, self.fn_bodies[bi].4) = (reqs, ens, body);
+        self.mono_depth = prev_mono;
+        self.set_fn_effects(fi, ctx.used_effects, ctx.drop_effects);
+        (self.fns[fi].has_trust, self.fns[fi].has_arena_trust, self.fns[fi].trust_blocks) = (ctx.trust_blocks > 0, ctx.has_arena_trust, ctx.trust_blocks);
+        let mut changed = self.fns[fi].ret != old_ret;
+        if !has_exp_errs {
+            if !ctx.raised_errs.is_empty() { self.fns[fi].fallible = true; }
+            if self.fns[fi].errs != ctx.raised_errs {
+                self.fns[fi].errs.clear();
+                self.fns[fi].errs.append(&mut ctx.raised_errs);
+                changed = true;
+            }
+        } else if report && let Some(allowed) = self.fns[fi].errs_explicit.as_ref() {
+            let missing: Vec<_> = ctx.raised_errs.difference(allowed).map(String::as_str).collect();
+            if !missing.is_empty() {
+                let tags = missing.join("|");
+                let msg = format!("function '{}' raises undeclared error(s): {tags}", self.fns[fi].display_name(&self.types));
+                if self.excluded.get(&fid).is_some_and(|set| missing.iter().any(|t| set.contains(*t))) {
+                    self.diags.error("E104", sig_span, msg);
+                } else {
+                    let at = self.header_ends.get(fi).map_or(0, |h| h.0);
+                    emit_fn_fix(self.sm, self.diags, "E104", sig_span, msg, at, &format!("|{tags}"));
+                }
+            }
+        }
+
+        if report && !is_priv && !is_test {
+            let missing = Effects(ctx.used_effects.diff(decl_eff).0 & Effects::ENFORCED.0);
+            if !missing.is_empty() {
+                let effects = missing.format();
+                let msg = format!("function '{}' performs undeclared effect(s): {effects}", self.fns[fi].display_name(&self.types));
+                let (start, at) = self.header_ends.get(fi).copied().unwrap_or_default();
+                let prefix = if start == at { " uses " } else { " " };
+                emit_fn_fix(self.sm, self.diags, "E105", sig_span, msg, at, &format!("{prefix}{effects}"));
+            }
+        }
+        changed
+    }
+
+    pub(super) fn check_block(&mut self, arena: &Arena, ctx: &mut FnCtx, stmts: &[StmtId], tail_exp: Option<TyId>) -> TyId {
+        let saved_withs = ctx.withs.len();
+        let mut last = self.types.void;
+        let saved_inf = ctx.in_inf_ret_tail;
+        for (i, &sid) in stmts.iter().enumerate() {
+            let is_t = i + 1 == stmts.len();
+            ctx.in_inf_ret_tail = saved_inf && is_t;
+            last = self.check_stmt(arena, ctx, sid, is_t.then_some(tail_exp).flatten());
+        }
+        ctx.in_inf_ret_tail = saved_inf;
+        ctx.withs.truncate(saved_withs);
+        last
+    }
+
+    fn check_fail(&mut self, ctx: &mut FnCtx, tag: &str, span: Span) {
+        if ctx.in_defer && ctx.report { self.diags.error("E116", span, "'fail' cannot exit a 'defer' block"); }
+        self.register_tag_checked(tag, span, ctx.report);
+        if !ctx.raised_errs.contains(tag) { ctx.raised_errs.insert(tag.into()); }
+    }
+
+    pub(super) fn check_cond(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, bind: Option<&str>, exp: Option<TyId>) -> TyId {
+        let hint = if bind == Some("$v") { exp.map(|t| self.types.opt(t)) } else { None };
+        let t = self.check_expr(arena, ctx, id, hint);
+        if !ctx.report || t == self.types.error { return t; }
+        let msg = match bind {
+            None if t != self.types.bool_ => format!("condition must have type 'bool', got '{}'", self.types.display(t)),
+            Some("$v") if !self.types.is_opt(t) => "binding with 'else' requires an optional".into(),
+            Some(_) if !self.types.is_opt(t) && (!self.types.is_scalar(t) || self.types.is_float(t) || t == self.types.void) =>
+                "condition binding requires an optional or non-floating scalar".into(),
+            _ => return t,
+        };
+        self.diags.error("E116", arena.get_expr(id).1, msg);
+        t
+    }
+
+    fn check_loop_body(&mut self, arena: &Arena, ctx: &mut FnCtx, body: &[StmtId]) {
+        ctx.loop_depth += 1;
+        self.check_block(arena, ctx, body, None);
+        ctx.loop_depth -= 1;
+        ctx.pop_scope();
+    }
+
+    fn check_stmt(&mut self, arena: &Arena, ctx: &mut FnCtx, sid: StmtId, tail_exp: Option<TyId>) -> TyId {
+        let (st, span) = arena.get_stmt(sid);
+        match st {
+            Stmt::Expr(e) => {
+                let m = if tail_exp.is_none() && !ctx.in_inf_ret_tail { MODE_STMT } else { MODE_VAL };
+                let t = self.check_expr_inner(arena, ctx, *e, tail_exp, m);
+                if let Some(exp) = tail_exp && t != self.types.void && t != self.types.error {
+                    let exp_in = self.types.unwrap_opt(exp).unwrap_or(exp);
+                    if self.types.is_iface(exp_in) && t != exp && t != exp_in {
+                        self.check_compat_expr(ctx, *e, t, exp, span);
+                        return exp_in;
+                    }
+                }
+                return t;
+            }
+            Stmt::DeclVar { name, ty, value } => {
+                let vt = self.resolve_type_ctx(ctx, ty, span);
+                if let Some(v) = value {
+                    let et = self.check_expr(arena, ctx, *v, Some(vt));
+                    self.check_compat_expr(ctx, *v, et, vt, span);
+                } else if self.ty_has_no_empty(ctx.module, vt, &mut Vec::new()) {
+                    ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+                }
+                ctx.define(name, vt);
+                if ctx.report { self.stmt_var_ty.insert(sid, vt); }
+            }
+            Stmt::Assign { target, op, value } => self.check_assign(arena, ctx, *target, *op, *value, span),
+            Stmt::IncDec { target, .. } => {
+                let tt = self.check_expr(arena, ctx, *target, None);
+                self.check_std_field_write(arena, ctx, *target);
+                if matches!(self.types.get(tt), Ty::Ptr { .. }) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
+                if ctx.report && self.is_const_lvalue(arena, ctx, *target) {
+                    self.diags.error("E114", span, "cannot mutate through 'const' pointer or immutable target");
+                }
+            }
+            Stmt::Return(val) => self.check_return_val(arena, ctx, *val, span),
+            Stmt::Fail(tag) => self.check_fail(ctx, tag, span),
+            Stmt::Guard { cond, action } => {
+                self.check_cond(arena, ctx, *cond, None, None);
+                match action {
+                    GuardAction::Fail(tag) => self.check_fail(ctx, tag, span),
+                    GuardAction::Return(v) => self.check_return_val(arena, ctx, *v, span),
+                    GuardAction::Break | GuardAction::Continue if ctx.report && ctx.loop_depth == 0 => {
+                        if ctx.in_defer { self.diags.error("E116", span, "'break'/'continue' cannot exit a 'defer' block"); }
+                        else { self.diags.error("E119", span, "'break'/'continue' used outside of a loop"); }
+                    }
+                    GuardAction::Break | GuardAction::Continue => {}
+                }
+            }
+            Stmt::Break | Stmt::Continue => {
+                if ctx.report && ctx.loop_depth == 0 {
+                    let kw = if matches!(st, Stmt::Break) { "break" } else { "continue" };
+                    if ctx.in_defer { self.diags.error("E116", span, format!("'{kw}' cannot exit a 'defer' block")); }
+                    else { self.diags.error("E119", span, format!("'{kw}' used outside of a loop")); }
+                }
+            }
+            Stmt::If { cond_bind, cond, then_body, elifs, else_body } => {
+                let parts = IfParts { cond_bind, cond: *cond, then_body, elifs, else_body };
+                return self.check_if(arena, ctx, &parts, tail_exp, Some(sid));
+            }
+            Stmt::While { bind, cond, invs, body } => {
+                let ct = self.check_cond(arena, ctx, *cond, bind.as_deref(), None);
+                ctx.push_scope();
+                if let Some(bn) = bind {
+                    let bt = self.types.unwrap_opt(ct).unwrap_or(ct);
+                    ctx.define(bn, bt);
+                    if ctx.report { self.stmt_var_ty.insert(sid, bt); }
+                }
+                for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
+                self.check_loop_body(arena, ctx, body);
+            }
+            Stmt::ForRange { var, start, end, invs, body, .. } => {
+                self.check_expr(arena, ctx, *start, Some(self.types.u64_));
+                self.check_expr(arena, ctx, *end, Some(self.types.u64_));
+                ctx.push_scope();
+                ctx.define(var, self.types.u64_);
+                if ctx.report { self.stmt_var_ty.insert(sid, self.types.u64_); }
+                for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
+                self.check_loop_body(arena, ctx, body);
+            }
+            Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
+                let it = self.check_expr(arena, ctx, *iter, None);
+                let et = self.vec_buf_elem(it).map(|x| x.2).or_else(|| self.types.elem_ty(it)).unwrap_or(self.types.u64_);
+                ctx.push_scope();
+                if let Some(iv) = idx_var { ctx.define(iv, self.types.u64_); }
+                ctx.define(var, et);
+                if ctx.report { self.stmt_var_ty.insert(sid, et); }
+                if let Some(fl) = filter { self.check_cond(arena, ctx, *fl, None, None); }
+                for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
+                self.check_loop_body(arena, ctx, body);
+            }
+            Stmt::Match { scrut, arms } => return self.check_match(arena, ctx, *scrut, arms, tail_exp, false),
+            Stmt::Trust { is_arena, body } => return self.check_trust_block(arena, ctx, *is_arena, body, tail_exp),
+            Stmt::Defer(body) => {
+                let (saved_l, saved_d) = (ctx.loop_depth, ctx.in_defer);
+                (ctx.loop_depth, ctx.in_defer) = (0, true);
+                ctx.push_scope();
+                self.check_block(arena, ctx, body, None);
+                ctx.pop_scope();
+                (ctx.loop_depth, ctx.in_defer) = (saved_l, saved_d);
+            }
+            Stmt::With(e) => {
+                let et = self.check_expr(arena, ctx, *e, None);
+                if let Some((s, _)) = self.types.struct_id_of(et) {
+                    let key = format!("__with_{}_{}", s.0, sid.0);
+                    ctx.define(&key, et);
+                    if ctx.report { self.stmt_with_key.insert(sid, (key.clone(), s)); }
+                    ctx.withs.push((key, s));
+                } else if ctx.report && et != self.types.error {
+                    self.diags.error("E110", span, format!("'with' expects a struct or pointer to struct, got '{}'", self.types.display(et)));
+                }
+            }
+            Stmt::UseBind { name, value } => {
+                let vt = self.check_expr(arena, ctx, *value, None);
+                ctx.define(name, vt);
+                if ctx.report { self.stmt_var_ty.insert(sid, vt); }
+                let inn = match *self.types.get(vt) { Ty::Ptr { inner, .. } => inner, _ => vt };
+                if let Some(cf) = self.lookup_close_fn(inn, span, ctx.report) {
+                    if ctx.report {
+                        if matches!(self.types.get(vt), Ty::Ptr { is_const: true, .. }) {
+                            self.diags.error("E114", span, "'use' cannot close through a const pointer");
+                        }
+                        self.stmt_close.insert(sid, cf);
+                    }
+                    self.apply_close(ctx, cf, span, false);
+                }
+            }
+            Stmt::Unpack { names, value } => self.check_unpack(arena, ctx, names, *value, span),
+        }
+        self.types.void
+    }
+
+    fn check_assign(&mut self, arena: &Arena, ctx: &mut FnCtx, target: ExprId, op: AssignOp, value: ExprId, span: Span) {
+        if matches!(op, AssignOp::Div | AssignOp::Rem) {
+            ctx.used_effects = ctx.used_effects.union(Effects::DIV);
+        }
+        let existing_ty = if let (Expr::Ident(name), _) = arena.get_expr(target) {
+            if name == "_" {
+                self.check_expr_inner(arena, ctx, value, None, MODE_DISCARD);
+                return;
+            }
+            if let Some(t) = ctx.lookup(name) {
+                if ctx.report { self.expr_res.insert(target, ExprRes::Local(name.clone())); }
+                Some(t)
+            } else if let Some((ci, t, is_s)) = ctx.lookup_capture(name) {
+                if ctx.report { self.expr_res.insert(target, ExprRes::Capture(ci, is_s)); }
+                Some(t)
+            } else if let Some(im) = self.lookup_implicit_field(ctx, name) {
+                let t = self.implicit_field_ty(im);
+                self.check_implicit_std_ptr(ctx, im, t);
+                if ctx.report { self.expr_res.insert(target, self.implicit_to_res(ctx, im)); }
+                Some(t)
+            } else if let Some(&gid) = self.global_map[ctx.module].get(name) {
+                ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+                if ctx.report { self.expr_res.insert(target, ExprRes::Global(gid)); }
+                Some(self.globals[gid.0 as usize].ty)
+            } else if self.consts[ctx.module].contains_key(name) {
+                if ctx.report { self.diags.error("E114", span, format!("cannot assign to constant '{name}'")); }
+                self.check_expr(arena, ctx, value, None);
+                return;
+            } else if let Some(res) = self.check_assign_const_or_import(ctx, target, name, span) {
+                match res { Ok(t) => Some(t), Err(()) => { self.check_expr(arena, ctx, value, None); return; } }
+            } else {
+                if op != AssignOp::Set {
+                    if ctx.report { self.diags.error("E106", span, format!("cannot compound-assign undeclared '{name}'")); }
+                    self.check_expr(arena, ctx, value, None);
+                    return;
+                }
+                let vt = self.check_expr(arena, ctx, value, None);
+                ctx.define(name, vt);
+                self.expr_ty[target.0 as usize] = vt;
+                if ctx.report { self.expr_res.insert(target, ExprRes::Local(name.clone())); }
+                return;
+            }
+        } else {
+            Some(self.check_expr(arena, ctx, target, None))
+        };
+        let Some(tt) = existing_ty else { return };
+        self.expr_ty[target.0 as usize] = tt;
+        self.check_std_field_write(arena, ctx, target);
+        self.check_ptr_assign(ctx, tt, op, span);
+        if ctx.report && self.is_const_lvalue(arena, ctx, target) {
+            self.diags.error("E114", span, "cannot assign through 'const' pointer or immutable target");
+        }
+        let is_ptr_addsub = matches!(self.types.get(tt), Ty::Ptr { .. }) && matches!(op, AssignOp::Add | AssignOp::Sub);
+        let rhs_exp = if is_ptr_addsub { self.types.u64_ } else if op == AssignOp::QQ { self.types.unwrap_opt(tt).unwrap_or(tt) } else { tt };
+        let vt = self.check_expr(arena, ctx, value, Some(rhs_exp));
+        if matches!(op, AssignOp::Shl | AssignOp::Shr) || is_ptr_addsub {
+            if ctx.report && vt != self.types.error && !self.types.is_int(vt) {
+                let msg = if is_ptr_addsub { "pointer offset must be an integer, got '{}'" } else { "shift count must be an integer, got '{}'" };
+                self.diags.error("E116", span, msg.replace("{}", &self.types.display(vt)));
+            }
+        } else {
+            self.check_compat_expr(ctx, value, vt, rhs_exp, span);
+        }
+    }
+
+    fn check_return_val(&mut self, arena: &Arena, ctx: &mut FnCtx, val: Option<ExprId>, span: Span) {
+        if ctx.in_defer && ctx.report { self.diags.error("E116", span, "'return' is not allowed inside a 'defer' block"); }
+        let Some(fid) = ctx.fn_id else { return };
+        let (ret, ret_inferred) = (self.fns[fid.0 as usize].ret, self.fns[fid.0 as usize].ret_inferred);
+        match val {
+            Some(v) => {
+                let vt = self.check_expr(arena, ctx, v, (!ret_inferred).then_some(ret));
+                if ret_inferred {
+                    if vt != self.types.error { self.merge_inferred_ret_expr(ctx, vt, Some(v), span); }
+                } else {
+                    self.check_compat_expr(ctx, v, vt, ret, span);
+                }
+            }
+            None if !ret_inferred && ret != self.types.void && ret != self.types.error && ctx.report => {
+                self.diags.error("E116", span, format!("missing return value of type '{}'", self.types.display(ret)));
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn check_if(&mut self, arena: &Arena, ctx: &mut FnCtx, p: &IfParts<'_>, tail_exp: Option<TyId>, stmt_id: Option<StmtId>) -> TyId {
+        let ct = self.check_cond(arena, ctx, p.cond, p.cond_bind.as_deref(), tail_exp);
+        ctx.push_scope();
+        if let Some(bn) = p.cond_bind {
+            let bt = self.types.unwrap_opt(ct).unwrap_or(ct);
+            ctx.define(bn, bt);
+            if ctx.report && let Some(sid) = stmt_id { self.stmt_var_ty.insert(sid, bt); }
+        }
+        let req_c = stmt_id.is_none() || tail_exp.is_some_and(|t| t != self.types.void) || ctx.in_inf_ret_tail;
+        let strict_void = stmt_id.is_none() || tail_exp.is_some_and(|t| t != self.types.void);
+        let mut res = self.check_block(arena, ctx, p.then_body, tail_exp);
+        let mut res_ca = self.block_has_const_arr(arena, p.then_body);
+        let mut res_div = res == self.types.void && self.stmts_diverge(arena, p.then_body);
+        ctx.pop_scope();
+        for (eb, ec, ebody) in p.elifs {
+            let ect = self.check_cond(arena, ctx, *ec, eb.as_deref(), None);
+            ctx.push_scope();
+            if let Some(bn) = eb { ctx.define(bn, self.types.unwrap_opt(ect).unwrap_or(ect)); }
+            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
+            let et = self.check_block(arena, ctx, ebody, exp);
+            ctx.pop_scope();
+            (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), et, ebody, req_c, strict_void, arena.get_expr(*ec).1);
+        }
+        if p.else_body.is_empty() {
+            if ctx.report && stmt_id.is_none() && self.check_nonnull_ty(res) {
+                self.diags.error("E116", arena.get_expr(p.cond).1, format!("'if' expression of non-null type '{}' requires an 'else' branch", self.types.display(res)));
+            }
+            self.types.void
+        } else {
+            ctx.push_scope();
+            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
+            let et = self.check_block(arena, ctx, p.else_body, exp);
+            ctx.pop_scope();
+            self.unify_arm(arena, ctx, (res, res_ca, res_div), et, p.else_body, req_c, strict_void, arena.get_expr(p.cond).1).0
+        }
+    }
+}

@@ -1,0 +1,489 @@
+/// Direct-AArch64 IEEE-754 exact FP & NEON kernels:
+/// 1) Fixed-point `ucvtf d0, rn, #k` for `(uint as f64) * 2^-k` (`1 <= k <= 64`)
+/// 2) 4x-unrolled scalar-order `f64` sum reduction (`try_fp_sum`)
+/// 3) 4x-unrolled NEON `fmla.2d` AXPY prefix (`try_neon_axpy`)
+/// 4) 4-way `k`-unroll-and-jam 16-wide NEON GEMM kernel (`try_neon_gemm`)
+
+import a64_gen.*; import ast.*; import tys.*
+struct AxpyRef: ok bool, pr, plid, br, blid uint
+struct F64Ref: ok bool, plid, blid uint
+struct U64Arg: ok, is_imm bool, val uint
+
+_is_local_id(sm *Sema, eid, lid uint) bool:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == lid
+
+_u64_arg(sm *Sema, eid uint) U64Arg:
+ c = a64_opt.const_u64(sm, eid)
+ if c.ok: return U64Arg{ok=true is_imm=true val=c.v}
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.ty == T_U64: return U64Arg{ok=true is_imm=false val=ei.r1}
+ U64Arg{}
+
+_emit_u64_arg(g *AGen, rd uint, a U64Arg) uses alloc:
+ if a.is_imm: g.a.mov_imm64(rd, a.val) else: ld_loc(g, rd, a.val, T_U64)
+
+_parse_f64_ptr_idx(sm *Sema, eid, ilid uint) F64Ref:
+ ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_INDEX || ex.flag || sm.einfo[eid].ty != T_F64: return F64Ref{}
+ ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+ if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || sm.tys[aei.ty].kind != K_PTR || sm.vec_buf_elem(aei.ty) != NO || aei.r1 == ilid: return F64Ref{}
+ if _is_local_id(sm, ex.b, ilid): return F64Ref{ok=true plid=aei.r1 blid=NO}
+ ie = sm.ctx.exprs[ex.b]
+ if ie.kind == EK_BINARY && ie.a == BO_ADD:
+  be = if _is_local_id(sm, ie.c, ilid): ie.b elif _is_local_id(sm, ie.b, ilid): ie.c else: NO
+  if be != NO && sm.ctx.exprs[be].kind == EK_IDENT && sm.einfo[be].rk == RK_LOCAL && sm.einfo[be].ty == T_U64 && sm.einfo[be].r1 != ilid:
+   return F64Ref{ok=true plid=aei.r1 blid=sm.einfo[be].r1}
+ F64Ref{}
+
+// --- 1. Fixed-point `ucvtf d0, rn, #k` for `(uint_expr as f64) * 2^-k` ---
+_pow2_neg_exp(sm *Sema, eid uint) uint:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ei.ty != T_F64: return 0
+ f = 0.0
+ if ei.rk == RK_CONST && ei.r2 != 0: f = consts.parse_f64(ei.rs)
+ elif ex.kind == EK_FLOAT: f = consts.parse_f64(ex.s)
+ else: return 0
+ bits = trust { load(&f as *uint) }
+ if (bits >> 63) != 0 || (bits & 0xfffffffffffff) != 0: return 0
+ exp = (bits >> 52) & 0x7ff
+ if exp >= 1023 || 1023 - exp > 64: return 0
+ 1023 - exp
+
+_unwrap_u_f64(sm *Sema, eid uint) uint:
+ ex = sm.ctx.exprs[eid]
+ if ex.kind == EK_CAST && sm.einfo[eid].ty == T_F64:
+  st = sm.tys[sm.einfo[ex.b].ty]
+  if st.kind == K_INT && !st.flag: return ex.b
+ if ex.kind == EK_CALL && sm.einfo[ex.a].rk == RK_BUILTIN && sm.einfo[ex.a].r1 == BI_CAST && sm.einfo[ex.a].r2 == T_F64 && ex.ival == 1:
+  av = sm.ctx.cargs[ex.d].val; st = sm.tys[sm.einfo[av].ty]
+  if st.kind == K_INT && !st.flag: return av
+ NO
+
+/// Emits `ucvtf d0, rn, #k; fmov x0, d0` for `(uint_expr as f64) * 2^-k` (`1 <= k <= 64`).
+try_ucvtf_fix(g *AGen, lhs, rhs uint) bool uses alloc mem:
+ k = _pow2_neg_exp(g.sm, rhs); src = NO
+ if k != 0 { src = _unwrap_u_f64(g.sm, lhs) }
+ else { k = _pow2_neg_exp(g.sm, lhs); if k != 0 { src = _unwrap_u_f64(g.sm, rhs) } }
+ if src == NO: return false
+ sr = a64_reg.pinned_read(g, src)
+ if sr == 0 { a64_expr.emit_val(g, src, 0) }
+ g.a.ucvtf_fix_d(0, sr, k)
+ g.a.fmov_from(true, 0, 0)
+ true
+
+// --- 2. 4x-unrolled exact IEEE-754 left-to-right `f64` sum reduction ---
+/// Keeps `sum` live in `d0` across `for i..n: sum += arr[i]` / `arr[base + i]` (4x unroll + 0..3 tail).
+try_fp_sum(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem:
+ if g.esp != 0 || g.esp_lim < 5 || st.d != 1: return
+ sm = g.sm; ilid = si.var_id
+ bs = sm.ctx.stmts[sm.ctx.ids[st.c]]
+ if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return
+ ae = sm.ctx.exprs[bs.a]; aei = sm.einfo[bs.a]
+ if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || aei.r1 == ilid || g.loc_nopin[aei.r1] != 0: return
+ sum_lid = aei.r1
+ ie = sm.ctx.exprs[bs.c]
+ if ie.kind != EK_INDEX || ie.flag || sm.einfo[bs.c].ty != T_F64: return
+ be = sm.ctx.exprs[ie.a]; bei = sm.einfo[ie.a]
+ if be.kind != EK_IDENT || bei.rk != RK_LOCAL || bei.r1 == ilid: return
+ arr_lid = bei.r1; bt = bei.ty; bty = sm.tys[bt]; vbe = sm.vec_buf_elem(bt)
+ ckind = 0; alen = 0
+ if bty.kind == K_PTR && vbe == NO: ckind = 0
+ elif bty.kind == K_SLICE: ckind = 1
+ elif bty.kind == K_ARRAY { ckind = 2; alen = bty.b }
+ elif vbe == T_F64: ckind = if bty.kind == K_PTR: 4 else: 3
+ else: return
+ blid = NO
+ if !_is_local_id(sm, ie.b, ilid):
+  xe = sm.ctx.exprs[ie.b]
+  if xe.kind != EK_BINARY || xe.a != BO_ADD: return
+  bx = if _is_local_id(sm, xe.c, ilid): xe.b elif _is_local_id(sm, xe.b, ilid): xe.c else: NO
+  if bx == NO || sm.ctx.exprs[bx].kind != EK_IDENT || sm.einfo[bx].rk != RK_LOCAL || sm.einfo[bx].ty != T_U64 || sm.einfo[bx].r1 == ilid: return
+  blid = sm.einfo[bx].r1
+ need_chk = a64_chk.idx_needs_chk(g, bs.c, ie)
+ ld_loc(g, 9, ilid, T_U64)
+ if eimm <= 0xfff: g.a.movz(13, eimm, 0)
+ elif er != 0: g.a.mov_reg(13, er)
+ else: ld64_fp(g, 13, eslot)
+ g.a.subs(12, 13, 9); j_sk0 = g.a.reserve()
+ g.a.movz(14, 0x1000, 3); g.a.cmp(12, 14); j_sk1 = g.a.reserve()
+ j_sk2 = NO; j_sk3 = NO; j_sk4 = NO
+ if blid != NO:
+  ld_loc(g, 15, blid, T_U64)
+  g.a.adds(14, 15, 13); j_sk2 = g.a.reserve()
+  g.a.movz(16, 0x1000, 3); g.a.cmp(14, 16); j_sk3 = g.a.reserve()
+  g.a.add(15, 15, 9)
+ else { g.a.mov_reg(15, 9); g.a.mov_reg(14, 13) }
+ if ckind == 0: ld_loc(g, 10, arr_lid, bt)
+ elif ckind == 1:
+  if is_sp_param(g, arr_lid):
+   ld_loc(g, 10, g.sp_ptr[arr_lid], T_U64)
+   if need_chk { ld_loc(g, 16, g.sp_len[arr_lid], T_U64); g.a.cmp(14, 16); j_sk4 = g.a.reserve() }
+  else:
+   ld64_fp(g, 10, g.loc_off[arr_lid])
+   if need_chk { ld64_fp(g, 16, g.loc_off[arr_lid] + 8); g.a.cmp(14, 16); j_sk4 = g.a.reserve() }
+ elif ckind == 2:
+  fp_addr(g, 10, g.loc_off[arr_lid])
+  if need_chk:
+   if alen <= 0xfff: g.a.cmp_imm(14, alen) else { g.a.mov_imm64(16, alen); g.a.cmp(14, 16) }
+   j_sk4 = g.a.reserve()
+ elif ckind == 3:
+  ld64_fp(g, 10, g.loc_off[arr_lid])
+  if need_chk { ld64_fp(g, 16, g.loc_off[arr_lid] + 8); g.a.cmp(14, 16); j_sk4 = g.a.reserve() }
+ else:
+  ld_loc(g, 16, arr_lid, bt); g.a.ldr_uoff(10, 16, 8, 0)
+  if need_chk { g.a.ldr_uoff(16, 16, 8, 8); g.a.cmp(14, 16); j_sk4 = g.a.reserve() }
+ g.a.add_lsl(10, 10, 15, 3)
+ ld_loc(g, 14, sum_lid, T_F64); g.a.fmov_to(true, 0, 14)
+ g.a.lsr_imm(11, 12, 2); j_tail = g.a.reserve()
+ g.a.align16(); lp4 = g.a.pos()
+ g.a.ldp_q_post(1, 2, 10, 32 as int)
+ g.a.dup_d_lane1(3, 1); g.a.dup_d_lane1(4, 2)
+ g.a.fadd(true, 0, 0, 1); g.a.fadd(true, 0, 0, 3); g.a.fadd(true, 0, 0, 2); g.a.fadd(true, 0, 0, 4)
+ g.a.subs_imm(11, 11, 1); g.a.b_cc(a64_asm.CC_NE, (lp4 as int) - (g.a.pos() as int))
+ g.a.patch_cbz_here(j_tail, 11)
+ g.a.log_imm(0x92000000, 12, 12, a64_asm.encode_logical_imm(3))
+ j_done = g.a.reserve()
+ lp1 = g.a.pos()
+ g.a.ldr_d_post(1, 10, 8 as int); g.a.fadd(true, 0, 0, 1)
+ g.a.subs_imm(12, 12, 1); g.a.b_cc(a64_asm.CC_NE, (lp1 as int) - (g.a.pos() as int))
+ g.a.patch_cbz_here(j_done, 12)
+ g.a.fmov_from(true, 14, 0); st_loc(g, 14, sum_lid, T_F64)
+ st_loc(g, 13, ilid, T_U64)
+ g.a.patch_cc_here(j_sk0, a64_asm.CC_LS); g.a.patch_cc_here(j_sk1, a64_asm.CC_HS)
+ if j_sk2 != NO: g.a.patch_cc_here(j_sk2, a64_asm.CC_HS)
+ if j_sk3 != NO: g.a.patch_cc_here(j_sk3, a64_asm.CC_HS)
+ if j_sk4 != NO: g.a.patch_cc_here(j_sk4, a64_asm.CC_HI)
+
+// --- 3. 128-bit NEON `fmla.2d` vectorization for `f64` AXPY loops ---
+_parse_axpy_idx(g *AGen, eid, jlid uint) AxpyRef:
+ sm = g.sm; ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_INDEX || ex.flag || sm.einfo[eid].ty != T_F64: return AxpyRef{}
+ if sm.tys[sm.einfo[ex.a].ty].kind != K_PTR || sm.vec_buf_elem(sm.einfo[ex.a].ty) != NO: return AxpyRef{}
+ pr = a64_reg.pinned_of(g, ex.a)
+ if pr == 0: return AxpyRef{}
+ plid = sm.einfo[ex.a].r1
+ if plid == jlid: return AxpyRef{}
+ if _is_local_id(sm, ex.b, jlid): return AxpyRef{ok=true pr=pr plid=plid br=0 blid=NO}
+ ie = sm.ctx.exprs[ex.b]
+ if ie.kind == EK_BINARY && ie.a == BO_ADD:
+  be = if _is_local_id(sm, ie.c, jlid): ie.b elif _is_local_id(sm, ie.b, jlid): ie.c else: NO
+  if be != NO && sm.einfo[be].ty == T_U64:
+   br = a64_reg.pinned_of(g, be)
+   if br != 0 && sm.einfo[be].r1 != jlid: return AxpyRef{ok=true pr=pr plid=plid br=br blid=sm.einfo[be].r1}
+ AxpyRef{}
+
+_emit_axpy_ptr(g *AGen, dst uint, r AxpyRef):
+ if r.br != 0 { g.a.add(14, r.br, 9); g.a.add_lsl(dst, r.pr, 14, 3) }
+ else { g.a.add_lsl(dst, r.pr, 9, 3) }
+
+/// Emits a 4x-unrolled (8 f64/iter) + 2x-tail NEON `fmla.2d` prefix for `c[bc+j] += a * b[bb+j]`.
+try_neon_axpy(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc:
+ if g.esp != 0 || st.d != 1 || g.esp_lim < 5: return
+ sm = g.sm; jlid = si.var_id
+ bs = sm.ctx.stmts[sm.ctx.ids[st.c]]
+ if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return
+ cr = _parse_axpy_idx(g, bs.a, jlid)
+ if !cr.ok: return
+ me = sm.ctx.exprs[bs.c]
+ if me.kind != EK_BINARY || me.a != BO_MUL || sm.einfo[me.b].ty != T_F64 || sm.einfo[me.c].ty != T_F64: return
+ ar = a64_reg.pinned_of(g, me.b); alid = if ar != 0: sm.einfo[me.b].r1 else: NO; be = me.c
+ if ar == 0 || alid == jlid:
+  ar = a64_reg.pinned_of(g, me.c); alid = if ar != 0: sm.einfo[me.c].r1 else: NO; be = me.b
+ if ar == 0 || alid == jlid: return
+ br = _parse_axpy_idx(g, be, jlid)
+ if !br.ok: return
+ ld_loc(g, 9, jlid, T_U64)
+ if eimm <= 0xfff: g.a.movz(13, eimm, 0)
+ elif er != 0: g.a.mov_reg(13, er)
+ else: ld64_fp(g, 13, eslot)
+ g.a.subs(12, 13, 9); j_sk0 = g.a.reserve()
+ g.a.cmp_imm(12, 4); j_sk1 = g.a.reserve()
+ g.a.movz(14, 0x1000, 3); g.a.cmp(12, 14); j_sk2 = g.a.reserve()
+ _emit_axpy_ptr(g, 10, cr); _emit_axpy_ptr(g, 11, br)
+ g.a.lsl_imm(12, 12, 3)
+ g.a.adds(14, 10, 12); j_sk3 = g.a.reserve()
+ g.a.adds(15, 11, 12); j_sk4 = g.a.reserve()
+ g.a.cmp(14, 11); j_ok = g.a.reserve()
+ g.a.cmp(15, 10); j_sk5 = g.a.reserve()
+ g.a.patch_cc_here(j_ok, a64_asm.CC_LS)
+ g.a.dup_2d(0, ar)
+ g.a.cmp_imm(12, 64); j_t4 = g.a.reserve()
+ g.a.lsr_imm(14, 12, 3); g.a.and_imm(14, 14, 1, 61, 60); g.a.add(9, 9, 14)
+ g.a.add_imm(10, 10, 32); g.a.add_imm(11, 11, 32)
+ g.a.align16(); lp8 = g.a.pos()
+ g.a.ldp_q_off(1, 2, 10, -32 as int); g.a.ldp_q_off(3, 4, 10, 0 as int)
+ g.a.ldp_q_off(5, 6, 11, -32 as int); g.a.ldp_q_post(7, 16, 11, 64 as int)
+ g.a.fmla_2d(1, 5, 0); g.a.fmla_2d(2, 6, 0); g.a.fmla_2d(3, 7, 0); g.a.fmla_2d(4, 16, 0)
+ g.a.stp_q_off(1, 2, 10, -32 as int); g.a.stp_q_post(3, 4, 10, 64 as int)
+ g.a.subs_imm(14, 14, 8); g.a.b_cc(a64_asm.CC_NE, (lp8 as int) - (g.a.pos() as int))
+ g.a.sub_imm(10, 10, 32); g.a.sub_imm(11, 11, 32)
+ g.a.patch_cc_here(j_t4, a64_asm.CC_LO)
+ g.a.sub(14, 13, 9); g.a.cmp_imm(14, 4); j_done = g.a.reserve()
+ g.a.ldp_q_off(1, 2, 10, 0 as int); g.a.ldp_q_off(5, 6, 11, 0 as int)
+ g.a.fmla_2d(1, 5, 0); g.a.fmla_2d(2, 6, 0); g.a.stp_q_off(1, 2, 10, 0 as int)
+ g.a.add_imm(9, 9, 4)
+ g.a.patch_cc_here(j_done, a64_asm.CC_LO)
+ st_loc(g, 9, jlid, T_U64)
+ g.a.patch_cc_here(j_sk0, a64_asm.CC_LO); g.a.patch_cc_here(j_sk1, a64_asm.CC_LO)
+ g.a.patch_cc_here(j_sk2, a64_asm.CC_HS); g.a.patch_cc_here(j_sk3, a64_asm.CC_HS)
+ g.a.patch_cc_here(j_sk4, a64_asm.CC_HS); g.a.patch_cc_here(j_sk5, a64_asm.CC_HI)
+
+// --- 4. 4-way `k`-unroll-and-jam 16-wide NEON GEMM kernel ---
+_sk(g *AGen, sk *uint, ns *uint, cc, reg uint) uses alloc:
+ sk[*ns] = (g.a.reserve() << 10) | (cc << 5) | reg
+ *ns += 1
+
+_emit_k_step16(g *AGen, br, vm, lane uint) uses alloc:
+ g.a.ldp_q_off(2, 3, br, 0 as int); g.a.ldp_q_off(4, 5, br, 32 as int)
+ g.a.ldp_q_off(6, 7, br, 64 as int); g.a.ldp_q_off(24, 25, br, 96 as int)
+ g.a.add_imm(br, br, 128)
+ g.a.fmla_2d_elem(16, 2, vm, lane); g.a.fmla_2d_elem(17, 3, vm, lane)
+ g.a.fmla_2d_elem(18, 4, vm, lane); g.a.fmla_2d_elem(19, 5, vm, lane)
+ g.a.fmla_2d_elem(20, 6, vm, lane); g.a.fmla_2d_elem(21, 7, vm, lane)
+ g.a.fmla_2d_elem(22, 24, vm, lane); g.a.fmla_2d_elem(23, 25, vm, lane)
+
+_emit_k_step4(g *AGen, br, vm, lane uint) uses alloc:
+ g.a.ldp_q_post(2, 3, br, 32 as int)
+ g.a.fmla_2d_elem(16, 2, vm, lane); g.a.fmla_2d_elem(17, 3, vm, lane)
+
+_not_in4(v, a, b, c, d uint) bool: v == NO || (v != a && v != b && v != c && v != d)
+
+/// Matches `for k..khi { aik = a[arow+k]; brow = k*stride; for j..jhi: c[crow+j] += aik * b[brow+j] }`
+/// and emits a 4-way k-jammed 16-wide NEON prefix (caller-saved V0..V7, V16..V25 only; exact sequential k FMA order).
+try_neon_gemm(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem:
+ if g.esp != 0 || g.esp_lim < 5 || st.d != 3: return
+ sm = g.sm; klid = si.var_id
+ id0 = sm.ctx.ids[st.c]; id1 = sm.ctx.ids[st.c + 1]; id2 = sm.ctx.ids[st.c + 2]
+ s0 = sm.ctx.stmts[id0]; s1 = sm.ctx.stmts[id1]; s2 = sm.ctx.stmts[id2]
+ si0 = sm.sinfo[id0]; si1 = sm.sinfo[id1]; si2 = sm.sinfo[id2]
+ if s0.kind != SK_ASSIGN || !si0.is_new || s1.kind != SK_ASSIGN || !si1.is_new: return
+ if s2.kind != SK_FOR_RANGE || s2.flag || s2.f != 0 || s2.d != 1: return
+ sa = s0; sia = si0; sb = s1; sib = si1
+ if sia.var_ty != T_F64 { sa = s1; sia = si1; sb = s0; sib = si0 }
+ if sia.var_ty != T_F64 || sib.var_ty != T_U64: return
+ aik_lid = sia.var_id; brow_lid = sib.var_id; jlid = si2.var_id
+ if g.loc_nopin[aik_lid] != 0 || g.loc_nopin[brow_lid] != 0: return
+ if aik_lid == klid || brow_lid == klid || jlid == klid || aik_lid == brow_lid || aik_lid == jlid || brow_lid == jlid: return
+ ar = _parse_f64_ptr_idx(sm, sa.c, klid)
+ if !ar.ok: return
+ bm = sm.ctx.exprs[sb.c]
+ if bm.kind != EK_BINARY || bm.a != BO_MUL || sm.einfo[sb.c].ty != T_U64: return
+ se = if _is_local_id(sm, bm.b, klid): bm.c elif _is_local_id(sm, bm.c, klid): bm.b else: NO
+ if se == NO: return
+ stride = _u64_arg(sm, se)
+ if !stride.ok: return
+ jlo = _u64_arg(sm, s2.a); jhi = _u64_arg(sm, s2.b)
+ if !jlo.ok || !jhi.ok: return
+ bs = sm.ctx.stmts[sm.ctx.ids[s2.c]]
+ if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return
+ cr = _parse_f64_ptr_idx(sm, bs.a, jlid)
+ if !cr.ok: return
+ me = sm.ctx.exprs[bs.c]
+ if me.kind != EK_BINARY || me.a != BO_MUL || sm.einfo[me.b].ty != T_F64 || sm.einfo[me.c].ty != T_F64: return
+ be = if _is_local_id(sm, me.b, aik_lid): me.c elif _is_local_id(sm, me.c, aik_lid): me.b else: NO
+ if be == NO: return
+ br = _parse_f64_ptr_idx(sm, be, jlid)
+ if !br.ok || br.blid != brow_lid: return
+ if !_not_in4(ar.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(ar.blid, klid, aik_lid, brow_lid, jlid): return
+ if !_not_in4(br.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.blid, klid, aik_lid, brow_lid, jlid): return
+ if (!stride.is_imm && !_not_in4(stride.val, klid, aik_lid, brow_lid, jlid)) || (!jlo.is_imm && !_not_in4(jlo.val, klid, aik_lid, brow_lid, jlid)) || (!jhi.is_imm && !_not_in4(jhi.val, klid, aik_lid, brow_lid, jlid)): return
+ // 32B frame temp: [slot] = c_base, [slot + 8] = nj, [slot + 16] = k_new.
+ slot = alloc_tmp(g, 32, 8)
+ sk uint[28]; ns = 0
+ // 1. nk = k_hi - k_cur >= 4, k_cnt = nk >> 2, k_new = k_cur + (k_cnt << 2).
+ ld_loc(g, 9, klid, T_U64)
+ if eimm <= 0xfff: g.a.movz(10, eimm, 0)
+ elif er != 0: g.a.mov_reg(10, er)
+ else: ld64_fp(g, 10, eslot)
+ g.a.subs(12, 10, 9); _sk(g, sk.ptr, &ns, a64_asm.CC_LO, 0)
+ g.a.cmp_imm(12, 4); _sk(g, sk.ptr, &ns, a64_asm.CC_LO, 0)
+ g.a.movz(17, 0x1000, 3); g.a.cmp(12, 17); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ g.a.lsr_imm(12, 12, 2)
+ g.a.add_lsl(17, 9, 12, 2); st64_fp(g, 17, slot + 16)
+ // 2. nj = j_hi - j_lo >= 16.
+ _emit_u64_arg(g, 0, jlo); _emit_u64_arg(g, 1, jhi)
+ g.a.subs(13, 1, 0); _sk(g, sk.ptr, &ns, a64_asm.CC_LO, 0)
+ g.a.cmp_imm(13, 16); _sk(g, sk.ptr, &ns, a64_asm.CC_LO, 0)
+ g.a.movz(17, 0x1000, 3); g.a.cmp(13, 17); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ st64_fp(g, 13, slot + 8)
+ // 3. B range [b_row0=X10, b_end=X15) and stride_bytes=X14 with overflow guards.
+ _emit_u64_arg(g, 14, stride)
+ g.a.movz(17, 0x0400, 3); g.a.cmp(14, 17); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ ld64_fp(g, 15, slot + 16); g.a.sub_imm(15, 15, 1)
+ g.a.umulh(17, 15, 14); _sk(g, sk.ptr, &ns, 17, 17)
+ g.a.mul(15, 15, 14); g.a.adds(15, 15, 1); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ g.a.movz(17, 0x1000, 3); g.a.cmp(15, 17); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ g.a.mul(10, 9, 14); g.a.add(10, 10, 0)
+ ld_loc(g, 17, br.plid, T_U64)
+ g.a.lsl_imm(10, 10, 3); g.a.adds(10, 17, 10); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ g.a.lsl_imm(15, 15, 3); g.a.adds(15, 17, 15); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ g.a.lsl_imm(14, 14, 3)
+ // 4. C range [c_base=X11, c_end=X17) and Disjoint(C, B).
+ if cr.blid != NO { ld_loc(g, 11, cr.blid, T_U64); g.a.adds(11, 11, 0); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0) }
+ else { g.a.mov_reg(11, 0) }
+ g.a.adds(17, 11, 13); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ g.a.movz(1, 0x1000, 3); g.a.cmp(17, 1); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ ld_loc(g, 1, cr.plid, T_U64)
+ g.a.lsl_imm(11, 11, 3); g.a.adds(11, 1, 11); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ g.a.lsl_imm(17, 17, 3); g.a.adds(17, 1, 17); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ st64_fp(g, 11, slot)
+ g.a.cmp(17, 10); j_cb = g.a.reserve()
+ g.a.cmp(15, 11); _sk(g, sk.ptr, &ns, a64_asm.CC_HI, 0)
+ g.a.patch_cc_here(j_cb, a64_asm.CC_LS)
+ // 5. A range [a_ptr=X9, a_end=X15) and Disjoint(C, A).
+ ld64_fp(g, 15, slot + 16)
+ if ar.blid != NO { ld_loc(g, 1, ar.blid, T_U64); g.a.adds(9, 1, 9); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0); g.a.adds(15, 1, 15); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0) }
+ g.a.movz(1, 0x1000, 3); g.a.cmp(15, 1); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ ld_loc(g, 1, ar.plid, T_U64)
+ g.a.lsl_imm(9, 9, 3); g.a.adds(9, 1, 9); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ g.a.lsl_imm(15, 15, 3); g.a.adds(15, 1, 15); _sk(g, sk.ptr, &ns, a64_asm.CC_HS, 0)
+ g.a.cmp(17, 9); j_ca = g.a.reserve()
+ g.a.cmp(15, 11); _sk(g, sk.ptr, &ns, a64_asm.CC_HI, 0)
+ g.a.patch_cc_here(j_ca, a64_asm.CC_LS)
+ // 6. Outer `k += 4` jammed loop: X9=a_ptr, X10=b_row0, X12=k_cnt, X14=stride_bytes.
+ g.a.align16(); lp_k = g.a.pos()
+ g.a.ldp_q_post(0, 1, 9, 32 as int)
+ ld64_fp(g, 11, slot); ld64_fp(g, 13, slot + 8)
+ g.a.mov_reg(0, 10); g.a.add(1, 0, 14); g.a.add(15, 1, 14); g.a.add(16, 15, 14)
+ g.a.lsr_imm(17, 13, 4)
+ g.a.align16(); lp16 = g.a.pos()
+ g.a.ldp_q_off(16, 17, 11, 0 as int); g.a.ldp_q_off(18, 19, 11, 32 as int)
+ g.a.ldp_q_off(20, 21, 11, 64 as int); g.a.ldp_q_off(22, 23, 11, 96 as int)
+ _emit_k_step16(g, 0, 0, 0); _emit_k_step16(g, 1, 0, 1); _emit_k_step16(g, 15, 1, 0); _emit_k_step16(g, 16, 1, 1)
+ g.a.stp_q_off(16, 17, 11, 0 as int); g.a.stp_q_off(18, 19, 11, 32 as int)
+ g.a.stp_q_off(20, 21, 11, 64 as int); g.a.stp_q_off(22, 23, 11, 96 as int)
+ g.a.add_imm(11, 11, 128)
+ g.a.subs_imm(17, 17, 1); g.a.b_cc(a64_asm.CC_NE, (lp16 as int) - (g.a.pos() as int))
+ // j-tail (0..15): 4-wide chunks then 0..3 scalar fmadd.
+ g.a.log_imm(0x92000000, 17, 13, a64_asm.encode_logical_imm(15))
+ j_jd0 = g.a.reserve()
+ g.a.cmp_imm(17, 4); j_jt1 = g.a.reserve()
+ lp4 = g.a.pos()
+ g.a.ldp_q_off(16, 17, 11, 0 as int)
+ _emit_k_step4(g, 0, 0, 0); _emit_k_step4(g, 1, 0, 1); _emit_k_step4(g, 15, 1, 0); _emit_k_step4(g, 16, 1, 1)
+ g.a.stp_q_post(16, 17, 11, 32 as int)
+ g.a.sub_imm(17, 17, 4); g.a.cmp_imm(17, 4); g.a.b_cc(a64_asm.CC_HS, (lp4 as int) - (g.a.pos() as int))
+ g.a.patch_cc_here(j_jt1, a64_asm.CC_LO)
+ j_jd1 = g.a.reserve()
+ g.a.dup_d_lane1(21, 0); g.a.dup_d_lane1(23, 1)
+ lp1 = g.a.pos()
+ g.a.ldr_d_uoff(16, 11, 0)
+ g.a.ldr_d_post(2, 0, 8 as int); g.a.fmadd(true, 16, 2, 0, 16)
+ g.a.ldr_d_post(2, 1, 8 as int); g.a.fmadd(true, 16, 2, 21, 16)
+ g.a.ldr_d_post(2, 15, 8 as int); g.a.fmadd(true, 16, 2, 1, 16)
+ g.a.ldr_d_post(2, 16, 8 as int); g.a.fmadd(true, 16, 2, 23, 16)
+ g.a.str_d_post(16, 11, 8 as int)
+ g.a.subs_imm(17, 17, 1); g.a.b_cc(a64_asm.CC_NE, (lp1 as int) - (g.a.pos() as int))
+ g.a.patch_cbz_here(j_jd0, 17); g.a.patch_cbz_here(j_jd1, 17)
+ g.a.add_lsl(10, 10, 14, 2)
+ g.a.subs_imm(12, 12, 1); g.a.b_cc(a64_asm.CC_NE, (lp_k as int) - (g.a.pos() as int))
+ ld64_fp(g, 9, slot + 16); st_loc(g, 9, klid, T_U64)
+ for qi..ns: a64_opt.patch_br_word(&g.a, sk[qi], g.a.words.len)
+
+// --- 5. Pointer-stepped / register-base fast `for x in slice/vec/str/array` ---
+_iter_cf_e(sm *Sema, fid, id uint) bool uses mem:
+ if id == NO: return true
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if !is_scalar(sm, sm.einfo[id].ty) && sm.ty_size(sm.einfo[id].ty) > 128: return false
+ if k == EK_UNARY || k == EK_CAST: return _iter_cf_e(sm, fid, ex.b)
+ if k == EK_BINARY { if (ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty): return false; return _iter_cf_e(sm, fid, ex.b) && _iter_cf_e(sm, fid, ex.c) }
+ if k == EK_CHAINED { for i..ex.b { if sm.is_str_like(sm.einfo[sm.ctx.ids[ex.a + i]].ty) || !_iter_cf_e(sm, fid, sm.ctx.ids[ex.a + i]): return false }; return true }
+ if k == EK_IF:
+  d = sm.ctx.ifs[ex.a]
+  if d.has_bind || !_iter_cf_e(sm, fid, d.cond) || !_iter_cf_s(sm, fid, d.th_s, d.th_n) || !_iter_cf_s(sm, fid, d.eb_s, d.eb_n): return false
+  for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if el.has_bind || !_iter_cf_e(sm, fid, el.cond) || !_iter_cf_s(sm, fid, el.b_s, el.b_n): return false }
+  return true
+ if k == EK_MATCH:
+  sty0 = sm.einfo[ex.a].ty; sty = if sm.is_ptr(sty0) && sm.tys[sm.tys[sty0].a].kind == K_ENUM: sm.tys[sty0].a else: sty0
+  if sm.is_str_like(sty) || (!is_scalar(sm, sty) && sm.ty_size(sty) > 128) || !_iter_cf_e(sm, fid, ex.a): return false
+  for i..ex.c { ar = sm.ctx.arms[ex.b + i]; if !_iter_cf_s(sm, fid, ar.b_s, ar.b_n): return false }
+  return true
+ if k == EK_TRUST: return _iter_cf_s(sm, fid, ex.a, ex.b)
+ a64_opt.is_call_free(sm, fid, id)
+
+_iter_cf_s(sm *Sema, fid, s, n uint) bool uses mem:
+ for i..n:
+  sid = sm.ctx.ids[s + i]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; k = st.kind
+  if k == SK_BREAK || k == SK_CONT || k == SK_FAIL: continue
+  if k == SK_RETURN { if st.a != NO && !_iter_cf_e(sm, fid, st.a): return false; continue }
+  if k == SK_EXPR || k == SK_INCDEC { if !_iter_cf_e(sm, fid, st.a): return false; continue }
+  if k == SK_DECL { if (!is_scalar(sm, si.var_ty) && sm.ty_size(si.var_ty) > 128) || (st.b != NO && !_iter_cf_e(sm, fid, st.b)): return false; continue }
+  if k == SK_ASSIGN:
+   tt = if si.is_new: si.var_ty else: sm.einfo[st.a].ty
+   if (!is_scalar(sm, tt) && sm.ty_size(tt) > 128) || (st.b == AO_ADD && sm.is_float(tt)): return false
+   if (!si.is_new && !_iter_cf_e(sm, fid, st.a)) || !_iter_cf_e(sm, fid, st.c): return false
+   continue
+  if k == SK_GUARD { if !_iter_cf_e(sm, fid, st.a) || (st.b == GK_RETURN && st.c != NO && !_iter_cf_e(sm, fid, st.c)): return false; continue }
+  if k == SK_IF:
+   d = sm.ctx.ifs[st.a]
+   if d.has_bind || !_iter_cf_e(sm, fid, d.cond) || !_iter_cf_s(sm, fid, d.th_s, d.th_n) || !_iter_cf_s(sm, fid, d.eb_s, d.eb_n): return false
+   for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if el.has_bind || !_iter_cf_e(sm, fid, el.cond) || !_iter_cf_s(sm, fid, el.b_s, el.b_n): return false }
+   continue
+  if k == SK_MATCH:
+   sty0 = sm.einfo[st.a].ty; sty = if sm.is_ptr(sty0) && sm.tys[sm.tys[sty0].a].kind == K_ENUM: sm.tys[sty0].a else: sty0
+   if sm.is_str_like(sty) || (!is_scalar(sm, sty) && sm.ty_size(sty) > 128) || !_iter_cf_e(sm, fid, st.a): return false
+   for j..st.c { ar = sm.ctx.arms[st.b + j]; if !_iter_cf_s(sm, fid, ar.b_s, ar.b_n): return false }
+   continue
+  if k == SK_WHILE { if st.flag || st.f > 0 || !_iter_cf_e(sm, fid, st.a) || !_iter_cf_s(sm, fid, st.b, st.c): return false; continue }
+  if k == SK_FOR_RANGE { if st.f > 0 || !_iter_cf_e(sm, fid, st.a) || !_iter_cf_e(sm, fid, st.b) || !_iter_cf_s(sm, fid, st.c, st.d): return false; continue }
+  if k == SK_TRUST { if !_iter_cf_s(sm, fid, st.a, st.b): return false; continue }
+  return false
+ true
+
+/// Emits a zero-spill register-kept `for x in slice/vec/str/array` loop (post-increment `ldr [pr], #esz`).
+try_fast_for_iter(g *AGen, st Stmt, si StmtInfo) bool uses alloc mem:
+ if (!g.release && st.f > 0) || g.esp + 2 > g.esp_lim || !is_scalar(g.sm, si.var_ty): return false
+ esz = g.sm.ty_size(si.var_ty)
+ if esz != 1 && esz != 2 && esz != 4 && esz != 8: return false
+ ir = if st.flag: g.loc_reg[si.var2_id] else: 0
+ if st.flag && ir == 0: return false
+ sm = g.sm
+ if (st.b != NO && !_iter_cf_e(sm, g.cur_fn, st.b)) || !_iter_cf_s(sm, g.cur_fn, st.c, st.d): return false
+ pr = 9 + g.esp; er = 10 + g.esp
+ it_ty = sm.einfo[st.a].ty; ity = sm.tys[it_ty]; ax = sm.ctx.exprs[st.a]; loaded = false
+ if ax.kind == EK_SLICE && ax.c != NO:
+  bt = sm.einfo[ax.a].ty
+  if sm.tys[bt].kind == K_PTR && sm.vec_buf_elem(bt) == NO:
+   bp = a64_reg.pinned_read(g, ax.a)
+   lr = if ax.b == NO: 0 else: a64_reg.pinned_read(g, ax.b)
+   limm = if ax.b == NO: 0 elif lr == 0: a64_reg.small_imm(sm, ax.b) else: 0x1000
+   if bp != 0 && (lr != 0 || limm <= 0xfff) && a64_opt.is_call_free(sm, g.cur_fn, ax.c):
+    cr = if sm.einfo[ax.c].ty == T_U64: a64_reg.pinned_read(g, ax.c) else: 0
+    if cr == 0 { a64_expr.emit_coerce(g, ax.c, T_U64, 0) }
+    if lr != 0: g.a.sub(er, cr, lr) elif limm == 0: g.a.mov_reg(er, cr) else: g.a.sub_imm(er, cr, limm)
+    if lr != 0 { if esz == 1: g.a.add(pr, bp, lr) elif esz == 2: g.a.add_lsl(pr, bp, lr, 1) elif esz == 4: g.a.add_lsl(pr, bp, lr, 2) else: g.a.add_lsl(pr, bp, lr, 3) }
+    elif limm == 0: g.a.mov_reg(pr, bp)
+    else: g.a.add_sub_const(pr, bp, limm * esz, 16, false)
+    loaded = true
+ elif ax.kind == EK_IDENT && sm.einfo[st.a].rk == RK_LOCAL:
+  lid = sm.einfo[st.a].r1
+  if is_sp_param(g, lid) { ld_loc(g, pr, g.sp_ptr[lid], T_U64); ld_loc(g, er, g.sp_len[lid], T_U64); loaded = true }
+  elif ity.kind == K_PTR { ld_loc(g, 0, lid, it_ty); g.a.ldp_off(pr, er, 0, 0 as int); loaded = true }
+  elif ity.kind != K_ARRAY { ld64_fp(g, pr, g.loc_off[lid]); ld64_fp(g, er, g.loc_off[lid] + 8); loaded = true }
+ if !loaded:
+  if ity.kind == K_PTR { a64_expr.emit_val(g, st.a, 0); g.a.ldp_off(pr, er, 0, 0 as int) }
+  else:
+   islot = alloc_tmp_ty(g, it_ty); a64_expr.emit_val(g, st.a, islot)
+   if ity.kind == K_ARRAY { fp_addr(g, pr, islot); g.a.mov_imm64(er, ity.b) }
+   else { ld64_fp(g, pr, islot); ld64_fp(g, er, islot + 8) }
+ a64_stmt.push_loop(g)
+ j_empty = g.a.reserve()
+ if st.flag: g.a.movz(ir, 0, 0)
+ else:
+  if esz == 1: g.a.add(er, pr, er) elif esz == 2: g.a.add_lsl(er, pr, er, 1) elif esz == 4: g.a.add_lsl(er, pr, er, 2) else: g.a.add_lsl(er, pr, er, 3)
+ vr = g.loc_reg[si.var_id]; dst = if vr != 0: vr else: 0
+ s = if esz == 8: 3 elif esz == 4: 2 elif esz == 2: 1 else: 0
+ g.esp += 2; g.a.align16(); body = g.a.pos()
+ if st.flag: g.a.ldr_reg(dst, pr, ir, esz) else: g.a.emit((s << 30) | 0x38400400 | (esz << 12) | (pr << 5) | dst)
+ if sm.is_signed(si.var_ty) { if esz == 1: g.a.sxtb(dst, dst) elif esz == 2: g.a.sxth(dst, dst) elif esz == 4: g.a.sxtw(dst, dst) }
+ elif sm.tys[si.var_ty].kind == K_BOOL { g.a.cmp_imm(dst, 0); g.a.cset(dst, a64_asm.CC_NE) }
+ if vr == 0: st_fp_scalar(g, 0, g.loc_off[si.var_id], si.var_ty)
+ j_skip = g.brs.len
+ if st.b != NO { mf = g.tcur; a64_opt2.emit_br_list(g, st.b, false); g.tcur = mf }
+ a64_stmt.emit_block(g, st.c, st.d); a64_stmt.patch_cont(g)
+ if st.b != NO: a64_opt.patch_br_list_here(g, j_skip)
+ g.esp -= 2
+ if st.flag { g.a.add_imm(ir, ir, 1); g.a.cmp(ir, er); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int)) }
+ else { g.a.cmp(pr, er); g.a.b_cc(a64_asm.CC_NE, (body as int) - (g.a.pos() as int)) }
+ g.a.patch_cbz_here(j_empty, er); a64_stmt.pop_loop(g); true

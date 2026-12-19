@@ -1,0 +1,168 @@
+use crate::ast::{Expr, ExprId, FPart};
+use crate::lexer::{lex_at, TokKind};
+use crate::span::Span;
+
+use super::Parser;
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn ends_with_kw(s: &str, kw: &str) -> bool {
+    s.strip_suffix(kw).is_some_and(|pre| pre.bytes().last().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_'))
+}
+
+fn ends_with_catch_arm(pre: &str) -> bool {
+    let b = pre.as_bytes();
+    let mut i = b.len();
+    while i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') { i -= 1; }
+    if i == b.len() { return false; }
+    let before = pre[..i].trim_end();
+    before.strip_suffix('!').is_some_and(|r| !r.trim_end().is_empty()) || ends_with_kw(before, "catch")
+}
+
+fn is_ident_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
+
+fn parse_fmt_spec(sp: &str) -> u32 {
+    match sp {
+        "x" => u32::from(b'x'),
+        "c" => u32::from(b'c'),
+        "X" => 0x10000 | (2 << 8),
+        "b" => 0x10000 | (3 << 8),
+        _ => {
+            let Some(rest) = sp.strip_prefix('0') else { return 0x20000 };
+            let (digs, kind) = if let Some(d) = rest.strip_suffix('x') { (d, 1u32) }
+                else if let Some(d) = rest.strip_suffix('X') { (d, 2) }
+                else if let Some(d) = rest.strip_suffix('b') { (d, 3) }
+                else { (rest, 0) };
+            if digs.is_empty() || !digs.bytes().all(|b| b.is_ascii_digit()) { return 0x20000; }
+            match digs.parse::<u32>() {
+                Ok(w) if (1..=64).contains(&w) => 0x10000 | (kind << 8) | w,
+                _ => 0x20000,
+            }
+        }
+    }
+}
+
+fn split_fmt_spec(s: &str) -> (&str, u32) {
+    let b = s.as_bytes();
+    let (mut depth, mut q, mut last_colon, mut colon_cnt, mut has_match) = (0usize, 0u8, None, 0usize, false);
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if q != 0 {
+            if c == b'\\' && i + 1 < b.len() { i += 2; continue; }
+            if c == q { q = 0; }
+            i += 1; continue;
+        }
+        if depth == 0 && b[i..].starts_with(b"match")
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && b.get(i + 5).is_none_or(|&n| !is_ident_byte(n))
+        {
+            has_match = true;
+        }
+        match c {
+            b'"' | b'\'' => q = c,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => { last_colon = Some(i); colon_cnt += 1; }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !(has_match && colon_cnt >= 2) && let Some(colon) = last_colon {
+        let pre = s[..colon].trim();
+        let sp = &s[colon + 1..];
+        if !pre.is_empty() && !sp.is_empty() && sp.bytes().all(|c| c.is_ascii_alphanumeric())
+            && !ends_with_kw(pre, "else") && !ends_with_catch_arm(pre)
+        {
+            return (&s[..colon], parse_fmt_spec(sp));
+        }
+    }
+    (s, 0)
+}
+
+impl<'a> Parser<'a> {
+    pub(super) fn parse_fstr(&mut self, raw: &[u8], start: Span) -> ExprId {
+        let mut parts: Vec<FPart> = Vec::new();
+        let mut lit: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < raw.len() {
+            match raw[i] {
+                b'\\' if i + 1 < raw.len() => {
+                    i += 1;
+                    let esc = match raw[i] {
+                        b'n' => { i += 1; b'\n' }
+                        b'r' => { i += 1; b'\r' }
+                        b't' => { i += 1; b'\t' }
+                        b'0' => { i += 1; 0 }
+                        b'\\' => { i += 1; b'\\' }
+                        b'"' => { i += 1; b'"' }
+                        b'\'' => { i += 1; b'\'' }
+                        b'x' if i + 2 < raw.len() => {
+                            if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                                i += 3; (hi << 4) | lo
+                            } else {
+                                self.diags.error("E003", start, "invalid \\x escape in f-string");
+                                i += 1; b'x'
+                            }
+                        }
+                        c => { self.diags.error("E003", start, format!("unknown escape '\\{}' in f-string", c as char)); i += 1; c }
+                    };
+                    lit.push(esc);
+                }
+                b'{' if i + 1 < raw.len() && raw[i + 1] == b'{' => { lit.push(b'{'); i += 2; }
+                b'}' if i + 1 < raw.len() && raw[i + 1] == b'}' => { lit.push(b'}'); i += 2; }
+                b'}' => { self.diags.error("E010", start, "unmatched '}' in f-string"); i += 1; }
+                b'{' => {
+                    if !lit.is_empty() { parts.push(FPart::Lit(std::mem::take(&mut lit))); }
+                    i += 1;
+                    let es = i;
+                    let (mut depth, mut q) = (1usize, 0u8);
+                    while i < raw.len() && depth > 0 {
+                        let c = raw[i];
+                        if q != 0 {
+                            if c == b'\\' && i + 1 < raw.len() { i += 2; continue; }
+                            if c == q { q = 0; }
+                            i += 1; continue;
+                        }
+                        match c {
+                            b'"' | b'\'' => q = c,
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth > 0 { i += 1; }
+                    }
+                    if depth != 0 { self.diags.error("E010", start, "unterminated '{' in f-string"); break; }
+                    let body = std::str::from_utf8(&raw[es..i]).unwrap_or("");
+                    let inner = body.trim_start();
+                    let base = start.start as usize + 2 + es + (body.len() - inner.len());
+                    i += 1; // skip '}'
+                    if inner.is_empty() { self.diags.error("E018", start, "empty interpolation '{}' in f-string"); continue; }
+                    let (expr_src, spec) = split_fmt_spec(inner.trim_end());
+                    let toks = lex_at(start.file, expr_src, base, self.diags);
+                    let mut sub = Parser {
+                        tokens: &toks, pos: 0, prev_span: start,
+                        no_inline_catch: false, stop_at_as: false, in_call_arg: false, in_brace: false,
+                        pending_gt: false, type_arg_depth: 0, depth: self.depth + 1,
+                        arena: self.arena, diags: self.diags,
+                    };
+                    let eid = sub.parse_expr();
+                    if !matches!(sub.cur().kind, TokKind::Eof | TokKind::Newline) {
+                        sub.diags.error("E010", start, "unexpected trailing tokens in f-string interpolation");
+                    }
+                    parts.push(FPart::Expr(eid, spec));
+                }
+                b => { lit.push(b); i += 1; }
+            }
+        }
+        if !lit.is_empty() { parts.push(FPart::Lit(lit)); }
+        self.expr(Expr::FStr(parts), start)
+    }
+}

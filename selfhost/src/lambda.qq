@@ -1,0 +1,454 @@
+/// Lambdas, generic function/type refs, 2-pass generic inference, iface auto-mono, and `std/par` Send checks.
+
+import ast.*; import chk.*; import tys.*
+is_par_mod(ctx *Ctx, mi uint) bool: safety_util.std_short_name(ctx, mi) == "par"
+
+is_send_container(sm *Sema, ty uint) bool:
+ if ty == NO || ty == T_ERR: return false
+ t = sm.tys[ty]
+ if t.kind != K_STRUCT: return false
+ si = sm.structs[t.a]
+ if !si.is_mono: return false
+ nm = si.orig_name
+ if nm == "Chan" && si.orig_n == 1 && safety_util.is_sync_mod(sm.ctx, si.orig_mod): return true
+ is_par_mod(sm.ctx, si.orig_mod) && (nm == "Future" || nm == "Locked" || nm == "Shared" || nm == "SharedLock" || nm == "OneShot" || nm == "VoidJob" || nm == "FnJob" || nm == "JoinBox")
+
+send_container_all_send(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
+ si = sm.structs[sm.tys[ty].a]
+ for i..si.orig_n:
+  if !safety_util.is_send_ty(sm, sm.tids[si.orig_s + i], seen): return false
+ true
+
+send_container_escape(sm *Sema, ty uint) bool uses alloc:
+ si = sm.structs[sm.tys[ty].a]
+ for i..si.orig_n:
+  if safety_util.is_escape_ty0(sm, sm.tids[si.orig_s + i]): return true
+ false
+
+check_send_container(sc *safety_state.SCtx, ty, fi, ln, col uint) bool uses alloc mem io:
+ sm = sc.sm
+ if !is_send_container(sm, ty): return false
+ si = sm.structs[sm.tys[ty].a]
+ for i..si.orig_n:
+  et = sm.tids[si.orig_s + i]
+  if !safety_util.is_send_ty0(sm, et):
+   if safety_util.set_has_add(&sc.seen_e134, (fi << 36) ^ (ln << 12) ^ col):
+    p1 = trust { pool.join3(&sm.ctx.sp, "'", si.orig_name, "<") }
+    msg = trust { pool.join3(&sm.ctx.sp, p1, sm.fmt_ty(et), ">' requires a Send element type") }
+    err_code(sm.ctx, "E134", fi, ln, col, msg)
+   break
+ true
+
+check_par_call_send(sc *safety_state.SCtx, fid, fi, ln, col uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || sc.skip_send: return
+ sm = sc.sm; f = sm.fns[fid]
+ if !is_par_mod(sm.ctx, f.module) || f.sub_n == 0: return
+ bn = f.name
+ if p = str.index_of_byte(bn, '$'): bn = bn[0..p]
+ ok = bn == "go" || bn == "go_void" || bn == "pool_submit" || bn == "for_each" || bn == "map" || bn == "reduce" || bn == "join" || bn == "join2" || bn == "shared" || bn == "shared_lock" || bn == "locked" || bn == "oneshot"
+ if !ok: return
+ for i..f.sub_n:
+  bt = sm.substs[f.sub_s + i].ty
+  if !safety_util.is_send_ty0(sm, bt):
+   if safety_util.set_has_add(&sc.seen_e134, (fi << 36) ^ (ln << 12) ^ col):
+    p1 = trust { pool.join3(&sm.ctx.sp, "'par.", bn, "' requires a Send type argument, got '") }
+    msg = trust { pool.join3(&sm.ctx.sp, p1, sm.fmt_ty(bt), "'") }
+    err_code(sm.ctx, "E134", fi, ln, col, msg)
+   return
+
+ensure_iface_methods(sm *Sema, sid, iid, fi, ln, col uint) uses alloc mem io:
+ if sid >= sm.structs.len || !sm.structs[sid].is_mono: return
+ inf = sm.ifaces[iid]
+ for j..inf.im_n:
+  mn = sm.imethods[inf.im_s + j].name; kb byte[128]
+  if !sm.method_map.has(pool.key_mi_buf(kb, sid, mn, &sm.ctx.sp)):
+   _=mono.lookup_method(sm, sid, mn, vec.new<uint>(), fi, ln, col, false)
+
+try_inst_gen_enum(fc *FnCtx, base, tb, tc, fi, ln, col uint) uint uses alloc mem io:
+ sm = fc.sm; if sm.genum_map.len == 0: return NO
+ be = sm.ctx.exprs[base]; tmi = fc.module; nm = ""
+ if be.kind == EK_IDENT:
+  nm = be.s; kb byte[128]
+  if !sm.genum_map.has(pool.key_mi_buf(kb, fc.module, nm, &sm.ctx.sp)):
+   itmi = imports.resolve_imported(sm, fc.module, nm, imports.PK_GTYPE, fi, ln, col, false)
+   if itmi == imports.IMP_AMBIG: return NO
+   if itmi != NO: tmi = itmi
+   else { ptmi = imports.resolve_prelude(sm, fc.module, nm, imports.PK_GTYPE); if ptmi != NO { tmi = ptmi } else { return NO } }
+ elif be.kind == EK_FIELD { tmi = cexpr.as_mod_prefix(fc, be.a); if tmi == NO { return NO }; nm = be.s }
+ else: return NO
+ if !sm.genum_map.has(pool.key_mi(&sm.ctx.sp, tmi, nm)): return NO
+ rargs = vec.with_cap<uint>(tc)
+ for i..tc: rargs.push(mono.resolve_ty(sm, fc.module, sm.ctx.ids[tb + i], fc.sub_s, fc.sub_n, fi, ln, col, fc.report))
+ mono.check_priv(sm, fc.module, tmi, nm, fi, ln, col, fc.report)
+ mono.inst_enum(sm, tmi, nm, rargs, fi, ln, col, fc.report)
+
+resolve_generic_type_node(fc *FnCtx, ex Expr) uint uses alloc mem io:
+ sm = fc.sm; be = sm.ctx.exprs[ex.a]; tmi = fc.module; nm = ""
+ if be.kind == EK_IDENT:
+  nm = be.s; kb byte[128]
+  lk = pool.key_mi_buf(kb, fc.module, nm, &sm.ctx.sp)
+  if !sm.gstruct_map.has(lk) && !sm.genum_map.has(lk):
+   itmi = imports.resolve_imported(sm, fc.module, nm, imports.PK_GTYPE, ex.file, ex.line, ex.col, false)
+   if itmi == imports.IMP_AMBIG: return NO
+   if itmi != NO: tmi = itmi
+   else:
+    ptmi = imports.resolve_prelude(sm, fc.module, nm, imports.PK_GTYPE)
+    if ptmi != NO: tmi = ptmi
+ elif be.kind == EK_FIELD:
+  tmi = cexpr.as_mod_prefix(fc, be.a)
+  if tmi == NO: return NO
+  nm = be.s
+ else: return NO
+ rargs = vec.with_cap<uint>(ex.c)
+ for i..ex.c:
+  rargs.push(mono.resolve_ty(sm, fc.module, sm.ctx.ids[ex.b + i], fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report))
+ gk = pool.key_mi(&sm.ctx.sp, tmi, nm)
+ if sm.gstruct_map.has(gk):
+  mono.check_priv(sm, fc.module, tmi, nm, ex.file, ex.line, ex.col, fc.report)
+  sid = mono.inst_struct(sm, tmi, nm, rargs, ex.file, ex.line, ex.col, fc.report)
+  return if sid == NO: T_ERR else: sm.mk_struct(sid)
+ if sm.genum_map.has(gk):
+  mono.check_priv(sm, fc.module, tmi, nm, ex.file, ex.line, ex.col, fc.report)
+  eid = mono.inst_enum(sm, tmi, nm, rargs, ex.file, ex.line, ex.col, fc.report)
+  return if eid == NO: T_ERR else: sm.mk_enum(eid)
+ rargs.close()
+ NO
+
+check_generic_ref(fc *FnCtx, id uint, ex Expr, as_cal bool) uint uses alloc mem io:
+ sm = fc.sm; be = sm.ctx.exprs[ex.a]; tmi = NO; nm = ""
+ if be.kind == EK_IDENT:
+  kb byte[128]
+  if sm.gfn_map.has(pool.key_mi_buf(kb, fc.module, be.s, &sm.ctx.sp)) { tmi = fc.module; nm = be.s }
+  else:
+   gtmi = imports.resolve_imported(sm, fc.module, be.s, imports.PK_GFN, be.file, be.line, be.col, fc.report)
+   if gtmi < imports.IMP_AMBIG { tmi = gtmi; nm = be.s }
+ elif be.kind == EK_FIELD:
+  mt = cexpr.as_mod_prefix(fc, be.a); kb byte[128]
+  if mt != NO && sm.gfn_map.has(pool.key_mi_buf(kb, mt, be.s, &sm.ctx.sp)) { tmi = mt; nm = be.s }
+ if tmi == NO:
+  if fc.report: err_code(sm.ctx, "E108", ex.file, ex.line, ex.col, "generic type arguments require a generic function or type")
+  return T_ERR
+ mono.check_priv(sm, fc.module, tmi, nm, ex.file, ex.line, ex.col, fc.report)
+ targs = vec.with_cap<uint>(ex.c)
+ for i..ex.c:
+  targs.push(mono.resolve_ty(sm, fc.module, sm.ctx.ids[ex.b + i], fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report))
+ fid = ccall.inst_fn_c(fc, tmi, nm, targs, ex.file, ex.line, ex.col)
+ if fid == NO: return T_ERR
+ if as_cal:
+  fc.record_caller(fid); sm.einfo[id].rk = RK_FN; sm.einfo[id].r1 = fid
+  return sm.fns[fid].ret
+ fc.record_call(fid)
+ f = sm.fns[fid]; fc.eff |= safety_util.fn_eff(f)
+ if fc.report && (f.fallible || f.err_n > 0):
+  err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot convert fallible function to function pointer")
+ sm.einfo[id].rk = RK_FNVAL; sm.einfo[id].r1 = fid
+ cexpr.fn_ptr_ty(sm, fid)
+
+lam_fctx(sm *Sema, fid, mi, ss, sn uint, in_pr bool) FnCtx uses alloc mem:
+ FnCtx{=sm fn_id=fid module=mi recv=NO sub_s=ss sub_n=sn scopes=vec.with_cap<ScopeVar>(8) inf_ret=T_VOID in_probe=in_pr ret_lid=NO cg_seen=map.u64_new() eff_seen=map.u64_new()}
+
+check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
+ sm = fc.sm; ep_s = 0; ep_n = 0; er = NO; has_clos = false; ee = 0; is_fp_exp = false
+ if exp != NO:
+  eu = sm.unwrap_opts(exp); et = sm.tys[eu]
+  if et.kind == K_FNPTR { ep_s = et.a; ep_n = et.b; is_fp_exp = true; if et.c != NO && et.c != T_ERR { er = et.c } }
+  elif et.kind == K_CLOSURE { ep_s = et.a; ep_n = et.b; has_clos = true; ee = clos_eff(et); rt0 = clos_ret(et); if rt0 != NO && rt0 != T_ERR { er = rt0 } }
+ ptys = vec.with_cap<uint>(ex.b); missing = false
+ for i..ex.b:
+  lp = sm.ctx.lam_params[ex.a + i]; pt = T_ERR
+  if lp.ty != NO:
+   pt = mono.resolve_ty(sm, fc.module, lp.ty, fc.sub_s, fc.sub_n, ex.file, lp.line, lp.col, fc.report)
+  elif i < ep_n && sm.tids[ep_s + i] != NO && sm.tids[ep_s + i] != T_ERR:
+   pt = sm.tids[ep_s + i]
+  else:
+   missing = true
+   if fc.report: err_code(sm.ctx, "E116", ex.file, lp.line, lp.col, pool.join3(&sm.ctx.sp, "cannot infer type for lambda parameter '", lp.name, "'; add a type annotation"))
+  ptys.push(pt)
+ if missing { ptys.close(); return T_ERR }
+ if !is_fp_exp:
+  caps = closure.find_captures(fc, ex)
+  if has_clos || caps.len > 0: return closure.check_closure_lambda(fc, id, ex, ptys, caps, er, has_clos, ee)
+  caps.close()
+ if fc.in_probe:
+  lctx = lam_fctx(sm, NO, fc.module, fc.sub_s, fc.sub_n, true)
+  for i..ex.b { _=lctx.define(sm.ctx.lam_params[ex.a + i].name, ptys[i]) }
+  bt = check_block(&lctx, ex.c, ex.d, er)
+  rty = if er != NO: er else: bt
+  lctx.close()
+  ps = sm.push_tids(&ptys); pn = ptys.len; ptys.close()
+  return sm.mk_fnptr(ps, pn, rty)
+ fid = NO
+ if ex_f = sm.lam_map.get(id):
+  fid = ex_f; f0 = sm.fns[fid]
+  for i..ex.b { if i < f0.par_n && sm.fparams[f0.par_s + i].ty != ptys[i] { sm.fparams[f0.par_s + i].ty = ptys[i] } }
+ else:
+  fid = sm.fns.len; nm = pool.join_u(&sm.ctx.sp, "__lam_", fid); ps = sm.fparams.len
+  for i..ex.b { sm.fparams.push(FnParam{name=sm.ctx.lam_params[ex.a + i].name ty=ptys[i]}) }
+  sm.fns.push(FnInfo{module=fc.module file=ex.file line=ex.line col=ex.col recv=NO name=nm par_s=ps par_n=ex.b ret=if er != NO: er else: T_VOID ret_inf=er == NO is_priv=true sub_s=fc.sub_s sub_n=fc.sub_n body_s=ex.c body_n=ex.d ret_lid=NO})
+  sm.lam_map.set(id, fid)
+  lctx = lam_fctx(sm, fid, fc.module, fc.sub_s, fc.sub_n, false); lctx.in_inf_ret_tail = er == NO
+  for i..ex.b { _=lctx.define(sm.ctx.lam_params[ex.a + i].name, ptys[i]) }
+  bt = check_block(&lctx, ex.c, ex.d, er)
+  rty = if er != NO: er elif lctx.has_inf: (if bt != T_VOID && bt != T_ERR: sm.unify(lctx.inf_ret, bt) else: lctx.inf_ret) else: bt
+  sm.fns[fid].ret = rty; sm.fns[fid].inf_eff = lctx.eff
+  lctx.close()
+ ptys.close()
+ fc.record_call(fid)
+ f = sm.fns[fid]; fc.eff |= safety_util.fn_eff(f)
+ if fc.report && (f.fallible || f.err_n > 0):
+  err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot convert fallible lambda to function pointer")
+ sm.einfo[id].rk = RK_FNVAL; sm.einfo[id].r1 = fid
+ cexpr.fn_ptr_ty(sm, fid)
+
+_unify_tp(sm *Sema, te_id, at, tp_s, tp_n uint, out *Vec<uint>):
+ if at == NO || at == T_ERR: return
+ te = sm.ctx.tys[te_id]; ty = sm.tys[at]
+ if te.kind == TE_NAMED:
+  for i..tp_n { if sm.ctx.strs[tp_s + i] == te.s && out[i] == NO { out[i] = at } }
+ elif te.kind == TE_PTR && ty.kind == K_PTR: _unify_tp(sm, te.a, ty.a, tp_s, tp_n, out)
+ elif te.kind == TE_SLICE && ty.kind == K_SLICE: _unify_tp(sm, te.a, ty.a, tp_s, tp_n, out)
+ elif te.kind == TE_OPT && ty.kind == K_OPT: _unify_tp(sm, te.a, ty.a, tp_s, tp_n, out)
+ elif te.kind == TE_ARRAY && ty.kind == K_ARRAY: _unify_tp(sm, te.a, ty.a, tp_s, tp_n, out)
+ elif (te.kind == TE_FNPTR && ty.kind == K_FNPTR) || (te.kind == TE_CLOSURE && ty.kind == K_CLOSURE):
+  n = if te.b < ty.b: te.b else: ty.b
+  for i..n: _unify_tp(sm, sm.ctx.ids[te.a + i], sm.tids[ty.a + i], tp_s, tp_n, out)
+  if te.c != NO: _unify_tp(sm, te.c, if ty.kind == K_CLOSURE: clos_ret(ty) else: ty.c, tp_s, tp_n, out)
+ elif te.kind == TE_GENERIC && ty.kind == K_STRUCT:
+  si = sm.structs[ty.a]
+  if si.is_mono && si.orig_name == te.s2:
+   n = if te.b < si.orig_n: te.b else: si.orig_n
+   for i..n: _unify_tp(sm, sm.ctx.ids[te.a + i], sm.tids[si.orig_s + i], tp_s, tp_n, out)
+ elif te.kind == TE_GENERIC && ty.kind == K_ENUM:
+  ei = sm.enums[ty.a]
+  if ei.is_mono && ei.orig_name == te.s2:
+   n = if te.b < ei.orig_n: te.b else: ei.orig_n
+   for i..n: _unify_tp(sm, sm.ctx.ids[te.a + i], sm.tids[ei.orig_s + i], tp_s, tp_n, out)
+ elif te.kind == TE_TUPLE && ty.kind == K_STRUCT:
+  si = sm.structs[ty.a]
+  if str.starts_with(si.name, "__tup$") && te.b == si.f_n:
+   for i..te.b: _unify_tp(sm, sm.ctx.ids[te.a + i], sm.sfields[si.f_s + i].ty, tp_s, tp_n, out)
+
+_try_subst_hint(fc *FnCtx, te_id, tp_s, tp_n uint, targs *Vec<uint>, fi, ln, col uint) uint uses alloc mem io:
+ sm = fc.sm; te = sm.ctx.tys[te_id]
+ if te.kind == TE_NAMED:
+  for i..tp_n:
+   if sm.ctx.strs[tp_s + i] == te.s: return if targs[i] != NO: targs[i] else: T_ERR
+  return mono.resolve_ty(sm, fc.module, te_id, fc.sub_s, fc.sub_n, fi, ln, col, false)
+ if te.kind == TE_PTR:
+  it = _try_subst_hint(fc, te.a, tp_s, tp_n, targs, fi, ln, col)
+  return if it == T_ERR: T_ERR else: sm.mk_ptr(te.flag, it)
+ if te.kind == TE_SLICE:
+  it = _try_subst_hint(fc, te.a, tp_s, tp_n, targs, fi, ln, col)
+  return if it == T_ERR: T_ERR else: sm.mk_slice(it)
+ if te.kind == TE_OPT:
+  it = _try_subst_hint(fc, te.a, tp_s, tp_n, targs, fi, ln, col)
+  return if it == T_ERR: T_ERR else: sm.mk_opt(it)
+ if te.kind == TE_TUPLE:
+  es = vec.with_cap<uint>(te.b)
+  for i..te.b:
+   et = _try_subst_hint(fc, sm.ctx.ids[te.a + i], tp_s, tp_n, targs, fi, ln, col)
+   if et == T_ERR { es.close(); return T_ERR }
+   es.push(et)
+  r = intern_tuple(sm, es); return r
+ mono.resolve_ty(sm, fc.module, te_id, fc.sub_s, fc.sub_n, fi, ln, col, false)
+
+_resolve_fnptr_hint(fc *FnCtx, te_id, tp_s, tp_n uint, targs *Vec<uint>, fi, ln, col uint) uint uses alloc mem io:
+ sm = fc.sm; te = sm.ctx.tys[te_id]
+ if te.kind != TE_FNPTR && te.kind != TE_CLOSURE: return NO
+ ps = vec.with_cap<uint>(te.b)
+ for i..te.b: ps.push(_try_subst_hint(fc, sm.ctx.ids[te.a + i], tp_s, tp_n, targs, fi, ln, col))
+ p_s = sm.push_tids(&ps); p_n = ps.len; ps.close()
+ rt = if te.c == NO: T_VOID else: _try_subst_hint(fc, te.c, tp_s, tp_n, targs, fi, ln, col)
+ if te.kind == TE_CLOSURE: sm.mk_closure(p_s, p_n, rt, closure.parse_eff_str(te.s)) else: sm.mk_fnptr(p_s, p_n, rt)
+
+_arg_param_idx(ctx *Ctx, fd *FnDecl, ca CallArg, i uint) uint:
+ if ca.has_name:
+  for j..fd.par_n { if ctx.params[fd.par_s + j].name == ca.name { return j } }
+ i
+
+_infer_targs(fc *FnCtx, ex *Expr, fd *FnDecl, exp uint) Vec<uint> uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx; ts = fd.tp_s; tn = fd.tp_n
+ targs = vec.with_cap<uint>(tn); for _i..tn: targs.push(NO)
+ sr = fc.report; sp = fc.in_probe; se = fc.eff; srl = fc.raised.len; stn = fc.trust_n; sht = fc.has_trust
+ seh = if fc.fn_id != NO && fc.fn_id < fc.eff_head.len: fc.eff_head[fc.fn_id] else: NO
+ fc.report = false; fc.in_probe = true; has_lam = false
+ for i..ex.ival:
+  ca = ctx.cargs[ex.d + i]
+  if ctx.exprs[ca.val].kind == EK_LAMBDA { has_lam = true; continue }
+  at = cexpr.check_expr(fc, ca.val, NO)
+  pi = _arg_param_idx(ctx, fd, ca, i)
+  if pi < fd.par_n: _unify_tp(sm, ctx.params[fd.par_s + pi].ty, at, ts, tn, &targs)
+ if fd.ret != NO && exp != NO: _unify_tp(sm, fd.ret, exp, ts, tn, &targs)
+ if has_lam:
+  for i..ex.ival:
+   ca = ctx.cargs[ex.d + i]
+   if ctx.exprs[ca.val].kind != EK_LAMBDA: continue
+   pi = _arg_param_idx(ctx, fd, ca, i)
+   hint = if pi < fd.par_n: _resolve_fnptr_hint(fc, ctx.params[fd.par_s + pi].ty, ts, tn, &targs, ex.file, ex.line, ex.col) else: NO
+   at = cexpr.check_expr(fc, ca.val, hint)
+   if pi < fd.par_n: _unify_tp(sm, ctx.params[fd.par_s + pi].ty, at, ts, tn, &targs)
+ fc.report = sr; fc.in_probe = sp; fc.eff = se; fc.raised.len = srl; fc.trust_n = stn; fc.has_trust = sht
+ if fc.fn_id != NO && fc.fn_id < fc.eff_head.len: fc.eff_head[fc.fn_id] = seh
+ for i..tn { if targs[i] == NO: targs[i] = T_U64 }
+ targs
+
+infer_gen_call(fc *FnCtx, id uint, ex Expr, tmi uint, nm str, exp uint) uint uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx; kb byte[128]
+ tidx = sm.gfn_map.get(pool.key_mi_buf(kb, tmi, nm, &ctx.sp)) ?? 0
+ fd = ctx.fndecls[ctx.decls[sm.gfns[tidx].decl_idx].a]
+ targs = _infer_targs(fc, &ex, &fd, exp)
+ fid = ccall.inst_fn_c(fc, tmi, nm, targs, ex.file, ex.line, ex.col)
+ if fid == NO { for i..ex.ival { _=cexpr.check_expr(fc, ctx.cargs[ex.d + i].val, NO) }; return T_ERR }
+ sm.einfo[ex.a].rk = RK_FN; sm.einfo[ex.a].r1 = fid
+ ccall.finish_fn_call(fc, id, ex, fid)
+
+intern_tuple(sm *Sema, elems_in Vec<uint>) uint uses alloc mem:
+ elems = elems_in
+ sb = str.buf_new(); sb.push("__tup$")
+ for i..elems.len { if i > 0: sb.push_byte('$'); sb.push_u64(elems[i]) }
+ k = sm.ctx.sp.take(&sb)
+ sid = sm.tup_map.get(k) ?? NO
+ if sid == NO:
+  fs = sm.sfields.len
+  for i..elems.len: sm.sfields.push(SField{name=pool.join_u(&sm.ctx.sp, "_", i) ty=elems[i]})
+  sid = sm.structs.len
+  sm.structs.push(SInfo{module=NO orig_mod=NO f_s=fs f_n=elems.len align=1 name=k})
+  sm.tup_map.set(k, sid)
+ // A forward-declared element can change layout while retaining its type ID.
+ fs = sm.structs[sid].f_s; off = 0; mal = 1
+ for i..elems.len:
+  et = elems[i]; fa = sm.ty_align(et)
+  if fa > mal: mal = fa
+  off = pool.align_u(off, fa)
+  sm.sfields[fs + i].off = off
+  off = safety_util.sat_add_sz(off, sm.ty_size(et))
+ elems.close()
+ sm.structs[sid].size = pool.align_u(off, mal); sm.structs[sid].align = mal
+ sm.mk_struct(sid)
+
+check_tuple_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint uses alloc mem io:
+ sm = fc.sm; es = vec.with_cap<uint>(ex.c); ord = vec.with_cap<uint>(ex.c)
+ has_et = ein != NO && sm.tys[ein].kind == K_STRUCT && str.starts_with(sm.structs[sm.tys[ein].a].name, "__tup$") && sm.structs[sm.tys[ein].a].f_n == ex.c
+ for i..ex.c:
+  lf = sm.ctx.lfields[ex.b + i]
+  ef = if has_et: sm.sfields[sm.structs[sm.tys[ein].a].f_s + i].ty else: NO
+  vt = cexpr.check_expr(fc, lf.val, ef)
+  if ef != NO { _=ccall.check_iface_box(fc, lf.val, vt, ef, ex.file, lf.line, lf.col); es.push(ef) }
+  else: es.push(if vt == T_ERR: T_U64 else: vt)
+  ord.push(i)
+ st = intern_tuple(sm, es)
+ os = sm.push_tids(&ord); sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = ord.len; ord.close()
+ st
+
+check_unpack(fc *FnCtx, sid uint, st Stmt) uses alloc mem io:
+ sm = fc.sm; vt = cexpr.check_expr(fc, st.c, NO)
+ sm.sinfo[sid].var_ty = vt; sm.sinfo[sid].var_id = NO; sm.sinfo[sid].extra = 0; sm.sinfo[sid].var2_id = 0; sm.sinfo[sid].is_new = false
+ if vt == T_ERR || vt == NO: return
+ t = sm.tys[vt]
+ if t.kind != K_STRUCT || !str.starts_with(sm.structs[t.a].name, "__tup$"):
+  if fc.report { msg = trust { pool.join3(&sm.ctx.sp, "cannot unpack non-tuple value of type '", sm.fmt_ty(vt), "'") }; err_code(sm.ctx, "E116", st.file, st.line, st.col, msg) }
+  return
+ si = sm.structs[t.a]
+ if si.f_n != st.b:
+  if fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, "tuple unpack arity mismatch")
+  return
+ lids = vec.with_cap<uint>(st.b); nmask = 0
+ for i..st.b:
+  nm = sm.ctx.strs[st.a + i]; ft = sm.sfields[si.f_s + i].ty
+  if nm == "_": lids.push(NO)
+  else:
+   idx = fc.lookup(nm)
+   if idx != NO:
+    sv = fc.scopes[idx]
+    if sv.is_const && fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, pool.join3(&sm.ctx.sp, "cannot assign to immutable binding '", nm, "'"))
+    if fc.report && ft != T_ERR && sv.ty != T_ERR && !sm.can_widen(ft, sv.ty):
+     msg = trust { p1 = pool.join3(&sm.ctx.sp, "type mismatch: expected '", sm.fmt_ty(sv.ty), "', got '"); pool.join3(&sm.ctx.sp, p1, sm.fmt_ty(ft), "'") }
+     err_code(sm.ctx, "E116", st.file, st.line, st.col, msg)
+    lids.push(sv.lid)
+   else:
+    lid = fc.define(nm, ft); lids.push(lid)
+    if i < 64: nmask |= 1 << i
+ ls = sm.push_tids(&lids); lids.close()
+ sm.sinfo[sid].var_id = ls; sm.sinfo[sid].extra = st.b; sm.sinfo[sid].var2_id = nmask; sm.sinfo[sid].is_new = nmask != 0
+
+check_opt_try(fc *FnCtx, id uint, ex Expr, it uint) uint uses alloc mem io:
+ sm = fc.sm
+ if fc.report && fc.fn_id != NO:
+  f = sm.fns[fc.fn_id]
+  if !f.ret_inf && !sm.is_opt(f.ret) && f.ret != T_ERR:
+   err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "'?' on optional value requires enclosing function to return an optional '?T' type")
+ sm.einfo[id].rk = RK_OPT_TRY; sm.einfo[id].r1 = it
+ sm.unwrap_opt(it)
+
+has_gen_method(sm *Sema, rid uint, nm str) bool uses alloc mem:
+ is_e = rid >= RECV_ENUM
+ is_m = if is_e: sm.enums[rid - RECV_ENUM].is_mono else: sm.structs[rid].is_mono
+ tmi = if is_e: (if is_m: sm.enums[rid - RECV_ENUM].orig_mod else: sm.enums[rid - RECV_ENUM].module) else: (if is_m: sm.structs[rid].orig_mod else: sm.structs[rid].module)
+ tnm = if is_e: (if is_m: sm.enums[rid - RECV_ENUM].orig_name else: sm.enums[rid - RECV_ENUM].name) else: (if is_m: sm.structs[rid].orig_name else: sm.structs[rid].name)
+ tidx = sm.gmethod_map.get(trust { pool.key_mi2(&sm.ctx.sp, tmi, tnm, nm) }) ?? NO
+ tidx != NO && sm.ctx.fndecls[sm.ctx.decls[sm.gmethods[tidx].decl_idx].a].tp_n > 0
+
+try_infer_method_call(fc *FnCtx, id uint, ex Expr, rid uint, is_self bool, nm str, exp uint) uint uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx
+ if sm.gmethod_map.len == 0: return NO
+ is_e = rid >= RECV_ENUM
+ tmi = if is_e: (if sm.enums[rid - RECV_ENUM].is_mono: sm.enums[rid - RECV_ENUM].orig_mod else: sm.enums[rid - RECV_ENUM].module) else: (if sm.structs[rid].is_mono: sm.structs[rid].orig_mod else: sm.structs[rid].module)
+ tnm = if is_e: (if sm.enums[rid - RECV_ENUM].is_mono: sm.enums[rid - RECV_ENUM].orig_name else: sm.enums[rid - RECV_ENUM].name) else: (if sm.structs[rid].is_mono: sm.structs[rid].orig_name else: sm.structs[rid].name)
+ gk = trust { pool.key_mi2(&ctx.sp, tmi, tnm, nm) }
+ tidx = sm.gmethod_map.get(gk) ?? NO
+ if tidx == NO: return NO
+ fd = ctx.fndecls[ctx.decls[sm.gmethods[tidx].decl_idx].a]
+ if fd.tp_n == 0: return NO
+ os = fc.sub_s; on = fc.sub_n
+ fc.sub_s = sm.substs.len; fc.sub_n = 0
+ is_m = if is_e: sm.enums[rid - RECV_ENUM].is_mono else: sm.structs[rid].is_mono
+ if is_m && fd.rtp_n > 0:
+  orig_s = if is_e: sm.enums[rid - RECV_ENUM].orig_s else: sm.structs[rid].orig_s
+  orig_n = if is_e: sm.enums[rid - RECV_ENUM].orig_n else: sm.structs[rid].orig_n
+  for i..fd.rtp_n { sm.substs.push(Subst{name=ctx.strs[fd.rtp_s + i] ty=if i < orig_n: sm.tids[orig_s + i] else: T_ERR}) }
+  fc.sub_n = fd.rtp_n
+ elif is_m:
+  di = if is_e: sm.enums[rid - RECV_ENUM].decl_idx else: sm.structs[rid].decl_idx
+  fc.sub_s = if is_e: sm.enums[rid - RECV_ENUM].sub_s else: sm.structs[rid].sub_s
+  fc.sub_n = ctx.decls[di].b
+ targs = _infer_targs(fc, &ex, &fd, exp)
+ fc.sub_s = os; fc.sub_n = on
+ mfid = ccall.lookup_method_c(fc, rid, nm, targs, ex.file, ex.line, ex.col)
+ if mfid == NO { for i..ex.ival { _=cexpr.check_expr(fc, ctx.cargs[ex.d + i].val, NO) }; return T_ERR }
+ if !is_self: safety_chk.check_std_field_write(fc, ctx.exprs[ex.a].a)
+ mono.check_priv(sm, fc.module, tmi, nm, ex.file, ex.line, ex.col, fc.report)
+ sm.einfo[ex.a].rk = RK_METHOD; sm.einfo[ex.a].r1 = mfid; sm.einfo[ex.a].r2 = if is_self: 1 else: 0
+ ccall.finish_fn_call(fc, id, ex, mfid)
+
+lookup_close_fn(fc *FnCtx, ty, fi, ln, col uint) uint uses alloc mem io:
+ sm = fc.sm
+ if ty == NO || ty == T_ERR: return NO
+ t = sm.tys[ty]; rid = NO
+ if t.kind == K_STRUCT: rid = t.a
+ elif t.kind == K_ENUM: rid = RECV_ENUM | t.a
+ else: return NO
+ kb byte[128]
+ cf = sm.method_map.get(pool.key_mi_buf(kb, rid, "close", &sm.ctx.sp)) ?? ccall.lookup_method_c(fc, rid, "close", vec.new<uint>(), fi, ln, col)
+ if cf != NO && sm.fns[cf].par_n == 0: cf else: NO
+
+apply_close(fc *FnCtx,cf,fi,ln,col uint,drop bool) uses alloc mem io:
+ if fc.report && (fc.sm.fns[cf].fallible || fc.sm.fns[cf].err_n != 0):
+  err_code(fc.sm.ctx,"E116",fi,ln,col,"automatic cleanup requires an infallible 'close()'")
+ fc.record_call(cf,drop)
+ safety_util.apply_effects(fc,cf,drop)
+
+check_drop_val(fc *FnCtx, id uint, ex Expr) uint uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx; cf = NO
+ if fc.report && ex.ival != 1: err_code(ctx, "E111", ex.file, ex.line, ex.col, "wrong argument count for 'drop_val'")
+ if ex.ival > 0:
+  a0 = ctx.cargs[ex.d].val; e0 = ctx.exprs[a0]; pt = cexpr.check_expr(fc, a0, NO)
+  if pt != T_ERR && pt != NO:
+   t = sm.tys[pt]
+   if t.kind == K_PTR && t.flag { if fc.report: err_code(ctx, "E114", e0.file, e0.line, e0.col, "'drop_val' requires a mutable pointer") }
+   elif t.kind == K_PTR:
+    cf = lookup_close_fn(fc, t.a, ex.file, ex.line, ex.col)
+    if cf != NO: apply_close(fc,cf,ex.file,ex.line,ex.col,true)
+   elif fc.report: err_code(ctx, "E116", e0.file, e0.line, e0.col, "'drop_val' expects '*T'")
+ for i in 1..ex.ival: _=cexpr.check_expr(fc, ctx.cargs[ex.d + i].val, NO)
+ sm.einfo[ex.a].r2 = cf; sm.einfo[id].r2 = cf
+ T_VOID

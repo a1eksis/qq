@@ -1,0 +1,68 @@
+/// Granlund-Montgomery constant-divisor reciprocal multiplication (Hacker's Delight Ch. 10).
+/// Pure 64-bit overflow-free recurrence (no u128). Replaces slow `udiv`/`sdiv` with `umulh`/`smulh`.
+
+struct MagicU:
+ ok, add bool
+ magic, shift uint
+
+struct MagicI:
+ ok bool
+ magic int
+ shift uint
+
+/// Unsigned 64-bit magic multiplier for `d >= 2` (returns `ok=false` for 0, 1, or powers of two).
+magic_u64(d uint) MagicU uses div:
+ if d <= 1 || (d & (d - 1)) == 0: return MagicU{}
+ two63 = (1 as uint) << 63
+ nc = 0xffff_ffff_ffff_ffff - ((0 - d) % d)
+ q1 = two63 / nc
+ r1 = two63 - q1 * nc
+ q2 = (two63 - 1) / d
+ r2 = (two63 - 1) - q2 * d
+ p = 63
+ add = false
+ while true:
+  p++
+  if r1 >= nc - r1 { q1 = q1 * 2 + 1; r1 = r1 * 2 - nc } else { q1 = q1 * 2; r1 = r1 * 2 }
+  if r2 + 1 >= d - r2:
+   if q2 >= two63 - 1: add = true
+   q2 = q2 * 2 + 1
+   r2 = r2 * 2 + 1 - d
+  else:
+   if q2 >= two63: add = true
+   q2 = q2 * 2
+   r2 = r2 * 2 + 1
+  delta = d - 1 - r2
+  if p >= 64 && !(p < 128 && (q1 < delta || (q1 == delta && r1 == 0))):
+   sh = if add: p - 65 else: p - 64
+   return MagicU{ok=true add=add magic=q2 + 1 shift=sh}
+ MagicU{}
+
+/// Signed 64-bit magic multiplier for `|d| >= 2` (non-power-of-two, excluding `i64::MIN`).
+magic_i64(d int) MagicI uses div:
+ if d == (0 as int) || d == (1 as int) || d == (-1 as int): return MagicI{}
+ two63 = (1 as uint) << 63
+ du = d as uint
+ if du == two63: return MagicI{}
+ ad = if d < (0 as int): 0 - du else: du
+ if (ad & (ad - 1)) == 0: return MagicI{}
+ t = two63 + (du >> 63)
+ anc = t - 1 - (t % ad)
+ q1 = two63 / anc
+ r1 = two63 - q1 * anc
+ q2 = two63 / ad
+ r2 = two63 - q2 * ad
+ p = 63
+ while true:
+  p++
+  q1 *= 2; r1 *= 2
+  if r1 >= anc { q1++; r1 -= anc }
+  q2 *= 2; r2 *= 2
+  if r2 >= ad { q2++; r2 -= ad }
+  delta = ad - r2
+  if !(p < 127 && (q1 < delta || (q1 == delta && r1 == 0))):
+   if p >= 127: return MagicI{}
+   m = (q2 + 1) as int
+   if d < (0 as int): m = (0 as int) - m
+   return MagicI{ok=true magic=m shift=p - 64}
+ MagicI{}

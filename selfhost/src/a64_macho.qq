@@ -1,0 +1,237 @@
+/// Standalone macOS ARM64 PIE Mach-O builder with LC_DYLD_CHAINED_FIXUPS and ad-hoc SHA-256 signature.
+
+import a64_asm.*
+PAGE = 0x4000
+TEXT_VMADDR = 0x100000000
+
+MH_MAGIC_64 = 0xfeedfacf
+CPU_TYPE_ARM64 = 0x0100000c
+MH_FLAGS = 0x00200085
+
+LC_SYMTAB = 0x02; LC_DYSYMTAB = 0x0b; LC_LOAD_DYLIB = 0x0c; LC_LOAD_DYLINKER = 0x0e
+LC_SEGMENT_64 = 0x19; LC_UUID = 0x1b; LC_CODE_SIGNATURE = 0x1d; LC_BUILD_VERSION = 0x32
+LC_MAIN = 0x80000028; LC_DYLD_CHAINED_FIXUPS = 0x80000034
+
+PROT_R = 1; PROT_RW = 3; PROT_RX = 5; SG_READ_ONLY = 0x10
+S_ZEROFILL = 0x1; S_NON_LAZY_PTRS = 0x6; S_SYMBOL_STUBS = 0x8; S_ATTR_CODE = 0x80000400
+CS_PAGE_SHIFT = 14
+
+struct MachoLayout:
+ code_off, stubs_off, ro_off, text_size, dc_off, dc_size, data_vm, data_vmsize, le_vm, le_fileoff uint
+ has_imports, has_rodata bool
+
+compute_layout(code_len, n_imp, ro_len, data_sz uint) MachoLayout:
+ hi = n_imp > 0
+ hr = ro_len > 0
+ nts = 1 + (if hi: 1 else: 0) + (if hr: 1 else: 0)
+ dyld_len = align_up(12 + 14, 8)
+ lib_len = align_up(24 + 27, 8)
+ cmds_sz = 72 + (72 + 80 * nts) + (if hi: 152 + 16 else: 0) + 152 + 72 + 24 + 80 + dyld_len + 24 + 24 + 24 + lib_len + 16
+ code_off = align_up(32 + cmds_sz, 16)
+ stubs_off = align_up(code_off + code_len, 4)
+ ro_off = align_up(stubs_off + n_imp * 12, 16)
+ text_size = align_up(ro_off + ro_len, PAGE)
+ dc_off = text_size
+ dc_size = if hi: align_up(n_imp * 8, PAGE) else: 0
+ data_vm = TEXT_VMADDR + dc_off + dc_size
+ dsz = if data_sz < 16: 16 else: data_sz
+ data_vmsize = align_up(dsz, PAGE)
+ MachoLayout{
+  code_off=code_off stubs_off=stubs_off ro_off=ro_off text_size=text_size
+  dc_off=dc_off dc_size=dc_size data_vm=data_vm data_vmsize=data_vmsize
+  le_vm=data_vm + data_vmsize le_fileoff=dc_off + dc_size has_imports=hi has_rodata=hr
+ }
+
+_put16_str(b *Buf, s str):
+ n = if s.len < 16: s.len else: 16
+ for i..n: b.push_byte(s[i])
+ for _i..(16 - n): b.push_byte(0)
+
+_push_sect(b *Buf, sect, seg str, addr, sz, off, al, flags, r2 uint):
+ _put16_str(b, sect); _put16_str(b, seg)
+ put64(b, addr); put64(b, sz)
+ put32(b, off); put32(b, al); put32(b, 0); put32(b, 0)
+ put32(b, flags); put32(b, 0); put32(b, r2); put32(b, 0)
+
+_push_seg(cmds *Buf, nm str, vm, vmsz, foff, fsz, prot uint, sects *Buf, flags uint):
+ n = sects.len / 80
+ put32(cmds, LC_SEGMENT_64); put32(cmds, 72 + 80 * n)
+ _put16_str(cmds, nm)
+ put64(cmds, vm); put64(cmds, vmsz); put64(cmds, foff); put64(cmds, fsz)
+ put32(cmds, prot); put32(cmds, prot); put32(cmds, n); put32(cmds, flags)
+ if sects.len > 0: cmds.push(sects.as_str())
+
+_build_fixups(n_pages, seg_off uint, imps *Vec<str>) Buf:
+ seg_cnt = 5
+ got_seg = 2
+ sii_hdr = align_up(4 + 4 * seg_cnt, 8)
+ sii = str.buf_new()
+ put32(&sii, seg_cnt)
+ for i..seg_cnt: put32(&sii, if i == got_seg: sii_hdr else: 0)
+ pad_to(&sii, 8)
+ put32(&sii, align_up(22 + 2 * n_pages, 4))
+ put16(&sii, PAGE)
+ put16(&sii, 6)
+ put64(&sii, seg_off)
+ put32(&sii, 0)
+ put16(&sii, n_pages)
+ for _i..n_pages: put16(&sii, 0)
+ pad_to(&sii, 8)
+ spool = str.buf_new()
+ spool.push_byte(0)
+ itab = str.buf_with_cap(imps.len * 4)
+ for i..imps.len:
+  off = spool.len
+  spool.push(imps[i]); spool.push_byte(0)
+  put32(&itab, 1 | (off << 9))
+ imp_off = 0x20 + sii.len
+ sym_off = imp_off + itab.len
+ pad_to(&spool, 8)
+ out = str.buf_with_cap(sym_off + spool.len)
+ put32(&out, 0); put32(&out, 0x20); put32(&out, imp_off); put32(&out, sym_off)
+ put32(&out, imps.len); put32(&out, 1); put32(&out, 0); put32(&out, 0)
+ out.push(sii.as_str()); out.push(itab.as_str()); out.push(spool.as_str())
+ sii.close(); itab.close(); spool.close()
+ out
+
+_build_sig(payload const *byte, plen, exec_lim uint) Buf:
+ cpg = 1 << CS_PAGE_SHIFT
+ nslots = (plen + cpg - 1) >> CS_PAGE_SHIFT
+ hoff = 88 + 2 + 1
+ cd_len = hoff + nslots * 32
+ out = str.buf_with_cap(20 + cd_len)
+ put32_be(&out, 0xfade0cc0); put32_be(&out, 20 + cd_len)
+ put32_be(&out, 1); put32_be(&out, 0); put32_be(&out, 20)
+ put32_be(&out, 0xfade0c02); put32_be(&out, cd_len)
+ put32_be(&out, 0x20400); put32_be(&out, 0x20002)
+ put32_be(&out, hoff); put32_be(&out, 88)
+ put32_be(&out, 0); put32_be(&out, nslots); put32_be(&out, plen)
+ out.push_byte(32); out.push_byte(2); out.push_byte(0); out.push_byte(CS_PAGE_SHIFT as byte)
+ for _i..16: out.push_byte(0)
+ put64_be(&out, 0); put64_be(&out, 0)
+ put64_be(&out, exec_lim); put64_be(&out, 1)
+ out.push("qq"); out.push_byte(0)
+ for i..nslots:
+  s = i << CS_PAGE_SHIFT
+  ln = if s + cpg <= plen: cpg else: plen - s
+  crypto.sha256((payload as uint + s) as const *byte, ln, (out.ptr as uint + out.len) as *byte)
+  out.len += 32
+ out
+
+_put_at(base uint, end *uint, off uint, src const *byte, n uint):
+ if off > *end: memzero((base + *end) as *byte, off - *end)
+ if n > 0: memcpy((base + off) as *byte, src, n)
+ if off + n > *end: *end = off + n
+
+build_macho(l *MachoLayout, code_p const *byte, code_len uint, ro const *Buf, imps *Vec<str>, data_sz, entry_off uint) Buf uses alloc mem:
+ // 1. 12-byte ARM64 GOT stubs
+ stubs = str.buf_with_cap(imps.len * 12)
+ mask = ~(0xfff as uint)
+ for i..imps.len:
+  svm = TEXT_VMADDR + l.stubs_off + i * 12
+  gvm = TEXT_VMADDR + l.dc_off + i * 8
+  pages = (((gvm & mask) as int) - ((svm & mask) as int)) >> 12
+  put32(&stubs, encode_adrp(16, pages) as uint)
+  put32(&stubs, 0xf9400210 | (((gvm & 0xfff) / 8) << 10))
+  put32(&stubs, 0xd61f0200)
+ // 2. __got chained bind entries + fixups
+ got = str.buf_with_cap(imps.len * 8)
+ fixups = str.buf_new()
+ if l.has_imports:
+  per_p = PAGE / 8
+  np = l.dc_size / PAGE
+  for p..np:
+   first = p * per_p
+   last = (p + 1) * per_p
+   if last > imps.len: last = imps.len
+   for i in first..last:
+    nx = if i + 1 < last: 2 else: 0
+    put64(&got, (1 << 63) | (nx << 51) | (i & 0xffffff))
+  fixups.close()
+  fixups = _build_fixups(np, l.dc_off, imps)
+ le_pre = str.buf_with_cap(fixups.len + 16)
+ le_pre.push(fixups.as_str())
+ pad_to(&le_pre, 16)
+ cs_off = l.le_fileoff + le_pre.len
+ cpg = 1 << CS_PAGE_SHIFT
+ nslots = (cs_off + cpg - 1) / cpg
+ cs_sz = 20 + 88 + 3 + nslots * 32
+ le_fsz = le_pre.len + cs_sz
+ // 3. Load commands (LC_UUID placeholder filled below from page digests to avoid re-hashing whole image)
+ cmds = str.buf_with_cap(1280)
+ empty = str.buf_new()
+ ncmds = 0
+ _push_seg(&cmds, "__PAGEZERO", 0, TEXT_VMADDR, 0, 0, 0, &empty, 0); ncmds++
+ tsects = str.buf_with_cap(240)
+ _push_sect(&tsects, "__text", "__TEXT", TEXT_VMADDR + l.code_off, code_len, l.code_off, 2, S_ATTR_CODE, 0)
+ if l.has_imports: _push_sect(&tsects, "__stubs", "__TEXT", TEXT_VMADDR + l.stubs_off, stubs.len, l.stubs_off, 2, S_SYMBOL_STUBS | S_ATTR_CODE, 12)
+ if l.has_rodata: _push_sect(&tsects, "__const", "__TEXT", TEXT_VMADDR + l.ro_off, ro.len, l.ro_off, 4, 0, 0)
+ _push_seg(&cmds, "__TEXT", TEXT_VMADDR, l.text_size, 0, l.text_size, PROT_RX, &tsects, 0); ncmds++
+ tsects.close()
+ if l.has_imports:
+  gsect = str.buf_with_cap(80)
+  _push_sect(&gsect, "__got", "__DATA_CONST", TEXT_VMADDR + l.dc_off, got.len, l.dc_off, 3, S_NON_LAZY_PTRS, 0)
+  _push_seg(&cmds, "__DATA_CONST", TEXT_VMADDR + l.dc_off, l.dc_size, l.dc_off, l.dc_size, PROT_RW, &gsect, SG_READ_ONLY); ncmds++
+  gsect.close()
+ bsect = str.buf_with_cap(80)
+ dsz = if data_sz < 16: 16 else: data_sz
+ _push_sect(&bsect, "__bss", "__DATA", l.data_vm, dsz, 0, 4, S_ZEROFILL, 0)
+ _push_seg(&cmds, "__DATA", l.data_vm, l.data_vmsize, l.le_fileoff, 0, PROT_RW, &bsect, 0); ncmds++
+ bsect.close()
+ _push_seg(&cmds, "__LINKEDIT", l.le_vm, align_up(le_fsz, PAGE), l.le_fileoff, le_fsz, PROT_R, &empty, 0); ncmds++
+ empty.close()
+ if l.has_imports:
+  put32(&cmds, LC_DYLD_CHAINED_FIXUPS); put32(&cmds, 16)
+  put32(&cmds, l.le_fileoff); put32(&cmds, fixups.len); ncmds++
+ put32(&cmds, LC_SYMTAB); put32(&cmds, 24)
+ for _i..4: put32(&cmds, 0)
+ ncmds++
+ put32(&cmds, LC_DYSYMTAB); put32(&cmds, 80)
+ for _i..18: put32(&cmds, 0)
+ ncmds++
+ dlen = align_up(12 + 14, 8)
+ put32(&cmds, LC_LOAD_DYLINKER); put32(&cmds, dlen); put32(&cmds, 12)
+ cmds.push("/usr/lib/dyld"); cmds.push_byte(0); pad_to(&cmds, 8); ncmds++
+ put32(&cmds, LC_UUID); put32(&cmds, 24)
+ uuid_off = 32 + cmds.len
+ put64(&cmds, 0); put64(&cmds, 0)
+ ncmds++
+ put32(&cmds, LC_BUILD_VERSION); put32(&cmds, 24)
+ put32(&cmds, 1); put32(&cmds, 0x000b0000); put32(&cmds, 0x001b0200); put32(&cmds, 0); ncmds++
+ put32(&cmds, LC_MAIN); put32(&cmds, 24)
+ put64(&cmds, entry_off); put64(&cmds, 0); ncmds++
+ llen = align_up(24 + 27, 8)
+ put32(&cmds, LC_LOAD_DYLIB); put32(&cmds, llen)
+ put32(&cmds, 24); put32(&cmds, 2); put32(&cmds, 0x00010000); put32(&cmds, 0x00010000)
+ cmds.push("/usr/lib/libSystem.B.dylib"); cmds.push_byte(0); pad_to(&cmds, 8); ncmds++
+ put32(&cmds, LC_CODE_SIGNATURE); put32(&cmds, 16)
+ put32(&cmds, cs_off); put32(&cmds, cs_sz); ncmds++
+ // 5. Assemble final image (zeroing only inter-section gaps) + code signature
+ tot = cs_off + cs_sz
+ out = str.buf_with_cap(tot)
+ out.len = tot; base = out.ptr as uint
+ hdr = str.buf_with_cap(32)
+ put32(&hdr, MH_MAGIC_64); put32(&hdr, CPU_TYPE_ARM64)
+ put32(&hdr, 0); put32(&hdr, 2)
+ put32(&hdr, ncmds); put32(&hdr, cmds.len)
+ put32(&hdr, MH_FLAGS); put32(&hdr, 0)
+ memcpy(out.ptr, hdr.ptr, 32); hdr.close()
+ memcpy((base + 32) as *byte, cmds.ptr, cmds.len); end = 32 + cmds.len; cmds.close()
+ if code_len > 0: _put_at(base, &end, l.code_off, code_p, code_len)
+ if l.has_imports: _put_at(base, &end, l.stubs_off, stubs.ptr, stubs.len)
+ if l.has_rodata: _put_at(base, &end, l.ro_off, ro.ptr, ro.len)
+ if l.has_imports: _put_at(base, &end, l.dc_off, got.ptr, got.len)
+ if le_pre.len > 0: _put_at(base, &end, l.le_fileoff, le_pre.ptr, le_pre.len)
+ if cs_off > end: memzero((base + end) as *byte, cs_off - end)
+ sig = _build_sig(out.ptr as const *byte, cs_off, l.text_size)
+ dig_off = 20 + 88 + 3
+ ud byte[32]
+ crypto.sha256((sig.ptr as uint + dig_off) as const *byte, nslots * 32, ud.ptr)
+ ud[6] = (ud[6] & 0x0f) | 0x50
+ ud[8] = (ud[8] & 0x3f) | 0x80
+ memcpy((out.ptr as uint + uuid_off) as *byte, ud.ptr as const *byte, 16)
+ ln0 = if cpg <= cs_off: cpg else: cs_off
+ crypto.sha256(out.ptr as const *byte, ln0, (sig.ptr as uint + dig_off) as *byte)
+ memcpy((out.ptr as uint + cs_off) as *byte, sig.ptr, sig.len)
+ sig.close(); stubs.close(); got.close(); fixups.close(); le_pre.close()
+ out

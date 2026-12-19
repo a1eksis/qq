@@ -1,0 +1,33 @@
+type NetErr=badcert|dns|tcp|timeout|tls
+type FastErr=NetErr-timeout
+
+connect(mode)!NetErr:
+ if mode==0: return 200
+ if mode==1: fail timeout
+ if mode==2: fail dns
+ fail tls
+
+connect_fast(mode)!FastErr:
+ connect(mode) catch {timeout: 204}?
+
+fetch_or_default(mode):
+ connect(mode) !timeout: return 999 !dns: return 998 !_: return 997
+
+guarded_div(a,b)!zero req a<1000000 ens ret<=a:
+ b!=0 else zero
+ a/b
+
+test "error sets, catch, and subtraction":
+ assert(connect_fast(0)?==200)
+ assert(connect_fast(1)?==204)
+ assert(fetch_or_default(0)==200)
+ assert(fetch_or_default(1)==999)
+ assert(fetch_or_default(2)==998)
+ assert(fetch_or_default(3)==997)
+ x=connect_fast(2) catch {dns: 77 _: 0}
+ assert(x==77)
+
+test "guards and contracts":
+ assert(guarded_div(42,6)?==7)
+ r=guarded_div(10,0) catch {zero: 123}
+ assert(r==123)

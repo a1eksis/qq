@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Compact Apple Swift 6.4.4 baseline (compile time, 5k LOC RSS, binary size, runtime) matching suite.py checksums."""
-import os, re, statistics, subprocess, sys, tempfile, time
+"""Swift compile time, binary size and runtime with the same workloads as suite.py."""
+import os
+import tempfile
+
+if __package__:
+    from .measure import bench, fmt_rss, peak_rss, require_tools, run
+else:
+    from measure import bench, fmt_rss, peak_rss, require_tools, run
 
 MIX = """\
 let n: UInt64 = 100_000_000 &+ (UInt64(CommandLine.arguments.count) >> 20)
@@ -54,30 +60,15 @@ for x in c { sum += x }
 print(UInt64(sum * 1000.0))
 """
 
-def run(cmd, cwd=None):
-    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True)
-
-def bench(cmd, warmup=1, runs=5):
-    ts = []; out = ""
-    for i in range(warmup + runs):
-        t0 = time.perf_counter()
-        out = run(cmd).stdout.strip()
-        dt = (time.perf_counter() - t0) * 1e3
-        if i >= warmup: ts.append(dt)
-    return statistics.median(ts), min(ts), out
-
-def rss(cmd):
-    r = run(["/usr/bin/time", "-l"] + cmd)
-    m = re.search(r"(\d+)\s+maximum resident set size", r.stderr)
-    return int(m.group(1)) if m else 0
 
 def main():
+    require_tools("swiftc")
     ver = run(["swiftc", "--version"]).stdout.splitlines()[0]
     print(f"# Swift Baseline ({ver})\n")
     with tempfile.TemporaryDirectory(prefix="qq_swift_") as tmp:
         hp = f"{tmp}/hello.swift"; open(hp, "w").write('print("hello")\n')
         hb = f"{tmp}/hello"
-        hm, hmn, _ = bench(["swiftc", "-O", hp, "-o", hb], 1, 3)
+        hm, hmn, _ = bench(["swiftc", "-O", hp, "-o", hb], runs=3, warmup=1)
         hsz = os.path.getsize(hb)
         s5 = []
         for k in range(625):
@@ -92,10 +83,10 @@ def main():
         s5_txt = "".join(s5)
         p5 = f"{tmp}/s5.swift"; open(p5, "w").write(s5_txt)
         b5 = f"{tmp}/s5"
-        m5, mn5, _ = bench(["swiftc", "-O", p5, "-o", b5], 1, 3)
-        r5 = rss(["swiftc", "-O", p5, "-o", b5])
+        m5, mn5, _ = bench(["swiftc", "-O", p5, "-o", b5], runs=3, warmup=1)
+        r5 = peak_rss(["swiftc", "-O", p5, "-o", b5])
         print(f"- `swiftc -O` hello: **{hm:.2f} ms** (min {hmn:.2f} ms) | `hello` binary: **{hsz:,} B**")
-        print(f"- `swiftc -O` 5k LOC (625 fns, {s5_txt.count(chr(10))} LOC): **{m5:.2f} ms** (min {mn5:.2f} ms) | peak RSS: **{r5/(1024*1024):.2f} MiB**\n")
+        print(f"- `swiftc -O` 5k LOC (625 fns, {s5_txt.count(chr(10))} LOC): **{m5:.2f} ms** (min {mn5:.2f} ms) | peak RSS: **{fmt_rss(r5)}**\n")
         print("| Benchmark | `swiftc -O` ms | `swiftc -Ounchecked` ms | Checksum |")
         print("|---|---:|---:|---:|")
         expected = {
@@ -109,9 +100,11 @@ def main():
             bo = f"{tmp}/{name}_O"; bu = f"{tmp}/{name}_Ou"
             run(["swiftc", "-O", sp, "-o", bo])
             run(["swiftc", "-Ounchecked", sp, "-o", bu])
-            mo, mno, oo = bench([bo], 2, 5)
-            mu, mnu, ou = bench([bu], 2, 5)
-            assert oo == ou == expected[name], f"{name}: got -O={oo} -Ounchecked={ou}, expected {expected[name]}"
+            mo, mno, checked = bench([bo])
+            mu, mnu, unchecked = bench([bu])
+            oo, ou = checked.stdout.strip(), unchecked.stdout.strip()
+            if not oo == ou == expected[name]:
+                raise AssertionError(f"{name}: got -O={oo} -Ounchecked={ou}, expected {expected[name]}")
             print(f"| `{name}` | {mo:.2f} / {mno:.2f} | {mu:.2f} / {mnu:.2f} | `{oo}` |")
 
 if __name__ == "__main__":

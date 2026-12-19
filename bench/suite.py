@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Fair, high-iteration benchmark suite comparing qqc against clang and rustc."""
+"""Compare qq, Clang and Rust compilation, runtime, binary size and token count."""
+import argparse
 import json
 import os
-import platform
-import re
+import shutil
 import statistics
 import subprocess
-import sys
 import tempfile
-import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if __package__:
+    from .measure import ROOT, RUN_A64, bench, host, peak_rss, require_tools, run
+else:
+    from measure import ROOT, RUN_A64, bench, host, peak_rss, require_tools, run
+
 QQC = os.environ.get("QQ_BIN", os.path.join(ROOT, "target", "release", "qqc"))
 BENCH_QQ = os.path.join(ROOT, "examples", "bench.qq")
 
@@ -535,32 +537,6 @@ def gen_synthetic(tmp, n_fns, tag):
     return paths
 
 
-def run_cmd(cmd, cwd=ROOT):
-    try:
-        return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True)
-    except subprocess.CalledProcessError as e:
-        sys.stderr.write(f"CMD FAILED ({e.returncode}): {' '.join(cmd)}\n{e.stderr}{e.stdout}\n")
-        raise
-
-
-def bench_cmd(cmd, runs, warmup, cwd=ROOT):
-    for _ in range(warmup):
-        run_cmd(cmd, cwd=cwd)
-    times, out = [], ""
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        p = run_cmd(cmd, cwd=cwd)
-        times.append((time.perf_counter() - t0) * 1e3)
-        out = p.stdout.strip()
-    return statistics.median(times), min(times), out
-
-
-def measure_rss(cmd, cwd=ROOT):
-    p = subprocess.run(["/usr/bin/time", "-l", *cmd], cwd=cwd, check=True, capture_output=True, text=True)
-    m = re.search(r"(\d+)\s+maximum resident set size", p.stderr)
-    return int(m.group(1)) if m else 0
-
-
 def bench_wasm_v8(wasm_path, runs=7, warmup=2):
     js = (
         f"const fs=require('fs'),m=new WebAssembly.Module(fs.readFileSync({wasm_path!r}));"
@@ -575,16 +551,17 @@ def bench_wasm_v8(wasm_path, runs=7, warmup=2):
         "chmod_exec(){return -1;},run_proc(){return -1;},getenv(){return 0;}}});"
         "if(i.exports.__qq_init)i.exports.__qq_init();"
         "const t=performance.now();i.exports.main();const d=performance.now()-t;"
+        "if(k && o!==out)throw new Error('inconsistent WASM output');"
         f"out=o;if(k>={warmup})times.push(d);}}"
         "console.log(JSON.stringify({times,out}));"
     )
-    data = json.loads(run_cmd(["node", "-e", js]).stdout)
+    data = json.loads(run(["node", "-e", js]).stdout)
     return statistics.median(data["times"]), min(data["times"]), data["out"]
 
 
 def count_tokens():
     module = os.environ.get("QQ_TIKTOKEN_PATH", os.path.join(ROOT, "node_modules", "js-tiktoken"))
-    if not os.path.isdir(module):
+    if not shutil.which("node") or not os.path.isdir(module):
         return None
     js = (
         "const {getEncoding}=require(process.argv[1]);"
@@ -599,19 +576,21 @@ def count_tokens():
 
 
 def main():
-    global QQC
-    if "--qq" in sys.argv:
-        QQC = os.path.abspath(sys.argv[sys.argv.index("--qq") + 1])
-    save_disasm = "--keep-dir" in sys.argv
-    keep_dir = sys.argv[sys.argv.index("--keep-dir") + 1] if save_disasm else None
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", default=QQC, help="Compiler path (defaults to QQ_BIN or target/release/qqc)")
+    parser.add_argument("--keep-dir", help="Save selected binaries and generated C here")
+    args = parser.parse_args()
+    compiler = os.path.abspath(shutil.which(args.qq) or args.qq)
+    require_tools(compiler, "clang", "rustc")
+    keep_dir = args.keep_dir
     if keep_dir:
         os.makedirs(keep_dir, exist_ok=True)
 
-    cpu = run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"]).stdout.strip()
-    qqc_v = run_cmd([QQC, "--help"]).stderr.splitlines()[0]
-    clang_v = run_cmd(["clang", "--version"]).stdout.splitlines()[0]
-    rustc_v = run_cmd(["rustc", "--version"]).stdout.strip()
-    print(f"# qq Benchmark Suite\n- Host: {cpu} (macOS {platform.mac_ver()[0]}, {os.cpu_count()} cores)")
+    help_text = run([compiler, "--help"])
+    qqc_v = (help_text.stderr or help_text.stdout).splitlines()[0]
+    clang_v = run(["clang", "--version"]).stdout.splitlines()[0]
+    rustc_v = run(["rustc", "--version"]).stdout.strip()
+    print(f"# qq Benchmark Suite\n- Host: {host()}")
     print(f"- Compilers: `{qqc_v}` | `{clang_v}` | `{rustc_v}`\n")
 
     with tempfile.TemporaryDirectory(prefix="qq_suite_") as tmp:
@@ -635,34 +614,35 @@ def main():
             print("| Compiler | Median (ms) | Min (ms) |")
             print("|---|---:|---:|")
             cmds = [
-                ("qqc check", [QQC, "check", pq]),
-                ("qqc build -t aarch64", [QQC, "build", "-t", "aarch64", "-o", f"{tmp}/{tag}_a64", pq]),
-                ("qqc build -t wasm32", [QQC, "build", "-t", "wasm32", "-o", f"{tmp}/{tag}.wasm", pq]),
-                ("qqc build -t native -O3", [QQC, "build", "-t", "native", "-O3", "-o", f"{tmp}/{tag}_nat", pq]),
+                ("qqc check", [compiler, "check", pq]),
+                ("qqc build -t aarch64", [compiler, "build", "-t", "aarch64", "-o", f"{tmp}/{tag}_a64", pq]),
+                ("qqc build -t wasm32", [compiler, "build", "-t", "wasm32", "-o", f"{tmp}/{tag}.wasm", pq]),
+                ("qqc build -t native -O3", [compiler, "build", "-t", "native", "-O3", "-o", f"{tmp}/{tag}_nat", pq]),
                 ("clang -O0", ["clang", "-O0", pc, "-o", f"{tmp}/{tag}_c0"]),
                 ("clang -O3", ["clang", "-O3", pc, "-o", f"{tmp}/{tag}_c3"]),
                 ("rustc -C opt-level=0", ["rustc", "-C", "opt-level=0", pr, "-o", f"{tmp}/{tag}_r0"]),
                 ("rustc -O", ["rustc", "-O", pr, "-o", f"{tmp}/{tag}_r3"]),
             ]
             for label, cmd in cmds:
-                med, mn, _ = bench_cmd(cmd, runs=runs, warmup=1)
+                med, mn, _ = bench(cmd, runs=runs, warmup=1)
                 print(f"| `{label}` | {med:.2f} | {mn:.2f} |")
             print()
 
         # 2. Peak RSS on 5k LOC
-        print("## 2. Peak RSS During Compilation (5k LOC, `/usr/bin/time -l`)\n")
+        print("## 2. Peak RSS During Compilation (5k LOC)\n")
         print("| Compiler | Peak RSS (bytes) | Peak RSS (MiB) |")
         print("|---|---:|---:|")
         rss_cmds = [
-            ("qqc -t aarch64", [QQC, "build", "-t", "aarch64", "-o", f"{tmp}/rss_a64", s5["qq"][0]]),
-            ("qqc -t wasm32", [QQC, "build", "-t", "wasm32", "-o", f"{tmp}/rss.wasm", s5["qq"][0]]),
-            ("qqc -t native -O3", [QQC, "build", "-t", "native", "-O3", "-o", f"{tmp}/rss_nat", s5["qq"][0]]),
+            ("qqc -t aarch64", [compiler, "build", "-t", "aarch64", "-o", f"{tmp}/rss_a64", s5["qq"][0]]),
+            ("qqc -t wasm32", [compiler, "build", "-t", "wasm32", "-o", f"{tmp}/rss.wasm", s5["qq"][0]]),
+            ("qqc -t native -O3", [compiler, "build", "-t", "native", "-O3", "-o", f"{tmp}/rss_nat", s5["qq"][0]]),
             ("clang -O3", ["clang", "-O3", s5["c"][0], "-o", f"{tmp}/rss_c3"]),
             ("rustc -O", ["rustc", "-O", s5["rs"][0], "-o", f"{tmp}/rss_r3"]),
         ]
         for label, cmd in rss_cmds:
-            b = measure_rss(cmd)
-            print(f"| `{label}` | {b:,} | {b / (1024 * 1024):.2f} |")
+            size = peak_rss(cmd)
+            values = f"{size:,} | {size / (1024 * 1024):.2f}" if size is not None else "— | —"
+            print(f"| `{label}` | {values} |")
         print()
 
         # 3. Runtime benchmarks
@@ -676,31 +656,34 @@ def main():
             open(pc, "w").write(srcs["c"])
             open(pr, "w").write(srcs["rs"])
             b_nat, b_a64, b_c, b_r = (os.path.join(tmp, f"{name}_{s}") for s in ("nat", "a64", "c", "r"))
-            run_cmd([QQC, "build", "-t", "native", "-O3", "--release", "-o", b_nat, pq])
-            run_cmd([QQC, "build", "-t", "aarch64", "--release", "-o", b_a64, pq])
-            run_cmd(["clang", "-O3", pc, "-o", b_c])
-            run_cmd(["rustc", "-O", pr, "-o", b_r])
+            run([compiler, "build", "-t", "native", "-O3", "--release", "-o", b_nat, pq])
+            run([compiler, "build", "-t", "aarch64", "--release", "-o", b_a64, pq])
+            run(["clang", "-O3", pc, "-o", b_c])
+            run(["rustc", "-O", pr, "-o", b_r])
             if keep_dir and name in ("mix_work", "fib_rec", "sieve"):
                 for tag, path in (("a64", b_a64), ("nat", b_nat), ("c", b_c)):
-                    open(os.path.join(keep_dir, f"{name}_{tag}"), "wb").write(open(path, "rb").read())
-                run_cmd([QQC, "build", "-t", "c11", "--release", "-o", os.path.join(keep_dir, f"{name}.c"), pq])
+                    shutil.copy(path, os.path.join(keep_dir, f"{name}_{tag}"))
+                run([compiler, "build", "-t", "c11", "--release", "-o", os.path.join(keep_dir, f"{name}.c"), pq])
 
-            res, outs = {}, {}
+            res, outs = {"a64": "—"}, {}
             for lbl, bpath in (("nat", b_nat), ("a64", b_a64), ("c", b_c), ("r", b_r)):
-                med, mn, out = bench_cmd([bpath], runs=7, warmup=2)
+                if lbl == "a64" and not RUN_A64:
+                    continue
+                med, mn, result = bench([bpath], runs=7, warmup=2)
                 res[lbl] = f"{med:.2f} / {mn:.2f}"
-                outs[lbl] = out
+                outs[lbl] = result.stdout.strip()
             uniq = set(outs.values())
-            if len(uniq) != 1:
+            if len(uniq) != 1 or "" in uniq:
                 raise AssertionError(f"Checksum mismatch on {name}: {outs}")
             chk = next(iter(uniq))
             print(f"| `{name}` | {res['nat']} | {res['a64']} | {res['c']} | {res['r']} | `{chk}` |")
 
-            if name in ("mix_work", "sieve"):
+            if name in ("mix_work", "sieve") and shutil.which("node"):
                 bw = os.path.join(tmp, f"{name}.wasm")
-                run_cmd([QQC, "build", "-t", "wasm32", "--release", "-o", bw, pq])
+                run([compiler, "build", "-t", "wasm32", "--release", "-o", bw, pq])
                 wm, wmn, wo = bench_wasm_v8(bw, runs=7, warmup=2)
-                assert wo == chk, f"wasm32 checksum mismatch on {name}: {wo} != {chk}"
+                if wo != chk:
+                    raise AssertionError(f"wasm32 checksum mismatch on {name}: {wo} != {chk}")
                 wasm_rows.append((name, wm, wmn, wo))
         print(
             "\n_Notes: `quicksort` compares `std/sort.qq` (256-way in-place zero-alloc MSB Ska Sort + 4x-unrolled "
@@ -728,37 +711,35 @@ def main():
             open(pc, "w").write(srcs["c"])
             open(pr, "w").write(srcs["rs"])
             outs = [
-                (f"{tmp}/sz_{name}_a64", [QQC, "build", "-t", "aarch64", "-o", f"{tmp}/sz_{name}_a64", pq]),
-                (f"{tmp}/sz_{name}_nat", [QQC, "build", "-t", "native", "-O3", "-o", f"{tmp}/sz_{name}_nat", pq]),
-                (f"{tmp}/sz_{name}.wasm", [QQC, "build", "-t", "wasm32", "-o", f"{tmp}/sz_{name}.wasm", pq]),
+                (f"{tmp}/sz_{name}_a64", [compiler, "build", "-t", "aarch64", "-o", f"{tmp}/sz_{name}_a64", pq]),
+                (f"{tmp}/sz_{name}_nat", [compiler, "build", "-t", "native", "-O3", "-o", f"{tmp}/sz_{name}_nat", pq]),
+                (f"{tmp}/sz_{name}.wasm", [compiler, "build", "-t", "wasm32", "-o", f"{tmp}/sz_{name}.wasm", pq]),
                 (f"{tmp}/sz_{name}_c", ["clang", "-O3", pc, "-o", f"{tmp}/sz_{name}_c"]),
                 (f"{tmp}/sz_{name}_r", ["rustc", "-O", pr, "-o", f"{tmp}/sz_{name}_r"]),
                 (f"{tmp}/sz_{name}_rs", ["rustc", "-O", "-C", "strip=symbols", "-C", "lto", pr, "-o", f"{tmp}/sz_{name}_rs"]),
             ]
             sizes = []
             for p, cmd in outs:
-                run_cmd(cmd)
+                run(cmd)
                 sizes.append(f"{os.path.getsize(p):,}")
             print(f"| `{name}` | " + " | ".join(sizes) + " |")
-        sysroot = run_cmd(["rustc", "--print", "sysroot"]).stdout.strip()
-        qqc_sz = os.path.getsize(QQC)
+        sysroot = run(["rustc", "--print", "sysroot"]).stdout.strip()
+        qqc_sz = os.path.getsize(compiler)
         rustc_bin = os.path.getsize(os.path.join(sysroot, "bin", "rustc"))
-        drv = [f for f in os.listdir(os.path.join(sysroot, "lib")) if f.startswith("librustc_driver")][0]
-        drv_sz = os.path.getsize(os.path.join(sysroot, "lib", drv))
-        llvm = [f for f in os.listdir(os.path.join(sysroot, "lib")) if f.startswith("libLLVM")][0]
-        llvm_sz = os.path.getsize(os.path.join(sysroot, "lib", llvm))
-        mib = 1024 * 1024
-        print(
-            f"\n- Compiler footprint: `qqc` = {qqc_sz:,} B ({qqc_sz/mib:.2f} MiB); "
-            f"`rustc` = {rustc_bin:,} B + `{drv}` = {drv_sz:,} B ({(rustc_bin+drv_sz)/mib:.2f} MiB); "
-            f"`{llvm}` = {llvm_sz:,} B ({llvm_sz/mib:.2f} MiB; total rustc+driver+LLVM = {(rustc_bin+drv_sz+llvm_sz)/mib:.2f} MiB)\n"
-        )
+        lib = os.path.join(sysroot, "lib")
+        libs = sorted(os.listdir(lib)) if os.path.isdir(lib) else []
+        sizes = [f"qqc = {qqc_sz:,} B", f"rustc = {rustc_bin:,} B"]
+        for prefix in ("librustc_driver", "libLLVM"):
+            name = next((f for f in libs if f.startswith(prefix)), None)
+            if name:
+                sizes.append(f"{name} = {os.path.getsize(os.path.join(lib, name)):,} B")
+        print("\n- Compiler files: " + ", ".join(sizes) + "\n")
 
         # 5. BPE o200k_base token count
         print("## 5. BPE `o200k_base` Token Count\n")
         toks = count_tokens()
         if toks is None:
-            print("_Skipped (`js-tiktoken` not found)._\n")
+            print("_Skipped (requires Node and `js-tiktoken`)._\n")
         else:
             print("| Benchmark | `qq` | `Rust` | `C` | `qq` vs `Rust` | `qq` vs `C` |")
             print("|---|---:|---:|---:|---:|---:|")

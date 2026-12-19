@@ -1,0 +1,37 @@
+# Checks and benchmarks
+
+Run from the repository root with Python 3.9 or later. See the [build guide](../CONTRIBUTING.md) for the self-hosted compiler and run `cargo build --release --bins` for both Rust entry points. The full suite uses Apple Silicon macOS and Clang. The scripts use Python's standard library.
+
+## Checks
+
+```sh
+python3 -m doctest bench/measure.py
+python3 bench/query_session.py
+python3 bench/lsp_session.py
+python3 bench/fix_edits.py --stage0 target/release/qqc
+python3 bench/safety_matrix.py --both --strict -j 1
+python3 bench/diff_fuzz.py --batches 1 --jobs 1
+```
+
+- `QQ_STD=std ./bin/qq run bench/fuzz.qq -- 100` runs 100 seeded standard library checks.
+- Add `--bench` to either session script for latency measurements. Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js.
+- `python3 bench/repro_check.py --strict` compares artifacts across build environments. It uses `strings`, `bin/qq`, `bin/qq-a64` and `target/release/qqc`.
+
+## Performance
+
+```sh
+python3 bench/suite_all.py --section cross --runs 1 --warmup 0
+python3 bench/suite_all.py --section stdlib:str.find --runs 5 --warmup 2
+```
+
+Use `--section cli,cross,pkg,stdlib` for all workloads or `--qq PATH --qq-a64 OTHER_PATH` to compare compiler builds. Package tests use a temporary local registry. Standard library timings come from `clock_ns` inside each program. CLI and build timings include process startup. Peak RSS is reported per invocation where available on macOS and Linux.
+
+| Script | Measures | Additional tools |
+| --- | --- | --- |
+| `suite.py --qq bin/qq` | Compile time, runtime, sizes and token counts | Clang and Rust. Node.js enables WebAssembly timings and `js-tiktoken` enables `o200k_base` counts |
+| `suite_v3.py --only div_mix` | Runtime across languages. Omit `--only` for all cases | Clang, Rust and Go 1.22 or later |
+| `suite_swift.py` | Swift compile time, sizes and runtime | `swiftc` |
+
+Set `QQ_BIN` to select the compiler in `suite.py` and `suite_v3.py`. Their default Rust entry points delegate AArch64 and WebAssembly builds to `bin/qq`. Set `QQ_TIKTOKEN_PATH` to the package directory if `js-tiktoken` is outside `node_modules/`.
+
+Use `python3 bench/track.py record NAME --json-file FILE` with a JSON object of measured values. `python3 bench/track.py report` compares local snapshots in `.local/bench/history.jsonl`.

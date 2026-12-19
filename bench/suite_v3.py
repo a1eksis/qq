@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
-"""Extended benchmark comparing qq vs clang vs rustc vs Go (compile, RSS, runtime, concurrency, tokens)."""
+"""Compare qq, Clang, Rust and Go on concurrent and single-threaded workloads."""
 import argparse
-import json
 import os
-import platform
-import re
 import statistics
-import subprocess
-import sys
 import tempfile
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if __package__:
+    from .measure import ROOT, RUN_A64, bench, fmt_rss, peak_rss, require_tools, run
+else:
+    from measure import ROOT, RUN_A64, bench, fmt_rss, peak_rss, require_tools, run
+
 QQ = os.environ.get("QQ_BIN", os.path.join(ROOT, "target", "release", "qq"))
 
 EXTRA = {
     "par_mix": {
-        "desc": "18-core parallel mix_work (1.8B iters; qq dynamic par_for vs static splits in C/Rust/Go)",
+        "desc": "Parallel mix_work (1.8B iters; qq dynamic par_for vs static splits in C/Rust/Go)",
         "qq": """\
 _work(lo,hi,raw) uses mem sync:
  out=raw as *sync.Atomic
@@ -134,7 +133,7 @@ int main(int argc, char **argv) {
 """,
     },
     "par_mix_dyn": {
-        "desc": "18-core parallel mix_work (1.8B iters; all 5 use shared atomic-cursor dynamic chunking)",
+        "desc": "Parallel mix_work (1.8B iters; all 5 use shared atomic-cursor dynamic chunking)",
         "qq": """\
 _work(lo,hi,raw) uses mem sync:
  out=raw as *sync.Atomic
@@ -469,37 +468,15 @@ func main() {
 }
 
 
-def run(cmd, cwd=ROOT, env=None):
-    try:
-        return subprocess.run(cmd, cwd=cwd, env=env, check=True, capture_output=True, text=True)
-    except subprocess.CalledProcessError as e:
-        sys.stderr.write(f"FAIL: {' '.join(cmd)}\n{e.stderr}{e.stdout}\n")
-        raise
-
-
-def bench(cmd, runs=5, warmup=2):
-    for _ in range(warmup):
-        run(cmd)
-    ts, out = [], ""
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        p = run(cmd)
-        ts.append((time.perf_counter() - t0) * 1e3)
-        out = p.stdout.strip()
-    return statistics.median(ts), min(ts), out
-
-
-def rss(cmd, cwd=ROOT, env=None):
-    p = subprocess.run(["/usr/bin/time", "-l", *cmd], cwd=cwd, env=env, check=True, capture_output=True, text=True)
-    m = re.search(r"(\d+)\s+maximum resident set size", p.stderr)
-    return int(m.group(1)) if m else 0
-
-
 def main():
     ap = argparse.ArgumentParser(description="Extended qq benchmark vs Go, Rust, and Clang.")
     ap.add_argument("--only", default="", help="Comma-separated subset of section-3 benchmarks (e.g. par_mix_dyn,div_mix)")
     args = ap.parse_args()
+    all_names = ("par_mix", "par_mix_dyn", "div_mix", "iface_disp")
     only = [s.strip() for s in args.only.split(",") if s.strip()]
+    if any(name not in all_names for name in only):
+        ap.error(f"--only expects names from {', '.join(all_names)}")
+    require_tools(QQ, "clang", "rustc", "go")
     gover = run(["go", "version"]).stdout.strip()
     print(f"# qq Extended Benchmark (vs Go, Rust, Clang)\n- Go: `{gover}`\n")
     with tempfile.TemporaryDirectory(prefix="qq_v3b_") as tmp:
@@ -507,42 +484,42 @@ def main():
         gmod = os.path.join(tmp, "gomod")
         os.makedirs(gmod)
         open(f"{gmod}/go.mod", "w").write("module bench\ngo 1.22\n")
-        open(f"{gmod}/hello.go", "w").write('package main\nimport "fmt"\nfunc main(){fmt.Println("hello")}\n')
-        g5 = ['package main\nimport "fmt"\n']
-        for k in range(625):
-            g5.append(
-                f"func fn_{k}(x uint64) uint64 {{\n a:=x+{k}; b:=a*3+1; c:=b^(a>>2)\n"
-                f" if c>100 {{ c-=50 }}\n for i:=uint64(0);i<4;i++ {{ c+=i+{k} }}\n return c\n}}\n"
-            )
-        g5.append("func main(){\n var s uint64\n" + "".join(f" s+=fn_{k}({k})\n" for k in range(625)) + " fmt.Println(s)\n}\n")
-        open(f"{gmod}/s5.go", "w").write("".join(g5))
-
-        run(["go", "build", "-o", f"{gmod}/hello_go", "hello.go"], cwd=gmod)
-        h_sz = os.path.getsize(f"{gmod}/hello_go")
-        run(["go", "build", "-ldflags=-s -w", "-o", f"{gmod}/hello_go_s", "hello.go"], cwd=gmod)
-        hs_sz = os.path.getsize(f"{gmod}/hello_go_s")
-
-        # Measure go build with -a? No, standard incremental warm GOCACHE (fair vs rustc/qqc single file) with fresh output name
-        def bench_go(src, runs=5):
-            base_txt = open(f"{gmod}/{src}").read()
-            ts = []
-            for i in range(runs + 1):
-                cur = f"{gmod}/run_{i}_{src}"
-                open(cur, "w").write(f"// iter {i}\n" + base_txt)
-                out = f"{gmod}/out_{i}_{src}"
-                t0 = time.perf_counter()
-                run(["go", "build", "-o", out, cur], cwd=gmod)
-                dt = (time.perf_counter() - t0) * 1e3
-                if i > 0: ts.append(dt)
-            return statistics.median(ts), min(ts)
-
         if not only:
+            open(f"{gmod}/hello.go", "w").write('package main\nimport "fmt"\nfunc main(){fmt.Println("hello")}\n')
+            g5 = ['package main\nimport "fmt"\n']
+            for k in range(625):
+                g5.append(
+                    f"func fn_{k}(x uint64) uint64 {{\n a:=x+{k}; b:=a*3+1; c:=b^(a>>2)\n"
+                    f" if c>100 {{ c-=50 }}\n for i:=uint64(0);i<4;i++ {{ c+=i+{k} }}\n return c\n}}\n"
+                )
+            g5.append("func main(){\n var s uint64\n" + "".join(f" s+=fn_{k}({k})\n" for k in range(625)) + " fmt.Println(s)\n}\n")
+            open(f"{gmod}/s5.go", "w").write("".join(g5))
+
+            run(["go", "build", "-o", f"{gmod}/hello_go", "hello.go"], cwd=gmod)
+            h_sz = os.path.getsize(f"{gmod}/hello_go")
+            run(["go", "build", "-ldflags=-s -w", "-o", f"{gmod}/hello_go_s", "hello.go"], cwd=gmod)
+            hs_sz = os.path.getsize(f"{gmod}/hello_go_s")
+
+            # Keep a warm Go cache but use a distinct source and output for each run.
+            def bench_go(src, runs=5):
+                base_txt = open(f"{gmod}/{src}").read()
+                ts = []
+                for i in range(runs + 1):
+                    cur = f"{gmod}/run_{i}_{src}"
+                    open(cur, "w").write(f"// iter {i}\n" + base_txt)
+                    out = f"{gmod}/out_{i}_{src}"
+                    t0 = time.perf_counter()
+                    run(["go", "build", "-o", out, cur], cwd=gmod)
+                    dt = (time.perf_counter() - t0) * 1e3
+                    if i > 0: ts.append(dt)
+                return statistics.median(ts), min(ts)
+
             gm12, gmn12 = bench_go("hello.go")
             gm5, gmn5 = bench_go("s5.go")
-            grss = rss(["go", "build", "-o", f"{gmod}/rss_go", "s5.go"], cwd=gmod)
+            grss = peak_rss(["go", "build", "-o", f"{gmod}/rss_go", "s5.go"], cwd=gmod)
             print("## 1. Go Compile & Footprint\n")
             print(f"- `go build` hello: **{gm12:.2f} ms** (min {gmn12:.2f} ms) | 5k LOC (625 fns): **{gm5:.2f} ms** (min {gmn5:.2f} ms)")
-            print(f"- `go build` 5k LOC peak RSS (driver process): **{grss/(1024*1024):.2f} MiB**")
+            print(f"- `go build` 5k LOC peak RSS: **{fmt_rss(grss)}**")
             print(f"- `hello` binary: **{h_sz:,} B** (`-ldflags=-s -w`: **{hs_sz:,} B**)\n")
 
             print("## 2. Go Single-Threaded Runtime Baselines (median / min ms)\n")
@@ -550,14 +527,13 @@ def main():
                 p = f"{gmod}/{k}.go"; b = f"{gmod}/{k}"
                 open(p, "w").write(EXTRA[k]["go"])
                 run(["go", "build", "-o", b, p], cwd=gmod)
-                m, mn, o = bench([b])
-                print(f"- `{k[3:]}`: **{m:.2f} / {mn:.2f} ms** (`{o}`)")
+                m, mn, result = bench([b])
+                print(f"- `{k[3:]}`: **{m:.2f} / {mn:.2f} ms** (`{result.stdout.strip()}`)")
             print()
 
-        all_names = ("par_mix", "par_mix_dyn", "div_mix", "iface_disp")
         selected = only if only else all_names
         print("## 3. Extended Benchmarks (median / min ms, all checksums matched)\n")
-        print("_Note: `par_mix` compares `qq` dynamic `par_for` against static splits in C/Rust/Go (kept for benchmark continuity); `par_mix_dyn` uses identical shared atomic-cursor dynamic chunking across all 5._\n")
+        print("_Note: `par_mix` compares `qq` dynamic `par_for` against static splits in C/Rust/Go (kept for benchmark continuity); `par_mix_dyn` uses identical shared atomic-cursor dynamic chunking across languages._\n")
         print("| Benchmark | `qq native -O3` | `qq aarch64` | `clang -O3` | `rustc -O` | `go build` | Checksum |")
         print("|---|---:|---:|---:|---:|---:|---:|")
         for name in selected:
@@ -567,17 +543,21 @@ def main():
             open(pc, "w").write(spec["c"]); open(pg, "w").write(spec["go"])
             bn, ba, br, bc, bg = (f"{tmp}/{name}_{s}" for s in ("n", "a", "r", "c", "g"))
             run([QQ, "build", "-t", "native", "-O3", "--release", "-o", bn, pq])
-            run([QQ, "build", "-t", "aarch64", "--release", "-o", ba, pq])
+            if RUN_A64:
+                run([QQ, "build", "-t", "aarch64", "--release", "-o", ba, pq])
             run(["clang", "-O3", "-pthread", pc, "-o", bc])
             run(["rustc", "-O", pr, "-o", br])
             run(["go", "build", "-o", bg, pg], cwd=gmod)
-            res, outs = {}, {}
+            res, outs = {"a": "—"}, {}
             for lbl, bp in (("n", bn), ("a", ba), ("c", bc), ("r", br), ("g", bg)):
-                m, mn, o = bench([bp])
+                if lbl == "a" and not RUN_A64:
+                    continue
+                m, mn, result = bench([bp])
                 res[lbl] = f"{m:.2f} / {mn:.2f}"
-                outs[lbl] = o
+                outs[lbl] = result.stdout.strip()
             uniq = set(outs.values())
-            assert len(uniq) == 1, f"Mismatch on {name}: {outs}"
+            if len(uniq) != 1 or "" in uniq:
+                raise AssertionError(f"Mismatch on {name}: {outs}")
             print(f"| `{name}` | {res['n']} | {res['a']} | {res['c']} | {res['r']} | {res['g']} | `{next(iter(uniq))}` |")
         print()
 

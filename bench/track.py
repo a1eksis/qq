@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import json
+import math
 import os
 import subprocess
 import sys
@@ -32,14 +33,20 @@ def load_history():
 
 def cmd_record(args):
     metrics = {}
-    for item in args.metric:
-        if "=" not in item:
-            sys.exit(f"bad --metric (want k=v): {item}")
-        k, v = item.split("=", 1)
-        metrics[k.strip()] = float(v.strip())
-    if args.json_file:
-        with open(args.json_file) as f:
-            metrics.update({k: float(v) for k, v in json.load(f).items()})
+    try:
+        for item in args.metric:
+            key, value = item.split("=", 1)
+            metrics[key.strip()] = float(value)
+        if args.json_file:
+            with open(args.json_file) as f:
+                values = json.load(f)
+            if not isinstance(values, dict):
+                raise ValueError("expected a JSON object")
+            metrics.update({k: float(v) for k, v in values.items()})
+    except (OSError, TypeError, ValueError, OverflowError) as exc:
+        sys.exit(f"Invalid measurement: {exc}")
+    if not metrics or any(not key.strip() or not math.isfinite(v) for key, v in metrics.items()):
+        sys.exit("Supply named, finite measurements with --metric NAME=VALUE or --json-file FILE")
     row = {
         "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "round": args.round,
@@ -68,12 +75,12 @@ def cmd_report(args):
         vals = [(r["round"], r["metrics"][k]) for r in rows if k in r["metrics"]]
         first = vals[0][1]
         latest = vals[-1][1]
-        prev = vals[-2][1] if len(vals) >= 2 else latest
+        prev = vals[-2][1] if len(vals) >= 2 else None
         higher_better = k.endswith("_mibs") or k.endswith("_locs") or k.endswith("_ops")
         best = max(v for _, v in vals) if higher_better else min(v for _, v in vals)
 
         def fmt_d(cur, ref):
-            if ref == 0:
+            if ref is None or ref == 0:
                 return "—"
             pct = (cur - ref) / abs(ref) * 100.0
             good = (pct > 0) if higher_better else (pct < 0)
@@ -81,6 +88,8 @@ def cmd_report(args):
             return f"{pct:+.1f}% {tag}"
 
         def fv(v):
+            if v is None:
+                return "—"
             return f"{v:,.0f}" if abs(v) >= 1000 and v == int(v) else f"{v:,.2f}"
 
         print(f"| `{k}` | {fv(first)} | {fv(prev)} | {fv(latest)} | **{fv(best)}** | {fmt_d(latest, first)} | {fmt_d(latest, prev)} |")

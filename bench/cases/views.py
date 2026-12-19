@@ -409,8 +409,11 @@ relay(t *Table) *Table { p=t; p }
 get(m *Many) *Table: &m.b
 get_link(l Link) *Table: l.p
 get_ref(l *Link) *Table: l.p
+local(m *Many) *Table { p=&m.b; p }
+typed(m *Many) *Table { p *Table=&m.b; return p }
+fallible(m *Many) *Table!bad: &m.b
 read_link(a,b *Link) uses alloc { a.p.grow(); _=b.p.rows.len }
-inspect(top *Many,t,u *Table,b bool,links *Links) uses alloc panic:
+inspect(top *Many,t,u *Table,b bool,links *Links)!bad uses alloc panic:
  """ + action + "\n", selfhost_strict=True)
         for name, expected, action in (
             ("alias", "err:E123", "q=&top.a; q.close(); top.a.close()"),
@@ -447,7 +450,13 @@ inspect(top *Many,t,u *Table,b bool,links *Links) uses alloc panic:
             ("get_other", "pass", "q=get(top); q.close(); top.a.close()"),
             ("get_field", "err:E123", "q=get_link(Link{&top.b}); q.data.close(); top.b.data.close()"),
             ("get_ref", "err:E123", "l=Link{&top.b}; q=get_ref(&l); q.data.close(); top.b.data.close()"),
+            ("get_try", "err:E123", "q=fallible(top)?; q.data.close(); top.b.close()"),
+            ("get_try_sibling", "pass", "q=fallible(top)?; q.data.close(); top.a.close()"),
             ("get_branch", "err:E123", "q=&top.a; if b {q=get(top)}; q.close(); top.b.close()"),
+            ("returned_local", "err:E123", "q=local(top); q.close(); top.b.close()"),
+            ("returned_local_sibling", "pass", "q=local(top); q.close(); top.a.close()"),
+            ("returned_typed", "err:E123", "q=&top.a; if b { q=typed(top) }; q.data.close(); top.b.data.close()"),
+            ("returned_typed_sibling", "pass", "q=typed(top); q.data.close(); top.a.close()"),
             ("named_shared", "err:E132", "l=&links.a; r=&links.b; read_link(l,r)"),
         )
     ],

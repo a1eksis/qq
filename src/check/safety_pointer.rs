@@ -38,6 +38,21 @@ impl Checker<'_> {
         Some(arena.get_stmt(body[0]).0)
     }
 
+    // Returning a field through a single temporary preserves the same address.
+    fn getter_result(&self, arena: &Arena, f: FnId) -> Option<ExprId> {
+        let (fid, _, req, ens, body) = self.fn_bodies.get(f.0 as usize)?;
+        if *fid != f || !req.is_empty() || !ens.is_empty() || body.len() > 2 { return None; }
+        let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = arena.get_stmt(*body.last()?).0 else { return None };
+        if body.len() == 1 { return Some(*ret); }
+        let ExprRes::Local(name) = self.expr_res.get(ret)? else { return None };
+        match arena.get_stmt(body[0]).0 {
+            Stmt::DeclVar { name: n, value, .. } if n == name => *value,
+            Stmt::Assign { target, op: AssignOp::Set, value }
+                if matches!(self.expr_res.get(target), Some(ExprRes::Local(n)) if n == name) => Some(*value),
+            _ => None,
+        }
+    }
+
     fn actual(&self, arena: &Arena, call: ExprId, f: FnId, name: &str) -> Option<ExprId> {
         let Expr::Call { args, .. } = arena.get_expr(call).0 else { return None };
         let params = &self.fns[f.0 as usize].params;
@@ -177,6 +192,7 @@ impl Checker<'_> {
         };
         let tail = |body: &[StmtId], out: &mut Vec<Place>| self.pointer_tail(arena, body, sum, sc, st, call, off, out);
         match arena.get_expr(id).0 {
+            Expr::Try(v) if call.is_none() => return self.pointer_inputs(arena, *v, sum, sc, st, None, off, out),
             Expr::IfExpr { then_body, elifs, else_body, .. } => {
                 let mut ok = tail(then_body, out) & tail(else_body, out);
                 for (_, _, b) in elifs { ok &= tail(b, out); }
@@ -259,10 +275,10 @@ impl Checker<'_> {
                 if fm == 0 && args.len() < 64 { return true; }
                 // Resolve direct factory returns by parameter before falling back to the borrow mask.
                 let mut refs = Vec::new();
-                if matches!(self.expr_res.get(&id), Some(ExprRes::Fn(_))) && let Some(stmt) = self.single_body(arena, *f) {
-                    if address && let Stmt::Expr(v) | Stmt::Return(Some(v)) = stmt
-                        && self.getter(arena, id, *f, *v, sum, sc, st, out) { return true; }
-                    if self.pointer_tail(arena, &self.fn_bodies[f.0 as usize].4, sum, sc, st, Some((id,*f)), off, &mut refs) {
+                if matches!(self.expr_res.get(&id), Some(ExprRes::Fn(_))) {
+                    if address && let Some(v) = self.getter_result(arena, *f)
+                        && self.getter(arena, id, *f, v, sum, sc, st, out) { return true; }
+                    if self.single_body(arena, *f).is_some() && self.pointer_tail(arena, &self.fn_bodies[f.0 as usize].4, sum, sc, st, Some((id,*f)), off, &mut refs) {
                         self.resolve_inputs(arena, sum, sc, st, &refs, out);
                         return true;
                     }
@@ -318,7 +334,7 @@ impl Checker<'_> {
         };
         let mut input = Vec::new();
         self.pointer_inputs(arena, value, sum, sc, st, None, off, &mut input);
-        if off == ADDRESS && matches!(arena.get_expr(value).0, Expr::Call { .. }) {
+        if off == ADDRESS && matches!(arena.get_expr(value).0, Expr::Call { .. } | Expr::Try(_)) {
             for &(owner, _, _) in &input {
                 if owner != vid { st.borrows.entry(vid).or_default().insert(owner); }
             }

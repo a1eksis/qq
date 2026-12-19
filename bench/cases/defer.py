@@ -1,6 +1,48 @@
 from . import Case, ALL_RT_INTERP_PROFILES
 
+_TOUCH = """mut calls=0
+touch<T>(p *T) *T uses mem { calls++; p }
+index() uint uses mem { calls++; 1 }
+struct Item: n uint
+Item.close() uses mem: calls+=n
+"""
+
 CASES = [
+    Case(
+        "drop_eval_primitive", "temporal", "run", "pass",
+        """main():
+ n uint=37
+ drop_val(&n)
+ assert(n==37)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "drop_eval_argument_once", "temporal", "run", "pass",
+        _TOUCH + """main() uses mem:
+ x=Item{7}
+ drop_val(touch(&x))
+ assert(calls==8)
+ n uint=37
+ drop_val(touch(&n))
+ assert(calls==9 && n==37)
+ a uint[2]
+ drop_val(&a[index()])
+ assert(calls==10)
+ empty Item[0]
+ drop_val(touch(&empty))
+ assert(calls==11)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "drop_eval_argument_try", "temporal", "run", "pass",
+        """next(p *uint) *uint!bad: fail bad
+go() uint!bad:
+ x=9
+ drop_val(next(&x)?)
+ 7
+main(): assert((go() !bad: 11)==11)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
     Case(
         "t25_warn_leaks", "temporal", "check", "warn:E131",
         """import std/vec

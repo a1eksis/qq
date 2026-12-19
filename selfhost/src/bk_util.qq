@@ -70,3 +70,12 @@ rval_root(sm *Sema, eid uint) uint:
 /// Returns `true` if scalar pattern `pid` matches via a 64-bit equality check against `want`; `false` for wild/range/str/tagged/impossible.
 is_tagged_pat(sm *Sema, sty uint, pi PatInfo) bool:
  !pi.is_const && sm.tys[sty].kind == K_ENUM && sm.enums[sm.tys[sty].a].is_tagged
+
+/// True if `drop_val(id)` with no destructor is guaranteed side-effect-, trap-, and early-return-free.
+pure_drop(sm *Sema, id uint) bool:
+ ex = sm.ctx.exprs[id]; k = ex.kind; rk = sm.einfo[id].rk
+ if k == EK_INT || k == EK_CHAR || k == EK_BOOL || (k == EK_FIELD && rk == RK_CONST): return true
+ if k == EK_IDENT: return rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_SELF_FIELD || rk == RK_CONST
+ if k == EK_ADDROF { ae = sm.ctx.exprs[ex.a]; ark = sm.einfo[ex.a].rk; return ae.kind == EK_IDENT && (ark == RK_LOCAL || ark == RK_SELF || ark == RK_GLOBAL || ark == RK_SELF_FIELD) }
+ if k == EK_TRUST && ex.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[ex.a]]; return st.kind == SK_EXPR && pure_drop(sm, st.a) }
+ k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB || ex.a == BO_MUL) && pure_drop(sm, ex.b) && pure_drop(sm, ex.c)

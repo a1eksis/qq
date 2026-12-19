@@ -200,13 +200,14 @@ impl Lowerer<'_> {
                 self.emit(Inst::Runtime { dst: None, func: RuntimeFn::AsmU32, args: vec![c] });
                 Val::Void
             }
-            Builtin::DropVal(Some(cfid)) => {
+            Builtin::DropVal(close) => {
                 let p = self.arg_scalar(args, 0)?;
-                let err = fn_is_fallible(&self.c.fns[cfid.0 as usize]).then(|| self.new_local());
-                self.emit(Inst::Call { dst: None, err, func: cfid, args: vec![p] });
+                if let Some(func) = close {
+                    let err = fn_is_fallible(&self.c.fns[func.0 as usize]).then(|| self.new_local());
+                    self.emit(Inst::Call { dst: None, err, func, args: vec![p] });
+                }
                 Val::Void
             }
-            Builtin::DropVal(None) => Val::Void,
         })
     }
 

@@ -43,10 +43,10 @@ _emit_mul_const(g *XGen, eid, c, cty uint):
   g.a.mov_ri64(RAX, 0); return
  lr = _lhs_reg(g, eid)
  if c == 1: g.a.mov_rr(RAX, lr)
- elif c == 2: g.a.lea_idx(RAX, lr, lr, 0, 0 as int)
- elif c == 3: g.a.lea_idx(RAX, lr, lr, 1, 0 as int)
- elif c == 5: g.a.lea_idx(RAX, lr, lr, 2, 0 as int)
- elif c == 9: g.a.lea_idx(RAX, lr, lr, 3, 0 as int)
+ elif c == 2: g.a.lea_idx(RAX, lr, lr, 0, 0)
+ elif c == 3: g.a.lea_idx(RAX, lr, lr, 1, 0)
+ elif c == 5: g.a.lea_idx(RAX, lr, lr, 2, 0)
+ elif c == 9: g.a.lea_idx(RAX, lr, lr, 3, 0)
  elif (c & (c - 1)) == 0 { g.a.mov_rr(RAX, lr); g.a.shl_i(RAX, ctz64(c)) }
  elif fits_i32(c): g.a.imul_i(RAX, lr, c as int)
  elif lr != RAX { g.a.mov_ri64(RAX, c); g.a.imul(RAX, lr) }
@@ -54,9 +54,9 @@ _emit_mul_const(g *XGen, eid, c, cty uint):
  norm_reg(g, RAX, cty)
 
 _emit_mul_q(g *XGen, dst, q, d uint):
- if d == 3: g.a.lea_idx(dst, q, q, 1, 0 as int)
- elif d == 5: g.a.lea_idx(dst, q, q, 2, 0 as int)
- elif d == 9: g.a.lea_idx(dst, q, q, 3, 0 as int)
+ if d == 3: g.a.lea_idx(dst, q, q, 1, 0)
+ elif d == 5: g.a.lea_idx(dst, q, q, 2, 0)
+ elif d == 9: g.a.lea_idx(dst, q, q, 3, 0)
  elif d >= 3 && d != 0xffffffffffffffff && ((d + 1) & d) == 0 { g.a.mov_rr(dst, q); g.a.shl_i(dst, ctz64(d + 1)); g.a.sub(dst, q) }
  elif d >= 5 && ((d - 1) & (d - 2)) == 0 { g.a.mov_rr(dst, q); g.a.shl_i(dst, ctz64(d - 1)); g.a.add(dst, q) }
  elif fits_i32(d): g.a.imul_i(dst, q, d as int)
@@ -208,7 +208,7 @@ try_bin_opt(g *XGen, op, lhs, rhs, cty uint) bool uses alloc mem:
   if is_cmp(op):
    lreg = _lhs_reg(g, lhs); g.a.cmp(lreg, rr)
    g.a.setcc(int_cc(op, sg), RAX); g.a.movzx8(RAX, RAX); return true
-  if op == BO_ADD && lr != 0 { g.a.lea_idx(RAX, lr, rr, 0, 0 as int); norm_reg(g, RAX, cty); return true }
+  if op == BO_ADD && lr != 0 { g.a.lea_idx(RAX, lr, rr, 0, 0); norm_reg(g, RAX, cty); return true }
   if op == BO_ADD || op == BO_SUB || op == BO_MUL || op == BO_AND || op == BO_OR || op == BO_XOR:
    x64_expr.emit_val(g, lhs, 0); _emit_alu_rr(g, op, RAX, rr); norm_reg(g, RAX, cty); return true
   x64_expr.emit_val(g, lhs, 0); g.a.mov_rr(RCX, rr); x64_expr.emit_bin_op(g, op, cty); return true
@@ -234,7 +234,7 @@ emit_br_list(g *XGen, cond uint, on_true bool) uses alloc mem:
   isz = g.sm.ty_size(g.sm.unwrap_opt(ct))
   x64_expr.emit_val(g, cond, 0)
   if isz <= 0x7fffffff: g.a.load(RAX, RAX, isz as int, 1)
-  else { add_const(g, R10, RAX, isz); g.a.load(RAX, R10, 0 as int, 1) }
+  else { add_const(g, R10, RAX, isz); g.a.load(RAX, R10, 0, 1) }
   g.a.test_(RAX, RAX); g.brs.push(g.a.jcc_rel32(if on_true: CC_NE else: CC_E)); return
  ex = g.sm.ctx.exprs[cond]; k = ex.kind
  if k == EK_UNARY && ex.a == UO_NOT { emit_br_list(g, ex.b, !on_true); return }
@@ -335,7 +335,7 @@ _emit_idx_reg(g *XGen, idx_e, dst uint):
  ie = g.sm.ctx.exprs[idx_e]
  if ie.kind == EK_BINARY && ie.a == BO_ADD:
   ar = pinned_read(g, ie.b); br = pinned_read(g, ie.c)
-  if ar != 0 && br != 0 { g.a.lea_idx(dst, ar, br, 0, 0 as int); return }
+  if ar != 0 && br != 0 { g.a.lea_idx(dst, ar, br, 0, 0); return }
  x64_expr.emit_val(g, idx_e, 0)
  if dst != RAX: g.a.mov_rr(dst, RAX)
 
@@ -408,7 +408,7 @@ try_field_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
   if g.self_reg == 0: ld64_fp(g, R10, g.self_off)
   g.a.store(br, off as int, sr, sz); return true
  if te.kind == EK_IDENT && rk == RK_GLOBAL:
-  sr = _store_rhs(g, st.c, tt); x64_rt_linux.lea_glob(&g.a, R10, g.glob_off[ei.r1]); g.a.store(R10, 0 as int, sr, sz); return true
+  sr = _store_rhs(g, st.c, tt); x64_rt_linux.lea_glob(&g.a, R10, g.glob_off[ei.r1]); g.a.store(R10, 0, sr, sz); return true
  if te.kind == EK_IDENT && rk == RK_WITH_FIELD:
   off = sm.sfields[sm.structs[ei.r4].f_s + ei.r2].off; if off > 0x7fffffff: return false
   sr = _store_rhs(g, st.c, tt)
@@ -467,10 +467,10 @@ try_local_assign(g *XGen, st Stmt, tt uint) bool uses alloc mem:
    if bop == BO_MUL:
     if rc.v == 0: g.a.mov_ri64(r, 0)
     elif rc.v == 1: _= 0
-    elif rc.v == 2: g.a.lea_idx(r, r, r, 0, 0 as int)
-    elif rc.v == 3: g.a.lea_idx(r, r, r, 1, 0 as int)
-    elif rc.v == 5: g.a.lea_idx(r, r, r, 2, 0 as int)
-    elif rc.v == 9: g.a.lea_idx(r, r, r, 3, 0 as int)
+    elif rc.v == 2: g.a.lea_idx(r, r, r, 0, 0)
+    elif rc.v == 3: g.a.lea_idx(r, r, r, 1, 0)
+    elif rc.v == 5: g.a.lea_idx(r, r, r, 2, 0)
+    elif rc.v == 9: g.a.lea_idx(r, r, r, 3, 0)
     elif (rc.v & (rc.v - 1)) == 0: g.a.shl_i(r, ctz64(rc.v))
     elif fits_i32(rc.v): g.a.imul_i(r, r, rc.v as int)
     else { g.a.mov_ri64(RAX, rc.v); g.a.imul(r, RAX) }

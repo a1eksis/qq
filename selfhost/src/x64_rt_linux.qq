@@ -20,7 +20,7 @@ emit_print_int_prep(a *Asm, fmt_pos, off, vreg, ereg uint, signed bool) uses all
  a.mov_ri64(RAX, '\n' as uint); a.store(RSP, off as int, RAX, 1)
  if signed { a.mov_ri64(R8, 0); a.test_(vreg, vreg); jp = a.jcc_rel32(CC_GE); a.neg(vreg); a.mov_ri64(R8, 1); a.patch_here(jp) }
  a.lea(ereg, RSP, off as int); a.call_pos(fmt_pos)
- if signed { a.test_(R8, R8); jn = a.jcc_rel32(CC_E); a.sub_i(RAX, 1 as int); a.mov_ri64(RCX, '-' as uint); a.store(RAX, 0 as int, RCX, 1); a.add_i(RDX, 1 as int); a.patch_here(jn) }
+ if signed { a.test_(R8, R8); jn = a.jcc_rel32(CC_E); a.sub_i(RAX, 1); a.mov_ri64(RCX, '-' as uint); a.store(RAX, 0, RCX, 1); a.add_i(RDX, 1); a.patch_here(jn) }
 
 // --- Shared ABI & runtime helpers (also used by x64_rt_win and x64_gen) ---
 arg_reg(is_win bool, k uint) uint:
@@ -78,7 +78,7 @@ emit_fmt_u64(a *Asm, val_r, end_r uint) uint uses alloc:
  a.mov_rr(R9, R11); a.mov_ri64(R10, 10)
  lp = a.pos()
  a.mov_ri64(RDX, 0); a.div(R10); a.add_i(RDX, ('0' as uint) as int)
- a.sub_i(R9, 1 as int); a.store(R9, 0 as int, RDX, 1)
+ a.sub_i(R9, 1); a.store(R9, 0, RDX, 1)
  a.test_(RAX, RAX); a.jcc_pos(CC_NE, lp)
  a.mov_rr(RDX, R11); a.sub(RDX, R9)
  a.mov_rr(RAX, R9); a.ret_()
@@ -88,19 +88,19 @@ emit_fmt_u64(a *Asm, val_r, end_r uint) uint uses alloc:
 emit_cstr(a *Asm, a0, a1, alloc_pos, trap_pos, shadow uint) uint uses alloc:
  p = prolog(a, 2, R12, R13, 0, shadow)
  a.mov_rr(R12, a0); a.mov_rr(R13, a1)
- a.cmp_i(a1, -1 as int); j_ovf = a.jcc_rel32(CC_E)
- a.lea(a0, a1, 1 as int); a.call_pos(alloc_pos)
+ a.cmp_i(a1, -1); j_ovf = a.jcc_rel32(CC_E)
+ a.lea(a0, a1, 1); a.call_pos(alloc_pos)
  a.mov_ri64(RCX, 0)
  lp = a.pos()
  a.cmp(RCX, R13); j_d = a.jcc_rel32(CC_AE)
- a.lea_idx(RDX, R12, RCX, 0, 0 as int)
- a.load(RDX, RDX, 0 as int, 1)
- a.lea_idx(R8, RAX, RCX, 0, 0 as int)
- a.store(R8, 0 as int, RDX, 1)
- a.add_i(RCX, 1 as int); a.jmp_pos(lp)
+ a.lea_idx(RDX, R12, RCX, 0, 0)
+ a.load(RDX, RDX, 0, 1)
+ a.lea_idx(R8, RAX, RCX, 0, 0)
+ a.store(R8, 0, RDX, 1)
+ a.add_i(RCX, 1); a.jmp_pos(lp)
  a.patch_here(j_d)
- a.mov_ri64(RDX, 0); a.lea_idx(R8, RAX, R13, 0, 0 as int)
- a.store(R8, 0 as int, RDX, 1)
+ a.mov_ri64(RDX, 0); a.lea_idx(R8, RAX, R13, 0, 0)
+ a.store(R8, 0, RDX, 1)
  epilog(a, 2, R12, R13, 0)
  a.patch_here(j_ovf); trap_oom(a, a0, trap_pos)
  p
@@ -113,25 +113,25 @@ emit_memmove(a *Asm, is_win bool) uint uses alloc:
  a.test_(R9, R9); j0 = a.jcc_rel32(CC_E)
  a.cmp(R10, R11); j1 = a.jcc_rel32(CC_E); jbwd = a.jcc_rel32(CC_A)
  lf8 = a.pos()
- a.cmp_i(R9, 8 as int); lf1j = a.jcc_rel32(CC_B)
- a.load(RAX, R11, 0 as int, 8); a.store(R10, 0 as int, RAX, 8)
- a.add_i(R11, 8 as int); a.add_i(R10, 8 as int); a.sub_i(R9, 8 as int); a.jmp_pos(lf8)
+ a.cmp_i(R9, 8); lf1j = a.jcc_rel32(CC_B)
+ a.load(RAX, R11, 0, 8); a.store(R10, 0, RAX, 8)
+ a.add_i(R11, 8); a.add_i(R10, 8); a.sub_i(R9, 8); a.jmp_pos(lf8)
  a.patch_here(lf1j); a.test_(R9, R9); jf = a.jcc_rel32(CC_E)
  lf1 = a.pos()
- a.load(RAX, R11, 0 as int, 1); a.store(R10, 0 as int, RAX, 1)
- a.add_i(R11, 1 as int); a.add_i(R10, 1 as int); a.sub_i(R9, 1 as int); a.jcc_pos(CC_NE, lf1)
+ a.load(RAX, R11, 0, 1); a.store(R10, 0, RAX, 1)
+ a.add_i(R11, 1); a.add_i(R10, 1); a.sub_i(R9, 1); a.jcc_pos(CC_NE, lf1)
  js = a.jmp_rel32()
  a.patch_here(jbwd); a.add(R10, R9); a.add(R11, R9)
  lb8 = a.pos()
- a.cmp_i(R9, 8 as int); lb1j = a.jcc_rel32(CC_B)
- a.sub_i(R11, 8 as int); a.sub_i(R10, 8 as int)
- a.load(RAX, R11, 0 as int, 8); a.store(R10, 0 as int, RAX, 8)
- a.sub_i(R9, 8 as int); a.jmp_pos(lb8)
+ a.cmp_i(R9, 8); lb1j = a.jcc_rel32(CC_B)
+ a.sub_i(R11, 8); a.sub_i(R10, 8)
+ a.load(RAX, R11, 0, 8); a.store(R10, 0, RAX, 8)
+ a.sub_i(R9, 8); a.jmp_pos(lb8)
  a.patch_here(lb1j); a.test_(R9, R9); jb = a.jcc_rel32(CC_E)
  lb1 = a.pos()
- a.sub_i(R11, 1 as int); a.sub_i(R10, 1 as int)
- a.load(RAX, R11, 0 as int, 1); a.store(R10, 0 as int, RAX, 1)
- a.sub_i(R9, 1 as int); a.jcc_pos(CC_NE, lb1)
+ a.sub_i(R11, 1); a.sub_i(R10, 1)
+ a.load(RAX, R11, 0, 1); a.store(R10, 0, RAX, 1)
+ a.sub_i(R9, 1); a.jcc_pos(CC_NE, lb1)
  a.patch_here(j0); a.patch_here(j1); a.patch_here(jf); a.patch_here(js); a.patch_here(jb)
  a.ret_()
  p
@@ -143,11 +143,11 @@ emit_memset(a *Asm, is_win bool) uint uses alloc:
  a.mov_rr(R9, arg_reg(is_win, 2))
  a.mov_ri64(R11, 0x0101010101010101); a.imul(RAX, R11)
  l8 = a.pos()
- a.cmp_i(R9, 8 as int); l1j = a.jcc_rel32(CC_B)
- a.store(R10, 0 as int, RAX, 8); a.add_i(R10, 8 as int); a.sub_i(R9, 8 as int); a.jmp_pos(l8)
+ a.cmp_i(R9, 8); l1j = a.jcc_rel32(CC_B)
+ a.store(R10, 0, RAX, 8); a.add_i(R10, 8); a.sub_i(R9, 8); a.jmp_pos(l8)
  a.patch_here(l1j); a.test_(R9, R9); jd = a.jcc_rel32(CC_E)
  l1 = a.pos()
- a.store(R10, 0 as int, RAX, 1); a.add_i(R10, 1 as int); a.sub_i(R9, 1 as int); a.jcc_pos(CC_NE, l1)
+ a.store(R10, 0, RAX, 1); a.add_i(R10, 1); a.sub_i(R9, 1); a.jcc_pos(CC_NE, l1)
  a.patch_here(jd); a.ret_()
  p
 
@@ -158,9 +158,9 @@ emit_str_eq(a *Asm, is_win bool) uint uses alloc:
  a.test_(a1, a1); j_eq = a.jcc_rel32(CC_E)
  a.mov_rr(R10, a0); a.mov_rr(R11, a2); a.mov_rr(RAX, a1)
  lp = a.pos()
- a.sub_i(RAX, 1 as int)
- a.lea_idx(R8, R10, RAX, 0, 0 as int); a.load(R8, R8, 0 as int, 1)
- a.lea_idx(R9, R11, RAX, 0, 0 as int); a.load(R9, R9, 0 as int, 1)
+ a.sub_i(RAX, 1)
+ a.lea_idx(R8, R10, RAX, 0, 0); a.load(R8, R8, 0, 1)
+ a.lea_idx(R9, R11, RAX, 0, 0); a.load(R9, R9, 0, 1)
  a.cmp(R8, R9); j_ne2 = a.jcc_rel32(CC_NE)
  a.test_(RAX, RAX); a.jcc_pos(CC_NE, lp)
  a.patch_here(j_eq); a.mov_ri64(RAX, 1); a.ret_()
@@ -172,7 +172,7 @@ rt_bit(m, id uint) bool: (m & (1 << id)) != 0
 sys(a *Asm, n uint) uses alloc:
  a.mov_ri64(RAX, n); a.syscall_()
 norm_sys(a *Asm, null_err bool) uses alloc:
- a.cmp_i(RAX, -4095 as int)
+ a.cmp_i(RAX, -4095)
  if null_err { j = a.jcc_rel32(CC_B); a.mov_ri64(RAX, 0); a.patch_here(j) }
  else { a.mov_ri64(RCX, U64_MAX); a.cmovcc(CC_AE, RAX, RCX) }
 
@@ -182,10 +182,10 @@ _leaf_sys(a *Asm, n uint) uint:
 emit_start(a *Asm, main_pos, argc_off uint) uint uses alloc:
  a.align_nop(16)
  p = a.pos()
- a.load(RDI, RSP, 0 as int, 8); a.lea(RSI, RSP, 8 as int)
+ a.load(RDI, RSP, 0, 8); a.lea(RSI, RSP, 8)
  lea_glob(a, RDX, argc_off)
- a.store(RDX, 0 as int, RDI, 8); a.store(RDX, 8 as int, RSI, 8)
- a.mov_ri64(RBP, 0); a.and_i(RSP, -16 as int)
+ a.store(RDX, 0, RDI, 8); a.store(RDX, 8, RSI, 8)
+ a.mov_ri64(RBP, 0); a.and_i(RSP, -16)
  a.call_pos(main_pos)
  a.mov_rr(RDI, RAX); sys(a, _SYS_EXIT_GROUP); a.ud2()
  p
@@ -236,7 +236,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses allo
   if rt_bit(used, RT_EPUTS): rpos[RT_EPUTS] = _emit_puts(a, 2, nl)
  if rt_bit(used, RT_PRINT_U): rpos[RT_PRINT_U] = _emit_print_int(a, fmt_pos, false)
  if rt_bit(used, RT_PRINT_I): rpos[RT_PRINT_I] = _emit_print_int(a, fmt_pos, true)
- if rt_bit(used, RT_ARGS_LEN) { p = a.pos(); lea_glob(a, RAX, argc_off); a.load(RAX, RAX, 0 as int, 8); a.ret_(); rpos[RT_ARGS_LEN] = p }
+ if rt_bit(used, RT_ARGS_LEN) { p = a.pos(); lea_glob(a, RAX, argc_off); a.load(RAX, RAX, 0, 8); a.ret_(); rpos[RT_ARGS_LEN] = p }
  if rt_bit(used, RT_ARG): rpos[RT_ARG] = _emit_arg(a, argc_off)
  if rt_bit(used, RT_MEMMOVE): rpos[RT_MEMMOVE] = emit_memmove(a, false)
  if rt_bit(used, RT_MEMSET): rpos[RT_MEMSET] = emit_memset(a, false)
@@ -259,18 +259,18 @@ _emit_alloc(a *Asm, trap_pos uint) uint:
  a.push(R12)
  a.test_(RDI, RDI); j_nz = a.jcc_rel32(CC_NE); a.mov_ri64(RDI, 1); a.patch_here(j_nz)
  a.mov_rr(R12, RDI); a.test_(R12, R12); j_o0 = a.jcc_rel32(CC_S)
- a.add_i(R12, 4111 as int); a.and_i(R12, -4096 as int)
+ a.add_i(R12, 4111); a.and_i(R12, -4096)
  a.mov_ri64(RDI, 0); a.mov_rr(RSI, R12); a.mov_ri64(RDX, 3)
  a.mov_ri64(R10, 0x22); a.mov_ri64(R8, U64_MAX); a.mov_ri64(R9, 0)
  sys(a, _SYS_MMAP); norm_sys(a, true); a.test_(RAX, RAX); j_o1 = a.jcc_rel32(CC_E)
- a.store(RAX, 0 as int, R12, 8); a.add_i(RAX, 16 as int); a.pop(R12); a.ret_()
+ a.store(RAX, 0, R12, 8); a.add_i(RAX, 16); a.pop(R12); a.ret_()
  a.patch_here(j_o0); a.patch_here(j_o1); trap_oom(a, RDI, trap_pos)
  p
 
 _emit_free(a *Asm) uint:
  p = a.pos()
  a.test_(RDI, RDI); jd = a.jcc_rel32(CC_E)
- a.sub_i(RDI, 16 as int); a.load(RSI, RDI, 0 as int, 8); sys(a, _SYS_MUNMAP)
+ a.sub_i(RDI, 16); a.load(RSI, RDI, 0, 8); sys(a, _SYS_MUNMAP)
  a.patch_here(jd); a.ret_()
  p
 
@@ -280,19 +280,19 @@ _emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
  _= prolog(a, 2, R12, R13, 0, 0)
  a.test_(RSI, RSI); j_nz = a.jcc_rel32(CC_NE); a.mov_ri64(RSI, 1); a.patch_here(j_nz)
  a.mov_rr(R12, RSI); a.test_(R12, R12); j_o0 = a.jcc_rel32(CC_S)
- a.sub_i(RDI, 16 as int); a.load(R13, RDI, 0 as int, 8)
- a.add_i(R12, 4111 as int); a.and_i(R12, -4096 as int)
+ a.sub_i(RDI, 16); a.load(R13, RDI, 0, 8)
+ a.add_i(R12, 4111); a.and_i(R12, -4096)
  a.cmp(R12, R13); j_same = a.jcc_rel32(CC_E)
  a.mov_rr(RSI, R13); a.mov_rr(RDX, R12); a.mov_ri64(R10, 1)
- sys(a, _SYS_MREMAP); a.cmp_i(RAX, -4095 as int); fallback = a.jcc_rel32(CC_AE)
- a.store(RAX, 0 as int, R12, 8); a.add_i(RAX, 16 as int); j_ok = a.jmp_rel32()
+ sys(a, _SYS_MREMAP); a.cmp_i(RAX, -4095); fallback = a.jcc_rel32(CC_AE)
+ a.store(RAX, 0, R12, 8); a.add_i(RAX, 16); j_ok = a.jmp_rel32()
  // A kernel or ABI translator may support mmap but not relocating mremap.
  a.patch_here(fallback); a.cmp(R12, R13); shrinking = a.jcc_rel32(CC_B)
- a.mov_rr(RSI, RDI); a.lea(RDI, R12, -16 as int); a.mov_rr(R12, RSI); a.call_pos(alloc_pos)
- a.lea(RSI, R12, 16 as int); a.mov_rr(RDI, RAX); a.lea(RCX, R13, -16 as int); a.rep_movsb()
+ a.mov_rr(RSI, RDI); a.lea(RDI, R12, -16); a.mov_rr(R12, RSI); a.call_pos(alloc_pos)
+ a.lea(RSI, R12, 16); a.mov_rr(RDI, RAX); a.lea(RCX, R13, -16); a.rep_movsb()
  a.mov_rr(RDI, R12); a.mov_rr(R12, RAX); a.mov_rr(RSI, R13); sys(a, _SYS_MUNMAP)
  a.mov_rr(RAX, R12); copied = a.jmp_rel32()
- a.patch_here(shrinking); a.patch_here(j_same); a.lea(RAX, RDI, 16 as int)
+ a.patch_here(shrinking); a.patch_here(j_same); a.lea(RAX, RDI, 16)
  a.patch_here(j_ok); a.patch_here(copied); epilog(a, 2, R12, R13, 0)
  a.patch_here(j_o0); trap_oom(a, RDI, trap_pos)
  a.patch_here(j_null); a.mov_rr(RDI, RSI); a.jmp_pos(alloc_pos)
@@ -302,10 +302,10 @@ _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:
  p = prolog(a, 2, R12, R13, 0, 0)
  a.mov_rr(R12, RDX); a.mov_rr(R13, RCX); a.call_pos(cstr_pos)
  a.mov_rr(RSI, RAX); a.mov_ri64(RDX, 0)
- a.cmp_i(R12, 1 as int); j1 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x241); a.patch_here(j1)
- a.cmp_i(R12, 2 as int); j2 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x42); a.patch_here(j2)
- a.cmp_i(R12, 3 as int); j3 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x441); a.patch_here(j3)
- a.cmp_i(R12, 4 as int); j4 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0xc1); a.patch_here(j4)
+ a.cmp_i(R12, 1); j1 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x241); a.patch_here(j1)
+ a.cmp_i(R12, 2); j2 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x42); a.patch_here(j2)
+ a.cmp_i(R12, 3); j3 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x441); a.patch_here(j3)
+ a.cmp_i(R12, 4); j4 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0xc1); a.patch_here(j4)
  a.test_(R13, R13); jm = a.jcc_rel32(CC_NE); a.mov_ri64(R13, 0o644); a.patch_here(jm)
  a.mov_rr(R12, RSI); a.mov_ri64(RDI, _AT_FDCWD); a.mov_rr(R10, R13)
  sys(a, _SYS_OPENAT); norm_sys(a, false); a.mov_rr(R13, RAX)
@@ -334,19 +334,19 @@ _emit_at(a *Asm, cstr_pos, free_pos, num, a2 uint, zero_r10 bool) uint:
 
 _emit_file_size(a *Asm) uint:
  p = a.pos()
- a.sub_i(RSP, 144 as int); a.mov_rr(RSI, RSP); sys(a, _SYS_FSTAT)
- a.cmp_i(RAX, -4095 as int); je = a.jcc_rel32(CC_AE)
- a.load(RAX, RSP, 48 as int, 8); a.add_i(RSP, 144 as int); a.ret_()
- a.patch_here(je); a.mov_ri64(RAX, U64_MAX); a.add_i(RSP, 144 as int); a.ret_()
+ a.sub_i(RSP, 144); a.mov_rr(RSI, RSP); sys(a, _SYS_FSTAT)
+ a.cmp_i(RAX, -4095); je = a.jcc_rel32(CC_AE)
+ a.load(RAX, RSP, 48, 8); a.add_i(RSP, 144); a.ret_()
+ a.patch_here(je); a.mov_ri64(RAX, U64_MAX); a.add_i(RSP, 144); a.ret_()
  p
 
 _emit_clock_ns(a *Asm) uint:
  p = a.pos()
- a.sub_i(RSP, 16 as int); a.mov_ri64(RDI, 1); a.mov_rr(RSI, RSP)
+ a.sub_i(RSP, 16); a.mov_ri64(RDI, 1); a.mov_rr(RSI, RSP)
  sys(a, _SYS_CLOCK_GETTIME)
- a.load(RAX, RSP, 0 as int, 8); a.imul_i(RAX, RAX, 1000000000 as int)
- a.load(RCX, RSP, 8 as int, 8); a.add(RAX, RCX)
- a.add_i(RSP, 16 as int); a.ret_()
+ a.load(RAX, RSP, 0, 8); a.imul_i(RAX, RAX, 1000000000)
+ a.load(RCX, RSP, 8, 8); a.add(RAX, RCX)
+ a.add_i(RSP, 16); a.ret_()
  p
 
 _emit_sys_random(a *Asm) uint:
@@ -355,7 +355,7 @@ _emit_sys_random(a *Asm) uint:
  lp = a.pos()
  a.test_(R9, R9); j_ok = a.jcc_rel32(CC_E)
  a.mov_rr(RDI, R8); a.mov_rr(RSI, R9); a.mov_ri64(RDX, 0); sys(a, _SYS_GETRANDOM)
- a.cmp_i(RAX, -4 as int); a.jcc_pos(CC_E, lp)
+ a.cmp_i(RAX, -4); a.jcc_pos(CC_E, lp)
  a.test_(RAX, RAX); j_err = a.jcc_rel32(CC_LE)
  a.add(R8, RAX); a.sub(R9, RAX); a.jmp_pos(lp)
  a.patch_here(j_ok); a.mov_ri64(RAX, 0); a.ret_()
@@ -366,7 +366,7 @@ _emit_sleep_ns(a *Asm) uint:
  p = a.pos()
  a.mov_rr(RAX, RDI); a.mov_ri64(RDX, 0); a.mov_ri64(RCX, 1000000000); a.div(RCX)
  a.push(RDX); a.push(RAX); a.mov_rr(RDI, RSP); a.mov_ri64(RSI, 0)
- sys(a, _SYS_NANOSLEEP); a.add_i(RSP, 16 as int); a.ret_()
+ sys(a, _SYS_NANOSLEEP); a.add_i(RSP, 16); a.ret_()
  p
 
 _emit_puts(a *Asm, fd, nl uint) uint:
@@ -379,17 +379,17 @@ _emit_puts(a *Asm, fd, nl uint) uint:
 _emit_print_int(a *Asm, fmt_pos uint, signed bool) uint:
  p = prolog(a, 0, 0, 0, 0, 32)
  emit_print_int_prep(a, fmt_pos, 31, RDI, RSI, signed)
- a.add_i(RDX, 1 as int); a.mov_rr(RSI, RAX); a.mov_ri64(RDI, 1); sys(a, _SYS_WRITE)
+ a.add_i(RDX, 1); a.mov_rr(RSI, RAX); a.mov_ri64(RDI, 1); sys(a, _SYS_WRITE)
  epilog(a, 0, 0, 0, 0)
  p
 
 /// Returns `(RAX = ptr, RDX = len)` for `argv[RDI]`, or `(0, 0)` if out of bounds.
 _emit_arg(a *Asm, argc_off uint) uint:
  p = a.pos()
- lea_glob(a, RAX, argc_off); a.load(RCX, RAX, 0 as int, 8)
+ lea_glob(a, RAX, argc_off); a.load(RCX, RAX, 0, 8)
  a.cmp(RDI, RCX); j_oob = a.jcc_rel32(CC_AE)
- a.load(RCX, RAX, 8 as int, 8)
- a.lea_idx(RCX, RCX, RDI, 3, 0 as int); a.load(RCX, RCX, 0 as int, 8)
+ a.load(RCX, RAX, 8, 8)
+ a.lea_idx(RCX, RCX, RDI, 3, 0); a.load(RCX, RCX, 0, 8)
  ret_cstr(a)
  a.patch_here(j_oob); ret_none(a)
  p
@@ -401,17 +401,17 @@ ret_none(a *Asm) uses alloc:
 ret_cstr(a *Asm) uses alloc:
  a.mov_ri64(RDX, 0)
  lp = a.pos()
- a.load_idx(R8, RCX, RDX, 0, 0 as int, 1)
+ a.load_idx(R8, RCX, RDX, 0, 0, 1)
  a.test_(R8, R8); jd = a.jcc_rel32(CC_E)
- a.add_i(RDX, 1 as int); a.jmp_pos(lp)
+ a.add_i(RDX, 1); a.jmp_pos(lp)
  a.patch_here(jd); a.mov_rr(RAX, RCX); a.ret_()
 
 _emit_path_kind(a *Asm, cstr_pos, free_pos uint) uint:
  p = prolog(a, 2, R12, R13, 0, 144)
  a.call_pos(cstr_pos); a.mov_rr(R12, RAX)
  a.mov_ri64(RDI, _AT_FDCWD); a.mov_rr(RSI, R12); a.mov_rr(RDX, RSP); a.mov_ri64(R10, 0x100)
- sys(a, _SYS_NEWFSTATAT); a.cmp_i(RAX, -4095 as int); je = a.jcc_rel32(CC_AE)
- a.load(RAX, RSP, 24 as int, 4); a.and_i(RAX, 0xf000 as int); a.mov_ri64(R13, 0)
+ sys(a, _SYS_NEWFSTATAT); a.cmp_i(RAX, -4095); je = a.jcc_rel32(CC_AE)
+ a.load(RAX, RSP, 24, 4); a.and_i(RAX, 0xf000 as int); a.mov_ri64(R13, 0)
  a.cmp_i(RAX, 0x8000 as int); j1 = a.jcc_rel32(CC_NE); a.mov_ri64(R13, 1); a.patch_here(j1)
  a.cmp_i(RAX, 0x4000 as int); j2 = a.jcc_rel32(CC_NE); a.mov_ri64(R13, 2); a.patch_here(j2)
  a.cmp_i(RAX, 0xa000 as int); j3 = a.jcc_rel32(CC_NE); a.mov_ri64(R13, 3); a.patch_here(j3)

@@ -254,12 +254,7 @@ loop_jump(sc *SCtx, is_brk bool, st *State, fe *uint) uses alloc mem io:
  run_cleanups_to(sc, d, st, fe)
  loop_edge(sc, is_brk, st)
 
-pop_state(v *Vec<State>) State uses alloc:
- assert(v.len > 0)
- v.truncate(v.len - 1)
- res = state_new(0)
- trust { memcpy((&res) as *byte, (&v.ptr[v.len]) as *byte, State.size) }
- res
+pop_state(v *Vec<State>) State: v.swap_remove(v.len-1)
 
 state_reset_n(st *State, nloc uint) uses alloc:
  st.flags.clear()
@@ -277,11 +272,20 @@ state_take_clone(sc *SCtx, src *State) State uses alloc:
  if sc.spool.len > 0 { s = pop_state(&sc.spool); state_reset_copy(&s, src); return s }
  s = state_new(0); state_reset_copy(&s, src); s
 
-state_put(sc *SCtx, s *State) uses alloc:
- if sc.spool.len < 32:
-  sc.spool.reserve(1)
-  trust { memcpy((&sc.spool.ptr[sc.spool.len]) as *byte, s as const *byte, State.size); sc.spool.len++; memzero(s as *byte, State.size) }
- else: state_close(s)
+// Move into an empty slot and disarm the original owner.
+_move(dst,src *State):
+ trust { memcpy(dst as *byte,src as const *byte,State.size); memzero(src as *byte,State.size) }
+
+state_put(sc *SCtx,s *State) uses alloc:
+ if sc.spool.len>=32 { state_close(s); return }
+ sc.spool.reserve(1)
+ trust { _move(&sc.spool.ptr[sc.spool.len],s); sc.spool.len++ }
+
+collect_edges(sc *SCtx,ed *LoopEdges,brk *State,has_brk *bool) uses alloc:
+ if ed.has_brk:
+  if *has_brk { _=state_union_chg(brk,&ed.brk); state_put(sc,&ed.brk) }
+  else { _move(brk,&ed.brk); *has_brk=true }
+ if ed.has_cont: state_put(sc,&ed.cont)
 
 state_merge_pool(sc *SCtx, acc *State, has_acc *bool, b *State) uses alloc:
  if !b.diverged:

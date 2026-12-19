@@ -43,10 +43,19 @@ _env_clone(v *Ver, e *Env) Env uses alloc mem:
  if e.vals.len > 0 { trust { memcpy(r.vals.ptr as *byte, e.vals.ptr as const *byte, e.vals.len * Val.size); r.vals.len = e.vals.len } }
  if e.rels.len > 0 { if r.rels.cap < e.rels.len { r.rels.reserve(e.rels.len) }; trust { memcpy(r.rels.ptr as *byte, e.rels.ptr as const *byte, e.rels.len * Rel.size); r.rels.len = e.rels.len } }
  r.bloom = e.bloom; r.dead = e.dead; r.over = e.over; r.br = e.br; r
-_env_put(v *Ver, e *Env) uses alloc mem:
- if v.epool.len < 32 { tmp = Env{}; trust { memcpy((&tmp) as *byte, e as const *byte, Env.size); memzero(e as *byte, Env.size) }; v.epool.push(tmp) }
- else { e.vals.close(); e.rels.close() }
-_env_take(v *Ver, dst *Env, src Env) uses alloc mem { old = Env{}; trust { memcpy((&old) as *byte, dst as *byte, Env.size); memcpy(dst as *byte, (&src) as *byte, Env.size) }; _env_put(v, &old) }
+_move_env(dst,src *Env) uses mem:
+ memcpy(dst as *byte,src as const *byte,Env.size)
+ memzero(src as *byte,Env.size)
+_env_put(v *Ver,e *Env) uses alloc mem:
+ if v.epool.len>=32 { e.vals.close(); e.rels.close(); return }
+ v.epool.reserve(1)
+ _move_env(&v.epool.ptr[v.epool.len],e)
+ v.epool.len++
+_env_take(v *Ver,dst,src *Env) uses alloc mem:
+ old=Env{}
+ memcpy((&old) as *byte,dst as const *byte,Env.size)
+ _move_env(dst,src)
+ _env_put(v,&old)
 _env_has(e *Env, a, op, b uint) bool { if e.rels.len == 0 { return false }; c = _canon(a, op, b); bm = (1 << (c.a & 63)) | (1 << (c.b & 63)); if (e.bloom & bm) != bm { return false }; for r in e.rels { if r.a == c.a && r.op == c.op && r.b == c.b { return true } }; false }
 _ord_chk(e *Env, x uint, r uint, y uint, lt uint, le uint) uint { if _env_has(e, x, lt, y) { if r in lt, le, R_NE { return CM_TRUE }; if r == R_EQ { return CM_FALSE } }; if _env_has(e, y, lt, x) { if r == R_NE { return CM_TRUE }; if r in R_EQ, lt, le { return CM_FALSE } }; if r == le && _env_has(e, x, le, y) { return CM_TRUE }; if r == lt && _env_has(e, y, le, x) { return CM_FALSE }; CM_UNK }
 _env_check_only(e *Env, x uint, r uint, y uint) uint { if x == y || _env_has(e, x, R_EQ, y) { return if r in R_EQ, R_LEU, R_LES: CM_TRUE else: CM_FALSE }; u = _ord_chk(e, x, r, y, R_LTU, R_LEU); if u != CM_UNK { return u }; s = _ord_chk(e, x, r, y, R_LTS, R_LES); if s != CM_UNK { return s }; if _env_has(e, x, R_NE, y) { return if r == R_NE: CM_TRUE elif r == R_EQ: CM_FALSE else: CM_UNK }; CM_UNK }
@@ -268,7 +277,7 @@ _eval(v *Ver, e *Env, id uint) Ev uses alloc mem:
    rb = _env_clone(v, e); spv = _pv_snap(v); _refine(v, &rb, ex.b, ia)
    if rb.dead { _env_put(v, &rb); return _ev_x(if ia: 0 else: 1) }
    pu = _push_pc(v, ex.b, !ia); be = _eval(v, &rb, ex.c); _pop_pc(v, pu)
-   if (ia && ae.v.lo > 0) || (!ia && ae.v.hi == 0) { _env_take(v, e, rb); return be }
+   if (ia && ae.v.lo > 0) || (!ia && ae.v.hi == 0) { _env_take(v,e,&rb); return be }
    if !v.peek { _pv_rest(v, spv & _pv_snap(v)); _env_join_into(e, &rb) }
    _env_put(v, &rb); return if ia && be.v.hi == 0: _ev_x(0) elif !ia && be.v.lo > 0: _ev_x(1) else: _ev_v(v_bool())
   ae = _eval(v, e, ex.b); be = _eval(v, e, ex.c); ta = v.sm.einfo[ex.b].ty; tb = v.sm.einfo[ex.c].ty
@@ -288,7 +297,7 @@ _eval(v *Ver, e *Env, id uint) Ev uses alloc mem:
  elif k == EK_IF && !v.peek { _exec_if(v, e, ex.a, 0) }
  elif k == EK_MATCH && !v.peek { _exec_match(v, e, ex.a, ex.b, ex.c, 0) }
  elif k == EK_TRUST && !v.peek { _exec_blk(v, e, ex.a, ex.b, 0) }
- elif k == EK_CATCH { _ = _eval(v, e, ex.a); if !v.peek { ja = JoinAcc{env=_env_clone(v, e) pv=_pv_snap(v) live=!e.dead}; spv = ja.pv; for i..ex.c { ca = v.ctx.carms[ex.b + i]; ce = _env_clone(v, e); ce.br = true; ce.over = true; _pv_rest(v, spv); _exec_blk(v, &ce, ca.b_s, ca.b_n, 0); _join_br(v, &ja, &ce) }; _take_ja(v, e, &ja); _pv_rest(v, if ja.live: ja.pv else: spv) } }
+ elif k == EK_CATCH { _ = _eval(v, e, ex.a); if !v.peek { ja = JoinAcc{env=_env_clone(v, e) pv=_pv_snap(v) live=!e.dead}; spv = ja.pv; for i..ex.c { ca = v.ctx.carms[ex.b + i]; ce = _env_clone(v, e); ce.br = true; ce.over = true; _pv_rest(v, spv); _exec_blk(v, &ce, ca.b_s, ca.b_n, 0); _join_br(v, &ja, &ce) }; _env_take(v,e,&ja.env); _pv_rest(v, if ja.live: ja.pv else: spv) } }
  elif k == EK_COALESCE { _ = _eval(v, e, ex.a); if !v.peek { rb = _env_clone(v, e); rb.br = true; spv = _pv_snap(v); _ = _eval(v, &rb, ex.b); _pv_rest(v, spv & _pv_snap(v)); _env_join_into(e, &rb); _env_put(v, &rb) } }
  _ev_v(v_for_ty(v.sm, ei.ty))
 _eval_call(v *Ver, e *Env, ex Expr, rty uint) Ev uses alloc mem:
@@ -306,7 +315,6 @@ _eval_call(v *Ver, e *Env, ex Expr, rty uint) Ev uses alloc mem:
  _havoc_mem(v, e)
  if ci.rk == RK_IFACE_CALL: _ev_top() else: _ev_v(v_for_ty(v.sm, rty))
 
-_take_ja(v *Ver, dst *Env, ja *JoinAcc) uses alloc mem { tmp = Env{}; trust { memcpy((&tmp) as *byte, (&ja.env) as *byte, Env.size) }; _env_take(v, dst, tmp) }
 _join_br(v *Ver, ja *JoinAcc, b *Env) uses alloc mem { if !b.dead { tpv = _pv_snap(v); ja.pv = if ja.live: ja.pv & tpv else: tpv; ja.live = true; _env_join_into(&ja.env, b) }; _env_put(v, b) }
 _run_arm(v *Ver, ja *JoinAcc, rem *Env, rpv uint, cond uint, hb bool, bvar uint, bty uint, bs uint, bn uint, rm uint) bool uses alloc mem { be = _env_clone(v, rem); _pv_rest(v, rpv); if hb { be.br = true; be.over = true; if bvar < be.nloc { _kill_loc(v, &be, bvar, false); _env_set(&be, bvar, v_for_ty(v.sm, bty)) } } else { _refine(v, &be, cond, true); _refine(v, rem, cond, false); if !rem.dead { be.br = true } }; wl = !be.dead; if wl { pu = if hb: false else: _push_pc(v, cond, false); _exec_blk(v, &be, bs, bn, rm); _pop_pc(v, pu); _join_br(v, ja, &be) } else { _env_put(v, &be) }; wl }
 _exec_if(v *Ver, e *Env, if_id uint, rm uint) uses alloc mem:
@@ -317,11 +325,11 @@ _exec_if(v *Ver, e *Env, if_id uint, rm uint) uses alloc mem:
  for i..ifd.el_n { if rem.dead { break }; el = v.ctx.elifs[ifd.el_s + i]; _ = _eval(v, &rem, el.cond); epv = _pv_snap(v); if ap { rem.br = true }; if _run_arm(v, &ja, &rem, epv, el.cond, el.has_bind, v.sm.elif_var[ifd.el_s + i], v.sm.elif_ty[ifd.el_s + i], el.b_s, el.b_n, irm) { ap = true }; _pv_rest(v, epv); if !el.has_bind && !rem.dead && _push_pc(v, el.cond, true) { ec++ } }
  if !rem.dead { if ap { rem.br = true }; if ifd.eb_n > 0 { _exec_blk(v, &rem, ifd.eb_s, ifd.eb_n, irm) }; _join_br(v, &ja, &rem) } else { _env_put(v, &rem) }
  for _..ec { _pop_pc(v, true) }
- _pop_pc(v, npu); _take_ja(v, e, &ja); _pv_rest(v, if ja.live: ja.pv else: spv)
+ _pop_pc(v, npu); _env_take(v,e,&ja.env); _pv_rest(v, if ja.live: ja.pv else: spv)
 _exec_match(v *Ver, e *Env, scrut uint, a_s uint, a_n uint, rm uint) uses alloc mem:
  _ = _eval(v, e, scrut); spv = _pv_snap(v); irm = if rm != 0: 1 else: 0; acc = _env_pop(v, e.nloc); acc.dead = true; ja = JoinAcc{env=acc}
  for i..a_n { ar = v.ctx.arms[a_s + i]; ae = _env_clone(v, e); ae.br = true; ae.over = true; _pv_rest(v, spv); for q..ar.p_n { pi = v.sm.pinfo[ar.p_s + q]; for r..pi.b_n { pb = v.sm.pbinds[pi.b_s + r]; if pb.var_id < ae.nloc { _kill_loc(v, &ae, pb.var_id, false); _env_set(&ae, pb.var_id, v_for_ty(v.sm, pb.ty)) } } }; _exec_blk(v, &ae, ar.b_s, ar.b_n, irm); _join_br(v, &ja, &ae) }
- _take_ja(v, e, &ja); _pv_rest(v, if ja.live: ja.pv else: spv)
+ _env_take(v,e,&ja.env); _pv_rest(v, if ja.live: ja.pv else: spv)
 _slot_mut(sl uint, nloc uint, w Walk, am uint) bool { if sl == NO { return true }; lid = if sl >= nloc: sl - nloc else: sl; lid >= 64 || ((w.mask & (1 << lid)) != 0) || (w.mem && ((am & (1 << lid)) != 0)) }
 _exec_stmt(v *Ver, e *Env, sid uint) uses alloc mem:
  if e.dead { return }
@@ -360,7 +368,7 @@ _exec_stmt(v *Ver, e *Env, sid uint) uses alloc mem:
   if !e.dead { _exec_blk(v, e, st.b, st.c, 0); _check_cont_invs(v, e) }
   v.inv_ctx = oinv; v.loop_def_base = oldb; _pop_pc(v, pu); for _..ipc { _pop_pc(v, true) }
   ok = _finish_invs(v, &pre, spv, st.e, st.f, base, t0)
-  _env_take(v, e, pre); _pv_rest(v, spv); _havoc_mut(v, e, w); e.over = true
+  _env_take(v,e,&pre); _pv_rest(v, spv); _havoc_mut(v, e, w); e.over = true
   if !st.flag && !w.brk { if st.f > 0 && ok { _ = _refine_invs(v, e, st.e, st.f, true) }; _refine(v, e, st.a, false); _ = _push_pc(v, st.a, true) }
  elif k == SK_FOR_RANGE || k == SK_FOR_ITER:
   ir = k == SK_FOR_RANGE; incl = ir && st.flag; if !ir { _ = _eval(v, e, st.a) }
@@ -382,7 +390,7 @@ _exec_stmt(v *Ver, e *Env, sid uint) uses alloc mem:
   if !e.dead { _exec_blk(v, e, st.c, st.d, 0); _check_cont_invs(v, e) }
   v.inv_ctx = oinv; v.loop_def_base = oldb; for _..ipc { _pop_pc(v, true) }
   _ = _finish_invs(v, &pre, spv, st.e, st.f, base, t0)
-  _env_take(v, e, pre); _pv_rest(v, spv); _havoc_mut(v, e, w); e.over = true
+  _env_take(v,e,&pre); _pv_rest(v, spv); _havoc_mut(v, e, w); e.over = true
  elif k == SK_TRUST { _exec_blk(v, e, st.a, st.b, 0) }
  elif k == SK_DEFER { if v.want_obs { de = _env_new(v, e.nloc); de.over = true; de.br = true; spv = _pv_snap(v); _pv_rest(v, 0); odb = v.defers.len; _exec_blk(v, &de, st.a, st.b, 0); v.defers.len = odb; _env_put(v, &de); _pv_rest(v, spv) }; v.defers.push(DeferItem{s=st.a n=st.b}) }
 _exec_blk(v *Ver, e *Env, s uint, n uint, rm uint) uses alloc mem:

@@ -485,15 +485,11 @@ _safety_loop(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair,
   for k..in_: _=safety_expr.safety_expr(sc, sc.sm.ctx.ids[is_ + k], &ls, false, false)
   sc.loops.push(LoopEdges{cleanup_depth=sc.cleanups.len brk=state_new(0) cont=state_new(0) has_brk=false has_cont=false})
   lfe = *fe; _=safety_block(sc, bs, bn, &ls, false, false, if iter == 0: fe else: &lfe)
-  ed = pop_loop(&sc.loops)
-  if ed.has_brk:
-   if !has_brk { trust { memcpy((&brk) as *byte, (&ed.brk) as const *byte, State.size); memzero((&ed.brk) as *byte, State.size) }; has_brk = true }
-   else { _=state_union_chg(&brk, &ed.brk); safety_defer.state_put(sc, &ed.brk) }
-  if !ed.has_cont && ls.diverged { safety_defer.state_put(sc, &ls); conv = true; break }
-  chg = false
-  if !ls.diverged: chg = safety_arena.state_union_chg_loop(st, &ls, &sc.born, myl)
-  safety_defer.state_put(sc, &ls)
-  if ed.has_cont { if safety_arena.state_union_chg_loop(st, &ed.cont, &sc.born, myl) { chg = true }; safety_defer.state_put(sc, &ed.cont) }
+  chg=!ls.diverged && safety_arena.state_union_chg_loop(st,&ls,&sc.born,myl)
+  safety_defer.state_put(sc,&ls)
+  ed=pop_loop(&sc.loops)
+  if ed.has_cont && safety_arena.state_union_chg_loop(st,&ed.cont,&sc.born,myl): chg=true
+  safety_defer.collect_edges(sc,&ed,&brk,&has_brk)
   if !chg { conv = true; break }
  sc.cloop = ploop; sc.warn_leaks = sw
  if !conv: saturate_state(sc, st)

@@ -1,0 +1,72 @@
+"""Compiler conformance fixtures shared by both implementations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+ALL_RT_PROFILES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("a64-dev", ("-t", "aarch64")),
+    ("a64-rel", ("-t", "aarch64", "--release")),
+    ("nat-dev", ("-t", "native")),
+    ("nat-rel", ("-t", "native", "--release")),
+)
+ALL_RT_INTERP_PROFILES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("interp", ("-t", "interp")),
+    *ALL_RT_PROFILES,
+)
+DEV_RT_PROFILES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("a64-dev", ("-t", "aarch64")),
+    ("nat-dev", ("-t", "native")),
+)
+NAT_O3_PROFILES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("nat-o3", ("-t", "native", "-O3")),
+    ("nat-o3-rel", ("-t", "native", "-O3", "--release")),
+)
+INTERP_ONLY_PROFILE: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("interp", ("-t", "interp")),
+)
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    category: str
+    kind: str  # "run" | "check"
+    expected: str  # "pass" | "trap:0x05" | "err:E105" | "warn:E131"
+    code: str
+    profiles: tuple[tuple[str, tuple[str, ...]], ...] = ALL_RT_PROFILES
+    check_flags: tuple[str, ...] = ()
+    must_contain: tuple[str, ...] = ()
+    must_not_contain_re: Optional[str] = None
+    allow_extra: tuple[str, ...] = ()
+    min_count: int = 1
+    extra_files: tuple[tuple[str, str], ...] = ()
+    src_rel: str = "main.qq"
+    clear_qq_std: bool = False
+    selfhost_strict: bool = False
+
+
+def build_cases() -> list[Case]:
+    from . import spatial, arithmetic, limits, types, effects
+    from . import declarations, initialization, moves, defer, escapes
+    from . import aliasing, invalidation, views, fields, guards
+    from . import closures
+
+    return [
+        *spatial.CASES,
+        *arithmetic.CASES,
+        *limits.CASES,
+        *types.CASES,
+        *effects.CASES,
+        *declarations.CASES,
+        *initialization.CASES,
+        *moves.CASES,
+        *defer.CASES,
+        *escapes.CASES,
+        *aliasing.CASES,
+        *invalidation.CASES,
+        *views.CASES,
+        *fields.CASES,
+        *guards.CASES,
+        *closures.CASES,
+    ]

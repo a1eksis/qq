@@ -1,0 +1,377 @@
+from . import Case, ALL_RT_INTERP_PROFILES
+
+CASES = [
+    Case(
+        "m10_safe_deref_ok", "cap", "check", "pass",
+        """inc(p *int):
+ *p += 1
+""",
+    ),
+    Case(
+        "c11_ptr_cmp_trust_ok", "cap", "check", "pass",
+        """f(p *uint, q *uint) bool:
+ trust: _ = p + 1
+ p == q || p < q
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "c15_foreign_struct_empty_ok", "cap", "check", "pass",
+        """import std/str
+import std/vec
+f():
+ v = vec.Vec<uint>{}
+ b = str.Buf{}
+ _ = v.len + b.len
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "c2_const_arr_str_ok", "cap", "check", "pass",
+        """const K byte[4] = [65, 66, 67, 68]
+f():
+ a str = K
+ b str = K[0..2]
+ _ = a.len + b.len
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "sha_freestanding_ok", "cap", "check", "pass",
+        """main() uses mem { st word[8]; blk byte[64]; sha256_block(&st[0], blk.ptr) }
+""",
+        check_flags=("--freestanding",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "a3_c1_catch_ok", "cap", "check", "pass",
+        """import std/str
+fall(p *uint) *uint !bad:
+ if false: fail bad
+ p
+f1(s str) bool:
+ ok = true
+ _ = str.parse_u64(s) !_: ok = false
+ ok
+f2(p *uint, q *uint) *uint: fall(p) !_: return q
+f3(p *uint, q *uint) *uint: fall(p) !_: q
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a3_c2_cast_safe_ok", "cap", "check", "pass",
+        """const K byte[4] = [65, 66, 67, 68]
+f():
+ buf byte[4]
+ x = 1
+ _ = buf[0..2] as str
+ _ = K as str
+ _ = x as int
+ _ = (&x) as const *uint
+ _ = (&x) as ?*uint
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a3_c3_std_invar_ok", "cap", "check", "pass",
+        """import std/vec
+import std/str
+f(v *vec.Vec<uint>) uint:
+ _ = vec.Vec<uint>{}
+ _ = str.Buf{}
+ v.len
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_06b_enum_to_int_ok", "cap", "check", "pass",
+        """enum C: r, g
+f() uint: C.r as uint
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_24_deep_nest_e020_err", "cap", "check", "err:E020",
+        "f():\n " + "if true { " * 600 + "1" + " }" * 600 + "\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_26_poly_rec_e020_err", "cap", "check", "err:E020",
+        """f<T>(x T) T: f<*T>(&x)
+a<T>(x T) T: b<*T>(&x)
+b<T>(x T) T: a<*T>(&x)
+struct P<A, B>: a A, b B
+ep<T>(x T): ep<P<T, T>>(P<T, T>{a=x b=x})
+g():
+ _ = f<uint>(1)
+ _ = a<uint>(1)
+ ep<uint>(1)
+""",
+        allow_extra=("E116",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c2_user_wrap_buf_ok", "cap", "check", "pass",
+        "import std/str\nstruct Wrap: b str.Buf\nf() uses alloc:\n w = Wrap{b=str.buf_new()}\n w.b.push(\"b\")\n w.b.close()\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c4_wrap_given_ok", "cap", "check", "pass",
+        "import std/net\nstruct W: x uint, ln net.TcpListener\nf(ln net.TcpListener): _ = W{x=1 ln=ln}\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_pod_allowed_ok", "cap", "check", "pass",
+        "import std/time\nimport std/h2\nimport std/tls\nf() uint:\n d = time.Dur{ns=5}\n d.ns = 6\n s = h2.Setting{id=3 as half val=4 as word}\n e = tls.RawExt{id=1 as half off=0 len=0}\n d.ns + (s.id as uint) + (e.id as uint)\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_h3_packed_align1_ok", "cap", "check", "pass",
+        "packed struct P: a byte, b uint\nf(p *P): _ = &p.a\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "p11_lambda_nocapture_err", "cap", "check", "err:E108",
+        """apply(f fn(uint) uint, x uint) uint: (f)(x)
+f(a uint) uint: apply(|x| x + a, 5)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w77_fstr_inline_catch_match_ok", "cap", "run", "pass",
+        """import std/str
+boom() uint!err: fail err
+main() uses alloc panic:
+ use s1 = f"{boom() !_:7}"
+ use s2 = f"{match 1: _:2}"
+ use s3 = f"{match 1 { 0:1, _:15 }:04X}"
+ use s4 = f"{(boom() !_:0x2a):04X}"
+ assert(s1.as_str() == "7" && s2.as_str() == "2" && s3.as_str() == "000F" && s4.as_str() == "002A")
+""",
+        profiles=ALL_RT_INTERP_PROFILES,
+        selfhost_strict=True,
+    ),
+    Case(
+        "w80_parser_left_spine_e020_err", "cap", "check", "err:E020",
+        "f(a uint) uint:\n x = a" + ".b" * 300 + "\n x\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w82_struct_shorthand_expr_err", "cap", "check", "err:E018",
+        "struct Pt: x uint\nf(x uint) Pt: Pt{=x+1}\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w83_named_arguments_err", "cap", "check", "err:E121",
+        """enum V:
+ pair(a uint,b uint)
+iface Join:
+ combine(a,b uint) uint
+extern ext(a,b uint) uint uses mem
+pair(a,b uint) uint: a*10+b
+f(d Join) uses mem:
+ _=pair(a=1 a=2)
+ _=pair(b=1 2)
+ _=d.combine(c=1 b=2)
+ _=V.pair(a=1 a=2)
+ _=ext(a=1 c=2)
+""",
+        min_count=5, must_contain=("unknown named argument", "duplicate named argument", "already provided"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "w88_default_param_non_trailing_e108", "cap", "check", "err:E108",
+        """f(a = 1, b uint) uint: a + b
+main(): _ = f(1, 2)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w89_default_param_non_const_e108", "cap", "check", "err:E108",
+        """g() uint: 7
+f(a, b = g()) uint: a + b
+main(): _ = f(1)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w90_default_param_missing_req_e111", "cap", "check", "err:E111",
+        """f(a, b = 2, c = 3) uint: a + b + c
+main():
+ _ = f(c=1)
+ _ = f()
+""",
+        min_count=2, selfhost_strict=True,
+    ),
+    Case(
+        "w91_default_param_named_e121", "cap", "check", "err:E121",
+        """f(a, b = 2, c = 3) uint: a + b + c
+main():
+ _ = f(1, b=2, b=3)
+ _ = f(1, z=4)
+""",
+        min_count=2, selfhost_strict=True,
+    ),
+    Case(
+        "w100_handle_inside_defer", "cap", "check", "pass",
+        '''err() uint!bad: fail bad
+f(x ?uint):
+ defer {_=err() catch {bad: 0}; _=x ?? 0}
+''',
+        selfhost_strict=True,
+    ),
+    Case(
+        "w102_drop_effect_forward", "cap", "check", "pass",
+        """struct Hook: n uint
+Hook.close() uses io: print_u(n)
+relay<T>(x *T): discard(x)
+discard<T>(x *T): drop_val(x)
+f(x *Hook) uses io: relay(x)
+pure(x *uint): relay(x)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w105_match_unknown", "cap", "check", "err:E107",
+        """enum E: Red, Green
+enum F: Red
+const ALT=1
+a(x E) uint: match x { .Reed: 1, _: 2 }
+b(x E) uint: match x { F.Red: 1, _: 2 }
+c(x E) uint: match x { Missing.Red: 1, _: 2 }
+d(x E) uint: match x { E.Red | E.green: 1, _: 2 }
+e(x E) uint: match x { .ALT: 1, _: 2 }
+f(x E) bool: false && (match x { .Reed: true, _: false })
+g(x E) uint: match x { _: 0, Unknown: 1 }
+h(x **E) uint: match x { E.Red: 1, _: 2 }
+""", min_count=8, selfhost_strict=True,
+    ),
+    Case(
+        "w105_match_arity", "cap", "check", "err:E111",
+        """enum E: Pair(a,b uint), End
+a(x E) uint: match x { .Pair(a): a, _: 0 }
+b(x E) uint: match x { E.Pair(a,b,c): c, _: 0 }
+c(x E) uint: match x { End(_): 1, _: 0 }
+""", min_count=3, selfhost_strict=True,
+    ),
+    Case(
+        "w105_match_exhaustive", "cap", "check", "pass",
+        """enum E: Red, Green
+enum Option<T>: Some(T), Empty
+f(x *E,p *uint) *uint: match x { E.Red | E.Green: p }
+g(x *Option<uint>,p *uint) *uint: match x { Option.Some(_): p, Option.Empty: p }
+h(x E): match x { E.Red: _=0 }
+""", selfhost_strict=True,
+    ),
+    Case(
+        "w105_match_values", "cap", "run", "pass",
+        """import helper as h
+enum E: Red, Green
+enum Option<T>: Some(T), Empty
+enum Pair: Two(a,b uint), None
+const ALT=E.Green
+value(x Option<uint>) uint: match x { Option.Some(v): v, Option.Empty: 0 }
+sum(x *Pair) uint: match x { Pair.Two(a,b): a+b, _: 0 }
+partial(x E) uint: match x { E.Green: 2 }
+named(x E) bool: match x { ALT: true, _: false }
+qualified(x E) bool: match x { h.Red: true, _: false }
+main():
+ p=Pair.Two(12,30)
+ assert(sum(&p)==42 && value(Option<uint>.Some(7))==7)
+ assert(partial(E.Red)==0 && partial(E.Green)==2)
+ assert(named(E.Green) && !named(E.Red))
+ assert(qualified(E.Green) && !qualified(E.Red))
+""", extra_files=(("helper.qq", "Red=1\n"),),
+        profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "w115_generic_constructor", "cap", "run", "pass",
+        """import helper as lib
+enum Box<T>: Data(T), Empty
+enum Pair<A,B>: Both(first A, second B), Empty
+pick<T>(a,b T) T: a
+get<T>(b Box<T>,d T) T: match b { Box.Data(x): x, Box.Empty: d }
+make(n byte) Box<byte>: Box.Data(1+n)
+text() Box<str>: Box.Empty()
+read(b lib.Item<byte>) uint: match b { Item.Of(v): v as uint, _: 0 }
+main():
+ n byte=7
+ a=Box.Data(n)
+ b Box<byte> = Box.Data(255)
+ c=Pair.Both(second="ok" first=pick(3,n))
+ d lib.Item<byte> = lib.Item.Of(4)
+ assert(get(a,0)==7&&get(b,0)==255&&get(make(1),0)==2)
+ assert(get(text(),"abc")=="abc"&&read(d)==4)
+ match c { Pair.Both(x,y): assert(x==3&&y=="ok"), _: assert(false) }
+""", extra_files=(("helper.qq", "enum Item<T>: Of(T), End\n"),),
+        profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "w115_generic_ambiguous", "cap", "check", "err:E118",
+        "import aux1.*; import aux2.*\nf() { _=Tag.Some(1) }\n",
+        extra_files=tuple((n+".qq", "enum Tag<T>: Some(T), End\n") for n in ("aux1", "aux2")),
+        selfhost_strict=True,
+    ),
+    *[
+        Case("w114_call_" + name, "cap", "check", "err:" + code, src + "\n", selfhost_strict=True)
+        for name, code, src in (
+            ("generic", "E108", "f() uint: missing<uint>(1)"),
+            ("method", "E109", "struct S: n uint\nf(s S) uint: s.missing<byte>(1)"),
+            ("scalar", "E110", "f(n uint) uint: n()"),
+            ("scalar_field", "E110", "struct S: n uint\nf(s S) uint: s.n()"),
+            ("non_generic", "E111", "g() uint: 1\nf() uint: g<byte>()"),
+            ("fn_count", "E111", "g<T>(x T) T: x\nf() uint: g<uint,byte>(1)"),
+            ("method_count", "E111", "struct S: n uint\nS.g<T>(x T) T: x\nf(s S) uint: s.g<uint,byte>(1)"),
+            ("enum_count", "E111", "enum E<T>: Some(T), None\nf() E<uint,byte>: E<uint,byte>.Some(1)"),
+            ("field_count", "E111", "struct S<T>: n T\nstruct R: s S<uint,byte>\nf(r R) uint: r.s.n"),
+        )
+    ],
+    Case(
+        "w109_forward_payload_layout", "cap", "run", "pass",
+        """struct Holder: item Generic<Pad>
+enum Generic<T>: One(T,uint), Wide(uint,uint,uint,uint)
+struct Wrapper: before uint, value E, after uint
+enum E: End, Pair(Pad,uint), Complex(Late,uint), Empty(Zero,uint), Wide(uint,uint,uint,uint)
+struct Pad: a uint
+struct Late: p Pad2
+struct Pad2: a,b uint
+struct Zero: data byte[0]
+read(e E) uint:
+ match e:
+  E.Pair(p,n): p.a+n
+  .Complex(l,n): l.p.a+l.p.b+n
+  Empty(_,n): n
+  _: 0
+wrapped(w *Wrapper) uint: w.before+read(w.value)+w.after
+take(g Generic<Pad>) uint: match g { Generic.One(p,n): p.a+n, _: 0 }
+main():
+ p=E.Pair(Pad{a=11},17)
+ assert(read(p)==28)
+ nested=Late{p=Pad2{a=3 b=7}}
+ c=E.Complex(nested,19)
+ assert(read(c)==29)
+ z Zero
+ assert(read(E.Empty(z,23))==23)
+ w=Wrapper{before=2 value=c after=5}
+ assert(wrapped(&w)==36)
+ h=Holder{item=Generic<Pad>.One(Pad{a=29},31)}
+ assert(take(h.item)==60)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "w107_alternative_values", "cap", "run", "pass",
+        """enum E: A(uint), B(uint), C(uint,uint), End
+enum Box<T>: Left(T), Right(T)
+qualified(e E) uint: match e { E.A(x) | E.B(x) | E.C(x,_): x, _: 0 }
+shorthand(e *E) uint: match e { .A(x) | .B(x): x, C(_,_) | End: 0 }
+bare(e E) uint: match e { A(x), B(x): x, _: 0 }
+boxed(e Box<uint>) uint: match e { Box.Left(x) | Right(x): x }
+main():
+ a=E.A(11)
+ b=E.B(13)
+ assert(qualified(a)==11 && qualified(b)==13 && qualified(E.C(17,99))==17)
+ assert(shorthand(&a)==11 && shorthand(&b)==13 && bare(b)==13)
+ assert(boxed(Box<uint>.Right(42))==42 && qualified(E.End)==0)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+]

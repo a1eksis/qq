@@ -34,7 +34,7 @@ DEFAULT_QQ = os.path.join(ROOT, "bin", "qq")
 DEFAULT_QQ_A64 = os.path.join(ROOT, "bin", "qq-a64")
 DEFAULT_STAGE0 = os.path.join(ROOT, "target", "release", "qqc")
 SELFHOST_MAIN = os.path.join(ROOT, "selfhost", "src", "main.qq")
-VERIFY_EX = os.path.join(ROOT, "examples", "v3_verify.qq")
+VERIFY_EX = os.path.join(ROOT, "examples", "contracts.qq")
 
 HELLO_SRC = 'main() uses io:\n puts("hello from qq")\n'
 

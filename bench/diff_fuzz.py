@@ -18,12 +18,13 @@ from __future__ import annotations
 import argparse
 import os
 import random
-import shutil
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from itertools import zip_longest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGE0 = os.path.join(REPO, "target/release/qqc")
@@ -292,7 +293,7 @@ def gen_regspill_range_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-def gen_w4_incl_match_fn(rng: random.Random, idx: int) -> str:
+def gen_incl_match_fn(rng: random.Random, idx: int) -> str:
     lo = rng.randint(1, 12)
     hi = lo + rng.randint(4, 14)
     br_at = rng.randint(lo + 2, hi)
@@ -350,7 +351,7 @@ def gen_w4_incl_match_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-def gen_w4_vec_fstr_closures_fn(rng: random.Random, idx: int) -> str:
+def gen_vec_fstr_closures_fn(rng: random.Random, idx: int) -> str:
     n = rng.randint(8, 16)
     sl_lo = rng.randint(1, 3)
     sl_hi = sl_lo + rng.randint(3, 5)
@@ -390,7 +391,7 @@ def gen_w4_vec_fstr_closures_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-def gen_w5a_regpressure_fn(rng: random.Random, idx: int) -> str:
+def gen_regpressure_fn(rng: random.Random, idx: int) -> str:
     # 22 live locals across non-inlined function calls + inside loop with calls + disjoint non-call locals
     k = rng.randint(3, 19)
     iters = rng.randint(4, 7)
@@ -424,7 +425,7 @@ def gen_w5a_regpressure_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-def gen_w5a_sibtail_fn(rng: random.Random, idx: int) -> str:
+def gen_sibtail_fn(rng: random.Random, idx: int) -> str:
     n = rng.randint(6, 18)
     fn_n = rng.randint(4, 14)
     return "\n".join([
@@ -447,7 +448,7 @@ def gen_w5a_sibtail_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-def gen_w5a_str_slice_params_fn(rng: random.Random, idx: int) -> str:
+def gen_str_slice_params_fn(rng: random.Random, idx: int) -> str:
     k = rng.randint(1, 9)
     return "\n".join([
         f"_fn_{idx}(seed uint) uint uses alloc:",
@@ -465,7 +466,7 @@ def gen_w5a_str_slice_params_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-def gen_w5a_self_methods_fn(rng: random.Random, idx: int) -> str:
+def gen_self_methods_fn(rng: random.Random, idx: int) -> str:
     k = rng.randint(1, 25)
     return "\n".join([
         f"_fn_{idx}(seed uint) uint:",
@@ -482,7 +483,7 @@ def gen_w5a_self_methods_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-def gen_w5a_pair_mem_fn(rng: random.Random, idx: int) -> str:
+def gen_pair_mem_fn(rng: random.Random, idx: int) -> str:
     k = rng.randint(1, 6)
     return "\n".join([
         f"_fn_{idx}(seed uint) uint uses mem:",
@@ -504,7 +505,7 @@ def gen_w5a_pair_mem_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-def gen_w5a_neon_count_byte_fn(rng: random.Random, idx: int) -> str:
+def gen_neon_count_byte_fn(rng: random.Random, idx: int) -> str:
     # Exercise try_neon_count_byte across all critical lengths incl. >255 and >4032 (8-bit lane & 63-chunk cap)
     lens = [0, 1, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 300, 1000]
     pick_len = rng.choice([256, 300, 1000, 4100])
@@ -536,7 +537,7 @@ def gen_w5a_neon_count_byte_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-def gen_w5a_ifjmp_madd_tst_catch_fn(rng: random.Random, idx: int) -> str:
+def gen_ifjmp_madd_tst_catch_fn(rng: random.Random, idx: int) -> str:
     m_log = rng.choice(["0xff", "0x5555555555555555", "0x0f0f0f0f0f0f0f0f", "0x80000000", "0x8000000000000000"])
     m_non = rng.choice(["0x1234", "0xdead", "0x10101", "0x5a"])
     return "\n".join([
@@ -847,7 +848,7 @@ MulBox.eval(x uint) uint: x * k + 1
 
 def build_batch_program(seed: int, n_fns: int, with_iface: bool) -> str:
     rng = random.Random(seed)
-    gens = [
+    order = [
         gen_arith_fn,
         gen_short_circuit_fn,
         gen_tuple_opt_fn,
@@ -857,17 +858,16 @@ def build_batch_program(seed: int, n_fns: int, with_iface: bool) -> str:
         gen_catch_defer_fn,
         gen_mem_streq_edge_fn,
         gen_regspill_range_fn,
-        gen_w4_incl_match_fn,
-        gen_w4_vec_fstr_closures_fn,
-        gen_w5a_regpressure_fn,
-        gen_w5a_sibtail_fn,
-        gen_w5a_str_slice_params_fn,
-        gen_w5a_self_methods_fn,
-        gen_w5a_pair_mem_fn,
-        gen_w5a_neon_count_byte_fn,
-        gen_w5a_ifjmp_madd_tst_catch_fn,
+        gen_incl_match_fn,
+        gen_vec_fstr_closures_fn,
+        gen_regpressure_fn,
+        gen_sibtail_fn,
+        gen_str_slice_params_fn,
+        gen_self_methods_fn,
+        gen_pair_mem_fn,
+        gen_neon_count_byte_fn,
+        gen_ifjmp_madd_tst_catch_fn,
     ]
-    order = list(gens)
     rng.shuffle(order)
     if with_iface:
         order.insert(0, gen_iface_fn)
@@ -875,7 +875,7 @@ def build_batch_program(seed: int, n_fns: int, with_iface: bool) -> str:
     if with_iface:
         parts.append(PREAMBLE_IFACE)
     for i in range(n_fns):
-        g = order[i % len(order)] if i < len(order) else rng.choice(order)
+        g = order[i] if i < len(order) else rng.choice(order)
         parts.append(g(rng, i))
     main_lines = ["main() uses alloc io mem:"]
     for i in range(n_fns):
@@ -885,110 +885,91 @@ def build_batch_program(seed: int, n_fns: int, with_iface: bool) -> str:
     return "\n\n".join(parts)
 
 
-def run_cmd(cmd: list[str], env: dict[str, str], timeout: int = 30) -> tuple[int, str, str]:
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
-    return p.returncode, p.stdout, p.stderr
+def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args) -> str:
+    def run(*cmd):
+        return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
 
-
-def run_batch(batch_idx: int, seed: int, n_fns: int, with_iface: bool, tmp_root: str, wasm_js: str, env: dict[str, str]) -> tuple[int, bool, str]:
-    bdir = os.path.join(tmp_root, f"b{batch_idx}")
-    os.makedirs(bdir, exist_ok=True)
-    src = build_batch_program(seed, n_fns, with_iface)
-    qq_path = os.path.join(bdir, "prog.qq")
-    with open(qq_path, "w") as f:
-        f.write(src)
-
-    results: dict[str, tuple[int, str, str]] = {}
-    targets: list[tuple[str, list[str], str | None]] = [
-        ("stage0", [STAGE0, "build", "-t", "native", "--release", qq_path, "-o", os.path.join(bdir, "s0")], os.path.join(bdir, "s0")),
-        ("native_rel", [SELFHOST, "build", "-t", "native", "--release", qq_path, "-o", os.path.join(bdir, "nat")], os.path.join(bdir, "nat")),
-        ("a64_dev", [SELFHOST, "build", "-t", "aarch64", qq_path, "-o", os.path.join(bdir, "a64d")], os.path.join(bdir, "a64d")),
-        ("a64_rel", [SELFHOST, "build", "-t", "aarch64", "--release", qq_path, "-o", os.path.join(bdir, "a64r")], os.path.join(bdir, "a64r")),
-    ]
-    for name, bcmd, exe in targets:
-        rc, out, err = run_cmd(bcmd, env)
-        if rc != 0:
-            return batch_idx, False, f"batch {batch_idx} (seed={seed}): {name} build failed ({rc}):\n{out}{err}\nprog={qq_path}"
-        rc2, out2, err2 = run_cmd([exe], env)
-        results[name] = (rc2, out2, err2)
-
-    # Interp
-    rc_i, out_i, err_i = run_cmd([SELFHOST, "run", "-t", "interp", qq_path], env)
-    results["interp"] = (rc_i, out_i, err_i)
-
-    # WASM32 (all batches incl. iface)
-    wpath = os.path.join(bdir, "prog.wasm")
-    rc_wb, out_wb, err_wb = run_cmd([SELFHOST, "build", "-t", "wasm32", qq_path, "-o", wpath], env)
-    if rc_wb != 0:
-        return batch_idx, False, f"batch {batch_idx} (seed={seed}): wasm32 build failed ({rc_wb}):\n{out_wb}{err_wb}\nprog={qq_path}"
-    rc_w, out_w, err_w = run_cmd(["node", wasm_js, wpath], env)
-    results["wasm32"] = (rc_w, out_w, err_w)
-
-    ref = results["stage0"]
-    if ref[0] != 0:
-        return batch_idx, False, f"batch {batch_idx} (seed={seed}): stage0 runtime failed rc={ref[0]}:\n{ref[2]}\nprog={qq_path}"
+    reference = None
     mismatches = []
-    for name, res in results.items():
-        if res[0] != ref[0] or res[1] != ref[1]:
-            mismatches.append(f"  {name}: rc={res[0]} (ref={ref[0]}) err={res[2]!r}")
-            r_lines = ref[1].splitlines()
-            t_lines = res[1].splitlines()
-            for li in range(max(len(r_lines), len(t_lines))):
-                rl = r_lines[li] if li < len(r_lines) else "<EOF>"
-                tl = t_lines[li] if li < len(t_lines) else "<EOF>"
-                if rl != tl:
-                    mismatches.append(f"    first diff at _fn_{li}: ref={rl} vs {name}={tl}")
+    for name, compiler, target, flags in (
+        ("stage0", args.stage0, "native", ("--release",)),
+        ("native_rel", args.qq, "native", ("--release",)),
+        ("a64_dev", args.qq, "aarch64", ()),
+        ("a64_rel", args.qq, "aarch64", ("--release",)),
+        ("interp", args.qq, "interp", ()),
+        ("wasm32", args.qq, "wasm32", ()),
+    ):
+        if target == "interp":
+            result = run(compiler, "run", "-t", target, src)
+        else:
+            exe = bdir / name
+            build = run(compiler, "build", "-t", target, *flags, src, "-o", exe)
+            if build.returncode:
+                return f"{name} build failed ({build.returncode})\n{build.stdout}{build.stderr}"
+            result = run("node", wasm_js, exe) if target == "wasm32" else run(exe)
+
+        if result.returncode:
+            return f"{name} failed ({result.returncode})\n{result.stderr}"
+        if reference is None:
+            reference = result.stdout
+            if len(reference.splitlines()) != args.fns:
+                return f"stage0 printed {len(reference.splitlines())} results, expected {args.fns}"
+        elif reference != result.stdout:
+            for i, (expected, actual) in enumerate(zip_longest(reference.splitlines(True), result.stdout.splitlines(True))):
+                if expected != actual:
+                    mismatches.append(f"{name} _fn_{i} expected {expected!r}, got {actual!r}")
                     break
-    if mismatches:
-        dump = f"/tmp/qq_diff_fuzz_fail_b{batch_idx}_s{seed}.qq"
-        shutil.copyfile(qq_path, dump)
-        return batch_idx, False, f"batch {batch_idx} (seed={seed}) MISMATCH (saved {dump}):\n" + "\n".join(mismatches)
-    shutil.rmtree(bdir, ignore_errors=True)
-    return batch_idx, True, ""
+    return "\n".join(mismatches)
+
+
+def run_batch(index, tmp, wasm_js, env, args):
+    seed = args.seed + index * 7919
+    source = build_batch_program(seed, args.fns, index % 4 == 3)
+    with tempfile.TemporaryDirectory(dir=tmp) as folder:
+        src = Path(folder) / "prog.qq"
+        src.write_text(source, encoding="utf-8")
+        try:
+            error = compare(src.parent, src, wasm_js, env, args)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            error = str(e)
+    if not error:
+        return ""
+    failures = Path(REPO) / ".local" / "bench" / "failures"
+    failures.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=failures, prefix=f"seed-{seed}-", suffix=".qq", delete=False, encoding="utf-8") as f:
+        f.write(source)
+    return f"batch {index} (seed={seed}) failed, saved {f.name}\n{error}"
 
 
 def main() -> int:
-    global SELFHOST
     ap = argparse.ArgumentParser(description="Multi-backend differential fuzzer for qq")
+    ap.add_argument("--stage0", default=STAGE0, help="Bootstrap compiler binary")
     ap.add_argument("--qq", default=SELFHOST, help="Path to selfhost qq binary (default bin/qq)")
     ap.add_argument("--batches", type=int, default=64, help="Number of randomized batch programs (default 64)")
     ap.add_argument("--fns", type=int, default=16, help="Functions per batch program (default 16 -> 1024 fns total)")
     ap.add_argument("--seed", type=int, default=20261219, help="Base PRNG seed")
     ap.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
     args = ap.parse_args()
-    SELFHOST = os.path.abspath(args.qq)
-
-    env = os.environ.copy()
-    env["QQ_STD"] = STD_DIR
-    tmp_root = tempfile.mkdtemp(prefix="qq_dfuzz_")
-    wasm_js = os.path.join(tmp_root, "run_wasm.js")
-    with open(wasm_js, "w") as f:
-        f.write(WASM_RUNNER)
-
+    if min(args.fns, args.batches, args.jobs) < 1:
+        ap.error("--fns, --batches and --jobs must be positive")
+    args.qq = os.path.abspath(args.qq)
+    args.stage0 = os.path.abspath(args.stage0)
+    env = dict(os.environ, QQ_STD=STD_DIR)
     t0 = time.monotonic()
-    ok_n = 0
-    fail_msgs: list[str] = []
-    try:
+    with tempfile.TemporaryDirectory(prefix="qq_dfuzz_") as tmp:
+        wasm_js = Path(tmp) / "run_wasm.js"
+        wasm_js.write_text(WASM_RUNNER, encoding="utf-8")
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            futs = [
-                pool.submit(run_batch, i, args.seed + i * 7919, args.fns, (i % 4 == 3), tmp_root, wasm_js, env)
-                for i in range(args.batches)
-            ]
-            for fut in as_completed(futs):
-                _, ok, msg = fut.result()
-                if ok:
-                    ok_n += 1
-                else:
-                    fail_msgs.append(msg)
-    finally:
-        shutil.rmtree(tmp_root, ignore_errors=True)
+            futures = [pool.submit(run_batch, i, tmp, wasm_js, env, args) for i in range(args.batches)]
+            fail_msgs = [error for job in futures if (error := job.result())]
+    ok_n = args.batches - len(fail_msgs)
 
     dt = time.monotonic() - t0
     total_fns = args.batches * args.fns
     iface_batches = sum(1 for i in range(args.batches) if i % 4 == 3)
     print(
         f"diff_fuzz: {ok_n}/{args.batches} batches ({total_fns} fns: {args.batches}x6-backend incl. wasm32 + "
-        f"{iface_batches} iface batches) — {len(fail_msgs)} mismatches in {dt:.2f}s"
+        f"{iface_batches} iface batches) — {len(fail_msgs)} failures in {dt:.2f}s"
     )
     for m in fail_msgs[:10]:
         print(m)

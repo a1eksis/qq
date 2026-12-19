@@ -1,0 +1,367 @@
+from . import Case
+
+deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
+deep_field = "x" + ".item" * 70 + ".value"
+CASES = [
+    Case(
+        "t01_ret_local_ref", "temporal", "check", "err:E122",
+        """f() *int:
+ x = 1 as int
+ return &x
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "t02_ret_local_arr_slice", "temporal", "check", "err:E122",
+        """f() []byte:
+ a byte[4]
+ return a[0..2]
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "t03_store_local_out_param", "temporal", "check", "err:E122",
+        """f(out **int):
+ x = 1 as int
+ *out = &x
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "t04_push_local_into_vec", "temporal", "check", "err:E122",
+        """import std/vec
+f(v *vec.Vec<*int>) uses alloc:
+ x = 1 as int
+ v.push(&x)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "c5_ret_temp_escape_err", "temporal", "check", "err:E122",
+        """struct S: x uint
+f1() *S: &S{x=1}
+f2() *uint: &[1, 2][0]
+f3() []uint: [1, 2]
+""",
+        min_count=3,
+        selfhost_strict=True,
+    ),
+    Case(
+        "c5_indirect_escape_err", "temporal", "check", "err:E122",
+        """id(p *uint) *uint: p
+iface I:
+ id(p *uint) *uint
+f1() *uint:
+ x = 1
+ fp = id
+ fp(&x)
+f2(i I) *uint:
+ x = 1
+ i.id(&x)
+""",
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "c5_global_escape_err", "temporal", "check", "err:E122",
+        """mut G ?*uint
+save(p *uint) uses mem: G = p
+f1() uses mem:
+ x = 1
+ G = &x
+f2() uses mem:
+ x = 1
+ save(&x)
+""",
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "c5_catch_loop_escape_err", "temporal", "check", "err:E122",
+        """g() uint!e: fail e
+f1(d *uint) *uint:
+ x = 1
+ p = d
+ _ = g() catch { _: if true { p = &x; 0 } else { 0 } }
+ p
+f2(d *uint) *uint:
+ p = d
+ for i..2:
+  x = i
+  if i == 1: p = &x
+ p
+""",
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "a3_h3_escape_gaps_err", "temporal", "check", "err:E122",
+        """struct S: x uint
+S.get() *uint: &x
+mut GP ?*uint
+S.leak() uses mem: GP = &x
+struct W: sl []uint
+id(p **uint) **uint: p
+f1() *uint:
+ s = S{x=1}
+ with s
+ &x
+f2() *uint: S{x=42}.get()
+f3() W: W{sl=[1, 2, 3]}
+f4(out **uint):
+ x = 1
+ p = id(out)
+ *p = &x
+f5() uses mem:
+ s = S{x=1}
+ s.leak()
+""",
+        min_count=5,
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_16_sum_local_field_store_err", "temporal", "check", "err:E122",
+        """struct S: p ?*uint
+wrap(a *uint) S:
+ s = S{p=none}
+ s.p = a
+ return s
+f() S:
+ x = 1
+ wrap(&x)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_18_sum_iface_glob_err", "temporal", "check", "err:E122",
+        """iface S: put(p *uint) uses mem
+h1(s S, p *uint) uses mem: s.put(p)
+h2(g fn(*uint), p *uint): g(p)
+f1(s S) uses mem:
+ x = 1
+ h1(s, &x)
+f2(g fn(*uint)):
+ x = 1
+ h2(g, &x)
+""",
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c5_if_bind_err", "temporal", "check", "err:E122",
+        "f(out ?**uint):\n x = 1\n if p = out: *p = &x\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c5_elif_bind_err", "temporal", "check", "err:E122",
+        "f(c bool, out ?**uint):\n x = 1\n if c: _ = 0\n elif p = out: *p = &x\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c5_match_bind_err", "temporal", "check", "err:E122",
+        "enum E: P(**uint), N\nf(e E):\n x = 1\n match e:\n  P(p): *p = &x\n  N: _ = 0\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c5_for_bind_err", "temporal", "check", "err:E122",
+        "f(ps []**uint):\n x = 1\n for p in ps: *p = &x\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_h4_fnptr_escape_err", "temporal", "check", "err:E122",
+        "f(fp fn(*uint)):\n x = 1\n fp(&x)\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "p07_par_lockguard_escape_err", "temporal", "check", "err:E122",
+        """import std/par
+f() *uint uses alloc sync:
+ use lk = par.locked<uint>(10)
+ use g = lk.lock()
+ g.as_mut()
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "p14_lambda_safety_e122_err", "temporal", "check", "err:E122",
+        """apply(f fn(uint) *uint, x uint) *uint: (f)(x)
+f() *uint: apply(|x| { y = x; &y }, 1)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w01_tuple_ret_local_ref_err", "temporal", "check", "err:E122",
+        """f() (uint, *uint):
+ x = 10
+ (x, &x)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w09_opt_try_dangling_ret_e122_err", "temporal", "check", "err:E122",
+        """get(x uint) ?uint: if x > 0: x else: none
+bad() ?*uint:
+ v = get(1)?
+ &v
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w14_enum_method_ret_local_e122_err", "temporal", "check", "err:E122",
+        """enum E: A(v uint)
+E.bad() *uint:
+ x = 1
+ &x
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w26_clos_escape_ret_e122_err", "temporal", "check", "err:E122",
+        """bad() Fn(uint) uint:
+ x = 42
+ |y| x + y
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w27_clos_escape_local_var_e122_err", "temporal", "check", "err:E122",
+        """bad() Fn(uint) uint:
+ x = 42
+ f Fn(uint) uint = |y| x + y
+ f
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w28_clos_escape_global_e122_err", "temporal", "check", "err:E122",
+        """mut g ?Fn(uint) uint = none
+bad() uses mem:
+ x = 42
+ g = |y| x + y
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w29_clos_escape_out_param_e122_err", "temporal", "check", "err:E122",
+        """bad(out *Fn(uint) uint):
+ x = 42
+ *out = |y| x + y
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w45_vec_slice_return_local_e122_err", "temporal", "check", "err:E122",
+        """import std/vec
+f() []uint uses alloc:
+ use v = vec.new<uint>()
+ v.push(1)
+ v[0..1]
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w46_buf_slice_return_local_e122_err", "temporal", "check", "err:E122",
+        """import std/str
+f() str uses alloc:
+ use b = str.buf_new()
+ b.push("ab")
+ b[0..2]
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w49_clos_global_store_find_by_e122_err", "temporal", "check", "err:E122",
+        """import std/vec
+struct Box: n uint
+mut G const *Box = trust { 0 as const *Box }
+f() uses alloc:
+ use v = vec.new<Box>()
+ v.push(Box{n=42})
+ _ = v.find_by(|p| { trust { G = p }; false })
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w50_clos_global_store_direct_e122_err", "temporal", "check", "err:E122",
+        """mut G const *uint = trust { 0 as const *uint }
+call_it(p const *uint, cb Fn(const *uint) bool uses mem) bool uses mem: cb(p)
+f() uses mem:
+ x = 7
+ _ = call_it(&x, |p| { G = p; false })
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w67_clos_ret_dangling_ptr_e122_err", "temporal", "check", "err:E122",
+        """bad() *uint:
+ x = 42
+ f Fn() *uint = || { &x }
+ f()
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w69_clos_store_local_cap_e122_err", "temporal", "check", "err:E122",
+        """f():
+ x0 = 0
+ leaked = &x0
+ c Fn() void = || { y = 99; leaked = &y }
+ c()
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w70_clos_store_param_cap_e122_err", "temporal", "check", "err:E122",
+        """apply(cb Fn(*uint) void):
+ x = 42
+ cb(&x)
+f():
+ x0 = 0
+ leaked = &x0
+ apply(|p *uint| { leaked = p })
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w75_vec_slice_defer_glob_e122_err", "temporal", "check", "err:E122",
+        """import std/vec
+mut G_SL []uint
+bad(v *vec.Vec<uint>) uses alloc mem:
+ defer { v.close() }
+ G_SL = v[0..v.len]
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w76_vec_slice_temp_ret_e122_err", "temporal", "check", "err:E122",
+        """import std/vec
+mk() vec.Vec<uint> uses alloc { v = vec.new<uint>(); v.push(1); v }
+bad() []uint uses alloc: mk()[0..1]
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w105_match_alias", "temporal", "check", "err:E122",
+        """enum E: P(**uint), N
+f(e *E):
+ x=1
+ match e { E.P(p): *p=&x, E.N: _=0 }
+""", selfhost_strict=True,
+    ),
+    Case(
+        "w122_deep_field_escape", "temporal", "check", "err:E122",
+        deep_types + f"""struct S70: value *uint
+f(x *S0):
+ a=1
+ {deep_field}=&a
+""", selfhost_strict=True,
+    ),
+    Case(
+        "w107_alternative_alias", "temporal", "check", "err:E122",
+        """enum E: A(**uint), B(**uint), End
+f(e *E):
+ x=1
+ match e { E.A(p) | B(p): *p=&x, _: return }
+""", selfhost_strict=True,
+    ),
+]

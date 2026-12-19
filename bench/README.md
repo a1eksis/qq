@@ -18,6 +18,8 @@ python3 bench/diff_fuzz.py --batches 1 --jobs 1
 - `python3 bench/repro_check.py --strict` compares artifacts across build environments. It uses `strings`, `bin/qq`, `bin/qq-a64` and `target/release/qqc`.
 - `python3 bench/x64_runtime.py` cross-builds Linux and Windows probes and executes them on matching hosts. Pass `--target x64-linux --runner PATH` to use an emulator. `validate_bins.py` inspects existing ELF, PE and raw files using `file` and a target-aware `objdump`.
 
+The safety runner groups its fixtures by subject in [cases/](cases/). Run one case with `python3 bench/safety_matrix.py --both --strict -j 1 -k open_fd_excl`. The differential runner saves a failing program under `.local/bench/failures/` and prints its seed and path. Pass `--stage0 PATH` or `--qq PATH` to compare specific compiler builds.
+
 ## Performance
 
 ```sh

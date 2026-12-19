@@ -1,0 +1,194 @@
+from . import Case, ALL_RT_INTERP_PROFILES
+
+CASES = [
+    Case(
+        "t25_warn_leaks", "temporal", "check", "warn:E131",
+        """import std/vec
+f() uses alloc:
+ v = vec.new<uint>()
+ v.push(1)
+""",
+        check_flags=("--warn-leaks",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "c6_defer_move_shadow_err", "temporal", "check", "err:E123",
+        """import std/vec
+f1() uses alloc:
+ v = vec.new<uint>()
+ defer v.close()
+ w = v
+ w.close()
+f2() uses alloc:
+ v = vec.new<uint>()
+ defer v.close()
+ v = vec.new<uint>()
+f3(c bool) uses alloc:
+ v = vec.new<uint>()
+ v.close()
+ if c:
+  v uint = 1
+  _ = v
+ v.push(1)
+""",
+        min_count=3,
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_17b_use_bind_nonclosing_ok", "temporal", "check", "pass",
+        """f() uint:
+ x = 1
+ if true:
+  use p = &x
+  _ = p
+ y = x
+ y
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_ret_tail_err", "temporal", "check", "err:E130",
+        "import std/vec\nbad(v *vec.Vec<uint>) []uint uses alloc:\n s = v.as_slice()\n defer: v.close()\n s\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_ret_exp_err", "temporal", "check", "err:E130",
+        "import std/vec\nbad(v *vec.Vec<uint>) []uint uses alloc:\n s = v.as_slice()\n defer: v.close()\n return s\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_ret_ptr_err", "temporal", "check", "err:E123",
+        "import std/vec\nbad(v *vec.Vec<uint>) *vec.Vec<uint> uses alloc:\n defer: v.close()\n v\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_ret_push_err", "temporal", "check", "err:E130",
+        "import std/vec\nbad(v *vec.Vec<uint>) []uint uses alloc:\n defer: v.push(1)\n v.as_slice()\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_ret_len_ok", "temporal", "check", "pass",
+        "import std/vec\ngood(v *vec.Vec<uint>) uint uses alloc:\n s = v.as_slice()\n defer: v.close()\n s.len\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_blk_close_err", "temporal", "check", "err:E123",
+        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n if true:\n  defer: v.close()\n v.close()\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_use_after_err", "temporal", "check", "err:E123",
+        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n defer: v.push(1)\n v.close()\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_lifo_err", "temporal", "check", "err:E123",
+        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n defer: _ = v.len\n defer: v.close()\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_arena_err", "temporal", "check", "err:E130",
+        "struct A: p *byte\nmk() A uses alloc: trust { A{p=alloc(16)} }\nA.dup() str uses alloc: trust arena { p[0..4] as str }\nA.close() uses alloc: trust { free(p) }\nf() byte uses alloc:\n a = mk()\n s = a.dup()\n if true:\n  defer: a.close()\n s[0]\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_break_err", "temporal", "check", "err:E123",
+        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n for i..2:\n  _ = i\n  defer: v.close()\n  break\n v.close()\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_cont_err", "temporal", "check", "err:E123",
+        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n for i..2:\n  _ = i\n  defer: v.close()\n  continue\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c3_defer_drop_no_leak_ok", "temporal", "check", "pass",
+        "import std/vec\ndrop_v(v *vec.Vec<uint>) uses alloc: v.close()\nf() uses alloc:\n v = vec.new<uint>()\n defer: drop_v(&v)\n",
+        check_flags=("--warn-leaks",),
+        must_not_contain_re=r"\bE131\b",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c6_use_snap_err", "temporal", "check", "err:E123",
+        "import std/vec\nf() uses alloc:\n v1 = vec.new<uint>(); v2 = vec.new<uint>()\n q = &v1\n if true:\n  use p = q\n  _ = p\n  q = &v2\n _ = v2.len\n v1.close(); v2.close()\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_c6_use_break_err", "temporal", "check", "err:E123",
+        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n for i..2:\n  _ = i\n  use p = &v\n  _ = p\n  break\n v.close()\n",
+        selfhost_strict=True,
+    ),
+    Case(
+        "w10_opt_try_cleanup_defer_rt_ok", "temporal", "run", "pass",
+        """_get(x uint) ?uint: if x > 0: x else: none
+_step(x uint, log *uint) ?uint:
+ defer { *log += 10 }
+ v = _get(x)?
+ defer { *log += 1 }
+ v + 5
+main() uses panic:
+ log = 0
+ r0 = _step(0, &log) ?? 99
+ assert(r0 == 99 && log == 10)
+ r1 = _step(3, &log) ?? 99
+ assert(r1 == 8 && log == 21)
+""",
+        profiles=ALL_RT_INTERP_PROFILES,
+        selfhost_strict=True,
+    ),
+    Case(
+        "w12_opt_try_owning_leak_warn", "temporal", "check", "warn:E131",
+        """import std/str
+_get(x uint) ?uint: if x > 0: x else: none
+f(x uint) ?uint uses alloc:
+ b = str.buf_new()
+ v = _get(x)?
+ v + b.len
+""",
+        check_flags=("--warn-leaks",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "w19_vec_nested_drop_rt_ok", "temporal", "run", "pass",
+        """import std/str
+import std/vec
+enum Opt<T>:
+ None
+ Some(v T)
+Opt<T>.unwrap_or(d T) T:
+ match self:
+  None: d
+  Some(v): v
+main() uses alloc panic:
+ use v = vec.new<str.Buf>()
+ for i..5: v.push(f"item={i}")
+ assert(v.len == 5 && v[3].as_str() == "item=3")
+ o = Opt<uint>.Some(42)
+ n = Opt<uint>.None
+ assert(o.unwrap_or(0) == 42 && n.unwrap_or(7) == 7)
+""",
+        profiles=ALL_RT_INTERP_PROFILES,
+        selfhost_strict=True,
+    ),
+    Case(
+        "w24_fstr_leak_warn", "temporal", "check", "warn:E131",
+        """import std/str
+f(n uint) uint uses alloc:
+ b = f"n={n}"
+ b.len
+""",
+        check_flags=("--warn-leaks",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "w25_fstr_borrows_buf_ok", "temporal", "check", "pass",
+        """import std/str
+f() uint uses alloc:
+ use a = str.buf_new(); a.push("ok")
+ use b = f"[{a}]"
+ a.len + b.len
+""",
+        check_flags=("--warn-leaks",),
+        selfhost_strict=True,
+    ),
+]

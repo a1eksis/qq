@@ -1,0 +1,257 @@
+from . import Case
+
+CASES = [
+    Case(
+        "c10_arr_over_1gib_err", "arith", "check", "err:E117",
+        """f():
+ a byte[1073741825]
+ _ = a
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_shallow_err", "arith", "check", "err:E136",
+        """main() uint { a = 1; b = 2; c = 3; a + b + c }
+""",
+        check_flags=("--stack-limit", "32"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_big_local_err", "arith", "check", "err:E136",
+        """main() uint { buf byte[2048]; buf[0] = 7; buf[0] as uint }
+""",
+        check_flags=("--stack-limit", "1024"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_chain_err", "arith", "check", "err:E136",
+        """c() uint { x byte[64]; x[0] as uint }
+b() uint { x byte[64]; c() + (x[0] as uint) }
+a() uint { x byte[64]; b() + (x[0] as uint) }
+main() uint: a()
+""",
+        check_flags=("--stack-limit", "200"),
+        must_contain=("a -> b -> c",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_direct_rec_err", "arith", "check", "err:E136",
+        """r(n uint) uint: if n == 0: 0 else: r(n - 1)
+main() uint: r(3)
+""",
+        check_flags=("--stack-limit", "65536"),
+        must_contain=("r -> r",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_mutual_rec_err", "arith", "check", "err:E136",
+        """f(n uint) uint: if n == 0: 0 else: g(n - 1)
+g(n uint) uint: if n == 0: 0 else: f(n - 1)
+main() uint: f(2)
+""",
+        check_flags=("--stack-limit", "65536"),
+        must_contain=("f -> g -> f",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_indirect_fnptr_err", "arith", "check", "err:E136",
+        """hi() uint: 1
+main() uint { p = hi; p() }
+""",
+        check_flags=("--stack-limit", "65536"),
+        must_contain=("indirect",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_h6_use_close_rec_err", "arith", "check", "err:E136",
+        """struct R: x uint
+R.close(): r(1)
+r(n uint): r(n)
+main():
+ s = R{x=1}
+ use p = &s
+ _ = p
+""",
+        check_flags=("--stack-limit", "4096"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_h6_glob_rec_err", "arith", "check", "err:E136",
+        """rec(n uint) uint: if n == 0: 0 else: rec(n - 1)
+mut G = rec(100)
+main() uint: 0
+""",
+        check_flags=("--stack-limit", "4096"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_h6_req_inv_rec_err", "arith", "check", "err:E136",
+        """r1(n uint) uint: if n == 0: 0 else: r1(n - 1)
+r2(n uint) uint: if n == 0: 0 else: r2(n - 1)
+f(x uint) uint req r1(x) == 0: x
+main() uint:
+ _ = f(1)
+ for i..2 inv r2(i) == 0:
+  _ = i
+ 0
+""",
+        check_flags=("--stack-limit", "4096"),
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_h7_sret_err", "arith", "check", "err:E136",
+        """struct Big: d byte[1024]
+mk() Big { Big{} }
+main(): _ = mk()
+""",
+        check_flags=("--stack-limit", "1500"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_h7_param_big_err", "arith", "check", "err:E136",
+        """struct Big: d byte[512]
+take(b Big) uint: b.d[0] as uint
+main() uint { b Big; take(b) }
+""",
+        check_flags=("--stack-limit", "700"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "sl_h7_param_small_err", "arith", "check", "err:E136",
+        """struct Sm: a uint, b uint
+take(s Sm) uint: s.a + s.b
+main() uint: take(Sm{a=1 b=2})
+""",
+        check_flags=("--stack-limit", "40"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "a3_c5_generic_pair_1gib_err", "arith", "check", "err:E117",
+        """struct Pair<T>: a T, b T
+struct Big: d byte[644245094]
+f():
+ x = Pair<byte>{a=1 b=2}
+ _ = x
+ y Big
+ z = Pair<Big>{a=y b=y}
+ _ = z
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_11_gen_fn_1gib_err", "arith", "check", "err:E117",
+        """f<T>(x ?*T[200000000]): _ = x
+g():
+ f<byte>(none)
+ f<uint>(none)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_21_sl_sret16_err", "arith", "check", "err:E136",
+        "struct S: a uint, b uint\nmk() S { S{a=1 b=2} }\nmain():\n" + " _ = mk()\n" * 100,
+        check_flags=("--stack-limit", "256"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_22a_sl_if_err", "arith", "check", "err:E136",
+        """struct Big: d byte[512]
+main(c bool):
+ a Big
+ _ = if c { a } else { a }
+""",
+        check_flags=("--stack-limit", "800"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_22b_sl_match_err", "arith", "check", "err:E136",
+        """struct Big: d byte[512]
+main(n uint):
+ a Big
+ _ = match n { 0: a, _: a }
+""",
+        check_flags=("--stack-limit", "800"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_22c_sl_str_temps_err", "arith", "check", "err:E136",
+        "main():\n" + ' _ = "s"\n' * 50,
+        check_flags=("--stack-limit", "256"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_22d_sl_if_bind_err", "arith", "check", "err:E136",
+        """struct Big: d byte[512]
+main():
+ a ?Big
+ if x = a { _ = x.d[0] }
+""",
+        check_flags=("--stack-limit", "800"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "a4_23_sl_opt_coerce_err", "arith", "check", "err:E136",
+        """struct B: d byte[8192]
+main():
+ a = B{}
+ o ?B = none
+ x = o ?? a
+ _ = x
+""",
+        check_flags=("--stack-limit", "22000"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "a5_l2_pat_or_stack_err", "arith", "check", "err:E136",
+        "struct B: d byte[4096]\nenum E: A(B), C(B), D\nmain(e E):\n match e:\n  A(x) | C(x): _ = x.d[0]\n  D: _ = 0\n",
+        check_flags=("--stack-limit", "2048"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "w104_enum_cleanup_stack", "arith", "check", "err:E136",
+        """enum Phase: red blue
+Phase.close() { a byte[2048]; a[0]=1; assert(a[0]==1) }
+main(): use c=Phase.blue
+""", check_flags=("--stack-limit", "800"), must_contain=("Phase.close",), selfhost_strict=True,
+    ),
+    Case(
+        "w105_match_stack", "arith", "check", "err:E136",
+        """struct B: d byte[4096]
+enum E: A(B), N
+main(e *E): match e { E.A(x): _=x.d[0], E.N: _=0 }
+""", check_flags=("--stack-limit", "2048"), selfhost_strict=True,
+    ),
+    Case(
+        "w118_named_layout_errors", "arith", "check", "err:E117",
+        """enum Tree: Branch((Tree,uint)), End
+enum Cycle<T>: More((Cycle<T>,uint)), End
+struct Bad<T>: item Bad<T>
+f(tree Tree, b Bad<uint>, c Cycle<byte>): _=0
+""", min_count=3, must_contain=("recursive by-value type 'Tree'", "recursive by-value type 'Cycle'",
+                            "recursive by-value type 'Bad'"), selfhost_strict=True,
+    ),
+    Case(
+        "w113_recursive_value_layout", "arith", "check", "err:E117",
+        """struct Direct: next Direct
+struct Optional: next ?Optional
+struct Zero: next Zero[0]
+struct Left: right Right
+enum Right: Back(Left), End
+struct Tuple: pair (uint,Tuple)
+""", min_count=5, must_contain=("recursive by-value",), selfhost_strict=True,
+    ),
+    Case(
+        "w113_recursive_signature", "arith", "check", "err:E117",
+        """enum E<T>: Item(E<T>), End
+struct Box<T>: box Box<T>
+f(e E<uint>, b Box<byte>): _=0
+""", min_count=2, selfhost_strict=True,
+    ),
+    Case(
+        "w113_unstable_layout", "arith", "check", "err:E117",
+        """struct Packet: data byte[N]
+const N=Packet.size+1
+""", must_contain=("did not converge",), selfhost_strict=True,
+    ),
+]

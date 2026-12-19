@@ -86,10 +86,18 @@ def check(qq, tmp):
     assert lock.read_text() == pkg
     lock.write_text(pkg + pkg)
     assert "lock_dup_pkg" in run("list", "--json", cwd=tmp, code=1)
+    lock.write_text(pkg.replace('["beta"]', """[ 'beta', "g\\u0061mma", ]"""))
+    assert "gamma" in run("list", "--json", cwd=tmp)
+    for deps in ('[beta]', '[, "beta"]', '["beta",,]', '["beta" "gamma"]', '["beta]'):
+        lock.write_text(pkg.replace('["beta"]', deps))
+        assert "lock_bad_deps" in run("list", "--json", cwd=tmp, code=1)
     lock.write_text("")
     (tmp / "index").mkdir()
     version = '[[version]]\nnum="1.0"\nsource="dir:dist"\ndeps=["beta"]\n'
-    (tmp / "index/alpha.toml").write_text(version * 2)
+    index = tmp / "index/alpha.toml"
+    index.write_text(version.replace('["beta"]', '["beta",, "gamma"]'))
+    assert "idx_bad_deps" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
+    index.write_text(version * 2)
     assert "idx_dup_ver" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
 
 

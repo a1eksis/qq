@@ -122,12 +122,12 @@ _push_utf8(sb *Buf, cp uint) uses alloc:
 unquote_checked(sp *Pool, raw str, ok *bool) str uses alloc mem:
  *ok = true
  s = str.trim(raw)
- for b in s:
-  if b == 0 { *ok = false; return "" }
+ if _ = str.index_of_byte(s, 0) { *ok = false; return "" }
  if s.len >= 2 && s[0] == '\'' && s[s.len - 1] == '\'':
   return sp.dup(s[1..s.len - 1])
  if s.len < 2 || s[0] != '"' || s[s.len - 1] != '"':
   return sp.dup(s)
+ if !str.contains(s, "\\"): return sp.dup(s[1..s.len - 1])
  sb = str.buf_with_cap(s.len)
  i = 1
  en = s.len - 1
@@ -177,14 +177,21 @@ _split_commas(s str, out *Vec<str>) uses alloc:
 parse_str_arr(sp *Pool, raw str, out *Vec<str>) bool uses alloc mem:
  s = str.trim(raw)
  if s.len < 2 || s[0] != '[' || s[s.len - 1] != ']': return false
- use parts = vec.new<str>()
- _split_commas(s[1..s.len - 1], &parts)
- for i..parts.len:
-  t = str.trim(parts[i])
-  if t.len > 0:
-   uok = true; u = unquote_checked(sp, t, &uok)
-   if !uok: return false
-   out.push(u)
+ t = str.trim(s[1..s.len - 1])
+ while t.len > 0:
+  q = QState{}
+  if !q.step(t[0]): return false
+  i = 1
+  while q.dq || q.sq:
+   if i == t.len: return false
+   q.step(t[i]); i++
+  ok = true; u = unquote_checked(sp, t[..i], &ok)
+  if !ok: return false
+  out.push(u)
+  t = str.trim_left(t[i..])
+  if t.len == 0: break
+  if t[0] != ',': return false
+  t = str.trim_left(t[1..])
  true
 
 _hdr_name(ln str) str:

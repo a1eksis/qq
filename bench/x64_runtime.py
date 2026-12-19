@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-build x64 probes. Execute on the matching host or with --runner."""
+"""Cross-build x64 probes. Native hosts run both. Runners start with arithmetic only."""
 import argparse
 import os
 from pathlib import Path
@@ -12,9 +12,14 @@ from validate_bins import validate_elf64, validate_pe64
 
 ROOT = Path(__file__).resolve().parents[1]
 MASK = (1 << 64) - 1
-PRODUCT = """\
+ARITHMETIC = """\
 mix(x,y uint) uint: umulh(x,y)
 bump(p *uint) uint { n=*p; *p+=1; n }
+adjust(e int,p uint,neg bool) int:
+ e+=if neg: -(p as int) else: p as int
+ e max= if neg: -9 else: 2
+ e min= if neg: -2 else: 9
+ e
 main() uses io:
  x=0xdeadbeef0d15ea5e
  for i..2048:
@@ -24,10 +29,35 @@ main() uses io:
  p=0xffffffffffffffff
  print_u(umulh(bump(&p),bump(&p)+0xc000000000000000))
  print_u(p)
+ for i..4:
+  print_i(adjust(0,i*4,true))
+  print_i(adjust(0,i*4,false))
+"""
+
+RUNTIME = r"""
+import std/fs
+import std/os
+main() uint uses io alloc panic:
+ assert(os.env_or("QQ_X64_TEST","")=="a=b c")
+ if os.argc()==5:
+  assert(os.argv(1)=="one two" && os.argv(2)=="" && os.argv(3)=="a\"b\\c" && os.argv(4)=="tail \\")
+  return 127
+ assert(os.argc()==4 && cpu_count()>0)
+ use ls=fs.list_dir(os.argv(1)) !_: trap()
+ assert(ls.names.len==1 && ls.names[0]=="a b")
+ path=fs.real_path(os.argv(2)) !_: trap()
+ use buf=fs.read_buf(path) !_: trap()
+ trust { free(path.ptr as *byte) }
+ assert(buf.as_str()=="qq")
+ av str[5]=[os.argv(0),"one two","","a\"b\\c","tail \\"]
+ print_i(os.exec(av[..]))
+ av[0]=os.argv(3)
+ print_i(os.exec(av[..]))
+ 0
 """
 
 
-def products():
+def expected_results():
     x = 0xDEADBEEF0D15EA5E
     for i in range(2048):
         x = (x * 6364136223846793005 + 1) & MASK
@@ -37,28 +67,53 @@ def products():
         yield ((x + 1) & MASK) * ((y * 3) & MASK) >> 64
     yield 0xBFFFFFFFFFFFFFFF
     yield 1
+    yield from (-2, 2, -4, 4, -8, 8, -9, 9)
+
+
+def build(args, target, directory, name, source):
+    windows = target == "x64-windows"
+    src = directory / f"{name}.qq"
+    src.write_text(source)
+    exe = directory / (name + ".exe" if windows else name)
+    subprocess.run([args.qq, "build", "-t", target, "-o", exe, src], check=True)
+    if shutil.which("file") and shutil.which("objdump"):
+        label = f"{target} {name}"
+        print(validate_pe64(exe, label) if windows else validate_elf64(exe, 62, label))
+    return exe
 
 
 def check(args, target, directory):
-    windows = target == "x64-windows"
-    src = directory / "product.qq"
-    src.write_text(PRODUCT)
-    exe = directory / ("product.exe" if windows else "product")
-    subprocess.run([args.qq, "build", "-t", target, "-o", exe, src], check=True)
-    if shutil.which("file") and shutil.which("objdump"):
-        print(validate_pe64(exe, target) if windows else validate_elf64(exe, 62, target))
+    arithmetic = build(args, target, directory, "arithmetic", ARITHMETIC)
+    runtime = None
+    if not args.runner or args.runtime:
+        runtime = build(args, target, directory, "runtime probe", RUNTIME)
     native = platform.machine().lower() in ("amd64", "x86_64") and platform.system() == (
-        "Windows" if windows else "Linux")
+        "Windows" if target == "x64-windows" else "Linux")
     if not native and not args.runner:
         print(f"{target} cross-built only")
         return
-    cmd = [args.runner, exe] if args.runner else [exe]
-    out = subprocess.check_output(cmd, timeout=30).splitlines()
-    expected = [str(v).encode() for v in products()]
-    assert len(out) == len(expected), (len(out), len(expected))
+    runner = [args.runner] if args.runner else []
+    out = subprocess.check_output([*runner, arithmetic], timeout=30).splitlines()
+    expected = [str(v).encode() for v in expected_results()]
+    if len(out) != len(expected):
+        raise AssertionError((target, len(out), len(expected)))
     for i, (got, want) in enumerate(zip(out, expected)):
-        assert got == want, (target, i, got, want)
+        if got != want:
+            raise AssertionError((target, i, got, want))
     print(f"{target} {len(out)} arithmetic results passed")
+
+    if runtime is None:
+        return
+    data = directory / "input files"
+    data.mkdir()
+    sample = data / "a b"
+    sample.write_bytes(b"qq")
+    cmd = [*runner, runtime, data, sample, data / "absent"]
+    output = subprocess.check_output(cmd, env=dict(os.environ, QQ_X64_TEST="a=b c"), timeout=30)
+    # A child returning 127 and a process that never started are distinct cases.
+    if output.splitlines() != [b"127", b"-1"]:
+        raise AssertionError((target, output))
+    print(f"{target} arguments, environment, CPU, files and process launch passed")
 
 
 if __name__ == "__main__":
@@ -66,7 +121,10 @@ if __name__ == "__main__":
     parser.add_argument("--qq", default=ROOT / "bin/qq")
     parser.add_argument("--target", choices=("x64-linux", "x64-windows"))
     parser.add_argument("--runner", help="executable that runs a cross-built binary")
+    parser.add_argument("--runtime", action="store_true", help="also run file and process checks with --runner")
     opts = parser.parse_args()
+    if opts.runtime and not opts.runner:
+        parser.error("--runtime requires --runner. Native hosts run both probes automatically.")
     if opts.runner and not opts.target:
         parser.error("--runner requires --target")
     os.environ.setdefault("QQ_STD", str(ROOT / "std"))

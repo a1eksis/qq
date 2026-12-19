@@ -32,4 +32,4 @@ cargo run --release --bin qqc -- run -t interp examples/hello.qq
 
 See the [language reference](SPEC.md), [agent guide](skills/qq/SKILL.md), and [build and test guide](CONTRIBUTING.md).
 
-Licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
+Licensed under the [WTFPL v2](LICENSE).

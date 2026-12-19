@@ -43,19 +43,14 @@ _emit_mod_doc(src str, li *LineIdx, first_decl_line uint, sb *Buf) bool:
  if first_decl_line > 0 && end == first_decl_line: return false
  _emit_doc_range(src, li, 1, end, sb)
 
-_fmt_fn_decl(sm *tys.Sema, mi uint, dl ast.Decl, sb *Buf) bool:
- fd = sm.ctx.fndecls[dl.a]
- if pool.is_priv(fd.name): return false
- if fd.recv.len > 0 && pool.is_priv(fd.recv): return false
- is_gen = fd.tp_n > 0 || fd.rtp_n > 0 || (fd.recv.len > 0 && sm.gstruct_map.has(pool.key_mi(&sm.ctx.sp, mi, fd.recv)))
- if is_gen:
-  fmt_gen_fn_to(sm.ctx, fd, sb)
-  return true
- fid = lookup_fn_id(sm, mi, fd)
- if fid == ast.NO: return false
- f = sm.fns[fid]
- if f.is_test || f.is_priv || f.is_mono: return false
- fmt_fn_sig_to(sm, f, sb)
+fmt_fn_decl(sm *tys.Sema,mi uint,dl Decl,sb *Buf,only_pub bool=true) bool uses alloc mem:
+ fd=sm.ctx.fndecls[dl.a]
+ if is_priv(fd.name)||(only_pub&&is_priv(fd.recv)): return false
+ fid=lookup_fn_id(sm,mi,fd)
+ if fid==NO { fmt_ast_fn_to(sm.ctx,fd,sb,true); return true }
+ f=sm.fns[fid]
+ if f.is_test||f.is_priv||f.is_mono: return false
+ fmt_fn_sig_to(sm,f,sb)
  true
 
 format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str uses alloc mem:
@@ -80,7 +75,7 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str us
    if dl.kind == ast.DK_TEST || dl.kind == 0: continue
    if dl.kind != ast.DK_FN && pool.is_priv(dl.name): continue
    tmp.clear()
-   ok = if dl.kind == ast.DK_FN: _fmt_fn_decl(sm, mi, dl, &tmp) else: fmt_decl_sig_to(sm, mi, dl, true, true, &tmp)
+   ok = if dl.kind == ast.DK_FN: fmt_fn_decl(sm, mi, dl, &tmp) else: fmt_decl_sig_to(sm, mi, dl, true, true, &tmp)
    if !ok: continue
    if need_gap { sb.push_byte('\n'); need_gap = false }
    sb.push("### `"); sb.push(tmp.as_str()); sb.push("`\n")
@@ -201,10 +196,10 @@ _push_contracts(ctx *Ctx, rs, rn, es, en uint, sb *Buf):
  for i..rn { sb.push(" req "); fmt_expr_to(ctx, ctx.ids[rs + i], 0, sb) }
  for i..en { sb.push(" ens "); fmt_expr_to(ctx, ctx.ids[es + i], 0, sb) }
 
-fmt_ast_fn_to(ctx *Ctx, fd FnDecl, sb *Buf) uses alloc mem:
+fmt_ast_fn_to(ctx *Ctx, fd FnDecl, sb *Buf, keep_uint bool=false) uses alloc mem:
  if fd.recv.len > 0 { sb.push(fd.recv); push_targs(ctx, fd.rtp_s, fd.rtp_n, sb); sb.push_byte('.') }
  sb.push(fd.name); push_targs(ctx, fd.tp_s, fd.tp_n, sb)
- fmt_ast_params(ctx, fd.par_s, fd.par_n, false, sb)
+ fmt_ast_params(ctx, fd.par_s, fd.par_n, keep_uint, sb)
  if !is_void_te(ctx, fd.ret) { sb.push_byte(' '); fmt_te_to(ctx, fd.ret, sb) }
  if fd.ea_n > 0 { sb.push_byte('!'); for i..fd.ea_n { if i > 0: sb.push_byte('|'); sb.push(ctx.strs[fd.ea_s + i]) } }
  elif fd.fallible: sb.push_byte('!')
@@ -266,7 +261,8 @@ _skip_ast_fn(fd FnDecl, only_pub bool) bool:
  only_pub && (is_priv(fd.name) || (fd.recv.len > 0 && is_priv(fd.recv)))
 
 _j_te(ctx *Ctx, tid uint, sb *Buf):
- tb = str.buf_with_cap(24); fmt_te_to(ctx, tid, &tb); push_jstr(sb, tb.as_str()); tb.close()
+ // The type grammar emits only identifiers, numbers and fixed punctuation.
+ sb.push_byte('"'); fmt_te_to(ctx,tid,sb); sb.push_byte('"')
 
 _j_expr_arr(ctx *Ctx, key str, s, n uint, sb *Buf):
  if n == 0: return
@@ -275,14 +271,60 @@ _j_expr_arr(ctx *Ctx, key str, s, n uint, sb *Buf):
  for i..n { if i > 0: sb.push_byte(','); eb.clear(); fmt_expr_to(ctx, ctx.ids[s + i], 0, &eb); push_jstr(sb, eb.as_str()) }
  eb.close(); sb.push_byte(']')
 
+_j_params(ctx *Ctx,sb *Buf,ts,tn uint,us uint=0,un uint=0):
+ if tn+un==0: return
+ sb.push(",\"type_params\":[")
+ for i..tn+un:
+  if i!=0: sb.push_byte(',')
+  push_jstr(sb,ctx.strs[if i<tn: ts+i else: us+i-tn])
+ sb.push_byte(']')
+
+j_enum(ctx *Ctx,dl Decl,opts SigsOpts,sb *Buf) uses alloc mem:
+ sb.push("{\"name\":"); push_jstr(sb, dl.name)
+ _j_params(ctx,sb,dl.a,dl.b)
+ if dl.d > 0 { sb.push(",\"variants\":["); for i..dl.d { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.variants[dl.c + i].name) }; sb.push_byte(']') }
+ jline(sb, dl.line, opts.lines); sb.push_byte('}')
+
+j_struct(ctx *Ctx,dl Decl,opts SigsOpts,sb *Buf) uses alloc mem:
+ sb.push("{\"name\":"); push_jstr(sb, dl.name)
+ _j_params(ctx,sb,dl.a,dl.b)
+ if dl.flag: sb.push(",\"packed\":true")
+ ff = false
+ for i..dl.d:
+  fl = ctx.fields[dl.c + i]
+  if opts.only_pub && is_priv(fl.name): continue
+  j_open(sb, &ff, "fields"); sb.push("{\"name\":"); push_jstr(sb, fl.name); sb.push(",\"ty\":"); _j_te(ctx, fl.ty, sb); sb.push_byte('}')
+ if ff: sb.push_byte(']')
+ jline(sb, dl.line, opts.lines); sb.push_byte('}')
+
+j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb *Buf) uses alloc mem:
+ sb.push("{\"name\":\"")
+ if fd.recv.len > 0 { push_json_esc(sb, fd.recv); sb.push_byte('.') }
+ push_json_esc(sb, fd.name); sb.push_byte('"')
+ _j_params(ctx,sb,fd.rtp_s,fd.rtp_n,fd.tp_s,fd.tp_n)
+ if fd.par_n > 0:
+  sb.push(",\"params\":[")
+  for i..fd.par_n { if i > 0: sb.push_byte(','); p = ctx.params[fd.par_s + i]; sb.push("{\"name\":"); push_jstr(sb, p.name); sb.push(",\"ty\":"); _j_te(ctx, p.ty, sb); if p.use_fields: sb.push(",\"use\":true"); sb.push_byte('}') }
+  sb.push_byte(']')
+ if !is_void_te(ctx, fd.ret) { sb.push(",\"ret\":"); _j_te(ctx, fd.ret, sb) }
+ if fd.ea_n > 0 { sb.push(",\"errs\":["); for i..fd.ea_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.ea_s + i]) }; sb.push_byte(']') }
+ elif fd.fallible: sb.push(",\"errs\":[\"*\"]")
+ tm = scan_trust(ctx, fd.body_s, fd.body_n)
+ if (tm & 1) != 0: sb.push(if (tm & 2) != 0: ",\"trust\":true,\"arena\":true" else: ",\"trust\":true")
+ if fd.eff_n > 0 { sb.push(",\"uses\":["); for i..fd.eff_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.eff_s + i]) }; sb.push_byte(']') }
+ _j_expr_arr(ctx, "req", fd.req_s, fd.req_n, sb); _j_expr_arr(ctx, "ens", fd.ens_s, fd.ens_n, sb)
+ jline(sb, fd.line, opts.lines); sb.push_byte('}')
+
 _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
  sb.push("{\"modules\":["); fm = true
  for mi..ctx.mods.len:
+  if opts.roots>0&&mi>=opts.roots: break
   if opts.no_std && is_std_mod(ctx, ctx.mods[mi]): continue
   if !fm: sb.push_byte(',')
   fm = false; m = ctx.mods[mi]; sb.push("{\"name\":"); push_jstr(sb, m.name)
   if opts.lines && m.file < ctx.files.len { sb.push(",\"file\":"); push_jstr(sb, ctx.files[m.file].path) }
   sc = false; sg = false; se = false; ss = false; sf = false
+  templates=map.str_new()
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_CONST || (opts.only_pub && is_priv(dl.name)): continue
@@ -301,43 +343,24 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_ENUM || (opts.only_pub && is_priv(dl.name)): continue
-   j_open(sb, &se, "enums"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
-   if dl.d > 0 { sb.push(",\"variants\":["); for i..dl.d { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.variants[dl.c + i].name) }; sb.push_byte(']') }
-   jline(sb, dl.line, opts.lines); sb.push_byte('}')
+   if dl.b!=0: templates.set(dl.name,m.decl_s+di)
+   j_open(sb,&se,"enums"); j_enum(ctx,dl,opts,sb)
   if se: sb.push_byte(']')
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_STRUCT || (opts.only_pub && is_priv(dl.name)): continue
-   j_open(sb, &ss, "structs"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
-   if dl.flag: sb.push(",\"packed\":true")
-   ff = false
-   for i..dl.d:
-    fl = ctx.fields[dl.c + i]
-    if opts.only_pub && is_priv(fl.name): continue
-    j_open(sb, &ff, "fields"); sb.push("{\"name\":"); push_jstr(sb, fl.name); sb.push(",\"ty\":"); _j_te(ctx, fl.ty, sb); sb.push_byte('}')
-   if ff: sb.push_byte(']')
-   jline(sb, dl.line, opts.lines); sb.push_byte('}')
+   if dl.b!=0: templates.set(dl.name,m.decl_s+di)
+   j_open(sb,&ss,"structs"); j_struct(ctx,dl,opts,sb)
   if ss: sb.push_byte(']')
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_FN: continue
    fd = ctx.fndecls[dl.a]
    if _skip_ast_fn(fd, opts.only_pub): continue
-   j_open(sb, &sf, "fns"); sb.push("{\"name\":\"")
-   if fd.recv.len > 0 { push_json_esc(sb, fd.recv); sb.push_byte('.') }
-   push_json_esc(sb, fd.name); sb.push_byte('"')
-   if fd.par_n > 0:
-    sb.push(",\"params\":[")
-    for i..fd.par_n { if i > 0: sb.push_byte(','); p = ctx.params[fd.par_s + i]; sb.push("{\"name\":"); push_jstr(sb, p.name); sb.push(",\"ty\":"); _j_te(ctx, p.ty, sb); if p.use_fields: sb.push(",\"use\":true"); sb.push_byte('}') }
-    sb.push_byte(']')
-   if !is_void_te(ctx, fd.ret) { sb.push(",\"ret\":"); _j_te(ctx, fd.ret, sb) }
-   if fd.ea_n > 0 { sb.push(",\"errs\":["); for i..fd.ea_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.ea_s + i]) }; sb.push_byte(']') }
-   elif fd.fallible: sb.push(",\"errs\":[\"*\"]")
-   tm = scan_trust(ctx, fd.body_s, fd.body_n)
-   if (tm & 1) != 0: sb.push(if (tm & 2) != 0: ",\"trust\":true,\"arena\":true" else: ",\"trust\":true")
-   if fd.eff_n > 0 { sb.push(",\"uses\":["); for i..fd.eff_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.eff_s + i]) }; sb.push_byte(']') }
-   _j_expr_arr(ctx, "req", fd.req_s, fd.req_n, sb); _j_expr_arr(ctx, "ens", fd.ens_s, fd.ens_n, sb)
-   jline(sb, fd.line, opts.lines); sb.push_byte('}')
+   if fd.recv.len>0&&fd.rtp_n==0:
+    if idx=templates.get(fd.recv) { rec=ctx.decls[idx]; fd.rtp_s=rec.a; fd.rtp_n=rec.b }
+   j_open(sb,&sf,"fns"); j_fn(ctx,fd,opts,sb)
+  templates.close()
   if sf: sb.push_byte(']')
   sb.push_byte('}')
  sb.push("]}\n")

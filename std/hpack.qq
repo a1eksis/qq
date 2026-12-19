@@ -120,7 +120,7 @@ enc_header(b *str.Buf,name,val str,never_index bool) uses alloc:
  enc_lit_noidx(b,hit,name,val)
 
 /// Creates an empty dynamic table bounded by `hard_max` bytes (RFC 7541 default 4096).
-dyn_table(hard_max uint) DynTable: DynTable{entries=vec.new<Hdr>() head=0 pool=str.buf_new() size=0 max_size=hard_max hard_max=hard_max}
+dyn_table(hard_max uint) DynTable: DynTable{=hard_max max_size=hard_max}
 
 DynTable._compact() uses alloc:
  // Live entries occupy one suffix in FIFO order.
@@ -190,7 +190,7 @@ _huf_dec(raw str,out *str.Buf,max_rem uint) bool uses alloc:
 
 _dec_str(s str,pos *uint,out *str.Buf,rem uint) bool uses alloc:
  i=*pos
- n=if v=dec_int(s,pos,7): v else: return false
+ n=dec_int(s,pos,7) else return false
  p=*pos
  if n>s.len-p: return false
  *pos=p+n
@@ -204,7 +204,7 @@ _push_entry(dt *DynTable,idx uint,pair bool,out *str.Buf,rem uint) ?uint uses al
  if idx<=61:
   o=_ST_END[idx-1] as uint; vl=_vlen(idx); nl=(_ST_END[idx] as uint)-o-vl
  else:
-  h=if v=dt.get(idx-61): v else: return none
+  h=dt.get(idx-61)?
   pool=dt.pool.as_str(); o=h.noff; nl=h.nlen; vl=h.vlen
  n=if pair: nl+vl else: nl
  if n>rem: return none
@@ -216,15 +216,15 @@ _dec_block_inner(dt *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs
   b=data[pos]
   if (b&0xe0)==0x20:
    if cnt!=0||updates==2: return false
-   ns=if v=dec_int(data,&pos,5): v else: return false
+   ns=dec_int(data,&pos,5) else return false
    if (updates==1&&ns<dt.max_size)||!dt.set_max(ns): return false
    updates++; continue
   if cnt>=max_hdrs: return false
   pair=(b&0x80)!=0; inc=(b&0xc0)==0x40
-  idx=if v=dec_int(data,&pos,if pair: 7 elif inc: 6 else: 4): v else: return false
+  idx=dec_int(data,&pos,if pair: 7 elif inc: 6 else: 4) else return false
   no=out.len; rem=max_bytes-(no-base); nl=0
   if idx>0:
-   nl=if v=_push_entry(dt,idx,pair,out,rem): v else: return false
+   nl=_push_entry(dt,idx,pair,out,rem) else return false
   else:
    if pair||!_dec_str(data,&pos,out,rem): return false
    nl=out.len-no
@@ -248,8 +248,7 @@ decode_block_dyn(dt *DynTable,data str,max_hdrs uint,out_buf *str.Buf,out_hdrs *
 
 /// Decodes an HPACK header block using a fresh 4096-byte dynamic table.
 decode_block(data str,max_hdrs uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:
- dt=dyn_table(4096)
- defer dt.close()
+ use dt=dyn_table(4096)
  decode_block_dyn(&dt,data,max_hdrs,out_buf,out_hdrs)?
 
 _hpack_bad(s str,lim uint) bool uses alloc:
@@ -263,24 +262,23 @@ test "hpack int codec, static/dynamic table, huffman, and roundtrip":
  assert(static_name(16)=="accept-encoding"&&static_val(16)=="gzip, deflate"&&static_name(61)=="www-authenticate")
  assert(static_name(0)==""&&static_name(62)=="")
  // RFC 7541 C.1.1 (10 with 5-bit prefix) & C.1.2 (1337 with 5-bit prefix) & C.1.3 (42 with 8-bit prefix).
- ib=str.buf_new()
+ use ib=str.buf_new()
  enc_int(&ib,5,0,10); enc_int(&ib,5,0,1337); enc_int(&ib,8,0,42); enc_int(&ib,1,0x80,0)
  is=ib.as_str(); assert(is.len==6&&is[0]==10&&is[1]==31&&is[2]==154&&is[3]==10&&is[4]==42&&is[5]==0x80)
  p=0
  assert((dec_int(is,&p,5) ?? 999)==10&&(dec_int(is,&p,5) ?? 999)==1337&&(dec_int(is,&p,8) ?? 999)==42&&(dec_int(is,&p,1) ?? 999)==0)
- ib.close()
- for prefix in 1..9:
+ for prefix in 1..=8:
   use top=str.buf_new()
   enc_int(&top,prefix,0,_U64_MAX)
   pos=0
   assert((dec_int(top.as_str(),&pos,prefix) ?? 0)==_U64_MAX&&pos==top.len)
  // Overflowing integer rejected.
  ov byte[11] = [0x1f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x02]
- op=0; if _=dec_int(ov[0..11] as str,&op,5): assert(false)
+ op=0; if _=dec_int(ov[..] as str,&op,5): assert(false)
  assert(op==0)
  // Encode/decode preserving exact header order + never_index on authorization.
- eb=str.buf_new()
- for i in 1..62:
+ use eb=str.buf_new()
+ for i in 1..=61:
   nm=static_name(i); v=static_val(i)
   enc_header(&eb,nm,v,false)
   assert(eb.len==1&&eb[0]==(128+i) as byte)
@@ -290,47 +288,44 @@ test "hpack int codec, static/dynamic table, huffman, and roundtrip":
  enc_header(&eb,":method","GET",false); enc_header(&eb,":path","/x",false)
  enc_header(&eb,"authorization","Bearer tok",true); enc_header(&eb,"x-custom","v1",false)
  enc_lit_inc(&eb,0,"x-dyn","d1"); enc_indexed(&eb,62)
- ob=str.buf_new(); hs=vec.new<Hdr>()
+ use ob=str.buf_new(); use hs=vec.new<Hdr>()
  decode_block(eb.as_str(),16,&ob,&hs)?
  ps=ob.as_str(); assert(hs.len==6)
- assert(hdr_name(ps,hs.get(0))==":method"&&hdr_val(ps,hs.get(0))=="GET")
- assert(hdr_name(ps,hs.get(1))==":path"&&hdr_val(ps,hs.get(1))=="/x")
- assert(hdr_name(ps,hs.get(2))=="authorization"&&hdr_val(ps,hs.get(2))=="Bearer tok")
- assert(hdr_name(ps,hs.get(3))=="x-custom"&&hdr_val(ps,hs.get(3))=="v1")
- assert(hdr_name(ps,hs.get(4))=="x-dyn"&&hdr_val(ps,hs.get(4))=="d1")
- assert(hdr_name(ps,hs.get(5))=="x-dyn"&&hdr_val(ps,hs.get(5))=="d1")
- eb.close(); ob.close(); hs.close()
+ assert(hdr_name(ps,hs[0])==":method"&&hdr_val(ps,hs[0])=="GET")
+ assert(hdr_name(ps,hs[1])==":path"&&hdr_val(ps,hs[1])=="/x")
+ assert(hdr_name(ps,hs[2])=="authorization"&&hdr_val(ps,hs[2])=="Bearer tok")
+ assert(hdr_name(ps,hs[3])=="x-custom"&&hdr_val(ps,hs[3])=="v1")
+ assert(hdr_name(ps,hs[4])=="x-dyn"&&hdr_val(ps,hs[4])=="d1")
+ assert(hdr_name(ps,hs[5])=="x-dyn"&&hdr_val(ps,hs[5])=="d1")
  // RFC 7541 C.4.1 Huffman-encoded :authority www.example.com.
  c41="\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"
- hb=str.buf_new(); hh=vec.new<Hdr>()
+ use hb=str.buf_new(); use hh=vec.new<Hdr>()
  decode_block(c41,8,&hb,&hh)?
- hps=hb.as_str(); assert(hh.len==4&&hdr_name(hps,hh.get(3))==":authority"&&hdr_val(hps,hh.get(3))=="www.example.com")
- hb.close(); hh.close()
+ hps=hb.as_str(); assert(hh.len==4&&hdr_name(hps,hh[3])==":authority"&&hdr_val(hps,hh[3])=="www.example.com")
  // Invalid indices, update order/count, excess padding, EOS and header budget.
  for s in ["\x80","\xc0","\x82\x20","\x21\x20","\x20\x21\x22","\x01\x81\x00","\x01\x81\xff","\x01\x84\xff\xff\xff\xff"]:
   assert(_hpack_bad(s,8))
  assert(_hpack_bad(c41,2))
  // Decompression bomb guard: tiny indexed repeat expanding past max_bytes fails cleanly without leaking/partial state.
- bomb=str.buf_new(); big=str.buf_new()
+ use bomb=str.buf_new(); use big=str.buf_new()
  for _i..500: big.push_byte('a')
  enc_lit_inc(&bomb,0,"x-b",big.as_str())
  for _i..200: enc_indexed(&bomb,62)
  assert(_hpack_bad(bomb.as_str(),256))
- dtb=dyn_table(4096); ob2=str.buf_new(); oh2=vec.new<Hdr>(); ok_lim=true
+ use dtb=dyn_table(4096); use ob2=str.buf_new(); use oh2=vec.new<Hdr>(); ok_lim=true
  decode_block_dyn_lim(&dtb,bomb.as_str(),256,600,&ob2,&oh2) !badhpack: ok_lim=false
  assert(!ok_lim&&ob2.len==0&&oh2.len==0)
- dtb.close(); ob2.close(); oh2.close(); big.close(); bomb.close()
  // Overflow-safe _evict when hard_max is near _U64_MAX.
- dth=dyn_table(_U64_MAX); dth.add("k","v"); dth._evict(0); assert(dth.size==0); dth.close()
+ use dth=dyn_table(_U64_MAX); dth.add("k","v"); dth._evict(0); assert(dth.size==0)
 
 test "hpack RFC 7541 edge cases: overflow, size updates, huffman EOS, eviction":
  // Truncated & overflowing varints across prefix widths 1..8.
- for pfx in 1..9:
+ for pfx in 1..=8:
   b byte[12] = [0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x02,0x00]
-  p=0; if _=dec_int(b[0..11] as str,&p,pfx): assert(false)
+  p=0; if _=dec_int(b[..11] as str,&p,pfx): assert(false)
   assert(p==0)
   t byte[2] = [0xff,0x80]; p2=0
-  if _=dec_int(t[0..2] as str,&p2,pfx): assert(false)
+  if _=dec_int(t[..] as str,&p2,pfx): assert(false)
   assert(p2==0)
  // Dynamic table size update > hard_max (both 1st and 2nd update) rejected; shrink+grow accepted.
  use over1=str.buf_new(); enc_int(&over1,5,0x20,4097); assert(_hpack_bad(over1.as_str(),8))
@@ -345,17 +340,17 @@ test "hpack RFC 7541 edge cases: overflow, size updates, huffman EOS, eviction":
  // Valid 3-bit padding ('0'+111=0x07), 0-bit padding ('Z'=0xfd), and 30-bit symbol ('\n'+11=0xfffffff3).
  use hb2=str.buf_new(); use hh2=vec.new<Hdr>()
  decode_block("\x00\x01a\x81\x07\x00\x01b\x81\xfd\x00\x01c\x84\xff\xff\xff\xf3",8,&hb2,&hh2)?
- s2=hb2.as_str(); assert(hh2.len==3&&hdr_val(s2,hh2.get(0))=="0"&&hdr_val(s2,hh2.get(1))=="Z"&&hdr_val(s2,hh2.get(2))=="\n")
+ s2=hb2.as_str(); assert(hh2.len==3&&hdr_val(s2,hh2[0])=="0"&&hdr_val(s2,hh2[1])=="Z"&&hdr_val(s2,hh2[2])=="\n")
  // Empty header name & value (literal + indexed) and eviction/compaction boundaries.
  use eb0=str.buf_new(); use eh0=vec.new<Hdr>(); use dt0=dyn_table(68)
  decode_block_dyn(&dt0,"\x40\x00\x00\x00\x00\x00",8,&eb0,&eh0)?
- assert(eh0.len==2&&hdr_name(eb0.as_str(),eh0.get(0))==""&&dt0.size==32)
+ assert(eh0.len==2&&hdr_name(eb0.as_str(),eh0[0])==""&&dt0.size==32)
  // Exact fit (32+36=68), FIFO eviction, oversize (69>68 evicts all), and RFC 7541 §4.4 self-referential name eviction.
  dt0.add("ab","cd"); assert(dt0.size==68)
  use sr=str.buf_new(); enc_lit_inc(&sr,62,"","0123456789012345678901234567890123")
  use srb=str.buf_new(); use srh=vec.new<Hdr>()
  decode_block_dyn(&dt0,sr.as_str(),8,&srb,&srh)?
- assert(srh.len==1&&hdr_name(srb.as_str(),srh.get(0))=="ab"&&hdr_val(srb.as_str(),srh.get(0)).len==34&&dt0.size==68)
+ assert(srh.len==1&&hdr_name(srb.as_str(),srh[0])=="ab"&&hdr_val(srb.as_str(),srh[0]).len==34&&dt0.size==68)
  dt0.add("ab","01234567890123456789012345678901234"); assert(dt0.size==0)
  // Trigger _compact() (>64 evictions).
  use dtc=dyn_table(128)

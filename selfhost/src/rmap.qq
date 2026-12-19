@@ -14,6 +14,9 @@ struct Edges:
  len Vec<uint>
  dst Vec<uint>
 
+Edges.close() uses alloc:
+ off.close(); len.close(); dst.close()
+
 _add_ref(ctx *Ctx, f2m *Vec<uint>, known *map.StrMap, amap *map.StrMap, fi uint, nm str, src_v *Vec<uint>, dst_v *Vec<uint>):
  if fi >= f2m.len: return
  mi = f2m[fi]
@@ -33,15 +36,15 @@ _scan_te(ctx *Ctx, tid uint, out *Vec<str>):
  elif k == TE_GENERIC:
   if te.s.len > 0: out.push(te.s)
   for i..te.b: _scan_te(ctx, ctx.ids[te.a + i], out)
- elif k == TE_PTR || k == TE_SLICE || k == TE_ARRAY || k == TE_OPT:
+ elif k in TE_PTR, TE_SLICE, TE_ARRAY, TE_OPT:
   _scan_te(ctx, te.a, out)
- elif k == TE_FNPTR || k == TE_CLOSURE || k == TE_TUPLE:
+ elif k in TE_FNPTR, TE_CLOSURE, TE_TUPLE:
   for i..te.b: _scan_te(ctx, ctx.ids[te.a + i], out)
-  if (k == TE_FNPTR || k == TE_CLOSURE) && te.c != NO: _scan_te(ctx, te.c, out)
+  if (k in TE_FNPTR, TE_CLOSURE) && te.c != NO: _scan_te(ctx, te.c, out)
 
 _scan_decl(ctx *Ctx, dl Decl, out *Vec<str>):
  k = dl.kind
- if (k == DK_CONST || k == DK_GLOBAL) && dl.ty != NO: _scan_te(ctx, dl.ty, out)
+ if (k in DK_CONST, DK_GLOBAL) && dl.ty != NO: _scan_te(ctx, dl.ty, out)
  elif k == DK_STRUCT:
   for i..dl.d: _scan_te(ctx, ctx.fields[dl.c + i].ty, out)
  elif k == DK_ENUM:
@@ -77,17 +80,17 @@ _sort_dedup_by_name(ctx *Ctx, ptr *uint, st uint, n uint) uint:
 
 _build_edges(ctx *Ctx) Edges:
  nm = ctx.mods.len
- known = map.str_new()
- amap = map.str_new()
- f2m = vec.with_cap<uint>(ctx.files.len)
- for _i..ctx.files.len: f2m.push(NO)
+ use known = map.str_new()
+ use amap = map.str_new()
+ use f2m = vec.with_cap<uint>(ctx.files.len)
+ for _..ctx.files.len: f2m.push(NO)
  for mi..nm:
   m = ctx.mods[mi]
   known.set(m.name, mi)
   if m.file < f2m.len: f2m[m.file] = mi
- src_v = vec.with_cap<uint>(nm * 8)
- dst_v = vec.with_cap<uint>(nm * 8)
- tmp = vec.with_cap<str>(16)
+ use src_v = vec.with_cap<uint>(nm * 8)
+ use dst_v = vec.with_cap<uint>(nm * 8)
+ use tmp = vec.with_cap<str>(16)
  for mi..nm:
   m = ctx.mods[mi]
   for ii..m.imp_n:
@@ -98,7 +101,7 @@ _build_edges(ctx *Ctx) Edges:
     if imp.alias.len > 0: trust { amap.set(key_mi(&ctx.sp, mi, imp.alias), km) }
   tmp.clear()
   for di..m.decl_n: _scan_decl(ctx, ctx.decls[m.decl_s + di], &tmp)
-  for ti..tmp.len: _add_ref(ctx, &f2m, &known, &amap, m.file, tmp[ti], &src_v, &dst_v)
+  for t in tmp: _add_ref(ctx, &f2m, &known, &amap, m.file, t, &src_v, &dst_v)
  for ei..ctx.exprs.len:
   ex = ctx.exprs[ei]
   if ex.kind == EK_FIELD:
@@ -106,34 +109,32 @@ _build_edges(ctx *Ctx) Edges:
    if be.kind == EK_IDENT: trust { _add_ref(ctx, &f2m, &known, &amap, ex.file, be.s, &src_v, &dst_v) }
   elif ex.kind == EK_CAST || (ex.kind == EK_STRUCT && ex.a != NO):
    tmp.clear(); _scan_te(ctx, ex.a, &tmp)
-   for ti..tmp.len: _add_ref(ctx, &f2m, &known, &amap, ex.file, tmp[ti], &src_v, &dst_v)
+   for t in tmp: _add_ref(ctx, &f2m, &known, &amap, ex.file, t, &src_v, &dst_v)
   elif ex.kind == EK_CALL && ex.c > 0:
    tmp.clear()
    for ci..ex.c: _scan_te(ctx, ctx.ids[ex.b + ci], &tmp)
-   for ti..tmp.len: _add_ref(ctx, &f2m, &known, &amap, ex.file, tmp[ti], &src_v, &dst_v)
+   for t in tmp: _add_ref(ctx, &f2m, &known, &amap, ex.file, t, &src_v, &dst_v)
  for si..ctx.stmts.len:
   st = ctx.stmts[si]
   if st.kind == SK_DECL && st.a != NO:
    tmp.clear(); _scan_te(ctx, st.a, &tmp)
-   for ti..tmp.len: _add_ref(ctx, &f2m, &known, &amap, st.file, tmp[ti], &src_v, &dst_v)
- tmp.close(); known.close(); amap.close(); f2m.close()
+   for t in tmp: _add_ref(ctx, &f2m, &known, &amap, st.file, t, &src_v, &dst_v)
  // Bucket edges by source module (CSR).
  cnt = vec.with_cap<uint>(nm)
  off = vec.with_cap<uint>(nm)
- for _i..nm { cnt.push(0); off.push(0) }
- for k..src_v.len: cnt[src_v[k]] = cnt[src_v[k]] + 1
+ for _..nm { cnt.push(0); off.push(0) }
+ for s in src_v: cnt[s]++
  cur = 0
  for mi..nm { off[mi] = cur; cur += cnt[mi]; cnt[mi] = 0 }
  dst = vec.with_cap<uint>(src_v.len)
- for _i..src_v.len: dst.push(0)
+ for _..src_v.len: dst.push(0)
  for k..src_v.len:
   mi = src_v[k]
   dst[off[mi] + cnt[mi]] = dst_v[k]
-  cnt[mi] = cnt[mi] + 1
+  cnt[mi]++
  for mi..nm:
   cnt[mi] = _sort_dedup_by_name(ctx, dst.ptr, off[mi], cnt[mi])
- src_v.close(); dst_v.close()
- Edges{off=off len=cnt dst=dst}
+ Edges{=off dst len=cnt}
 
 _is_pub_fn_decl(fd FnDecl) bool:
  !is_priv(fd.name) && !(fd.recv.len > 0 && is_priv(fd.recv))
@@ -142,9 +143,9 @@ _count_mod(ctx *Ctx, m Mod, nf *uint, ns *uint, ne *uint):
  *nf = 0; *ns = 0; *ne = 0
  for di..m.decl_n:
   dl = ctx.decls[m.decl_s + di]
-  if dl.kind == DK_STRUCT && !is_priv(dl.name): *ns = *ns + 1
-  elif dl.kind == DK_ENUM && !is_priv(dl.name): *ne = *ne + 1
-  elif dl.kind == DK_FN && _is_pub_fn_decl(ctx.fndecls[dl.a]): *nf = *nf + 1
+  if dl.kind == DK_STRUCT && !is_priv(dl.name): *ns += 1
+  elif dl.kind == DK_ENUM && !is_priv(dl.name): *ne += 1
+  elif dl.kind == DK_FN && _is_pub_fn_decl(ctx.fndecls[dl.a]): *nf += 1
 
 _push_deps(ctx *Ctx, ed *Edges, mi uint, skip, no_std bool, sb *Buf):
  if skip: return
@@ -154,37 +155,34 @@ _push_deps(ctx *Ctx, ed *Edges, mi uint, skip, no_std bool, sb *Buf):
  for i..n:
   di = ed.dst[st + i]
   if no_std && is_std_mod(ctx, ctx.mods[di]): continue
-  if first { sb.push(" -> "); first = false } else: sb.push_byte(',')
-  sb.push(ctx.mods[di].name)
+  if first { sb.push(f" -> {ctx.mods[di].name}"); first = false }
+  else: sb.push(f",{ctx.mods[di].name}")
 
 _emit_kind_line(ctx *Ctx, m Mod, kind uint, tag str, lines bool, sb *Buf):
  any = false
  for di..m.decl_n:
   dl = ctx.decls[m.decl_s + di]
   if dl.kind != kind || is_priv(dl.name): continue
-  if !any { sb.push_byte(' '); sb.push(tag); any = true }
-  sb.push_byte(' '); sb.push(dl.name)
-  if lines && dl.line > 0 { sb.push_byte(':'); sb.push_u64(dl.line) }
+  if !any { sb.push(f" {tag}"); any = true }
+  if lines && dl.line > 0: sb.push(f" {dl.name}:{dl.line}")
+  else: sb.push(f" {dl.name}")
  if any: sb.push_byte('\n')
 
 _emit_fn_line(ctx *Ctx, sm *tys.Sema, mi uint, fd FnDecl, ln uint, lines bool, sb *Buf):
- sb.push(" fn ")
- if fd.recv.len > 0 { sb.push(fd.recv); sb.push_byte('.') }
- sb.push(fd.name); sb.push_byte('/')
+ if fd.recv.len > 0: sb.push(f" fn {fd.recv}.{fd.name}/")
+ else: sb.push(f" fn {fd.name}/")
  fid = lookup_fn_id(sm, mi, fd)
  if fid != NO && fd.tp_n == 0 && fd.rtp_n == 0:
   f = sm.fns[fid]
-  sb.push_u64(f.par_n)
-  if lines && ln > 0 { sb.push_byte(':'); sb.push_u64(ln) }
-  if f.ret != tys.T_VOID { sb.push_byte(' '); sb.push(sm.fmt_ty(f.ret)) }
+  if lines && ln > 0: sb.push(f"{f.par_n}:{ln}") else: sb.push_u64(f.par_n)
+  if f.ret != tys.T_VOID: sb.push(f" {sm.fmt_ty(f.ret)}")
   if f.err_n > 0:
    sb.push_byte('!')
    for i..f.err_n { if i > 0: sb.push_byte('|'); sb.push(sm.strs[f.err_s + i]) }
   elif f.fallible: sb.push_byte('!')
   if (f.decl_eff & tys.EFF_ENF) != 0 { sb.push(" uses "); push_eff(sb, f.decl_eff, ',') }
  else:
-  sb.push_u64(fd.par_n)
-  if lines && ln > 0 { sb.push_byte(':'); sb.push_u64(ln) }
+  if lines && ln > 0: sb.push(f"{fd.par_n}:{ln}") else: sb.push_u64(fd.par_n)
   if fd.ret != NO { sb.push_byte(' '); fmt_te_to(ctx, fd.ret, sb) }
   if fd.ea_n > 0:
    sb.push_byte('!')
@@ -200,7 +198,7 @@ _j_names(ctx *Ctx, m Mod, kind uint, key str, sb *Buf):
  for di..m.decl_n:
   dl = ctx.decls[m.decl_s + di]
   if dl.kind != kind || is_priv(dl.name): continue
-  if !any { sb.push(",\""); sb.push(key); sb.push("\":["); any = true }
+  if !any { sb.push(f",\"{key}\":["); any = true }
   else: sb.push_byte(',')
   push_jstr(sb, dl.name)
  if any: sb.push_byte(']')
@@ -220,9 +218,9 @@ _j_mod(ctx *Ctx, sm *tys.Sema, ed *Edges, mi uint, opts MapOpts, sb *Buf):
  if opts.summary:
   nf = 0; ns = 0; ne = 0
   _count_mod(ctx, m, &nf, &ns, &ne)
-  if ns > 0 { sb.push(",\"S\":"); sb.push_u64(ns) }
-  if ne > 0 { sb.push(",\"E\":"); sb.push_u64(ne) }
-  if nf > 0 { sb.push(",\"fn\":"); sb.push_u64(nf) }
+  if ns > 0: sb.push(f",\"S\":{ns}")
+  if ne > 0: sb.push(f",\"E\":{ne}")
+  if nf > 0: sb.push(f",\"fn\":{nf}")
   sb.push_byte('}')
   return
  _j_names(ctx, m, DK_STRUCT, "S", sb)
@@ -264,10 +262,10 @@ _j_mod(ctx *Ctx, sm *tys.Sema, ed *Edges, mi uint, opts MapOpts, sb *Buf):
    dl = ctx.decls[m.decl_s + di]
    if dl.line == 0: continue
    k = dl.kind
-   if (k == DK_STRUCT || k == DK_ENUM || k == DK_CONST) && !is_priv(dl.name):
+   if (k in DK_STRUCT, DK_ENUM, DK_CONST) && !is_priv(dl.name):
     if !any_l { sb.push(",\"l\":{"); any_l = true }
     else: sb.push_byte(',')
-    push_jstr(sb, dl.name); sb.push_byte(':'); sb.push_u64(dl.line)
+    push_jstr(sb, dl.name); sb.push(f":{dl.line}")
    elif k == DK_FN:
     fd = ctx.fndecls[dl.a]
     if !_is_pub_fn_decl(fd): continue
@@ -275,18 +273,15 @@ _j_mod(ctx *Ctx, sm *tys.Sema, ed *Edges, mi uint, opts MapOpts, sb *Buf):
     else: sb.push_byte(',')
     sb.push_byte('"')
     if fd.recv.len > 0 { push_json_esc(sb, fd.recv); sb.push_byte('.') }
-    push_json_esc(sb, fd.name); sb.push("\":"); sb.push_u64(dl.line)
+    push_json_esc(sb, fd.name); sb.push(f"\":{dl.line}")
   if any_l: sb.push_byte('}')
  sb.push_byte('}')
 
 format_map(ctx *Ctx, sm *tys.Sema, opts MapOpts) str uses alloc mem:
  nm = ctx.mods.len
- ed = Edges{off=vec.new<uint>() len=vec.new<uint>() dst=vec.new<uint>()}
- if !opts.no_edges:
-  ed.off.close(); ed.len.close(); ed.dst.close()
-  ed = _build_edges(ctx)
- else:
-  for _i..nm { ed.off.push(0); ed.len.push(0) }
+ use ed = if !opts.no_edges: _build_edges(ctx) else: Edges{off=vec.with_cap<uint>(nm) len=vec.with_cap<uint>(nm) dst=vec.new<uint>()}
+ if opts.no_edges:
+  for _..nm { ed.off.push(0); ed.len.push(0) }
  est = if opts.summary: nm * 40 + 64 else: sm.fns.len * 40 + nm * 64 + 128
  sb = str.buf_with_cap(est)
  if opts.json:
@@ -307,15 +302,15 @@ format_map(ctx *Ctx, sm *tys.Sema, opts MapOpts) str uses alloc mem:
    if opts.summary:
     nf = 0; ns = 0; ne = 0
     _count_mod(ctx, m, &nf, &ns, &ne)
-    sb.push(m.name); sb.push(": ")
+    sb.push(f"{m.name}: ")
     wrote = false
-    if nf > 0 || (ns == 0 && ne == 0) { sb.push_u64(nf); sb.push("fns"); wrote = true }
-    if ns > 0 { if wrote: sb.push_byte(' '); sb.push_u64(ns); sb.push("structs"); wrote = true }
-    if ne > 0 { if wrote: sb.push_byte(' '); sb.push_u64(ne); sb.push("enums") }
+    if nf > 0 || (ns == 0 && ne == 0) { sb.push(f"{nf}fns"); wrote = true }
+    if ns > 0 { sp0 = if wrote: " " else: ""; sb.push(f"{sp0}{ns}structs"); wrote = true }
+    if ne > 0 { sp0 = if wrote: " " else: ""; sb.push(f"{sp0}{ne}enums") }
     _push_deps(ctx, &ed, mi, opts.no_edges, opts.no_std, &sb)
     sb.push_byte('\n')
     continue
-   sb.push("m "); sb.push(m.name); _push_deps(ctx, &ed, mi, opts.no_edges, opts.no_std, &sb); sb.push_byte('\n')
+   sb.push(f"m {m.name}"); _push_deps(ctx, &ed, mi, opts.no_edges, opts.no_std, &sb); sb.push_byte('\n')
    _emit_kind_line(ctx, m, DK_STRUCT, "S", opts.lines, &sb)
    _emit_kind_line(ctx, m, DK_ENUM, "E", opts.lines, &sb)
    _emit_kind_line(ctx, m, DK_CONST, "C", opts.lines, &sb)
@@ -325,5 +320,4 @@ format_map(ctx *Ctx, sm *tys.Sema, opts MapOpts) str uses alloc mem:
     fd = ctx.fndecls[dl.a]
     if !_is_pub_fn_decl(fd): continue
     _emit_fn_line(ctx, sm, mi, fd, dl.line, opts.lines, &sb)
- ed.off.close(); ed.len.close(); ed.dst.close()
  ctx.sp.take(&sb)

@@ -63,7 +63,7 @@ _eval_ord(g *CGen, ex ast.Expr, ei ExprInfo, par_s uint, flat bool) uint:
  ab = g.aoff.len
  end = ex.ival
  if end > 1:
-  while end > 0 && cval.is_pure_expr(g, g.sm.ctx.cargs[ex.d + end - 1].val): end--
+  while end > 0 && is_pure_expr(g, g.sm.ctx.cargs[ex.d + end - 1].val): end--
  for ai..ex.ival:
   pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai)
   pt = if flat: g.sm.tids[par_s + pi] else: g.sm.fparams[par_s + pi].ty
@@ -111,7 +111,7 @@ _emit_fn_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
    base = g.sm.ctx.exprs[ex.a].a; bt = g.sm.einfo[base].ty
    rt_ = g.sm.recv_ty(f.recv); rt_s = cgen.cty(g, rt_)
    if g.sm.is_ptr(bt) { ewb(g, '('); ew(g, rt_s); ew(g, "*)("); cval.emit_expr(g, base); ewb(g, ')') }
-   elif cval.is_addr(g, base) { ew(g, "(&("); cval.emit_lval(g, base); ew(g, "))") }
+   elif is_addr(g, base) { ew(g, "(&("); cval.emit_lval(g, base); ew(g, "))") }
    else:
     cval.emit_expr(g, base); rtm = next_tmp(g)
     w(g, rt_s); wb(g, ' '); w_tm(g, rtm); wb(g, '='); eb_flush(g, eb_m); w(g, ";\n")
@@ -247,6 +247,12 @@ _emit_bi(g *CGen, ex ast.Expr, rty, bid, cty_ uint):
  if bid == BI_SHA256_BLOCK:
   m0 = g.eb.len; _a_eb(g, ex, 0, ast.NO); n0 = g.eb.len - m0; m1 = g.eb.len; _a_eb(g, ex, 1, ast.NO); n1 = g.eb.len - m1
   w(g, "qq_sha256_block((void*)("); eb_span_w(g, m0, n0); w(g, "),(const void*)("); eb_span_w(g, m1, n1); w(g, "));\n"); g.eb.len = m0; return
+ if bid == BI_UMULH:
+  if ex.ival >= 2 && !is_pure_expr(g, g.sm.ctx.cargs[ex.d + 1].val):
+   m = g.eb.len; _a_eb(g, ex, 0, T_U64); t0 = next_tmp(g)
+   w(g, "uint64_t "); w_tm(g, t0); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+   ew(g, "qq_umulh("); ew_tm(g, t0); ewb(g, ','); _a_eb(g, ex, 1, T_U64); ewb(g, ')'); return
+  _eb_call2(g, "qq_umulh(", ex, T_U64, ",", T_U64, ")"); return
  if bid == BI_DROP_VAL { if cty_ != ast.NO { m = g.eb.len; _a_eb(g, ex, 0, ast.NO); w(g, "qqf_"); wu(g, cty_); wb(g, '('); eb_flush(g, m); w(g, ");\n") }; return }
  ewb(g, '0')
 
@@ -272,7 +278,7 @@ emit_fstr(g *CGen, ex ast.Expr, ei ExprInfo) uses alloc mem:
    pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
    if g.sm.is_ptr(pt):
     if g.sm.is_ptr(g.sm.einfo[pe].ty): cval.emit_expr(g, pe)
-    elif cval.is_addr(g, pe) { ew(g, "(&("); cval.emit_lval(g, pe); ew(g, "))") }
+    elif is_addr(g, pe) { ew(g, "(&("); cval.emit_lval(g, pe); ew(g, "))") }
     else:
      cval.emit_expr(g, pe); rtm = next_tmp(g)
      w(g, cgen.cty(g, g.sm.einfo[pe].ty)); wb(g, ' '); w_tm(g, rtm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
@@ -294,7 +300,7 @@ _emit_push_fstr(g *CGen, ex ast.Expr, ei, ci ExprInfo):
  else:
   base = g.sm.ctx.exprs[ex.a].a; bt = g.sm.einfo[base].ty; m = g.eb.len
   if g.sm.is_ptr(bt) { cval.emit_expr(g, base); w(g, bts); w(g, " *"); w_tm(g, rp_tm); w(g, "=("); w(g, bts); w(g, "*)("); eb_flush(g, m); w(g, ");\n") }
-  elif cval.is_addr(g, base) { cval.emit_lval(g, base); w(g, bts); w(g, " *"); w_tm(g, rp_tm); w(g, "=&("); eb_flush(g, m); w(g, ");\n") }
+  elif is_addr(g, base) { cval.emit_lval(g, base); w(g, bts); w(g, " *"); w_tm(g, rp_tm); w(g, "=&("); eb_flush(g, m); w(g, ");\n") }
   else { cval.emit_expr(g, base); rtm = next_tmp(g); w(g, bts); wb(g, ' '); w_tm(g, rtm); wb(g, '='); eb_flush(g, m); wb(g, ';'); w(g, bts); w(g, " *"); w_tm(g, rp_tm); w(g, "=&"); w_tm(g, rtm); w(g, ";\n") }
  if ei.r4 == 2:
   m = g.eb.len; emit_fstr(g, fex, fei); tb_n = g.eb.len - m
@@ -309,7 +315,7 @@ _emit_push_fstr(g *CGen, ex ast.Expr, ei, ci ExprInfo):
   if g.sm.is_ptr(pt):
    pts = cgen.cty(g, pt)
    if g.sm.is_ptr(g.sm.einfo[pe].ty) { cval.emit_expr(g, pe); w(g, pts); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
-   elif cval.is_addr(g, pe) { cval.emit_lval(g, pe); w(g, pts); wb(g, ' '); w_tm(g, tm); w(g, "=&("); eb_flush(g, m); w(g, ");\n") }
+   elif is_addr(g, pe) { cval.emit_lval(g, pe); w(g, pts); wb(g, ' '); w_tm(g, tm); w(g, "=&("); eb_flush(g, m); w(g, ");\n") }
    else { cval.emit_expr(g, pe); btm = next_tmp(g); w(g, bts); wb(g, ' '); w_tm(g, btm); wb(g, '='); eb_flush(g, m); wb(g, ';'); w(g, pts); wb(g, ' '); w_tm(g, tm); w(g, "=&"); w_tm(g, btm); w(g, ";\n") }
   else { cval.emit_coerce(g, pe, pt); w(g, cgen.cty(g, pt)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
   vals.push(tm); akinds.push(ak)

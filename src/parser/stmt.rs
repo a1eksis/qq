@@ -220,14 +220,34 @@ impl Parser<'_> {
         Some(op)
     }
 
-    /// True on `as <ident>` immediately before `:` or `{` where `<ident>` is a binding variable.
+    pub(super) fn at_clause_kw(&self, kw: &str, in_body: bool) -> bool {
+        if !matches!(&self.cur().kind, TokKind::Ident(s) if s == kw) { return false; }
+        if !in_body { return true; }
+        match &self.peek(1).kind {
+            TokKind::Ident(s) => !is_scalar_type_name(s) && (!is_upper_ident(s) || (!matches!(
+                self.peek(2).kind,
+                TokKind::Eq | TokKind::ColonEq | TokKind::Newline | TokKind::Semi
+                    | TokKind::Dedent | TokKind::RBrace | TokKind::Eof | TokKind::LBrack
+            ) && !(self.peek(2).kind == TokKind::Lt && !self.peek(2).ws_before))),
+            TokKind::Int(_) | TokKind::Float(_) | TokKind::Char(_) | TokKind::Str(_) | TokKind::FStr(_)
+            | TokKind::True | TokKind::False | TokKind::None | TokKind::Bang | TokKind::Tilde => true,
+            TokKind::LParen => self.peek(1).ws_before,
+            TokKind::Minus => self.peek(1).ws_before && !self.peek(2).ws_before,
+            TokKind::Star => !self.peek(2).ws_before
+                && !matches!(&self.peek(2).kind, TokKind::Ident(s) if is_scalar_type_name(s) || is_upper_ident(s)),
+            _ => false,
+        }
+    }
+
+    /// True on `as <ident>` immediately before `:`, `{`, or `inv` where `<ident>` is a binding variable.
     pub(super) fn at_cond_as_bind(&self) -> bool {
         self.at(&TokKind::As)
             && matches!(
                 &self.peek(1).kind,
                 TokKind::Ident(s) if !is_scalar_type_name(s) && !is_upper_ident(s)
             )
-            && matches!(self.peek(2).kind, TokKind::Colon | TokKind::LBrace | TokKind::Inv)
+            && (matches!(self.peek(2).kind, TokKind::Colon | TokKind::LBrace)
+                || matches!(&self.peek(2).kind, TokKind::Ident(s) if s == "inv"))
     }
 
     fn parse_cond_maybe_bind(&mut self) -> (Option<String>, ExprId) {
@@ -288,13 +308,15 @@ impl Parser<'_> {
 
     fn parse_loop_body(&mut self) -> (Vec<ExprId>, Vec<StmtId>) {
         let mut invs = Vec::new();
-        while self.eat(&TokKind::Inv) {
+        while self.at_clause_kw("inv", false) {
+            self.bump();
             invs.push(self.parse_expr());
         }
         let mut started = false;
         let body = self.with_flags(false, false, |p| {
             p.parse_framed(BLOCK_OPTS, |p| {
-                if !started && p.eat(&TokKind::Inv) {
+                if !started && p.at_clause_kw("inv", true) {
+                    p.bump();
                     invs.push(p.parse_expr());
                     return None;
                 }

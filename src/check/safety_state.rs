@@ -1,5 +1,4 @@
-use super::collect::Checker;
-use super::fx::*;
+use super::{collect::Checker, fx::*};
 use super::safety_borrow::{PlaceBorrow, PlaceKey};
 use super::safety_sum::SafetySummaries;
 use super::lambda::send_container_args;
@@ -253,6 +252,7 @@ impl Checker<'_> {
     /// Walk through arbitrary `Field`/`Deref`/`Index` chains and invalidate `owner` + `borrows` of any dereferenced ptr.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_target(&mut self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut State, mut target: ExprId, key: u32, span: Span) {
+        if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target); }
         if (!st.fields.is_empty() || st.param_views != 0) && let Some((v, f)) = self.inline_field(arena, target, sc, st) { return self.invalidate_field(sc, st, v, None, key, span, Some(f)); }
         let (mut derefed, mut via_idx) = (false, false);
         loop {
@@ -398,7 +398,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn report_aliasing(&mut self, id: ExprId, groups: &[Vec<PlaceBorrow>], muts: &[Vec<PlaceBorrow>], reads: &[Vec<PlaceKey>], arena_g: &[Vec<PlaceKey>], arena_slot: &[bool], check_pairs: bool, sc: &mut SCtx, span: Span) {
+    pub(super) fn report_aliasing(&mut self, id: ExprId, groups: &[Vec<PlaceBorrow>], muts: &[Vec<PlaceBorrow>], reads: &[Vec<PlaceKey>], arena_g: &[Vec<PlaceKey>], arena_slot: &[bool], check_pairs: bool, call: Option<(&Arena, &SafetySummaries, &State)>, sc: &mut SCtx, span: Span) {
         for i in 0..groups.len() {
             for j in 0..groups.len() {
                 if i == j { continue; }
@@ -409,7 +409,7 @@ impl Checker<'_> {
                     hit = arena_g[i].iter().find_map(|(r1, dn, p1)| groups[j].iter().any(|(r2, _, p2, m2)| *m2 && r1 == r2 && paths_overlap(p1, p2)).then_some(dn.as_str()));
                 }
                 if hit.is_none() && !muts[j].is_empty() {
-                    hit = muts[j].iter().find_map(|(r2, dn, p2, _)| (groups[i].iter().any(|(r1, _, p1, _)| r1 == r2 && paths_overlap(p1, p2))
+                    hit = muts[j].iter().find_map(|(r2, dn, p2, _)| (groups[i].iter().any(|(r1, _, p1, _)| r1 == r2 && paths_overlap(p1, p2)) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j))
                         || reads[i].iter().any(|(r1, _, p1)| r1 == r2 && paths_overlap(p1, p2))
                         || arena_g[i].iter().any(|(r1, _, p1)| r1 == r2 && paths_overlap(p1, p2))).then_some(dn.as_str()));
                 }
@@ -434,7 +434,7 @@ impl Checker<'_> {
             for o in self.expr_owners(arena, e, sum, sc, st).1 { arena_g[i].push((format!("#{o}"), sc.name_of(o).to_string(), String::new())); }
         }
         let slots = vec![false; n];
-        self.report_aliasing(id, &groups, &muts, &reads, &arena_g, &slots, true, sc, span);
+        self.report_aliasing(id, &groups, &muts, &reads, &arena_g, &slots, true, None, sc, span);
     }
 
     pub(super) fn check_chan_send(&mut self, ty: TyId, span: Span, sc: &mut SCtx) {

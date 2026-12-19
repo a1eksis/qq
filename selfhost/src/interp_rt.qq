@@ -18,7 +18,7 @@ RO_PAD = 524288
 FL_NONE = 0; FL_RET = 1; FL_FAIL = 2; FL_BREAK = 3; FL_CONT = 4; FL_TRAP = 5; FL_EXIT = 6
 
 // Trap codes
-TRAP_ASSERT = 0x01; TRAP_REQ = 0x02; TRAP_ENS = 0x03; TRAP_TRAP = 0x04; TRAP_BOUNDS = 0x05
+TRAP_ASSERT = 0x01; TRAP_REQ = 0x02; TRAP_ENS = 0x03; TRAP_TRAP = 0x04; TRAP_BOUNDS = 0x05; TRAP_INV = 0x06
 TRAP_DIV0 = 0x10; TRAP_UNHANDLED = 0x11; TRAP_OOM = 0x12; TRAP_UNSUP = 0x1f
 TRAP_MEM = 0x20; TRAP_STACK = 0x21; TRAP_LIMIT = 0x22; TRAP_CALL = 0x23; TRAP_DENIED = 0x24
 
@@ -396,61 +396,33 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst uint) uint uses alloc mem io sync:
   wr_u64(vm, a0, nv); return old
  if bid == BI_MU_NEW || bid == BI_CV_NEW { h = vm.next_sync; vm.next_sync++; return h }
  if bid == BI_MU_FREE || bid == BI_MU_LOCK || bid == BI_MU_UNLOCK || bid == BI_CV_FREE || bid == BI_CV_SIG || bid == BI_CV_BCAST: return 0
- if bid == BI_CRC32_U8: return _crc32_n(a0, a1 & 0xff, 8)
- if bid == BI_CRC32_U32: return _crc32_n(a0, a1 & 0xffffffff, 32)
- if bid == BI_CRC32_U64: return _crc32_n(a0, a1, 64)
- if bid == BI_POPCNT: return _popcnt64(a0)
- if bid == BI_CLZ: return _clz64(a0)
- if bid == BI_CTZ: return _ctz64(a0)
- if bid == BI_BSWAP32: return _bswap64(a0) >> 32
- if bid == BI_BSWAP64: return _bswap64(a0)
+ if bid == BI_CRC32_U8: return crc32_u8(a0 as word, a1 as byte) as uint
+ if bid == BI_CRC32_U32: return crc32_u32(a0 as word, a1 as word) as uint
+ if bid == BI_CRC32_U64: return crc32_u64(a0 as word, a1) as uint
+ if bid == BI_POPCNT: return popcnt(a0)
+ if bid == BI_CLZ: return clz(a0)
+ if bid == BI_CTZ: return ctz(a0)
+ if bid == BI_BSWAP32: return bswap32(a0 as word) as uint
+ if bid == BI_BSWAP64: return bswap64(a0)
+ if bid == BI_UMULH: return _umulh64(a0, a1)
  if bid == BI_SYS_RANDOM: return _bi_sys_random(vm, a0, a1)
  if bid == BI_SHA256_BLOCK { _bi_sha256(vm, a0, a1); return 0 }
  trap(vm, TRAP_UNSUP); 0
 
-_crc32_n(c, v, bits uint) uint:
- x = (c & 0xffffffff) ^ v
- for _i..bits: x = (x >> 1) ^ (if (x & 1) != 0: 0xedb88320 else: 0)
- x & 0xffffffff
-
-_popcnt64(x uint) uint:
- c = 0; v = x
- while v != 0 { v &= v - 1; c++ }
- c
-
-_clz64(x uint) uint:
- if x == 0: return 64
- c = 0; v = x
- while (v & 0x8000000000000000) == 0 { v <<= 1; c++ }
- c
-
-_ctz64(x uint) uint:
- if x == 0: return 64
- c = 0; v = x
- while (v & 1) == 0 { v >>= 1; c++ }
- c
-
-_bswap64(x uint) uint:
- r = 0; v = x
- for _i..8 { r = (r << 8) | (v & 0xff); v >>= 8 }
- r
+_umulh64(a, b uint) uint:
+ al = a & 0xffffffff; ah = a >> 32; bl = b & 0xffffffff; bh = b >> 32
+ ll = al * bl; lh = al * bh; hl = ah * bl
+ mid = (ll >> 32) + (lh & 0xffffffff) + (hl & 0xffffffff)
+ ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32)
 
 _bi_sys_random(vm *Vm, a0, a1 uint) uint uses mem io:
  if !req_os(vm) || a1 == 0: return 0
  dp = mem_w(vm, a0, a1); if vm.flow != FL_NONE: return 0
  step_n(vm, 1 + (a1 >> 6)); if vm.flow != FL_NONE: return 0
- fd = open_fd("/dev/urandom", 0, 0)
- if fd < 0: return (-1 as int) as uint
- got = 0
- while got < a1:
-  step(vm); if vm.flow != FL_NONE { _=close_fd(fd); return 0 }
-  r = read_fd(fd, (dp as uint + got) as *byte, a1 - got)
-  if r <= 0 { _=close_fd(fd); return (-1 as int) as uint }
-  got += r as uint
- _=close_fd(fd); 0
+ sys_random(dp, a1) as uint
 
 _bi_sha256(vm *Vm, a0, a1 uint) uses mem:
  step_n(vm, 64); if vm.flow != FL_NONE: return
  sp = mem_w(vm, a0, 32); if vm.flow != FL_NONE: return
  bp = mem_r(vm, a1, 64); if vm.flow != FL_NONE: return
- a64_sha2.compress_block(sp, bp as const *byte)
+ sha256_block(sp as *word, bp as const *byte)

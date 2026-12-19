@@ -6,12 +6,6 @@ rsnap_new() RetSnap: RetSnap{has=false fi=0 ln=0 col=0 eid=0 own=own_new() vids=
 rsnap_clear(r *RetSnap) { r.has = false; r.field=0; r.own.b.clear(); r.own.a.clear(); r.vids.clear() }
 rsnap_close(r *RetSnap) uses alloc { own_close(&r.own); r.vids.close() }
 
-rsnap_clone(r *RetSnap) RetSnap uses alloc:
- if !r.has: return rsnap_new()
- vs = vec.with_cap<uint>(r.vids.len)
- for i..r.vids.len: vs.push(r.vids[i])
- RetSnap{has=true fi=r.fi ln=r.ln col=r.col eid=r.eid field=r.field own=own_clone(&r.own) vids=vs}
-
 rsnap_move_into(dst *RetSnap, src *RetSnap) uses alloc:
  dst.has = src.has; dst.fi = src.fi; dst.ln = src.ln; dst.col = src.col; dst.eid = src.eid; dst.field=src.field
  dst.own.b.clear(); dst.own.a.clear(); dst.vids.clear()
@@ -132,7 +126,10 @@ _run_item(sc *SCtx, it Cleanup, st *State, fe *uint) uses alloc mem io:
   check_cleanup_borrow(sc,st,it.bind_vid,sc.sm.sinfo[it.sid].var_ty,it.cid,it.fi,it.ln,it.col)
   if it.bind_vid < st.flags.len: st.flags[it.bind_vid] = st.flags[it.bind_vid] & (~FL_RAII)
   if it.p_n == 0:
+   // A local's own scope ends after its loops. Still invalidate any returned views.
+   n=sc.iter_own.len; sc.iter_own.len=0
    safety_state.invalidate_owner(sc, st, it.bind_vid, NO, it.cid | (1 << 30), it.fi, it.ln, it.col)
+   sc.iter_own.len=n
    if st.arena.len > 0: invalidate_arena_owner(st, it.bind_vid)
   for k..it.p_n:
    cp = sc.cl_paths[it.p_s + k]

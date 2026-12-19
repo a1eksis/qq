@@ -2,6 +2,7 @@
 
 use super::collect::Checker;
 use super::fx::{FxMap, NO_TY};
+use super::layout::value_node;
 use super::safety_state::{OwnerPair, SCtx, State};
 use super::safety_util::{ModMeta, chan_elem_ty, contains_mut_ptr, peel_casts};
 use super::*;
@@ -9,7 +10,7 @@ use super::*;
 pub(super) type StoreMat = [u64; 64];
 
 pub(super) struct SafetySummaries {
-    pub owning_struct: Vec<bool>,
+    pub owning: Vec<bool>,
     pub is_ar: Vec<bool>,
     pub has_ar: Vec<bool>,
     pub fn_mutates_self: Vec<bool>,
@@ -20,6 +21,7 @@ pub(super) struct SafetySummaries {
     pub fn_closes_arg: Vec<u64>,
     pub fn_mutates_param: Vec<u64>,
     pub fn_arena_mut: Vec<u64>,
+    pub fn_backing_mut: Vec<u64>,
     pub iface_summary: FxMap<(IfaceId, usize), (u64, u64)>,
     pub fnptr_glob: FxMap<TyId, u64>,
 }
@@ -32,45 +34,39 @@ impl SafetySummaries {
     #[inline] pub(super) fn arena_mutates_slot(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_arena_mut[fid.0 as usize] & (1u64 << slot)) != 0 }
 
     pub(super) fn is_owning_ty(&self, types: &TypeArena, ty: TyId) -> bool {
-        if ty == NO_TY { return false; }
-        match *types.get(ty) {
-            Ty::Struct(s) => self.owning_struct.get(s.0 as usize).copied().unwrap_or(false),
-            Ty::Array { inner, .. } | Ty::Opt(inner) => self.is_owning_ty(types, inner),
-            Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| self.is_owning_ty(types, *ft))),
-            _ => false,
-        }
+        value_node(types, ty).is_some_and(|i| self.owning[i])
     }
 
     #[inline] pub(super) fn is_owning_expr(&self, types: &TypeArena, expr_ty: &[TyId], id: ExprId) -> bool { expr_ty[id.0 as usize] != NO_TY && self.is_owning_ty(types, expr_ty[id.0 as usize]) }
 }
 
-pub(super) fn ty_has_ar(types: &TypeArena, has_ar: &[bool], ty: TyId, d: usize) -> bool {
-    if ty == NO_TY || ty == types.error || d > 16 { return false; }
-    match *types.get(ty) {
-        Ty::Struct(s) => has_ar.get(s.0 as usize).copied().unwrap_or(false),
-        Ty::Array { inner, .. } | Ty::Opt(inner) => ty_has_ar(types, has_ar, inner, d + 1),
-        Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| ty_has_ar(types, has_ar, *ft, d + 1))),
-        _ => false,
-    }
+fn ty_has_ar(types: &TypeArena, has_ar: &[bool], ty: TyId) -> bool {
+    value_node(types, ty).is_some_and(|i| has_ar[i])
 }
 
 impl Checker<'_> {
-    pub(super) fn compute_arena_flags(&self, ns: usize) -> (Vec<bool>, Vec<bool>) {
-        let (mut is_ar, mut has_ar) = (vec![false; ns], vec![false; ns]);
+    pub(super) fn propagate_type_flags(&self, owning: &mut [bool]) -> (Vec<bool>, Vec<bool>) {
+        let mut is_ar = vec![false; self.types.structs.len()];
+        let mut has_ar = vec![false; owning.len()];
         for f in &self.fns {
-            if let Some(sid) = f.recv && f.has_arena_trust && (sid.0 as usize) < ns {
+            if let Some(sid) = f.recv && f.has_arena_trust && (sid.0 as usize) < is_ar.len() {
                 is_ar[sid.0 as usize] = true;
                 has_ar[sid.0 as usize] = true;
             }
         }
-        for _ in 0..=ns.min(64) {
-            let mut ch = false;
-            for i in 0..ns {
-                if !has_ar[i] && self.types.structs[i].fields.iter().any(|f| ty_has_ar(&self.types, &has_ar, f.ty, 0)) {
-                    (has_ar[i], ch) = (true, true);
+        // Seed direct facts once. A node can gain each property at most once.
+        let mut todo: Vec<_> = (0..owning.len()).filter(|&i| owning[i] || has_ar[i]).collect();
+        if !todo.is_empty() {
+            let uses = self.value_edges(true);
+            while let Some(i) = todo.pop() {
+                for &j in &uses[i] {
+                    if (owning[i] && !owning[j]) || (has_ar[i] && !has_ar[j]) {
+                        owning[j] |= owning[i];
+                        has_ar[j] |= has_ar[i];
+                        todo.push(j);
+                    }
                 }
             }
-            if !ch { break; }
         }
         (is_ar, has_ar)
     }
@@ -98,14 +94,14 @@ impl Checker<'_> {
     #[inline]
     pub(super) fn ty_has_ar_expr(&self, has_ar: &[bool], id: ExprId) -> bool {
         let t = self.expr_ty[id.0 as usize];
-        t != NO_TY && ty_has_ar(&self.types, has_ar, t, 0)
+        t != NO_TY && ty_has_ar(&self.types, has_ar, t)
     }
 
     pub(super) fn is_ar_bi(&self, arena: &Arena, is_ar: &[bool], has_ar: &[bool], id: ExprId) -> bool {
         if self.in_ar_place(arena, is_ar, id) { return true; }
         let t = self.expr_ty[peel_casts(arena, id).0 as usize];
         if t == NO_TY { return false; }
-        ty_has_ar(&self.types, has_ar, t, 0) || matches!(*self.types.get(t), Ty::Ptr { inner, .. } if ty_has_ar(&self.types, has_ar, inner, 0))
+        ty_has_ar(&self.types, has_ar, t) || matches!(*self.types.get(t), Ty::Ptr { inner, .. } if ty_has_ar(&self.types, has_ar, inner))
     }
 
     /// Filter a store/mutation target mask: a by-value local with no external mutable pointers cannot write into a caller param.

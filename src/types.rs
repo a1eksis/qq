@@ -278,13 +278,8 @@ impl TypeArena {
     /// Registers an error tag; returns `(hash, Option<conflicting_existing_tag>)`.
     pub fn register_tag(&mut self, tag: &str) -> (u32, Option<String>) {
         let h = hash_err_tag(tag);
-        if let Some(prev) = self.err_tags.get(&h)
-            && prev != tag
-        {
-            return (h, Some(prev.clone()));
-        }
-        self.err_tags.insert(h, tag.to_string());
-        (h, None)
+        let prev = self.err_tags.entry(h).or_insert_with(|| tag.to_owned());
+        (h, (prev != tag).then(|| prev.clone()))
     }
 
     pub fn ptr(&mut self, is_const: bool, inner: TyId) -> TyId {
@@ -452,6 +447,11 @@ impl TypeArena {
     }
 
     pub fn display(&self, id: TyId) -> String {
+        let list = |ids: &[TyId]| ids.iter().map(|&t| self.display(t)).collect::<Vec<_>>().join(", ");
+        let nominal = |name: &str, origin: &Option<(usize, String, Vec<TyId>)>| match origin {
+            Some((_, n, args)) => format!("{n}<{}>", list(args)),
+            None => name.to_owned(),
+        };
         match self.get(id) {
             Ty::Error => "<err>".into(),
             Ty::Void => "void".into(),
@@ -474,22 +474,22 @@ impl TypeArena {
             Ty::Struct(sid) => {
                 let s = &self.structs[sid.0 as usize];
                 if s.name.starts_with("__tup$") {
-                    let fs: Vec<String> = s.fields.iter().map(|f| self.display(f.ty)).collect();
-                    format!("({})", fs.join(", "))
-                } else {
-                    s.name.clone()
-                }
+                    format!("({})", s.fields.iter().map(|f| self.display(f.ty)).collect::<Vec<_>>().join(", "))
+                } else { nominal(&s.name, &s.generic_origin) }
             }
-            Ty::Enum(eid) => self.enums[eid.0 as usize].name.clone(),
+            Ty::Enum(eid) => {
+                let e = &self.enums[eid.0 as usize];
+                nominal(&e.name, &e.generic_origin)
+            }
             Ty::Iface(iid) => self.ifaces[iid.0 as usize].name.clone(),
-            Ty::FnPtr { params, ret } => {
-                let ps: Vec<String> = params.iter().map(|&p| self.display(p)).collect();
-                if *ret == self.void { format!("fn({})", ps.join(", ")) } else { format!("fn({}) {}", ps.join(", "), self.display(*ret)) }
-            }
-            Ty::Closure { params, ret, effects } => {
-                let ps: Vec<String> = params.iter().map(|&p| self.display(p)).collect();
-                let mut s = if *ret == self.void { format!("Fn({})", ps.join(", ")) } else { format!("Fn({}) {}", ps.join(", "), self.display(*ret)) };
-                if !effects.is_empty() { s.push_str(" uses "); s.push_str(&effects.names().join(" ")); }
+            Ty::FnPtr { params, ret } | Ty::Closure { params, ret, .. } => {
+                let (head, eff) = match self.get(id) {
+                    Ty::Closure { effects, .. } => ("Fn", *effects),
+                    _ => ("fn", Effects::EMPTY),
+                };
+                let mut s = format!("{head}({})", list(params));
+                if *ret != self.void { s.push(' '); s.push_str(&self.display(*ret)); }
+                if !eff.is_empty() { s.push_str(" uses "); s.push_str(&eff.format()); }
                 s
             }
         }

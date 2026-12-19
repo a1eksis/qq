@@ -232,8 +232,8 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint) use
     if rk == RK_LOCAL { if ei.iface_impl == NO && ei.r1 < st.flags.len && (st.flags[ei.r1] & FL_EDGED) == 0 { no_own = true } }
     elif rk != RK_SELF: no_own = true
     break
-   if k == EK_FIELD { if ex.s.len == 3 && ex.s == "ptr" { break }; if ex.s.len == 3 && ex.s == "len" { no_own = true; break }; cur = ex.a; d++; continue }
-   if k == EK_INDEX || k == EK_TRY { cur = ex.a; d++; continue }
+   if k == EK_FIELD { if ex.s.len == 3 && ex.s == "ptr" { break }; cur = ex.a; d++; continue }
+   if k == EK_INDEX || k == EK_TRY { ea=ex.a; if k==EK_INDEX && safety_field.index_owns(sm,ea) { break }; cur=ea; d++; continue }
    if k == EK_CAST { cur = ex.b; d++; continue }
    if k == EK_CALL { cei = &sm.einfo[ex.a]; if (cei.rk == RK_FN || cei.rk == RK_METHOD) && sc.sum.ret_b[cei.r1] == 0 && sc.sum.ret_a[cei.r1] == 0 { no_own = true } }
    break
@@ -396,13 +396,14 @@ invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col u
  invalidate_owner(sc, st, v, NO, key, fi, ln, col)
 
 invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint) uses alloc mem io:
+ if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target)
  if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0: return
- sm = sc.sm; cur = target; derefed = false; via_idx = false; d = 0
+ sm = sc.sm; cur = target; derefed = false; via_idx = false
  field=safety_field.slot(sc,st,target)
  if field!=0:
   _invalidate_field(sc,st,sm.einfo[sm.ctx.exprs[target].a].r1,NO,key,fi,ln,col,field)
   return
- while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+ while cur != NO && cur < sm.ctx.exprs.len:
   ei = &sm.einfo[cur]; rk = ei.rk
   if rk == RK_SELF_FIELD || rk == RK_SELF:
    safety_field.invalidate_param_views(st,NO)
@@ -425,7 +426,6 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint) uses alloc
   elif k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { fv = sm.ctx.lfields[eb + i].val; if contains_mut_ptr0(sm, sm.einfo[fv].ty) { invalidate_target(sc, st, fv, key, fi, ln, col) } }; return }
   elif k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { ev = sm.ctx.ids[ea + i]; if contains_mut_ptr0(sm, sm.einfo[ev].ty) { invalidate_target(sc, st, ev, key, fi, ln, col) } }; return }
   else { safety_field.invalidate_param_views(st,NO); ow = safety_borrow.expr_owners(sc, target, st); for i..ow.b.len { invalidate_owner(sc, st, ow.b[i], NO, key, fi, ln, col) }; own_close(&ow); return }
-  d++
 
 invalidate_target_arena(sc *SCtx, st *State, target uint) uses alloc:
  if st.arena.len == 0: return
@@ -474,6 +474,7 @@ expr_globals(sc *SCtx, eid uint, st *State, out *Vec<uint>) uses alloc:
 bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
  if vid >= st.flags.len: return
  sm = sc.sm; vty = if val != NO && val < sm.einfo.len: sm.einfo[val].ty else: NO
+ if vty!=NO && sm.is_ptr(vty): safety_field.bind_param_alias(sc,st,vid,val)
  if sm.globals.len == 0 || !(vty < sm.ty_flags.len && (sm.ty_flags[vty] & 1) != 0):
   if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)
   return
@@ -484,8 +485,8 @@ bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
  gs.close()
 
 local_root_vid(sm *Sema, id uint) uint:
- cur = id; d = 0
- while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+ cur = id
+ while cur != NO && cur < sm.ctx.exprs.len:
   ex = &sm.ctx.exprs[cur]; k = ex.kind; ea = ex.a
   if k == EK_IDENT: return if is_local_expr(sm, cur): sm.einfo[cur].r1 else: NO
   if k == EK_FIELD && sm.tys[sm.einfo[ea].ty].kind == K_STRUCT: cur = ea
@@ -495,5 +496,4 @@ local_root_vid(sm *Sema, id uint) uint:
   elif k == EK_ADDROF: cur = ea
   elif k == EK_CAST: cur = ex.b
   else: return NO
-  d++
  NO

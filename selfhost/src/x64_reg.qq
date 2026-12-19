@@ -74,7 +74,7 @@ _big_ty(sm *Sema, ty uint) bool:
  ty != NO && !is_scalar(sm, ty) && sm.ty_size(ty) > 64
 
 _is_leaf_bi(sm *Sema, bid, rty uint, ex Expr) bool:
- if bid == BI_CAST || bid == BI_ALIGN_UP || bid == BI_ASM_U32: return true
+ if bid == BI_CAST || bid == BI_ALIGN_UP || bid == BI_ASM_U32 || bid == BI_UMULH: return true
  if bid == BI_LOAD: return is_scalar(sm, rty)
  if bid == BI_STORE { pt = sm.tys[sm.einfo[sm.ctx.cargs[ex.d].val].ty].a; return is_scalar(sm, pt) }
  (bid >= BI_CRC32_U8 && bid <= BI_BSWAP64) || (bid >= BI_AT_LOAD && bid <= BI_AT_CAS)
@@ -171,7 +171,10 @@ _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
    if si.is_new { _scan_e(g, sc, st.c, depth); sc.pt++; _rec(g, sc, si.var_id, si.var_ty, w) }
    else:
     if g.sm.einfo[st.a].rk == RK_SELF: sc.self_nopin = true
-    _scan_e(g, sc, st.a, depth); _scan_e(g, sc, st.c, depth)
+    // A compound assignment consumes the old local after evaluating its RHS.
+    if g.sm.einfo[st.a].rk == RK_LOCAL:
+     _scan_e(g, sc, st.c, depth); sc.pt++; _touch(g, sc, g.sm.einfo[st.a].r1, w)
+    else { _scan_e(g, sc, st.a, depth); _scan_e(g, sc, st.c, depth) }
   elif k == SK_INCDEC: _scan_e(g, sc, st.a, depth)
   elif k == SK_WITH { if si.var_id != NO { _rec(g, sc, si.var_id, si.var_ty, w); _nopin(g, sc, si.var_id) }; _scan_e(g, sc, st.a, depth) }
   elif k == SK_USE { sc.has_cl = true; _call_pt(g, sc); _rec(g, sc, si.var_id, si.var_ty, w); _nopin(g, sc, si.var_id); _scan_e(g, sc, st.a, depth) }

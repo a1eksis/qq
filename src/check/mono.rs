@@ -3,8 +3,6 @@ use super::fx::*;
 use super::*;
 use crate::mir::sanitize_name;
 
-pub(super) struct InferInput<'a> { pub arena: &'a Arena, pub tparams: &'a [String], pub params: &'a [Param], pub args: &'a [CallArg], pub arg_tys: &'a [TyId], pub ret_exp: Option<(&'a TypeExpr, TyId)> }
-
 impl Checker<'_> {
     pub(super) fn flush_pending_mono(&mut self, arena: &mut Arena) {
         if self.pending_mono.is_empty() { return; }
@@ -43,46 +41,6 @@ impl Checker<'_> {
         }
         self.mono_depth = prev;
         changed
-    }
-
-    pub(super) fn check_type_cycles(&mut self) {
-        let mut color = FxMap::default();
-        for i in 0..self.types.structs.len() { self.dfs_type(TypeNode::Struct(StructId(i as u32)), &mut color); }
-        for i in 0..self.types.enums.len() { self.dfs_type(TypeNode::Enum(EnumId(i as u32)), &mut color); }
-    }
-
-    fn dfs_type(&mut self, node: TypeNode, color: &mut FxMap<TypeNode, u8>) {
-        match color.get(&node).copied().unwrap_or(0) {
-            1 => {
-                if self.reported_cycles.insert(node) {
-                    let (name, span) = match node {
-                        TypeNode::Struct(s) => (self.types.structs[s.0 as usize].name.clone(), self.struct_spans[s.0 as usize]),
-                        TypeNode::Enum(e) => (self.types.enums[e.0 as usize].name.clone(), self.enum_spans[e.0 as usize]),
-                    };
-                    self.diags.error("E117", span, format!("recursive by-value type '{name}'"));
-                }
-                return;
-            }
-            2 => return,
-            _ => {}
-        }
-        color.insert(node, 1);
-        let mut deps = Vec::new();
-        match node {
-            TypeNode::Struct(s) => for f in &self.types.structs[s.0 as usize].fields { self.collect_val_deps(f.ty, &mut deps); },
-            TypeNode::Enum(e) => for v in &self.types.enums[e.0 as usize].variants { for f in &v.fields { self.collect_val_deps(f.1, &mut deps); } },
-        }
-        for d in deps { self.dfs_type(d, color); }
-        color.insert(node, 2);
-    }
-
-    fn collect_val_deps(&self, ty: TyId, out: &mut Vec<TypeNode>) {
-        match *self.types.get(ty) {
-            Ty::Struct(s) => out.push(TypeNode::Struct(s)),
-            Ty::Enum(e) => out.push(TypeNode::Enum(e)),
-            Ty::Array { inner, .. } | Ty::Opt(inner) => self.collect_val_deps(inner, out),
-            _ => {}
-        }
     }
 
     pub(super) fn make_subst(params: &[String], args: &[TyId]) -> FxMap<String, TyId> {
@@ -457,41 +415,5 @@ impl Checker<'_> {
             lit => lit,
         };
         a.expr(ne, span)
-    }
-
-    pub(super) fn infer_type_args(&self, inp: &InferInput<'_>, out: &mut FxMap<String, TyId>) -> Vec<TyId> {
-        for want_lit in [false, true] {
-            for (i, (a, &at)) in inp.args.iter().zip(inp.arg_tys).enumerate() {
-                let is_lit = matches!(inp.arena.get_expr(a.value).0, Expr::Int(_) | Expr::Float(_) | Expr::None);
-                if is_lit != want_lit { continue; }
-                let pidx = a.name.as_ref().and_then(|an| inp.params.iter().position(|p| p.name == *an)).unwrap_or(i);
-                if let Some(p) = inp.params.get(pidx) { self.match_type_expr(inp.tparams, &p.ty, at, out); }
-            }
-        }
-        if let Some((rte, exp)) = inp.ret_exp { self.match_type_expr(inp.tparams, rte, exp, out); }
-        inp.tparams.iter().map(|tp| out.get(tp).copied().unwrap_or(self.types.u64_)).collect()
-    }
-
-    fn match_type_expr(&self, tparams: &[String], pat: &TypeExpr, actual: TyId, out: &mut FxMap<String, TyId>) {
-        if actual == NO_TY || actual == self.types.error { return; }
-        match (pat, self.types.get(actual)) {
-            (TypeExpr::Named(n), _) if tparams.iter().any(|p| p == n) => { out.entry(n.clone()).or_insert(actual); }
-            (TypeExpr::Ptr { inner: pi, .. }, Ty::Ptr { inner: ai, .. })
-            | (TypeExpr::Slice(pi), Ty::Slice(ai) | Ty::Array { inner: ai, .. })
-            | (TypeExpr::Array { inner: pi, .. }, Ty::Array { inner: ai, .. })
-            | (TypeExpr::Opt(pi), Ty::Opt(ai)) => self.match_type_expr(tparams, pi, *ai, out),
-            (TypeExpr::Slice(pi), Ty::Str | Ty::Bytes) => self.match_type_expr(tparams, pi, self.types.u8_, out),
-            (TypeExpr::Generic { name, args, .. }, Ty::Struct(sid)) => if let Some((_, tn, aa)) = &self.types.structs[sid.0 as usize].generic_origin && tn == name {
-                for (p, &a) in args.iter().zip(aa) { self.match_type_expr(tparams, p, a, out); }
-            },
-            (TypeExpr::FnPtr { params: pp, ret: pr }, Ty::FnPtr { params: ap, ret: ar })
-            | (TypeExpr::Closure { params: pp, ret: pr, .. }, Ty::Closure { params: ap, ret: ar, .. }) => {
-                for (p, &a) in pp.iter().zip(ap) { self.match_type_expr(tparams, p, a, out); }
-                if let Some(r) = pr { self.match_type_expr(tparams, r, *ar, out); }
-            }
-            (TypeExpr::Tuple(pe), Ty::Struct(sid)) if self.types.structs[sid.0 as usize].name.starts_with("__tup$") =>
-                for (p, f) in pe.iter().zip(&self.types.structs[sid.0 as usize].fields) { self.match_type_expr(tparams, p, f.ty, out); },
-            _ => {}
-        }
     }
 }

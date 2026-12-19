@@ -8,55 +8,6 @@ const_disallowed_ty(sm *Sema, ty uint) bool:
  t = sm.tys[ty]; k = t.kind
  !(k == K_INT || k == K_FLOAT || k == K_BOOL || (k == K_ENUM && !sm.enums[t.a].is_tagged))
 
-_is_div_call(sm *Sema, id uint) bool:
- if id >= sm.ctx.exprs.len: return false
- ex = sm.ctx.exprs[id]
- if ex.kind != EK_CALL: return false
- cei = sm.einfo[ex.a]
- cei.rk == RK_BUILTIN && (cei.r1 == BI_TRAP || cei.r1 == BI_EXIT)
-
-expr_diverges(sm *Sema, id uint) bool uses alloc:
- if id == NO: return false
- if _is_div_call(sm, id): return true
- ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
- if k == EK_IF:
-  d = ctx.ifs[ex.a]
-  if d.eb_n == 0 || !stmts_diverge(sm, d.th_s, d.th_n) || !stmts_diverge(sm, d.eb_s, d.eb_n): return false
-  for i..d.el_n { el = ctx.elifs[d.el_s + i]; if !stmts_diverge(sm, el.b_s, el.b_n) { return false } }
-  return true
- if k == EK_MATCH:
-  st = sm.einfo[ex.a].ty
-  if st == NO || !match_is_exhaustive(sm, st, ex.b, ex.c): return false
-  for i..ex.c { ar = ctx.arms[ex.b + i]; if !stmts_diverge(sm, ar.b_s, ar.b_n) { return false } }
-  return true
- if k == EK_TRUST: return stmts_diverge(sm, ex.a, ex.b)
- if k == EK_CATCH:
-  if !expr_diverges(sm, ex.a): return false
-  for i..ex.c { ca = ctx.carms[ex.b + i]; if !stmts_diverge(sm, ca.b_s, ca.b_n) { return false } }
-  return true
- false
-
-stmts_diverge(sm *Sema, s, n uint) bool uses alloc:
- ctx = sm.ctx
- for i..n:
-  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
-  if k == SK_RETURN || k == SK_FAIL || k == SK_BREAK || k == SK_CONT: return true
-  if k == SK_EXPR && expr_diverges(sm, st.a): return true
-  if k == SK_IF:
-   d = ctx.ifs[st.a]
-   ok = d.eb_n > 0 && stmts_diverge(sm, d.th_s, d.th_n) && stmts_diverge(sm, d.eb_s, d.eb_n)
-   if ok:
-    for j..d.el_n { el = ctx.elifs[d.el_s + j]; if !stmts_diverge(sm, el.b_s, el.b_n) { ok = false; break } }
-   if ok: return true
-  elif k == SK_MATCH:
-   sty = sm.einfo[st.a].ty
-   if sty != NO && match_is_exhaustive(sm, sty, st.b, st.c):
-    ok = true
-    for j..st.c { ar = ctx.arms[st.b + j]; if !stmts_diverge(sm, ar.b_s, ar.b_n) { ok = false; break } }
-    if ok: return true
-  elif k == SK_TRUST && stmts_diverge(sm, st.a, st.b): return true
- false
-
 block_has_const_arr(sm *Sema, s, n uint) bool:
  if n == 0: return false
  ctx = sm.ctx; ls = ctx.stmts[ctx.ids[s + n - 1]]; k = ls.kind
@@ -96,10 +47,10 @@ check_tail_compat(fc *chk.FnCtx, bs, bn, fr, to, fi, ln, col uint) uses alloc me
   err_code(sm.ctx, "E116", fi, ln, col, msg)
 
 arm_init(sm *Sema, ty, bs, bn uint) ArmRes uses alloc:
- ArmRes{ty=ty ca=block_has_const_arr(sm, bs, bn) div=ty == T_VOID && stmts_diverge(sm, bs, bn)}
+ ArmRes{ty=ty ca=block_has_const_arr(sm, bs, bn) div=ty == T_VOID && block_exits(sm, bs, bn)}
 
 unify_arm(fc *chk.FnCtx, a ArmRes, et, bs, bn uint, req_c, strict_v bool, fi, ln, col uint) ArmRes uses alloc mem io:
- sm = fc.sm; e_ca = block_has_const_arr(sm, bs, bn); e_div = et == T_VOID && stmts_diverge(sm, bs, bn)
+ sm = fc.sm; e_ca = block_has_const_arr(sm, bs, bn); e_div = et == T_VOID && block_exits(sm, bs, bn)
  ca = a.ca || e_ca
  if a.ty == T_ERR || (a.ty == T_VOID && a.div): return ArmRes{ty=et ca=ca div=e_div}
  if et == T_ERR || e_div: return ArmRes{ty=a.ty ca=ca div=false}
@@ -117,21 +68,23 @@ unify_arm(fc *chk.FnCtx, a ArmRes, et, bs, bn uint, req_c, strict_v bool, fi, ln
   check_tail_compat(fc, bs, bn, et, a.ty, ef, el, ec)
  ArmRes{ty=u ca=ca div=false}
 
-check_nonnull_fn_ret(sm *Sema, fid, ret, bs, bn, fi, ln, col uint) uses alloc mem io:
- if ret == T_VOID || ret == T_ERR: return
- if has_nonnull_default0(sm, ret) && !stmts_yield(sm, bs, bn):
-  msg = trust { pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, sm.fns[fid]), "' must return a non-null value on all paths") }
-  err_code(sm.ctx, "E116", fi, ln, col, msg)
-
-check_fn_tail(fc *chk.FnCtx, fid, ret, tail, bs, bn, fi, ln, col uint) uses alloc mem io:
- if tail != T_VOID && bn > 0:
-  ls = fc.sm.ctx.stmts[fc.sm.ctx.ids[bs + bn - 1]]
-  check_tail_compat(fc, bs, bn, tail, ret, ls.file, ls.line, ls.col)
- if fc.report: check_nonnull_fn_ret(fc.sm, fid, ret, bs, bn, fi, ln, col)
+check_fn_tail(fc *chk.FnCtx, fid, tail, before uint) uses alloc mem io:
+ sm = fc.sm; f = sm.fns[fid]
+ if f.ret == T_VOID || f.ret == T_ERR: return
+ if !f.ret_inf && tail != T_VOID && f.body_n > 0:
+  ls = sm.ctx.stmts[sm.ctx.ids[f.body_s + f.body_n - 1]]
+  // check_stmt has already validated a typed expression tail.
+  if ls.kind != SK_EXPR: check_tail_compat(fc, f.body_s, f.body_n, tail, f.ret, ls.file, ls.line, ls.col)
+ if !fc.report || sm.ctx.errs != before: return
+ // A value-producing partial match may use its type's zero default.
+ if tail != T_VOID && !has_nonnull_default0(sm, f.ret): return
+ if !block_exits(sm, f.body_s, f.body_n, tail != T_VOID):
+  msg = trust { pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' must return a value on all paths") }
+  err_code(sm.ctx, "E116", f.file, f.line, f.col, msg)
 
 check_catch_arm(fc *chk.FnCtx, it, at, bs, bn uint, need_val bool, fi, ln, col uint) bool uses alloc mem io:
  sm = fc.sm
- if fc.report && need_val && it != T_VOID && it != T_ERR && !stmts_diverge(sm, bs, bn):
+ if fc.report && need_val && it != T_VOID && it != T_ERR && !block_exits(sm, bs, bn):
   ef = fi; el = ln; ec = col
   if bn > 0 { ls = sm.ctx.stmts[sm.ctx.ids[bs + bn - 1]]; ef = ls.file; el = ls.line; ec = ls.col }
   if at == T_VOID:

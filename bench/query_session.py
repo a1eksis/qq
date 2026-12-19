@@ -68,6 +68,21 @@ def check(qq, cwd):
     main = cwd / "main.qq"
     dep = cwd / "helper.qq"
     mf = cwd / "qq.toml"
+    main.write_text("""struct Box<T>: val T
+enum Tag<T>: Some(T), End
+Box.value() T: val
+Tag<T>.present() bool: match self { Tag.Some(_): true, Tag.End: false }
+echo(x Tag<Box<byte>>) Tag<Box<byte>>: x
+Box<X>.other<U>(x U) U: x
+""")
+    for flags in (["--no-deps"], [], ["--layout"]):
+        raw = subprocess.check_output([qq, "sigs", "--json", *flags, "main.qq"], cwd=cwd, timeout=10)
+        mod = json.loads(raw)["modules"][0]
+        assert mod["structs"][0]["type_params"] == mod["enums"][0]["type_params"] == ["T"]
+        fns = {f["name"]: f for f in mod["fns"]}
+        assert fns["Box.value"]["type_params"] == fns["Tag.present"]["type_params"] == ["T"]
+        assert fns["Box.other"]["type_params"] == ["X", "U"]
+        assert fns["echo"]["params"][0]["ty"] == fns["echo"]["ret"] == "Tag<Box<byte>>"
     original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"
     main.write_text(original)
     with session(qq, cwd, "main.qq") as query:

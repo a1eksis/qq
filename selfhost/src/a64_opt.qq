@@ -38,14 +38,7 @@ _emit_lhs_reg(g *AGen, eid uint) uint:
  if pr != 0: return pr
  a64_expr.emit_val(g, eid, 0); 0
 
-int_cc(op uint, sg bool) uint:
- match op:
-  BO_EQ: a64_asm.CC_EQ
-  BO_NE: a64_asm.CC_NE
-  BO_LT: if sg: a64_asm.CC_LT else: a64_asm.CC_LO
-  BO_LE: if sg: a64_asm.CC_LE else: a64_asm.CC_LS
-  BO_GT: if sg: a64_asm.CC_GT else: a64_asm.CC_HI
-  _: if sg: a64_asm.CC_GE else: a64_asm.CC_HS
+int_cc(op uint, sg bool) uint: if op == BO_EQ: a64_asm.CC_EQ elif op == BO_NE: a64_asm.CC_NE elif op == BO_LT: (if sg: a64_asm.CC_LT else: a64_asm.CC_LO) elif op == BO_LE: (if sg: a64_asm.CC_LE else: a64_asm.CC_LS) elif op == BO_GT: (if sg: a64_asm.CC_GT else: a64_asm.CC_HI) else: (if sg: a64_asm.CC_GE else: a64_asm.CC_HS)
 
 fp_cc(op uint) uint: if op == BO_EQ: a64_asm.CC_EQ elif op == BO_NE: a64_asm.CC_NE elif op == BO_LT: a64_asm.CC_MI elif op == BO_LE: a64_asm.CC_LS elif op == BO_GT: a64_asm.CC_GT else: a64_asm.CC_GE
 
@@ -108,20 +101,24 @@ _emit_sdiv_const(g *AGen, lhs, du uint, is_rem bool) bool:
 is_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
  if id == NO: return true
  k = sm.ctx.exprs[id].kind
- if k == EK_IDENT || k == EK_INT || k == EK_CHAR || k == EK_BOOL || k == EK_FLOAT: return true
+ if k == EK_INT || k == EK_CHAR || k == EK_BOOL || k == EK_FLOAT || k == EK_STR: return true
+ if k == EK_IDENT || k == EK_NONE: return is_scalar(sm, sm.einfo[id].ty) || sm.ty_size(sm.einfo[id].ty) <= 128
  if k == EK_UNARY: return is_call_free(sm, cur_fn, sm.ctx.exprs[id].b)
  if k == EK_CAST: return (is_scalar(sm, sm.einfo[id].ty) || sm.ty_size(sm.einfo[id].ty) <= 128) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].b)
  if k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD:
-  return is_scalar(sm, sm.einfo[id].ty) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].a)
+  return (is_scalar(sm, sm.einfo[id].ty) || sm.ty_size(sm.einfo[id].ty) <= 128) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].a)
  if k == EK_INDEX:
-  return !sm.ctx.exprs[id].flag && is_scalar(sm, sm.einfo[id].ty) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].a) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].b)
+  return !sm.ctx.exprs[id].flag && (is_scalar(sm, sm.einfo[id].ty) || sm.ty_size(sm.einfo[id].ty) <= 128) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].a) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].b)
+ if k == EK_STRUCT:
+  if sm.ty_size(sm.einfo[id].ty) > 128: return false
+  ex = sm.ctx.exprs[id]; for i..ex.c { if !is_call_free(sm, cur_fn, sm.ctx.lfields[ex.b + i].val): return false }; return true
  if k == EK_BINARY:
   op = sm.ctx.exprs[id].a; eb = sm.ctx.exprs[id].b
   if (op == BO_EQ || op == BO_NE) && sm.is_str_like(sm.einfo[eb].ty): return false
   return is_call_free(sm, cur_fn, eb) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].c)
  if k == EK_CALL:
   ea = sm.ctx.exprs[id].a; crk = sm.einfo[ea].rk; cr1 = sm.einfo[ea].r1; iv = sm.ctx.exprs[id].ival; ed = sm.ctx.exprs[id].d
-  if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || (cr1 >= tys.BI_AT_LOAD && cr1 <= tys.BI_AT_CAS)) { for i..iv { if !is_call_free(sm, cur_fn, sm.ctx.cargs[ed + i].val): return false }; return true }
+  if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || cr1 == tys.BI_UMULH || (cr1 >= tys.BI_AT_LOAD && cr1 <= tys.BI_AT_CAS)) { for i..iv { if !is_call_free(sm, cur_fn, sm.ctx.cargs[ed + i].val): return false }; return true }
   if crk != tys.RK_FN && crk != tys.RK_METHOD: return false
   if !a64_inl.can_inline_fn(sm, cur_fn, cr1, crk == tys.RK_METHOD, false): return false
   if crk == tys.RK_METHOD && sm.einfo[ea].r2 == 0:
@@ -312,6 +309,7 @@ emit_br_if(g *AGen, cond uint, on_true bool) BrFix uses alloc mem:
    ls = alloc_tmp(g, 8, 8); st64_fp(g, 0, ls); a64_expr.emit_val(g, ex.c, 0); g.a.mov_reg(1, 0); ld64_fp(g, 0, ls); g.a.cmp(0, 1); return BrFix{idx=g.a.reserve() cc=cc reg=0}
  pr = pinned_of(g, cond)
  if pr != 0 && !g.sm.is_opt(ei.ty): return BrFix{idx=g.a.reserve() cc=if on_true: 17 else: 16 reg=pr}
+ if a64_call.emit_reg_opt_call(g, cond): return BrFix{idx=g.a.reserve() cc=if on_true: 17 else: 16 reg=1}
  a64_expr.emit_val(g, cond, 0)
  if g.sm.is_opt(ei.ty):
   g.a.add_sub_const(14, 0, g.sm.ty_size(g.sm.unwrap_opt(ei.ty)), 16, false)

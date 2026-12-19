@@ -285,8 +285,8 @@ _named_variant(fc *FnCtx,id uint,ex Expr,eid uint) uint:
  if fc.report: suggest.variant(fc,ex,eid)
  T_ERR
 
-_shadowed(fc *FnCtx,nm str) bool:
- if nm=="self"||find_with_field(fc,nm)!=NO||(fc.recv<RECV_ENUM&&fc.sm.field_idx(fc.recv,nm)!=NO): return true
+shadows_type(fc *FnCtx,nm str) bool uses alloc mem io:
+ if nm=="self"||(fc.cap_n>0&&closure.lookup_capture(fc,nm)!=NO)||find_with_field(fc,nm)!=NO||(fc.recv<RECV_ENUM&&fc.sm.field_idx(fc.recv,nm)!=NO): return true
  kb byte[128]; lk=pool.key_mi_buf(kb,fc.module,nm,&fc.sm.ctx.sp)
  if fc.sm.glob_map.has(lk)||fc.sm.const_map.has(lk)||fc.sm.const_arr_map.has(lk): return true
  imports.resolve_imported(fc.sm,fc.module,nm,imports.PK_ASSIGN,0,0,0,false)<imports.IMP_AMBIG
@@ -295,7 +295,7 @@ as_mod_prefix(fc *FnCtx,eid uint) uint uses alloc mem io:
  ex=fc.sm.ctx.exprs[eid]
  if ex.kind!=EK_IDENT||fc.lookup(ex.s)!=NO: return NO
  tmi=fc.sm.lookup_mod(fc.module,ex.s)
- if tmi!=NO&&_shadowed(fc,ex.s): return NO
+ if tmi!=NO&&shadows_type(fc,ex.s): return NO
  tmi
 
 _check_field(fc *FnCtx, id uint, ex Expr, as_cal bool) uint:
@@ -317,7 +317,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, as_cal bool) uint:
    if enid==NO:
     etmi=imports.resolve_imported(fc.sm,fc.module,be.s,imports.PK_ENUM,be.file,be.line,be.col,false)
     if etmi<imports.IMP_AMBIG: enid=fc.sm.enum_map.get(pool.key_mi_buf(kb,etmi,be.s,&fc.sm.ctx.sp)) ?? NO
-   if enid!=NO&&!_shadowed(fc,be.s): return _named_variant(fc,id,ex,enid)
+   if enid!=NO&&!shadows_type(fc,be.s): return _named_variant(fc,id,ex,enid)
   elif fc.sm.enum_map.len>0&&be.kind==EK_FIELD:
    tmi=as_mod_prefix(fc,be.a)
    if tmi!=NO:
@@ -326,7 +326,8 @@ _check_field(fc *FnCtx, id uint, ex Expr, as_cal bool) uint:
      if tmi!=fc.module&&pool.is_priv(be.s) { mono.check_priv(fc.sm,fc.module,tmi,be.s,be.file,be.line,be.col,fc.report); return T_ERR }
      return _named_variant(fc,id,ex,enid)
   elif fc.sm.genum_map.len > 0 && be.kind == EK_GENERIC_REF:
-   geid = lambda.try_inst_gen_enum(fc, be.a, be.b, be.c, ex.file, ex.line, ex.col)
+   geid=infer.explicit_enum(fc,be)
+   if geid==imports.IMP_AMBIG: return T_ERR
    if geid!=NO: return _named_variant(fc,id,ex,geid)
   tmi = as_mod_prefix(fc, ex.a)
   if tmi != NO:

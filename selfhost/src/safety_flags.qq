@@ -1,0 +1,75 @@
+/// Propagate safety facts from field and element types to their containers.
+import ast.*; import tys.*
+
+ESCAPE = 1 as byte; MUT = 2 as byte; NONNULL = 4 as byte
+OWN = 8 as byte; ARENA = 16 as byte; SEND = 32 as byte
+ALL = ESCAPE | MUT | NONNULL | OWN | ARENA | SEND
+NO_DEFAULT = ALL & (~NONNULL) // The default value need not initialize this child.
+
+init(sm *Sema) bool uses alloc:
+ n = sm.tys.len; sm.ty_flags.clear(); sm.ty_flags.reserve(n)
+ hc = false
+ for mi..sm.ctx.mods.len { if lambda.is_par_mod(sm.ctx, mi) { hc = true; break } }
+ for i..n:
+  t = sm.tys[i]; k = t.kind; b byte = 0
+  if k == K_PTR || k == K_SLICE || k == K_STR || k == K_BYTES || k == K_IFACE || k == K_CLOSURE: b |= ESCAPE
+  if (k == K_PTR && !t.flag) || k == K_IFACE || k == K_BYTES || k == K_CLOSURE: b |= MUT
+  if k == K_PTR || k == K_IFACE || k == K_FNPTR || k == K_CLOSURE: b |= NONNULL
+  if lambda.is_send_container(sm, i) { b |= SEND; hc = true }
+  if k == K_ARRAY: b |= 64
+  elif k == K_PTR: b |= 128
+  sm.ty_flags.push(b)
+ hc
+
+struct Edge: parent, next uint, mask byte
+struct Uses: head Vec<uint>, edges Vec<Edge>
+
+Uses.add(child, parent uint, mask byte) uses alloc:
+ if child <= T_F64 || child >= head.len: return
+ edges.push(Edge{parent=parent next=head[child] mask=mask})
+ head[child] = edges.len - 1
+
+propagate(sm *Sema, owning, has_ar *Vec<byte>) uses alloc:
+ n = sm.ty_flags.len
+ graph = Uses{head=vec.with_cap<uint>(n) edges=vec.with_cap<Edge>(n)}
+ for _i..n: graph.head.push(NO)
+ queue = vec.with_cap<uint>(n)
+ for i..n:
+  t = sm.tys[i]; k = t.kind
+  if k == K_STRUCT:
+   s = sm.structs[t.a]
+   if owning[t.a] != 0: sm.ty_flags[i] |= OWN
+   if has_ar[t.a] != 0: sm.ty_flags[i] |= ARENA
+   mask = if sm.vec_buf_elem(i) == NO: ALL else: NO_DEFAULT
+   for j..s.f_n: graph.add(sm.sfields[s.f_s + j].ty, i, mask)
+  elif k == K_ENUM:
+   e = sm.enums[t.a]
+   for j..e.v_n:
+    v = sm.evars[e.v_s + j]
+    for k0..v.f_n: graph.add(sm.vfields[v.f_s + k0].ty, i, if j == 0: ALL else: NO_DEFAULT)
+  elif k == K_ARRAY: graph.add(t.a, i, if t.b > 0: ALL else: NO_DEFAULT)
+  elif k == K_OPT: graph.add(t.a, i, NO_DEFAULT)
+  elif k == K_SLICE: graph.add(t.a, i, MUT | SEND)
+  elif k == K_PTR: graph.add(t.a, i, SEND)
+  if (sm.ty_flags[i] & ALL) != 0: queue.push(i)
+ // A fact can only be added once. Cycles through pointers or slices cannot
+ // cause repeated traversal after the reachable flags have settled.
+ cursor = 0
+ while cursor < queue.len:
+  child = queue[cursor]; cursor++
+  b = sm.ty_flags[child]
+  edge = graph.head[child]
+  while edge != NO:
+   e = graph.edges[edge]; edge = e.next
+   before = sm.ty_flags[e.parent]; after = before | (b & e.mask)
+   if before != after { sm.ty_flags[e.parent] = after; queue.push(e.parent) }
+ graph.head.close(); graph.edges.close(); queue.close()
+ // Include records used only as receivers, even without an interned type.
+ for i..sm.structs.len:
+  s = sm.structs[i]
+  for j..s.f_n:
+   ty = sm.sfields[s.f_s + j].ty
+   if ty >= n: continue
+   b = sm.ty_flags[ty]
+   if (b & OWN) != 0: owning[i] = 1
+   if (b & ARENA) != 0: has_ar[i] = 1

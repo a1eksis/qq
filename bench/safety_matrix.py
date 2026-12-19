@@ -107,6 +107,8 @@ class RunResult:
 
 
 def build_cases() -> list[Case]:
+    deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
+    deep_field = "x" + ".item" * 70 + ".value"
     return [
         # --- 1. Spatial (14) ---
         Case(
@@ -815,6 +817,65 @@ b3(e E, p *uint) *uint:
   .a: p
 """,
             min_count=3,
+            selfhost_strict=True,
+        ),
+        Case(
+            "result_void_tail_err", "temporal", "check", "err:E116",
+            """work(x *uint): *x+=1
+lost(x *uint) uint: work(x)
+discard() uint: _=1
+optional() ?uint: x=1
+fallible() str !oops: _=false
+generic<T>(x T) T: _=x
+main(): _=generic(1)
+""",
+            min_count=5,
+            must_contain=("must return a value on all paths",),
+            selfhost_strict=True,
+        ),
+        Case(
+            "result_branch_tail_err", "temporal", "check", "err:E116",
+            """one(c bool) uint: if c: 1
+two(c bool) uint: if c: return 2
+three(c bool) uint: if c { return 3 } else { _=0 }
+four(n uint) uint: match n { 0: return 4 }
+five(c bool) uint: trust { if c: return 5 }
+six(n uint) uint: if n==0 { 1 } elif n==1 { 2 }
+""",
+            min_count=6,
+            selfhost_strict=True,
+        ),
+        Case(
+            "result_break_tail_err", "temporal", "check", "err:E116",
+            """a() uint: while true: break
+b(c bool) uint: while true: c else break
+c(x bool) uint: while true: if x: trust { break }
+d(x bool) uint: while x: return 1
+""",
+            min_count=4,
+            selfhost_strict=True,
+        ),
+        Case(
+            "result_mixed_tail_err", "temporal", "check", "err:E116",
+            """work(): _=0
+bad(c bool) uint: if c { 1 } else { work() }
+""",
+            must_not_contain_re="must return a value on all paths",
+            selfhost_strict=True,
+        ),
+        Case(
+            "result_exit_tail_ok", "temporal", "check", "pass",
+            """enum E: first, second
+branch(c bool) uint !oops: if c { return 1 } else { fail oops }
+partial(n uint) uint: match n { 0: 4 }
+both(x E) uint: match x { .first: 1, .second: 2 }
+maybe(c bool) ?uint: if c { none } else { 2 }
+abort(c bool) uint uses panic io: if c { trap() } else { exit(1) }
+forever(c bool) uint: if c { while true: continue } else { 1 }
+inner() uint: while true: while true: break
+trusted() uint: trust { return 3 }
+unreachable(c bool) uint { if c { return 1 } else { return 2 }; _=0 }
+""",
             selfhost_strict=True,
         ),
         Case(
@@ -4404,6 +4465,89 @@ f(x bool) { if x: return elif 1: return }
 g() uses panic { for i..3 inv i: _=i }
 """, min_count=3, selfhost_strict=True,
         ),
+        *[
+            Case("w117_index_" + name, "temporal", "check", expected,
+                 """import std/vec
+import std/str
+struct Row: text str, n uint
+struct Table: rows vec.Vec<Row>, buf str.Buf
+Table.close() uses alloc { rows.close(); buf.close() }
+grow(t *Table) uint uses alloc { t.buf.reserve(4096); 1 }
+read(t const *Table) uint: t.rows.len
+expand(data *str.Buf) uses alloc: data.reserve(4096)
+forward(t *Table) uses alloc: expand(&t.buf)
+borrow(t *Table) str uses panic: t.rows[0].text
+take(s str,n uint): _=s.len+n
+inspect(t *Table) uses alloc panic:
+ """ + body + "\n", selfhost_strict=True)
+            for name, expected, body in (
+                ("inline", "err:E130", "s=t.rows[0].text; t.close(); _=s.len"),
+                ("copy", "err:E130", "r=t.rows[0]; t.close(); _=r.text.len"),
+                ("store", "err:E130", "use v=vec.new<Row>(); v.push(Row{t.rows[0].text 1}); t.close(); _=v[0].text.len"),
+                ("alias", "err:E130", "p=t; s=t.rows[0].text; p.close(); _=s.len"),
+                ("mutate", "err:E130", "s=t.rows[0].text; t.buf.reserve(4096); _=s.len"),
+                ("wrapper", "err:E130", "s=borrow(t); forward(t); _=s.len"),
+                ("buffer_alias", "err:E130", "s=t.rows[0].text; b=&t.buf; expand(b); _=s.len"),
+                ("row_growth", "pass", "s=t.rows[0].text; t.rows.reserve(4096); _=s.len"),
+                ("arg", "err:E132", "take(t.rows[0].text,grow(t))"),
+                ("nested", "err:E132", "r=t.rows[0]; use v=vec.new<Row>(); v.push(Row{r.text grow(t)})"),
+                ("pure", "pass", "take(t.rows[0].text,read(t))"),
+                ("scalar", "pass", "n=t.rows[0].n; t.close(); _=n"),
+                ("dead", "pass", "use v=vec.new<Row>(); v.push(t.rows[0]); t.close()"),
+                ("independent", "pass", 'v=vec.new<str>(); v.push("ok"); s=v[0]; v.close(); _=s.len'),
+            )
+        ],
+        *[
+            Case("w117_marks_" + name, "temporal", "check", expected,
+                 """import std/vec
+struct Diag: fix_arg str
+struct Ctx: diags vec.Vec<Diag>
+struct Insert: pos, kind uint, text str
+Ctx.close() uses alloc: diags.close()
+f(ctx """ + ptr + """*Ctx, marks *vec.Vec<Insert>) uses alloc panic:
+ for i..ctx.diags.len:
+  d=ctx.diags[i]
+  marks.push(Insert{i 0 d.fix_arg})
+ """ + tail + "\n", selfhost_strict=True)
+            for name, ptr, expected, tail in (
+                ("independent", "const ", "pass", "_=marks[0].text.len"),
+                ("closed", "", "err:E130", "ctx.close(); _=marks[0].text.len"),
+            )
+        ],
+        Case(
+            "w117_implicit_backing", "temporal", "check", "err:E130",
+            """import std/vec
+import std/str
+struct Table: rows vec.Vec<str>, data str.Buf
+Table.expand() uses alloc: data.reserve(4096)
+Table.inspect() uses alloc panic:
+ s=rows[0]
+ expand()
+ _=s.len
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w117_index_defer", "temporal", "check", "err:E130",
+            """import std/vec
+struct Row: text str
+struct Table: rows vec.Vec<Row>
+Table.close() uses alloc: rows.close()
+read(t *Table) str uses alloc panic:
+ r=t.rows[0]
+ defer t.close()
+ r.text
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w117_index_bytes", "temporal", "check", "err:E130",
+            """import std/vec
+struct Table: rows vec.Vec<str>, bytes vec.Vec<byte>
+inspect(t *Table) uses alloc panic:
+ s=t.rows[0]
+ t.bytes.reserve(4096)
+ _=s.len
+""", selfhost_strict=True,
+        ),
         Case(
             "w111_vec_scalar_write", "temporal", "run", "pass",
             """import std/vec
@@ -4653,6 +4797,406 @@ release() byte uses alloc:
  s[0]
 """, min_count=2, selfhost_strict=True,
         ),
+        *[
+            Case("w125_copy_" + name, "temporal", "check", "pass",
+                 """import std/vec
+import std/str
+struct Row: n uint
+struct Config: rows vec.Vec<Row>
+struct Client: n uint, buf str.Buf
+Client.close() uses alloc: buf.close()
+Client.send(c *Config) uses alloc { c.rows.reserve(16); buf.push("ok") }
+open(c *Config) Client uses alloc panic:
+ """ + body + """
+ Client{n str.buf_new()}
+f() uses alloc panic:
+ c=Config{vec.new<Row>()}
+ use client=open(&c)
+ client.send(&c)
+ c.rows.close()
+""", selfhost_strict=True)
+            for name, body in (
+                ("record", "n=0; for i..c.rows.len { r=c.rows[i]; n=r.n }"),
+                ("field", "r=&c.rows[0]; n=r.n"),
+                ("deref", "p=&c.rows[0].n; n=*p"),
+            )
+        ],
+        *[
+            Case("w125_keep_" + name, "temporal", "check", "err:E130",
+                 """import std/vec
+struct Row: n uint, nums uint[2]
+struct Config: rows vec.Vec<Row>
+Row.view() *uint: &n
+get(c *Config) """ + ty + " uses panic: " + value + """
+f() uses alloc panic:
+ c=Config{vec.new<Row>()}
+ v=get(&c)
+ c.rows.reserve(4096)
+ _=""" + read + "\n c.rows.close()\n", selfhost_strict=True)
+            for name, ty, value, read in (
+                ("address", "*Row", "&c.rows[0]", "v.n"),
+                ("member", "*uint", "&c.rows[0].n", "*v"),
+                ("slice", "[]uint", "c.rows[0].nums[..]", "v.len"),
+                ("receiver", "*uint", "c.rows[0].view()", "*v"),
+            )
+        ],
+        *[
+            Case("w125_flow_" + name, "temporal", "check", expected,
+                 """import std/vec
+import std/str
+struct Config: rows vec.Vec<""" + ty + ">, data " + ty + """
+struct Client: value """ + ty + """, buf str.Buf
+Client.send(c *Config) uses alloc: c.rows.reserve(4096)
+Config.open() Client uses alloc:
+ """ + body + """
+f(c Config) uses alloc:
+ v=c.open()
+ v.send(&c)
+""", selfhost_strict=True)
+            for name, ty, expected, body in (
+                ("iter_number", "uint", "pass", "x=0; for n in rows { x=n }; Client{x str.buf_new()}"),
+                ("iter_view", "str", "err:E132", 'x=""; for n in rows { x=n }; Client{x str.buf_new()}'),
+                ("literal_number", "uint", "pass", "Client{data str.buf_new()}"),
+                ("literal_view", "str", "err:E132", "Client{data str.buf_new()}"),
+            )
+        ],
+        Case(
+            "w125_nested_pointer", "temporal", "check", "err:E130",
+            """import std/vec
+struct Child: p *uint
+struct Row: child Child
+struct Config: rows vec.Vec<Row>
+get(c *Config) *uint uses panic: c.rows[0].child.p
+f() uses alloc panic:
+ c=Config{vec.new<Row>()}
+ p=get(&c)
+ c.rows.close()
+ _=*p
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w125_index_effect", "temporal", "check", "err:E123",
+            """import std/vec
+import std/str
+struct Row: n uint
+struct Config: rows vec.Vec<Row>
+finish(b *str.Buf) uint uses alloc { b.close(); 0 }
+get(c *Config,b *str.Buf) uint uses alloc panic: c.rows[finish(b)].n
+f(c *Config) uses alloc panic:
+ b=str.buf_new()
+ _=get(c,&b)
+ _=b.len
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w122_deep_field_escape", "temporal", "check", "err:E122",
+            deep_types + f"""struct S70: value *uint
+f(x *S0):
+ a=1
+ {deep_field}=&a
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w122_deep_double_close", "temporal", "check", "err:E123",
+            "import std/vec\n" + deep_types + f"""struct S70: value vec.Vec<uint>[16]
+f(x S0) uses alloc:
+ {deep_field}[13].close()
+ {deep_field}[13].close()
+""", must_contain=("double-close", ".value[13]"), selfhost_strict=True,
+        ),
+        Case(
+            "w122_deep_borrow_invalidation", "temporal", "check", "err:E130",
+            "import std/vec\n" + deep_types + f"""struct S70: value vec.Vec<uint>
+f(x *S0) uint uses alloc:
+ s={deep_field}.as_slice()
+ {deep_field}.push(3)
+ s.len
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w122_deep_arena_replacement", "temporal", "check", "err:E130",
+            """struct Pool: buf *byte
+Pool.take() []byte uses alloc: trust arena { buf[0..2] }
+""" + deep_types + f"""struct S70: value Pool
+f(x *S0,y S0) uint uses alloc:
+ s={deep_field}.take()
+ *x=y
+ s.len
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w122_deep_mutable_alias", "temporal", "check", "err:E132",
+            deep_types + f"""struct S70: value uint
+put(a *uint,b *uint): *a=*b
+f(x S0): put(&{deep_field}, &{deep_field})
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w122_deep_indices", "temporal", "check", "pass",
+            "import std/vec\n" + deep_types + f"""struct S70: value vec.Vec<uint>[16]
+f(x S0) uses alloc:
+ {deep_field}[13].close()
+ {deep_field}[1].close()
+""", selfhost_strict=True,
+        ),
+        *[
+            Case("w127_iter_" + name, "temporal", "check", expected,
+                 """import std/vec
+struct Hdr: bad bool, name str
+f(b bool) """ + ty + """ uses alloc panic:
+ use th=vec.new<Hdr>()
+ th.push(Hdr{b "ok"})
+ """ + body + "\n " + tail + "\n", selfhost_strict=True)
+            for name, ty, expected, body, tail in (
+                ("return", "bool", "pass", "for h in th: if h.bad: return false", "true"),
+                ("nested", "bool", "pass",
+                 "for h in th { use z=vec.new<Hdr>(); z.push(h); for x in z: if x.bad: return false }", "true"),
+                ("fail", "bool!bad", "pass", "for h in th: if h.bad: fail bad", "true"),
+                ("defer", "bool", "pass", "for h in th { defer { _=h.name }; if h.bad: return false }", "true"),
+                ("mutation", "bool", "err:E130",
+                 "for h in th { if h.bad: return false\n  if b: th.reserve(256) }", "true"),
+                ("continue", "bool", "err:E130", "for h in th { defer th.reserve(256); continue }", "true"),
+                ("view", "str", "err:E130", "for h in th: if h.bad: return h.name", '""'),
+                ("address", "*Hdr", "err:E122", "for h in th: if h.bad: return &th[0]", "&th[0]"),
+            )
+        ],
+        Case(
+            "w124_pointer_reservation", "temporal", "run", "pass",
+            """struct Counter: value uint
+struct Box: slot Counter, seq uint
+struct Record: state Box
+Counter.put(v uint): value=v
+next(r *Record) uint { r.state.seq++; r.state.seq }
+assign(r *Record): r.state.slot.put(next(r))
+bump(p *uint) uint { *p+=1; *p }
+take(p *uint,n uint): *p+=n
+two(p *uint): take(p,bump(p))
+read(b *Box,n,key uint) uint uses mem { if n==0 { b.seq=7 }; b.seq+key }
+write(b *Box,n,key,v uint) uses mem: b.slot.value=100*b.seq+n+key+v
+call(b *Box,a,c uint,t *Counter) uses mem: write(b,key=t.value,v=read(b,key=t.value,n=c),n=a)
+main() uses mem panic:
+ r=Record{}
+ assign(&r)
+ assert(r.state.slot.value==1 && r.state.seq==1)
+ x=3
+ two(&x)
+ assert(x==8)
+ b=Box{}
+ t=Counter{value=5}
+ call(&b,1,0,&t)
+ assert(b.slot.value==718 && b.seq==7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+        ),
+        Case(
+            "w124_method_reservation", "temporal", "run", "pass",
+            """import std/vec
+struct Box: ids vec.Vec<uint>, seq uint
+next(b *Box) uint { b.seq++; b.seq }
+Box.issue() uint { seq+=1; seq }
+push(b *Box) uses alloc { b.ids.push(next(b)); b.ids.push(b.issue()) }
+main() uses alloc panic:
+ b=Box{ids=vec.new<uint>()}
+ push(&b)
+ assert(b.ids.len==2 && b.ids[0]==1 && b.ids[1]==2)
+ b.ids.close()
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+        ),
+        Case(
+            "w124_call_activation", "temporal", "check", "err:E132",
+            """bump(p *uint) uint { *p+=1; *p }
+take(p *uint,n uint): *p+=n
+pair(p *uint,n uint,q *uint): *p=*q+n
+callback(p *uint,f fn(*uint) uint): take(p,f(p))
+indirect(p *uint,f fn(*uint,uint)): f(p,bump(p))
+reverse(p *uint): take(n=bump(p),p=p)
+overlap(p *uint): pair(p,bump(p),p)
+temporary() { x=1; p=&x; take(p,bump(p)) }
+""", min_count=5, selfhost_strict=True,
+        ),
+        Case(
+            "w124_projection_hazards", "temporal", "check", "err:E132",
+            """import std/vec
+struct Box: ids vec.Vec<uint>, seq uint
+struct Record: box Box, other *Box
+Box.put(n uint): seq=n
+next(r *Record) uint { r.box.seq++; r.box.seq }
+wipe(r *Record) uint uses alloc { r.box.ids.close(); 0 }
+replace(r *Record) uint { r.box=Box{}; 1 }
+shrink(r *Record) uint { r.box.ids.truncate(0); 0 }
+pointer(r *Record): r.other.put(next(r))
+close(r *Record) uses alloc: r.box.ids.push(wipe(r))
+swap(r *Record) uses alloc: r.box.ids.push(replace(r))
+resize(r *Record) uses alloc: r.box.ids.push(shrink(r))
+""", min_count=4, selfhost_strict=True,
+        ),
+        Case(
+            "w124_escaped_argument", "temporal", "check", "err:E132",
+            """import std/vec
+struct Box: ids vec.Vec<uint>, seq uint
+Box.close() uses alloc: ids.close()
+put(b *Box,v uint): b.seq=v
+read(b *Box,p *uint): b.seq=*p
+get(b *Box) *uint { b.seq++; &b.seq }
+steal(b *Box) uint uses alloc { use owned=b; owned.seq }
+retained(b *Box): read(b,get(b))
+consume(b *Box) uses alloc: put(b,steal(b))
+""", min_count=2, selfhost_strict=True,
+        ),
+        Case(
+            "w128_implicit_index_assignment", "temporal", "check", "err:E132",
+            """import std/vec
+struct Box: data vec.Vec<uint>
+Box.add() uint uses alloc { data.push(1); 2 }
+Box.clear() uint uses alloc { data.close(); 0 }
+Box.write() uses alloc: data[0]=add()
+Box.update() uses alloc: data[0]+=clear()
+""", min_count=2, selfhost_strict=True,
+        ),
+        Case(
+            "w128_implicit_mutation", "temporal", "check", "err:E130",
+            """import std/vec
+struct Box: data vec.Vec<uint>
+Box.add() uses alloc: data.push(1)
+Box.run() uint uses alloc { p=&data[0]; add(); *p }
+Box.loop() uses alloc { for item in data { add() } }
+Box.slice() uint uses alloc { s=data.as_slice(); add(); s[0] }
+""", min_count=3, selfhost_strict=True,
+        ),
+        Case(
+            "w128_implicit_return", "temporal", "check", "err:E130",
+            """import std/vec
+struct Box: data vec.Vec<uint>
+Box.first() *uint: &data[0]
+Box.forward() *uint: first()
+Box.add() uses alloc: data.push(1)
+Box.run() uint uses alloc { p=forward(); add(); *p }
+Box.cleanup() uint uses alloc { p=first(); data.close(); *p }
+""", min_count=2, selfhost_strict=True,
+        ),
+        Case(
+            "w128_implicit_read", "temporal", "check", "pass",
+            """import std/vec
+struct Box: data vec.Vec<uint>
+Box.first() *uint: &data[0]
+Box.count() uint: data.len
+Box.add() uses alloc: data.push(1)
+Box.run() uint uses alloc { add(); data[0]=count(); p=first(); _=count(); *p }
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w128_type_prefixes", "temporal", "check", "err:E116",
+            """f(p const *?[]*uint) uint: p
+g(p []const **byte[12]) uint: p
+h(p *?[]const *uint) uint: p
+""", min_count=3, must_contain=("const *?[]*uint", "[]const **byte[12]", "*?[]const *uint"), selfhost_strict=True,
+        ),
+        Case(
+            "w126_implicit_receiver_exclusive", "temporal", "check", "err:E132",
+            """struct Box: n uint
+Box.copy(p *uint): n=*p
+Box.run(): copy(&n)
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w126_implicit_receiver_realloc", "temporal", "check", "err:E132",
+            """import std/vec
+struct Box: data vec.Vec<uint>
+Box.add() uint uses alloc { data.push(1); 2 }
+write(p *uint,v uint): *p=v
+Box.run() uses alloc: write(&data[0],add())
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w126_implicit_receiver_close", "temporal", "check", "err:E132",
+            """import std/vec
+struct Box: data vec.Vec<uint>
+Box.clear() uint uses alloc { data.close(); 0 }
+Box.run() uses alloc: data.push(clear())
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w126_implicit_receiver_both", "temporal", "check", "err:E132",
+            """import std/vec
+struct Box: data vec.Vec<uint>
+Box.add() uint uses alloc { data.push(1); 2 }
+Box.save(v uint) uses alloc: data.push(v)
+Box.run() uses alloc: save(add())
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w126_implicit_receiver_independent", "temporal", "check", "pass",
+            """struct Box: n uint
+Box.read() uint: n
+Box.inc() uint { n++; n }
+Box.copy(p *uint): n=*p
+write(p *uint,v uint): *p=v
+Box.run():
+ x=0
+ copy(&x)
+ write(&n,read())
+ write(&x,inc())
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w121_deep_owner_move", "temporal", "check", "err:E123",
+            "import std/vec\n"
+            + "".join(f"struct S{i}: item S{i+1}\n" for i in range(80))
+            + """struct S80: inner vec.Vec<uint>
+f(x S0):
+ y=x
+ _=y
+ _=x
+""", must_contain=("moved",), selfhost_strict=True,
+        ),
+        Case(
+            "w121_deep_enum_move", "temporal", "check", "err:E123",
+            "import std/vec\n"
+            + "".join(f"enum E{i}: More(E{i+1}), End\n" for i in range(40))
+            + """enum E40: Item(vec.Vec<uint>), End
+f(x E0):
+ y=x
+ _=y
+ _=x
+""", must_contain=("moved",), selfhost_strict=True,
+        ),
+        Case(
+            "w121_deep_copy", "temporal", "check", "pass",
+            "".join(f"struct S{i}: item S{i+1}\n" for i in range(80))
+            + """struct S80: value uint, chain []S0
+f(x S0):
+ y=x
+ _=y
+ _=x
+""", selfhost_strict=True,
+        ),
+        Case(
+            "w118_forward_constants_and_lengths", "spatial", "run", "pass",
+            "".join(
+                f"struct S{i} {{ data byte[W{i}] }}; const W{i}=S{i+1}.size+1; const K{i}=K{i+1}+1"
+                + ("\n" if i % 2 else "; ")
+                for i in range(520)
+            )
+            + """struct S520: value uint
+const K520=1
+const Table uint[_]=[K0,S0.size,S0.align,W0]
+main():
+ assert(Table[0]==521 && Table[1]==528 && Table[2]==1 && Table[3]==528)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+        ),
+        Case(
+            "w118_named_layout_errors", "arith", "check", "err:E117",
+            """enum Tree: Branch((Tree,uint)), End
+enum Cycle<T>: More((Cycle<T>,uint)), End
+struct Bad<T>: item Bad<T>
+f(tree Tree, b Bad<uint>, c Cycle<byte>): _=0
+""", min_count=3, must_contain=("recursive by-value type 'Tree'", "recursive by-value type 'Cycle'",
+                                "recursive by-value type 'Bad'"), selfhost_strict=True,
+        ),
+        Case(
+            "w118_table_cycle", "arith", "check", "err:E124",
+            """const Table uint[1]=[Table.len]
+""", selfhost_strict=True,
+        ),
         Case(
             "w113_forward_layout_chain", "spatial", "run", "pass",
             "".join(f"struct S{i}: next S{i+1}\n" for i in range(260))
@@ -4710,6 +5254,38 @@ main():
  s=Slim{pair=(Tiny{val=23},29) tail=31}
  assert(Slim.size==16 && s.pair.0.val==23 && s.pair.1==29 && s.tail==31)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+        ),
+        Case(
+            "w115_generic_constructor", "cap", "run", "pass",
+            """import helper as lib
+enum Box<T>: Data(T), Empty
+enum Pair<A,B>: Both(first A, second B), Empty
+pick<T>(a,b T) T: a
+get<T>(b Box<T>,d T) T: match b { Box.Data(x): x, Box.Empty: d }
+make(n byte) Box<byte>: Box.Data(1+n)
+text() Box<str>: Box.Empty()
+read(b lib.Item<byte>) uint: match b { Item.Of(v): v as uint, _: 0 }
+main():
+ n byte=7
+ a=Box.Data(n)
+ b Box<byte> = Box.Data(255)
+ c=Pair.Both(second="ok" first=pick(3,n))
+ d lib.Item<byte> = lib.Item.Of(4)
+ assert(get(a,0)==7&&get(b,0)==255&&get(make(1),0)==2)
+ assert(get(text(),"abc")=="abc"&&read(d)==4)
+ match c { Pair.Both(x,y): assert(x==3&&y=="ok"), _: assert(false) }
+""", extra_files=(("helper.qq", "enum Item<T>: Of(T), End\n"),),
+            profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+        ),
+        Case(
+            "w115_generic_range", "cap", "check", "err:E116",
+            "enum Tag<T>: Some(T), End\nf() Tag<byte>: Tag.Some(256)\n", selfhost_strict=True,
+        ),
+        Case(
+            "w115_generic_ambiguous", "cap", "check", "err:E118",
+            "import aux1.*; import aux2.*\nf() { _=Tag.Some(1) }\n",
+            extra_files=tuple((n+".qq", "enum Tag<T>: Some(T), End\n") for n in ("aux1", "aux2")),
+            selfhost_strict=True,
         ),
         *[
             Case("w114_call_" + name, "cap", "check", "err:" + code, src + "\n", selfhost_strict=True)

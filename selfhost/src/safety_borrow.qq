@@ -8,8 +8,8 @@ _ext_borrows(edges *Vec<BEdge>, lid uint, out *Vec<uint>) uses alloc:
   if edges[i].src == lid: safety_util.push_u_uniq(out, edges[i].own)
 
 collect_ptr_borrows(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
- sm = sc.sm; cur = id; d = 0
- while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+ sm = sc.sm; cur = id
+ while cur != NO && cur < sm.ctx.exprs.len:
   ex = sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT && safety_util.is_local_expr(sm, cur):
    _ext_borrows(&st.borrows, sm.einfo[cur].r1, out); return
@@ -25,11 +25,10 @@ collect_ptr_borrows(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
    for i..ex.ival: collect_ptr_borrows(sc, sm.ctx.cargs[ex.d + i].val, st, out)
    return
   else: return
-  d++
 
 collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
- sm = sc.sm; cur = id; d = 0
- while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+ sm = sc.sm; cur = id
+ while cur != NO && cur < sm.ctx.exprs.len:
   ei = sm.einfo[cur]; rk = ei.rk
   if rk == RK_LOCAL:
    safety_util.push_u_uniq(out, ei.r1); _ext_borrows(&st.borrows, ei.r1, out); return
@@ -47,14 +46,13 @@ collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
    for i..ow.b.len: safety_util.push_u_uniq(out, ow.b[i])
    own_close(&ow)
    collect_ptr_borrows(sc, ex.a, st, out)
-   if out.len == b0 { cur = ex.a; d++; continue }
+   if out.len == b0 { cur = ex.a; continue }
    return
   elif k == EK_CALL || k == EK_STRUCT || k == EK_ARRAY || k == EK_IF || k == EK_MATCH || k == EK_CATCH || k == EK_TRUST || k == EK_COALESCE:
    ow = expr_owners(sc, cur, st)
    for i..ow.b.len: safety_util.push_u_uniq(out, ow.b[i])
    own_close(&ow); return
   else: return
-  d++
 
 _collect_owners_any(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
  if !safety_util.is_escape_expr_ty(sc.sm, id): return
@@ -84,6 +82,9 @@ _collect_tail_owners(sc *SCtx, s, n uint, st *State, out *OwnPair) uses alloc:
 _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnPair) uses alloc:
  fm = sc.sum.ret_b[fid]; fa = sc.sum.ret_a[fid]
  if fm == 0 && fa == 0: return
+ if recv == NO && sc.self_vid != NO:
+  if (fm & 1) != 0: safety_util.push_u_uniq(&out.b, sc.self_vid)
+  if (fa & 1) != 0: safety_util.push_u_uniq(&out.a, sc.self_vid)
  if recv != NO:
   if (fm & 1) != 0: collect_place_owners(sc, recv, st, &out.b)
   if (fa & 1) != 0: collect_place_owners(sc, recv, st, &out.a)
@@ -91,7 +92,9 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
   pi = safety_util.arg_to_param(sc.sm, id, ai)
   if pi < 63:
    bit = 1 << (pi + 1); av = sc.sm.ctx.cargs[ex.d + ai].val
-   if (fm & bit) != 0: collect_owners(sc, av, st, out)
+   if (fm & bit) != 0:
+    collect_owners(sc,av,st,out)
+    if safety_field.return_view(sc.sm,id,av): collect_place_owners(sc,av,st,&out.a)
    if (fa & bit) != 0:
     tmp = own_new(); collect_owners(sc, av, st, &tmp)
     for k..tmp.b.len: safety_util.push_u_uniq(&out.a, tmp.b[k])
@@ -99,8 +102,8 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
     own_close(&tmp)
 
 _collect_place_arena(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
- sm = sc.sm; cur = id; d = 0
- while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+ sm = sc.sm; cur = id
+ while cur != NO && cur < sm.ctx.exprs.len:
   ei = sm.einfo[cur]; ex = sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT && safety_util.is_local_expr(sm, cur) { _ext_borrows(&st.arena, ei.r1, out); return }
   if k == EK_IDENT && ei.rk == RK_WITH_FIELD { _ext_borrows(&st.arena, with_vid(sc, ei.r1), out); return }
@@ -110,7 +113,6 @@ _collect_place_arena(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
    ow = expr_owners(sc, cur, st)
    for i..ow.a.len: safety_util.push_u_uniq(out, ow.a[i])
    own_close(&ow); return
-  d++
 
 collect_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
  if id == NO: return
@@ -130,9 +132,15 @@ collect_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
   return
  if k == EK_FIELD:
   if ex.s == "ptr": collect_place_owners(sc, ex.a, st, &out.b)
-  elif ex.s != "len" && safety_util.is_escape_expr_ty(sm, id): collect_owners(sc, ex.a, st, out)
+  elif safety_util.is_escape_expr_ty(sm, id): collect_owners(sc, ex.a, st, out)
   return
- if k == EK_INDEX { if safety_util.is_escape_expr_ty(sm, id) { collect_owners(sc, ex.a, st, out) }; return }
+ if k == EK_INDEX:
+  if safety_util.is_escape_expr_ty(sm,id):
+   if safety_field.index_owns(sm,ex.a):
+    if safety_field.index_strong(sc,ex.a): collect_place_owners(sc,ex.a,st,&out.b)
+    else: collect_place_owners(sc,ex.a,st,&out.a)
+   collect_owners(sc,ex.a,st,out)
+  return
  if k == EK_CAST { collect_owners(sc, ex.b, st, out); return }
  if k == EK_TRY { collect_owners(sc, ex.a, st, out); return }
  if k == EK_COALESCE { collect_owners(sc, ex.a, st, out); collect_owners(sc, ex.b, st, out); return }
@@ -180,83 +188,59 @@ expr_owners(sc *SCtx, id uint, st *State) OwnPair uses alloc:
  if safety_util.is_escape_expr_ty(sc.sm, id): collect_owners(sc, id, st, &out)
  out
 
-join_segs_rev_from(sc *SCtx, start uint) str uses alloc:
- n = sc.c_segs.len
- if n <= start: return ""
- if n == start + 1: return sc.c_segs[start]
- tot = 0; i = n
- while i > start { i--; tot += sc.c_segs[i].len }
- if tot == 0: return ""
- p = sc.sp.alloc_bytes(tot); off = 0; i = n
- trust:
-  while i > start:
-   i--; sg = sc.c_segs[i]
-   if sg.len > 0 { memcpy((p as uint + off) as *byte, sg.ptr, sg.len); off += sg.len }
-  p[0..tot] as str
-
 is_capture_root(sm *Sema, id uint) bool:
- cur = id; d = 0
- while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+ cur = id
+ while cur != NO && cur < sm.ctx.exprs.len:
   if sm.einfo[cur].rk == RK_CAPTURE: return true
   ex = sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_ADDROF: cur = ex.a
   elif k == EK_CAST: cur = ex.b
   else: return false
-  d++
  false
 
-_build_vp(sp *pool.Pool, segs []str, ivs []uint, kinds []byte, n uint) str uses alloc:
- if n == 0: return ""
- if n == 1 && kinds[0] == 1: return trust { pool.join2(sp, ".", segs[0]) }
- tmp byte[24]; tot = 0; i = n
- while i > 0:
-  i--; k = kinds[i]
-  if k == 1: tot += 1 + segs[i].len
-  else { x = ivs[i]; dl = 1; while x >= 10 { x /= 10; dl++ }; tot += 2 + dl }
- p = sp.alloc_bytes(tot); off = 0; i = n
- trust:
-  while i > 0:
-   i--; k = kinds[i]
-   if k == 1:
-    p[off] = '.'; off++; sg = segs[i]
-    if sg.len > 0 { memcpy((p as uint + off) as *byte, sg.ptr, sg.len); off += sg.len }
-   else:
-    p[off] = '['; off++
-    x = ivs[i]; di = 24
-    if x == 0 { di = 23; tmp[23] = '0' }
-    else { while x > 0 { di--; tmp[di] = ('0' as uint + x % 10) as byte; x /= 10 } }
-    dl = 24 - di; memcpy((p as uint + off) as *byte, (tmp.ptr as uint + di) as const *byte, dl); off += dl
-    p[off] = ']'; off++
-  p[0..tot] as str
+// The AST already stores the path in reverse order. Fill the final string
+// backwards instead of imposing a fixed depth or allocating segment arrays.
+_build_vp(sc *SCtx, start, path_len uint, head str) str uses alloc:
+ if path_len == 0:
+  if head.len == 0: return ""
+  return trust { pool.join2(sc.sp, ".", head) }
+ base = if head.len == 0: 0 else: head.len + 1
+ size = path_len + base
+ p = trust { sc.sp.alloc_bytes(size)[..size] }
+ if base > 0:
+  p[0] = '.'
+  for i..head.len: p[i + 1] = head[i]
+ cur = start; pos = size
+ while pos > base:
+  ex = sc.sm.ctx.exprs[cur]
+  if ex.kind == EK_FIELD:
+   pos -= ex.s.len + 1; p[pos] = '.'
+   for i..ex.s.len: p[pos + 1 + i] = ex.s[i]
+  else:
+   ix = sc.sm.ctx.exprs[ex.b].ival; n = str.digits10(ix)
+   pos -= n + 2; p[pos] = '['; p[pos + n + 1] = ']'
+   _=str.fmt_u64(ix, p[pos + 1..pos + 1 + n])
+  cur = ex.a
+ p as str
 
 extract_var_path(sc *SCtx, id uint) VarPath uses alloc:
- sm = sc.sm; ctx = sm.ctx
- if id < ctx.exprs.len && ctx.exprs[id].kind == EK_IDENT:
-  ei0 = sm.einfo[id]
-  if ei0.rk == RK_LOCAL: return VarPath{ok=true vid=ei0.r1 path=""}
-  if ei0.rk == RK_SELF_FIELD:
-   fnm = sm.sfields[sm.structs[ei0.r1].f_s + ei0.r2].name
-   return VarPath{ok=sc.self_vid != NO vid=sc.self_vid path=trust { pool.join2(sc.sp, ".", fnm) }}
-  return VarPath{ok=false vid=NO path=""}
- segs str[33]; ivs uint[33]; kinds byte[33]; n = 0; cur = id; d = 0
- while cur != NO && cur < ctx.exprs.len && d < 32:
+ sm = sc.sm; ctx = sm.ctx; cur = id; start = id; n = 0
+ while cur != NO && cur < ctx.exprs.len:
   ei = sm.einfo[cur]
   if ei.rk == RK_SELF_FIELD:
    fnm = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].name
-   segs[n] = fnm; kinds[n] = 1; n++
-   return VarPath{ok=sc.self_vid != NO vid=sc.self_vid path=_build_vp(sc.sp, segs[0..n], ivs[0..n], kinds[0..n], n)}
+   return VarPath{ok=sc.self_vid != NO vid=sc.self_vid path=_build_vp(sc, start, n, fnm)}
   ex = ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT:
-   if !safety_util.is_local_expr(sm, cur): return VarPath{ok=false vid=NO path=""}
-   return VarPath{ok=true vid=ei.r1 path=_build_vp(sc.sp, segs[0..n], ivs[0..n], kinds[0..n], n)}
-  if k == EK_FIELD { segs[n] = ex.s; kinds[n] = 1; n++; cur = ex.a }
+   if !safety_util.is_local_expr(sm, cur): break
+   return VarPath{ok=true vid=ei.r1 path=_build_vp(sc, start, n, "")}
+  if k == EK_FIELD { n += ex.s.len + 1; cur = ex.a }
   elif k == EK_INDEX:
    ix = ctx.exprs[ex.b]
-   if ix.kind == EK_INT { ivs[n] = ix.ival; kinds[n] = 2; n++ }
-   else { n = 0 }
+   if ix.kind == EK_INT { n += 2 + str.digits10(ix.ival) }
+   else { start = ex.a; n = 0 }
    cur = ex.a
-  else { break }
-  d++
+  else: break
  VarPath{ok=false vid=NO path=""}
 
 _check_chan_rec(sc *SCtx, ty, fi, ln, col uint, seen *Vec<uint>) uses alloc mem io:
@@ -317,8 +301,8 @@ _is_ref_or_pal(sc *SCtx, st *State, v uint) bool:
  (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0)
 
 escape_store_target(sc *SCtx, st *State, id uint, allow_direct bool) str uses alloc:
- sm = sc.sm; cur = id; derefed = allow_direct; d = 0
- while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+ sm = sc.sm; cur = id; derefed = allow_direct
+ while cur != NO && cur < sm.ctx.exprs.len:
   ei = sm.einfo[cur]; rk = ei.rk
   if rk == RK_GLOBAL: return "global variable"
   if rk == RK_CAPTURE: return "captured outer variable"
@@ -341,7 +325,6 @@ escape_store_target(sc *SCtx, st *State, id uint, allow_direct bool) str uses al
    if is_param_alias_expr(sc, st, cur): return "dereferenced parameter"
    gs = vec.new<uint>(); expr_globals(sc, cur, st, &gs); hg = gs.len > 0; gs.close()
    return if hg: "global variable" else: ""
-  d++
  ""
 
 taint_escape_target(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc mem io:
@@ -360,8 +343,8 @@ _tail_param_alias(sc *SCtx, st *State, s, n uint) bool uses alloc:
 
 is_param_alias_expr(sc *SCtx, st *State, id uint) bool uses alloc:
  if id == NO || !safety_util.is_escape_expr_ty(sc.sm, id): return false
- sm = sc.sm; ctx = sm.ctx; cur = id; d = 0
- while cur != NO && cur < ctx.exprs.len && d < 32:
+ sm = sc.sm; ctx = sm.ctx; cur = id
+ while cur != NO && cur < ctx.exprs.len:
   ei = sm.einfo[cur]; rk = ei.rk
   if rk == RK_LOCAL: return _is_ref_or_pal(sc, st, ei.r1)
   if rk == RK_SELF_FIELD || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_CAPTURE: return true
@@ -408,7 +391,6 @@ is_param_alias_expr(sc *SCtx, st *State, id uint) bool uses alloc:
    for ai..ex.ival { if is_param_alias_expr(sc, st, ctx.cargs[ex.d + ai].val) { return true } }
    return false
   else: return false
-  d++
  false
 
 track_owned_local(sc *SCtx, lid uint, nm str, ty, fi, ln, col uint) uses alloc:

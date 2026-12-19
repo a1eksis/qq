@@ -4,8 +4,18 @@
 
 import a64_gen.*; import a64_asm.*; import a64_reg.*; import ast.*
 
-/// Emits a compact SP-relative prologue (`stp x29, x30, [sp, #-fsz]!`) when `tmax == 16+save_sz` and `!used_fp`.
+/// Emits a compact SP-relative prologue (omitting FP/LR when `leaf_mask & 8192` is set for pure leaves).
 begin_compact_frame(g *AGen) uses alloc:
+ if (g.leaf_mask & 8192) != 0 && g.n_saved > 0:
+  fsz = pool.align_u(g.n_saved, 2) * 8
+  if g.n_saved == 1 { g.a.emit(0xf81f0ff3); return }
+  g.a.stp_pre(19, 20, 31, 0 - (fsz as int))
+  pi = 2
+  while pi < g.n_saved:
+   off = pi * 8
+   if pi + 1 < g.n_saved: g.a.stp_off(19 + pi, 20 + pi, 31, off as int) else: g.a.str_uoff(19 + pi, 31, 8, off)
+   pi += 2
+  return
  fsz = pool.align_u(g.n_saved, 2) * 8 + 16
  g.a.stp_pre(29, 30, 31, 0 - (fsz as int))
  pi = 0
@@ -17,6 +27,15 @@ begin_compact_frame(g *AGen) uses alloc:
 
 /// Emits the matching compact SP-relative epilogue register restores + SP pop (without `ret`).
 emit_compact_epilog(g *AGen) uses alloc:
+ if (g.leaf_mask & 8192) != 0 && g.n_saved > 0:
+  fsz = pool.align_u(g.n_saved, 2) * 8
+  if g.n_saved == 1 { g.a.emit(0xf84107f3); return }
+  pi = 2
+  while pi < g.n_saved:
+   off = pi * 8
+   if pi + 1 < g.n_saved: g.a.ldp_off(19 + pi, 20 + pi, 31, off as int) else: g.a.ldr_uoff(19 + pi, 31, 8, off)
+   pi += 2
+  g.a.ldp_post(19, 20, 31, fsz as int); return
  fsz = pool.align_u(g.n_saved, 2) * 8 + 16
  pi = 0
  while pi < g.n_saved:
@@ -25,6 +44,13 @@ emit_compact_epilog(g *AGen) uses alloc:
   else: g.a.ldr_uoff(19 + pi, 31, 8, off)
   pi += 2
  g.a.ldp_post(29, 30, 31, fsz as int)
+
+/// Flushes buffered early-return branches to a single shared epilogue at the end of a function.
+flush_epilog(g *AGen) uses alloc mem:
+ if !g.shared_ep || g.ep_brs.len == 0 || g.bail_fp: return
+ if g.ep_brs[g.ep_brs.len - 1] + 1 == g.a.words.len { g.a.words.len--; g.ep_brs.len--; if g.a.no_retarget > g.a.words.len { g.a.no_retarget = g.a.words.len } }
+ ep = g.a.pos(); if g.ep_brs.len > 0 { g.a.no_retarget = ep; for i..g.ep_brs.len: g.a.patch_b_here(g.ep_brs[i]); g.ep_brs.clear() }
+ emit_epilog_pop(g); g.a.ret()
 
 /// Patches prologue `sub sp, sp, #fsz` and all epilogue `add sp, sp, #fsz` for positive-FP frames.
 patch_pos_frame(g *AGen, p uint) uses alloc mem:
@@ -166,6 +192,7 @@ try_emit_field_addr(g *AGen, eid uint) bool uses alloc mem:
  if fc.kind == 1 { br = self_base(g, 0); g.a.add_sub_const(0, br, fc.off, 16, false); return true }
  if fc.kind == 2:
   if is_sp_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
+  if is_ptr_param(g, fc.base) { pl = g.sp_ptr[fc.base]; br = g.loc_reg[pl]; if br == 0 { ld64_fp(g, 0, g.loc_off[pl]) }; g.a.add_sub_const(0, br, fc.off, 16, false); return true }
   fp_addr(g, 0, g.loc_off[fc.base] + fc.off); return true
  if fc.kind == 3:
   pr = pinned_read(g, fc.base)
@@ -182,6 +209,7 @@ try_load_field_to(g *AGen, eid, rd, ty uint) bool uses alloc mem:
  if fc.kind == 0: return false
  if fc.kind == 2:
   if is_sp_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
+  if is_ptr_param(g, fc.base) { if !_uoff_ok(sz, fc.off) { return false }; pl = g.sp_ptr[fc.base]; br = g.loc_reg[pl]; if br == 0 { ld64_fp(g, 16, g.loc_off[pl]); br = 16 }; _ld_uoff_sc(g, rd, br, fc.off, ty); return true }
   ld_fp_scalar(g, rd, g.loc_off[fc.base] + fc.off, ty); return true
  if !_uoff_ok(sz, fc.off): return false
  if fc.kind == 1 { br = self_base(g, 16); _ld_uoff_sc(g, rd, br, fc.off, ty); return true }
@@ -206,7 +234,7 @@ try_field_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:
  fc = fold_field(g.sm, st.a)
  if fc.kind == 0: return false
  if fc.kind == 2:
-  if is_sp_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
+  if is_sp_param(g, fc.base) || is_ptr_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
   lo = g.loc_off[fc.base] + fc.off
   if small_imm(g.sm, st.c) == 0 { st_fp_scalar(g, 31, lo, tt); return true }
   vr = pinned_read(g, st.c)
@@ -243,7 +271,7 @@ try_field_incdec(g *AGen, st Stmt, tt uint) bool uses alloc mem:
  fc = fold_field(g.sm, st.a)
  if fc.kind == 0: return false
  if fc.kind == 2:
-  if is_sp_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
+  if is_sp_param(g, fc.base) || is_ptr_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
   lo = g.loc_off[fc.base] + fc.off
   ld_fp_scalar(g, 1, lo, tt)
   if st.flag: g.a.add_imm(1, 1, 1) else: g.a.sub_imm(1, 1, 1)
@@ -259,6 +287,7 @@ try_field_incdec(g *AGen, st Stmt, tt uint) bool uses alloc mem:
 
 _pin_fld_base(g *AGen, fc FldChain) uint:
  if fc.kind == 1: return g.self_reg
+ if fc.kind == 2 && is_ptr_param(g, fc.base): return g.loc_reg[g.sp_ptr[fc.base]]
  if fc.kind == 3: return pinned_read(g, fc.base)
  0
 
@@ -365,13 +394,14 @@ emit_copy_fp_fp(g *AGen, dst_off, src_off, n uint) uses alloc:
 /// Writes `return none`, `return ""`, `return Struct{}`, or `return local` directly to `sret` without a temp slot.
 try_ret_agg(g *AGen, eid uint) bool uses alloc mem:
  f = g.sm.fns[g.cur_fn]; sm = g.sm
- if f.ens_n != 0 || g.clean.len != 0 || f.ret_lid != NO || f.ret == tys.T_VOID || is_scalar(sm, f.ret): return false
+ if f.ens_n != 0 || g.clean.len != 0 || f.ret_lid != NO || !fn_has_sret(sm, f.ret, f.fallible): return false
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; sz = sm.ty_size(f.ret)
  if ex.kind == EK_NONE || (ex.kind == EK_STRUCT && ei.ty == f.ret && ex.c == 0):
   ld_sret(g, 0); emit_zero(g, 0, sz)
   if sz > 128: ld_sret(g, 0)
   if f.fallible: g.a.movz(1, 0, 0)
   emit_epilog(g); return true
+ if ex.kind == EK_STRUCT && ei.ty == f.ret && a64_opt5.try_ret_struct(g, eid): return true
  if ex.kind == EK_STR && ei.ty == f.ret:
   ld_sret(g, 0); ro = intern_ro(g, ex.s); a64_rt.emit_ro_addr(&g.a, 1, ro)
   if ex.s.len == 0: g.a.stp_off(1, 31, 0, 0 as int)
@@ -380,7 +410,7 @@ try_ret_agg(g *AGen, eid uint) bool uses alloc mem:
   emit_epilog(g); return true
  if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL && ei.ty == f.ret && !is_sp_param(g, ei.r1):
   sr = if g.sret_reg != 0: g.sret_reg else { ld64_fp(g, 14, g.sret_off); 14 }
-  emit_copy_fp_src(g, sr, g.loc_off[ei.r1], sz)
+  if is_ptr_param(g, ei.r1) { pl = g.sp_ptr[ei.r1]; pr = g.loc_reg[pl]; if pr == 0 { ld64_fp(g, 15, g.loc_off[pl]); pr = 15 }; emit_copy(g, sr, pr, sz) } else { emit_copy_fp_src(g, sr, g.loc_off[ei.r1], sz) }
   if sz > 128: ld_sret(g, 0) elif sr != 0: g.a.mov_reg(0, sr)
   if f.fallible: g.a.movz(1, 0, 0)
   emit_epilog(g); return true
@@ -394,7 +424,8 @@ try_fast_agg_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:
  if ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL:
   lid = aei.r1
   if ck == EK_IDENT && cei.rk == tys.RK_LOCAL && cei.ty == tt && !is_sp_param(g, cei.r1):
-   emit_copy_fp_fp(g, g.loc_off[lid], g.loc_off[cei.r1], sz); return true
+   if is_ptr_param(g, cei.r1) { pl = g.sp_ptr[cei.r1]; pr = g.loc_reg[pl]; if pr == 0 { ld64_fp(g, 15, g.loc_off[pl]); pr = 15 }; emit_copy_fp_dst(g, g.loc_off[lid], pr, sz) } else { emit_copy_fp_fp(g, g.loc_off[lid], g.loc_off[cei.r1], sz) }
+   return true
   if ck == EK_STR || ck == EK_NONE || ck == EK_STRUCT || ck == EK_ARRAY || (ck == EK_IDENT && (cei.rk == tys.RK_GLOBAL || cei.rk == tys.RK_SELF_FIELD || cei.rk == tys.RK_CONST_ARR) && cei.ty == tt):
    a64_expr.emit_coerce(g, st.c, tt, g.loc_off[lid]); return true
  if ck == EK_STR && cei.ty == tt:
@@ -405,7 +436,8 @@ try_fast_agg_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:
   return true
  if ck == EK_NONE:
   a64_expr.emit_addr(g, st.a); emit_zero(g, 0, sz); return true
- if ck == EK_IDENT && cei.rk == tys.RK_LOCAL && cei.ty == tt && sz <= 32 && !is_sp_param(g, cei.r1):
+ if ck == EK_IDENT && cei.rk == tys.RK_LOCAL && cei.ty == tt && !is_sp_param(g, cei.r1):
+  if is_ptr_param(g, cei.r1) { a64_expr.emit_addr(g, st.a); pl = g.sp_ptr[cei.r1]; sr = g.loc_reg[pl]; if sr == 0 { ld64_fp(g, 15, g.loc_off[pl]); sr = 15 }; emit_copy(g, 0, sr, sz); return true }
   fc = fold_field(sm, st.a); soff = g.loc_off[cei.r1]
   if sz == 16 && (fc.kind == 1 || fc.kind == 3) && fc.off <= 504 && (fc.off & 7) == 0 && soff + 16 <= 512 && (soff & 7) == 0:
    br = if fc.kind == 1: self_base(g, 0) else: pinned_read(g, fc.base)

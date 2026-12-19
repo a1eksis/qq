@@ -5,6 +5,12 @@ struct CVal: ok bool, ty, val uint, ftxt str, is_fl bool
 
 _cbad() CVal: CVal{ok=false ty=T_ERR val=0 ftxt="" is_fl=false}
 
+_umulh_u64(a, b uint) uint:
+ al = a & 0xffffffff; ah = a >> 32; bl = b & 0xffffffff; bh = b >> 32
+ ll = al * bl; lh = al * bh; hl = ah * bl; hh = ah * bh
+ mid = (ll >> 32) + (lh & 0xffffffff) + (hl & 0xffffffff)
+ hh + (lh >> 32) + (hl >> 32) + (mid >> 32)
+
 parse_f64(s str) f64:
  if v=json_ext.parse_f64_str(s): return v
  if s.len>0&&s[0]=='-': -1e308*10.0 else: 1e308*10.0
@@ -125,12 +131,17 @@ eval_const(sm *Sema, mi uint, eid uint, rep bool) CVal uses alloc mem io:
    if ci.ready: return CVal{ok=true ty=ci.ty val=ci.val ftxt=ci.ftxt is_fl=ci.is_float}
   return _cbad()
  if k == EK_FIELD: return _eval_const_field(sm, mi, ex, rep)
- if k == EK_CALL && ex.ival == 1 && ex.c == 0:
+ if k == EK_CALL && ex.c == 0:
   ce = sm.ctx.exprs[ex.a]
-  if ce.kind == EK_IDENT && (ce.s == "sizeof" || ce.s == "alignof"):
-   t = _const_ty_of(sm, mi, sm.ctx.cargs[ex.d].val, rep)
-   if t != NO:
-    return CVal{ok=true ty=T_U64 val=if ce.s == "sizeof": sm.ty_size(t) else: sm.ty_align(t) ftxt="" is_fl=false}
+  if ce.kind == EK_IDENT:
+   if ex.ival == 1 && (ce.s == "sizeof" || ce.s == "alignof") && sm.ctx.cargs[ex.d].name.len == 0:
+    t = _const_ty_of(sm, mi, sm.ctx.cargs[ex.d].val, rep)
+    if t != NO:
+     return CVal{ok=true ty=T_U64 val=if ce.s == "sizeof": sm.ty_size(t) else: sm.ty_align(t) ftxt="" is_fl=false}
+   elif ex.ival == 2 && ce.s == "umulh" && sm.ctx.cargs[ex.d].name.len == 0 && sm.ctx.cargs[ex.d + 1].name.len == 0:
+    a = eval_const(sm, mi, sm.ctx.cargs[ex.d].val, rep); b = eval_const(sm, mi, sm.ctx.cargs[ex.d + 1].val, rep)
+    if a.ok && b.ok && !a.is_fl && !b.is_fl && sm.is_int(a.ty) && !sm.is_signed(a.ty) && sm.is_int(b.ty) && !sm.is_signed(b.ty):
+     return CVal{ok=true ty=T_U64 val=_umulh_u64(a.val, b.val) ftxt="" is_fl=false}
   return _cbad()
  if k == EK_UNARY:
   iv = eval_const(sm, mi, ex.b, rep)
@@ -205,52 +216,42 @@ _step_const_array(sm *Sema, mi uint, dl Decl, mk str, rep bool) bool uses alloc 
  if vex.b != want:
   if rep: err_code(ctx, "E116", dl.file, dl.line, dl.col, "const array length mismatch")
   return false
- // A table of literal scalars is already final once its length is validated.
- if rep && sm.const_arr_map.has(mk):
-  literal = true
-  for i..want:
-   k = ctx.exprs[ctx.ids[vex.a + i]].kind
-   if k != EK_INT && k != EK_FLOAT && k != EK_BOOL && k != EK_CHAR { literal = false; break }
-  if literal: return false
- esz = sm.ty_size(et)
- tmp = vec.with_cap<byte>(want * esz)
+ // Inference needs the length. Delay emitting bytes until types and
+ // constants have settled, but don't publish a self-dependent table.
+ esz = sm.ty_size(et); bs = sm.const_bytes.len
+ if rep: sm.const_bytes.reserve(want * esz)
  ok = true
  for i..want:
   el_id = ctx.ids[vex.a + i]; elex = ctx.exprs[el_id]
+  if !rep && (elex.kind == EK_INT || elex.kind == EK_FLOAT || elex.kind == EK_BOOL || elex.kind == EK_CHAR): continue
   cv = eval_const(sm, mi, el_id, rep)
   if !cv.ok:
    if rep: err_code(ctx, "E124", elex.file, elex.line, elex.col, "const array element is not constant")
    ok = false; break
+  if !rep: continue
   if ek == K_BOOL:
    if cv.ty != T_BOOL:
-    if rep: err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element type mismatch (expected bool)")
+    err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element type mismatch (expected bool)")
     ok = false; break
-   tmp.push(if cv.val != 0: 1 as byte else: 0 as byte)
+   sm.const_bytes.push(if cv.val != 0: 1 as byte else: 0 as byte)
   elif ek == K_FLOAT:
    if !cv.is_fl:
-    if rep: err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element type mismatch (expected float)")
+    err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element type mismatch (expected float)")
     ok = false; break
-   _push_le(&tmp, interp_expr.eval_cast_scalar(sm, cv.val, cv.ty, et), esz)
+   _push_le(&sm.const_bytes, interp_expr.eval_cast_scalar(sm, cv.val, cv.ty, et), esz)
   else:
    if cv.is_fl || cv.ty == T_BOOL:
-    if rep: err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element type mismatch (expected int)")
+    err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element type mismatch (expected int)")
     ok = false; break
    if !_check_int_lit_range(ctx, el_id, ety.a, ety.flag):
-    if rep: err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element out of range")
+    err_code(ctx, "E116", elex.file, elex.line, elex.col, "const array element out of range")
     ok = false; break
-   _push_le(&tmp, cv.val, esz)
- if !ok { tmp.close(); return false }
- // Array lengths are needed during inference, but embedded size and
- // alignment constants can change until the final reporting pass.
+   _push_le(&sm.const_bytes, cv.val, esz)
+ if !ok { sm.const_bytes.truncate(bs); return false }
+ bn = sm.const_bytes.len - bs
  if id = sm.const_arr_map.get(mk):
-  old = sm.const_arrs[id]
-  if old.byte_n == tmp.len:
-   for i..tmp.len: sm.const_bytes[old.byte_s + i] = tmp[i]
-  tmp.close()
+  sm.const_arrs[id].byte_s = bs; sm.const_arrs[id].byte_n = bn
   return false
- bs = sm.const_bytes.len; bn = tmp.len
- for i..bn: sm.const_bytes.push(tmp[i])
- tmp.close()
  id = sm.const_arrs.len
  aty = sm.mk_array(et, want)
  sm.const_arrs.push(ConstArrInfo{module=mi name=dl.name ty=aty elem_ty=et len=want align=sm.ty_align(et) byte_s=bs byte_n=bn is_priv=pool.is_priv(dl.name)})
@@ -264,32 +265,35 @@ step_consts(sm *Sema, rep bool) bool uses alloc mem io:
   for di..m.decl_n:
    dl = sm.ctx.decls[m.decl_s + di]
    if dl.kind != DK_CONST: continue
-   if dl.ty != NO && sm.ctx.tys[dl.ty].kind == TE_ARRAY:
-    if _step_const_array(sm, mi, dl, key_mi(&sm.ctx.sp, mi, dl.name), rep): chg = true
-    continue
-   kb byte[128]
-   cid = sm.const_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)) ?? NO
-   if cid == NO: continue
-   prev_e = sm.ctx.errs
-   cv = eval_const(sm, mi, dl.val, rep)
-   if !cv.ok:
-    if rep && sm.ctx.errs == prev_e:
-     if sm.ctx.exprs[dl.val].kind == EK_ARRAY:
-      err_code(sm.ctx, "E124", dl.file, dl.line, dl.col, join3(&sm.ctx.sp, "const array '", dl.name, "' requires explicit type T[N] or T[_]"))
-     else:
-      err_code(sm.ctx, "E124", dl.file, dl.line, dl.col, join3(&sm.ctx.sp, "cannot evaluate const '", dl.name, "'"))
-    continue
-   ct = if dl.ty != NO: mono.resolve_ty(sm, mi, dl.ty, 0, 0, dl.file, dl.line, dl.col, rep) else: cv.ty
-   if ct == T_ERR: continue
-   if safety_chk.const_disallowed_ty(sm, ct):
-    if rep: err_code(sm.ctx, "E116", dl.file, dl.line, dl.col, trust { join3(&sm.ctx.sp, "constant '", dl.name, "' must have a scalar type") })
-    continue
-   if ct != cv.ty: cv = _cast_const(sm, cv, ct)
-   cur = sm.consts[cid]
-   if !cur.ready || cur.val != cv.val || cur.ty != ct || cur.ftxt != cv.ftxt:
-    sm.consts[cid] = ConstInfo{ty=ct val=cv.val ftxt=cv.ftxt is_float=cv.is_fl is_priv=cur.is_priv ready=true}
-    chg = true
+   if step_const(sm, mi, dl, rep): chg = true
  chg
+
+step_const(sm *Sema, mi uint, dl Decl, rep bool) bool uses alloc mem io:
+ if dl.ty != NO && sm.ctx.tys[dl.ty].kind == TE_ARRAY:
+  return _step_const_array(sm, mi, dl, key_mi(&sm.ctx.sp, mi, dl.name), rep)
+ kb byte[128]
+ cid = sm.const_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)) ?? NO
+ if cid == NO: return false
+ prev_e = sm.ctx.errs
+ cv = eval_const(sm, mi, dl.val, rep)
+ if !cv.ok:
+  if rep && sm.ctx.errs == prev_e:
+   if sm.ctx.exprs[dl.val].kind == EK_ARRAY:
+    err_code(sm.ctx, "E124", dl.file, dl.line, dl.col, join3(&sm.ctx.sp, "const array '", dl.name, "' requires explicit type T[N] or T[_]"))
+   else:
+    err_code(sm.ctx, "E124", dl.file, dl.line, dl.col, join3(&sm.ctx.sp, "cannot evaluate const '", dl.name, "'"))
+  return false
+ ct = if dl.ty != NO: mono.resolve_ty(sm, mi, dl.ty, 0, 0, dl.file, dl.line, dl.col, rep) else: cv.ty
+ if ct == T_ERR: return false
+ if safety_chk.const_disallowed_ty(sm, ct):
+  if rep: err_code(sm.ctx, "E116", dl.file, dl.line, dl.col, trust { join3(&sm.ctx.sp, "constant '", dl.name, "' must have a scalar type") })
+  return false
+ if ct != cv.ty: cv = _cast_const(sm, cv, ct)
+ cur = sm.consts[cid]
+ if !cur.ready || cur.val != cv.val || cur.ty != ct || cur.ftxt != cv.ftxt:
+  sm.consts[cid] = ConstInfo{ty=ct val=cv.val ftxt=cv.ftxt is_float=cv.is_fl is_priv=cur.is_priv ready=true}
+  return true
+ false
 
 /// Returns true if `eid` refers to an immutable location (const, const array, `str`, or `const *`).
 is_const_lval(fc *chk.FnCtx, eid uint) bool:

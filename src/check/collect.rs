@@ -62,6 +62,8 @@ pub(super) struct Checker<'a> {
     pub expr_err: FxMap<ExprId, ErrSet>,
     pub expr_res: HashMap<ExprId, ExprRes>,
     pub call_arg_order: HashMap<ExprId, Vec<usize>>,
+    pub loop_break: bool,
+    pub forever_loops: FxSet<StmtId>,
     pub stmt_var_ty: HashMap<StmtId, TyId>,
     pub stmt_close: HashMap<StmtId, FnId>,
     pub stmt_with_key: HashMap<StmtId, (String, StructId)>,
@@ -105,6 +107,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         reported_cycles: FxSet::default(), reported_gen_sigs: FxSet::default(), mono_depth: 0, mono_limit_hit: false, fn_mono_depth: FxMap::default(), ty_mono_depth: FxMap::default(),
         expr_ty: Vec::new(), expr_has_err: Vec::new(), expr_err: FxMap::default(),
         expr_res: HashMap::new(), call_arg_order: HashMap::new(),
+        loop_break: false, forever_loops: FxSet::default(),
         stmt_var_ty: HashMap::new(), stmt_close: HashMap::new(), stmt_with_key: HashMap::new(), vtables: Vec::new(),
         vtable_map: FxMap::default(), expr_iface_box: HashMap::new(), docs: HashMap::new(),
         const_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
@@ -323,33 +326,10 @@ impl Checker<'_> {
         }
     }
 
-    fn resolve_types_and_consts(&mut self, arena: &Arena, modules: &[Module]) {
-        let max_iters = (modules.iter().map(|m| m.decls.len()).sum::<usize>() + 8).min(512);
-        let mut settled = false; let mut pending = None;
-        for pass in 0..max_iters {
-            let reverse = pass == 8;
-            let constants = self.step_consts(arena, modules, false);
-            let source = self.step_types(modules, false, reverse);
-            pending = source.or(pending);
-            let changed = constants | source.is_some() | self.step_mono_types_from(0, 0, false);
-            if !changed { settled = true; break; }
-            if reverse { self.check_type_cycles(); if !self.reported_cycles.is_empty() { break; } }
-        }
-        let _ = self.step_types(modules, true, false);
-        self.step_mono_types_from(0, 0, true);
-        self.step_consts(arena, modules, true);
-        self.check_type_cycles();
-        if !settled && !self.diags.has_errors() && let Some(span) = pending.or_else(|| self.struct_spans.first().or(self.enum_spans.first()).copied()) {
-            self.diags.error("E117", span, "type layout did not converge");
-        }
-    }
-
-    fn step_types(&mut self, modules: &[Module], report: bool, reverse: bool) -> Option<Span> {
+    pub(super) fn step_types(&mut self, modules: &[Module], report: bool) -> Option<Span> {
         let mut changed = None;
         for (mi, m) in modules.iter().enumerate() {
-            for j in 0..m.decls.len() {
-                let di = if reverse { m.decls.len() - j - 1 } else { j };
-                let d = &m.decls[di];
+            for (di, d) in m.decls.iter().enumerate() {
                 if self.is_dup(mi, di) { continue; }
                 match d {
                     Decl::Struct { name, type_params, fields, span, .. } if type_params.is_empty() => {
@@ -390,7 +370,8 @@ impl Checker<'_> {
         }
         let sz = if packed { off } else { align_up(off, max_align) };
         if report && (ovf || sz > MAX_TYPE_BYTES) {
-            let nm = self.types.structs[sid.0 as usize].name.clone();
+            let s = &self.types.structs[sid.0 as usize];
+            let nm = s.generic_origin.as_ref().map_or(&s.name, |(_, name, _)| name);
             self.diags.error("E117", self.struct_spans[sid.0 as usize], format!("struct '{nm}' exceeds maximum size of 1 GiB"));
         }
         let layout = Layout { size: if ovf || sz > MAX_TYPE_BYTES { 0 } else { sz }, align: max_align };
@@ -429,7 +410,8 @@ impl Checker<'_> {
         let align = if is_tagged { max_align.max(4) } else { 4 };
         let sz = if is_tagged { align_up(max_end, align) } else { 4 };
         if report && (ovf || sz > MAX_TYPE_BYTES) {
-            let nm = self.types.enums[eid.0 as usize].name.clone();
+            let e = &self.types.enums[eid.0 as usize];
+            let nm = e.generic_origin.as_ref().map_or(&e.name, |(_, name, _)| name);
             self.diags.error("E117", self.enum_spans[eid.0 as usize], format!("enum '{nm}' exceeds maximum size of 1 GiB"));
         }
         let layout = Layout { size: if ovf || sz > MAX_TYPE_BYTES { 4 } else { sz }, align };

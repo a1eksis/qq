@@ -381,8 +381,8 @@ emit_match_val(g *CGen, scrut, a_s, a_n uint, rk, rid uint, rty uint) uses alloc
   else:
    for j..ar.p_n { if j > 0: w(g, "||"); _emit_pat_cond(g, st, sty, ar.p_s + j) }
   w(g, "){\n")
-  for j..ar.p_n:
-   pi = g.sm.pinfo[ar.p_s + j]
+  if ar.p_n == 1:
+   pi = g.sm.pinfo[ar.p_s]
    if pi.b_n > 0 && !pi.is_const:
     for bi..pi.b_n:
      pb = g.sm.pbinds[pi.b_s + bi]
@@ -390,8 +390,35 @@ emit_match_val(g *CGen, scrut, a_s, a_n uint, rk, rid uint, rty uint) uses alloc
       w(g, cty(g, pb.ty)); wb(g, ' '); w_lv(g, pb.var_id); wb(g, '=')
       if g.sm.ty_size(pb.ty) == 0 { w(g, "{0};\n") }
       else { w_tm(g, st); w(g, ".u.v"); wu(g, pi.vid); w(g, ".f"); wu(g, bi); w(g, ";\n") }
+  elif ar.p_n > 1:
+   _emit_or_binds(g, st, ar)
   emit_block_val(g, ar.b_s, ar.b_n, rk, rid, rty); wb(g, '}')
  w(g, "\n}\n")
+
+_emit_or_binds(g *CGen, st uint, ar MatchArm):
+ pi0 = g.sm.pinfo[ar.p_s]; pt0 = g.sm.ctx.pats[ar.p_s]
+ if pi0.b_n == 0 || pi0.is_const: return
+ any_nz = false
+ for bi..pi0.b_n:
+  pb = g.sm.pbinds[pi0.b_s + bi]
+  if pb.var_id != NO:
+   w(g, cty(g, pb.ty)); wb(g, ' '); w_lv(g, pb.var_id); w(g, "={0};\n")
+   if g.sm.ty_size(pb.ty) > 0: any_nz = true
+ if !any_nz: return
+ first = true
+ for j..ar.p_n:
+  pij = g.sm.pinfo[ar.p_s + j]; ptj = g.sm.ctx.pats[ar.p_s + j]
+  if pij.is_const || pij.vid == NO: continue
+  if !first: w(g, "else ")
+  first = false
+  w(g, "if("); w_tm(g, st); w(g, ".tag=="); wu(g, pij.vid); w(g, "U){\n")
+  for bi..pi0.b_n:
+   pb = g.sm.pbinds[pi0.b_s + bi]
+   if pb.var_id == NO || g.sm.ty_size(pb.ty) == 0: continue
+   bj = bi
+   if j > 0 { bj = NO; nm = g.sm.ctx.strs[pt0.b_s + bi]; for k..ptj.b_n { if g.sm.ctx.strs[ptj.b_s + k] == nm { bj = k; break } } }
+   if bj != NO { w_lv(g, pb.var_id); wb(g, '='); w_tm(g, st); w(g, ".u.v"); wu(g, pij.vid); w(g, ".f"); wu(g, bj); w(g, ";\n") }
+  w(g, "}\n")
 
 _emit_pat_cond(g *CGen, st, sty, pid uint):
  pt = g.sm.ctx.pats[pid]; k = pt.kind

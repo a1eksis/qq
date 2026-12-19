@@ -9,6 +9,7 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 - `qq help CMD` lists flags. Presets accept the same flags and files as their expansions, including --json.
 - `qq serve [files...]` keeps the unchanged module prefix parsed across edits. Send one line per query (`c`, `s`, `x Name [-b N]`). Read one JSON line (ok, errors/err or out). EOF exits.
 - `qq m` = map --summary, `qq s` = sigs --no-deps --lines (parse only unless --layout), `qq x Name` = context --dense Name (definition, callees, refs). Add -b N to cap text at N UTF-8 bytes (min 4, ... marks omissions).
+- `qq s --json` includes generic declarations and `type_params`. Methods list receiver parameters first.
 - `qq c` = check --compact. Add --warn-leaks, --freestanding or --stack-limit N. --fix handles E104/E105 and E112 calls. Review JSON errors[].suggest ({p,s} byte replacement) for unique name corrections. --fix never applies suggestions.
 - `qq c --fix --dry-run --json` previews one pass. Apply `edits` in order, replacing UTF-8 bytes [p[0],p[1]) in file with s. `qq c --fix --atomic` rechecks in memory before replacing each file, with best-effort rollback on write failure.
 - `qq v` = verify --brief, `qq t` = test --fail-only, `qq d` = test --diff --fail-only. Filter with -k S. Example `qq d std/str.qq`. With --json, child logs go to stderr and unsupported interpreter tests count as skipped.
@@ -24,6 +25,7 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 - `Pt{=y x}` expands to `Pt{y=y x=x}`, `Pt{=y x=e}` sets x explicitly, `Pt{y x}` stays positional. Each field once (E108).
 - `f(b=g() a=h())` runs g then h. Positional args keep their index. Unknown or duplicate named args fail E121.
 - Trailing defaults must be constant. `scale(x,k=3) uint: x*k` accepts scale(2) or scale(2,4). Function pointers require all arguments.
+- `Box.Data(x)` infers `Box<T>` from a typed payload or expected result. Use `b Box<byte> = Box.Empty()` for a payload-free variant.
 - Types: byte(u8) half(u16) word(u32) uint(u64,default) i8 i16 i32 int(i64) f32 f64 bool void str bytes []T T[N] ?T *T (const *T) fn(A)R. Generics, tagged enums, structural iface (16B {data,vtbl}, &x coerces, no impl).
 
 ## Safety, Errors, Effects (no GC, no lifetimes)

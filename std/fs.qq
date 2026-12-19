@@ -26,7 +26,7 @@ struct Lines: raw str, items vec.Vec<str>
 Lines.close() uses alloc { trust { if raw.len>0&&raw.ptr as uint!=0: free(raw.ptr as *byte) }; raw=""; items.close() }
 
 _has_nul(s str) bool: if _=str.index_of_byte(s,0): true else: false
-_trim_slash(p str) str { e=p.len; while e>1&&p[e-1]=='/': e--; p[0..e] }
+_trim_slash(p str) str { e=p.len; while e>1&&p[e-1]=='/': e--; p[..e] }
 
 _write_fd_all(fd int,data str)!write uses io:
  sent=0
@@ -35,33 +35,20 @@ _write_fd_all(fd int,data str)!write uses io:
   if r<=0||(r as uint)>data.len-sent: fail write
   sent+=r as uint
 
+_open_mode(path str,flags,mode uint) File!open uses io:
+ !_has_nul(path) else open
+ fd=open_fd(path,flags,mode)
+ fd>=0 else open
+ File{=fd}
+
 /// Opens an existing file for reading.
-open(path str) File!open uses io:
- !_has_nul(path) else open
- fd=open_fd(path,0,0)
- fd>=0 else open
- File{fd=fd}
-
+open(path str) File!open uses io: _open_mode(path,0,0)?
 /// Creates or truncates a file for writing (mode `0644`).
-create(path str) File!open uses io:
- !_has_nul(path) else open
- fd=open_fd(path,1,0o644)
- fd>=0 else open
- File{fd=fd}
-
+create(path str) File!open uses io: _open_mode(path,1,0o644)?
 /// Opens a file for appending, creating it if absent (mode `0644`).
-open_append(path str) File!open uses io:
- !_has_nul(path) else open
- fd=open_fd(path,3,0o644)
- fd>=0 else open
- File{fd=fd}
-
+open_append(path str) File!open uses io: _open_mode(path,3,0o644)?
 /// Atomically creates a new file (`O_WRONLY|O_CREAT|O_EXCL`, mode `0600`), failing if it exists.
-create_excl(path str) File!open uses io:
- !_has_nul(path) else open
- fd=open_fd(path,4,0o600)
- fd>=0 else open
- File{fd=fd}
+create_excl(path str) File!open uses io: _open_mode(path,4,0o600)?
 
 /// Reads up to `buf.len` bytes into `buf` (`0` indicates EOF).
 File.read(buf bytes) uint!read uses io:
@@ -103,78 +90,68 @@ is_symlink(path str) bool uses io: path_kind(path)==PK_LINK
 
 /// Returns the byte length of `path`.
 size(path str) uint!io uses io:
- !_has_nul(path) else io
- fd=open_fd(path,0,0)
- fd>=0 else io
- sz=file_size(fd as uint)
- _=close_fd(fd as uint)
- sz>=0 else io
- sz as uint
+ use f=_open_mode(path,0,0) !open: fail io
+ f.size()?
 
 /// Streams an entire file (or pipe) into an owned `str.Buf` (supports `use b = fs.read_buf(p)?`).
 read_buf(path str) str.Buf!open|read uses io alloc:
- !_has_nul(path) else open
- fd=open_fd(path,0,0)
- fd>=0 else open
- sz=file_size(fd as uint)
+ use f=_open_mode(path,0,0)?
+ sz=file_size(f.fd as uint)
  b=if sz>0: str.buf_with_cap(sz as uint+1) else: str.buf_new()
  if sz>0:
   while true:
    if b.cap==b.len: b.reserve(4096)
    want=b.cap-b.len
-   r=trust { read_fd(fd as uint,(b.ptr as uint+b.len) as *byte,want) }
-   if r<0||(r as uint)>want { _=close_fd(fd as uint); b.close(); fail read }
+   r=trust { read_fd(f.fd as uint,(b.ptr as uint+b.len) as *byte,want) }
+   if r<0||(r as uint)>want { b.close(); fail read }
    if r==0: break
    trust { b.len+=r as uint }
-  _=close_fd(fd as uint); return b
+  return b
  tmp byte[4096]
  while true:
-  r=trust { read_fd(fd as uint,tmp.ptr,4096) }
-  if r<0||r>4096 { _=close_fd(fd as uint); b.close(); fail read }
+  r=trust { read_fd(f.fd as uint,tmp.ptr,4096) }
+  if r<0||r>4096 { b.close(); fail read }
   if r==0: break
-  b.push(tmp[0..(r as uint)] as str)
- _=close_fd(fd as uint)
+  b.push(tmp[..(r as uint)] as str)
  b
+
+_split_nul(raw str) vec.Vec<str> uses alloc:
+ names=vec.new<str>(); i=0
+ while i<raw.len:
+  st=i
+  while i<raw.len&&raw[i]!=0: i++
+  if i>st: names.push(raw[st..i])
+  if i<raw.len: i++
+ names
 
 /// Reads an entire file into a heap-allocated `str` (caller may `free(s.ptr as *byte)`).
 read_all(path str) str!open|read uses io alloc:
  b=read_buf(path)?
  b.reserve(1)
- out=trust { b.ptr[b.len]=0; pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[0..n] as str }
- b.close()
- out
+ out=trust { b.ptr[b.len]=0; pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
+ b.close(); out
 
 /// Reads a file into `Lines` (strips `\r\n` or `\n`, omitting trailing empty line).
 read_lines(path str) Lines!open|read uses io alloc:
  b=read_buf(path)?
  raw=""
- if b.len>0: raw=trust { pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[0..n] as str }
+ if b.len>0: raw=trust { pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
  b.close()
- items=vec.new<str>()
- i=0
+ items=vec.new<str>(); i=0
  while i<raw.len:
   end=if off=str.index_of_byte(raw[i..],'\n'): i+off else: raw.len
   items.push(if end>i&&raw[end-1]=='\r': raw[i..end-1] else: raw[i..end])
   i=end+1
- Lines{raw=raw items=items}
+ Lines{=raw items}
+
+_write_file(path,data str,flags uint)!open|write uses io:
+ use f=_open_mode(path,flags,0o644)?
+ _write_fd_all(f.fd,data)?
 
 /// Writes `data` to `path`, creating or truncating it.
-write_all(path str,data str)!open|write uses io:
- !_has_nul(path) else open
- fd=open_fd(path,1,0o644)
- fd>=0 else open
- ok=true; _write_fd_all(fd,data) !write: ok=false
- _=close_fd(fd as uint)
- ok else write
-
+write_all(path str,data str)!open|write uses io: _write_file(path,data,1)?
 /// Appends `data` to `path`, creating it if absent.
-append_all(path str,data str)!open|write uses io:
- !_has_nul(path) else open
- fd=open_fd(path,3,0o644)
- fd>=0 else open
- ok=true; _write_fd_all(fd,data) !write: ok=false
- _=close_fd(fd as uint)
- ok else write
+append_all(path str,data str)!open|write uses io: _write_file(path,data,3)?
 
 exists(path str) bool uses io: path.len>0&&!_has_nul(path)&&file_exists(path)
 remove(path str)!io uses io: !_has_nul(path)&&remove_file(path)==0 else io
@@ -185,23 +162,16 @@ remove_dir(path str)!io uses io: !_has_nul(path)&&sys_rmdir(path)==0 else io
 
 /// Resolves canonical absolute path (caller frees `s.ptr as *byte`).
 real_path(path str) str!io uses io alloc:
- if !_has_nul(path) { if s=sys_realpath(path): return s }
- fail io
+ !_has_nul(path) else io
+ s=sys_realpath(path) else io
+ s
 
 /// Lists directory entries (excluding `.` and `..`). Single heap allocation.
 list_dir(path str) DirList!io uses io alloc:
  !_has_nul(path) else io
- if raw=sys_read_dir(path):
-  names=vec.new<str>()
-  if raw.len==0 { trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }; return DirList{raw="" names=names} }
-  i=0
-  while i<raw.len:
-   st=i
-   while i<raw.len&&raw[i]!=0: i++
-   if i>st: names.push(raw[st..i])
-   if i<raw.len: i++
-  return DirList{raw=raw names=names}
- fail io
+ raw=sys_read_dir(path) else io
+ if raw.len==0 { trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }; return DirList{} }
+ DirList{=raw names=_split_nul(raw)}
 
 _mkdir_all_d(path str,depth uint)!io uses io:
  p=_trim_slash(path)
@@ -231,17 +201,12 @@ _remove_all_d(path str,depth uint)!io uses io alloc:
  k=sys_path_kind(path)
  if k==PK_MISSING: return
  if k!=PK_DIR { remove_file(path)==0 else io; return }
- d=list_dir(path)?
- err=false
+ use d=list_dir(path)?
  for i..d.names.len:
-  nm=d.names.get(i)
-  cb=str.buf_with_cap(if path.len>65536||nm.len>65536: 256 else: path.len+1+nm.len)
+  nm=d.names[i]
+  use cb=str.buf_with_cap(if path.len>65536||nm.len>65536: 256 else: path.len+1+nm.len)
   _push_join(&cb,path,nm)
-  _remove_all_d(cb.as_str(),depth+1) !_: err=true
-  cb.close()
-  if err: break
- d.close()
- if err: fail io
+  _remove_all_d(cb.as_str(),depth+1)?
  sys_rmdir(path)==0 else io
 
 /// Recursively removes `path` without ever following symlinks (depth capped at 128).
@@ -271,44 +236,42 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  if src==dst { if exec_bit { chmod_exec(dst)==0 else io }; return }
  dir=str.path_dir(dst)
  if dir.len>4032: fail io
- sfd=open_fd(src,0,0)
- if sfd<0: fail io
+ use sf=_open_mode(src,0,0) !open: fail io
  tbuf byte[4096]
  pid=sys_getpid()
  rnd byte[16]
  dfd=-1
  tlen=0
  for _i..16:
-  if (trust { sys_random(rnd.ptr,16) })!=0 { _=close_fd(sfd as uint); fail io }
+  if (trust { sys_random(rnd.ptr,16) })!=0: fail io
   trust { memcpy(tbuf.ptr,dir.ptr,dir.len) }
   pos=dir.len
   if dir[dir.len-1]!='/' { tbuf[pos]='/'; pos++ }
-  tbuf[pos]='.'; tbuf[pos+1]='q'; tbuf[pos+2]='q'; tbuf[pos+3]='c'; tbuf[pos+4]='p'; tbuf[pos+5]='.'; pos+=6
+  trust { memcpy((tbuf.ptr as uint+pos) as *byte,".qqcp.".ptr,6) }; pos+=6
   k=8
   while k>0 { k--; tbuf[pos]=_hex_n(pid>>(k*4)); pos++ }
   tbuf[pos]='.'; pos++
   for j..16 { v=rnd[j] as uint; tbuf[pos]=_hex_n(v>>4); tbuf[pos+1]=_hex_n(v); pos+=2 }
   tlen=pos
-  tp=tbuf[0..tlen] as str
+  tp=tbuf[..tlen] as str
   dfd=open_fd(tp,4,0o644)
   if dfd>=0: break
-  if sys_path_kind(tp)==PK_MISSING { _=close_fd(sfd as uint); fail io }
- if dfd<0 { _=close_fd(sfd as uint); fail io }
- tp=tbuf[0..tlen] as str
+  if sys_path_kind(tp)==PK_MISSING: fail io
+ if dfd<0: fail io
+ tp=tbuf[..tlen] as str
  buf byte[65536]
  ok=true
  while true:
-  r=trust { read_fd(sfd as uint,buf.ptr,65536) }
+  r=trust { read_fd(sf.fd as uint,buf.ptr,65536) }
   if r<0||r>65536 { ok=false; break }
   if r==0: break
-  _write_fd_all(dfd,buf[0..(r as uint)] as str) !write { ok=false; break }
- _=close_fd(sfd as uint)
+  _write_fd_all(dfd,buf[..(r as uint)] as str) !write { ok=false; break }
  if close_fd(dfd as uint)!=0||!ok { _=remove_file(tp); fail io }
  _publish(tp,dst,exec_bit)?
 
 _valid_prefix(p str) bool:
  if p==".."||p.len>128: return false
- for c in p { if c=='/'||c=='\\'||c==0: return false }
+ for c in p { if c in '/','\\',0: return false }
  true
 
 _push_rand_hex(b *str.Buf,nb uint)!io uses io alloc:
@@ -365,44 +328,32 @@ temp_dir_new(prefix str) str.Buf!io uses io alloc:
 walk_dir(root str) DirList!io uses io alloc:
  r=_trim_slash(root)
  if r.len==0||_has_nul(r)||sys_path_kind(r)!=PK_DIR: fail io
- pool=str.buf_new(); stk=str.buf_new(); cur=str.buf_new()
- offs=vec.new<uint>(); deps=vec.new<uint>()
+ pool=str.buf_new(); use stk=str.buf_new(); use cur=str.buf_new()
+ use offs=vec.new<uint>(); use deps=vec.new<uint>()
  offs.push(0); deps.push(0); stk.push(r)
- ok=true
  while offs.len>0:
   off=offs.pop() ?? 0
   dep=deps.pop() ?? 0
-  cur.clear(); cur.push(stk.as_str()[off..stk.len])
+  cur.clear(); cur.push(stk.as_str()[off..])
   stk.truncate(off)
   cs=cur.as_str()
   if dep>0 { pool.push(cs); pool.push_byte(0) }
   if dep<128&&sys_path_kind(cs)==PK_DIR:
-   dl=list_dir(cs) !io { ok=false; break }
+   use dl=list_dir(cs) !io { pool.close(); fail io }
    dl.names.sort_by(|a,b| str.cmp(*a,*b))
    i=dl.names.len
    while i>0:
-    i--; nm=dl.names.get(i)
-    offs.push(stk.len); deps.push(dep+1)
-    _push_join(&stk,cs,nm)
-   dl.close()
- stk.close(); cur.close(); offs.close(); deps.close()
- if !ok { pool.close(); fail io }
+    i--; offs.push(stk.len); deps.push(dep+1)
+    _push_join(&stk,cs,dl.names[i])
  raw=""
- if pool.len>0: raw=trust { pl=pool.len; pa=pool.ptr as uint; pool.ptr=0 as *byte; pool.len=0; pool.cap=0; (pa as const *byte)[0..pl] as str }
+ if pool.len>0: raw=trust { pl=pool.len; pa=pool.ptr as uint; pool.ptr=0 as *byte; pool.len=0; pool.cap=0; (pa as const *byte)[..pl] as str }
  pool.close()
- names=vec.new<str>()
- i=0
- while i<raw.len:
-  st=i
-  while i<raw.len&&raw[i]!=0: i++
-  if i>st: names.push(raw[st..i])
-  if i<raw.len: i++
- DirList{raw=raw names=names}
+ DirList{=raw names=_split_nul(raw)}
 
 test "fs read, write, File, atomic, temp, and walk_dir":
  use td=temp_dir_new("qq_fs_test_")?
  assert(is_dir(td.as_str()))
- pb=str.buf_new(); _push_join(&pb,td.as_str(),"f.txt")
+ use pb=str.buf_new(); _push_join(&pb,td.as_str(),"f.txt")
  p=pb.as_str()
  write_all(p,"hello world 123")?
  assert(exists(p)&&is_file(p)&&size(p)?==15)
@@ -413,53 +364,52 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  assert(got=="hello world 123!")
  trust { free(got.ptr as *byte) }
  // Streaming File + runtime double-close guard.
- fp=create(p)?
- assert(fp.write("ab")?==2)
- fp.write_all("cdef")?
- assert(fp.size()?==6)
- fp.close()
- fneg=File{fd=-1}; fneg.close()
+ if true:
+  use fp=create(p)?
+  assert(fp.write("ab")?==2)
+  fp.write_all("cdef")?
+  assert(fp.size()?==6)
+ use fneg=File{fd=-1}
  use fa=open_append(p)?
  fa.write_all("!")?
  use fr=open(p)?
  buf byte[16]
- n=fr.read(buf[0..16])?
- assert(n==7&&(buf[0..7] as str)=="abcdef!")
- assert(fr.read(buf[0..16])?==0)
+ n=fr.read(buf[..])?
+ assert(n==7&&(buf[..7] as str)=="abcdef!")
+ assert(fr.read(buf[..])?==0)
  // Atomic replace + create_excl (O_EXCL refuses existing file without truncating).
  write_atomic(p,"atomic-v2")?
- dup_ex=false; ex=create_excl(p) !open { dup_ex=true; File{fd=-1} }; ex.close(); assert(dup_ex)
+ dup_ex=false; use ex=create_excl(p) !open { dup_ex=true; File{fd=-1} }; assert(dup_ex)
  use b2=read_buf(p)?
  assert(b2.as_str()=="atomic-v2")
  // temp_file_path format & prefix validation.
  use tf=temp_file_path("qq_tf_")?
  assert(str.contains(tf.as_str(),"qq_tf_"))
  bad=false
- tb=temp_file_path("a/b") !io { bad=true; str.buf_new() }
- tb.close(); assert(bad)
+ use tb=temp_file_path("a/b") !io { bad=true; str.buf_new() }
+ assert(bad)
  // copy_file + mkdir_all + walk_dir deterministic order.
- sub=str.buf_new(); _push_join(&sub,td.as_str(),"a/b")
+ use sub=str.buf_new(); _push_join(&sub,td.as_str(),"a/b")
  mkdir_all(sub.as_str())?
- f1=str.buf_new(); _push_join(&f1,sub.as_str(),"y.txt")
- f2=str.buf_new(); _push_join(&f2,sub.as_str(),"x.txt")
+ use f1=str.buf_new(); _push_join(&f1,sub.as_str(),"y.txt")
+ use f2=str.buf_new(); _push_join(&f2,sub.as_str(),"x.txt")
  write_all(f1.as_str(),"copy-me")?
  copy_file(f1.as_str(),f2.as_str())?
  // Self-copy (exact path and aliased path) preserves content without truncation.
  copy_file(f1.as_str(),f1.as_str())?
- f1a=str.buf_new(); _push_join(&f1a,td.as_str(),"a/./b/y.txt")
+ use f1a=str.buf_new(); _push_join(&f1a,td.as_str(),"a/./b/y.txt")
  copy_file(f1.as_str(),f1a.as_str())?
- f1a.close()
  use bc1=read_buf(f1.as_str())?
  use bc2=read_buf(f2.as_str())?
  assert(bc1.as_str()=="copy-me"&&bc2.as_str()=="copy-me")
  // read_all on empty (0-size) file streams cleanly and returns freeable empty str.
- ef=str.buf_new(); _push_join(&ef,td.as_str(),"empty.txt")
+ use ef=str.buf_new(); _push_join(&ef,td.as_str(),"empty.txt")
  write_all(ef.as_str(),"")?
  er=read_all(ef.as_str())?
  assert(er=="")
  trust { free(er.ptr as *byte) }
  use eb=read_buf(ef.as_str())?; assert(eb.len==0)
- remove(ef.as_str())?; ef.close()
+ remove(ef.as_str())?
  // Edge cases: read_lines, NUL-byte rejection, mkdir_all(""/"/"/file/trailing-slash), empty & missing walk_dir/list_dir, bad copy_file.
  use lf=str.buf_new(); _push_join(&lf,td.as_str(),"lines.txt")
  write_all(lf.as_str(),"one\r\ntwo\nthree")?
@@ -481,8 +431,7 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  remove(lf.as_str())?; remove_all(ts.as_str())?
  use tr_p=str.buf_new(); _push_join(&tr_p,td.as_str(),"tr"); remove_all(tr_p.as_str())?
  use entries=walk_dir(td.as_str())?
- assert(entries.names.len==5&&str.ends_with(entries.names.get(0),"/a")&&str.ends_with(entries.names.get(1),"/a/b")&&str.ends_with(entries.names.get(2),"/a/b/x.txt")&&str.ends_with(entries.names.get(3),"/a/b/y.txt")&&str.ends_with(entries.names.get(4),"/f.txt"))
- f1.close(); f2.close(); sub.close(); pb.close()
+ assert(entries.names.len==5&&str.ends_with(entries.names[0],"/a")&&str.ends_with(entries.names[1],"/a/b")&&str.ends_with(entries.names[2],"/a/b/x.txt")&&str.ends_with(entries.names[3],"/a/b/y.txt")&&str.ends_with(entries.names[4],"/f.txt"))
  remove_all(td.as_str())?
  assert(!exists(td.as_str()))
  // Vec<str.Buf> regression check (explicit *T deref in std/vec.qq).

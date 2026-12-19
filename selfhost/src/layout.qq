@@ -1,21 +1,31 @@
 /// Resolve dependent layouts and reject recursive by-value types.
 import ast.*; import tys.*
 
-// Reverse long forward chains after the usual short fixed point. A bounded
-// pass count also covers cycles through array lengths and size constants.
+// Most files settle in a few scans. On long chains, evaluate dependencies
+// before consumers, then verify convergence with the normal checker.
 resolve(sm *Sema) uint uses alloc mem io:
- limit = sm.ctx.decls.len + 8; pending = 0
- if limit > 512: limit = 512
- for pass..limit:
-  source = coll.step_types(sm, false, pass == 8)
+ pending = 0; cyclic = false
+ for pass..sm.ctx.decls.len + 8:
+  source = coll.step_types(sm, false)
   chg = source != NO
   if chg: pending = source
   if coll.step_mono_types(sm, false): chg = true
   if coll.step_consts(sm, false): chg = true
-  if !chg || (pass == 8 && !valid(sm, NO, false)): return NO
+  if !chg: return NO
+  if pass == 3:
+   if !valid(sm, NO, false): return NO
+   cyclic = !_order(sm)
+  // A cycle through size or length can settle, but unbounded changes
+  // must not cause a fresh full-file scan per unrelated declaration.
+  if cyclic && pass >= 64: break
  pending
 
-struct Frame: node, field, variant uint
+struct Job: mi, idx, start, count uint
+struct Graph:
+ jobs Vec<Job>
+ names map.StrMap
+ refs, order Vec<uint>
+struct Frame: node, field, variant, extra uint
 
 _next(sm *Sema, f *Frame) uint:
  if f.node < sm.structs.len:
@@ -42,33 +52,142 @@ _report(sm *Sema, node uint, stack *Vec<Frame>) uses alloc mem io:
  d = sm.ctx.decls[idx]
  err_code(sm.ctx, "E117", d.file, d.line, d.col, pool.join3(&sm.ctx.sp, "recursive by-value type '", d.name, "'"))
 
-// Use an explicit DFS stack. Only arrays and optionals embed their element
-// by value. Pointers, slices and function signatures terminate a path.
-valid(sm *Sema, pending uint, report bool=true) bool uses alloc mem io:
- ns = sm.structs.len; n = ns + sm.enums.len
+// Only by-value fields prove a structural cycle. During scheduling we also
+// follow constant and length dependencies, which are ordering hints only.
+_walk(sm *Sema, g *Graph, report bool) bool uses alloc mem io:
+ ns = sm.structs.len; nt = ns + sm.enums.len
+ structural = g.jobs.len == 0
+ n = if structural: nt else: g.jobs.len
  color = vec.with_cap<byte>(n); for _i..n: color.push(0)
  stack = vec.new<Frame>(); ok = true
  for root..n:
-  if color[root] != 0 || (root < ns && sm.structs[root].module == NO): continue
+  if color[root] != 0 || (structural && root < ns && sm.structs[root].module == NO): continue
   color[root] = 1; stack.push(Frame{node=root})
   while stack.len > 0:
-   i = stack.len - 1
-   ty = _next(sm, &stack[i])
-   if ty == NO:
-    color[stack[i].node] = 2; stack.truncate(i)
+   i = stack.len - 1; node = stack[i].node; next = NO
+   ty = if node < nt: _next(sm, &stack[i]) else: NO
+   if ty != NO:
+    t = sm.tys[ty]
+    while t.kind == K_ARRAY || t.kind == K_OPT: t = sm.tys[t.a]
+    if t.kind != K_STRUCT && t.kind != K_ENUM: continue
+    next = if t.kind == K_STRUCT: t.a else: ns + t.a
+   elif !structural && stack[i].extra < g.jobs[node].count:
+    next = g.refs[g.jobs[node].start + stack[i].extra]
+    stack[i].extra++
+   else:
+    if !structural: g.order.push(node)
+    color[node] = 2; stack.truncate(i)
     continue
-   t = sm.tys[ty]
-   while t.kind == K_ARRAY || t.kind == K_OPT: t = sm.tys[t.a]
-   if t.kind != K_STRUCT && t.kind != K_ENUM: continue
-   next = if t.kind == K_STRUCT: t.a else: ns + t.a
    if color[next] == 0:
     color[next] = 1; stack.push(Frame{node=next})
    elif color[next] == 1:
     color[next] = 3; ok = false
     if report: _report(sm, next, &stack)
  stack.close(); color.close()
+ ok
+
+valid(sm *Sema, pending uint, report bool=true) bool uses alloc mem io:
+ g = Graph{}
+ ok = _walk(sm, &g, report)
  if pending != NO && sm.ctx.errs == 0:
   d = sm.ctx.decls[pending]
   err_code(sm.ctx, "E117", d.file, d.line, d.col, "type layout did not converge")
   return false
  ok
+
+// Include unresolved constants, especially tables whose elements need
+// another layout. The normal resolver remains responsible for diagnostics.
+_ref(sm *Sema, g *Graph, mi uint, name str) uses alloc mem:
+ kb byte[128]
+ key = pool.key_mi_buf(kb, mi, name, &sm.ctx.sp)
+ if id = g.names.get(key) { g.refs.push(id); return }
+ if sm.has_imp[mi] == 0: return
+ head = sm.sel_head.get(key) ?? NO
+ for which..2:
+  if which == 1: head = sm.glob_head[mi]
+  while head != NO:
+   nd = sm.imp_nodes[head]; head = nd.next
+   if id = g.names.get(pool.key_mi_buf(kb, nd.tmi, name, &sm.ctx.sp)) { g.refs.push(id); return }
+
+_lengths(sm *Sema, g *Graph, mi, tid uint) uses alloc mem:
+ te = sm.ctx.tys[tid]
+ if te.kind == TE_ARRAY && te.flag: _ref(sm, g, mi, te.s)
+ if te.kind == TE_ARRAY || te.kind == TE_OPT: _lengths(sm, g, mi, te.a)
+ elif te.kind == TE_TUPLE || te.kind == TE_GENERIC:
+  for i..te.b: _lengths(sm, g, mi, sm.ctx.ids[te.a + i])
+
+_const_deps(sm *Sema, g *Graph, mi, eid uint) uses alloc mem:
+ ex = sm.ctx.exprs[eid]
+ if ex.kind == EK_IDENT: _ref(sm, g, mi, ex.s)
+ elif ex.kind == EK_FIELD:
+  be = sm.ctx.exprs[ex.a]
+  if be.kind == EK_IDENT:
+   tmi = sm.lookup_mod(mi, be.s)
+   if tmi != NO: _ref(sm, g, tmi, ex.s)
+  _const_deps(sm, g, mi, ex.a)
+ elif ex.kind == EK_CAST || ex.kind == EK_UNARY: _const_deps(sm, g, mi, ex.b)
+ elif ex.kind == EK_BINARY:
+  _const_deps(sm, g, mi, ex.b); _const_deps(sm, g, mi, ex.c)
+ elif ex.kind == EK_CALL && ex.ival == 1: _const_deps(sm, g, mi, sm.ctx.cargs[ex.d].val)
+ elif ex.kind == EK_ARRAY:
+  for i..ex.b: _const_deps(sm, g, mi, sm.ctx.ids[ex.a + i])
+
+_deps(sm *Sema, g *Graph, j Job) uses alloc mem:
+ if j.mi == NO: return
+ d = sm.ctx.decls[j.idx]
+ if d.kind == DK_CONST:
+  if d.ty != NO: _lengths(sm, g, j.mi, d.ty)
+  _const_deps(sm, g, j.mi, d.val)
+ elif d.kind == DK_STRUCT:
+  for i..d.d: _lengths(sm, g, j.mi, sm.ctx.fields[d.c + i].ty)
+ elif d.kind == DK_ENUM:
+  for i..d.d:
+   v = sm.ctx.variants[d.c + i]
+   for k..v.f_n: _lengths(sm, g, j.mi, sm.ctx.fields[v.f_s + k].ty)
+
+_order(sm *Sema) bool uses alloc mem io:
+ ns = sm.structs.len
+ g = Graph{jobs=vec.new<Job>() names=map.str_new() refs=vec.new<uint>() order=vec.new<uint>()}
+ for i..ns:
+  s = sm.structs[i]
+  if !s.is_mono && s.module != NO: g.names.set(pool.key_mi(&sm.ctx.sp, s.module, s.name), i)
+  g.jobs.push(Job{mi=s.module idx=s.decl_idx})
+ for i..sm.enums.len:
+  e = sm.enums[i]
+  if !e.is_mono: g.names.set(pool.key_mi(&sm.ctx.sp, e.module, e.name), ns + i)
+  g.jobs.push(Job{mi=e.module idx=e.decl_idx})
+ for mi..sm.ctx.mods.len:
+  m = sm.ctx.mods[mi]
+  for di..m.decl_n:
+   d = sm.ctx.decls[m.decl_s + di]
+   if d.kind != DK_CONST: continue
+   g.names.set(pool.key_mi(&sm.ctx.sp, mi, d.name), g.jobs.len)
+   g.jobs.push(Job{mi=mi idx=m.decl_s + di})
+ for i..g.jobs.len:
+  start = g.refs.len
+  _deps(sm, &g, g.jobs[i])
+  g.jobs[i].start = start; g.jobs[i].count = g.refs.len - start
+ g.names.close()
+ acyclic = _walk(sm, &g, false)
+ g.refs.close()
+ prev = sm.mono_depth
+ for oi..g.order.len:
+  i = g.order[oi]; j = g.jobs[i]
+  if j.mi == NO:
+   s = sm.structs[i]
+   elems = vec.with_cap<uint>(s.f_n)
+   for k..s.f_n: elems.push(sm.sfields[s.f_s + k].ty)
+   _=lambda.intern_tuple(sm, elems)
+   continue
+  d = sm.ctx.decls[j.idx]
+  if d.kind == DK_CONST: _=consts.step_const(sm, j.mi, d, false)
+  elif d.kind == DK_STRUCT:
+   sm.mono_depth = sm.st_mdepth.get(i) ?? 0
+   _=mono.layout_struct(sm, i, j.mi, d.c, d.d, sm.structs[i].sub_s, d.b, d.file, false)
+  elif d.kind == DK_ENUM:
+   id = i - ns
+   sm.mono_depth = sm.en_mdepth.get(id) ?? 0
+   _=mono.layout_enum(sm, id, j.mi, d.c, d.d, sm.enums[id].sub_s, d.b, d.file, false)
+ sm.mono_depth = prev
+ g.order.close(); g.jobs.close()
+ acyclic

@@ -1,0 +1,231 @@
+/// Winsock 2.2 uses SOCKET values for TCP streams and listeners.
+/// Reserve bit 62 in qq's nonnegative descriptor space to distinguish sockets.
+import x64_asm.*; import x64_rt_linux.*; import x64_rt_win: intern_imp, k32
+_TAG = 1 << 62
+_START_FRAME = 32 + 408 // shadow space, Win64 WSADATA
+
+_ws(a *Asm, ws *Vec<str>, name str):
+ i = intern_imp(ws, name)
+ site = a.call_rip(); a.add_fix(FX_IAT_WS, site, i)
+
+/// Startup runs once, before any code can call a socket builtin.
+entry(a *Asm, imps, ws *Vec<str>) uint uses alloc:
+ if ws.len == 0: return prolog(a, 0, 0, 0, 0, 32)
+ p = prolog(a, 0, 0, 0, 0, _START_FRAME)
+ a.mov_ri64(RCX, 0x202); a.lea(RDX, RSP, 32 as int); _ws(a, ws, "WSAStartup")
+ a.test32_i(RAX, 0xffffffff); j_fail = a.jcc_rel32(CC_NE)
+ a.load(RAX, RSP, 32 as int, 2); a.cmp_i(RAX, 0x202 as int); j_ok = a.jcc_rel32(CC_E)
+ _ws(a, ws, "WSACleanup")
+ a.patch_here(j_fail); a.mov_ri64(RCX, 1); k32(a, imps, "ExitProcess"); a.ud2()
+ a.patch_here(j_ok)
+ p
+
+/// Preserve the requested exit code across the cleanup call.
+finish(a *Asm, imps, ws *Vec<str>) uses alloc:
+ if ws.len != 0:
+  a.store(RSP, 32 as int, RCX, 4); _ws(a, ws, "WSACleanup"); a.load(RCX, RSP, 32 as int, 4)
+ k32(a, imps, "ExitProcess"); a.ud2()
+
+// Jump on an ordinary handle. Otherwise leave the untagged SOCKET in RCX.
+_untag(a *Asm) uint:
+ a.mov_rr(R10, RCX); a.shr_i(R10, 62); a.cmp_i(R10, 1 as int); j_file = a.jcc_rel32(CC_NE)
+ a.shl_i(R10, 62); a.xor_(RCX, R10)
+ j_file
+
+/// Dispatch a tagged descriptor before the standard file path.
+io(a *Asm, ws *Vec<str>, name str) uint uses alloc:
+ if ws.len == 0: return ast.NO
+ j_file = _untag(a)
+ a.xor32(R9, R9); _ws(a, ws, name); a.movsx32(RAX, RAX)
+ j_done = a.jmp_rel32()
+ a.patch_here(j_file)
+ j_done
+
+_bad(a *Asm, j uint):
+ j_done = a.jmp_rel32()
+ a.patch_here(j); a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_done)
+
+// Reject an unrepresentable SOCKET without leaking it. INVALID_SOCKET is -1.
+_tag(a *Asm, ws *Vec<str>):
+ a.mov_ri64(R10, _TAG); a.cmp(RAX, R10); j_large = a.jcc_rel32(CC_AE)
+ a.or_(RAX, R10); j_done = a.jmp_rel32()
+ a.patch_here(j_large); a.cmp_i(RAX, -1); j_fail = a.jcc_rel32(CC_E)
+ a.mov_rr(RCX, RAX); _ws(a, ws, "closesocket"); a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_fail); a.patch_here(j_done)
+
+_accept(a *Asm, ws *Vec<str>) uint:
+ p = prolog(a, 0, 0, 0, 0, 32)
+ j_bad = _untag(a); a.xor32(RDX, RDX); a.xor32(R8, R8)
+ _ws(a, ws, "accept"); _tag(a, ws)
+ _bad(a, j_bad); epilog(a, 0, 0, 0, 0)
+ p
+
+_nonblock(a *Asm, ws *Vec<str>) uint:
+ p = prolog(a, 0, 0, 0, 0, 48)
+ j_bad = _untag(a); a.store(RSP, 32 as int, RDX, 4)
+ a.mov_ri64(RDX, 0x8004667e); a.lea(R8, RSP, 32 as int) // FIONBIO
+ _ws(a, ws, "ioctlsocket"); a.movsx32(RAX, RAX)
+ _bad(a, j_bad); epilog(a, 0, 0, 0, 0)
+ p
+
+_port(a *Asm, ws *Vec<str>) uint:
+ p = prolog(a, 0, 0, 0, 0, 64)
+ j_bad = _untag(a)
+ a.mov_ri64(RAX, 16); a.store(RSP, 48 as int, RAX, 4)
+ a.lea(RDX, RSP, 32 as int); a.lea(R8, RSP, 48 as int); _ws(a, ws, "getsockname")
+ a.test32_i(RAX, 0xffffffff); j_err = a.jcc_rel32(CC_NE)
+ a.load(RAX, RSP, 48 as int, 4); a.cmp_i(RAX, 16 as int); j_size = a.jcc_rel32(CC_NE)
+ a.load(RAX, RSP, 32 as int, 2); a.cmp_i(RAX, 2 as int); j_family = a.jcc_rel32(CC_NE)
+ a.load(RAX, RSP, 34 as int, 2); a.bswap32(RAX); a.shr_i(RAX, 16); j_done = a.jmp_rel32()
+ a.patch_here(j_bad); a.patch_here(j_err); a.patch_here(j_size); a.patch_here(j_family)
+ a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_done); epilog(a, 0, 0, 0, 0)
+ p
+
+// Resolve the first IPv4 stream address. The host in RBX lives until the caller
+// frees it. Keep the copied address in sockaddr_in on the stack across cleanup.
+_resolve(a *Asm, ws *Vec<str>):
+ a.xor32(RSI, RSI)
+ for i..7: a.store(RSP, (48 + i * 8) as int, RSI, 8) // ADDRINFOA and result pointer
+ a.mov_ri64(RAX, 2); a.store(RSP, 52 as int, RAX, 4) // AF_INET
+ a.mov_ri64(RAX, 1); a.store(RSP, 56 as int, RAX, 4) // SOCK_STREAM
+ a.mov_rr(RCX, RBX); a.xor32(RDX, RDX)
+ a.lea(R8, RSP, 48 as int); a.lea(R9, RSP, 96 as int); _ws(a, ws, "getaddrinfo")
+ a.test32_i(RAX, 0xffffffff); j_fail = a.jcc_rel32(CC_NE)
+ a.load(RCX, RSP, 96 as int, 8); a.test_(RCX, RCX); j_empty = a.jcc_rel32(CC_E)
+ a.load(RAX, RCX, 16 as int, 8); a.cmp_i(RAX, 16 as int); j_short = a.jcc_rel32(CC_B)
+ a.load(RAX, RCX, 32 as int, 8); a.test_(RAX, RAX); j_nil = a.jcc_rel32(CC_E)
+ a.load(RDX, RAX, 0 as int, 2); a.cmp_i(RDX, 2 as int); j_other = a.jcc_rel32(CC_NE)
+ a.load(RDX, RAX, 4 as int, 4); a.store(RSP, 36 as int, RDX, 4)
+ a.mov_ri64(RSI, 1)
+ a.patch_here(j_short); a.patch_here(j_nil); a.patch_here(j_other); _ws(a, ws, "freeaddrinfo")
+ a.patch_here(j_empty); a.patch_here(j_fail)
+
+_open(a *Asm, ws *Vec<str>, path_pos, free_pos uint, listen bool) uint:
+ p = prolog(a, 2, RBX, RSI, 0, if listen: 48 else: 104)
+ a.cmp_i(R8, 65535 as int); j_port = a.jcc_rel32(CC_A)
+ a.mov_ri64(RAX, 2); a.store(RSP, 32 as int, RAX, 8) // sockaddr_in, INADDR_ANY
+ a.xor32(RAX, RAX); a.store(RSP, 40 as int, RAX, 8)
+ a.bswap32(R8); a.shr_i(R8, 16); a.store(RSP, 34 as int, R8, 2)
+ j_any = 0
+ if listen { a.test_(RDX, RDX); j_any = a.jcc_rel32(CC_E) }
+ a.call_pos(path_pos); a.test_(RAX, RAX); j_host = a.jcc_rel32(CC_E)
+ a.mov_rr(RBX, RAX)
+ if listen:
+  a.mov_ri64(RCX, 2); a.mov_rr(RDX, RBX); a.lea(R8, RSP, 36 as int)
+  _ws(a, ws, "inet_pton"); a.mov_rr32(RSI, RAX)
+ else: _resolve(a, ws)
+ a.mov_rr(RCX, RBX); a.call_pos(free_pos)
+ a.cmp_i(RSI, 1 as int); j_resolve = a.jcc_rel32(CC_NE)
+ if listen: a.patch_here(j_any)
+ a.mov_ri64(RCX, 2); a.mov_ri64(RDX, 1); a.xor32(R8, R8); _ws(a, ws, "socket")
+ a.cmp_i(RAX, -1); j_socket = a.jcc_rel32(CC_E)
+ a.mov_rr(RBX, RAX); a.mov_rr(RCX, RBX); a.lea(RDX, RSP, 32 as int); a.mov_ri64(R8, 16)
+ _ws(a, ws, if listen: "bind" else: "connect")
+ a.test32_i(RAX, 0xffffffff); j_bind = a.jcc_rel32(CC_NE)
+ j_listen = 0
+ if listen:
+  a.mov_rr(RCX, RBX); a.mov_ri64(RDX, 128); _ws(a, ws, "listen")
+  a.test32_i(RAX, 0xffffffff); j_listen = a.jcc_rel32(CC_NE)
+ a.mov_rr(RAX, RBX); _tag(a, ws); j_done = a.jmp_rel32()
+ a.patch_here(j_bind)
+ if listen: a.patch_here(j_listen)
+ a.mov_rr(RCX, RBX); _ws(a, ws, "closesocket")
+ a.patch_here(j_port); a.patch_here(j_host); a.patch_here(j_resolve); a.patch_here(j_socket)
+ a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_done); epilog(a, 2, RBX, RSI, 0)
+ p
+
+// WSAPOLLFD is 16 bytes. Pack only sockets, ignoring negative descriptors
+// and reporting unsupported nonnegative handles as immediately ready errors.
+// R11 starts with the signed timeout, R9 advances through the packed array.
+_poll_in(a *Asm):
+ a.load(R11, RBP, 48 as int, 8) // Win64 argument five
+ a.mov_ri64(RAX, U64_MAX); a.cmp(R11, RAX); a.cmovcc(CC_L, R11, RAX)
+ a.mov_ri64(RAX, 0x7fffffff); a.cmp(R11, RAX); a.cmovcc(CC_G, R11, RAX)
+ a.load(RDX, RSP, 32 as int, 8); a.load(R8, RSP, 40 as int, 8)
+ a.mov_rr(R9, RBX); a.xor32(RAX, RAX)
+ a.test_(RSI, RSI); j_empty = a.jcc_rel32(CC_E)
+ lp = a.pos()
+ a.load_idx(RCX, RDX, RAX, 3, 0 as int, 8)
+ a.test_(RCX, RCX); j_skip = a.jcc_rel32(CC_S)
+ j_file = _untag(a)
+ a.store(R9, 0 as int, RCX, 8)
+ a.load_idx(RCX, R8, RAX, 3, 0 as int, 8); a.mov_rr(R10, RCX)
+ a.and_i(RCX, 1 as int); a.shl_i(RCX, 8) // POLLRDNORM
+ a.and_i(R10, 2 as int); a.shl_i(R10, 3) // POLLWRNORM
+ a.or_(RCX, R10); a.store(R9, 8 as int, RCX, 8)
+ a.add_i(R9, 16 as int); j_next = a.jmp_rel32()
+ a.patch_here(j_file); a.xor32(R11, R11)
+ a.patch_here(j_skip); a.patch_here(j_next)
+ a.add_i(RAX, 1 as int); a.cmp(RAX, RSI); a.jcc_pos(CC_B, lp)
+ a.patch_here(j_empty); a.mov_rr(RDX, R9); a.sub(RDX, RBX); a.shr_i(RDX, 4)
+
+_event(a *Asm, mask, flag uint):
+ a.test32_i(RCX, mask); j_no = a.jcc_rel32(CC_E)
+ a.or_i(R8, flag as int); a.patch_here(j_no)
+
+// Scatter results to the original indices and count descriptors with events.
+_poll_out(a *Asm):
+ a.load(RDX, RSP, 32 as int, 8); a.mov_rr(R9, RBX)
+ a.xor32(R11, R11); a.xor32(RAX, RAX)
+ lp = a.pos()
+ a.xor32(R8, R8); a.load_idx(RCX, RDX, RAX, 3, 0 as int, 8)
+ a.test_(RCX, RCX); j_skip = a.jcc_rel32(CC_S)
+ j_file = _untag(a)
+ a.load(RCX, R9, 10 as int, 2); a.add_i(R9, 16 as int)
+ _event(a, 0x300, 1); _event(a, 0x10, 2) // POLLIN, POLLOUT
+ _event(a, 5, 4); _event(a, 2, 8) // POLLERR | POLLNVAL, POLLHUP
+ j_next = a.jmp_rel32()
+ a.patch_here(j_file); a.mov_ri64(R8, 4)
+ a.patch_here(j_skip); a.patch_here(j_next)
+ a.store_idx(RDI, RAX, 3, 0 as int, R8, 8)
+ a.test_(R8, R8); j_none = a.jcc_rel32(CC_E)
+ a.add_i(R11, 1 as int); a.patch_here(j_none)
+ a.add_i(RAX, 1 as int); a.cmp(RAX, RSI); a.jcc_pos(CC_B, lp)
+ a.mov_rr(RAX, R11)
+
+_INLINE = 8
+_poll(a *Asm, imps, ws *Vec<str>, free_pos uint) uint:
+ p = prolog(a, 3, RBX, RSI, RDI, 48 + 16 * _INLINE)
+ a.cmp_i(R9, 268435456 as int); j_huge = a.jcc_rel32(CC_A)
+ a.store(RSP, 32 as int, RCX, 8); a.store(RSP, 40 as int, RDX, 8)
+ a.mov_rr(RDI, R8); a.mov_rr(RSI, R9); a.lea(RBX, RSP, 48 as int)
+ a.test_(RSI, RSI); j_empty = a.jcc_rel32(CC_E)
+ a.test_(RCX, RCX); j_fds = a.jcc_rel32(CC_E)
+ a.test_(RDX, RDX); j_ev = a.jcc_rel32(CC_E)
+ a.test_(R8, R8); j_rev = a.jcc_rel32(CC_E)
+ a.cmp_i(RSI, _INLINE as int); j_small = a.jcc_rel32(CC_BE)
+ k32(a, imps, "GetProcessHeap"); a.test_(RAX, RAX); j_heap = a.jcc_rel32(CC_E)
+ a.mov_rr(RCX, RAX); a.xor32(RDX, RDX); a.mov_rr(R8, RSI); a.shl_i(R8, 4)
+ k32(a, imps, "HeapAlloc"); a.test_(RAX, RAX); j_alloc = a.jcc_rel32(CC_E)
+ a.mov_rr(RBX, RAX)
+ a.patch_here(j_empty); a.patch_here(j_small); _poll_in(a)
+ a.test_(RDX, RDX); j_poll = a.jcc_rel32(CC_NE)
+ // WSAPoll requires at least one socket. Match poll's delay on an empty set.
+ a.test_(R11, R11); j_nowait = a.jcc_rel32(CC_E)
+ a.mov_rr(RCX, R11); k32(a, imps, "Sleep")
+ a.patch_here(j_nowait); a.xor32(RAX, RAX); a.test_(RSI, RSI)
+ j_zero = a.jcc_rel32(CC_E); j_none = a.jmp_rel32()
+ a.patch_here(j_poll)
+ a.mov_rr(RCX, RBX); a.mov_rr(R8, R11); _ws(a, ws, "WSAPoll")
+ a.movsx32(RAX, RAX); a.test_(RAX, RAX); j_err = a.jcc_rel32(CC_S)
+ a.patch_here(j_none); _poll_out(a)
+ a.patch_here(j_err)
+ a.cmp_i(RSI, _INLINE as int); j_done = a.jcc_rel32(CC_BE)
+ a.mov_rr(RDI, RAX); a.mov_rr(RCX, RBX); a.call_pos(free_pos); a.mov_rr(RAX, RDI)
+ j_exit = a.jmp_rel32()
+ a.patch_here(j_huge); a.patch_here(j_fds); a.patch_here(j_ev); a.patch_here(j_rev)
+ a.patch_here(j_heap); a.patch_here(j_alloc); a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_exit); a.patch_here(j_done); a.patch_here(j_zero)
+ epilog(a, 3, RBX, RSI, RDI)
+ p
+
+emit(a *Asm, imps, ws *Vec<str>, used, path_pos, free_pos uint, pos *Vec<uint>) uses alloc:
+ if rt_bit(used, RT_TCP_LISTEN): pos[RT_TCP_LISTEN] = _open(a, ws, path_pos, free_pos, true)
+ if rt_bit(used, RT_TCP_CONN): pos[RT_TCP_CONN] = _open(a, ws, path_pos, free_pos, false)
+ if rt_bit(used, RT_TCP_PORT): pos[RT_TCP_PORT] = _port(a, ws)
+ if rt_bit(used, RT_TCP_ACCEPT): pos[RT_TCP_ACCEPT] = _accept(a, ws)
+ if rt_bit(used, RT_FD_NB): pos[RT_FD_NB] = _nonblock(a, ws)
+ if rt_bit(used, RT_POLL): pos[RT_POLL] = _poll(a, imps, ws, free_pos)

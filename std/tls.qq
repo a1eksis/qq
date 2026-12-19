@@ -50,7 +50,7 @@ _sub_g(v half,on bool,seed word,slot *uint) half:
  if on&&is_grease(v) { g=_grease_at(seed,*slot); *slot=*slot+1; return g }
  v
 
-_empty_cfg(sni str) TlsConfig: TlsConfig{record_ver=0x0301 client_ver=0x0303 sni=sni versions=vec.new<half>() ciphers=vec.new<half>() ext_order=vec.new<half>() groups=vec.new<half>() sig_algs=vec.new<half>() key_share_groups=vec.new<half>() cert_comp=vec.new<half>() ec_formats=vec.new<byte>() psk_modes=vec.new<byte>() alpn=vec.new<str>() raw_exts=vec.new<RawExt>() raw_buf=str.buf_new() session_id_len=32 grease=false grease_seed=0 pad_to=0}
+_empty_cfg(sni str) TlsConfig: TlsConfig{=sni record_ver=0x0301 client_ver=0x0303 session_id_len=32}
 
 /// Returns a sane TLS 1.3 + 1.2 `ClientHello` config with standard AEAD suites.
 default_config(sni str) TlsConfig uses alloc:
@@ -79,7 +79,7 @@ TlsConfig.set_padding(target uint): pad_to=target
 
 TlsConfig.add_raw_ext(id half,data str) uses alloc:
  off=raw_buf.len; raw_buf.push(data)
- raw_exts.push(RawExt{id=id off=off len=data.len})
+ raw_exts.push(RawExt{=id off len=data.len})
 
 TlsConfig.close() uses alloc:
  versions.close(); ciphers.close(); ext_order.close(); groups.close(); sig_algs.close()
@@ -181,7 +181,7 @@ encode_client_hello(cfg *TlsConfig,random32,session_id,key_shares bytes) str.Buf
  gs=0; pad_pos=0xffff_ffff
  for i..cfg.ext_order.len:
   eid=cfg.ext_order[i]
-  if eid==(EXT_PADDING as half) { pad_pos=eb.len; continue }
+  if eid==EXT_PADDING { pad_pos=eb.len; continue }
   if !_emit_ext(cfg,eid,key_shares,&gs,&eb): fail badtls
  base_body=2+32+1+session_id.len+2+cfg.ciphers.len*2+2+2; cur_hs=4+base_body+eb.len
  if cfg.pad_to>cur_hs&&cfg.pad_to-cur_hs>=4:
@@ -246,7 +246,7 @@ struct ServerHello: version, cipher, selected_ver, key_share_group half, session
 
 /// Parses a TLS `ServerHello` record (or bare `0x02` handshake), rejecting truncation/malformed extensions.
 parse_server_hello(rec str) ServerHello!badtls uses alloc:
- b=if v=_unwrap_hs(rec,0x02): v else: fail badtls
+ b=_unwrap_hs(rec,0x02) else badtls
  if b.len<38: fail badtls
  sh=ServerHello{version=_ru16(b,0) as half is_hrr=b[2..34]=="\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"}
  o=34; sl=b[o] as uint; o++; if sl>32||b.len-o<sl+3: fail badtls
@@ -267,7 +267,7 @@ parse_server_hello(rec str) ServerHello!badtls uses alloc:
 
 /// Validates a TLS `Certificate` (`0x0b`) record/handshake (`tls13` selects RFC 8446 framing) and returns cert count.
 parse_cert_list(rec str,tls13 bool) uint!badtls:
- b=if v=_unwrap_hs(rec,0x0b): v else: fail badtls
+ b=_unwrap_hs(rec,0x0b) else badtls
  o=0; if tls13 { if b.len<1: fail badtls; cl=b[0] as uint; o=1; if cl>b.len-o: fail badtls; o+=cl }
  if b.len-o<3: fail badtls
  tot=((b[o] as uint)<<16)|_ru16(b,o+1); o+=3; if tot!=b.len-o: fail badtls
@@ -281,7 +281,7 @@ parse_cert_list(rec str,tls13 bool) uint!badtls:
 
 _parse_ch_inner(rec str,cfg *TlsConfig) bool uses alloc:
  if rec.len>=5&&rec[0]==0x16: cfg.record_ver=_ru16(rec,1) as half
- b=if v=_unwrap_hs(rec,0x01): v else: return false
+ b=_unwrap_hs(rec,0x01) else return false
  if b.len<35: return false
  cfg.client_ver=_ru16(b,0) as half; o=34; sl=b[o] as uint; o++
  if sl>32||sl>b.len-o: return false
@@ -335,7 +335,7 @@ _push_dec_list(b *str.Buf,v *vec.Vec<half>) uses alloc:
 /// Returns the JA3 fingerprint string (GREASE excluded).
 ja3_str(cfg *TlsConfig) str.Buf uses alloc:
  b=str.buf_new()
- b.push_u64(cfg.client_ver as uint); b.push_byte(',')
+ b.push(f"{cfg.client_ver},")
  _push_dec_list(&b,&cfg.ciphers); b.push_byte(',')
  _push_dec_list(&b,&cfg.ext_order); b.push_byte(',')
  _push_dec_list(&b,&cfg.groups); b.push_byte(',')
@@ -370,13 +370,11 @@ ja3_hash(cfg *TlsConfig) str.Buf uses alloc { use j=ja3_str(cfg); _md5_hex(j.as_
 _sort_h(v *vec.Vec<half>): v.sort_by(|a,b| (*a as int)-(*b as int))
 
 _push_hex4_csv(b *str.Buf,v *vec.Vec<half>,skip_sni_alpn bool) uint uses alloc:
- hx="0123456789abcdef"; cnt=0
+ cnt=0
  for x in v:
   if is_grease(x)||(skip_sni_alpn&&(x==0||x==16)): continue
   if cnt>0: b.push_byte(',')
-  u=x as uint
-  b.push_byte(hx[(u>>12)&15]); b.push_byte(hx[(u>>8)&15]); b.push_byte(hx[(u>>4)&15]); b.push_byte(hx[u&15])
-  cnt++
+  b.push(f"{x:04x}"); cnt++
  cnt
 
 _push_sha12(out *str.Buf,s str) uses alloc:
@@ -385,7 +383,7 @@ _push_sha12(out *str.Buf,s str) uses alloc:
  out.push(h.as_str()[..12])
 
 _is_alnum(c byte) bool: ('0'<=c<='9')||('A'<=c<='Z')||('a'<=c<='z')
-_push_d2(b *str.Buf,n uint) uses alloc { c=if n>99: 99 else: n; b.push_byte(('0' as uint+c/10) as byte); b.push_byte(('0' as uint+c%10) as byte) }
+_push_d2(b *str.Buf,n uint) uses alloc { c=if n>99: 99 else: n; b.push(f"{c:02}") }
 
 /// Returns the FoxIO JA4 fingerprint (`<t|q><ver><d|i><cc2><ec2><alpn2>_<b12>_<c12>`).
 ja4_str(cfg *TlsConfig,is_ip,is_quic bool) str.Buf uses alloc:
@@ -418,10 +416,10 @@ ja4_str(cfg *TlsConfig,is_ip,is_quic bool) str.Buf uses alloc:
   _push_sha12(&out,cb.as_str())
  out
 
-_tls_bad(s str) bool uses alloc { c=parse_client_hello(s) !badtls: return true; c.close(); false }
+_tls_bad(s str) bool uses alloc { use c=parse_client_hello(s) !badtls: return true; false }
 _sh_bad(s str) bool uses alloc { _=parse_server_hello(s) !badtls: return true; false }
 _cert_bad(s str,t13 bool) bool { _=parse_cert_list(s,t13) !badtls: return true; false }
-_enc_bad(cfg *TlsConfig,rnd,sid,ks bytes) bool uses alloc { w=encode_client_hello(cfg,rnd,sid,ks) !badtls: return true; w.close(); false }
+_enc_bad(cfg *TlsConfig,rnd,sid,ks bytes) bool uses alloc { use w=encode_client_hello(cfg,rnd,sid,ks) !badtls: return true; false }
 
 test "tls ClientHello, ServerHello, Alert, Cert, GREASE, JA3, JA4":
  use m0=_md5_hex(""); use m1=_md5_hex("abc")

@@ -6,34 +6,7 @@ FS_FORBID = 142 // EFF_ALLOC | EFF_IO | EFF_NET | EFF_SYNC
 
 is_std_mod(ctx *Ctx, mi uint) bool: mi < ctx.mods.len && ctx.mods[mi].is_std
 
-has_send_container(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
- if ty == NO || ty == T_ERR || has_u(seen, ty): return false
- seen.push(ty)
- if lambda.is_send_container(sm, ty): return true
- t = sm.tys[ty]; k = t.kind
- if k == K_PTR || k == K_OPT || k == K_SLICE || k == K_ARRAY: return has_send_container(sm, t.a, seen)
- if k == K_STRUCT:
-  si = sm.structs[t.a]
-  for i..si.f_n { if has_send_container(sm, sm.sfields[si.f_s + i].ty, seen) { return true } }
-  return false
- if k == K_ENUM:
-  ei = sm.enums[t.a]
-  for i..ei.v_n:
-   vi = sm.evars[ei.v_s + i]
-   for j..vi.f_n { if has_send_container(sm, sm.vfields[vi.f_s + j].ty, seen) { return true } }
- false
-
-init_ty_flags(sm *Sema) bool uses alloc mem:
- n = sm.tys.len; sm.ty_flags.clear(); sm.ty_flags.reserve(n); seen = vec.new<uint>(); hc = false; has_sc = false
- for mi..sm.ctx.mods.len { if lambda.is_par_mod(sm.ctx, mi) { hc = true; break } }
- for i..n { if lambda.is_send_container(sm, i) { has_sc = true; hc = true; break } }
- for i..n:
-  seen.len = 0; b byte = if is_escape_ty(sm, i, &seen): 1 else: 0
-  seen.len = 0; if contains_mut_ptr(sm, i, &seen): b = b | 2
-  seen.len = 0; if has_nonnull_default(sm, i, &seen): b = b | 4
-  if has_sc { seen.len = 0; if has_send_container(sm, i, &seen): b = b | 32 }
-  sm.ty_flags.push(b)
- seen.close(); hc
+init_ty_flags(sm *Sema) bool uses alloc mem: safety_flags.init(sm)
 
 std_short_name(ctx *Ctx, mi uint) str:
  if !is_std_mod(ctx, mi): return ""
@@ -280,46 +253,50 @@ _is_div_call(sm *Sema, id uint) bool:
  cei = sm.einfo[ex.a]
  cei.rk == RK_BUILTIN && (cei.r1 == BI_TRAP || cei.r1 == BI_EXIT)
 
-_expr_yields(sm *Sema, id uint) bool uses alloc:
- if id == NO || _is_div_call(sm, id): return true
+_if_exits(sm *Sema, id uint, value bool) bool:
+ ctx = sm.ctx; d = ctx.ifs[id]
+ if d.eb_n == 0 || !block_exits(sm, d.th_s, d.th_n, value) || !block_exits(sm, d.eb_s, d.eb_n, value): return false
+ for i..d.el_n:
+  el = ctx.elifs[d.el_s + i]
+  if !block_exits(sm, el.b_s, el.b_n, value): return false
+ true
+
+_match_exits(sm *Sema, scrut, start, count uint, value bool) bool:
+ ty = sm.einfo[scrut].ty
+ if ty == NO || !match_is_exhaustive(sm, ty, start, count): return false
+ for i..count:
+  ar = sm.ctx.arms[start + i]
+  if !block_exits(sm, ar.b_s, ar.b_n, value): return false
+ true
+
+_expr_exits(sm *Sema, id uint, value bool) bool:
+ if id == NO: return false
  ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
- if k == EK_IF:
-  d = ctx.ifs[ex.a]
-  if d.eb_n == 0 || !stmts_yield(sm, d.th_s, d.th_n) || !stmts_yield(sm, d.eb_s, d.eb_n): return false
-  for i..d.el_n { el = ctx.elifs[d.el_s + i]; if !stmts_yield(sm, el.b_s, el.b_n) { return false } }
-  return true
- if k == EK_MATCH:
-  st = sm.einfo[ex.a].ty
-  if st == NO || !match_is_exhaustive(sm, st, ex.b, ex.c): return false
-  for i..ex.c { ar = ctx.arms[ex.b + i]; if !stmts_yield(sm, ar.b_s, ar.b_n) { return false } }
-  return true
- if k == EK_TRUST: return stmts_yield(sm, ex.a, ex.b)
+ if k == EK_IF: return _if_exits(sm, ex.a, value)
+ if k == EK_MATCH: return _match_exits(sm, ex.a, ex.b, ex.c, value)
+ if k == EK_TRUST: return block_exits(sm, ex.a, ex.b, value)
  if k == EK_CATCH:
-  if !_expr_yields(sm, ex.a): return false
-  for i..ex.c { ca = ctx.carms[ex.b + i]; if !stmts_yield(sm, ca.b_s, ca.b_n) { return false } }
+  if !_expr_exits(sm, ex.a, value): return false
+  for i..ex.c:
+   ca = ctx.carms[ex.b + i]
+   if !block_exits(sm, ca.b_s, ca.b_n, value): return false
   return true
  t = sm.einfo[id].ty
- t != NO && t != T_VOID
+ (value && t != NO && t != T_VOID) || _is_div_call(sm, id)
 
-stmts_yield(sm *Sema, s, n uint) bool uses alloc:
- ctx = sm.ctx
- for i..n:
-  it = i + 1 == n; st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
-  if k == SK_RETURN || k == SK_FAIL: return true
-  if k == SK_EXPR && _is_div_call(sm, st.a): return true
-  if !it: continue
-  if k == SK_EXPR: return _expr_yields(sm, st.a)
-  if k == SK_IF:
-   d = ctx.ifs[st.a]
-   if d.eb_n == 0 || !stmts_yield(sm, d.th_s, d.th_n) || !stmts_yield(sm, d.eb_s, d.eb_n): return false
-   for j..d.el_n { el = ctx.elifs[d.el_s + j]; if !stmts_yield(sm, el.b_s, el.b_n) { return false } }
-   return true
-  if k == SK_MATCH:
-   sty = sm.einfo[st.a].ty
-   if sty == NO || !match_is_exhaustive(sm, sty, st.b, st.c): return false
-   for j..st.c { ar = ctx.arms[st.b + j]; if !stmts_yield(sm, ar.b_s, ar.b_n) { return false } }
-   return true
-  if k == SK_TRUST: return stmts_yield(sm, st.a, st.b)
+/// A value only counts in tail position. A prior unconditional exit also
+/// satisfies the block when the remaining statements are unreachable.
+block_exits(sm *Sema, s, n uint, value bool = false) bool uses alloc:
+ ctx = sm.ctx; i = n
+ while i > 0:
+  i--; tail = value && i + 1 == n
+  sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind
+  if k == SK_RETURN || k == SK_FAIL || k == SK_BREAK || k == SK_CONT: return true
+  if k == SK_WHILE && sm.sinfo[sid].flag: return true
+  if k == SK_EXPR && _expr_exits(sm, st.a, tail): return true
+  if k == SK_IF && _if_exits(sm, st.a, tail): return true
+  if k == SK_MATCH && _match_exits(sm, st.a, st.b, st.c, tail): return true
+  if k == SK_TRUST && block_exits(sm, st.a, st.b, tail): return true
  false
 
 merge_inf_ret_ca(fc *chk.FnCtx, vt, eid uint, is_ca bool, fi, ln, col uint) uses alloc mem io:

@@ -34,8 +34,8 @@ _join_al_path(sc *SCtx, start uint) str uses alloc:
   p[0..tot] as str
 
 collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
- sm = sc.sm; ctx = sm.ctx; smk = sc.c_segs.len; cur = id; d = 0
- while cur != NO && cur < ctx.exprs.len && d < 32:
+ sm = sc.sm; ctx = sm.ctx; smk = sc.c_segs.len; cur = id
+ while cur != NO && cur < ctx.exprs.len:
   ei = &sm.einfo[cur]; rk = ei.rk
   if rk == RK_SELF_FIELD:
    fnm = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].name
@@ -83,7 +83,6 @@ collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
    return
   elif k == EK_CAST: cur = ex.b
   else { break }
-  d++
  sc.c_segs.truncate(smk)
 
 push_keys(sc *SCtx, grp, id uint, is_mut bool, st *State, to_mut bool) uses alloc:
@@ -245,7 +244,7 @@ _arg_can_mut(sm *Sema, eid uint, pmut bool) bool:
   return !_is_no_mut(sm, cur, 0)
  true
 
-report_aliasing(sc *SCtx, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>, check_pairs bool, fi, ln, col uint) uses alloc mem io:
+report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>, check_pairs bool, fi, ln, col uint) uses alloc mem io:
  gn = sc.al_grps.len; mn = sc.al_muts.len; rn = sc.al_reads.len; an = sc.al_arena.len
  if gn == gm && mn == mm: return
  hit = NO
@@ -269,7 +268,7 @@ report_aliasing(sc *SCtx, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>,
    m = sc.al_muts[i]
    for j in gm..gn:
     a = sc.al_grps[j]
-    if m.grp != a.grp && m.rk == a.rk && _ap_overlap(sc, m.pid, a.pid) { hit = m.rk; break }
+    if m.grp != a.grp && m.rk == a.rk && _ap_overlap(sc, m.pid, a.pid) && !reserve.allows(sc, st, id, a.grp, m.grp) { hit = m.rk; break }
    if hit != NO: break
    for j in rm..rn:
     r = sc.al_reads[j]
@@ -299,7 +298,7 @@ check_sibling_list_aliasing(sc *SCtx, id uint, is_st bool, st *State) uses alloc
   push_arg_borrows(sc, i, e, em, st, false)
   if ek != EK_IDENT: safety_expr.collect_expr_muts(sc, i, e, st)
   _push_arena_own(sc, i, e, st)
- report_aliasing(sc, id, gm, mm, rm, am, 0, &slots, true, fi, ln, col)
+ report_aliasing(sc, st, id, gm, mm, rm, am, 0, &slots, true, fi, ln, col)
  sc.al_grps.truncate(gm); sc.al_muts.truncate(mm); sc.al_reads.truncate(rm); sc.al_arena.truncate(am); sc.al_paths.truncate(pm); slots.close()
 
 _unedged_vid(sc *SCtx, st *State, id uint) uint:
@@ -396,5 +395,5 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
    if ar_a && gg < 64: amask |= 1 << gg
    if ng > 64: slots.push(if ar_a: 1 else: 0)
    gg++
- report_aliasing(sc, id, gm, mm, rm, am, amask, &slots, true, fi, ln, col)
+ report_aliasing(sc, st, id, gm, mm, rm, am, amask, &slots, true, fi, ln, col)
  sc.al_grps.truncate(gm); sc.al_muts.truncate(mm); sc.al_reads.truncate(rm); sc.al_arena.truncate(am); sc.al_paths.truncate(pm); slots.close()

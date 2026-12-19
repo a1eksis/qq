@@ -140,7 +140,7 @@ pub enum RuntimeFn {
     // Portable filesystem & process helpers.
     PathKind, ReadDir, Rename, RemoveDir, RealPath, GetPid,
     // Portable ISA / bit-manipulation / OS CSPRNG / raw instruction builtins.
-    Crc32U8, Crc32U32, Crc32U64, Popcnt, Clz, Ctz, Bswap32, Bswap64, SysRandom, AsmU32, Sha256Block,
+    Crc32U8, Crc32U32, Crc32U64, Popcnt, Clz, Ctz, Bswap32, Bswap64, Umulh, SysRandom, AsmU32, Sha256Block,
 }
 
 impl RuntimeFn {
@@ -176,7 +176,7 @@ impl RuntimeFn {
             Self::Realloc | Self::FileExists | Self::RemoveFile | Self::Mkdir | Self::ChmodExec
             | Self::PrintStr | Self::EprintStr | Self::AtomicStore | Self::AtomicAdd | Self::AtomicSub
             | Self::AtomicXchg | Self::ThreadSpawn | Self::CondWait | Self::FdSetNonblock
-            | Self::PathKind | Self::RemoveDir | Self::Crc32U8 | Self::Crc32U32 | Self::Crc32U64 | Self::SysRandom | Self::Sha256Block => 2,
+            | Self::PathKind | Self::RemoveDir | Self::Crc32U8 | Self::Crc32U32 | Self::Crc32U64 | Self::Umulh | Self::SysRandom | Self::Sha256Block => 2,
             Self::WriteFd | Self::ReadFd | Self::RunProc | Self::Getenv | Self::AtomicCas
             | Self::TcpListen | Self::TcpConnect | Self::ReadDir | Self::RealPath => 3,
             Self::OpenFd | Self::Rename => 4,

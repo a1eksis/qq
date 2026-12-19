@@ -239,7 +239,7 @@ _is_pure_leaf(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool:
   return _is_pure_leaf(sm, ex.a, depth + 1, lim, nodes, allow_if)
  if k == EK_CALL:
   ci = sm.einfo[ex.a]
-  if ci.rk == RK_BUILTIN && ((ci.r1 >= BI_AT_LOAD && ci.r1 <= BI_AT_CAS) || (ci.r1 >= BI_POPCNT && ci.r1 <= BI_BSWAP64)):
+  if ci.rk == RK_BUILTIN && ((ci.r1 >= BI_AT_LOAD && ci.r1 <= BI_AT_CAS) || (ci.r1 >= BI_POPCNT && ci.r1 <= BI_BSWAP64) || ci.r1 == BI_UMULH):
    for i..ex.ival { if !_is_pure_leaf(sm, sm.ctx.cargs[ex.d + i].val, depth + 1, lim, nodes, allow_if): return false }
    return true
   return false
@@ -254,7 +254,7 @@ can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool) bool uses mem:
  if fid == cur_fn: return false
  f = sm.fns[fid]
  if (f.body_n != 1 && f.body_n != 2) || f.par_n > 4 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO: return false
- if f.ret == T_VOID || (!is_scalar(sm, f.ret) && (f.body_n != 1 || sm.ty_size(f.ret) > 16)): return false
+ if f.ret == T_VOID || is_reg_opt(sm, f.ret) || (!is_scalar(sm, f.ret) && (f.body_n != 1 || sm.ty_size(f.ret) > 16)): return false
  if is_m && f.recv == NO: return false
  for pi..f.par_n { if !is_scalar(sm, sm.fparams[f.par_s + pi].ty): return false }
  if f.body_n == 1:
@@ -342,6 +342,7 @@ try_inline_call(g *AGen, ex Expr, ei, ci ExprInfo, dst uint) bool uses alloc mem
    tl = alloc_tmp(g, 8, 8); st_fp_scalar(g, 0, tl, vt0)
    g.loc_reg[f.par_n] = 0; g.loc_off[f.par_n] = tl
  a64_expr.emit_coerce(g, be, f.ret, r_dst)
+ if !is_scalar(sm, f.ret) && dst == 0: fp_addr(g, 0, r_dst)
  _inl_pop(g, &sv)
  true
 

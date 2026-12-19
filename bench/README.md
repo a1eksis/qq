@@ -16,6 +16,7 @@ python3 bench/diff_fuzz.py --batches 1 --jobs 1
 - `QQ_STD=std ./bin/qq run bench/fuzz.qq -- 100` runs 100 seeded standard library checks.
 - Add `--bench` to either session script for latency measurements. Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js.
 - `python3 bench/repro_check.py --strict` compares artifacts across build environments. It uses `strings`, `bin/qq`, `bin/qq-a64` and `target/release/qqc`.
+- `python3 bench/x64_runtime.py` cross-builds Linux and Windows probes and executes them on matching hosts. Pass `--target x64-linux --runner PATH` to use an emulator. `validate_bins.py` inspects existing ELF, PE and raw files using `file` and a target-aware `objdump`.
 
 ## Performance
 

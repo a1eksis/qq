@@ -1,4 +1,4 @@
-/// Standalone Windows x86-64 PE32+ console executable linker (`KERNEL32.dll` + on-demand `bcrypt.dll`).
+/// Standalone Windows x86-64 PE32+ console executable linker with on-demand DLL imports.
 /// Emits fixed-base image (`0x140000000`, `RELOCS_STRIPPED`, `NX_COMPAT = 0x0100`) with
 /// overflow-checked 32-bit RVA/offset arithmetic.
 
@@ -22,7 +22,8 @@ _SCN_IDATA = 0xc0000040
 _SCN_BSS = 0xc0000080
 
 struct PeLayout:
- text_rva, ro_rva, data_rva, idata_rva, iat_rva, bc_iat_rva, text_off, ro_off, data_off, idata_off uint
+ text_rva, ro_rva, data_rva, idata_rva, iat_rva, bc_iat_rva, ws_iat_rva, text_off, ro_off, data_off, idata_off uint
+ im IdMet
 
 _u32(v uint) uint !overflow:
  v <= _U32_MAX else overflow
@@ -37,49 +38,54 @@ _align32(v, a uint) uint !overflow:
  rem = v % a
  if rem == 0: _u32(v)? else: _add32(v, a - rem)?
 
-struct IdMet: dir_sz, ilt_off, iat_off, iat_sz, bc_iat_off, dll0_off, dll1_off, hn_off, tot uint
+_DLL_COUNT = 3
+_dll(i uint) str:
+ if i == 0: "KERNEL32.dll" elif i == 1: "bcrypt.dll" else: "WS2_32.dll"
 
-_idata_metrics(imps, bc *Vec<str>) IdMet !overflow:
- nk = imps.len; nb = bc.len
- if nk == 0 && nb == 0:
-  return IdMet{dir_sz=0 ilt_off=0 iat_off=0 iat_sz=0 bc_iat_off=0 dll0_off=0 dll1_off=0 hn_off=0 tot=0}
- hk = nk > 0; hb = nb > 0
- ndll = (if hk: 1 else: 0) + (if hb: 1 else: 0)
- dir_sz = (ndll + 1) * 20
- ilt_off = _align32(dir_sz, 8)?
- tk = 0
- if hk:
-  nk <= (_U32_MAX / 8) - 1 else overflow
-  tk = (nk + 1) * 8
- tb = 0
- if hb:
-  nb <= (_U32_MAX / 8) - 1 else overflow
-  tb = (nb + 1) * 8
- iat_sz = _add32(tk, tb)?
- iat_off = _add32(ilt_off, iat_sz)?
- bc_iat_off = _add32(iat_off, tk)?
- cur = _add32(iat_off, iat_sz)?
- dll0_off = 0
- if hk { dll0_off = cur; cur = _align32(_add32(cur, 13)?, 2)? } // "KERNEL32.dll\0"
- dll1_off = 0
- if hb { dll1_off = cur; cur = _align32(_add32(cur, 11)?, 2)? } // "bcrypt.dll\0"
- hn_off = cur
- for i..nk:
-  nl = _u32(imps[i].len)?
-  cur = _align32(_add32(_add32(cur, 2)?, _add32(nl, 1)?)?, 2)?
- for i..nb:
-  nl = _u32(bc[i].len)?
-  cur = _align32(_add32(_add32(cur, 2)?, _add32(nl, 1)?)?, 2)?
- IdMet{dir_sz=dir_sz ilt_off=ilt_off iat_off=iat_off iat_sz=iat_sz bc_iat_off=bc_iat_off dll0_off=dll0_off dll1_off=dll1_off hn_off=hn_off tot=cur}
+struct Dlls: k32, bc, ws *Vec<str>
+
+Dlls._names(i uint) *Vec<str>:
+ if i == 0: k32 elif i == 1: bc else: ws
+
+struct IdMet:
+ dir_sz, ilt_off, iat_off, iat_sz, hn_off, tot uint
+ tab, dll uint[_DLL_COUNT]
+
+_idata_metrics(dlls *Dlls) IdMet !overflow:
+ im IdMet
+ for d.._DLL_COUNT:
+  names = dlls._names(d)
+  if names.len == 0: continue
+  names.len <= (_U32_MAX / 8) - 1 else overflow
+  im.tab[d] = im.iat_sz
+  im.iat_sz = _add32(im.iat_sz, (names.len + 1) * 8)?
+  im.dir_sz += 20
+ if im.dir_sz == 0: return im
+ im.dir_sz += 20
+ im.ilt_off = _align32(im.dir_sz, 8)?
+ im.iat_off = _add32(im.ilt_off, im.iat_sz)?
+ cur = _add32(im.iat_off, im.iat_sz)?
+ for d.._DLL_COUNT:
+  if dlls._names(d).len == 0: continue
+  im.dll[d] = cur
+  cur = _align32(_add32(cur, _dll(d).len + 1)?, 2)?
+ im.hn_off = cur
+ for d.._DLL_COUNT:
+  names = dlls._names(d)
+  for i..names.len:
+   cur = _align32(_add32(cur, _add32(names[i].len, 3)?)?, 2)?
+ im.tot = cur
+ im
 
 _hdr_sz(has_data, has_idata bool) uint:
  // 64 (DOS) + 4 (PE) + 20 (COFF) + 240 (Opt64) + nsects * 40
  ns = 3 + (if has_data: 1 else: 0) + (if has_idata: 1 else: 0)
  if ns <= 4: 0x200 else: 0x400
 
-compute_layout(text_len, ro_len, data_len, bss_len uint, imps, bc *Vec<str>) PeLayout !overflow:
+compute_layout(text_len, ro_len, data_len, bss_len uint, dlls *Dlls) PeLayout !overflow:
  has_data = data_len > 0
- has_idata = imps.len > 0 || bc.len > 0
+ im = _idata_metrics(dlls)?
+ has_idata = im.tot > 0
  hsz = _hdr_sz(has_data, has_idata)
  text_rva = SECT_ALIGN
  text_vsz = _u32(if text_len == 0: 1 else: text_len)?
@@ -102,13 +108,13 @@ compute_layout(text_len, ro_len, data_len, bss_len uint, imps, bc *Vec<str>) PeL
   prev_rva = _add32(data_rva, dv)?
   prev_off = _add32(data_off, dr)?
 
- im = _idata_metrics(imps, bc)?
  iat_rel = im.iat_off; idata_vsz = im.tot
- idata_rva = 0; iat_rva = 0; bc_iat_rva = 0; idata_off = prev_off
+ idata_rva = 0; iat_rva = 0; bc_iat_rva = 0; ws_iat_rva = 0; idata_off = prev_off
  if has_idata:
   idata_rva = _align32(prev_rva, SECT_ALIGN)?
   iat_rva = _add32(idata_rva, iat_rel)?
-  if bc.len > 0: bc_iat_rva = _add32(idata_rva, im.bc_iat_off)?
+  if dlls.bc.len > 0: bc_iat_rva = _add32(iat_rva, im.tab[1])?
+  if dlls.ws.len > 0: ws_iat_rva = _add32(iat_rva, im.tab[2])?
   ir = _align32(idata_vsz, FILE_ALIGN)?
   prev_rva = _add32(idata_rva, idata_vsz)?
   prev_off = _add32(idata_off, ir)?
@@ -120,7 +126,7 @@ compute_layout(text_len, ro_len, data_len, bss_len uint, imps, bc *Vec<str>) PeL
  if !has_data: data_rva = bss_rva
  PeLayout{
   text_rva=text_rva ro_rva=ro_rva data_rva=data_rva
-  idata_rva=idata_rva iat_rva=iat_rva bc_iat_rva=bc_iat_rva
+  idata_rva=idata_rva iat_rva=iat_rva bc_iat_rva=bc_iat_rva ws_iat_rva=ws_iat_rva im=im
   text_off=text_off ro_off=ro_off data_off=data_off idata_off=idata_off
  }
 
@@ -134,49 +140,39 @@ _put_sect(b *Buf, nm str, vsz, rva, rsz, roff, ch uint):
  put32(b, vsz); put32(b, rva); put32(b, rsz); put32(b, roff)
  put32(b, 0); put32(b, 0); put16(b, 0); put16(b, 0); put32(b, ch)
 
-_build_idata(idata_rva uint, im *IdMet, imps, bc *Vec<str>) Buf:
- nk = imps.len; nb = bc.len
- if nk == 0 && nb == 0: return str.buf_new()
- hk = nk > 0; hb = nb > 0
- tk = if hk: (nk + 1) * 8 else: 0
- hoffs = vec.with_cap<uint>(nk + nb)
- cur = im.hn_off
- for i..nk { hoffs.push(cur); cur += 2 + imps[i].len + 1; if (cur & 1) != 0: cur++ }
- for i..nb { hoffs.push(cur); cur += 2 + bc[i].len + 1; if (cur & 1) != 0: cur++ }
+_name(b *Buf, s str):
+ b.push(s); b.push_byte(0)
+ if (b.len & 1) != 0: b.push_byte(0)
+
+_build_idata(idata_rva uint, im *IdMet, dlls *Dlls) Buf:
+ if im.tot == 0: return str.buf_new()
  out = str.buf_with_cap(im.tot)
- if hk:
-  put32(&out, idata_rva + im.ilt_off); put32(&out, 0); put32(&out, 0)
-  put32(&out, idata_rva + im.dll0_off); put32(&out, idata_rva + im.iat_off)
- if hb:
-  put32(&out, idata_rva + im.ilt_off + tk); put32(&out, 0); put32(&out, 0)
-  put32(&out, idata_rva + im.dll1_off); put32(&out, idata_rva + im.bc_iat_off)
- for _i..20: out.push_byte(0)
- _pad_off(&out, im.ilt_off)
+ for d.._DLL_COUNT:
+  if im.dll[d] == 0: continue
+  put32(&out, idata_rva + im.ilt_off + im.tab[d]); put32(&out, 0); put32(&out, 0)
+  put32(&out, idata_rva + im.dll[d]); put32(&out, idata_rva + im.iat_off + im.tab[d])
+ _pad_off(&out, im.ilt_off) // Includes the terminating null descriptor.
  for _t..2:
-  if hk:
-   for i..nk: put64(&out, idata_rva + hoffs[i])
+  cur = im.hn_off
+  for d.._DLL_COUNT:
+   names = dlls._names(d)
+   if names.len == 0: continue
+   for i..names.len:
+    put64(&out, idata_rva + cur)
+    cur += 3 + names[i].len
+    cur += cur & 1
    put64(&out, 0)
-  if hb:
-   for i..nb: put64(&out, idata_rva + hoffs[nk + i])
-   put64(&out, 0)
- hoffs.close()
- if hk:
-  out.push("KERNEL32.dll"); out.push_byte(0)
-  if (out.len & 1) != 0: out.push_byte(0)
- if hb:
-  out.push("bcrypt.dll"); out.push_byte(0)
-  if (out.len & 1) != 0: out.push_byte(0)
- for i..nk:
-  put16(&out, 0); out.push(imps[i]); out.push_byte(0)
-  if (out.len & 1) != 0: out.push_byte(0)
- for i..nb:
-  put16(&out, 0); out.push(bc[i]); out.push_byte(0)
-  if (out.len & 1) != 0: out.push_byte(0)
+ for d.._DLL_COUNT:
+  if im.dll[d] != 0: _name(&out, _dll(d))
+ for d.._DLL_COUNT:
+  names = dlls._names(d)
+  for i..names.len { put16(&out, 0); _name(&out, names[i]) }
  out
 
-emit_pe(l *PeLayout, entry_off uint, text, ro, data str, bss_len uint, imps, bc *Vec<str>) Buf !overflow uses alloc mem:
+emit_pe(l *PeLayout, entry_off uint, text, ro, data str, bss_len uint, dlls *Dlls) Buf !overflow uses alloc mem:
  has_data = data.len > 0
- has_idata = imps.len > 0 || bc.len > 0
+ im = &l.im
+ has_idata = im.tot > 0
  nsect = 3 + (if has_data: 1 else: 0) + (if has_idata: 1 else: 0)
  hsz = _hdr_sz(has_data, has_idata)
  text_vsz = _u32(if text.len == 0: 1 else: text.len)?
@@ -184,7 +180,6 @@ emit_pe(l *PeLayout, entry_off uint, text, ro, data str, bss_len uint, imps, bc 
  ro_vsz = _u32(if ro.len == 0: 1 else: ro.len)?
  ro_rsz = _align32(ro_vsz, FILE_ALIGN)?
  data_rsz = if has_data: _align32(_u32(data.len)?, FILE_ALIGN)? else: 0
- im = _idata_metrics(imps, bc)?
  idata_vsz = im.tot
  idata_rsz = if has_idata: _align32(idata_vsz, FILE_ALIGN)? else: 0
  bss_prev = 0
@@ -197,7 +192,7 @@ emit_pe(l *PeLayout, entry_off uint, text, ro, data str, bss_len uint, imps, bc 
  total = _add32(l.idata_off, idata_rsz)?
  entry_rva = _add32(l.text_rva, entry_off)?
  init_sz = _add32(_add32(ro_rsz, data_rsz)?, idata_rsz)?
- idata = _build_idata(l.idata_rva, &im, imps, bc)
+ idata = _build_idata(l.idata_rva, im, dlls)
 
  b = str.buf_with_cap(total)
  // 64-byte DOS header

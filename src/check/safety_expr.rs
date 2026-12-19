@@ -255,6 +255,11 @@ impl Checker<'_> {
         }
         let ord = self.call_arg_order.get(&id).cloned();
         let key = id.0 | (1 << 30);
+        if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.fn_mutates_self[f.0 as usize] && let Some(sv) = sc.self_vid {
+            st.invalidate_param_views(None);
+            self.invalidate_owner(sc, st, sv, None, key, span);
+            if sum.arena_mutates_slot(*f, 0) || sum.closes_slot(*f, 0) || sum.fn_backing_mut[f.0 as usize] & 1 != 0 { self.invalidate_arena_owner(st, sv, None); }
+        }
         match res.as_ref() {
             Some(ExprRes::MethodCall { recv, func }) => {
                 self.check_const_method_call(arena, id, *recv, *func, span, sum, sc, false);
@@ -272,6 +277,7 @@ impl Checker<'_> {
                 else if sum.fn_mutates_self[func.0 as usize] {
                     self.invalidate_target(arena, sum, sc, st, *recv, key, span);
                     if sum.arena_mutates_slot(*func, 0) || self.in_ar_place(arena, &sum.is_ar, *recv) { self.invalidate_target_arena(arena, sum, sc, st, *recv); }
+                    else if sum.fn_backing_mut[func.0 as usize] & 1 != 0 { self.invalidate_storage(arena, sum, sc, st, *recv); }
                 }
                 return self.check_call_args(arena, id, *func, Some((*recv, rvid, can_st, recv_is_local)), args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st);
             }
@@ -335,6 +341,8 @@ impl Checker<'_> {
                     self.invalidate_target(arena, sum, sc, st, pl, key, span);
                     if sum.arena_mutates_slot(func, pi + 1) || (ms && self.in_ar_place(arena, &sum.is_ar, pl)) {
                         self.invalidate_target_arena(arena, sum, sc, st, pl);
+                    } else if ms && (pi >= 63 || sum.fn_backing_mut[func.0 as usize] & (1 << (pi+1)) != 0) {
+                        self.invalidate_storage(arena, sum, sc, st, pl);
                     }
                 }
             }
@@ -362,6 +370,17 @@ impl Checker<'_> {
         }
     }
 
+    // An unqualified method call is recorded as Fn with no receiver expression.
+    // Keep its self borrow in the same group as an explicit method receiver.
+    pub(super) fn implicit_borrow(&self, res: Option<&ExprRes>, sum: &SafetySummaries, sc: &SCtx) -> Option<(super::safety_borrow::PlaceBorrow, bool)> {
+        let Some(&ExprRes::Fn(f)) = res else { return None };
+        let vid = sc.self_vid?;
+        let sig = &self.fns[f.0 as usize];
+        if sig.recv.is_none() && sig.recv_enum.is_none() { return None; }
+        let arena_slot = !sum.closes_slot(f, 0) && !sum.arena_mutates_slot(f, 0);
+        Some(((format!("#{vid}"), "self".into(), String::new(), sum.fn_mutates_self[f.0 as usize]), arena_slot))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn collect_expr_muts(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, muts: &mut Vec<super::safety_borrow::PlaceBorrow>, reads: &mut Vec<super::safety_borrow::PlaceKey>) {
         match arena.get_expr(id).0 {
@@ -374,6 +393,10 @@ impl Checker<'_> {
                         let is_arena = !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !self.in_ar_place(arena, &sum.is_ar, *recv) && (sum.fn_ret_arena[func.0 as usize] & 1 != 0);
                         if is_close || (sum.fn_mutates_self[func.0 as usize] && !is_arena) { self.push_recv_borrows(arena, *recv, true, sum, sc, st, muts); }
                         self.collect_expr_muts(arena, *recv, sum, sc, st, muts, reads);
+                    }
+                    Some(ExprRes::Fn(f)) if sum.fn_mutates_self[f.0 as usize] => {
+                        if let Some((borrow, arena_slot)) = self.implicit_borrow(res, sum, sc)
+                            && (!arena_slot || sum.fn_ret_arena[f.0 as usize] & 1 == 0) { muts.push(borrow); }
                     }
                     Some(ExprRes::PushFStr { recv, .. }) => if let Some(r) = recv {
                         self.push_recv_borrows(arena, *r, true, sum, sc, st, muts);

@@ -97,7 +97,7 @@ _emit_reach_fns(g *XGen, entry uint, is_test bool):
  _emit_init(g, &r.glob_live)
  r.close()
 
-_patch_all(g *XGen, rpos *Vec<uint>, trap_pos, chk_pos, code_vm, ro_vm, data_vm, iat_vm, bc_vm uint) bool:
+_patch_all(g *XGen, rpos *Vec<uint>, trap_pos, chk_pos, code_vm, ro_vm, data_vm, iat_vm, bc_vm, ws_vm uint) bool:
  for i..g.a.fixes.len:
   fx = g.a.fixes[i]
   if fx.kind == FX_FN || fx.kind == FX_FNADDR:
@@ -113,10 +113,9 @@ _patch_all(g *XGen, rpos *Vec<uint>, trap_pos, chk_pos, code_vm, ro_vm, data_vm,
    if !g.a.patch_vm(fx.off, code_vm, ro_vm + fx.a): return false
   elif fx.kind == FX_GLOB:
    if !g.a.patch_vm(fx.off, code_vm, data_vm + fx.a): return false
-  elif fx.kind == FX_IAT:
-   if !g.a.patch_vm(fx.off, code_vm, iat_vm + fx.a * 8): return false
-  elif fx.kind == FX_IAT_BC:
-   if !g.a.patch_vm(fx.off, code_vm, bc_vm + fx.a * 8): return false
+  elif fx.kind == FX_IAT || fx.kind == FX_IAT_BC || fx.kind == FX_IAT_WS:
+   base = if fx.kind == FX_IAT: iat_vm elif fx.kind == FX_IAT_BC: bc_vm else: ws_vm
+   if !g.a.patch_vm(fx.off, code_vm, base + fx.a * 8): return false
  !g.a.overflow
 
 emit_linux_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out uses alloc mem:
@@ -128,7 +127,7 @@ emit_linux_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out use
  if rt.err.len > 0 { rt.rt_pos.close(); return _fail(&g, rt.err) }
  start_off = emit_start(&g.a, main_pos, rt.argc_off)
  lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, g.a.pos(), g.ro.len, 0)
- ok = _patch_all(&g, &rt.rt_pos, rt.trap_pos, 0, lay.text_va, lay.ro_va, lay.bss_va, 0, 0)
+ ok = _patch_all(&g, &rt.rt_pos, rt.trap_pos, 0, lay.text_va, lay.ro_va, lay.bss_va, 0, 0, 0)
  rt.rt_pos.close()
  if !ok: return _fail(&g, "x86_64-linux rel32 fixup overflow")
  out = elf64.emit_elf64(elf64.EM_X86_64, elf64.BASE_VA, elf64.PAGE_X64, start_off, g.a.code.as_str(), g.ro.as_str(), "", rt.data_sz)
@@ -140,18 +139,22 @@ emit_windows_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out u
  _emit_reach_fns(&g, entry, is_test)
  if g.err.len > 0: return _fail(&g, g.err)
  main_pos = _emit_main(&g, entry, is_test)
- imps = vec.new<str>(); bc = vec.new<str>()
- rt = x64_rt_win.emit_runtime(&g.a, g.glob_sz, g.rt_used, g.has_trap, g.need_chkstk, &imps, &bc, &g.ro)
- if rt.err.len > 0 { rt.rt_pos.close(); imps.close(); bc.close(); return _fail(&g, rt.err) }
- ent_off = x64_rt_win.emit_entry(&g.a, &imps, main_pos)
- lay = pe.compute_layout(g.a.pos(), g.ro.len, 0, rt.data_sz, &imps, &bc) !_:
-  rt.rt_pos.close(); imps.close(); bc.close(); return _fail(&g, "x86_64-windows PE32+ layout overflow")
- ok = _patch_all(&g, &rt.rt_pos, rt.trap_pos, rt.chkstk_pos, pe.IMAGE_BASE + lay.text_rva, pe.IMAGE_BASE + lay.ro_rva, pe.IMAGE_BASE + lay.data_rva, pe.IMAGE_BASE + lay.iat_rva, pe.IMAGE_BASE + lay.bc_iat_rva)
+ use imps = vec.new<str>(); use bc = vec.new<str>(); use ws = vec.new<str>()
+ rt = x64_rt_win.emit_runtime(&g.a, g.glob_sz, g.rt_used, g.has_trap, g.need_chkstk, &imps, &bc, &ws, &g.ro)
+ if rt.err.len > 0 { rt.rt_pos.close(); return _fail(&g, rt.err) }
+ ent_off = x64_rt_win.emit_entry(&g.a, &imps, &ws, main_pos, rt.argc_off)
+ dlls = pe.Dlls{k32=&imps bc=&bc ws=&ws}
+ lay = pe.compute_layout(g.a.pos(), g.ro.len, 0, rt.data_sz, &dlls) !_:
+  rt.rt_pos.close(); return _fail(&g, "x86_64-windows PE32+ layout overflow")
+ base = pe.IMAGE_BASE
+ ok = _patch_all(&g, &rt.rt_pos, rt.trap_pos, rt.chkstk_pos,
+                 base + lay.text_rva, base + lay.ro_rva, base + lay.data_rva,
+                 base + lay.iat_rva, base + lay.bc_iat_rva, base + lay.ws_iat_rva)
  rt.rt_pos.close()
- if !ok { imps.close(); bc.close(); return _fail(&g, "x86_64-windows rel32 fixup overflow") }
- out = pe.emit_pe(&lay, ent_off, g.a.code.as_str(), g.ro.as_str(), "", rt.data_sz, &imps, &bc) !_:
-  imps.close(); bc.close(); return _fail(&g, "x86_64-windows PE32+ emit overflow")
- imps.close(); bc.close(); _close_gen(&g)
+ if !ok: return _fail(&g, "x86_64-windows rel32 fixup overflow")
+ out = pe.emit_pe(&lay, ent_off, g.a.code.as_str(), g.ro.as_str(), "", rt.data_sz, &dlls) !_:
+  return _fail(&g, "x86_64-windows PE32+ emit overflow")
+ _close_gen(&g)
  X64Out{ok=true err="" data=out}
 
 emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem:
@@ -180,7 +183,7 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem
  g.a.align_nop(16)
  ro_off = g.a.pos()
  glob_off = pool.align_u(ro_off + g.ro.len, 16)
- ok = _patch_all(&g, &rpos, 0, 0, 0, ro_off, glob_off, 0, 0)
+ ok = _patch_all(&g, &rpos, 0, 0, 0, ro_off, glob_off, 0, 0, 0)
  rpos.close()
  if !ok: return _fail(&g, "x86_64-raw rel32 fixup overflow")
  tot = glob_off + g.glob_sz

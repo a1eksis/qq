@@ -1,0 +1,170 @@
+/// Windows paths use the same ANSI kernel32 interfaces as open_fd. Optional
+/// strings return the base of a freeable allocation in RAX and length in RDX.
+import x64_asm.*; import x64_rt_linux.*; import x64_rt_win: k32
+
+_none(a *Asm):
+ a.xor32(RAX, RAX); a.xor32(RDX, RDX)
+
+/// Copy a bounded nonempty path, leaving room for the directory wildcard.
+emit_path(a *Asm, alloc_pos, free_pos uint) uint uses alloc:
+ p = prolog(a, 2, RBX, RSI, 0, 32)
+ a.test_(RCX, RCX); j_nil = a.jcc_rel32(CC_E)
+ a.test_(RDX, RDX); j_empty = a.jcc_rel32(CC_E)
+ a.cmp_i(RDX, 32766 as int); j_long = a.jcc_rel32(CC_A)
+ a.mov_rr(RBX, RCX); a.mov_rr(RSI, RDX)
+ a.lea(RCX, RSI, 3 as int); a.call_pos(alloc_pos)
+ a.xor32(RCX, RCX)
+ lp = a.pos()
+ a.load_idx(R8, RBX, RCX, 0, 0 as int, 1)
+ a.test_(R8, R8); j_nul = a.jcc_rel32(CC_E)
+ a.store_idx(RAX, RCX, 0, 0 as int, R8, 1)
+ a.add_i(RCX, 1 as int); a.cmp(RCX, RSI); a.jcc_pos(CC_B, lp)
+ a.store_idx_i(RAX, RCX, 0, 0 as int, 0 as int, 1)
+ a.mov_rr(RDX, RSI); j_ok = a.jmp_rel32()
+ a.patch_here(j_nul); a.mov_rr(RCX, RAX); a.call_pos(free_pos)
+ a.patch_here(j_nil); a.patch_here(j_empty); a.patch_here(j_long); _none(a)
+ a.patch_here(j_ok); epilog(a, 2, RBX, RSI, 0)
+ p
+
+/// Windows has no executable mode bit. Validate the target without changing its attributes.
+emit_chmod_exec(a *Asm, imps *Vec<str>, path_pos, free_pos uint) uint uses alloc:
+ p = prolog(a, 2, RBX, RSI, 0, 32)
+ a.mov_ri64(RSI, U64_MAX); a.call_pos(path_pos)
+ a.test_(RAX, RAX); j_bad = a.jcc_rel32(CC_E)
+ a.mov_rr(RBX, RAX); a.mov_rr(RCX, RAX); k32(a, imps, "GetFileAttributesA")
+ a.mov_rr32(RAX, RAX); a.mov_ri64(RCX, 0xffffffff); a.cmp(RAX, RCX)
+ j_missing = a.jcc_rel32(CC_E); a.xor32(RSI, RSI)
+ a.patch_here(j_missing); a.mov_rr(RCX, RBX); a.call_pos(free_pos)
+ a.patch_here(j_bad); a.mov_rr(RAX, RSI)
+ epilog(a, 2, RBX, RSI, 0)
+ p
+
+// Strip the extended DOS prefix for drives and UNC shares. Copy forward
+// into the original buffer so the returned pointer remains freeable.
+_dos_name(a *Asm):
+ a.mov_rr(RAX, RSI); a.mov_rr(RDX, RDI)
+ a.cmp_i(RDX, 7 as int); j_short = a.jcc_rel32(CC_B)
+ a.load(R8, RSI, 0 as int, 4); a.cmp_i(R8, 0x5c3f5c5c as int)
+ j_plain = a.jcc_rel32(CC_NE)
+ a.mov_ri64(R8, 4); a.load(R9, RSI, 5 as int, 1); a.cmp_i(R9, 58 as int)
+ j_drive = a.jcc_rel32(CC_E)
+ a.cmp_i(RDX, 8 as int); j_not_unc = a.jcc_rel32(CC_B)
+ a.load(R9, RSI, 4 as int, 4); a.cmp_i(R9, 0x5c434e55 as int)
+ j_other = a.jcc_rel32(CC_NE)
+ a.mov_ri64(R8, 6); a.mov_ri64(R9, 92); a.store(RSI, 6 as int, R9, 1)
+ a.patch_here(j_drive); a.sub(RDX, R8)
+ a.mov_rr(RDI, RSI); a.add(RSI, R8); a.mov_rr(RCX, RDX)
+ a.u8(0xf3); a.u8(0xa4) // rep movsb
+ a.store(RDI, 0 as int, RCX, 1) // rep consumed RCX, now zero
+ a.patch_here(j_short); a.patch_here(j_plain); a.patch_here(j_not_unc); a.patch_here(j_other)
+
+emit_realpath(a *Asm, imps *Vec<str>, path_pos, alloc_pos, free_pos uint) uint uses alloc:
+ p = prolog(a, 3, RBX, RSI, RDI, 56)
+ a.call_pos(path_pos); a.test_(RAX, RAX); j_bad = a.jcc_rel32(CC_E)
+ // Open files or directories, following reparse points. Share read, write and delete.
+ a.mov_rr(RSI, RAX); a.mov_rr(RCX, RAX)
+ a.xor32(RDX, RDX); a.mov_ri64(R8, 7); a.xor32(R9, R9)
+ a.mov_ri64(RAX, 3); a.store(RSP, 32 as int, RAX, 8)
+ a.mov_ri64(RAX, 0x02000000); a.store(RSP, 40 as int, RAX, 8)
+ a.store(RSP, 48 as int, RDX, 8)
+ k32(a, imps, "CreateFileA"); a.mov_rr(RBX, RAX)
+ a.mov_rr(RCX, RSI); a.call_pos(free_pos)
+ a.cmp_i(RBX, -1 as int); j_open = a.jcc_rel32(CC_E)
+ a.xor32(RSI, RSI); a.mov_rr(RCX, RBX)
+ a.xor32(RDX, RDX); a.xor32(R8, R8); a.xor32(R9, R9)
+ k32(a, imps, "GetFinalPathNameByHandleA"); a.mov_rr32(RDI, RAX)
+ a.test_(RDI, RDI); j_size = a.jcc_rel32(CC_E)
+ a.mov_rr(RCX, RDI); a.call_pos(alloc_pos); a.mov_rr(RSI, RAX)
+ a.mov_rr(RCX, RBX); a.mov_rr(RDX, RSI); a.mov_rr(R8, RDI); a.xor32(R9, R9)
+ k32(a, imps, "GetFinalPathNameByHandleA"); a.mov_rr32(RAX, RAX)
+ // A successful count excludes the NUL. A larger requirement means the path changed.
+ a.xor32(RDX, RDX)
+ a.cmp(RAX, RDI); a.cmovcc(CC_AE, RAX, RDX); a.mov_rr(RDI, RAX)
+ a.patch_here(j_size); a.mov_rr(RCX, RBX); k32(a, imps, "CloseHandle")
+ a.mov_rr32(RAX, RAX); a.test_(RAX, RAX); j_close = a.jcc_rel32(CC_E)
+ a.test_(RDI, RDI); j_path = a.jcc_rel32(CC_E)
+ _dos_name(a); j_ok = a.jmp_rel32()
+ a.patch_here(j_close); a.patch_here(j_path); a.mov_rr(RCX, RSI); a.call_pos(free_pos)
+ a.patch_here(j_open); a.patch_here(j_bad); _none(a)
+ a.patch_here(j_ok); epilog(a, 3, RBX, RSI, RDI)
+ p
+
+// WIN32_FIND_DATAA occupies 320 bytes after shadow space. cFileName starts at byte 44.
+_DATA = 32; _NAME = 76; _CAP = 352
+
+_wildcard(a *Asm):
+ a.load_idx(RAX, RBX, RSI, 0, -1 as int, 1)
+ a.cmp_i(RAX, 47 as int); j_slash = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 92 as int); j_back = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 58 as int); j_drive = a.jcc_rel32(CC_E)
+ a.store_idx_i(RBX, RSI, 0, 0 as int, 92 as int, 1); a.add_i(RSI, 1 as int)
+ a.patch_here(j_slash); a.patch_here(j_back); a.patch_here(j_drive)
+ a.store_idx_i(RBX, RSI, 0, 0 as int, 42 as int, 1)
+ a.store_idx_i(RBX, RSI, 0, 1 as int, 0 as int, 1)
+
+/// Append a NUL-terminated filename. RBX is the buffer, RSI its used size and
+/// RDI the live find handle. Return a jump for a malformed kernel result.
+_append_name(a *Asm, realloc_pos uint) uint:
+ a.load(RAX, RSP, _NAME as int, 1); a.cmp_i(RAX, 46 as int); j_name = a.jcc_rel32(CC_NE)
+ a.load(RAX, RSP, (_NAME+1) as int, 1); a.test_(RAX, RAX); j_dot = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 46 as int); j_name2 = a.jcc_rel32(CC_NE)
+ a.load(RAX, RSP, (_NAME+2) as int, 1); a.test_(RAX, RAX); j_dots = a.jcc_rel32(CC_E)
+ a.patch_here(j_name); a.patch_here(j_name2); a.xor32(RCX, RCX)
+ scan = a.pos()
+ a.cmp_i(RCX, 260 as int); j_bad = a.jcc_rel32(CC_AE)
+ a.load_idx(RAX, RSP, RCX, 0, _NAME as int, 1); a.add_i(RCX, 1 as int)
+ a.test_(RAX, RAX); a.jcc_pos(CC_NE, scan)
+ a.cmp_i(RCX, 1 as int); j_empty = a.jcc_rel32(CC_E)
+ a.add(RCX, RSI)
+ a.load(RDX, RSP, _CAP as int, 8); a.cmp(RCX, RDX)
+ j_fits = a.jcc_rel32(CC_BE)
+ a.add(RDX, RDX); a.store(RSP, _CAP as int, RDX, 8)
+ a.mov_rr(RCX, RBX); a.call_pos(realloc_pos); a.mov_rr(RBX, RAX)
+ a.patch_here(j_fits)
+ a.lea(RCX, RSP, _NAME as int)
+ copy = a.pos()
+ a.load(RAX, RCX, 0 as int, 1); a.store_idx(RBX, RSI, 0, 0 as int, RAX, 1)
+ a.add_i(RCX, 1 as int); a.add_i(RSI, 1 as int)
+ a.test_(RAX, RAX); a.jcc_pos(CC_NE, copy)
+ j_valid = a.jmp_rel32()
+ a.patch_here(j_bad); a.patch_here(j_empty); j_invalid = a.jmp_rel32()
+ a.patch_here(j_dot); a.patch_here(j_dots); a.patch_here(j_valid)
+ j_invalid
+
+emit_read_dir(a *Asm, imps *Vec<str>, path_pos, alloc_pos, realloc_pos, free_pos uint) uint uses alloc:
+ p = prolog(a, 3, RBX, RSI, RDI, 360)
+ a.call_pos(path_pos); a.test_(RAX, RAX); j_bad = a.jcc_rel32(CC_E)
+ a.mov_rr(RBX, RAX); a.mov_rr(RSI, RDX); a.mov_rr(RCX, RAX)
+ k32(a, imps, "GetFileAttributesA"); a.mov_rr32(RAX, RAX)
+ a.mov_ri64(RCX, 0xffffffff); a.cmp(RAX, RCX); j_missing = a.jcc_rel32(CC_E)
+ a.test32_i(RAX, 0x10); j_file = a.jcc_rel32(CC_E)
+ _wildcard(a)
+ a.cmp_i(RSI, 32765 as int); j_pattern = a.jcc_rel32(CC_A)
+ a.mov_rr(RCX, RBX); a.lea(RDX, RSP, _DATA as int)
+ k32(a, imps, "FindFirstFileA"); a.mov_rr(RDI, RAX)
+ a.cmp_i(RDI, -1 as int); j_start = a.jcc_rel32(CC_NE)
+ // ERROR_FILE_NOT_FOUND on an existing directory is a successful empty listing.
+ k32(a, imps, "GetLastError"); a.mov_rr32(RSI, RAX)
+ a.mov_rr(RCX, RBX); a.call_pos(free_pos)
+ a.cmp_i(RSI, 2 as int); j_search = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RCX, 1); a.call_pos(alloc_pos); a.xor32(RDX, RDX)
+ j_empty = a.jmp_rel32()
+ a.patch_here(j_start); a.mov_rr(RCX, RBX); a.call_pos(free_pos)
+ a.mov_ri64(RCX, 512); a.store(RSP, _CAP as int, RCX, 8)
+ a.call_pos(alloc_pos); a.mov_rr(RBX, RAX); a.xor32(RSI, RSI)
+ lp = a.pos()
+ j_invalid = _append_name(a, realloc_pos)
+ a.mov_rr(RCX, RDI); a.lea(RDX, RSP, _DATA as int)
+ k32(a, imps, "FindNextFileA"); a.mov_rr32(RAX, RAX)
+ a.test_(RAX, RAX); a.jcc_pos(CC_NE, lp)
+ k32(a, imps, "GetLastError"); a.mov_rr32(RAX, RAX)
+ a.cmp_i(RAX, 18 as int); j_more = a.jcc_rel32(CC_NE)
+ a.mov_rr(RCX, RDI); k32(a, imps, "FindClose")
+ a.mov_rr32(RAX, RAX); a.test_(RAX, RAX); j_close = a.jcc_rel32(CC_E)
+ a.mov_rr(RAX, RBX); a.mov_rr(RDX, RSI); j_ok = a.jmp_rel32()
+ a.patch_here(j_more); a.patch_here(j_invalid); a.mov_rr(RCX, RDI); k32(a, imps, "FindClose")
+ a.patch_here(j_missing); a.patch_here(j_file); a.patch_here(j_pattern); a.patch_here(j_close)
+ a.mov_rr(RCX, RBX); a.call_pos(free_pos)
+ a.patch_here(j_bad); a.patch_here(j_search); _none(a)
+ a.patch_here(j_ok); a.patch_here(j_empty); epilog(a, 3, RBX, RSI, RDI)
+ p

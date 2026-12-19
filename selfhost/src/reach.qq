@@ -5,8 +5,6 @@ struct Reach:
  fn_live Vec<bool>
  glob_live Vec<bool>
  ca_live Vec<bool>
- live_fns uint
- total_fns uint
 
 Reach.close() uses alloc:
  fn_live.close()
@@ -33,13 +31,13 @@ _mark_glob(w *Walk, gi uint):
 _has_call(ctx *Ctx, id uint) bool:
  if id == NO || id >= ctx.exprs.len: return false
  ex = ctx.exprs[id]; k = ex.kind
- if k == EK_CALL || k == EK_FSTR || k == EK_IF || k == EK_MATCH || k == EK_CATCH || k == EK_TRY || k == EK_TRUST: return true
- if k == EK_UNARY || k == EK_CAST: return _has_call(ctx, ex.b)
+ if k in EK_CALL, EK_FSTR, EK_IF, EK_MATCH, EK_CATCH, EK_TRY, EK_TRUST: return true
+ if k in EK_UNARY, EK_CAST: return _has_call(ctx, ex.b)
  if k == EK_BINARY: return _has_call(ctx, ex.b) || _has_call(ctx, ex.c)
- if k == EK_INDEX || k == EK_COALESCE: return _has_call(ctx, ex.a) || _has_call(ctx, ex.b)
- if k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD: return _has_call(ctx, ex.a)
+ if k in EK_INDEX, EK_COALESCE: return _has_call(ctx, ex.a) || _has_call(ctx, ex.b)
+ if k in EK_ADDROF, EK_DEREF, EK_FIELD: return _has_call(ctx, ex.a)
  if k == EK_SLICE: return _has_call(ctx, ex.a) || _has_call(ctx, ex.b) || _has_call(ctx, ex.c)
- if k == EK_CHAINED || k == EK_ARRAY:
+ if k in EK_CHAINED, EK_ARRAY:
   for i..ex.b { if _has_call(ctx, ctx.ids[ex.a + i]): return true }
   return false
  if k == EK_IN:
@@ -64,7 +62,7 @@ _walk_ss(w *Walk, s, n uint):
  sm = w.sm; ctx = sm.ctx
  for i..n:
   sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind
-  if k == SK_EXPR || k == SK_INCDEC || k == SK_WITH: _walk_e(w, st.a)
+  if k in SK_EXPR, SK_INCDEC, SK_WITH: _walk_e(w, st.a)
   elif k == SK_USE { _walk_e(w, st.a); if sid < sm.sinfo.len && sm.sinfo[sid].extra != NO: _mark_fn(w, sm.sinfo[sid].extra) }
   elif k == SK_DECL { if st.b != NO: _walk_e(w, st.b) }
   elif k == SK_UNPACK: _walk_e(w, st.c)
@@ -76,14 +74,14 @@ _walk_ss(w *Walk, s, n uint):
   elif k == SK_FOR_RANGE { _walk_e(w, st.a); _walk_e(w, st.b); for q..st.f { _walk_e(w, ctx.ids[st.e + q]) }; _walk_ss(w, st.c, st.d) }
   elif k == SK_FOR_ITER { _walk_e(w, st.a); if st.b != NO { _walk_e(w, st.b) }; for q..st.f { _walk_e(w, ctx.ids[st.e + q]) }; _walk_ss(w, st.c, st.d) }
   elif k == SK_MATCH: _walk_match(w, st.a, st.b, st.c)
-  elif k == SK_DEFER || k == SK_TRUST: _walk_ss(w, st.a, st.b)
+  elif k in SK_DEFER, SK_TRUST: _walk_ss(w, st.a, st.b)
 
 _walk_e(w *Walk, id uint):
  sm = w.sm; ctx = sm.ctx
  if id == NO || id >= ctx.exprs.len: return
  if id < sm.einfo.len:
   ei = sm.einfo[id]; rk = ei.rk
-  if rk == RK_FN || rk == RK_METHOD || rk == RK_FNVAL || rk == RK_CLOSURE: _mark_fn(w, ei.r1)
+  if rk in RK_FN, RK_METHOD, RK_FNVAL, RK_CLOSURE: _mark_fn(w, ei.r1)
   elif rk == RK_BUILTIN && ei.r1 == BI_DROP_VAL && ei.r2 != NO: _mark_fn(w, ei.r2)
   elif rk == RK_GLOBAL: _mark_glob(w, ei.r1)
   elif rk == RK_CONST_ARR: if ei.r1 < w.ca_live.len: w.ca_live[ei.r1] = true
@@ -91,13 +89,13 @@ _walk_e(w *Walk, id uint):
    ii = sm.iimpls[ei.iface_impl]
    for k..ii.fids_n: _mark_fn(w, sm.tids[ii.fids_s + k])
  ex = ctx.exprs[id]; k = ex.kind
- if k == EK_UNARY || k == EK_CAST: _walk_e(w, ex.b)
+ if k in EK_UNARY, EK_CAST: _walk_e(w, ex.b)
  elif k == EK_BINARY { _walk_e(w, ex.b); _walk_e(w, ex.c) }
- elif k == EK_INDEX || k == EK_COALESCE { _walk_e(w, ex.a); _walk_e(w, ex.b) }
- elif k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD || k == EK_TRY: _walk_e(w, ex.a)
+ elif k in EK_INDEX, EK_COALESCE { _walk_e(w, ex.a); _walk_e(w, ex.b) }
+ elif k in EK_ADDROF, EK_DEREF, EK_FIELD, EK_TRY: _walk_e(w, ex.a)
  elif k == EK_SLICE { _walk_e(w, ex.a); if ex.b != NO: _walk_e(w, ex.b); if ex.c != NO: _walk_e(w, ex.c) }
  elif k == EK_CALL { _walk_e(w, ex.a); for i..ex.ival: _walk_e(w, ctx.cargs[ex.d + i].val) }
- elif k == EK_CHAINED || k == EK_ARRAY { for i..ex.b: _walk_e(w, ctx.ids[ex.a + i]) }
+ elif k in EK_CHAINED, EK_ARRAY { for i..ex.b: _walk_e(w, ctx.ids[ex.a + i]) }
  elif k == EK_FSTR { if id < sm.einfo.len { ei2 = sm.einfo[id]; _mark_fn(w, ei2.r1); for i..ei2.ord_n: _mark_fn(w, sm.tids[ei2.ord_s + i]) }; for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _walk_e(w, pe) } }
  elif k == EK_IN { _walk_e(w, ex.a); for i..ex.c: _walk_e(w, ctx.ids[ex.b + i]) }
  elif k == EK_STRUCT { for i..ex.c: _walk_e(w, ctx.lfields[ex.b + i].val) }
@@ -109,10 +107,10 @@ _walk_e(w *Walk, id uint):
 /// Computes reachable functions and globals via deterministic BFS (zero string allocs).
 compute(sm *Sema, entry uint, is_test bool) Reach uses alloc mem:
  ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len; nc = sm.const_arrs.len
- fl = vec.with_cap<bool>(nf); for _i..nf: fl.push(false)
- gl = vec.with_cap<bool>(ng); for _i..ng: gl.push(false)
- cl = vec.with_cap<bool>(nc); for _i..nc: cl.push(false)
- w = Walk{sm=sm fn_live=fl glob_live=gl ca_live=cl wl=vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)}
+ fl = vec.with_cap<bool>(nf); for _..nf: fl.push(false)
+ gl = vec.with_cap<bool>(ng); for _..ng: gl.push(false)
+ cl = vec.with_cap<bool>(nc); for _..nc: cl.push(false)
+ w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)}
  if is_test { for fid..nf { if sm.fns[fid].is_test: _mark_fn(&w, fid) } }
  elif entry != NO: _mark_fn(&w, entry)
  else:
@@ -131,10 +129,10 @@ compute(sm *Sema, entry uint, is_test bool) Reach uses alloc mem:
   for i..f.req_n: _walk_e(&w, ctx.ids[f.req_s + i])
   for i..f.ens_n: _walk_e(&w, ctx.ids[f.ens_s + i])
   _walk_ss(&w, f.body_s, f.body_n)
- live = w.wl.len; w.wl.close()
+ w.wl.close()
  fl2 = vec.new<bool>(); gl2 = vec.new<bool>(); cl2 = vec.new<bool>()
  trust { memcpy((&fl2) as *byte, (&w.fn_live) as *byte, sizeof(fl2)); memcpy((&gl2) as *byte, (&w.glob_live) as *byte, sizeof(gl2)); memcpy((&cl2) as *byte, (&w.ca_live) as *byte, sizeof(cl2)) }
- Reach{fn_live=fl2 glob_live=gl2 ca_live=cl2 live_fns=live total_fns=nf}
+ Reach{fn_live=fl2 glob_live=gl2 ca_live=cl2}
 
 _is_dead_user(ctx *Ctx, sm *Sema, r *Reach, fid uint) bool:
  if fid < r.fn_live.len && r.fn_live[fid]: return false
@@ -148,12 +146,11 @@ format_dead(ctx *Ctx, sm *Sema, r *Reach) str uses alloc mem:
  for fid..sm.fns.len { if _is_dead_user(ctx, sm, r, fid): cnt++ }
  if cnt == 0: return ""
  sb = str.buf_with_cap(cnt * 24 + 16)
- sb.push("dead("); sb.push_u64(cnt); sb.push("):")
+ sb.push(f"dead({cnt}):")
  for fid..sm.fns.len:
   if !_is_dead_user(ctx, sm, r, fid): continue
   f = sm.fns[fid]
-  sb.push_byte(' '); sb.push(ctx.mods[f.module].name); sb.push_byte('.')
-  if f.recv != NO { sb.push(sm.recv_name(f.recv)); sb.push_byte('.') }
-  sb.push(f.name)
+  if f.recv != NO: sb.push(f" {ctx.mods[f.module].name}.{sm.recv_name(f.recv)}.{f.name}")
+  else: sb.push(f" {ctx.mods[f.module].name}.{f.name}")
  sb.push_byte('\n')
  ctx.sp.take(&sb)

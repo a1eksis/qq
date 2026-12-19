@@ -216,6 +216,7 @@ _inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
     invalidate_target(sc, st, pl, key, fi, ln, col)
     if has_ar && (sc.sum.arena_mutates_slot(fid, pi + 1) || (ms && safety_sum.in_ar_place(sm, &sc.sum.is_ar, pl))):
      invalidate_target_arena(sc, st, pl)
+    elif has_ar && ms && (pi>=63 || (sc.sum.backing_mut[fid]&(1<<(pi+1)))!=0): safety_field.invalidate_storage(sc,st,pl)
 
 _ae_at(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 else: aes[i] != 0
 
@@ -298,6 +299,11 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
     elif sc.sum.mut_self[fid] != 0:
      invalidate_target(sc, st, rv, key, fi, ln, col)
      if st.arena.len > 0 && (sc.sum.arena_mutates_slot(fid, 0) || safety_sum.in_ar_place(sm, &sc.sum.is_ar, rv)): invalidate_target_arena(sc, st, rv)
+     elif st.arena.len>0 && (sc.sum.backing_mut[fid]&1)!=0: safety_field.invalidate_storage(sc,st,rv)
+   elif sc.self_vid != NO && sc.sum.mut_self[fid] != 0:
+    safety_field.invalidate_param_views(st,NO)
+    invalidate_owner(sc, st, sc.self_vid, NO, key, fi, ln, col)
+    if sc.sum.arena_mutates_slot(fid, 0) || sc.sum.closes_slot(fid, 0) || (sc.sum.backing_mut[fid]&1)!=0: invalidate_arena_owner(st, sc.self_vid)
    if (fm & 1) != 0 && recv_is_local: ret = true
   if eival > 0:
    _inval_mut_args(sc, id, fid, st)

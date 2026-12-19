@@ -10,7 +10,7 @@ const _I64_MAX_U = 0x7fff_ffff_ffff_ffff; const _I64_MIN_MAG = 0x8000_0000_0000_
 /// Cursor over a UTF-8 JSON input slice.
 struct Parser: src str, pos, depth uint
 
-parser(s str) Parser: Parser{src=s pos=0 depth=0}
+parser(s str) Parser: Parser{src=s}
 
 const _SWAR_ONES = 0x0101_0101_0101_0101; const _SWAR_HIGH = 0x8080_8080_8080_8080
 _u32_le(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
@@ -75,7 +75,7 @@ _skip_str_slow(src str,p0 uint) uint:
   if c>=0x80 { has_hi=true; p++ }
   elif c=='\\':
    if has_hi&&!str.is_utf8(src[run..p]): return 0
-   pr=Parser{src=src pos=p+1 depth=0}
+   pr=Parser{=src pos=p+1}
    if _=pr._parse_esc(tmp.ptr) {} else: return 0
    p=pr.pos; run=p; has_hi=false
   else: p++
@@ -216,7 +216,7 @@ Parser._parse_uint() ?uint:
    d=(src[pos]-'0') as uint
    if v>_U64_MAX_DIV10||(v==_U64_MAX_DIV10&&d>5): return none
    v=v*10+d; pos++
- if pos<src.len&&(src[pos]=='.'||src[pos]=='e'||src[pos]=='E'): return none
+ if pos<src.len&&src[pos] in '.','e','E': return none
  v
 
 /// Parses a strict RFC 8259 non-negative integer into `uint` (restores `pos` on error).
@@ -261,7 +261,7 @@ _str_eq_slow(src str,p0 uint,start uint,key str) uint:
    rlen=p-run
    if has_hi&&!str.is_utf8(src[run..p]): return 0
    if eq { if rlen>key.len-ki||src[run..p]!=key[ki..ki+rlen]: eq=false else: ki+=rlen }
-   pr=Parser{src=src pos=p+1 depth=0}
+   pr=Parser{=src pos=p+1}
    if en=pr._parse_esc(tmp.ptr):
     if eq { if en>key.len-ki: eq=false else { for k..en { if tmp[k]!=key[ki+k] { eq=false; break } }; if eq: ki+=en } }
    else: return 0
@@ -373,7 +373,7 @@ _push_kv_key(b *str.Buf,first bool,k str) uses alloc:
 push_kv_str(b *str.Buf,first bool,k,v str) uses alloc { _push_kv_key(b,first,k); push_str(b,v) }
 push_kv_u64(b *str.Buf,first bool,k str,v uint) uses alloc { _push_kv_key(b,first,k); b.push_u64(v) }
 push_kv_i64(b *str.Buf,first bool,k str,v int) uses alloc { _push_kv_key(b,first,k); b.push_i64(v) }
-push_kv_bool(b *str.Buf,first bool,k str,v bool) uses alloc { _push_kv_key(b,first,k); b.push(if v: "true" else: "false") }
+push_kv_bool(b *str.Buf,first bool,k str,v bool) uses alloc { _push_kv_key(b,first,k); b.push_bool(v) }
 
 /// Validates and pretty-prints `json` with `indent` spaces per nesting level (capped at 16).
 pretty(json str,indent uint) str.Buf!badjson uses alloc:

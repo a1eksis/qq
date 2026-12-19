@@ -1,0 +1,397 @@
+/// Wave-6C AArch64 optimizations: leading cold-guard shrink-wrapping (frameless/leaf hot path
+/// with out-of-line cold stub for `Vec.push`, `Buf.push_byte`, `Asm.emit`, `U64Map.set`, etc.)
+/// and targeted inner-loop super-optimizations.
+
+import a64_gen.*; import a64_asm.*; import a64_reg.*; import ast.*; import tys.*
+
+_cold_call_ok(sm *Sema, eid uint) bool uses mem:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind != EK_CALL || ei.fallible || ei.ty != T_VOID: return false
+ ci = sm.einfo[ex.a]
+ if ci.rk != RK_FN && ci.rk != RK_METHOD: return false
+ cf = sm.fns[ci.r1]
+ if cf.fallible || cf.ret != T_VOID: return false
+ is_m = ci.rk == RK_METHOD
+ if (if is_m: 1 else: 0) + cf.par_n > 6: return false
+ if is_m && ci.r2 == 0:
+  base = sm.ctx.exprs[ex.a].a; be = sm.ctx.exprs[base]; bei = sm.einfo[base]
+  if !(be.kind == EK_IDENT && bei.rk == RK_SELF_FIELD) && !(sm.is_ptr(bei.ty) && can_simple(sm, base, bei.ty)): return false
+ for pi..cf.par_n:
+  pt = sm.fparams[cf.par_s + pi].ty
+  if !is_scalar(sm, pt): return false
+  ai = if pi < ei.ord_n: sm.tids[ei.ord_s + pi] else: NO
+  if ai < ex.ival && !can_simple(sm, sm.ctx.cargs[ex.d + ai].val, pt): return false
+ true
+
+_emit_cold_slot(g *AGen, ce Expr, cei, ci ExprInfo, is_m bool, slot, rd uint) uses alloc:
+ sm = g.sm
+ if is_m && slot == 0:
+  if ci.r2 != 0 { ld_self(g, rd); return }
+  base = sm.ctx.exprs[ce.a].a; bei = sm.einfo[base]
+  if sm.ctx.exprs[base].kind == EK_IDENT && bei.rk == RK_SELF_FIELD:
+   off = sm.sfields[sm.structs[bei.r1].f_s + bei.r2].off
+   if off == 0: g.a.mov_reg(rd, g.self_reg) else: g.a.add_sub_const(rd, g.self_reg, off, 16, false)
+   return
+  _= try_emit_simple(g, base, rd); return
+ pi = if is_m: slot - 1 else: slot
+ ai = if pi < cei.ord_n: sm.tids[cei.ord_s + pi] else: NO
+ if ai < ce.ival: _= try_emit_simple(g, sm.ctx.cargs[ce.d + ai].val, rd)
+ else: g.a.movz(rd, 0, 0)
+
+/// Emits frameless/leaf-only hot path + out-of-line cold call stub for functions starting with
+/// `if cold_cond: cold_void_call(simple_args)` whose remaining body is call-free (or sibling-tail).
+try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
+ sm = g.sm; f = sm.fns[fid]
+ if f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || fn_has_sret(sm, f.ret, false): return false
+ nslots = (if f.recv != NO: 1 else: 0) + f.par_n
+ if nslots == 0 || nslots > 6: return false
+ bs = f.body_s; bn = f.body_n
+ if bn == 1 { s0 = sm.ctx.stmts[sm.ctx.ids[bs]]; if s0.kind == SK_TRUST { bs = s0.a; bn = s0.b } }
+ if bn < 2: return false
+ sid0 = sm.ctx.ids[bs]; st0 = sm.ctx.stmts[sid0]
+ if st0.kind != SK_IF: return false
+ d = sm.ctx.ifs[st0.a]
+ if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: return false
+ if !a64_opt.is_call_free(sm, fid, d.cond): return false
+ ts0 = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+ if ts0.kind != SK_EXPR || !_cold_call_ok(sm, ts0.a): return false
+ plan_fn_ex(g, fid, sid0)
+ if (g.leaf_mask & 64) == 0 || (g.leaf_mask & 4096) != 0: return false
+ for i..f.par_n { if !is_scalar(sm, sm.fparams[f.par_s + i].ty) && !is_ptr_param(g, i): return false }
+ a64_opt3.assign_hoisted(g)
+ if g.hwc_reg != 0: return false
+ if f.recv != NO && g.self_reg == 0: return false
+ for i..g.loc_ty.len:
+  if i < f.par_n && is_ptr_param(g, i): continue
+  if g.loc_wt[i] > 1 && g.loc_reg[i] == 0: return false
+  if g.loc_nopin[i] != 0 && g.loc_wt[i] > 1: return false
+ min_pin = 9
+ if g.self_reg >= 2 && g.self_reg < min_pin: min_pin = g.self_reg
+ for i..f.par_n { pr = if is_ptr_param(g, i): g.loc_reg[g.sp_ptr[i]] else: g.loc_reg[i]; if pr >= 2 && pr < min_pin: min_pin = pr }
+ need_raw = min_pin < nslots
+ if need_raw:
+  // Verify `try_shuffle_params_reg` will succeed (no reg in `X9..X(9+nslots-1)` clobbered).
+  sl = 0
+  if f.recv != NO { if g.self_reg > 9 + sl && g.self_reg < 9 + nslots: return false; sl++ }
+  for i..f.par_n { r = if is_ptr_param(g, i): g.loc_reg[g.sp_ptr[i]] else: g.loc_reg[i]; if r > 9 + sl && r < 9 + nslots: return false; sl++ }
+ base_sz = 16 + pool.align_u(g.n_saved, 2) * 8
+ g.tcur = base_sz; g.tmax = base_sz; g.tmp_base = base_sz; g.fresh_lo = 0; g.fresh_hi = 0; g.sret_off = 0; g.self_off = 0; g.arg_sp_off = 0; g.tco_pos = NO; g.tco_acc_reg = 0
+ for _i..g.loc_ty.len: g.loc_off.push(0)
+ sw = g.a.words.len; sf = g.a.fixups.len; sov = g.a.overflow; serr = g.has_err
+ g.frameless = g.n_saved == 0; g.compact_sp = g.n_saved > 0; g.used_fp = false; g.bail_fp = false
+ if g.compact_sp: g.leaf_mask |= 8192
+ if !g.frameless: _= begin_frame(g)
+ ps = g.a.words.len
+ if !need_raw:
+  sl = 0
+  if f.recv != NO { st_self(g, sl); sl++ }
+  for i..f.par_n { if is_ptr_param(g, i) { st_ptr_param(g, i, sl) } elif g.loc_reg[i] != 0 { st_loc(g, sl, i, sm.fparams[f.par_s + i].ty) }; sl++ }
+ else:
+  for k..nslots: g.a.mov_reg(9 + k, k)
+  sl = 0
+  if f.recv != NO { st_self(g, 9 + sl); sl++ }
+  for i..f.par_n { if is_ptr_param(g, i) { st_ptr_param(g, i, 9 + sl) } elif g.loc_reg[i] != 0 { st_loc(g, 9 + sl, i, sm.fparams[f.par_s + i].ty) }; sl++ }
+ j_cold = g.brs.len
+ a64_opt2.emit_br_list(g, d.cond, true)
+ after_cold = g.a.pos(); g.a.no_retarget = after_cold
+ for i..g.hc_n { if g.hc_r[i] != 0: g.a.mov_imm64(g.hc_r[i], g.hc_v[i]) }
+ a64_stmt.emit_fn_tail(g, fid, bs + 1, bn - 1)
+ if g.crc_stubs.len > 0: a64_crc.flush_crc_stubs(g)
+ if g.tmax != base_sz || g.used_fp || g.bail_fp || !a64_opt2.frameless_ok(&g.a, sw, sf):
+  g.a.words.len = sw; g.a.fixups.len = sf; g.a.no_retarget = sw; g.a.overflow = sov; g.has_err = serr
+  g.brs.len = j_cold; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false
+  g.crc_stubs.clear(); g.ep_patches.clear(); g.trap_brs.clear(); g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear()
+  return false
+ // Emit out-of-line cold call stub saving FP/LR + caller-saved live incoming param/self regs.
+ a64_opt.patch_br_list_here(g, j_cold)
+ save_r uint[8]; ns = 0
+ if f.recv != NO && g.self_reg != 0 && g.self_reg < 19 { save_r[ns] = g.self_reg; ns++ }
+ for i..f.par_n:
+  r = if is_ptr_param(g, i): g.loc_reg[g.sp_ptr[i]] else: g.loc_reg[i]
+  if r != 0 && r < 19:
+   dup = false; for j..ns { if save_r[j] == r: dup = true }
+   if !dup { save_r[ns] = r; ns++ }
+ cfsz = 16 + pool.align_u(ns, 2) * 8
+ g.a.stp_pre(29, 30, 31, 0 - (cfsz as int))
+ pi = 0
+ while pi < ns:
+  off = 16 + pi * 8
+  if pi + 1 < ns: g.a.stp_off(save_r[pi], save_r[pi + 1], 31, off as int)
+  else: g.a.str_uoff(save_r[pi], 31, 8, off)
+  pi += 2
+ ce = sm.ctx.exprs[ts0.a]; cei = sm.einfo[ts0.a]; ci = sm.einfo[ce.a]
+ cf = sm.fns[ci.r1]; is_m = ci.rk == RK_METHOD; cslots = (if is_m: 1 else: 0) + cf.par_n
+ has_clob = (cslots > 2 && (g.leaf_mask & 2048) != 0) || (cslots > 3 && (g.leaf_mask & (((1 as uint) << (cslots - 3)) - 1)) != 0)
+ if !has_clob:
+  for s..cslots: _emit_cold_slot(g, ce, cei, ci, is_m, s, s)
+ else:
+  tmps uint[5] = [9, 10, 14, 15, 17]
+  for s in 2..cslots: _emit_cold_slot(g, ce, cei, ci, is_m, s, tmps[s - 2])
+  if cslots >= 1: _emit_cold_slot(g, ce, cei, ci, is_m, 0, 0)
+  if cslots >= 2: _emit_cold_slot(g, ce, cei, ci, is_m, 1, 1)
+  for s in 2..cslots: g.a.mov_reg(s, tmps[s - 2])
+ ci_w = g.a.reserve(); g.a.add_fix(FX_FN, ci_w, ci.r1, 0, false)
+ pi = 0
+ while pi < ns:
+  off = 16 + pi * 8
+  if pi + 1 < ns: g.a.ldp_off(save_r[pi], save_r[pi + 1], 31, off as int)
+  else: g.a.ldr_uoff(save_r[pi], 31, 8, off)
+  pi += 2
+ g.a.ldp_post(29, 30, 31, cfsz as int)
+ g.a.b((after_cold as int) - (g.a.pos() as int))
+ a64_opt2.peep_fn(&g.a, &g.peep_ts, &g.peep_b, ps, sf)
+ a64_chk.flush_trap_stubs(g)
+ true
+
+// --- 2. 32B/iter NEON multi-range / literal byte classifier (`byte_scan` & `match c:`) ---
+struct ByteRng: ok bool, lo, hi uint
+
+_is_loc_id(sm *Sema, eid, lid uint) bool:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == lid
+
+_match_byte_rng(sm *Sema, cid, clid uint) ByteRng:
+ ex = sm.ctx.exprs[cid]
+ if ex.kind == EK_CHAINED && ex.d == 2:
+  op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
+  if (op0 != BO_LT && op0 != BO_LE) || (op1 != BO_LT && op1 != BO_LE): return ByteRng{}
+  v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]
+  if !_is_loc_id(sm, v1, clid): return ByteRng{}
+  lo = small_imm(sm, v0); hi = small_imm(sm, v2)
+  if lo > 255 || hi > 255: return ByteRng{}
+  if op0 == BO_LT: lo++
+  if op1 == BO_LT { if hi == 0 { return ByteRng{} }; hi-- }
+  if lo <= hi && hi <= 255: return ByteRng{ok=true lo=lo hi=hi}
+  return ByteRng{}
+ if ex.kind == EK_BINARY && ex.a == BO_EQ:
+  kc = small_imm(sm, ex.c); kb = small_imm(sm, ex.b)
+  if kc <= 255 && _is_loc_id(sm, ex.b, clid): return ByteRng{ok=true lo=kc hi=kc}
+  if kb <= 255 && _is_loc_id(sm, ex.c, clid): return ByteRng{ok=true lo=kb hi=kb}
+ if ex.kind == EK_BINARY && ex.a == BO_LAND:
+  e0 = sm.ctx.exprs[ex.b]; e1 = sm.ctx.exprs[ex.c]
+  if e0.kind == EK_BINARY && e1.kind == EK_BINARY:
+   lo = 0x1000; hi = 0x1000
+   if (e0.a == BO_GE || e0.a == BO_GT) && _is_loc_id(sm, e0.b, clid) { lo = small_imm(sm, e0.c); if e0.a == BO_GT { lo++ } }
+   elif (e0.a == BO_LE || e0.a == BO_LT) && _is_loc_id(sm, e0.c, clid) { lo = small_imm(sm, e0.b); if e0.a == BO_LT { lo++ } }
+   if (e1.a == BO_LE || e1.a == BO_LT) && _is_loc_id(sm, e1.b, clid) { hi = small_imm(sm, e1.c); if e1.a == BO_LT { if hi == 0 { return ByteRng{} }; hi-- } }
+   elif (e1.a == BO_GE || e1.a == BO_GT) && _is_loc_id(sm, e1.c, clid) { hi = small_imm(sm, e1.b); if e1.a == BO_GT { if hi == 0 { return ByteRng{} }; hi-- } }
+   if lo <= hi && hi <= 255: return ByteRng{ok=true lo=lo hi=hi}
+ ByteRng{}
+
+_inc_cnt_reg(g *AGen, s, n, bad0, bad1, bad2 uint) uint:
+ if n != 1: return 0
+ st = g.sm.ctx.stmts[g.sm.ctx.ids[s]]
+ if st.kind != SK_INCDEC || !st.flag: return 0
+ t = g.sm.tys[g.sm.einfo[st.a].ty]
+ if t.kind != K_INT || t.a != 64: return 0
+ ex = g.sm.ctx.exprs[st.a]; ei = g.sm.einfo[st.a]
+ if ex.kind != EK_IDENT || ei.rk != RK_LOCAL || ei.r1 == bad0 || ei.r1 == bad1 || ei.r1 == bad2: return 0
+ g.loc_reg[ei.r1]
+
+/// Emits a 32B/iter NEON byte-classification counter prefix for `for i..n { c = p[i]; if/match c ... }`,
+/// leaving `0..31` tail bytes for the scalar `for` loop. Uses caller-saved `V0..V7, V16..V27` only.
+try_neon_classify_bytes(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem:
+ if g.esp != 0 || g.esp_lim < 5 || st.d != 2: return
+ sm = g.sm; ilid = si.var_id; ir = g.loc_reg[ilid]
+ if ir == 0: return
+ id0 = sm.ctx.ids[st.c]; s0 = sm.ctx.stmts[id0]; si0 = sm.sinfo[id0]
+ if s0.kind != SK_ASSIGN || !si0.is_new: return
+ clid = si0.var_id; ct = sm.tys[si0.var_ty]
+ if clid == ilid || ct.kind != K_INT || ct.flag || ct.a != 8: return
+ ix = sm.ctx.exprs[s0.c]
+ if ix.kind != EK_INDEX || ix.flag || a64_chk.idx_needs_chk(g, s0.c, ix): return
+ et = sm.tys[sm.einfo[s0.c].ty]
+ if et.kind != K_INT || et.flag || et.a != 8: return
+ bt = sm.einfo[ix.a].ty
+ if sm.tys[bt].kind != K_PTR || sm.vec_buf_elem(bt) != NO: return
+ pr = pinned_of(g, ix.a); plid = if pr != 0: sm.einfo[ix.a].r1 else: NO
+ if pr == 0 || plid == ilid || plid == clid || !_is_loc_id(sm, ix.b, ilid): return
+ s1 = sm.ctx.stmts[sm.ctx.ids[st.c + 1]]
+ los uint[4]; his uint[4]; xrs uint[4]; na = 0
+ if s1.kind == SK_IF:
+  d = sm.ctx.ifs[s1.a]
+  if d.has_bind || d.eb_n != 0 || d.el_n > 3: return
+  r0 = _match_byte_rng(sm, d.cond, clid); xr0 = _inc_cnt_reg(g, d.th_s, d.th_n, ilid, clid, plid)
+  if !r0.ok || xr0 == 0 || xr0 == er: return
+  los[0] = r0.lo; his[0] = r0.hi; xrs[0] = xr0; na = 1
+  for q..d.el_n:
+   el = sm.ctx.elifs[d.el_s + q]
+   if el.has_bind: return
+   rk = _match_byte_rng(sm, el.cond, clid); xrk = _inc_cnt_reg(g, el.b_s, el.b_n, ilid, clid, plid)
+   if !rk.ok || xrk == 0 || xrk == er: return
+   for j..na { if !(his[j] < rk.lo || rk.hi < los[j]): return }
+   los[na] = rk.lo; his[na] = rk.hi; xrs[na] = xrk; na++
+ elif s1.kind == SK_MATCH:
+  if !_is_loc_id(sm, s1.a, clid) || s1.c == 0 || s1.c > 8: return
+  for q..s1.c:
+   ar = sm.ctx.arms[s1.b + q]
+   if ar.p_n == 1 && sm.ctx.pats[ar.p_s].kind == PK_WILD { if ar.b_n == 0 { break }; return }
+   if ar.b_n == 0: return
+   xrk = _inc_cnt_reg(g, ar.b_s, ar.b_n, ilid, clid, plid)
+   if xrk == 0 || xrk == er: return
+   for j..ar.p_n:
+    pt = sm.ctx.pats[ar.p_s + j]; lo = 0; hi = 0
+    if pt.kind == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, false); if md == 0 { continue }; if md != 1 || lo_u + sp_u > 255 { return }; lo = lo_u; hi = lo_u + sp_u }
+    elif pt.kind == PK_INT || pt.kind == PK_CHAR { w = if pt.kind == PK_INT: a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, ct) else: pt.ival; if w > 255 { return }; lo = w; hi = w }
+    else: return
+    if xrk == 0 { continue }
+    if na >= 4: return
+    for prev..na { if !(his[prev] < lo || hi < los[prev]): return }
+    los[na] = lo; his[na] = hi; xrs[na] = xrk; na++
+  if na == 0: return
+ else: return
+ if eimm <= 0xfff: g.a.movz(9, eimm, 0) elif er != 0: g.a.mov_reg(9, er) else: ld64_fp(g, 9, eslot)
+ g.a.subs(10, 9, ir); j_sk0 = g.a.reserve()
+ g.a.cmp_imm(10, 32); j_sk1 = g.a.reserve()
+ g.a.add(11, pr, ir)
+ for k..na:
+  if los[k] == his[k] { if los[k] != 0 { g.a.movz(14, los[k], 0); g.a.dup_16b(20 + k * 2, 14) } }
+  else { if los[k] != 0 { g.a.movz(14, los[k], 0); g.a.dup_16b(20 + k * 2, 14) }; g.a.movz(14, his[k] - los[k], 0); g.a.dup_16b(21 + k * 2, 14) }
+ g.a.align16(); outer = g.a.pos()
+ g.a.lsr_imm(12, 10, 5)
+ g.a.cmp_imm(12, 127); j_cap = g.a.reserve()
+ g.a.movz(12, 127, 0)
+ g.a.patch_cc_here(j_cap, CC_LS)
+ g.a.mov_reg(13, 12)
+ for k..na { g.a.movi_16b_0(k); g.a.movi_16b_0(4 + k) }
+ g.a.align16(); inner = g.a.pos()
+ g.a.ldp_q_post(16, 17, 11, 32 as int)
+ for k..na:
+  if los[k] == his[k]:
+   if los[k] == 0 { g.a.cmeq_16b_0(18, 16); g.a.cmeq_16b_0(19, 17) }
+   else { g.a.cmeq_16b(18, 16, 20 + k * 2); g.a.cmeq_16b(19, 17, 20 + k * 2) }
+  else:
+   if los[k] == 0 { g.a.cmhs_16b(18, 21 + k * 2, 16); g.a.cmhs_16b(19, 21 + k * 2, 17) }
+   else { g.a.sub_16b(18, 16, 20 + k * 2); g.a.sub_16b(19, 17, 20 + k * 2); g.a.cmhs_16b(18, 21 + k * 2, 18); g.a.cmhs_16b(19, 21 + k * 2, 19) }
+  g.a.sub_16b(k, k, 18); g.a.sub_16b(4 + k, 4 + k, 19)
+ g.a.subs_imm(13, 13, 1); g.a.b_cc(CC_NE, (inner as int) - (g.a.pos() as int))
+ for k..na { g.a.add_16b(k, k, 4 + k); g.a.uaddlv_16b(k, k); g.a.umov_h0(14, k); g.a.add(xrs[k], xrs[k], 14) }
+ g.a.add_lsl(ir, ir, 12, 5)
+ g.a.sub(10, 9, ir); g.a.cmp_imm(10, 32); g.a.b_cc(CC_HS, (outer as int) - (g.a.pos() as int))
+ g.a.patch_cc_here(j_sk0, CC_LO); g.a.patch_cc_here(j_sk1, CC_LO)
+
+// --- 3. 4x-unrolled strided constant byte-store loop (`while j <= n { p[j] = K; j += step }`) ---
+try_strided_byte_fill(g *AGen, st Stmt) bool uses alloc mem:
+ if g.esp != 0 || g.esp_lim < 5 || st.c != 2: return false
+ sm = g.sm; ce = sm.ctx.exprs[st.a]
+ if ce.kind != EK_BINARY || (ce.a != BO_LE && ce.a != BO_LT): return false
+ if sm.einfo[ce.b].ty != T_U64 || sm.einfo[ce.c].ty != T_U64: return false
+ jr = pinned_of(g, ce.b); nr = pinned_of(g, ce.c)
+ if jr == 0 || nr == 0: return false
+ jlid = sm.einfo[ce.b].r1; nlid = sm.einfo[ce.c].r1
+ if jlid == nlid: return false
+ id0 = sm.ctx.ids[st.b]; id1 = sm.ctx.ids[st.b + 1]
+ s0 = sm.ctx.stmts[id0]; s1 = sm.ctx.stmts[id1]
+ si0 = sm.sinfo[id0]; si1 = sm.sinfo[id1]
+ if s0.kind != SK_ASSIGN || si0.is_new || s0.b != AO_SET: return false
+ if s1.kind != SK_ASSIGN || si1.is_new || s1.b != AO_ADD: return false
+ if !_is_loc_id(sm, s1.a, jlid) || sm.einfo[s1.c].ty != T_U64: return false
+ sr = pinned_of(g, s1.c)
+ if sr == 0: return false
+ slid = sm.einfo[s1.c].r1
+ if slid == jlid || slid == nlid: return false
+ ix = sm.ctx.exprs[s0.a]
+ if ix.kind != EK_INDEX || ix.flag || a64_chk.idx_needs_chk(g, s0.a, ix): return false
+ et = sm.tys[sm.einfo[s0.a].ty]
+ if et.kind != K_INT || et.flag || et.a != 8: return false
+ bt = sm.einfo[ix.a].ty
+ if sm.tys[bt].kind != K_PTR || sm.vec_buf_elem(bt) != NO: return false
+ pr = pinned_of(g, ix.a)
+ if pr == 0 || !_is_loc_id(sm, ix.b, jlid): return false
+ plid = sm.einfo[ix.a].r1
+ if plid == jlid || plid == nlid || plid == slid: return false
+ kv_imm = small_imm(sm, s0.c)
+ if kv_imm > 255: return false
+ is_lt = ce.a == BO_LT
+ g.a.cmp(jr, nr); j_done0 = g.a.reserve()
+ if is_lt: g.a.sub_imm(15, nr, 1) else: g.a.mov_reg(15, nr)
+ kv = if kv_imm == 0: 31 else { g.a.movz(9, kv_imm, 0); 9 }
+ j_sc0 = g.a.reserve()
+ g.a.movz(16, 0x0100, 3)
+ g.a.cmp(sr, 16); j_sc1 = g.a.reserve()
+ g.a.cmp(15, 16); j_sc2 = g.a.reserve()
+ g.a.add(16, 15, sr); g.a.adds(16, pr, 16); j_sc3 = g.a.reserve()
+ g.a.lsl_imm(12, sr, 1); g.a.add(13, sr, 12); g.a.lsl_imm(11, sr, 2)
+ g.a.subs(16, 15, 13); j_t0 = g.a.reserve()
+ g.a.cmp(jr, 16); j_t1 = g.a.reserve()
+ g.a.add(10, pr, jr); g.a.add(14, pr, 16)
+ g.a.align16(); lp4 = g.a.pos()
+ g.a.str_uoff(kv, 10, 1, 0)
+ g.a.str_reg(kv, 10, sr, 1)
+ g.a.str_reg(kv, 10, 12, 1)
+ g.a.str_reg(kv, 10, 13, 1)
+ g.a.add(10, 10, 11)
+ g.a.cmp(10, 14)
+ g.a.b_cc(CC_LS, (lp4 as int) - (g.a.pos() as int))
+ g.a.sub(jr, 10, pr)
+ g.a.patch_cc_here(j_t0, CC_LO); g.a.patch_cc_here(j_t1, CC_HI)
+ g.a.cmp(jr, 15); j_done1 = g.a.reserve()
+ lp1 = g.a.pos()
+ g.a.str_reg(kv, pr, jr, 1)
+ g.a.add(jr, jr, sr)
+ g.a.cmp(jr, 15)
+ g.a.b_cc(CC_LS, (lp1 as int) - (g.a.pos() as int))
+ j_done2 = g.a.reserve()
+ g.a.patch_cbz_here(j_sc0, sr); g.a.patch_cc_here(j_sc1, CC_HS); g.a.patch_cc_here(j_sc2, CC_HS); g.a.patch_cc_here(j_sc3, CC_HS)
+ lps = g.a.pos()
+ g.a.str_reg(kv, pr, jr, 1)
+ g.a.add(jr, jr, sr)
+ g.a.cmp(jr, nr)
+ g.a.b_cc(if is_lt: CC_LO else: CC_LS, (lps as int) - (g.a.pos() as int))
+ g.a.patch_cc_here(j_done0, if is_lt: CC_HS else: CC_HI)
+ g.a.patch_cc_here(j_done1, CC_HI)
+ g.a.patch_b_here(j_done2)
+ true
+
+// --- 4. Direct-to-sret scalar-field struct returns (frameless + zero temp copies) ---
+_reads_ptr(sm *Sema, eid uint) bool:
+ cur = eid
+ while sm.ctx.exprs[cur].kind == EK_CAST { cur = sm.ctx.exprs[cur].b }
+ ex = sm.ctx.exprs[cur]; ei = sm.einfo[cur]
+ (ex.kind == EK_IDENT && ei.rk == RK_SELF_FIELD) || (ex.kind == EK_FIELD && ei.rk == RK_FIELD && ei.r3 != 0)
+
+can_ret_struct(sm *Sema, fid, eid uint) bool uses mem:
+ if fid == NO: return false
+ f = sm.fns[fid]
+ if f.ens_n != 0 || f.ret_lid != NO || !fn_has_sret(sm, f.ret, f.fallible): return false
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind != EK_STRUCT || ei.ty != f.ret || ex.c == 0: return false
+ sid = sm.tys[f.ret].a; si = sm.structs[sid]
+ if si.size == 0 || si.size > 128: return false
+ alias_ret = f.recv != NO && sm.tys[f.recv].kind == K_STRUCT && sm.tys[f.recv].a == sid
+ if !alias_ret:
+  for pi..f.par_n:
+   pt = sm.fparams[f.par_s + pi].ty
+   if sm.is_ptr(pt) { inn = sm.tys[pt].a; if inn == f.ret || inn == T_VOID || inn == T_U8 { alias_ret = true; break } }
+ for i..ex.c:
+  fi = sm.tids[ei.ord_s + i]
+  if fi == NO: continue
+  sf = sm.sfields[si.f_s + fi]; ve = sm.ctx.lfields[ex.b + i].val
+  sz = sm.ty_size(sf.ty)
+  if !is_scalar(sm, sf.ty) || !(sz == 1 || sz == 2 || sz == 4 || sz == 8) || sf.off > sz * 4095 || (sf.off & (sz - 1)) != 0: return false
+  if !can_simple(sm, ve, sf.ty): return false
+  if alias_ret && _reads_ptr(sm, ve): return false
+ true
+
+try_ret_struct(g *AGen, eid uint) bool uses alloc mem:
+ if g.clean.len != 0 || !can_ret_struct(g.sm, g.cur_fn, eid): return false
+ sm = g.sm; f = sm.fns[g.cur_fn]; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ sid = sm.tys[f.ret].a; si = sm.structs[sid]
+ sr = if g.sret_reg != 0: g.sret_reg else { ld64_fp(g, 14, g.sret_off); 14 }
+ ninit = 0
+ for i..ex.c { if sm.tids[ei.ord_s + i] != NO: ninit++ }
+ zeroed = ninit < si.f_n
+ if zeroed: emit_zero(g, sr, si.size)
+ for i..ex.c:
+  fi = sm.tids[ei.ord_s + i]
+  if fi == NO: continue
+  sf = sm.sfields[si.f_s + fi]; ve = sm.ctx.lfields[ex.b + i].val; sz = ty_size_c(g, sf.ty)
+  if small_imm(sm, ve) == 0:
+   if !zeroed: g.a.str_uoff(31, sr, sz, sf.off)
+  else:
+   vr = pinned_read(g, ve)
+   if vr != 0 && sm.einfo[ve].ty == sf.ty: g.a.str_uoff(vr, sr, sz, sf.off)
+   else { _= try_emit_simple(g, ve, 0); g.a.str_uoff(0, sr, sz, sf.off) }
+ if sr != 0: g.a.mov_reg(0, sr)
+ if f.fallible: g.a.movz(1, 0, 0)
+ emit_epilog(g); true

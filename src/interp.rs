@@ -405,6 +405,7 @@ impl<'a> Vm<'a> {
             Ctz => Some(u64::from(arg(0).trailing_zeros())),
             Bswap32 => Some(u64::from((arg(0) as u32).swap_bytes())),
             Bswap64 => Some(arg(0).swap_bytes()),
+            Umulh => Some(((u128::from(arg(0)) * u128::from(arg(1))) >> 64) as u64),
             SysRandom => { self.require_os()?; self.rt_sys_random(arg(0), arg(1)) }
             Sha256Block => self.rt_sha256_block(arg(0), arg(1)),
             TcpListen => { self.require_os()?; self.rt_tcp_listen(arg(0), arg(1), arg(2)) }

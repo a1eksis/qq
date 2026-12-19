@@ -352,7 +352,7 @@ impl Parser<'_> {
     fn parse_effects(&mut self) -> Vec<String> {
         let mut effects = Vec::new();
         if self.eat(&TokKind::Uses) {
-            while self.at_ident() && !self.at_req_kw(false) && self.peek(1).kind != TokKind::LParen {
+            while self.at_ident() && !self.at_clause_kw("req", false) && !self.at_clause_kw("ens", false) && self.peek(1).kind != TokKind::LParen {
                 effects.push(self.expect_ident("effect name").0);
                 self.eat(&TokKind::Comma);
             }
@@ -360,23 +360,10 @@ impl Parser<'_> {
         effects
     }
 
-    fn at_req_kw(&self, in_body: bool) -> bool {
-        if !matches!(&self.cur().kind, TokKind::Ident(s) if s == "req") { return false; }
-        if !in_body { return true; }
-        match &self.peek(1).kind {
-            TokKind::Ident(s) => !crate::types::is_scalar_type_name(s) && !super::is_upper_ident(s),
-            TokKind::Int(_) | TokKind::Float(_) | TokKind::Char(_) | TokKind::Str(_)
-            | TokKind::True | TokKind::False | TokKind::None | TokKind::Bang | TokKind::Tilde => true,
-            TokKind::LParen => self.peek(1).ws_before,
-            TokKind::Star => !self.peek(2).ws_before,
-            _ => false,
-        }
-    }
-
     fn parse_contracts(&mut self, skip_nl: bool) -> (Vec<ExprId>, Vec<ExprId>) {
         let (mut reqs, mut ens) = (Vec::new(), Vec::new());
-        while self.at_req_kw(false) || self.at(&TokKind::Ens) {
-            let is_req = self.at_req_kw(false);
+        while self.at_clause_kw("req", false) || self.at_clause_kw("ens", false) {
+            let is_req = self.at_clause_kw("req", false);
             self.bump();
             let e = self.parse_expr();
             (if is_req { &mut reqs } else { &mut ens }).push(e);
@@ -401,7 +388,7 @@ impl Parser<'_> {
         let mut err_set = None;
         if self.eat(&TokKind::Bang) {
             fallible = true;
-            if self.at_ident() {
+            if self.at_ident() && !(self.cur().ws_before && (self.at_clause_kw("req", true) || self.at_clause_kw("ens", true))) {
                 err_set = Some(self.parse_err_set());
             }
         }
@@ -436,12 +423,13 @@ impl Parser<'_> {
         let mut started = false;
         self.with_flags(false, false, |p| {
             p.parse_framed(BLOCK_OPTS, |p| {
-                if !started && p.at_req_kw(true) {
+                if !started && p.at_clause_kw("req", true) {
                     p.bump();
                     reqs.push(p.parse_expr());
                     return None;
                 }
-                if !started && p.eat(&TokKind::Ens) {
+                if !started && p.at_clause_kw("ens", true) {
+                    p.bump();
                     ens.push(p.parse_expr());
                     return None;
                 }

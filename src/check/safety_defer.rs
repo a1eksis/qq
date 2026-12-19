@@ -159,7 +159,10 @@ impl Checker<'_> {
                 st.raii.remove(bind_vid);
                 self.check_cleanup_borrow(arena, sc, st, *bind_vid, *ty, *cid, *span, sum);
                 if targets.is_empty() {
+                    // A local's own scope ends after its loops. Still invalidate any returned views.
+                    let active = std::mem::take(&mut sc.iter_owners);
                     self.invalidate_owner(sc, st, *bind_vid, None, cid.0 | (1 << 30), *span);
+                    sc.iter_owners = active;
                     self.invalidate_arena_owner(st, *bind_vid, None);
                 }
                 for (vid, path) in targets { self.close_vid(*cid, *vid, path, *span, sc, st, "close", cid.0 | (1 << 30)); }

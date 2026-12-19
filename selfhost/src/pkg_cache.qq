@@ -15,7 +15,7 @@ is_valid_sha256(s str) bool:
 is_safe_rel_path(raw str) bool:
  if raw.len == 0 || raw[0] == '/': return false
  for b in raw:
-  if b == 0 || b == '\r' || b == '\n' || b == '\\' || b == ':': return false
+  if b in 0, '\r', '\n', '\\', ':': return false
  i = 0
  depth = 0
  while i < raw.len:
@@ -40,7 +40,7 @@ has_rel_seg(raw str) bool:
  false
 
 is_ignored(name str) bool:
- name == ".git" || name == "target" || name == ".DS_Store" || name == "qq.lock"
+ name in ".git", "target", ".DS_Store", "qq.lock"
 
 join_raw(sp *Pool, a str, b str) str uses alloc mem:
  if a.len == 0 || a == ".": return sp.dup(b)
@@ -96,12 +96,12 @@ random_hex(sp *Pool) str uses io alloc mem:
   for i..n: seed[i] = seed[i] ^ rb[i]
  out byte[64]
  crypto.sha256_hex(seed.ptr, 32, out.ptr)
- sp.dup(out[0..32] as str)
+ sp.dup(out[..32] as str)
 
 /// Atomically creates a unique empty subdirectory under `parent`; never removes a pre-existing directory.
 make_unique_dir(sp *Pool, parent str, prefix str, err *str) str uses io alloc mem:
  if fs.path_kind(parent) != fs.PK_DIR { *err = join2(sp, "not_dir:", parent); return "" }
- for _t..64:
+ for _..64:
   cand = join_raw(sp, parent, join3(sp, prefix, ".", random_hex(sp)))
   if fs.path_kind(cand) != fs.PK_MISSING: continue
   ok = true
@@ -118,7 +118,7 @@ write_atomic(sp *Pool, path str, data str, err *str) bool uses io alloc mem:
  ek = fs.path_kind(path)
  if ek != fs.PK_MISSING && ek != fs.PK_FILE { *err = join2(sp, "not_file:", path); return false }
  dir = str.path_dir(path); base = path_base(path)
- for _t..64:
+ for _..64:
   tmp = join_raw(sp, dir, join3(sp, base, ".tmp.", random_hex(sp)))
   opened = true
   f = fs.create_excl(tmp) !open { opened = false; fs.File{fd = -1} }
@@ -138,21 +138,18 @@ write_atomic(sp *Pool, path str, data str, err *str) bool uses io alloc mem:
  *err = "tmp_file_fail"
  false
 
-require_real_dir(sp *Pool, p str, err *str) bool uses io alloc mem:
+_require_kind(sp *Pool, p str, want int, bad_pfx str, err *str) bool uses io alloc mem:
  k = fs.path_kind(p)
- if k == fs.PK_DIR: return true
- if k == fs.PK_LINK: *err = join2(sp, "symlink:", p)
- elif k == fs.PK_MISSING: *err = join2(sp, "missing:", p)
- else: *err = join2(sp, "not_dir:", p)
+ if k == want: return true
+ pfx = if k == fs.PK_LINK: "symlink:" elif k == fs.PK_MISSING: "missing:" else: bad_pfx
+ *err = join2(sp, pfx, p)
  false
 
+require_real_dir(sp *Pool, p str, err *str) bool uses io alloc mem:
+ _require_kind(sp, p, fs.PK_DIR, "not_dir:", err)
+
 require_real_file(sp *Pool, p str, err *str) bool uses io alloc mem:
- k = fs.path_kind(p)
- if k == fs.PK_FILE: return true
- if k == fs.PK_LINK: *err = join2(sp, "symlink:", p)
- elif k == fs.PK_MISSING: *err = join2(sp, "missing:", p)
- else: *err = join2(sp, "not_file:", p)
- false
+ _require_kind(sp, p, fs.PK_FILE, "not_file:", err)
 
 require_under(sp *Pool, root str, rel str, want_dir bool, err *str) str uses io alloc mem:
  if !is_safe_rel_path(rel) || !has_rel_seg(rel):
@@ -168,7 +165,7 @@ require_under(sp *Pool, root str, rel str, want_dir bool, err *str) str uses io 
   if i < rel.len: i++
   if seg.len == 0 || seg == ".": continue
   cur = join_raw(sp, cur, seg)
-  more = has_rel_seg(rel[i..rel.len])
+  more = has_rel_seg(rel[i..])
   if more || want_dir:
    if !require_real_dir(sp, cur, err): return ""
   else:
@@ -179,49 +176,28 @@ struct TreeEnt:
  rel str
  abs str
 
-_collect_tree(sp *Pool, root str, cur str, rel_pre str, out *Vec<TreeEnt>, err *str) bool uses io alloc mem:
- dl = fs.list_dir(cur) !_:
+_collect_tree(sp *Pool, cur str, rel_pre str, out *Vec<TreeEnt>, err *str) bool uses io alloc mem:
+ use dl = fs.list_dir(cur) !_:
   *err = join2(sp, "readdir:", cur)
   return false
- ok = true
  for i..dl.names.len:
   nm = dl.names[i]
-  if is_ignored(nm): continue
-  if nm == "." || nm == "..": continue
+  if is_ignored(nm) || nm in ".", "..": continue
   ap = join_raw(sp, cur, nm)
   rp = if rel_pre.len == 0: sp.dup(nm) else: join3(sp, rel_pre, "/", nm)
   k = fs.path_kind(ap)
-  if k == fs.PK_DIR { if !_collect_tree(sp, root, ap, rp, out, err) { ok = false; break } }
+  if k == fs.PK_DIR { if !_collect_tree(sp, ap, rp, out, err): return false }
   elif k == fs.PK_FILE: out.push(TreeEnt{rel=rp abs=ap})
-  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", ap); ok = false; break }
-  else { *err = join2(sp, "non_regular:", ap); ok = false; break }
- dl.close()
- ok
-
-_sift_down(v *Vec<TreeEnt>, st, end uint):
- r = st
- while r * 2 + 1 < end:
-  c = r * 2 + 1
-  if c + 1 < end && str_lt(v[c].rel, v[c + 1].rel): c++
-  if !str_lt(v[r].rel, v[c].rel): break
-  t = v[r]; v[r] = v[c]; v[c] = t; r = c
-
-_sort_tree(v *Vec<TreeEnt>):
- n = v.len
- if n < 2: return
- i = n / 2
- while i > 0 { i--; _sift_down(v, i, n) }
- e = n - 1
- while e > 0 { t = v[0]; v[0] = v[e]; v[e] = t; _sift_down(v, 0, e); e-- }
+  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", ap); return false }
+  else { *err = join2(sp, "non_regular:", ap); return false }
+ true
 
 /// Deterministic canonical tree SHA-256 (`qq-tree-v1\n`, sorted rel paths; rejects symlinks/non-regular).
 hash_dir(sp *Pool, root str, err *str) str uses io alloc mem:
  if !require_real_dir(sp, root, err): return ""
- ents = vec.new<TreeEnt>()
- if !_collect_tree(sp, root, root, "", &ents, err):
-  ents.close()
-  return ""
- _sort_tree(&ents)
+ use ents = vec.new<TreeEnt>()
+ if !_collect_tree(sp, root, "", &ents, err): return ""
+ ents.sort_by(|a, b| str.cmp(a.rel, b.rel))
  st = crypto.sha256_init()
  hdr = "qq-tree-v1\n"
  st.update(hdr.ptr, hdr.len)
@@ -231,19 +207,14 @@ hash_dir(sp *Pool, root str, err *str) str uses io alloc mem:
   _put_le64(lb.ptr, e.rel.len)
   st.update(lb.ptr, 8)
   st.update(e.rel.ptr, e.rel.len)
-  if fs.path_kind(e.abs) != fs.PK_FILE:
-   *err = join2(sp, "not_file:", e.abs)
-   ents.close()
-   return ""
+  if fs.path_kind(e.abs) != fs.PK_FILE { *err = join2(sp, "not_file:", e.abs); return "" }
   data = fs.read_all(e.abs) !_:
    *err = join2(sp, "read:", e.abs)
-   ents.close()
    return ""
   _put_le64(lb.ptr, data.len)
   st.update(lb.ptr, 8)
   if data.len > 0: st.update(data.ptr, data.len)
   free_str(data)
- ents.close()
  dig byte[32]
  st.finish(dig.ptr)
  sb = str.buf_with_cap(64)
@@ -262,24 +233,22 @@ copy_tree_safe(sp *Pool, src str, dst str, err *str) bool uses io alloc mem:
   fs.make_dir(dst) !_:
    *err = join2(sp, "mkdir:", dst); return false
  if !require_real_dir(sp, dst, err): return false
- dl = fs.list_dir(src) !_:
+ use dl = fs.list_dir(src) !_:
   *err = join2(sp, "readdir:", src)
   return false
- ok = true
  for i..dl.names.len:
   nm = dl.names[i]
-  if is_ignored(nm) || nm == "." || nm == "..": continue
+  if is_ignored(nm) || nm in ".", "..": continue
   fp = join_raw(sp, src, nm)
   tp = join_raw(sp, dst, nm)
   k = fs.path_kind(fp)
-  if k == fs.PK_DIR { if !copy_tree_safe(sp, fp, tp, err) { ok = false; break } }
+  if k == fs.PK_DIR { if !copy_tree_safe(sp, fp, tp, err): return false }
   elif k == fs.PK_FILE:
-   if fs.path_kind(tp) != fs.PK_MISSING { *err = join2(sp, "exists:", tp); ok = false; break }
-   if !_copy_reg(fp, tp) { *err = join2(sp, "copy:", fp); ok = false; break }
-  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", fp); ok = false; break }
-  else { *err = join2(sp, "non_regular:", fp); ok = false; break }
- dl.close()
- ok
+   if fs.path_kind(tp) != fs.PK_MISSING { *err = join2(sp, "exists:", tp); return false }
+   if !_copy_reg(fp, tp) { *err = join2(sp, "copy:", fp); return false }
+  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", fp); return false }
+  else { *err = join2(sp, "non_regular:", fp); return false }
+ true
 
 check_cache_parents(sp *Pool, allow_missing bool, err *str) str uses io alloc mem:
  r = cache_root(sp)
@@ -306,7 +275,7 @@ verify_cached(sp *Pool, hash str, err *str) bool uses io alloc mem:
  if !require_real_dir(sp, dir, err): return false
  got = hash_dir(sp, dir, err)
  if got.len == 0: return false
- if got != hash { *err = join2(sp, "sha_mismatch:", got[0..12]); return false }
+ if got != hash { *err = join2(sp, "sha_mismatch:", got[..12]); return false }
  true
 
 _mkdir_p(path str) bool uses io:
@@ -326,7 +295,7 @@ store_dir(sp *Pool, src str, expected_sha str, err *str) str uses io alloc mem:
  if expected_sha.len > 0 && !is_valid_sha256(expected_sha) { *err = "bad_expected_sha"; return "" }
  hex = hash_dir(sp, src, err)
  if hex.len == 0: return ""
- if expected_sha.len > 0 && hex != expected_sha { *err = join2(sp, "sha_mismatch:", hex[0..12]); return "" }
+ if expected_sha.len > 0 && hex != expected_sha { *err = join2(sp, "sha_mismatch:", hex[..12]); return "" }
  base = check_cache_parents(sp, true, err)
  if base.len == 0: return ""
  if fs.path_kind(base) == fs.PK_MISSING:
@@ -376,10 +345,10 @@ _read_src_rel(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
   if ln.len == 0 || ln[0] == '#': continue
   if ln[0] == '[': break
   if eq = str.index_of_byte(ln, '='):
-   key = str.trim(ln[0..eq])
-   if key == "src" || key == "src_dir":
-    v = str.trim(ln[eq + 1..ln.len])
-    if v.len >= 2 && (v[0] == '"' || v[0] == '\''): v = v[1..v.len - 1]
+   key = str.trim(ln[..eq])
+   if key in "src", "src_dir":
+    v = str.trim(ln[eq + 1..])
+    if v.len >= 2 && (v[0] in '"', '\''): v = v[1..v.len - 1]
     res = sp.dup(v)
     break
  free_str(text)
@@ -419,11 +388,10 @@ pkg_src_dir(sp *Pool, hash str, err *str) str uses io alloc mem:
  dir_src_dir(sp, join_raw(sp, base, hash), err)
 
 _dir_bytes(sp *Pool, dir str) uint uses io alloc mem:
- dl = fs.list_dir(dir) !_: return 0
+ use dl = fs.list_dir(dir) !_: return 0
  tot = 0
- for i..dl.names.len:
-  nm = dl.names[i]
-  if nm == "." || nm == "..": continue
+ for nm in dl.names:
+  if nm in ".", "..": continue
   p = join_raw(sp, dir, nm)
   k = fs.path_kind(p)
   if k == fs.PK_DIR: tot += _dir_bytes(sp, p)
@@ -433,51 +401,47 @@ _dir_bytes(sp *Pool, dir str) uint uses io alloc mem:
     sz = file_size(fd as uint)
     if sz > 0: tot += sz as uint
     _=close_fd(fd as uint)
- dl.close()
  tot
 
 print_err(msg str, as_json bool, code int) int uses io alloc mem:
  if as_json:
-  sb = str.buf_new(); sb.push("{\"ok\":false,\"err\":"); json.push_str(&sb, msg); sb.push_byte('}')
-  io.println(sb.as_str()); sb.close()
+  use sb = str.buf_new(); sb.push("{\"ok\":false,\"err\":"); json.push_str(&sb, msg); sb.push_byte('}')
+  io.println(sb.as_str())
  else { io.eprint("err "); io.eprintln(msg) }
  code
 
 cmd_cache(sp *Pool, sub str, as_json bool) int uses io alloc mem:
  act = if sub.len == 0: "dir" else: sub
  r = cache_root(sp)
- if act == "dir" || act == "path":
+ if act in "dir", "path":
   if as_json:
-   sb = str.buf_new(); sb.push("{\"dir\":"); json.push_str(&sb, r); sb.push_byte('}')
-   io.println(sb.as_str()); sb.close()
+   use sb = str.buf_new(); sb.push("{\"dir\":"); json.push_str(&sb, r); sb.push_byte('}')
+   io.println(sb.as_str())
   else: io.println(r)
   return 0
  err = ""
  if act == "ls":
   base = check_cache_parents(sp, true, &err)
   if base.len == 0: return print_err(err, as_json, 1)
-  hs = vec.new<str>()
+  use hs = vec.new<str>()
   if fs.path_kind(base) == fs.PK_DIR:
-   dl = fs.list_dir(base) !_:
-    hs.close(); return print_err("readdir", as_json, 1)
-   for i..dl.names.len:
-    nm = dl.names[i]
+   use dl = fs.list_dir(base) !_: return print_err("readdir", as_json, 1)
+   for nm in dl.names:
     if is_valid_sha256(nm) && fs.path_kind(join_raw(sp, base, nm)) == fs.PK_DIR: hs.push(sp.dup(nm))
-   dl.close()
   sort_strs(&hs)
+  use sb = str.buf_new()
   if as_json:
-   sb = str.buf_new(); sb.push_byte('[')
+   sb.push_byte('[')
    for i..hs.len:
     if i > 0: sb.push_byte(',')
     b = _dir_bytes(sp, join_raw(sp, base, hs[i]))
-    sb.push("{\"sha\":"); json.push_str(&sb, hs[i][0..12]); sb.push(",\"sha256\":"); json.push_str(&sb, hs[i]); sb.push(",\"bytes\":"); sb.push_u64(b); sb.push_byte('}')
-   sb.push_byte(']'); io.println(sb.as_str()); sb.close()
+    sb.push("{\"sha\":"); json.push_str(&sb, hs[i][..12]); sb.push(",\"sha256\":"); json.push_str(&sb, hs[i]); sb.push(f",\"bytes\":{b}}}")
+   sb.push_byte(']'); io.println(sb.as_str())
   else:
-   for i..hs.len:
-    b = _dir_bytes(sp, join_raw(sp, base, hs[i]))
-    sb = str.buf_new(); sb.push(hs[i][0..12]); sb.push_byte(' '); sb.push_u64(b); sb.push_byte('B')
-    io.println(sb.as_str()); sb.close()
-  hs.close(); return 0
+   for h in hs:
+    b = _dir_bytes(sp, join_raw(sp, base, h))
+    sb.clear(); sb.push(f"{h[..12]} {b}B"); io.println(sb.as_str())
+  return 0
  if act == "clean":
   base = check_cache_parents(sp, true, &err)
   if base.len == 0: return print_err(err, as_json, 1)

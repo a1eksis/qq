@@ -211,53 +211,6 @@ impl Checker<'_> {
     #[inline] pub(super) fn is_escape_expr_ty(&self, id: ExprId) -> bool { let t = self.expr_ty[id.0 as usize]; t != NO_TY && is_escape_ty(&self.types, t, &mut Vec::new()) }
     #[inline] pub(super) fn check_nonnull_ty(&self, ty: TyId) -> bool { ty != self.types.void && ty != self.types.error && has_nonnull_default(&self.types, self.mod_meta(), ty, &mut Vec::new()) }
 
-    pub(super) fn check_nonnull_fn_ret(&mut self, arena: &Arena, fi: usize, ret: TyId, body: &[StmtId], span: Span) {
-        if !self.check_nonnull_ty(ret) || self.stmts_yield_val(arena, body) { return; }
-        let name = self.fns[fi].display_name(&self.types);
-        self.diags.error("E116", span, format!("function '{name}' must return a value of non-null type '{}' on all paths", self.types.display(ret)));
-    }
-
-    fn expr_yields_val(&self, arena: &Arena, id: ExprId) -> bool {
-        if matches!(self.expr_res.get(&id), Some(ExprRes::Builtin(Builtin::Trap | Builtin::Rt(RuntimeFn::Exit)))) { return true; }
-        match arena.get_expr(id).0 {
-            Expr::IfExpr { then_body, elifs, else_body, .. } => {
-                !else_body.is_empty() && self.stmts_yield_val(arena, then_body)
-                    && elifs.iter().all(|(_, _, b)| self.stmts_yield_val(arena, b))
-                    && self.stmts_yield_val(arena, else_body)
-            }
-            Expr::MatchExpr { scrut, arms } => {
-                let st = self.expr_ty[scrut.0 as usize];
-                st != NO_TY && match_is_exhaustive(&self.types, st, arms) && arms.iter().all(|a| self.stmts_yield_val(arena, &a.body))
-            }
-            Expr::Trust { body, .. } => self.stmts_yield_val(arena, body),
-            Expr::Catch { inner, arms, .. } => self.expr_yields_val(arena, *inner) && arms.iter().all(|a| self.stmts_yield_val(arena, &a.body)),
-            _ => { let t = self.expr_ty[id.0 as usize]; t != NO_TY && t != self.types.void }
-        }
-    }
-
-    fn stmts_yield_val(&self, arena: &Arena, stmts: &[StmtId]) -> bool {
-        for (i, &sid) in stmts.iter().enumerate() {
-            let is_t = i + 1 == stmts.len();
-            match arena.get_stmt(sid).0 {
-                Stmt::Return(_) | Stmt::Fail(_) => return true,
-                Stmt::Expr(e) if matches!(self.expr_res.get(e), Some(ExprRes::Builtin(Builtin::Trap | Builtin::Rt(RuntimeFn::Exit)))) => return true,
-                Stmt::Expr(e) if is_t => return self.expr_yields_val(arena, *e),
-                Stmt::If { then_body, elifs, else_body, .. } if is_t => {
-                    return !else_body.is_empty() && self.stmts_yield_val(arena, then_body)
-                        && elifs.iter().all(|(_, _, b)| self.stmts_yield_val(arena, b))
-                        && self.stmts_yield_val(arena, else_body);
-                }
-                Stmt::Match { scrut, arms } if is_t => {
-                    let st = self.expr_ty[scrut.0 as usize];
-                    return st != NO_TY && match_is_exhaustive(&self.types, st, arms) && arms.iter().all(|a| self.stmts_yield_val(arena, &a.body));
-                }
-                Stmt::Trust { body, .. } if is_t => return self.stmts_yield_val(arena, body),
-                _ => {}
-            }
-        }
-        false
-    }
-
     pub(super) fn merge_inferred_ret(&mut self, ctx: &mut FnCtx, vt: TyId, last: Option<StmtId>, arena: &Arena, span: Span) {
         let (e, ca) = last.map_or((None, false), |s| (
             match arena.get_stmt(s).0 { Stmt::Expr(e) => Some(*e), _ => None },
@@ -288,38 +241,54 @@ impl Checker<'_> {
     }
 
     pub(super) fn stmts_diverge(&self, arena: &Arena, stmts: &[StmtId]) -> bool {
-        stmts.iter().any(|&sid| match arena.get_stmt(sid).0 {
-            Stmt::Return(_) | Stmt::Fail(_) | Stmt::Break | Stmt::Continue => true,
-            Stmt::Expr(e) => self.expr_diverges(arena, *e),
-            Stmt::If { then_body, elifs, else_body, .. } => {
-                !else_body.is_empty() && self.stmts_diverge(arena, then_body)
-                    && elifs.iter().all(|(_, _, b)| self.stmts_diverge(arena, b))
-                    && self.stmts_diverge(arena, else_body)
+        self.block_exits(arena, stmts, false)
+    }
+
+    // Only a tail statement can supply the block value. A prior unconditional
+    // exit still satisfies the block when the remaining statements are unreachable.
+    pub(super) fn block_exits(&self, arena: &Arena, stmts: &[StmtId], value: bool) -> bool {
+        stmts.iter().enumerate().rev().any(|(i, &sid)| {
+            let tail = value && i + 1 == stmts.len();
+            match arena.get_stmt(sid).0 {
+                Stmt::Return(_) | Stmt::Fail(_) | Stmt::Break | Stmt::Continue => true,
+                Stmt::While { .. } => self.forever_loops.contains(&sid),
+                Stmt::Expr(e) => self.expr_exits(arena, *e, tail),
+                Stmt::If { then_body, elifs, else_body, .. } => {
+                    !else_body.is_empty() && self.block_exits(arena, then_body, tail)
+                        && elifs.iter().all(|(_, _, b)| self.block_exits(arena, b, tail))
+                        && self.block_exits(arena, else_body, tail)
+                }
+                Stmt::Match { scrut, arms } => {
+                    let st = self.expr_ty[scrut.0 as usize];
+                    st != NO_TY && match_is_exhaustive(&self.types, st, arms)
+                        && arms.iter().all(|a| self.block_exits(arena, &a.body, tail))
+                }
+                Stmt::Trust { body, .. } => self.block_exits(arena, body, tail),
+                _ => false,
             }
-            Stmt::Match { scrut, arms } => {
-                let st = self.expr_ty[scrut.0 as usize];
-                st != NO_TY && match_is_exhaustive(&self.types, st, arms) && arms.iter().all(|a| self.stmts_diverge(arena, &a.body))
-            }
-            Stmt::Trust { body, .. } => self.stmts_diverge(arena, body),
-            _ => false,
         })
     }
 
-    fn expr_diverges(&self, arena: &Arena, id: ExprId) -> bool {
-        if matches!(self.expr_res.get(&id), Some(ExprRes::Builtin(Builtin::Trap | Builtin::Rt(RuntimeFn::Exit)))) { return true; }
+    fn expr_exits(&self, arena: &Arena, id: ExprId, value: bool) -> bool {
         match arena.get_expr(id).0 {
             Expr::IfExpr { then_body, elifs, else_body, .. } => {
-                !else_body.is_empty() && self.stmts_diverge(arena, then_body)
-                    && elifs.iter().all(|(_, _, b)| self.stmts_diverge(arena, b))
-                    && self.stmts_diverge(arena, else_body)
+                !else_body.is_empty() && self.block_exits(arena, then_body, value)
+                    && elifs.iter().all(|(_, _, b)| self.block_exits(arena, b, value))
+                    && self.block_exits(arena, else_body, value)
             }
             Expr::MatchExpr { scrut, arms } => {
                 let st = self.expr_ty[scrut.0 as usize];
-                st != NO_TY && match_is_exhaustive(&self.types, st, arms) && arms.iter().all(|a| self.stmts_diverge(arena, &a.body))
+                st != NO_TY && match_is_exhaustive(&self.types, st, arms)
+                    && arms.iter().all(|a| self.block_exits(arena, &a.body, value))
             }
-            Expr::Trust { body, .. } => self.stmts_diverge(arena, body),
-            Expr::Catch { inner, arms, .. } => self.expr_diverges(arena, *inner) && arms.iter().all(|a| self.stmts_diverge(arena, &a.body)),
-            _ => false,
+            Expr::Trust { body, .. } => self.block_exits(arena, body, value),
+            Expr::Catch { inner, arms, .. } => self.expr_exits(arena, *inner, value)
+                && arms.iter().all(|a| self.block_exits(arena, &a.body, value)),
+            _ => {
+                let ty = self.expr_ty[id.0 as usize];
+                (value && ty != NO_TY && ty != self.types.void)
+                    || matches!(self.expr_res.get(&id), Some(ExprRes::Builtin(Builtin::Trap | Builtin::Rt(RuntimeFn::Exit))))
+            }
         }
     }
 

@@ -1,0 +1,169 @@
+/// Linux x86-64 environment, CPU affinity and directory operations.
+import x64_asm.*; import x64_rt_linux.*
+
+_SYS_CLOSE=3; _SYS_READLINK=89; _SYS_GETAFFINITY=204
+_SYS_GETDENTS64=217; _SYS_OPENAT=257
+_O_DIRECTORY=1<<16; _O_CLOEXEC=1<<19; _O_PATH=1<<21
+
+// envp follows argv's terminating null on the initial stack.
+envp(a *Asm,argc_off uint) uses alloc:
+ lea_glob(a,R8,argc_off); a.load(R9,R8,0 as int,8); a.load(R8,R8,8 as int,8)
+ a.lea_idx(R8,R8,R9,3,8 as int)
+
+emit_getenv(a *Asm,argc_off uint) uint uses alloc:
+ p=a.pos(); envp(a,argc_off)
+ a.test_(RSI,RSI); empty=a.jcc_rel32(CC_E)
+ next=a.pos()
+ a.load(RCX,R8,0 as int,8); a.add_i(R8,8 as int)
+ a.test_(RCX,RCX); miss=a.jcc_rel32(CC_E)
+ a.mov_ri64(RDX,0)
+ key=a.pos()
+ a.load(R9,RCX,0 as int,1)
+ a.cmp_i(R9,'=' as int); sep=a.jcc_rel32(CC_E)
+ a.test_(R9,R9); a.jcc_pos(CC_E,next)
+ a.cmp(RDX,RSI); skip=a.jcc_rel32(CC_AE)
+ a.load_idx(R10,RDI,RDX,0,0 as int,1); a.cmp(R9,R10); bad=a.jcc_rel32(CC_NE)
+ a.add_i(RCX,1 as int); a.add_i(RDX,1 as int); a.jmp_pos(key)
+ a.patch_here(sep); a.add_i(RCX,1 as int); a.cmp(RDX,RSI); mismatch=a.jcc_rel32(CC_NE)
+ ret_cstr(a)
+ a.patch_here(skip); a.patch_here(bad); a.patch_here(mismatch)
+ scan=a.pos()
+ a.load(R9,RCX,0 as int,1); a.add_i(RCX,1 as int)
+ a.test_(R9,R9); a.jcc_pos(CC_NE,scan); a.jmp_pos(next)
+ a.patch_here(empty); a.patch_here(miss); ret_none(a)
+ p
+
+emit_cpu_count(a *Asm) uint uses alloc:
+ p=prolog(a,0,0,0,0,8192)
+ a.mov_ri64(RDI,0); a.mov_ri64(RSI,8192); a.mov_rr(RDX,RSP); sys(a,_SYS_GETAFFINITY)
+ a.mov_ri64(R8,0); a.test_(RAX,RAX); err_j=a.jcc_rel32(CC_LE)
+ word_lp=a.pos()
+ a.sub_i(RAX,8 as int); a.load_idx(RCX,RSP,RAX,0,0 as int,8)
+ bit_lp=a.pos()
+ a.test_(RCX,RCX); zero=a.jcc_rel32(CC_E)
+ a.lea(RDX,RCX,-1 as int); a.and_(RCX,RDX); a.add_i(R8,1 as int); a.jmp_pos(bit_lp)
+ a.patch_here(zero); a.test_(RAX,RAX); a.jcc_pos(CC_NE,word_lp)
+ a.patch_here(err_j); a.mov_ri64(RAX,1); a.test_(R8,R8); a.cmovcc(CC_NE,RAX,R8)
+ epilog(a,0,0,0,0)
+ p
+
+// R12 holds the descriptor, R13 the allocation, R14 the result length.
+_open(a *Asm,cstr_pos,free_pos,flags uint) uint uses alloc:
+ a.call_pos(cstr_pos); a.mov_rr(R13,RAX)
+ a.mov_ri64(RDI,0xffffffffffffff9c); a.mov_rr(RSI,RAX); a.mov_ri64(RDX,flags|_O_CLOEXEC)
+ sys(a,_SYS_OPENAT); a.mov_rr(R12,RAX)
+ a.mov_rr(RDI,R13); a.call_pos(free_pos)
+ a.test_(R12,R12); a.jcc_rel32(CC_S)
+
+_finish(a *Asm,open_err,read_err,free_pos uint) uses alloc:
+ ok=a.jmp_rel32()
+ a.patch_here(read_err); a.mov_rr(RDI,R13); a.call_pos(free_pos)
+ a.mov_ri64(R13,0); a.mov_ri64(R14,0)
+ a.patch_here(ok); a.mov_rr(RDI,R12); sys(a,_SYS_CLOSE)
+ a.mov_rr(RAX,R13); a.mov_rr(RDX,R14); done=a.jmp_rel32()
+ a.patch_here(open_err); a.mov_ri64(RAX,0); a.mov_ri64(RDX,0)
+ a.patch_here(done); epilog(a,3,R12,R13,R14)
+
+// Resolve links via an O_PATH descriptor, including execute-only files.
+emit_realpath(a *Asm,ro *Buf,cstr_pos,alloc_pos,free_pos,fmt_pos uint) uint uses alloc mem:
+ walk=_walk(a)
+ p=prolog(a,3,R12,R13,R14,48)
+ a.store(RSP,32 as int,RDI,8); a.store(RSP,40 as int,RSI,8)
+ bad=_open(a,cstr_pos,free_pos,_O_PATH)
+ a.mov_ri64(RDI,4096); a.call_pos(alloc_pos); a.mov_rr(R13,RAX)
+ a.mov_rr(RDI,R12); a.lea(RSI,RSP,31 as int); a.mov_ri64(RAX,0)
+ a.store(RSI,0 as int,RAX,1); a.call_pos(fmt_pos)
+ lea_ro(a,R8,ro_add(ro,"/proc/self/fd/")); a.lea(RDI,RAX,-14 as int)
+ for i..2:
+  off=(i*6) as int; a.load(R9,R8,off,8); a.store(RDI,off,R9,8)
+ a.mov_rr(RSI,R13); a.mov_ri64(RDX,4096); sys(a,_SYS_READLINK)
+ a.test_(RAX,RAX); found=a.jcc_rel32(CC_GE)
+ a.load(RDI,RSP,32 as int,8); a.load(RSI,RSP,40 as int,8); a.mov_rr(RDX,R13); a.call_pos(walk)
+ a.patch_here(found); a.cmp_i(RAX,4096 as int); err_j=a.jcc_rel32(CC_AE)
+ a.mov_rr(R14,RAX); a.store_idx_i(R13,R14,0,0 as int,0 as int,1)
+ _finish(a,bad,err_j,free_pos)
+ p
+
+// Compact each getdents64 batch in place. Output never overtakes d_name.
+emit_read_dir(a *Asm,cstr_pos,realloc_pos,free_pos uint) uint uses alloc:
+ p=prolog(a,3,R12,R13,R14,8)
+ bad=_open(a,cstr_pos,free_pos,_O_DIRECTORY)
+ a.mov_ri64(R13,0); a.mov_ri64(R14,0); a.mov_ri64(RSI,4096)
+ grow=a.pos()
+ a.store(RSP,0 as int,RSI,8); a.mov_rr(RDI,R13); a.call_pos(realloc_pos); a.mov_rr(R13,RAX)
+ batch=a.pos()
+ a.load(RSI,RSP,0 as int,8); a.mov_rr(RDX,RSI); a.sub(RDX,R14)
+ a.add(RSI,RSI); a.cmp_i(RDX,512 as int); a.jcc_pos(CC_B,grow)
+ a.mov_ri64(RAX,65536); a.cmp(RDX,RAX); a.cmovcc(CC_A,RDX,RAX)
+ a.mov_rr(RDI,R12); a.lea_idx(RSI,R13,R14,0,0 as int); sys(a,_SYS_GETDENTS64)
+ a.cmp_i(RAX,-4 as int); a.jcc_pos(CC_E,batch)
+ a.test_(RAX,RAX); err_j=a.jcc_rel32(CC_S); eof=a.jcc_rel32(CC_E)
+ a.add(RAX,RSI)
+ entry=a.pos()
+ a.load(RDX,RSI,16 as int,2); a.lea(RCX,RSI,19 as int); a.add(RSI,RDX)
+ a.load(R8,RCX,0 as int,2); a.cmp_i(R8,'.' as int); dot=a.jcc_rel32(CC_E)
+ a.cmp_i(R8,0x2e2e as int); other=a.jcc_rel32(CC_NE)
+ a.load(R8,RCX,2 as int,1); a.test_(R8,R8); dots=a.jcc_rel32(CC_E)
+ a.patch_here(other)
+ copy=a.pos()
+ a.load(R8,RCX,0 as int,1); a.add_i(RCX,1 as int)
+ a.store_idx(R13,R14,0,0 as int,R8,1); a.add_i(R14,1 as int)
+ a.test_(R8,R8); a.jcc_pos(CC_NE,copy)
+ a.patch_here(dot); a.patch_here(dots)
+ a.cmp(RSI,RAX); a.jcc_pos(CC_B,entry); a.jmp_pos(batch)
+ a.patch_here(eof); _finish(a,bad,err_j,free_pos)
+ p
+
+// Without procfs, resolve the already opened path one component at a time.
+// The pending suffix grows backwards, so a link target can be prepended.
+_walk(a *Asm) uint:
+ p=prolog(a,3,R12,R13,R14,8208)
+ a.cmp_i(RSI,4095 as int); too_big=a.jcc_rel32(CC_A)
+ a.mov_rr(R12,RDX); a.mov_rr(RCX,RSI); a.mov_rr(RSI,RDI)
+ a.lea(R13,RSP,4095 as int); a.sub(R13,RCX); a.mov_rr(RDI,R13); a.rep_movsb()
+ a.mov_ri64(RAX,0); a.store(RDI,0 as int,RAX,1); a.store(RSP,8192 as int,RAX,8)
+ a.load(RAX,R13,0 as int,1); a.cmp_i(RAX,'/' as int); absolute=a.jcc_rel32(CC_E)
+ a.mov_rr(RDI,R12); a.mov_ri64(RSI,4096); sys(a,79) // getcwd includes the NUL
+ a.cmp_i(RAX,4096 as int); cwd_err=a.jcc_rel32(CC_A)
+ a.lea(R14,RAX,-1 as int); a.load(RAX,R12,0 as int,1)
+ a.cmp_i(RAX,'/' as int); unreachable=a.jcc_rel32(CC_NE)
+ a.cmp_i(R14,1 as int); relative=a.jcc_rel32(CC_A)
+ root=a.pos(); a.patch_here(absolute); a.mov_ri64(R14,0)
+ part=a.pos(); a.patch_here(relative)
+ a.load(RAX,R13,0 as int,1); a.test_(RAX,RAX); end=a.jcc_rel32(CC_E)
+ a.mov_rr(RSI,R13); a.add_i(R13,1 as int)
+ a.cmp_i(RAX,'/' as int); a.jcc_pos(CC_E,part)
+ scan=a.pos()
+ a.load(RAX,R13,0 as int,1); a.test_(RAX,RAX); tail=a.jcc_rel32(CC_E)
+ a.cmp_i(RAX,'/' as int); slash=a.jcc_rel32(CC_E)
+ a.add_i(R13,1 as int); a.jmp_pos(scan)
+ a.patch_here(tail); a.patch_here(slash)
+ a.mov_rr(RCX,R13); a.sub(RCX,RSI)
+ a.load(RAX,RSI,0 as int,1); a.cmp_i(RAX,'.' as int); ordinary=a.jcc_rel32(CC_NE)
+ a.cmp_i(RCX,1 as int); a.jcc_pos(CC_E,part)
+ a.cmp_i(RCX,2 as int); dotted=a.jcc_rel32(CC_NE)
+ a.load(RAX,RSI,1 as int,1); a.cmp_i(RAX,'.' as int); hidden=a.jcc_rel32(CC_NE)
+ parent=a.pos()
+ a.test_(R14,R14); a.jcc_pos(CC_E,part)
+ a.sub_i(R14,1 as int); a.load_idx(RAX,R12,R14,0,0 as int,1)
+ a.cmp_i(RAX,'/' as int); a.jcc_pos(CC_NE,parent); a.jmp_pos(part)
+ a.patch_here(ordinary); a.patch_here(dotted); a.patch_here(hidden)
+ a.lea_idx(RAX,R14,RCX,0,1 as int); a.cmp_i(RAX,4095 as int); long_path=a.jcc_rel32(CC_A)
+ a.store(RSP,8200 as int,R14,8); a.store_idx_i(R12,R14,0,0 as int,47 as int,1)
+ a.lea_idx(RDI,R12,R14,0,1 as int); a.rep_movsb(); a.mov_rr(R14,RAX)
+ a.store_idx_i(R12,R14,0,0 as int,0 as int,1)
+ a.mov_rr(RDI,R12); a.lea(RSI,RSP,4096 as int); a.mov_ri64(RDX,4096); sys(a,_SYS_READLINK)
+ a.cmp_i(RAX,-22 as int); a.jcc_pos(CC_E,part) // EINVAL means a regular component
+ a.mov_rr(RCX,R13); a.sub(RCX,RSP); a.cmp(RAX,RCX); link_err=a.jcc_rel32(CC_A)
+ a.load(RCX,RSP,8192 as int,8); a.add_i(RCX,1 as int); a.store(RSP,8192 as int,RCX,8)
+ a.cmp_i(RCX,40 as int); loop_err=a.jcc_rel32(CC_A)
+ a.sub(R13,RAX); a.mov_rr(RDI,R13); a.mov_rr(RCX,RAX); a.rep_movsb()
+ a.load(R14,RSP,8200 as int,8); a.load(RAX,R13,0 as int,1)
+ a.cmp_i(RAX,'/' as int); a.jcc_pos(CC_E,root); a.jmp_pos(part)
+ a.patch_here(end); a.test_(R14,R14); nonroot=a.jcc_rel32(CC_NE)
+ a.mov_ri64(R14,1); a.mov_ri64(RAX,'/' as uint); a.store(R12,0 as int,RAX,1)
+ a.patch_here(nonroot); a.mov_rr(RAX,R14); done=a.jmp_rel32()
+ a.patch_here(too_big); a.patch_here(cwd_err); a.patch_here(unreachable)
+ a.patch_here(long_path); a.patch_here(link_err); a.patch_here(loop_err); a.mov_ri64(RAX,U64_MAX)
+ a.patch_here(done); epilog(a,3,R12,R13,R14)
+ p

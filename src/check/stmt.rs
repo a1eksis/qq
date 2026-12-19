@@ -91,6 +91,7 @@ impl Checker<'_> {
         }
         for &r in &reqs { self.check_cond(arena, ctx, r, None, None); }
 
+        let before = self.diags.items.len();
         ctx.in_inf_ret_tail = ret_inferred;
         let tail_ty = self.check_block(arena, ctx, &body, (!ret_inferred).then_some(old_ret));
         ctx.in_inf_ret_tail = false;
@@ -100,13 +101,17 @@ impl Checker<'_> {
                 self.merge_inferred_ret(ctx, tail_ty, body.last().copied(), arena, sp);
             }
             if let Some(rt) = ctx.inferred_ret && rt != self.types.error { self.fns[fi].ret = rt; }
-            let fr = self.fns[fi].ret;
-            if report && fr != self.types.void { self.check_nonnull_fn_ret(arena, fi, fr, &body, sig_span); }
-        } else if old_ret != self.types.void {
-            if tail_ty != self.types.void && let Some(&last_sid) = body.last() {
-                self.check_tail_compat(arena, ctx, &body, tail_ty, old_ret, arena.get_stmt(last_sid).1);
-            }
-            if report { self.check_nonnull_fn_ret(arena, fi, old_ret, &body, sig_span); }
+        } else if old_ret != self.types.void && tail_ty != self.types.void && let Some(&last) = body.last() {
+            self.check_tail_compat(arena, ctx, &body, tail_ty, old_ret, arena.get_stmt(last).1);
+        }
+        let ret = self.fns[fi].ret;
+        // A value-producing partial match may use its type's zero default.
+        // A void tail must always transfer control instead of falling through.
+        if report && ret != self.types.void && ret != self.types.error && self.diags.items.len() == before
+            && (tail_ty == self.types.void || self.check_nonnull_ty(ret))
+            && !self.block_exits(arena, &body, tail_ty != self.types.void) {
+            let name = self.fns[fi].display_name(&self.types);
+            self.diags.error("E116", sig_span, format!("function '{name}' must return a value on all paths"));
         }
 
         if !ens.is_empty() {
@@ -189,11 +194,14 @@ impl Checker<'_> {
         t
     }
 
-    fn check_loop_body(&mut self, arena: &Arena, ctx: &mut FnCtx, body: &[StmtId]) {
+    // Check breaks during the normal walk, including guards and expressions.
+    fn check_loop_body(&mut self, arena: &Arena, ctx: &mut FnCtx, body: &[StmtId]) -> bool {
+        let outer = std::mem::take(&mut self.loop_break);
         ctx.loop_depth += 1;
         self.check_block(arena, ctx, body, None);
         ctx.loop_depth -= 1;
         ctx.pop_scope();
+        std::mem::replace(&mut self.loop_break, outer)
     }
 
     fn check_stmt(&mut self, arena: &Arena, ctx: &mut FnCtx, sid: StmtId, tail_exp: Option<TyId>) -> TyId {
@@ -242,10 +250,12 @@ impl Checker<'_> {
                         if ctx.in_defer { self.diags.error("E116", span, "'break'/'continue' cannot exit a 'defer' block"); }
                         else { self.diags.error("E119", span, "'break'/'continue' used outside of a loop"); }
                     }
-                    GuardAction::Break | GuardAction::Continue => {}
+                    GuardAction::Break => self.loop_break = true,
+                    GuardAction::Continue => {}
                 }
             }
             Stmt::Break | Stmt::Continue => {
+                if matches!(st, Stmt::Break) { self.loop_break = true; }
                 if ctx.report && ctx.loop_depth == 0 {
                     let kw = if matches!(st, Stmt::Break) { "break" } else { "continue" };
                     if ctx.in_defer { self.diags.error("E116", span, format!("'{kw}' cannot exit a 'defer' block")); }
@@ -265,7 +275,10 @@ impl Checker<'_> {
                     if ctx.report { self.stmt_var_ty.insert(sid, bt); }
                 }
                 for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
-                self.check_loop_body(arena, ctx, body);
+                let breaks = self.check_loop_body(arena, ctx, body);
+                if !breaks && matches!(arena.get_expr(*cond).0, Expr::Bool(true)) {
+                    self.forever_loops.insert(sid);
+                }
             }
             Stmt::ForRange { var, start, end, invs, body, .. } => {
                 self.check_expr(arena, ctx, *start, Some(self.types.u64_));

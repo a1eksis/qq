@@ -1,9 +1,4 @@
-use super::collect::Checker;
-use super::fx::*;
-use super::safety_state::*;
-use super::safety_sum::*;
-use super::safety_util::*;
-use super::*;
+use super::{collect::Checker, fx::*, safety_state::*, safety_sum::*, safety_util::*, *};
 
 pub(super) type PlaceKey = (String, String, String);
 pub(super) type PlaceBorrow = (String, String, String, bool);
@@ -105,9 +100,9 @@ impl Checker<'_> {
             }
             Expr::Field { base, name } => {
                 if name == "ptr" { self.collect_place_owners(arena, *base, sum, sc, st, &mut out.0); }
-                else if name != "len" && self.is_escape_expr_ty(id) { self.collect_owners(arena, *base, sum, sc, st, out); }
+                else if self.is_escape_expr_ty(id) { self.collect_owners(arena, *base, sum, sc, st, out); }
             }
-            Expr::Index { base, .. } => if self.is_escape_expr_ty(id) { self.collect_owners(arena, *base, sum, sc, st, out); },
+            Expr::Index { base, .. } => if self.is_escape_expr_ty(id) { self.index_owners(arena, *base, sum, sc, st, out); },
             Expr::Deref(inner) if self.is_ty(id, |t| matches!(t, Ty::Enum(_))) => {
                 self.collect_place_owners(arena, id, sum, sc, st, &mut out.0);
                 self.collect_place_arena(arena, *inner, sum, sc, st, &mut out.1);
@@ -199,6 +194,10 @@ impl Checker<'_> {
     fn collect_call_owners(&self, arena: &Arena, id: ExprId, recv: Option<ExprId>, func: FnId, args: &[CallArg], sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
         let (fm, fa) = (sum.fn_ret_borrows[func.0 as usize], sum.fn_ret_arena[func.0 as usize]);
         if fm == 0 && fa == 0 { return; }
+        if recv.is_none() && let Some(sv) = sc.self_vid {
+            if fm & 1 != 0 { out.0.insert(sv); }
+            if fa & 1 != 0 { out.1.insert(sv); }
+        }
         if let Some(r) = recv {
             if fm & 1 != 0 { self.collect_place_owners(arena, r, sum, sc, st, &mut out.0); }
             if fa & 1 != 0 { self.collect_place_owners(arena, r, sum, sc, st, &mut out.1); }
@@ -207,7 +206,8 @@ impl Checker<'_> {
             let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
             if pi < 63 {
                 let bit = 1u64 << (pi + 1);
-                if fm & bit != 0 { self.collect_owners(arena, a.value, sum, sc, st, out); }
+                if fm & bit != 0 { self.collect_owners(arena, a.value, sum, sc, st, out);
+                    if self.returned_view(id, a.value) { self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.1); } }
                 if fa & bit != 0 {
                     let mut tmp = (FxSet::default(), FxSet::default());
                     self.collect_owners(arena, a.value, sum, sc, st, &mut tmp);
@@ -398,8 +398,9 @@ impl Checker<'_> {
             let (mut g, mut m, mut rd, mut ag) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             self.push_recv_borrows(arena, r, rm, sum, sc, st, &mut g);
             self.collect_expr_muts(arena, r, sum, sc, st, &mut m, &mut rd);
-            push_ag(r, &mut ag);
-            groups.push(g); muts.push(m); reads.push(rd); arena_g.push(ag); arena_slot.push(aslot);
+            push_ag(r, &mut ag); groups.push(g); muts.push(m); reads.push(rd); arena_g.push(ag); arena_slot.push(aslot);
+        } else if !args.is_empty() && let Some((g, aslot)) = self.implicit_borrow(res, sum, sc) {
+            groups.push(vec![g]); muts.push(Vec::new()); reads.push(Vec::new()); arena_g.push(Vec::new()); arena_slot.push(aslot);
         }
         for (ai, a) in args.iter().enumerate() {
             let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
@@ -409,10 +410,9 @@ impl Checker<'_> {
             let exclusive = self.call_arg_is_mut(callee, res, pi) || sum.is_owning_expr(&self.types, &self.expr_ty, a.value);
             self.push_arg_borrows(arena, a.value, exclusive, sum, sc, st, &mut g);
             self.collect_expr_muts(arena, a.value, sum, sc, st, &mut m, &mut rd);
-            push_ag(a.value, &mut ag);
-            groups.push(g); muts.push(m); reads.push(rd); arena_g.push(ag); arena_slot.push(aslot);
+            push_ag(a.value, &mut ag); groups.push(g); muts.push(m); reads.push(rd); arena_g.push(ag); arena_slot.push(aslot);
         }
-        self.report_aliasing(id, &groups, &muts, &reads, &arena_g, &arena_slot, true, sc, span);
+        self.report_aliasing(id, &groups, &muts, &reads, &arena_g, &arena_slot, true, Some((arena, sum, st)), sc, span);
     }
 
     #[allow(clippy::too_many_arguments)]

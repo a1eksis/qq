@@ -47,14 +47,14 @@ impl Checked {
                 match d {
                     Decl::Const { name, .. } if !name.starts_with('_') => {
                         if let Some(&(ty, val, _)) = self.consts.get(&(mi, name.clone())) {
-                            consts.push(self.json_item(mi, name, &format!("{},{}", json_kv("ty", &self.fmt_ty(ty)), json_kv("val", &self.fmt_const_val(ty, val)))));
+                            consts.push(self.json_item(mi, name, &format!("{},{}", json_kv("ty", &self.types.display(ty)), json_kv("val", &self.fmt_const_val(ty, val)))));
                         } else if let Some(ca) = self.const_arrays.iter().find(|c| c.module == mi && c.name == *name) {
-                            consts.push(self.json_item(mi, name, &json_kv("ty", &self.fmt_ty(ca.ty))));
+                            consts.push(self.json_item(mi, name, &json_kv("ty", &self.types.display(ca.ty))));
                         }
                     }
                     Decl::Global { name, .. } if !name.starts_with('_') => {
                         if let Some(g) = self.globals.iter().find(|g| g.module == mi && g.name == *name) {
-                            globals.push(self.json_item(mi, name, &json_kv("ty", &self.fmt_ty(g.ty))));
+                            globals.push(self.json_item(mi, name, &json_kv("ty", &self.types.display(g.ty))));
                         }
                     }
                     Decl::ErrAlias { name, .. } if !name.starts_with('_') => {
@@ -82,8 +82,8 @@ impl Checked {
                             let Some(si) = self.types.structs.iter().find(|s| s.module == mi && s.name == *name) else { continue };
                             if opts.layout { parts.push(format!("\"size\":{},\"align\":{}", si.layout.size, si.layout.align)); }
                             si.fields.iter().map(|f| {
-                                if opts.layout { format!("{{{},\"offset\":{},{}}}", json_kv("name", &f.name), f.offset, json_kv("ty", &self.fmt_ty(f.ty))) }
-                                else { json_param(&f.name, &self.fmt_ty(f.ty), false) }
+                                if opts.layout { format!("{{{},\"offset\":{},{}}}", json_kv("name", &f.name), f.offset, json_kv("ty", &self.types.display(f.ty))) }
+                                else { json_param(&f.name, &self.types.display(f.ty), false) }
                             }).collect()
                         } else {
                             parts.push(format!("\"type_params\":{}", json_str_arr(type_params.iter().map(String::as_str))));
@@ -95,9 +95,9 @@ impl Checked {
                     Decl::Iface { name, .. } if !name.starts_with('_') => {
                         if let Some(ii) = self.types.ifaces.iter().find(|i| i.module == mi && i.name == *name) {
                             let ms: Vec<_> = ii.methods.iter().map(|im| {
-                                let ps: Vec<_> = im.params.iter().map(|(n, t)| json_param(n, &self.fmt_ty(*t), false)).collect();
+                                let ps: Vec<_> = im.params.iter().map(|(n, t)| json_param(n, &self.types.display(*t), false)).collect();
                                 let mut mp = vec![json_kv("name", &im.name)];
-                                push_fn_tail(&mut mp, &ps, &self.fmt_ty(im.ret), [], im.effects.names(), (false, false));
+                                push_fn_tail(&mut mp, &ps, &self.types.display(im.ret), [], im.effects.names(), (false, false));
                                 format!("{{{}}}", mp.join(","))
                             }).collect();
                             let extra = if ms.is_empty() { String::new() } else { format!("\"methods\":[{}]", ms.join(",")) };
@@ -106,32 +106,34 @@ impl Checked {
                     }
                     Decl::ExternFn { name, .. } if !name.starts_with('_') => {
                         if let Some(ex) = self.externs.iter().find(|e| e.module == mi && e.name == *name) {
-                            let ps: Vec<_> = ex.params.iter().map(|(n, t)| json_param(n, &self.fmt_ty(*t), false)).collect();
+                            let ps: Vec<_> = ex.params.iter().map(|(n, t)| json_param(n, &self.types.display(*t), false)).collect();
                             let mut ep = vec![json_kv("link_name", &ex.link_name)];
-                            push_fn_tail(&mut ep, &ps, &self.fmt_ty(ex.ret), [], ex.effects.names(), (false, false));
+                            push_fn_tail(&mut ep, &ps, &self.types.display(ex.ret), [], ex.effects.names(), (false, false));
                             externs.push(self.json_item(mi, name, &ep.join(",")));
                         }
                     }
                     Decl::Fn(fd) if !fd.name.starts_with('_') && self.is_generic_fn_decl(mi, fd) => {
-                        let tps = fd.recv_type_params.iter().chain(&fd.type_params).map(String::as_str);
+                        let tps = self.receiver_params(mi, fd).iter().chain(&fd.type_params).map(String::as_str);
                         let ps: Vec<_> = fd.params.iter().map(|p| json_param(&p.name, &fmt_type_expr(&p.ty), p.use_fields)).collect();
                         let mut fp = vec![format!("\"type_params\":{}", json_str_arr(tps))];
                         let ret = fd.ret.as_ref().map_or_else(|| "void".into(), fmt_type_expr);
                         let errs = fd.err_set.iter().flat_map(|es| es.add.iter().map(String::as_str));
                         push_fn_tail(&mut fp, &ps, &ret, errs, fd.effects.iter().map(String::as_str), super::safety_util::stmts_trust_kind(&self.program.arena, &fd.body));
-                        fns.push(self.json_item(mi, &decl_doc_key(d).unwrap_or_default(), &fp.join(",")));
+                        fns.push((fd.span.start, self.json_item(mi, &decl_doc_key(d).unwrap_or_default(), &fp.join(","))));
                     }
                     _ => {}
                 }
             }
             for f in &self.fns {
                 if !self.is_public_user_fn(mi, f) { continue; }
-                let ps: Vec<_> = f.params.iter().map(|(n, t, uf)| json_param(n, &self.fmt_ty(*t), *uf)).collect();
+                let ps: Vec<_> = f.params.iter().map(|(n, t, uf)| json_param(n, &self.types.display(*t), *uf)).collect();
                 let mut fp = Vec::new();
                 let eff = f.effective_effects();
-                push_fn_tail(&mut fp, &ps, &self.fmt_ty(f.ret), f.errs.iter().map(String::as_str), eff.names(), (f.has_trust, f.has_arena_trust));
-                fns.push(self.json_item(mi, &f.display_name(&self.types), &fp.join(",")));
+                push_fn_tail(&mut fp, &ps, &self.types.display(f.ret), f.errs.iter().map(String::as_str), eff.names(), (f.has_trust, f.has_arena_trust));
+                fns.push((f.span.start, self.json_item(mi, &f.display_name(&self.types), &fp.join(","))));
             }
+            fns.sort_by_key(|(offset, _)| *offset);
+            let fns = fns.into_iter().map(|(_, f)| f).collect();
             out.push_str(&format!("{{{}", json_kv("name", &m.name)));
             for (k, v) in [("consts", consts), ("globals", globals), ("err_aliases", aliases), ("enums", enums), ("structs", structs), ("ifaces", ifaces), ("externs", externs), ("fns", fns)] {
                 if !v.is_empty() { out.push_str(&format!(",\"{k}\":[{}]", v.join(","))); }
@@ -153,36 +155,18 @@ impl Checked {
             && f.recv.is_none_or(|sid| !self.types.structs[sid.0 as usize].name.contains('$'))
     }
 
-    fn is_generic_fn_decl(&self, mi: usize, fd: &FnDecl) -> bool {
-        if !fd.type_params.is_empty() || !fd.recv_type_params.is_empty() { return true; }
-        fd.recv.as_ref().is_some_and(|rn| {
-            self.program.modules[mi].decls.iter().any(|d| matches!(d, Decl::Struct { name, type_params, .. } if name == rn && !type_params.is_empty()))
-        })
+    fn receiver_params<'a>(&'a self, mi: usize, fd: &'a FnDecl) -> &'a [String] {
+        if !fd.recv_type_params.is_empty() { return &fd.recv_type_params; }
+        let Some(recv) = &fd.recv else { return &[] };
+        self.program.modules[mi].decls.iter().find_map(|d| match d {
+            Decl::Struct { name, type_params, .. } | Decl::Enum { name, type_params, .. }
+                if name == recv => Some(type_params.as_slice()),
+            _ => None,
+        }).unwrap_or_default()
     }
 
-    fn fmt_ty(&self, id: TyId) -> String {
-        match self.types.get(id) {
-            Ty::Struct(sid) => match &self.types.structs[sid.0 as usize].generic_origin {
-                Some((_, n, args)) => format!("{n}<{}>", args.iter().map(|&a| self.fmt_ty(a)).collect::<Vec<_>>().join(", ")),
-                None => self.types.display(id),
-            },
-            Ty::Ptr { is_const: true, inner } => format!("const *{}", self.fmt_ty(*inner)),
-            Ty::Ptr { is_const: false, inner } => format!("*{}", self.fmt_ty(*inner)),
-            Ty::Slice(i) => format!("[]{}", self.fmt_ty(*i)),
-            Ty::Array { inner, len } => format!("{}[{len}]", self.fmt_ty(*inner)),
-            Ty::Opt(i) => format!("?{}", self.fmt_ty(*i)),
-            Ty::FnPtr { params, ret } => {
-                let ps = params.iter().map(|&p| self.fmt_ty(p)).collect::<Vec<_>>().join(", ");
-                if *ret == self.types.void { format!("fn({ps})") } else { format!("fn({ps}) {}", self.fmt_ty(*ret)) }
-            }
-            Ty::Closure { params, ret, effects } => {
-                let ps = params.iter().map(|&p| self.fmt_ty(p)).collect::<Vec<_>>().join(", ");
-                let mut s = if *ret == self.types.void { format!("Fn({ps})") } else { format!("Fn({ps}) {}", self.fmt_ty(*ret)) };
-                if !effects.is_empty() { s.push_str(" uses "); s.push_str(&effects.names().join(" ")); }
-                s
-            }
-            _ => self.types.display(id),
-        }
+    fn is_generic_fn_decl(&self, mi: usize, fd: &FnDecl) -> bool {
+        !fd.type_params.is_empty() || !self.receiver_params(mi, fd).is_empty()
     }
 
     fn fmt_const_val(&self, ty: TyId, val: u64) -> String {
@@ -194,21 +178,21 @@ impl Checked {
 
     fn fmt_named_ty(&self, name: &str, ty: TyId, off: Option<u64>) -> String {
         let loc = off.map_or_else(|| name.to_string(), |o| format!("{name}@{o}"));
-        if ty == self.types.u64_ { loc } else { format!("{loc} {}", self.fmt_ty(ty)) }
+        if ty == self.types.u64_ { loc } else { format!("{loc} {}", self.types.display(ty)) }
     }
 
     fn fmt_decl_sig(&self, mi: usize, d: &Decl, opts: &SigsOpts, sm: Option<&SourceMap>) -> Option<String> {
         match d {
             Decl::Const { name, .. } if !name.starts_with('_') => {
                 if let Some(&(ty, val, _)) = self.consts.get(&(mi, name.clone())) {
-                    return Some(format!("const {name}:{}={}", self.fmt_ty(ty), self.fmt_const_val(ty, val)));
+                    return Some(format!("const {name}:{}={}", self.types.display(ty), self.fmt_const_val(ty, val)));
                 }
                 let ca = self.const_arrays.iter().find(|c| c.module == mi && c.name == *name)?;
-                Some(format!("const {name} {}", self.fmt_ty(ca.ty)))
+                Some(format!("const {name} {}", self.types.display(ca.ty)))
             }
             Decl::Global { name, .. } if !name.starts_with('_') => {
                 let g = self.globals.iter().find(|g| g.module == mi && g.name == *name)?;
-                Some(format!("mut {name} {}", self.fmt_ty(g.ty)))
+                Some(format!("mut {name} {}", self.types.display(g.ty)))
             }
             Decl::ErrAlias { name, .. } if !name.starts_with('_') => {
                 let tags: Vec<&str> = self.err_aliases.get(&(mi, name.clone()))?.iter().map(String::as_str).collect();
@@ -245,7 +229,7 @@ impl Checked {
                 let ms: Vec<_> = ii.methods.iter().map(|im| {
                     let ps: Vec<_> = im.params.iter().map(|(n, t)| self.fmt_named_ty(n, *t, None)).collect();
                     let mut s = if im.ret == self.types.void { format!("{}({})", im.name, ps.join(", ")) }
-                        else { format!("{}({}) {}", im.name, ps.join(", "), self.fmt_ty(im.ret)) };
+                        else { format!("{}({}) {}", im.name, ps.join(", "), self.types.display(im.ret)) };
                     if !im.effects.is_empty() { s.push_str(&format!(" uses {}", im.effects.format())); }
                     s
                 }).collect();
@@ -256,7 +240,7 @@ impl Checked {
                 let ps: Vec<_> = ex.params.iter().map(|(n, t)| self.fmt_named_ty(n, *t, None)).collect();
                 let mut line = if ex.link_name != ex.name { format!("extern \"{}\" {name}({})", ex.link_name, ps.join(", ")) }
                     else { format!("extern {name}({})", ps.join(", ")) };
-                if ex.ret != self.types.void { line.push_str(&format!(" {}", self.fmt_ty(ex.ret))); }
+                if ex.ret != self.types.void { line.push_str(&format!(" {}", self.types.display(ex.ret))); }
                 if !ex.effects.is_empty() { line.push_str(&format!(" uses {}", ex.effects.format())); }
                 append_contracts(&mut line, &self.program.arena, &ex.reqs, &ex.ens, sm);
                 Some(line)
@@ -280,7 +264,7 @@ impl Checked {
             s
         }).collect();
         let mut line = format!("{}({})", f.display_name(&self.types), ps.join(", "));
-        if f.ret != self.types.void { line.push(' '); line.push_str(&self.fmt_ty(f.ret)); }
+        if f.ret != self.types.void { line.push(' '); line.push_str(&self.types.display(f.ret)); }
         if !f.errs.is_empty() {
             let tags: Vec<&str> = f.errs.iter().map(String::as_str).collect();
             line.push('!'); line.push_str(&tags.join("|"));

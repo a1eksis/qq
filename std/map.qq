@@ -110,9 +110,9 @@ struct StrMap:
  len,cap,fill,seed,k1 uint
  keyed bool
 
-str_new() StrMap: trust { StrMap{ctrl=0 as *uint ents=0 as *uint len=0 cap=0 fill=0 seed=_WY_SEED k1=_WY_K1 keyed=false} }
+str_new() StrMap: trust { StrMap{ctrl=0 as *uint ents=0 as *uint seed=_WY_SEED k1=_WY_K1} }
 str_map() StrMap: str_new()
-str_new_keyed(k0,k1 uint) StrMap: trust { StrMap{ctrl=0 as *uint ents=0 as *uint len=0 cap=0 fill=0 seed=k0 k1=k1 keyed=true} }
+str_new_keyed(k0,k1 uint) StrMap: trust { StrMap{=k1 ctrl=0 as *uint ents=0 as *uint seed=k0 keyed=true} }
 
 str_new_random() StrMap!rand uses io:
  k0=0; k1=0
@@ -248,9 +248,9 @@ struct U64Map:
  len,cap,fill,seed,k1 uint
  keyed bool
 
-u64_new() U64Map: trust { U64Map{ctrl=0 as *uint kv=0 as *uint len=0 cap=0 fill=0 seed=_WY_SEED k1=_WY_K1 keyed=false} }
+u64_new() U64Map: trust { U64Map{ctrl=0 as *uint kv=0 as *uint seed=_WY_SEED k1=_WY_K1} }
 u64_map() U64Map: u64_new()
-u64_new_keyed(k0,k1 uint) U64Map: trust { U64Map{ctrl=0 as *uint kv=0 as *uint len=0 cap=0 fill=0 seed=k0 k1=k1 keyed=true} }
+u64_new_keyed(k0,k1 uint) U64Map: trust { U64Map{=k1 ctrl=0 as *uint kv=0 as *uint seed=k0 keyed=true} }
 
 u64_new_random() U64Map!rand uses io:
  k0=0; k1=0
@@ -393,16 +393,16 @@ U64Map.close() uses alloc:
  if cap>0 { trust { free(ctrl as *byte); ctrl=0 as *uint; kv=0 as *uint }; cap=0; len=0; fill=0 }
 
 test "StrMap, U64Map, clear, and keyed SipHash-1-3":
- sm=str_new(); sm.set("alpha",1); sm.set("beta",2); sm.set("alpha",10)
+ use sm=str_new(); sm.set("alpha",1); sm.set("beta",2); sm.set("alpha",10)
  assert((sm.get("alpha") ?? 0)==10&&(sm.get("beta") ?? 0)==2&&(sm.get("gamma") ?? 99)==99)
  assert(sm.has("alpha")&&!sm.has("gamma")&&sm.len==2)
  assert(sm.remove("alpha")&&!sm.remove("alpha")&&!sm.has("alpha")&&sm.len==1)
  sm.set("alpha",77); assert((sm.get("alpha") ?? 0)==77&&sm.len==2)
  sc=sm.cap; sm.clear(); assert(sm.len==0&&sm.cap==sc&&!sm.has("alpha")&&!sm.has("beta"))
- sm.set("beta",9); assert((sm.get("beta") ?? 0)==9); sm.close()
- sm2=str_with_cap(0); assert(sm2.cap==0&&!sm2.remove("x")&&(sm2.get("x") ?? 5)==5); sm2.close()
- sm1=str_with_cap(1); assert(sm1.cap==16); sm1.set("",42); assert((sm1.get("") ?? 0)==42&&sm1.remove("")&&!sm1.has("")); sm1.close()
- um=u64_with_cap(8); assert(um.cap==16)
+ sm.set("beta",9); assert((sm.get("beta") ?? 0)==9)
+ use sm2=str_with_cap(0); assert(sm2.cap==0&&!sm2.remove("x")&&(sm2.get("x") ?? 5)==5)
+ use sm1=str_with_cap(1); assert(sm1.cap==16); sm1.set("",42); assert((sm1.get("") ?? 0)==42&&sm1.remove("")&&!sm1.has(""))
+ use um=u64_with_cap(8); assert(um.cap==16)
  for i..100: um.set(i*7,i*i)
  assert(um.len==100&&(um.get(49) ?? 0)==49&&um.has(49)&&(um.get(3) ?? 999)==999&&!um.has(3))
  for i..50: assert(um.remove(i*7))
@@ -419,56 +419,54 @@ test "StrMap, U64Map, clear, and keyed SipHash-1-3":
  assert((um.get(0) ?? 0)==12345&&(um.get(_U64_MAX) ?? 0)==99999&&(um.get(_U64_MAX-1) ?? 0)==88&&um.len==54)
  assert(um.remove(0)&&um.remove(_U64_MAX)&&!um.has(0)&&!um.has(_U64_MAX))
  uc=um.cap; um.clear(); assert(um.len==0&&um.cap==uc&&!um.has(1))
- um.set(_U64_MAX,7); assert((um.get(_U64_MAX) ?? 0)==7); um.close()
- um0=u64_with_cap(0); um1=u64_with_cap(1); assert(um0.cap==0&&um1.cap==16&&!um0.remove(0)); um0.close(); um1.close()
+ um.set(_U64_MAX,7); assert((um.get(_U64_MAX) ?? 0)==7)
+ use um0=u64_with_cap(0); use um1=u64_with_cap(1); assert(um0.cap==0&&um1.cap==16&&!um0.remove(0))
  // Official Aumasson-Bernstein SipHash-1-3 test vectors (key 00..0f, lens 0,1,7,8,15,16,63).
  k0=0x0706050403020100; k1=0x0f0e0d0c0b0a0908
  msg byte[63]; for i..63 { msg[i]=i as byte }
- assert(siphash13(k0,k1,msg[0..0] as str)==0xabac0158050fc4dc)
- assert(siphash13(k0,k1,msg[0..1] as str)==0xc9f49bf37d57ca93)
- assert(siphash13(k0,k1,msg[0..7] as str)==0xd3927d989bb11140)
- assert(siphash13(k0,k1,msg[0..8] as str)==0x369095118d299a8e)
- assert(siphash13(k0,k1,msg[0..15] as str)==0xd320d86d2a519956)
- assert(siphash13(k0,k1,msg[0..16] as str)==0xcc4fdd1a7d908b66)
- assert(siphash13(k0,k1,msg[0..63] as str)==0x9d199062b7bbb3a8)
+ assert(siphash13(k0,k1,msg[..0] as str)==0xabac0158050fc4dc)
+ assert(siphash13(k0,k1,msg[..1] as str)==0xc9f49bf37d57ca93)
+ assert(siphash13(k0,k1,msg[..7] as str)==0xd3927d989bb11140)
+ assert(siphash13(k0,k1,msg[..8] as str)==0x369095118d299a8e)
+ assert(siphash13(k0,k1,msg[..15] as str)==0xd320d86d2a519956)
+ assert(siphash13(k0,k1,msg[..16] as str)==0xcc4fdd1a7d908b66)
+ assert(siphash13(k0,k1,msg[..] as str)==0x9d199062b7bbb3a8)
  assert(siphash13(0,0,"")==0xd1fba762150c532c&&siphash13(0,0,"abc")==0xc03bc3a0042630f2)
- sk=str_new_keyed(0,0); assert(sk.keyed); sk.set("a",1); sk.set("b",2); assert((sk.get("b") ?? 0)==2); sk.close()
- sr=str_new_random()?; sr2=str_new_random()?; assert(sr.keyed&&(sr.seed!=sr2.seed||sr.k1!=sr2.k1))
+ use sk=str_new_keyed(0,0); assert(sk.keyed); sk.set("a",1); sk.set("b",2); assert((sk.get("b") ?? 0)==2)
+ use sr=str_new_random()?; use sr2=str_new_random()?; assert(sr.keyed&&(sr.seed!=sr2.seed||sr.k1!=sr2.k1))
  sr.set("k",42); assert((sr.get("k") ?? 0)==42); sr.clear(); assert(sr.keyed&&sr.len==0&&!sr.has("k"))
- sr.set("k",7); assert((sr.get("k") ?? 0)==7); sr.close(); sr2.close()
- uk=u64_new_keyed(k0,k1); for i..40 { uk.set(i*13,i) }; assert((uk.get(26) ?? 0)==2); uk.close()
- ur=u64_new_random()?; ur2=u64_new_random()?; assert(ur.keyed&&(ur.seed!=ur2.seed||ur.k1!=ur2.k1))
+ sr.set("k",7); assert((sr.get("k") ?? 0)==7)
+ use uk=u64_new_keyed(k0,k1); for i..40 { uk.set(i*13,i) }; assert((uk.get(26) ?? 0)==2)
+ use ur=u64_new_random()?; use ur2=u64_new_random()?; assert(ur.keyed&&(ur.seed!=ur2.seed||ur.k1!=ur2.k1))
  for i..200 { ur.set(i*17+3,i*3+1) }
  assert(ur.len==200&&(ur.get(100*17+3) ?? 0)==301)
  for i..150 { assert(ur.remove(i*17+3)) }
  for i..100 { ur.set(50000+i,i) }
  assert(ur.len==150&&(ur.get(170*17+3) ?? 0)==511&&!ur.has(3))
- ur.close(); ur2.close()
  // StrMap length-boundary _memeq, tombstone storm & aliasing stress (lens 0..35).
- st=str_new(); assert(!st.keyed&&st.seed==_WY_SEED)
+ use st=str_new(); assert(!st.keyed&&st.seed==_WY_SEED)
  buf byte[64]; for i..64 { buf[i]=('a' as uint+(i%26)) as byte }
  buf2 byte[64]; for i..64 { buf2[i]=buf[i] }
- for l..36 { st.set(buf[0..l] as str,l+100) }
+ for l..36 { st.set(buf[..l] as str,l+100) }
  assert(st.len==36)
  for l..36:
-  assert((st.get(buf[0..l] as str) ?? 0)==l+100&&(st.get(buf2[0..l] as str) ?? 0)==l+100)
+  assert((st.get(buf[..l] as str) ?? 0)==l+100&&(st.get(buf2[..l] as str) ?? 0)==l+100)
   if l>0:
-   mi=l>>1; buf2[mi]^=1; assert(!st.has(buf2[0..l] as str)); buf2[mi]^=1
+   mi=l>>1; buf2[mi]^=1; assert(!st.has(buf2[..l] as str)); buf2[mi]^=1
  // Update existing key via distinct equal slice (aliasing) + tombstone storm.
- st.set(buf2[0..16] as str,777); assert(st.len==36&&(st.get(buf[0..16] as str) ?? 0)==777)
- for l..24 { assert(st.remove(buf[0..l] as str)) }
+ st.set(buf2[..16] as str,777); assert(st.len==36&&(st.get(buf[..16] as str) ?? 0)==777)
+ for l..24 { assert(st.remove(buf[..l] as str)) }
  sc2=st.cap
  kb byte[8]
  for r..300:
   for j..8 { kb[j]=('A' as uint+((r>>(j*2))&15)) as byte }
-  ks=kb[0..8] as str; st.set(ks,r); assert((st.get(ks) ?? 9999)==r&&st.remove(ks))
+  ks=kb[..] as str; st.set(ks,r); assert((st.get(ks) ?? 9999)==r&&st.remove(ks))
  assert(st.cap<=sc2*2&&st.len==12)
- for l in 24..36 { assert((st.get(buf[0..l] as str) ?? 0)==l+100) }
+ for l in 24..36 { assert((st.get(buf[..l] as str) ?? 0)==l+100) }
  // Verify _cap_for overflow returns _U64_MAX without wraparound.
  assert(_cap_for(_U64_MAX,false)==_U64_MAX&&_cap_for(_U64_MAX,true)==_U64_MAX)
- st.close()
  // Force full-group tombstones (cap=16 -> 2 groups of 8, 12 live keys), update past tombstones, zero-alloc empty rehash.
- tm=u64_with_cap(12); assert(tm.cap==16)
+ use tm=u64_with_cap(12); assert(tm.cap==16)
  for i..12 { tm.set(i+1,i*10) }
  assert(tm.len==12&&tm.cap==16)
  for i..6 { assert(tm.remove(i+1)) }
@@ -478,4 +476,3 @@ test "StrMap, U64Map, clear, and keyed SipHash-1-3":
  assert(tm.len==0)
  for i..12 { tm.set(100+i,i) }
  assert(tm.len==12&&tm.cap==16)
- tm.close()

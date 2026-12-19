@@ -17,7 +17,7 @@ struct Arena:
  used
 
 /// Allocates a new arena with `cap` bytes.
-arena_new(cap) Arena uses alloc: Arena{base=trust { if cap>0: alloc(cap) else: 0 as *byte } cap=cap used=0}
+arena_new(cap) Arena uses alloc: Arena{=cap base=trust { if cap>0: alloc(cap) else: 0 as *byte }}
 
 /// Allocates `size` bytes aligned to power-of-two `align` (returns 0 on invalid align or exhaustion).
 Arena.push(size,align) *byte uses mem:
@@ -46,26 +46,26 @@ Arena.close() uses alloc:
  if (base as uint)!=0 { trust { free(base); base=0 as *byte }; cap=0; used=0 }
 
 test "arena bump, alignment, overflow guards, reset, dup, and cmp":
- a=arena_new(1024); p0=a.push(0,8) as uint; p1=a.push(13,8) as uint; p2=a.push(16,8) as uint
+ use a=arena_new(1024); p0=a.push(0,8) as uint; p1=a.push(13,8) as uint; p2=a.push(16,8) as uint
  assert(p0!=0&&p0==p1&&(p1&7)==0&&p2==p1+16&&a.used==32)
  // Invalid alignments (0, non-pow2, huge pow2) and huge-size overflow leave used unchanged.
  assert((a.push(8,0) as uint)==0&&(a.push(8,3) as uint)==0&&(a.push(8,6) as uint)==0)
  assert((a.push(8,1<<62) as uint)==0&&(a.push(8,1<<63) as uint)==0)
  assert((a.push(0xffff_ffff_ffff_ffff,8) as uint)==0&&(a.push(1025,8) as uint)==0&&a.used==32)
  // Reset reuses the exact same slab from offset 0.
- a.reset(); assert(a.used==0&&(a.push(16,8) as uint)==p1&&a.used==16); a.close()
- pad=arena_new(16); a2=arena_new(1024)
+ a.reset(); assert(a.used==0&&(a.push(16,8) as uint)==p1&&a.used==16)
+ use pad=arena_new(16); use a2=arena_new(1024)
  p32=a2.push(32,32) as uint; p64=a2.push(64,64) as uint
- assert(p32!=0&&(p32&31)==0&&p64!=0&&(p64&63)==0); a2.close(); pad.close()
+ assert(p32!=0&&(p32&31)==0&&p64!=0&&(p64&63)==0)
  buf byte[256]; bu=buf.ptr as uint
- am=Arena{base=(bu+(if (bu&31)==0: 16 else: 0)) as *byte cap=240 used=0}
+ am=Arena{base=(bu+(if (bu&31)==0: 16 else: 0)) as *byte cap=240}
  m32=am.push(32,32) as uint; m64=am.push(64,64) as uint
  assert(m32!=0&&(m32&31)==0&&m64!=0&&(m64&63)==0)
- z=arena_new(0); assert((z.push(0,8) as uint)==0&&(z.push(1,8) as uint)==0&&(z.dup("") ?? "x")==""); z.close()
- ad=arena_new(4); s1=ad.dup("hi") ?? ""; s2=ad.dup("yo") ?? ""
+ use z=arena_new(0); assert((z.push(0,8) as uint)==0&&(z.push(1,8) as uint)==0&&(z.dup("") ?? "x")=="")
+ use ad=arena_new(4); s1=ad.dup("hi") ?? ""; s2=ad.dup("yo") ?? ""
  assert(s1=="hi"&&s2=="yo"&&ad.used==4&&(ad.dup("") ?? "x")=="")
  assert((ad.push(0,1) as uint)!=0&&(ad.push(1,1) as uint)==0)
  if _=ad.dup("z"): assert(false)
- ad.reset(); assert((ad.dup("abcd") ?? "")=="abcd"&&ad.used==4); ad.close()
+ ad.reset(); assert((ad.dup("abcd") ?? "")=="abcd"&&ad.used==4)
  x byte[3] = [0x7f,1,2]; y byte[3] = [0x80,1,2]
  assert(cmp(x.ptr,x.ptr,3)==0&&cmp(x.ptr,y.ptr,0)==0&&cmp(x.ptr,y.ptr,3)==-1&&cmp(y.ptr,x.ptr,3)==1)

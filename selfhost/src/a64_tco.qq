@@ -71,18 +71,22 @@ _store_call_args_loop(g *AGen, call_eid uint):
   g.scr.len = sb
  g.a.b((g.tco_pos as int) - (g.a.pos() as int))
 
-/// True if `eid` is a sibling tail call (`f(args)` or `f(args)?`) with matching scalar/fallible ABI and `<= 3` simple args.
+/// True if `eid` is a sibling tail call (`f(args)`, `m.f(args)`, or `f(args)?`) with matching ABI and `<= 7` simple args.
 can_sib_tail(sm *Sema, cur_fn, eid uint) bool uses mem:
  f = sm.fns[cur_fn]
- if f.ens_n != 0 || f.ret == T_VOID || !is_scalar(sm, f.ret): return false
+ if f.ens_n != 0 || f.ret_lid != NO || fn_has_sret(sm, f.ret, f.fallible): return false
  cid = eid; ex = sm.ctx.exprs[eid]; is_try = false
  if ex.kind == EK_TRY { if sm.einfo[eid].rk == RK_OPT_TRY || !f.fallible: return false; cid = ex.a; is_try = true }
  ce = sm.ctx.exprs[cid]
  if ce.kind != EK_CALL: return false
  ci = sm.einfo[ce.a]
- if ci.rk != RK_FN || ci.r1 == cur_fn: return false
- cf = sm.fns[ci.r1]
- if cf.recv != NO || cf.fallible != f.fallible || cf.fallible != is_try || cf.ret != f.ret || cf.par_n > 3: return false
+ if ci.rk != RK_FN && ci.rk != RK_METHOD: return false
+ cf = sm.fns[ci.r1]; is_m = ci.rk == RK_METHOD
+ if cf.fallible != f.fallible || cf.fallible != is_try || cf.ret != f.ret: return false
+ if (if is_m: 1 else: 0) + cf.par_n > 7: return false
+ if is_m && ci.r2 == 0:
+  base = sm.ctx.exprs[ce.a].a; bei = sm.einfo[base]
+  if !sm.is_ptr(bei.ty) || !a64_reg.can_simple(sm, base, bei.ty): return false
  cei = sm.einfo[cid]
  for pi..cf.par_n:
   pt = sm.fparams[cf.par_s + pi].ty
@@ -91,16 +95,32 @@ can_sib_tail(sm *Sema, cur_fn, eid uint) bool uses mem:
   if ai < ce.ival && !a64_reg.can_simple(sm, sm.ctx.cargs[ce.d + ai].val, pt): return false
  true
 
-_try_sib_tail(g *AGen, eid uint) bool uses alloc mem:
- if g.tco_acc_reg != 0 || !can_sib_tail(g.sm, g.cur_fn, eid): return false
+_emit_sib_slot(g *AGen, ce Expr, cei, ci ExprInfo, is_m bool, slot, rd uint) uses alloc:
+ if is_m && slot == 0:
+  if ci.r2 != 0: ld_self(g, rd) else: _= a64_reg.try_emit_simple(g, g.sm.ctx.exprs[ce.a].a, rd)
+  return
+ pi = if is_m: slot - 1 else: slot
+ ai = if pi < cei.ord_n: g.sm.tids[cei.ord_s + pi] else: NO
+ if ai < ce.ival: _= a64_reg.try_emit_simple(g, g.sm.ctx.cargs[ce.d + ai].val, rd)
+ else: g.a.movz(rd, 0, 0)
+
+/// Emits a conflict-free sibling tail-call (`b target`) for scalar, reg-opt, or void functions/methods.
+try_emit_sib_tail(g *AGen, eid uint) bool uses alloc mem:
+ if g.clean.len != 0 || g.cur_fn == NO || g.tco_acc_reg != 0 || !can_sib_tail(g.sm, g.cur_fn, eid): return false
  base_sz = 16 + pool.align_u(g.n_saved, 2) * 8
  if !g.frameless && g.tmax > base_sz: return false
  ex = g.sm.ctx.exprs[eid]; cid = if ex.kind == EK_TRY: ex.a else: eid
- ce = g.sm.ctx.exprs[cid]; cei = g.sm.einfo[cid]; cf_id = g.sm.einfo[ce.a].r1; cf = g.sm.fns[cf_id]
- for pi..cf.par_n:
-  ai = if pi < cei.ord_n: g.sm.tids[cei.ord_s + pi] else: NO
-  if ai < ce.ival: _= a64_reg.try_emit_simple(g, g.sm.ctx.cargs[ce.d + ai].val, pi)
-  else: g.a.movz(pi, 0, 0)
+ ce = g.sm.ctx.exprs[cid]; cei = g.sm.einfo[cid]; ci = g.sm.einfo[ce.a]; cf_id = ci.r1; cf = g.sm.fns[cf_id]
+ is_m = ci.rk == RK_METHOD; nslots = (if is_m: 1 else: 0) + cf.par_n
+ has_clob = (nslots > 2 && (g.leaf_mask & 2048) != 0) || (nslots > 3 && (g.leaf_mask & (((1 as uint) << (nslots - 3)) - 1)) != 0)
+ if !has_clob:
+  for s..nslots: _emit_sib_slot(g, ce, cei, ci, is_m, s, s)
+ else:
+  tmps uint[5] = [9, 10, 14, 15, 17]
+  for s in 2..nslots: _emit_sib_slot(g, ce, cei, ci, is_m, s, tmps[s - 2])
+  if nslots >= 1: _emit_sib_slot(g, ce, cei, ci, is_m, 0, 0)
+  if nslots >= 2: _emit_sib_slot(g, ce, cei, ci, is_m, 1, 1)
+  for s in 2..nslots: g.a.mov_reg(s, tmps[s - 2])
  if !g.frameless: emit_epilog_pop(g)
  bi = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi, cf_id, 0, true)
  true
@@ -116,7 +136,7 @@ try_emit_tco(g *AGen, eid uint) bool uses alloc mem:
    g.a.add(g.tco_acc_reg, g.tco_acc_reg, 0)
    _store_call_args_loop(g, ex.c)
    return true
- _try_sib_tail(g, eid)
+ try_emit_sib_tail(g, eid)
 
 _is_p0(sm *Sema, eid uint) bool:
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]

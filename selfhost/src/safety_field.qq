@@ -6,7 +6,7 @@ import ast.*; import tys.*; import safety_state.*
 // survive a scalar sibling write but never moves with a copied pointer.
 PARAM_VEC = NO-1
 
-_param_root(sc *SCtx, st *State, id uint) uint:
+param_root(sc *SCtx, st *State, id uint) uint:
  sm=sc.sm; ei=sm.einfo[id]; v=ei.r1
  if ei.rk!=RK_LOCAL || v>=64 || v>=sc.is_param.len || sc.is_param[v]==0 || v>=st.flags.len: return NO
  if (st.flags[v]&(FL_PAL|FL_ALIAS|FL_EDGED))!=0 || ei.ty==NO || !sm.is_ptr(ei.ty): return NO
@@ -17,16 +17,11 @@ _param_view(sc *SCtx, st *State, val,own uint) uint:
  if ex.kind!=EK_INDEX: return 0
  cur=ex.a; ty=sm.einfo[cur].ty
  if ty==NO || sm.tys[ty].kind!=K_STRUCT: return 0
- elem=sm.vec_buf_elem(ty)
- if elem==NO || sm.tys[elem].kind!=K_STRUCT: return 0
- si=sm.structs[sm.tys[elem].a]
- for i..si.f_n:
-  ft=sm.sfields[si.f_s+i].ty
-  if ft==NO || !(sm.tys[ft].kind in K_INT,K_BOOL,K_FLOAT,K_STR): return 0
+ elem=sm.vec_buf_elem(ty); if !_flat_record(sm,elem): return 0
  while sm.ctx.exprs[cur].kind==EK_FIELD:
   if sm.einfo[cur].rk!=RK_FIELD: return 0
   cur=sm.ctx.exprs[cur].a
- if own>=64 || _param_root(sc,st,cur)!=own: return 0
+ if own>=64 || param_root(sc,st,cur)!=own: return 0
  st.has_param_view=true; PARAM_VEC
 
 slot(sc *SCtx, st *State, id uint) uint:
@@ -148,3 +143,102 @@ invalidate_param_views(st *State, vid uint) uses alloc:
  for i..st.borrows.len:
   e=st.borrows[i]
   if e.src!=vid && e.own<64 && (active&(1<<e.own))!=0: _=state_set_inv(st,e.src,if vid==NO: e.own else: vid,true)
+
+_flat_record(sm *Sema,elem uint) bool:
+ if elem==NO || sm.tys[elem].kind!=K_STRUCT: return false
+ si=sm.structs[sm.tys[elem].a]
+ for i..si.f_n:
+  ft=sm.sfields[si.f_s+i].ty
+  if ft==NO || !(sm.tys[ft].kind in K_INT,K_BOOL,K_FLOAT,K_STR): return false
+ true
+
+index_owns(sm *Sema, id uint) bool:
+ ei=sm.einfo[id]
+ if ei.rk!=RK_FIELD && ei.rk!=RK_SELF_FIELD: return false
+ sm.vec_buf_elem(ei.ty)!=NO
+
+backing(sm *Sema,id uint) bool:
+ if id==NO: return false
+ cur=id
+ ei=sm.einfo[cur]
+ if ei.rk!=RK_FIELD && ei.rk!=RK_SELF_FIELD: return false
+ if sm.vec_buf_elem(ei.ty)!=T_U8:
+  if ei.ty==NO || sm.tys[ei.ty].kind!=K_STRUCT || sm.vec_buf_elem(ei.ty)!=NO: return false
+  if !_storage(sm,sm.tys[ei.ty].a): return false
+ while sm.einfo[cur].rk==RK_FIELD:
+  if has_indexed_views(sm,sm.einfo[cur].r1): return true
+  cur=sm.ctx.exprs[cur].a
+ sm.einfo[cur].rk==RK_SELF_FIELD && has_indexed_views(sm,sm.einfo[cur].r1)
+
+table(sm *Sema,id uint) bool:
+ ty=sm.einfo[id].ty
+ if ty==NO: return false
+ sid=sm.struct_of(ty)
+ sid!=NO && has_indexed_views(sm,sid) && _storage(sm,sid)
+
+_storage(sm *Sema,sid uint) bool:
+ budget=64
+ _storage_walk(sm,sid,&budget)
+
+// A repeated field graph can be exponentially large. Assume storage on exhaustion.
+_storage_walk(sm *Sema,sid uint,budget *uint) bool:
+ if *budget==0: return true
+ *budget-=1
+ si=sm.structs[sid]
+ for i..si.f_n:
+  t=sm.sfields[si.f_s+i].ty; elem=sm.vec_buf_elem(t)
+  if elem==T_U8 || (elem==NO && t!=NO && sm.tys[t].kind==K_STRUCT && _storage_walk(sm,sm.tys[t].a,budget)): return true
+ false
+
+bind_param_alias(sc *SCtx,st *State,vid,val uint) uses alloc:
+ sm=sc.sm; ei=sm.einfo[val]; root=ei.r1
+ if ei.rk!=RK_LOCAL || root==vid || root>=sc.is_param.len || sc.is_param[root]==0: return
+ if root>=st.flags.len || (st.flags[root]&FL_EDGED)!=0: return
+ inn=sm.tys[ei.ty].a
+ if inn==NO || sm.tys[inn].kind!=K_STRUCT: return
+ if has_indexed_views(sm,sm.tys[inn].a): state_add_borrow(st,vid,root)
+
+has_indexed_views(sm *Sema,sid uint) bool:
+ if sid>=sm.structs.len: return false
+ si=sm.structs[sid]
+ for i..si.f_n:
+  elem=sm.vec_buf_elem(sm.sfields[si.f_s+i].ty)
+  if elem<sm.ty_flags.len && (sm.ty_flags[elem]&1)!=0: return true
+ false
+
+// An indexed copy can outlive the vector allocation. Keep the aggregate alive
+// for its strings, and track ordinary mutations for mutable or nested payloads.
+index_strong(sc *SCtx,id uint) bool:
+ sm=sc.sm; ei=sm.einfo[id]; elem=sm.vec_buf_elem(ei.ty)
+ // A pointer taken from arena storage depends on its lifetime, not on other allocations.
+ if sm.is_ptr(elem) && ei.r1<sc.sum.is_ar.len && sc.sum.is_ar[ei.r1]!=0: return false
+ elem!=T_STR && !_flat_record(sm,elem)
+
+invalidate_storage(sc *SCtx,st *State,id uint) uses alloc:
+ sm=sc.sm; ei=sm.einfo[id]
+ if !table(sm,id): return
+ if ei.rk==RK_LOCAL && sm.tys[ei.ty].kind==K_STRUCT: invalidate_arena_owner(st,ei.r1)
+ else: invalidate_target_arena(sc,st,id)
+
+return_view(sm *Sema,id,av uint) bool:
+ ty=sm.einfo[id].ty
+ if ty==NO || (ty!=T_STR && !_flat_record(sm,ty)): return false
+ at=sm.einfo[av].ty
+ if at==NO || !sm.is_ptr(at): return false
+ sid=sm.struct_of(at)
+ sid!=NO && has_indexed_views(sm,sid)
+
+mutates_storage(sm *Sema,id uint) bool:
+ if id==NO: return false
+ ei=sm.einfo[id]
+ if ei.rk==RK_LOCAL: return ei.ty!=NO && sm.is_ptr(ei.ty) && sm.vec_buf_elem(ei.ty)==T_U8
+ backing(sm,id)
+
+// Carry byte storage through a pointer argument, or an owned field of
+// an aggregate holding views. A local writer's input strings stay independent.
+transfers_storage(sm *Sema,id uint) bool:
+ ex=sm.ctx.exprs[id]
+ if ex.kind!=EK_ADDROF: return true
+ ei=sm.einfo[ex.a]
+ if (ei.rk==RK_FIELD || ei.rk==RK_SELF_FIELD) && sm.vec_buf_elem(ei.ty)==T_U8: return backing(sm,ex.a)
+ true

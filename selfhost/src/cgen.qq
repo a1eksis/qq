@@ -7,7 +7,7 @@ struct CGen:
  sm *Sema
  out, eb Buf
  tmp, lbl, cont_lbl, cur_fn, lbase, bi, bi_hi uint
- release, unchecked, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr, no_div_chk, cont_used bool
+ release, unchecked, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr, cont_used bool
  clean Vec<Cleanup>
  ctys Vec<str>
  elid Vec<bool>
@@ -16,12 +16,70 @@ struct CGen:
 is_elid(g *CGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
 is_seq_kind(k uint) bool: k == K_ARRAY || k == K_SLICE || k == K_STR || k == K_BYTES
 
+is_addr(g *CGen, eid uint) bool:
+ ex = &g.sm.ctx.exprs[eid]; ei = &g.sm.einfo[eid]
+ k = ex.kind; rk = ei.rk
+ if rk == RK_ENUM_VAL || rk == RK_CONST || rk == RK_FNVAL || rk == RK_SLICE_LEN || rk == RK_SLICE_PTR || (rk == RK_CAPTURE && ei.r2 != 0): return false
+ if (rk == RK_FIELD || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD) && g.sm.ty_size(ei.ty) == 0: return false
+ k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !ex.flag) || k == EK_DEREF
+
+is_pure_expr(g *CGen, eid uint) bool:
+ sm = g.sm
+ if trust { sm.einfo.ptr[eid].fallible }: return false
+ rk = trust { sm.einfo.ptr[eid].rk }
+ if rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_CONST || rk == RK_FNVAL || rk == RK_CONST_ARR: return true
+ k = trust { sm.ctx.exprs.ptr[eid].kind }
+ if k == EK_INT || k == EK_FLOAT || k == EK_BOOL || k == EK_CHAR: return true
+ if rk == RK_ENUM_VAL: return !sm.enums[trust { sm.einfo.ptr[eid].r1 }].is_tagged
+ if k == EK_IDENT: return false
+ if k == EK_UNARY || k == EK_CAST: return is_pure_expr(g, trust { sm.ctx.exprs.ptr[eid].b })
+ if k == EK_BINARY:
+  op = trust { sm.ctx.exprs.ptr[eid].a }
+  if op == BO_LAND || op == BO_LOR || op == BO_DIV || op == BO_REM: return false
+  eb = trust { sm.ctx.exprs.ptr[eid].b }
+  if (op == BO_EQ || op == BO_NE) && sm.is_str_like(trust { sm.einfo.ptr[eb].ty }): return false
+  return is_pure_expr(g, eb) && is_pure_expr(g, trust { sm.ctx.exprs.ptr[eid].c })
+ if k == EK_FIELD:
+  if rk == RK_SLICE_LEN && trust { sm.einfo.ptr[eid].r1 } != NO: return true
+  return (rk == RK_FIELD || rk == RK_SLICE_LEN) && is_pure_expr(g, trust { sm.ctx.exprs.ptr[eid].a })
+ if k == EK_INDEX && !(trust { sm.ctx.exprs.ptr[eid].flag }):
+  ex = sm.ctx.exprs[eid]; bt = trust { sm.einfo.ptr[ex.a].ty }; tk = sm.tys[bt].kind
+  return (tk == K_ARRAY || (tk == K_PTR && sm.vec_buf_elem(bt) == NO) || g.unchecked) && !cgen_rt.idx_needs_chk(g, eid, ex) && is_pure_expr(g, ex.a) && is_pure_expr(g, ex.b)
+ false
+
+can_inline_c(g *CGen, eid uint) bool:
+ sm = g.sm
+ if trust { sm.einfo.ptr[eid].fallible }: return false
+ rk = trust { sm.einfo.ptr[eid].rk }
+ if rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_CONST || rk == RK_FNVAL || rk == RK_CONST_ARR || rk == RK_ENUM_VAL || rk == RK_CAPTURE: return true
+ k = trust { sm.ctx.exprs.ptr[eid].kind }
+ if k == EK_INT || k == EK_FLOAT || k == EK_BOOL || k == EK_CHAR || k == EK_NONE: return true
+ if k == EK_UNARY: return can_inline_c(g, trust { sm.ctx.exprs.ptr[eid].b })
+ if k == EK_CAST:
+  eb = trust { sm.ctx.exprs.ptr[eid].b }; fr = trust { sm.einfo.ptr[eb].ty }; to = trust { sm.einfo.ptr[eid].ty }
+  if fr != to && to != NO && to != T_ERR && to != T_VOID && fr != T_ERR && fr != T_VOID:
+   if sm.tys[fr].kind == K_ARRAY || sm.tys[to].kind == K_OPT: return false
+  return can_inline_c(g, eb)
+ if k == EK_BINARY:
+  op = trust { sm.ctx.exprs.ptr[eid].a }; eb = trust { sm.ctx.exprs.ptr[eid].b }; ec = trust { sm.ctx.exprs.ptr[eid].c }
+  if op == BO_LAND || op == BO_LOR: return can_inline_c(g, eb) && can_inline_c(g, ec)
+  return can_inline_c(g, eb) && can_inline_c(g, ec) && (trust { sm.ctx.exprs.ptr[eb].kind } <= EK_NONE || is_pure_expr(g, ec))
+ if k == EK_FIELD:
+  if rk == RK_SLICE_LEN: return trust { sm.einfo.ptr[eid].r1 } != NO || can_inline_c(g, trust { sm.ctx.exprs.ptr[eid].a })
+  if rk == RK_SLICE_PTR { ea = trust { sm.ctx.exprs.ptr[eid].a }; return (trust { sm.einfo.ptr[eid].r1 } == 0 || is_addr(g, ea)) && can_inline_c(g, ea) }
+  return rk == RK_FIELD && sm.ty_size(trust { sm.einfo.ptr[eid].ty }) > 0 && can_inline_c(g, trust { sm.ctx.exprs.ptr[eid].a })
+ if k == EK_DEREF: return sm.ty_size(trust { sm.einfo.ptr[eid].ty }) > 0 && can_inline_c(g, trust { sm.ctx.exprs.ptr[eid].a })
+ if k == EK_INDEX && !(trust { sm.ctx.exprs.ptr[eid].flag }):
+  ex = sm.ctx.exprs[eid]; bt = trust { sm.einfo.ptr[ex.a].ty }; tk = sm.tys[bt].kind
+  return sm.vec_buf_elem(bt) == NO && (tk == K_PTR || (tk == K_ARRAY && !cgen_rt.idx_needs_chk(g, eid, ex))) && can_inline_c(g, ex.a) && can_inline_c(g, ex.b)
+ false
+
 has(g *CGen, bid uint) bool:
  if bid < 64: (g.bi & ((1 as uint) << bid)) != 0
  elif bid < 128: (g.bi_hi & ((1 as uint) << (bid - 64))) != 0
  else: false
 
-_scan_used(g *CGen, r *reach.Reach, is_test bool):
+_scan_used(g *CGen, is_test bool):
  sm = g.sm
  bm = 0 as uint; bh = 0 as uint
  n_ei = sm.einfo.len
@@ -82,9 +140,9 @@ emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool) str 
  if cap < 8192: cap = 8192
  ctys = vec.with_cap<str>(sm.tys.len)
  for _i..sm.tys.len: ctys.push("")
- g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) tmp=0 lbl=0 cont_lbl=NO cur_fn=NO lbase=0 bi=0 bi_hi=0 release=release unchecked=unchecked need_div=false need_idx=false need_slice=false need_trap=false need_stdio=false need_cstr=false no_div_chk=false cont_used=false clean=vec.new<Cleanup>() ctys=ctys elid=vec.new<bool>() aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+ g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) tmp=0 lbl=0 cont_lbl=NO cur_fn=NO lbase=0 bi=0 bi_hi=0 release=release unchecked=unchecked need_div=false need_idx=false need_slice=false need_trap=false need_stdio=false need_cstr=false cont_used=false clean=vec.new<Cleanup>() ctys=ctys elid=vec.new<bool>() aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  r = reach.compute(sm, entry, is_test)
- _scan_used(&g, &r, is_test)
+ _scan_used(&g, is_test)
  if !g.unchecked && g.need_idx: g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, false, !g.release)
  elif g.need_div: g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, true, !g.release)
  cgen_rt.emit_preamble(&g, is_test)

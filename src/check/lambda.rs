@@ -1,7 +1,5 @@
-use super::call::CallSite;
 use super::collect::*;
 use super::fx::*;
-use super::mono::InferInput;
 use super::safety_state::SCtx;
 use super::safety_util::{ModMeta, is_send_ty, std_short_name};
 use super::*;
@@ -38,34 +36,6 @@ impl Checker<'_> {
         Some(self.resolve_type_ctx(ctx, &TypeExpr::Generic { module, name, args: type_args.to_vec() }, span))
     }
 
-    pub(super) fn infer_call_targs(&mut self, ctx: &mut FnCtx, tparams: &[String], params: &[Param], call: &CallSite<'_>, ret: Option<&TypeExpr>, preset: &mut FxMap<String, TyId>) -> Vec<TyId> {
-        if !call.type_args.is_empty() {
-            return call.type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, call.span)).collect();
-        }
-        let (sr, sp, se, ser, stb) = (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs.clone(), ctx.trust_blocks);
-        let sec = ctx.fn_id.map(|f| self.eff_callees[f.0 as usize].len());
-        (ctx.report, ctx.in_probe) = (false, true);
-        let mut arg_tys = vec![self.types.error; call.args.len()];
-        let mut has_lam = false;
-        for (i, a) in call.args.iter().enumerate() {
-            if matches!(call.arena.get_expr(a.value).0, Expr::Lambda { .. }) { has_lam = true; }
-            else { arg_tys[i] = self.check_expr(call.arena, ctx, a.value, None); }
-        }
-        if has_lam {
-            let inp0 = InferInput { arena: call.arena, tparams, params, args: call.args, arg_tys: &arg_tys, ret_exp: ret.zip(call.expected) };
-            let _ = self.infer_type_args(&inp0, preset);
-            for (i, a) in call.args.iter().enumerate() {
-                if !matches!(call.arena.get_expr(a.value).0, Expr::Lambda { .. }) { continue; }
-                let pidx = a.name.as_ref().and_then(|an| params.iter().position(|p| p.name == *an)).unwrap_or(i);
-                let hint = params.get(pidx).and_then(|p| self.resolve_fnptr_hint(ctx, &p.ty, preset, call.span));
-                arg_tys[i] = self.check_expr(call.arena, ctx, a.value, hint);
-            }
-        }
-        (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs, ctx.trust_blocks) = (sr, sp, se, ser, stb);
-        if let (Some(f), Some(len)) = (ctx.fn_id, sec) { self.eff_callees[f.0 as usize].truncate(len); }
-        let inp = InferInput { arena: call.arena, tparams, params, args: call.args, arg_tys: &arg_tys, ret_exp: ret.zip(call.expected) };
-        self.infer_type_args(&inp, preset)
-    }
     pub(super) fn check_generic_ref(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, base: ExprId, type_args: &[TypeExpr], as_callee: bool) -> TyId {
         let span = arena.get_expr(id).1;
         let resolved: Vec<TyId> = type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, span)).collect();

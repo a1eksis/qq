@@ -57,6 +57,7 @@ pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {
         Ctz => "qq_ctz",
         Bswap32 => "qq_bswap32",
         Bswap64 => "qq_bswap64",
+        Umulh => "qq_umulh",
         SysRandom => "qq_sys_random",
         AsmU32 => "qq_asm_u32",
         Sha256Block => "qq_sha256_block",
@@ -185,6 +186,9 @@ fn emit_isa_helpers(s: &mut String, u: &Used) {
              static inline uint64_t qq_bswap32(uint64_t x){return qq_bswap64(x)>>32;}\n\
              #endif\n",
         );
+    }
+    if u.has(Umulh) {
+        s.push_str("#if defined(__SIZEOF_INT128__)\nstatic inline uint64_t qq_umulh(uint64_t a,uint64_t b){return (uint64_t)(((__uint128_t)a*b)>>64);}\n#else\nstatic inline uint64_t qq_umulh(uint64_t a,uint64_t b){uint64_t al=a&0xffffffffULL,ah=a>>32,bl=b&0xffffffffULL,bh=b>>32,ll=al*bl,lh=al*bh,hl=ah*bl,mid=(ll>>32)+(lh&0xffffffffULL)+(hl&0xffffffffULL);return ah*bh+(lh>>32)+(hl>>32)+(mid>>32);}\n#endif\n");
     }
     if u.has(SysRandom) {
         s.push_str("static uint64_t qq_sys_random(uint64_t p,uint64_t n){uint8_t *b=(uint8_t*)(uintptr_t)p;while(n){size_t k=n>256ULL?256:(size_t)n;if(getentropy(b,k)!=0)return UINT64_MAX;b+=k;n-=k;}return 0ULL;}\n");

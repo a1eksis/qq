@@ -17,13 +17,6 @@ w_truthy_tm(g *CGen, tid, ty uint) uses alloc mem:
  w_tm(g, tid)
  if g.sm.is_opt(ty): w(g, ".ok")
 
-is_addr(g *CGen, eid uint) bool:
- ex = &g.sm.ctx.exprs[eid]; ei = &g.sm.einfo[eid]
- k = ex.kind; rk = ei.rk
- if rk == RK_ENUM_VAL || rk == RK_CONST || rk == RK_FNVAL || rk == RK_SLICE_LEN || rk == RK_SLICE_PTR || (rk == RK_CAPTURE && ei.r2 != 0): return false
- if (rk == RK_FIELD || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD) && g.sm.ty_size(ei.ty) == 0: return false
- k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !ex.flag) || k == EK_DEREF
-
 emit_lval(g *CGen, eid uint) uses alloc mem:
  rk = trust { g.sm.einfo.ptr[eid].rk }
  if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
@@ -144,9 +137,6 @@ w_bin_spans(g *CGen, op, ty, ml, nl, mr, nr uint) uses alloc mem:
   w(g, "("); w(g, uc); w(g, ")("); eb_span_w(g, mr, nr); w(g, ")))"); return
  if t.kind == K_INT && (op == BO_DIV || op == BO_REM):
   ic = if t.flag: "int64_t" else: "uint64_t"
-  if g.no_div_chk:
-   w(g, "(("); w(g, tc); w(g, ")((("); w(g, ic); w(g, ")("); eb_span_w(g, ml, nl)
-   w(g, if op == BO_DIV: "))/((" else: "))%(("); w(g, ic); w(g, ")("); eb_span_w(g, mr, nr); w(g, "))))"); return
   fn_ = if t.flag: (if op == BO_DIV: "qq_sdiv" else: "qq_srem") else: (if op == BO_DIV: "qq_udiv" else: "qq_urem")
   w(g, "(("); w(g, tc); w(g, ")"); w(g, fn_); w(g, "(("); w(g, ic); w(g, ")("); eb_span_w(g, ml, nl)
   w(g, "),("); w(g, ic); w(g, ")("); eb_span_w(g, mr, nr); w(g, ")))"); return
@@ -170,30 +160,6 @@ _is_scalar_ty(g *CGen, ty uint) bool:
  t = &g.sm.tys[ty]
  if t.kind == K_BOOL || t.kind == K_INT || t.kind == K_FLOAT || t.kind == K_PTR || t.kind == K_FNPTR: return true
  t.kind == K_ENUM && !g.sm.enums[t.a].is_tagged
-
-is_pure_expr(g *CGen, eid uint) bool:
- sm = g.sm
- if trust { sm.einfo.ptr[eid].fallible }: return false
- rk = trust { sm.einfo.ptr[eid].rk }
- if rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_CONST || rk == RK_FNVAL || rk == RK_CONST_ARR: return true
- k = trust { sm.ctx.exprs.ptr[eid].kind }
- if k == EK_INT || k == EK_FLOAT || k == EK_BOOL || k == EK_CHAR: return true
- if rk == RK_ENUM_VAL: return !sm.enums[trust { sm.einfo.ptr[eid].r1 }].is_tagged
- if k == EK_IDENT: return false
- if k == EK_UNARY || k == EK_CAST: return is_pure_expr(g, trust { sm.ctx.exprs.ptr[eid].b })
- if k == EK_BINARY:
-  op = trust { sm.ctx.exprs.ptr[eid].a }
-  if op == BO_LAND || op == BO_LOR || op == BO_DIV || op == BO_REM: return false
-  eb = trust { sm.ctx.exprs.ptr[eid].b }
-  if (op == BO_EQ || op == BO_NE) && sm.is_str_like(trust { sm.einfo.ptr[eb].ty }): return false
-  return is_pure_expr(g, eb) && is_pure_expr(g, trust { sm.ctx.exprs.ptr[eid].c })
- if k == EK_FIELD:
-  if rk == RK_SLICE_LEN && trust { sm.einfo.ptr[eid].r1 } != NO: return true
-  return (rk == RK_FIELD || rk == RK_SLICE_LEN) && is_pure_expr(g, trust { sm.ctx.exprs.ptr[eid].a })
- if k == EK_INDEX && !(trust { sm.ctx.exprs.ptr[eid].flag }):
-  ex = sm.ctx.exprs[eid]; bt = trust { sm.einfo.ptr[ex.a].ty }; tk = sm.tys[bt].kind
-  return (tk == K_ARRAY || (tk == K_PTR && sm.vec_buf_elem(bt) == NO) || g.unchecked) && !cgen_rt.idx_needs_chk(g, eid, ex) && is_pure_expr(g, ex.a) && is_pure_expr(g, ex.b)
- false
 
 emit_expr(g *CGen, eid uint) uses alloc mem:
  rk = trust { g.sm.einfo.ptr[eid].rk }
@@ -354,6 +320,8 @@ emit_expr(g *CGen, eid uint) uses alloc mem:
 
 _emit_bin_bare(g *CGen, eid, op, eb, ec, ty uint, wrap bool):
  if op == BO_LAND || op == BO_LOR:
+  if can_inline_c(g, ec):
+   ew(g, "(("); emit_truthy(g, eb); ew(g, if op == BO_LAND: ")&&(" else: ")||("); emit_truthy(g, ec); ew(g, "))"); return
   tm = next_tmp(g)
   w(g, "bool "); w_tm(g, tm); w(g, if op == BO_LAND: "=false;\n{\n" else: "=true;\n{\n")
   ml = g.eb.len; if op == BO_LAND: emit_cond(g, eb) else: emit_truthy(g, eb)
@@ -444,7 +412,21 @@ _emit_chained(g *CGen, ex Expr):
  w(g, "}\n"); ew_tm(g, tm)
 
 _emit_in(g *CGen, ex Expr):
- vt = g.sm.einfo[ex.a].ty; m = g.eb.len; emit_expr(g, ex.a)
+ vt = g.sm.einfo[ex.a].ty
+ if !g.sm.is_str_like(vt) && ex.c > 0:
+  all_in = true
+  for i..ex.c { if !can_inline_c(g, g.sm.ctx.ids[ex.b + i]) { all_in = false; break } }
+  if all_in:
+   ark = trust { g.sm.einfo.ptr[ex.a].rk }
+   use_lv = ark == RK_LOCAL || ark == RK_SELF || ark == RK_GLOBAL
+   tv = NO
+   if !use_lv { m = g.eb.len; emit_expr(g, ex.a); tv = next_tmp(g); w(g, cty(g, vt)); wb(g, ' '); w_tm(g, tv); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
+   ewb(g, '(')
+   for i..ex.c:
+    if i > 0: ew(g, "||")
+    ewb(g, '('); if use_lv { emit_lval(g, ex.a) } else { ew_tm(g, tv) }; ew(g, "=="); emit_expr(g, g.sm.ctx.ids[ex.b + i]); ewb(g, ')')
+   ewb(g, ')'); return
+ m = g.eb.len; emit_expr(g, ex.a)
  tv = next_tmp(g); tm = next_tmp(g)
  w(g, cty(g, vt)); wb(g, ' '); w_tm(g, tv); wb(g, '='); eb_flush(g, m); w(g, ";\nbool "); w_tm(g, tm); w(g, "=false;\n")
  for i..ex.c:

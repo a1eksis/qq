@@ -23,7 +23,7 @@ BI_MU_NEW = 50; BI_MU_FREE = 51; BI_MU_LOCK = 52; BI_MU_UNLOCK = 53
 BI_CV_NEW = 54; BI_CV_FREE = 55; BI_CV_WAIT = 56; BI_CV_SIG = 57; BI_CV_BCAST = 58
 BI_TCP_LISTEN = 59; BI_TCP_PORT = 60; BI_TCP_ACCEPT = 61; BI_TCP_CONN = 62; BI_FD_NB = 63; BI_POLL = 64
 BI_CRC32_U8 = 65; BI_CRC32_U32 = 66; BI_CRC32_U64 = 67; BI_POPCNT = 68; BI_CLZ = 69
-BI_CTZ = 70; BI_BSWAP32 = 71; BI_BSWAP64 = 72; BI_SYS_RANDOM = 73; BI_ASM_U32 = 74; BI_SHA256_BLOCK = 75; BI_DROP_VAL = 76; BI_COUNT = 77
+BI_CTZ = 70; BI_BSWAP32 = 71; BI_BSWAP64 = 72; BI_SYS_RANDOM = 73; BI_ASM_U32 = 74; BI_SHA256_BLOCK = 75; BI_DROP_VAL = 76; BI_UMULH = 77; BI_COUNT = 78
 
 struct Ty: kind, a, b, c uint, flag bool
 struct SField: name str, ty, off uint
@@ -379,33 +379,43 @@ Sema.imethod_idx(iid uint, nm str) uint:
   if imethods[inf.im_s + i].name == nm: return i
  NO
 
+Sema._inst_name(name str,start,n uint) str:
+ sb=str.buf_new(); sb.push(name); sb.push_byte('<')
+ for i..n { if i>0: sb.push(", "); sb.push(fmt_ty(tids[start+i])) }
+ sb.push_byte('>'); ctx.sp.take(&sb)
+
+_scalar_text(id uint) str:
+ match id {
+  T_ERR: "<err>", T_VOID: "void", T_BOOL: "bool", T_STR: "str", T_BYTES: "bytes",
+  T_U8: "byte", T_U16: "half", T_U32: "word", T_U64: "uint",
+  T_I8: "i8", T_I16: "i16", T_I32: "i32", T_I64: "int",
+  T_F32: "f32", T_F64: "f64", _: "?"
+ }
+
+_prefix(t Ty) str: if t.kind == K_SLICE: "[]" elif t.kind == K_OPT: "?" elif t.flag: "const *" else: "*"
+
 Sema.fmt_ty(id uint) str uses alloc mem:
+ if id <= T_BYTES: return _scalar_text(id)
  t = tys[id]
  match t.kind:
-  K_ERR: "<err>"
-  K_VOID: "void"
-  K_BOOL: "bool"
-  K_STR: "str"
-  K_BYTES: "bytes"
-  K_INT:
-   if !t.flag: (if t.a == 8: "byte" elif t.a == 16: "half" elif t.a == 32: "word" else: "uint")
-   elif t.a == 64: "int"
-   else: pool.join_u(&ctx.sp, "i", t.a)
-  K_FLOAT: if t.a == 32: "f32" else: "f64"
-  K_PTR: pool.join2(&ctx.sp, if t.flag: "const *" else: "*", fmt_ty(t.a))
-  K_SLICE: pool.join2(&ctx.sp, "[]", fmt_ty(t.a))
-  K_OPT: pool.join2(&ctx.sp, "?", fmt_ty(t.a))
-  K_ARRAY:
-   sb = str.buf_new()
-   sb.push(fmt_ty(t.a)); sb.push_byte('['); sb.push_u64(t.b); sb.push_byte(']')
+  K_PTR | K_SLICE | K_OPT | K_ARRAY:
+   if t.kind != K_ARRAY && t.a <= T_BYTES: return pool.join2(&ctx.sp, _prefix(t), _scalar_text(t.a))
+   sb = str.buf_new(); cur = id
+   while tys[cur].kind in K_PTR, K_SLICE, K_OPT:
+    part = tys[cur]; cur = part.a; sb.push(_prefix(part))
+   if tys[cur].kind == K_ARRAY { a = tys[cur]; sb.push(fmt_ty(a.a)); sb.push_byte('['); sb.push_u64(a.b); sb.push_byte(']') }
+   else: sb.push(fmt_ty(cur))
    ctx.sp.take(&sb)
   K_STRUCT:
    si = structs[t.a]
+   if si.is_mono: return _inst_name(si.orig_name,si.orig_s,si.orig_n)
    if !str.starts_with(si.name, "__tup$"): return si.name
    sb = str.buf_new(); sb.push_byte('(')
    for i..si.f_n { if i > 0: sb.push(", "); sb.push(fmt_ty(sfields[si.f_s + i].ty)) }
    sb.push_byte(')'); ctx.sp.take(&sb)
-  K_ENUM: enums[t.a].name
+  K_ENUM:
+   en=enums[t.a]
+   if en.is_mono: _inst_name(en.orig_name,en.orig_s,en.orig_n) else: en.name
   K_IFACE: ifaces[t.a].name
   K_FNPTR | K_CLOSURE:
    sb = str.buf_new(); sb.push(if t.kind == K_CLOSURE: "Fn(" else: "fn(")
@@ -485,5 +495,6 @@ builtin_id(nm str) uint:
    elif n == 13 && nm == "sys_path_kind": BI_PATH_KIND
    else: 0
   't': if n == 4 && nm == "trap": BI_TRAP elif n == 10: (if nm == "tcp_accept": BI_TCP_ACCEPT elif nm == "tcp_listen": BI_TCP_LISTEN else: 0) elif n == 11: (if nm == "tcp_connect": BI_TCP_CONN elif nm == "thread_join": BI_TH_JOIN else: 0) elif n == 12 && nm == "thread_spawn": BI_TH_SPAWN elif n == 14 && nm == "tcp_local_port": BI_TCP_PORT else: 0
+  'u': if n == 5 && nm == "umulh": BI_UMULH else: 0
   'w': if n == 8 && nm == "write_fd": BI_WRITE_FD else: 0
   _: 0

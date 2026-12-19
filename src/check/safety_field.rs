@@ -56,7 +56,108 @@ impl State {
 }
 
 impl Checker<'_> {
-    fn parameter_root(&self, id: ExprId, sc: &SCtx, st: &State) -> Option<VarId> {
+    fn flat_record(&self, elem: TyId) -> bool {
+        if elem == NO_TY { return false; }
+        let Ty::Struct(sid) = *self.types.get(elem) else { return false };
+        self.types.structs[sid.0 as usize].fields.iter().all(|f|
+            f.ty != NO_TY && matches!(self.types.get(f.ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Str)
+        )
+    }
+
+    pub(super) fn has_indexed_views(&self, sid: StructId) -> bool {
+        self.types.structs[sid.0 as usize].fields.iter().any(|f| {
+            f.ty != NO_TY && self.vec_buf_elem(f.ty).is_some_and(|(_, _, elem)| {
+                elem != NO_TY && super::safety_util::is_escape_ty(&self.types, elem, &mut Vec::new())
+            })
+        })
+    }
+
+    // A repeated field graph can be exponentially large. Assume storage on exhaustion.
+    fn has_byte_storage(&self, sid: StructId, budget: &mut u8) -> bool {
+        if *budget == 0 { return true; }
+        *budget -= 1;
+        self.types.structs[sid.0 as usize].fields.iter().any(|f| {
+            if f.ty == NO_TY { return false; }
+            if let Some((_, _, elem)) = self.vec_buf_elem(f.ty) { return elem == self.types.u8_; }
+            matches!(self.types.get(f.ty), Ty::Struct(child) if self.has_byte_storage(*child, budget))
+        })
+    }
+
+    // Carry byte storage through a pointer argument, or an owned field of
+    // an aggregate holding views. A local writer's input strings stay independent.
+    pub(super) fn transfers_storage(&self, arena: &Arena, id: ExprId) -> bool {
+        let Expr::AddrOf(field) = arena.get_expr(id).0 else { return true };
+        let ty = self.expr_ty[field.0 as usize];
+        if matches!(self.expr_res.get(field), Some(ExprRes::FieldAccess(..) | ExprRes::SelfField(..)))
+            && ty != NO_TY && self.vec_buf_elem(ty).is_some_and(|v| v.2 == self.types.u8_) {
+            return self.is_backing(arena, *field);
+        }
+        true
+    }
+
+    pub(super) fn mutates_storage(&self, arena: &Arena, id: ExprId) -> bool {
+        if matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) {
+            let ty = self.expr_ty[id.0 as usize];
+            return ty != NO_TY && self.vec_buf_elem(ty).is_some_and(|(_, ptr, elem)| ptr && elem == self.types.u8_);
+        }
+        self.is_backing(arena, id)
+    }
+
+    pub(super) fn is_backing(&self, arena: &Arena, mut id: ExprId) -> bool {
+        if !matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..) | ExprRes::SelfField(..))) { return false; }
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY { return false; }
+        if let Some((_, _, elem)) = self.vec_buf_elem(ty) {
+            if elem != self.types.u8_ { return false; }
+        } else if !matches!(self.types.get(ty), Ty::Struct(s) if self.has_byte_storage(*s, &mut 64)) { return false; }
+        loop {
+            match self.expr_res.get(&id) {
+                Some(ExprRes::SelfField(sid, _)) => return self.has_indexed_views(*sid),
+                Some(ExprRes::FieldAccess(sid, _)) if self.has_indexed_views(*sid) => return true,
+                Some(ExprRes::FieldAccess(..)) => {
+                    let Expr::Field { base, .. } = arena.get_expr(id).0 else { return false };
+                    id = *base;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    pub(super) fn invalidate_storage(&self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &mut State, id: ExprId) {
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY || st.arena_borrows.is_empty() { return; }
+        let Some((sid, ptr)) = self.types.struct_id_of(ty) else { return };
+        if !self.has_indexed_views(sid) || !self.has_byte_storage(sid, &mut 64) { return; }
+        if !ptr && let Some(ExprRes::Local(n)) = self.expr_res.get(&id) && let Some(v) = sc.lookup(n) {
+            self.invalidate_arena_owner(st, v, None);
+        } else { self.invalidate_target_arena(arena, sum, sc, st, id); }
+    }
+
+    pub(super) fn returned_view(&self, id: ExprId, arg: ExprId) -> bool {
+        let ty = self.expr_ty[id.0 as usize];
+        let at = self.expr_ty[arg.0 as usize];
+        (ty == self.types.str_ || self.flat_record(ty)) && at != NO_TY
+            && self.types.struct_id_of(at).is_some_and(|(s, p)| p && self.has_indexed_views(s))
+    }
+
+    // An indexed copy can outlive the vector allocation. Keep the aggregate alive
+    // for its strings, and track ordinary mutations for mutable or nested payloads.
+    pub(super) fn index_owners(&self, arena: &Arena, base: ExprId, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
+        let ty = self.expr_ty[base.0 as usize];
+        if ty != NO_TY && let Some((_, _, elem)) = self.vec_buf_elem(ty)
+            && let Some(ExprRes::FieldAccess(sid, _) | ExprRes::SelfField(sid, _)) = self.expr_res.get(&base)
+        {
+            // A pointer taken from arena storage depends on its lifetime, not on other allocations.
+            let arena_ptr = elem != NO_TY && matches!(self.types.get(elem), Ty::Ptr { .. })
+                && sum.is_ar.get(sid.0 as usize) == Some(&true);
+            let strong = !arena_ptr && elem != self.types.str_ && !self.flat_record(elem);
+            let dest = if strong { &mut out.0 } else { &mut out.1 };
+            self.collect_place_owners(arena, base, sum, sc, st, dest);
+        }
+        self.collect_owners(arena, base, sum, sc, st, out);
+    }
+
+    pub(super) fn parameter_root(&self, id: ExprId, sc: &SCtx, st: &State) -> Option<VarId> {
         let Some(ExprRes::Local(n)) = self.expr_res.get(&id) else { return None };
         let root = sc.lookup(n)?;
         (root < 64 && sc.params.contains_key(&root) && !st.param_alias.contains(&root) && !st.alias.contains(&root)
@@ -69,10 +170,7 @@ impl Checker<'_> {
         let ty = self.expr_ty[base.0 as usize];
         if ty == NO_TY { return None; }
         let (_, false, elem) = self.vec_buf_elem(ty)? else { return None };
-        let Ty::Struct(sid) = *self.types.get(elem) else { return None };
-        if !self.types.structs[sid.0 as usize].fields.iter().all(|f|
-            f.ty != NO_TY && matches!(self.types.get(f.ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Str)
-        ) { return None; }
+        if !self.flat_record(elem) { return None; }
         let mut cur = *base;
         while let Expr::Field { base, .. } = arena.get_expr(cur).0 {
             if !matches!(self.expr_res.get(&cur), Some(ExprRes::FieldAccess(..))) { return None; }
@@ -155,6 +253,17 @@ impl Checker<'_> {
     }
 
     pub(super) fn bind_field(&self, arena: &Arena, vid: VarId, value: ExprId, sc: &SCtx, st: &mut State) {
+        let ty = self.expr_ty[value.0 as usize];
+        if let Some(ExprRes::Local(n)) = self.expr_res.get(&value)
+            && let Some(root) = sc.lookup(n)
+            && root != vid && sc.params.contains_key(&root)
+            && !st.borrows.contains_key(&root) && !st.arena_borrows.contains_key(&root) && !st.glob_alias.contains_key(&root)
+            && ty != NO_TY
+            && let Some((sid, true)) = self.types.struct_id_of(ty)
+            && self.has_indexed_views(sid)
+        {
+            st.borrows.entry(vid).or_default().insert(root);
+        }
         let Some(roots) = st.borrows.get(&vid) else { return };
         if st.arena_borrows.contains_key(&vid) { return; }
         if let Expr::StructLit { fields, .. } = arena.get_expr(value).0

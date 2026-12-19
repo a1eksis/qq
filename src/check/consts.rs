@@ -23,37 +23,43 @@ impl Checker<'_> {
         for (mi, m) in modules.iter().enumerate() {
             for (di, d) in m.decls.iter().enumerate() {
                 if self.is_dup(mi, di) { continue; }
-                let Decl::Const { name, ty, value, span, .. } = d else { continue };
-                if let Some(te) = ty && matches!(te, TypeExpr::Array { .. }) {
-                    changed |= self.step_const_array(arena, mi, name, te, *value, *span, report);
-                    continue;
-                }
-                let prev_d = self.diags.items.len();
-                if let Some((cv, inf_ty)) = self.eval_const(arena, mi, *value, report) {
-                    let cty = ty.as_ref().map_or(inf_ty, |t| self.resolve_type_impl(mi, t, *span, None, report));
-                    if cty == self.types.error { continue; }
-                    if self.const_disallowed_ty(cty) {
-                        if report { self.diags.error("E116", *span, format!("constant '{name}' must have a scalar or fieldless enum type")); }
-                        continue;
-                    }
-                    let raw = match self.cast_const(cv, cty) {
-                        ConstVal::Float(f) => f.to_bits(),
-                        ConstVal::Int(v) => v as u64,
-                    };
-                    let entry = (cty, raw, name.starts_with('_'));
-                    if self.consts[mi].get(name) != Some(&entry) {
-                        self.consts[mi].insert(name.clone(), entry);
-                        changed = true;
-                    }
-                } else if report {
-                    if let Some(t) = ty { self.resolve_type_impl(mi, t, *span, None, true); }
-                    if self.diags.items.len() == prev_d {
-                        self.diags.error("E124", *span, format!("cannot evaluate constant '{name}' at compile time"));
-                    }
+                if matches!(d, Decl::Const { .. }) {
+                    changed |= self.step_const(arena, mi, d, report);
                 }
             }
         }
         changed
+    }
+
+    pub(super) fn step_const(&mut self, arena: &Arena, mi: usize, d: &Decl, report: bool) -> bool {
+        let Decl::Const { name, ty, value, span, .. } = d else { return false };
+        if let Some(te) = ty && matches!(te, TypeExpr::Array { .. }) {
+            return self.step_const_array(arena, mi, name, te, *value, *span, report);
+        }
+        let prev_d = self.diags.items.len();
+        if let Some((cv, inf_ty)) = self.eval_const(arena, mi, *value, report) {
+            let cty = ty.as_ref().map_or(inf_ty, |t| self.resolve_type_impl(mi, t, *span, None, report));
+            if cty == self.types.error { return false; }
+            if self.const_disallowed_ty(cty) {
+                if report { self.diags.error("E116", *span, format!("constant '{name}' must have a scalar or fieldless enum type")); }
+                return false;
+            }
+            let raw = match self.cast_const(cv, cty) {
+                ConstVal::Float(f) => f.to_bits(),
+                ConstVal::Int(v) => v as u64,
+            };
+            let entry = (cty, raw, name.starts_with('_'));
+            if self.consts[mi].get(name) != Some(&entry) {
+                self.consts[mi].insert(name.clone(), entry);
+                return true;
+            }
+        } else if report {
+            if let Some(t) = ty { self.resolve_type_impl(mi, t, *span, None, true); }
+            if self.diags.items.len() == prev_d {
+                self.diags.error("E124", *span, format!("cannot evaluate constant '{name}' at compile time"));
+            }
+        }
+        false
     }
 
     fn const_disallowed_ty(&self, ty: TyId) -> bool {
@@ -67,6 +73,7 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn step_const_array(&mut self, arena: &Arena, mi: usize, name: &str, te: &TypeExpr, value: ExprId, span: Span, report: bool) -> bool {
+        if !report && self.const_array_map[mi].contains_key(name) { return false; }
         let TypeExpr::Array { inner, len } = te else { return false };
         let inner_ty = self.resolve_type_impl(mi, inner, span, None, report);
         let (ve, vspan) = arena.get_expr(value);
@@ -103,9 +110,12 @@ impl Checker<'_> {
             return false;
         }
         let elay = self.types.layout(inner_ty);
-        let mut bytes = Vec::with_capacity(elems.len() * (elay.size as usize));
+        // Publish the length only after all dependencies resolve. Pack
+        // element values once, with final sizes and alignments.
+        let mut bytes = if report { Vec::with_capacity(elems.len() * elay.size as usize) } else { Vec::new() };
         for &el in elems {
             let (ee, esp) = arena.get_expr(el);
+            if !report && matches!(ee, Expr::Int(_) | Expr::Bool(_) | Expr::Float(_) | Expr::Char(_)) { continue; }
             let ep = self.diags.items.len();
             let Some((cv, et)) = self.eval_const(arena, mi, el, report) else {
                 if report && self.diags.items.len() == ep {
@@ -113,24 +123,22 @@ impl Checker<'_> {
                 }
                 return false;
             };
-            if report {
-                match ee {
-                    Expr::Int(v) => self.check_int_lit_range(*v, false, inner_ty, esp),
-                    Expr::Unary { op: UnOp::Neg, inner: ui } => if let Expr::Int(v) = arena.get_expr(*ui).0 {
-                        self.check_int_lit_range(*v, true, inner_ty, esp);
-                    },
-                    _ => {}
-                }
+            if !report { continue; }
+            match ee {
+                Expr::Int(v) => self.check_int_lit_range(*v, false, inner_ty, esp),
+                Expr::Unary { op: UnOp::Neg, inner: ui } => if let Expr::Int(v) = arena.get_expr(*ui).0 {
+                    self.check_int_lit_range(*v, true, inner_ty, esp);
+                },
+                _ => {}
             }
-            if !self.pack_const_elem(&mut bytes, kind, inner_ty, cv, et, esp, report) { return false; }
+            if !self.pack_const_elem(&mut bytes, kind, inner_ty, cv, et, esp) { return false; }
         }
         let cty = self.types.array(inner_ty, n);
         let align = elay.align.max(1) as u32;
         if let Some(&idx) = self.const_array_map[mi].get(name) {
             let cur = &mut self.const_arrays[idx as usize];
-            if cur.ty == cty && cur.align == align && cur.bytes == bytes { return false; }
             (cur.ty, cur.align, cur.bytes) = (cty, align, bytes);
-            true
+            false
         } else {
             let idx = self.const_arrays.len() as u32;
             self.const_arrays.push(ConstArrayInfo {
@@ -141,8 +149,7 @@ impl Checker<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn pack_const_elem(&mut self, bytes: &mut Vec<u8>, kind: (u8, u8), inner_ty: TyId, cv: ConstVal, et: TyId, sp: Span, report: bool) -> bool {
+    fn pack_const_elem(&mut self, bytes: &mut Vec<u8>, kind: (u8, u8), inner_ty: TyId, cv: ConstVal, et: TyId, sp: Span) -> bool {
         match (kind, cv) {
             ((0, _), ConstVal::Int(v)) if et == self.types.bool_ => bytes.push(u8::from(v != 0)),
             ((1, bits), ConstVal::Int(v)) if et != self.types.bool_ => match bits {
@@ -156,7 +163,7 @@ impl Checker<'_> {
                 _ => bytes.extend_from_slice(&f.to_le_bytes()),
             },
             _ => {
-                if report { self.diags.error("E116", sp, format!("const array element type mismatch: expected '{}'", self.types.display(inner_ty))); }
+                self.diags.error("E116", sp, format!("const array element type mismatch: expected '{}'", self.types.display(inner_ty)));
                 return false;
             }
         }
@@ -197,12 +204,22 @@ impl Checker<'_> {
                 Some((self.const_val_of(ct, raw), ct))
             }
             Expr::Field { base, name } => self.eval_const_field(arena, mi, *base, name, span, report),
-            Expr::Call { callee, args, .. } if args.len() == 1 => {
+            Expr::Call { callee, type_args, args } if type_args.is_empty() && (args.len() == 1 || args.len() == 2) => {
                 let (Expr::Ident(n), _) = arena.get_expr(*callee) else { return None };
-                if n != "sizeof" && n != "alignof" { return None; }
-                let ty = self.eval_const_type(arena, mi, args[0].value, report)?;
-                let l = self.types.layout(ty);
-                Some((ConstVal::Int((if n == "sizeof" { l.size } else { l.align }) as i128), self.types.u64_))
+                if args.len() == 1 && (n == "sizeof" || n == "alignof") && args[0].name.is_none() {
+                    let ty = self.eval_const_type(arena, mi, args[0].value, report)?;
+                    let l = self.types.layout(ty);
+                    return Some((ConstVal::Int((if n == "sizeof" { l.size } else { l.align }) as i128), self.types.u64_));
+                }
+                if args.len() == 2 && n == "umulh" && args[0].name.is_none() && args[1].name.is_none() {
+                    let (ConstVal::Int(a), at) = self.eval_const(arena, mi, args[0].value, report)? else { return None };
+                    let (ConstVal::Int(b), bt) = self.eval_const(arena, mi, args[1].value, report)? else { return None };
+                    if self.types.is_int(at) && !self.types.is_signed(at) && self.types.is_int(bt) && !self.types.is_signed(bt) {
+                        let hi = ((u128::from(a as u64) * u128::from(b as u64)) >> 64) as u64;
+                        return Some((ConstVal::Int(i128::from(hi)), self.types.u64_));
+                    }
+                }
+                None
             }
             Expr::Cast { ty, inner } => {
                 let (cv, _) = self.eval_const(arena, mi, *inner, report)?;

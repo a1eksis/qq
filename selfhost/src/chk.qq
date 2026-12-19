@@ -16,7 +16,7 @@ struct FnCtx:
  has_inf, inf_ret_ca bool
  raised Vec<str>
  eff, decl_eff, drop_eff, loop_d, trust_n uint
- report, in_fp, old_sil, need_rep, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, in_probe bool
+ report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, in_probe bool
  ret_lid uint
  cg_head, eff_head Vec<uint>
  cg_edges Vec<CgEdge>
@@ -85,7 +85,7 @@ check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint) Sema
 check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint) uses alloc mem io:
  coll.reg_mods(sm); coll.reg_shells(sm); coll.resolve_aliases(sm)
  pending = layout.resolve(sm)
- _=coll.step_types(sm, true, false); _=coll.step_mono_types(sm, true); ms0 = sm.structs.len; me0 = sm.enums.len
+ _=coll.step_types(sm, true); _=coll.step_mono_types(sm, true); ms0 = sm.structs.len; me0 = sm.enums.len
  _=coll.step_consts(sm, true); coll.reg_vals_fns(sm); imports.validate_imports(sm); sm.sync_tables()
  fc = _new_fctx(sm)
  dirty = vec.with_cap<byte>(fc.sm.fns.len); saw_diag = vec.with_cap<byte>(fc.sm.fns.len)
@@ -167,8 +167,13 @@ _check_externs(fc *FnCtx, rep bool):
   if ex.ens_n > 0 && ex.ret != T_VOID: _=fc.define("ret", ex.ret)
   for j..ex.ens_n: _=check_cond(fc, sm.ctx.ids[ex.ens_s + j])
 
-_check_invs(fc *FnCtx, st Stmt):
+// Record breaks while checking the body, including guards and expressions.
+_check_loop(fc *FnCtx, st Stmt, bs, bn uint) bool:
  for ii..st.f: _=check_cond(fc, fc.sm.ctx.ids[st.e + ii])
+ outer = fc.loop_break; fc.loop_break = false
+ fc.loop_d++; _=check_block(fc, bs, bn, NO); fc.loop_d--; fc.pop_scope()
+ hit = fc.loop_break; fc.loop_break = outer
+ hit
 
 _check_global(fc *FnCtx, gi uint, rep bool) uint:
  sm = fc.sm
@@ -221,6 +226,7 @@ _check_fn(fc *FnCtx, fid uint) bool:
    if sid != NO: fc.withs.push(WithVar{=lid sid is_ptr=sm.is_ptr(pr.ty)})
  for i..f.req_n:
   _=check_cond(fc, sm.ctx.ids[f.req_s + i])
+ before = sm.ctx.errs
  fc.in_inf_ret_tail = f.ret_inf
  tail = check_block(fc, f.body_s, f.body_n, if f.ret_inf: NO else: f.ret)
  fc.in_inf_ret_tail = false
@@ -229,8 +235,7 @@ _check_fn(fc *FnCtx, fid uint) bool:
   if tail != T_VOID && tail != T_ERR:
    merge_inf_ret(fc, tail, f.body_s, f.body_n, f.file, f.line, f.col)
   if fc.has_inf && fc.inf_ret != T_ERR && fc.inf_ret != sm.fns[fid].ret { sm.fns[fid].ret = fc.inf_ret; chg = true }
-  if sm.fns[fid].ret != T_VOID: safety_chk.check_nonnull_fn_ret(sm, fid, sm.fns[fid].ret, f.body_s, f.body_n, f.file, f.line, f.col)
- elif f.ret != T_VOID: safety_chk.check_fn_tail(fc, fid, f.ret, tail, f.body_s, f.body_n, f.file, f.line, f.col)
+ safety_chk.check_fn_tail(fc, fid, tail, before)
  fr = sm.fns[fid].ret
  if f.ens_n > 0 && fr != T_VOID:
   fc.ret_lid = fc.define("ret", fr)
@@ -308,6 +313,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   return T_VOID
  if k == SK_GUARD && st.b == GK_RETURN { _check_ret(fc, st.c, st.file, st.line, st.col); return T_VOID }
  if k == SK_BREAK || k == SK_CONT || k == SK_GUARD:
+  if k == SK_BREAK || (k == SK_GUARD && st.b == GK_BREAK): fc.loop_break = true
   if fc.report && fc.loop_d == 0:
    err_code(fc.sm.ctx, if fc.in_defer: "E116" else: "E119", st.file, st.line, st.col, if fc.in_defer: "'break'/'continue' cannot exit a 'defer' block" else: "'break'/'continue' used outside of a loop")
   return T_VOID
@@ -315,13 +321,15 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   ct = check_cond(fc, st.a, st.s)
   fc.push_scope()
   if st.flag { bt = fc.sm.unwrap_opt(ct); vid = fc.define(st.s, bt); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = bt }
-  _check_invs(fc, st); fc.loop_d++; _=check_block(fc, st.b, st.c, NO); fc.loop_d--; fc.pop_scope()
+  hit = _check_loop(fc, st, st.b, st.c)
+  cond = ctx.exprs[st.a]
+  fc.sm.sinfo[sid].flag = cond.kind == EK_BOOL && cond.flag && !hit
   return T_VOID
  if k == SK_FOR_RANGE:
   _=cexpr.check_expr(fc, st.a, T_U64); _=cexpr.check_expr(fc, st.b, T_U64)
   fc.push_scope()
   vid = fc.define_c(st.s, T_U64, true); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = T_U64
-  _check_invs(fc, st); fc.loop_d++; _=check_block(fc, st.c, st.d, NO); fc.loop_d--; fc.pop_scope()
+  _=_check_loop(fc, st, st.c, st.d)
   return T_VOID
  if k == SK_FOR_ITER:
   it = cexpr.check_expr(fc, st.a, NO); et = fc.sm.vec_buf_elem(it); if et == NO: et = fc.sm.elem_ty(it)
@@ -330,7 +338,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   if st.flag { v2 = fc.define_c(st.s2, T_U64, true); fc.sm.sinfo[sid].var2_id = v2 }
   vid = fc.define_c(st.s, et, true); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = et
   if st.b != NO: _=check_cond(fc, st.b)
-  _check_invs(fc, st); fc.loop_d++; _=check_block(fc, st.c, st.d, NO); fc.loop_d--; fc.pop_scope()
+  _=_check_loop(fc, st, st.c, st.d)
   return T_VOID
  if k == SK_TRUST: return check_trust(fc, st.a, st.b, tail_exp, st.flag)
  if k == SK_MATCH: return check_match(fc, st.a, st.b, st.c, tail_exp, false)
@@ -434,7 +442,8 @@ check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io
  fc.push_scope()
  if d.has_bind { bt = fc.sm.unwrap_opt(ct); vid = fc.define(d.bind, bt); fc.sm.if_var[id] = vid; fc.sm.if_ty[id] = bt }
  sv = is_expr || (tail_exp != NO && tail_exp != T_VOID); rc = sv || fc.in_inf_ret_tail
- res = safety_chk.arm_init(fc.sm, check_block(fc, d.th_s, d.th_n, tail_exp), d.th_s, d.th_n); fc.pop_scope()
+ th=check_block(fc,d.th_s,d.th_n,tail_exp)
+ res=safety_chk.arm_init(fc.sm,th,d.th_s,d.th_n); fc.pop_scope()
  for i..d.el_n:
   eid = d.el_s + i; el = fc.sm.ctx.elifs[eid]; ect = check_cond(fc, el.cond, el.bind)
   fc.push_scope()

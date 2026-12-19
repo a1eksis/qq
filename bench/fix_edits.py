@@ -86,6 +86,7 @@ def check(qq, stage0, wd):
         ("decode<T>(x T) T: x\nf() uint: decoed<uint>(1)", "E108", "decoed", "decode"),
         ("struct R: green uint\nenum E: Ready\nf(E R) uint: E.gree", "E109", "gree", "green"),
         ("f(x (uint,byte)) uint: x.noname()", "E109", "noname", None),
+        ("enum E<T>: Ready(T), Done\nf() E<byte>: E.Raedy(1)", "E107", "Raedy", "Ready"),
         ("f(cat,car) uint: cap", "E108", "cap", None),
         ("import peer\nf() uint: peer._secre()", "E108", "_secre", None),
     ):
@@ -108,6 +109,12 @@ def check(qq, stage0, wd):
     for q in (qq, stage0):
         if not q:
             continue
+        path.write_text("enum Tag<T>: Data(T), End\nf() Tag<word>: Tag<byte>.Data(1)\n")
+        out = run(q, 1, "--json")
+        errors = json.loads(out)["errors"] if q == qq else [json.loads(line) for line in out.splitlines()]
+        assert len(errors) == 1 and errors[0]["code"] == "E116", errors
+        assert all(t in errors[0]["msg"] for t in ("Tag<word>", "Tag<byte>")), errors
+
         # The first repair makes g fallible, so its two callers need a second pass.
         cascade = 'f() uint!bad: 7\ng<T>(x T) uint: 1+f()@\nmain() { x=g(1)@; y=g("x")@ }\n'
         path.write_text(cascade.replace("@", ""))

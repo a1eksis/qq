@@ -21,7 +21,7 @@ try_emit_to(g *AGen, eid, pr, tt uint) bool uses alloc mem:
  if k == EK_MATCH { ex = sm.ctx.exprs[eid]; a64_stmt.emit_match_val(g, ex.a, ex.b, ex.c, NO, tt); g.a.mov_reg(pr, 0); return true }
  if k == EK_CALL:
   ea = sm.ctx.exprs[eid].a; crk = sm.einfo[ea].rk; cr1 = sm.einfo[ea].r1
-  if crk == tys.RK_BUILTIN && cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64:
+  if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || cr1 == tys.BI_UMULH):
    return a64_call.try_emit_isa_to(g, sm.ctx.exprs[eid], cr1, sm.einfo[ea].r2, pr)
   return false
  if k == EK_BINARY && tk == tys.K_INT && ta == 64:
@@ -152,23 +152,26 @@ try_spill_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:
   norm_reg(g, 0, tt); st_fp_scalar(g, 0, off, tt); return true
  false
 
-/// Writes `return none` or `return scalar` of `?T` directly into caller `sret` without a stack copy.
+/// Emits fast return of `?T` in `(X0=val, X1=tag)` (non-fallible) or direct `sret` (fallible).
 try_ret_opt(g *AGen, eid uint) bool uses alloc mem:
  f = g.sm.fns[g.cur_fn]
- if f.ens_n != 0 || g.clean.len != 0 || is_scalar(g.sm, f.ret) || !g.sm.is_opt(f.ret): return false
- inn = g.sm.unwrap_opt(f.ret); isz = g.sm.ty_size(inn)
- if !is_scalar(g.sm, inn) || (isz != 1 && isz != 2 && isz != 4 && isz != 8): return false
- if g.sm.ctx.exprs[eid].kind == EK_NONE:
-  ld_sret(g, 0); emit_zero(g, 0, g.sm.ty_size(f.ret))
-  if f.fallible: g.a.movz(1, 0, 0)
-  emit_epilog(g); return true
- if g.sm.is_opt(g.sm.einfo[eid].ty): return false
+ if f.ens_n != 0 || g.clean.len != 0 || f.ret_lid != NO || !is_ropt(g, f.ret): return false
+ inn = g.sm.unwrap_opt(f.ret); isz = ty_size_c(g, inn); ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
+ if !f.fallible:
+  if ex.kind == EK_NONE { g.a.movz(0, 0, 0); g.a.movz(1, 0, 0); emit_epilog(g); return true }
+  if !g.sm.is_opt(ei.ty) { a64_expr.emit_coerce(g, eid, inn, 0); g.a.movz(1, 1, 0); emit_epilog(g); return true }
+  if ei.ty == f.ret:
+   if ex.kind == EK_CALL && a64_tco.try_emit_tco(g, eid): return true
+   if a64_call.emit_reg_opt_call(g, eid) { emit_epilog(g); return true }
+   if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL:
+    if is_ptr_param(g, ei.r1) { ld_loc(g, 14, g.sp_ptr[ei.r1], tys.T_U64); ld_scalar(g, 0, 14, inn); g.a.ldr_uoff(1, 14, 1, isz); emit_epilog(g); return true }
+    lo = g.loc_off[ei.r1]; ld_fp_scalar(g, 0, lo, inn); ld_fp_scalar(g, 1, lo + isz, tys.T_U8); emit_epilog(g); return true
+  return false
+ if ex.kind == EK_NONE { ld_sret(g, 0); emit_zero(g, 0, g.sm.ty_size(f.ret)); g.a.movz(1, 0, 0); emit_epilog(g); return true }
+ if g.sm.is_opt(ei.ty): return false
  a64_expr.emit_coerce(g, eid, inn, 0)
  sr = if g.sret_reg != 0: g.sret_reg else { ld64_fp(g, 14, g.sret_off); 14 }
- st_scalar(g, 0, sr, inn)
- g.a.movz(1, 1, 0); g.a.str_uoff(1, sr, 1, isz); g.a.mov_reg(0, sr)
- if f.fallible: g.a.movz(1, 0, 0)
- emit_epilog(g); return true
+ st_scalar(g, 0, sr, inn); g.a.movz(1, 1, 0); g.a.str_uoff(1, sr, 1, isz); g.a.mov_reg(0, sr); g.a.movz(1, 0, 0); emit_epilog(g); true
 
 /// True when `eid` is a non-faulting scalar literal/const/local usable in branchless `??`.
 is_pure_simple_opt(sm *tys.Sema, eid, ty uint) bool uses mem:
@@ -186,8 +189,8 @@ try_shuffle_params_reg(g *AGen, f tys.FnInfo, has_sret, any_agg bool, nslots uin
  if has_sret { if _reg_clob(g.sret_reg, sl, nslots): return false; sl++ }
  if f.recv != NO { if _reg_clob(g.self_reg, sl, nslots): return false; sl++ }
  for i..f.par_n:
-  if is_sp_param(g, i):
-   if _reg_clob(g.loc_reg[g.sp_ptr[i]], sl, nslots) || _reg_clob(g.loc_reg[g.sp_len[i]], sl, nslots): return false
+  if is_sp_param(g, i) { if _reg_clob(g.loc_reg[g.sp_ptr[i]], sl, nslots) || _reg_clob(g.loc_reg[g.sp_len[i]], sl, nslots): return false }
+  elif is_ptr_param(g, i) { if _reg_clob(g.loc_reg[g.sp_ptr[i]], sl, nslots): return false }
   elif _reg_clob(g.loc_reg[i], sl, nslots): return false
   sl++
  for k..nslots: g.a.mov_reg(9 + k, k)
@@ -196,6 +199,7 @@ try_shuffle_params_reg(g *AGen, f tys.FnInfo, has_sret, any_agg bool, nslots uin
  if f.recv != NO { st_self(g, 9 + sl); sl++ }
  for i..f.par_n:
   if is_sp_param(g, i): a64_opt3.load_sp_param(g, i, 9 + sl)
+  elif is_ptr_param(g, i): st_ptr_param(g, i, 9 + sl)
   else: st_loc(g, 9 + sl, i, g.sm.fparams[f.par_s + i].ty)
   sl++
  true

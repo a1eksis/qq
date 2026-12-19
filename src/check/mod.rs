@@ -1,3 +1,4 @@
+mod builtin;
 mod call;
 mod closure;
 mod collect;
@@ -8,9 +9,12 @@ mod expr;
 mod fstr;
 mod fx;
 mod imports;
+mod infer;
 mod lambda;
+mod layout;
 mod mono;
 mod patterns;
+mod reserve;
 mod safety;
 mod safety_arena;
 mod safety_borrow;

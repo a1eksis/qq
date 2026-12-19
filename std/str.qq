@@ -198,40 +198,37 @@ _parse_u64_slow(p const *byte,n uint)!badint:
   d=(b-'0') as uint; d<=9 else badint
   v<_U64_MAX_DIV10||(v==_U64_MAX_DIV10&&d<=5) else badint
   v=v*10+d; has_dig=true
- has_dig else badint
- v
+ has_dig else badint; v
 
 /// Parses an unsigned base-10 integer (allows `_` separators) with overflow check.
 parse_u64(s str)!badint:
  n=s.len; n>0 else badint
  trust:
-  p=s.ptr as const *byte
-  if n>19: return _parse_u64_slow(p,n)?
-  v=0; i=0
-  if n>=16:
-   d0=_u64_le(p,0)^0x3030_3030_3030_3030; d1=_u64_le(p,8)^0x3030_3030_3030_3030
-   if (((d0|(d0+0x0606_0606_0606_0606))|(d1|(d1+0x0606_0606_0606_0606)))&0xf0f0_f0f0_f0f0_f0f0)!=0: return _parse_u64_slow(p,n)?
-   v=_swar8(d0)*100000000+_swar8(d1)
-   if n==16: return v
-   i=16
-  elif n>=8:
-   d0=_u64_le(p,0)^0x3030_3030_3030_3030
-   if ((d0|(d0+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: return _parse_u64_slow(p,n)?
-   v=_swar8(d0)
-   if n==8: return v
-   i=8
-  else: return _parse_u64_slow(p,n)?
-  while i<n:
-   b=p[i]; d=(b-'0') as uint
+  if n>19: return _parse_u64_slow(s.ptr,n)?
+  p=s.ptr; v=0; i=n
+  if n>=8:
+   d=_u64_le(p,0)^0x3030_3030_3030_3030
+   if ((d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: return _parse_u64_slow(p,n)?
+   // For 9..15 digits, keep only the prefix before the last eight digits.
+   if n>8:
+    if n<16 { d<<=(16-n)*8 } else { i=16 }
+    v=_swar8(d)*100000000
+    d=_u64_le(p,i-8)^0x3030_3030_3030_3030
+    if ((d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: return _parse_u64_slow(p,n)?
+   v+=_swar8(d)
+   if i==n: return v
+  else:
+   v=(p[0]-'0') as uint; i=1
+   if v>9: return _parse_u64_slow(p,n)?
+  for j in i..n:
+   b=p[j]; d=(b-'0') as uint
    if d<=9: v=v*10+d
    elif b!='_': fail badint
-   i++
   v
 
 /// Parses a signed base-10 integer with exact `i64::MIN..=i64::MAX` range check.
 parse_i64(s str) int!badint:
- s.len>0 else badint; neg=s[0]=='-'; start=if neg: 1 else: 0
- start<s.len else badint; u=parse_u64(s[start..])?
+ s.len>0 else badint; neg=s[0]=='-'; u=parse_u64(s[(neg as uint)..])?
  if neg { u<=_I64_MIN_MAG else badint; (0-u) as int }
  else { u<=_I64_MAX_U else badint; u as int }
 
@@ -286,8 +283,10 @@ fmt_u64(v uint,out []byte) str req out.len>=digits10(v):
 
 Buf.push_u64(v uint) uses alloc:
  if v<100:
-  if v>=10 { t=(v*103)>>10; push_byte(('0' as uint+t) as byte); v-=t*10 }
-  push_byte(('0' as uint+v) as byte); return
+  if v<10 { push_byte(('0' as uint+v) as byte); return }
+  if cap-len<2: reserve(2)
+  t=(v*103)>>10; len+=2
+  self[len-2]='0'+(t as byte); self[len-1]='0'+((v-t*10) as byte); return
  n=digits10(v); if cap-len<n: reserve(n)
  len+=n; _=fmt_u64(v,self[len-n..])
 
@@ -447,6 +446,8 @@ test "str helpers, parsing, and utf8":
  assert(trim_left("  hi \n")=="hi \n"&&trim_right("  hi \n")=="  hi"&&trim("  hi \n")=="hi")
  assert((index_of_byte("abc",'b') ?? 9)==1&&(last_index_of_byte("aba",'a') ?? 9)==2)
  assert(parse_u64("0")?==0&&parse_u64("1_234")?==1234)
+ assert(parse_u64("123456789")?==123456789&&parse_u64("123456789012345")?==123456789012345)
+ assert(parse_u64("_4_2_")?==42&&_bad_u64("__")&&_bad_u64("12345678\xff"))
  assert(parse_u64("18446744073709551615")?==0xffff_ffff_ffff_ffff)
  assert(_bad_u64("")&&_bad_u64("+")&&_bad_u64("-")&&_bad_u64("_")&&_bad_u64("12a"))
  assert(_bad_u64("18446744073709551616")&&_bad_u64("99999999999999999999"))

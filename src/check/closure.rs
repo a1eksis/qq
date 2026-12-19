@@ -1,4 +1,4 @@
-use crate::ast::{Arena, Expr, ExprId, FPart, LambdaParam, Pattern, Stmt, StmtId};
+use crate::ast::{Arena, Expr, ExprId, LambdaParam, StmtId, visit::Visit};
 use crate::span::Span;
 use crate::types::{Effects, ErrSet, FnId, TyId};
 
@@ -9,180 +9,46 @@ use super::{ExprRes, FnSig};
 struct CapScan<'a> {
     arena: &'a Arena,
     ctx: &'a FnCtx,
-    shadow: Vec<FxSet<String>>,
-    seen: FxSet<String>,
+    locals: Vec<&'a str>,
+    seen: FxSet<&'a str>,
     out: Vec<(String, TyId, Option<usize>, bool)>,
 }
 
 impl<'a> CapScan<'a> {
-    fn is_shadowed(&self, n: &str) -> bool { self.shadow.iter().rev().any(|s| s.contains(n)) }
-    fn def(&mut self, n: &str) { if let Some(top) = self.shadow.last_mut() { top.insert(n.to_string()); } }
-    fn push(&mut self) { self.shadow.push(FxSet::default()); }
-    fn pop(&mut self) { self.shadow.pop(); }
-
-    fn note_ident(&mut self, n: &str) {
-        if self.is_shadowed(n) || self.seen.contains(n) { return; }
-        if n == "self" && (self.ctx.recv.is_some() || self.ctx.recv_enum.is_some()) {
-            if let Some(t) = self.ctx.lookup("self") {
-                self.seen.insert("self".into());
-                self.out.push(("self".into(), t, None, true));
-            }
-            return;
-        }
+    fn note_ident(&mut self, n: &'a str) -> bool {
+        if self.locals.contains(&n) || self.seen.contains(n) { return true; }
         if let Some(t) = self.ctx.lookup(n) {
-            self.seen.insert(n.into());
-            self.out.push((n.into(), t, None, false));
-        } else if let Some((oci, t, is_s)) = self.ctx.lookup_capture(n) {
-            self.seen.insert(n.into());
-            self.out.push((n.into(), t, Some(oci), is_s));
-        }
+            let receiver = n == "self" && (self.ctx.recv.is_some() || self.ctx.recv_enum.is_some());
+            self.out.push((n.into(), t, None, receiver));
+        } else if let Some((ci, t, receiver)) = self.ctx.lookup_capture(n) {
+            self.out.push((n.into(), t, Some(ci), receiver));
+        } else { return false; }
+        self.seen.insert(n);
+        true
+    }
+}
+
+impl<'a> Visit<'a> for CapScan<'a> {
+    fn arena(&self) -> &'a Arena { self.arena }
+    fn locals(&mut self) -> &mut Vec<&'a str> { &mut self.locals }
+
+    fn assign(&mut self, name: &'a str) {
+        if !self.note_ident(name) { self.bind(name); }
     }
 
-    fn scan_pat(&mut self, p: &Pattern) {
-        match p {
-            Pattern::Variant { binds, .. } => for b in binds { if b != "_" { self.def(b); } },
-            Pattern::Or(ps) => for x in ps { self.scan_pat(x); },
-            _ => {}
-        }
-    }
-
-    fn scan_stmts(&mut self, ss: &[StmtId]) {
-        for &sid in ss {
-            match self.arena.get_stmt(sid).0 {
-                Stmt::Expr(e) | Stmt::With(e) => self.scan_expr(*e),
-                Stmt::DeclVar { name, value, .. } => {
-                    if let Some(v) = value { self.scan_expr(*v); }
-                    self.def(name);
-                }
-                Stmt::UseBind { name, value } => { self.scan_expr(*value); self.def(name); }
-                Stmt::Assign { target, op, value } => {
-                    self.scan_expr(*value);
-                    if let Expr::Ident(n) = self.arena.get_expr(*target).0 {
-                        if n != "_" {
-                            if *op == crate::ast::AssignOp::Set
-                                && !self.is_shadowed(n)
-                                && self.ctx.lookup(n).is_none()
-                                && self.ctx.lookup_capture(n).is_none()
-                            {
-                                self.def(n);
-                            } else {
-                                self.note_ident(n);
-                            }
-                        }
-                    } else {
-                        self.scan_expr(*target);
-                    }
-                }
-                Stmt::Unpack { names, value } => {
-                    self.scan_expr(*value);
-                    for n in names {
-                        if n != "_" {
-                            if !self.is_shadowed(n) && self.ctx.lookup(n).is_none() && self.ctx.lookup_capture(n).is_none() { self.def(n); }
-                            else { self.note_ident(n); }
-                        }
-                    }
-                }
-                Stmt::IncDec { target, .. } => self.scan_expr(*target),
-                Stmt::Return(v) => if let Some(e) = v { self.scan_expr(*e); },
-                Stmt::Guard { cond, action } => {
-                    self.scan_expr(*cond);
-                    if let crate::ast::GuardAction::Return(Some(e)) = action { self.scan_expr(*e); }
-                }
-                Stmt::If { cond_bind, cond, then_body, elifs, else_body } => {
-                    self.scan_expr(*cond);
-                    self.push(); if let Some(b) = cond_bind { self.def(b); } self.scan_stmts(then_body); self.pop();
-                    for (eb, ec, ebd) in elifs {
-                        self.scan_expr(*ec);
-                        self.push(); if let Some(b) = eb { self.def(b); } self.scan_stmts(ebd); self.pop();
-                    }
-                    if !else_body.is_empty() { self.push(); self.scan_stmts(else_body); self.pop(); }
-                }
-                Stmt::While { bind, cond, invs, body } => {
-                    self.scan_expr(*cond);
-                    self.push(); if let Some(b) = bind { self.def(b); }
-                    for &iv in invs { self.scan_expr(iv); }
-                    self.scan_stmts(body); self.pop();
-                }
-                Stmt::ForRange { var, start, end, invs, body, .. } => {
-                    self.scan_expr(*start); self.scan_expr(*end);
-                    self.push(); self.def(var);
-                    for &iv in invs { self.scan_expr(iv); }
-                    self.scan_stmts(body); self.pop();
-                }
-                Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
-                    self.scan_expr(*iter);
-                    self.push();
-                    if let Some(iv) = idx_var { self.def(iv); }
-                    self.def(var);
-                    if let Some(fl) = filter { self.scan_expr(*fl); }
-                    for &iv in invs { self.scan_expr(iv); }
-                    self.scan_stmts(body); self.pop();
-                }
-                Stmt::Match { scrut, arms } => {
-                    self.scan_expr(*scrut);
-                    for a in arms { self.push(); self.scan_pat(&a.pat); self.scan_stmts(&a.body); self.pop(); }
-                }
-                Stmt::Trust { body, .. } | Stmt::Defer(body) => { self.push(); self.scan_stmts(body); self.pop(); }
-                Stmt::Fail(_) | Stmt::Break | Stmt::Continue => {}
-            }
-        }
-    }
-
-    fn scan_expr(&mut self, id: ExprId) {
+    fn expr(&mut self, id: ExprId) {
         match self.arena.get_expr(id).0 {
-            Expr::Ident(n) => self.note_ident(n),
-            Expr::Unary { inner, .. } | Expr::AddrOf(inner) | Expr::Deref(inner) | Expr::Try(inner)
-            | Expr::Cast { inner, .. } | Expr::Field { base: inner, .. } | Expr::GenericRef { base: inner, .. } => self.scan_expr(*inner),
-            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } | Expr::Index { base: lhs, idx: rhs, .. } => {
-                self.scan_expr(*lhs); self.scan_expr(*rhs);
-            }
-            Expr::Slice { base, start, end } => {
-                self.scan_expr(*base);
-                if let Some(s) = start { self.scan_expr(*s); }
-                if let Some(e) = end { self.scan_expr(*e); }
-            }
-            Expr::Call { callee, args, .. } => {
-                self.scan_expr(*callee);
-                for a in args { self.scan_expr(a.value); }
-            }
-            Expr::ArrayLit(es) | Expr::ChainedCmp { vals: es, .. } => for &e in es { self.scan_expr(e); },
-            Expr::FStr(ps) => for p in ps { if let FPart::Expr(e, _) = p { self.scan_expr(*e); } },
-            Expr::InList { val, items } => { self.scan_expr(*val); for &e in items { self.scan_expr(e); } }
-            Expr::StructLit { fields, .. } => for f in fields { self.scan_expr(f.value); },
-            Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => {
-                self.scan_expr(*cond);
-                self.push(); if let Some(b) = cond_bind { self.def(b); } self.scan_stmts(then_body); self.pop();
-                for (eb, ec, ebd) in elifs {
-                    self.scan_expr(*ec);
-                    self.push(); if let Some(b) = eb { self.def(b); } self.scan_stmts(ebd); self.pop();
-                }
-                if !else_body.is_empty() { self.push(); self.scan_stmts(else_body); self.pop(); }
-            }
-            Expr::MatchExpr { scrut, arms } => {
-                self.scan_expr(*scrut);
-                for a in arms { self.push(); self.scan_pat(&a.pat); self.scan_stmts(&a.body); self.pop(); }
-            }
-            Expr::Catch { inner, arms, .. } => {
-                self.scan_expr(*inner);
-                for a in arms { self.push(); self.scan_stmts(&a.body); self.pop(); }
-            }
-            Expr::Trust { body, .. } => { self.push(); self.scan_stmts(body); self.pop(); }
-            Expr::Lambda { params, body } => {
-                self.push();
-                for lp in params { self.def(&lp.name); }
-                self.scan_stmts(body);
-                self.pop();
-            }
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None | Expr::DotIdent(_) => {}
+            Expr::Ident(n) => { self.note_ident(n); }
+            e => self.children(e),
         }
     }
 }
 
 impl Checker<'_> {
     pub(super) fn find_lambda_captures(&self, arena: &Arena, ctx: &FnCtx, params: &[LambdaParam], body: &[StmtId]) -> Vec<(String, TyId, Option<usize>, bool)> {
-        let mut s = CapScan { arena, ctx, shadow: vec![FxSet::default()], seen: FxSet::default(), out: Vec::new() };
-        for lp in params { s.def(&lp.name); }
-        s.scan_stmts(body);
+        let mut s = CapScan { arena, ctx, locals: Vec::new(), seen: FxSet::default(), out: Vec::new() };
+        for lp in params { s.bind(&lp.name); }
+        s.block(body);
         s.out
     }
 

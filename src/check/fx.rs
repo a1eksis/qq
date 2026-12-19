@@ -200,7 +200,7 @@ impl Checker<'_> {
 
     #[inline]
     pub(super) fn is_value_ident(&self, ctx: &FnCtx, name: &str) -> bool {
-        ctx.lookup(name).is_some() || self.lookup_implicit_field(ctx, name).is_some()
+        ctx.lookup(name).is_some() || ctx.lookup_capture(name).is_some() || self.lookup_implicit_field(ctx, name).is_some()
             || self.has_non_fn_value(ctx.module, name)
             || matches!(self.find_imported_mod_ro(ctx.module, name, Self::has_non_fn_value), Ok(Some(_)))
     }
@@ -221,7 +221,6 @@ impl Checker<'_> {
             (en.module == module).then(|| en.variant_index(vname).map(|i| (EnumId(ei as u32), i))).flatten()
         })
     }
-
     pub(super) fn resolve_type_expr_node(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Option<TyId> {
         let (e, span) = arena.get_expr(id);
         match e {
@@ -229,8 +228,9 @@ impl Checker<'_> {
                 ctx.type_subst.get(n).copied().or_else(|| self.resolve_unqual_type(ctx.module, n, span, ctx.report).unwrap_or(Some(self.types.error)))
             }
             Expr::Field { base, name } => {
-                let (tmi, _) = self.as_mod_prefix(arena, ctx, *base)?;
-                let ty = self.resolve_local_type(tmi, name)?;
+                let Expr::Ident(n) = arena.get_expr(*base).0 else { return None };
+                let tmi = self.lookup_module(ctx.module, n)?;
+                let ty = self.lookup_user_type(tmi, name)?;
                 self.check_privacy(ctx.module, tmi, name, span, ctx.report);
                 Some(ty)
             }

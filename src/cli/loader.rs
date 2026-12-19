@@ -1,4 +1,4 @@
-use crate::ast::{Arena, Decl, Expr, ImportItems, Module, Program, Stmt, TypeExpr};
+use crate::ast::{Arena, Decl, ImportItems, Module, Program};
 use crate::check::{self, CheckOpts, Checked};
 use crate::cli::project::{Manifest, ensure_no_locked_import, find_std_dir, is_safe_rel_import, safe_join_file};
 use crate::interp::RunResult;
@@ -6,7 +6,7 @@ use crate::lexer;
 use crate::mir::{self, MirProgram};
 use crate::parser;
 use crate::span::{DiagBag, SourceMap, json_esc};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -194,8 +194,6 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         let tl = Instant::now();
         let toks = lexer::lex(fid, &sm.get(fid).src, &mut diags);
         d_lex += tl.elapsed();
-        let prev_e = arena.exprs.len();
-        let prev_s = arena.stmts.len();
         let tp = Instant::now();
         let mut m = parser::parse_module(mod_name, fid, &toks, &mut arena, &mut diags);
         m.is_std = is_std;
@@ -227,46 +225,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
             }
         }
 
-        // 2. Deterministic zero-import peer & std scanning (BTreeSet avoids HashSet nondeterminism).
-        let mut refs = BTreeSet::new();
-        for (e, _) in &arena.exprs[prev_e..] {
-            match e {
-                Expr::Ident(n) if n == "Vec" || n == "Buf" => {
-                    refs.insert(n.clone());
-                }
-                Expr::FStr(_) => { refs.insert("str".into()); }
-                Expr::Field { base, .. } => {
-                    if let (Expr::Ident(n), _) = arena.get_expr(*base) {
-                        refs.insert(n.clone());
-                    }
-                }
-                Expr::Cast { ty, .. } | Expr::StructLit { ty: Some(ty), .. } => {
-                    collect_type_mods(ty, &mut refs);
-                }
-                Expr::Call { type_args, .. } | Expr::GenericRef { type_args, .. } => {
-                    for ta in type_args {
-                        collect_type_mods(ta, &mut refs);
-                    }
-                }
-                Expr::Lambda { params, .. } => {
-                    for lp in params {
-                        if let Some(ref ty) = lp.ty {
-                            collect_type_mods(ty, &mut refs);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (st, _) in &arena.stmts[prev_s..] {
-            if let Stmt::DeclVar { ty, .. } = st {
-                collect_type_mods(ty, &mut refs);
-            }
-        }
-        for d in &m.decls {
-            collect_decl_mods(d, &mut refs);
-        }
-
+        let refs = super::peer_refs::collect(&arena, &m);
         if let Some(ref sd) = std_dir {
             for (sym, mname, file) in [("Vec", "vec", "vec.qq"), ("Buf", "str", "str.qq")] {
                 if refs.contains(sym) && m.name != mname && !mod_shadows_prelude(&m, sym)
@@ -275,14 +234,14 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
             }
         }
         for r in refs {
-            if seen_names.contains(&r) || r.as_bytes().first().is_some_and(u8::is_ascii_uppercase) { continue; }
+            if seen_names.contains(r) || r.as_bytes().first().is_some_and(u8::is_ascii_uppercase) { continue; }
             let rel = format!("{r}.qq");
-            if has_qq(&mut dir_cache, cur_dir, &r)
+            if has_qq(&mut dir_cache, cur_dir, r)
                 && let Ok(Some(p)) = safe_join_file(cur_dir, &rel)
                 && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
             { queue.push_back(p); continue; }
             for dir in &search_dirs {
-                if has_qq(&mut dir_cache, dir, &r)
+                if has_qq(&mut dir_cache, dir, r)
                     && let Ok(Some(p)) = safe_join_file(dir, &rel)
                     && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
                 { queue.push_back(p); break; }
@@ -327,86 +286,6 @@ fn resolve_import_path(imp: &str, cur_dir: &Path, search_dirs: &[PathBuf], root_
         }
     }
     Ok(None)
-}
-
-fn collect_decl_mods(d: &Decl, out: &mut BTreeSet<String>) {
-    match d {
-        Decl::Const { ty: Some(t), .. } | Decl::Global { ty: Some(t), .. } => {
-            collect_type_mods(t, out);
-        }
-        Decl::Struct { fields, .. } => {
-            for f in fields {
-                collect_type_mods(&f.ty, out);
-            }
-        }
-        Decl::Enum { variants, .. } => {
-            for v in variants {
-                for f in &v.fields {
-                    collect_type_mods(&f.ty, out);
-                }
-            }
-        }
-        Decl::Iface { methods, .. } => {
-            for m in methods {
-                for p in &m.params { collect_type_mods(&p.ty, out); }
-                if let Some(rt) = &m.ret { collect_type_mods(rt, out); }
-            }
-        }
-        Decl::ExternFn { params, ret, .. } => {
-            for p in params {
-                collect_type_mods(&p.ty, out);
-            }
-            if let Some(rt) = ret {
-                collect_type_mods(rt, out);
-            }
-        }
-        Decl::Fn(f) => {
-            for p in &f.params {
-                collect_type_mods(&p.ty, out);
-            }
-            if let Some(ref rt) = f.ret {
-                collect_type_mods(rt, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_type_mods(ty: &TypeExpr, out: &mut BTreeSet<String>) {
-    match ty {
-        TypeExpr::Qual(m, _) => {
-            out.insert(m.clone());
-        }
-        TypeExpr::Generic { module, name, args } => {
-            if let Some(m) = module {
-                out.insert(m.clone());
-            } else if name == "Vec" || name == "Buf" {
-                out.insert(name.clone());
-            }
-            for a in args {
-                collect_type_mods(a, out);
-            }
-        }
-        TypeExpr::Ptr { inner, .. }
-        | TypeExpr::Slice(inner)
-        | TypeExpr::Array { inner, .. }
-        | TypeExpr::Opt(inner) => collect_type_mods(inner, out),
-        TypeExpr::FnPtr { params, ret } | TypeExpr::Closure { params, ret, .. } => {
-            for p in params {
-                collect_type_mods(p, out);
-            }
-            if let Some(rt) = ret {
-                collect_type_mods(rt, out);
-            }
-        }
-        TypeExpr::Tuple(elems) => {
-            for e in elems {
-                collect_type_mods(e, out);
-            }
-        }
-        TypeExpr::Named(n) if n == "Vec" || n == "Buf" => { out.insert(n.clone()); }
-        TypeExpr::Named(_) | TypeExpr::Void => {}
-    }
 }
 
 fn mod_shadows_prelude(m: &Module, sym: &str) -> bool {

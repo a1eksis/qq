@@ -50,13 +50,13 @@ Plan.rewind(ctx *Ctx,n uint) uses alloc mem:
 
 struct RefAcc { ctx *Ctx, seen *map.StrMap, rmap *map.StrMap, miss *map.StrMap, out *Vec<str>, gen uint, fm bool }
 
-collect(ra *RefAcc,m Mod,pe,ps_s uint) uses alloc mem:
+collect(ra *RefAcc,m Mod,pe,ps_s,pp uint) uses alloc mem:
  ctx=ra.ctx
  for ei in pe..ctx.exprs.len:
   ex = ctx.exprs[ei]
   if ex.kind == EK_FIELD:
    be = ctx.exprs[ex.a]
-   if be.kind == EK_IDENT && !is_upper(be.s): _add_ref(ra, be.s)
+   if be.kind == EK_IDENT && !is_upper(be.s): _add_ref(ra, be.s,true)
   elif ex.kind == EK_CAST: _collect_te(ra, ex.a)
   elif ex.kind == EK_STRUCT && ex.a != NO: _collect_te(ra, ex.a)
   elif ex.kind == EK_CALL || ex.kind == EK_GENERIC_REF:
@@ -64,6 +64,12 @@ collect(ra *RefAcc,m Mod,pe,ps_s uint) uses alloc mem:
   elif ex.kind == EK_LAMBDA:
    for li..ex.b { lt = ctx.lam_params[ex.a + li].ty; if lt != NO: _collect_te(ra, lt) }
   elif ex.kind == EK_FSTR: _add_ref(ra, "str")
+ for pi in pp..ctx.pats.len:
+  p=ctx.pats[pi]
+  if p.kind==PK_VAR && p.b_n==0 && !p.dot:
+   if dot=str.index_of_byte(p.s,'.'):
+    name=p.s[..dot]
+    if !is_upper(name): _add_ref(ra,name)
  for si in ps_s..ctx.stmts.len:
   st = ctx.stmts[si]
   if st.kind == SK_DECL: _collect_te(ra, st.a)
@@ -85,11 +91,16 @@ _is_imported(ctx *Ctx, imp_s uint, imp_n uint, name str) bool:
   if last == name: return true
  false
 
-_add_ref(ra *RefAcc, s str) uses alloc mem:
- if s.len == 0 || s == "self" || (ra.rmap.get(s) ?? 0) == ra.gen: return
- ra.rmap.set(s, ra.gen)
- if ra.seen.has(s) || (ra.fm && ra.miss.has(s)): return
- ra.out.push(s)
+// A bare generation marks an unconditional reference. A field-only entry
+// counts unresolved occurrences above gen+1, which means all were shadowed.
+_add_ref(ra *RefAcc,s str,field bool=false) uses alloc mem:
+ if s.len==0 || s=="self": return
+ n=ra.rmap.get(s) ?? 0
+ if n==ra.gen: return
+ if n<ra.gen:
+  if ra.seen.has(s) || (ra.fm && ra.miss.has(s)) { ra.rmap.set(s,ra.gen); return }
+  ra.out.push(s); n=ra.gen+1
+ ra.rmap.set(s,if field: n+1 else: ra.gen)
 
 _collect_decl(ra *RefAcc, dl Decl) uses alloc mem:
  ctx = ra.ctx; k = dl.kind

@@ -111,6 +111,17 @@ Box<X>.other<U>(x U) U: x
         assert same(query, "c")["ok"]
         main.write_bytes(b"// \xff\nmain(): _=1\n")
         assert not same(query, "c")["ok"]
+        # A newly added peer matters only when the name is free in this file.
+        main.write_text("get(helper str) uint: helper.len\n")
+        assert same(query, "c")["ok"]
+        dep.write_text("value() uint: broken\n")
+        assert same(query, "c")["ok"]
+        main.write_text("get(x ?str) uint: if helper=x: helper.len else: helper.value()\n")
+        assert not same(query, "c")["ok"]
+        dep.write_text("value() uint: 3\n")
+        assert same(query, "c")["ok"]
+        dep.unlink()
+        assert not same(query, "c")["ok"]
         main.write_text("answer(n uint=1) uint: n\nmain(): assert(helper.value()==answer())\n")
         assert not same(query, "c")["ok"]
         dep.write_text("value() uint: 1\n")

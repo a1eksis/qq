@@ -1,4 +1,5 @@
 mod loader;
+mod peer_refs;
 mod project;
 mod test;
 

@@ -1,3 +1,4 @@
+pub(crate) mod visit;
 mod ops;
 pub use ops::{AssignOp, BinOp, UnOp};
 

@@ -345,6 +345,19 @@ _resolve_ref(sp *Pool, sc *Scope, cur QMod, cdir str, r str) ImpRes uses io allo
  if sc.ps.root.len > 0: return _resolve_pkg_imp(sp, sc, r, "", false, r)
  _res_none()
 
+// A cached plan must remember missing peers as files can appear later.
+_check_fields(sc *Scope,ra *query_cache.RefAcc,m Mod,first peer_refs.Start) uses alloc mem io:
+ active=false
+ for i..ra.out.len:
+  r=ra.out[i]
+  if (ra.rmap.get(r) ?? 0)<=ra.gen+1: continue
+  if ra.fm && !_pkg_has_lock(sc.ps) && sc.ps.err.len==0:
+   found=false
+   for j..sc.dirs.len { dir=sc.dirs[j]; if _dc_has_qq(sc.dc,dir,r)>0 { found=true; break } }
+   if !found { ra.rmap.set(r,ra.gen); continue }
+  active=true
+ if active: peer_refs.prune(ra,m,first)
+
 // --- Main BFS loader ---
 
 struct Edit: path,before,after Buf
@@ -374,7 +387,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
  if sdir.len > 0: _push_dir(&dirs, sdir)
  use dc = _dc_new(); use ps = _pkg_new(if mf.found: mf.root else: "")
  use seen_p = map.str_new(); use seen_n = map.str_new(); use miss = map.str_new(); use rmap = map.str_new()
- use refs = vec.new<str>(); psc = prs.scratch_new(); use toks = vec.with_cap<tok.Tok>(2048); use ind = vec.with_cap<uint>(16); rgen = 0
+ use refs = vec.new<str>(); psc = prs.scratch_new(); use toks = vec.with_cap<tok.Tok>(2048); use ind = vec.with_cap<uint>(16)
  sc = Scope{=sdir sdir_c dirs=&dirs roots=&user_roots dc=&dc ps=&ps seen=&seen_p}
  use q = vec.new<QMod>(); ok=true
  for f in *files:
@@ -407,7 +420,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
   replay=mid<plan.edges.len
   if replay && !plan.matches(ctx,mid,np,mnm,src,trusted):
    free_str(src); plan.mismatch=mid; ok=false; break
-  pe=ctx.exprs.len; ps_s=ctx.stmts.len; pt_s=ctx.tys.len
+  pe=ctx.exprs.len; pt_s=ctx.tys.len; first=peer_refs.start(ctx)
   if replay: free_str(src)
   else:
    if !str.is_utf8(src) { free_str(src); ok=load_error(ctx,join2(&lsp,"qqc: invalid UTF-8 source: ",np)); break }
@@ -436,9 +449,9 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
    e = &plan.edges[mid]
    for j..e.n: refs.push(plan.names[e.first+j])
   else:
-   rgen++
-   ra = query_cache.RefAcc{=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs gen=rgen fm=fast_miss&&!plan.keep}
-   query_cache.collect(&ra,m,pe,ps_s)
+   ra = query_cache.RefAcc{=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs gen=(mid+1)<<32 fm=fast_miss&&!plan.keep}
+   query_cache.collect(&ra,m,pe,first.stmts,first.pats)
+   if ctx.errs==0: _check_fields(&sc,&ra,m,first)
    if plan.keep && ctx.errs==0: plan.record(ctx,pm,&refs)
   for r in refs:
    if plan.keep && fast_miss && miss.has(r): continue

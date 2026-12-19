@@ -1,7 +1,7 @@
 /// Expression-level safety checking, two-phase call checking, and nested-call mutation collection.
 
 import ast.*; import safety_state.*; import tys.*
-safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool) bool uses alloc mem io:
+safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool, projected bool=false) bool uses alloc mem io:
  if id == NO: return false
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
  if k <= EK_NONE: return false
@@ -57,8 +57,9 @@ safety_expr(sc *SCtx, id uint, st *State, ret_pos, consume bool) bool uses alloc
       if (fl & FL_CLOSED) != 0 { nm = lname(sc, v); emit_e123(sc, ea, fi, ln, col, trust { pool.join3(&ctx.sp, "use of closed/freed variable '", nm, "'") }) }
       elif (fl & FL_MOVED) != 0 { nm = lname(sc, v); emit_e123(sc, ea, fi, ln, col, trust { pool.join3(&ctx.sp, "use of moved owning value '", nm, "'") }) }
       be = (fl & FL_ALIAS) != 0
-  if !done: be = safety_expr(sc, ea, st, false, false)
-  if st.cpaths.len > 0:
+  // Check only the final field of a chain. A closed sibling need not block its parent.
+  if !done: be = safety_expr(sc, ea, st, false, false, true)
+  if !projected && st.cpaths.len > 0:
    fp = safety_borrow.extract_var_path(sc, id)
    if fp.ok && fp.path.len > 0 && state_is_path_closed(sc, st, fp.vid, fp.path):
     msg = trust { pool.join3(&ctx.sp, pool.join2(&ctx.sp, "use of closed field '", lname(sc, fp.vid)), fp.path, "'") }
@@ -213,7 +214,7 @@ _inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
    ms = sc.sum.mutates_slot(fid, pi + 1)
    if is_p || (ms && safety_util.contains_mut_ptr0(sm, pty)):
     pl = _unwrap_addr(ctx, ctx.cargs[ed + ai].val)
-    if !is_p && st.pointers.len>0: safety_field.mutate_wrapper(sc,st,pl,fid,pi,key,fi,ln,col)
+    if !is_p: safety_pointer.mutate_wrapper(sc,st,pl,fid,pi,key,fi,ln,col)
     invalidate_target(sc, st, pl, key, fi, ln, col)
     if has_ar && (sc.sum.arena_mutates_slot(fid, pi + 1) || (ms && safety_sum.in_ar_place(sm, &sc.sum.is_ar, pl))):
      invalidate_target_arena(sc, st, pl)
@@ -237,7 +238,7 @@ _taint_mut_args(sc *SCtx, id, fid, am uint, aes *Vec<byte>, om uint, st *State) 
      pj = safety_util.arg_to_param(sm, id, j)
      if sc.sum.stores_into(fid, pi + 1, pj + 1):
       if _ae_at(am, aes, j): safety_borrow.taint_escape_target(sc, st, pl, fi, ln, col)
-      if pvid != NO && om + j < sc.c_obn.len: add_flat_own(sc, st, pvid, om + j)
+      if om+j<sc.c_obn.len: safety_pointer.retain_arg(sc,st,id,pl,pvid,ctx.cargs[ed+j].val,om+j)
 
 _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]
@@ -308,6 +309,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
    if (fm & 1) != 0 && recv_is_local: ret = true
   if eival > 0:
    _inval_mut_args(sc, id, fid, st)
+   if eival>1 && rk==RK_FN && need_own: safety_pointer.apply_setter(sc,st,id,fid)
    need_loop = any_esc || (sc.sum.closes_arg[fid] & (~1)) != 0 || eival >= 64 || sm.fns[fid].par_n >= 64 || (can_st && sc.sum.stores.has(fid))
    if need_loop:
     for ai..eival:
@@ -316,7 +318,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
      if ae && sc.sum.stores_to_global(fid, pi + 1): emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function storing it in a global")
      if can_st && sc.sum.stores_into(fid, 0, pi + 1):
       if ae: safety_borrow.taint_escape_target(sc, st, rv, fi, ln, col)
-      if need_own && rvid != NO: add_flat_own(sc, st, rvid, om + ai)
+      if need_own: safety_pointer.retain_arg(sc,st,id,rv,rvid,av,om+ai)
      if ae && pi < 63 && (fm & (1 << (pi + 1))) != 0: ret = true
    _taint_mut_args(sc, id, fid, am, &aes, om, st)
  elif rk == RK_IFACE_CALL:

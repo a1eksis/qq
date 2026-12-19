@@ -1,0 +1,421 @@
+import ast.*; import tys.*; import safety_state.*
+
+// Inline layouts fit in 1 GiB. Mark subrecord addresses separately from pointer leaves.
+_ADDRESS=1<<31
+
+// Keep the incoming address on paths that never rebind the parameter.
+seed_param(st *State,v uint) uses alloc: st.pointers.push(Pointer{v v _ADDRESS Projection{}})
+
+add_pointer(st *State,e Pointer) bool uses alloc:
+ for i..st.pointers.len:
+  p=st.pointers[i]
+  if p.src==e.src && p.own==e.own && p.field==e.field && p.via.off==e.via.off && p.via.pid==e.via.pid: return false
+ st.pointers.push(e)
+ true
+
+// Sum inline displacements only. Dereferencing a pointer starts another allocation.
+// Preserve the source path across copies and repeated projections.
+struct _Path: base,off uint, via Projection
+
+_path(sm *Sema,id uint) _Path:
+ off=0
+ while sm.einfo[id].rk==RK_FIELD:
+  ei=sm.einfo[id]
+  off+=sm.sfields[sm.structs[ei.r1].f_s+ei.r2].off
+  id=sm.ctx.exprs[id].a; t=sm.einfo[id].ty
+  if t==NO || sm.is_ptr(t): break
+ if sm.ctx.exprs[id].kind==EK_DEREF: id=sm.ctx.exprs[id].a
+ _Path{id off Projection{}}
+
+_places(sc *SCtx,st *State,id uint) Vec<_Path> uses alloc:
+ out=vec.new<_Path>(); sm=sc.sm; path=_path(sm,id); root=sm.einfo[path.base]
+ if id!=path.base && root.rk==RK_FIELD:
+  use roots=_values(sc,st,path.base)
+  for i..roots.len:
+   p=roots[i]; out.push(_Path{p.base path.off+p.via.off p.via})
+  return out
+ if root.rk!=RK_LOCAL || root.ty==NO: return out
+ if sm.is_ptr(root.ty):
+  for i..st.pointers.len:
+   e=st.pointers[i]
+   if e.src==root.r1 && e.field>=_ADDRESS: out.push(_Path{e.own (e.field-_ADDRESS)+path.off e.via})
+  if out.len==0:
+   n=0; v=NO
+   for i..st.borrows.len:
+    e=st.borrows[i]
+    if e.src!=root.r1: continue
+    n++; v=e.own
+    for j..st.pointers.len:
+     if st.pointers[j].src==v { out.push(_Path{v path.off Projection{}}); break }
+   if n==1 && out.len==0: out.push(_Path{v path.off Projection{}})
+ if out.len==0: out.push(_Path{root.r1 path.off Projection{}})
+ out
+
+_store(st *State,p _Path,size uint,input *Vec<_Path>,definite bool) uses alloc:
+ if definite && st.pointers.len>0:
+  w=0
+  for i..st.pointers.len:
+   e=st.pointers[i]
+   if e.src==p.base && p.off<=e.field<p.off+size: continue
+   st.pointers[w]=e; w++
+  st.pointers.truncate(w)
+ for i..input.len:
+  v=input[i]
+  _=add_pointer(st,Pointer{p.base v.base p.off+v.off v.via})
+
+_single_body(sm *Sema,fid uint) uint:
+ f=&sm.fns[fid]
+ if f.body_n!=1 || f.req_n!=0 || f.ens_n!=0: return NO
+ sm.ctx.ids[f.body_s]
+
+_tail(sc *SCtx,st *State,s,n,call,off uint,out *Vec<_Path>) bool uses alloc:
+ if n==0 || (call!=NO && n!=1): return false
+ ctx=sc.sm.ctx; stmt=ctx.stmts[ctx.ids[s+n-1]]
+ if stmt.kind==SK_IF: return _branches(sc,st,stmt.a,call,off,out)
+ if !(stmt.kind in SK_EXPR,SK_RETURN) || stmt.a==NO: return false
+ _inputs(sc,st,stmt.a,call,off,out)
+
+_branches(sc *SCtx,st *State,id,call,off uint,out *Vec<_Path>) bool uses alloc:
+ d=sc.sm.ctx.ifs[id]
+ ok=_tail(sc,st,d.th_s,d.th_n,call,off,out)
+ if !_tail(sc,st,d.eb_s,d.eb_n,call,off,out): ok=false
+ for i..d.el_n:
+  el=sc.sm.ctx.elifs[d.el_s+i]
+  if !_tail(sc,st,el.b_s,el.b_n,call,off,out): ok=false
+ ok
+
+// A getter can return &p.field or a pointer stored in a field.
+_getter(sc *SCtx,st *State,call,val uint,out *Vec<_Path>) bool uses alloc:
+ sm=sc.sm; ex=sm.ctx.exprs[val]; take=ex.kind==EK_ADDROF
+ field=if take: ex.a else: val
+ if sm.einfo[field].rk!=RK_FIELD: return false
+ path=_path(sm,field); root=sm.einfo[path.base]
+ if root.rk!=RK_LOCAL || root.ty==NO: return false
+ ptr=sm.is_ptr(root.ty); ce=sm.ctx.exprs[call]
+ if take && !ptr: return false
+ for i..ce.ival:
+  if safety_util.arg_to_param(sm,call,i)!=root.r1: continue
+  arg=sm.ctx.cargs[ce.d+i].val; use input=vec.new<_Path>()
+  _=_inputs(sc,st,arg,NO,if ptr: _ADDRESS else: 0,&input)
+  for j..input.len:
+   p=input[j]
+   if take:
+    pos=p.off-_ADDRESS+path.off
+    via=Projection{pos safety_borrow.project_path(sc,field,path.base,p.via.pid)}
+    out.push(_Path{p.base _ADDRESS+pos via})
+   elif ptr:
+    for k..st.pointers.len:
+     e=st.pointers[k]
+     if e.src==p.base && e.field==p.off-_ADDRESS+path.off: out.push(_Path{e.own _ADDRESS+e.via.off e.via})
+   elif p.off==path.off: out.push(_Path{p.base _ADDRESS+p.via.off p.via})
+  return true
+ false
+
+// Collect before storing. The RHS may read the destination, e.g. n.a=Holder{n.a.p}.
+_inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<_Path>) bool uses alloc:
+ sm=sc.sm; ei=sm.einfo[id]; ty=ei.ty
+ if ty==NO: return false
+ address=off>=_ADDRESS; is_p=sm.is_ptr(ty)
+ if is_p:
+  if sm.struct_of(ty)==NO || (!address && !sc.sum.is_owning_ty(sm,sm.tys[ty].a)): return true
+ elif address || sm.tys[ty].kind!=K_STRUCT: return true
+ ex=sm.ctx.exprs[id]; k=ex.kind
+ if k==EK_IF: return _branches(sc,st,ex.a,call,off,out)
+ if k==EK_MATCH && call==NO:
+  for i..ex.c { a=sm.ctx.arms[ex.b+i]; _=_tail(sc,st,a.b_s,a.b_n,call,off,out) }
+ elif k==EK_STRUCT:
+  sid=sm.tys[ty].a; si=sm.structs[sid]; ok=true
+  for i..ex.c:
+   f=sm.ctx.lfields[ex.b+i]; ft=sm.einfo[f.val].ty
+   if ft==NO || !(sm.tys[ft].kind in K_PTR,K_STRUCT): continue
+   slot=if f.has_name: sm.field_idx(sid,f.name) else: i
+   if slot>=si.f_n: return false
+   if !_inputs(sc,st,f.val,call,off+sm.sfields[si.f_s+slot].off,out): ok=false
+  return ok
+ elif ei.rk==RK_LOCAL:
+  v=ei.r1
+  if call!=NO:
+   ce=sm.ctx.exprs[call]
+   for j..ce.ival:
+    if safety_util.arg_to_param(sm,call,j)==v { out.push(_Path{sm.ctx.cargs[ce.d+j].val off Projection{}}); return true }
+   return false
+  if address:
+   use places=_places(sc,st,id)
+   for i..places.len { p=places[i]; out.push(_Path{p.base _ADDRESS+p.off p.via}) }
+  elif is_p:
+   start=out.len
+   for i..st.pointers.len:
+    e=st.pointers[i]
+    if e.src==v && e.field>=_ADDRESS: out.push(_Path{e.own off e.via})
+   if out.len==start:
+    if v<sc.is_param.len && sc.is_param[v]!=0: out.push(_Path{v off Projection{}})
+    for i..st.borrows.len { e=st.borrows[i]; if e.src==v: out.push(_Path{e.own off Projection{}}) }
+  else:
+   for i..st.pointers.len:
+    e=st.pointers[i]
+    if e.src==v && e.field<_ADDRESS: out.push(_Path{e.own off+e.field e.via})
+ elif call!=NO: return false
+ elif k==EK_ADDROF:
+  use places=_places(sc,st,ex.a); root=_path(sm,ex.a).base
+  for i..places.len:
+   p=places[i]; via=p.via
+   if root!=ex.a: via=Projection{p.off safety_borrow.project_path(sc,ex.a,root,via.pid)}
+   pos=if address: _ADDRESS+p.off else: off
+   out.push(_Path{p.base pos via})
+ elif address && k==EK_FIELD:
+  use values=_values(sc,st,id)
+  for i..values.len:
+   item=values[i]
+   out.push(_Path{item.base _ADDRESS+item.via.off item.via})
+ elif !address && (k==EK_FIELD || k==EK_DEREF):
+  path=_path(sm,id); bt=sm.einfo[path.base].ty
+  if sm.einfo[path.base].rk==RK_LOCAL:
+   if st.pointers.len==0: return true
+   use places=_places(sc,st,id)
+   for j..places.len:
+    p=places[j]; hi=p.off+sm.ty_size(ty)
+    for i..st.pointers.len:
+     e=st.pointers[i]
+     if e.src==p.base && p.off<=e.field<hi: out.push(_Path{e.own off+(e.field-p.off) e.via})
+  elif path.base!=id && bt!=NO && sm.tys[bt].kind==K_STRUCT:
+   use tmp=vec.new<_Path>(); hi=path.off+sm.ty_size(ty)
+   _=_inputs(sc,st,path.base,NO,0,&tmp)
+   for i..tmp.len:
+    p=tmp[i]
+    if path.off<=p.off<hi: out.push(_Path{p.base off+(p.off-path.off) p.via})
+ elif k==EK_CALL:
+  ci=sm.einfo[ex.a]
+  if ci.rk!=RK_FN && ci.rk!=RK_METHOD: return false
+  fm=sc.sum.ret_b[ci.r1]
+  if fm==0 && ex.ival<64: return true
+  // Resolve direct factory returns by parameter before falling back to the borrow mask.
+  use refs=vec.new<_Path>()
+  if ci.rk==RK_FN:
+   sid=_single_body(sm,ci.r1)
+   if sid!=NO:
+    stmt=sm.ctx.stmts[sid]
+    if address && (stmt.kind in SK_EXPR,SK_RETURN) && stmt.a!=NO && _getter(sc,st,id,stmt.a,out): return true
+    if _tail(sc,st,sm.fns[ci.r1].body_s,1,id,off,&refs) { _resolve(sc,st,&refs,out); return true }
+    refs.clear()
+  for i..ex.ival:
+   slot=safety_util.arg_to_param(sm,id,i)
+   if slot<63 && (fm&(1<<(slot+1)))==0: continue
+   arg=sm.ctx.cargs[ex.d+i].val; at=sm.einfo[arg].ty
+   if at==ty: refs.push(_Path{arg off Projection{}})
+   elif !is_p && at!=NO && sm.is_ptr(at):
+    si=sm.structs[sm.tys[ty].a]
+    for j..si.f_n:
+     f=sm.sfields[si.f_s+j]
+     if f.ty==at: refs.push(_Path{arg off+f.off Projection{}})
+  _resolve(sc,st,&refs,out)
+ else: return false
+ true
+
+// Evaluate each argument once even when the callee repeats it across fields or branches.
+_resolve(sc *SCtx,st *State,refs,out *Vec<_Path>) uses alloc:
+ for i..refs.len:
+  p=refs[i]; seen=false
+  for j..i { if refs[j].base==p.base { seen=true; break } }
+  if seen: continue
+  if p.off>=_ADDRESS { _=_inputs(sc,st,p.base,NO,p.off,out); continue }
+  start=out.len
+  _=_inputs(sc,st,p.base,NO,0,out)
+  end=out.len
+  for j in start..end:
+   v=out[j]; out[j].off+=p.off
+   for k in i+1..refs.len:
+    r=refs[k]
+    if r.base==p.base && r.off!=p.off: out.push(_Path{v.base r.off+v.off v.via})
+
+bind_pointers(sc *SCtx,st *State,vid,val uint) uses alloc:
+ sm=sc.sm; ei=sm.einfo[val]
+ if ei.rk==RK_LOCAL && ei.r1==vid: return
+ t=sm.tys[ei.ty]; ty=if t.kind==K_PTR: t.a else: ei.ty
+ if sm.tys[ty].kind!=K_STRUCT || (ty<sm.ty_flags.len && (sm.ty_flags[ty]&safety_flags.ESCAPE)==0): return
+ off=if t.kind==K_PTR: _ADDRESS else: 0
+ use input=vec.new<_Path>()
+ _=_inputs(sc,st,val,NO,off,&input)
+ if off==_ADDRESS && sm.ctx.exprs[val].kind==EK_CALL:
+  for i..input.len { v=input[i].base; if v!=vid: state_add_borrow(st,vid,v) }
+ _store(st,_Path{vid 0 Projection{}},NO,&input,true)
+
+_target(sm *Sema,id uint) bool:
+ ei=sm.einfo[id]
+ if ei.ty==NO: return false
+ if sm.ctx.exprs[id].kind==EK_DEREF: return sm.tys[ei.ty].kind==K_STRUCT
+ ei.rk==RK_FIELD && (sm.tys[ei.ty].kind in K_PTR,K_STRUCT)
+
+// Two branches can take the same address at different source locations.
+_definite(places *Vec<_Path>) bool:
+ if places.len<2: return true
+ p=places[0]
+ for i in 1..places.len:
+  if places[i].base!=p.base || places[i].off!=p.off: return false
+ true
+
+write_pointer(sc *SCtx,st *State,target,val uint) uses alloc:
+ sm=sc.sm; ei=sm.einfo[target]
+ if !_target(sm,target): return
+ use places=_places(sc,st,target)
+ if places.len==0: return
+ use input=vec.new<_Path>()
+ _=_inputs(sc,st,val,NO,0,&input)
+ definite=_definite(&places)
+ for i..places.len: _store(st,places[i],sm.ty_size(ei.ty),&input,definite)
+
+// A setter with a single assignment writes the projected field in the caller.
+apply_setter(sc *SCtx,st *State,id,fid uint) uses alloc:
+ sm=sc.sm; sid=_single_body(sm,fid)
+ if sid==NO: return
+ s=sm.ctx.stmts[sid]
+ if s.kind!=SK_ASSIGN || s.b!=AO_SET: return
+ ei=sm.einfo[s.a]
+ if !_target(sm,s.a): return
+ path=_path(sm,s.a); base=sm.einfo[path.base]
+ if base.rk!=RK_LOCAL || base.ty==NO || !sm.is_ptr(base.ty): return
+ ex=sm.ctx.exprs[id]
+ for i..ex.ival:
+  if safety_util.arg_to_param(sm,id,i)!=base.r1: continue
+  v=sm.ctx.cargs[ex.d+i].val
+  if sm.ctx.exprs[v].kind==EK_ADDROF: v=sm.ctx.exprs[v].a
+  use places=_places(sc,st,v); use refs=vec.new<_Path>()
+  if !_inputs(sc,st,s.c,id,0,&refs): return
+  use input=vec.new<_Path>(); _resolve(sc,st,&refs,&input)
+  definite=_definite(&places)
+  for j..places.len:
+   p=places[j]; p.off+=path.off
+   _store(st,p,sm.ty_size(ei.ty),&input,definite)
+  return
+
+_values(sc *SCtx,st *State,id uint) Vec<_Path> uses alloc:
+ input=vec.new<_Path>(); ei=sc.sm.einfo[id]
+ if ei.rk==RK_LOCAL:
+  // A dependency alone need not point to the owner's inline storage.
+  for i..st.pointers.len:
+   e=st.pointers[i]
+   if e.src==ei.r1 && e.field>=_ADDRESS && e.own!=ei.r1: input.push(_Path{e.own 0 e.via})
+ else: _=_inputs(sc,st,id,NO,0,&input)
+ input
+
+pointer_roots(sc *SCtx,st *State,id uint,out *Vec<uint>) uses alloc:
+ sm=sc.sm; ei=sm.einfo[id]
+ if ei.rk!=RK_FIELD || ei.ty==NO || !sm.is_ptr(ei.ty): return
+ use input=_values(sc,st,id)
+ for i..input.len: safety_util.push_u_uniq(out,input[i].base)
+
+_name(sc *SCtx,p Projection) str: if p.pid==0: "" else: sc.cp_strs[p.pid-1]
+
+close_aliases(sc *SCtx,st *State,vid,cid,fi,ln,col uint,kd str) bool uses alloc mem io:
+ any=false
+ for i..st.borrows.len:
+  b=st.borrows[i]
+  if b.src==vid:
+   _close_alias(sc,st,vid,b.own,cid,fi,ln,col,kd)
+   any=true
+ any
+
+_close_alias(sc *SCtx,st *State,vid,v,cid,fi,ln,col uint,kd str) uses alloc mem io:
+ use paths=vec.new<str>()
+ for i..st.pointers.len:
+  e=st.pointers[i]
+  if e.src!=vid || e.field<_ADDRESS || e.own!=v: continue
+  path=_name(sc,e.via); dup=false
+  for j..paths.len { if paths[j]==path { dup=true; break } }
+  if !dup: paths.push(path)
+ if paths.len==0: paths.push("")
+ for path in paths: safety.close_vid(sc,cid,v,path,fi,ln,col,st,kd,cid|(1<<30))
+
+// Only a plain pointer or a single-field wrapper cannot carry another borrowed view.
+_borrower(sm *Sema,cur uint) uint:
+ while sm.einfo[cur].rk==RK_FIELD:
+  if sm.structs[sm.einfo[cur].r1].f_n!=1: return NO
+  cur=sm.ctx.exprs[cur].a
+ ei=sm.einfo[cur]
+ if ei.rk==RK_LOCAL: ei.r1 else: NO
+
+affect_pointers(sc *SCtx,st *State,target,cid,fi,ln,col uint,kd str) uses alloc mem io:
+ if target==NO || cid==(target|(1<<30)): return
+ sm=sc.sm; cur=target; key=cid|(1<<30)
+ while true:
+  ei=sm.einfo[cur]
+  if ei.ty!=NO && sm.is_ptr(ei.ty):
+   use roots=_values(sc,st,cur)
+   if kd.len>0:
+    root=safety_borrow.extract_var_path(sc,cur)
+    suffix=""
+    if cur!=target:
+     t=safety_borrow.extract_var_path(sc,target)
+     if !t.ok || !root.ok || t.path.len<root.path.len: return
+     suffix=t.path[root.path.len..]
+    skip=_borrower(sm,cur)
+    for i..roots.len:
+     v=roots[i].base
+     if v==root.vid: continue
+     path=_name(sc,roots[i].via); dup=false
+     for j..i:
+      if roots[j].base==v && _name(sc,roots[j].via)==path { dup=true; break }
+     if dup: continue
+     if suffix.len>0: path=pool.join2(sc.sp,path,suffix)
+     safety.close_vid(sc,cid,v,path,fi,ln,col,st,kd,key,skip)
+    return
+   base=_path(sm,cur).base; root=sm.einfo[base]
+   via=if root.rk==RK_LOCAL: root.r1 else: NO
+   for i..roots.len: invalidate_owner(sc,st,roots[i].base,via,key,fi,ln,col)
+  if sm.ctx.exprs[cur].kind==EK_DEREF { cur=sm.ctx.exprs[cur].a; continue }
+  if ei.rk!=RK_FIELD: return
+  cur=sm.ctx.exprs[cur].a
+  if kd.len==0 && sm.einfo[cur].rk!=RK_FIELD: return
+
+_forwarded_slot(sm *Sema,fid,pi uint) uint:
+ sid=_single_body(sm,fid)
+ if sid==NO: return NO
+ ctx=sm.ctx; stmt=ctx.stmts[sid]
+ if !(stmt.kind in SK_EXPR,SK_RETURN) || stmt.a==NO: return NO
+ id=stmt.a
+ if ctx.exprs[id].kind!=EK_CALL: return NO
+ ca=ctx.exprs[id].a; ci=sm.einfo[ca]
+ if ci.rk!=RK_METHOD || ci.r2!=0 || sm.fns[ci.r1].par_n!=0: return NO
+ recv=ctx.exprs[ca].a; ei=sm.einfo[recv]
+ if ei.rk!=RK_FIELD || ei.ty==NO || !sm.is_ptr(ei.ty): return NO
+ path=_path(sm,recv); base=sm.einfo[path.base]
+ if base.rk==RK_LOCAL && base.r1==pi: path.off else: NO
+
+// A mutation through a value argument acts on its pointers.
+mutate_wrapper(sc *SCtx,st *State,id,fid,pi,key,fi,ln,col uint) uses alloc mem io:
+ sm=sc.sm; ei=sm.einfo[id]
+ if ei.ty==NO || sm.tys[ei.ty].kind!=K_STRUCT: return
+ use input=vec.new<_Path>()
+ _=_inputs(sc,st,id,NO,0,&input)
+ slot=_forwarded_slot(sm,fid,pi)
+ for i..input.len:
+  e=input[i]
+  if slot==NO || slot==e.off:
+   invalidate_owner(sc,st,e.base,NO,key,fi,ln,col)
+   if st.arena.len>0: invalidate_arena_owner(st,e.base)
+
+// A stored view may refer to a pointer parameter even when that parameter has no local borrow edges.
+retain_arg(sc *SCtx,st *State,id,dst,v,src,idx uint) uses alloc mem io:
+ sm=sc.sm
+ if v!=NO: safety_expr.add_flat_own(sc,st,v,idx)
+ ei=sm.einfo[src]
+ if ei.ty==NO || !sm.is_ptr(ei.ty) || !sc.sum.is_owning_ty(sm,sm.tys[ei.ty].a): return
+ sid=sm.struct_of(ei.ty)
+ if sid==NO || sc.sum.has_ar[sid]!=0: return
+ // An indirect field names storage outside the local record.
+ dest=sm.einfo[dst]
+ if dest.ty==NO || (sm.is_ptr(dest.ty) && dest.rk!=RK_LOCAL): return
+ if v==NO:
+  place=_path(sm,dst); base=sm.einfo[place.base]
+  if base.rk!=RK_LOCAL: return
+  v=base.r1; safety_expr.add_flat_own(sc,st,v,idx)
+ if !sc.in_trust && sm.ctx.exprs[src].kind==EK_ADDROF:
+  origin=_path(sm,sm.ctx.exprs[src].a); owner=sm.einfo[origin.base]
+  if owner.rk!=RK_LOCAL || owner.r1!=v: return
+  for i..sc.c_obn[idx]:
+   if sc.c_bp[sc.c_obs[idx]+i]==v:
+    e=sm.ctx.exprs[id]
+    msg=pool.join3(&sm.ctx.sp,"cannot store a borrow of '",lname(sc,v),"' into itself")
+    emit_e132(sc,id,e.file,e.line,e.col,msg)
+    break
+ if ei.rk==RK_LOCAL && ei.r1<sc.is_param.len && sc.is_param[ei.r1]!=0 && ei.r1!=v:
+  state_add_borrow(st,v,ei.r1)

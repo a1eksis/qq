@@ -3,12 +3,12 @@
 import ast.*; import safety_util.*; import tys.*
 struct SafetySum:
  owning, is_ar, has_ar, mut_self Vec<byte>
- ret_b, ret_a, stores_global, closes_arg, closes_ptr, mut_param, arena_mut, backing_mut, iface_cl, iface_sg Vec<uint>
+ rebound, ret_b, ret_a, stores_global, closes_arg, closes_ptr, mut_param, arena_mut, backing_mut, iface_cl, iface_sg Vec<uint>
  stores safety_store.Table; fnptr_glob map.U64Map; has_any_ar bool
 
 SafetySum.close() uses alloc:
  owning.close(); is_ar.close(); has_ar.close(); mut_self.close(); ret_b.close(); ret_a.close()
- stores.close(); stores_global.close(); closes_arg.close(); closes_ptr.close(); mut_param.close(); arena_mut.close(); backing_mut.close()
+ rebound.close(); stores.close(); stores_global.close(); closes_arg.close(); closes_ptr.close(); mut_param.close(); arena_mut.close(); backing_mut.close()
  iface_cl.close(); iface_sg.close(); fnptr_glob.close()
 
 SafetySum.stores_into(fid, dst, src uint) bool: stores.contains(fid,dst,src)
@@ -36,7 +36,7 @@ struct FlowCtx:
  env_b, env_a, direct, read_stamp, any_m Vec<uint>
  has_alloc, in_arena_trust, used_fp, any_a, has_dir bool
  all_params, ret, ret_a, glob, close, close_p, mut_p, ar_m, backing_m, last_a, stamp, loop_depth, max_chg_read uint
- store_n uint; store uint[64]
+ rebound,store_n uint; store uint[64]
 
 _add_env(fl *FlowCtx, lid, vb, va uint):
  if lid < fl.env_b.len && (vb != 0 || va != 0):
@@ -154,6 +154,9 @@ _stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
    vb = if s_lit: 0 else: _expr_flow(fl, sc_); va = if s_lit: 0 else: fl.last_a
    rk = sm.einfo[sa].rk
    if rk == RK_LOCAL:
+    // Only a rebound pointer parameter needs an explicit incoming edge at joins.
+    li=sm.einfo[sa].r1
+    if li<64: fl.rebound|=1<<li
     if vb != 0 || va != 0 { r1 = sm.einfo[sa].r1; _add_env(fl, r1, vb, va); dm = _direct_mask(fl, sc_); _add_dir(fl, r1, dm) }
    elif rk == RK_SELF_FIELD:
     vu = vb | va; sct = sm.einfo[sc_].ty
@@ -401,7 +404,7 @@ _flow_value(fl *FlowCtx,eid uint,place bool) uint uses alloc:
 
 compute_summaries_cg(sm *Sema, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>) SafetySum uses alloc mem:
  ns = sm.structs.len; nf = sm.fns.len
- out = SafetySum{owning=vec.with_cap<byte>(ns) is_ar=vec.with_cap<byte>(ns) has_ar=vec.with_cap<byte>(ns) mut_self=vec.with_cap<byte>(nf) ret_b=vec.with_cap<uint>(nf) ret_a=vec.with_cap<uint>(nf) stores=safety_store.new(nf) stores_global=vec.with_cap<uint>(nf) closes_arg=vec.with_cap<uint>(nf) closes_ptr=vec.with_cap<uint>(nf) mut_param=vec.with_cap<uint>(nf) arena_mut=vec.with_cap<uint>(nf) backing_mut=vec.with_cap<uint>(nf) iface_cl=vec.new<uint>() iface_sg=vec.new<uint>() fnptr_glob=map.u64_new() has_any_ar=false}
+ out = SafetySum{owning=vec.with_cap<byte>(ns) is_ar=vec.with_cap<byte>(ns) has_ar=vec.with_cap<byte>(ns) mut_self=vec.with_cap<byte>(nf) rebound=vec.with_cap<uint>(nf) ret_b=vec.with_cap<uint>(nf) ret_a=vec.with_cap<uint>(nf) stores=safety_store.new(nf) stores_global=vec.with_cap<uint>(nf) closes_arg=vec.with_cap<uint>(nf) closes_ptr=vec.with_cap<uint>(nf) mut_param=vec.with_cap<uint>(nf) arena_mut=vec.with_cap<uint>(nf) backing_mut=vec.with_cap<uint>(nf) iface_cl=vec.new<uint>() iface_sg=vec.new<uint>() fnptr_glob=map.u64_new() has_any_ar=false}
  safety_arena.zero_bvec(&out.is_ar, ns); safety_arena.zero_bvec(&out.has_ar, ns)
  for fi..nf { rv = sm.fns[fi].recv; if rv != NO && sm.fns[fi].has_arena_trust && rv < ns { out.is_ar[rv] = 1; out.has_ar[rv] = 1; out.has_any_ar = true } }
  kb byte[128]
@@ -412,6 +415,7 @@ compute_summaries_cg(sm *Sema, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>) Sa
    if ti = trust { sm.gmethod_map.get(pool.key_mi2(&sm.ctx.sp, sm.structs[i].orig_mod, sm.structs[i].orig_name, "close")) } { fd = &sm.ctx.fndecls[sm.ctx.decls[sm.gmethods[ti].decl_idx].a]; if fd.par_n == 0 && fd.tp_n == 0 { own = true } }
   out.owning.push(if own: 1 else: 0)
  safety_arena.zero_bvec(&out.mut_self, nf)
+ safety_arena.zero_uvec(&out.rebound,nf)
  safety_arena.zero_uvec(&out.ret_b, nf); safety_arena.zero_uvec(&out.ret_a, nf); safety_arena.zero_uvec(&out.stores_global, nf); safety_arena.zero_uvec(&out.closes_arg, nf); safety_arena.zero_uvec(&out.closes_ptr, nf); safety_arena.zero_uvec(&out.mut_param, nf); safety_arena.zero_uvec(&out.arena_mut, nf); safety_arena.zero_uvec(&out.backing_mut,nf)
  safety_flags.propagate(sm, &out.owning, &out.has_ar)
  _flow_fp(sm, &out, cg_head, cg_edges)
@@ -454,8 +458,9 @@ _flow_fp(sm *Sema, out *SafetySum, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>
    fl.in_arena_trust = false; fl.used_fp = false; fl.ret = 0; fl.ret_a = 0; fl.glob = 0; fl.close = ic; fl.close_p = 0; fl.mut_p = ic; fl.loop_depth = 0; fl.max_chg_read = 0
    fl.backing_m=0; fl.ar_m = if ic != 0 && f_recv < ns && fl.sum.has_ar[f_recv] != 0: 1 else: 0
    for k..fl.store_n: fl.store[k]=0
-   fl.store_n=0
+   fl.store_n=0; fl.rebound=0
    _=_stmts_flow(&fl, f_bs, f_bn, true)
+   if fl.rebound!=0: fl.sum.rebound[fi]=fl.rebound
    if fl.any_a: need_za = true
    if fl.used_fp: uses_fp[fi] = 1
    rm = if esc_ret[fi] != 0: fl.ret else: 0; ra = if esc_ret[fi] != 0: fl.ret_a else: 0

@@ -37,6 +37,7 @@ check_safety_cg(sm *tys.Sema, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, war
     is_ref = pty < sm.ty_flags.len && (sm.ty_flags[pty] & 9) != 0
     sc.is_param[pi] = if is_ref: 2 else: 1
     if is_ref: patterns.track_param(&sc, &st, pi, pty)
+    if is_ref && (pi>=64 || ((sum.rebound[fi]>>pi)&1)!=0) && sm.is_ptr(pty) && sm.struct_of(pty)!=NO: safety_pointer.seed_param(&st,pi)
    if !skip_s: check_chan_send(&sc, pty, f_fi, f_ln, f_col)
   if !skip_s: check_chan_send(&sc, f_ret, f_fi, f_ln, f_col)
   _=safety_block(&sc, f_bs, f_bn, &st, f_ret != tys.T_VOID, f_ret != tys.T_VOID, &fe)
@@ -97,7 +98,7 @@ consume_place(sc *SCtx, id uint, st *State) uses alloc mem io:
  elif k == EK_INDEX || k == EK_DEREF: emit_e123(sc, id, fi, ln, col, "cannot move owning value out of indexed/dereferenced place; borrow with '&' instead")
  elif k == EK_CAST { eb = ex.b; if sc.sum.is_owning_expr(sm, eb): consume_place(sc, eb, st) }
 
-close_vid(sc *SCtx, cid, vid uint, path str, fi, ln, col uint, st *State, kd str, key uint) uses alloc mem io:
+close_vid(sc *SCtx, cid, vid uint, path str, fi, ln, col uint, st *State, kd str, key uint, skip uint=NO) uses alloc mem io:
  ctx = sc.sm.ctx
  if vid < st.flags.len:
   fl = st.flags[vid]
@@ -106,30 +107,30 @@ close_vid(sc *SCtx, cid, vid uint, path str, fi, ln, col uint, st *State, kd str
   elif state_is_path_deferred(sc, st, vid, path) { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "cannot manually ", kd, " '"), pool.join2(&ctx.sp, nm, path), "' (already scheduled in 'defer')") }) }
   elif (if kd == "free" && path.len == 0: (fl & FL_CLOSED) != 0 else: state_is_path_closed(sc, st, vid, path)) { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "double-", kd, " of already-closed '"), pool.join2(&ctx.sp, nm, path), "'") }) }
  state_mark_path_closed(sc, st, vid, path)
- invalidate_owner(sc, st, vid, NO, key, fi, ln, col)
+ invalidate_owner(sc, st, vid, skip, key, fi, ln, col)
  if st.arena.len > 0: invalidate_arena_owner(st, vid)
 
 close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses alloc mem io:
  key = cid | (1 << 30); vp = extract_var_path(sc, target)
  if vp.ok:
   vid = vp.vid; p = vp.path; tt = sc.sm.einfo[target].ty
-  safety_defer.check_cleanup_borrow(sc,st,vid,tt,cid,fi,ln,col)
+  safety_defer.check_cleanup_borrow(sc,st,vid,tt,cid,fi,ln,col,target)
   if p.len == 0 && tt != NO && !sc.sum.is_owning_ty(sc.sm, tt) && (sc.sm.is_ptr(tt) || safety_arena.has_ext_mut_ptr0(sc.sm, tt)):
    if vid < st.flags.len:
     fl = st.flags[vid]
     if (fl & FL_MOVED) != 0 { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "use of moved owning value '", nm, "'") }) }
     elif (fl & FL_CLOSED) != 0 { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, pool.join3(&sc.sm.ctx.sp, "double-", kd, " of already-closed variable '"), nm, "'") }) }
-   bs = vec.new<uint>()
-   for i..st.borrows.len { if st.borrows[i].src == vid: safety_util.push_u_uniq(&bs, st.borrows[i].own) }
-   if bs.len > 0 { for i..bs.len { close_vid(sc, cid, bs[i], "", fi, ln, col, st, kd, key) }; bs.close(); return }
-   bs.close()
-  if p.len>0 { safety_field.affect_pointers(sc,st,target,cid,fi,ln,col,kd) }; close_vid(sc,cid,vid,p,fi,ln,col,st,kd,key)
+   if safety_pointer.close_aliases(sc,st,vid,cid,fi,ln,col,kd): return
+  if p.len>0:
+   safety_pointer.affect_pointers(sc,st,target,cid,fi,ln,col,kd)
+   if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target)
+  close_vid(sc,cid,vid,p,fi,ln,col,st,kd,key)
  else:
   sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[target]; k = ex.kind
   if is_capture_root(sm, target) { emit_e123(sc, cid, fi, ln, col, "cannot close captured variable inside closure"); return }
-  if k == EK_ADDROF { ea = ex.a; close_target(sc, cid, ea, fi, ln, col, st, kd) }
+  if k == EK_ADDROF || k == EK_DEREF { ea = ex.a; close_target(sc, cid, ea, fi, ln, col, st, kd) }
   elif k == EK_CAST { eb = ex.b; close_target(sc, cid, eb, fi, ln, col, st, kd) }
-  elif k==EK_FIELD: safety_field.close_temp_pointer(sc,st,target,cid,fi,ln,col,kd)
+  elif k==EK_FIELD: safety_pointer.affect_pointers(sc,st,target,cid,fi,ln,col,kd)
   elif k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { fv = ctx.lfields[eb + i].val; if safety_util.contains_mut_ptr0(sm, sm.einfo[fv].ty) { close_target(sc, cid, fv, fi, ln, col, st, kd) } } }
   elif k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { ev = ctx.ids[ea + i]; if safety_util.contains_mut_ptr0(sm, sm.einfo[ev].ty) { close_target(sc, cid, ev, fi, ln, col, st, kd) } } }
   elif k == EK_CALL || k == EK_IF || k == EK_MATCH || k == EK_TRUST || k == EK_CATCH { ow = expr_owners(sc, target, st); for i..ow.b.len { close_vid(sc, cid, ow.b[i], "", fi, ln, col, st, kd, key) }; own_close(&ow) }
@@ -338,7 +339,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
   if st.cpaths.len > 0 || tek == EK_INDEX:
    vp = extract_var_path(sc, sa); if vp.ok: state_revive_path(sc, st, vp.vid, vp.path)
   if need_own: state_add_owners(st, rt, &own)
-  if tek==EK_FIELD && tt!=NO && sm.is_ptr(tt): safety_field.write_pointer(sc,st,sa,sc_)
+  if tek==EK_FIELD || tek==EK_DEREF: safety_pointer.write_pointer(sc,st,sa,sc_)
  if need_own: own_close(&own)
  if vesc:
   if is_loc && (sb == AO_QQ || sb == AO_ADD || sb == AO_SUB):

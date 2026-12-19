@@ -39,7 +39,7 @@ collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
    v = with_vid(sc, ei.r1)
    safety_util.push_u_uniq(out, v); _ext_borrows(&st.borrows, v, out); return
   ex = sm.ctx.exprs[cur]; k = ex.kind
-  if k==EK_FIELD && st.pointers.len>0: safety_field.pointer_roots(sc,st,cur,out)
+  if k==EK_FIELD: safety_pointer.pointer_roots(sc,st,cur,out)
   if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_ADDROF || k == EK_TRY: cur = ex.a
   elif k == EK_CAST: cur = ex.b
   elif k == EK_DEREF:
@@ -132,7 +132,7 @@ collect_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
   collect_owners(sc, ex.a, st, out)
   return
  if k == EK_FIELD:
-  if st.pointers.len>0: safety_field.pointer_roots(sc,st,id,&out.b)
+  safety_pointer.pointer_roots(sc,st,id,&out.b)
   if ex.s == "ptr": collect_place_owners(sc, ex.a, st, &out.b)
   elif safety_util.is_escape_expr_ty(sm, id): collect_owners(sc, ex.a, st, out)
   return
@@ -215,6 +215,7 @@ _build_vp(sc *SCtx, start, path_len uint, head str) str uses alloc:
  cur = start; pos = size
  while pos > base:
   ex = sc.sm.ctx.exprs[cur]
+  if ex.kind==EK_DEREF { cur=ex.a; continue }
   if ex.kind == EK_FIELD:
    pos -= ex.s.len + 1; p[pos] = '.'
    for i..ex.s.len: p[pos + 1 + i] = ex.s[i]
@@ -224,6 +225,21 @@ _build_vp(sc *SCtx, start, path_len uint, head str) str uses alloc:
    _=str.fmt_u64(ix, p[pos + 1..pos + 1 + n])
   cur = ex.a
  p as str
+
+// Append only fields below the most recent pointer, e.g. &q.data when q already denotes top.a.
+project_path(sc *SCtx,id,base,pid uint) uint uses alloc:
+ cur=id; n=0
+ while cur!=base:
+  ex=sc.sm.ctx.exprs[cur]
+  if ex.kind!=EK_FIELD: break
+  n+=ex.s.len+1; cur=ex.a
+ head=if pid==0: "" else: sc.cp_strs[pid-1][1..]
+ path=_build_vp(sc,id,n,head)
+ if path.len==0: return 0
+ for i..sc.cp_strs.len:
+  if sc.cp_strs[i]==path: return i+1
+ sc.cp_strs.push(path)
+ sc.cp_strs.len
 
 extract_var_path(sc *SCtx, id uint) VarPath uses alloc:
  sm = sc.sm; ctx = sm.ctx; cur = id; start = id; n = 0
@@ -237,6 +253,7 @@ extract_var_path(sc *SCtx, id uint) VarPath uses alloc:
    if !safety_util.is_local_expr(sm, cur): break
    return VarPath{ok=true vid=ei.r1 path=_build_vp(sc, start, n, "")}
   if k == EK_FIELD { n += ex.s.len + 1; cur = ex.a }
+  elif k==EK_DEREF && n>0: cur=ex.a
   elif k == EK_INDEX:
    ix = ctx.exprs[ex.b]
    if ix.kind == EK_INT { n += 2 + str.digits10(ix.ival) }

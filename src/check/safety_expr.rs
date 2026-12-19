@@ -7,7 +7,7 @@ use super::*;
 
 impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, ret_pos: bool, consume: bool) -> bool {
+    pub(super) fn read_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, ret_pos: bool, consume: bool, projected: bool) -> bool {
         let (e, span) = arena.get_expr(id);
         let mut dfe = 0u64;
         let esc = match e {
@@ -111,8 +111,8 @@ impl Checker<'_> {
                     if st.closed.contains(&v) { self.emit_e123(sc, *base, span, format!("use of closed/freed variable '{nm}'")); }
                     else if st.moved.contains(&v) { self.emit_e123(sc, *base, span, format!("use of moved owning value '{nm}'")); }
                     st.alias.contains(&v)
-                } else { self.safety_expr(arena, *base, sum, sc, st, false, false) };
-                if let Some((v, p)) = self.extract_var_path(arena, id, sc) && !p.is_empty() && st.is_path_closed(v, &p) {
+                } else { self.read_expr(arena, *base, sum, sc, st, false, false, true) };
+                if !projected && !st.closed_paths.is_empty() && let Some((v, p)) = self.extract_var_path(arena, id, sc) && !p.is_empty() && st.is_path_closed(v, &p) {
                     self.emit_e123(sc, id, span, format!("use of closed field '{}{p}'", sc.name_of(v)));
                 }
                 if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
@@ -304,6 +304,7 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     fn check_call_args(&mut self, arena: &Arena, id: ExprId, func: FnId, recv: Option<(ExprId, Option<VarId>, bool, bool)>, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         self.invalidate_mut_ptr_args(arena, id, func, args, span, sum, sc, st, key);
+        if args.len() > 1 && recv.is_none() { self.apply_setter(arena, id, func, sum, sc, st); }
         if recv.is_none() { self.taint_mut_ptr_args(arena, id, func, args, arg_escs, arg_owns, span, sum, sc, st); }
         let fm = sum.fn_ret_borrows[func.0 as usize] | sum.fn_ret_arena[func.0 as usize];
         let mut ret_esc = recv.is_some_and(|(_, _, _, rl)| rl && fm & 1 != 0);
@@ -318,14 +319,13 @@ impl Checker<'_> {
             }
             if let Some((rv_e, rvid, can_st, _)) = recv && can_st && sum.stores_into(func, 0, pi + 1) {
                 if ae { self.taint_escape_target(arena, rv_e, span, sum, sc, st); }
-                if let Some(rv) = rvid { st.add_owners(rv, &arg_owns[ai]); }
+                self.retain_arg(arena, id, rv_e, rvid, args[ai].value, &arg_owns[ai], sum, sc, st);
             }
             ret_esc |= ae && pi < 63 && fm & (1u64 << (pi + 1)) != 0;
         }
         if recv.is_some() { self.taint_mut_ptr_args(arena, id, func, args, arg_escs, arg_owns, span, sum, sc, st); }
         ret_esc
     }
-
     #[allow(clippy::too_many_arguments)]
     fn invalidate_mut_ptr_args(&mut self, arena: &Arena, id: ExprId, func: FnId, args: &[CallArg], span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, key: u32) {
         let ps: Vec<TyId> = self.fns[func.0 as usize].params.iter().map(|p| p.1).collect();
@@ -337,7 +337,7 @@ impl Checker<'_> {
                 let is_wrap = !is_ptr && contains_mut_ptr(&self.types, pt, &mut Vec::new()) && ms;
                 if is_ptr || is_wrap {
                     let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
-                    if is_wrap && !st.pointers.is_empty() { self.mutate_wrapper(arena, pl, func, pi, key, span, sc, st); }
+                    if is_wrap { self.mutate_wrapper(arena, pl, func, pi, key, span, sum, sc, st); }
                     self.invalidate_target(arena, sum, sc, st, pl, key, span);
                     if sum.arena_mutates_slot(func, pi + 1) || (ms && self.in_ar_place(arena, &sum.is_ar, pl)) {
                         self.invalidate_target_arena(arena, sum, sc, st, pl);
@@ -363,7 +363,7 @@ impl Checker<'_> {
                     let pj = self.call_arg_order.get(&id).and_then(|o| o.get(j).copied()).unwrap_or(j);
                     if j != ai && sum.stores_into(func, pi + 1, pj + 1) {
                         if e { self.taint_escape_target(arena, pl, span, sum, sc, st); }
-                        if let Some(pv) = pvid { st.add_owners(pv, &arg_owns[j]); }
+                        self.retain_arg(arena, id, pl, pvid, args[j].value, &arg_owns[j], sum, sc, st);
                     }
                 }
             }

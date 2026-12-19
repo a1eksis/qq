@@ -1,4 +1,4 @@
-use super::{collect::Checker, fx::*, safety_borrow::{PlaceBorrow, PlaceKey}};
+use super::{collect::Checker, fx::*};
 use super::{lambda::send_container_args, safety_sum::SafetySummaries};
 use super::safety_util::{contains_mut_ptr, has_nonnull_default, is_send_ty};
 use super::*;
@@ -19,7 +19,7 @@ pub(super) struct State {
     pub deferred_paths: FxSet<(VarId, String)>,
     pub borrows: FxMap<VarId, FxSet<VarId>>,
     pub independent: FxMap<VarId, u64>,
-    pub pointers: Vec<(VarId, usize, VarId)>,
+    pub pointers: Vec<(VarId, usize, VarId, super::safety_pointer::Origin)>,
     pub fields: FxMap<(VarId, VarId), usize>,
     pub arena_borrows: FxMap<VarId, FxSet<VarId>>,
     pub glob_alias: FxMap<VarId, FxSet<u32>>,
@@ -251,7 +251,7 @@ impl Checker<'_> {
     /// Walk through arbitrary `Field`/`Deref`/`Index` chains and invalidate `owner` + `borrows` of any dereferenced ptr.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_target(&mut self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut State, mut target: ExprId, key: u32, span: Span) {
-        if !st.pointers.is_empty() && key != target.0 | (1 << 30) { self.affect_pointers(arena, target, key, span, sc, st, None); }
+        if key != target.0 | (1 << 30) && matches!(arena.get_expr(target).0, Expr::Field { .. }) { self.affect_pointers(arena, target, key, span, sum, sc, st, None); }
         if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target); }
         if (!st.fields.is_empty() || st.param_views != 0) && let Some((v, f)) = self.inline_field(arena, target, sc, st) { return self.invalidate_field(sc, st, v, None, key, span, Some(f)); }
         let (mut derefed, mut via_idx) = (false, false);
@@ -393,30 +393,6 @@ impl Checker<'_> {
                 }
                 Expr::AddrOf(inner) | Expr::Cast { inner, .. } => id = *inner,
                 _ => return None,
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn report_aliasing(&mut self, id: ExprId, groups: &[Vec<PlaceBorrow>], muts: &[Vec<PlaceBorrow>], reads: &[Vec<PlaceKey>], arena_g: &[Vec<PlaceKey>], arena_slot: &[bool], check_pairs: bool, call: Option<(&Arena, &SafetySummaries, &State)>, sc: &mut SCtx, span: Span) {
-        for i in 0..groups.len() {
-            for j in 0..groups.len() {
-                if i == j { continue; }
-                let mut hit = if check_pairs && i < j {
-                    groups[i].iter().find_map(|(r1, dn, p1, m1)| groups[j].iter().any(|(r2, _, p2, m2)| (*m1 || *m2) && r1 == r2 && paths_overlap(p1, p2)).then_some(dn.as_str()))
-                } else { None };
-                if hit.is_none() && check_pairs && !arena_g[i].is_empty() && !arena_slot[j] {
-                    hit = arena_g[i].iter().find_map(|(r1, dn, p1)| groups[j].iter().any(|(r2, _, p2, m2)| *m2 && r1 == r2 && paths_overlap(p1, p2)).then_some(dn.as_str()));
-                }
-                if hit.is_none() && !muts[j].is_empty() {
-                    hit = muts[j].iter().find_map(|(r2, dn, p2, _)| (groups[i].iter().any(|(r1, _, p1, _)| r1 == r2 && paths_overlap(p1, p2)) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j))
-                        || reads[i].iter().any(|(r1, _, p1)| r1 == r2 && paths_overlap(p1, p2))
-                        || arena_g[i].iter().any(|(r1, _, p1)| r1 == r2 && paths_overlap(p1, p2))).then_some(dn.as_str()));
-                }
-                if let Some(dn) = hit {
-                    self.emit_e132(sc, id.0, span, format!("cannot borrow '{dn}' as mutable while also borrowed in the same call"));
-                    return;
-                }
             }
         }
     }

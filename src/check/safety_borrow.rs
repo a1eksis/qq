@@ -34,7 +34,7 @@ impl Checker<'_> {
             Expr::Ident(_) if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&id) => {
                 if let Some(&v) = sc.cap_vids.get(*ci) { out.insert(v); }
             }
-            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => { self.pointer_roots(arena, id, sc, st, out); self.collect_place_owners(arena, *base, sum, sc, st, out); }
+            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => { self.pointer_roots(arena, id, sum, sc, st, out); self.collect_place_owners(arena, *base, sum, sc, st, out); }
             Expr::Deref(inner) => {
                 let before = out.len();
                 out.extend(self.expr_owners(arena, *inner, sum, sc, st).0);
@@ -99,7 +99,7 @@ impl Checker<'_> {
                 self.collect_owners(arena, *base, sum, sc, st, out);
             }
             Expr::Field { base, name } => {
-                self.pointer_roots(arena, id, sc, st, &mut out.0);
+                self.pointer_roots(arena, id, sum, sc, st, &mut out.0);
                 if name == "ptr" { self.collect_place_owners(arena, *base, sum, sc, st, &mut out.0); }
                 else if self.is_escape_expr_ty(id) { self.collect_owners(arena, *base, sum, sc, st, out); }
             }
@@ -227,6 +227,8 @@ impl Checker<'_> {
                     if let Expr::Int(k) = arena.get_expr(*idx).0 { segs.push(format!("[{k}]")); } else { segs.clear(); }
                     cur = *base;
                 }
+                // (*p).field and p.field denote the same place.
+                Expr::Deref(inner) if !allow_cast && !segs.is_empty() => cur = *inner,
                 Expr::Cast { inner, .. } if allow_cast => cur = *inner,
                 _ => break,
             }
@@ -243,11 +245,9 @@ impl Checker<'_> {
     /// Returns `(var_id, path)` for close-tracking on a place expression (`v`, `s.v`, `arr[0]`, `arr[i]`).
     pub(super) fn extract_var_path(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<(VarId, String)> {
         let (cur, segs) = self.peel_place_segs(arena, id, false);
-        if let Some(ExprRes::SelfField(sid, idx)) = self.expr_res.get(&cur) {
-            return sc.self_vid.map(|v| (v, Self::join_segs(segs, Some(&self.types.structs[sid.0 as usize].fields[*idx].name))));
-        }
-        match arena.get_expr(cur).0 {
-            Expr::Ident(n) if self.is_local_expr(cur) => sc.lookup(n).map(|v| (v, Self::join_segs(segs, None))),
+        match self.expr_res.get(&cur)? {
+            ExprRes::SelfField(sid, idx) => sc.self_vid.map(|v| (v, Self::join_segs(segs, Some(&self.types.structs[sid.0 as usize].fields[*idx].name)))),
+            ExprRes::Local(n) => sc.lookup(n).map(|v| (v, Self::join_segs(segs, None))),
             _ => None,
         }
     }

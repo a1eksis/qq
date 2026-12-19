@@ -1,5 +1,8 @@
 //! Projection information for a borrow directly into a local's inline Buf or numeric Vec.
-use super::{fx::{FxSet, NO_TY}, safety_sum::SafetySummaries};
+use super::fx::NO_TY;
+use super::safety_borrow::{PlaceBorrow, PlaceKey};
+use super::safety_state::paths_overlap;
+use super::safety_sum::SafetySummaries;
 use super::collect::Checker;
 use super::safety_state::{OwnerPair, SCtx, State, VarId};
 use super::*;
@@ -38,7 +41,7 @@ impl State {
     /// A join can retain a field only if all incoming borrows from that root agree.
     pub(super) fn merge_fields(&mut self, other: &Self) {
         self.param_views |= other.param_views;
-        for &p in &other.pointers { if !self.pointers.contains(&p) { self.pointers.push(p); } }
+        for p in &other.pointers { if !self.pointers.contains(p) { self.pointers.push(p.clone()); } }
         self.independent.retain(|v, mask| {
             *mask &= other.independent.get(v).copied().unwrap_or(0);
             *mask != 0
@@ -267,6 +270,16 @@ impl Checker<'_> {
         }
         let Some(roots) = st.borrows.get(&vid) else { return };
         if st.arena_borrows.contains_key(&vid) { return; }
+        // For a direct pointer the mask marks the field it names. A join intersects these proofs.
+        if roots.len() == 1 && let Expr::AddrOf(field) = arena.get_expr(value).0
+            && let Some(ExprRes::FieldAccess(_, slot)) = self.expr_res.get(field) && *slot < 64
+            && let Expr::Field {base, ..} = arena.get_expr(*field).0
+            && let Some(ExprRes::Local(name)) = self.expr_res.get(base)
+            && let Some(owner) = sc.lookup(name) && roots.contains(&owner) && owner != vid
+            && !st.borrows.contains_key(&owner)
+        {
+            st.independent.insert(vid, 1 << slot);
+        }
         if let Expr::StructLit { fields, .. } = arena.get_expr(value).0
             && self.expr_ty[value.0 as usize] != NO_TY
             && let Ty::Struct(sid) = *self.types.get(self.expr_ty[value.0 as usize])
@@ -314,167 +327,76 @@ impl Checker<'_> {
     }
 }
 
-// Preserve pointer fields separately from views. Mutating the pointee does
-// not invalidate the wrapper itself, and different fields can point elsewhere.
 impl Checker<'_> {
+    // The callee keeps a view of the source. A pointer parameter can itself name the owner.
     #[allow(clippy::too_many_arguments)]
-    fn pointer_arg(&self, arena: &Arena, sum: &SafetySummaries, sc: &SCtx, st: &mut State, vid: VarId, slot: usize, value: ExprId) {
-        let ty = self.expr_ty[value.0 as usize];
-        if ty == NO_TY || !matches!(self.types.get(ty), Ty::Ptr { inner, .. } if matches!(self.types.get(*inner), Ty::Struct(_)) && sum.is_owning_ty(&self.types, *inner)) { return; }
-        if let Expr::Field { .. } = arena.get_expr(value).0 {
-            let mut roots = FxSet::default();
-            self.pointer_roots(arena, value, sc, st, &mut roots);
-            for owner in roots {
-                if !st.pointers.contains(&(vid, slot, owner)) { st.pointers.push((vid, slot, owner)); }
-            }
-            return;
-        }
-        let source = if let Expr::AddrOf(v) = arena.get_expr(value).0 { *v } else { value };
-        let Some(ExprRes::Local(name)) = self.expr_res.get(&source) else { return };
-        let Some(v) = sc.lookup(name) else { return };
-        if (source != value || sc.params.contains_key(&v)) && !st.pointers.contains(&(vid, slot, v)) {
-            st.pointers.push((vid, slot, v));
-        }
-        if source == value && let Some(bs) = st.borrows.get(&v) {
-            for &owner in bs {
-                let edge = (vid, slot, owner);
-                if !st.pointers.contains(&edge) { st.pointers.push(edge); }
-            }
-        }
-    }
-
-    pub(super) fn bind_checked_value(&self, arena: &Arena, vid: VarId, value: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
-        self.bind_globals(arena, vid, value, sc, st);
-        if !self.is_ty(value, |t| matches!(t, Ty::Struct(_))) { return; }
-        if let Some(ExprRes::Local(n)) = self.expr_res.get(&value) && sc.lookup(n) == Some(vid) { return; }
-        // Build with a temporary source so h=Holder{h.p} reads the old mapping.
-        self.pointer_value(arena, (VarId::MAX, None), value, sum, sc, st);
-        st.pointers.retain_mut(|e| {
-            if e.0 == vid { return false; }
-            if e.0 == VarId::MAX { e.0 = vid; }
-            true
-        });
-    }
-
-    pub(super) fn pointer_value(&self, arena: &Arena, dest: (VarId, Option<usize>), value: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
-        let ty = self.expr_ty[value.0 as usize];
-        if ty == NO_TY { return; }
-        let (vid, field) = dest;
-        let si = match (self.types.get(ty), field) {
-            (Ty::Struct(sid), None) => Some(&self.types.structs[sid.0 as usize]),
-            (Ty::Ptr { .. }, Some(k)) => {
-                if !matches!(arena.get_expr(value).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Call { .. }) {
-                    self.pointer_arg(arena, sum, sc, st, vid, k, value);
-                    return;
-                }
-                None
-            }
-            _ => return,
-        };
-        let tail = |body: &[StmtId], st: &mut State| {
-            if let Some(&last) = body.last() && let Stmt::Expr(v) = arena.get_stmt(last).0 {
-                self.pointer_value(arena, dest, *v, sum, sc, st);
-            }
-        };
-        match arena.get_expr(value).0 {
-            Expr::StructLit { fields, .. } => for (i, f) in fields.iter().enumerate() {
-                let slot = match &f.name { Some(n) => si.and_then(|s| s.field_index(n)), None => Some(i) };
-                if let Some(k) = slot { self.pointer_value(arena, (vid, Some(k)), f.value, sum, sc, st); }
-            },
-            Expr::IfExpr { then_body, elifs, else_body, .. } => {
-                tail(then_body, st);
-                tail(else_body, st);
-                for (_, _, b) in elifs { tail(b, st); }
-            }
-            Expr::MatchExpr { arms, .. } => for a in arms { tail(&a.body, st); },
-            Expr::Call { args, .. } => {
-                let Some(ExprRes::Fn(func) | ExprRes::MethodCall {func, ..}) = self.expr_res.get(&value) else { return };
-                let fm = sum.fn_ret_borrows[func.0 as usize];
-                if fm == 0 && args.len() < 64 { return; }
-                for (i, arg) in args.iter().enumerate() {
-                    let pi = self.call_arg_order.get(&value).and_then(|o| o.get(i).copied()).unwrap_or(i);
-                    if pi < 63 && fm & (1 << (pi+1)) == 0 { continue; }
-                    if !self.is_ty(arg.value, |t| matches!(t, Ty::Ptr { .. })) { continue; }
-                    let at = self.expr_ty[arg.value.0 as usize];
-                    if let Some(si) = si {
-                        for (slot, f) in si.fields.iter().enumerate() {
-                            if f.ty == at { self.pointer_value(arena, (vid, Some(slot)), arg.value, sum, sc, st); }
-                        }
-                    } else if ty == at { self.pointer_value(arena, dest, arg.value, sum, sc, st); }
-                }
-            }
-            Expr::Ident(name) if self.is_local_expr(value) => if let Some(v) = sc.lookup(name) {
-                for i in 0..st.pointers.len() {
-                    let (from, field, owner) = st.pointers[i];
-                    if from == v && !st.pointers.contains(&(vid, field, owner)) { st.pointers.push((vid, field, owner)); }
-                }
-            },
-            _ => {}
-        }
-    }
-
-    pub(super) fn pointer_field(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<(VarId, usize, bool)> {
-        let Expr::Field { base, .. } = arena.get_expr(id).0 else { return None };
-        let Some(&ExprRes::FieldAccess(_, slot)) = self.expr_res.get(&id) else { return None };
-        let mut root = *base;
-        while let Expr::Deref(next) = arena.get_expr(root).0 { root = *next; }
-        let Some(ExprRes::Local(name)) = self.expr_res.get(&root) else { return None };
-        if !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return None; }
-        Some((sc.lookup(name)?, slot, self.is_ty(root, |t| matches!(t, Ty::Ptr { .. }))))
-    }
-
-    pub(super) fn write_pointer(&self, arena: &Arena, target: ExprId, val: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
-        let Some((mut vid, slot, ptr)) = self.pointer_field(arena, target, sc) else { return };
-        if ptr && let Some(owners) = st.borrows.get(&vid)
+    pub(super) fn retain_arg(&mut self, arena: &Arena, id: ExprId, dst: ExprId, root: Option<VarId>, src: ExprId, owners: &OwnerPair, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        if let Some(v) = root { st.add_owners(v, owners); }
+        // A pointer field names separate storage, even when its containing record is local.
+        if self.is_ty(dst, |t| matches!(t, Ty::Ptr { .. })) && !self.is_local_expr(dst) { return; }
+        if !self.is_ty(src, |t| matches!(t, Ty::Ptr { inner, .. } if sum.is_owning_ty(&self.types, *inner))) { return; }
+        let Some((sid, _)) = self.types.struct_id_of(self.expr_ty[src.0 as usize]) else { return };
+        if sum.has_ar[sid.0 as usize] { return; }
+        let Some(v) = root.or_else(|| self.pointer_root(arena, dst, sc)) else { return };
+        if root.is_none() { st.add_owners(v, owners); }
+        if !sc.in_trust && owners.0.contains(&v)
+            && let Expr::AddrOf(inner) = arena.get_expr(src).0 && self.pointer_root(arena, *inner, sc) == Some(v)
         {
-            let mut wrappers = owners.iter().copied().filter(|&owner| st.pointers.iter().any(|e| e.0 == owner));
-            let first = wrappers.next();
-            if wrappers.next().is_some() || (first.is_none() && owners.len() > 1) {
-                for v in owners.clone() { self.pointer_value(arena, (v, Some(slot)), val, sum, sc, st); }
-                return;
-            }
-            if let Some(v) = first.or_else(|| owners.iter().copied().next()) { vid = v; }
+            self.emit_e132(sc, id.0, arena.get_expr(id).1, format!("cannot store a borrow of '{}' into itself", sc.name_of(v)));
         }
-        self.pointer_value(arena, (VarId::MAX, Some(slot)), val, sum, sc, st);
-        st.pointers.retain_mut(|e| {
-            if e.0 == vid && e.1 == slot { return false; }
-            if e.0 == VarId::MAX { e.0 = vid; }
-            true
-        });
-    }
-
-    pub(super) fn pointer_roots(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
-        if st.pointers.is_empty() { return; }
-        let Some((vid, slot, ptr)) = self.pointer_field(arena, id, sc) else { return };
-        for &(from, field, owner) in &st.pointers {
-            if field == slot && (from == vid || ptr && st.borrows.get(&vid).is_some_and(|bs| bs.contains(&from))) { out.insert(owner); }
+        if let Some(ExprRes::Local(name)) = self.expr_res.get(&src)
+            && let Some(owner) = sc.lookup(name) && sc.params.contains_key(&owner) && owner != v
+        {
+            st.independent.remove(&v);
+            st.borrows.entry(v).or_default().insert(owner);
         }
     }
+}
 
-    // A forwarding body that only calls h.field.method() can mutate one slot.
-    fn forwarded_slot(&self, arena: &Arena, f: FnId, pi: usize) -> Option<usize> {
-        let (fid, _, req, ens, body) = self.fn_bodies.get(f.0 as usize)?;
-        if *fid != f || !req.is_empty() || !ens.is_empty() || body.len() != 1 { return None; }
-        let (Stmt::Expr(call) | Stmt::Return(Some(call))) = arena.get_stmt(body[0]).0 else { return None };
-        let ExprRes::MethodCall {recv, func} = self.expr_res.get(call)? else { return None };
-        if !self.fns[func.0 as usize].params.is_empty() { return None; }
-        let Expr::Field {base, ..} = arena.get_expr(*recv).0 else { return None };
-        let ExprRes::FieldAccess(_, slot) = self.expr_res.get(recv)? else { return None };
-        let ExprRes::Local(name) = self.expr_res.get(base)? else { return None };
-        (*name == self.fns[f.0 as usize].params.get(pi)?.0).then_some(*slot)
+impl Checker<'_> {
+    // Distinct addresses of sibling fields can be passed together to a non-retaining helper.
+    fn sibling_args(&self, (arena, sum, st): (&Arena, &SafetySummaries, &State), sc: &SCtx, id: ExprId, i: usize, j: usize) -> bool {
+        let Some(ExprRes::Fn(fid)) = self.expr_res.get(&id) else { return false };
+        let sig = &self.fns[fid.0 as usize];
+        if sig.recv.is_some() || sig.recv_enum.is_some() || sig.params.len() >= 64 || !sum.fn_stores_arg[fid.0 as usize].is_empty() { return false; }
+        let Expr::Call { args, .. } = arena.get_expr(id).0 else { return false };
+        let field = |idx| {
+            let arg: &CallArg = args.get(idx)?;
+            let ty = self.expr_ty[arg.value.0 as usize];
+            if ty == NO_TY { return None; }
+            let Ty::Ptr {inner, ..} = *self.types.get(ty) else { return None };
+            // Distinct inline addresses need not imply distinct stored pointers.
+            if super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), inner, &mut Vec::new()) { return None; }
+            let ExprRes::Local(name) = self.expr_res.get(&arg.value)? else { return None };
+            let v = sc.lookup(name)?;
+            if st.glob_alias.contains_key(&v) || st.arena_borrows.contains_key(&v) { return None; }
+            let owners = st.borrows.get(&v)?;
+            if owners.len() != 1 { return None; }
+            Some((*owners.iter().next()?, *st.independent.get(&v)?))
+        };
+        matches!((field(i), field(j)), (Some((a,m)), Some((b,n))) if a == b && m & n == 0)
     }
 
-    // A mutation through a value argument acts on its pointers.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn mutate_wrapper(&mut self, arena: &Arena, id: ExprId, f: FnId, pi: usize, key: u32, span: Span, sc: &mut SCtx, st: &mut State) {
-        if !self.is_ty(id, |t| matches!(t, Ty::Struct(_))) { return; }
-        if let Some(ExprRes::Local(n)) = self.expr_res.get(&id) && let Some(v) = sc.lookup(n) {
-            let slot = self.forwarded_slot(arena, f, pi);
-            for i in 0..st.pointers.len() {
-                let (src, field, owner) = st.pointers[i];
-                if src == v && slot.is_none_or(|k| k == field) {
-                    self.invalidate_owner(sc, st, owner, None, key, span);
-                    self.invalidate_arena_owner(st, owner, None);
+    pub(super) fn report_aliasing(&mut self, id: ExprId, groups: &[Vec<PlaceBorrow>], muts: &[Vec<PlaceBorrow>], reads: &[Vec<PlaceKey>], arena_g: &[Vec<PlaceKey>], arena_slot: &[bool], check_pairs: bool, call: Option<(&Arena, &SafetySummaries, &State)>, sc: &mut SCtx, span: Span) {
+        for i in 0..groups.len() {
+            for j in 0..groups.len() {
+                if i == j { continue; }
+                let mut hit = if check_pairs && i < j {
+                    groups[i].iter().find_map(|(r1, dn, p1, m1)| groups[j].iter().any(|(r2, _, p2, m2)| (*m1 || *m2) && r1 == r2 && paths_overlap(p1, p2)).then_some(dn.as_str()))
+                } else { None };
+                if hit.is_some() && call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j)) { hit = None; }
+                if hit.is_none() && check_pairs && !arena_g[i].is_empty() && !arena_slot[j] {
+                    hit = arena_g[i].iter().find_map(|(r1, dn, p1)| groups[j].iter().any(|(r2, _, p2, m2)| *m2 && r1 == r2 && paths_overlap(p1, p2)).then_some(dn.as_str()));
+                }
+                if hit.is_none() && !muts[j].is_empty() {
+                    hit = muts[j].iter().find_map(|(r2, dn, p2, _)| (groups[i].iter().any(|(r1, _, p1, _)| r1 == r2 && paths_overlap(p1, p2)) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j))
+                        || reads[i].iter().any(|(r1, _, p1)| r1 == r2 && paths_overlap(p1, p2))
+                        || arena_g[i].iter().any(|(r1, _, p1)| r1 == r2 && paths_overlap(p1, p2))).then_some(dn.as_str()));
+                }
+                if let Some(dn) = hit {
+                    self.emit_e132(sc, id.0, span, format!("cannot borrow '{dn}' as mutable while also borrowed in the same call"));
+                    return;
                 }
             }
         }

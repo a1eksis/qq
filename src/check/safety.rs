@@ -73,6 +73,7 @@ impl Checker<'_> {
                 let is_ref = is_escape_ty(&self.types, *pt, &mut seen) || sum.is_owning_ty(&self.types, *pt);
                 sc.params.insert(pv, is_ref);
                 if is_ref { self.track_enum_param(&sum, &mut st, pv, *pt); }
+                if matches!(self.types.struct_id_of(*pt), Some((_, true))) { st.seed_pointer_param(pv); }
                 self.check_chan_send(*pt, sig_span, &mut sc);
             }
             self.check_chan_send(ret, sig_span, &mut sc);
@@ -85,6 +86,12 @@ impl Checker<'_> {
             }
             self.fn_bodies[bi].4 = body;
         }
+    }
+
+    // A field chain reads the final place. A closed sibling must not block access through its parent.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn safety_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, ret_pos: bool, consume: bool) -> bool {
+        self.read_expr(arena, id, sum, sc, st, ret_pos, consume, false)
     }
 
     pub(super) fn safety_place(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, _fe: &mut u64) -> bool {

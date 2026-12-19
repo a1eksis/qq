@@ -21,6 +21,7 @@ mod safety_borrow;
 mod safety_defer;
 mod safety_expr;
 mod safety_field;
+mod safety_pointer;
 mod safety_stack;
 mod safety_state;
 mod safety_sum;

@@ -103,18 +103,20 @@ _shallow_close(sc *SCtx, sid uint) bool:
   else: return false
  true
 
-check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint) uses alloc mem io:
+check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=NO) uses alloc mem io:
  if vid>=st.inv_own.len || st.inv_own[vid]==NO: return
  sm=sc.sm; owner=st.inv_own[vid]
- if is_send_ty0(sm,ty): return
- // Freeing a Vec of views does not dereference the views.
- et=sm.vec_buf_elem(ty)
- if et!=NO && !sm.is_ptr(ty) && !sc.sum.is_owning_ty(sm,et): return
- if ty!=NO && sm.tys[ty].kind==K_STRUCT && _shallow_close(sc,sm.tys[ty].a): return
- // Concurrent readers and permits can mutate counters while the owner is live.
- if sm.tys[ty].kind==K_STRUCT && owner<st.flags.len && (st.flags[owner]&(FL_MOVED|FL_CLOSED))==0:
-  si=sm.structs[sm.tys[ty].a]
-  if (si.name in "RwReadGuard","SemGuard") && is_sync_mod(sm.ctx,si.module): return
+ // A scalar child still needs a live pointer to its storage.
+ if target==NO || local_root_vid(sm,target)!=NO:
+  if is_send_ty0(sm,ty): return
+  // Freeing a Vec of views does not dereference the views.
+  et=sm.vec_buf_elem(ty)
+  if et!=NO && !sm.is_ptr(ty) && !sc.sum.is_owning_ty(sm,et): return
+  if ty!=NO && sm.tys[ty].kind==K_STRUCT && _shallow_close(sc,sm.tys[ty].a): return
+  // Concurrent readers and permits can mutate counters while the owner is live.
+  if sm.tys[ty].kind==K_STRUCT && owner<st.flags.len && (st.flags[owner]&(FL_MOVED|FL_CLOSED))==0:
+   si=sm.structs[sm.tys[ty].a]
+   if (si.name in "RwReadGuard","SemGuard") && is_sync_mod(sm.ctx,si.module): return
  nm=lname(sc,vid); on=lname(sc,owner)
  msg=trust { pool.join3(&sc.sm.ctx.sp, pool.join3(&sc.sm.ctx.sp, "cleanup of '", nm, "' invalidated by mutation of '"), on, "'") }
  if sm.is_ptr(ty) && owner<st.flags.len && (st.flags[owner]&(FL_CLOSED|FL_MOVED))!=0:

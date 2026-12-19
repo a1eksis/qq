@@ -165,7 +165,7 @@ impl Checker<'_> {
                     sc.iter_owners = active;
                     self.invalidate_arena_owner(st, *bind_vid, None);
                 }
-                for (vid, path) in targets { self.close_vid(*cid, *vid, path, *span, sc, st, "close", cid.0 | (1 << 30)); }
+                for (vid, path) in targets { self.close_vid(*cid, *vid, path, *span, sc, st, "close", cid.0 | (1 << 30), None); }
             }
             Cleanup::Defer { sid, scopes, with_roots, in_trust, managed, managed_paths } => {
                 for v in managed { st.deferred.remove(v); }
@@ -334,21 +334,38 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn affect_pointers(&mut self, arena: &Arena, target: ExprId, key: u32, span: Span, sc: &mut SCtx, st: &mut State, close: Option<(ExprId, &str)>) {
-        if st.pointers.is_empty() { return; }
+    pub(super) fn affect_pointers(&mut self, arena: &Arena, target: ExprId, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, close: Option<(ExprId, &str)>) {
         let mut id = target;
-        while let Expr::Field { base, .. } = arena.get_expr(id).0 {
-            let mut roots = FxSet::default();
-            self.pointer_roots(arena, id, sc, st, &mut roots);
-            for v in roots {
-                if id == target && let Some((cid, kind)) = close { self.close_vid(cid, v, "", span, sc, st, kind, key); }
-                else {
-                    let via = if close.is_none() { self.pointer_field(arena, id, sc).map(|x| x.0) } else { None };
-                    self.invalidate_owner(sc, st, v, via, key, span);
-                    if close.is_some() { self.invalidate_arena_owner(st, v, None); }
+        loop {
+            if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) {
+                let roots = self.pointer_values(arena, id, sum, sc, st);
+                if let Some((cid, kind)) = close {
+                    let root = self.extract_var_path(arena, id, sc);
+                    let mut suffix = String::new();
+                    if id != target {
+                        let Some((_, path)) = self.extract_var_path(arena, target, sc) else { return };
+                        let Some((_, prefix)) = &root else { return };
+                        let Some(rest) = path.strip_prefix(prefix) else { return };
+                        suffix.push_str(rest);
+                    }
+                    let skip = self.pointer_borrower(arena, id, sc);
+                    let mut seen = FxSet::default();
+                    for (v, _, origin) in roots {
+                        if root.as_ref().is_some_and(|p| p.0 == v) { continue; }
+                        let mut path = origin.map_or_else(String::new, |p| p.path.clone());
+                        path.push_str(&suffix);
+                        if seen.insert((v, path.clone())) { self.close_vid(cid, v, &path, span, sc, st, kind, key, skip); }
+                    }
+                    return;
+                }
+                for (v, _, _) in roots {
+                    self.invalidate_owner(sc, st, v, self.pointer_root(arena, id, sc), key, span);
                 }
             }
+            if let Expr::Deref(inner) = arena.get_expr(id).0 { id = *inner; continue; }
+            let Expr::Field { base, .. } = arena.get_expr(id).0 else { break };
             id = *base;
+            if close.is_none() && !matches!(arena.get_expr(id).0, Expr::Field { .. }) { break; }
         }
     }
 
@@ -362,32 +379,38 @@ impl Checker<'_> {
         if let Some((vid, path)) = self.extract_var_path(arena, target, sc) {
             let nm = sc.name_of(vid).to_string();
             let tt = self.expr_ty[target.0 as usize];
+            let whole = matches!(self.expr_res.get(&target), Some(ExprRes::Local(_)));
+            // A field reached through an invalidated pointer has stale storage even
+            // when its own type contains no references.
+            if !whole && let Some(&owner) = st.invalidated.get(&vid)
+                && self.local_root_vid(arena, target, sc).is_none() {
+                let msg = format!("cleanup of '{nm}{path}' invalidated by mutation of '{}'", sc.name_of(owner));
+                self.emit_e130(sc, call_id.0, span, msg);
+                return;
+            }
             self.check_cleanup_borrow(arena, sc, st, vid, tt, call_id, span, sum);
             let is_ptr = path.is_empty() && tt != NO_TY && !sum.is_owning_ty(&self.types, tt) && (matches!(self.types.get(tt), Ty::Ptr { .. }) || super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), tt, &mut Vec::new()));
             if is_ptr {
                 if st.moved.contains(&vid) { self.emit_e123(sc, call_id, span, format!("use of moved owning value '{nm}'")); }
                 else if st.closed.contains(&vid) { self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed variable '{nm}'")); }
                 if let Some(bs) = st.borrows.get(&vid).cloned() && !bs.is_empty() {
-                    for o in bs { self.close_vid(call_id, o, "", span, sc, st, kind, key); }
+                    for o in bs {
+                        for p in self.close_paths(st, vid, o) { self.close_vid(call_id, o, &p, span, sc, st, kind, key, None); }
+                    }
                     return;
                 }
             }
-            if !path.is_empty() { self.affect_pointers(arena, target, key, span, sc, st, Some((call_id, kind))); }
-            self.close_vid(call_id, vid, &path, span, sc, st, kind, key);
+            if !path.is_empty() {
+                self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind)));
+                if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) {
+                    self.invalidate_target_arena(arena, sum, sc, st, target);
+                }
+            }
+            self.close_vid(call_id, vid, &path, span, sc, st, kind, key, None);
         } else {
             match arena.get_expr(target).0 {
-                Expr::AddrOf(inner) | Expr::Cast { inner, .. } => self.close_target(arena, call_id, *inner, span, sum, sc, st, kind),
-                Expr::Field { base, .. } if self.is_ty(target, |t| matches!(t, Ty::Ptr { .. }))
-                    && let Some(&ExprRes::FieldAccess(_, slot)) = self.expr_res.get(&target) => {
-                    self.affect_pointers(arena, target, key, span, sc, st, Some((call_id, kind)));
-                    let mark = st.pointers.len();
-                    self.pointer_value(arena, (VarId::MAX, None), *base, sum, sc, st);
-                    for i in mark..st.pointers.len() {
-                        let (_, field, owner) = st.pointers[i];
-                        if field == slot { self.close_vid(call_id, owner, "", span, sc, st, kind, key); }
-                    }
-                    st.pointers.truncate(mark);
-                }
+                Expr::AddrOf(inner) | Expr::Deref(inner) | Expr::Cast { inner, .. } => self.close_target(arena, call_id, *inner, span, sum, sc, st, kind),
+                Expr::Field { .. } => self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind))),
                 Expr::StructLit { fields, .. } => for f in fields {
                     if self.expr_ty[f.value.0 as usize] != NO_TY && contains_mut_ptr(&self.types, self.expr_ty[f.value.0 as usize], &mut Vec::new()) {
                         self.close_target(arena, call_id, f.value, span, sum, sc, st, kind);
@@ -399,7 +422,7 @@ impl Checker<'_> {
                     }
                 },
                 Expr::Call { .. } | Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. } | Expr::Catch { .. } => {
-                    for o in self.expr_owners(arena, target, sum, sc, st).0 { self.close_vid(call_id, o, "", span, sc, st, kind, key); }
+                    for o in self.expr_owners(arena, target, sum, sc, st).0 { self.close_vid(call_id, o, "", span, sc, st, kind, key, None); }
                 }
                 _ => {}
             }
@@ -407,7 +430,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn close_vid(&mut self, call_id: ExprId, vid: VarId, path: &str, span: Span, sc: &mut SCtx, st: &mut State, kind: &str, key: u32) {
+    pub(super) fn close_vid(&mut self, call_id: ExprId, vid: VarId, path: &str, span: Span, sc: &mut SCtx, st: &mut State, kind: &str, key: u32, skip: Option<VarId>) {
         let nm = sc.name_of(vid).to_string();
         if sc.cap_vids.contains(&vid) {
             self.emit_e123(sc, call_id, span, format!("cannot close captured variable '{nm}' inside closure"));
@@ -419,7 +442,7 @@ impl Checker<'_> {
         else if if kind == "free" && path.is_empty() { st.closed.contains(&vid) } else { st.is_path_closed(vid, path) } { self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed '{nm}{path}'")); }
         st.mark_path_closed(vid, path);
         if path.is_empty() && matches!(kind, "free" | "realloc") { st.freed.insert(vid); }
-        self.invalidate_owner(sc, st, vid, None, key, span);
+        self.invalidate_owner(sc, st, vid, skip, key, span);
         self.invalidate_arena_owner(st, vid, None);
     }
 }

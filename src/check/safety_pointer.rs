@@ -1,0 +1,416 @@
+use super::{fx::{FxSet, NO_TY}, safety_sum::SafetySummaries};
+use super::collect::Checker;
+use super::safety_state::{SCtx, State, VarId};
+use super::*;
+
+// Inline layouts fit in 1 GiB. Mark subrecord addresses separately from pointer leaves.
+const ADDRESS: usize = 1 << 31;
+// Only subrecord addresses need a path. Preserve it across copies and repeated projections.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Projection { off: usize, pub path: String }
+pub(super) type Origin = Option<std::rc::Rc<Projection>>;
+type Place = (VarId, usize, Origin);
+
+impl State {
+    // A join must retain the incoming address on paths that never rebind the parameter.
+    pub(super) fn seed_pointer_param(&mut self, v: VarId) { self.pointers.push((v, ADDRESS, v, None)); }
+
+    fn store_pointers(&mut self, places: &[Place], size: usize, inputs: &[Place]) {
+        // Only a definite write replaces the old facts. An alias may select either branch.
+        if let Some(&(vid, off, _)) = places.first()
+            && places.iter().all(|p| p.0 == vid && p.1 == off)
+        {
+            self.pointers.retain(|&(v, k, _, _)| v != vid || !(off..off + size).contains(&k));
+        }
+        for &(v, off, _) in places {
+            for &(owner, k, ref via) in inputs {
+                let edge = (v, off + k, owner, via.clone());
+                if !self.pointers.contains(&edge) { self.pointers.push(edge); }
+            }
+        }
+    }
+}
+
+impl Checker<'_> {
+    fn single_body<'a>(&self, arena: &'a Arena, f: FnId) -> Option<&'a Stmt> {
+        let (fid, _, req, ens, body) = self.fn_bodies.get(f.0 as usize)?;
+        if *fid != f || !req.is_empty() || !ens.is_empty() || body.len() != 1 { return None; }
+        Some(arena.get_stmt(body[0]).0)
+    }
+
+    fn actual(&self, arena: &Arena, call: ExprId, f: FnId, name: &str) -> Option<ExprId> {
+        let Expr::Call { args, .. } = arena.get_expr(call).0 else { return None };
+        let params = &self.fns[f.0 as usize].params;
+        let order = self.call_arg_order.get(&call);
+        args.iter().enumerate().find_map(|(i, arg)| {
+            let pi = order.and_then(|o| o.get(i)).copied().unwrap_or(i);
+            params.get(pi).and_then(|p| (p.0 == name).then_some(arg.value))
+        })
+    }
+
+    // Sum inline displacements only. Dereferencing a pointer starts another allocation.
+    fn pointer_path(&self, arena: &Arena, mut id: ExprId) -> (ExprId, usize) {
+        let mut off = 0;
+        while let Expr::Field { base, .. } = arena.get_expr(id).0 {
+            let Some(&ExprRes::FieldAccess(sid, slot)) = self.expr_res.get(&id) else { break };
+            off += self.types.structs[sid.0 as usize].fields[slot].offset as usize;
+            id = *base;
+            if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { break; }
+        }
+        if let Expr::Deref(v) = arena.get_expr(id).0 { id = *v; }
+        (id, off)
+    }
+
+    pub(super) fn pointer_root(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<VarId> {
+        let (root, _) = self.pointer_path(arena, id);
+        let ExprRes::Local(name) = self.expr_res.get(&root)? else { return None };
+        sc.lookup(name)
+    }
+
+    // The alias itself can still project an open sibling. A wrapper with other fields may hold a view.
+    pub(super) fn pointer_borrower(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<VarId> {
+        let mut cur = id;
+        while let Some(ExprRes::FieldAccess(sid, _)) = self.expr_res.get(&cur) {
+            if self.types.structs[sid.0 as usize].fields.len() != 1 { return None; }
+            let Expr::Field { base, .. } = arena.get_expr(cur).0 else { return None };
+            cur = *base;
+        }
+        let ExprRes::Local(name) = self.expr_res.get(&cur)? else { return None };
+        sc.lookup(name)
+    }
+
+    fn pointer_places(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Vec<Place> {
+        let (root, off) = self.pointer_path(arena, id);
+        let mut out = Vec::new();
+        if root != id && matches!(self.expr_res.get(&root), Some(ExprRes::FieldAccess(..))) {
+            for (own, _, via) in self.pointer_values(arena, root, sum, sc, st) {
+                out.push((own, off + via.as_ref().map_or(0, |p| p.off), via));
+            }
+            return out;
+        }
+        let Some(ExprRes::Local(name)) = self.expr_res.get(&root) else { return out };
+        let Some(v) = sc.lookup(name) else { return out };
+        if self.is_ty(root, |t| matches!(t, Ty::Ptr { .. })) {
+            for &(src, slot, own, ref via) in &st.pointers {
+                if src == v && slot >= ADDRESS { out.push((own, slot - ADDRESS + off, via.clone())); }
+            }
+            if out.is_empty() && let Some(owners) = st.borrows.get(&v) {
+                for &owner in owners {
+                    if owners.len() == 1 || st.pointers.iter().any(|e| e.0 == owner) { out.push((owner, off, None)); }
+                }
+            }
+        }
+        if out.is_empty() { out.push((v, off, None)); }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pointer_tail(&self, arena: &Arena, body: &[StmtId], sum: &SafetySummaries, sc: &SCtx, st: &State, call: Option<(ExprId, FnId)>, off: usize, out: &mut Vec<Place>) -> bool {
+        if call.is_some() && body.len() != 1 { return false; }
+        let Some(&s) = body.last() else { return false };
+        match arena.get_stmt(s).0 {
+            Stmt::Expr(e) | Stmt::Return(Some(e)) => self.pointer_inputs(arena, *e, sum, sc, st, call, off, out),
+            Stmt::If { then_body, elifs, else_body, .. } => {
+                let mut visit = |b: &[StmtId]| self.pointer_tail(arena, b, sum, sc, st, call, off, out);
+                let mut ok = visit(then_body) & visit(else_body);
+                for (_, _, b) in elifs { ok &= visit(b); }
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    fn projection(&self, arena: &Arena, mut cur: ExprId, base: ExprId, off: usize, via: Origin) -> Origin {
+        let mut names = Vec::new();
+        while cur != base && let Expr::Field { base, name } = arena.get_expr(cur).0 {
+            names.push(name);
+            cur = *base;
+        }
+        let mut path = via.map_or_else(String::new, |p| p.path.clone());
+        for n in names.into_iter().rev() { path.push('.'); path.push_str(n); }
+        Some(std::rc::Rc::new(Projection { off, path }))
+    }
+
+    // A getter may return the address of an inline field or a pointer held in one.
+    #[allow(clippy::too_many_arguments)]
+    fn getter(&self, arena: &Arena, call: ExprId, f: FnId, value: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut Vec<Place>) -> bool {
+        let take = matches!(arena.get_expr(value).0, Expr::AddrOf(_));
+        let field = if let Expr::AddrOf(v) = arena.get_expr(value).0 { *v } else { value };
+        if !matches!(self.expr_res.get(&field), Some(ExprRes::FieldAccess(..))) { return false; }
+        let (base, off) = self.pointer_path(arena, field);
+        let Some(ExprRes::Local(name)) = self.expr_res.get(&base) else { return false };
+        let Some(arg) = self.actual(arena, call, f, name) else { return false };
+        let ptr = self.is_ty(base, |t| matches!(t, Ty::Ptr { .. }));
+        if take && !ptr { return false; }
+        let mut input = Vec::new();
+        self.pointer_inputs(arena, arg, sum, sc, st, None, if ptr { ADDRESS } else { 0 }, &mut input);
+        for (root, k, via) in input {
+            if take {
+                let pos = k - ADDRESS + off;
+                out.push((root, ADDRESS + pos, self.projection(arena, field, base, pos, via)));
+            } else if ptr {
+                for &(src, key, owner, ref origin) in &st.pointers {
+                    if src == root && key == k - ADDRESS + off {
+                        out.push((owner, ADDRESS + origin.as_ref().map_or(0, |p| p.off), origin.clone()));
+                    }
+                }
+            } else if k == off {
+                out.push((root, ADDRESS + via.as_ref().map_or(0, |p| p.off), via));
+            }
+        }
+        true
+    }
+
+    // Collect before storing. The RHS may read the destination, e.g. n.a=Holder{n.a.p}.
+    #[allow(clippy::too_many_arguments)]
+    fn pointer_inputs(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, call: Option<(ExprId, FnId)>, off: usize, out: &mut Vec<Place>) -> bool {
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY { return false; }
+        let address = off >= ADDRESS;
+        let is_ptr = match *self.types.get(ty) {
+            Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Struct(_)) => {
+                if !address && !sum.is_owning_ty(&self.types, inner) { return true; }
+                true
+            }
+            Ty::Struct(_) if !address => false,
+            _ => return true,
+        };
+        let tail = |body: &[StmtId], out: &mut Vec<Place>| self.pointer_tail(arena, body, sum, sc, st, call, off, out);
+        match arena.get_expr(id).0 {
+            Expr::IfExpr { then_body, elifs, else_body, .. } => {
+                let mut ok = tail(then_body, out) & tail(else_body, out);
+                for (_, _, b) in elifs { ok &= tail(b, out); }
+                return ok;
+            }
+            Expr::MatchExpr { arms, .. } if call.is_none() => for a in arms { tail(&a.body, out); },
+            Expr::StructLit { fields, .. } => {
+                let Ty::Struct(sid) = *self.types.get(ty) else { return false };
+                let si = &self.types.structs[sid.0 as usize];
+                let mut ok = true;
+                for (i, f) in fields.iter().enumerate() {
+                    if !self.is_ty(f.value, |t| matches!(t, Ty::Ptr { .. } | Ty::Struct(_))) { continue; }
+                    let slot = match &f.name { Some(n) => si.field_index(n), None => Some(i) };
+                    let Some(info) = slot.and_then(|k| si.fields.get(k)) else { return false };
+                    ok &= self.pointer_inputs(arena, f.value, sum, sc, st, call, off + info.offset as usize, out);
+                }
+                return ok;
+            }
+            Expr::Ident(n) if self.is_local_expr(id) => {
+                if let Some((cid, f)) = call {
+                    let Some(arg) = self.actual(arena, cid, f, n) else { return false };
+                    out.push((arg.0, off, None));
+                    return true;
+                }
+                let Some(v) = sc.lookup(n) else { return false };
+                if address {
+                    for (root, k, via) in self.pointer_places(arena, id, sum, sc, st) { out.push((root, ADDRESS + k, via)); }
+                } else if is_ptr {
+                    let start = out.len();
+                    for &(src, k, own, ref via) in &st.pointers {
+                        if src == v && k >= ADDRESS { out.push((own, off, via.clone())); }
+                    }
+                    if start == out.len() {
+                        if sc.params.contains_key(&v) { out.push((v, off, None)); }
+                        if let Some(owners) = st.borrows.get(&v) { out.extend(owners.iter().map(|&o| (o, off, None))); }
+                    }
+                } else {
+                    for &(src, k, own, ref via) in &st.pointers {
+                        if src == v && k < ADDRESS { out.push((own, off + k, via.clone())); }
+                    }
+                }
+            }
+            _ if call.is_some() => return false,
+            Expr::AddrOf(v) => {
+                let (base, _) = self.pointer_path(arena, *v);
+                for (root, k, mut via) in self.pointer_places(arena, *v, sum, sc, st) {
+                    if base != *v {
+                        via = self.projection(arena, *v, base, k, via);
+                    }
+                    out.push((root, if address { ADDRESS + k } else { off }, via));
+                }
+            }
+            Expr::Field { .. } if address => {
+                for (owner, _, via) in self.pointer_values(arena, id, sum, sc, st) {
+                    let pos = via.as_ref().map_or(0, |p| p.off);
+                    out.push((owner, ADDRESS + pos, via));
+                }
+            }
+            Expr::Field { .. } | Expr::Deref(_) if !address => {
+                let (base, start) = self.pointer_path(arena, id);
+                let size = self.types.layout(ty).size as usize;
+                if self.is_local_expr(base) {
+                    if st.pointers.is_empty() { return true; }
+                    for (v, pos, _) in self.pointer_places(arena, id, sum, sc, st) {
+                        for &(src, k, own, ref via) in &st.pointers {
+                            if v == src && (pos..pos + size).contains(&k) { out.push((own, off + (k - pos), via.clone())); }
+                        }
+                    }
+                } else if base != id && self.is_ty(base, |t| matches!(t, Ty::Struct(_))) {
+                    let mut tmp = Vec::new();
+                    self.pointer_inputs(arena, base, sum, sc, st, None, 0, &mut tmp);
+                    for (owner, k, via) in tmp {
+                        if (start..start + size).contains(&k) { out.push((owner, off + (k - start), via)); }
+                    }
+                }
+            }
+            Expr::Call { args, .. } => {
+                let Some(ExprRes::Fn(f) | ExprRes::MethodCall {func: f, ..}) = self.expr_res.get(&id) else { return false };
+                let fm = sum.fn_ret_borrows[f.0 as usize];
+                if fm == 0 && args.len() < 64 { return true; }
+                // Resolve direct factory returns by parameter before falling back to the borrow mask.
+                let mut refs = Vec::new();
+                if matches!(self.expr_res.get(&id), Some(ExprRes::Fn(_))) && let Some(stmt) = self.single_body(arena, *f) {
+                    if address && let Stmt::Expr(v) | Stmt::Return(Some(v)) = stmt
+                        && self.getter(arena, id, *f, *v, sum, sc, st, out) { return true; }
+                    if self.pointer_tail(arena, &self.fn_bodies[f.0 as usize].4, sum, sc, st, Some((id,*f)), off, &mut refs) {
+                        self.resolve_inputs(arena, sum, sc, st, &refs, out);
+                        return true;
+                    }
+                    refs.clear();
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let pi = self.call_arg_order.get(&id).and_then(|o| o.get(i).copied()).unwrap_or(i);
+                    if pi < 63 && fm & (1 << (pi+1)) == 0 { continue; }
+                    let at = self.expr_ty[arg.value.0 as usize];
+                    if ty == at { refs.push((arg.value.0, off, None)); }
+                    else if let Ty::Struct(sid) = self.types.get(ty) && self.is_ty(arg.value, |t| matches!(t, Ty::Ptr { .. })) {
+                        for f in &self.types.structs[sid.0 as usize].fields {
+                            if f.ty == at { refs.push((arg.value.0, off + f.offset as usize, None)); }
+                        }
+                    }
+                }
+                self.resolve_inputs(arena, sum, sc, st, &refs, out);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // A factory may repeat an argument in many fields or branches. Evaluate its expression once.
+    fn resolve_inputs(&self, arena: &Arena, sum: &SafetySummaries, sc: &SCtx, st: &State, refs: &[Place], out: &mut Vec<Place>) {
+        for (i, &(arg, off, _)) in refs.iter().enumerate() {
+            if refs[..i].iter().any(|p| p.0 == arg) { continue; }
+            if off >= ADDRESS {
+                self.pointer_inputs(arena, ExprId(arg), sum, sc, st, None, off, out);
+                continue;
+            }
+            let start = out.len();
+            self.pointer_inputs(arena, ExprId(arg), sum, sc, st, None, 0, out);
+            for j in start..out.len() {
+                let (owner, k, via) = out[j].clone();
+                out[j].1 += off;
+                for &(other, pos, _) in &refs[i+1..] {
+                    if other == arg && pos != off { out.push((owner, pos + k, via.clone())); }
+                }
+            }
+        }
+    }
+
+    pub(super) fn bind_checked_value(&self, arena: &Arena, vid: VarId, value: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
+        self.bind_globals(arena, vid, value, sc, st);
+        if let Some(ExprRes::Local(n)) = self.expr_res.get(&value) && sc.lookup(n) == Some(vid) { return; }
+        let ty = self.expr_ty[value.0 as usize];
+        if ty == NO_TY { return; }
+        let off = match *self.types.get(ty) {
+            Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Struct(_)) => ADDRESS,
+            Ty::Struct(_) => 0,
+            _ => return,
+        };
+        let mut input = Vec::new();
+        self.pointer_inputs(arena, value, sum, sc, st, None, off, &mut input);
+        if off == ADDRESS && matches!(arena.get_expr(value).0, Expr::Call { .. }) {
+            for &(owner, _, _) in &input {
+                if owner != vid { st.borrows.entry(vid).or_default().insert(owner); }
+            }
+        }
+        st.store_pointers(&[(vid, 0, None)], usize::MAX, &input);
+    }
+
+    fn pointer_target(&self, arena: &Arena, id: ExprId) -> bool {
+        if matches!(arena.get_expr(id).0, Expr::Deref(_)) { return self.is_ty(id, |t| matches!(t, Ty::Struct(_))); }
+        matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..)))
+            && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Struct(_)))
+    }
+
+    pub(super) fn write_pointer(&self, arena: &Arena, target: ExprId, val: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
+        if !self.pointer_target(arena, target) { return; }
+        let places = self.pointer_places(arena, target, sum, sc, st);
+        if places.is_empty() { return; }
+        let mut input = Vec::new();
+        self.pointer_inputs(arena, val, sum, sc, st, None, 0, &mut input);
+        st.store_pointers(&places, self.types.layout(self.expr_ty[target.0 as usize]).size as usize, &input);
+    }
+
+    // A setter with a single assignment writes the projected field in the caller.
+    pub(super) fn apply_setter(&self, arena: &Arena, id: ExprId, f: FnId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
+        let Some(Stmt::Assign { target, op: AssignOp::Set, value }) = self.single_body(arena, f) else { return };
+        if !self.pointer_target(arena, *target) { return; }
+        let (base, off) = self.pointer_path(arena, *target);
+        let Some(ExprRes::Local(name)) = self.expr_res.get(&base) else { return };
+        if !self.is_ty(base, |t| matches!(t, Ty::Ptr { .. })) { return; }
+        let Some(arg) = self.actual(arena, id, f, name) else { return };
+        let dest = if let Expr::AddrOf(e) = arena.get_expr(arg).0 { *e } else { arg };
+        let mut places = self.pointer_places(arena, dest, sum, sc, st);
+        if places.is_empty() { return; }
+        for p in &mut places { p.1 += off; }
+        let mut refs = Vec::new();
+        if self.pointer_inputs(arena, *value, sum, sc, st, Some((id, f)), 0, &mut refs) {
+            let mut input = Vec::new();
+            self.resolve_inputs(arena, sum, sc, st, &refs, &mut input);
+            st.store_pointers(&places, self.types.layout(self.expr_ty[target.0 as usize]).size as usize, &input);
+        }
+    }
+
+    pub(super) fn pointer_values(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Vec<Place> {
+        let mut input = Vec::new();
+        if let Some(ExprRes::Local(name)) = self.expr_res.get(&id) {
+            // A dependency alone can point into a different layout, e.g. a slot in a channel.
+            if let Some(v) = sc.lookup(name) {
+                for &(src, k, own, ref via) in &st.pointers {
+                    if src == v && k >= ADDRESS && own != v { input.push((own, 0, via.clone())); }
+                }
+            }
+        } else if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) {
+            self.pointer_inputs(arena, id, sum, sc, st, None, 0, &mut input);
+        }
+        input
+    }
+
+    pub(super) fn pointer_roots(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
+        for (owner, _, _) in self.pointer_values(arena, id, sum, sc, st) { out.insert(owner); }
+    }
+
+    pub(super) fn close_paths(&self, st: &State, v: VarId, owner: VarId) -> FxSet<String> {
+        let mut paths = FxSet::default();
+        for &(src, k, root, ref via) in &st.pointers {
+            if src != v || k < ADDRESS || root != owner { continue; }
+            let path = via.as_ref().map_or_else(String::new, |p| p.path.clone());
+            paths.insert(path);
+        }
+        if paths.is_empty() { paths.insert(String::new()); }
+        paths
+    }
+
+    fn forwarded_slot(&self, arena: &Arena, f: FnId, pi: usize) -> Option<usize> {
+        let (Stmt::Expr(call) | Stmt::Return(Some(call))) = self.single_body(arena, f)? else { return None };
+        let ExprRes::MethodCall {recv, func} = self.expr_res.get(call)? else { return None };
+        if !self.fns[func.0 as usize].params.is_empty() || !self.is_ty(*recv, |t| matches!(t, Ty::Ptr { .. })) { return None; }
+        let (base, off) = self.pointer_path(arena, *recv);
+        let ExprRes::Local(name) = self.expr_res.get(&base)? else { return None };
+        (*name == self.fns[f.0 as usize].params.get(pi)?.0).then_some(off)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mutate_wrapper(&mut self, arena: &Arena, id: ExprId, f: FnId, pi: usize, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        if !self.is_ty(id, |t| matches!(t, Ty::Struct(_))) { return; }
+        let mut input = Vec::new();
+        self.pointer_inputs(arena, id, sum, sc, st, None, 0, &mut input);
+        let slot = self.forwarded_slot(arena, f, pi);
+        for (owner, field, _) in input {
+            if slot.is_none_or(|k| k == field) {
+                self.invalidate_owner(sc, st, owner, None, key, span);
+                self.invalidate_arena_owner(st, owner, None);
+            }
+        }
+    }
+}

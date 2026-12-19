@@ -127,37 +127,53 @@ Vec<T>.retain(pred Fn(const *T) bool) uses alloc:
 Vec<T>._swap(i,j uint):
  if i==j||T.size==0: return
  trust:
-  pi=((ptr as uint)+i*T.size) as *byte; pj=((ptr as uint)+j*T.size) as *byte
+  pi=(ptr+i*T.size) as *byte; pj=(ptr+j*T.size) as *byte
   if T.size<=64:
    tmp byte[64]
-   memcpy(tmp.ptr,pi as const *byte,T.size); memcpy(pi,pj as const *byte,T.size); memcpy(pj,tmp.ptr as const *byte,T.size)
+   memcpy(tmp.ptr,pi,T.size); memcpy(pi,pj,T.size); memcpy(pj,tmp.ptr,T.size)
   else:
    for k..T.size { b=pi[k]; pi[k]=pj[k]; pj[k]=b }
 
-Vec<T>._sift(start,n uint,cmp Fn(const *T,const *T) int):
- root=start
+// Reverse a descending run or try up to two insertions before building a heap.
+Vec<T>._sort_runs(cmp Fn(const *T,const *T) int) bool:
  trust:
-  base=ptr as uint
-  while root*2+1<n:
-   ch=root*2+1
-   if ch+1<n&&cmp((base+ch*T.size) as const *T,(base+(ch+1)*T.size) as const *T)<0: ch++
-   if cmp((base+root*T.size) as const *T,(base+ch*T.size) as const *T)<0 { _swap(root,ch); root=ch }
-   else: break
-
-/// Sorts elements in place in O(n log n) worst-case time (zero allocation).
-Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
- if len<=1: return
- if len<=24:
-  trust:
-   base=ptr as uint
+  p=ptr as const *T
+  if len>32&&cmp(p,p+(len-1)*T.size)>0:
    for i in 1..len:
-    j=i
-    while j>0&&cmp((base+(j-1)*T.size) as const *T,(base+j*T.size) as const *T)>0 { _swap(j-1,j); j-- }
-  return
- i=len/2
- while i>0 { i--; _sift(i,len,cmp) }
- end=len
- while end>1 { end--; _swap(0,end); _sift(0,end,cmp) }
+    if cmp(p+(i-1)*T.size,p+i*T.size)<0: return false
+   for j..(len>>1): _swap(j,len-1-j)
+   return true
+  budget=if len<=32: len else: 2
+  for i in 1..len:
+   src=p+i*T.size; j=i
+   while j>0&&cmp(p+(j-1)*T.size,src)>0: j--
+   if j==i: continue
+   if budget==0: return false
+   budget--
+   if T.size<=128&&len>8:
+    // qq memcpy handles overlaps. Shift the ordered run without dropping any owners.
+    tmp byte[128]; dst=ptr+j*T.size
+    memcpy(tmp.ptr,src,T.size)
+    memcpy(dst+T.size,dst,(i-j)*T.size)
+    memcpy(dst,tmp.ptr,T.size)
+   else: for k in j..i: _swap(i,k)
+ true
+
+/// In-place O(n log n) worst-case sort with bounded scratch and no allocation.
+Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
+ if len<=1||T.size==0||_sort_runs(cmp): return
+ i=len>>1; end=len
+ trust:
+  p=ptr as const *T
+  while end>1:
+   if i>0: i--
+   else { end--; _swap(0,end) }
+   root=i
+   while root<(end>>1):
+    ch=root*2+1
+    if ch+1<end&&cmp(p+ch*T.size,p+(ch+1)*T.size)<0: ch++
+    if cmp(p+root*T.size,p+ch*T.size)>=0: break
+    _swap(root,ch); root=ch
 
 test "generic Vec<uint> and Vec<byte>":
  v=new<uint>()
@@ -224,3 +240,24 @@ test "Vec transfers removed owners and closes discarded ones once":
  v.push(_Probe{p 32}); v.push(_Probe{p 64})
  v.retain(|x| x.n==64); assert(n==63)
  v.close(); assert(n==127)
+
+// A copied byte block must never become an extra owner of a record.
+struct _SortOwner: drops,key uint, tail byte[113]
+_SortOwner.close() uses mem: (drops as *uint)[key]++
+
+test "Vec sort preserves owners through insertion, heap and reverse":
+ sum=0; small=new<_Probe>()
+ for i in [2,3,4,5,6,7,8,9,1]: small.push(_Probe{(&sum) as uint i})
+ small.sort_by(|x,y| (x.n as int)-(y.n as int))
+ for i..9: assert(small[i].n==i+1)
+ assert(sum==0); small.close(); assert(sum==45)
+ for n in [0,1,2,7,8,9,31,32,33,49]:
+  drops uint[49]; p=drops.ptr as uint; v=with_cap<_SortOwner>(n)
+  for i..n:
+   k=(i*17)%n; x=_SortOwner{drops=p key=k}; x.tail[112]=k as byte; v.push(x)
+  v.sort_by(|a,b| (a.key as int)-(b.key as int))
+  for i..n: assert(v[i].key==i&&v[i].tail[112]==i as byte)
+  v.sort_by(|a,b| (b.key as int)-(a.key as int))
+  for i..n: assert(v[i].key==n-1-i&&drops[i]==0)
+  v.close()
+  for i..n: assert(drops[i]==1)

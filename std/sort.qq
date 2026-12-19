@@ -416,26 +416,26 @@ sort_i64(a *int,n uint) uses mem:
 slice_u64(s []uint): if s.len>1: trust { sort_u64(s.ptr,s.len) }
 slice_i64(s []int): if s.len>1: trust { sort_i64(s.ptr,s.len) }
 
-/// In-place worst-case `O(n log n)` generic heapsort using comparator `cmp(a, b) < 0`.
+/// In-place worst-case O(n log n) generic sort using cmp(a,b) < 0.
 sort_by<T>(s []T,cmp fn(T,T) int):
- n=s.len
- if n<=1: return
- i=n>>1
- while i>0:
-  i--; r=i
-  while true:
-   c=r*2+1
-   if c>=n: break
-   if c+1<n&&cmp(s[c],s[c+1])<0: c++
-   if cmp(s[r],s[c])>=0: break
-   t=s[r]; s[r]=s[c]; s[c]=t; r=c
- e=n
+ n=s.len; if n<=1||T.size==0: return
+ i=1
+ if n>32&&cmp(s[0],s[n-1])>0:
+  while i<n&&cmp(s[i-1],s[i])>=0: i++
+  if i==n: for j..(n>>1) { t=s[j]; s[j]=s[n-1-j]; s[n-1-j]=t }
+ else:
+  budget=if n<=32: n else: 3
+  while i<n&&budget>0:
+   j=i; while j>0&&cmp(s[j-1],s[j])>0 { t=s[j]; s[j]=s[j-1]; s[j-1]=t; j-- }
+   if j<i: budget--
+   i++
+ if i==n: return
+ i=n>>1; e=n
  while e>1:
-  e--; t=s[0]; s[0]=s[e]; s[e]=t; r=0
-  while true:
-   c=r*2+1
-   if c>=e: break
-   if c+1<e&&cmp(s[c],s[c+1])<0: c++
+  if i>0: i-- else { e--; t=s[0]; s[0]=s[e]; s[e]=t }
+  r=i
+  while r<(e>>1):
+   c=r*2+1; if c+1<e&&cmp(s[c],s[c+1])<0: c++
    if cmp(s[r],s[c])>=0: break
    t=s[r]; s[r]=s[c]; s[c]=t; r=c
 
@@ -494,4 +494,7 @@ test "sort i64, sort_by, bsearch, lower/upper_bound":
  d int[6] = [3,-1,7,3,0,-9]
  sort_by(d[..],_cmp_desc)
  assert(d[0]==7&&d[1]==3&&d[2]==3&&d[3]==0&&d[4]==-1&&d[5]==-9)
- sort_by(d[..0],_cmp_desc); sort_by(d[..1],_cmp_desc)
+ for n in [0,1,31,32,33,63,64,65]:
+  a int[65]; for i..n: a[i]=(if n==63: i elif n==64: n-1-i else: (i*7)%n) as int
+  sort_by(a[..n],_cmp_desc)
+  for i..n: assert(a[i]==(n-1-i) as int)

@@ -16,7 +16,7 @@ pub(super) struct SafetySummaries {
     pub fn_mutates_self: Vec<bool>,
     pub fn_ret_borrows: Vec<u64>,
     pub fn_ret_arena: Vec<u64>,
-    pub fn_stores_arg: Vec<StoreMat>,
+    pub fn_stores_arg: Vec<Box<[u64]>>,
     pub fn_stores_global: Vec<u64>,
     pub fn_closes_arg: Vec<u64>,
     pub fn_mutates_param: Vec<u64>,
@@ -27,7 +27,7 @@ pub(super) struct SafetySummaries {
 }
 
 impl SafetySummaries {
-    #[inline] pub(super) fn stores_into(&self, fid: FnId, dst: usize, src: usize) -> bool { dst >= 64 || src >= 64 || (self.fn_stores_arg[fid.0 as usize][dst] & (1u64 << src)) != 0 }
+    #[inline] pub(super) fn stores_into(&self, fid: FnId, dst: usize, src: usize) -> bool { dst >= 64 || src >= 64 || self.fn_stores_arg[fid.0 as usize].get(dst).is_some_and(|row| row & (1u64 << src) != 0) }
     #[inline] pub(super) fn stores_to_global(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_stores_global[fid.0 as usize] & (1u64 << slot)) != 0 }
     #[inline] pub(super) fn closes_slot(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_closes_arg[fid.0 as usize] & (1u64 << slot)) != 0 }
     #[inline] pub(super) fn mutates_slot(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_mutates_param[fid.0 as usize] & (1u64 << slot)) != 0 }
@@ -45,6 +45,17 @@ fn ty_has_ar(types: &TypeArena, has_ar: &[bool], ty: TyId) -> bool {
 }
 
 impl Checker<'_> {
+    pub(super) fn is_global_place(&self, arena: &Arena, mut id: ExprId) -> bool {
+        loop {
+            if matches!(self.expr_res.get(&id), Some(ExprRes::Global(_) | ExprRes::Capture(..))) { return true; }
+            match arena.get_expr(id).0 {
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::AddrOf(base) | Expr::Cast { inner: base, .. } => id = *base,
+                Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } => return self.is_global_place(arena, *lhs) || self.is_global_place(arena, *rhs),
+                _ => return false,
+            }
+        }
+    }
+
     pub(super) fn propagate_type_flags(&self, owning: &mut [bool]) -> (Vec<bool>, Vec<bool>) {
         let mut is_ar = vec![false; self.types.structs.len()];
         let mut has_ar = vec![false; owning.len()];
@@ -320,7 +331,7 @@ impl Checker<'_> {
     pub(super) fn check_const_method_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, func: FnId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, is_close: bool) {
         if sc.in_trust || sc.fn_has_mem || !self.is_const_recv(arena, recv) { return; }
         let mutates = is_close || sum.fn_mutates_self[func.0 as usize] || sum.mutates_slot(func, 0) || sum.closes_slot(func, 0)
-            || sum.stores_to_global(func, 0) || (1..64).any(|d| sum.stores_into(func, d, 0));
+            || sum.stores_to_global(func, 0) || sum.fn_stores_arg[func.0 as usize].iter().skip(1).any(|row| row & 1 != 0);
         if mutates {
             let nm = self.fns[func.0 as usize].name.clone();
             self.emit_e114(sc, id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));

@@ -1,0 +1,83 @@
+/// Interprocedural stores. Each destination row is a bitset of source parameters, including self at bit 0.
+import ast.*; import tys.*
+struct Span: start,n uint
+struct Table: spans Vec<Span>, rows Vec<uint>
+
+new(n uint) Table uses alloc:
+ v=vec.with_cap<Span>(n)
+ for i..n: v.push(Span{})
+ Table{v vec.new<uint>()}
+
+Table.close() uses alloc { spans.close(); rows.close() }
+Table.has(fid uint) bool: spans[fid].n!=0
+
+Table.contains(fid,dst,src uint) bool:
+ if dst>=64 || src>=64: return true
+ r=spans[fid]
+ dst<r.n && (rows[r.start+dst]&(1<<src))!=0
+
+// Most functions have no stores. Keep only the prefix through the last nonempty row.
+Table.update(fid uint,v []uint) bool uses alloc:
+ r=spans[fid]
+ if v.len>r.n:
+  spans[fid]=Span{rows.len v.len}
+  rows.reserve(v.len)
+  for i..v.len: rows.push(v[i])
+  return true
+ changed=v.len!=r.n
+ if changed: spans[fid].n=v.len
+ for i..v.len:
+  if rows[r.start+i]!=v[i] { rows[r.start+i]=v[i]; changed=true }
+ changed
+
+// A nonconvergent analysis shares one conservative result across all functions.
+Table.unknown() uses alloc:
+ rows.clear()
+ for i..64: rows.push(~0)
+ for i..spans.len: spans[i]=Span{0 64}
+
+expand(fl *safety_sum.FlowCtx, dm, vm uint):
+ if dm==0 || vm==0: return
+ fl.store_n max=64-clz(dm)
+ while dm!=0 { i=ctz(dm); dm&=dm-1; fl.store[i]|=vm }
+
+// Slot zero is self. Share the last bit on very wide calls.
+slot(pi uint) uint: if pi<63: pi+1 else: 63
+
+// Ignore writes to an inline copy unless it contains external mutable storage.
+external(sm *Sema,id uint) bool uses alloc:
+ while true:
+  ex=&sm.ctx.exprs[id]; k=ex.kind
+  if k in EK_ADDROF,EK_TRY { id=ex.a; continue }
+  if k==EK_CAST:
+   inner=ex.b; ty=sm.einfo[id].ty
+   if ty!=NO && safety_arena.has_ext_mut_ptr0(sm,ty): return true
+   id=inner; continue
+  if k in EK_FIELD,EK_INDEX:
+   ty=sm.einfo[ex.a].ty
+   if ty!=NO && (sm.tys[ty].kind in K_STRUCT,K_ARRAY) { id=ex.a; continue }
+  if k!=EK_IDENT || sm.einfo[id].rk!=RK_LOCAL: return true
+  ty=sm.einfo[id].ty
+  if ty==NO: return true
+  if sm.tys[ty].kind==K_PTR: return !sm.tys[ty].flag
+  return safety_arena.has_ext_mut_ptr0(sm,ty)
+ true
+
+propagate(fl *safety_sum.FlowCtx,fid uint,slots *uint,writable,gdst,hi_all uint):
+ span=fl.sum.stores.spans[fid]
+ for d..span.n:
+  bit=1<<d
+  if ((gdst|writable)&bit)==0: continue
+  row=fl.sum.stores.rows[span.start+d]
+  values=0
+  while row!=0:
+   s=ctz(row); row&=row-1
+   values|=trust { slots[s] }
+  if (gdst&bit)!=0: fl.glob|=values
+  if (writable&bit)!=0: expand(fl,trust { slots[d] },values)
+ if hi_all!=0:
+  any=hi_all
+  for k..64: any|=trust { slots[k] }
+  expand(fl,any,any)
+  fl.glob|=hi_all; fl.mut_p|=hi_all; fl.backing_m|=hi_all
+  if !fl.in_arena_trust: fl.ar_m|=hi_all

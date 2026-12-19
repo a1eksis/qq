@@ -365,3 +365,43 @@ f(e *E):
 """, selfhost_strict=True,
     ),
 ]
+
+# Slot zero belongs to the receiver. Exercise both ends of the store matrix, including bit 63.
+for width in (16, 63):
+    padding = "".join(f"a{i}," for i in range(width - 3)) + "z uint"
+    values = ",".join(map(str, range(width - 2)))
+    for dst_last in (False, True):
+        params = f"v *uint,{padding},out *Row" if dst_last else f"out *Row,{padding},v *uint"
+        args = f"x,{values},out" if dst_last else f"out,{values},x"
+        for action, body, want in (("read", "_=v", "pass"), ("store", "out.p=v", "err:E122")):
+            CASES.append(Case(
+                f"wide_{action}_{width}_{'last' if dst_last else 'first'}", "temporal", "check", want,
+                f"""struct Row: p *uint
+take({params}): {body}
+relay(out *Row,x *uint): take({args})
+probe(out *Row) {{ x=1; relay(out,&x) }}
+""", selfhost_strict=True,
+            ))
+
+for width in (16, 63, 64):
+    pad = "".join(f"n{i} uint," for i in range(width - 1))
+    args = "0," * (width - 1)
+    middle = "".join(f"n{i} uint," for i in range(width - 2))
+    for kind, ref, expected in (("copy", "", "pass"), ("ptr", "*", "err:E114")):
+        CASES.append(Case(
+            f"wide_{kind}_{width}", "temporal", "check", expected,
+            f"""struct S: text str
+S.set(v str): text=v
+S.forward({pad}x {ref}S): x.set(text)
+probe(s const *S,x {ref}S): s.forward({args}x)
+""", selfhost_strict=True,
+        ))
+    CASES.append(Case(
+        f"wide_global_{width}", "temporal", "check", "err:E122",
+        f"""struct Row: p ?*uint
+mut saved Row
+take(v *uint,{middle}out *Row): out.p=v
+relay(v *uint) uses mem: take(v,{args[2:]}&saved)
+probe() uses mem {{ x=1; relay(&x) }}
+""", selfhost_strict=True,
+    ))

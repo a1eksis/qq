@@ -5,7 +5,7 @@ use super::safety_util::*;
 use super::*;
 
 struct FlowCtx<'a> {
-    rb: &'a [u64], ra: &'a [u64], sm: &'a [StoreMat], sg: &'a [u64], cl: &'a [u64], clp: &'a [u64], mp: &'a [u64], am: &'a [u64], bm: &'a [u64],
+    rb: &'a [u64], ra: &'a [u64], sm: &'a [Box<[u64]>], sg: &'a [u64], cl: &'a [u64], clp: &'a [u64], mp: &'a [u64], am: &'a [u64], bm: &'a [u64],
     is_ar: &'a [bool], has_ar: &'a [bool], fg: &'a FxMap<TyId, u64>,
     env: FxMap<String, (u64, u64)>, direct: FxMap<String, u64>, all_params: u64,
     has_alloc: bool, in_trust: bool, in_arena_trust: bool,
@@ -38,15 +38,10 @@ impl Checker<'_> {
         }
         let (is_ar, has_ar) = self.propagate_type_flags(&mut owning);
         let nf = self.fns.len();
-        let mut tmp = SafetySummaries {
-            owning, is_ar, has_ar, fn_mutates_self: vec![false; nf],
-            fn_ret_borrows: vec![0; nf], fn_ret_arena: vec![0; nf],
-            fn_stores_arg: vec![[0; 64]; nf], fn_stores_global: vec![0; nf],
-            fn_closes_arg: vec![0; nf], fn_mutates_param: vec![0; nf], fn_arena_mut: vec![0; nf], fn_backing_mut: vec![0; nf], iface_summary: FxMap::default(), fnptr_glob: FxMap::default(),
-        };
+        let mut backing = vec![0; nf];
         let mut seen = Vec::new();
         let esc_ret: Vec<bool> = self.fns.iter().map(|s| { seen.clear(); is_escape_ty(&self.types, s.ret, &mut seen) }).collect();
-        let (mut ret_b, mut ret_a, mut st_m) = (vec![0u64; nf], vec![0u64; nf], vec![[0u64; 64]; nf]);
+        let (mut ret_b, mut ret_a, mut st_m) = (vec![0u64; nf], vec![0u64; nf], vec![Box::<[u64]>::default(); nf]);
         let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);
         let (mut conv_f, mut fg_dirty, mut fg_map) = (false, true, FxMap::default());
         for _ in 0..64 {
@@ -54,29 +49,43 @@ impl Checker<'_> {
             let mut ch = false;
             for (fid, _, _, _, body) in &self.fn_bodies {
                 let fi = fid.0 as usize;
-                let (m, ma, sm, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, &ret_b, &ret_a, &st_m, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &tmp.fn_backing_mut, &tmp.is_ar, &tmp.has_ar, &fg_map, &mut seen);
+                let (m, ma, sm, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, &ret_b, &ret_a, &st_m, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &mut seen);
                 let (rm, ra) = if esc_ret[fi] { (m, ma) } else { (0, 0) };
-                if rm != ret_b[fi] || ra != ret_a[fi] || sm != st_m[fi] || sg != st_g[fi] || cl != cl_a[fi] || cp != cl_p[fi] || mp != mp_a[fi] || am != am_a[fi] || bm != tmp.fn_backing_mut[fi] {
-                    tmp.fn_backing_mut[fi] = bm;
+                // The scratch matrix always has 64 rows. Most final summaries need none.
+                let n = sm.iter().rposition(|r| *r != 0).map_or(0, |i| i + 1);
+                let stored = sm[..n] != *st_m[fi];
+                if rm != ret_b[fi] || ra != ret_a[fi] || stored || sg != st_g[fi] || cl != cl_a[fi] || cp != cl_p[fi] || mp != mp_a[fi] || am != am_a[fi] || bm != backing[fi] {
+                    backing[fi] = bm;
                     fg_dirty |= sg != st_g[fi];
-                    (ret_b[fi], ret_a[fi], st_m[fi], st_g[fi], cl_a[fi], cl_p[fi], mp_a[fi], am_a[fi], ch) = (rm, ra, sm, sg, cl, cp, mp, am, true);
+                    if stored { st_m[fi] = Box::from(&sm[..n]); }
+                    (ret_b[fi], ret_a[fi], st_g[fi], cl_a[fi], cl_p[fi], mp_a[fi], am_a[fi], ch) = (rm, ra, sg, cl, cp, mp, am, true);
                 }
             }
             if !ch { conv_f = true; break; }
         }
-        if !conv_f { tmp.fn_backing_mut.fill(u64::MAX); for fi in 0..nf { (ret_b[fi], ret_a[fi], st_m[fi], st_g[fi], cl_a[fi], cl_p[fi], mp_a[fi], am_a[fi]) = (u64::MAX, 0, [u64::MAX; 64], u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX); } fg_map = self.compute_fnptr_glob(&st_g); }
-        tmp.iface_summary = self.compute_iface_summaries(&cl_a, &st_g);
-        tmp.fnptr_glob = fg_map;
-        let mut_self: Vec<bool> = (0..nf).map(|fi| (self.fns[fi].recv.is_some() || self.fns[fi].recv_enum.is_some()) && (mp_a[fi] & 1 != 0)).collect();
-        (tmp.fn_mutates_self, tmp.fn_ret_borrows, tmp.fn_ret_arena, tmp.fn_stores_arg, tmp.fn_stores_global, tmp.fn_closes_arg, tmp.fn_mutates_param, tmp.fn_arena_mut) = (mut_self, ret_b, ret_a, st_m, st_g, cl_a, mp_a, am_a);
-        tmp
+        if !conv_f {
+            for v in [&mut backing, &mut ret_b, &mut st_g, &mut cl_a, &mut mp_a, &mut am_a] { v.fill(u64::MAX); }
+            ret_a.fill(0);
+            st_m.fill(Box::new([u64::MAX; 64]));
+            fg_map = self.compute_fnptr_glob(&st_g);
+        }
+        let iface_summary = self.compute_iface_summaries(&cl_a, &st_g);
+        let mut_self = self.fns.iter().zip(&mp_a).map(|(s, &m)| (s.recv.is_some() || s.recv_enum.is_some()) && m & 1 != 0).collect();
+        SafetySummaries {
+            owning, is_ar, has_ar, fn_mutates_self: mut_self, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
+            fn_stores_arg: st_m, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_mutates_param: mp_a,
+            fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_glob: fg_map,
+        }
     }
 
     fn loop_flow(&self, fl: &mut FlowCtx<'_>, mut step: impl FnMut(&mut FlowCtx<'_>)) {
         for _ in 0..8 {
-            let prev = (fl.env.clone(), fl.direct.clone(), fl.ret, fl.ret_a, fl.store, fl.glob, fl.close, fl.close_p, fl.ret_close, fl.mut_p, fl.ar_m, fl.backing_m);
+            let env = fl.env.clone();
+            let direct = fl.direct.clone();
+            let values = |f: &FlowCtx<'_>| (f.ret, f.ret_a, f.store, f.glob, f.close, f.close_p, f.ret_close, f.mut_p, f.ar_m, f.backing_m);
+            let before = values(fl);
             step(fl);
-            if prev == (fl.env.clone(), fl.direct.clone(), fl.ret, fl.ret_a, fl.store, fl.glob, fl.close, fl.close_p, fl.ret_close, fl.mut_p, fl.ar_m, fl.backing_m) { return; }
+            if before == values(fl) && env == fl.env && direct == fl.direct { return; }
         }
         for v in fl.env.values_mut() { *v = (fl.all_params, 0); }
         fl.ret |= fl.all_params; fl.ret_a = 0;
@@ -84,14 +93,14 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn compute_fn_flow(&self, arena: &Arena, fi: usize, body: &[StmtId], rb: &[u64], ra: &[u64], sm: &[StoreMat], sg: &[u64], cl: &[u64], clp: &[u64], mp: &[u64], am: &[u64], bm: &[u64], is_ar: &[bool], has_ar: &[bool], fg: &FxMap<TyId, u64>, seen: &mut Vec<TyId>) -> (u64, u64, StoreMat, u64, u64, u64, u64, u64, u64) {
+    fn compute_fn_flow(&self, arena: &Arena, fi: usize, body: &[StmtId], rb: &[u64], ra: &[u64], sm: &[Box<[u64]>], sg: &[u64], cl: &[u64], clp: &[u64], mp: &[u64], am: &[u64], bm: &[u64], is_ar: &[bool], has_ar: &[bool], fg: &FxMap<TyId, u64>, seen: &mut Vec<TyId>) -> (u64, u64, StoreMat, u64, u64, u64, u64, u64, u64) {
         let (mut env, mut direct, mut all_params) = (FxMap::default(), FxMap::default(), 0u64);
         let sig = &self.fns[fi];
         let has_r = sig.recv.is_some() || sig.recv_enum.is_some();
         if has_r { env.insert("self".into(), (1, 0)); direct.insert("self".into(), 1); all_params |= 1; }
         for (i, (pn, pt, _)) in sig.params.iter().enumerate() {
-            if i >= 63 { all_params = u64::MAX; break; }
-            let bit = 1u64 << (i + 1);
+            // Slot 0 is self. Very wide calls share the last slot conservatively.
+            let bit = 1u64 << (i + 1).min(63);
             seen.clear();
             if is_escape_ty(&self.types, *pt, seen) { env.insert(pn.clone(), (bit, 0)); all_params |= bit; }
             if matches!(self.types.get(*pt), Ty::Ptr { .. }) || { seen.clear(); contains_mut_ptr(&self.types, *pt, seen) } {
@@ -104,17 +113,6 @@ impl Checker<'_> {
         let mut fl = FlowCtx { rb, ra, sm, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct, all_params, has_alloc, in_trust: false, in_arena_trust: false, ret: 0, ret_a: 0, store: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0, mut_p: ic, ar_m: init_am, backing_m: 0 };
         self.stmts_flow(arena, body, &mut fl, true);
         (fl.ret, fl.ret_a, fl.store, fl.glob, fl.close | fl.ret_close, fl.close_p, fl.mut_p, fl.ar_m, fl.backing_m)
-    }
-
-    fn is_global_place(&self, arena: &Arena, mut id: ExprId) -> bool {
-        loop {
-            if matches!(self.expr_res.get(&id), Some(ExprRes::Global(_) | ExprRes::Capture(..))) { return true; }
-            match arena.get_expr(id).0 {
-                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::AddrOf(base) | Expr::Cast { inner: base, .. } => id = *base,
-                Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } => return self.is_global_place(arena, *lhs) || self.is_global_place(arena, *rhs),
-                _ => return false,
-            }
-        }
     }
 
     #[inline] fn direct_mask(&self, arena: &Arena, id: ExprId, fl: &FlowCtx<'_>) -> u64 { self.direct_mask_ext(arena, id, &fl.direct, &fl.env, fl.rb, false, 0) }
@@ -466,23 +464,25 @@ impl Checker<'_> {
             let au = am.0 | am.1;
             let ad = self.dst_slot_mask(arena, a.value, au);
             let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
-            if pi < 63 { slots[pi + 1] |= au; dst_slots[pi + 1] |= ad; if self.is_global_place(arena, a.value) { glob_dst |= 1u64 << (pi + 1); } } else { hi_all |= au; }
-            if pi < 63 {
-                let bit = 1u64 << (pi + 1);
-                if fm & bit != 0 { out |= am.0; out_a |= am.1; }
-                if fa & bit != 0 { out_a |= au; }
-                if fg & bit != 0 { fl.glob |= au; }
-                if fmp & bit != 0 {
-                    fl.mut_p |= ad;
-                    if fl.bm[fi] & bit != 0 && self.transfers_storage(arena, a.value) { fl.backing_m |= ad; }
-                }
-                if !fl.in_arena_trust && (fam & bit != 0 || (fmp & bit != 0 && self.in_ar_place(arena, fl.is_ar, a.value))) { fl.ar_m |= am.0 & ad; }
-                if fc & bit != 0 { let wrap = fcp & bit != 0; let dm = self.direct_mask_ext(arena, a.value, &fl.direct, &fl.env, fl.rb, wrap, 0); fl.close |= dm; if wrap { fl.close_p |= dm; } }
+            let slot = pi.min(62) + 1;
+            let bit = 1u64 << slot;
+            if pi >= 63 { hi_all |= au; }
+            slots[slot] |= au;
+            dst_slots[slot] |= ad;
+            if self.is_global_place(arena, a.value) { glob_dst |= bit; }
+            if fm & bit != 0 { out |= am.0; out_a |= am.1; }
+            if fa & bit != 0 { out_a |= au; }
+            if fg & bit != 0 { fl.glob |= au; }
+            if fmp & bit != 0 {
+                fl.mut_p |= ad;
+                if fl.bm[fi] & bit != 0 && self.transfers_storage(arena, a.value) { fl.backing_m |= ad; }
             }
+            if !fl.in_arena_trust && (fam & bit != 0 || (fmp & bit != 0 && self.in_ar_place(arena, fl.is_ar, a.value))) { fl.ar_m |= am.0 & ad; }
+            if fc & bit != 0 { let wrap = fcp & bit != 0; let dm = self.direct_mask_ext(arena, a.value, &fl.direct, &fl.env, fl.rb, wrap, 0); fl.close |= dm; if wrap { fl.close_p |= dm; } }
         }
         for (d, &row0) in fl.sm[fi].iter().enumerate() {
             let mut row = row0;
-            let is_gd = d < 64 && glob_dst & (1u64 << d) != 0;
+            let is_gd = glob_dst & (1u64 << d) != 0;
             while row != 0 { let s = row.trailing_zeros() as usize; row &= row - 1; expand_store(&mut fl.store, dst_slots[d], slots[s]); if is_gd { fl.glob |= slots[s]; } }
         }
         if hi_all != 0 {

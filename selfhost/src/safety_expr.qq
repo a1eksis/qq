@@ -223,7 +223,7 @@ _ae_at(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 el
 
 _taint_mut_args(sc *SCtx, id, fid, am uint, aes *Vec<byte>, om uint, st *State) uses alloc mem io:
  sm = sc.sm; f_pn = sm.fns[fid].par_n
- if sc.sum.has_st[fid] == 0 && f_pn < 16: return
+ if !sc.sum.stores.has(fid) && f_pn < 64: return
  ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col; f_ps = sm.fns[fid].par_s
  for ai..eival:
   pi = safety_util.arg_to_param(sm, id, ai)
@@ -259,7 +259,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  safety_alias.check_call_aliasing(sc, id, st)
  resc = false
  if ck != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: resc = safety_expr(sc, ea, st, false, false)
- need_own = eival > 0 && (rk == RK_IFACE_CALL || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.has_st[r1] != 0 || sm.fns[r1].par_n >= 16)))
+ need_own = eival > 0 && (rk == RK_IFACE_CALL || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.stores.has(r1) || sm.fns[r1].par_n >= 64)))
  big_a = eival > 64; am = 0; aes = if big_a: vec.with_cap<byte>(eival) else: vec.new<byte>()
  bpm = sc.c_bp.len; apm = sc.c_ap.len; om = sc.c_obs.len
  any_esc = false
@@ -283,7 +283,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
   if rk == RK_METHOD:
    rv = if r2 == 1: NO else: ce_a
    need_rl = (fm & 1) != 0 || (rv != NO && sc.sum.stores_to_global(fid, 0))
-   need_cst = rv != NO && eival > 0 && (sc.sum.has_st[fid] != 0 || eival >= 15 || sm.fns[fid].par_n >= 15)
+   need_cst = rv != NO && eival > 0 && (sc.sum.stores.has(fid) || eival >= 64 || sm.fns[fid].par_n >= 64)
    if need_cst: can_st = safety_util.can_store_escape(sm, sm.einfo[rv].ty)
    if rv != NO && (need_rl || (can_st && need_own)): rvid = local_root_vid(sm, rv)
    recv_is_local = resc
@@ -308,7 +308,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
    if (fm & 1) != 0 && recv_is_local: ret = true
   if eival > 0:
    _inval_mut_args(sc, id, fid, st)
-   need_loop = any_esc || (sc.sum.closes_arg[fid] & (~1)) != 0 || eival >= 15 || sm.fns[fid].par_n >= 15 || (can_st && sc.sum.has_st[fid] != 0)
+   need_loop = any_esc || (sc.sum.closes_arg[fid] & (~1)) != 0 || eival >= 64 || sm.fns[fid].par_n >= 64 || (can_st && sc.sum.stores.has(fid))
    if need_loop:
     for ai..eival:
      pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; ae = _ae_at(am, &aes, ai); at = sm.einfo[av].ty

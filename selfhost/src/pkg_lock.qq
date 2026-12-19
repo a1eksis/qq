@@ -9,18 +9,22 @@ struct LockedPkg:
  effects str
  deps Vec<str>
 
+LockedPkg.close() uses alloc: deps.close()
+
 struct IdxVer:
  num str
  source str
  sha str
  deps Vec<str>
 
+IdxVer.close() uses alloc: deps.close()
+
 sort_locked(v *Vec<LockedPkg>): v.sort_by(|a, b| str.cmp(a.name, b.name))
 
 _empty_pkg() LockedPkg: LockedPkg{deps=vec.new<str>()}
 _empty_idx() IdxVer: IdxVer{deps=vec.new<str>()}
 
-_flush_pkg(sp *Pool, cur LockedPkg, out *Vec<LockedPkg>, seen *map.StrMap, err *str) bool uses alloc mem:
+_check_pkg(sp *Pool, cur *LockedPkg, seen *map.StrMap, err *str) bool uses alloc mem:
  if !is_valid_pkg_name(cur.name) { *err = join2(sp, "lock_bad_pkg:", cur.name); return false }
  if cur.source.len == 0 { *err = join2(sp, "lock_no_src:", cur.name); return false }
  if !pkg_cache.is_valid_sha256(cur.sha) { *err = join2(sp, "lock_bad_sha:", cur.name); return false }
@@ -31,14 +35,12 @@ _flush_pkg(sp *Pool, cur LockedPkg, out *Vec<LockedPkg>, seen *map.StrMap, err *
  if cur.ver.len == 0: cur.ver = "0.0.0"
  if cur.effects.len == 0: cur.effects = "pure"
  seen.set(cur.name, 1)
- out.push(cur)
  true
 
-_flush_idx(sp *Pool, cur IdxVer, out *Vec<IdxVer>, seen *map.StrMap, err *str) bool uses alloc mem:
+_check_idx(sp *Pool, cur *IdxVer, seen *map.StrMap, err *str) bool uses alloc mem:
  if cur.num.len == 0 || cur.source.len == 0 { *err = "idx_missing_field"; return false }
  if seen.has(cur.num) { *err = join2(sp, "idx_dup_ver:", cur.num); return false }
  seen.set(cur.num, 1)
- out.push(cur)
  true
 
 struct _ArrIter: text, hdr, dup_key str, strict, active bool, i uint, keys map.StrMap
@@ -76,11 +78,12 @@ read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str)
  cur = _empty_pkg(); k = ""; v = ""
  while true:
   st = it.step(sp, &k, &v, err)
-  if st == 0: break
-  if st == 3: return false
+  if st == 0 { sort_locked(out); return true }
+  if st == 3: break
   if st == 1:
-   f = _flush_pkg(sp, cur, out, &seen, err); cur = _empty_pkg()
-   if !f: return false
+   if !_check_pkg(sp, &cur, &seen, err): break
+   out.push(cur)
+   cur = _empty_pkg()
    continue
   vo = true
   if k == "name": cur.name = unquote_checked(sp, v, &vo)
@@ -89,10 +92,10 @@ read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str)
   elif k == "sha256": cur.sha = unquote_checked(sp, v, &vo)
   elif k == "effects": cur.effects = unquote_checked(sp, v, &vo)
   elif k == "deps":
-   if !parse_str_arr(sp, v, &cur.deps) { *err = "lock_bad_deps"; return false }
-  if !vo { *err = "bad_escape"; return false }
- sort_locked(out)
- true
+   if !parse_str_arr(sp, v, &cur.deps) { *err = "lock_bad_deps"; break }
+  if !vo { *err = "bad_escape"; break }
+ cur.close()
+ false
 
 write_lockfile(sp *Pool, root str, pkgs *Vec<LockedPkg>, err *str) bool uses io alloc mem:
  sort_locked(pkgs)
@@ -119,23 +122,25 @@ parse_index(sp *Pool, text str, out *Vec<IdxVer>, err *str) bool uses alloc mem:
  cur = _empty_idx(); k = ""; v = ""
  while true:
   st = it.step(sp, &k, &v, err)
-  if st == 0: break
-  if st == 3: return false
+  if st == 0 { return true }
+  if st == 3: break
   if st == 1:
-   f = _flush_idx(sp, cur, out, &seen, err); cur = _empty_idx()
-   if !f: return false
+   if !_check_idx(sp, &cur, &seen, err): break
+   out.push(cur)
+   cur = _empty_idx()
    continue
   vo = true
   if k == "num": cur.num = unquote_checked(sp, v, &vo)
   elif k == "source": cur.source = unquote_checked(sp, v, &vo)
   elif k == "sha256":
    s = unquote_checked(sp, v, &vo)
-   if vo && s.len > 0 && !pkg_cache.is_valid_sha256(s) { *err = "idx_bad_sha"; return false }
+   if vo && s.len > 0 && !pkg_cache.is_valid_sha256(s) { *err = "idx_bad_sha"; break }
    cur.sha = s
   elif k == "deps":
-   if !parse_str_arr(sp, v, &cur.deps) { *err = "idx_bad_deps"; return false }
-  if !vo { *err = "bad_escape"; return false }
- true
+   if !parse_str_arr(sp, v, &cur.deps) { *err = "idx_bad_deps"; break }
+  if !vo { *err = "bad_escape"; break }
+ cur.close()
+ false
 
 find_pkg(pkgs *Vec<LockedPkg>, name str) uint:
  for i..pkgs.len:

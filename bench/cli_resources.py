@@ -55,10 +55,11 @@ def check(qq, tmp):
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
     cli = build(qq, tmp, env)
 
-    def run(*args, code=0, stdin=""):
-        r = subprocess.run([cli, *args], cwd=ROOT, env=env, input=stdin, text=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+    def run(*args, code=0, stdin="", cwd=ROOT):
+        r = subprocess.run([cli, *args], cwd=cwd, env=env, input=stdin, text=True,
+                           stdout=subprocess.DEVNULL if cwd == ROOT else subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         assert r.returncode == code and r.stderr.endswith("\nlive=0\n"), (args, r.returncode, r.stderr[-400:])
+        return r.stdout
 
     hello = "examples/hello.qq"
     for cmd in ("c", "sigs", "m", "map --json --dead", "doc", "v", "safety --json", "x main", "run -t interp"):
@@ -73,6 +74,23 @@ def check(qq, tmp):
         for cmd in ("c", "sigs", "map", "doc", "verify", "safety", "run", "test"):
             run(cmd, bad, code=1)
         run("build", "-o", tmp / "out", bad, code=1)
+
+    # Exercise completed rows, discarded pins and a partially parsed final row.
+    env.update(QQ_CACHE=str(tmp / "cache"), QQ_REGISTRY=tmp.as_uri())
+    (tmp / "qq.toml").write_text('name="probe"\n')
+    lock = tmp / "qq.lock"
+    pkg = '[[pkg]]\nname="alpha"\nsource="path:missing"\nsha256="' + '0' * 64 + '"\ndeps=["beta"]\n'
+    lock.write_text(pkg)
+    assert "alpha" in run("list", "--json", cwd=tmp)
+    assert "missing:" in run("add", "alpha=path:missing", "--dry-run", "--json", cwd=tmp, code=1)
+    assert lock.read_text() == pkg
+    lock.write_text(pkg + pkg)
+    assert "lock_dup_pkg" in run("list", "--json", cwd=tmp, code=1)
+    lock.write_text("")
+    (tmp / "index").mkdir()
+    version = '[[version]]\nnum="1.0"\nsource="dir:dist"\ndeps=["beta"]\n'
+    (tmp / "index/alpha.toml").write_text(version * 2)
+    assert "idx_dup_ver" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ Start with a Rust toolchain that supports the 2024 edition. The bootstrap compil
 | [selfhost/src/](selfhost/src/) | Compiler written in qq, including the native code generators |
 | [std/](std/) | Standard library and its inline tests |
 | [examples/](examples/) | Runnable programs and language examples |
-| [tests/](tests/) | Rust integration tests |
+| [tests/](tests/) | Rust integration tests grouped by compiler behavior |
 | [bench/](bench/) | Compiler comparisons, conformance checks, and benchmarks |
 | [skills/qq/](skills/qq/) | Compact language and tool guide for agents |
 | [editors/](editors/) | Editor support |
@@ -25,6 +25,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 QQ_STD=std ./target/release/qqc test std/vec.qq
 ```
+
+Run one group with `cargo test --test compiler borrows::`. Run `cargo test --test compiler -- --list` to see every test. Use `-- --test-threads=1` when memory is limited.
 
 The complete bootstrap targets Apple Silicon macOS with Xcode Command Line Tools. It compares successive compiler outputs byte for byte. Run it without flags to verify, or add `--install` to update the local binaries in `bin/` after verification.
 

@@ -1,0 +1,190 @@
+use crate::common::{TempDir, assert_error, check_dir_json, check_src_json, compile_src};
+use qq::check::CheckOpts;
+use qq::verify;
+use std::process::Command;
+
+#[test]
+fn freestanding_effects() {
+    let dir = TempDir::with_std();
+    let fs_opts = CheckOpts { freestanding: true, ..Default::default() };
+
+    dir.rejects("fnv_io", "say() uses io: puts(\"hi\")\nf():\n p = say\n p()\n", "E105");
+    dir.rejects("gi_eff", "mut G = alloc(8)\n", "E105");
+    let (_, j) = check_dir_json(&dir, &dir.write("gi_fs.qq", "mut G = alloc(8)\n"), fs_opts);
+    assert!(j.contains("E135"), "gi_fs: {j}");
+    dir.rejects("wfd_m", "f(p const *byte) uses io: _ = write_fd(1, p, 0)\n", "E105");
+    dir.rejects("rfd_m", "f(p *byte) uses io: _ = read_fd(0, p, 0)\n", "E105");
+    dir.rejects("mu_m", "f() uses alloc sync: _ = mutex_new()\n", "E105");
+    dir.rejects("ts_m", "w(x uint): _ = x\nf() uses sync: _ = thread_spawn(w, 0)\n", "E105");
+    dir.accepts("slp_ok", "f() uses sync: sleep_ns(0)\ng() uint uses io: cpu_count()\n");
+    let (ok_ext, j_ext) = check_dir_json(&dir, &dir.write("ext_fs.qq", "extern cf()\nf() uses mem: cf()\n"), fs_opts);
+    assert!(!ok_ext && j_ext.contains("E135"), "ext_fs: {j_ext}");
+}
+
+#[test]
+fn aggregate_sizes() {
+    // 1 GiB size caps
+    assert_error("f():\n a byte[2147483648]\n _ = a\n", "E117");
+    assert_error("f():\n a uint[536870912]\n _ = a\n", "E117");
+    assert_error("struct Big:\n a byte[805306368]\n b byte[805306368]\n", "E117");
+    assert_error("f():\n a byte[805306368]\n b byte[805306368]\n _ = a[0] + b[0]\n", "E117");
+}
+
+#[test]
+fn memory_aliases_and_assembly() {
+    // verifier unknown-length memzero aliases subsequent slots (so bounds check on stack-stored `i[0]` is NOT elided)
+    let (_, _, mut p_m1) = compile_src(
+        "f(n uint) uint uses mem:\n a uint[2]\n i uint[1]\n b uint[2]\n i[0] = 0\n memzero(&a[0], n)\n b[i[0]]\n",
+    )
+    .unwrap();
+    let (_, b_el, _) = verify::eliminate_proven_traps(&mut p_m1);
+    assert_eq!(b_el, 0, "unknown-length memzero must alias subsequent slot i");
+
+    // recursive asm_u32 local check
+    assert_error("const X word = 0x10\nf(X word) uses mmio: asm_u32(X + 1)\n", "E124");
+}
+
+#[test]
+fn stack_accounting() {
+    let sl = |n| CheckOpts { stack_limit: Some(n), ..Default::default() };
+    assert!(
+        check_src_json(
+            "struct R: x uint\nR.close(): r(1)\nr(n uint): r(n)\nmain():\n s = R{x=1}\n use p = &s\n _ = p\n",
+            sl(4096)
+        )
+        .contains("E136")
+    );
+    assert!(
+        check_src_json("big() uint { b byte[1024]; b[0] as uint }\nmut G = big()\nmain() uint: 0\n", sl(256))
+            .contains("E136")
+    );
+    assert!(
+        check_src_json(
+            "big() bool { b byte[1024]; b[0] == 0 }\nf(x uint) uint req big(): x\nmain() uint: f(1)\n",
+            sl(256)
+        )
+        .contains("E136")
+    );
+    assert!(
+        check_src_json(
+            "big() bool { b byte[1024]; b[0] == 0 }\nf(x uint) uint ens big(): x\nmain() uint: f(1)\n",
+            sl(256)
+        )
+        .contains("E136")
+    );
+    assert!(
+        check_src_json("struct Big: d byte[1024]\nmk() Big { b Big; b }\nmain(): _ = mk()\n", sl(1500))
+            .contains("E136")
+    );
+    assert!(
+        check_src_json(
+            "struct Big: d byte[512]\ntake(b Big) uint: b.d[0] as uint\nmain() uint { b Big; take(b) }\n",
+            sl(700)
+        )
+        .contains("E136")
+    );
+}
+
+#[test]
+fn cpu_count_effect() {
+    let dir = TempDir::with_std();
+    // cpu_count requires io (rejected under --freestanding)
+    dir.rejects("io", "f() uint: cpu_count()\n", "E105");
+    let fs = CheckOpts { freestanding: true, ..Default::default() };
+    let (fok, fj) = check_dir_json(&dir, &dir.write("m3_fs.qq", "f() uint uses io: cpu_count()\n"), fs);
+    assert!(!fok && fj.contains("E135"), "m3_fs: {fj}");
+}
+
+#[test]
+fn return_and_slice_temporaries() {
+    // --stack-limit counts sret for <= 16B non-scalar returns
+    let sl = |n| CheckOpts { stack_limit: Some(n), ..Default::default() };
+    let sm = "struct Pair: a uint, b uint\nmk() Pair { Pair{a=1 b=2} }\nmain():\n _ = mk()\n _ = mk()\n _ = mk()\n _ = mk()\n";
+    assert!(
+        check_src_json(sm, sl(128)).contains("E136"),
+        "expected E136 for <=16B srets: {}",
+        check_src_json(sm, sl(128))
+    );
+
+    // --stack-limit counts str/slice temps (16B each) & non-scalar IfExpr
+    let st = "main():\n _ = \"a\"\n _ = \"b\"\n _ = \"c\"\n _ = \"d\"\n _ = \"e\"\n _ = \"f\"\n";
+    assert!(check_src_json(st, sl(64)).contains("E136"), "expected E136 for str temps");
+    let si = "struct Big: d byte[512]\nmain(c bool):\n a Big\n _ = if c { a } else { a }\n";
+    assert!(check_src_json(si, sl(800)).contains("E136"), "expected E136 for non-scalar IfExpr temp");
+}
+
+#[test]
+fn parser_nesting() {
+    // Parser nesting-depth cap (MAX_NEST = 512) rejects D=2048 cleanly with E020
+    let deep_if = format!("main() uint: {}1{}\n", "if true { ".repeat(2048), " } else { 0 }".repeat(2048));
+    assert!(check_src_json(&deep_if, CheckOpts::default()).contains("E020"), "deep if must emit E020");
+    let deep_par = format!("main() uint: {}1{}\n", "(".repeat(2048), ")".repeat(2048));
+    assert!(check_src_json(&deep_par, CheckOpts::default()).contains("E020"), "deep parens must emit E020");
+    let deep_un = format!("main() int: {}1\n", "- ".repeat(2048));
+    assert!(check_src_json(&deep_un, CheckOpts::default()).contains("E020"), "deep unary must emit E020");
+    let deep_ty = format!("f(x {}uint): _ = x\n", "? ".repeat(2048));
+    assert!(check_src_json(&deep_ty, CheckOpts::default()).contains("E020"), "deep type must emit E020");
+}
+
+#[test]
+fn optional_temporaries() {
+    // stack-limit counts Opt coercion & `none` temp
+    let st_a = "struct B: d byte[4096]\nmain() byte:\n a = B{}\n o ?B = none\n x = o ?? a\n x.d[0]\n";
+    let opt22 = CheckOpts { stack_limit: Some(22000), ..Default::default() };
+    assert!(check_src_json(st_a, opt22).contains("E136"), "coalesce none temp must exceed 22000");
+    let st_b = "struct B: d byte[4096]\n_f(o ?B): _ = o\nmain():\n a = B{}\n _f(a); _f(a); _f(a)\n";
+    let opt18 = CheckOpts { stack_limit: Some(18000), ..Default::default() };
+    assert!(check_src_json(st_b, opt18).contains("E136"), "3x opt arg coerce must exceed 18000");
+}
+
+#[test]
+fn polymorphic_recursion() {
+    for (tag, src) in [
+        ("direct_fn", "f<T>(x T) T: f<*T>(&x)\ng(): _ = f<uint>(1)\n"),
+        ("inferred_fn", "f<T>(x T) T: f(&x)\ng(): _ = f(1)\n"),
+        ("mutual_fn", "a<T>(x T) T: b<*T>(&x)\nb<T>(x T) T: a<*T>(&x)\ng(): _ = a<uint>(1)\n"),
+        ("struct_rec", "struct S<T>: p ?*S<*T>\ng():\n s ?*S<uint> = none\n _ = s\n"),
+        ("enum_rec", "enum E<T>: A(?*E<*T>), B\ng():\n e ?*E<uint> = none\n _ = e\n"),
+        (
+            "method_rec",
+            "struct Box<T>: v T\nBox<T>.go<U>(x U): go<*U>(&x)\ng():\n b = Box<uint>{v=1}\n b.go<uint>(1)\n",
+        ),
+        ("pair_exp", "struct P<A, B>: a A, b B\nf<T>(x T): f<P<T, T>>(P<T, T>{a=x b=x})\ng(): f<uint>(1)\n"),
+    ] {
+        let t0 = std::time::Instant::now();
+        let j = check_src_json(src, CheckOpts::default());
+        let dt = t0.elapsed();
+        assert!(j.contains("E020") && j.contains("monomorphization depth limit"), "{tag}: expected E020, got {j}");
+        assert!(dt.as_millis() < 250, "{tag}: too slow ({dt:?})");
+    }
+    assert!(
+        check_src_json(
+            "f<T>(n uint, x T) T: if n == 0: x else: f<T>(n - 1, x)\ng() uint: f<uint>(5, 1)\n",
+            CheckOpts::default()
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn loop_effects_and_pattern_stack() {
+    // stmts_trust_kind scans loop cond/invs
+    let (sm, chk, _) = compile_src("f() uint:\n i = 0\n while trust { i < 2 }:\n  i++\n i\n").unwrap();
+    let _ = sm;
+    assert!(chk.fns.iter().any(|f| f.name == "f" && f.has_trust), "L1: loop cond trust must set has_trust");
+
+    // Pattern::Or stack sizing
+    let l2 =
+        "struct B: d byte[4096]\nenum E: A(B), C(B), D\nmain(e E):\n match e:\n  A(x) | C(x): _ = x.d[0]\n  D: _ = 0\n";
+    assert!(check_src_json(l2, CheckOpts { stack_limit: Some(2048), ..Default::default() }).contains("E136"));
+}
+
+#[test]
+fn cli_stack_limit() {
+    // qqc run --stack-limit supported
+    let dir = TempDir::new("stack");
+    let f = dir.write("big.qq", "main() byte:\n b byte[2048]\n b[0]\n");
+    let o = Command::new(env!("CARGO_BIN_EXE_qq")).args(["run", "--stack-limit", "128"]).arg(&f).output().unwrap();
+    let msg = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(!o.status.success() && msg.contains("E136"), "run --stack-limit: {msg}");
+}

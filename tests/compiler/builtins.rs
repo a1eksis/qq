@@ -1,6 +1,4 @@
-mod common;
-
-use common::{TempDir, check_src_json, compile_src, compile_src_opts, run_all_backends};
+use crate::common::{TempDir, assert_error, check_src_json, compile_src, compile_src_opts, run_all_backends};
 use qq::backend::{c11, run_bin_reported};
 use qq::check::CheckOpts;
 use qq::interp;
@@ -111,7 +109,6 @@ main() uint uses mmio:
     let c_src = c11::emit_c(&prog, Some(entry), true);
     assert!(c_src.contains("#error \"asm_u32 is only supported on aarch64\""), "c11 missing #error");
 
-    // Negative diagnostics.
     let j_nc = check_src_json("f(x word) uses mmio: asm_u32(x)\n", CheckOpts::default());
     assert!(j_nc.contains("\"code\":\"E124\""), "non-const: {j_nc}");
     let j_sh = check_src_json("const X = 0xd503201f\nf(X word) uses mmio: asm_u32(X)\n", CheckOpts::default());
@@ -151,7 +148,11 @@ pick(i uint) word:
     let (_, bounds, _) = verify::eliminate_proven_traps(&mut prog);
     assert_eq!(bounds, 1, "expected 1 bounds trap elided, got {bounds}");
     qq::mir::optimize(&mut prog);
-    let has_bounds = prog.fns.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts)
+    let has_bounds = prog
+        .fns
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
         .any(|i| matches!(i, Inst::Trap { code } if *code == TRAP_BOUNDS));
     assert!(!has_bounds, "TRAP_BOUNDS remained after verify + optimize:\n{}", prog.dump());
 }
@@ -230,18 +231,21 @@ main() uint uses mem:
         let bf = dir.0.join("sha2_bin");
         let st = std::process::Command::new("cc")
             .args(["-O2", "-march=armv8-a+nosha2", "-o", bf.to_str().unwrap(), cf.to_str().unwrap()])
-            .status().expect("cc");
+            .status()
+            .expect("cc");
         assert!(st.success(), "scalar C11 sha256 compile failed");
         let r = run_bin_reported(&bf, &[]).expect("run scalar");
         assert_eq!((r.trapped, r.value), (None, 0), "scalar C11 sha256 mismatch");
     }
 
-    // Negative safety / checker checks.
-    assert!(check_src_json("f(st const *word, b const *byte) uses mem: sha256_block(st, b)\n", CheckOpts::default()).contains("E114"));
-    assert!(check_src_json("f() { st word[8]; b byte[64]; sha256_block(&st[0], &b[0]) }\n", CheckOpts::default()).contains("E105"));
-    assert!(check_src_json("f() uses mem { st word[16]; sha256_block(&st[0], &st[0] as const *byte) }\n", CheckOpts::default()).contains("E132"));
-    assert!(check_src_json("bump(p *word) const *byte uses mem { p[0] = 1; p as const *byte }\nf() uses mem { st word[16]; sha256_block(&st[0], bump(&st[0])) }\n", CheckOpts::default()).contains("E132"));
-    assert!(check_src_json("f() word uses mem { st word[8]; b byte[64]; r = &st[0]; sha256_block(&st[0], &b[0]); *r }\n", CheckOpts::default()).contains("E130"));
+    assert_error("f(st const *word, b const *byte) uses mem: sha256_block(st, b)\n", "E114");
+    assert_error("f() { st word[8]; b byte[64]; sha256_block(&st[0], &b[0]) }\n", "E105");
+    assert_error("f() uses mem { st word[16]; sha256_block(&st[0], &st[0] as const *byte) }\n", "E132");
+    assert_error(
+        "bump(p *word) const *byte uses mem { p[0] = 1; p as const *byte }\nf() uses mem { st word[16]; sha256_block(&st[0], bump(&st[0])) }\n",
+        "E132",
+    );
+    assert_error("f() word uses mem { st word[8]; b byte[64]; r = &st[0]; sha256_block(&st[0], &b[0]); *r }\n", "E130");
 
     // Interpreter traps 0x20 when writing to read-only state buffer.
     let (_, _, pro) = compile_src("main() uses mem { s = \"01234567890123456789012345678901\"; b byte[64]; sha256_block(s.ptr as *word, &b[0]) }\n").unwrap();

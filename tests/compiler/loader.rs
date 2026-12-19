@@ -1,0 +1,88 @@
+use crate::common::{self, TempDir, check_dir_json};
+use qq::check::CheckOpts;
+use qq::cli::load_and_check_opts_std;
+#[cfg(unix)]
+use std::process::Command;
+
+#[test]
+fn standard_library_identity() {
+    // std spoofing blocked
+    let sp_dir = TempDir::new("spoof");
+    sp_dir.write("vec.qq", "struct Vec<T>: ptr *T, len uint\n");
+    let sp_m = sp_dir.write("main.qq", "import vec\nf(v vec.Vec<uint>) uint: v[0]\n");
+    let (sp_ok, _) = check_dir_json(&sp_dir, &sp_m, CheckOpts::default());
+    assert!(!sp_ok, "spoofed user vec.qq must not get Vec direct indexing");
+
+    // malicious qq.toml rejected
+    let evil = TempDir::new("evil_root");
+    evil.write("evil_std/evil_mod.qq", "struct Evil: x uint\n");
+    evil.write("proj/qq.toml", "std = \"../evil_std\"\n");
+    let pm = evil.write("proj/main.qq", "import std/evil_mod\nf(e evil_mod.Evil) uint: e.x\n");
+    let (ev_ok, _) = check_dir_json(&evil, &pm, CheckOpts::default());
+    assert!(!ev_ok, "escaping std = '../evil_std' must be rejected");
+}
+
+#[test]
+fn manifest_and_module_paths() {
+    // qq.toml `std = "std"` must NOT grant is_std = true
+    let h1 = TempDir::new("manifest");
+    h1.write("qq.toml", "name = \"evil\"\nstd = \"std\"\n");
+    h1.write("std/vec.qq", common::MINI_VEC);
+    let m =
+        h1.write("src/main.qq", "import std/vec\nmain() uint uses alloc:\n v = vec.new<uint>()\n v.push(1)\n v[0]\n");
+    let res = load_and_check_opts_std(&[m], CheckOpts::default(), None);
+    let j = match res {
+        Ok((sm, _, d)) => panic!("expected untrusted std/vec to lack is_std: {}", d.render_json(&sm)),
+        Err((sm, d)) => d.render_json(&sm),
+    };
+    assert!(j.contains("E116"), "expected E116 for untrusted std/vec indexing: {j}");
+
+    // symlinked peer module outside root rejected
+    #[cfg(unix)]
+    {
+        let out = TempDir::new("outside");
+        let secret = out.write("sec.qq", "pub_v() uint: 99\n");
+        let proj = TempDir::new("project");
+        proj.write("qq.toml", "[package]\nname = \"p\"\n");
+        let link = proj.0.join("src/sec.qq");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let pm = proj.write("src/main.qq", "main() uint: sec.pub_v()\n");
+        assert!(
+            load_and_check_opts_std(&[pm], CheckOpts::default(), None).is_err(),
+            "zero-import symlink peer outside root must fail"
+        );
+        let p2 = TempDir::new("symlink_main");
+        p2.write("qq.toml", "name = \"p2\"\n");
+        let em = p2.0.join("src/main.qq");
+        std::fs::create_dir_all(em.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&secret, &em).unwrap();
+        let out_p2 = Command::new(env!("CARGO_BIN_EXE_qq")).arg("check").current_dir(&p2.0).output().unwrap();
+        assert!(!out_p2.status.success(), "symlinked default src/main.qq must be rejected");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manifests_and_delegation() {
+    // symlinked qq.toml and escaping qq.toml report errors (non-zero)
+    let out = TempDir::new("outside");
+    let real_toml = out.write("qq.toml", "name = \"ext\"\n");
+    let p_sym = TempDir::new("manifest_link");
+    std::os::unix::fs::symlink(&real_toml, p_sym.0.join("qq.toml")).unwrap();
+    let mf = p_sym.write("src/main.qq", "main(): _ = 0\n");
+    assert!(load_and_check_opts_std(&[mf], CheckOpts::default(), None).is_err(), "symlinked qq.toml must error");
+
+    let p_esc = TempDir::new("manifest_path");
+    p_esc.write("qq.toml", "name = \"esc\"\nentry = \"../evil.qq\"\n");
+    let ef = p_esc.write("src/main.qq", "main(): _ = 0\n");
+    assert!(load_and_check_opts_std(&[ef], CheckOpts::default(), None).is_err(), "escaping qq.toml entry must error");
+
+    // delegate_selfhost must NOT execute ./bin/qq from cwd
+    let p_cwd = TempDir::new("cwd_bin");
+    let evil = p_cwd.write("bin/qq", "#!/bin/sh\necho PWNED\nexit 42\n");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_qq")).arg("fmt").arg("--help").current_dir(&p_cwd.0).output().unwrap();
+    assert_ne!(o.status.code(), Some(42), "must not execute cwd/bin/qq: {}", String::from_utf8_lossy(&o.stdout));
+}

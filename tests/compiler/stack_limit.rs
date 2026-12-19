@@ -1,11 +1,11 @@
-mod common;
-
-use common::{TempDir, check_dir_json, check_src_json};
+use crate::common::{TempDir, check_dir_json, check_src_json};
 use qq::check::CheckOpts;
 use std::path::Path;
 use std::process::Command;
 
-fn sl_opts(n: u64) -> CheckOpts { CheckOpts { stack_limit: Some(n), ..Default::default() } }
+fn sl_opts(n: u64) -> CheckOpts {
+    CheckOpts { stack_limit: Some(n), ..Default::default() }
+}
 
 #[test]
 fn stack_limit_bounds_cycles_indirect_and_reachability() {
@@ -37,7 +37,8 @@ main() uint: a()
     assert!(jd.contains("E136") && jd.contains("r -> r"), "direct rec: {jd}");
 
     // Mutual recursion triggers E136.
-    let mrec = "f(n uint) uint: if n == 0: 0 else: g(n - 1)\ng(n uint) uint: if n == 0: 0 else: f(n - 1)\nmain() uint: f(2)\n";
+    let mrec =
+        "f(n uint) uint: if n == 0: 0 else: g(n - 1)\ng(n uint) uint: if n == 0: 0 else: f(n - 1)\nmain() uint: f(2)\n";
     let jm = check_src_json(mrec, sl_opts(65536));
     assert!(jm.contains("E136") && jm.contains("f -> g -> f"), "mutual rec: {jm}");
 
@@ -65,18 +66,26 @@ main() uint: 42
 
     // sha256_block works under --freestanding --stack-limit 4096.
     let sha_fs = "main() uses mem { st word[8]; blk byte[64]; sha256_block(&st[0], &blk[0]) }\n";
-    assert!(check_src_json(sha_fs, CheckOpts { freestanding: true, stack_limit: Some(4096), ..Default::default() }).is_empty());
+    assert!(
+        check_src_json(sha_fs, CheckOpts { freestanding: true, stack_limit: Some(4096), ..Default::default() })
+            .is_empty()
+    );
 
     // examples/kernel_a64.qq passes --freestanding --stack-limit 4096.
     let dir = TempDir::new("kern_sl");
     let kern = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/kernel_a64.qq");
-    let (kok, kj) = check_dir_json(&dir, &kern, CheckOpts { freestanding: true, stack_limit: Some(4096), ..Default::default() });
+    let (kok, kj) =
+        check_dir_json(&dir, &kern, CheckOpts { freestanding: true, stack_limit: Some(4096), ..Default::default() });
     assert!(kok, "kernel_a64.qq failed: {kj}");
 
     // CLI rejects missing/invalid --stack-limit with exit code 2.
     let qq = env!("CARGO_BIN_EXE_qq");
     let f = dir.write("ok.qq", "main(): _ = 0\n");
-    for bad in [vec!["check", "--stack-limit"], vec!["check", "--stack-limit", "abc", f.to_str().unwrap()], vec!["build", "--stack-limit", "-1", f.to_str().unwrap()]] {
+    for bad in [
+        vec!["check", "--stack-limit"],
+        vec!["check", "--stack-limit", "abc", f.to_str().unwrap()],
+        vec!["build", "--stack-limit", "-1", f.to_str().unwrap()],
+    ] {
         let out = Command::new(qq).args(&bad).output().expect("run qq");
         assert_eq!(out.status.code(), Some(2), "args={bad:?} stderr={}", String::from_utf8_lossy(&out.stderr));
     }

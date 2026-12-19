@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use qq::ast::{Arena, Program};
 use qq::backend::{c11, run_bin_reported};
 use qq::check::{self, CheckOpts};
@@ -18,10 +16,77 @@ pub struct TempDir(pub PathBuf);
 impl TempDir {
     pub fn new(tag: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("qq_test_{tag}_{}_{id}", std::process::id()));
-        fs::create_dir_all(&p).expect("mkdir temp");
-        Self(p)
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("qq_test_{tag}_{}_{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create {}: {e}", path.display()),
+            }
+        }
+    }
+
+    pub fn with_std() -> Self {
+        let dir = Self::new("std");
+        dir.write(".qq_test_trust", "");
+        dir.write("std/vec.qq", MINI_VEC);
+        dir.write("std/str.qq", MINI_STR);
+        dir.write("std/sync.qq", MINI_SYNC);
+        dir.write("std/math.qq", MINI_MATH);
+        dir
+    }
+
+    pub fn with_handles() -> Self {
+        let dir = Self::with_std();
+        let sync = format!(
+            "{}\nstruct Mutex:\n h uint\nstruct Cond:\n h uint\nstruct Thread:\n h uint\nstruct WaitGroup:\n n uint\nstruct Atomic:\n v uint\nstruct SpinLock:\n state uint\n",
+            MINI_SYNC
+        );
+        dir.write("std/sync.qq", &sync);
+        dir.write("std/net.qq", "struct TcpStream:\n fd int\nstruct TcpListener:\n fd int\nstruct UdpSocket:\n fd int\nstruct Poller:\n fd int\n");
+        dir.write("std/http.qq", "import std/str\nstruct Req:\n method str\n path str\n raw str.Buf\nstruct Resp:\n status uint\n raw str.Buf\n");
+        dir
+    }
+
+    pub fn with_resources() -> Self {
+        let dir = Self::with_std();
+        let sync = format!(
+            "{}\nstruct Mutex:\n h uint\nMutex.lock() uses sync: _ = h\nstruct Cond:\n h uint\nstruct Thread:\n h uint\nstruct WaitGroup:\n mu Mutex\n cv Cond\n n uint\n",
+            MINI_SYNC
+        );
+        dir.write("std/sync.qq", &sync);
+        dir.write("std/net.qq", "struct TcpStream:\n fd int\nstruct TcpListener:\n fd int\nstruct Poller:\n fd int\n");
+        dir.write("std/async.qq", "import std/net\nstruct Runtime:\n poller net.Poller\n");
+        dir.write("std/http.qq", "import std/str\nimport std/vec\nstruct Req:\n method str\n path str\n raw str.Buf\n headers vec.Vec<str>\nstruct Resp:\n status uint\n raw str.Buf\n headers vec.Vec<str>\n");
+        dir.write("std/regex.qq", "import std/vec\nstruct Regex:\n ops vec.Vec<uint>\n");
+        dir
+    }
+
+    pub fn with_mutex() -> Self {
+        let dir = Self::with_std();
+        let sync = format!("{}\nstruct Mutex:\n h uint\n", MINI_SYNC);
+        dir.write("std/sync.qq", &sync);
+        dir
+    }
+
+    // A fresh file name per case would let zero-import lookup load earlier test inputs as peers.
+    fn check_case(&self, body: &str) -> (bool, String) {
+        let path = self.write("case.qq", body);
+        check_dir_json(self, &path, CheckOpts::default())
+    }
+
+    #[track_caller]
+    pub fn rejects(&self, name: &str, body: &str, code: &str) {
+        let (ok, json) = self.check_case(body);
+        assert!(!ok, "{name} unexpectedly compiled");
+        assert!(json.contains(&format!("\"code\":\"{code}\"")), "{name}: expected {code}, got {json}");
+    }
+
+    #[track_caller]
+    pub fn accepts(&self, name: &str, body: &str) {
+        let (ok, json) = self.check_case(body);
+        assert!(ok, "{name} failed to compile: {json}");
     }
 
     pub fn write(&self, rel: &str, body: &str) -> PathBuf {
@@ -79,6 +144,12 @@ pub fn compile_mods_opts(
     Ok((sm, checked, prog))
 }
 
+#[track_caller]
+pub fn assert_error(src: &str, code: &str) {
+    let json = check_src_json(src, CheckOpts::default());
+    assert!(json.contains(&format!("\"code\":\"{code}\"")), "expected {code} for {src:?}, got {json}");
+}
+
 pub fn check_src_json(src: &str, copts: CheckOpts) -> String {
     let mut sm = SourceMap::new();
     let mut diags = DiagBag::default();
@@ -129,14 +200,6 @@ pub fn run_all_backends(tag: &str, prog: &mir::MirProgram, want_val: u64, want_t
     if want_trap.is_none() {
         assert_eq!((rc.err_tag, rc.value), (0, want_val), "{tag} c11 val");
     }
-}
-
-pub fn write_trust_std(dir: &TempDir) {
-    dir.write(".qq_test_trust", "");
-    dir.write("std/vec.qq", MINI_VEC);
-    dir.write("std/str.qq", MINI_STR);
-    dir.write("std/sync.qq", MINI_SYNC);
-    dir.write("std/math.qq", MINI_MATH);
 }
 
 pub const MINI_VEC: &str = "\

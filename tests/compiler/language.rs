@@ -1,6 +1,4 @@
-mod common;
-
-use common::{TempDir, compile_src, load_dir_main, run_all_backends, write_trust_std};
+use crate::common::{TempDir, compile_src, load_dir_main, run_all_backends};
 use qq::backend::c11;
 use qq::cli::load_and_check;
 use qq::interp;
@@ -31,10 +29,7 @@ packed struct Hdr:
 add(a,b): a+b
 ";
     let (_, checked, _) = compile_src(src).expect("compile");
-    let sigs = checked.format_sigs_opts(
-        &qq::check::SigsOpts { layout: true, ..Default::default() },
-        None,
-    );
+    let sigs = checked.format_sigs_opts(&qq::check::SigsOpts { layout: true, ..Default::default() }, None);
     assert!(sigs.contains("packed struct Hdr(6/1)"), "sigs: {sigs}");
     assert!(sigs.contains("flags@4 half"), "sigs: {sigs}");
 }
@@ -139,9 +134,10 @@ fn const_arrays_oob_and_errors() {
 
 #[test]
 fn vec_and_buf_direct_index() {
-    let dir = TempDir::new("vec_buf_idx");
-    write_trust_std(&dir);
-    let main = dir.write("main.qq", "\
+    let dir = TempDir::with_std();
+    let main = dir.write(
+        "main.qq",
+        "\
 import std/vec
 import std/str
 
@@ -183,54 +179,68 @@ main() uint uses alloc:
  ps.close()
  b.close()
  42
-");
+",
+    );
     let (_, prog) = load_dir_main(&dir, &main).expect("load vec_buf");
     run_all_backends("vec_buf_ok", &prog, 42, None);
 
-    let oob_file = dir.write("oob.qq", "\
+    let oob_file = dir.write(
+        "oob.qq",
+        "\
 import std/vec
 main() uint uses alloc:
  v = vec.new<uint>()
  v.push(1)
  i = 1
  v[i]
-");
+",
+    );
     let (_, oob_prog) = load_dir_main(&dir, &oob_file).expect("load oob");
     run_all_backends("vec_buf_oob", &oob_prog, 0, Some(TRAP_BOUNDS));
 
-    let buf_oob = dir.write("buf_oob.qq", "\
+    let buf_oob = dir.write(
+        "buf_oob.qq",
+        "\
 import std/str
 main() uint uses alloc:
  b = str.buf_new()
  b.push_byte('a')
  i = 1
  b[i] as uint
-");
+",
+    );
     let (_, bo_prog) = load_dir_main(&dir, &buf_oob).expect("load buf_oob");
     run_all_backends("buf_oob", &bo_prog, 0, Some(TRAP_BOUNDS));
 
-    let bad_const = dir.write("bad_const.qq", "\
+    let bad_const = dir.write(
+        "bad_const.qq",
+        "\
 import std/vec
 bad(cp const *vec.Vec<uint>):
  cp[0] = 1
-");
+",
+    );
     let err = load_dir_main(&dir, &bad_const).err().expect("expected E114");
     assert!(err.contains("E114"), "expected E114, got {err}");
 
-    let esc_vec = dir.write("esc_vec.qq", "\
+    let esc_vec = dir.write(
+        "esc_vec.qq",
+        "\
 bad(v Vec<*uint>):
  x = 1
  v[0] = &x
-");
+",
+    );
     let err = load_dir_main(&dir, &esc_vec).err().expect("expected E122");
     assert!(err.contains("E122"), "expected E122, got {err}");
 }
 
 #[test]
 fn imports_selective_wildcard_and_prelude() {
-    let dir = TempDir::new("imports");
-    write_trust_std(&dir);
-    dir.write("peer_a.qq", "\
+    let dir = TempDir::with_std();
+    dir.write(
+        "peer_a.qq",
+        "\
 const TAG = 7
 const TBL word[2] = [10, 20]
 mut ACC uint = 1
@@ -244,13 +254,19 @@ enum Color: Red Green
 _secret() uint: 99
 add_a(x uint) uint: x + 1
 clash() uint: 100
-");
-    dir.write("peer_b.qq", "\
+",
+    );
+    dir.write(
+        "peer_b.qq",
+        "\
 const UNUSED = 5
 clash() uint: 200
 only_b() uint: 33
-");
-    let main = dir.write("main.qq", "\
+",
+    );
+    let main = dir.write(
+        "main.qq",
+        "\
 import std/math: abs_i, clamp_u
 import peer_a.*
 import peer_b: only_b
@@ -293,7 +309,8 @@ main() uint uses alloc mem:
  v.close()
  b.close()
  123
-");
+",
+    );
     let (_, prog) = load_dir_main(&dir, &main).expect("load imports");
     run_all_backends("imports_ok", &prog, 123, None);
 
@@ -301,7 +318,8 @@ main() uint uses alloc mem:
     let (_, mp) = load_dir_main(&dir, &math_wc).expect("unused wildcard collision allowed");
     run_all_backends("math_wc", &mp, 1, None);
 
-    let sel_over_wc = dir.write("sel_wc.qq", "import peer_a.*\nimport peer_b.*\nimport peer_b: clash\nmain() uint: clash()\n");
+    let sel_over_wc =
+        dir.write("sel_wc.qq", "import peer_a.*\nimport peer_b.*\nimport peer_b: clash\nmain() uint: clash()\n");
     let (_, sp) = load_dir_main(&dir, &sel_over_wc).expect("selective shadows wildcard");
     run_all_backends("sel_wc", &sp, 200, None);
 

@@ -20,6 +20,9 @@ adjust(e int,p uint,neg bool) int:
  e max= if neg: -9 else: 2
  e min= if neg: -2 else: 9
  e
+enum Record: A(uint,byte), B(byte[120],byte,uint), End
+read(v *Record,x,y,m,n uint) uint:
+ match v { .A(q,k) | .B(_,k,q): q+(k as uint)+x+y+m+n, _: x+y+m+n }
 main() uses io:
  x=0xdeadbeef0d15ea5e
  for i..2048:
@@ -32,6 +35,13 @@ main() uses io:
  for i..4:
   print_i(adjust(0,i*4,true))
   print_i(adjust(0,i*4,false))
+ pad byte[120]
+ a=Record.A(42,3)
+ b=Record.B(pad,7,53)
+ c=Record.End
+ print_u(read(&a,3,5,7,11))
+ print_u(read(&b,3,5,7,11))
+ print_u(read(&c,1,2,3,4))
 """
 
 RUNTIME = r"""
@@ -68,6 +78,7 @@ def expected_results():
     yield 0xBFFFFFFFFFFFFFFF
     yield 1
     yield from (-2, 2, -4, 4, -8, 8, -9, 9)
+    yield from (71, 86, 10)
 
 
 def build(args, target, directory, name, source):

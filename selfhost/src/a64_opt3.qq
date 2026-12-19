@@ -197,6 +197,21 @@ _emit_base8(g *AGen, dst uint, r Idx8, min_off uint) uses alloc:
  else:
   g.a.add_lsl(dst, r.br, r.ir, 3)
 
+_emit_pair_ops(g *AGen, regs, offs *uint[8], cnt, mn uint, is_st bool) uses alloc:
+ j = 0
+ while j < cnt:
+  o0 = (*offs)[j]; r0 = (*regs)[j]
+  if j + 1 < cnt && (*offs)[j + 1] == o0 + 1:
+   if is_st: g.a.stp_off(r0, (*regs)[j + 1], 14, ((o0 - mn) * 8) as int) else: g.a.ldp_off(r0, (*regs)[j + 1], 14, ((o0 - mn) * 8) as int)
+   j += 2
+  elif j + 1 < cnt && o0 == (*offs)[j + 1] + 1:
+   o1 = (*offs)[j + 1]
+   if is_st: g.a.stp_off((*regs)[j + 1], r0, 14, ((o1 - mn) * 8) as int) else: g.a.ldp_off((*regs)[j + 1], r0, 14, ((o1 - mn) * 8) as int)
+   j += 2
+  else:
+   if is_st: g.a.str_uoff(r0, 14, 8, (o0 - mn) * 8) else: g.a.ldr_uoff(r0, 14, 8, (o0 - mn) * 8)
+   j++
+
 /// Coalesces consecutive 8-byte loads (`LDP`), stores (`STP`), or sequential copies (`LDR/STR` sharing base).
 try_emit_pair_mem(g *AGen, s, i, n uint) uint uses alloc mem:
  if i + 1 >= n: return 0
@@ -225,17 +240,7 @@ try_emit_pair_mem(g *AGen, s, i, n uint) uint uses alloc mem:
    if cnt >= 2:
     mn = offs[0]; mx = offs[0]
     for j in 1..cnt { if offs[j] < mn: mn = offs[j]; if offs[j] > mx: mx = offs[j] }
-    if mx - mn <= 60:
-     _emit_base8(g, 14, x0, mn)
-     j = 0
-     while j < cnt:
-      if j + 1 < cnt && offs[j + 1] == offs[j] + 1:
-       g.a.ldp_off(regs[j], regs[j + 1], 14, ((offs[j] - mn) * 8) as int); j += 2
-      elif j + 1 < cnt && offs[j] == offs[j + 1] + 1:
-       g.a.ldp_off(regs[j + 1], regs[j], 14, ((offs[j + 1] - mn) * 8) as int); j += 2
-      else:
-       g.a.ldr_uoff(regs[j], 14, 8, (offs[j] - mn) * 8); j++
-     return cnt
+    if mx - mn <= 60 { _emit_base8(g, 14, x0, mn); _emit_pair_ops(g, &regs, &offs, cnt, mn, false); return cnt }
  // Pattern 2: consecutive stores `a[k+c0] = v0; a[k+c1] = v1; ...` from pinned regs (`STP`).
  if !si0.is_new && st0.b == AO_SET:
   d0 = _parse_idx8(g, st0.a)
@@ -252,17 +257,7 @@ try_emit_pair_mem(g *AGen, s, i, n uint) uint uses alloc mem:
     if cnt >= 2:
      mn = offs[0]; mx = offs[0]
      for j in 1..cnt { if offs[j] < mn: mn = offs[j]; if offs[j] > mx: mx = offs[j] }
-     if mx - mn <= 60:
-      _emit_base8(g, 14, d0, mn)
-      j = 0
-      while j < cnt:
-       if j + 1 < cnt && offs[j + 1] == offs[j] + 1:
-        g.a.stp_off(regs[j], regs[j + 1], 14, ((offs[j] - mn) * 8) as int); j += 2
-       elif j + 1 < cnt && offs[j] == offs[j + 1] + 1:
-        g.a.stp_off(regs[j + 1], regs[j], 14, ((offs[j + 1] - mn) * 8) as int); j += 2
-       else:
-        g.a.str_uoff(regs[j], 14, 8, (offs[j] - mn) * 8); j++
-      return cnt
+     if mx - mn <= 60 { _emit_base8(g, 14, d0, mn); _emit_pair_ops(g, &regs, &offs, cnt, mn, true); return cnt }
    // Pattern 3: alias-safe base-shared sequential copy `dst[d+c] = src[s+c]`.
    s0 = _parse_idx8(g, st0.c)
    if s0.ok && sm.einfo[st0.c].ty == sm.einfo[st0.a].ty:

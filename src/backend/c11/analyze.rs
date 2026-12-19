@@ -28,6 +28,10 @@ enum Lat {
 }
 
 impl Lat {
+    fn from_lk(k: LK) -> Self {
+        match k { LK::Int => Self::Int, LK::Ptr | LK::PtrRestrict => Self::Ptr, LK::F32 => Self::F32, LK::F64 => Self::F64 }
+    }
+
     fn join(self, other: Self) -> Self {
         match (self, other) {
             (Self::Top, x) | (x, Self::Top) => x,
@@ -68,6 +72,10 @@ impl FnInfo {
     pub(crate) fn is_live(&self, l: Local) -> bool {
         let i = l.0 as usize;
         self.uses[i] > 0 && self.const_val[i].is_none() && !self.inlined[i]
+    }
+
+    pub(crate) fn is_emitted(&self, l: Local) -> bool {
+        self.inlined[l.0 as usize] || self.is_live(l)
     }
 
     pub(crate) fn need_decl(&self, l: usize) -> bool {
@@ -151,6 +159,26 @@ fn join_lat(lat: &mut [Lat], changed: &mut bool, d: Local, v: Lat) {
     }
 }
 
+pub(crate) fn bin_result_kind(op: MBinOp, a_ptr: bool, b_ptr: bool) -> LK {
+    use MBinOp as O;
+    match op {
+        O::FAdd32 | O::FSub32 | O::FMul32 | O::FDiv32 => LK::F32,
+        O::FAdd64 | O::FSub64 | O::FMul64 | O::FDiv64 => LK::F64,
+        O::Add if a_ptr ^ b_ptr => LK::Ptr,
+        O::Sub if a_ptr && !b_ptr => LK::Ptr,
+        _ => LK::Int,
+    }
+}
+
+pub(crate) fn un_result_kind(op: MUnOp) -> LK {
+    use MUnOp as U;
+    match op {
+        U::FNeg32 | U::I64ToF32 | U::U64ToF32 | U::F64ToF32 => LK::F32,
+        U::FNeg64 | U::I64ToF64 | U::U64ToF64 | U::F32ToF64 => LK::F64,
+        _ => LK::Int,
+    }
+}
+
 fn compute_kinds(f: &MirFn, f_ptr_params: &[bool], hints: &[Hint]) -> Vec<LK> {
     let mut lat = vec![Lat::Top; f.locals as usize];
     for (pi, &p) in f.params.iter().enumerate() {
@@ -172,35 +200,16 @@ fn compute_kinds(f: &MirFn, f_ptr_params: &[bool], hints: &[Hint]) -> Vec<LK> {
                     join_lat(&mut lat, &mut ch, *d, av);
                 }
                 Inst::Bin { dst, op, a, b } => {
-                    use MBinOp as O;
-                    let v = match op {
-                        O::FAdd32 | O::FSub32 | O::FMul32 | O::FDiv32 => Lat::F32,
-                        O::FAdd64 | O::FSub64 | O::FMul64 | O::FDiv64 => Lat::F64,
-                        O::Add => match (lat[a.0 as usize], lat[b.0 as usize]) {
-                            (Lat::Ptr, Lat::Ptr) => Lat::Int,
-                            (Lat::Ptr, _) | (_, Lat::Ptr) => Lat::Ptr,
-                            (Lat::Top, Lat::Top) => Lat::Top,
-                            _ => Lat::Int,
-                        },
-                        O::Sub => {
-                            if lat[a.0 as usize] == Lat::Ptr && lat[b.0 as usize] != Lat::Ptr {
-                                Lat::Ptr
-                            } else {
-                                Lat::Int
-                            }
-                        }
-                        _ => Lat::Int,
+                    let (la, lb) = (lat[a.0 as usize], lat[b.0 as usize]);
+                    let v = if *op == MBinOp::Add && la == Lat::Top && lb == Lat::Top {
+                        Lat::Top
+                    } else {
+                        Lat::from_lk(bin_result_kind(*op, la == Lat::Ptr, lb == Lat::Ptr))
                     };
                     join_lat(&mut lat, &mut ch, *dst, v);
                 }
                 Inst::Un { dst, op, .. } => {
-                    use MUnOp as U;
-                    let v = match op {
-                        U::FNeg32 | U::I64ToF32 | U::U64ToF32 | U::F64ToF32 => Lat::F32,
-                        U::FNeg64 | U::I64ToF64 | U::U64ToF64 | U::F32ToF64 => Lat::F64,
-                        _ => Lat::Int,
-                    };
-                    join_lat(&mut lat, &mut ch, *dst, v);
+                    join_lat(&mut lat, &mut ch, *dst, Lat::from_lk(un_result_kind(*op)));
                 }
                 Inst::Load { dst, bytes, volatile: false, .. } => {
                     let v = match (*bytes, hints[dst.0 as usize]) {

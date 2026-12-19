@@ -17,25 +17,6 @@ pub enum AssignOp {
 }
 
 impl AssignOp {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Set => "=",
-            Self::Add => "+=",
-            Self::Sub => "-=",
-            Self::Mul => "*=",
-            Self::Div => "/=",
-            Self::Rem => "%=",
-            Self::And => "&=",
-            Self::Or => "|=",
-            Self::Xor => "^=",
-            Self::Shl => "<<=",
-            Self::Shr => ">>=",
-            Self::QQ => "??=",
-            Self::Max => "max=",
-            Self::Min => "min=",
-        }
-    }
-
     pub fn to_bin(self) -> Option<BinOp> {
         Some(match self {
             Self::Add => BinOp::Add,
@@ -58,16 +39,6 @@ pub enum UnOp {
     Neg,
     BitNot,
     Not,
-}
-
-impl UnOp {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Neg => "-",
-            Self::BitNot => "~",
-            Self::Not => "!",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,29 +75,6 @@ impl BinOp {
             Self::Shl | Self::Shr => 7,
             Self::Add | Self::Sub => 8,
             Self::Mul | Self::Div | Self::Rem => 9,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Add => "+",
-            Self::Sub => "-",
-            Self::Mul => "*",
-            Self::Div => "/",
-            Self::Rem => "%",
-            Self::And => "&",
-            Self::Or => "|",
-            Self::Xor => "^",
-            Self::Shl => "<<",
-            Self::Shr => ">>",
-            Self::LogAnd => "&&",
-            Self::LogOr => "||",
-            Self::Eq => "==",
-            Self::Ne => "!=",
-            Self::Lt => "<",
-            Self::Le => "<=",
-            Self::Gt => ">",
-            Self::Ge => ">=",
         }
     }
 

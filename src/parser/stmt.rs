@@ -86,8 +86,8 @@ impl Parser<'_> {
 
     fn parse_opt_return_val(&mut self) -> Option<ExprId> {
         let stop = self.at_stmt_end()
-            || matches!(self.cur().kind, TokKind::Comma | TokKind::Else | TokKind::Elif);
-        (!stop).then(|| self.parse_expr())
+            || matches!(self.cur().kind, TokKind::Comma | TokKind::RParen | TokKind::RBrack | TokKind::Else | TokKind::Elif);
+        (!stop).then(|| self.parse_bound_value())
     }
 
     fn eat_guard_else(&mut self) -> bool {
@@ -97,7 +97,7 @@ impl Parser<'_> {
     }
 
     // x = opt else tag  =>  x = if $v = opt: $v else: fail tag
-    fn parse_bound_value(&mut self) -> ExprId {
+    pub(super) fn parse_bound_value(&mut self) -> ExprId {
         let start = self.cur().span;
         let cond = self.parse_expr();
         if !self.eat_guard_else() { return cond; }
@@ -130,7 +130,7 @@ impl Parser<'_> {
             return self.stmt(Stmt::IncDec { target: lhs, inc: false }, start);
         }
         if let Some(op) = self.eat_assign_op() {
-            let value = if op == AssignOp::Set { self.parse_bound_value() } else { self.parse_expr() };
+            let value = self.parse_bound_value();
             return self.stmt(Stmt::Assign { target: lhs, op, value }, start);
         }
         if self.eat_guard_else() {
@@ -296,14 +296,7 @@ impl Parser<'_> {
 
     fn parse_if(&mut self, start: Span) -> StmtId {
         let p = self.parse_if_parts();
-        let s = Stmt::If {
-            cond_bind: p.cond_bind,
-            cond: p.cond,
-            then_body: p.then_body,
-            elifs: p.elifs,
-            else_body: p.else_body,
-        };
-        self.stmt(s, start)
+        self.stmt(Stmt::If { cond_bind: p.cond_bind, cond: p.cond, then_body: p.then_body, elifs: p.elifs, else_body: p.else_body }, start)
     }
 
     fn parse_loop_body(&mut self) -> (Vec<ExprId>, Vec<StmtId>) {
@@ -378,12 +371,35 @@ impl Parser<'_> {
         self.stmt(Stmt::Match { scrut, arms }, start)
     }
 
+    fn at_match_brace_block(&self) -> bool {
+        if !self.at(&TokKind::Colon) || self.peek(1).kind != TokKind::LBrace { return false; }
+        let mut i = 2;
+        while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) { i += 1; }
+        if matches!(self.peek(i).kind, TokKind::RBrace | TokKind::Return | TokKind::Break | TokKind::Continue
+            | TokKind::Fail | TokKind::Defer | TokKind::With | TokKind::Use | TokKind::While | TokKind::For) { return true; }
+        let mut depth = 0u32;
+        loop {
+            match self.peek(i).kind {
+                TokKind::Eof => return false,
+                TokKind::LBrace => depth += 1,
+                TokKind::RBrace if depth == 0 => return false,
+                TokKind::RBrace => depth -= 1,
+                TokKind::Semi | TokKind::ColonEq | TokKind::PlusPlus | TokKind::MinusMinus | TokKind::PlusEq
+                | TokKind::MinusEq | TokKind::StarEq | TokKind::SlashEq | TokKind::PctEq | TokKind::AndEq
+                | TokKind::OrEq | TokKind::CaretEq | TokKind::ShlEq | TokKind::ShrEq | TokKind::QQEq if depth == 0 => return true,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
     fn parse_match_arm(&mut self) -> MatchArm {
         let asp = self.cur().span;
         let pat = self.parse_pattern();
         let body = if self.eat(&TokKind::FatArrow) {
             if self.at(&TokKind::LBrace) { self.parse_block() } else { vec![self.parse_stmt()] }
         } else {
+            if self.at_match_brace_block() { self.bump(); }
             self.parse_block()
         };
         MatchArm { pat, body, span: self.span_from(asp) }
@@ -417,35 +433,17 @@ impl Parser<'_> {
 
     fn parse_single_pattern(&mut self) -> Pattern {
         let pat = match &self.cur().kind {
-            TokKind::Ident(s) if s == "_" => {
-                self.bump();
-                Pattern::Wild
-            }
-            TokKind::Int(v) => {
-                let v = i128::from(*v);
-                self.bump();
-                Pattern::Int(v)
-            }
+            TokKind::Ident(s) if s == "_" => { self.bump(); Pattern::Wild }
+            TokKind::Int(v) => { let v = i128::from(*v); self.bump(); Pattern::Int(v) }
             TokKind::Minus => {
                 self.bump();
-                if let TokKind::Int(v) = self.cur().kind {
-                    self.bump();
-                    Pattern::Int(-i128::from(v))
-                } else {
+                if let TokKind::Int(v) = self.cur().kind { self.bump(); Pattern::Int(-i128::from(v)) } else {
                     self.diags.error("E017", self.cur().span, "expected integer after `-` in pattern");
                     Pattern::Wild
                 }
             }
-            TokKind::Char(c) => {
-                let c = *c;
-                self.bump();
-                Pattern::Char(c)
-            }
-            TokKind::Str(b) => {
-                let b = b.clone();
-                self.bump();
-                Pattern::Str(b)
-            }
+            TokKind::Char(c) => { let c = *c; self.bump(); Pattern::Char(c) }
+            TokKind::Str(b) => { let b = b.clone(); self.bump(); Pattern::Str(b) }
             TokKind::Dot => {
                 self.bump();
                 let (name, _) = self.expect_ident("variant");

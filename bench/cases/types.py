@@ -381,11 +381,11 @@ f(x E,p *uint) *uint: match x { helper.Red: p, E.Green: p }
         """enum E: A(uint), B(uint), C(byte), D(uint,uint), End
 names(e E) uint: match e { .A(x) | .B(y): 1, _: 0 }
 types(e E) uint: match e { E.A(x) | E.C(x): 1, _: 0 }
-offsets(e E) uint: match e { A(x) | D(_,x): x, _: 0 }
+duplicate(e E) uint: match e { D(x,x): x, _: 0 }
 missing(e E) uint: match e { .A(x) | End: 1, _: 0 }
 wild(e E) uint: match e { _ | E.B(x): 1 }
-enum Layout: Short(uint), Extra(byte[0],uint), Opt(?byte,uint), Raw(byte[16],uint)
-get(e Layout) uint: match e { Layout.Short(x) | Extra(_,x): x, .Opt(_,x) | .Raw(_,x): x }
-""", min_count=7, must_contain=("match alternatives",), selfhost_strict=True,
+partial(e E) uint: match e { A(x) | D(x,y): x, _: 0 }
+repeat(e E) uint: match e { A(x) | D(x,x): x, _: 0 }
+""", min_count=7, must_contain=("match alternatives", "duplicate pattern binding"), selfhost_strict=True,
     ),
 ]

@@ -18,6 +18,8 @@ use std::path::PathBuf;
 use std::process::{self, Command};
 use std::time::Instant;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub fn main() -> i32 {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -25,6 +27,7 @@ pub fn main() -> i32 {
         return 0;
     }
     match args[0].as_str() {
+        "-V" | "--version" | "version" => { println!("qq {VERSION}"); 0 }
         "init" => project::cmd_init(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "sigs" => cmd_sigs(&args[1..]),
@@ -96,7 +99,7 @@ fn delegate_selfhost(args: &[String]) -> i32 {
 
 fn print_usage() {
     eprintln!(
-        "qq / qqc — qq compiler & package manager (v0.6.0)\n\n\
+        "qq / qqc — qq compiler & package manager (v{VERSION})\n\n\
          Usage:\n  \
            qq init [dir]\n  \
            qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
@@ -116,7 +119,7 @@ fn print_usage() {
            qq run [-t native|aarch64|wasm32|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
            qq test [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k substr] [files...]\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
-           qq help <cmd> | qq lsp"
+           qq help <cmd> | qq lsp | qq version"
     );
 }
 

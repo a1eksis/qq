@@ -83,18 +83,13 @@ const _SCALE uint[35] = [
  0xa8d9d1535ce3b396,0xb7118682dbb66a77,0xc67bb4597ce2ce48,0xd732290fbacaf133,0xe950df20247c83fd
 ]
 
-_mul_hi(a,b uint) uint:
- al=a&0xffff_ffff; ah=a>>32; bl=b&0xffff_ffff; bh=b>>32
- mid=ah*bl+((al*bl)>>32)
- ah*bh+(mid>>32)+(((mid&0xffff_ffff)+al*bh)>>32)
-
 _scaled(digits str,m uint,e int,truncated bool) f64:
  if e < -342: return 0.0
  if e > 308: return 1e308*10.0
  k=(e+342) as uint
  r=k%19; f=(_POW10[r] as int) as uint
  x=clz(m); y=clz(f)
- h=_mul_hi(_mul_hi(m<<x,_SCALE[k/19]),f<<y)
+ h=umulh(umulh(m<<x,_SCALE[k/19]),f<<y)
  // Each high product drops 64 bits. 1139 = 1074 + 128 - 63 (table scaling).
  // The fixed-point floor of q*log2(10) is exact for all 35 table entries.
  base=(((e-(r as int))*217706)>>16)+1139-((x+y) as int)
@@ -239,16 +234,16 @@ _coefficient(m uint,e,q int) uint:
  f=(_POW10[r] as int) as uint; y=clz(f)
  // Only the writer needs the next normalized power, 10^323.
  c=if k>=19*_SCALE.len: 0xfcf62c1dee382c42 else: _SCALE[k/19]
- scale=_mul_hi(c,f<<y)
+ scale=umulh(c,f<<y)
  x=clz(m<<2); power=((-q-(r as int))*217706)>>16
  shift=(((x+y) as int)-e-power-63) as uint
  d=if m==1<<52&&e > -1074: 1 else: 2
- lo=_mul_hi(((m<<2)-d)<<x,scale)
- hi=_mul_hi(((m<<2)+2)<<x,scale)
+ lo=umulh(((m<<2)-d)<<x,scale)
+ hi=umulh(((m<<2)+2)<<x,scale)
  // Products underestimate by <3 units. Return 0 for an uncertain boundary.
  n=(((lo-1)>>shift)/10+1)*10
  if n>((hi+2)>>shift):
-  h=_mul_hi((m<<2)<<x,scale)
+  h=umulh((m<<2)<<x,scale)
   half=1<<(shift-1); rem=h&((half<<1)-1)
   if half-rem<3: return 0
   n=(h>>shift)+((rem>=half) as uint)

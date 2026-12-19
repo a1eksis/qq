@@ -441,7 +441,7 @@ emit_pat_br(g *AGen, sr, sty, pid uint, on_hit bool) uses alloc mem:
   cr = if lo_u != 0 { g.a.add_sub_const(16, sr, lo_u, 17, true); 16 } else: sr
   if sp_u <= 0xfff: g.a.cmp_imm(cr, sp_u) else { hr = a64_reg.load_imm64(g, 17, sp_u); g.a.cmp(cr, hr) }
   g.brs.push((g.a.reserve() << 10) | ((if on_hit: CC_LS else: CC_HI) << 5)); return
- want = if k == PK_INT: a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, sm.tys[sty]) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if pi.vid == NO { if !on_hit: g.brs.push((g.a.reserve() << 10) | (18 << 5)); return }; pi.vid }
+ want = if k == PK_INT: a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, sm.tys[sty]) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if !pi.is_const && pi.vid == NO { if !on_hit: g.brs.push((g.a.reserve() << 10) | (18 << 5)); return }; pi.vid }
  if want == 0: g.brs.push((g.a.reserve() << 10) | ((if on_hit: 16 else: 17) << 5) | sr)
  else { if want <= 0xfff: g.a.cmp_imm(sr, want) else { hr = a64_reg.load_imm64(g, 17, want); g.a.cmp(sr, hr) }; g.brs.push((g.a.reserve() << 10) | ((if on_hit: CC_EQ else: CC_NE) << 5)) }
 
@@ -460,7 +460,7 @@ try_emit_match_jtab(g *AGen, sr, sslot, sty, a_s, a_n, rslot, rty uint, is_tag b
    pid = ar.p_s + j; pt = sm.ctx.pats[pid]; k = pt.kind; lo = 0 as uint; hi = 0 as uint
    if k == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, sg); if md == 0: continue; if md != 1 || sp_u > 127: return false; lo = lo_u; hi = lo_u + sp_u }
    elif k == PK_INT || k == PK_CHAR || k == PK_VAR:
-    lo = if k == PK_INT: a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, t) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if pi.vid == NO || (is_tag && pi.is_const): return false; pi.vid }
+    lo = if k == PK_INT: a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, t) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if (!pi.is_const && pi.vid == NO) || (is_tag && pi.is_const): return false; pi.vid }
     hi = lo
    else: return false
    if !has_v { mn = lo; mx = hi; has_v = true } else { if _jlt(lo, mn, sg): mn = lo; if _jlt(mx, hi, sg): mx = hi }

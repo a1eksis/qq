@@ -188,7 +188,12 @@ def run(qq, n):
         proc = subprocess.Popen([qq, "lsp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
         try:
             c = Client(proc)
-            caps = c.call("initialize", {"capabilities": {}})["capabilities"]
+            init = c.call("initialize", {"capabilities": {}})
+            version = init["serverInfo"]["version"]
+            assert subprocess.check_output([qq, "--version"], text=True).strip() == f"qq {version}"
+            for manifest in ("Cargo.toml", "selfhost/qq.toml"):
+                assert f'version = "{version}"' in (ROOT / manifest).read_text().splitlines(), manifest
+            caps = init["capabilities"]
             assert caps["textDocumentSync"] == 1 and caps.get("positionEncoding", "utf-16") == "utf-16"
             c.send("initialized", {})
             check(c)

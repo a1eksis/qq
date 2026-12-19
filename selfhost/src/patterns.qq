@@ -22,29 +22,32 @@ _const(fc *chk.FnCtx, name str, fi, ln, col uint) uint:
   return NO
  imports.lookup_const(sm, fc.module, name, fi, ln, col, fc.report)
 
-// C represents empty fields and some optionals differently from the
-// direct backends. Require identical field types through the last binding.
-_same_bindings(sm *Sema, eid, left, right uint) bool:
+// Bind the arm once. Each tag selects its own payload field by name.
+bind_index(sm *Sema, first, pid, bi uint) uint:
+ if first == pid: return bi
+ ctx = sm.ctx; name = ctx.strs[ctx.pats[first].b_s + bi]; p = ctx.pats[pid]
+ if bi < p.b_n && ctx.strs[p.b_s + bi] == name: return bi
+ for j..p.b_n: if ctx.strs[p.b_s + j] == name: return j
+ NO
+
+_same_bindings(sm *Sema, left, right uint) bool:
  ctx = sm.ctx; a = ctx.pats[left]; b = ctx.pats[right]
- n = a.b_n; m = b.b_n
- while n > 0 && ctx.strs[a.b_s + n - 1] == "_": n--
- while m > 0 && ctx.strs[b.b_s + m - 1] == "_": m--
- if n != m: return false
- if n == 0: return true
- vs = sm.enums[eid].v_s
- ia = sm.evars[vs + sm.pinfo[left].vid].f_s
- ib = sm.evars[vs + sm.pinfo[right].vid].f_s
- for i..n:
-  if ctx.strs[a.b_s + i] != ctx.strs[b.b_s + i] || sm.vfields[ia + i].ty != sm.vfields[ib + i].ty: return false
- true
+ n = 0; m = 0
+ for j..b.b_n: if ctx.strs[b.b_s + j] != "_": m++
+ for i..a.b_n:
+  if ctx.strs[a.b_s + i] == "_": continue
+  j = bind_index(sm, left, right, i)
+  if j == NO || sm.pbinds[sm.pinfo[left].b_s + i].ty != sm.pbinds[sm.pinfo[right].b_s + j].ty: return false
+  n++
+ n == m
 
 check_arm(fc *chk.FnCtx, st uint, ar MatchArm, fi uint) uses alloc mem io:
  sm = fc.sm; before = sm.ctx.errs
  for j..ar.p_n: _check(fc, st, ar.p_s + j, fi, ar.line, ar.col, j == 0)
  if !fc.report || ar.p_n < 2 || sm.ctx.errs != before || st == NO || sm.tys[st].kind != K_ENUM: return
  for j in 1..ar.p_n:
-  if !_same_bindings(sm, sm.tys[st].a, ar.p_s, ar.p_s + j):
-   err_code(sm.ctx, "E116", fi, ar.line, ar.col, "match alternatives must have identical names and field types through the last named binding")
+  if !_same_bindings(sm, ar.p_s, ar.p_s + j):
+   err_code(sm.ctx, "E116", fi, ar.line, ar.col, "match alternatives must bind the same names with the same types")
    return
 
 _check(fc *chk.FnCtx, st uint, pid, fi, ln, col uint, bind bool) uses alloc mem io:
@@ -70,6 +73,11 @@ _check(fc *chk.FnCtx, st uint, pid, fi, ln, col uint, bind bool) uses alloc mem 
    bs = sm.pbinds.len
    for j..pt.b_n:
     bn = sm.ctx.strs[pt.b_s + j]
+    if fc.report && bn != "_":
+     for k..j:
+      if sm.ctx.strs[pt.b_s + k] == bn:
+       err_code(sm.ctx, "E116", fi, ln, col, pool.join3(&sm.ctx.sp, "duplicate pattern binding '", bn, "'"))
+       break
     ft = if j < v.f_n: sm.vfields[v.f_s + j].ty else: T_ERR
     lid = if !bind || bn == "_": NO else: fc.define(bn, ft)
     sm.pbinds.push(PatBind{var_id=lid ty=ft})

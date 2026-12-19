@@ -443,7 +443,7 @@ _pat_hit(vm *Vm, sa, sty, pid uint) bool:
  if k == PK_INT: want = if pt.neg: 0 - pt.ival else: pt.ival
  elif k == PK_CHAR: want = pt.ival
  else:
-  pi = vm.sm.pinfo[pid]; if pi.vid == NO: return false
+  pi = vm.sm.pinfo[pid]; if !pi.is_const && pi.vid == NO: return false
   want = pi.vid
   if !pi.is_const && vm.sm.tys[sty].kind == tys.K_ENUM && vm.sm.enums[vm.sm.tys[sty].a].is_tagged:
    return rd_scalar(vm, sa, tys.T_U32) == want
@@ -463,14 +463,13 @@ exec_match_val(vm *Vm, scrut, a_s, a_n, rslot, rty uint) uses alloc mem io sync 
   for j..ar.p_n { if _pat_hit(vm, sa, sty, ar.p_s + j) { hit = j; break }; if vm.flow != FL_NONE: return }
   if hit == NO: continue
   if ar.p_n > 0:
-   pi0 = vm.sm.pinfo[ar.p_s]; pt0 = vm.sm.ctx.pats[ar.p_s]
+   pi0 = vm.sm.pinfo[ar.p_s]
    if pi0.b_n > 0 && !pi0.is_const:
-    pih = vm.sm.pinfo[ar.p_s + hit]; pth = vm.sm.ctx.pats[ar.p_s + hit]
+    pih = vm.sm.pinfo[ar.p_s + hit]
     en = vm.sm.enums[vm.sm.tys[sty].a]; vh = vm.sm.evars[en.v_s + pih.vid]
     for bi..pi0.b_n:
      pb = vm.sm.pbinds[pi0.b_s + bi]; if pb.var_id == NO: continue
-     bj = if hit == 0: bi else: NO
-     if hit != 0 { nm = vm.sm.ctx.strs[pt0.b_s + bi]; for k..pth.b_n { if vm.sm.ctx.strs[pth.b_s + k] == nm { bj = k; break } } }
+     bj = patterns.bind_index(vm.sm, ar.p_s, ar.p_s + hit, bi)
      if bj != NO && bj < vh.f_n { fa = sa + vm.sm.vfields[vh.f_s + bj].off; la = loc_addr(vm, pb.var_id); if is_scalar(vm.sm, pb.ty) { sv = rd_scalar(vm, fa, pb.ty); wr_scalar(vm, la, pb.ty, sv) } else: mem_copy(vm, la, fa, vm.sm.ty_size(pb.ty)) }
   exec_block_val(vm, ar.b_s, ar.b_n, rslot, rty); return
 

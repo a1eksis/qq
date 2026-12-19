@@ -210,6 +210,11 @@ struct Rng: ok bool, lid, cr, lo, hi uint
 _cinc(g *AGen, rd, cc uint) uses alloc:
  g.a.emit(0x9a800400 | (rd << 16) | (((cc ^ 1) & 0xf) << 12) | (rd << 5) | rd)
 
+_emit_rng_cinc(g *AGen, cr, xr, lo, sp uint) uses alloc:
+ if sp == 0 { g.a.cmp_imm(cr, lo); _cinc(g, xr, a64_asm.CC_EQ) }
+ elif lo == 0 { g.a.cmp_imm(cr, sp); _cinc(g, xr, a64_asm.CC_LS) }
+ else { g.a.sub_imm(16, cr, lo); g.a.cmp_imm(16, sp); _cinc(g, xr, a64_asm.CC_LS) }
+
 _inc_reg_64(g *AGen, s, n uint) uint:
  if n != 1: return 0
  st = g.sm.ctx.stmts[g.sm.ctx.ids[s]]
@@ -249,11 +254,7 @@ try_emit_if_cinc(g *AGen, if_id uint) bool uses alloc mem:
  if xr0 == 0: return false
  if d.el_n == 0:
   r0 = _match_rng(g, d.cond)
-  if r0.ok:
-   if r0.lo == r0.hi { g.a.cmp_imm(r0.cr, r0.lo); _cinc(g, xr0, a64_asm.CC_EQ) }
-   elif r0.lo == 0 { g.a.cmp_imm(r0.cr, r0.hi); _cinc(g, xr0, a64_asm.CC_LS) }
-   else { g.a.sub_imm(16, r0.cr, r0.lo); g.a.cmp_imm(16, r0.hi - r0.lo); _cinc(g, xr0, a64_asm.CC_LS) }
-   return true
+  if r0.ok { _emit_rng_cinc(g, r0.cr, xr0, r0.lo, r0.hi - r0.lo); return true }
   ce = sm.ctx.exprs[d.cond]
   if ce.kind == EK_BINARY && is_cmp(ce.a) && a64_opt.is_call_free(sm, g.cur_fn, ce.b):
    lt = sm.einfo[ce.b].ty; rt = sm.einfo[ce.c].ty
@@ -279,10 +280,7 @@ try_emit_if_cinc(g *AGen, if_id uint) bool uses alloc mem:
   if xri == 0 || !ri.ok || ri.lid != r0.lid || xri == r0.cr: return false
   for j..(i + 1) { if !(his[j] < ri.lo || ri.hi < los[j]): return false }
   xrs[i + 1] = xri; los[i + 1] = ri.lo; his[i + 1] = ri.hi
- for i..na:
-  if los[i] == his[i] { g.a.cmp_imm(r0.cr, los[i]); _cinc(g, xrs[i], a64_asm.CC_EQ) }
-  elif los[i] == 0 { g.a.cmp_imm(r0.cr, his[i]); _cinc(g, xrs[i], a64_asm.CC_LS) }
-  else { g.a.sub_imm(16, r0.cr, los[i]); g.a.cmp_imm(16, his[i] - los[i]); _cinc(g, xrs[i], a64_asm.CC_LS) }
+ for i..na: _emit_rng_cinc(g, r0.cr, xrs[i], los[i], his[i] - los[i])
  true
 
 /// Converts pairwise-disjoint scalar `match` counter arms (`pat => x++`) into branchless `cinc`.
@@ -309,7 +307,7 @@ try_emit_match_cinc(g *AGen, scrut, a_s, a_n uint) bool uses alloc mem:
     want = 0
     if k == PK_INT: want = a64_chk.norm_const(if pt.neg: 0 - pt.ival else: pt.ival, t)
     elif k == PK_CHAR: want = pt.ival
-    else { pi = sm.pinfo[pid]; if pi.vid == NO { continue }; want = pi.vid }
+    else { pi = sm.pinfo[pid]; if !pi.is_const && pi.vid == NO { continue }; want = pi.vid }
     if want > 0xfff: return false
     lo = want
    else: return false
@@ -322,10 +320,7 @@ try_emit_match_cinc(g *AGen, scrut, a_s, a_n uint) bool uses alloc mem:
  if sr != 0 { clob = false; for k..np { if xrs[k] == sr: clob = true }; if clob { g.a.mov_reg(0, sr); sr = 0 } }
  else { a64_expr.emit_val(g, scrut, 0); if is_pe: ld_scalar(g, 0, 0, sty) }
  for k..np:
-  if xrs[k] == 0: continue
-  if sps[k] == 0 { g.a.cmp_imm(sr, los[k]); _cinc(g, xrs[k], a64_asm.CC_EQ) }
-  elif los[k] == 0 { g.a.cmp_imm(sr, sps[k]); _cinc(g, xrs[k], a64_asm.CC_LS) }
-  else { g.a.sub_imm(16, sr, los[k]); g.a.cmp_imm(16, sps[k]); _cinc(g, xrs[k], a64_asm.CC_LS) }
+  if xrs[k] != 0: _emit_rng_cinc(g, sr, xrs[k], los[k], sps[k])
  true
 
 _emit_str_pat(g *AGen, sslot, pid uint) uses alloc:

@@ -361,6 +361,7 @@ def main(argv: list[str]) -> int:
         if args.skip_stage0:
             rows.append(Row("stage0:*", "SKIP", "—", "—", "--skip-stage0"))
         elif is_exec(stage0):
+            rows.append(compare_stdout("tool:version", [qq, "--version"], [stage0, "-V"], da, db, ea, eb))
             for lbl, flags in (
                 ("c11", ("-t", "c11")),
                 ("native-O0", ("-t", "native", "-O0")),

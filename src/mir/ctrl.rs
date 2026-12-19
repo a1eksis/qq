@@ -226,9 +226,9 @@ impl Lowerer<'_> {
             self.switch_to(next_bb);
             let (arm_bb, fall_bb) = (self.new_block(), self.new_block());
             had_wild |= matches!(arm.pat, Pattern::Wild);
+            self.scopes.push(HashMap::new());
             self.emit_pat_branch(scrut, &arm.pat, arm_bb, fall_bb);
             self.switch_to(arm_bb);
-            self.scopes.push(HashMap::new());
             self.bind_tagged_fields(scrut, &arm.pat);
             self.lower_tail(&arm.body, dest);
             self.scopes.pop();
@@ -259,8 +259,6 @@ impl Lowerer<'_> {
     }
 
     fn bind_tagged_fields(&mut self, scrut: Scrut, pat: &Pattern) {
-        // The checker guarantees identical typed binding offsets across alternatives.
-        let pat = match pat { Pattern::Or(ps) => ps.first().unwrap_or(pat), _ => pat };
         let (Scrut::Tagged { addr, eid, .. }, Pattern::Variant { name, binds, .. }) = (scrut, pat) else { return };
         if binds.is_empty() { return; }
         let en = &self.c.types.enums[eid.0 as usize];
@@ -270,7 +268,7 @@ impl Lowerer<'_> {
             if bname != "_" && let Some(&(_, fty, foff)) = fields.get(i) {
                 let fa = self.add_imm(addr, foff);
                 let fv = self.read_addr(fa, fty);
-                let loc = self.bind_var_shadow(bname, fty);
+                let loc = self.bind_var(bname, fty);
                 self.write_var(loc, fv, fty);
             }
         }
@@ -330,10 +328,16 @@ impl Lowerer<'_> {
             Pattern::Or(ps) => {
                 for (i, p) in ps.iter().enumerate() {
                     let next = if i + 1 == ps.len() { miss_bb } else { self.new_block() };
-                    self.emit_pat_branch(scrut, p, hit_bb, next);
-                    if i + 1 < ps.len() {
-                        self.switch_to(next);
+                    // Load from the matched variant before all alternatives join the same body.
+                    let extract = matches!(p, Pattern::Variant { binds, .. } if binds.iter().any(|b| b != "_"));
+                    let target = if extract { self.new_block() } else { hit_bb };
+                    self.emit_pat_branch(scrut, p, target, next);
+                    if extract {
+                        self.switch_to(target);
+                        self.bind_tagged_fields(scrut, p);
+                        self.jump(hit_bb);
                     }
+                    if i + 1 < ps.len() { self.switch_to(next); }
                 }
             }
         }

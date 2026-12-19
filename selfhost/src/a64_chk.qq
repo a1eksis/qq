@@ -97,6 +97,9 @@ _emit_seq_hdr(g *AGen, ex_a, br, lr uint, chk bool) uses alloc mem:
  if fc.kind != 0 && fc.off <= 504 && (fc.off & 7) == 0:
   if fc.kind == 1 { p = self_base(g, 16); if chk { g.a.ldp_off(br, lr, p, fc.off as int) } else { g.a.ldr_uoff(br, p, 8, fc.off) }; return }
   if fc.kind == 2 && !is_sp_param(g, fc.base) && g.loc_reg[fc.base] == 0:
+   if is_ptr_param(g, fc.base):
+    pl = g.sp_ptr[fc.base]; p = g.loc_reg[pl]; if p == 0 { ld64_fp(g, 16, g.loc_off[pl]); p = 16 }
+    if chk { g.a.ldp_off(br, lr, p, fc.off as int) } else { g.a.ldr_uoff(br, p, 8, fc.off) }; return
    lo = g.loc_off[fc.base] + fc.off
    if chk && lo <= 504 && (lo & 7) == 0 { g.used_fp = true; g.a.ldp_off(br, lr, 29, lo as int); return }
    ld64_fp(g, br, lo); if chk { ld64_fp(g, lr, lo + 8) }; return
@@ -119,32 +122,34 @@ _emit_idx_scale(g *AGen, br, ir, esz uint) uses alloc:
  elif esz == 64 { g.a.lsl_imm(16, ir, 6); g.a.add(0, br, 16) }
  else { g.a.mov_imm64(16, esz); g.a.madd(0, ir, 16, br) }
 
+_emit_idx_base(g *AGen, ex_a, br, lr uint, is_raw_ptr, is_arr, chk, bp_keep bool) uses alloc mem:
+ if is_raw_ptr:
+  if !bp_keep { emit_val(g, ex_a, 0); g.a.mov_reg(br, 0) }
+ elif is_arr:
+  if is_addr(g, ex_a): emit_addr(g, ex_a) else: emit_val(g, ex_a, 0)
+  g.a.mov_reg(br, 0)
+ else: _emit_seq_hdr(g, ex_a, br, lr, chk)
+
+_emit_idx_chk_imm(g *AGen, lr, c, alen uint, is_arr, is_raw_ptr bool) uses alloc:
+ if !is_arr && !is_raw_ptr { g.a.cmp_imm(lr, c); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LS, 0) }
+ elif is_arr { g.a.movz(0, c, 0); emit_bounds_imm(g, 0, alen) }
+
 /// Emits address of `EK_INDEX` (`!ex.flag`) into `X0`, trapping `TRAP_BOUNDS` unless elided or raw pointer.
 /// Preserves `X3..X13` on the returning path and evaluates `ex.a` and `ex.b` strictly once left-to-right.
 emit_idx_addr(g *AGen, eid uint, ex Expr, ety uint) uses alloc mem:
  sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; esz = sm.ty_size(ety)
  chk = idx_needs_chk(g, eid, ex); is_arr = bty.kind == tys.K_ARRAY
  is_raw_ptr = bty.kind == tys.K_PTR && sm.vec_buf_elem(bt) == NO
- c = a64_reg.small_imm(sm, ex.b)
- pr_i = a64_reg.pinned_of(g, ex.b)
+ c = a64_reg.small_imm(sm, ex.b); pr_i = a64_reg.pinned_of(g, ex.b)
  simp = c <= 0xfff || pr_i != 0 || a64_reg.can_simple(sm, ex.b, sm.einfo[ex.b].ty)
+ bp = if is_raw_ptr: a64_reg.pinned_of(g, ex.a) else: 0
+ bp_keep = bp != 0 && (simp || bp >= 19 || a64_opt.is_call_free(sm, g.cur_fn, ex.b))
  need = if chk && !is_arr && !is_raw_ptr: 2 else: 1
- use_esp = !simp && g.esp + need <= g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.b)
- br = if use_esp: 9 + g.esp else: 1
+ use_esp = !simp && !bp_keep && g.esp + need <= g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.b)
+ br = if bp_keep: bp elif use_esp: 9 + g.esp else: 1
  lr = if use_esp && need == 2: 10 + g.esp else: 15
- bp_keep = false
- if is_raw_ptr:
-  bp = a64_reg.pinned_of(g, ex.a)
-  if bp != 0 && (simp || bp >= 19 || a64_opt.is_call_free(sm, g.cur_fn, ex.b)) { br = bp; use_esp = false; bp_keep = true }
-  else { emit_val(g, ex.a, 0); g.a.mov_reg(br, 0) }
- elif is_arr:
-  if is_addr(g, ex.a): emit_addr(g, ex.a) else: emit_val(g, ex.a, 0)
-  g.a.mov_reg(br, 0)
- else: _emit_seq_hdr(g, ex.a, br, lr, chk)
- if c <= 0xfff:
-  if chk && !is_arr && !is_raw_ptr { g.a.cmp_imm(lr, c); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LS, 0) }
-  elif chk && is_arr { g.a.movz(0, c, 0); emit_bounds_imm(g, 0, bty.b) }
-  g.a.add_sub_const(0, br, c * esz, 16, false); return
+ _emit_idx_base(g, ex.a, br, lr, is_raw_ptr, is_arr, chk, bp_keep)
+ if c <= 0xfff { if chk: _emit_idx_chk_imm(g, lr, c, bty.b, is_arr, is_raw_ptr); g.a.add_sub_const(0, br, c * esz, 16, false); return }
  ir = pr_i
  if ir == 0:
   if simp { _= a64_reg.try_emit_simple(g, ex.b, 0); ir = 0 }
@@ -180,15 +185,9 @@ try_idx_load_chk(g *AGen, eid, rd uint) bool uses alloc mem:
  if !simp && !bp_keep && !use_esp: return false
  br = if bp_keep: bp elif use_esp: 9 + g.esp else: 14
  lr = if use_esp && need == 2: 10 + g.esp else: 15
- if is_raw_ptr:
-  if !bp_keep { emit_val(g, ex.a, 0); g.a.mov_reg(br, 0) }
- elif is_arr:
-  if is_addr(g, ex.a): emit_addr(g, ex.a) else: emit_val(g, ex.a, 0)
-  g.a.mov_reg(br, 0)
- else: _emit_seq_hdr(g, ex.a, br, lr, chk)
+ _emit_idx_base(g, ex.a, br, lr, is_raw_ptr, is_arr, chk, bp_keep)
  if c <= 0xfff:
-  if chk && !is_arr && !is_raw_ptr { g.a.cmp_imm(lr, c); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LS, 0) }
-  elif chk && is_arr { g.a.movz(0, c, 0); emit_bounds_imm(g, 0, bty.b) }
+  if chk: _emit_idx_chk_imm(g, lr, c, bty.b, is_arr, is_raw_ptr)
   boff = c * sz
   if boff <= sz * 4095: g.a.ldr_uoff(rd, br, sz, boff)
   else { g.a.add_sub_const(16, br, boff, 16, false); g.a.ldr_uoff(rd, 16, sz, 0) }
@@ -334,3 +333,129 @@ is_written(sm *tys.Sema, s, n, lid uint) bool uses mem:
    for j..st.c { ar = sm.ctx.arms[st.b + j]; if is_written(sm, ar.b_s, ar.b_n, lid): return true }
   elif k == SK_DEFER || k == SK_TRUST: if is_written(sm, st.a, st.b, lid) { return true }
  false
+
+// --- Read-only local struct borrow (pointer-view SROA: zero stack copy) ---
+_stable_addr(sm *tys.Sema, eid uint) uint uses mem:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; k = ex.kind
+ if k == EK_IDENT:
+  if ei.rk == tys.RK_CONST_ARR: return 2
+  if ei.rk == tys.RK_GLOBAL || ei.rk == tys.RK_SELF_FIELD || ei.rk == tys.RK_LOCAL || ei.rk == tys.RK_WITH_FIELD || (ei.rk == tys.RK_CAPTURE && ei.r2 == 0): return 1
+  return 0
+ if k == EK_DEREF: return if sm.ctx.exprs[ex.a].kind != EK_ADDROF: 1 else: 0
+ if k == EK_FIELD && ei.rk == tys.RK_FIELD: return if ei.r3 != 0: 1 else: _stable_addr(sm, ex.a)
+ if k == EK_INDEX && !ex.flag:
+  bt = sm.einfo[ex.a].ty; bk = sm.tys[bt].kind
+  if bk == tys.K_PTR: return 1
+  if bk == tys.K_ARRAY: return _stable_addr(sm, ex.a)
+  if bk == tys.K_SLICE || bk == tys.K_STR || bk == tys.K_BYTES || sm.vec_buf_elem(bt) != NO: return if _stable_addr(sm, ex.a) != 0: 1 else: 0
+ 0
+
+_has_at_wr(sm *tys.Sema, id uint) bool:
+ if id == NO: return false
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k == EK_UNARY || k == EK_CAST: return _has_at_wr(sm, ex.b)
+ if k == EK_DEREF || k == EK_FIELD || k == EK_ADDROF: return _has_at_wr(sm, ex.a)
+ if k == EK_BINARY: return _has_at_wr(sm, ex.b) || _has_at_wr(sm, ex.c)
+ if k == EK_INDEX: return _has_at_wr(sm, ex.a) || _has_at_wr(sm, ex.b)
+ if k == EK_SLICE: return _has_at_wr(sm, ex.a) || _has_at_wr(sm, ex.b) || _has_at_wr(sm, ex.c)
+ if k == EK_IF: return _has_at_wr(sm, sm.ctx.ifs[ex.a].cond)
+ if k == EK_CALL:
+  ci = sm.einfo[ex.a]
+  if ci.rk == tys.RK_BUILTIN && ci.r1 >= tys.BI_AT_STORE && ci.r1 <= tys.BI_AT_CAS: return true
+  for i..ex.ival { if _has_at_wr(sm, sm.ctx.cargs[ex.d + i].val): return true }
+ false
+
+/// True if an inlined `can_inline_fn` callee performs zero memory writes (no atomic RMW/store).
+inl_ro_ok(sm *tys.Sema, fid uint) bool uses mem:
+ f = sm.fns[fid]
+ for i..f.body_n:
+  st = sm.ctx.stmts[sm.ctx.ids[f.body_s + i]]
+  if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
+  e = if st.kind == SK_EXPR || st.kind == SK_RETURN: st.a elif st.kind == SK_ASSIGN: st.c elif st.kind == SK_DECL: st.b else: NO
+  if _has_at_wr(sm, e): return false
+ true
+
+/// Registers a single-init local `K_STRUCT` (`sz > 8`) initialized from a stable address as a pointer-view / SROA candidate.
+try_loc_ref(g *AGen, lid, ty, rhs, pt, w uint) uses alloc mem:
+ if g.cur_fn == NO || lid >= g.sp_ptr.len: return
+ f = g.sm.fns[g.cur_fn]
+ if lid < f.par_n || lid == f.ret_lid: return
+ if (g.sc_spb[lid] & 2) != 0 { g.sc_spb[lid] |= 1; return }
+ g.sc_spb[lid] |= 2
+ if (g.sc_spb[lid] & 1) != 0 || (g.loc_nopin[lid] & 1) != 0: return
+ if is_sc(g, ty) || g.sm.tys[ty].kind != tys.K_STRUCT || g.sm.vec_buf_elem(ty) != NO || ty_size_c(g, ty) <= 8 || g.sm.einfo[rhs].ty != ty: return
+ sk = _stable_addr(g.sm, rhs)
+ if sk == 0: return
+ pl = g.loc_ty.len
+ g.loc_ty.push(tys.T_U64); g.loc_wt.push(w); g.loc_nopin.push(0); g.sc_s.push(pt); g.sc_e.push(pt)
+ g.sp_ptr[lid] = pl; g.sp_len[lid] = NO
+ if sk == 2: g.sc_spb[lid] |= 4
+ if g.sroa.len < 64: g.sroa.push(SroaLoc{lid=lid pt=pt w=w n=0}) else: g.sc_spb[lid] |= 8
+
+_find_sroa(g *AGen, lid uint) uint:
+ i = g.sroa.len
+ while i > 0 { i--; if g.sroa[i].lid == lid: return i }
+ NO
+
+/// Records a direct scalar field read `lid.f` for Level-2 scalar-field SROA.
+touch_sroa_fld(g *AGen, lid, fidx, foff, fty, pt, w uint, in_defer bool) uses alloc mem:
+ if lid >= g.sc_spb.len || (g.sc_spb[lid] & 8) != 0: return
+ if in_defer { g.sc_spb[lid] |= 8; return }
+ idx = _find_sroa(g, lid)
+ if idx == NO: return
+ n = g.sroa[idx].n
+ for k..n:
+  if (g.sroa[idx].fidx_off[k] >> 32) == fidx:
+   fl = g.sroa[idx].ty_flid[k] & 0xffffffff; g.loc_wt[fl] += w; if pt > g.sc_e[fl] { g.sc_e[fl] = pt }; return
+ sz = ty_size_c(g, fty)
+ if n >= 6 || !is_sc(g, fty) || !(sz == 1 || sz == 2 || sz == 4 || sz == 8) || foff > sz * 4095 || (foff & (sz - 1)) != 0 { g.sc_spb[lid] |= 8; return }
+ fl = g.loc_ty.len; sp = g.sroa[idx].pt; sw = g.sroa[idx].w
+ g.loc_ty.push(fty); g.loc_wt.push(sw + w); g.loc_nopin.push(0); g.sc_s.push(sp); g.sc_e.push(pt)
+ sl = &g.sroa[idx]; sl.fidx_off[n] = (fidx << 32) | foff; sl.ty_flid[n] = (fty << 32) | fl; sl.n = n + 1
+
+/// Looks up synthetic scalar local ID for field `fidx` of SROA'd local `lid`.
+sroa_flid(g *AGen, lid, fidx uint) uint:
+ sl = &g.sroa[g.sp_len[lid]]
+ for k..sl.n { if (sl.fidx_off[k] >> 32) == fidx: return sl.ty_flid[k] & 0xffffffff }
+ NO
+
+/// Emits Level-2 SROA init: computes `&rhs` once into `X0` and snapshots only the `1..6` read scalar fields.
+emit_sroa_init(g *AGen, lid, rhs uint) uses alloc mem:
+ emit_addr(g, rhs)
+ sidx = g.sp_len[lid]; n = g.sroa[sidx].n
+ for k..n:
+  foff = g.sroa[sidx].fidx_off[k] & 0xffffffff; tf = g.sroa[sidx].ty_flid[k]
+  fty = tf >> 32; fl = tf & 0xffffffff; sz = ty_size_c(g, fty)
+  fr = g.loc_reg[fl]; rd = if fr != 0: fr else: 1
+  g.a.ldr_uoff(rd, 0, sz, foff)
+  if g.sm.is_signed(fty) { if sz == 1: g.a.sxtb(rd, rd) elif sz == 2: g.a.sxth(rd, rd) elif sz == 4: g.a.sxtw(rd, rd) }
+  if fr == 0: st_fp_scalar(g, 1, g.loc_off[fl], fty)
+
+_kill_sroa(g *AGen, sidx uint):
+ if sidx == NO: return
+ n = g.sroa[sidx].n
+ for k..n { fl = g.sroa[sidx].ty_flid[k] & 0xffffffff; g.loc_wt[fl] = 0; g.loc_nopin[fl] |= 1 }
+
+_crosses_wr(g *AGen, bs, be uint) bool:
+ n = g.sc_wpts.len
+ if n == 0 || be < (g.sc_wpts[0] >> 24) || bs > (g.sc_wpts[n - 1] >> 24): return false
+ lo = 0; hi = n
+ while lo < hi { m = (lo + hi) >> 1; if (g.sc_wpts[m] >> 24) < bs: lo = m + 1 else: hi = m }
+ while lo < n && (g.sc_wpts[lo] >> 24) <= be:
+  tag = g.sc_wpts[lo] & 0xffffff
+  if tag == 0 || (g.loc_nopin[tag - 1] & 2) != 0: return true
+  lo++
+ false
+
+/// Finalizes local struct pointer-views (Level 1) and scalar-field SROA (Level 2).
+finalize_loc_refs(g *AGen, par_n uint) uses mem:
+ for i in par_n..g.sp_ptr.len:
+  pl = g.sp_ptr[i]
+  if pl == NO: continue
+  sidx = _find_sroa(g, i)
+  l1 = (g.sc_spb[i] & 1) == 0 && (g.loc_nopin[i] & 1) == 0 && g.sc_s[pl] != NO && g.sc_e[pl] > g.sc_s[pl] && ((g.sc_spb[i] & 4) != 0 || !_crosses_wr(g, g.sc_s[pl], g.sc_e[pl]))
+  if l1 { _kill_sroa(g, sidx); continue }
+  g.sp_ptr[i] = NO; g.loc_wt[pl] = 0; g.loc_nopin[pl] |= 1
+  if sidx != NO && (g.sc_spb[i] & 9) == 0 && (g.loc_nopin[i] & 1) == 0 && g.sroa[sidx].n >= 1 && g.sroa[sidx].n * 8 < ty_size_c(g, g.loc_ty[i]):
+   g.sp_len[i] = sidx
+  else: _kill_sroa(g, sidx)

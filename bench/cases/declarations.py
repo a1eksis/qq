@@ -410,4 +410,16 @@ main():
     ],
     Case("peer_explicit", "cap", "check", "err:E108", "import a\nget(a str) uint: a.len\n",
          extra_files=(("a.qq", "bad() uint: loaded_peer\n"),), must_contain=("loaded_peer",), selfhost_strict=True),
+    *[
+        Case(f"match_pointer_size_{size}", "cap", "run", "pass",
+             f"enum R: Item(uint), Big(byte[{size - 8}]), End\n"
+             """read(v *R,x,y,m,n uint) uint:
+ match v { .Item(q): q+x+y+m+n, _: 333+x+y+m+n }
+main():
+ a=R.Item(42)
+ b=R.End
+ assert(read(&a,3,5,7,11)==68 && read(&b,1,2,3,4)==343)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
+        for size in (64, 72, 128, 136, 144)
+    ],
 ]

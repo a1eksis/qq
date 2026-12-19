@@ -1,4 +1,4 @@
-use super::analyze::{FnInfo, LK, analyze_fn, branch_layout, is_self_recursive};
+use super::analyze::{FnInfo, LK, analyze_fn, bin_result_kind, branch_layout, is_self_recursive, un_result_kind};
 use super::{push_u64, u64_params};
 use crate::mir::{ExternTy, Inst, Local, MBinOp, MUnOp, MirFn, MirProgram, RuntimeFn, Term};
 
@@ -134,7 +134,7 @@ impl Ctx<'_> {
     }
 
     fn emit_call(&mut self, s: &mut String, dst: Option<Local>, ret: Option<LK>, void_cast: bool, f: impl FnOnce(&mut Self, &mut String)) {
-        if let Some(rk) = ret && let Some(d) = dst && (self.info.inlined[d.0 as usize] || self.info.is_live(d)) {
+        if let Some(rk) = ret && let Some(d) = dst && self.info.is_emitted(d) {
             self.emit_def(s, d, rk, f);
         } else if ret.is_some() && void_cast {
             s.push_str(" (void)("); f(self, s); s.push_str(");\n");
@@ -204,25 +204,13 @@ fn emit_inst(s: &mut String, ctx: &mut Ctx<'_>, prog: &MirProgram, ptr_params: &
             out.push_str("(uint64_t)(uintptr_t)&qq_f"); push_u64(out, u64::from(fid.0));
         }),
         Inst::Bin { dst, op, a, b } => {
-            if !ctx.info.inlined[dst.0 as usize] && !ctx.info.is_live(*dst) { return; }
-            let (ka, kb) = (ctx.kind_of(*a), ctx.kind_of(*b));
-            let rk = match op {
-                MBinOp::FAdd32 | MBinOp::FSub32 | MBinOp::FMul32 | MBinOp::FDiv32 => LK::F32,
-                MBinOp::FAdd64 | MBinOp::FSub64 | MBinOp::FMul64 | MBinOp::FDiv64 => LK::F64,
-                MBinOp::Add if ka.is_ptr() ^ kb.is_ptr() => LK::Ptr,
-                MBinOp::Sub if ka.is_ptr() && !kb.is_ptr() => LK::Ptr,
-                _ => LK::Int,
-            };
+            if !ctx.info.is_emitted(*dst) { return; }
+            let rk = bin_result_kind(*op, ctx.kind_of(*a).is_ptr(), ctx.kind_of(*b).is_ptr());
             ctx.emit_def(s, *dst, rk, |c, out| write_bin(c, out, *op, *a, *b));
         }
         Inst::Un { dst, op, a } => {
-            if !ctx.info.inlined[dst.0 as usize] && !ctx.info.is_live(*dst) { return; }
-            let rk = match op {
-                MUnOp::FNeg32 | MUnOp::I64ToF32 | MUnOp::U64ToF32 | MUnOp::F64ToF32 => LK::F32,
-                MUnOp::FNeg64 | MUnOp::I64ToF64 | MUnOp::U64ToF64 | MUnOp::F32ToF64 => LK::F64,
-                _ => LK::Int,
-            };
-            ctx.emit_def(s, *dst, rk, |c, out| write_un(c, out, *op, *a));
+            if !ctx.info.is_emitted(*dst) { return; }
+            ctx.emit_def(s, *dst, un_result_kind(*op), |c, out| write_un(c, out, *op, *a));
         }
         Inst::Load { dst, addr, bytes, volatile } => emit_load(s, ctx, *dst, *addr, *bytes, *volatile),
         Inst::Store { addr, val, bytes, volatile } => emit_store(s, ctx, *addr, *val, *bytes, *volatile),
@@ -309,7 +297,7 @@ fn emit_load(s: &mut String, ctx: &mut Ctx<'_>, dst: Local, addr: Local, bytes: 
         ctx.emit_call(s, Some(dst), Some(LK::Int), true, |c, out| {
             out.push_str(pre); c.write_val(out, LK::Ptr, addr); out.push(')');
         });
-    } else if ctx.info.inlined[di] || ctx.info.is_live(dst) {
+    } else if ctx.info.is_emitted(dst) {
         let (sk, pre) = match (bytes, ctx.info.kind[di]) {
             (8, LK::F64) => (LK::F64, "(*(const qq_f64t*)("),
             (4, LK::F32) => (LK::F32, "(*(const qq_f32t*)("),

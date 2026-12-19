@@ -20,9 +20,9 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 ## Syntax & Types
 - Peer and std auto-resolve mod.sym; optional import p [as a], import m.*, import m: A, B. Lazy prelude: Vec, Buf. _name is private.
 - x=e binds mutable local; mut g=0 global; const K T[N]=[...] or T[_] immutable rodata. Flat methods: T.m(x): at col 0 (fields bare). a, b *T types BOTH as *T. Unbraced `: a; b` outside braces is rejected (E017).
-- Unwrap `?T` once with `x=opt else tag`, `x=opt else return v`, `else break` or `else continue`. Also works with `use x`, `x T`, `a,b` and assignment. Use `opt ?? v` for a fallback.
-- Compact edits: a=b, omit space after comma, T{}, for _..n:, s[a..], x in A,B, omit trailing uint params.
-- `Pt{=y x}` expands to `Pt{y=y x=x}`, `Pt{=y x=e}` sets x explicitly, `Pt{y x}` stays positional. Each field once (E108).
+- Unwrap `?T` once with `x=opt else tag`, `x=opt else return v`, `else break`, `else continue`, `return opt else tag/fail`, or expression-position `(opt else tag)` / `f(opt else tag)`. Also works with `use x`, `x T`, `a,b` and assignment. Use `opt ?? v` for a fallback.
+- Compact edits: a=b, omit space after comma, T{}, for _..n:, s[a..], x in A,B, omit trailing uint params, `_: {}` empty match arms. OR-patterns `a|b` may bind whenever every branch binds the same name/type set (any order, no duplicates; wildcards may differ).
+- `Pt{=y x}` expands to `Pt{y=y x=x}`, `Pt{=y x=e}` and mid-literal `Resp{status=s =raw}` mix explicit and shorthand fields, `Pt{y x}` stays positional. Each field once (E108).
 - `f(b=g() a=h())` runs g then h. Positional args keep their index. Unknown or duplicate named args fail E121.
 - Trailing defaults must be constant. `scale(x,k=3) uint: x*k` accepts scale(2) or scale(2,4). Function pointers require all arguments.
 - `Box.Data(x)` infers `Box<T>` from a typed payload or expected result. Use `b Box<byte> = Box.Empty()` for a payload-free variant.
@@ -40,5 +40,5 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 
 ## Builtins & Stdlib
 - `json.push_f64(&buf,n)` writes a round-tripping decimal. NaN and infinities return false and leave buf unchanged.
-- Pure: crc32_u8/u32/u64 popcnt clz ctz bswap32/64. Effectful: sys_random(io mem), sha256_block(mem), asm_u32(mmio, const word). x86_64-raw excludes sys_random.
+- Pure: crc32_u8/u32/u64 popcnt clz ctz bswap32/64 umulh. Effectful: sys_random(io mem), sha256_block(mem), asm_u32(mmio, const word). x86_64-raw excludes sys_random.
 - std: async bytes cli crypto fs gzip h2 hpack http io json json_ext log map(fixed default, opt-in keyed or random) math mem(Arena.dup trust arena, uses alloc) net os par path rand regex regex_ext sort str(Buf.truncate) sync tar testing time tls toml url vec(Vec.truncate).

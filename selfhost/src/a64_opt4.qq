@@ -52,24 +52,21 @@ flush_epilog(g *AGen) uses alloc mem:
  ep = g.a.pos(); if g.ep_brs.len > 0 { g.a.no_retarget = ep; for i..g.ep_brs.len: g.a.patch_b_here(g.ep_brs[i]); g.ep_brs.clear() }
  emit_epilog_pop(g); g.a.ret()
 
+_patch_sp_adj(g *AGen, idx, fsz uint, is_sub bool) uses alloc:
+ bi = if is_sub: 0xd10003ff else: 0x910003ff
+ if fsz <= 0xfff: g.a.words[idx] = (bi | (fsz << 10)) as word
+ elif (fsz & 0xfff) == 0 && (fsz >> 12) <= 0xfff: g.a.words[idx] = (bi | 0x00400000 | ((fsz >> 12) << 10)) as word
+ else:
+  th = g.a.pos(); g.a.movz(16, fsz & 0xffff, 0); g.a.movk(16, (fsz >> 16) & 0xffff, 1)
+  g.a.emit(if is_sub: 0xcb3063ff else: 0x8b3063ff); g.a.b(((idx + 1) as int) - (g.a.pos() as int))
+  d = (th as int) - (idx as int); g.a.chk26(d); g.a.words[idx] = encode_b(d)
+
 /// Patches prologue `sub sp, sp, #fsz` and all epilogue `add sp, sp, #fsz` for positive-FP frames.
 patch_pos_frame(g *AGen, p uint) uses alloc mem:
  fsz = pool.align_u(g.tmax, 16)
  if fsz >= (1 << 28) { g.has_err = true; return }
- if fsz <= 0xfff: g.a.words[p] = (0xd10003ff | (fsz << 10)) as word
- elif (fsz & 0xfff) == 0 && (fsz >> 12) <= 0xfff: g.a.words[p] = (0xd14003ff | ((fsz >> 12) << 10)) as word
- else:
-  th = g.a.pos(); g.a.movz(16, fsz & 0xffff, 0); g.a.movk(16, (fsz >> 16) & 0xffff, 1)
-  g.a.emit(0xcb3063ff); g.a.b(((p + 1) as int) - (g.a.pos() as int))
-  d = (th as int) - (p as int); g.a.chk26(d); g.a.words[p] = encode_b(d)
- for i..g.ep_patches.len:
-  ep = g.ep_patches[i]
-  if fsz <= 0xfff: g.a.words[ep] = (0x910003ff | (fsz << 10)) as word
-  elif (fsz & 0xfff) == 0 && (fsz >> 12) <= 0xfff: g.a.words[ep] = (0x914003ff | ((fsz >> 12) << 10)) as word
-  else:
-   th = g.a.pos(); g.a.movz(16, fsz & 0xffff, 0); g.a.movk(16, (fsz >> 16) & 0xffff, 1)
-   g.a.emit(0x8b3063ff); g.a.b(((ep + 1) as int) - (g.a.pos() as int))
-   d = (th as int) - (ep as int); g.a.chk26(d); g.a.words[ep] = encode_b(d)
+ _patch_sp_adj(g, p, fsz, true)
+ for i..g.ep_patches.len: _patch_sp_adj(g, g.ep_patches[i], fsz, false)
  g.ep_patches.clear()
 
 _alu64_enc(op uint) uint:
@@ -208,6 +205,7 @@ try_load_field_to(g *AGen, eid, rd, ty uint) bool uses alloc mem:
  fc = fold_field(g.sm, eid)
  if fc.kind == 0: return false
  if fc.kind == 2:
+  if is_sroa_loc(g, fc.base) { fl = a64_chk.sroa_flid(g, fc.base, g.sm.einfo[eid].r2); if fl != NO { ld_loc(g, rd, fl, ty); return true }; return false }
   if is_sp_param(g, fc.base) || g.loc_reg[fc.base] != 0: return false
   if is_ptr_param(g, fc.base) { if !_uoff_ok(sz, fc.off) { return false }; pl = g.sp_ptr[fc.base]; br = g.loc_reg[pl]; if br == 0 { ld64_fp(g, 16, g.loc_off[pl]); br = 16 }; _ld_uoff_sc(g, rd, br, fc.off, ty); return true }
   ld_fp_scalar(g, rd, g.loc_off[fc.base] + fc.off, ty); return true
@@ -333,17 +331,26 @@ try_emit_pair_fld(g *AGen, s, i, n uint) uint uses alloc mem:
      if f0.off == f1.off + 8 && f1.off <= 504 && (f1.off & 7) == 0 { g.a.stp_off(v1, v0, b0, f1.off as int); return 2 }
  0
 
+emit_copy_off(a *Asm, dr, doff, sr, soff, n uint) uses alloc:
+ o = 0
+ while o + 16 <= n { a.ldp_off(16, 17, sr, (soff + o) as int); a.stp_off(16, 17, dr, (doff + o) as int); o += 16 }
+ if o + 8 <= n { a.ldr_uoff(17, sr, 8, soff + o); a.str_uoff(17, dr, 8, doff + o); o += 8 }
+ if o + 4 <= n { a.ldr_uoff(17, sr, 4, soff + o); a.str_uoff(17, dr, 4, doff + o); o += 4 }
+ if o + 2 <= n { a.ldr_uoff(17, sr, 2, soff + o); a.str_uoff(17, dr, 2, doff + o); o += 2 }
+ if o < n { a.ldr_uoff(17, sr, 1, soff + o); a.str_uoff(17, dr, 1, doff + o) }
+
+emit_zero_off(a *Asm, dr, doff, n uint) uses alloc:
+ o = 0
+ while o + 16 <= n { a.stp_off(31, 31, dr, (doff + o) as int); o += 16 }
+ if o + 8 <= n { a.str_uoff(31, dr, 8, doff + o); o += 8 }
+ if o + 4 <= n { a.str_uoff(31, dr, 4, doff + o); o += 4 }
+ if o + 2 <= n { a.str_uoff(31, dr, 2, doff + o); o += 2 }
+ if o < n { a.str_uoff(31, dr, 1, doff + o) }
+
 /// Zeroes `[FP + off .. FP + off + n)` directly via `stp xzr, xzr, [x29, #off]` when in range.
 emit_zero_fp(g *AGen, off, n uint) uses alloc:
  if n == 0: return
- if n <= 128 && off + n <= 512 && (off & 7) == 0:
-  g.used_fp = true; o = 0
-  while o + 16 <= n { g.a.stp_off(31, 31, FP, (off + o) as int); o += 16 }
-  if o + 8 <= n { g.a.str_uoff(31, FP, 8, off + o); o += 8 }
-  if o + 4 <= n { g.a.str_uoff(31, FP, 4, off + o); o += 4 }
-  if o + 2 <= n { g.a.str_uoff(31, FP, 2, off + o); o += 2 }
-  if o < n { g.a.str_uoff(31, FP, 1, off + o) }
-  return
+ if n <= 128 && off + n <= 512 && (off & 7) == 0 { g.used_fp = true; emit_zero_off(&g.a, FP, off, n); return }
  fp_addr(g, 14, off); emit_zero(g, 14, n)
 
 /// Copies `n` bytes from register `src` to `[FP + dst_off]` without `fp_addr` when in range.
@@ -352,13 +359,7 @@ emit_copy_fp_dst(g *AGen, dst_off, src, n uint) uses alloc:
  if n <= 128 && dst_off + n <= 512 && (dst_off & 7) == 0:
   g.used_fp = true
   sr = if src == 16 || src == 17 { g.a.mov_reg(X15, src); X15 } else: src
-  o = 0
-  while o + 16 <= n { g.a.ldp_off(16, 17, sr, o as int); g.a.stp_off(16, 17, FP, (dst_off + o) as int); o += 16 }
-  if o + 8 <= n { g.a.ldr_uoff(17, sr, 8, o); g.a.str_uoff(17, FP, 8, dst_off + o); o += 8 }
-  if o + 4 <= n { g.a.ldr_uoff(17, sr, 4, o); g.a.str_uoff(17, FP, 4, dst_off + o); o += 4 }
-  if o + 2 <= n { g.a.ldr_uoff(17, sr, 2, o); g.a.str_uoff(17, FP, 2, dst_off + o); o += 2 }
-  if o < n { g.a.ldr_uoff(17, sr, 1, o); g.a.str_uoff(17, FP, 1, dst_off + o) }
-  return
+  emit_copy_off(&g.a, FP, dst_off, sr, 0, n); return
  sr = if src == 14 { g.a.mov_reg(X15, src); X15 } else: src
  fp_addr(g, 14, dst_off); emit_copy(g, 14, sr, n)
 
@@ -368,27 +369,14 @@ emit_copy_fp_src(g *AGen, dst, src_off, n uint) uses alloc:
  if n <= 128 && src_off + n <= 512 && (src_off & 7) == 0:
   g.used_fp = true
   dr = if dst == 16 || dst == 17 { g.a.mov_reg(X14, dst); X14 } else: dst
-  o = 0
-  while o + 16 <= n { g.a.ldp_off(16, 17, FP, (src_off + o) as int); g.a.stp_off(16, 17, dr, o as int); o += 16 }
-  if o + 8 <= n { g.a.ldr_uoff(17, FP, 8, src_off + o); g.a.str_uoff(17, dr, 8, o); o += 8 }
-  if o + 4 <= n { g.a.ldr_uoff(17, FP, 4, src_off + o); g.a.str_uoff(17, dr, 4, o); o += 4 }
-  if o + 2 <= n { g.a.ldr_uoff(17, FP, 2, src_off + o); g.a.str_uoff(17, dr, 2, o); o += 2 }
-  if o < n { g.a.ldr_uoff(17, FP, 1, src_off + o); g.a.str_uoff(17, dr, 1, o) }
-  return
+  emit_copy_off(&g.a, dr, 0, FP, src_off, n); return
  dr = if dst == 15 { g.a.mov_reg(X14, dst); X14 } else: dst
  fp_addr(g, 15, src_off); emit_copy(g, dr, 15, n)
 
 /// Copies `n` bytes between two frame slots `[FP + src_off] -> [FP + dst_off]` directly when in range.
 emit_copy_fp_fp(g *AGen, dst_off, src_off, n uint) uses alloc:
  if n == 0 || dst_off == src_off: return
- if n <= 128 && dst_off + n <= 512 && src_off + n <= 512 && (dst_off & 7) == 0 && (src_off & 7) == 0:
-  g.used_fp = true; o = 0
-  while o + 16 <= n { g.a.ldp_off(16, 17, FP, (src_off + o) as int); g.a.stp_off(16, 17, FP, (dst_off + o) as int); o += 16 }
-  if o + 8 <= n { g.a.ldr_uoff(17, FP, 8, src_off + o); g.a.str_uoff(17, FP, 8, dst_off + o); o += 8 }
-  if o + 4 <= n { g.a.ldr_uoff(17, FP, 4, src_off + o); g.a.str_uoff(17, FP, 4, dst_off + o); o += 4 }
-  if o + 2 <= n { g.a.ldr_uoff(17, FP, 2, src_off + o); g.a.str_uoff(17, FP, 2, dst_off + o); o += 2 }
-  if o < n { g.a.ldr_uoff(17, FP, 1, src_off + o); g.a.str_uoff(17, FP, 1, dst_off + o) }
-  return
+ if n <= 128 && dst_off + n <= 512 && src_off + n <= 512 && (dst_off & 7) == 0 && (src_off & 7) == 0 { g.used_fp = true; emit_copy_off(&g.a, FP, dst_off, FP, src_off, n); return }
  fp_addr(g, 14, dst_off); emit_copy_fp_src(g, 14, src_off, n)
 
 /// Writes `return none`, `return ""`, `return Struct{}`, or `return local` directly to `sret` without a temp slot.

@@ -56,8 +56,8 @@ impl Checker<'_> {
                 for (i, p) in ps.iter().enumerate() { self.check_pattern(ctx, scrut_ty, p, span, bind && i == 0); }
                 if ctx.report && self.diags.items.len() == before && let Ty::Enum(eid) = *self.types.get(scrut_ty) {
                     let en = &self.types.enums[eid.0 as usize];
-                    if ps.windows(2).any(|w| !binding_layout(&w[0], en).eq(binding_layout(&w[1], en))) {
-                        self.diags.error("E116", span, "match alternatives must have identical names and field types through the last named binding");
+                    if ps.windows(2).any(|w| !same_bindings(&w[0], &w[1], en)) {
+                        self.diags.error("E116", span, "match alternatives must bind the same names with the same types");
                     }
                 }
             }
@@ -70,7 +70,11 @@ impl Checker<'_> {
                             self.diags.error("E111", span, format!("variant '{name}' has {nf} field(s), pattern binds {}", binds.len()));
                         }
                         for (i, b) in binds.iter().enumerate() {
-                            if bind && b != "_" { ctx.define(b, fields.get(i).map_or(self.types.error, |f| f.1)); }
+                            if b == "_" { continue; }
+                            if ctx.report && binds[..i].contains(b) {
+                                self.diags.error("E116", span, format!("duplicate pattern binding '{b}'"));
+                            }
+                            if bind { ctx.define(b, fields.get(i).map_or(self.types.error, |f| f.1)); }
                         }
                     } else if ctx.report && (*dot || !binds.is_empty() || !self.pattern_const(ctx, scrut_ty, name, span)) {
                         self.diags.error("E107", span, format!("unknown enum variant '{name}'"));
@@ -126,8 +130,11 @@ impl Checker<'_> {
     }
 }
 
-// QQ and the C backend can disagree on the sizes of empty fields and optionals.
-// Require identical types through the last named field across alternatives.
+fn same_bindings(a: &Pattern, b: &Pattern, en: &EnumInfo) -> bool {
+    let named = |p| binding_layout(p, en).filter(|(n, _)| *n != "_");
+    named(a).count() == named(b).count() && named(a).all(|x| named(b).any(|y| x == y))
+}
+
 fn binding_layout<'a>(p: &'a Pattern, en: &'a EnumInfo) -> impl Iterator<Item = (&'a str, TyId)> {
     let mut names: &[String] = &[];
     let mut fields: &[(String, TyId, u64)] = &[];
@@ -135,8 +142,7 @@ fn binding_layout<'a>(p: &'a Pattern, en: &'a EnumInfo) -> impl Iterator<Item = 
         names = binds;
         fields = &en.variants[vi].fields;
     }
-    let n = names.iter().rposition(|b| b != "_").map_or(0, |i| i + 1);
-    names.iter().take(n).zip(fields).map(|(b, (_, ty, _))| (b.as_str(), *ty))
+    names.iter().zip(fields).map(|(b, (_, ty, _))| (b.as_str(), *ty))
 }
 
 pub(super) fn bindings(p: &Pattern, en: &EnumInfo, f: &mut impl FnMut(usize, &str, TyId)) {

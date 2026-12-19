@@ -328,16 +328,6 @@ fn compute_ptr_params(prog: &MirProgram, live: &[bool]) -> Vec<Vec<bool>> {
     for &fid in &prog.addr_taken_fns {
         if let Some(slot) = addr_taken.get_mut(fid.0 as usize) { *slot = true; }
     }
-    for (i, f) in prog.fns.iter().enumerate() {
-        if !live[i] { continue; }
-        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let Inst::FnAddr(_, fid) = *inst
-                && let Some(slot) = addr_taken.get_mut(fid.0 as usize)
-            {
-                *slot = true;
-            }
-        }
-    }
     let mut out: Vec<Vec<bool>> = prog.fns.iter().map(|f| vec![false; f.params.len()]).collect();
     let mut defs = Vec::new();
     for _ in 0..4 {

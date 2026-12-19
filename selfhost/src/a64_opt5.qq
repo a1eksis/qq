@@ -62,7 +62,7 @@ try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
  if g.hwc_reg != 0: return false
  if f.recv != NO && g.self_reg == 0: return false
  for i..g.loc_ty.len:
-  if i < f.par_n && is_ptr_param(g, i): continue
+  if is_ptr_param(g, i) || is_sroa_loc(g, i): continue
   if g.loc_wt[i] > 1 && g.loc_reg[i] == 0: return false
   if g.loc_nopin[i] != 0 && g.loc_wt[i] > 1: return false
  min_pin = 9
@@ -395,3 +395,44 @@ try_ret_struct(g *AGen, eid uint) bool uses alloc mem:
  if sr != 0: g.a.mov_reg(0, sr)
  if f.fallible: g.a.movz(1, 0, 0)
  emit_epilog(g); true
+
+// --- 5. Match payload binding (zero-overhead single/same-offset + per-tag OR-pattern dispatch) ---
+emit_bind_one(g *AGen, sslot, foff uint, pb PatBind) uses alloc mem:
+ sz = ty_size_c(g, pb.ty)
+ if sz == 0: return
+ if is_scalar(g.sm, pb.ty) { ld_fp_scalar(g, 0, sslot + foff, pb.ty); st_loc(g, 0, pb.var_id, pb.ty) }
+ else { a64_opt4.emit_copy_fp_fp(g, g.loc_off[pb.var_id], sslot + foff, sz) }
+
+emit_or_match_bind(g *AGen, sslot, sty uint, ar MatchArm) uses alloc mem:
+ sm = g.sm; pi0 = sm.pinfo[ar.p_s]; en = sm.enums[sm.tys[sty].a]; v0 = sm.evars[en.v_s + pi0.vid]
+ same = true
+ for j in 1..ar.p_n:
+  pij = sm.pinfo[ar.p_s + j]
+  if pij.is_const || pij.vid == NO { same = false; break }
+  vj = sm.evars[en.v_s + pij.vid]
+  for bi..pi0.b_n:
+   pb = sm.pbinds[pi0.b_s + bi]
+   if pb.var_id == NO || ty_size_c(g, pb.ty) == 0: continue
+   bj = patterns.bind_index(sm, ar.p_s, ar.p_s + j, bi)
+   if bj == NO || bj >= vj.f_n || sm.vfields[vj.f_s + bj].off != sm.vfields[v0.f_s + bi].off { same = false; break }
+  if !same: break
+ if same:
+  for bi..pi0.b_n { pb = sm.pbinds[pi0.b_s + bi]; if pb.var_id != NO: emit_bind_one(g, sslot, sm.vfields[v0.f_s + bi].off, pb) }
+  return
+ ld_fp_scalar(g, 1, sslot, T_U32); eb = g.scr.len
+ for j..ar.p_n:
+  pij = sm.pinfo[ar.p_s + j]
+  if pij.is_const || pij.vid == NO: continue
+  vj = sm.evars[en.v_s + pij.vid]
+  j_nx = 0
+  if pij.vid == 0 { j_nx = g.a.reserve() }
+  else { if pij.vid <= 0xfff: g.a.cmp_imm(1, pij.vid) else { g.a.mov_imm64(16, pij.vid); g.a.cmp(1, 16) }; j_nx = g.a.reserve() }
+  for bi..pi0.b_n:
+   pb = sm.pbinds[pi0.b_s + bi]
+   if pb.var_id == NO || ty_size_c(g, pb.ty) == 0: continue
+   bj = patterns.bind_index(sm, ar.p_s, ar.p_s + j, bi)
+   if bj != NO && bj < vj.f_n: emit_bind_one(g, sslot, sm.vfields[vj.f_s + bj].off, pb)
+  g.scr.push(g.a.reserve())
+  if pij.vid == 0: g.a.patch_cbnz_here(j_nx, 1) else: g.a.patch_cc_here(j_nx, CC_NE)
+ for i in eb..g.scr.len: g.a.patch_b_here(g.scr[i])
+ g.scr.len = eb

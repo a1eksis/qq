@@ -21,9 +21,9 @@ _u64_le(p const *byte,o uint) uint:
 _swar_eq(w,pat uint) uint { x=w^pat; ((x-_SWAR_ONES)&(~x))&_SWAR_HIGH }
 _swar_empty(w uint) uint: (~(w|(w<<7)))&_SWAR_HIGH
 _swar_tomb(w uint) uint: ((~w)&(w<<7))&_SWAR_HIGH
-_mix64(x uint) uint { v=(x^(x>>29))*_WY_M1; v^(v>>32) }
-_mix64_s(x,s uint) uint { v=((x^(x>>29))^s)*_WY_M1; v^(v>>32) }
-_mix64_2(x uint) uint { v=(x^(x>>31))*_WY_M2; v^(v>>32) }
+_wymix(a,b uint) uint: (a*b)^umulh(a,b)
+_wymix1(a uint) uint { lo=a*_WY_M1; umulh(a,_WY_M1)^lo }
+_wymix2(a uint) uint { lo=a*_WY_M2; umulh(a,_WY_M2)^lo }
 
 _hash_bytes(p const *byte,n,seed uint) uint:
  if n>16:
@@ -34,16 +34,14 @@ _hash_bytes(p const *byte,n,seed uint) uint:
    i+=16
   h1=(h1^_u64_le(p,n-16))*_WY_M1
   h2=(h2^_u64_le(p,n-8))*_WY_M2
-  return _mix64(h1^h2)
+  return _wymix(h1^_WY_M1,h2^_WY_M2)
  if n>=8:
-  w0=_u64_le(p,0)^seed^n; w1=_u64_le(p,n-8)^_WY_K1
-  v=((w0^(w0>>31))*_WY_M1)^((w1^(w1>>31))*_WY_M2)
-  return v^(v>>32)
+  return _wymix(_u64_le(p,0)^seed^n,_u64_le(p,n-8)^_WY_K1)
  if n>=4:
-  return _mix64((seed^n)^((_u32_le(p,0)<<32)|_u32_le(p,n-4)))
+  return _wymix((seed^n)^((_u32_le(p,0)<<32)|_u32_le(p,n-4)),_WY_M1)
  if n>0:
-  return _mix64((seed^n)^(((p[0] as uint)<<16)|((p[n>>1] as uint)<<8)|(p[n-1] as uint)))
- _mix64(seed)
+  return _wymix((seed^n)^(((p[0] as uint)<<16)|((p[n>>1] as uint)<<8)|(p[n-1] as uint)),_WY_M1)
+ _wymix(seed,_WY_M1)
 
 _sip13_raw(k0,k1 uint,p const *byte,n uint) uint:
  v0=k0^0x736f6d6570736575; v1=k1^0x646f72616e646f6d
@@ -272,7 +270,7 @@ U64Map._grow(nc uint) uses alloc mem:
    while lm!=0:
     os=ctz(lm)>>3; lm&=lm-1
     ob=((gi<<3)+os)<<1; k=okv[ob]; v=okv[ob+1]
-    g=_mix64_s(k,sd)&gmask; cw=nctrl[g]
+    g=_wymix1(k^sd)&gmask; cw=nctrl[g]
     while (cw as int)<0 { g=(g+1)&gmask; cw=nctrl[g] }
     ns=8-(clz(cw)>>3)
     nctrl[g]=cw|(((w>>(os<<3))&0xff)<<(ns<<3))
@@ -283,7 +281,7 @@ U64Map._grow(nc uint) uses alloc mem:
    while lm!=0:
     os=ctz(lm)>>3; lm&=lm-1
     ob=((gi<<3)+os)<<1; k=okv[ob]; v=okv[ob+1]
-    g=_mix64_2(_mix64_s(k,sd)^k1v)&gmask; cw=nctrl[g]
+    g=_wymix2(_wymix1(k^sd)^k1v)&gmask; cw=nctrl[g]
     while (cw as int)<0 { g=(g+1)&gmask; cw=nctrl[g] }
     ns=8-(clz(cw)>>3)
     nctrl[g]=cw|(((w>>(os<<3))&0xff)<<(ns<<3))
@@ -326,8 +324,8 @@ U64Map._set_tomb(key,val,h uint) uses mem:
 U64Map.set(key,val uint) uses alloc:
  trust:
   if fill>=cap-(cap>>2): _rehash()
-  h=_mix64_s(key,seed)
-  if keyed: h=_mix64_2(h^k1)
+  h=_wymix1(key^seed)
+  if keyed: h=_wymix2(h^k1)
   if fill>len { _set_tomb(key,val,h); return }
   gmask=(cap>>3)-1; c=ctrl; p=kv
   tag=0x80|(h>>57); tpat=tag*_SWAR_ONES
@@ -349,8 +347,8 @@ U64Map.set(key,val uint) uses alloc:
 U64Map.get(key uint) ?uint:
  if len==0: return none
  trust:
-  h=_mix64_s(key,seed)
-  if keyed: h=_mix64_2(h^k1)
+  h=_wymix1(key^seed)
+  if keyed: h=_wymix2(h^k1)
   gmask=(cap>>3)-1; c=ctrl; p=kv
   tpat=(0x80|(h>>57))*_SWAR_ONES; g=h&gmask
   while true:
@@ -368,8 +366,8 @@ U64Map.has(key uint) bool: if _=get(key): true else: false
 U64Map.remove(key uint) bool:
  if len==0: return false
  trust:
-  h=_mix64_s(key,seed)
-  if keyed: h=_mix64_2(h^k1)
+  h=_wymix1(key^seed)
+  if keyed: h=_wymix2(h^k1)
   gmask=(cap>>3)-1; c=ctrl; p=kv
   tpat=(0x80|(h>>57))*_SWAR_ONES; g=h&gmask
   while true:

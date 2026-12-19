@@ -1,5 +1,4 @@
-/// ARMv8-A+SHA2 single-block SHA-256 leaf thunk (`x0 = st`, `x1 = blk`), shared `K[64]` table,
-/// and scalar reference compression helper (used by the interpreter).
+/// ARMv8-A+SHA2 single-block SHA-256 leaf thunk (`x0 = st`, `x1 = blk`) and shared `K[64]` table.
 
 import a64_asm.*
 const K word[64] = [
@@ -85,27 +84,3 @@ emit_sha256_block(a *Asm, ro *Buf, hwc_off uint) uint uses alloc:
  a.patch_tbz_here(j_sw, 16, 1)
  _emit_sha256_scalar(a, k_off)
  entry
-
-_rotr(x word, n uint) word: (x >> n) | (x << (32 - n))
-
-/// Scalar FIPS 180-4 single-block compression (unaligned- and overlap-safe via bounce buffers).
-compress_block(sp *byte, bp const *byte) uses mem:
- h word[8]; b byte[64]; w word[64]
- memcpy(h.ptr as *byte, sp as const *byte, 32)
- memcpy(b.ptr, bp, 64)
- for i..16:
-  w[i] = ((b[i * 4] as word) << 24) | ((b[i * 4 + 1] as word) << 16) | ((b[i * 4 + 2] as word) << 8) | (b[i * 4 + 3] as word)
- for i in 16..64:
-  x0 = w[i - 15]; x1 = w[i - 2]
-  s0 = _rotr(x0, 7) ^ _rotr(x0, 18) ^ (x0 >> 3)
-  s1 = _rotr(x1, 17) ^ _rotr(x1, 19) ^ (x1 >> 10)
-  w[i] = w[i - 16] + s0 + w[i - 7] + s1
- a = h[0]; bb = h[1]; c = h[2]; d = h[3]; e = h[4]; f = h[5]; g = h[6]; hh = h[7]
- for i..64:
-  s1 = _rotr(e, 6) ^ _rotr(e, 11) ^ _rotr(e, 25)
-  t1 = hh + s1 + ((e & f) ^ ((~e) & g)) + K[i] + w[i]
-  s0 = _rotr(a, 2) ^ _rotr(a, 13) ^ _rotr(a, 22)
-  t2 = s0 + ((a & bb) ^ (a & c) ^ (bb & c))
-  hh = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2
- h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh
- memcpy(sp, h.ptr as const *byte, 32)

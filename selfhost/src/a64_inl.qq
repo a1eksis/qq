@@ -293,6 +293,22 @@ _bind_inl_self(g *AGen, ex Expr, ci ExprInfo, body_cf bool, new_self *uint, new_
   if body_cf && all_cf && g.esp < g.esp_lim { p0 = g.a.pos(); a64_expr.emit_addr(g, base); xr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, xr, p0); *new_sreg = xr }
   else { a64_expr.emit_addr(g, base); *new_self = alloc_tmp(g, 8, 8); st64_fp(g, 0, *new_self) }
 
+_bind_inl_args(g *AGen, f FnInfo, ex Expr, ei ExprInfo, body_cf, allow_loc bool, b_reg, b_off *uint[4]) uses alloc mem:
+ sm = g.sm
+ for ai..ex.ival:
+  pi = sm.arg_slot(ei.ord_s, ei.ord_n, ai); pt = sm.fparams[f.par_s + pi].ty; rest_cf = true
+  for aj in (ai + 1)..ex.ival { if !a64_opt.is_call_free(sm, g.cur_fn, sm.ctx.cargs[ex.d + aj].val) { rest_cf = false; break } }
+  p0 = g.a.pos(); av = sm.ctx.cargs[ex.d + ai].val; pr = a64_reg.pinned_of(g, av); ave = sm.ctx.exprs[av]; avei = sm.einfo[av]
+  is_loc = allow_loc && pr == 0 && ave.kind == EK_IDENT && avei.rk == RK_LOCAL
+  if (pr != 0 || is_loc) && (avei.ty == pt || (sm.is_ptr(avei.ty) && sm.is_ptr(pt))) && rest_cf:
+   (*b_reg)[pi] = pr; (*b_off)[pi] = if pr != 0: 0 else: g.loc_off[avei.r1]; continue
+  a64_expr.emit_coerce(g, av, pt, 0)
+  if body_cf && rest_cf && g.esp < g.esp_lim:
+   xr = 9 + g.esp; g.esp++; a64_opt3.mov_norm_from_x0(g, xr, p0, pt)
+   (*b_reg)[pi] = xr; (*b_off)[pi] = 0; continue
+  sl = alloc_tmp(g, 8, 8); st_fp_scalar(g, 0, sl, pt)
+  (*b_reg)[pi] = 0; (*b_off)[pi] = sl
+
 /// Inlines a non-recursive 1- or 2-statement pure leaf call directly into the caller's frame.
 try_inline_call(g *AGen, ex Expr, ei, ci ExprInfo, dst uint) bool uses alloc mem:
  fid = ci.r1; is_m = ci.rk == RK_METHOD; sm = g.sm
@@ -312,24 +328,7 @@ try_inline_call(g *AGen, ex Expr, ei, ci ExprInfo, dst uint) bool uses alloc mem
  new_self = 0; new_sreg = 0
  if is_m: _bind_inl_self(g, ex, ci, body_cf, &new_self, &new_sreg)
  b_reg uint[4]; b_off uint[4]
- for ai..ex.ival:
-  pi = sm.arg_slot(ei.ord_s, ei.ord_n, ai)
-  pt = sm.fparams[f.par_s + pi].ty
-  rest_cf = true
-  for aj in (ai + 1)..ex.ival:
-   if !a64_opt.is_call_free(sm, g.cur_fn, sm.ctx.cargs[ex.d + aj].val) { rest_cf = false; break }
-  p0 = g.a.pos()
-  av = sm.ctx.cargs[ex.d + ai].val
-  pr = a64_reg.pinned_of(g, av); ave = sm.ctx.exprs[av]; avei = sm.einfo[av]
-  is_loc = pr == 0 && ave.kind == EK_IDENT && avei.rk == RK_LOCAL
-  if (pr != 0 || is_loc) && (avei.ty == pt || (sm.is_ptr(avei.ty) && sm.is_ptr(pt))) && rest_cf:
-   b_reg[pi] = pr; b_off[pi] = if pr != 0: 0 else: g.loc_off[avei.r1]; continue
-  a64_expr.emit_coerce(g, av, pt, 0)
-  if body_cf && rest_cf && g.esp < g.esp_lim:
-   xr = 9 + g.esp; g.esp++; a64_opt3.mov_norm_from_x0(g, xr, p0, pt)
-   b_reg[pi] = xr; b_off[pi] = 0; continue
-  sl = alloc_tmp(g, 8, 8); st_fp_scalar(g, 0, sl, pt)
-  b_reg[pi] = 0; b_off[pi] = sl
+ _bind_inl_args(g, f, ex, ei, body_cf, true, &b_reg, &b_off)
  sv = _inl_push(g, fid, if two: f.par_n + 1 else: f.par_n, new_self, new_sreg, sv_esp, sv_tcur, &b_off, &b_reg)
  if two:
   p1 = g.a.pos(); a64_expr.emit_coerce(g, r0, vt0, 0)
@@ -388,18 +387,7 @@ try_inline_void(g *AGen, ex Expr, ei, ci ExprInfo) bool uses alloc mem:
  new_self = 0; new_sreg = 0
  if is_m: _bind_inl_self(g, ex, ci, true, &new_self, &new_sreg)
  b_reg uint[4]; b_off uint[4]
- for ai..ex.ival:
-  pi = sm.arg_slot(ei.ord_s, ei.ord_n, ai)
-  pt = sm.fparams[f.par_s + pi].ty
-  rest_cf = true
-  for aj in (ai + 1)..ex.ival:
-   if !a64_opt.is_call_free(sm, g.cur_fn, sm.ctx.cargs[ex.d + aj].val) { rest_cf = false; break }
-  p0 = g.a.pos()
-  av = sm.ctx.cargs[ex.d + ai].val; pr = a64_reg.pinned_of(g, av); avei = sm.einfo[av]
-  if pr != 0 && (avei.ty == pt || (sm.is_ptr(avei.ty) && sm.is_ptr(pt))) && rest_cf { b_reg[pi] = pr; b_off[pi] = 0; continue }
-  a64_expr.emit_coerce(g, av, pt, 0)
-  if rest_cf && g.esp < g.esp_lim { xr = 9 + g.esp; g.esp++; a64_opt3.mov_norm_from_x0(g, xr, p0, pt); b_reg[pi] = xr; b_off[pi] = 0; continue }
-  sl = alloc_tmp(g, 8, 8); st_fp_scalar(g, 0, sl, pt); b_reg[pi] = 0; b_off[pi] = sl
+ _bind_inl_args(g, f, ex, ei, true, false, &b_reg, &b_off)
  sv = _inl_push(g, fid, f.par_n, new_self, new_sreg, sv_esp, sv_tcur, &b_off, &b_reg)
  for i..f.body_n: a64_stmt.emit_stmt(g, sm.ctx.ids[f.body_s + i])
  _inl_pop(g, &sv)

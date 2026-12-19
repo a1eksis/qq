@@ -73,7 +73,7 @@ _parse_stmt_in(p *Parser) uint uses alloc mem io:
   st = mk_s(SK_USE, p.file, t.line, t.col)
   st.s = p.expect_id("variable name")
   _=p.expect(TK_EQ, "`=`")
-  st.a = _bound_value(p)
+  st.a = parse_bound_value(p)
   return add_s(p.ctx, st)
  if k == TK_IF:
   st = mk_s(SK_IF, p.file, t.line, t.col)
@@ -93,9 +93,9 @@ _parse_stmt_in(p *Parser) uint uses alloc mem io:
 
 _opt_ret_val(p *Parser) uint:
  k = p.peek_kind(0)
- if p.at_stmt_end() || k == TK_COMMA || k == TK_ELSE || k == TK_ELIF:
+ if p.at_stmt_end() || k == TK_COMMA || k == TK_RPAREN || k == TK_RBRACK || k == TK_ELSE || k == TK_ELIF:
   return NO
- pexpr.parse_expr(p)
+ parse_bound_value(p)
 
 _guard_else(p *Parser) bool:
  if !p.at(TK_ELSE): return false
@@ -103,7 +103,7 @@ _guard_else(p *Parser) bool:
  k != TK_COLON && k != TK_LBRACE && p.eat(TK_ELSE)
 
 // x = opt else tag  =>  x = if $v = opt: $v else: fail tag
-_bound_value(p *Parser) uint:
+parse_bound_value(p *Parser) uint uses alloc mem io:
  cond = pexpr.parse_expr(p)
  if !_guard_else(p): return cond
  k = p.peek_kind(0)
@@ -137,7 +137,7 @@ _parse_expr_stmt(p *Parser, t Tok) uint:
   return add_s(p.ctx, st)
  aop = _eat_assign_op(p)
  if aop != 0:
-  val = if aop == AO_SET: _bound_value(p) else: pexpr.parse_expr(p)
+  val = parse_bound_value(p)
   st = mk_s(SK_ASSIGN, p.file, t.line, t.col)
   st.a = lhs; st.b = aop; st.c = val
   return add_s(p.ctx, st)
@@ -168,7 +168,7 @@ _try_unpack(p *Parser, t Tok) uint:
  if p.sc.strs.len < sm + 2 || (!p.eat(TK_EQ) && !p.eat(TK_COLONEQ)):
   p.sc.strs.truncate(sm); p.restore(mk); return NO
  sp = commit<str>(&p.ctx.strs, &p.sc.strs, sm)
- rhs = _bound_value(p)
+ rhs = parse_bound_value(p)
  st = mk_s(SK_UNPACK, p.file, t.line, t.col); st.a = sp.s; st.b = sp.n; st.c = rhs
  add_s(p.ctx, st)
 
@@ -186,7 +186,7 @@ _try_typed_decl(p *Parser, t Tok) uint:
   return NO
  if p.eat(TK_EQ):
   p.ctx.silent = mk.silent
-  val = _bound_value(p)
+  val = parse_bound_value(p)
   st = mk_s(SK_DECL, p.file, t.line, t.col)
   st.s = nm; st.a = ty; st.b = val
   return add_s(p.ctx, st)
@@ -326,8 +326,9 @@ parse_match_parts(p *Parser) MatchParts uses alloc mem io:
  pc = p.in_arg; pa = p.stop_as
  p.in_arg = false; p.stop_as = false
  am = p.sc.arms.len; fr = p.open_frame(2, "expected indented match arms")
+ pb = p.in_brace; if fr.kind == 1: p.in_brace = true
  while p.frame_next(&fr) { ar = _parse_arm(p); p.sc.arms.push(ar); p.frame_step(&fr) }
- p.close_frame(fr)
+ p.close_frame(fr); p.in_brace = pb
  p.in_arg = pc; p.stop_as = pa
  ap = commit<MatchArm>(&p.ctx.arms, &p.sc.arms, am)
  MatchParts{scrut=sc s=ap.s n=ap.n}
@@ -337,6 +338,22 @@ parse_match(p *Parser, t Tok) uint uses alloc mem io:
  st = mk_s(SK_MATCH, p.file, t.line, t.col)
  st.a = mp.scrut; st.b = mp.s; st.c = mp.n
  add_s(p.ctx, st)
+
+_at_match_brace_block(p *Parser) bool:
+ if !p.at(TK_COLON) || p.peek_kind(1) != TK_LBRACE: return false
+ i = 2; k = p.peek_kind(i)
+ while k == TK_NL || k == TK_SEMI || k == TK_DOC { i++; k = p.peek_kind(i) }
+ if k in TK_RBRACE, TK_RETURN, TK_BREAK, TK_CONTINUE, TK_FAIL, TK_DEFER, TK_WITH, TK_USE, TK_WHILE, TK_FOR: return true
+ depth = 0
+ while k != TK_EOF:
+  if k == TK_LBRACE: depth++
+  elif k == TK_RBRACE:
+   if depth == 0: return false
+   depth--
+  elif depth == 0 && (k in TK_SEMI, TK_COLONEQ, TK_PLUSPLUS, TK_MINUSMINUS, TK_PLUSEQ, TK_MINUSEQ, TK_STAREQ, TK_SLASHEQ, TK_PCTEQ, TK_ANDEQ, TK_OREQ, TK_CARETEQ, TK_SHLEQ, TK_SHREQ, TK_QQEQ):
+   return true
+  i++; k = p.peek_kind(i)
+ false
 
 _parse_arm(p *Parser) MatchArm:
  t = p.cur()
@@ -348,7 +365,9 @@ _parse_arm(p *Parser) MatchArm:
  if p.eat(TK_FATARROW):
   if p.at(TK_LBRACE): bd = parse_block(p)
   else { one = parse_stmt(p); bd = p.one_id(one) }
- else: bd = parse_block(p)
+ else:
+  if _at_match_brace_block(p): p.bump()
+  bd = parse_block(p)
  MatchArm{p_s=pp.s p_n=pp.n b_s=bd.s b_n=bd.n line=t.line col=t.col}
 
 _mk_pat(k uint, s str, iv uint, neg, dot bool, bs, bn uint) Pat:

@@ -215,39 +215,48 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
  if files.len == 0 { ent = resolve_entry(&fsp); if ent.len == 0 { files.close(); fsp.close(); return 2 as int }; files.push(ent) }
  use edits=vec.new<load.Edit>(); use preview=str.buf_new()
  touched=vec.new<Buf>()
- tot_ed = 0; tot_fl = 0; max_p = if fix && !dry_run: 9 else: 1
+ tot_ed = 0; tot_fl = 0; remaining = 8; aborted = false
  t_start = os.now_ns()
  load_ns = 0; chk_ns = 0
  has_err = false
- for pass..max_p:
+ while true:
   t0 = os.now_ns()
   ctx = ast.ctx_new(); defer close_ctx_srcs(&ctx)
   ctx.quiet = compact || as_json || fix
   lok = load.load_edits(&ctx,&files,edits.as_slice())
   t1 = os.now_ns(); load_ns += t1 - t0
-  if !lok:
-   has_err = true
-   autofix.render_check(&ctx, compact, as_json, true, if atomic: 0 else: tot_ed, tot_fl, dry_run, "","")
-   break
-  sm = chk.check_ex(&ctx, warn_leaks, freestanding, has_sl, stack_limit)
-  t2 = os.now_ns(); chk_ns += t2 - t1
-  has_err = ctx.errs > 0
+  has_err = !lok
   ds = ""
-  if fix && has_err && ctx.diags.len > 0 && (dry_run||pass+1<max_p):
-   close_checked(&sm)
-   fr = autofix.apply_fixes(&ctx, &files, from_mf,dry_run,as_json,atomic,&touched,&edits,&preview)
-   if fr.edits > 0:
-    tot_ed += fr.edits; tot_fl += fr.files
-    if !dry_run: continue
-  elif !has_err && dead:
-   rr = reach.compute(&sm, sm.main_fn, false)
-   ds = reach.format_dead(&ctx, &sm, &rr)
-   rr.close()
-  if atomic&&edits.len>0:
-   if !has_err&&!autofix.publish(edits.as_slice()):
-    ast.err_code(&ctx,"E001",0,1,1,"fix aborted: source changed or output failed")
+  if lok:
+   sm = chk.check_ex(&ctx, warn_leaks, freestanding, has_sl, stack_limit)
+   t2 = os.now_ns(); chk_ns += t2 - t1
+   has_err = ctx.errs > 0
+   if fix && has_err && !aborted:
+    close_checked(&sm)
+    if remaining > 0 && ctx.diags.len > 0:
+     fr = autofix.apply_fixes(&ctx, &files, from_mf,dry_run,as_json,atomic,&touched,&edits,&preview)
+     if fr.edits > 0:
+      tot_ed += fr.edits; tot_fl += fr.files
+      if !dry_run { remaining--; continue }
+   elif !has_err && dead && !aborted:
+    rr = reach.compute(&sm, sm.main_fn, false)
+    ds = reach.format_dead(&ctx, &sm, &rr)
+    rr.close()
+  if has_err && edits.len > 0:
+   // Recheck disk once. Staged diagnostics can point past the original source.
+   edits.clear(); aborted = true
+   continue
+  if !has_err && (aborted || edits.len > 0):
+   failed=autofix.publish(edits.as_slice())
+   if aborted || failed<edits.len:
+    fi=0
+    if failed<edits.len:
+     for i..ctx.files.len:
+      if ctx.files[i].path==edits[failed].path.as_str() { fi=i; break }
+    ctx.diags.clear(); ds=""
+    ast.err_code(&ctx,"E001",fi,1,1,"fix aborted: source changed or output failed")
     has_err=true
-   if has_err: tot_ed=0
+  if atomic && has_err { tot_ed = 0; tot_fl = 0 }
   autofix.render_check(&ctx,compact,as_json,has_err,tot_ed,tot_fl,dry_run,ds,preview.as_str())
   break
  if timings: print_timings(load_ns, chk_ns, "", 0, os.now_ns() - t_start)

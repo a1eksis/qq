@@ -70,18 +70,18 @@ fn mod_name_of(path: &Path) -> String {
 }
 
 pub fn load_and_check(files: &[PathBuf]) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
-    load_inner(files, CheckOpts::default(), None, None)
+    load_inner(files, CheckOpts::default(), None, None, &[])
 }
 
 pub fn load_and_check_opts_std(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
-    load_inner(files, opts, trusted_std, None)
+    load_inner(files, opts, trusted_std, None, &[])
 }
 
-pub fn load_and_check_timed(files: &[PathBuf], opts: CheckOpts, timings: Option<&mut Timings>) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
-    load_inner(files, opts, None, timings)
+pub(super) fn load_and_check_timed(files: &[PathBuf], opts: CheckOpts, timings: Option<&mut Timings>, edits: &[super::fix::Edit]) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+    load_inner(files, opts, None, timings, edits)
 }
 
-fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, timings: Option<&mut Timings>) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, timings: Option<&mut Timings>, edits: &[super::fix::Edit]) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
     let mut sm = SourceMap::new();
     let mut diags = DiagBag::default();
     let mut arena = Arena::default();
@@ -182,7 +182,8 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         }
         seen_names.insert(mod_name.clone());
 
-        let src = match fs::read_to_string(&path) {
+        let staged = edits.iter().find(|e| e.path == path);
+        let src = match staged.map_or_else(|| fs::read_to_string(&path), |e| Ok(e.after.clone())) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("qqc: cannot read {}: {e}", path.display());
@@ -309,7 +310,7 @@ pub struct CompileOpts {
 }
 
 pub fn compile_mir(files: &[PathBuf], co: CompileOpts, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram), i32> {
-    match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit }, timings.as_deref_mut()) {
+    match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit }, timings.as_deref_mut(), &[]) {
         Ok((sm, checked, diags)) => {
             if !diags.items.is_empty() { eprint!("{}", diags.render_human(&sm)); }
             let tl = Instant::now();

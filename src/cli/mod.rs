@@ -1,3 +1,4 @@
+mod fix;
 mod loader;
 mod peer_refs;
 mod project;
@@ -11,7 +12,6 @@ use crate::span::{DiagBag, SourceMap, json_esc};
 use crate::types::FnId;
 pub use loader::{load_and_check, load_and_check_opts_std};
 use loader::{CompileOpts, Timings, compile_mir, finish_run, load_and_check_timed, resolve_input_files};
-use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -103,7 +103,7 @@ fn print_usage() {
          Usage:\n  \
            qq init [dir]\n  \
            qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
-           qq check [--json|--compact] [--fix] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--timings] [files...]\n  \
+           qq check [--json|--compact] [--fix [--dry-run|--atomic]] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--timings] [files...]\n  \
            qq sigs [--pub] [--json] [--no-deps] [--layout] [--lines] [files...]\n  \
            qq sym <Name> [--dense] [--json] [files...]\n  \
            qq refs <Name> [--json] [files...]\n  \
@@ -220,11 +220,14 @@ fn write_file(path: &PathBuf, data: &[u8], cmd: &str) -> i32 {
 fn cmd_check(args: &[String]) -> i32 {
     let (mut json, mut compact, mut fix, mut show_t, mut warn_leaks, mut freestanding) = (false, false, false, false, false, false);
     let (mut stack_limit, mut files, mut i) = (None, Vec::new(), 0);
+    let mut batch = fix::Batch::default();
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
             "--compact" | "-c" => compact = true,
             "--fix" => fix = true,
+            "--dry-run" => batch.dry_run = true,
+            "--atomic" => batch.atomic = true,
             "--warn-leaks" => warn_leaks = true,
             "--freestanding" => freestanding = true,
             "--stack-limit" => match parse_stack_limit(args, &mut i, "check") {
@@ -237,30 +240,60 @@ fn cmd_check(args: &[String]) -> i32 {
         }
         i += 1;
     }
+    if batch.atomic && (!fix || batch.dry_run) {
+        eprintln!("qq check: --atomic requires --fix without --dry-run");
+        return 2;
+    }
     let manifest = files.is_empty();
     let files = match resolve_or_exit(&files, "qq check") { Ok(f) => f, Err(c) => return c };
-    let (mut total_fixed, mut passes) = (0usize, 0);
+    let opts = CheckOpts { warn_leaks, freestanding, stack_limit };
+    let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
-    let res = loop {
-        let r = load_and_check_timed(&files, CheckOpts { warn_leaks, freestanding, stack_limit }, show_t.then_some(&mut tm));
-        if fix && passes < 8 {
-            let diags_pair = match &r { Ok((sm, _, d)) => Some((sm, d)), Err((sm, d)) => Some((sm, d)) };
-            if let Some((sm, d)) = diags_pair {
-                let n = apply_fixes(sm, d, &files, manifest);
-                if n > 0 { total_fixed += n; passes += 1; continue; }
+    let (ok, sm, diags) = loop {
+        let (ok, mut sm, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits) {
+            Ok((s, _, d)) => (true, s, d),
+            Err((s, d)) => (false, s, d),
+        };
+        if fix && passes < 8 && !aborted {
+            let n = fix::apply_fixes(&sm, &diags, &files, manifest, &mut batch, json);
+            total_fixed += n;
+            if n > 0 && !batch.dry_run { passes += 1; continue; }
+        }
+        if !ok && !batch.edits.is_empty() {
+            // Report against the actual source after discarding staged byte offsets.
+            batch.edits.clear();
+            total_fixed = 0;
+            aborted = true;
+            continue;
+        }
+        if ok {
+            let failed = if aborted { Some(files[0].as_path()) } else { batch.publish().err() };
+            if let Some(path) = failed {
+                // No staged line or warning belongs in an output failure.
+                let file = sm.add(path.display().to_string(), None, String::new());
+                diags.items.clear();
+                diags.error("E001", crate::span::Span::new(file, 0, 0), "fix aborted: source changed or output failed");
+                total_fixed = 0;
+                break (false, sm, diags);
             }
         }
-        break r;
+        break (ok, sm, diags);
     };
     if show_t { if json { tm.print_json("check"); } else { tm.print("check"); } }
-    let (ok, sm, diags) = match res { Ok((s, _, d)) => (true, s, d), Err((s, d)) => (false, s, d) };
     if !diags.items.is_empty() {
         if json { print!("{}", diags.render_json(&sm)); }
         else if compact { print!("{}", render_compact(&sm, &diags)); }
         else { eprint!("{}", diags.render_human(&sm)); }
     }
     if total_fixed > 0 {
-        if json { println!("{{\"fixed\":{total_fixed}}}"); } else { eprintln!("qq check --fix: applied {total_fixed} fix(es)"); }
+        if json && batch.dry_run {
+            println!("{{\"fixed\":{total_fixed},\"edits\":[{}]}}", batch.preview);
+        } else if json {
+            println!("{{\"fixed\":{total_fixed}}}");
+        } else {
+            let verb = if batch.dry_run { "would apply" } else { "applied" };
+            eprintln!("qq check --fix: {verb} {total_fixed} fix(es)");
+        }
     }
     i32::from(!ok)
 }
@@ -308,76 +341,6 @@ fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
         let _ = writeln!(out, "{}:{l}:{c} {} {}", sf.name, d.code, d.msg);
     }
     out
-}
-
-// A failed or stale rewrite must never truncate the user's source.
-fn publish_fix(path: &std::path::Path, before: &str, after: &str) -> std::io::Result<bool> {
-    use std::io::Write;
-    if !fs::symlink_metadata(path)?.is_file() { return Ok(false); }
-    let perms = fs::OpenOptions::new().write(true).open(path)?.metadata()?.permissions();
-    let tmp = path.with_file_name(format!(".qq-fix-{}.tmp", process::id()));
-    let mut opts = fs::OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut file = opts.write(true).create_new(true).open(&tmp)?;
-    let result = (|| {
-        file.write_all(after.as_bytes())?;
-        file.set_permissions(perms)?;
-        drop(file);
-        if !fs::symlink_metadata(path)?.is_file() || fs::read_to_string(path)? != before { return Ok(false); }
-        fs::rename(&tmp, path)?;
-        Ok(true)
-    })();
-    if !matches!(result, Ok(true)) { let _ = fs::remove_file(tmp); }
-    result
-}
-
-fn apply_fixes(sm: &SourceMap, diags: &DiagBag, files: &[PathBuf], manifest: bool) -> usize {
-    let mut per_file = BTreeMap::new();
-    for d in &diags.items {
-        if let Some(fx) = &d.fix && fx.old != fx.new {
-            per_file.entry(d.span.file).or_insert_with(Vec::new).push((d, fx));
-        }
-    }
-    let root = files.first().filter(|_| manifest).and_then(|p| p.parent()).and_then(|p| p.canonicalize().ok());
-    let mut applied = 0;
-    for (id, fixes) in per_file {
-        let f = sm.get(id);
-        let Some(path) = &f.path else { continue };
-        if !files.contains(path) && !root.as_ref().is_some_and(|r| {
-            path.starts_with(r) && !path.components().any(|c| c.as_os_str() == "std")
-        }) { continue; }
-        let mut seen = BTreeSet::new();
-        let mut marks = Vec::new();
-        for (d, fx) in fixes {
-            if d.code == "E112" {
-                if let Some(pair) = f.try_marks(d.span) && seen.insert((d.span.end as usize, d.code)) {
-                    marks.extend(pair.into_iter().filter(|(_, text)| !text.is_empty()).map(|(p, s)| (p, d.code, s)));
-                }
-            } else if fx.old.is_empty() && f.src.is_char_boundary(fx.at) && seen.insert((fx.at, d.code)) {
-                marks.push((fx.at, d.code, fx.new.as_str()));
-            }
-        }
-        // At equal offsets add error tags (E104) before the uses clause (E105).
-        marks.sort_unstable();
-        let mut out = String::with_capacity(f.src.len());
-        let mut pos = 0;
-        for (at, _, text) in marks {
-            out.push_str(&f.src[pos..at]);
-            out.push_str(text);
-            pos = at;
-        }
-        out.push_str(&f.src[pos..]);
-        let n = seen.len();
-        if n > 0 {
-            match publish_fix(path, &f.src, &out) {
-                Ok(true) => applied += n,
-                Ok(false) => eprintln!("qqc: fix skipped, source changed: {}", path.display()),
-                Err(e) => eprintln!("qqc: cannot fix {}: {e}", path.display()),
-            }
-        }
-    }
-    applied
 }
 
 fn cmd_ir(args: &[String]) -> i32 {

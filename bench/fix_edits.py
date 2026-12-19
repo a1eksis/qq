@@ -13,11 +13,21 @@ ROOT = Path(__file__).resolve().parents[1]
 def check(qq, stage0, wd):
     path = wd / "p.qq"
 
-    def run(exe, status, *args):
-        result = subprocess.run([exe, "check", *args, "p.qq"], cwd=wd, capture_output=True,
+    def run(exe, status, *args, manifest=False):
+        inputs = [] if manifest else ["p.qq"]
+        result = subprocess.run([exe, "check", *args, *inputs], cwd=wd, capture_output=True,
                                 env=dict(os.environ, QQ_STD=str(ROOT / "std")), timeout=15)
         assert result.returncode == status, (exe, args, result.stdout[:500], result.stderr[:500])
         return result.stdout
+
+    def report(q, status, *args, manifest=False):
+        out = run(q, status, "--json", *args, manifest=manifest)
+        if q == qq:
+            return json.loads(out)
+        # The bootstrap emits one JSON line per diagnostic and a final repair summary.
+        rows = [json.loads(line) for line in out.splitlines()]
+        summary = rows.pop() if rows and "fixed" in rows[-1] else {}
+        return {"errors": rows, **summary}
 
     def verify(marked, *inserts):
         # Each @ marks an insertion point in the unmodified source.
@@ -27,10 +37,13 @@ def check(qq, stage0, wd):
         raw = "".join(parts).encode()
         expected = (parts[0] + "".join(a + b for a, b in zip(inserts, parts[1:]))).encode()
         path.write_bytes(raw)
-        plan = json.loads(run(qq, 1, "--json", "--fix", "--dry-run"))
+        plan = report(qq, 1, "--fix", "--dry-run")
         if stage0:
-            for row in run(stage0, 1, "--json").splitlines():
-                fix = json.loads(row).get("fix")
+            dry = report(stage0, 1, "--fix", "--dry-run")
+            assert dry["errors"] == report(stage0, 1)["errors"]
+            assert dry["edits"] == plan["edits"] and dry["fixed"] == plan["fixed"], (dry, plan)
+            for row in dry["errors"]:
+                fix = row.get("fix")
                 if fix:
                     lo, hi = fix["p"]
                     assert 0 <= lo <= hi <= len(raw) and raw[lo:hi] == fix["old"].encode()
@@ -44,10 +57,9 @@ def check(qq, stage0, wd):
             got.decode()
             last = a
         assert got == expected, (plan, got, expected)
-        for q in (qq, stage0):
+        for q, flags in ((qq, ["--atomic"]), (stage0, []), (stage0, ["--atomic"])):
             if not q:
                 continue
-            flags = ["--atomic"] if q == qq else []
             path.write_bytes(raw)
             run(q, 0, "--fix", *flags)
             assert path.read_bytes() == expected, (q, path.read_bytes(), expected)
@@ -97,9 +109,8 @@ def check(qq, stage0, wd):
             if not q:
                 continue
             path.write_bytes(raw)
-            out = run(q, 1, "--json", "--fix")
+            errors = report(q, 1, "--fix")["errors"]
             assert path.read_bytes() == raw
-            errors = json.loads(out)["errors"] if q == qq else [json.loads(line) for line in out.splitlines()]
             assert len(errors) == 1 and errors[0]["code"] == code, errors
             assert errors[0].get("suggest") == ({"p": [a, b], "s": answer} if answer else None), errors
             if answer:
@@ -110,15 +121,14 @@ def check(qq, stage0, wd):
         if not q:
             continue
         path.write_text("enum Tag<T>: Data(T), End\nf() Tag<word>: Tag<byte>.Data(1)\n")
-        out = run(q, 1, "--json")
-        errors = json.loads(out)["errors"] if q == qq else [json.loads(line) for line in out.splitlines()]
+        errors = report(q, 1)["errors"]
         assert len(errors) == 1 and errors[0]["code"] == "E116", errors
         assert all(t in errors[0]["msg"] for t in ("Tag<word>", "Tag<byte>")), errors
 
         # The first repair makes g fallible, so its two callers need a second pass.
         cascade = 'f() uint!bad: 7\ng<T>(x T) uint: 1+f()@\nmain() { x=g(1)@; y=g("x")@ }\n'
         path.write_text(cascade.replace("@", ""))
-        run(q, 0, "--fix", *(["--atomic"] if q == qq else []))
+        run(q, 0, "--fix", "--atomic")
         assert path.read_text() == cascade.replace("@", "?")
         for sub in ("disk", "Bad"):
             before = f"type Io = net|disk\ntype Bad = disk|other\ng()!Io-{sub}: fail disk\n".encode()
@@ -131,22 +141,75 @@ def check(qq, stage0, wd):
         run(q, 1, "--fix")
         assert dep.read_text() == 'go(): puts("private")\n'
 
-    path.write_bytes(b'main(): puts("unchanged")\r\n')
-    other = wd / "other.qq"
-    other.write_text('g() uint: "wrong"\n')
-    run(qq, 1, "--fix", "--atomic", "other.qq")
-    assert path.read_bytes() == b'main(): puts("unchanged")\r\n'
-    for flags in (("--atomic",), ("--atomic", "--dry-run", "--fix")):
-        run(qq, 2, *flags)
-    other.write_text('g(): puts("locked")\n')
-    other.chmod(0o444)
-    try:
-        if not os.access(other, os.W_OK):
-            run(qq, 1, "--fix", "--atomic", "other.qq")
-            assert path.read_bytes() == b'main(): puts("unchanged")\r\n'
-            assert other.read_text() == 'g(): puts("locked")\n'
-    finally:
-        other.chmod(0o600)
+        # Imported files participate only with an explicit root or a manifest.
+        assert not report(q, 1, "--fix", "--dry-run").get("edits")
+        run(q, 1, "--fix", "--atomic")
+        manifest = wd / "qq.toml"
+        manifest.write_text('entry = "p.qq"\n')
+        try:
+            dry = report(q, 1, "--fix", "--dry-run", manifest=True)
+            assert dry["fixed"] == 1 and Path(dry["edits"][0]["file"]).name == dep.name
+            assert dep.read_text() == 'go(): puts("private")\n'
+            run(q, 0, "--fix", "--atomic", manifest=True)
+            assert dep.read_text() == 'go() uses io: puts("private")\n'
+        finally:
+            manifest.unlink()
+
+        # A discarded edit must not shift suggestions or hide errors still on disk.
+        other = wd / "other.qq"
+        peer = b'g(): puts("other")\n'
+        other.write_bytes(peer)
+        for raw, extra in (
+            (b'main(): puts("x")\nf(total) uint: totla\n', ()),
+            ('f(total) uint { puts("π🪷"); totla }\r\n'.encode(), ("other.qq",)),
+        ):
+            path.write_bytes(raw)
+            plain = report(q, 1, *extra)
+            dry = report(q, 1, "--fix", "--dry-run", *extra)
+            assert dry["fixed"] == 1 + len(extra) and dry["errors"] == plain["errors"]
+            failed = report(q, 1, "--fix", "--atomic", *extra)
+            assert failed == plain and not failed.get("fixed"), failed
+            typo = next(e for e in failed["errors"] if e["code"] == "E108")
+            lo, hi = typo["suggest"]["p"]
+            assert raw[lo:hi] == b"totla" and typo["suggest"]["s"] == "total"
+            assert path.read_bytes() == raw and other.read_bytes() == peer
+
+        # Each caller needs one more round. Reporting an abort grants no extra repairs.
+        chain = "f0() uint!bad: 1\n" + "".join(f"f{i}() uint: f{i-1}()+1\n" for i in range(1, 9))
+        path.write_text(chain)
+        assert report(q, 0, "--fix", "--atomic")["fixed"] == 8
+        assert path.read_text() == chain.replace("()+", "()?+")
+        chain += "f9() uint: f8()+1\n"
+        path.write_text(chain)
+        assert run(q, 1, "--json", "--fix", "--atomic") == run(q, 1, "--json")
+        assert path.read_text() == chain
+
+        before = b'main(): puts("unchanged")\r\n'
+        path.write_bytes(before)
+        other.write_text('g() uint: "wrong"\n')
+        run(q, 1, "--fix", "--atomic", "other.qq")
+        assert path.read_bytes() == before
+        for flags in (("--atomic",), ("--atomic", "--dry-run", "--fix")):
+            run(q, 2, *flags)
+
+        # p.qq is last, so a failed write must also roll back other.qq.
+        other.write_bytes(peer)
+        other.chmod(0o640)
+        path.chmod(0o444)
+        try:
+            if not os.access(path, os.W_OK):
+                failed = report(q, 1, "--fix", "--atomic", "other.qq")
+                assert not failed.get("fixed") and failed["errors"][0]["code"] == "E001", failed
+                assert path.read_bytes() == before and other.read_bytes() == peer
+                assert failed["errors"][0]["file"] == "p.qq", failed
+        finally:
+            path.chmod(0o600)
+        done = report(q, 0, "--fix", "--atomic", "other.qq", "./p.qq")
+        if q == stage0 and os.name == "posix":
+            assert other.stat().st_mode & 0o777 == 0o640
+        assert done["fixed"] == 2
+        assert path.read_bytes() == before.replace(b"():", b"() uses io:")
+        assert other.read_bytes() == peer.replace(b"():", b"() uses io:")
 
 
 if __name__ == "__main__":

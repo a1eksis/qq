@@ -86,23 +86,22 @@ _struct_impls_iface(sm *Sema, sid, iid uint, fns *Vec<uint>) bool uses alloc mem
   fns.push(fid)
  true
 
-/// Closed-world union of `(closes_mask, stores_global_mask)` across all concrete impls of each interface method.
-compute_iface_summaries(sm *Sema, cl, sg, out_cl, out_sg *Vec<uint>) uses alloc mem:
- nm = sm.imethods.len; ni = sm.ifaces.len
- out_cl.reserve(nm); out_sg.reserve(nm)
- for _i..nm { out_cl.push(0); out_sg.push(0) }
+_iface_target(sum *safety_sum.SafetySum,idx,fid uint) uses alloc:
+ sum.iface_cl[idx]|=sum.closes_arg[fid]
+ sum.iface_sg[idx]|=sum.stores_global[fid]
+ sum.indirect.include(idx,&sum.stores,fid,0)
+
+/// Closed-world union of closes and stores across all concrete implementations.
+compute_iface_summaries(sm *Sema,sum *safety_sum.SafetySum) uses alloc mem:
+ ni = sm.ifaces.len
  if ni == 0: return
- cnt = vec.with_cap<uint>(ni)
- for _i..ni: cnt.push(0)
+ cnt = vec.zeros<uint>(ni)
  seen = map.u64_new()
  for vi..sm.iimpls.len:
   imp = sm.iimpls[vi]; k = (imp.iid << 32) | imp.sid
   if set_has_add(&seen, k):
    cnt[imp.iid] = cnt[imp.iid] + 1; ms = sm.ifaces[imp.iid].im_s
-   for mi..imp.fids_n:
-    fid = sm.tids[imp.fids_s + mi]
-    out_cl[ms + mi] = out_cl[ms + mi] | cl[fid]
-    out_sg[ms + mi] = out_sg[ms + mi] | sg[fid]
+   for mi..imp.fids_n: _iface_target(sum,ms+mi,sm.tids[imp.fids_s+mi])
  tmp = vec.new<uint>()
  for iid..ni:
   ms = sm.ifaces[iid].im_s
@@ -111,18 +110,16 @@ compute_iface_summaries(sm *Sema, cl, sg, out_cl, out_sg *Vec<uint>) uses alloc 
    if seen.has(k): continue
    if _struct_impls_iface(sm, sid, iid, &tmp):
     seen.set(k, 1); cnt[iid] = cnt[iid] + 1
-    for mi..tmp.len:
-     fid = tmp[mi]
-     out_cl[ms + mi] = out_cl[ms + mi] | cl[fid]
-     out_sg[ms + mi] = out_sg[ms + mi] | sg[fid]
+    for mi..tmp.len: _iface_target(sum,ms+mi,tmp[mi])
  tmp.close(); seen.close(); top = ~0
  for iid..ni:
   if cnt[iid] == 0:
    ii = sm.ifaces[iid]
    for mi..ii.im_n:
     m = sm.imethods[ii.im_s + mi]
-    out_cl[ii.im_s + mi] = top
-    out_sg[ii.im_s + mi] = if (m.eff & EFF_MEM) != 0: top else: 0
+    sum.iface_cl[ii.im_s + mi] = top
+    sum.indirect.include(ii.im_s+mi,&sum.stores,NO,0)
+    sum.iface_sg[ii.im_s + mi] = if (m.eff & EFF_MEM) != 0: top else: 0
  cnt.close()
 
 struct FnPtrCache: fp_tys, taken, clos Vec<uint>, in_fp Vec<byte>
@@ -149,7 +146,7 @@ init_fnptr_cache(sm *Sema) FnPtrCache uses alloc mem:
  FnPtrCache{fp_tys=fp_tys taken=taken clos=clos in_fp=in_fp}
 
 /// Closed-world union of `stores_global_mask` across all address-taken functions & closures matching each `FnPtr`/`Closure`.
-update_fnptr_glob(sm *Sema, fc *FnPtrCache, sg *Vec<uint>, out *map.U64Map) bool uses alloc mem:
+update_fnptr_glob(sm *Sema, fc *FnPtrCache, sum *safety_sum.SafetySum, final bool) bool uses alloc mem:
  if fc.fp_tys.len == 0: return false
  top = ~0; ch = false
  for idx..fc.fp_tys.len:
@@ -161,17 +158,22 @@ update_fnptr_glob(sm *Sema, fc *FnPtrCache, sg *Vec<uint>, out *map.U64Map) bool
    if s.fallible || s.err_n > 0 || s.recv != NO || s.ret != rt || s.par_n != t.b: continue
    ok = true
    for pi..t.b { if sm.fparams[s.par_s + pi].ty != sm.tids[t.a + pi] { ok = false; break } }
-   if ok { mask |= sg[fid]; cnt++ }
+   if ok:
+    if final: sum.indirect.include(sm.imethods.len+ti,&sum.stores,fid,0)
+    mask |= sum.stores_global[fid]; cnt++
   if is_cl:
    for k..fc.clos.len:
     fid = fc.clos[k]; s = &sm.fns[fid]
     if s.fallible || s.err_n > 0 || s.recv != NO || s.ret != rt || s.par_n != t.b + 1: continue
     ok = true
     for pi..t.b { if sm.fparams[s.par_s + 1 + pi].ty != sm.tids[t.a + pi] { ok = false; break } }
-    if ok { mask |= if sg[fid] == top: top else: sg[fid] >> 1; cnt++ }
+    if ok:
+     if final: sum.indirect.include(sm.imethods.len+ti,&sum.stores,fid,1)
+     mask |= if sum.stores_global[fid] == top: top else: sum.stores_global[fid] >> 1; cnt++
+  if final && cnt==0: sum.indirect.include(sm.imethods.len+ti,&sum.stores,NO,0)
   nv = if cnt == 0: top else: mask
-  if ov = out.get(ti) { if ov != nv { out.set(ti, nv); ch = true } }
-  else { out.set(ti, nv); ch = true }
+  if ov = sum.fnptr_glob.get(ti) { if ov != nv { sum.fnptr_glob.set(ti, nv); ch = true } }
+  else { sum.fnptr_glob.set(ti, nv); ch = true }
  ch
 
 is_direct_drop(fl *safety_sum.FlowCtx, id uint) bool:
@@ -245,30 +247,35 @@ is_cap_vid(sc *SCtx, vid uint) bool:
  cn = sc.sm.fns[sc.fid].cap_n
  cn > 0 && vid < sc.nloc && vid >= sc.nloc - cn
 
-is_const_recv(sc *SCtx, id uint) bool:
- sm = sc.sm
- if id == NO || id >= sm.einfo.len: return false
- if sm.einfo[id].is_const_arr: return true
- cur = id; d = 0
- while cur != NO && cur < sm.einfo.len && d < 32:
-  ei = &sm.einfo[cur]; t = ei.ty
-  if t != NO && (sm.is_const_ptr(t) || sm.tys[t].kind == K_STR): return true
-  if ei.rk == RK_CONST_ARR: return true
-  if ei.rk == RK_WITH_FIELD: return ei.r1 < sc.with_has.len && (sc.with_has[ei.r1] & 2) != 0
-  ex = sm.ctx.exprs[cur]; k = ex.kind
-  if (k == EK_FIELD || k == EK_INDEX) && sm.einfo[ex.a].ty != NO: cur = ex.a
-  elif k == EK_DEREF || k == EK_TRY || k == EK_SLICE: cur = ex.a
-  else: return false
-  d++
+_receiver_effect(sc *SCtx,fid uint,returns bool) bool:
+ if returns: return ((sc.sum.ret_b[fid]|sc.sum.ret_a[fid])&1)!=0
+ if sc.sum.mut_self[fid]!=0||sc.sum.mutates_slot(fid,0)||sc.sum.closes_slot(fid,0)||sc.sum.stores_to_global(fid,0): return true
+ if sc.sum.stores.has(fid):
+  for d in 1..sc.sum.stores.spans[fid].n: if sc.sum.stores_into(fid,d,0): return true
  false
 
+// Only const interface receivers need this extra implementation check.
+iface_receiver(sc *SCtx,iid,mi uint,returns bool) bool uses alloc mem:
+ sm=sc.sm; known=false
+ for imp in sm.iimpls:
+  if imp.iid==iid:
+   known=true
+   if _receiver_effect(sc,sm.tids[imp.fids_s+mi],returns): return true
+ tmp=vec.new<uint>()
+ for sid..sm.structs.len:
+  if _struct_impls_iface(sm,sid,iid,&tmp):
+   known=true
+   if _receiver_effect(sc,tmp[mi],returns): return true
+ !known
+
+_const_error(sc *SCtx,id,fi,ln,col uint,name str) uses alloc mem io:
+ if set_has_add(&sc.seen_e114,id):
+  msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot call mutating method '", name, "' on 'const' receiver") }
+  err_code(sc.sm.ctx,"E114",fi,ln,col,msg)
+
 check_const_method_call(sc *SCtx, id, recv, fid, fi, ln, col uint, is_close bool) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem || !is_const_recv(sc, recv): return
- muts = is_close || sc.sum.mut_self[fid] != 0 || sc.sum.mutates_slot(fid, 0) || sc.sum.closes_slot(fid, 0) || sc.sum.stores_to_global(fid, 0)
- if !muts && sc.sum.stores.has(fid) { for d in 1..sc.sum.stores.spans[fid].n { if sc.sum.stores_into(fid, d, 0) { muts = true; break } } }
- if muts && set_has_add(&sc.seen_e114, id):
-  msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot call mutating method '", sc.sm.fns[fid].name, "' on 'const' receiver") }
-  err_code(sc.sm.ctx, "E114", fi, ln, col, msg)
+ if sc.in_trust || sc.fn_has_mem || !safety_index.const_rooted(sc,recv): return
+ if is_close||_receiver_effect(sc,fid,false): _const_error(sc,id,fi,ln,col,sc.sm.fns[fid].name)
 
 _ae_bit(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 else: aes[i] != 0
 
@@ -278,6 +285,8 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
  sm = sc.sm; ctx = sm.ctx; top = ~0; id = m.id; rv = m.a; idx = sm.ifaces[m.b].im_s + m.c
  ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival
  fi = m.fi; ln = m.ln; col = m.col; key = m.key; any_esc = m.any_esc; resc = m.resc; am = m.am
+ if !sc.in_trust && !sc.fn_has_mem && safety_index.const_rooted(sc,rv) && iface_receiver(sc,m.b,m.c,false):
+  _const_error(sc,id,fi,ln,col,sm.imethods[idx].name)
  cm = if idx < sc.sum.iface_cl.len: sc.sum.iface_cl[idx] else: top
  gm = if idx < sc.sum.iface_sg.len: sc.sum.iface_sg[idx] else: top
  rvid = local_root_vid(sm, rv)
@@ -299,10 +308,10 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
    safety_index.taint_escape_arg(sc, st, av0, fi, ln, col)
   if _ae_bit(am, aes, ai) && (pi >= 63 || (gm & (1 << (pi + 1))) != 0):
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into interface method storing it in a global")
-  if rvid != NO && om + ai < sc.c_obn.len: safety_expr.add_flat_own(sc, st, rvid, om + ai)
+ safety_index.indirect_stores(sc, st, id, idx, rv, om)
  any_esc || resc || r_esc
 
-safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, st *State) bool uses alloc mem io:
+safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) bool uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; top = ~0; id = m.id; ct = m.a; callee = m.b
  ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival
  fi = m.fi; ln = m.ln; col = m.col; key = m.key; any_esc = m.any_esc; am = m.am
@@ -324,6 +333,7 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, st *State) bool uses al
    safety_index.taint_escape_arg(sc, st, av0, fi, ln, col)
   if _ae_bit(am, aes, ai) && is_escape_expr_ty(sm, av0) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
+ if eival>1: safety_index.indirect_stores(sc, st, id, sm.imethods.len+ct, NO, om)
  (any_esc || m.resc) && is_escape_expr_ty(sm, id)
 
 is_mut_bi0(bid uint) bool:
@@ -372,8 +382,7 @@ is_ar_bi(sm *Sema, is_ar, has_ar *Vec<byte>, id uint) bool:
 
 topo_order(nf uint, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, ord, pos *Vec<uint>) uses alloc:
  if nf == 0: return
- vis = vec.with_cap<byte>(nf)
- trust { memzero(vis.ptr, nf); vis.len = nf }
+ vis = vec.zeros<byte>(nf)
  stk_u = vec.with_cap<uint>(64); stk_e = vec.with_cap<uint>(64); lim = if cg_head.len < nf: cg_head.len else: nf
  for r..nf:
   if vis[r] != 0: continue
@@ -406,7 +415,7 @@ wipe_div(sc *SCtx, st *State) uses alloc:
  rd = if hrd: save_rd(st) else: vec.new<byte>()
  sdp = if hrd: save_dp(st) else: vec.new<CPath>()
  if st.flags.len > 0 { trust { memzero(st.flags.ptr, st.flags.len) } }
- st.cpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear(); st.param_views=0; st.param_roots=0; st.diverged = true
+ st.first.clear(); st.cpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear(); st.param_views=0; st.param_roots=0; st.diverged = true
  if hrd { restore_rd(st, &rd); restore_dp(st, &sdp); rd.close(); sdp.close() }
 
 finish_join(sc *SCtx, st *State, acc *State, has_acc bool) uses alloc:
@@ -433,6 +442,7 @@ state_union_chg_loop(dst *State, src *State, born const *Vec<uint>, myl uint) bo
    while i < n:
     if i >= bl || bp[i] < myl { nf = dp[i] | (sp[i] & FL_FLOW); if nf != dp[i] { dp[i] = nf; ch = true } }
     i++
+ if src.first.len>0 && drop_field.join_first(dst,src): ch=true
  if dst.cpaths.len>0 && drop_field.join_old(dst,src): ch=true
  for cp in src.cpaths:
   if (cp.vid>=bl || born[cp.vid]<myl) && drop_field.join_new(dst,cp): ch=true

@@ -3,6 +3,7 @@
 
 import tys.*; import ast.*; import rv64_asm.*; import rv64_gen.*
 
+RT_PRINT_F = 0
 _SLOT_ADDR = (1 as uint) << 62
 _SLOT_IMM = (1 as uint) << 61
 _SLOT_MASK = _SLOT_IMM - 1
@@ -17,7 +18,7 @@ emit_call(g *RGen, eid uint, ex Expr, dst uint) uses alloc mem:
  elif ci.rk == RK_BUILTIN: _emit_bi(g, ex, ei.ty, ci.r1, ci.r2, dst)
  elif ci.rk == RK_ENUM_VAL: _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst)
  else: _emit_ind_call(g, ex, ci.ty, dst)
- g.clean.len = cb
+ if g.clean.len > cb && fstr.finish_call(g.sm, ex, cb, &g.clean.len) { emit_index_drop(g, cb, ei.fallible) } else { g.clean.len = cb }
  emit_expr_acts(g, eid)
 
 _ld_slot(g *RGen, dst, sv uint) uses alloc:
@@ -158,6 +159,7 @@ _emit_bi(g *RGen, ex Expr, rty, bid, cty, dst uint) uses alloc mem:
   g.a.li(T1, 1); j_le = g.a.b_fwd(BR_GEU, T1, T0)
   g.a.addi(T0, T0, -1); g.a.add(A0, A0, T0); g.a.not_(T0, T0); g.a.and_(A0, A0, T0)
   g.a.patch_j_here(j_le); return
+ if bid == BI_PRINT_F { _rt1(g, ex, T_F64, RT_PRINT_F); return }
  if bid == BI_ALLOC || bid == BI_FREE || bid == BI_EXIT || bid == BI_SLEEP_NS || bid == BI_PRINT_U || bid == BI_PRINT_I || bid == BI_CLOSE_FD || bid == BI_FILE_SIZE:
   to = if bid == BI_FREE: NO elif bid == BI_PRINT_I: T_I64 else: T_U64
   rt = if bid == BI_ALLOC: RT_ALLOC elif bid == BI_FREE: RT_FREE elif bid == BI_EXIT: RT_EXIT elif bid == BI_SLEEP_NS: RT_SLEEP_NS elif bid == BI_PRINT_U: RT_PRINT_U elif bid == BI_PRINT_I: RT_PRINT_I elif bid == BI_CLOSE_FD: RT_CLOSE_FD else: RT_FILE_SIZE
@@ -286,10 +288,11 @@ emit_field_drop(g *RGen, owner uint, ei ExprInfo, cf, dst uint) uses alloc mem:
  call_close_slot(g, owner, cf, false)
  if opt: fp_addr(g, A0, saved) else: ld64_fp(g, A0, saved)
 
-emit_index_drop(g *RGen, cb uint) uses alloc mem:
+emit_index_drop(g *RGen, cb uint, fallible bool=false) uses alloc mem:
  saved = alloc_tmp(g, 8, 8); st64_fp(g, A0, saved)
+ es = 0; if fallible { es = alloc_tmp(g, 8, 8); st64_fp(g, A1, es) }
  rv64_stmt.emit_cleanups(g, cb); g.clean.len = cb
- ld64_fp(g, A0, saved)
+ ld64_fp(g, A0, saved); if fallible: ld64_fp(g, A1, es)
 
 emit_rep_drop(g *RGen, ra drop_plan.RepAct) uses alloc:
  if ra.cfid == NO || ra.kind == drop_plan.REP_NONE: return
@@ -314,8 +317,98 @@ emit_match_drops(g *RGen, arm_idx, sslot, sty, p_n uint) uses alloc:
  ms, mn = drop_plan.match_drops_of(g.sm, arm_idx)
  for k..mn:
   ud = g.sm.drops.unp_drops[ms + k]; if ud.cfid == NO: continue
-  vid = ud.idx >> 16; bi = ud.idx & 0xffff; v = g.sm.evars[g.sm.enums[g.sm.tys[sty].a].v_s + vid]; foff = g.sm.vfields[v.f_s + bi].off
+  vid = ud.idx >> 16; foff = drop_plan.match_offset(g.sm, sty, ud.idx)
   j_sk = NO
-  if p_n > 1 { ld_fp_scalar(g, T0, sslot, T_U32); g.a.li(T1, vid); j_sk = g.a.b_fwd(BR_NE, T0, T1) }
+  if p_n > 1 && ud.idx != NO { ld_fp_scalar(g, T0, sslot, T_U32); g.a.li(T1, vid); j_sk = g.a.b_fwd(BR_NE, T0, T1) }
   call_close_slot(g, sslot - foff, ud.cfid, false)
   if j_sk != NO: g.a.patch_j_here(j_sk)
+
+// --- Zero-libc RISC-V 64 IEEE-754 `print_f` (`%.15g\n`) thunk ---
+_fscale_rv(a *Asm, cmp_bits, fac_bits uint, delta int, div bool) uses alloc:
+ a.li(T0, cmp_bits); a.fmv_d_x(FT1, T0); src = if cmp_bits == fac_bits: FT1 else: FT2
+ if src == FT2 { a.li(T0, fac_bits); a.fmv_d_x(FT2, T0) }
+ lp = a.pos(); a.flt(true, T0, FT0, FT1)
+ jd = a.b_fwd(if div: BR_NE else: BR_EQ, T0, ZERO)
+ if div: a.fdiv(true, FT0, FT0, src) else: a.fmul(true, FT0, FT0, src)
+ a.addi(T4, T4, delta); a.j_pos(lp); a.patch_j_here(jd)
+
+_fcopy_rv(a *Asm, idx, end uint) uses alloc:
+ lp = a.pos(); jd = a.b_fwd(BR_GEU, idx, end)
+ a.add(T6, SP, idx); a.lbu(T3, T6, 0); a.sb(T3, A5, 0)
+ a.addi(A5, A5, 1); a.addi(idx, idx, 1); a.j_pos(lp); a.patch_j_here(jd)
+
+_fzeros_rv(a *Asm, cnt uint) uses alloc:
+ jd = a.b_fwd(BR_EQ, cnt, ZERO); a.li(T3, '0' as uint)
+ lp = a.pos(); a.sb(T3, A5, 0); a.addi(A5, A5, 1)
+ a.addi(cnt, cnt, -1); a.b_pos(BR_NE, cnt, ZERO, lp); a.patch_j_here(jd)
+
+_fput_bytes_rv(a *Asm, v, n uint) uses alloc:
+ for i..n { a.li(T0, (v >> (i * 8)) & 0xff); a.sb(T0, A5, i as int) }
+ a.addi(A5, A5, n as int)
+
+/// Leaf zero-libc `print_f(A0=f64_bits)` writing `%.15g\n` to fd 1 (clobbers caller-saved only).
+emit_print_f(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.addi(SP, SP, -64); a.addi(A4, SP, 16); a.mv(A5, A4)
+ a.srli(A6, A0, 63); a.srli(T4, A0, 52); a.andi(T4, T4, 0x7ff)
+ a.li(T0, 0x000fffffffffffff); a.and_(T5, A0, T0)
+ a.li(T0, 0x7ff); j_fin = a.b_fwd(BR_NE, T4, T0)
+ j_inf = a.b_fwd(BR_EQ, T5, ZERO)
+ _fput_bytes_rv(a, 0x0a6e616e, 4); j_nan = a.j_fwd()
+ a.patch_j_here(j_inf); j_pinf = a.b_fwd(BR_EQ, A6, ZERO)
+ _fput_bytes_rv(a, '-' as uint, 1); a.patch_j_here(j_pinf)
+ _fput_bytes_rv(a, 0x0a666e69, 4); j_infd = a.j_fwd()
+ a.patch_j_here(j_fin); j_pos = a.b_fwd(BR_EQ, A6, ZERO)
+ _fput_bytes_rv(a, '-' as uint, 1); a.patch_j_here(j_pos)
+ a.or_(T0, T4, T5); j_nz = a.b_fwd(BR_NE, T0, ZERO)
+ _fput_bytes_rv(a, '0' as uint, 1); j_zd = a.j_fwd()
+ a.patch_j_here(j_nz)
+ a.li(T0, 0x7fffffffffffffff); a.and_(A0, A0, T0); a.fmv_d_x(FT0, A0); a.li(T4, 0)
+ _fscale_rv(a, 0x4341c37937e08000, 0x4341c37937e08000, 16, true)
+ _fscale_rv(a, 0x40c3880000000000, 0x40c3880000000000, 4, true)
+ _fscale_rv(a, 0x4024000000000000, 0x4024000000000000, 1, true)
+ _fscale_rv(a, 0x3c9cd2b297d889bc, 0x4341c37937e08000, -16, false)
+ _fscale_rv(a, 0x3f1a36e2eb1c432d, 0x40c3880000000000, -4, false)
+ _fscale_rv(a, 0x3ff0000000000000, 0x4024000000000000, -1, false)
+ a.li(T0, 0x42d6bcc41e900000); a.fmv_d_x(FT1, T0); a.fmul(true, FT0, FT0, FT1)
+ a.li(T0, 0x3fe0000000000000); a.fmv_d_x(FT1, T0); a.fadd(true, FT0, FT0, FT1)
+ a.fcvt_lu(true, A0, FT0)
+ a.li(T0, 1000000000000000); j_mok = a.b_fwd(BR_LTU, A0, T0)
+ a.li(A0, 100000000000000); a.addi(T4, T4, 1); a.patch_j_here(j_mok)
+ a.li(T0, 15); a.li(T1, 10)
+ lp_dig = a.pos()
+ a.addi(T0, T0, -1); a.divu(T2, A0, T1); a.remu(T3, A0, T1)
+ a.addi(T3, T3, ('0' as uint) as int); a.add(T6, SP, T0); a.sb(T3, T6, 0)
+ a.mv(A0, T2); a.b_pos(BR_NE, T0, ZERO, lp_dig)
+ a.li(T5, 15); a.li(T1, 1); a.li(T2, '0' as uint)
+ lp_trim = a.pos()
+ j_t0 = a.b_fwd(BR_GEU, T1, T5)
+ a.add(T6, SP, T5); a.lbu(T3, T6, -1); j_t1 = a.b_fwd(BR_NE, T3, T2)
+ a.addi(T5, T5, -1); a.j_pos(lp_trim); a.patch_j_here(j_t0); a.patch_j_here(j_t1)
+ a.li(T0, -4 as uint); j_sci = a.b_fwd(BR_LT, T4, T0)
+ a.li(T0, 15); j_fix = a.b_fwd(BR_LT, T4, T0)
+ a.patch_j_here(j_sci)
+ a.lbu(T0, SP, 0); a.sb(T0, A5, 0); a.addi(A5, A5, 1)
+ a.li(T1, 1); j_nd = a.b_fwd(BR_GEU, T1, T5)
+ _fput_bytes_rv(a, '.' as uint, 1); a.li(T0, 1); _fcopy_rv(a, T0, T5); a.patch_j_here(j_nd)
+ _fput_bytes_rv(a, 'e' as uint, 1)
+ a.li(T0, '+' as uint); a.mv(T1, T4); j_ep = a.b_fwd(BR_GE, T1, ZERO)
+ a.li(T0, '-' as uint); a.neg(T1, T1); a.patch_j_here(j_ep); a.sb(T0, A5, 0); a.addi(A5, A5, 1)
+ a.li(T2, 100); j_lt100 = a.b_fwd(BR_LTU, T1, T2)
+ a.divu(T0, T1, T2); a.remu(T1, T1, T2); a.addi(T0, T0, ('0' as uint) as int); a.sb(T0, A5, 0); a.addi(A5, A5, 1)
+ a.patch_j_here(j_lt100)
+ a.li(T2, 10); a.divu(T0, T1, T2); a.remu(T1, T1, T2)
+ a.addi(T0, T0, ('0' as uint) as int); a.sb(T0, A5, 0)
+ a.addi(T1, T1, ('0' as uint) as int); a.sb(T1, A5, 1); a.addi(A5, A5, 2); j_scid = a.j_fwd()
+ a.patch_j_here(j_fix); j_ge0 = a.b_fwd(BR_GE, T4, ZERO)
+ _fput_bytes_rv(a, 0x2e30, 2); a.neg(T0, T4); a.addi(T0, T0, -1); _fzeros_rv(a, T0)
+ a.li(T0, 0); _fcopy_rv(a, T0, T5); j_negd = a.j_fwd()
+ a.patch_j_here(j_ge0); a.addi(T1, T4, 1); j_frac = a.b_fwd(BR_LTU, T1, T5)
+ a.li(T0, 0); _fcopy_rv(a, T0, T5); a.sub(T0, T1, T5); _fzeros_rv(a, T0); j_intd = a.j_fwd()
+ a.patch_j_here(j_frac); a.li(T0, 0); _fcopy_rv(a, T0, T1)
+ _fput_bytes_rv(a, '.' as uint, 1); a.mv(T0, T1); _fcopy_rv(a, T0, T5)
+ a.patch_j_here(j_zd); a.patch_j_here(j_scid); a.patch_j_here(j_negd); a.patch_j_here(j_intd)
+ _fput_bytes_rv(a, '\n' as uint, 1)
+ a.patch_j_here(j_nan); a.patch_j_here(j_infd)
+ a.sub(A2, A5, A4); a.mv(A1, A4); a.li(A0, 1); a.li(A7, 64); a.ecall()
+ a.addi(SP, SP, 64); a.ret(); p

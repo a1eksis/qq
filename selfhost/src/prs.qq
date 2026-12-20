@@ -286,6 +286,14 @@ Parser.at_stmt_end() bool:
  k = toks[pos].kind
  k == TK_NL || k == TK_SEMI || k == TK_DEDENT || k == TK_RBRACE || k == TK_EOF
 
+// Stop at the matching dedent, leaving the next outer statement untouched.
+Parser.recover_indent():
+ levels = 1
+ while levels>0 && !at(TK_EOF):
+  k = bump().kind
+  if k == TK_INDENT: levels++
+  elif k == TK_DEDENT: levels--
+
 Parser.recover_line():
  pending_eq = false
  while pos < toks.len:
@@ -408,9 +416,14 @@ Parser.parse_ty(named bool = false) uint uses alloc mem io:
      base = add_te(ctx, TyExpr{kind=TE_GENERIC a=sp.s b=sp.n s=md s2=nm})
    if base == NO:
     base = if md.len > 0: add_te(ctx, TyExpr{kind=TE_QUAL s=md s2=nm}) else: add_te(ctx, TyExpr{kind=TE_NAMED s=nm})
+   steps = 0
    while !pending_gt && !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_LBRACK && !toks.ptr[pos].ws:
-    pos++
+    if depth_hit || steps >= MAX_CHAIN || depth >= MAX_NEST:
+     if !ctx.silent && !depth_hit { depth_hit = true; t = cur(); err_code(ctx, "E020", file, t.line, t.col, "type nesting depth exceeds limit"); pos = toks.len } elif ctx.silent: ctx.errs++
+     break
+    steps++; depth++; pos++
     base = finish_arr_ty(base)
+   depth -= steps
    r = base
  depth--; r
 

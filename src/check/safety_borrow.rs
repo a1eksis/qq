@@ -238,13 +238,15 @@ impl Checker<'_> {
         }
     }
 
-    fn peel_place_segs(&self, arena: &Arena, mut cur: ExprId, allow_cast: bool) -> (ExprId, Vec<String>) {
+    pub(super) fn peel_place_segs(&self, arena: &Arena, mut cur: ExprId, allow_cast: bool) -> (ExprId, Vec<String>, bool) {
         let mut segs = Vec::new();
+        let mut dynamic = false;
         while !matches!(self.expr_res.get(&cur), Some(ExprRes::SelfField(..) | ExprRes::Global(..) | ExprRes::WithField(..))) {
             match arena.get_expr(cur).0 {
                 Expr::Field { base, name } => { segs.push(format!(".{name}")); cur = *base; }
                 Expr::Index { base, idx, .. } => {
-                    if let Expr::Int(k) = arena.get_expr(*idx).0 { segs.push(format!("[{k}]")); } else { segs.clear(); }
+                    if let Expr::Int(k) = arena.get_expr(*idx).0 { segs.push(format!("[{k}]")); }
+                    else { segs.clear(); dynamic = true; }
                     cur = *base;
                 }
                 // (*p).field and p.field denote the same place.
@@ -253,27 +255,17 @@ impl Checker<'_> {
                 _ => break,
             }
         }
-        (cur, segs)
+        (cur, segs, dynamic)
     }
 
-    fn join_segs(mut segs: Vec<String>, head: Option<&str>) -> String {
+    pub(super) fn join_segs(mut segs: Vec<String>, head: Option<&str>) -> String {
         if let Some(h) = head { segs.push(format!(".{h}")); }
         segs.reverse();
         segs.concat()
     }
 
-    /// Returns `(var_id, path)` for close-tracking on a place expression (`v`, `s.v`, `arr[0]`, `arr[i]`).
-    pub(super) fn extract_var_path(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<(VarId, String)> {
-        let (cur, segs) = self.peel_place_segs(arena, id, false);
-        match self.expr_res.get(&cur)? {
-            ExprRes::SelfField(sid, idx) => sc.self_vid.map(|v| (v, Self::join_segs(segs, Some(&self.types.structs[sid.0 as usize].fields[*idx].name)))),
-            ExprRes::Local(n) => sc.lookup(n).map(|v| (v, Self::join_segs(segs, None))),
-            _ => None,
-        }
-    }
-
     pub(super) fn collect_place_keys(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, out: &mut Vec<(String, String, String)>) {
-        let (cur, segs) = self.peel_place_segs(arena, id, true);
+        let (cur, segs, _) = self.peel_place_segs(arena, id, true);
         let push_borrows = |vid: VarId, out: &mut Vec<(String, String, String)>| {
             if let Some(bs) = st.borrows.get(&vid) {
                 for &o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new())); }

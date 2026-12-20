@@ -147,18 +147,17 @@ try_fast_slice(g *AGen, ex Expr, ty, d, dst uint) bool uses alloc mem:
  if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(14, 15, FP, d as int); if dst == 0 { fp_addr(g, 0, d) }; return true }
  fp_addr(g, 0, d); g.a.stp_off(14, 15, 0, 0); true
 
-/// Fast single-wildcard `!_: fallback` catch for scalar results (zero stack spills on happy path!).
+/// Fast single-wildcard `!_: fallback|continue|break|return|trap` catch for scalar/void results (zero stack spills!).
 try_fast_catch(g *AGen, ex Expr, ei tys.ExprInfo, rty uint) bool uses alloc mem:
- if ex.c != 1 || ei.r4 != 0 || ei.fallible || rty == tys.T_VOID || !is_scalar(g.sm, rty): return false
- ca = g.sm.ctx.carms[ex.b]
- if !ca.is_wild || ca.b_n != 1: return false
- st = g.sm.ctx.stmts[g.sm.ctx.ids[ca.b_s]]
- if st.kind != SK_EXPR: return false
- a64_expr.emit_val(g, ex.a, 0)
- j_ok = g.a.reserve()
- a64_expr.emit_coerce(g, st.a, rty, 0)
- g.a.patch_cbz_w_here(j_ok, 1)
- true
+ if ex.c != 1 || ei.fallible || (rty != tys.T_VOID && !is_scalar(g.sm, rty)): return false
+ ca = g.sm.ctx.carms[ex.b]; if !ca.is_wild: return false
+ if ca.b_n == 0 { if rty != tys.T_VOID { return false }; a64_expr.emit_val(g, ex.a, 0); return true }
+ st0 = g.sm.ctx.stmts[g.sm.ctx.ids[ca.b_s]]
+ if ei.r4 == 0 && rty != tys.T_VOID && ca.b_n == 1 && st0.kind == SK_EXPR { a64_expr.emit_val(g, ex.a, 0); j_ok = g.a.reserve(); a64_expr.emit_coerce(g, st0.a, rty, 0); g.a.patch_cbz_w_here(j_ok, 1); return true }
+ lst = g.sm.ctx.stmts[g.sm.ctx.ids[ca.b_s + ca.b_n - 1]]
+ is_div = lst.kind in SK_CONT,SK_BREAK,SK_RETURN,SK_FAIL || (lst.kind == SK_EXPR && g.sm.ctx.exprs[lst.a].kind == EK_CALL && g.sm.einfo[g.sm.ctx.exprs[lst.a].a].rk == tys.RK_BUILTIN && (g.sm.einfo[g.sm.ctx.exprs[lst.a].a].r1 == tys.BI_TRAP || g.sm.einfo[g.sm.ctx.exprs[lst.a].a].r1 == tys.BI_EXIT))
+ if rty != tys.T_VOID && !is_div: return false
+ a64_expr.emit_val(g, ex.a, 0); j_ok = g.a.reserve(); a64_stmt.emit_block(g, ca.b_s, ca.b_n); g.a.patch_cbz_w_here(j_ok, 1); true
 
 // --- Coalesced 8-byte `LDP` / `STP` & base-shared sequential copy ---
 struct Idx8: ok bool, br, ir, ir2, off, sh uint
@@ -402,7 +401,7 @@ _crosses(cpts *Vec<uint>, bs, be uint) bool:
 /// Greedy disjoint-interval register coloring for locals, `self`, and leaf `sret`,
 /// using `X3..X8, X2` (+ `X13..X11`) for pure leaves and non-call-crossing intervals, else `X19..X28`.
 color_fn(g *AGen, self_s, self_e, self_wt uint, has_self, self_nopin, has_sret, is_lf, has_cl, keep_esp5 bool) uses alloc mem:
- n = g.loc_ty.len
+ n = g.loc_ty.len; par_n = g.sm.fns[g.cur_fn].par_n; pbase = (if has_sret: 1 else: 0) + (if has_self: 1 else: 0)
  if is_lf: g.leaf_mask |= 64
  if keep_esp5: g.leaf_mask |= 1024
  cb = g.scr.len
@@ -433,10 +432,10 @@ color_fn(g *AGen, self_s, self_e, self_wt uint, has_self, self_nopin, has_sret, 
   no_call = is_lf || (!has_cl && !_crosses(&g.sc_cpts, bs, be))
   got = 255
   if no_call:
-   for k..6 { r = 3 + k; if (used_r & (1 << r)) == 0 { got = r; break } }
+   if best < par_n && !is_sp_param(g, best) && !is_ptr_param(g, best) { psl = pbase + best; if psl >= 2 && psl <= 7 && (used_r & (1 << psl)) == 0: got = psl }
+   if got == 255 { for k..6 { r = 8 - k; if (used_r & (1 << r)) == 0 { got = r; break } } }
    if got == 255 && (used_r & 4) == 0: got = 2
-   if got == 255 && !keep_esp5:
-    for k..3 { r = 13 - k; if (used_r & (1 << r)) == 0 { got = r; break } }
+   if got == 255 && !keep_esp5 { for k..3 { r = 13 - k; if (used_r & (1 << r)) == 0 { got = r; break } } }
   if got == 255:
    for k..10 { r = 19 + k; if (used_r & (1 << r)) == 0 { got = r; break } }
   if best < n: g.loc_reg[best] = got else: g.self_reg = got

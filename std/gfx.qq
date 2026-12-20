@@ -10,7 +10,7 @@ const FLAG_GLYPH word = 1
 const FLAG_SHADOW word = 2
 
 // Bitpacked 5x7 ASCII bitmap font (ASCII 32..127); bit (ry * 5 + rx) = pixel (rx, ry).
-const _FONT uint[96] = [
+const FONT_5X7 uint[96] = [
  0x000000000, 0x100421084, 0x00000294a, 0x295f57d4a, 0x11f4717c4, 0x031911173,
  0x593511526, 0x000000884, 0x208210888, 0x088842082, 0x009575480, 0x0084f9080,
  0x088400000, 0x0000f8000, 0x18c000000, 0x044222110, 0x3a33ae62e, 0x3884210c4,
@@ -39,7 +39,7 @@ rgb(r, g, b byte) word: rgba(r, g, b, 255)
 _pack16(a, b uint) word: ((a & 0xffff) | ((b & 0xffff) << 16)) as word
 
 _clamp_u16(v f32) uint:
- if v <= 0.0: 0
+ if !(v > 0.0): 0
  elif v >= 65535.0: 65535
  else: v as uint
 
@@ -124,7 +124,7 @@ DrawList.measure_text(s str, scale f32 = 1.0) f32:
  ((s.len * 6 - 1) as f32) * scale
 
 DrawList.text(x, y f32, s str, color word, scale f32 = 1.0) uses alloc:
- if s.len == 0 || scale <= 0: return
+ if s.len == 0 || !(scale > 0.0) || !(x == x && y == y): return
  adv = 6 * scale
  rec = SdfRect{=y w=5 * scale h=7 * scale fill=color =clip_xy =clip_wh flags=FLAG_GLYPH uv_wh=_pack16(5, 7)}
  for i..s.len:
@@ -139,15 +139,26 @@ DrawList.text(x, y f32, s str, color word, scale f32 = 1.0) uses alloc:
 
 _abs_i(x int) int: if x < 0: -x else: x
 
-_floor_i(x f32) int:
- i = x as int
- if (i as f32) > x: i - 1 else: i
+_clamp_floor(v f64, lo, hi int) int:
+ if !(v > (lo as f64)): return lo
+ if v >= (hi as f64): return hi
+ i = v as int; if (i as f64) > v: i - 1 else: i
 
-_ceil_i(x f32) int:
- i = x as int
- if (i as f32) < x: i + 1 else: i
+_clamp_ceil(v f64, lo, hi int) int:
+ if !(v > (lo as f64)): return lo
+ if v >= (hi as f64): return hi
+ i = v as int; if (i as f64) < v: i + 1 else: i
 
-_to_q8(x f32) int: ((x as f64) * 256.0) as int
+_to_q8(x f64) int:
+ if !(x == x): return 0
+ c = if x < -1048576.0: -1048576.0 elif x > 1048576.0: 1048576.0 else: x
+ (c * 256.0) as int
+
+_span_q8(x, w f32) (int, int):
+ xf = x as f64; wf = w as f64
+ if xf >= -1048576.0 && xf <= 1048576.0 && wf <= 1048576.0: return ((xf * 256.0) as int, (wf * 256.0) as int)
+ x0 = _to_q8(xf); x1 = _to_q8(xf + wf)
+ (x0, if x1 > x0: x1 - x0 else: 0)
 
 _isqrt_u64(n uint) uint:
  if n == 0: return 0
@@ -185,15 +196,7 @@ struct Framebuffer:
 
 fb_new(w, h uint) Framebuffer uses alloc:
  assert(w <= 16384 && h <= 16384)
- n = w * h * 4
- px = vec.with_cap<byte>(n)
- zeros byte[256]
- rem = n
- while rem > 0:
-  k = if rem > 256: 256 else: rem
-  px.extend_slice(zeros[..k])
-  rem -= k
- Framebuffer{=w =h =px}
+ Framebuffer{=w =h px = vec.zeros<byte>(w * h * 4)}
 
 Framebuffer.as_bytes() []byte: px.as_slice()
 Framebuffer.close() uses alloc: px.close()
@@ -223,15 +226,14 @@ Framebuffer.clear(color word):
 _rast_glyph(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
  gidx = rec.glyph as uint
  if gidx >= 96: return
- bits = _FONT[gidx]
+ bits = FONT_5X7[gidx]
  if bits == 0: return
  fr = (rec.fill & 0xff) as byte
  fg = ((rec.fill >> 8) & 0xff) as byte
  fb = ((rec.fill >> 16) & 0xff) as byte
  fa = ((rec.fill >> 24) & 0xff) as uint
  if fa == 0: return
- rx_q = _to_q8(rec.x); ry_q = _to_q8(rec.y)
- rw_q = _to_q8(rec.w); rh_q = _to_q8(rec.h)
+ rx_q, rw_q = _span_q8(rec.x, rec.w); ry_q, rh_q = _span_q8(rec.y, rec.h)
  if rw_q <= 0 || rh_q <= 0: return
  for py in by0..by1:
   py_q = ((py as int) << 8) + 128
@@ -288,15 +290,14 @@ _rast_shadow(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
  sb = ((rec.fill >> 16) & 0xff) as byte
  sa = ((rec.fill >> 24) & 0xff) as uint
  if sa == 0: return
- rx_q = _to_q8(rec.x); ry_q = _to_q8(rec.y)
- rw_q = _to_q8(rec.w); rh_q = _to_q8(rec.h)
+ rx_q, rw_q = _span_q8(rec.x, rec.w); ry_q, rh_q = _span_q8(rec.y, rec.h)
  hx_q = rw_q >> 1; hy_q = rh_q >> 1
  cx_q = rx_q + hx_q; cy_q = ry_q + hy_q
- r_q = _to_q8(rec.radius)
+ r_q = _to_q8(rec.radius as f64)
  if r_q < 0: r_q = 0
  if r_q > hx_q: r_q = hx_q
  if r_q > hy_q: r_q = hy_q
- soft_q = _to_q8(rec.soft)
+ soft_q = _to_q8(rec.soft as f64)
  if soft_q < 128: soft_q = 128
  ix_q = hx_q - r_q; iy_q = hy_q - r_q
  // Here ax <= min(0, r - soft). Coverage is full or depends only on y.
@@ -352,15 +353,14 @@ _rast_rect(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
  bg = ((rec.border >> 8) & 0xff) as byte
  bb = ((rec.border >> 16) & 0xff) as byte
  ba = ((rec.border >> 24) & 0xff) as uint
- rx_q = _to_q8(rec.x); ry_q = _to_q8(rec.y)
- rw_q = _to_q8(rec.w); rh_q = _to_q8(rec.h)
+ rx_q, rw_q = _span_q8(rec.x, rec.w); ry_q, rh_q = _span_q8(rec.y, rec.h)
  hx_q = rw_q >> 1; hy_q = rh_q >> 1
  cx_q = rx_q + hx_q; cy_q = ry_q + hy_q
- r_q = _to_q8(rec.radius)
+ r_q = _to_q8(rec.radius as f64)
  if r_q < 0: r_q = 0
  if r_q > hx_q: r_q = hx_q
  if r_q > hy_q: r_q = hy_q
- bw_q = _to_q8(rec.border_w)
+ bw_q = _to_q8(rec.border_w as f64)
  if bw_q < 0: bw_q = 0
  has_bdr = bw_q > 0 && ba > 0
  if fa == 0 && !has_bdr: return
@@ -409,28 +409,19 @@ Framebuffer.rasterize(dl const *DrawList):
  wi = w as int; hi = h as int
  for i..dl.rects.len:
   rec = dl.rects[i]
-  if rec.w <= 0.0 || rec.h <= 0.0: continue
-  cx0 = (rec.clip_xy & 0xffff) as int
-  cy0 = ((rec.clip_xy >> 16) & 0xffff) as int
-  cw = (rec.clip_wh & 0xffff) as int
-  ch = ((rec.clip_wh >> 16) & 0xffff) as int
+  if !(rec.x == rec.x && rec.y == rec.y && rec.w > 0.0 && rec.h > 0.0 && rec.radius == rec.radius && rec.border_w == rec.border_w && rec.soft == rec.soft): continue
+  x0 = rec.x as f64; y0 = rec.y as f64; x1 = x0 + (rec.w as f64); y1 = y0 + (rec.h as f64)
+  if !(x1 == x1 && y1 == y1): continue
+  cx0 = (rec.clip_xy & 0xffff) as int; cy0 = ((rec.clip_xy >> 16) & 0xffff) as int
+  cw = (rec.clip_wh & 0xffff) as int; ch = ((rec.clip_wh >> 16) & 0xffff) as int
   if cw == 0 || ch == 0: continue
   cx1 = cx0 + cw; cy1 = cy0 + ch
   if cx1 > wi: cx1 = wi
   if cy1 > hi: cy1 = hi
   if cx0 >= cx1 || cy0 >= cy1: continue
-  pad = 1.0 as f32
-  if rec.flags == FLAG_SHADOW:
-   s = if rec.soft > 0.5 as f32: rec.soft else: 0.5 as f32
-   pad = s + 1.0
-  elif rec.flags == FLAG_GLYPH:
-   pad = 0.5 as f32
-  bx0 = _floor_i(rec.x - pad); by0 = _floor_i(rec.y - pad)
-  bx1 = _ceil_i(rec.x + rec.w + pad); by1 = _ceil_i(rec.y + rec.h + pad)
-  if bx0 < cx0: bx0 = cx0
-  if by0 < cy0: by0 = cy0
-  if bx1 > cx1: bx1 = cx1
-  if by1 > cy1: by1 = cy1
+  pad = if rec.flags == FLAG_SHADOW: (if (rec.soft as f64) > 0.5: rec.soft as f64 else: 0.5) + 1.0 elif rec.flags == FLAG_GLYPH: 0.5 else: 1.0
+  bx0 = _clamp_floor(x0 - pad, cx0, cx1); by0 = _clamp_floor(y0 - pad, cy0, cy1)
+  bx1 = _clamp_ceil(x1 + pad, cx0, cx1); by1 = _clamp_ceil(y1 + pad, cy0, cy1)
   if bx0 >= bx1 || by0 >= by1: continue
   ux0 = bx0 as uint; ux1 = bx1 as uint; uy0 = by0 as uint; uy1 = by1 as uint
   if rec.flags == FLAG_GLYPH: _rast_glyph(buf, w, rec, ux0, ux1, uy0, uy1)

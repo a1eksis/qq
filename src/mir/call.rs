@@ -64,8 +64,8 @@ impl Lowerer<'_> {
             _ => {}
         }
         match c.types.get(c.ty_of(callee)) {
-            Ty::FnPtr { params, ret } => return (self.lower_indirect_call(callee, params, *ret, args, false), None),
-            Ty::Closure { params, ret, .. } => return (self.lower_indirect_call(callee, params, *ret, args, true), None),
+            Ty::FnPtr { params, ret } => return (self.lower_indirect_call(call_id, callee, params, *ret, args, false), None),
+            Ty::Closure { params, ret, .. } => return (self.lower_indirect_call(call_id, callee, params, *ret, args, true), None),
             _ => {}
         }
         (self.zero_val(ret_ty), None)
@@ -301,14 +301,26 @@ impl Lowerer<'_> {
     ) -> bool {
         let c = self.c;
         let order = c.call_arg_order.get(&call_id);
+        let mut last = args.len().saturating_sub(1);
         let direct = order.is_none() && args.len() == param_len;
         let mut ordered = if direct { Vec::new() } else { vec![None; param_len] };
         for (i, a) in args.iter().enumerate() {
             let pidx = order.and_then(|o| o.get(i).copied()).unwrap_or(i);
             let at = c.ty_of(a.value);
             let pt = if pidx < param_len { param_tys(pidx) } else { at };
-            let Some(cv) = self.lower_expr_ok(a.value).and_then(|v| self.coerce_ok(v, at, pt)) else { return false };
-            let arg = cv.as_arg(c.types.is_scalar(pt));
+            let Some(v) = self.lower_expr_ok(a.value) else { return false };
+            let Some(cv) = self.coerce_ok(v, at, pt) else { return false };
+            let scalar = c.types.is_scalar(pt);
+            let mut arg = cv.as_arg(scalar);
+            // The ABI passes aggregates by address. Capture the value before later operands can mutate its source.
+            if !scalar && i < last && matches!(v, Val::Addr(src) if src == arg) && self.arg_can_alias(a.value) {
+                while i < last && self.arg_read_only(args[last].value) { last -= 1; }
+                if i < last {
+                    let slot = self.alloc_slot_ty(pt);
+                    arg = self.stack_addr(slot);
+                    self.store_val(arg, cv, pt);
+                }
+            }
             if direct { out.push(arg); } else if let Some(slot) = ordered.get_mut(pidx) { *slot = Some(arg); }
         }
         for (i, slot) in ordered.into_iter().enumerate() {
@@ -383,7 +395,7 @@ impl Lowerer<'_> {
         self.emit_indirect(fp, m.ret, sret, call_args)
     }
 
-    fn lower_indirect_call(&mut self, callee: ExprId, params: &[TyId], ret: TyId, args: &[CallArg], is_clos: bool) -> Val {
+    fn lower_indirect_call(&mut self, call_id: ExprId, callee: ExprId, params: &[TyId], ret: TyId, args: &[CallArg], is_clos: bool) -> Val {
         let (callee_loc, env_opt) = if is_clos {
             let Some(v) = self.lower_expr_ok(callee) else { return Val::Void };
             let a = v.as_addr(); let u64_ = self.c.types.u64_;
@@ -397,12 +409,7 @@ impl Lowerer<'_> {
         let mut call_args = Vec::with_capacity(args.len() + 2);
         let sret = self.alloc_sret(ret, &mut call_args);
         if let Some(ev) = env_opt { call_args.push(ev); }
-        for (i, a) in args.iter().enumerate() {
-            let at = self.c.ty_of(a.value);
-            let pt = params.get(i).copied().unwrap_or(at);
-            let Some(cv) = self.lower_expr_ok(a.value).and_then(|v| self.coerce_ok(v, at, pt)) else { return Val::Void };
-            call_args.push(cv.as_arg(self.c.types.is_scalar(pt)));
-        }
+        if !self.lower_ordered_args(call_id, args, |i| params[i], params.len(), &[], &mut call_args) { return Val::Void; }
         self.emit_indirect(callee_loc, ret, sret, call_args)
     }
 

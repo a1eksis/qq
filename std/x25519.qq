@@ -4,7 +4,7 @@
 /// Pure safe `.qq`: zero heap allocations, zero `trust`, zero `uses mem`,
 /// 5x51-bit `umulh` field arithmetic and 100% branchless constant-time ladder.
 
-import std/ed25519
+import std/ed25519 as ed
 import std/pq
 import std/rand
 
@@ -17,105 +17,6 @@ const HYBRID_SS_BYTES = 64
 const _M51 uint = 0x7_ffff_ffff_ffff
 const _P2_0 uint = 0xf_ffff_ffff_ffda
 const _P2_N uint = 0xf_ffff_ffff_fffe
-
-_u64_le(s str,o uint) uint:
- if o+8>s.len: return 0
- b=s[o..o+8]
- if b.len<8: return 0
- (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56)
-
-_put64_le(out []byte,o,v uint):
- if o+8>out.len: return
- b=out[o..o+8]
- if b.len<8: return
- b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte
- b[4]=(v>>32) as byte; b[5]=(v>>40) as byte; b[6]=(v>>48) as byte; b[7]=(v>>56) as byte
-
-// Unpacks 32 LE bytes into 5x51-bit limbs, masking bit 255 per RFC 7748 §5.
-_from_bytes(s str,f *uint[5]):
- w0=_u64_le(s,0); w1=_u64_le(s,8); w2=_u64_le(s,16); w3=_u64_le(s,24)&0x7fff_ffff_ffff_ffff
- (*f)[0]=w0&_M51
- (*f)[1]=((w0>>51)|(w1<<13))&_M51
- (*f)[2]=((w1>>38)|(w2<<26))&_M51
- (*f)[3]=((w2>>25)|(w3<<39))&_M51
- (*f)[4]=(w3>>12)&_M51
-
-// Constant-time canonical reduction mod p = 2^255 - 19 and LE 32-byte encoding.
-_to_bytes(f const *uint[5],out []byte):
- h0=(*f)[0]; h1=(*f)[1]; h2=(*f)[2]; h3=(*f)[3]; h4=(*f)[4]
- for _p..2:
-  c=h0>>51; h0&=_M51; h1+=c
-  c=h1>>51; h1&=_M51; h2+=c
-  c=h2>>51; h2&=_M51; h3+=c
-  c=h3>>51; h3&=_M51; h4+=c
-  c=h4>>51; h4&=_M51; h0+=c*19
- // q = 1 iff h >= 2^255 - 19 (i.e. h + 19 >= 2^255); then h mod p = (h + 19*q) mod 2^255.
- q=(h0+19)>>51; q=(h1+q)>>51; q=(h2+q)>>51; q=(h3+q)>>51; q=(h4+q)>>51
- h0+=19*q
- c=h0>>51; h0&=_M51; h1+=c
- c=h1>>51; h1&=_M51; h2+=c
- c=h2>>51; h2&=_M51; h3+=c
- c=h3>>51; h3&=_M51; h4+=c; h4&=_M51
- _put64_le(out,0,h0|(h1<<51))
- _put64_le(out,8,(h1>>13)|(h2<<38))
- _put64_le(out,16,(h2>>26)|(h3<<25))
- _put64_le(out,24,(h3>>39)|(h4<<12))
-
-// 5x51-bit field multiplication mod (2^255 - 19) using hardware `umulh`.
-// Safe for all input limbs < 2^53 (aliasing r == a or r == b permitted).
-_mul(r *uint[5],a,b const *uint[5]):
- a0=(*a)[0]; a1=(*a)[1]; a2=(*a)[2]; a3=(*a)[3]; a4=(*a)[4]
- b0=(*b)[0]; b1=(*b)[1]; b2=(*b)[2]; b3=(*b)[3]; b4=(*b)[4]
- b1_19=b1*19; b2_19=b2*19; b3_19=b3*19; b4_19=b4*19
- lo=a0*b0; hi=umulh(a0,b0)
- p=a1*b4_19; lo+=p; hi+=umulh(a1,b4_19)+((lo<p) as uint)
- p=a2*b3_19; lo+=p; hi+=umulh(a2,b3_19)+((lo<p) as uint)
- p=a3*b2_19; lo+=p; hi+=umulh(a3,b2_19)+((lo<p) as uint)
- p=a4*b1_19; lo+=p; hi+=umulh(a4,b1_19)+((lo<p) as uint)
- r0=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0*b1; hi=umulh(a0,b1)+((lo<c) as uint)
- p=a1*b0; lo+=p; hi+=umulh(a1,b0)+((lo<p) as uint)
- p=a2*b4_19; lo+=p; hi+=umulh(a2,b4_19)+((lo<p) as uint)
- p=a3*b3_19; lo+=p; hi+=umulh(a3,b3_19)+((lo<p) as uint)
- p=a4*b2_19; lo+=p; hi+=umulh(a4,b2_19)+((lo<p) as uint)
- r1=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0*b2; hi=umulh(a0,b2)+((lo<c) as uint)
- p=a1*b1; lo+=p; hi+=umulh(a1,b1)+((lo<p) as uint)
- p=a2*b0; lo+=p; hi+=umulh(a2,b0)+((lo<p) as uint)
- p=a3*b4_19; lo+=p; hi+=umulh(a3,b4_19)+((lo<p) as uint)
- p=a4*b3_19; lo+=p; hi+=umulh(a4,b3_19)+((lo<p) as uint)
- (*r)[2]=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0*b3; hi=umulh(a0,b3)+((lo<c) as uint)
- p=a1*b2; lo+=p; hi+=umulh(a1,b2)+((lo<p) as uint)
- p=a2*b1; lo+=p; hi+=umulh(a2,b1)+((lo<p) as uint)
- p=a3*b0; lo+=p; hi+=umulh(a3,b0)+((lo<p) as uint)
- p=a4*b4_19; lo+=p; hi+=umulh(a4,b4_19)+((lo<p) as uint)
- (*r)[3]=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0*b4; hi=umulh(a0,b4)+((lo<c) as uint)
- p=a1*b3; lo+=p; hi+=umulh(a1,b3)+((lo<p) as uint)
- p=a2*b2; lo+=p; hi+=umulh(a2,b2)+((lo<p) as uint)
- p=a3*b1; lo+=p; hi+=umulh(a3,b1)+((lo<p) as uint)
- p=a4*b0; lo+=p; hi+=umulh(a4,b0)+((lo<p) as uint)
- (*r)[4]=lo&_M51; c=(lo>>51)|(hi<<13)
- r0+=c*19; (*r)[0]=r0&_M51; (*r)[1]=r1+(r0>>51)
-
-// 5x51-bit field squaring mod (2^255 - 19): 15 products instead of 25.
-_sqr(r *uint[5],a const *uint[5]):
- a0=(*a)[0]; a1=(*a)[1]; a2=(*a)[2]; a3=(*a)[3]; a4=(*a)[4]
- a0_2=a0<<1; a1_2=a1<<1; a3_19=a3*19; a4_19=a4*19; a3_38=a3_19<<1; a4_38=a4_19<<1
- lo=a0*a0; hi=umulh(a0,a0)
- p=a1*a4_38; lo+=p; hi+=umulh(a1,a4_38)+((lo<p) as uint)
- p=a2*a3_38; lo+=p; hi+=umulh(a2,a3_38)+((lo<p) as uint)
- r0=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0_2*a1; hi=umulh(a0_2,a1)+((lo<c) as uint)
- p=a2*a4_38; lo+=p; hi+=umulh(a2,a4_38)+((lo<p) as uint)
- p=a3*a3_19; lo+=p; hi+=umulh(a3,a3_19)+((lo<p) as uint)
- r1=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0_2*a2; hi=umulh(a0_2,a2)+((lo<c) as uint)
- p=a1*a1; lo+=p; hi+=umulh(a1,a1)+((lo<p) as uint)
- p=a3*a4_38; lo+=p; hi+=umulh(a3,a4_38)+((lo<p) as uint)
- (*r)[2]=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0_2*a3; hi=umulh(a0_2,a3)+((lo<c) as uint)
- p=a1_2*a2; lo+=p; hi+=umulh(a1_2,a2)+((lo<p) as uint)
- p=a4*a4_19; lo+=p; hi+=umulh(a4,a4_19)+((lo<p) as uint)
- (*r)[3]=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0_2*a4; hi=umulh(a0_2,a4)+((lo<c) as uint)
- p=a1_2*a3; lo+=p; hi+=umulh(a1_2,a3)+((lo<p) as uint)
- p=a2*a2; lo+=p; hi+=umulh(a2,a2)+((lo<p) as uint)
- (*r)[4]=lo&_M51; c=(lo>>51)|(hi<<13)
- r0+=c*19; (*r)[0]=r0&_M51; (*r)[1]=r1+(r0>>51)
 
 // Fused r = bb + 121666 * a using 5 hardware `umulh` products (overflow-free for limbs < 2^53).
 _mul121666_add(r *uint[5],bb,a const *uint[5]):
@@ -130,39 +31,13 @@ _mul121666_add(r *uint[5],bb,a const *uint[5]):
  (*r)[0]=(*bb)[0]+(r0&_M51); (*r)[1]=(*bb)[1]+r1+(r0>>51)
  (*r)[2]=(*bb)[2]+r2; (*r)[3]=(*bb)[3]+r3; (*r)[4]=(*bb)[4]+r4
 
-_sqrn(r *uint[5],a const *uint[5],n uint):
- t uint[5]
- if (n&1)==1:
-  _sqr(r,a); i=1
-  while i<n { _sqr(&t,r); _sqr(r,&t); i+=2 }
- else:
-  _sqr(&t,a); _sqr(r,&t); i=2
-  while i<n { _sqr(&t,r); _sqr(r,&t); i+=2 }
-
-// Modular inverse z^(p - 2) = z^(2^255 - 21) via 254 squarings + 11 multiplications.
-_inv(out *uint[5],z const *uint[5]):
- z2 uint[5]; z9 uint[5]; z11 uint[5]; t0 uint[5]; t1 uint[5]
- z_5_0 uint[5]; z_10_0 uint[5]; z_20_0 uint[5]; z_50_0 uint[5]; z_100_0 uint[5]
- _sqr(&z2,z)
- _sqrn(&t0,&z2,2); _mul(&z9,&t0,z)
- _mul(&z11,&z9,&z2)
- _sqr(&t0,&z11); _mul(&z_5_0,&t0,&z9)
- _sqrn(&t0,&z_5_0,5); _mul(&z_10_0,&t0,&z_5_0)
- _sqrn(&t0,&z_10_0,10); _mul(&z_20_0,&t0,&z_10_0)
- _sqrn(&t0,&z_20_0,20); _mul(&t1,&t0,&z_20_0)
- _sqrn(&t0,&t1,10); _mul(&z_50_0,&t0,&z_10_0)
- _sqrn(&t0,&z_50_0,50); _mul(&z_100_0,&t0,&z_50_0)
- _sqrn(&t0,&z_100_0,100); _mul(&t1,&t0,&z_100_0)
- _sqrn(&t0,&t1,50); _mul(&t1,&t0,&z_50_0)
- _sqrn(&t0,&t1,5); _mul(out,&t0,&z11)
-
 // Constant-time RFC 7748 Montgomery ladder (100% branchless, zero dead stores, wipes secret scalar).
 _ladder(sk,pk str,out []byte):
  if sk.len<32||pk.len<32: return
  e byte[32]
  for i..32: e[i]=sk[i]
  e[0]&=248; e[31]=(e[31]&127)|64
- x1 uint[5]; _from_bytes(pk,&x1)
+ x1 uint[5]; ed.fe_from_bytes(pk,&x1)
  x2 uint[5]=[1,0,0,0,0]; z2 uint[5]=[0,0,0,0,0]
  x3 uint[5]=[x1[0],x1[1],x1[2],x1[3],x1[4]]; z3 uint[5]=[1,0,0,0,0]
  a uint[5]; aa uint[5]; b uint[5]; bb uint[5]; ef uint[5]
@@ -178,23 +53,23 @@ _ladder(sk,pk str,out []byte):
   u=x2[2]; v=x3[2]; dm=(u^v)&m; u^=dm; v^=dm; w=z2[2]; y=z3[2]; dm=(w^y)&m; w^=dm; y^=dm; a[2]=u+w; b[2]=u+_P2_N-w; c[2]=v+y; d[2]=v+_P2_N-y
   u=x2[3]; v=x3[3]; dm=(u^v)&m; u^=dm; v^=dm; w=z2[3]; y=z3[3]; dm=(w^y)&m; w^=dm; y^=dm; a[3]=u+w; b[3]=u+_P2_N-w; c[3]=v+y; d[3]=v+_P2_N-y
   u=x2[4]; v=x3[4]; dm=(u^v)&m; u^=dm; v^=dm; w=z2[4]; y=z3[4]; dm=(w^y)&m; w^=dm; y^=dm; a[4]=u+w; b[4]=u+_P2_N-w; c[4]=v+y; d[4]=v+_P2_N-y
-  _sqr(&aa,&a); _sqr(&bb,&b)
+  ed.fe_sqr(&aa,&a); ed.fe_sqr(&bb,&b)
   ef[0]=aa[0]+_P2_0-bb[0]; ef[1]=aa[1]+_P2_N-bb[1]; ef[2]=aa[2]+_P2_N-bb[2]; ef[3]=aa[3]+_P2_N-bb[3]; ef[4]=aa[4]+_P2_N-bb[4]
-  _mul(&da,&d,&a); _mul(&cb,&c,&b)
+  ed.fe_mul(&da,&d,&a); ed.fe_mul(&cb,&c,&b)
   t0[0]=da[0]+cb[0]; t1[0]=da[0]+_P2_0-cb[0]
   t0[1]=da[1]+cb[1]; t1[1]=da[1]+_P2_N-cb[1]
   t0[2]=da[2]+cb[2]; t1[2]=da[2]+_P2_N-cb[2]
   t0[3]=da[3]+cb[3]; t1[3]=da[3]+_P2_N-cb[3]
   t0[4]=da[4]+cb[4]; t1[4]=da[4]+_P2_N-cb[4]
-  _sqr(&x3,&t0); _sqr(&t0,&t1)
-  _mul(&z3,&x1,&t0); _mul(&x2,&aa,&bb)
-  _mul121666_add(&t1,&bb,&ef); _mul(&z2,&ef,&t1)
+  ed.fe_sqr(&x3,&t0); ed.fe_sqr(&t0,&t1)
+  ed.fe_mul(&z3,&x1,&t0); ed.fe_mul(&x2,&aa,&bb)
+  _mul121666_add(&t1,&bb,&ef); ed.fe_mul(&z2,&ef,&t1)
  m=0-swap
  for k..5:
   dm=(x2[k]^x3[k])&m; x2[k]^=dm; x3[k]^=dm
   dm=(z2[k]^z3[k])&m; z2[k]^=dm; z3[k]^=dm
- _inv(&t0,&z2); _mul(&t1,&x2,&t0)
- _to_bytes(&t1,out)
+ ed.fe_inv(&t0,&z2); ed.fe_mul(&t1,&x2,&t0)
+ ed.fe_to_bytes(&t1,out)
  for i..32: e[i]=0
 
 /// Raw RFC 7748 `X25519(sk, pk)` scalar multiplication (permits all-zero output for RFC test vectors).
@@ -214,10 +89,10 @@ x25519_str(sk,pk str,out []byte)!badlen|loworder:
 x25519(sk,pk,out []byte)!badlen|loworder: x25519_str(sk as str,pk as str,out)?
 
 /// Computes the 32-byte X25519 public key `X25519(sk, 9)` via constant-time Edwards comb (`u = (Z+Y)/(Z-Y)`).
-x25519_base_str(sk str,pk []byte)!badlen: ed25519.montgomery_base(sk,pk)?
+x25519_base_str(sk str,pk []byte)!badlen: ed.montgomery_base(sk,pk)?
 
 /// Computes the 32-byte X25519 public key `X25519(sk, 9)` from private scalar `sk`.
-x25519_base(sk,pk []byte)!badlen: ed25519.montgomery_base(sk as str,pk)?
+x25519_base(sk,pk []byte)!badlen: ed.montgomery_base(sk as str,pk)?
 
 /// Generates a random X25519 keypair via OS CSPRNG (`sk` = 32 B, `pk` = 32 B).
 x25519_keygen(sk,pk []byte)!badlen|rand uses io:
@@ -373,10 +248,10 @@ test "x25519 low-order rejection, non-canonical reduction, and X25519MLKEM768 hy
   assert(got_lo)
  fe uint[5]; enc byte[32]
  _from_hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",pk[..])
- _from_bytes(pk[..] as str,&fe); _to_bytes(&fe,enc[..])
+ ed.fe_from_bytes(pk[..] as str,&fe); ed.fe_to_bytes(&fe,enc[..])
  assert(_hex_eq(enc[..],"0000000000000000000000000000000000000000000000000000000000000000"))
  _from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",pk[..])
- _from_bytes(pk[..] as str,&fe); _to_bytes(&fe,enc[..])
+ ed.fe_from_bytes(pk[..] as str,&fe); ed.fe_to_bytes(&fe,enc[..])
  assert(_hex_eq(enc[..],"1200000000000000000000000000000000000000000000000000000000000000"))
  got_bl=false; x25519(sk[..31],pk[..],out[..]) catch { badlen: got_bl=true loworder: {} }; assert(got_bl)
  rsk byte[32]; rpk byte[32]; x25519_keygen(rsk[..],rpk[..]) catch { _: trap() }

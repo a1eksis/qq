@@ -9,6 +9,7 @@ impl Checker<'_> {
         for (i, a) in call.args.iter().enumerate() {
             let exp = want.get(i).copied();
             let at = self.check_expr(call.arena, ctx, a.value, exp);
+            if at != self.types.str_ && exp == Some(self.types.str_) && matches!(label, "puts" | "eputs") && self.borrow_format(call.arena, ctx, a.value, at) { continue; }
             if let Some(et) = exp { self.check_compat_expr(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
         }
     }

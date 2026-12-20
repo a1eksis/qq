@@ -42,6 +42,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
    esc = (ety < sm.ty_flags.len && (sm.ty_flags[ety] & 64) != 0) || (fl & FL_ALIAS) != 0
   elif rk == RK_SELF_FIELD || rk == RK_WITH_FIELD:
    r1 = ei.r1; etf = if ety < sm.ty_flags.len: sm.ty_flags[ety] else: 0
+   if rk == RK_WITH_FIELD: safety_path.read_with(sc, id, r1, st, projected)
    if consume && (etf & 8) != 0: safety.consume_place(sc, id, st)
    if rk == RK_WITH_FIELD && (etf & 1) != 0:
     if r1 < sc.with_has.len && sc.with_has[r1] != 0:
@@ -53,7 +54,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
    emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
   return esc
  if k == EK_FIELD:
-  ea = ex.a; drop_live.plan_projection(sc, id, ea, dest); is_ptr_f = ex.s.len == 3 && ex.s == "ptr"; id_ty = sm.einfo[id].ty
+  ea = ex.a; drop_projection.plan_projection(sc, id, ea, dest); is_ptr_f = ex.s.len == 3 && ex.s == "ptr"; id_ty = sm.einfo[id].ty
   itf = if id_ty < sm.ty_flags.len: sm.ty_flags[id_ty] else: 0
   be = false; done = false
   if st.inv_own.len > 0 && !is_ptr_f && sm.einfo[id].rk==RK_FIELD && (itf & 1) == 0:
@@ -78,11 +79,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
       be = (fl & FL_ALIAS) != 0
   // Check only the final field of a chain. A closed sibling need not block its parent.
   if !done: be = safety_expr(sc, ea, st, drop_live.DEST_READ, true)
-  if !projected && st.cpaths.len > 0:
-   fp = safety_borrow.extract_var_path(sc, id)
-   if fp.ok && fp.path.len > 0 && state_is_path_closed(sc, st, fp.vid, fp.path):
-    msg = trust { pool.join3(&ctx.sp, pool.join2(&ctx.sp, "use of closed field '", lname(sc, fp.vid)), fp.path, "'") }
-    emit_e123(sc, id, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, msg)
+  if !projected && st.cpaths.len > 0: safety_path.check_closed_field(sc, id, st)
   if consume && (itf & 8) != 0: safety.consume_place(sc, id, st)
   esc = (be && (is_ptr_f || (itf & 1) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && local_root_vid(sm, id) != NO)
   if ret_pos && esc && !st.diverged && sc.esc_ret:
@@ -112,7 +109,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
   if !sc.in_trust && st.arena.len > 0 && !sm.is_const_ptr(sm.einfo[id].ty) && safety_sum.in_ar_place(sm, &sc.sum.is_ar, ea): invalidate_target_arena(sc, st, ea, ex.file, ex.line, ex.col)
   esc = safety.safety_place(sc, ea, st)
  elif k == EK_INDEX:
-  drop_live.plan_projection(sc, id, ea, dest); be = safety_expr(sc, ea, st, drop_live.DEST_READ)
+  drop_projection.plan_projection(sc, id, ea, dest); be = safety_expr(sc, ea, st, drop_live.DEST_READ)
   safety.check_index_arg(sc, ea, eb, st)
   if st.cpaths.len > 0:
    ip = safety_borrow.extract_var_path(sc, id)
@@ -140,11 +137,13 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
   cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
   for i..ec:
    lv = ctx.lfields[eb + i].val
-   if _safety_operand(sc, lv, st, i + 1 < ec): esc = true
-   if !esc && ctx.exprs[lv].kind == EK_ARRAY && sid != NO:
-    lf = &ctx.lfields[eb + i]; f_s = sm.structs[sid].f_s; f_n = sm.structs[sid].f_n
+   escapes = _safety_operand(sc, lv, st, i + 1 < ec)
+   if esc: continue
+   esc = escapes; src = sm.einfo[lv].ty
+   if sid != NO && (ctx.exprs[lv].kind == EK_ARRAY || (esc && src != NO && sm.tys[src].kind == K_ARRAY)):
+    lf = &ctx.lfields[eb + i]; si = sm.structs[sid]
     fk = if lf.has_name: sm.field_idx(sid, lf.name) else: i
-    if fk < f_n && sm.is_slice_like(sm.unwrap_opts(sm.sfields[f_s + fk].ty)): esc = true
+    if fk < si.f_n: esc = safety_projection.stored_escape(sm, lv, sm.sfields[si.f_s + fk].ty, escapes)
   drop_live.end_late(sc, id, pm, cm, st)
  elif k == EK_SLICE:
   esc = safety_expr(sc, ea, st, drop_live.DEST_READ)
@@ -165,7 +164,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
  elif k == EK_COALESCE:
   nd = drop_live.dest_nested(dest); le = safety_expr(sc, ea, st, nd); re = lazy_expr(sc, eb, st, nd); esc = le || re
  elif k == EK_FSTR:
-  for i..ec { pe = ctx.ids[ea + i]; if pe != NO: _=safety_expr(sc, pe, st, drop_live.DEST_READ) }
+  for i..ec { pe = ctx.ids[ea + i]; if pe != NO: _=safety_expr(sc, pe, st, drop_live.DEST_READ) }; esc = sm.einfo[id].ty == T_STR
  elif k == EK_CHAINED:
   for i..eb { if i < 2: _=safety_expr(sc, ctx.ids[ea + i], st, drop_live.DEST_READ) else: _=lazy_expr(sc, ctx.ids[ea + i], st, drop_live.DEST_READ) }
  elif k == EK_IN:
@@ -205,6 +204,16 @@ can_skip_e130(sm *Sema, id uint) bool:
   else: return false
   d++
  false
+
+_save_owners(sc *SCtx, st *State, av uint) uses alloc:
+ sm=sc.sm; ak=sm.ctx.exprs[av].kind
+ avt = sm.einfo[av].ty
+ if ak > EK_NONE && avt < sm.ty_flags.len && (sm.ty_flags[avt] & 1) != 0:
+  ow = safety_borrow.expr_owners(sc, av, st)
+  sc.c_obs.push(sc.c_bp.len); sc.c_obn.push(ow.b.len); for k..ow.b.len { sc.c_bp.push(ow.b[k]) }
+  sc.c_oas.push(sc.c_ap.len); sc.c_oan.push(ow.a.len); for k..ow.a.len { sc.c_ap.push(ow.a[k]) }
+  own_close(&ow)
+ else { sc.c_obs.push(0); sc.c_obn.push(0); sc.c_oas.push(0); sc.c_oan.push(0) }
 
 add_flat_own(sc *SCtx, st *State, vid, oidx uint) uses alloc:
  if vid >= st.flags.len: return
@@ -271,9 +280,11 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
   if r1 == BI_SIZEOF || r1 == BI_ALIGNOF: return false
  if rk == RK_CONST: return false
  safety_alias.check_call_aliasing(sc, id, st); safety_index.check_const_call_args(sc, id, ea, rk, r1, r2, ed, eival)
+ pending_recv = rk == RK_METHOD && r2 == 0 && drop_projection.plan_receiver(sc, r1, ce_a)
  resc = false
  if ck != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: resc = safety_expr(sc, ea, st, drop_live.DEST_READ)
- need_own = eival > 0 && (rk == RK_IFACE_CALL || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.stores.has(r1) || sm.fns[r1].par_n >= 64)))
+ fp = eival > 1 && cei.ty != NO && (sm.tys[cei.ty].kind in K_FNPTR,K_CLOSURE)
+ need_own = eival > 0 && (rk == RK_IFACE_CALL || fp || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.stores.has(r1) || sm.fns[r1].par_n >= 64)))
  big_a = eival > 64; am = 0; aes = if big_a: vec.with_cap<byte>(eival) else: vec.new<byte>()
  bpm = sc.c_bp.len; apm = sc.c_ap.len; om = sc.c_obs.len
  any_esc = false; cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
@@ -283,15 +294,10 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
   ae = if ak <= EK_NONE: false else: _safety_operand(sc, av, st, ai + 1 < eival)
   if ae { any_esc = true; if ai < 64 { am |= 1 << ai } }
   if big_a: aes.push(if ae: 1 else: 0)
-  if need_own:
-   avt = sm.einfo[av].ty
-   if ak > EK_NONE && avt < sm.ty_flags.len && (sm.ty_flags[avt] & 1) != 0:
-    ow = safety_borrow.expr_owners(sc, av, st)
-    sc.c_obs.push(sc.c_bp.len); sc.c_obn.push(ow.b.len); for k..ow.b.len { sc.c_bp.push(ow.b[k]) }
-    sc.c_oas.push(sc.c_ap.len); sc.c_oan.push(ow.a.len); for k..ow.a.len { sc.c_ap.push(ow.a[k]) }
-    own_close(&ow)
-   else { sc.c_obs.push(0); sc.c_obn.push(0); sc.c_oas.push(0); sc.c_oan.push(0) }
+  if need_own: _save_owners(sc,st,av)
+ if need_own && rk==RK_IFACE_CALL: _save_owners(sc,st,ce_a)
  drop_live.end_late(sc, id, pm, cm, st)
+ if pending_recv: drop_projection.check_receiver_args(sc, id)
  key = id | (1 << 30); ret = false
  if sc.dl.active: drop_live.arm_call_args(sc, id, rk, r1, ea, ed, eival, st)
  if rk == RK_METHOD || rk == RK_FN:
@@ -354,7 +360,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  else:
   cty = sm.einfo[ea].ty
   if sm.tys[cty].kind == K_FNPTR || sm.tys[cty].kind == K_CLOSURE:
-   ret = safety_arena.safety_fnptr_call(sc, safety_arena.ICallMeta{id=id a=cty b=ea c=0 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, st)
+   ret = safety_arena.safety_fnptr_call(sc, safety_arena.ICallMeta{id=id a=cty b=ea c=0 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, om, st)
  if big_a: aes.close()
  if need_own { sc.c_bp.truncate(bpm); sc.c_ap.truncate(apm); sc.c_obs.truncate(om); sc.c_obn.truncate(om); sc.c_oas.truncate(om); sc.c_oan.truncate(om) }
  ret

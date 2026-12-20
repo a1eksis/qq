@@ -1,5 +1,5 @@
-/// Wave-6E+ AArch64 post-emit optimizer (4 register-rich passes, <=500 lines).
-import a64_gen.*; import a64_asm.*; import ast.*
+/// Wave-6E+ AArch64 post-emit optimizer (Pass 1 + pipeline orchestrator, <=500 lines).
+import a64_asm.*; import a64_opt7.*; import ast.*
 
 _kill_copy(csrc *byte, cmask, r uint) uint:
  if cmask == 0 { return 0 }; cm = cmask & ~(1 << r); m = cm
@@ -12,11 +12,11 @@ _kill_fp_d(fsrc *byte, fm, d uint) uint:
  nm
 _kill_bc(bca *byte, bcb *uint, bcf *byte, n, r uint) uint:
  if n == 0 { return 0 }; wn = 0
- trust { for q..n { if (bca[q] as uint) != r && (((bcf[q] & 1) != 0) || bcb[q] != r) { if wn != q { bca[wn] = bca[q]; bcb[wn] = bcb[q]; bcf[wn] = bcf[q] }; wn++ } } }
+ trust { for q..n { if (bca[q] as uint) != r && (((bcf[q] & 1) != 0) || (bcb[q] & 31) != r) { if wn != q { bca[wn] = bca[q]; bcb[wn] = bcb[q]; bcf[wn] = bcf[q] }; wn++ } } }
  wn
 _keep_bc_cs(bca *byte, bcb *uint, bcf *byte, n uint) uint:
  if n == 0 { return 0 }; wn = 0
- trust { for q..n { if (bca[q] as uint) >= 19 && (((bcf[q] & 1) != 0) || bcb[q] >= 19) { if wn != q { bca[wn] = bca[q]; bcb[wn] = bcb[q]; bcf[wn] = bcf[q] }; wn++ } } }
+ trust { for q..n { if (bca[q] as uint) >= 19 && (((bcf[q] & 1) != 0) || (bcb[q] & 31) >= 19) { if wn != q { bca[wn] = bca[q]; bcb[wn] = bcb[q]; bcf[wn] = bcf[q] }; wn++ } } }
  wn
 _ds_kill_ov(dso, dsi *uint, dsw *byte, n, off, sz uint) uint:
  if n == 0 { return 0 }; wn = 0
@@ -38,36 +38,37 @@ _reads_nzcv(wp *word, tp *uint, k uint) bool:
  w = trust { wp[k] as uint }
  (w & 0xff000010) == 0x54000000 || (w & 0x7fe00800) == 0x1a800000 || (w & 0xffa00c00) == 0x1e200c00 || (w & 0xffe00c10) == 0xfa400000 || (w == 0xd503201f && (trust { tp[k >> 6] } & (1 << (k & 63))) == 0)
 _can_kill_copy(wp *word, tp *uint, tot, ci, i, didx, r uint, ret_x1 bool) bool:
- if ci >= i || !a64_for.peep_dead_ex(wp, tp, tot, didx, r, ret_x1): return false
- trust { for k in (ci + 1)..i { if (tp[k >> 6] & (1 << (k & 63))) != 0: return false; wk = wp[k] as uint; if wk != 0 && wk != 0xd503201f && a64_for.peep_rw_ex(wk, r) != 0: return false } }
+ if ci >= i || !peep_reg_dead(wp, tp, tot, didx, r, ret_x1): return false
+ trust { for k in (ci + 1)..i { if (tp[k >> 6] & (1 << (k & 63))) != 0: return false; wk = wp[k] as uint; if wk != 0 && wk != 0xd503201f && peep_rw_reg(wk, r) != 0: return false } }
  true
 
-// Pass 1: FP-off prop, imm CSE, 31-reg copy-prop, STLF, FP-fwd, bounds-check elim, ALU CSE, load CSE.
+// Pass 1: FP-off prop, imm CSE (incl. logical imm), 31-reg copy-prop, STLF, FP-fwd, bounds-check elim, ALU CSE, load & indexed-load CSE.
 _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, tot_fxn, tr_sn uint) bool:
  sw = sw_sf & 0xffffffff; fi_cur = sw_sf >> 32; i = body_rx & 0xffffffff; ret_x1 = (body_rx >> 63) != 0
  tot = tot_fxn & 0xffffffff; fx_n = tot_fxn >> 32; ti_cur = tr_sn & 0xffffffff; tr_n = tr_sn >> 32; nw = (tot + 63) >> 6
  sv uint[4] = [0, 0, 0, 0]; ivals uint[31]; csrc byte[31]; cidx uint[31]
  fp_off uint[31]; fo_idx uint[31]; fp_src byte[31]; fp_idx uint[31]; bc_a byte[8]; bc_b uint[8]; bc_f byte[8]
  alu_w uint[31]; alu_d uint[31]; nl_b byte[4]; nl_r byte[4]; nl_s byte[4]; nl_o uint[4]; ds_o uint[8]; ds_i uint[8]; ds_w byte[8]
- vany = 0; rmask = 0; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; has_del = false
+ xl_w uint[4]; xl_r byte[4]
+ vany = 0; rmask = 0; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0; has_del = false
  trust:
   while i < tot:
    w = wp[i] as uint
    if w == 0 { i++; continue }
-   if (vany | cmask | z8 | imask | fomask | fpmask | bc_n | amask | nl_n | ds_n) != 0 && (tp[i >> 6] & (1 << (i & 63))) != 0:
+   if (vany | cmask | z8 | imask | fomask | fpmask | bc_n | amask | nl_n | ds_n | xl_n) != 0 && (tp[i >> 6] & (1 << (i & 63))) != 0:
     while fi_cur < fx_n && fx_p[fi_cur].idx < sw + i: fi_cur++
     if w == 0xd503201f && (tp[(nw << 1) + (i >> 6)] & (1 << (i & 63))) == 0 && fi_cur < fx_n && fx_p[fi_cur].idx == sw + i:
      fk = fx_p[fi_cur].kind
      if fk >= FX_RO:
       rd_fx = fx_p[fi_cur].b
-      if rd_fx == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
-      elif rd_fx < 31 { rb = 1 << rd_fx; if (rmask & rb) != 0 { rmask ^= rb; vany = peep_kill_r(sb, sv.ptr, vany, rd_fx) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd_fx) }; z8 &= ~rb; imask &= ~rb; fomask &= ~rb; fpmask &= ~rb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd_fx) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd_fx) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd_fx) } }
+      if rd_fx == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
+      elif rd_fx < 31 { rb = 1 << rd_fx; if (rmask & rb) != 0 { rmask ^= rb; vany = peep_kill_r(sb, sv.ptr, vany, rd_fx) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd_fx) }; z8 &= ~rb; imask &= ~rb; fomask &= ~rb; fpmask &= ~rb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd_fx) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd_fx) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd_fx) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rd_fx) } }
       fi_cur++; i += 2; continue
      elif fk <= FX_IMP && !fx_p[fi_cur].tail:
       if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }
-      cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; amask = 0; nl_n = 0; ds_n = 0; bc_n = _keep_bc_cs(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n); fi_cur++; i++; continue
+      cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0; bc_n = _keep_bc_cs(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n); fi_cur++; i++; continue
     if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }
-    cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0
+    cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0
    if w == 0xd503201f { i++; continue }
    hi = w >> 24
    // 1a0. Pre-STLF `add r, rb, #imm12` (+ chained FP-offset prop + immediate mem fold)
@@ -80,7 +81,7 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
        w = 0x910003a0 | (nb << 10) | r; wp[i] = w as word
        if _can_kill_copy(wp, tp, tot, fo_idx[rb], i, if rb == r: i - 1 else: i, rb, ret_x1):
         wp[fo_idx[rb]] = 0; has_del = true
-        if rb != r { rbb = 1 << rb; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rb) }; imask &= ~rbb; z8 &= ~rbb; fomask &= ~rbb; fpmask &= ~rbb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rb) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rb) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rb) } }
+        if rb != r { rbb = 1 << rb; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rb) }; imask &= ~rbb; z8 &= ~rbb; fomask &= ~rbb; fpmask &= ~rbb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rb) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rb) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rb) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rb) } }
        rb = 29; imm12 = nb
      j = i + 1; while j < tot && wp[j] == 0: j++
      if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
@@ -88,16 +89,16 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
       if ((w2 >> 5) & 31) == r:
        if (w2 & 0x3f800000) == 0x39000000:
         sz = w2 >> 30; is_ld = (w2 & 0x00400000) != 0; rt = w2 & 31; nb = imm12 + (((w2 >> 10) & 0xfff) << sz)
-        if (nb & ((1 << sz) - 1)) == 0 && (nb >> sz) <= 4095 && ((is_ld && rt == r) || ((is_ld || rt != r) && a64_for.peep_dead_ex(wp, tp, tot, j, r, ret_x1))) { wp[j] = ((w2 & 0xffc0001f) | ((nb >> sz) << 10) | (rb << 5)) as word; wp[i] = 0; has_del = true; i = j; continue }
+        if (nb & ((1 << sz) - 1)) == 0 && (nb >> sz) <= 4095 && ((is_ld && rt == r) || ((is_ld || rt != r) && peep_reg_dead(wp, tp, tot, j, r, ret_x1))) { wp[j] = ((w2 & 0xffc0001f) | ((nb >> sz) << 10) | (rb << 5)) as word; wp[i] = 0; has_del = true; i = j; continue }
        elif (w2 & 0xff800000) == 0xa9000000 && (imm12 & 7) == 0:
         imm7 = (w2 >> 15) & 0x7f; is_ld = (w2 & 0x00400000) != 0; r1 = w2 & 31; r2 = (w2 >> 10) & 31
-        if (imm7 & 0x40) == 0 && (imm12 >> 3) + imm7 <= 63 && ((is_ld && (r1 == r || r2 == r)) || ((is_ld || (r1 != r && r2 != r)) && a64_for.peep_dead_ex(wp, tp, tot, j, r, ret_x1))) { wp[j] = ((w2 & 0xffc07c1f) | (((imm12 >> 3) + imm7) << 15) | (rb << 5)) as word; wp[i] = 0; has_del = true; i = j; continue }
+        if (imm7 & 0x40) == 0 && (imm12 >> 3) + imm7 <= 63 && ((is_ld && (r1 == r || r2 == r)) || ((is_ld || (r1 != r && r2 != r)) && peep_reg_dead(wp, tp, tot, j, r, ret_x1))) { wp[j] = ((w2 & 0xffc07c1f) | (((imm12 >> 3) + imm7) << 15) | (rb << 5)) as word; wp[i] = 0; has_del = true; i = j; continue }
        elif (w2 & 0xbf800000) == 0xbd000000:
         sz = w2 >> 30; nb = imm12 + (((w2 >> 10) & 0xfff) << sz)
-        if (nb & ((1 << sz) - 1)) == 0 && (nb >> sz) <= 4095 && a64_for.peep_dead_ex(wp, tp, tot, j, r, ret_x1) { wp[j] = ((w2 & 0xffc0001f) | ((nb >> sz) << 10) | (rb << 5)) as word; wp[i] = 0; has_del = true; i = j; continue }
+        if (nb & ((1 << sz) - 1)) == 0 && (nb >> sz) <= 4095 && peep_reg_dead(wp, tp, tot, j, r, ret_x1) { wp[j] = ((w2 & 0xffc0001f) | ((nb >> sz) << 10) | (rb << 5)) as word; wp[i] = 0; has_del = true; i = j; continue }
      if rb == 29:
-      if r == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
-      else { rbit = 1 << r; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, r) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r) }; imask &= ~rbit; z8 &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r) }; fp_off[r] = imm12; fo_idx[r] = i; fomask |= rbit }
+      if r == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
+      else { rbit = 1 << r; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, r) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r) }; imask &= ~rbit; z8 &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, r) }; fp_off[r] = imm12; fo_idx[r] = i; fomask |= rbit }
       i++; continue
    // 1a1. General FP-offset base rewrite for ldr/str/ldp/stp/ldr_fp/str_fp/ldp_q/stp_q
    if fomask != 0 && ((w & 0x3f800000) == 0x39000000 || (w & 0xff800000) == 0xa9000000 || (w & 0xbf800000) == 0xbd000000 || (w & 0xff800000) == 0xad000000):
@@ -108,7 +109,7 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
      else { sh = if (w & 0x04000000) != 0: 4 else: 3; imm7 = (w >> 15) & 0x7f; if (boff & ((1 << sh) - 1)) == 0 && (imm7 & 0x40) == 0 && (boff >> sh) + imm7 <= 63 { w = (w & 0xffc07c1f) | (((boff >> sh) + imm7) << 15) | (29 << 5); ok_fo = true } }
      if ok_fo:
       wp[i] = w as word
-      if _can_kill_copy(wp, tp, tot, fo_idx[rn], i, if (w & 0x04000000) != 0: i else: i - 1, rn, ret_x1) { wp[fo_idx[rn]] = 0; has_del = true; rnb = 1 << rn; fomask &= ~rnb; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rn) }; imask &= ~rnb; z8 &= ~rnb; fpmask &= ~rnb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rn) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rn) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rn) } }
+      if _can_kill_copy(wp, tp, tot, fo_idx[rn], i, if (w & 0x04000000) != 0: i else: i - 1, rn, ret_x1) { wp[fo_idx[rn]] = 0; has_del = true; rnb = 1 << rn; fomask &= ~rnb; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rn) }; imask &= ~rnb; z8 &= ~rnb; fpmask &= ~rnb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rn) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rn) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rn) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rn) } }
    // 1a2. `add/sub rd, rn, rm` with known-zero operand -> nop / `mov`
    if imask != 0 && (w & 0xbfe0fc00) == 0x8b000000:
     rd = w & 31; rn = (w >> 5) & 31; rm = (w >> 16) & 31
@@ -116,35 +117,40 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
      if (imask & (1 << rm)) != 0 && ivals[rm] == 0 { if rd == rn { wp[i] = 0; has_del = true; i++; continue }; w = 0xaa0003e0 | (rn << 16) | rd; wp[i] = w as word; hi = 0xaa }
      elif (w & 0x40000000) == 0 && (imask & (1 << rn)) != 0 && ivals[rn] == 0 { if rd == rm { wp[i] = 0; has_del = true; i++; continue }; w = 0xaa0003e0 | (rm << 16) | rd; wp[i] = w as word; hi = 0xaa }
    if ((0x060c >> (hi & 15)) & 1) != 0:
-    // 1a. 64-bit movz/movn (+ movk chain) CSE, pre-STLF `mov #0; str -> str xzr`, & dup elim
-    if (hi == 0xd2 || hi == 0x92) && ((w & 0xff800000) == 0xd2800000 || (w & 0xff800000) == 0x92800000):
+    // 1a. 64-bit movz/movn (+ movk chain) & `orr rd, xzr, #logical_imm` CSE + pre-STLF `mov #0; str -> str xzr`
+    if ((hi == 0xd2 || hi == 0x92) && ((w & 0xff800000) == 0xd2800000 || (w & 0xff800000) == 0x92800000)) || (hi == 0xb2 && (w & 0xff8003e0) == 0xb20003e0):
      rd = w & 31
      if rd < 31:
-      sh0 = ((w >> 21) & 3) << 4; v = ((w >> 5) & 0xffff) << sh0; if hi == 0x92: v = ~v
-      j = i + 1
-      while j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 { w2 = wp[j] as uint; if (w2 & 0xff800000) == 0xf2800000 && (w2 & 31) == rd { sh = ((w2 >> 21) & 3) << 4; v = (v & ~(0xffff << sh)) | (((w2 >> 5) & 0xffff) << sh); j++ } else { break } }
-      clen = j - i; rbit = 1 << rd
-      if v == 0 && clen == 1:
-       j2 = j; while j2 < tot && wp[j2] == 0: j2++
-       if j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 { w2 = wp[j2] as uint; if (w2 & 0x3fc00000) == 0x39000000 && (w2 & 31) == rd && ((w2 >> 5) & 31) != rd && a64_for.peep_dead_ex(wp, tp, tot, j2, rd, ret_x1) { wp[j2] = (w2 | 31) as word; wp[i] = 0; has_del = true; i = j2; continue } }
-      if (imask & rbit) != 0 && ivals[rd] == v { for k in i..j { wp[k] = 0 }; has_del = true; i = j; continue }
-      if clen >= 2 && imask != 0:
-       hit_r = 31; m = imask; while m != 0 { r = ctz(m); m &= m - 1; if ivals[r] == v { hit_r = r; break } }
-       if hit_r < 31:
-        did_sub = false
-        if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
-         wn = wp[j] as uint
-         if peep_is_sub_rm(wn, rd) && ((wn & 31) == rd || a64_for.peep_dead_ex(wp, tp, tot, j, rd, ret_x1)) { wp[j] = ((wn & ~(31 << 16)) | (hit_r << 16)) as word; for k in i..j { wp[k] = 0 }; has_del = true; did_sub = true }
-         elif (wn & 0x7fbffc00) == 0x1e270000 && ((wn >> 5) & 31) == rd && a64_for.peep_dead_ex(wp, tp, tot, j, rd, ret_x1) { wp[j] = ((wn & ~(31 << 5)) | (hit_r << 5)) as word; for k in i..j { wp[k] = 0 }; has_del = true; did_sub = true }
-        if !did_sub:
-         wp[i] = (0xaa0003e0 | (hit_r << 16) | rd) as word; for k in (i + 1)..j { wp[k] = 0 }; has_del = true
-         if rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
-         else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; csrc[rd] = hit_r as byte; cidx[rd] = i; cmask |= rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) } }
-         ivals[rd] = v; imask |= rbit; if v <= 0xff: z8 |= rbit else: z8 &= ~rbit
-        i = j; continue
-      if rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
-      else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; ivals[rd] = v; imask |= rbit; if v <= 0xff: z8 |= rbit else: z8 &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) } }
-      i = j; continue
+      is_log = hi == 0xb2
+      v = if is_log: decode_logical_imm(w) else: (((w >> 5) & 0xffff) << (((w >> 21) & 3) << 4))
+      if hi == 0x92: v = ~v
+      if !is_log || v != 0:
+       j = i + 1
+       if !is_log:
+        while j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 { w2 = wp[j] as uint; if (w2 & 0xff800000) == 0xf2800000 && (w2 & 31) == rd { sh = ((w2 >> 21) & 3) << 4; v = (v & ~(0xffff << sh)) | (((w2 >> 5) & 0xffff) << sh); j++ } else { break } }
+       clen = j - i; rbit = 1 << rd
+       if v == 0 && clen == 1:
+        j2 = j; while j2 < tot && wp[j2] == 0: j2++
+        if j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 { w2 = wp[j2] as uint; if (w2 & 0x3fc00000) == 0x39000000 && (w2 & 31) == rd && ((w2 >> 5) & 31) != rd && peep_reg_dead(wp, tp, tot, j2, rd, ret_x1) { wp[j2] = (w2 | 31) as word; wp[i] = 0; has_del = true; i = j2; continue } }
+       if (imask & rbit) != 0 && ivals[rd] == v { for k in i..j { wp[k] = 0 }; has_del = true; i = j; continue }
+       if imask != 0:
+        hit_r = 31; m = imask; while m != 0 { r = ctz(m); m &= m - 1; if ivals[r] == v { hit_r = r; break } }
+        if hit_r < 31:
+         did_sub = false
+         if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
+          wn = wp[j] as uint
+          if peep_is_sub_rm(wn, rd) && ((wn & 31) == rd || peep_reg_dead(wp, tp, tot, j, rd, ret_x1)) { wp[j] = ((wn & ~(31 << 16)) | (hit_r << 16)) as word; for k in i..j { wp[k] = 0 }; has_del = true; did_sub = true }
+          elif (wn & 0x7fbffc00) == 0x1e270000 && ((wn >> 5) & 31) == rd && peep_reg_dead(wp, tp, tot, j, rd, ret_x1) { wp[j] = ((wn & ~(31 << 5)) | (hit_r << 5)) as word; for k in i..j { wp[k] = 0 }; has_del = true; did_sub = true }
+         if did_sub { i = j; continue }
+         if clen >= 2:
+          wp[i] = (0xaa0003e0 | (hit_r << 16) | rd) as word; for k in (i + 1)..j { wp[k] = 0 }; has_del = true
+          if rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
+          else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; csrc[rd] = hit_r as byte; cidx[rd] = i; cmask |= rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rd) } }
+          ivals[rd] = v; imask |= rbit; if v <= 0xff: z8 |= rbit else: z8 &= ~rbit
+          i = j; continue
+       if rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
+       else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; ivals[rd] = v; imask |= rbit; if v <= 0xff: z8 |= rbit else: z8 &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rd) } }
+       i = j; continue
     // 1b. 31-reg copy propagation, chain-folding, and dead-mov cleanup
     if hi == 0xaa && (w & 0xffe0ffe0) == 0xaa0003e0:
      d1 = w & 31; s1 = (w >> 16) & 31
@@ -154,9 +160,9 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
       if (cmask & sbit) != 0:
        orig = csrc[s1] as uint; if orig == d1 { wp[i] = 0; has_del = true; i++; continue }
        wp[i] = (0xaa0003e0 | (orig << 16) | d1) as word; ci = cidx[s1]
-       if _can_kill_copy(wp, tp, tot, ci, i, i, s1, ret_x1) { wp[ci] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, s1); imask &= ~sbit; z8 &= ~sbit; fomask &= ~sbit; fpmask &= ~sbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, s1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, s1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, s1) } }
+       if _can_kill_copy(wp, tp, tot, ci, i, i, s1, ret_x1) { wp[ci] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, s1); imask &= ~sbit; z8 &= ~sbit; fomask &= ~sbit; fpmask &= ~sbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, s1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, s1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, s1) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, s1) } }
        s1 = orig; sbit = 1 << s1
-      if d1 == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; imask = 0; z8 = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
+      if d1 == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; imask = 0; z8 = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
       else:
        if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, d1) }
        if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, d1) }; csrc[d1] = s1 as byte; cidx[d1] = i; cmask |= rbit
@@ -164,17 +170,17 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
        if (z8 & sbit) != 0: z8 |= rbit else: z8 &= ~rbit
        if (fomask & sbit) != 0 { fp_off[d1] = fp_off[s1]; fo_idx[d1] = NO; fomask |= rbit } else { fomask &= ~rbit }
        if (fpmask & sbit) != 0 { fp_src[d1] = fp_src[s1]; fp_idx[d1] = NO; fpmask |= rbit } else { fpmask &= ~rbit }
-       if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, d1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, d1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, d1) }
+       if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, d1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, d1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, d1) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, d1) }
      else:
-      if d1 == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; imask = 0; z8 = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
-      elif d1 < 31 { rbit = 1 << d1; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, d1) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, d1) }; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, d1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, d1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, d1) }; if s1 == 31 { ivals[d1] = 0; imask |= rbit; z8 |= rbit } else { imask &= ~rbit; z8 &= ~rbit } }
+      if d1 == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; imask = 0; z8 = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
+      elif d1 < 31 { rbit = 1 << d1; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, d1) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, d1) }; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, d1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, d1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, d1) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, d1) }; if s1 == 31 { ivals[d1] = 0; imask |= rbit; z8 |= rbit } else { imask &= ~rbit; z8 &= ~rbit } }
      i++; continue
     // 1c. FP-relative str/ldr/stp/ldp STLF forwarding (+ copy-prop into FP stores!)
     if (w & 0x3f800000) == 0x39000000 && ((w >> 5) & 31) == 29:
      sz = w >> 30; boff = ((w >> 10) & 0xfff) << sz; rt = w & 31
      if (w & 0x00400000) == 0:
-      if rt < 31 && (cmask & (1 << rt)) != 0 { orig = csrc[rt] as uint; wp[i] = ((w & 0xffffffe0) | orig) as word; ci = cidx[rt]; if _can_kill_copy(wp, tp, tot, ci, i, i, rt, ret_x1) { rb = 1 << rt; wp[ci] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, rt); imask &= ~rb; z8 &= ~rb; fomask &= ~rb; fpmask &= ~rb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) } }; rt = orig }
-      nl_n = 0; ds_n, dkd = _ds_store(wp, ds_o.ptr, ds_i.ptr, ds_w.ptr, ds_n, i, boff, 1 << sz); if dkd: has_del = true
+      if rt < 31 && (cmask & (1 << rt)) != 0 { orig = csrc[rt] as uint; wp[i] = ((w & 0xffffffe0) | orig) as word; ci = cidx[rt]; if _can_kill_copy(wp, tp, tot, ci, i, i, rt, ret_x1) { rb = 1 << rt; wp[ci] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, rt); imask &= ~rb; z8 &= ~rb; fomask &= ~rb; fpmask &= ~rb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt) } }; rt = orig }
+      nl_n = 0; xl_n = 0; ds_n, dkd = _ds_store(wp, ds_o.ptr, ds_i.ptr, ds_w.ptr, ds_n, i, boff, 1 << sz); if dkd: has_del = true
       if boff < 2048 { si = boff >> 3; wi = si >> 6; sbit = 1 << (si & 63); if sz != 1 && (boff & 7) == 0 { sb[si] = (((if sz == 3: 0 elif sz == 2: 1 else: 2) << 5) | rt) as byte; sv[wi] |= sbit; vany |= 1 << wi; if rt < 31: rmask |= 1 << rt } else { sv[wi] &= ~sbit; if sv[wi] == 0: vany &= ~(1 << wi) } }
       i++; continue
      if sz != 1 && boff < 2048 && (boff & 7) == 0:
@@ -183,20 +189,20 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
        ent = sb[si] as uint; cw = ent >> 5; cr = ent & 31
        if cw <= wt:
         hit = true; rbit = 1 << rt
-        if cr == 31 { wp[i] = (0xd2800000 | rt) as word; if rt == 29 { _clr_sv(sv.ptr); vany = 0; rmask = 0; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) } }; ivals[rt] = 0; imask |= rbit }
+        if cr == 31 { wp[i] = (0xd2800000 | rt) as word; if rt == 29 { _clr_sv(sv.ptr); vany = 0; rmask = 0; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt) } }; ivals[rt] = 0; imask |= rbit }
         elif wt == 0:
          if rt == cr { wp[i] = 0; has_del = true }
-         else { wp[i] = (0xaa0003e0 | (cr << 16) | rt) as word; if rt == 29 { _clr_sv(sv.ptr); vany = 0; rmask = 0; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; csrc[rt] = cr as byte; cidx[rt] = i; cmask |= rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) } }; if (imask & (1 << cr)) != 0 { ivals[rt] = ivals[cr]; imask |= rbit } else { imask &= ~rbit } }
-        elif wt == 1 { wp[i] = (0x2a0003e0 | (cr << 16) | rt) as word; if rt == 29 { _clr_sv(sv.ptr); vany = 0; rmask = 0; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) } }; imask &= ~rbit }
-        else { if rt == cr && (z8 & (1 << cr)) != 0 { wp[i] = 0; has_del = true } else { wp[i] = (0x53001c00 | (cr << 5) | rt) as word; if rt == 29 { _clr_sv(sv.ptr); vany = 0; rmask = 0; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) } }; imask &= ~rbit } }
-      if !hit { if ds_n != 0 { ds_n = _ds_kill_ov(ds_o.ptr, ds_i.ptr, ds_w.ptr, ds_n, boff, 1 << sz) }; if rt == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 } elif rt < 31 { rbit = 1 << rt; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; sb[si] = ((wt << 5) | rt) as byte; sv[wi] |= sbit; vany |= 1 << wi; rmask |= rbit } }
-     else { if ds_n != 0 { ds_n = _ds_kill_ov(ds_o.ptr, ds_i.ptr, ds_w.ptr, ds_n, boff, 1 << sz) }; if rt == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 } elif rt < 31 { rbit = 1 << rt; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) } } }
+         else { wp[i] = (0xaa0003e0 | (cr << 16) | rt) as word; if rt == 29 { _clr_sv(sv.ptr); vany = 0; rmask = 0; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; csrc[rt] = cr as byte; cidx[rt] = i; cmask |= rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt) } }; if (imask & (1 << cr)) != 0 { ivals[rt] = ivals[cr]; imask |= rbit } else { imask &= ~rbit } }
+        elif wt == 1 { wp[i] = (0x2a0003e0 | (cr << 16) | rt) as word; if rt == 29 { _clr_sv(sv.ptr); vany = 0; rmask = 0; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt) } }; imask &= ~rbit }
+        else { if rt == cr && (z8 & (1 << cr)) != 0 { wp[i] = 0; has_del = true } else { wp[i] = (0x53001c00 | (cr << 5) | rt) as word; if rt == 29 { _clr_sv(sv.ptr); vany = 0; rmask = 0; cmask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt) } }; imask &= ~rbit } }
+      if !hit { if ds_n != 0 { ds_n = _ds_kill_ov(ds_o.ptr, ds_i.ptr, ds_w.ptr, ds_n, boff, 1 << sz) }; if rt == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 } elif rt < 31 { rbit = 1 << rt; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt) }; sb[si] = ((wt << 5) | rt) as byte; sv[wi] |= sbit; vany |= 1 << wi; rmask |= rbit } }
+     else { if ds_n != 0 { ds_n = _ds_kill_ov(ds_o.ptr, ds_i.ptr, ds_w.ptr, ds_n, boff, 1 << sz) }; if rt == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 } elif rt < 31 { rbit = 1 << rt; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt) } } }
      if rt == 29 { z8 = 0 } elif rt < 31 { if sz == 0 { z8 |= 1 << rt } else { z8 &= ~(1 << rt) } }
      i++; continue
     if hi == 0xa9 && ((w >> 5) & 31) == 29:
      imm7 = (w >> 15) & 0x7f; r1 = w & 31; r2 = (w >> 10) & 31
      if (w & 0x00400000) == 0:
-      kr1 = 31; kr2 = 31; nl_n = 0
+      kr1 = 31; kr2 = 31; nl_n = 0; xl_n = 0
       if r1 < 31 && (cmask & (1 << r1)) != 0 { o1 = csrc[r1] as uint; w = (w & 0xffffffe0) | o1; kr1 = r1; r1 = o1 }
       if r2 < 31 && (cmask & (1 << r2)) != 0 { o2 = csrc[r2] as uint; w = (w & 0xffff83ff) | (o2 << 10); kr2 = r2; r2 = o2 }
       if (kr1 & kr2) != 31 { wp[i] = w as word; if kr1 < 31 && _can_kill_copy(wp, tp, tot, cidx[kr1], i, i - 1, kr1, ret_x1) { kb = 1 << kr1; wp[cidx[kr1]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, kr1); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, kr1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, kr1) } }; if kr2 < 31 && kr2 != kr1 && (cmask & (1 << kr2)) != 0 && _can_kill_copy(wp, tp, tot, cidx[kr2], i, i - 1, kr2, ret_x1) { kb = 1 << kr2; wp[cidx[kr2]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, kr2); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, kr2) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, kr2) } } }
@@ -208,20 +214,20 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
        if (e1 >> 5) == 0 && (e2 >> 5) == 0:
         c1 = e1 & 31; c2 = e2 & 31; if r1 == c1 && r2 == c2 { wp[i] = 0; has_del = true; i++; continue }
         j = i + 1; while j < tot && wp[j] == 0: j++
-        if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 && ((wp[j] as uint) & 0xffc00000) == 0xa9000000 && ((wp[j] as uint) & 31) == r1 && (((wp[j] as uint) >> 10) & 31) == r2 && (((wp[j] as uint) >> 5) & 31) != r1 && (((wp[j] as uint) >> 5) & 31) != r2 && a64_for.peep_dead_ex(wp, tp, tot, j, r1, ret_x1) && a64_for.peep_dead_ex(wp, tp, tot, j, r2, ret_x1) { wp[j] = (((wp[j] as uint) & 0xffff83e0) | (c2 << 10) | c1) as word; wp[i] = 0; has_del = true; i++; continue }
+        if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 && ((wp[j] as uint) & 0xffc00000) == 0xa9000000 && ((wp[j] as uint) & 31) == r1 && (((wp[j] as uint) >> 10) & 31) == r2 && (((wp[j] as uint) >> 5) & 31) != r1 && (((wp[j] as uint) >> 5) & 31) != r2 && peep_reg_dead(wp, tp, tot, j, r1, ret_x1) && peep_reg_dead(wp, tp, tot, j, r2, ret_x1) { wp[j] = (((wp[j] as uint) & 0xffff83e0) | (c2 << 10) | c1) as word; wp[i] = 0; has_del = true; i++; continue }
       if ds_n != 0 { if (imm7 & 0x40) == 0: ds_n = _ds_kill_ov(ds_o.ptr, ds_i.ptr, ds_w.ptr, ds_n, imm7 << 3, 16) else: ds_n = 0 }
-      if r1 == 29 || r2 == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
+      if r1 == 29 || r2 == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
       else:
-       if r1 < 31 { rb1 = 1 << r1; if (rmask & rb1) != 0 { rmask ^= rb1; vany = peep_kill_r(sb, sv.ptr, vany, r1) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r1) }; z8 &= ~rb1; imask &= ~rb1; fomask &= ~rb1; fpmask &= ~rb1; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r1) } }
-       if r2 < 31 { rb2 = 1 << r2; if (rmask & rb2) != 0 { rmask ^= rb2; vany = peep_kill_r(sb, sv.ptr, vany, r2) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r2) }; z8 &= ~rb2; imask &= ~rb2; fomask &= ~rb2; fpmask &= ~rb2; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r2) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r2) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r2) } }
+       if r1 < 31 { rb1 = 1 << r1; if (rmask & rb1) != 0 { rmask ^= rb1; vany = peep_kill_r(sb, sv.ptr, vany, r1) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r1) }; z8 &= ~rb1; imask &= ~rb1; fomask &= ~rb1; fpmask &= ~rb1; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r1) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, r1) } }
+       if r2 < 31 { rb2 = 1 << r2; if (rmask & rb2) != 0 { rmask ^= rb2; vany = peep_kill_r(sb, sv.ptr, vany, r2) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r2) }; z8 &= ~rb2; imask &= ~rb2; fomask &= ~rb2; fpmask &= ~rb2; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r2) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r2) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r2) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, r2) } }
        if (imm7 & 0x40) == 0 && imm7 < 255 && r1 < 31 && r2 < 31 { wi1 = imm7 >> 6; sb[imm7] = r1 as byte; sv[wi1] |= 1 << (imm7 & 63); vany |= 1 << wi1; rmask |= 1 << r1; s2 = imm7 + 1; wi2 = s2 >> 6; sb[s2] = r2 as byte; sv[wi2] |= 1 << (s2 & 63); vany |= 1 << wi2; rmask |= 1 << r2 }
      i++; continue
     // 1d. Redundant uxtb elimination
     if hi == 0x53 && (w & 0xfffffc00) == 0x53001c00:
      rd = w & 31; rn = (w >> 5) & 31
      if rd == rn && rd < 31 && (z8 & (1 << rd)) != 0 { wp[i] = 0; has_del = true }
-     elif rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
-     elif rd < 31 { rbit = 1 << rd; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; z8 |= rbit; imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) } }
+     elif rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
+     elif rd < 31 { rbit = 1 << rd; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; z8 |= rbit; imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rd) } }
      i++; continue
    // 1d1. FP GPR<->FP forwarding (`fmov x,d` / `fmov d,x`) + copy-prop into `fmov d,x`
    if (hi == 0x9e || hi == 0x1e) && ((w & 0x7fbffc00) == 0x1e260000 || (w & 0x7fbffc00) == 0x1e270000):
@@ -229,18 +235,18 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
     if (w & 0x00010000) == 0:
      rd = w & 31; fnr = (w >> 5) & 31; tag = (db << 5) | fnr
      if rd < 31 && (fpmask & (1 << rd)) != 0 && (fp_src[rd] as uint) == tag { wp[i] = 0; has_del = true }
-     elif rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
-     elif rd < 31 { rbit = 1 << rd; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; z8 &= ~rbit; imask &= ~rbit; fomask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) }; fp_src[rd] = tag as byte; fp_idx[rd] = i; fpmask |= rbit }
+     elif rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
+     elif rd < 31 { rbit = 1 << rd; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; z8 &= ~rbit; imask &= ~rbit; fomask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rd) }; fp_src[rd] = tag as byte; fp_idx[rd] = i; fpmask |= rbit }
      i++; continue
     fd = w & 31; rn = (w >> 5) & 31
     if rn < 31 && (fpmask & (1 << rn)) == 0 && (cmask & (1 << rn)) != 0:
      orig = csrc[rn] as uint; w = (w & 0xfffffc1f) | (orig << 5); wp[i] = w as word
-     if _can_kill_copy(wp, tp, tot, cidx[rn], i, i - 1, rn, ret_x1) { kb = 1 << rn; wp[cidx[rn]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, rn); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rn) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rn) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rn) } }
+     if _can_kill_copy(wp, tp, tot, cidx[rn], i, i - 1, rn, ret_x1) { kb = 1 << rn; wp[cidx[rn]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, rn); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rn) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rn) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rn) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rn) } }
      rn = orig
     if rn < 31 && (fpmask & (1 << rn)) != 0 && ((fp_src[rn] as uint) >> 5) == db:
      dk = (fp_src[rn] as uint) & 31; pi = fp_idx[rn]
      if fd == dk { wp[i] = 0; has_del = true } else { wp[i] = ((if db != 0: 0x1e604000 else: 0x1e204000) | (dk << 5) | fd) as word; fpmask = _kill_fp_d(fp_src.ptr, fpmask, fd) }
-     if _can_kill_copy(wp, tp, tot, pi, i, i, rn, ret_x1) { kb = 1 << rn; wp[pi] = 0; has_del = true; fpmask &= ~kb; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rn) }; imask &= ~kb; z8 &= ~kb; fomask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rn) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rn) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rn) } }
+     if _can_kill_copy(wp, tp, tot, pi, i, i, rn, ret_x1) { kb = 1 << rn; wp[pi] = 0; has_del = true; fpmask &= ~kb; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rn) }; imask &= ~kb; z8 &= ~kb; fomask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rn) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rn) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rn) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rn) } }
      elif fd != dk { fp_src[rn] = ((db << 5) | fd) as byte; fp_idx[rn] = NO; fpmask |= 1 << rn }
      i++; continue
     if rn == 31 || ((imask & (1 << rn)) != 0 && ivals[rn] == 0) { wp[i] = (0x4f00e400 | fd) as word; fpmask = _kill_fp_d(fp_src.ptr, fpmask, fd); i++; continue }
@@ -250,7 +256,7 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
    if cmask != 0:
     if (w & 0x7e000000) == 0x34000000:
      rt = w & 31; ds_n = 0
-     if rt < 31 && (cmask & (1 << rt)) != 0 { orig = csrc[rt] as uint; wp[i] = ((w & 0xffffffe0) | orig) as word; if _can_kill_copy(wp, tp, tot, cidx[rt], i, i - 1, rt, ret_x1) { kb = 1 << rt; wp[cidx[rt]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, rt); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) } } }
+     if rt < 31 && (cmask & (1 << rt)) != 0 { orig = csrc[rt] as uint; wp[i] = ((w & 0xffffffe0) | orig) as word; if _can_kill_copy(wp, tp, tot, cidx[rt], i, i - 1, rt, ret_x1) { kb = 1 << rt; wp[cidx[rt]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, rt); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt) } } }
      i++; continue
     kr1 = 31; kr2 = 31; kr3 = 31; kd = i - 1
     if (w & 0xbf800000) == 0x91000000 || (w & 0xff80001f) == 0xf100001f || (w & 0xffbefc00) == 0x9e220000 { rn = (w >> 5) & 31; if rn < 31 && (cmask & (1 << rn)) != 0 { w = (w & 0xfffffc1f) | ((csrc[rn] as uint) << 5); kr1 = rn } }
@@ -261,9 +267,9 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
     elif (w & 0xff800000) == 0xa9000000 { rn = (w >> 5) & 31; if rn < 31 && (cmask & (1 << rn)) != 0 { w = (w & 0xfffffc1f) | ((csrc[rn] as uint) << 5); kr1 = rn }; if (w & 0x00400000) == 0 { r1 = w & 31; if r1 < 31 && (cmask & (1 << r1)) != 0 { w = (w & 0xffffffe0) | (csrc[r1] as uint); kr2 = r1 }; r2 = (w >> 10) & 31; if r2 < 31 && (cmask & (1 << r2)) != 0 { w = (w & 0xffff83ff) | ((csrc[r2] as uint) << 10); kr3 = r2 } } }
     if (kr1 & kr2 & kr3) != 31:
      wp[i] = w as word
-     if kr1 < 31 && _can_kill_copy(wp, tp, tot, cidx[kr1], i, kd, kr1, ret_x1) { kb = 1 << kr1; wp[cidx[kr1]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, kr1); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, kr1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, kr1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, kr1) } }
-     if kr2 < 31 && kr2 != kr1 && (cmask & (1 << kr2)) != 0 && _can_kill_copy(wp, tp, tot, cidx[kr2], i, kd, kr2, ret_x1) { kb = 1 << kr2; wp[cidx[kr2]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, kr2); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, kr2) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, kr2) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, kr2) } }
-     if kr3 < 31 && kr3 != kr1 && kr3 != kr2 && (cmask & (1 << kr3)) != 0 && _can_kill_copy(wp, tp, tot, cidx[kr3], i, kd, kr3, ret_x1) { kb = 1 << kr3; wp[cidx[kr3]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, kr3); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, kr3) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, kr3) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, kr3) } }
+     if kr1 < 31 && _can_kill_copy(wp, tp, tot, cidx[kr1], i, kd, kr1, ret_x1) { kb = 1 << kr1; wp[cidx[kr1]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, kr1); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, kr1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, kr1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, kr1) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, kr1) } }
+     if kr2 < 31 && kr2 != kr1 && (cmask & (1 << kr2)) != 0 && _can_kill_copy(wp, tp, tot, cidx[kr2], i, kd, kr2, ret_x1) { kb = 1 << kr2; wp[cidx[kr2]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, kr2); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, kr2) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, kr2) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, kr2) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, kr2) } }
+     if kr3 < 31 && kr3 != kr1 && kr3 != kr2 && (cmask & (1 << kr3)) != 0 && _can_kill_copy(wp, tp, tot, cidx[kr3], i, kd, kr3, ret_x1) { kb = 1 << kr3; wp[cidx[kr3]] = 0; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, kr3); imask &= ~kb; z8 &= ~kb; fomask &= ~kb; fpmask &= ~kb; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, kr3) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, kr3) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, kr3) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, kr3) } }
    // 1d3. Trivial & dominated bounds-check elimination (`cmp + trap_br CC_HS/CC_HI`)
    if tr_n > ti_cur && ((w & 0xffe0fc1f) == 0xeb00001f || (w & 0xff80001f) == 0xf100001f):
     j = i + 1; while j < tot && wp[j] == 0: j++
@@ -276,13 +282,14 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
        if k2 >= tot || !_reads_nzcv(wp, tp, k2):
         is_imm = (w & 0xff80001f) == 0xf100001f; is_hs = tcc == CC_HS; rn = (w >> 5) & 31
         rhs = if is_imm: (((w >> 10) & 0xfff) << (if (w & 0x00400000) != 0: 12 else: 0)) else: ((w >> 16) & 31)
-        elim = false
-        if !is_imm { if !is_hs && (rn == rhs || rn == 31 || (rn < 31 && (imask & (1 << rn)) != 0 && ivals[rn] == 0)) { elim = true } elif rn < 31 && rhs < 31 && (imask & (1 << rn)) != 0 && (imask & (1 << rhs)) != 0 { elim = if is_hs: ivals[rn] < ivals[rhs] else: ivals[rn] <= ivals[rhs] } }
+        elim = false; crn = rn; coff = 0
+        if !is_imm { if !is_hs && (rn == rhs || rn == 31 || (rn < 31 && (imask & (1 << rn)) != 0 && ivals[rn] == 0)) { elim = true } elif rn < 31 && rhs < 31 && (imask & (1 << rn)) != 0 && (imask & (1 << rhs)) != 0 { elim = if is_hs: ivals[rn] < ivals[rhs] else: ivals[rn] <= ivals[rhs] }; if !elim && rn < 31 && (amask & (1 << rn)) != 0 && (alu_w[rn] & 0xffc00000) == 0x91000000 { b0 = (alu_w[rn] >> 5) & 31; if b0 < 31 && b0 != 29 { crn = b0; coff = (alu_w[rn] >> 10) & 0xfff } } }
         elif rn < 31 && (imask & (1 << rn)) != 0 { elim = if is_hs: ivals[rn] < rhs else: ivals[rn] <= rhs }
-        if !elim && rn < 31 && (is_imm || rhs < 31):
-         for q..bc_n { if (bc_a[q] as uint) == rn && ((bc_f[q] & 1) != 0) == is_imm { if !is_imm { if bc_b[q] == rhs && (!is_hs || (bc_f[q] & 2) != 0) { elim = true; break } } else { phs = (bc_f[q] & 2) != 0; if (phs && bc_b[q] <= rhs) || (!phs && (if is_hs: bc_b[q] < rhs else: bc_b[q] <= rhs)) { elim = true; break } } } }
+        krhs = if is_imm: rhs else: rhs | (coff << 5)
+        if !elim && crn < 31 && (is_imm || rhs < 31):
+         for q..bc_n { if (bc_a[q] as uint) == crn && ((bc_f[q] & 1) != 0) == is_imm { if !is_imm { if bc_b[q] == krhs && (!is_hs || (bc_f[q] & 2) != 0) { elim = true; break } } else { phs = (bc_f[q] & 2) != 0; if (phs && bc_b[q] <= rhs) || (!phs && (if is_hs: bc_b[q] < rhs else: bc_b[q] <= rhs)) { elim = true; break } } } }
         if elim { wp[i] = 0; wp[j] = 0; has_del = true; i = j + 1; continue }
-        if rn < 31 && (is_imm || rhs < 31) && bc_n < 8 { bc_a[bc_n] = rn as byte; bc_b[bc_n] = rhs; bc_f[bc_n] = ((if is_imm: 1 else: 0) | (if is_hs: 2 else: 0)) as byte; bc_n++ }
+        if crn < 31 && (is_imm || rhs < 31) && bc_n < 8 { bc_a[bc_n] = crn as byte; bc_b[bc_n] = krhs; bc_f[bc_n] = ((if is_imm: 1 else: 0) | (if is_hs: 2 else: 0)) as byte; bc_n++ }
         i = j + 1; continue
    // 1d4. Multi-reg exact-match pure ALU CSE (`sub x16, x22, x22, lsl #3`, `add/sub imm/reg`)
    if amask != 0 && ((w & 0xbf200000) == 0x8b000000 || (w & 0xbf800000) == 0x91000000):
@@ -295,13 +302,13 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
       wp[i] = (0xaa0003e0 | (hr << 16) | rd) as word; rbit = 1 << rd
       if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }
       if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; csrc[rd] = hr as byte; cidx[rd] = i; cmask |= rbit
-      imask &= ~rbit; z8 &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd); if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) }
+      imask &= ~rbit; z8 &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd); if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rd) }
       i++; continue
    // 1d5. Non-FP same-base redundant load/store forwarding (`[rn, #off]`, `rn != 29`)
    if (w & 0x3f800000) == 0x39000000 && ((w >> 5) & 31) != 29 && ((w >> 5) & 31) < 31:
     rn = (w >> 5) & 31; rt = w & 31; sz = w >> 30; boff = ((w >> 10) & 0xfff) << sz; ds_n = 0
     if (w & 0x00400000) == 0:
-     nl_n = a64_opt3.peep_kill_nl_st(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rn, boff, 1 << sz)
+     xl_n = 0; nl_n = a64_opt3.peep_kill_nl_st(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rn, boff, 1 << sz)
      if sz == 3 && rt < 31 && rt != 29 && rt != rn { q = if nl_n < 4: nl_n else: 3; nl_b[q] = rn as byte; nl_r[q] = rt as byte; nl_s[q] = 3; nl_o[q] = boff; if nl_n < 4: nl_n++ }
      if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }
      i++; continue
@@ -312,12 +319,26 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
       wp[i] = (0xaa0003e0 | (hit_c << 16) | rt) as word; rbit = 1 << rt
       if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }
       if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; csrc[rt] = hit_c as byte; cidx[rt] = i; cmask |= rbit
-      imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }
+      imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt) }
+      if sz == 0 { z8 |= rbit } else { z8 &= ~rbit }
+      i++; continue
+   // 1d6. Register-indexed load CSE (`ldr[b/h/w/x] rt, [rn, rm, lsl #sc]`)
+   if xl_n != 0 && (w & 0x3fe0ec00) == 0x38606800:
+    rt = w & 31; rn = (w >> 5) & 31; rm = (w >> 16) & 31
+    if rn < 31 && rm < 31 && rt < 31 && rt != 29:
+     key = w & 0xffffffe0; hit_c = 31
+     for q..xl_n { if xl_w[q] == key { hit_c = xl_r[q] as uint; break } }
+     if hit_c < 31:
+      if rt == hit_c { wp[i] = 0; has_del = true; i++; continue }
+      wp[i] = (0xaa0003e0 | (hit_c << 16) | rt) as word; rbit = 1 << rt; sz = w >> 30
+      if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }
+      if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rt) }; csrc[rt] = hit_c as byte; cidx[rt] = i; cmask |= rbit
+      imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rt) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rt) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rt) }; xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rt)
       if sz == 0 { z8 |= rbit } else { z8 &= ~rbit }
       i++; continue
    // 1e. General state maintenance (`k=4` non-FP store preserves imask/z8/cmask/fomask/fpmask/bc/alu!)
-   if (vany | cmask | z8 | imask | fomask | fpmask | bc_n | amask | nl_n | ds_n) != 0:
-    if (w & 0x7c000000) == 0x14000000 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; amask = 0; nl_n = 0; ds_n = 0; bc_n = if (w >> 31) != 0: _keep_bc_cs(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n) else: 0; i++; continue }
+   if (vany | cmask | z8 | imask | fomask | fpmask | bc_n | amask | nl_n | ds_n | xl_n) != 0:
+    if (w & 0x7c000000) == 0x14000000 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0; bc_n = if (w >> 31) != 0: _keep_bc_cs(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n) else: 0; i++; continue }
     if (w & 0xff000010) == 0x54000000 || (w & 0x7c000000) == 0x34000000 { ds_n = 0; i++; continue }
     g5 = (w >> 25) & 15; k = 3
     if g5 == 8 || g5 == 9 { b = w & 0x1f800000; if b == 0x11000000 || b == 0x12800000 || b == 0x12000000 || b == 0x13000000 || (w & 0x1f000000) == 0x10000000 || (w & 0x1fa00000) == 0x13800000: k = 1 }
@@ -335,14 +356,14 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
      elif (w & 0x7fbffc00) == 0x1e270000 || (w & 0xffbefc00) == 0x9e220000 || (w & 0xffff0000) == 0x9e430000 || ((w & 0xffa00000) == 0x1e200000 && (w & 0x0000fc00) != 0) || (w & 0xffa00000) == 0x1f000000 || (w & 0xfffffc00) == 0x4f00e400 { k = 0; if fpmask != 0 { fpmask = _kill_fp_d(fp_src.ptr, fpmask, w & 31) } }
     if k == 1:
      rd = w & 31
-     if rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
-     elif rd < 31 { rbit = 1 << rd; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) }; if (w & 0xffc00000) == 0x39400000 || (w & 0xffe00c00) == 0x38600800 || (w & 0xffe00c00) == 0x38400000 || ((w & 0xffff0000) == 0x92400000 && ((w >> 10) & 63) <= 7) || (w & 0xffff0fe0) == 0x9a9f07e0 { z8 |= rbit } else { z8 &= ~rbit } }
+     if rd == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
+     elif rd < 31 { rbit = 1 << rd; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, rd) }; imask &= ~rbit; fomask &= ~rbit; fpmask &= ~rbit; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, rd) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, rd) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, rd) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, rd) }; if (w & 0xffc00000) == 0x39400000 || (w & 0xffe00c00) == 0x38600800 || (w & 0xffe00c00) == 0x38400000 || ((w & 0xffff0000) == 0x92400000 && ((w >> 10) & 63) <= 7) || (w & 0xffff0fe0) == 0x9a9f07e0 { z8 |= rbit } else { z8 &= ~rbit } }
     elif k == 2:
      r1 = w & 31; r2 = (w >> 10) & 31
-     if r1 == 29 || r2 == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
-     else { if r1 < 31 { rb1 = 1 << r1; if (rmask & rb1) != 0 { rmask ^= rb1; vany = peep_kill_r(sb, sv.ptr, vany, r1) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r1) }; z8 &= ~rb1; imask &= ~rb1; fomask &= ~rb1; fpmask &= ~rb1; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r1) } }; if r2 < 31 { rb2 = 1 << r2; if (rmask & rb2) != 0 { rmask ^= rb2; vany = peep_kill_r(sb, sv.ptr, vany, r2) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r2) }; z8 &= ~rb2; imask &= ~rb2; fomask &= ~rb2; fpmask &= ~rb2; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r2) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r2) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r2) } } }
-    elif k == 4 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; nl_n = 0 }
-    elif k == 3 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0 }
+     if r1 == 29 || r2 == 29 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
+     else { if r1 < 31 { rb1 = 1 << r1; if (rmask & rb1) != 0 { rmask ^= rb1; vany = peep_kill_r(sb, sv.ptr, vany, r1) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r1) }; z8 &= ~rb1; imask &= ~rb1; fomask &= ~rb1; fpmask &= ~rb1; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r1) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r1) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r1) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, r1) } }; if r2 < 31 { rb2 = 1 << r2; if (rmask & rb2) != 0 { rmask ^= rb2; vany = peep_kill_r(sb, sv.ptr, vany, r2) }; if cmask != 0 { cmask = _kill_copy(csrc.ptr, cmask, r2) }; z8 &= ~rb2; imask &= ~rb2; fomask &= ~rb2; fpmask &= ~rb2; if bc_n != 0 { bc_n = _kill_bc(bc_a.ptr, bc_b.ptr, bc_f.ptr, bc_n, r2) }; if amask != 0 { amask = a64_opt3.peep_kill_alu(alu_d.ptr, amask, r2) }; if nl_n != 0 { nl_n = a64_opt3.peep_kill_nl_r(nl_b.ptr, nl_r.ptr, nl_s.ptr, nl_o.ptr, nl_n, r2) }; if xl_n != 0 { xl_n = peep_kill_xl(xl_w.ptr, xl_r.ptr, xl_n, r2) } } }
+    elif k == 4 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; nl_n = 0; xl_n = 0 }
+    elif k == 3 { if vany != 0 { _clr_sv(sv.ptr); vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; fomask = 0; fpmask = 0; bc_n = 0; amask = 0; nl_n = 0; ds_n = 0; xl_n = 0 }
    elif (hi == 0x39 || hi == 0x38 || hi == 0x92 || hi == 0x9a) && ((w & 0xffc00000) == 0x39400000 || (w & 0xffe00c00) == 0x38600800 || (w & 0xffe00c00) == 0x38400000 || ((w & 0xffff0000) == 0x92400000 && ((w >> 10) & 63) <= 7) || (w & 0xffff0fe0) == 0x9a9f07e0):
     rd = w & 31; if rd < 31 { z8 = 1 << rd }
    if (w & 0xbf200000) == 0x8b000000 || (w & 0xbf800000) == 0x91000000:
@@ -352,103 +373,9 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, 
    elif (w & 0x3fc00000) == 0x39400000:
     rn = (w >> 5) & 31; rt = w & 31
     if rn != 29 && rn < 31 && rt != 29 && rt < 31 && rt != rn { sz = w >> 30; boff = ((w >> 10) & 0xfff) << sz; q = if nl_n < 4: nl_n else: 3; nl_b[q] = rn as byte; nl_r[q] = rt as byte; nl_s[q] = sz as byte; nl_o[q] = boff; if nl_n < 4: nl_n++ }
-   i++
- has_del
-
-// Pass 2: local structural peepholes + generalized ANY-reg producer retargeting.
-_peep_p2(wp *word, tp *uint, tot, body uint, has_jtab, ret_x1 bool) bool:
- has_del = false; i = body
- trust:
-  while i < tot:
-   w1 = wp[i] as uint
-   if w1 == 0 { i++; continue }
-   // 2a/2b. Branch peepholes
-   if (w1 & 0x1c000000) == 0x14000000:
-    if (w1 & 0xfc000000) == 0x14000000:
-     t = (i as int) + ((((w1 & 0x03ffffff) << 38) as int) >> 38)
-     if t >= 0 && (t as uint) < tot { tu = t as uint; while tu < tot && wp[tu] == 0 { tu++ }; nx = i + 1; while nx < tot && wp[nx] == 0 { nx++ }; if tu == nx && !(has_jtab && (tp[i >> 6] & (1 << (i & 63))) != 0) { wp[i] = 0; has_del = true } }
-     i++; continue
-    if (w1 & 0xff000010) == 0x54000000 || (w1 & 0x7e000000) == 0x34000000:
-     t = (i as int) + (((((w1 >> 5) & 0x7ffff) << 45) as int) >> 45)
-     if t >= 0 && (t as uint) < tot:
-      j = i + 1; while j < tot && wp[j] == 0 { j++ }
-      if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 && ((wp[j] as uint) & 0xfc000000) == 0x14000000:
-       nj = j + 1; while nj < tot && wp[nj] == 0 { nj++ }; tu = t as uint; while tu < tot && wp[tu] == 0 { tu++ }
-       if tu == nj { bt = (j as int) + (((((wp[j] as uint) & 0x03ffffff) << 38) as int) >> 38); if bt >= 0 && (bt as uint) < tot { nt = peep_thread_tgt(wp, tot, i, bt as uint); nd = (nt as int) - (i as int); if nd >= -262144 && nd < 262144 { inv = if (w1 & 0xff000010) == 0x54000000: w1 ^ 1 else: w1 ^ 0x01000000; wp[i] = ((inv & 0xff00001f) | (((nd as uint) & 0x7ffff) << 5)) as word; wp[j] = 0; tp[nt >> 6] |= 1 << (nt & 63); has_del = true; i = j + 1; continue } } }
-     i++; continue
-   hi = w1 >> 24
-   if hi >= 0x8a && ((0x0e06 >> (hi & 15)) & 1) != 0:
-    // 2c/2d. Adjacent (and 1-separated) 64-bit ldr+ldr -> ldp, str+str -> stp (+ fold preceding add!)
-    if hi == 0xf9 && ((w1 & 0xffc00000) == 0xf9400000 || (w1 & 0xffc00000) == 0xf9000000):
-     is_ld = (w1 & 0x00400000) != 0; b1 = (w1 >> 5) & 31; r1 = w1 & 31; q1 = (w1 >> 10) & 0xfff
-     j = i + 1; while j < tot && wp[j] == 0 { j++ }
-     if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
-      w2 = wp[j] as uint; match_op = if is_ld: 0xf9400000 else: 0xf9000000; pair_op = if is_ld: 0xa9400000 else: 0xa9000000
-      if (w2 & 0xffc00000) == match_op && ((w2 >> 5) & 31) == b1:
-       r2 = w2 & 31; q2 = (w2 >> 10) & 0xfff
-       if !is_ld || (r1 < 31 && r2 < 31 && r1 != r2 && r1 != b1):
-        nq = if q2 == q1 + 1 && q1 <= 63: q1 elif q1 == q2 + 1 && q2 <= 63: q2 else: 64
-        if nq <= 63:
-         pa = if q2 == q1 + 1: r1 else: r2; pb = if q2 == q1 + 1: r2 else: r1
-         wp[i] = (pair_op | (nq << 15) | (pb << 10) | (b1 << 5) | pa) as word; wp[j] = 0; has_del = true
-         if i > body && b1 < 31 && (tp[i >> 6] & (1 << (i & 63))) == 0 { p = i - 1; while p > body && wp[p] == 0 { p-- }; wa = wp[p] as uint; if (wa & 0xffc00000) == 0x91000000 && (wa & 31) == b1 { rb = (wa >> 5) & 31; imm12 = (wa >> 10) & 0xfff; if rb < 31 && (imm12 & 7) == 0 && (imm12 >> 3) + nq <= 63 && ((is_ld && (pa == b1 || pb == b1)) || ((is_ld || (pa != b1 && pb != b1)) && a64_for.peep_dead_ex(wp, tp, tot, i, b1, ret_x1))) { wp[i] = (pair_op | (((imm12 >> 3) + nq) << 15) | (pb << 10) | (rb << 5) | pa) as word; wp[p] = 0 } } }
-         i = j + 1; continue
-      elif b1 < 31 && ((w2 & 0xff800000) == 0xd2800000 || (w2 & 0xffe0ffe0) == 0xaa0003e0 || (w2 & 0x3f800000) == 0x11000000) && a64_for.peep_rw_ex(w2, b1) == 0 && (r1 >= 31 || a64_for.peep_rw_ex(w2, r1) == 0):
-       j2 = j + 1; while j2 < tot && wp[j2] == 0 { j2++ }
-       if j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 { w3 = wp[j2] as uint; if (w3 & 0xffc00000) == match_op && ((w3 >> 5) & 31) == b1 { r2 = w3 & 31; q2 = (w3 >> 10) & 0xfff; if (r2 >= 31 || a64_for.peep_rw_ex(w2, r2) == 0) && (!is_ld || (r1 < 31 && r2 < 31 && r1 != r2 && r1 != b1)) { if q2 == q1 + 1 && q1 <= 63 { wp[i] = (pair_op | (q1 << 15) | (r2 << 10) | (b1 << 5) | r1) as word; wp[j2] = 0; has_del = true; i = j; continue }; if q1 == q2 + 1 && q2 <= 63 { wp[i] = (pair_op | (q2 << 15) | (r1 << 10) | (b1 << 5) | r2) as word; wp[j2] = 0; has_del = true; i = j; continue } } } }
-    // 2e. `add rd, rn, rm, lsl #s; ldr/str rt, [rd, #0]` -> `ldr/str rt, [rn, rm, lsl #s]`
-    elif hi == 0x8b && (w1 & 0xffe00000) == 0x8b000000:
-     rd = w1 & 31; rn = (w1 >> 5) & 31; rm = (w1 >> 16) & 31; sh = (w1 >> 10) & 63
-     if rd < 31 && rn < 31 && rm < 31 && sh <= 3 { j = i + 1; while j < tot && wp[j] == 0 { j++ }; if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 { w2 = wp[j] as uint; if (w2 & 0x3f800000) == 0x39000000 && ((w2 >> 5) & 31) == rd && ((w2 >> 10) & 0xfff) == 0 { sz = w2 >> 30; is_ld = (w2 & 0x00400000) != 0; rt = w2 & 31; if (sh == 0 || sh == sz) && ((is_ld && rt == rd) || ((is_ld || rt != rd) && a64_for.peep_dead_ex(wp, tp, tot, j, rd, ret_x1))) { wp[j] = ((sz << 30) | (if is_ld: 0x38606800 else: 0x38206800) | (rm << 16) | ((if sh > 0: 1 else: 0) << 12) | (rn << 5) | rt) as word; wp[i] = 0; has_del = true; i = j + 1; continue } } } }
-    // 2f. `movz r, #imm12; add/sub/cmp rn, r -> add/sub/cmp #imm12`
-    elif hi == 0xd2 && (w1 & 0xffe00000) == 0xd2800000 && ((w1 >> 5) & 0xffff) <= 0xfff:
-     r = w1 & 31; imm = (w1 >> 5) & 0xfff
-     if r < 31:
-      j = i + 1; while j < tot && wp[j] == 0 { j++ }
-      if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
-       w2 = wp[j] as uint
-       if (w2 & 0xbfe0fc00) == 0x8b000000 { rd2 = w2 & 31; rn2 = (w2 >> 5) & 31; rm2 = (w2 >> 16) & 31; is_sub = (w2 & 0x40000000) != 0; if rm2 == r && rn2 < 31 && rd2 < 31 && (rd2 == r || a64_for.peep_dead_ex(wp, tp, tot, j, r, ret_x1)) { wp[j] = ((if is_sub: 0xd1000000 else: 0x91000000) | (imm << 10) | (rn2 << 5) | rd2) as word; wp[i] = 0; has_del = true; i = j; continue } elif !is_sub && rn2 == r && rm2 < 31 && rd2 < 31 && (rd2 == r || a64_for.peep_dead_ex(wp, tp, tot, j, r, ret_x1)) { wp[j] = (0x91000000 | (imm << 10) | (rm2 << 5) | rd2) as word; wp[i] = 0; has_del = true; i = j; continue } }
-       elif (w2 & 0xffe0fc1f) == 0xeb00001f && ((w2 >> 16) & 31) == r && ((w2 >> 5) & 31) < 31 && a64_for.peep_dead_ex(wp, tp, tot, j, r, ret_x1) { wp[j] = (0xf100001f | (imm << 10) | (w2 & 0x3e0)) as word; wp[i] = 0; has_del = true; i = j; continue }
-    // 2g. `cset r, cc; cbz/cbnz r -> b.!cc/b.cc` AND `and/cset rd; cmp rd,#0; cset/b.cc`
-    elif (hi == 0x92 || hi == 0x8a || hi == 0x9a) && ((w1 & 0xff800000) == 0x92000000 || (w1 & 0xff200000) == 0x8a000000 || (w1 & 0xffff0fe0) == 0x9a9f07e0):
-     rd = w1 & 31
-     if rd < 31:
-      j = i + 1; while j < tot && wp[j] == 0 { j++ }
-      if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
-       w2 = wp[j] as uint
-       if hi == 0x9a && (w2 & 0xfe00001f) == (0xb4000000 | rd) { nd = ((((w2 >> 5) & 0x7ffff) << 45) as int) >> 45; bt = (j as int) + nd; if bt >= 0 && (bt as uint) < tot && a64_for.peep_dead_ex(wp, tp, tot, j, rd, ret_x1) && ((bt as uint) > 0 && a64_for.peep_dead_ex(wp, tp, tot, (bt as uint) - 1, rd, ret_x1)) { cc = (((w1 >> 12) & 15) ^ 1); if (w2 & 0x01000000) == 0 { cc ^= 1 }; wp[j] = encode_b_cond(cc, nd); wp[i] = 0; has_del = true; i = j + 1; continue } }
-       if (w2 & 0xfffffc1f) == 0xf100001f && ((w2 >> 5) & 31) == rd { k = j + 1; while k < tot && wp[k] == 0 { k++ }; if k < tot && (tp[k >> 6] & (1 << (k & 63))) == 0 { w3 = wp[k] as uint; if (w3 & 0xffffefe0) == 0x9a9f07e0 || (w3 & 0xff00001e) == 0x54000000 { k2 = k + 1; while k2 < tot && wp[k2] == 0 { k2++ }; if k2 >= tot || !_reads_nzcv(wp, tp, k2) { if ((w1 & 0xfffffc00) == 0x92400000 || hi == 0x9a) && (w3 & 0xffffffe0) == 0x9a9f07e0 && (w3 & 31) == rd { wp[j] = 0; wp[k] = 0; has_del = true; if rd != 0 { i = k + 1; continue } } elif hi != 0x9a { wp[i] = (w1 | 0x60000000) as word; wp[j] = 0; has_del = true; i = j + 1; continue } } } } }
-    // 2g2/2g3. `tst Rn, #(1<<k); b.eq/ne` -> `tbz/tbnz` AND `cmp rn, #0; b.eq/ne` -> `cbz/cbnz`
-    elif hi == 0xf2 && (w1 & 0xffc0fc1f) == 0xf240001f:
-     j = i + 1; while j < tot && wp[j] == 0 { j++ }
-     if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 && ((wp[j] as uint) & 0xff00001e) == 0x54000000 { w2 = wp[j] as uint; nd = ((((w2 >> 5) & 0x7ffff) << 45) as int) >> 45; if nd >= -8192 && nd < 8192 { k2 = j + 1; while k2 < tot && wp[k2] == 0 { k2++ }; if k2 >= tot || !_reads_nzcv(wp, tp, k2) { wp[i] = 0; wp[j] = encode_tbz((w1 >> 5) & 31, (64 - ((w1 >> 16) & 63)) & 63, nd, (w2 & 1) != 0); has_del = true; i = j + 1; continue } } }
-    elif hi == 0xf1 && (w1 & 0xfffffc1f) == 0xf100001f:
-     rn = (w1 >> 5) & 31; if rn < 31 { j = i + 1; while j < tot && wp[j] == 0 { j++ }; if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 && ((wp[j] as uint) & 0xff00001e) == 0x54000000 { k2 = j + 1; while k2 < tot && wp[k2] == 0 { k2++ }; if k2 >= tot || !_reads_nzcv(wp, tp, k2) { w2 = wp[j] as uint; wp[i] = 0; wp[j] = ((if (w2 & 1) != 0: 0xb5000000 else: 0xb4000000) | (w2 & 0x00ffffe0) | rn) as word; has_del = true; i = j + 1; continue } } }
-   // 2g4. `uxtb wR, wN; strb wR, [...]` -> `strb wN, [...]` when `R` is dead
-   elif hi == 0x53 && (w1 & 0xfffffc00) == 0x53001c00:
-    rd = w1 & 31; rn = (w1 >> 5) & 31
-    if rd < 31 && rn < 31 { j = i + 1; while j < tot && wp[j] == 0 { j++ }; if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 { w2 = wp[j] as uint; if (w2 & 31) == rd && (((w2 & 0xffc00000) == 0x39000000 && ((w2 >> 5) & 31) != rd) || ((w2 & 0xffe00c00) == 0x38200800 && ((w2 >> 5) & 31) != rd && ((w2 >> 16) & 31) != rd)) && a64_for.peep_dead_ex(wp, tp, tot, j, rd, ret_x1) { wp[j] = ((w2 & 0xffffffe0) | rn) as word; wp[i] = 0; has_del = true; i = j + 1; continue } } }
-   // 2h/2i. Dead-mov/imm elim & backward ANY-REG producer retargeting from `mov rd, r` (gap 0..3)
-   if hi == 0xaa && (w1 & 0xffe0ffe0) == 0xaa0003e0:
-    rd = w1 & 31; r = (w1 >> 16) & 31
-    if rd < 31 && r < 31:
-     if (rd == r || (rd < 19 && a64_for.peep_dead_ex(wp, tp, tot, i, rd, ret_x1))) && !(has_jtab && (tp[i >> 6] & (1 << (i & 63))) != 0) { wp[i] = 0; has_del = true; i++; continue }
-     if (tp[i >> 6] & (1 << (i & 63))) == 0 && i > body:
-      k = i - 1; gap = 0
-      while gap <= 3:
-       wk = wp[k] as uint; if wk == 0 { if k == body: break; k--; continue }
-       hkk = wk >> 24
-       if (wk & 31) == r && wk != 0xd503201f && ((hkk & 0x3f) != 0x39 || (wk & 0x00400000) != 0) && (hkk != 0xa9 || (wk & 0x00400000) != 0) && peep_can_retarget(wk) { if a64_for.peep_dead_ex(wp, tp, tot, i, r, ret_x1) { if (wk & 0xffe0ffe0) == 0xaa0003e0 && ((wk >> 16) & 31) == rd { wp[k] = 0; wp[i] = 0 } else { wp[k] = ((wk & 0xffffffe0) | rd) as word; wp[i] = 0 }; has_del = true }; break }
-       if k == body || (tp[k >> 6] & (1 << (k & 63))) != 0 || (wk != 0xd503201f && ((wk & 0x1c000000) == 0x14000000 || a64_for.peep_rw_ex(wk, r) != 0 || a64_for.peep_rw_ex(wk, rd) != 0)): break
-       gap++; k--
-   elif (w1 & 0xffc00000) == 0xa9400000 && ((w1 >> 5) & 31) == 29 && (tp[i >> 6] & (1 << (i & 63))) == 0:
-    r1 = w1 & 31; r2 = (w1 >> 10) & 31; if r1 < 19 && r2 < 19 && r1 != r2 && a64_for.peep_dead_ex(wp, tp, tot, i, r1, ret_x1) && a64_for.peep_dead_ex(wp, tp, tot, i, r2, ret_x1) { wp[i] = 0; has_del = true }
-   elif ((w1 & 0xff800000) == 0xd2800000 || (w1 & 0xff800000) == 0x92800000 || (w1 & 0xff8003e0) == 0xb20003e0 || (w1 & 0x7fe0ffe0) == 0x2a0003e0 || (w1 & 0x3f800000) == 0x11000000):
-    r = w1 & 31
-    if r < 31 && (tp[i >> 6] & (1 << (i & 63))) == 0:
-     j = i + 1; while j < tot && wp[j] == 0 { j++ }
-     if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 && a64_for.peep_rw_ex(wp[j] as uint, r) == 1 { wp[i] = 0; has_del = true }
-     elif r < 19 && a64_for.peep_dead_ex(wp, tp, tot, i, r, ret_x1) { wp[i] = 0; has_del = true }
+   elif (w & 0x3fe0ec00) == 0x38606800:
+    rn = (w >> 5) & 31; rm = (w >> 16) & 31; rt = w & 31
+    if rn < 31 && rm < 31 && rt < 31 && rt != 29 && rt != rn && rt != rm { q = if xl_n < 4: xl_n else: 3; xl_w[q] = w & 0xffffffe0; xl_r[q] = rt as byte; if xl_n < 4: xl_n++ }
    i++
  has_del
 
@@ -456,7 +383,7 @@ _peep_p2(wp *word, tp *uint, tot, body uint, has_jtab, ret_x1 bool) bool:
 /// and returns safe outlineable epilogue length (`>= 3`, or `0` if none).
 peep_and_compact(words *Vec<word>, fixups *Vec<Fixup>, ts *Vec<uint>, pb *Vec<byte>, pmp *Vec<uint>, trap_brs *Vec<uint>, sw, ps, sf, st_tr uint, ret_x1 bool) uint uses alloc mem:
  if words.len <= sw + 2: return 0
- tot = words.len - sw; body = ps - sw; nw = (tot + 63) >> 6; need = nw * 4
+ tot = words.len - sw; body = ps - sw; nw = (tot + 63) >> 6; need = nw * 6
  if ts.cap < need: ts.reserve(need - ts.len)
  ts.len = need; wp = trust { (words.ptr as uint + sw * 4) as *word }; tp = ts.ptr
  flags = a64_for.peep_mark(wp, tp, tot)
@@ -469,10 +396,16 @@ peep_and_compact(words *Vec<word>, fixups *Vec<Fixup>, ts *Vec<uint>, pb *Vec<by
     j = k + 1; while j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 { if wp[j] != 0 { wp[j] = 0; flags |= 1 }; j++ }
     if (wk & 0xfc000000) == 0x14000000 && !((flags & 2) != 0 && (tp[k >> 6] & (1 << (k & 63))) != 0) { t = (k as int) + ((((wk & 0x03ffffff) << 38) as int) >> 38); if t >= 0 && (t as uint) == j { wp[k] = 0; flags |= 1; b_del = true } }
  if b_del { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
- d0 = if (flags & 4) != 0: a64_opt2.peep_fp_opt(wp, tp, tot, body, (flags & 2) != 0, ret_x1) else: false
+ fp_bad = if (flags & 2) != 0: 0xffffffff else: 0
+ if (flags & 4) != 0 && fp_bad == 0 { trust { for fi in sf..fixups.len { fx = fixups.ptr[fi]; if fx.kind <= FX_IMP { fp_bad = 0xffffffff; break } elif fx.kind >= FX_RO { fp_bad |= 1 << (fx.b & 31) } }; if fp_bad != 0xffffffff { for ti in st_tr..trap_brs.len { tw = trap_brs.ptr[ti]; if ((tw >> 5) & 31) >= 16 { fp_bad |= 1 << (tw & 31) } } } } }
+ d0 = if (flags & 4) != 0: a64_opt2.peep_fp_opt(wp, tp, tot, body, fp_bad, (flags & 2) != 0, ret_x1) else: false
+ if d0 { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
  d1 = _peep_p1(wp, tp, pb.ptr, fixups.ptr, trap_brs.ptr, sw | (sf << 32), body | (if ret_x1: 1 << 63 else: 0), tot | (fixups.len << 32), st_tr | (trap_brs.len << 32))
- d2 = _peep_p2(wp, tp, tot, body, (flags & 2) != 0, ret_x1)
+ if d1 { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
+ peep_mark_multi(wp, tp, tot, nw)
+ d2 = peep_p2(wp, tp, tot, nw, body, (flags & 2) != 0, ret_x1)
  d3 = a64_macho.peep_tail(wp, tp, fixups.ptr, sw, body, tot, sf, fixups.len, (flags & 2) != 0)
+ if d3 { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len); if peep_branch_fold(wp, tp, tot, body, (flags & 2) != 0): flags |= 1 }
  ep_el = 0
  trust:
   j = tot; while j > body && wp[j - 1] == 0 { j-- }

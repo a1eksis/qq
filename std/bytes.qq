@@ -17,16 +17,16 @@ w_u16_be(p *byte,o,v uint) uses mem { p[o]=(v>>8) as byte; p[o+1]=v as byte }
 w_u32_be(p *byte,o,v uint) uses mem: w_u32_le(p,o,_swap32(v))
 w_u64_be(p *byte,o,v uint) uses mem: w_u64_le(p,o,bswap64(v))
 
-read_u16_le(s bytes,o uint) uint { b=s[o..o+2]; if b.len<2: return 0; (b[0] as uint)|((b[1] as uint)<<8) }
-read_u32_le(s bytes,o uint) uint { b=s[o..o+4]; if b.len<4: return 0; (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24) }
-read_u64_le(s bytes,o uint) uint { b=s[o..o+8]; if b.len<8: return 0; (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56) }
-read_u16_be(s bytes,o uint) uint { b=s[o..o+2]; if b.len<2: return 0; ((b[0] as uint)<<8)|(b[1] as uint) }
+read_u16_le(s bytes,o uint) uint { if o>s.len||s.len-o<2: return 0; b=s[o..o+2]; (b[0] as uint)|((b[1] as uint)<<8) }
+read_u32_le(s bytes,o uint) uint { if o>s.len||s.len-o<4: return 0; b=s[o..o+4]; (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24) }
+read_u64_le(s bytes,o uint) uint { if o>s.len||s.len-o<8: return 0; b=s[o..o+8]; (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56) }
+read_u16_be(s bytes,o uint) uint { if o>s.len||s.len-o<2: return 0; b=s[o..o+2]; ((b[0] as uint)<<8)|(b[1] as uint) }
 read_u32_be(s bytes,o uint) uint: _swap32(read_u32_le(s,o))
 read_u64_be(s bytes,o uint) uint: bswap64(read_u64_le(s,o))
-write_u16_le(s bytes,o,v uint) { b=s[o..o+2]; if b.len<2: return; b[0]=v as byte; b[1]=(v>>8) as byte }
-write_u32_le(s bytes,o,v uint) { b=s[o..o+4]; if b.len<4: return; b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte }
-write_u64_le(s bytes,o,v uint) { b=s[o..o+8]; if b.len<8: return; b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte; b[4]=(v>>32) as byte; b[5]=(v>>40) as byte; b[6]=(v>>48) as byte; b[7]=(v>>56) as byte }
-write_u16_be(s bytes,o,v uint) { b=s[o..o+2]; if b.len<2: return; b[0]=(v>>8) as byte; b[1]=v as byte }
+write_u16_le(s bytes,o,v uint) { if o>s.len||s.len-o<2: return; b=s[o..o+2]; b[0]=v as byte; b[1]=(v>>8) as byte }
+write_u32_le(s bytes,o,v uint) { if o>s.len||s.len-o<4: return; b=s[o..o+4]; b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte }
+write_u64_le(s bytes,o,v uint) { if o>s.len||s.len-o<8: return; b=s[o..o+8]; b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte; b[4]=(v>>32) as byte; b[5]=(v>>40) as byte; b[6]=(v>>48) as byte; b[7]=(v>>56) as byte }
+write_u16_be(s bytes,o,v uint) { if o>s.len||s.len-o<2: return; b=s[o..o+2]; b[0]=(v>>8) as byte; b[1]=v as byte }
 write_u32_be(s bytes,o,v uint): write_u32_le(s,o,_swap32(v))
 write_u64_be(s bytes,o,v uint): write_u64_le(s,o,bswap64(v))
 
@@ -184,6 +184,8 @@ test "bytes endian, Writer, and slices":
  write_u64_le(rs,1,0x0123_4567_89ab_cdef); assert(read_u64_le(rs,1)==0x0123_4567_89ab_cdef)
  raw[13]=0xa5; write_u64_be(raw[..13],5,0x0123_4567_89ab_cdef)
  assert(read_u64_be(raw[..13],5)==0x0123_4567_89ab_cdef&&raw[13]==0xa5&&raw[5..13] as str=="\x01\x23\x45\x67\x89\xab\xcd\xef")
+ assert(read_u16_le(raw[..1],0)==0&&read_u32_le(raw[..3],0)==0&&read_u64_le(raw[..7],0)==0&&read_u64_be(raw[..7],0xffff_ffff_ffff_ffff)==0)
+ write_u16_le(raw[..1],0,1); write_u32_le(raw[..3],0,1); write_u64_le(raw[..7],0xffff_ffff_ffff_ffff,1)
  w=writer_with_cap(16); w.u8(0x7f); w.str("ELF"); off=w.len()
  w.u32_le(0); w.u16_le(0x0201); w.u16_be(0x0304); w.u32_be(0x05060708)
  w.u64_le(0x1122334455667788); w.u64_be(0x8877665544332211)

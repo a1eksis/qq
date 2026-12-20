@@ -185,6 +185,17 @@ encode_logical_imm(val uint) uint:
  n = if sz == 64: 1 else: 0
  imms = ((0 - (sz << 1)) & 0x3f) | (ones - 1)
  (n << 12) | (immr << 6) | imms
+
+/// Decodes a 64-bit ARMv8 logical immediate from instruction bits `(N:immr:imms)`, or `0` if invalid.
+decode_logical_imm(w uint) uint:
+ n = (w >> 22) & 1; immr = (w >> 16) & 63; imms = (w >> 10) & 63
+ comb = (n << 6) | ((~imms) & 63); if comb == 0: return 0
+ ln = 63 - clz(comb); if ln == 0: return 0
+ sz = 1 << ln; ms = sz - 1; s = imms & ms; if s >= ms: return 0
+ r = immr & ms; e = (1 << (s + 1)) - 1
+ if r != 0 { em = if sz == 64: 0xffffffffffffffff else: (1 << sz) - 1; e = (e >> r) | ((e << (sz - r)) & em) }
+ while sz < 64 { e |= e << sz; sz <<= 1 }
+ e
 Asm.ror64(rd, rn, sh uint) uses alloc: emit(0x93c00000 | (rn << 16) | ((sh & 63) << 10) | (rn << 5) | rd)
 Asm.ror32(rd, rn, sh uint) uses alloc: emit(0x13800000 | (rn << 16) | ((sh & 31) << 10) | (rn << 5) | rd)
 Asm.rrr_shift(op, rd, rn, rm, sk, sh uint) uses alloc:
@@ -211,8 +222,6 @@ Asm.fadd(dbl bool, d, n, m uint) uses alloc: fp2(FP_ADD, dbl, d, n, m)
 Asm.fsub(dbl bool, d, n, m uint) uses alloc: fp2(FP_SUB, dbl, d, n, m)
 Asm.fmul(dbl bool, d, n, m uint) uses alloc: fp2(FP_MUL, dbl, d, n, m)
 Asm.fdiv(dbl bool, d, n, m uint) uses alloc: fp2(FP_DIV, dbl, d, n, m)
-Asm.fmadd(dbl bool, d, n, m, a uint) uses alloc:
- emit(0x1f000000 | (if dbl: 0x00400000 else: 0) | (m << 16) | (a << 10) | (n << 5) | d)
 Asm.ldr_fp_reg(dbl bool, dt, rn, rm uint) uses alloc:
  emit(((if dbl: 3 else: 2) << 30) | 0x3c607800 | (rm << 16) | (rn << 5) | dt)
 Asm.str_fp_reg(dbl bool, dt, rn, rm uint) uses alloc:
@@ -225,8 +234,6 @@ Asm.ldp_q_off(q1, q2, rn uint, off int) uses alloc: _pair_q(0xad400000, q1, q2, 
 Asm.ldp_q_post(q1, q2, rn uint, off int) uses alloc: _pair_q(0xacc00000, q1, q2, rn, off)
 Asm.stp_q_off(q1, q2, rn uint, off int) uses alloc: _pair_q(0xad000000, q1, q2, rn, off)
 Asm.stp_q_post(q1, q2, rn uint, off int) uses alloc: _pair_q(0xac800000, q1, q2, rn, off)
-Asm.fmla_2d(vd, vn, vm uint) uses alloc: emit(0x4e60cc00 | (vm << 16) | (vn << 5) | vd)
-Asm.fmla_2d_elem(vd, vn, vm, lane uint) uses alloc: emit(0x4fc01000 | ((lane & 1) << 11) | ((vm & 15) << 16) | ((vn & 31) << 5) | (vd & 31))
 Asm.dup_d_lane1(dd, vn uint) uses alloc: emit(0x5e180400 | ((vn & 31) << 5) | (dd & 31))
 Asm.ldr_d_uoff(dt, rn, off uint) uses alloc: emit(0xfd400000 | (((off >> 3) & 0xfff) << 10) | ((rn & 31) << 5) | (dt & 31))
 Asm.ldr_d_post(dt, rn uint, off int) uses alloc: emit(0xfc400400 | (((off as uint) & 0x1ff) << 12) | ((rn & 31) << 5) | (dt & 31))
@@ -242,6 +249,7 @@ Asm.add_16b(vd, vn, vm uint) uses alloc: emit(0x4e208400 | (vm << 16) | (vn << 5
 Asm.uaddlv_16b(vd, vn uint) uses alloc: emit(0x6e303800 | (vn << 5) | vd)
 Asm.umov_h0(rd, vn uint) uses alloc: emit(0x0e023c00 | (vn << 5) | rd)
 Asm.fneg(dbl bool, d, n uint) uses alloc: emit(0x1e214000 | (if dbl: 0x00400000 else: 0) | (n << 5) | d)
+Asm.fp1(op, d, n uint) uses alloc: emit(op | (n << 5) | d)
 Asm.fcmp(dbl bool, n, m uint) uses alloc: emit(0x1e202000 | (if dbl: 0x00400000 else: 0) | (m << 16) | (n << 5))
 Asm.scvtf(dbl bool, d, n uint) uses alloc: emit(0x9e220000 | (if dbl: 0x00400000 else: 0) | (n << 5) | d)
 Asm.ucvtf(dbl bool, d, n uint) uses alloc: emit(0x9e230000 | (if dbl: 0x00400000 else: 0) | (n << 5) | d)
@@ -402,39 +410,42 @@ peep_rw_reg(w, r uint) uint:
  if (w & 0x7fe00000) == 0x1b000000:
   if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r || ((w >> 10) & 31) == r: return 2
   return if (w & 31) == r: 1 else: 0
+ if (w & 0xbf800000) == 0xbd000000: return if ((w >> 5) & 31) == r: 2 else: 0
+ if (w & 0xbfa00c00) == 0xbc200800: return if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: 2 else: 0
  if (w & 0x7fbffc00) == 0x1e260000 || (w & 0xffbefc00) == 0x9e380000: return if (w & 31) == r: 1 else: 0
- if (w & 0x7fbffc00) == 0x1e270000 || (w & 0xffbefc00) == 0x9e220000: return if ((w >> 5) & 31) == r: 2 else: 0
- if (w & 0xffbe0000) == 0x1e200000 || (w & 0xffa00000) == 0x1f000000 || (w & 0xfffffc00) == 0x4f00e400: return 0
+ if (w & 0x7fbffc00) == 0x1e270000 || (w & 0xffbefc00) == 0x9e220000 || (w & 0xffff0000) == 0x9e430000: return if ((w >> 5) & 31) == r: 2 else: 0
+ if ((w & 0xffa00000) == 0x1e200000 && (w & 0x0000fc00) != 0) || (w & 0xffa00000) == 0x1f000000 || (w & 0xfffffc00) == 0x4f00e400: return 0
  2
 
 _dead_d(wp *word, tp *uint, tot, start, r, dep uint, ret_x1 bool) bool:
  k = start; steps = 0; nw = (tot + 63) >> 6
  trust:
-  while k < tot && steps < 14:
+  while k < tot && steps < 40:
    w = wp[k] as uint
    if w == 0 { k++; continue }
    if w == 0xd503201f:
     if (tp[k >> 6] & (1 << (k & 63))) != 0:
+     if (tp[nw * 3 + (k >> 6)] & (1 << (k & 63))) != 0 { k += 2; continue }
      if (tp[nw + (k >> 6)] & (1 << (k & 63))) != 0 && r >= 9 && r <= 17: return true
      return false
     k++; continue
    steps++
    if w == 0xd65f03c0: return r != 0 && (r != 1 || !ret_x1) && r < 19
-   if (w & 0x18000000) == 0x10000000:
+   if (w & 0x1c000000) == 0x14000000:
     if (w & 0xfc000000) == 0x14000000:
-     if dep == 0 { t = (k as int) + ((((w & 0x03ffffff) << 38) as int) >> 38); if t >= 0 && (t as uint) < tot: return _dead_d(wp, tp, tot, t as uint, r, 1, ret_x1) }
+     if dep < 2 { t = (k as int) + ((((w & 0x03ffffff) << 38) as int) >> 38); if t >= 0 && (t as uint) < tot: return _dead_d(wp, tp, tot, t as uint, r, dep + 1, ret_x1) }
      return false
     if (w & 0xfc000000) == 0x94000000: return r >= 9 && r <= 17
     if (w & 0xff000010) == 0x54000000:
-     if dep == 0 { t = (k as int) + (((((w >> 5) & 0x7ffff) << 45) as int) >> 45); if t >= 0 && (t as uint) < tot: return _dead_d(wp, tp, tot, k + 1, r, 1, ret_x1) && _dead_d(wp, tp, tot, t as uint, r, 1, ret_x1) }
+     if dep < 2 { t = (k as int) + (((((w >> 5) & 0x7ffff) << 45) as int) >> 45); if t >= 0 && (t as uint) < tot: return _dead_d(wp, tp, tot, k + 1, r, dep + 1, ret_x1) && _dead_d(wp, tp, tot, t as uint, r, dep + 1, ret_x1) }
      return false
     if (w & 0x7e000000) == 0x34000000:
      if (w & 31) == r: return false
-     if dep == 0 { t = (k as int) + (((((w >> 5) & 0x7ffff) << 45) as int) >> 45); if t >= 0 && (t as uint) < tot: return _dead_d(wp, tp, tot, k + 1, r, 1, ret_x1) && _dead_d(wp, tp, tot, t as uint, r, 1, ret_x1) }
+     if dep < 2 { t = (k as int) + (((((w >> 5) & 0x7ffff) << 45) as int) >> 45); if t >= 0 && (t as uint) < tot: return _dead_d(wp, tp, tot, k + 1, r, dep + 1, ret_x1) && _dead_d(wp, tp, tot, t as uint, r, dep + 1, ret_x1) }
      return false
     if (w & 0x7e000000) == 0x36000000:
      if (w & 31) == r: return false
-     if dep == 0 { t = (k as int) + (((((w >> 5) & 0x3fff) << 50) as int) >> 50); if t >= 0 && (t as uint) < tot: return _dead_d(wp, tp, tot, k + 1, r, 1, ret_x1) && _dead_d(wp, tp, tot, t as uint, r, 1, ret_x1) }
+     if dep < 2 { t = (k as int) + (((((w >> 5) & 0x3fff) << 50) as int) >> 50); if t >= 0 && (t as uint) < tot: return _dead_d(wp, tp, tot, k + 1, r, dep + 1, ret_x1) && _dead_d(wp, tp, tot, t as uint, r, dep + 1, ret_x1) }
      return false
     if (w & 0xffbffc1f) == 0xd61f0000: return false
    rw = peep_rw_reg(w, r)

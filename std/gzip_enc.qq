@@ -137,12 +137,6 @@ _find_chain(s str,pos uint,prev []u32,v0_cur4,cfg uint) uint:
     pi=cand&pmask; v=prev[pi] as uint
  if best_d==0: 0 else: (best_l<<16)|best_d
 
-_zero_u32(v *vec.Vec<u32>,cnt uint) uses alloc:
- z u32[1024]
- rem=cnt
- while rem>=1024 { v.extend_slice(z[..]); rem-=1024 }
- if rem>0: v.extend_slice(z[..rem])
-
 _emit_stored(s str,pos0,cend,bfinal,blk_start,bb,bn uint,out *str.Buf) (uint,uint) uses alloc:
  out.truncate(blk_start); chunk_len=cend-pos0
  bb|=bfinal<<bn; bn+=3
@@ -220,16 +214,10 @@ _encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf [
     c4=(s[j] as uint)|((s[j+1] as uint)<<8)|((s[j+2] as uint)<<16)|((s[j+3] as uint)<<24)
     h=((c4*2654435761)>>(32-_HBITS))&mask; pi=j&pmask; prev[pi]=head[h]; head[h]=(j+1) as u32; j++
    if ml>10:
-    if end_m>=2:
-     j=end_m-2
-     if j<=s.len&&s.len-j>=4:
-      c4=(s[j] as uint)|((s[j+1] as uint)<<8)|((s[j+2] as uint)<<16)|((s[j+3] as uint)<<24)
-      h=((c4*2654435761)>>(32-_HBITS))&mask; pi=j&pmask; prev[pi]=head[h]; head[h]=(j+1) as u32
-    if end_m>=1:
-     j=end_m-1
-     if j<=s.len&&s.len-j>=4:
-      c4=(s[j] as uint)|((s[j+1] as uint)<<8)|((s[j+2] as uint)<<16)|((s[j+3] as uint)<<24)
-      h=((c4*2654435761)>>(32-_HBITS))&mask; pi=j&pmask; prev[pi]=head[h]; head[h]=(j+1) as u32
+    for p in end_m-2..end_m:
+     if p<=sn&&sn-p>=4:
+      c4=(s[p] as uint)|((s[p+1] as uint)<<8)|((s[p+2] as uint)<<16)|((s[p+3] as uint)<<24)
+      h=((c4*2654435761)>>(32-_HBITS))&mask; pi=p&pmask; prev[pi]=head[h]; head[h]=(p+1) as u32
    pos=end_m; miss=0
    continue
   // Adaptive skip on incompressible runs (capped at 8 bytes so >=11B repeats still match).
@@ -289,10 +277,10 @@ deflate_into(src str,out *str.Buf) uses alloc:
  // Hash table: 4x next power of two, bounded by 256..=_HSIZE.
  hs=if n>=8192: _HSIZE elif n<64: 256 else: 4<<(64-clz(n))
  mask=hs-1
- pslots=if n>=_WSIZE: _WSIZE elif n<256: 256 else: 1<<(64-clz(n-1))
+ pslots=if n>=_WSIZE: _WSIZE else: 1<<(64-clz(n-1))
  pmask=pslots-1
- use head_v=vec.with_cap<u32>(hs); _zero_u32(&head_v,hs)
- use prev_v=vec.with_cap<u32>(pslots); _zero_u32(&prev_v,pslots)
+ use head_v=vec.zeros<u32>(hs)
+ use prev_v=vec.zeros<u32>(pslots)
  head=head_v.as_slice(); prev=prev_v.as_slice()
  wbuf byte[4096]
  base=0; s=src; chunk_start=0; bb=0; bn=0

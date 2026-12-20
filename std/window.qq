@@ -10,7 +10,7 @@ import std/str
 import std/ui
 import std/vec
 
-const _RTLD_LAZY i32 = 1 as i32; const _MAX_DIM uint = 16384
+const _MAX_DIM uint = 16384
 const _FMT_RGBA8 uint = 70; const _FMT_BGRA8 uint = 80
 const _STYLE_WIN uint = 15; const _EVENT_MASK_ANY uint = 0xffff_ffff_ffff_ffff; const _DEFAULT_BG word = 0xff1c1512
 const MOD_SHIFT word = 1; const MOD_CTRL word = 2; const MOD_ALT word = 4; const MOD_CMD word = 8
@@ -48,79 +48,47 @@ struct Window:
 struct _CGPoint: x, y f64
 struct _CGSize: w, h f64
 struct _CGRect: x, y, w, h f64
-struct _MtlRegion: ox, oy, oz, w, h, d uint
-
-extern "dlopen" _dlopen(path const *byte, mode i32) *byte uses io
-extern "dlsym" _dlsym(handle *byte, sym const *byte) *byte uses io
-
-struct _Fn0: f fn() uint
-struct _Fn1: f fn(uint) uint
-struct _FnPop: f fn(uint)
-struct _FnM0: f fn(uint, uint) uint
-struct _FnM1: f fn(uint, uint, uint) uint
-struct _FnM2: f fn(uint, uint, uint, uint) uint
-struct _FnM3: f fn(uint, uint, uint, uint, uint) uint
-struct _FnM4: f fn(uint, uint, uint, uint, uint, uint) uint
-struct _FnM4v: f fn(uint, uint, uint, uint, uint, uint)
 
 struct _WinRt:
  tried, ok, app_ready bool
- p_msg, p_cls, p_sel, p_push, p_pop, p_dev, k_rl_mode, k_pb_str uint
- s_rel, s_alloc, s_init, s_utf8, s_str_utf8 uint
+ k_rl_mode, k_pb_str uint
+ s_alloc, s_init, s_utf8 uint
  s_msig, s_inv_sig, s_set_tgt, s_set_sel, s_set_arg, s_invoke, s_get_ret uint
  s_next_ev, s_send_ev, s_ev_type, s_ev_loc, s_rep uint
 
 mut _wrt _WinRt
 
-_sel(n const *byte) uint uses mem { p = _wrt.p_sel; load(&p as const *_Fn1).f(n as uint) }
-_cls(n const *byte) uint uses mem { p = _wrt.p_cls; load(&p as const *_Fn1).f(n as uint) }
-_push() uint uses mem { p = _wrt.p_push; load(&p as const *_Fn0).f() }
-_pop(pool uint) uses mem { p = _wrt.p_pop; load(&p as const *_FnPop).f(pool) }
-_create_dev() uint uses mem { p = _wrt.p_dev; load(&p as const *_Fn0).f() }
-_m0(o, s uint) uint uses mem { p = _wrt.p_msg; load(&p as const *_FnM0).f(o, s) }
-_m1(o, s, a uint) uint uses mem { p = _wrt.p_msg; load(&p as const *_FnM1).f(o, s, a) }
-_m2(o, s, a, b uint) uint uses mem { p = _wrt.p_msg; load(&p as const *_FnM2).f(o, s, a, b) }
-_m3(o, s, a, b, c uint) uint uses mem { p = _wrt.p_msg; load(&p as const *_FnM3).f(o, s, a, b, c) }
-_m4(o, s, a, b, c, d uint) uint uses mem { p = _wrt.p_msg; load(&p as const *_FnM4).f(o, s, a, b, c, d) }
-_rep_reg(t, r, s, bpr uint) uses mem { p = _wrt.p_msg; load(&p as const *_FnM4v).f(t, _wrt.s_rep, r, 0, s, bpr) }
-_rel(h uint) uses mem { if h != 0: _ = _m0(h, _wrt.s_rel) }
-_ns_cstr(c uint) uint uses mem { _m1(_cls("NSString\0".ptr), _wrt.s_str_utf8, c) }
-
 _inv_begin(obj, sel uint) uint uses mem:
  if obj == 0 || sel == 0: return 0
- sig = _m1(obj, _wrt.s_msig, sel)
+ sig = metal.msg1(obj, _wrt.s_msig, sel)
  if sig == 0: return 0
- inv = _m1(_cls("NSInvocation\0".ptr), _wrt.s_inv_sig, sig)
+ inv = metal.msg1(metal.cls("NSInvocation\0"), _wrt.s_inv_sig, sig)
  if inv == 0: return 0
- _ = _m1(inv, _wrt.s_set_tgt, obj); _ = _m1(inv, _wrt.s_set_sel, sel); inv
+ _ = metal.msg1(inv, _wrt.s_set_tgt, obj); _ = metal.msg1(inv, _wrt.s_set_sel, sel); inv
 
-_inv_get(obj, sel, out_ptr uint) bool uses mem { inv = _inv_begin(obj, sel); if inv == 0 { return false }; _ = _m0(inv, _wrt.s_invoke); _ = _m1(inv, _wrt.s_get_ret, out_ptr); true }
-_inv_set1(obj, sel, arg_ptr uint) bool uses mem { inv = _inv_begin(obj, sel); if inv == 0 { return false }; _ = _m2(inv, _wrt.s_set_arg, arg_ptr, 2); _ = _m0(inv, _wrt.s_invoke); true }
+_inv_get(obj, sel, out_ptr uint) bool uses mem { inv = _inv_begin(obj, sel); if inv == 0 { return false }; _ = metal.msg0(inv, _wrt.s_invoke); _ = metal.msg1(inv, _wrt.s_get_ret, out_ptr); true }
+_inv_set1(obj, sel, arg_ptr uint) bool uses mem { inv = _inv_begin(obj, sel); if inv == 0 { return false }; _ = metal.msg2(inv, _wrt.s_set_arg, arg_ptr, 2); _ = metal.msg0(inv, _wrt.s_invoke); true }
 
 _ensure_rt() bool uses io:
  trust:
   if _wrt.tried: return _wrt.ok
   _wrt.tried = true
-  ho = _dlopen("/usr/lib/libobjc.A.dylib\0".ptr, _RTLD_LAZY)
-  hf = _dlopen("/System/Library/Frameworks/Foundation.framework/Foundation\0".ptr, _RTLD_LAZY)
-  ha = _dlopen("/System/Library/Frameworks/AppKit.framework/AppKit\0".ptr, _RTLD_LAZY)
-  hq = _dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore\0".ptr, _RTLD_LAZY)
-  hm = _dlopen("/System/Library/Frameworks/Metal.framework/Metal\0".ptr, _RTLD_LAZY)
-  if (ho as uint) == 0 || (hf as uint) == 0 || (ha as uint) == 0 || (hq as uint) == 0 || (hm as uint) == 0: return false
-  _wrt.p_msg = _dlsym(ho, "objc_msgSend\0".ptr) as uint; _wrt.p_cls = _dlsym(ho, "objc_getClass\0".ptr) as uint
-  _wrt.p_sel = _dlsym(ho, "sel_registerName\0".ptr) as uint; _wrt.p_push = _dlsym(ho, "objc_autoreleasePoolPush\0".ptr) as uint
-  _wrt.p_pop = _dlsym(ho, "objc_autoreleasePoolPop\0".ptr) as uint; _wrt.p_dev = _dlsym(hm, "MTLCreateSystemDefaultDevice\0".ptr) as uint
-  rl = _dlsym(hf, "NSDefaultRunLoopMode\0".ptr) as const *uint; pb = _dlsym(ha, "NSPasteboardTypeString\0".ptr) as const *uint
-  if _wrt.p_msg == 0 || _wrt.p_cls == 0 || _wrt.p_sel == 0 || _wrt.p_push == 0 || _wrt.p_pop == 0 || _wrt.p_dev == 0 || (rl as uint) == 0 || (pb as uint) == 0: return false
+  if !metal.objc_ensure(): return false
+  hf = metal.dlopen("/System/Library/Frameworks/Foundation.framework/Foundation\0")
+  ha = metal.dlopen("/System/Library/Frameworks/AppKit.framework/AppKit\0")
+  hq = metal.dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore\0")
+  if (hf as uint) == 0 || (ha as uint) == 0 || (hq as uint) == 0: return false
+  rl = metal.dlsym(hf, "NSDefaultRunLoopMode\0") as const *uint
+  pb = metal.dlsym(ha, "NSPasteboardTypeString\0") as const *uint
+  if (rl as uint) == 0 || (pb as uint) == 0: return false
   _wrt.k_rl_mode = load(rl); _wrt.k_pb_str = load(pb)
-  _wrt.s_rel = _sel("release\0".ptr); _wrt.s_alloc = _sel("alloc\0".ptr); _wrt.s_init = _sel("init\0".ptr)
-  _wrt.s_utf8 = _sel("UTF8String\0".ptr); _wrt.s_str_utf8 = _sel("stringWithUTF8String:\0".ptr)
-  _wrt.s_msig = _sel("methodSignatureForSelector:\0".ptr); _wrt.s_inv_sig = _sel("invocationWithMethodSignature:\0".ptr)
-  _wrt.s_set_tgt = _sel("setTarget:\0".ptr); _wrt.s_set_sel = _sel("setSelector:\0".ptr)
-  _wrt.s_set_arg = _sel("setArgument:atIndex:\0".ptr); _wrt.s_invoke = _sel("invoke\0".ptr); _wrt.s_get_ret = _sel("getReturnValue:\0".ptr)
-  _wrt.s_next_ev = _sel("nextEventMatchingMask:untilDate:inMode:dequeue:\0".ptr)
-  _wrt.s_send_ev = _sel("sendEvent:\0".ptr); _wrt.s_ev_type = _sel("type\0".ptr); _wrt.s_ev_loc = _sel("locationInWindow\0".ptr)
-  _wrt.s_rep = _sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0".ptr)
+  _wrt.s_alloc = metal.sel("alloc\0"); _wrt.s_init = metal.sel("init\0"); _wrt.s_utf8 = metal.sel("UTF8String\0")
+  _wrt.s_msig = metal.sel("methodSignatureForSelector:\0"); _wrt.s_inv_sig = metal.sel("invocationWithMethodSignature:\0")
+  _wrt.s_set_tgt = metal.sel("setTarget:\0"); _wrt.s_set_sel = metal.sel("setSelector:\0")
+  _wrt.s_set_arg = metal.sel("setArgument:atIndex:\0"); _wrt.s_invoke = metal.sel("invoke\0"); _wrt.s_get_ret = metal.sel("getReturnValue:\0")
+  _wrt.s_next_ev = metal.sel("nextEventMatchingMask:untilDate:inMode:dequeue:\0")
+  _wrt.s_send_ev = metal.sel("sendEvent:\0"); _wrt.s_ev_type = metal.sel("type\0"); _wrt.s_ev_loc = metal.sel("locationInWindow\0")
+  _wrt.s_rep = metal.sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0")
   _wrt.ok = true; true
 
 _blit_msl() str.Buf uses alloc:
@@ -132,25 +100,25 @@ _blit_msl() str.Buf uses alloc:
 
 _make_blit_pipe(dev, src_ptr uint) uint uses mem:
  err uint = 0
- lib = _m3(dev, _sel("newLibraryWithSource:options:error:\0".ptr), _ns_cstr(src_ptr), 0, &err as uint)
+ lib = metal.msg3(dev, metal.sel("newLibraryWithSource:options:error:\0"), metal.ns_str(src_ptr), 0, &err as uint)
  if lib == 0: return 0
- vs = _m1(lib, _sel("newFunctionWithName:\0".ptr), _ns_cstr("blit_vs\0".ptr as uint))
- fs = _m1(lib, _sel("newFunctionWithName:\0".ptr), _ns_cstr("blit_fs\0".ptr as uint))
- _rel(lib)
- if vs == 0 || fs == 0 { _rel(vs); _rel(fs); return 0 }
- pd = _m0(_m0(_cls("MTLRenderPipelineDescriptor\0".ptr), _wrt.s_alloc), _wrt.s_init)
- if pd == 0 { _rel(vs); _rel(fs); return 0 }
- _ = _m1(pd, _sel("setVertexFunction:\0".ptr), vs); _ = _m1(pd, _sel("setFragmentFunction:\0".ptr), fs)
- att0 = _m1(_m0(pd, _sel("colorAttachments\0".ptr)), _sel("objectAtIndexedSubscript:\0".ptr), 0)
- _ = _m1(att0, _sel("setPixelFormat:\0".ptr), _FMT_BGRA8)
- pipe = _m2(dev, _sel("newRenderPipelineStateWithDescriptor:error:\0".ptr), pd, &err as uint)
- _rel(pd); _rel(vs); _rel(fs); pipe
+ vs = metal.msg1(lib, metal.sel("newFunctionWithName:\0"), metal.ns_str("blit_vs\0".ptr as uint))
+ fs = metal.msg1(lib, metal.sel("newFunctionWithName:\0"), metal.ns_str("blit_fs\0".ptr as uint))
+ metal.release(lib)
+ if vs == 0 || fs == 0 { metal.release(vs); metal.release(fs); return 0 }
+ pd = metal.msg0(metal.msg0(metal.cls("MTLRenderPipelineDescriptor\0"), _wrt.s_alloc), _wrt.s_init)
+ if pd == 0 { metal.release(vs); metal.release(fs); return 0 }
+ _ = metal.msg1(pd, metal.sel("setVertexFunction:\0"), vs); _ = metal.msg1(pd, metal.sel("setFragmentFunction:\0"), fs)
+ att0 = metal.msg1(metal.msg0(pd, metal.sel("colorAttachments\0")), metal.sel("objectAtIndexedSubscript:\0"), 0)
+ _ = metal.msg1(att0, metal.sel("setPixelFormat:\0"), _FMT_BGRA8)
+ pipe = metal.msg2(dev, metal.sel("newRenderPipelineStateWithDescriptor:error:\0"), pd, &err as uint)
+ metal.release(pd); metal.release(vs); metal.release(fs); pipe
 
 _make_rgba_tex(dev, w, h uint) uint uses mem:
- td = _m4(_cls("MTLTextureDescriptor\0".ptr), _sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:\0".ptr), _FMT_RGBA8, w, h, 0)
+ td = metal.msg4(metal.cls("MTLTextureDescriptor\0"), metal.sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:\0"), _FMT_RGBA8, w, h, 0)
  if td == 0: return 0
- _ = _m1(td, _sel("setUsage:\0".ptr), 1); _ = _m1(td, _sel("setStorageMode:\0".ptr), 0)
- _m1(dev, _sel("newTextureWithDescriptor:\0".ptr), td)
+ _ = metal.msg1(td, metal.sel("setUsage:\0"), 1); _ = metal.msg1(td, metal.sel("setStorageMode:\0"), 0)
+ metal.msg1(dev, metal.sel("newTextureWithDescriptor:\0"), td)
 
 _map_mods(mf uint) word:
  m word = 0
@@ -160,31 +128,27 @@ _map_mods(mf uint) word:
  if (mf & (1 << 20)) != 0: m |= MOD_CMD
  m
 
-_fill_zeros(v *vec.Vec<byte>, n uint) uses alloc:
- v.clear(); zeros byte[256]; rem = n
- while rem > 0 { k = if rem > 256: 256 else: rem; v.extend_slice(zeros[..k]); rem -= k }
-
 _wants_headless() bool uses io { v = os.env_or("QQ_WINDOW_HEADLESS", ""); v == "1" || v == "true" || v == "TRUE" }
 _gpu_render(m *metal.MetalCtx, dl const *gfx.DrawList, bg word, px *vec.Vec<byte>) bool uses alloc io { m.render_dl(dl, bg, px.as_slice()) !_: return false; true }
 
 _blit_native(layer, tex, q, pipe, rpd, w, h uint, rgba []byte) uses io:
  if layer == 0 || tex == 0 || q == 0 || pipe == 0 || rpd == 0 || rgba.len < w * h * 4: return
  trust:
-  pool = _push()
-  reg = _MtlRegion{ox = 0, oy = 0, oz = 0, w = w, h = h, d = 1}
-  _rep_reg(tex, &reg as uint, rgba.ptr as uint, w * 4)
-  drw = _m0(layer, _sel("nextDrawable\0".ptr))
+  pool = metal.pool_push()
+  reg = metal.MtlRegion{=w, =h, d = 1}
+  metal.msg4v(tex, _wrt.s_rep, &reg as uint, 0, rgba.ptr as uint, w * 4)
+  drw = metal.msg0(layer, metal.sel("nextDrawable\0"))
   if drw != 0:
-   dtex = _m0(drw, _sel("texture\0".ptr)); cb = _m0(q, _sel("commandBuffer\0".ptr))
+   dtex = metal.msg0(drw, metal.sel("texture\0")); cb = metal.msg0(q, metal.sel("commandBuffer\0"))
    if dtex != 0 && cb != 0:
-    att0 = _m1(_m0(rpd, _sel("colorAttachments\0".ptr)), _sel("objectAtIndexedSubscript:\0".ptr), 0)
-    _ = _m1(att0, _sel("setTexture:\0".ptr), dtex)
-    enc = _m1(cb, _sel("renderCommandEncoderWithDescriptor:\0".ptr), rpd)
+    att0 = metal.msg1(metal.msg0(rpd, metal.sel("colorAttachments\0")), metal.sel("objectAtIndexedSubscript:\0"), 0)
+    _ = metal.msg1(att0, metal.sel("setTexture:\0"), dtex)
+    enc = metal.msg1(cb, metal.sel("renderCommandEncoderWithDescriptor:\0"), rpd)
     if enc != 0:
-     _ = _m1(enc, _sel("setRenderPipelineState:\0".ptr), pipe); _ = _m2(enc, _sel("setFragmentTexture:atIndex:\0".ptr), tex, 0)
-     _ = _m3(enc, _sel("drawPrimitives:vertexStart:vertexCount:\0".ptr), 3, 0, 3); _ = _m0(enc, _sel("endEncoding\0".ptr))
-     _ = _m1(cb, _sel("presentDrawable:\0".ptr), drw); _ = _m0(cb, _sel("commit\0".ptr))
-  _pop(pool)
+     _ = metal.msg1(enc, metal.sel("setRenderPipelineState:\0"), pipe); _ = metal.msg2(enc, metal.sel("setFragmentTexture:atIndex:\0"), tex, 0)
+     _ = metal.msg3(enc, metal.sel("drawPrimitives:vertexStart:vertexCount:\0"), 3, 0, 3); _ = metal.msg0(enc, metal.sel("endEncoding\0"))
+     _ = metal.msg1(cb, metal.sel("presentDrawable:\0"), drw); _ = metal.msg0(cb, metal.sel("commit\0"))
+  metal.pool_pop(pool)
 
 /// Returns `true` if macOS AppKit, QuartzCore, and Metal frameworks are loadable.
 available() bool uses io: _ensure_rt()
@@ -192,82 +156,82 @@ available() bool uses io: _ensure_rt()
 /// Headless-safe probe verifying AppKit classes, `CAMetalLayer`, BGRA8 blit pipeline, and ARM64 `NSInvocation` ABI.
 appkit_probe() bool uses alloc io:
  if !_ensure_rt(): return false
- use bsrc = _blit_msl()
+ bsrc = _blit_msl()
  trust:
-  pool = _push(); ok = false
-  c_ok = _cls("NSApplication\0".ptr) != 0 && _cls("NSWindow\0".ptr) != 0 && _cls("NSView\0".ptr) != 0 && _cls("NSEvent\0".ptr) != 0 && _cls("NSPasteboard\0".ptr) != 0 && _cls("NSInvocation\0".ptr) != 0 && _cls("CAMetalLayer\0".ptr) != 0 && _wrt.k_rl_mode != 0 && _wrt.k_pb_str != 0
+  pool = metal.pool_push(); ok = false
+  c_ok = metal.cls("NSApplication\0") != 0 && metal.cls("NSWindow\0") != 0 && metal.cls("NSView\0") != 0 && metal.cls("NSEvent\0") != 0 && metal.cls("NSPasteboard\0") != 0 && metal.cls("NSInvocation\0") != 0 && metal.cls("CAMetalLayer\0") != 0 && _wrt.k_rl_mode != 0 && _wrt.k_pb_str != 0
   if c_ok:
-   dev = _create_dev(); layer = _m0(_m0(_cls("CAMetalLayer\0".ptr), _wrt.s_alloc), _wrt.s_init)
+   dev = metal.default_dev(); layer = metal.msg0(metal.msg0(metal.cls("CAMetalLayer\0"), _wrt.s_alloc), _wrt.s_init)
    pipe = if dev != 0: _make_blit_pipe(dev, bsrc.ptr as uint) else: 0
-   pb = _m0(_cls("NSPasteboard\0".ptr), _sel("generalPasteboard\0".ptr))
+   pb = metal.msg0(metal.cls("NSPasteboard\0"), metal.sel("generalPasteboard\0"))
    if dev != 0 && layer != 0 && pipe != 0 && pb != 0:
-    _ = _m1(layer, _sel("setDevice:\0".ptr), dev); _ = _m1(layer, _sel("setPixelFormat:\0".ptr), _FMT_BGRA8)
+    _ = metal.msg1(layer, metal.sel("setDevice:\0"), dev); _ = metal.msg1(layer, metal.sel("setPixelFormat:\0"), _FMT_BGRA8)
     in_sz = _CGSize{w = 320.0, h = 240.0}; out_sz = _CGSize{}
     in_rc = _CGRect{x = 4.0, y = 8.0, w = 320.0, h = 240.0}; out_rc = _CGRect{}
     sc_in f64 = 2.0; sc_out f64 = 0.0
-    s1 = _inv_set1(layer, _sel("setDrawableSize:\0".ptr), &in_sz as uint) && _inv_get(layer, _sel("drawableSize\0".ptr), &out_sz as uint)
-    s2 = _inv_set1(layer, _sel("setBounds:\0".ptr), &in_rc as uint) && _inv_get(layer, _sel("bounds\0".ptr), &out_rc as uint)
-    s3 = _inv_set1(layer, _sel("setContentsScale:\0".ptr), &sc_in as uint) && _inv_get(layer, _sel("contentsScale\0".ptr), &sc_out as uint)
+    s1 = _inv_set1(layer, metal.sel("setDrawableSize:\0"), &in_sz as uint) && _inv_get(layer, metal.sel("drawableSize\0"), &out_sz as uint)
+    s2 = _inv_set1(layer, metal.sel("setBounds:\0"), &in_rc as uint) && _inv_get(layer, metal.sel("bounds\0"), &out_rc as uint)
+    s3 = _inv_set1(layer, metal.sel("setContentsScale:\0"), &sc_in as uint) && _inv_get(layer, metal.sel("contentsScale\0"), &sc_out as uint)
     ok = s1 && s2 && s3 && out_sz.w == 320.0 && out_sz.h == 240.0 && out_rc.x == 4.0 && out_rc.y == 8.0 && out_rc.w == 320.0 && out_rc.h == 240.0 && sc_out == 2.0
-   _rel(pipe); _rel(layer); _rel(dev)
-  _pop(pool); ok
+   metal.release(pipe); metal.release(layer); metal.release(dev)
+  metal.pool_pop(pool); ok
 
 Window._release_native() uses io:
  trust:
   if !_wrt.ok: return
-  pool = _push()
-  if _nswin != 0 { _ = _m0(_nswin, _sel("close\0".ptr)); _rel(_nswin); _nswin = 0 }
-  _rel(_layer); _layer = 0; _rel(_bl_rpd); _bl_rpd = 0; _rel(_bl_tex); _bl_tex = 0
-  _rel(_bl_pipe); _bl_pipe = 0; _rel(_bl_queue); _bl_queue = 0; _rel(_bl_dev); _bl_dev = 0
-  _pop(pool)
+  pool = metal.pool_push()
+  if _nswin != 0 { _ = metal.msg0(_nswin, metal.sel("close\0")); metal.release(_nswin); _nswin = 0 }
+  metal.release(_layer); _layer = 0; metal.release(_bl_rpd); _bl_rpd = 0; metal.release(_bl_tex); _bl_tex = 0
+  metal.release(_bl_pipe); _bl_pipe = 0; metal.release(_bl_queue); _bl_queue = 0; metal.release(_bl_dev); _bl_dev = 0
+  metal.pool_pop(pool)
 
 Window._sync_native_layer(recreate_tex bool) uses io:
  if _headless || _layer == 0 || _bl_dev == 0: return
  trust:
-  pool = _push(); sc = _scale as f64; sz = _CGSize{w = (w as f64) * sc, h = (h as f64) * sc}
-  _ = _inv_set1(_layer, _sel("setContentsScale:\0".ptr), &sc as uint)
-  _ = _inv_set1(_layer, _sel("setDrawableSize:\0".ptr), &sz as uint)
-  if recreate_tex { ntex = _make_rgba_tex(_bl_dev, w, h); if ntex != 0 { _rel(_bl_tex); _bl_tex = ntex } }
-  _pop(pool)
+  pool = metal.pool_push(); sc = _scale as f64; sz = _CGSize{w = (w as f64) * sc, h = (h as f64) * sc}
+  _ = _inv_set1(_layer, metal.sel("setContentsScale:\0"), &sc as uint)
+  _ = _inv_set1(_layer, metal.sel("setDrawableSize:\0"), &sz as uint)
+  if recreate_tex { ntex = _make_rgba_tex(_bl_dev, w, h); if ntex != 0 { metal.release(_bl_tex); _bl_tex = ntex } }
+  metal.pool_pop(pool)
 
 Window._init_native(title str) bool uses alloc io:
- use tbuf = str.buf_with_cap(title.len + 1); tbuf.push(title); tbuf.push_byte(0)
- use bsrc = _blit_msl()
+ tbuf = str.buf_with_cap(title.len + 1); tbuf.push(title); tbuf.push_byte(0)
+ bsrc = _blit_msl()
  trust:
-  pool = _push(); good = false
-  app = _m0(_cls("NSApplication\0".ptr), _sel("sharedApplication\0".ptr))
+  pool = metal.pool_push(); good = false
+  app = metal.msg0(metal.cls("NSApplication\0"), metal.sel("sharedApplication\0"))
   if app != 0:
-   if !_wrt.app_ready { _ = _m1(app, _sel("setActivationPolicy:\0".ptr), 0); _ = _m0(app, _sel("finishLaunching\0".ptr)); _ = _m1(app, _sel("activateIgnoringOtherApps:\0".ptr), 1); _wrt.app_ready = true }
-   raw = _m0(_cls("NSWindow\0".ptr), _wrt.s_alloc)
-   inv = _inv_begin(raw, _sel("initWithContentRect:styleMask:backing:defer:\0".ptr))
+   if !_wrt.app_ready { _ = metal.msg1(app, metal.sel("setActivationPolicy:\0"), 0); _ = metal.msg0(app, metal.sel("finishLaunching\0")); _ = metal.msg1(app, metal.sel("activateIgnoringOtherApps:\0"), 1); _wrt.app_ready = true }
+   raw = metal.msg0(metal.cls("NSWindow\0"), _wrt.s_alloc)
+   inv = _inv_begin(raw, metal.sel("initWithContentRect:styleMask:backing:defer:\0"))
    win_id uint = 0
    if inv != 0:
     rc = _CGRect{x = 120.0, y = 120.0, w = w as f64, h = h as f64}; st = _STYLE_WIN; bk uint = 2; df byte = 0
-    _ = _m2(inv, _wrt.s_set_arg, &rc as uint, 2); _ = _m2(inv, _wrt.s_set_arg, &st as uint, 3)
-    _ = _m2(inv, _wrt.s_set_arg, &bk as uint, 4); _ = _m2(inv, _wrt.s_set_arg, &df as uint, 5)
-    _ = _m0(inv, _wrt.s_invoke); _ = _m1(inv, _wrt.s_get_ret, &win_id as uint)
-   else: _rel(raw)
-   dev = _create_dev(); layer = _m0(_m0(_cls("CAMetalLayer\0".ptr), _wrt.s_alloc), _wrt.s_init)
-   q = if dev != 0: _m0(dev, _sel("newCommandQueue\0".ptr)) else: 0
+    _ = metal.msg2(inv, _wrt.s_set_arg, &rc as uint, 2); _ = metal.msg2(inv, _wrt.s_set_arg, &st as uint, 3)
+    _ = metal.msg2(inv, _wrt.s_set_arg, &bk as uint, 4); _ = metal.msg2(inv, _wrt.s_set_arg, &df as uint, 5)
+    _ = metal.msg0(inv, _wrt.s_invoke); _ = metal.msg1(inv, _wrt.s_get_ret, &win_id as uint)
+   else: metal.release(raw)
+   dev = metal.default_dev(); layer = metal.msg0(metal.msg0(metal.cls("CAMetalLayer\0"), _wrt.s_alloc), _wrt.s_init)
+   q = if dev != 0: metal.msg0(dev, metal.sel("newCommandQueue\0")) else: 0
    pipe = if dev != 0: _make_blit_pipe(dev, bsrc.ptr as uint) else: 0
-   rpd = _m0(_m0(_cls("MTLRenderPassDescriptor\0".ptr), _wrt.s_alloc), _wrt.s_init)
+   rpd = metal.msg0(metal.msg0(metal.cls("MTLRenderPassDescriptor\0"), _wrt.s_alloc), _wrt.s_init)
    if win_id != 0 && dev != 0 && layer != 0 && q != 0 && pipe != 0 && rpd != 0:
-    _ = _m1(win_id, _sel("setTitle:\0".ptr), _ns_cstr(tbuf.ptr as uint))
-    _ = _m1(win_id, _sel("setReleasedWhenClosed:\0".ptr), 0); _ = _m1(win_id, _sel("setAcceptsMouseMovedEvents:\0".ptr), 1)
-    _ = _m1(layer, _sel("setDevice:\0".ptr), dev); _ = _m1(layer, _sel("setPixelFormat:\0".ptr), _FMT_BGRA8); _ = _m1(layer, _sel("setFramebufferOnly:\0".ptr), 1)
-    cv = _m0(win_id, _sel("contentView\0".ptr))
-    if cv != 0 { _ = _m1(cv, _sel("setLayer:\0".ptr), layer); _ = _m1(cv, _sel("setWantsLayer:\0".ptr), 1) }
-    sc f64 = 1.0; _ = _inv_get(win_id, _sel("backingScaleFactor\0".ptr), &sc as uint)
+    _ = metal.msg1(win_id, metal.sel("setTitle:\0"), metal.ns_str(tbuf.ptr as uint))
+    _ = metal.msg1(win_id, metal.sel("setReleasedWhenClosed:\0"), 0); _ = metal.msg1(win_id, metal.sel("setAcceptsMouseMovedEvents:\0"), 1)
+    _ = metal.msg1(layer, metal.sel("setDevice:\0"), dev); _ = metal.msg1(layer, metal.sel("setPixelFormat:\0"), _FMT_BGRA8); _ = metal.msg1(layer, metal.sel("setFramebufferOnly:\0"), 1)
+    cv = metal.msg0(win_id, metal.sel("contentView\0"))
+    if cv != 0 { _ = metal.msg1(cv, metal.sel("setLayer:\0"), layer); _ = metal.msg1(cv, metal.sel("setWantsLayer:\0"), 1) }
+    sc f64 = 1.0; _ = _inv_get(win_id, metal.sel("backingScaleFactor\0"), &sc as uint)
     if sc < 0.5 || sc > 8.0: sc = 1.0
     _scale = sc as f32
-    att0 = _m1(_m0(rpd, _sel("colorAttachments\0".ptr)), _sel("objectAtIndexedSubscript:\0".ptr), 0)
-    _ = _m1(att0, _sel("setLoadAction:\0".ptr), 0); _ = _m1(att0, _sel("setStoreAction:\0".ptr), 1)
-    _ = _m1(win_id, _sel("makeKeyAndOrderFront:\0".ptr), 0)
+    att0 = metal.msg1(metal.msg0(rpd, metal.sel("colorAttachments\0")), metal.sel("objectAtIndexedSubscript:\0"), 0)
+    _ = metal.msg1(att0, metal.sel("setLoadAction:\0"), 0); _ = metal.msg1(att0, metal.sel("setStoreAction:\0"), 1)
+    _ = metal.msg1(win_id, metal.sel("makeKeyAndOrderFront:\0"), 0)
     _app = app; _nswin = win_id; _layer = layer; _bl_dev = dev; _bl_queue = q; _bl_pipe = pipe; _bl_rpd = rpd; good = true
    else:
-    if win_id != 0 { _ = _m0(win_id, _sel("close\0".ptr)); _rel(win_id) }
-    _rel(layer); _rel(rpd); _rel(pipe); _rel(q); _rel(dev)
-  _pop(pool); good
+    if win_id != 0 { _ = metal.msg0(win_id, metal.sel("close\0")); metal.release(win_id) }
+    metal.release(layer); metal.release(rpd); metal.release(pipe); metal.release(q); metal.release(dev)
+  metal.pool_pop(pool); good
 
 Window._sync_buffers() uses alloc io:
  if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM: return
@@ -278,7 +242,7 @@ Window._sync_buffers() uses alloc io:
   if _use_gpu && metal.available():
    _metal.close(); _metal = metal.init(w, h) !_: { _metal_ok = false; metal.MetalCtx{} }
    _metal_ok = _metal.w == w && _metal.h == h
-   if _metal_ok: _fill_zeros(&_px, w * h * 4)
+   if _metal_ok { _px.close(); _px = vec.zeros<byte>(w * h * 4) }
   else: _metal_ok = false
   if !_metal_ok { _fb.close(); _fb = gfx.fb_new(w, h) }
  _sync_native_layer(dim_chg)
@@ -287,7 +251,7 @@ Window._sync_buffers() uses alloc io:
 open_headless(title str, w, h uint, use_gpu bool = true) Window!WinErr uses alloc io:
  _ = title
  if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM: fail bad_size
- win = Window{=w =h _scale = 1.0, _headless = true, _use_gpu = use_gpu, _px = vec.new<byte>(), _clip = str.buf_new()}
+ win = Window{=w, =h, _scale = 1.0, _headless = true, _use_gpu = use_gpu}
  win._sync_buffers(); win
 
 /// Opens a native macOS AppKit + `CAMetalLayer` window (or headless when `QQ_WINDOW_HEADLESS=1`).
@@ -295,8 +259,8 @@ open(title str, w, h uint, use_gpu bool = true) Window!WinErr uses alloc io:
  if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM: fail bad_size
  if _wants_headless(): return open_headless(title, w, h, use_gpu)?
  if !_ensure_rt(): fail no_backend
- win = Window{=w =h _scale = 1.0, _headless = false, _use_gpu = use_gpu, _px = vec.new<byte>(), _clip = str.buf_new()}
- if !win._init_native(title) { win.close(); fail create_failed }
+ win = Window{=w, =h, _scale = 1.0, _use_gpu = use_gpu}
+ if !win._init_native(title): fail create_failed
  win._sync_buffers(); win
 
 /// Deterministically releases all AppKit, QuartzCore, Metal, and CPU resources.
@@ -319,8 +283,8 @@ Window.device_name() str.Buf uses alloc io { if _metal_ok: return _metal.device_
 /// Updates the native window title (no-op in headless mode).
 Window.set_title(title str) uses alloc io:
  if _headless || _nswin == 0: return
- use tbuf = str.buf_with_cap(title.len + 1); tbuf.push(title); tbuf.push_byte(0)
- trust { pool = _push(); _ = _m1(_nswin, _sel("setTitle:\0".ptr), _ns_cstr(tbuf.ptr as uint)); _pop(pool) }
+ tbuf = str.buf_with_cap(title.len + 1); tbuf.push(title); tbuf.push_byte(0)
+ trust { pool = metal.pool_push(); _ = metal.msg1(_nswin, metal.sel("setTitle:\0"), metal.ns_str(tbuf.ptr as uint)); metal.pool_pop(pool) }
 
 Window.inject_pointer(mx, my f32, down bool) { _pend.mx = mx; _pend.my = my; _pend.down = down; _has_ptr = true; if down && !_last_inj_down { _pend.pressed = true }; if !down && _last_inj_down { _pend.released = true }; _last_inj_down = down }
 Window.inject_click(mx, my f32) { inject_pointer(mx, my, true); inject_pointer(mx, my, false) }
@@ -333,11 +297,11 @@ Window.inject_resize(nw, nh uint) { if nw > 0 && nh > 0 && nw <= _MAX_DIM && nh 
 Window._pump_native() uses io:
  trust:
   if _app == 0 || _nswin == 0 || !_wrt.ok: return
-  pool = _push()
+  pool = metal.pool_push()
   while true:
-   ev = _m4(_app, _wrt.s_next_ev, _EVENT_MASK_ANY, 0, _wrt.k_rl_mode, 1)
+   ev = metal.msg4(_app, _wrt.s_next_ev, _EVENT_MASK_ANY, 0, _wrt.k_rl_mode, 1)
    if ev == 0: break
-   et = _m0(ev, _wrt.s_ev_type); forward = true
+   et = metal.msg0(ev, _wrt.s_ev_type); forward = true
    if et in 1, 2, 3, 4, 5, 6, 7:
     pt = _CGPoint{}
     if _inv_get(ev, _wrt.s_ev_loc, &pt as uint) { _ev.mx = pt.x as f32; _ev.my = (h as f32) - (pt.y as f32) }
@@ -346,33 +310,33 @@ Window._pump_native() uses io:
     elif et == 3 { _ev.right_down = true; _ev.right_pressed = true }
     elif et == 4 { _ev.right_down = false; _ev.right_released = true }
    elif et == 10:
-    _ev.key_down = (_m0(ev, _sel("keyCode\0".ptr)) & 0xffff) as word
-    _ev.mods = _map_mods(_m0(ev, _sel("modifierFlags\0".ptr)))
-    ns = _m0(ev, _sel("characters\0".ptr))
+    _ev.key_down = (metal.msg0(ev, metal.sel("keyCode\0")) & 0xffff) as word
+    _ev.mods = _map_mods(metal.msg0(ev, metal.sel("modifierFlags\0")))
+    ns = metal.msg0(ev, metal.sel("characters\0"))
     if ns != 0:
-     cs = _m0(ns, _wrt.s_utf8) as const *byte
+     cs = metal.msg0(ns, _wrt.s_utf8) as const *byte
      if (cs as uint) != 0 && cs[0] >= 32 && !(cs[0] == 0xef && cs[1] >= 0x9c && cs[1] <= 0x9f):
       n uint = 0
       while n < 64 && cs[n] != 0 && _ev.text_len < 64 { _ev.text[_ev.text_len] = cs[n]; _ev.text_len++; n++ }
     if (_ev.mods & MOD_CMD) == 0: forward = false
-   elif et == 11 { _ev.key_up = (_m0(ev, _sel("keyCode\0".ptr)) & 0xffff) as word; _ev.mods = _map_mods(_m0(ev, _sel("modifierFlags\0".ptr))); forward = false }
-   elif et == 12: _ev.mods = _map_mods(_m0(ev, _sel("modifierFlags\0".ptr)))
+   elif et == 11 { _ev.key_up = (metal.msg0(ev, metal.sel("keyCode\0")) & 0xffff) as word; _ev.mods = _map_mods(metal.msg0(ev, metal.sel("modifierFlags\0"))); forward = false }
+   elif et == 12: _ev.mods = _map_mods(metal.msg0(ev, metal.sel("modifierFlags\0")))
    elif et == 22:
     sdx f64 = 0.0; sdy f64 = 0.0
-    if _inv_get(ev, _sel("scrollingDeltaX\0".ptr), &sdx as uint): _ev.scroll_dx += sdx as f32
-    if _inv_get(ev, _sel("scrollingDeltaY\0".ptr), &sdy as uint): _ev.scroll_dy += sdy as f32
-   if forward: _ = _m1(_app, _wrt.s_send_ev, ev)
-  _ = _m0(_app, _sel("updateWindows\0".ptr))
-  vis = _m0(_nswin, _sel("isVisible\0".ptr)) & 0xff; mini = _m0(_nswin, _sel("isMiniaturized\0".ptr)) & 0xff
+    if _inv_get(ev, metal.sel("scrollingDeltaX\0"), &sdx as uint): _ev.scroll_dx += sdx as f32
+    if _inv_get(ev, metal.sel("scrollingDeltaY\0"), &sdy as uint): _ev.scroll_dy += sdy as f32
+   if forward: _ = metal.msg1(_app, _wrt.s_send_ev, ev)
+  _ = metal.msg0(_app, metal.sel("updateWindows\0"))
+  vis = metal.msg0(_nswin, metal.sel("isVisible\0")) & 0xff; mini = metal.msg0(_nswin, metal.sel("isMiniaturized\0")) & 0xff
   if vis == 0 && mini == 0 { _closed = true; _ev.closed = true }
   else:
-   cv = _m0(_nswin, _sel("contentView\0".ptr)); rc = _CGRect{}
-   if cv != 0 && _inv_get(cv, _sel("bounds\0".ptr), &rc as uint) && rc.w >= 1.0 && rc.h >= 1.0:
+   cv = metal.msg0(_nswin, metal.sel("contentView\0")); rc = _CGRect{}
+   if cv != 0 && _inv_get(cv, metal.sel("bounds\0"), &rc as uint) && rc.w >= 1.0 && rc.h >= 1.0:
     nw = rc.w as uint; nh = rc.h as uint
     if nw <= _MAX_DIM && nh <= _MAX_DIM && (nw != w || nh != h) { w = nw; h = nh; _ev.resized = true }
    sc f64 = 0.0
-   if _inv_get(_nswin, _sel("backingScaleFactor\0".ptr), &sc as uint) && sc >= 0.5 && sc <= 8.0: _scale = sc as f32
-  _pop(pool)
+   if _inv_get(_nswin, metal.sel("backingScaleFactor\0"), &sc as uint) && sc >= 0.5 && sc <= 8.0: _scale = sc as f32
+  metal.pool_pop(pool)
 
 /// Pumps OS or synthetic events for the next frame; returns `false` once closed.
 Window.running() bool uses io:
@@ -411,7 +375,7 @@ Window.present(dl const *gfx.DrawList, clear_rgba word = _DEFAULT_BG) uses alloc
 Window.present_rgba(rgba []byte) uses alloc io:
  _sync_buffers(); need = w * h * 4
  if rgba.len < need: return
- if _px.len != need: _fill_zeros(&_px, need)
+ if _px.len != need { _px.close(); _px = vec.zeros<byte>(need) }
  px = _px.as_slice(); _ = bytes.copy_slice(px, rgba[..need]); crc = bytes.crc32_bytes(px)
  if !_headless: _blit_native(_layer, _bl_tex, _bl_queue, _bl_pipe, _bl_rpd, w, h, px)
  _last_raw = true; _last_crc = crc; _frames++
@@ -425,22 +389,22 @@ Window.clipboard_get() str.Buf uses alloc io:
  if _headless { out.push(_clip.as_str()); return out }
  trust:
   if !_wrt.ok: return out
-  pool = _push(); pb = _m0(_cls("NSPasteboard\0".ptr), _sel("generalPasteboard\0".ptr))
-  ns = if pb != 0: _m1(pb, _sel("stringForType:\0".ptr), _wrt.k_pb_str) else: 0
+  pool = metal.pool_push(); pb = metal.msg0(metal.cls("NSPasteboard\0"), metal.sel("generalPasteboard\0"))
+  ns = if pb != 0: metal.msg1(pb, metal.sel("stringForType:\0"), _wrt.k_pb_str) else: 0
   if ns != 0:
-   cs = _m0(ns, _wrt.s_utf8) as const *byte
+   cs = metal.msg0(ns, _wrt.s_utf8) as const *byte
    if (cs as uint) != 0 { n uint = 0; while cs[n] != 0 && n < 65536 { out.push_byte(cs[n]); n++ } }
-  _pop(pool); out
+  metal.pool_pop(pool); out
 
 /// Writes UTF-8 text to the clipboard (in-memory in headless mode, `NSPasteboard` on desktop).
 Window.clipboard_set(s str) bool uses alloc io:
  if _headless { _clip.clear(); _clip.push(s); return true }
- use tmp = str.buf_with_cap(s.len + 1); tmp.push(s); tmp.push_byte(0)
+ tmp = str.buf_with_cap(s.len + 1); tmp.push(s); tmp.push_byte(0)
  trust:
   if !_wrt.ok: return false
-  pool = _push(); ok = false; pb = _m0(_cls("NSPasteboard\0".ptr), _sel("generalPasteboard\0".ptr))
-  if pb != 0 { _ = _m0(pb, _sel("clearContents\0".ptr)); ok = (_m2(pb, _sel("setString:forType:\0".ptr), _ns_cstr(tmp.ptr as uint), _wrt.k_pb_str) & 0xff) != 0 }
-  _pop(pool); ok
+  pool = metal.pool_push(); ok = false; pb = metal.msg0(metal.cls("NSPasteboard\0"), metal.sel("generalPasteboard\0"))
+  if pb != 0 { _ = metal.msg0(pb, metal.sel("clearContents\0")); ok = (metal.msg2(pb, metal.sel("setString:forType:\0"), metal.ns_str(tmp.ptr as uint), _wrt.k_pb_str) & 0xff) != 0 }
+  metal.pool_pop(pool); ok
 
 test "window appkit, CAMetalLayer, blit pipeline, and NSInvocation geometry ABI probe":
  assert(available() && appkit_probe())
@@ -449,18 +413,18 @@ test "window headless lifecycle, synthetic events, clipboard, resize, and GPU/CP
  bad = false
  _ = open_headless("bad", 0, 16) !bad_size { bad = true; Window{} } !_: Window{}
  assert(bad)
- use win = open_headless("Probe", 64, 48, true)?
+ win = open_headless("Probe", 64, 48, true)?
  assert(win.is_headless() && win.width() == 64.0 && win.height() == 48.0 && win.scale() == 1.0 && win.uses_gpu())
- use dname = win.device_name()
+ dname = win.device_name()
  assert(dname.len > 0 && win.clipboard_set("hello-qq"))
- use cb = win.clipboard_get(); assert(cb.as_str() == "hello-qq")
+ cb = win.clipboard_get(); assert(cb.as_str() == "hello-qq")
  win.inject_pointer(12.0, 18.0, true); win.inject_scroll(1.5, -2.0)
  win.inject_key(KEY_SPACE, true, MOD_SHIFT); win.inject_text("ok")
  assert(win.running())
  inp = win.input(); ev = win.events()
  assert(inp.mx == 12.0 && inp.my == 18.0 && inp.down && inp.pressed && !inp.released && inp.key == KEY_SPACE)
  assert(ev.scroll_dx == 1.5 && ev.scroll_dy == -2.0 && ev.mods == MOD_SHIFT && ev.text_str() == "ok")
- use dl = gfx.draw_list_new(16)
+ dl = gfx.draw_list_new(16)
  dl.rrect(4.0, 4.0, 56.0, 40.0, 4.0, gfx.rgb(40, 80, 160), gfx.rgb(220, 230, 255), 1.0)
  dl.text(10.0, 16.0, "WIN", gfx.rgb(240, 244, 255), 1.0)
  win.present(&dl); crc1 = win.last_frame_crc()
@@ -468,7 +432,7 @@ test "window headless lifecycle, synthetic events, clipboard, resize, and GPU/CP
  win.inject_pointer(24.0, 20.0, false); win.inject_resize(80, 60)
  assert(win.running() && !win.input().down && win.input().released && win.events().resized && win.width() == 80.0 && win.height() == 60.0)
  win.present(&dl); assert(win.readback_rgba().len == 80 * 60 * 4 && win.last_frame_crc() != crc1)
- use cpu_win = open_headless("CPU", 80, 60, false)?
+ cpu_win = open_headless("CPU", 80, 60, false)?
  assert(!cpu_win.uses_gpu()); cpu_win.present(&dl)
  gp = win.readback_rgba(); cp = cpu_win.readback_rgba()
  assert(gp.len == cp.len && gp[0] == cp[0] && gp[1] == cp[1] && gp[2] == cp[2])

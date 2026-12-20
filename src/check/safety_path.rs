@@ -1,0 +1,146 @@
+//! Resolve close paths at the binding site so a later shadow cannot retarget a `with`.
+use super::{collect::Checker, safety_state::*, *};
+
+#[derive(Clone)]
+pub(super) struct BoundPlace {
+    pub vid: VarId,
+    pub path: String,
+    dynamic: bool,
+}
+
+impl Checker<'_> {
+    fn inline_record(&self, ty: TyId) -> bool {
+        matches!(self.types.get(ty), Ty::Struct(s) if !self.types.structs[s.0 as usize].packed)
+    }
+
+    fn pointee_owner(&self, sc: &mut SCtx, name: &str) -> Option<VarId> {
+        if sc.in_trust || sc.defer_base != 0 { return None; }
+        sc.auto.ptr_writes += 1;
+        sc.auto.pointees.get(&sc.lookup(name)?).copied()
+    }
+
+    // Only fresh address bindings can prove the pointee. Rebinding a pointer
+    // or taking its address retires the proof, even on a conditional path.
+    pub(super) fn projected_root(&self, arena: &Arena, mut id: ExprId, sc: &mut SCtx) -> Option<VarId> {
+        loop {
+            match self.expr_res.get(&id) {
+                Some(ExprRes::Local(n)) => return sc.lookup(n),
+                Some(ExprRes::WithField(slot, ..)) => return sc.with_roots.get(slot)?.owner,
+                _ => {}
+            }
+            let base = match arena.get_expr(id).0 {
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) => *base,
+                _ => return None,
+            };
+            let ty = self.expr_ty[base.0 as usize];
+            if ty == super::fx::NO_TY { return None; }
+            if let Ty::Ptr { inner, .. } = *self.types.get(ty) {
+                if !matches!(arena.get_expr(id).0, Expr::Deref(_)) && !self.inline_record(inner) { return None; }
+                let ExprRes::Local(n) = self.expr_res.get(&base)? else { return None };
+                return self.pointee_owner(sc, n);
+            }
+            if !matches!(self.types.get(ty), Ty::Array { .. }) && !self.inline_record(ty) { return None; }
+            id = base;
+        }
+    }
+
+    // A by-value `with` holds a copy. Only a pointer can designate an existing
+    // owner. Resolve its storage now, before a shadow can change name lookup.
+    pub(super) fn with_owner(&self, arena: &Arena, id: ExprId, sc: &mut SCtx) -> (Option<VarId>, bool) {
+        if !self.is_ty(id, |t| matches!(t, Ty::Ptr { inner, .. } if self.inline_record(*inner))) { return (None, false); }
+        if let Expr::AddrOf(base) = arena.get_expr(id).0 {
+            let named = matches!(self.expr_res.get(base), Some(ExprRes::Local(_) | ExprRes::SelfField(..)));
+            return (self.projected_root(arena, *base, sc), named);
+        }
+        let Some(ExprRes::Local(name)) = self.expr_res.get(&id) else { return (None, false) };
+        (self.pointee_owner(sc, name), true)
+    }
+
+    pub(super) fn named_with_base(&self, id: ExprId, sc: &SCtx) -> Option<VarId> {
+        let ExprRes::WithField(slot, ..) = self.expr_res.get(&id)? else { return None };
+        let w = sc.with_roots.get(slot)?;
+        w.named.then_some(w.place.as_ref()?.vid)
+    }
+
+    // A named pointer can refer to a field of another owner. Snapshot that projection
+    // at the with statement, before a local of the same name can shadow the pointer.
+    pub(super) fn with_aliases(&self, arena: &Arena, id: ExprId, place: Option<&BoundPlace>, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &State) -> Vec<(VarId, String)> {
+        let mut aliases = Vec::new();
+        let Some(p) = place else { return aliases };
+        if p.dynamic || !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return aliases; }
+        for (v, _, via) in self.pointer_values(arena, id, sum, sc, st, false) {
+            if v == p.vid { continue; }
+            let dest = (v, via.map_or_else(String::new, |p| p.path.clone()));
+            if !aliases.contains(&dest) { aliases.push(dest); }
+        }
+        aliases
+    }
+
+    pub(super) fn close_with_aliases(&mut self, arena: &Arena, target: ExprId, id: ExprId, close: (ExprId, &str, Span), sc: &mut SCtx, st: &mut State) {
+        let Some(ExprRes::WithField(slot, ..)) = self.expr_res.get(&id) else { return };
+        let Some(w) = sc.with_roots.get(slot) else { return };
+        let Some(p) = &w.place else { return };
+        if w.aliases.is_empty() { return; }
+        let Some((vid, path)) = self.extract_var_path(arena, target, sc) else { return };
+        let Some(suffix) = path.strip_prefix(&p.path) else { return };
+        let (cid, kind, span) = close;
+        let aliases = w.aliases.clone();
+        if aliases.len() > 1 && self.check_close_roots(sc, st, cid, span, aliases.iter().map(|p| p.0)) { return; }
+        for (owner, mut prefix) in aliases {
+            prefix.push_str(suffix);
+            self.close_vid(cid, owner, &prefix, span, sc, st, kind, cid.0 | (1 << 30), Some(vid));
+        }
+    }
+
+    pub(super) fn with_place(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<BoundPlace> {
+        let place = match arena.get_expr(id).0 {
+            Expr::AddrOf(inner) => match arena.get_expr(*inner).0 { Expr::Deref(p) => *p, _ => *inner },
+            _ => id,
+        };
+        self.bound_place(arena, place, sc)
+    }
+
+    fn bound_place(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<BoundPlace> {
+        let (root, segs, dynamic) = self.peel_place_segs(arena, id, false);
+        let (vid, path) = match self.expr_res.get(&root)? {
+            ExprRes::Local(n) => (sc.lookup(n)?, Self::join_segs(segs, None)),
+            ExprRes::SelfField(sid, idx) => (sc.self_vid?, Self::join_segs(segs, Some(&self.types.structs[sid.0 as usize].fields[*idx].name))),
+            ExprRes::WithField(key, sid, idx) => {
+                let p = sc.with_roots.get(key)?.place.as_ref()?;
+                // A dynamic index already collapsed the projection to its containing array.
+                if p.dynamic { return Some(p.clone()); }
+                let name = &self.types.structs[sid.0 as usize].fields[*idx].name;
+                let mut path = p.path.clone();
+                path.push_str(&Self::join_segs(segs, Some(name)));
+                (p.vid, path)
+            }
+            _ => return None,
+        };
+        Some(BoundPlace { vid, path, dynamic })
+    }
+
+    pub(super) fn extract_var_path(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<(VarId, String)> {
+        self.bound_place(arena, id, sc).map(|p| (p.vid, p.path))
+    }
+
+    pub(super) fn check_closed_field(&mut self, arena: &Arena, id: ExprId, sc: &mut SCtx, st: &State) {
+        if !st.closed_paths.is_empty() && let Some((v, path)) = self.extract_var_path(arena, id, sc)
+            && !path.is_empty() && st.is_path_closed(v, &path) {
+            self.emit_e123(sc, id, arena.get_expr(id).1, format!("use of closed field '{}{path}'", sc.name_of(v)));
+        }
+    }
+
+    pub(super) fn read_with_field(&mut self, arena: &Arena, id: ExprId, sc: &mut SCtx, st: &State, projected: bool) -> bool {
+        let Some(ExprRes::WithField(key, ..)) = self.expr_res.get(&id) else { return false };
+        let Some(w) = sc.with_roots.get(key) else { return false };
+        let esc = self.is_escape_expr_ty(id) && (w.is_local_esc || w.vid.is_some_and(|v| st.alias.contains(&v)));
+        if let Some(p) = &w.place {
+            let v = p.vid;
+            let span = arena.get_expr(id).1;
+            if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{}'", sc.name_of(v))); }
+            else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("use of moved owning value '{}'", sc.name_of(v))); }
+            else if !projected { self.check_closed_field(arena, id, sc, st); }
+        }
+        esc
+    }
+}

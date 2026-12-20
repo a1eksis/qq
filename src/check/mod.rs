@@ -30,6 +30,7 @@ mod safety_defer;
 mod safety_expr;
 mod safety_field;
 mod safety_must;
+mod safety_path;
 mod safety_pointer;
 mod safety_stack;
 mod safety_state;

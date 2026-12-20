@@ -259,11 +259,22 @@ ClientHand.start() str.Buf!badtls|badstate|badlen|rand uses alloc io:
  if wire.len<9: fail badtls
  tr.update(wire.as_str()[5..]); state=1; wire
 
-_ee_ok(msg str) bool:
+/// Validates RFC 8446 §4.3.1 `EncryptedExtensions` framing.
+ee_ok(msg str) bool:
  if msg.len<6||msg[0]!=HS_ENC_EXTENSIONS||_u24_be(msg,1)!=msg.len-4||_u16_be(msg,4)!=msg.len-6: return false
- o=6
- while o<msg.len { if msg.len-o<4 { return false }; xn=_u16_be(msg,o+2); o+=4; if xn>msg.len-o { return false }; o+=xn }
- true
+ o=6; while o<msg.len { if msg.len-o<4 { return false }; xn=_u16_be(msg,o+2); o+=4; if xn>msg.len-o { return false }; o+=xn }; true
+/// Server-side TLS 1.3 key encapsulation (`X25519MLKEM768` or `X25519`), returning `(srv_klen, ss_len)`.
+kx_encaps(group half,cli_ks str,srv_ks,ss []byte) (uint,uint)!badtls|badlen|rand uses io:
+ ok=true; kl=0; sl=0
+ if group==GROUP_X25519_MLKEM768 { if srv_ks.len<x25519.HYBRID_CT_BYTES||ss.len<x25519.HYBRID_SS_BYTES { fail badlen }; x25519.hybrid_encaps_str(cli_ks,srv_ks[..x25519.HYBRID_CT_BYTES],ss[..x25519.HYBRID_SS_BYTES]) catch { rand: fail rand _: ok=false }; kl=x25519.HYBRID_CT_BYTES; sl=x25519.HYBRID_SS_BYTES }
+ else { if srv_ks.len<x25519.KEY_BYTES||ss.len<x25519.KEY_BYTES { fail badlen }; ssk byte[32]; x25519.x25519_keygen(ssk[..],srv_ks[..32])?; x25519.x25519_str(ssk[..] as str,cli_ks,ss[..32]) catch { _: ok=false }; for i..32 { ssk[i]=0 }; kl=x25519.KEY_BYTES; sl=x25519.KEY_BYTES }
+ if !ok { for i..ss.len { ss[i]=0 }; fail badtls }; (kl,sl)
+/// Client-side TLS 1.3 key decapsulation (`X25519MLKEM768` or `X25519`), wiping `dk`, returning `ss_len`.
+kx_decaps(group half,dk []byte,server_ks str,ss []byte) uint!badtls:
+ ok=true; sl=0
+ if group==GROUP_X25519_MLKEM768 { if server_ks.len!=x25519.HYBRID_CT_BYTES||ss.len<x25519.HYBRID_SS_BYTES { ok=false } else { ctb byte[1120]; for i..1120 { ctb[i]=server_ks[i] }; x25519.hybrid_decaps(dk,ctb[..],ss[..x25519.HYBRID_SS_BYTES]) catch { _: ok=false } }; sl=x25519.HYBRID_SS_BYTES }
+ else { if dk.len<32||ss.len<32 { ok=false } else { x25519.x25519_str(dk[..32] as str,server_ks,ss[..32]) catch { _: ok=false } }; sl=x25519.KEY_BYTES }
+ for i..dk.len { dk[i]=0 }; if !ok { for i..ss.len { ss[i]=0 }; fail badtls }; sl
 
 /// Processes server flight (`ServerHello` + encrypted `{EncryptedExtensions, Finished}`),
 /// verifies Server `Finished` in constant time, derives app keys, and returns encrypted Client `Finished`.
@@ -278,13 +289,7 @@ ClientHand.finish(server_flight str) str.Buf!badtls|badrec|badtag|badfin|badlen|
  if sh.is_hrr||sh.selected_ver!=tls.VER_13||sh.cipher!=CS_CHACHA20_POLY1305_SHA256||sh.key_share_group!=group: fail badtls
  sh_hs=sh_rec[5..]; echo_sid,server_ks=sh_extract(sh_hs,group) else badtls
  if echo_sid.len!=(sid_len as uint)||!crypto.ct_eq_str(echo_sid,sid[..sid_len as uint] as str): fail badtls
- ss byte[64]; ss_len=0; dk_ok=true
- if group==GROUP_X25519_MLKEM768:
-  if server_ks.len!=x25519.HYBRID_CT_BYTES { dk_ok=false } else { ctb byte[1120]; for i..1120 { ctb[i]=server_ks[i] }; x25519.hybrid_decaps(dk[..],ctb[..],ss[..]) catch { _: dk_ok=false } }
-  ss_len=x25519.HYBRID_SS_BYTES
- else { x25519.x25519_str(dk[..32] as str,server_ks,ss[..32]) catch { _: dk_ok=false }; ss_len=x25519.KEY_BYTES }
- for i..dk.len: dk[i]=0
- if !dk_ok { for i..64 { ss[i]=0 }; fail badtls }
+ ss byte[64]; ss_len=kx_decaps(group,dk[..],server_ks,ss[..])?
  tr.update(sh_hs); tr_ch_sh byte[32]; tr.hash(tr_ch_sh[..])?
  ks=key_schedule_init("")?; ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
  for i..64: ss[i]=0
@@ -303,7 +308,7 @@ ClientHand.finish(server_flight str) str.Buf!badtls|badrec|badtag|badfin|badlen|
    mt=mh[0]; ml=((mh[1] as uint)<<16)|((mh[2] as uint)<<8)|(mh[3] as uint)
    if ml>pn-mo-4: fail badtls
    msg=pt[mo..mo+4+ml] as str; mo+=4+ml
-   if !got_ee { if !_ee_ok(msg) { fail badtls }; tr.update(msg); got_ee=true }
+   if !got_ee { if !ee_ok(msg) { fail badtls }; tr.update(msg); got_ee=true }
    elif !got_sf:
     if mt!=HS_FINISHED||ml!=HASH_BYTES: fail badtls
     tr_pre byte[32]; tr.hash(tr_pre[..])?; exp_sf byte[32]; finished_verify(ks.server_hs_secret[..] as str,tr_pre[..] as str,exp_sf[..])?
@@ -340,15 +345,7 @@ ServerHand.accept(client_hello str) str.Buf!badtls|badrec|badlen|seqovf|badstate
  if sel==0: for g in ch.key_share_groups { if g==GROUP_X25519: sel=GROUP_X25519 }
  if sel==0: fail badtls
  sid,cli_ks=ch_extract(ch_hs,sel) else badtls
- group=sel; srv_ks byte[1120]; srv_klen=0; ss byte[64]; ss_len=0; ok=true
- if sel==GROUP_X25519_MLKEM768:
-  x25519.hybrid_encaps_str(cli_ks,srv_ks[..],ss[..]) catch { rand: fail rand _: ok=false }
-  srv_klen=x25519.HYBRID_CT_BYTES; ss_len=x25519.HYBRID_SS_BYTES
- else:
-  ssk byte[32]; x25519.x25519_keygen(ssk[..],srv_ks[..32])?
-  x25519.x25519_str(ssk[..] as str,cli_ks,ss[..32]) catch { _: ok=false }
-  for i..32 { ssk[i]=0 }; srv_klen=x25519.KEY_BYTES; ss_len=x25519.KEY_BYTES
- if !ok { for i..64 { ss[i]=0 }; fail badtls }
+ group=sel; srv_ks byte[1120]; ss byte[64]; srv_klen,ss_len=kx_encaps(sel,cli_ks,srv_ks[..],ss[..])?
  rnd byte[32]; rand.fill_random(rnd[..])?
  sh_rec=encode_server_hello(rnd[..] as str,sid,sel,srv_ks[..srv_klen] as str)
  if sh_rec.len<5: fail badlen

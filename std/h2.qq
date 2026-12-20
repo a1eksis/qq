@@ -19,7 +19,7 @@ preface() str: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 struct Setting: id half, val word
 struct Prio: sid word, excl bool, dep word, weight byte
 
-/// Ordered HTTP/2 connection & fingerprint configuration. Call `close()`.
+/// Ordered HTTP/2 connection & fingerprint configuration.
 struct H2Config: settings vec.Vec<Setting>, conn_window_update word, pseudo_order byte[4], hdr_prio ?Prio, priorities vec.Vec<Prio>, header_order str
 
 /// Returns an ergonomic HTTP/2 default config (`m,a,s,p` order, standard `SETTINGS`).
@@ -60,7 +60,7 @@ fingerprint(cfg *H2Config) str.Buf uses alloc:
  tail byte[8]=['|',cfg.pseudo_order[0],',',cfg.pseudo_order[1],',',cfg.pseudo_order[2],',',cfg.pseudo_order[3]]
  b.push(tail[..] as str); b
 
-/// HTTP/2 request with owned header storage (preserves insertion order). Call `close()`.
+/// HTTP/2 request with owned header storage (preserves insertion order).
 struct H2Req: method, authority, scheme, path str, hdr_buf str.Buf, hdrs vec.Vec<hpack.Hdr>, pseudo_order byte[4], header_order, body str
 
 request(method,authority,scheme,path str) H2Req: H2Req{=method authority scheme path}
@@ -83,8 +83,7 @@ _enc_lower_hdr(out *str.Buf,name,val str) uses alloc:
  ln=str.to_lower(name); low=ln.as_str(); hpack.enc_header(out,low,val,_is_sensitive(low))
 
 _emit_ordered(out *str.Buf,r *H2Req,ord str) uses alloc:
- ps=r.hdr_buf.as_str(); n=r.hdrs.len; sent_m=0; sent=vec.new<byte>()
- if n>64 { sent.reserve(n); for _..n: sent.push(0) }
+ ps=r.hdr_buf.as_str(); n=r.hdrs.len; sent_m=0; sent=if n>64: vec.zeros<byte>(n) else: vec.new<byte>()
  p=0
  while p<ord.len:
   s=p; while p<ord.len&&ord[p]!=',': p++
@@ -166,12 +165,12 @@ read_frame(c *net.TcpStream,max_frame uint) Frame!net|eof|badh2 uses alloc io:
   while rem>0 { ch=if rem>4096: 4096 else: rem; c.read_exact(buf[..ch])?; pb.push(buf[..ch] as str); rem-=ch }
  Frame{=ftype flags sid payload=pb}
 
-/// HTTP/2 response owning header storage and response body. Call `close()`.
+/// HTTP/2 response owning header storage and response body.
 struct H2Resp: status uint, hdr_buf str.Buf, hdrs vec.Vec<hpack.Hdr>, body str.Buf
 H2Resp.header(name str) ?str { ps=hdr_buf.as_str(); for h in hdrs { if h.nlen==name.len&&str.eq_ignore_ascii(ps[h.noff..h.noff+h.nlen],name): return ps[h.voff..h.voff+h.vlen] }; none }
 H2Resp.close() uses alloc { hdr_buf.close(); hdrs.close(); body.close() }
 
-/// Plaintext HTTP/2 (`h2c`) client connection. Call `close()`.
+/// Plaintext HTTP/2 (`h2c`) client connection.
 struct H2Conn: c net.TcpStream, next_sid, peer_max_frame, local_max_frame, peer_conn_win, peer_init_win word, dt hpack.DynTable, dead bool
 
 /// Connects to `host:port` and sends preface, ordered `SETTINGS`, optional `WINDOW_UPDATE` and `PRIORITY`.
@@ -388,24 +387,19 @@ _h2_reject(ft,fl byte,sid word,pay str,pre_hdr bool) bool uses alloc io net:
  srv=ln.accept() !_: return false
  if pre_hdr { h=str.buf_new(); hpack.enc_header(&h,":status","200",false); write_frame(&srv,FT_HEADERS,FL_END_HEADERS,1,h.as_str()) !_: return false }
  write_frame(&srv,ft,fl,sid,pay) !_: return false
- rp=cli.send(&cfg,&r,64) !badh2: return true !_: return false
+ _=cli.send(&cfg,&r,64) !badh2: return true !_: return false
  false
 
 _h2_bad_hdr(k1,v1,k2,v2 str,fl byte,pre_hdr bool) bool uses alloc io net:
- b=str.buf_new(); hpack.enc_header(&b,k1,v1,false)
- if k2.len>0: hpack.enc_header(&b,k2,v2,false)
+ b=str.buf_new(); hpack.enc_header(&b,k1,v1,false); if k2.len>0 { hpack.enc_header(&b,k2,v2,false) }
  _h2_reject(FT_HEADERS,fl,1,b.as_str(),pre_hdr)
 
 test "h2 fingerprint, pseudo/header ordering, and loopback h2c":
- cfg=default_config(); fp=fingerprint(&cfg)
- assert(fp.as_str()=="1:65536,2:0,4:6291456,6:262144|15663105|0|m,a,s,p")
- bad_p=false; cfg.set_pseudo_order("mmmm") !badh2 { bad_p=true }; assert(bad_p)
- cfg.set_pseudo_order("mpas")?
+ cfg=default_config(); fp=fingerprint(&cfg); assert(fp.as_str()=="1:65536,2:0,4:6291456,6:262144|15663105|0|m,a,s,p")
+ bad_p=false; cfg.set_pseudo_order("mmmm") !badh2 { bad_p=true }; assert(bad_p); cfg.set_pseudo_order("mpas")?
  r=request("POST","example.com","http","/echo")
- r.header("x-z","3"); r.header("Accept","*/*"); r.header("user-agent","qq/1"); r.header("x-a","1")
- r.set_header_order("user-agent, accept"); r.set_body("ping")
- ln=net.listen("127.0.0.1",0)?; port=ln.port()?
- cli=connect_h2c("127.0.0.1",port,&cfg)?; srv=ln.accept()?
+ r.header("x-z","3"); r.header("Accept","*/*"); r.header("user-agent","qq/1"); r.header("x-a","1"); r.set_header_order("user-agent, accept"); r.set_body("ping")
+ ln=net.listen("127.0.0.1",0)?; port=ln.port()?; cli=connect_h2c("127.0.0.1",port,&cfg)?; srv=ln.accept()?
  pre byte[24]; srv.read_exact(pre[..])?; assert(pre[..] as str==preface())
  sf=read_frame(&srv,16384)?; assert(sf.ftype==FT_SETTINGS&&sf.payload.len==24); sps=sf.payload.as_str()
  assert(((sps[0] as uint)<<8)|(sps[1] as uint)==1&&((sps[6] as uint)<<8)|(sps[7] as uint)==2&&((sps[12] as uint)<<8)|(sps[13] as uint)==4&&((sps[18] as uint)<<8)|(sps[19] as uint)==6)
@@ -415,22 +409,18 @@ test "h2 fingerprint, pseudo/header ordering, and loopback h2c":
  resp=cli.send(&cfg,&r,1024)?; assert(resp.status==200&&(resp.header("X-Srv") ?? "")=="ok"&&resp.body.as_str()=="pong")
  hf=read_frame(&srv,16384)?; assert(hf.ftype==FT_HEADERS&&hf.sid==1)
  db=str.buf_new(); dh=vec.new<hpack.Hdr>(); hpack.decode_block(hf.payload.as_str(),32,&db,&dh)?; dps=db.as_str()
- assert(dh.len==8&&validate_req_headers(dps,&dh))
- assert(hpack.hdr_name(dps,dh[0])==":method"&&hpack.hdr_name(dps,dh[1])==":path"&&hpack.hdr_name(dps,dh[2])==":authority"&&hpack.hdr_name(dps,dh[3])==":scheme")
+ assert(dh.len==8&&validate_req_headers(dps,&dh)&&hpack.hdr_name(dps,dh[0])==":method"&&hpack.hdr_name(dps,dh[1])==":path"&&hpack.hdr_name(dps,dh[2])==":authority"&&hpack.hdr_name(dps,dh[3])==":scheme")
  assert(hpack.hdr_name(dps,dh[4])=="user-agent"&&hpack.hdr_name(dps,dh[5])=="accept"&&hpack.hdr_name(dps,dh[6])=="x-z"&&hpack.hdr_name(dps,dh[7])=="x-a")
- df=read_frame(&srv,16384)?; assert(df.ftype==FT_DATA&&df.payload.as_str()=="ping")
- af=read_frame(&srv,16384)?; assert(af.ftype==FT_SETTINGS&&af.flags==FL_ACK)
+ df=read_frame(&srv,16384)?; af=read_frame(&srv,16384)?; assert(df.ftype==FT_DATA&&df.payload.as_str()=="ping"&&af.ftype==FT_SETTINGS&&af.flags==FL_ACK)
  // Stream 3: CONTINUATION + persistent HPACK DynTable + 1xx + trailers; Stream 5: dyn entry 62 reuse + per-req pseudo override.
  r2=request("GET","example.com","http","/cont"); r2.set_pseudo_order("spma")?
  c1=str.buf_new(); hpack.enc_int(&c1,5,0x20,8192); hpack.enc_header(&c1,":status","103",false); hpack.enc_lit_inc(&c1,0,"x-dyn","persisted")
  c2=str.buf_new(); hpack.enc_header(&c2,":status","200",false); hpack.enc_indexed(&c2,62)
  tr=str.buf_new(); hpack.enc_header(&tr,"x-tr","done",false); ps_mf=str.buf_new(); _pu16(&ps_mf,SET_MAX_FRAME); _pu32(&ps_mf,32768)
  write_frame(&srv,FT_SETTINGS,0,0,ps_mf.as_str())?; write_frame(&srv,FT_HEADERS,FL_END_HEADERS,3,c1.as_str())?; write_frame(&srv,FT_HEADERS,0,3,c2.as_str())?; write_frame(&srv,FT_CONT,FL_END_HEADERS,3,"")?; write_frame(&srv,FT_DATA,0,3,"hi")?; write_frame(&srv,FT_HEADERS,FL_END_HEADERS|FL_END_STREAM,3,tr.as_str())?
- resp2=cli.send(&cfg,&r2,64)?
- assert(resp2.status==200&&(resp2.header("x-dyn") ?? "")=="persisted"&&resp2.body.as_str()=="hi"&&cli.peer_max_frame==32768&&cli.local_max_frame==16384&&cli.dt.hard_max==65536)
+ resp2=cli.send(&cfg,&r2,64)?; assert(resp2.status==200&&(resp2.header("x-dyn") ?? "")=="persisted"&&resp2.body.as_str()=="hi"&&cli.peer_max_frame==32768&&cli.local_max_frame==16384&&cli.dt.hard_max==65536)
  r3=request("GET","example.com","http","/s5"); h5=str.buf_new(); hpack.enc_header(&h5,":status","204",false); hpack.enc_indexed(&h5,62)
- write_frame(&srv,FT_HEADERS,FL_END_HEADERS|FL_END_STREAM,5,h5.as_str())?
- resp3=cli.send(&cfg,&r3,64)?; assert(resp3.status==204&&(resp3.header("x-dyn") ?? "")=="persisted")
+ write_frame(&srv,FT_HEADERS,FL_END_HEADERS|FL_END_STREAM,5,h5.as_str())?; resp3=cli.send(&cfg,&r3,64)?; assert(resp3.status==204&&(resp3.header("x-dyn") ?? "")=="persisted")
  s3f=read_frame(&srv,16384)?; _sa=read_frame(&srv,16384)?; _s5=read_frame(&srv,16384)?
  db.clear(); dh.clear(); hpack.decode_block(s3f.payload.as_str(),16,&db,&dh)?; dps=db.as_str()
  assert(dh.len==4&&validate_req_headers(dps,&dh)&&hpack.hdr_name(dps,dh[0])==":scheme"&&hpack.hdr_name(dps,dh[1])==":path"&&hpack.hdr_name(dps,dh[2])==":method"&&hpack.hdr_name(dps,dh[3])==":authority")
@@ -438,8 +428,7 @@ test "h2 fingerprint, pseudo/header ordering, and loopback h2c":
  pf=parse_frame(fb.as_str(),16384) else { trap() }; assert(pf.0==FT_DATA&&pf.1==FL_END_STREAM&&pf.2==9&&pf.3=="abc"&&pf.4==12&&parse_frame(fb.as_str()[..8],16384)==none&&parse_frame(fb.as_str(),2)==none)
  bigv=str.repeat("v",20000); rbig=request("GET","e","http","/big"); rbig.header("x-big",bigv.as_str()); cli.peer_max_frame=16384
  hb_ok=str.buf_new(); hpack.enc_header(&hb_ok,":status","200",false); write_frame(&srv,FT_HEADERS,FL_END_HEADERS|FL_END_STREAM,7,hb_ok.as_str())?
- resp4=cli.send(&cfg,&rbig,64)?; assert(resp4.status==200)
- rf1=read_frame(&srv,16384)?; rf2=read_frame(&srv,16384)?
+ resp4=cli.send(&cfg,&rbig,64)?; assert(resp4.status==200); rf1=read_frame(&srv,16384)?; rf2=read_frame(&srv,16384)?
  assert(rf1.sid==7&&rf1.ftype==FT_HEADERS&&(rf1.flags&FL_END_HEADERS)==0&&rf2.sid==7&&rf2.ftype==FT_CONT&&(rf2.flags&FL_END_HEADERS)!=0)
 
 test "h2 header validation and request encoding":

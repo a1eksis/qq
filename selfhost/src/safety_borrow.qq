@@ -1,7 +1,7 @@
 /// Borrow-owner tracking, close-path extraction, Send/init checks, escape-store helpers, and leak warnings.
 
 import ast.*; import safety_state.*; import tys.*
-struct VarPath: ok bool, vid uint, path str
+struct VarPath: ok, dynamic bool, vid uint, path str
 
 _ext_borrows(edges *Vec<BEdge>, lid uint, out *Vec<uint>) uses alloc:
  for i..edges.len:
@@ -204,32 +204,6 @@ capture_root(sm *Sema, id uint) ?str:
   else: return none
  none
 
-// The AST already stores the path in reverse order. Fill the final string
-// backwards instead of imposing a fixed depth or allocating segment arrays.
-_build_vp(sc *SCtx, start, path_len uint, head str) str uses alloc:
- if path_len == 0:
-  if head.len == 0: return ""
-  return trust { pool.join2(sc.sp, ".", head) }
- base = if head.len == 0: 0 else: head.len + 1
- size = path_len + base
- p = trust { sc.sp.alloc_bytes(size)[..size] }
- if base > 0:
-  p[0] = '.'
-  for i..head.len: p[i + 1] = head[i]
- cur = start; pos = size
- while pos > base:
-  ex = sc.sm.ctx.exprs[cur]
-  if ex.kind==EK_DEREF { cur=ex.a; continue }
-  if ex.kind == EK_FIELD:
-   pos -= ex.s.len + 1; p[pos] = '.'
-   for i..ex.s.len: p[pos + 1 + i] = ex.s[i]
-  else:
-   ix = sc.sm.ctx.exprs[ex.b].ival; n = str.digits10(ix)
-   pos -= n + 2; p[pos] = '['; p[pos + n + 1] = ']'
-   _=str.fmt_u64(ix, p[pos + 1..pos + 1 + n])
-  cur = ex.a
- p as str
-
 // Append only fields below the most recent pointer, e.g. &q.data when q already denotes top.a.
 project_path(sc *SCtx,id,base,pid uint) uint uses alloc:
  cur=id; n=0
@@ -238,7 +212,7 @@ project_path(sc *SCtx,id,base,pid uint) uint uses alloc:
   if ex.kind!=EK_FIELD: break
   n+=ex.s.len+1; cur=ex.a
  head=if pid==0: "" else: sc.cp_strs[pid-1][1..]
- path=_build_vp(sc,id,n,head)
+ path=safety_path.build(sc,id,n,head)
  if path.len==0: return 0
  for i..sc.cp_strs.len:
   if sc.cp_strs[i]==path: return i+1
@@ -246,22 +220,29 @@ project_path(sc *SCtx,id,base,pid uint) uint uses alloc:
  sc.cp_strs.len
 
 extract_var_path(sc *SCtx, id uint) VarPath uses alloc:
- sm = sc.sm; ctx = sm.ctx; cur = id; start = id; n = 0
+ sm = sc.sm; ctx = sm.ctx; cur = id; start = id; n = 0; dynamic = false
  while cur != NO && cur < ctx.exprs.len:
   ei = sm.einfo[cur]
   if ei.rk == RK_SELF_FIELD:
    fnm = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].name
-   return VarPath{ok=sc.self_vid != NO vid=sc.self_vid path=_build_vp(sc, start, n, fnm)}
+   return VarPath{ok=sc.self_vid != NO dynamic=dynamic vid=sc.self_vid path=safety_path.build(sc, start, n, fnm)}
+  if ei.rk == RK_WITH_FIELD:
+   if ei.r1 >= sc.with_has.len || sc.with_has[ei.r1] == 0: break
+   root = sc.with_roots[ei.r1].place
+   if !root.ok: break
+   if root.dynamic: return VarPath{ok=true dynamic=true vid=root.vid path=safety_path.build(sc, start, 0, "", ei.r1)}
+   fnm = sm.sfields[sm.structs[ei.r4].f_s + ei.r2].name
+   return VarPath{ok=true dynamic=dynamic vid=root.vid path=safety_path.build(sc, start, n, fnm, ei.r1)}
   ex = ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT:
    if !safety_util.is_local_expr(sm, cur): break
-   return VarPath{ok=true vid=ei.r1 path=_build_vp(sc, start, n, "")}
+   return VarPath{ok=true dynamic=dynamic vid=ei.r1 path=safety_path.build(sc, start, n, "")}
   if k == EK_FIELD { n += ex.s.len + 1; cur = ex.a }
   elif k==EK_DEREF && n>0: cur=ex.a
   elif k == EK_INDEX:
    ix = ctx.exprs[ex.b]
    if ix.kind == EK_INT { n += 2 + str.digits10(ix.ival) }
-   else { start = ex.a; n = 0 }
+   else { start = ex.a; n = 0; dynamic = true }
    cur = ex.a
   else: break
  VarPath{ok=false vid=NO path=""}
@@ -306,8 +287,7 @@ check_struct_lit_init(sc *SCtx, sid, ty uint, ex Expr, fi, ln, col uint) uses al
      msg = trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "struct literal '", si.name, "' omits non-null field '"), sf.name, "'") }
      err_code(sm.ctx, "E133", fi, ln, col, msg)
   return
- init = vec.with_cap<byte>(fn_)
- for _i..fn_: init.push(0)
+ init = vec.zeros<byte>(fn_)
  for i..ex.c:
   lf = sm.ctx.lfields[ex.b + i]
   k = if !lf.has_name: i elif i < fn_ && sm.sfields[si.f_s + i].name == lf.name: i else: sm.field_idx(sid, lf.name)

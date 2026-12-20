@@ -10,6 +10,20 @@ use super::*;
 
 pub(super) type StoreMat = [u64; 64];
 
+// Slot 0 is the receiver. A closure thunk has one extra parameter for its environment.
+pub(super) fn merge_stores(rows: &mut Vec<u64>, source: &[u64], shift: usize) {
+    let n = source.len().saturating_sub(shift);
+    if n > rows.len() { rows.resize(n, 0); }
+    for (dst, &src) in rows.iter_mut().zip(source.iter().skip(shift)) { *dst |= src >> shift; }
+}
+
+#[derive(Default)]
+pub(super) struct IfaceSummary {
+    pub closes: u64,
+    pub global: u64,
+    pub stores: Vec<u64>,
+}
+
 pub(super) struct SafetySummaries {
     pub owning: Vec<bool>,
     pub is_ar: Vec<bool>,
@@ -24,7 +38,8 @@ pub(super) struct SafetySummaries {
     pub fn_mutates_param: Vec<u64>,
     pub fn_arena_mut: Vec<u64>,
     pub fn_backing_mut: Vec<u64>,
-    pub iface_summary: FxMap<(IfaceId, usize), (u64, u64)>,
+    pub iface_summary: FxMap<(IfaceId, usize), IfaceSummary>,
+    pub fnptr_stores: FxMap<TyId, Vec<u64>>,
     pub fnptr_glob: FxMap<TyId, u64>,
     pub closure_cap_flows: FxMap<FnId, super::safety::closure_flow::ClosureCapFlow>,
 }
@@ -219,17 +234,19 @@ impl Checker<'_> {
         Some(fns)
     }
 
-    /// Closed-world union of `(closes_mask, stores_global_mask)` across all concrete impls of each interface method.
-    pub(super) fn compute_iface_summaries(&self, cl: &[u64], sg: &[u64]) -> FxMap<(IfaceId, usize), (u64, u64)> {
-        let mut out = FxMap::default();
+    /// Closed-world union of closes and stores across all concrete implementations.
+    pub(super) fn compute_iface_summaries(&self, cl: &[u64], sg: &[u64], stores: &[Box<[u64]>]) -> FxMap<(IfaceId, usize), IfaceSummary> {
+        let mut out = FxMap::<_, IfaceSummary>::default();
         let mut count = FxMap::<IfaceId, usize>::default();
         let mut seen = FxMap::<(IfaceId, StructId), ()>::default();
         let mut add = |iid: IfaceId, sid: StructId, fns: &[FnId]| {
             if seen.insert((iid, sid), ()).is_some() { return; }
             *count.entry(iid).or_default() += 1;
             for (mi, &fid) in fns.iter().enumerate() {
-                let e = out.entry((iid, mi)).or_insert((0, 0));
-                (e.0, e.1) = (e.0 | cl[fid.0 as usize], e.1 | sg[fid.0 as usize]);
+                let e = out.entry((iid, mi)).or_default();
+                e.closes |= cl[fid.0 as usize];
+                e.global |= sg[fid.0 as usize];
+                merge_stores(&mut e.stores, &stores[fid.0 as usize], 0);
             }
         };
         for (iid, sid, fns) in &self.vtables { add(*iid, *sid, fns); }
@@ -246,7 +263,7 @@ impl Checker<'_> {
             if count.get(&iid).copied().unwrap_or(0) == 0 {
                 for (mi, m) in ii.methods.iter().enumerate() {
                     let gm = if m.effects.0 & Effects::MEM.0 != 0 { u64::MAX } else { 0 };
-                    out.insert((iid, mi), (u64::MAX, gm));
+                    out.insert((iid, mi), IfaceSummary { closes: u64::MAX, global: gm, stores: vec![u64::MAX; (m.params.len() + 1).min(64)] });
                 }
             }
         }
@@ -279,7 +296,7 @@ impl Checker<'_> {
     }
 
     /// Closed-world union of `stores_global_mask` across all address-taken functions and closures matching each `FnPtr` / `Closure` signature.
-    pub(super) fn compute_fnptr_glob(&self, sg: &[u64]) -> FxMap<TyId, u64> {
+    pub(super) fn compute_fnptr_glob(&self, sg: &[u64], mut matched: impl FnMut(TyId, FnId, usize)) -> FxMap<TyId, u64> {
         let (mut taken, mut closures) = (Vec::<FnId>::new(), Vec::<FnId>::new());
         for r in self.expr_res.values() {
             match *r {
@@ -292,70 +309,65 @@ impl Checker<'_> {
         closures.sort_by_key(|f| f.0); closures.dedup();
         let mut out = FxMap::default();
         for (ti, t) in self.types.tys.iter().enumerate() {
-            match t {
-                Ty::FnPtr { params, ret } => {
-                    let (mut mask, mut cnt) = (0u64, 0usize);
-                    for &fid in &taken {
-                        let s = &self.fns[fid.0 as usize];
-                        if !s.fallible && s.errs.is_empty() && s.recv.is_none() && s.ret == *ret && s.params.len() == params.len()
-                            && s.params.iter().zip(params).all(|((_, pt, _), p)| pt == p)
-                        { mask |= sg[fid.0 as usize]; cnt += 1; }
-                    }
-                    out.insert(TyId(ti as u32), if cnt == 0 { u64::MAX } else { mask });
+            let (Ty::FnPtr { params, ret } | Ty::Closure { params, ret, .. }) = t else { continue };
+            let ty = TyId(ti as u32);
+            let mut mask = None;
+            for (shift, fns) in [(0, &taken), (1, &closures)] {
+                if shift == 1 && !matches!(t, Ty::Closure { .. }) { continue; }
+                for &fid in fns {
+                    let s = &self.fns[fid.0 as usize];
+                    if s.fallible || !s.errs.is_empty() || s.recv.is_some() || s.ret != *ret || s.params.len() != params.len() + shift
+                        || s.params[shift..].iter().zip(params).any(|((_, pt, _), p)| pt != p) { continue; }
+                    let m = sg[fid.0 as usize];
+                    *mask.get_or_insert(0) |= if m == u64::MAX { m } else { m >> shift };
+                    matched(ty, fid, shift);
                 }
-                Ty::Closure { params, ret, .. } => {
-                    let (mut mask, mut cnt) = (0u64, 0usize);
-                    for &fid in &closures {
-                        let s = &self.fns[fid.0 as usize];
-                        if !s.fallible && s.errs.is_empty() && s.recv.is_none() && s.ret == *ret && s.params.len() == params.len() + 1
-                            && s.params[1..].iter().zip(params).all(|((_, pt, _), p)| pt == p)
-                        { let m = sg[fid.0 as usize]; mask |= if m == u64::MAX { u64::MAX } else { m >> 1 }; cnt += 1; }
-                    }
-                    for &fid in &taken {
-                        let s = &self.fns[fid.0 as usize];
-                        if !s.fallible && s.errs.is_empty() && s.recv.is_none() && s.ret == *ret && s.params.len() == params.len()
-                            && s.params.iter().zip(params).all(|((_, pt, _), p)| pt == p)
-                        { mask |= sg[fid.0 as usize]; cnt += 1; }
-                    }
-                    out.insert(TyId(ti as u32), if cnt == 0 { u64::MAX } else { mask });
-                }
-                _ => {}
             }
+            out.insert(ty, mask.unwrap_or(u64::MAX));
         }
         out
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_const_method_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, func: FnId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, is_close: bool) {
-        if sc.in_trust || sc.fn_has_mem || !self.is_const_recv(arena, recv, sc) { return; }
-        let mutates = is_close || sum.fn_mutates_self[func.0 as usize] || sum.mutates_slot(func, 0) || sum.closes_slot(func, 0)
-            || sum.stores_to_global(func, 0) || sum.fn_stores_arg[func.0 as usize].iter().skip(1).any(|row| row & 1 != 0);
-        if mutates {
+        if sc.in_trust || sc.fn_has_mem || !self.is_const_rooted(arena, recv, sum, sc) { return; }
+        if is_close || Self::writes_receiver(sum, func) {
             let nm = self.fns[func.0 as usize].name.clone();
             self.emit_e114(sc, id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
         }
     }
 
-    pub(super) fn is_const_recv(&self, arena: &Arena, mut id: ExprId, sc: &SCtx) -> bool {
-        if self.const_arr_exprs.contains(&id) { return true; }
-        loop {
-            let t = self.expr_ty[id.0 as usize];
-            if t != NO_TY && matches!(self.types.get(t), Ty::Ptr { is_const: true, .. } | Ty::Str) { return true; }
-            match self.expr_res.get(&id) {
-                Some(ExprRes::ConstArray(_)) => return true,
-                Some(ExprRes::WithField(wn, ..)) => return sc.with_roots.get(wn).is_some_and(|w| w.is_const),
-                _ => {}
-            }
-            match arena.get_expr(id).0 {
-                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::Try(base) | Expr::Slice { base, .. } => id = *base,
-                _ => return false,
-            }
+    fn writes_receiver(sum: &SafetySummaries, func: FnId) -> bool {
+        sum.fn_mutates_self[func.0 as usize] || sum.mutates_slot(func, 0) || sum.closes_slot(func, 0)
+            || sum.stores_to_global(func, 0) || sum.fn_stores_arg[func.0 as usize].iter().skip(1).any(|row| row & 1 != 0)
+    }
+
+    // Resolve this rare const dispatch over the same implementations as compute_iface_summaries.
+    pub(super) fn iface_receiver(&self, sum: &SafetySummaries, iface: IfaceId, method: usize, returns: bool) -> bool {
+        let mut known = false;
+        let mut affects = |f: FnId| {
+            known = true;
+            let i = f.0 as usize;
+            if returns { (sum.fn_ret_borrows[i] | sum.fn_ret_arena[i]) & 1 != 0 }
+            else { Self::writes_receiver(sum, f) }
+        };
+        for (iid, _, fns) in &self.vtables {
+            if *iid == iface && affects(fns[method]) { return true; }
         }
+        for i in 0..self.types.structs.len() {
+            if let Some(fns) = self.struct_impls_iface(StructId(i as u32), iface) && affects(fns[method]) { return true; }
+        }
+        !known
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_iface_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, iface: IfaceId, method: usize, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], any_esc: bool, recv_esc: bool, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
-        let (cm, gm) = sum.iface_summary.get(&(iface, method)).copied().unwrap_or((u64::MAX, u64::MAX));
+        if !sc.in_trust && !sc.fn_has_mem && self.is_const_rooted(arena, recv, sum, sc) && self.iface_receiver(sum, iface, method, false) {
+            let nm = &self.types.ifaces[iface.0 as usize].methods[method].name;
+            self.emit_e114(sc, id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
+        }
+        let (cm, gm, stores) = sum.iface_summary.get(&(iface, method))
+            .map_or((u64::MAX, u64::MAX, &[u64::MAX; 64][..]), |e| (e.closes, e.global, e.stores.as_slice()));
         let r_esc = self.local_root_vid(arena, recv, sc).is_some_and(|v| st.alias.contains(&v));
         if (recv_esc || r_esc) && gm & 1 != 0 {
             self.emit_e122(sc, span, "cannot call interface method storing receiver reference to local stack variable in a global".into());
@@ -377,13 +389,13 @@ impl Checker<'_> {
             if arg_escs[ai] && (pi >= 63 || gm & (1u64 << (pi + 1)) != 0) {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into interface method storing it in a global".into());
             }
-            if let Some(rv) = self.local_root_vid(arena, recv, sc) { st.add_owners(rv, &arg_owns[ai]); }
         }
+        self.indirect_stores(arena, id, Some(recv), args, ord, arg_owns, stores, sum, sc, st);
         any_esc || recv_esc || r_esc
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_fnptr_call(&mut self, arena: &Arena, id: ExprId, callee: ExprId, ct: TyId, args: &[CallArg], arg_escs: &[bool], any_esc: bool, recv_esc: bool, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
+    pub(super) fn safety_fnptr_call(&mut self, arena: &Arena, id: ExprId, callee: ExprId, ct: TyId, args: &[CallArg], arg_escs: &[bool], arg_owns: &[OwnerPair], any_esc: bool, recv_esc: bool, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         if matches!(self.types.get(ct), Ty::Closure { .. }) {
             let c_own = self.expr_owners(arena, callee, sum, sc, st);
             let callee_vid = self.local_root_vid(arena, callee, sc);
@@ -408,6 +420,8 @@ impl Checker<'_> {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into function pointer call (may store in a global)".into());
             }
         }
+        let stores = sum.fnptr_stores.get(&ct).map_or(&[u64::MAX; 64][..], Vec::as_slice);
+        self.indirect_stores(arena, id, None, args, None, arg_owns, stores, sum, sc, st);
         (any_esc || recv_esc) && self.is_escape_expr_ty(id)
     }
 }

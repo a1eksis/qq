@@ -4,12 +4,38 @@ import ast.*; import tys.*; import safety_state.*; import safety_util.*; import 
 // Field actions follow ordinary local actions in the same index space.
 struct FieldSlot: parent, member, flag uint, mixed bool
 
+// On bare declarations, a field can be untouched, definitely written or mixed.
+struct First: v, seen, full uint
+
+find_first(st const *State,v uint) uint:
+ for i..st.first.len { if st.first[i].v==v: return i }
+ NO
+
+join_first(dst,src *State) bool uses alloc:
+ changed=false
+ for x in src.first:
+  i=find_first(dst,x.v)
+  if i==NO { dst.first.push(x); changed=true; continue }
+  a=dst.first[i]; seen=a.seen|x.seen; full=a.full&x.full
+  if a.seen!=seen || a.full!=full { dst.first[i]=First{x.v seen full}; changed=true }
+ changed
+
+member_mask(sm *Sema,id uint) uint:
+ e=sm.ctx.exprs[id]; ei=sm.einfo[id]
+ if !(e.kind in EK_FIELD,EK_INDEX) || sm.einfo[e.a].rk!=RK_LOCAL: return NO
+ bt=sm.einfo[e.a].ty; if bt==NO: return NO
+ if ei.rk==RK_FIELD && ei.r3==0 && ei.r2<64: return 1<<ei.r2
+ if e.kind==EK_INDEX && sm.tys[bt].kind==K_ARRAY:
+  ix=sm.ctx.exprs[e.b]
+  if ix.kind==EK_INT && ix.ival<64: return 1<<ix.ival
+ NO
+
 // A path is definitely closed only if it is closed on both incoming edges.
 join_old(dst, src *State) bool:
  changed=false
  for i..dst.cpaths.len:
   p=dst.cpaths[i]
-  if p.maybe || p.vid>=src.live.len || src.live[p.vid]==0: continue
+  if p.maybe: continue
   both=false
   for q in src.cpaths { if q.vid==p.vid && q.pid==p.pid { both=!q.maybe; break } }
   if !both { dst.cpaths[i].maybe=true; changed=true }
@@ -17,7 +43,7 @@ join_old(dst, src *State) bool:
 
 join_new(dst *State,p CPath) bool uses alloc:
  for q in dst.cpaths { if q.vid==p.vid && q.pid==p.pid: return false }
- if p.vid<dst.live.len && dst.live[p.vid]!=0: p.maybe=true
+ p.maybe=true
  dst.cpaths.push(p); true
 
 _slot(lc *LiveCtx, parent, member uint) uint uses alloc:
@@ -30,7 +56,7 @@ closed_slot(sc *SCtx, cid, v uint, path str, fi, ln, col uint) uint uses alloc m
  sm=sc.sm; ld=sc.dl.loc_info[v]
  if ld.no_init || path[0]!='.' || sm.tys[ld.ty].kind!=K_STRUCT: return NO
  sid=sm.tys[ld.ty].a
- if sm.structs[sid].is_packed || explicit_close(sm,ld.ty): return NO
+ if sm.structs[sid].is_packed: return NO
  member=sm.field_idx(sid,path[1..])
  if member==NO || !sc.sum.is_owning_ty(sm,sm.sfields[sm.structs[sid].f_s+member].ty): return NO
  if sc.dl.in_ambig:
@@ -50,21 +76,40 @@ closed_bits(sc *SCtx, st *State, v uint, nm str) byte:
 
 _inline(sm *Sema, ty uint) bool:
  t=sm.tys[ty]
- t.kind==K_STRUCT && !sm.structs[t.a].is_packed && !explicit_close(sm,ty)
+ t.kind==K_STRUCT && !sm.structs[t.a].is_packed
+
+_pointee(sc *SCtx, lid uint) uint:
+ if sc.in_trust || sc.defer_base!=0: return NO
+ sc.dl.ptr_writes++
+ sc.dl.pointees.get(lid) ?? NO
+
+// Capture the destination at the binding. A by-value with holds a copy.
+bind_with(sc *SCtx, id uint, root *WithRoot):
+ sm=sc.sm; ei=sm.einfo[id]; e=sm.ctx.exprs[id]
+ if ei.ty==NO || !sm.is_ptr(ei.ty) || !_inline(sm,sm.tys[ei.ty].a): return
+ if e.kind==EK_ADDROF:
+  root.named=sm.einfo[e.a].rk in RK_LOCAL,RK_SELF_FIELD
+  root.owner=_root(sc,e.a)
+ elif ei.rk==RK_LOCAL:
+  root.named=true
+  root.owner=_pointee(sc,ei.r1)
 
 // A fresh address binding proves the pointee until a rebind or address-taking.
 _root(sc *SCtx, target uint) uint:
  sm=sc.sm; id=target
  while true:
   if sm.einfo[id].rk==RK_LOCAL: return sm.einfo[id].r1
+  if sm.einfo[id].rk==RK_WITH_FIELD:
+   w=sm.einfo[id].r1
+   return if w<sc.with_has.len && sc.with_has[w]!=0: sc.with_roots[w].owner else: NO
   e=sm.ctx.exprs[id]
   if !(e.kind in EK_FIELD,EK_INDEX,EK_DEREF): return NO
   id=e.a; base=sm.einfo[id]; if base.ty==NO: return NO
   t=sm.tys[base.ty]
   if t.kind==K_PTR:
-   if sc.in_trust || sc.loops.len!=0 || sc.defer_base!=0 || base.rk!=RK_LOCAL: return NO
+   if base.rk!=RK_LOCAL: return NO
    if e.kind!=EK_DEREF && !_inline(sm,t.a): return NO
-   return sc.dl.pointees.get(base.r1) ?? NO
+   return _pointee(sc,base.r1)
   if t.kind!=K_ARRAY && !_inline(sm,base.ty): return NO
  NO
 
@@ -74,23 +119,77 @@ bind_addr(sc *SCtx, lid, eid uint) uses alloc mem:
  v=if sc.sum.is_owning_expr(sc.sm,e.a): _root(sc,e.a) else: safety_projection.descriptor_local(sc,e.a)
  if v!=NO: sc.dl.pointees.set(lid,v)
 
+// FL_CLOSED means "may be closed". Retain a definite empty path only for
+// direct parameter.close() calls so branch joins can weaken the proof.
+note_param_close(sc *SCtx, st *State, cid, v uint) uses alloc mem:
+ sm=sc.sm; ctx=sm.ctx
+ if sc.dl.in_ambig || cid>=ctx.exprs.len || ctx.exprs[cid].kind!=EK_CALL: return
+ callee=ctx.exprs[cid].a; ci=sm.einfo[callee]
+ if ci.rk!=RK_METHOD || ci.r2!=0 || sm.fns[ci.r1].par_n!=0 || sm.fns[ci.r1].name!="close": return
+ if safety_field.param_root(sc,st,ctx.exprs[callee].a)==v:
+  pid=intern_cpath(sc,"")
+  st.cpaths.push(CPath{vid=v pid=pid})
+
+restore_param(sc *SCtx, st *State, id uint) bool:
+ v=safety_field.param_root(sc,st,id)
+ if v==NO || (st.flags[v]&(FL_CLOSED|FL_MOVED|FL_RD))!=FL_CLOSED: return false
+ if (v<st.inv_own.len && st.inv_own[v].own!=NO) || state_is_path_deferred(sc,st,v,""): return false
+ for i..st.cpaths.len:
+  p=st.cpaths[i]
+  if p.vid==v && !p.maybe && sc.cp_strs[p.pid].len==0:
+   state_revive_path(sc,st,v,""); return true
+ false
+
+_unknown(sc *SCtx, sid, target uint) uses alloc mem io:
+ if sc.in_trust: return
+ s=sc.sm.ctx.stmts[sid]
+ emit_e123(sc,target,s.file,s.line,s.col,"owning replacement requires a definitely live destination")
+
 note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) uses alloc mem io:
- sm=sc.sm; ei=sm.einfo[target]; base=sm.einfo[sm.ctx.exprs[target].a]
- direct=base.rk==RK_LOCAL && ei.rk==RK_FIELD && ei.r3==0
- v=if direct: base.r1 else: _root(sc,target)
- if v>=sc.dl.nloc || sc.dl.elig[v]==0 || v>=st.live.len || sc.dl.loc_info[v].no_init: return
- if direct:
-  if sm.structs[ei.r1].is_packed || explicit_close(sm,base.ty): return
- else:
-  if reinit || (st.live[v]!=LV_LIVE && !pending_close(sc,st,v)): return
-  for p in st.cpaths { if p.vid==v: return }
- lv=if reinit: closed_bits(sc,st,v,sm.sfields[sm.structs[ei.r1].f_s+ei.r2].name) else: LV_LIVE
+ sm=sc.sm; ei=sm.einfo[target]; v=_root(sc,target)
+ named=NO
+ if ei.rk==RK_WITH_FIELD && ei.r1<sc.with_has.len && sc.with_has[ei.r1]!=0:
+  w=sc.with_roots[ei.r1]
+  if w.named && w.place.ok: named=w.place.vid
+ // A use binding has no per-field flag. An exact prior close still proves the field empty.
+ if v>=sc.dl.nloc || v>=st.live.len || (reinit && (st.flags[v]&FL_RAII)!=0):
+  e=sm.ctx.exprs[target]
+  direct=e.kind==EK_FIELD && sm.ctx.exprs[e.a].kind==EK_IDENT && sm.einfo[e.a].rk!=RK_WITH_FIELD
+  if st.cpaths.len>0 && (named!=NO || ei.rk==RK_SELF_FIELD || direct):
+   vp=safety_borrow.extract_var_path(sc,target)
+   if vp.ok && vp.path.len>0:
+    for p in st.cpaths { if p.vid==vp.vid && !p.maybe && sc.cp_strs[p.pid]==vp.path: return }
+  return _unknown(sc,sid,target)
+ eligible=sc.dl.elig[v]!=0
+ raw=eligible && sc.dl.loc_info[v].no_init
+ if raw:
+  i=find_first(st,v); if i==NO: return _unknown(sc,sid,target)
+  mask=if named==v && ei.r2<64: 1<<ei.r2 else: member_mask(sm,target)
+  if (st.first[i].seen&mask)==0:
+   st.first[i].seen|=mask
+   if mask!=NO || (sm.ctx.exprs[target].kind==EK_DEREF && ei.ty==sc.dl.loc_info[v].ty): st.first[i].full|=mask
+   arm_first(sc,st,sid,v)
+   return
+  if (st.first[i].full&mask)!=mask: return _unknown(sc,sid,target)
+ direct=eligible && !raw && (named==v || (ei.rk==RK_FIELD && ei.r3==0 && sm.einfo[sm.ctx.exprs[target].a].rk==RK_LOCAL))
+ if !direct:
+  if sm.ty_size(ei.ty)==0:
+   s=sm.ctx.stmts[sid]
+   emit_e123(sc,target,s.file,s.line,s.col,"cannot replace zero-sized owning storage through an address")
+   return
+  if reinit || ((st.flags[v]&FL_RAII)==0 && (!eligible || (st.live[v]!=LV_LIVE && !pending_close(sc,st,v)))): return _unknown(sc,sid,target)
+  for j..st.cpaths.len:
+   if st.cpaths[j].vid!=v: continue
+   vp=safety_borrow.extract_var_path(sc,target)
+   if !vp.ok || vp.vid!=v || vp.path.len==0 || state_is_path_closed(sc,st,v,vp.path): return _unknown(sc,sid,target)
+   break
+ lv=if reinit: closed_bits(sc,st,v,rep_member(sm,target).name) else: LV_LIVE
  s=sm.ctx.stmts[sid]
  if lv==0 { emit_e123(sc,target,s.file,s.line,s.col,"cannot replace a field with a closed subfield"); return }
  if (lv&LV_LIVE)!=0:
   if has_u(&own.b,v) || has_u(&own.a,v): emit_e130(sc,target,s.file,s.line,s.col,"replacement value borrows from the record being updated",SourceLoc{})
   _=safety_defer.check_cleanup_borrow(sc,st,v,ei.ty,target,s.file,s.line,s.col,target)
-  sc.dl.loc_info[v].has_field_rep=true
+  sc.dl.active=true; sc.dl.loc_info[v].has_field_rep=true
  lc=&sc.dl; k=sid<<16; child=if direct: _slot(lc,v,ei.r2) else: NO
  if idx=lc.rep_idx.get(k) { lc.reps[idx].live|=lv; lv=lc.reps[idx].live }
  else { lc.rep_idx.set(k,lc.reps.len); lc.reps.push(RawRep{=sid target child lid=v live=lv in_trust=sc.in_trust}) }

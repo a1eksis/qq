@@ -109,8 +109,8 @@ find(hay,needle str) ?uint:
    cost+=nl; i++
   while i<lim { if hp[i]==first&&hp[i+span]==needle[span]&&(nl==2||hay[i..i+nl]==needle): return i; i++ }
  none
-
-contains(hay,needle str) bool: if _=find(hay,needle): true else: false
+contains(hay,needle str) bool: find(hay,needle)!=none
+/// Returns two borrowed substrings of `s` split at the first `sep`, or none if absent.
 split_once(s,sep str) ?(str,str) { i=find(s,sep)?; (s[..i],s[i+sep.len..]) }
 rsplit_once(s,sep str) ?(str,str) { i=rfind(s,sep)?; (s[..i],s[i+sep.len..]) }
 
@@ -201,7 +201,7 @@ _parse_u64_slow(p const *byte,n uint)!badint:
   v=v*10+d; has_dig=true
  has_dig else badint; v
 
-/// Parses an unsigned base-10 integer (allows `_` separators) with overflow check.
+/// Parses an unsigned decimal integer without allocation. Allows `_` separators and checks overflow.
 parse_u64(s str)!badint:
  n=s.len; n>0 else badint
  trust:
@@ -227,7 +227,7 @@ parse_u64(s str)!badint:
    elif b!='_': fail badint
   v
 
-/// Parses a signed base-10 integer with exact `i64::MIN..=i64::MAX` range check.
+/// Parses a signed decimal integer without allocation. Checks the full `i64::MIN..=i64::MAX` range.
 parse_i64(s str) int!badint:
  s.len>0 else badint; neg=s[0]=='-'; u=parse_u64(s[(neg as uint)..])?
  if neg { u<=_I64_MIN_MAG else badint; (0-u) as int }
@@ -306,7 +306,7 @@ Buf.push_uint_fmt(v,spec uint) uses alloc:
  step=if kind==3: 1 else: 4; mask=(1<<step)-1
  n max=if kind==3: 64-clz(v|1) else: (67-clz(v|1))>>2
  reserve(n); len+=n
- trust { for i..n { ptr[len-1-i]=dig.ptr[v&mask]; v>>=step } }
+ for i..n { self[len-1-i]=dig[v&mask]; v>>=step }
 /// Formats signed integer `v` zero-padded to minimum total width `w` (including leading `-`).
 Buf.push_int_fmt(v int,w uint) uses alloc:
  if v<0 { push_byte('-'); _push_dec_pad(0-(v as uint),if w>1: w-1 else: 0) }
@@ -427,14 +427,9 @@ _bad_u64(s str) bool { ok=true; _=parse_u64(s) !_: ok=false; !ok }
 _bad_i64(s str) bool { ok=true; _=parse_i64(s) !_: ok=false; !ok }
 
 test "str helpers, parsing, and utf8":
- assert(eq("abc","abc")&&!eq("abc","abd"))
- assert(cmp("abc","abc")==0&&cmp("ab","abc")==-1&&cmp("b","a")==1)
- assert(starts_with("hello.qq","hel")&&ends_with("hello.qq",".qq"))
- assert((find("abcdef","cde") ?? 99)==2&&(find("abc","") ?? 99)==0)
- assert((find("abc","z") ?? 99)==99&&(find("ab","abc") ?? 99)==99)
- assert((rfind("bcddxxxxxx","bdd") ?? 99)==99&&(last_index_of_byte("bcxxxxxx",'b') ?? 99)==0)
- assert(!contains("bcddxxxxxx","bdd")&&(find("bcddxxxxxxbdd","bdd") ?? 99)==10)
- assert(contains("abcdef","cde")&&!contains("abcdef","xyz"))
+ assert(eq("abc","abc")&&!eq("abc","abd")&&cmp("abc","abc")==0&&cmp("ab","abc")==-1&&cmp("b","a")==1&&starts_with("hello.qq","hel")&&ends_with("hello.qq",".qq"))
+ assert((find("abcdef","cde") ?? 99)==2&&(find("abc","") ?? 99)==0&&(find("abc","z") ?? 99)==99&&(find("ab","abc") ?? 99)==99)
+ assert((rfind("bcddxxxxxx","bdd") ?? 99)==99&&(last_index_of_byte("bcxxxxxx",'b') ?? 99)==0&&!contains("bcddxxxxxx","bdd")&&(find("bcddxxxxxxbdd","bdd") ?? 99)==10&&contains("abcdef","cde")&&!contains("abcdef","xyz"))
  run=repeat("ab",128); pat=repeat("ab",32); pat.push("bbab")
  assert(!contains(run.as_str(),pat.as_str())&&(rfind(run.as_str(),pat.as_str()) ?? 999)==999)
  run.push_buf(&pat); run.push_buf(&pat); run.push("abababab")
@@ -442,17 +437,10 @@ test "str helpers, parsing, and utf8":
  assert(trim_left("  hi \n")=="hi \n"&&trim_right("  hi \n")=="  hi"&&trim("  hi \n")=="hi")
  assert((find("0123456789abcdef/","/") ?? 99)==16&&(rfind("/0123456789abcdef","/") ?? 99)==0)
  assert((index_of_byte("abc",'b') ?? 9)==1&&(last_index_of_byte("aba",'a') ?? 9)==2)
- assert(parse_u64("0")?==0&&parse_u64("1_234")?==1234)
- assert(parse_u64("123456789")?==123456789&&parse_u64("123456789012345")?==123456789012345)
- assert(parse_u64("_4_2_")?==42&&_bad_u64("__")&&_bad_u64("12345678\xff"))
- assert(parse_u64("18446744073709551615")?==0xffff_ffff_ffff_ffff)
- assert(_bad_u64("")&&_bad_u64("+")&&_bad_u64("-")&&_bad_u64("_")&&_bad_u64("12a"))
- assert(_bad_u64("18446744073709551616")&&_bad_u64("99999999999999999999"))
- assert(parse_i64("-99")?==-99&&parse_i64("0")?==0)
- assert(parse_i64("9223372036854775807")?==(_I64_MAX_U as int))
- assert(parse_i64("-9223372036854775808")?==(_I64_MIN_MAG as int))
- assert(_bad_i64("")&&_bad_i64("+")&&_bad_i64("-")&&_bad_i64("-_")&&_bad_i64("1x"))
- assert(_bad_i64("9223372036854775808")&&_bad_i64("-9223372036854775809"))
+ assert(parse_u64("0")?==0&&parse_u64("1_234")?==1234&&parse_u64("123456789")?==123456789&&parse_u64("123456789012345")?==123456789012345&&parse_u64("_4_2_")?==42&&parse_u64("18446744073709551615")?==0xffff_ffff_ffff_ffff)
+ assert(_bad_u64("__")&&_bad_u64("12345678\xff")&&_bad_u64("")&&_bad_u64("+")&&_bad_u64("-")&&_bad_u64("_")&&_bad_u64("12a")&&_bad_u64("18446744073709551616")&&_bad_u64("99999999999999999999"))
+ assert(parse_i64("-99")?==-99&&parse_i64("0")?==0&&parse_i64("9223372036854775807")?==(_I64_MAX_U as int)&&parse_i64("-9223372036854775808")?==(_I64_MIN_MAG as int))
+ assert(_bad_i64("")&&_bad_i64("+")&&_bad_i64("-")&&_bad_i64("-_")&&_bad_i64("1x")&&_bad_i64("9223372036854775808")&&_bad_i64("-9223372036854775809"))
  // RFC 3629 UTF-8 valid & invalid sequences.
  assert(is_utf8("1234567🐧")&&!is_utf8("0123456789abcdef0123456789abcde\xf0\x9f\x90"))
  assert(is_utf8("")&&is_utf8("hello ASCII 123")&&is_utf8("12345678€")&&!is_utf8("12345678\xe2\x82"))
@@ -489,7 +477,7 @@ test "str helpers, parsing, and utf8":
  assert(fb.as_str()=="true,3.5,-0,1e+20")
  k,v=split_once("a=b=c","=") else trap(); assert(k=="a"&&v=="b=c")
  p,q=rsplit_once("a/b/c","/") else trap(); assert(p=="a/b"&&q=="c")
- if _=split_once("abc",":"): assert(false)
+ assert(split_once("abc",":")==none)
  assert(parse_u64("12345678")?==12345678&&parse_u64("00000001")?==1&&parse_u64("99999999")?==99999999&&parse_u64("123456789")?==123456789&&parse_u64("0000000000000000000012345678")?==12345678)
  assert(parse_u64("12345678_90123456")?==1234567890123456&&_bad_u64("1234567a")&&_bad_u64("1234567/")&&_bad_u64("1234567:"))
  assert((find("aaaaaaaaaaaaab","aab") ?? 99)==11&&(find("0123456789abcdef","89") ?? 99)==8&&(find("0123456789abcdef","ef") ?? 99)==14)

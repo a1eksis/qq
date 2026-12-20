@@ -13,16 +13,18 @@ _fnv_mix(h word, s str) word:
  for b in s: r = (r ^ (b as word)) * _FNV_PRIME
  r
 
-_clamp_f64(x, lo, hi f64) f64: if x < lo: lo elif x > hi: hi else: x
+_clamp_f64(x, lo, hi f64) f64: if !(x > lo): lo elif x > hi: hi else: x
 
 _round_px(v f32) f32:
- if v >= 0: ((v + 0.5) as int) as f32
- else: ((v - 0.5) as int) as f32
+ if !(v == v): return 0
+ if v >= 2147483647.0: return 2147483647.0
+ if v <= -2147483647.0: return -2147483647.0
+ if v >= 0: ((v + 0.5) as int) as f32 else: ((v - 0.5) as int) as f32
 
 _push_f2(b *str.Buf, v f64) uses alloc:
+ if !(v == v) || !(v - v == 0.0) || v >= 1e16 || v <= -1e16 { b.push_f64(v); return }
  if v < 0 { b.push_byte('-'); v = -v }
- s = v * 100
- scaled = (s + 0.5) as uint
+ scaled = (v * 100.0 + 0.5) as uint
  b.push_u64(scaled / 100); b.push_byte('.')
  frac = scaled % 100
  b.push_byte(('0' as uint + frac / 10) as byte)
@@ -133,14 +135,16 @@ Ui._advance_parent(ow, oh f32):
  f.count++
 
 Ui.begin_frame(inp Input, fw, fh f32) uses alloc:
+ if !(fw > 0): fw = 0
+ if !(fh > 0): fh = 0
  input = inp; w = fw; h = fh
  arena.reset(); dl.clear(); scratch.clear()
  hot = 0; seq = 0; skipped = 0; id_stack[0] = _FNV_OFFSET; id_sp = 1
  dl.rect(0, 0, fw, fh, theme.bg)
  p = theme.pad
  iw = fw - p * 2; ih = fh - p * 2
- if iw < 0: iw = 0
- if ih < 0: ih = 0
+ if !(iw > 0): iw = 0
+ if !(ih > 0): ih = 0
  frames[0] = LayoutFrame{x=p y=p w=iw h=ih cx=p cy=p gap=theme.gap pad=p}
  sp = 1
 
@@ -226,14 +230,15 @@ Ui.label(s str) uses alloc:
 // Reserve the value first. The built-in font advances six pixels per byte.
 _draw_pair(dl *gfx.DrawList, t const *Theme, k, v str, x, right, y f32) uses alloc:
  sc=t.font_scale
- if sc<=0 || right<=x: return
+ if !(sc>0) || !(right>x): return
  vx=_round_px(right-gfx.measure_text(v,sc))
  if vx>=x && v.len>0:
   dl.text(vx,y,v,t.text,sc)
   right=vx-4
- if right<=x: return
+ if !(right>x): return
  if gfx.measure_text(k,sc)>right-x:
-  n=(((right-x)/sc+1)/6) as uint
+  lim=((right-x)/sc+1)/6
+  n=if !(lim>0): 0 elif lim>=(k.len as f32): k.len else: lim as uint
   if n<k.len: k=k[..n]
  dl.text(x,y,k,t.muted,sc)
 

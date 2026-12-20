@@ -325,29 +325,18 @@ cmd_std(st, n uint) int uses io alloc mem:
   if !parse_files_only(&ctx, &fv): return 1
   io.print(doc.format_sigs_ast(&ctx, SigsOpts{no_deps=true no_std=false layout=false lines=true json=as_json only_pub=!show_all root_mod=sub}))
   return 0
- dl = fs.list_dir(sdir) !_:
+ terms=vec.new<str>()
+ scan_std(&sp,sdir,as_json,&terms)
+
+scan_std(sp *Pool,sdir str,as_json bool,terms const *Vec<str>) int uses io alloc mem:
+ paths=find.modules(sp,sdir) !_:
+  if terms.len>0: return query_error(sdir,"qq find: cannot list directory",as_json)
   io.eprintln("qq std: cannot read std/"); return 1
- names = vec.new<str>()
- for i..dl.names.len { nm = dl.names[i]; if nm.len > 3 && str.ends_with(nm, ".qq"): names.push(sp.dup(nm)) }
- dl.close(); sort_strs(&names); sb = str.buf_with_cap(names.len * 80 + 16); cnt = 0
- if as_json: sb.push_byte('[')
- for i..names.len:
-  nm = names[i]; stem = nm[0..nm.len - 3]; fp = pkg_cache.join_raw(&sp, sdir, nm)
-  if fs.path_kind(fp) != fs.PK_FILE: continue
-  rok = true; src = fs.read_all(fp) !_ { rok = false; "" }
-  if !rok: continue
-  li = build_lines(src); loc = li.nlines; mdoc = if loc > 0: doc.strip_doc(get_line(src, &li, 1)) else: ""
-  ctx = ctx_new(); ctx.silent = true; fi = ctx.files.len; ctx.files.push(File{path=fp =src})
-  toks=lex.lex_vec(&ctx,fi,src); mid = prs.parse_module(&ctx, stem, fi, toks)
-  nt = 0; nf = 0; doc.count_pub_ast(&ctx, mid, &nt, &nf)
-  if as_json:
-   if cnt > 0: sb.push_byte(',')
-   sb.push("{\"name\":"); push_jstr(&sb, stem); sb.push(",\"loc\":"); sb.push_u64(loc); sb.push(",\"types\":"); sb.push_u64(nt); sb.push(",\"fns\":"); sb.push_u64(nf)
-   if mdoc.len > 0 { sb.push(",\"doc\":"); push_jstr(&sb, mdoc) }
-   sb.push_byte('}')
-  else { sb.push(stem); sb.push_byte(' '); sb.push_u64(loc); sb.push("L "); sb.push_u64(nt); sb.push("T "); sb.push_u64(nf); sb.push_byte('F'); if mdoc.len > 0 { sb.push(" — "); sb.push(mdoc) }; sb.push_byte('\n') }
-  cnt++; close_ctx_srcs(&ctx)
- if as_json: sb.push("]\n")
+ sb=str.buf_with_cap(paths.len*80+16)
+ idx=find.new_index()
+ name,err=idx.scan(&paths,terms,sp,&sb,as_json,false)
+ if err.len>0: return query_error(name,err,as_json)
+ if as_json: sb.push_byte('\n')
  io.print(sb.as_str())
  0
 

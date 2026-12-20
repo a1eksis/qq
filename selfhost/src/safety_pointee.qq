@@ -1,0 +1,127 @@
+/// Resolve indirect cleanup against the original owner before changing drop state.
+import ast.*; import tys.*; import safety_state.*; import safety_pointer.*
+
+_name(sc *SCtx,p Projection) str: if p.pid==0: "" else: sc.cp_strs[p.pid-1]
+
+close_aliases(sc *SCtx,st *State,vid,cid,fi,ln,col uint,kd str) bool uses alloc mem io:
+ any=false
+ for i..st.borrows.len:
+  b=st.borrows[i]
+  if b.src==vid:
+   _close_alias(sc,st,vid,b.own,cid,fi,ln,col,kd)
+   any=true
+ any
+
+_close_alias(sc *SCtx,st *State,vid,v,cid,fi,ln,col uint,kd str) uses alloc mem io:
+ use paths=vec.new<str>()
+ for i..st.pointers.len:
+  e=st.pointers[i]
+  if e.src!=vid || e.field<PTR_ADDRESS || e.own!=v: continue
+  path=_name(sc,e.via); dup=false
+  for j..paths.len { if paths[j]==path { dup=true; break } }
+  if !dup: paths.push(path)
+ if paths.len==0: paths.push("")
+ if paths.len>1 && v<st.live.len && st.live[v]!=0 { emit_e123(sc,cid,fi,ln,col,"ambiguous cleanup target, close each owner in its own branch"); return }
+ for path in paths: safety.close_vid(sc,cid,v,path,fi,ln,col,st,kd,cid|(1<<30),vid)
+ if v!=vid: _=state_set_inv(st,vid,invalidated(v,fi,ln,col),true)
+
+// Only a plain pointer or a single-field wrapper cannot carry another borrowed view.
+_borrower(sm *Sema,cur uint) uint:
+ while sm.einfo[cur].rk==RK_FIELD:
+  if sm.structs[sm.einfo[cur].r1].f_n!=1: return NO
+  cur=sm.ctx.exprs[cur].a
+ ei=sm.einfo[cur]
+ if ei.rk==RK_LOCAL: ei.r1 else: NO
+
+indirect_slot(sm *Sema,id uint) bool:
+ t=sm.einfo[id].ty
+ t!=NO && (sm.tys[t].kind==K_IFACE || (sm.is_ptr(t) && sm.ctx.exprs[id].kind==EK_INDEX))
+
+affect_pointers(sc *SCtx,st *State,target,cid,fi,ln,col uint,kd str) uses alloc mem io:
+ if target==NO || cid==(target|(1<<30)): return
+ sm=sc.sm; cur=target; key=cid|(1<<30)
+ while true:
+  ei=sm.einfo[cur]
+  if kd.len>0 && ei.rk==RK_WITH_FIELD && ei.ty!=NO && !sm.is_ptr(ei.ty) && sm.tys[ei.ty].kind!=K_IFACE:
+   safety_path.close_with_aliases(sc,st,target,ei.r1,cid,fi,ln,col,kd)
+   return
+  if ei.ty!=NO && (sm.is_ptr(ei.ty) || sm.tys[ei.ty].kind==K_IFACE):
+   use roots=pointer_values(sc,st,cur,kd.len==0)
+   if kd.len>0:
+    root=safety_borrow.extract_var_path(sc,cur)
+    suffix=""
+    if cur!=target:
+     t=safety_borrow.extract_var_path(sc,target)
+     if !t.ok || !root.ok || t.path.len<root.path.len: return
+     suffix=t.path[root.path.len..]
+    skip=_borrower(sm,cur)
+    use unique=vec.new<PtrPath>(); live=false
+    for r in roots:
+     v=r.base; if v==root.vid: continue
+     dup=false
+     for a in unique { if a.base==v && a.via.pid==r.via.pid { dup=true; break } }
+     if dup: continue
+     unique.push(r)
+     if v<st.live.len && st.live[v]!=0: live=true
+    if unique.len>1 && live:
+     emit_e123(sc,cid,fi,ln,col,"ambiguous cleanup target, close each owner in its own branch")
+     return
+    if unique.len==0 && !sc.in_trust && indirect_slot(sm,cur):
+     emit_e123(sc,cid,fi,ln,col,"cannot determine the owner of this cleanup target")
+    for r in unique:
+     path=_name(sc,r.via)
+     if suffix.len>0: path=pool.join2(sc.sp,path,suffix)
+     safety.close_vid(sc,cid,r.base,path,fi,ln,col,st,kd,key,skip)
+    return
+   base=pointer_path(sm,cur).base; root=sm.einfo[base]
+   via=if root.rk==RK_LOCAL: root.r1 else: NO
+   for i..roots.len: invalidate_owner(sc,st,roots[i].base,via,key,fi,ln,col)
+  if sm.ctx.exprs[cur].kind==EK_DEREF { cur=sm.ctx.exprs[cur].a; continue }
+  if ei.rk!=RK_FIELD: return
+  cur=sm.ctx.exprs[cur].a
+  if kd.len==0 && sm.einfo[cur].rk!=RK_FIELD && !pointer_alias(sc,st,cur): return
+
+// A pointer slot starts below the maximum 1 GiB inline layout.
+// Dynamic writes and vector pushes may name any element.
+ANY=1<<30
+
+alias_elem(sm *Sema,ty uint) bool:
+ ty!=NO && (sm.tys[ty].kind==K_IFACE || (sm.is_ptr(ty) && sm.struct_of(ty)!=NO))
+
+_shift(sm *Sema,idx,elem uint,p *Vec<PtrPath>):
+ x=sm.ctx.exprs[idx]
+ delta=if x.kind==EK_INT && x.ival<=ANY: x.ival*sm.ty_size(elem) else: ANY
+ for i..p.len { n=p[i].off+delta; p[i].off=if n<ANY: n else: ANY }
+
+table_places(sc *SCtx,st *State,base uint) Vec<PtrPath> uses alloc:
+ sm=sc.sm; b=sm.einfo[base]
+ if b.ty==NO: return vec.new<PtrPath>()
+ t=sm.tys[b.ty]
+ if t.kind==K_SLICE:
+  ex=sm.ctx.exprs[base]
+  if ex.kind==EK_SLICE:
+   p=table_places(sc,st,ex.a)
+   if ex.b!=NO: _shift(sm,ex.b,t.a,&p)
+   return p
+  out=vec.new<PtrPath>()
+  if b.rk==RK_LOCAL:
+   for e in st.pointers:
+    if e.src==b.r1 && e.field>=PTR_ADDRESS: out.push(PtrPath{e.own e.field-PTR_ADDRESS Projection{}})
+  return out
+ places=pointer_places(sc,st,base)
+ if t.kind!=K_ARRAY { for i..places.len: places[i].off=ANY }
+ places
+
+slot_places(sc *SCtx,st *State,id uint) Vec<PtrPath> uses alloc:
+ sm=sc.sm; e=sm.ctx.exprs[id]
+ places=table_places(sc,st,e.a)
+ _shift(sm,e.b,sm.einfo[id].ty,&places)
+ places
+
+slot_inputs(sc *SCtx,st *State,id,off uint,out *Vec<PtrPath>) uses alloc:
+ places=slot_places(sc,st,id)
+ for p in places:
+  for e in st.pointers:
+   if e.src==p.base && e.field<PTR_ADDRESS && (p.off==e.field || p.off==ANY || e.field==ANY):
+    key=if off>=PTR_ADDRESS: PTR_ADDRESS+e.via.off else: off
+    out.push(PtrPath{e.own key e.via})

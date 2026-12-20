@@ -7,6 +7,14 @@ struct Item: n uint
 Item.close() uses mem: calls+=n
 """
 
+_HELPERS = (("helper.qq", """struct Item: n uint
+Item.close(): n=0
+release(p *Item): p.close()
+Item.finish(): release(self)
+pair(other,target *Item): release(target)
+maybe(p *Item,flag bool): if flag: p.close()
+"""),)
+
 CASES = [
     Case(
         "void_return_order", "temporal", "run", "pass",
@@ -205,6 +213,48 @@ explicit() uses alloc:
  r=&b
 """,
         must_contain=("cannot reassign 'p'", "cannot reassign 'q'", "cannot reassign 'r'"),
+        selfhost_strict=True,
+    ),
+    *[
+        Case(name, "temporal", "check", "err:E123" if pinned else "pass",
+             f"""import helper
+f():
+ a=helper.Item{{1}}
+ b=helper.Item{{2}}
+ p=&a
+ {cleanup}
+ p=&b
+""", extra_files=_HELPERS, selfhost_strict=True,
+             must_contain=("cannot reassign 'p'",) if pinned else ())
+        for name, cleanup, pinned in (
+            ("mod_defer_helper_close_rebind", "defer helper.release(p)", True),
+            ("defer_helper_receiver", "defer p.finish()", True),
+            ("defer_drop_val_rebind", "defer drop_val(p)", True),
+            ("defer_helper_named", "c=helper.Item{3}\n defer helper.pair(target=p,other=&c)", True),
+            ("defer_helper_other", "c=helper.Item{3}\n defer helper.pair(target=&c,other=p)", False),
+            ("defer_helper_scope", "if true: defer helper.release(p)", False),
+            ("defer_helper_shadow", "defer:\n  p *helper.Item=&b\n  helper.release(p)", False),
+            ("double_indirection_defer_rebind", "q=&p\n defer (*q).close()", True),
+        )
+    ],
+    Case(
+        "defer_helper_conditional_param", "temporal", "check", "pass",
+        """import helper
+f(a,b *helper.Item,flag bool):
+ p=a
+ defer helper.maybe(p,flag)
+ p=b
+""", extra_files=_HELPERS, selfhost_strict=True,
+    ),
+    Case(
+        "defer_stale_single_target", "temporal", "check", "err:E130",
+        """import helper
+f():
+ a=helper.Item{1}
+ p=&a
+ a=helper.Item{2}
+ defer p.close()
+""", extra_files=_HELPERS, must_contain=("cleanup of 'p' invalidated by mutation of 'a'",),
         selfhost_strict=True,
     ),
     Case(

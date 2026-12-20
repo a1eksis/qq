@@ -1,12 +1,10 @@
-/// Ultra-compact CLI flag parser supporting `-f`, `--flag`, `-o val`, `-o=val`,
-/// `--out val`, `--out=val`, positional args, and `--` trailing passthrough.
+/// Parse `-f`, `--flag`, `-o val`, `-o=val`, `--out val`, `--out=val`, positional args and `--` passthrough.
 
 import std/map
 import std/str
 import std/vec
 
-/// Parsed command-line arguments (borrows strings from the caller's `argv`).
-/// Call `close()` when finished.
+/// Owns its tables and borrows the strings in `argv`.
 struct Args:
  flags map.StrMap
  vals vec.Vec<str>
@@ -14,45 +12,47 @@ struct Args:
  rest vec.Vec<str>
 
 _takes_val(valued,name str) bool:
- if valued.len==0||name.len==0: return false
  i=0; n0=name[0]; nl=name.len
+ // A fast first-byte match may land inside a name. Check both boundaries below.
+ if valued.len>=8&&valued[0]!=n0:
+  i=str.index_of_byte(valued,n0) else return false
  while i<valued.len:
   s=i
   while i<valued.len&&valued[i]!=',': i++
-  if i-s==nl&&valued[s]==n0&&(nl==1||valued[s..i]==name): return true
+  if i-s==nl&&valued[s]==n0&&(s==0||valued[s-1]==',')&&(nl==1||valued[s..i]==name): return true
   if i<valued.len: i++
  false
 
 _is_neg_num(s str) bool:
- if s.len==0||!str.is_digit(s[0]): return false
+ if !str.is_digit(s[0]): return false
  dots=0
- for c in s:
+ for c in s[1..]:
   if c=='.' { dots++; if dots>1: return false }
   elif !str.is_digit(c): return false
  true
 
-/// Parses `argv[start..argv.len]`. `valued` is a comma-separated list of flag
-/// names (without leading dashes) that consume the following token as a value
-/// (e.g. `"o,t,k,m,module,smt-dir"`).
-parse(argv []str,start uint,valued str) Args uses alloc mem:
+/// From `start`, flags listed in `valued` (e.g. "o,j,out") take the next token unless it is `--`. Any flag accepts `=value`. Repeats keep the last supplied value.
+parse(argv []str,start uint,valued str="") Args uses alloc mem:
  flags=map.str_new(); vals=vec.new<str>(); pos=vec.new<str>(); rest=vec.new<str>()
- i=if start<argv.len: start else: argv.len
+ i=start
  while i<argv.len:
   a=argv[i]; i++
-  if a=="--" { while i<argv.len { rest.push(argv[i]); i++ }; break }
-  if a.len>=2&&a[0]=='-':
-   is_long=a[1]=='-'
-   body=a[if is_long: 2 else: 1..]
-   if body.len==0||body[0]=='-'||body[0]=='=': pos.push(a)
-   elif !is_long&&'0'<=body[0]<='9'&&_is_neg_num(body)&&!_takes_val(valued,body): pos.push(a)
-   else:
-    if body.len>=2:
-     if eq=str.index_of_byte(body,'=') { vals.push(body[eq+1..]); flags.set(body[..eq],vals.len); continue }
-    if _takes_val(valued,body):
-     if i<argv.len&&argv[i]!="--" { vals.push(argv[i]); flags.set(body,vals.len); i++ }
-     elif !flags.has(body): flags.set(body,0)
-    elif !flags.has(body): flags.set(body,0)
-  else: pos.push(a)
+  if a.len<2||a[0]!='-':
+   begin=i-1
+   while i<argv.len&&(argv[i].len<2||argv[i][0]!='-'): i++
+   if i-begin==1: pos.push(a) else: pos.extend_slice(argv[begin..i])
+   continue
+  long=a[1]=='-'
+  body=a[if long: 2 else: 1..]
+  if body.len==0 { rest.extend_slice(argv[i..]); break } // --
+  if body[0] in '-','=' { pos.push(a); continue }
+  num=!long&&_is_neg_num(body)
+  if !num&&body.len>1:
+   if eq=str.index_of_byte(body,'=') { vals.push(body[eq+1..]); flags.set(body[..eq],vals.len); continue }
+  if body.len<=valued.len&&_takes_val(valued,body):
+   if i<argv.len&&argv[i]!="--" { vals.push(argv[i]); flags.set(body,vals.len); i++; continue }
+  elif num { pos.push(a); continue }
+  if vals.len==0||!flags.has(body): flags.set(body,0)
  Args{=flags vals pos rest}
 
 /// Returns true iff flag `name` was supplied (boolean or valued).
@@ -146,3 +146,10 @@ test "cli adversarial edge cases (missing val before --, neg args, empty, repeat
  av11 str[3] = ["qq","-5","val"]
  a11=parse(av11[..],1,"5")
  assert((a11.get("5") ?? "")=="val"&&a11.pos_len()==0)
+
+test "cli boolean defaults and exact option names":
+ av=["app","one","-","-v","--out=ok","--out","file"]
+ a=parse(av,1)
+ assert(a.get_or("out","")=="ok"&&a.pos_at(2)=="file")
+ b=parse(av,1,"rev,output,out")
+ assert(b.has("v")&&b.get("v")==none&&b.get_or("out","")=="file"&&b.pos_len()==2)

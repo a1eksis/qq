@@ -112,9 +112,11 @@ _free_s(s str) uses alloc:
  if s.len > 0: free(s.ptr as *byte)
 
 // Keep one parsed document. Drop its borrowed views before replacing a source.
+_empty_ctx() Ctx: Ctx{sp=pool.pool_new() fix_index=map.u64_new()}
+
 Docs._reset() uses alloc:
  if current==NO: return
- ctx.close(); li.close(); idents.close(); reply.close(); current=NO
+ ctx.close(); ctx=_empty_ctx(); li.close(); idents.close(); reply.close(); current=NO
 
 // LSP versions are signed 32-bit integers. NO lies outside that range.
 _version(td str) ?int:
@@ -250,8 +252,8 @@ _publish(uri str,v int,diagnostics str) uses alloc io:
  sb.push(f",\"diagnostics\":{diagnostics}}}}}")
  _send_msg(sb.as_str())
 
-_diagnostics(text str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str) Buf uses alloc:
- sb=str.buf_with_cap(2+ctx.diags.len*160)
+_diagnostics(text str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str,sb *Buf) uses alloc:
+ sb.reserve(2+ctx.diags.len*160)
  sb.push_byte('[')
  cnt=0; prev=NO; off=0; ch=0
  for d in ctx.diags:
@@ -265,18 +267,16 @@ _diagnostics(text str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str) Buf uses all
   if ln!=prev || at<off { ch=0; off=0; prev=ln }
   ch+=_utf16(line[off..at]); off=at
   cd=if d.code.len>0: d.code elif fb_code.len>0: fb_code else: "E100"
-  _push_lsp_diag(&sb,&cnt,ln,ch,ch+_tok_width(line,at),cd,d.msg)
+  _push_lsp_diag(sb,&cnt,ln,ch,ch+_tok_width(line,at),cd,d.msg)
  if cnt == 0 && ctx.diags.len == 0 && fb_code.len > 0:
-  _push_lsp_diag(&sb,&cnt,0,0,_tok_width(sigs.get_line(text,li,1),0),fb_code,fb_msg)
+  _push_lsp_diag(sb,&cnt,0,0,_tok_width(sigs.get_line(text,li,1),0),fb_code,fb_msg)
  sb.push_byte(']')
- sb
 
 Docs._load(i uint) uses io alloc mem:
  if current==i: return
- _reset()
- current=i
- ctx=ctx_new()
- li=sigs.build_lines(entries[i].text)
+ ctx.close(); ctx=ctx_new()
+ current=i; idents.clear(); reply.clear()
+ sigs.build_lines_into(entries[i].text,&li)
  pb=str.buf_new()
  _uri_path(entries[i].uri,&pb)
  path=ctx.sp.take(&pb)
@@ -292,7 +292,7 @@ Docs.publish(i uint) uses io alloc mem:
    sm=chk.check(&ctx)
    cli_aux.close_checked(&sm)
    if ctx.errs>0 { code="E100"; msg="check error" }
-  reply=_diagnostics(entries[i].text,&ctx,&li,code,msg)
+  _diagnostics(entries[i].text,&ctx,&li,code,msg,&reply)
  _publish(entries[i].uri,entries[i].version,reply.as_str())
 
 Docs._select(params str) bool uses alloc mem io:
@@ -411,7 +411,7 @@ Docs.hover(id_raw,params str) uses io alloc mem:
 
 run_lsp() int uses io alloc mem:
  rd = Reader{buf=str.buf_new()}
- docs = Docs{idx=map.str_new() current=NO}
+ docs = Docs{idx=map.str_new() current=NO ctx=_empty_ctx()}
  msg = str.buf_new(); meth = str.buf_new(); ub = str.buf_new(); tb = str.buf_new()
  shutdown = false; code int = 0
  while rd.read_msg(&msg):

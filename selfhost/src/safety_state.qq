@@ -17,12 +17,14 @@ struct OwnPair: b, a Vec<uint>
 struct OwnedItem: lid, fi, ln, col uint
 struct Cleanup: kind, cid, bind_vid, fi, ln, col, sid, p_s, p_n, v_s, v_n uint, in_trust bool
 struct RetSnap: has bool, fi, ln, col, eid, field uint, own OwnPair, vids Vec<uint>
-struct WithRoot: is_param_esc, is_local_esc bool, vid uint
+struct WithRoot: is_param_esc, is_local_esc, named bool, vid uint, place safety_borrow.VarPath, first,count,owner uint
+struct WithAlias: owner,pid uint
 struct PlaceKey: grp, rk, pid uint
 struct PlaceBorrow: grp, rk, pid uint, is_mut bool
 
 struct State:
  flags, live Vec<byte>
+ first Vec<drop_field.First>
  cpaths, dpaths Vec<CPath>
  borrows, arena, glob_alias Vec<BEdge>
  pointers Vec<Pointer>
@@ -41,6 +43,7 @@ struct SCtx:
  is_param Vec<byte>
  with_has Vec<byte>
  with_roots Vec<WithRoot>
+ with_aliases Vec<WithAlias>
  lid_name Vec<str>
  seen_owned Vec<byte>
  cp_strs Vec<str>
@@ -61,7 +64,7 @@ struct SCtx:
  c_bp, c_ap, c_obs, c_obn, c_oas, c_oan, tmp_u Vec<uint>
  c_segs Vec<str>
  tmp_own OwnPair
- born Vec<uint>; const_views Vec<byte>; lseq, cloop uint
+ born Vec<uint>; const_views,view_types Vec<byte>; lseq, cloop uint
 
 own_new() OwnPair: OwnPair{b=vec.new<uint>() a=vec.new<uint>()}
 OwnPair.close() uses alloc { b.close(); a.close() }
@@ -75,9 +78,7 @@ own_clone(o *OwnPair) OwnPair uses alloc:
  r
 
 state_new(nloc uint) State uses alloc:
- f = vec.with_cap<byte>(nloc); lv = vec.with_cap<byte>(nloc)
- for _i..nloc { f.push(0); lv.push(0) }
- State{flags=f live=lv cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<Invalidation>()}
+ State{flags=vec.zeros<byte>(nloc) live=vec.zeros<byte>(nloc) cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<Invalidation>()}
 
 _copy_pod<T>(dst *Vec<T>, src *Vec<T>) uses alloc:
  dst.clear(); n = src.len
@@ -92,6 +93,7 @@ state_reset_copy(dst *State, src *State) uses alloc:
   if dst.flags.cap < n { dst.flags.clear(); dst.flags.reserve(n) }
   trust { memcpy(dst.flags.ptr, src.flags.ptr, n); dst.flags.len = n }
   if src.live.len > 0 { if dst.live.cap < src.live.len { dst.live.clear(); dst.live.reserve(src.live.len) }; trust { memcpy(dst.live.ptr, src.live.ptr, src.live.len); dst.live.len = src.live.len } } elif dst.live.len > 0: dst.live.clear()
+ if src.first.len>0: _copy_pod<drop_field.First>(&dst.first,&src.first) elif dst.first.len>0: dst.first.clear()
  if src.cpaths.len > 0: _copy_pod<CPath>(&dst.cpaths, &src.cpaths) elif dst.cpaths.len > 0: dst.cpaths.clear()
  if src.dpaths.len > 0: _copy_pod<CPath>(&dst.dpaths, &src.dpaths) elif dst.dpaths.len > 0: dst.dpaths.clear()
  if src.borrows.len > 0: _copy_pod<BEdge>(&dst.borrows, &src.borrows) elif dst.borrows.len > 0: dst.borrows.clear()
@@ -154,6 +156,7 @@ state_union_chg(dst *State, src *State, source_first bool=false) bool uses alloc
  ch = safety_field.merge_storage(dst,src); n = dst.flags.len
  if n > 0 && src.flags.len >= n:
   trust { if _or_flags(dst.flags.ptr, src.flags.ptr, n): ch = true }
+ if src.first.len>0 && drop_field.join_first(dst,src): ch=true
  if dst.cpaths.len>0 && drop_field.join_old(dst,src): ch=true
  for cp in src.cpaths { if drop_field.join_new(dst,cp): ch=true }
  if drop_live.union_live(dst, src): ch = true
@@ -182,9 +185,9 @@ loop_edge(sc *SCtx, is_brk bool, st *State) uses alloc:
  if sc.loops.len == 0: return
  i = sc.loops.len - 1
  if is_brk:
-  if !sc.loops[i].has_brk { nb = safety_defer.state_take_clone(sc, st); sc.loops[i].brk = nb; sc.loops[i].has_brk = true }
+  if !sc.loops[i].has_brk { nb = safety_defer.state_take_clone(sc, st); safety_defer.move_empty(&sc.loops[i].brk,&nb); sc.loops[i].has_brk = true }
   else: _=state_union_chg(&sc.loops[i].brk, st)
- elif !sc.loops[i].has_cont { nc = safety_defer.state_take_clone(sc, st); sc.loops[i].cont = nc; sc.loops[i].has_cont = true }
+ elif !sc.loops[i].has_cont { nc = safety_defer.state_take_clone(sc, st); safety_defer.move_empty(&sc.loops[i].cont,&nc); sc.loops[i].has_cont = true }
  else: _=state_union_chg(&sc.loops[i].cont, st)
 
 state_bind_ref(st *State, vid uint, is_esc, is_pa bool, o *OwnPair) uses alloc:
@@ -237,7 +240,7 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
  safety_borrow.collect_owners(sc, val, st, &o)
  if view: safety_borrow.collect_place_owners(sc,val,st,&o.b)
  state_bind_ref(st, vid, is_esc, is_pa, &o)
- if o.b.len>1 && sm.is_ptr(vty): safety_index.mark_inherited(sc,st,val,o.b.len)
+ if o.b.len>1 && vty!=NO && (sm.tys[vty].kind in K_PTR,K_SLICE,K_IFACE): safety_index.mark_inherited(sc,st,val,o.b.len)
  if o.a.len==0:
   if o.b.len>0: safety_field.bind_storage(sc,st,vid,val)
   for i..o.b.len:
@@ -273,7 +276,7 @@ state_mark_path_closed(sc *SCtx, st *State, vid uint, path str) uses alloc mem:
  pid = intern_cpath(sc, path)
  for i..st.cpaths.len:
   if st.cpaths[i].vid == vid && st.cpaths[i].pid == pid: return
- st.cpaths.push(CPath{vid=vid pid=pid})
+ st.cpaths.push(CPath{vid=vid pid=pid maybe=sc.dl.in_ambig})
 
 state_is_path_deferred(sc *SCtx, st *State, vid uint, path str) bool:
  if path.len == 0 && vid < st.flags.len && (st.flags[vid] & FL_DEFER) != 0: return true
@@ -358,7 +361,7 @@ _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit 
  raw = own & (~(SLICE_PARAM | ROW_TABLE))
  for i..st.borrows.len:
   e = st.borrows[i]
-  if e.src == own || e.src == raw || e.src == skip || e.own != own || (sp && !(e.src < sc.const_views.len && sc.const_views[e.src] != 0)): continue
+  if e.src == own || e.src == raw || e.src == skip || e.own != own || (sp && !safety_index.reads_const_view(sc,e.src,own)): continue
   if field!=0 && e.field!=0 && safety_field.disjoint(field,e.field) { if own<64 && safety_field.param_vec(e.field) { st.param_views|=1<<own }; continue }
   if !safety_field.separate_storage(st,skip,e.src,true): _=state_set_inv(st,e.src,if implicit: invalidated(own) else: invalidated(own,fi,ln,col),true)
 
@@ -379,7 +382,7 @@ invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col u
 invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=NO) uses alloc mem io:
  if st.dpaths.len>0 && key==(target|(1<<30)): safety_defer.check_defer_write(sc,st,target,fi,ln,col)
  if sc.sm.einfo[target].rk==RK_FIELD || safety_pointer.pointer_alias(sc,st,target):
-  safety_pointer.affect_pointers(sc,st,target,key,fi,ln,col,"")
+  safety_pointee.affect_pointers(sc,st,target,key,fi,ln,col,"")
  if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
  if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0: return
  sm = sc.sm; cur = target; derefed = false; via_idx = false
@@ -468,7 +471,7 @@ bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
  sm = sc.sm; vty = if val != NO && val < sm.einfo.len: sm.einfo[val].ty else: NO
  safety_index.note_const_view(sc, vid, vty)
  if vty!=NO && sm.is_ptr(vty) { safety_field.bind_param_alias(sc,st,vid,val); safety_pointer.bind_pointers(sc,st,vid,val) }
- elif vty!=NO && sm.tys[vty].kind==K_STRUCT: safety_pointer.bind_pointers(sc,st,vid,val)
+ elif vty!=NO && (sm.tys[vty].kind in K_STRUCT,K_ARRAY,K_SLICE,K_IFACE): safety_pointer.bind_pointers(sc,st,vid,val)
  if vty!=NO && (st.flags[vid]&FL_PAL)!=0: safety_field.move_retained(sc,st,vid,val)
  if sm.globals.len == 0 || !(vty < sm.ty_flags.len && (sm.ty_flags[vty] & 1) != 0):
   if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)

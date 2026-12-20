@@ -1,17 +1,42 @@
 use super::*;
 
 impl Checker<'_> {
+    // Reserve the container for the loop, then bind the element like an indexed read.
+    pub(super) fn element_owners(&self, arena: &Arena, iter: ExprId, elem: Option<TyId>, sum: &SafetySummaries, sc: &mut SCtx, st: &State) -> OwnerPair {
+        let ty = self.expr_ty[iter.0 as usize];
+        let place = ty != NO_TY && (matches!(self.types.get(ty), Ty::Array { .. }) || self.vec_buf_elem(ty).is_some());
+        let mut own = self.expr_owners(arena, iter, sum, sc, st);
+        if place { self.collect_place_owners(arena, iter, sum, sc, st, &mut own.0); }
+        let copy = elem.filter(|&t| self.copied_pointer(t));
+        sc.iter_owners.extend(own.0.iter().map(|&root| (root, copy.filter(|_| root & SLICE_PARAM != 0))));
+        if elem.is_some_and(|t| self.copied_row(t)) {
+            if place {
+                own.0.clear();
+                own.1.clear();
+                self.index_owners(arena, iter, sum, sc, st, &mut own);
+            }
+            own.0.retain(|v| v & ROW_TABLE == 0);
+        }
+        own
+    }
+
     pub(super) fn safety_loop(&mut self, arena: &Arena, lp: &LoopParts<'_>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
         let mut cur = st.clone();
         let mut brk = State::default();
+        let mut post = None;
+        // Recheck writes after a back edge can retire an address proof.
+        let proof = sc.auto.ptr_writes;
         let mut converged = false;
+        let cd = lp.cond.map_or(Dest::Read, |c| self.binding_dest(arena, c, lp.vars[0].is_some(), sum));
         for iter in 0..16 {
             let mut ls = cur.clone();
             sc.scopes.push(FxMap::default());
             let (v0e, v0pa, v0o) = match lp.cond {
                 Some(c) => {
                     let pa = self.is_param_alias_expr(arena, c, sum, sc, &ls);
-                    let e = self.safety_expr(arena, c, sum, sc, &mut ls, Dest::Read);
+                    let e = self.safety_expr(arena, c, sum, sc, &mut ls, cd);
+                    // The false edge exits before binding the payload.
+                    post = Some(ls.clone());
                     let o = self.expr_owners(arena, c, sum, sc, &ls);
                     (e, pa, o)
                 }
@@ -22,14 +47,22 @@ impl Checker<'_> {
                     let vid = if let Some(c) = lp.cond { self.bind_condition(arena, c, vn, sum, sc, &mut ls) }
                         else { sc.def_var((6 + k as u32, lp.sid.0), vn) };
                     ls.bind(vid, k == 0 && v0e, k == 0 && v0pa, if k == 0 { v0o.clone() } else { Default::default() });
+                    if k == 0 && let Some(&ty) = self.stmt_var_ty.get(&lp.sid) { self.note_const_view(vid, ty, &mut ls); }
                 }
             }
-            if let Some(f) = lp.filter { self.safety_expr(arena, f, sum, sc, &mut ls, Dest::Read); }
+            let mut edges = LoopEdges { in_index: !sc.index_roots.is_empty(), ..Default::default() };
+            if let Some(f) = lp.filter {
+                self.safety_expr(arena, f, sum, sc, &mut ls, Dest::Read);
+                // The rejected element skips the body and its invariants.
+                edges.cont = ls.clone();
+                edges.has_cont = true;
+            }
             for &iv in lp.invs { self.safety_expr(arena, iv, sum, sc, &mut ls, Dest::Read); }
             // Body defers precede the postcondition. The binding outlives both.
             let binding = !lp.invs.is_empty() && !sc.auto.bindings.is_empty();
             if binding { sc.cleanups.push(std::mem::take(&mut sc.auto.bindings)); }
-            sc.loops.push(LoopEdges { cleanup_depth: sc.cleanups.len(), in_index: !sc.index_roots.is_empty(), ..Default::default() });
+            edges.cleanup_depth = sc.cleanups.len();
+            sc.loops.push(edges);
             let mut lfe = *fe;
             self.safety_block(arena, lp.body, sum, sc, &mut ls, Dest::Statement, if iter == 0 { fe } else { &mut lfe });
             let mut edges = sc.loops.pop().unwrap();
@@ -49,12 +82,12 @@ impl Checker<'_> {
             if !edges.has_cont { converged = true; break; }
             let before = cur.clone();
             cur.union_from(&edges.cont);
-            if cur == before { converged = true; break; }
+            if cur == before && (iter != 0 || proof == sc.auto.ptr_writes) { converged = true; break; }
         }
-        if !converged { sc.saturate_state(&mut cur); }
         let (raii, deferred) = (std::mem::take(&mut st.raii), std::mem::take(&mut st.deferred));
-        *st = cur;
+        *st = post.unwrap_or(cur);
         st.union_from(&brk);
+        if !converged { sc.saturate_state(st); }
         (st.raii, st.deferred) = (raii, deferred);
     }
 }

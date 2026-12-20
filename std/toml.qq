@@ -86,6 +86,11 @@ _valid_time(t str,tz bool) bool:
   if tzs.len==6&&(tzs[0]=='+'||tzs[0]=='-')&&_dig2(tzs,1,0,23)&&tzs[3]==':'&&_dig2(tzs,4,0,59): return true
  false
 
+_days_in_month(y, m uint) uint:
+ if m in 4, 6, 9, 11: 30
+ elif m == 2: if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0): 29 else: 28
+ else: 31
+
 _valid_bare_slow(v str) bool:
  n=v.len; if n==0: return false
  if n>=3&&v[0]=='0'&&(v[1] in 'x','o','b'):
@@ -98,8 +103,11 @@ _valid_bare_slow(v str) bool:
    u=u*base+d; pu=false
   return !pu
  if n>=10&&v[4]=='-'&&v[7]=='-':
-  for k..4 { if v[k]<'0'||v[k]>'9': return false }
-  if !_dig2(v,5,1,12)||!_dig2(v,8,1,31): return false
+  y=0
+  for k..4 { if v[k]<'0'||v[k]>'9': return false; y=y*10+((v[k]-'0') as uint) }
+  if !_dig2(v,5,1,12): return false
+  mo=((v[5]-'0') as uint)*10+((v[6]-'0') as uint)
+  if !_dig2(v,8,1,_days_in_month(y,mo)): return false
   return if n==10: true elif v[10] in 'T','t',' ': _valid_time(v[11..],true) else: false
  if n>=8&&v[2]==':': return _valid_time(v,false)
  neg=v[0]=='-'; r=v[(if v[0]=='+'||neg: 1 else: 0)..]
@@ -444,6 +452,8 @@ test "toml key scopes, scalars, utf8, and adversarial hardening":
  assert(_is_bad("x=1__0")&&_is_bad("x=_1")&&_is_bad("x=1_")&&_is_bad("x=01")&&_is_bad("x=-01")&&_is_bad("x=0x_1")&&_is_bad("x=0x1_"))
  assert(_is_bad("x=1._0")&&_is_bad("x=1_.0")&&_is_bad("x=1.")&&_is_bad("x=1e_2")&&_is_bad("x=true false")&&_is_bad("x=[1__0]"))
  assert(_is_bad("x=\"\"\"unclosed")&&_is_bad("x='''unclosed")&&_is_bad("x=\"a\x00b\"")&&_is_bad("x=\"a\x08b\"")&&_is_bad("x='a\x00b'"))
+ assert(_is_bad("d=2025-02-29")&&_is_bad("d=2025-02-30")&&_is_bad("d=2025-04-31")&&_is_bad("d=1900-02-29")&&_is_bad("d=2025-02-29T12:00:00Z"))
+ _=parse("a=2000-02-29\nb=2024-02-29T00:00:00Z\n")?
 
 test "toml grouped dates before comments and quoted keys":
  d=parse("days = [2024-02-29 #1: opening day\r\n]\nnext = [2024-03-01 09:30:00Z]")?

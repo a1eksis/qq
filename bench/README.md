@@ -9,6 +9,7 @@ python3 -m doctest bench/measure.py
 python3 bench/query_session.py
 python3 bench/lsp_session.py
 python3 bench/cli_resources.py
+python3 bench/find.py --qqc target/release/qqc
 python3 bench/safety_report.py --qqc target/release/qqc
 python3 bench/test_roots.py --wasm
 QQ_STD=std ./bin/qq d -t wasm32 examples/iteration.qq

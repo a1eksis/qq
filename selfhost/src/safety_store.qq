@@ -36,6 +36,19 @@ Table.update(fid uint,v []uint) bool uses alloc:
   if rows[r.start+i]!=v[i] { rows[r.start+i]=v[i]; changed=true }
  changed
 
+// Union a matching target's store rows. A thunk has an extra environment parameter.
+Table.include(idx uint,source *Table,fid,shift uint) uses alloc:
+ if fid!=NO && source.spans[fid].n<=shift: return
+ buf uint[64]
+ if fid==NO:
+  for i..64: buf[i]=~0
+  _=update(idx,buf[..]); return
+ src=source.spans[fid]; dst=spans[idx]; n=src.n-shift
+ for d..dst.n: buf[d]=rows[dst.start+d]
+ for d..n: buf[d]|=source.rows[src.start+shift+d]>>shift
+ n max=dst.n
+ _=update(idx,buf[..n])
+
 // A nonconvergent analysis shares one conservative result across all functions.
 Table.unknown() uses alloc:
  rows.clear()
@@ -43,13 +56,7 @@ Table.unknown() uses alloc:
  for i..spans.len: spans[i]=Span{0 64}
 
 Table.merge_from(other *Table) uses alloc:
- for fid..spans.len:
-  ro=other.spans[fid]
-  if ro.n==0: continue
-  r=spans[fid]; n=if r.n>ro.n: r.n else: ro.n; buf uint[64]
-  for i..r.n: buf[i]=rows[r.start+i]
-  for i..ro.n: buf[i]|=other.rows[ro.start+i]
-  _=update(fid,buf[..n])
+ for fid..spans.len: include(fid,other,fid,0)
 
 expand(fl *safety_sum.FlowCtx, dm, vm uint):
  if dm==0 || vm==0: return
@@ -114,7 +121,7 @@ propagate(fl *safety_sum.FlowCtx,fid uint,sb,sa,sexprs *uint,writable,gdst,hi_al
 
 loop_flow(fl *safety_sum.FlowCtx, sid, imb, ima uint) uses alloc:
  sm = fl.sm; ctx = sm.ctx; st = &ctx.stmts[sid]; sk = st.kind
- any_max = fl.max_chg_read; fl.loop_depth++
+ any_max = fl.max_chg_read; fl.loop_depth++; before = fl.close
  for _it..8:
   fl.stamp++; my_s = fl.stamp; fl.max_chg_read = 0
   if sk == SK_WHILE:
@@ -132,6 +139,7 @@ loop_flow(fl *safety_sum.FlowCtx, sid, imb, ima uint) uses alloc:
    if st.b != NO && ctx.exprs[st.b].kind > EK_DOTIDENT: safety_sum.expr_eff(fl, st.b)
    for q..st.f { ie = ctx.ids[st.e + q]; if ctx.exprs[ie].kind > EK_DOTIDENT: safety_sum.expr_eff(fl, ie) }
    _=safety_sum.stmts_flow(fl, st.c, st.d, false)
+  fl.close |= before // the loop may run zero times
   if fl.max_chg_read > any_max: any_max = fl.max_chg_read
   if fl.max_chg_read < my_s { fl.max_chg_read = any_max; fl.loop_depth--; return }
  nl = fl.env_b.len; top = ~0
@@ -140,6 +148,24 @@ loop_flow(fl *safety_sum.FlowCtx, sid, imb, ima uint) uses alloc:
  for k..64 { fl.store[k] = top; fl.store_a[k] = 0 }
  fl.store_n = 64; fl.glob = top; fl.close = top; fl.close_p = top; fl.mut_p = top; fl.ar_m = top; fl.backing_m = top
  fl.max_chg_read = fl.stamp; fl.loop_depth--
+
+place_mask(fl *safety_sum.FlowCtx, id uint) uint:
+ sm = fl.sm; cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ei = &sm.einfo[cur]; rk = ei.rk
+  if rk == RK_SELF_FIELD || rk == RK_SELF: return 1
+  if rk == RK_LOCAL || rk == RK_WITH_FIELD:
+   r1 = ei.r1
+   if r1 < fl.env_b.len { if fl.loop_depth > 0 { fl.read_stamp[r1] = fl.stamp }; return fl.env_b[r1] | fl.env_a[r1] }
+   return 0
+  if rk == RK_CAPTURE: return if fl.in_lambda: (if ei.r1 < fl.cap_b.len: fl.cap_b[ei.r1] | fl.cap_a[ei.r1] else: 0) else: 2
+  ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_ADDROF: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB): return place_mask(fl, ex.b) | place_mask(fl, ex.c)
+  else: return 0
+  d++
+ 0
 
 with_direct_mask(fl *safety_sum.FlowCtx, eid uint) uint:
  sm = fl.sm; id = eid
@@ -367,7 +393,7 @@ lambda_flow(fl *safety_sum.FlowCtx, id, bs, bn uint) uint uses alloc:
    sub.cap_dir.push(if ol < fl.direct.len: fl.direct[ol] else: 0); sub.cap_glob.push(if ol < fl.glob_loc.len: fl.glob_loc[ol] else: 0)
  _=safety_sum.stmts_flow(&sub, bs, bn, true)
  fl.mut_slots |= sub.mut_slots; fl.mut_p |= sub.mut_p; fl.ar_m |= sub.ar_m; fl.backing_m |= sub.backing_m
- fl.close |= sub.close; fl.close_p |= sub.close_p; fl.glob |= sub.glob
+ fl.close |= sub.close | sub.ret_close; fl.close_p |= sub.close_p; fl.glob |= sub.glob
  if sub.used_fp: fl.used_fp = true
  for i..sub.store_n: expand(fl, 1 << i, sub.store[i])
  for i..sub.store_an: expand_a(fl, 1 << i, sub.store_a[i])

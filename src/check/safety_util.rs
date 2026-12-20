@@ -188,29 +188,6 @@ pub(super) fn contains_mut_ptr(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>
     }
 }
 
-pub(super) fn collect_defer_closes(arena: &Arena, expr_res: &HashMap<ExprId, ExprRes>, body: &[StmtId], out: &mut Vec<ExprId>) {
-    for &sid in body {
-        match arena.get_stmt(sid).0 {
-            Stmt::Expr(e) => if let Expr::Call { callee, args, .. } = arena.get_expr(*e).0 {
-                if args.is_empty() && matches!(expr_res.get(e), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))
-                    && let Expr::Field { base, name } = arena.get_expr(*callee).0 && name == "close"
-                { out.push(*base); }
-                else if args.len() == 1 && matches!(expr_res.get(e), Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Free))))
-                { out.push(peel_casts(arena, args[0].value)); }
-            },
-            Stmt::If { then_body, elifs, else_body, .. } => {
-                collect_defer_closes(arena, expr_res, then_body, out);
-                for (_, _, b) in elifs { collect_defer_closes(arena, expr_res, b, out); }
-                collect_defer_closes(arena, expr_res, else_body, out);
-            }
-            Stmt::Match { arms, .. } => for a in arms { collect_defer_closes(arena, expr_res, &a.body, out); },
-            Stmt::While { body: b, .. } | Stmt::ForRange { body: b, .. } | Stmt::ForIter { body: b, .. }
-            | Stmt::Trust { body: b, .. } | Stmt::Defer(b) => collect_defer_closes(arena, expr_res, b, out),
-            _ => {}
-        }
-    }
-}
-
 impl Checker<'_> {
     #[inline] pub(super) fn mod_meta(&self) -> ModMeta<'_> { ModMeta { names: &self.mod_name_list, is_std: &self.mod_is_std } }
     #[inline] pub(super) fn is_local_expr(&self, id: ExprId) -> bool { matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) }

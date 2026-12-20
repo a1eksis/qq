@@ -12,7 +12,7 @@ ENTRY = "selfhost/src/main.qq"
 
 # Intercept calls made by generated code only. realpath(p,NULL) also returns owned storage.
 COUNTERS = r"""
-static long live;
+static _Atomic long live;  // serve verifies source files across worker threads.
 static void *count_new(void *p) { if (p) ++live; return p; }
 static void count_free(void *p) { if (p) --live; free(p); }
 static void *count_resize(void *p, size_t n) {
@@ -144,12 +144,15 @@ def check(qq, tmp):
 
     check_impact(run, tmp)
     check_cost(run, tmp)
+    run("std", "--json")
+    run("find", "Buf.push", "--json")
+    run("find", "--json", code=2)
     hello = "examples/hello.qq"
     for cmd in ("c", "sigs", "m", "map --json --dead", "doc", "v", "safety --json", "x main", "run -t interp"):
         run(*cmd.split(), hello)
     for target in ("aarch64", "x64-linux", "wasm32", "c11"):
         run("build", "-t", target, "-o", tmp / "out", hello)
-    run("serve", hello, stdin="c\nsafety\ncost\ns\nx main\nrefs main\nrefs main --count\nimpact main\nimpact unknown\n" * 3)
+    run("serve", hello, stdin="c\nfind Buf.push\nsafety\ncost\ns\nfind parse decimal\nx main\nrefs main\nrefs main --count\nimpact main\nimpact unknown\n" * 3)
     run("c", "--dead", ENTRY)
     bad = tmp / "bad.qq"
     for src in ("main(\n", "main(): bad\n"):

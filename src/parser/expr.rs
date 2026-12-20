@@ -10,7 +10,7 @@ impl Parser<'_> {
         let pb = self.in_brace; self.in_brace = true; let r = f(self); self.in_brace = pb; r
     }
 
-    fn with_delim<T>(&mut self, in_call_arg: bool, stop_at_as: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn with_delim<T>(&mut self, in_call_arg: bool, stop_at_as: bool, f: impl FnOnce(&mut Self) -> T) -> T {
         let (pi, pv) = (self.in_inline_if(), self.val_end());
         self.set_in_inline_if(false); self.set_val_end(0);
         let r = self.with_flags(in_call_arg, stop_at_as, f);

@@ -29,6 +29,7 @@ struct Session:
  graph impact.Graph
  watch Watch
  vpool VerifyPool
+ std_index find.Index
  check_out,safety_out,cost_out,sig,x_buf Buf
  x_map map.StrMap
  x_vals Vec<str>
@@ -183,9 +184,11 @@ Watch.same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool) bool uses allo
    if !same { ok=false; break }
  scratch byte[_VERIFY_BYTES]
  if par: return vp.finish(ok,scratch[..])
- if !ok: return false
- for i..ctx.files.len:
-  if !_file_same(ctx.files[i].path,ctx.files[i].src,scratch[..]): return false
+ ok && _files_same(&ctx.files,scratch[..])
+
+_files_same(loaded const *Vec<File>,scratch bytes) bool uses io:
+ for f in *loaded:
+  if !_file_same(f.path,f.src,scratch[..]): return false
  true
 
 Session._clear_caches() uses alloc:
@@ -194,7 +197,7 @@ Session._clear_caches() uses alloc:
 
 Session.close() uses alloc mem sync:
  vpool.close()
- watch.close()
+ watch.close(); drop_val(&std_index)
  plan.close()
  drop_val(&graph)
  close_checked(&sm)
@@ -311,8 +314,39 @@ _text(out *Buf,s str) uses alloc:
  sigs.push_jstr(out,s)
  out.push("}\n")
 
+// The project graph omits unimported std modules. Check the sorted file set too.
+Session._same_std(paths const *Vec<str>) bool uses io alloc mem sync:
+ if std_index.files.len!=paths.len: return false
+ for i..paths.len:
+  if std_index.files[i].path!=paths[i]: return false
+ par=vpool.start(&std_index.files)
+ scratch byte[_VERIFY_BYTES]
+ if par: return vpool.finish(true,scratch[..])
+ _files_same(&std_index.files,scratch[..])
+
+Session._find(line str,pos *uint,sp *pool.Pool,out *Buf) uses alloc mem io sync:
+ terms=vec.new<str>()
+ while true:
+  term=_word(line,pos)
+  if term.len==0: break
+  if term[0]=='-' { terms.clear(); break }
+  terms.push(term)
+ if terms.len==0 { _error(out,"expected find TERMS..."); return }
+ sdir=find_cli_std_dir(sp)
+ if sdir.len==0 { query_error_json("std","qq find: set QQ_STD",out); return }
+ paths=find.modules(sp,sdir) !_ { query_error_json(sdir,"qq find: cannot list directory",out); return }
+ out.push("{\"ok\":true,\"out\":")
+ if _same_std(&paths): std_index.search(&terms,sp,out)
+ else:
+  std_index.clear()
+  name,err=std_index.scan(&paths,&terms,sp,out,true,true)
+  if err.len>0:
+   std_index.clear(); out.clear(); query_error_json(name,err,out); return
+ out.push("}\n")
+
 Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc mem io sync:
  pos=0; op=_word(line,&pos)
+ if op=="find" { _find(line,&pos,sp,out); return false }
  named=op in "x","refs","impact"
  name=if named: _word(line,&pos) else: ""
  opt=_word(line,&pos)
@@ -328,7 +362,7 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
    opt=_word(line,&pos)
  elif opt.len>0: bad=true
  if bad || (!named && !(op in "c","s","safety","cost")) || (named && (name.len==0 || name[0]=='-')):
-  _error(out,"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count]")
+  _error(out,"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | find TERMS...")
   return false
  msg=resolve_inputs(sp,files)
  if msg.len>0 { _error(out,msg); return false }
@@ -391,7 +425,7 @@ _reply(sess *Session,line str,long bool,st,n uint,out *Buf) bool uses alloc mem 
 run(st,n uint) int uses io alloc mem sync:
  for i in st..n { if str.starts_with(os.argv(i),"-"): return err_flag("serve",os.argv(i)) }
  ctx=ctx_new(); defer close_ctx_srcs(&ctx)
- use sess=Session{sm=tys.sema_new(&ctx) plan=query_cache.new(true) watch=Watch{wp=pool.pool_new()} x_map=map.str_new() x_pool=pool.pool_new()}
+ use sess=Session{sm=tys.sema_new(&ctx) plan=query_cache.new(true) watch=Watch{wp=pool.pool_new()} std_index=find.new_index() x_map=map.str_new() x_pool=pool.pool_new()}
  use out=str.buf_new()
  use line=str.buf_new()
  data byte[4096]; long=false

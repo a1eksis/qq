@@ -17,12 +17,18 @@ is_call_free(sm *Sema, id uint) bool:
  if k == EK_INDEX: return !ex.flag && is_scalar(sm, sm.einfo[id].ty) && is_call_free(sm, ex.a) && is_call_free(sm, ex.b)
  if k == EK_BINARY: return !((ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty)) && is_call_free(sm, ex.b) && is_call_free(sm, ex.c)
  false
+is_trap_free(sm *Sema, id uint) bool:
+ if id == NO { return true }; if drop_plan.expr_acts(sm, id).1 > 0 || drop_plan.has_temp(sm, id): return false
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k == EK_INT || k == EK_CHAR || k == EK_BOOL || k == EK_FLOAT { return true } elif k == EK_IDENT { rk = sm.einfo[id].rk; return rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_CONST || (rk == RK_ENUM_VAL && !sm.enums[sm.einfo[id].r1].is_tagged) }
+ if k == EK_UNARY || (k == EK_CAST && is_scalar(sm, sm.einfo[id].ty)): return is_trap_free(sm, ex.b)
+ k == EK_BINARY && ex.a != BO_DIV && ex.a != BO_REM && ex.a != BO_LAND && ex.a != BO_LOR && !sm.is_str_like(sm.einfo[ex.b].ty) && is_trap_free(sm, ex.b) && is_trap_free(sm, ex.c)
 int_cc(op uint, sg bool) uint: if op == BO_EQ: CC_E elif op == BO_NE: CC_NE elif op == BO_LT: (if sg: CC_L else: CC_B) elif op == BO_LE: (if sg: CC_LE else: CC_BE) elif op == BO_GT: (if sg: CC_G else: CC_A) else: (if sg: CC_GE else: CC_AE)
 swap_cmp(op uint) uint: if op == BO_LT: BO_GT elif op == BO_LE: BO_GE elif op == BO_GT: BO_LT elif op == BO_GE: BO_LE else: op
 _lhs_reg(g *XGen, eid uint) uint { pr = pinned_read(g, eid); if pr != 0: return pr; x64_expr.emit_val(g, eid, 0); RAX }
 _emit_vf(g *XGen, eid uint) uses alloc mem { if can_simple(g.sm, eid, g.sm.einfo[eid].ty) { _= try_emit_simple(g, eid, RAX) } else: x64_expr.emit_val(g, eid, 0) }
 _emit_mul_const(g *XGen, eid, c, cty uint):
- if c == 0 { if !is_call_free(g.sm, eid): x64_expr.emit_val(g, eid, 0); g.a.mov_ri64(RAX, 0); return }
+ if c == 0 { if !is_trap_free(g.sm, eid): x64_expr.emit_val(g, eid, 0); g.a.mov_ri64(RAX, 0); return }
  lr = _lhs_reg(g, eid)
  if c == 1: g.a.mov_rr(RAX, lr) elif c == 2: g.a.lea_idx(RAX, lr, lr, 0, 0) elif c == 3: g.a.lea_idx(RAX, lr, lr, 1, 0) elif c == 5: g.a.lea_idx(RAX, lr, lr, 2, 0) elif c == 9: g.a.lea_idx(RAX, lr, lr, 3, 0)
  elif (c & (c - 1)) == 0 { g.a.mov_rr(RAX, lr); g.a.shl_i(RAX, ctz64(c)) }
@@ -42,7 +48,7 @@ _emit_and_const(g *XGen, lr, mask uint):
  if fits_i32(mask): g.a.and_i(RAX, mask as int) else { g.a.mov_ri64(RCX, mask); g.a.and_(RAX, RCX) }
 
 _emit_udiv_const(g *XGen, lhs, d, cty uint, is_rem bool) bool:
- if d == 1 { if !is_rem || !is_call_free(g.sm, lhs) { x64_expr.emit_val(g, lhs, 0) }; if is_rem: g.a.mov_ri64(RAX, 0) else: norm_reg(g, RAX, cty); return true }
+ if d == 1 { if !is_rem || !is_trap_free(g.sm, lhs) { x64_expr.emit_val(g, lhs, 0) }; if is_rem: g.a.mov_ri64(RAX, 0) else: norm_reg(g, RAX, cty); return true }
  if (d & (d - 1)) == 0 { lr = _lhs_reg(g, lhs); if is_rem: _emit_and_const(g, lr, d - 1) else { g.a.mov_rr(RAX, lr); g.a.shr_i(RAX, ctz64(d)) }; norm_reg(g, RAX, cty); return true }
  if g.sm.tys[cty].a != 64: return false
  m = magic.magic_u64(d); if !m.ok: return false
@@ -57,7 +63,7 @@ _emit_udiv_const(g *XGen, lhs, d, cty uint, is_rem bool) bool:
 _emit_sdiv_const(g *XGen, lhs, du, cty uint, is_rem bool) bool:
  if g.sm.tys[cty].a != 64 || du == (1 << 63): return false
  di = du as int
- if di == 1 { if !is_rem || !is_call_free(g.sm, lhs) { x64_expr.emit_val(g, lhs, 0) }; if is_rem { g.a.mov_ri64(RAX, 0) }; return true }
+ if di == 1 { if !is_rem || !is_trap_free(g.sm, lhs) { x64_expr.emit_val(g, lhs, 0) }; if is_rem { g.a.mov_ri64(RAX, 0) }; return true }
  if di == -1 { lr = _lhs_reg(g, lhs); if is_rem: g.a.mov_ri64(RAX, 0) else { g.a.mov_rr(RAX, lr); g.a.neg(RAX) }; return true }
  neg_d = di < 0; ad = if neg_d: 0 - du else: du
  if (ad & (ad - 1)) == 0:

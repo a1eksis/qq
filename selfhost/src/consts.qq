@@ -35,23 +35,24 @@ _exact_div_rem(am uint, an, ao bool, bm uint, bn, bo, rem bool) CVal:
  m = if rem: am % bm else: am / bm; ng = m != 0 && (if rem: an else: an != bn)
  CVal{ok=true ty=T_I64 val=_exact_raw(m, ng) mag=m untyped=true is_neg=ng}
 
-_exact_cmp(op, am uint, an, ao bool, bm uint, bn, bo bool) uint:
- if op == BO_EQ: return if !ao && !bo && an == bn && am == bm: 1 else: 0
- if op == BO_NE: return if ao || bo || an != bn || am != bm: 1 else: 0
+_exact_cmp(op, am uint, an bool, bm uint, bn bool) uint:
+ if op == BO_EQ: return if an == bn && am == bm: 1 else: 0
+ if op == BO_NE: return if an != bn || am != bm: 1 else: 0
  lt = if an != bn: an elif an: am > bm else: am < bm
  eq = an == bn && am == bm
  if op == BO_LT: (if lt: 1 else: 0) elif op == BO_LE: (if lt || eq: 1 else: 0) elif op == BO_GT: (if !lt && !eq: 1 else: 0) elif op == BO_GE: (if !lt: 1 else: 0) else: 0
 
-_eval_exact_bin(sm *Sema, op uint, lv, rv CVal) CVal:
- if is_cmp(op): return CVal{ok=true ty=T_BOOL val=_exact_cmp(op, lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf)}
+_eval_exact_bin(sm *Sema, op uint, lv, rv CVal, ex Expr, rep bool) CVal uses alloc mem io:
+ if is_cmp(op):
+  if lv.ovf || rv.ovf { if rep { err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "integer constant overflow in comparison") }; return _cbad() }
+  return CVal{ok=true ty=T_BOOL val=_exact_cmp(op, lv.mag, lv.is_neg, rv.mag, rv.is_neg)}
+ if op in BO_ADD, BO_SUB, BO_MUL, BO_DIV, BO_REM:
+  res = if op == BO_ADD: _exact_add(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf) elif op == BO_SUB: _exact_add(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.mag != 0 && !rv.is_neg, rv.ovf) elif op == BO_MUL: _exact_mul(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf) else: _exact_div_rem(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf, op == BO_REM)
+  if res.ok && !res.is_neg && lv.ty != T_I64 && rv.ty != T_I64: res.ty = T_U64
+  return res
  if !lv.is_neg && !rv.is_neg && !lv.ovf && !rv.ovf && lv.ty != T_I64 && rv.ty != T_I64:
-  if (op == BO_DIV || op == BO_REM) && rv.mag == 0: return _cbad()
   r = eval_int_op(sm, op, lv.mag, rv.mag, T_U64)
   return CVal{ok=true ty=T_U64 val=r mag=r untyped=true}
- if op == BO_ADD: return _exact_add(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf)
- if op == BO_SUB: return _exact_add(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.mag != 0 && !rv.is_neg, rv.ovf)
- if op == BO_MUL: return _exact_mul(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf)
- if op == BO_DIV || op == BO_REM: return _exact_div_rem(lv.mag, lv.is_neg, lv.ovf, rv.mag, rv.is_neg, rv.ovf, op == BO_REM)
  r = eval_int_op(sm, op, lv.val, rv.val, T_I64)
  ng = (r as int) < 0; m = if ng: 0 - r else: r
  CVal{ok=true ty=T_I64 val=r mag=m untyped=true is_neg=ng ovf=lv.ovf || rv.ovf}
@@ -235,7 +236,7 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
   if lv.is_fl || rv.is_fl || (goal!=NO && lv.untyped && rv.untyped):
    return numeric.fold(sm,ex,lv,rv,goal,rep)
   if op == BO_LAND || op == BO_LOR: return _cbad()
-  if lv.untyped && rv.untyped: return _eval_exact_bin(sm, op, lv, rv)
+  if lv.untyped && rv.untyped: return _eval_exact_bin(sm, op, lv, rv, ex, rep)
   if (op == BO_DIV || op == BO_REM) && rv.val == 0: return _cbad()
   ty = if op == BO_SHL || op == BO_SHR: lv.ty elif lv.untyped: rv.ty elif rv.untyped: lv.ty else: sm.unify(lv.ty, rv.ty)
   res = eval_int_op(sm, op, lv.val, rv.val, ty)
@@ -327,11 +328,13 @@ _step_const_array(sm *Sema, mi uint, dl Decl, mk str, rep bool) bool uses alloc 
 step_consts(sm *Sema, rep bool) bool uses alloc mem io:
  chg = false
  for mi..sm.ctx.mods.len:
-  m = sm.ctx.mods[mi]
+  m = sm.ctx.mods[mi]; use seen = map.str_new()
   for di..m.decl_n:
    dl = sm.ctx.decls[m.decl_s + di]
-   if dl.kind != DK_CONST: continue
-   if step_const(sm, mi, dl, rep): chg = true
+   if dl.kind == DK_TEST || (dl.kind == DK_FN && sm.ctx.fndecls[dl.a].recv.len > 0): continue
+   if seen.has(dl.name): continue
+   seen.set(dl.name, 1)
+   if dl.kind == DK_CONST && step_const(sm, mi, dl, rep): chg = true
  chg
 
 step_const(sm *Sema, mi uint, dl Decl, rep bool) bool uses alloc mem io:

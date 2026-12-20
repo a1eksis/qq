@@ -209,6 +209,66 @@ _add_calls(sm *Sema, id, f, extra uint):
  sm.tids.push(f); sm.einfo[id].ord_n++
  if extra != NO { sm.tids.push(extra); sm.einfo[id].ord_n++ }
 
+// An argument may borrow a formatted literal for one synchronous direct call.
+// No other parameter may transfer ownership or carry a writable reference.
+_plain(sm *Sema, ty uint) bool: ty < sm.tys.len && (sm.tys[ty].kind in K_BOOL,K_INT,K_FLOAT)
+_arg_ok(fc *chk.FnCtx, ty uint) bool:
+ sm = fc.sm
+ if ty == T_STR || _plain(sm, ty): return true
+ if ty >= sm.tys.len || sm.tys[ty].kind != K_STRUCT: return false
+ st = sm.structs[sm.tys[ty].a]
+ for i..st.f_n: if !_plain(sm, sm.sfields[st.f_s+i].ty): return false
+ !drop_plan.has_close(fc, ty)
+
+accepts_views(fc *chk.FnCtx, fid uint) bool uses alloc mem io:
+ sm = fc.sm; f = sm.fns[fid]
+ if f.fallible || f.recv != NO || (f.ret != T_VOID && !_plain(sm, f.ret)): return false
+ for i..f.par_n: if !_arg_ok(fc, sm.fparams[f.par_s+i].ty): return false
+ true
+
+borrow_arg(fc *chk.FnCtx, id uint) bool uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx
+ if ctx.exprs[id].kind != EK_FSTR: return false
+ ty = sm.einfo[id].ty
+ if ty >= sm.tys.len || sm.tys[ty].kind != K_STRUCT: return false
+ st = sm.structs[sm.tys[ty].a]
+ if !ctx.mods[st.module].is_std || st.name != "Buf" || st.f_n < 2: return false
+ // Native backends read the leading ptr,len pair as a str descriptor.
+ p = sm.sfields[st.f_s]; n = sm.sfields[st.f_s+1]
+ if p.name != "ptr" || p.off != 0 || n.name != "len" || n.off != 8 || n.ty != T_U64: return false
+ if !sm.is_ptr(p.ty) || sm.tys[p.ty].a != T_U8: return false
+ if sm.einfo[id].r2 == NO:
+  e = ctx.exprs[id]; cf = drop_plan.lookup_close_fn(fc, ty, e.file, e.line, e.col)
+  if cf == NO: return false
+  fc.record_call(cf); _add_calls(sm, id, cf, NO); sm.einfo[id].r2 = cf
+ sm.einfo[id].ty = T_STR; sm.einfo[id].r3 = 1
+ true
+
+_receiver(sm *Sema, ex Expr) bool uses mem:
+ ci = sm.einfo[ex.a]
+ ci.rk == RK_METHOD && ci.r2 == 0 && drop_plan.pending_cf(sm, sm.ctx.exprs[ex.a].a) != NO
+
+_arg_view(sm *Sema, ex Expr) bool:
+ for i..ex.ival:
+  id = sm.ctx.cargs[ex.d+i].val
+  if sm.einfo[id].ty == T_STR && sm.ctx.exprs[id].kind == EK_FSTR: return true
+ false
+
+has_view(sm *Sema, ex Expr) bool uses mem: _receiver(sm,ex) || _arg_view(sm,ex)
+
+borrowed_format(sm *Sema, av uint) bool:
+ a = sm.ctx.exprs[av]
+ a.kind == EK_ADDROF && sm.ctx.exprs[a.a].kind == EK_FSTR
+
+// Guarded borrowed formats and the receiver stay in the caller. Other
+// methods take ownership of their argument temporaries at dispatch.
+finish_call(sm *Sema, ex Expr, base uint, depth *uint) bool uses mem:
+ if _receiver(sm,ex):
+  if *depth > base + 1:
+   for i..ex.ival: if borrowed_format(sm, sm.ctx.cargs[ex.d+i].val): return true
+  *depth = base+1; return true
+ _arg_view(sm,ex)
+
 // A fresh argument or receiver stays guarded until the call starts. Only
 // inspect explicit f-strings, never a borrowed pointer to an existing owner.
 guard_arg(fc *chk.FnCtx, av, start, end uint) uses alloc mem io:

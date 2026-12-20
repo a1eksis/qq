@@ -29,14 +29,13 @@ _adler32(data []byte) word:
  ((s2 << 16) | s1) as word
 
 _paeth(a, b, c byte) byte:
- ai = a as int; bi = b as int; ci = c as int
- p = ai + bi - ci
- pa = p - ai; if pa < 0: pa = -pa
- pb = p - bi; if pb < 0: pb = -pb
- pc = p - ci; if pc < 0: pc = -pc
- if pa <= pb && pa <= pc: a
- elif pb <= pc: b
- else: c
+ // At the midpoint p=(hi+c)/2, p=a+b-c gives t=lo. At (lo+c)/2 it gives t=hi.
+ // Either neighbor wins a tie with c, and a tie between equal neighbors is immaterial.
+ lo = a; lo min= b
+ hi = a; hi max= b
+ t = 3 * (c as int) - (a as int) - (b as int)
+ near = if t >= (hi as int): lo else: c
+ if t <= (lo as int): hi else: near
 
 _abs8(b byte) uint { v = b as uint; if v < 128: v else: 256 - v }
 
@@ -51,36 +50,37 @@ _write_chunk(out *str.Buf, tag str, payload []byte) uses alloc:
  if payload.len > 0: out.push(payload as str)
  _push_be32(out, bytes.crc32_bytes(payload, bytes.crc32(tag)) as uint)
 
-_zero_vec(n uint) vec.Vec<byte> uses alloc:
- v = vec.with_cap<byte>(n); zeros byte[256]; rem = n
- while rem > 0 { k = if rem > 256: 256 else: rem; v.extend_slice(zeros[..k]); rem -= k }
- v
-
 _encode_raw(w, h, bpp uint, ctype byte, src []byte, out *str.Buf)!PngErr uses alloc:
  if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM || bpp == 0 || bpp > 4: fail badsize
  stride = w * bpp
  if src.len != h * stride: fail badsize
  filt = str.buf_with_cap(h * (stride + 1))
- c1v = _zero_vec(stride); c2v = _zero_vec(stride); c4v = _zero_vec(stride)
+ c1v = vec.zeros<byte>(stride); c2v = vec.zeros<byte>(stride); c4v = vec.zeros<byte>(stride)
  c1 = c1v.as_slice(); c2 = c2v.as_slice(); c4 = c4v.as_slice()
  if c1.len != stride || c2.len != stride || c4.len != stride: fail oom
+ blank = false
  for y..h:
   row_off = y * stride
   row = src[row_off..row_off + stride]
   if row.len != stride: fail badsize
   sum0 uint = 0; sum1 uint = 0; sum2 uint = 0; sum4 uint = 0
   if y == 0:
+   // Up equals None and Paeth equals Sub, so only Sub needs a residual buffer.
    for x..stride:
-    cur = row[x]
-    left byte = 0
-    if x >= bpp { lx = x - bpp; if lx < stride: left = row[lx] }
-    d1 = cur - left
-    c1[x] = d1; c2[x] = cur; c4[x] = d1
-    a0 = _abs8(cur); a1 = _abs8(d1)
-    sum0 += a0; sum1 += a1; sum2 += a0; sum4 += a1
+    cur = row[x]; d1 = cur
+    if x >= bpp { lx = x - bpp; if lx < stride: d1 -= row[lx] }
+    c1[x] = d1
+    sum0 += _abs8(cur); sum1 += _abs8(d1)
+   sum2 = sum0; sum4 = sum1
   else:
    prev = src[row_off - stride..row_off]
    if prev.len != stride: fail badsize
+   // Repeated rows have zero Up residual. Only all-zero rows tie with None or Sub.
+   if (row as str) == (prev as str):
+    filt.push_byte(if blank: 0 else: 2)
+    bytes.fill(c2, 0)
+    filt.push(c2 as str)
+    continue
    for x..stride:
     cur = row[x]; up = prev[x]
     left byte = 0; ul byte = 0
@@ -88,6 +88,7 @@ _encode_raw(w, h, bpp uint, ctype byte, src []byte, out *str.Buf)!PngErr uses al
     d1 = cur - left; d2 = cur - up; d4 = cur - _paeth(left, up, ul)
     c1[x] = d1; c2[x] = d2; c4[x] = d4
     sum0 += _abs8(cur); sum1 += _abs8(d1); sum2 += _abs8(d2); sum4 += _abs8(d4)
+  blank = sum0 == 0
   best_f byte = 0; best_s = sum0
   if sum1 < best_s { best_s = sum1; best_f = 1 }
   if sum2 < best_s { best_s = sum2; best_f = 2 }
@@ -99,15 +100,18 @@ _encode_raw(w, h, bpp uint, ctype byte, src []byte, out *str.Buf)!PngErr uses al
   else: filt.push(c4 as str)
  defl = gzip.deflate_str(filt.as_str())
  adler = _adler32(filt[..])
- idat = str.buf_with_cap(defl.len + 6)
- idat.push_byte(0x78); idat.push_byte(0x01); idat.push(defl.as_str()); _push_be32(&idat, adler as uint)
  ihdr byte[13]
  bytes.write_u32_be(ihdr[..], 0, w); bytes.write_u32_be(ihdr[..], 4, h)
  ihdr[8] = 8; ihdr[9] = ctype
- out.reserve(57 + idat.len)
+ out.reserve(63 + defl.len)
  out.push(_PNG_SIG)
  _write_chunk(out, "IHDR", ihdr[..])
- _write_chunk(out, "IDAT", idat[..])
+ // Write the zlib envelope straight into IDAT without a second copy of the stream.
+ _push_be32(out, defl.len + 6)
+ start = out.len
+ out.push("IDAT\x78\x01"); out.push(defl.as_str()); _push_be32(out, adler as uint)
+ crc = bytes.crc32(out.as_str()[start..])
+ _push_be32(out, crc as uint)
  _write_chunk(out, "IEND", ihdr[..0])
 
 /// Encodes an RGBA8 image (`w * h * 4` bytes) as an RFC 2083 PNG into `out`.
@@ -129,45 +133,41 @@ _unfilter(rb []byte, h, stride, bpp uint)!PngErr:
   if ftype == 0: continue
   row = rb[cur_off..cur_off + stride]
   if row.len != stride: fail badpng
-  if ftype == 1:
+  if ftype == 1 || (ftype == 4 && y == 0):
    for x in bpp..stride:
     lx = x - bpp
     if lx < stride: row[x] += row[lx]
-  elif ftype == 2:
-   if y > 0:
-    prev_off = cur_off - row_bytes
-    if prev_off > rb.len || rb.len - prev_off < stride: fail badpng
-    prev = rb[prev_off..prev_off + stride]
-    if prev.len != stride: fail badpng
-    for x..stride: row[x] += prev[x]
+   continue
+  if y == 0:
+   if ftype == 2: continue
+   if ftype != 3: fail badpng
+   for x in bpp..stride:
+    lx = x - bpp
+    if lx < stride: row[x] += row[lx] >> 1
+   continue
+  prev_off = cur_off - row_bytes
+  if prev_off > rb.len || rb.len - prev_off < stride: fail badpng
+  prev = rb[prev_off..prev_off + stride]
+  if prev.len != stride: fail badpng
+  if ftype == 2:
+   for x..stride: row[x] += prev[x]
   elif ftype == 3:
-   if y == 0:
-    for x in bpp..stride:
-     lx = x - bpp
-     if lx < stride: row[x] += row[lx] >> 1
-   else:
-    prev_off = cur_off - row_bytes
-    if prev_off > rb.len || rb.len - prev_off < stride: fail badpng
-    prev = rb[prev_off..prev_off + stride]
-    if prev.len != stride: fail badpng
-    for x..bpp: row[x] += prev[x] >> 1
-    for x in bpp..stride:
-     lx = x - bpp
-     if lx < stride: row[x] += (((row[lx] as uint) + (prev[x] as uint)) >> 1) as byte
+   for x..bpp: row[x] += prev[x] >> 1
+   for x in bpp..stride:
+    lx = x - bpp
+    if lx < stride: row[x] += (((row[lx] as uint) + (prev[x] as uint)) >> 1) as byte
+  elif ftype == 4 && bpp == 1:
+   // A grayscale row depends on the preceding byte. Keep that value in the loop.
+   left byte = 0; ul byte = 0
+   for x..stride:
+    up = prev[x]
+    left = row[x] + _paeth(left, up, ul)
+    row[x] = left; ul = up
   elif ftype == 4:
-   if y == 0:
-    for x in bpp..stride:
-     lx = x - bpp
-     if lx < stride: row[x] += row[lx]
-   else:
-    prev_off = cur_off - row_bytes
-    if prev_off > rb.len || rb.len - prev_off < stride: fail badpng
-    prev = rb[prev_off..prev_off + stride]
-    if prev.len != stride: fail badpng
-    for x..bpp: row[x] += prev[x]
-    for x in bpp..stride:
-     lx = x - bpp
-     if lx < stride: row[x] += _paeth(row[lx], prev[x], prev[lx])
+   for x..bpp: row[x] += prev[x]
+   for x in bpp..stride:
+    lx = x - bpp
+    if lx < stride: row[x] += _paeth(row[lx], prev[x], prev[lx])
   else: fail badpng
 
 _expand_rgba(rb []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses alloc:
@@ -284,9 +284,24 @@ _build_raw_png(w, h uint, ctype byte, filt_rows []byte, split_idat bool, out *st
  else: _write_chunk(out, "IDAT", z[..])
  _write_chunk(out, "IEND", ihdr[..0])
 
+test "png repeated rows and Paeth ties":
+ assert(_paeth(0, 3, 1) == 3 && _paeth(0, 3, 2) == 0 && _paeth(0, 6, 3) == 3)
+ assert(_paeth(255, 0, 85) == 255 && _paeth(255, 0, 170) == 0 && _paeth(9, 9, 255) == 9)
+ rgb byte[30]; rows byte[35]
+ for i in 12..30: rgb[i] = 7
+ // Two blank rows use None, then Sub beats Paeth on a tie, then two Up rows.
+ rows[14] = 1; rows[15] = 7; rows[16] = 7; rows[17] = 7
+ rows[21] = 2; rows[28] = 2
+ actual = str.buf_new(); encode_rgb(2, 5, rgb[..], &actual)?
+ expected = str.buf_new(); _build_raw_png(2, 5, 2, rows[..], false, &expected)
+ assert(actual.as_str() == expected.as_str())
+ gray byte[8] = [4, 10, 20, 30, 4, 1, 2, 3]
+ _unfilter(gray[..], 2, 3, 1)?
+ assert(gray[3] == 60 && gray[5] == 11 && gray[6] == 32 && gray[7] == 63)
+
 test "png encode/decode roundtrip (RGBA, RGB, filters, adversarial)":
  w uint = 17; h uint = 13
- rgba_v = _zero_vec(w * h * 4); rgba = rgba_v.as_slice()
+ rgba_v = vec.zeros<byte>(w * h * 4); rgba = rgba_v.as_slice()
  for y..h:
   for x..w:
    o = (y * w + x) * 4
@@ -296,7 +311,7 @@ test "png encode/decode roundtrip (RGBA, RGB, filters, adversarial)":
  img = decode(enc[..])?
  assert(img.w == w && img.h == h && bytes.eq(img.as_bytes(), rgba))
  // RGB8 roundtrip (expands A=255).
- rgb_v = _zero_vec(8 * 6 * 3); rgb = rgb_v.as_slice()
+ rgb_v = vec.zeros<byte>(8 * 6 * 3); rgb = rgb_v.as_slice()
  for i..48 { rgb[i * 3] = (i * 5) as byte; rgb[i * 3 + 1] = (255 - i * 4) as byte; rgb[i * 3 + 2] = (i * 9) as byte }
  enc_rgb = str.buf_new(); encode_rgb(8, 6, rgb, &enc_rgb)?
  img_rgb = decode(enc_rgb[..])?; rpx = img_rgb.as_bytes()

@@ -236,7 +236,8 @@ f1() uses alloc sync: _ = sync.WaitGroup{count=99}
 f2() uses io: _ = net.TcpStream{fd=2}
 m(r *http.Req): r.raw = str.Buf{}
 """,
-        must_contain=("mem",),
+        allow_extra=("E123",),
+        must_contain=("mem", "E123", "definitely live destination"),
         min_count=3,
         selfhost_strict=True,
     ),

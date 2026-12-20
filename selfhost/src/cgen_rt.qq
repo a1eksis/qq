@@ -80,15 +80,15 @@ emit_types(g *CGen) uses alloc mem:
   t = sm.tys[tid]
   if t.kind == K_SLICE && !sm.is_str_like(tid):
    w(g, "struct qqsl_"); wu(g, tid); w(g, " { "); w(g, cty(g, t.a)); w(g, " *ptr; uint64_t len; };\n")
- svis = vec.with_cap<byte>(sm.structs.len); for _i..sm.structs.len: svis.push(0)
- evis = vec.with_cap<byte>(sm.enums.len); for _i..sm.enums.len: evis.push(0)
- tvis = vec.with_cap<byte>(sm.tys.len); for _i..sm.tys.len: tvis.push(0)
+ svis = vec.zeros<byte>(sm.structs.len)
+ evis = vec.zeros<byte>(sm.enums.len)
+ tvis = vec.zeros<byte>(sm.tys.len)
  for sid..sm.structs.len: _dfs_struct(g, sid, &svis, &evis, &tvis)
  for eid..sm.enums.len: _dfs_enum(g, eid, &svis, &evis, &tvis)
  for tid..sm.tys.len: _dfs_ty(g, tid, &svis, &evis, &tvis)
  svis.close(); evis.close(); tvis.close()
  w(g, "typedef struct { uint32_t e; } qqr_"); wu(g, T_VOID); w(g, ";\n")
- rvis = vec.with_cap<byte>(sm.tys.len); for _i..sm.tys.len: rvis.push(0)
+ rvis = vec.zeros<byte>(sm.tys.len)
  for fi..sm.fns.len:
   f = sm.fns[fi]
   if f.fallible && f.ret != T_VOID && f.ret != T_ERR && rvis[f.ret] == 0:
@@ -304,17 +304,7 @@ emit_sync_net(g *CGen) uses alloc mem:
  if has(g, BI_POLL):
   w(g, "static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd))return -1;struct pollfd small[32], *pf=n<=32?small:(struct pollfd*)malloc((size_t)n*sizeof(*pf));if(!pf)return -1;for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=(int)fd;pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc=qq_wait_ms(pf,(nfds_t)n,t,0);if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=(rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0);memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}if(n>32)free(pf);return(int64_t)rc;}\n")
 
-idx_const_ok(sm *Sema, ieid, len uint) bool:
- if ieid >= sm.ctx.exprs.len || ieid >= sm.einfo.len: return false
- ix = &sm.ctx.exprs[ieid]
- if ix.kind != ast.EK_INT || ix.ival >= len: return false
- it = sm.einfo[ieid].ty
- if it >= sm.tys.len: return false
- t = &sm.tys[it]
- if t.kind != K_INT || t.a == 0: return false
- if t.flag: return ix.ival < (1 << (t.a - 1))
- if t.a < 64: return ix.ival < (1 << t.a)
- true
+idx_const_ok(sm *Sema, ieid, len uint) bool: ieid < sm.einfo.len && sm.einfo[ieid].ty < sm.tys.len && bk_util.idx_const_ok(sm, ieid, len)
 
 emit_const_arrs(g *CGen, r *reach.Reach) uses alloc mem:
  sm = g.sm

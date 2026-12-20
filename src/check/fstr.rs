@@ -47,6 +47,42 @@ impl<'a> Checker<'a> {
         for (i, arg) in call.args[..call.args.len() - 1].iter().enumerate() { guard(arg.value, i + 1); }
     }
 
+    // A direct, synchronous call may view a formatted literal until dispatch
+    // completes. Its other operands must not transfer owners or retain a view.
+    pub(super) fn accepts_format_views(&mut self, fid: FnId) -> bool {
+        let primitive = |t: &Ty| matches!(t, Ty::Bool | Ty::Int { .. } | Ty::Float { .. });
+        let f = &self.fns[fid.0 as usize];
+        if f.fallible || f.recv.is_some() || f.recv_enum.is_some()
+            || (f.ret != self.types.void && !primitive(self.types.get(f.ret))) { return false; }
+        for i in 0..f.params.len() {
+            let pt = self.fns[fid.0 as usize].params[i].1;
+            if pt == self.types.str_ || primitive(self.types.get(pt)) { continue; }
+            let Ty::Struct(r) = *self.types.get(pt) else { return false };
+            if !self.types.structs[r.0 as usize].fields.iter().all(|v| primitive(self.types.get(v.ty))) || self.has_close(pt) { return false; }
+        }
+        true
+    }
+
+    pub(super) fn borrow_format(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, ty: TyId) -> bool {
+        let (Expr::FStr(_), span) = arena.get_expr(id) else { return false };
+        let Ty::Struct(sid) = *self.types.get(ty) else { return false };
+        if !self.is_str_buf(sid) { return false; }
+        // All value backends copy the {ptr, len} prefix as the str descriptor.
+        let fields = &self.types.structs[sid.0 as usize].fields;
+        let [ptr, len, ..] = fields.as_slice() else { return false };
+        if ptr.name != "ptr" || ptr.offset != 0 || len.name != "len" || len.offset != 8 || len.ty != self.types.u64_
+            || !matches!(self.types.get(ptr.ty), Ty::Ptr { inner, .. } if *inner == self.types.u8_) { return false; }
+        let Some(cf) = self.lookup_close_fn(ty, span, false) else { return false };
+        self.record_call(ctx, cf);
+        if ctx.report {
+            let Some(ExprRes::FStr { close_fn, pending, .. }) = self.expr_res.get_mut(&id) else { return false };
+            *close_fn = Some(cf);
+            *pending = true;
+            self.expr_ty[id.0 as usize] = self.types.str_;
+        }
+        true
+    }
+
     pub(super) fn is_str_buf(&self, sid: StructId) -> bool {
         let si = &self.types.structs[sid.0 as usize];
         self.mod_is_std[si.module]

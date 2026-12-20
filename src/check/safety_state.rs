@@ -39,6 +39,7 @@ pub(super) struct State {
     pub closed_paths: FxMap<(VarId, String), bool>, // true if only possibly closed
     pub moved: FxSet<VarId>,
     pub live: FxMap<VarId, u8>,
+    pub first: FxMap<VarId, (u64, u64)>, // raw owners: possibly / definitely written members
     pub alias: FxSet<VarId>,
     pub param_alias: FxSet<VarId>,
     pub retained: FxSet<VarId>,
@@ -72,15 +73,18 @@ impl State {
         if !b.closed.is_empty() { self.closed.extend(b.closed.iter().copied()); }
         if !b.freed.is_empty() { self.freed.extend(b.freed.iter().copied()); }
         for (k, maybe) in &mut self.closed_paths {
-            if b.live.contains_key(&k.0) { *maybe |= b.closed_paths.get(k) != Some(&false); }
+            *maybe |= b.closed_paths.get(k) != Some(&false);
         }
-        for (k, &maybe) in &b.closed_paths { self.closed_paths.entry(k.clone()).or_insert(maybe || self.live.contains_key(&k.0)); }
+        for k in b.closed_paths.keys() { self.closed_paths.entry(k.clone()).or_insert(true); }
         if !b.moved.is_empty() { self.moved.extend(b.moved.iter().copied()); }
         if !b.alias.is_empty() { self.alias.extend(b.alias.iter().copied()); }
         if !b.retained.is_empty() { self.retained.extend(b.retained.iter().copied()); }
         if !b.param_alias.is_empty() { self.param_alias.extend(b.param_alias.iter().copied()); }
         if !b.const_views.is_empty() { self.const_views.extend(b.const_views.iter().copied()); }
         for (&v, &bits) in &b.live { *self.live.entry(v).or_default() |= bits; }
+        for (&v, &(seen, full)) in &b.first {
+            self.first.entry(v).and_modify(|m| { m.0 |= seen; m.1 &= full; }).or_insert((seen, full));
+        }
         self.merge_fields(b);
         merge_borrows(&mut self.borrows, &b.borrows);
         merge_borrows(&mut self.arena_borrows, &b.arena_borrows);
@@ -159,12 +163,16 @@ pub(super) struct LoopEdges {
     pub in_index: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct WithRoot {
     pub is_param_esc: bool,
     pub is_local_esc: bool,
     pub is_const: bool,
     pub vid: Option<VarId>,
+    pub place: Option<super::safety_path::BoundPlace>,
+    pub aliases: Vec<(VarId, String)>,
+    pub owner: Option<VarId>,
+    pub named: bool,
 }
 
 pub(super) struct SCtx {
@@ -267,7 +275,7 @@ impl Checker<'_> {
         let raw = owner & !(SLICE_PARAM | ROW_TABLE);
         st.independent.remove(&owner);
         for (&s, owners) in &st.borrows {
-            if s == owner || s == raw || skip == Some(s) || !owners.contains(&owner) || (sp && !st.const_views.contains(&s)) { continue; }
+            if s == owner || s == raw || skip == Some(s) || !owners.contains(&owner) || (sp && !st.reads_const_view(s, owner)) { continue; }
             if let Some(a) = skip && st.separate_storage(a, s, true) { continue; }
             if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && super::safety_field::disjoint(f, g) { if owner < 64 && super::safety_field::param_vec(g) { st.param_views |= 1 << owner; } continue; }
             record_invalidation(&mut st.invalidated, s, owner, (!implicit).then_some(span));

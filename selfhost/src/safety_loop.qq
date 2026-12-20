@@ -1,0 +1,65 @@
+/// Loop dataflow. Keep exit paths separate from states that reach another iteration.
+import ast.*; import safety_borrow.*; import safety_state.*
+
+mark_born(sc *SCtx, v uint) { if sc.cloop > 0 && v < sc.born.len && sc.born[v] == 0 { sc.born[v] = sc.cloop } }
+
+// The loop reserves the container. A copied row keeps the dependencies of an indexed read.
+element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
+ sm=sc.sm; ty=sm.einfo[id].ty
+ place=sm.tys[ty].kind==tys.K_ARRAY || sm.vec_buf_elem(ty)!=NO
+ own=expr_owners(sc,id,st)
+ if place: collect_place_owners(sc,id,st,&own.b)
+ if own.b.len>0: safety_index.reserve_iter(sc,&own.b,elem)
+ if safety_field.copied_row(sm,elem):
+  if place:
+   own.b.clear(); own.a.clear()
+   safety_field.index_owners(sc,id,st,&own)
+  safety_field.trim_tables(&own.b,0)
+ own
+
+analyze(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair, cc bool, flt, is_, in_, bs, bn uint, st *State, fe *uint, w_sid uint=NO, w_ty uint=NO, w_fi uint=0, w_ln uint=0, w_col uint=0) uses alloc mem io:
+ sc.lseq++; myl = sc.lseq; ploop = sc.cloop; sc.cloop = myl; mark_born(sc, v0); mark_born(sc, v1)
+ post = if cond!=NO: safety_defer.state_take_new(sc,0) else: state_new(0)
+ brk = state_new(0); has_brk = false; conv = false; sw = sc.warn_leaks
+ proof=sc.dl.ptr_writes
+ cd=patterns.binding_dest(sc,cond,cc)
+ for iter..16:
+  sc.warn_leaks = sw && iter == 0; ls = safety_defer.state_take_clone(sc, st)
+  v0e = v0e_in; v0pa = v0pa_in; v0o = own_new()
+  if cond != NO:
+   if v0 != NO: v0pa = is_param_alias_expr(sc, &ls, cond)
+   v0e = safety_expr.safety_expr(sc, cond, &ls, cd)
+   // The false edge has evaluated the condition but never enters the binding.
+   state_reset_copy(&post,&ls)
+   if v0 != NO: v0o = expr_owners(sc, cond, &ls)
+   if cc { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = drop_live.AK_STMT; sc.dl.br_key = w_sid; safety.consume_place(sc, cond, &ls); sc.dl.br_kind = ok; sc.dl.br_key = oky }
+  elif v0 != NO && (v0o_in.b.len > 0 || v0o_in.a.len > 0): v0o = own_clone(v0o_in)
+  if v0 != NO { state_bind(&ls, v0, v0e, v0pa, v0o); if w_ty != NO: safety_index.note_const_view(sc, v0, w_ty) }
+  if v1 != NO: state_bind(&ls, v1, false, false, own_new())
+  if flt != NO: _=safety_expr.safety_expr(sc, flt, &ls, drop_live.DEST_READ)
+  mark = sc.cleanups.len
+  if v0 != NO && w_ty != NO: drop_live.reg_elig(sc, &ls, v0, w_ty, w_fi, w_ln, w_col, false, false)
+  lcm = if in_ > 0: sc.cleanups.len else: mark
+  sc.loops.push(LoopEdges{cleanup_depth=lcm brk=state_new(0) cont=state_new(0) in_index=sc.idx_own.len>sc.idx_base})
+  // A false filter goes straight to the next element, bypassing the body.
+  if flt!=NO: loop_edge(sc,false,&ls)
+  for k..in_: _=safety_expr.safety_expr(sc, sc.sm.ctx.ids[is_ + k], &ls, drop_live.DEST_READ)
+  lfe = *fe; _=safety.safety_block(sc, bs, bn, &ls, drop_live.DEST_STMT, if iter == 0: fe else: &lfe, lcm)
+  ed = pop_loop(&sc.loops)
+  if ed.has_cont:
+   if ls.diverged: state_reset_copy(&ls,&ed.cont)
+   else: _=state_union_chg(&ls,&ed.cont)
+  checks = if cond!=NO && v0!=NO: in_ else: 0
+  safety_defer.finish_iteration(sc,&ed,&brk,&has_brk,&ls,mark,is_,checks,&lfe)
+  chg = !ls.diverged && (_join(st,&ls,&sc.born,myl) || (iter==0 && proof!=sc.dl.ptr_writes))
+  safety_defer.state_put(sc, ls)
+  if !chg { conv = true; break }
+ sc.cloop = ploop; sc.warn_leaks = sw
+ if cond!=NO { state_reset_copy(st,&post); safety_defer.state_put(sc,post) }
+ if has_brk { _=_join(st,&brk,&sc.born,myl); safety_defer.state_put(sc,brk) }
+ if !conv: saturate_state(sc,st)
+
+// Both merges update the destination, even when the first one reports a change.
+_join(dst,src *State,born const *Vec<uint>,myl uint) bool uses alloc:
+ ch=safety_arena.state_union_chg_loop(dst,src,born,myl)
+ drop_live.union_live_loop(dst,src,born,myl) || ch

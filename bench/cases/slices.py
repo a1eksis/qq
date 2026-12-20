@@ -14,6 +14,45 @@ def _check(name, program, expected="err:E132"):
 
 CASES = [
     Case(
+        "slice_inline_fields", "temporal", "run", "pass",
+        """struct Row:
+ left,right byte[4]
+ count uint
+copy(dst,src bytes): dst[0]=src[0]
+add(ptr *uint,s str): *ptr+=s[0] as uint
+Row.go(n uint):
+ copy(left[..n],self.right[..n])
+ add(&count,left[..n] as str)
+ copy(right,left[..n])
+main():
+ r=Row{}
+ r.right[0]=3
+ r.go(1)
+ assert(r.count==3 && r.left[0]==3)
+ r.left[0]=4
+ copy(r.right[..1],r.left[..1])
+ add(&r.count,r.right[..1] as str)
+ r.right[0]=5
+ copy(r.left[..1],r.right)
+ assert(r.count==7 && r.left[0]==5)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _check("inline_same", _WRITE + """struct Row: data byte[4]
+Row.go(): write(data[..],self.data[..])"""),
+    _check("inline_stored", """struct Row: data byte[4], view bytes
+read(p *bytes,s bytes): _=s.len
+Row.go(): read(&view,data[..])"""),
+    _check("inline_whole", """struct Row: data byte[4]
+read(r *Row,s str): _=s.len
+run():
+ r=Row{}
+ read(&r,r.data[..] as str)"""),
+    _check("inline_retained", """struct Row: a,b byte[4]
+keep(x,y bytes) bytes: x
+run():
+ r=Row{}
+ _=keep(r.a[..],r.b[..])"""),
+    Case(
         "slice_split_at_constant", "temporal", "run", "pass",
         """const MID=2
 write(x,y bytes) { x[0]=7; y[0]=9 }

@@ -34,14 +34,44 @@ _scan_quote(s str, i uint, q byte, raw bool) uint:
   if b == q: break
  j
 
-/// Finds byte index of line-comment `//` outside string/char literals, or `s.len`.
-find_comment(s str) uint:
+/// Scans past an `f"..."` literal starting at `i` (`f"`), tracking `{...}` depth and nested literals.
+_scan_fstr(s str, i uint, depth uint = 0) uint:
+ j = i + 2; d = 0; q byte = 0; raw = false
+ while j < s.len:
+  b = s[j]
+  if q != 0:
+   if !raw && b == '\\' && j + 1 < s.len { j += 2; continue }
+   if b == q { q = 0; raw = false }
+   j++; continue
+  if d == 0:
+   if b == '"': return j + 1
+   if b == '\\' && j + 1 < s.len { j += 2; continue }
+   if b == '{' { if j + 1 < s.len && s[j + 1] == '{' { j += 2; continue }; d = 1; j++; continue }
+   if b == '}' && j + 1 < s.len && s[j + 1] == '}' { j += 2; continue }
+  else:
+   if b == 'r' && j + 1 < s.len && s[j + 1] == '"' && (j == 0 || !_is_id(s[j - 1])) { q = '"'; raw = true; j += 2; continue }
+   elif b == 'f' && depth < 64 && j + 1 < s.len && s[j + 1] == '"' && (j == 0 || !_is_id(s[j - 1])) { j = _scan_fstr(s, j, depth + 1); continue }
+   elif b == '"' || b == '\'': q = b
+   elif b == '{': d++
+   elif b == '}': d--
+  j++
+ j
+
+/// Scans `s` for a `//` line comment outside literals; also reports whether `s` ends in an unclosed `r"..."`.
+_scan_line_comment(s str) (uint, bool):
  i = 0
  prev_id = false
  while i < s.len:
   b = s[i]
   if b == 'r' && !prev_id && i + 1 < s.len && s[i + 1] == '"':
-   i = _scan_quote(s, i + 1, '"', true)
+   j = i + 2
+   while j < s.len && s[j] != '"': j++
+   if j >= s.len: return (s.len, true)
+   i = j + 1
+   prev_id = false
+   continue
+  if b == 'f' && !prev_id && i + 1 < s.len && s[i + 1] == '"':
+   i = _scan_fstr(s, i, 0)
    prev_id = false
    continue
   if b == '"' || b == '\'':
@@ -49,10 +79,13 @@ find_comment(s str) uint:
    prev_id = false
    continue
   if b == '/' && i + 1 < s.len && s[i + 1] == '/':
-   return i
+   return (i, false)
   prev_id = _is_id(b)
   i++
- s.len
+ (s.len, false)
+
+/// Finds byte index of line-comment `//` outside string/char literals, or `s.len`.
+find_comment(s str) uint { cpos, _ = _scan_line_comment(s); cpos }
 
 _at(s str, i uint) byte:
  if i < s.len: s[i] else: 0
@@ -131,8 +164,8 @@ _need_space(mode uint, ptc uint, ps str, had_ws bool, ctc uint, cs str) bool:
  lb = ps[ps.len - 1]
  fb = cs[0]
  if !(ps == ">>" && (cs == ">" || cs == ">>") && !had_ws) && _would_fuse(lb, fb): return true
- // Never glue `r` to `"..."`, or `max`/`min` to `=`.
- if ptc == _TC_WORD && ps == "r" && fb == '"': return true
+ // Never glue `r`/`f` to `"..."`, or `max`/`min` to `=`.
+ if ptc == _TC_WORD && (ps == "r" || ps == "f") && fb == '"': return true
  if ptc == _TC_WORD && (ps == "max" || ps == "min") && cs == "=" && had_ws: return true
  // Preserve whitespace sensitivity on `{`, `<`, `(`, `[`, `?` and `!`, `*`, `&`, `-`.
  if ptc == _TC_WORD && ps == "else" && ctc == _TC_LBRACE && mode == FM_PRETTY: return true
@@ -177,9 +210,12 @@ _need_space(mode uint, ptc uint, ps str, had_ws bool, ctc uint, cs str) bool:
  had_ws
 
 _fmt_code_line(line str, mode uint, sb *Buf):
+ _fmt_code_line_from(line, mode, sb, _TC_NONE, "")
+
+_fmt_code_line_from(line str, mode uint, sb *Buf, init_ptc uint, init_ps str):
  i = 0
- ptc = _TC_NONE
- ps = ""
+ ptc = init_ptc
+ ps = init_ps
  saw_ws = false
  braces = 0
  prev_sh = false
@@ -194,6 +230,9 @@ _fmt_code_line(line str, mode uint, sb *Buf):
   tc = _TC_TIGHT
   if b == 'r' && i + 1 < line.len && line[i + 1] == '"':
    i = _scan_quote(line, i + 1, '"', true)
+   tc = _TC_LIT
+  elif b == 'f' && i + 1 < line.len && line[i + 1] == '"':
+   i = _scan_fstr(line, i, 0)
    tc = _TC_LIT
   elif b == '"' || b == '\'':
    i = _scan_quote(line, i, b, false)
@@ -255,7 +294,7 @@ _indent_depth_code(istack *Vec<uint>, ind uint) uint:
   istack.push(ind)
  istack.len - 1
 
-_MAX_INDENT_DEPTH = 64
+_MAX_INDENT_DEPTH = 512
 
 _indent_depth_comment(istack *Vec<uint>, ind uint) uint:
  if ind == 0: return 0
@@ -282,6 +321,7 @@ format_src(src str, mode uint) Buf uses alloc:
  istack = vec.with_cap<uint>(16)
  istack.push(0)
  prev_blank = true
+ in_raw = false
  i = 0
  while i < src.len:
   ls = i
@@ -290,6 +330,24 @@ format_src(src str, mode uint) Buf uses alloc:
   if i < src.len: i++
   if le > ls && src[le - 1] == '\r': le--
   raw = src[ls..le]
+  if in_raw:
+   qpos = 0
+   while qpos < raw.len && raw[qpos] != '"': qpos++
+   if qpos >= raw.len:
+    sb.push(raw); sb.push_byte('\n'); prev_blank = false
+    continue
+   sb.push(raw[0..qpos + 1])
+   rest = raw[qpos + 1..raw.len]
+   cpos, opens_raw = _scan_line_comment(rest)
+   code = if opens_raw: rest[0..cpos] else: str.trim_right(rest[0..cpos])
+   has_cmt = cpos < rest.len
+   cmt = if has_cmt: str.trim_right(rest[cpos..rest.len]) else: ""
+   is_doc = has_cmt && str.starts_with(cmt, "///")
+   if code.len > 0: _fmt_code_line_from(code, mode, &sb, _TC_LIT, "\"")
+   if has_cmt && (mode != FM_DENSE || is_doc) { sb.push_byte(' '); sb.push(cmt) }
+   sb.push_byte('\n')
+   in_raw = opens_raw; prev_blank = false
+   continue
   ws_end = 0
   while ws_end < raw.len && (raw[ws_end] == ' ' || raw[ws_end] == '\t'): ws_end++
   body = raw[ws_end..raw.len]
@@ -299,8 +357,8 @@ format_src(src str, mode uint) Buf uses alloc:
     prev_blank = true
    continue
   ind = _indent_of(raw)
-  cpos = find_comment(body)
-  code = str.trim_right(body[0..cpos])
+  cpos, opens_raw = _scan_line_comment(body)
+  code = if opens_raw: body[0..cpos] else: str.trim_right(body[0..cpos])
   has_cmt = cpos < body.len
   cmt = if has_cmt: str.trim_right(body[cpos..body.len]) else: ""
   is_doc = has_cmt && str.starts_with(cmt, "///")
@@ -319,8 +377,10 @@ format_src(src str, mode uint) Buf uses alloc:
    sb.push_byte(' ')
    sb.push(cmt)
   sb.push_byte('\n')
+  in_raw = opens_raw
   prev_blank = false
  // Strip trailing blank line, keeping a single trailing `\n` when non-empty.
- while sb.len > 1 && sb[sb.len - 1] == '\n' && sb[sb.len - 2] == '\n':
-  sb.truncate(sb.len - 1)
+ if !in_raw:
+  while sb.len > 1 && sb[sb.len - 1] == '\n' && sb[sb.len - 2] == '\n':
+   sb.truncate(sb.len - 1)
  sb

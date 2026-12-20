@@ -460,4 +460,41 @@ main() uses mem panic:
  named=full()
  assert(named.item!=none && closes==6)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("format_argument_order", "temporal", "run", "pass", """mut log=0
+record(n uint) uint uses mem { log=log*10+n; n }
+pair(a,b str) bool uses mem { _=record(4); a=="a2"&&b=="b1" }
+gate(ok bool) uint!bad uses mem { _=record(6); ok else bad; 5 }
+show(s str,n uint) uint uses mem { _=record(7); assert(s=="x5"&&n==5); s.len }
+trial(ok bool)!bad uses mem alloc: assert(show(f"x{record(5)}",gate(ok)?)==2)
+main() uses io mem alloc:
+ assert(pair(b=f"b{record(1)}",a=f"a{record(2)}"))
+ trial(false) !bad: _=record(8)
+ trial(true) !bad: assert(false)
+ assert(log==124568567)
+ puts(f"{log}")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("format_argument_nested", "temporal", "run", "pass", """mut log=0
+record(n uint) uint uses mem { log=log*10+n; n }
+inner(s str) f64 uses mem { assert(s=="y2"); _=record(3); 3.5 }
+gate(ok bool) uint!bad uses mem { _=record(4); ok else bad; 5 }
+outer(s str,x f64,n uint) uses mem { assert(s=="x1"&&x==3.5&&n==5); _=record(6) }
+trial(ok bool)!bad uses mem alloc:
+ outer(f"x{record(1)}",inner(f"y{record(2)}"),gate(ok)?)
+main() uses mem alloc:
+ trial(false) !bad: _=record(8)
+ trial(true) !bad: assert(false)
+ assert(log==1234812346)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("format_argument_arity", "temporal", "check", "err:E111", """main() uses io alloc: puts(f"{1}", 2)
+""", must_not_contain_re=r"\bE116\b", selfhost_strict=True),
+    Case("format_argument_web", "temporal", "check", "pass", """import std/web
+label(h uint) uses io alloc: web.set_text(web.by_id("v"),f"{h}%")
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("format_argument_retained", "temporal", "check", "err:E122", """mut saved=""
+save(s str) uses mem: saved=s
+relay(s str) uses mem: save(s)
+main() uses mem alloc: relay(f"value {1}")
+""", selfhost_strict=True),
+    Case("format_argument_owner", "temporal", "check", "err:E116", """main() uses io alloc { b=f"{1}"; puts(b) }
+""", selfhost_strict=True),
 ]

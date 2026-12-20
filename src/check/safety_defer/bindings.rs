@@ -6,7 +6,7 @@ impl Checker<'_> {
     fn defer_pin(&self, arena: &Arena, sc: &SCtx, recv: ExprId, path: &str) -> Option<usize> {
         let mut id = recv;
         loop {
-            if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) {
+            if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Iface(_))) {
                 return Some(if id == recv { path.len() } else { self.extract_var_path(arena, id, sc)?.1.len() });
             }
             id = match *arena.get_expr(id).0 {
@@ -17,7 +17,7 @@ impl Checker<'_> {
     }
 
     pub(in super::super) fn check_defer_write(&mut self, arena: &Arena, target: ExprId, sc: &mut SCtx, st: &State, span: Span) {
-        if !self.is_ty(target, |t| matches!(t, Ty::Ptr { .. } | Ty::Struct(_) | Ty::Array { .. })) { return; }
+        if !self.is_ty(target, |t| matches!(t, Ty::Ptr { .. } | Ty::Iface(_) | Ty::Struct(_) | Ty::Array { .. })) { return; }
         let mut id = target;
         while let Expr::Deref(inner) = arena.get_expr(id).0 { id = *inner; }
         let Some((v, path)) = self.extract_var_path(arena, id, sc) else { return };
@@ -30,13 +30,63 @@ impl Checker<'_> {
         }
     }
 
-    pub(in super::super) fn register_defer(&self, arena: &Arena, sid: StmtId, body: &[StmtId], sc: &mut SCtx, st: &mut State) {
-        let mut closes = Vec::new();
-        collect_defer_closes(arena, &self.expr_res, body, &mut closes);
+    fn defer_call(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, mut add: impl FnMut(ExprId)) {
+        let Expr::Call { callee, args, .. } = arena.get_expr(id).0 else { return };
+        let f = match self.expr_res.get(&id) {
+            Some(ExprRes::MethodCall { recv, .. } | ExprRes::IfaceCall { recv, .. })
+                if args.is_empty() && matches!(arena.get_expr(*callee).0, Expr::Field { name, .. } if name == "close")
+                => return add(*recv),
+            Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Free) | Builtin::DropVal(Some(_)))) if args.len() == 1
+                => return add(peel_casts(arena, args[0].value)),
+            Some(ExprRes::MethodCall { recv, func }) => {
+                if sum.must_close_slot(*func, 0) { add(*recv); }
+                *func
+            }
+            Some(ExprRes::Fn(f)) => *f,
+            _ => return,
+        };
+        let order = self.call_arg_order.get(&id);
+        for (i, arg) in args.iter().enumerate() {
+            let p = order.and_then(|o| o.get(i)).copied().unwrap_or(i);
+            if p < 63 && sum.must_close_slot(f, p + 1) { add(peel_casts(arena, arg.value)); }
+        }
+    }
+
+    // Locals declared inside the deferred block must not pin same-named outer bindings.
+    fn defer_closes<'a>(&self, arena: &'a Arena, body: &[StmtId], sum: &SafetySummaries, inner: &mut Vec<&'a str>, visit: &mut impl FnMut(ExprId, &[&str])) {
+        for &sid in body {
+            let mark = inner.len();
+            let mut nested = |b: &[StmtId], names: &mut Vec<&'a str>| {
+                self.defer_closes(arena, b, sum, names, visit);
+                names.truncate(mark);
+            };
+            match arena.get_stmt(sid).0 {
+                Stmt::Expr(e) => self.defer_call(arena, *e, sum, |ce| visit(ce, inner)),
+                Stmt::DeclVar { name, .. } | Stmt::UseBind { name, .. } => inner.push(name),
+                Stmt::If { cond_bind, then_body, elifs, else_body, .. } => {
+                    inner.extend(cond_bind.as_deref()); nested(then_body, inner);
+                    for (bind, _, b) in elifs { inner.extend(bind.as_deref()); nested(b, inner); }
+                    nested(else_body, inner);
+                }
+                Stmt::Match { arms, .. } => for a in arms {
+                    let pat = match &a.pat { Pattern::Or(ps) => ps.first().unwrap_or(&a.pat), p => p };
+                    if let Pattern::Variant { binds, .. } = pat { inner.extend(binds.iter().map(String::as_str)); }
+                    nested(&a.body, inner);
+                },
+                Stmt::While { bind, body, .. } => { inner.extend(bind.as_deref()); nested(body, inner); }
+                Stmt::ForRange { var, body, .. } | Stmt::ForIter { var, body, .. } => { inner.push(var); nested(body, inner); }
+                Stmt::Trust { body, .. } | Stmt::Defer(body) => nested(body, inner),
+                _ => {}
+            }
+        }
+    }
+
+    pub(in super::super) fn register_defer(&self, arena: &Arena, sid: StmtId, body: &[StmtId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         let (mut managed, mut managed_paths) = (Vec::new(), Vec::new());
-        for mut ce in closes {
+        self.defer_closes(arena, body, sum, &mut Vec::new(), &mut |mut ce, inner| {
             while let Expr::Deref(inner) = arena.get_expr(ce).0 { ce = *inner; }
             if let Some((v, p)) = self.extract_var_path(arena, ce, sc) {
+                if inner.contains(&sc.name_of(v)) { return; }
                 if p.is_empty() {
                     // A deferred close reads its receiver at exit. Keep both the binding and its targets.
                     if st.deferred.insert(v) { managed.push(v); }
@@ -52,7 +102,7 @@ impl Checker<'_> {
                     }
                 }
             }
-        }
+        });
         if let Some(top) = sc.cleanups.last_mut() {
             // Later declarations go in a new scope. Each with root already has a unique statement key.
             top.push(Cleanup::Defer { sid, depth: sc.scopes.len(), in_trust: sc.in_trust, managed, managed_paths });

@@ -171,6 +171,7 @@ parse_rfc3339(s str) DateTime!badtime:
  DateTime{year=yr month=mo day=dy hour=hr min=mn sec=sc nsec=ns off_sec=off}
 
 /// Formats `self` as RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`).
+/// For offsets with seconds, adjust the displayed second and offset to preserve the instant and local minute.
 DateTime.fmt_rfc3339(b *str.Buf) uses alloc:
  tmp byte[40]
  yu=if year<0: 0 elif year>9999: 9999 else: year as uint
@@ -202,12 +203,20 @@ DateTime.fmt_rfc3339(b *str.Buf) uses alloc:
    p=29
   while p>20&&p<=29&&tmp[p-1]=='0': p--
  if p<=29:
-  if off_sec==0 { tmp[p]='Z'; p++ }
-  else:
-   neg=off_sec<0
+  mins=0; neg=off_sec<0
+  if off_sec!=0:
    mag=(if neg: -off_sec else: off_sec) as uint
    if mag>86340: mag=86340
-   mins=umulh(mag,0x8888_8888_8888_8889)>>5; oh=(mins*1093)>>16; om=mins-oh*60
+   mins=umulh(mag,0x8888_8888_8888_8889)>>5
+   rem=(mag-mins*60) as int
+   if rem!=0&&sec<60:
+    shifted=(sec as int)+(if neg: rem else: -rem)
+    if shifted<0||shifted>=60: mins++
+    i=(((shifted+60) as uint)%60)*2
+    tmp[17]=_DIG2[i]; tmp[18]=_DIG2[i+1]
+  if mins==0 { tmp[p]='Z'; p++ }
+  else:
+   oh=(mins*1093)>>16; om=mins-oh*60
    if oh<100&&om<100:
     ohi=oh*2; omi=om*2
     tmp[p]=if neg: '-' else: '+'
@@ -296,3 +305,12 @@ test "UTC offset carries across the signed Unix endpoints":
  // One second outside the range, even though both local dates are inside.
  assert(_bad_unix(DateTime{year=-292_277_022_657 month=1 day=28 hour=8 min=28 sec=51 off_sec=86340}))
  assert(_bad_unix(DateTime{year=292_277_026_596 month=12 day=3 hour=15 min=31 sec=8 off_sec=-86340}))
+
+test "RFC 3339 preserves instants with sub-minute UTC offsets":
+ b=str.buf_new()
+ for off in [-86339,-1172,-1,1,1172,86339]:
+  for s in [0,59]:
+   d=DateTime{year=2000 month=2 day=29 sec=s nsec=7 off_sec=off}
+   b.clear(); d.fmt_rfc3339(&b)
+   back=parse_rfc3339(b.as_str())?
+   assert(back.min==d.min&&back.nsec==d.nsec&&back.to_unix_sec()?==d.to_unix_sec()?)

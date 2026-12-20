@@ -1,14 +1,14 @@
 /// RISC-V 64-bit (`RV64IMAFD`) fixed-width 32-bit instruction encoder and fixup buffer.
 
 // Integer registers (RV64 LP64 ABI)
-ZERO = 0; RA = 1; SP = 2; GP = 3; TP = 4
+ZERO = 0; RA = 1; SP = 2
 T0 = 5; T1 = 6; T2 = 7; FP = 8; S1 = 9
 A0 = 10; A1 = 11; A2 = 12; A3 = 13; A4 = 14; A5 = 15; A6 = 16; A7 = 17
-S2 = 18; S3 = 19; S4 = 20; S5 = 21; S6 = 22; S7 = 23; S8 = 24; S9 = 25; S10 = 26; S11 = 27
+S2 = 18; S3 = 19; S4 = 20; S5 = 21; S6 = 22; S7 = 23; S8 = 24; S9 = 25; S10 = 26
 T3 = 28; T4 = 29; T5 = 30; T6 = 31
 
 // Floating-point registers
-FT0 = 0; FT1 = 1; FT2 = 2; FA0 = 10; FA1 = 11
+FT0 = 0; FT1 = 1; FT2 = 2
 
 // Branch funct3 conditions (bit 0 inverts the condition)
 BR_EQ = 0; BR_NE = 1; BR_LT = 4; BR_GE = 5; BR_LTU = 6; BR_GEU = 7
@@ -18,7 +18,6 @@ NOP word = 0x00000013
 RET_W word = 0x00008067
 ECALL_W word = 0x00000073
 EBREAK_W word = 0x00100073
-WFI_W word = 0x10500073
 FENCE_W word = 0x0ff0000f
 
 // Fixup kinds
@@ -96,13 +95,10 @@ _fits12(v int) bool: v >= -2048 && v <= 2047
 
 // --- RV64I integer ALU & moves ---
 Asm.lui(rd, hi20 uint) uses alloc: emit(enc_u(0x37, rd, hi20))
-Asm.auipc(rd, hi20 uint) uses alloc: emit(enc_u(0x17, rd, hi20))
 
 Asm.addi(rd, rs1 uint, imm int) uses alloc: emit(enc_i(0x13, rd, 0, rs1, imm))
-Asm.slti(rd, rs1 uint, imm int) uses alloc: emit(enc_i(0x13, rd, 2, rs1, imm))
 Asm.sltiu(rd, rs1 uint, imm int) uses alloc: emit(enc_i(0x13, rd, 3, rs1, imm))
 Asm.xori(rd, rs1 uint, imm int) uses alloc: emit(enc_i(0x13, rd, 4, rs1, imm))
-Asm.ori(rd, rs1 uint, imm int) uses alloc: emit(enc_i(0x13, rd, 6, rs1, imm))
 Asm.andi(rd, rs1 uint, imm int) uses alloc: emit(enc_i(0x13, rd, 7, rs1, imm))
 Asm.slli(rd, rs1, sh uint) uses alloc: emit(enc_i(0x13, rd, 1, rs1, (sh & 63) as int))
 Asm.srli(rd, rs1, sh uint) uses alloc: emit(enc_i(0x13, rd, 5, rs1, (sh & 63) as int))
@@ -111,7 +107,6 @@ Asm.srai(rd, rs1, sh uint) uses alloc: emit(enc_i(0x13, rd, 5, rs1, (0x400 | (sh
 Asm.addiw(rd, rs1 uint, imm int) uses alloc: emit(enc_i(0x1b, rd, 0, rs1, imm))
 Asm.slliw(rd, rs1, sh uint) uses alloc: emit(enc_i(0x1b, rd, 1, rs1, (sh & 31) as int))
 Asm.srliw(rd, rs1, sh uint) uses alloc: emit(enc_i(0x1b, rd, 5, rs1, (sh & 31) as int))
-Asm.sraiw(rd, rs1, sh uint) uses alloc: emit(enc_i(0x1b, rd, 5, rs1, (0x400 | (sh & 31)) as int))
 
 Asm.add(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x33, rd, 0, rs1, rs2, 0x00))
 Asm.sub(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x33, rd, 0, rs1, rs2, 0x20))
@@ -125,7 +120,6 @@ Asm.or_(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x33, rd, 6, rs1, rs2, 0x00))
 Asm.and_(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x33, rd, 7, rs1, rs2, 0x00))
 
 Asm.addw(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x3b, rd, 0, rs1, rs2, 0x00))
-Asm.subw(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x3b, rd, 0, rs1, rs2, 0x20))
 
 Asm.mv(rd, rs uint) uses alloc:
  if rd != rs: addi(rd, rs, 0)
@@ -228,16 +222,6 @@ Asm.patch_j_here(idx uint):
  if d < -1048576 || d > (1048574): overflow = true
  words[idx] = enc_j(ZERO, d) as word
 
-Asm.patch_call_here(idx uint):
- d = ((words.len as int) - (idx as int)) * 4
- if d < -1048576 || d > (1048574): overflow = true
- words[idx] = enc_j(RA, d) as word
-
-Asm.patch_b_here(idx, f3, rs1, rs2 uint):
- d = ((words.len as int) - (idx as int)) * 4
- if d < -4096 || d > (4094): overflow = true
- words[idx] = enc_b(f3, rs1, rs2, d) as word
-
 /// Patches reserved 2-word pair at `idx` into `auipc rd, hi20; addi rd, rd, lo12` (±2 GiB).
 Asm.patch_auipc_addi(idx, rd, pc, target uint):
  delta = (target as int) - (pc as int)
@@ -262,7 +246,6 @@ Asm.patch_auipc_jalr(idx, pc, target uint, tail bool):
 
 // --- RV64M multiply / divide ---
 Asm.mul(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x33, rd, 0, rs1, rs2, 0x01))
-Asm.mulh(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x33, rd, 1, rs1, rs2, 0x01))
 Asm.mulhu(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x33, rd, 3, rs1, rs2, 0x01))
 Asm.div(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x33, rd, 4, rs1, rs2, 0x01))
 Asm.divu(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x33, rd, 5, rs1, rs2, 0x01))
@@ -276,16 +259,10 @@ Asm.amoswap_d(rd, rs2, rs1 uint) uses alloc: emit(enc_r(0x2f, rd, 3, rs1, rs2, (
 Asm.amoadd_d(rd, rs2, rs1 uint) uses alloc: emit(enc_r(0x2f, rd, 3, rs1, rs2, (0x00 << 2) | 3))
 
 // --- RV64F / RV64D floating-point ---
-Asm.flw(fd, base uint, off int) uses alloc: emit(enc_i(0x07, fd, 2, base, off))
-Asm.fld(fd, base uint, off int) uses alloc: emit(enc_i(0x07, fd, 3, base, off))
-Asm.fsw(fs, base uint, off int) uses alloc: emit(enc_s(0x27, 2, base, fs, off))
-Asm.fsd(fs, base uint, off int) uses alloc: emit(enc_s(0x27, 3, base, fs, off))
-
 Asm.fadd(dbl bool, fd, fs1, fs2 uint) uses alloc: emit(enc_r(0x53, fd, 0, fs1, fs2, 0x00 | (if dbl: 1 else: 0)))
 Asm.fsub(dbl bool, fd, fs1, fs2 uint) uses alloc: emit(enc_r(0x53, fd, 0, fs1, fs2, 0x04 | (if dbl: 1 else: 0)))
 Asm.fmul(dbl bool, fd, fs1, fs2 uint) uses alloc: emit(enc_r(0x53, fd, 0, fs1, fs2, 0x08 | (if dbl: 1 else: 0)))
 Asm.fdiv(dbl bool, fd, fs1, fs2 uint) uses alloc: emit(enc_r(0x53, fd, 0, fs1, fs2, 0x0c | (if dbl: 1 else: 0)))
-Asm.fsqrt(dbl bool, fd, fs1 uint) uses alloc: emit(enc_r(0x53, fd, 0, fs1, 0, 0x2c | (if dbl: 1 else: 0)))
 
 Asm.feq(dbl bool, rd, fs1, fs2 uint) uses alloc: emit(enc_r(0x53, rd, 2, fs1, fs2, 0x50 | (if dbl: 1 else: 0)))
 Asm.flt(dbl bool, rd, fs1, fs2 uint) uses alloc: emit(enc_r(0x53, rd, 1, fs1, fs2, 0x50 | (if dbl: 1 else: 0)))
@@ -312,7 +289,6 @@ Asm.fmv_to_gpr(dbl bool, rd, fs uint) uses alloc:
 // --- System & fence ---
 Asm.ecall() uses alloc: emit(ECALL_W as uint)
 Asm.ebreak() uses alloc: emit(EBREAK_W as uint)
-Asm.wfi() uses alloc: emit(WFI_W as uint)
 Asm.fence() uses alloc: emit(FENCE_W as uint)
 
 // --- PC-relative fixup emitters ---

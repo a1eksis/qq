@@ -407,7 +407,8 @@ pointer(r *Record): r.other.put(next(r))
 close(r *Record) uses alloc: r.box.ids.push(wipe(r))
 swap(r *Record) uses alloc: r.box.ids.push(replace(r))
 resize(r *Record) uses alloc: r.box.ids.push(shrink(r))
-""", min_count=4, selfhost_strict=True,
+""", min_count=4, allow_extra=("E123",),
+        must_contain=("E123", "definitely live destination"), selfhost_strict=True,
     ),
     Case(
         "w124_escaped_argument", "temporal", "check", "err:E132",

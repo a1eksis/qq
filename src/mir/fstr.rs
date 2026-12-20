@@ -95,6 +95,7 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn lower_fstr(&mut self, buf_new: FnId, part_fns: &[FnId], fparts: &[FPart], ty: TyId, close_fn: Option<FnId>, pending: bool) -> Option<Val> {
+        let ty = if ty == self.c.types.str_ { self.c.fns[buf_new.0 as usize].ret } else { ty };
         let sret = self.zero_slot(ty);
         // A surrounding use binding takes ownership only after every interpolation succeeds.
         let base = self.cleanups.len();

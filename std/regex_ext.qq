@@ -247,6 +247,32 @@ scan_range(s str,pos uint,lo,hi byte) uint:
  while pos<n&&(s[pos]<lo||s[pos]>hi): pos++
  pos
 
+// Union the starting byte sets. Return 1..3 sorted bytes, 4 for an ASCII range in out[..2], or 0 for neither.
+first_bytes(os []Op,cs []uint,starts uint,out []byte) uint:
+ if out.len<3: return 0
+ mask uint[4]
+ while starts!=0:
+  pc=ctz(starts); if pc>=os.len: return 0
+  o=os[pc]; starts&=starts-1
+  if o.kind==OP_CLASS&&o.a<(cs.len>>2):
+   for w..4: mask[w]|=cs[(o.a<<2)+w]
+  elif o.kind==OP_CHAR&&o.a<256:
+   mask[o.a>>6]|=1<<(o.a&63)
+   if o.b!=0&&97<=o.a<=122:
+    upper=o.a-32; mask[upper>>6]|=1<<(upper&63)
+  else: return 0
+ n=0; last=0
+ for w..4:
+  bits=mask[w]
+  while bits!=0:
+   last=(w<<6)+ctz(bits); bits&=bits-1
+   if n<3: out[n]=last as byte
+   elif last>=128||last!=(out[0] as uint)+n: return 0
+   n++
+ if n<=3: return n
+ out[1]=last as byte
+ 4
+
 /// Extracts mandatory case-sensitive literal prefix (up to 32B) from compiled ops.
 /// Sets bit 8 (`0x100`) if the entire regex is an exact literal (`<= 32` bytes).
 extract_pfx(ops *vec.Vec<Op>,out []byte) uint:
@@ -300,15 +326,26 @@ _add_thread(ops []Op,s str,sp,pc,gen,nslots uint,seen,lst,sl,work,stk,uv []uint,
     dst=sl[base..base+nslots]
     if dst.len>=nslots: for j..nslots: dst[j]=work[j]
 
+// Starts past this point cannot fit the mandatory bytes before the first branch.
+_last_start(ops []Op,n uint) uint:
+ if ops.len<=64: return n
+ for op in ops:
+  if op.kind in OP_SPLIT,OP_JMP,OP_MATCH: break
+  if op.kind in OP_CHAR,OP_ANY,OP_CLASS:
+   if n==0: break
+   n--
+ n
+
 _pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool,cur,nxt,seen,csl,nsl,stk,uv []uint) bool:
  n=ops.len; slen=s.len; sp=start_pos
  if n==0||sp>slen||nslots<2||nslots>MAX_SLOTS||out.len<nslots||seen.len<n||cur.len<n||nxt.len<n: return false
  work uint[32]
  clen=0; nlen=0; cgen=1; matched=false
+ limit=_last_start(ops,slen)
  bol_only=ops[0].kind==OP_BOL&&ops[0].a==0
  bol_ml=ops[0].kind==OP_BOL&&ops[0].a!=0
  while sp<=slen:
-  if !matched&&(!anch||sp==start_pos):
+  if !matched&&sp<=limit&&(!anch||sp==start_pos):
    if !anch&&clen==0:
     if bol_only&&sp>0: break
     if bol_ml&&sp>0&&s[sp-1]!='\n':
@@ -316,10 +353,10 @@ _pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc
     elif pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
     elif is_rng&&fc.len==2 { sp=scan_range(s,sp,fc[0],fc[1]); if sp==slen: break }
     elif fc.len>0 { sp=scan_fc(s,sp,fc); if sp==slen: break }
-   if sp>slen: break
+   if sp>limit: break
    work[0]=sp; for j in 1..nslots: work[j]=NO_CAP
    _add_thread(ops,s,sp,0,cgen,nslots,seen,cur,csl,work[..],stk,uv,&clen)
-  if clen==0 { if matched||anch||sp==slen: break; cgen++; sp++; continue }
+  if clen==0 { if matched||anch||sp>=limit: break; cgen++; sp++; continue }
   ngen=cgen+1; nlen=0
   for i..clen:
    if i>=cur.len: break
@@ -372,10 +409,11 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
  n=ops.len; slen=s.len; sp=start_pos
  if n==0||sp>slen||out.len<2||seen.len<n||cur.len<n||nxt.len<n||csl.len<n||nsl.len<n: return false
  clen=0; cgen=1; matched=false
+ limit=_last_start(ops,slen)
  bol_only=ops[0].kind==OP_BOL&&ops[0].a==0
  bol_ml=ops[0].kind==OP_BOL&&ops[0].a!=0
  while sp<=slen:
-  if !matched:
+  if !matched&&sp<=limit:
    if clen==0:
     if bol_only&&sp>0: break
     if bol_ml&&sp>0&&s[sp-1]!='\n':
@@ -383,9 +421,9 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
     elif pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
     elif is_rng&&fc.len==2 { sp=scan_range(s,sp,fc[0],fc[1]); if sp==slen: break }
     elif fc.len>0 { sp=scan_fc(s,sp,fc); if sp==slen: break }
-   if sp>slen: break
+   if sp>limit: break
    _add_thread2(ops,s,sp,0,cgen,sp,seen,cur,csl,stk,&clen)
-  if clen==0 { if matched||sp==slen: break; cgen++; sp++; continue }
+  if clen==0 { if matched||sp>=limit: break; cgen++; sp++; continue }
   ngen=cgen+1; nlen=0
   for i..clen:
    if i>=cur.len: break
@@ -403,8 +441,6 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
   if sp==slen: break
   sp++
  matched
-
-_zvec(m uint) vec.Vec<uint> uses alloc { v=vec.with_cap<uint>(m); for _..m: v.push(0); v }
 
 _pike2_s64(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,is_rng bool) bool:
  cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[64]; nsl uint[64]; stk uint[130]
@@ -430,13 +466,13 @@ pike_run_pfx(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint
  os=ops.as_slice(); cs=classes.as_slice()
  if nslots==2&&!anch:
   if n<=64: return _pike2_s64(os,cs,s,start_pos,out,pfx,fc,is_rng)
-  cur=_zvec(n); nxt=_zvec(n); seen=_zvec(n); csl=_zvec(n); nsl=_zvec(n); stk=_zvec(n*2+2)
+  cur=vec.zeros<uint>(n); nxt=vec.zeros<uint>(n); seen=vec.zeros<uint>(n); csl=vec.zeros<uint>(n); nsl=vec.zeros<uint>(n); stk=vec.zeros<uint>(n*2+2)
   return _pike_exec2(os,cs,s,start_pos,out,pfx,fc,is_rng,cur.as_slice(),nxt.as_slice(),seen.as_slice(),csl.as_slice(),nsl.as_slice(),stk.as_slice())
  nsl_sz=n*nslots
  if n<=16&&nsl_sz<=96: return _pike_s16(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch)
  if n<=64&&nsl_sz<=512: return _pike_s64(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch)
  if n<=64: return _pike_s64_lg(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch)
- cur=_zvec(n); nxt=_zvec(n); seen=_zvec(n); csl=_zvec(nsl_sz); nsl=_zvec(nsl_sz); stk=_zvec(n*2+2); uv=_zvec(n+1)
+ cur=vec.zeros<uint>(n); nxt=vec.zeros<uint>(n); seen=vec.zeros<uint>(n); csl=vec.zeros<uint>(nsl_sz); nsl=vec.zeros<uint>(nsl_sz); stk=vec.zeros<uint>(n*2+2); uv=vec.zeros<uint>(n+1)
  _pike_exec(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur.as_slice(),nxt.as_slice(),seen.as_slice(),csl.as_slice(),nsl.as_slice(),stk.as_slice(),uv.as_slice())
 
 /// Executes leftmost-first PikeVM from `start_pos`, storing `nslots` capture offsets

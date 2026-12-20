@@ -16,7 +16,12 @@ emit_call(g *RGen, eid uint, ex Expr, dst uint) uses alloc mem:
  elif ci.rk == RK_BUILTIN: _emit_bi(g, ex, ei.ty, ci.r1, ci.r2, dst)
  elif ci.rk == RK_ENUM_VAL: _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst)
  else: _emit_ind_call(g, ex, ci.ty, dst)
- g.clean.len = cb
+ if g.clean.len > cb && fstr.finish_call(g.sm, ex, cb, &g.clean.len):
+  tag = if ei.fallible: alloc_tmp(g, 4, 4) else: NO
+  if tag != NO: st32_fp(g, A2, tag)
+  emit_index_drop(g, cb, is_i64(g.sm, ei.ty))
+  if tag != NO: ld32_fp(g, A2, tag)
+ else: g.clean.len = cb
  emit_expr_acts(g, eid)
 
 _ld_slot(g *RGen, dst, sv uint) uses alloc:
@@ -294,9 +299,9 @@ emit_match_drops(g *RGen, arm_idx, sslot, sty, p_n uint) uses alloc:
  ms, mn = drop_plan.match_drops_of(g.sm, arm_idx)
  for k..mn:
   ud = g.sm.drops.unp_drops[ms + k]; if ud.cfid == NO: continue
-  vid = ud.idx >> 16; bi = ud.idx & 0xffff; v = g.sm.evars[g.sm.enums[g.sm.tys[sty].a].v_s + vid]; foff = g.sm.vfields[v.f_s + bi].off
+  vid = ud.idx >> 16; foff = drop_plan.match_offset(g.sm, sty, ud.idx)
   j_sk = NO
-  if p_n > 1 { ld_fp_scalar32(g, T0, sslot, T_U32); g.a.li(T1, vid); j_sk = g.a.b_fwd(BR_NE, T0, T1) }
+  if p_n > 1 && ud.idx != NO { ld_fp_scalar32(g, T0, sslot, T_U32); g.a.li(T1, vid); j_sk = g.a.b_fwd(BR_NE, T0, T1) }
   call_close_slot(g, sslot - foff, ud.cfid, false)
   if j_sk != NO: g.a.patch_j_here(j_sk)
 

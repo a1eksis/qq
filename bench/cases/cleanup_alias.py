@@ -1,4 +1,5 @@
-from . import Case
+from . import ALL_RT_INTERP_PROFILES, Case
+from .destruction import _TRACE
 
 _FIELDS = """struct Item: n uint
 Item.close(): n=0
@@ -80,3 +81,194 @@ owner() uses alloc sync panic:
 """, min_count=2, selfhost_strict=True,
     ),
 ]
+
+_SLOTS = """import std/vec
+""" + _TRACE + """iface Closer: close() uses mem
+struct Holder: c Closer
+"""
+
+for label, init in (
+    ("array", "p=[&a,&b]; p[0].close()"),
+    ("copy", "p=[&b,&a]; q=p; q[1].close()"),
+    ("rebind", "p=[&b]; p[0]=&a; p[0].close()"),
+    ("slice", "p=[&a]; s=p[..]; s[0].close()"),
+    ("offset", "p=[&b,&a]; s=p[1..]; s[0].close()"),
+    ("vec", "p=vec.new<*Leaf>(); p.push(&a); p[0].close()"),
+    ("iface_field", "c Closer=&a; h=Holder{c}; h.c.close()"),
+    ("iface_array", "c Closer=&a; p=[c]; p[0].close()"),
+    ("defer", "p=[&b,&a]; if true { defer p[1].close() }"),
+    ("use", "p=[&b,&a]; if true { use q=p[1] }"),
+    ("copied_pointer", "p=[&a]; q=p[0]; q.close()"),
+    ("slice_write", "p=[&b]; s=p[..]; s[0]=&a; s[0].close()"),
+):
+    CASES.append(Case("slot_closed_" + label, "temporal", "check", "err:E123",
+                      _SLOTS + "f() uint uses alloc mem:\n a=Leaf{1}; b=Leaf{2}\n " + init + "\n a.n\n",
+                      must_contain=("'a'",), selfhost_strict=True))
+
+CASES += [
+    Case("slot_ambiguous", "temporal", "check", "err:E123", _SLOTS + """f(i uint) uses mem:
+ a=Leaf{1}; b=Leaf{2}; p=[&a,&b]
+ p[i].close()
+""", must_contain=("ambiguous cleanup",), selfhost_strict=True),
+    Case("slot_branch", "temporal", "check", "err:E123", _SLOTS + """f(c bool) uses mem:
+ a=Leaf{1}; b=Leaf{2}; p=[&a]
+ if c: p[0]=&b
+ p[0].close()
+""", must_contain=("ambiguous cleanup",), selfhost_strict=True),
+    Case("slot_defer_rebind", "temporal", "check", "err:E123", _SLOTS + """f() uses mem:
+ a=Leaf{1}; b=Leaf{2}; c Closer=&a; d Closer=&b
+ h=Holder{c}
+ defer h.c.close()
+ h.c=d
+""", must_contain=("cannot reassign 'h.c'",), selfhost_strict=True),
+    Case("slot_reference_scope", "temporal", "run", "pass", _SLOTS + """main() uses mem:
+ if true:
+  a=Leaf{1}; b=Leaf{2}; p=[&b,&a]
+  if true: use q=p[1]
+  assert(count==1 && trace==1 && b.n==2)
+ if true:
+  a=Leaf{3}; b=Leaf{4}; p=[&a,&b]
+  if true: defer p[0].close()
+  assert(count==3 && trace==123 && b.n==4)
+ assert(count==4 && trace==1234)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("slot_cleanup", "temporal", "run", "pass", _SLOTS + """main() uses alloc mem:
+ if true:
+  a=Leaf{1}; b=Leaf{2}; p=[&a,&b]
+  p[0].close(); assert(b.n==2)
+ assert(trace==12 && count==2)
+ if true:
+  a=Leaf{3}; b=Leaf{4}; p=[&b,&a]; s=p[1..]
+  s[0].close(); assert(b.n==4)
+ assert(trace==1234 && count==4)
+ if true:
+  a=Leaf{5}; p=vec.new<*Leaf>(); p.push(&a); p[0].close()
+ if true:
+  a=Leaf{6}; c Closer=&a; h=Holder{c}; h.c.close()
+ if true:
+  a=Leaf{7}; c Closer=&a; p=[c]; p[0].close()
+ assert(trace==1234567 && count==7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+]
+
+_WITH = """struct Leaf: n uint
+Leaf.close(): n=0
+struct Pair: left,right Leaf
+struct Duo: first,second Pair
+"""
+
+_WITH_CASES = [
+    Case(
+        "with_cleanup_scope", "temporal", "run", "pass",
+        """struct Leaf: n uint, seen *uint
+Leaf.close(): *seen=*seen*10+n
+struct Pair: left,right Leaf
+struct Duo: first,second Pair
+Duo.close():
+ with &first
+ left.close()
+ if true:
+  with &second
+  right.close()
+  left.close()
+ right.close()
+main() uses panic:
+ a=0; b=0; c=0; d=0
+ if true:
+  x=Duo{Pair{Leaf{1,&a} Leaf{2,&b}} Pair{Leaf{3,&c} Leaf{4,&d}}}
+ assert(a==1 && b==2 && c==3 && d==4)
+""", selfhost_strict=True,
+    ),
+    Case(
+        "with_cleanup_fields", "temporal", "check", "err:E123",
+        _WITH + """twice(x *Pair):
+ with x
+ left.close()
+ x.left.close()
+read(x *Duo):
+ x.first.left.close()
+ with x
+ _=first.left.n
+shadow(x *Duo):
+ with &x.first
+ if true:
+  with &x.second
+  left.close()
+ _=x.second.left.n
+""", min_count=3, must_contain=("already-closed 'x.left'", "closed field 'x.first.left.n'", "closed field 'x.second.left.n'"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "with_cleanup_local", "temporal", "check", "err:E123",
+        _WITH + """f():
+ x=Pair{Leaf{1} Leaf{2}}
+ with &x
+ left.close()
+""", must_contain=("cannot implicitly close 'x' with a closed field",), selfhost_strict=True,
+    ),
+    Case(
+        "with_cleanup_named_pointer", "temporal", "check", "err:E123",
+        _WITH + """f(x *Duo) uint:
+ p=&x.first
+ with p
+ left.close()
+ x.first.left.n
+""", must_contain=("closed field 'x.first.left.n'",), selfhost_strict=True,
+    ),
+    Case(
+        "with_cleanup_sibling", "temporal", "check", "pass",
+        _WITH + """f(x *Duo) uint:
+ with x
+ with &first
+ left.close()
+ right.n+x.second.left.n
+""", selfhost_strict=True,
+    ),
+]
+CASES.extend(_WITH_CASES)
+
+_WITH_REPLACE = [
+    Case(
+        "with_cleanup_replace", "temporal", "run", "pass",
+        """struct Leaf: n uint, seen *uint
+Leaf.close(): *seen=*seen*10+n
+struct Pair: left,right Leaf
+struct Box: pair Pair
+replace(early bool) uses panic:
+ a=0; b=0; c=0; d=0
+ if true:
+  x=Pair{Leaf{1,&a} Leaf{2,&b}}
+  with &x
+  if early: right.close()
+  right=Leaf{3,&c}
+  if true:
+   x uint=5
+   left.close()
+   left=Leaf{4,&d}
+   assert(x==5)
+  assert(a==1 && b==2 && left.n==4 && x.right.n==3)
+ assert(a==1 && b==2 && c==3 && d==4)
+main() uses panic:
+ replace(true); replace(false)
+ a=0; b=0; c=0
+ if true:
+  x=Box{Pair{Leaf{1,&a} Leaf{2,&b}}}
+  with &x.pair
+  right=Leaf{3,&c}
+  assert(a==0 && b==2 && x.pair.right.n==3)
+ assert(a==1 && b==2 && c==3)
+""", selfhost_strict=True,
+    ),
+    Case(
+        "with_cleanup_unproven", "temporal", "check", "err:E123",
+        _WITH + """f(x *Pair):
+ with x
+ left=Leaf{3}
+copy():
+ x=Pair{Leaf{1} Leaf{2}}
+ with x
+ right=Leaf{3}
+""", min_count=2, must_contain=("owning replacement requires a definitely live destination",), selfhost_strict=True,
+    ),
+]
+CASES.extend(_WITH_REPLACE)

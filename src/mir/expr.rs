@@ -70,7 +70,6 @@ impl Lowerer<'_> {
         if matches!(self.c.types.get(self.c.ty_of(recv)), Ty::Ptr { .. }) { self.lower_scalar_ok(recv).unwrap_or_else(|| self.const_u64(0)) }
         else { self.lower_lvalue(recv) }
     }
-
     pub(super) fn lower_expr(&mut self, id: ExprId) -> Val { self.lower_expr_fallible(id, false).0 }
 
     pub(super) fn lower_expr_discard(&mut self, id: ExprId) {
@@ -120,7 +119,11 @@ impl Lowerer<'_> {
         } else {
             (self.lower_expr_val(e, ty, discard).unwrap_or(Val::Void), None)
         };
-        // Transfer before handling a callee's own error.
+        if self.cleanups.len() > base && let Expr::Call { args, .. } = e {
+            let receiver = matches!(c.expr_res.get(&id), Some(ExprRes::MethodCall { recv, .. }) if c.drops.implicit.temps.contains_key(recv));
+            if receiver && !args.iter().any(|a| crate::check::implicit::borrowed_format(&c.program.arena, a.value).is_some()) { self.cleanups.truncate(base + 1); }
+            if receiver || args.iter().any(|a| c.ty_of(a.value) == c.types.str_ && matches!(c.program.arena.get_expr(a.value).0, Expr::FStr(_))) { self.run_cleanups_from(base, true); }
+        }
         if matches!(e, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_)) { self.cleanups.truncate(base); }
         if self.cleanups.len() > base && matches!(e, Expr::Field { .. } | Expr::Index { .. }) {
             val = self.finish_projection(base, val, ty, matches!(e, Expr::Field { .. }));

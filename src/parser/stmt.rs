@@ -1,4 +1,4 @@
-use crate::ast::{AssignOp, Expr, ExprId, GuardAction, MatchArm, Pattern, Stmt, StmtId};
+use crate::ast::{Expr, ExprId, GuardAction, MatchArm, Pattern, Stmt, StmtId};
 use crate::lexer::TokKind;
 use crate::span::Span;
 use crate::types::is_scalar_type_name;
@@ -55,7 +55,7 @@ impl Parser<'_> {
             }
             TokKind::Trust if !self.trust_has_expr_cont() => { self.bump(); let is_arena = self.eat_arena(); let body = self.parse_block(); self.stmt(Stmt::Trust { is_arena, body }, start) }
             TokKind::With => { self.bump(); let e = self.parse_expr(); self.stmt(Stmt::With(e), start) }
-            TokKind::Use => { self.bump(); let (name, _) = self.expect_ident("variable name"); self.expect(&TokKind::Eq, "`=`"); let value = self.parse_bound_value(); self.stmt(Stmt::UseBind { name, value }, start) }
+            TokKind::Use => { self.bump(); let (name, _) = self.expect_ident("variable name"); self.expect(&TokKind::Eq, "`=`"); let value = self.parse_assigned_value(); self.stmt(Stmt::UseBind { name, value }, start) }
             TokKind::If => self.parse_if(start),
             TokKind::While => self.parse_while(start),
             TokKind::For => self.parse_for(start),
@@ -141,7 +141,9 @@ impl Parser<'_> {
         let lhs = self.parse_expr();
         if self.eat(&TokKind::PlusPlus) { return self.stmt(Stmt::IncDec { target: lhs, inc: true }, start); }
         if self.eat(&TokKind::MinusMinus) { return self.stmt(Stmt::IncDec { target: lhs, inc: false }, start); }
-        if let Some(op) = self.eat_assign_op() { let value = self.parse_bound_value(); return self.stmt(Stmt::Assign { target: lhs, op, value }, start); }
+        if let Some((op, value)) = self.parse_assignment() {
+            return self.stmt(Stmt::Assign { target: lhs, op, value }, start);
+        }
         if self.eat_guard_else() {
             let esp = self.cur().span;
             if self.at(&TokKind::LBrace) {
@@ -186,7 +188,7 @@ impl Parser<'_> {
             if !self.eat(&TokKind::Comma) { break; }
         }
         if names.len() >= 2 && (self.eat(&TokKind::Eq) || self.eat(&TokKind::ColonEq)) {
-            let value = self.parse_bound_value();
+            let value = self.parse_assigned_value();
             return Some(self.stmt(Stmt::Unpack { names, value }, start));
         }
         self.restore(mark);
@@ -210,7 +212,7 @@ impl Parser<'_> {
         let ty = self.parse_type();
         if self.diags.items.len() != mark.diags_len { self.restore(mark); return None; }
         if self.eat(&TokKind::Eq) {
-            let value = Some(self.parse_bound_value());
+            let value = Some(self.parse_assigned_value());
             return Some(self.stmt(Stmt::DeclVar { name, ty, value }, start));
         }
         if !star_spaced_rhs && self.at_stmt_end() {
@@ -218,20 +220,6 @@ impl Parser<'_> {
         }
         self.restore(mark);
         None
-    }
-
-    fn eat_assign_op(&mut self) -> Option<AssignOp> {
-        let op = match self.cur().kind {
-            TokKind::Eq | TokKind::ColonEq => AssignOp::Set, TokKind::PlusEq => AssignOp::Add,
-            TokKind::MinusEq => AssignOp::Sub, TokKind::StarEq => AssignOp::Mul,
-            TokKind::SlashEq => AssignOp::Div, TokKind::PctEq => AssignOp::Rem,
-            TokKind::AndEq => AssignOp::And, TokKind::OrEq => AssignOp::Or,
-            TokKind::CaretEq => AssignOp::Xor, TokKind::ShlEq => AssignOp::Shl,
-            TokKind::ShrEq => AssignOp::Shr, TokKind::QQEq => AssignOp::QQ,
-            TokKind::MaxEq => AssignOp::Max, TokKind::MinEq => AssignOp::Min,
-            _ => return None,
-        };
-        self.bump(); Some(op)
     }
 
     pub(super) fn at_clause_kw(&self, kw: &str, in_body: bool) -> bool {

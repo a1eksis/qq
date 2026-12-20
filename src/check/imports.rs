@@ -228,57 +228,65 @@ impl Checker<'_> {
 
     pub(super) fn resolve_all_err_aliases(&mut self, modules: &[Module]) {
         if self.known_aliases.is_empty() { return; }
-        let mut exprs: FxMap<(usize, String), (ErrSetExpr, Span)> = FxMap::default();
+        let mut nodes: Vec<(usize, String, ErrSetExpr, Span)> = Vec::new();
+        let mut id_of: FxMap<(usize, String), usize> = FxMap::default();
         for (mi, m) in modules.iter().enumerate() {
             for (di, d) in m.decls.iter().enumerate() {
                 if !self.is_dup(mi, di) && let Decl::ErrAlias { name, expr, span, .. } = d {
-                    exprs.insert((mi, name.clone()), (expr.clone(), *span));
+                    let id = nodes.len();
+                    id_of.insert((mi, name.clone()), id);
+                    nodes.push((mi, name.clone(), expr.clone(), *span));
                 }
             }
         }
-        let (mut color, mut cyclic) = (FxMap::default(), FxSet::default());
-        for key in exprs.keys() { self.dfs_err_alias(key, &exprs, &mut color, &mut cyclic); }
-        for key in &cyclic {
-            if let Some((_, span)) = exprs.get(key) {
-                self.diags.error("E117", *span, format!("cyclic error alias '{}'", key.1));
-            }
-            self.err_aliases.insert(key.clone(), ErrSet::new());
-        }
-        for _ in 0..=exprs.len() {
-            let mut changed = false;
-            for (key, (expr, span)) in &exprs {
-                if cyclic.contains(key) { continue; }
-                let set = self.resolve_err_set(key.0, expr, *span, false, false);
-                if self.err_aliases.get(key) != Some(&set) {
-                    self.err_aliases.insert(key.clone(), set);
-                    changed = true;
+        let n = nodes.len();
+        let (mut color, mut cyclic, mut in_pos) = (vec![0u8; n], vec![false; n], vec![0usize; n]);
+        let (mut stack, mut order): (Vec<(usize, usize)>, Vec<usize>) = (Vec::new(), Vec::with_capacity(n));
+        for root in 0..n {
+            if color[root] != 0 { continue; }
+            color[root] = 1;
+            in_pos[root] = 0;
+            stack.push((root, 0));
+            while let Some((u, ti)) = stack.last_mut() {
+                let (u, cur) = (*u, *ti);
+                let (mi, _, ref expr, _) = nodes[u];
+                let total = expr.add.len() + expr.sub.len();
+                if cur >= total {
+                    stack.pop();
+                    color[u] = 2;
+                    order.push(u);
+                    continue;
+                }
+                *ti += 1;
+                let term = if cur < expr.add.len() { &expr.add[cur] } else { &expr.sub[cur - expr.add.len()] };
+                let target = id_of.get(&(mi, term.clone())).copied().or_else(|| {
+                    self.find_imported_mod_ro(mi, term, Self::has_err_alias).ok().flatten()
+                        .and_then(|tmi| id_of.get(&(tmi, term.clone())).copied())
+                });
+                let Some(v) = target else { continue };
+                match color[v] {
+                    0 => { color[v] = 1; in_pos[v] = stack.len(); stack.push((v, 0)); }
+                    1 => { for &(w, _) in &stack[in_pos[v]..] { cyclic[w] = true; } }
+                    _ => {}
                 }
             }
-            if !changed { break; }
         }
-        for (key, (_, span)) in &exprs {
-            for tag in self.err_aliases.get(key).cloned().unwrap_or_default() {
+        for (i, (mi, name, _, span)) in nodes.iter().enumerate() {
+            if cyclic[i] {
+                self.diags.error("E117", *span, format!("cyclic error alias '{name}'"));
+                self.err_aliases.insert((*mi, name.clone()), ErrSet::new());
+            }
+        }
+        for u in order {
+            if cyclic[u] { continue; }
+            let (mi, ref name, ref expr, span) = nodes[u];
+            let set = self.resolve_err_set(mi, expr, span, false, false);
+            self.err_aliases.insert((mi, name.clone()), set);
+        }
+        for (mi, name, _, span) in &nodes {
+            for tag in self.err_aliases.get(&(*mi, name.clone())).cloned().unwrap_or_default() {
                 self.register_tag_checked(&tag, *span, true);
             }
         }
-    }
-
-    fn dfs_err_alias(&self, key: &(usize, String), exprs: &FxMap<(usize, String), (ErrSetExpr, Span)>, color: &mut FxMap<(usize, String), u8>, cyclic: &mut FxSet<(usize, String)>) -> bool {
-        match color.get(key).copied().unwrap_or(0) {
-            1 => { cyclic.insert(key.clone()); return true; }
-            2 => return cyclic.contains(key),
-            _ => {}
-        }
-        color.insert(key.clone(), 1);
-        let mut hit = false;
-        if let Some((expr, _)) = exprs.get(key) {
-            for t in expr.add.iter().chain(&expr.sub) {
-                let nk = (key.0, t.clone());
-                if exprs.contains_key(&nk) && self.dfs_err_alias(&nk, exprs, color, cyclic) { hit = true; }
-            }
-        }
-        if hit { cyclic.insert(key.clone()); }
-        color.insert(key.clone(), 2);
-        hit
     }
 }

@@ -21,13 +21,8 @@ use super::*;
 
 #[derive(Default)]
 struct FnInfo {
-    cur: u64,
-    ret_ty: TyId,
-    callees: Vec<FnId>,
-    seen_c: FxSet<FnId>,
-    addr_taken: FxSet<String>,
-    scopes: Vec<FxSet<String>>,
-    indirect: Option<Span>,
+    cur: u64, ret_ty: TyId, callees: Vec<FnId>, seen_c: FxSet<FnId>,
+    addr_taken: FxSet<String>, scopes: Vec<FxSet<String>>, indirect: Option<Span>,
 }
 
 impl FnInfo {
@@ -35,16 +30,21 @@ impl FnInfo {
     fn def(&mut self, n: &str) { if n != "_" && let Some(t) = self.scopes.last_mut() { t.insert(n.to_string()); } }
 }
 
+struct DfsFrame { u: FnId, ci: usize, unb: bool, max_sub: u64, best_c: Option<FnId> }
+impl DfsFrame {
+    fn fold(&mut self, c: FnId, res: Option<u64>) {
+        match res {
+            None => self.unb = true,
+            Some(v) if self.best_c.is_none() || v > self.max_sub => { self.max_sub = v; self.best_c = Some(c); }
+            Some(_) => {}
+        }
+    }
+}
+
 struct Dfs<'a> {
-    info: &'a [FnInfo],
-    frames: &'a [u64],
-    limit: u64,
-    color: Vec<u8>,
-    memo: Vec<Option<Option<u64>>>,
-    chain: Vec<Vec<FnId>>,
-    stack: Vec<FnId>,
-    rep_cyc: FxSet<FnId>,
-    rep_ind: FxSet<FnId>,
+    info: &'a [FnInfo], frames: &'a [u64], limit: u64, color: Vec<u8>,
+    memo: Vec<Option<Option<u64>>>, next: Vec<Option<FnId>>,
+    rep_cyc: FxSet<FnId>, rep_ind: FxSet<FnId>,
 }
 
 impl Checker<'_> {
@@ -61,64 +61,42 @@ impl Checker<'_> {
             for &r in reqs { self.scan_expr_stack(arena, r, &mut fi_info); }
             self.scan_stmts_stack(arena, body, &mut fi_info);
             for &e in ens { self.scan_expr_stack(arena, e, &mut fi_info); }
-            if self.drops.helpers.contains_key(&self.fns[fi].id) {
-                fi_info.callees.extend(self.eff_callees[fi].iter().map(|&(id, _, _)| FnId(id as u32)));
-            }
+            if self.drops.helpers.contains_key(&self.fns[fi].id) { fi_info.callees.extend(self.eff_callees[fi].iter().map(|&(id, _, _)| FnId(id as u32))); }
             info[fi] = fi_info;
         }
-        for owner in &self.drops.implicit.owners {
-            if let Some(method) = owner.method { info[owner.caller.0 as usize].callees.push(method); }
-        }
+        for owner in &self.drops.implicit.owners { if let Some(m) = owner.method { info[owner.caller.0 as usize].callees.push(m); } }
         let mut frames = vec![0u64; nf];
         for fi in 0..nf {
-            let sig = &self.fns[fi];
-            let mut cur = info[fi].cur;
-            if sig.ret != NO_TY && sig.ret != self.types.void && !self.types.is_scalar(sig.ret) {
-                self.add_stack_slot(&mut cur, sig.ret);
-            }
+            let (sig, mut cur) = (&self.fns[fi], info[fi].cur);
+            if sig.ret != NO_TY && sig.ret != self.types.void && !self.types.is_scalar(sig.ret) { self.add_stack_slot(&mut cur, sig.ret); }
             for (slot, (pn, pt, _)) in (usize::from(sig.recv.is_some() || sig.recv_enum.is_some())..).zip(sig.params.iter()) {
-                if *pt != NO_TY && (!self.types.is_scalar(*pt) || slot >= 8 || info[fi].addr_taken.contains(pn)) {
-                    self.add_stack_slot(&mut cur, *pt);
-                }
+                if *pt != NO_TY && (!self.types.is_scalar(*pt) || slot >= 8 || info[fi].addr_taken.contains(pn)) { self.add_stack_slot(&mut cur, *pt); }
             }
             frames[fi] = align_up(cur, 16);
         }
         let mut roots: Vec<FnId> = self.fns.iter()
             .filter(|f| !f.is_test && f.recv.is_none() && f.recv_enum.is_none() && f.name == "main").map(|f| f.id).collect();
-        if roots.is_empty() {
-            roots = self.fns.iter().filter(|f| !f.is_test && f.module == 0).map(|f| f.id).collect();
-        }
-        let mut d = Dfs {
-            info: &info, frames: &frames, limit, color: vec![0; nf], memo: vec![None; nf],
-            chain: vec![Vec::new(); nf], stack: Vec::new(), rep_cyc: FxSet::default(), rep_ind: FxSet::default(),
-        };
+        if roots.is_empty() { roots = self.fns.iter().filter(|f| !f.is_test && f.module == 0).map(|f| f.id).collect(); }
+        let mut d = Dfs { info: &info, frames: &frames, limit, color: vec![0; nf], memo: vec![None; nf], next: vec![None; nf], rep_cyc: FxSet::default(), rep_ind: FxSet::default() };
         for r in roots {
             if let Some(tot) = self.dfs_stack(r, &mut d) && tot > limit {
                 let f = &self.fns[r.0 as usize];
-                let ch = self.fmt_chain(&d.chain[r.0 as usize]);
-                self.diags.error("E136", f.span, format!("stack usage of '{}' is {tot} bytes, exceeding --stack-limit {limit} (call chain: {ch})", f.display_name(&self.types)));
+                self.diags.error("E136", f.span, format!("stack usage of '{}' is {tot} bytes, exceeding --stack-limit {limit} (call chain: {})", f.display_name(&self.types), self.fmt_path(r, &d.next)));
             }
         }
         let g_inits: Vec<(ExprId, Span)> = self.globals.iter().filter_map(|g| g.init.map(|e| (e, g.span))).collect();
         if !g_inits.is_empty() {
             let mut gi = FnInfo { cur: 16, scopes: vec![FxSet::default()], ..Default::default() };
             for &(e, _) in &g_inits { self.scan_expr_stack(arena, e, &mut gi); }
-            let mut unb = false;
+            let mut gf = DfsFrame { u: FnId(0), ci: 0, unb: false, max_sub: 0, best_c: None };
             if let Some(sp) = gi.indirect {
-                unb = true;
+                gf.unb = true;
                 self.diags.error("E136", sp, format!("unbounded stack usage: indirect call in '__qq_init' under --stack-limit {limit}"));
             }
-            let (mut max_sub, mut best_c) = (0u64, None);
-            for &c in &gi.callees {
-                match self.dfs_stack(c, &mut d) {
-                    None => unb = true,
-                    Some(v) if best_c.is_none() || v > max_sub => { max_sub = v; best_c = Some(c); }
-                    Some(_) => {}
-                }
-            }
-            let tot = align_up(gi.cur, 16).saturating_add(max_sub);
-            if !unb && tot > limit {
-                let ch = best_c.map_or_else(|| "__qq_init".into(), |c| format!("__qq_init -> {}", self.fmt_chain(&d.chain[c.0 as usize])));
+            for &c in &gi.callees { let res = self.dfs_stack(c, &mut d); gf.fold(c, res); }
+            let tot = align_up(gi.cur, 16).saturating_add(gf.max_sub);
+            if !gf.unb && tot > limit {
+                let ch = gf.best_c.map_or_else(|| "__qq_init".into(), |c| format!("__qq_init -> {}", self.fmt_path(c, &d.next)));
                 self.diags.error("E136", g_inits[0].1, format!("stack usage of '__qq_init' is {tot} bytes, exceeding --stack-limit {limit} (call chain: {ch})"));
             }
         }
@@ -134,48 +112,62 @@ impl Checker<'_> {
         ids.iter().map(|id| self.fns[id.0 as usize].display_name(&self.types)).collect::<Vec<_>>().join(" -> ")
     }
 
-    fn dfs_stack(&mut self, u: FnId, d: &mut Dfs<'_>) -> Option<u64> {
+    fn fmt_path(&self, start: FnId, next: &[Option<FnId>]) -> String {
+        let (mut ids, mut cur) = (Vec::new(), Some(start));
+        while let Some(id) = cur {
+            ids.push(id);
+            cur = next[id.0 as usize];
+            if ids.len() > next.len() { break; }
+        }
+        self.fmt_chain(&ids)
+    }
+
+    fn enter_dfs(&mut self, u: FnId, d: &mut Dfs<'_>, work: &mut Vec<DfsFrame>) -> Option<Option<u64>> {
         let ui = u.0 as usize;
-        if let Some(res) = d.memo[ui] { return res; }
+        if let Some(res) = d.memo[ui] { return Some(res); }
         if d.color[ui] == 1 {
             if d.rep_cyc.insert(u) {
-                let pos = d.stack.iter().position(|&x| x == u).unwrap_or(0);
-                let mut cyc = d.stack[pos..].to_vec();
+                let pos = work.iter().position(|f| f.u == u).unwrap_or(0);
+                let mut cyc: Vec<FnId> = work[pos..].iter().map(|f| f.u).collect();
                 cyc.push(u);
-                let ch = self.fmt_chain(&cyc);
-                self.diags.error("E136", self.fns[ui].span, format!("unbounded stack usage: recursion cycle '{ch}' under --stack-limit {}", d.limit));
+                self.diags.error("E136", self.fns[ui].span, format!("unbounded stack usage: recursion cycle '{}' under --stack-limit {}", self.fmt_chain(&cyc), d.limit));
             }
-            return None;
+            return Some(None);
         }
         d.color[ui] = 1;
-        d.stack.push(u);
-        let mut unbounded = false;
+        let mut unb = false;
         if let Some(sp) = d.info[ui].indirect {
-            unbounded = true;
+            unb = true;
             if d.rep_ind.insert(u) {
                 let nm = self.fns[ui].display_name(&self.types);
                 self.diags.error("E136", sp, format!("unbounded stack usage: indirect call in '{nm}' under --stack-limit {}", d.limit));
             }
         }
-        let mut max_sub = 0u64;
-        let mut best_c: Option<FnId> = None;
-        for &c in &d.info[ui].callees {
-            match self.dfs_stack(c, d) {
-                None => unbounded = true,
-                Some(v) if best_c.is_none() || v > max_sub => { max_sub = v; best_c = Some(c); }
-                Some(_) => {}
+        work.push(DfsFrame { u, ci: 0, unb, max_sub: 0, best_c: None });
+        None
+    }
+
+    fn dfs_stack(&mut self, root: FnId, d: &mut Dfs<'_>) -> Option<u64> {
+        let mut work = Vec::new();
+        if let Some(res) = self.enter_dfs(root, d, &mut work) { return res; }
+        let mut last = None;
+        while !work.is_empty() {
+            let idx = work.len() - 1;
+            let (u, ci) = (work[idx].u, work[idx].ci);
+            let ui = u.0 as usize;
+            if ci < d.info[ui].callees.len() {
+                let c = d.info[ui].callees[ci];
+                work[idx].ci = ci + 1;
+                if let Some(res) = self.enter_dfs(c, d, &mut work) { work[idx].fold(c, res); }
+            } else {
+                let done = work.pop().unwrap();
+                d.color[ui] = 2;
+                let res = if done.unb { None } else { d.next[ui] = done.best_c; Some(d.frames[ui].saturating_add(done.max_sub)) };
+                d.memo[ui] = Some(res);
+                if let Some(p) = work.last_mut() { p.fold(done.u, res); } else { last = res; }
             }
         }
-        d.stack.pop();
-        d.color[ui] = 2;
-        let res = if unbounded { None } else {
-            let mut ch = vec![u];
-            if let Some(c) = best_c { ch.extend_from_slice(&d.chain[c.0 as usize]); }
-            d.chain[ui] = ch;
-            Some(d.frames[ui].saturating_add(max_sub))
-        };
-        d.memo[ui] = Some(res);
-        res
+        last
     }
 
     fn scan_block_stack(&self, arena: &Arena, stmts: &[StmtId], out: &mut FnInfo) {

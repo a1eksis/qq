@@ -204,13 +204,50 @@ impl Checker<'_> {
         None
     }
 
+    // A method borrows its receiver until dispatch returns. Limit implicit cleanup
+    // to independent results, known constructors, and non-escaping callees.
+    pub(super) fn plan_receiver(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, func: FnId, recv: ExprId) -> bool {
+        if sc.auto.caller.is_none() || !sum.is_owning_expr(&self.types, &self.expr_ty, recv) { return false; }
+        let f = &self.fns[func.0 as usize];
+        if (f.ret != self.types.void && !matches!(self.types.get(f.ret), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }))
+            || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
+            || !sum.fn_stores_arg[func.0 as usize].is_empty()
+            || matches!(self.expr_res.get(&recv), Some(ExprRes::FStr { pending: true, .. }))
+            || !self.fresh_base(arena, recv, self.scalar_storage(recv)) {
+            return false;
+        }
+        self.drop_temp(arena, sc, recv, sc.in_trust, super::implicit::Temp::Pending);
+        true
+    }
+
+    // plan_receiver excludes escaping results and stores through arguments.
+    // Keep &f"..." in the caller only for read-only, non-transferring calls.
+    pub(super) fn check_receiver_args(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, id: ExprId, args: &[CallArg]) {
+        let Some(&ExprRes::MethodCall { func, .. }) = self.expr_res.get(&id) else { return };
+        let mut borrowed = false;
+        let mut reject = false;
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(src) = super::implicit::borrowed_format(arena, arg.value) {
+                borrowed = true;
+                let slot = 1 + self.call_arg_order.get(&id).and_then(|o| o.get(i)).copied().unwrap_or(i);
+                reject |= sum.closes_slot(func, slot) || sum.mutates_slot(func, slot) || sum.stores_to_global(func, slot);
+                if !matches!(self.expr_res.get(&src), Some(ExprRes::FStr { pending: true, .. })) {
+                    self.drop_temp(arena, sc, src, sc.in_trust, super::implicit::Temp::Pending);
+                }
+            } else { reject |= sum.is_owning_expr(&self.types, &self.expr_ty, arg.value); }
+        }
+        if borrowed && reject {
+            self.emit_e123(sc, id, arena.get_expr(id).1, "bind the formatted buffer before borrowing it as an argument".into());
+        }
+    }
+
     // Only a mixed replacement needs a runtime flag. Keep its identity stable
     // across explicit closes, repeated visits to a loop, and all writes.
     pub(super) fn field_slot(&mut self, parent: usize, name: &str) -> Option<usize> {
         let src = self.drops.implicit.owners[parent];
         let Ty::Struct(s) = *self.types.get(src.ty) else { return None };
         let def = &self.types.structs[s.0 as usize];
-        if !src.armed || def.packed || self.explicit_close(src.ty) { return None; }
+        if !src.armed || def.packed { return None; }
         let field = def.field_index(name)?;
         let ty = def.fields[field].ty;
         if !self.has_close(ty) { return None; }
@@ -237,49 +274,99 @@ impl Checker<'_> {
         v
     }
 
-    // Only fresh address bindings can prove the pointee. Rebinding a pointer
-    // or taking its address retires the proof, even on a conditional path.
-    fn projected_root(&self, arena: &Arena, mut id: ExprId, sc: &SCtx) -> Option<VarId> {
-        loop {
-            if let Some(ExprRes::Local(n)) = self.expr_res.get(&id) { return sc.lookup(n); }
-            let base = match arena.get_expr(id).0 {
-                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) => *base,
-                _ => return None,
-            };
-            let ty = self.expr_ty[base.0 as usize];
-            if ty == super::fx::NO_TY { return None; }
-            let inline = |t| matches!(*self.types.get(t), Ty::Struct(s)
-                if !self.types.structs[s.0 as usize].packed && !self.explicit_close(t));
-            if let Ty::Ptr { inner, .. } = *self.types.get(ty) {
-                if sc.in_trust || !sc.loops.is_empty() || sc.defer_base != 0 { return None; }
-                if !matches!(arena.get_expr(id).0, Expr::Deref(_)) && !inline(inner) { return None; }
-                let ExprRes::Local(n) = self.expr_res.get(&base)? else { return None };
-                return sc.auto.pointees.get(&sc.lookup(n)?).copied();
-            }
-            if !matches!(self.types.get(ty), Ty::Array { .. }) && !inline(ty) { return None; }
-            id = base;
+    fn member_mask(&self, arena: &Arena, id: ExprId) -> u64 {
+        match arena.get_expr(id).0 {
+            Expr::Field { base, .. } if self.is_local_expr(*base)
+                && self.is_ty(*base, |t| matches!(t, Ty::Struct(_)))
+                && let Some(&ExprRes::FieldAccess(_, field)) = self.expr_res.get(&id)
+                && field < 64 => 1 << field,
+            Expr::Index { base, idx, .. } if self.is_local_expr(*base)
+                && self.is_ty(*base, |t| matches!(t, Ty::Array { .. }))
+                && let Expr::Int(i) = arena.get_expr(*idx).0 && *i < 64 => 1 << i,
+            _ => u64::MAX,
+        }
+    }
+
+    fn arm_owner(&mut self, v: VarId, sid: StmtId, sc: &SCtx, st: &mut State) {
+        if let Some(bit) = st.live.get_mut(&v) && *bit != super::implicit::LIVE {
+            *bit = super::implicit::LIVE;
+            self.drops.implicit.mutations.insert(sid, sc.auto.ids[&v]);
+        }
+    }
+
+    pub(super) fn arm_write(&mut self, arena: &Arena, place: ExprId, sid: StmtId, sc: &SCtx, st: &mut State) {
+        if !st.live.is_empty() && let Some(v) = self.local_root_vid(arena, place, sc) {
+            if let Some((seen, _)) = st.first.get_mut(&v) { *seen |= self.member_mask(arena, place); }
+            self.arm_owner(v, sid, sc, st);
         }
     }
 
     // Keep direct fields on their existing per-field flags. Deeper writes can
     // close only fully initialized inline storage with a definitely live owner.
-    pub(super) fn replacement_slot(&mut self, arena: &Arena, sid: StmtId, target: ExprId, sc: &SCtx, st: &State, reinit: bool) -> Option<(VarId, usize)> {
+    pub(super) fn replacement_slot(&mut self, arena: &Arena, sid: StmtId, target: ExprId, sc: &mut SCtx, st: &mut State, reinit: bool) -> Option<(VarId, usize)> {
         use super::implicit::{Binding, LIVE, Owner};
-        if let Expr::Field { base, name } = arena.get_expr(target).0
-            && let Some(ExprRes::Local(n)) = self.expr_res.get(base)
-            && let Some(v) = sc.lookup(n) && let Some(&parent) = sc.auto.ids.get(&v)
-        {
-            return Some((v, self.field_slot(parent, name)?));
+        let caller = sc.auto.caller?;
+        let span = arena.get_stmt(sid).1;
+        let unknown = |checker: &mut Self, sc: &mut SCtx| {
+            if !sc.in_trust {
+                checker.emit_e123(sc, target, span, "owning replacement requires a definitely live destination".into());
+            }
+            None
+        };
+        let named = self.named_with_base(target, sc);
+        // A use binding has no per-field flag. An exact prior close still proves the field empty.
+        let Some(v) = self.projected_root(arena, target, sc).filter(|v| !reinit || !st.raii.contains(v)) else {
+            let direct = matches!(self.expr_res.get(&target), Some(ExprRes::SelfField(..)))
+                || named.is_some()
+                || matches!(arena.get_expr(target).0, Expr::Field { base, .. }
+                    if matches!(arena.get_expr(*base).0, Expr::Ident(_)) && !matches!(self.expr_res.get(base), Some(ExprRes::WithField(..))));
+            if direct && !st.closed_paths.is_empty() && let Some((v, path)) = self.extract_var_path(arena, target, sc)
+                && !path.is_empty() && st.closed_paths.get(&(v, path)) == Some(&false) {
+                return None;
+            }
+            return unknown(self, sc);
+        };
+        let parent = sc.auto.ids.get(&v).copied();
+        if let Some(p) = parent {
+            let direct = named == Some(v);
+            if let Some((seen, full)) = st.first.get_mut(&v) {
+                let mask = match self.expr_res.get(&target) {
+                    Some(&ExprRes::WithField(_, _, field)) if direct && field < 64 => 1 << field,
+                    _ => self.member_mask(arena, target),
+                };
+                if *seen & mask == 0 {
+                    *seen |= mask;
+                    if mask != u64::MAX || (matches!(arena.get_expr(target).0, Expr::Deref(_))
+                        && self.expr_ty[target.0 as usize] == self.drops.implicit.owners[p].ty) {
+                        *full |= mask;
+                    }
+                    self.arm_owner(v, sid, sc, st);
+                    return None;
+                }
+                if *full & mask != mask { return unknown(self, sc); }
+            } else if let Some(name) = match arena.get_expr(target).0 {
+                Expr::Field { base, name } if matches!(self.expr_res.get(base), Some(ExprRes::Local(n)) if sc.lookup(n) == Some(v)) => Some(name),
+                Expr::Ident(name) if direct => Some(name),
+                _ => None,
+            } {
+                return self.field_slot(p, name).map(|slot| (v, slot)).or_else(|| unknown(self, sc));
+            }
         }
-        let v = self.projected_root(arena, target, sc)?;
-        let src = self.drops.implicit.owners[*sc.auto.ids.get(&v)?];
-        if !src.armed || reinit || st.live.get(&v) != Some(&LIVE)
-            || st.closed_paths.keys().any(|(root, _)| *root == v) { return None; }
+        if self.types.layout(self.expr_ty[target.0 as usize]).size == 0 {
+            self.emit_e123(sc, target, span, "cannot replace zero-sized owning storage through an address".into());
+            return None;
+        }
+        if reinit || (!st.raii.contains(&v) && st.live.get(&v) != Some(&LIVE))
+            || (st.closed_paths.keys().any(|(root, _)| *root == v)
+                && !self.extract_var_path(arena, target, sc).is_some_and(|(root, p)|
+                    root == v && !p.is_empty() && !st.is_path_closed(v, &p))) {
+            return unknown(self, sc);
+        }
         let plan = &mut self.drops.implicit;
         if let Some(&(idx, _)) = plan.writes.get(&Binding::Local(sid, 0)) { return Some((v, idx)); }
         let idx = plan.owners.len();
         let ty = self.expr_ty[target.0 as usize];
-        plan.owners.push(Owner { ty, method: None, flag: false, exits: 0, trusted: true, ..src });
+        plan.owners.push(Owner { caller, span, ty, method: None, flag: false, exits: 0, trusted: true, armed: true });
         Some((v, idx))
     }
 
@@ -336,6 +423,17 @@ impl Checker<'_> {
         st.is_path_closed(vid, path)
     }
 
+    // The closed bit means "may be closed". Only an exact parameter close
+    // on every incoming edge proves that an owning slot is empty.
+    pub(super) fn restore_param(&self, id: ExprId, sc: &SCtx, st: &mut State) -> bool {
+        let Some(v) = self.parameter_root(id, sc, st) else { return false };
+        if !st.closed.contains(&v) || st.freed.contains(&v) || st.moved.contains(&v)
+            || st.invalidated.contains_key(&v) || st.raii.contains(&v) || st.is_path_deferred(v, "")
+            || st.closed_paths.get(&(v, String::new())) != Some(&false) { return false; }
+        st.revive_path(v, "");
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn close_vid(&mut self, call_id: ExprId, vid: VarId, path: &str, span: Span, sc: &mut SCtx, st: &mut State, kind: &str, key: u32, skip: Option<VarId>) {
         let nm = sc.name_of(vid).to_string();
@@ -356,6 +454,15 @@ impl Checker<'_> {
             self.drops.implicit.disarm(sc, st, vid, call_id);
         } else { self.close_field(sc, vid, path, call_id, span); }
         st.mark_path_closed(vid, path);
+        if path.is_empty() && kind == "close" && !sc.auto.conditional
+            && let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&call_id)
+            && self.fns[func.0 as usize].name == "close" && self.fns[func.0 as usize].params.is_empty()
+            && self.parameter_root(recv, sc, st) == Some(vid) {
+            st.closed_paths.insert((vid, String::new()), false);
+        }
+        if sc.auto.conditional && !path.is_empty() {
+            st.closed_paths.insert((vid, path.to_string()), true);
+        }
         if path.is_empty() && matches!(kind, "free" | "realloc") { st.freed.insert(vid); }
         self.invalidate_owner(sc, st, vid, skip, key, span);
         self.invalidate_arena_owner(st, vid, None, Some(span));

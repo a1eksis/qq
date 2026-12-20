@@ -4,6 +4,38 @@ deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
 deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
     Case(
+        "assigned_multiline_value", "cap", "run", "pass",
+        """shade(d uint) uint:
+ c =
+  if d<58*58: 1
+  elif d<45000: 2
+  else: 3
+ c
+main():
+ x uint =
+  shade(58*58)
+ if x==2: x =
+  if x==2:
+   y,_ :=
+    (shade(0),0)
+   y+shade(45000)
+  else: 0
+ else: x=5
+ assert(x==4)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "assigned_multiline_recovery", "cap", "check", "err:E016",
+        """bad():
+ a =
+ b =
+  1
+  2
+ c=3
+""", min_count=2, selfhost_strict=True,
+        must_contain=("expected indented expression", "expected only one indented expression"),
+    ),
+    Case(
         "loop_header_progress", "arith", "run", "pass",
         """width(i uint) ?uint: if i==1: none else: 2
 row(i uint) ?str: if i==1: none else: "ab"
@@ -63,31 +95,6 @@ main():
  for c in "ab" if (gate() else continue): _=c
  while (gate() else continue): break
 """, min_count=5, selfhost_strict=True,
-    ),
-    Case(
-        "call_operand_order", "arith", "run", "pass",
-        """struct Point: x uint
-Point.pair(n uint) uint: x*10+n
-pair(a,b uint) uint: a*10+b
-step(p *uint) uint { *p+=1; 4 }
-main():
- x=4
- assert(align_up(x,step(&x))==4 && x==5)
- x=4
- assert(pair(b=align_up(x,step(&x)),a=x)==54)
- x=4
- assert(pair(x,step(&x))==44 && x==5)
- ps=[Point{2},Point{9}]
- i=0
- assert(ps[i].pair(n=step(&i))==24 && i==1)
- assert(ps[i].pair(4)==94)
- p=Point{2}
- assert(p.pair(step(&i))==24 && i==2)
- q=Point{9}
- ptrs=[&p,&q]
- i=0
- assert(ptrs[i].pair(step(&i))==24 && i==1)
-""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
         "method_receiver_write", "cap", "check", "err:E114",

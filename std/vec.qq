@@ -14,6 +14,15 @@ with_cap<T>(cap uint) Vec<T> uses alloc:
  if cap>(_IMAX/T.size): _oom()
  Vec<T>{ptr=trust { alloc(cap*T.size) as *T } =cap}
 
+/// Creates n zero elements for integers, floats or bool. Other types fail the assertion.
+zeros<T>(n uint) Vec<T> uses alloc:
+ if !(T.is_int || T.is_float || T.kind=="bool") { assert(false); return new<T>() }
+ v=with_cap<T>(n)
+ // with_cap checks n*T.size first. Publish only fully initialized elements.
+ if n!=0: trust { memzero(v.ptr as *byte,n*T.size) }
+ v.len=n
+ v
+
 Vec<T>._grow(need uint) uses alloc:
  nc=if cap<8: 8 elif cap>_IMAX: need else: cap*2
  if nc<need: nc=if need<=(1<<62): 1<<(64-clz(need-1)) else: need
@@ -35,9 +44,8 @@ Vec<T>.pop() ?T { if len==0: return none; len--; trust { load(ptr+len*T.size) } 
 Vec<T>.last() ?T { if len==0: return none; trust { *(ptr+(len-1)*T.size) } }
 Vec<T>.at(i uint) ?const *T: if i<len: &self[i] else: none
 Vec<T>.get(i uint) T { assert(i<len); trust { *(ptr+i*T.size) } }
-Vec<T>._drop_at(i uint):
- if T.size==0 { z uint=0; drop_val(trust { (&z) as *T }) }
- else: drop_val(trust { ptr+i*T.size })
+Vec<T>._elem_ptr(i uint,z *uint) *T: trust { (if T.size==0: z as *T else: ptr)+i*T.size }
+Vec<T>._drop_at(i uint) { z uint=0; drop_val(_elem_ptr(i,&z)) }
 
 Vec<T>.set(i uint,val T) { assert(i<len); if T.has_close: _drop_at(i); trust { *(ptr+i*T.size)=val } }
 
@@ -81,24 +89,24 @@ Vec<T>.close() uses alloc:
 
 Vec<T>.find_by(pred Fn(const *T) bool) ?uint:
  z uint=0
- for i..len: if pred(trust { ((if T.size==0: (&z) as *T else: ptr)+i*T.size) as const *T }): return i
+ for i..len: if pred(_elem_ptr(i,&z) as const *T): return i
  none
 
-Vec<T>.any(pred Fn(const *T) bool) bool: if _=find_by(pred): true else: false
+Vec<T>.any(pred Fn(const *T) bool) bool: find_by(pred)!=none
 
 Vec<T>.all(pred Fn(const *T) bool) bool:
  z uint=0
- for i..len: if !pred(trust { ((if T.size==0: (&z) as *T else: ptr)+i*T.size) as const *T }): return false
+ for i..len: if !pred(_elem_ptr(i,&z) as const *T): return false
  true
 
 /// Keeps elements matching `pred(&elem)` in order; drops removed owners.
 Vec<T>.retain(pred Fn(const *T) bool):
  z uint=0; w=0
- while w<len&&pred(trust { ((if T.size==0: (&z) as *T else: ptr)+w*T.size) as const *T }): w++
+ while w<len&&pred(_elem_ptr(w,&z) as const *T): w++
  if w==len: return
  if T.has_close: _drop_at(w)
  for r in w+1..len:
-  pr=trust { (if T.size==0: (&z) as *T else: ptr)+r*T.size }
+  pr=_elem_ptr(r,&z)
   if !pred(pr as const *T):
    if T.has_close: _drop_at(r)
    continue
@@ -173,6 +181,16 @@ Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
    if cmp(p+(i-1)*T.size,p+i*T.size)<=0: continue
    j=i
    while j>0&&cmp(p+(j-1)*T.size,p+j*T.size)>0 { _swap(j-1,j); j-- }
+
+test "zero-filled numeric vectors":
+ for n in [0,1,7,8,17,257]:
+  v=zeros<uint>(n); assert(v.len==n && v.cap==n)
+  for x in v: assert(x==0)
+  v.push(7); assert(v[n]==7)
+ b=zeros<byte>(33); b[16]=9
+ assert(b[15]==0 && b[16]==9 && b[17]==0)
+ f=zeros<f64>(2); i=zeros<int>(2); flags=zeros<bool>(2)
+ assert(f[1]==0.0 && i[1]==0 && !flags[1])
 
 test "generic Vec<uint> and Vec<byte>":
  v=new<uint>(); assert(v.is_empty())

@@ -1,11 +1,19 @@
 use super::collect::Checker;
 use super::fx::{FnCtx, NO_TY};
-use super::safety_state::{OwnerPair, SCtx, State, VarId};
+use super::safety_state::{Dest, OwnerPair, SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::safety_util::is_escape_ty;
 use super::*;
 
 impl Checker<'_> {
+    // Named places transfer on the binding arm. A compound value must instead
+    // move at its producer, while the chosen operand is still known.
+    pub(super) fn binding_dest(&self, arena: &Arena, id: ExprId, bind: bool, sum: &SafetySummaries) -> Dest {
+        if bind && matches!(arena.get_expr(id).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. }
+            | Expr::Try(_) | Expr::Catch { .. } | Expr::Coalesce { .. } | Expr::Trust { .. } | Expr::Call { .. })
+            && sum.is_owning_expr(&self.types, &self.expr_ty, id) { Dest::Move } else { Dest::Read }
+    }
+
     pub(super) fn check_match(&mut self, arena: &Arena, ctx: &mut FnCtx, scrut: ExprId, arms: &[MatchArm], tail_exp: Option<TyId>, is_expr: bool) -> TyId {
         let st0 = self.check_expr(arena, ctx, scrut, None);
         let st = match *self.types.get(st0) { Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Enum(_)) => inner, _ => st0 };
@@ -153,8 +161,14 @@ impl Checker<'_> {
             if owners.0.is_empty() && let Some(v) = root && let Ty::Ptr { inner, .. } = *self.types.get(ty)
                 && sum.is_owning_ty(&self.types, inner) { owners.0.insert(v); }
             st.bind(bv, esc, pa, owners);
+            self.note_const_view(bv, ty, st);
         });
-        if !takes { return; }
+        if !takes {
+            if self.binding_dest(arena, arm.0, true, sum) == Dest::Move {
+                self.drop_ignored(sc, Binding::Scrutinee(arm), sty, a.span);
+            }
+            return;
+        }
         let mut ignored = Vec::new();
         for (j, p) in alts.iter().enumerate() {
             for (i, (b, t)) in binding_layout(p, en).enumerate() {

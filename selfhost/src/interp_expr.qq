@@ -363,8 +363,7 @@ _eval_coalesce(vm *Vm, ex Expr, ty, dst uint) uint:
  eval_coerce(vm, ex.b, ty, d)
 
 _dispatch_fn(vm *Vm, eid, fid, self_v uint, ex Expr, ei ExprInfo, use_ord bool, dst, cb, env uint) uint:
- f = vm.sm.fns[fid]; ab = vm.astack.len; msp = vm.sp
- mapped = use_ord && ei.ord_s != 0
+ f = vm.sm.fns[fid]; ab = vm.astack.len; msp = vm.sp; mapped = use_ord && ei.ord_s != 0
  if mapped { for _..f.par_n { vm.astack.push(0) } }
  skip = if env == NO: 0 else: 1
  if env != NO: vm.astack.push(env)
@@ -375,14 +374,15 @@ _dispatch_fn(vm *Vm, eid, fid, self_v uint, ex Expr, ei ExprInfo, use_ord bool, 
   v = if ai < ex.ival: eval_coerce(vm, vm.sm.ctx.cargs[ex.d + ai].val, pt, adst) else: 0
   if vm.flow != FL_NONE: break
   if mapped: vm.astack[ab + pi] = v else: vm.astack.push(v)
- if vm.clean.len != cb: interp.finish_args(vm, cb)
+ views = vm.flow == FL_NONE && vm.clean.len > cb && fstr.finish_call(vm.sm, ex, cb, &vm.clean.len)
+ if vm.clean.len != cb && !views: interp.finish_args(vm, cb)
  if vm.flow != FL_NONE { vm.astack.len = ab; vm.sp = msp; return 0 }
  hs = has_sret(vm.sm, f.ret)
  sr = if hs: (if dst != NO: dst else: sp_alloc(vm, vm.sm.ty_size(f.ret), vm.sm.ty_align(f.ret))) else: 0
  if vm.flow != FL_NONE { vm.astack.len = ab; vm.sp = msp; return 0 }
  apply_expr_acts(vm, eid)
- interp.call_fn(vm, fid, self_v, ab, f.par_n, sr)
- vm.astack.len = ab
+ interp.call_fn(vm, fid, self_v, ab, f.par_n, sr); vm.astack.len = ab
+ if views: vm.ret_val = interp.finish_projection(vm, cb, vm.ret_val)
  if vm.flow != FL_NONE { if vm.flow == FL_FAIL && vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }; vm.sp = msp; return 0 }
  if hs && dst == NO: return sr
  vm.sp = msp
@@ -390,8 +390,8 @@ _dispatch_fn(vm *Vm, eid, fid, self_v uint, ex Expr, ei ExprInfo, use_ord bool, 
 
 _eval_fstr(vm *Vm, ex Expr, ei ExprInfo, dst uint) uint:
  est = fstr_push.fstr_est(vm.sm.ctx, ex)
- // Pending arguments have private slots. A function return slot can be cleared by '?'.
- d = if dst != NO && (ei.r2 == NO || ei.r3 != 0): dst else: sp_alloc(vm, vm.sm.ty_size(ei.ty), vm.sm.ty_align(ei.ty))
+ bt = vm.sm.fns[ei.r1].ret
+ d = if dst != NO && ei.ty != T_STR && (ei.r2 == NO || ei.r3 != 0): dst else: sp_alloc(vm, vm.sm.ty_size(bt), vm.sm.ty_align(bt))
  if vm.flow != FL_NONE: return 0
  ab = vm.astack.len; vm.astack.push(est); interp.call_fn(vm, ei.r1, 0, ab, 1, d); vm.astack.len = ab
  if vm.flow != FL_NONE: return 0
@@ -418,8 +418,8 @@ _eval_fstr(vm *Vm, ex Expr, ei ExprInfo, dst uint) uint:
   if pe != NO { code = fstr.parse_fspec(vm.sm.ctx.strs[ex.b + i]); if (code & 0x10000) != 0 { vm.astack.push(fstr.fspec_arg(code, vm.sm.is_signed(vm.sm.einfo[pe].ty))); argc = 2 } }
   interp.call_fn(vm, pfid, d, ab2, argc, 0); vm.astack.len = ab2; vm.sp = msp
   if vm.flow != FL_NONE: return 0
- if dst != NO && d != dst { mem_copy(vm, dst, d, vm.sm.ty_size(ei.ty)); d = dst }
  if ei.r3 != 0: vm.clean.push(Cleanup{is_use=true s=d cfid=ei.r2})
+ if dst != NO && d != dst { mem_copy(vm, dst, d, vm.sm.ty_size(ei.ty)); d = dst }
  d
 
 _eval_call(vm *Vm, eid uint, ex Expr, dst uint) uint:
@@ -439,7 +439,7 @@ _eval_call(vm *Vm, eid uint, ex Expr, dst uint) uint:
   if imp.iid != ci.r1 || ci.r2 >= imp.fids_n { interp_rt.trap(vm, TRAP_CALL); return 0 }
   return _dispatch_fn(vm, eid, vm.sm.tids[imp.fids_s + ci.r2], sv, ex, ei, true, dst, cb, NO)
  if ci.rk == RK_EXTERN { interp_rt.trap(vm, TRAP_UNSUP); return 0 }
- if ci.rk == RK_BUILTIN { r = _eval_bi(vm, ex, ei.ty, ci.r1, ci.r2, dst); apply_expr_acts(vm, eid); return r }
+ if ci.rk == RK_BUILTIN { r = _eval_bi(vm, ex, ei.ty, ci.r1, ci.r2, dst); apply_expr_acts(vm, eid); return if vm.clean.len > cb && fstr.has_view(vm.sm, ex): interp.finish_projection(vm, cb, r) else: r }
  if ci.rk == RK_ENUM_VAL:
   en = vm.sm.enums[ci.r1]; if !en.is_tagged: return ci.r2
   d = if dst != NO: dst else: sp_alloc(vm, en.size, en.align); if vm.flow != FL_NONE: return 0

@@ -160,7 +160,7 @@ impl Checker<'_> {
                     },
                 };
                 let esz = self.types.layout(it).size;
-                if it != self.types.error && esz.checked_mul(n).is_none_or(|s| s > MAX_TYPE_BYTES) {
+                if it != self.types.error && (n > MAX_TYPE_BYTES || esz.checked_mul(n).is_none_or(|s| s > MAX_TYPE_BYTES)) {
                     if report { self.diags.error("E117", span, "array type exceeds maximum size of 1 GiB"); }
                     return self.types.array(it, 0);
                 }
@@ -306,7 +306,40 @@ impl Checker<'_> {
         }
     }
 
+    pub(super) fn check_dup_decl_members(&mut self, d: &Decl) {
+        let mut check = |kind: &str, items: &mut dyn Iterator<Item = (&str, Span)>, skip_wild: bool| {
+            let mut seen: FxSet<&str> = FxSet::default();
+            for (nm, sp) in items {
+                if skip_wild && nm == "_" { continue; }
+                if !nm.is_empty() && !seen.insert(nm) {
+                    self.diags.error("E118", sp, format!("duplicate {kind} '{nm}'"));
+                }
+            }
+        };
+        match d {
+            Decl::Struct { fields, .. } => check("field", &mut fields.iter().map(|f| (f.name.as_str(), f.span)), false),
+            Decl::Enum { variants, .. } => {
+                check("variant", &mut variants.iter().map(|v| (v.name.as_str(), v.span)), false);
+                for v in variants { check("field", &mut v.fields.iter().map(|f| (f.name.as_str(), f.span)), false); }
+            }
+            Decl::Fn(f) => check("parameter", &mut f.params.iter().map(|p| (p.name.as_str(), p.span)), true),
+            Decl::ExternFn { params, .. } => check("parameter", &mut params.iter().map(|p| (p.name.as_str(), p.span)), true),
+            Decl::Iface { methods, .. } => {
+                check("method", &mut methods.iter().map(|m| (m.name.as_str(), m.span)), false);
+                for m in methods { check("parameter", &mut m.params.iter().map(|p| (p.name.as_str(), p.span)), true); }
+            }
+            _ => {}
+        }
+    }
+
     fn ty_to_type_expr(&self, ty: TyId, from_mod: usize) -> TypeExpr {
+        let mut budget = 4096u32;
+        self.ty_to_te(ty, from_mod, &mut budget)
+    }
+
+    fn ty_to_te(&self, ty: TyId, from_mod: usize, budget: &mut u32) -> TypeExpr {
+        if *budget == 0 { return TypeExpr::Void; }
+        *budget -= 1;
         let qual = |m: usize, n: &str| if m == from_mod { TypeExpr::Named(n.to_string()) } else { TypeExpr::Qual(self.mod_name_list[m].clone(), n.to_string()) };
         match self.types.get(ty) {
             Ty::Void | Ty::Error => TypeExpr::Void,
@@ -316,20 +349,20 @@ impl Checker<'_> {
             Ty::Float { bits } => TypeExpr::Named(format!("f{bits}")),
             Ty::Str => TypeExpr::Named("str".into()),
             Ty::Bytes => TypeExpr::Named("bytes".into()),
-            Ty::Ptr { is_const, inner } => TypeExpr::Ptr { is_const: *is_const, inner: Box::new(self.ty_to_type_expr(*inner, from_mod)) },
-            Ty::Slice(inner) => TypeExpr::Slice(Box::new(self.ty_to_type_expr(*inner, from_mod))),
-            Ty::Array { inner, len } => TypeExpr::Array { inner: Box::new(self.ty_to_type_expr(*inner, from_mod)), len: ArrayLen::Lit(*len) },
-            Ty::Opt(inner) => TypeExpr::Opt(Box::new(self.ty_to_type_expr(*inner, from_mod))),
+            Ty::Ptr { is_const, inner } => TypeExpr::Ptr { is_const: *is_const, inner: Box::new(self.ty_to_te(*inner, from_mod, budget)) },
+            Ty::Slice(inner) => TypeExpr::Slice(Box::new(self.ty_to_te(*inner, from_mod, budget))),
+            Ty::Array { inner, len } => TypeExpr::Array { inner: Box::new(self.ty_to_te(*inner, from_mod, budget)), len: ArrayLen::Lit(*len) },
+            Ty::Opt(inner) => TypeExpr::Opt(Box::new(self.ty_to_te(*inner, from_mod, budget))),
             Ty::Struct(sid) => {
                 let si = &self.types.structs[sid.0 as usize];
                 if si.name.starts_with("__tup$") {
-                    TypeExpr::Tuple(si.fields.iter().map(|f| self.ty_to_type_expr(f.ty, from_mod)).collect())
+                    TypeExpr::Tuple(si.fields.iter().map(|f| self.ty_to_te(f.ty, from_mod, budget)).collect())
                 } else { qual(si.module, &si.name) }
             }
             Ty::Enum(eid) => { let ei = &self.types.enums[eid.0 as usize]; qual(ei.module, &ei.name) }
             Ty::Iface(iid) => { let ii = &self.types.ifaces[iid.0 as usize]; qual(ii.module, &ii.name) }
-            Ty::FnPtr { params, ret } => TypeExpr::FnPtr { params: params.iter().map(|&p| self.ty_to_type_expr(p, from_mod)).collect(), ret: (*ret != self.types.void).then(|| Box::new(self.ty_to_type_expr(*ret, from_mod))) },
-            Ty::Closure { params, ret, effects } => TypeExpr::Closure { params: params.iter().map(|&p| self.ty_to_type_expr(p, from_mod)).collect(), ret: (*ret != self.types.void).then(|| Box::new(self.ty_to_type_expr(*ret, from_mod))), effects: effects.names().into_iter().map(String::from).collect() },
+            Ty::FnPtr { params, ret } => TypeExpr::FnPtr { params: params.iter().map(|&p| self.ty_to_te(p, from_mod, budget)).collect(), ret: (*ret != self.types.void).then(|| Box::new(self.ty_to_te(*ret, from_mod, budget))) },
+            Ty::Closure { params, ret, effects } => TypeExpr::Closure { params: params.iter().map(|&p| self.ty_to_te(p, from_mod, budget)).collect(), ret: (*ret != self.types.void).then(|| Box::new(self.ty_to_te(*ret, from_mod, budget))), effects: effects.names().into_iter().map(String::from).collect() },
         }
     }
 

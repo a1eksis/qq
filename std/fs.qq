@@ -1,6 +1,8 @@
 /// Portable file-system helpers, streaming `File`, atomic writes, and directory walking.
 
+import std/io
 import std/os
+import std/rand
 import std/str
 import std/vec
 
@@ -29,12 +31,9 @@ _has_nul(s str) bool: str.index_of_byte(s,0)!=none
 _ok_path(s str) bool: s.len>0&&!_has_nul(s)
 _trim_slash(p str) str { e=p.len; while e>1&&p[e-1]=='/': e--; p[..e] }
 
-_write_fd_all(fd int,data str)!write uses io:
- sent=0
- while sent<data.len:
-  r=trust { write_fd(fd as uint,(data.ptr as uint+sent) as const *byte,data.len-sent) }
-  if r<=0||(r as uint)>data.len-sent: fail write
-  sent+=r as uint
+_take_buf_str(b str.Buf) str uses alloc:
+ if b.len==0: return ""
+ trust { pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
 
 _open_mode(path str,flags,mode uint) File!open uses io:
  _ok_path(path) else open
@@ -68,9 +67,7 @@ File.write(data str) uint!write uses io:
  r as uint
 
 /// Writes all bytes of `data`, looping on short writes.
-File.write_all(data str)!write uses io:
- fd>=0 else write
- _write_fd_all(fd,data)?
+File.write_all(data str)!write uses io: io.write_all_fd(fd,data) else write
 
 /// Returns the file's byte length without changing the current offset.
 File.size() uint!io uses io:
@@ -103,10 +100,12 @@ read_buf(path str) str.Buf!open|read uses io alloc:
   while true:
    if b.cap==b.len: b.reserve(4096)
    want=b.cap-b.len
-   r=trust { read_fd(f.fd as uint,(b.ptr as uint+b.len) as *byte,want) }
+   r=trust:
+    n=read_fd(f.fd as uint,(b.ptr as uint+b.len) as *byte,want)
+    if n>0&&(n as uint)<=want: b.len+=n as uint
+    n
    r>=0&&(r as uint)<=want else read
    if r==0: break
-   trust { b.len+=r as uint }
   return b
  tmp byte[4096]
  while true:
@@ -132,8 +131,7 @@ read_all(path str) str!open|read uses io alloc:
 /// Reads a file into `Lines` (strips `\r\n` or `\n`, omitting trailing empty line).
 read_lines(path str) Lines!open|read uses io alloc:
  b=read_buf(path)?
- raw=""
- if b.len>0: raw=trust { pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
+ raw=_take_buf_str(b)
  items=vec.new<str>(); i=0
  while str.index_of_byte(raw[i..],'\n') as off:
   end=i+off
@@ -144,7 +142,7 @@ read_lines(path str) Lines!open|read uses io alloc:
 
 _write_file(path,data str,flags uint)!open|write uses io:
  f=_open_mode(path,flags,0o644)?
- _write_fd_all(f.fd,data)?
+ io.write_all_fd(f.fd,data) else write
 
 /// Writes `data` to `path`, creating or truncating it.
 write_all(path str,data str)!open|write uses io: _write_file(path,data,1)?
@@ -239,7 +237,7 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  tlen=0
  pfx=".qqcp."
  for _..16:
-  trust { sys_random(rnd.ptr,16) }==0 else io
+  rand.fill_random(rnd[..]) !rand: fail io
   for i..dir.len: tbuf[i]=dir[i]
   pos=dir.len
   if dir.len>0&&dir[dir.len-1]!='/' { tbuf[pos]='/'; pos++ }
@@ -260,7 +258,7 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  while true:
   r=sf.read(buf[..]) !read { ok=false; break }
   if r==0: break
-  _write_fd_all(dfd,buf[..r] as str) !write { ok=false; break }
+  if !io.write_all_fd(dfd,buf[..r] as str) { ok=false; break }
  if close_fd(dfd as uint)!=0||!ok { _=remove_file(tp); fail io }
  _publish(tp,dst,exec_bit)?
 
@@ -272,7 +270,7 @@ _valid_prefix(p str) bool:
 _push_rand_hex(b *str.Buf,nb uint)!io uses io alloc:
  assert(nb<=16)
  rnd byte[16]
- trust { sys_random(rnd.ptr,nb) }==0 else io
+ rand.fill_random(rnd[..nb]) !rand: fail io
  hex="0123456789abcdef"
  for i..nb { v=rnd[i]; b.push_byte(hex[(v>>4)&15]); b.push_byte(hex[v&15]) }
 
@@ -290,7 +288,7 @@ write_atomic_ex(path,data str,mode uint,exec_bit bool)!open|write|io uses io all
   if fd<0:
    if sys_path_kind(tp)!=PK_MISSING: continue
    fail open
-  wok=true; _write_fd_all(fd,data) !write: wok=false
+  wok=io.write_all_fd(fd,data)
   if close_fd(fd as uint)!=0||!wok { _=remove_file(tp); fail write }
   _publish(tp,path,exec_bit)?
   return
@@ -340,8 +338,7 @@ walk_dir(root str) DirList!io uses io alloc:
    while i>0:
     i--; offs.push(stk.len); deps.push(dep+1)
     _push_join(&stk,cs,dl.names[i])
- raw=""
- if pool.len>0: raw=trust { pl=pool.len; pa=pool.ptr as uint; pool.ptr=0 as *byte; pool.len=0; pool.cap=0; (pa as const *byte)[..pl] as str }
+ raw=_take_buf_str(pool)
  DirList{=raw names=_split_nul(raw)}
 
 test "fs read, write, File, atomic, temp, and walk_dir":

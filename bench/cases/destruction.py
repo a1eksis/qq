@@ -480,10 +480,18 @@ main() uses mem:
  if true: b=Box<uint>{3}
  assert(trace==3&&count==1)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("m3b_assignment_disarm", "temporal", "run", "pass", _TRACE + """struct Cell<T>: val T
+    Case("m3b_assignment_unproven", "temporal", "check", "err:E123", _TRACE + """struct Cell<T>: val T
 struct Box<T>: p *Cell<T>
 Box<T>.put(v T,ok bool) bool uses mem:
  if ok { p.val=v; return true }
+ false
+f(b Box<Leaf>) bool uses mem: b.put(Leaf{1},true)
+""", must_contain=("definitely live destination",), selfhost_strict=True),
+    Case("m3b_assignment_disarm", "temporal", "run", "pass", _TRACE + """struct Cell<T>: val T
+struct Box<T>: p *Cell<T>
+Box<T>.put(v T,ok bool) bool uses mem:
+ // send supplies an empty cell exactly once and closes only a successful write.
+ if ok { trust { p.val=v }; return true }
  false
 send(ok bool) uses mem:
  dest Cell<Leaf>

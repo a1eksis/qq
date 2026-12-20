@@ -18,6 +18,7 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | CLI presets (`c`, `t`, `d`, `s`, `m`, `x`, `v`) | `Stable v0.7+` | `bench/repro_check.py` |
 | `qq c --json` / `qqc check --json` & `--fix --dry-run --json` edit contract | `Stable v0.7+` | `bench/fix_edits.py`, `bench/repro_check.py` |
 | `qq safety --json`, `qq cost --json`, `qq impact --json` | `Stable v0.7+` | `bench/safety_report.py`, `bench/query_session.py` |
+| `qq find --json` and `find TERMS...` in `qq serve` | `Evolving` | `bench/find.py`, `bench/cli_resources.py` |
 | `qq sigs --json`, `qq map --json`, `qq verify --json`, `qq test --json` | `Stable v0.7+` | `bench/query_session.py`, `bench/repro_check.py` |
 | `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `refs`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
 | Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |
@@ -72,6 +73,12 @@ Look up one registered `E` code with three decimal digits. The compiler reads it
 - With `--count`: emits the non-negative integer total on `stdout`.
 - On missing or ambiguous symbol query: emits `{"ok": false, "err": str, "query": str}` with exit `1`. On check error: exits `1` with check diagnostics.
 
+### `qq find TERMS... --json` (`Evolving`)
+
+- Returns up to five public standard library declarations as an array of `{"mod": str, "name": str, "line": uint, "sig": str}`. Line numbers start at one. Method names include their receiver. An empty array means no match.
+- Terms separated by whitespace must all match. Matching uses ASCII case-insensitive word prefixes in module names, declaration names, signatures and attached documentation. Exact names rank highest. Ties follow module and source order. Search uses parsed declarations and does not infer effects or prove claims in comments.
+- A module read or parse failure gives `{"ok": false, "err": str, "query": str}` and exit status 1. Empty queries and unknown flags give E001 and exit status 2.
+
 ### `qq sigs --json` / `qq s --json` (`Stable v0.7+`)
 
 - Envelope: `{"modules": [ModSig]}` where each `ModSig` has `"name": str`, optional `"file": str` (with `--lines`), and optional arrays `"consts"`, `"globals"`, `"enums"`, `"structs"`, and `"fns"`.
@@ -116,7 +123,8 @@ Look up one registered `E` code with three decimal digits. The compiler reads it
   - `x NAME [-b N | --bytes N]` — returns `{"ok":true,"out": str}` containing `qq x NAME` (definition, callees, references), capped to `N` UTF-8 bytes (`N >= 4`; `...\n` marks truncation).
   - `refs NAME [--count]` — returns `{"ok":true,"out":[...]}` with the same direct reference rows as `qq refs NAME --json`. Each row has `file`, `line`, `col`, `in` and `src`. With `--count`, `out` is the number of rows. A missing name gives an empty list or zero. Reference searches need a successful parse and work even when type checking fails.
   - `impact NAME [--tests] [--count]` — returns `{"ok":true,"out": [ImpactRow]}` or `{"ok":true,"out": uint}` (with `--count`).
-- **Error replies:** Oversized lines return `{"ok":false,"err":"request exceeds 4096 bytes"}`; invalid UTF-8 lines return `{"ok":false,"err":"invalid UTF-8 request"}`; malformed commands return `{"ok":false,"err":"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count]"}`; missing or ambiguous `impact` symbols return `{"ok":false,"err": str, "query"?: str}`; check/parse failures return `{"ok":false,"errors":[...]}` matching `qq c --json`.
+  - `find TERMS...` returns `{"ok":true,"out":[...]}` with the same ranked rows as `qq find --json`. Send plain whitespace-separated terms, for example `find parse decimal`. The search covers the entire standard library even if the project fails to load. The session reuses the index only while module paths and file contents still match. Missing terms or flags return `{"ok":false,"err":"expected find TERMS..."}`.
+- **Error replies:** Oversized lines return `{"ok":false,"err":"request exceeds 4096 bytes"}`; invalid UTF-8 lines return `{"ok":false,"err":"invalid UTF-8 request"}`; malformed commands return `{"ok":false,"err":"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | find TERMS..."}`; missing or ambiguous `impact` symbols return `{"ok":false,"err": str, "query"?: str}`; check/parse failures return `{"ok":false,"errors":[...]}` matching `qq c --json`.
 - **Fresh-process equivalence:** For every request and file edit state (including same-mtime rewrites, symlink swaps, manifest edits, and added/removed peer modules), `qq serve` replies MUST match a fresh `bin/qq` process byte for byte (verified continuously by `bench/query_session.py`).
 
 ## Diagnostic Code Permanence (`Stable v0.7+`)

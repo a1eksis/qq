@@ -37,7 +37,7 @@ impl Checker<'_> {
         let mut cache = FlowCache::new(nf);
         for pass in 0..64 {
             if std::mem::take(&mut fg_dirty) {
-                cache.update_globals(&mut fg_map, self.compute_fnptr_glob(&st_g));
+                cache.update_globals(&mut fg_map, self.compute_fnptr_glob(&st_g, |_, _, _| {}));
             }
             let mut ch = false;
             for (fid, _, _, _, body) in &self.fn_bodies {
@@ -67,16 +67,19 @@ impl Checker<'_> {
             for v in [&mut backing, &mut ret_b, &mut st_g, &mut cl_a, &mut mp_a, &mut am_a] { v.fill(u64::MAX); }
             ret_a.fill(0);
             st_m.fill(Box::new([u64::MAX; 64]));
-            fg_map = self.compute_fnptr_glob(&st_g);
         } else {
             super::safety::lambda_flow::merge_store_mats(&mut st_m, &st_ma);
         }
-        let iface_summary = self.compute_iface_summaries(&cl_a, &st_g);
+        let iface_summary = self.compute_iface_summaries(&cl_a, &st_g, &st_m);
+        let mut fnptr_stores = FxMap::default();
+        fg_map = self.compute_fnptr_glob(&st_g, |ty, f, shift| {
+            super::safety_arena::merge_stores(fnptr_stores.entry(ty).or_default(), &st_m[f.0 as usize], shift);
+        });
         let mut_self = self.fns.iter().zip(&mp_a).map(|(s, &m)| (s.recv.is_some() || s.recv_enum.is_some()) && m & 1 != 0).collect();
         let mut sum = SafetySummaries {
             owning, is_ar, has_ar, fn_must_close_arg: vec![0; nf], fn_mutates_self: mut_self, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
             fn_stores_arg: st_m, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_mutates_param: mp_a,
-            fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_glob: fg_map, closure_cap_flows,
+            fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_stores, fnptr_glob: fg_map, closure_cap_flows,
         };
         if conv_f { self.compute_must_close_args(arena, &mut sum); }
         sum
@@ -294,9 +297,10 @@ impl Checker<'_> {
             }),
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => self.if_flow(arena, cond_bind.as_deref(), *cond, then_body, elifs, else_body, fl, false),
             Expr::MatchExpr { scrut, arms } => self.match_flow(arena, *scrut, arms, fl, false),
-            Expr::Catch { inner, arms, .. } => {
+            Expr::Catch { inner, arms, propagate } => {
                 let im = self.expr_flow(arena, *inner, fl);
                 let (c0, mut c_acc, mut acc) = (fl.close, fl.close, im);
+                if *propagate && !arms.iter().any(|a| a.tag.is_none()) { fl.ret_close |= c0; }
                 for a in arms { fl.close = c0; acc = or_pair(acc, self.stmts_flow(arena, &a.body, fl, false)); c_acc |= fl.close; }
                 fl.close = c_acc; acc
             }

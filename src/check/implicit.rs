@@ -6,6 +6,11 @@ use super::safety_state::{Dest, OwnerPair, SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::*;
 
+pub(crate) fn borrowed_format(arena: &Arena, id: ExprId) -> Option<ExprId> {
+    let Expr::AddrOf(src) = *arena.get_expr(id).0 else { return None };
+    matches!(arena.get_expr(src).0, Expr::FStr(_)).then_some(src)
+}
+
 // A merged state can contain both possibilities. Never infer liveness by
 // negating the may-have-moved bit used to reject reads.
 pub(crate) const LIVE: u8 = 1;
@@ -18,6 +23,7 @@ pub(crate) enum Binding {
     Param(FnId, usize),
     Cond(ExprId),
     Payload(Arm, usize),
+    Scrutinee(Arm),
     Ignored(Arm, usize, usize),
     Local(StmtId, usize),
 }
@@ -55,6 +61,7 @@ pub(super) struct Locals {
     pub bindings: Vec<Cleanup>,
     pub ids: FxMap<VarId, usize>,
     pub pointees: FxMap<VarId, VarId>,
+    pub ptr_writes: usize,
     pub conditional: bool,
     pub arm: Option<Arm>,
     argument: Option<ExprId>,
@@ -215,7 +222,7 @@ impl Checker<'_> {
         })
     }
 
-    fn fresh_base(&self, arena: &Arena, mut id: ExprId, storage: bool) -> bool {
+    pub(super) fn fresh_base(&self, arena: &Arena, mut id: ExprId, storage: bool) -> bool {
         loop {
             match arena.get_expr(id).0 {
                 Expr::Try(inner) => id = *inner,
@@ -246,7 +253,7 @@ impl Checker<'_> {
         if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, base)
             && independent() && self.fresh_base(arena, base, index || self.scalar_storage(base)) {
             self.drop_temp(arena, sc, base, sc.in_trust, Temp::Pending);
-        } else {
+        } else if self.warn_leaks && !self.drops.implicit.temps.contains_key(&base) {
             self.warn_projection(arena, sc, sum, base);
         }
     }
@@ -287,6 +294,7 @@ impl Checker<'_> {
         });
         sc.auto.ids.insert(var, idx);
         st.live.insert(var, if armed { LIVE } else { DEAD });
+        if !armed { st.first.insert(var, (0, 0)); }
         let item = Cleanup::Implicit(var);
         if matches!(site, Binding::Local(..)) {
             sc.cleanups.last_mut().unwrap().push(item);
@@ -309,10 +317,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn arm_call(&mut self, arena: &Arena, place: ExprId, id: ExprId, sc: &SCtx, st: &mut State) {
-        if !st.live.is_empty() && let Some(v) = self.local_root_vid(arena, place, sc)
-            && let Some(bit) = st.live.get_mut(&v) && *bit != LIVE {
-            *bit = LIVE;
-            self.drops.implicit.record(id, sc.auto.ids[&v], true);
+        if !st.live.is_empty() && let Some(v) = self.local_root_vid(arena, place, sc) {
+            if let Some((seen, _)) = st.first.get_mut(&v) { *seen = u64::MAX; }
+            if let Some(bit) = st.live.get_mut(&v) && *bit != LIVE {
+                *bit = LIVE;
+                self.drops.implicit.record(id, sc.auto.ids[&v], true);
+            }
         }
     }
 
@@ -325,7 +335,7 @@ impl Checker<'_> {
         let ty = self.expr_ty[target.0 as usize];
         let span = arena.get_stmt(sid).1;
         let bits = if !reinit { LIVE } else {
-            let Expr::Field { name, .. } = arena.get_expr(target).0 else { return };
+            let (Expr::Field { name, .. } | Expr::Ident(name)) = arena.get_expr(target).0 else { return };
             let field = format!(".{name}");
             let mut bits = 0;
             for ((root, path), &maybe) in &st.closed_paths {
@@ -366,14 +376,6 @@ impl Checker<'_> {
         self.drops.implicit.record(id, field, false);
     }
 
-    pub(super) fn arm_write(&mut self, arena: &Arena, place: ExprId, sid: StmtId, sc: &SCtx, st: &mut State) {
-        if !st.live.is_empty() && let Some(v) = self.local_root_vid(arena, place, sc)
-            && let Some(bit) = st.live.get_mut(&v) && *bit != LIVE {
-            *bit = LIVE;
-            self.drops.implicit.mutations.insert(sid, sc.auto.ids[&v]);
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn drop_local(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries,
                              v: VarId, replace: Option<Binding>) {
@@ -383,6 +385,7 @@ impl Checker<'_> {
         let plans = &mut self.drops.implicit;
         let owner = &mut plans.owners[idx];
         if let Some(site) = replace {
+            if let Some(slot) = st.first.get_mut(&v) { *slot = (u64::MAX, u64::MAX); }
             let write = plans.writes.entry(site).or_insert((idx, 0));
             write.1 |= bits;
             owner.flag |= write.1 == (LIVE | DEAD);
@@ -488,9 +491,9 @@ impl Checker<'_> {
 
 impl Checker<'_> {
     // A may-alias set does not identify which owner actually lost its cleanup.
-    pub(super) fn check_close_roots(&mut self, sc: &mut SCtx, st: &State, id: ExprId, span: Span, mut roots: impl Iterator<Item = VarId>) {
-        if roots.any(|v| st.live.contains_key(&v)) {
-            self.emit_e123(sc, id, span, "ambiguous cleanup target, close each owner in its own branch".into());
-        }
+    pub(super) fn check_close_roots(&mut self, sc: &mut SCtx, st: &State, id: ExprId, span: Span, mut roots: impl Iterator<Item = VarId>) -> bool {
+        if !roots.any(|v| st.live.contains_key(&v)) { return false; }
+        self.emit_e123(sc, id, span, "ambiguous cleanup target, close each owner in its own branch".into());
+        true
     }
 }

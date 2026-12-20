@@ -59,7 +59,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "build" => cmd_build(&args[1..], stdout),
         "run" => cmd_run(&args[1..], stdout),
         "test" => test::cmd_test(&args[1..], stdout),
-        "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain"
+        "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
         | "fmt" | "doc" | "lsp" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
@@ -142,6 +142,7 @@ fn print_usage() {
            qq refs <Name> [--json] [files...]\n  \
            qq impact <Name> [--tests] [--count] [--json] [files...]\n  \
            qq context <Name> [--json] [files...]\n  \
+           qq find [--json] <terms...> (via bin/qq)\n  \
            qq std [module]\n  \
            qq audit [--json] [files...]\n  \
            qq cost [--json] [files...]\n  \
@@ -253,14 +254,22 @@ fn write_file(path: &PathBuf, data: &[u8], cmd: &str) -> i32 {
     fs::write(path, data).map_or_else(|e| { eprintln!("qqc {cmd}: write {}: {e}", path.display()); 1 }, |()| 0)
 }
 
+fn print_json_err(stdout: &mut Output, sm: &SourceMap, diags: &DiagBag) {
+    let mut out = String::from(r#"{"ok":false"#);
+    diags.append_json_groups(sm, &mut out);
+    stdout.print(format_args!("{out}}}\n"));
+}
+
 fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     let mut usage = |msg: &str| {
-        if args.iter().any(|a| a == "--json") {
+        if args.iter().any(|a| a == "--json" || a == "--jsonl") {
             let (mut sm, mut diags) = (SourceMap::new(), DiagBag::default());
             loader::input_error(&mut sm, &mut diags, msg);
-            let mut out = String::from(r#"{"ok":false"#);
-            diags.append_json_groups(&sm, &mut out);
-            stdout.print(format_args!("{out}}}\n"));
+            if args.iter().any(|a| a == "--jsonl") && !args.iter().any(|a| a == "--json") {
+                stdout.print(format_args!("{}", diags.render_json(&sm)));
+            } else {
+                print_json_err(stdout, &sm, &diags);
+            }
         } else {
             eprintln!("{msg}");
         }
@@ -302,7 +311,7 @@ fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
     let (ok, sm, diags) = loop {
-        let (ok, mut sm, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json) {
+        let (ok, mut sm, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl) {
             Ok((s, _, d)) => (true, s, d),
             Err((s, d)) => (false, s, d),
         };
@@ -370,8 +379,16 @@ fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
             _ => files.push(PathBuf::from(a)),
         }
     }
-    let files = match resolve_or_exit(&files, "qq sigs") { Ok(f) => f, Err(c) => return c };
-    match load_and_check(&files) {
+    let files = match resolve_input_files(&files) {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("qq sigs: {e}");
+            if json { let (mut sm, mut d) = (SourceMap::new(), DiagBag::default()); loader::input_error(&mut sm, &mut d, msg); print_json_err(stdout, &sm, &d); }
+            else { eprintln!("{msg}"); }
+            return 2;
+        }
+    };
+    match load_and_check_timed(&files, CheckOpts::default(), None, &[], json) {
         Ok((sm, checked, _)) => {
             let only_modules = if no_deps {
                 let wants: std::collections::HashSet<_> = files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
@@ -385,7 +402,7 @@ fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
             0
         }
         Err((sm, diags)) => {
-            if json { stdout.print(format_args!("{}", diags.render_json(&sm))); } else { eprint!("{}", diags.render_human(&sm)); }
+            if json { print_json_err(stdout, &sm, &diags); } else { eprint!("{}", diags.render_human(&sm)); }
             1
         }
     }

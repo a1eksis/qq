@@ -2,6 +2,14 @@ use super::*;
 use super::super::safety_field::param_vec;
 
 impl Checker<'_> {
+    // Inline arrays copy their elements. A slice also borrows the storage itself.
+    pub(in super::super) fn stored_escape(&self, arena: &Arena, id: ExprId, dst: TyId, escapes: bool) -> bool {
+        if dst == NO_TY || (!escapes && !matches!(arena.get_expr(id).0, Expr::ArrayLit(_))) { return escapes; }
+        let inner = self.types.unwrap_opts(dst);
+        if self.types.is_slice_like(inner) { return true; }
+        escapes && !(inner == self.expr_ty[id.0 as usize] && matches!(self.types.get(inner), Ty::Array { .. }) && !self.is_escape_expr_ty(id))
+    }
+
     fn descriptor(&self, id: ExprId) -> bool {
         let ty = self.expr_ty[id.0 as usize];
         self.is_ty(id, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice(_) | Ty::Ptr { .. }))

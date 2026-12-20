@@ -54,18 +54,8 @@ abs(x f64) f64: abs_f(x)
 copysign(x,y f64) f64: f64_from_bits((f64_bits(x)&0x7fff_ffff_ffff_ffff)|(f64_bits(y)&_SIGN))
 
 /// IEEE-754 `fmin`/`fmax` (returns non-NaN operand if one is NaN; orders `-0.0 < +0.0`).
-min_f(a,b f64) f64:
- if is_nan(a): return b
- if is_nan(b): return a
- if a==0&&b==0: return f64_from_bits(f64_bits(a)|f64_bits(b))
- if a<b: a else: b
-
-max_f(a,b f64) f64:
- if is_nan(a): return b
- if is_nan(b): return a
- if a==0&&b==0: return f64_from_bits(f64_bits(a)&f64_bits(b))
- if a>b: a else: b
-
+min_f(a,b f64) f64: if a>b||a!=a: b elif a==0&&b==0: f64_from_bits(f64_bits(a)|f64_bits(b)) else: a
+max_f(a,b f64) f64: if a<b||a!=a: b elif a==0&&b==0: f64_from_bits(f64_bits(a)&f64_bits(b)) else: a
 clamp_f(x,lo,hi f64) f64: if is_nan(x): x else: min_f(max_f(x,lo),hi)
 
 /// Bit-exact IEEE-754 rounding (`trunc`, `floor`, `ceil`, `round` half-away-from-zero).
@@ -326,12 +316,21 @@ tan(x f64) f64:
 
 /// Overflow- and underflow-safe Euclidean distance `sqrt(x^2 + y^2)` (IEEE-754: `hypot(±Inf, NaN) == +Inf`).
 hypot(x,y f64) f64:
- if is_inf(x)||is_inf(y): return inf()
- if is_nan(x)||is_nan(y): return nan()
- ax=abs_f(x); ay=abs_f(y)
- hi=if ax>ay: ax else: ay; lo=if ax>ay: ay else: ax
- if hi==0: return 0
- r=lo/hi; hi*sqrt(1+r*r)
+ a=f64_bits(x)&~_SIGN; b=f64_bits(y)&~_SIGN
+ hi=if a>b: a else: b; lo=if a>b: b else: a
+ if hi>=_EXP: return if hi==_EXP||lo==_EXP: inf() else: nan()
+ h=f64_from_bits(hi)
+ if lo==0||hi-lo>=(28<<52): return h  // A ratio below 2^-27 cannot change rounding.
+ r=f64_from_bits(lo)/h
+ if hi<(2046<<52): return h*sqrt(1+r*r)
+ // In units of 2^970 overflow starts at t. Compare v² >> shift with (t-u)(t+u). The gap check bounds shift to 56.
+ t=(1<<54)-1; shift=2*(2046-(lo>>52))
+ u=((hi&_MANT)|(1<<52))<<1; v=((lo&_MANT)|(1<<52))<<1
+ p=t-u; q=t+u; top=umulh(v,v); target=umulh(p,q)
+ low=(v*v)>>shift
+ if shift!=0: low|=top<<(64-shift)
+ norm=h*sqrt(1+r*r)
+ if (top>>shift)>target||((top>>shift)==target&&low>=p*q): inf() elif is_inf(norm): f64_from_bits(_EXP-1) else: norm
 
 atan(x f64) f64:
  if x!=x||x==0: return x
@@ -474,6 +473,7 @@ test "math IEEE-754 edge cases and transcendentals":
  assert(abs_f(sin(max)-4.961954789184062e-3)<1e-15&&abs_f(cos(max)+0.9999876894265599)<1e-15&&sin(sub)==sub&&sin(-sub)==-sub&&cos(sub)==1)
  assert(f64_bits(tan(nz))==_SIGN&&tan(0)==0&&is_nan(tan(pi))&&is_nan(tan(ni))&&is_nan(tan(qn)))
  assert(abs_f(tan(PI*0.25)-1)<1e-15&&abs_f(tan(1)-1.557407724654902)<1e-14&&abs_f(tan(-1)+1.557407724654902)<1e-14&&abs_f(tan(1e300)-1.4214488238747242)<1e-14)
+ assert(hypot(max,f64_from_bits(0x7e50_0000_0000_0000))==pi&&hypot(f64_from_bits(_EXP-4),f64_from_bits(0x7e5a_0000_0000_0000))==max)
  assert(hypot(pi,qn)==pi&&hypot(qn,ni)==pi&&hypot(ni,pi)==pi&&is_nan(hypot(qn,1))&&is_nan(hypot(1,qn)))
  assert(f64_bits(hypot(nz,nz))==0&&hypot(-3,4)==5&&hypot(max,0)==max&&hypot(1.5e308,1.5e308)==pi)
  assert(abs_f(hypot(1e308,1e308)-1.4142135623730951e308)<1e294&&abs_f(hypot(1e-320,1e-320)-1.4140158783976476e-320)<1e-322&&hypot(3*sub,4*sub)==5*sub)

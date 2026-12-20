@@ -3,7 +3,7 @@
 import a64_gen.*; import a64_rt.*; import tys.*
 emit_fstr(g *AGen, ex ast.Expr, ei ExprInfo, dst uint) uses alloc mem:
  est = fstr_push.fstr_est(g.sm.ctx, ex); guard = ei.r2 != ast.NO
- d = if dst != 0 && !(guard && fstr_push.ret_slot(g.sm, g.cur_fn, dst, &g.loc_off)): dst else: alloc_tmp_ty(g, ei.ty)
+ d = if dst != 0 && fstr_push.can_write_into(g.sm, g.cur_fn, dst, &g.loc_off, ei): dst else: alloc_tmp_ty(g, g.sm.fns[ei.r1].ret)
  if guard: g.clean.push(Cleanup{is_use=true lid=ast.NO s=d cfid=ei.r2})
  fp_addr(g, 0, d); g.a.mov_imm64(1, est); bi0 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi0, ei.r1, 0, false)
  stmp = 0
@@ -29,7 +29,7 @@ emit_fstr(g *AGen, ex ast.Expr, ei ExprInfo, dst uint) uses alloc mem:
 
 is_reg_opt_call(sm *Sema, eid uint) bool uses mem:
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind != ast.EK_CALL || ei.fallible || !is_reg_opt(sm, ei.ty) || ei.rk == RK_PUSH_FSTR || drop_plan.has_temp(sm, eid): return false
+ if ex.kind != ast.EK_CALL || ei.fallible || !is_reg_opt(sm, ei.ty) || ei.rk == RK_PUSH_FSTR || drop_plan.has_temp(sm, eid) || fstr.has_view(sm, ex): return false
  ci = sm.einfo[ex.a]
  if ci.rk == RK_FN || ci.rk == RK_METHOD: return !sm.fns[ci.r1].fallible
  if ci.rk == RK_IFACE_CALL: return true
@@ -59,7 +59,7 @@ emit_call(g *AGen, eid uint, ex ast.Expr, dst uint) uses alloc mem:
  elif ci.rk == RK_BUILTIN: _emit_bi(g, ex, ei.ty, ci.r1, ci.r2, dst)
  elif ci.rk == RK_ENUM_VAL: _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst)
  else: _emit_ind_call(g, ex, ci.ty, dst, false)
- g.clean.len = cb; emit_expr_acts(g, eid)
+ if g.clean.len > cb && fstr.finish_call(g.sm, ex, cb, &g.clean.len) { es = 0; if ei.fallible { es = alloc_tmp(g, 8, 8); st64_fp(g, 1, es) }; drop_temp.a64_index(g, cb); if ei.fallible: ld64_fp(g, 1, es) } else { g.clean.len = cb }; emit_expr_acts(g, eid)
 
 _load_slot(g *AGen, rd, sv uint):
  tag = sv >> 62; v = sv & ((1 << 62) - 1)
@@ -335,7 +335,7 @@ _emit_bi(g *AGen, ex ast.Expr, rty, bid, cty, dst uint):
   g.a.mov_reg(2, 0); ld64_fp(g, 0, ds); ld64_fp(g, 1, ss)
   j_z = g.a.reserve(); call_rt(g, RT_MEMMOVE); g.a.patch_cbz_here(j_z, 2); return
  if bid == BI_ASSERT { a64_chk.emit_assert_one(g, g.sm.ctx.cargs[ex.d].val, 1); return }
- if bid == BI_TRAP { call_trap(g, 0); return }
+ if bid == BI_TRAP { call_trap(g, 4); return }
  if bid == BI_ALIGN_UP:
   xs = _ev_slot(g, ex, 0, T_U64); _ev(g, ex, 1, T_U64)
   g.a.mov_reg(1, 0); ld64_fp(g, 0, xs)

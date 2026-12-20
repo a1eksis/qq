@@ -4,19 +4,27 @@ use super::*;
 #[derive(Clone, Copy)]
 enum Step { Deref, Slice }
 
-fn has_const_view(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>) -> bool {
+// Mutable descriptors can carry immutable payloads without freezing the descriptor table.
+const INDIRECT_VIEW: VarId = 1 << 31;
+
+fn has_const_view(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>, indirect: bool) -> bool {
     if ty == NO_TY || seen.contains(&ty) { return false; }
     seen.push(ty);
     match *types.get(ty) {
         Ty::Str | Ty::Ptr { is_const: true, .. } => true,
-        Ty::Opt(i) | Ty::Array { inner: i, .. } => has_const_view(types, i, seen),
-        Ty::Struct(s) => types.structs[s.0 as usize].fields.iter().any(|f| has_const_view(types, f.ty, seen)),
-        Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| has_const_view(types, *ft, seen))),
+        Ty::Slice(i) | Ty::Ptr { inner: i, .. } if indirect => has_const_view(types, i, seen, true),
+        Ty::Opt(i) | Ty::Array { inner: i, .. } => has_const_view(types, i, seen, indirect),
+        Ty::Struct(s) => types.structs[s.0 as usize].fields.iter().any(|f| has_const_view(types, f.ty, seen, indirect)),
+        Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| has_const_view(types, *ft, seen, indirect))),
         _ => false,
     }
 }
 
 impl State {
+    pub(in super::super) fn reads_const_view(&self, vid: VarId, owner: VarId) -> bool {
+        self.const_views.contains(&vid) || owner & ROW_TABLE == 0 && self.const_views.contains(&(vid | INDIRECT_VIEW))
+    }
+
     pub(in super::super) fn add_owners(&mut self, vid: VarId, owners: &OwnerPair) {
         if !owners.0.is_empty() || !owners.1.is_empty() { self.independent.remove(&vid); }
         if !self.inherited.is_empty() { for &o in &owners.0 { self.inherited.remove(&(vid, o)); } }
@@ -42,7 +50,7 @@ impl Checker<'_> {
     // Snapshot both kinds of edges together, before arm-local names go out of scope.
     pub(super) fn save_tail_owners(&self, arena: &Arena, id: ExprId, owners: OwnerPair, sc: &mut SCtx, st: &State) {
         let mut via = FxSet::default();
-        if owners.0.len() > 1 && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) {
+        if owners.0.len() > 1 && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice(_) | Ty::Iface(_))) {
             for &r in &owners.0 {
                 if self.inherited_owner(arena, id, sc, st, r) { via.insert(r); }
             }
@@ -83,7 +91,16 @@ impl Checker<'_> {
 
 impl Checker<'_> {
     pub(in super::super) fn note_const_view(&self, vid: VarId, ty: TyId, st: &mut State) {
-        if ty != NO_TY && has_const_view(&self.types, ty, &mut Vec::new()) { st.const_views.insert(vid); }
+        if ty == NO_TY || st.const_views.contains(&vid) { return; }
+        match self.types.get(ty) {
+            Ty::Str | Ty::Ptr { is_const: true, .. } => { st.const_views.insert(vid); return; }
+            Ty::Ptr { .. } | Ty::Slice(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::Array { .. } | Ty::Opt(_) => {}
+            _ => return,
+        }
+        let mut seen = Vec::new();
+        if has_const_view(&self.types, ty, &mut seen, false) { st.const_views.insert(vid); return; }
+        seen.clear();
+        if has_const_view(&self.types, ty, &mut seen, true) { st.const_views.insert(vid | INDIRECT_VIEW); }
     }
 
     /// Resolve all local `VarId`s whose memory can be written through an indirect target
@@ -186,6 +203,46 @@ impl Checker<'_> {
         }
     }
 
+    // Apply the union of all possible targets' store rows. Only direct pointees of a
+    // receiver or mutable argument are written, never their inherited dependencies.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn indirect_stores(&mut self, arena: &Arena, id: ExprId, recv: Option<ExprId>, args: &[CallArg], ord: Option<&[usize]>, owners: &[OwnerPair], rows: &[u64], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        if owners.is_empty() || rows.is_empty() && args.len() < 63 { return; }
+        let Expr::Call { callee, .. } = *arena.get_expr(id).0 else { return };
+        let limit = if self.is_ty(callee, |t| matches!(t, Ty::Closure { .. })) { 63 } else { 64 };
+        // The receiver snapshot follows the explicit arguments and represents slot 0.
+        let slot = |i: usize| match args.get(i) {
+            Some(arg) => (ord.and_then(|o| o.get(i)).copied().unwrap_or(i) + 1, arg.value),
+            None => (0, recv.unwrap()),
+        };
+        for (di, origins) in owners.iter().enumerate() {
+            let (d, target) = slot(di);
+            let row = if d >= limit { u64::MAX } else { rows.get(d).copied().unwrap_or(0) };
+            if row == 0 && args.len() < limit { continue; }
+            if d != 0 {
+                let Some(ty) = self.call_param_type(callee, self.expr_res.get(&id), d - 1) else { continue };
+                if !matches!(self.types.get(ty), Ty::Ptr { is_const: false, .. } | Ty::Slice(_))
+                    || !can_store_escape(&self.types, self.mod_meta(), ty, &mut Vec::new()) { continue; }
+            }
+            let base = Self::store_base(arena, peel_casts(arena, target));
+            let place = if let Expr::AddrOf(p) = *arena.get_expr(base).0 { p } else { base };
+            let root = self.local_root_vid(arena, place, sc);
+            let mut through = Vec::new();
+            if place == base || root.is_none() {
+                through.extend(origins.0.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !root.is_some_and(|r| st.inherited.contains(&(r, v)))));
+            }
+            for (si, own) in owners.iter().enumerate() {
+                let (s, src) = slot(si);
+                if d == s || s < limit && row & (1 << s) == 0 { continue; }
+                for &v in &through { st.add_owners(v, own); }
+                self.retain_arg(arena, id, place, root, src, own, sum, sc, st);
+                if !through.is_empty() && let Some(r) = root {
+                    for &v in &own.0 { if !through.contains(&v) { st.inherited.insert((r, v)); } }
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn taint_assign_escape(
         &mut self,
@@ -285,19 +342,33 @@ impl Checker<'_> {
         }
     }
 
-    fn is_const_rooted(&self, arena: &Arena, mut id: ExprId, sum: &SafetySummaries, sc: &SCtx) -> bool {
-        for _ in 0..32 {
-            if self.is_const_recv(arena, id, sc) { return true; }
+    // Only result paths contribute. A method can return a fresh value even on a const receiver.
+    pub(in super::super) fn is_const_rooted(&self, arena: &Arena, mut id: ExprId, sum: &SafetySummaries, sc: &SCtx) -> bool {
+        let rooted = |e| self.is_const_rooted(arena, e, sum, sc);
+        let tail = |body: &[StmtId]| body.last().is_some_and(|&s|
+            matches!(arena.get_stmt(s).0, Stmt::Expr(e) if rooted(*e)));
+        loop {
+            if self.const_arr_exprs.contains(&id) || self.is_ty(id, |t| matches!(t, Ty::Ptr { is_const: true, .. } | Ty::Str)) { return true; }
+            match self.expr_res.get(&id) {
+                Some(ExprRes::ConstArray(_)) => return true,
+                Some(ExprRes::WithField(wn, ..)) => return sc.with_roots.get(wn).is_some_and(|w| w.is_const),
+                _ => {}
+            }
             match arena.get_expr(id).0 {
-                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::Try(base) | Expr::Slice { base, .. } => id = *base,
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::Try(base)
+                | Expr::Slice { base, .. } | Expr::Cast { inner: base, .. } => id = *base,
                 Expr::Call { .. } => match self.expr_res.get(&id) {
                     Some(ExprRes::MethodCall { recv, func }) if (sum.fn_ret_borrows[func.0 as usize] | sum.fn_ret_arena[func.0 as usize]) & 1 != 0 => id = *recv,
+                    Some(ExprRes::IfaceCall { recv, iface, method }) => return rooted(*recv) && self.iface_receiver(sum, *iface, *method, true),
                     _ => return false,
                 },
+                Expr::Coalesce { lhs, rhs } => return rooted(*lhs) || rooted(*rhs),
+                Expr::IfExpr { then_body, elifs, else_body, .. } => return tail(then_body) || tail(else_body) || elifs.iter().any(|(_, _, b)| tail(b)),
+                Expr::MatchExpr { arms, .. } => return arms.iter().any(|arm| tail(&arm.body)),
+                Expr::Catch { inner, arms, .. } => return rooted(*inner) || arms.iter().any(|arm| tail(&arm.body)),
                 _ => return false,
             }
         }
-        false
     }
 
     pub(in super::super) fn check_const_write_target(&mut self, arena: &Arena, target: ExprId, sum: &SafetySummaries, sc: &mut SCtx) {

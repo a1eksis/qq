@@ -343,15 +343,24 @@ impl Checker<'_> {
 
     fn check_named_args(&mut self, ctx: &mut FnCtx, pl: ParamList, call: &CallSite<'_>) {
         let want = self.param_len(pl);
+        let mut views = None;
+        let mut arg = |this: &mut Self, ctx: &mut FnCtx, id: ExprId, index: Option<usize>| {
+            let exp = index.filter(|&i| i < want).map(|i| this.param_ty(pl, i));
+            let ty = this.check_expr(call.arena, ctx, id, exp);
+            let Some(pt) = exp else { return };
+            if pt == this.types.str_ && ty != pt && let ParamList::Fn(fid) = pl
+                && matches!(call.arena.get_expr(id).0, Expr::FStr(_))
+                && *views.get_or_insert_with(|| this.accepts_format_views(fid))
+                && this.borrow_format(call.arena, ctx, id, ty) { return; }
+            this.check_argument(call.arena, ctx, id, ty, pt, call.arena.get_expr(id).1);
+        };
         if !call.args.iter().any(|a| a.name.is_some()) {
             if ctx.report && want != call.args.len() {
                 if let ParamList::Fn(fid) = pl { self.check_fn_pos_arity(fid, want, call.args.len(), call.span); }
                 else { let l = self.param_label(pl); self.diags.error("E111", call.span, format!("'{l}' expects {want} argument(s), got {}", call.args.len())); }
             }
             for (i, a) in call.args.iter().enumerate() {
-                let exp = (i < want).then(|| self.param_ty(pl, i));
-                let at = self.check_expr(call.arena, ctx, a.value, exp);
-                if let Some(et) = exp { self.check_argument(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+                arg(self, ctx, a.value, Some(i));
             }
             return;
         }
@@ -386,9 +395,7 @@ impl Checker<'_> {
                 }
             };
             if ctx.report { order.push(pidx.unwrap_or(i)); }
-            let exp = pidx.filter(|&k| k < want).map(|k| self.param_ty(pl, k));
-            let at = self.check_expr(call.arena, ctx, a.value, exp);
-            if let Some(et) = exp { self.check_argument(call.arena, ctx, a.value, at, et, sp); }
+            arg(self, ctx, a.value, pidx);
         }
         if ctx.report {
             if let ParamList::Fn(fid) = pl && call.args.len() < want { self.check_missing_fn_args(fid, &used, call.span); }

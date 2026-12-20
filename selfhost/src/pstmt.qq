@@ -111,7 +111,7 @@ parse_stmt(p *Parser) uint uses alloc mem io:
     TK_WITH:
      p.pos++; we = pexpr.parse_expr(p); _mk_s(p, SK_WITH, ln, col, we, 0, 0)
     TK_USE:
-     p.pos++; nm = p.expect_id("variable name"); _=p.expect(TK_EQ, "`=`"); bv = parse_bound_value(p)
+     p.pos++; nm = p.expect_id("variable name"); _=p.expect(TK_EQ, "`=`"); bv = _assigned_value(p)
      _mk_ss(p, SK_USE, ln, col, bv, 0, nm)
     _: _parse_expr_stmt(p, ln, col)
  p.depth--; r
@@ -223,6 +223,20 @@ parse_bound_value(p *Parser) uint uses alloc mem io:
  if !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_ELSE: return finish_bound_else(p, cond)
  cond
 
+_assigned_value(p *Parser) uint uses alloc mem io:
+ if !p.at(TK_NL): return parse_bound_value(p)
+ nl = p.bump()
+ if !p.eat(TK_INDENT):
+  err_code(p.ctx, "E016", p.file, nl.line, nl.col, "expected indented expression after assignment")
+  return add_e(p.ctx, mk_e(EK_INT, p.file, nl.line, nl.col))
+ sf = p.enter_sub(false)
+ v = parse_bound_value(p)
+ p.leave_sub(sf); p.skip_nl()
+ if !p.eat(TK_DEDENT) && !p.at(TK_EOF):
+  err_code(p.ctx, "E016", p.file, p.cur_line(), p.cur_col(), "expected only one indented expression")
+  p.recover_indent()
+ v
+
 _parse_expr_stmt(p *Parser, ln, col uint) uint:
  if !p.pending_eq && p.pos + 1 < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT:
   t1 = &p.toks.ptr[p.pos + 1]
@@ -230,14 +244,13 @@ _parse_expr_stmt(p *Parser, ln, col uint) uint:
   elif t1.ws && !p.pending_gt && p.starts_ty_at(p.pos + 1) { td = _try_typed_decl(p, ln, col); if td != NO: return td }
  lhs = pexpr.parse_expr(p)
  if p.pending_eq:
-  p.pending_eq = false; bv = parse_bound_value(p)
+  p.pending_eq = false; bv = _assigned_value(p)
   return _mk_s(p, SK_ASSIGN, ln, col, lhs, AO_SET, bv)
  if p.pos >= p.toks.len:
   return _mk_s(p, SK_EXPR, ln, col, lhs, 0, 0)
  k = p.toks.ptr[p.pos].kind
  if k == TK_EQ:
-  p.pos++; bv = pexpr.parse_expr(p)
-  if !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_ELSE: bv = finish_bound_else(p, bv)
+  p.pos++; bv = _assigned_value(p)
   return _mk_s(p, SK_ASSIGN, ln, col, lhs, AO_SET, bv)
  if k in TK_NL, TK_SEMI, TK_DEDENT, TK_RBRACE, TK_EOF:
   return _mk_s(p, SK_EXPR, ln, col, lhs, 0, 0)
@@ -245,7 +258,9 @@ _parse_expr_stmt(p *Parser, ln, col uint) uint:
  if k == TK_MINUSMINUS { p.pos++; return _mk_sf(p, SK_INCDEC, ln, col, lhs, 0, false) }
  if 61 <= k <= 77:
   aop = _AOP[k - 61] as uint
-  if aop != 0 { p.pos++; bv = parse_bound_value(p); return _mk_s(p, SK_ASSIGN, ln, col, lhs, aop, bv) }
+  if aop != 0:
+   p.pos++; bv = if aop == AO_SET: _assigned_value(p) else: parse_bound_value(p)
+   return _mk_s(p, SK_ASSIGN, ln, col, lhs, aop, bv)
  if k == TK_ELSE && _guard_else(p):
   et = p.cur()
   if p.at(TK_LBRACE):
@@ -284,7 +299,7 @@ _try_unpack(p *Parser, ln, col uint) uint:
  if p.sc.strs.len < sm + 2 || (!p.eat(TK_EQ) && !p.eat(TK_COLONEQ)):
   p.sc.strs.truncate(sm); p.restore(mk); return NO
  sp = commit<str>(&p.ctx.strs, &p.sc.strs, sm)
- rhs = parse_bound_value(p)
+ rhs = _assigned_value(p)
  st = mk_s(SK_UNPACK, p.file, ln, col); st.a = sp.s; st.b = sp.n; st.c = rhs
  add_s(p.ctx, st)
 
@@ -296,7 +311,7 @@ _try_typed_decl(p *Parser, ln, col uint) uint:
  if p.ctx.errs != mk.errs { p.restore(mk); return NO }
  if p.eat(TK_EQ):
   p.ctx.silent = mk.silent
-  val = parse_bound_value(p)
+  val = _assigned_value(p)
   return _mk_ss(p, SK_DECL, ln, col, ty, val, nm)
  if !star_sp && p.at_stmt_end():
   p.ctx.silent = mk.silent

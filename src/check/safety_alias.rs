@@ -188,17 +188,50 @@ impl Checker<'_> {
         Some((sc.lookup(name)?, lo, hi))
     }
 
+    // Keep the field of an inline array through slicing and conversion to str.
+    // A stored pointer or slice, even in a sibling field, can refer back to it.
+    fn inline_arg(&self, arena: &Arena, sc: &SCtx, mut id: ExprId) -> Option<(VarId, usize, bool)> {
+        if let Expr::Cast { inner, .. } = *arena.get_expr(id).0 && self.is_ty(id, |t| matches!(t, Ty::Str)) {
+            id = inner;
+        }
+        let (field, view) = match *arena.get_expr(id).0 {
+            Expr::Slice { base, .. } => (base, true),
+            Expr::AddrOf(place) => (place, false),
+            _ => (id, true), // Implicit array-to-slice conversion.
+        };
+        let ty = self.expr_ty[field.0 as usize];
+        if ty == NO_TY || view && !matches!(self.types.get(ty), Ty::Array { .. }) { return None; }
+        let elem = match self.vec_buf_elem(ty) {
+            Some((_, false, elem)) => elem,
+            _ => ty,
+        };
+        if elem == NO_TY || super::safety_util::is_escape_ty(&self.types, elem, &mut Vec::new()) { return None; }
+        match *self.expr_res.get(&field)? {
+            ExprRes::SelfField(_, slot) => Some((sc.self_vid?, slot, view)),
+            ExprRes::FieldAccess(_, slot) => {
+                let Expr::Field { base, .. } = *arena.get_expr(field).0 else { return None };
+                let ExprRes::Local(name) = self.expr_res.get(&base)? else { return None };
+                Some((sc.lookup(name)?, slot, view))
+            }
+            _ => None,
+        }
+    }
+
     // Only relax the conflict between these operands, never the mutation checks.
     fn sibling_args(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, i: usize, j: usize) -> bool {
         let Some(ExprRes::Fn(fid)) = self.expr_res.get(&id) else { return false };
         let sig = &self.fns[fid.0 as usize];
         if sig.recv.is_some() || sig.recv_enum.is_some() || sig.params.len() >= 64 || !sum.fn_stores_arg[fid.0 as usize].is_empty() { return false; }
         let Expr::Call { args, .. } = arena.get_expr(id).0 else { return false };
+        let f = fid.0 as usize;
+        let no_escape = sum.fn_ret_borrows[f] | sum.fn_ret_arena[f] | sum.fn_stores_global[f] == 0;
+        let inline = |arg: &CallArg| self.inline_arg(arena, sc, arg.value);
+        if no_escape && let (Some((a, x, left_view)), Some((b, y, right_view))) = (args.get(i).and_then(inline), args.get(j).and_then(inline)) {
+            return (left_view || right_view) && a == b && x != y;
+        }
         let part = |arg: &CallArg| self.slice_bounds(arena, sc, arg.value, args.len() == 2);
         if let (Some((x, lo, hi)), Some((y, start, end))) = (args.get(i).and_then(part), args.get(j).and_then(part)) {
-            let f = fid.0 as usize;
-            return x == y && (hi.at_most(start) || end.at_most(lo))
-                && sum.fn_ret_borrows[f] | sum.fn_ret_arena[f] | sum.fn_stores_global[f] == 0;
+            return no_escape && x == y && (hi.at_most(start) || end.at_most(lo));
         }
         let field = |idx| {
             let arg: &CallArg = args.get(idx)?;

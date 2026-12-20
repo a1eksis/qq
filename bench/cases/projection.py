@@ -1,6 +1,6 @@
 """Reference-bearing loads retain their origins. Scalar copies stay independent."""
 
-from . import Case
+from . import ALL_RT_INTERP_PROFILES, Case
 
 
 def _check(name, src, expected="pass"):
@@ -27,6 +27,58 @@ f(t *Pair) uint uses alloc:
 
 
 CASES = [
+    Case(
+        "projection_inline_copy", "temporal", "run", "pass",
+        """struct Row: label str, data byte[2]
+make(n byte) Row:
+ a byte[2]=[1,n]
+ r=Row{"id",a}
+ a[1]=3
+ r
+copy(row Row) Row: Row{data=row.data label="copy"}
+main():
+ r=copy(make(9))
+ assert(r.label=="copy" && r.data[0]==1 && r.data[1]==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "projection_inline_write", "temporal", "run", "pass",
+        """struct Row: data uint[2], label str
+fill(r *Row,x uint):
+ a=[x,x+1]
+ r.data=a
+ a[0]=0
+make(x uint) Row:
+ r=Row{label="v"}
+ a=[x,x+1]
+ r.data=a
+ r
+main():
+ r=make(9)
+ assert(r.data[0]==9 && r.data[1]==10 && r.label=="v")
+ fill(&r,12)
+ assert(r.data[0]==12 && r.data[1]==13)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _check("inline_write_view", """struct Row: data bytes
+fill(r *Row):
+ a byte[2]
+ r.data=a""", "err:E122"),
+    _check("inline_slice", """struct Row: data bytes
+make() Row:
+ data byte[2]
+ Row{=data}""", "err:E122"),
+    _check("inline_literal", """struct Row: data bytes
+make() Row: Row{data=[1 as byte,2 as byte]}""", "err:E122"),
+    _check("inline_ref", """struct Row: data str[1]
+make() Row:
+ text byte[2]
+ data str[1]=[text[..] as str]
+ Row{=data}""", "err:E122"),
+    _check("inline_peer", """struct Row: data byte[2], rest bytes
+make() Row:
+ data byte[2]
+ Row{rest=data[..] data=data}""", "err:E122"),
     _check("local_pointer", "f() *uint:\n x=1\n p=&x\n pp=&p\n *pp", "err:E122"),
     _check("scalar_copy", "f() uint:\n x=1\n p=&x\n pp=&p\n **pp"),
     _check("pointer_argument", "f(p **uint) *uint: *p"),

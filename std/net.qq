@@ -61,8 +61,16 @@ TcpStream.write_all(buf const *byte,n uint)!net uses io mem:
 
 _clamp_ms(ms int) int: if ms<0: -1 elif ms>0x7fff_ffff: 0x7fff_ffff else: ms
 
+/// Writes a non-empty prefix of `s`, returning bytes written.
+TcpStream.write_some(s str) uint!net uses io: trust { write(s.ptr,s.len)? }
+
 TcpStream.write_str(s str) uint!net uses io:
- trust { write_all(s.ptr,s.len)? }
+ fd>=0 else net
+ off=0
+ while off<s.len:
+  w=write_some(s[off..])?
+  w>0 else net
+  off+=w
  s.len
 
 TcpStream.write_bytes(buf bytes) uint!net uses io: write_str(buf as str)?
@@ -71,11 +79,17 @@ TcpStream.set_nonblock(nb bool)!net uses net:
  fd>=0 else net
  fd_set_nonblock(fd,nb)>=0 else net
 
-TcpStream.poll_read(timeout_ms int) bool uses net:
- if fd<0: return false
- fds int[1]=[fd]; ev uint[1]=[POLL_IN]; rev uint[1]=[0]
+/// Polls this stream for `events` up to `timeout_ms` ms, returning the revents bitmask (0 on timeout).
+TcpStream.poll_events(events uint,timeout_ms int) uint!net uses net:
+ fd>=0 else net
+ fds int[1]=[fd]; ev uint[1]=[events]; rev uint[1]=[0]
  r=trust { poll_fds(fds.ptr,ev.ptr,rev.ptr,1,_clamp_ms(timeout_ms)) }
- r>0&&(rev[0]&(POLL_IN|POLL_HUP|POLL_ERR))!=0
+ r>=0 else net
+ if r==0: 0 else: rev[0]
+
+TcpStream.poll_read(timeout_ms int) bool uses net:
+ rev=poll_events(POLL_IN,timeout_ms) !net: return false
+ (rev&(POLL_IN|POLL_HUP|POLL_ERR))!=0
 
 TcpStream.close() uses io:
  if fd>=0 { _=close_fd(fd as uint); fd=-1 }
@@ -145,7 +159,8 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  while n<2 { r=s.read_into(buf[1+n..4])?; assert(r>0&&r<=2-n); n+=r }
  assert(buf[..] as str=="[xy!]")
  hi byte[2]=['h','e']
- assert(c.write_bytes(hi[..])?==2&&c.write_str("llo")?==3&&c.write_str("")?==0&&s.poll_read(0x1_0000_0000))
+ assert(c.write_bytes(hi[..])?==2&&c.write_str("llo")?==3&&c.write_str("")?==0&&c.write_some("")?==0&&s.poll_read(0x1_0000_0000))
+ assert((s.poll_events(POLL_IN,0)?&POLL_IN)!=0)
  pl.add(s.fd,POLL_IN); assert(pl.wait(0x1_0000_0000)?==1&&(pl.revents(0)&POLL_IN)!=0&&pl.revents(99)==0)
  pl.clear(); for _..32: pl.add(-1,POLL_IN)
  assert(pl.wait(0)?==0&&pl.revents(31)==0)
@@ -157,6 +172,8 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  assert(e&&s.read_into(buf[..])?==0)
  sc=TcpStream{fd=-1}; lc=TcpListener{fd=-1}; assert(!sc.poll_read(0))
  e=false; _=sc.write_str("") !net { e=true; 0 }; assert(e)
+ e=false; _=sc.write_some("a") !net { e=true; 0 }; assert(e)
+ e=false; _=sc.poll_events(POLL_IN,0) !net { e=true; 0 }; assert(e)
  e=false; sc.write_all(buf.ptr,0) !net { e=true }; assert(e)
  e=false; _=sc.read_into(buf[..0]) !net { e=true; 0 }; assert(e)
  e=false; sc.read_exact(buf[..0]) !net { e=true } !eof { assert(false) }; assert(e)

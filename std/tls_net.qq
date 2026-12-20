@@ -27,12 +27,6 @@ const _CV_CTX = "TLS 1.3, server CertificateVerify"
 _u16_be(s str,o uint) uint { if o>s.len||s.len-o<2 { return 0 }; b=s[o..o+2]; if b.len<2 { return 0 }; ((b[0] as uint)<<8)|(b[1] as uint) }
 _u24_be(s str,o uint) uint { if o>s.len||s.len-o<3 { return 0 }; b=s[o..o+3]; if b.len<3 { return 0 }; ((b[0] as uint)<<16)|((b[1] as uint)<<8)|(b[2] as uint) }
 
-_ee_ok(msg str) bool:
- if msg.len<6||msg[0]!=tls13.HS_ENC_EXTENSIONS||_u24_be(msg,1)!=msg.len-4||_u16_be(msg,4)!=msg.len-6: return false
- o=6
- while o<msg.len { if msg.len-o<4 { return false }; xn=_u16_be(msg,o+2); o+=4; if xn>msg.len-o { return false }; o+=xn }
- true
-
 /// Builds the exact 130-byte RFC 8446 §4.4.3 server `CertificateVerify` signing input:
 /// `64 * 0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || Transcript-Hash(CH..Cert)`.
 cert_verify_input(tr_hash str,out []byte)!badlen:
@@ -220,13 +214,7 @@ client_finish(conn net.TcpStream,hs *ClientHandshake,server_pk str) TlsStream!ne
  if sh.is_hrr||sh.selected_ver!=tls.VER_13||sh.cipher!=tls13.CS_CHACHA20_POLY1305_SHA256||sh.key_share_group!=hs.group: fail badtls
  sh_hs=rec.as_str()[5..]; echo_sid,server_ks=tls13.sh_extract(sh_hs,hs.group) else badtls
  if echo_sid.len!=(hs.sid_len as uint)||!crypto.ct_eq_str(echo_sid,hs.sid[..hs.sid_len as uint] as str): fail badtls
- ss byte[64]; ss_len=0; dk_ok=true
- if hs.group==tls13.GROUP_X25519_MLKEM768:
-  if server_ks.len!=x25519.HYBRID_CT_BYTES { dk_ok=false } else { ctb byte[1120]; for i..1120 { ctb[i]=server_ks[i] }; x25519.hybrid_decaps(hs.dk[..],ctb[..],ss[..]) catch { _: dk_ok=false } }
-  ss_len=x25519.HYBRID_SS_BYTES
- else { x25519.x25519_str(hs.dk[..32] as str,server_ks,ss[..32]) catch { _: dk_ok=false }; ss_len=x25519.KEY_BYTES }
- for i..hs.dk.len: hs.dk[i]=0
- if !dk_ok { for i..64 { ss[i]=0 }; fail badtls }
+ ss byte[64]; ss_len=tls13.kx_decaps(hs.group,hs.dk[..],server_ks,ss[..])?
  hs.tr.update(sh_hs); tr_ch_sh byte[32]; hs.tr.hash(tr_ch_sh[..])?
  ks=tls13.key_schedule_init("")?; ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
  for i..64: ss[i]=0
@@ -245,7 +233,7 @@ client_finish(conn net.TcpStream,hs *ClientHandshake,server_pk str) TlsStream!ne
    mt=s[mo]; ml=_u24_be(s,mo+1); if ml>s.len-mo-4: break
    msg=s[mo..mo+4+ml]; mo+=4+ml
    if stage==0:
-    if !_ee_ok(msg): fail badtls
+    if !tls13.ee_ok(msg): fail badtls
     hs.tr.update(msg); stage=if auth: 1 else: 3
    elif stage==1:
     if mt!=HS_CERTIFICATE: fail badcert
@@ -280,7 +268,7 @@ client_finish(conn net.TcpStream,hs *ClientHandshake,server_pk str) TlsStream!ne
 server_start(conn *net.TcpStream,server_seed,server_pk str,want_group half) ServerHandshake!net|eof|badtls|badrec|badlen|seqovf|rand uses io alloc:
  auth=server_seed.len>0||server_pk.len>0
  if auth&&(server_seed.len!=ed25519.SEED_BYTES||server_pk.len!=ed25519.PK_BYTES): fail badlen
- if want_group!=0&&want_group!=tls13.GROUP_X25519_MLKEM768&&want_group!=tls13.GROUP_X25519: fail badtls
+ if !(want_group in 0,tls13.GROUP_X25519_MLKEM768,tls13.GROUP_X25519): fail badtls
  ch_raw=str.buf_new(); ct,_=_read_rec_buf(conn,tls13.MAX_PLAINTEXT,&ch_raw)?
  if ct!=tls13.CT_HANDSHAKE: fail badrec
  ch=tls.parse_client_hello(ch_raw.as_str())?
@@ -294,15 +282,7 @@ server_start(conn *net.TcpStream,server_seed,server_pk str,want_group half) Serv
   if sel==0: for g in ch.key_share_groups { if g==tls13.GROUP_X25519: sel=tls13.GROUP_X25519 }
  if sel==0: fail badtls
  ch_hs=ch_raw.as_str()[5..]; sid,cli_ks=tls13.ch_extract(ch_hs,sel) else badtls
- srv_ks byte[1120]; srv_klen=0; ss byte[64]; ss_len=0; ok=true
- if sel==tls13.GROUP_X25519_MLKEM768:
-  x25519.hybrid_encaps_str(cli_ks,srv_ks[..],ss[..]) catch { rand: fail rand _: ok=false }
-  srv_klen=x25519.HYBRID_CT_BYTES; ss_len=x25519.HYBRID_SS_BYTES
- else:
-  ssk byte[32]; x25519.x25519_keygen(ssk[..],srv_ks[..32])?
-  x25519.x25519_str(ssk[..] as str,cli_ks,ss[..32]) catch { _: ok=false }
-  for i..32 { ssk[i]=0 }; srv_klen=x25519.KEY_BYTES; ss_len=x25519.KEY_BYTES
- if !ok { for i..64 { ss[i]=0 }; fail badtls }
+ srv_ks byte[1120]; ss byte[64]; srv_klen,ss_len=tls13.kx_encaps(sel,cli_ks,srv_ks[..],ss[..])?
  rnd byte[32]; rand.fill_random(rnd[..])?
  sh_rec=tls13.encode_server_hello(rnd[..] as str,sid,sel,srv_ks[..srv_klen] as str)
  hs=ServerHandshake{group=sel tr=tls13.transcript_new()}
@@ -414,7 +394,7 @@ test "tls_net loopback TCP PQ X25519MLKEM768 >20KiB chunks, NST skip, and close_
  srv.shutdown(); eof_b=str.buf_new()
  assert(cli.read_record(&eof_b)?==0&&cli.peer_eof&&cli.read_record(&eof_b)?==0)
  cli.shutdown()
- assert(_ee_ok("\x08\x00\x00\x02\x00\x00")&&!_ee_ok("\x08\x00\x00\x04\x00\x02\x00\x01"))
+ assert(tls13.ee_ok("\x08\x00\x00\x02\x00\x00")&&!tls13.ee_ok("\x08\x00\x00\x04\x00\x02\x00\x01"))
 
 test "tls_net loopback TCP X25519 auth, badcert rejection, downgrade, unauth, and EOF":
  ln=net.listen("127.0.0.1",0)?; port=ln.port()?

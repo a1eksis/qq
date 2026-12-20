@@ -1,3 +1,4 @@
+mod assignment;
 mod decl;
 mod expr;
 mod fstr;

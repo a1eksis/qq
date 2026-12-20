@@ -3,34 +3,49 @@
 
 Generates deterministic, seed-driven 100% safe `.qq` programs (zero `trust` and
 zero `uses mem` in caller code, except explicit `trust arena` view fixtures) with
-instrumented runtime probes across six domains:
+instrumented runtime probes across nine domains (Wave 1 + Wave 2):
 
   1. indirect    — `*p = ...`, `p.f = ...`, `sl[i] = ...`, `v.as_slice()[i] = ...`,
-                   deref copies `s2 = *p`, `*pp` escapes, DAG borrow shadowing
+                   deref copies `s2 = *p`, `*pp` escapes, DAG borrow shadowing,
+                   double-indirection `*q = &b`, `arr[0].close()`, cyclic nodes
   2. closure     — `Fn(...)` capturing `self`, locals, pointers, slices, owners,
-                   params; closure launder, capture close, alias close, HOFs
+                   params; closure launder, capture close, alias close, HOFs,
+                   2-arg closure/fnptr indirect store, `?Fn` / enum closures
   3. control     — `use`, `defer`, `with`, early `return`, `?`, `if`/`elif`/`else`,
-                   `match`, `while`, `for` break/continue control-flow paths
+                   `match`, `while`, `for` break/continue/filter control-flow paths,
+                   compound `if x = (...)` / `match (...)` / `while (...) as x`,
+                   `match` OR-patterns with owners, diverging loop bodies
   4. concurrency — `par.Shared<T>`, `sync.Pool`, `par.go`, `par.join2`, `par.map`,
-                   `sync.Mutex`, `sync.Chan<T>`, fn-values & generic fn-values
+                   `sync.Mutex`, `sync.Chan<T>`, `par.OneShot<T>`, `sync.RwLock`,
+                   `par.Scope`, `par.for_each`, `Send`/`Sync` wrappers & `const` races
   5. aliasing    — aliased `[]T`/`bytes`/`str`, struct/enum/opt/tuple wrappers,
-                   `trust arena` views, deep `const *T` bypass probes
+                   `trust arena` views, deep `const *T` bypass probes (method chain,
+                   `if`/`match`/`??` writes, `*str`/`[]str`/`Vec<str>` const views)
   6. lifecycle   — owner reassignments, partial moves, field projections, nested
-                   fallible call args `f(make(), fallible()?)`, `Vec<Probe>` ops
+                   fallible call args `f(make(), fallible()?)`, `Vec<Probe>` ops,
+                   temporary `mk().method()` leaks, non-local/slice/vec/packed/loop
+                   owner overwrites, short-circuit `&&`/`||` & `??` owner cleanup
+  7. generics    — generic monomorphization + closures + owners (`Box<T>`, `Pair<A,B>`,
+                   `Outer<Inner<T>>`, generic `Fn(...)` escapes, generic `self.v = next`,
+                   generic `?` drops, partial close/reinit/move)
+  8. iface       — `iface` escapes (return/global/struct/array/closure/out-ptr),
+                   mutating/view/owner `iface` methods, `const *W` -> `iface` chains,
+                   `iface` sink heap/arena UAF, struct/array `iface` `.close()` UAF
+  9. multimod    — peer imported `helper.qq` cross-module summaries (fnptr/iface/const/
+                   arena/defer), 2-3 level nested `with`, `with` owner `.close()`,
+                   `defer` in closures/loops/helpers/aliases
 
 For every seed:
   - Runs `check` on BOTH Stage 0 (`--qq`) and Selfhost (`--selfhost`), flagging
     any accept/reject or error-code parity disagreement.
-  - Whenever BOTH compilers accept, compiles & runs on `aarch64` (and `interp`
-    when single-threaded) and asserts all runtime safety invariants:
+  - Whenever BOTH compilers accept (or the accepting compiler on a one-sided accept),
+    compiles & runs on `aarch64` (and `interp` when single-threaded) and asserts all
+    runtime safety invariants:
       * exact owner drops (`drops == created`, every tag dropped exactly once)
       * zero stale heap/stack view reads (sprayed sentinels never observed)
       * zero `const` mutations (checksum preserved)
       * zero data races (exact deterministic parallel sums)
       * zero unexpected runtime traps, crashes, hangs, or backend mismatches.
-
-Excludes the 3 deferred nested-owner overwrite probes (`o.inn.b = ...`,
-`*p = ...`, `a[0] = ...`).
 """
 from __future__ import annotations
 
@@ -56,7 +71,8 @@ DEFAULT_SELFHOST = os.path.join(ROOT, "bin", "qq")
 DIAG_RE = re.compile(r"\b(E\d{3})\b")
 TRAP_RE = re.compile(r"(?:qq trap\s+|QQ_TRAP\s+|trapped with code\s+)(0x[0-9a-fA-F]+|[0-9]+)")
 
-CATEGORIES = ("indirect", "closure", "control", "concurrency", "aliasing", "lifecycle")
+WAVE1_CATEGORIES = ("indirect", "closure", "control", "concurrency", "aliasing", "lifecycle")
+CATEGORIES = ("indirect", "closure", "control", "concurrency", "aliasing", "lifecycle", "generics", "iface", "multimod")
 
 
 @dataclass
@@ -69,6 +85,16 @@ class GeneratedCase:
     expected: dict          # oracle expectations checked against stdout
     single_threaded: bool = True
     notes: str = ""
+    extra_files: dict[str, str] = field(default_factory=dict)
+
+
+def _pick_variant(variants: list[str], slot: int, salt: int) -> str:
+    """Deterministic stratified permutation so every variant is covered with zero gaps."""
+    n = len(variants)
+    epoch = slot // n
+    order = list(variants)
+    random.Random((salt * 0x9E3779B1) ^ (epoch * 0x85EBCA6B) ^ 0xC2B2AE35).shuffle(order)
+    return order[slot % n]
 
 
 @dataclass
@@ -126,8 +152,8 @@ def _run_cmd(cmd: list[str], env: dict[str, str], timeout: float, cwd: str) -> t
 # Compositional Safe-Program Generators (6 Domains)
 # =============================================================================
 
-def _gen_indirect(rng: random.Random, seed: int) -> GeneratedCase:
-    variant = rng.choice([
+def _gen_indirect(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    w1 = [
         "deref_copy_str",
         "deref_pp_stack",
         "cell_dag_shadow_heap",
@@ -138,7 +164,21 @@ def _gen_indirect(rng: random.Random, seed: int) -> GeneratedCase:
         "vec_as_slice_store_str",
         "double_deref_store_str",
         "safe_indirect_control",
-    ])
+    ]
+    w2 = [
+        "double_indirection_buf_uaf",
+        "double_indirection_stack_uaf",
+        "double_indirection_defer_rebind",
+        "arr_ptr_slice_store_stack_uaf",
+        "vec_ptr_helper_push_stack_uaf",
+        "cyclic_node_heap_uaf",
+        "arr_ptr_close_double",
+        "arr_ptr_close_view_uaf",
+        "slice_ptr_close_buf_uaf",
+        "vec_ptr_close_buf_uaf",
+    ]
+    pool = w1 if wave == "1" else (w2 if wave == "2" else w1 + w2)
+    variant = _pick_variant(pool, slot, 1)
     spray_n = rng.choice([16, 32])
     reserve_n = rng.choice([32768, 65536])
     magic = rng.choice([0x12345678, 0x2468ACE0, 0x13572468])
@@ -345,6 +385,163 @@ main() uses alloc io:
 """
         return GeneratedCase(seed, "indirect", "double_deref_store_str", code, "heap", {"want": 65, "poison": 90})
 
+    if variant == "double_indirection_buf_uaf":
+        code = f"""import std/str
+main() uses alloc io:
+ use a = str.repeat("XXXX", {spray_n})
+ use b = str.repeat("AAAA", {spray_n})
+ s = b.as_str()
+ p = &a
+ q = &p
+ *q = &b
+ p.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "indirect", "double_indirection_buf_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "double_indirection_stack_uaf":
+        code = f"""mk() *uint:
+ z = 0
+ p = &z
+ q = &p
+ if true:
+  x = {magic}
+  *q = &x
+ p
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ r = mk()
+ _ = clobber()
+ print_u(*r)
+"""
+        return GeneratedCase(seed, "indirect", "double_indirection_stack_uaf", code, "stack", {"want": magic, "poison": 0xdeadbeef})
+
+    if variant == "double_indirection_defer_rebind":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ a = Probe{tag=1}
+ b = Probe{tag=2}
+ p = &a
+ q = &p
+ defer p.close()
+ *q = &b
+"""
+        return GeneratedCase(seed, "indirect", "double_indirection_defer_rebind", code, "drops", {"tags": [1, 2]})
+
+    if variant == "arr_ptr_slice_store_stack_uaf":
+        code = f"""mk(z *uint) *uint:
+ arr = [z]
+ sl = arr[..]
+ x = {magic}
+ sl[0] = &x
+ arr[0]
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ z = 0
+ r = mk(&z)
+ _ = clobber()
+ print_u(*r)
+"""
+        return GeneratedCase(seed, "indirect", "arr_ptr_slice_store_stack_uaf", code, "stack", {"want": magic, "poison": 0xdeadbeef})
+
+    if variant == "vec_ptr_helper_push_stack_uaf":
+        code = f"""import std/vec
+push_it(v *vec.Vec<*uint>, p *uint) uses alloc {{ v.push(p) }}
+mk() *uint uses alloc:
+ use v = vec.new<*uint>()
+ x = {magic}
+ push_it(&v, &x)
+ v[0]
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses alloc io:
+ r = mk()
+ _ = clobber()
+ print_u(*r)
+"""
+        return GeneratedCase(seed, "indirect", "vec_ptr_helper_push_stack_uaf", code, "stack", {"want": magic, "poison": 0xdeadbeef})
+
+    if variant == "cyclic_node_heap_uaf":
+        code = f"""import std/str
+struct Node: next ?*Node, s str
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ a = Node{{next=none, s=""}}
+ c = Node{{next=&a, s=""}}
+ a.next = &c
+ if p = a.next:
+  if q = p.next:
+   q.s = b.as_str()
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(a.s[0] as uint)
+"""
+        return GeneratedCase(seed, "indirect", "cyclic_node_heap_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "arr_ptr_close_double":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ a = Probe{tag=1}
+ arr = [&a]
+ arr[0].close()
+"""
+        return GeneratedCase(seed, "indirect", "arr_ptr_close_double", code, "drops", {"tags": [1]})
+
+    if variant == "arr_ptr_close_view_uaf":
+        code = f"""import std/str
+main() uses alloc io:
+ b = str.repeat("AAAA", {spray_n})
+ s = b.as_str()
+ arr = [&b]
+ arr[0].close()
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "indirect", "arr_ptr_close_view_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "slice_ptr_close_buf_uaf":
+        code = f"""import std/str
+main() uses alloc io:
+ b = str.repeat("AAAA", {spray_n})
+ s = b.as_str()
+ arr = [&b]
+ sl = arr[..]
+ sl[0].close()
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "indirect", "slice_ptr_close_buf_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "vec_ptr_close_buf_uaf":
+        code = f"""import std/str
+import std/vec
+main() uses alloc io:
+ b = str.repeat("AAAA", {spray_n})
+ use v = vec.new<*str.Buf>()
+ v.push(&b)
+ s = b.as_str()
+ v[0].close()
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "indirect", "vec_ptr_close_buf_uaf", code, "heap", {"want": 65, "poison": 90})
+
     # Safe positive control: copy before realloc
     code = f"""import std/str
 main() uses alloc io:
@@ -358,8 +555,8 @@ main() uses alloc io:
     return GeneratedCase(seed, "indirect", "safe_indirect_control", code, "heap", {"want": 65, "poison": 90})
 
 
-def _gen_closure(rng: random.Random, seed: int) -> GeneratedCase:
-    variant = rng.choice([
+def _gen_closure(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    w1 = [
         "closure_same_fn_assign_str",
         "closure_launder_helper_str",
         "closure_launder_helper_ptr",
@@ -372,7 +569,18 @@ def _gen_closure(rng: random.Random, seed: int) -> GeneratedCase:
         "closure_array_invoke_mutate",
         "closure_nested_capture_launder",
         "safe_closure_control",
-    ])
+    ]
+    w2 = [
+        "closure_2arg_store_heap_uaf",
+        "fnptr_store_heap_uaf",
+        "fnptr_store_arena_uaf",
+        "closure_param_capture_stack_uaf",
+        "closure_in_opt_invoke_uaf",
+        "closure_in_enum_invoke_uaf",
+        "fnptr_alias_close_probe",
+    ]
+    pool = w1 if wave == "1" else (w2 if wave == "2" else w1 + w2)
+    variant = _pick_variant(pool, slot, 2)
     spray_n = rng.choice([16, 32])
     magic = rng.choice([0x12345678, 0x11223344])
 
@@ -558,6 +766,117 @@ main() uses alloc io:
 """
         return GeneratedCase(seed, "closure", "nested_capture_launder", code, "heap", {"want": 65, "poison": 90})
 
+    if variant == "closure_2arg_store_heap_uaf":
+        code = f"""import std/str
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ s = ""
+ cb Fn(*str, str) void = |dst *str, src str| {{ *dst = src }}
+ cb(&s, b.as_str())
+ b.reserve(65536)
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "closure", "closure_2arg_store_heap_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "fnptr_store_heap_uaf":
+        code = f"""import std/str
+store_str(dst *str, src str) {{ *dst = src }}
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ s = ""
+ fp = store_str
+ fp(&s, b.as_str())
+ b.reserve(65536)
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "closure", "fnptr_store_heap_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "fnptr_store_arena_uaf":
+        code = """struct Pool: buf *byte, used uint
+pnew() Pool uses alloc: trust { Pool{buf=alloc(128) used=0} }
+Pool.take(ch byte, n uint) str uses alloc:
+ trust arena:
+  out = buf[used..used + n]
+  for i..n: out[i] = ch
+  used += n
+  out as str
+Pool.reset(): used = 0
+Pool.close() uses alloc: trust { if (buf as uint)!=0 { free(buf); buf = 0 as *byte } }
+store_str(dst *str, src str) { *dst = src }
+main() uses alloc io:
+ use a = pnew()
+ s = ""
+ fp = store_str
+ fp(&s, a.take('A', 8))
+ a.reset()
+ _ = a.take('Z', 8)
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "closure", "fnptr_store_arena_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "closure_param_capture_stack_uaf":
+        code = f"""mk() ?*uint:
+ r ?*uint = none
+ c Fn(*uint) void = |p *uint| {{ r = p }}
+ if true:
+  x = {magic}
+  c(&x)
+ r
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ o = mk()
+ _ = clobber()
+ if p = o: print_u(*p)
+"""
+        return GeneratedCase(seed, "closure", "closure_param_capture_stack_uaf", code, "stack", {"want": magic, "poison": 0xdeadbeef})
+
+    if variant == "closure_in_opt_invoke_uaf":
+        code = f"""import std/str
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ s = b.as_str()
+ c ?(Fn() void uses alloc) = || {{ b.reserve(65536) }}
+ if f = c: f()
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "closure", "closure_in_opt_invoke_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "closure_in_enum_invoke_uaf":
+        code = f"""import std/str
+enum Action: Run(Fn() void uses alloc)
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ s = b.as_str()
+ a = Action.Run(|| {{ b.reserve(65536) }})
+ match a:
+  Run(f): f()
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "closure", "closure_in_enum_invoke_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "fnptr_alias_close_probe":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+close_p(p *Probe) uses io { p.close() }
+main() uses io:
+ a = Probe{tag=1}
+ fp = close_p
+ fp(&a)
+ fp(&a)
+"""
+        return GeneratedCase(seed, "closure", "fnptr_alias_close_probe", code, "drops", {"tags": [1]})
+
     code = """main() uses io:
  x = 40
  c Fn(uint) uint = |k uint| x + k
@@ -566,8 +885,8 @@ main() uses alloc io:
     return GeneratedCase(seed, "closure", "safe_closure_control", code, "const", {"want": 41})
 
 
-def _gen_control(rng: random.Random, seed: int) -> GeneratedCase:
-    variant = rng.choice([
+def _gen_control(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    w1 = [
         "defer_struct_field_rebind",
         "with_const_bare_assign",
         "with_const_nested_method",
@@ -578,7 +897,25 @@ def _gen_control(rng: random.Random, seed: int) -> GeneratedCase:
         "try_early_exit_defer_order",
         "for_continue_break_owner",
         "use_ptr_rebind_check",
-    ])
+    ]
+    w2 = [
+        "if_opt_ifexpr_double_close",
+        "if_opt_matchexpr_double_close",
+        "match_ifexpr_double_close",
+        "match_coalesce_double_close",
+        "match_try_double_close",
+        "while_as_matchexpr_double_close",
+        "while_cond_diverge_heap_uaf",
+        "while_cond_diverge_buf_uaf",
+        "while_cond_diverge_uam",
+        "for_filter_diverge_double_close",
+        "for_filter_diverge_heap_uaf",
+        "match_or_pattern_owner_pos",
+        "match_or_pattern_ignored_owner",
+        "match_ref_enum_mutate_owner",
+    ]
+    pool = w1 if wave == "1" else (w2 if wave == "2" else w1 + w2)
+    variant = _pick_variant(pool, slot, 3)
 
     if variant == "defer_struct_field_rebind":
         code = """struct Probe: tag uint
@@ -719,6 +1056,179 @@ main() uses io:
 """
         return GeneratedCase(seed, "control", "for_continue_break_owner", code, "drops", {"tags": [1, 2, 3]})
 
+    if variant == "if_opt_ifexpr_double_close":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ o ?Probe = Probe{tag=1}
+ if x = (if true: o else: none):
+  _ = x.tag
+"""
+        return GeneratedCase(seed, "control", "if_opt_ifexpr_double_close", code, "drops", {"tags": [1]})
+
+    if variant == "if_opt_matchexpr_double_close":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ o ?Probe = Probe{tag=1}
+ if x = (match 1 { 1: o, _: none }):
+  _ = x.tag
+"""
+        return GeneratedCase(seed, "control", "if_opt_matchexpr_double_close", code, "drops", {"tags": [1]})
+
+    if variant == "match_ifexpr_double_close":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+enum E: None, V(Probe)
+main() uses io:
+ a = E.V(Probe{tag=1})
+ match (if true: a else: E.None):
+  V(p): _ = p.tag
+  None: {}
+"""
+        return GeneratedCase(seed, "control", "match_ifexpr_double_close", code, "drops", {"tags": [1]})
+
+    if variant == "match_coalesce_double_close":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+enum E: None, V(Probe)
+main() uses io:
+ o ?E = E.V(Probe{tag=1})
+ match (o ?? E.None):
+  V(p): _ = p.tag
+  None: {}
+"""
+        return GeneratedCase(seed, "control", "match_coalesce_double_close", code, "drops", {"tags": [1]})
+
+    if variant == "match_try_double_close":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+enum E: None, V(Probe)
+run() ?uint uses io:
+ o ?E = E.V(Probe{tag=1})
+ match o?:
+  V(p): _ = p.tag
+  None: {}
+ 0
+main() uses io:
+ _ = run()
+"""
+        return GeneratedCase(seed, "control", "match_try_double_close", code, "drops", {"tags": [1]})
+
+    if variant == "while_as_matchexpr_double_close":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ o ?Probe = Probe{tag=1}
+ k = 1
+ while (match k { 1: { k = 0; o }, _: none }) as x:
+  _ = x.tag
+"""
+        return GeneratedCase(seed, "control", "while_as_matchexpr_double_close", code, "drops", {"tags": [1]})
+
+    if variant == "while_cond_diverge_heap_uaf":
+        code = """import std/str
+mut_b(b *str.Buf) bool uses alloc { b.reserve(65536); false }
+main() uses alloc io:
+ use b = str.repeat("AAAA", 16)
+ s = b.as_str()
+ while mut_b(&b):
+  return
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "control", "while_cond_diverge_heap_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "while_cond_diverge_buf_uaf":
+        code = """import std/str
+consume_b(b str.Buf) bool uses alloc { _ = b.len; false }
+main() uses alloc io:
+ b = str.repeat("AAAA", 16)
+ while consume_b(b):
+  return
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(b.as_str()[0] as uint)
+"""
+        return GeneratedCase(seed, "control", "while_cond_diverge_buf_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "while_cond_diverge_uam":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+consume(p Probe) bool uses io { _ = p.tag; false }
+main() uses io:
+ p = Probe{tag=1}
+ while consume(p):
+  return
+ _ = consume(p)
+"""
+        return GeneratedCase(seed, "control", "while_cond_diverge_uam", code, "drops", {"tags": [1]})
+
+    if variant == "for_filter_diverge_double_close":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+consume(p Probe) bool uses io { _ = p.tag; false }
+main() uses io:
+ p = Probe{tag=1}
+ a = [1, 2]
+ for x in a if consume(p):
+  return
+"""
+        return GeneratedCase(seed, "control", "for_filter_diverge_double_close", code, "drops", {"tags": [1]})
+
+    if variant == "for_filter_diverge_heap_uaf":
+        code = """import std/str
+mut_b(b *str.Buf) bool uses alloc { b.reserve(65536); false }
+main() uses alloc io:
+ use b = str.repeat("AAAA", 16)
+ s = b.as_str()
+ a = [1, 2]
+ for x in a if mut_b(&b):
+  return
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "control", "for_filter_diverge_heap_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "match_or_pattern_owner_pos":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+enum E: A(Probe, uint), B(uint, Probe)
+main() uses io:
+ e = E.B(99, Probe{tag=2})
+ match e:
+  A(p, _) | B(_, p): _ = p.tag
+"""
+        return GeneratedCase(seed, "control", "match_or_pattern_owner_pos", code, "drops", {"tags": [2]})
+
+    if variant == "match_or_pattern_ignored_owner":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+enum E: A(Probe, Probe), B(Probe, Probe)
+main() uses io:
+ e = E.B(Probe{tag=1}, Probe{tag=2})
+ match e:
+  A(p, _) | B(_, p): _ = p.tag
+"""
+        return GeneratedCase(seed, "control", "match_or_pattern_ignored_owner", code, "drops", {"tags": [1, 2]})
+
+    if variant == "match_ref_enum_mutate_owner":
+        code = """import std/str
+enum E: None, V(str.Buf)
+main() uses alloc io:
+ e = E.V(str.repeat("AAAA", 16))
+ match &e:
+  V(b):
+   e = E.None
+   use spray = str.repeat("ZZZZ", 16)
+   _ = spray.len
+   print_u(b.as_str()[0] as uint)
+  None: {}
+"""
+        return GeneratedCase(seed, "control", "match_ref_enum_mutate_owner", code, "heap", {"want": 65, "poison": 90})
+
     code = """struct Probe: tag uint
 Probe.close() uses io { print_u(tag) }
 main() uses io:
@@ -731,8 +1241,8 @@ main() uses io:
     return GeneratedCase(seed, "control", "use_ptr_rebind_check", code, "drops", {"tags": [1, 2]})
 
 
-def _gen_concurrency(rng: random.Random, seed: int) -> GeneratedCase:
-    variant = rng.choice([
+def _gen_concurrency(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    w1 = [
         "shared_with_const_race",
         "shared_lock_deref_race",
         "fnptr_struct_stack_uaf",
@@ -743,7 +1253,23 @@ def _gen_concurrency(rng: random.Random, seed: int) -> GeneratedCase:
         "par_mutex_deterministic",
         "par_chan_deterministic",
         "par_map_deterministic",
-    ])
+    ]
+    w2 = [
+        "shared_const_method_chain_race",
+        "par_scope_const_method_race",
+        "par_shared_struct_slice",
+        "par_shared_struct_closure",
+        "shared_lock_guard_closure_escape",
+        "shared_lock_guard_struct_escape",
+        "shared_lock_guard_helper_escape",
+        "sync_chan_owner_shutdown_full",
+        "par_oneshot_owner_double_send",
+        "sync_rwlock_write_while_read",
+        "par_send_boundary_wrappers",
+        "par_map_owner_or_alias",
+    ]
+    pool = w1 if wave == "1" else (w2 if wave == "2" else w1 + w2)
+    variant = _pick_variant(pool, slot, 4)
     magic = rng.choice([0x12345678, 0xCAFEBABE])
 
     if variant == "shared_lock_deref_race":
@@ -920,6 +1446,273 @@ main() uses alloc io sync panic:
 """
         return GeneratedCase(seed, "concurrency", "par_chan_deterministic", code, "par", {"want": n * (n + 1) // 2}, single_threaded=False)
 
+    if variant == "shared_const_method_chain_race":
+        iters = rng.choice([40000, 60000])
+        code = f"""import std/par
+import std/sync
+struct Inner: n uint
+Inner.inc() {{ n += 1 }}
+struct W: inn Inner
+W.get_inn() *Inner: &self.inn
+worker(sh par.Shared<W>) uint uses alloc sync panic:
+ for _..{iters}:
+  sh.as_ref().get_inn().inc()
+ 0
+main() uses alloc io sync panic:
+ sh = par.shared(W{{inn=Inner{{n=0}}}})
+ f1 = par.go(worker, sh.clone()) !_: return
+ f2 = par.go(worker, sh.clone()) !_: return
+ _ = f1.join()
+ _ = f2.join()
+ print_u(sh.as_ref().inn.n)
+"""
+        return GeneratedCase(seed, "concurrency", "shared_const_method_chain_race", code, "par", {"want": iters * 2}, single_threaded=False)
+
+    if variant == "par_scope_const_method_race":
+        iters = rng.choice([40000, 60000])
+        code = f"""import std/par
+struct Inner: n uint
+Inner.inc() {{ n += 1 }}
+struct W: inn Inner
+W.get_inn() *Inner: &self.inn
+worker(sh par.Shared<W>) uses alloc sync panic:
+ for _..{iters}: sh.as_ref().get_inn().inc()
+main() uses alloc io sync panic:
+ use sh = par.shared<W>(W{{inn=Inner{{n=0}}}})
+ if true:
+  use sc = par.scope()
+  sc.go(worker, sh.clone()) !_: return
+  sc.go(worker, sh.clone()) !_: return
+ print_u(sh.as_ref().inn.n)
+"""
+        return GeneratedCase(seed, "concurrency", "par_scope_const_method_race", code, "par", {"want": iters * 2}, single_threaded=False)
+
+    if variant == "par_shared_struct_slice":
+        code = """import std/par
+struct Bad: s []uint
+main() uses alloc io sync panic:
+ a = [41, 2]
+ sh = par.shared(Bad{s=a[..]})
+ print_u(sh.as_ref().s[0])
+"""
+        return GeneratedCase(seed, "concurrency", "par_shared_struct_slice", code, "const", {"want": 41}, single_threaded=False)
+
+    if variant == "par_shared_struct_closure":
+        code = """import std/par
+struct Bad: cb Fn() uint
+main() uses alloc io sync panic:
+ x = 41
+ c Fn() uint = || x
+ sh = par.shared(Bad{cb=c})
+ print_u(sh.as_ref().cb())
+"""
+        return GeneratedCase(seed, "concurrency", "par_shared_struct_closure", code, "const", {"want": 41}, single_threaded=False)
+
+    if variant == "shared_lock_guard_closure_escape":
+        iters = 40000
+        code = f"""import std/par
+import std/sync
+worker(sh par.SharedLock<uint>) uint uses alloc sync panic:
+ p ?*uint = none
+ if true:
+  use g = sh.lock()
+  c Fn() void = || {{ p = g.as_mut() }}
+  c()
+ if q = p:
+  for _..{iters}: *q += 1
+ 0
+main() uses alloc io sync panic:
+ sh = par.shared_lock(0)
+ f1 = par.go(worker, sh.clone()) !_: return
+ f2 = par.go(worker, sh.clone()) !_: return
+ _ = f1.join()
+ _ = f2.join()
+ print_u(sh.get())
+"""
+        return GeneratedCase(seed, "concurrency", "shared_lock_guard_closure_escape", code, "par", {"want": iters * 2}, single_threaded=False)
+
+    if variant == "shared_lock_guard_struct_escape":
+        iters = 40000
+        code = f"""import std/par
+import std/sync
+struct Hold: g par.LockGuard<uint>
+worker(sh par.SharedLock<uint>) uint uses alloc sync panic:
+ p ?*uint = none
+ if true:
+  h = Hold{{g=sh.lock()}}
+  p = h.g.as_mut()
+ if q = p:
+  for _..{iters}: *q += 1
+ 0
+main() uses alloc io sync panic:
+ sh = par.shared_lock(0)
+ f1 = par.go(worker, sh.clone()) !_: return
+ f2 = par.go(worker, sh.clone()) !_: return
+ _ = f1.join()
+ _ = f2.join()
+ print_u(sh.get())
+"""
+        return GeneratedCase(seed, "concurrency", "shared_lock_guard_struct_escape", code, "par", {"want": iters * 2}, single_threaded=False)
+
+    if variant == "shared_lock_guard_helper_escape":
+        iters = 40000
+        code = f"""import std/par
+import std/sync
+steal(g *par.LockGuard<uint>) *uint: g.as_mut()
+worker(sh par.SharedLock<uint>) uint uses alloc sync panic:
+ p ?*uint = none
+ if true:
+  use g = sh.lock()
+  p = steal(&g)
+ if q = p:
+  for _..{iters}: *q += 1
+ 0
+main() uses alloc io sync panic:
+ sh = par.shared_lock(0)
+ f1 = par.go(worker, sh.clone()) !_: return
+ f2 = par.go(worker, sh.clone()) !_: return
+ _ = f1.join()
+ _ = f2.join()
+ print_u(sh.get())
+"""
+        return GeneratedCase(seed, "concurrency", "shared_lock_guard_helper_escape", code, "par", {"want": iters * 2}, single_threaded=False)
+
+    if variant == "sync_chan_owner_shutdown_full":
+        mode = rng.choice(["shutdown", "full"])
+        if mode == "shutdown":
+            code = """import std/sync
+struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses alloc io sync panic:
+ c = sync.chan<Probe>(2)
+ _ = c.send(Probe{tag=1})
+ c.shutdown()
+ _ = c.send(Probe{tag=2})
+"""
+        else:
+            code = """import std/sync
+struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses alloc io sync panic:
+ c = sync.chan<Probe>(1)
+ _ = c.try_send(Probe{tag=1})
+ _ = c.try_send(Probe{tag=2})
+"""
+        return GeneratedCase(seed, "concurrency", f"sync_chan_owner_{mode}", code, "drops", {"tags": [1, 2]}, single_threaded=False)
+
+    if variant == "par_oneshot_owner_double_send":
+        code = """import std/par
+import std/sync
+struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses alloc io sync panic:
+ os = par.oneshot<Probe>()
+ _ = os.send(Probe{tag=1})
+ _ = os.send(Probe{tag=2})
+"""
+        return GeneratedCase(seed, "concurrency", "par_oneshot_owner_double_send", code, "drops", {"tags": [1, 2]}, single_threaded=False)
+
+    if variant == "sync_rwlock_write_while_read":
+        code = """import std/sync
+main() uses alloc io sync:
+ rw = sync.rwlock()
+ rg = rw.rguard()
+ wg = rw.wguard()
+ _ = &rg
+ _ = &wg
+ print_u(41)
+"""
+        return GeneratedCase(seed, "concurrency", "sync_rwlock_write_while_read", code, "const", {"want": 41}, single_threaded=False)
+
+    if variant == "par_send_boundary_wrappers":
+        shape = rng.choice(["generic_ptr", "enum_ptr", "tuple_closure", "opt_slice", "arr_ptr", "scope_ptr"])
+        if shape == "generic_ptr":
+            code = """import std/par
+struct Wrap<T>: v T
+work(w Wrap<*uint>) uint: *(w.v)
+main() uses alloc io sync panic:
+ x = 41
+ f = par.go(work, Wrap<*uint>{v=&x}) !_: return
+ print_u(f.join())
+"""
+        elif shape == "enum_ptr":
+            code = """import std/par
+enum E: P(*uint)
+work(e E) uint:
+ match e:
+  P(p): *p
+main() uses alloc io sync panic:
+ x = 41
+ f = par.go(work, E.P(&x)) !_: return
+ print_u(f.join())
+"""
+        elif shape == "tuple_closure":
+            code = """import std/par
+work(t (Fn() uint, uint)) uint: t.0() + t.1
+main() uses alloc io sync panic:
+ x = 40
+ c Fn() uint = || x
+ f = par.go(work, (c, 1)) !_: return
+ print_u(f.join())
+"""
+        elif shape == "opt_slice":
+            code = """import std/par
+work(o ?[]uint) uint:
+ if s = o: s[0] else: 0
+main() uses alloc io sync panic:
+ a = [41, 2]
+ o ?[]uint = a[..]
+ f = par.go(work, o) !_: return
+ print_u(f.join())
+"""
+        elif shape == "arr_ptr":
+            code = """import std/par
+work(a (*uint)[1]) uint: *(a[0])
+main() uses alloc io sync panic:
+ x = 41
+ f = par.go(work, [&x]) !_: return
+ print_u(f.join())
+"""
+        else:
+            code = """import std/par
+bump(p *uint) { for _..50000: *p += 1 }
+main() uses alloc io sync panic:
+ x = 0
+ sc = par.scope()
+ sc.go(bump, &x) !_: return
+ sc.go(bump, &x) !_: return
+ sc.wait()
+ print_u(x)
+"""
+            return GeneratedCase(seed, "concurrency", f"par_send_{shape}", code, "par", {"want": 100000}, single_threaded=False)
+        return GeneratedCase(seed, "concurrency", f"par_send_{shape}", code, "const", {"want": 41}, single_threaded=False)
+
+    if variant == "par_map_owner_or_alias":
+        mode = rng.choice(["owner", "alias"])
+        if mode == "owner":
+            code = """import std/par
+import std/sync
+struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+take_p(p Probe) uint uses io: p.tag
+main() uses alloc io sync panic:
+ pool = sync.pool_new(2) !_: return
+ a = [Probe{tag=1}, Probe{tag=2}]
+ out uint[2]
+ par.map<Probe, uint>(&pool, a[..], out[..], take_p)
+"""
+            return GeneratedCase(seed, "concurrency", "par_map_owner_double_close", code, "drops", {"tags": [1, 2]}, single_threaded=False)
+        code = """import std/par
+import std/sync
+id_u(x uint) uint: x + 1
+main() uses alloc io sync panic:
+ p = sync.pool_new(2) !_: return
+ a = [40, 2, 3, 4]
+ par.map<uint, uint>(&p, a[..], a[..], id_u)
+ print_u(a[0])
+"""
+        return GeneratedCase(seed, "concurrency", "par_map_alias_same_slice", code, "const", {"want": 41}, single_threaded=False)
+
     # par.map deterministic
     n = rng.choice([32, 64])
     code = f"""import std/par
@@ -940,8 +1733,8 @@ main() uses alloc io sync panic:
     return GeneratedCase(seed, "concurrency", "par_map_deterministic", code, "par", {"want": want}, single_threaded=False)
 
 
-def _gen_aliasing(rng: random.Random, seed: int) -> GeneratedCase:
-    variant = rng.choice([
+def _gen_aliasing(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    w1 = [
         "const_copy_ptr_field",
         "const_copy_slice_field",
         "const_deref_struct_copy",
@@ -952,7 +1745,23 @@ def _gen_aliasing(rng: random.Random, seed: int) -> GeneratedCase:
         "bytes_param_str_alias",
         "slice_uint_tuple_alias",
         "safe_const_control",
-    ])
+    ]
+    w2 = [
+        "const_method_chain_mut",
+        "const_if_write_bypass",
+        "const_coalesce_write_bypass",
+        "const_match_write_bypass",
+        "const_method_slice_write",
+        "const_global_arr_if_slice",
+        "bytes_param_ptr_to_str",
+        "bytes_param_struct_ptr_str",
+        "bytes_param_slice_of_str",
+        "bytes_param_vec_str",
+        "bytes_param_while_str",
+        "bytes_param_match_str",
+    ]
+    pool = w1 if wave == "1" else (w2 if wave == "2" else w1 + w2)
+    variant = _pick_variant(pool, slot, 5)
 
     if variant == "const_copy_ptr_field":
         code = """struct W: p *uint
@@ -1094,6 +1903,157 @@ main() uses io:
 """
         return GeneratedCase(seed, "aliasing", "slice_uint_tuple_alias", code, "const", {"want": 41})
 
+    if variant == "const_method_chain_mut":
+        code = """struct Inner: n uint
+Inner.inc() { n += 1 }
+struct W: p *Inner
+W.get() *Inner: self.p
+mut_const(cw const *W):
+ cw.get().inc()
+main() uses io:
+ inn = Inner{n=41}
+ w = W{p=&inn}
+ mut_const(&w)
+ print_u(inn.n)
+"""
+        return GeneratedCase(seed, "aliasing", "const_method_chain_mut", code, "const", {"want": 41})
+
+    if variant == "const_if_write_bypass":
+        code = """struct W: p *uint
+mut_const(cw const *W):
+ *(if true: cw.p else: cw.p) = 99
+main() uses io:
+ x = 41
+ w = W{p=&x}
+ mut_const(&w)
+ print_u(x)
+"""
+        return GeneratedCase(seed, "aliasing", "const_if_write_bypass", code, "const", {"want": 41})
+
+    if variant == "const_coalesce_write_bypass":
+        code = """struct W: p ?*uint
+mut_const(cw const *W):
+ d = 0
+ *(cw.p ?? &d) = 99
+main() uses io:
+ x = 41
+ w = W{p=&x}
+ mut_const(&w)
+ print_u(x)
+"""
+        return GeneratedCase(seed, "aliasing", "const_coalesce_write_bypass", code, "const", {"want": 41})
+
+    if variant == "const_match_write_bypass":
+        code = """struct W: p *uint
+mut_const(cw const *W):
+ *(match 1 { 1: cw.p, _: cw.p }) = 99
+main() uses io:
+ x = 41
+ w = W{p=&x}
+ mut_const(&w)
+ print_u(x)
+"""
+        return GeneratedCase(seed, "aliasing", "const_match_write_bypass", code, "const", {"want": 41})
+
+    if variant == "const_method_slice_write":
+        code = """struct W: s []uint
+W.get_s() []uint: self.s
+mut_const(cw const *W):
+ cw.get_s()[0] = 99
+main() uses io:
+ a = [41, 2]
+ w = W{s=a[..]}
+ mut_const(&w)
+ print_u(a[0])
+"""
+        return GeneratedCase(seed, "aliasing", "const_method_slice_write", code, "const", {"want": 41})
+
+    if variant == "const_global_arr_if_slice":
+        code = """const K byte[4] = [65, 66, 67, 68]
+main() uses io:
+ b = if true: K[..] else: K[..]
+ b[0] = 90
+ print_u(K[0] as uint)
+"""
+        return GeneratedCase(seed, "aliasing", "const_global_arr_if_slice", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "bytes_param_ptr_to_str":
+        code = """smash(a bytes) byte:
+ s = a as str
+ p = &s
+ a[0] = 90
+ (*p)[0]
+main() uses io:
+ buf byte[4] = [65, 66, 67, 68]
+ print_u(smash(buf[..]) as uint)
+"""
+        return GeneratedCase(seed, "aliasing", "bytes_param_ptr_to_str", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "bytes_param_struct_ptr_str":
+        code = """struct W: p *str
+smash(a bytes) byte:
+ s = a as str
+ w = W{p=&s}
+ a[0] = 90
+ (*(w.p))[0]
+main() uses io:
+ buf byte[4] = [65, 66, 67, 68]
+ print_u(smash(buf[..]) as uint)
+"""
+        return GeneratedCase(seed, "aliasing", "bytes_param_struct_ptr_str", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "bytes_param_slice_of_str":
+        code = """smash(a bytes) byte:
+ arr str[1] = [a as str]
+ sl = arr[..]
+ a[0] = 90
+ sl[0][0]
+main() uses io:
+ buf byte[4] = [65, 66, 67, 68]
+ print_u(smash(buf[..]) as uint)
+"""
+        return GeneratedCase(seed, "aliasing", "bytes_param_slice_of_str", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "bytes_param_vec_str":
+        code = """import std/vec
+smash(a bytes) byte uses alloc:
+ use v = vec.new<str>()
+ v.push(a as str)
+ a[0] = 90
+ v[0][0]
+main() uses alloc io:
+ buf byte[4] = [65, 66, 67, 68]
+ print_u(smash(buf[..]) as uint)
+"""
+        return GeneratedCase(seed, "aliasing", "bytes_param_vec_str", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "bytes_param_while_str":
+        code = """smash(a bytes) byte:
+ opt ?str = a as str
+ while opt as s:
+  a[0] = 90
+  return s[0]
+ 0
+main() uses io:
+ buf byte[4] = [65, 66, 67, 68]
+ print_u(smash(buf[..]) as uint)
+"""
+        return GeneratedCase(seed, "aliasing", "bytes_param_while_str", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "bytes_param_match_str":
+        code = """enum E: V(str)
+smash(a bytes) byte:
+ e = E.V(a as str)
+ match e:
+  V(s):
+   a[0] = 90
+   return s[0]
+main() uses io:
+ buf byte[4] = [65, 66, 67, 68]
+ print_u(smash(buf[..]) as uint)
+"""
+        return GeneratedCase(seed, "aliasing", "bytes_param_match_str", code, "heap", {"want": 65, "poison": 90})
+
     code = """struct W: n uint
 read_const(cw const *W) uint: cw.n
 main() uses io:
@@ -1103,8 +2063,8 @@ main() uses io:
     return GeneratedCase(seed, "aliasing", "safe_const_control", code, "const", {"want": 41})
 
 
-def _gen_lifecycle(rng: random.Random, seed: int) -> GeneratedCase:
-    variant = rng.choice([
+def _gen_lifecycle(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    w1 = [
         "pending_fallible_nested_args",
         "local_reassign_owner",
         "opt_owner_overwrite_none",
@@ -1115,7 +2075,23 @@ def _gen_lifecycle(rng: random.Random, seed: int) -> GeneratedCase:
         "partial_field_close_reinit",
         "struct_literal_fallible_field",
         "array_literal_fallible_elem",
-    ])
+    ]
+    w2 = [
+        "temp_method_call_owner_leak",
+        "temp_buf_view_escape",
+        "replace_param_deref_owner_leak",
+        "replace_vec_elem_owner_leak",
+        "replace_slice_elem_owner_leak",
+        "replace_explicit_close_field_leak",
+        "replace_packed_field_owner_leak",
+        "replace_loop_deref_owner_leak",
+        "replace_sibling_closed_nested_leak",
+        "array_idx_fallible_owner",
+        "coalesce_owner_discard_and_bind",
+        "short_circuit_owner_eval",
+    ]
+    pool = w1 if wave == "1" else (w2 if wave == "2" else w1 + w2)
+    variant = _pick_variant(pool, slot, 6)
 
     if variant == "pending_fallible_nested_args":
         fail_pos = rng.choice([1, 2])
@@ -1226,6 +2202,162 @@ main() uses io:
 """
         return GeneratedCase(seed, "lifecycle", "struct_lit_fallible_field", code, "drops", {"tags": [1, 2]})
 
+    if variant == "temp_method_call_owner_leak":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+Probe.get() uint: self.tag
+mk(t uint) Probe: Probe{tag=t}
+main() uses io:
+ _ = mk(1).get()
+"""
+        return GeneratedCase(seed, "lifecycle", "temp_method_call_owner_leak", code, "drops", {"tags": [1]})
+
+    if variant == "temp_buf_view_escape":
+        code = """import std/str
+mk_view() str uses alloc:
+ str.repeat("AAAA", 16).as_str()
+main() uses alloc io:
+ s = mk_view()
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "lifecycle", "temp_buf_view_escape", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "replace_param_deref_owner_leak":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+swap_it(p *Probe) uses io:
+ *p = Probe{tag=2}
+main() uses io:
+ a = Probe{tag=1}
+ swap_it(&a)
+"""
+        return GeneratedCase(seed, "lifecycle", "replace_param_deref_owner_leak", code, "drops", {"tags": [1, 2]})
+
+    if variant == "replace_vec_elem_owner_leak":
+        code = """import std/vec
+struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses alloc io:
+ v = vec.new<Probe>()
+ v.push(Probe{tag=1})
+ v[0] = Probe{tag=2}
+"""
+        return GeneratedCase(seed, "lifecycle", "replace_vec_elem_owner_leak", code, "drops", {"tags": [1, 2]})
+
+    if variant == "replace_slice_elem_owner_leak":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ a = [Probe{tag=1}]
+ sl = a[..]
+ sl[0] = Probe{tag=2}
+"""
+        return GeneratedCase(seed, "lifecycle", "replace_slice_elem_owner_leak", code, "drops", {"tags": [1, 2]})
+
+    if variant == "replace_explicit_close_field_leak":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct Wrap: p Probe
+Wrap.close() uses io { p.close() }
+main() uses io:
+ w = Wrap{p=Probe{tag=1}}
+ w.p = Probe{tag=2}
+"""
+        return GeneratedCase(seed, "lifecycle", "replace_explicit_close_field_leak", code, "drops", {"tags": [1, 2]})
+
+    if variant == "replace_packed_field_owner_leak":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+packed struct P: a Probe, x byte
+main() uses io:
+ p = P{a=Probe{tag=1}, x=0}
+ p.a = Probe{tag=2}
+"""
+        return GeneratedCase(seed, "lifecycle", "replace_packed_field_owner_leak", code, "drops", {"tags": [1, 2]})
+
+    if variant == "replace_loop_deref_owner_leak":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ a = Probe{tag=1}
+ p = &a
+ for _..1:
+  *p = Probe{tag=2}
+"""
+        return GeneratedCase(seed, "lifecycle", "replace_loop_deref_owner_leak", code, "drops", {"tags": [1, 2]})
+
+    if variant == "replace_sibling_closed_nested_leak":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct Inner: p Probe
+struct Outer: inn Inner, other Probe
+main() uses io:
+ o = Outer{inn=Inner{p=Probe{tag=1}}, other=Probe{tag=2}}
+ o.other.close()
+ o.inn.p = Probe{tag=3}
+ o.other = Probe{tag=4}
+"""
+        return GeneratedCase(seed, "lifecycle", "replace_sibling_closed_nested_leak", code, "drops", {"tags": [1, 2, 3, 4]})
+
+    if variant == "array_idx_fallible_owner":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+bad_idx() uint!err: fail err
+run() uint!err uses io:
+ a = [Probe{tag=1}]
+ a[bad_idx()?] = Probe{tag=2}
+ 0
+main() uses io:
+ _ = run() !err: 0
+"""
+        return GeneratedCase(seed, "lifecycle", "array_idx_fallible_owner", code, "drops", {"tags": [1]})
+
+    if variant == "coalesce_owner_discard_and_bind":
+        sub = rng.choice(["some", "none", "mk_opt"])
+        if sub == "some":
+            code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+mk(t uint) Probe: Probe{tag=t}
+main() uses io:
+ o ?Probe = Probe{tag=1}
+ _ = o ?? mk(2)
+"""
+            tags = [1]
+        elif sub == "none":
+            code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+mk(t uint) Probe: Probe{tag=t}
+main() uses io:
+ o ?Probe = none
+ _ = o ?? mk(2)
+"""
+            tags = [2]
+        else:
+            code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+mk_opt() ?Probe: Probe{tag=1}
+mk(t uint) Probe: Probe{tag=t}
+main() uses io:
+ _ = mk_opt() ?? mk(2)
+"""
+            tags = [1]
+        return GeneratedCase(seed, "lifecycle", f"coalesce_owner_{sub}", code, "drops", {"tags": tags})
+
+    if variant == "short_circuit_owner_eval":
+        flag = rng.choice(["false", "true"])
+        op = rng.choice(["&&", "||"])
+        code = f"""struct Probe: tag uint
+Probe.close() uses io {{ print_u(tag) }}
+consume(p Probe) bool uses io {{ _ = p.tag; true }}
+main() uses io:
+ flag = {flag}
+ p = Probe{{tag=1}}
+ _ = flag {op} consume(p)
+"""
+        return GeneratedCase(seed, "lifecycle", f"short_circuit_{op}_{flag}", code, "drops", {"tags": [1]})
+
     code = """struct Probe: tag uint
 Probe.close() uses io { print_u(tag) }
 bad() Probe!err: fail err
@@ -1237,20 +2369,663 @@ main() uses io:
     return GeneratedCase(seed, "lifecycle", "array_lit_fallible_elem", code, "drops", {"tags": [1, 2, 3]})
 
 
-GENERATORS: dict[str, Callable[[random.Random, int], GeneratedCase]] = {
+def _gen_generics(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        "gen_self_replace_owner_leak",
+        "gen_nested_replace_local",
+        "gen_nested_replace_param_leak",
+        "gen_closure_return_escape",
+        "gen_struct_closure_escape",
+        "gen_method_closure_const_mut",
+        "gen_method_closure_buf_uaf",
+        "gen_early_try_drop",
+        "gen_pair_partial_close_reinit",
+        "gen_pair_partial_close_move",
+        "gen_box_buf_view_uaf",
+        "gen_pair_vec_str_uaf",
+    ]
+    variant = _pick_variant(variants, slot, 7)
+    magic = rng.choice([0x12345678, 0x2468ACE0])
+
+    if variant == "gen_self_replace_owner_leak":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct Box<T>: v T
+Box<T>.set_v(next T) { self.v = next }
+main() uses io:
+ b = Box<Probe>{v=Probe{tag=1}}
+ b.set_v(Probe{tag=2})
+"""
+        return GeneratedCase(seed, "generics", "gen_self_replace_owner_leak", code, "drops", {"tags": [1, 2]})
+
+    if variant == "gen_nested_replace_local":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct Inner<T>: v T
+struct Outer<T>: inner Inner<T>
+main() uses io:
+ o = Outer<Probe>{inner=Inner<Probe>{v=Probe{tag=1}}}
+ o.inner.v = Probe{tag=2}
+"""
+        return GeneratedCase(seed, "generics", "gen_nested_replace_local", code, "drops", {"tags": [1, 2]})
+
+    if variant == "gen_nested_replace_param_leak":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct Inner<T>: v T
+struct Outer<T>: inner Inner<T>
+upd<T>(o *Outer<T>, next T) { o.inner.v = next }
+main() uses io:
+ o = Outer<Probe>{inner=Inner<Probe>{v=Probe{tag=1}}}
+ upd(&o, Probe{tag=2})
+"""
+        return GeneratedCase(seed, "generics", "gen_nested_replace_param_leak", code, "drops", {"tags": [1, 2]})
+
+    if variant == "gen_closure_return_escape":
+        code = f"""mk<T>(v T) Fn() *T:
+ local = v
+ || &local
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ c = mk<uint>({magic})
+ _ = clobber()
+ print_u(*(c()))
+"""
+        return GeneratedCase(seed, "generics", "gen_closure_return_escape", code, "stack", {"want": magic, "poison": 0xdeadbeef})
+
+    if variant == "gen_struct_closure_escape":
+        code = f"""struct FnBox<T>: cb Fn() *T
+mk<T>(v T) FnBox<T>:
+ local = v
+ FnBox<T>{{cb=|| &local}}
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ b = mk<uint>({magic})
+ _ = clobber()
+ print_u(*(b.cb()))
+"""
+        return GeneratedCase(seed, "generics", "gen_struct_closure_escape", code, "stack", {"want": magic, "poison": 0xdeadbeef})
+
+    if variant == "gen_method_closure_const_mut":
+        code = """struct Box<T>: v T
+Box<T>.sneaky(next T):
+ c Fn() void = || { self.v = next }
+ c()
+mut_const(cb const *Box<uint>):
+ cb.sneaky(99)
+main() uses io:
+ b = Box<uint>{v=41}
+ mut_const(&b)
+ print_u(b.v)
+"""
+        return GeneratedCase(seed, "generics", "gen_method_closure_const_mut", code, "const", {"want": 41})
+
+    if variant == "gen_method_closure_buf_uaf":
+        code = """import std/str
+struct Box<T>: v T
+Box<T>.launder_str() str:
+ s = ""
+ c Fn() void = || { s = self.v.as_str() }
+ c()
+ s
+main() uses alloc io:
+ b = Box<str.Buf>{v=str.repeat("AAAA", 16)}
+ s = b.launder_str()
+ b.v.reserve(65536)
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "generics", "gen_method_closure_buf_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "gen_early_try_drop":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+fail_step(ok bool) uint!bad:
+ if !ok: fail bad
+ 1
+run<T>(a T, ok bool) uint!bad:
+ _ = fail_step(ok)?
+ 0
+main() uses io:
+ _ = run(Probe{tag=1}, false) !bad: 0
+"""
+        return GeneratedCase(seed, "generics", "gen_early_try_drop", code, "drops", {"tags": [1]})
+
+    if variant == "gen_pair_partial_close_reinit":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct Pair<A, B>: a A, b B
+main() uses io:
+ p = Pair<Probe, Probe>{a=Probe{tag=1}, b=Probe{tag=2}}
+ p.a.close()
+ p.a = Probe{tag=3}
+"""
+        return GeneratedCase(seed, "generics", "gen_pair_partial_close_reinit", code, "drops", {"tags": [1, 2, 3]})
+
+    if variant == "gen_pair_partial_close_move":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct Pair<A, B>: a A, b B
+take<A, B>(p Pair<A, B>) uses io { _ = &p }
+main() uses io:
+ p = Pair<Probe, Probe>{a=Probe{tag=1}, b=Probe{tag=2}}
+ p.a.close()
+ take(p)
+"""
+        return GeneratedCase(seed, "generics", "gen_pair_partial_close_move", code, "drops", {"tags": [1, 2]})
+
+    if variant == "gen_box_buf_view_uaf":
+        code = """import std/str
+struct Box<T>: v T
+main() uses alloc io:
+ b = Box<str.Buf>{v=str.repeat("AAAA", 16)}
+ s = b.v.as_str()
+ b.v = str.repeat("BBBB", 16)
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "generics", "gen_box_buf_view_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    code = """import std/vec
+import std/str
+struct Pair<A, B>: a A, b B
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..16: v.push(65)
+ b = str.repeat("AAAA", 16)
+ p = Pair<vec.Vec<uint>, str>{a=v, b=b.as_str()}
+ b.reserve(65536)
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(p.b[0] as uint)
+"""
+    return GeneratedCase(seed, "generics", "gen_pair_vec_str_uaf", code, "heap", {"want": 65, "poison": 90})
+
+
+def _gen_iface(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        "iface_sink_heap_uaf",
+        "iface_sink_arena_uaf",
+        "iface_const_method_chain",
+        "iface_const_field_call",
+        "iface_struct_close_double",
+        "iface_struct_close_view_uaf",
+        "iface_arr_close_buf_uaf",
+        "iface_defer_struct_close_double",
+        "iface_stack_return_escape",
+        "iface_out_ptr_escape",
+        "iface_view_return_uaf",
+        "iface_owner_return_discard",
+    ]
+    variant = _pick_variant(variants, slot, 8)
+    magic = rng.choice([0x12345678, 0xCAFEBABE])
+
+    if variant == "iface_sink_heap_uaf":
+        code = """import std/str
+struct Sinker: saved str
+Sinker.sink(x str) { saved = x }
+iface Sink: sink(x str)
+main() uses alloc io:
+ use b = str.repeat("AAAA", 16)
+ sk = Sinker{saved=""}
+ i Sink = &sk
+ i.sink(b.as_str())
+ b.reserve(65536)
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(sk.saved[0] as uint)
+"""
+        return GeneratedCase(seed, "iface", "iface_sink_heap_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "iface_sink_arena_uaf":
+        code = """struct Pool: buf *byte, used uint
+pnew() Pool uses alloc: trust { Pool{buf=alloc(128) used=0} }
+Pool.take(ch byte, n uint) str uses alloc:
+ trust arena:
+  out = buf[used..used + n]
+  for i..n: out[i] = ch
+  used += n
+  out as str
+Pool.reset(): used = 0
+Pool.close() uses alloc: trust { if (buf as uint)!=0 { free(buf); buf = 0 as *byte } }
+struct Sinker: saved str
+Sinker.sink(x str) { saved = x }
+iface Sink: sink(x str)
+main() uses alloc io:
+ use a = pnew()
+ sk = Sinker{saved=""}
+ i Sink = &sk
+ i.sink(a.take('A', 8))
+ a.reset()
+ _ = a.take('Z', 8)
+ print_u(sk.saved[0] as uint)
+"""
+        return GeneratedCase(seed, "iface", "iface_sink_arena_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "iface_const_method_chain":
+        code = """struct Inner: n uint
+Inner.inc() { n += 1 }
+iface Inc: inc()
+struct W: inn Inner
+W.as_inc() Inc: &self.inn
+mut_const(cw const *W):
+ cw.as_inc().inc()
+main() uses io:
+ w = W{inn=Inner{n=41}}
+ mut_const(&w)
+ print_u(w.inn.n)
+"""
+        return GeneratedCase(seed, "iface", "iface_const_method_chain", code, "const", {"want": 41})
+
+    if variant == "iface_const_field_call":
+        code = """struct Inner: n uint
+Inner.inc() { n += 1 }
+iface Inc: inc()
+struct W: i Inc
+mut_const(cw const *W):
+ cw.i.inc()
+main() uses io:
+ inn = Inner{n=41}
+ w = W{i=&inn}
+ mut_const(&w)
+ print_u(inn.n)
+"""
+        return GeneratedCase(seed, "iface", "iface_const_field_call", code, "const", {"want": 41})
+
+    if variant == "iface_struct_close_double":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+iface Closer: close() uses io
+struct Hold: c Closer
+main() uses io:
+ a = Probe{tag=1}
+ h = Hold{c=&a}
+ h.c.close()
+"""
+        return GeneratedCase(seed, "iface", "iface_struct_close_double", code, "drops", {"tags": [1]})
+
+    if variant == "iface_struct_close_view_uaf":
+        code = """import std/str
+struct Wrap: b str.Buf
+Wrap.close() uses alloc { b.close() }
+iface Closer: close() uses alloc
+struct Hold: c Closer
+main() uses alloc io:
+ w = Wrap{b=str.repeat("AAAA", 16)}
+ s = w.b.as_str()
+ h = Hold{c=&w}
+ h.c.close()
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "iface", "iface_struct_close_view_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "iface_arr_close_buf_uaf":
+        code = """import std/str
+struct Wrap: b str.Buf
+Wrap.close() uses alloc { b.close() }
+iface Closer: close() uses alloc
+main() uses alloc io:
+ w = Wrap{b=str.repeat("AAAA", 16)}
+ s = w.b.as_str()
+ arr = [&w as Closer]
+ arr[0].close()
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "iface", "iface_arr_close_buf_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "iface_defer_struct_close_double":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+iface Closer: close() uses io
+struct Hold: c Closer
+main() uses io:
+ a = Probe{tag=1}
+ h = Hold{c=&a}
+ defer h.c.close()
+ _ = a.tag
+"""
+        return GeneratedCase(seed, "iface", "iface_defer_struct_close_double", code, "drops", {"tags": [1]})
+
+    if variant == "iface_stack_return_escape":
+        code = f"""struct Impl: n uint
+Impl.get() uint: n
+iface Getter: get() uint
+mk() Getter:
+ x = Impl{{n={magic}}}
+ &x
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ g = mk()
+ _ = clobber()
+ print_u(g.get())
+"""
+        return GeneratedCase(seed, "iface", "iface_stack_return_escape", code, "stack", {"want": magic, "poison": 0xdeadbeef})
+
+    if variant == "iface_out_ptr_escape":
+        code = f"""struct Impl: n uint
+Impl.get() uint: n
+iface Getter: get() uint
+set_it(out *?Getter):
+ x = Impl{{n={magic}}}
+ *out = &x
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ o ?Getter = none
+ set_it(&o)
+ _ = clobber()
+ if g = o: print_u(g.get())
+"""
+        return GeneratedCase(seed, "iface", "iface_out_ptr_escape", code, "stack", {"want": magic, "poison": 0xdeadbeef})
+
+    if variant == "iface_view_return_uaf":
+        code = """import std/str
+struct BufWrap: b str.Buf
+BufWrap.view() str: b.as_str()
+iface Viewer: view() str
+main() uses alloc io:
+ w = BufWrap{b=str.repeat("AAAA", 16)}
+ s = (&w as Viewer).view()
+ w.b.reserve(65536)
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "iface", "iface_view_return_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct MakerImpl: n uint
+MakerImpl.make() Probe: Probe{tag=n}
+iface Maker: make() Probe
+main() uses io:
+ mi = MakerImpl{n=1}
+ m Maker = &mi
+ _ = m.make()
+"""
+    return GeneratedCase(seed, "iface", "iface_owner_return_discard", code, "drops", {"tags": [1]})
+
+
+def _gen_multimod(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        "mod_fnptr_store_heap_uaf",
+        "mod_iface_sink_heap_uaf",
+        "mod_const_method_chain_mut",
+        "mod_launder_ptr_stack_uaf",
+        "mod_arena_launder_uaf",
+        "mod_defer_helper_close_rebind",
+        "with_1level_owner_close",
+        "with_1level_buf_uaf",
+        "with_2level_owner_close",
+        "with_3level_const_mut",
+        "with_2level_stack_escape",
+        "defer_in_closure_and_loop",
+    ]
+    variant = _pick_variant(variants, slot, 9)
+    magic = rng.choice([0x12345678, 0x13572468])
+
+    if variant == "mod_fnptr_store_heap_uaf":
+        helper = """store_str(dst *str, src str) { *dst = src }
+"""
+        code = """import std/str
+import helper
+main() uses alloc io:
+ use b = str.repeat("AAAA", 16)
+ s = ""
+ fp = helper.store_str
+ fp(&s, b.as_str())
+ b.reserve(65536)
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "multimod", "mod_fnptr_store_heap_uaf", code, "heap", {"want": 65, "poison": 90}, extra_files={"helper.qq": helper})
+
+    if variant == "mod_iface_sink_heap_uaf":
+        helper = """struct Sinker: saved str
+Sinker.sink(x str) { saved = x }
+iface Sink: sink(x str)
+"""
+        code = """import std/str
+import helper
+main() uses alloc io:
+ use b = str.repeat("AAAA", 16)
+ sk = helper.Sinker{saved=""}
+ i helper.Sink = &sk
+ i.sink(b.as_str())
+ b.reserve(65536)
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(sk.saved[0] as uint)
+"""
+        return GeneratedCase(seed, "multimod", "mod_iface_sink_heap_uaf", code, "heap", {"want": 65, "poison": 90}, extra_files={"helper.qq": helper})
+
+    if variant == "mod_const_method_chain_mut":
+        helper = """struct Inner: n uint
+Inner.inc() { n += 1 }
+struct W: p *Inner
+W.get() *Inner: self.p
+"""
+        code = """import helper
+mut_const(cw const *helper.W):
+ cw.get().inc()
+main() uses io:
+ inn = helper.Inner{n=41}
+ w = helper.W{p=&inn}
+ mut_const(&w)
+ print_u(inn.n)
+"""
+        return GeneratedCase(seed, "multimod", "mod_const_method_chain_mut", code, "const", {"want": 41}, extra_files={"helper.qq": helper})
+
+    if variant == "mod_launder_ptr_stack_uaf":
+        helper = """launder(a *uint) ?*uint:
+ r ?*uint = none
+ c Fn() void = || { r = a }
+ c()
+ r
+"""
+        code = f"""import helper
+dangling() ?*uint:
+ x = {magic}
+ helper.launder(&x)
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ o = dangling()
+ _ = clobber()
+ if p = o: print_u(*p)
+"""
+        return GeneratedCase(seed, "multimod", "mod_launder_ptr_stack_uaf", code, "stack", {"want": magic, "poison": 0xdeadbeef}, extra_files={"helper.qq": helper})
+
+    if variant == "mod_arena_launder_uaf":
+        helper = """struct Pool: buf *byte, used uint
+pnew() Pool uses alloc: trust { Pool{buf=alloc(128) used=0} }
+Pool.take(ch byte, n uint) str uses alloc:
+ trust arena:
+  out = buf[used..used + n]
+  for i..n: out[i] = ch
+  used += n
+  out as str
+Pool.reset(): used = 0
+Pool.close() uses alloc: trust { if (buf as uint)!=0 { free(buf); buf = 0 as *byte } }
+take_via(p *Pool) str uses alloc: p.take('A', 8)
+"""
+        code = """import helper
+main() uses alloc io:
+ use a = helper.pnew()
+ s = helper.take_via(&a)
+ a.reset()
+ _ = a.take('Z', 8)
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "multimod", "mod_arena_launder_uaf", code, "heap", {"want": 65, "poison": 90}, extra_files={"helper.qq": helper})
+
+    if variant == "mod_defer_helper_close_rebind":
+        helper = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+close_it(p *Probe) uses io { p.close() }
+"""
+        code = """import helper
+main() uses io:
+ a = helper.Probe{tag=1}
+ b = helper.Probe{tag=2}
+ p = &a
+ defer helper.close_it(p)
+ p = &b
+"""
+        return GeneratedCase(seed, "multimod", "mod_defer_helper_close_rebind", code, "drops", {"tags": [1, 2]}, extra_files={"helper.qq": helper})
+
+    if variant == "with_1level_owner_close":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct Outer: p Probe
+main() uses io:
+ o = Outer{p=Probe{tag=1}}
+ with &o
+ p.close()
+"""
+        return GeneratedCase(seed, "multimod", "with_1level_owner_close", code, "drops", {"tags": [1]})
+
+    if variant == "with_1level_buf_uaf":
+        code = """import std/str
+struct Outer: b str.Buf
+main() uses alloc io:
+ o = Outer{b=str.repeat("AAAA", 16)}
+ s = o.b.as_str()
+ with &o
+ b.close()
+ use spray = str.repeat("ZZZZ", 16)
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "multimod", "with_1level_buf_uaf", code, "heap", {"want": 65, "poison": 90})
+
+    if variant == "with_2level_owner_close":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+struct Inner: p Probe
+struct Outer: inn Inner
+main() uses io:
+ o = Outer{inn=Inner{p=Probe{tag=1}}}
+ with &o
+ with &inn
+ p.close()
+"""
+        return GeneratedCase(seed, "multimod", "with_2level_owner_close", code, "drops", {"tags": [1]})
+
+    if variant == "with_3level_const_mut":
+        code = """struct L3: n uint
+struct L2: l3 L3
+struct L1: l2 L2
+mut_const(c const *L1):
+ with c
+ with &l2
+ with &l3
+ n = 99
+main() uses io:
+ x = L1{l2=L2{l3=L3{n=41}}}
+ mut_const(&x)
+ print_u(x.l2.l3.n)
+"""
+        return GeneratedCase(seed, "multimod", "with_3level_const_mut", code, "const", {"want": 41})
+
+    if variant == "with_2level_stack_escape":
+        code = f"""struct Inner: p ?*uint
+struct Outer: inn Inner
+sneaky(o *Outer):
+ with o
+ with &inn
+ x = {magic}
+ p = &x
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ o = Outer{{inn=Inner{{p=none}}}}
+ sneaky(&o)
+ _ = clobber()
+ if q = o.inn.p: print_u(*q)
+"""
+        return GeneratedCase(seed, "multimod", "with_2level_stack_escape", code, "stack", {"want": magic, "poison": 0xdeadbeef})
+
+    mode = rng.choice(["closure", "loop_outer", "alias_rebind"])
+    if mode == "closure":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ c Fn() void uses io = || {
+  p = Probe{tag=1}
+  defer p.close()
+  _ = p.tag
+ }
+ c()
+"""
+        return GeneratedCase(seed, "multimod", "defer_in_closure_owner", code, "drops", {"tags": [1]})
+    if mode == "loop_outer":
+        code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ p = Probe{tag=1}
+ for i..2:
+  defer p.close()
+  _ = i
+"""
+        return GeneratedCase(seed, "multimod", "defer_in_loop_outer_owner", code, "drops", {"tags": [1]})
+    code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+main() uses io:
+ a = Probe{tag=1}
+ b = Probe{tag=2}
+ p = &a
+ defer { q = p; q.close() }
+ p = &b
+"""
+    return GeneratedCase(seed, "multimod", "defer_alias_local_rebind", code, "drops", {"tags": [1, 2]})
+
+
+GENERATORS: dict[str, Callable[[random.Random, int, int, str], GeneratedCase]] = {
     "indirect": _gen_indirect,
     "closure": _gen_closure,
     "control": _gen_control,
     "concurrency": _gen_concurrency,
     "aliasing": _gen_aliasing,
     "lifecycle": _gen_lifecycle,
+    "generics": _gen_generics,
+    "iface": _gen_iface,
+    "multimod": _gen_multimod,
 }
 
 
-def generate_case(seed: int, category: Optional[str] = None) -> GeneratedCase:
+def generate_case(seed: int, category: Optional[str] = None, wave: str = "all") -> GeneratedCase:
     rng = random.Random(seed * 2654435761 + 0x9E3779B9)
-    cat = category if category and category != "all" else CATEGORIES[seed % len(CATEGORIES)]
-    return GENERATORS[cat](rng, seed)
+    active = WAVE1_CATEGORIES if wave == "1" else CATEGORIES
+    if category and category != "all":
+        cat = category
+        slot = seed
+    else:
+        cat = active[seed % len(active)]
+        slot = seed // len(active)
+    return GENERATORS[cat](rng, seed, slot, wave)
 
 
 # =============================================================================
@@ -1342,6 +3117,16 @@ def verify_runtime_output(case: GeneratedCase, backend: str, rc: Optional[int], 
     return None
 
 
+def _format_case_code(case: GeneratedCase) -> str:
+    if not case.extra_files:
+        return case.code
+    parts = []
+    for fn, content in sorted(case.extra_files.items()):
+        parts.append(f"// --- {fn} ---\n{content.rstrip()}\n")
+    parts.append(f"// --- main.qq ---\n{case.code.rstrip()}\n")
+    return "\n".join(parts)
+
+
 def evaluate_seed(
     case: GeneratedCase,
     stage0_bin: str,
@@ -1353,9 +3138,15 @@ def evaluate_seed(
 ) -> SeedOutcome:
     sub = os.path.join(work_dir, f"seed_{case.seed:04d}_{case.category}_{case.template}")
     os.makedirs(sub, exist_ok=True)
+    for rel, content in case.extra_files.items():
+        ep = os.path.join(sub, rel)
+        os.makedirs(os.path.dirname(ep), exist_ok=True)
+        with open(ep, "w", encoding="utf-8") as fh:
+            fh.write(content)
     src = os.path.join(sub, "main.qq")
     with open(src, "w", encoding="utf-8") as fh:
         fh.write(case.code)
+    full_code = _format_case_code(case)
 
     s0_rc, s0_out, s0_err, s0_to = _run_cmd([stage0_bin, "check", src], env, timeout, ROOT)
     sh_rc, sh_out, sh_err, sh_to = _run_cmd([selfhost_bin, "check", src], env, timeout, ROOT)
@@ -1375,7 +3166,7 @@ def evaluate_seed(
         which = "stage0" if s0_to else "selfhost"
         outcome.findings.append(Finding(
             case.seed, case.category, case.template, "COMPILER_HANG", "P0_HANG",
-            f"[{which}] `qq check` timed out after {timeout}s", "", case.code,
+            f"[{which}] `qq check` timed out after {timeout}s", "", full_code,
         ))
         return outcome
 
@@ -1383,7 +3174,7 @@ def evaluate_seed(
         outcome.findings.append(Finding(
             case.seed, case.category, case.template, "COMPILER_CRASH", "P0_CRASH",
             f"compiler crashed: S0={_fmt_rc(s0_rc or 0)} SH={_fmt_rc(sh_rc or 0)}",
-            f"S0 stderr:\n{s0_err[:400]}\nSH stderr:\n{sh_err[:400]}", case.code,
+            f"S0 stderr:\n{s0_err[:400]}\nSH stderr:\n{sh_err[:400]}", full_code,
         ))
         return outcome
 
@@ -1392,30 +3183,41 @@ def evaluate_seed(
         outcome.findings.append(Finding(
             case.seed, case.category, case.template, "PARITY_ACCEPT", "P1_PARITY",
             f"accept/reject mismatch: S0={'PASS' if s0_rc == 0 else ','.join(s0_codes) or _fmt_rc(s0_rc)} vs SH={'PASS' if sh_rc == 0 else ','.join(sh_codes) or _fmt_rc(sh_rc)}",
-            f"S0:\n{s0_err[:400]}\nSH:\n{sh_err[:400]}", case.code,
+            f"S0:\n{s0_err[:400]}\nSH:\n{sh_err[:400]}", full_code,
         ))
     elif s0_rc != 0 and s0_codes != sh_codes:
         outcome.findings.append(Finding(
             case.seed, case.category, case.template, "PARITY_CODE", "P1_PARITY",
             f"error-code mismatch: S0={s0_codes} vs SH={sh_codes}",
-            f"S0:\n{s0_err[:400]}\nSH:\n{sh_err[:400]}", case.code,
+            f"S0:\n{s0_err[:400]}\nSH:\n{sh_err[:400]}", full_code,
         ))
 
-    # If BOTH accept, compile and run on aarch64 (+ interp if single-threaded)
-    if s0_rc == 0 and sh_rc == 0:
-        out_bin = os.path.join(sub, "prog_a64")
-        b_rc, b_out, b_err, b_to = _run_cmd([stage0_bin, "build", "-t", "aarch64", "-o", out_bin, src], env, timeout, ROOT)
+    # Compile and run whenever at least one compiler accepts (exposes one-sided soundness escapes too!)
+    if s0_rc == 0 or sh_rc == 0:
+        if s0_rc == 0 and sh_rc == 0:
+            runner_lbl = "aarch64"
+            out_bin = os.path.join(sub, "prog_a64")
+            build_cmd = [selfhost_bin, "build", "-t", "aarch64", "-o", out_bin, src]
+        elif s0_rc == 0:
+            runner_lbl = "native:s0"
+            out_bin = os.path.join(sub, "prog_s0")
+            build_cmd = [stage0_bin, "build", "-t", "native", "-O0", "-o", out_bin, src]
+        else:
+            runner_lbl = "aarch64:sh"
+            out_bin = os.path.join(sub, "prog_sh")
+            build_cmd = [selfhost_bin, "build", "-t", "aarch64", "-o", out_bin, src]
+        b_rc, b_out, b_err, b_to = _run_cmd(build_cmd, env, timeout, ROOT)
         a64_stdout: Optional[str] = None
         if b_to:
             outcome.findings.append(Finding(
                 case.seed, case.category, case.template, "BUILD_HANG", "P0_HANG",
-                f"[aarch64] build timed out after {timeout}s", "", case.code,
+                f"[{runner_lbl}] build timed out after {timeout}s", "", full_code,
             ))
         elif b_rc != 0:
             outcome.findings.append(Finding(
                 case.seed, case.category, case.template, "BUILD_FAIL_AFTER_CHECK", "P0_CRASH",
-                f"[aarch64] check passed but build failed ({_fmt_rc(b_rc or 0)})",
-                f"{b_out[:200]}\n{b_err[:400]}", case.code,
+                f"[{runner_lbl}] check passed but build failed ({_fmt_rc(b_rc or 0)})",
+                f"{b_out[:200]}\n{b_err[:400]}", full_code,
             ))
         else:
             outcome.ran_a64 = True
@@ -1425,15 +3227,17 @@ def evaluate_seed(
             except OSError:
                 pass
             a64_stdout = r_out.strip()
-            fnd = verify_runtime_output(case, "aarch64", r_rc, r_out, r_err, r_to)
+            fnd = verify_runtime_output(case, runner_lbl, r_rc, r_out, r_err, r_to)
             if fnd:
+                fnd.code = full_code
                 outcome.findings.append(fnd)
 
-        if run_interp and case.single_threaded:
+        if run_interp and case.single_threaded and s0_rc == 0 and sh_rc == 0:
             outcome.ran_interp = True
             i_rc, i_out, i_err, i_to = _run_cmd([stage0_bin, "run", "-t", "interp", src], env, timeout, sub)
             fnd_i = verify_runtime_output(case, "interp", i_rc, i_out, i_err, i_to)
             if fnd_i:
+                fnd_i.code = full_code
                 # Only record if not duplicate of exact same soundness finding on a64
                 if not any(f.kind == fnd_i.kind for f in outcome.findings):
                     outcome.findings.append(fnd_i)
@@ -1442,7 +3246,7 @@ def evaluate_seed(
                     outcome.findings.append(Finding(
                         case.seed, case.category, case.template, "BACKEND_DIFF", "P1_PARITY",
                         f"aarch64 vs interp output mismatch: a64={a64_stdout!r} vs interp={i_out.strip()!r}",
-                        "", case.code,
+                        "", full_code,
                     ))
 
     return outcome
@@ -1450,11 +3254,12 @@ def evaluate_seed(
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Independent randomized safety-property oracle for qq")
-    ap.add_argument("--seeds", type=int, default=24, help="Number of deterministic seeds to run (default 24, fast CI <=15s)")
+    ap.add_argument("--seeds", type=int, default=24, help="Number of deterministic seeds to run (default 24, fast CI <=10s)")
     ap.add_argument("--start-seed", type=int, default=0, help="Starting seed index (default 0)")
     ap.add_argument("--qq", default=DEFAULT_STAGE0, help=f"Stage 0 compiler binary (default {DEFAULT_STAGE0})")
     ap.add_argument("--selfhost", default=DEFAULT_SELFHOST, help=f"Selfhost compiler binary (default {DEFAULT_SELFHOST})")
     ap.add_argument("--category", choices=("all", *CATEGORIES), default="all")
+    ap.add_argument("--wave", choices=("all", "1", "2"), default="all", help="Template wave selection (default all)")
     ap.add_argument("--timeout", type=float, default=12.0, help="Per-subprocess timeout in seconds (default 12s)")
     ap.add_argument("-j", "--jobs", type=int, default=2, help="Parallel worker count (default 2)")
     ap.add_argument("--skip-interp", action="store_true", help="Skip interpreter differential execution")
@@ -1475,7 +3280,7 @@ def main(argv: list[str]) -> int:
     env = os.environ.copy()
     env["QQ_STD"] = os.path.abspath(env.get("QQ_STD", STD_DIR))
 
-    cases = [generate_case(args.start_seed + i, args.category) for i in range(args.seeds)]
+    cases = [generate_case(args.start_seed + i, args.category, args.wave) for i in range(args.seeds)]
     t0 = time.monotonic()
 
     outcomes: list[SeedOutcome] = []

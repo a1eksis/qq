@@ -3,14 +3,6 @@
 /// compacts, reopens & verifies deterministic CRC-32 checksum, cleans up `/tmp/qq_kv_demo.wal`,
 /// and reports 9-run median ops/sec (`put`, `batch_put`, `get`, `compact`, `reopen`).
 
-import std/bytes
-import std/fs
-import std/io
-import std/kv
-import std/os
-import std/str
-import std/vec
-
 const GOLDEN_CRC_1K word = 0x34060c0b
 
 type DemoErr = io | badmagic | corrupt | badkey | toolarge
@@ -59,17 +51,14 @@ run_demo(path str, n, lookups uint) (word, uint, uint)!DemoErr uses alloc io:
    if kidx < ks.len { if !db.del(ks[kidx])?: fail corrupt }
   wal_before = db.stats().wal_bytes; db.compact()?; wal_after = db.stats().wal_bytes
   if db.len() != n - half || db.stats().dead_bytes != 0 || wal_after >= wal_before: fail corrupt
-  db.close()
- if true:
-  db2 = kv.open_strict(path)?
-  if db2.len() != n - half || db2.stats().truncated_tail_bytes != 0: fail corrupt
-  out_ks = vec.new<str.Buf>(); db2.keys_with_prefix("key_", &out_ks)
-  if out_ks.len != n - half: fail corrupt
-  for i..out_ks.len:
-   if i >= out_ks.len: break
-   k = (&out_ks[i]).as_str()
-   crc = bytes.crc32(db2.get(k) ?? "", bytes.crc32(k, crc))
-  db2.close()
+ db2 = kv.open_strict(path)?
+ if db2.len() != n - half || db2.stats().truncated_tail_bytes != 0: fail corrupt
+ out_ks = vec.new<str.Buf>(); db2.keys_with_prefix("key_", &out_ks)
+ if out_ks.len != n - half: fail corrupt
+ for i..out_ks.len:
+  if i >= out_ks.len: break
+  k = (&out_ks[i]).as_str()
+  crc = bytes.crc32(db2.get(k) ?? "", bytes.crc32(k, crc))
  (crc, wal_before, wal_after)
 
 _bench_one(path str, ks, vs []str, t_put, t_batch, t_get, t_cmp, t_open *uint) uint!DemoErr uses alloc io:
@@ -80,7 +69,7 @@ _bench_one(path str, ks, vs []str, t_put, t_batch, t_get, t_cmp, t_open *uint) u
   db = kv.open(path)?
   t0 = os.now_ns()
   for i..n: db.put(ks[i], vs[i])?
-  *t_put = os.now_ns() - t0; db.close()
+  *t_put = os.now_ns() - t0
  _ = fs.remove(path)
  if true:
   db = kv.open(path)?
@@ -94,13 +83,12 @@ _bench_one(path str, ks, vs []str, t_put, t_batch, t_get, t_cmp, t_open *uint) u
   for i..del_n:
    kidx = i * 2
    if kidx < n: _ = db.del(ks[kidx])?
-  t2 = os.now_ns(); db.compact()?; *t_cmp = os.now_ns() - t2; db.close()
+  t2 = os.now_ns(); db.compact()?; *t_cmp = os.now_ns() - t2
  t3 = os.now_ns(); db2 = kv.open_strict(path)?; *t_open = os.now_ns() - t3
- sink += db2.len(); db2.close(); sink
+ sink += db2.len(); sink
 
 test "kv_demo end-to-end persistence, compaction, and checksum":
- pb = str.buf_new()
- pb.push("/tmp/qq_kv_test_demo_"); pb.push_u64(os.pid()); pb.push(".wal")
+ pb = f"/tmp/qq_kv_test_demo_{os.pid()}.wal"
  crc1, b1, a1 = run_demo(pb.as_str(), 100, 1000)?
  crc2, b2, a2 = run_demo(pb.as_str(), 100, 1000)?
  assert(crc1 == crc2 && b1 == b2 && a1 == a2 && a1 < b1 && !fs.exists(pb.as_str()))

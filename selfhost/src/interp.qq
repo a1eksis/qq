@@ -187,15 +187,12 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint) uses alloc mem io sync net
 
 push_pending(vm *Vm, eid, r uint) uses alloc mem io sync net:
  if vm.flow != FL_NONE: return
- cf = drop_plan.pending_cf(vm.sm, eid)
- if cf != NO:
-  ty = vm.sm.einfo[eid].ty; s = r
-  if is_scalar(vm.sm, ty) { s = sp_alloc(vm, vm.sm.ty_size(ty), vm.sm.ty_align(ty)); if vm.flow != FL_NONE { return }; wr_scalar(vm, s, ty, r) }
-  vm.clean.push(Cleanup{is_use=true s=s cfid=cf}); return
- dcf = drop_plan.discard_cf(vm.sm, eid); if dcf == NO: return
+ act=drop_plan.temp_action(vm.sm,eid)
+ if act==drop_plan.TEMP_NO_SKIP: return
  ty = vm.sm.einfo[eid].ty; msp = vm.sp; s = r
  if is_scalar(vm.sm, ty) { s = sp_alloc(vm, vm.sm.ty_size(ty), vm.sm.ty_align(ty)); if vm.flow != FL_NONE { return }; wr_scalar(vm, s, ty, r) }
- _call_drop(vm, dcf, s); vm.sp = msp
+ if (act&drop_plan.TEMP_DISCARD)==0: vm.clean.push(Cleanup{is_use=true s=s cfid=act&~drop_plan.TEMP_INDEX})
+ else { _call_drop(vm,act&~drop_plan.TEMP_DISCARD,s); vm.sp=msp }
 
 _call_drop(vm *Vm, cfid, addr uint) uses alloc mem io sync net:
  if cfid == NO || vm.flow != FL_NONE: return
@@ -456,18 +453,20 @@ exec_match_val(vm *Vm, scrut, a_s, a_n, rslot, rty uint) uses alloc mem io sync 
   for j..ar.p_n { if pat_hit(vm, sa, sty, ar.p_s + j) { hit = j; break }; if vm.flow != FL_NONE: return }
   if hit == NO: continue
   b0 = vm.clean.len
-  fl = drop_plan.branch_act(vm.sm, drop_plan.BR_MATCH, arm_idx); if fl != NO: set_drop_flag(vm, fl, 0)
-  if ar.p_n > 0:
-   pi0 = vm.sm.pinfo[ar.p_s]
-   if pi0.b_n > 0 && !pi0.is_const:
-    pih = vm.sm.pinfo[ar.p_s + hit]; en = vm.sm.enums[vm.sm.tys[sty].a]; vh = vm.sm.evars[en.v_s + pih.vid]
-    for bi..pi0.b_n:
-     pb = vm.sm.pbinds[pi0.b_s + bi]; if pb.var_id == NO: continue
-     bj = patterns.bind_index(vm.sm, ar.p_s, ar.p_s + hit, bi)
-     if bj != NO && bj < vh.f_n { fa = sa + vm.sm.vfields[vh.f_s + bj].off; la = loc_addr(vm, pb.var_id); if is_scalar(vm.sm, pb.ty) { sv = rd_scalar(vm, fa, pb.ty); wr_scalar(vm, la, pb.ty, sv) } else: mem_copy(vm, la, fa, vm.sm.ty_size(pb.ty)) }
-     push_imp(vm, pb.var_id, true)
-    ms, mn = drop_plan.match_drops_of(vm.sm, arm_idx)
-    for k..mn { ud = vm.sm.drops.unp_drops[ms + k]; if ud.cfid != NO && (ud.idx >> 16) == pih.vid { _call_drop(vm, ud.cfid, sa + vm.sm.vfields[vh.f_s + (ud.idx & 0xffff)].off) } }
+  set_drop_flag(vm,drop_plan.branch_act(vm.sm,drop_plan.BR_MATCH,arm_idx),0)
+  pi0 = vm.sm.pinfo[ar.p_s]
+  if pi0.b_n > 0 && !pi0.is_const:
+   pih = vm.sm.pinfo[ar.p_s + hit]; en = vm.sm.enums[vm.sm.tys[sty].a]; vh = vm.sm.evars[en.v_s + pih.vid]
+   for bi..pi0.b_n:
+    pb = vm.sm.pbinds[pi0.b_s + bi]; if pb.var_id == NO: continue
+    bj = patterns.bind_index(vm.sm, ar.p_s, ar.p_s + hit, bi)
+    if bj != NO && bj < vh.f_n { fa = sa + vm.sm.vfields[vh.f_s + bj].off; la = loc_addr(vm, pb.var_id); if is_scalar(vm.sm, pb.ty) { sv = rd_scalar(vm, fa, pb.ty); wr_scalar(vm, la, pb.ty, sv) } else: mem_copy(vm, la, fa, vm.sm.ty_size(pb.ty)) }
+    push_imp(vm, pb.var_id, true)
+  ms,mn=drop_plan.match_drops_of(vm.sm,arm_idx)
+  for k..mn:
+   ud=vm.sm.drops.unp_drops[ms+k]
+   if ud.cfid!=NO && (ud.idx==NO || (ud.idx>>16)==vm.sm.pinfo[ar.p_s+hit].vid):
+    _call_drop(vm,ud.cfid,sa+drop_plan.match_offset(vm.sm,sty,ud.idx))
   exec_block_val(vm, ar.b_s, ar.b_n, rslot, rty, b0); return
 
 eval_closure(vm *Vm, ei tys.ExprInfo, dst uint) uint uses alloc mem:

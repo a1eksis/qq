@@ -451,10 +451,9 @@ pub fn compile_c_to_bin(c_src: &str, out_path: &Path, opt: &str) -> Result<(), S
     let _ = std::fs::remove_file(out_path);
     let opt_flag = format!("-O{opt}");
     let mut args = vec![
-        "-std=c11", &opt_flag, "-fno-strict-aliasing", "-Wno-unused-label",
+        "-std=c11", &opt_flag, "-fno-strict-aliasing", "-ffp-contract=off", "-Wno-unused-label",
         "-Wno-unused-variable", "-Wno-unused-function", "-Wno-incompatible-pointer-types",
     ];
-    if matches!(opt, "2" | "3") { args.push("-ffp-contract=fast"); }
     #[cfg(target_os = "linux")] args.push("-pthread");
     #[cfg(target_os = "macos")] args.push("-Wl,-reproducible");
     #[cfg(target_os = "macos")]

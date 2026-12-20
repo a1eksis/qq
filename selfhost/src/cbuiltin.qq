@@ -4,19 +4,20 @@ import ast.*; import cexpr.*; import tys.*
 _arity(fc *chk.FnCtx, ex *Expr, want uint):
  if fc.report && ex.ival != want: coll.arg_count(fc.sm.ctx,*ex,fc.sm.ctx.exprs[ex.a].s,want)
 
-_arg(fc *chk.FnCtx,id,exp uint) uint:
+_arg(fc *chk.FnCtx,id,exp uint,view bool=false) uint:
  t=check_expr(fc,id,exp)
  if exp!=NO && t!=exp:
+  if view && fstr.borrow_arg(fc,id): return T_STR
   a=fc.sm.ctx.exprs[id]
   _=ccall.check_iface_box(fc,id,t,exp,a.file,a.line,a.col)
  t
 
-_fixed(fc *chk.FnCtx,ex *Expr,ret uint,a uint=NO,b uint=NO,c uint=NO,d uint=NO) uint:
+_fixed(fc *chk.FnCtx,ex *Expr,ret uint,a uint=NO,b uint=NO,c uint=NO,d uint=NO,view bool=false) uint:
  n=if d!=NO: 4 elif c!=NO: 3 elif b!=NO: 2 elif a!=NO: 1 else: 0
  _arity(fc,ex,n)
  for i..ex.ival:
   expected=if i==0: a elif i==1: b elif i==2: c elif i==3: d else: NO
-  _=_arg(fc,fc.sm.ctx.cargs[ex.d+i].val,expected)
+  _=_arg(fc,fc.sm.ctx.cargs[ex.d+i].val,expected,view)
  ret
 
 _mem(fc *chk.FnCtx,ex *Expr,bid uint) uint:
@@ -124,7 +125,7 @@ check(fc *chk.FnCtx,id uint,ex *Expr,bid,cty uint) uint uses alloc mem io:
  if bid in BI_LOAD,BI_STORE,BI_MEMZERO,BI_MEMCPY: return _mem(fc,ex,bid)
  if bid==BI_ALLOC: return _fixed(fc,ex,sm.mk_ptr(false,T_U8),T_U64)
  if bid==BI_REALLOC || bid==BI_FREE: return _heap(fc,ex,bid==BI_REALLOC)
- if bid==BI_PUTS || bid==BI_EPUTS: return _fixed(fc,ex,T_VOID,T_STR)
+ if bid==BI_PUTS || bid==BI_EPUTS: return _fixed(fc,ex,T_VOID,T_STR,view=true)
  if bid==BI_PRINT_U || bid==BI_EXIT: return _fixed(fc,ex,T_VOID,T_U64)
  if bid==BI_PRINT_I: return _fixed(fc,ex,T_VOID,T_I64)
  if bid==BI_PRINT_F: return _fixed(fc,ex,T_VOID,T_F64)

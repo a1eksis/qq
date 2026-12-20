@@ -287,10 +287,31 @@ f(b bool) """ + ty + """ uses alloc panic:
             ("mutation", "bool", "err:E130",
              "for h in th { if h.bad: return false\n  if b: th.reserve(256) }", "true"),
             ("continue", "bool", "err:E130", "for h in th { defer th.reserve(256); continue }", "true"),
-            ("view", "str", "err:E130", "for h in th: if h.bad: return h.name", '""'),
+            ("view", "str", "pass", "for h in th: if h.bad: return h.name", '""'),
             ("address", "*Hdr", "err:E122", "for h in th: if h.bad: return &th[0]", "&th[0]"),
         )
     ],
+    # A row copies the descriptor. Only the owner of its bytes must survive.
+    Case("w127_iter_local_bytes", "temporal", "check", "err:E122", _TABLE + """
+f() str uses alloc:
+ use b=str.buf_new()
+ b.push("ok")
+ use th=vec.new<Row>()
+ th.push(Row{b.as_str()})
+ for h in th: return h.text
+ ""
+""", selfhost_strict=True),
+    Case("w127_iter_caller_bytes", "temporal", "run", "pass", _TABLE + """
+first(s str) str uses alloc:
+ use th=vec.new<Row>()
+ th.push(Row{s})
+ for h in th: return h.text
+ ""
+main() uses alloc:
+ b=str.buf_new()
+ b.push("kept")
+ assert(first(b.as_str())=="kept" && first("ok")=="ok")
+""", selfhost_strict=True),
     *[
         Case("owner_pointer_field_" + name, "temporal", "check", expected,
              _TABLE + """struct Pair: a,b *Table

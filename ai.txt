@@ -1,4 +1,4 @@
-# qq v0.7.8 Agent Bootstrap
+# qq v0.7.9 Agent Bootstrap
 Statically typed, no-GC, lifetime-free systems lang. 1 file=1 mod; pub default, _name priv; peer/std auto-resolve; Vec/Buf preloaded.
 
 ## Syntax & Types
@@ -6,16 +6,16 @@ Types: byte half word uint(u8..u64 default) i8 i16 i32 int f32 f64 bool void str
 Bindings: x=e (x T=e); mut g=0 global; MAX=255 / DATA="hi" (str const, DATA.len) / const K byte[_]=[1,2]; defaults f(x,k=3) uint: x*k; grouped slice params f(a,b []uint).
 Decls: struct Pt: x,y int; packed struct H: a half; enum E: a b(int); iface W: write(s str) int uses io (16B {data,vtbl}, structural, &x coerces). Box<Pair<uint,int>> ok. Flat col-0 methods (fields bare, self *T): Pt.d2() int: x*x+y*y.
 Reflection: T.name T.kind T.field_count T.variant_count T.is_int T.is_float T.is_signed T.is_pointer T.size T.align T.has_close; for i,f in T.fields: f.name/offset/index/size/type/get(v)/ptr(v) + comptime if/match pruning.
-Literals: Pt{1,2}; Pt{=y x} (stays on after =f: Resp{status=s =raw}); named f(b=g() a=h()) L-to-R. 1_000 0xff 0b10 0o755 3.14 'a' "\x7f" r"raw" f"{x:x} {y:.2}" (:x :X :b :o :0Nd :Nd :.Nf); b.push(f"k={v}") in-place.
-Control: 1-sp indent after : or { a; b } (no : before {). if c: a elif d: b else: e; if x=opt:; while opt as x:; for i..n, _..n, i in a..b/a..=b, x in s, i,x in s if c. match x: _, true/false (exhaustive), -1, a..=b, chars, strs, .V/E.V(a,b), OR a|b (same binds), _: {}.
+Literals: Pt{1,2}; Pt{=y x} (stays on after =f: Resp{status=s =raw}); named f(b=g() a=h()) L-to-R. 1_000 0xff 0b10 0o755 3.14 'a' "\x7f" r"raw" f"{x:x} {y:.2}" (:x :X :b :o :0Nd :Nd :.Nf); b.push(f"k={v}") in-place. puts(f"{v}") borrows through the call.
+Control: = or := can end a line before one indented expression. 1-sp indent after : or { a; b } (no : before {). if c: a elif d: b else: e; if x=opt:; while opt as x:; for i..n, _..n, i in a..b/a..=b, x in s, i,x in s if c. match x: _, true/false (exhaustive), -1, a..=b, chars, strs, .V/E.V(a,b), OR a|b (same binds), _: {}.
 Optionals & errors: opt==none/opt!=none (outer tag), opt ?? v; x=opt else return v/break/continue/tag/trap()/{...}; opt? in ?R; guard cond else tag/{...; return}. type E=a|b, E-b, !a|b or !f(), fail a; handle ?, catch {a:0 _:1}, !a: 0, _=f().
-Effects & M3b: uses mem alloc io net mmio panic sync (pub pure, _ infers, test all). trust{...} masks mem; trust arena{...} arena views (alloc). Contextual req ens(ret) inv. Owning locals/params/binds, pending rvalues send(mk(),read()?), discarded mk()/_=mk() drop LIFO on exit (use opt; void T.close() overrides structural drop).
+Effects & M3b: uses mem alloc io net mmio panic sync (pub pure, _ infers, test all). trust{...} masks mem; trust arena{...} arena views (alloc). Contextual req ens(ret) inv. Owners drop LIFO on exit, pending args on early exit (send(mk(),read()?)), discarded mk() after use. void T.close() overrides structural drop. x.buf=next()? drops old on success. E123 through *p? Return owner to caller.
 Ops & numbers: wrapping +-*, trapping /%, masked <<>>, lo<=x<=hi, x in 1,2, s?[i]->?T, s[a..b] s[a..=b], max= min= ??=. Untyped int literals/const narrow in range & promote to f32/f64 if exact; f32->f64; float->bool nonzero (NaN true); bool/enum->float numeric.
 
 ## Top 10 Traps
 1. : a; b fails E017; use { a; b } (no :) or indent.
 2. E116 for mixed int/float or unproven narrowing. For x uint, b byte=x&255, b=x>>56 or b=x%256 fit. Use as to truncate.
-3. Avoid E132 with disjoint constant ranges or f(a[..m],a[m..]) on one scalar array/slice. Use a local uint m and a direct non-retaining pair.
+3. Avoid E132 with disjoint constant ranges or f(a[..m],a[m..]) on one scalar array/slice. Use a local uint m and a direct non-retaining pair. Pass distinct inline arrays directly, e.g. f(r.a[..],r.b[..]).
 4. mem whitelist (E105/E116): *p safe; p+1 p[i] .ptr load/store int->*T/Enum str->bytes need mem/trust.
 5. Zero-import std/peers: str.buf_new() vec.new<uint>() auto-resolve; _name priv (E113).
 6. Grouped types apply left: f(a,b *T) types BOTH *T; f(a,b) defaults BOTH uint.
@@ -41,14 +41,15 @@ main() uses io alloc: print_u(run("42")!bad: 0)
 
 ## Agent CLI
 Check: qq c [--json --warn-leaks] F; --fix --dry-run --json/--atomic (E104/105/112).
+Find public std signatures via qq find Buf.push --json (word prefixes, all terms, top 5).
 Inspect via qq explain E130 [--json] (offline), s(sigs) m(map) x Name -b 512(byte cap) impact T.m --tests --json.
 Test with qq t or d(diff vs interp), -k S or --affected Name (one root, keeps possible indirect callers). Also v, safety --json, cost --json.
-Serve: qq serve [files] (JSON lines: c s x Name [-b N] safety cost refs Name [--count] impact Name [--tests] [--count], <=4096B, EOF exits).
+qq serve [files] (one request per line, JSON reply, <=4096B, EOF exits). Send c | s | x Name [-b N] | safety | cost | refs Name [--count] | impact Name [--tests] [--count] | find TERMS...
 Build: qq build -t aarch64(-linux|-raw) x86_64-(linux|windows|raw) riscv64-(linux|raw) riscv32-raw wasm32 web c11 native [-O0..3 --release --unchecked --freestanding --stack-limit N] F (bounds ON in --release).
 
 ## Stdlib (54 mods, mod.sym; *=0 trust)
 aead*: ChaCha20 XChaCha20-Poly1305
-async: Runtime Step Waker timers
+async*: Runtime Step Waker timers
 bytes: LE/BE fill reverse crc32 Writer
 cli*: parse Args has get get_u64
 crypto: SHA256 HMAC HKDF B64 hex ct_eq
@@ -96,7 +97,7 @@ tls_net*: PQ TLS1.3+Ed25519 TlsStream over TCP
 toml*: TOML 1.0 Doc Item
 ui*: 0-alloc immediate UI + reflected Ui.edit<T>
 url*: Url parse parse_target encode normalize_path query
-vec: Vec<T> new push pop at retain sort_by
+vec: Vec<T> new zeros<uint>(n) push pop at retain sort_by
 web: -t web DOM Events typed state WebGPU/Canvas2D blit_rgba
 window: pure-QQ macOS AppKit NSWindow+CAMetalLayer+NSEvent+clipboard+present/present_rgba (QQ_WINDOW_HEADLESS=1)
 ws*: RFC6455 WebSocket SHA1 handshake frames

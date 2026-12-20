@@ -34,6 +34,7 @@ class TortureCase:
     timeout_s: float = 10.0
     expected_severity: str = "P1_CORRUPTION"
     skip_interp: bool = False  # True for heavy loops that are slow in interp
+    wave: int = 1
 
 
 @dataclass
@@ -1700,6 +1701,1467 @@ main() uses alloc io:
     ]
 
 
+# =============================================================================
+# Wave 2 — Group 8: std/http, std/http_wire, std/net, std/tls_net, std/async
+# =============================================================================
+
+def cases_http_net() -> List[TortureCase]:
+    return [
+        TortureCase(
+            group="http_net",
+            name="http_smuggling_chunked_crlf_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P0_SECURITY",
+            code="""import std/http
+import std/http_wire
+import std/str
+
+try_resp(s str, lim uint) bool uses alloc:
+ b = str.buf_new(); b.push(s)
+ r = http.parse_resp_buf(b, lim) !_: return false
+ r.close()
+ true
+
+try_req(s str, lim uint) bool uses alloc:
+ b = str.buf_new(); b.push(s)
+ r = http.parse_req_buf(b, lim) !_: return false
+ r.close()
+ true
+
+try_client_req(method, host str, port uint, path, eh, body str) uint uses alloc io net:
+ r = http.request(method, host, port, path, eh, body, 64) !badhttp: return 1 !_: return 2
+ r.close()
+ 0
+
+main() uses alloc io net:
+ use out = str.buf_new()
+
+ // 1) Smuggling: duplicate Content-Length (matching & conflicting), CL + TE (both orders),
+ //    negative/overflow/non-decimal CL, malformed/overflow/negative chunk sizes,
+ //    missing CRLF after chunk, trailing garbage, obs-fold, whitespace before colon,
+ //    bare LF, empty input, HTTP/1.0 + TE:chunked, bad chunk extensions.
+ bad_resps = [
+  "",
+  "HTTP/1.1 200 OK\\n\\n",
+  "HTTP/1.1 200 OK\\r\\nContent-Length: 1\\r\\nContent-Length: 1\\r\\n\\r\\na",
+  "HTTP/1.1 200 OK\\r\\nContent-Length: 1\\r\\nContent-Length: 2\\r\\n\\r\\na",
+  "HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\nContent-Length: 0\\r\\n\\r\\n0\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nContent-Length: -1\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nContent-Length: +1\\r\\n\\r\\na",
+  "HTTP/1.1 200 OK\\r\\nContent-Length: 18446744073709551616\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nContent-Length: 1a\\r\\n\\r\\na",
+  "HTTP/1.1 200 OK\\r\\nContent-Length: 1, 1\\r\\n\\r\\na",
+  "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n-1\\r\\na\\r\\n0\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n+1\\r\\na\\r\\n0\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n10000000000000000\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n1\\r\\na0\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n1\\r\\na\\n0\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0;x=\\"open\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n5 extra\\r\\nhello\\r\\n0\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\nSMUGGLED",
+  "HTTP/1.1 200 OK\\r\\nX-Fold: a\\r\\n cont\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nBad : 1\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\n: emptyname\\r\\n\\r\\n",
+  "HTTP/1.0 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nX-Nul: a\\x00b\\r\\n\\r\\n",
+  "HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\n\\r\\nhi"
+ ]
+ for br in bad_resps:
+  if try_resp(br, 4096): out.push("http_accepted_bad_resp;")
+
+ bad_reqs = [
+  "",
+  "GET / HTTP/1.1\\r\\n\\r\\n",
+  "GET / HTTP/1.1\\r\\nHost: a\\r\\nHost: b\\r\\n\\r\\n",
+  "POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 1\\r\\nContent-Length: 1\\r\\n\\r\\na",
+  "POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 1\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+  "POST / HTTP/1.0\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+  "GET /a\\r\\nEvil: 1 HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n",
+  "GET / HTTP/1.1\\nHost: a\\n\\n",
+  "G ET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n"
+ ]
+ for bq in bad_reqs:
+  if try_req(bq, 4096): out.push("http_accepted_bad_req;")
+
+ // 2) Huge unterminated header > 64 KiB must fail cleanly
+ use huge_hdr = str.buf_with_cap(70000)
+ huge_hdr.push("HTTP/1.1 200 OK\\r\\nX-Big: ")
+ for _..66000: huge_hdr.push_byte('a')
+ huge_hdr.push("\\r\\n\\r\\n")
+ if try_resp(huge_hdr.as_str(), 4096): out.push("http_accepted_66k_hdr;")
+
+ // 3) Large chunked body (compaction overlap > chunk header size: 512B + 300B)
+ use big_body = str.repeat("0123456789abcdef", 32)
+ ch_wire = str.buf_new()
+ ch_wire.push("HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n200;ext=\\"a\\\\\\"b\\"\\r\\n")
+ ch_wire.push(big_body.as_str())
+ ch_wire.push("\\r\\n10\\r\\n0123456789abcdef\\r\\n0\\r\\nX-Trail: ok\\r\\n\\r\\n")
+ cr = http.parse_resp_buf(ch_wire, 4096) !_: { out.push("http_chunk_512_fail;"); http.Resp{} }
+ if cr.status == 200:
+  if cr.body().len != 528 || !str.starts_with(cr.body(), big_body.as_str()) || !str.ends_with(cr.body(), "0123456789abcdef"):
+   out.push("http_chunk_512_corrupt;")
+ cr.close()
+
+ // 4) HTTP/1.0 close-delimited body (no CL, no TE)
+ b10 = str.buf_new(); b10.push("HTTP/1.0 200 OK\\r\\n\\r\\nclose-body")
+ r10 = http.parse_resp_buf(b10, 64) !_: { out.push("http10_close_fail;"); http.Resp{} }
+ if r10.status == 200 && r10.body() != "close-body": out.push("http10_close_body;")
+ r10.close()
+
+ // 5) Outbound header/method/path/host CRLF & NUL injection must fail badhttp before any socket I/O
+ if try_client_req("GET", "127.0.0.1", 80, "/\\r\\nEvil: 1", "", "") != 1: out.push("http_req_path_crlf;")
+ if try_client_req("GET\\r\\nX: 1", "127.0.0.1", 80, "/", "", "") != 1: out.push("http_req_method_crlf;")
+ if try_client_req("GET", "evil\\r\\nX: 1", 80, "/", "", "") != 1: out.push("http_req_host_crlf;")
+ if try_client_req("GET", "127.0.0.1", 80, "/", "X-A: 1\\r\\nEvil: 2\\nBad: 3", "") != 1: out.push("http_req_hdr_lf;")
+ if try_client_req("GET", "127.0.0.1", 80, "/", "X-A: a\\x00b\\r\\n", "") != 1: out.push("http_req_hdr_nul;")
+ if try_client_req("GET", "127.0.0.1", 0, "/", "", "") != 1: out.push("http_req_port0;")
+ if try_client_req("GET", "127.0.0.1", 65536, "/", "", "") != 1: out.push("http_req_port65536;")
+
+ // 6) Direct http_wire adversarial checks
+ if http_wire.decimal("") != none || http_wire.decimal("18446744073709551616") != none || http_wire.decimal("-0") != none:
+  out.push("wire_decimal;")
+ if http_wire.chunk_size("10000000000000000", 0, 17) != none || http_wire.chunk_size("5", 0, 2) != none:
+  out.push("wire_chunk_size;")
+ if http_wire.token("ok", 0, 3) != none || http_wire.value_end("a\\nb", 0, 3) != none:
+  out.push("wire_token_val;")
+ bad_flag = false
+ if http_wire.crlf("abc\\ndef", 0, 7, &bad_flag) != none || !bad_flag: out.push("wire_crlf_lf;")
+ bad_flag = false
+ if http_wire.crlf("abc\\rX", 0, 5, &bad_flag) != none || !bad_flag: out.push("wire_crlf_crx;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="http_net",
+            name="net_tls_net_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            skip_interp=True,
+            expected_severity="P1_CRYPTO_WIRE",
+            code="""import std/net
+import std/tls_net
+import std/tls13
+import std/ed25519
+import std/str
+
+bad_listen(h str, p uint) bool uses io net:
+ l = net.listen(h, p) !net: return true
+ l.close()
+ false
+
+bad_conn(h str, p uint) bool uses io net:
+ c = net.connect(h, p) !net: return true
+ c.close()
+ false
+
+main() uses alloc io mem net:
+ use out = str.buf_new()
+ // 1) net argument validation & closed-handle safety
+ if !bad_listen("127.0.0.1\\x00x", 0) || !bad_listen("127.0.0.1", 65536): out.push("net_bad_listen;")
+ if !bad_conn("", 80) || !bad_conn("127.0.0.1\\x00x", 80) || !bad_conn("127.0.0.1", 0) || !bad_conn("127.0.0.1", 65536):
+  out.push("net_bad_conn;")
+ sc = net.TcpStream{fd=-1}; lc = net.TcpListener{fd=-1}
+ if sc.poll_read(0): out.push("net_closed_poll;")
+ buf byte[8]
+ r_ok = true; _ = sc.read_into(buf[..]) !net { r_ok = false; 0 }
+ if r_ok: out.push("net_closed_read;")
+ w_ok = true; _ = sc.write_str("hi") !net { w_ok = false; 0 }
+ if w_ok: out.push("net_closed_write;")
+ a_ok = true; _a = lc.accept() !net { a_ok = false; net.TcpStream{fd=-1} }
+ if a_ok: out.push("net_closed_accept;")
+ use pl = net.poller()
+ if (pl.wait(0) !_: 99) != 0 || pl.revents(0) != 0 || pl.revents(999) != 0: out.push("net_empty_poller;")
+
+ // 2) tls_net cert_verify_input badlen & closed TlsStream
+ h31 byte[31]; cv_out byte[130]
+ cvi_ok = true; tls_net.cert_verify_input(h31[..] as str, cv_out[..]) !badlen: cvi_ok = false
+ if cvi_ok: out.push("tls_net_cvi_short;")
+ use cts = tls_net.TlsStream{conn=net.TcpStream{fd=-1} closed=true}
+ tw_ok = true; cts.write_all("x") catch { closed: tw_ok = false _: {} }
+ use rb = str.buf_new()
+ tr_ok = true; _ = cts.read_record(&rb) catch { closed: { tr_ok = false; 0 } _: 0 }
+ if tw_ok || tr_ok: out.push("tls_net_closed_ops;")
+
+ // 3) Real loopback PQ TLS 1.3 auth + wrong pinned key + downgrade rejection
+ use ln = net.listen("127.0.0.1", 0) !_: { puts("BUG:listen"); return }
+ port = ln.port() !_: { puts("BUG:port"); return }
+ seed byte[32]; pk byte[32]
+ ed25519.keygen(seed[..], pk[..]) !_: { puts("BUG:keygen"); return }
+
+ c1 = net.connect("127.0.0.1", port) !_: { puts("BUG:c1"); return }
+ s1 = ln.accept() !_: { c1.close(); puts("BUG:s1"); return }
+ use ch1 = tls_net.client_start(&c1, "pq.local", tls13.GROUP_X25519_MLKEM768) !_: { c1.close(); s1.close(); puts("BUG:ch1"); return }
+ use sh1 = tls_net.server_start(&s1, seed[..] as str, pk[..] as str, tls13.GROUP_X25519_MLKEM768) !_: { c1.close(); s1.close(); puts("BUG:sh1"); return }
+ cli1 = tls_net.client_finish(c1, &ch1, pk[..] as str) !_: { s1.close(); puts("BUG:cf1"); return }
+ srv1 = tls_net.server_finish(s1, &sh1) !_: { puts("BUG:sf1"); return }
+ cli1.write_all("pq-hello") !_: { out.push("tls_net_write;") }
+ rb.clear()
+ rn = srv1.read_record(&rb) !_: 0
+ if rn != 8 || rb.as_str() != "pq-hello": out.push("tls_net_echo;")
+ srv1.shutdown()
+ if (cli1.read_record(&rb) !_: 99) != 0 || !cli1.peer_eof: out.push("tls_net_eof;")
+ cli1.shutdown()
+
+ // Wrong pinned pubkey must fail badcert
+ bad_pk byte[32]; for i..32: bad_pk[i] = pk[i]
+ bad_pk[0] ^= 1
+ c2 = net.connect("127.0.0.1", port) !_: return
+ s2 = ln.accept() !_: { c2.close(); return }
+ use ch2 = tls_net.client_start(&c2, "bad.local", tls13.GROUP_X25519) !_: { c2.close(); s2.close(); return }
+ use _sh2 = tls_net.server_start(&s2, seed[..] as str, pk[..] as str, tls13.GROUP_X25519) !_: { c2.close(); s2.close(); return }
+ rej = false
+ use _t2 = tls_net.client_finish(c2, &ch2, bad_pk[..] as str) catch {
+  badcert: { rej = true; tls_net.TlsStream{conn=net.TcpStream{fd=-1} closed=true} }
+  _: tls_net.TlsStream{conn=net.TcpStream{fd=-1} closed=true}
+ }
+ s2.close()
+ if !rej: out.push("tls_net_accepted_wrong_pk;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="http_net",
+            name="async_reactor_edge_cases_w2",
+            wave=2,
+            single_threaded=True,
+            skip_interp=True,
+            expected_severity="P0_HANG_DEADLOCK",
+            code="""import std/async
+import std/net
+import std/str
+
+struct SpawnCtx:
+ rt *async.Runtime
+ log_mask *uint
+ step uint
+
+child_poll(raw uint) async.Step uses mem:
+ p = raw as *uint
+ *p = (*p) * 10 + 2
+ async.done()
+
+parent_poll(raw uint) async.Step uses alloc mem:
+ c = raw as *SpawnCtx
+ c.step++
+ if c.step == 1:
+  *(c.log_mask) = (*(c.log_mask)) * 10 + 1
+  _ = c.rt.spawn(child_poll, c.log_mask as uint)
+  return async.ready()
+ *(c.log_mask) = (*(c.log_mask)) * 10 + 3
+ async.done()
+
+bad_state_poll(raw uint) async.Step uses mem:
+ p = raw as *uint
+ *p += 1
+ if *p == 1: async.Step{state=99 fd=-1}
+ elif *p == 2: async.wait_read(-1)
+ else: async.Step{state=async.PENDING_IO fd=0 events=net.POLL_ERR}
+
+timer0_poll(raw uint) async.Step uses io mem:
+ p = raw as *uint
+ *p += 1
+ if *p == 1: async.wait_ns(0)
+ else: async.done()
+
+main() uses alloc io mem net sync:
+ use out = str.buf_new()
+ use rt = async.runtime()
+ // 1) Empty poll (zero tasks) must return immediately
+ rt.run() !_: { out.push("async_empty_err;") }
+ if rt.active_count() != 0: out.push("async_empty_active;")
+
+ // 2) Nested spawn + completion ordering
+ log_m = 0
+ sctx = SpawnCtx{rt=&rt log_mask=&log_m}
+ trust { _ = rt.spawn(parent_poll, (&sctx) as uint) }
+ rt.run() !_: { out.push("async_nested_err;") }
+ // Turn 1: parent runs (1), spawns child; Turn 2: parent finishes (3), child runs (2) -> 132
+ if log_m != 132 || rt.active_count() != 0: out.push("async_order_mismatch;")
+
+ // 3) Invalid states & invalid FDs must cleanly become DONE (no hang/error)
+ bh = 0
+ trust:
+  _ = rt.spawn(bad_state_poll, (&bh) as uint)
+  _ = rt.spawn(bad_state_poll, (&bh) as uint)
+  _ = rt.spawn(bad_state_poll, (&bh) as uint)
+ rt.run() !_: { out.push("async_bad_state_err;") }
+ if bh != 3 || rt.active_count() != 0: out.push("async_bad_state_cnt;")
+
+ // 4) Cancel OOB / already-done + wait_ns(0) + wait_ns(UMAX) saturation
+ rt.cancel(0); rt.cancel(99999)
+ th = 0
+ trust { _ = rt.spawn(timer0_poll, (&th) as uint) }
+ rt.run() !_: { out.push("async_timer0_err;") }
+ if th != 2: out.push("async_timer0_hits;")
+ sat = async.wait_ns(0xffff_ffff_ffff_ffff)
+ if sat.state != async.PENDING_TIMER || sat.wake_ns != 0xffff_ffff_ffff_ffff: out.push("async_wait_sat;")
+
+ // 5) Waker closed-fd safety + wake/drain loop
+ use wc = async.Waker{rx=net.TcpStream{fd=-1} tx=net.TcpStream{fd=-1}}
+ if wc.wake(): out.push("async_closed_waker_ok;")
+ wc.drain()
+ use w = async.waker() !_: { out.push("async_waker_new;"); async.Waker{rx=net.TcpStream{fd=-1} tx=net.TcpStream{fd=-1}} }
+ if w.fd() >= 0:
+  for _..10: _ = w.wake()
+  w.drain()
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+    ]
+
+
+# =============================================================================
+# Wave 2 — Group 9: Text Formats (url, html, json/json_ext, toml, csv, regex_ext)
+# =============================================================================
+
+def cases_text_formats_w2() -> List[TortureCase]:
+    return [
+        TortureCase(
+            group="text_formats_w2",
+            name="url_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P0_SECURITY",
+            code="""import std/url
+import std/str
+
+try_parse(s str) bool:
+ _ = url.parse(s) !_: return false
+ true
+
+try_dec(s str) bool uses alloc:
+ b = url.decode(s) !_: return false
+ b.close()
+ true
+
+main() uses alloc io:
+ use out = str.buf_new()
+ // 1) Invalid % sequences, CRLF/NUL injection, missing ], userinfo confusion,
+ //    port 0/65536/overflow, empty scheme, ://, backslash
+ bads = [
+  "", "://", "://host", "ftp://host/", "http://", "https://", "http:///path",
+  "http://user:pass@host/", "http://@host/", "http://a@b@c/",
+  "http://ex/%", "http://ex/%A", "http://ex/%GG", "http://ex/%00",
+  "http://ex/?q=%", "http://ex/?q=%00", "http://ex/#%GG",
+  "http://ex\\r\\nEvil: 1/", "http://ex/a\\r\\nb", "http://ex/?a=1\\n", "http://ex/a\\x00b",
+  "http://[::1:8080/", "http://[]/", "http://[:::]", "http://[1::2::3]/",
+  "http://[::ffff:01.2.3.4]/", "http://[12345::1]/", "http://[::1]junk/",
+  "http://ex:0/", "http://ex:65536/", "http://ex:99999999999999999999/",
+  "http://ex:/", "http://ex:ab/", "http://ex:000080/"
+ ]
+ for b in bads:
+  if try_parse(b): out.push("url_accepted_bad;")
+
+ // 2) Valid boundaries: IPv6, port 1 & 65535, # before ?, ? before #, empty query
+ u1 = url.parse("http://[::1]:8080/a?b=1#c") !_: { out.push("url_ipv6_fail;"); url.Url{} }
+ if u1.host != "::1" || u1.port != 8080 || u1.path != "/a" || u1.query != "b=1": out.push("url_ipv6_fields;")
+ u2 = url.parse("https://ex.com:65535#frag?notq") !_: { out.push("url_65535_fail;"); url.Url{} }
+ if u2.port != 65535 || u2.path != "/" || u2.query != "": out.push("url_frag_before_q;")
+ u3 = url.parse("http://ex.com:1/?a=1#b?c=2") !_: { out.push("url_p1_fail;"); url.Url{} }
+ if u3.port != 1 || u3.query != "a=1": out.push("url_q_before_frag;")
+
+ // 3) Percent decode errors & full 256-byte roundtrip
+ for bd in ["%", "%A", "%GG", "abc%2", "abc%2g"]:
+  if try_dec(bd): out.push("url_dec_accepted_bad;")
+ all byte[256]; for i..256: all[i] = i as byte
+ use enc = url.encode(all[..] as str)
+ use dec = url.decode(enc.as_str()) !_: { out.push("url_rt_dec_fail;"); str.buf_new() }
+ if dec.as_str() != (all[..] as str): out.push("url_256_rt_mismatch;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="text_formats_w2",
+            name="html_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            skip_interp=True,
+            expected_severity="P0_HANG_DEADLOCK",
+            code="""import std/html
+import std/str
+
+main() uses alloc io:
+ use out = str.buf_new()
+ use scr = str.buf_new()
+
+ // 1) Unterminated tags/attrs/comments, bogus comments, script/style/title raw text, NUL bytes
+ cases = [
+  "", "<", "<div", "<a href=\\"abc", "<a href='abc", "<!--", "<!-- a --",
+  "<!foo>", "<!>", "<!-->", "<!--->", "<?xml version=\\"1.0\\"?>",
+  "<script><div></scriptx></script><p>ok</p>",
+  "<style><div></stylex></style><p>ok</p>",
+  "<div\\x00a=1>hi\\x00there</div>",
+  "</>"
+ ]
+ for s in cases:
+  pg = html.parse(s); pos = 0; steps = 0
+  while pg.next(&pos, &scr) as t:
+   steps++
+   _ = t.attr("href")
+   if steps > 64 { out.push("html_excess_steps;"); break }
+  if pos != s.len: out.push("html_did_not_reach_eof;")
+
+ // 2) Malformed/huge/overflow/zero/surrogate entities
+ ent_in = "&#99999999999999999;&#xFFFFFFFF;&#0;&#xD800;&#xDFFF;&#x110000;&nonexistent;&amp;&amp&&&#;&#x;&#12g;"
+ dec = html.decode(ent_in, &scr)
+ if !str.is_utf8(dec): out.push("html_ent_bad_utf8;")
+ if !str.contains(dec, "&nonexistent;"): out.push("html_ent_lost_unknown;")
+
+ // 3) Adversarial 8KB quadratic-blowup probes MUST each complete in < 100ms!
+ use b_lt = str.repeat("<", 8192)
+ use b_open = str.repeat("<a ", 2730)
+ use b_cmt = str.repeat("<!--", 2048)
+ use b_amp = str.repeat("&", 8192)
+ use b_ent = str.repeat("&#", 4096)
+ use b_attr = str.buf_with_cap(8300)
+ b_attr.push("<div ")
+ for _..2000: b_attr.push("a=1 ")
+ b_attr.push(">")
+
+ t0 = clock_ns()
+ for adv in [b_lt.as_str(), b_open.as_str(), b_cmt.as_str(), b_amp.as_str(), b_ent.as_str(), b_attr.as_str()]:
+  pg = html.parse(adv); pos = 0; scr.clear()
+  while pg.next(&pos, &scr) as t:
+   use it = html.attrs()
+   while t.next_attr(&it) as _a: _ = 0
+  _ = html.decode(adv, &scr)
+ elapsed_ms = (clock_ns() - t0) / 1_000_000
+ if elapsed_ms > 100:
+  out.push("html_quadratic_slow_ms="); out.push_u64(elapsed_ms); out.push(";")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="text_formats_w2",
+            name="json_ext_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P1_CORRUPTION",
+            code="""import std/json
+import std/json_ext as jx
+import std/math
+import std/str
+
+main() uses alloc io:
+ use out = str.buf_new()
+ // 1) Deep nesting (500 arrays & 500 objects) -> clean false, zero stack overflow
+ use da = str.buf_with_cap(1004)
+ for _..500: da.push_byte('[')
+ for _..500: da.push_byte(']')
+ if json.validate(da.as_str()): out.push("json_500_arr;")
+ use do_ = str.buf_with_cap(3010)
+ for _..500: do_.push("{\\"a\\":")
+ do_.push("1")
+ for _..500: do_.push_byte('}')
+ if json.validate(do_.as_str()): out.push("json_500_obj;")
+
+ // 2) Trailing garbage, leading zeros, unescaped controls, invalid UTF-8, lone surrogates, truncated escapes, empty
+ bads = [
+  "", "   ", "123abc", "{}{}", "[1] 2", "true false",
+  "01", "-01", "00", "+1", ".5", "1.", "1e", "1e+",
+  "\\"a\\x00b\\"", "\\"a\\nb\\"", "\\"a\\tb\\"", "\\"\\\\", "\\"\\\\u12\\"",
+  "\\"\\\\uD800\\"", "\\"\\\\uDC00\\"", "\\"\\\\uD800\\\\u0041\\"", "\\"\\\\uDFFF\\\\uD800\\"",
+  "\\"\\x80\\"", "\\"\\xc0\\xaf\\"", "\\"\\xed\\xa0\\x80\\"", "\\"\\xf4\\x90\\x80\\x80\\""
+ ]
+ for b in bads:
+  if json.validate(b): out.push("json_accepted_bad;")
+
+ // 3) Extreme exponents & NaN/Inf rollback in write_f64 / parse_f64
+ if jx.parse_f64_str("1e99999") != none || jx.parse_f64_str("-1e99999") != none: out.push("json_exp_ovf;")
+ if v = jx.parse_f64_str("1e-99999"):
+  if v != 0.0: out.push("json_exp_unf;")
+ else: out.push("json_exp_unf_none;")
+ use fb = str.buf_new(); fb.push("[")
+ if json.push_f64(&fb, math.nan()) || json.push_f64(&fb, math.inf()) || json.push_f64(&fb, -math.inf()):
+  out.push("json_pushed_nonfinite;")
+ if fb.as_str() != "[": out.push("json_nonfinite_mutated_buf;")
+
+ // 4) Escape roundtrip for all bytes 0..128 + UTF-8 multi-byte
+ all128 byte[128]; for i..128: all128[i] = i as byte
+ use enc = str.buf_new(); json.push_str(&enc, all128[..] as str)
+ if !json.validate(enc.as_str()): out.push("json_esc128_invalid;")
+ p = json.parser(enc.as_str()); use dec = str.buf_new()
+ if !p.parse_str(&dec) || dec.as_str() != (all128[..] as str): out.push("json_esc128_rt;")
+
+ // 5) Duplicate keys deterministic first-match + malformed tail check
+ if (json.obj_get("{\\"a\\":1,\\"a\\":2}", "a") ?? "") != "1": out.push("json_dup_key;")
+ if json.obj_get("{\\"a\\":1} trailing", "a") != none: out.push("json_obj_trailing;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="text_formats_w2",
+            name="toml_csv_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P1_CORRUPTION",
+            code="""import std/toml
+import std/csv
+import std/str
+import std/vec
+
+try_toml(s str) bool uses alloc:
+ d = toml.parse(s) !_: return false
+ d.close()
+ true
+
+try_csv(s str, delim byte = ',') bool uses alloc:
+ t = csv.parse_all(s, delim) !_: return false
+ t.close()
+ true
+
+main() uses alloc io:
+ use out = str.buf_new()
+ // 1) TOML adversarial: unterminated basic/literal/multiline, dup keys/tables,
+ //    invalid numbers, bare CR, NUL bytes, bad comments, deep nesting
+ bad_tomls = [
+  "k = \\"unterm", "k = 'unterm", "k = \\"\\"\\"multi", "k = '''multi",
+  "a = 1\\na = 2\\n", "[a]\\nx=1\\n[a]\\ny=2\\n", "a = { x = 1, x = 2 }",
+  "x = 1__2", "x = 0x", "x = 1_", "x = _1", "x = 01", "x = -01", "x = 1.",
+  "x = 9223372036854775808", "x = -9223372036854775809",
+  "k = 1\\r", "k = 1\\rk2 = 2\\n", "k = \\"a\\x00b\\"", "k = 'a\\x00b'",
+  "# comment\\x00\\nk = 1\\n", "# bad\\x7f\\nk = 1\\n"
+ ]
+ for bt in bad_tomls:
+  if try_toml(bt): out.push("toml_accepted_bad;")
+
+ // 1b) TOML RFC 3339 calendar date validation (Feb 29 non-leap, Feb 30, Apr 31)
+ if try_toml("d = 2025-02-29\\n") || try_toml("d = 2025-02-30\\n") || try_toml("d = 2025-04-31\\n"):
+  out.push("toml_accepted_invalid_calendar_date;")
+
+ // 2) CSV adversarial: unterminated quotes, unescaped quote mid-field, invalid delim,
+ //    empty input, single-column empty fields, roundtrip with commas/quotes/newlines/CR
+ bad_csvs = [
+  "\\"unterm", "a,\\"unterm", "a\\"b", " \\"a\\"", "\\"a\\"b", "\\"a\\"\\rx", "a,b\\"c\\n"
+ ]
+ for bc in bad_csvs:
+  if try_csv(bc): out.push("csv_accepted_bad;")
+ if try_csv("a", '"') || try_csv("a", '\\n') || try_csv("a", '\\r'): out.push("csv_bad_delim;")
+
+ use t_empty = csv.parse_all("") !_: { out.push("csv_empty;"); csv.Table{} }
+ if t_empty.rows() != 0: out.push("csv_empty_rows;")
+ use t_nl = csv.parse_all("\\n") !_: { out.push("csv_nl;"); csv.Table{} }
+ if t_nl.rows() != 1 || t_nl.row_len(0) != 1 || t_nl.get(0, 0) != "": out.push("csv_nl_cell;")
+ use t_crlf = csv.parse_all("a,b\\r\\nc,d\\r\\n") !_: { out.push("csv_crlf;"); csv.Table{} }
+ if t_crlf.rows() != 2 || t_crlf.get(0, 1) != "b" || t_crlf.get(1, 0) != "c": out.push("csv_crlf_cells;")
+
+ // Roundtrip with commas, quotes, newlines, CR, empty, and >64B long field
+ use long_f = str.repeat("abc,\\"def\\"\\n", 8)
+ use wbuf = str.buf_new()
+ csv.write_row(&wbuf, ["plain", "a,b", "c\\"d", "e\\nf", "g\\rh", "", long_f.as_str()])
+ csv.write_row(&wbuf, [""])
+ use rt = csv.parse_all(wbuf.as_str()) !_: { out.push("csv_rt_fail;"); csv.Table{} }
+ if rt.rows() != 2 || rt.row_len(0) != 7 || rt.get(0, 2) != "c\\"d" || rt.get(0, 3) != "e\\nf" || rt.get(0, 4) != "g\\rh" || rt.get(0, 6) != long_f.as_str() || rt.row_len(1) != 1 || rt.get(1, 0) != "":
+  out.push("csv_rt_mismatch;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="text_formats_w2",
+            name="regex_ext_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P1_CORRUPTION",
+            code="""import std/regex_ext as rx
+import std/str
+import std/vec
+
+main() uses alloc io:
+ use out = str.buf_new()
+ // 1) escape + glob backtracking killer
+ use esc = rx.escape("a+b*(c)?[d]{1,2}^$.|\\\\")
+ if esc.as_str() != "a\\\\+b\\\\*\\\\(c\\\\)\\\\?\\\\[d\\\\]\\\\{1,2\\\\}\\\\^\\\\$\\\\.\\\\|\\\\\\\\":
+  out.push("rx_escape;")
+ use ga = str.repeat("a", 500)
+ if rx.glob("*a*a*a*a*a*a*b", ga.as_str()) || !rx.glob("*a*a*", ga.as_str()):
+  out.push("rx_glob;")
+
+ // 2) scan_range boundaries: lo=0 (NUL), hi=127 (DEL), and invalid lo>hi or hi>=128
+ hay = "zzzzzzzz\\x00zzzzzzz\\x7f"
+ if rx.scan_range(hay, 0, 0, 31) != 8: out.push("rx_scan_range_lo0;")
+ if rx.scan_range(hay, 9, 127, 127) != 16: out.push("rx_scan_range_hi127;")
+ // Guard check on out-of-range lo/hi (>= 128) or inverted lo > hi
+ hay2 = "0123456789abcdef"
+ if rx.scan_range(hay2, 0, 'z', 'a') != hay2.len: out.push("rx_scan_range_inverted_matched;")
+ if rx.scan_range(hay2, 0, 200, 250) != hay2.len: out.push("rx_scan_range_highbyte_underflow;")
+
+ // 3) expand_rep edge cases ($$, $0, $9 OOB, trailing $)
+ use rb = str.buf_new()
+ slots uint[4] = [1, 4, 2, 3]
+ rx.expand_rep(&rb, "abcdef", "$$-$0-$1-$9-$", slots[..])
+ if rb.as_str() != "$-bcd-c--$": out.push("rx_expand_rep;")
+
+ // 4) verify_ops & pike_run on empty/invalid ops
+ use ops = vec.new<rx.Op>()
+ use cls = vec.new<uint>()
+ caps uint[2]
+ if rx.pike_run(&ops, &cls, "abc", 0, 2, caps[..]): out.push("rx_empty_ops_matched;")
+ ops.push(rx.Op{kind=rx.OP_JMP a=99})
+ if rx.verify_ops(&ops, 0): out.push("rx_verify_oob_jmp;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+    ]
+
+
+# =============================================================================
+# Wave 2 — Group 10: std/fs, std/path, std/time, std/os, std/io
+# =============================================================================
+
+def cases_fs_path_time() -> List[TortureCase]:
+    return [
+        TortureCase(
+            group="fs_path_time",
+            name="fs_path_os_io_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            skip_interp=True,
+            expected_severity="P1_CORRUPTION",
+            code="""import std/fs
+import std/path
+import std/os
+import std/io
+import std/str
+
+try_fs_open(p str) bool uses io:
+ f = fs.open(p) !open: return false
+ f.close()
+ true
+
+try_fs_excl(p str) bool uses io:
+ f = fs.create_excl(p) !open: return false
+ f.close()
+ true
+
+main() uses alloc io:
+ use out = str.buf_new()
+ // 1) std/path normalization & edge cases
+ use n_empty = path.norm(""); use n_root = path.norm("/"); use n_r3 = path.norm("///")
+ use n_dot = path.norm("."); use n_dd = path.norm(".."); use n_ab = path.norm("a/../b")
+ use n_esc = path.norm("../../etc/passwd"); use n_aesc = path.norm("/../../etc/passwd")
+ if n_empty.as_str() != "." || n_root.as_str() != "/" || n_r3.as_str() != "/" || n_dot.as_str() != "." || n_dd.as_str() != ".." || n_ab.as_str() != "b" || n_esc.as_str() != "../../etc/passwd" || n_aesc.as_str() != "/etc/passwd":
+  out.push("path_norm_basic;")
+
+ use j_abs = path.join("a/b", "/c/d"); use j_e1 = path.join("", "x"); use j_e2 = path.join("x", "")
+ use j3 = path.join3("a", "/b", "c")
+ if j_abs.as_str() != "/c/d" || j_e1.as_str() != "x" || j_e2.as_str() != "x" || j3.as_str() != "/b/c":
+  out.push("path_join;")
+
+ if path.ext(".gitignore") != "" || path.stem(".gitignore") != ".gitignore": out.push("path_dotfile;")
+ if path.ext("a.b.c") != ".c" || path.stem("a.b.c") != "a.b": out.push("path_multi_ext;")
+ if path.ext("foo.") != "." || path.stem("foo.") != "foo": out.push("path_trailing_dot;")
+ if path.dir("") != "." || path.dir("///") != "/" || path.base("///") != "/" || path.base("") != "": out.push("path_dir_base;")
+ if path.is_safe_rel("a\\x00b") || path.is_safe_rel("../../etc/passwd") || path.is_safe_rel("/a"): out.push("path_safe_rel;")
+
+ // 2) std/fs operations strictly inside sandbox dir
+ root = "{SANDBOX_DIR}"
+ fs.mkdir_all(root) !_: { puts("BUG:mkdir_sandbox"); return }
+ use missing = path.join(root, "does_not_exist.txt")
+ use sub = path.join(root, "subdir")
+ fs.mkdir_all(sub.as_str()) !_: { out.push("fs_mkdir_sub;") }
+
+ // Missing file operations must fail cleanly (never trap!)
+ if try_fs_open(missing.as_str()): out.push("fs_open_missing;")
+ m_rb = true; _mb = fs.read_buf(missing.as_str()) !_: { m_rb = false; str.buf_new() }
+ if m_rb: out.push("fs_read_missing;")
+ m_sz = true; _ = fs.size(missing.as_str()) !io { m_sz = false; 0 }
+ if m_sz: out.push("fs_size_missing;")
+ m_rm = true; fs.remove(missing.as_str()) !io: m_rm = false
+ if m_rm: out.push("fs_remove_missing;")
+
+ // Opening/reading/writing a directory as a file must fail cleanly (never trap!)
+ d_rb = true; _db = fs.read_buf(sub.as_str()) !_: { d_rb = false; str.buf_new() }
+ if d_rb: out.push("fs_read_dir_succeeded;")
+ d_wr = true; fs.write_all(sub.as_str(), "x") !_: d_wr = false
+ if d_wr: out.push("fs_write_dir_succeeded;")
+ d_wa = true; fs.write_atomic(sub.as_str(), "x") !_: d_wa = false
+ if d_wa: out.push("fs_write_atomic_dir_succeeded;")
+
+ // 0-byte read/write + atomic overwrite + create_excl collision
+ use f0 = path.join(root, "zero.bin")
+ fs.write_all(f0.as_str(), "") !_: { out.push("fs_write0;") }
+ use r0 = fs.read_buf(f0.as_str()) !_: { out.push("fs_read0;"); str.buf_new() }
+ if r0.len != 0: out.push("fs_read0_len;")
+ fs.write_atomic(f0.as_str(), "v1") !_: { out.push("fs_atomic1;") }
+ fs.write_atomic(f0.as_str(), "v2_longer") !_: { out.push("fs_atomic2;") }
+ use r2 = fs.read_buf(f0.as_str()) !_: { out.push("fs_read2;"); str.buf_new() }
+ if r2.as_str() != "v2_longer": out.push("fs_atomic_val;")
+ if try_fs_excl(f0.as_str()): out.push("fs_excl_overwrote;")
+
+ // NUL byte path & root remove_all refusal
+ use np = str.buf_new(); np.push(f0.as_str()); np.push_byte(0); np.push("x")
+ if fs.exists(np.as_str()): out.push("fs_nul_exists;")
+ ra_root = true; fs.remove_all("/") !io: ra_root = false
+ if ra_root: out.push("fs_rm_root;")
+
+ // 3) std/os & std/io guards
+ if os.env("") != none || os.env("PATH\\x00x") != none: out.push("os_env_nul;")
+ bad_av str[1] = ["/bin/echo\\x00bad"]
+ if os.exec(bad_av[..]) != -1 || os.exec(bad_av[..0]) != -1: out.push("os_exec_nul;")
+ if io.write_all_fd(-1, "x") || !io.write_all_fd(1, ""): out.push("io_fd_guard;")
+
+ _ = fs.remove_all(root) !_: _ = 0
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="fs_path_time",
+            name="time_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P1_CORRUPTION",
+            code="""import std/time
+import std/str
+
+try_rfc(s str) bool:
+ _ = time.parse_rfc3339(s) !_: return false
+ true
+
+try_unix(dt time.DateTime) bool:
+ _ = dt.to_unix_sec() !_: return false
+ true
+
+main() uses alloc io:
+ use out = str.buf_new()
+ // 1) Leap years: 1900 non-leap, 2000 leap, 2100 non-leap, 2400 leap, 0 leap
+ if time.is_leap_year(1900) || !time.is_leap_year(2000) || time.is_leap_year(2100) || !time.is_leap_year(2400) || !time.is_leap_year(0):
+  out.push("time_leap;")
+ if time.days_in_month(1900, 2) != 28 || time.days_in_month(2000, 2) != 29 || time.days_in_month(2100, 2) != 28 || time.days_in_month(2400, 2) != 29 || time.days_in_month(2024, 0) != 0 || time.days_in_month(2024, 13) != 0:
+  out.push("time_days_in_month;")
+
+ // 2) Invalid dates/times & malformed RFC 3339 strings
+ bads = [
+  "", "not-a-date", "2025-02-29T00:00:00Z", "2024-02-30T00:00:00Z", "2024-04-31T00:00:00Z",
+  "1900-02-29T00:00:00Z", "2100-02-29T00:00:00Z",
+  "2024-00-01T00:00:00Z", "2024-13-01T00:00:00Z", "2024-01-00T00:00:00Z", "2024-01-32T00:00:00Z",
+  "2024-01-01T24:00:00Z", "2024-01-01T00:60:00Z", "2024-01-01T23:59:60Z", "2024-01-01T23:59:61Z",
+  "2024-01-01T00:00:00+24:00", "2024-01-01T00:00:00-24:00", "2024-01-01T00:00:00+00:00:30",
+  "2024-01-01T00:00:00+00:60", "2024-01-01T00:00:00Z\\x00", "2024-01-01T00:00:00.Z"
+ ]
+ for b in bads:
+  if try_rfc(b): out.push("time_accepted_bad_rfc;")
+
+ // 3) Valid extreme offsets (+23:59, -23:59), negative/epoch-0/year-9999, i64::MIN/MAX roundtrip
+ use buf = str.buf_new()
+ dt_p = time.parse_rfc3339("2000-02-29T23:59:59.999999999+23:59") !_: { out.push("time_p2359;"); time.DateTime{} }
+ dt_p.fmt_rfc3339(&buf)
+ if buf.as_str() != "2000-02-29T23:59:59.999999999+23:59": out.push("time_p2359_fmt;")
+ buf.clear()
+ dt_m = time.parse_rfc3339("1969-12-31T00:01:00-23:59") !_: { out.push("time_m2359;"); time.DateTime{} }
+ if (dt_m.to_unix_sec() !_: 1) != 0: out.push("time_m2359_unix;")
+
+ imin = (0x8000_0000_0000_0000) as int; imax = (0x7fff_ffff_ffff_ffff) as int
+ for ts in [imin, -2208988800, -1, 0, 253402300799, imax]:
+  dt = time.from_unix_sec(ts)
+  back = dt.to_unix_sec() !_: { out.push("time_unix_rt_err;"); 0 }
+  if back != ts: out.push("time_unix_rt_val;")
+ if try_unix(time.DateTime{year=300_000_000_000 month=1 day=1}): out.push("time_unix_ovf;")
+
+ // 4) fmt_rfc3339 on malformed/extreme off_sec = i64::MIN must NOT trap on -off_sec!
+ bad_dt = time.DateTime{year=2024 month=1 day=1 hour=0 min=0 sec=0 off_sec=imin}
+ buf.clear()
+ bad_dt.fmt_rfc3339(&buf)
+ if buf.len == 0: out.push("time_fmt_imin_off_empty;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+    ]
+
+
+# =============================================================================
+# Wave 2 — Group 11: Crypto & Encodings (crypto, sha3, sha512, aead, x25519, pq, utf8)
+# =============================================================================
+
+def cases_crypto_encodings_w2() -> List[TortureCase]:
+    return [
+        TortureCase(
+            group="crypto_encodings_w2",
+            name="crypto_sha_hmac_hkdf_sha3_sha512_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P1_CRYPTO_WIRE",
+            code="""import std/crypto
+import std/sha3
+import std/sha512
+import std/str
+
+main() uses alloc io mem:
+ use out = str.buf_new()
+ // 1) SHA-256 empty + block boundaries 55/56/63/64/65/128 + 1-byte streaming parity
+ aa byte[128]; for i..128: aa[i] = 'a'
+ use h0 = crypto.sha256_hex_buf("")
+ if h0.as_str() != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855": out.push("sha256_empty;")
+ use h55 = crypto.sha256_hex_buf(aa[..55] as str)
+ use h56 = crypto.sha256_hex_buf(aa[..56] as str)
+ use h63 = crypto.sha256_hex_buf(aa[..63] as str)
+ use h64 = crypto.sha256_hex_buf(aa[..64] as str)
+ use h65 = crypto.sha256_hex_buf(aa[..65] as str)
+ if h55.as_str() != "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318": out.push("sha256_55;")
+ if h56.as_str() != "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a": out.push("sha256_56;")
+ if h63.as_str() != "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34": out.push("sha256_63;")
+ if h64.as_str() != "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb": out.push("sha256_64;")
+ if h65.as_str() != "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0": out.push("sha256_65;")
+ use h128 = crypto.sha256_hex_buf(aa[..] as str)
+ st = crypto.sha256_init()
+ trust:
+  for i..128: st.update((aa.ptr as uint + i) as const *byte, 1)
+  d128 byte[32]; st.finish(d128.ptr)
+  hx128 byte[64]; crypto.hex_encode(d128.ptr, 32, hx128.ptr)
+  if (hx128[..] as str) != h128.as_str(): out.push("sha256_128_stream;")
+
+ // 2) HMAC-SHA256 & HKDF-SHA256 (0B, max 8160B, >8160B badlen)
+ use hm0 = crypto.hmac_sha256_hex_buf("", "")
+ if hm0.as_str() != "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad": out.push("hmac_empty;")
+ okm byte[8161]
+ crypto.hkdf_sha256("a", "", "", okm[..0]) !_: { out.push("hkdf_0;"); }
+ crypto.hkdf_sha256("a", "", "", okm[..8160]) !_: { out.push("hkdf_8160;"); }
+ hk_ovf = true; crypto.hkdf_sha256("a", "", "", okm[..]) !badlen: hk_ovf = false
+ if hk_ovf: out.push("hkdf_8161_accepted;")
+
+ // 3) SHA-512 & SHA-384 & HMAC-SHA512 block boundaries (111/112/127/128/129) + badlen
+ a129 byte[129]; for i..129: a129[i] = 'a'
+ d64 byte[64]; d48 byte[48]; d64s byte[64]
+ sha512.sha512(a129[..112], d64[..]) !_: { out.push("sha512_112;"); }
+ st5 = sha512.init()
+ for i..112: st5.update(a129[i..i+1])
+ st5.finish(d64s[..]) !_: { out.push("sha512_stream;"); }
+ for i..64: if d64[i] != d64s[i] { out.push("sha512_parity;"); break }
+ sha512.sha384(a129[..0], d48[..]) !_: { out.push("sha384_0;"); }
+ s5_bad = true; sha512.sha512(a129[..0], d64[..63]) !badlen: s5_bad = false
+ if s5_bad: out.push("sha512_badlen;")
+ hm5 byte[64]; k129 byte[129]; for i..129: k129[i] = 'k'
+ sha512.hmac_sha512(k129[..], a129[..], hm5[..]) !_: { out.push("hmac512;"); }
+
+ // 4) SHA3-256, SHA3-512, Keccak-256, SHAKE128/256 rate boundaries & bad sponge no-op
+ a169 byte[169]; for i..169: a169[i] = 'a'
+ s3_136 = sha3.sha3_256(a169[..136])
+ use s3h = crypto.hex_encode_str(s3_136[..] as str)
+ if s3h.as_str() != "3fc5559f14db8e453a0a3091edbd2bc25e11528d81c66fa570a4efdcc2695ee1": out.push("sha3_136;")
+ k0 = sha3.keccak256_str("")
+ use k0h = crypto.hex_encode_str(k0[..] as str)
+ if k0h.as_str() != "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470": out.push("keccak_empty;")
+ x1 byte[200]; x2 byte[200]
+ sha3.shake128(a169[..], x1[..])
+ sp = sha3.shake128_new(); sp.absorb(a169[..]); sp.finalize(sha3.PAD_SHAKE)
+ sp.squeeze(x2[..13]); sp.squeeze(x2[13..168]); sp.squeeze(x2[168..200])
+ for i..200: if x1[i] != x2[i] { out.push("shake128_multi;"); break }
+ bad_sp = sha3.Sponge{rate=135}; bad_sp.absorb_str("x"); bad_sp.finalize(sha3.PAD_SHA3); bad_sp.squeeze(x2[..32])
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="crypto_encodings_w2",
+            name="crypto_aead_x25519_mlkem_w2",
+            wave=2,
+            single_threaded=True,
+            skip_interp=True,
+            expected_severity="P0_SECURITY",
+            code="""import std/aead
+import std/x25519
+import std/pq
+import std/crypto
+import std/str
+
+try_open(k, n, aad, ct, tag, pt []byte) bool:
+ aead.open(k, n, aad, ct, tag, pt) !_: return false
+ true
+
+try_open_ip(k, n, aad, buf, tag []byte) bool:
+ aead.open_inplace(k, n, aad, buf, tag) !_: return false
+ true
+
+main() uses alloc io:
+ use out = str.buf_new()
+ // 1) X25519 RFC 7748 §5.2 test vector + low-order rejection vs raw zero
+ use sk_b = str.buf_new(); _ = crypto.hex_decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", &sk_b)
+ use pk_b = str.buf_new(); _ = crypto.hex_decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", &pk_b)
+ ss byte[32]
+ x25519.x25519(sk_b[..], pk_b[..], ss[..]) !_: { out.push("x25519_rfc_err;"); }
+ use ssh = crypto.hex_encode_str(ss[..] as str)
+ if ssh.as_str() != "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552": out.push("x25519_rfc_vec;")
+ zero32 byte[32]; ss_raw byte[32]
+ x25519.x25519_raw(sk_b[..], zero32[..], ss_raw[..]) !_: { out.push("x25519_raw_err;"); }
+ raw_nz = false; for i..32: if ss_raw[i] != 0: raw_nz = true
+ if raw_nz: out.push("x25519_raw_zero_nz;")
+ lo_ok = true; x25519.x25519(sk_b[..], zero32[..], ss[..]) !_: lo_ok = false
+ if lo_ok: out.push("x25519_accepted_zero;")
+
+ // 2) ChaCha20-Poly1305: 1-bit flip in tag, ct, aad, nonce MUST reject AND wipe plaintext buffer!
+ key byte[32]; nonce byte[12]; aad byte[16]; pt byte[73]; ct byte[73]; tag byte[16]; dec byte[73]
+ for i..32: key[i] = (i + 3) as byte
+ for i..12: nonce[i] = (i + 17) as byte
+ for i..16: aad[i] = (i + 41) as byte
+ for i..73: pt[i] = (i + 65) as byte
+ aead.seal(key[..], nonce[..], aad[..], pt[..], ct[..], tag[..]) !_: { out.push("aead_seal;"); }
+ if !try_open(key[..], nonce[..], aad[..], ct[..], tag[..], dec[..]): out.push("aead_open_valid;")
+ for i..73: if dec[i] != pt[i] { out.push("aead_rt;"); break }
+
+ // Pre-fill dec with 0xaa; 1-bit flip in ct -> MUST fail AND wipe dec to all 0!
+ for i..73: dec[i] = 0xaa
+ ct[37] ^= 1
+ if try_open(key[..], nonce[..], aad[..], ct[..], tag[..], dec[..]): out.push("aead_ct_flip;")
+ leaked = false; for i..73: if dec[i] != 0: leaked = true
+ if leaked: out.push("aead_open_did_not_wipe_pt;")
+ ct[37] ^= 1
+
+ // 1-bit flip in AAD and nonce
+ aad[5] ^= 1
+ if try_open(key[..], nonce[..], aad[..], ct[..], tag[..], dec[..]): out.push("aead_aad_flip;")
+ aad[5] ^= 1
+ nonce[11] ^= 0x80
+ if try_open(key[..], nonce[..], aad[..], ct[..], tag[..], dec[..]): out.push("aead_nonce_flip;")
+ nonce[11] ^= 0x80
+
+ // In-place open with bad tag must reject AND wipe buf!
+ ip byte[73]; for i..73: ip[i] = ct[i]
+ tag[0] ^= 1
+ if try_open_ip(key[..], nonce[..], aad[..], ip[..], tag[..]): out.push("aead_ip_flip;")
+ ip_nz = false; for i..73: if ip[i] != 0: ip_nz = true
+ if ip_nz: out.push("aead_open_inplace_did_not_wipe;")
+ tag[0] ^= 1
+
+ // 3) ML-KEM-768: deterministic implicit rejection + truncated/bad ek/dk/ct
+ d byte[32]; z byte[32]; m byte[32]
+ for i..32 { d[i] = (i + 9) as byte; z[i] = (i + 19) as byte; m[i] = (i + 29) as byte }
+ ek byte[1184]; dk byte[2400]; kct byte[1088]; ss1 byte[32]; ss2 byte[32]; ss3 byte[32]
+ pq.mlkem768_keygen_derand(d[..], z[..], ek[..], dk[..]) !_: { out.push("mlkem_kg;"); }
+ pq.mlkem768_encaps_derand(ek[..], m[..], kct[..], ss1[..]) !_: { out.push("mlkem_enc;"); }
+ kct[500] ^= 0x04
+ pq.mlkem768_decaps(dk[..], kct[..], ss2[..]) !_: { out.push("mlkem_dec1;"); }
+ pq.mlkem768_decaps(dk[..], kct[..], ss3[..]) !_: { out.push("mlkem_dec2;"); }
+ for i..32: if ss2[i] != ss3[i] { out.push("mlkem_rej_nondet;"); break }
+ same_as_ss1 = true; for i..32: if ss1[i] != ss2[i]: same_as_ss1 = false
+ if same_as_ss1: out.push("mlkem_rej_eq_real;")
+ trunc_ok = true; pq.mlkem768_decaps(dk[..2399], kct[..], ss2[..]) !_: trunc_ok = false
+ if trunc_ok: out.push("mlkem_trunc_dk;")
+ trunc_ct = true; pq.mlkem768_decaps(dk[..], kct[..1087], ss2[..]) !_: trunc_ct = false
+ if trunc_ct: out.push("mlkem_trunc_ct;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="crypto_encodings_w2",
+            name="base64_hex_utf8_w2",
+            wave=2,
+            single_threaded=True,
+            skip_interp=True,
+            expected_severity="P1_CORRUPTION",
+            code="""import std/crypto
+import std/str
+
+main() uses alloc io:
+ use out = str.buf_new()
+ use dst = str.buf_new()
+ dst.push_byte('!')
+
+ // 1) Base64 & Base64URL: invalid chars, bad padding, non-zero trailing unused bits, whitespace
+ bad_b64 = ["=", "===", "A===", "Zg=", "Zg=A", "Zg==Zg==", "Zh==", "Zm9=", " Zm9v", "Zm9v\\n", "Zm 9v", "Zm!v", "AA\\x00A", "AA\\x80A"]
+ for b in bad_b64:
+  if crypto.b64_decode(b, &dst) || dst.len != 1: out.push("b64_bad;")
+ bad_u = ["Z", "Zg==", "+/+/", "Zh", "Zm9", "AAAAA", "AA\\x00", "Zm\\n9"]
+ for b in bad_u:
+  if crypto.b64url_decode(b, &dst) || dst.len != 1: out.push("b64url_bad;")
+ if !crypto.b64_decode("", &dst) || !crypto.b64url_decode("", &dst) || dst.len != 1: out.push("b64_empty;")
+
+ // 2) Hex: odd length, boundary non-hex chars ('/', ':', '@', '`', 'G', 'g', NUL, high byte)
+ //    tested on BOTH short scalar path AND >=4096B SWAR path!
+ bad_hex = ["0", "zz", "/0", ":@", "`0", "@0", "G0", "g0", "00\\x000", "00 0", "00\\x800"]
+ for bh in bad_hex:
+  if crypto.hex_decode(bh, &dst) || dst.len != 1: out.push("hex_bad_short;")
+ use h4k = str.repeat("0", 4096)
+ for ch in 0..256:
+  c = ch as byte
+  h4k[1000] = c
+  use td = str.buf_new()
+  got = crypto.hex_decode(h4k.as_str(), &td)
+  if got != str.is_hex(c) { out.push("hex_swar_4k_mismatch;"); break }
+ h4k[1000] = '0'
+
+ // 3) UTF-8 strict RFC 3629: overlongs, surrogates, >U+10FFFF, truncated, valid boundaries
+ u_ov2 byte[2] = [0xc0, 0xaf]
+ u_ov3 byte[3] = [0xe0, 0x80, 0xaf]
+ u_ov4 byte[4] = [0xf0, 0x80, 0x80, 0xaf]
+ u_s1 byte[3] = [0xed, 0xa0, 0x80]
+ u_s2 byte[3] = [0xed, 0xbf, 0xbf]
+ u_hi byte[4] = [0xf4, 0x90, 0x80, 0x80]
+ u_ff byte[1] = [0xff]
+ u_t2 byte[1] = [0xc2]
+ u_t3 byte[2] = [0xe2, 0x82]
+ u_t4 byte[3] = [0xf0, 0x9f, 0x98]
+ if str.is_utf8(u_ov2[..] as str) || str.is_utf8(u_ov3[..] as str) || str.is_utf8(u_ov4[..] as str): out.push("utf8_overlong;")
+ if str.is_utf8(u_s1[..] as str) || str.is_utf8(u_s2[..] as str): out.push("utf8_surrogate;")
+ if str.is_utf8(u_hi[..] as str) || str.is_utf8(u_ff[..] as str): out.push("utf8_out_of_range;")
+ if str.is_utf8(u_t2[..] as str) || str.is_utf8(u_t3[..] as str) || str.is_utf8(u_t4[..] as str): out.push("utf8_truncated;")
+
+ // Valid 1/2/3/4-byte boundary codepoints: U+0000, U+007F, U+0080, U+07FF, U+0800, U+FFFF, U+10000, U+10FFFF
+ v_all byte[22] = [
+  0x00, 0x7f,
+  0xc2, 0x80, 0xdf, 0xbf,
+  0xe0, 0xa0, 0x80, 0xef, 0xbf, 0xbf,
+  0xf0, 0x90, 0x80, 0x80, 0xf4, 0x8f, 0xbf, 0xbf,
+  0x41, 0x42
+ ]
+ if !str.is_utf8(v_all[..] as str): out.push("utf8_valid_boundaries_rejected;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+    ]
+
+
+# =============================================================================
+# Wave 2 — Group 12: Core Data, Math, Sort, Rand, GFX, UI, Web, CLI, Log, GzipEnc
+# =============================================================================
+
+def cases_core_data_gfx_ui() -> List[TortureCase]:
+    return [
+        TortureCase(
+            group="core_data_gfx_ui",
+            name="bytes_short_slice_read_trap_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P0_CRASH_OOM",
+            code="""import std/bytes
+import std/str
+
+main() uses alloc io:
+ // std/bytes.qq:20-31 writes `b = s[o..o+2]; if b.len < 2: return 0` intending
+ // safe 0-return on short buffers / OOB offset, but `s[o..o+2]` TRAPS before `if b.len < 2`!
+ b0 byte[0]
+ b1 byte[1] = [0x42]
+ b3 byte[3] = [1, 2, 3]
+ b7 byte[7] = [1, 2, 3, 4, 5, 6, 7]
+ r16 = bytes.read_u16_le(b0[..], 0) + bytes.read_u16_le(b1[..], 0)
+ r32 = bytes.read_u32_le(b3[..], 0) + bytes.read_u32_be(b3[..], 0)
+ r64 = bytes.read_u64_le(b7[..], 0) + bytes.read_u64_be(b7[..], 0)
+ rovf = bytes.read_u64_le(b7[..], 0xffff_ffff_ffff_ffff)
+ bytes.write_u16_le(b1[..], 0, 0x1234)
+ bytes.write_u32_le(b3[..], 0, 0x12345678)
+ bytes.write_u64_le(b7[..], 0, 0x123456789abcdef0)
+ if r16 != 0 || r32 != 0 || r64 != 0 || rovf != 0:
+  puts("BUG:bytes_short_read_nonzero")
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="core_data_gfx_ui",
+            name="mem_arena_and_bytes_ops_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P1_CORRUPTION",
+            code="""import std/mem
+import std/bytes
+import std/str
+
+main() uses alloc io mem:
+ use out = str.buf_new()
+ // 1) mem.Arena: 0-byte alloc, huge/overflow size, bad alignments, reset+reuse, dup
+ use a0 = mem.arena_new(0)
+ if (a0.push(0, 8) as uint) != 0 || (a0.push(1, 8) as uint) != 0 || (a0.dup("") ?? "x") != "":
+  out.push("arena_cap0;")
+
+ use a = mem.arena_new(256)
+ p0 = a.push(0, 8) as uint
+ p1 = a.push(16, 8) as uint
+ if p0 == 0 || p0 != p1 || (p1 & 7) != 0: out.push("arena_zero_alloc;")
+ if (a.push(1 << 62, 8) as uint) != 0 || (a.push(0xffff_ffff_ffff_ffff, 8) as uint) != 0:
+  out.push("arena_huge_size;")
+ if (a.push(8, 0) as uint) != 0 || (a.push(8, 3) as uint) != 0 || (a.push(8, 6) as uint) != 0 || (a.push(8, 1 << 62) as uint) != 0 || (a.push(8, 1 << 63) as uint) != 0:
+  out.push("arena_bad_align;")
+ a.reset()
+ if a.used != 0 || (a.push(16, 8) as uint) != p1: out.push("arena_reset;")
+
+ // 2) bytes overlap copy_within, reverse, fill, Writer align/zeros, crc32
+ ov byte[80]
+ for i..80: ov[i] = i as byte
+ bytes.copy_within(ov[..], 10, 2, 40)
+ for i..40: if ov[10 + i] != (2 + i) as byte { out.push("bytes_copy_fwd;"); break }
+ for i..80: ov[i] = i as byte
+ bytes.copy_within(ov[..], 2, 10, 40)
+ for i..40: if ov[2 + i] != (10 + i) as byte { out.push("bytes_copy_bwd;"); break }
+ use w = bytes.writer()
+ w.u8(1); w.align(0); w.align(1); w.align(8); w.zeros(70)
+ if w.len() != 78: out.push("bytes_writer_align;")
+ if bytes.crc32("123456789") != 0xcbf43926: out.push("bytes_crc32;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="core_data_gfx_ui",
+            name="sort_math_rand_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            skip_interp=True,
+            expected_severity="P0_HANG_DEADLOCK",
+            code="""import std/sort
+import std/math
+import std/rand
+import std/str
+
+cmp_always_lt(_a, _b uint) int: -1
+cmp_always_gt(_a, _b uint) int: 1
+cmp_rps(a, b uint) int:
+ d = ((a % 3) + 3 - (b % 3)) % 3
+ if d == 0: 0 elif d == 1: 1 else: -1
+
+main() uses alloc io:
+ use out = str.buf_new()
+ // 1) sort.sort_by with non-strict-weak-order comparators (must terminate fast & preserve multiset!)
+ for n in [32, 64, 100]:
+  arr uint[100]; want_sum = 0
+  for i..n { arr[i] = i + 1; want_sum += i + 1 }
+  sort.sort_by(arr[..n], cmp_always_lt)
+  s1 = 0; for i..n: s1 += arr[i]
+  sort.sort_by(arr[..n], cmp_always_gt)
+  s2 = 0; for i..n: s2 += arr[i]
+  sort.sort_by(arr[..n], cmp_rps)
+  s3 = 0; for i..n: s3 += arr[i]
+  if s1 != want_sum || s2 != want_sum || s3 != want_sum: out.push("sort_by_corrupted_multiset;")
+
+ // 1b) sort_u64 / sort_i64 boundaries (0, 1, 8, 65, 193, 2049) & bsearch/bounds at UMAX
+ big uint[2049]
+ for i..2049: big[i] = (2049 - i) * 6364136223846793005
+ sort.slice_u64(big[..])
+ for i in 1..2049: if big[i-1] > big[i] { out.push("sort_u64_unsorted;"); break }
+ imin = (0x8000_0000_0000_0000) as int; imax = (0x7fff_ffff_ffff_ffff) as int
+ si int[5] = [imax, 0, imin, -1, 1]
+ sort.slice_i64(si[..])
+ if si[0] != imin || si[4] != imax: out.push("sort_i64_bounds;")
+
+ // 2) math IEEE-754 special values parity across backends
+ nz = math.f64_from_bits(0x8000_0000_0000_0000)
+ qn = math.nan(); pi = math.inf(); ni = -math.inf(); sub = math.f64_from_bits(1)
+ if !math.is_nan(math.sqrt(-1.0)) || math.f64_bits(math.sqrt(nz)) != 0x8000_0000_0000_0000: out.push("math_sqrt;")
+ if math.pow(qn, 0.0) != 1.0 || math.pow(1.0, qn) != 1.0 || math.pow(-1.0, pi) != 1.0: out.push("math_pow;")
+ if math.hypot(pi, qn) != pi || math.hypot(qn, ni) != pi: out.push("math_hypot;")
+ if !math.is_nan(math.sin(pi)) || !math.is_nan(math.cos(ni)) || !math.is_nan(math.tan(pi)): out.push("math_trig_inf;")
+ if math.abs_i(imin) != 0x8000_0000_0000_0000: out.push("math_abs_imin;")
+ if math.next_pow2(0) != 1 || math.next_pow2(0x8000_0000_0000_0001) != 0: out.push("math_pow2;")
+ if math.rotl(1, 0) != 1 || math.rotl(1, 64) != 1 || math.rotr(1, 0) != 1 || math.rotr(1, 64) != 1: out.push("math_rot;")
+ if math.gcd(0, 0) != 0 || math.lcm(0, 5) != 0 || math.sin(sub) != sub: out.push("math_misc;")
+
+ // 3) rand zero-init auto-reseed, boundary ranges, fill, shuffle
+ rz = rand.Rng{}
+ if rz.next() == 0 && rz.next() == 0: out.push("rand_zero_stuck;")
+ if rz.below(0) != 0 || rz.below(1) != 0 || rz.range(5, 5) != 5 || rz.range(9, 2) != 9: out.push("rand_range;")
+ _ = rz.range(imin, imax)
+ rb byte[17]; rz.fill(rb[..0]); rz.fill(rb[..])
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="core_data_gfx_ui",
+            name="gfx_nan_inf_extreme_coords_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P0_CRASH_OOM",
+            code="""import std/gfx
+import std/math
+import std/str
+
+main() uses alloc io:
+ use out = str.buf_new()
+ nan32 = math.nan() as f32
+ inf32 = math.inf() as f32
+ ninf32 = (-math.inf()) as f32
+
+ // 1) 0x0 framebuffer + empty draw list + unbalanced pop_clip + >16 nested clips
+ use fb0 = gfx.fb_new(0, 0)
+ use dl0 = gfx.draw_list_new(4)
+ fb0.clear(gfx.rgb(1, 2, 3))
+ fb0.rasterize(&dl0)
+ use ppm0 = str.buf_new(); fb0.encode_ppm(&ppm0)
+ if ppm0.as_str() != "P6\\n0 0\\n255\\n": out.push("gfx_0x0_ppm;")
+
+ // 2) Negative, zero, inverted, NaN, +-Inf, and 1e20 coords/dims/radius/soft/scale
+ //    MUST NOT trap, hang, OOB, or corrupt pixels for off-screen / NaN primitives!
+ use fb = gfx.fb_new(16, 16)
+ fb.clear(gfx.rgb(10, 20, 30))
+ c_clean = fb.checksum()
+
+ use dl = gfx.draw_list_new(32)
+ dl.pop_clip(); dl.pop_clip()
+ for _..24: dl.push_clip(0, 0, 16, 16)
+ for _..24: dl.pop_clip()
+ // NaN & Inf clips must not crash or poison clip state
+ dl.push_clip(nan32, nan32, nan32, nan32)
+ dl.pop_clip()
+ // NaN / Inf / negative / zero / huge off-screen primitives should NOT draw anything on [0..16)x[0..16)
+ dl.rect(nan32, 0, 10, 10, gfx.rgb(255, 0, 0))
+ dl.rect(0, 0, nan32, 10, gfx.rgb(255, 0, 0))
+ dl.rect(0, 0, -5, 10, gfx.rgb(255, 0, 0))
+ dl.rect(0, 0, 0, 10, gfx.rgb(255, 0, 0))
+ dl.rrect(100000000.0, 100000000.0, 100.0, 100.0, 10.0, gfx.rgb(255, 0, 0), gfx.rgb(0, 255, 0), 2.0)
+ dl.shadow(0, 0, 10, 10, 2, inf32, gfx.rgba(255, 0, 0, 128))
+ dl.shadow(0, 0, 10, 10, 2, nan32, gfx.rgba(255, 0, 0, 128))
+ dl.shadow(0, 0, 10, 10, 2, 1e20, gfx.rgba(255, 0, 0, 128))
+ dl.text(0, 0, "HI", gfx.rgb(255, 255, 255), nan32)
+ dl.text(0, 0, "HI", gfx.rgb(255, 255, 255), -1.0)
+ dl.text(ninf32, ninf32, "HI", gfx.rgb(255, 255, 255), inf32)
+ fb.rasterize(&dl)
+
+ // Now check if NaN rect / NaN text / huge shadow silently painted onto the clean framebuffer!
+ // Note: shadow(0,0,10,10, 2, 1e20) DOES cover (0..10), so test NaN-only primitives separately first!
+ fb.clear(gfx.rgb(10, 20, 30))
+ use dl_nan = gfx.draw_list_new(16)
+ dl_nan.rect(nan32, 0, 10, 10, gfx.rgb(255, 0, 0))
+ dl_nan.rect(0, 0, nan32, 10, gfx.rgb(255, 0, 0))
+ dl_nan.rrect(0, 0, 10, nan32, nan32, gfx.rgb(255, 0, 0), gfx.rgb(0, 255, 0), nan32)
+ dl_nan.text(0, 0, "A", gfx.rgb(255, 0, 0), nan32)
+ fb.rasterize(&dl_nan)
+ if fb.checksum() != c_clean: out.push("gfx_nan_primitive_painted_pixels;")
+
+ // Huge finite shadow softness (1e16 -> soft_q*256 signed overflow) & huge rect covering viewport
+ fb.clear(gfx.rgb(10, 20, 30))
+ use dl_big = gfx.draw_list_new(8)
+ dl_big.rrect(-1e20, -1e20, 2e20, 2e20, 1e19, gfx.rgb(255, 0, 0), gfx.rgb(0, 255, 0), 2.0)
+ dl_big.shadow(0, 0, 10, 10, 2, 1e16, gfx.rgba(255, 0, 0, 128))
+ dl_big.rrect(0, 0, 10, 10, nan32, gfx.rgb(255, 0, 0), gfx.rgb(0, 255, 0), nan32)
+ fb.rasterize(&dl_big)
+ // A rect at (-1e20, -1e20) with w=2e20, h=2e20 CONTAINS [0..16)x[0..16),
+ // so center pixel (8,8) MUST be painted red (R=255), NOT left untouched (R=10) due to i64 overflow!
+ fb.clear(gfx.rgb(10, 20, 30))
+ use dl_cov = gfx.draw_list_new(4)
+ dl_cov.rect(-1e20, -1e20, 2e20, 2e20, gfx.rgb(255, 0, 0))
+ fb.rasterize(&dl_cov)
+ px_cov = fb.as_bytes()
+ if px_cov[(8 * 16 + 8) * 4] != 255: out.push("gfx_huge_covering_rect_overflowed_i64;")
+
+ // Huge off-screen rounded rect far outside viewport MUST NOT overflow _sdf_q8 and paint screen!
+ fb.clear(gfx.rgb(10, 20, 30))
+ use dl_out = gfx.draw_list_new(4)
+ dl_out.rrect(-20000000.0, -20000000.0, 19000000.0, 19000000.0, 5.0, gfx.rgb(255, 0, 0), 0, 0)
+ fb.rasterize(&dl_out)
+ if fb.checksum() != c_clean: out.push("gfx_offscreen_rrect_painted;")
+
+ // Huge shadow softness (2^54 -> soft_q = 2^62 -> soft_q*2 overflows i64 in _shadow_alpha)
+ fb.clear(gfx.rgb(10, 20, 30))
+ use dl_sh = gfx.draw_list_new(4)
+ dl_sh.shadow(0, 0, 16, 16, 0, 18014398509481984.0, gfx.rgba(255, 0, 0, 255))
+ fb.rasterize(&dl_sh)
+ if fb.as_bytes()[(8 * 16 + 8) * 4] == 10: out.push("gfx_shadow_soft_i64_overflow;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="core_data_gfx_ui",
+            name="ui_web_adversarial_w2",
+            wave=2,
+            single_threaded=True,
+            expected_severity="P1_CORRUPTION",
+            code="""import std/ui
+import std/web
+import std/math
+import std/str
+
+struct TinyState: a uint, b bool
+struct BigState: arr uint[65]
+
+main() uses alloc io mem:
+ use out = str.buf_new()
+ nan64 = math.nan(); inf64 = math.inf(); nan32 = nan64 as f32
+
+ // 1) UI adversarial: 0x0, negative, NaN frames; extra end_*; >32 nested panels;
+ //    slider with NaN/Inf/lo>hi; stepper with step<=0/lo>hi
+ use u = ui.new(32)
+ u.end_col(); u.end_panel(); u.end_frame()
+ u.begin_frame(ui.Input{}, 0, 0)
+ _ = u.button("Zero")
+ u.end_frame()
+
+ u.begin_frame(ui.Input{}, -10, -20)
+ _ = u.button("Neg")
+ u.end_frame()
+
+ // NaN / Inf values in slider_f64: _push_f2 must NOT format bogus huge ints or UB!
+ u.begin_frame(ui.Input{}, 320, 240)
+ vn = nan64; vi = inf64; vni = -inf64; vbig = 1e25
+ _ = u.slider_f64("nan", &vn, 0.0, 1.0)
+ if !str.contains(u.scratch.as_str(), "nan") && !str.contains(u.scratch.as_str(), "NaN"):
+  out.push("ui_slider_nan_fmt="); out.push(u.scratch.as_str()); out.push(";")
+ _ = u.slider_f64("inf", &vi, 0.0, 1.0)
+ if !str.contains(u.scratch.as_str(), "inf") && !str.contains(u.scratch.as_str(), "Inf"):
+  out.push("ui_slider_inf_fmt="); out.push(u.scratch.as_str()); out.push(";")
+ _ = u.slider_f64("ninf", &vni, 0.0, 1.0)
+ _ = u.slider_f64("big", &vbig, 0.0, 1.0)
+ vinv = 0.5
+ _ = u.slider_f64("inv", &vinv, 10.0, 0.0)
+ si int = 5
+ _ = u.stepper_int("s0", &si, 0, 10, 0)
+ _ = u.stepper_int("sn", &si, 0, 10, -1)
+ _ = u.stepper_int("si", &si, 10, 0, 1)
+ // >32 nested panels
+ for _..40: u.begin_panel("P")
+ for _..40: u.end_panel()
+ u.end_frame()
+
+ // NaN frame size must not produce NaN/garbage rects or crash
+ u.begin_frame(ui.Input{mx=nan32 my=nan32}, nan32, nan32)
+ u.label_kv("long_key_name_here", "val")
+ u.end_frame()
+
+ // 2) std/web pure host helpers: save/load overflow & mismatch, slot OOB
+ ts = TinyState{a=42 b=true}
+ bs = BigState{}
+ if !web.save(&ts) || web.save(&bs): out.push("web_save;")
+ if loaded = web.load<TinyState>():
+  if loaded.a != 42 || !loaded.b: out.push("web_load_val;")
+ else: out.push("web_load_none;")
+ if web.load<BigState>() != none: out.push("web_load_mismatch;")
+ web.slot_set(99, 123)
+ if web.slot_get(99) != 0: out.push("web_slot_oob;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+        TortureCase(
+            group="core_data_gfx_ui",
+            name="cli_log_gzip_enc_testing_w2",
+            wave=2,
+            single_threaded=True,
+            skip_interp=True,
+            expected_severity="P1_CORRUPTION",
+            code="""import std/cli
+import std/log
+import std/json
+import std/gzip
+import std/gzip_enc
+import std/testing
+import std/math
+import std/str
+
+mut g_fz_cnt uint = 0
+fz_cb(s []byte) uses mem:
+ g_fz_cnt += s.len + 1
+
+main() uses alloc io mem:
+ use out = str.buf_new()
+ // 1) std/cli adversarial edge cases
+ av str[11] = ["qq", "-o", "--", "--u=18446744073709551616", "--i=-9223372036854775809", "-5", "-=bad", "--=bad", "-k=1", "-k=2", "--"]
+ use a = cli.parse(av[..], 1, "o")
+ if !a.has("o") || a.get("o") != none || a.rest.len != 8: out.push("cli_stop_at_dd;")
+ av2 str[7] = ["qq", "--u=18446744073709551616", "--i=-9223372036854775809", "-5", "-=bad", "-k=1", "-k=2"]
+ use a2 = cli.parse(av2[..], 1, "")
+ if a2.get_u64("u") != none || a2.get_i64("i") != none || (a2.get_u64("k") ?? 0) != 2 || a2.pos_len() != 2:
+  out.push("cli_ovf_neg;")
+ use a_empty = cli.parse(av[..0], 0, "o")
+ use a_oob = cli.parse(av[..], 999, "o")
+ if a_empty.pos_len() != 0 || a_oob.pos_len() != 0: out.push("cli_empty_oob;")
+
+ // 2) std/log control-byte & NaN/Inf & i64::MIN NDJSON validation
+ ctl byte[32]; for i..32: ctl[i] = i as byte
+ use ev = log.event("warn\\r\\n{\\"x\\":1}", ctl[..] as str)
+ ev.ks(ctl[..] as str, "v\\x00\\r\\n")
+ ev.ki("min", (0x8000_0000_0000_0000) as int)
+ ev.kf("nan", math.nan()); ev.kf("inf", math.inf())
+ ev.buf.push_byte('}')
+ if !json.validate(ev.buf.as_str()): out.push("log_invalid_json;")
+ for c in ev.buf.as_str(): if c < 0x20 { out.push("log_raw_ctrl;"); break }
+ ev.emit_fd(-1)
+ ev.ks("after", "close")
+ if ev.buf.len != 0: out.push("log_post_close_mut;")
+
+ // 3) std/gzip_enc multi-chunk (>65535B) + incompressible stored fallback + tiny 0..5B roundtrip
+ for sz in [0, 1, 2, 3, 4, 5, 64, 4096]:
+  use raw = str.buf_with_cap(sz)
+  for i..sz: raw.push_byte(((i * 31 + 7) & 255) as byte)
+  use gz = gzip_enc.compress_str(raw.as_str())
+  use dec = gzip.decompress_str(gz.as_str(), 100000) !_: { out.push("gzip_enc_rt_err;"); str.buf_new() }
+  if dec.as_str() != raw.as_str(): out.push("gzip_enc_rt_val;")
+ // > 65535B multi-chunk compressible + incompressible mix
+ use big = str.buf_with_cap(70000)
+ x = 0x1234_5678_9abc_def0
+ for i..70000:
+  if i < 35000: big.push_byte(((i & 15) + 65) as byte)
+  else { x ^= x << 13; x ^= x >> 7; x ^= x << 17; big.push_byte((x & 255) as byte) }
+ use gz_big = gzip_enc.compress_str(big.as_str())
+ use dec_big = gzip.decompress_str(gz_big.as_str(), 100000) !_: { out.push("gzip_enc_70k_err;"); str.buf_new() }
+ if dec_big.as_str() != big.as_str(): out.push("gzip_enc_70k_val;")
+
+ // 4) std/testing fuzz_bytes determinism & 0-len
+ g_fz_cnt = 0
+ testing.fuzz_bytes(7, 0, 16, fz_cb)
+ if g_fz_cnt != 0: out.push("testing_fuzz_0iters;")
+ testing.fuzz_bytes(7, 20, 0, fz_cb)
+ if g_fz_cnt != 20: out.push("testing_fuzz_0len;")
+
+ if out.len > 0:
+  use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
+ else:
+  puts("OK")
+""",
+        ),
+    ]
+
+
 ALL_GROUPS = {
     "sync_par": cases_sync_par,
     "kv": cases_kv,
@@ -1708,6 +3170,12 @@ ALL_GROUPS = {
     "png_gzip_tar": cases_png_gzip_tar,
     "parsers": cases_parsers,
     "serde_containers": cases_serde_containers,
+    # Wave 2 groups
+    "http_net": cases_http_net,
+    "text_formats_w2": cases_text_formats_w2,
+    "fs_path_time": cases_fs_path_time,
+    "crypto_encodings_w2": cases_crypto_encodings_w2,
+    "core_data_gfx_ui": cases_core_data_gfx_ui,
 }
 
 
@@ -1771,7 +3239,9 @@ def run_case(
 ) -> CaseReport:
     report = CaseReport(group=case.group, name=case.name)
     src = workdir / f"{case.name}.qq"
-    src.write_text(case.code)
+    sandbox = workdir / f"sandbox_{case.name}"
+    code = case.code.replace("{SANDBOX_DIR}", str(sandbox))
+    src.write_text(code)
     timeout_s = min(case.timeout_s, default_timeout)
 
     for be in backends:
@@ -1825,6 +3295,12 @@ def main() -> int:
     ap.add_argument("--selfhost", default="./bin/qq", help="Path to selfhost qq binary (aarch64)")
     ap.add_argument("--qq", default="./target/release/qq", help="Path to Stage 0 qq binary (c11/interp)")
     ap.add_argument(
+        "--wave",
+        default="all",
+        choices=["all", "1", "2"],
+        help="Torture wave selection: 1, 2, or all (default all)",
+    )
+    ap.add_argument(
         "--group",
         default="all",
         choices=["all"] + list(ALL_GROUPS.keys()),
@@ -1851,6 +3327,9 @@ def main() -> int:
             cases.extend(fn())
     else:
         cases.extend(ALL_GROUPS[args.group]())
+    if args.wave != "all":
+        want_wave = int(args.wave)
+        cases = [c for c in cases if c.wave == want_wave]
 
     t_start = time.monotonic()
     reports: List[CaseReport] = []
@@ -1880,7 +3359,7 @@ def main() -> int:
         print()
 
     if findings:
-        sev_order = {"P0_SOUNDNESS": 0, "P0_HANG_DEADLOCK": 1, "P0_CRASH_OOM": 2, "P1_CRYPTO_WIRE": 3, "P1_CORRUPTION": 4, "P1_PARITY": 5}
+        sev_order = {"P0_SOUNDNESS": 0, "P0_SECURITY": 1, "P0_HANG_DEADLOCK": 2, "P0_CRASH_OOM": 3, "P1_CRYPTO_WIRE": 4, "P1_CORRUPTION": 5, "P1_PARITY": 6}
         findings.sort(key=lambda x: (sev_order.get(x[1].severity, 9), x[0].group, x[0].name, x[1].backend))
         print("| Severity | Group | Case | Backend | Status | Summary |")
         print("|---|---|---|---|---|---|")

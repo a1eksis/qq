@@ -45,7 +45,7 @@ struct _Slot:
 
 _Slot.close() uses alloc { key.close(); val.close(); hash = 0; wal_size = 0; alive = false }
 
-/// Persistent crash-safe key-value database (call `.close()` or rely on M3b drop).
+/// Persistent crash-safe key-value database.
 struct Db:
  path str.Buf
  wal fs.File
@@ -102,8 +102,7 @@ Db._rehash(min_cap uint) uses alloc:
  nc = if buckets.len == 0: 16 elif live_count * 2 < buckets.len: buckets.len else: buckets.len * 2
  need = if live_count * 2 > min_cap: live_count * 2 else: min_cap
  while nc < need: nc *= 2
- nb = vec.with_cap<uint>(nc)
- for _..nc: nb.push(_EMPTY)
+ nb = vec.zeros<uint>(nc)
  mask = nc - 1
  for si..slots.len:
   if si >= slots.len: break
@@ -245,7 +244,7 @@ Db.get(k str) ?str:
  if si < slots.len: (&slots[si]).val.as_str() else: none
 
 /// Returns `true` iff `k` is present in the database (O(1), zero allocation).
-Db.has(k str) bool: if _ = _find_slot(k, _hash_key(k)): true else: false
+Db.has(k str) bool: _find_slot(k, _hash_key(k)) != none
 
 /// Returns the number of live entries in the database.
 Db.len() uint: live_count
@@ -338,11 +337,9 @@ _test_path(tag str) _TempFile uses alloc io:
  _TempFile{p = b}
 
 _open_err_code(path str, strict bool) uint uses alloc io:
- if strict:
-  db = open_strict(path) !badmagic: return 1 !corrupt: return 2 !_: return 3
-  db.close(); return 0
- db = open(path) !badmagic: return 1 !corrupt: return 2 !_: return 3
- db.close(); 0
+ if strict { _ = open_strict(path) !badmagic: return 1 !corrupt: return 2 !_: return 3; return 0 }
+ _ = open(path) !badmagic: return 1 !corrupt: return 2 !_: return 3
+ 0
 
 test "kv wal put/get/del/batch/prefix/compact and crash recovery":
  // 1. Basic CRUD, empty values, binary payloads, overwrites, delete, and reopen persistence.
@@ -429,4 +426,3 @@ test "kv wal put/get/del/batch/prefix/compact and crash recovery":
   got_mm = false; de.put_batch(m1[..], m2[..]) !badkey { got_mm = true } !_ { assert(false) }; assert(got_mm)
   big_k = str.repeat("k", MAX_KEY_LEN + 1)
   got_tl = false; de.put(big_k.as_str(), "v") !toolarge { got_tl = true } !_ { assert(false) }; assert(got_tl)
-  de.close()

@@ -25,135 +25,122 @@ const _SHA256_IV u32[8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527
 _u64_le(p const *byte,o uint) uint:
  (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
 
-_sha256_store(h const *u32,out *byte) uses mem:
- for i..4:
-  w=(bswap32(h[i*2]) as uint)|((bswap32(h[i*2+1]) as uint)<<32)
-  memcpy((out as uint+i*8) as *byte,&w,8)
+_load_u64_le(s str,o uint) uint:
+ if o+8>s.len: return 0
+ b=s[o..o+8]; if b.len<8: return 0
+ (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56)
+
+_sha256_blocks(h *u32[8],data str,blk ?const *u64[8]=none) uint:
+ n=data.len; i=0
+ trust:
+  hp=(*h).ptr
+  if bp=blk { sha256_block(hp,(*bp).ptr as const *byte); return 64 }
+  if n>=64 { dp=data.ptr; while n-i>=64 { sha256_block(hp,(dp as uint+i) as const *byte); i+=64 } }
+ i
+
+_sha256_put(h const *u32[8],out []byte):
+ if out.len<32: return
+ for i..8 { v=(*h)[i]; o=i<<2; out[o]=(v>>24) as byte; out[o+1]=(v>>16) as byte; out[o+2]=(v>>8) as byte; out[o+3]=v as byte }
 
 /// Streaming FIPS 180-4 SHA-256 hasher (zero heap allocation).
-struct Sha256:
- h u32[8]
- buf byte[64]
- blen, total uint
+struct Sha256: h u32[8], buf byte[64], blen, total uint
 
 /// Initializes a new SHA-256 state.
 sha256_init() Sha256: Sha256{h=_SHA256_IV}
 
-Sha256.update(data const *byte,n uint) uses mem req n<=0x1fff_ffff_ffff_ffff-total:
- total+=n; i=0
+Sha256._update_str(s str):
+ n=s.len; total+=n; i=0; if blen>=64: blen=0
  if blen>0:
-  need=64-blen
-  take=if n<need: n else: need
-  if take>0: memcpy((buf.ptr as uint+blen) as *byte,data,take)
-  blen+=take; i=take
-  if blen<64: return
-  sha256_block(h.ptr,buf.ptr); blen=0
- while n-i>=64:
-  sha256_block(h.ptr,(data as uint+i) as const *byte); i+=64
+  need=64-blen; take=if n<need: n else: need
+  if blen+take<=64&&take<=n { dst=buf[blen..blen+take]; src=s[..take]; if dst.len==take&&src.len==take: for j..take: dst[j]=src[j] }
+  blen+=take; i=take; if blen<64: return
+  tmp=buf; _=_sha256_blocks(&h,tmp[..] as str); blen=0
+ if n-i>=64: i+=_sha256_blocks(&h,s[i..])
  rem=n-i
- if rem>0: memcpy(buf.ptr,(data as uint+i) as const *byte,rem)
+ if rem>0&&rem<64&&i<=n { src=s[i..n]; if src.len==rem: for j..rem: buf[j]=src[j] }
  blen=rem
 
+Sha256.update(data const *byte,n uint) uses mem req n<=0x1fff_ffff_ffff_ffff-total: if n>0: _update_str(data[..n] as str)
+
 /// Resets the SHA-256 state to the initial IV and clears buffered bytes.
-Sha256.reset():
- for i..8: h[i]=_SHA256_IV[i]
- for i..64: buf[i]=0
- blen=0; total=0
+Sha256.reset() { for i..8 { h[i]=_SHA256_IV[i] }; for i..64 { buf[i]=0 }; blen=0; total=0 }
 
-Sha256._finish_raw(out *byte) uses mem:
- bits=total<<3
- if blen>=64: blen=0
+Sha256._finish_slice(out []byte):
+ bits=total<<3; if blen>=64: blen=0
  buf[blen]=0x80; blen++
- if blen>56:
-  if blen<64: memzero((buf.ptr as uint+blen) as *byte,64-blen)
-  sha256_block(h.ptr,buf.ptr); blen=0
- if blen<56: memzero((buf.ptr as uint+blen) as *byte,56-blen)
- be=bswap64(bits); memcpy((buf.ptr as uint+56) as *byte,&be,8)
- sha256_block(h.ptr,buf.ptr)
- _sha256_store(h.ptr,out)
+ if blen>56 { for i in blen..64: buf[i]=0; tmp=buf; _=_sha256_blocks(&h,tmp[..] as str); blen=0 }
+ for i in blen..56: buf[i]=0
+ for k..8: buf[56+k]=(bits>>(56-(k<<3))) as byte
+ tmp2=buf; _=_sha256_blocks(&h,tmp2[..] as str); _sha256_put(&h,out)
 
-Sha256.finish(out *byte) uses mem { _finish_raw(out); reset() }
+Sha256.finish(out *byte) uses mem { _finish_slice(out[..32]); reset() }
+_sha256_into(s str,out []byte) { st=sha256_init(); st._update_str(s); st._finish_slice(out) }
 
 /// Computes the 32-byte FIPS 180-4 SHA-256 digest of `data[0..n]` into `out[0..32]`.
-sha256(data const *byte,n uint,out *byte) uses mem:
- st=sha256_init(); st.update(data,n); st._finish_raw(out)
-
+sha256(data const *byte,n uint,out *byte) uses mem: _sha256_into(if n>0: data[..n] as str else: "",out[..32])
 /// Computes the 32-byte FIPS 180-4 SHA-256 digest of string `s` into `out[0..32]`.
-sha256_str(s str,out *byte) uses mem: sha256(s.ptr,s.len,out)
-
+sha256_str(s str,out *byte) uses mem: _sha256_into(s,out[..32])
 /// Writes 64 lowercase hex ASCII bytes of the SHA-256 digest into `out[0..64]`.
-sha256_hex(data const *byte,n uint,out *byte) uses mem:
- dig byte[32]; sha256(data,n,dig.ptr); hex_encode(dig.ptr,32,out)
+sha256_hex(data const *byte,n uint,out *byte) uses mem { dig byte[32]; sha256(data,n,dig.ptr); hex_encode(dig.ptr,32,out) }
+/// Returns an owned 64-byte lowercase hex SHA-256 digest of `s`.
+sha256_hex_buf(s str) str.Buf uses alloc { dig byte[32]; _sha256_into(s,dig[..]); b=str.buf_with_cap(64); _hex_enc_buf(dig[..] as str,&b); b }
 
-/// Returns an owned 64-byte lowercase hex SHA-256 digest of `s` (caller calls `close()`).
-sha256_hex_buf(s str) str.Buf uses alloc:
- b=str.buf_with_cap(64)
- trust { sha256_hex(s.ptr,s.len,b.ptr); b.len=64 }
- b
+_hmac_into(key,msg str,out []byte):
+ if out.len<32: return
+ kbuf u64[8]; blk u64[8]; h u32[8]=_SHA256_IV
+ if key.len==32 { for k..4: kbuf[k]=_load_u64_le(key,k<<3) }
+ elif key.len>64 { kd byte[32]; _sha256_into(key,kd[..]); ks=kd[..] as str; for k..4: kbuf[k]=_load_u64_le(ks,k<<3) }
+ elif key.len>0 { kb byte[64]; for k..key.len { kb[k]=key[k] }; ks=kb[..] as str; for k..8: kbuf[k]=_load_u64_le(ks,k<<3) }
+ for k..8: kbuf[k]^=0x3636_3636_3636_3636
+ _=_sha256_blocks(&h,"",&kbuf)
+ i=_sha256_blocks(&h,msg); rem=msg.len-i
+ if rem==0: blk[0]=0x80
+ else:
+  tb byte[64]; tail=msg[i..]; if tail.len==rem&&rem<64 { for j..rem: tb[j]=tail[j] }; if rem<64: tb[rem]=0x80
+  ts=tb[..] as str; for k..8: blk[k]=_load_u64_le(ts,k<<3)
+  if rem>=56 { _=_sha256_blocks(&h,"",&blk); for k..7: blk[k]=0 }
+ blk[7]=bswap64((msg.len+64)<<3)
+ _=_sha256_blocks(&h,"",&blk)
+ // Outer hash is always 64B opad + 32B inner = 96B (768 bits = 0x0300): direct 2-block compress.
+ for k..4: blk[k]=(bswap32(h[k*2]) as uint)|((bswap32(h[k*2+1]) as uint)<<32)
+ blk[4]=0x80; blk[5]=0; blk[6]=0; blk[7]=0x0003_0000_0000_0000
+ for k..8: kbuf[k]^=0x6a6a_6a6a_6a6a_6a6a
+ h=_SHA256_IV; _=_sha256_blocks(&h,"",&kbuf); _=_sha256_blocks(&h,"",&blk)
+ _sha256_put(&h,out)
+ for k..8 { kbuf[k]=0; blk[k]=0; h[k]=0 }
 
 /// Computes the 32-byte RFC 2104 HMAC-SHA256 tag into `out[0..32]` (zero heap alloc).
 hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses mem req mlen<=0x1fff_ffff_ffff_ffbf:
- kbuf u64[8]; blk u64[8]; h u32[8]
- if klen==32: memcpy(kbuf.ptr,key,32)
- elif klen>64: sha256(key,klen,kbuf.ptr as *byte)
- elif klen>0: memcpy(kbuf.ptr,key,klen)
- for i..8: kbuf[i]^=0x3636_3636_3636_3636
- memcpy(h.ptr,_SHA256_IV.ptr,32); sha256_block(h.ptr,kbuf.ptr as const *byte)
- i=0
- while mlen-i>=64 { sha256_block(h.ptr,(msg as uint+i) as const *byte); i+=64 }
- rem=mlen-i
- if rem>0: memcpy(blk.ptr,(msg as uint+i) as const *byte,rem)
- (blk.ptr as *byte)[rem]=0x80
- if rem>=56 { sha256_block(h.ptr,blk.ptr as const *byte); memzero(blk.ptr,56) }
- blk[7]=bswap64((mlen+64)<<3)
- sha256_block(h.ptr,blk.ptr as const *byte)
- // Outer hash is always 64B opad + 32B inner = 96B (768 bits = 0x0300): direct 2-block compress.
- _sha256_store(h.ptr,blk.ptr as *byte)
- blk[4]=0x80; blk[5]=0; blk[6]=0; blk[7]=0x0003_0000_0000_0000
- for j..8: kbuf[j]^=0x6a6a_6a6a_6a6a_6a6a
- memcpy(h.ptr,_SHA256_IV.ptr,32); sha256_block(h.ptr,kbuf.ptr as const *byte); sha256_block(h.ptr,blk.ptr as const *byte)
- _sha256_store(h.ptr,out)
- kp=kbuf.ptr as uint; qp=blk.ptr as uint; hp=h.ptr as uint
- for w..8 { store((kp+w*8) as *uint,0); store((qp+w*8) as *uint,0) }
- for w..4 { store((hp+w*8) as *uint,0) }
+ _hmac_into(if klen>0: key[..klen] as str else: "",if mlen>0: msg[..mlen] as str else: "",out[..32])
 
-/// Returns an owned 32-byte HMAC-SHA256 tag for `(key, msg)` (caller calls `close()`).
-hmac_sha256_str(key,msg str) str.Buf uses alloc:
- b=str.buf_with_cap(32)
- trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,b.ptr); b.len=32 }
- b
+/// Returns an owned 32-byte HMAC-SHA256 tag for `(key, msg)`.
+hmac_sha256_str(key,msg str) str.Buf uses alloc { tag byte[32]; _hmac_into(key,msg,tag[..]); b=str.buf_with_cap(32); b.push(tag[..] as str); for i..32 { tag[i]=0 }; b }
 
-/// Returns an owned 64-byte lowercase hex HMAC-SHA256 tag (caller calls `close()`).
-hmac_sha256_hex_buf(key,msg str) str.Buf uses alloc:
- tag byte[32]; b=str.buf_with_cap(64)
- trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,tag.ptr); hex_encode(tag.ptr,32,b.ptr); ct_zero(tag.ptr,32); b.len=64 }
- b
+/// Returns an owned 64-byte lowercase hex HMAC-SHA256 tag.
+hmac_sha256_hex_buf(key,msg str) str.Buf uses alloc { tag byte[32]; _hmac_into(key,msg,tag[..]); b=str.buf_with_cap(64); _hex_enc_buf(tag[..] as str,&b); for i..32 { tag[i]=0 }; b }
 
 /// RFC 5869 HKDF-SHA256 (extract + expand, zero heap alloc; fails `badlen` if `out.len > 8160`).
 hkdf_sha256(ikm,salt,info str,out []byte)!badlen:
  if out.len>8160: fail badlen
  if out.len==0: return
- prk byte[32]; pad u64[8]; hip u32[8]; hop u32[8]; t byte[32]; obuf byte[64]; ctr byte[1]
- trust:
-  hmac_sha256(salt.ptr,salt.len,ikm.ptr,ikm.len,prk.ptr)
-  memcpy(pad.ptr,prk.ptr,32)
-  for i..8: pad[i]^=0x3636_3636_3636_3636
-  hip=_SHA256_IV; sha256_block(hip.ptr,pad.ptr as const *byte)
-  for i..8: pad[i]^=0x6a6a_6a6a_6a6a_6a6a
-  hop=_SHA256_IV; sha256_block(hop.ptr,pad.ptr as const *byte)
-  obuf[32]=0x80; obuf[62]=0x03
-  pos=0; tlen=0; c=1; st=sha256_init()
-  while pos<out.len:
-   memcpy(st.h.ptr,hip.ptr,32); st.blen=0; st.total=64
-   if tlen>0: st.update(t.ptr,tlen)
-   if info.len>0: st.update(info.ptr,info.len)
-   ctr[0]=c as byte; st.update(ctr.ptr,1); st._finish_raw(obuf.ptr)
-   memcpy(st.h.ptr,hop.ptr,32); sha256_block(st.h.ptr,obuf.ptr); _sha256_store(st.h.ptr,t.ptr)
-   rem=out.len-pos; take=if rem<32: rem else: 32
-   memcpy((out.ptr as uint+pos) as *byte,t.ptr,take)
-   pos+=take; tlen=32; c++
-  ct_zero(prk.ptr,32); ct_zero(pad.ptr as *byte,64); ct_zero(hip.ptr as *byte,32)
-  ct_zero(hop.ptr as *byte,32); ct_zero(t.ptr,32); ct_zero(obuf.ptr,64); ct_zero((&st) as *byte,Sha256.size)
+ prk byte[32]; pad u64[8]; hip u32[8]=_SHA256_IV; hop u32[8]=_SHA256_IV; t byte[32]; obuf byte[64]; ctr byte[1]
+ _hmac_into(salt,ikm,prk[..]); ps=prk[..] as str
+ for i..4: pad[i]=_load_u64_le(ps,i<<3)
+ for i..8: pad[i]^=0x3636_3636_3636_3636
+ _=_sha256_blocks(&hip,"",&pad)
+ for i..8: pad[i]^=0x6a6a_6a6a_6a6a_6a6a
+ _=_sha256_blocks(&hop,"",&pad)
+ obuf[32]=0x80; obuf[62]=0x03; pos=0; tlen=0; c=1; st=sha256_init()
+ while pos<out.len:
+  st.h=hip; st.blen=0; st.total=64
+  if tlen>0: st._update_str(t[..tlen] as str)
+  if info.len>0: st._update_str(info)
+  ctr[0]=c as byte; st._update_str(ctr[..] as str); st._finish_slice(obuf[..32])
+  st.h=hop; _=_sha256_blocks(&st.h,obuf[..] as str); _sha256_put(&st.h,t[..])
+  rem=out.len-pos; take=if rem<32: rem else: 32
+  dst=out[pos..pos+take]; if dst.len==take&&take<=32: for i..take: dst[i]=t[i]
+  pos+=take; tlen=32; c++
+ for i..32 { prk[i]=0; t[i]=0 }; for i..64 { obuf[i]=0 }; for i..8 { pad[i]=0; hip[i]=0; hop[i]=0 }; st.reset()
 
 /// Constant-time equality comparison of `a[0..n]` and `b[0..n]` (no early exit).
 ct_eq(a const *byte,b const *byte,n uint) bool uses mem:
@@ -216,13 +203,26 @@ hex_encode(src const *byte,n uint,out *byte) uses mem:
   b=src[i] as uint; out[o]=hd[b>>4]; out[o+1]=hd[b&15]
   i++; o+=2
 
-/// Returns an owned lowercase hexadecimal encoding of `s` (caller calls `close()`).
+_hex_enc_buf(s str,b *str.Buf) uses alloc:
+ n=s.len; if n==0: return
+ wbuf byte[1024]; i=0; m06=0x0606_0606_0606_0606; m0f=0x000f_000f_000f_000f; m01=0x0101_0101_0101_0101
+ while i<=n&&n-i>=512:
+  blk=s[i..i+512]; if blk.len<512: break
+  for k..128:
+   j=k<<2; o=k<<3; t=(blk[j] as uint)|((blk[j+1] as uint)<<8)|((blk[j+2] as uint)<<16)|((blk[j+3] as uint)<<24)
+   t=(t|(t<<16))&0x0000_ffff_0000_ffff; t=t|(t<<8); t=((t>>4)&m0f)|((t&m0f)<<8); w=(t|0x3030_3030_3030_3030)+(((t+m06)>>4)&m01)*39
+   wbuf[o]=w as byte; wbuf[o+1]=(w>>8) as byte; wbuf[o+2]=(w>>16) as byte; wbuf[o+3]=(w>>24) as byte
+   wbuf[o+4]=(w>>32) as byte; wbuf[o+5]=(w>>40) as byte; wbuf[o+6]=(w>>48) as byte; wbuf[o+7]=(w>>56) as byte
+  b.push(wbuf[..] as str); i+=512
+ hd="0123456789abcdef"; wp=0
+ while i<n { v=s[i] as uint; if wp<=1022 { wbuf[wp]=hd[v>>4]; wbuf[wp+1]=hd[v&15]; wp+=2 }; i++ }
+ if wp>0: b.push(wbuf[..wp] as str)
+
+/// Returns an owned lowercase hexadecimal encoding of `s`.
 hex_encode_str(s str) str.Buf uses alloc:
  if s.len==0: return str.buf_new()
  if s.len>0x3fff_ffff_ffff_ffff: return str.buf_with_cap(0x8000_0000_0000_0000)
- b=str.buf_with_cap(s.len<<1)
- trust { hex_encode(s.ptr,s.len,b.ptr); b.len=s.len<<1 }
- b
+ b=str.buf_with_cap(s.len<<1); _hex_enc_buf(s,&b); b
 
 _hex_nib(c byte) uint: if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: 0xff
 
@@ -299,7 +299,7 @@ _b64_enc_str(s str,dst *str.Buf,alpha str,pad bool) uses alloc:
 /// Encodes `src[0..n]` using RFC 4648 standard Base64 with `=` padding into `dst`.
 b64_encode(src const *byte,n uint,dst *str.Buf) uses alloc mem: _b64_enc_str(src[..n] as str,dst,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",true)
 
-/// Returns an owned RFC 4648 standard Base64 encoding of `s` (caller calls `close()`).
+/// Returns an owned RFC 4648 standard Base64 encoding of `s`.
 b64_encode_str(s str) str.Buf uses alloc { b=str.buf_new(); _b64_enc_str(s,&b,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",true); b }
 
 /// Encodes `s` using RFC 4648 §5 URL-safe Base64 without padding into `dst`.

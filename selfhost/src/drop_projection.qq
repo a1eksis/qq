@@ -1,0 +1,83 @@
+/// Automatic cleanup after independent projections of temporary owners.
+import ast.*; import drop_live.*; import safety_state.*; import tys.*
+
+_plain(sm *Sema, ty uint) bool:
+ if ty == NO: return false
+ t = sm.unwrap_opts(ty)
+ t == T_BOOL || sm.is_int(t) || sm.is_float(t)
+
+// A copied handle may have an empty borrow summary. Require construction,
+// recursively excluding borrowed owners and hidden control-flow exits.
+_fresh_constructor(sm *Sema, id uint) bool:
+ ex = sm.ctx.exprs[id]
+ if ex.kind == EK_STRUCT:
+  for i..ex.c { if !_fresh_constructor(sm, sm.ctx.lfields[ex.b + i].val): return false }
+  return true
+ if ex.kind == EK_CALL:
+  ci = sm.einfo[ex.a]; ty = sm.einfo[id].ty
+  if ci.rk != RK_FN || sm.fns[ci.r1].recv != NO || !safety_field.simple_call(sm, id): return false
+  return _plain(sm, ty) || (safety_field.scalar_storage(sm, ty) && safety_field.fresh_storage(sm, ci.r1, ty))
+ if ex.kind == EK_FSTR:
+  for i..ex.c { if fstr.expr_may_exit(sm.ctx, sm.ctx.ids[ex.a + i]): return false }
+  return true
+ _plain(sm, sm.einfo[id].ty) && !fstr.expr_may_exit(sm.ctx, id)
+
+_fresh_base(sm *Sema, base uint, storage bool) bool:
+ id = base
+ while true:
+  ex = &sm.ctx.exprs[id]
+  if ex.kind == EK_TRY { id = ex.a; continue }
+  if ex.kind == EK_CAST && sm.einfo[id].ty == sm.einfo[ex.b].ty { id = ex.b; continue }
+  if ex.kind == EK_FSTR: return true
+  if ex.kind == EK_STRUCT: return _fresh_constructor(sm, id)
+  if ex.kind != EK_CALL: return false
+  ci = &sm.einfo[ex.a]
+  if ci.rk != RK_FN: return false
+  f = &sm.fns[ci.r1]
+  if f.recv != NO: return false
+  n = f.body_n; start = f.body_s; fid = ci.r1
+  if storage && safety_field.fresh_storage(sm, fid, sm.einfo[base].ty): return true
+  v = safety_util.getter_result(sm, fid)
+  if v == NO && n == 2:
+   first = sm.ctx.stmts[sm.ctx.ids[start]]; last = sm.ctx.stmts[sm.ctx.ids[start + 1]]
+   if first.kind == SK_GUARD && first.b == GK_FAIL && !fstr.expr_may_exit(sm.ctx, first.a):
+    if last.kind in SK_EXPR,SK_RETURN: v = last.a
+  return v != NO && _fresh_constructor(sm, v)
+ false
+
+plan_projection(sc *SCtx, id, base uint, dest byte) uses alloc mem io:
+ sm = sc.sm
+ if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, base):
+  index = sm.ctx.exprs[id].kind == EK_INDEX
+  storage = safety_field.scalar_storage(sm, sm.einfo[base].ty)
+  copy = if index: storage else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
+  if copy && _fresh_base(sm, base, storage) { note_temp(sc, base, sc.in_trust, false, index); return }
+ if sc.warn_leaks && !sc.dl.pend_seen.has(base): safety_borrow.warn_projection(sc, base)
+
+// Receiver identity must survive dispatch, and the result must outlive it independently.
+plan_receiver(sc *SCtx, fid, recv uint) bool uses alloc mem:
+ sm = sc.sm
+ if sc.dl.fid == NO || !sc.sum.is_owning_expr(sm, recv): return false
+ f = sm.fns[fid]
+ if f.ret != T_VOID && (sm.is_opt(f.ret) || !_plain(sm, f.ret)): return false
+ if sc.sum.closes_slot(fid, 0) || sc.sum.stores_to_global(fid, 0) || sc.sum.stores.has(fid): return false
+ if sm.ctx.exprs[recv].kind == EK_FSTR && sm.einfo[recv].r3 != 0: return false
+ storage = safety_field.scalar_storage(sm, sm.einfo[recv].ty)
+ if !_fresh_base(sm, recv, storage): return false
+ note_temp(sc, recv, sc.in_trust, false)
+ true
+
+// plan_receiver excludes escaping results and stores through arguments.
+// Keep &f"..." in the caller only for read-only, non-transferring calls.
+check_receiver_args(sc *SCtx, id uint) uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx; call = ctx.exprs[id]; fid = sm.einfo[call.a].r1
+ borrowed = false; reject = false
+ for i..call.ival:
+  av = ctx.cargs[call.d + i].val
+  if fstr.borrowed_format(sm, av):
+   borrowed = true; slot = 1 + safety_util.arg_to_param(sm, id, i)
+   if sc.sum.closes_slot(fid, slot) || sc.sum.mutates_slot(fid, slot) || sc.sum.stores_to_global(fid, slot): reject = true
+   src = ctx.exprs[av].a
+   if sm.einfo[src].r3 == 0: note_temp(sc, src, sc.in_trust, false)
+  elif sc.sum.is_owning_expr(sm, av): reject = true
+ if borrowed && reject: emit_e123(sc, id, call.file, call.line, call.col, "bind the formatted buffer before borrowing it as an argument")

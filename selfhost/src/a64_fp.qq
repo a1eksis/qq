@@ -1,7 +1,7 @@
 /// Direct-AArch64 IEEE-754 exact FP & NEON kernels:
 /// 1) Fixed-point `ucvtf d0, rn, #k` for `(uint as f64) * 2^-k` (`1 <= k <= 64`)
 /// 2) 4x-unrolled scalar-order `f64` sum reduction (`try_fp_sum`)
-/// 3) 4x-unrolled NEON `fmla.2d` AXPY prefix (`try_neon_axpy`)
+/// 3) 4x-unrolled NEON `fmul.2d`+`fadd.2d` AXPY prefix (`try_neon_axpy`)
 /// 4) 4-way `k`-unroll-and-jam 16-wide NEON GEMM kernel (`try_neon_gemm`)
 
 import a64_gen.*; import ast.*; import tys.*
@@ -156,7 +156,9 @@ try_fp_sum(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem:
  if j_sk3 != NO: g.a.patch_cc_here(j_sk3, a64_asm.CC_HS)
  if j_sk4 != NO: g.a.patch_cc_here(j_sk4, a64_asm.CC_HI)
 
-// --- 3. 128-bit NEON `fmla.2d` vectorization for `f64` AXPY loops ---
+// --- 3. 128-bit NEON `fmul.2d`+`fadd.2d` vectorization for `f64` AXPY loops ---
+_fmul_add_2d(a *a64_asm.Asm, vd, vn, vm uint) uses alloc { a.emit(0x6e60dc00 | (vm << 16) | (vn << 5) | vn); a.emit(0x4e60d400 | (vn << 16) | (vd << 5) | vd) }
+_fmul_add_2d_elem(a *a64_asm.Asm, vd, vn, vm, lane uint) uses alloc { a.emit(0x4fc09000 | ((lane & 1) << 11) | ((vm & 31) << 16) | ((vn & 31) << 5) | (vn & 31)); a.emit(0x4e60d400 | (vn << 16) | (vd << 5) | vd) }
 _parse_axpy_idx(g *AGen, eid, jlid uint) AxpyRef:
  sm = g.sm; ex = sm.ctx.exprs[eid]
  if ex.kind != EK_INDEX || ex.flag || sm.einfo[eid].ty != T_F64: return AxpyRef{}
@@ -178,7 +180,7 @@ _emit_axpy_ptr(g *AGen, dst uint, r AxpyRef):
  if r.br != 0 { g.a.add(14, r.br, 9); g.a.add_lsl(dst, r.pr, 14, 3) }
  else { g.a.add_lsl(dst, r.pr, 9, 3) }
 
-/// Emits a 4x-unrolled (8 f64/iter) + 2x-tail NEON `fmla.2d` prefix for `c[bc+j] += a * b[bb+j]`.
+/// Emits a 4x-unrolled (8 f64/iter) + 2x-tail IEEE-754 NEON `fmul.2d`+`fadd.2d` prefix for `c[bc+j] += a * b[bb+j]`.
 try_neon_axpy(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc:
  if g.esp != 0 || st.d != 1 || g.esp_lim < 5: return
  sm = g.sm; jlid = si.var_id
@@ -215,14 +217,14 @@ try_neon_axpy(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc:
  g.a.align16(); lp8 = g.a.pos()
  g.a.ldp_q_off(1, 2, 10, -32); g.a.ldp_q_off(3, 4, 10, 0)
  g.a.ldp_q_off(5, 6, 11, -32); g.a.ldp_q_post(7, 16, 11, 64)
- g.a.fmla_2d(1, 5, 0); g.a.fmla_2d(2, 6, 0); g.a.fmla_2d(3, 7, 0); g.a.fmla_2d(4, 16, 0)
+ _fmul_add_2d(&g.a, 1, 5, 0); _fmul_add_2d(&g.a, 2, 6, 0); _fmul_add_2d(&g.a, 3, 7, 0); _fmul_add_2d(&g.a, 4, 16, 0)
  g.a.stp_q_off(1, 2, 10, -32); g.a.stp_q_post(3, 4, 10, 64)
  g.a.subs_imm(14, 14, 8); g.a.b_cc(a64_asm.CC_NE, (lp8 as int) - (g.a.pos() as int))
  g.a.sub_imm(10, 10, 32); g.a.sub_imm(11, 11, 32)
  g.a.patch_cc_here(j_t4, a64_asm.CC_LO)
  g.a.sub(14, 13, 9); g.a.cmp_imm(14, 4); j_done = g.a.reserve()
  g.a.ldp_q_off(1, 2, 10, 0); g.a.ldp_q_off(5, 6, 11, 0)
- g.a.fmla_2d(1, 5, 0); g.a.fmla_2d(2, 6, 0); g.a.stp_q_off(1, 2, 10, 0)
+ _fmul_add_2d(&g.a, 1, 5, 0); _fmul_add_2d(&g.a, 2, 6, 0); g.a.stp_q_off(1, 2, 10, 0)
  g.a.add_imm(9, 9, 4)
  g.a.patch_cc_here(j_done, a64_asm.CC_LO)
  st_loc(g, 9, jlid, T_U64)
@@ -239,19 +241,19 @@ _emit_k_step16(g *AGen, br, vm, lane uint) uses alloc:
  g.a.ldp_q_off(2, 3, br, 0); g.a.ldp_q_off(4, 5, br, 32)
  g.a.ldp_q_off(6, 7, br, 64); g.a.ldp_q_off(24, 25, br, 96)
  g.a.add_imm(br, br, 128)
- g.a.fmla_2d_elem(16, 2, vm, lane); g.a.fmla_2d_elem(17, 3, vm, lane)
- g.a.fmla_2d_elem(18, 4, vm, lane); g.a.fmla_2d_elem(19, 5, vm, lane)
- g.a.fmla_2d_elem(20, 6, vm, lane); g.a.fmla_2d_elem(21, 7, vm, lane)
- g.a.fmla_2d_elem(22, 24, vm, lane); g.a.fmla_2d_elem(23, 25, vm, lane)
+ _fmul_add_2d_elem(&g.a, 16, 2, vm, lane); _fmul_add_2d_elem(&g.a, 17, 3, vm, lane)
+ _fmul_add_2d_elem(&g.a, 18, 4, vm, lane); _fmul_add_2d_elem(&g.a, 19, 5, vm, lane)
+ _fmul_add_2d_elem(&g.a, 20, 6, vm, lane); _fmul_add_2d_elem(&g.a, 21, 7, vm, lane)
+ _fmul_add_2d_elem(&g.a, 22, 24, vm, lane); _fmul_add_2d_elem(&g.a, 23, 25, vm, lane)
 
 _emit_k_step4(g *AGen, br, vm, lane uint) uses alloc:
  g.a.ldp_q_post(2, 3, br, 32)
- g.a.fmla_2d_elem(16, 2, vm, lane); g.a.fmla_2d_elem(17, 3, vm, lane)
+ _fmul_add_2d_elem(&g.a, 16, 2, vm, lane); _fmul_add_2d_elem(&g.a, 17, 3, vm, lane)
 
 _not_in4(v, a, b, c, d uint) bool: v == NO || (v != a && v != b && v != c && v != d)
 
 /// Matches `for k..khi { aik = a[arow+k]; brow = k*stride; for j..jhi: c[crow+j] += aik * b[brow+j] }`
-/// and emits a 4-way k-jammed 16-wide NEON prefix (caller-saved V0..V7, V16..V25 only; exact sequential k FMA order).
+/// and emits a 4-way k-jammed 16-wide NEON prefix (caller-saved V0..V7, V16..V25 only; exact sequential IEEE-754 order).
 try_neon_gemm(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem:
  if g.esp != 0 || g.esp_lim < 5 || st.d != 3: return
  sm = g.sm; klid = si.var_id
@@ -356,7 +358,7 @@ try_neon_gemm(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc me
  g.a.stp_q_off(20, 21, 11, 64); g.a.stp_q_off(22, 23, 11, 96)
  g.a.add_imm(11, 11, 128)
  g.a.subs_imm(17, 17, 1); g.a.b_cc(a64_asm.CC_NE, (lp16 as int) - (g.a.pos() as int))
- // j-tail (0..15): 4-wide chunks then 0..3 scalar fmadd.
+ // j-tail (0..15): 4-wide chunks then 0..3 scalar fmul+fadd.
  g.a.log_imm(0x92000000, 17, 13, a64_asm.encode_logical_imm(15))
  j_jd0 = g.a.reserve()
  g.a.cmp_imm(17, 4); j_jt1 = g.a.reserve()
@@ -370,10 +372,10 @@ try_neon_gemm(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc me
  g.a.dup_d_lane1(21, 0); g.a.dup_d_lane1(23, 1)
  lp1 = g.a.pos()
  g.a.ldr_d_uoff(16, 11, 0)
- g.a.ldr_d_post(2, 0, 8); g.a.fmadd(true, 16, 2, 0, 16)
- g.a.ldr_d_post(2, 1, 8); g.a.fmadd(true, 16, 2, 21, 16)
- g.a.ldr_d_post(2, 15, 8); g.a.fmadd(true, 16, 2, 1, 16)
- g.a.ldr_d_post(2, 16, 8); g.a.fmadd(true, 16, 2, 23, 16)
+ g.a.ldr_d_post(2, 0, 8); g.a.fmul(true, 2, 2, 0); g.a.fadd(true, 16, 16, 2)
+ g.a.ldr_d_post(2, 1, 8); g.a.fmul(true, 2, 2, 21); g.a.fadd(true, 16, 16, 2)
+ g.a.ldr_d_post(2, 15, 8); g.a.fmul(true, 2, 2, 1); g.a.fadd(true, 16, 16, 2)
+ g.a.ldr_d_post(2, 16, 8); g.a.fmul(true, 2, 2, 23); g.a.fadd(true, 16, 16, 2)
  g.a.str_d_post(16, 11, 8)
  g.a.subs_imm(17, 17, 1); g.a.b_cc(a64_asm.CC_NE, (lp1 as int) - (g.a.pos() as int))
  g.a.patch_cbz_here(j_jd0, 17); g.a.patch_cbz_here(j_jd1, 17)

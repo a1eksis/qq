@@ -75,6 +75,27 @@ _slice_bounds(sm *Sema,id uint,pair bool) ?_Span:
  if !lo.local && !hi.local && lo.n>hi.n: return none
  _Span{base.r1 lo hi}
 
+// A slice of an inline array stays in that field. Stored views can point across fields.
+struct _FieldArg: root,slot uint, view bool
+
+_inline_arg(sc *SCtx,id uint) ?_FieldArg uses alloc:
+ sm=sc.sm; ctx=sm.ctx; e=ctx.exprs[id]
+ if e.kind==EK_CAST && sm.einfo[id].ty==T_STR { id=e.b; e=ctx.exprs[id] }
+ view=e.kind!=EK_ADDROF
+ if e.kind in EK_SLICE,EK_ADDROF: id=e.a
+ field=sm.einfo[id]; ty=field.ty
+ if ty==NO || (view && sm.tys[ty].kind!=K_ARRAY): return none
+ if sm.tys[ty].kind==K_STRUCT:
+  elem=sm.vec_buf_elem(ty)
+  if elem!=NO: ty=elem
+ if ty==NO || safety_util.is_escape_ty0(sm,ty): return none
+ if field.rk==RK_SELF_FIELD: return _FieldArg{sc.self_vid field.r2 view}
+ if field.rk!=RK_FIELD: return none
+ base=sm.einfo[ctx.exprs[id].a]
+ if base.rk==RK_SELF: return _FieldArg{sc.self_vid field.r2 view}
+ if base.rk!=RK_LOCAL: return none
+ _FieldArg{base.r1 field.r2 view}
+
 // Only relax the conflict between these operands, never the mutation checks.
 sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
  sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]
@@ -82,8 +103,12 @@ sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
  fn_=sm.einfo[ex.a]; f=fn_.r1
  if fn_.rk!=RK_FN || sm.fns[f].recv!=NO || sm.fns[f].par_n>=64 || sc.sum.stores.has(f): return false
  lhs=ctx.cargs[ex.d+i].val; rhs=ctx.cargs[ex.d+j].val
+ no_escape=(sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])==0
+ if no_escape:
+  if a=_inline_arg(sc,lhs):
+   if b=_inline_arg(sc,rhs): return (a.view || b.view) && a.root==b.root && a.slot!=b.slot
  if ctx.exprs[lhs].kind==EK_SLICE:
-  if (sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])!=0: return false
+  if !no_escape: return false
   x=_slice_bounds(sm,lhs,ex.ival==2) else return false
   y=_slice_bounds(sm,rhs,ex.ival==2) else return false
   return x.root==y.root && (_at_most(x.hi,y.lo) || _at_most(y.hi,x.lo))
@@ -92,27 +117,42 @@ sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
  // Distinct inline addresses need not imply distinct stored pointers.
  safety_field.separate_storage(st,a.r1,b.r1,false) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[a.ty].a) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[b.ty].a)
 
-_has_const_view(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
+_has_const_view(sm *Sema, ty uint, seen *Vec<uint>, indirect bool) bool uses alloc:
  if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return false
  seen.push(ty); t = sm.tys[ty]; k = t.kind
  if k == K_STR || (k == K_PTR && t.flag): return true
- if k == K_OPT || k == K_ARRAY: return _has_const_view(sm, t.a, seen)
+ if (k in K_OPT,K_ARRAY) || indirect&&(k in K_SLICE,K_PTR): return _has_const_view(sm, t.a, seen, indirect)
  if k == K_STRUCT:
   si = sm.structs[t.a]
-  for i..si.f_n { if _has_const_view(sm, sm.sfields[si.f_s + i].ty, seen) { return true } }
+  for i..si.f_n { if _has_const_view(sm, sm.sfields[si.f_s + i].ty, seen, indirect) { return true } }
   return false
  if k == K_ENUM:
   ei = sm.enums[t.a]
-  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if _has_const_view(sm, sm.vfields[vi.f_s + j].ty, seen) { return true } } }
+  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if _has_const_view(sm, sm.vfields[vi.f_s + j].ty, seen, indirect) { return true } } }
  false
 
 note_const_view(sc *SCtx, vid, ty uint) uses alloc:
- if vid >= sc.const_views.len || ty == NO || ty == T_ERR || sc.const_views[vid] != 0: return
+ if vid >= sc.const_views.len || ty == NO || ty == T_ERR || sc.const_views[vid] == 1: return
  t = sc.sm.tys[ty]; k = t.kind
  if k == K_STR || (k == K_PTR && t.flag) { sc.const_views[vid] = 1; return }
- if k != K_OPT && k != K_ARRAY && k != K_STRUCT && k != K_ENUM: return
- use seen = vec.new<uint>()
- if _has_const_view(sc.sm, ty, &seen): sc.const_views[vid] = 1
+ if !(k in K_OPT,K_ARRAY,K_STRUCT,K_ENUM,K_SLICE,K_PTR): return
+ // Cache only complete searches. An in-progress traversal can cut cycles at different depths.
+ if ty>=sc.view_types.len: safety_arena.zero_bvec(&sc.view_types,sc.sm.tys.len)
+ v=sc.view_types[ty]
+ if v==0:
+  use seen=vec.new<uint>()
+  if _has_const_view(sc.sm,ty,&seen,false): v=1
+  else:
+   seen.clear()
+   v=if _has_const_view(sc.sm,ty,&seen,true): 2 else: 3
+  sc.view_types[ty]=v
+ if v!=3: sc.const_views[vid]=v
+
+// A mutable descriptor does not freeze a table of rows, but its immutable payload still borrows bytes.
+reads_const_view(sc *SCtx,vid,owner uint) bool:
+ if vid>=sc.const_views.len: return false
+ view=sc.const_views[vid]
+ view==1||(view==2&&(owner&ROW_TABLE)==0)
 
 has_glob_alias(st *State, v uint) bool:
  if st.glob_alias.len == 0 || v >= st.flags.len || (st.flags[v] & FL_EDGED) == 0: return false
@@ -203,6 +243,40 @@ store_indirect_owners(sc *SCtx, st *State, target, dst uint, own *OwnPair) uses 
   if v == dst || safety_util.has_u(&own.b, v) || safety_util.has_u(&own.a, v): continue
   state_add_owners(st, v, own)
 
+// Apply matching targets' store rows. The receiver follows the explicit operands in the snapshot.
+indirect_stores(sc *SCtx,st *State,id,idx,recv,om uint) uses alloc mem io:
+ sm=sc.sm; ctx=sm.ctx; call=ctx.exprs[id]; n=call.ival
+ if n==0 || (!sc.sum.indirect.has(idx) && n<63): return
+ limit=if recv==NO && sm.tys[sm.einfo[call.a].ty].kind==K_CLOSURE: 63 else: 64
+ count=n+(if recv==NO: 0 else: 1)
+ for i..count:
+  dst=if i==n: 0 else: safety_util.arg_to_param(sm,id,i)+1
+  if dst!=0:
+   ty=safety_alias.param_type(sm,call.a,dst-1)
+   if ty==NO: continue
+   t=sm.tys[ty]
+   if !(t.kind==K_SLICE || t.kind==K_PTR && !t.flag) || !safety_util.can_store_escape(sm,ty): continue
+  target=if i==n: recv else: ctx.cargs[call.d+i].val
+  base=safety_alias.store_base(ctx,safety_util.peel_casts(ctx,target))
+  place=if ctx.exprs[base].kind==EK_ADDROF: ctx.exprs[base].a else: base
+  root=local_root_vid(sm,place)
+  use through=vec.new<uint>()
+  if place==base || root==NO:
+   for k..sc.c_obn[om+i]:
+    v=sc.c_bp[sc.c_obs[om+i]+k]
+    if v<st.flags.len && !_inherited(sc,st,base,v): through.push(v)
+  for j..count:
+   src=if j==n: 0 else: safety_util.arg_to_param(sm,id,j)+1
+   if src==dst || (src<limit && dst<limit && !sc.sum.indirect.contains(idx,dst,src)): continue
+   for v in through: safety_expr.add_flat_own(sc,st,v,om+j)
+   arg=if j==n: recv else: ctx.cargs[call.d+j].val
+   safety_pointer.retain_arg(sc,st,id,place,root,arg,om+j)
+  // Retained views constrain the pointer's lifetime without becoming write targets.
+  if through.len>0 && root!=NO:
+   for k..st.borrows.len:
+    e=st.borrows[k]
+    if e.src==root && !safety_util.has_u(&through,e.own): st.borrows[k].inherited=true
+
 taint_assign_escape(sc *SCtx, st *State, target, val uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; is_e = safety_util.is_escape_expr_ty(sm, target)
  if is_e:
@@ -284,24 +358,46 @@ _check_const_tail(sc *SCtx, s, n, tty uint) uses alloc mem io:
  ls = &sc.sm.ctx.stmts[sc.sm.ctx.ids[s + n - 1]]
  if ls.kind == SK_EXPR: check_const_value(sc, ls.a, tty)
 
-_is_const_rooted(sc *SCtx, eid uint) bool:
- sm = sc.sm; ctx = sm.ctx; cur = eid; d = 0
- while cur != NO && cur < ctx.exprs.len && d < 32:
-  if safety_arena.is_const_recv(sc, cur): return true
-  ex = &ctx.exprs[cur]; k = ex.kind
-  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_TRY || k == EK_SLICE: cur = ex.a
-  elif k == EK_CALL:
-   cei = &sm.einfo[ex.a]
-   if cei.rk == RK_METHOD && cei.r2 == 0 && ((sc.sum.ret_b[cei.r1] | sc.sum.ret_a[cei.r1]) & 1) != 0: cur = ctx.exprs[ex.a].a
+_const_tail(sc *SCtx,s,n uint) bool uses alloc mem:
+ if n==0: return false
+ ctx=sc.sm.ctx; stmt=ctx.stmts[ctx.ids[s+n-1]]
+ stmt.kind==SK_EXPR && const_rooted(sc,stmt.a)
+
+// Follow result paths only. A method may return a fresh value even on a const receiver.
+const_rooted(sc *SCtx,id uint) bool uses alloc mem:
+ sm=sc.sm; ctx=sm.ctx
+ while id!=NO&&id<sm.einfo.len:
+  ei=sm.einfo[id]; t=ei.ty
+  if ei.is_const_arr||ei.rk==RK_CONST_ARR||(t!=NO&&(sm.is_const_ptr(t)||sm.tys[t].kind==K_STR)): return true
+  if ei.rk==RK_WITH_FIELD: return ei.r1<sc.with_has.len&&(sc.with_has[ei.r1]&2)!=0
+  ex=ctx.exprs[id]; k=ex.kind
+  if k in EK_FIELD,EK_INDEX,EK_DEREF,EK_TRY,EK_SLICE: id=ex.a
+  elif k==EK_CAST: id=ex.b
+  elif k==EK_CALL:
+   ce=sm.einfo[ex.a]
+   if ce.rk==RK_METHOD&&ce.r2==0&&((sc.sum.ret_b[ce.r1]|sc.sum.ret_a[ce.r1])&1)!=0: id=ctx.exprs[ex.a].a
+   elif ce.rk==RK_IFACE_CALL: return const_rooted(sc,ctx.exprs[ex.a].a)&&safety_arena.iface_receiver(sc,ce.r1,ce.r2,true)
    else: return false
+  elif k==EK_COALESCE: return const_rooted(sc,ex.a)||const_rooted(sc,ex.b)
+  elif k==EK_IF:
+   d=ctx.ifs[ex.a]
+   if _const_tail(sc,d.th_s,d.th_n)||_const_tail(sc,d.eb_s,d.eb_n): return true
+   for i..d.el_n { el=ctx.elifs[d.el_s+i]; if _const_tail(sc,el.b_s,el.b_n): return true }
+   return false
+  elif k==EK_MATCH:
+   for i..ex.c { a=ctx.arms[ex.b+i]; if _const_tail(sc,a.b_s,a.b_n): return true }
+   return false
+  elif k==EK_CATCH:
+   if const_rooted(sc,ex.a): return true
+   for i..ex.c { a=ctx.carms[ex.b+i]; if _const_tail(sc,a.b_s,a.b_n): return true }
+   return false
   else: return false
-  d++
  false
 
 check_const_write_target(sc *SCtx, target uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || target == NO: return
  ex = &sc.sm.ctx.exprs[target]; k = ex.kind
- if (k == EK_FIELD || k == EK_INDEX || k == EK_DEREF) && _is_const_rooted(sc, ex.a):
+ if (k == EK_FIELD || k == EK_INDEX || k == EK_DEREF) && const_rooted(sc, ex.a):
   _emit_const_copy(sc, target, "cannot mutate through 'const' pointer or immutable target")
 
 check_const_value(sc *SCtx, id, tty uint) uses alloc mem io:
@@ -321,7 +417,7 @@ check_const_value(sc *SCtx, id, tty uint) uses alloc mem io:
   return
  if k == EK_MATCH { eb = ex.b; ec = ex.c; for i..ec { ar = &ctx.arms[eb + i]; _check_const_tail(sc, ar.b_s, ar.b_n, tty) }; return }
  if k == EK_CATCH { ea = ex.a; eb = ex.b; ec = ex.c; check_const_value(sc, ea, tty); for i..ec { ca = &ctx.carms[eb + i]; _check_const_tail(sc, ca.b_s, ca.b_n, tty) }; return }
- if _is_const_rooted(sc, id): _emit_const_copy(sc, id, "cannot copy mutable pointer or slice out of 'const' target")
+ if const_rooted(sc, id): _emit_const_copy(sc, id, "cannot copy mutable pointer or slice out of 'const' target")
 
 check_const_ret(sc *SCtx, id uint) uses alloc mem io:
  rt = if sc.fid != NO: sc.sm.fns[sc.fid].ret else: NO
@@ -329,11 +425,11 @@ check_const_ret(sc *SCtx, id uint) uses alloc mem io:
 
 check_const_match(sc *SCtx, scrut, bty uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || bty == NO || !safety_util.contains_mut_ptr0(sc.sm, bty): return
- if _is_const_rooted(sc, scrut): _emit_const_copy(sc, scrut, "cannot copy mutable pointer or slice out of 'const' target")
+ if const_rooted(sc, scrut): _emit_const_copy(sc, scrut, "cannot copy mutable pointer or slice out of 'const' target")
  else: check_const_value(sc, scrut, NO)
 
 check_const_for(sc *SCtx, iter, ety, fi, ln, col uint) uses alloc mem io:
- if !sc.in_trust && !sc.fn_has_mem && ety != NO && safety_util.contains_mut_ptr0(sc.sm, ety) && _is_const_rooted(sc, iter):
+ if !sc.in_trust && !sc.fn_has_mem && ety != NO && safety_util.contains_mut_ptr0(sc.sm, ety) && const_rooted(sc, iter):
   if safety_util.set_has_add(&sc.seen_e114, iter): err_code(sc.sm.ctx, "E114", fi, ln, col, "cannot iterate mutable pointers or slices out of 'const' target")
 
 check_const_struct_lit(sc *SCtx, sid, id uint) uses alloc mem io:

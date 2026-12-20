@@ -179,6 +179,11 @@ impl Checker<'_> {
     // for its strings, and track ordinary mutations for mutable or nested payloads.
     pub(super) fn index_owners(&self, arena: &Arena, base: ExprId, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
         let ty = self.expr_ty[base.0 as usize];
+        // (*v)[i] and v[i] copy the same element from a direct vector parameter.
+        if let Expr::Deref(inner) = arena.get_expr(base).0 && self.parameter_root(*inner, sc, st).is_some()
+            && ty != NO_TY && self.vec_buf_elem(ty).is_some_and(|(_, _, elem)| self.copied_row(elem)) {
+            return self.collect_owners(arena, *inner, sum, sc, st, out);
+        }
         if ty != NO_TY && let Some((_, _, elem)) = self.vec_buf_elem(ty)
             && let Some(ExprRes::FieldAccess(sid, _) | ExprRes::SelfField(sid, _)) = self.expr_res.get(&base)
         {
@@ -468,6 +473,7 @@ impl Checker<'_> {
         self.share_store((arena, sum), dst, root, sc, st, owners);
         if let Some(v) = root {
             st.add_owners(v, owners);
+            self.retain_slot(arena, dst, v, src, sum, sc, st);
             self.retain_vec_param(arena, dst, v, src, sum, sc, st);
         }
         // A pointer field names separate storage, even when its containing record is local.

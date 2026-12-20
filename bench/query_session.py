@@ -25,10 +25,11 @@ def session(qq, cwd, *entries, std=ROOT / "std"):
 
         def request(line, fresh=False):
             if fresh:
-                rows = line.startswith(("impact ", "refs "))
+                rows = line.startswith(("impact ", "refs ", "find "))
                 structured = line in ("c", "safety", "cost") or rows
                 args = [*line.split(), "--json"] if structured else line.split()
-                one = subprocess.run([qq, *args, *entries], cwd=cwd, env=env, capture_output=True, timeout=15)
+                roots = () if line.startswith("find ") else entries
+                one = subprocess.run([qq, *args, *roots], cwd=cwd, env=env, capture_output=True, timeout=15)
                 assert not one.stderr, (line, one.stderr[:500])
                 if structured:
                     result = json.loads(one.stdout)
@@ -412,7 +413,7 @@ def timings(qq, cwd, n):
              "edit dep": (dep, source, late, "c"),
              "edit dep x": (dep, source, late, "x pstmt.parse_block -b 2048")}
     with session(qq, cwd, ENTRY) as query:
-        for cmd in ("c", "safety", "cost", "impact str.Buf.push --count", "refs str.Buf.push --count", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
+        for cmd in ("c", "safety", "cost", "find parse decimal", "impact str.Buf.push --count", "refs str.Buf.push --count", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
             line = edits[cmd][3] if cmd in edits else cmd
             assert same(query, line)["ok"]
             live, cold = [], []

@@ -2,6 +2,7 @@
 
 import std/vec
 import std/net
+import std/rand
 import std/sync
 
 READY=0; PENDING_IO=1; PENDING_TIMER=2; DONE=3
@@ -23,7 +24,7 @@ struct Waker: rx,tx net.TcpStream
 
 waker() Waker!net uses io net:
  nonce byte[16]
- trust { sys_random(nonce.ptr,16) }==0 else net
+ rand.fill_random(nonce[..]) !rand: fail net
  ln=net.listen("127.0.0.1",0)?; port=ln.port()?
  tx=net.connect("127.0.0.1",port)?; _=tx.write_bytes(nonce[..])?
  got byte[16]
@@ -45,14 +46,15 @@ Waker.fd() int: rx.fd
 
 Waker.wake() bool uses io sync:
  if tx.fd<0: return false
- b byte[1]=[119]
- r=trust { write_fd(tx.fd as uint,b.ptr,1) }
- r>=0||r==-1
+ _=tx.write_some("w") !net: 0
+ true
 
 Waker.drain() uses io sync:
  if rx.fd<0: return
  buf byte[256]
- while trust { read_fd(rx.fd as uint,buf.ptr,256) }>0: continue
+ while true:
+  n=rx.read_into(buf[..]) !net: break
+  if n==0: break
 
 Waker.close() uses io { rx.close(); tx.close() }
 
@@ -147,7 +149,7 @@ test "async multi-wake drain, self-cancel, cancel-after-DONE, invalid-fd":
  rt.run()?; assert(thits==3&&rt.active_count()==0)
  sat=wait_ns(_UMAX); assert(sat.state==PENDING_TIMER&&sat.wake_ns==_UMAX)
  wc=Waker{rx=net.TcpStream{fd=-1} tx=net.TcpStream{fd=-1}}
- assert(!wc.wake()); wc.drain(); wc.close(); w.close()
+ assert(!wc.wake()); wc.drain()
 
 struct _Fair: fd int, ticks,seen uint, waiting bool
 

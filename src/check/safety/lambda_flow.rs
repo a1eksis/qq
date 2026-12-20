@@ -77,12 +77,14 @@ impl Checker<'_> {
     }
 
     pub(in super::super) fn loop_flow(&self, fl: &mut FlowCtx<'_>, mut step: impl FnMut(&mut FlowCtx<'_>)) {
+        let entry = fl.close;
         for _ in 0..8 {
             let (env, direct, pts, gl) = (fl.env.clone(), fl.direct.clone(), fl.pts.clone(), fl.glob_locals.clone());
             let caps = (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps);
             let values = |f: &FlowCtx<'_>| (f.ret, f.ret_a, f.store, f.store_a, f.mut_slots, f.glob, f.close, f.close_p, f.ret_close, f.mut_p, f.ar_m, f.backing_m);
             let before = values(fl);
             step(fl);
+            fl.close |= entry; // A loop may skip the restoring write.
             if before == values(fl) && env == fl.env && direct == fl.direct && pts == fl.pts && gl == fl.glob_locals
                 && caps == (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps) { return; }
         }

@@ -36,12 +36,9 @@ impl Checker<'_> {
                     if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                     self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || st.alias.contains(&v)
                 } else {
-                    if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) {
-                        self.consume_place(arena, id, sum, sc, st);
-                    }
-                    if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&id) && self.is_escape_expr_ty(id) {
-                        sc.with_roots.get(wn).is_some_and(|w| w.is_local_esc || w.vid.is_some_and(|v| st.alias.contains(&v)))
-                    } else { false }
+                    let esc = self.read_with_field(arena, id, sc, st, projected);
+                    if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                    esc
                 }
             }
             Expr::AddrOf(inner) => {
@@ -51,7 +48,7 @@ impl Checker<'_> {
             Expr::Call { callee, args, .. } => self.safety_call(arena, id, *callee, args, span, sum, sc, st),
             Expr::FStr(ps) => {
                 for p in ps { if let FPart::Expr(x, _) = p { self.safety_expr(arena, *x, sum, sc, st, Dest::Read); } }
-                false
+                self.expr_ty[id.0 as usize] == self.types.str_
             }
             Expr::ArrayLit(es) => {
                 self.check_const_array_lit(arena, id, es, sum, sc); self.check_elements((arena, sum, st), sc, id, es.iter().copied(), span);
@@ -69,11 +66,14 @@ impl Checker<'_> {
                 let sid_opt = (ty != NO_TY).then(|| if let Ty::Struct(s) = *self.types.get(ty) { Some(s) } else { None }).flatten();
                 let mut a = false;
                 for (fi, f) in fields.iter().enumerate() {
-                    a |= self.operand(arena, f.value, sum, sc, st, fi + 1 < fields.len());
-                    if !a && matches!(arena.get_expr(f.value).0, Expr::ArrayLit(_)) && let Some(sid) = sid_opt {
+                    let escapes = self.operand(arena, f.value, sum, sc, st, fi + 1 < fields.len());
+                    if a { continue; }
+                    a = escapes;
+                    if let Some(sid) = sid_opt && (matches!(arena.get_expr(f.value).0, Expr::ArrayLit(_))
+                        || escapes && self.is_ty(f.value, |t| matches!(t, Ty::Array { .. }))) {
                         let si = &self.types.structs[sid.0 as usize];
                         let k = f.name.as_ref().and_then(|n| si.field_index(n)).unwrap_or(fi);
-                        if let Some(fd) = si.fields.get(k) && self.types.is_slice_like(self.types.unwrap_opts(fd.ty)) { a = true; }
+                        if let Some(fd) = si.fields.get(k) { a = self.stored_escape(arena, f.value, fd.ty, escapes); }
                     }
                 }
                 a
@@ -113,12 +113,10 @@ impl Checker<'_> {
                     if st.closed.contains(&v) { self.emit_e123(sc, *base, span, format!("use of closed/freed variable '{nm}'")); }
                     else if st.moved.contains(&v) { self.emit_e123(sc, *base, span, format!("use of moved owning value '{nm}'")); }
                     st.alias.contains(&v)
-                } else if matches!(arena.get_expr(*base).0, Expr::Field { .. }) {
+                } else if matches!(arena.get_expr(*base).0, Expr::Field { .. }) || matches!(self.expr_res.get(base), Some(ExprRes::WithField(..))) {
                     self.read_expr(arena, *base, sum, sc, st, Dest::Read, true)
                 } else { self.safety_expr(arena, *base, sum, sc, st, Dest::Read) };
-                if !projected && !st.closed_paths.is_empty() && let Some((v, p)) = self.extract_var_path(arena, id, sc) && !p.is_empty() && st.is_path_closed(v, &p) {
-                    self.emit_e123(sc, id, span, format!("use of closed field '{}{p}'", sc.name_of(v)));
-                }
+                if !projected { self.check_closed_field(arena, id, sc, st); }
                 if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                 (be && (carries_ref || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
                     || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.local_root_vid(arena, id, sc).is_some())
@@ -242,20 +240,28 @@ impl Checker<'_> {
         }
         if sc.in_trust && matches!(res, Some(ExprRes::Builtin(Builtin::MemCopy))) && args.len() == 3 { self.revive_trust_dst(arena, args[0].value, sc, st); }
         self.check_call_aliasing(arena, id, callee, args, res.as_ref(), sum, sc, st, span);
+        let pending_recv = matches!(res.as_ref(), Some(ExprRes::MethodCall { func, recv })
+            if self.plan_receiver(arena, sc, sum, *func, *recv));
         let mut recv_esc = false;
         if !matches!(ce, Expr::Ident(_)) || matches!(res, None | Some(ExprRes::Local(_))) { recv_esc = self.safety_expr(arena, callee, sum, sc, st, Dest::Read); }
         let ord = self.call_arg_order.get(&id).cloned();
         self.check_const_call_args(arena, callee, args, res.as_ref(), ord.as_deref(), sum, sc);
         let wide = args.len() >= 64 || ord.as_ref().is_some_and(|o| o.iter().any(|&p| p >= 63));
-        let track = matches!(res, Some(ExprRes::IfaceCall { .. })) || matches!(res.as_ref(),
-            Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) if wide || !sum.fn_stores_arg[f.0 as usize].is_empty());
-        let (mut arg_escs, mut arg_owns, mut any_esc) = (Vec::with_capacity(args.len()), Vec::with_capacity(if track { args.len() } else { 0 }), false);
+        let track = match res.as_ref() {
+            Some(ExprRes::IfaceCall { .. }) => true,
+            Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => wide || !sum.fn_stores_arg[f.0 as usize].is_empty(),
+            _ => args.len() > 1 && self.is_ty(callee, |t| matches!(t, Ty::FnPtr { .. } | Ty::Closure { .. })),
+        };
+        let extra = usize::from(matches!(res, Some(ExprRes::IfaceCall { .. })));
+        let mut arg_owns = Vec::with_capacity(if track { args.len() + extra } else { 0 });
+        let (mut arg_escs, mut any_esc) = (Vec::with_capacity(args.len()), false);
         for (i, a) in args.iter().enumerate() {
             let ae = self.operand(arena, a.value, sum, sc, st, i + 1 < args.len());
             if track { arg_owns.push(self.expr_owners(arena, a.value, sum, sc, st)); }
             any_esc |= ae;
             arg_escs.push(ae);
         }
+        if pending_recv { self.check_receiver_args(arena, sc, sum, id, args); }
         let key = id.0 | (1 << 30);
         if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.fn_mutates_self[f.0 as usize] && let Some(sv) = sc.self_vid {
             st.invalidate_param_views(None, Some(span));
@@ -285,6 +291,7 @@ impl Checker<'_> {
                 return self.check_call_args(arena, id, *func, Some((*recv, rvid, can_st, recv_is_local)), args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st);
             }
             Some(ExprRes::IfaceCall { recv, iface, method }) => {
+                if !args.is_empty() { arg_owns.push(self.expr_owners(arena, *recv, sum, sc, st)); }
                 return self.safety_iface_call(arena, id, *recv, *iface, *method, args, ord.as_deref(), &arg_escs, &arg_owns, any_esc, recv_esc, key, span, sum, sc, st);
             }
             Some(ExprRes::Fn(func)) => return self.check_call_args(arena, id, *func, None, args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st),
@@ -298,7 +305,7 @@ impl Checker<'_> {
             _ => {
                 let ct = self.expr_ty[callee.0 as usize];
                 if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) {
-                    return self.safety_fnptr_call(arena, id, callee, ct, args, &arg_escs, any_esc, recv_esc, key, span, sum, sc, st);
+                    return self.safety_fnptr_call(arena, id, callee, ct, args, &arg_escs, &arg_owns, any_esc, recv_esc, key, span, sum, sc, st);
                 }
             }
         }

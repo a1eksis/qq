@@ -308,7 +308,7 @@ impl Checker<'_> {
                 if self.types.is_float(lt) || self.types.is_float(rt) || (hint.is_some() && le.is_some() && re.is_some()) {
                     return self.fold_float(arena, (*lhs, left), (*rhs, right), *op, hint, report);
                 }
-                if let (Some(a), Some(b)) = (le, re) { return self.eval_exact_bin(*op, a, b, lt, rt); }
+                if let (Some(a), Some(b)) = (le, re) { return self.eval_exact_bin(*op, a, b, lt, rt, span, report); }
                 let ty = if matches!(op, BinOp::Shl | BinOp::Shr) { lt }
                     else if le.is_some() { rt } else if re.is_some() { lt } else { self.unify_ty(lt, rt) };
                 self.eval_const_bin(*op, lv, rv, ty).map(|(v, t)| (v, t, None))
@@ -452,25 +452,35 @@ impl Checker<'_> {
         ct
     }
 
-    fn eval_exact_bin(&self, op: BinOp, a: ExactInt, b: ExactInt, lt: TyId, rt: TyId) -> Option<EvalRes> {
+    #[allow(clippy::too_many_arguments)]
+    fn eval_exact_bin(&mut self, op: BinOp, a: ExactInt, b: ExactInt, lt: TyId, rt: TyId, span: Span, report: bool) -> Option<EvalRes> {
         if op.is_cmp() {
+            if a.ovf || b.ovf {
+                if report { self.diags.error("E116", span, "integer constant overflow in comparison"); }
+                return None;
+            }
             let ord = ExactInt::cmp_ord(a, b);
             let r = match op {
-                BinOp::Eq => !a.ovf && !b.ovf && ord.is_eq(), BinOp::Ne => a.ovf || b.ovf || ord.is_ne(),
+                BinOp::Eq => ord.is_eq(), BinOp::Ne => ord.is_ne(),
                 BinOp::Lt => ord.is_lt(), BinOp::Le => ord.is_le(), BinOp::Gt => ord.is_gt(), BinOp::Ge => ord.is_ge(), _ => false,
             };
             return Some((ConstVal::Int(i128::from(r)), self.types.bool_, None));
         }
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
             let (az, bz) = (a.mag != 0 || a.ovf, b.mag != 0 || b.ovf);
-            let r = if op == BinOp::LogAnd { az && bz } else { az || bz };
-            return Some((ConstVal::Int(i128::from(r)), self.types.bool_, None));
+            return Some((ConstVal::Int(i128::from(if op == BinOp::LogAnd { az && bz } else { az || bz })), self.types.bool_, None));
+        }
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) {
+            let ex = match op {
+                BinOp::Add => ExactInt::add(a, b), BinOp::Sub => ExactInt::add(a, b.neg()), BinOp::Mul => ExactInt::mul(a, b),
+                _ => ExactInt::div_rem(a, b, op == BinOp::Rem)?,
+            };
+            let ty = if !ex.neg && lt != self.types.i64_ && rt != self.types.i64_ { self.types.u64_ } else { self.types.i64_ };
+            return Some((ConstVal::Int(ex.to_i128()), ty, Some(ex)));
         }
         if !a.neg && !b.neg && !a.ovf && !b.ovf && lt != self.types.i64_ && rt != self.types.i64_ {
             let (x, y) = (a.mag, b.mag);
             let r = match op {
-                BinOp::Add => x.wrapping_add(y), BinOp::Sub => x.wrapping_sub(y), BinOp::Mul => x.wrapping_mul(y),
-                BinOp::Div if y != 0 => x / y, BinOp::Rem if y != 0 => x % y,
                 BinOp::And => x & y, BinOp::Or => x | y, BinOp::Xor => x ^ y,
                 BinOp::Shl => x.wrapping_shl((y as u32) & 63), BinOp::Shr => x.wrapping_shr((y as u32) & 63),
                 _ => return None,
@@ -478,8 +488,6 @@ impl Checker<'_> {
             return Some((ConstVal::Int(i128::from(r)), self.types.u64_, Some(ExactInt::u64(r))));
         }
         let ex = match op {
-            BinOp::Add => ExactInt::add(a, b), BinOp::Sub => ExactInt::add(a, b.neg()), BinOp::Mul => ExactInt::mul(a, b),
-            BinOp::Div | BinOp::Rem => ExactInt::div_rem(a, b, op == BinOp::Rem)?,
             BinOp::And => ExactInt::from_i64((a.raw() & b.raw()) as i64, a.ovf || b.ovf),
             BinOp::Or => ExactInt::from_i64((a.raw() | b.raw()) as i64, a.ovf || b.ovf),
             BinOp::Xor => ExactInt::from_i64((a.raw() ^ b.raw()) as i64, a.ovf || b.ovf),

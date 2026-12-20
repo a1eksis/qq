@@ -1,0 +1,128 @@
+"""Owners chosen inside an expression move at the selected producer."""
+
+from . import ALL_RT_INTERP_PROFILES, Case
+from .destruction import _TRACE
+
+
+def _run(name, body):
+    return Case("transfer_" + name, "temporal", "run", "pass", _TRACE + body,
+                profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
+
+
+def _check(name, body):
+    return Case("transfer_" + name, "temporal", "check", "err:E123", _TRACE + body, selfhost_strict=True)
+
+
+CASES = [
+    *[
+        _run(kind, f"""f(flag bool) uses mem:
+ a ?Leaf=Leaf{{1}}
+ b ?Leaf=Leaf{{2}}
+ {head} x=({select}):
+  record(x.n+3){tail}
+ record(8)
+main() uses mem:
+ f(true)
+ f(false)
+ assert(trace==41825281&&count==8)
+""") for kind, head, select, tail in (
+            ("if", "if", "if flag: a else: b", ""),
+            ("elif", "if false: record(9)\n elif", "match flag { true: a, false: b }", ""),
+            ("while", "while", "match flag { true: a, false: b }", "\n  break"),
+        )
+    ],
+    _run("if_none", """f(flag bool) uses mem:
+ a ?Leaf=Leaf{1}
+ if x=(if flag: a else: none): record(x.n+1)
+ record(3)
+main() uses mem:
+ f(true)
+ f(false)
+ assert(trace==21331&&count==5)
+"""),
+    *[
+        _run(kind, f"""enum E: A(Leaf), B(Leaf)
+f(flag bool) uses mem:
+ a=E.A(Leaf{{1}})
+ b=E.B(Leaf{{2}})
+ match ({select}) {{ A(x): record(x.n+3), B(x): record(x.n+3) }}
+ record(8)
+main() uses mem:
+ f(true)
+ f(false)
+ assert(trace==41825281&&count==8)
+""") for kind, select in (
+            ("match_if", "if flag: a else: b"),
+            ("match_match", "match flag { true: a, false: b }"),
+        )
+    ],
+    _run("match_default", """enum E: A(Leaf), Empty
+f(flag bool) uses mem:
+ a ?E=if flag: E.A(Leaf{1}) else: none
+ b=E.A(Leaf{2})
+ match (a ?? b) { A(x): record(x.n+3), Empty: record(7) }
+ record(8)
+main() uses mem:
+ f(true)
+ f(false)
+ assert(trace==4182528&&count==7)
+"""),
+    _check("use_chosen", """f(flag bool) uses mem:
+ a ?Leaf=Leaf{1}
+ if x=(if flag: a else: none): record(x.n)
+ if y=a: record(y.n)
+"""),
+    _check("use_selected_enum", """enum E: A(Leaf), Empty
+f(flag bool) uses mem:
+ e=E.A(Leaf{1})
+ match (if flag: e else: E.Empty) { A(x): record(x.n), Empty: record(2) }
+ match e { A(x): record(x.n), Empty: record(3) }
+"""),
+]
+
+CASES += [
+    _run("try", """enum E: A(Leaf), Empty
+get(ok bool) E!bad { ok else bad; E.A(Leaf{1}) }
+trial(ok bool)!bad uses mem:
+ match get(ok)? { A(x): record(x.n+3), Empty: record(7) }
+ record(8)
+main() uses mem:
+ trial(true) !bad: record(5)
+ trial(false) !bad: record(5)
+ assert(trace==4185&&count==4)
+"""),
+    _run("catch", """get(ok bool) ?Leaf!bad { ok else bad; Leaf{1} }
+f(ok bool) uses mem:
+ b ?Leaf=Leaf{2}
+ if x=(get(ok) !bad: b): record(x.n+3)
+ record(8)
+main() uses mem:
+ f(true)
+ f(false)
+ assert(trace==4182528&&count==7)
+"""),
+    _run("wild", """enum E: A(Leaf), B(Leaf), Empty
+f(flag bool) uses mem:
+ a=E.A(Leaf{1})
+ b=E.B(Leaf{2})
+ match (if flag: a else: b) { A(x): record(x.n+3), _: record(9) }
+ record(8)
+main() uses mem:
+ f(true)
+ f(false)
+ assert(trace==41822981&&count==8)
+"""),
+    _run("ignored", """enum E: Single(Leaf), Pair(Leaf,Leaf), Empty
+make(k uint) E: if k==0: E.Single(Leaf{1}) elif k==1: E.Pair(Leaf{2},Leaf{3}) else: E.Empty
+main() uses mem:
+ for i..3:
+  match make(i) { Pair(_,_) | Single(_): record(7), _: record(8) }
+ assert(trace==173278&&count==6)
+"""),
+    _check("nonexhaustive", """enum E: A(Leaf), B(Leaf)
+f(flag bool) uses mem:
+ a=E.A(Leaf{1})
+ b=E.B(Leaf{2})
+ match (if flag: a else: b) { A(x): record(x.n) }
+"""),
+]

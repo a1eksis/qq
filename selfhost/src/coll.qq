@@ -6,16 +6,84 @@ reg_mods(sm *Sema) uses alloc mem:
   sm.mod_map.set(sm.ctx.mods[mi].name, mi)
  imports.reg_imports(sm)
 
-reg_shells(sm *Sema) uses alloc mem:
+_decl_key(sm *Sema, mi uint, dl Decl) str uses alloc mem:
+ if dl.kind == DK_FN:
+  fd = sm.ctx.fndecls[dl.a]
+  if fd.recv.len > 0: return key_mi2(&sm.ctx.sp, mi, fd.recv, fd.name)
+  return key_mi(&sm.ctx.sp, mi, fd.name)
+ key_mi(&sm.ctx.sp, mi, dl.name)
+
+_dup_decl_err(sm *Sema, dl Decl) uses alloc mem io:
+ sp = &sm.ctx.sp
+ disp = if dl.kind == DK_FN && sm.ctx.fndecls[dl.a].recv.len > 0: join3(sp, sm.ctx.fndecls[dl.a].recv, ".", sm.ctx.fndecls[dl.a].name) else: dl.name
+ msg = join3(sp, "duplicate declaration '", disp, "'")
+ err_code(sm.ctx, "E118", dl.file, dl.line, dl.col, msg)
+
+_check_dup_fields(sm *Sema, fi, s, n uint) uses alloc mem io:
+ if n <= 16:
+  for i..n:
+   f = sm.ctx.fields[s + i]
+   for j..i:
+    if sm.ctx.fields[s + j].name == f.name { err_code(sm.ctx, "E118", fi, f.line, f.col, join3(&sm.ctx.sp, "duplicate field '", f.name, "'")); break }
+  return
+ use seen = map.str_new()
+ for i..n:
+  f = sm.ctx.fields[s + i]
+  if seen.has(f.name): err_code(sm.ctx, "E118", fi, f.line, f.col, join3(&sm.ctx.sp, "duplicate field '", f.name, "'"))
+  else: seen.set(f.name, 1)
+
+_check_dup_params(sm *Sema, fi, s, n uint) uses alloc mem io:
+ if n <= 16:
+  for i..n:
+   p = sm.ctx.params[s + i]; if p.name == "_": continue
+   for j..i:
+    if sm.ctx.params[s + j].name == p.name { err_code(sm.ctx, "E118", fi, p.line, p.col, join3(&sm.ctx.sp, "duplicate parameter '", p.name, "'")); break }
+  return
+ use seen = map.str_new()
+ for i..n:
+  p = sm.ctx.params[s + i]; if p.name == "_": continue
+  if seen.has(p.name): err_code(sm.ctx, "E118", fi, p.line, p.col, join3(&sm.ctx.sp, "duplicate parameter '", p.name, "'"))
+  else: seen.set(p.name, 1)
+
+_check_dup_enum(sm *Sema, dl Decl) uses alloc mem io:
+ if dl.d <= 16:
+  for i..dl.d:
+   v = sm.ctx.variants[dl.c + i]
+   for j..i:
+    if sm.ctx.variants[dl.c + j].name == v.name { err_code(sm.ctx, "E118", dl.file, v.line, v.col, join3(&sm.ctx.sp, "duplicate variant '", v.name, "'")); break }
+   _check_dup_fields(sm, dl.file, v.f_s, v.f_n)
+  return
+ use seen = map.str_new()
+ for i..dl.d:
+  v = sm.ctx.variants[dl.c + i]
+  if seen.has(v.name): err_code(sm.ctx, "E118", dl.file, v.line, v.col, join3(&sm.ctx.sp, "duplicate variant '", v.name, "'"))
+  else: seen.set(v.name, 1)
+  _check_dup_fields(sm, dl.file, v.f_s, v.f_n)
+
+_check_dup_iface(sm *Sema, dl Decl) uses alloc mem io:
+ use seen = map.str_new()
+ for i..dl.b:
+  im = sm.ctx.imethods[dl.a + i]
+  if seen.has(im.name): err_code(sm.ctx, "E118", dl.file, im.line, im.col, join3(&sm.ctx.sp, "duplicate method '", im.name, "'"))
+  else: seen.set(im.name, 1)
+  _check_dup_params(sm, dl.file, im.par_s, im.par_n)
+
+reg_shells(sm *Sema) uses alloc mem io:
  for _i..sm.ctx.mods.len: sm.mod_has_enum.push(0)
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
+  use seen = map.str_new()
   for di..m.decl_n:
    idx = m.decl_s + di
    dl = sm.ctx.decls[idx]
    k = dl.kind
+   if k == DK_TEST: continue
+   dk = _decl_key(sm, mi, dl)
+   if seen.has(dk) { _dup_decl_err(sm, dl); continue }
+   seen.set(dk, idx)
    mk = key_mi(&sm.ctx.sp, mi, dl.name)
    if k == DK_STRUCT:
+    _check_dup_fields(sm, dl.file, dl.c, dl.d)
     if dl.b == 0:
      sid = sm.structs.len
      sm.structs.push(SInfo{module=mi decl_idx=idx name=dl.name orig_name="" is_packed=dl.flag align=1})
@@ -25,6 +93,7 @@ reg_shells(sm *Sema) uses alloc mem:
      sm.gstructs.push(GenTmpl{module=mi decl_idx=idx})
      sm.gstruct_map.set(mk, gid)
    elif k == DK_ENUM:
+    _check_dup_enum(sm, dl)
     if dl.b == 0:
      eid = sm.enums.len
      sm.enums.push(EInfo{module=mi decl_idx=idx name=dl.name orig_name="" size=4 align=4})
@@ -34,6 +103,7 @@ reg_shells(sm *Sema) uses alloc mem:
      sm.genums.push(GenTmpl{module=mi decl_idx=idx})
      sm.genum_map.set(mk, gid)
    elif k == DK_IFACE:
+    _check_dup_iface(sm, dl)
     iid = sm.ifaces.len
     sm.ifaces.push(IfaceInfo{name=dl.name module=mi file=dl.file line=dl.line col=dl.col})
     sm.iface_map.set(mk, iid)
@@ -46,48 +116,68 @@ reg_shells(sm *Sema) uses alloc mem:
     cid = sm.consts.len
     sm.consts.push(ConstInfo{ty=T_U64 ftxt="" is_priv=pool.is_priv(dl.name)})
     sm.const_map.set(mk, cid)
+   elif k == DK_FN:
+    fd = sm.ctx.fndecls[dl.a]; _check_dup_params(sm, fd.file, fd.par_s, fd.par_n)
+   elif k == DK_EXTERN:
+    _check_dup_params(sm, dl.file, dl.a, dl.b)
 
-resolve_aliases(sm *Sema) uses alloc mem:
+resolve_aliases(sm *Sema) uses alloc mem io:
+ na = sm.ealiases.len
+ if na == 0: return
+ use al_mod = vec.with_cap<uint>(na); use al_decl = vec.with_cap<uint>(na)
+ for _..na { al_mod.push(0); al_decl.push(NO) }
  kb byte[128]
- for _p..16:
-  chg = false
-  for mi..sm.ctx.mods.len:
-   m = sm.ctx.mods[mi]
-   for di..m.decl_n:
-    dl = sm.ctx.decls[m.decl_s + di]
-    if dl.kind != DK_ERRALIAS: continue
-    aid = sm.ealias_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)) ?? NO
-    if aid == NO: continue
-    ev = mono.resolve_err_set(sm, mi, dl.a, dl.b, dl.c, dl.d)
-    cur = sm.ealiases[aid]
-    diff = !cur.ready || cur.n != ev.len
-    if !diff:
-     for i..ev.len:
-      if sm.strs[cur.s + i] != ev[i] { diff = true; break }
-    if diff:
-     en = ev.len; es = sm.push_strs(ev)
-     sm.ealiases[aid].s = es
-     sm.ealiases[aid].n = en
-     sm.ealiases[aid].ready = true
-     chg = true
-    else: ev.close()
-  if !chg: break
+ for mi..sm.ctx.mods.len:
+  m = sm.ctx.mods[mi]
+  for di..m.decl_n:
+   idx = m.decl_s + di; dl = sm.ctx.decls[idx]
+   if dl.kind != DK_ERRALIAS: continue
+   aid = sm.ealias_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)) ?? NO
+   if aid != NO && al_decl[aid] == NO { al_mod[aid] = mi; al_decl[aid] = idx }
+ use color = vec.zeros<byte>(na); use cyclic = vec.zeros<byte>(na)
+ use in_pos = vec.with_cap<uint>(na); for _..na: in_pos.push(0)
+ use stk_u = vec.new<uint>(); use stk_i = vec.new<uint>(); use order = vec.with_cap<uint>(na)
+ for root..na:
+  if color[root] != 0 || al_decl[root] == NO: continue
+  color[root] = 1; in_pos[root] = 0; stk_u.push(root); stk_i.push(0)
+  while stk_u.len > 0:
+   top = stk_u.len - 1; u = stk_u[top]; ti = stk_i[top]
+   dl = sm.ctx.decls[al_decl[u]]; tot = dl.b + dl.d
+   if ti >= tot { stk_u.truncate(top); stk_i.truncate(top); color[u] = 2; order.push(u); continue }
+   stk_i[top] = ti + 1
+   tg = if ti < dl.b: sm.ctx.strs[dl.a + ti] else: sm.ctx.strs[dl.c + (ti - dl.b)]
+   v = imports.lookup_err_alias(sm, al_mod[u], tg)
+   if v == NO || al_decl[v] == NO: continue
+   if color[v] == 0 { color[v] = 1; in_pos[v] = stk_u.len; stk_u.push(v); stk_i.push(0) }
+   elif color[v] == 1 { for k in in_pos[v]..stk_u.len: cyclic[stk_u[k]] = 1 }
+ for aid..na:
+  if cyclic[aid] != 0:
+   dl = sm.ctx.decls[al_decl[aid]]
+   err_code(sm.ctx, "E117", dl.file, dl.line, dl.col, join3(&sm.ctx.sp, "cyclic error alias '", dl.name, "'"))
+   sm.ealiases[aid].ready = true
+ for oi..order.len:
+  u = order[oi]; if cyclic[u] != 0: continue
+  dl = sm.ctx.decls[al_decl[u]]
+  ev = mono.resolve_err_set(sm, al_mod[u], dl.a, dl.b, dl.c, dl.d)
+  en = ev.len; es = sm.push_strs(ev)
+  sm.ealiases[u].s = es; sm.ealiases[u].n = en; sm.ealiases[u].ready = true
 
 step_types(sm *Sema, rep bool) uint uses alloc mem io:
  chg = NO; kb byte[128]
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
   for di..m.decl_n:
-   dl = sm.ctx.decls[m.decl_s + di]
+   idx = m.decl_s + di; dl = sm.ctx.decls[idx]
    if dl.kind == DK_STRUCT && dl.b == 0:
     if sid = sm.struct_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)):
-     if mono.layout_struct(sm, sid, mi, dl.c, dl.d, 0, 0, dl.file, rep): chg = m.decl_s + di
+     if sm.structs[sid].decl_idx == idx && mono.layout_struct(sm, sid, mi, dl.c, dl.d, 0, 0, dl.file, rep): chg = idx
    elif dl.kind == DK_ENUM && dl.b == 0:
     if eid = sm.enum_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)):
-     if mono.layout_enum(sm, eid, mi, dl.c, dl.d, 0, 0, dl.file, rep): chg = m.decl_s + di
+     if sm.enums[eid].decl_idx == idx && mono.layout_enum(sm, eid, mi, dl.c, dl.d, 0, 0, dl.file, rep): chg = idx
    elif dl.kind == DK_IFACE:
     if iid = sm.iface_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)):
-     if _step_iface(sm, iid, mi, dl, rep): chg = m.decl_s + di
+     inf = sm.ifaces[iid]
+     if inf.file == dl.file && inf.line == dl.line && inf.col == dl.col && _step_iface(sm, iid, mi, dl, rep): chg = idx
  chg
 
 _step_iface(sm *Sema, iid uint, mi uint, dl Decl, rep bool) bool:
@@ -150,10 +240,15 @@ reg_vals_fns(sm *Sema) uses alloc mem io:
  kb byte[128]
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
+  use seen = map.str_new()
   for di..m.decl_n:
    idx = m.decl_s + di
    dl = sm.ctx.decls[idx]
    k = dl.kind
+   if k != DK_TEST:
+    dk = _decl_key(sm, mi, dl)
+    if seen.has(dk): continue
+    seen.set(dk, idx)
    if k == DK_EXTERN:
     pv = vec.with_cap<uint>(dl.b)
     for j..dl.b:

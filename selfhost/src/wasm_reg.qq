@@ -249,7 +249,7 @@ emit_cond_i32(g *WGen, eid uint, neg bool) uses alloc mem:
  if k == EK_BINARY:
   op = ex.a
   if op == BO_LAND || op == BO_LOR:
-   if is_pure_cond(g, ex.c) && (_is_01_cond(g, ex.b) || ((op == BO_LOR) != neg)):
+   if is_pure_cond(g, ex.c):
     emit_cond_i32(g, ex.b, neg); emit_cond_i32(g, ex.c, neg)
     wasm_enc.op(&g.b, if (op == BO_LAND) != neg: I32_AND else: I32_OR); return
    emit_cond_i32(g, ex.b, false); begin_if(g, I32)
@@ -276,6 +276,7 @@ emit_cond_i32(g *WGen, eid uint, neg bool) uses alloc mem:
      nz = if rc.ok && rc.v == 0: ex.b else: ex.c
      if _try_ld_u8_i32(g, nz):
       if eff == BO_EQ: wasm_enc.op(&g.b, I32_EQZ)
+      elif g.sm.einfo[nz].ty != T_BOOL { wasm_enc.op(&g.b, I32_EQZ); wasm_enc.op(&g.b, I32_EQZ) }
       return
      wasm_expr.emit_val(g, nz, NO); wasm_enc.op(&g.b, I64_EQZ)
      if eff == BO_NE: wasm_enc.op(&g.b, I32_EQZ)
@@ -287,7 +288,7 @@ emit_cond_i32(g *WGen, eid uint, neg bool) uses alloc mem:
   isz = g.sm.ty_size(g.sm.unwrap_opt(ct))
   ao = wasm_expr.emit_val_i32_off(g, eid); mem_op(&g.b, I32_LD8_U, 0, ao + isz)
   if neg: wasm_enc.op(&g.b, I32_EQZ)
- elif _try_ld_u8_i32(g, eid) { if neg: wasm_enc.op(&g.b, I32_EQZ) }
+ elif _try_ld_u8_i32(g, eid) { if neg: wasm_enc.op(&g.b, I32_EQZ) elif ct != T_BOOL { wasm_enc.op(&g.b, I32_EQZ); wasm_enc.op(&g.b, I32_EQZ) } }
  else { wasm_expr.emit_val(g, eid, NO); wasm_enc.op(&g.b, I64_EQZ); if !neg: wasm_enc.op(&g.b, I32_EQZ) }
 
 _try_ld_u8_i32(g *WGen, eid uint) bool:
@@ -298,7 +299,6 @@ _try_ld_u8_i32(g *WGen, eid uint) bool:
  if ei.rk == RK_CONST || ei.rk == RK_ENUM_VAL || ei.rk == RK_SLICE_LEN || ei.rk == RK_SLICE_PTR || (ei.rk == RK_CAPTURE && ei.r2 != 0): return false
  off = wasm_expr.emit_addr_i32_off(g, eid); mem_op(&g.b, I32_LD8_U, 0, off); true
 
-_is_01_cond(g *WGen, eid uint) bool { k = g.sm.ctx.exprs[eid].kind; k == EK_BOOL || k == EK_BINARY || k == EK_CHAINED || k == EK_IN || (k == EK_UNARY && g.sm.ctx.exprs[eid].a == UO_NOT) }
 is_pure_cond(g *WGen, eid uint) bool:
  ex = g.sm.ctx.exprs[eid]; k = ex.kind
  if k == EK_BOOL: return true

@@ -6,7 +6,7 @@ use super::collect::Checker;
 use super::fx::*;
 use super::safety_state::*;
 use super::safety_sum::SafetySummaries;
-use super::safety_util::{collect_defer_closes, contains_mut_ptr};
+use super::safety_util::{contains_mut_ptr, peel_casts};
 use super::*;
 
 pub(super) const RET_SENTINEL: VarId = u32::MAX;
@@ -374,7 +374,12 @@ impl Checker<'_> {
     pub(super) fn affect_pointers(&mut self, arena: &Arena, target: ExprId, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, close: Option<(ExprId, &str)>) {
         let mut id = target;
         loop {
-            if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) {
+            if let Some((cid, kind)) = close && matches!(self.expr_res.get(&id), Some(ExprRes::WithField(..)))
+                && !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Iface(_))) {
+                self.close_with_aliases(arena, target, id, (cid, kind, span), sc, st);
+                return;
+            }
+            if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Iface(_))) {
                 let roots = self.pointer_values(arena, id, sum, sc, st, close.is_none());
                 if let Some((cid, kind)) = close {
                     let root = self.extract_var_path(arena, id, sc);
@@ -391,9 +396,13 @@ impl Checker<'_> {
                         if root.as_ref().is_some_and(|p| p.0 == v) { continue; }
                         let mut path = origin.map_or_else(String::new, |p| p.path.clone());
                         path.push_str(&suffix);
-                        if seen.insert((v, path.clone())) { self.close_vid(cid, v, &path, span, sc, st, kind, key, skip); }
+                        seen.insert((v, path));
                     }
-                    if seen.len() > 1 { self.check_close_roots(sc, st, cid, span, seen.iter().map(|r| r.0)); }
+                    if seen.len() > 1 && self.check_close_roots(sc, st, cid, span, seen.iter().map(|r| r.0)) { return; }
+                    if seen.is_empty() && !sc.in_trust && self.indirect_slot(arena, id) {
+                        self.emit_e123(sc, cid, span, "cannot determine the owner of this cleanup target".into());
+                    }
+                    for (v, path) in seen { self.close_vid(cid, v, &path, span, sc, st, kind, key, skip); }
                     return;
                 }
                 for (v, _, _) in roots {
@@ -405,6 +414,11 @@ impl Checker<'_> {
             id = *base;
             if close.is_none() && !matches!(arena.get_expr(id).0, Expr::Field { .. }) && !self.pointer_alias(id, sc, st) { break; }
         }
+    }
+
+    fn indirect_slot(&self, arena: &Arena, id: ExprId) -> bool {
+        self.is_ty(id, |t| matches!(t, Ty::Iface(_))
+            || (matches!(t, Ty::Ptr { .. }) && matches!(arena.get_expr(id).0, Expr::Index { .. })))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -426,16 +440,23 @@ impl Checker<'_> {
                 self.emit_e130(sc, call_id.0, span, msg, mutation);
                 return;
             }
-            self.check_cleanup_borrow(arena, sc, st, vid, tt, call_id, span, sum, whole);
+            // Closing a stored alias consumes the pointee, never its table or wrapper.
+            if !whole && kind == "close" && self.indirect_slot(arena, target) {
+                self.check_cleanup_borrow(arena, sc, st, vid, tt, call_id, span, sum, false);
+                self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind)));
+                return;
+            }
             let is_ptr = path.is_empty() && tt != NO_TY && !sum.is_owning_ty(&self.types, tt) && (matches!(self.types.get(tt), Ty::Ptr { .. }) || super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), tt, &mut Vec::new()));
+            if is_ptr && let Some(bs) = st.borrows.get(&vid) && bs.len() > 1
+                && self.check_close_roots(sc, st, call_id, span, bs.iter().copied()) { return; }
+            self.check_cleanup_borrow(arena, sc, st, vid, tt, call_id, span, sum, whole);
             if is_ptr {
                 if st.moved.contains(&vid) { self.emit_e123(sc, call_id, span, format!("use of moved owning value '{nm}'")); }
                 else if st.closed.contains(&vid) { self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed variable '{nm}'")); }
                 if let Some(bs) = st.borrows.get(&vid).cloned() && !bs.is_empty() {
-                    if bs.len() > 1 { self.check_close_roots(sc, st, call_id, span, bs.iter().copied()); }
                     for o in bs {
                         let paths = self.close_paths(st, vid, o);
-                        if paths.len() > 1 { self.check_close_roots(sc, st, call_id, span, paths.iter().map(|_| o)); }
+                        if paths.len() > 1 && self.check_close_roots(sc, st, call_id, span, paths.iter().map(|_| o)) { return; }
                         for p in paths { self.close_vid(call_id, o, &p, span, sc, st, kind, key, Some(vid)); }
                         if o != vid { record_invalidation(&mut st.invalidated, vid, o, Some(span)); }
                     }
@@ -452,7 +473,7 @@ impl Checker<'_> {
         } else {
             match arena.get_expr(target).0 {
                 Expr::AddrOf(inner) | Expr::Deref(inner) | Expr::Try(inner) | Expr::Cast { inner, .. } => self.close_target(arena, call_id, *inner, span, sum, sc, st, kind),
-                Expr::Field { .. } => self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind))),
+                Expr::Field { .. } | Expr::Index { .. } => self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind))),
                 Expr::StructLit { fields, .. } => for f in fields {
                     if self.expr_ty[f.value.0 as usize] != NO_TY && contains_mut_ptr(&self.types, self.expr_ty[f.value.0 as usize], &mut Vec::new()) {
                         self.close_target(arena, call_id, f.value, span, sum, sc, st, kind);

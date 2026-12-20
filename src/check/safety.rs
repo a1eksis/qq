@@ -245,8 +245,7 @@ impl Checker<'_> {
                         (false, false, Default::default())
                     }
                 };
-                let vt_in = if vt != NO_TY { self.types.unwrap_opts(vt) } else { NO_TY };
-                if let Some(v) = value && matches!(arena.get_expr(*v).0, Expr::ArrayLit(_)) && vt_in != NO_TY && self.types.is_slice_like(vt_in) { esc = true; }
+                if let Some(v) = value { esc = self.stored_escape(arena, *v, vt, esc); }
                 let vid = self.def_local(arena, (2, sid.0), name, *value, sum, sc);
                 if vt != NO_TY { self.check_chan_send(vt, span, sc); }
                 st.raii.remove(&vid); st.deferred.remove(&vid);
@@ -277,11 +276,14 @@ impl Checker<'_> {
             Stmt::With(target) => {
                 let is_p = self.escape_store_target(arena, *target, sum, sc, st, true).is_some();
                 let vid = self.local_root_vid(arena, *target, sc);
-                let is_c = self.is_const_recv(arena, *target, sc);
+                let is_c = self.is_const_rooted(arena, *target, sum, sc);
                 self.check_const_value(arena, *target, None, sum, sc); let e_esc = self.safety_expr(arena, *target, sum, sc, st, Dest::Read);
                 let is_l = e_esc || (!self.is_ty(*target, |t| matches!(t, Ty::Ptr { .. })) && vid.is_some());
                 if let Some((key, _)) = self.stmt_with_key.get(&sid) {
-                    sc.with_roots.insert(key.clone(), WithRoot { is_param_esc: is_p, is_local_esc: is_l, is_const: is_c, vid });
+                    let place = self.with_place(arena, *target, sc);
+                    let aliases = self.with_aliases(arena, *target, place.as_ref(), sum, sc, st);
+                    let (owner, named) = self.with_owner(arena, *target, sc);
+                    sc.with_roots.insert(key.clone(), WithRoot { is_param_esc: is_p, is_local_esc: is_l, is_const: is_c, vid, place, aliases, owner, named });
                 }
             }
             Stmt::Return(val) => { self.function_exit(arena, *val, sum, sc, st, fe); st.diverged = true; }
@@ -313,25 +315,17 @@ impl Checker<'_> {
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
                 let ipa = self.is_param_alias_expr(arena, *iter, sum, sc, st);
                 let ie = self.safety_expr(arena, *iter, sum, sc, st, Dest::Read);
-                let mut iown = self.expr_owners(arena, *iter, sum, sc, st);
-                if self.is_ty(*iter, |t| matches!(t, Ty::Array { .. }))
-                    || self.expr_ty[iter.0 as usize] != NO_TY && self.vec_buf_elem(self.expr_ty[iter.0 as usize]).is_some()
-                {
-                    self.collect_place_owners(arena, *iter, sum, sc, st, &mut iown.0);
-                }
                 let elem = self.stmt_var_ty.get(&sid).copied();
                 if let Some(et) = elem {
                     self.check_const_for(arena, *iter, et, span, sum, sc);
                     if sum.is_owning_ty(&self.types, et) { self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for'; index with '&' instead".into()); }
                 }
                 let mark = sc.iter_owners.len();
-                let copy = elem.filter(|&t| self.copied_pointer(t));
-                sc.iter_owners.extend(iown.0.iter().map(|&root| (root, copy.filter(|_| root & SLICE_PARAM != 0))));
-                if elem.is_some_and(|t| self.copied_row(t)) { iown.0.retain(|v| v & ROW_TABLE == 0); }
+                let iown = self.element_owners(arena, *iter, elem, sum, sc, st);
                 self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), idx_var.as_deref()], v0_esc: ie, v0_pa: ipa, v0_owners: iown, filter: *filter, invs, body }, sum, sc, st, fe);
                 sc.iter_owners.truncate(mark);
             }
-            Stmt::Defer(body) => self.register_defer(arena, sid, body, sc, st),
+            Stmt::Defer(body) => self.register_defer(arena, sid, body, sum, sc, st),
             Stmt::Trust { body, .. } => {
                 let prev = sc.in_trust; sc.in_trust = true;
                 let r = self.safety_block(arena, body, sum, sc, st, dest, fe);
@@ -364,8 +358,7 @@ impl Checker<'_> {
         let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
         sc.index_roots.truncate(mark);
 
-        let tt_in = if tt != NO_TY { self.types.unwrap_opts(tt) } else { NO_TY };
-        if op == AssignOp::Set && matches!(arena.get_expr(value).0, Expr::ArrayLit(_)) && tt_in != NO_TY && self.types.is_slice_like(tt_in) { val_esc = true; }
+        if op == AssignOp::Set { val_esc = self.stored_escape(arena, value, tt, val_esc); }
         if op == AssignOp::Set && let Expr::Ident(n) = te && self.is_local_expr(target) {
             self.check_chan_send(tt, span, sc);
             let vid = match sc.lookup(n) {
@@ -388,20 +381,22 @@ impl Checker<'_> {
             self.bind_checked_value(arena, vid, value, sum, sc, st);
             return;
         }
-        let mut reinit = op == AssignOp::Set && matches!(te, Expr::Deref(p) if self.revive_closed_deref(arena, *p, sc, st));
-        if !indexed && !reinit && (op != AssignOp::Set || !matches!(te, Expr::Ident(_))) {
-            if op == AssignOp::Set && let Expr::Field { base, .. } = te
+        let owning = op == AssignOp::Set && sum.is_owning_expr(&self.types, &self.expr_ty, target);
+        let restored = owning && matches!(te, Expr::Deref(p) if self.restore_param(*p, sc, st));
+        let mut reinit = restored || (op == AssignOp::Set && !owning && matches!(te, Expr::Deref(p) if self.revive_closed_deref(arena, *p, sc, st)));
+        let shorthand = matches!(self.expr_res.get(&target), Some(ExprRes::WithField(..)));
+        if !indexed && !reinit && (op != AssignOp::Set || !matches!(te, Expr::Ident(_)) || shorthand) {
+            if op == AssignOp::Set && (matches!(te, Expr::Field { .. }) || shorthand) && !st.closed_paths.is_empty()
                 && let Some((v, p)) = self.extract_var_path(arena, target, sc)
                 && !p.is_empty() && !st.closed.contains(&v) && !st.freed.contains(&v) && !st.moved.contains(&v) && st.is_path_closed(v, &p)
             {
                 reinit = true;
-                self.safety_expr(arena, *base, sum, sc, st, Dest::Read);
+                if let Expr::Field { base, .. } = te { self.safety_expr(arena, *base, sum, sc, st, Dest::Read); }
             } else {
                 self.safety_expr(arena, target, sum, sc, st, Dest::Place);
             }
         }
-        if op == AssignOp::Set && matches!(te, Expr::Field { .. } | Expr::Index { .. } | Expr::Deref(_))
-            && sum.is_owning_expr(&self.types, &self.expr_ty, target) {
+        if owning && !restored && dest != Dest::Discard {
             self.replace_field(arena, sid, target, reinit, &own, sum, sc, st);
         }
         self.check_const_write_target(arena, target, sum, sc); self.arm_write(arena, target, sid, sc, st);
@@ -425,7 +420,7 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_if(&mut self, arena: &Arena, p: &IfParts<'_>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
         let cpa = self.is_param_alias_expr(arena, p.cond, sum, sc, st);
-        let ce = self.safety_expr(arena, p.cond, sum, sc, st, Dest::Read);
+        let ce = self.safety_expr(arena, p.cond, sum, sc, st, self.binding_dest(arena, p.cond, p.cond_bind.is_some(), sum));
         let cown = self.expr_owners(arena, p.cond, sum, sc, st);
         let (mut acc, has_else, mut esc, mut rsnap) = (None, !p.else_body.is_empty(), false, None);
         let mut s_then = st.clone();
@@ -442,7 +437,7 @@ impl Checker<'_> {
         let mut cur = st.clone();
         for (eb, ec, ebody) in p.elifs {
             let epa = self.is_param_alias_expr(arena, *ec, sum, sc, &cur);
-            let ece = self.safety_expr(arena, *ec, sum, sc, &mut cur, Dest::Read);
+            let ece = self.safety_expr(arena, *ec, sum, sc, &mut cur, self.binding_dest(arena, *ec, eb.is_some(), sum));
             let eown = self.expr_owners(arena, *ec, sum, sc, &cur);
             let mut se = cur.clone();
             sc.scopes.push(FxMap::default());
@@ -472,7 +467,8 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_match(&mut self, arena: &Arena, scrut: ExprId, arms: &[MatchArm], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
         let spa = self.is_param_alias_expr(arena, scrut, sum, sc, st);
-        let se = self.safety_expr(arena, scrut, sum, sc, st, Dest::Read);
+        let binding = self.binding_dest(arena, scrut, true, sum);
+        let se = self.safety_expr(arena, scrut, sum, sc, st, binding);
         let sown = self.expr_owners(arena, scrut, sum, sc, st);
         let root = if spa && sown.0.is_empty() { self.local_root_vid(arena, scrut, sc) } else { None };
         let st_ty = self.expr_ty[scrut.0 as usize];
@@ -490,7 +486,12 @@ impl Checker<'_> {
             State::merge_into(&mut acc, sa);
         }
         if dest == Dest::Return { sc.ret_snap = rsnap; }
-        if st_ty == NO_TY || !match_is_exhaustive(&self.types, st_ty, arms) { State::merge_into(&mut acc, st.clone()); }
+        if st_ty == NO_TY || !match_is_exhaustive(&self.types, st_ty, arms) {
+            if binding == Dest::Move {
+                self.emit_e123(sc, scrut, arena.get_expr(scrut).1, "match on an owning temporary requires all variants or a wildcard".into());
+            }
+            State::merge_into(&mut acc, st.clone());
+        }
         let (raii, deferred) = (std::mem::take(&mut st.raii), std::mem::take(&mut st.deferred));
         *st = acc.unwrap_or(State { diverged: true, ..Default::default() });
         (st.raii, st.deferred) = (raii, deferred);

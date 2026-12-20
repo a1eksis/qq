@@ -1,0 +1,89 @@
+/// A with binding records the root and projection once, before later shadowing.
+import ast.*; import safety_state.*
+
+// Save pointees with their existing one-based projection IDs, before any shadowing.
+with_aliases(sc *SCtx, st *State, id, vid uint) uses alloc:
+ if !sc.sm.is_ptr(sc.sm.einfo[id].ty): return
+ use roots = safety_pointer.pointer_values(sc, st, id)
+ start = sc.with_aliases.len
+ for r in roots:
+  if r.base == vid: continue
+  seen = false
+  for j in start..sc.with_aliases.len:
+   prev = sc.with_aliases[j]
+   if prev.owner == r.base && prev.pid == r.via.pid { seen = true; break }
+  if !seen: sc.with_aliases.push(WithAlias{r.base r.via.pid})
+
+close_with_aliases(sc *SCtx, st *State, target, slot, cid, fi, ln, col uint, kind str) uses alloc mem io:
+ if slot >= sc.with_has.len || sc.with_has[slot] == 0: return
+ root = sc.with_roots[slot]
+ if root.count == 0: return
+ offset = root.place.path.len; start = root.first; count = root.count
+ p = safety_borrow.extract_var_path(sc, target)
+ if !p.ok || p.path.len < offset: return
+ if count > 1:
+  for i..count:
+   v = sc.with_aliases[start+i].owner
+   if v < st.live.len && st.live[v] != 0:
+    emit_e123(sc, cid, fi, ln, col, "ambiguous cleanup target, close each owner in its own branch")
+    return
+ for i..count:
+  a = sc.with_aliases[start+i]; v = a.owner
+  prefix = if a.pid==0: "" else: sc.cp_strs[a.pid-1]
+  path = pool.join2(sc.sp,prefix,p.path[offset..])
+  safety.close_vid(sc, cid, v, path, fi, ln, col, st, kind, cid|(1<<30), p.vid)
+
+with_place(sc *SCtx, id uint) safety_borrow.VarPath uses alloc:
+ ctx = sc.sm.ctx
+ if ctx.exprs[id].kind == EK_ADDROF:
+  id = ctx.exprs[id].a
+  if ctx.exprs[id].kind == EK_DEREF: id = ctx.exprs[id].a
+ safety_borrow.extract_var_path(sc, id)
+
+// The AST already stores the path in reverse order. Fill the final string
+// backwards instead of imposing a fixed depth or allocating segment arrays.
+build(sc *SCtx, start, path_len uint, head str, slot uint = NO) str uses alloc:
+ offset = if slot == NO: 0 else: sc.with_roots[slot].place.path.len
+ if path_len == 0 && offset == 0:
+  if head.len == 0: return ""
+  return trust { pool.join2(sc.sp, ".", head) }
+ base = offset + (if head.len == 0: 0 else: head.len + 1)
+ size = path_len + base
+ p = trust { sc.sp.alloc_bytes(size)[..size] }
+ if offset > 0:
+  prefix = sc.with_roots[slot].place.path
+  for i..offset: p[i] = prefix[i]
+ if head.len > 0:
+  p[offset] = '.'
+  for i..head.len: p[offset + i + 1] = head[i]
+ cur = start; pos = size
+ while pos > base:
+  ex = sc.sm.ctx.exprs[cur]
+  if ex.kind==EK_DEREF { cur=ex.a; continue }
+  if ex.kind == EK_FIELD:
+   pos -= ex.s.len + 1; p[pos] = '.'
+   for i..ex.s.len: p[pos + 1 + i] = ex.s[i]
+  else:
+   ix = sc.sm.ctx.exprs[ex.b].ival; n = str.digits10(ix)
+   pos -= n + 2; p[pos] = '['; p[pos + n + 1] = ']'
+   _=str.fmt_u64(ix, p[pos + 1..pos + 1 + n])
+  cur = ex.a
+ p as str
+
+read_with(sc *SCtx, id, slot uint, st *State, projected bool) uses alloc mem io:
+ if slot >= sc.with_has.len || sc.with_has[slot] == 0: return
+ p = sc.with_roots[slot].place
+ if !p.ok || p.vid >= st.flags.len: return
+ flags = st.flags[p.vid]
+ if (flags & (FL_CLOSED | FL_MOVED)) != 0:
+  e = sc.sm.ctx.exprs[id]; name = lname(sc, p.vid)
+  msg = if (flags & FL_CLOSED) != 0: f"use of closed/freed variable '{name}'" else: f"use of moved owning value '{name}'"
+  emit_e123(sc, id, e.file, e.line, e.col, sc.sm.ctx.sp.take(&msg))
+ elif !projected && st.cpaths.len > 0: check_closed_field(sc, id, st)
+
+check_closed_field(sc *SCtx, id uint, st *State) uses alloc mem io:
+ p = safety_borrow.extract_var_path(sc, id)
+ if p.ok && p.path.len > 0 && state_is_path_closed(sc, st, p.vid, p.path):
+  e = sc.sm.ctx.exprs[id]
+  msg = f"use of closed field '{lname(sc, p.vid)}{p.path}'"
+  emit_e123(sc, id, e.file, e.line, e.col, sc.sm.ctx.sp.take(&msg))

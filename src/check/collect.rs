@@ -194,7 +194,12 @@ impl Checker<'_> {
         match self.types.get(ty) {
             Ty::Ptr { inner, .. } | Ty::Slice(inner) | Ty::Array { inner, .. } | Ty::Opt(inner) => self.ty_mono_ok(*inner, d + 1, budget),
             Ty::FnPtr { params, ret } | Ty::Closure { params, ret, .. } => self.ty_mono_ok(*ret, d + 1, budget) && params.iter().all(|&p| self.ty_mono_ok(p, d + 1, budget)),
-            Ty::Struct(sid) => self.types.structs[sid.0 as usize].generic_origin.as_ref().is_none_or(|(_, _, a)| a.iter().all(|&x| self.ty_mono_ok(x, d + 1, budget))),
+            Ty::Struct(sid) => {
+                let si = &self.types.structs[sid.0 as usize];
+                if si.name.starts_with("__tup$") { si.fields.iter().all(|f| self.ty_mono_ok(f.ty, d + 1, budget)) }
+                else { si.generic_origin.as_ref().is_none_or(|(_, _, a)| a.iter().all(|&x| self.ty_mono_ok(x, d + 1, budget))) }
+            }
+            Ty::Enum(eid) => self.types.enums[eid.0 as usize].generic_origin.as_ref().is_none_or(|(_, _, a)| a.iter().all(|&x| self.ty_mono_ok(x, d + 1, budget))),
             _ => true,
         }
     }
@@ -281,9 +286,7 @@ impl Checker<'_> {
                     Decl::Const { name, doc, span, .. } | Decl::Global { name, doc, span, .. }
                     | Decl::Struct { name, doc, span, .. } | Decl::Enum { name, doc, span, .. }
                     | Decl::Iface { name, doc, span, .. } | Decl::ErrAlias { name, doc, span, .. }
-                    | Decl::ExternFn { name, doc, span, .. } => {
-                        Some((name.clone(), doc.as_str(), *span))
-                    }
+                    | Decl::ExternFn { name, doc, span, .. } => Some((name.clone(), doc.as_str(), *span)),
                     Decl::Fn(f) => Some((f.recv.as_ref().map_or_else(|| f.name.clone(), |r| format!("{r}.{}", f.name)), f.doc.as_str(), f.span)),
                     Decl::Test { .. } => None,
                 };
@@ -295,6 +298,7 @@ impl Checker<'_> {
                     }
                     if !doc.is_empty() { self.docs.insert((mi, k), doc.to_string()); }
                 }
+                self.check_dup_decl_members(d);
                 match d {
                     Decl::Struct { name, type_params, packed, span, .. } if type_params.is_empty() => {
                         self.push_struct_shell(mi, name.clone(), *packed, None, *span);

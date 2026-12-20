@@ -1,4 +1,5 @@
-use crate::ast::{ExprId, Stmt, StmtId};
+use crate::ast::{Expr, ExprId, Stmt, StmtId};
+use crate::check::{Builtin, ExprRes};
 use crate::mir::lower::{Cleanup, Lowerer, Val, VarLoc};
 use crate::mir::{BasicBlock, BlockId, Inst, Local, MBinOp, MUnOp, TRAP_ENS, TRAP_UNHANDLED_ERR, Term};
 use crate::types::{Layout, MAX_TYPE_BYTES, Ty, TyId};
@@ -26,6 +27,24 @@ impl Lowerer<'_> {
     pub(super) fn lower_scalar_ok(&mut self, id: ExprId) -> Option<Local> { self.lower_expr_ok(id).map(Val::as_scalar) }
     pub(super) fn coerce_ok(&mut self, val: Val, from: TyId, to: TyId) -> Option<Val> { let v = self.coerce(val, from, to); (!self.terminated).then_some(v) }
     pub(super) fn lvalue_ok(&mut self, id: ExprId) -> Option<Local> { let a = self.lower_lvalue(id); (!self.terminated).then_some(a) }
+
+    pub(super) fn arg_read_only(&self, id: ExprId) -> bool {
+        match self.c.program.arena.get_expr(id).0 {
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None | Expr::Ident(_) | Expr::DotIdent(_) => true,
+            Expr::Field { base: e, .. } | Expr::Deref(e) | Expr::AddrOf(e) | Expr::Unary { inner: e, .. } | Expr::Cast { inner: e, .. } => self.arg_read_only(*e),
+            Expr::Binary { lhs, rhs, .. } | Expr::Index { base: lhs, idx: rhs, .. } => self.arg_read_only(*lhs) && self.arg_read_only(*rhs),
+            _ => false,
+        }
+    }
+
+    pub(super) fn arg_can_alias(&self, id: ExprId) -> bool {
+        match self.c.program.arena.get_expr(id).0 {
+            Expr::Str(_) | Expr::ArrayLit(_) | Expr::StructLit { .. } | Expr::FStr(_) | Expr::None | Expr::Lambda { .. } => false,
+            Expr::Ident(_) | Expr::Field { .. } => !matches!(self.c.expr_res.get(&id), Some(ExprRes::ConstStr(_) | ExprRes::ConstArray(_))),
+            Expr::Call { .. } => matches!(self.c.expr_res.get(&id), Some(ExprRes::Builtin(Builtin::Cast(_)))),
+            _ => true,
+        }
+    }
 
     pub(super) fn alloc_slot(&mut self, size: u64, align: u64) -> u32 {
         let a = align.clamp(1, 16);

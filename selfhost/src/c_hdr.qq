@@ -20,18 +20,24 @@ struct _PlanCtx:
  need_str, need_bytes, need_packed, need_alignas bool
 
 path_base(p str) str:
- if i = str.last_index_of_byte(p, '/'): p[i + 1..] else: p
+ s = if i = str.last_index_of_byte(p, '/'): i + 1 else: 0
+ if j = str.last_index_of_byte(p[s..], '\\'): s += j + 1
+ p[s..]
 
 default_lib_out(sp *Pool, src, tgt str) str uses alloc mem:
  stem = str.path_stem(src)
  if stem.len == 0: stem = "qq"
- join3(sp, "lib", stem, if tgt == "so": ".so" else: ".dylib")
+ if tgt == "dll": join2(sp, stem, ".dll")
+ else: join3(sp, "lib", stem, if tgt == "so": ".so" elif tgt == "staticlib": ".a" else: ".dylib")
 
-default_hdr_out(sp *Pool, lib_out str) str uses alloc mem:
- base_s = if sl = str.last_index_of_byte(lib_out, '/'): sl + 1 else: 0
- if dot = str.last_index_of_byte(lib_out[base_s..], '.'):
-  if dot > 0: return join2(sp, lib_out[..base_s + dot], ".h")
- join2(sp, lib_out, ".h")
+replace_ext(sp *Pool, p, ext str) str uses alloc mem:
+ base_s = if sl = str.last_index_of_byte(p, '/'): sl + 1 else: 0
+ if bs = str.last_index_of_byte(p[base_s..], '\\'): base_s += bs + 1
+ if dot = str.last_index_of_byte(p[base_s..], '.'):
+  if dot > 0: return join2(sp, p[..base_s + dot], ext)
+ join2(sp, p, ext)
+
+default_hdr_out(sp *Pool, lib_out str) str uses alloc mem: replace_ext(sp, lib_out, ".h")
 
 _is_c_kw(s str) bool:
  if s in "auto","break","case","char","const","continue","default","do","double","else","enum","extern","float","for","goto","if","inline","int","long","register","restrict","return","short","signed","sizeof","static","struct","switch","typedef","union","unsigned","void","volatile","while": return true
@@ -44,7 +50,7 @@ _is_c_reserved(s str) bool:
  if s in "FILE","EOF","NULL","errno","stdin","stdout","stderr","printf","fprintf","sprintf","snprintf","scanf","puts","putchar","fopen","fclose","fread","fwrite","malloc","calloc","realloc","free","exit","abort","atexit","atoi","atol","strtol": return true
  if s in "memcpy","memmove","memset","memcmp","strlen","strcmp","strncmp","strcpy","strncpy","open","close","read","write","lseek","pipe","dup","dup2","fork","execve","stat","unlink","link","chmod","kill","signal","raise","sleep","usleep","time","clock","rand","srand": return true
  if s in "abs","labs","div","ldiv","sin","cos","tan","sqrt","pow","exp","log","floor","ceil","fabs","send","recv","socket","bind","listen","accept","connect","poll","select","index","rindex","y0","y1","j0","j1": return true
- s in "NAN","INFINITY","HUGE_VAL","bool","true","false","size_t","ssize_t","ptrdiff_t","intptr_t","uintptr_t","int8_t","uint8_t","int16_t","uint16_t","int32_t","uint32_t","int64_t","uint64_t","offsetof"
+ s in "NAN","INFINITY","HUGE_VAL","DllMain","bool","true","false","size_t","ssize_t","ptrdiff_t","intptr_t","uintptr_t","int8_t","uint8_t","int16_t","uint16_t","int32_t","uint32_t","int64_t","uint64_t","offsetof"
 
 _is_c_bad(s str) bool: _is_c_kw(s) || _is_c_reserved(s)
 
@@ -265,28 +271,32 @@ _push_decl(p const *AbiPlan, sm const *Sema, tid uint, nm str, b *str.Buf) uses 
 
 _emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
  if p.need_packed:
-  b.push("#if defined(__GNUC__) || defined(__clang__)\n#define QQ_ABI_PACKED __attribute__((packed))\n#else\n#define QQ_ABI_PACKED\n#endif\n\n")
+  b.push("#ifndef QQ_ABI_PACKED\n#if defined(__GNUC__) || defined(__clang__)\n#define QQ_ABI_PACKED __attribute__((packed))\n#else\n#define QQ_ABI_PACKED\n#endif\n#endif\n\n")
  if p.need_alignas:
-  b.push("#ifdef __cplusplus\n#define QQ_ABI_ALIGNAS(n) alignas(n)\n#else\n#define QQ_ABI_ALIGNAS(n) _Alignas(n)\n#endif\n\n")
+  b.push("#ifndef QQ_ABI_ALIGNAS\n#ifdef __cplusplus\n#define QQ_ABI_ALIGNAS(n) alignas(n)\n#elif defined(_MSC_VER) && !defined(__clang__)\n#define QQ_ABI_ALIGNAS(n) __declspec(align(n))\n#else\n#define QQ_ABI_ALIGNAS(n) _Alignas(n)\n#endif\n#endif\n\n")
  if p.need_str:
-  b.push("typedef struct {\n    const uint8_t *ptr;\n    uint64_t len;\n} qq_str;\n\n")
+  b.push("#ifndef QQ_STR_DEFINED\n#define QQ_STR_DEFINED\ntypedef struct {\n    const uint8_t *ptr;\n    uint64_t len;\n} qq_str;\n#endif\n\n")
  if p.sids.len > 0:
   for i..p.sids.len:
    nm = p.s_names[p.sids[i]]
    b.push("typedef struct "); b.push(nm); b.push_byte(' '); b.push(nm); b.push(";\n")
   b.push_byte('\n')
+ use tag = str.buf_with_cap(16)
  for i..p.sl_elems.len:
   key = p.sl_elems[i]; el = key >> 1; ic = (key & 1) != 0
-  b.push("typedef struct {\n    ")
+  tag.clear(); _push_slice_tag(p, sm, el, &tag); ts = tag.as_str()
+  gpf = if ic: "QQ_CSLICE_" else: "QQ_SLICE_"
+  b.push("#ifndef "); b.push(gpf); b.push(ts); b.push("_DEFINED\n#define "); b.push(gpf); b.push(ts); b.push("_DEFINED\ntypedef struct {\n    ")
   if ic: b.push("const ")
   _push_pub_ty(p, sm, el, b)
   b.push(" *ptr;\n    uint64_t len;\n} ")
   b.push(if ic: "qq_cslice_" else: "qq_slice_")
-  _push_slice_tag(p, sm, el, b); b.push(";\n")
+  b.push(ts); b.push(";\n")
   if el == T_U8 && !ic: b.push("typedef qq_slice_u8 qq_bytes;\n")
-  b.push_byte('\n')
+  b.push("#endif\n\n")
  for i..p.sids.len:
   sid = p.sids[i]; si = sm.structs[sid]
+  if si.is_packed: b.push("#ifdef _MSC_VER\n#pragma pack(push, 1)\n#endif\n")
   b.push(if si.is_packed: "struct QQ_ABI_PACKED " else: "struct ")
   b.push(p.s_names[sid]); b.push(" {\n")
   cur = 0; any = false; sal = if si.is_packed || si.align < 1: 1 else: si.align
@@ -303,7 +313,9 @@ _emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
    cur = f.off + fsz; any = true
   if align_u(cur, sal) < si.size:
    b.push("    uint8_t _qq_pad_end["); b.push_u64(si.size - cur); b.push("];\n")
-  b.push("};\n\n")
+  b.push("};\n")
+  if si.is_packed: b.push("#ifdef _MSC_VER\n#pragma pack(pop)\n#endif\n")
+  b.push_byte('\n')
 
 _push_fn_sig(p const *AbiPlan, sm *Sema, fid uint, prefix str, b *str.Buf) uses alloc mem:
  f = sm.fns[fid]
@@ -319,17 +331,30 @@ _push_fn_sig(p const *AbiPlan, sm *Sema, fid uint, prefix str, b *str.Buf) uses 
  b.push_byte(')')
 
 /// Emits a self-contained C11/C++11 `.h` header for all exported root-module functions.
-emit_header(sm *Sema, p const *AbiPlan) str uses alloc mem:
+emit_header(sm *Sema, p const *AbiPlan, is_dll bool) str uses alloc mem:
  use b = str.buf_with_cap(1024)
  mname = if sm.ctx.mods.len > 0: sm.ctx.mods[0].name else: "qq"
  b.push("/* Generated by qq — C11 ABI header for module `"); b.push(mname); b.push("`. */\n")
  b.push("#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n")
+ if is_dll:
+  b.push("#ifndef QQ_API\n#if defined(_WIN32) && !defined(QQ_STATIC)\n#define QQ_API __declspec(dllimport)\n#else\n#define QQ_API extern\n#endif\n#endif\n\n")
  b.push("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
  _emit_abi_types(p, sm, &b)
+ pfx = if is_dll: "QQ_API " else: "extern "
  for i..p.fids.len:
-  _push_fn_sig(p, sm, p.fids[i], "extern ", &b)
+  _push_fn_sig(p, sm, p.fids[i], pfx, &b)
   b.push(";\n")
  b.push("\n#ifdef __cplusplus\n}\n#endif\n")
+ sm.ctx.sp.dup(b.as_str())
+
+/// Emits a Windows Module-Definition `.def` export table for `-t dll`.
+emit_def(sm *Sema, p const *AbiPlan, lib_name str) str uses alloc mem:
+ use b = str.buf_with_cap(128)
+ if lib_name.len > 0 && !str.contains(lib_name, "\"") && !str.contains(lib_name, " "):
+  b.push("LIBRARY "); b.push(lib_name); b.push_byte('\n')
+ b.push("EXPORTS\n")
+ for i..p.fids.len:
+  b.push("    "); b.push(sm.fns[p.fids[i]].name); b.push_byte('\n')
  sm.ctx.sp.dup(b.as_str())
 
 _emit_static_asserts(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
@@ -391,6 +416,20 @@ _emit_wrapper_fn(p const *AbiPlan, sm *Sema, fid uint, b *str.Buf) uses alloc me
   b.push("    return "); b.push(call.as_str()); b.push(";\n")
  b.push("}\n")
 
+_push_win_compat(raw str, b *str.Buf) uses alloc:
+ pos = 0; inc = "#include <sys/random.h>\n"
+ if i = str.find(raw, inc):
+  b.push(raw[..i]); b.push("#ifndef _WIN32\n"); b.push(inc); b.push("#endif\n")
+  pos = i + inc.len
+ if j = str.find(raw[pos..], "static int64_t qq_sys_random("):
+  s = pos + j
+  if nl = str.find(raw[s..], "\n"):
+   e = s + nl + 1
+   b.push(raw[pos..s]); b.push("#ifndef _WIN32\n"); b.push(raw[s..e])
+   b.push("#else\nstatic int64_t qq_sys_random(uint8_t *p,uint64_t n){(void)p;(void)n;return -1;}\n#endif\n")
+   pos = e
+ b.push(raw[pos..])
+
 /// Emits complete C11 shared-library source (reachability-shaken `cgen` + constructor + C-ABI exports).
 emit_shared_c(sm *Sema, p const *AbiPlan, release, unchecked bool) str uses alloc mem:
  nf = sm.fns.len
@@ -401,13 +440,21 @@ emit_shared_c(sm *Sema, p const *AbiPlan, release, unchecked bool) str uses allo
  for fi..nf: sm.fns[fi].is_test = saved[fi]
  cut = str.rfind(raw, "\nint main(int argc, char **argv) {\n") else { return "" }
  use b = str.buf_with_cap(cut + 4096)
- b.push(raw[..cut + 1])
- b.push("\n/* --- qq C-ABI shared-library exports --- */\n")
- b.push("#if defined(_WIN32)\n#define QQ_EXPORT __declspec(dllexport)\n#else\n#define QQ_EXPORT __attribute__((visibility(\"default\")))\n#endif\n")
+ _push_win_compat(raw[..cut + 1], &b)
+ b.push("\n/* --- qq C-ABI library exports --- */\n")
+ b.push("#if defined(_WIN32) && !defined(QQ_STATIC)\n#define QQ_EXPORT __declspec(dllexport)\n#elif defined(__GNUC__) || defined(__clang__)\n#define QQ_EXPORT __attribute__((visibility(\"default\")))\n#else\n#define QQ_EXPORT\n#endif\n")
  b.push("#ifndef offsetof\n#define offsetof(t, m) __builtin_offsetof(t, m)\n#endif\n\n")
  _emit_abi_types(p, sm, &b)
  _emit_static_asserts(p, sm, &b)
  b.push("\nstatic int __qq_dylib_inited = 0;\n")
- b.push("__attribute__((constructor)) static void __qq_dylib_init(void) {\n    if (!__qq_dylib_inited) { __qq_dylib_inited = 1; qq_init(); }\n}\n\n")
+ b.push("#if defined(_WIN32) && !defined(QQ_STATIC)\n")
+ b.push("int __stdcall DllMain(void *h, unsigned long reason, void *res) {\n")
+ b.push("    (void)h; (void)res;\n")
+ b.push("    if (reason == 1UL && !__qq_dylib_inited) { __qq_dylib_inited = 1; qq_init(); }\n")
+ b.push("    return 1;\n}\n")
+ b.push("#elif defined(__GNUC__) || defined(__clang__)\n")
+ b.push("__attribute__((constructor)) static void __qq_dylib_init(void) {\n")
+ b.push("    if (!__qq_dylib_inited) { __qq_dylib_inited = 1; qq_init(); }\n}\n")
+ b.push("#endif\n\n")
  for i..p.fids.len: _emit_wrapper_fn(p, sm, p.fids[i], &b)
  sm.ctx.sp.adopt_buf(&b)

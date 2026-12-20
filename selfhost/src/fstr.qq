@@ -235,7 +235,7 @@ accepts_views(fc *chk.FnCtx, fid uint) bool uses alloc mem io:
 reject_format_view(sc *safety_state.SCtx, fid, slot, rv, av uint) bool uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx
  if sm.fns[fid].recv == NO && !sm.fns[fid].fallible && !sm.is_opt(sm.fns[fid].ret): return false
- if sc.sum.stores_into(fid, 0, slot) || sc.sum.stores_to_global(fid, slot) || sc.sum.closes_slot(fid, slot) || sc.sum.mutates_slot(fid, slot) || _opaque_view(sc, fid):
+ if may_keep_view(sc, fid, slot):
   a = ctx.exprs[av]
   safety_state.emit_e122(sc, a.file, a.line, a.col, "callee may retain formatted argument beyond this call, pass a longer-lived string")
   return true
@@ -251,7 +251,18 @@ reject_format_view(sc *safety_state.SCtx, fid, slot, rv, av uint) bool uses allo
  safety_state.emit_e123(sc, rv, r.file, r.line, r.col, "bind the temporary receiver for automatic cleanup before passing a formatted argument")
  true
 
-_opaque_view(sc *safety_state.SCtx, fid uint) bool uses alloc mem:
+// Synchronous standard readers use raw pointers but never retain the string.
+_reads_string(sm *Sema, fid uint) bool:
+ f = &sm.fns[fid]
+ if f.recv != NO || f.fallible || f.par_n != 2 || !sm.ctx.mods[f.module].is_std: return false
+ a = sm.fparams[f.par_s].ty; b = sm.fparams[f.par_s+1].ty
+ t = f.ret; mod = f.module
+ if f.name == "_write_all": return a == T_U64 && b == T_STR && t == T_BOOL && safety_util.std_short_name(sm.ctx, mod) == "io"
+ if !(f.name in "index_of_byte","last_index_of_byte"): return false
+ a == T_STR && b == T_U8 && sm.is_opt(t) && sm.unwrap_opt(t) == T_U64 && safety_util.std_short_name(sm.ctx, mod) == "str"
+
+may_keep_view(sc *safety_state.SCtx, fid, slot uint) bool uses alloc mem:
+ if sc.sum.stores_into(fid, 0, slot) || sc.sum.stores_to_global(fid, slot) || sc.sum.closes_slot(fid, slot) || sc.sum.mutates_slot(fid, slot): return true
  sm = sc.sm; fc = sc.fc
  // A raw helper can retain an address outside the typed store model.
  // Follow reference-taking callees, stopping at the known byte copy.
@@ -259,7 +270,9 @@ _opaque_view(sc *safety_state.SCtx, fid uint) bool uses alloc mem:
  defer todo.truncate(start)
  todo.push(fid)
  while i < todo.len:
-  fi = todo[i]; i++; f = &sm.fns[fi]
+  fi = todo[i]; i++
+  if _reads_string(sm, fi): continue
+  f = &sm.fns[fi]
   if f.has_trust || f.has_arena_trust || ((f.decl_eff | f.inf_eff) & EFF_MEM) != 0: return true
   if fi >= fc.eff_head.len: continue
   edge = fc.eff_head[fi]
@@ -298,10 +311,12 @@ _receiver(sm *Sema, ex Expr) bool uses mem:
  ci = sm.einfo[ex.a]
  ci.rk == RK_METHOD && ci.r2 == 0 && drop_plan.pending_cf(sm, sm.ctx.exprs[ex.a].a) != NO
 
-_arg_view(sm *Sema, ex Expr) bool:
+_arg_view(sm *Sema, ex Expr) bool uses mem:
  for i..ex.ival:
   id = sm.ctx.cargs[ex.d+i].val
-  if sm.einfo[id].ty == T_STR && sm.ctx.exprs[id].kind == EK_FSTR: return true
+  if sm.einfo[id].ty != T_STR: continue
+  arg = sm.ctx.exprs[id]
+  if arg.kind == EK_FSTR || (arg.kind == EK_CALL && _receiver(sm, arg)): return true
  false
 
 has_view(sm *Sema, ex Expr) bool uses mem: _receiver(sm,ex) || _arg_view(sm,ex)
@@ -312,12 +327,14 @@ borrowed_format(sm *Sema, av uint) bool:
 
 // Guarded borrowed formats and the receiver stay in the caller. Other
 // methods take ownership of their argument temporaries at dispatch.
-finish_call(sm *Sema, ex Expr, base uint, depth *uint) bool uses mem:
+finish_call(sm *Sema, ex Expr, base, depth *uint) bool uses mem:
  if _arg_view(sm,ex): return true
  if _receiver(sm,ex):
-  if *depth > base + 1:
+  // The outer call consumes the view. Keep its receiver guarded until then.
+  if sm.fns[sm.einfo[ex.a].r1].ret == T_STR { *base = *depth; return false }
+  if *depth > *base + 1:
    for i..ex.ival: if borrowed_format(sm, sm.ctx.cargs[ex.d+i].val): return true
-  *depth = base+1; return true
+  *depth = *base+1; return true
  false
 
 // A fresh argument or receiver stays guarded until the call starts. Only

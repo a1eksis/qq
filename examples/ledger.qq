@@ -36,7 +36,10 @@ _find_acct(chart const []str, name str) ?uint:
 
 _fmt_money(d decimal.Decimal) str.Buf uses alloc:
  b = str.buf_with_cap(32)
- _ = d.write_fixed_into(&b, 2, decimal.Round.HalfEven)
+ if !d.write_fixed_into(&b, 2, decimal.Round.HalfEven):
+  // A large exact total may fit only at scale 0 or 1. Pad the display instead.
+  d.write_into(&b)
+  b.push(if d.scale == 0: ".00" else: "0")
  b
 
 _fmt_uuid(u uuid.Uuid) str.Buf uses alloc:
@@ -79,9 +82,11 @@ process_journal(journal str, chart const []str, fee_rate decimal.Decimal, audit_
   if amt.is_neg(): fail badamt
   amt = amt.rescale(2, decimal.Round.HalfEven) else fail overflow
   if amt.is_zero(): fail badamt
-  out_bal[di] = out_bal[di].add(amt) else fail overflow
-  out_bal[ci] = out_bal[ci].sub(amt) else fail overflow
+  debit = out_bal[di].add(amt) else fail overflow
+  credit = out_bal[ci].sub(amt) else fail overflow
   volume = volume.add(amt) else fail overflow
+  out_bal[di] = debit
+  out_bal[ci] = credit
   _ = active.add(chart[di])
   _ = active.add(chart[ci])
   if audit_cap > 0:
@@ -128,6 +133,23 @@ test "ledger double-entry conservation, exact decimal math, and HalfEven roundin
  t2 = (decimal.parse("0.025") else trap()).rescale(2, decimal.Round.HalfEven) else trap()
  assert(_money_eq(t0, "0.00") && _money_eq(t1, "0.02") && _money_eq(t2, "0.02"))
  assert(_uuid_eq(sm.first_tx, "018f22e2-79b0-7001-8000-000000000001") && _uuid_eq(sm.last_tx, "018f22e2-79b0-7006-8000-000000000006"))
+
+test "ledger keeps completed postings on overflow and formats large totals":
+ chart str[3] = ["cash", "revenue", "fees"]
+ bals = vec.new<decimal.Decimal>()
+ top = "3402823669209384634633746074317682114.55"
+ prior = decimal.parse(top) else trap()
+ first = "018f22e2-79b0-7001-8000-000000000001|cash|revenue|"
+ second = "018f22e2-79b0-7002-8000-000000000002|"
+ // The credit overflows in the first case and only the total overflows in the second.
+ for rest in ["fees|revenue|0.01", "revenue|cash|0.01"]:
+  failed = false
+  journal = f"{first}{top}\n{second}{rest}"
+  _ = process_journal(journal.as_str(), chart[..], decimal.zero(), 0, &bals) !overflow: failed = true !_: trap()
+  assert(failed && bals[0].eq(prior) && bals[1].eq(prior.neg()) && bals[2].is_zero())
+ success = f"{first}{top}\n{second}cash|revenue|0.05"
+ sm = process_journal(success.as_str(), chart[..], decimal.zero(), 0, &bals)?
+ assert(sm.posted == 2 && _money_eq(sm.total_volume, "3402823669209384634633746074317682114.60"))
 
 test "ledger rejects malformed records, unknown accounts, and non-monotonic v7 IDs":
  chart str[2] = ["cash", "revenue"]

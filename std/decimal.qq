@@ -264,7 +264,6 @@ Decimal.rescale(target byte, mode Round = Round.HalfEven) ?Decimal:
  _make(rq, target, negative)
 
 _align_add(ma _U128, sa byte, mb _U128, sb byte) ?(_U128, _U128, byte):
- if sa == sb: return (ma, mb, sa)
  if sa < sb:
   if sm = _u_mul_pow10(ma, (sb - sa) as uint): return (sm, mb, sb)
   nb, nsb = _strip_zeros(mb, sb)
@@ -275,36 +274,71 @@ _align_add(ma _U128, sa byte, mb _U128, sb byte) ?(_U128, _U128, byte):
  if nsa <= sb: return (_u_mul_pow10(na, (sb - nsa) as uint)?, mb, sb)
  (na, _u_mul_pow10(mb, (nsa - sb) as uint)?, nsa)
 
+// After alignment overflow the shifted a exceeds b and the 128-bit limit.
+// Its half must fit for 2*half - b to fit. Subtract in two steps.
+_cancel_shift(a _U128, sa byte, b _U128, sb byte, neg bool) ?Decimal:
+ m, sc = _strip_zeros(b, sb)
+ half = _u_mul_pow10(_u_mul_u64(a, 5)?, (sc - sa - 1) as uint)?
+ if _u_cmp(half, m) >= 0: return _make(_u_add(half, _u_sub(half, m))?, sc, neg)
+ _make(_u_sub(half, _u_sub(m, half)), sc, neg)
+
+_diff(a, b _U128, sc byte, neg bool) Decimal:
+ if _u_cmp(a, b) < 0: return _make(_u_sub(b, a), sc, !neg)
+ _make(_u_sub(a, b), sc, neg)
+
 /// Exact addition returning `none` on 128-bit overflow or invalid scale.
 Decimal.add(b Decimal) ?Decimal:
  if scale > MAX_SCALE || b.scale > MAX_SCALE: return none
- ma, mb, sc = _align_add(_U128{hi=hi lo=lo}, scale, _U128{hi=b.hi lo=b.lo}, b.scale)?
- an = is_neg(); bn = b.is_neg()
- if an == bn:
-  sum = _u_add(ma, mb)?
-  return _make(sum, sc, an)
- c = _u_cmp(ma, mb)
- if c == 0: Decimal{scale=sc}
- elif c > 0: _make(_u_sub(ma, mb), sc, an)
- else: _make(_u_sub(mb, ma), sc, bn)
+ ma = _U128{hi=hi lo=lo}; mb = _U128{hi=b.hi lo=b.lo}; sc = scale
+ if scale != b.scale:
+  ma, mb, sc = _align_add(ma, scale, mb, b.scale) else {
+   if negative == b.negative: return none
+   if scale < b.scale: return _cancel_shift(ma, scale, mb, b.scale, negative)
+   return _cancel_shift(mb, b.scale, ma, scale, b.negative)
+  }
+ if negative != b.negative: return _diff(ma, mb, sc, negative)
+ if sum = _u_add(ma, mb): return _make(sum, sc, negative)
+ if sc == 0: return none
+ // A 129-bit sum fits after removing one exact decimal zero.
+ qa, ra = _u_div_u32(ma, 10); qb, rb = _u_div_u32(mb, 10)
+ if (ra + rb) % 10 != 0: return none
+ total = _u_add(qa, qb)?
+ if ra != 0: total = _u_add(total, _U128{lo=1})?
+ _make(total, sc - 1, negative)
 
 /// Exact subtraction returning `none` on 128-bit overflow.
-Decimal.sub(b Decimal) ?Decimal: add(b.neg())
+Decimal.sub(b Decimal) ?Decimal:
+ if scale == b.scale && scale <= MAX_SCALE && negative == b.negative:
+  return _diff(_U128{hi=hi lo=lo}, _U128{hi=b.hi lo=b.lo}, scale, negative)
+ add(b.neg())
 
 /// Exact multiplication returning `none` on 128-bit overflow or scale > `MAX_SCALE`.
 Decimal.mul(b Decimal) ?Decimal:
+ ns = (scale as uint) + (b.scale as uint); rn = negative != b.negative
+ // Two 64-bit magnitudes always fit a 128-bit product. A valid scale sum also validates both inputs.
+ if (hi | b.hi) == 0 && ns <= (MAX_SCALE as uint):
+  return _make(_U128{hi=umulh(lo, b.lo) lo=lo * b.lo}, ns as byte, rn)
  if scale > MAX_SCALE || b.scale > MAX_SCALE: return none
  if is_zero() || b.is_zero():
-  ns = (scale as uint) + (b.scale as uint)
   return Decimal{scale=(if ns > (MAX_SCALE as uint): MAX_SCALE else: ns as byte)}
  ma = _U128{hi=hi lo=lo}; mb = _U128{hi=b.hi lo=b.lo}
- sa = scale; sb = b.scale; rn = negative != b.negative
- ns = (sa as uint) + (sb as uint)
+ sa = scale; sb = b.scale
  pm = _u_mul(ma, mb)
  if pm == none || ns > (MAX_SCALE as uint):
   ma, sa = _strip_zeros(ma, sa); mb, sb = _strip_zeros(mb, sb)
   ns = (sa as uint) + (sb as uint)
   pm = _u_mul(ma, mb)
+  // Remove each exact factor of ten, even when 2 and 5 come from different operands.
+  while pm == none && ns > 0:
+   for factor in [2, 5]:
+    q, r = _u_div_u32(ma, factor)
+    if r == 0: ma = q
+    else:
+     q, r = _u_div_u32(mb, factor)
+     if r != 0: return none
+     mb = q
+   ns--
+   pm = _u_mul(ma, mb)
  prod = pm?
  while ns > (MAX_SCALE as uint):
   q, r = _u_div_u32(prod, 10)
@@ -424,3 +458,19 @@ test "decimal exact arithmetic, parsing, rounding modes, and 128-bit range":
  large = str.repeat("0", 1_000_001)
  large[0] = '1'; large.push("e-10000001")
  assert(parse(large.as_str()) == none)
+
+test "decimal exact results despite intermediate overflow":
+ max64 = Decimal{lo=_UMAX}
+ squared = max64.mul(max64) else trap()
+ assert(squared.hi == _UMAX - 1 && squared.lo == 1 && !squared.negative)
+ assert(max64.mul(Decimal{lo=1 scale=39}) == none)
+ two = from_int(2); four = from_int(4); tiny = from_scaled(1, 38)
+ above = two.add(tiny) else trap(); below = two.sub(tiny) else trap()
+ assert((above.add(below) else trap()).eq(four))
+ assert((four.sub(above) else trap()).eq(below) && (four.sub(below) else trap()).eq(above))
+ assert(above.add(above) == none && four.sub(tiny) == none)
+ big = parse("1e38") else trap(); half = from_scaled(5, 1)
+ want = parse("5e37") else trap()
+ assert((big.mul(half) else trap()).eq(want))
+ more = big.add(two) else trap()
+ assert((more.mul(half) else trap()).eq(want.add(from_int(1)) else trap()))

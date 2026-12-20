@@ -1,6 +1,51 @@
 /// Resolve dependent layouts and reject recursive by-value types.
 import ast.*; import tys.*
 
+// Both type declarations and typed constant arrays use the same bound rules.
+array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, decl bool=false) ?uint uses alloc mem io:
+ name=te.s; prop=te.s2
+ if prop in "size","align":
+  ty=mono.resolve_named(sm,mi,name,ss,sn,fi,ln,col,rep)
+  if ty==T_ERR: return none
+  v=reflect.eval_ty_prop_const(sm,ty,prop)
+  if v.ok: return v.val
+  if rep:
+   msg=f"array length '{name}.{prop}' must be an integer"
+   err_code(sm.ctx,"E116",fi,ln,col,sm.ctx.sp.take(&msg))
+  return none
+ if prop=="len":
+  src=mi
+  if !imports.has_sym(sm,mi,name,imports.PK_ASSIGN):
+   src=imports.resolve_imported(sm,mi,name,imports.PK_ASSIGN,fi,ln,col,rep)
+  if src==imports.IMP_AMBIG: return none
+  if src==NO:
+   if rep: err_code(sm.ctx,"E108",fi,ln,col,pool.join3(&sm.ctx.sp,"unknown array length constant '",name,"'"))
+   return none
+  kb byte[128]
+  key=pool.key_mi_buf(kb,src,name,&sm.ctx.sp)
+  if i=sm.const_arr_map.get(key): return sm.const_arrs[i].len
+  if i=sm.const_map.get(key):
+   c=sm.consts[i]
+   if !c.ready: return none
+   if c.ty==T_STR: return c.ftxt.len
+  if rep: err_code(sm.ctx,"E116",fi,ln,col,pool.join3(&sm.ctx.sp,"array length '",name,".len' requires a constant string or array"))
+  return none
+ if prop.len>0:
+  if rep: err_code(sm.ctx,"E015",fi,ln,col,"expected T.size, T.align or NAME.len for array length")
+  return none
+ if name=="_":
+  if rep: err_code(sm.ctx,"E116",fi,ln,col,"inferred array length '_' is only allowed on const arrays")
+  return none
+ id=imports.lookup_const(sm,mi,name,fi,ln,col,rep)
+ if id==NO || !sm.consts[id].ready:
+  if rep && decl: err_code(sm.ctx,"E124",fi,ln,col,pool.join3(&sm.ctx.sp,"unknown const array length '",name,"'"))
+  elif rep && id==NO: err(sm.ctx,fi,ln,col,pool.join3(&sm.ctx.sp,"unknown array length '",name,"'"))
+  return none
+ ci=sm.consts[id]
+ if sm.is_int(ci.ty): return ci.val
+ if rep: err_code(sm.ctx,"E116",fi,ln,col,pool.join3(&sm.ctx.sp,"array length constant '",name,"' must be an integer"))
+ none
+
 // Most files settle in a few scans. On long chains, evaluate dependencies
 // before consumers, then verify convergence with the normal checker.
 resolve(sm *Sema) uint uses alloc mem io:

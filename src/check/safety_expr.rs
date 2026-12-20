@@ -260,6 +260,9 @@ impl Checker<'_> {
         let mut arg_owns = Vec::with_capacity(if track { args.len() + extra } else { 0 });
         let (mut arg_escs, mut any_esc) = (Vec::with_capacity(args.len()), false);
         for (i, a) in args.iter().enumerate() {
+            if self.expr_ty[a.value.0 as usize] == self.types.str_ && matches!(arena.get_expr(a.value).0, Expr::Call { .. }) {
+                self.plan_arg_view(arena, sc, sum, id, i, a.value);
+            }
             let ae = self.operand(arena, a.value, sum, sc, st, i + 1 < args.len());
             if track { arg_owns.push(self.expr_owners(arena, a.value, sum, sc, st)); }
             any_esc |= ae;

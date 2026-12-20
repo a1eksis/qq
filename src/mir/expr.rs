@@ -118,13 +118,13 @@ impl Lowerer<'_> {
         } else {
             (self.lower_expr_val(e, ty, discard).unwrap_or(Val::Void), None)
         };
-        if self.cleanups.len() > base && let Expr::Call { args, .. } = e {
-            let receiver = matches!(c.expr_res.get(&id), Some(ExprRes::MethodCall { recv, .. }) if c.drops.implicit.temps.contains_key(recv));
-            let views = args.iter().any(|a| c.ty_of(a.value) == c.types.str_ && matches!(c.program.arena.get_expr(a.value).0, Expr::FStr(_)));
-            if receiver && !views && !args.iter().any(|a| crate::check::implicit::borrowed_format(&c.program.arena, a.value).is_some()) { self.cleanups.truncate(base + 1); }
-            if receiver || views { self.run_cleanups_from(base, true); }
+        if self.cleanups.len() > base {
+            match e {
+                Expr::Call { args, .. } => self.finish_call(id, args, base),
+                Expr::StructLit { .. } | Expr::ArrayLit(_) => self.cleanups.truncate(base),
+                _ => {}
+            }
         }
-        if matches!(e, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_)) { self.cleanups.truncate(base); }
         if self.cleanups.len() > base && matches!(e, Expr::Field { .. } | Expr::Index { .. }) {
             val = self.finish_projection(base, val, ty, matches!(e, Expr::Field { .. }));
         }

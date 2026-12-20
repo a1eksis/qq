@@ -145,7 +145,8 @@ impl Checker<'_> {
             Ok(v) => Ok(v),
             Err((a, b)) => {
                 if report {
-                    let (ma, mb) = (&self.mod_name_list[a], &self.mod_name_list[b]);
+                    let (a, b) = (&self.mod_name_list[a], &self.mod_name_list[b]);
+                    let (ma, mb) = if a < b { (a, b) } else { (b, a) };
                     self.diags.error("E118", span, format!("ambiguous symbol '{name}', qualify as '{ma}.{name}' or '{mb}.{name}'"));
                 }
                 Err(())

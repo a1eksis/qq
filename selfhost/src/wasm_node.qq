@@ -1,5 +1,7 @@
 /// Emits a self-contained Node.js runner script for compiled `.wasm` modules.
 
+const UNIX_MS_IMPORT = " sys_unix_ms(){try{const t=Date.now();return Number.isSafeInteger(t)&&t>=0?BigInt(t):-1n;}catch(_){return -1n;}},\n"
+
 /// Returns a heap-allocated JS script executing `wasm_path` (caller may `free(s.ptr as *byte)`).
 node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb = str.buf_with_cap(3600)
@@ -56,7 +58,7 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push("  fds.delete(k);try{fs.closeSync(r);return 0;}catch(_){return -1;}\n },\n")
  sb.push(" file_size(fd){\n")
  sb.push("  const r=fds.get(fd|0);if(r===undefined)return -1n;\n")
- sb.push("  try{return BigInt(fs.fstatSync(r).size);}catch(_){return -1n;}\n },\n")
+ sb.push("  try{const st=fs.fstatSync(r);return st.isFile()?BigInt(st.size):-1n;}catch(_){return -1n;}\n },\n")
  sb.push(" file_exists(p,n){try{return fs.existsSync(gs(p,n))?1:0;}catch(_){return 0;}},\n")
  sb.push(" remove_file(p,n){try{fs.unlinkSync(gs(p,n));return 0;}catch(_){return -1;}},\n")
  sb.push(" mkdir(p,n){try{fs.mkdirSync(gs(p,n),{recursive:true,mode:0o755});return 0;}catch(_){return -1;}},\n")
@@ -81,6 +83,7 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push("  return(r.error||r.status===null)?-1:(r.status|0);\n },\n")
  sb.push(" getenv(p,n,ol){const v=process.env[gs(p,n)];return retBytes(v===undefined?null:enc.encode(v),ol);},\n")
  sb.push(" clock_ns(){return process.hrtime.bigint()-t0;},\n")
+ sb.push(UNIX_MS_IMPORT)
  sb.push(" sys_random(p,n){try{const s=sl(p,n);if(s.length)crypto.randomFillSync(s);return 0;}catch(_){return -1;}},\n")
  sb.push("}});\n")
  sb.push("const E=inst.exports;mem=E.memory;\n")

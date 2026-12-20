@@ -35,8 +35,56 @@ payload(input const []byte) const []byte!short:
  r.take(n)?
 """
 
+_TEXT = """import std/bytes
+tag(input str) str!short:
+ r=bytes.reader(input)
+ r.take(2)?
+forward(input str) str!short: tag(input)?
+"""
+
+_AFTER = """import std/bytes
+struct Packet: body bytes.Reader
+after(header,source const []byte) Packet:
+ n=if source.len<header.len: source.len else: header.len
+ Packet{bytes.reader(source[n..])}
+tag(input,head str) str!short:
+ r bytes.Reader=after(source=input header=head).body
+ r.take(2)?
+"""
+
 
 CASES = [
+    _run("string_input", _TEXT + """main():
+ t=forward("qq42") !_: { assert(false); return }
+ assert(t=="qq")
+ bad=false
+ _=forward("q") !short { bad=true }
+ assert(bad)
+"""),
+    _run("string_step", """struct Cursor: src str,pos uint
+Cursor.step(data str):
+ if pos<src.len&&pos<data.len&&src[pos]==data[pos]: pos++
+tail(data str) str:
+ c=Cursor{src=data}
+ c.step(data)
+ data[c.pos..]
+main(): assert(tail("/qq")=="qq")
+"""),
+    _reject("string_growth", 'b=str.repeat("qq",1); a=forward(b.as_str()) !_: return\n b.reserve(4096); _=a.len', "b", _TEXT),
+    _run("string_header", _AFTER + """main() uses alloc:
+ b=str.repeat("/",1)
+ a=tag("/qq",b.as_str()) !_: { assert(false); return }
+ b.reserve(4096)
+ assert(a=="qq")
+"""),
+    _reject("string_source", 'b=str.repeat("/qq",1); a=tag(b.as_str(),"/") !_: return\n b.reserve(4096); _=a.len', "b", _AFTER),
+    Case("cursor_view_escape_string_branch", "temporal", "check", "err:E122", """import std/bytes
+bad(data str,flag bool) str!short:
+ s byte[2]
+ r=bytes.reader(data)
+ if flag: r=bytes.reader(s)
+ r.take(2)?
+""", selfhost_strict=True),
     _run("return_input", _INPUT + r"""forward(input const []byte) str!short:
  data=payload(input)?
  data as str

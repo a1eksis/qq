@@ -16,7 +16,6 @@
 
 import std/bytes
 import std/fs
-import std/os
 import std/str
 import std/vec
 
@@ -323,22 +322,16 @@ Db.close() uses alloc io:
  wal.close(); path.close(); slots.close(); buckets.close(); free_slots.close(); wbuf.close()
  live_count = 0; bucket_fill = 0; wal_bytes = 0; dead_bytes = 0
 
-struct _TempFile: p str.Buf
-_TempFile.close() uses alloc io { if p.len > 0: _ = fs.remove(p.as_str()); p.close() }
-
-_test_path(tag str) _TempFile uses alloc io:
- b = f"{os.temp_dir()}/qq_kv_test_{os.pid()}_{tag}.wal"
- _ = fs.remove(b.as_str())
- _TempFile{p = b}
-
 _open_err_code(path str, strict bool) uint uses alloc io:
  if strict { _ = open_strict(path) !badmagic: return 1 !corrupt: return 2 !_: return 3; return 0 }
  _ = open(path) !badmagic: return 1 !corrupt: return 2 !_: return 3
  0
 
 test "kv wal put/get/del/batch/prefix/compact and crash recovery":
+ td = fs.temp_dir_new("qq_kv_test_")?
+ defer: _ = fs.remove_all(td.as_str())
  // 1. Basic CRUD, empty values, binary payloads, overwrites, delete, and reopen persistence.
- tf = _test_path("crud"); p = tf.p.as_str()
+ tf = f"{td.as_str()}/crud.wal"; p = tf.as_str()
  if true:
   db = open(p)?
   assert(db.len() == 0 && !db.has("a") && db.get("a") == none)
@@ -384,7 +377,7 @@ test "kv wal put/get/del/batch/prefix/compact and crash recovery":
   assert(db3.stats().dead_bytes == 0 && db3.stats().recovered_frames == 28)
   db3.close()
  // 4. Adversarial crash recovery: truncated tail (last 5 bytes missing).
- tf_tr = _test_path("trunc"); pt = tf_tr.p.as_str()
+ tf_tr = f"{td.as_str()}/trunc.wal"; pt = tf_tr.as_str()
  if true { d = open(pt)?; d.put("k1", "v1")?; d.put("k2", "v2")?; d.put("k3", "will-be-torn")?; d.close() }
  raw_tr = fs.read_buf(pt)?; assert(raw_tr.len > 10)
  fs.write_all(pt, raw_tr.as_str()[..raw_tr.len - 5])?
@@ -396,7 +389,7 @@ test "kv wal put/get/del/batch/prefix/compact and crash recovery":
   dr.put("k4", "healed")?; dr.close()
  if true { dh = open_strict(pt)?; assert(dh.len() == 3 && (dh.get("k4") ?? "") == "healed" && dh.stats().truncated_tail_bytes == 0); dh.close() }
  // 5. Adversarial crash recovery: 1-bit flip in payload AND in CRC-32 trailer -> CRC-32 detects & drops tail.
- tf_fl = _test_path("flip"); pf = tf_fl.p.as_str()
+ tf_fl = f"{td.as_str()}/flip.wal"; pf = tf_fl.as_str()
  if true { d = open(pf)?; d.put("good1", "aaa")?; d.put("good2", "bbb")?; d.put("victim", "payload123")?; d.close() }
  raw_fl = fs.read_buf(pf)?; assert(raw_fl.len > 8); raw_fl[raw_fl.len - 6] ^= 1
  fs.write_all(pf, raw_fl.as_str())?; assert(_open_err_code(pf, true) == 2)
@@ -409,7 +402,7 @@ test "kv wal put/get/del/batch/prefix/compact and crash recovery":
  fs.write_all(pf, raw_fc.as_str())?; assert(_open_err_code(pf, true) == 2)
  if true { df2 = open(pf)?; assert(df2.len() == 2 && !df2.has("victim2") && df2.stats().truncated_tail_bytes > 0); df2.close() }
  // 6. Bad magic, short magic, empty 0-byte init, empty key, mismatched batch, and oversized key.
- tf_bm = _test_path("badmagic"); pb = tf_bm.p.as_str()
+ tf_bm = f"{td.as_str()}/badmagic.wal"; pb = tf_bm.as_str()
  fs.write_all(pb, "NOT_QQKV_HEADER")?; assert(_open_err_code(pb, false) == 1)
  fs.write_all(pb, "QQK")?; assert(_open_err_code(pb, false) == 1)
  fs.write_all(pb, "")?; assert(_open_err_code(pb, true) == 2)

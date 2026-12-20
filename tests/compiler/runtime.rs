@@ -13,11 +13,19 @@ fn c_allocation_and_socket_calls() {
 }
 
 #[test]
+fn unix_ms_uses_wall_clock() {
+    let (_, _, p) = compile_src("main() uint uses io: if 946684800000 <= sys_unix_ms() < 4102444800000: 1 else: 0\n").unwrap();
+    run_all_backends("unix_ms", &p, 1, None);
+}
+
+#[test]
 fn interpreter_limits() {
     let (_, _, p_rec) = compile_src("a(n uint) uint: if n == 0: 0 else: 1 + b(n - 1)\nb(n uint) uint: if n == 0: 0 else: (a(n - 1) ^ 3)\nmain() uint: a(2000)\n").unwrap();
     assert_eq!(interp::run(&p_rec, p_rec.main_fn.unwrap()).trapped, Some(0x21));
-    let (_, _, p_os) = compile_src("main() uses io: _ = getenv(\"HOME\")\n").unwrap();
-    assert_eq!(interp::run(&p_os, p_os.main_fn.unwrap()).trapped, Some(0x24));
+    for src in ["main() uses io: _ = getenv(\"HOME\")\n", "main() int uses io: sys_unix_ms()\n"] {
+        let (_, _, p_os) = compile_src(src).unwrap();
+        assert_eq!(interp::run(&p_os, p_os.main_fn.unwrap()).trapped, Some(0x24));
+    }
     let (_, _, p_ro) = compile_src("main() uses mem:\n s = \"hello\"\n p = s.ptr as *byte\n p[0] = 65\n").unwrap();
     assert_eq!(interp::run(&p_ro, p_ro.main_fn.unwrap()).trapped, Some(0x20));
     let (_, _, p_nf) = compile_src("main() uses mem:\n f = 0 as fn()\n f()\n").unwrap();
@@ -285,4 +293,39 @@ main() uint uses alloc mem:
     let (_, _, po) = compile_src(ok_src).unwrap();
     let ro = interp::run(&po, po.main_fn.unwrap());
     assert!(ro.trapped.is_none() && ro.value == 42, "heap ok: {ro:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn seed_preserves_existing_temporary_paths() {
+    for args in [&["run", "-t", "native", "main.qq"][..], &["test", "--diff", "main.qq"], &["build", "-t", "native", "main.qq"]] {
+        let dir = TempDir::new("seed_paths");
+        dir.write("main.qq", "main(): _=0\ntest \"ok\": assert(true)\n");
+        // exec keeps the shell PID, simulating paths left behind by an earlier run.
+        let result = std::process::Command::new("sh")
+            .args(["-ec", r#"
+                printf %s "$$" > pid
+                mkdir "qq_link_$$_0"
+                printf keep > "qq_link_$$_0/keep"
+                printf keep > "qqc_run_c_$$"
+                printf keep > "qqc_tc_$$_0"
+                exec "$@"
+            "#, "sh", env!("CARGO_BIN_EXE_qqc")])
+            .args(args).current_dir(&dir.0).env("TMPDIR", dir.0.canonicalize().unwrap()).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let pid = std::fs::read_to_string(dir.0.join("pid")).unwrap();
+        for f in [format!("qq_link_{pid}_0/keep"), format!("qqc_run_c_{pid}"), format!("qqc_tc_{pid}_0")] {
+            assert_eq!(std::fs::read_to_string(dir.0.join(f)).unwrap(), "keep");
+        }
+    }
+}
+
+#[test]
+fn failed_native_link_preserves_output() {
+    let dir = TempDir::new("failed_link");
+    dir.write("existing", "previous build");
+    let out = dir.0.join("existing");
+    assert!(qq::backend::c11::compile_c_to_bin("#error failed", &out, "0").is_err());
+    assert_eq!(std::fs::read_to_string(out).unwrap(), "previous build");
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
 }

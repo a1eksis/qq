@@ -74,20 +74,22 @@ resolve_effect(ctx *Ctx, name str, fi, ln, col uint, rep bool) uint uses alloc m
  if bit == 0 && rep: err_code(ctx, "E101", fi, ln, col, join3(&ctx.sp, "unknown effect '", name, "'"))
  bit
 
+resolve_named(sm *Sema,mi uint,name str,ss,sn,fi,ln,col uint,rep bool) uint uses alloc mem io:
+ rt = reflect.parse_rf_ty(name); if rt != NO && rt < sm.tys.len: return rt
+ st = subst_lookup(sm, ss, sn, name)
+ if st != NO: return st
+ sc = scalar_by_name(name)
+ if sc != NO: return sc
+ ut = imports.resolve_unqual_ty(sm, mi, name, fi, ln, col, rep)
+ if ut != NO: return ut
+ if rep: err_code(sm.ctx, "E102", fi, ln, col, join3(&sm.ctx.sp, "unknown type '", name, "'"))
+ return T_ERR
+
 resolve_ty(sm *Sema, mi uint, te_id uint, ss uint, sn uint, fi uint, ln uint, col uint, rep bool) uint uses alloc mem io:
  te = sm.ctx.tys[te_id]
  k = te.kind
  if k == TE_VOID: return T_VOID
- if k == TE_NAMED:
-  rt = reflect.parse_rf_ty(te.s); if rt != NO && rt < sm.tys.len: return rt
-  st = subst_lookup(sm, ss, sn, te.s)
-  if st != NO: return st
-  sc = scalar_by_name(te.s)
-  if sc != NO: return sc
-  ut = imports.resolve_unqual_ty(sm, mi, te.s, fi, ln, col, rep)
-  if ut != NO: return ut
-  if rep: err_code(sm.ctx, "E102", fi, ln, col, join3(&sm.ctx.sp, "unknown type '", te.s, "'"))
-  return T_ERR
+ if k == TE_NAMED: return resolve_named(sm,mi,te.s,ss,sn,fi,ln,col,rep)
  if k == TE_QUAL:
   tmi = sm.lookup_mod(mi, te.s)
   if tmi != NO:
@@ -138,19 +140,7 @@ resolve_ty(sm *Sema, mi uint, te_id uint, ss uint, sn uint, fi uint, ln uint, co
   it = resolve_ty(sm, mi, te.a, ss, sn, fi, ln, col, rep); return sm.mk_opt(it)
  if k == TE_ARRAY:
   it = resolve_ty(sm, mi, te.a, ss, sn, fi, ln, col, rep)
-  n = te.b
-  if te.flag:
-   if te.s == "_":
-    if rep: err_code(sm.ctx, "E116", fi, ln, col, "inferred array length '_' is only allowed on const arrays")
-   else:
-    cid = imports.lookup_const(sm, mi, te.s, fi, ln, col, rep)
-    if cid != NO:
-     ci = sm.consts[cid]
-     if ci.ready:
-      if !sm.is_int(ci.ty) { if rep: err_code(sm.ctx, "E116", fi, ln, col, join3(&sm.ctx.sp, "array length constant '", te.s, "' must be an integer")) }
-      else: n = ci.val
-    elif rep:
-     err(sm.ctx, fi, ln, col, join3(&sm.ctx.sp, "unknown array length '", te.s, "'"))
+  n = if te.flag: layout.array_len(sm,mi,&te,ss,sn,fi,ln,col,rep) ?? 0 else: te.b
   if it != T_ERR && (safety_util.check_size_cap(sm, n, fi, ln, col, rep) || safety_util.check_size_cap(sm, safety_util.sat_mul_sz(sm.ty_size(it), n), fi, ln, col, rep)): n = 0
   return sm.mk_array(it, n)
  if k == TE_FNPTR || k == TE_CLOSURE:
@@ -261,37 +251,26 @@ layout_struct(sm *Sema, sid uint, mi uint, fs_ uint, fn_ uint, ss uint, sn uint,
  chg
 
 layout_enum(sm *Sema, eid uint, mi uint, vs uint, vn uint, ss uint, sn uint, fi uint, rep bool) bool uses alloc mem io:
- tagged = false
- mal = 1
- for i..vn:
-  v = sm.ctx.variants[vs + i]
-  if v.f_n > 0: tagged = true
-  for j..v.f_n:
-   f = sm.ctx.fields[v.f_s + j]
-   ft = resolve_ty(sm, mi, f.ty, ss, sn, fi, f.line, f.col, rep)
-   fa = sm.ty_align(ft)
-   if fa > mal: mal = fa
- poff = align_u(4, mal)
- mend = 4
+ // Layout relative to the payload. All field alignments divide the aligned tag prefix.
+ al = 4; payload = 0
  vv = vec.with_cap<VInfo>(vn)
  vfv = vec.new<VField>()
  for i..vn:
   v = sm.ctx.variants[vs + i]
-  off = poff
-  vstart = vfv.len
+  vv.push(VInfo{name=v.name f_s=vfv.len f_n=v.f_n})
+  off = 0
   for j..v.f_n:
    f = sm.ctx.fields[v.f_s + j]
    ft = resolve_ty(sm, mi, f.ty, ss, sn, fi, f.line, f.col, rep)
-   fsz = sm.ty_size(ft)
    fa = sm.ty_align(ft)
-   if fa < 1: fa = 1
+   if fa > al: al = fa
    off = align_u(off, fa)
    vfv.push(VField{=name=f.name ty=ft off})
-   off = safety_util.sat_add_sz(off, fsz)
-  if v.f_n > 0 && off > mend: mend = off
-  vv.push(VInfo{name=v.name f_s=vstart f_n=v.f_n})
- al = if tagged: (if mal > 4: mal else: 4) else: 4
- nsz = if tagged: align_u(mend, al) else: 4
+   off = safety_util.sat_add_sz(off, sm.ty_size(ft))
+  if off > payload: payload = off
+ tagged = vfv.len != 0
+ for j..vfv.len: vfv[j].off += al
+ nsz = align_u(safety_util.sat_add_sz(al, payload), al)
  if safety_util.check_size_cap(sm, nsz, fi, if vn > 0: sm.ctx.variants[vs].line else: 1, 1, rep): nsz = 4
  cur = sm.enums[eid]
  chg = cur.size != nsz || cur.align != al || cur.is_tagged != tagged || cur.v_n != vn

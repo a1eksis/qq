@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SELF="$ROOT/selfhost"
 QQC0="${QQC0:-$ROOT/target/release/qqc}"
 STD="$ROOT/std"
-BOOT="/tmp/qq_boot_$$"
+BOOT="$(mktemp -d "${TMPDIR:-/tmp}/qq_boot_XXXXXXXX")"
 trap 'rm -rf "$BOOT"' EXIT
 mkdir -p "$BOOT/s2" "$BOOT/s3"
 
@@ -63,8 +63,12 @@ node -e "const fs=require('fs'); if(!WebAssembly.validate(fs.readFileSync(proces
 if [ "${1:-}" = "--install" ]; then
   echo "[8/8] Installing verified self-hosted binaries to $ROOT/bin/{qq,qq-a64}"
   mkdir -p "$ROOT/bin"
-  cp "$BOOT/s2/qq" "$ROOT/bin/qq.new" && chmod +x "$ROOT/bin/qq.new" && mv -f "$ROOT/bin/qq.new" "$ROOT/bin/qq"
-  cp "$BOOT/stage3_a64" "$ROOT/bin/qq-a64.new" && chmod +x "$ROOT/bin/qq-a64.new" && mv -f "$ROOT/bin/qq-a64.new" "$ROOT/bin/qq-a64"
+  STAGE="$(mktemp -d "$ROOT/bin/.qq_install_XXXXXXXX")"
+  trap 'rm -rf "$STAGE" "$BOOT"' EXIT
+  cp "$BOOT/s2/qq" "$BOOT/stage3_a64" "$STAGE/"
+  chmod +x "$STAGE/qq" "$STAGE/stage3_a64"
+  mv -f "$STAGE/qq" "$ROOT/bin/qq"
+  mv -f "$STAGE/stage3_a64" "$ROOT/bin/qq-a64"
 else
   echo "[8/8] Done (pass --install to write $ROOT/bin/{qq,qq-a64})"
 fi

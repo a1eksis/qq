@@ -379,6 +379,7 @@ impl Checker<'_> {
             "sys_rmdir" => Builtin::Rt(R::RemoveDir), "sys_realpath" => Builtin::RealPath, "sys_getpid" => Builtin::Rt(R::GetPid),
             "args_len" => Builtin::Rt(R::ArgsLen), "arg" => Builtin::Arg, "run_proc" => Builtin::Rt(R::RunProc),
             "getenv" => Builtin::Getenv, "clock_ns" => Builtin::Rt(R::ClockNs), "exit" => Builtin::Rt(R::Exit),
+            "sys_unix_ms" => Builtin::Rt(R::UnixMs),
             "atomic_load" => Builtin::Rt(R::AtomicLoad), "atomic_store" => Builtin::Rt(R::AtomicStore),
             "atomic_add" => Builtin::Rt(R::AtomicAdd), "atomic_sub" => Builtin::Rt(R::AtomicSub),
             "atomic_xchg" => Builtin::Rt(R::AtomicXchg), "atomic_cas" => Builtin::Rt(R::AtomicCas),

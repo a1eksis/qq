@@ -95,6 +95,15 @@ def check_import_targets(qq, cwd):
                 assert same(query, "refs " + name + " --count")["out"] == 1
                 assert same(query, "impact " + name + " --count")["out"] == 1
 
+        # A cached caller must re-resolve both the imported bound and the call under .len.
+        entry.write_text("import shape.*\nread(a byte[Header.size]) uint: a.len\nmain():\n n=read(make())\n assert(n==make().len)\n")
+        for ty in ("word", "half", "word"):
+            (cwd / "shape.qq").write_text(f"struct Header: n {ty}\nmake() byte[4] {{ data byte[4]; data }}\n")
+            assert same(query, "c")["ok"] == (ty == "word")
+            if ty == "word":
+                assert same(query, "refs shape.make --count")["out"] == 2
+                assert same(query, "refs shape.Header --count")["out"] == 1
+
         # The same bridge needs an implicit peer only when no earlier module supplied that name.
         (cwd / "bridge.qq").write_text("read() uint: amount.local()\n")
         (cwd / "otherroot.qq").write_text("local() uint: 1\n")

@@ -13,12 +13,6 @@ _tmp_wal(path str) _TmpWal!io uses io:
  _file = fs.create_excl(path) !open: fail io
  _TmpWal{path}
 
-_sort9(a []uint):
- for i in 1..a.len:
-  k = a[i]; j = i
-  while j > 0 && a[j - 1] > k { a[j] = a[j - 1]; j-- }
-  a[j] = k
-
 _ops_s(ops, ns uint) uint: if ns == 0: 0 else: (ops * 1_000_000_000) / ns
 
 _build_pairs(n uint, kpool, vpool *str.Buf) uses alloc:
@@ -111,22 +105,22 @@ test "kv_demo leaves an occupied path alone":
  }
  assert(false)
 
-main() uses io alloc:
- pb = fs.temp_file_path("qq_kv_demo_") !io { io.eprintln("kv_demo: temp path failed"); return }
+main() int uses io alloc:
+ pb = fs.temp_file_path("qq_kv_demo_") !io { eputs("kv_demo: temp path failed"); return 1 }
  demo_path = pb.as_str()
- crc, wal_b, wal_a = run_demo(demo_path, 1000, 10000) !_ { io.eprintln("kv_demo: demo failed"); return }
- if crc != GOLDEN_CRC_1K || fs.exists(demo_path) { io.eprintln("kv_demo: verification mismatch"); return }
+ crc, wal_b, wal_a = run_demo(demo_path, 1000, 10000) !_ { eputs("kv_demo: demo failed"); return 1 }
+ if crc != GOLDEN_CRC_1K || fs.exists(demo_path) { eputs("kv_demo: verification mismatch"); return 1 }
  kpool = str.buf_with_cap(12000); vpool = str.buf_with_cap(20000)
  _build_pairs(1000, &kpool, &vpool)
  ks = str.split_byte(kpool.as_str(), '\n'); vs = str.split_byte(vpool.as_str(), '\n')
  tp uint[9]; tb uint[9]; tg uint[9]; tc uint[9]; to uint[9]; sink = 0
  wp = 0; wb = 0; wg = 0; wc = 0; wo = 0
- sink += _bench_one(ks.as_slice(), vs.as_slice(), &wp, &wb, &wg, &wc, &wo) !_ { io.eprintln("kv_demo: warmup failed"); return }
+ sink += _bench_one(ks.as_slice(), vs.as_slice(), &wp, &wb, &wg, &wc, &wo) !_ { eputs("kv_demo: warmup failed"); return 1 }
  for r..9:
   p = 0; b = 0; g = 0; c = 0; o = 0
-  sink += _bench_one(ks.as_slice(), vs.as_slice(), &p, &b, &g, &c, &o) !_ { io.eprintln("kv_demo: bench failed"); return }
+  sink += _bench_one(ks.as_slice(), vs.as_slice(), &p, &b, &g, &c, &o) !_ { eputs("kv_demo: bench failed"); return 1 }
   tp[r] = p; tb[r] = b; tg[r] = g; tc[r] = c; to[r] = o
- _sort9(tp[..]); _sort9(tb[..]); _sort9(tg[..]); _sort9(tc[..]); _sort9(to[..])
+ sort.insertion(tp); sort.insertion(tb); sort.insertion(tg); sort.insertion(tc); sort.insertion(to)
  out = str.buf_with_cap(192)
  out.push(f"kv_demo crc=0x{crc:08x} wal_bytes={wal_b}->{wal_a} sink={sink}")
  io.println(out.as_str())
@@ -138,3 +132,4 @@ main() uses io alloc:
  out.push(f"median_us: put_1k={tp[4] / 1000} batch_1k={tb[4] / 1000} get_10k={tg[4] / 1000}")
  out.push(f" compact_500={tc[4] / 1000} reopen_500={to[4] / 1000}")
  io.println(out.as_str())
+ 0

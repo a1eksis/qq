@@ -372,6 +372,34 @@ main():
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
+        "array_bound_forward", "spatial", "run", "pass",
+        """struct Frame: raw byte[Header.size], pad [Header.align]byte, tag byte[TAG.len]
+const Values byte[Keys.len]=[9,8,7]
+packed struct Header: code byte, n word
+const Keys word[3]=[1,2,3]
+const TAG="πxy"
+const WIDTH=Header.size
+last(x byte[WIDTH]) byte: x[WIDTH-1]
+main():
+ f Frame
+ f.raw[4]=Values[2]
+ assert(Frame.size==10 && f.tag.len==4 && f.pad.len==1 && last(f.raw)==7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "array_bound_generic", "spatial", "run", "pass",
+        """struct Pair: a,b word
+shape<T>(raw byte[T.size], pad [T.align]byte) uint:
+ local byte[T.size]
+ assert(local.len==raw.len)
+ raw.len*10+pad.len
+main():
+ a byte[8]
+ b byte[4]
+ assert(shape<Pair>(a,b)==84 && shape<word>(b,b)==44)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "a64_shared_immediate", "spatial", "run", "pass",
         """width(raw byte[4]) uint:
  local byte[4]

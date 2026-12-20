@@ -390,9 +390,7 @@ impl Parser<'_> {
             let is_const = self.eat(&TokKind::Const);
             return TypeExpr::Ptr { is_const, inner: Box::new(self.parse_type_in(named)) };
         }
-        if self.eat(&TokKind::LBrack) {
-            return self.parse_bracket_type(named);
-        }
+        if self.eat(&TokKind::LBrack) { return self.parse_bracket_type(named); }
         if self.eat(&TokKind::Fn) { return self.parse_fn_ptr_type(false, named); }
         if matches!(&self.cur().kind, TokKind::Ident(s) if s == "Fn") && self.peek(1).kind == TokKind::LParen { self.bump(); return self.parse_fn_ptr_type(true, named); }
         if self.eat(&TokKind::LParen) {
@@ -442,7 +440,11 @@ impl Parser<'_> {
     fn parse_array_len(&mut self) -> ArrayLen {
         match &self.cur().kind {
             TokKind::Int(v) => { let v = *v; self.bump(); ArrayLen::Lit(v) }
-            TokKind::Ident(s) => { let s = s.clone(); self.bump(); ArrayLen::Const(s) }
+            TokKind::Ident(_) => {
+                let base = self.expect_ident("array length").0;
+                if self.eat(&TokKind::Dot) { ArrayLen::Prop(base, self.expect_member_ident("array length property").0) }
+                else { ArrayLen::Const(base) }
+            }
             _ => { self.diags.error("E015", self.cur().span, "expected array length integer or constant"); ArrayLen::Lit(0) }
         }
     }

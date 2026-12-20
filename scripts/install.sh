@@ -287,6 +287,10 @@ do_install() {
   if [ "$FROM_SOURCE" -eq 1 ] || [ ! -x "$REPO_ROOT/bin/qq" ]; then
     [ -f "$REPO_ROOT/selfhost/bootstrap.sh" ] || die "cannot build from source: missing $REPO_ROOT/selfhost/bootstrap.sh"
     command -v bash >/dev/null 2>&1 || die "bash is required to run selfhost/bootstrap.sh"
+    if [ -z "${QQC0:-}" ]; then
+      command -v cargo >/dev/null 2>&1 || die "cargo is required to build the Stage 0 compiler (or set QQC0)"
+      (cd "$REPO_ROOT" && cargo build --release --bin qqc --target-dir target)
+    fi
     say "Building self-hosted compiler via selfhost/bootstrap.sh --install..."
     bash "$REPO_ROOT/selfhost/bootstrap.sh" --install
   fi

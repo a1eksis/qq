@@ -96,9 +96,16 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
    bit = 1 << (pi + 1); av = sc.sm.ctx.cargs[ex.d + ai].val
    if (fm & bit) != 0:
     collect_owners(sc,av,st,out)
-    fn_=&sc.sm.fns[fid]
-    if pi<fn_.par_n && safety.array_view(sc.sm,sc.sm.einfo[av].ty,sc.sm.fparams[fn_.par_s+pi].ty):
-     collect_place_owners(sc,av,st,&out.b)
+    sm=sc.sm; n=sm.fns[fid].par_n
+    if pi<n:
+     src=sm.einfo[av].ty; pt=sm.fparams[sm.fns[fid].par_s+pi].ty
+     if safety.array_view(sm,src,pt): collect_place_owners(sc,av,st,&out.b)
+     // Only the result gets an origin when it borrows exactly this str as const []byte.
+     elif fm==bit && fa==0 && n<=63 && src==T_STR && sm.is_const_slice(pt) && sm.tys[pt].a==T_U8:
+      ty=sm.einfo[id].ty; e=&sm.einfo[av]; p=e.r1
+      if ty!=NO && sm.tys[ty].kind==K_STRUCT && sc.fid!=NO && sm.fns[sc.fid].par_n<=63:
+       if e.rk==RK_LOCAL && p<sc.is_param.len && sc.is_param[p]==2 && (st.flags[p]&(FL_ALIAS|FL_PAL))==0:
+        safety_util.push_u_uniq(&out.b,SLICE_PARAM|p)
     if safety_field.return_view(sc.sm,id,av): collect_place_owners(sc,av,st,&out.a)
    if (fa & bit) != 0:
     tmp = own_new(); collect_owners(sc, av, st, &tmp)

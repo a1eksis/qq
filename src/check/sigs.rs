@@ -397,6 +397,7 @@ pub(super) fn fmt_type_expr(te: &TypeExpr) -> String {
         TypeExpr::Slice { is_const, inner } => format!("{}[]{}", if *is_const { "const " } else { "" }, fmt_type_expr(inner)),
         TypeExpr::Array { inner, len: ArrayLen::Lit(n) } => format!("{}[{n}]", fmt_type_expr(inner)),
         TypeExpr::Array { inner, len: ArrayLen::Const(c) } => format!("{}[{c}]", fmt_type_expr(inner)),
+        TypeExpr::Array { inner, len: ArrayLen::Prop(base, prop) } => format!("{}[{base}.{prop}]", fmt_type_expr(inner)),
         TypeExpr::Opt(i) => format!("?{}", fmt_type_expr(i)),
         TypeExpr::FnPtr { params, ret } => {
             let ps = params.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ");

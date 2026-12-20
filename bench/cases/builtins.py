@@ -13,6 +13,10 @@ def _check(name, calls, code="", **options):
 
 
 CASES = [
+    Case("builtin_unix_ms_effect", "cap", "check", "err:E105", "f() int: sys_unix_ms()\n",
+         must_contain=("io",), selfhost_strict=True),
+    Case("builtin_unix_ms_freestanding", "cap", "check", "err:E135", "f() int uses io: sys_unix_ms()\n",
+         check_flags=("--freestanding",), selfhost_strict=True),
     _check("arity", (
         "sizeof()", "alignof(uint,0)", "uint()", "load()", "store(p)", "memzero(b)",
         "memcpy(b,cb)", "alloc()", "puts()", 'eputs("s",1)', "print_u()", "print_i(i,0)",
@@ -22,7 +26,7 @@ CASES = [
     ), "E111", must_contain=("'store' expects 2 argument(s), got 1", "'trap' expects 0 argument(s), got 1")),
     _check("arity_runtime", (
         "free()", "realloc(b)", "args_len(0)", "remove_file()", "mkdir()", "chmod_exec()",
-        "clock_ns(1)", "sys_path_kind()", "sys_read_dir()", "sys_rename()", "sys_rmdir()",
+        "clock_ns(1)", "sys_unix_ms(1)", "sys_path_kind()", "sys_read_dir()", "sys_rename()", "sys_rmdir()",
         "sys_realpath()", "sys_getpid(1)", "atomic_load()", "atomic_store(p)", "atomic_add()",
         "atomic_sub()", "atomic_xchg()", "atomic_cas(p,u)", "thread_spawn(u)", "thread_join()",
         "sleep_ns()", "cpu_count(0)", "mutex_new(0)", "mutex_free()", "mutex_lock()",

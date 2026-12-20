@@ -1,0 +1,75 @@
+/// Caller-owned chains of error messages.
+/// Pass a Chain by pointer, wrap a message at each catch site and rethrow the original tag.
+/// A fresh Chain{} allocates nothing until the first nonempty message. Clear it before another attempt.
+
+import std/str
+import std/vec
+
+/// Offsets keep messages valid as the shared text buffer grows.
+struct Chain:
+ _text str.Buf
+ _ends vec.Vec<uint>
+
+/// Copy the cause first, then each outer context. Empty messages are ignored.
+Chain.wrap(msg str) uses alloc:
+ if msg.len == 0: return
+ _text.push(msg)
+ _ends.push(_text.len)
+
+Chain.len() uint: _ends.len
+
+/// Borrow a message until the next mutation. Index zero is the original cause.
+Chain.at(i uint) ?str:
+ if i >= _ends.len: return none
+ start = if i == 0: 0 else: _ends[i-1]
+ _text.as_str()[start.._ends[i]]
+
+/// Append outermost context first, e.g. "config: port: invalid integer".
+Chain.write_into(out *str.Buf) uses alloc:
+ i = _ends.len
+ while i > 0:
+  i--
+  msg = at(i) else return
+  out.push(msg)
+  if i > 0: out.push(": ")
+
+/// Forget all messages and retain storage for reuse.
+Chain.clear() { _text.clear(); _ends.clear() }
+
+_test_port(s str, c *Chain) uint!badint uses alloc:
+ str.parse_u64(s) !badint { c.wrap("invalid integer"); c.wrap("port"); fail badint }
+
+test "error chain keeps the cause and appends context outermost first":
+ c = Chain{}
+ b = str.buf_new()
+ b.push("error: ")
+ c.wrap("")
+ assert(_test_port("8080", &c)? == 8080)
+ c.write_into(&b)
+ assert(c.len() == 0 && c.at(0) == none && b.as_str() == "error: ")
+ assert(c._text.cap == 0 && c._ends.cap == 0)
+ line = 7
+ _ = _test_port("oops", &c) !badint { c.wrap(f"config line {line}"); 0 }
+ c.write_into(&b)
+ assert(b.as_str() == "error: config line 7: port: invalid integer")
+ assert((c.at(0) ?? "") == "invalid integer" && (c.at(2) ?? "") == "config line 7")
+ assert(c.len() == 3 && c.at(3) == none && c.at(~0) == none)
+
+test "error messages survive input reuse and buffer growth":
+ c = Chain{}
+ b = str.buf_new()
+ b.push("input: é\x00x")
+ c.wrap(b.as_str())
+ b.clear()
+ b.push("changed")
+ for i..32: c.wrap(f"row {i}")
+ assert(c.len() == 33 && (c.at(0) ?? "") == "input: é\x00x" && (c.at(32) ?? "") == "row 31")
+ b.clear()
+ c.write_into(&b)
+ assert(str.starts_with(b.as_str(), "row 31: row 30: ") && str.ends_with(b.as_str(), "row 0: input: é\x00x"))
+ c.clear()
+ assert(c.len() == 0 && c.at(0) == none)
+ c.wrap("retry")
+ b.clear()
+ c.write_into(&b)
+ assert(b.as_str() == "retry")

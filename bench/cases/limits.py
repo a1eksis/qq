@@ -316,6 +316,28 @@ f(e E<uint>, b Box<byte>): _=0
 const N=Packet.size+1
 """, must_contain=("did not converge",), selfhost_strict=True,
     ),
+    *[
+        Case("array_bound_" + name, "spatial", "check", "err:" + code,
+             decl + f"f(x byte[{bound}]): _=x.len\n", selfhost_strict=True)
+        for name, decl, bound, code in (
+            ("unknown_type", "", "Absent.size", "E102"),
+            ("unknown_constant", "", "Absent.len", "E108"),
+            ("scalar", "const N=3\n", "N.len", "E116"),
+            ("variant", "enum Mode: size, Other\n", "Mode.size", "E116"),
+            ("member", "", "word.kind", "E015"),
+        )
+    ],
+    Case(
+        "array_bound_ambiguous", "spatial", "check", "err:E118",
+        "import b.*\nimport a.*\nf(x [Item.align]byte): _=x.len\n",
+        extra_files=tuple((f"{m}.qq", "struct Item: n uint\n") for m in "ab"),
+        must_contain=("'a.Item' or 'b.Item'",), selfhost_strict=True,
+    ),
+    Case(
+        "array_bound_variant_field", "spatial", "check", "err:E015",
+        "enum Bad: Payload(byte[Unknown.something]), End\n",
+        must_not_contain_re=r"(?s)error\[E015\].*error\[E015\]", selfhost_strict=True,
+    ),
     Case(
         "inference_void_array", "cap", "check", "err:E116",
         "empty(): _=0\nunused(): _=[empty()]\n", selfhost_strict=True,

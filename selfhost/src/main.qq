@@ -2,8 +2,8 @@
 
 import cli_aux.*; import pool.*
 struct Flags:
- target, opt, out, hdr_out, filter, affected str
- release, unchecked, has_out, emit_hdr, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl bool
+ target, opt, out, hdr_out, def_out, filter, affected str
+ release, unchecked, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl bool
  stack_limit uint
  files, pargs Vec<str>
 
@@ -63,14 +63,14 @@ _is_rv64_raw(t str) bool: t == "riscv64-raw" || t == "rv64-raw"
 _is_rv32_raw(t str) bool: t == "riscv32-raw" || t == "rv32-raw"
 _is_wasm(t str) bool: t == "wasm32" || t == "wasm"
 _is_web(t str) bool: t == "web" || t == "wasm-web"
-_is_shared(t str) bool: t == "dylib" || t == "so"
+_is_clib(t str) bool: t == "dylib" || t == "so" || t == "dll" || t == "staticlib"
 _is_run_tgt(t str) bool: _is_a64(t) || t == "native" || _is_wasm(t) || _is_web(t) || t == "interp"
 
 _def_out(sp *Pool, t, src str) str:
  if t == "c11": "a.c"
  elif _is_wasm(t): "a.wasm"
  elif _is_web(t): "web_out"
- elif _is_shared(t): c_hdr.default_lib_out(sp, src, t)
+ elif _is_clib(t): c_hdr.default_lib_out(sp, src, t)
  elif t == "aarch64-raw" || _is_x64_raw(t) || _is_rv64_raw(t) || _is_rv32_raw(t): "a.bin"
  elif _is_x64_win(t): "a.exe"
  else: "a.out"
@@ -103,6 +103,10 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif allow_out && str.starts_with(a, "--header="):
    if a.len <= 9 { _ = err_arg(sub, "--header"); fl.target = "ERR"; return fl }
    fl.emit_hdr = true; fl.hdr_out = a[9..]
+  elif allow_out && a == "--emit-def": fl.emit_def = true
+  elif allow_out && str.starts_with(a, "--emit-def="):
+   if a.len <= 11 { _ = err_arg(sub, "--emit-def"); fl.target = "ERR"; return fl }
+   fl.emit_def = true; fl.def_out = a[11..]
   elif is_test && a=="--affected":
    if fl.affected.len>0 || i+1>=n || os.argv(i+1).len==0 || str.starts_with(os.argv(i+1),"-"):
     io.eprintln("qq test: expected one symbol after --affected")
@@ -134,51 +138,104 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   i++
  fl
 
-_compile_c(sp *Pool, c_src str, out str, opt str, shared bool) bool:
+_win_host() bool: if w = os.env("OS"): w == "Windows_NT" else: false
+
+_compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
  if !valid_output(out, fs.path_kind(out)): return false
  is_mac = fs.is_dir("/System/Library/CoreServices")
+ is_win = _win_host()
+ is_sh = tgt == "dylib" || tgt == "so"
+ is_st = tgt == "staticlib"
+ is_dll = tgt == "dll"
  td = pkg_cache.canon(sp, os.temp_dir())
  if td.len == 0 { io.eprintln("qq: cannot resolve temp dir"); return false }
  derr = ""; stage_dir = pkg_cache.make_unique_dir(sp, td, "qq_link", &derr)
  if stage_dir.len == 0 { io.eprintln("qq: failed to create link staging dir"); return false }
- tmp_c = join2(sp, stage_dir, "/qq.c"); link_out = join2(sp, stage_dir, "/qq")
+ tmp_c = join2(sp, stage_dir, "/qq.c"); tmp_o = join2(sp, stage_dir, "/qq.o")
+ dll_base = c_hdr.path_base(out)
+ dll_nm = if dll_base.len > 0 && dll_base != "." && dll_base != "..": dll_base else: "qq.dll"
+ link_out = if is_st: join2(sp, stage_dir, "/qq.a") elif is_dll: join3(sp, stage_dir, "/", dll_nm) else: join2(sp, stage_dir, "/qq")
  if !write_file_out(tmp_c, c_src, false):
   fs.remove_all(stage_dir) !_: _ = 0
   return false
  oflag = join2(sp, "-O", opt)
- use av=vec.with_cap<str>(26)
- av.push("clang"); av.push("-std=c11"); av.push(oflag); av.push("-fno-strict-aliasing")
- av.push("-ffp-contract=off")
- if shared { av.push("-fPIC"); av.push("-fvisibility=hidden"); av.push("-shared") }
- if is_mac: av.push("-Wl,-reproducible")
- if shared:
+ use av=vec.with_cap<str>(28)
+ av.push(if is_dll && !is_win: "x86_64-w64-mingw32-gcc" else: "clang")
+ av.push("-std=c11"); av.push(oflag); av.push("-fno-strict-aliasing"); av.push("-ffp-contract=off")
+ if is_sh { av.push("-fPIC"); av.push("-fvisibility=hidden"); av.push("-shared") }
+ elif is_st { av.push("-DQQ_STATIC"); if !is_win { av.push("-fPIC"); av.push("-fvisibility=hidden") }; av.push("-c") }
+ elif is_dll { av.push("-shared") }
+ if is_mac && !is_st && !is_dll: av.push("-Wl,-reproducible")
+ if is_sh:
   base = c_hdr.path_base(out)
   if is_mac && base.len > 0 { av.push("-install_name"); av.push(join2(sp, "@rpath/", base)) }
-  elif !is_mac && base.len > 0 && !str.contains(base, ","): av.push(join2(sp, "-Wl,-soname,", base))
+  elif !is_mac && !is_win && base.len > 0 && !str.contains(base, ","): av.push(join2(sp, "-Wl,-soname,", base))
  hdr = if c_src.len > 1024: c_src[..1024] else: c_src
- if str.contains(hdr, "#include <pthread.h>"): av.push("-pthread")
+ if !is_win && str.contains(hdr, "#include <pthread.h>"): av.push("-pthread")
  av.push("-Wno-unused-label"); av.push("-Wno-unused-variable"); av.push("-Wno-unused-function")
  av.push("-Wno-incompatible-pointer-types"); av.push("-Wno-incompatible-pointer-types-discards-qualifiers")
  av.push("-Wno-pointer-sign"); av.push("-Wno-address-of-packed-member"); av.push("-Wno-parentheses-equality")
- av.push(tmp_c); av.push("-o"); av.push(link_out)
- if !is_mac: av.push("-lm")
+ av.push(tmp_c); av.push("-o"); av.push(if is_st: tmp_o else: link_out)
+ if (!is_mac || is_dll) && !is_win && !is_st: av.push("-lm")
  rc = os.exec(av.as_slice())
+ if is_dll && !is_win && rc == -1:
+  io.eprintln("qq build: -t dll requires Windows clang or x86_64-w64-mingw32-gcc (use -o <name>.c to emit C11 DLL source + .def + .h on any OS)")
+ if rc == 0 && is_st:
+  if is_mac:
+   ar_av str[6] = ["libtool", "-static", "-D", "-o", link_out, tmp_o]
+   rc = os.exec(ar_av[..])
+  else:
+   ar_d str[4] = ["ar", "rcsD", link_out, tmp_o]
+   rc = os.exec(ar_d[..])
+   if rc != 0 { ar_fb str[4] = ["ar", "rcs", link_out, tmp_o]; rc = os.exec(ar_fb[..]) }
  ok = rc == 0 && valid_output(out, fs.path_kind(out))
  if ok && (!fs.is_file(link_out) || sys_rename(link_out, out) != 0):
   fs.copy_file_ex(link_out, out, true) !_ { io.eprint("qq: move failed: "); io.eprintln(out); ok = false }
+ if ok && is_dll && is_win:
+  imp_src = c_hdr.replace_ext(sp, link_out, ".lib")
+  if fs.is_file(imp_src):
+   imp_dst = c_hdr.replace_ext(sp, out, ".lib")
+   if !valid_output(imp_dst, fs.path_kind(imp_dst)): ok = false
+   elif sys_rename(imp_src, imp_dst) != 0:
+    fs.copy_file_ex(imp_src, imp_dst, true) !_ { io.eprint("qq: move failed: "); io.eprintln(imp_dst); ok = false }
  fs.remove_all(stage_dir) !_: _ = 0
  ok
 
-_emit_shared(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
+// Resolve the directory even when the output itself does not exist yet.
+_clib_output_key(sp *Pool, p str, win bool) str:
+ name = if win: c_hdr.path_base(p) else: path_base(p)
+ dir = pkg_cache.canon(sp, if name.len == p.len: "." else: p[..p.len - name.len])
+ if dir.len == 0: p else: pkg_cache.join_raw(sp, dir, name)
+
+_emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
+ is_dll = fl.target == "dll"
  hdr_p = if !fl.emit_hdr: "" elif fl.hdr_out.len > 0: fl.hdr_out else: c_hdr.default_hdr_out(sp, out)
+ def_p = if !is_dll: "" elif fl.def_out.len > 0: fl.def_out else: c_hdr.replace_ext(sp, out, ".def")
  if hdr_p.len > 0 && !valid_output(hdr_p, fs.path_kind(hdr_p)): return 1
+ if def_p.len > 0 && !valid_output(def_p, fs.path_kind(def_p)): return 1
+ win = _win_host()
+ fold = win || fs.is_dir("/System/Library/CoreServices")
+ imp_p = if win && is_dll && !str.ends_with(out, ".c"): c_hdr.replace_ext(sp, out, ".lib") else: ""
+ if imp_p.len > 0 && !valid_output(imp_p, fs.path_kind(imp_p)): return 1
+ dests str[4] = [out, hdr_p, def_p, imp_p]
+ for i..dests.len:
+  if dests[i].len == 0: continue
+  dests[i] = _clib_output_key(sp, dests[i], win)
+  for j..i:
+   if dests[i] == dests[j] || (fold && str.eq_ignore_ascii(dests[i], dests[j])):
+    io.eprint("qq build: conflicting library output paths: "); io.eprintln(dests[i]); return 2
  use plan = c_hdr.build_plan(sm)
  if plan.fids.len == 0 { io.eprintln("qq build: no C-ABI exportable public functions found in root module"); return 1 }
  c_src = c_hdr.emit_shared_c(sm, &plan, fl.release, fl.unchecked)
- if c_src.len == 0 { io.eprintln("qq build: failed to generate shared-library C source"); return 1 }
- if !_compile_c(sp, c_src, out, fl.opt, true): return 1
+ if c_src.len == 0 { io.eprintln("qq build: failed to generate C-ABI library source"); return 1 }
+ if is_dll && str.ends_with(out, ".c"):
+  if !write_file_out(out, c_src, false): return 1
+ elif !_compile_c(sp, c_src, out, fl.opt, fl.target): return 1
+ if def_p.len > 0:
+  lib_nm = c_hdr.replace_ext(sp, c_hdr.path_base(out), ".dll")
+  if !write_file_out(def_p, c_hdr.emit_def(sm, &plan, lib_nm), false): return 1
  if hdr_p.len > 0:
-  if !write_file_out(hdr_p, c_hdr.emit_header(sm, &plan), false): return 1
+  if !write_file_out(hdr_p, c_hdr.emit_header(sm, &plan, is_dll), false): return 1
  0
 
 _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str) int:
@@ -215,7 +272,7 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
  if tgt == "c11":
   return if write_file_out(out, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), false): 0 else: 1
  if tgt == "native":
-  return if _compile_c(sp, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), out, opt, false): 0 else: 1
+  return if _compile_c(sp, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), out, opt, "native"): 0 else: 1
  io.eprint("qq: unsupported target "); io.eprintln(tgt)
  2
 
@@ -250,7 +307,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
  defer close_checked(&sm)
  t2=os.now_ns()
  if ctx.errs>0: return 1
- if !_is_shared(fl.target) && sm.main_fn==ast.NO { io.eprint("qq "); io.eprint(cmd); io.eprintln(": no `main()` function found"); return 1 }
+ if !_is_clib(fl.target) && sm.main_fn==ast.NO { io.eprint("qq "); io.eprint(cmd); io.eprintln(": no `main()` function found"); return 1 }
  if cmd=="run" && fl.target=="interp":
   use args=vec.with_cap<str>(fl.pargs.len+1)
   args.push(fl.files[0])
@@ -264,7 +321,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
   if ir.unsupported { io.eprintln("qq run: unsupported op in interp (use -t aarch64|native)"); return 2 }
   io.eprint("qq trap "); io.eprintln(fmt_u(&sm.ctx.sp,ir.code))
   return 1
- rc=if cmd=="build"&&_is_web(fl.target): _emit_web_bundle(paths,&sm,sm.main_fn,fl.release,fl.unchecked,out,str.path_stem(fl.files[0])) elif cmd=="build"&&_is_shared(fl.target): _emit_shared(paths,&sm,fl,out) else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out)
+ rc=if cmd=="build"&&_is_web(fl.target): _emit_web_bundle(paths,&sm,sm.main_fn,fl.release,fl.unchecked,out,str.path_stem(fl.files[0])) elif cmd=="build"&&_is_clib(fl.target): _emit_clib(paths,&sm,fl,out) else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out)
  t3=os.now_ns()
  if fl.timings: print_timings(t1-t0,t2-t1,"emit",t3-t2,t3-t0)
  rc
@@ -279,7 +336,8 @@ _cmd_compile(cmd str,st,n uint) int:
   if ent.len==0: return 2
   fl.files.push(ent)
  if cmd=="build":
-  if fl.emit_hdr && !_is_shared(fl.target) { io.eprintln("qq build: --emit-header requires -t dylib or -t so"); return 2 }
+  if fl.emit_hdr && !_is_clib(fl.target) { io.eprintln("qq build: --emit-header requires -t dylib, -t so, -t dll, or -t staticlib"); return 2 }
+  if fl.emit_def && fl.target != "dll" { io.eprintln("qq build: --emit-def requires -t dll"); return 2 }
   out=if fl.has_out: fl.out else: _def_out(&paths, fl.target, fl.files[0])
   return _compile(&paths,&fl,cmd,out)
  if fl.target=="interp": return _compile(&paths,&fl,cmd,"")

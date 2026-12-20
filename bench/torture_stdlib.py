@@ -2,7 +2,7 @@
 """Adversarial Stdlib Torture Auditor for qq (`bench/torture_stdlib.py`).
 
 Systematically torture-tests high-risk stdlib modules (sync, par, kv, tls13,
-tls, x25519, ed25519, pq, aead, h2, hpack, ws, png, gzip, gzip_enc, tar, json,
+tls, x25519, ed25519, pq, aead, h2, hpack, ws, png, gzip, gzip_enc, tar, zip, json,
 json_ext, html, regex, toml, url, path, serde, map, vec, str) under strict
 per-test timeouts on aarch64 (`./bin/qq`) and c11/interp (`./target/release/qq`).
 
@@ -13,6 +13,7 @@ are removed automatically on exit.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import signal
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Tuple
@@ -35,6 +37,10 @@ class TortureCase:
     expected_severity: str = "P1_CORRUPTION"
     skip_interp: bool = False  # True for heavy loops that are slow in interp
     wave: int = 1
+
+    def source(self, sandbox: Path) -> str:
+        path = str(sandbox).replace("\\", "\\\\").replace('"', '\\"')
+        return self.code.replace("{SANDBOX_DIR}", path.replace("\n", "\\n").replace("\r", "\\r"))
 
 
 @dataclass
@@ -438,8 +444,8 @@ try_open_strict(p str) bool uses alloc io:
  true
 
 main() uses alloc io:
- base = "/tmp/qq_torture_kv_trunc_base.wal"
- tmp  = "/tmp/qq_torture_kv_trunc_sub.wal"
+ base = "{SANDBOX_DIR}.base.wal"
+ tmp  = "{SANDBOX_DIR}.sub.wal"
  _ = fs.remove(base) !_: _ = 0
  _ = fs.remove(tmp) !_: _ = 0
  db = kv.open(base) !_: { puts("BUG:open_base"); return }
@@ -494,8 +500,8 @@ try_open_strict(p str) bool uses alloc io:
  true
 
 main() uses alloc io:
- base = "/tmp/qq_torture_kv_flip_base.wal"
- tmp  = "/tmp/qq_torture_kv_flip_sub.wal"
+ base = "{SANDBOX_DIR}.base.wal"
+ tmp  = "{SANDBOX_DIR}.sub.wal"
  _ = fs.remove(base) !_: _ = 0
  _ = fs.remove(tmp) !_: _ = 0
  db = kv.open(base) !_: return
@@ -540,7 +546,7 @@ try_open(p str) bool uses alloc io:
  true
 
 main() uses alloc io:
- p = "/tmp/qq_torture_kv_edge.wal"
+ p = "{SANDBOX_DIR}.edge.wal"
  _ = fs.remove(p) !_: _ = 0
 
  // Garbage header must fail
@@ -1017,11 +1023,38 @@ main() uses alloc io:
 
 
 # =============================================================================
-# Group 5: std/png.qq, std/gzip.qq, std/gzip_enc.qq, std/tar.qq
+# Group 5: std/png.qq, std/gzip.qq, std/gzip_enc.qq, std/tar.qq, std/zip.qq
 # =============================================================================
 
 def cases_png_gzip_tar() -> List[TortureCase]:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", allowZip64=False) as archive:
+        archive.comment = b"zip32"
+        archive.writestr(zipfile.ZipInfo("d/"), b"")
+        archive.writestr(zipfile.ZipInfo("d/raw"), bytes(range(256)))
+        archive.writestr(zipfile.ZipInfo("雪"), b"QQ" * 512, zipfile.ZIP_DEFLATED)
+    fixture = "".join(f"\\x{v:02x}" for v in buf.getvalue())
     return [
+        TortureCase(
+            group="png_gzip_tar",
+            name="zip_python_interop",
+            wave=3,
+            code="""import std/zip
+import std/str
+
+main() uses alloc io:
+ raw = "{FIXTURE}"
+ a = zip.parse_str(raw, 3, 1280) !_: { puts("BUG:read"); return }
+ if a.len() != 3 || !a.entries[0].is_dir || a.entry_name(0) != "d" { puts("BUG:dir"); return }
+ data = a.entry_data(1)
+ if a.entry_name(1) != "d/raw" || data.len != 256 { puts("BUG:store"); return }
+ for i..256: if data[i] != i as byte { puts("BUG:bytes"); return }
+ body = str.repeat("QQ", 512)
+ if a.entry_name(2) != "雪" || a.entry_data(2) != body.as_str() { puts("BUG:deflate"); return }
+ _ = zip.parse_str(raw, 3, 1279) !limit: { puts("OK"); return } !_: return
+ puts("BUG:limit")
+""".replace("{FIXTURE}", fixture),
+        ),
         TortureCase(
             group="png_gzip_tar",
             name="gzip_deflate_bomb_malformed_and_trailing",
@@ -3170,6 +3203,69 @@ def cases_wave3() -> List[TortureCase]:
     return [
         TortureCase(
             group="wave3",
+            name="encoding_rollback_w3",
+            wave=3,
+            code="""import std/encoding
+import std/str
+
+main() uses alloc io:
+ out = str.buf_new()
+ for mode in [encoding.Base64.Standard, encoding.Base64.Raw, encoding.Base64.Url, encoding.Base64.UrlPad]:
+  dec = encoding.b64_decoder(mode)
+  text = "YWJjYWJj!!!!"
+  for split..9:
+   out.clear(); out.push("~")
+   dec.write(text[..split], &out) !_: { puts("BUG:prefix"); return }
+   mark = out.len
+   rejected = false
+   dec.write(text[split..], &out) !bad_base64: rejected = true
+   if !rejected || out.len != mark { puts("BUG:rollback"); return }
+   dec.write(text[split..8], &out) !_: { puts("BUG:retry"); return }
+   dec.finish(&out) !_: { puts("BUG:finish"); return }
+   if out.as_str() != "~abcabc" { puts("BUG:data"); return }
+ hex = encoding.HexDec{}
+ out.clear()
+ for _..32:
+  hex.write("4", &out) !_: { puts("BUG:hex_prefix"); return }
+  rejected = false
+  hex.write("1424g", &out) !bad_hex: rejected = true
+  if !rejected { puts("BUG:hex_accepted"); return }
+  hex.write("1", &out) !_: { puts("BUG:hex_retry"); return }
+ hex.finish() !_: { puts("BUG:hex_tail"); return }
+ if out.as_str() != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" { puts("BUG:hex_rollback"); return }
+ puts("OK")
+""",
+        ),
+        TortureCase(
+            group="wave3",
+            name="context_chain_w3",
+            wave=3,
+            code="""import std/context
+import std/sync
+import std/time
+
+chain(parent *context.Context, token *sync.Cancel, depth uint) bool uses io sync:
+ child = context.with_deadline(parent, time.Instant{ns=depth})
+ if depth > 0: return chain(&child, token, depth-1)
+ if child.is_canceled() || !child.is_expired(): return false
+ token.trigger()
+ child.err() !canceled: return true !deadline: return false
+ false
+
+main() uses io sync:
+ token = sync.cancel()
+ root = context.with_cancel(none, &token)
+ if !chain(&root, &token, 96) { puts("BUG:ancestor"); return }
+ a = context.background()
+ b = context.with_deadline(&a, time.Instant{ns=1})
+ c = context.with_deadline(&b, time.Instant{ns=2})
+ a = context.with_deadline(&c, time.Instant{ns=3})
+ if !a.is_canceled() { puts("BUG:cycle"); return }
+ puts("OK")
+""",
+        ),
+        TortureCase(
+            group="wave3",
             name="collections_adversarial_w3",
             wave=3,
             single_threaded=True,
@@ -3621,14 +3717,13 @@ def run_case(
 ) -> CaseReport:
     report = CaseReport(group=case.group, name=case.name)
     src = workdir / f"{case.name}.qq"
-    sandbox = workdir / f"sandbox_{case.name}"
-    code = case.code.replace("{SANDBOX_DIR}", str(sandbox))
-    src.write_text(code)
     timeout_s = min(case.timeout_s, default_timeout)
 
     for be in backends:
         if be == "interp" and (not case.single_threaded or case.skip_interp):
             continue
+        sandbox = workdir / f"sandbox_{case.name}_{be}"
+        src.write_text(case.source(sandbox), encoding="utf-8")
         t0 = time.monotonic()
         if be == "aarch64":
             bin_path = workdir / f"{case.name}.a64"
@@ -3770,14 +3865,6 @@ def main() -> int:
             ],
         }
         Path(args.json_out).write_text(json.dumps(payload, indent=2))
-
-    for p in ("/tmp/qq_torture_kv_trunc_base.wal", "/tmp/qq_torture_kv_trunc_sub.wal",
-              "/tmp/qq_torture_kv_flip_base.wal", "/tmp/qq_torture_kv_flip_sub.wal",
-              "/tmp/qq_torture_kv_edge.wal"):
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
 
     return 1 if findings else 0
 

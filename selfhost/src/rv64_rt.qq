@@ -69,6 +69,7 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  if has_rt(used, RT_ARGS_LEN) { p = a.pos(); emit_glob_addr(a, A0, argc_off); a.ld(A0, A0, 0); a.ret(); rpos[RT_ARGS_LEN] = p }
  if has_rt(used, RT_ARG): rpos[RT_ARG] = _emit_arg(a, argc_off)
  if has_rt(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
+ if has_rt(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_unix_ms(a)
  if has_rt(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)
  if has_rt(used, RT_GETPID) { p = a.pos(); _ecall(a, SYS_GETPID); a.ret(); rpos[RT_GETPID] = p }
  if has_rt(used, RT_PUTS) || has_rt(used, RT_EPUTS):
@@ -188,8 +189,10 @@ _emit_path_kind(a *Asm, cstr_pos, free_pos uint) uint:
 
 _emit_file_size(a *Asm) uint:
  p = a.pos(); a.addi(SP, SP, -(_STAT_SZ as int)); a.mv(A1, SP); _ecall(a, SYS_FSTAT)
- a.li(T0, -4095 as uint); j_err = a.b_fwd(BR_GEU, A0, T0); a.ld(A0, SP, _STAT_SIZE_OFF as int); j_dn = a.j_fwd()
- a.patch_j_here(j_err); a.li(A0, -1 as uint); a.patch_j_here(j_dn); a.addi(SP, SP, _STAT_SZ as int); a.ret(); p
+ a.li(T0, -4095 as uint); j_err = a.b_fwd(BR_GEU, A0, T0)
+ lwu(a, T1, SP, _STAT_MODE_OFF as int); a.li(T2, 0xf000); a.and_(T1, T1, T2); a.li(T2, 0x8000); j_nr = a.b_fwd(BR_NE, T1, T2)
+ a.ld(A0, SP, _STAT_SIZE_OFF as int); j_dn = a.j_fwd()
+ a.patch_j_here(j_err); a.patch_j_here(j_nr); a.li(A0, -1 as uint); a.patch_j_here(j_dn); a.addi(SP, SP, _STAT_SZ as int); a.ret(); p
 
 _emit_arg(a *Asm, argc_off uint) uint:
  p = a.pos(); emit_glob_addr(a, T0, argc_off); a.ld(T1, T0, 0); a.ld(T2, T0, 8); j_oob = a.b_fwd(BR_GEU, A0, T1)
@@ -202,6 +205,16 @@ _emit_clock_ns(a *Asm) uint:
  p = a.pos(); a.addi(SP, SP, -16); a.li(A0, 1); a.mv(A1, SP); _ecall(a, SYS_CLOCK_GETTIME)
  a.ld(A0, SP, 0); a.ld(A1, SP, 8); a.addi(SP, SP, 16)
  a.li(T0, 1000000000); a.mul(A0, A0, T0); a.add(A0, A0, A1); a.ret(); p
+
+_emit_unix_ms(a *Asm) uint:
+ p = a.pos(); a.addi(SP, SP, -16); a.li(A0, 0); a.mv(A1, SP); _ecall(a, SYS_CLOCK_GETTIME)
+ j_err = a.b_fwd(BR_NE, A0, ZERO)
+ // An unsigned bound also excludes pre-epoch seconds before multiplying.
+ a.ld(A0, SP, 0); a.li(T0, 0x7fff_ffff_ffff_ffff / 1000); j_invalid = a.b_fwd(BR_LTU, T0, A0)
+ a.ld(A1, SP, 8); a.li(T0, 1_000_000); a.divu(A1, A1, T0)
+ a.li(T0, 1000); a.mul(A0, A0, T0); a.add(A0, A0, A1); j_ok = a.b_fwd(BR_GE, A0, ZERO)
+ a.patch_j_here(j_err); a.patch_j_here(j_invalid); a.li(A0, -1 as uint)
+ a.patch_j_here(j_ok); a.addi(SP, SP, 16); a.ret(); p
 
 _emit_sleep_ns(a *Asm) uint:
  p = a.pos(); a.addi(SP, SP, -16); a.li(T0, 1000000000); a.divu(T1, A0, T0); a.remu(T2, A0, T0)

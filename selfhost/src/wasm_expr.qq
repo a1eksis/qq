@@ -43,7 +43,7 @@ emit_ptr_i32(g *WGen, eid uint) uses alloc mem:
  if ex.kind == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB) && g.sm.ty_size(ei.ty) == 8 && !g.sm.is_float(ei.ty):
   c = wasm_reg.const_u64(g.sm, ex.c)
   if c.ok { emit_ptr_i32(g, ex.b); if (c.v & 0xffffffff) != 0 { i32c_u(&g.b, c.v & 0xffffffff); wasm_enc.op(&g.b, if ex.a == BO_ADD: I32_ADD else: I32_SUB) }; return }
- if is_addr(g, eid) && !(ei.rk == tys.RK_LOCAL && wasm_reg.is_prom(g, ei.r1)) && !(ei.rk == tys.RK_SELF && g.self_wloc != NO) && !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && ei.rk != tys.RK_CONST && ei.rk != tys.RK_ENUM_VAL && ei.rk != tys.RK_SLICE_PTR && ei.rk != tys.RK_SLICE_LEN:
+ if is_addr(g, eid) && !(ei.rk == tys.RK_LOCAL && wasm_reg.is_prom(g, ei.r1)) && !(ei.rk == tys.RK_SELF && g.self_wloc != NO) && !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && ei.rk != tys.RK_CONST && ei.rk != tys.RK_ENUM_VAL && ei.rk != tys.RK_SLICE_PTR && ei.rk != tys.RK_SLICE_LEN && ei.rk != tys.RK_ARRAY_LEN:
   off = emit_addr_i32_off(g, eid); mem_op(&g.b, I32_LD, 0, off); return
  emit_val(g, eid, NO); emit_wrap(g)
 
@@ -245,6 +245,7 @@ _emit_val(g *WGen, eid, dst uint) uses alloc mem:
  if k == EK_CAST { emit_coerce(g, ex.b, ei.ty, dst); emit_expr_acts(g, eid); return }
  if k == EK_ADDROF { emit_addr(g, ex.a); if bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g); return }
  if k == EK_FIELD:
+  if ei.rk == tys.RK_ARRAY_LEN { emit_val(g, ei.r2, NO); wasm_enc.op(&g.b, DROP); i64c(&g.b, ei.r1); return }
   if ei.rk == tys.RK_SLICE_LEN:
    if ei.r1 != NO: i64c(&g.b, ei.r1)
    else { ao = emit_val_i32_off(g, ex.a); mem_op(&g.b, I64_LD, 0, ao + 8) }
@@ -262,7 +263,7 @@ _emit_val(g *WGen, eid, dst uint) uses alloc mem:
  if k == EK_SLICE { wasm_iface.emit_slice(g, ex, ei.ty, dst); return }
  if k == EK_CALL:
   cb=g.clean.len; _emit_call(g,eid,ex,dst)
-  if g.clean.len>cb && fstr.finish_call(g.sm,ex,cb,&g.clean.len) { if ei.fallible: gget(&g.b, GLOB_ERR); wasm_stmt.emit_cleanups(g,cb); if ei.fallible: gset(&g.b, GLOB_ERR) }
+  if g.clean.len>cb && fstr.finish_call(g.sm,ex,&cb,&g.clean.len) { if ei.fallible: gget(&g.b, GLOB_ERR); wasm_stmt.emit_cleanups(g,cb); if ei.fallible: gset(&g.b, GLOB_ERR) }
   g.clean.len=cb; emit_expr_acts(g,eid); return
  if k == EK_STRUCT:
   si = g.sm.structs[g.sm.tys[ei.ty].a]; direct = _dst_ok(g, dst); ts = if direct: dst else: alloc_tmp_ty(g, ei.ty); ws = 0; cb = g.clean.len
@@ -450,6 +451,7 @@ _emit_bi(g *WGen, ex Expr, rty, bid, cty, dst uint):
  if bid == tys.BI_FILE_SIZE { _ev(g, ex, 0, tys.T_U64); wasm_enc.op(&g.b, I32_WRAP); call_rt(g, RT_FILE_SIZE); return }
  if bid == tys.BI_ARGS_LEN || bid == tys.BI_GETPID { call_rt(g, if bid == tys.BI_ARGS_LEN: RT_ARGS_LEN else: RT_GET_PID); wasm_enc.op(&g.b, I64_ZEXT32); return }
  if bid == tys.BI_CLOCK_NS { call_rt(g, RT_CLOCK_NS); return }
+ if bid == tys.BI_UNIX_MS { call_rt(g, RT_UNIX_MS); return }
  if bid == tys.BI_ARG:
   d = if dst != NO: dst else: alloc_tmp(g, 16, 8)
   _ev(g, ex, 0, tys.T_U64); wasm_enc.op(&g.b, I32_WRAP); lset(&g.b, g.ti0)

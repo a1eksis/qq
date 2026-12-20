@@ -77,7 +77,7 @@ impl<'a> Checker<'a> {
         (fid, slot): (FnId, usize), recv: Option<ExprId>, arg: ExprId) -> bool {
         let f = &self.fns[fid.0 as usize];
         if f.recv.is_none() && !f.fallible && !self.types.is_opt(f.ret) { return false; }
-        if sum.stores_into(fid, 0, slot) || sum.stores_to_global(fid, slot) || sum.closes_slot(fid, slot) || sum.mutates_slot(fid, slot) || self.opaque_view(fid) {
+        if self.may_keep_view(sum, fid, slot) {
             self.emit_e122(sc, arena.get_expr(arg).1, "callee may retain formatted argument beyond this call, pass a longer-lived string".into());
             return true;
         }
@@ -90,7 +90,8 @@ impl<'a> Checker<'a> {
         true
     }
 
-    fn opaque_view(&mut self, fid: FnId) -> bool {
+    pub(super) fn may_keep_view(&mut self, sum: &SafetySummaries, fid: FnId, slot: usize) -> bool {
+        if sum.stores_into(fid, 0, slot) || sum.stores_to_global(fid, slot) || sum.closes_slot(fid, slot) || sum.mutates_slot(fid, slot) { return true; }
         // A raw helper can retain an address outside the typed store model.
         // Follow reference-taking callees, stopping at the known byte copy.
         let mut todo = vec![fid.0 as usize];
@@ -99,6 +100,16 @@ impl<'a> Checker<'a> {
             let fi = todo[i];
             i += 1;
             let f = &self.fns[fi];
+            // Synchronous standard readers use raw pointers but never retain the string.
+            if f.recv.is_none() && f.recv_enum.is_none() && !f.fallible && f.params.len() == 2 {
+                let (a, b) = (f.params[0].1, f.params[1].1);
+                match (super::safety_util::std_short_name(self.mod_meta(), f.module), f.name.as_str()) {
+                    (Some("io"), "_write_all") if a == self.types.u64_ && b == self.types.str_ && f.ret == self.types.bool_ => continue,
+                    (Some("str"), "index_of_byte" | "last_index_of_byte") if a == self.types.str_ && b == self.types.u8_
+                        && self.types.unwrap_opt(f.ret) == Some(self.types.u64_) => continue,
+                    _ => {}
+                }
+            }
             if f.has_trust || f.has_arena_trust || (f.declared_effects.0 | f.inferred_effects.0) & Effects::MEM.0 != 0 { return true; }
             for &(j, _, _) in &self.eff_callees[fi] {
                 if todo.contains(&j) { continue; }

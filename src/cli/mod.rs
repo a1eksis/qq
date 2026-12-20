@@ -15,7 +15,7 @@ use loader::{CompileOpts, Timings, compile_mir, finish_run, resolve_input_files}
 use std::{env, fs};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{self, Command};
+use std::process::Command;
 use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -75,7 +75,7 @@ fn is_delegated_target(t: &str) -> bool {
             t,
             "elf64" | "x86_64" | "pe" | "win64" | "windows-x64" | "aarch64-linux" | "arm64-linux"
                 | "wasm" | "wasm32" | "web" | "wasm-web" | "aarch64" | "arm64" | "macho" | "fast" | "aarch64-macos"
-                | "aarch64-raw" | "raw" | "dylib" | "so"
+                | "aarch64-raw" | "raw" | "dylib" | "so" | "dll" | "staticlib"
                 | "riscv64-linux" | "rv64-linux" | "riscv64-raw" | "rv64-raw" | "riscv32-raw" | "rv32-raw"
         )
 }
@@ -103,8 +103,13 @@ fn has_delegated_target(args: &[String]) -> bool {
 
 #[test]
 fn delegate_riscv_builds() {
-    for t in ["riscv64-linux", "rv64-linux", "riscv64-raw", "rv64-raw", "riscv32-raw", "rv32-raw", "dylib", "so"] {
+    for t in [
+        "riscv64-linux", "rv64-linux", "riscv64-raw", "rv64-raw", "riscv32-raw", "rv32-raw",
+        "dylib", "so", "dll", "staticlib",
+    ] {
         assert!(has_delegated_target(&["-t".into(), t.into()]));
+        assert!(has_delegated_target(&[format!("--target={t}")]));
+        assert!(has_delegated_target(&["--header".into(), "out.h".into(), "-t".into(), t.into()]));
         assert!(!has_delegated_target(&["--".into(), "-t".into(), t.into()]));
     }
 }
@@ -158,7 +163,7 @@ fn print_usage() {
            qq doc [-o out.md] [files...]\n  \
            qq fmt [--pretty|--dense|--write|--check] <files...>\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
-           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11|dylib|so] [--emit-header[=out.h]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
+           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11|dylib|so|dll|staticlib] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
            qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
            qq test [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k substr] [files...]\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
@@ -327,14 +332,12 @@ fn cmd_run(args: &[String], stdout: &mut Output) -> i32 {
             finish_run(&mir, &res, "interp", ef.returns_val)
         }
         Target::Native | Target::C11 => {
-            let tmp = env::temp_dir().join(format!("qqc_run_c_{}", process::id()));
             let c_src = c11::emit_c(&mir, Some(entry), false);
-            if let Err(e) = c11::compile_c_to_bin(&c_src, &tmp, &f.opt) {
-                eprintln!("qqc run: {e}");
-                return 1;
-            }
-            let st = Command::new(&tmp).args(&f.prog_args).status();
-            let _ = fs::remove_file(&tmp);
+            let tmp = match c11::compile_temp(&c_src, &f.opt, &env::temp_dir()) {
+                Ok(bin) => bin,
+                Err(e) => { eprintln!("qqc run: {e}"); return 1; }
+            };
+            let st = Command::new(&tmp.path).args(&f.prog_args).status();
             st.map_or(1, |s| s.code().unwrap_or(1))
         }
     }

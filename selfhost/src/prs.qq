@@ -429,35 +429,29 @@ Parser.parse_ty(named bool = false) uint uses alloc mem io:
    r = base
  depth--; r
 
-Parser.finish_arr_ty(inner uint) uint uses alloc mem io:
- if pos < toks.len:
-  k = toks[pos].kind
-  if k == TK_INT:
-   n = toks[pos].ival; pos++
-   _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=inner b=n})
-  if k == TK_IDENT:
-   cn = toks[pos].text; pos++
-   _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=inner s=cn flag=true})
- perr("expected array length")
- _=eat(TK_RBRACK)
- add_te(ctx, TyExpr{kind=TE_ARRAY a=inner})
+Parser.finish_arr_ty(inner uint,named bool=false) uint uses alloc mem io:
+ te=TyExpr{kind=TE_ARRAY a=inner}
+ if at(TK_INT):
+  te.b=toks[pos].ival
+  pos++
+ elif at_id():
+  te.s=bump_str()
+  te.flag=true
+  if eat(TK_DOT): te.s2=expect_member_id("array length property")
+ elif inner==NO:
+  perr("expected array length or `]`")
+  return add_te(ctx,TyExpr{kind=TE_VOID})
+ else:
+  perr("expected array length")
+  _=eat(TK_RBRACK)
+  return add_te(ctx,te)
+ _=expect(TK_RBRACK,"`]`")
+ if inner==NO: te.a=parse_ty(named)
+ add_te(ctx,te)
 
 Parser.parse_brack_ty(named bool) uint uses alloc mem io:
  if eat(TK_RBRACK): return add_te(ctx, TyExpr{kind=TE_SLICE a=parse_ty(named)})
- if pos < toks.len:
-  k = toks[pos].kind
-  if k == TK_INT:
-   n = toks[pos].ival; pos++
-   _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty(named) b=n})
-  if k == TK_IDENT:
-   cn = toks[pos].text; pos++
-   _=expect(TK_RBRACK, "`]`")
-   return add_te(ctx, TyExpr{kind=TE_ARRAY a=parse_ty(named) s=cn flag=true})
- perr("expected array length or `]`")
- add_te(ctx, TyExpr{kind=TE_VOID})
+ finish_arr_ty(NO,named)
 
 Parser.parse_fnptr_ty(is_clos, named bool) uint uses alloc mem io:
  _=expect(TK_LPAREN, "`(`")

@@ -1,21 +1,21 @@
 ---
 name: qq
-description: Write, inspect, verify, package, format, compile, and diff-test qq v0.8.1 code.
+description: Write, inspect, verify, package, format, compile, and diff-test qq v0.8.2 code.
 ---
-# qq v0.8.1
+# qq v0.8.2
 Use the self-hosted `qq` with its matching `std/`. In a source checkout, follow `CONTRIBUTING.md` for the Rust seed and bootstrap. After installation, run `export PATH="$PWD/bin:$PATH"` in the repo root. Read `ai.txt` for syntax, `SPEC.md` for language rules or `qq explain E### [--json]` for a diagnostic.
 
 ## CLI & Agent Workflows
 - `qq help CMD` lists flags; presets accept the same flags/files as their expansions, including `--json`.
 - `qq c` (`check --compact`): add `--warn-leaks`, `--dead`, `--freestanding`, or `--stack-limit N`. `--fix` handles E104/E105, E112 calls and E116 named buffer equality (`--dry-run --json` previews UTF-8 byte edits `{p,s}`; `--atomic` rechecks in memory before writing; `errors[].suggest` is never auto-applied).
-- `qq t` (`test --fail-only`) and `qq d` (`test --diff --fail-only`) run tests in the named files. Pass dependencies explicitly. `qq d` checks success across backends, including `interp` where supported. Assert expected values in tests. Filter with `-k S` or `--affected Name`. With `--json`, child logs go to stderr.
+- `qq t` (`test --fail-only`) and `qq d` (`test --diff --fail-only`) run tests in the named files. Imports resolve automatically. Name imported files too if you want their tests. `qq d` checks success across backends, including `interp` where supported. Assert expected values in tests. Filter with `-k S` or `--affected Name`. With `--json`, child logs go to stderr.
 - `qq v` (`verify --brief`), `qq safety --json` (`trust`/`trust arena`, typed `mem` ops incl. generics, `E131` hints, `proved`/`disproved`/`unknown`/`assumed` counts), `qq cost --json` (effects, frame/stack bytes, direct alloc/realloc sites per fn).
 - `qq m` (`map --summary`), `qq s` (`sigs --no-deps --lines`, parse-only unless `--layout`), `qq x Name [-b N]` (`context --dense`, UTF-8 byte cap `N>=4`), `qq sym Name|T.m [--dense]`, `qq refs Name [--count]`, `qq impact Name [--tests] [--count] [--json]` (transitive static callers), `qq ownership T.m --json` (possible result sources and mutations), `qq find "terms" --json` (top 5 public std sigs by word prefixes), `qq std [mod]`.
 - `qq serve [files...]` reuses checked code across requests. Send one query per line (`c`, `safety`, `cost`, `s`, `x Name [-b N]`, `refs Name [--count]`, `impact Name [--tests] [--count]`, `ownership Name`, `find TERMS...`). Each reply is JSON. `find parse decimal` searches the SDK even if the project fails to compile. EOF exits.
 - `qq fmt [--canon|--pretty|--dense] [--check|-w]`, `qq audit`, `qq doc`, `qq init <name>`, `qq lsp`, packages `qq get|add|rm|sync|tidy|list|pkg-verify|cache|info` (SHA-256 locks, `$QQ_CACHE` or `~/.qq/pkg`).
-- `qq build -t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|dylib|so|c11 [--emit-header[=path]] [-O0..-O3] [--release] [--unchecked] [--freestanding] [--stack-limit N] [-o out]`; `qq run` / `qq test` also accept `-t interp` (`aarch64` emits signed Mach-O directly; `dylib`/`so` emits a shared library + optional C11/C++11 header without requiring `main()`; `native` uses clang; `web` emits browser WASM+JS).
+- `qq build -t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|dylib|so|staticlib|dll|c11 [--emit-header[=path]] [--emit-def[=path]] [-O0..-O3] [--release] [--unchecked] [--freestanding] [--stack-limit N] [-o out]`; `qq run` / `qq test` also accept `-t interp` (`aarch64` emits signed Mach-O directly; `dylib`/`so`/`staticlib`/`dll` emit native C-ABI libraries + optional C11/C++11 header and Windows `.def` without requiring `main()`; `native` uses clang; `web` emits browser WASM+JS).
 
-## Syntax & Modern v0.8.1 Idioms
+## Syntax & Modern v0.8.2 Idioms
 - 1 file = 1 module; public by default (`_name` private); peer & std auto-resolve (`mod.sym`), optional `import p [as a]`, `import m.*`, `import m: A, B`. Prelude preloads `Vec`, `Buf`.
 - Types: `byte`(u8) `half`(u16) `word`(u32) `uint`(u64 default) `i8..i32` `int`(i64) `f32` `f64` `bool` `void` `str`(immut) `bytes`(mut) `[]T`(mut) `const []T`(read) `T[N]` `?T` `*T` `const *T` `(A,B)` `fn(A)R` `Fn(A)R` (stack closure `|x| x+1`), generics, tagged enums, structural `iface` (16B `{data,vtbl}`, `&x` coerces).
 - Decls & syntax: `x=e` (`x T=e` fresh), `mut g=0`, `const K T[N]=[...]`/`T[_]` (untyped int/str `const` narrows in range), col-0 methods `T.m(x):` (fields bare; E114 blocks rebinding `self`/`for` vars), grouped types apply left (`a, b *T`), trailing constant defaults `scale(x, k=3) uint: x*k`, `Pt{=y x}` shorthand, L-to-R named args `f(b=g() a=h())`, `Box.Data(x)` inference, nested `Box<Pair<uint,int>>`. Unbraced `: a; b` fails E017; use `{ a; b }` or indent; `=`/`:=` may precede one indented expr.

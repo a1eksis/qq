@@ -107,6 +107,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  if rt_bit(used, RT_PRINT_I): rpos[RT_PRINT_I] = _emit_print_int(a, imps, fmt_pos, true)
  if rt_bit(used, RT_PRINT_F) { ff = x64_rt_sys.emit_fmt_f64(a, true); rpos[RT_PRINT_F] = _emit_print_f(a, imps, ff) }
  if rt_bit(used, RT_CLOCK_NS) && rpos[RT_CLOCK_NS] == ast.NO: rpos[RT_CLOCK_NS] = _emit_clock_ns(a, imps)
+ if rt_bit(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_unix_ms(a, imps)
  if rt_bit(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a, imps)
  if rt_bit(used, RT_ARGS_LEN): rpos[RT_ARGS_LEN] = x64_win_args.emit_count(a, args_off)
  if rt_bit(used, RT_ARG): rpos[RT_ARG] = x64_win_args.emit_arg(a, args_off)
@@ -305,6 +306,17 @@ _emit_clock_ns(a *Asm, imps *Vec<str>) uint:
  a.add(RAX, RCX); jd = a.jmp_rel32()
  a.patch_here(jz); a.mov_ri64(RAX, 0)
  a.patch_here(jd); epilog(a, 0, 0, 0, 0)
+ p
+
+_emit_unix_ms(a *Asm, imps *Vec<str>) uint:
+ p = prolog(a, 0, 0, 0, 0, 48)
+ a.xor32(RAX, RAX); a.store(RSP, 32, RAX, 8)
+ a.lea(RCX, RSP, 32); k32(a, imps, "GetSystemTimeAsFileTime")
+ // Convert FILETIME's 100 ns ticks to milliseconds, then shift the 1601 epoch to 1970.
+ a.load(RAX, RSP, 32, 8); a.xor32(RDX, RDX); a.mov_ri64(RCX, 10_000); a.div(RCX)
+ a.mov_ri64(RCX, 11_644_473_600_000); a.mov_ri64(RDX, U64_MAX)
+ a.sub(RAX, RCX); a.cmovcc(CC_B, RAX, RDX)
+ epilog(a, 0, 0, 0, 0)
  p
 
 _emit_sys_random(a *Asm, bc *Vec<str>) uint:

@@ -321,6 +321,31 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
                 collector.append(out_bin)
                 print(f"  BUILT {target:<14} {out_bin.name:<18} ({sz:,} B)")
 
+        # Also emit Windows DLL C11/header/.def bundle for native Windows DLL verification
+        dll_src = ROOT / "examples" / "dylib_math.qq"
+        if dll_src.is_file():
+            dll_dir = win_dir / "dll"
+            dll_dir.mkdir(parents=True, exist_ok=True)
+            dll_c = dll_dir / "dylib_math.c"
+            dr = _run(
+                [str(qq), "build", "-t", "dll", "--release", "--emit-header", str(dll_src), "-o", str(dll_c)],
+                cwd=ROOT,
+                env=env,
+                timeout=60.0,
+            )
+            if dr.returncode != 0:
+                print(f"FAIL build -t dll:\n{dr.stdout}\n{dr.stderr}", file=sys.stderr)
+                return 1
+            for ext_name in ("dylib_math.c", "dylib_math.h", "dylib_math.def"):
+                p = dll_dir / ext_name
+                if not p.is_file() or p.stat().st_size == 0:
+                    print(f"FAIL build -t dll: missing {p}", file=sys.stderr)
+                    return 1
+            print(
+                f"  BUILT x86_64-windows dylib_math.{{c,h,def}} "
+                f"({dll_c.stat().st_size:,} B)"
+            )
+
     validate_py = ROOT / "bench" / "validate_bins.py"
     if validate_py.is_file() and shutil.which("objdump") and shutil.which("file"):
         vcmd = [sys.executable, str(validate_py)]
@@ -403,12 +428,102 @@ def _verify_native_dir(bin_dir: Path, *, ext: str, expect_threads: bool, label: 
     return 0
 
 
+def _verify_windows_dll(bin_dir: Path) -> int:
+    dll_dir = bin_dir.resolve() / "dll"
+    dll_c = dll_dir / "dylib_math.c"
+    dll_h = dll_dir / "dylib_math.h"
+    dll_def = dll_dir / "dylib_math.def"
+    if not dll_c.is_file():
+        print("  NOTE  win-dll: no dll/dylib_math.c bundle present; skipping")
+        return 0
+    assert dll_h.is_file() and dll_def.is_file(), f"win-dll: incomplete bundle in {dll_dir}"
+    def_txt = dll_def.read_text(encoding="utf-8")
+    for sym in ("dot_product", "l2_norm", "ascii_checksum"):
+        assert sym in def_txt, f"win-dll: missing {sym} in {dll_def}"
+    cc = shutil.which("clang")
+    if not cc:
+        print("  NOTE  win-dll: clang not found in PATH; verified .c/.h/.def bundle only")
+        return 0
+    with tempfile.TemporaryDirectory(prefix="qq_ci_win_dll_") as td:
+        tmp = Path(td)
+        shutil.copy2(dll_c, tmp / "dylib_math.c")
+        shutil.copy2(dll_h, tmp / "dylib_math.h")
+        dll_path = tmp / "dylib_math.dll"
+        lib_path = tmp / "dylib_math.lib"
+        r = _run(
+            [cc, "-shared", "-O2", str(tmp / "dylib_math.c"), "-o", str(dll_path), f"-Wl,/IMPLIB:{lib_path}"],
+            cwd=tmp,
+            timeout=60.0,
+        )
+        if r.returncode != 0:
+            # GNU/MinGW clang fallback without MSVC /IMPLIB flag
+            r = _run([cc, "-shared", "-O2", str(tmp / "dylib_math.c"), "-o", str(dll_path)], cwd=tmp, timeout=60.0)
+        if r.returncode != 0:
+            print(f"FAIL win-dll compile ({cc}):\n{r.stdout}\n{r.stderr}", file=sys.stderr)
+            return 1
+        assert dll_path.is_file() and dll_path.stat().st_size > 0, f"missing {dll_path}"
+        print(f"  PASS  win-dll: built {dll_path.name} ({dll_path.stat().st_size:,} B)")
+
+        # Windows locks a loaded DLL. Let the child exit before TemporaryDirectory cleans up.
+        probe = _run(
+            [sys.executable, str(Path(__file__).resolve()), "--check-dll-ctypes", str(dll_path)],
+            cwd=tmp,
+            timeout=30.0,
+        )
+        if probe.returncode != 0:
+            print(f"FAIL win-dll ctypes: rc={probe.returncode}\n{probe.stdout}\n{probe.stderr}", file=sys.stderr)
+            return 1
+        print(probe.stdout, end="")
+
+        if lib_path.is_file():
+            c_src = tmp / "consumer.c"
+            c_bin = tmp / "consumer.exe"
+            c_src.write_text(DYLIB_MATH_C_CONSUMER.replace("libdylib_math.h", "dylib_math.h"), encoding="utf-8")
+            cr = _run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{tmp}", str(c_src), str(lib_path), "-o", str(c_bin)],
+                cwd=tmp,
+                timeout=60.0,
+            )
+            if cr.returncode != 0:
+                print(f"FAIL win-dll C11 consumer compile:\n{cr.stdout}\n{cr.stderr}", file=sys.stderr)
+                return 1
+            rr = _run([str(c_bin)], cwd=tmp, timeout=30.0)
+            if rr.returncode != 0 or "DYLIB_MATH_C_OK" not in rr.stdout:
+                print(f"FAIL win-dll C11 consumer run: rc={rr.returncode}\n{rr.stdout}\n{rr.stderr}", file=sys.stderr)
+                return 1
+            print("  PASS  win-dll C11 consumer (-std=c11 -Wall -Wextra -Werror): DYLIB_MATH_C_OK")
+    return 0
+
+
 class _QqCSliceF64(ctypes.Structure):
     _fields_ = [("ptr", ctypes.POINTER(ctypes.c_double)), ("len", ctypes.c_uint64)]
 
 
 class _QqStr(ctypes.Structure):
     _fields_ = [("ptr", ctypes.POINTER(ctypes.c_uint8)), ("len", ctypes.c_uint64)]
+
+
+def _check_library_ctypes(lib_path: Path) -> None:
+    lib = ctypes.CDLL(str(lib_path))
+    lib.dot_product.argtypes = [_QqCSliceF64, _QqCSliceF64]
+    lib.dot_product.restype = ctypes.c_double
+    lib.l2_norm.argtypes = [_QqCSliceF64]
+    lib.l2_norm.restype = ctypes.c_double
+    lib.ascii_checksum.argtypes = [_QqStr]
+    lib.ascii_checksum.restype = ctypes.c_uint64
+
+    u_arr = (ctypes.c_double * 3)(3.0, 4.0, 0.0)
+    v_arr = (ctypes.c_double * 3)(2.0, -1.0, 5.0)
+    dot = lib.dot_product(_QqCSliceF64(u_arr, 3), _QqCSliceF64(v_arr, 3))
+    norm = lib.l2_norm(_QqCSliceF64(u_arr, 3))
+    assert math.isclose(dot, 2.0, rel_tol=0.0, abs_tol=1e-12), f"dot_product={dot} != 2.0"
+    assert math.isclose(norm, 5.0, rel_tol=0.0, abs_tol=1e-12), f"l2_norm={norm} != 5.0"
+
+    for payload, want in ((b"", 0xCBF29CE484222325), (b"foobar", 0x85944171F73967E8)):
+        buf = (ctypes.c_uint8 * len(payload))(*payload)
+        got = lib.ascii_checksum(_QqStr(buf, len(payload)))
+        assert got == want, f"ascii_checksum({payload!r})={got:#x} != {want:#x}"
+    print("  PASS  ctypes.CDLL: dot_product, l2_norm, ascii_checksum")
 
 
 def cmd_verify_so(qq_path: Path) -> int:
@@ -448,26 +563,7 @@ def cmd_verify_so(qq_path: Path) -> int:
         print(f"  PASS  built {so_path.name} ({so_path.stat().st_size:,} B) + {hdr_path.name}")
 
         # 1. Python ctypes.CDLL verification
-        lib = ctypes.CDLL(str(so_path))
-        lib.dot_product.argtypes = [_QqCSliceF64, _QqCSliceF64]
-        lib.dot_product.restype = ctypes.c_double
-        lib.l2_norm.argtypes = [_QqCSliceF64]
-        lib.l2_norm.restype = ctypes.c_double
-        lib.ascii_checksum.argtypes = [_QqStr]
-        lib.ascii_checksum.restype = ctypes.c_uint64
-
-        u_arr = (ctypes.c_double * 3)(3.0, 4.0, 0.0)
-        v_arr = (ctypes.c_double * 3)(2.0, -1.0, 5.0)
-        dot = lib.dot_product(_QqCSliceF64(u_arr, 3), _QqCSliceF64(v_arr, 3))
-        norm = lib.l2_norm(_QqCSliceF64(u_arr, 3))
-        assert math.isclose(dot, 2.0, rel_tol=0.0, abs_tol=1e-12), f"dot_product={dot} != 2.0"
-        assert math.isclose(norm, 5.0, rel_tol=0.0, abs_tol=1e-12), f"l2_norm={norm} != 5.0"
-
-        for payload, want in ((b"", 0xCBF29CE484222325), (b"foobar", 0x85944171F73967E8)):
-            buf = (ctypes.c_uint8 * len(payload))(*payload)
-            got = lib.ascii_checksum(_QqStr(buf, len(payload)))
-            assert got == want, f"ascii_checksum({payload!r})={got:#x} != {want:#x}"
-        print("  PASS  ctypes.CDLL: dot_product, l2_norm, ascii_checksum")
+        _check_library_ctypes(so_path)
 
         # 2. Strict C11 consumer compiled with cc -std=c11 -Wall -Wextra -Werror
         c_src = tmp / "consumer.c"
@@ -504,7 +600,38 @@ def cmd_verify_so(qq_path: Path) -> int:
             return 1
         print(f"  PASS  C11 consumer ({cc} -std=c11 -Wall -Wextra -Werror): DYLIB_MATH_C_OK")
 
-    print("OK: shared library (-t so --emit-header) ctypes + C11 checks passed!")
+        # 3. Static library (-t staticlib --release --emit-header) + strict C11 link
+        a_path = tmp / "libdylib_math.a"
+        a_hdr = tmp / "libdylib_math_static.h"
+        sb = _run(
+            [str(qq), "build", "-t", "staticlib", "--release", f"--emit-header={a_hdr}", str(src), "-o", str(a_path)],
+            cwd=ROOT,
+            env=env,
+            timeout=60.0,
+        )
+        if sb.returncode != 0:
+            print(f"FAIL build -t staticlib:\n{sb.stdout}\n{sb.stderr}", file=sys.stderr)
+            return 1
+        assert a_path.is_file() and a_path.stat().st_size > 0, f"missing {a_path}"
+        assert a_hdr.is_file() and a_hdr.stat().st_size > 0, f"missing {a_hdr}"
+        s_src = tmp / "consumer_static.c"
+        s_bin = tmp / "consumer_static"
+        s_src.write_text(DYLIB_MATH_C_CONSUMER.replace("libdylib_math.h", a_hdr.name), encoding="utf-8")
+        scr = _run(
+            [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{tmp}", str(s_src), str(a_path), "-lm", "-o", str(s_bin)],
+            cwd=tmp,
+            timeout=60.0,
+        )
+        if scr.returncode != 0:
+            print(f"FAIL staticlib C11 consumer compile:\n{scr.stdout}\n{scr.stderr}", file=sys.stderr)
+            return 1
+        srr = _run([str(s_bin)], cwd=tmp, timeout=30.0)
+        if srr.returncode != 0 or "DYLIB_MATH_C_OK" not in srr.stdout:
+            print(f"FAIL staticlib C11 consumer run: rc={srr.returncode}\n{srr.stdout}\n{srr.stderr}", file=sys.stderr)
+            return 1
+        print(f"  PASS  staticlib (-t staticlib {a_path.stat().st_size:,} B) + C11 consumer: DYLIB_MATH_C_OK")
+
+    print("OK: shared library (-t so) + staticlib (-t staticlib) ctypes + C11 checks passed!")
     return 0
 
 
@@ -513,6 +640,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--build", action="store_true", help="Cross-compile win-x64, linux-x64, and linux-a64 binaries")
     mode.add_argument("--verify-windows", action="store_true", help="Execute & verify win-x64 PE32+ binaries on Windows")
+    mode.add_argument("--check-dll-ctypes", type=Path, help=argparse.SUPPRESS)
     mode.add_argument("--verify-linux", action="store_true", help="Execute & verify linux ELF64 binaries on Linux")
     mode.add_argument("--verify-so", action="store_true", help="Build & verify -t so --emit-header with ctypes + C11")
 
@@ -531,11 +659,17 @@ def main(argv: list[str] | None = None) -> int:
                 print("error: --build requires --out <dir>", file=sys.stderr)
                 return 2
             return cmd_build(Path(args.qq), Path(args.out))
+        if args.check_dll_ctypes is not None:
+            _check_library_ctypes(args.check_dll_ctypes)
+            return 0
         if args.verify_windows:
             if not args.dir:
                 print("error: --verify-windows requires --dir <dir>", file=sys.stderr)
                 return 2
-            return _verify_native_dir(Path(args.dir), ext=".exe", expect_threads=True, label="win-x64")
+            rc = _verify_native_dir(Path(args.dir), ext=".exe", expect_threads=True, label="win-x64")
+            if rc != 0:
+                return rc
+            return _verify_windows_dll(Path(args.dir))
         if args.verify_linux:
             if not args.dir or not args.arch:
                 print("error: --verify-linux requires --arch x64|arm64 and --dir <dir>", file=sys.stderr)

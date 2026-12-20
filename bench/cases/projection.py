@@ -1,6 +1,7 @@
 """Reference-bearing loads retain their origins. Scalar copies stay independent."""
 
 from . import ALL_RT_INTERP_PROFILES, Case
+from .destruction import _TRACE
 
 
 def _check(name, src, expected="pass"):
@@ -26,7 +27,187 @@ f(t *Pair) uint uses alloc:
  t."""
 
 
+_HOLDER = _TRACE + """struct Row: cells byte[2]
+struct Holder: row Row, tag uint
+Holder.close() uses mem: record(tag)
+make(n uint) Holder: Holder{row=Row{cells=[0,1]} tag=n}
+maybe(ok bool) Holder!bad { ok else bad; Holder{row=Row{cells=[3,4]} tag=6} }
+"""
+
+_LENGTH = _HOLDER + """pack() Leaf[2]: [Leaf{4},Leaf{5}]
+width(ok bool) uint!bad uses mem: maybe(ok)?.row.cells.len
+read() uses mem:
+ keep=make(1)
+ assert(make(2).row.cells.len==2 && trace==2)
+ assert(keep.row.cells.len==2 && trace==2)
+ assert(pack().len==2 && trace==254)
+ assert([Leaf{7},Leaf{8}].len==2 && trace==25487)
+ n=width(true) !bad { assert(false); return }
+ assert(n==2 && trace==254876)
+ _=width(false) !bad: record(9)
+ assert(trace==2548769 && count==7)
+main() uses mem:
+ read()
+ assert(trace==25487691 && count==8)
+"""
+
+_CHOICE = _HOLDER + """read(b,ok bool) uint!bad uses mem:
+ keep=make(1)
+ assert((if b { match ok { true: make(2), false: make(7) } } else: keep).row.cells.len==2)
+ assert((match b { true: keep, false: if ok: make(3) else: make(8) }).row.cells.len==2)
+ assert((if b { tmp=make(4); tmp } else: keep).row.cells.len==2)
+ assert(keep.tag==1)
+ (if b: maybe(ok)? elif ok: keep else: make(5)).row.cells.len
+main() uses mem:
+ n=read(true,true) !bad { assert(false); return }
+ assert(n==2 && trace==2461)
+ m=read(false,true) !bad { assert(false); return }
+ assert(m==2 && trace==246131)
+ p=read(false,false) !bad { assert(false); return }
+ assert(p==2 && trace==246131851)
+ _=read(true,false) !bad: record(9)
+ assert(trace==2461318517419 && count==13)
+"""
+
+_TRANSFER = _TRACE + """struct Item: code uint,cells byte[2]
+Item.close() uses mem: record(code)
+struct Wrap: item Item
+pass<T>(x T) T: x
+wrap(x Item) Wrap: Wrap{x}
+make(cells byte[2]) Item: Item{code=4 cells}
+read() uses mem:
+ keep=Item{code=1}
+ a=Item{code=2}
+ b=Item{code=3}
+ assert(pass(a).cells.len==2 && trace==2)
+ assert(wrap(b).item.cells.len==2 && trace==23)
+ assert(make(keep.cells).cells.len==2 && trace==234)
+ assert(keep.cells.len==2 && count==3)
+main() uses mem:
+ read()
+ assert(trace==2341 && count==4)
+"""
+
+
+_VIEW = _TRACE + """struct Text: data str.Buf, done Leaf
+Text.view() str: data.as_str()
+make(s str,d uint) Text uses alloc: Text{path.join("x",s),Leaf{d}}
+later(k uint) uint!bad uses mem { record(3); k!=2 else bad; k }
+consume(a,b str,k uint) uint!bad:
+ assert(a=="x/y" && b=="x/z")
+ k==0 else bad
+ a.len+b.len
+read(k uint) uint!bad uses alloc mem:
+ n=consume(make("y",4).view(),make("z",5).view(),later(k)?)?
+ record(6)
+ n
+main() uses alloc mem:
+ n=read(0) !bad: 0
+ assert(n==6 && trace==3546)
+ trace=0
+ _=read(1) !bad: record(9)
+ assert(trace==3549)
+ trace=0
+ _=read(2) !bad: record(8)
+ assert(trace==3548 && count==12)
+"""
+
+
 CASES = [
+    Case("projection_view_arg", "temporal", "run", "pass", _VIEW,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("projection_view_arg_warning", "temporal", "check", "pass", _VIEW + """create(root str) uses io alloc:
+ fs.mkdir_all(path.join(root,"d1").as_str()) !_: return
+ fs.write_all(path.join(root,"top.qq").as_str(),"1") !_: return
+ fs.write_all(root,path.join("a","b").as_str()) !_: return
+""", check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    Case("projection_view_result", "temporal", "check", "warn:E131", """echo(s str) str: s
+read() uint uses alloc:
+ s=echo(path.join("x","y").as_str())
+ s.len
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("projection_view_unproven", "temporal", "check", "warn:E131", """read(s str) uint: s.len
+copy(p *str.Buf) str.Buf: trust { load(p) }
+f(p *str.Buf) uint: read(copy(p).as_str())
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("array_len_choice", "temporal", "run", "pass", _CHOICE,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("array_len_choice_warning", "temporal", "check", "pass", _CHOICE,
+         check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    Case("array_len_choice_unknown", "temporal", "check", "warn:E131", _HOLDER + """
+choose(b bool,x,y Holder) Holder uses mem: if b: x else: y
+width(b bool) uint uses mem: (if b: choose(b,make(1),make(2)) else: make(3)).row.cells.len
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("array_len_transfer", "temporal", "run", "pass", _TRANSFER,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("array_len_transfer_warning", "temporal", "check", "pass", _TRANSFER,
+         check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    Case("array_len_moved", "temporal", "run", "pass", _TRACE + """struct Body: key Leaf, cells byte[2]
+maybe(ok bool) Leaf!bad { ok else bad; Leaf{3} }
+width(ok bool) uint!bad uses mem: [Leaf{2},maybe(ok)?].len
+read() uses mem:
+ items=[Leaf{1},Leaf{2}]
+ assert(items.len==2 && count==0)
+ x=Leaf{3}
+ assert([x,Leaf{4}].len==2 && trace==43)
+ k=Leaf{5}
+ assert(Body{key=k cells=[3,4]}.cells.len==2 && trace==435)
+ n=width(true) !bad { assert(false); return }
+ assert(n==2 && trace==43532)
+ _=width(false) !bad: record(9)
+ assert(trace==4353229 && items.len==2)
+main() uses mem:
+ read()
+ assert(trace==435322921 && count==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("array_len_owners", "temporal", "run", "pass", _LENGTH,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("array_len_owner_warning", "temporal", "check", "pass", _LENGTH,
+         check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    Case(
+        "array_len_receiver", "spatial", "run", "pass",
+        """struct Row: cells byte[4]
+make(n *uint) byte[4]:
+ *n+=1
+ b byte[4]
+ b
+row(n *uint) Row: Row{cells=make(n)}
+next(n *uint) uint { *n+=1; 0 }
+main():
+ n=0
+ rows Row[1]
+ a=make(&n).len
+ b=row(&n).cells.len
+ c=rows[next(&n)].cells.len
+ assert(a+b+c==12 && n==3)
+ assert(make(&n).len==make(&n).len && n==5)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "array_len_error", "spatial", "run", "pass",
+        """read(ok bool, n *uint) byte[4]!bad:
+ *n+=1
+ ok else bad
+ b byte[4]
+ b
+width(ok bool, n *uint) uint!bad: read(ok,n)?.len
+main():
+ n=0
+ a=width(true,&n) !bad: { assert(false); return }
+ assert(a==4 && n==1)
+ _=width(false,&n) !bad: n+=10
+ assert(n==12)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "array_len_bounds", "spatial", "run", "trap:0x05",
+        """struct Row: cells byte[4]
+width(i uint) uint:
+ rows Row[1]
+ rows[i].cells.len
+main(): _=width(1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
     Case(
         "projection_inline_copy", "temporal", "run", "pass",
         """struct Row: label str, data byte[2]

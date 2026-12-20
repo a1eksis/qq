@@ -6,22 +6,42 @@ _plain(sm *Sema, ty uint) bool:
  t = sm.unwrap_opts(ty)
  t == T_BOOL || sm.is_int(t) || sm.is_float(t)
 
+// A public standard builder returns its buffer by value, even across branches.
+_buf_result(sm *Sema, fid, ty uint) bool:
+ if ty == NO || sm.tys[ty].kind != K_STRUCT || sm.structs[sm.tys[ty].a].name != "Buf" || sm.vec_buf_elem(ty) != T_U8: return false
+ f = &sm.fns[fid]
+ if f.ret != ty || f.recv != NO || f.is_priv || !sm.ctx.mods[f.module].is_std: return false
+ start = f.par_s; n = f.par_n
+ for i..n:
+  p = sm.fparams[start+i].ty
+  if p != T_STR && !_plain(sm,p): return false
+ true
+
 // A copied handle may have an empty borrow summary. Require construction,
 // recursively excluding borrowed owners and hidden control-flow exits.
-_fresh_constructor(sm *Sema, id uint) bool:
- ex = sm.ctx.exprs[id]
+_fresh_constructor(sm *Sema, id uint, inputs uint=NO) bool:
+ ex = sm.ctx.exprs[id]; value=sm.einfo[id].ty
+ if inputs!=NO:
+  // Only direct single-expression factories. A parameter passes its ownership on.
+  ei=sm.einfo[id]
+  if ei.rk==RK_LOCAL && ei.r1<sm.fns[inputs].par_n && value<sm.ty_flags.len && (sm.ty_flags[value]&8)!=0: return true
+  while value!=NO && sm.tys[value].kind==K_ARRAY: value=sm.tys[value].a
+ if ex.kind == EK_ARRAY:
+  if sm.tys[sm.einfo[id].ty].kind != K_ARRAY: return false
+  for i..ex.b { if !_fresh_constructor(sm, sm.ctx.ids[ex.a + i],inputs): return false }
+  return true
  if ex.kind == EK_STRUCT:
-  for i..ex.c { if !_fresh_constructor(sm, sm.ctx.lfields[ex.b + i].val): return false }
+  for i..ex.c { if !_fresh_constructor(sm, sm.ctx.lfields[ex.b + i].val,inputs): return false }
   return true
  if ex.kind == EK_CALL:
   ci = sm.einfo[ex.a]; ty = sm.einfo[id].ty
   if ci.rk != RK_FN || sm.fns[ci.r1].recv != NO || !safety_field.simple_call(sm, id): return false
-  return _plain(sm, ty) || (safety_field.scalar_storage(sm, ty) && safety_field.fresh_storage(sm, ci.r1, ty))
+  return _plain(sm, value) || (safety_field.scalar_storage(sm, ty) && (_buf_result(sm, ci.r1, ty) || safety_field.fresh_storage(sm, ci.r1, ty)))
  if ex.kind == EK_STR: return sm.einfo[id].ty == T_STR
  if ex.kind == EK_FSTR:
   for i..ex.c { if fstr.expr_may_exit(sm.ctx, sm.ctx.ids[ex.a + i]): return false }
   return true
- _plain(sm, sm.einfo[id].ty) && !fstr.expr_may_exit(sm.ctx, id)
+ _plain(sm, value) && !fstr.expr_may_exit(sm.ctx, id)
 
 // Only scalar field writes can intervene between construction and return.
 _local_constructor(sm *Sema, fid uint) uint:
@@ -42,32 +62,62 @@ _local_constructor(sm *Sema, fid uint) uint:
   if base.rk!=RK_LOCAL || base.r1!=sm.einfo[last.a].r1: return NO
  init
 
-_fresh_base(sm *Sema, base uint, storage bool) bool:
+_fresh_base(sm *Sema, base uint, storage bool, length bool=false) bool:
  id = base
  while true:
   ex = &sm.ctx.exprs[id]
   if ex.kind == EK_TRY { id = ex.a; continue }
   if ex.kind == EK_CAST && sm.einfo[id].ty == sm.einfo[ex.b].ty { id = ex.b; continue }
   if ex.kind == EK_FSTR: return true
-  if ex.kind == EK_STRUCT: return _fresh_constructor(sm, id)
+  if ex.kind in EK_STRUCT, EK_ARRAY: return length || _fresh_constructor(sm, id)
   if ex.kind != EK_CALL: return false
   ci = &sm.einfo[ex.a]
   if ci.rk != RK_FN: return false
   f = &sm.fns[ci.r1]
   if f.recv != NO: return false
   n = f.body_n; start = f.body_s; fid = ci.r1
-  if storage && safety_field.fresh_storage(sm, fid, sm.einfo[base].ty): return true
+  if storage && (_buf_result(sm, fid, sm.einfo[base].ty) || safety_field.fresh_storage(sm, fid, sm.einfo[base].ty)): return true
   v = safety_util.getter_result(sm, fid)
   if v == NO && n > 2: v = _local_constructor(sm, fid)
   if v == NO && n == 2:
    first = sm.ctx.stmts[sm.ctx.ids[start]]; last = sm.ctx.stmts[sm.ctx.ids[start + 1]]
    if first.kind == SK_GUARD && first.b == GK_FAIL && !fstr.expr_may_exit(sm.ctx, first.a):
     if last.kind in SK_EXPR,SK_RETURN: v = last.a
-  return v != NO && _fresh_constructor(sm, v)
+  return v != NO && _fresh_constructor(sm, v, if length && n==1: fid else: NO)
  false
+
+_length_tail(sc *SCtx, s,n uint) uses alloc mem io:
+ if n==0 || safety_util.block_exits(sc.sm,s,n-1): return
+ ctx=sc.sm.ctx; st=ctx.stmts[ctx.ids[s+n-1]]
+ if st.kind==SK_EXPR: _length_source(sc,st.a)
+ elif st.kind==SK_IF: _length_if(sc,st.a)
+ elif st.kind==SK_MATCH: _length_match(sc,st.b,st.c)
+
+_length_if(sc *SCtx, id uint) uses alloc mem io:
+ ctx=sc.sm.ctx; d=ctx.ifs[id]
+ _length_tail(sc,d.th_s,d.th_n)
+ for i..d.el_n { e=ctx.elifs[d.el_s+i]; _length_tail(sc,e.b_s,e.b_n) }
+ _length_tail(sc,d.eb_s,d.eb_n)
+
+_length_match(sc *SCtx, s,n uint) uses alloc mem io:
+ for i..n { a=sc.sm.ctx.arms[s+i]; _length_tail(sc,a.b_s,a.b_n) }
+
+// Discard only the selected fresh producer. Named owners stay in their scopes.
+_length_source(sc *SCtx, id uint) uses alloc mem io:
+ sm=sc.sm
+ if !sc.sum.is_owning_expr(sm,id): return
+ ex=sm.ctx.exprs[id]
+ if ex.kind==EK_IF: _length_if(sc,ex.a)
+ elif ex.kind==EK_MATCH: _length_match(sc,ex.b,ex.c)
+ elif ex.kind==EK_IDENT && sm.einfo[id].rk==RK_LOCAL: note_no_skip(sc,id)
+ elif _fresh_base(sm,id,false,true): note_temp(sc,id,sc.in_trust,true)
+ else: safety_borrow.warn_projection(sc,id)
 
 plan_projection(sc *SCtx, id, base uint, dest byte) uses alloc mem io:
  sm = sc.sm
+ if dest != DEST_PLACE && sc.dl.fid != NO && sm.einfo[id].rk == RK_ARRAY_LEN:
+  _length_source(sc,sm.einfo[id].r2)
+  return
  if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, base):
   index = sm.ctx.exprs[id].kind == EK_INDEX
   storage = safety_field.scalar_storage(sm, sm.einfo[base].ty)
@@ -100,6 +150,25 @@ plan_receiver(sc *SCtx, fid, recv, id uint) bool uses alloc mem:
  if !_fresh_base(sm, recv, storage): return false
  note_temp(sc, recv, sc.in_trust, false)
  true
+
+// A view may borrow a temporary until a synchronous outer call finishes.
+plan_arg_view(sc *SCtx, call, ai, av uint) uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx
+ a = ctx.exprs[av]
+ if sc.dl.fid == NO || a.ival != 0: return
+ method = sm.einfo[a.a]
+ if method.rk != RK_METHOD || method.r2 != 0: return
+ recv = ctx.exprs[a.a].a
+ if !sc.sum.is_owning_expr(sm, recv) || sm.fns[method.r1].fallible: return
+ storage = safety_field.scalar_storage(sm, sm.einfo[recv].ty)
+ if !_fresh_base(sm, recv, storage): return
+ if sc.sum.closes_slot(method.r1, 0) || sc.sum.stores_to_global(method.r1, 0): return
+ ci = sm.einfo[ctx.exprs[call].a]
+ if ci.rk in RK_FN, RK_METHOD:
+  slot = 1 + safety_util.arg_to_param(sm, call, ai)
+  if !fstr.accepts_views(sc.fc, ci.r1) || fstr.may_keep_view(sc, ci.r1, slot): return
+ elif ci.rk != RK_BUILTIN || !(ci.r1 in BI_PUTS, BI_EPUTS): return
+ note_temp(sc, recv, sc.in_trust, false)
 
 // plan_receiver excludes escaping results and stores through arguments.
 // Keep &f"..." in the caller only for read-only, non-transferring calls.

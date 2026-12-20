@@ -1,0 +1,125 @@
+/// Cooperative cancellation and monotonic deadlines.
+/// Check ctx.err()? between units of work. Parents and tokens must outlive their children.
+/// A blocking call observes cancellation only when the caller checks again.
+
+import std/sync
+import std/time
+
+struct Context:
+ _parent ?*Context
+ _cancel ?*sync.Cancel
+ _dl ?time.Instant
+
+/// A context without a deadline or cancellation token.
+background() Context: Context{}
+
+_child(parent ?*Context) Context:
+ ctx=Context{_parent=parent}
+ if p=parent: ctx._dl=p._dl
+ ctx
+
+/// Use the earlier of dl and the inherited deadline.
+with_deadline(parent ?*Context,dl time.Instant) Context:
+ ctx=_child(parent)
+ if prev=ctx._dl: if prev.ns<=dl.ns: return ctx
+ ctx._dl=dl
+ ctx
+
+with_timeout(parent ?*Context,d time.Dur) Context uses io:
+ with_deadline(parent,time.now().add(d))
+
+/// Borrow a live signal. Use ctx.cancel() with a local token. To trigger a
+/// whole subtree while children are borrowed, pass in a caller-owned *sync.Cancel.
+with_cancel(parent ?*Context,c *sync.Cancel) Context:
+ ctx=_child(parent)
+ ctx._cancel=c
+ ctx
+
+Context.deadline() ?time.Instant: _dl
+
+/// Returns none without a deadline, zero once it has elapsed.
+Context.remaining() ?time.Dur uses io:
+ if dl=_dl: return dl.since(time.now())
+ none
+
+/// Trigger only this context's own token. A context without one does nothing.
+Context.cancel() uses sync:
+ if c=_cancel: c.trigger()
+
+/// Check every token. A cycle in the parent chain counts as cancellation.
+Context.is_canceled() bool uses sync:
+ fast=self; slow=self
+ while true:
+  for _..2:
+   if c=fast._cancel: if c.is_canceled(): return true
+   fast=fast._parent else return false
+  slow=slow._parent else return false
+  if fast==slow: return true
+ false
+
+Context.is_expired() bool uses io:
+ if left=remaining(): return left.is_zero()
+ false
+
+Context.done() bool uses io sync: is_canceled()||is_expired()
+
+/// Explicit cancellation takes priority when the deadline has also elapsed.
+Context.err()!canceled|deadline uses io sync:
+ !is_canceled() else canceled
+ !is_expired() else deadline
+
+test "background and local cancellation":
+ bg=background()
+ assert(bg.deadline()==none&&bg.remaining()==none)
+ bg.cancel()
+ assert(!bg.done())
+ bg.err() !_: assert(false)
+ token=sync.cancel()
+ ctx=with_cancel(&bg,&token)
+ assert(!ctx.done())
+ ctx.cancel(); ctx.cancel()
+ assert(ctx.done()&&ctx.is_canceled()&&!ctx.is_expired())
+ caught=false
+ ctx.err() !canceled { caught=true } !deadline { assert(false) }
+ assert(caught)
+
+test "earliest deadline and saturation":
+ outer=with_deadline(none,time.Instant{ns=17})
+ later=with_deadline(&outer,time.Instant{ns=32})
+ assert((later.deadline()??time.Instant{}).ns==17)
+ earlier=with_deadline(&later,time.Instant{ns=3})
+ assert((earlier.deadline()??time.Instant{}).ns==3)
+ longest=time.from_ns(0xffff_ffff_ffff_ffff)
+ saturated=with_timeout(none,longest)
+ assert((saturated.deadline()??time.Instant{}).ns==longest.ns)
+ inherited=with_timeout(&earlier,longest)
+ assert((inherited.deadline()??time.Instant{}).ns==3)
+ now=with_timeout(none,time.from_ns(0))
+ assert(now.is_expired()&&now.done()&&!now.is_canceled())
+ assert((now.remaining()??time.from_ns(1)).is_zero())
+ caught=false
+ now.err() !deadline { caught=true } !canceled { assert(false) }
+ assert(caught)
+
+_check_tree(signal *sync.Cancel) uses io sync:
+ parent=with_cancel(none,signal)
+ middle=with_deadline(&parent,time.Instant{ns=0})
+ middle.cancel()
+ assert(!middle.is_canceled())
+ own=sync.cancel()
+ child=with_cancel(&middle,&own)
+ assert(child.is_expired()&&!child.is_canceled())
+ signal.trigger()
+ assert(child.is_canceled())
+ caught=false
+ child.err() !canceled { caught=true } !deadline { assert(false) }
+ assert(caught)
+
+test "live ancestor cancellation and inherited expiry":
+ signal=sync.cancel()
+ _check_tree(&signal)
+
+test "a parent cycle terminates":
+ ctx=background()
+ ctx=with_deadline(&ctx,time.Instant{ns=5})
+ assert(ctx.is_canceled())

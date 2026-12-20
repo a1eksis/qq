@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """End-to-end verification suite for `scripts/install.sh`.
 
-Installs `qq` into an isolated `/tmp/qq_8k2_prefix`, exercises the installed
-toolchain from an unrelated working directory (`/tmp/qq_8k2_work`) with `QQ_STD`
+Installs `qq` into a temporary prefix, exercises the installed
+toolchain from an unrelated working directory with `QQ_STD`
 explicitly UNSET (both via direct path, via PATH lookup, and via symlink), verifies
 zero dotfile modifications by default, tests opt-in `--modify-path` against an
 isolated fake HOME, verifies `--check` and clean `--uninstall` (plus safety guards),
-and removes all temporary `/tmp/qq_8k2*` artifacts on exit.
+and checks source builds with missing, stale, and explicit seed compilers.
 
 Usage:
   python3 bench/test_install.py
@@ -17,17 +17,18 @@ import json
 import os
 import shutil
 import subprocess
-import sys
+import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = ROOT / "scripts" / "install.sh"
 
-PREFIX = Path("/tmp/qq_8k2_prefix")
-WORK = Path("/tmp/qq_8k2_work")
-FAKE_HOME = Path("/tmp/qq_8k2_home")
-NON_QQ_DIR = Path("/tmp/qq_8k2_unrelated")
+SANDBOX = tempfile.TemporaryDirectory(prefix="qq_install_")
+PREFIX = Path(SANDBOX.name) / "prefix"
+WORK = Path(SANDBOX.name) / "work"
+FAKE_HOME = Path(SANDBOX.name) / "home"
+NON_QQ_DIR = Path(SANDBOX.name) / "unrelated"
 
 
 def run(
@@ -58,17 +59,45 @@ def base_env(*, with_path_prefix: bool = False) -> dict[str, str]:
     return env
 
 
-def cleanup_all() -> None:
-    for p in (PREFIX, WORK, FAKE_HOME, NON_QQ_DIR):
-        if p.is_symlink() or p.is_file():
-            p.unlink(missing_ok=True)
-        elif p.exists():
-            shutil.rmtree(p, ignore_errors=True)
+def check_source_build() -> None:
+    src = WORK / "source checkout"
+    for d in ("scripts", "selfhost", "target/release", "bin"):
+        (src / d).mkdir(parents=True)
+    installer = src / "scripts/install.sh"
+    shutil.copy2(INSTALL_SH, installer)
+    cargo = src / "scripts/cargo"
+    cargo.write_text("""#!/bin/sh
+set -e
+test "$*" = "build --release --bin qqc --target-dir target"
+echo fresh > target/release/qqc
+""")
+    cargo.chmod(0o755)
+    # Stop at bootstrap so the fixture never builds or installs a compiler.
+    (src / "selfhost/bootstrap.sh").write_text("""set -e
+test "$1" = --install
+cat "${QQC0:-$SRC/target/release/qqc}"
+exit 37
+""")
+    env = dict(base_env(), SRC=str(src), CARGO_TARGET_DIR=str(WORK / "elsewhere"))
+    env.pop("QQC0", None)
+    env["PATH"] = f"{cargo.parent}:{env['PATH']}"
+    cmd = ["sh", str(installer), "--quiet", "--prefix", str(WORK / "prefix")]
+    assert run(cmd, cwd=WORK, env=env, expect_rc=37).stdout == "fresh\n"
+    (src / "bin/qq").touch(mode=0o755)
+    seed = src / "target/release/qqc"
+    seed.write_text("stale")
+    seed.chmod(0o755)
+    cmd.append("--from-source")
+    assert run(cmd, cwd=WORK, env=env, expect_rc=37).stdout == "fresh\n"
+    cargo.write_text("#!/bin/sh\nexit 1\n")
+    run(cmd, cwd=WORK, env=env, expect_rc=1)
+    (WORK / "custom seed").write_text("custom")
+    env["QQC0"] = "./custom seed"
+    assert run(cmd, cwd=WORK, env=env, expect_rc=37).stdout == "custom"
 
 
 def main() -> int:
     t0 = time.perf_counter()
-    cleanup_all()
     checks_passed = 0
 
     try:
@@ -87,7 +116,7 @@ def main() -> int:
         for path, content in sentinels.items():
             path.write_text(content, encoding="utf-8")
 
-        # 2) Install into isolated /tmp/qq_8k2_prefix (without --modify-path)
+        # 2) Install into the isolated prefix (without --modify-path)
         ins = run(
             ["sh", str(INSTALL_SH), "--prefix", str(PREFIX)],
             cwd=ROOT,
@@ -257,12 +286,15 @@ def main() -> int:
         assert (NON_QQ_DIR / "keep.txt").read_text(encoding="utf-8") == "precious"
         checks_passed += 1
 
+        check_source_build()
+        checks_passed += 1
+
     finally:
-        cleanup_all()
+        SANDBOX.cleanup()
 
     elapsed = time.perf_counter() - t0
     print(f"=== qq scripts/install.sh Verification ({elapsed:.2f}s) ===")
-    print(f"PASS: {checks_passed}/10 end-to-end installer, PATH/symlink std/ discovery, workflow & uninstall checks")
+    print(f"PASS: {checks_passed}/11 end-to-end installer, PATH/symlink std/ discovery, workflow & uninstall checks")
     return 0
 
 

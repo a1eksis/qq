@@ -20,15 +20,57 @@ pub(super) fn value_node(types: &TypeArena, mut ty: TyId, include_empty: bool) -
 }
 
 impl Checker<'_> {
+    pub(super) fn resolve_array_len(
+        &mut self, mi: usize, len: &ArrayLen, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool,
+    ) -> Option<u64> {
+        match len {
+            ArrayLen::Lit(n) => Some(*n),
+            ArrayLen::Const(name) => match self.lookup_const_val(mi, name, span, report).ok()? {
+                Some((ty, raw, _)) if self.types.is_int(ty) => Some(raw),
+                Some(_) => {
+                    if report { self.diags.error("E116", span, format!("array length constant '{name}' must be an integer")); }
+                    None
+                }
+                None => {
+                    if report { self.diags.error("E108", span, format!("unknown array length constant '{name}'")); }
+                    None
+                }
+            },
+            ArrayLen::Prop(base, prop) if prop == "len" => {
+                let owner = if self.has_non_fn_value(mi, base) { Some(mi) }
+                    else { self.resolve_imported_mod(mi, base, span, report, Self::has_non_fn_value).ok()? };
+                let Some(owner) = owner else {
+                    if report { self.diags.error("E108", span, format!("unknown array length constant '{base}'")); }
+                    return None;
+                };
+                if let Some((ConstVal::Int(n), _, _)) = self.const_array_len(owner, base) { return Some(n as u64); }
+                if let Some(&(ty, raw, _)) = self.consts[owner].get(base) && ty == self.types.str_
+                    && let Some(s) = self.const_strs.get(raw as usize) { return Some(s.len() as u64); }
+                if report { self.diags.error("E116", span, format!("array length '{base}.len' requires a constant string or array")); }
+                None
+            }
+            ArrayLen::Prop(base, prop) if prop == "size" || prop == "align" => {
+                let ty = self.resolve_named_type(mi, base, span, subst, report);
+                if ty == self.types.error { return None; }
+                if let Some((_, ConstVal::Int(n))) = self.eval_type_prop(ty, prop, false) { return Some(n as u64); }
+                if report { self.diags.error("E116", span, format!("array length '{base}.{prop}' must be an integer")); }
+                None
+            }
+            ArrayLen::Prop(..) => {
+                if report { self.diags.error("E015", span, "expected T.size, T.align or NAME.len for array length"); }
+                None
+            }
+        }
+    }
+
     pub(super) fn resolve_types_and_consts(&mut self, arena: &Arena, modules: &[Module]) {
         let mut pending = None;
         let mut settled = false;
         let mut cyclic = false;
         for pass in 0..modules.iter().map(|m| m.decls.len()).sum::<usize>() + 8 {
-            let constants = self.step_consts(arena, modules, false);
             let source = self.step_types(modules, false);
             pending = source.or(pending);
-            let changed = constants | source.is_some() | self.step_mono_types_from(0, 0, false);
+            let changed = source.is_some() | self.step_mono_types_from(0, 0, false) | self.step_consts(arena, modules, false);
             if !changed { settled = true; break; }
             if pass == 3 {
                 let mut deps = self.value_edges(false);
@@ -231,7 +273,7 @@ impl Checker<'_> {
 fn lengths(ty: &TypeExpr, mi: usize, add: &mut impl FnMut(usize, &str)) {
     match ty {
         TypeExpr::Array { inner, len } => {
-            if let ArrayLen::Const(name) = len { add(mi, name); }
+            if let ArrayLen::Const(name) | ArrayLen::Prop(name, _) = len { add(mi, name); }
             lengths(inner, mi, add);
         }
         TypeExpr::Opt(inner) => lengths(inner, mi, add),

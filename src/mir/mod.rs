@@ -126,6 +126,7 @@ pub enum RuntimeFn {
     RunProc,    // (argv_ptrs, argv_lens, argc) -> i64 (exit code, -1 on spawn err)
     Getenv,     // (name_ptr, name_len, out_len_ptr) -> ptr (0 if unset)
     ClockNs,    // () -> u64
+    UnixMs,     // () -> i64
     Exit,       // (code) -> void
     PrintStr,   // (ptr, len) -> void (stdout + '\n')
     EprintStr,  // (ptr, len) -> void (stderr + '\n')
@@ -170,7 +171,7 @@ impl RuntimeFn {
 
     pub fn arity(self) -> usize {
         match self {
-            Self::ArgsLen | Self::ClockNs | Self::CpuCount | Self::MutexNew | Self::CondNew | Self::GetPid => 0,
+            Self::ArgsLen | Self::ClockNs | Self::UnixMs | Self::CpuCount | Self::MutexNew | Self::CondNew | Self::GetPid => 0,
             Self::Alloc | Self::Free | Self::CloseFd | Self::FileSize | Self::ArgPtr | Self::ArgLen
             | Self::Exit | Self::PrintU | Self::PrintI | Self::PrintF | Self::AtomicLoad
             | Self::ThreadJoin | Self::SleepNs | Self::MutexFree | Self::MutexLock | Self::MutexUnlock

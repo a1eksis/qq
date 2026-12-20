@@ -1,6 +1,6 @@
 /// Wave-8L-2 AArch64 optimizations: cold-stub `fsqrt` canonicalization,
 /// non-live-in FP reg promotion analysis, wide loop-called void inliner, and post-emit passes.
-import a64_asm.*; import a64_gen.*; import ast.*; import tys.*
+import a64_asm.*; import a64_gen.*; import a64_opt9; import ast.*; import tys.*
 
 _br_tgt8(k, w uint) int:
  if (w & 0x7c000000) == 0x14000000: return (k as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
@@ -107,7 +107,7 @@ peep_sqrt_cold(words *Vec<word>, tp *uint, sw, body, tot uint, ret_x1, has_imp b
   if i4 >= orig_tot || (trust { tp[i4 >> 6] } & (1 << (i4 & 63))) != 0 { i++; continue }
   w4 = trust { wp[i4] as uint }; dOut = w4 & 31; if w4 != ((if dbl != 0: 0x1e607c00 else: 0x1e207c00) | (dS << 16) | (dA << 5) | dOut) { i++; continue }
   k_nx = i4 + 1; trust { while k_nx < orig_tot && wp[k_nx] == 0: k_nx++ }
-  if k_nx >= orig_tot || _nzcv_read8(wp, tp, k_nx) || !peep_reg_dead(wp, tp, orig_tot, i4 + 1, 16, ret_x1) { i = i4 + 1; continue }
+  if k_nx >= orig_tot || _nzcv_read8(wp, tp, k_nx) || !a64_opt9.gpr_dead9(wp, tp, orig_tot, i4 + 1, 16, ret_x1) { i = i4 + 1; continue }
   if (dA != dOut && !_fp_dead8(wp, tp, orig_tot, i4 + 1, dA, has_imp)) || (dS != dOut && !_fp_dead8(wp, tp, orig_tot, i4 + 1, dS, has_imp)) { i = i4 + 1; continue }
   cold_off = words.len - sw; if cold_off - i1 >= 260000 { i = i4 + 1; continue }
   words.push(want_mov as word); words.push(((if dbl != 0: 0x9e670200 else: 0x1e270200) | dOut) as word); words.push(encode_b((k_nx as int) - ((cold_off + 2) as int)))

@@ -142,13 +142,13 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     ]);
     let posix = [
         (u.any(&[OpenFd, FdSetNonblock, TcpConnect]), "#include <fcntl.h>\n"),
-        (u.any(&[WriteFd, ReadFd, CloseFd, FileSize, FileExists, RemoveFile, RemoveDir, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
-        (u.any(&[Mkdir, ChmodExec, PathKind]), "#include <sys/stat.h>\n"),
+        (u.any(&[WriteFd, ReadFd, CloseFd, FileExists, RemoveFile, RemoveDir, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
+        (u.any(&[Mkdir, ChmodExec, PathKind, FileSize]), "#include <sys/stat.h>\n"),
         (u.has(ReadDir), "#include <dirent.h>\n"),
         (u.any(&[Rename, RealPath]), ""),
         (u.any(&[Mkdir, WriteFd, ReadFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs]), "#include <errno.h>\n"),
         (u.has(RunProc), "#include <spawn.h>\n#include <sys/wait.h>\nextern char **environ;\n"),
-        (u.any(&[ClockNs, SleepNs, TcpConnect, PollFds]), "#include <time.h>\n"),
+        (u.any(&[ClockNs, UnixMs, SleepNs, TcpConnect, PollFds]), "#include <time.h>\n"),
         (need_pthread, "#include <pthread.h>\n"),
         (u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#include <sys/socket.h>\n#include <netinet/in.h>\n#include <arpa/inet.h>\n"),
         (u.has(TcpConnect), "#include <netdb.h>\n"),
@@ -446,9 +446,44 @@ pub(crate) fn push_u64(s: &mut String, mut v: u64) {
     }
 }
 
+pub(crate) struct TempBin { pub(crate) path: std::path::PathBuf }
+
+impl Drop for TempBin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(dir) = self.path.parent() { let _ = std::fs::remove_dir(dir); }
+    }
+}
+
+// Reserve the directory before linking. A recycled PID can match an older run.
+pub(crate) fn compile_temp(c_src: &str, opt: &str, parent: &Path) -> Result<TempBin, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dirs = &mut std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(dirs, 0o700);
+    loop {
+        let d = parent.join(format!("qq_link_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        if let Err(e) = dirs.create(&d) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists { continue; }
+            return Err(format!("mkdir {}: {e}", d.display()));
+        }
+        let bin = TempBin { path: d.join("qq").with_extension(std::env::consts::EXE_EXTENSION) };
+        link_c(c_src, &bin.path, opt)?;
+        return Ok(bin);
+    }
+}
+
 pub fn compile_c_to_bin(c_src: &str, out_path: &Path, opt: &str) -> Result<(), String> {
     let _ = out_path.to_str().ok_or_else(|| format!("non-UTF-8 output path: {}", out_path.display()))?;
-    let _ = std::fs::remove_file(out_path);
+    // Stage beside the requested output so a failed link preserves the previous build.
+    let dir = out_path.parent().ok_or("missing output file name")?;
+    let bin = compile_temp(c_src, opt, dir)?;
+    std::fs::rename(&bin.path, out_path)
+        .map_err(|e| format!("move {}: {e}", out_path.display()))
+}
+
+fn link_c(c_src: &str, link_path: &Path, opt: &str) -> Result<(), String> {
     let opt_flag = format!("-O{opt}");
     let mut args = vec![
         "-std=c11", &opt_flag, "-fno-strict-aliasing", "-ffp-contract=off", "-Wno-unused-label",
@@ -456,28 +491,9 @@ pub fn compile_c_to_bin(c_src: &str, out_path: &Path, opt: &str) -> Result<(), S
     ];
     #[cfg(target_os = "linux")] args.push("-pthread");
     #[cfg(target_os = "macos")] args.push("-Wl,-reproducible");
-    #[cfg(target_os = "macos")]
-    let (stage_dir, link_path) = {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let d = std::env::temp_dir().join(format!("qq_link_{}_{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        std::fs::create_dir_all(&d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
-        let p = d.join("qq");
-        (Some(d), p)
-    };
-    #[cfg(not(target_os = "macos"))]
-    let (stage_dir, link_path): (Option<std::path::PathBuf>, std::path::PathBuf) = (None, out_path.to_path_buf());
     let link_str = link_path.to_str().ok_or_else(|| format!("non-UTF-8 stage path: {}", link_path.display()))?;
     args.extend(["-x", "c", "-", "-o", link_str]);
     #[cfg(target_os = "linux")] args.push("-lm");
-    let res = crate::backend::run_cmd_with_stdin("clang", &args, c_src.as_bytes());
-    let move_res = match res {
-        Ok((true, _, _)) if stage_dir.is_some() => std::fs::rename(&link_path, out_path)
-            .or_else(|_| std::fs::copy(&link_path, out_path).and_then(|_| std::fs::remove_file(&link_path)))
-            .map_err(|e| format!("move {}: {e}", out_path.display())),
-        Ok((true, _, _)) => Ok(()),
-        Ok((false, _, stderr)) => Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))),
-        Err(e) => Err(e),
-    };
-    if let Some(d) = stage_dir { let _ = std::fs::remove_dir_all(&d); }
-    move_res
+    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin("clang", &args, c_src.as_bytes())?;
+    if ok { Ok(()) } else { Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))) }
 }

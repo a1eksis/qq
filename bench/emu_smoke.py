@@ -124,11 +124,12 @@ main() uses alloc io mem:
  assert(used == wire.len && fr.fin && fr.opcode == ws.OP_TEXT)
  assert(fr.payload.as_str() == "hello-emu")
 
- // Entropy + monotonic clock smoke
+ // Entropy, monotonic clock and Unix milliseconds (2000 to 2100).
  rnd byte[16]
  assert(sys_random(&rnd[0], 16) == 0)
  t0 = clock_ns()
  assert(t0 > 0)
+ assert(946684800000 <= sys_unix_ms() < 4102444800000)
 
  puts("EMU_FULL_OK")
 '''
@@ -388,7 +389,7 @@ def run_elf_arm64(binary: Path, hwcap: int = 0, argv: list[bytes] | None = None,
             allocs.pop(x0, None)
             uc.reg_write(a64c.UC_ARM64_REG_X0, new_addr)
         elif nr == 113:  # clock_gettime(clk_id, tp)
-            ns = time.monotonic_ns()
+            ns = time.time_ns() if x0 == 0 else time.monotonic_ns()
             uc.mem_write(x1, struct.pack("<QQ", ns // 1_000_000_000, ns % 1_000_000_000))
             uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
         elif nr == 278:  # getrandom(buf, len, flags)
@@ -714,6 +715,8 @@ def run_pe64(binary: Path) -> tuple[int, bytes, bytes]:
         elif fn == "QueryPerformanceCounter":
             uc.mem_write(a0, struct.pack("<Q", time.monotonic_ns()))
             set_ret(uc, 1)
+        elif fn == "GetSystemTimeAsFileTime":
+            uc.mem_write(a0, struct.pack("<Q", time.time_ns() // 100 + 116_444_736_000_000_000))
         elif fn == "BCryptGenRandom":
             uc.mem_write(a1, os.urandom(a2))
             set_ret(uc, 0)
@@ -1059,7 +1062,7 @@ def run_elf_rv64(binary: Path, argv: list[bytes] | None = None, *, fd_step: Call
             allocs.pop(a0, None)
             uc.reg_write(rvc.UC_RISCV_REG_A0, new_addr)
         elif nr == 113:  # clock_gettime
-            ns = time.monotonic_ns()
+            ns = time.time_ns() if a0 == 0 else time.monotonic_ns()
             uc.mem_write(a1, struct.pack("<QQ", ns // 1_000_000_000, ns % 1_000_000_000))
             uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
         elif nr == 278:  # getrandom

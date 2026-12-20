@@ -11,7 +11,7 @@ RT_TH_SPAWN = 33; RT_TH_JOIN = 34; RT_SLEEP_NS = 35; RT_CPU_COUNT = 36
 RT_MU_NEW = 37; RT_MU_FREE = 38; RT_MU_LOCK = 39; RT_MU_UNLOCK = 40
 RT_CV_NEW = 41; RT_CV_FREE = 42; RT_CV_WAIT = 43; RT_CV_SIG = 44; RT_CV_BCAST = 45
 RT_TCP_LISTEN = 46; RT_TCP_PORT = 47; RT_TCP_ACCEPT = 48; RT_TCP_CONN = 49; RT_FD_NB = 50; RT_POLL = 51
-RT_SYS_RANDOM = 52; RT_SHA256_BLOCK = 53; RT_CRC32_SW = 54; RT_TCP_TIMED = 55; RT_COUNT = 56
+RT_SYS_RANDOM = 52; RT_SHA256_BLOCK = 53; RT_CRC32_SW = 54; RT_TCP_TIMED = 55; RT_UNIX_MS = 56; RT_COUNT = 57
 
 struct RtOut:
  argc_off, data_sz, fmt_pos, trap_pos, init_hwc_pos uint
@@ -80,6 +80,16 @@ _emit_fd(a *Asm, imps *Vec<str>, sym str) uint:
  a.ldp_post(2, LR, SP, 32); a.ret()
  p
 
+emit_unix_ms_result(a *Asm, off int) uses alloc:
+ a.cmp32(0, 31); failed = a.reserve()
+ a.ldp_off(0, 1, SP, off)
+ // The unsigned comparison also rejects negative seconds before multiplying.
+ a.mov_imm64(2, 0x7fff_ffff_ffff_ffff / 1000); a.cmp(0, 2); invalid = a.reserve()
+ a.mov_imm64(2, 1_000_000); a.udiv(1, 1, 2)
+ a.movz(2, 1000, 0); a.madd(0, 0, 2, 1); ok = a.reserve()
+ a.patch_cc_here(failed, CC_NE); a.patch_cc_here(invalid, CC_HI)
+ a.movn(0, 0, 0); a.patch_tbz_here(ok, 0, 63)
+
 emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool, imps *Vec<str>, ro *Buf) RtOut uses alloc mem:
  argc_off = align_up(glob_sz, 16)
  rpos = vec.with_cap<uint>(RT_COUNT)
@@ -125,6 +135,12 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool,
   a.movz(X0, 8, 0)
   _tail_imp(a, imps, "_clock_gettime_nsec_np")
   rpos[RT_CLOCK_NS] = p
+ if _bit(used, RT_UNIX_MS):
+  rpos[RT_UNIX_MS] = a.pos()
+  a.stp_pre(FP, LR, SP, -32)
+  a.movz(0, 0, 0); a.add_imm(1, SP, 16); call_imp(a, imps, "_clock_gettime")
+  emit_unix_ms_result(a, 16)
+  a.ldp_post(FP, LR, SP, 32); a.ret()
  if _bit(used, RT_PUTS) || _bit(used, RT_EPUTS):
   nl = _ro_add(ro, "\n")
   if _bit(used, RT_PUTS): rpos[RT_PUTS] = _emit_puts(a, imps, nl, 1)
@@ -222,16 +238,15 @@ _emit_open_fd(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
 
 _emit_file_size(a *Asm, imps *Vec<str>) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -48); a.stp_off(19, 20, 31, 16); a.stp_off(21, 22, 31, 32)
- a.mov_reg(19, 0); a.movz(1, 0, 0); a.movz(2, 1, 0); call_imp(a, imps, "_lseek")
- a.mov_reg(20, 0); a.cmp_imm(20, 0); j_bad = a.reserve()
- a.mov_reg(0, 19); a.movz(1, 0, 0); a.movz(2, 2, 0); call_imp(a, imps, "_lseek")
- a.mov_reg(21, 0)
- a.mov_reg(0, 19); a.mov_reg(1, 20); a.movz(2, 0, 0); call_imp(a, imps, "_lseek")
- a.mov_reg(0, 21); j_ok = a.reserve()
- a.patch_cc_here(j_bad, CC_LT); a.movn(0, 0, 0)
+ a.sub_imm(31, 31, 160); a.stp_off(29, 30, 31, 144)
+ a.mov_sp(1, 31); call_imp(a, imps, "_fstat")
+ a.cmp32(0, 31); j_err = a.reserve()
+ a.ldr_uoff(1, 31, 2, 4); a.movz(2, 0xf000, 0); a.and_(1, 1, 2)
+ a.movz(2, 0x8000, 0); a.cmp(1, 2); j_nr = a.reserve()
+ a.ldr_uoff(0, 31, 8, 96); j_ok = a.reserve()
+ a.patch_cc_here(j_err, CC_NE); a.patch_cc_here(j_nr, CC_NE); a.movn(0, 0, 0)
  a.patch_b_here(j_ok)
- a.ldp_off(21, 22, 31, 32); a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 48); a.ret()
+ a.ldp_off(29, 30, 31, 144); a.add_imm(31, 31, 160); a.ret()
  p
 
 _emit_cstr_call(a *Asm, imps *Vec<str>, cstr_pos uint, sym str, has_a1 bool, a1 uint, eq0 bool) uint:

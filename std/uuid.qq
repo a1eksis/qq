@@ -5,6 +5,7 @@
 import std/bytes
 import std/rand
 import std/str
+import std/time
 
 const VAR_NCS byte = 0
 const VAR_RFC byte = 2
@@ -63,6 +64,9 @@ v7_from_ms(ms uint) Uuid!rand|overflow uses io:
  rb = bytes.read_u64_be(raw[..], 2)
  v7_at(ms, ra, rb)
 
+/// Generates a UUIDv7 using the Unix wall clock and OS randomness.
+v7() Uuid!badtime|rand|overflow uses io: v7_from_ms(time.unix_ms()?)?
+
 /// Stateful strictly-monotonic RFC 9562 §6.2 Method 1 UUIDv7 generator (zero global state).
 struct V7Clock: last_ms uint, seq half
 
@@ -81,6 +85,9 @@ V7Clock.next_at(ms uint) Uuid!rand|overflow uses io:
   if seq < 0x0fff { seq++ }
   else { last_ms++; seq = 0 }
  v7_at(last_ms, seq, rb)
+
+/// Generates the next strictly monotonic UUIDv7 even if the wall clock moves backwards.
+V7Clock.next() Uuid!badtime|rand|overflow uses io: next_at(time.unix_ms()?)?
 
 _sha1_compress(h *u32[5], blk const []byte):
  w u32[80]
@@ -215,6 +222,14 @@ test "uuid RFC 9562 v4, v5, v7, V7Clock monotonicity, bytes, and formatting":
  invalid = false
  _ = v7_from_ms(0x1_0000_0000_0000) !overflow: invalid = true !_: trap()
  assert(invalid)
+ live = v7()?
+ wall = v7_clock()
+ first = wall.next()?
+ now = time.unix_ms()?
+ for u in [live, first]:
+  ms = u.timestamp_ms() else trap()
+  assert(ms <= now + 60_000 && now <= ms + 60_000)
+ assert(first.cmp(wall.next()?) < 0)
  clk = v7_clock()
  prev = clk.next_at(1_700_000_000_000)?
  for _..25:

@@ -6,10 +6,8 @@ use crate::mir::{Inst, MirProgram, reachable_fns};
 use crate::span::json_esc;
 use crate::types::FnId;
 use std::collections::HashSet;
-use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::process;
 
 fn needs_native_runtime(mir: &MirProgram, entries: &[FnId]) -> bool {
     let live = reachable_fns(mir, entries);
@@ -54,7 +52,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     let (mut total, mut failed) = (0usize, 0usize);
 
     let mut roots = HashSet::new();
-    for (fi, file) in files.iter().enumerate() {
+    for file in &files {
         if files.len() > 1 && fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
             && let Ok(path) = file.canonicalize() && !roots.insert(path) { continue; }
         let (checked, mut mir) = match compile_mir(std::slice::from_ref(file), CompileOpts { release, unchecked, opt: true, warn_leaks, ..Default::default() }, None) {
@@ -75,13 +73,12 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
         }
         let entries: Vec<_> = mir.tests.iter().map(|(_, fid)| *fid).collect();
         let native_only = needs_native_runtime(&mir, &entries);
-        let mut c_bin: Option<PathBuf> = None;
+        let mut c_bin = None;
 
         if diff || native_only {
-            let bin = env::temp_dir().join(format!("qqc_tc_{}_{}", process::id(), fi));
             let c_src = c11::emit_test_driver_c(&mir, &entries);
-            match c11::compile_c_to_bin(&c_src, &bin, "2") {
-                Ok(()) => c_bin = Some(bin),
+            match c11::compile_temp(&c_src, "2", &std::env::temp_dir()) {
+                Ok(bin) => c_bin = Some(bin),
                 Err(e) => eprintln!("qq test: {} c11 build failed: {e}", file.display()),
             }
         }
@@ -92,7 +89,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
             let (mut ok, mut notes) = (true, Vec::new());
 
             if native_only {
-                let res = c_bin.as_ref().map_or_else(|| Err(("native", "no native driver".into())), |b| backend::run_bin_reported(b, &[&idx_s]).map_err(|e| ("c11", e)));
+                let res = c_bin.as_ref().map_or_else(|| Err(("native", "no native driver".into())), |b| backend::run_bin_reported(&b.path, &[&idx_s]).map_err(|e| ("c11", e)));
                 match res {
                     Ok(r) if r.trapped.is_some() || r.err_tag != 0 => { ok = false; notes.push(format!("c11 failed: trap={:?} err={}", r.trapped, err_tag_name(&mir, r.err_tag))); }
                     Ok(_) => notes.push(if diff { "1/1 match" } else { "ok (c11)" }.into()),
@@ -105,7 +102,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
                     notes.push(format!("interp failed: trap={:?} err={}", r.trapped, err_tag_name(&mir, r.err_tag)));
                 }
                 if diff {
-                    match c_bin.as_ref().map(|b| backend::run_bin_reported(b, &[&idx_s])) {
+                    match c_bin.as_ref().map(|b| backend::run_bin_reported(&b.path, &[&idx_s])) {
                         None => { ok = false; notes.push("c11 unavailable".into()); }
                         Some(Err(e)) => { ok = false; notes.push(format!("c11 err: {e}")); }
                         Some(Ok(rc)) if !r.matches(&rc) => { ok = false; notes.push(format!("DIFF c11={rc:?} vs interp={r:?}")); }
@@ -122,8 +119,6 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
                 emit_res(stdout, json, &file.display().to_string(), tname, ok, &notes.join("; "));
             }
         }
-
-        if let Some(b) = c_bin { let _ = fs::remove_file(b); }
     }
 
     if json {

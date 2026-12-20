@@ -1,0 +1,307 @@
+/// In-memory, single-disk ZIP32 archives with Store and Deflate.
+/// Names must be UTF-8 relative paths. No filesystem operations, encryption or ZIP64.
+/// The reader owns its results and enforces caller limits before inflating entries.
+
+import std/bytes
+import std/gzip
+import std/path
+import std/sort
+import std/str
+import std/vec
+
+struct Entry:
+ name_off, name_len, off, size uint
+ is_dir bool
+
+/// Entries are in central-directory order. Names omit the directory slash.
+struct Archive:
+ entries vec.Vec<Entry>
+ _names, _data str.Buf
+
+Archive.len() uint: entries.len
+Archive.entry_name(i uint) str:
+ e=entries.get(i)
+ _names.as_str()[e.name_off..e.name_off+e.name_len]
+
+Archive.entry_data(i uint) str:
+ e=entries.get(i)
+ _data.as_str()[e.off..e.off+e.size]
+
+Archive.close() uses alloc { entries.close(); _names.close(); _data.close() }
+
+_safe_name(name str) bool:
+ if !path.is_safe_rel(name)||!str.is_utf8(name): return false
+ // Refuse dot segments and components trimmed by Windows.
+ for i..name.len:
+  if (name[i]=='.'||name[i]==' ')&&(i+1==name.len||name[i+1]=='/'): return false
+ true
+
+// Skip well-formed optional fields, excluding ZIP64 size/offset overrides.
+_extra_ok(s str) bool:
+ p=0
+ while p<s.len:
+  if s.len-p<4||bytes.read_u16_le(s,p)==1: return false
+  p+=4+bytes.read_u16_le(s,p+2)
+ p==s.len
+
+_end(s str) uint!badzip:
+ s.len>=22 else badzip
+ p=s.len-22
+ while true:
+  if bytes.read_u32_le(s,p)==0x06054b50&&bytes.read_u16_le(s,p+20)==s.len-p-22:
+   off=bytes.read_u32_le(s,p+16)
+   if off+bytes.read_u32_le(s,p+12)==p: return p
+  if p==0||s.len-p-22==65535: break
+  p--
+ fail badzip
+
+struct _Local:
+ off, index, header uint
+
+_by_off(a,b _Local) int: (a.off as int)-(b.off as int)
+
+/// Accept only regular files and directories, including archives with Unix modes.
+_kind(h str,dir bool)!unsafe:
+ attrs=bytes.read_u32_le(h,38)
+ if (attrs&8)!=0||((attrs&16)!=0&&!dir): fail unsafe
+ if h[5]==3||h[5]==19:
+  kind=(attrs>>28)&15
+  if kind!=0&&kind!=(if dir: 4 else: 8): fail unsafe
+
+// Parse the central directory first to bound the entire result before decoding.
+_index(s str,start,end,count,max_total uint,a *Archive,locals *vec.Vec<_Local>)!badzip|unsafe|limit uses alloc:
+ p=start; total=0
+ for i..count:
+  end-p>=46&&bytes.read_u32_le(s,p)==0x02014b50 else badzip
+  h=s[p..p+46]
+  n=bytes.read_u16_le(h,28); x=bytes.read_u16_le(h,30); c=bytes.read_u16_le(h,32)
+  next=p+46+n+x+c
+  next<=end&&bytes.read_u16_le(h,34)==0 else badzip
+  method=bytes.read_u16_le(h,10); flags=bytes.read_u16_le(h,8)
+  (method==0||method==8)&&(flags & ~0x080e)==0 else badzip
+  if method==0&&(flags&6)!=0: fail badzip
+  name=s[p+46..p+46+n]
+  _safe_name(name) else unsafe
+  _extra_ok(s[p+46+n..p+46+n+x]) else badzip
+  dir=name[n-1]=='/'
+  _kind(h,dir)?
+  size=bytes.read_u32_le(h,24); csize=bytes.read_u32_le(h,20)
+  off=bytes.read_u32_le(h,42)
+  off<start&&size!=0xffffffff&&csize!=0xffffffff else badzip
+  (!dir||size==0)&&(method!=0||csize==size) else badzip
+  size<=max_total-total else limit
+  total+=size
+  len=if dir: n-1 else: n
+  a.entries.push(Entry{name_off=a._names.len name_len=len size=size is_dir=dir})
+  a._names.push(name[..len])
+  locals.push(_Local{off,i,p})
+  p=next
+ p==end else badzip
+
+// Each local record ends at the next one, even when the directory was reordered.
+_payload(local,h str) str!badzip:
+ local.len>=30&&bytes.read_u32_le(local,0)==0x04034b50 else badzip
+ local[4..10]==h[6..12] else badzip
+ n=bytes.read_u16_le(local,26); x=bytes.read_u16_le(local,28)
+ pos=30+n+x
+ pos<=local.len&&n==bytes.read_u16_le(h,28) else badzip
+ local[30..30+n]==h[46..46+n]&&_extra_ok(local[30+n..pos]) else badzip
+ csize=bytes.read_u32_le(h,20)
+ csize<=local.len-pos else badzip
+ tail=local[pos+csize..]
+ if (local[6]&8)==0:
+  tail.len==0&&local[14..26]==h[16..28] else badzip
+ else:
+  // Streaming writers use a 12-byte descriptor, optionally prefixed by a signature.
+  if tail.len==16&&bytes.read_u32_le(tail,0)==0x08074b50: tail=tail[4..]
+  tail==h[16..28] else badzip
+  for i..3:
+   v=bytes.read_u32_le(local,14+4*i)
+   v==0||v==bytes.read_u32_le(tail,4*i) else badzip
+ local[pos..pos+csize]
+
+_decode(data str,method,size,checksum uint,out *str.Buf)!badzip|crc|limit uses alloc:
+ if method==0:
+  (bytes.crc32(data) as uint)==checksum else crc
+  out.push(data)
+ else:
+  body=gzip.inflate_str(data,size) !baddeflate: fail badzip !bomb: fail limit
+  body.len==size else badzip
+  (bytes.crc32(body.as_str()) as uint)==checksum else crc
+  out.push(body.as_str())
+
+/// Validate both headers, the complete compressed stream and every CRC.
+/// Limits count directory entries and the sum of uncompressed file sizes.
+parse_str(s str,max_entries,max_total uint) Archive!badzip|unsafe|limit|crc uses alloc:
+ end=_end(s)?
+ count=bytes.read_u16_le(s,end+10)
+ bytes.read_u32_le(s,end+4)==0&&bytes.read_u16_le(s,end+8)==count else badzip
+ start=bytes.read_u32_le(s,end+16)
+ count!=65535&&start!=0xffffffff&&count*46<=end-start else badzip
+ count<=max_entries else limit
+ if count==0 { start==0 else badzip; return Archive{} }
+ a=Archive{}
+ locals=vec.with_cap<_Local>(count)
+ _index(s,start,end,count,max_total,&a,&locals)?
+ sort.sort_by(locals.as_slice(),_by_off)
+ locals[0].off==0 else badzip
+ for i..count:
+  r=locals[i]
+  stop=if i+1<count: locals[i+1].off else: start
+  h=s[r.header..end]
+  data=_payload(s[r.off..stop],h)?
+  e=a.entries[r.index]
+  e.off=a._data.len
+  _decode(data,bytes.read_u16_le(h,10),e.size,bytes.read_u32_le(h,16),&a._data)?
+  a.entries[r.index]=e
+ a
+
+parse(data const []byte,max_entries,max_total uint) Archive!badzip|unsafe|limit|crc uses alloc:
+ parse_str(data,max_entries,max_total)?
+
+/// In-memory ZIP32 writer. Entries keep insertion order and use a fixed DOS timestamp.
+struct Writer:
+ local, central bytes.Writer
+ count uint
+
+writer_new() Writer: Writer{local=bytes.writer() central=bytes.writer()}
+
+_zip_fields(dst *bytes.Writer,deflate bool,crc,size,raw,n uint) uses alloc:
+ dst.u16_le(20); dst.u16_le(0x0800) // Version 2.0, UTF-8 names.
+ dst.u16_le(if deflate: 8 else: 0)
+ dst.u16_le(0); dst.u16_le(0x21) // Midnight on 1980-01-01.
+ dst.u32_le(crc); dst.u32_le(size); dst.u32_le(raw)
+ dst.u16_le(n); dst.u16_le(0)
+
+Writer._add(name,data str,dir,deflate bool)!badzip uses alloc:
+ // All-ones entry counts, sizes and offsets are reserved for ZIP64.
+ if count>=0xfffe||name.len==0||name.len>0xffff||data.len>=0xffff_ffff: fail badzip
+ slash=name[name.len-1]=='/'
+ if (!dir&&slash)||!_safe_name(name): fail badzip
+ append_slash=dir&&!slash
+ n=name.len+(append_slash as uint)
+ off=local.len()
+ if n>0xffff||off+30+n>=0xffff_ffff||central.len()+46+n>=0xffff_ffff: fail badzip
+ compressed=if deflate: gzip.deflate_str(data) else: str.buf_new()
+ payload=if deflate: compressed.as_str() else: data
+ if payload.len>=0xffff_ffff-off-30-n: fail badzip
+ crc=bytes.crc32(data) as uint
+ local.u32_le(0x04034b50)
+ _zip_fields(&local,deflate,crc,payload.len,data.len,n)
+ local.str(name)
+ if append_slash: local.u8('/')
+ central.u32_le(0x02014b50); central.u16_le(20)
+ _zip_fields(&central,deflate,crc,payload.len,data.len,n)
+ central.zeros(6)
+ central.u32_le(if dir: 0x10 else: 0)
+ central.u32_le(off)
+ central.str(name)
+ if append_slash: central.u8('/')
+ local.str(payload)
+ count++
+
+/// Stores a directory with exactly one trailing slash.
+Writer.add_dir(name str)!badzip uses alloc: _add(name,"",true,false)?
+
+/// Appends a raw DEFLATE entry, or an uncompressed entry when deflate is false.
+Writer.add_file(name str,data str,deflate bool=true)!badzip uses alloc: _add(name,data,false,deflate)?
+
+_zip_reset(w *bytes.Writer) uses alloc { w.close(); *w=bytes.writer() }
+
+/// Returns an owned archive and resets the writer for reuse.
+Writer.finish() str.Buf uses alloc:
+ off=local.len(); size=central.len()
+ central.u32_le(0x06054b50); central.u32_le(0)
+ central.u16_le(count); central.u16_le(count)
+ central.u32_le(size); central.u32_le(off); central.u16_le(0)
+ out=str.buf_with_cap(off+size+22)
+ out.push(local.as_str()); out.push(central.as_str())
+ _zip_reset(&local); _zip_reset(&central); count=0
+ out
+
+Writer.close() uses alloc { local.close(); central.close(); count=0 }
+
+test "zip writer keeps rejected entries out and normalizes directory names":
+ w=writer_new(); w.add_dir("data")?
+ bad=0
+ w.add_file("wrong/","x") !badzip: bad++
+ w.add_dir("../bad") !badzip: bad++
+ w.add_file("data/a","abc",false)?
+ a=w.finish()
+ w.add_dir("data/")?; w.add_file("data/a","abc",false)?
+ b=w.finish()
+ assert(bad==2&&a.as_str()==b.as_str()&&bytes.read_u16_le(a[..],a.len-12)==2)
+ e=w.finish()
+ assert(e.len==22&&bytes.read_u32_le(e[..],0)==0x06054b50)
+
+_error(s str,n,total uint) uint uses alloc:
+ a=parse_str(s,n,total) !badzip: return 1 !unsafe: return 2 !limit: return 3 !crc: return 4
+ 0
+
+test "ZIP32 owns stored, compressed and empty data with exact limits":
+ w=writer_new()
+ w.add_dir("資料/")?
+ w.add_file("資料/a","A\x00B",false)?
+ body=str.repeat("ab",512)
+ w.add_file("b",body.as_str())?
+ w.add_file("empty","")?
+ raw=w.finish()
+ assert(_error(raw.as_str(),3,1027)==3&&_error(raw.as_str(),4,1026)==3)
+ a=parse(raw[..],4,1027)?
+ raw.close()
+ assert(a.len()==4&&a.entries[0].is_dir&&a.entry_name(0)=="資料")
+ assert(a.entry_name(1)=="資料/a"&&a.entry_data(1)=="A\x00B")
+ assert(a.entry_data(2)==body.as_str()&&!a.entries[3].is_dir&&a.entry_data(3)=="")
+ empty=w.finish()
+ z=parse_str(empty.as_str(),0,0)?
+ assert(z.len()==0)
+
+test "ZIP32 rejects unsafe names, special files, mismatched headers and bad CRC":
+ for p in ["","../x","/etc","x/../y","x/./y","x//y","a/.. /b","C:x","a\\b","x\x00y","\xff"]:
+  assert(!_safe_name(p))
+ w=writer_new()
+ w.add_file("a/b","data",false)?
+ raw=w.finish()
+ for i..raw.len: assert(_error(raw[..i] as str,1,4)==1)
+ cd=bytes.read_u32_le(raw[..],raw.len-6)
+ raw[33]^=1; assert(_error(raw.as_str(),1,4)==4); raw[33]^=1
+ raw[30]='b'; assert(_error(raw.as_str(),1,4)==1); raw[30]='a'
+ raw[6]|=1; raw[cd+8]|=1; assert(_error(raw.as_str(),1,4)==1)
+ raw[6]^=1; raw[cd+8]^=1
+ raw[cd+5]=3; raw[cd+41]=0xa0; assert(_error(raw.as_str(),1,4)==2)
+ raw[cd+41]=0
+ raw[cd+46]='/'; raw[30]='/'; assert(_error(raw.as_str(),1,4)==2)
+
+test "ZIP32 verifies streaming descriptors with and without signatures":
+ w=writer_new()
+ w.add_file("a","abc",false)?
+ raw=w.finish()
+ cd=bytes.read_u32_le(raw[..],raw.len-6)
+ for sig in [false,true]:
+  b=bytes.writer()
+  b.bytes(raw[..cd])
+  bytes.write_u16_le(b.buf[..],6,0x0808)
+  bytes.fill(b.buf[14..26],0)
+  if sig: b.u32_le(0x08074b50)
+  b.bytes(raw[14..26])
+  shifted=b.len()
+  b.bytes(raw[cd..])
+  b.patch_u32_le(b.len()-6,shifted)
+  bytes.write_u16_le(b.buf[..],shifted+8,0x0808)
+  a=parse_str(b.as_str(),1,3)?
+  assert(a.entry_data(0)=="abc")
+  b.buf[shifted-1]^=1
+  assert(_error(b.as_str(),1,3)==1)
+
+test "ZIP32 honors reordered directories and rejects overlapping local records":
+ w=writer_new()
+ w.add_file("a","A",false)?
+ w.add_file("b","BB",false)?
+ raw=w.finish()
+ end=raw.len-22; cd=bytes.read_u32_le(raw[..],end+16)
+ rev=str.buf_new()
+ rev.push(raw[..cd]); rev.push(raw[cd+47..end]); rev.push(raw[cd..cd+47]); rev.push(raw[end..])
+ a=parse_str(rev.as_str(),2,3)?
+ assert(a.entry_name(0)=="b"&&a.entry_data(0)=="BB"&&a.entry_data(1)=="A")
+ bytes.write_u32_le(rev[..],cd+42,0)
+ assert(_error(rev.as_str(),2,3)==1)

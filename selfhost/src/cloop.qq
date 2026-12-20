@@ -30,6 +30,15 @@ _emit_invs(g *CGen, st Stmt):
   m = g.eb.len; emit_expr(g, g.sm.ctx.ids[st.e + q])
   w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(6);\n")
 
+_emit_while_cond(g *CGen, eid uint) uses alloc mem:
+ ex = g.sm.ctx.exprs[eid]
+ if ex.kind == EK_BINARY && ex.a == BO_LAND && !g.sm.is_opt(g.sm.einfo[eid].ty):
+  _emit_while_cond(g, ex.b)
+  _emit_while_cond(g, ex.c)
+  return
+ m = g.eb.len; emit_truthy(g, eid)
+ w(g, "if(!("); eb_flush(g, m); w(g, "))break;\n")
+
 emit_while(g *CGen, sid uint, st Stmt, si tys.StmtInfo) uses alloc mem:
  w(g, "while(1){\n")
  if !st.flag: _emit_invs(g, st)
@@ -39,9 +48,7 @@ emit_while(g *CGen, sid uint, st Stmt, si tys.StmtInfo) uses alloc mem:
   m = g.eb.len; emit_expr(g, st.a); ctm = next_tmp(g)
   w(g, cty(g, ct)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, m); w(g, ";\nif(!(")
   w_truthy_tm(g, ctm, ct); w(g, "))break;\n")
- else:
-  m = g.eb.len; emit_truthy(g, st.a)
-  w(g, "if(!("); eb_flush(g, m); w(g, "))break;\n")
+ else: _emit_while_cond(g, st.a)
  outer = _enter(g); w(g, "{\n")
  if st.flag:
   emit_stmt_acts(g, sid)

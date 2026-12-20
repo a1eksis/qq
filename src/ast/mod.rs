@@ -209,7 +209,7 @@ pub enum TypeExpr {
         inner: Box<TypeExpr>,
     },
     Slice { is_const: bool, inner: Box<TypeExpr> },
-    /// Fixed array with either a constant integer or a constant expression name (`byte[BUF_SIZE]`).
+    /// Fixed array with an integer, a constant name or a layout/length property.
     Array {
         inner: Box<TypeExpr>,
         len: ArrayLen,
@@ -232,6 +232,7 @@ pub enum TypeExpr {
 pub enum ArrayLen {
     Lit(u64),
     Const(String),
+    Prop(String, String),
 }
 
 #[derive(Debug, Clone)]

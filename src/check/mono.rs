@@ -98,18 +98,20 @@ impl Checker<'_> {
         self.iface_map[mi].get(name).copied().map(|iid| self.types.intern(Ty::Iface(iid)))
     }
 
+    pub(super) fn resolve_named_type(&mut self, mi: usize, n: &str, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool) -> TyId {
+        if let Some(ty) = super::reflect::parse_rf_ty(n) { return ty; }
+        if let Some(s) = subst && let Some(&t) = s.get(n) { return t; }
+        match self.resolve_unqual_type(mi, n, span, report) {
+            Ok(Some(ty)) => ty,
+            Err(()) => self.types.error,
+            Ok(None) => { if report { self.diags.error("E102", span, format!("unknown type '{n}'")); } self.types.error }
+        }
+    }
+
     pub(super) fn resolve_type_impl(&mut self, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool) -> TyId {
         match te {
             TypeExpr::Void => self.types.void,
-            TypeExpr::Named(n) => {
-                if let Some(ty) = super::reflect::parse_rf_ty(n) { return ty; }
-                if let Some(s) = subst && let Some(&t) = s.get(n) { return t; }
-                match self.resolve_unqual_type(mi, n, span, report) {
-                    Ok(Some(ty)) => ty,
-                    Err(()) => self.types.error,
-                    Ok(None) => { if report { self.diags.error("E102", span, format!("unknown type '{n}'")); } self.types.error }
-                }
-            }
+            TypeExpr::Named(n) => self.resolve_named_type(mi, n, span, subst, report),
             TypeExpr::Qual(m, n) => {
                 if let Some(tmi) = self.lookup_module(mi, m) && let Some(ty) = self.lookup_user_type(tmi, n) {
                     let from_subst = subst.is_some_and(|s| s.values().any(|&v| v == ty));
@@ -150,15 +152,7 @@ impl Checker<'_> {
             TypeExpr::Opt(inner) => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.opt(it) }
             TypeExpr::Array { inner, len } => {
                 let it = self.resolve_type_impl(mi, inner, span, subst, report);
-                let n = match len {
-                    ArrayLen::Lit(v) => *v,
-                    ArrayLen::Const(cn) => match self.lookup_const_val(mi, cn, span, report) {
-                        Ok(Some((ct, raw, _))) if self.types.is_int(ct) => raw,
-                        Ok(Some(_)) => { if report { self.diags.error("E116", span, format!("array length constant '{cn}' must be an integer")); } 0 }
-                        Err(()) => 0,
-                        Ok(None) => { if report { self.diags.error("E108", span, format!("unknown array length constant '{cn}'")); } 0 }
-                    },
-                };
+                let n = self.resolve_array_len(mi, len, span, subst, report).unwrap_or(0);
                 let esz = self.types.layout(it).size;
                 if it != self.types.error && (n > MAX_TYPE_BYTES || esz.checked_mul(n).is_none_or(|s| s > MAX_TYPE_BYTES)) {
                     if report { self.diags.error("E117", span, "array type exceeds maximum size of 1 GiB"); }

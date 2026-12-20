@@ -369,7 +369,7 @@ impl<'a> Vm<'a> {
                 let fd = arg(0) as i64;
                 Some(ok_i64(if fd >= SOCK_FD_BASE { self.socks.remove(&fd).is_some() } else { self.files.remove(&fd).is_some() }))
             }
-            FileSize => { self.require_os()?; Some(self.files.get(&(arg(0) as i64)).and_then(|f| f.metadata().ok()).map_or(u64::MAX, |m| m.len())) }
+            FileSize => { self.require_os()?; Some(self.files.get(&(arg(0) as i64)).and_then(|f| f.metadata().ok()).filter(|m| m.is_file()).map_or(u64::MAX, |m| m.len())) }
             FileExists => { self.require_os()?; Some(u64::from(Path::new(&self.read_string(arg(0), arg(1))?).exists())) }
             RemoveFile => { self.require_os()?; self.path_op(arg(0), arg(1), |p| fs::remove_file(p).is_ok()) }
             Mkdir => { self.require_os()?; self.path_op(arg(0), arg(1), |p| fs::create_dir_all(p).is_ok()) }
@@ -386,6 +386,7 @@ impl<'a> Vm<'a> {
             RunProc => { self.require_os()?; self.rt_run_proc(arg(0), arg(1), arg(2)) }
             Getenv => { self.require_os()?; self.rt_getenv(arg(0), arg(1), arg(2)) }
             ClockNs => { self.require_os()?; Some(self.start.elapsed().as_nanos() as u64) }
+            UnixMs => { self.require_os()?; Some(crate::interp_rt::unix_ms() as u64) }
             Exit => { self.res.value = arg(0); self.res.err_tag = 0; None }
             PrintStr => self.write_out(false, arg(0), arg(1), true).map(|_| 0),
             EprintStr => self.write_out(true, arg(0), arg(1), true).map(|_| 0),

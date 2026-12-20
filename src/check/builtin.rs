@@ -54,6 +54,7 @@ impl Checker<'_> {
             Builtin::Rt(R::RemoveFile | R::Mkdir | R::ChmodExec | R::PathKind | R::RemoveDir) => (&[s], i, Effects::IO),
             Builtin::Rt(R::Rename) => (&[s, s], i, Effects::IO),
             Builtin::Rt(R::ArgsLen | R::ClockNs | R::GetPid) => (&[], u, Effects::IO),
+            Builtin::Rt(R::UnixMs) => (&[], i, Effects::IO),
             Builtin::Arg => (&[u], s, Effects::IO),
             Builtin::Rt(R::RunProc) => { let pu = self.types.ptr(false, u); return self.finish_rt_call(ctx, name, &[pu, pu, u], i, im, call); }
             Builtin::Getenv => (&[s], self.types.opt(s), Effects::IO),

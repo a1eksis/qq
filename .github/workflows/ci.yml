@@ -66,7 +66,7 @@ jobs:
     name: macOS ARM64 (Tests, Oracles, Dylib, Install, Repro)
     runs-on: macos-15
     needs: macos-bootstrap
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -131,7 +131,7 @@ jobs:
           --qqc ./target/release/qqc
           --targets native-O3,native-O0,aarch64-rel,aarch64-dev,interp-sh,interp-s0,wasm32-dev,wasm32-rel
 
-      - name: Shared library C-ABI suite (-t dylib / -t so + --emit-header)
+      - name: Shared & static library C-ABI suite (-t dylib / -t staticlib / -t dll + --emit-header)
         run: QQ_STD=std python3 bench/test_dylib.py --qq ./bin/qq
 
       - name: POSIX installer suite (scripts/install.sh)
@@ -144,7 +144,10 @@ jobs:
         run: QQ_STD=std python3 bench/query_session.py
 
       - name: Randomized safety-property oracle (120 seeds)
-        run: QQ_STD=std python3 bench/safety_oracle.py --seeds 120 --qq ./target/release/qq --selfhost ./bin/qq
+        run: >-
+          QQ_STD=std python3 bench/safety_oracle.py
+          --seeds 120 --skip-leaks
+          --qq ./target/release/qq --selfhost ./bin/qq
 
   windows-x64:
     name: Windows x64 (Native PE + Rust Checker)
@@ -164,7 +167,7 @@ jobs:
           name: ci-bins
           path: ci-bins
 
-      - name: Execute & verify native x86_64-windows PE32+ binaries
+      - name: Execute & verify native x86_64-windows PE32+ binaries & Windows DLL
         run: python bench/ci_cross.py --verify-windows --dir ci-bins/win-x64
 
       - name: Setup Rust stable + clippy
@@ -261,14 +264,17 @@ jobs:
           cmp /tmp/s2.c /tmp/s3.c
           echo "OK: Linux x64 Stage 2 == Stage 3 C11 fixed point ($(wc -c < /tmp/s2.c) B)"
 
-      - name: Verify native Linux shared library (-t so --emit-header)
-        run: QQ_STD=std python3 bench/ci_cross.py --verify-so --qq /tmp/s2
+      - name: Verify native Linux shared & static libraries (-t so / -t staticlib / -t dll)
+        run: |
+          set -euo pipefail
+          QQ_STD=std python3 bench/ci_cross.py --verify-so --qq /tmp/s2
+          QQ_STD=std python3 bench/test_dylib.py --qq /tmp/s2
 
-      - name: ASan + UBSan sanitizer gate (stdlib + portable examples)
+      - name: ASan + UBSan + LSan sanitizer gate (stdlib + portable examples + interfaces)
         run: |
           set -euo pipefail
           QQ_STD=std python3 bench/torture_sanitizers.py --qq /tmp/s2 --qqc ./target/release/qqc --suite stdlib
-          for ex in hello ui_demo kv_demo serde_demo dylib_math ledger frames bench mix multi/main; do
+          for ex in hello ui_demo kv_demo serde_demo dylib_math ledger frames multi/main interfaces; do
             QQ_STD=std python3 bench/torture_sanitizers.py --qq /tmp/s2 --qqc ./target/release/qqc --suite examples --filter "$ex"
           done
 

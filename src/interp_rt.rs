@@ -397,6 +397,24 @@ impl Vm<'_> {
     pub(crate) fn rt_poll_fds(&mut self, _: u64, _: u64, _: u64, _: u64, _: u64) -> Option<u64> { self.trap(0x1f) }
 }
 
+// SystemTime::now panics on a failed clock_gettime. The guest expects -1.
+#[cfg(all(any(target_os = "macos", target_os = "linux"), target_pointer_width = "64"))]
+pub(crate) fn unix_ms() -> i64 {
+    #[repr(C)]
+    struct Timespec { sec: i64, nsec: i64 }
+    unsafe extern "C" { fn clock_gettime(id: i32, ts: *mut Timespec) -> i32; }
+    let mut ts = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: Darwin and Linux LP64 use two signed 64-bit fields and CLOCK_REALTIME = 0.
+    if unsafe { clock_gettime(0, &mut ts) } != 0 || ts.sec < 0 { return -1; }
+    ts.sec.checked_mul(1000).and_then(|ms| ms.checked_add(ts.nsec / 1_000_000)).unwrap_or(-1)
+}
+
+#[cfg(not(all(any(target_os = "macos", target_os = "linux"), target_pointer_width = "64")))]
+pub(crate) fn unix_ms() -> i64 {
+    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok();
+    elapsed.and_then(|d| i64::try_from(d.as_millis()).ok()).unwrap_or(-1)
+}
+
 #[cfg(unix)]
 #[repr(C)]
 struct PollFd { fd: i32, events: i16, revents: i16 }

@@ -3,7 +3,7 @@
 import cgen.*; import tys.*
 emit_call(g *CGen, eid uint, ex ast.Expr) uses alloc mem:
  cb = g.clean.len; m = g.eb.len; _emit_call(g, eid, ex)
- if g.clean.len > cb && fstr.finish_call(g.sm, ex, cb, &g.clean.len):
+ if g.clean.len > cb && fstr.finish_call(g.sm, ex, &cb, &g.clean.len):
   if g.sm.einfo[eid].ty == T_VOID && !g.sm.einfo[eid].fallible && g.eb.len > m { eb_flush(g, m); w(g, ";\n") }
   cbody.emit_cleanups(g, cb)
  g.clean.len = cb
@@ -105,6 +105,30 @@ _w_ord(g *CGen, ei ExprInfo, par_n, ab, n_ev uint, any0 bool):
   if ai < n_ev: eb_span_w(g, g.aoff[ab + ai], g.alen[ab + ai]) else: wb(g, '0')
   any = true
 
+_iface_params(g *CGen, im ImInfo, names bool):
+ for p..im.par_n:
+  wb(g, ','); w(g, cgen.cty(g, g.sm.fparams[im.par_s + p].ty))
+  if names { wb(g, ' '); w_lv(g, p) }
+
+_thunk_name(g *CGen, i, j uint) { w(g, "qqit_"); wu(g, i); wb(g, '_'); wu(g, j) }
+
+// A direct call converts void* to the concrete receiver. The indirect call must match exactly.
+emit_itable(g *CGen, i uint, ii IfaceImpl) uses alloc mem:
+ for j..ii.fids_n:
+  im = g.sm.imethods[g.sm.ifaces[ii.iid].im_s + j]
+  w(g, "static "); w(g, cgen.cty(g, im.ret)); wb(g, ' '); _thunk_name(g, i, j)
+  w(g, "(void *d"); _iface_params(g, im, true); w(g, "){")
+  if im.ret != T_VOID: w(g, "return ")
+  w(g, "qqf_"); wu(g, g.sm.tids[ii.fids_s + j]); w(g, "(d")
+  for p..im.par_n { wb(g, ','); w_lv(g, p) }
+  w(g, ");}\n")
+ w(g, "static const qqi_slot qqiv_"); wu(g, i); w(g, "[] = { ")
+ if ii.fids_n == 0: w(g, "NULL")
+ for j..ii.fids_n:
+  if j > 0: w(g, ", ")
+  w(g, "(qqi_slot)"); _thunk_name(g, i, j)
+ w(g, " };\n")
+
 _emit_iface_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
  im = g.sm.imethods[g.sm.ifaces[ci.r1].im_s + ci.r2]
  base = g.sm.ctx.exprs[ex.a].a
@@ -116,7 +140,7 @@ _emit_iface_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
  rtm = ast.NO
  if im.ret != T_VOID { rtm = next_tmp(g); w(g, cgen.cty(g, im.ret)); wb(g, ' '); w_tm(g, rtm); wb(g, '=') }
  w(g, "(("); w(g, cgen.cty(g, im.ret)); w(g, "(*)(void*")
- for pi..im.par_n { wb(g, ','); w(g, cgen.cty(g, g.sm.fparams[im.par_s + pi].ty)) }
+ _iface_params(g, im, false)
  w(g, "))"); w_tm(g, rt); w(g, ".v["); wu(g, ci.r2); w(g, "])("); w_tm(g, rt); w(g, ".d")
  _w_ord(g, ei, im.par_n, ab, ex.ival, true)
  w(g, ");\n")
@@ -247,6 +271,7 @@ _emit_bi(g *CGen, ex ast.Expr, rty, bid, cty_ uint):
  if bid == BI_ARGS_LEN { ew(g, "((uint64_t)qq_argc)"); return }
  if bid == BI_ARG { _eb_call1(g, "qq_arg(", ex, T_U64, ")"); return }
  if bid == BI_CLOCK_NS { ew(g, "qq_clock_ns()"); return }
+ if bid == BI_UNIX_MS { ew(g, "qq_unix_ms()"); return }
  if bid == BI_RUN_PROC { ew(g, "qq_run_proc((uint64_t*)("); _a_eb(g, ex, 0, ast.NO); ew(g, "),(uint64_t*)("); _a_eb(g, ex, 1, ast.NO); ew(g, "),"); _a_eb(g, ex, 2, T_U64); ewb(g, ')'); return }
  if bid == BI_GETENV { _emit_opt_str(g, ex, rty, "qq_getenv_raw"); return }
  if bid == BI_READ_DIR { _emit_opt_str(g, ex, rty, "qq_read_dir"); return }

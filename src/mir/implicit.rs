@@ -1,11 +1,28 @@
 //! Emit the checker's cleanup plan. Only mixed control paths need a flag.
-use crate::ast::{ExprId, StmtId};
+use crate::ast::{CallArg, Expr, ExprId, StmtId};
+use crate::check::ExprRes;
 use crate::check::implicit::{Binding, LIVE, Temp};
 use crate::mir::lower::{Cleanup, Lowerer, Val, VarLoc};
 use crate::mir::{Inst, Local, MBinOp, fn_is_fallible};
 use crate::types::{FnId, Ty, TyId};
 
 impl Lowerer<'_> {
+    pub(super) fn finish_call(&mut self, id: ExprId, args: &[CallArg], base: usize) {
+        let c = self.c;
+        let receiver = |e| matches!(c.expr_res.get(&e), Some(ExprRes::MethodCall { recv, .. })
+            if matches!(c.drops.implicit.temps.get(recv), Some((_, Temp::Pending))));
+        let guarded = receiver(id);
+        // The outer call consumes the view. Keep its receiver guarded until then.
+        if guarded && c.ty_of(id) == c.types.str_ { return; }
+        let views = args.iter().any(|a| c.ty_of(a.value) == c.types.str_
+            && (matches!(c.program.arena.get_expr(a.value).0, Expr::FStr(_)) || receiver(a.value)));
+        if guarded && !views && !args.iter().any(|a| crate::check::implicit::borrowed_format(&c.program.arena, a.value).is_some()) {
+            self.cleanups.truncate(base + 1);
+        }
+        if guarded || views { self.run_cleanups_from(base, true); }
+        else { self.cleanups.truncate(base); }
+    }
+
     // An optional field still points into the owner. Its close method may clear it.
     pub(super) fn finish_projection(&mut self, base: usize, mut val: Val, ty: TyId, field: bool) -> Val {
         if field && !self.terminated && matches!(val, Val::Addr(_)) {

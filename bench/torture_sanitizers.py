@@ -98,14 +98,6 @@ EXCLUDED_TEST_EXAMPLES = {
     "examples/multi/math.qq",
 }
 
-KV_TMP_WALS = (
-    "/tmp/qq_torture_kv_trunc_base.wal",
-    "/tmp/qq_torture_kv_trunc_sub.wal",
-    "/tmp/qq_torture_kv_flip_base.wal",
-    "/tmp/qq_torture_kv_flip_sub.wal",
-    "/tmp/qq_torture_kv_edge.wal",
-)
-
 TEST_SUMMARY_RE = re.compile(r"(\d+)\s+tests,\s+(\d+)\s+passed,\s+(\d+)\s+failed")
 
 
@@ -163,14 +155,6 @@ def _run_cmd(
         except Exception:
             out, err = "", ""
         return -9, out, err, True
-
-
-def _cleanup_kv_wals() -> None:
-    for p in KV_TMP_WALS:
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
 
 
 def _count_clang_warnings(stderr: str) -> int:
@@ -535,12 +519,11 @@ def run_suite_stdlib(
         if name_filter and name_filter not in full_name:
             continue
         for cname, cbin in compilers:
-            _cleanup_kv_wals()
             case_dir = sdir / f"{c.name}_{cname}"
             case_dir.mkdir(parents=True, exist_ok=True)
             sandbox = case_dir / "sandbox"
             src_qq = case_dir / f"{c.name}.qq"
-            src_qq.write_text(c.code.replace("{SANDBOX_DIR}", str(sandbox)), encoding="utf-8")
+            src_qq.write_text(c.source(sandbox), encoding="utf-8")
             # ASan+UBSan can be ~3x slower on tight crypto/kv loops
             eff_to = max(timeout_s, c.timeout_s * 3.0)
             res = _emit_compile_run_c11(
@@ -563,7 +546,6 @@ def run_suite_stdlib(
                     + (f"  {res.detail}" if res.detail else ""),
                     flush=True,
                 )
-            _cleanup_kv_wals()
     return results
 
 

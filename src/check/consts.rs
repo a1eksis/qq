@@ -117,19 +117,9 @@ impl Checker<'_> {
             if report { self.diags.error("E124", vspan, format!("const array '{name}' initializer must be an array literal")); }
             return false;
         };
-        let n = match len {
-            ArrayLen::Lit(v) => *v,
-            ArrayLen::Const(cn) if cn == "_" => elems.len() as u64,
-            ArrayLen::Const(cn) => match self.lookup_const_val(mi, cn, span, report) {
-                Ok(Some((ct, raw, _))) if self.types.is_int(ct) => raw,
-                Ok(Some(_)) => { if report { self.diags.error("E116", span, format!("array length constant '{cn}' must be an integer")); } return false; }
-                Ok(None) => {
-                    if report { self.diags.error("E108", span, format!("unknown array length constant '{cn}'")); }
-                    return false;
-                }
-                Err(()) => return false,
-            },
-        };
+        let n = if matches!(len, ArrayLen::Const(cn) if cn == "_") { elems.len() as u64 }
+            else if let Some(n) = self.resolve_array_len(mi, len, span, None, report) { n }
+            else { return false };
         if inner_ty == self.types.error { return false; }
         let kind = match *self.types.get(inner_ty) {
             Ty::Bool => (0u8, 1u8),
@@ -338,7 +328,7 @@ impl Checker<'_> {
         }
     }
 
-    fn const_array_len(&self, mi: usize, name: &str) -> Option<EvalRes> {
+    pub(super) fn const_array_len(&self, mi: usize, name: &str) -> Option<EvalRes> {
         let &idx = self.const_array_map[mi].get(name)?;
         if let Ty::Array { len, .. } = *self.types.get(self.const_arrays[idx as usize].ty) {
             Some((ConstVal::Int(len as i128), self.types.u64_, None))

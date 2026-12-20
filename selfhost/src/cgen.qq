@@ -22,7 +22,7 @@ is_seq_kind(k uint) bool: bk_util.is_seq_kind(k)
 is_addr(g *CGen, eid uint) bool:
  ex = &g.sm.ctx.exprs[eid]; ei = &g.sm.einfo[eid]
  k = ex.kind; rk = ei.rk
- if rk == RK_ENUM_VAL || rk == RK_CONST || rk == RK_CONST_STR || rk == RK_FNVAL || rk == RK_SLICE_LEN || rk == RK_SLICE_PTR || (rk == RK_CAPTURE && ei.r2 != 0): return false
+ if rk == RK_ENUM_VAL || rk == RK_CONST || rk == RK_CONST_STR || rk == RK_FNVAL || rk == RK_SLICE_LEN || rk == RK_ARRAY_LEN || rk == RK_SLICE_PTR || (rk == RK_CAPTURE && ei.r2 != 0): return false
  if (rk == RK_FIELD || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD) && g.sm.ty_size(ei.ty) == 0: return false
  k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !ex.flag) || k == EK_DEREF
 
@@ -337,7 +337,7 @@ _emit_runtime(g *CGen):
  if has(g, BI_WRITE_FD): w(g, "static int64_t qq_write_fd(uint64_t fd,const uint8_t *p,uint64_t n){if(fd==1)fflush(stdout);else if(fd==2)fflush(stderr);if(!n)return 0;ssize_t r;\n#if !defined(SO_NOSIGPIPE) && defined(MSG_NOSIGNAL)\ndo{r=send((int)fd,p,(size_t)n,MSG_NOSIGNAL);}while(r<0&&errno==EINTR);if(r<0&&errno==ENOTSOCK){do{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);}\n#else\ndo{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);\n#endif\nreturn(int64_t)r;}\n")
  if has(g, BI_READ_FD): w(g, "static int64_t qq_read_fd(uint64_t fd,uint8_t *p,uint64_t n){if(!n)return 0;ssize_t r;do{r=read((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);return(int64_t)r;}\n")
  if has(g, BI_OPEN_FD): w(g, "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic int64_t qq_open_fd(qqt_str s,uint64_t fl,uint64_t m){int of=fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):-1;if(of<0)return -1;char *r=qq_cstr(s);int fd=open(r,of,(mode_t)(m?m:0644));free(r);return(int64_t)fd;}\n")
- if has(g, BI_FILE_SIZE): w(g, "static int64_t qq_file_size(uint64_t fd){off_t c=lseek((int)fd,0,SEEK_CUR);if(c<0)return -1;off_t e=lseek((int)fd,0,SEEK_END);lseek((int)fd,c,SEEK_SET);return(int64_t)e;}\n")
+ if has(g, BI_FILE_SIZE): w(g, "static int64_t qq_file_size(uint64_t fd){struct stat st;if(fstat((int)fd,&st)!=0||!S_ISREG(st.st_mode))return -1;return(int64_t)st.st_size;}\n")
  if has(g, BI_FILE_EXISTS): w(g, "static bool qq_file_exists(qqt_str s){char *r=qq_cstr(s);bool ok=access(r,F_OK)==0;free(r);return ok;}\n")
  if has(g, BI_REMOVE_FILE): w(g, "static int64_t qq_remove_file(qqt_str s){char *r=qq_cstr(s);int64_t rc=(int64_t)unlink(r);free(r);return rc;}\n")
  if has(g, BI_MKDIR): w(g, "static int64_t qq_mkdir(qqt_str s){char *r=qq_cstr(s);int64_t rc=0;if(*r){for(char *q=r+1;*q;q++)if(*q=='/'){*q=0;mkdir(r,0755);*q='/';}}if(mkdir(r,0755)!=0&&errno!=EEXIST)rc=-1;free(r);return rc;}\n")
@@ -353,6 +353,7 @@ _emit_runtime(g *CGen):
  if has(g, BI_RUN_PROC): w(g, "static int64_t qq_run_proc(uint64_t *ptrs,uint64_t *lens,uint64_t argc){if(!argc)return -1;if(QQ_UNLIKELY(argc>=(UINT64_MAX/sizeof(char*))-1))qq_trap(0x12);char **av=(char**)malloc(((size_t)argc+1)*sizeof(char*));if(QQ_UNLIKELY(!av))qq_trap(0x12);for(uint64_t i=0;i<argc;i++)av[i]=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)ptrs[i],lens[i]});av[argc]=NULL;fflush(stdout);fflush(stderr);pid_t pid=0;int rc=posix_spawnp(&pid,av[0],NULL,NULL,av,environ);for(uint64_t i=0;i<argc;i++)free(av[i]);free(av);if(rc!=0)return -1;int st=0;if(waitpid(pid,&st,0)<0)return -1;return WIFEXITED(st)?(int64_t)WEXITSTATUS(st):-1;}\n")
  if has(g, BI_GETENV): w(g, "static const char *qq_getenv_raw(qqt_str s,uint64_t *ol){char *r=qq_cstr(s);const char *v=getenv(r);free(r);*ol=v?(uint64_t)strlen(v):0;return v;}\n")
  if has(g, BI_CLOCK_NS) || has(g, BI_TCP_CONN) || has(g, BI_POLL): w(g, "static uint64_t qq_clock_ns(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return(uint64_t)ts.tv_sec*1000000000ULL+(uint64_t)ts.tv_nsec;}\n")
+ if has(g, BI_UNIX_MS): w(g, "static int64_t qq_unix_ms(void){struct timespec ts;if(clock_gettime(CLOCK_REALTIME,&ts)!=0||ts.tv_sec<0)return -1;int64_t ms=ts.tv_nsec/1000000;if(ts.tv_sec>(INT64_MAX-ms)/1000)return -1;return(int64_t)ts.tv_sec*1000+ms;}\n")
  if has(g, BI_PUTS): w(g, "static inline void qq_puts(qqt_str s){if(s.len)fwrite(s.ptr,1,(size_t)s.len,stdout);fputc('\\n',stdout);}\n")
  if has(g, BI_EPUTS): w(g, "static inline void qq_eputs(qqt_str s){if(s.len)fwrite(s.ptr,1,(size_t)s.len,stderr);fputc('\\n',stderr);}\n")
  cgen_rt.emit_sync_net(g)
@@ -390,12 +391,7 @@ _emit_iimpls(g *CGen, r *reach.Reach):
   ii = sm.iimpls[i]
   all = true
   for j..ii.fids_n { if !r.fn_live[sm.tids[ii.fids_s + j]] { all = false; break } }
-  if !all: continue
-  w(g, "static const void * const qqiv_"); wu(g, i); w(g, "[] = { ")
-  if ii.fids_n == 0: w(g, "NULL")
-  else:
-   for j..ii.fids_n { if j > 0: w(g, ", "); w(g, "(const void*)qqf_"); wu(g, sm.tids[ii.fids_s + j]) }
-  w(g, " };\n")
+  if all: cbi.emit_itable(g, i, ii)
 
 _splice_clos_envs(g *CGen, btop uint):
  m = g.eb.len

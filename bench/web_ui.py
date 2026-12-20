@@ -16,6 +16,7 @@ def check_input(qq: Path, release: bool) -> None:
 show(s str) uses io: web.log(s)
 raw(p const *byte,n word) uses io: print_u(n as uint)
 main() uses io:
+ assert(946684800000 <= sys_unix_ms() < 4102444800000)
  e=web.node(web.body(),"input","q")
  web.on_text(e,show)
  web.on_input(e,raw)
@@ -28,6 +29,27 @@ main() uses io:
         env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_WEB_EVENTS="input:#q=AΩ🦊;input:#q=")
         p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
         assert p.returncode == 0 and p.stdout.splitlines() == ["AΩ🦊", "7", "AΩ🦊", "", "0", ""], (p.stdout, p.stderr)
+        if not release:
+            # The browser bindings use different host APIs from the Node runner.
+            subprocess.run([qq, "build", "-t", "web", "-o", tmp, app], cwd=ROOT, env=env, check=True, timeout=30)
+            js = (Path(tmp) / "qq_web.js").read_text() + """
+import assert from "node:assert/strict";
+let crypto, Date;
+const mem = new WebAssembly.Memory({initial: 1});
+const {env} = createWebImports({}, {mem});
+assert.equal(env.sys_random(0, 0), 0);
+for (crypto of [undefined, {}, {getRandomValues(){throw Error()}}])
+    assert.equal(env.sys_random(4, 1), -1);
+crypto = {getRandomValues(s){s.fill(42)}};
+assert.equal(env.sys_random(4, 1), 0);
+assert.equal(new Uint8Array(mem.buffer)[4], 42);
+assert.equal(env.sys_unix_ms(), -1n);
+for (const [t, result] of [[-2, -1n], [0, 0n], [1700000000123, 1700000000123n], [NaN, -1n], [2**53, -1n]]) {
+    Date = {now: () => t};
+    assert.equal(env.sys_unix_ms(), result);
+}
+"""
+            subprocess.run(["node", "--input-type=module"], input=js, text=True, check=True, timeout=30)
 
 
 def check(qq: Path, release: bool) -> None:

@@ -9,13 +9,28 @@ pub(super) struct BoundPlace {
 }
 
 impl Checker<'_> {
+    pub(super) fn local_root_vid(&self, arena: &Arena, mut id: ExprId, sc: &SCtx) -> Option<VarId> {
+        loop {
+            match arena.get_expr(id).0 {
+                Expr::Ident(n) => return self.is_local_expr(id).then(|| sc.lookup(n)).flatten(),
+                Expr::Field { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Struct(_))) => id = *base,
+                Expr::Index { base, .. } => {
+                    let bt = self.expr_ty[base.0 as usize];
+                    if bt != super::fx::NO_TY && (matches!(self.types.get(bt), Ty::Array { .. }) || self.vec_buf_elem(bt).is_some()) { id = *base; } else { return None; }
+                }
+                Expr::AddrOf(inner) | Expr::Cast { inner, .. } => id = *inner,
+                _ => return None,
+            }
+        }
+    }
+
     fn inline_record(&self, ty: TyId) -> bool {
         matches!(self.types.get(ty), Ty::Struct(s) if !self.types.structs[s.0 as usize].packed)
     }
 
     fn pointee_owner(&self, sc: &mut SCtx, name: &str) -> Option<VarId> {
         if sc.in_trust || sc.defer_base != 0 { return None; }
-        sc.auto.ptr_writes += 1;
+        sc.auto.proof_uses += 1;
         sc.auto.pointees.get(&sc.lookup(name)?).copied()
     }
 

@@ -1,8 +1,30 @@
-/// Write one structured event and read the JSON line back.
+/// Summarize std/log events with `qq run examples/logging.qq -- events.jsonl` or omit the path for a sample.
+import std/bufio
 import std/fs
-import std/json
 import std/log
+import std/serde
 import std/str
+
+// Level names borrow the line. Messages and tags can contain JSON escapes.
+struct Entry: ts uint, lvl str, msg str.Buf
+struct Counts: levels uint[4], invalid uint
+
+summarize(r *bufio.Reader) Counts!read uses io alloc:
+ c=Counts{}
+ line=str.buf_new()
+ while true:
+  line.clear()
+  got=r.read_line_into(&line) !toolong {
+   // The unread tail still belongs to the oversized record.
+   _=r.skip_until('\n')?
+   c.invalid++
+   continue
+  } !read: fail read
+  if !got: break
+  e=serde.from_json<Entry>(line.as_str()) !_ { c.invalid++; continue }
+  i=log.parse_level(e.lvl) ?? log.OFF
+  if i<c.levels.len: c.levels[i]++ else: c.invalid++
+ c
 
 _write(path str)!open uses io alloc:
  f=fs.create_excl(path)?
@@ -10,15 +32,48 @@ _write(path str)!open uses io alloc:
  e.ku("iters",42)
  e.ki("delta",-7)
  e.kb("ok",true)
- e.ks("tag","example")
+ e.ks("tag","job\t\"A\"")
  e.emit_fd(f.fd)
 
-test "structured JSON log":
+_sample_line() str.Buf!io|open|read uses io alloc:
  path=fs.temp_file_path("qq_log_")?
  p=path.as_str()
  _write(p)?
- defer: _=remove_file(p)
- data=fs.read_buf(p)?
+ defer: _=fs.remove(p)
+ fs.read_buf(p)?
+
+_counts() Counts!io|open|read uses io alloc:
+ if args_len()==2:
+  r=bufio.reader_file(fs.open(arg(1))?)
+  return summarize(&r)?
+ data=_sample_line()?
+ r=bufio.reader_str(data.as_str())
+ summarize(&r)?
+
+main() int uses io alloc:
+ if args_len()>2 { eputs("usage: logging [events.jsonl]"); return 2 }
+ c=_counts() !_ { eputs("logging: cannot read events"); return 1 }
+ out=str.buf_new()
+ for i,n in c.levels: out.push(f"{log.level_name(i)}={n} ")
+ out.push(f"invalid={c.invalid}")
+ puts(out.as_str())
+ 0
+
+struct Fields: iters uint, delta int, ok bool, tag str.Buf
+
+test "structured JSON log":
+ data=_sample_line()?
  s=data.as_str()
- assert(json.validate(s))
- assert(str.ends_with(s,",\"msg\":\"hello \\\"qq\\\"\",\"iters\":42,\"delta\":-7,\"ok\":true,\"tag\":\"example\"}\n"))
+ assert(str.ends_with(s,"}\n") && str.count(s,"\n")==1)
+ e=serde.from_json<Entry>(s)?
+ assert(e.lvl=="info" && e.msg.as_str()=="hello \"qq\"")
+ f=serde.from_json<Fields>(s)?
+ assert(f.iters==42 && f.delta==-7 && f.ok && f.tag.as_str()=="job\t\"A\"")
+
+test "recover after malformed records and count a complete final line":
+ data=str.buf_new()
+ data.push("{\"ts\":1,\"lvl\":\"warn\",\"msg\":\"a\"}\r\nbad\n{\"msg\":\n")
+ data.push("{\"ts\":2,\"lvl\":\"ERROR\",\"msg\":\"b\"}")
+ r=bufio.reader_str(data.as_str())
+ c=summarize(&r)?
+ assert(c.levels[log.WARN]==1 && c.levels[log.ERR]==1 && c.invalid==2)

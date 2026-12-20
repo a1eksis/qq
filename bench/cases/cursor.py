@@ -1,0 +1,164 @@
+"""Scalar cursor advances preserve the source. Its borrow remains live."""
+
+from . import ALL_RT_INTERP_PROFILES, Case
+
+_CURSOR = """struct Cursor: src str,pos uint
+Cursor.next() str:
+ t=src[pos..pos+1]
+ pos++
+ t
+"""
+
+_OWN = """struct Cursor: src str.Buf,pos uint
+Cursor.next() str:
+ t=src.as_str()[pos..pos+1]
+ pos++
+ t
+"""
+
+
+def _run(name, code):
+    return Case("cursor_view_" + name, "temporal", "run", "pass", code,
+                profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
+
+
+def _reject(name, body, owner="p", prefix=_CURSOR):
+    return Case("cursor_view_" + name, "temporal", "check", "err:E130",
+                prefix + "main() uses alloc:\n " + body + "\n",
+                must_contain=(f"use of 'a' invalidated by mutation of '{owner}'",), selfhost_strict=True)
+
+
+_INPUT = """import std/bytes
+payload(input const []byte) const []byte!short:
+ r=bytes.reader(input)
+ n=r.u8()?
+ r.take(n)?
+"""
+
+
+CASES = [
+    _run("return_input", _INPUT + r"""forward(input const []byte) str!short:
+ data=payload(input)?
+ data as str
+main():
+ p=forward("\x03abc") !_: { assert(false); return }
+ assert(p=="abc")
+"""),
+    _reject("return_growth", 'b=str.repeat("\\x01z",1); a=payload(b.as_str()) !_: return\n b.reserve(4096); _=a.len', "b", _INPUT),
+    *[
+        Case("cursor_view_escape_" + name, "temporal", "check", "err:E122",
+             _INPUT + "bad(src const []byte,flag bool) const []byte!short uses alloc:\n " + body + "\n",
+             selfhost_strict=True)
+        for name, body in (
+            ("local", "s byte[2]; r=bytes.reader(s); r.take(1)?"),
+            ("buffer", 'b=str.repeat("z",4); r=bytes.reader(b.as_str()); r.take(1)?'),
+            ("rebound", "s byte[2]; r=bytes.reader(src); r=bytes.reader(s); r.take(1)?"),
+            ("branch", "s byte[2]; r=bytes.reader(src)\n if flag: r=bytes.reader(s)\n r.take(1)?"),
+            ("wrapper", 'b=str.repeat("z",4); payload(b.as_str())?'),
+        )
+    ],
+    Case("cursor_view_escape_field", "temporal", "check", "err:E122", """struct Input: data const []byte
+Input.head() const []byte: data[..1]
+bad(source const []byte,flag bool) const []byte:
+ s byte[2]
+ r=Input{source}
+ if flag: r.data=s
+ r.head()
+""", selfhost_strict=True),
+    _run("borrowed", _CURSOR + """Cursor.skip_spaces():
+ if pos<src.len:
+  while pos<src.len&&src[pos]==' ': pos++
+read(input str):
+ p=Cursor{src=input}
+ a=p.next()
+ b=p.next()
+ c=a[..]
+ p.skip_spaces()
+ d=p.next()
+ assert(a=="q"&&b=="x"&&c=="q"&&d=="!"&&p.pos==5)
+main(): read("qx  !")
+"""),
+    _run("local", _CURSOR + """main() uses alloc:
+ buf=str.repeat("q-x",1)
+ p=Cursor{src=buf.as_str()}
+ a=p.next()
+ p.pos++
+ b=p.next()
+ assert(a=="q"&&b=="x")
+"""),
+    _run("bytes", """struct Cursor: src const []byte,pos uint
+Cursor.next() str:
+ t=self.src[self.pos..self.pos+1] as str
+ self.pos+=1
+ t
+main():
+ p=Cursor{src="qx"}
+ a=p.next()
+ b=p.next()
+ assert(a=="q"&&b=="x")
+"""),
+    _run("owned", _OWN + """main() uses alloc:
+ p=Cursor{src=str.repeat("qx",1)}
+ first=p.src.as_str()[..1]
+ a=p.next()
+ b=p.next()
+ assert(a=="q"&&b=="x"&&a==first)
+"""),
+    _run("frame", r"""import std/bytes
+parse(s const []byte) bool!short:
+ r=bytes.reader(s)
+ magic=r.take(2)?
+ n=r.u16_be()?
+ body=r.take(n)?
+ magic=="qq"&&body=="one"&&r.remaining()==0
+main():
+ ok=parse("qq\x00\x03one") !_: { assert(false); return }
+ assert(ok)
+ bad=false
+ _=parse("qq\x00\x04one") !short { bad=true }
+ assert(bad)
+"""),
+    _run("chained_builtin", """struct Cursor: src str,pos uint
+Cursor.take2() str!short:
+ p=pos
+ q=p+2
+ 2<=q<=src.len else short
+ pos=q
+ src[p..q]
+Cursor.bits() uint!short:
+ pos<src.len else short
+ v=bswap32(src[pos] as word) as uint
+ pos++
+ popcnt(v)
+read(s str) bool!short:
+ c=Cursor{src=s}
+ a=c.take2()?
+ b=c.bits()?
+ d=c.take2()?
+ a=="qq" && b==2 && d=="ok"
+main():
+ ok=read("qqAok") !_: { assert(false); return }
+ assert(ok)
+"""),
+    _run("handled", r"""import std/bytes
+decode(src str) bool:
+ r=bytes.reader(src)
+ a=r.take(2) !short: return false
+ n=r.u16_be() !_: return false
+ b=r.take(n) !short { return false }
+ a=="qq"&&b=="one"&&r.remaining()==0
+main():
+ assert(decode("qq\x00\x03one"))
+ assert(!decode("qq\x00\x04one"))
+"""),
+    _reject("builtin_mutation", 'p=Cursor{src="qx"}; a=p.next(); _=p.bits(); _=a.len',
+            prefix=_CURSOR + 'Cursor.reset() uint { src=""; 0 }\nCursor.bits() uint { pos++; popcnt(reset()) }\n'),
+    _reject("decode_growth", 'buf=str.repeat("qx",1); r=bytes.reader(buf.as_str()); a=r.take(1) !_: return\n buf.reserve(4096); _=a.len', "buf", "import std/bytes\n"),
+    _reject("conditional", 'p=Cursor{src="qx"}; a=p.next()[..]; p.reset(true); _=a.len',
+            prefix=_CURSOR + 'Cursor.reset(clear bool):\n if clear: src=""\n pos=0\n'),
+    _reject("source", 'p=Cursor{src="qx"}; a=p.next(); p.src="xy"; _=a.len'),
+    _reject("whole", 'p=Cursor{src="qx"}; a=p.next(); p=Cursor{src="xy"}; _=a.len'),
+    _reject("position", 'p=Cursor{src="qx"}; a=&p.pos; _=p.next(); _=*a'),
+    _reject("external_growth", 'buf=str.repeat("qx",1); p=Cursor{src=buf.as_str()}; a=p.next(); buf.reserve(4096); _=a.len', "buf"),
+    _reject("inline_growth", 'p=Cursor{src=str.repeat("qx",1)}; a=p.next(); p.src.reserve(4096); _=a.len', prefix=_OWN),
+]

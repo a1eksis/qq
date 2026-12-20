@@ -1,6 +1,6 @@
-/// Instanced-SDF GPU UI + Compile-Time Reflected `Ui.edit<T>` Demo & Benchmark.
-/// Verifies 64B `SdfRect` layout, zero steady-state allocs, synthetic pointer input,
-/// deterministic cross-backend CRC-32, and 10,000-widget layout latency (< 1 ms).
+/// Build a settings panel with `ui.edit<Settings>` and simulate pointer input.
+/// Check the 64-byte SdfRect layout, buffer reuse and the rendered image checksum.
+/// Report median times for laying out 10,000 buttons and rasterizing the panel.
 
 import std/gfx
 import std/ui
@@ -54,7 +54,7 @@ run_scenario() (word, uint, uint) uses alloc:
  // Frame 2 (warm, idle): record steady-state capacities & bounded arena usage
  _, _, _, _ = render_dashboard(&u, &cfg, ui.input_new())
  cap2 = u.rect_cap(); scap2 = u.scratch_cap(); a2 = u.arena_used(); n2 = u.rect_count()
- // Frame 3 (warm, hover Apply button): 0 steady-state heap growth
+ // Frame 3 (hover Apply button): the same buffer capacities should suffice
  _, _, _, _ = render_dashboard(&u, &cfg, ui.input_new(mx = ax, my = ay))
  assert(u.hot != 0 && u.rect_cap() == cap2 && u.scratch_cap() == scap2 && u.arena_used() == a2 && u.rect_count() == n2)
  // Frame 4-5: synthetic press + release on Apply button
@@ -96,7 +96,7 @@ _sort9(a []uint):
 
 bench_10k_layout() uint uses io alloc:
  u = ui.new(32768)
- // Warm-up frame so steady-state allocs == 0
+ // Fill the rectangle buffer before timing.
  u.begin_frame(ui.input_new(), 800, 600)
  for _..10000: _ = u.button("ok")
  u.end_frame()
@@ -130,7 +130,7 @@ bench_rast_320x240() uint uses io alloc:
 
 const GOLDEN_CRC word = 0x4ca56efd
 
-test "ui_demo reflected settings, interaction, zero-alloc steady state, golden crc":
+test "ui_demo reflected settings, interaction, buffer reuse, golden crc":
  crc, rects, a_used = run_scenario()
  assert(crc == GOLDEN_CRC && rects == 120 && a_used == 13)
 
@@ -138,10 +138,4 @@ main() uses io alloc:
  crc, rects, a_used = run_scenario()
  lay_ns = bench_10k_layout()
  rast_ns = bench_rast_320x240()
- out = str.buf_new()
- out.push("crc=0x"); out.push_uint_fmt(crc as uint, (1 << 8) | 8)
- out.push(" rects="); out.push_u64(rects)
- out.push(" arena="); out.push_u64(a_used)
- out.push(" layout_10k_us="); out.push_u64(lay_ns / 1000)
- out.push(" rast_320x240_us="); out.push_u64(rast_ns / 1000)
- io.println(out.as_str())
+ io.println(f"crc=0x{crc:08x} rects={rects} arena={a_used} layout_10k_us={lay_ns / 1000} rast_320x240_us={rast_ns / 1000}")

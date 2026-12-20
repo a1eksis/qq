@@ -30,7 +30,7 @@ Use Cargo and a Rust toolchain that supports edition 2024. Run the hello example
 cargo run --release --bin qqc -- run -t interp examples/hello.qq
 ```
 
-The program prints `hello from qq`. Save the first code block as `square.qq` and run `cargo run --release --bin qqc -- test square.qq` to check your first edit.
+The program prints `hello from qq`. For a worked example with inline tests, [reassemble a message from chunks and borrow its fields](examples/frames.qq). Run `cargo run --release --bin qqc -- test examples/frames.qq` to check your edits.
 
 On Apple Silicon macOS, [bootstrap the self-hosted compiler](CONTRIBUTING.md#build-and-test) for direct machine code, persistent queries and [JSON diagnostics](CONTRIBUTING.md#integrate-with-qq).
 

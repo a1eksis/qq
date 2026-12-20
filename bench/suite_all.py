@@ -11,13 +11,12 @@ import tempfile
 import time
 
 if __package__:
-    from .measure import ROOT, RUN_A64, bench, fmt_rss, host, peak_rss, require_tools, run
+    from .measure import BENCH_QQ, ROOT, RUN_A64, bench, fmt_rss, host, peak_rss, require_tools, run
 else:
-    from measure import ROOT, RUN_A64, bench, fmt_rss, host, peak_rss, require_tools, run
+    from measure import BENCH_QQ, ROOT, RUN_A64, bench, fmt_rss, host, peak_rss, require_tools, run
 
 SELFHOST = os.path.join(ROOT, "selfhost", "src", "main.qq")
 HELLO_QQ = os.path.join(ROOT, "examples", "hello.qq")
-BENCH_QQ = os.path.join(ROOT, "examples", "bench.qq")
 STD_DIR = os.path.join(ROOT, "std")
 
 CROSS_TARGETS = [
@@ -173,7 +172,7 @@ def run_cross(tmp, bins, runs, warmup):
     raw_bench = os.path.join(tmp, "raw_bench.qq")
     with open(raw_bench, "w") as f:
         f.write("main(n uint) uint:\n a=0\n for i..n: a^=i*0x9e3779b97f4a7c15\n a\n")
-    progs = [("hello.qq", HELLO_QQ, raw_hello), ("bench.qq", BENCH_QQ, raw_bench)]
+    progs = [("hello.qq", HELLO_QQ, raw_hello), (os.path.basename(BENCH_QQ), BENCH_QQ, raw_bench)]
     hdr = "| Program | Target | " + " | ".join(f"`{lbl}` ms | `{lbl}` B" for lbl, _ in bins) + " |"
     sep = "|---|---|" + "---:|---:|" * len(bins)
     print(hdr)

@@ -172,31 +172,31 @@ _f32_from_bits(u uint) f32:
  if exp32 == 0xff: return math.f64_from_bits(sign | 0x7ff0_0000_0000_0000 | (mant32 << 29)) as f32
  math.f64_from_bits(sign | ((exp32 + 896) << 52) | (mant32 << 29)) as f32
 
-_bin_put_u16(out *str.Buf, v uint) uses alloc { b byte[2] = [v as byte, (v >> 8) as byte]; out.push(b[..] as str) }
-_bin_put_u32(out *str.Buf, v uint) uses alloc { b byte[4] = [v as byte, (v >> 8) as byte, (v >> 16) as byte, (v >> 24) as byte]; out.push(b[..] as str) }
-_bin_put_u64(out *str.Buf, v uint) uses alloc { b byte[8] = [v as byte, (v >> 8) as byte, (v >> 16) as byte, (v >> 24) as byte, (v >> 32) as byte, (v >> 40) as byte, (v >> 48) as byte, (v >> 56) as byte]; out.push(b[..] as str) }
+_bin_put_u16(out *str.Buf, v uint) uses alloc { b byte[2] = [v as byte, (v >> 8) as byte]; out.push(b) }
+_bin_put_u32(out *str.Buf, v uint) uses alloc { b byte[4] = [v as byte, (v >> 8) as byte, (v >> 16) as byte, (v >> 24) as byte]; out.push(b) }
+_bin_put_u64(out *str.Buf, v uint) uses alloc { b byte[8] = [v as byte, (v >> 8) as byte, (v >> 16) as byte, (v >> 24) as byte, (v >> 32) as byte, (v >> 40) as byte, (v >> 48) as byte, (v >> 56) as byte]; out.push(b) }
 _bin_put_str(out *str.Buf, s str) uses alloc { _bin_put_u32(out, s.len); out.push(s) }
 
-_bin_get_u8(data []byte, pos *uint) uint!SerdeErr:
+_bin_get_u8(data const []byte, pos *uint) uint!SerdeErr:
  p = *pos; if p >= data.len: fail eof
  *pos = p + 1; data[p] as uint
 
-_bin_get_u16(data []byte, pos *uint) uint!SerdeErr:
+_bin_get_u16(data const []byte, pos *uint) uint!SerdeErr:
  p = *pos; if p > data.len || data.len - p < 2: fail eof
  *pos = p + 2; (data[p] as uint) | ((data[p + 1] as uint) << 8)
 
-_bin_get_u32(data []byte, pos *uint) uint!SerdeErr:
+_bin_get_u32(data const []byte, pos *uint) uint!SerdeErr:
  p = *pos; if p > data.len || data.len - p < 4: fail eof
  *pos = p + 4; (data[p] as uint) | ((data[p + 1] as uint) << 8) | ((data[p + 2] as uint) << 16) | ((data[p + 3] as uint) << 24)
 
-_bin_get_u64(data []byte, pos *uint) uint!SerdeErr:
+_bin_get_u64(data const []byte, pos *uint) uint!SerdeErr:
  p = *pos; if p > data.len || data.len - p < 8: fail eof
  *pos = p + 8
  lo = (data[p] as uint) | ((data[p + 1] as uint) << 8) | ((data[p + 2] as uint) << 16) | ((data[p + 3] as uint) << 24)
  hi = (data[p + 4] as uint) | ((data[p + 5] as uint) << 8) | ((data[p + 6] as uint) << 16) | ((data[p + 7] as uint) << 24)
  lo | (hi << 32)
 
-_bin_get_str(data []byte, pos *uint) str!SerdeErr:
+_bin_get_str(data const []byte, pos *uint) str!SerdeErr:
  n = _bin_get_u32(data, pos)?; p = *pos
  if p > data.len || data.len - p < n: fail eof
  *pos = p + n; s = data[p..p + n] as str
@@ -359,13 +359,13 @@ to_bin<T>(v const *T, out *str.Buf) uses alloc:
 /// Encodes `*v` in compact little-endian binary format into a new owning `str.Buf`.
 to_bin_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(if T.size > 64: T.size else: 64); to_bin<T>(v, &out); out }
 
-_from_bin_opt<U>(data []byte, pos *uint, dst *?U) !SerdeErr uses alloc:
+_from_bin_opt<U>(data const []byte, pos *uint, dst *?U) !SerdeErr uses alloc:
  tag = _bin_get_u8(data, pos)?
  if tag == 0 { *dst = none; return }
  if tag != 1: fail badbin
  x U; _from_bin_at<U>(data, pos, &x)?; *dst = x
 
-_from_bin_at<T>(data []byte, pos *uint, dst *T) !SerdeErr uses alloc:
+_from_bin_at<T>(data const []byte, pos *uint, dst *T) !SerdeErr uses alloc:
  if T.kind == "struct" && T.name == "Buf" && T.has_close { s = _bin_get_str(data, pos)?; dst.clear(); dst.push(s) }
  elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: _from_bin_at<f.type>(data, pos, f.ptr(dst))?
  elif T.kind == "array": for i..(*dst).len: _from_bin_at(data, pos, &(*dst)[i])?
@@ -386,13 +386,13 @@ _from_bin_at<T>(data []byte, pos *uint, dst *T) !SerdeErr uses alloc:
  else: fail badtype
 
 /// Decodes compact binary wire data into `*dst`, rejecting truncation or trailing bytes.
-from_bin_into<T>(data []byte, dst *T) !SerdeErr uses alloc:
+from_bin_into<T>(data const []byte, dst *T) !SerdeErr uses alloc:
  pos uint = 0
  _from_bin_at<T>(data, &pos, dst)?
  if pos != data.len: fail trailing
 
 /// Decodes compact binary wire data into a new `T`.
-from_bin<T>(data []byte) T!SerdeErr uses alloc { out T; from_bin_into<T>(data, &out)?; out }
+from_bin<T>(data const []byte) T!SerdeErr uses alloc { out T; from_bin_into<T>(data, &out)?; out }
 
 /// Compile-time reflected structural equality over structs, `str.Buf`, tuples, arrays, optionals, and scalars.
 eq<T>(a, b const *T) bool:
@@ -418,7 +418,7 @@ _err_code<T>(src str) uint uses alloc:
  _ = from_json<T>(src) catch { badjson: return 1, badtype: return 2, badnum: return 3, overflow: return 4, missing: return 5, trailing: return 6, baddepth: return 9, _: return 99 }
  0
 
-_bin_err<T>(data []byte) uint uses alloc:
+_bin_err<T>(data const []byte) uint uses alloc:
  _ = from_bin<T>(data) catch { badbin: return 7, eof: return 8, trailing: return 6, _: return 99 }
  0
 
@@ -435,7 +435,7 @@ test "serde json and binary roundtrip, nested structs, widths, adversarial":
  assert(patched.sub.port == 9000 && patched.sub.host == "api.local" && patched.sub.note.as_str() == "line1\n😀" && patched.opt == none && patched.s8 == -128 && !eq<_TRec>(&rec, &patched))
  // Binary roundtrip including extreme signed/unsigned widths, subnormal f32, negative zero f64.
  bb = to_bin_buf<_TRec>(&rec)
- bdec = from_bin<_TRec>(bb[..])!_: trap()
+ bdec = from_bin<_TRec>(bb.as_str())!_: trap()
  assert(eq<_TRec>(&rec, &bdec) && bdec.sub.note.as_str() == "hi \"qq\"\nπ😀")
  sub_f32 = _f32_from_bits(1); fb32 = to_bin_buf<f32>(&sub_f32)
  assert(_f32_to_bits(from_bin<f32>(fb32[..])!_: trap()) == 1)

@@ -24,11 +24,14 @@ pub(super) struct IfaceSummary {
     pub stores: Vec<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiverWrite { None, Scalar, Other }
+
 pub(super) struct SafetySummaries {
     pub owning: Vec<bool>,
     pub is_ar: Vec<bool>,
     pub has_ar: Vec<bool>,
-    pub fn_mutates_self: Vec<bool>,
+    pub receiver_write: Vec<ReceiverWrite>,
     pub fn_ret_borrows: Vec<u64>,
     pub fn_ret_arena: Vec<u64>,
     pub fn_stores_arg: Vec<Box<[u64]>>,
@@ -45,6 +48,8 @@ pub(super) struct SafetySummaries {
 }
 
 impl SafetySummaries {
+    pub(super) fn mutates_receiver(&self, fid: FnId) -> bool { self.receiver_write[fid.0 as usize] != ReceiverWrite::None }
+    pub(super) fn scalar_receiver(&self, fid: FnId) -> bool { self.receiver_write[fid.0 as usize] == ReceiverWrite::Scalar }
     #[inline] pub(super) fn must_close_slot(&self, fid: FnId, slot: usize) -> bool { slot < 64 && self.fn_must_close_arg[fid.0 as usize] & (1u64 << slot) != 0 }
     #[inline] pub(super) fn stores_into(&self, fid: FnId, dst: usize, src: usize) -> bool { dst >= 64 || src >= 64 || self.fn_stores_arg[fid.0 as usize].get(dst).is_some_and(|row| row & (1u64 << src) != 0) }
     #[inline] pub(super) fn stores_to_global(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_stores_global[fid.0 as usize] & (1u64 << slot)) != 0 }
@@ -341,7 +346,7 @@ impl Checker<'_> {
     }
 
     fn writes_receiver(sum: &SafetySummaries, func: FnId) -> bool {
-        sum.fn_mutates_self[func.0 as usize] || sum.mutates_slot(func, 0) || sum.closes_slot(func, 0)
+        sum.mutates_slot(func, 0) || sum.closes_slot(func, 0)
             || sum.stores_to_global(func, 0) || sum.fn_stores_arg[func.0 as usize].iter().skip(1).any(|row| row & 1 != 0)
     }
 

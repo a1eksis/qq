@@ -53,6 +53,14 @@ Asm.movn(rd, imm16, hw uint) uses alloc:
 Asm.movk(rd, imm16, hw uint) uses alloc:
  emit(0xf2800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31))
 
+/// Splits 64-bit constant `v` into two ARM64 logical immediates `(e1, e2)` whose bitwise OR is `v`, or `(NO, NO)`.
+split_log2(v uint) (uint, uint):
+ b = v & 0xff
+ if b > 0 && b < 255 && v == b * 0x0101010101010101 { lo = b & (0 - b); r1 = b & ~(b + lo); r2 = b ^ r1; if r1 != 0 && r2 != 0 { e1 = encode_logical_imm(r1 * 0x0101010101010101); if e1 != ast.NO { e2 = encode_logical_imm(r2 * 0x0101010101010101); if e2 != ast.NO: return (e1, e2) } } }
+ lo = v & (0 - v); r1 = v & ~(v + lo); r2 = v ^ r1
+ if r1 != 0 && r2 != 0 { e1 = encode_logical_imm(r1); if e1 != ast.NO { e2 = encode_logical_imm(r2); if e2 != ast.NO: return (e1, e2) } }
+ (ast.NO, ast.NO)
+
 Asm.mov_imm64(rd, v uint) uses alloc:
  if v <= 0xffff { movz(rd, v, 0); return }
  if v >= 0xffffffffffff0000 { movn(rd, (~v) & 0xffff, 0); return }
@@ -62,6 +70,7 @@ Asm.mov_imm64(rd, v uint) uses alloc:
  for i..4:
   if c[i] == 0: nz++
   elif c[i] == 0xffff: nf++
+ if (rd & 31) != 31 && nz < 2 && nf < 2 { e1, e2 = split_log2(v); if e1 != ast.NO { log_imm(0xb2000000, rd, 31, e1); log_imm(0xb2000000, rd, rd, e2); return } }
  use_n = nf > nz
  skip = if use_n: 0xffff else: 0
  first = true

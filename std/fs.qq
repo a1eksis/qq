@@ -91,27 +91,31 @@ size(path str) uint!io uses io:
  f=_open_mode(path,0,0) !open: fail io
  f.size()?
 
+/// Reads a file or pipe into reusable storage. Replaces the contents, leaving it empty on error.
+read_into(path str,out *str.Buf)!open|read uses io alloc:
+ out.clear()
+ f=open(path)?
+ if out.cap==0:
+  sz=file_size(f.fd as uint)
+  if sz>0: out.reserve(sz as uint+1)
+ while true:
+  if out.len<out.cap:
+   // File.read checks the returned count before we expose the initialized prefix.
+   trust:
+    n=f.read(out.ptr[out.len..out.cap]) !read { out.clear(); fail read }
+    if n==0: return
+    out.len+=n
+  else:
+   // Probe EOF without growing a full buffer or allocating for an empty file.
+   tmp byte[4096]
+   n=f.read(tmp[..]) !read { out.clear(); fail read }
+   if n==0: return
+   out.push(tmp[..n] as str)
+
 /// Streams an entire file (or pipe) into an owned `str.Buf`.
 read_buf(path str) str.Buf!open|read uses io alloc:
- f=_open_mode(path,0,0)?
- sz=file_size(f.fd as uint)
- b=if sz>0: str.buf_with_cap(sz as uint+1) else: str.buf_new()
- if sz>0:
-  while true:
-   if b.cap==b.len: b.reserve(4096)
-   want=b.cap-b.len
-   r=trust:
-    n=read_fd(f.fd as uint,(b.ptr as uint+b.len) as *byte,want)
-    if n>0&&(n as uint)<=want: b.len+=n as uint
-    n
-   r>=0&&(r as uint)<=want else read
-   if r==0: break
-  return b
- tmp byte[4096]
- while true:
-  r=f.read(tmp[..])?
-  if r==0: break
-  b.push(tmp[..r] as str)
+ b=str.buf_new()
+ read_into(path,&b)?
  b
 
 _split_nul(raw str) vec.Vec<str> uses alloc:
@@ -371,10 +375,11 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  // Atomic replace + write_atomic_ex (custom mode/exec + dir/missing-parent rejection) + create_excl.
  write_atomic(p,"atomic-v2")?
  dup_ex=false; ex=create_excl(p) !open { dup_ex=true; File{fd=-1} }; assert(dup_ex)
- b2=read_buf(p)?
- assert(b2.as_str()=="atomic-v2")
+ b2=str.buf_with_cap(9)
+ read_into(p,&b2)?
+ assert(b2.as_str()=="atomic-v2"&&b2.cap==9)
  write_atomic_ex(p,"atomic-v3",0o644,true)?
- b3=read_buf(p)?; assert(b3.as_str()=="atomic-v3")
+ read_into(p,&b2)?; assert(b2.as_str()=="atomic-v3"&&b2.cap==9)
  wa_dir=false; write_atomic(td.as_str(),"x") !io { wa_dir=true } !_ { assert(false) }; assert(wa_dir)
  wa_mp=str.buf_new(); _push_join(&wa_mp,td.as_str(),"no_such_dir/f.txt")
  wa_no=false; write_atomic(wa_mp.as_str(),"x") !open { wa_no=true } !_ { assert(false) }; assert(wa_no)
@@ -404,16 +409,22 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  er=read_all(ef.as_str())?
  assert(er=="")
  free(er.ptr as *byte)
+ read_into(ef.as_str(),&b2)?; assert(b2.len==0&&b2.cap==9)
  eb=read_buf(ef.as_str())?; assert(eb.len==0)
  remove(ef.as_str())?
  // Edge cases: read_lines, NUL-byte rejection, mkdir_all(""/"/"/file/trailing-slash), empty & missing walk_dir/list_dir, bad copy_file.
  lf=str.buf_new(); _push_join(&lf,td.as_str(),"lines.txt")
  write_all(lf.as_str(),"one\r\ntwo\nthree\r")?
+ read_into(lf.as_str(),&b2)?
+ assert(b2.as_str()=="one\r\ntwo\nthree\r")
  ls=read_lines(lf.as_str())?
  assert(ls.items.len==3&&ls.items[0]=="one"&&ls.items[1]=="two"&&ls.items[2]=="three\r")
  write_all(lf.as_str(),"")?; ls0=read_lines(lf.as_str())?; assert(ls0.items.len==0)
  nul_p=str.buf_new(); nul_p.push(lf.as_str()); nul_p.push_byte(0); nul_p.push("x"); np=nul_p.as_str()
  assert(!exists(np)&&!is_file(np)&&path_kind(np)==PK_MISSING)
+ failed=false
+ read_into(np,&b2) !open { failed=true }
+ assert(failed&&b2.len==0)
  n1=false; nf=open(np) !open { n1=true; File{fd=-1} }; assert(n1)
  n2=false; write_all(np,"x") !open { n2=true } !_ { assert(false) }; assert(n2)
  n3=false; remove_all(np) !io { n3=true }; assert(n3&&is_file(lf.as_str()))

@@ -1,9 +1,10 @@
 /// Memory-safety analysis driver: E122, E123, E130, E131, E132, E133, E134, E135, and frame-size E117.
 
 import ast.*; import safety_borrow.*; import safety_state.*
-check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false) uses alloc mem io:
+check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*Vec<ownership.Flow> = none) uses alloc mem io:
  sm=fc.sm; has_chan=safety_util.init_ty_flags(sm)
  sum=safety_sum.compute_summaries_cg(sm,&fc.cg_head,&fc.cg_edges)
+ if out=flows: ownership.capture(&sum,out)
  sp=pool.pool_new(); sc=new_sctx(fc,&sum,&sp); st=state_new(0)
  for gi..(if globals: sm.globals.len else: 0):
   g = sm.globals[gi]
@@ -55,7 +56,7 @@ safety_place(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  if k == EK_IDENT:
   _=safety_expr.safety_expr(sc, id, st, drop_live.DEST_READ)
   ei = &sm.einfo[id]
-  if ei.rk == tys.RK_LOCAL { if sc.dl.pointees.len>0 { _=sc.dl.pointees.remove(ei.r1) }; return true }
+  if ei.rk == tys.RK_LOCAL { safety_split.address(sc,ei.r1,ei.ty); return true }
   if ei.rk == tys.RK_WITH_FIELD: return ei.r1 < sc.with_has.len && sc.with_has[ei.r1] != 0 && sc.with_roots[ei.r1].is_local_esc
   return false
  ea = ex.a
@@ -73,16 +74,19 @@ safety_place(sc *SCtx, id uint, st *State) bool uses alloc mem io:
    r = local_root_vid(sm, ea)
    be = e || (!sm.is_ptr(bt) && r != NO && r < sc.is_param.len && sc.is_param[r] == 0)
   else: be = safety_place(sc, ea, st)
-  check_index_arg(sc, ea, eb, st); return be
+  _=check_index_arg(sc, ea, eb, st); return be
  _=safety_expr.safety_expr(sc, id, st, drop_live.DEST_READ)
  true
 
-check_index_arg(sc *SCtx, base, idx uint, st *State) uses alloc mem io:
- ik = sc.sm.ctx.exprs[idx].kind; if ik <= EK_NONE: return
- if ik == EK_IDENT { _=safety_expr.safety_expr(sc, idx, st, drop_live.DEST_READ); return }
- m=sc.idx_own.len; safety_index.reserve_index(sc,st,base,base)
- _=safety_expr.safety_expr(sc, idx, st, drop_live.DEST_READ)
- sc.idx_own.len = m
+check_index_arg(sc *SCtx, base, idx uint, st *State) bool uses alloc mem io:
+ ik=sc.sm.ctx.exprs[idx].kind
+ if ik<=EK_NONE: return false
+ if ik==EK_IDENT: return safety_expr.safety_expr(sc,idx,st,drop_live.DEST_READ)
+ m=sc.idx_own.len
+ safety_index.reserve_index(sc,st,base,base)
+ esc=safety_expr.safety_expr(sc,idx,st,drop_live.DEST_READ)
+ sc.idx_own.len=m
+ esc
 
 consume_place(sc *SCtx, id uint, st *State) uses alloc mem io:
  sm = sc.sm; ex = &sm.ctx.exprs[id]; k = ex.kind; ei = &sm.einfo[id]; rk = ei.rk; fi = ex.file; ln = ex.line; col = ex.col

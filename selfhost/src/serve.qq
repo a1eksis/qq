@@ -27,6 +27,7 @@ struct Session:
  sm tys.Sema
  plan query_cache.Plan
  graph impact.Graph
+ flows Vec<ownership.Flow>
  watch Watch
  vpool VerifyPool
  std_index find.Index
@@ -43,18 +44,6 @@ Watch.clear() uses alloc:
 Watch.close() uses alloc:
  req_files.close(); dirs.close(); wp.close()
 
-// Read through EOF even after matching the last byte, including exact chunk multiples.
-_file_same(path,src str,scratch bytes) bool uses io:
- if !fs.is_file(path): return false
- f=fs.open(path) !_: return false
- pos=0
- while true:
-  got=f.read(scratch) !_: return false
-  if got==0: break
-  if got>src.len-pos || (scratch[..got] as str)!=src[pos..pos+got]: return false
-  pos+=got
- pos==src.len
-
 // Let workers cover files while the main thread resolves directories and the manifest.
 VerifyPool.check_files(scratch bytes) bool uses io mem sync:
  fs=files
@@ -63,7 +52,7 @@ VerifyPool.check_files(scratch bytes) bool uses io mem sync:
   i=cursor; cursor++
   mutex_unlock(mu)
   if i>=fs.len: break
-  if !_file_same(fs[i].path,fs[i].src,scratch): return false
+  if !file_same(fs[i].path,fs[i].src,scratch): return false
  true
 
 _vp_worker(arg uint) uses io mem sync:
@@ -188,7 +177,7 @@ Watch.same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool) bool uses allo
 
 _files_same(loaded const *Vec<File>,scratch bytes) bool uses io:
  for f in *loaded:
-  if !_file_same(f.path,f.src,scratch[..]): return false
+  if !file_same(f.path,f.src,scratch[..]): return false
  true
 
 Session._clear_caches() uses alloc:
@@ -199,7 +188,7 @@ Session.close() uses alloc mem sync:
  vpool.close()
  watch.close(); drop_val(&std_index)
  plan.close()
- drop_val(&graph)
+ drop_val(&graph); flows.close()
  close_checked(&sm)
  check_out.close(); safety_out.close(); cost_out.close(); sig.close(); x_buf.close()
  x_map.close(); x_vals.close(); x_pool.close()
@@ -235,7 +224,7 @@ Session.same_roots(files *Vec<str>,sp *pool.Pool) bool uses alloc mem io:
  scratch byte[_VERIFY_BYTES]
  for i..files.len:
   path=pool.norm_path(sp,files[i])
-  if path!=ctx.files[i].path || !_file_same(path,ctx.files[i].src,scratch[..]): return false
+  if path!=ctx.files[i].path || !file_same(path,ctx.files[i].src,scratch[..]): return false
  true
 
 Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io sync:
@@ -244,19 +233,18 @@ Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io
  if roots && (valid || files.len<=plan.edges.len) && same_roots(files,sp): return true
  if !roots && valid && plan.edges.len>0 && plan.edges.len==ctx.files.len && watch.same(ctx,files,sp,&vpool): return true
  if typed:
-  graph.clear()
+  graph.clear(); flows.clear()
   ctx.original_calls.clear()
   _clear_checker(&sm)
   plan.rewind(ctx,plan.edges.len)
   typed=false
  watch.clear()
- use edits=vec.new<load.Edit>()
  if roots || plan.edges.len==0: plan.rewind(ctx,0)
  elif !valid: plan.rewind(ctx,plan.edges.len)
  ctx.quiet=true
  if roots: valid=parse_files_only(ctx,files)
  else:
-  valid=load.load_plan(ctx,files,edits.as_slice(),&plan)
+  valid=load.load_plan(ctx,files,[],&plan)
   if valid && plan.edges.len==ctx.files.len:
    watch.capture(ctx,files,sp)
    if !plan.changed: return true
@@ -279,7 +267,7 @@ Session._begin_typed() uses alloc mem io:
  if typed: _swap_defaults(ctx,false)
  else:
   ctx.parsed_exprs=ctx.exprs.len
-  chk.check_into(&sm,true,false,false,0)
+  chk.check_into(&sm,true,false,false,0,&flows)
   ctx.parsed_exprs=0
   typed=true
 
@@ -347,7 +335,7 @@ Session._find(line str,pos *uint,sp *pool.Pool,out *Buf) uses alloc mem io sync:
 Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc mem io sync:
  pos=0; op=_word(line,&pos)
  if op=="find" { _find(line,&pos,sp,out); return false }
- named=op in "x","refs","impact"
+ named=op in "x","refs","impact","ownership"
  name=if named: _word(line,&pos) else: ""
  opt=_word(line,&pos)
  cap=0; bad=false; tests=false; count=false
@@ -362,7 +350,7 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
    opt=_word(line,&pos)
  elif opt.len>0: bad=true
  if bad || (!named && !(op in "c","s","safety","cost")) || (named && (name.len==0 || name[0]=='-')):
-  _error(out,"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | find TERMS...")
+  _error(out,"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | ownership Name | find TERMS...")
   return false
  msg=resolve_inputs(sp,files)
  if msg.len>0 { _error(out,msg); return false }
@@ -392,11 +380,20 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
    else { _error(out,"invalid UTF-8 result"); return true }
   out.push(sig.as_str())
   return true
- xk_s=if op=="refs": pool.join3(sp,"refs ",name,if count: " --count" else: "") else: pool.join3(sp,name,":",pool.fmt_u(sp,cap))
+ xk_s=""
+ if op=="x": xk_s=pool.join3(sp,name,":",pool.fmt_u(sp,cap))
+ elif count: xk_s=pool.join3(sp,"refs ",name," --count")
+ else: xk_s=pool.join3(sp,op," ",name)
  if idx=x_map.get(xk_s):
   out.push(x_vals[idx])
   return true
- if op=="refs":
+ if op=="ownership":
+  if !typed { _begin_typed(); _swap_defaults(ctx,true) }
+  if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out,false)
+  else:
+   err=ownership.report(&sm,&flows,name,true,out)
+   if err.len>0: query_error_json(name,err,out)
+ elif op=="refs":
   out.push("{\"ok\":true,\"out\":")
   refs.format_refs(ctx,name,count,true,out)
   out.push("}\n")

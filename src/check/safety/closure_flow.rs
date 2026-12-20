@@ -67,8 +67,11 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn safety_lambda(&mut self, id: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         let Some(ExprRes::Closure { thunk, captures }) = self.expr_res.get(&id).cloned() else { return false };
-        for (cn, _, is_s) in &captures {
-            if !is_s && let Some(v) = sc.lookup(cn) {
+        for (ci, (cn, outer, is_s)) in captures.iter().enumerate() {
+            if !is_s && outer.is_none() && let Some(v) = sc.lookup(cn) {
+                // Captures share the local's address, including callbacks created before a split.
+                let ty = self.fn_captures.get(&thunk).and_then(|c| c.get(ci)).map_or(NO_TY, |x| x.1);
+                self.take_local_address(sc, v, ty);
                 if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("closure captures closed/freed variable '{cn}'")); }
                 else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("closure captures moved owning value '{cn}'")); }
                 else if let Some(&(own, mutation)) = st.invalidated.get(&v) {

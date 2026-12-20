@@ -9,12 +9,11 @@ import subprocess
 import tempfile
 
 if __package__:
-    from .measure import ROOT, RUN_A64, bench, host, peak_rss, require_tools, run
+    from .measure import BENCH_QQ, ROOT, RUN_A64, bench, host, peak_rss, require_tools, run
 else:
-    from measure import ROOT, RUN_A64, bench, host, peak_rss, require_tools, run
+    from measure import BENCH_QQ, ROOT, RUN_A64, bench, host, peak_rss, require_tools, run
 
 QQC = os.environ.get("QQ_BIN", os.path.join(ROOT, "target", "release", "qqc"))
-BENCH_QQ = os.path.join(ROOT, "examples", "bench.qq")
 
 HELLO = {
     "qq": 'main() uses io:\n puts("hello")\n',
@@ -22,7 +21,7 @@ HELLO = {
     "rs": 'fn main() {\n    println!("hello");\n}\n',
 }
 
-# Small compile-time counterparts to examples/bench.qq (~13 LOC).
+# Compile the same integer mix in C and Rust.
 BENCH_SMALL_C = """\
 #include <inttypes.h>
 #include <stdint.h>

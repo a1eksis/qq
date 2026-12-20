@@ -408,38 +408,38 @@ check_const_ref(fc *chk.FnCtx, id, tmi uint, nm str, cid, ein, mode, fi, ln, col
 _lookup_untyped(fc *chk.FnCtx, eid uint, out_mod *uint) uint uses alloc mem io:
  sm = fc.sm
  if sm.const_map.len == 0: return NO
- ex = sm.ctx.exprs[eid]; kb byte[128]
- if ex.kind == EK_IDENT:
-  if fc.lookup(ex.s) != NO || (fc.cap_n > 0 && closure.lookup_capture(fc, ex.s) != NO) || cexpr.find_with_field(fc, ex.s) != NO || (fc.recv < RECV_ENUM && sm.field_idx(fc.recv, ex.s) != NO): return NO
-  lk = key_mi_buf(kb, fc.module, ex.s, &sm.ctx.sp)
-  if sm.glob_map.has(lk): return NO
-  if cid = sm.const_map.get(lk):
-   if sm.consts[cid].untyped { *out_mod = fc.module; return cid }
-   return NO
-  if sm.const_arr_map.has(lk): return NO
-  itmi = imports.resolve_imported(sm, fc.module, ex.s, imports.PK_VALUE, 0, 0, 0, false)
-  if itmi >= imports.IMP_AMBIG: return NO
-  ik = key_mi_buf(kb, itmi, ex.s, &sm.ctx.sp)
-  if sm.glob_map.has(ik): return NO
-  if cid = sm.const_map.get(ik):
-   if sm.consts[cid].untyped { *out_mod = itmi; return cid }
+ k=sm.ctx.exprs[eid].kind; name=sm.ctx.exprs[eid].s
+ mi=fc.module
+ if k==EK_IDENT:
+  if fc.lookup(name)!=NO || (fc.cap_n>0 && closure.lookup_capture(fc,name)!=NO) || cexpr.find_with_field(fc,name)!=NO: return NO
+  if fc.recv<RECV_ENUM && sm.field_idx(fc.recv,name)!=NO: return NO
+ elif k==EK_FIELD:
+  mi=cexpr.as_mod_prefix(fc,sm.ctx.exprs[eid].a)
+  if mi==NO: return NO
+ else: return NO
+ kb byte[128]
+ lk=key_mi_buf(kb,mi,name,&sm.ctx.sp)
+ if sm.glob_map.has(lk): return NO
+ if cid=sm.const_map.get(lk):
+  if sm.consts[cid].untyped { *out_mod=mi; return cid }
   return NO
- if ex.kind == EK_FIELD:
-  tmi = cexpr.as_mod_prefix(fc, ex.a)
-  if tmi == NO: return NO
-  mk = key_mi_buf(kb, tmi, ex.s, &sm.ctx.sp)
-  if sm.glob_map.has(mk): return NO
-  if cid = sm.const_map.get(mk):
-   if sm.consts[cid].untyped { *out_mod = tmi; return cid }
+ if k==EK_FIELD || sm.const_arr_map.has(lk): return NO
+ mi=imports.resolve_imported(sm,fc.module,name,imports.PK_VALUE,0,0,0,false)
+ if mi>=imports.IMP_AMBIG: return NO
+ ik=key_mi_buf(kb,mi,name,&sm.ctx.sp)
+ if sm.glob_map.has(ik): return NO
+ if cid=sm.const_map.get(ik):
+  if sm.consts[cid].untyped { *out_mod=mi; return cid }
  NO
+
+untyped_id(fc *chk.FnCtx,id uint) uint uses alloc mem io { mi=NO; _lookup_untyped(fc,id,&mi) }
 
 try_neg_untyped(fc *chk.FnCtx, inner, ein, mode, fi, ln, col uint) uint uses alloc mem io:
  sm = fc.sm
- if ein == NO || !sm.is_int(ein): return NO
+ if ein != NO && !sm.is_int(ein): return NO
  tmi = NO; cid = _lookup_untyped(fc, inner, &tmi)
  if cid == NO: return NO
  ci = sm.consts[cid]
- if !sm.is_signed(ein) && !ci.is_neg: return NO
  iex = sm.ctx.exprs[inner]
  mono.check_priv(sm, fc.module, tmi, iex.s, iex.file, iex.line, iex.col, fc.report)
  nneg = ci.mag != 0 && !ci.is_neg; def_ty = if nneg || ci.mag == 0: T_I64 else: T_U64
@@ -462,6 +462,7 @@ rank(fc *chk.FnCtx,id uint) uint uses alloc mem io:
   if bk==EK_FLOAT: return FLOAT
   if bk==EK_INT || _lookup_untyped(fc,x,&mi)!=NO: return NEG
   return FIXED
+ if k!=EK_IDENT && k!=EK_FIELD: return FIXED
  cid=_lookup_untyped(fc,id,&mi)
  if cid==NO: FIXED elif fc.sm.consts[cid].is_neg: NEG else: POS
 

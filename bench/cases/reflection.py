@@ -50,11 +50,19 @@ probe(v Info) uint:
  0
 main(): assert(probe(Info{"x"})==1&&probe(Info{""})==9)
 """),
-    _check("ordinary_range", "err:E116", """const X byte=1
+    _run("ordinary_widen", """const X byte=1
 struct Info: name str
 probe(v Info) uint:
  if v.name=="": return 9
  if X>256: return 1
+ 0
+main(): assert(probe(Info{"x"})==0&&probe(Info{""})==9&&256>X&&X<256)
+"""),
+    _check("ordinary_range", "err:E116", """const X byte=1
+struct Info: name str
+probe(v Info) uint:
+ if v.name=="": return 9
+ if X+256>0: return 1
  0
 """),
     _run("prune", """const I="int"

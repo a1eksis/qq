@@ -34,13 +34,25 @@ default_hdr_out(sp *Pool, lib_out str) str uses alloc mem:
  join2(sp, lib_out, ".h")
 
 _is_c_kw(s str) bool:
- s in "auto","break","case","char","const","continue","default","do","double","else","enum","extern","float","for","goto","if","inline","int","long","register","restrict","return","short","signed","sizeof","static","struct","switch","typedef","union","unsigned","void","volatile","while","bool","true","false","class","namespace","template","typename","virtual","private","public","protected","new","delete","operator","this","throw","try","catch","nullptr"
+ if s in "auto","break","case","char","const","continue","default","do","double","else","enum","extern","float","for","goto","if","inline","int","long","register","restrict","return","short","signed","sizeof","static","struct","switch","typedef","union","unsigned","void","volatile","while": return true
+ if s in "_Alignas","_Alignof","_Atomic","_Bool","_Complex","_Generic","_Imaginary","_Noreturn","_Static_assert","_Thread_local": return true
+ if s in "alignas","alignof","and","and_eq","asm","bitand","bitor","bool","catch","char8_t","char16_t","char32_t","class","compl","concept","const_cast","consteval","constexpr","constinit","co_await","co_return","co_yield","decltype","delete","dynamic_cast","explicit","export","false","friend","mutable","namespace","new","noexcept","not","not_eq","nullptr","operator","or","or_eq","private","protected","public","reinterpret_cast","requires","static_assert","static_cast","template","this","thread_local","throw","true","try","typeid","typename","using","virtual","wchar_t","xor","xor_eq": return true
+ false
+
+_is_c_reserved(s str) bool:
+ if s.len >= 2 && s[0] == '_' && (s[1] == '_' || (s[1] >= 'A' && s[1] <= 'Z')): return true
+ if s in "FILE","EOF","NULL","errno","stdin","stdout","stderr","printf","fprintf","sprintf","snprintf","scanf","puts","putchar","fopen","fclose","fread","fwrite","malloc","calloc","realloc","free","exit","abort","atexit","atoi","atol","strtol": return true
+ if s in "memcpy","memmove","memset","memcmp","strlen","strcmp","strncmp","strcpy","strncpy","open","close","read","write","lseek","pipe","dup","dup2","fork","execve","stat","unlink","link","chmod","kill","signal","raise","sleep","usleep","time","clock","rand","srand": return true
+ if s in "abs","labs","div","ldiv","sin","cos","tan","sqrt","pow","exp","log","floor","ceil","fabs","send","recv","socket","bind","listen","accept","connect","poll","select","index","rindex","y0","y1","j0","j1": return true
+ s in "NAN","INFINITY","HUGE_VAL","bool","true","false","size_t","ssize_t","ptrdiff_t","intptr_t","uintptr_t","int8_t","uint8_t","int16_t","uint16_t","int32_t","uint32_t","int64_t","uint64_t","offsetof"
+
+_is_c_bad(s str) bool: _is_c_kw(s) || _is_c_reserved(s)
 
 _is_reserved_ty(s str) bool:
  s == "qq_str" || s == "qq_bytes" || str.starts_with(s, "qq_slice_") || str.starts_with(s, "qq_cslice_") || str.starts_with(s, "qqt_") || str.starts_with(s, "qqs_") || str.starts_with(s, "qqsl_") || str.starts_with(s, "qqa_") || str.starts_with(s, "qqo_") || str.starts_with(s, "qqe_") || str.starts_with(s, "qqf_") || str.starts_with(s, "qqg_") || str.starts_with(s, "qqr_")
 
 _c_param(sp *Pool, s str, idx uint) str uses alloc mem:
- if s.len == 0 || _is_c_kw(s) || str.starts_with(s, "__qq"): join_u(sp, "p", idx) else: s
+ if s.len == 0 || _is_c_bad(s) || str.starts_with(s, "__qq") || str.starts_with(s, "qqp_"): join_u(sp, "qqp_", idx) else: s
 
 _ok_ty(c *_PlanCtx, tid uint, allow_void, allow_arr, in_slice bool, depth uint) bool uses alloc mem:
  if tid == NO || tid >= c.sm.tys.len: return false
@@ -70,7 +82,7 @@ _ok_struct(c *_PlanCtx, sid, depth uint) bool uses alloc mem:
  if st == 3: return false
  if st == 1: return true
  si = c.sm.structs[sid]
- if si.is_mono || si.size == 0 || si.f_n == 0 || str.starts_with(si.name, "__tup$") || is_priv(si.name) || _is_c_kw(si.name) || _is_reserved_ty(si.name):
+ if si.is_mono || si.size == 0 || si.f_n == 0 || str.starts_with(si.name, "__tup$") || is_priv(si.name) || _is_c_bad(si.name) || _is_reserved_ty(si.name):
   c.s_st[sid] = 3; return false
  if drop_plan.explicit_close_recv(c.sm, sid):
   c.s_st[sid] = 3; return false
@@ -78,7 +90,7 @@ _ok_struct(c *_PlanCtx, sid, depth uint) bool uses alloc mem:
  ok = true
  for i..si.f_n:
   f = c.sm.sfields[si.f_s + i]
-  if f.name.len == 0 || _is_c_kw(f.name) || c.sm.ty_size(f.ty) == 0 || !_ok_ty(c, f.ty, false, true, false, depth + 1):
+  if f.name.len == 0 || _is_c_bad(f.name) || c.sm.ty_size(f.ty) == 0 || !_ok_ty(c, f.ty, false, true, false, depth + 1):
    ok = false; break
  if !ok { c.s_st[sid] = 3; return false }
  c.s_st[sid] = if depth == 0: 2 else: 0
@@ -157,7 +169,7 @@ build_plan(sm *Sema) AbiPlan uses alloc mem:
  }
  for fid..sm.fns.len:
   f = sm.fns[fid]
-  if f.module != 0 || f.is_priv || is_priv(f.name) || f.recv != NO || f.is_mono || f.is_test || f.fallible || f.decl == 0 || f.name == "main" || _is_c_kw(f.name):
+  if f.module != 0 || f.is_priv || is_priv(f.name) || f.recv != NO || f.is_mono || f.is_test || f.fallible || f.decl == 0 || f.name == "main" || _is_c_bad(f.name) || _is_reserved_ty(f.name):
    continue
   if !_ok_ty(&c, f.ret, true, false, false, 0): continue
   ok = true

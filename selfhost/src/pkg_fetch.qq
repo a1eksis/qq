@@ -14,9 +14,9 @@ is_http_plain(u str) bool:
 
 file_url_path(sp *Pool, u str) str uses alloc mem:
  if str.starts_with(u, "file://localhost/"):
-  return join2(sp, "/", u[17..u.len])
+  return join2(sp, "/", u[17..])
  if str.starts_with(u, "file://"):
-  return sp.dup(u[7..u.len])
+  return sp.dup(u[7..])
  ""
 
 validate_git_url(url str, allow_file bool, err *str) int uses mem:
@@ -28,8 +28,8 @@ validate_git_url(url str, allow_file bool, err *str) int uses mem:
  if str.starts_with(url, "https://") || str.starts_with(url, "ssh://"):
   return 0
  if str.starts_with(url, "git@"):
-  rest = url[4..url.len]
-  host = if sl = str.index_of_byte(rest, '/'): rest[0..sl] else: rest
+  rest = url[4..]
+  host = if sl = str.index_of_byte(rest, '/'): rest[..sl] else: rest
   if host.len == 0 || str.contains(host, "::") { *err = "bad_git_url"; return -1 }
   return 0
  if str.starts_with(url, "file://"):
@@ -58,7 +58,7 @@ _read_capped(path str, max_bytes uint, read_err str, big_err str, out *Buf, err 
   if r == 0: break
   n = r as uint
   if n > max_bytes - out.len { _=close_fd(fd as uint); *err = big_err; return false }
-  out.push(tmp[0..n] as str)
+  out.push(tmp[..n])
  _=close_fd(fd as uint)
  true
 
@@ -108,7 +108,7 @@ _ensure_parents(sp *Pool, root str, rel str, include_last bool, err *str) str us
   seg = rel[st..i]
   if i < rel.len: i++
   if seg.len == 0 || seg == ".": continue
-  more = has_rel_seg(rel[i..rel.len])
+  more = has_rel_seg(rel[i..])
   cur = join_raw(sp, cur, seg)
   if more || include_last:
    k = fs.path_kind(cur)
@@ -191,14 +191,14 @@ _file_under_reg(sp *Pool, reg_dir str, fp str, err *str) str uses io alloc mem:
  fn_ = norm_path(sp, fp)
  base = ""; rel = ""
  if rn.len > 0 && fn_.len > rn.len && str.starts_with(fn_, rn) && fn_[rn.len] == '/':
-  base = reg_dir; rel = fn_[rn.len + 1..fn_.len]
+  base = reg_dir; rel = fn_[rn.len + 1..]
  else:
   rc_r = fs.real_path(reg_dir) !_: ""
   fc_r = if fs.path_kind(fp) == fs.PK_FILE: fs.real_path(fp) !_: "" else: ""
   if rc_r.len > 0 && fc_r.len > 0:
    rc = pkg_manifest.strip_trail_slash(rc_r)
    if fc_r.len > rc.len && str.starts_with(fc_r, rc) && fc_r[rc.len] == '/':
-    base = sp.dup(rc); rel = sp.dup(fc_r[rc.len + 1..fc_r.len])
+    base = sp.dup(rc); rel = sp.dup(fc_r[rc.len + 1..])
   if (rc_r.ptr as uint) != 0: free(rc_r.ptr as *byte)
   if (fc_r.ptr as uint) != 0: free(fc_r.ptr as *byte)
  if rel.len == 0 { *err = "url_outside_reg"; return "" }
@@ -210,13 +210,13 @@ materialize_source(sp *Pool, base str, src str, exp_sha str, tmp_out *str, err *
  reg_dir = file_url_path(sp, base)
  if str.starts_with(src, "dir:"):
   if reg_dir.len == 0 { *err = "dir_needs_file_reg"; return "" }
-  return require_under(sp, reg_dir, src[4..src.len], true, err)
+  return require_under(sp, reg_dir, src[4..], true, err)
  td = make_unique_dir(sp, os.temp_dir(), "qq_tar", err)
  if td.len == 0: return ""
  *tmp_out = td
  arc = ""
  if str.starts_with(src, "url:") || is_https(src) || is_http_plain(src):
-  u = if str.starts_with(src, "url:"): src[4..src.len] else: src
+  u = if str.starts_with(src, "url:"): src[4..] else: src
   if is_http_plain(u) { *err = "insecure_http"; return "" }
   if reg_dir.len == 0 && !is_https(u) { *err = "remote_url_denied"; return "" }
   fp = file_url_path(sp, u)
@@ -228,7 +228,7 @@ materialize_source(sp *Pool, base str, src str, exp_sha str, tmp_out *str, err *
    if !_curl_download(u, dst, "67108864", err): return ""
    arc = dst
  elif str.starts_with(src, "tar:") || str.ends_with(src, ".tar.gz") || str.ends_with(src, ".tgz"):
-  rel = if str.starts_with(src, "tar:"): src[4..src.len] else: src
+  rel = if str.starts_with(src, "tar:"): src[4..] else: src
   if !is_safe_rel_path(rel) || !has_rel_seg(rel) { *err = "unsafe_path"; return "" }
   if reg_dir.len > 0:
    arc = require_under(sp, reg_dir, rel, false, err)

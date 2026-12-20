@@ -11,16 +11,14 @@ _can_write(fp str) bool uses io:
  true
 
 _replace(fp,expected,data str) bool:
- if !_can_write(fp): return false
- raw=fs.read_all(fp) !_: return false
- same=raw==expected; pkg_cache.free_str(raw)
- if !same: return false
+ scratch byte[4096]
+ if !_can_write(fp)||!cli_aux.file_same(fp,expected,scratch[..]): return false
  fs.write_atomic(fp,data) !_: return false
  true
 
 // Return the failed edit index, or edits.len on success.
 // Roll back earlier writes only if their contents still match our proposals.
-publish(edits []load.Edit) uint uses alloc mem io:
+publish(edits const []load.Edit) uint uses alloc mem io:
  for i..edits.len:
   e=&edits[i]
   if _replace(e.path.as_str(),e.before.as_str(),e.after.as_str()): continue
@@ -58,12 +56,12 @@ _collect(ctx const *Ctx,fi uint,li const *sigs.LineIdx,marks *Vec<Insert>) uint:
  if marks.len>1: marks.sort_by(|a,b| if a.at==b.at: (b.kind as int)-(a.kind as int) else: (a.at as int)-(b.at as int))
  n
 
-_append(sb *Buf,ctx const *Ctx,v []Insert):
- for i..v.len:
-  k=v[i].kind; d=&ctx.diags[v[i].diag]
+_append(sb *Buf,ctx const *Ctx,v const []Insert):
+ for i,mark in v:
+  k=mark.kind; d=&ctx.diags[mark.diag]
   if k==FX_ADD_TRY:
    raw=ctx.files[d.file].src; p=d.fix_at
-   if v[i].at!=p: sb.push_byte('(')
+   if mark.at!=p: sb.push_byte('(')
    else:
     sb.push_byte('?')
     if p<raw.len&&raw[p]=='[': sb.push_byte(')')
@@ -76,7 +74,7 @@ _append(sb *Buf,ctx const *Ctx,v []Insert):
   sb.push(d.fix_arg)
 
 // Emit non-overlapping byte insertions in descending order for direct replay.
-_preview(sb *Buf,ctx const *Ctx,fp str,v []Insert):
+_preview(sb *Buf,ctx const *Ctx,fp str,v const []Insert):
  use ins=str.buf_new()
  end=v.len
  while end>0:
@@ -118,7 +116,7 @@ apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_
   use marks=vec.new<Insert>()
   fe=_collect(ctx,fi,&li,&marks)
   if fe>0:
-   wok=true; v=marks.as_slice()
+   wok=true; v=marks[..]
    if dry_run&&as_json: _preview(preview,ctx,fp,v)
    else:
     use ob=str.buf_with_cap(if dry_run: 128 else: raw.len+fe*4)
@@ -149,7 +147,7 @@ apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_
 
 _fix_str(sb *Buf, kind uint, arg str):
  sb.push(",\"fix\":\"")
- sb.push(if kind == FX_ADD_EFF || kind == FX_MORE_EFF: "add_eff:" elif kind == FX_ADD_ERR: "add_err:" else: "add_try:")
+ sb.push(if (kind in FX_ADD_EFF,FX_MORE_EFF): "add_eff:" elif kind==FX_ADD_ERR: "add_err:" elif kind==FX_ADD_VIEW: "add_view:" else: "add_try:")
  sigs.push_json_esc(sb, arg); sb.push_byte('"')
 
 _diagnostic(ctx const *Ctx,d Diag,sb *Buf) uses alloc:

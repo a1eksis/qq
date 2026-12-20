@@ -2,18 +2,17 @@ mod fix;
 mod loader;
 mod peer_refs;
 mod project;
+mod query;
 mod test;
 
 use crate::backend::{Target, c11};
-use crate::check::CheckOpts;
 use crate::interp;
 use crate::mir::MirProgram;
-use crate::span::{DiagBag, SourceMap, json_esc};
+use crate::span::json_esc;
 use crate::types::FnId;
 pub use loader::{load_and_check, load_and_check_opts_std};
-use loader::{CompileOpts, Timings, compile_mir, finish_run, load_and_check_timed, resolve_input_files};
-use std::env;
-use std::fs;
+use loader::{CompileOpts, Timings, compile_mir, finish_run, resolve_input_files};
+use std::{env, fs};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{self, Command};
@@ -52,14 +51,14 @@ fn dispatch(stdout: &mut Output) -> i32 {
     match args[0].as_str() {
         "-V" | "--version" | "version" => { stdout.print(format_args!("qq {VERSION}\n")); 0 }
         "init" => project::cmd_init(&args[1..], stdout),
-        "check" => cmd_check(&args[1..], stdout),
-        "sigs" => cmd_sigs(&args[1..], stdout),
+        "check" => query::cmd_check(&args[1..], stdout),
+        "sigs" => query::cmd_sigs(&args[1..], stdout),
         "ir" => cmd_ir(&args[1..], stdout),
         "build" | "run" if has_delegated_target(&args[1..]) => delegate_selfhost(&args),
         "build" => cmd_build(&args[1..], stdout),
         "run" => cmd_run(&args[1..], stdout),
         "test" => test::cmd_test(&args[1..], stdout),
-        "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find"
+        "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "ownership"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
         | "fmt" | "doc" | "lsp" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
@@ -110,15 +109,21 @@ fn delegate_riscv_builds() {
     }
 }
 
-fn delegate_selfhost(args: &[String]) -> i32 {
-    let mut cands = Vec::with_capacity(4);
-    let self_canon = env::current_exe().ok().and_then(|e| fs::canonicalize(e).ok());
-    if let Some(d) = self_canon.as_deref().and_then(std::path::Path::parent) {
-        for rel in ["../../bin/qq", "../../../bin/qq", "../bin/qq", "bin/qq"] { cands.push(d.join(rel)); }
+fn selfhost_exe() -> Option<PathBuf> {
+    let seed = env::current_exe().and_then(fs::canonicalize).ok()?;
+    let dir = seed.parent()?;
+    for rel in ["../../bin/qq", "../../../bin/qq", "../bin/qq", "bin/qq"] {
+        let mut cand = dir.join(rel);
+        cand.set_extension(env::consts::EXE_EXTENSION);
+        if cand.is_file() && fs::canonicalize(&cand).is_ok_and(|p| p != seed) {
+            return Some(cand);
+        }
     }
-    for cand in cands {
-        if !cand.is_file() { continue; }
-        if let (Some(sc), Ok(cc)) = (&self_canon, fs::canonicalize(&cand)) && *sc == cc { continue; }
+    None
+}
+
+fn delegate_selfhost(args: &[String]) -> i32 {
+    if let Some(cand) = selfhost_exe() {
         return Command::new(&cand).args(args).status().map_or_else(
             |e| { eprintln!("qq (stage0 seed): failed to exec {}: {e}", cand.display()); 1 },
             |st| st.code().unwrap_or(1),
@@ -141,6 +146,7 @@ fn print_usage() {
            qq sym <Name> [--dense] [--json] [files...]\n  \
            qq refs <Name> [--json] [files...]\n  \
            qq impact <Name> [--tests] [--count] [--json] [files...]\n  \
+           qq ownership <Name> [--json] [files...]\n  \
            qq context <Name> [--json] [files...]\n  \
            qq find [--json] <terms...> (via bin/qq)\n  \
            qq std [module]\n  \
@@ -252,171 +258,6 @@ fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Res
 
 fn write_file(path: &PathBuf, data: &[u8], cmd: &str) -> i32 {
     fs::write(path, data).map_or_else(|e| { eprintln!("qqc {cmd}: write {}: {e}", path.display()); 1 }, |()| 0)
-}
-
-fn print_json_err(stdout: &mut Output, sm: &SourceMap, diags: &DiagBag) {
-    let mut out = String::from(r#"{"ok":false"#);
-    diags.append_json_groups(sm, &mut out);
-    stdout.print(format_args!("{out}}}\n"));
-}
-
-fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
-    let mut usage = |msg: &str| {
-        if args.iter().any(|a| a == "--json" || a == "--jsonl") {
-            let (mut sm, mut diags) = (SourceMap::new(), DiagBag::default());
-            loader::input_error(&mut sm, &mut diags, msg);
-            if args.iter().any(|a| a == "--jsonl") && !args.iter().any(|a| a == "--json") {
-                stdout.print(format_args!("{}", diags.render_json(&sm)));
-            } else {
-                print_json_err(stdout, &sm, &diags);
-            }
-        } else {
-            eprintln!("{msg}");
-        }
-        2
-    };
-    let (mut json, mut jsonl, mut compact) = (false, false, false);
-    let (mut fix, mut show_t, mut warn_leaks, mut freestanding) = (false, false, false, false);
-    let (mut stack_limit, mut files, mut i) = (None, Vec::new(), 0);
-    let mut batch = fix::Batch::default();
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json = true,
-            "--jsonl" => jsonl = true,
-            "--compact" | "-c" => compact = true,
-            "--fix" => fix = true,
-            "--dry-run" => batch.dry_run = true,
-            "--atomic" => batch.atomic = true,
-            "--warn-leaks" => warn_leaks = true,
-            "--freestanding" => freestanding = true,
-            "--stack-limit" => match parse_stack_limit(args, &mut i, "check") {
-                Ok(n) => stack_limit = Some(n),
-                Err(e) => return usage(&e),
-            },
-            "--timings" => show_t = true,
-            s if s.starts_with('-') => return usage(&format!("qq check: unknown flag '{s}'")),
-            _ => files.push(PathBuf::from(&args[i])),
-        }
-        i += 1;
-    }
-    if json && jsonl {
-        return usage("qq check: choose either --json or --jsonl");
-    }
-    if batch.atomic && (!fix || batch.dry_run) {
-        return usage("qq check: --atomic requires --fix without --dry-run");
-    }
-    let manifest = files.is_empty();
-    let files = match resolve_input_files(&files) { Ok(f) => f, Err(e) => return usage(&format!("qq check: {e}")) };
-    let opts = CheckOpts { warn_leaks, freestanding, stack_limit };
-    let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
-    let mut tm = Timings::default();
-    let (ok, sm, diags) = loop {
-        let (ok, mut sm, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl) {
-            Ok((s, _, d)) => (true, s, d),
-            Err((s, d)) => (false, s, d),
-        };
-        if fix && passes < 8 && !aborted {
-            let n = fix::apply_fixes(&sm, &diags, &files, manifest, &mut batch, json || jsonl);
-            total_fixed += n;
-            if n > 0 && !batch.dry_run { passes += 1; continue; }
-        }
-        if !ok && !batch.edits.is_empty() {
-            // Report against the actual source after discarding staged byte offsets.
-            batch.edits.clear();
-            total_fixed = 0;
-            aborted = true;
-            continue;
-        }
-        if ok {
-            let failed = if aborted { Some(files[0].as_path()) } else { batch.publish().err() };
-            if let Some(path) = failed {
-                // No staged line or warning belongs in an output failure.
-                let file = sm.add(path.display().to_string(), None, String::new());
-                diags.items.clear();
-                diags.error("E001", crate::span::Span::new(file, 0, 0), "fix aborted: source changed or output failed");
-                total_fixed = 0;
-                break (false, sm, diags);
-            }
-        }
-        break (ok, sm, diags);
-    };
-    if json || jsonl {
-        use std::fmt::Write;
-        if show_t { tm.print_json("check"); }
-        let mut out = if json { format!("{{\"ok\":{ok}") } else { diags.render_json(&sm) };
-        if json { diags.append_json_groups(&sm, &mut out); }
-        if total_fixed > 0 {
-            out.push(if json { ',' } else { '{' });
-            let _ = write!(out, "\"fixed\":{total_fixed}");
-            if batch.dry_run { let _ = write!(out, ",\"edits\":[{}]", batch.preview); }
-        }
-        if json || total_fixed > 0 { out.push_str("}\n"); }
-        stdout.print(format_args!("{out}"));
-    } else {
-        if show_t { tm.print("check"); }
-        if !diags.items.is_empty() {
-            if compact { stdout.print(format_args!("{}", render_compact(&sm, &diags))); }
-            else { eprint!("{}", diags.render_human(&sm)); }
-        }
-        if total_fixed > 0 {
-            let verb = if batch.dry_run { "would apply" } else { "applied" };
-            eprintln!("qq check --fix: {verb} {total_fixed} fix(es)");
-        }
-    }
-    i32::from(!ok)
-}
-
-fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
-    let (mut json, mut no_deps, mut layout, mut lines) = (false, false, false, false);
-    let mut files = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "--json" => json = true,
-            "--no-deps" => no_deps = true,
-            "--layout" => layout = true,
-            "--lines" => lines = true,
-            s if s.starts_with('-') => { eprintln!("qq sigs: unknown flag '{s}'"); return 2; }
-            _ => files.push(PathBuf::from(a)),
-        }
-    }
-    let files = match resolve_input_files(&files) {
-        Ok(f) => f,
-        Err(e) => {
-            let msg = format!("qq sigs: {e}");
-            if json { let (mut sm, mut d) = (SourceMap::new(), DiagBag::default()); loader::input_error(&mut sm, &mut d, msg); print_json_err(stdout, &sm, &d); }
-            else { eprintln!("{msg}"); }
-            return 2;
-        }
-    };
-    match load_and_check_timed(&files, CheckOpts::default(), None, &[], json) {
-        Ok((sm, checked, _)) => {
-            let only_modules = if no_deps {
-                let wants: std::collections::HashSet<_> = files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
-                Some(checked.program.modules.iter().enumerate().filter_map(|(i, m)| {
-                    let mp = sm.get(m.file).path.as_ref().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
-                    mp.is_some_and(|p| wants.contains(&p)).then_some(i)
-                }).collect())
-            } else { None };
-            let opts = crate::check::SigsOpts { only_modules, layout, lines };
-            stdout.print(format_args!("{}", if json { checked.format_sigs_json_opts(&opts) } else { checked.format_sigs_opts(&opts, Some(&sm)) }));
-            0
-        }
-        Err((sm, diags)) => {
-            if json { print_json_err(stdout, &sm, &diags); } else { eprint!("{}", diags.render_human(&sm)); }
-            1
-        }
-    }
-}
-
-fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for d in &diags.items {
-        let sf = sm.get(d.span.file);
-        let (l, c) = sf.line_byte_col(d.span.start);
-        let _ = writeln!(out, "{}:{l}:{c} {} {}", sf.name, d.code, d.msg);
-    }
-    out
 }
 
 fn cmd_ir(args: &[String], stdout: &mut Output) -> i32 {

@@ -69,13 +69,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn try_neg_untyped(&mut self, arena: &Arena, ctx: &FnCtx, inner: ExprId, exp_in: Option<TyId>, mode: u8, span: Span) -> Option<TyId> {
+        if exp_in.is_some_and(|t| !self.types.is_int(t)) { return None; }
         let (tmi, name, ex) = self.lookup_untyped_expr(arena, ctx, inner)?;
-        let et = exp_in.filter(|&t| self.types.is_int(t) && (self.types.is_signed(t) || ex.neg))?;
-        let name = name.to_string();
-        self.check_privacy(ctx.module, tmi, &name, arena.get_expr(inner).1, ctx.report);
+        self.check_privacy(ctx.module, tmi, name, arena.get_expr(inner).1, ctx.report);
         let nex = ex.neg();
         let def_ty = if nex.neg || ex.mag == 0 { self.types.i64_ } else { self.types.u64_ };
-        let ty = self.resolve_exact_int(ctx, nex, def_ty, (Some(et), mode), span, &name);
+        let ty = self.resolve_exact_int(ctx, nex, def_ty, (exp_in, mode), span, name);
         self.expr_ty[inner.0 as usize] = ty;
         if ctx.report { self.expr_res.insert(inner, ExprRes::Const(ex.raw())); }
         Some(ty)
@@ -126,6 +125,33 @@ impl Checker<'_> {
         }
     }
 
+    fn comparison_int(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Option<ExactInt> {
+        let (lit, minus) = match arena.get_expr(id).0 {
+            Expr::Unary { op: UnOp::Neg, inner } => (*inner, true),
+            _ => (id, false),
+        };
+        let n = match arena.get_expr(lit).0 {
+            Expr::Int(v) => ExactInt::u64(*v),
+            _ => self.lookup_untyped_expr(arena, ctx, lit)?.2,
+        };
+        Some(if minus { n.neg() } else { n })
+    }
+
+    // A literal can widen beyond its peer in comparisons. In a chain, keep
+    // small nonnegative values narrow enough to widen on either adjacent edge.
+    fn cmp_goal(&self, arena: &Arena, ctx: &FnCtx, id: ExprId, ty: TyId, chain: bool) -> TyId {
+        let Ty::Int { bits, signed } = *self.types.get(ty) else { return ty };
+        if !chain && (bits == 64 || !matches!(arena.get_expr(id).0, Expr::Int(_) | Expr::Unary { .. })) { return ty; }
+        let Some(n) = self.comparison_int(arena, ctx, id) else { return ty };
+        if chain && n.fits(32, false) {
+            let small = if n.mag <= 255 { self.types.u8_ } else if n.mag <= 65535 { self.types.u16_ } else { self.types.u32_ };
+            if !signed || self.types.can_widen(small, ty) { return small; }
+        }
+        if n.fits(bits, signed) || !chain && !n.fits(64, signed || n.neg) { ty }
+        else if n.neg || signed && n.fits(64, true) { self.types.i64_ }
+        else { self.types.u64_ }
+    }
+
     pub(super) fn check_comparisons(&mut self, arena: &Arena, ctx: &mut FnCtx, ids: impl Iterator<Item=ExprId> + Clone, member: bool) -> TyId {
         let Some(head) = ids.clone().next() else { return self.types.bool_ };
         let mut best = head;
@@ -135,27 +161,89 @@ impl Checker<'_> {
             if r > rank { rank = r; best = id; }
             if rank == Rank::Fixed { break; }
         }
+        if member && rank == Rank::Negative { best = head; }
         // A generic list item still takes its hint from the tested value.
-        let hint = (member && best != head).then(|| self.check_expr(arena, ctx, head, None));
-        let mut ty = self.check_expr_inner(arena, ctx, best, hint, MODE_CMP);
-        let mut optional = self.types.is_opt(ty) || hint.is_some_and(|t| self.types.is_opt(t));
-        let use_head = hint.is_some() && !self.types.is_float(ty);
-        if let Some(t) = hint && use_head {
-            if !optional { self.check_float_pair(ctx, t, ty, arena.get_expr(best).1); }
-            ty = t;
-        }
+        let hint = (member && best != head && rank == Rank::Fixed).then(|| self.check_expr(arena, ctx, head, None));
+        let anchor = (!member && rank <= Rank::Negative).then_some(if rank == Rank::Negative { self.types.i64_ } else { self.types.u64_ });
+        let goal = anchor.map(|t| self.cmp_goal(arena, ctx, best, t, true)).or(hint);
+        let peer = self.check_expr_inner(arena, ctx, best, goal, MODE_CMP);
+        let mut optional = self.types.is_opt(peer) || hint.is_some_and(|t| self.types.is_opt(t));
+        // A singleton takes its peer's context as in ==. A list must not narrow 300 in b,u to byte.
+        let keep = hint.filter(|_| !(self.types.is_float(peer) || self.types.is_int(peer) && ids.clone().count() == 2));
+        let skip = if keep.is_some() { head } else { best };
+        let ty = keep.unwrap_or(peer);
+        // An untyped head in 0..=INT64_MAX works with signed and unsigned list items.
+        let both = member && (keep.is_some() || rank <= Rank::Negative) && self.types.is_int(ty)
+            && self.comparison_int(arena, ctx, head).is_some_and(|n| !n.neg && n.fits(64, true));
+        let mut previous = None;
         for id in ids {
-            if id == best || (use_head && id == head) { continue; }
-            let vt = self.check_expr_inner(arena, ctx, id, Some(ty), MODE_CMP);
+            let vt = if id == skip { ty } else if id == best { peer }
+                else if both && self.rank(arena, ctx, id) <= Rank::Negative { self.check_expr(arena, ctx, id, None) }
+                else {
+                    let goal = self.cmp_goal(arena, ctx, id, anchor.unwrap_or(ty), !member);
+                    self.check_expr_inner(arena, ctx, id, Some(goal), MODE_CMP)
+                };
             let span = arena.get_expr(id).1;
             optional |= self.types.is_opt(vt);
-            if !member { self.check_cmp_signs(ctx, ty, vt, span); }
-            if !optional { self.check_float_pair(ctx, ty, vt, span); }
+            if !member {
+                if let Some(p) = previous { self.check_cmp_signs(ctx, p, vt, span); }
+                previous = Some(vt);
+            } else if !both { self.check_cmp_signs(ctx, ty, vt, span); }
+            if id == skip { continue; }
+            if !optional { self.check_cmp_pair(ctx, ty, vt, span, member, None); }
         }
         if ctx.report && optional {
             self.diags.error("E116", arena.get_expr(head).1, "optional comparison requires '== none' or '!= none'");
         }
         self.types.bool_
+    }
+
+    // Do not introduce a borrow across an effectful operand. Plan both sides before emitting either edit.
+    fn fix_views(&mut self, arena: &Arena, args: [(ExprId, TyId); 2], msg: &str) -> bool {
+        let mut edits = [None; 2];
+        for (i, (id, ty)) in args.into_iter().enumerate() {
+            let (expr, span) = arena.get_expr(id);
+            if !matches!(self.types.get(ty), Ty::Struct(s) if self.is_str_buf(*s)) {
+                if !matches!(expr, Expr::Ident(_) | Expr::Str(_)) || !self.types.is_slice_like(ty)
+                    || self.types.elem_ty(ty) != Some(self.types.u8_) { return false; }
+                continue;
+            }
+            let Expr::Ident(name) = expr else { return false };
+            if !matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) { return false; }
+            let Some(f) = self.sm.files.get(span.file.0 as usize) else { return false };
+            if f.src.get(span.start as usize..span.end as usize) != Some(name) { return false; }
+            edits[i] = Some(span);
+        }
+        for at in edits.into_iter().flatten() {
+            super::sigs::emit_insert(self.sm, self.diags, "E116", at, msg.into(), at.end, ".as_str()");
+        }
+        true
+    }
+
+    // Only binary equality and membership lower byte views to content comparisons.
+    fn check_cmp_pair(&mut self, ctx: &FnCtx, a: TyId, b: TyId, span: Span, equality: bool, pair: Option<(&Arena, ExprId, ExprId)>) {
+        if !ctx.report || a == self.types.error || b == self.types.error { return; }
+        let buf = |t| matches!(self.types.get(t), Ty::Struct(s) if self.is_str_buf(*s));
+        let (av, bv) = (self.types.is_slice_like(a), self.types.is_slice_like(b));
+        let msg = if buf(a) || buf(b) {
+            let msg = "cannot compare 'str.Buf' directly, use '.as_str()'";
+            if equality && let Some((arena, l, r)) = pair && self.fix_views(arena, [(l, a), (r, b)], msg) { return; }
+            msg
+        } else if !av && !bv {
+            // Integer signs are checked on each adjacent pair. Aggregate addresses are never values to compare.
+            if self.types.is_int(a) && self.types.is_int(b) { return; }
+            if self.types.is_float(a) || self.types.is_float(b) { return self.check_float_pair(ctx, a, b, span); }
+            if !self.types.is_scalar(a) || !self.types.is_scalar(b) {
+                "cannot compare aggregates, compare fields or elements or match variants"
+            } else if a == self.types.void || b == self.types.void || !(self.types.can_widen(a, b) || self.types.can_widen(b, a)) {
+                "comparison requires compatible scalar values"
+            } else { return }
+        } else if (av && self.types.elem_ty(a) != Some(self.types.u8_)) || (bv && self.types.elem_ty(b) != Some(self.types.u8_)) {
+            "cannot compare non-byte slices, compare lengths and elements explicitly"
+        } else if !av || !bv { "byte comparison requires 'str', 'bytes' or '[]byte' on both sides" }
+        else if !equality { "byte views support binary '==', '!=' and 'in', use '&&' for separate comparisons" }
+        else { return };
+        self.diags.error("E116", span, msg);
     }
 
     fn check_float_pair(&mut self, ctx: &FnCtx, a: TyId, b: TyId, span: Span) {
@@ -183,17 +271,18 @@ impl Checker<'_> {
         // A bounded result can fit a narrower destination than either input.
         let peer = if matches!(op, BinOp::And | BinOp::Shr | BinOp::Rem) { super::expr::MODE_PEER } else { peer };
         let is_cmp = op.is_cmp();
-        let arith_exp = (!is_cmp).then_some(exp_in).flatten().filter(|&t| self.types.is_int(t) || self.types.is_float(t));
-        let (lt, rt) = if arith_exp.is_none_or(|t| self.types.is_float(t))
-            && let rank = self.rank(arena, ctx, lhs)
-            && rank != Rank::Fixed && rank < self.rank(arena, ctx, rhs)
-        {
-            let rt = self.check_expr_inner(arena, ctx, rhs, arith_exp, peer);
-            (self.check_expr_inner(arena, ctx, lhs, Some(rt), MODE_CMP), rt)
-        } else {
-            let lt = self.check_expr_inner(arena, ctx, lhs, arith_exp, peer);
-            (lt, self.check_expr_inner(arena, ctx, rhs, Some(lt), MODE_CMP))
-        };
+        let mut arith_exp = (!is_cmp).then_some(exp_in).flatten().filter(|&t| self.types.is_int(t) || self.types.is_float(t));
+        let a = if arith_exp.is_none_or(|t| self.types.is_float(t)) { self.rank(arena, ctx, lhs) } else { Rank::Fixed };
+        let b = if a == Rank::Fixed { a } else { self.rank(arena, ctx, rhs) };
+        if is_cmp && a <= Rank::Negative && b <= Rank::Negative {
+            let neg = |r, id| r == Rank::Negative && self.comparison_int(arena, ctx, id).is_some_and(|n| n.neg);
+            arith_exp = Some(if neg(a, lhs) || neg(b, rhs) { self.types.i64_ } else { self.types.u64_ });
+        }
+        let (first, second) = if a < b { (rhs, lhs) } else { (lhs, rhs) };
+        let ft = self.check_expr_inner(arena, ctx, first, arith_exp, peer);
+        let exp = if is_cmp { self.cmp_goal(arena, ctx, second, ft, false) } else { ft };
+        let st = self.check_expr_inner(arena, ctx, second, Some(exp), MODE_CMP);
+        let (lt, rt) = if a < b { (st, ft) } else { (ft, st) };
         if is_cmp && (self.types.is_opt(lt) || self.types.is_opt(rt)) {
             let literal = matches!(arena.get_expr(lhs).0, Expr::None) || matches!(arena.get_expr(rhs).0, Expr::None);
             if ctx.report && lt != self.types.error && rt != self.types.error && !(literal && lt == rt && matches!(op, BinOp::Eq | BinOp::Ne)) {
@@ -204,15 +293,26 @@ impl Checker<'_> {
             return self.types.bool_;
         }
         let (lp, rp) = (matches!(self.types.get(lt), Ty::Ptr { .. }), matches!(self.types.get(rt), Ty::Ptr { .. }));
-        if lp || rp {
+        if !is_cmp && (lp || rp) {
             if matches!(op, BinOp::Add | BinOp::Sub) {
-                if ctx.report && op == BinOp::Add && lp && rp { self.diags.error("E116", span, "cannot add two pointers"); }
                 ctx.used_effects = ctx.used_effects.union(Effects::MEM);
-            } else if ctx.report && matches!(op, BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr) {
-                self.diags.error("E116", span, "invalid binary operator on pointer type");
+                if op == BinOp::Sub && lp && rp { return self.types.i64_; }
+                if lp && self.types.is_int(rt) { return lt; }
+                if op == BinOp::Add && rp && self.types.is_int(lt) { return rt; }
             }
+            if ctx.report && lt != self.types.error && rt != self.types.error {
+                let msg = match op {
+                    BinOp::Add if lp && rp => "cannot add two pointers",
+                    BinOp::Sub if !lp => "cannot subtract a pointer from a non-pointer",
+                    BinOp::Add | BinOp::Sub => "pointer offset requires an integer",
+                    _ => "invalid binary operator on pointer type",
+                };
+                self.diags.error("E116", span, msg);
+            }
+            return self.types.error;
         }
-        self.check_float_pair(ctx, lt, rt, span);
+        if is_cmp { self.check_cmp_pair(ctx, lt, rt, span, matches!(op, BinOp::Eq | BinOp::Ne), Some((arena, lhs, rhs))); }
+        else { self.check_float_pair(ctx, lt, rt, span); }
         if ctx.report && matches!(op, BinOp::Rem | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr)
             && (self.types.is_float(lt) || self.types.is_float(rt)) {
             self.diags.error("E116", span, "invalid binary operator on float");

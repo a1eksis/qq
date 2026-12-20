@@ -17,6 +17,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BENCH_QQ = os.path.join(ROOT, "bench", "kernels", "mix.qq")
 RUN_A64 = sys.platform == "darwin" and platform.machine() == "arm64"
 
 

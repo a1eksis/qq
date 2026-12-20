@@ -9,17 +9,17 @@ extract(page str) Buf uses alloc:
  h=html.parse(page);pos=0
  hint=page.len;hint min=4096
  result=str.buf_with_cap(hint);result.push("{\"links\":[")
- first=result.len;fields=str.buf_with_cap(hint/2)
+ first=result.len;fields=Buf{}
  scratch=Buf{};names=Buf{};attrs=html.attrs()
  while h.next(&pos) as tag:
-  name=match tag.name.len:
-   1: "a"
-   4: "area"
-   5: "input"
-   6: if tag.name[0] in 'B','b': "button" else: "select"
-   8: "textarea"
+  name=match tag.name[0]|32:
+   'a': if tag.name.len==1: "a" else: "area"
+   'i': "input"
+   'b': "button"
+   's': "select"
+   't': "textarea"
    _: continue
-  if (tag.name[0]|32)!=name[0]||!str.eq_ignore_ascii(tag.name,name): continue
+  if name.len>1&&!str.eq_ignore_ascii(tag.name,name): continue
   link=name in "a","area"
   out=if link: &result else: &fields
   if link:
@@ -27,6 +27,7 @@ extract(page str) Buf uses alloc:
    out.push(if out.len>first: ",{\"href\":" else: "{\"href\":")
    json.push_str(out,html.decode(href,&scratch))
   else:
+   if out.len==0: out.reserve(hint)
    out.push(if out.len>0: ",{\"tag\":" else: "{\"tag\":")
    json.push_str(out,name)
   out.push(",\"attrs\":{")
@@ -36,51 +37,56 @@ extract(page str) Buf uses alloc:
    json.push_kv_str(out,out.len==start,a.key,a.value)
   label=if name in "input","area": "" else: h.text(&pos,name,&scratch)
   out.push("},\"text\":");json.push_str(out,label);out.push_byte('}')
- result.push("],\"fields\":[");result.push(fields.as_str());result.push("]}")
+ result.push(f"],\"fields\":[{fields.as_str()}]}}")
  result
 
 test "links, fields and ignored markup":
- doc=extract("<header><script><a href=z></script></header><A HREF='/a&amp;b'>x<b>y</b></A><label><InPuT name=q></label>")
+ doc=extract("<header><b>1</b><strong>2</strong><script><a href=z></script></header><A HREF='/a&amp;b'>x<b>y</b></A><label><InPuT name=q></label>")
  assert(doc.as_str()=="{\"links\":[{\"href\":\"/a&b\",\"attrs\":{},\"text\":\"xy\"}],\"fields\":[{\"tag\":\"input\",\"attrs\":{\"name\":\"q\"},\"text\":\"\"}]}")
 
 test "keep first attributes and decode numeric references":
  doc=extract("<a\x0chref='' href=x title='&#x1f600;' TITLE=y> &#65; </a>")
  assert(doc.as_str()=="{\"links\":[{\"href\":\"\",\"attrs\":{\"title\":\"😀\"},\"text\":\"A\"}],\"fields\":[]}")
 
-_read(source str) Buf!open|read|fetch:
+!_read(source str) Buf:
  if str.starts_with(source,"https://"): return http.get_url(source) !_: fail fetch
  fs.read_buf(source)?
 
-struct Server: listener http.Server,page Buf,count uint
+struct Server: listener http.Server,page Buf,count
+
+_die(msg str):
+ eputs(msg)
+ exit(1)
 
 _error(i,n uint,stage str) bool:
  eputs(f"Server {stage} failed on GET {i+1}/{n}")
  false
 
-serve(s Server) bool uses alloc io net:
- for i..s.count:
-  conn=s.listener.accept() !_: return _error(i,s.count,"accept")
-  req=http.read_req(&conn,0) !_: return _error(i,s.count,"read")
-  if req.method!="GET"||req.path!="/": return _error(i,s.count,"request")
-  http.write_resp(&conn,200,"text/html",s.page.as_str()) !_: return _error(i,s.count,"write")
+serve(use s Server) bool uses alloc io net:
+ for i..count:
+  conn=listener.accept() !_: return _error(i,count,"accept")
+  req=http.read_req(&conn,0) !_: return _error(i,count,"read")
+  if req.method!="GET"||req.path!="/": return _error(i,count,"request")
+  http.write_resp(&conn,200,"text/html",page.as_str()) !_: return _error(i,count,"write")
  true
 
-_run(page Buf,loopback bool,count uint,timed bool):
+_run(page Buf,loopback,timed bool,count):
  output=Buf{}
  elapsed=0
  if loopback:
-  listener=http.serve_listen("127.0.0.1",0) !_: {eputs("Cannot listen on loopback");exit(1)}
+  host="127.0.0.1"
+  listener=http.serve_listen(host,0) !_: return _die("Cannot listen on loopback")
   port=listener.port() !_: exit(1)
   size=page.len
   server=par.go(serve,Server{=listener page count}) !_: exit(1)
   start=clock_ns()
   for i..count:
-   resp=http.request_timeout("GET","127.0.0.1",port,"/","","",size,5000) catch {
-    limit: {eputs("Response too large");exit(1)}
-    badhttp: {eputs("Malformed response");exit(1)}
-    net: {eputs(f"GET {i+1}/{count} failed on port {port}");exit(1)}
+   resp=http.request_timeout("GET",host,port,"/","","",size,5000) catch {
+    limit: return _die("Response too large")
+    badhttp: return _die("Malformed response")
+    net: return _die(f"GET {i+1}/{count} failed on port {port}")
    }
-   if resp.status!=200||resp.body().len!=size {eputs("Unexpected HTTP response");exit(1)}
+   if resp.status!=200||resp.body().len!=size: return _die("Unexpected HTTP response")
    output=extract(resp.body())
   elapsed=clock_ns()-start
   if !server.join(): exit(1)
@@ -92,14 +98,14 @@ _run(page Buf,loopback bool,count uint,timed bool):
  puts(output.as_str())
 
 main() uses io alloc net sync panic:
- loopback=args_len() > 1&&arg(1)=="--loopback"
- i=if loopback: 2 else: 1
- source=if args_len() > i: arg(i) else: "https://example.com/"
- timed=args_len() > i+1
+ n=args_len()
+ i=if n>1&&arg(1)=="--loopback": 2 else: 1
+ source=if n>i: arg(i) else: "https://example.com/"
+ timed=n>i+1
  count=if timed: str.parse_u64(arg(i+1)) !_: 0 else: 1
- if args_len() > i+2||count==0:
+ if n>i+2||count==0:
   eputs("usage: links [--loopback] [URL|FILE [positive repeat count]]")
   exit(2)
- page=_read(source) !_: {eputs("Could not read HTML");exit(1)}
- if !str.is_utf8(page.as_str()) {eputs("Expected UTF-8 HTML");exit(1)}
- _run(page,loopback,count,timed)
+ page=_read(source) !_: return _die("Could not read HTML")
+ if !str.is_utf8(page.as_str()): return _die("Expected UTF-8 HTML")
+ _run(page,i==2,timed,count)

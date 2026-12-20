@@ -1,25 +1,41 @@
-/// Contracts, loop invariants, FFI axioms, and statically-proved bounds/div0 checks.
+/// A latency sparkline. Each column covers one sample in milliseconds.
+const LEVELS = " .:-=+*#@"
 
-extern strlen(p const *byte) uint uses mem req (p as uint) != 0
+/// Stop at the end of either slice and clip spikes to the brightest level.
+sparkline(ms const []uint, step uint, out bytes) uint req step>0 ens ret<=ms.len && ret<=out.len:
+ width = if ms.len < out.len: ms.len else: out.len
+ for i..width inv i<=ms.len && i<=out.len:
+  level = ms[i] / step
+  out[i] = if level < LEVELS.len: LEVELS[level] else: LEVELS[LEVELS.len - 1]
+ width
 
-safe_div(a, b uint) uint req b > 0:
- a / b
+main() uses io:
+ samples uint[16] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 56, 32, 16, 8, 0, 8, 16]
+ out byte[16]
+ n = sparkline(samples, 8, out)
+ puts(out[..n] as str)
 
-mask_div(a, b uint) uint:
- a / (b | 1)
+test "quantization, saturation and spare output":
+ ms uint[6] = [0, 7, 8, 63, 64, ~0]
+ out byte[7]
+ out[6] = '!'
+ n = sparkline(ms, 8, out)
+ assert(n == 6 && out[..n] as str == "  .#@@")
+ assert(out[6] == '!')
 
-clamp_byte(x uint) uint ens ret <= 255:
- x & 255
+test "truncate and preserve bytes beyond capacity":
+ ms uint[4] = [8, 24, 48, 64]
+ out byte[4]
+ out[2] = '!'
+ n = sparkline(ms, 8, out[..2])
+ assert(n == 2 && out[..3] as str == ".-!")
 
-sum_slice(s const []uint) uint:
- acc = 0
- for i..s.len inv i <= s.len:
-  acc += s[i]
- acc
-
-test "verify contracts and bounds":
- assert(safe_div(42, 6) == 7)
- assert(mask_div(100, 0) == 100)
- assert(clamp_byte(0x1234) == 0x34)
- arr uint[4] = [10, 20, 30, 40]
- assert(sum_slice(arr) == 100)
+test "empty input and empty output":
+ ms uint[2] = [0, ~0]
+ out byte[2]
+ out[0] = '!'
+ assert(sparkline(ms[..0], 8, out) == 0)
+ assert(sparkline(ms, 8, out[..0]) == 0)
+ assert(out[0] == '!')
+ assert(sparkline(ms, ~0, out) == 2)
+ assert(out[..] as str == " .")

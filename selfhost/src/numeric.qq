@@ -57,12 +57,87 @@ fits_result(sm *Sema, id, fr, to uint) bool:
   return k!=0 && k-1<=bound && !sm.is_signed(lt)
  false
 
-_check_pair(fc *FnCtx,a,b uint,e Expr) uses alloc mem io:
+_float_pair(fc *FnCtx,a,b uint,e Expr) uses alloc mem io:
  if fc.report && a!=T_ERR && b!=T_ERR && fc.sm.is_float(a)!=fc.sm.is_float(b):
   err_code(fc.sm.ctx,"E116",e.file,e.line,e.col,"both operands must be floating point")
 
+_buf(sm *Sema,t uint) bool:
+ sm.tys[t].kind==K_STRUCT && !sm.structs[sm.tys[t].a].is_mono && sm.vec_buf_elem(t)==T_U8
+
+// A repair must not introduce a borrow across an effectful operand.
+_view_end(sm *Sema,id,t uint) ?uint:
+ e=sm.ctx.exprs[id]
+ if !_buf(sm,t):
+  if sm.is_str_like(t) && (e.kind in EK_STR,EK_IDENT): return 0
+  return none
+ if e.kind!=EK_IDENT || sm.einfo[id].rk!=RK_LOCAL: return none
+ p=suggest.name_start(sm.ctx,e) else return none
+ p+e.s.len
+
+_fix_views(sm *Sema,a,b uint,e Expr,msg str) bool uses alloc mem io:
+ l=_view_end(sm,e.b,a) else return false
+ r=_view_end(sm,e.c,b) else return false
+ for i,p in [l,r]:
+  if p==0: continue
+  x=sm.ctx.exprs[if i==0: e.b else: e.c]
+  err_fix_at(sm.ctx,"E116",x.file,x.line,x.col,msg,FX_ADD_VIEW,p,".as_str()")
+ true
+
+// Only binary equality and membership lower byte views to content comparisons.
+_cmp_pair(fc *FnCtx,a,b uint,e Expr,equality bool,direct bool=false) uses alloc mem io:
+ if !fc.report || a==T_ERR || b==T_ERR: return
+ sm=fc.sm
+ // Integer signs are checked on each adjacent pair. Aggregate addresses are never values to compare.
+ if sm.is_int(a) && sm.is_int(b): return
+ av=sm.is_slice_like(a); bv=sm.is_slice_like(b)
+ msg =
+  if _buf(sm,a) || _buf(sm,b):
+   m="cannot compare 'str.Buf' directly, use '.as_str()'"
+   if direct && equality && _fix_views(sm,a,b,e,m): return
+   m
+  elif !av && !bv:
+   if sm.is_float(a) || sm.is_float(b): return _float_pair(fc,a,b,e)
+   if !bk_util.is_scalar(sm,a) || !bk_util.is_scalar(sm,b):
+    "cannot compare aggregates, compare fields or elements or match variants"
+   elif a==T_VOID || b==T_VOID || !(sm.can_widen(a,b) || sm.can_widen(b,a)):
+    "comparison requires compatible scalar values"
+   else: return
+  elif (av && !sm.is_str_like(a)) || (bv && !sm.is_str_like(b)):
+   "cannot compare non-byte slices, compare lengths and elements explicitly"
+  elif !av || !bv: "byte comparison requires 'str', 'bytes' or '[]byte' on both sides"
+  elif !equality: "byte views support binary '==', '!=' and 'in', use '&&' for separate comparisons"
+  else: return
+ err_code(sm.ctx,"E116",e.file,e.line,e.col,msg)
+
 // After checking optional equality, only the nonliteral operand needs evaluation.
 opt_arg(sm *Sema,a,b uint) uint: if sm.ctx.exprs[a].kind==EK_NONE: b else: a
+
+// A small nonnegative value can widen on either adjacent edge of a chain.
+_cmp_goal(fc *FnCtx,id,t uint,chain bool) uint uses alloc mem io:
+ sm=fc.sm
+ if (!chain && (t==T_U64 || t==T_I64)) || !sm.is_int(t): return t
+ e=sm.ctx.exprs[id]; neg=e.kind==EK_UNARY && e.a==UO_NEG
+ if neg { id=e.b; e=sm.ctx.exprs[id] }
+ mag=e.ival
+ if e.kind!=EK_INT:
+  if !chain || (e.kind!=EK_IDENT && e.kind!=EK_FIELD): return t
+  cid=consts.untyped_id(fc,id)
+  if cid==NO: return t
+  c=sm.consts[cid]; mag=c.mag; neg=neg!=c.is_neg
+ if mag==0: neg=false
+ ty=sm.tys[t]
+ if chain && !neg && mag<=0xffff_ffff:
+  small=if mag<=255: T_U8 elif mag<=65535: T_U16 else: T_U32
+  if !ty.flag || sm.can_widen(small,t): return small
+ if consts.exact_fits(mag,neg,false,ty.a,ty.flag): return t
+ if !chain && !consts.exact_fits(mag,neg,false,64,ty.flag || neg): return t
+ if neg || (ty.flag && mag<(1<<63)): T_I64 else: T_U64
+
+_dual_sign(sm *Sema,id uint) bool:
+ e=sm.ctx.exprs[id]; neg=e.kind==EK_UNARY && e.a==UO_NEG
+ if neg { id=e.b; e=sm.ctx.exprs[id] }
+ v=if e.kind==EK_INT: e.ival elif sm.einfo[id].rk==RK_CONST: sm.einfo[id].r1 else: return false
+ (if neg: 0-v else: v)<(1<<63)
 
 comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
  member=e.kind==EK_IN; ctx=fc.sm.ctx
@@ -74,22 +149,37 @@ comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
   if first==NO || r>best { first=id; best=r }
   if best==consts.FIXED: break
  if first==NO: return T_BOOL
+ if member && best==consts.NEG: first=e.a
  // A generic list item still takes its hint from the tested value.
- hint=if member && first!=e.a: check_expr(fc,e.a,NO) else: NO
- t=check_expr_m(fc,first,hint,consts.MODE_CMP)
- optional=fc.sm.is_opt(t) || (hint!=NO && fc.sm.is_opt(hint))
- use_head=hint!=NO && !fc.sm.is_float(t)
- if use_head:
-  if !optional: _check_pair(fc,hint,t,ctx.exprs[first])
-  t=hint
+ hint=if member && first!=e.a && best==consts.FIXED: check_expr(fc,e.a,NO) else: NO
+ anchor=if member || best>consts.NEG: NO elif best==consts.NEG: T_I64 else: T_U64
+ goal=if anchor==NO: hint else: _cmp_goal(fc,first,anchor,true)
+ peer=check_expr_m(fc,first,goal,consts.MODE_CMP)
+ optional=fc.sm.is_opt(peer) || (hint!=NO && fc.sm.is_opt(hint))
+ // A singleton takes its peer's context as in ==. A list must not narrow 300 in b,u to byte.
+ keep=hint!=NO && !fc.sm.is_float(peer) && !(n==2 && fc.sm.is_int(peer))
+ skip=if keep: e.a else: first
+ t=if keep: hint else: peer
+ // An untyped head in 0..=INT64_MAX works with signed and unsigned list items.
+ both=member && (keep || best<=consts.NEG) && fc.sm.is_int(t) && _dual_sign(fc.sm,e.a)
+ prev=NO
  for i..n:
   id=if !member: ctx.ids[e.a+i] elif i==0: e.a else: ctx.ids[e.b+i-1]
-  if id==first || (use_head && id==e.a): continue
-  v=check_expr_m(fc,id,t,consts.MODE_CMP)
+  v=
+   if id==skip: t
+   elif id==first: peer
+   elif both && consts.rank(fc,id)<=consts.NEG: check_expr(fc,id,NO)
+   else:
+    expected=_cmp_goal(fc,id,if anchor==NO: t else: anchor,!member)
+    check_expr_m(fc,id,expected,consts.MODE_CMP)
+  left=if member: t else: prev
+  prev=v
+  if !fc.report || (left==v && v==t && T_BOOL<=t<=T_F64): continue
   x=ctx.exprs[id]
-  if !member: safety_util.check_mixed_cmp(fc.sm,t,v,x.file,x.line,x.col,fc.report)
+  if !both: safety_util.check_mixed_cmp(fc.sm,left,v,x.file,x.line,x.col,true)
+  if id==skip: continue
   optional=optional || fc.sm.is_opt(v)
-  if !optional: _check_pair(fc,t,v,x)
+  if !optional: _cmp_pair(fc,t,v,x,member)
  if fc.report && optional:
   x=ctx.exprs[if member: e.a else: ctx.ids[e.a]]
   err_code(ctx,"E116",x.file,x.line,x.col,"optional comparison requires '== none' or '!= none'")
@@ -102,18 +192,41 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  // Keep input widths until fits_result checks a bounded result.
  if op in BO_AND,BO_SHR,BO_REM: peer=cexpr.MODE_PEER
  ic = is_cmp(op); aexp = if !ic && ein != NO && (fc.sm.is_int(ein) || fc.sm.is_float(ein)): ein else: NO
- lt = T_ERR; rt = T_ERR
- rank=if aexp==NO || aexp==T_F32 || aexp==T_F64: consts.rank(fc,ex.b) else: consts.FIXED
- if rank!=consts.FIXED && rank<consts.rank(fc,ex.c) { rt = check_expr_m(fc, ex.c, aexp, peer); lt = check_expr_m(fc, ex.b, rt, consts.MODE_CMP) }
- else { lt = check_expr_m(fc, ex.b, aexp, peer); rt = check_expr_m(fc, ex.c, lt, consts.MODE_CMP) }
+ a=if aexp==NO || aexp==T_F32 || aexp==T_F64: consts.rank(fc,ex.b) else: consts.FIXED
+ b=if a==consts.FIXED: a else: consts.rank(fc,ex.c)
+ if ic && a<=consts.NEG && b<=consts.NEG:
+  neg=(a==consts.NEG && _cmp_goal(fc,ex.b,T_U64,true)==T_I64) || (b==consts.NEG && _cmp_goal(fc,ex.c,T_U64,true)==T_I64)
+  aexp=if neg: T_I64 else: T_U64
+ first=if a<b: ex.c else: ex.b
+ second=if a<b: ex.b else: ex.c
+ ft=check_expr_m(fc,first,aexp,peer)
+ goal=if ic && ft!=T_U64 && ft!=T_I64: _cmp_goal(fc,second,ft,false) else: ft
+ st=check_expr_m(fc,second,goal,consts.MODE_CMP)
+ if ft==st && T_BOOL<=ft<=T_I64: return if ic: T_BOOL else: ft
+ lt=if a<b: st else: ft
+ rt=if a<b: ft else: st
  if ic && (fc.sm.is_opt(lt) || fc.sm.is_opt(rt)):
   literal = fc.sm.ctx.exprs[ex.b].kind==EK_NONE || fc.sm.ctx.exprs[ex.c].kind==EK_NONE
   if fc.report && lt!=T_ERR && rt!=T_ERR && !(literal && lt==rt && (op==BO_EQ || op==BO_NE)):
    msg=if literal && lt!=rt: "'none' requires an optional operand" else: "optional comparison requires '== none' or '!= none'"
    err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,msg)
   return T_BOOL
- safety_util.check_ptr_bin(fc, lt, rt, op, ex.file, ex.line, ex.col)
- _check_pair(fc,lt,rt,ex)
+ if !ic && (fc.sm.is_ptr(lt) || fc.sm.is_ptr(rt)):
+  lp=fc.sm.is_ptr(lt); rp=fc.sm.is_ptr(rt)
+  if op in BO_ADD,BO_SUB:
+   fc.eff|=EFF_MEM
+   if op==BO_SUB && lp && rp: return T_I64
+   if lp && fc.sm.is_int(rt): return lt
+   if op==BO_ADD && rp && fc.sm.is_int(lt): return rt
+  if fc.report && lt!=T_ERR && rt!=T_ERR:
+   msg="invalid binary operator on pointer type"
+   if op==BO_ADD && lp && rp: msg="cannot add two pointers"
+   elif op==BO_SUB && !lp: msg="cannot subtract a pointer from a non-pointer"
+   elif op in BO_ADD,BO_SUB: msg="pointer offset requires an integer"
+   err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,msg)
+  return T_ERR
+ if ic: _cmp_pair(fc,lt,rt,ex,op==BO_EQ||op==BO_NE,true)
+ else: _float_pair(fc,lt,rt,ex)
  if fc.report && ((BO_OR<=op<=BO_SHR)||op==BO_REM) && (fc.sm.is_float(lt)||fc.sm.is_float(rt)):
   err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"invalid binary operator on float")
  if ic { safety_util.check_mixed_cmp(fc.sm, lt, rt, ex.file, ex.line, ex.col, fc.report); return T_BOOL }

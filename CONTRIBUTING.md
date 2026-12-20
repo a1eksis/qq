@@ -9,8 +9,9 @@ Start with a Rust toolchain that supports the 2024 edition. The bootstrap compil
 | [src/](src/) | Rust bootstrap compiler and CLI |
 | [selfhost/src/](selfhost/src/) | Compiler written in qq, including the native code generators |
 | [std/](std/) | Standard library and its inline tests |
-| [examples/](examples/) | Runnable programs and language examples |
-| [tests/](tests/) | Rust integration tests grouped by compiler behavior |
+| [examples/](examples/) | Worked examples for native, browser and embedded targets |
+| [tests/qq/](tests/qq/) | Focused language and library regressions in qq |
+| [tests/compiler/](tests/compiler/) | Rust integration tests grouped by compiler behavior |
 | [bench/](bench/) | Compiler comparisons, conformance checks, and benchmarks |
 | [skills/qq/](skills/qq/) | Compact language and tool guide for agents |
 | [editors/](editors/) | Editor support |
@@ -23,36 +24,46 @@ Run commands from the repository root.
 cargo build --release --bin qqc
 cargo test
 cargo clippy --all-targets -- -D warnings
-QQ_STD=std ./target/release/qqc test std/vec.qq
+QQ_STD=std ./target/release/qqc test examples/frames.qq std/bytes.qq
 ```
 
 Run one group with `cargo test --test compiler borrows::`. Run `cargo test --test compiler -- --list` to see every test. Use `-- --test-threads=1` when memory is limited.
 
-The complete bootstrap targets Apple Silicon macOS with Xcode Command Line Tools. It compares successive compiler outputs byte for byte. Run it without flags to verify, or add `--install` to update the local binaries in `bin/` after verification.
+The complete bootstrap requires Apple Silicon macOS, Xcode Command Line Tools and Node.js for WebAssembly validation. It compares successive compiler outputs byte for byte. Run it without flags to verify, or add `--install` to update the local binaries in `bin/` after verification.
 
 ```sh
 ./selfhost/bootstrap.sh --install
-QQ_STD=std ./bin/qq c selfhost/src/main.qq
-QQ_STD=std ./bin/qq d examples/*.qq examples/multi/main.qq std/*.qq
+export PATH="$PWD/bin:$PATH" QQ_STD="$PWD/std"
+qq c selfhost/src/main.qq
+qq d tests/qq/*.qq examples/*.qq examples/multi/main.qq std/*.qq
 ```
+
+## Try the examples
+
+[Frames](examples/frames.qq) shows a fixed-size queue, partial input and borrowed fields. [Logging](examples/logging.qq) reads a stream of JSON events and counts malformed records. [Contracts](examples/contracts.qq) renders a latency chart and lets the verifier check its array bounds. [ELF headers](examples/elf_header.qq) reads the entry point of a Linux binary without running it.
+
+```sh
+qq run examples/frames.qq
+qq run examples/logging.qq
+qq run examples/contracts.qq
+qq verify --no-tests examples/contracts.qq
+qq build -t riscv64-linux -o target/hello-rv64 examples/hello.qq
+qq run examples/elf_header.qq -- target/hello-rv64
+```
+
+Keep small syntax and compiler regressions in [tests/qq/](tests/qq/). Keep the inline tests for a worked example beside that program.
 
 ## Integrate with qq
 
-Pin the compiler and `std/` to the same revision. The command and output formats are experimental. Use `./bin/qq --version` to identify the release and `./bin/qq help COMMAND` for its flags.
+Pin the compiler and `std/` to the same revision. Use `qq --version` to identify the release and `qq help COMMAND` for its flags. Check the [stability of each interface](STABILITY.md#surface-classification-matrix) before depending on its output.
 
 ```sh
-./bin/qq c --json examples/hello.qq
-./bin/qq check --fix --dry-run --json examples/hello.qq
-printf 'c\ns\nx main -b 512\nsafety\ncost\nimpact main --count\n' | ./bin/qq serve examples/hello.qq
+qq c --json examples/frames.qq
+qq check --fix --dry-run --json examples/frames.qq
+printf 'c\nx decode -b 512\nownership decode\nimpact decode --tests\n' | qq serve examples/frames.qq
 ```
 
-- `qq c --json` and `qqc check --json` return one object per check. Exit status 0 means success, 1 means a check or input failed and 2 means an invocation error. Invocation errors include an E001 diagnostic. Read `ok` and route entries in the optional `errors` and `warnings` arrays by `code`. Repairs can add `fixed` and `edits`. Treat messages as display text and tolerate additional fields. Timings go to stderr.
-- Existing Rust bootstrap consumers can use `qqc check --jsonl` for individual diagnostic records, a separate repair summary when applicable and no output on clean success.
-- When `E130` reports an invalidated borrow, the main location points to its use. If the compiler tracked the earlier mutation, `mutation` gives its `file`, `line` and `col`. Both locations use one-based lines and columns.
-- `qq impact Vec.reserve --tests --json std/vec` lists tests that depend on the method through known static edges. Include each reported `file` when running `qq d`. Dynamic calls may be missing.
-- A dry run reports proposed edits without writing changes. Each edit has a `file`, a half-open byte range `p` and replacement text `s`. Apply edits to the original bytes in descending offset order per file. A proposed fix can still return a failing check status. Use `qq check --fix --atomic` to recheck before writing.
-- `qq serve` reads one UTF-8 request per line and writes one JSON reply per request. Send `c`, `safety` or `cost` for a report. Read `out` for signatures (`s`), context (`x NAME -b N`) and reverse dependencies (`impact NAME [--tests] [--count]`). Close stdin to end the session. A successful safety report can still contain unresolved obligations.
-- `qq cost --json examples/hello.qq` lists inferred effects, estimated stack and frame sizes, and direct allocation sites in each function. Use runtime measurements for peak memory and allocation counts.
+Read [the JSON and session contracts](STABILITY.md#cli-json-envelopes) before integrating. Route diagnostics by code. For E130, inspect both the use site and the optional `mutation` location. A dry run can report edits and still fail the check. Use `qq check --fix --atomic` to recheck before writing. Close stdin to end a session.
 
 Run the [protocol checks](bench/README.md#checks) when changing diagnostics, edits or the query session.
 

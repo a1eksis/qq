@@ -2,7 +2,7 @@
 /// sparse registry indices. Uses an arena `str.Buf` with `(off, len)` spans in
 /// `Doc` so internal reallocation never invalidates stored strings.
 
-import std/map; import std/str; import std/vec
+import std/map; import std/str; import std/unicode; import std/vec
 
 const TK_TABLE = 1; const TK_ARRAY_TABLE = 2; const TK_KV = 3
 
@@ -54,13 +54,7 @@ _parse_hex_cp(s str,i,cnt uint) ?uint:
  for c in s[i..i+cnt]:
   d=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: return none
   cp=(cp<<4)|d
- if (cp>=0xd800&&cp<=0xdfff)||cp>0x10ffff: none else: cp
-
-_push_cp(pool *str.Buf,cp uint) uses alloc:
- if cp<=0x7f: pool.push_byte(cp as byte)
- elif cp<=0x7ff { pool.push_byte((0xc0|(cp>>6)) as byte); pool.push_byte((0x80|(cp&0x3f)) as byte) }
- elif cp<=0xffff { pool.push_byte((0xe0|(cp>>12)) as byte); pool.push_byte((0x80|((cp>>6)&0x3f)) as byte); pool.push_byte((0x80|(cp&0x3f)) as byte) }
- else { pool.push_byte((0xf0|(cp>>18)) as byte); pool.push_byte((0x80|((cp>>12)&0x3f)) as byte); pool.push_byte((0x80|((cp>>6)&0x3f)) as byte); pool.push_byte((0x80|(cp&0x3f)) as byte) }
+ cp
 
 // Strict TOML 1.0 bare scalar validation (bool, i64 dec / u64 radix int, float, RFC 3339 date/time).
 _valid_dec(s str,lead_zero bool) bool:
@@ -146,7 +140,7 @@ _read_str(s str,p *uint,pool *str.Buf,mode uint) ?_Span uses alloc:
  q=s[i]; if q!='"'&&q!='\'': return none
  i++; st=i; saved=pool.len
  while i<n:
-  if q=='"':
+  if q=='"'&&s[i]!='\\':
    while i<=n&&n-i>=8:
     w=(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56)
     dq=w^0x2222_2222_2222_2222; bs=w^0x5c5c_5c5c_5c5c_5c5c
@@ -160,13 +154,19 @@ _read_str(s str,p *uint,pool *str.Buf,mode uint) ?_Span uses alloc:
    *p=i+1
    if mode==_SKIP: return _Span{}
    if mode==_BORROW&&saved==pool.len: return _Span{off=st len=i-st borrowed=true}
-   pool.push(s[st..i]); return _Span{off=saved len=pool.len-saved borrowed=false}
+   if i>st: pool.push(s[st..i])
+   return _Span{off=saved len=pool.len-saved borrowed=false}
   if (_CH[c as uint]&4)!=0: return none
   if c=='\\'&&q=='"':
-   if mode!=_SKIP: pool.push(s[st..i])
+   if mode!=_SKIP&&i>st: pool.push(s[st..i])
    i++; if i>=n: return none
    e=s[i]
-   if e=='u'||e=='U' { un=if e=='u': 4 else: 8; cp=_parse_hex_cp(s,i+1,un)?; if mode!=_SKIP: _push_cp(pool,cp); i+=un }
+   if e in 'u','U':
+    un=if e=='u': 4 else: 8
+    cp=_parse_hex_cp(s,i+1,un)?
+    if mode==_SKIP { if !unicode.is_scalar(cp): return none }
+    else: unicode.push(pool,cp) !_: return none
+    i+=un
    else { b=match e { '"': '"' '\\': '\\' 'n': '\n' 'r': '\r' 't': '\t' 'b': 8 'f': 12 _: return none }; if mode!=_SKIP: pool.push_byte(b) }
    st=i+1
   i++
@@ -430,6 +430,7 @@ test "toml manifest, lockfile, arrays, inline tables, and errors":
  assert(_is_bad("k = 1\nk = 2\n")&&_is_bad("k = 1\n\"k\" = 2\n")&&_is_bad("a.b = 1\n[a]\nb = 2\n")&&_is_bad("a = 1\na.b = 2\n"))
  assert(_is_bad("[a]\nk = 1\nk = 2\n")&&_is_bad("[[p]]\nk = 1\nk = 2\n")&&_is_bad("[a]\nx = 1\n[a]\ny = 2\n"))
  assert(_is_bad("k = [\"\\x41\"]\n")&&_is_bad("k = [\"\\uD800\"]\n")&&_is_bad("k = { a = \"\\q\" }\n"))
+ assert(_is_bad("k = { a = \"\\U00110000\" }"))
  assert(_is_bad("k = 1\r")&&_is_bad("k = 1\rname = 2\n")&&_is_bad("k = \"a\x7fb\"\n")&&_is_bad("k = 'a\x7fb'\n")&&_is_bad("# bad\x7f\nk = 1\n"))
  dcrlf=parse("k = \"ok\"\r\n[t]\r\nv = 1\r\n")?; assert((dcrlf.get("","k") ?? "")=="ok"&&(dcrlf.get("t","v") ?? "")=="1")
  ip=str.buf_new(); ik=vec.new<Kv>(); it_bad=false; ip.push("keep")

@@ -1,0 +1,278 @@
+/// Linear-time O(P*T) glob pattern matching (`is_match`, `match_path`), zero-copy `filter`,
+/// and deterministic filesystem glob `walk`. Immune to exponential backtracking.
+/// 100% pure safe `qq` (zero `trust`, zero `uses mem`).
+
+import std/bytes
+import std/fs
+import std/path
+import std/sort
+import std/str
+import std/vec
+
+/// Returns true iff `pat` has no unclosed `[...]` character class and no trailing unescaped `\`.
+validate(pat str) bool:
+ i = 0; n = pat.len
+ while i < n:
+  c = pat[i]
+  if c == '\\':
+   i++
+   if i >= n: return false
+   i++
+  elif c == '[':
+   _, i2 = _match_class(pat, i, 0)
+   if i2 == 0: return false
+   i = i2
+  else: i++
+ true
+
+_match_class(pat str, pi uint, ch byte) (bool, uint):
+ i = pi + 1; n = pat.len
+ if i >= n: return (false, 0)
+ neg = false
+ if pat[i] == '!' || pat[i] == '^' { neg = true; i++ }
+ first = true; hit = false
+ while i < n:
+  if !first && pat[i] == ']': return (if neg: !hit else: hit, i + 1)
+  first = false
+  lo byte = 0
+  if pat[i] == '\\' { i++; if i >= n: return (false, 0); lo = pat[i]; i++ }
+  else { lo = pat[i]; i++ }
+  if i + 1 < n && pat[i] == '-' && pat[i + 1] != ']':
+   i++
+   hi byte = 0
+   if pat[i] == '\\' { i++; if i >= n: return (false, 0); hi = pat[i]; i++ }
+   else { hi = pat[i]; i++ }
+   if lo <= ch && ch <= hi: hit = true
+  elif ch == lo: hit = true
+ (false, 0)
+
+// Guaranteed O(P*T) two-pointer star matcher (single backtrack point, zero recursion).
+_match_seg(pat, text str) bool:
+ pi = 0; ti = 0; pn = pat.len; tn = text.len
+ has_star = false; star_pi = 0; star_ti = 0
+ while ti < tn:
+  if pi < pn:
+   c = pat[pi]
+   if c == '*':
+    while pi < pn && pat[pi] == '*': pi++
+    star_pi = pi; star_ti = ti; has_star = true
+    continue
+   if c == '?' { pi++; ti++; continue }
+   if c == '[':
+    ok, np = _match_class(pat, pi, text[ti])
+    if np == 0: return false
+    if ok { pi = np; ti++; continue }
+   elif c == '\\':
+    if pi + 1 < pn && pat[pi + 1] == text[ti] { pi += 2; ti++; continue }
+   elif c == text[ti] { pi++; ti++; continue }
+  if has_star { star_ti++; ti = star_ti; pi = star_pi; continue }
+  return false
+ while pi < pn && pat[pi] == '*': pi++
+ pi == pn
+
+/// Matches `text` against glob `pat` (`*`, `?`, `[abc]`, `[a-z]`, `[!a-z]`, `[^a-z]`, `\` escape).
+/// Guaranteed O(P*T) worst-case time; returns `false` for invalid patterns.
+is_match(pat, text str) bool:
+ if !validate(pat): return false
+ _match_seg(pat, text)
+
+_seg_next(s str, pos uint) (str, uint):
+ n = s.len
+ if off = str.index_of_byte(s[pos..], '/'): (s[pos..pos + off], pos + off + 1)
+ else: (s[pos..], n + 1)
+
+_pat_next(pat str, pos uint) (str, uint):
+ i = pos
+ while i < pat.len:
+  c = pat[i]
+  if c == '/': return (pat[pos..i], i + 1)
+  if c == '[':
+   _, next = _match_class(pat, i, 0)
+   if next == 0: break
+   i = next
+  elif c == '\\':
+   if i + 1 < pat.len && pat[i + 1] == '/': return (pat[pos..i], i + 2)
+   i += 2
+  else: i++
+ (pat[pos..], pat.len + 1)
+
+// Guaranteed O(P*T) segment-level matcher where `*`, `?`, `[...]` never cross `/` and `**` matches 0+ segments.
+_match_path_core(pat, p str) bool:
+ pn = pat.len; sn = p.len; pi = 0; si = 0
+ has_ds = false; ds_pi = 0; ds_si = 0
+ while si <= sn:
+  if pi <= pn:
+   pseg, pnext = _pat_next(pat, pi)
+   if pseg == "**":
+    pi = pnext
+    while pi <= pn:
+     ns, nn = _pat_next(pat, pi)
+     if ns != "**": break
+     pi = nn
+    ds_pi = pi; ds_si = si; has_ds = true
+    continue
+   sseg, snext = _seg_next(p, si)
+   if _match_seg(pseg, sseg) { pi = pnext; si = snext; continue }
+  if has_ds:
+   _, ds_next = _seg_next(p, ds_si)
+   ds_si = ds_next; si = ds_si; pi = ds_pi
+   continue
+  return false
+ while pi <= pn:
+  pseg, pnext = _pat_next(pat, pi)
+  if pseg != "**": return false
+  pi = pnext
+ true
+
+_find_brace(pat str) ?(uint, uint):
+ i = 0; n = pat.len; open = n
+ while i < n:
+  c = pat[i]
+  if c == '\\' { i += 2; continue }
+  if c == '[':
+   _, next = _match_class(pat, i, 0)
+   if next == 0: return none
+   i = next; continue
+  if c == '{' { open = i; i++; continue }
+  if c == '}' && open < n: return (open, i)
+  i++
+ none
+
+_match_path_brace(pat, p str, depth uint, budget *uint) bool:
+ if *budget == 0: return false
+ if depth == 0 || pat.len > 512:
+  *budget -= 1
+  return _match_path_core(pat, p)
+ open, close = _find_brace(pat) else { *budget -= 1; return _match_path_core(pat, p) }
+ pre = pat[..open]; suf = pat[close + 1..]; body = pat[open + 1..close]
+ tmp byte[512]
+ i = 0; bn = body.len; start = 0
+ while true:
+  at_end = i == bn
+  split = at_end
+  if !at_end:
+   c = body[i]
+   if c == '\\' { i += 2; if i > bn: i = bn; continue }
+   if c == '[':
+    _, next = _match_class(body, i, 0)
+    if next == 0: return false
+    i = next; continue
+   if c == ',': split = true
+  if split:
+   alt = body[start..i]
+   tot = pre.len + alt.len + suf.len
+   if tot <= 512:
+    _ = bytes.copy_slice(tmp[..pre.len], pre)
+    _ = bytes.copy_slice(tmp[pre.len..pre.len + alt.len], alt)
+    _ = bytes.copy_slice(tmp[pre.len + alt.len..tot], suf)
+    if _match_path_brace(tmp[..tot] as str, p, depth - 1, budget): return true
+   if at_end || *budget == 0: break
+   i++; start = i; continue
+  i++
+ false
+
+/// Path-aware glob match: `*`/`?`/`[...]` do not cross `/`, `**` matches zero or more path
+/// segments, and non-nested `{a,b,c}` brace alternatives are supported (zero heap allocation).
+match_path(pat, p str) bool:
+ if !validate(pat): return false
+ budget uint = 64
+ _match_path_brace(pat, p, 4, &budget)
+
+/// Returns borrowed slice views of all elements in `items` matching `pat` via `match_path`.
+filter(pat str, items const []str) vec.Vec<str> uses alloc:
+ out = vec.new<str>()
+ if !validate(pat): return out
+ for i..items.len:
+  if match_path(pat, items[i]): out.push(items[i])
+ out
+
+/// Deterministically walks `root` (lexicographic pre-order, up to `max_depth`, never following
+/// symlinks) and returns full joined paths whose relative path from `root` matches `pat`.
+walk(root, pat str, max_depth uint = 64) vec.Vec<str.Buf>!io uses io alloc:
+ e = root.len
+ while e > 1 && root[e - 1] == '/': e--
+ r = root[..e]
+ if r.len == 0 || !fs.is_dir(r): fail io
+ out = vec.new<str.Buf>()
+ if max_depth == 0 || !validate(pat): return out
+ stk = str.buf_new(); cur = str.buf_new()
+ offs = vec.new<uint>(); deps = vec.new<uint>()
+ offs.push(0); deps.push(0)
+ while offs.len > 0:
+  off = offs.pop() ?? 0; dep = deps.pop() ?? 0
+  cur.clear(); cur.push(stk.as_str()[off..]); stk.truncate(off)
+  cfull = if cur.len == 0 { b = str.buf_with_cap(r.len); b.push(r); b } else: path.join(r, cur.as_str())
+  is_sub = dep < max_depth && fs.is_dir(cfull.as_str())
+  if is_sub:
+   dl = fs.list_dir(cfull.as_str())?
+   names = vec.with_cap<str>(dl.names.len)
+   for i..dl.names.len: names.push(dl.names[i])
+   sort.sort_str(names.as_slice())
+   k = names.len
+   while k > 0:
+    k--
+    offs.push(stk.len); deps.push(dep + 1)
+    if cur.len > 0 { stk.push(cur.as_str()); stk.push_byte('/') }
+    stk.push(names[k])
+  if dep > 0 && match_path(pat, cur.as_str()): out.push(cfull)
+ out
+
+test "glob is_match, character classes, escapes, validation, and ReDoS immunity":
+ assert(validate("*.qq") && validate("[a-z]") && validate("[]a]") && validate("[!]]") && validate("a\\*b"))
+ assert(!validate("[abc") && !validate("[]") && !validate("[!]") && !validate("abc\\") && !validate("[a\\"))
+ assert(is_match("", "") && !is_match("", "a") && is_match("*", "") && is_match("*", "abc/def") && is_match("***", "xyz"))
+ assert(is_match("a?c", "abc") && !is_match("a?c", "ac") && !is_match("a?c", "abbc"))
+ assert(is_match("[abc]", "b") && !is_match("[abc]", "d") && is_match("[a-z]", "m") && !is_match("[a-z]", "M"))
+ assert(is_match("[!0-9]", "x") && !is_match("[!0-9]", "5") && is_match("[^a-c]", "z") && !is_match("[^a-c]", "b"))
+ assert(is_match("[]a]", "]") && is_match("[]a]", "a") && is_match("[!]]", "x") && !is_match("[!]]", "]"))
+ assert(is_match("[a-]", "-") && is_match("[a-]", "a") && !is_match("[z-a]", "m"))
+ assert(is_match("a\\*b\\?c\\[1\\]", "a*b?c[1]") && !is_match("a\\*b", "axb"))
+ assert(!is_match("[unclosed", "a") && !is_match("a\\", "a"))
+ // Pathological 40-star ReDoS input must finish in microseconds.
+ pat = str.buf_new(); for _..40 { pat.push("*a") }; pat.push("*z")
+ txt = str.repeat("a", 160)
+ assert(!is_match(pat.as_str(), txt.as_str()))
+ txt.push_byte('z')
+ assert(is_match(pat.as_str(), txt.as_str()))
+
+test "glob match_path, doublestar, braces, filter, and filesystem walk":
+ // `*`, `?`, `[...]` do not cross `/`.
+ assert(match_path("*.qq", "main.qq") && !match_path("*.qq", "src/main.qq"))
+ assert(!match_path("a?b", "a/b") && !match_path("a[!x]b", "a/b"))
+ assert(match_path("**/[!/].qq", "src/x.qq") && !match_path("[a/]", "/") && match_path("[a/]", "a"))
+ assert(match_path("[\\*]{a,b}", "*b") && match_path("{[\\*],b}", "b"))
+ // `**` at start, middle, and end.
+ assert(match_path("**", "") && match_path("**", "a/b/c"))
+ assert(match_path("**/b.qq", "b.qq") && match_path("**/b.qq", "x/b.qq") && match_path("**/b.qq", "x/y/z/b.qq"))
+ assert(match_path("a/**/b", "a/b") && match_path("a/**/b", "a/x/b") && match_path("a/**/b", "a/x/y/b") && !match_path("a/**/b", "a/x/c"))
+ assert(match_path("src/**", "src") && match_path("src/**", "src/a.qq") && match_path("src/**", "src/x/y.qq") && !match_path("src/**", "src2/a.qq"))
+ assert(match_path("/etc/**/*.conf", "/etc/a.conf") && match_path("/etc/**/*.conf", "/etc/x/y/b.conf") && !match_path("/etc/**/*.conf", "etc/a.conf"))
+ // Brace alternatives + pathological `**` ReDoS guard.
+ assert(match_path("src/**/*.{qq,rs,md}", "src/a.qq") && match_path("src/**/*.{qq,rs,md}", "src/sub/lib.rs") && !match_path("src/**/*.{qq,rs,md}", "src/sub/lib.py"))
+ assert(match_path("{a,b}/{c,d}.txt", "b/c.txt") && !match_path("{a,b}/{c,d}.txt", "c/a.txt"))
+ ds_pat = str.buf_new(); for _..30 { ds_pat.push("**/a/") }; ds_pat.push("z")
+ ds_txt = str.repeat("a/", 80)
+ assert(!match_path(ds_pat.as_str(), ds_txt.as_str()))
+ // Zero-copy filter.
+ items = ["src/a.qq", "src/b.rs", "src/sub/c.qq", "README.md"]
+ got = filter("src/**/*.qq", items[..])
+ assert(got.len == 2 && got[0] == "src/a.qq" && got[1] == "src/sub/c.qq")
+ // Real temp directory walk + depth limit + cleanup.
+ td = fs.temp_dir_new("qq_glob_test_")?
+ sub = path.join(td.as_str(), "pkg/sub")
+ fs.mkdir_all(sub.as_str())?
+ f1 = path.join(td.as_str(), "root.qq"); fs.write_all(f1.as_str(), "1")?
+ f2 = path.join(td.as_str(), "pkg/a.qq"); fs.write_all(f2.as_str(), "2")?
+ f3 = path.join(td.as_str(), "pkg/b.txt"); fs.write_all(f3.as_str(), "3")?
+ f4 = path.join(td.as_str(), "pkg/sub/c.qq"); fs.write_all(f4.as_str(), "4")?
+ w_all = walk(td.as_str(), "**/*.qq")?
+ assert(w_all.len == 3 && str.ends_with(w_all[0].as_str(), "/pkg/a.qq") && str.ends_with(w_all[1].as_str(), "/pkg/sub/c.qq") && str.ends_with(w_all[2].as_str(), "/root.qq"))
+ w_top = walk(td.as_str(), "*.qq")?
+ assert(w_top.len == 1 && str.ends_with(w_top[0].as_str(), "/root.qq"))
+ w_d1 = walk(td.as_str(), "**/*.qq", 1)?
+ assert(w_d1.len == 1 && str.ends_with(w_d1[0].as_str(), "/root.qq"))
+ w_d2 = walk(td.as_str(), "**/*.qq", 2)?
+ assert(w_d2.len == 2)
+ w_br = walk(td.as_str(), "pkg/*.{qq,txt}")?
+ assert(w_br.len == 2 && str.ends_with(w_br[0].as_str(), "/pkg/a.qq") && str.ends_with(w_br[1].as_str(), "/pkg/b.txt"))
+ fs.remove_all(td.as_str())?

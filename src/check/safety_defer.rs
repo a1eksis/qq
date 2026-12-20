@@ -27,6 +27,7 @@ pub(super) enum Cleanup {
 
 pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool) -> SCtx {
     SCtx {
+        splits: Default::default(),
         auto: Default::default(), decl_vids: FxMap::default(), vid_name: Vec::new(), scopes: vec![FxMap::default()],
         self_vid: None, cap_vids: Vec::new(), params: FxMap::default(), with_roots: FxMap::default(),
         esc_ret, in_trust: false, fn_has_mem, skip_send,
@@ -315,11 +316,12 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn check_index_arg(&mut self, arena: &Arena, base: ExprId, idx: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+    pub(super) fn check_index_arg(&mut self, arena: &Arena, base: ExprId, idx: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         let mark = sc.index_roots.len();
         if self.needs_index_reservation(arena, idx, sum) { self.reserve_index(arena, base, base, sum, sc, st); }
-        self.safety_expr(arena, idx, sum, sc, st, Dest::Read);
+        let escapes = self.safety_expr(arena, idx, sum, sc, st, Dest::Read);
         sc.index_roots.truncate(mark);
+        escapes
     }
 
     pub(super) fn consume_place(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {

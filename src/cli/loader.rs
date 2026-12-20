@@ -62,6 +62,29 @@ pub fn resolve_input_files(files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Err("missing input file(s) and no qq.toml found".into())
 }
 
+// Read-only queries share the SDK fallback of serve. Never redirect a repair or preview.
+pub(super) fn query_inputs(mut files: Vec<PathBuf>, fix: bool) -> Result<Vec<PathBuf>, String> {
+    if files.is_empty() { return resolve_input_files(&files); }
+    if fix { return Ok(files); }
+    let mut sdk = None;
+    for path in &mut files {
+        let Some(sub) = path.to_str().and_then(|s| s.strip_prefix("std/")) else { continue };
+        if !is_safe_rel_import(sub) || sub.contains([':', '\r', '\n']) || Path::new(sub).components().count() > 64
+            || !fs::symlink_metadata(&*path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) { continue; }
+        if sdk.is_none() {
+            let mf = env::current_dir().ok().and_then(|p| Manifest::discover(&p).ok().flatten());
+            sdk = find_std_dir(mf.as_ref());
+        }
+        let Some(dir) = &sdk else { break };
+        if !sub.ends_with(".qq") && let Some(p) = safe_join_file(dir, &format!("{sub}.qq"))? {
+            *path = p;
+        } else if let Some(p) = safe_join_file(dir, sub)? {
+            *path = p;
+        }
+    }
+    Ok(files)
+}
+
 fn mod_name_of(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())

@@ -1,6 +1,6 @@
 use super::collect::*;
 use super::fx::*;
-use super::sigs::emit_fn_fix;
+use super::sigs::emit_insert;
 use super::*;
 
 pub(super) struct IfParts<'b> {
@@ -118,7 +118,7 @@ impl Checker<'_> {
                     self.diags.error("E104", sig_span, msg);
                 } else {
                     let at = self.header_ends.get(fi).map_or(0, |h| h.0);
-                    emit_fn_fix(self.sm, self.diags, "E104", sig_span, msg, at, &format!("|{tags}"));
+                    emit_insert(self.sm, self.diags, "E104", sig_span, msg, at, &format!("|{tags}"));
                 }
             }
         }

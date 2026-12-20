@@ -61,7 +61,7 @@ pub(super) struct Locals {
     pub bindings: Vec<Cleanup>,
     pub ids: FxMap<VarId, usize>,
     pub pointees: FxMap<VarId, VarId>,
-    pub ptr_writes: usize,
+    pub proof_uses: usize,
     pub conditional: bool,
     pub arm: Option<Arm>,
     argument: Option<ExprId>,
@@ -282,7 +282,10 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn drop_local(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries,
                              v: VarId, replace: Option<Binding>) {
-        if replace.is_some() && !sc.auto.pointees.is_empty() { sc.auto.pointees.remove(&v); }
+        if replace.is_some() {
+            sc.auto.pointees.remove(&v);
+            sc.splits.forget(v);
+        }
         let Some(bits) = st.live.remove(&v) else { return };
         let idx = sc.auto.ids[&v];
         let plans = &mut self.drops.implicit;

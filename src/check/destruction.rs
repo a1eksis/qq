@@ -268,7 +268,9 @@ impl Checker<'_> {
             Some(Expr::AddrOf(place)) => self.descriptor_local(*place, sc),
             _ => None,
         };
+        let range = init.and_then(|e| self.slice_bounds(arena, sc, e, true));
         let v = sc.def_var(key, name);
+        if let Some(r) = range { sc.splits.bind(v, r); }
         if let Some(root) = root { sc.auto.pointees.insert(v, root); }
         v
     }

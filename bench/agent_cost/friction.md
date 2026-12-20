@@ -38,7 +38,7 @@ An empirical log of recurring first-attempt agent friction patterns observed whi
 ### `F03` — Top-Level `str` Constants (`E124`, `FIXED in v0.7.4`)
 
 - **Observed during:** Authoring `bench/agent_cost/tasks/03_csv_sum/prog.qq`, `04_kv_json/prog.qq`, and `06_cli_filter/prog.qq` (as well as protocol fixtures across `std/`).
-- **Resolution (`v0.7.4`):** Immutable top-level `str` constants (`DATA = "..."`, `const MAGIC str = "QQ\0v7"`, aliases, forward refs, `DATA.len` in const expressions/array lengths, default params, and `match` patterns including `|` OR arms) now lower cleanly into `.rodata` across Stage 0, Selfhost, and all 6 backends (`examples/reflect_test.qq`, `bench/cases/reflection.py`), removing the `_data() str:` function workarounds from `03_csv_sum`, `04_kv_json`, and `06_cli_filter`.
+- **Resolution (`v0.7.4`):** Immutable top-level `str` constants (`DATA = "..."`, `const MAGIC str = "QQ\0v7"`, aliases, forward refs, `DATA.len` in const expressions/array lengths, default params, and `match` patterns including `|` OR arms) now lower cleanly into `.rodata` across Stage 0, Selfhost, and all 6 backends (`tests/qq/reflection.qq`, `bench/cases/reflection.py`), removing the `_data() str:` function workarounds from `03_csv_sum`, `04_kv_json`, and `06_cli_filter`.
 
 ### `F04` — Optional `opt == none` Equality (`FIXED in v0.7.3`)
 

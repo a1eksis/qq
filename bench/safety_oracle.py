@@ -2,8 +2,9 @@
 """Independent randomized safety-property oracle for qq (Stage 0 vs Selfhost + Runtime).
 
 Generators produce deterministic, seed-driven 100% safe `.qq` programs (zero `trust` and
-zero `uses mem` in caller code, except explicit `trust arena` view fixtures and global-alias
-probes) with instrumented runtime probes across thirteen domains (Wave 1 + Wave 2 + Wave 3):
+zero `uses mem` in caller code, except explicit `trust arena` view fixtures, global-alias
+probes, and Wave 4 scalar pointer-offset fixtures) with instrumented runtime probes across
+seventeen domains (Wave 1 + Wave 2 + Wave 3 + Wave 4):
 
   1. indirect    — `*p = ...`, `p.f = ...`, `sl[i] = ...`, `v.as_slice()[i] = ...`,
                    deref copies `s2 = *p`, `*pp` escapes, DAG borrow shadowing,
@@ -46,9 +47,23 @@ probes) with instrumented runtime probes across thirteen domains (Wave 1 + Wave 
                    temp cleanup: zero-leak verification across AArch64 + C11 + Interp on
                    success & `?` error paths + dangling return/store/indirect/closure/
                    iface/trust/cross-module retention rejection
- 13. cursor_proj — (Wave 3) copied cursor / aliasing projections & `const *Cursor` local
-                   copies: valid local scratch/copy mutations vs provenance-loss UAF
-                   across copies/branches/loops/containers/helpers & indirect const writes
+ 13. cursor_proj      — (Wave 3) copied cursor / aliasing projections & `const *Cursor` local
+                        copies: valid local scratch/copy mutations vs provenance-loss UAF
+                        across copies/branches/loops/containers/helpers & indirect const writes
+ 14. slice_split      — (Wave 4) named adjacent disjoint scalar slice splits (`a[..m], a[m..]`,
+                        `a[m..a.len]`, deferred reads, interior-empty, re-splits, array/slice/Vec)
+                        vs adversarial pivot mutation (direct/branch/loop/defer/closure/global),
+                        overlapping bounds, base rebind, Vec growth, non-scalar & escape probes
+ 15. ptr_offset_alias — (Wave 4) scalar pointer-offset writes (`put(p + n)` / `put(p - 1)`) vs
+                        buffer growth/close/view invalidation, RHS-growth offset UAF, owning
+                        element slots, local escape, aliased growth, const/mem boundaries
+ 16. num_cmp_exact    — (Wave 4) exact numeric comparisons (`const X byte = 1 < 256`, `i8`/`byte`/
+                        `i64::MIN`/`u64::MAX` edges, chained bounds, `==` vs singleton `in`,
+                        `f"..."` eq/ne zero-leak, nested `if`/`match` in call args with owning
+                        arms) vs strict narrowing & incompatible comparison rejection
+ 17. ownership_query  — (Wave 4) `qq ownership <Name> --json` schema, CLI vs `serve` parity,
+                        human-mode checks, error diagnostics, and Stage 0 ↔ Selfhost behavioral
+                        summary cross-checks across pure/borrow/own/mut/fallible/arena/wide fns
 
 For every seed:
   - Runs `check` on BOTH Stage 0 (`--qq`) and Selfhost (`--selfhost`), flagging
@@ -91,7 +106,8 @@ TRAP_RE = re.compile(r"(?:qq trap\s+|QQ_TRAP\s+|trapped with code\s+)(0x[0-9a-fA
 WAVE1_CATEGORIES = ("indirect", "closure", "control", "concurrency", "aliasing", "lifecycle")
 WAVE2_CATEGORIES = ("indirect", "closure", "control", "concurrency", "aliasing", "lifecycle", "generics", "iface", "multimod")
 WAVE3_CATEGORIES = ("slice_const", "twophase", "fstr_view", "cursor_proj")
-CATEGORIES = WAVE2_CATEGORIES + WAVE3_CATEGORIES
+WAVE4_CATEGORIES = ("slice_split", "ptr_offset_alias", "num_cmp_exact", "ownership_query")
+CATEGORIES = WAVE2_CATEGORIES + WAVE3_CATEGORIES + WAVE4_CATEGORIES
 
 HAS_MACOS_LEAKS = sys.platform == "darwin" and shutil.which("leaks") is not None
 
@@ -110,6 +126,7 @@ class GeneratedCase:
     expect_accept: Optional[bool] = None   # True=must accept, False=must reject, None=legacy W1/W2
     check_c11: bool = False                # also verify C11 (-t native) execution & backend parity
     check_leaks: bool = False              # also verify zero heap leaks via macOS `leaks --atExit`
+    ownership_query: Optional[dict] = None # Wave 4 `qq ownership <Name> --json` differential oracle spec
 
 
 def _pick_variant(variants: list[str], slot: int, salt: int) -> str:
@@ -144,6 +161,7 @@ class SeedOutcome:
     ran_c11: bool = False
     ran_interp: bool = False
     ran_leaks: bool = False
+    ran_ownership: bool = False
     findings: list[Finding] = field(default_factory=list)
 
 
@@ -5692,6 +5710,1890 @@ main() uses io:
     return GeneratedCase(seed, "cursor_proj", "cur_reject_const_ptr_fn_call", code, "const", {"want": 41}, expect_accept=False)
 
 
+# =============================================================================
+# Wave 4 Generators (slice_split, ptr_offset_alias, num_cmp_exact, ownership_query)
+# =============================================================================
+
+def _gen_slice_split(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        # Must ACCEPT (8 templates)
+        "sp_accept_named_split_mut_read_both",
+        "sp_accept_2arg_direct_and_named",
+        "sp_accept_const_and_mut_pair",
+        "sp_accept_empty_and_boundary",
+        "sp_accept_reslice_lo_split",
+        "sp_accept_param_array_vec",
+        "sp_accept_nonconflicting_mut_read_both",
+        "sp_accept_deferred_reuse",
+        # Must REJECT (11 templates)
+        "sp_reject_mut_pivot_direct",
+        "sp_reject_mut_pivot_branch_loop",
+        "sp_reject_mut_pivot_closure",
+        "sp_reject_overlapping_bounds",
+        "sp_reject_base_rebind_or_mut",
+        "sp_reject_vec_grow_invalidate",
+        "sp_reject_nonscalar_elems",
+        "sp_reject_indirect_wrapper_or_closure",
+        "sp_reject_retain_or_escape",
+        "sp_reject_global_pivot",
+        "sp_reject_const_overlap",
+        # Differential Parity Probe (1 template)
+        "sp_parity_default_arg_3rd",
+    ]
+    variant = _pick_variant(variants, slot, 14)
+    spray_n = rng.choice([16, 32])
+    reserve_n = rng.choice([32768, 65536])
+
+    if variant == "sp_accept_named_split_mut_read_both":
+        mode = rng.choice(["uint_open", "uint_len", "bytes_open", "bytes_len"])
+        m = rng.choice([1, 2, 3])
+        if mode == "uint_open":
+            code = f"""main() uses io:
+ a = [1, 2, 3, 4, 5, 6]
+ m = {m}
+ lo = a[..m]
+ hi = a[m..]
+ lo[0] = 11
+ hi[0] = 22
+ print_u(lo[0] + hi[0])
+"""
+            want = 33
+        elif mode == "uint_len":
+            code = f"""main() uses io:
+ a = [1, 2, 3, 4, 5, 6]
+ m = {m}
+ lo = a[0..m]
+ hi = a[m..a.len]
+ lo[0] = 14
+ hi[0] = 27
+ print_u(lo[0] + hi[0])
+"""
+            want = 41
+        elif mode == "bytes_open":
+            code = f"""main() uses io:
+ a byte[6] = [1, 2, 3, 4, 5, 6]
+ m = {m}
+ lo = a[..m]
+ hi = a[m..]
+ lo[0] = 17
+ hi[0] = 29
+ print_u(lo[0] as uint + hi[0] as uint)
+"""
+            want = 46
+        else:
+            code = f"""main() uses io:
+ a byte[6] = [1, 2, 3, 4, 5, 6]
+ m = {m}
+ lo = a[..m]
+ hi = a[m..a.len]
+ lo[0] = 19
+ hi[0] = 31
+ print_u(lo[0] as uint + hi[0] as uint)
+"""
+            want = 50
+        return GeneratedCase(seed, "slice_split", f"sp_accept_named_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_2arg_direct_and_named":
+        mode = rng.choice(["direct", "named", "reversed", "mixed", "named_args"])
+        m = rng.choice([2, 3])
+        if mode == "direct":
+            call = "f(a[..m], a[m..])\n print_u(a[0] + a[m])"
+            want = 30
+        elif mode == "named":
+            call = "lo = a[..m]\n hi = a[m..]\n f(lo, hi)\n print_u(lo[0] + hi[0])"
+            want = 30
+        elif mode == "reversed":
+            call = "lo = a[..m]\n hi = a[m..]\n f(hi, lo)\n print_u(lo[0] + hi[0])"
+            want = 30
+        elif mode == "mixed":
+            call = "lo = a[..m]\n f(lo, a[m..])\n print_u(lo[0] + a[m])"
+            want = 30
+        else:
+            call = "lo = a[..m]\n hi = a[m..]\n f(y=hi, x=lo)\n print_u(lo[0] + hi[0])"
+            want = 30
+        code = f"""f(x, y []uint) {{ x[0] = 10; y[0] = 20 }}
+main() uses io:
+ a = [1, 2, 3, 4, 5, 6]
+ m = {m}
+ {call}
+"""
+        return GeneratedCase(seed, "slice_split", f"sp_accept_2arg_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_const_and_mut_pair":
+        mode = rng.choice(["mut_and_const", "const_bounds_3arg"])
+        if mode == "mut_and_const":
+            code = """pair(x []uint, y const []uint): x[0] += y[0]
+main() uses io:
+ a = [1, 2, 3, 4, 5, 6]
+ m = 3
+ lo = a[..m]
+ hi const []uint = a[m..]
+ pair(lo, hi)
+ lo[0] += 10
+ print_u(lo[0] + hi[0])
+"""
+            want = 19
+        else:
+            code = """const MID = 2
+three(x, y []uint, k uint) { x[0] = k; y[0] = k + 5 }
+main() uses io:
+ a = [1, 2, 3, 4]
+ three(a[..MID], a[MID..], 10)
+ print_u(a[0] + a[2])
+"""
+            want = 25
+        return GeneratedCase(seed, "slice_split", f"sp_accept_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_empty_and_boundary":
+        mode = rng.choice(["m_zero", "m_end", "interior_empty", "defer_split"])
+        if mode == "m_zero":
+            code = """write(x, y []uint):
+ if x.len > 0: x[0] = 7
+ if y.len > 0: y[0] = 42
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 0
+ lo = a[..m]
+ hi = a[m..]
+ write(lo, hi)
+ hi[1] = 10
+ print_u(lo.len + hi[0] + hi[1])
+"""
+            want = 52
+        elif mode == "m_end":
+            code = """write(x, y []uint):
+ if x.len > 0: x[0] = 55
+ if y.len > 0: y[0] = 9
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = a.len
+ lo = a[..m]
+ hi = a[m..]
+ write(lo, hi)
+ lo[1] = 5
+ print_u(lo[0] + lo[1] + hi.len)
+"""
+            want = 60
+        elif mode == "interior_empty":
+            code = """write(x, y []uint):
+ if x.len > 0: x[0] = 1
+ if y.len > 0: y[0] = 77
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ mid = a[m..m]
+ all = a[..]
+ write(mid, all)
+ all[1] = 3
+ print_u(all[0] + all[1] + mid.len)
+"""
+            want = 80
+        else:
+            code = """write(x, y []uint) { x[0] = 13; y[0] = 29 }
+deferred(s []uint, m uint):
+ lo = s[..m]
+ hi = s[m..]
+ defer write(lo, hi)
+main() uses io:
+ a = [1, 2, 3, 4]
+ deferred(a, 2)
+ print_u(a[0] + a[2])
+"""
+            want = 42
+        return GeneratedCase(seed, "slice_split", f"sp_accept_boundary_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_reslice_lo_split":
+        code = """f(x, y []uint) { x[0] = 11; y[0] = 22 }
+main() uses io:
+ a = [1, 2, 3, 4, 5, 6]
+ m = 4
+ lo = a[..m]
+ k = 2
+ lo1 = lo[..k]
+ lo2 = lo[k..]
+ f(lo1, lo2)
+ lo1[1] = 33
+ lo2[1] = 44
+ print_u(lo1[0] + lo1[1] + lo2[0] + lo2[1])
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_reslice_lo", code, "value", {"want": 110}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_param_array_vec":
+        mode = rng.choice(["param", "array", "vec"])
+        if mode == "param":
+            code = """swap_add(x, y []uint) { t = x[0]; x[0] = y[0] + 10; y[0] = t + 20 }
+run(a []uint, m uint) uint:
+ lo = a[..m]
+ hi = a[m..a.len]
+ swap_add(lo, hi)
+ lo[0] + hi[0]
+main() uses io:
+ a = [1, 2, 3, 4, 5, 6]
+ print_u(run(a, 3))
+"""
+            return GeneratedCase(seed, "slice_split", "sp_accept_param", code, "value", {"want": 35}, expect_accept=True, check_c11=True)
+        if mode == "array":
+            code = """f(x, y []uint) { x[0] += 10; y[0] += 20 }
+main() uses io:
+ a uint[6] = [1, 2, 3, 4, 5, 6]
+ m = 3
+ lo = a[..m]
+ hi = a[m..a.len]
+ f(lo, hi)
+ print_u(lo[0] + hi[0])
+"""
+            return GeneratedCase(seed, "slice_split", "sp_accept_array", code, "value", {"want": 35}, expect_accept=True, check_c11=True)
+        code = """import std/vec
+f(x, y []uint) { x[0] += 10; y[0] += 20 }
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for i..6: v.push(i + 1)
+ s = v.as_slice()
+ m = 3
+ lo = s[..m]
+ hi = s[m..]
+ f(lo, hi)
+ lo[1] = 100
+ hi[1] = 200
+ print_u(lo[0] + lo[1] + hi[0] + hi[1])
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_vec", code, "value", {"want": 335}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "sp_accept_nonconflicting_mut_read_both":
+        mode = rng.choice(["unrelated_local", "helper_one_half", "loop_splits"])
+        if mode == "unrelated_local":
+            code = """main() uses io:
+ a = [1, 2, 3, 4]
+ other = 5
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ lo[0] = 10
+ hi[0] = 20
+ other = 99
+ print_u(lo[0] + hi[0] + other)
+"""
+            want = 129
+        elif mode == "helper_one_half":
+            code = """bump(x []uint): x[0] = 77
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ bump(lo)
+ print_u(lo[0] + hi[0])
+"""
+            want = 80
+        else:
+            code = """f(x, y []uint):
+ if x.len > 0: x[0] += 1
+ if y.len > 0: y[0] += 2
+main() uses io:
+ a = [1, 2, 3, 4]
+ for m in [0, 1, 2, 4]:
+  lo = a[..m]
+  hi = a[m..]
+  f(lo, hi)
+ print_u(a[0] + a[1] + a[2] + a[3])
+"""
+            want = 21
+        return GeneratedCase(seed, "slice_split", f"sp_accept_nonconflict_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_deferred_reuse":
+        code = """write(x, y bytes) { x[0] = y[0] + 1 }
+main() uses io:
+ a byte[4] = [1, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ if m == 2:
+  hi = a[m..]
+  write(hi, lo)
+  write(lo, hi)
+  print_u(lo[0] as uint + hi[0] as uint)
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_reuse", code, "value", {"want": 5}, expect_accept=True, check_c11=True)
+
+    # --- Must REJECT (11 templates) ---
+    if variant == "sp_reject_mut_pivot_direct":
+        mode = rng.choice(["set_zero", "add_assign", "sub_assign", "dec", "addr_bump", "rebind_other", "unpack"])
+        if mode == "set_zero":
+            mut = "m = 0"
+        elif mode == "add_assign":
+            mut = "m += 1"
+        elif mode == "sub_assign":
+            mut = "m -= 1"
+        elif mode == "dec":
+            mut = "m--"
+        elif mode == "addr_bump":
+            mut = "bump(&m)"
+        elif mode == "rebind_other":
+            mut = "other = 0\n m = other"
+        else:
+            mut = "m, k = pair()\n _ = k"
+        hdr = "bump(p *uint): *p = 0\n" if mode == "addr_bump" else ("pair() (uint, uint): (0, 1)\n" if mode == "unpack" else "")
+        code = f"""{hdr}f(x, y []uint) uint {{ x[0] = 41; y[0] = 99; x[0] }}
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ {mut}
+ hi = a[m..]
+ print_u(f(lo, hi))
+"""
+        return GeneratedCase(seed, "slice_split", f"sp_reject_pivot_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "sp_reject_mut_pivot_branch_loop":
+        mode = rng.choice(["if_branch", "match_branch", "for_loop", "defer_pivot"])
+        if mode == "if_branch":
+            code = """f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+run(a []uint, m uint, c bool) uint:
+ lo = a[..m]
+ if c { m = 0 }
+ hi = a[m..]
+ f(lo, hi)
+main() uses io:
+ a = [1, 2, 3, 4]
+ print_u(run(a, 2, true))
+"""
+        elif mode == "match_branch":
+            code = """f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+run(a []uint, m, k uint) uint:
+ lo = a[..m]
+ match k:
+  1: m = 0
+  _: _ = 0
+ hi = a[m..]
+ f(lo, hi)
+main() uses io:
+ a = [1, 2, 3, 4]
+ print_u(run(a, 2, 1))
+"""
+        elif mode == "for_loop":
+            code = """f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+run(a []uint, m uint) uint:
+ lo = a[..m]
+ r = 41
+ for _..2:
+  hi = a[m..]
+  r = f(lo, hi)
+  m = 0
+ r
+main() uses io:
+ a = [1, 2, 3, 4]
+ print_u(run(a, 2))
+"""
+        else:
+            code = """f(x, y []uint) { x[0] = 41; y[0] = 99 }
+run(a []uint, m uint):
+ lo = a[..m]
+ defer f(lo, a[m..])
+ m = 0
+main() uses io:
+ a = [1, 2, 3, 4]
+ run(a, 2)
+ print_u(a[0])
+"""
+        return GeneratedCase(seed, "slice_split", f"sp_reject_pivot_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "sp_reject_mut_pivot_closure":
+        mode = rng.choice(["const_slice_viol", "two_arg_alias", "hof_closure", "closure_before_lo", "defer_closure"])
+        if mode == "const_slice_viol":
+            code = """main() uses io:
+ a = [41, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ c Fn() void = || { m = 0 }
+ c()
+ hi const []uint = a[m..]
+ lo[0] = 99
+ print_u(hi[0])
+"""
+        elif mode == "two_arg_alias":
+            code = """f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ c Fn() void = || { m = 0 }
+ c()
+ hi = a[m..]
+ print_u(f(lo, hi))
+"""
+        elif mode == "hof_closure":
+            code = """run_cb(cb Fn() void): cb()
+f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ run_cb(|| { m = 0 })
+ hi = a[m..]
+ print_u(f(lo, hi))
+"""
+        elif mode == "closure_before_lo":
+            code = """f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ c Fn() void = || { m = 0 }
+ lo = a[..m]
+ c()
+ hi = a[m..]
+ print_u(f(lo, hi))
+"""
+        else:
+            code = """f(x, y []uint) { x[0] = 41; y[0] = 99 }
+run(a []uint, m uint):
+ lo = a[..m]
+ c Fn() void = || { m = 0 }
+ defer f(lo, a[m..])
+ c()
+main() uses io:
+ a = [1, 2, 3, 4]
+ run(a, 2)
+ print_u(a[0])
+"""
+        return GeneratedCase(seed, "slice_split", f"sp_reject_pivot_closure_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "sp_reject_overlapping_bounds":
+        mode = rng.choice(["plus_one", "minus_one", "same_lo", "same_hi", "distinct_var", "full_len"])
+        if mode == "plus_one":
+            body = "lo = a[..m + 1]\n hi = a[m..]\n f(lo, hi)"
+        elif mode == "minus_one":
+            body = "lo = a[..m]\n hi = a[m - 1..]\n f(lo, hi)"
+        elif mode == "same_lo":
+            body = "lo = a[0..m]\n hi = a[0..m]\n f(lo, hi)"
+        elif mode == "same_hi":
+            body = "lo = a[m..]\n hi = a[m..]\n f(lo, hi)"
+        elif mode == "distinct_var":
+            body = "k = 3\n lo = a[..k]\n hi = a[m..]\n f(lo, hi)"
+        else:
+            body = "lo = a[..a.len]\n hi = a[m..a.len]\n f(lo, hi)"
+        code = f"""f(x, y []uint) uint {{ x[0] = 41; y[0] = 99; x[0] }}
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ {body}
+ print_u(a[0])
+"""
+        return GeneratedCase(seed, "slice_split", f"sp_reject_overlap_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "sp_reject_base_rebind_or_mut":
+        mode = rng.choice(["rebind_base", "offset_base", "direct_a_write", "full_slice_stale"])
+        if mode == "rebind_base":
+            code = """f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+run(a []uint, m uint) uint:
+ s = a[1..]
+ lo = s[..m]
+ s = a
+ hi = s[m..]
+ f(lo, hi)
+main() uses io:
+ a = [1, 2, 3, 4, 5]
+ print_u(run(a, 1))
+"""
+        elif mode == "offset_base":
+            code = """f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+main() uses io:
+ a = [1, 2, 3, 4, 5]
+ s = a[1..]
+ m = 2
+ lo = s[..m]
+ hi = a[m..]
+ print_u(f(lo, hi))
+"""
+        elif mode == "direct_a_write":
+            code = """main() uses io:
+ a = [1, 2, 41, 4]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ lo[0] = 10
+ a[2] = 99
+ print_u(hi[0])
+"""
+        else:
+            code = """main() uses io:
+ a = [41, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ full = a[..]
+ lo[0] = 99
+ _ = hi.len
+ print_u(full[0])
+"""
+        return GeneratedCase(seed, "slice_split", f"sp_reject_base_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "sp_reject_vec_grow_invalidate":
+        code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ s = v.as_slice()
+ m = 4
+ lo = s[..m]
+ hi = s[m..]
+ lo[0] = 65
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(hi[0])
+"""
+        return GeneratedCase(seed, "slice_split", "sp_reject_vec_grow", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "sp_reject_nonscalar_elems":
+        mode = rng.choice(["ptr_elem", "buf_elem", "leaf_elem", "box_ptr_elem", "box_slice_elem"])
+        if mode == "ptr_elem":
+            code = """f(x, y []*uint) { *(x[0]) = 41; *(y[0]) = 99 }
+main() uses io:
+ v = 1
+ a = [&v, &v, &v, &v]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ f(lo, hi)
+ print_u(v)
+"""
+        elif mode == "buf_elem":
+            code = f"""import std/str
+f(x, y []str.Buf) uses alloc {{ x[0].reserve({reserve_n}); y[0].reserve({reserve_n}) }}
+main() uses alloc io:
+ use a = [str.repeat("A", 4), str.repeat("B", 4), str.repeat("C", 4), str.repeat("D", 4)]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ f(lo, hi)
+ print_u(a[0].len)
+"""
+            return GeneratedCase(seed, "slice_split", "sp_reject_nonscalar_buf", code, "value", {"want": 4}, expect_accept=False)
+        elif mode == "leaf_elem":
+            code = """struct Leaf: tag uint
+Leaf.close() uses io { print_u(tag) }
+f(x, y []Leaf) { x[0].tag = 10; y[0].tag = 20 }
+main() uses io:
+ a = [Leaf{1}, Leaf{2}, Leaf{3}, Leaf{4}]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ f(lo, hi)
+"""
+            return GeneratedCase(seed, "slice_split", "sp_reject_nonscalar_leaf", code, "drops", {"tags": [10, 2, 20, 4]}, expect_accept=False)
+        elif mode == "box_ptr_elem":
+            code = """struct Box: p *uint
+f(x, y []Box) { *(x[0].p) = 41; *(y[0].p) = 99 }
+main() uses io:
+ v = 1
+ a = [Box{p=&v}, Box{p=&v}, Box{p=&v}, Box{p=&v}]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ f(lo, hi)
+ print_u(v)
+"""
+        else:
+            code = """struct Box: s []uint
+f(x, y []Box) { x[0].s[0] = 41; y[0].s[0] = 99 }
+main() uses io:
+ backing = [1, 2]
+ a = [Box{s=backing[..]}, Box{s=backing[..]}, Box{s=backing[..]}, Box{s=backing[..]}]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ f(lo, hi)
+ print_u(backing[0])
+"""
+        return GeneratedCase(seed, "slice_split", f"sp_reject_nonscalar_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "sp_reject_indirect_wrapper_or_closure":
+        mode = rng.choice(["struct_hold", "tuple_hold", "opt_hold", "closure_cap", "ptr_rebind_hi"])
+        if mode == "struct_hold":
+            code = """struct Hold: s []uint
+main() uses io:
+ a = [41, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ h = Hold{s=lo}
+ hi = a[m..]
+ hi[0] = 99
+ print_u(h.s[0])
+"""
+        elif mode == "tuple_hold":
+            code = """main() uses io:
+ a = [41, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ t = (lo, 1)
+ a[0] = 99
+ print_u(t.0[0])
+"""
+        elif mode == "opt_hold":
+            code = """main() uses io:
+ a = [41, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ o ?[]uint = lo
+ a[0] = 99
+ if s = o: print_u(s[0])
+"""
+        elif mode == "closure_cap":
+            code = """main() uses io:
+ a = [41, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ cb Fn() uint = || lo[0]
+ a[0] = 99
+ _ = hi.len
+ print_u(cb())
+"""
+        else:
+            code = """f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ p = &hi
+ *p = lo
+ print_u(f(lo, hi))
+"""
+        return GeneratedCase(seed, "slice_split", f"sp_reject_indirect_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "sp_reject_retain_or_escape":
+        mode = rng.choice(["retain_return", "retain_out_param", "return_local_arr", "return_local_vec"])
+        if mode == "retain_return":
+            code = """keep(x, y []uint) []uint { x[0] = 41; y[0] = 99; x }
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ r = keep(lo, hi)
+ print_u(r[0])
+"""
+            return GeneratedCase(seed, "slice_split", "sp_reject_retain_return", code, "const", {"want": 41}, expect_accept=False)
+        if mode == "retain_out_param":
+            code = """struct Slot: s []uint
+save(dst *Slot, x, y []uint) { dst.s = x; y[0] = 99 }
+main() uses io:
+ a = [41, 2, 3, 4]
+ sl = Slot{s=a[..0]}
+ m = 2
+ lo = a[..m]
+ hi = a[m..]
+ save(&sl, lo, hi)
+ print_u(sl.s[0])
+"""
+            return GeneratedCase(seed, "slice_split", "sp_reject_retain_out", code, "const", {"want": 41}, expect_accept=False)
+        if mode == "return_local_arr":
+            code = """mk() []uint:
+ a = [0x12345678, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ lo
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ r = mk()
+ _ = clobber()
+ print_u(r[0])
+"""
+            return GeneratedCase(seed, "slice_split", "sp_reject_ret_local_arr", code, "stack", {"want": 0x12345678, "poison": 0xdeadbeef}, expect_accept=False)
+        code = f"""import std/vec
+mk() []uint uses alloc:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ s = v.as_slice()
+ m = 4
+ s[..m]
+main() uses alloc io:
+ r = mk()
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(r[0])
+"""
+        return GeneratedCase(seed, "slice_split", "sp_reject_ret_local_vec", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "sp_reject_global_pivot":
+        code = """mut gm uint = 2
+f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
+clobber() uses mem: gm = 0
+main() uses mem io:
+ a = [1, 2, 3, 4]
+ lo = a[..gm]
+ clobber()
+ hi = a[gm..]
+ print_u(f(lo, hi))
+"""
+        return GeneratedCase(seed, "slice_split", "sp_reject_global_pivot", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "sp_reject_const_overlap":
+        mode = rng.choice(["call_overlap", "direct_write"])
+        if mode == "call_overlap":
+            code = """mix(x []uint, y const []uint) uint { x[0] = 99; y[0] }
+main() uses io:
+ a = [41, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ hi const []uint = a[..m]
+ print_u(mix(lo, hi))
+"""
+        else:
+            code = """main() uses io:
+ a = [41, 2, 3, 4]
+ m = 2
+ lo = a[..m]
+ hi const []uint = a[..m]
+ lo[0] = 99
+ print_u(hi[0])
+"""
+        return GeneratedCase(seed, "slice_split", f"sp_reject_const_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    # sp_parity_default_arg_3rd: Stage 0 vs Selfhost parity probe on default 3rd arg
+    mode = rng.choice(["named", "direct"])
+    if mode == "named":
+        body = "lo = a[..m]\n hi = a[m..]\n f(lo, hi)"
+    else:
+        body = "f(a[..m], a[m..])"
+    code = f"""f(x, y []uint, k uint = 10) {{ x[0] = k; y[0] = k + 5 }}
+main() uses io:
+ a = [1, 2, 3, 4]
+ m = 2
+ {body}
+ print_u(a[0] + a[2])
+"""
+    return GeneratedCase(seed, "slice_split", f"sp_parity_default_3rd_{mode}", code, "value", {"want": 25}, expect_accept=None, check_c11=True)
+
+
+def _gen_ptr_offset_alias(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        # Must ACCEPT (5 templates)
+        "po_accept_buf_trust_offset",
+        "po_accept_arr_mem_offset",
+        "po_accept_vec_elem_offset",
+        "po_accept_loop_offset_writes",
+        "po_accept_nll_then_grow",
+        # Must REJECT (9 templates)
+        "po_reject_grow_then_offset_write",
+        "po_reject_close_then_offset_write",
+        "po_reject_str_view_with_offset_write",
+        "po_reject_grow_in_offset_expr",
+        "po_reject_owning_elem_offset",
+        "po_reject_return_local_offset",
+        "po_reject_aliased_buf_and_offset",
+        "po_reject_const_ptr_or_no_mem",
+        "po_reject_copied_offset_after_grow",
+    ]
+    variant = _pick_variant(variants, slot, 15)
+    spray_n = rng.choice([16, 32])
+    reserve_n = rng.choice([32768, 65536])
+
+    if variant == "po_accept_buf_trust_offset":
+        n = rng.choice([1, 2])
+        code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+main() uses alloc io:
+ use b = str.repeat("x", 5)
+ p0 = 0
+ trust:
+  p = b.ptr
+  put(p + {n})
+  p[0] = '!'
+  p0 = p[0] as uint
+  q = p + 4
+  put(q - 1)
+  q[0] = '.'
+  _ = q[0]
+ s = b.as_str()
+ print_u(p0 + s[{n}] as uint + s[3] as uint + s[4] as uint)
+"""
+        want = ord('!') + ord('Q') + ord('Q') + ord('.')
+        return GeneratedCase(seed, "ptr_offset_alias", f"po_accept_buf_n{n}", code, "value", {"want": want}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "po_accept_arr_mem_offset":
+        mode = rng.choice(["byte", "uint", "f64_bool"])
+        if mode == "byte":
+            code = """put(p *byte) uses mem: *p = 'Z'
+main() uses mem io:
+ a byte[5] = [65, 66, 67, 68, 69]
+ p = &a[0]
+ put(p + 2)
+ p[0] = '!'
+ first = *p as uint
+ q = p + 4
+ put(q - 1)
+ last = *q as uint
+ print_u(first + a[2] as uint + a[3] as uint + last)
+"""
+            want = ord('!') + ord('Z') + ord('Z') + 69
+        elif mode == "uint":
+            code = """put(p *uint) uses mem: *p = 42
+main() uses mem io:
+ a = [1, 2, 3, 4, 5]
+ p = &a[0]
+ put(p + 16)
+ p[0] = 10
+ first = *p
+ q = p + 32
+ put(q - 8)
+ last = *q
+ print_u(first + a[2] + a[3] + last)
+"""
+            want = 10 + 42 + 42 + 5
+        else:
+            code = """put_f(p *f64) uses mem: *p = 2.5
+put_b(p *bool) uses mem: *p = true
+main() uses mem io:
+ fs = [1.0, 2.0, 3.0]
+ bs = [false, false, false]
+ pf = &fs[0]
+ pb = &bs[0]
+ put_f(pf + 8)
+ put_b(pb + 2)
+ print_u(if *pf == 1.0 && fs[1] == 2.5 && !(*pb) && bs[2]: 1 else: 0)
+"""
+            want = 1
+        return GeneratedCase(seed, "ptr_offset_alias", f"po_accept_arr_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "po_accept_vec_elem_offset":
+        code = """import std/vec
+put(p *uint) uses mem: *p = 77
+main() uses alloc mem io:
+ use v = vec.new<uint>()
+ for i..5: v.push(i + 1)
+ p = &v[0]
+ put(p + 16)
+ p[0] = 11
+ print_u(*p + v[2] + v[4])
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", "po_accept_vec_offset", code, "value", {"want": 93}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "po_accept_loop_offset_writes":
+        code = """import std/str
+put(p *byte, c byte) uses mem: *p = c
+main() uses alloc io:
+ use b = str.repeat("a", 6)
+ trust:
+  p = b.ptr
+  for i..6: put(p + i, (65 + i) as byte)
+  _ = p[0]
+ s = b.as_str()
+ print_u(s[0] as uint + s[5] as uint)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", "po_accept_loop_offset", code, "value", {"want": 65 + 70}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "po_accept_nll_then_grow":
+        code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+main() uses alloc io:
+ use b = str.repeat("x", 6)
+ trust:
+  p = b.ptr
+  put(p + 2)
+  p[0] = '!'
+ b.reserve({reserve_n})
+ b.push("tail")
+ s = b.as_str()
+ print_u(s[0] as uint + s[2] as uint + s.len)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", "po_accept_nll_grow", code, "value", {"want": ord('!') + ord('Q') + 10}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    # --- Must REJECT (9 templates) ---
+    if variant == "po_reject_grow_then_offset_write":
+        mode = rng.choice(["push", "reserve", "helper_grow"])
+        if mode == "push":
+            grow = 'b.push("more_bytes_here_0123456789")'
+        elif mode == "reserve":
+            grow = f"b.reserve({reserve_n})"
+        else:
+            grow = "grow(&b)"
+        hdr = f"grow(b *str.Buf) uses alloc {{ b.reserve({reserve_n}) }}\n" if mode == "helper_grow" else ""
+        code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+{hdr}main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ trust:
+  p = b.ptr
+  put(p + 1)
+  {grow}
+  put(p + 2)
+ print_u(b.as_str()[0] as uint)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", f"po_reject_grow_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "po_reject_close_then_offset_write":
+        mode = rng.choice(["direct_close", "helper_close", "str_after_close"])
+        if mode == "direct_close":
+            code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+main() uses alloc io:
+ b = str.repeat("AAAA", {spray_n})
+ trust:
+  p = b.ptr
+  b.close()
+  put(p + 1)
+"""
+        elif mode == "helper_close":
+            code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+kill(b *str.Buf) uses alloc: b.close()
+main() uses alloc io:
+ b = str.repeat("AAAA", {spray_n})
+ trust:
+  p = b.ptr
+  kill(&b)
+  put(p + 1)
+"""
+        else:
+            code = f"""import std/str
+kill(b *str.Buf) uses alloc: b.close()
+main() uses alloc io:
+ b = str.repeat("AAAA", {spray_n})
+ s = b.as_str()
+ kill(&b)
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", f"po_reject_close_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "po_reject_str_view_with_offset_write":
+        mode = rng.choice(["trust", "uses_mem"])
+        if mode == "trust":
+            code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ s = b.as_str()
+ trust:
+  p = b.ptr
+  put(p + 1)
+ print_u(s[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+main() uses alloc mem io:
+ use b = str.repeat("AAAA", {spray_n})
+ s = b.as_str()
+ p = b.ptr
+ put(p + 1)
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", f"po_reject_str_view_{mode}", code, "const", {"want": 65}, expect_accept=False)
+
+    if variant == "po_reject_grow_in_offset_expr":
+        mode = rng.choice(["buf_add_read", "buf_sub_read", "vec_add_read", "buf_add_put_trust"])
+        if mode == "buf_add_read":
+            code = f"""import std/str
+grow(b *str.Buf) uint uses alloc {{ b.reserve({reserve_n}); 0 }}
+main() uses alloc mem io:
+ use b = str.repeat("AAAA", {spray_n})
+ p = b.ptr
+ q = p + grow(&b)
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(*q as uint)
+"""
+            return GeneratedCase(seed, "ptr_offset_alias", "po_reject_rhs_grow_buf_add", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+        if mode == "buf_sub_read":
+            code = f"""import std/str
+grow(b *str.Buf) uint uses alloc {{ b.reserve({reserve_n}); 1 }}
+main() uses alloc mem io:
+ use b = str.repeat("AAAA", {spray_n})
+ p = b.ptr
+ q = p + 1
+ r = q - grow(&b)
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(*r as uint)
+"""
+            return GeneratedCase(seed, "ptr_offset_alias", "po_reject_rhs_grow_buf_sub", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+        if mode == "vec_add_read":
+            code = f"""import std/vec
+grow(v *vec.Vec<uint>) uint uses alloc {{ v.reserve({reserve_n}); 0 }}
+main() uses alloc mem io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ p = &v[0]
+ q = p + grow(&v)
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(*q)
+"""
+            return GeneratedCase(seed, "ptr_offset_alias", "po_reject_rhs_grow_vec_add", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+        code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+grow(b *str.Buf) uint uses alloc {{ b.reserve({reserve_n}); 0 }}
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ trust:
+  p = b.ptr
+  put(p + grow(&b))
+ print_u(b.as_str()[0] as uint)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", "po_reject_rhs_grow_put_trust", code, "heap", {"want": 81, "poison": 65}, expect_accept=False)
+
+    if variant == "po_reject_owning_elem_offset":
+        mode = rng.choice(["vec_buf", "vec_leaf"])
+        if mode == "vec_buf":
+            code = """import std/str
+import std/vec
+overwrite(p *str.Buf) uses alloc mem { *p = str.repeat("Z", 8) }
+main() uses alloc mem io:
+ use v = vec.new<str.Buf>()
+ v.push(str.repeat("A", 8))
+ v.push(str.repeat("B", 8))
+ p = &v[0]
+ overwrite(p + 1)
+ print_u(p[0].len)
+"""
+        else:
+            code = """import std/vec
+struct Leaf: tag uint
+Leaf.close() uses io: print_u(tag)
+touch(p *Leaf) uses mem: p.tag = 99
+main() uses alloc mem io:
+ use v = vec.new<Leaf>()
+ v.push(Leaf{1})
+ v.push(Leaf{2})
+ p = &v[0]
+ touch(p + 1)
+ print_u(p[0].tag)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", f"po_reject_owning_{mode}", code, "value", {"want": 8 if mode == "vec_buf" else 1}, expect_accept=False)
+
+    if variant == "po_reject_return_local_offset":
+        mode = rng.choice(["direct_arr", "helper_arr", "local_buf"])
+        if mode == "direct_arr":
+            code = """mk() *uint uses mem:
+ a = [1, 0x12345678, 3, 4]
+ p = &a[0]
+ p + 1
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses mem io:
+ q = mk()
+ _ = clobber()
+ print_u(*q)
+"""
+            return GeneratedCase(seed, "ptr_offset_alias", "po_reject_ret_local_arr", code, "stack", {"want": 0x12345678, "poison": 0xdeadbeef}, expect_accept=False)
+        if mode == "helper_arr":
+            code = """id_p(p *uint) *uint uses mem: p
+mk() *uint uses mem:
+ a = [1, 0x12345678, 3, 4]
+ p = &a[0]
+ id_p(p + 1)
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses mem io:
+ q = mk()
+ _ = clobber()
+ print_u(*q)
+"""
+            return GeneratedCase(seed, "ptr_offset_alias", "po_reject_ret_helper_arr", code, "stack", {"want": 0x12345678, "poison": 0xdeadbeef}, expect_accept=False)
+        code = f"""import std/str
+mk() *byte uses alloc mem:
+ use b = str.repeat("AAAA", {spray_n})
+ p = b.ptr
+ p + 1
+main() uses alloc mem io:
+ q = mk()
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(*q as uint)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", "po_reject_ret_local_buf", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "po_reject_aliased_buf_and_offset":
+        code = f"""import std/str
+mut_both(p *byte, b *str.Buf) uses alloc mem {{ b.reserve({reserve_n}); *p = 'Q' }}
+main() uses alloc mem io:
+ use b = str.repeat("AAAA", {spray_n})
+ p = b.ptr
+ mut_both(p + 1, &b)
+ print_u(b.as_str()[1] as uint)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", "po_reject_aliased_grow", code, "heap", {"want": 81, "poison": 65}, expect_accept=False)
+
+    if variant == "po_reject_const_ptr_or_no_mem":
+        mode = rng.choice(["const_slice_ptr", "no_mem_offset"])
+        if mode == "const_slice_ptr":
+            code = """put(p *byte) uses mem: *p = 'Q'
+run(s const []byte) uses mem:
+ p = &s[0]
+ put(p + 1)
+main() uses mem io:
+ a byte[4] = [65, 66, 67, 68]
+ run(a)
+ print_u(a[1] as uint)
+"""
+        else:
+            code = """main() uses io:
+ a byte[4] = [65, 66, 67, 68]
+ p = &a[0]
+ q = p + 1
+ print_u(*q as uint)
+"""
+        return GeneratedCase(seed, "ptr_offset_alias", f"po_reject_{mode}", code, "const", {"want": 66}, expect_accept=False)
+
+    # po_reject_copied_offset_after_grow
+    mode = rng.choice(["grow_then_sub", "alias_q_after_put"])
+    if mode == "grow_then_sub":
+        code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ trust:
+  p = b.ptr
+  q = p + 1
+  b.reserve({reserve_n})
+  put(q - 1)
+ print_u(b.as_str()[0] as uint)
+"""
+    else:
+        code = f"""import std/str
+put(p *byte) uses mem: *p = 'Q'
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ trust:
+  p = b.ptr
+  q = p + 1
+  put(p + 1)
+  print_u(q[0] as uint)
+"""
+    return GeneratedCase(seed, "ptr_offset_alias", f"po_reject_copied_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+
+def _gen_num_cmp_exact(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        # Must ACCEPT (8 templates, AArch64 == C11 == Interp parity)
+        "nc_accept_mixed_const_byte_i8",
+        "nc_accept_signed_unsigned_edges",
+        "nc_accept_chained_exact_bounds",
+        "nc_accept_eq_vs_singleton_in",
+        "nc_accept_fstr_eq_ne_zero_leak",
+        "nc_accept_nested_if_in_call_args",
+        "nc_accept_nested_if_match_owning_arms",
+        "nc_accept_byte_views_and_bounded_narrow",
+        # Must REJECT (8 templates)
+        "nc_reject_narrow_lit_and_const",
+        "nc_reject_narrow_arith_and_signedness",
+        "nc_reject_signed_unsigned_cmp",
+        "nc_reject_str_int_and_buf_cmp",
+        "nc_reject_nonbyte_slice_cmp",
+        "nc_reject_float_int_and_opt_cmp",
+        "nc_reject_struct_vs_int_cmp",
+        "nc_reject_agg_or_ptr_vs_int_cmp",
+    ]
+    variant = _pick_variant(variants, slot, 16)
+
+    if variant == "nc_accept_mixed_const_byte_i8":
+        bx = rng.choice([0, 1, 127, 255])
+        sy = rng.choice([-128, -1, 0, 127])
+        code = f"""const X byte = 1
+const Y i8 = -1
+const C1 = X < 256
+const C2 = Y < 200
+const C3 = X == 256
+const C4 = Y == -129
+main() uses io:
+ x byte = {bx}
+ y i8 = {sy}
+ ok = C1 && C2 && !C3 && !C4
+ ok = ok && (X < 256) && !(X == 256) && (X != 256) && !(X > 256) && (X > -1)
+ ok = ok && (Y < 200) && !(Y == 200) && (Y != 200) && (Y > -200)
+ ok = ok && !(x == 256) && (x != 256) && (x < 256) && !(x > 256) && (x > -1)
+ ok = ok && (y < 200) && !(y == 200) && (y != 200) && (y > -200) && !(y == -129)
+ print_u(if ok: 1 else: 0)
+"""
+        return GeneratedCase(seed, "num_cmp_exact", "nc_accept_const_byte_i8", code, "value", {"want": 1}, expect_accept=True, check_c11=True)
+
+    if variant == "nc_accept_signed_unsigned_edges":
+        code = """const U64MAX = 0xffff_ffff_ffff_ffff
+const I64MIN_MAG = 0x8000_0000_0000_0000
+main() uses io:
+ b0 byte = 0
+ b255 byte = 255
+ h half = 65535
+ w word = 4294967295
+ s8lo i8 = -128
+ s8hi i8 = 127
+ s16 i16 = -32768
+ s32 i32 = -2147483648
+ i64min int = -I64MIN_MAG
+ u64max uint = U64MAX
+ ok = (b0 < 256) && (b255 < 256) && (b255 < U64MAX) && (b0 > -1) && (b0 > -9223372036854775808)
+ ok = ok && (h < 65536) && !(h == 65536) && (w < 4294967296) && !(w == 4294967296)
+ ok = ok && (s8lo == -128) && (s8lo > -129) && (s8hi < 128) && (s8lo > -9223372036854775808)
+ ok = ok && (s16 > -32769) && (s16 < 32768) && (s32 > -2147483649) && (s32 < 2147483648)
+ ok = ok && (i64min < 0) && (i64min == -9223372036854775808) && (u64max > 0) && (u64max == 18446744073709551615)
+ print_u(if ok: 1 else: 0)
+"""
+        return GeneratedCase(seed, "num_cmp_exact", "nc_accept_edges", code, "value", {"want": 1}, expect_accept=True, check_c11=True)
+
+    if variant == "nc_accept_chained_exact_bounds":
+        b = rng.choice([0, 42, 255])
+        s = rng.choice([-128, 0, 127])
+        code = f"""const X byte = 1
+const Y i8 = -1
+const N = -1
+const M = 0xffff_ffff_ffff_ffff
+main() uses io:
+ b byte = {b}
+ s i8 = {s}
+ u uint = M
+ ok = (-1 < b < 256) && (-9223372036854775808 < b < M) && (M > b > -1)
+ ok = ok && (-200 < s < 200) && (-129 < s < 128) && (-1 < X < 256) && (-200 < Y < 200)
+ ok = ok && (N < -N < u)
+ print_u(if ok: 1 else: 0)
+"""
+        return GeneratedCase(seed, "num_cmp_exact", "nc_accept_chained", code, "value", {"want": 1}, expect_accept=True, check_c11=True)
+
+    if variant == "nc_accept_eq_vs_singleton_in":
+        v = rng.choice([0, 5, 127])
+        code = f"""enum Color: Red, Green, Blue
+main() uses io:
+ u8v byte = {v}
+ u16v half = {v}
+ u32v word = {v}
+ u64v uint = {v}
+ i8v i8 = -{v}
+ i16v i16 = -{v}
+ i32v i32 = -{v}
+ i64v int = -{v}
+ c = Color.Green
+ ok = (u8v == {v}) == (u8v in {v}) && (u16v == {v}) == (u16v in {v})
+ ok = ok && (u32v == {v}) == (u32v in {v}) && (u64v == {v}) == (u64v in {v})
+ ok = ok && (i8v == -{v}) == (i8v in -{v}) && (i16v == -{v}) == (i16v in -{v})
+ ok = ok && (i32v == -{v}) == (i32v in -{v}) && (i64v == -{v}) == (i64v in -{v})
+ ok = ok && (u8v == 256) == (u8v in 256) && (i8v == 200) == (i8v in 200) && (u8v == -1) == (u8v in -1)
+ ok = ok && (u8v in 256, {v}) && (i8v in 200, -{v}) && !(256 in u8v) && !(-1 in u8v)
+ ok = ok && (c == Color.Green) && (c != Color.Red) && (c in Color.Red, Color.Green)
+ print_u(if ok: 1 else: 0)
+"""
+        return GeneratedCase(seed, "num_cmp_exact", "nc_accept_eq_vs_in", code, "value", {"want": 1}, expect_accept=True, check_c11=True)
+
+    if variant == "nc_accept_fstr_eq_ne_zero_leak":
+        k = rng.choice([1, 2, 5])
+        want_s = "10" if k in (1, 2) else "30"
+        code = f"""main() uses alloc io:
+ s = "hello_long_buffer_string_123456"
+ k = {k}
+ a = s == f"{{s}}"
+ b = s != f"{{s}}"
+ c = f"{{s}}" == s
+ d = f"{{s}}" != "other_long_buffer_string"
+ e = f"{{s}}" == f"{{s}}"
+ g = "val={want_s}" == f"val={{if k in 1,2: 10 else: 30}}"
+ print_u(if a && !b && c && d && e && g: 1 else: 0)
+"""
+        return GeneratedCase(seed, "num_cmp_exact", "nc_accept_fstr_eq_ne", code, "value", {"want": 1}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "nc_accept_nested_if_in_call_args":
+        k = rng.choice([1, 2, 3, 4, 5])
+        want_pick = (10 if k in (1, 2) else (20 if k in (3, 4) else 30)) + 5
+        want_m = (7 if k in (2, 4) else 0) + 3
+        fstr_len = len(f"nested_long_buf_{k}")
+        want = want_pick + want_m + fstr_len
+        code = f"""sum(a, b uint) uint: a + b
+take(a uint, s str) uint: a + s.len
+main() uses alloc io:
+ k = {k}
+ x = sum(if k in 1,2: 10 elif k in 3,4: 20 else: 30, 5)
+ y = sum(match k in 2,4 {{ true: 7, false: 0 }}, 3)
+ z = take(0, f"nested_long_buf_{{k}}")
+ print_u(x + y + z)
+"""
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_accept_nested_args_k{k}", code, "value", {"want": want}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "nc_accept_nested_if_match_owning_arms":
+        mode = rng.choice(["if_buf", "if_fstr", "match_buf"])
+        k = rng.choice([2, 5])
+        if mode == "if_buf":
+            want = (32 if k in (1, 2) else 16) + 5
+            code = f"""import std/str
+take(b str.Buf, n uint) uint uses alloc: b.len + n
+main() uses alloc io:
+ k = {k}
+ r = take(if k in 1,2: str.repeat("abcd", 8) else: str.repeat("xy", 8), 5)
+ print_u(r)
+"""
+        elif mode == "if_fstr":
+            want = len(f"left_long_buf_{k}" if k in (1, 2) else f"right_long_buf_{k}") + 5
+            code = f"""import std/str
+take(b str.Buf, n uint) uint uses alloc: b.len + n
+main() uses alloc io:
+ k = {k}
+ r = take(if k in 1,2: f"left_long_buf_{{k}}" else: f"right_long_buf_{{k}}", 5)
+ print_u(r)
+"""
+        else:
+            want = (32 if k in (1, 2) else 16) + 5
+            code = f"""import std/str
+take(b str.Buf, n uint) uint uses alloc: b.len + n
+main() uses alloc io:
+ k = {k}
+ r = take(match k in 1,2 {{ true: str.repeat("abcd", 8), false: str.repeat("xy", 8) }}, 5)
+ print_u(r)
+"""
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_accept_owning_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "nc_accept_byte_views_and_bounded_narrow":
+        code = r"""const MASK = 255
+same(s str, b bytes, v []byte, r const []byte) bool:
+ s == b && b == v && v == r && r == s && r != "ab" && (s in "no", v) && (b in r, "no") && !(r in "no", "ab")
+main() uses div io:
+ a byte[3] = [97, 0, 98]
+ b byte[3] = [97, 0, 98]
+ x uint = 0x80ab_cdef_1234_56ff
+ lo byte = x & MASK
+ hi byte = x >> 56
+ rm byte = x % 256
+ ok = same("a\x00b", a, b, "a\x00b") && lo == 255 && hi == 128 && rm == 255
+ print_u(if ok: 1 else: 0)
+"""
+        return GeneratedCase(seed, "num_cmp_exact", "nc_accept_views_bounded", code, "value", {"want": 1}, expect_accept=True, check_c11=True)
+
+    # --- Must REJECT (8 templates) ---
+    if variant == "nc_reject_narrow_lit_and_const":
+        mode = rng.choice(["byte_256", "const_256", "const_folded_256", "i8_neg129", "typed_const_u64"])
+        if mode == "byte_256":
+            code = "main() uses io:\n b byte = 256\n print_u(b as uint)\n"
+        elif mode == "const_256":
+            code = "const K = 256\nmain() uses io:\n b byte = K\n print_u(b as uint)\n"
+        elif mode == "const_folded_256":
+            code = "const K = 255 + 1\nmain() uses io:\n b byte = K\n print_u(b as uint)\n"
+        elif mode == "i8_neg129":
+            code = "main() uses io:\n x i8 = -129\n print_u(if x < 0: 1 else: 0)\n"
+        else:
+            code = "const K uint = 1\nmain() uses io:\n b byte = K\n print_u(b as uint)\n"
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_narrow_{mode}", code, "value", {"want": 0}, expect_accept=False)
+
+    if variant == "nc_reject_narrow_arith_and_signedness":
+        mode = rng.choice(["byte_add_300", "int_to_uint", "uint_to_int", "widened_mask_add", "mask_256"])
+        if mode == "byte_add_300":
+            code = "main() uses io:\n x byte = 1\n y byte = x + 300\n print_u(y as uint)\n"
+        elif mode == "int_to_uint":
+            code = "main() uses io:\n x int = 0\n y uint = x\n print_u(y)\n"
+        elif mode == "uint_to_int":
+            code = "main() uses io:\n x uint = 0\n y int = x\n print_u(if y == 0: 1 else: 0)\n"
+        elif mode == "widened_mask_add":
+            code = "main() uses io:\n x uint = 1\n b byte = (x & 255) + 1\n print_u(b as uint)\n"
+        else:
+            code = "main() uses io:\n x uint = 1\n b byte = x & 256\n print_u(b as uint)\n"
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_arith_{mode}", code, "value", {"want": 0}, expect_accept=False)
+
+    if variant == "nc_reject_signed_unsigned_cmp":
+        mode = rng.choice(["u_eq_i", "u_in_i", "i8_in_byte", "u_eq_neg1", "neg1_in_u", "i8_lt_u64hi", "chain_sign"])
+        if mode == "u_eq_i":
+            code = "main() uses io:\n u uint = 1\n i int = 1\n print_u(if u == i: 1 else: 0)\n"
+        elif mode == "u_in_i":
+            code = "main() uses io:\n u uint = 1\n i int = 1\n print_u(if u in i: 1 else: 0)\n"
+        elif mode == "i8_in_byte":
+            code = "main() uses io:\n x i8 = 1\n y byte = 1\n print_u(if x in y: 1 else: 0)\n"
+        elif mode == "u_eq_neg1":
+            code = "main() uses io:\n u uint = 1\n print_u(if u == -1: 1 else: 0)\n"
+        elif mode == "neg1_in_u":
+            code = "main() uses io:\n u uint = 1\n print_u(if -1 in u: 1 else: 0)\n"
+        elif mode == "i8_lt_u64hi":
+            code = "main() uses io:\n x i8 = -1\n print_u(if x < 0x8000_0000_0000_0000: 1 else: 0)\n"
+        else:
+            code = "main() uses io:\n x byte = 1\n print_u(if x < -1 < 0xffff_ffff_ffff_ffff: 1 else: 0)\n"
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_sign_{mode}", code, "value", {"want": 0}, expect_accept=False)
+
+    if variant == "nc_reject_str_int_and_buf_cmp":
+        mode = rng.choice(["str_eq_int", "int_ne_bytes", "buf_eq_str", "buf_eq_buf", "str_lt_str", "str_chain"])
+        if mode == "str_eq_int":
+            code = 'main() uses io:\n s = "a"\n print_u(if s == 1: 1 else: 0)\n'
+        elif mode == "int_ne_bytes":
+            code = "main() uses io:\n a byte[1] = [65]\n b bytes = a\n print_u(if 0 != b: 1 else: 0)\n"
+        elif mode == "buf_eq_str":
+            code = 'import std/str\nmain() uses alloc io:\n use b = str.repeat("a", 2)\n print_u(if b == "aa": 1 else: 0)\n'
+        elif mode == "buf_eq_buf":
+            code = 'import std/str\nmain() uses alloc io:\n use a = str.repeat("a", 2)\n use b = str.repeat("a", 2)\n print_u(if a == b: 1 else: 0)\n'
+        elif mode == "str_lt_str":
+            code = 'main() uses io:\n s = "a"\n print_u(if s < "z": 1 else: 0)\n'
+        else:
+            code = 'main() uses io:\n s = "a"\n print_u(if "a" == s == "a": 1 else: 0)\n'
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_view_{mode}", code, "value", {"want": 0}, expect_accept=False)
+
+    if variant == "nc_reject_nonbyte_slice_cmp":
+        mode = rng.choice(["slice_eq_slice", "slice_eq_cslice", "slice_in_slice", "int_slice_eq"])
+        if mode == "slice_eq_slice":
+            code = "main() uses io:\n a = [1, 2]\n b = [1, 2]\n x []uint = a\n y []uint = b\n print_u(if x == y: 1 else: 0)\n"
+        elif mode == "slice_eq_cslice":
+            code = "main() uses io:\n a = [1, 2]\n x []uint = a\n y const []uint = a\n print_u(if x == y: 1 else: 0)\n"
+        elif mode == "slice_in_slice":
+            code = "main() uses io:\n a = [1, 2]\n x []uint = a\n y []uint = a\n print_u(if x in y: 1 else: 0)\n"
+        else:
+            code = "main() uses io:\n a int[2] = [1, 2]\n b int[2] = [1, 2]\n x []int = a\n y []int = b\n print_u(if x == y: 1 else: 0)\n"
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_slice_{mode}", code, "value", {"want": 0}, expect_accept=False)
+
+    if variant == "nc_reject_float_int_and_opt_cmp":
+        mode = rng.choice(["f64_eq_uint", "opt_eq_opt", "opt_lt_none", "nonopt_eq_none"])
+        if mode == "f64_eq_uint":
+            code = "main() uses io:\n f f64 = 1.0\n n uint = 1\n print_u(if f == n: 1 else: 0)\n"
+        elif mode == "opt_eq_opt":
+            code = "main() uses io:\n a ?uint = 1\n b ?uint = 1\n print_u(if a == b: 1 else: 0)\n"
+        elif mode == "opt_lt_none":
+            code = "main() uses io:\n a ?uint = 1\n print_u(if a < none: 1 else: 0)\n"
+        else:
+            code = "main() uses io:\n x uint = 1\n print_u(if x == none: 1 else: 0)\n"
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_fopt_{mode}", code, "value", {"want": 0}, expect_accept=False)
+
+    if variant == "nc_reject_struct_vs_int_cmp":
+        mode = rng.choice(["struct_eq_int", "struct_lt_int", "struct_in_int", "struct_eq_other", "struct_eq_same"])
+        if mode == "struct_eq_int":
+            code = "struct S: x uint\nmain() uses io:\n s = S{x=1}\n print_u(if s == 1: 1 else: 0)\n"
+            want = 0
+        elif mode == "struct_lt_int":
+            code = "struct S: x uint\nmain() uses io:\n s = S{x=1}\n print_u(if s < 2: 1 else: 0)\n"
+            want = 0
+        elif mode == "struct_in_int":
+            code = "struct S: x uint\nmain() uses io:\n s = S{x=1}\n print_u(if s in 1, 2: 1 else: 0)\n"
+            want = 0
+        elif mode == "struct_eq_other":
+            code = "struct A: x uint\nstruct B: x uint\nmain() uses io:\n a = A{x=1}\n b = B{x=1}\n print_u(if a == b: 1 else: 0)\n"
+            want = 0
+        else:
+            code = "struct S: x uint, y uint\nmain() uses io:\n a = S{x=1, y=2}\n b = S{x=1, y=2}\n print_u(if a == b: 1 else: 0)\n"
+            want = 1
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_{mode}", code, "value", {"want": want}, expect_accept=False)
+
+    # nc_reject_agg_or_ptr_vs_int_cmp
+    mode = rng.choice(["arr_eq_int", "arr_eq_arr", "tuple_eq_int", "enum_payload_eq_int", "ptr_eq_int"])
+    if mode == "arr_eq_int":
+        code = "main() uses io:\n a = [1, 2]\n print_u(if a == 1: 1 else: 0)\n"
+        want = 0
+    elif mode == "arr_eq_arr":
+        code = "main() uses io:\n a = [1, 2]\n b = [1, 2]\n print_u(if a == b: 1 else: 0)\n"
+        want = 1
+    elif mode == "tuple_eq_int":
+        code = "main() uses io:\n t = (1, 2)\n print_u(if t == 1: 1 else: 0)\n"
+        want = 0
+    elif mode == "enum_payload_eq_int":
+        code = "enum E: A, B(uint)\nmain() uses io:\n e = E.B(1)\n print_u(if e == 1: 1 else: 0)\n"
+        want = 0
+    else:
+        code = "main() uses io:\n x = 1\n p = &x\n print_u(if p == 1: 1 else: 0)\n"
+        want = 0
+    return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_{mode}", code, "value", {"want": want}, expect_accept=False)
+
+
+def _gen_ownership_query(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        # Positive schema + serve parity + Stage 0/Selfhost behavioral cross-checks (12 templates)
+        "oq_pure_scalar",
+        "oq_borrow_str_and_cslice",
+        "oq_borrow_multi_branch",
+        "oq_borrow_opt_tuple_enum",
+        "oq_return_owning_buf_vec_leaf",
+        "oq_method_mut_vs_readonly_self",
+        "oq_mut_ptr_slice_offset_and_closure",
+        "oq_fallible_owning_and_borrow",
+        "oq_enum_method_and_with_self",
+        "oq_arena_view_and_stdlib",
+        "oq_recursive_and_transitive",
+        "oq_wide_63_params_boundary",
+        # Clean error-handling checks (4 templates)
+        "oq_error_missing_symbol",
+        "oq_error_ambiguous_symbol",
+        "oq_error_generic_symbol",
+        "oq_error_over63_and_compile_err",
+    ]
+    variant = _pick_variant(variants, slot, 17)
+
+    if variant == "oq_pure_scalar":
+        code = "pure_add(a, b uint) uint: a + b\n"
+        oq = {
+            "symbol": "pure_add",
+            "expect_ok": True,
+            "expect_json": {"ok": True, "name": "main.pure_add", "params": ["a", "b"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": []},
+            "human_expect": "main.pure_add params=[a,b] return_owning=false return_from=[] arena_from=[] may_mutate=[]",
+            "behavior_code": "main() uses io: print_u(pure_add(20, 22))\n",
+            "behavior_expect_accept": True,
+        }
+        return GeneratedCase(seed, "ownership_query", "oq_pure_scalar", code, "value", {"want": 42}, ownership_query=oq)
+
+    if variant == "oq_borrow_str_and_cslice":
+        mode = rng.choice(["str", "cslice"])
+        if mode == "str":
+            code = "borrow_str(s str) str: s\n"
+            beh = """import std/str
+main() uses alloc io:
+ use b = str.repeat("AAAA", 16)
+ r = borrow_str(b.as_str())
+ b.reserve(65536)
+ print_u(r[0] as uint)
+"""
+            oq = {
+                "symbol": "borrow_str",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.borrow_str", "params": ["s"], "return_owning": False, "return_from": ["s"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[s]",
+                "behavior_code": beh,
+                "behavior_expect_accept": False,
+            }
+        else:
+            code = "tail(xs const []uint) const []uint: xs[1..]\n"
+            beh = """import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ v.push(1); v.push(65)
+ r = tail(v.as_slice())
+ v.reserve(65536)
+ print_u(r[0])
+"""
+            oq = {
+                "symbol": "tail",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.tail", "params": ["xs"], "return_owning": False, "return_from": ["xs"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[xs]",
+                "behavior_code": beh,
+                "behavior_expect_accept": False,
+            }
+        return GeneratedCase(seed, "ownership_query", f"oq_borrow_{mode}", code, "heap", {"want": 65, "poison": 90}, ownership_query=oq)
+
+    if variant == "oq_borrow_multi_branch":
+        mode = rng.choice(["both_params", "literal_independent"])
+        if mode == "both_params":
+            code = "pick(a, b str, c bool) str: if c: a else: b\n"
+            beh = """import std/str
+main() uses alloc io:
+ use x = str.repeat("AAAA", 16)
+ use y = str.repeat("BBBB", 16)
+ r = pick(x.as_str(), y.as_str(), false)
+ y.reserve(65536)
+ print_u(r[0] as uint)
+"""
+            oq = {
+                "symbol": "pick",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.pick", "params": ["a", "b", "c"], "return_owning": False, "return_from": ["a", "b"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[a,b]",
+                "behavior_code": beh,
+                "behavior_expect_accept": False,
+            }
+        else:
+            code = 'fixed(s str) str { _ = s.len; "literal" }\n'
+            beh = """import std/str
+main() uses alloc io:
+ use b = str.repeat("AAAA", 16)
+ r = fixed(b.as_str())
+ b.reserve(65536)
+ print_u(r.len)
+"""
+            oq = {
+                "symbol": "fixed",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.fixed", "params": ["s"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[]",
+                "behavior_code": beh,
+                "behavior_expect_accept": True,
+            }
+        return GeneratedCase(seed, "ownership_query", f"oq_branch_{mode}", code, "value", {"want": 7}, ownership_query=oq)
+
+    if variant == "oq_borrow_opt_tuple_enum":
+        mode = rng.choice(["opt", "tuple", "enum"])
+        if mode == "opt":
+            code = "struct View: s str, n uint\nwrap(x str, ok bool) ?View: if ok: View{x, 1} else: none\n"
+            oq = {
+                "symbol": "wrap",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.wrap", "params": ["x", "ok"], "return_owning": False, "return_from": ["x"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[x]",
+            }
+        elif mode == "tuple":
+            code = "pair(a, b str) (str, uint): (a, b.len)\n"
+            oq = {
+                "symbol": "pair",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.pair", "params": ["a", "b"], "return_owning": False, "return_from": ["a"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[a]",
+            }
+        else:
+            code = "enum Res: Ok(str), Err(uint)\nmk(s str, ok bool) Res: if ok: Res.Ok(s) else: Res.Err(1)\n"
+            oq = {
+                "symbol": "mk",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.mk", "params": ["s", "ok"], "return_owning": False, "return_from": ["s"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[s]",
+            }
+        return GeneratedCase(seed, "ownership_query", f"oq_wrap_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+    if variant == "oq_return_owning_buf_vec_leaf":
+        mode = rng.choice(["buf", "vec", "leaf", "own_with_borrow"])
+        if mode == "buf":
+            code = 'import std/str\nmk(n uint) str.Buf uses alloc: str.repeat("a", n)\n'
+            oq = {
+                "symbol": "mk",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.mk", "params": ["n"], "return_owning": True, "return_from": [], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_owning=true",
+            }
+        elif mode == "vec":
+            code = "import std/vec\nmk() vec.Vec<uint> uses alloc: vec.new<uint>()\n"
+            oq = {
+                "symbol": "mk",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.mk", "params": [], "return_owning": True, "return_from": [], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_owning=true",
+            }
+        elif mode == "leaf":
+            code = "struct Leaf: tag uint\nLeaf.close() uses io: print_u(tag)\nmk(t uint) Leaf: Leaf{t}\n"
+            oq = {
+                "symbol": "mk",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.mk", "params": ["t"], "return_owning": True, "return_from": [], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_owning=true",
+            }
+        else:
+            code = "struct OwnView: tag uint, s str\nOwnView.close() uses io: print_u(tag)\nmk(s str) OwnView: OwnView{1, s}\n"
+            oq = {
+                "symbol": "mk",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.mk", "params": ["s"], "return_owning": True, "return_from": ["s"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_owning=true return_from=[s]",
+            }
+        return GeneratedCase(seed, "ownership_query", f"oq_own_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+    if variant == "oq_method_mut_vs_readonly_self":
+        mode = rng.choice(["mut_self", "readonly_self", "copied_self_readonly"])
+        if mode == "mut_self":
+            code = "struct View: src str, n uint\nView.pick(other str, b bool) str:\n n++\n if b: src else: other\n"
+            beh = 'call_const(v const *View) str: v.pick("x", true)\n'
+            oq = {
+                "symbol": "View.pick",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.View.pick", "params": ["self", "other", "b"], "return_owning": False, "return_from": ["self", "other"], "arena_from": [], "may_mutate": ["self"], "scalar_only": ["self"]},
+                "human_expect": "may_mutate=[self]",
+                "behavior_code": beh,
+                "behavior_expect_accept": False,
+            }
+        elif mode == "readonly_self":
+            code = "struct View: src str, n uint\nView.read() uint: n\n"
+            beh = "call_const(v const *View) uint: v.read()\n"
+            oq = {
+                "symbol": "View.read",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.View.read", "params": ["self"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": []},
+                "human_expect": "may_mutate=[]",
+                "behavior_code": beh,
+                "behavior_expect_accept": True,
+            }
+        else:
+            code = "struct S: n uint\nS.peek() uint:\n c = *self\n c.n += 1\n c.n\n"
+            beh = "call_const(s const *S) uint: s.peek()\n"
+            oq = {
+                "symbol": "S.peek",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.S.peek", "params": ["self"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": []},
+                "human_expect": "may_mutate=[]",
+                "behavior_code": beh,
+                "behavior_expect_accept": True,
+            }
+        return GeneratedCase(seed, "ownership_query", f"oq_method_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+    if variant == "oq_mut_ptr_slice_offset_and_closure":
+        mode = rng.choice(["ptr", "slice", "split", "offset", "closure", "defer", "read_const"])
+        if mode == "ptr":
+            code = "run(p *uint, k uint): *p += k\n"
+            expect = {"ok": True, "name": "main.run", "params": ["p", "k"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": ["p"]}
+        elif mode == "slice":
+            code = "run(xs []uint): xs[0] = 1\n"
+            expect = {"ok": True, "name": "main.run", "params": ["xs"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": ["xs"]}
+        elif mode == "split":
+            code = "run(xs []uint, m uint) { lo = xs[..m]; lo[0] = 1 }\n"
+            expect = {"ok": True, "name": "main.run", "params": ["xs", "m"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": ["xs"]}
+        elif mode == "offset":
+            code = "put(p *byte) uses mem: *p = 'Q'\nrun(p *byte, n uint) uses mem: put(p + n)\n"
+            expect = {"ok": True, "name": "main.run", "params": ["p", "n"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": ["p"]}
+        elif mode == "closure":
+            code = "run(p *uint):\n c Fn() void = || { *p += 1 }\n c()\n"
+            expect = {"ok": True, "name": "main.run", "params": ["p"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": ["p"]}
+        elif mode == "defer":
+            code = "run(p *uint):\n defer { *p += 1 }\n"
+            expect = {"ok": True, "name": "main.run", "params": ["p"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": ["p"]}
+        else:
+            code = "run(p const *uint) uint: *p\n"
+            expect = {"ok": True, "name": "main.run", "params": ["p"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": []}
+        oq = {"symbol": "run", "expect_ok": True, "expect_json": expect, "human_expect": "main.run"}
+        return GeneratedCase(seed, "ownership_query", f"oq_mut_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+    if variant == "oq_fallible_owning_and_borrow":
+        mode = rng.choice(["own", "borrow", "arena"])
+        if mode == "own":
+            code = "struct Leaf: tag uint\nLeaf.close() uses io: print_u(tag)\nrun(x Leaf, ok bool) Leaf!bad uses io:\n if !ok: fail bad\n x\n"
+            expect = {"ok": True, "name": "main.run", "params": ["x", "ok"], "return_owning": True, "return_from": [], "arena_from": [], "may_mutate": []}
+        elif mode == "borrow":
+            code = "run(s str, ok bool) str!bad:\n if !ok: fail bad\n s\n"
+            expect = {"ok": True, "name": "main.run", "params": ["s", "ok"], "return_owning": False, "return_from": ["s"], "arena_from": [], "may_mutate": []}
+        else:
+            code = "import std/mem\nrun(a *mem.Arena, s str, ok bool) str!bad uses alloc:\n if !ok: fail bad\n r = a.dup(s) else fail bad\n r\n"
+            expect = {"ok": True, "name": "main.run", "params": ["a", "s", "ok"], "return_owning": False, "return_from": [], "arena_from": ["a"], "may_mutate": ["a"]}
+        oq = {"symbol": "run", "expect_ok": True, "expect_json": expect, "human_expect": "main.run"}
+        return GeneratedCase(seed, "ownership_query", f"oq_fallible_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+    if variant == "oq_enum_method_and_with_self":
+        mode = rng.choice(["enum_recv", "with_self"])
+        if mode == "enum_recv":
+            code = 'enum Tag: Empty, Held(str)\nTag.get() str:\n match self:\n  Empty: ""\n  Held(s): s\n'
+            oq = {
+                "symbol": "Tag.get",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.Tag.get", "params": ["self"], "return_owning": False, "return_from": ["self"], "arena_from": [], "may_mutate": []},
+                "human_expect": "main.Tag.get",
+            }
+        else:
+            code = "struct S: n uint\nS.inc():\n with self\n n += 1\n"
+            oq = {
+                "symbol": "S.inc",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.S.inc", "params": ["self"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": ["self"]},
+                "human_expect": "may_mutate=[self]",
+            }
+        return GeneratedCase(seed, "ownership_query", f"oq_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+    if variant == "oq_arena_view_and_stdlib":
+        mode = rng.choice(["arena_wrapper", "std_arena_dup", "std_buf_as_str", "std_buf_push"])
+        if mode == "arena_wrapper":
+            code = "import std/mem\narena_dup(a *mem.Arena, s str) ?str uses alloc: a.dup(s)\n"
+            beh = """escape(s str) ?str uses alloc:
+ use ar = mem.arena_new(1024)
+ arena_dup(&ar, s)
+"""
+            oq = {
+                "symbol": "arena_dup",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.arena_dup", "params": ["a", "s"], "return_owning": False, "return_from": [], "arena_from": ["a"], "may_mutate": ["a"]},
+                "human_expect": "arena_from=[a]",
+                "behavior_code": beh,
+                "behavior_expect_accept": False,
+            }
+        elif mode == "std_arena_dup":
+            code = "import std/mem\nuse_it(a *mem.Arena, s str) ?str uses alloc: a.dup(s)\n"
+            oq = {
+                "symbol": "mem.Arena.dup",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "mem.Arena.dup", "params": ["self", "s"], "return_owning": False, "return_from": [], "arena_from": ["self"], "may_mutate": ["self"]},
+                "human_expect": "arena_from=[self]",
+            }
+        elif mode == "std_buf_as_str":
+            code = 'import std/str\nuse_it() str uses alloc { use b = str.repeat("a", 2); _ = b.as_str(); "" }\n'
+            oq = {
+                "symbol": "str.Buf.as_str",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "str.Buf.as_str", "params": ["self"], "return_owning": False, "return_from": ["self"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[self]",
+            }
+        else:
+            code = 'import std/str\nuse_it() uses alloc { use b = str.buf_new(); b.push("a") }\n'
+            oq = {
+                "symbol": "str.Buf.push",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "str.Buf.push", "params": ["self", "s"], "return_owning": False, "return_from": [], "arena_from": [], "may_mutate": ["self"]},
+                "human_expect": "may_mutate=[self]",
+            }
+        return GeneratedCase(seed, "ownership_query", f"oq_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+    if variant == "oq_recursive_and_transitive":
+        mode = rng.choice(["direct_rec", "mutual_rec", "cross_mod"])
+        if mode == "direct_rec":
+            code = "rec(a, b str, n uint) str: if n == 0: a else: rec(b, a, n - 1)\n"
+            oq = {
+                "symbol": "rec",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.rec", "params": ["a", "b", "n"], "return_owning": False, "return_from": ["a", "b"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[a,b]",
+            }
+            return GeneratedCase(seed, "ownership_query", "oq_rec_direct", code, "value", {"want": 0}, ownership_query=oq)
+        if mode == "mutual_rec":
+            code = "f(a, b str, n uint) str: if n == 0: a else: g(b, a, n - 1)\ng(x, y str, n uint) str: if n == 0: x else: f(y, x, n - 1)\n"
+            oq = {
+                "symbol": "f",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.f", "params": ["a", "b", "n"], "return_owning": False, "return_from": ["a", "b"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[a,b]",
+            }
+            return GeneratedCase(seed, "ownership_query", "oq_rec_mutual", code, "value", {"want": 0}, ownership_query=oq)
+        helper = "echo(s str) str: s\n"
+        code = "import helper\nvia(s str) str: helper.echo(s)\n"
+        oq = {
+            "symbol": "via",
+            "expect_ok": True,
+            "expect_json": {"ok": True, "name": "main.via", "params": ["s"], "return_owning": False, "return_from": ["s"], "arena_from": [], "may_mutate": []},
+            "human_expect": "return_from=[s]",
+        }
+        return GeneratedCase(seed, "ownership_query", "oq_cross_mod", code, "value", {"want": 0}, extra_files={"helper.qq": helper}, ownership_query=oq)
+
+    if variant == "oq_wide_63_params_boundary":
+        mode = rng.choice(["free_63", "method_63"])
+        p63 = [f"s{i}" for i in range(63)]
+        args = ",".join(p63)
+        if mode == "free_63":
+            code = f"wide({args} str) str: s62\n"
+            oq = {
+                "symbol": "wide",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.wide", "params": p63, "return_owning": False, "return_from": ["s62"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[s62]",
+            }
+        else:
+            code = f"struct S: x uint\nS.m({args} str) str: s62\n"
+            oq = {
+                "symbol": "S.m",
+                "expect_ok": True,
+                "expect_json": {"ok": True, "name": "main.S.m", "params": ["self", *p63], "return_owning": False, "return_from": ["s62"], "arena_from": [], "may_mutate": []},
+                "human_expect": "return_from=[s62]",
+            }
+        return GeneratedCase(seed, "ownership_query", f"oq_wide_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+    if variant == "oq_error_missing_symbol":
+        code = "present(x uint) uint: x\n"
+        oq = {"symbol": "nonexistent_fn", "expect_ok": False, "expect_err_substr": "not found"}
+        return GeneratedCase(seed, "ownership_query", "oq_err_missing", code, "value", {"want": 0}, ownership_query=oq)
+
+    if variant == "oq_error_ambiguous_symbol":
+        code = "import a\nimport b\nmain(): _ = a.dup() + b.dup()\n"
+        extras = {"a.qq": "dup() uint: 1\n", "b.qq": "dup() uint: 2\n"}
+        oq = {"symbol": "dup", "expect_ok": False, "expect_err_substr": "ambiguous"}
+        return GeneratedCase(seed, "ownership_query", "oq_err_ambiguous", code, "value", {"want": 0}, extra_files=extras, ownership_query=oq)
+
+    if variant == "oq_error_generic_symbol":
+        mode = rng.choice(["fn", "method"])
+        if mode == "fn":
+            code = "alias<T>(x T) T: x\n"
+            sym = "alias"
+        else:
+            code = "struct Box<T>: v T\nBox<T>.get() T: v\n"
+            sym = "Box.get"
+        oq = {"symbol": sym, "expect_ok": False, "expect_err_substr": "generic"}
+        return GeneratedCase(seed, "ownership_query", f"oq_err_generic_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+    # oq_error_over63_and_compile_err
+    mode = rng.choice(["over63", "compile_err"])
+    if mode == "over63":
+        args = ",".join(f"s{i}" for i in range(64))
+        code = f"wide({args} str) str: s63\n"
+        oq = {"symbol": "wide", "expect_ok": False, "expect_err_substr": "at most 63"}
+    else:
+        code = "f(x uint) uint: missing_var\n"
+        oq = {"symbol": "f", "expect_ok": False, "expect_compile_err": "E108"}
+    return GeneratedCase(seed, "ownership_query", f"oq_err_{mode}", code, "value", {"want": 0}, ownership_query=oq)
+
+
 GENERATORS: dict[str, Callable[[random.Random, int, int, str], GeneratedCase]] = {
     "indirect": _gen_indirect,
     "closure": _gen_closure,
@@ -5706,6 +7608,10 @@ GENERATORS: dict[str, Callable[[random.Random, int, int, str], GeneratedCase]] =
     "twophase": _gen_twophase,
     "fstr_view": _gen_fstr_view,
     "cursor_proj": _gen_cursor_proj,
+    "slice_split": _gen_slice_split,
+    "ptr_offset_alias": _gen_ptr_offset_alias,
+    "num_cmp_exact": _gen_num_cmp_exact,
+    "ownership_query": _gen_ownership_query,
 }
 
 
@@ -5717,6 +7623,8 @@ def generate_case(seed: int, category: Optional[str] = None, wave: str = "all") 
         active = WAVE2_CATEGORIES
     elif wave == "3":
         active = WAVE3_CATEGORIES
+    elif wave == "4":
+        active = WAVE4_CATEGORIES
     else:
         active = CATEGORIES
     if category and category != "all":
@@ -5853,6 +7761,234 @@ def _format_case_code(case: GeneratedCase) -> str:
     return "\n".join(parts)
 
 
+def _run_cmd_input(cmd: list[str], env: dict[str, str], timeout: float, cwd: str, stdin_data: str) -> tuple[Optional[int], str, str, bool]:
+    try:
+        cp = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            input=stdin_data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return cp.returncode, cp.stdout, cp.stderr, False
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return None, out, err, True
+
+
+def _merge_qq_imports(base_code: str, extra_code: str) -> str:
+    imports: list[str] = []
+    body: list[str] = []
+    for chunk in (base_code, extra_code):
+        for ln in chunk.splitlines():
+            if ln.startswith("import "):
+                if ln not in imports:
+                    imports.append(ln)
+            else:
+                body.append(ln)
+    return "\n".join(imports + body) + "\n"
+
+
+def _evaluate_ownership_query(
+    case: GeneratedCase,
+    stage0_bin: str,
+    selfhost_bin: str,
+    sub: str,
+    env: dict[str, str],
+    timeout: float,
+    full_code: str,
+) -> SeedOutcome:
+    oq = case.ownership_query
+    assert oq is not None
+    sym = oq["symbol"]
+    expect_ok = bool(oq["expect_ok"])
+
+    # 1. Selfhost `qq ownership <sym> --json main.qq`
+    sh_rc, sh_out, sh_err, sh_to = _run_cmd([selfhost_bin, "ownership", sym, "--json", "main.qq"], env, timeout, sub)
+    outcome = SeedOutcome(
+        case=case,
+        s0_rc=0 if expect_ok else 1,
+        sh_rc=-999 if sh_rc is None else sh_rc,
+        s0_codes=[],
+        sh_codes=[],
+        ran_ownership=True,
+    )
+    if sh_to:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "OWNERSHIP_HANG", "P0_HANG",
+            f"[selfhost] `qq ownership {sym} --json` timed out after {timeout}s", "", full_code,
+        ))
+        return outcome
+    if sh_rc is not None and sh_rc < 0:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "COMPILER_CRASH", "P0_CRASH",
+            f"[selfhost] `qq ownership {sym} --json` crashed ({_fmt_rc(sh_rc)})", sh_err[:400], full_code,
+        ))
+        return outcome
+
+    try:
+        cli_json = json.loads(sh_out)
+    except json.JSONDecodeError as exc:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "OWNERSHIP_BAD_JSON", "P1_PARITY",
+            f"[selfhost] invalid JSON from `qq ownership {sym} --json`: {exc}",
+            f"rc={sh_rc}\nstdout={sh_out[:300]}\nstderr={sh_err[:300]}", full_code,
+        ))
+        return outcome
+
+    if (sh_rc == 0) != expect_ok or cli_json.get("ok") != expect_ok:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "OWNERSHIP_STATUS_MISMATCH", "P1_PARITY",
+            f"`qq ownership {sym} --json` expected ok={expect_ok}, got rc={sh_rc} ok={cli_json.get('ok')}",
+            f"json={sh_out[:400]}\nstderr={sh_err[:300]}", full_code,
+        ))
+
+    if expect_ok:
+        want_json = oq["expect_json"]
+        if cli_json != want_json:
+            outcome.findings.append(Finding(
+                case.seed, case.category, case.template, "OWNERSHIP_SCHEMA_DIFF", "P1_PARITY",
+                f"`qq ownership {sym} --json` summary mismatch",
+                f"want={json.dumps(want_json)}\ngot ={json.dumps(cli_json)}", full_code,
+            ))
+    else:
+        if "expect_err_substr" in oq:
+            sub_s = oq["expect_err_substr"]
+            got_err = str(cli_json.get("err", ""))
+            if sub_s not in got_err or cli_json.get("query") != sym:
+                outcome.findings.append(Finding(
+                    case.seed, case.category, case.template, "OWNERSHIP_ERR_DIFF", "P1_PARITY",
+                    f"`qq ownership {sym} --json` error payload mismatch",
+                    f"want err~={sub_s!r}, query={sym!r}; got={json.dumps(cli_json)}", full_code,
+                ))
+        if "expect_compile_err" in oq:
+            want_code = oq["expect_compile_err"]
+            got_codes = [e.get("code") for e in cli_json.get("errors", []) if isinstance(e, dict)]
+            if want_code not in got_codes:
+                outcome.findings.append(Finding(
+                    case.seed, case.category, case.template, "OWNERSHIP_ERR_DIFF", "P1_PARITY",
+                    f"`qq ownership {sym} --json` missing expected compile error {want_code}",
+                    f"got={json.dumps(cli_json)}", full_code,
+                ))
+
+    # 2. Selfhost `qq serve main.qq` live vs fresh CLI exact JSON parity
+    sv_rc, sv_out, sv_err, sv_to = _run_cmd_input([selfhost_bin, "serve", "main.qq"], env, timeout, sub, f"ownership {sym}\n")
+    if sv_to:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "OWNERSHIP_SERVE_HANG", "P0_HANG",
+            f"[selfhost] `qq serve` timed out on `ownership {sym}`", "", full_code,
+        ))
+    elif sv_rc != 0 or sv_err:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "OWNERSHIP_SERVE_FAIL", "P1_PARITY",
+            f"[selfhost] `qq serve` failed (rc={sv_rc}) on `ownership {sym}`",
+            f"stdout={sv_out[:300]}\nstderr={sv_err[:300]}", full_code,
+        ))
+    else:
+        try:
+            sv_json = json.loads(sv_out.strip())
+            if sv_json != cli_json:
+                outcome.findings.append(Finding(
+                    case.seed, case.category, case.template, "OWNERSHIP_SERVE_PARITY", "P1_PARITY",
+                    f"`qq serve` vs CLI `ownership {sym} --json` mismatch",
+                    f"cli  ={json.dumps(cli_json)}\nserve={json.dumps(sv_json)}", full_code,
+                ))
+        except json.JSONDecodeError as exc:
+            outcome.findings.append(Finding(
+                case.seed, case.category, case.template, "OWNERSHIP_SERVE_BAD_JSON", "P1_PARITY",
+                f"[selfhost] `qq serve` returned invalid JSON for `ownership {sym}`: {exc}",
+                f"stdout={sv_out[:300]}", full_code,
+            ))
+
+    # 3. Human-mode `qq ownership <sym> main.qq`
+    hm_rc, hm_out, hm_err, hm_to = _run_cmd([selfhost_bin, "ownership", sym, "main.qq"], env, timeout, sub)
+    if not hm_to and ((hm_rc == 0) != expect_ok):
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "OWNERSHIP_HUMAN_RC", "P1_PARITY",
+            f"`qq ownership {sym}` human rc={hm_rc} disagreed with expect_ok={expect_ok}",
+            f"stdout={hm_out[:200]}\nstderr={hm_err[:200]}", full_code,
+        ))
+    elif not hm_to and expect_ok and oq.get("human_expect") and oq["human_expect"] not in hm_out:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "OWNERSHIP_HUMAN_OUT", "P1_PARITY",
+            f"`qq ownership {sym}` human output missing {oq['human_expect']!r}",
+            f"stdout={hm_out[:300]}", full_code,
+        ))
+
+    # 4. Stage 0 `qq ownership <sym> --json main.qq` (when Stage 0 can execute/delegate `ownership`)
+    s0o_rc, s0o_out, s0o_err, s0o_to = _run_cmd([stage0_bin, "ownership", sym, "--json", "main.qq"], env, timeout, sub)
+    if s0o_to:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "OWNERSHIP_STAGE0_HANG", "P0_HANG",
+            f"[stage0] `qq ownership {sym} --json` timed out", "", full_code,
+        ))
+    elif s0o_rc is not None and s0o_rc < 0:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "COMPILER_CRASH", "P0_CRASH",
+            f"[stage0] `qq ownership {sym} --json` crashed ({_fmt_rc(s0o_rc)})", s0o_err[:400], full_code,
+        ))
+    elif s0o_out.strip().startswith("{"):
+        try:
+            s0_json = json.loads(s0o_out)
+            if (s0o_rc == 0) != (sh_rc == 0) or s0_json != cli_json:
+                outcome.findings.append(Finding(
+                    case.seed, case.category, case.template, "OWNERSHIP_S0_SH_DIFF", "P1_PARITY",
+                    f"Stage 0 vs Selfhost `ownership {sym} --json` mismatch",
+                    f"S0(rc={s0o_rc})={json.dumps(s0_json)}\nSH(rc={sh_rc})={json.dumps(cli_json)}", full_code,
+                ))
+        except json.JSONDecodeError:
+            pass
+
+    # 5. Stage 0 <-> Selfhost `check` parity on `main.qq` AND optional behavioral contract cross-check
+    check_file = os.path.join(sub, "main.qq")
+    expect_chk_ok = "expect_compile_err" not in oq
+    if oq.get("behavior_code"):
+        check_file = os.path.join(sub, "behavior.qq")
+        beh_src = _merge_qq_imports(case.code, oq["behavior_code"])
+        with open(check_file, "w", encoding="utf-8") as fh:
+            fh.write(beh_src)
+        expect_chk_ok = bool(oq.get("behavior_expect_accept", True))
+    c0_rc, c0_out, c0_err, c0_to = _run_cmd([stage0_bin, "check", check_file], env, timeout, ROOT)
+    c1_rc, c1_out, c1_err, c1_to = _run_cmd([selfhost_bin, "check", check_file], env, timeout, ROOT)
+    c0_codes = sorted(set(DIAG_RE.findall(c0_out + "\n" + c0_err)))
+    c1_codes = sorted(set(DIAG_RE.findall(c1_out + "\n" + c1_err)))
+    outcome.s0_rc = -999 if c0_rc is None else c0_rc
+    outcome.sh_rc = -999 if c1_rc is None else c1_rc
+    outcome.s0_codes = c0_codes
+    outcome.sh_codes = c1_codes
+    if c0_to or c1_to:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "COMPILER_HANG", "P0_HANG",
+            "ownership behavioral `qq check` timed out", "", full_code,
+        ))
+    elif (c0_rc == 0) != (c1_rc == 0):
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "PARITY_ACCEPT", "P1_PARITY",
+            f"ownership behavioral check mismatch: S0={'PASS' if c0_rc == 0 else ','.join(c0_codes)} vs SH={'PASS' if c1_rc == 0 else ','.join(c1_codes)}",
+            f"S0:\n{c0_err[:300]}\nSH:\n{c1_err[:300]}", full_code,
+        ))
+    elif c0_rc != 0 and c0_codes != c1_codes:
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "PARITY_CODE", "P1_PARITY",
+            f"ownership behavioral error-code mismatch: S0={c0_codes} vs SH={c1_codes}",
+            f"S0:\n{c0_err[:300]}\nSH:\n{c1_err[:300]}", full_code,
+        ))
+    elif (c0_rc == 0) != expect_chk_ok:
+        kind = "FALSE_POSITIVE_REJECT" if expect_chk_ok else "SOUNDNESS_UNEXPECTED_ACCEPT"
+        sev = "P1_PARITY" if expect_chk_ok else "P0_SOUNDNESS"
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, kind, sev,
+            f"ownership behavioral cross-check expected accept={expect_chk_ok}, got S0={c0_rc} SH={c1_rc}",
+            f"S0:\n{c0_err[:300]}\nSH:\n{c1_err[:300]}", full_code,
+        ))
+
+    return outcome
+
+
 def evaluate_seed(
     case: GeneratedCase,
     stage0_bin: str,
@@ -5875,6 +8011,9 @@ def evaluate_seed(
     with open(src, "w", encoding="utf-8") as fh:
         fh.write(case.code)
     full_code = _format_case_code(case)
+
+    if case.ownership_query is not None:
+        return _evaluate_ownership_query(case, stage0_bin, selfhost_bin, sub, env, timeout, full_code)
 
     s0_rc, s0_out, s0_err, s0_to = _run_cmd([stage0_bin, "check", src], env, timeout, ROOT)
     sh_rc, sh_out, sh_err, sh_to = _run_cmd([selfhost_bin, "check", src], env, timeout, ROOT)
@@ -6050,11 +8189,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--qq", default=DEFAULT_STAGE0, help=f"Stage 0 compiler binary (default {DEFAULT_STAGE0})")
     ap.add_argument("--selfhost", default=DEFAULT_SELFHOST, help=f"Selfhost compiler binary (default {DEFAULT_SELFHOST})")
     ap.add_argument("--category", choices=("all", *CATEGORIES), default="all")
-    ap.add_argument("--wave", choices=("all", "1", "2", "3"), default="all", help="Template wave selection (default all)")
+    ap.add_argument("--wave", choices=("all", "1", "2", "3", "4"), default="all", help="Template wave selection (default all)")
     ap.add_argument("--timeout", type=float, default=12.0, help="Per-subprocess timeout in seconds (default 12s)")
     ap.add_argument("-j", "--jobs", type=int, default=2, help="Parallel worker count (default 2)")
     ap.add_argument("--skip-interp", action="store_true", help="Skip interpreter differential execution")
-    ap.add_argument("--skip-c11", action="store_true", help="Skip C11 (-t native) differential execution on Wave 3 accepted cases")
+    ap.add_argument("--skip-c11", action="store_true", help="Skip C11 (-t native) differential execution on Wave 3/4 accepted cases")
     ap.add_argument("--skip-leaks", action="store_true", help="Skip macOS `leaks --atExit` heap-leak verification")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print full reproducers for unique findings")
     ap.add_argument("--json-out", default=None, help="Optional JSON report path")
@@ -6110,11 +8249,13 @@ def main(argv: list[str]) -> int:
     ran_c11 = sum(1 for o in outcomes if o.ran_c11)
     ran_interp = sum(1 for o in outcomes if o.ran_interp)
     ran_leaks = sum(1 for o in outcomes if o.ran_leaks)
+    ran_ownership = sum(1 for o in outcomes if o.ran_ownership)
 
     print(f"=== qq Safety-Property Oracle ({args.seeds} seeds, wave={args.wave}, {elapsed:.2f}s) ===")
     print(f"Compilers : stage0={stage0_bin}")
     print(f"            selfhost={selfhost_bin}")
-    print(f"Checked   : {len(outcomes)} total | {both_accept} both-accept ({ran_a64} aarch64, {ran_c11} c11, {ran_interp} interp, {ran_leaks} leak-checked) | {both_reject} both-reject")
+    own_str = f", {ran_ownership} ownership-queried" if ran_ownership else ""
+    print(f"Checked   : {len(outcomes)} total | {both_accept} both-accept ({ran_a64} aarch64, {ran_c11} c11, {ran_interp} interp, {ran_leaks} leak-checked{own_str}) | {both_reject} both-reject")
     print(f"Findings  : {len(unique)} unique classes ({len(all_findings)} total hits) | {soundness_hits} soundness seeds | {parity_diffs} parity-diff seeds")
 
     if unique:

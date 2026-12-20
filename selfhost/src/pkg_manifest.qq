@@ -1,6 +1,7 @@
 /// Strict parsers & deterministic serializers for `qq.toml`, `qq.lock`, and sparse registry indexes.
 
 import pool.*
+import std/unicode
 SPEC_VER = 1
 SPEC_PATH = 2
 SPEC_GIT = 3
@@ -104,21 +105,6 @@ _hex_d(b byte) uint:
  elif 'A' <= b <= 'F': (b - 'A' + 10) as uint
  else: 99
 
-_push_utf8(sb *Buf, cp uint) uses alloc:
- if cp < 0x80: sb.push_byte(cp as byte)
- elif cp < 0x800:
-  sb.push_byte((0xc0 | (cp >> 6)) as byte)
-  sb.push_byte((0x80 | (cp & 0x3f)) as byte)
- elif cp < 0x10000:
-  sb.push_byte((0xe0 | (cp >> 12)) as byte)
-  sb.push_byte((0x80 | ((cp >> 6) & 0x3f)) as byte)
-  sb.push_byte((0x80 | (cp & 0x3f)) as byte)
- elif cp <= 0x10ffff:
-  sb.push_byte((0xf0 | (cp >> 18)) as byte)
-  sb.push_byte((0x80 | ((cp >> 12) & 0x3f)) as byte)
-  sb.push_byte((0x80 | ((cp >> 6) & 0x3f)) as byte)
-  sb.push_byte((0x80 | (cp & 0x3f)) as byte)
-
 unquote_checked(sp *Pool, raw str, ok *bool) str uses alloc:
  *ok = true
  s = str.trim(raw)
@@ -151,8 +137,8 @@ unquote_checked(sp *Pool, raw str, ok *bool) str uses alloc:
     d = _hex_d(s[i]); i++
     if d == 99: hok = false
     else: cp = (cp << 4) | d
-   if !hok || cp == 0 || (0xd800 <= cp <= 0xdfff) || cp > 0x10ffff { *ok = false; break }
-   _push_utf8(&sb, cp)
+   if !hok || cp == 0 { *ok = false; break }
+   unicode.push(&sb, cp) !badscalar { *ok = false; break }
   else { *ok = false; break }
  if !(*ok): return ""
  sp.take(&sb)

@@ -101,7 +101,7 @@ _scan_e(g *AGen, sc *Scan, id, depth uint) uses alloc mem:
    if !_scan_sp(g, sc, eb, depth): _scan_e(g, sc, eb, depth)
    if !_scan_sp(g, sc, ec, depth): _scan_e(g, sc, ec, depth)
    return
-  if depth > 0 { ht = if is_cmp(op): g.sm.unify(trust { g.sm.einfo.ptr[eb].ty }, trust { g.sm.einfo.ptr[ec].ty }) else: ty0; a64_peep.scan_hoist_op(g, op, ec, ht); if g.sm.is_float(ht): a64_peep.scan_hoist_op(g, op, eb, ht) }
+  if depth > 0 { if op == BO_LAND || op == BO_LOR { xl = a64_opt7.scan_char_mask(g, id); if xl != NO { _touch(g, sc, xl, _w_of(depth)); return } } else { ht = if is_cmp(op): g.sm.unify(trust { g.sm.einfo.ptr[eb].ty }, trust { g.sm.einfo.ptr[ec].ty }) else: ty0; a64_peep.scan_hoist_op(g, op, ec, ht); if g.sm.is_float(ht): a64_peep.scan_hoist_op(g, op, eb, ht) } }
   _scan_e(g, sc, eb, depth); _scan_e(g, sc, ec, depth); return
  ex = g.sm.ctx.exprs[id]; ei = g.sm.einfo[id]; w = _w_of(depth)
  if k == EK_INDEX:
@@ -153,7 +153,7 @@ _scan_e(g *AGen, sc *Scan, id, depth uint) uses alloc mem:
   if ci.rk == RK_METHOD:
    if ci.r2 != 0: _touch_self(sc, w)
    else { base = g.sm.ctx.exprs[ex.a].a; if !g.sm.is_ptr(g.sm.einfo[base].ty): _mark_addr(g, sc, base) }
-  is_ro_bi = false; inl_ro = false; post_c = false
+  is_ro_bi = false; inl_ro = false; post_c = false; inl_r = false
   if sc.track:
    if ci.rk == RK_BUILTIN && ci.r1 == BI_MEMCPY { bc = a64_inl.match_scalar_memcpy(g.sm, ex); if bc.ok { _touch(g, sc, bc.dlid, w); _touch(g, sc, bc.slid, w); return } }
    if (ci.rk == RK_EXTERN && ex.ival > 0) || (ci.rk == RK_ENUM_VAL && g.sm.enums[ci.r1].is_tagged) || (ci.rk != RK_FN && ci.rk != RK_METHOD && ci.rk != RK_BUILTIN && ci.rk != RK_IFACE_CALL && ci.rk != RK_EXTERN && ci.rk != RK_ENUM_VAL): sc.needs_fp = true
@@ -166,19 +166,22 @@ _scan_e(g *AGen, sc *Scan, id, depth uint) uses alloc mem:
     if (ci.rk == RK_FN && ex.ival == 1 && a64_for.fp_unary_op(g.sm, ci.r1) != 0) || (cbn == 3 && ci.rk == RK_FN && cpn == 1 && ex.ival == 1 && !cfl && a64_inl.is_bitcast_fn(g.sm, ci.r1)): inl_f = true
     elif cbn >= 1 && (cbn <= 6 || cf64) && cpn <= 4 && !cfl && a64_opt.inline_args_ok(g.sm, ci.r1, ex.ival, g.cur_fn):
      inl_f = a64_inl.can_inline_fn(g.sm, g.cur_fn, ci.r1, ci.rk == RK_METHOD, false)
+     if !inl_f && cbn == 3 && ci.rk == RK_FN && a64_opt8.can_inline_iter_reduce(g.sm, g.cur_fn, id) { inl_f = true; inl_r = true; sc.keep_esp5 = true; a64_peep.scan_hoist_fn(g, ci.r1, 0) }
      if !inl_f: inl_v = a64_inl.can_inline_void(g.sm, g.cur_fn, ci.r1, ci.rk == RK_METHOD) || a64_inl.can_inline_ropt(g.sm, g.cur_fn, ci.r1, ci.rk == RK_METHOD)
      if !inl_f && !inl_v && (cbn <= 2 || cbn > 6) { inl_t = a64_inl.can_inline_fn(g.sm, g.cur_fn, ci.r1, ci.rk == RK_METHOD, true); if inl_t && cbn > 6: sc.keep_esp5 = true }
+    if !inl_f && !inl_v && !inl_t && depth > 0 && ci.rk == RK_FN && !cfl && cbn >= 1 && cbn <= 8 && cpn <= 16 && a64_opt.inline_args_ok(g.sm, ci.r1, ex.ival, g.cur_fn) && a64_opt8.can_inline_void_wide_cf(g.sm, g.cur_fn, id) { inl_v = true; inl_r = true; sc.keep_esp5 = true }
    inl_ro = g.sroa.len > 0 && (inl_f || inl_t) && (a64_for.fp_unary_op(g.sm, ci.r1) != 0 || a64_chk.inl_ro_ok(g.sm, ci.r1))
    if !is_bi && !inl_f && !inl_v:
     if g.cur_fn != NO && !drop_plan.fn_has_drops(g.sm, g.cur_fn) && (ci.rk == RK_FN || ci.rk == RK_METHOD) && (if fn_has_sret(g.sm, ei.ty, ei.fallible): 1 else: 0) + (if ci.rk == RK_METHOD: 1 else: 0) + g.sm.fns[ci.r1].par_n <= 2: post_c = true
     else: g.sc_cpts.push(sc.pt)
     if !sc.in_sib && !inl_t { sc.has_nc = true; sc.not_leaf = true; if fn_has_sret(g.sm, ei.ty, ei.fallible) || ex.ival > 7: sc.needs_fp = true }
    if depth > 0 && g.cur_fn != NO:
+    if ex.ival == 1 && ty0 == T_BOOL: _= a64_opt7.scan_char_mask(g, id)
     if (ci.rk == RK_FN || ci.rk == RK_METHOD) && (inl_f || inl_t): a64_peep.scan_hoist_fn(g, ci.r1, 0)
     elif ci.rk == RK_BUILTIN && ci.r1 == BI_UMULH { for ai..ex.ival { a64_peep.scan_hoist_op(g, BO_MUL, g.sm.ctx.cargs[ex.d + ai].val, T_U64) } }
   _scan_e(g, sc, ex.a, depth)
   ro_a = sc.has_ptr && (ci.rk == RK_FN || ci.rk == RK_METHOD || ci.rk == RK_IFACE_CALL)
-  for i..ex.ival { av = g.sm.ctx.cargs[ex.d + i].val; if ro_a: _scan_ro(g, sc, av, depth, false) else: _scan_e(g, sc, av, depth) }
+  for i..ex.ival { av = g.sm.ctx.cargs[ex.d + i].val; if inl_r && _scan_sp(g, sc, av, depth) { continue }; if ro_a: _scan_ro(g, sc, av, depth, false) else: _scan_e(g, sc, av, depth) }
   if ci.rk == RK_METHOD && ci.r2 != 0: _touch_self(sc, 0)
   if post_c { sc.pt++; g.sc_cpts.push(sc.pt) }
   if sc.track && g.sroa.len > 0 && !is_ro_bi && !inl_ro { sc.pt++; g.sc_wpts.push(sc.pt << 24) }
@@ -222,8 +225,8 @@ _scan_ret_e(g *AGen, sc *Scan, eid, depth uint):
   return
  _scan_ro(g, sc, eid, depth, true)
 
+_is_fast_cont(sm *Sema, st Stmt) bool { if st.kind != SK_IF: return false; d = sm.ctx.ifs[st.a]; !d.has_bind && d.el_n == 0 && d.eb_n == 0 && d.th_n >= 2 && sm.ctx.stmts[sm.ctx.ids[d.th_s + d.th_n - 1]].kind == SK_CONT }
 _scan_stmts(g *AGen, sc *Scan, s, n, depth uint): _scan_stmts_t(g, sc, s, n, depth, false)
-
 _scan_stmts_t(g *AGen, sc *Scan, s, n, depth uint, tail bool):
  w = _w_of(depth); wi = _w_of(depth + 1)
  for i..n:
@@ -259,11 +262,9 @@ _scan_stmts_t(g *AGen, sc *Scan, s, n, depth uint, tail bool):
   elif k == SK_WITH { _big_call(g, sc, si.var_ty); if si.var_id != NO { _rec(g, sc, si.var_id, si.var_ty, w); _nopin(g, sc, si.var_id) }; _scan_e(g, sc, st.a, depth); sc.pt++; _wr_pt(g, sc, 0) }
   elif k == SK_USE { sc.has_cl = true; sc.not_leaf = true; _call_pt(g, sc); _rec(g, sc, si.var_id, si.var_ty, w); _nopin(g, sc, si.var_id); _scan_e(g, sc, st.a, depth); sc.pt++; _wr_pt(g, sc, 0) }
   elif k == SK_UNPACK:
-   sc.not_leaf = true; sc.needs_fp = true; _big_call(g, sc, si.var_ty); _scan_e(g, sc, st.c, depth)
-   if si.var_id != NO && si.var_ty != NO && g.sm.tys[si.var_ty].kind == K_STRUCT:
-    sti = g.sm.structs[g.sm.tys[si.var_ty].a]
-    for j..si.extra { ul = g.sm.tids[si.var_id + j]; if ul != NO { _rec(g, sc, ul, g.sm.sfields[sti.f_s + j].ty, w) } }
-   sc.pt++; _wr_pt(g, sc, 0)
+   de = a64_opt8.direct_unpack_expr(g.sm, sid)
+   if de != NO { dex = g.sm.ctx.exprs[de]; dei = g.sm.einfo[de]; sti = g.sm.structs[g.sm.tys[si.var_ty].a]; for fi..dex.c { _scan_e(g, sc, g.sm.ctx.lfields[dex.b + fi].val, depth); sc.pt++; oi = g.sm.tids[dei.ord_s + fi]; ul = g.sm.tids[si.var_id + oi]; if ul != NO { _rec(g, sc, ul, g.sm.sfields[sti.f_s + oi].ty, w); _wr_loc(g, sc, ul) } } }
+   else { sc.not_leaf = true; sc.needs_fp = true; _big_call(g, sc, si.var_ty); _scan_e(g, sc, st.c, depth); if depth > 0 { ch = a64_stmt.split_once_ch(g.sm, st.c); if ch < 256 { a64_opt3.rec_hc(g, 0x0101010101010101); if ch != 0: a64_opt3.rec_hc(g, ch * 0x0101010101010101) } }; if si.var_id != NO && si.var_ty != NO && g.sm.tys[si.var_ty].kind == K_STRUCT { sti = g.sm.structs[g.sm.tys[si.var_ty].a]; for j..si.extra { ul = g.sm.tids[si.var_id + j]; if ul != NO { _rec(g, sc, ul, g.sm.sfields[sti.f_s + j].ty, w) } } }; sc.pt++; _wr_pt(g, sc, 0) }
   elif k == SK_RETURN:
    if st.a != NO:
     os = sc.in_sib; ek = g.sm.ctx.exprs[st.a].kind
@@ -275,7 +276,7 @@ _scan_stmts_t(g *AGen, sc *Scan, s, n, depth uint, tail bool):
     os = sc.in_sib; ek = g.sm.ctx.exprs[st.c].kind
     if sc.track && g.cur_fn != NO && (ek == EK_CALL || ek == EK_TRY) && a64_tco.can_sib_tail(g.sm, g.cur_fn, st.c): sc.in_sib = true
     _scan_ret_e(g, sc, st.c, depth); sc.in_sib = os; if g.cur_fn != NO && g.sm.fns[g.cur_fn].ens_n > 0 { _big_call(g, sc, g.sm.fns[g.cur_fn].ret) }
-  elif k == SK_IF { if is_t: _big_call(g, sc, g.sm.fns[g.cur_fn].ret); _scan_if_t(g, sc, st.a, depth, is_t) }
+  elif k == SK_IF { if is_t: _big_call(g, sc, g.sm.fns[g.cur_fn].ret); _scan_if_t(g, sc, st.a, depth, is_t); if depth > 0 && _is_fast_cont(g.sm, st) { depth--; w = _w_of(depth); wi = _w_of(depth + 1) } }
   elif k == SK_WHILE:
    if !st.flag && st.c == 2: sc.keep_esp5 = true
    sc.pt++; lp_s = sc.pt
@@ -311,22 +312,21 @@ _scan_stmts_t(g *AGen, sc *Scan, s, n, depth uint, tail bool):
   elif k == SK_TRUST { if is_t && st.b == 0: _big_call(g, sc, g.sm.fns[g.cur_fn].ret); _scan_stmts_t(g, sc, st.a, st.b, depth, is_t) }
   elif k == SK_DEFER { sc.has_cl = true; sc.not_leaf = true; _wr_pt(g, sc, 0); sv = sc.in_defer; sc.in_defer = true; _scan_stmts(g, sc, st.a, st.b, depth); sc.in_defer = sv; _wr_pt(g, sc, 0) }
 
+_scan_if_cond(g *AGen, sc *Scan, cond, depth uint, has_bind bool):
+ if has_bind && a64_opt8.can_inline_idx_byte(g.sm, g.cur_fn, cond):
+  ex = g.sm.ctx.exprs[cond]; ei = g.sm.einfo[cond]; a0 = g.sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 1: g.sm.tids[ei.ord_s] else: 0)].val; a1 = g.sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 2: g.sm.tids[ei.ord_s + 1] else: 1)].val; a0e = g.sm.ctx.exprs[a0]
+  if a0e.kind == EK_SLICE { if !_scan_sp(g, sc, a0e.a, depth): _scan_e(g, sc, a0e.a, depth); _scan_e(g, sc, a0e.b, depth) } elif !_scan_sp(g, sc, a0, depth) { _scan_e(g, sc, a0, depth) }
+  _scan_e(g, sc, a1, depth); return
+ _scan_e(g, sc, cond, depth)
 _scan_if(g *AGen, sc *Scan, id, depth uint): _scan_if_t(g, sc, id, depth, false)
 _scan_if_t(g *AGen, sc *Scan, id, depth uint, tail bool):
  d = g.sm.ctx.ifs[id]; w = _w_of(depth)
- if !d.has_bind && d.el_n == 0:
-  cc = a64_opt.const_u64(g.sm, d.cond)
-  if cc.ok { if cc.v != 0 { _scan_stmts_t(g, sc, d.th_s, d.th_n, depth, tail) } elif d.eb_n > 0 { _scan_stmts_t(g, sc, d.eb_s, d.eb_n, depth, tail) }; return }
- _scan_e(g, sc, d.cond, depth)
- ok_t = tail && !d.has_bind
- if ok_t { for q..d.el_n { if g.sm.ctx.elifs[d.el_s + q].has_bind { ok_t = false; break } } }
+ if !d.has_bind && d.el_n == 0 { cc = a64_opt.const_u64(g.sm, d.cond); if cc.ok { if cc.v != 0 { _scan_stmts_t(g, sc, d.th_s, d.th_n, depth, tail) } elif d.eb_n > 0 { _scan_stmts_t(g, sc, d.eb_s, d.eb_n, depth, tail) }; return } }
+ _scan_if_cond(g, sc, d.cond, depth, d.has_bind)
+ ok_t = tail && !d.has_bind; if ok_t { for q..d.el_n { if g.sm.ctx.elifs[d.el_s + q].has_bind { ok_t = false; break } } }
  if d.has_bind { _big_call(g, sc, g.sm.if_ty[id]); _rec(g, sc, g.sm.if_var[id], g.sm.if_ty[id], w) }
  _scan_stmts_t(g, sc, d.th_s, d.th_n, depth, ok_t)
- for i..d.el_n:
-  eid = d.el_s + i; el = g.sm.ctx.elifs[eid]
-  sc.pt++; _scan_e(g, sc, el.cond, depth)
-  if el.has_bind { _big_call(g, sc, g.sm.elif_ty[eid]); _rec(g, sc, g.sm.elif_var[eid], g.sm.elif_ty[eid], w) }
-  _scan_stmts_t(g, sc, el.b_s, el.b_n, depth, ok_t)
+ for i..d.el_n { eid = d.el_s + i; el = g.sm.ctx.elifs[eid]; sc.pt++; _scan_if_cond(g, sc, el.cond, depth, el.has_bind); if el.has_bind { _big_call(g, sc, g.sm.elif_ty[eid]); _rec(g, sc, g.sm.elif_var[eid], g.sm.elif_ty[eid], w) }; _scan_stmts_t(g, sc, el.b_s, el.b_n, depth, ok_t) }
  sc.pt++; _scan_stmts_t(g, sc, d.eb_s, d.eb_n, depth, ok_t)
 
 _scan_match(g *AGen, sc *Scan, scrut, a_s, a_n, depth uint):

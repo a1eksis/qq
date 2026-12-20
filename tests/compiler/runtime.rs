@@ -137,9 +137,9 @@ fn allocation_and_step_limits() {
 #[test]
 fn exclusive_file_creation() {
     let dir = TempDir::new("exclusive_file");
-    let p_excl = dir.0.join("excl.txt");
-    let p_s = p_excl.display().to_string();
-    let p_rec = dir.0.join("rec.txt").display().to_string();
+    let literal = |name: &str| dir.0.join(name).to_str().unwrap().as_bytes().escape_ascii().to_string();
+    let p_s = literal(if cfg!(windows) { "excl.txt" } else { r#"excl\".txt"# });
+    let p_rec = literal("rec.txt");
 
     // open_fd mode 4 (O_CREAT|O_EXCL): succeeds once, fails (-1) without truncating on second open; also recycle fds in 3..67
     let excl_src = format!(

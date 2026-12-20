@@ -1,4 +1,6 @@
 //! E132 checks across independent operands of a call, record or array.
+mod mutations;
+
 use super::collect::Checker;
 use super::fx::{FxSet, NO_TY};
 use super::safety_borrow::{PlaceBorrow, PlaceKey};
@@ -21,6 +23,78 @@ impl Bound {
     }
     fn at_most(self, other: Self) -> bool {
         self == other || self.strictly_before(other)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Range {
+    root: VarId,
+    lo: Bound,
+    hi: Bound,
+}
+
+impl Range {
+    // On entry to the callee this slice has passed its own lo <= hi check.
+    fn between(self, a: Self, b: Self) -> bool {
+        (a.hi.at_most(self.lo) && self.hi.at_most(b.lo))
+            || (b.hi.at_most(self.lo) && self.hi.at_most(a.lo))
+    }
+
+    fn separate(self, other: Self) -> bool {
+        self.root == other.root && (self.lo == self.hi || other.lo == other.hi
+            || self.hi.at_most(other.lo) || other.hi.at_most(self.lo))
+    }
+
+    fn touches(self, v: VarId) -> bool {
+        self.root == v || self.lo == Bound::Local(v) || self.hi == Bound::Local(v)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Splits {
+    named: Vec<(VarId, Range)>,
+    addressed: Vec<VarId>,
+}
+
+impl Splits {
+    fn get(&self, v: VarId) -> Option<Range> {
+        self.named.iter().find(|(id, _)| *id == v).map(|&(_, r)| r)
+    }
+
+    // A write on any path retires the proof, including changes to the split point.
+    pub fn forget(&mut self, v: VarId) {
+        self.named.retain(|&(id, range)| id != v && !range.touches(v));
+    }
+
+    pub fn bind(&mut self, v: VarId, range: Range) {
+        self.forget(v);
+        if !self.addressed.iter().any(|&id| id == v || range.touches(id)) {
+            self.named.push((v, range));
+        }
+    }
+}
+
+impl Checker<'_> {
+    pub(super) fn separate_slices(&self, sc: &mut SCtx, a: VarId, b: VarId, key: u32, via: Option<Inputs<'_>>) -> bool {
+        if sc.splits.named.len() < 2 { return false; }
+        let (Some(x), Some(y)) = (sc.splits.get(a), sc.splits.get(b)) else { return false };
+        sc.auto.proof_uses += 1;
+        if x.separate(y) { return true; }
+        // Only this call's live arguments can witness the middle range.
+        let Some(ctx) = via else { return false };
+        if sc.in_trust || x.root != y.root || sc.splits.named.len() < 3 { return false; }
+        let call = ExprId(key ^ (1 << 30));
+        let Some((Expr::Call { args, .. }, _)) = ctx.0.exprs.get(call.0 as usize) else { return false };
+        if args.len() != 3 { return false; }
+        let (mut i, mut j) = (3, 3);
+        for (k, arg) in args.iter().enumerate() {
+            let Some(ExprRes::Local(n)) = self.expr_res.get(&arg.value) else { return false };
+            let Some(v) = sc.lookup(n) else { return false };
+            if ctx.2.invalidated.contains_key(&v) { return false; }
+            if v == a { i = k; }
+            if v == b { j = k; }
+        }
+        i < 3 && j < 3 && self.sibling_args(ctx, sc, call, i, j)
     }
 }
 
@@ -102,6 +176,17 @@ impl Checker<'_> {
         for w in aliases { st.add_owners(w, own); }
     }
 
+    // A write at a scalar offset uses the same local pointer as a write at its base.
+    pub(super) fn offset_local(&self, arena: &Arena, sc: &SCtx, id: ExprId, via: Option<TyId>) -> Option<VarId> {
+        let Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } = *arena.get_expr(id).0 else { return None };
+        let ty = via?;
+        if ty == NO_TY || self.expr_ty[lhs.0 as usize] != ty || !self.is_ty(rhs, |t| matches!(t, Ty::Int { .. })) { return None; }
+        let Ty::Ptr { inner, .. } = *self.types.get(ty) else { return None };
+        if !matches!(self.types.get(inner), Ty::Int { .. } | Ty::Bool | Ty::Float { .. }) { return None; }
+        let ExprRes::Local(name) = self.expr_res.get(&lhs)? else { return None };
+        sc.lookup(name)
+    }
+
     // A scalar pointer chain cannot reach the table of pointers containing it.
     pub(super) fn copied_pointer(&self, mut t: TyId) -> bool {
         if t == NO_TY || !matches!(self.types.get(t), Ty::Ptr { .. }) { return false; }
@@ -158,18 +243,31 @@ impl Checker<'_> {
         }
     }
 
+    // Compound assignment and increment change the local. Passing a slice by value does not.
+    pub(super) fn retire_split(&self, sc: &mut SCtx, target: ExprId) {
+        if !sc.splits.named.is_empty() && let Some(ExprRes::Local(n)) = self.expr_res.get(&target)
+            && let Some(v) = sc.lookup(n) { sc.splits.forget(v); }
+    }
+
+    pub(super) fn take_local_address(&self, sc: &mut SCtx, v: VarId, ty: TyId) {
+        sc.auto.pointees.remove(&v);
+        sc.splits.forget(v);
+        if ty != NO_TY && matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes | Ty::Int { bits: 64, signed: false })
+            && !sc.splits.addressed.contains(&v) { sc.splits.addressed.push(v); }
+    }
+
     // Direct slices of one scalar array have a common origin. A slice descriptor
     // and a dynamic split point must stay fixed during argument evaluation.
-    // Only read locals across two direct slices with side-effect-free bounds.
-    fn slice_bounds(&self, arena: &Arena, sc: &SCtx, id: ExprId, pair: bool) -> Option<(VarId, Bound, Bound)> {
+    // Only read local bounds when every intervening operand is side-effect-free.
+    pub(super) fn slice_bounds(&self, arena: &Arena, sc: &SCtx, id: ExprId, dynamic: bool) -> Option<Range> {
         let Expr::Slice { base, start, end } = *arena.get_expr(id).0 else { return None };
         let ExprRes::Local(name) = self.expr_res.get(&base)? else { return None };
         let ty = self.expr_ty[base.0 as usize];
         if ty == NO_TY { return None; }
         let (elem, len) = match *self.types.get(ty) {
             Ty::Array { inner, len } => (inner, len),
-            Ty::Bytes if pair => (self.types.u8_, u64::MAX),
-            Ty::Slice { inner, .. } if pair => (inner, u64::MAX),
+            Ty::Bytes if dynamic => (self.types.u8_, u64::MAX),
+            Ty::Slice { inner, .. } if dynamic => (inner, u64::MAX),
             _ => return None,
         };
         if !matches!(self.types.get(elem), Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) { return None; }
@@ -177,7 +275,9 @@ impl Checker<'_> {
             if self.expr_ty[id.0 as usize] != self.types.u64_ { return None; }
             match (arena.get_expr(id).0, self.expr_res.get(&id)) {
                 (Expr::Int(n), _) | (Expr::Ident(_), Some(ExprRes::Const(n))) => Some(Bound::Constant(*n)),
-                (Expr::Ident(_), Some(ExprRes::Local(n))) if pair => sc.lookup(n).map(Bound::Local),
+                (Expr::Ident(_), Some(ExprRes::Local(n))) if dynamic => sc.lookup(n).map(Bound::Local),
+                (Expr::Field { base, .. }, Some(ExprRes::SliceLen))
+                    if matches!(self.expr_res.get(base), Some(ExprRes::Local(n)) if n == name) => Some(Bound::Constant(len)),
                 _ => None,
             }
         };
@@ -185,7 +285,26 @@ impl Checker<'_> {
         let lo = start.map_or(Some(Bound::Constant(0)), bound)?;
         let hi = end.map_or(Some(limit), bound)?;
         if hi.strictly_before(lo) || limit.strictly_before(hi) || limit.strictly_before(lo) { return None; }
-        Some((sc.lookup(name)?, lo, hi))
+        Some(Range { root: sc.lookup(name)?, lo, hi })
+    }
+
+    fn slice_arg(&self, arena: &Arena, sc: &SCtx, id: ExprId, dynamic: bool) -> Option<Range> {
+        if dynamic && let Some(ExprRes::Local(name)) = self.expr_res.get(&id) {
+            return sc.splits.get(sc.lookup(name)?);
+        }
+        self.slice_bounds(arena, sc, id, dynamic)
+    }
+
+    // The checked middle slice proves the two outer slices disjoint in any argument order.
+    fn three_slices(&self, arena: &Arena, sc: &mut SCtx, args: &[CallArg]) -> bool {
+        let [a, b, c] = args else { return false };
+        let span = |arg: &CallArg| self.slice_arg(arena, sc, arg.value, true);
+        let (Some(x), Some(y), Some(z)) = (span(a), span(b), span(c)) else { return false };
+        if x.root != y.root || x.root != z.root { return false; }
+        if sc.splits.addressed.iter().any(|&v| x.touches(v) || y.touches(v) || z.touches(v)) { return false; }
+        if !(x.between(y, z) || y.between(x, z) || z.between(x, y)) { return false; }
+        sc.auto.proof_uses += 1;
+        true
     }
 
     // Keep the field of an inline array through slicing and conversion to str.
@@ -218,7 +337,7 @@ impl Checker<'_> {
     }
 
     // Only relax the conflict between these operands, never the mutation checks.
-    fn sibling_args(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, i: usize, j: usize) -> bool {
+    fn sibling_args(&self, (arena, sum, st): Inputs<'_>, sc: &mut SCtx, id: ExprId, i: usize, j: usize) -> bool {
         let Some(ExprRes::Fn(fid)) = self.expr_res.get(&id) else { return false };
         let sig = &self.fns[fid.0 as usize];
         if sig.recv.is_some() || sig.recv_enum.is_some() || sig.params.len() >= 64 || !sum.fn_stores_arg[fid.0 as usize].is_empty() { return false; }
@@ -229,9 +348,11 @@ impl Checker<'_> {
         if no_escape && let (Some((a, x, left_view)), Some((b, y, right_view))) = (args.get(i).and_then(inline), args.get(j).and_then(inline)) {
             return (left_view || right_view) && a == b && x != y;
         }
-        let part = |arg: &CallArg| self.slice_bounds(arena, sc, arg.value, args.len() == 2);
-        if let (Some((x, lo, hi)), Some((y, start, end))) = (args.get(i).and_then(part), args.get(j).and_then(part)) {
-            return no_escape && x == y && (hi.at_most(start) || end.at_most(lo));
+        if no_escape && sig.params.len() == 3 && self.three_slices(arena, sc, args) { return true; }
+        let part = |arg: &CallArg| self.slice_arg(arena, sc, arg.value, args.len() == 2);
+        if no_escape && let (Some(x), Some(y)) = (args.get(i).and_then(part), args.get(j).and_then(part)) {
+            if !sc.splits.named.is_empty() { sc.auto.proof_uses += 1; }
+            return x.separate(y);
         }
         let field = |idx| {
             let arg: &CallArg = args.get(idx)?;
@@ -254,14 +375,14 @@ impl Checker<'_> {
         let sig = &self.fns[f.0 as usize];
         if sig.recv.is_none() && sig.recv_enum.is_none() { return None; }
         let arena_slot = !sum.closes_slot(f, 0) && !sum.arena_mutates_slot(f, 0);
-        Some(((format!("#{vid}"), "self".into(), String::new(), sum.fn_mutates_self[f.0 as usize]), arena_slot))
+        Some(((format!("#{vid}"), "self".into(), String::new(), sum.mutates_receiver(f)), arena_slot))
     }
 
     fn alias_operand(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, mutable: bool, receiver: bool, arena_slot: bool) -> Operand {
         let mut arg = Operand { arena_slot, ..Operand::default() };
         if receiver { self.push_recv_borrows(arena, id, mutable, sum, sc, st, &mut arg.borrows); }
         else { self.push_arg_borrows(arena, id, mutable, sum, sc, st, &mut arg.borrows); }
-        self.collect_expr_muts(arena, id, sum, sc, st, &mut arg.mutations, &mut arg.reads);
+        arg.collect_mutations(self, (arena, sum, st), sc, id);
         for o in self.expr_owners(arena, id, sum, sc, st).1 {
             arg.arenas.push((format!("#{o}"), sc.name_of(o).to_string(), String::new()));
         }
@@ -285,7 +406,7 @@ impl Checker<'_> {
         if sc.in_trust || args.is_empty() { return; }
         let ctx = (arena, sum, st);
         let recv = match res {
-            Some(ExprRes::MethodCall { recv, func }) => Some((*recv, sum.fn_mutates_self[func.0 as usize], !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !self.in_ar_place(arena, &sum.is_ar, *recv))),
+            Some(ExprRes::MethodCall { recv, func }) => Some((*recv, sum.mutates_receiver(*func), !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !self.in_ar_place(arena, &sum.is_ar, *recv))),
             Some(ExprRes::IfaceCall { recv, .. }) => Some((*recv, true, false)),
             _ => None,
         };

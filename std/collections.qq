@@ -1,0 +1,429 @@
+/// Everyday safe collections: ring-buffer `Deque<T>`, binary `Heap<T>`, `StrSet`, and `U64Set`.
+/// 100% pure safe `qq` (zero `trust`, zero `uses mem`).
+
+import std/map
+import std/vec
+
+const _SIP_K0 = 0x736f_6d65_7073_6575
+const _SIP_K1 = 0x646f_7261_6e64_6f6d
+
+_pow2_cap(cap uint) uint:
+ if cap == 0: return 0
+ if cap <= 8: return 8
+ if cap > (1 << 60): return cap
+ 1 << (64 - clz(cap - 1))
+
+/// Ring-buffer double-ended queue for non-owning `T` (O(1) push/pop on both ends, power-of-2 mask).
+struct Deque<T>:
+ _buf vec.Vec<T>
+ _head, _len uint
+
+/// Creates an empty `Deque<T>` without allocating.
+deque_new<T>() Deque<T>: Deque<T>{_buf=vec.new<T>()}
+
+/// Creates an empty `Deque<T>` pre-sized to at least `cap` slots.
+deque_with_cap<T>(cap uint) Deque<T> uses alloc:
+ Deque<T>{_buf=vec.with_cap<T>(_pow2_cap(cap))}
+
+Deque<T>.len() uint: _len
+Deque<T>.is_empty() bool: _len == 0
+Deque<T>.cap() uint: if _buf.len > 0: _buf.len else: _buf.cap
+Deque<T>.clear() { _head = 0; _len = 0 }
+Deque<T>.close() uses alloc { _buf.close(); _head = 0; _len = 0 }
+
+Deque<T>._init(fill T) uses alloc:
+ nc = if _buf.cap >= 8 && (_buf.cap & (_buf.cap - 1)) == 0: _buf.cap else: 8
+ _buf.reserve(nc)
+ for _..nc: _buf.push(fill)
+ _head = 0
+
+Deque<T>._grow(fill T) uses alloc:
+ old = _buf.len
+ nc = old * 2
+ if _head == 0:
+  _buf.reserve(old)
+  for _..old: _buf.push(fill)
+  return
+ nb = vec.with_cap<T>(nc)
+ sl = _buf.as_slice()
+ nb.extend_slice(sl[_head..old])
+ nb.extend_slice(sl[.._head])
+ for _..old: nb.push(fill)
+ _buf.close()
+ _buf = nb
+ _head = 0
+
+/// Appends `v` to the back of the deque in amortized O(1).
+Deque<T>.push_back(v T) uses alloc:
+ assert(!T.has_close)
+ if _buf.len == 0 { _init(v); _len = 1; return }
+ if _len == _buf.len: _grow(v)
+ mask = _buf.len - 1
+ _buf.set((_head + _len) & mask, v)
+ _len++
+
+/// Prepends `v` to the front of the deque in amortized O(1).
+Deque<T>.push_front(v T) uses alloc:
+ assert(!T.has_close)
+ if _buf.len == 0 { _init(v); _len = 1; return }
+ if _len == _buf.len: _grow(v)
+ mask = _buf.len - 1
+ _head = (_head + mask) & mask
+ _buf.set(_head, v)
+ _len++
+
+/// Removes and returns the back element, or `none` if empty.
+Deque<T>.pop_back() ?T:
+ if _len == 0: return none
+ _len--
+ _buf[(_head + _len) & (_buf.len - 1)]
+
+/// Removes and returns the front element, or `none` if empty.
+Deque<T>.pop_front() ?T:
+ if _len == 0: return none
+ v = _buf[_head]
+ _head = (_head + 1) & (_buf.len - 1)
+ _len--
+ v
+
+/// Returns the front element without removing it, or `none` if empty.
+Deque<T>.front() ?T: if _len == 0: none else: _buf[_head]
+
+/// Returns the back element without removing it, or `none` if empty.
+Deque<T>.back() ?T: if _len == 0: none else: _buf[(_head + _len - 1) & (_buf.len - 1)]
+
+/// Returns element at logical index `i`, or `none` if out of bounds.
+Deque<T>.get(i uint) ?T: if i >= _len: none else: _buf[(_head + i) & (_buf.len - 1)]
+
+/// Replaces element at logical index `i`; returns `false` if out of bounds.
+Deque<T>.set(i uint, v T) bool:
+ if i >= _len: return false
+ _buf.set((_head + i) & (_buf.len - 1), v)
+ true
+
+/// Copies all elements in logical front-to-back order into a new `Vec<T>`.
+Deque<T>.to_vec() vec.Vec<T> uses alloc:
+ assert(!T.has_close)
+ out = vec.with_cap<T>(_len)
+ if _len == 0: return out
+ c = _buf.len; sl = _buf.as_slice(); tail = c - _head
+ if _len <= tail: out.extend_slice(sl[_head.._head + _len])
+ else { out.extend_slice(sl[_head..c]); out.extend_slice(sl[.._len - tail]) }
+ out
+
+/// Generic binary heap ordered by `less(a, b)` (smallest/highest-priority element at root).
+struct Heap<T>:
+ _data vec.Vec<T>
+ _less fn(T, T) bool
+
+_lt_u64(a, b uint) bool: a < b
+_gt_u64(a, b uint) bool: a > b
+_lt_i64(a, b int) bool: a < b
+_gt_i64(a, b int) bool: a > b
+
+/// Creates an empty generic `Heap<T>` ordered by `less`.
+heap_new<T>(less fn(T, T) bool) Heap<T>: Heap<T>{_data=vec.new<T>() _less=less}
+
+/// Creates an empty generic `Heap<T>` pre-sized to `cap`.
+heap_with_cap<T>(cap uint, less fn(T, T) bool) Heap<T> uses alloc:
+ Heap<T>{_data=vec.with_cap<T>(cap) _less=less}
+
+_heap_sift_up<T>(s []T, idx uint, less fn(T, T) bool):
+ i = idx
+ while i > 0:
+  p = (i - 1) >> 1
+  if !less(s[i], s[p]): break
+  t = s[i]; s[i] = s[p]; s[p] = t
+  i = p
+
+_heap_sift_down<T>(s []T, idx, n uint, less fn(T, T) bool):
+ if n <= 1: return
+ i = idx; half = n >> 1
+ while i < half:
+  c = (i << 1) + 1; r = c + 1
+  if r < n && less(s[r], s[c]): c = r
+  if !less(s[c], s[i]): break
+  t = s[i]; s[i] = s[c]; s[c] = t
+  i = c
+
+/// Builds a `Heap<T>` from `xs` in O(n) time via Floyd bottom-up heapify.
+heapify<T>(xs const []T, less fn(T, T) bool) Heap<T> uses alloc:
+ assert(!T.has_close)
+ d = vec.with_cap<T>(xs.len)
+ d.extend_slice(xs)
+ if d.len > 1:
+  sl = d.as_slice()
+  i = d.len >> 1
+  while i > 0 { i--; _heap_sift_down<T>(sl, i, d.len, less) }
+ Heap<T>{_data=d _less=less}
+
+/// Convenience min/max heaps for `uint` and `int`.
+min_heap_u64() Heap<uint>: heap_new<uint>(_lt_u64)
+max_heap_u64() Heap<uint>: heap_new<uint>(_gt_u64)
+min_heap_i64() Heap<int>: heap_new<int>(_lt_i64)
+max_heap_i64() Heap<int>: heap_new<int>(_gt_i64)
+
+Heap<T>.len() uint: _data.len
+Heap<T>.is_empty() bool: _data.len == 0
+Heap<T>.peek() ?T: if _data.len == 0: none else: _data[0]
+Heap<T>.clear(): _data.clear()
+Heap<T>.close() uses alloc: _data.close()
+
+/// Inserts `v` into the heap in O(log n).
+Heap<T>.push(v T) uses alloc:
+ assert(!T.has_close)
+ _data.push(v)
+ _heap_sift_up<T>(_data.as_slice(), _data.len - 1, _less)
+
+/// Removes and returns the root element in O(log n), or `none` if empty.
+Heap<T>.pop() ?T:
+ n = _data.len
+ if n == 0: return none
+ if n > 1:
+  s = _data.as_slice(); last = n - 1
+  _heap_swap<T>(s, 0, last)
+  _heap_sift_down<T>(s, 0, last, _less)
+ _data.pop()
+
+_heap_swap<T>(s []T, a, b uint) { t = s[a]; s[a] = s[b]; s[b] = t }
+
+/// Hash set of borrowed `str` keys with O(1) lookup, backward-shift delete, and dense iteration.
+struct StrSet:
+ _keys vec.Vec<str>
+ _hashes vec.Vec<uint>
+ _slots vec.Vec<uint>
+
+str_set() StrSet: StrSet{_keys=vec.new<str>() _hashes=vec.new<uint>() _slots=vec.new<uint>()}
+
+str_set_with_cap(cap uint) StrSet uses alloc:
+ if cap == 0: return str_set()
+ sc = _pow2_cap(cap + (cap >> 1) + 1)
+ StrSet{_keys=vec.with_cap<str>(cap) _hashes=vec.with_cap<uint>(cap) _slots=vec.zeros<uint>(sc)}
+
+StrSet.len() uint: _keys.len
+StrSet.is_empty() bool: _keys.len == 0
+StrSet.as_slice() const []str: _keys.as_slice()
+
+StrSet.clear():
+ _keys.clear(); _hashes.clear()
+ for i.._slots.len: _slots[i] = 0
+
+StrSet.close() uses alloc { _keys.close(); _hashes.close(); _slots.close() }
+
+StrSet._rehash(nc uint) uses alloc:
+ ns = vec.zeros<uint>(nc)
+ mask = nc - 1
+ for i.._keys.len:
+  p = _hashes[i] & mask
+  while ns[p] != 0: p = (p + 1) & mask
+  ns[p] = i + 1
+ _slots.close()
+ _slots = ns
+
+/// Returns true iff `k` is in the set.
+StrSet.has(k str) bool:
+ n = _slots.len
+ if n == 0 || _keys.len == 0: return false
+ h = map.siphash13(_SIP_K0, _SIP_K1, k); mask = n - 1; p = h & mask
+ while true:
+  sv = _slots[p]
+  if sv == 0: return false
+  idx = sv - 1
+  if _hashes[idx] == h && _keys[idx] == k: return true
+  p = (p + 1) & mask
+ false
+
+/// Inserts `k`; returns `true` if newly added, `false` if already present.
+StrSet.add(k str) bool uses alloc:
+ if _slots.len == 0: _rehash(16)
+ elif (_keys.len + 1) * 4 >= _slots.len * 3: _rehash(_slots.len * 2)
+ h = map.siphash13(_SIP_K0, _SIP_K1, k); mask = _slots.len - 1; p = h & mask
+ while true:
+  sv = _slots[p]
+  if sv == 0:
+   idx = _keys.len
+   _keys.push(k); _hashes.push(h); _slots[p] = idx + 1
+   return true
+  idx = sv - 1
+  if _hashes[idx] == h && _keys[idx] == k: return false
+  p = (p + 1) & mask
+ false
+
+/// Removes `k` using tombstone-free backward shift; returns `true` if present.
+StrSet.remove(k str) bool:
+ n = _slots.len
+ if n == 0 || _keys.len == 0: return false
+ h = map.siphash13(_SIP_K0, _SIP_K1, k); mask = n - 1; p = h & mask
+ while true:
+  sv = _slots[p]
+  if sv == 0: return false
+  idx = sv - 1
+  if _hashes[idx] == h && _keys[idx] == k:
+   hole = p; j = (p + 1) & mask
+   while true:
+    jv = _slots[j]
+    if jv == 0: break
+    ideal = _hashes[jv - 1] & mask
+    if ((j - ideal) & mask) >= ((j - hole) & mask) { _slots[hole] = jv; hole = j }
+    j = (j + 1) & mask
+   _slots[hole] = 0
+   last_idx = _keys.len - 1
+   _ = _keys.swap_remove(idx); _ = _hashes.swap_remove(idx)
+   if idx < last_idx:
+    q = _hashes[idx] & mask
+    while _slots[q] != last_idx + 1: q = (q + 1) & mask
+    _slots[q] = idx + 1
+   return true
+  p = (p + 1) & mask
+ false
+
+/// Adds every element of `self` and `other` into `out`.
+StrSet.union_into(other const *StrSet, out *StrSet) uses alloc:
+ for i.._keys.len: _ = out.add(_keys[i])
+ for i..other._keys.len: _ = out.add(other._keys[i])
+
+/// Adds elements present in both `self` and `other` into `out`.
+StrSet.intersect_into(other const *StrSet, out *StrSet) uses alloc:
+ if _keys.len <= other._keys.len:
+  for i.._keys.len { k = _keys[i]; if other.has(k): _ = out.add(k) }
+ else:
+  for i..other._keys.len { k = other._keys[i]; if has(k): _ = out.add(k) }
+
+/// Adds elements present in `self` but not `other` into `out`.
+StrSet.diff_into(other const *StrSet, out *StrSet) uses alloc:
+ for i.._keys.len { k = _keys[i]; if !other.has(k): _ = out.add(k) }
+
+/// Returns true iff every element of `self` is in `other`.
+StrSet.is_subset(other const *StrSet) bool:
+ if _keys.len > other._keys.len: return false
+ for i.._keys.len: if !other.has(_keys[i]): return false
+ true
+
+/// Hash set of `uint` keys backed by `map.U64Map` + dense key slice.
+struct U64Set:
+ _idx map.U64Map
+ _keys vec.Vec<uint>
+
+u64_set() U64Set: U64Set{_idx=map.u64_new() _keys=vec.new<uint>()}
+u64_set_with_cap(cap uint) U64Set uses alloc: U64Set{_idx=map.u64_with_cap(cap) _keys=vec.with_cap<uint>(cap)}
+
+U64Set.len() uint: _keys.len
+U64Set.is_empty() bool: _keys.len == 0
+U64Set.as_slice() const []uint: _keys.as_slice()
+U64Set.has(k uint) bool: _idx.has(k)
+U64Set.clear() { _idx.clear(); _keys.clear() }
+U64Set.close() uses alloc { _idx.close(); _keys.close() }
+
+/// Inserts `k`; returns `true` if newly added, `false` if already present.
+U64Set.add(k uint) bool uses alloc:
+ if _idx.has(k): return false
+ _idx.set(k, _keys.len); _keys.push(k); true
+
+/// Removes `k` in O(1); returns `true` if present.
+U64Set.remove(k uint) bool uses alloc:
+ i = _idx.get(k) else return false
+ _ = _idx.remove(k)
+ last = _keys.pop() ?? 0
+ if i < _keys.len { _keys[i] = last; _idx.set(last, i) }
+ true
+
+U64Set.union_into(other const *U64Set, out *U64Set) uses alloc:
+ for i.._keys.len: _ = out.add(_keys[i])
+ for i..other._keys.len: _ = out.add(other._keys[i])
+
+U64Set.intersect_into(other const *U64Set, out *U64Set) uses alloc:
+ if _keys.len <= other._keys.len:
+  for i.._keys.len { k = _keys[i]; if other.has(k): _ = out.add(k) }
+ else:
+  for i..other._keys.len { k = other._keys[i]; if has(k): _ = out.add(k) }
+
+U64Set.diff_into(other const *U64Set, out *U64Set) uses alloc:
+ for i.._keys.len { k = _keys[i]; if !other.has(k): _ = out.add(k) }
+
+U64Set.is_subset(other const *U64Set) bool:
+ if _keys.len > other._keys.len: return false
+ for i.._keys.len: if !other.has(_keys[i]): return false
+ true
+
+struct _Job: prio uint, tag str
+_job_less(a, b _Job) bool: a.prio < b.prio
+
+test "Deque ring wraparound, growth, indexing, str and struct types":
+ d = deque_new<uint>()
+ assert(d.is_empty() && d.len() == 0 && d.front() == none && d.back() == none && d.pop_front() == none && d.pop_back() == none && d.get(0) == none && !d.set(0, 1))
+ // Wrap around head before growing across multiple doublings.
+ for i..5: d.push_front(100 - i)
+ for i..5: d.push_back(200 + i)
+ assert(d.len() == 10 && d.cap() == 16 && (d.front() ?? 0) == 96 && (d.back() ?? 0) == 204)
+ assert((d.get(0) ?? 0) == 96 && (d.get(4) ?? 0) == 100 && (d.get(5) ?? 0) == 200 && (d.get(9) ?? 0) == 204 && d.get(10) == none)
+ assert(d.set(4, 777) && (d.get(4) ?? 0) == 777 && !d.set(10, 1))
+ v = d.to_vec()
+ assert(v.len == 10 && v[0] == 96 && v[4] == 777 && v[9] == 204)
+ // Exercise steady-state wraparound without growing, then push past growth.
+ d2 = deque_with_cap<uint>(8); assert(d2.cap() == 8)
+ for i..64:
+  d2.push_back(i)
+  if i >= 5: assert((d2.pop_front() ?? 999) == i - 5)
+ assert(d2.len() == 5 && d2.cap() == 8)
+ for i..30: d2.push_front(1000 + i)
+ assert(d2.len() == 35 && d2.cap() == 64 && (d2.front() ?? 0) == 1029 && (d2.back() ?? 0) == 63)
+ d2.clear(); assert(d2.is_empty() && d2.cap() == 64 && d2.pop_back() == none)
+ ds = deque_new<str>(); ds.push_back("mid"); ds.push_front("first"); ds.push_back("last")
+ assert((ds.pop_front() ?? "") == "first" && (ds.pop_back() ?? "") == "last" && (ds.pop_front() ?? "") == "mid" && ds.is_empty())
+ dj = deque_new<_Job>(); dj.push_front(_Job{prio=2 tag="b"}); dj.push_front(_Job{prio=1 tag="a"})
+ j0 = dj.pop_front() else trap(); assert(j0.prio == 1 && j0.tag == "a")
+
+test "Heap ordering, duplicates, Floyd heapify, and custom structs":
+ h = min_heap_u64()
+ assert(h.is_empty() && h.peek() == none && h.pop() == none)
+ for i..120: h.push((i * 37 + 13) % 40)
+ assert(h.len() == 120)
+ prev = 0
+ for _..120:
+  cur = h.pop() else trap()
+  assert(cur >= prev); prev = cur
+ assert(h.is_empty() && h.pop() == none)
+ mx = max_heap_i64()
+ for x in [-50, 0, 99, -50, 42, -1, 99, 7]: mx.push(x)
+ assert((mx.peek() ?? 0) == 99 && (mx.pop() ?? 0) == 99 && (mx.pop() ?? 0) == 99 && (mx.pop() ?? 0) == 42)
+ mx.clear(); assert(mx.is_empty())
+ raw uint[16] = [9, 1, 8, 2, 7, 3, 6, 4, 5, 0, 9, 1, 5, 2, 8, 3]
+ fh = heapify<uint>(raw[..], _lt_u64)
+ assert(fh.len() == 16 && (fh.peek() ?? 99) == 0)
+ fp = 0
+ for _..16 { x = fh.pop() else trap(); assert(x >= fp); fp = x }
+ jh = heap_with_cap<_Job>(4, _job_less)
+ jh.push(_Job{prio=5 tag="low"}); jh.push(_Job{prio=1 tag="hi"}); jh.push(_Job{prio=3 tag="mid"})
+ a = jh.pop() else trap(); assert(a.tag == "hi")
+ b = jh.pop() else trap(); assert(b.tag == "mid")
+ c = jh.pop() else trap(); assert(c.tag == "low")
+
+test "StrSet and U64Set operations, backward-shift churn, and subsets":
+ sa = str_set_with_cap(4); sb = str_set()
+ assert(sa.is_empty() && !sa.has("a") && !sa.remove("a"))
+ assert(sa.add("alpha") && !sa.add("alpha") && sa.add("beta") && sa.add("gamma") && sa.add(""))
+ assert(sa.len() == 4 && sa.has("") && sa.has("beta") && !sa.has("delta"))
+ assert(sb.add("beta") && sb.add("gamma") && sb.add("delta"))
+ su = str_set(); sa.union_into(&sb, &su); assert(su.len() == 5 && su.has("alpha") && su.has("delta") && su.has(""))
+ si = str_set(); sa.intersect_into(&sb, &si); assert(si.len() == 2 && si.has("beta") && si.has("gamma"))
+ sd = str_set(); sa.diff_into(&sb, &sd); assert(sd.len() == 2 && sd.has("alpha") && sd.has(""))
+ assert(si.is_subset(&sa) && si.is_subset(&sb) && !sa.is_subset(&sb) && sa.is_subset(&su))
+ assert(sa.remove("beta") && !sa.remove("beta") && sa.len() == 3 && !sa.has("beta") && sa.has("gamma") && sa.has(""))
+ // Heavy insert/delete churn tests backward-shift slot relocation.
+ sc = str_set(); pool = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+ for i..40: assert(sc.add(pool[i..i+4]))
+ for i..25: assert(sc.remove(pool[i..i+4]))
+ for i in 25..40: assert(sc.has(pool[i..i+4]))
+ for i..25: assert(!sc.has(pool[i..i+4]) && sc.add(pool[i..i+4]))
+ assert(sc.len() == 40)
+ sc.clear(); assert(sc.is_empty() && !sc.has(pool[..4]))
+ ua = u64_set_with_cap(8); ub = u64_set()
+ for i..60: assert(ua.add(i * 3))
+ for i..40: assert(ub.add(i * 6))
+ assert(ua.len() == 60 && ub.len() == 40 && !ua.add(0) && ua.has(0) && ua.has(177))
+ uu = u64_set(); ui = u64_set(); ud = u64_set()
+ ua.union_into(&ub, &uu); ua.intersect_into(&ub, &ui); ua.diff_into(&ub, &ud)
+ assert(ui.len() == 30 && ud.len() == 30 && uu.len() == 70 && ui.is_subset(&ua) && ui.is_subset(&ub) && !ua.is_subset(&ub))
+ for i..30: assert(ua.remove(i * 3))
+ assert(ua.len() == 30 && !ua.has(0) && ua.has(90))
+ ua.clear(); assert(ua.is_empty() && !ua.has(90))

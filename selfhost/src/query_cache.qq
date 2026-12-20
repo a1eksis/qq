@@ -17,6 +17,30 @@ Plan.matches(ctx const *Ctx,i uint,path,name,src str,trusted bool) bool:
  f=ctx.files[i]; m=ctx.mods[i]
  f.path==path && m.name==name && m.is_std==trusted && f.src==src
 
+// Reparse a changed suffix for fresh node IDs. Reuse only the source-derived
+// names of byte-identical modules seen in the same order.
+struct Saved: path,name str, trusted bool, first,n,prelude uint
+struct Tail: rows Vec<Saved>, names Vec<str>, copy Pool, end uint
+
+Tail.save(plan const *Plan,ctx *Ctx,start uint) uses alloc:
+ if ctx.files.len!=plan.edges.len || start+1>=plan.edges.len: return
+ end=plan.edges.len
+ for j..plan.edges.len-start:
+  i=plan.edges.len-1-j; m=ctx.mods[i]; e=plan.edges[i]; f=ctx.files[i]
+  at=names.len
+  for k..e.n: names.push(copy.dup(plan.names[e.first+k]))
+  rows.push(Saved{copy.dup(f.path),copy.dup(m.name),m.is_std,at,e.n,e.prelude})
+  // The path belongs to the parser pool. The independently owned bytes survive rewind.
+  ctx.files[i].path=""
+
+Tail.reuse(old,path,name,src str,trusted bool,refs *Vec<str>) uint uses alloc:
+ p=rows.pop() else return NO
+ if p.path!=path || p.name!=name || p.trusted!=trusted { rows.clear(); return NO }
+ if old!=src: return NO
+ refs.clear()
+ for j..p.n: refs.push(names[p.first+j])
+ p.prelude
+
 // Save only complete, error-free modules. Keep names independent of parser scratch.
 Plan.record(ctx const *Ctx,mask uint,refs const *Vec<str>) uses alloc:
  changed=true
@@ -32,14 +56,18 @@ Plan.record(ctx const *Ctx,mask uint,refs const *Vec<str>) uses alloc:
  }
  edges.push(Edges{first refs.len mask mark})
 
-// Keep only the unchanged prefix. Parsed modules and checker clones append to the same arenas.
-Plan.rewind(ctx *Ctx,n uint) uses alloc mem:
+trim_files(ctx *Ctx,n uint) uses alloc mem:
  for i in n..ctx.files.len: pkg_cache.free_str(ctx.files[i].src)
+ ctx.files.truncate(n)
+
+// Keep only the unchanged prefix. Parsed modules and checker clones append to the same arenas.
+Plan.rewind(ctx *Ctx,n uint,keep_src bool=false) uses alloc mem:
+ if !keep_src: trim_files(ctx,n)
  if n<edges.len { changed=true; names.truncate(edges[n].first) }
  edges.truncate(n)
  p=if n==0: Checkpoint{} else: edges[n-1].end
  with ctx
- files.truncate(n); mods.truncate(n)
+ mods.truncate(n)
  imports.truncate(p.imports); imp_items.truncate(p.imp_items); decls.truncate(p.decls)
  fndecls.truncate(p.fndecls); fields.truncate(p.fields); params.truncate(p.params); variants.truncate(p.variants)
  imethods.truncate(p.imethods); ext_clauses.truncate(p.ext_clauses); strs.truncate(p.strs); ids.truncate(p.ids)

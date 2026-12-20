@@ -226,6 +226,126 @@ _private_only(x int) int: x + 1
 main() int: _private_only(41)
 """
 
+HYGIENE_SRC = """\
+// Colliding structs & fields must be cleanly skipped from unprefixed C ABI export.
+struct FILE:
+ fd int
+
+struct EOF:
+ code int
+
+struct BoxE:
+ errno uint
+
+struct _ReservedLead:
+ v int
+
+// Valid POD struct alongside colliding ones.
+struct GoodPair:
+ a, b int
+
+// Colliding function names & functions referencing colliding structs must be skipped.
+printf(x uint) uint: x + 1
+malloc(n uint) uint: n * 2
+errno(x uint) uint: x + 3
+concept(x uint) uint: x + 4
+_Atomic(x uint) uint: x + 5
+take_file(f FILE) int: f.fd
+take_eof(e EOF) int: e.code
+take_boxe(b BoxE) uint: b.errno
+
+// Valid exported functions whose parameter names collide with C11/C++20/POSIX identifiers.
+mix_reserved(_Atomic int, concept int, requires int, alignas int, errno int, EOF int) int:
+ _Atomic * 100000 + concept * 10000 + requires * 1000 + alignas * 100 + errno * 10 + EOF
+
+mix_pair(p GoodPair, FILE int, stdout int, qqp_0 int) int:
+ p.a * 100 + p.b * 10 + FILE + stdout + qqp_0
+"""
+
+ALL_COLLIDING_SRC = """\
+struct FILE:
+ fd int
+
+printf(x uint) uint: x + 1
+malloc(n uint) uint: n * 2
+errno(x uint) uint: x + 3
+take_file(f FILE) int: f.fd
+"""
+
+HYGIENE_C_CONSUMER_SRC = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <math.h>
+#include "libhygiene.h"
+
+int main(void) {
+    assert(mix_reserved(1, 2, 3, 4, 5, 6) == 123456);
+    GoodPair gp = { 3, 4 };
+    assert(mix_pair(gp, 5, 6, 7) == 358);
+    printf("HYGIENE_C_OK\n");
+    return 0;
+}
+"""
+
+HYGIENE_CPP_CONSUMER_SRC = r"""
+#include <cassert>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <math.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cerrno>
+#include <cmath>
+#include "libhygiene.h"
+
+int main() {
+    assert(mix_reserved(1, 2, 3, 4, 5, 6) == 123456);
+    GoodPair gp = { 3, 4 };
+    assert(mix_pair(gp, 5, 6, 7) == 358);
+    std::printf("HYGIENE_CPP_OK\n");
+    return 0;
+}
+"""
+
+DYLIB_MATH_C_CONSUMER_SRC = r"""
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "libdylib_math.h"
+
+int main(void) {
+    Vec2 a = { 1.5, -2.0 };
+    Vec2 b = { 4.5, 2.0 };
+    Vec2 s = vec2_add(a, b);
+    assert(fabs(s.x - 6.0) < 1e-12 && fabs(s.y) < 1e-12);
+    assert(fabs(vec2_dist(a, b) - 5.0) < 1e-12);
+
+    const Vec2 pts[3] = { { -1.0, 2.0 }, { 4.0, -3.0 }, { 2.0, 5.0 } };
+    BBox box = bbox_from_points((qq_cslice_Vec2){ pts, 3 });
+    assert(fabs(bbox_area(box) - 40.0) < 1e-12);
+
+    double u[3] = { 3.0, 4.0, 0.0 };
+    const double v[3] = { 2.0, -1.0, 5.0 };
+    assert(fabs(dot_product((qq_cslice_f64){ u, 3 }, (qq_cslice_f64){ v, 3 }) - 2.0) < 1e-12);
+    assert(fabs(l2_norm((qq_cslice_f64){ u, 3 }) - 5.0) < 1e-12);
+    scale_all((qq_slice_f64){ u, 3 }, 2.0);
+    axpy((qq_slice_f64){ u, 3 }, (qq_cslice_f64){ v, 3 }, -1.0);
+    assert(fabs(u[0] - 4.0) < 1e-12 && fabs(u[1] - 9.0) < 1e-12 && fabs(u[2] + 5.0) < 1e-12);
+
+    const char *fb = "foobar";
+    assert(ascii_checksum((qq_str){ (const uint8_t *)fb, strlen(fb) }) == 0x85944171f73967e8ULL);
+    printf("DYLIB_MATH_C_OK\n");
+    return 0;
+}
+"""
+
 C_CONSUMER_SRC = r"""
 #include <assert.h>
 #include <math.h>
@@ -807,6 +927,70 @@ def main() -> int:
         r_badrun = run([qq, "run", "-t", "dylib", "withmain.qq"], cwd=src_a)
         assert r_badrun.returncode != 0 and "unsupported target" in r_badrun.stderr
         print("  PASS  error checks (zero exports, --emit-header with native, run -t dylib)")
+
+        # 7. C11/C++11/C++20/POSIX identifier collision hygiene regressions
+        hyg_dir = os.path.join(tmp, "hygiene")
+        os.makedirs(hyg_dir)
+        open(os.path.join(hyg_dir, "hygiene.qq"), "w", encoding="utf-8").write(HYGIENE_SRC)
+        open(os.path.join(hyg_dir, "all_colliding.qq"), "w", encoding="utf-8").write(ALL_COLLIDING_SRC)
+        hyg_lib = os.path.join(hyg_dir, "libhygiene.dylib")
+        hyg_hdr = os.path.join(hyg_dir, "libhygiene.h")
+        check_ok(run([qq, "build", "-t", "dylib", "--emit-header", "-o", hyg_lib, "hygiene.qq"], cwd=hyg_dir), "build hygiene dylib")
+        hyg_syms = exported_symbols(hyg_lib)
+        assert hyg_syms == {"mix_reserved", "mix_pair"}, f"unexpected hygiene exports: {hyg_syms}"
+        hyg_hdr_txt = open(hyg_hdr, "r", encoding="utf-8").read()
+        for forbidden in (
+            "struct FILE", "struct EOF", "struct BoxE", "struct _ReservedLead",
+            "printf(", "malloc(", "errno(", "concept(", "_Atomic(", "take_file(", "take_eof(", "take_boxe(",
+        ):
+            assert forbidden not in hyg_hdr_txt, f"colliding symbol leaked into hygiene header: {forbidden}"
+        hyg_c = os.path.join(hyg_dir, "hyg_c.c")
+        hyg_c_bin = os.path.join(hyg_dir, "hyg_c")
+        open(hyg_c, "w", encoding="utf-8").write(HYGIENE_C_CONSUMER_SRC)
+        check_ok(
+            run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{hyg_dir}", hyg_c, hyg_lib, f"-Wl,-rpath,{hyg_dir}", "-lm", "-o", hyg_c_bin]),
+            "compile hygiene C11 consumer",
+        )
+        r_hc = run([hyg_c_bin])
+        check_ok(r_hc, "run hygiene C11 consumer")
+        assert "HYGIENE_C_OK" in r_hc.stdout
+        hyg_cpp = os.path.join(hyg_dir, "hyg_cpp.cpp")
+        hyg_cpp_bin = os.path.join(hyg_dir, "hyg_cpp")
+        open(hyg_cpp, "w", encoding="utf-8").write(HYGIENE_CPP_CONSUMER_SRC)
+        check_ok(
+            run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{hyg_dir}", hyg_cpp, hyg_lib, f"-Wl,-rpath,{hyg_dir}", "-o", hyg_cpp_bin]),
+            "compile hygiene C++11 consumer",
+        )
+        r_hcpp = run([hyg_cpp_bin])
+        check_ok(r_hcpp, "run hygiene C++11 consumer")
+        assert "HYGIENE_CPP_OK" in r_hcpp.stdout
+        r_allcol = run([qq, "build", "-t", "dylib", "all_colliding.qq"], cwd=hyg_dir)
+        assert r_allcol.returncode != 0 and "no C-ABI exportable" in r_allcol.stderr, f"expected zero-export error for all_colliding, got rc={r_allcol.returncode} err={r_allcol.stderr}"
+        print("  PASS  C11/C++11/C++20/POSIX hygiene regressions (reserved fns/structs skipped, params sanitized, C11+C++11 -Werror)")
+
+        # 8. Showcase example `examples/dylib_math.qq`
+        dm_src = os.path.join(ROOT, "examples", "dylib_math.qq")
+        if os.path.isfile(dm_src):
+            dm_dir = os.path.join(tmp, "dylib_math")
+            os.makedirs(dm_dir)
+            dm_lib = os.path.join(dm_dir, "libdylib_math.dylib")
+            dm_hdr = os.path.join(dm_dir, "libdylib_math.h")
+            check_ok(run([qq, "build", "-t", "dylib", "--release", "--emit-header", "-o", dm_lib, dm_src]), "build examples/dylib_math.qq")
+            dm_syms = exported_symbols(dm_lib)
+            want_dm = {"vec2_add", "vec2_dist", "bbox_area", "bbox_from_points", "dot_product", "l2_norm", "scale_all", "axpy", "ascii_checksum"}
+            assert dm_syms == want_dm, f"dylib_math exports mismatch: {dm_syms ^ want_dm}"
+            assert os.path.isfile(dm_hdr)
+            dm_c = os.path.join(dm_dir, "dm_consumer.c")
+            dm_bin = os.path.join(dm_dir, "dm_consumer")
+            open(dm_c, "w", encoding="utf-8").write(DYLIB_MATH_C_CONSUMER_SRC)
+            check_ok(
+                run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{dm_dir}", dm_c, dm_lib, f"-Wl,-rpath,{dm_dir}", "-lm", "-o", dm_bin]),
+                "compile examples/dylib_math.qq C11 consumer",
+            )
+            r_dm = run([dm_bin])
+            check_ok(r_dm, "run examples/dylib_math.qq C11 consumer")
+            assert "DYLIB_MATH_C_OK" in r_dm.stdout
+            print(f"  PASS  examples/dylib_math.qq ({len(dm_syms)} exports, release dylib + C11 -Werror consumer)")
 
         print("ALL DYLIB/SO C-ABI TESTS PASSED!")
         return 0

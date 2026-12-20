@@ -10,11 +10,11 @@ struct CGen:
  release, unchecked, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr bool
  clean Vec<Cleanup>
  ctys Vec<str>
- elid Vec<bool>
+ elid, const_self Vec<bool>
  aoff, alen, clos_lids Vec<uint>
 
 CGen.close() uses alloc:
- out.close(); eb.close(); clean.close(); ctys.close(); elid.close(); aoff.close(); alen.close(); clos_lids.close()
+ out.close(); eb.close(); clean.close(); ctys.close(); elid.close(); const_self.close(); aoff.close(); alen.close(); clos_lids.close()
 
 is_elid(g *CGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
 is_seq_kind(k uint) bool: bk_util.is_seq_kind(k)
@@ -79,10 +79,7 @@ can_inline_c(g *CGen, eid uint) bool:
   return sm.vec_buf_elem(bt) == NO && (tk == K_PTR || (tk == K_ARRAY && !cgen_rt.idx_needs_chk(g, eid, ex))) && can_inline_c(g, ex.a) && can_inline_c(g, ex.b)
  false
 
-has(g *CGen, bid uint) bool:
- if bid < 64: (g.bi & (1 << bid)) != 0
- elif bid < 128: (g.bi_hi & (1 << (bid - 64))) != 0
- else: false
+has(g *CGen, bid uint) bool: if bid < 64: (g.bi & (1 << bid)) != 0 elif bid < 128: (g.bi_hi & (1 << (bid - 64))) != 0 else: false
 
 _scan_used(g *CGen, is_test bool):
  sm = g.sm
@@ -145,28 +142,20 @@ emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool) str 
  if cap < 8192: cap = 8192
  ctys = vec.with_cap<str>(sm.tys.len)
  for _i..sm.tys.len: ctys.push("")
- g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked clean=vec.new<Cleanup>() ctys=ctys elid=vec.new<bool>() aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  r = reach.compute(sm, entry, is_test)
+ g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked clean=vec.new<Cleanup>() ctys=ctys elid=vec.new<bool>() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  _scan_used(&g, is_test)
  if !g.unchecked && g.need_idx: g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, false, !g.release)
  elif g.need_div: g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, true, !g.release)
- cgen_rt.emit_preamble(&g, is_test)
- cgen_rt.emit_types(&g)
- _emit_runtime(&g)
- _emit_externs(&g)
- _emit_globals(&g, &r)
- _emit_fn_decls(&g, &r)
- _emit_iimpls(&g, &r)
- _emit_fn_defs(&g, &r)
- _emit_init(&g, &r)
- _emit_main(&g, entry, is_test)
- res = sm.ctx.sp.adopt_buf(&g.out)
- r.close(); g.close()
- res
+ cgen_rt.emit_preamble(&g, is_test); cgen_rt.emit_types(&g)
+ _emit_runtime(&g); _emit_externs(&g)
+ _emit_globals(&g, &r); _emit_fn_decls(&g, &r)
+ _emit_iimpls(&g, &r); _emit_fn_defs(&g, &r)
+ _emit_init(&g, &r); _emit_main(&g, entry, is_test)
+ res = sm.ctx.sp.adopt_buf(&g.out); r.close(); g.close(); res
 
 _bf_grow(b *Buf, need uint) uses alloc mem:
- nc = if b.cap == 0: 64 else: b.cap * 2
- while nc < need: nc *= 2
+ nc = if b.cap == 0: 64 else: b.cap * 2; while nc < need: nc *= 2
  trust { b.ptr = realloc(b.ptr, nc); b.cap = nc }
 
 bf_w(b *Buf, s str) uses alloc mem:
@@ -187,8 +176,7 @@ bf_w(b *Buf, s str) uses alloc mem:
 
 bf_b(b *Buf, c byte) uses alloc mem:
  if b.len >= b.cap: _bf_grow(b, b.len + 1)
- trust { b.ptr[b.len] = c }
- b.len++
+ trust { b.ptr[b.len] = c }; b.len++
 
 bf_u(b *Buf, n uint) uses alloc mem:
  if b.len + 20 > b.cap: _bf_grow(b, b.len + 20)
@@ -272,11 +260,8 @@ eb_flush(g *CGen, m uint) uses alloc mem:
  g.eb.len = m
 
 eb_is_deref_tmp(g *CGen, m uint) bool:
- n = g.eb.len - m
- if n < 8: return false
- trust:
-  p = (g.eb.ptr as uint + m) as const *byte
-  p[0] == '(' && p[1] == '*' && p[2] == 'q' && p[3] == 'q' && p[4] == 't' && p[5] == '_' && p[n - 1] == ')'
+ n = g.eb.len - m; if n < 8: return false
+ trust { p = (g.eb.ptr as uint + m) as const *byte; p[0] == '(' && p[1] == '*' && p[2] == 'q' && p[3] == 'q' && p[4] == 't' && p[5] == '_' && p[n - 1] == ')' }
 
 w_retty(g *CGen, fallible bool, ret uint) uses alloc mem:
  if fallible { _bf_q4(&g.out, 'r', ret) } else { w(g, cty(g, ret)) }
@@ -284,9 +269,7 @@ w_retty(g *CGen, fallible bool, ret uint) uses alloc mem:
 cty(g *CGen, id uint) str uses alloc mem:
  if id == NO || id == T_ERR || id == T_VOID: return "void"
  if id < g.ctys.len && g.ctys[id].len > 0: return g.ctys[id]
- res = _cty_raw(g, id)
- if id < g.ctys.len: g.ctys[id] = res
- res
+ res = _cty_raw(g, id); if id < g.ctys.len { g.ctys[id] = res }; res
 
 _cty_raw(g *CGen, id uint) str:
  if g.sm.is_str_like(id): return "qqt_str"
@@ -294,18 +277,8 @@ _cty_raw(g *CGen, id uint) str:
  match t.kind:
   K_BOOL: "bool"
   K_INT:
-   if !t.flag:
-    match t.a:
-     8: "uint8_t"
-     16: "uint16_t"
-     32: "uint32_t"
-     _: "uint64_t"
-   else:
-    match t.a:
-     8: "int8_t"
-     16: "int16_t"
-     32: "int32_t"
-     _: "int64_t"
+   if !t.flag: match t.a { 8: "uint8_t", 16: "uint16_t", 32: "uint32_t", _: "uint64_t" }
+   else: match t.a { 8: "int8_t", 16: "int16_t", 32: "int32_t", _: "int64_t" }
   K_FLOAT: if t.a == 32: "float" else: "double"
   K_PTR:
    inn = cty(g, t.a)
@@ -397,26 +370,19 @@ _emit_externs(g *CGen):
 _emit_globals(g *CGen, r *reach.Reach):
  cgen_rt.emit_const_arrs(g, r)
  for i..g.sm.globals.len:
-  if !r.glob_live[i]: continue
-  gl = g.sm.globals[i]
-  w(g, "static "); w(g, cty(g, gl.ty)); w(g, " qqg_"); wu(g, i); w(g, ";\n")
+  if r.glob_live[i] { w(g, "static "); w(g, cty(g, g.sm.globals[i].ty)); w(g, " qqg_"); wu(g, i); w(g, ";\n") }
 
 _emit_fn_sig(g *CGen, fid uint):
  f = g.sm.fns[fid]
  w(g, "static "); w_retty(g, f.fallible, f.ret); w(g, " qqf_"); wu(g, fid); wb(g, '(')
  any = false
- if f.recv != NO { rt_ = g.sm.recv_ty(f.recv); rts = cty(g, rt_); w(g, rts); w(g, " *qqv_self"); any = true }
- for i..f.par_n:
-  if any: w(g, ", ")
-  w(g, cty(g, g.sm.fparams[f.par_s + i].ty)); wb(g, ' '); w_lv(g, i)
-  any = true
+ if f.recv != NO { rt_ = g.sm.recv_ty(f.recv); rts = cty(g, rt_); if fid < g.const_self.len && g.const_self[fid]: w(g, "const "); w(g, rts); w(g, " *qqv_self"); any = true }
+ for i..f.par_n { if any: w(g, ", "); w(g, cty(g, g.sm.fparams[f.par_s + i].ty)); wb(g, ' '); w_lv(g, i); any = true }
  if !any: w(g, "void")
  wb(g, ')')
 
 _emit_fn_decls(g *CGen, r *reach.Reach):
- for i..g.sm.fns.len:
-  if !r.fn_live[i]: continue
-  _emit_fn_sig(g, i); w(g, ";\n")
+ for i..g.sm.fns.len { if r.fn_live[i] { _emit_fn_sig(g, i); w(g, ";\n") } }
 
 _emit_iimpls(g *CGen, r *reach.Reach):
  sm = g.sm
@@ -454,23 +420,57 @@ _splice_clos_envs(g *CGen, btop uint):
 _emit_fn_defs(g *CGen, r *reach.Reach):
  for i..g.sm.fns.len:
   if !r.fn_live[i]: continue
-  _emit_fn_sig(g, i); w(g, " {\n")
-  btop = g.out.len; g.clos_lids.len = 0
-  cbody.emit_fn_body(g, i)
-  if g.clos_lids.len > 0: _splice_clos_envs(g, btop)
-  w(g, "}\n")
+  _emit_fn_sig(g, i); w(g, " {\n"); btop = g.out.len; g.clos_lids.len = 0
+  cbody.emit_fn_body(g, i); if g.clos_lids.len > 0 { _splice_clos_envs(g, btop) }; w(g, "}\n")
 
 _emit_init(g *CGen, r *reach.Reach):
- w(g, "static void qq_init(void) {\n")
- g.cur_fn = NO; g.tmp = 0; btop = g.out.len; g.clos_lids.len = 0
+ w(g, "static void qq_init(void) {\n"); g.cur_fn = NO; g.tmp = 0; btop = g.out.len; g.clos_lids.len = 0
  for i..g.sm.globals.len:
   if !r.glob_live[i]: continue
   gl = g.sm.globals[i]
-  if gl.val != NO:
-   m = g.eb.len; cval.emit_coerce(g, gl.val, gl.ty)
-   w(g, "qqg_"); wu(g, i); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+  if gl.val != NO { m = g.eb.len; cval.emit_coerce(g, gl.val, gl.ty); w(g, "qqg_"); wu(g, i); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
  if g.clos_lids.len > 0: _splice_clos_envs(g, btop)
  w(g, "}\n")
+
+self_root(sm *Sema, eid uint) bool:
+ if eid == NO: return false
+ ei = sm.einfo[eid]; ex = sm.ctx.exprs[eid]
+ if ei.rk in RK_SELF, RK_SELF_FIELD: return true
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD: return if ei.r3 == 0: self_root(sm, ex.a) else: sm.einfo[ex.a].rk == RK_SELF
+ if ex.kind == EK_DEREF: return sm.einfo[ex.a].rk == RK_SELF
+ ex.kind == EK_INDEX && !ex.flag && sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY && self_root(sm, ex.a)
+
+cs_ex(sm *Sema, cs *Vec<bool>, eid uint, allow_s bool) bool:
+ if eid == NO: return true
+ ei = sm.einfo[eid]; ex = sm.ctx.exprs[eid]; k = ex.kind
+ if ei.rk == RK_SELF: return allow_s
+ if ei.rk == RK_CLOSURE { for i..ei.r4 { if sm.caps[ei.r3 + i].is_self: return false }; return true }
+ if k in EK_UNARY, EK_CAST, EK_TRY: return cs_ex(sm, cs, if k == EK_TRY: ex.a else: ex.b, false)
+ if k in EK_BINARY, EK_COALESCE, EK_INDEX: return cs_ex(sm, cs, if k == EK_BINARY: ex.b else: ex.a, false) && cs_ex(sm, cs, if k == EK_BINARY: ex.c else: ex.b, false)
+ if k == EK_SLICE: return !(self_root(sm, ex.a) && sm.is_mut_slice(ei.ty)) && cs_ex(sm, cs, ex.a, false) && cs_ex(sm, cs, ex.b, false) && cs_ex(sm, cs, ex.c, false)
+ if k in EK_CHAINED, EK_ARRAY: return cgen_rt.cs_es(sm, cs, ex.a, if k == EK_CHAINED: ex.d + 1 else: ex.b)
+ if k == EK_IN: return cs_ex(sm, cs, ex.a, false) && cgen_rt.cs_es(sm, cs, ex.b, ex.c)
+ if k == EK_ADDROF: return !self_root(sm, ex.a) && cs_ex(sm, cs, ex.a, false)
+ if k in EK_DEREF, EK_FIELD: return !(k == EK_FIELD && ei.rk == RK_SLICE_PTR && ei.r1 != 0 && self_root(sm, ex.a)) && cs_ex(sm, cs, ex.a, true)
+ if k == EK_IF: return cgen_rt.cs_if(sm, cs, ex.a)
+ if k == EK_MATCH: return cgen_rt.cs_match(sm, cs, ex.a, ex.b, ex.c)
+ if k == EK_TRUST: return cgen_rt.cs_blk(sm, cs, ex.a, ex.b)
+ if k == EK_STRUCT { for i..ex.c { if !cs_ex(sm, cs, sm.ctx.lfields[ex.b + i].val, false): return false }; return true }
+ if k == EK_CATCH { if !cs_ex(sm, cs, ex.a, false): return false; for i..ex.c { ca = sm.ctx.carms[ex.b + i]; if !cgen_rt.cs_blk(sm, cs, ca.b_s, ca.b_n): return false }; return true }
+ if k == EK_FSTR:
+  for i..ex.c { pe = sm.ctx.ids[ex.a + i]; if pe == NO: continue; fn_ = sm.fns[sm.tids[ei.ord_s + i]]; if (fn_.par_n > 0 && sm.is_ptr(sm.fparams[fn_.par_s].ty) && !sm.is_const_ptr(sm.fparams[fn_.par_s].ty) && self_root(sm, pe)) || !cs_ex(sm, cs, pe, false): return false }
+  return true
+ if k == EK_CALL:
+  ci = sm.einfo[ex.a]
+  if ei.rk == RK_PUSH_FSTR: return ci.r2 == 0 && !self_root(sm, sm.ctx.exprs[ex.a].a) && cs_ex(sm, cs, sm.ctx.exprs[ex.a].a, false) && cs_ex(sm, cs, ei.r1, false)
+  if ci.rk == RK_METHOD:
+   if ci.r2 != 0 { if !cs[ci.r1]: return false }
+   else { b = sm.ctx.exprs[ex.a].a; if (self_root(sm, b) && (!cs[ci.r1] || (!sm.is_ptr(sm.einfo[b].ty) && ex.ival > 0))) || !cs_ex(sm, cs, b, true): return false }
+  elif ci.rk == RK_BUILTIN && ci.r1 == BI_DROP_VAL { if ex.ival > 0 && self_root(sm, sm.ctx.cargs[ex.d].val): return false }
+  elif ci.rk == RK_IFACE_CALL { if !cs_ex(sm, cs, sm.ctx.exprs[ex.a].a, false): return false }
+  elif !(ci.rk in RK_FN, RK_EXTERN, RK_BUILTIN, RK_ENUM_VAL) { if !cs_ex(sm, cs, ex.a, false): return false }
+  for i..ex.ival { if !cs_ex(sm, cs, sm.ctx.cargs[ex.d + i].val, false): return false }
+ true
 
 _emit_main(g *CGen, entry uint, is_test bool):
  w(g, "int main(int argc, char **argv) {\n")

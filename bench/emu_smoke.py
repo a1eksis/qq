@@ -171,6 +171,62 @@ main() uses alloc io sync panic:
  puts("VM_PAR_THREADS_OK")
 '''
 
+WIN_SYNC_QQ = r'''
+import std/sync
+
+struct _WinSyncCtx:
+ mu sync.Mutex
+ cv sync.Cond
+ wg sync.WaitGroup
+ bar sync.Barrier
+ ready bool
+ stage uint
+ sum uint
+
+_win_worker(raw uint) uses mem sync panic:
+ c = raw as *_WinSyncCtx
+ c.mu.lock()
+ while !c.ready: c.cv.wait(&c.mu)
+ c.stage += 1
+ if c.stage == 2: c.cv.signal()
+ c.mu.unlock()
+ c.bar.wait()
+ for i..40:
+  c.mu.lock()
+  c.sum += i + 1
+  c.mu.unlock()
+ c.wg.done()
+
+_win_chan_prod(raw uint) uses mem sync panic:
+ ch = raw as *sync.Chan<uint>
+ for i..32: assert(ch.send(i + 1))
+ ch.shutdown()
+
+main() uses alloc io mem sync panic:
+ assert(cpu_count() >= 1)
+ ctx = _WinSyncCtx{mu=sync.mutex() cv=sync.cond() wg=sync.waitgroup() bar=sync.barrier(3) ready=false stage=0 sum=0}
+ ctx.wg.add(2)
+ t0 = sync.spawn(_win_worker, (&ctx) as uint) !_: assert(false)
+ t1 = sync.spawn(_win_worker, (&ctx) as uint) !_: assert(false)
+ ctx.mu.lock()
+ ctx.ready = true
+ ctx.cv.broadcast()
+ while ctx.stage < 2: ctx.cv.wait(&ctx.mu)
+ ctx.mu.unlock()
+ ctx.bar.wait()
+ ctx.wg.wait()
+ assert(t0.join() == 0)
+ assert(t1.join() == 0)
+ assert(ctx.sum == 1640)
+ ch = sync.chan<uint>(2)
+ tp = sync.spawn(_win_chan_prod, (&ch) as uint) !_: assert(false)
+ tot = 0
+ while ch.recv() as v: tot += v
+ assert(tp.join() == 0)
+ assert(tot == 528)
+ puts("WIN64_SYNC_OK")
+'''
+
 
 def align_up(v: int, a: int) -> int:
     return (v + a - 1) & ~(a - 1)
@@ -361,6 +417,47 @@ def _read_cstr(mu: Uc, addr: int, max_len: int = 256) -> str:
     return (raw[:nul] if nul >= 0 else raw).decode("ascii", errors="replace")
 
 
+def _pe_imports(binary: Path) -> dict[str, list[str]]:
+    data = binary.read_bytes()
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    _machine, nsect = struct.unpack_from("<HH", data, pe_off + 4)
+    opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    imp_rva, imp_sz = struct.unpack_from("<II", data, opt_off + 112 + 8)
+    sects = [struct.unpack_from("<IIII", data, opt_off + opt_sz + i * 40 + 8) for i in range(nsect)]
+
+    def rva_to_off(rva: int) -> int:
+        for vsz, vrva, rsz, roff in sects:
+            if vrva <= rva < vrva + max(vsz, rsz):
+                return roff + (rva - vrva)
+        raise RuntimeError(f"PE RVA {rva:#x} unmapped")
+
+    def cstr(off: int) -> str:
+        end = data.find(b"\x00", off)
+        return data[off:end].decode("ascii", errors="replace")
+
+    out: dict[str, list[str]] = {}
+    if not imp_rva or not imp_sz:
+        return out
+    off = rva_to_off(imp_rva)
+    while True:
+        ilt_rva, _ts, _fc, name_rva, iat_rva = struct.unpack_from("<IIIII", data, off)
+        if ilt_rva == 0 and name_rva == 0 and iat_rva == 0:
+            break
+        dll = cstr(rva_to_off(name_rva)).lower()
+        toff = rva_to_off(ilt_rva or iat_rva)
+        fns: list[str] = []
+        while True:
+            ent = struct.unpack_from("<Q", data, toff)[0]
+            if ent == 0:
+                break
+            fns.append(cstr(rva_to_off(ent & 0x7FFF_FFFF) + 2))
+            toff += 8
+        out[dll] = fns
+        off += 20
+    return out
+
+
 def run_pe64(binary: Path) -> tuple[int, bytes, bytes]:
     """Execute either `x86_64-windows` (`0x8664`) or `aarch64-windows` (`0xAA64`) PE32+."""
     data = binary.read_bytes()
@@ -427,20 +524,48 @@ def run_pe64(binary: Path) -> tuple[int, bytes, bytes]:
     stack_size = 2 * 1024 * 1024
     mu.mem_map(stack_base, stack_size, UC_PROT_ALL)
     sentinel = stub_base + 0xF000
-    mu.mem_write(sentinel, struct.pack("<I", 0xD503201F) if is_arm64 else b"\x90")
+    thread_exit_sentinel = stub_base + 0xF010
+    nop_insn = struct.pack("<I", 0xD503201F) if is_arm64 else b"\x90"
+    mu.mem_write(sentinel, nop_insn)
+    mu.mem_write(thread_exit_sentinel, nop_insn)
     if is_arm64:
         mu.reg_write(a64c.UC_ARM64_REG_SP, stack_base + stack_size - 0x1000)
         mu.reg_write(a64c.UC_ARM64_REG_LR, sentinel)
+        mu.reg_write(a64c.UC_ARM64_REG_PC, image_base + entry_rva)
     else:
         rsp = stack_base + stack_size - 0x1008  # RSP % 16 == 8 at Win64 entry
         mu.mem_write(rsp, struct.pack("<Q", sentinel))
         mu.reg_write(x86c.UC_X86_REG_RSP, rsp)
+        mu.reg_write(x86c.UC_X86_REG_RIP, image_base + entry_rva)
+
+    base_ctx = mu.context_save()
+    pc_reg = a64c.UC_ARM64_REG_PC if is_arm64 else x86c.UC_X86_REG_RIP
+    worker_canaries = () if is_arm64 else (
+        (x86c.UC_X86_REG_RBX, 0xCAFE_BEEF_0000_0001),
+        (x86c.UC_X86_REG_RBP, 0xCAFE_BEEF_0000_0002),
+        (x86c.UC_X86_REG_RDI, 0xDEAD_BEEF_0000_0003),
+        (x86c.UC_X86_REG_RSI, 0xCAFE_BEEF_0000_0004),
+        (x86c.UC_X86_REG_R12, 0xCAFE_BEEF_0000_0005),
+        (x86c.UC_X86_REG_R13, 0xCAFE_BEEF_0000_0006),
+        (x86c.UC_X86_REG_R14, 0xCAFE_BEEF_0000_0007),
+        (x86c.UC_X86_REG_R15, 0xCAFE_BEEF_0000_0008),
+    )
 
     heap_cur = 0x2000_0000
     allocs: dict[int, int] = {}
     stdout = bytearray()
     stderr = bytearray()
-    state = {"exit": None, "err": None}
+    state: dict[str, object] = {"exit": None, "err": None}
+
+    main_h = 0x4000
+    threads: dict[int, dict[str, object]] = {
+        main_h: {"state": "ready", "ctx": base_ctx, "init": None, "joiners": [], "closed": False}
+    }
+    ready_q: list[int] = [main_h]
+    cur = {"h": main_h, "yielded": False, "next_tid": 1, "next_stack": 0x6100_0000}
+    lock_owner: dict[int, int] = {}
+    lock_waiters: dict[int, list[int]] = {}
+    cond_waiters: dict[int, list[tuple[int, int]]] = {}
 
     def heap_alloc(sz: int, zero: bool = False) -> int:
         nonlocal heap_cur
@@ -471,16 +596,87 @@ def run_pe64(binary: Path) -> tuple[int, bytes, bytes]:
     def set_ret(uc: Uc, v: int) -> None:
         uc.reg_write(a64c.UC_ARM64_REG_X0 if is_arm64 else x86c.UC_X86_REG_RAX, v)
 
+    def emulate_ret(uc: Uc, v: int) -> None:
+        set_ret(uc, v)
+        if is_arm64:
+            uc.reg_write(a64c.UC_ARM64_REG_PC, uc.reg_read(a64c.UC_ARM64_REG_LR))
+        else:
+            rsp_now = uc.reg_read(x86c.UC_X86_REG_RSP)
+            ret_ip = struct.unpack("<Q", bytes(uc.mem_read(rsp_now, 8)))[0]
+            uc.reg_write(x86c.UC_X86_REG_RSP, rsp_now + 8)
+            uc.reg_write(x86c.UC_X86_REG_RIP, ret_ip)
+
+    def release_srw(uc: Uc, lock_addr: int, owner_h: int) -> bool:
+        if lock_owner.get(lock_addr) != owner_h:
+            state["err"] = f"SRWLock {lock_addr:#x} released by non-owner {owner_h:#x} (owner={lock_owner.get(lock_addr)})"
+            uc.emu_stop()
+            return False
+        waiters = lock_waiters.get(lock_addr)
+        if waiters:
+            nxt = waiters.pop(0)
+            lock_owner[lock_addr] = nxt
+            uc.mem_write(lock_addr, struct.pack("<Q", nxt))
+            threads[nxt]["state"] = "ready"
+            ready_q.append(nxt)
+        else:
+            lock_owner.pop(lock_addr, None)
+            uc.mem_write(lock_addr, struct.pack("<Q", 0))
+        return True
+
+    def wake_cond_waiter(uc: Uc, wh: int, m_addr: int) -> None:
+        if m_addr not in lock_owner:
+            lock_owner[m_addr] = wh
+            uc.mem_write(m_addr, struct.pack("<Q", wh))
+            threads[wh]["state"] = "ready"
+            ready_q.append(wh)
+        else:
+            lock_waiters.setdefault(m_addr, []).append(wh)
+            threads[wh]["state"] = "blocked_lock"
+
     def hook_code(uc: Uc, addr: int, _size: int, _user: object) -> None:
+        ch = int(cur["h"])
         if addr == sentinel:
             r0 = uc.reg_read(a64c.UC_ARM64_REG_X0 if is_arm64 else x86c.UC_X86_REG_RAX)
             state["exit"] = r0 & 0xFFFFFFFF
+            uc.emu_stop()
+            return
+        if addr == thread_exit_sentinel:
+            if ch == main_h:
+                state["err"] = "main thread jumped to worker thread_exit_sentinel"
+                uc.emu_stop()
+                return
+            if not is_arm64:
+                eax = uc.reg_read(x86c.UC_X86_REG_RAX) & 0xFFFFFFFF
+                if eax != 0:
+                    state["err"] = f"Win64 thread trampoline returned non-zero DWORD {eax:#x}"
+                    uc.emu_stop()
+                    return
+                for reg, want in worker_canaries:
+                    got = uc.reg_read(reg)
+                    if got != want:
+                        state["err"] = f"Win64 thread clobbered non-volatile reg {reg}: got={got:#x} want={want:#x}"
+                        uc.emu_stop()
+                        return
+            threads[ch]["state"] = "exited"
+            joiners = threads[ch]["joiners"]
+            assert isinstance(joiners, list)
+            for jh in joiners:
+                threads[jh]["state"] = "ready"
+                ready_q.append(jh)
+            joiners.clear()
+            cur["yielded"] = True
             uc.emu_stop()
             return
         info = stubs.get(addr)
         if info is None:
             return
         _dll, fn = info
+        if not is_arm64:
+            rsp_now = uc.reg_read(x86c.UC_X86_REG_RSP)
+            if (rsp_now & 15) != 8:
+                state["err"] = f"Win64 ABI violation calling {_dll}!{fn}: RSP={rsp_now:#x} (RSP%16={rsp_now & 15})"
+                uc.emu_stop()
+                return
         a0, a1, a2, a3 = get_args(uc)
         if fn == "GetStdHandle":
             h = a0 & 0xFFFFFFFF
@@ -525,8 +721,111 @@ def run_pe64(binary: Path) -> tuple[int, bytes, bytes]:
             set_ret(uc, 1234)
         elif fn == "GetActiveProcessorCount":
             set_ret(uc, 4)
+        elif fn == "GetSystemInfo":
+            uc.mem_write(a0, b"\x00" * 48)
+            uc.mem_write(a0 + 32, struct.pack("<I", 4))
+            set_ret(uc, 0)
+        elif fn == "CreateThread":
+            if is_arm64 or a2 == 0:
+                set_ret(uc, 0)
+                return
+            rsp_now = uc.reg_read(x86c.UC_X86_REG_RSP)
+            flags = struct.unpack("<Q", bytes(uc.mem_read(rsp_now + 0x28, 8)))[0] & 0xFFFFFFFF
+            lp_tid = struct.unpack("<Q", bytes(uc.mem_read(rsp_now + 0x30, 8)))[0]
+            if flags != 0:
+                state["err"] = f"CreateThread unexpected dwCreationFlags={flags:#x}"
+                uc.emu_stop()
+                return
+            tid = int(cur["next_tid"])
+            cur["next_tid"] = tid + 1
+            wh = main_h + tid
+            tstack_sz = 0x40000
+            tstack = int(cur["next_stack"])
+            cur["next_stack"] = tstack + 0x10_0000
+            uc.mem_map(tstack, tstack_sz, UC_PROT_ALL)
+            t_rsp = tstack + tstack_sz - 0x1008  # Win64 RSP % 16 == 8 on entry
+            uc.mem_write(t_rsp, struct.pack("<Q", thread_exit_sentinel))
+            if lp_tid != 0:
+                uc.mem_write(lp_tid, struct.pack("<I", tid))
+            threads[wh] = {"state": "ready", "ctx": None, "init": (a2, t_rsp, a3), "joiners": [], "closed": False}
+            ready_q.append(wh)
+            emulate_ret(uc, wh)
+            cur["yielded"] = True
+            uc.emu_stop()
+        elif fn == "WaitForSingleObject":
+            th = threads.get(a0)
+            if th is None or th["closed"]:
+                set_ret(uc, 0xFFFFFFFF)
+                return
+            if th["state"] == "exited":
+                set_ret(uc, 0)
+                return
+            joiners = th["joiners"]
+            assert isinstance(joiners, list)
+            joiners.append(ch)
+            threads[ch]["state"] = "blocked_join"
+            emulate_ret(uc, 0)
+            cur["yielded"] = True
+            uc.emu_stop()
         elif fn == "CloseHandle":
+            th = threads.get(a0)
+            if th is not None:
+                if th["closed"]:
+                    state["err"] = f"double CloseHandle on thread handle {a0:#x}"
+                    uc.emu_stop()
+                    return
+                th["closed"] = True
             set_ret(uc, 1)
+        elif fn == "AcquireSRWLockExclusive":
+            if a0 == 0:
+                state["err"] = "AcquireSRWLockExclusive(NULL)"
+                uc.emu_stop()
+                return
+            owner = lock_owner.get(a0)
+            if owner is None:
+                lock_owner[a0] = ch
+                uc.mem_write(a0, struct.pack("<Q", ch))
+            elif owner == ch:
+                state["err"] = f"AcquireSRWLockExclusive recursive deadlock on {a0:#x}"
+                uc.emu_stop()
+                return
+            else:
+                lock_waiters.setdefault(a0, []).append(ch)
+                threads[ch]["state"] = "blocked_lock"
+                emulate_ret(uc, 0)
+                cur["yielded"] = True
+                uc.emu_stop()
+        elif fn == "ReleaseSRWLockExclusive":
+            release_srw(uc, a0, ch)
+        elif fn == "SleepConditionVariableSRW":
+            if a0 == 0 or a1 == 0 or (a3 & 0xFFFFFFFF) != 0:
+                state["err"] = f"SleepConditionVariableSRW bad args cv={a0:#x} mu={a1:#x} flags={a3:#x}"
+                uc.emu_stop()
+                return
+            if not release_srw(uc, a1, ch):
+                return
+            cond_waiters.setdefault(a0, []).append((ch, a1))
+            threads[ch]["state"] = "blocked_cond"
+            emulate_ret(uc, 1)
+            cur["yielded"] = True
+            uc.emu_stop()
+        elif fn == "WakeConditionVariable":
+            ws = cond_waiters.get(a0)
+            if ws:
+                wh, m_addr = ws.pop(0)
+                wake_cond_waiter(uc, wh, m_addr)
+        elif fn == "WakeAllConditionVariable":
+            ws = cond_waiters.get(a0)
+            while ws:
+                wh, m_addr = ws.pop(0)
+                wake_cond_waiter(uc, wh, m_addr)
+        elif fn == "Sleep":
+            if ready_q:
+                emulate_ret(uc, 0)
+                cur["yielded"] = True
+                uc.emu_stop()
+            else:
+                set_ret(uc, 0)
         elif fn == "GetCommandLineW":
             cmd_addr = heap_alloc(32)
             uc.mem_write(cmd_addr, "qq_emu.exe\x00".encode("utf-16-le"))
@@ -541,13 +840,42 @@ def run_pe64(binary: Path) -> tuple[int, bytes, bytes]:
             uc.emu_stop()
 
     mu.hook_add(UC_HOOK_CODE, hook_code, begin=stub_base, end=stub_base + 0xFFFF)
+    deadline = time.monotonic() + 30.0
     try:
-        mu.emu_start(image_base + entry_rva, sentinel, timeout=30_000_000)
+        while state["exit"] is None and state["err"] is None:
+            if time.monotonic() > deadline:
+                raise RuntimeError("win64-pe emulation timed out (30s)")
+            if not ready_q:
+                st_desc = ", ".join(f"{h:#x}:{t['state']}" for h, t in threads.items())
+                raise RuntimeError(f"win64-pe deadlock (no ready threads): {st_desc}")
+            ch = ready_q.pop(0)
+            cur["h"] = ch
+            cur["yielded"] = False
+            th = threads[ch]
+            if th["ctx"] is None:
+                mu.context_restore(base_ctx)
+                init_t = th["init"]
+                assert isinstance(init_t, tuple)
+                start_ip, start_sp, param = init_t
+                mu.reg_write(x86c.UC_X86_REG_RIP, start_ip)
+                mu.reg_write(x86c.UC_X86_REG_RSP, start_sp)
+                mu.reg_write(x86c.UC_X86_REG_RCX, param)
+                for vreg in (x86c.UC_X86_REG_RAX, x86c.UC_X86_REG_RDX, x86c.UC_X86_REG_R8, x86c.UC_X86_REG_R9, x86c.UC_X86_REG_R10, x86c.UC_X86_REG_R11):
+                    mu.reg_write(vreg, 0)
+                for reg, val in worker_canaries:
+                    mu.reg_write(reg, val)
+            else:
+                mu.context_restore(th["ctx"])
+            other_live = any(h != ch and t["state"] != "exited" for h, t in threads.items())
+            pc = mu.reg_read(pc_reg)
+            mu.emu_start(pc, 0, timeout=30_000_000, count=5000 if other_live else 0)
+            th["ctx"] = mu.context_save()
+            if state["exit"] is None and state["err"] is None and th["state"] == "ready":
+                ready_q.append(ch)
     except UcError as e:
-        pc_reg = a64c.UC_ARM64_REG_PC if is_arm64 else x86c.UC_X86_REG_RIP
         raise RuntimeError(f"win64-pe UcError at pc={mu.reg_read(pc_reg):#x}: {e}") from e
     if state["err"]:
-        raise RuntimeError(state["err"])
+        raise RuntimeError(str(state["err"]))
     if state["exit"] is None:
         raise RuntimeError("win64-pe binary exited without ExitProcess")
     return int(state["exit"]), bytes(stdout), bytes(stderr)
@@ -931,16 +1259,34 @@ def main() -> int:
             b_win_smoke = tmp / "smoke_x64_win.exe"
             b_win_trap = tmp / "trap_x64_win.exe"
             b_win_ui = tmp / "ui_x64_win.exe"
+            win_sync_src = tmp / "win_sync.qq"
+            win_sync_src.write_text(WIN_SYNC_QQ)
+            b_win_sync = tmp / "sync_x64_win.exe"
             build_target(qq, "x86_64-windows", smoke_src, b_win_smoke)
             build_target(qq, "x86_64-windows", trap_src, b_win_trap)
             build_target(qq, "x86_64-windows", ui_demo, b_win_ui)
+            build_target(qq, "x86_64-windows", win_sync_src, b_win_sync)
+            smoke_k32 = set(_pe_imports(b_win_smoke).get("kernel32.dll", []))
+            assert not (smoke_k32 & {"CreateThread", "AcquireSRWLockExclusive", "SleepConditionVariableSRW"}), (
+                f"x86_64-windows smoke unexpectedly imported sync APIs: {sorted(smoke_k32)}"
+            )
+            sync_k32 = set(_pe_imports(b_win_sync).get("kernel32.dll", []))
+            want_sync = {
+                "CreateThread", "WaitForSingleObject", "CloseHandle",
+                "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+                "SleepConditionVariableSRW", "WakeConditionVariable", "WakeAllConditionVariable",
+                "GetActiveProcessorCount", "GetProcessHeap", "HeapAlloc", "HeapFree",
+            }
+            assert want_sync <= sync_k32, f"x86_64-windows sync missing kernel32 imports: {sorted(want_sync - sync_k32)}"
             rc, out, err = run_pe64(b_win_smoke)
             assert rc == 0 and b"EMU_FULL_OK" in out, f"x86_64-windows smoke failed: rc={rc} out={out!r} err={err!r}"
             rc_t, _, err_t = run_pe64(b_win_trap)
             assert rc_t == 1 and b"qq trap 0x01" in err_t, f"x86_64-windows trap failed: rc={rc_t} err={err_t!r}"
             rc_u, out_u, err_u = run_pe64(b_win_ui)
             assert rc_u == 0 and args.ui_crc.encode() in out_u, f"x86_64-windows ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
-            results.append(("x86_64-windows (Unicorn)", f"PASS (full+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
+            rc_s, out_s, err_s = run_pe64(b_win_sync)
+            assert rc_s == 0 and b"WIN64_SYNC_OK" in out_s, f"x86_64-windows sync failed: rc={rc_s} out={out_s!r} err={err_s!r}"
+            results.append(("x86_64-windows (Unicorn)", f"PASS (full+trap+sync+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
 
             # 4. aarch64-raw bare-metal PL011 UART kernel
             t0 = time.perf_counter()

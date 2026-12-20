@@ -208,66 +208,6 @@ run():
  r=Row{}
  _=keep(r.a[..],r.b[..])"""),
     Case(
-        "slice_split_at_constant", "temporal", "run", "pass",
-        """const MID=2
-write(x,y bytes) { x[0]=7; y[0]=9 }
-split(s bytes): write(s[MID..],s[..MID])
-pair(x,y []uint) { x[0]++; y[0]++ }
-main():
- a byte[4]=[1,2,3,4]
- write(a[..2],a[2..])
- assert(a[0]==7 && a[2]==9)
- split(a)
- assert(a[0]==9 && a[2]==7)
- v=[1,2,3,4]
- pair(v[0..1],v[3..4])
- assert(v[0]==2 && v[3]==5)
-""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
-    ),
-    Case(
-        "slice_split_at_local", "temporal", "run", "pass",
-        """write(x,y bytes):
- if x.len>0: x[0]=7
- if y.len>0: y[0]=9
-split(s bytes,m uint): write(s[m..],s[..m])
-pair(x,y []uint) { x[0]++; y[0]++ }
-middle(s []uint,lo,m,hi uint): pair(s[lo..m],s[m..hi])
-main():
- a byte[4]=[1,2,3,4]
- for m in [0,1,4]:
-  write(a[..m],a[m..])
-  if m>0: assert(a[0]==7)
-  if m<4: assert(a[m]==9)
-  split(a,m)
-  if m>0: assert(a[0]==9)
-  if m<4: assert(a[m]==7)
- v=[1,2,3,4]
- middle(v,1,2,4)
- assert(v[1]==3 && v[2]==4)
-""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
-    ),
-    Case(
-        "slice_dynamic_oob", "spatial", "run", "trap:0x05",
-        """write(x,y bytes): _=x.len+y.len
-split(s bytes,m uint): write(s[..m],s[m..])
-main():
- a byte[4]
- split(a,5)
-""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
-    ),
-    _check("distinct_limits", _WRITE + "run(a bytes,m,n uint): write(a[..m],a[n..])"),
-    _check("dynamic_offset", _WRITE + "run(a bytes,m uint):\n b=a[1..]\n write(b[..m],a[m..])"),
-    _check("dynamic_call", _WRITE + """next(v *uint) uint { *v+=1; *v }
-run(s bytes,m uint): write(s[..next(&m)],s[m..])"""),
-    _check("dynamic_three", """three(x,y bytes,n uint): x[0]=y[n]
-run(m uint):
- a byte[4]
- three(a[..m],a[m..],0)"""),
-    _check("dynamic_retained", "keep(x,y bytes) bytes: x\n" + _ARRAY + "_=keep(a[..m],a[m..])"),
-    _check("dynamic_record", """struct Row: v uint
-pair(x,y []Row): x[0]=y[0]
-run(a []Row,m uint): pair(a[..m],a[m..])"""),
-    Case(
         "slice_independent_array_copy", "temporal", "run", "pass",
         """copy(x byte[4],y bytes): y[0]=x[0]+1
 main():

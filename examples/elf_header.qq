@@ -1,3 +1,11 @@
+/// Inspect the little-endian ELF64 header produced by qq's Linux backends.
+/// qq build -t riscv64-linux -o hello examples/hello.qq
+/// qq run examples/elf_header.qq -- hello
+import std/bytes
+import std/fs
+
+const PH_SIZE=56
+
 packed struct Elf64Hdr:
  ident byte[16]
  kind half
@@ -14,36 +22,99 @@ packed struct Elf64Hdr:
  shnum half
  shstrndx half
 
-parse_elf_entry(raw bytes)!badelf|short|arch uses mem:
- raw.len>=Elf64Hdr.size else short
- raw[..4]=="\x7fELF" else badelf
- h=raw.ptr as const *Elf64Hdr
- with h
- ident[4]==2 else badelf
- kind in 2,3 else badelf
- machine==183 else arch
- 1<=phnum<=64 else badelf
- entry
+const EH_SIZE=Elf64Hdr.size
 
-test "elf64 packed layout and parse":
- assert(Elf64Hdr.size==64)
- raw byte[64]
- raw[0]=0x7f
- raw[1]='E'
- raw[2]='L'
- raw[3]='F'
- raw[4]=2
+struct Image:
+ arch str
+ entry,headers uint
+
+/// Check the program header table fits the file. Only the fixed header needs to be in memory.
+inspect(raw const []byte,file_len uint) Image!badelf|short|arch:
+ raw.len>=Elf64Hdr.size else short
+ raw[..7]=="\x7fELF\x02\x01\x01" else badelf
+ img=Image{}
+ off=0
+ for f in Elf64Hdr.fields:
+  if f.name=="kind":
+   bytes.read_u16_le(raw,f.offset) in 2,3 else badelf
+  elif f.name=="machine":
+   match bytes.read_u16_le(raw,f.offset):
+    62: img.arch="x86_64"
+    183: img.arch="aarch64"
+    243: img.arch="riscv64"
+    _: fail arch
+  elif f.name=="version":
+   bytes.read_u32_le(raw,f.offset)==1 else badelf
+  elif f.name=="entry":
+   img.entry=bytes.read_u64_le(raw,f.offset)
+  elif f.name=="phoff":
+   off=bytes.read_u64_le(raw,f.offset)
+  elif f.name=="ehsize":
+   bytes.read_u16_le(raw,f.offset)==Elf64Hdr.size else badelf
+  elif f.name=="phentsize":
+   bytes.read_u16_le(raw,f.offset)==PH_SIZE else badelf
+  elif f.name=="phnum":
+   img.headers=bytes.read_u16_le(raw,f.offset)
+ off>=Elf64Hdr.size&&0<img.headers<65535 else badelf
+ off<=file_len&&img.headers*PH_SIZE<=file_len-off else short
+ img
+
+load_image(path str) Image!open|io|read|badelf|short|arch uses io:
+ file=fs.open(path)?
+ raw byte[EH_SIZE]
+ n=0
+ while n<raw.len:
+  got=file.read(raw[n..])?
+  got>0 else short
+  n+=got
+ inspect(raw,file.size()?)?
+
+_error(msg str):
+ eputs(msg)
+ exit(1)
+
+main() uses io alloc panic:
+ if args_len()!=2:
+  eputs("usage: elf_header FILE")
+  exit(2)
+ img=load_image(arg(1)) catch {
+  arch: return _error("unsupported architecture")
+  short: return _error("truncated ELF")
+  badelf: return _error("expected a little-endian ELF64 executable or shared object")
+  _: return _error("could not read file")
+ }
+ puts(f"{img.arch} entry=0x{img.entry:x} headers={img.headers}")
+
+test "read the same header at an unaligned offset for each Linux target":
+ assert(EH_SIZE==64)
+ storage byte[65]
+ raw=storage[1..]
+ for i,b in "\x7fELF\x02\x01\x01": raw[i]=b
  raw[16]=2
  raw[18]=183
- raw[24]=0x00
- raw[25]=0x10
- raw[26]=0x40
+ raw[20]=1
+ bytes.write_u64_le(raw,24,0x401000)
+ raw[32]=64
+ raw[52]=64
+ raw[54]=56
  raw[56]=3
- e=parse_elf_entry(raw)?
- assert(e==0x401000)
+ size=64+3*56
+ img=inspect(raw,size)?
+ assert(img.arch=="aarch64"&&img.entry==0x401000&&img.headers==3)
+ raw[16]=3
  raw[18]=62
- bad=parse_elf_entry(raw) catch {arch: 1 _: 2}
- assert(bad==1)
- raw[0]=0
- bad2=parse_elf_entry(raw) catch {badelf: 3 _: 4}
- assert(bad2==3)
+ x=inspect(raw,size)?
+ assert(x.arch=="x86_64")
+ raw[18]=243
+ rv=inspect(raw,size)?
+ assert(rv.arch=="riscv64")
+ assert((inspect(raw[..63],size) !short: Image{})?.headers==0)
+ assert((inspect(raw,size-1) !short: Image{})?.headers==0)
+ raw[18]=0
+ assert((inspect(raw,size) !arch: Image{})?.headers==0)
+ raw[18]=183
+ raw[5]=2
+ assert((inspect(raw,size) !badelf: Image{})?.headers==0)
+ raw[5]=1
+ bytes.write_u64_le(raw,32,~0)
+ assert((inspect(raw,size) !short: Image{})?.headers==0)

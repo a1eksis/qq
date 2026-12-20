@@ -15,7 +15,7 @@ per-process-group timeouts (`start_new_session=True`, `os.killpg`) across 4 suit
                        idempotence, check-preservation, runtime semantic
                        preservation (multi-line raw strings, f-strings with
                        nested quotes/slashes, >64 indent depth), and Stage 0 vs
-                       Selfhost parity across `std/*.qq`, `examples/*.qq`, and
+                       Selfhost parity across std, examples, tests/qq, bench/kernels and
                        synthetic probes (copied to temp dir; NEVER mutates repo!).
   4. agent_cli       : `check --json`, `check --jsonl`, `safety --json`,
                        `cost --json`, `impact --json`, `sigs --json`, `map --json`,
@@ -526,11 +526,12 @@ def run_fmt_suite(
 
     root = Path(repo_root)
     targets: List[Tuple[str, Path]] = []
-    for sub in ("std", "examples"):
+    for sub in ("std", "examples", "tests/qq", "bench/kernels"):
         for src in sorted((root / sub).glob("*.qq")):
-            dst = fdir / f"{sub}__{src.name}"
+            label = f"{sub}/{src.name}"
+            dst = fdir / label.replace("/", "__")
             shutil.copy2(src, dst)
-            targets.append((f"{sub}/{src.name}", dst))
+            targets.append((label, dst))
     for sname, scode in SYNTHETIC_FMT_PROBES.items():
         dst = fdir / sname
         dst.write_text(scode)

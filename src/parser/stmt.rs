@@ -273,9 +273,8 @@ impl Parser<'_> {
     pub(super) fn parse_if_parts(&mut self, val_block: bool) -> IfParts {
         let nested = self.in_inline_if();
         self.bump();
-        self.set_in_inline_if(false);
-        let (cond_bind, cond) = self.parse_cond_maybe_bind();
-        self.set_in_inline_if(nested);
+        // The condition ends at its block, even inside a call argument.
+        let (cond_bind, cond) = self.with_delim(false, false, Self::parse_cond_maybe_bind);
         let then_body = self.parse_block_in(val_block, true);
         let (mut elifs, mut else_body) = (Vec::new(), Vec::new());
         loop {
@@ -283,9 +282,7 @@ impl Parser<'_> {
             let saved = self.save();
             if !nested { self.skip_nl(); }
             if self.eat(&TokKind::Elif) {
-                self.set_in_inline_if(false);
-                let (b, c) = self.parse_cond_maybe_bind();
-                self.set_in_inline_if(nested);
+                let (b, c) = self.with_delim(false, false, Self::parse_cond_maybe_bind);
                 elifs.push((b, c, self.parse_block_in(val_block, true)));
             } else if self.eat(&TokKind::Else) {
                 else_body = self.parse_block_in(val_block, false);
@@ -362,7 +359,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_match_parts(&mut self, val_block: bool) -> (ExprId, Vec<MatchArm>) {
         self.bump();
-        let scrut = self.parse_expr();
+        let scrut = self.with_delim(false, false, Self::parse_expr);
         let arms = self.with_flags(false, false, |p| p.parse_framed(MATCH_OPTS, |p| Some(p.parse_match_arm(val_block))));
         (scrut, arms)
     }

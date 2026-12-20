@@ -146,7 +146,7 @@ intern_ro(vm *Vm, s str) uint uses alloc mem:
  memcpy(dp, s.ptr, s.len); dp[s.len] = 0
  vm.ro_map.set(s, p); p
 
-vm_new(sm *Sema, argv []str, allow_os bool) Vm uses alloc mem:
+vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
  raw = alloc(MEM_SIZE); memzero(raw, MEM_SIZE)
  vm = Vm{
   sm=sm mem=raw sp=STACK_TOP fp=STACK_TOP hp=GLOB_BASE heap_start=MEM_END ro_start=GLOB_BASE ro_hp=GLOB_BASE ro_end=GLOB_BASE call_depth=0 next_sync=1
@@ -176,8 +176,7 @@ vm_new(sm *Sema, argv []str, allow_os bool) Vm uses alloc mem:
   if vm.flow != FL_NONE: break
   if ca.byte_n > 0: memcpy(mem_r(&vm, gp, ca.byte_n), (sm.const_bytes.ptr as uint + ca.byte_s) as const *byte, ca.byte_n)
   vm.ca_off.push(gp)
- for i..argv.len:
-  s = argv[i]
+ for s in argv:
   if s.len >= MEM_SIZE { trap(&vm, TRAP_OOM); break }
   gp = vm_bump(&vm, s.len + 1, 1)
   if vm.flow != FL_NONE: break
@@ -459,12 +458,14 @@ pack_lay(vm *Vm, lt, rv *Vec<uint>, has_self bool, ret_ty uint, has_ret_lid bool
 truthy(vm *Vm, v, ct uint) bool uses mem:
  if vm.sm.is_opt(ct): rd_u8(vm, v + vm.sm.ty_size(vm.sm.unwrap_opt(ct))) != 0 else: v != 0
 
-bind_cond(vm *Vm, ct, lid, vt, cv uint) uses mem:
+bind_slot(vm *Vm, lid, ty, src uint) uses mem:
  la = loc_addr(vm, lid)
- if vm.sm.is_opt(ct):
-  if is_scalar(vm.sm, vt) { sv = rd_scalar(vm, cv, vt); wr_scalar(vm, la, vt, sv) }
-  else: mem_copy(vm, la, cv, vm.sm.ty_size(vt))
- else: wr_scalar(vm, la, vt, cv)
+ if is_scalar(vm.sm, ty): wr_scalar(vm, la, ty, rd_scalar(vm, src, ty))
+ else: mem_copy(vm, la, src, vm.sm.ty_size(ty))
+
+bind_cond(vm *Vm, ct, lid, vt, cv uint) uses mem:
+ if vm.sm.is_opt(ct): bind_slot(vm, lid, vt, cv)
+ else: wr_scalar(vm, loc_addr(vm, lid), vt, cv)
 
 loop_done(vm *Vm) bool:
  if vm.flow == FL_BREAK { vm.flow = FL_NONE; return true }

@@ -1,4 +1,4 @@
-/// Endian readers/writers, `Writer`, slice ops, and hardware CRC-32.
+/// Endian readers/writers, `Reader`, `Writer`, slice ops, and hardware CRC-32.
 
 import std/str
 
@@ -17,10 +17,10 @@ w_u16_be(p *byte,o,v uint) uses mem { p[o]=(v>>8) as byte; p[o+1]=v as byte }
 w_u32_be(p *byte,o,v uint) uses mem: w_u32_le(p,o,_swap32(v))
 w_u64_be(p *byte,o,v uint) uses mem: w_u64_le(p,o,bswap64(v))
 
-read_u16_le(s const []byte,o uint) uint { if o>s.len||s.len-o<2: return 0; b=s[o..o+2]; (b[0] as uint)|((b[1] as uint)<<8) }
-read_u32_le(s const []byte,o uint) uint { if o>s.len||s.len-o<4: return 0; b=s[o..o+4]; (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24) }
-read_u64_le(s const []byte,o uint) uint { if o>s.len||s.len-o<8: return 0; b=s[o..o+8]; (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56) }
-read_u16_be(s const []byte,o uint) uint { if o>s.len||s.len-o<2: return 0; b=s[o..o+2]; ((b[0] as uint)<<8)|(b[1] as uint) }
+read_u16_le(s const []byte,o uint) uint { if o>s.len||s.len-o<2: return 0; b=s[o..o+2]; b[0]|((b[1] as uint)<<8) }
+read_u32_le(s const []byte,o uint) uint { if o>s.len||s.len-o<4: return 0; b=s[o..o+4]; b[0]|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24) }
+read_u64_le(s const []byte,o uint) uint { if o>s.len||s.len-o<8: return 0; b=s[o..o+8]; b[0]|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56) }
+read_u16_be(s const []byte,o uint) uint { if o>s.len||s.len-o<2: return 0; b=s[o..o+2]; ((b[0] as uint)<<8)|b[1] }
 read_u32_be(s const []byte,o uint) uint: _swap32(read_u32_le(s,o))
 read_u64_be(s const []byte,o uint) uint: bswap64(read_u64_le(s,o))
 write_u16_le(s bytes,o,v uint) { if o>s.len||s.len-o<2: return; b=s[o..o+2]; b[0]=v as byte; b[1]=(v>>8) as byte }
@@ -31,6 +31,45 @@ write_u32_be(s bytes,o,v uint): write_u32_le(s,o,_swap32(v))
 write_u64_be(s bytes,o,v uint): write_u64_le(s,o,bswap64(v))
 
 const _Z64 byte[64] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+
+/// Borrowed byte reader. Reads advance only on success. Views share the input.
+struct Reader: src const []byte,pos uint
+
+reader(s const []byte) Reader: Reader{src=s}
+Reader.remaining() uint: if pos<src.len: src.len-pos else: 0
+
+/// Read n bytes without copying. Both the cursor and prior views survive short input.
+Reader.take(n uint) const []byte!short:
+ pos<=src.len&&n<=src.len-pos else short
+ s=src[pos..pos+n]
+ pos+=n
+ s
+
+Reader.u8() byte!short:
+ pos<src.len else short
+ b=src[pos]
+ pos++
+ b
+
+// Reject a wrapped end before advancing.
+Reader.u16_le() uint!short:
+ p=pos; q=p+2; q>p&&q<=src.len else short
+ pos=q; read_u16_le(src,p)
+Reader.u16_be() uint!short:
+ p=pos; q=p+2; q>p&&q<=src.len else short
+ pos=q; read_u16_be(src,p)
+Reader.u32_le() uint!short:
+ p=pos; q=p+4; q>p&&q<=src.len else short
+ pos=q; read_u32_le(src,p)
+Reader.u32_be() uint!short:
+ p=pos; q=p+4; q>p&&q<=src.len else short
+ pos=q; read_u32_be(src,p)
+Reader.u64_le() uint!short:
+ p=pos; q=p+8; q>p&&q<=src.len else short
+ pos=q; read_u64_le(src,p)
+Reader.u64_be() uint!short:
+ p=pos; q=p+8; q>p&&q<=src.len else short
+ pos=q; read_u64_be(src,p)
 
 struct Writer: buf str.Buf
 
@@ -175,6 +214,27 @@ crc32_raw(crc uint,p const *byte,n uint) uint uses mem: _crc32_str(crc,p[..n] as
 crc32(data str,init word=0) word: _crc32_str(init as uint,data) as word
 crc32_bytes(data const []byte,init word=0) word: _crc32_str(init as uint,data) as word
 
+test "Reader matches Writer and leaves position unchanged on short input":
+ w=writer()
+ w.u8(0); w.u16_le(0x1234); w.u16_be(0x1234)
+ w.u32_le(0x12345678); w.u32_be(0x12345678)
+ w.u64_le(0x0123456789abcdef); w.u64_be(0x0123456789abcdef)
+ r=reader(w.as_str())
+ assert(r.remaining()==29&&r.u8()?==0)
+ assert(r.u16_le()?==0x1234&&r.u16_be()?==0x1234)
+ assert(r.u32_le()?==0x12345678&&r.u32_be()?==0x12345678)
+ assert(r.u64_le()?==0x0123456789abcdef&&r.u64_be()?==0x0123456789abcdef)
+ assert(r.remaining()==0&&r.take(0)?.len==0)
+ bad=false
+ _=r.u8() !short { bad=true }
+ assert(bad&&r.pos==29)
+ r.pos=28; bad=false
+ _=r.u16_le() !short { bad=true }
+ assert(bad&&r.pos==28)
+ bad=false
+ _=r.take(0xffff_ffff_ffff_ffff) !short { bad=true }
+ assert(bad&&r.pos==28&&r.u8()?==0xef)
+
 test "bytes endian, Writer, and slices":
  raw byte[16]; rs=raw[..]
  write_u16_le(rs,1,0xffff_1234); assert(raw[1]==0x34&&raw[2]==0x12&&read_u16_le(rs,1)==0x1234)
@@ -251,3 +311,16 @@ test "search unaligned bytes, high bits and CRC-32":
   assert(crc32_bytes(ubuf[1..1+ln])==want&&crc32(ubuf[1..1+ln])==want)
  big byte[4105]; for i..4105: big[i]=((i*37+17)&255) as byte
  assert(crc32_bytes(big[..1024])==crc32_bytes(big[512..1024],crc32_bytes(big[..512]))&&crc32_bytes(big[..4096])==crc32(big[..4096])&&crc32_bytes(big[137..],crc32_bytes(big[..137]))==crc32_bytes(big))
+
+test "short reads at the end of uint do not commit":
+ top uint=0xffff_ffff_ffff_ffff
+ for i..8:
+  p=top-i
+  r=reader("payload")
+  r.pos=p
+  assert((r.u16_le() !short: 10)==10&&r.pos==p)
+  assert((r.u16_be() !short: 11)==11&&r.pos==p)
+  assert((r.u32_le() !short: 12)==12&&r.pos==p)
+  assert((r.u32_be() !short: 13)==13&&r.pos==p)
+  assert((r.u64_le() !short: 14)==14&&r.pos==p)
+  assert((r.u64_be() !short: 15)==15&&r.pos==p)

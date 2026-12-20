@@ -203,20 +203,19 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) bool:
        w2 = wp[j] as uint
        if (w2 & 0xbfe0fc00) == 0x8b000000:
         rd2 = w2 & 31; rn2 = (w2 >> 5) & 31; rm2 = (w2 >> 16) & 31; is_sub = (w2 & 0x40000000) != 0
-        if rm2 == r && rn2 < 31 && rd2 < 31 && (rd2 == r || peep_reg_dead(wp, tp, tot, j, r, ret_x1)):
-         wp[j] = ((if is_sub != is_n: 0xd1000000 else: 0x91000000) | (imm << 10) | (rn2 << 5) | rd2) as word
+        // Dedup can make both inputs r. Folding one must not erase the other.
+        base = if rm2 == r: rn2 elif !is_sub && rn2 == r: rm2 else: 31
+        if base != r && base < 31 && rd2 < 31 && (rd2 == r || peep_reg_dead(wp, tp, tot, j, r, ret_x1)):
+         wp[j] = ((if is_sub != is_n: 0xd1000000 else: 0x91000000) | (imm << 10) | (base << 5) | rd2) as word
          wp[i] = 0; has_del = true; i = j; continue
-        elif !is_sub && rn2 == r && rm2 < 31 && rd2 < 31 && (rd2 == r || peep_reg_dead(wp, tp, tot, j, r, ret_x1)):
-         wp[j] = ((if is_n: 0xd1000000 else: 0x91000000) | (imm << 10) | (rm2 << 5) | rd2) as word
-         wp[i] = 0; has_del = true; i = j; continue
-       elif (w2 & 0xffe0fc1f) == 0xeb00001f && ((w2 >> 16) & 31) == r && ((w2 >> 5) & 31) < 31 && peep_reg_dead(wp, tp, tot, j, r, ret_x1):
+       elif (w2 & 0xffe0fc1f) == 0xeb00001f && ((w2 >> 16) & 31) == r && ((w2 >> 5) & 31) != r && ((w2 >> 5) & 31) < 31 && peep_reg_dead(wp, tp, tot, j, r, ret_x1):
         wp[j] = ((if is_n: 0xb100001f else: 0xf100001f) | (imm << 10) | (w2 & 0x3e0)) as word
         wp[i] = 0; has_del = true; i = j; continue
        elif !is_n && imm > 0 && w2 == (0xcb0003e0 | (r << 16) | r):
         k = j + 1; while k < tot && wp[k] == 0 { k++ }
         if k < tot && (tp[k >> 6] & (1 << (k & 63))) == 0:
          w3 = wp[k] as uint
-         if (w3 & 0xffe0fc1f) == 0xeb00001f && ((w3 >> 16) & 31) == r && ((w3 >> 5) & 31) < 31 && peep_reg_dead(wp, tp, tot, k, r, ret_x1):
+         if (w3 & 0xffe0fc1f) == 0xeb00001f && ((w3 >> 16) & 31) == r && ((w3 >> 5) & 31) != r && ((w3 >> 5) & 31) < 31 && peep_reg_dead(wp, tp, tot, k, r, ret_x1):
           wp[k] = (0xb100001f | (imm << 10) | (w3 & 0x3e0)) as word
           wp[i] = 0; wp[j] = 0; has_del = true; i = k; continue
     // 2g. `cset r, cc; cbz/cbnz r -> b.!cc/b.cc` AND `and/cset rd; cmp rd,#0; cset/b.cc`
@@ -483,3 +482,18 @@ try_br_char_mask(g *a64_gen.AGen, cond uint, on_true bool) bool uses alloc mem:
  if ot: j_no = g.a.reserve() else: g.brs.push((g.a.reserve() << 10) | (CC_HI << 5))
  mr = a64_reg.load_imm64(g, 17, mask); g.a.lsrv(16, mr, ir); g.a.tst_imm(16, encode_logical_imm(1))
  g.brs.push((g.a.reserve() << 10) | ((if ot: CC_NE else: CC_EQ) << 5)); if j_no != ast.NO { g.a.patch_cc_here(j_no, CC_HI) }; true
+
+/// Records loop-nested multi-instruction char-mask bitmasks for hoisting via `a64_opt3.rec_hc`; returns matched `xlid` for `&&`/`||`.
+scan_char_mask(g *a64_gen.AGen, cond uint) uint uses mem:
+ sm = g.sm; ex = sm.ctx.exprs[cond]; m uint[4]; ops = 0; xlid = ast.NO
+ if ex.kind == ast.EK_CALL && ex.ival == 1 && sm.einfo[cond].ty == tys.T_BOOL { av = sm.ctx.cargs[ex.d].val; be = if _is_byte_ty(sm, sm.einfo[av].ty): _pure_bfn_body(sm, ex) else: ast.NO; if be == ast.NO || !_eval_bpred(sm, be, 0, m.ptr, &ops, 1) || ops < 2: return ast.NO }
+ elif ex.kind == ast.EK_BINARY && (ex.a == ast.BO_LAND || ex.a == ast.BO_LOR) { xlid = _find_byte_lid(sm, cond); if xlid == ast.NO || !_eval_bpred(sm, cond, xlid, m.ptr, &ops, 0) || ops < 2: return ast.NO }
+ else: return ast.NO
+ mn = 256; mx = 0; cnt = 0; cmn = 256; cmx = 0; ccnt = 0
+ for v..256 { if (m[v >> 6] & (1 << (v & 63))) != 0 { if v < mn: mn = v; mx = v; cnt++ } else { if v < cmn: cmn = v; cmx = v; ccnt++ } }
+ if cnt == 0 || cnt == 256 || cnt == mx - mn + 1 || ccnt == cmx - cmn + 1: return xlid
+ if mx - mn > 63 { if cmx - cmn > 63: return ast.NO; mn = cmn; mx = cmx; for q..4: m[q] = ~m[q] }
+ mask = 0; for b in mn..(mx + 1) { if (m[b >> 6] & (1 << (b & 63))) != 0: mask |= 1 << (b - mn) }
+ if mx <= 63 && mn > 0 && a64_opt3.imm_cost(m[0]) <= a64_opt3.imm_cost(mask) { mask = m[0] }
+ if a64_opt3.imm_cost(mask) >= 2: a64_opt3.rec_hc(g, mask)
+ xlid

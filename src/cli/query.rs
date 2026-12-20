@@ -1,0 +1,172 @@
+//! Source queries and transactional edits for the bootstrap CLI.
+use super::loader::{self, Timings, load_and_check_timed};
+use super::{Output, fix, parse_stack_limit};
+use crate::check::CheckOpts;
+use crate::span::{DiagBag, SourceMap};
+use std::fs;
+use std::path::PathBuf;
+
+fn print_json_err(stdout: &mut Output, sm: &SourceMap, diags: &DiagBag) {
+    let mut out = String::from(r#"{"ok":false"#);
+    diags.append_json_groups(sm, &mut out);
+    stdout.print(format_args!("{out}}}\n"));
+}
+
+pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
+    let mut usage = |msg: &str| {
+        if args.iter().any(|a| a == "--json" || a == "--jsonl") {
+            let (mut sm, mut diags) = (SourceMap::new(), DiagBag::default());
+            loader::input_error(&mut sm, &mut diags, msg);
+            if args.iter().any(|a| a == "--jsonl") && !args.iter().any(|a| a == "--json") {
+                stdout.print(format_args!("{}", diags.render_json(&sm)));
+            } else {
+                print_json_err(stdout, &sm, &diags);
+            }
+        } else {
+            eprintln!("{msg}");
+        }
+        2
+    };
+    let (mut json, mut jsonl, mut compact) = (false, false, false);
+    let (mut fix, mut show_t, mut warn_leaks, mut freestanding) = (false, false, false, false);
+    let (mut stack_limit, mut files, mut i) = (None, Vec::new(), 0);
+    let mut batch = fix::Batch::default();
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--jsonl" => jsonl = true,
+            "--compact" | "-c" => compact = true,
+            "--fix" => fix = true,
+            "--dry-run" => batch.dry_run = true,
+            "--atomic" => batch.atomic = true,
+            "--warn-leaks" => warn_leaks = true,
+            "--freestanding" => freestanding = true,
+            "--stack-limit" => match parse_stack_limit(args, &mut i, "check") {
+                Ok(n) => stack_limit = Some(n),
+                Err(e) => return usage(&e),
+            },
+            "--timings" => show_t = true,
+            s if s.starts_with('-') => return usage(&format!("qq check: unknown flag '{s}'")),
+            _ => files.push(PathBuf::from(&args[i])),
+        }
+        i += 1;
+    }
+    if json && jsonl {
+        return usage("qq check: choose either --json or --jsonl");
+    }
+    if batch.atomic && (!fix || batch.dry_run) {
+        return usage("qq check: --atomic requires --fix without --dry-run");
+    }
+    let manifest = files.is_empty();
+    let files = match loader::query_inputs(files, fix) { Ok(f) => f, Err(e) => return usage(&format!("qq check: {e}")) };
+    let opts = CheckOpts { warn_leaks, freestanding, stack_limit };
+    let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
+    let mut tm = Timings::default();
+    let (ok, sm, diags) = loop {
+        let (ok, mut sm, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl) {
+            Ok((s, _, d)) => (true, s, d),
+            Err((s, d)) => (false, s, d),
+        };
+        if fix && passes < 8 && !aborted {
+            let n = fix::apply_fixes(&sm, &diags, &files, manifest, &mut batch, json || jsonl);
+            total_fixed += n;
+            if n > 0 && !batch.dry_run { passes += 1; continue; }
+        }
+        if !ok && !batch.edits.is_empty() {
+            // Report against the actual source after discarding staged byte offsets.
+            batch.edits.clear();
+            total_fixed = 0;
+            aborted = true;
+            continue;
+        }
+        if ok {
+            let failed = if aborted { Some(files[0].as_path()) } else { batch.publish().err() };
+            if let Some(path) = failed {
+                // No staged line or warning belongs in an output failure.
+                let file = sm.add(path.display().to_string(), None, String::new());
+                diags.items.clear();
+                diags.error("E001", crate::span::Span::new(file, 0, 0), "fix aborted: source changed or output failed");
+                total_fixed = 0;
+                break (false, sm, diags);
+            }
+        }
+        break (ok, sm, diags);
+    };
+    if json || jsonl {
+        use std::fmt::Write;
+        if show_t { tm.print_json("check"); }
+        let mut out = if json { format!("{{\"ok\":{ok}") } else { diags.render_json(&sm) };
+        if json { diags.append_json_groups(&sm, &mut out); }
+        if total_fixed > 0 {
+            out.push(if json { ',' } else { '{' });
+            let _ = write!(out, "\"fixed\":{total_fixed}");
+            if batch.dry_run { let _ = write!(out, ",\"edits\":[{}]", batch.preview); }
+        }
+        if json || total_fixed > 0 { out.push_str("}\n"); }
+        stdout.print(format_args!("{out}"));
+    } else {
+        if show_t { tm.print("check"); }
+        if !diags.items.is_empty() {
+            if compact { stdout.print(format_args!("{}", render_compact(&sm, &diags))); }
+            else { eprint!("{}", diags.render_human(&sm)); }
+        }
+        if total_fixed > 0 {
+            let verb = if batch.dry_run { "would apply" } else { "applied" };
+            eprintln!("qq check --fix: {verb} {total_fixed} fix(es)");
+        }
+    }
+    i32::from(!ok)
+}
+
+pub(super) fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
+    let (mut json, mut no_deps, mut layout, mut lines) = (false, false, false, false);
+    let mut files = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            "--no-deps" => no_deps = true,
+            "--layout" => layout = true,
+            "--lines" => lines = true,
+            s if s.starts_with('-') => { eprintln!("qq sigs: unknown flag '{s}'"); return 2; }
+            _ => files.push(PathBuf::from(a)),
+        }
+    }
+    let files = match loader::query_inputs(files, false) {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("qq sigs: {e}");
+            if json { let (mut sm, mut d) = (SourceMap::new(), DiagBag::default()); loader::input_error(&mut sm, &mut d, msg); print_json_err(stdout, &sm, &d); }
+            else { eprintln!("{msg}"); }
+            return 2;
+        }
+    };
+    match load_and_check_timed(&files, CheckOpts::default(), None, &[], json) {
+        Ok((sm, checked, _)) => {
+            let only_modules = if no_deps {
+                let wants: std::collections::HashSet<_> = files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
+                Some(checked.program.modules.iter().enumerate().filter_map(|(i, m)| {
+                    let mp = sm.get(m.file).path.as_ref().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+                    mp.is_some_and(|p| wants.contains(&p)).then_some(i)
+                }).collect())
+            } else { None };
+            let opts = crate::check::SigsOpts { only_modules, layout, lines };
+            stdout.print(format_args!("{}", if json { checked.format_sigs_json_opts(&opts) } else { checked.format_sigs_opts(&opts, Some(&sm)) }));
+            0
+        }
+        Err((sm, diags)) => {
+            if json { print_json_err(stdout, &sm, &diags); } else { eprint!("{}", diags.render_human(&sm)); }
+            1
+        }
+    }
+}
+
+fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for d in &diags.items {
+        let sf = sm.get(d.span.file);
+        let (l, c) = sf.line_byte_col(d.span.start);
+        let _ = writeln!(out, "{}:{l}:{c} {} {}", sf.name, d.code, d.msg);
+    }
+    out
+}

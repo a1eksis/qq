@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Zero-dependency cross-compilation & multi-OS native verification harness for qq CI.
+
+Modes:
+  --build --qq <path> --out <dir>
+      Cross-compiles direct native binaries (zero clang/ld) into:
+        <dir>/win-x64/   (x86_64-windows PE32+: hello, ui_demo, sqrt_check, sync_threads, trap_oob)
+        <dir>/linux-x64/ (x86_64-linux ELF64:   hello, ui_demo, sqrt_check, sync_threads, trap_oob)
+        <dir>/linux-a64/ (aarch64-linux ELF64:  hello, ui_demo, sqrt_check, trap_oob)
+      Note: `aarch64-linux` is a zero-libc single-threaded static ELF64 backend
+      (see selfhost/src/a64_linux.qq), so `sync_threads` is built only for the
+      multithreaded OS targets (`x86_64-windows` and `x86_64-linux`).
+      Validates non-empty outputs and runs bench/validate_bins.py when objdump+file exist.
+
+  --verify-windows --dir <dir>
+      Executes win-x64 PE32+ binaries on real Windows (x64 or ARM64 via Prism).
+
+  --verify-linux --arch x64|arm64 --dir <dir>
+      Executes linux-x64 / linux-a64 ELF64 binaries on real Linux.
+
+  --verify-so --qq <path>
+      Builds examples/dylib_math.qq with `-t so --release --emit-header` and verifies
+      both Python ctypes.CDLL and a strict `-std=c11 -Wall -Wextra -Werror` C11 consumer.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import math
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STD_DIR = ROOT / "std"
+
+EXPECTED_SQRT_BITS = [
+    "4609047870845172685",  # math.sqrt(2.0)           -> 0x3ff6a09e667f3bcd
+    "9221120237041090560",  # math.sqrt(-1.0)          -> 0x7ff8000000000000 (canonical +qNaN)
+    "9223372036854775808",  # math.sqrt(-0.0)          -> 0x8000000000000000 (-0.0 preserved)
+    "4609047870736171008",  # f64(math.sqrt_f32(2.0))  -> 0x3ff6a09e60000000
+    "9221120237041090560",  # f64(math.sqrt_f32(-1.0)) -> 0x7ff8000000000000 (canonical +qNaN)
+]
+
+SQRT_CHECK_SRC = """\
+import std/math
+
+const F64_CASES uint[3] = [
+ 0x4000_0000_0000_0000,
+ 0xbff0_0000_0000_0000,
+ 0x8000_0000_0000_0000,
+]
+
+const F32_CASES word[2] = [
+ 0x4000_0000,
+ 0xbf80_0000,
+]
+
+f32_from_bits(u word) f32 { x f32 = 0.0; trust { memcpy(&x, &u, 4) }; x }
+
+main() uses io:
+ for i..3:
+  print_u(math.f64_bits(math.sqrt(math.f64_from_bits(F64_CASES[i]))))
+ for i..2:
+  print_u(math.f64_bits(math.sqrt_f32(f32_from_bits(F32_CASES[i])) as f64))
+"""
+
+SYNC_THREADS_SRC = """\
+import std/par
+import std/sync
+
+struct CondCtx:
+ mu sync.Mutex
+ cv sync.Cond
+ ready sync.Atomic
+ woken sync.Atomic
+ phase uint
+
+struct BarCtx:
+ bar *sync.Barrier
+ wg *sync.WaitGroup
+ hits *sync.Atomic
+
+struct ChanCtx:
+ ch *sync.Chan<uint>
+ n uint
+ sum *sync.Atomic
+
+_cond_waiter(raw uint) uses mem sync:
+ c = raw as *CondCtx
+ c.mu.lock()
+ _ = c.ready.inc()
+ while c.phase < 1: c.cv.wait(&c.mu)
+ _ = c.woken.inc()
+ c.mu.unlock()
+
+_cond_bcast_waiter(raw uint) uses mem sync:
+ c = raw as *CondCtx
+ c.mu.lock()
+ _ = c.ready.inc()
+ while c.phase < 2: c.cv.wait(&c.mu)
+ _ = c.woken.inc()
+ c.mu.unlock()
+
+_bar_worker(raw uint) uses mem sync:
+ b = raw as *BarCtx
+ for _..2:
+  _ = b.hits.inc()
+  b.bar.wait()
+ b.wg.done()
+
+_chan_prod(raw uint) uses mem sync:
+ c = raw as *ChanCtx
+ for i..c.n:
+  _ = c.ch.send(i + 1)
+ c.ch.shutdown()
+
+_chan_cons(raw uint) uses mem sync:
+ c = raw as *ChanCtx
+ acc = 0
+ while c.ch.recv() as v:
+  acc += v
+ _ = c.sum.add(acc)
+
+_square(x uint) uint: x * x
+
+main() uses alloc io mem sync panic:
+ assert(cpu_count() >= 1)
+
+ // 1. Mutex + Cond wait/signal/broadcast across spawned OS threads
+ cc = CondCtx{mu=sync.mutex() cv=sync.cond() ready=sync.atomic(0) woken=sync.atomic(0) phase=0}
+ if true:
+  t0 = trust { sync.spawn(_cond_waiter, (&cc) as uint) !_ { trap() } }
+  while cc.ready.load() < 1: _ = 0
+  cc.mu.lock(); cc.phase = 1; cc.cv.signal(); cc.mu.unlock()
+  assert(t0.join() == 0)
+ assert(cc.woken.load() == 1)
+
+ if true:
+  t1 = trust { sync.spawn(_cond_bcast_waiter, (&cc) as uint) !_ { trap() } }
+  t2 = trust { sync.spawn(_cond_bcast_waiter, (&cc) as uint) !_ { trap() } }
+  while cc.ready.load() < 3: _ = 0
+  cc.mu.lock(); cc.phase = 2; cc.cv.broadcast(); cc.mu.unlock()
+  assert(t1.join() == 0 && t2.join() == 0)
+ assert(cc.woken.load() == 3)
+
+ // 2. Barrier(3) + WaitGroup across 2 spawned OS threads + main thread
+ bar = sync.barrier(3)
+ wg = sync.waitgroup()
+ wg.add(2)
+ hits = sync.atomic(0)
+ bc = BarCtx{bar=&bar wg=&wg hits=&hits}
+ if true:
+  tb1 = trust { sync.spawn(_bar_worker, (&bc) as uint) !_ { trap() } }
+  tb2 = trust { sync.spawn(_bar_worker, (&bc) as uint) !_ { trap() } }
+  for _..2:
+   _ = hits.inc()
+   bar.wait()
+  wg.wait()
+  assert(tb1.join() == 0 && tb2.join() == 0)
+ assert(hits.load() == 6)
+
+ // 3. Bounded Chan<uint>(2) producer/consumer across spawned OS threads
+ ch = sync.chan<uint>(2)
+ csum = sync.atomic(0)
+ chc = ChanCtx{ch=&ch n=64 sum=&csum}
+ if true:
+  tc = trust { sync.spawn(_chan_cons, (&chc) as uint) !_ { trap() } }
+  tp = trust { sync.spawn(_chan_prod, (&chc) as uint) !_ { trap() } }
+  assert(tp.join() == 0 && tc.join() == 0)
+ assert(csum.load() == 2080 && ch.is_closed())
+
+ // 4. sync.Pool(2) + par.map
+ p = sync.pool_new(2) !_ { trap() }
+ assert(p.size() == 2)
+ src uint[32]
+ dst uint[32]
+ for i..32: src[i] = i + 1
+ par.map(&p, src[..], dst[..], _square)
+ tot = 0
+ for i..32: tot += dst[i]
+ assert(dst[0] == 1 && dst[15] == 256 && dst[31] == 1024 && tot == 11440)
+
+ puts("SYNC_THREADS_OK")
+"""
+
+TRAP_OOB_SRC = """\
+id_u(x uint) uint: x
+
+main() uses io:
+ a uint[4] = [1, 2, 3, 4]
+ sl = a[..]
+ print_u(sl[id_u(7)])
+"""
+
+DYLIB_MATH_C_CONSUMER = r"""
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "libdylib_math.h"
+
+int main(void) {
+    Vec2 a = { 1.5, -2.0 };
+    Vec2 b = { 4.5, 2.0 };
+    Vec2 s = vec2_add(a, b);
+    assert(fabs(s.x - 6.0) < 1e-12 && fabs(s.y) < 1e-12);
+    assert(fabs(vec2_dist(a, b) - 5.0) < 1e-12);
+
+    const Vec2 pts[3] = { { -1.0, 2.0 }, { 4.0, -3.0 }, { 2.0, 5.0 } };
+    BBox box = bbox_from_points((qq_cslice_Vec2){ pts, 3 });
+    assert(fabs(bbox_area(box) - 40.0) < 1e-12);
+
+    double u[3] = { 3.0, 4.0, 0.0 };
+    const double v[3] = { 2.0, -1.0, 5.0 };
+    assert(fabs(dot_product((qq_cslice_f64){ u, 3 }, (qq_cslice_f64){ v, 3 }) - 2.0) < 1e-12);
+    assert(fabs(l2_norm((qq_cslice_f64){ u, 3 }) - 5.0) < 1e-12);
+    scale_all((qq_slice_f64){ u, 3 }, 2.0);
+    axpy((qq_slice_f64){ u, 3 }, (qq_cslice_f64){ v, 3 }, -1.0);
+    assert(fabs(u[0] - 4.0) < 1e-12 && fabs(u[1] - 9.0) < 1e-12 && fabs(u[2] + 5.0) < 1e-12);
+
+    const char *fb = "foobar";
+    assert(ascii_checksum((qq_str){ (const uint8_t *)fb, strlen(fb) }) == 0x85944171f73967e8ULL);
+    printf("DYLIB_MATH_C_OK\n");
+    return 0;
+}
+"""
+
+
+def _run(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float = 60.0,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _ensure_exec(path: Path) -> None:
+    if os.name != "nt":
+        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def cmd_build(qq_path: Path, out_dir: Path) -> int:
+    qq = qq_path.resolve()
+    if not qq.is_file():
+        print(f"error: qq binary not found: {qq}", file=sys.stderr)
+        return 2
+
+    env = dict(os.environ)
+    env.setdefault("QQ_STD", str(STD_DIR))
+
+    out_dir = out_dir.resolve()
+    win_dir = out_dir / "win-x64"
+    lx64_dir = out_dir / "linux-x64"
+    la64_dir = out_dir / "linux-a64"
+    for d in (win_dir, lx64_dir, la64_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    pe_bins: list[Path] = []
+    elf_x64_bins: list[Path] = []
+    elf_a64_bins: list[Path] = []
+
+    with tempfile.TemporaryDirectory(prefix="qq_ci_cross_src_") as td:
+        tmp = Path(td)
+        sqrt_src = tmp / "sqrt_check.qq"
+        sync_src = tmp / "sync_threads.qq"
+        trap_src = tmp / "trap_oob.qq"
+        sqrt_src.write_text(SQRT_CHECK_SRC, encoding="utf-8")
+        sync_src.write_text(SYNC_THREADS_SRC, encoding="utf-8")
+        trap_src.write_text(TRAP_OOB_SRC, encoding="utf-8")
+
+        hello_src = ROOT / "examples" / "hello.qq"
+        ui_src = ROOT / "examples" / "ui_demo.qq"
+
+        # (target_flag, out_subdir, ext, include_threads, collector)
+        specs = [
+            ("x86_64-windows", win_dir, ".exe", True, pe_bins),
+            ("x86_64-linux", lx64_dir, "", True, elf_x64_bins),
+            ("aarch64-linux", la64_dir, "", False, elf_a64_bins),
+        ]
+
+        programs = [
+            ("hello", hello_src, True),
+            ("ui_demo", ui_src, True),
+            ("sqrt_check", sqrt_src, True),
+            ("sync_threads", sync_src, False),
+            ("trap_oob", trap_src, True),
+        ]
+
+        for target, subdir, ext, has_threads, collector in specs:
+            for name, src, build_for_single_thread in programs:
+                if not build_for_single_thread and not has_threads:
+                    continue
+                out_bin = subdir / f"{name}{ext}"
+                cmd = [str(qq), "build", "-t", target, "--release", str(src), "-o", str(out_bin)]
+                r = _run(cmd, cwd=ROOT, env=env, timeout=60.0)
+                if r.returncode != 0:
+                    print(
+                        f"FAIL build {target}/{name}: rc={r.returncode}\n"
+                        f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                sz = out_bin.stat().st_size if out_bin.is_file() else 0
+                if sz == 0:
+                    print(f"FAIL build {target}/{name}: empty output {out_bin}", file=sys.stderr)
+                    return 1
+                collector.append(out_bin)
+                print(f"  BUILT {target:<14} {out_bin.name:<18} ({sz:,} B)")
+
+    validate_py = ROOT / "bench" / "validate_bins.py"
+    if validate_py.is_file() and shutil.which("objdump") and shutil.which("file"):
+        vcmd = [sys.executable, str(validate_py)]
+        for p in pe_bins:
+            vcmd.extend(["--pe-x64", str(p)])
+        for p in elf_x64_bins:
+            vcmd.extend(["--elf-x64", str(p)])
+        for p in elf_a64_bins:
+            vcmd.extend(["--elf-a64", str(p)])
+        vr = _run(vcmd, cwd=ROOT, timeout=60.0)
+        if vr.returncode != 0:
+            print(f"FAIL validate_bins.py:\n{vr.stdout}\n{vr.stderr}", file=sys.stderr)
+            return 1
+        print(vr.stdout.rstrip())
+    else:
+        print("  NOTE  skipped validate_bins.py (objdump or file not found in PATH)")
+
+    total = len(pe_bins) + len(elf_x64_bins) + len(elf_a64_bins)
+    print(f"OK: cross-compiled & validated {total} direct native binaries into {out_dir}")
+    return 0
+
+
+def _verify_native_dir(bin_dir: Path, *, ext: str, expect_threads: bool, label: str) -> int:
+    bin_dir = bin_dir.resolve()
+    if not bin_dir.is_dir():
+        print(f"error: binary directory not found: {bin_dir}", file=sys.stderr)
+        return 2
+
+    def exec_bin(name: str, *, expect_zero: bool = True, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        p = bin_dir / f"{name}{ext}"
+        if not p.is_file():
+            raise AssertionError(f"{label}: missing binary {p}")
+        _ensure_exec(p)
+        r = _run([str(p)], cwd=bin_dir, timeout=timeout)
+        if expect_zero and r.returncode != 0:
+            raise AssertionError(
+                f"{label}/{name}: expected rc=0, got rc={r.returncode}\n"
+                f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+            )
+        return r
+
+    # 1. hello
+    r_hello = exec_bin("hello")
+    assert "hello from qq" in r_hello.stdout, f"{label}/hello: unexpected stdout={r_hello.stdout!r}"
+    print(f"  PASS  {label}/hello: {r_hello.stdout.strip()!r}")
+
+    # 2. ui_demo
+    r_ui = exec_bin("ui_demo", timeout=45.0)
+    assert "crc=0x4ca56efd" in r_ui.stdout, f"{label}/ui_demo: missing crc=0x4ca56efd in {r_ui.stdout!r}"
+    print(f"  PASS  {label}/ui_demo: {r_ui.stdout.strip()}")
+
+    # 3. sqrt_check
+    r_sqrt = exec_bin("sqrt_check")
+    got_bits = [ln.strip() for ln in r_sqrt.stdout.splitlines() if ln.strip()]
+    assert got_bits == EXPECTED_SQRT_BITS, (
+        f"{label}/sqrt_check: IEEE-754 bit mismatch:\n  got ={got_bits}\n  want={EXPECTED_SQRT_BITS}"
+    )
+    print(f"  PASS  {label}/sqrt_check: exact 5/5 IEEE-754 bits matched")
+
+    # 4. sync_threads (x86_64-windows and x86_64-linux; aarch64-linux is single-threaded static ELF64)
+    if expect_threads:
+        r_sync = exec_bin("sync_threads", timeout=45.0)
+        assert "SYNC_THREADS_OK" in r_sync.stdout, (
+            f"{label}/sync_threads: missing SYNC_THREADS_OK in {r_sync.stdout!r}"
+        )
+        print(f"  PASS  {label}/sync_threads: SYNC_THREADS_OK")
+    else:
+        print(f"  NOTE  {label}/sync_threads: skipped (aarch64-linux zero-libc backend is single-threaded)")
+
+    # 5. trap_oob
+    r_trap = exec_bin("trap_oob", expect_zero=False, timeout=15.0)
+    assert r_trap.returncode != 0, f"{label}/trap_oob: expected non-zero trap exit, got rc=0"
+    combined = (r_trap.stderr + "\n" + r_trap.stdout).strip()
+    assert "qq trap" in combined.lower(), (
+        f"{label}/trap_oob: non-zero rc={r_trap.returncode} without qq trap message: {combined!r}"
+    )
+    print(f"  PASS  {label}/trap_oob: clean trap exit rc={r_trap.returncode} ({combined.splitlines()[0]})")
+
+    print(f"OK: all {label} native execution checks passed!")
+    return 0
+
+
+class _QqCSliceF64(ctypes.Structure):
+    _fields_ = [("ptr", ctypes.POINTER(ctypes.c_double)), ("len", ctypes.c_uint64)]
+
+
+class _QqStr(ctypes.Structure):
+    _fields_ = [("ptr", ctypes.POINTER(ctypes.c_uint8)), ("len", ctypes.c_uint64)]
+
+
+def cmd_verify_so(qq_path: Path) -> int:
+    qq = qq_path.resolve()
+    if not qq.is_file():
+        print(f"error: qq binary not found: {qq}", file=sys.stderr)
+        return 2
+
+    env = dict(os.environ)
+    env.setdefault("QQ_STD", str(STD_DIR))
+    src = ROOT / "examples" / "dylib_math.qq"
+    if not src.is_file():
+        print(f"error: missing {src}", file=sys.stderr)
+        return 2
+
+    cc = shutil.which("cc") or shutil.which("clang") or "cc"
+
+    with tempfile.TemporaryDirectory(prefix="qq_ci_so_") as td:
+        tmp = Path(td)
+        so_path = tmp / "libdylib_math.so"
+        hdr_path = tmp / "libdylib_math.h"
+
+        b = _run(
+            [str(qq), "build", "-t", "so", "--release", "--emit-header", str(src), "-o", str(so_path)],
+            cwd=ROOT,
+            env=env,
+            timeout=60.0,
+        )
+        if b.returncode != 0:
+            print(f"FAIL build -t so:\n{b.stdout}\n{b.stderr}", file=sys.stderr)
+            return 1
+        assert so_path.is_file() and so_path.stat().st_size > 0, f"missing {so_path}"
+        assert hdr_path.is_file() and hdr_path.stat().st_size > 0, f"missing {hdr_path}"
+        hdr_txt = hdr_path.read_text(encoding="utf-8")
+        for sym in ("dot_product(", "l2_norm(", "ascii_checksum(", "Vec2", "BBox"):
+            assert sym in hdr_txt, f"missing {sym!r} in generated header {hdr_path}"
+        print(f"  PASS  built {so_path.name} ({so_path.stat().st_size:,} B) + {hdr_path.name}")
+
+        # 1. Python ctypes.CDLL verification
+        lib = ctypes.CDLL(str(so_path))
+        lib.dot_product.argtypes = [_QqCSliceF64, _QqCSliceF64]
+        lib.dot_product.restype = ctypes.c_double
+        lib.l2_norm.argtypes = [_QqCSliceF64]
+        lib.l2_norm.restype = ctypes.c_double
+        lib.ascii_checksum.argtypes = [_QqStr]
+        lib.ascii_checksum.restype = ctypes.c_uint64
+
+        u_arr = (ctypes.c_double * 3)(3.0, 4.0, 0.0)
+        v_arr = (ctypes.c_double * 3)(2.0, -1.0, 5.0)
+        dot = lib.dot_product(_QqCSliceF64(u_arr, 3), _QqCSliceF64(v_arr, 3))
+        norm = lib.l2_norm(_QqCSliceF64(u_arr, 3))
+        assert math.isclose(dot, 2.0, rel_tol=0.0, abs_tol=1e-12), f"dot_product={dot} != 2.0"
+        assert math.isclose(norm, 5.0, rel_tol=0.0, abs_tol=1e-12), f"l2_norm={norm} != 5.0"
+
+        for payload, want in ((b"", 0xCBF29CE484222325), (b"foobar", 0x85944171F73967E8)):
+            buf = (ctypes.c_uint8 * len(payload))(*payload)
+            got = lib.ascii_checksum(_QqStr(buf, len(payload)))
+            assert got == want, f"ascii_checksum({payload!r})={got:#x} != {want:#x}"
+        print("  PASS  ctypes.CDLL: dot_product, l2_norm, ascii_checksum")
+
+        # 2. Strict C11 consumer compiled with cc -std=c11 -Wall -Wextra -Werror
+        c_src = tmp / "consumer.c"
+        c_bin = tmp / "consumer"
+        c_src.write_text(DYLIB_MATH_C_CONSUMER, encoding="utf-8")
+        cr = _run(
+            [
+                cc,
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wstrict-prototypes",
+                f"-I{tmp}",
+                str(c_src),
+                str(so_path),
+                f"-Wl,-rpath,{tmp}",
+                "-lm",
+                "-o",
+                str(c_bin),
+            ],
+            cwd=tmp,
+            timeout=60.0,
+        )
+        if cr.returncode != 0:
+            print(f"FAIL C11 consumer compile ({cc}):\n{cr.stdout}\n{cr.stderr}", file=sys.stderr)
+            return 1
+        rr = _run([str(c_bin)], cwd=tmp, timeout=30.0)
+        if rr.returncode != 0 or "DYLIB_MATH_C_OK" not in rr.stdout:
+            print(
+                f"FAIL C11 consumer run: rc={rr.returncode}\nSTDOUT:\n{rr.stdout}\nSTDERR:\n{rr.stderr}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"  PASS  C11 consumer ({cc} -std=c11 -Wall -Wextra -Werror): DYLIB_MATH_C_OK")
+
+    print("OK: shared library (-t so --emit-header) ctypes + C11 checks passed!")
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Cross-compilation & multi-OS native verification harness for qq CI")
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--build", action="store_true", help="Cross-compile win-x64, linux-x64, and linux-a64 binaries")
+    mode.add_argument("--verify-windows", action="store_true", help="Execute & verify win-x64 PE32+ binaries on Windows")
+    mode.add_argument("--verify-linux", action="store_true", help="Execute & verify linux ELF64 binaries on Linux")
+    mode.add_argument("--verify-so", action="store_true", help="Build & verify -t so --emit-header with ctypes + C11")
+
+    ap.add_argument("--qq", default=str(ROOT / "bin" / "qq"), help="Path to qq binary (for --build and --verify-so)")
+    ap.add_argument("--out", default="", help="Output directory (for --build)")
+    ap.add_argument("--dir", default="", help="Input binary directory (for --verify-windows and --verify-linux)")
+    ap.add_argument("--arch", choices=("x64", "arm64"), default="", help="Linux arch (for --verify-linux)")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        if args.build:
+            if not args.out:
+                print("error: --build requires --out <dir>", file=sys.stderr)
+                return 2
+            return cmd_build(Path(args.qq), Path(args.out))
+        if args.verify_windows:
+            if not args.dir:
+                print("error: --verify-windows requires --dir <dir>", file=sys.stderr)
+                return 2
+            return _verify_native_dir(Path(args.dir), ext=".exe", expect_threads=True, label="win-x64")
+        if args.verify_linux:
+            if not args.dir or not args.arch:
+                print("error: --verify-linux requires --arch x64|arm64 and --dir <dir>", file=sys.stderr)
+                return 2
+            expect_threads = args.arch == "x64"
+            return _verify_native_dir(
+                Path(args.dir),
+                ext="",
+                expect_threads=expect_threads,
+                label=f"linux-{args.arch}",
+            )
+        if args.verify_so:
+            return cmd_verify_so(Path(args.qq))
+    except AssertionError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired as exc:
+        print(f"FAIL: subprocess timed out after {exc.timeout}s: {exc.cmd}", file=sys.stderr)
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -25,7 +25,8 @@ impl Checker<'_> {
         let mut brk = State::default();
         let mut post = None;
         // Recheck writes after a back edge can retire an address proof.
-        let proof = sc.auto.ptr_writes;
+        // Revisit a loop that relied on a binding the back edge may change.
+        let proof = sc.auto.proof_uses;
         let mut converged = false;
         let cd = lp.cond.map_or(Dest::Read, |c| self.binding_dest(arena, c, lp.vars[0].is_some(), sum));
         for iter in 0..16 {
@@ -82,7 +83,7 @@ impl Checker<'_> {
             if !edges.has_cont { converged = true; break; }
             let before = cur.clone();
             cur.union_from(&edges.cont);
-            if cur == before && (iter != 0 || proof == sc.auto.ptr_writes) { converged = true; break; }
+            if cur == before && (iter != 0 || proof == sc.auto.proof_uses) { converged = true; break; }
         }
         let (raii, deferred) = (std::mem::take(&mut st.raii), std::mem::take(&mut st.deferred));
         *st = post.unwrap_or(cur);

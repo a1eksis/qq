@@ -1,6 +1,6 @@
 /// On-demand C11 concurrency (atomics, threads, mutex, cond), networking, and indexing helpers.
 
-import cgen.*; import cval.*; import tys.*
+import ast.*; import cgen.*; import cval.*; import tys.*
 emit_preamble(g *CGen, is_test bool) uses alloc mem:
  n_ndb = has(g, BI_TCP_CONN)
  n_poll = has(g, BI_POLL) || n_ndb
@@ -187,20 +187,13 @@ _dfs_enum(g *CGen, eid uint, svis, evis, tvis *Vec<byte>):
 emit_isa_helpers(g *CGen) uses alloc mem:
  if has(g, BI_CRC32_U8) || has(g, BI_CRC32_U32) || has(g, BI_CRC32_U64):
   w(g, "#if defined(__ARM_FEATURE_CRC32)\nstatic inline uint32_t qq_crc32_u8(uint32_t c,uint8_t b){return __builtin_arm_crc32b(c,b);}\nstatic inline uint32_t qq_crc32_u32(uint32_t c,uint32_t v){return __builtin_arm_crc32w(c,v);}\nstatic inline uint32_t qq_crc32_u64(uint32_t c,uint64_t v){return __builtin_arm_crc32d(c,v);}\n#else\nstatic inline uint32_t qq_crc32_n(uint32_t c,uint64_t v,int n){uint64_t x=(uint64_t)c^v;for(int i=0;i<n;i++)x=(x>>1)^((x&1)?0xedb88320ULL:0ULL);return(uint32_t)x;}\nstatic inline uint32_t qq_crc32_u8(uint32_t c,uint8_t b){return qq_crc32_n(c,(uint64_t)b,8);}\nstatic inline uint32_t qq_crc32_u32(uint32_t c,uint32_t v){return qq_crc32_n(c,(uint64_t)v,32);}\nstatic inline uint32_t qq_crc32_u64(uint32_t c,uint64_t v){return qq_crc32_n(c,v,64);}\n#endif\n")
- if has(g, BI_POPCNT):
-  w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_popcnt(uint64_t x){return(uint64_t)__builtin_popcountll(x);}\n#else\nstatic inline uint64_t qq_popcnt(uint64_t x){uint64_t c=0;while(x){x&=x-1;c++;}return c;}\n#endif\n")
- if has(g, BI_CLZ):
-  w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_clz(uint64_t x){return x?(uint64_t)__builtin_clzll(x):64ULL;}\n#else\nstatic inline uint64_t qq_clz(uint64_t x){if(!x)return 64ULL;uint64_t c=0;while(!(x>>63)){x<<=1;c++;}return c;}\n#endif\n")
- if has(g, BI_CTZ):
-  w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_ctz(uint64_t x){return x?(uint64_t)__builtin_ctzll(x):64ULL;}\n#else\nstatic inline uint64_t qq_ctz(uint64_t x){if(!x)return 64ULL;uint64_t c=0;while(!(x&1)){x>>=1;c++;}return c;}\n#endif\n")
- if has(g, BI_BSWAP32):
-  w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint32_t qq_bswap32(uint32_t x){return __builtin_bswap32(x);}\n#else\nstatic inline uint32_t qq_bswap32(uint32_t x){return(x>>24)|((x>>8)&0xff00U)|((x<<8)&0xff0000U)|(x<<24);}\n#endif\n")
- if has(g, BI_BSWAP64):
-  w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_bswap64(uint64_t x){return __builtin_bswap64(x);}\n#else\nstatic inline uint64_t qq_bswap64(uint64_t x){uint64_t r=0;for(int i=0;i<8;i++){r=(r<<8)|(x&0xffULL);x>>=8;}return r;}\n#endif\n")
- if has(g, BI_UMULH):
-  w(g, "#if defined(__SIZEOF_INT128__)\nstatic inline uint64_t qq_umulh(uint64_t a,uint64_t b){return(uint64_t)(((__uint128_t)a*b)>>64);}\n#else\nstatic inline uint64_t qq_umulh(uint64_t a,uint64_t b){uint64_t al=a&0xffffffffULL,ah=a>>32,bl=b&0xffffffffULL,bh=b>>32,ll=al*bl,lh=al*bh,hl=ah*bl,mid=(ll>>32)+(lh&0xffffffffULL)+(hl&0xffffffffULL);return ah*bh+(lh>>32)+(hl>>32)+(mid>>32);}\n#endif\n")
- if has(g, BI_SYS_RANDOM):
-  w(g, "static int64_t qq_sys_random(uint8_t *p,uint64_t n){uint64_t i=0;while(i<n){size_t k=(n-i)>256ULL?256U:(size_t)(n-i);if(getentropy(p+i,k)!=0)return -1;i+=(uint64_t)k;}return 0;}\n")
+ if has(g, BI_POPCNT): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_popcnt(uint64_t x){return(uint64_t)__builtin_popcountll(x);}\n#else\nstatic inline uint64_t qq_popcnt(uint64_t x){uint64_t c=0;while(x){x&=x-1;c++;}return c;}\n#endif\n")
+ if has(g, BI_CLZ): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_clz(uint64_t x){return x?(uint64_t)__builtin_clzll(x):64ULL;}\n#else\nstatic inline uint64_t qq_clz(uint64_t x){if(!x)return 64ULL;uint64_t c=0;while(!(x>>63)){x<<=1;c++;}return c;}\n#endif\n")
+ if has(g, BI_CTZ): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_ctz(uint64_t x){return x?(uint64_t)__builtin_ctzll(x):64ULL;}\n#else\nstatic inline uint64_t qq_ctz(uint64_t x){if(!x)return 64ULL;uint64_t c=0;while(!(x&1)){x>>=1;c++;}return c;}\n#endif\n")
+ if has(g, BI_BSWAP32): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint32_t qq_bswap32(uint32_t x){return __builtin_bswap32(x);}\n#else\nstatic inline uint32_t qq_bswap32(uint32_t x){return(x>>24)|((x>>8)&0xff00U)|((x<<8)&0xff0000U)|(x<<24);}\n#endif\n")
+ if has(g, BI_BSWAP64): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_bswap64(uint64_t x){return __builtin_bswap64(x);}\n#else\nstatic inline uint64_t qq_bswap64(uint64_t x){uint64_t r=0;for(int i=0;i<8;i++){r=(r<<8)|(x&0xffULL);x>>=8;}return r;}\n#endif\n")
+ if has(g, BI_UMULH): w(g, "#if defined(__SIZEOF_INT128__)\nstatic inline uint64_t qq_umulh(uint64_t a,uint64_t b){return(uint64_t)(((__uint128_t)a*b)>>64);}\n#else\nstatic inline uint64_t qq_umulh(uint64_t a,uint64_t b){uint64_t al=a&0xffffffffULL,ah=a>>32,bl=b&0xffffffffULL,bh=b>>32,ll=al*bl,lh=al*bh,hl=ah*bl,mid=(ll>>32)+(lh&0xffffffffULL)+(hl&0xffffffffULL);return ah*bh+(lh>>32)+(hl>>32)+(mid>>32);}\n#endif\n")
+ if has(g, BI_SYS_RANDOM): w(g, "static int64_t qq_sys_random(uint8_t *p,uint64_t n){uint64_t i=0;while(i<n){size_t k=(n-i)>256ULL?256U:(size_t)(n-i);if(getentropy(p+i,k)!=0)return -1;i+=(uint64_t)k;}return 0;}\n")
  if has(g, BI_SHA256_BLOCK): _emit_sha256(g)
 
 _emit_sha256(g *CGen) uses alloc mem:
@@ -262,51 +255,40 @@ emit_sync_net(g *CGen) uses alloc mem:
  if has(g, BI_CV_WAIT): w(g, "static inline void qq_cwait(uint64_t c,uint64_t m){pthread_cond_wait((pthread_cond_t*)(uintptr_t)c,(pthread_mutex_t*)(uintptr_t)m);}\n")
  if has(g, BI_CV_SIG): w(g, "static inline void qq_csig(uint64_t c){pthread_cond_signal((pthread_cond_t*)(uintptr_t)c);}\n")
  if has(g, BI_CV_BCAST): w(g, "static inline void qq_cbcast(uint64_t c){pthread_cond_broadcast((pthread_cond_t*)(uintptr_t)c);}\n")
- if has(g, BI_TCP_ACCEPT) || has(g, BI_TCP_CONN):
-  w(g, "static void qq_nosigpipe(int fd){\n#ifdef SO_NOSIGPIPE\n int one=1;setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));\n#else\n (void)fd;\n#endif\n}\n")
- if has(g, BI_TCP_LISTEN):
-  w(g, "static int64_t qq_tcp_listen(uint64_t hp,uint64_t hl,uint64_t port){if(port>65535ULL)return -1;int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;int one=1;setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons((uint16_t)port);if(hl==0){sa.sin_addr.s_addr=htonl(INADDR_ANY);}else{char *h=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)hp,hl});int ok=inet_pton(AF_INET,h,&sa.sin_addr);free(h);if(ok!=1){close(fd);return -1;}}if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))<0||listen(fd,128)<0){close(fd);return -1;}return(int64_t)fd;}\n")
- if has(g, BI_TCP_PORT):
-  w(g, "static int64_t qq_tcp_port(uint64_t fd){struct sockaddr_in sa;socklen_t sl=sizeof(sa);if(getsockname((int)fd,(struct sockaddr*)&sa,&sl)<0)return -1;return(int64_t)ntohs(sa.sin_port);}\n")
- if has(g, BI_TCP_ACCEPT):
-  w(g, "static int64_t qq_tcp_accept(uint64_t fd){int c;do{c=accept((int)fd,NULL,NULL);}while(c<0&&errno==EINTR);if(c>=0)qq_nosigpipe(c);return(int64_t)c;}\n")
+ if has(g, BI_TCP_ACCEPT) || has(g, BI_TCP_CONN): w(g, "static void qq_nosigpipe(int fd){\n#ifdef SO_NOSIGPIPE\n int one=1;setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));\n#else\n (void)fd;\n#endif\n}\n")
+ if has(g, BI_TCP_LISTEN): w(g, "static int64_t qq_tcp_listen(uint64_t hp,uint64_t hl,uint64_t port){if(port>65535ULL)return -1;int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;int one=1;setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons((uint16_t)port);if(hl==0){sa.sin_addr.s_addr=htonl(INADDR_ANY);}else{char *h=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)hp,hl});int ok=inet_pton(AF_INET,h,&sa.sin_addr);free(h);if(ok!=1){close(fd);return -1;}}if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))<0||listen(fd,128)<0){close(fd);return -1;}return(int64_t)fd;}\n")
+ if has(g, BI_TCP_PORT): w(g, "static int64_t qq_tcp_port(uint64_t fd){struct sockaddr_in sa;socklen_t sl=sizeof(sa);if(getsockname((int)fd,(struct sockaddr*)&sa,&sl)<0)return -1;return(int64_t)ntohs(sa.sin_port);}\n")
+ if has(g, BI_TCP_ACCEPT): w(g, "static int64_t qq_tcp_accept(uint64_t fd){int c;do{c=accept((int)fd,NULL,NULL);}while(c<0&&errno==EINTR);if(c>=0)qq_nosigpipe(c);return(int64_t)c;}\n")
  if has(g, BI_TCP_CONN) || has(g, BI_POLL):
-  w(g, "static int qq_wait_ms(struct pollfd *p, nfds_t n, int ms, uint64_t end) {\n")
-  w(g, " for(;;){\n")
-  w(g, "  if(ms>0){\n")
-  w(g, "   uint64_t now=qq_clock_ns();\n")
-  w(g, "   if(!end) end=now+(uint64_t)ms*1000000;\n")
-  w(g, "   else if(now>=end) return 0;\n")
-  w(g, "   else ms=(int)((end-now+999999)/1000000);\n")
-  w(g, "  }\n")
-  w(g, "  int rc=poll(p,n,ms);\n")
-  w(g, "  if(rc>=0 || errno!=EINTR) return rc;\n")
-  w(g, "  if(!ms) return 0;\n")
-  w(g, " }\n")
-  w(g, "}\n")
+  w(g, "static int qq_wait_ms(struct pollfd *p, nfds_t n, int ms, uint64_t end) {\n for(;;){\n  if(ms>0){\n")
+  w(g, "   uint64_t now=qq_clock_ns();\n   if(!end) end=now+(uint64_t)ms*1000000;\n   else if(now>=end) return 0;\n")
+  w(g, "   else ms=(int)((end-now+999999)/1000000);\n  }\n  int rc=poll(p,n,ms);\n  if(rc>=0 || errno!=EINTR) return rc;\n  if(!ms) return 0;\n }\n}\n")
  if has(g, BI_TCP_CONN):
-  w(g, "static int qq_connect_ms(int fd, struct sockaddr_in *sa, int ms) {\n")
-  w(g, " if(!ms) return connect(fd,(struct sockaddr*)sa,sizeof(*sa));\n")
-  w(g, " uint64_t end=qq_clock_ns()+(uint64_t)ms*1000000;\n")
-  w(g, " int flags=fcntl(fd,F_GETFL,0);\n")
-  w(g, " if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) return -1;\n")
-  w(g, " if(connect(fd,(struct sockaddr*)sa,sizeof(*sa))<0){\n")
-  w(g, "  if(errno!=EINPROGRESS && errno!=EINTR) return -1;\n")
-  w(g, "  struct pollfd p={fd,POLLOUT,0};\n")
-  w(g, "  int rc=qq_wait_ms(&p,1,ms,end);\n")
-  w(g, "  if(!rc){errno=ETIMEDOUT;return -1;}\n")
-  w(g, "  if(rc<0 || !(p.revents&POLLOUT)) return -1;\n")
-  w(g, "  int e=0; socklen_t n=sizeof(e);\n")
-  w(g, "  if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&n)<0 || n!=sizeof(e)) return -1;\n")
-  w(g, "  if(e){errno=e;return -1;}\n")
-  w(g, " }\n")
-  w(g, " return fcntl(fd,F_SETFL,flags);\n")
-  w(g, "}\n")
-  w(g, "static int64_t qq_tcp_conn(uint64_t hp,uint64_t hl,uint64_t port,uint64_t first,uint64_t ms){if(port>65535ULL||ms>2147483647ULL)return -1;char *h=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)hp,hl});struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons((uint16_t)port);if(inet_pton(AF_INET,h,&sa.sin_addr)!=1){struct addrinfo hints,*res=NULL;memset(&hints,0,sizeof(hints));hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;if(getaddrinfo(h,NULL,&hints,&res)!=0||!res||!res->ai_addr||res->ai_addrlen<sizeof(sa)){if(res)freeaddrinfo(res);free(h);return -1;}memcpy(&sa,res->ai_addr,sizeof(sa));sa.sin_port=htons((uint16_t)port);freeaddrinfo(res);}free(h);int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;int rc;\n#if defined(__APPLE__) && defined(CONNECT_RESUME_ON_READ_WRITE)\n if (first) { sa_endpoints_t ep = {.sae_dstaddr=(struct sockaddr*)&sa, .sae_dstaddrlen=sizeof(sa)}; rc=connectx(fd,&ep,SAE_ASSOCID_ANY,CONNECT_RESUME_ON_READ_WRITE,NULL,0,NULL,NULL); } else\n#else\n (void)first;\n#endif\n rc=qq_connect_ms(fd,&sa,(int)ms); if(rc<0){close(fd);return -1;}qq_nosigpipe(fd);return(int64_t)fd;}\n")
- if has(g, BI_FD_NB):
-  w(g, "#ifdef __APPLE__\n#include <sys/ioctl.h>\n#endif\nstatic int64_t qq_set_nb(uint64_t fd,uint64_t nb){\n#ifdef __APPLE__\n int on=nb!=0; if(ioctl((int)fd,FIONBIO,&on)==0)return 0;\n#endif\nint fl=fcntl((int)fd,F_GETFL,0);if(fl<0)return -1;return fcntl((int)fd,F_SETFL,nb?(fl|O_NONBLOCK):(fl&~O_NONBLOCK))<0?-1:0;}\n")
+  w(g, "static int qq_connect_ms(int fd, struct sockaddr_in *sa, int ms) {\n if(!ms) return connect(fd,(struct sockaddr*)sa,sizeof(*sa));\n")
+  w(g, " uint64_t end=qq_clock_ns()+(uint64_t)ms*1000000;\n int flags=fcntl(fd,F_GETFL,0);\n if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) return -1;\n")
+  w(g, " if(connect(fd,(struct sockaddr*)sa,sizeof(*sa))<0){\n  if(errno!=EINPROGRESS && errno!=EINTR) return -1;\n  struct pollfd p={fd,POLLOUT,0};\n")
+  w(g, "  int rc=qq_wait_ms(&p,1,ms,end);\n  if(!rc){errno=ETIMEDOUT;return -1;}\n  if(rc<0 || !(p.revents&POLLOUT)) return -1;\n")
+  w(g, "  int e=0; socklen_t n=sizeof(e);\n  if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&n)<0 || n!=sizeof(e)) return -1;\n  if(e){errno=e;return -1;}\n }\n")
+  w(g, " return fcntl(fd,F_SETFL,flags);\n}\n")
+  w(g, "static int64_t qq_tcp_conn(uint64_t hp,uint64_t hl,uint64_t port,uint64_t first,uint64_t ms){\n")
+  w(g, " if(port>65535ULL||ms>2147483647ULL)return -1;\n char *h=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)hp,hl});\n")
+  w(g, " struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons((uint16_t)port);\n")
+  w(g, " if(inet_pton(AF_INET,h,&sa.sin_addr)!=1){\n  struct addrinfo hints,*res=NULL;memset(&hints,0,sizeof(hints));\n")
+  w(g, "  hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;\n")
+  w(g, "  if(getaddrinfo(h,NULL,&hints,&res)!=0||!res||!res->ai_addr||res->ai_addrlen<sizeof(sa)){if(res)freeaddrinfo(res);free(h);return -1;}\n")
+  w(g, "  memcpy(&sa,res->ai_addr,sizeof(sa));sa.sin_port=htons((uint16_t)port);freeaddrinfo(res);\n }\n")
+  w(g, " free(h);int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;int rc;\n")
+  w(g, "#if defined(__APPLE__) && defined(CONNECT_RESUME_ON_READ_WRITE)\n if(first){sa_endpoints_t ep={.sae_dstaddr=(struct sockaddr*)&sa,.sae_dstaddrlen=sizeof(sa)};rc=connectx(fd,&ep,SAE_ASSOCID_ANY,CONNECT_RESUME_ON_READ_WRITE,NULL,0,NULL,NULL);}else\n#else\n (void)first;\n#endif\n")
+  w(g, " rc=qq_connect_ms(fd,&sa,(int)ms);if(rc<0){close(fd);return -1;}qq_nosigpipe(fd);return(int64_t)fd;\n}\n")
+ if has(g, BI_FD_NB): w(g, "#ifdef __APPLE__\n#include <sys/ioctl.h>\n#endif\nstatic int64_t qq_set_nb(uint64_t fd,uint64_t nb){\n#ifdef __APPLE__\n int on=nb!=0; if(ioctl((int)fd,FIONBIO,&on)==0)return 0;\n#endif\nint fl=fcntl((int)fd,F_GETFL,0);if(fl<0)return -1;return fcntl((int)fd,F_SETFL,nb?(fl|O_NONBLOCK):(fl&~O_NONBLOCK))<0?-1:0;}\n")
  if has(g, BI_POLL):
-  w(g, "static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd))return -1;struct pollfd small[32], *pf=n<=32?small:(struct pollfd*)malloc((size_t)n*sizeof(*pf));if(!pf)return -1;for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=(int)fd;pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc=qq_wait_ms(pf,(nfds_t)n,t,0);if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=(rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0);memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}if(n>32)free(pf);return(int64_t)rc;}\n")
+  w(g, "static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){\n")
+  w(g, " if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd))return -1;\n")
+  w(g, " struct pollfd small[32],*pf=n<=32?small:(struct pollfd*)malloc((size_t)n*sizeof(*pf));if(!pf)return -1;\n")
+  w(g, " for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=(int)fd;pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}\n")
+  w(g, " int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc=qq_wait_ms(pf,(nfds_t)n,t,0);\n")
+  w(g, " if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=(rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0);memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}\n")
+  w(g, " if(n>32)free(pf);return(int64_t)rc;\n}\n")
 
 idx_const_ok(sm *Sema, ieid, len uint) bool: ieid < sm.einfo.len && sm.einfo[ieid].ty < sm.tys.len && bk_util.idx_const_ok(sm, ieid, len)
 
@@ -324,11 +306,8 @@ emit_const_arrs(g *CGen, r *reach.Reach) uses alloc mem:
 
 idx_needs_chk(g *CGen, eid uint, ex ast.Expr) bool:
  if g.unchecked || is_elid(g, eid): return false
- bt = g.sm.einfo[ex.a].ty
- if g.sm.vec_buf_elem(bt) != ast.NO: return true
- bty = g.sm.tys[bt]
- if !is_seq_kind(bty.kind): return false
- !(bty.kind == K_ARRAY && idx_const_ok(g.sm, ex.b, bty.b))
+ bt = g.sm.einfo[ex.a].ty; if g.sm.vec_buf_elem(bt) != ast.NO: return true
+ bty = g.sm.tys[bt]; is_seq_kind(bty.kind) && !(bty.kind == K_ARRAY && idx_const_ok(g.sm, ex.b, bty.b))
 
 _w_u64_idx(g *CGen, ieid, m uint) uses alloc mem:
  if g.sm.is_signed(g.sm.einfo[ieid].ty): w(g, "(uint64_t)(int64_t)(") else: w(g, "(uint64_t)(")
@@ -479,3 +458,37 @@ emit_slice(g *CGen, ex ast.Expr, ty uint) uses alloc mem:
  w(g, "};\n")
  g.eb.len = mbp
  ew_tm(g, rtm)
+
+cs_blk(sm *Sema, cs *Vec<bool>, s, n uint) bool { for i..n { if !_cs_st(sm, cs, sm.ctx.ids[s + i]): return false }; true }
+cs_es(sm *Sema, cs *Vec<bool>, s, n uint) bool { for i..n { if !cs_ex(sm, cs, sm.ctx.ids[s + i], false): return false }; true }
+cs_match(sm *Sema, cs *Vec<bool>, sc, s, n uint) bool { if !cs_ex(sm, cs, sc, true): return false; for i..n { a = sm.ctx.arms[s + i]; if !cs_blk(sm, cs, a.b_s, a.b_n): return false }; true }
+cs_if(sm *Sema, cs *Vec<bool>, id uint) bool:
+ d = sm.ctx.ifs[id]
+ if !cs_ex(sm, cs, d.cond, false) || !cs_blk(sm, cs, d.th_s, d.th_n) || !cs_blk(sm, cs, d.eb_s, d.eb_n): return false
+ for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if !cs_ex(sm, cs, el.cond, false) || !cs_blk(sm, cs, el.b_s, el.b_n): return false }
+ true
+
+_cs_st(sm *Sema, cs *Vec<bool>, sid uint) bool:
+ st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; k = st.kind
+ if k in SK_EXPR, SK_RETURN, SK_DECL, SK_UNPACK: return cs_ex(sm, cs, if k == SK_DECL: st.b elif k == SK_UNPACK: st.c else: st.a, false)
+ if k == SK_ASSIGN: return (si.is_new || (!self_root(sm, st.a) && cs_ex(sm, cs, st.a, false))) && cs_ex(sm, cs, st.c, false)
+ if k in SK_INCDEC, SK_WITH, SK_USE: return !self_root(sm, st.a) && cs_ex(sm, cs, st.a, false)
+ if k == SK_GUARD: return cs_ex(sm, cs, st.a, false) && (st.b != GK_RETURN || cs_ex(sm, cs, st.c, false))
+ if k == SK_IF: return cs_if(sm, cs, st.a)
+ if k == SK_WHILE: return cs_ex(sm, cs, st.a, false) && cs_es(sm, cs, st.e, st.f) && cs_blk(sm, cs, st.b, st.c)
+ if k in SK_FOR_RANGE, SK_FOR_ITER: return cs_ex(sm, cs, st.a, false) && cs_ex(sm, cs, st.b, false) && cs_es(sm, cs, st.e, st.f) && cs_blk(sm, cs, st.c, st.d)
+ if k == SK_MATCH: return cs_match(sm, cs, st.a, st.b, st.c)
+ if k in SK_DEFER, SK_TRUST: return cs_blk(sm, cs, st.a, st.b)
+ true
+
+compute_const_self(sm *Sema, r *reach.Reach) Vec<bool> uses alloc:
+ cs = vec.with_cap<bool>(sm.fns.len)
+ for fi..sm.fns.len: cs.push(r.fn_live[fi] && sm.fns[fi].recv != NO)
+ chg = true
+ while chg:
+  chg = false
+  for fi..sm.fns.len:
+   if !cs[fi]: continue
+   f = sm.fns[fi]
+   if !cs_es(sm, &cs, f.req_s, f.req_n) || !cs_es(sm, &cs, f.ens_s, f.ens_n) || !cs_blk(sm, &cs, f.body_s, f.body_n) { cs[fi] = false; chg = true }
+ cs

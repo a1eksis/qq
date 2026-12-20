@@ -213,8 +213,8 @@ parse_str(s str,max_entries uint,max_total uint) Archive!badtar|unsafe|limit use
  Archive{=names entries data=s}
 
 /// Parses a POSIX ustar tar archive from byte slice `data` (borrowed zero-copy).
-parse(data []byte,max_entries uint,max_total uint) Archive!badtar|unsafe|limit uses alloc:
- parse_str(if data.len==0: "" else: data as str,max_entries,max_total)?
+parse(data const []byte,max_entries uint,max_total uint) Archive!badtar|unsafe|limit uses alloc:
+ parse_str(data,max_entries,max_total)?
 
 _push_zeros(b *str.Buf,n uint) uses alloc:
  if n==0: return
@@ -323,7 +323,7 @@ _build_sample_tar() str.Buf!badtar uses alloc:
 
 test "tar USTAR byte sums for full name and prefix fields":
  dir=str.repeat("é",49); dir.push("x")
- full=str.repeat("p",155); full.push(f"/{dir.as_str()}y")
+ full=str.repeat("p",155); full.push(f"/{dir}y")
  body=str.repeat("x",513)
  w=writer_new()
  w.add_dir(dir.as_str(),0o700)?
@@ -331,7 +331,7 @@ test "tar USTAR byte sums for full name and prefix fields":
  raw=w.finish()
  // Reference octal checksums from Python tarfile.USTAR_FORMAT with mtime=0.
  assert(raw.len==3072&&raw[148..154] as str=="051056"&&raw[660..666] as str=="113110")
- a=parse_str(raw.as_str(),2,513)?
+ a=parse(raw.as_str(),2,513)?
  assert(a.entry_name(0)==dir.as_str()&&a.entry_name(1)==full.as_str()&&a.entry_data(1)==body.as_str())
 
 test "tar Writer, ustar prefix splitting, and roundtrip":
@@ -354,7 +354,6 @@ test "tar Writer, ustar prefix splitting, and roundtrip":
  lp.push(nm100.as_str())
  assert(lp.len==256)
  w1.add_file(lp.as_str(),"long-ok")?
- lp257=str.buf_new(); lp257.push(f"{lp.as_str()}x")
  ld=str.repeat("dir123456/",12); ld.push("sub")
  w1.add_dir(ld.as_str(),0o700)?
  t1=w1.finish()
@@ -373,6 +372,7 @@ test "tar Writer, ustar prefix splitting, and roundtrip":
  wb.add_file("a\\b","x") !badtar: bad++
  wb.add_file("dir/","x") !badtar: bad++
  wb.add_file(uns.as_str(),"x") !badtar: bad++
+ lp257=f"{lp}x"
  wb.add_file(lp257.as_str(),"x") !badtar: bad++
  wb.add_file("ok.txt","x",0o10000000) !badtar: bad++
  wb.add_dir("..") !badtar: bad++
@@ -384,7 +384,7 @@ test "tar Writer, ustar prefix splitting, and roundtrip":
 
 test "tar USTAR prefix-only directory":
  dir=str.repeat("d",100)
- full=str.repeat("p",54); full.push(f"/{dir.as_str()}")
+ full=str.repeat("p",54); full.push(f"/{dir}")
  w=writer_new()
  w.add_dir(dir.as_str())?
  w.add_dir(full.as_str())?

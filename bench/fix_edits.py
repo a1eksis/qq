@@ -37,6 +37,26 @@ def check(qq, stage0, wd):
         path.write_text("f(): _=1\n")
         assert report(q, 0, "--stack-limit", "+4096") == {"ok": True}
 
+    # A missing literal SDK root resolves only for a read-only check.
+    sdk = wd / "sdk"
+    sdk.mkdir()
+    lib = sdk / "lookup.qq"
+    original = b"read() uint: 9\n"
+    for q in filter(None, (qq, stage0)):
+        for arg in ("std/lookup", "std/lookup.qq"):
+            cmd = [q, "check", "--json", arg]
+            opts = dict(cwd=wd, env=dict(os.environ, QQ_STD=str(sdk)), capture_output=True, timeout=15)
+            lib.write_bytes(original)
+            result = subprocess.run(cmd, **opts)
+            assert result.returncode == 0 and json.loads(result.stdout)["ok"], result
+            result = subprocess.run([q, "sigs", "--json", arg], **opts)
+            assert result.returncode == 0 and b"read" in result.stdout, result
+            lib.write_bytes(b"f(): print_u(1)\n")
+            for flags in ([], ["--dry-run"], ["--atomic"]):
+                result = subprocess.run([*cmd, "--fix", *flags], **opts)
+                assert result.returncode == 1 and json.loads(result.stdout)["errors"][0]["code"] == "E001", result
+                assert lib.read_bytes() == b"f(): print_u(1)\n"
+
     # Both locations point into source bytes, including after non-ASCII text.
     mutate, read = ' _="é漢"; ', ' _="🔥"; _='
     path.write_text('f() uses alloc:\n b=str.buf_new()\n s=b.as_str()\n'
@@ -100,6 +120,14 @@ def check(qq, stage0, wd):
             assert report(q, 0, "--fix", *flags) == {"ok": True}
             assert path.read_bytes() == expected
 
+    # Only named buffers against other names or literal bytes have a local edit.
+    verify('f() uses alloc:\n a=str.buf_new(); b=str.buf_new()\n _="漢"; _=a@=="x"; _="y"!=b@; _=a@==b@\n',
+           *(".as_str()",) * 4)
+    for q in filter(None, (qq, stage0)):
+        path.write_text('f() uses alloc:\n a=str.buf_new()\n _=a<"x"; _=a==1; _=str.buf_new()=="x"\n')
+        result = report(q, 1, "--fix", "--dry-run")
+        assert len(result["errors"]) >= 3 and not result.get("edits"), result
+
     # A direct memory effect and implicit destruction need one header edit.
     verify("import std/sync\nstruct W: ms sync.Mutex[2]\nf()@: _=W{}\n", " uses mem alloc sync")
     verify("import std/vec\nf(v vec.Vec<uint>) uses io@: _=v.ptr\n", " mem alloc")
@@ -116,6 +144,9 @@ def check(qq, stage0, wd):
     verify('g(a) uint!oh@ uses alloc@ req a<4 ens ret<8 { puts("x"); fail ok }\n', "|ok", " io")
     verify('type Io = net|disk\ng()!Io-disk@: fail other\n', "|other")
     verify('g()@ match 1 { _: puts("é") }', " uses io")
+    # Removing the edit marker leaves a full verification chunk and a one-byte tail.
+    for size in (4096, 4097):
+        verify('g()@: puts("x")\n//'.ljust(size + 1, "x"), " uses io")
     verify('g()!other@ { puts("x"); fail yes }\n', "|yes uses io")
     verify('f() uint!bad: 7\nmain() { ' + '; '.join(['_=f()@+1'] * 80) + ' }\n')
 

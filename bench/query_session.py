@@ -17,7 +17,7 @@ ENTRY = "selfhost/src/main.qq"
 
 
 @contextmanager
-def session(qq, cwd, *entries, std=ROOT / "std"):
+def session(qq, cwd, *entries, std=ROOT / "std", expected_stderr=b""):
     env = dict(os.environ, QQ_STD=str(std))
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen([qq, "serve", *entries], cwd=cwd, env=env,
@@ -26,11 +26,11 @@ def session(qq, cwd, *entries, std=ROOT / "std"):
         def request(line, fresh=False):
             if fresh:
                 rows = line.startswith(("impact ", "refs ", "find "))
-                structured = line in ("c", "safety", "cost") or rows
+                structured = line in ("c", "safety", "cost") or line.startswith("ownership ") or rows
                 args = [*line.split(), "--json"] if structured else line.split()
                 roots = () if line.startswith("find ") else entries
                 one = subprocess.run([qq, *args, *roots], cwd=cwd, env=env, capture_output=True, timeout=15)
-                assert not one.stderr, (line, one.stderr[:500])
+                assert one.stderr == expected_stderr, (line, one.stderr[:500])
                 if structured:
                     result = json.loads(one.stdout)
                     if rows and one.returncode == 0:
@@ -52,7 +52,8 @@ def session(qq, cwd, *entries, std=ROOT / "std"):
             assert proc.wait(timeout=10) == 0
             assert not proc.stdout.read()
             err.seek(0)
-            assert not err.read(500)
+            stderr = err.read(500)
+            assert stderr == expected_stderr, stderr
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -94,6 +95,13 @@ def check_import_targets(qq, cwd):
                 assert same(query, "refs " + name + " --count")["out"] == 1
                 assert same(query, "impact " + name + " --count")["out"] == 1
 
+        # The same bridge needs an implicit peer only when no earlier module supplied that name.
+        (cwd / "bridge.qq").write_text("read() uint: amount.local()\n")
+        (cwd / "otherroot.qq").write_text("local() uint: 1\n")
+        for first in ("amount", "otherroot", "amount"):
+            entry.write_text(f"import {first} as a\nimport bridge\nmain(): assert(a.local()+bridge.read()>0)\n")
+            assert same(query, "c")["ok"]
+
         # Unchanged entry, disappearing dependency. A sibling of the same name must never take its place.
         folder = cwd / "other"
         folder.mkdir()
@@ -110,6 +118,16 @@ def check_import_targets(qq, cwd):
                 assert same(query, "refs other_amount.local --count")["out"] == 1
             else:
                 assert result["errors"][0]["code"] == "E108"
+
+    # A literal CLI path takes precedence over an SDK fallback on each request.
+    (cwd / "std").mkdir()
+    for arg in ("std/amount", "std/amount.qq"):
+        with session(qq, cwd, arg, std=sdk) as query:
+            assert same(query, "c", "impact remote")["ok"]
+            (cwd / arg).write_text("here() uint: 7\n")
+            assert same(query, "c", "impact here")["ok"]
+            (cwd / arg).unlink()
+            assert same(query, "c", "impact remote")["ok"]
 
 
 def check_link_targets(qq, cwd):
@@ -275,6 +293,36 @@ def check(qq, cwd):
             assert result["ok"] == (not qualifier)
             if qualifier:
                 assert [(d["code"], d["line"]) for d in result["errors"]] == [("E114", 2), ("E114", 3)]
+    # Reuse the same checked function IDs across changes of result provenance.
+    with session(qq, cwd, main.name) as query:
+        header = ("struct View: src str, n uint\n"
+                  "wrap(x str,b bool) ?View: if b: View{x,0} else: none\n"
+                  "fresh(b bool) ?str.Buf uses alloc: if b: str.buf_new() else: none\n"
+                  "dup(a *mem.Arena,s str) ?str uses alloc: a.dup(s)\n"
+                  "alias<T>(x T) T: x\nView.pick(other str,b bool) str:\n n++\n ")
+        for expr, sources in (("src", ["self"]), ("if b: src else: other", ["self", "other"]), ('"literal"', []), ("other", ["other"])):
+            main.write_text(header + expr + "\n")
+            pick = same(query, "c", "ownership View.pick")
+            field = {"return_field": "src"} if expr == "src" else {}
+            assert pick == {"ok": True, "name": "main.View.pick", "params": ["self", "other", "b"],
+                            "return_owning": False, "return_from": sources, "arena_from": [], "may_mutate": ["self"],
+                            "scalar_only": ["self"], **field}
+        assert same(query, "refs View.pick", "ownership View.pick") == pick
+        assert same(query, "ownership wrap")["return_from"] == ["x"]
+        assert same(query, "ownership fresh")["return_owning"]
+        assert same(query, "ownership mem.Arena.dup")["arena_from"] == ["self"]
+        assert "generic" in same(query, "ownership alias")["err"]
+        assert not same(query, "ownership unknown")["ok"]
+        main.write_text(header.replace("n++", "src=other") + "src\n")
+        replaced = same(query, "ownership View.pick")
+        assert replaced["may_mutate"] == ["self"] and "scalar_only" not in replaced and "return_field" not in replaced
+        main.write_text(header + "missing()\n")
+        assert same(query, "ownership View.pick")["errors"]
+        args = ",".join(f"s{i}" for i in range(63))
+        main.write_text(f"wide({args} str) str: s62\n")
+        assert same(query, "ownership wide")["return_from"] == ["s62"]
+        main.write_text(f"wide({args},s63 str) str: s63\n")
+        assert "at most 63" in same(query, "ownership wide")["err"]
     # Switch between materialized defaults and the source call, including an invalid revision.
     defaults = "plus(x uint=3) uint: x+1\n"
     with session(qq, cwd, main.name) as query:
@@ -417,10 +465,11 @@ def timings(qq, cwd, n):
     late = source.replace(b"_parse_body(p, 0", b"_parse_body(p, 1", 1)
     assert changed != original and late != source
     edits = {"edit": (entry, original, changed, "c"),
+             "edit x": (entry, original, changed, "x main -b 256"),
              "edit dep": (dep, source, late, "c"),
              "edit dep x": (dep, source, late, "x pstmt.parse_block -b 2048")}
     with session(qq, cwd, ENTRY) as query:
-        for cmd in ("c", "safety", "cost", "find parse decimal", "impact str.Buf.push --count", "refs str.Buf.push --count", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
+        for cmd in ("c", "safety", "cost", "ownership str.Buf.as_str", "find parse decimal", "impact str.Buf.push --count", "refs str.Buf.push --count", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
             line = edits[cmd][3] if cmd in edits else cmd
             assert same(query, line)["ok"]
             live, cold = [], []

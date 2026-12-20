@@ -1,0 +1,138 @@
+/// Decode a byte stream arriving in chunks. Each frame has two tag bytes, a big-endian u16 length and a payload.
+import std/bytes
+
+struct Frame:
+ tag str
+ body str
+
+/// Both strings borrow the input. Keep its owner alive while using them.
+decode(data const []byte) Frame!short|trailing:
+ r=bytes.reader(data)
+ tag=r.take(2)?
+ n=r.u16_be()?
+ body=r.take(n)?
+ r.remaining()==0 else trailing
+ Frame{tag as str body as str}
+
+encode(tag,body str) bytes.Writer!bad_tag|large uses alloc:
+ tag.len==2 else bad_tag
+ body.len<=65535 else large
+ out=bytes.writer_with_cap(4+body.len)
+ out.str(tag)
+ out.u16_be(body.len)
+ out.str(body)
+ out
+
+/// Borrow storage from the caller. One slot stays empty to distinguish full from empty.
+struct Ring:
+ data bytes
+ head,tail uint
+
+Ring._next(i uint) uint: if i+1<data.len: i+1 else: 0
+Ring.len() uint: if tail>=head: tail-head else: data.len-head+tail
+/// Return the number accepted so the caller can retry the unwritten suffix.
+Ring.write(src const []byte) uint:
+ for i,b in src:
+  next=_next(tail)
+  if next==head: return i
+  data[tail]=b
+  tail=next
+ src.len
+
+/// Consume a frame only on success. Retry short with more input and space with a larger destination.
+/// A frame larger than the ring's capacity can never arrive in full.
+Ring.read_into(dst bytes) uint!short|space|large:
+ data.len>4 else large
+ available=len()
+ available>=4 else short
+ hi=_next(_next(head))
+ n=4+((data[hi] as uint)<<8)+data[_next(hi)]
+ n<data.len else large
+ available>=n else short
+ dst.len>=n else space
+ for i..n:
+  dst[i]=data[head]
+  head=_next(head)
+ n
+
+main() uses io alloc:
+ w=encode("OK","ready") !_: return
+ wire=w.as_str()
+ storage byte[16]
+ buf byte[16]
+ r=Ring{data=storage[..]}
+ for chunk in [wire[..3],wire[3..]]:
+  r.write(chunk)==chunk.len else return
+  n=r.read_into(buf) !short: continue !_: return
+  f=decode(buf[..n]) !_: return
+  puts(f.body)
+
+test "read borrowed fields from a complete frame":
+ w=encode("OK","a\x00b")?
+ assert(w.as_str()=="OK\x00\x03a\x00b")
+ f=decode(w.as_str())?
+ assert(f.tag=="OK"&&f.body=="a\x00b")
+ empty=decode("NO\x00\x00")?
+ assert(empty.body=="")
+
+test "reject partial and trailing data":
+ data="OK\x00\x02go"
+ for i..data.len:
+  missing=false
+  _=decode(data[..i]) !short { missing=true } !_: { assert(false) }
+  assert(missing)
+ extra=false
+ _=decode("OK\x00\x01go") !trailing { extra=true } !_: { assert(false) }
+ assert(extra)
+
+test "payload length fits exactly in two bytes":
+ data=str.repeat("x",65536)
+ w=encode("OK",data.as_str()[..65535])?
+ f=decode(w.as_str())?
+ assert(f.body.len==65535)
+ oversized=false
+ _=encode("OK",data.as_str()) !large { oversized=true } !_: { assert(false) }
+ assert(oversized)
+
+test "tag must be two bytes":
+ invalid=false
+ _=encode("X","") !bad_tag { invalid=true } !_: { assert(false) }
+ assert(invalid)
+
+test "drain one frame to make space for the next":
+ storage byte[10]
+ dst byte[5]
+ r=Ring{data=storage[..]}
+ wire="OK\x00\x01aNO\x00\x01b"
+ used=r.write(wire)
+ assert(used==9&&r.write(wire[used..])==0)
+ assert(r.read_into(dst)?==5&&dst[..]==wire[..5])
+ assert(r.write(wire[used..])==1)
+ assert(r.read_into(dst)?==5&&dst[..]==wire[5..]&&r.len()==0)
+
+test "reject a frame that can never fit":
+ storage byte[8]
+ dst byte[8]
+ for n..5:
+  small=Ring{data=storage[..n]}
+  assert(small.write("OK\x00\x00")==(if n==0: 0 else: n-1))
+  assert((small.read_into(dst) !large: 42)?==42)
+ r=Ring{data=storage[..]}
+ assert(r.write("OK\x00\x04")==4)
+ assert((r.read_into(dst) !large: 42)?==42&&r.len()==4)
+
+test "retry a split header and payload across the end of the ring":
+ storage byte[9]
+ dst byte[8]
+ r=Ring{data=storage[..]}
+ assert(r.write("OK\x00\x02go")==6)
+ assert(r.read_into(dst)?==6)
+ assert(r.write("ID\x00")==3)
+ assert((r.read_into(dst) !short: 0)?==0&&r.len()==3)
+ assert(r.write("\x03ab")==3)
+ assert((r.read_into(dst) !short: 0)?==0&&r.len()==6)
+ assert(r.write("c")==1)
+ assert((r.read_into(dst[..6]) !space: 0)?==0&&r.len()==7)
+ n=r.read_into(dst)?
+ f=decode(dst[..n])?
+ assert(f.tag=="ID"&&f.body=="abc"&&r.len()==0)

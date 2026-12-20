@@ -43,6 +43,26 @@ CASES = [
     _check("folded", "const K=(1<<8)-1\nf() byte: K"),
     _check("folded_above", "const K=255+1\nf() byte: K", "err:E116"),
     _check("comparison", "const K=127\nf(x i8) bool: K==x && x==K"),
+    _check("neg_unsigned", """const P=1
+copy() byte: -P
+equal(x uint) bool: x== -P
+member(x uint) bool: -P in x
+mask(x uint) uint: x & -P""", "err:E116", min_count=4),
+    _check("neg_below", "const BIG=0x8000_0000_0000_0001\nf():\n n=-BIG", "err:E116"),
+    Case("const_neg_context", "arith", "run", "pass", """const P=1
+const N=-P
+const Z=0
+const M=0x8000_0000_0000_0000
+const U uint=1
+main():
+ x=-P
+ y=-N
+ z byte=-Z
+ low=-M
+ assert(x<0&&x==N&&N in -P)
+ assert(y==U&&z==0&&low==-9223372036854775808)
+ assert((-P as uint)==-U&&-U==0xffff_ffff_ffff_ffff)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _check("arithmetic", "const K=1\nf(x i8) i8: K+x\ng(x i8) i8: x+K"),
     _check("peer", "f() byte: palette.MAX", extra_files=(("palette.qq", "const MAX=255\n"),)),
     Case(

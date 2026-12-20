@@ -11,7 +11,7 @@ _usage():
  io.eprint("qq "); io.eprint(qq_version()); io.eprintln(" <cmd> [flags] [files...]   qq help <cmd>")
  io.eprintln("c=check --compact | t=test --fail-only | d=test --diff --fail-only")
  io.eprintln("s=sigs --no-deps --lines | m=map --summary | x=context --dense | v=verify --brief")
- io.eprintln("build | run | sym Name | refs Name | impact Name | std [mod] | find terms | explain E### | fmt | doc | audit | safety | cost | init | serve | lsp | version")
+ io.eprintln("build | run | sym Name | refs Name | impact Name | ownership Name | std [mod] | find terms | explain E### | fmt | doc | audit | safety | cost | init | serve | lsp | version")
  io.eprintln("get | add | rm | sync | tidy | list | pkg-verify | cache | info")
 
 main() int uses io alloc mem sync net:
@@ -40,7 +40,7 @@ main() int uses io alloc mem sync net:
  if cmd == "sym": return cmd_sym(2, n)
  if cmd=="find": return cmd_find(2,n)
  if cmd == "std": return refs.cmd_std(2, n)
- if cmd in "refs","impact": return refs.cmd_refs(2, n, cmd)
+ if cmd in "refs","impact","ownership": return refs.cmd_refs(2, n, cmd)
  if cmd in "context","x": return refs.cmd_context(2,n,cmd=="x")
  if cmd=="safety": return safety_report.run(2,n)
  if cmd=="cost": return safety_report.run(2,n,estimate=true)
@@ -96,13 +96,13 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif allow_out && a == "--emit-header": fl.emit_hdr = true
   elif allow_out && str.starts_with(a, "--emit-header="):
    if a.len <= 14 { _ = err_arg(sub, "--emit-header"); fl.target = "ERR"; return fl }
-   fl.emit_hdr = true; fl.hdr_out = a[14..a.len]
+   fl.emit_hdr = true; fl.hdr_out = a[14..]
   elif allow_out && a == "--header":
    if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
    i++; fl.emit_hdr = true; fl.hdr_out = os.argv(i)
   elif allow_out && str.starts_with(a, "--header="):
    if a.len <= 9 { _ = err_arg(sub, "--header"); fl.target = "ERR"; return fl }
-   fl.emit_hdr = true; fl.hdr_out = a[9..a.len]
+   fl.emit_hdr = true; fl.hdr_out = a[9..]
   elif is_test && a=="--affected":
    if fl.affected.len>0 || i+1>=n || os.argv(i+1).len==0 || str.starts_with(os.argv(i+1),"-"):
     io.eprintln("qq test: expected one symbol after --affected")
@@ -115,7 +115,7 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
    fl.release = true
    if !opt_exp: fl.opt = "3"
   elif str.starts_with(a, "-O") && a.len >= 3:
-   fl.opt = a[2..a.len]; opt_exp = true
+   fl.opt = a[2..]; opt_exp = true
   elif a == "--unchecked": fl.unchecked = true
   elif a == "--freestanding": fl.freestanding = true
   elif !is_test && a == "--stack-limit":
@@ -155,7 +155,7 @@ _compile_c(sp *Pool, c_src str, out str, opt str, shared bool) bool:
   base = c_hdr.path_base(out)
   if is_mac && base.len > 0 { av.push("-install_name"); av.push(join2(sp, "@rpath/", base)) }
   elif !is_mac && base.len > 0 && !str.contains(base, ","): av.push(join2(sp, "-Wl,-soname,", base))
- hdr = if c_src.len > 1024: c_src[0..1024] else: c_src
+ hdr = if c_src.len > 1024: c_src[..1024] else: c_src
  if str.contains(hdr, "#include <pthread.h>"): av.push("-pthread")
  av.push("-Wno-unused-label"); av.push("-Wno-unused-variable"); av.push("-Wno-unused-function")
  av.push("-Wno-incompatible-pointer-types"); av.push("-Wno-incompatible-pointer-types-discards-qualifiers")
@@ -222,7 +222,7 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
 _emit_web_bundle(sp *Pool, sm *tys.Sema, entry uint, release, unchecked bool, out, title str) int:
  use r = wasm_gen.emit_wasm_ex(sm, entry, release, false, unchecked, true)
  if !r.ok { io.eprint("qq: "); io.eprintln(r.err); return 1 }
- d = if out.len > 1 && out[out.len - 1] == '/': out[0..out.len - 1] else: out
+ d = if out.len > 1 && out[out.len - 1] == '/': out[..out.len - 1] else: out
  k = fs.path_kind(d)
  if k == fs.PK_MISSING { fs.mkdir_all(d) !_ { io.eprint("qq: mkdir failed: "); io.eprintln(d); return 1 } }
  elif k != fs.PK_DIR { io.eprint("qq: not a directory: "); io.eprintln(d); return 1 }

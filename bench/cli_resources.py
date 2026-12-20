@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Check the self-hosted CLI's outstanding allocation count on success and error exits."""
 import argparse
+import hashlib
 import json
 import os
 import subprocess
 import tempfile
 from pathlib import Path
+
+if __package__:
+    from .query_session import session
+else:
+    from query_session import session
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = "selfhost/src/main.qq"
@@ -74,6 +80,13 @@ test "reader": assert(read() == 3)
     for cmd in ("sym", "context"):
         err = run(cmd, "missing", "--json", "client.qq", cwd=tmp, code=1)
         assert json.loads(err) == {"ok": False, "err": "not found", "query": "missing"}
+    owned = run("ownership", "A.read", "--json", "client.qq", cwd=tmp)
+    assert json.loads(owned)["params"] == ["self"]
+    replies = run("serve", "client.qq", stdin="ownership A.read\nownership A.read\n", cwd=tmp)
+    assert replies == owned * 2
+    for name, reason in (("leaf", "ambiguous"), ("get", "generic")):
+        err = run("ownership", name, "--json", "client.qq", cwd=tmp, code=1)
+        assert reason in json.loads(err)["err"]
     args = ("impact", "lib.leaf", "--json", "client.qq")
     rows = json.loads(run(*args, cwd=tmp))
     assert len(rows) == 8 and [r["depth"] for r in rows] == [1, 1, 2, 2, 2, 3, 3, 4], rows
@@ -143,7 +156,18 @@ def check(qq, tmp):
         return r.stdout
 
     check_impact(run, tmp)
+    # Edit a root, reuse an unchanged dependency, then stop loading it altogether.
+    src = "import lib\nmain(): assert(lib.leaf(1)==2)\n"
+    entry = tmp / "rev.qq"
+    entry.write_text(src)
+    with session(cli, tmp, entry.name, expected_stderr=b"\nlive=0\n") as query:
+        assert query("c")["ok"]
+        for text in (src + "\n", "main(): return\n", src, "main(\n", src):
+            entry.write_text(text)
+            assert query("c")["ok"] == (text != "main(\n")
     check_cost(run, tmp)
+    files = ("client.qq", "lib.qq", "rev.qq")
+    assert run("fmt", *files, cwd=tmp) == "".join(run("fmt", f, cwd=tmp) for f in files)
     run("std", "--json")
     run("find", "Buf.push", "--json")
     run("find", "--json", code=2)
@@ -174,6 +198,11 @@ def check(qq, tmp):
     assert "lock_dup_pkg" in run("list", "--json", cwd=tmp, code=1)
     lock.write_text(pkg.replace('["beta"]', """[ 'beta', "g\\u0061mma", ]"""))
     assert "gamma" in run("list", "--json", cwd=tmp)
+    lock.write_text(pkg + r'version="1.0+\u6c34\U0001F642"' + "\n")
+    assert json.loads(run("list", "--json", cwd=tmp))[0]["ver"] == "1.0+水🙂"
+    for invalid in (r"\u0000", r"\uD800", r"\uDFFF", r"\U00110000", r"\u12G4"):
+        lock.write_text(pkg.replace("missing", invalid))
+        assert "bad_escape" in run("list", "--json", cwd=tmp, code=1)
     for deps in ('[beta]', '[, "beta"]', '["beta",,]', '["beta" "gamma"]', '["beta]'):
         lock.write_text(pkg.replace('["beta"]', deps))
         assert "lock_bad_deps" in run("list", "--json", cwd=tmp, code=1)
@@ -185,6 +214,23 @@ def check(qq, tmp):
     assert "idx_bad_deps" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
     index.write_text(version * 2)
     assert "idx_dup_ver" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
+
+    # Alternating lengths exercise buffer reuse in hashing, effect checks and signatures.
+    files = {"data.bin": b"\x00\xff", "empty": b"", "qq.toml": b'name="alpha"\nversion="0.1.0"\n',
+             "src/a.qq": b"inc(x uint) uint: x+1\n", "src/b.qq": b"//" + b"x"*8192 + b'\nsay() uses io: puts("hi")\n',
+             "src/c.qq": b"", "src/d.qq": b"struct Data: n uint\n"}
+    digest = hashlib.sha256(b"qq-tree-v1\n")
+    (tmp / "alpha/src").mkdir(parents=True)
+    for name, data in sorted(files.items()):
+        (tmp / "alpha" / name).write_bytes(data)
+        for piece in (name.encode(), data):
+            digest.update(len(piece).to_bytes(8, "little"))
+            digest.update(piece)
+    run("add", "alpha=path:alpha", "--json", cwd=tmp)
+    run("pkg-verify", "--json", cwd=tmp)
+    info = json.loads(run("info", "alpha", "--json", cwd=tmp))
+    assert info["sha256"] == digest.hexdigest() and info["uses"] == "io", info
+    assert info["sigs"] == ["a.inc(x uint) uint", "b.say() uses io", "struct d.Data{n uint}"], info
 
 
 if __name__ == "__main__":

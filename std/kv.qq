@@ -56,10 +56,6 @@ struct Db:
 
 _buf_from(s str) str.Buf uses alloc { b = str.buf_with_cap(s.len); b.push(s); b }
 
-_read_u32_le(data bytes, off uint) uint:
- if data.len < 4 || off > data.len - 4: return 0
- (data[off] as uint) | ((data[off + 1] as uint) << 8) | ((data[off + 2] as uint) << 16) | ((data[off + 3] as uint) << 24)
-
 _hash_key(k str) uint:
  h = (bytes.crc32(k) as uint) ^ (k.len * 0x9e37_79b9_7f4a_7c15)
  h = (h ^ (h >> 30)) * 0xbf58_476d_1ce4_e5b9
@@ -76,11 +72,11 @@ _encode_frame(b *str.Buf, op byte, k, v str) uses alloc:
   k.len as byte, (k.len >> 8) as byte, (k.len >> 16) as byte, (k.len >> 24) as byte,
   v.len as byte, (v.len >> 8) as byte, (v.len >> 16) as byte, (v.len >> 24) as byte
  ]
- b.push(hdr[..] as str); b.push(k); b.push(v)
+ b.push(hdr); b.push(k); b.push(v)
  end = b.len
  crc = if start <= end && end <= b.len: bytes.crc32_bytes(b[start..end]) as uint else: 0
  trl byte[4] = [crc as byte, (crc >> 8) as byte, (crc >> 16) as byte, (crc >> 24) as byte]
- b.push(trl[..] as str)
+ b.push(trl)
 
 Db._find_slot(k str, h uint) ?uint:
  n = buckets.len
@@ -207,13 +203,13 @@ _open_impl(path str, strict bool) Db!KvErr uses alloc io:
   if rem < _FRAME_OVERHEAD: break
   op = data[pos]
   if op != OP_PUT && op != OP_DEL: break
-  klen = _read_u32_le(data, pos + 1); vlen = _read_u32_le(data, pos + 5)
+  klen = bytes.read_u32_le(data, pos + 1); vlen = bytes.read_u32_le(data, pos + 5)
   if klen == 0 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN: break
   if op == OP_DEL && vlen != 0: break
   need = _FRAME_OVERHEAD + klen + vlen
   if need > rem: break
   body_end = pos + _HEADER_LEN + klen + vlen
-  want_crc = _read_u32_le(data, body_end)
+  want_crc = bytes.read_u32_le(data, body_end)
   got_crc = if pos <= body_end && body_end <= data.len: bytes.crc32_bytes(data[pos..body_end]) as uint else: want_crc ^ 1
   if got_crc != want_crc: break
   ks = pos + _HEADER_LEN; ke = ks + klen; ve = ke + vlen
@@ -270,7 +266,7 @@ Db.del(k str) bool!KvErr uses alloc io:
  _apply_del(k, wbuf.len)
 
 /// Atomically validates and appends all `(keys[i], vals[i])` pairs in a single WAL write.
-Db.put_batch(keys, vals []str)!KvErr uses alloc io:
+Db.put_batch(keys, vals const []str)!KvErr uses alloc io:
  if keys.len != vals.len: fail badkey
  if keys.len == 0: return
  total_need = 0
@@ -331,8 +327,7 @@ struct _TempFile: p str.Buf
 _TempFile.close() uses alloc io { if p.len > 0: _ = fs.remove(p.as_str()); p.close() }
 
 _test_path(tag str) _TempFile uses alloc io:
- b = str.buf_new()
- b.push("/tmp/qq_kv_test_"); b.push_u64(os.pid()); b.push_byte('_'); b.push(tag); b.push(".wal")
+ b = f"{os.temp_dir()}/qq_kv_test_{os.pid()}_{tag}.wal"
  _ = fs.remove(b.as_str())
  _TempFile{p = b}
 
@@ -366,9 +361,9 @@ test "kv wal put/get/del/batch/prefix/compact and crash recovery":
   // 2. Batch puts (overwrite + in-batch duplicate + mid-batch badkey atomicity) and sorted prefix scan.
   bk str[5] = ["u:charlie", "u:alice", "cfg:mode", "u:bob", "u:alice"]
   bv str[5] = ["3", "1", "fast", "2", "1-new"]
-  db2.put_batch(bk[..], bv[..])?; db2.put_batch(bk[..0], bv[..0])?
+  db2.put_batch(bk, bv)?; db2.put_batch(bk[..0], bv[..0])?
   bad_k str[2] = ["ok_should_rollback", ""]; bad_v str[2] = ["v", "v"]
-  got_bb = false; db2.put_batch(bad_k[..], bad_v[..]) !badkey { got_bb = true } !_ { assert(false) }
+  got_bb = false; db2.put_batch(bad_k, bad_v) !badkey { got_bb = true } !_ { assert(false) }
   assert(got_bb && !db2.has("ok_should_rollback"))
   assert(db2.len() == 7 && (db2.get("u:alice") ?? "") == "1-new" && (db2.get("cfg:mode") ?? "") == "fast")
   pfx = vec.new<str.Buf>(); db2.keys_with_prefix("u:", &pfx)
@@ -423,6 +418,6 @@ test "kv wal put/get/del/batch/prefix/compact and crash recovery":
   got_bk = false; de.put("", "v") !badkey { got_bk = true } !_ { assert(false) }; assert(got_bk)
   got_dk = false; _ = de.del("") !badkey { got_dk = true; false } !_ { assert(false); false }; assert(got_dk)
   m1 str[1] = ["a"]; m2 str[2] = ["1", "2"]
-  got_mm = false; de.put_batch(m1[..], m2[..]) !badkey { got_mm = true } !_ { assert(false) }; assert(got_mm)
+  got_mm = false; de.put_batch(m1, m2) !badkey { got_mm = true } !_ { assert(false) }; assert(got_mm)
   big_k = str.repeat("k", MAX_KEY_LEN + 1)
   got_tl = false; de.put(big_k.as_str(), "v") !toolarge { got_tl = true } !_ { assert(false) }; assert(got_tl)

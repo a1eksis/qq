@@ -97,8 +97,7 @@ impl Parser<'_> {
 
     /// Single precedence-climbing loop reusing `BinOp::prec()`.
     fn parse_bin(&mut self, min_prec: u8) -> ExprId {
-        let mut lhs = self.parse_cast();
-        let mut steps = 0;
+        let (mut lhs, mut steps) = (self.parse_cast(), 0);
         loop {
             if min_prec <= 3 && self.eat(&TokKind::In) {
                 if !self.step_chain(&mut steps) { break; }
@@ -109,17 +108,18 @@ impl Parser<'_> {
             if !self.step_chain(&mut steps) { break; }
             self.bump();
             let start = self.arena.get_expr(lhs).1;
-            if op.is_cmp() {
-                let (mut vals, mut ops) = (vec![lhs, self.parse_bin(4)], vec![op]);
-                while let Some(next_op) = self.peek_binop() && next_op.is_cmp() {
-                    self.bump(); ops.push(next_op); vals.push(self.parse_bin(4));
+            let rhs = self.parse_bin(op.prec() + 1);
+            let node = if !op.is_cmp() {
+                Expr::Binary { op, lhs, rhs }
+            } else if let Some(next) = self.peek_binop() && next.is_cmp() {
+                self.bump();
+                let (mut vals, mut ops) = (vec![lhs, rhs, self.parse_bin(4)], vec![op, next]);
+                while let Some(next) = self.peek_binop() && next.is_cmp() {
+                    self.bump(); ops.push(next); vals.push(self.parse_bin(4));
                 }
-                let node = if ops.len() == 1 { self.comparison(op, lhs, vals[1], start) } else { Expr::ChainedCmp { vals, ops } };
-                lhs = self.expr(node, start);
-            } else {
-                let rhs = self.parse_bin(op.prec() + 1);
-                lhs = self.expr(Expr::Binary { op, lhs, rhs }, start);
-            }
+                Expr::ChainedCmp { vals, ops }
+            } else { self.comparison(op, lhs, rhs, start) };
+            lhs = self.expr(node, start);
         }
         self.depth -= steps;
         lhs

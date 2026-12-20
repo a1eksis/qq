@@ -1,0 +1,524 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve & Validate Release Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate Cargo.toml, selfhost version, and tag
+        id: ver
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          cargo = Path("Cargo.toml").read_text(encoding="utf-8")
+          m_cargo = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
+          assert m_cargo, "failed to parse version from Cargo.toml"
+          ver = m_cargo.group(1)
+
+          aux = Path("selfhost/src/cli_aux.qq").read_text(encoding="utf-8")
+          m_sh = re.search(r'qq_version\(\)\s+str:\s*"([^"]+)"', aux)
+          assert m_sh, "failed to parse qq_version() from selfhost/src/cli_aux.qq"
+          sh_ver = m_sh.group(1)
+          assert ver == sh_ver, f"version mismatch: Cargo.toml={ver!r} vs selfhost={sh_ver!r}"
+
+          want_tag = f"v{ver}"
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref.startswith("refs/tags/v"):
+              assert ref_name == want_tag, f"tag {ref_name!r} does not match Cargo.toml version {want_tag!r}"
+              tag = ref_name
+          else:
+              tag = want_tag
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={ver}\n")
+              fh.write(f"tag={tag}\n")
+          print(f"Release version={ver} tag={tag} (ref={ref})")
+          PY
+
+  build-macos:
+    name: Build macOS ARM64 & Cross-Compile Windows x64 Bundles
+    runs-on: macos-15
+    needs: meta
+    timeout-minutes: 30
+    env:
+      REL_TAG: ${{ needs.meta.outputs.tag }}
+      REL_VER: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable + clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Core Rust checks, Stage 0 build, and 8/8 DDC bootstrap
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --bin qqc --bin qq
+          cargo test
+          ./selfhost/bootstrap.sh --install
+
+      - name: Cross-compile & structurally validate direct native binaries (ci_cross.py)
+        run: QQ_STD=std python3 bench/ci_cross.py --build --qq ./bin/qq --out ci-bins
+
+      - name: Stage & pack aarch64-macos tarball
+        run: |
+          set -euo pipefail
+          PKG="qq-${REL_TAG}-aarch64-macos"
+          STAGE="$(mktemp -d)/${PKG}"
+          mkdir -p "$STAGE/bin" "$STAGE/std" "$STAGE/scripts" "$STAGE/skills/qq" dist
+          cp bin/qq bin/qq-a64 "$STAGE/bin/"
+          chmod 755 "$STAGE/bin/qq" "$STAGE/bin/qq-a64"
+          (cd std && find . -type f -name '*.qq' | while IFS= read -r rel; do
+            mkdir -p "$STAGE/std/$(dirname -- "$rel")"
+            cp "$rel" "$STAGE/std/$rel"
+          done)
+          cp scripts/install.sh "$STAGE/scripts/install.sh"
+          chmod 755 "$STAGE/scripts/install.sh"
+          cp ai.txt llms.txt STABILITY.md SPEC.md LICENSE "$STAGE/"
+          cp skills/qq/SKILL.md "$STAGE/skills/qq/SKILL.md"
+          tar -C "$(dirname -- "$STAGE")" -czf "dist/${PKG}.tar.gz" "$PKG"
+          rm -rf "$(dirname -- "$STAGE")"
+
+      - name: Clean-directory install gate (aarch64-macos)
+        run: |
+          set -euo pipefail
+          PKG="qq-${REL_TAG}-aarch64-macos"
+          EXT_DIR="$(mktemp -d)"
+          TMP_PRE="$(mktemp -d)/qq-prefix"
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$EXT_DIR" "$(dirname -- "$TMP_PRE")" "$WORK_DIR"' EXIT
+          tar -xzf "dist/${PKG}.tar.gz" -C "$EXT_DIR"
+          (
+            unset QQ_STD
+            cd "$EXT_DIR/$PKG"
+            sh ./scripts/install.sh --prefix "$TMP_PRE"
+            sh ./scripts/install.sh --prefix "$TMP_PRE" --check
+          )
+          cat > "$WORK_DIR/hello.qq" <<'EOF'
+          import std/math
+
+          main() uses io:
+           assert(math.sqrt(4.0) == 2.0)
+           puts("hello from qq")
+          EOF
+          (
+            unset QQ_STD
+            cd "$WORK_DIR"
+            got_ver="$("$TMP_PRE/bin/qq" --version)"
+            test "$got_ver" = "qq ${REL_VER}"
+            got_a64="$("$TMP_PRE/bin/qq-a64" --version)"
+            test "$got_a64" = "qq ${REL_VER}"
+            out="$("$TMP_PRE/bin/qq" run "$WORK_DIR/hello.qq")"
+            test "$out" = "hello from qq"
+          )
+          echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
+
+      - name: Cross-compile, validate & pack x86_64-windows bundle
+        run: |
+          set -euo pipefail
+          PKG="qq-${REL_TAG}-x86_64-windows"
+          STAGE_ROOT="$(mktemp -d)"
+          STAGE="${STAGE_ROOT}/${PKG}"
+          mkdir -p "$STAGE/bin" "$STAGE/std" "$STAGE/skills/qq" dist
+          QQ_STD=std ./bin/qq build -t x86_64-windows --release selfhost/src/main.qq -o "$STAGE/bin/qq.exe"
+          python3 bench/validate_bins.py --pe-x64 "$STAGE/bin/qq.exe"
+          (cd std && find . -type f -name '*.qq' | while IFS= read -r rel; do
+            mkdir -p "$STAGE/std/$(dirname -- "$rel")"
+            cp "$rel" "$STAGE/std/$rel"
+          done)
+          cp ai.txt llms.txt STABILITY.md SPEC.md LICENSE "$STAGE/"
+          cp skills/qq/SKILL.md "$STAGE/skills/qq/SKILL.md"
+          python3 - "$STAGE_ROOT" "$PKG" "dist/${PKG}.zip" <<'PY'
+          import os, sys, zipfile
+          from pathlib import Path
+
+          stage_root = Path(sys.argv[1])
+          pkg = sys.argv[2]
+          out_zip = Path(sys.argv[3])
+          base = stage_root / pkg
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(base.rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.relative_to(stage_root).as_posix())
+          print(f"Packed {out_zip} ({out_zip.stat().st_size:,} B)")
+          PY
+          rm -rf "$STAGE_ROOT"
+
+      - name: Upload macOS ARM64 release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-aarch64-macos
+          path: dist/qq-*-aarch64-macos.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload Windows x64 release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64-windows
+          path: dist/qq-*-x86_64-windows.zip
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload cross-compiled CI binaries for Windows verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-bins
+          path: ci-bins/
+          retention-days: 1
+          if-no-files-found: error
+
+  verify-windows:
+    name: Verify Windows x64 Release Bundle & Cross Binaries
+    runs-on: windows-latest
+    needs: [meta, build-macos]
+    timeout-minutes: 15
+    env:
+      REL_TAG: ${{ needs.meta.outputs.tag }}
+      REL_VER: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download cross-compiled CI binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-bins
+          path: ci-bins
+
+      - name: Verify cross-compiled Windows PE32+ binaries (ci_cross.py)
+        run: python bench/ci_cross.py --verify-windows --dir ci-bins/win-x64
+
+      - name: Download Windows x64 release archive
+        uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64-windows
+          path: dist
+
+      - name: Clean-directory smoke test (x86_64-windows)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, subprocess, tempfile, zipfile
+          from pathlib import Path
+
+          tag = os.environ["REL_TAG"]
+          ver = os.environ["REL_VER"]
+          pkg = f"qq-{tag}-x86_64-windows"
+          zip_path = Path("dist") / f"{pkg}.zip"
+          assert zip_path.is_file(), f"missing {zip_path}"
+
+          with tempfile.TemporaryDirectory(prefix="qq_rel_win_") as td:
+              root = Path(td)
+              ext = root / "ext"
+              work = root / "work"
+              ext.mkdir()
+              work.mkdir()
+              with zipfile.ZipFile(zip_path) as zf:
+                  zf.extractall(ext)
+              bundle = ext / pkg
+              for req in (
+                  "bin/qq.exe", "std/math.qq", "ai.txt", "llms.txt",
+                  "STABILITY.md", "SPEC.md", "skills/qq/SKILL.md", "LICENSE",
+              ):
+                  assert (bundle / req).is_file(), f"missing {req} in bundle"
+
+              qq_exe = bundle / "bin" / "qq.exe"
+              env_no_std = {k: v for k, v in os.environ.items() if k != "QQ_STD"}
+              r_ver = subprocess.run([str(qq_exe), "--version"], env=env_no_std, capture_output=True, text=True, check=True)
+              assert r_ver.stdout.strip() == f"qq {ver}", f"bad --version: {r_ver.stdout!r}"
+
+              hello_qq = work / "hello.qq"
+              hello_exe = work / "hello.exe"
+              hello_qq.write_text(
+                  'import std/math\n\nmain() uses io:\n assert(math.sqrt(4.0) == 2.0)\n puts("hello from qq")\n',
+                  encoding="utf-8",
+              )
+              env_std = dict(env_no_std, QQ_STD=str(bundle / "std"))
+              subprocess.run(
+                  [str(qq_exe), "build", "-t", "x86_64-windows", "--release", str(hello_qq), "-o", str(hello_exe)],
+                  cwd=work, env=env_std, check=True,
+              )
+              r_run = subprocess.run([str(hello_exe)], cwd=work, capture_output=True, text=True, check=True)
+              assert r_run.stdout.strip() == "hello from qq", f"bad output: {r_run.stdout!r}"
+          print(f"OK: clean-directory Windows x64 bundle smoke test passed for {pkg}.zip")
+          PY
+
+  build-linux-x64:
+    name: Build & Verify Linux x64 Bundle
+    runs-on: ubuntu-latest
+    needs: meta
+    timeout-minutes: 25
+    env:
+      REL_TAG: ${{ needs.meta.outputs.tag }}
+      REL_VER: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure clang is installed
+        run: |
+          command -v clang >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y clang)
+          clang --version
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Core Rust tests, Stage 1-3 C11 fixed point, and .so check
+        run: |
+          set -euo pipefail
+          cargo build --release --bin qqc --bin qq
+          cargo test
+          QQ_STD=std ./target/release/qqc build -t native -O2 selfhost/src/main.qq -o /tmp/s1
+          QQ_STD=std /tmp/s1 build -t c11 selfhost/src/main.qq -o /tmp/s2.c
+          QQ_STD=std /tmp/s1 build -t native -O2 selfhost/src/main.qq -o /tmp/s2
+          QQ_STD=std /tmp/s2 build -t c11 selfhost/src/main.qq -o /tmp/s3.c
+          cmp /tmp/s2.c /tmp/s3.c
+          QQ_STD=std python3 bench/ci_cross.py --verify-so --qq /tmp/s2
+
+      - name: Stage & pack x86_64-linux tarball
+        run: |
+          set -euo pipefail
+          PKG="qq-${REL_TAG}-x86_64-linux"
+          STAGE="$(mktemp -d)/${PKG}"
+          mkdir -p "$STAGE/bin" "$STAGE/std" "$STAGE/scripts" "$STAGE/skills/qq" dist
+          cp /tmp/s2 "$STAGE/bin/qq"
+          chmod 755 "$STAGE/bin/qq"
+          (cd std && find . -type f -name '*.qq' | while IFS= read -r rel; do
+            mkdir -p "$STAGE/std/$(dirname -- "$rel")"
+            cp "$rel" "$STAGE/std/$rel"
+          done)
+          cp scripts/install.sh "$STAGE/scripts/install.sh"
+          chmod 755 "$STAGE/scripts/install.sh"
+          cp ai.txt llms.txt STABILITY.md SPEC.md LICENSE "$STAGE/"
+          cp skills/qq/SKILL.md "$STAGE/skills/qq/SKILL.md"
+          tar -C "$(dirname -- "$STAGE")" -czf "dist/${PKG}.tar.gz" "$PKG"
+          rm -rf "$(dirname -- "$STAGE")"
+
+      - name: Clean-directory install gate (x86_64-linux)
+        run: |
+          set -euo pipefail
+          PKG="qq-${REL_TAG}-x86_64-linux"
+          EXT_DIR="$(mktemp -d)"
+          TMP_PRE="$(mktemp -d)/qq-prefix"
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$EXT_DIR" "$(dirname -- "$TMP_PRE")" "$WORK_DIR"' EXIT
+          tar -xzf "dist/${PKG}.tar.gz" -C "$EXT_DIR"
+          (
+            unset QQ_STD
+            cd "$EXT_DIR/$PKG"
+            sh ./scripts/install.sh --prefix "$TMP_PRE"
+            sh ./scripts/install.sh --prefix "$TMP_PRE" --check
+          )
+          cat > "$WORK_DIR/hello.qq" <<'EOF'
+          import std/math
+
+          main() uses io:
+           assert(math.sqrt(4.0) == 2.0)
+           puts("hello from qq")
+          EOF
+          (
+            unset QQ_STD
+            cd "$WORK_DIR"
+            got_ver="$("$TMP_PRE/bin/qq" --version)"
+            test "$got_ver" = "qq ${REL_VER}"
+            out_nat="$("$TMP_PRE/bin/qq" run -t native "$WORK_DIR/hello.qq")"
+            test "$out_nat" = "hello from qq"
+            out_int="$("$TMP_PRE/bin/qq" run -t interp "$WORK_DIR/hello.qq")"
+            test "$out_int" = "hello from qq"
+            "$TMP_PRE/bin/qq" build -t x86_64-linux --release "$WORK_DIR/hello.qq" -o "$WORK_DIR/hello_elf"
+            out_elf="$("$WORK_DIR/hello_elf")"
+            test "$out_elf" = "hello from qq"
+          )
+          echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
+
+      - name: Upload Linux x64 release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64-linux
+          path: dist/qq-*-x86_64-linux.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  build-linux-arm64:
+    name: Build & Verify Linux ARM64 Bundle
+    runs-on: ubuntu-24.04-arm
+    needs: meta
+    timeout-minutes: 25
+    env:
+      REL_TAG: ${{ needs.meta.outputs.tag }}
+      REL_VER: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure clang is installed
+        run: |
+          command -v clang >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y clang)
+          clang --version
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 C11 fixed point & .so check
+        run: |
+          set -euo pipefail
+          cargo build --release --bin qqc
+          QQ_STD=std ./target/release/qqc build -t native -O2 selfhost/src/main.qq -o /tmp/s1
+          QQ_STD=std /tmp/s1 build -t c11 selfhost/src/main.qq -o /tmp/s2.c
+          QQ_STD=std /tmp/s1 build -t native -O2 selfhost/src/main.qq -o /tmp/s2
+          QQ_STD=std /tmp/s2 build -t c11 selfhost/src/main.qq -o /tmp/s3.c
+          cmp /tmp/s2.c /tmp/s3.c
+          QQ_STD=std python3 bench/ci_cross.py --verify-so --qq /tmp/s2
+
+      - name: Stage & pack aarch64-linux tarball
+        run: |
+          set -euo pipefail
+          PKG="qq-${REL_TAG}-aarch64-linux"
+          STAGE="$(mktemp -d)/${PKG}"
+          mkdir -p "$STAGE/bin" "$STAGE/std" "$STAGE/scripts" "$STAGE/skills/qq" dist
+          cp /tmp/s2 "$STAGE/bin/qq"
+          chmod 755 "$STAGE/bin/qq"
+          (cd std && find . -type f -name '*.qq' | while IFS= read -r rel; do
+            mkdir -p "$STAGE/std/$(dirname -- "$rel")"
+            cp "$rel" "$STAGE/std/$rel"
+          done)
+          cp scripts/install.sh "$STAGE/scripts/install.sh"
+          chmod 755 "$STAGE/scripts/install.sh"
+          cp ai.txt llms.txt STABILITY.md SPEC.md LICENSE "$STAGE/"
+          cp skills/qq/SKILL.md "$STAGE/skills/qq/SKILL.md"
+          tar -C "$(dirname -- "$STAGE")" -czf "dist/${PKG}.tar.gz" "$PKG"
+          rm -rf "$(dirname -- "$STAGE")"
+
+      - name: Clean-directory install gate (aarch64-linux)
+        run: |
+          set -euo pipefail
+          PKG="qq-${REL_TAG}-aarch64-linux"
+          EXT_DIR="$(mktemp -d)"
+          TMP_PRE="$(mktemp -d)/qq-prefix"
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$EXT_DIR" "$(dirname -- "$TMP_PRE")" "$WORK_DIR"' EXIT
+          tar -xzf "dist/${PKG}.tar.gz" -C "$EXT_DIR"
+          (
+            unset QQ_STD
+            cd "$EXT_DIR/$PKG"
+            sh ./scripts/install.sh --prefix "$TMP_PRE"
+            sh ./scripts/install.sh --prefix "$TMP_PRE" --check
+          )
+          cat > "$WORK_DIR/hello.qq" <<'EOF'
+          import std/math
+
+          main() uses io:
+           assert(math.sqrt(4.0) == 2.0)
+           puts("hello from qq")
+          EOF
+          (
+            unset QQ_STD
+            cd "$WORK_DIR"
+            got_ver="$("$TMP_PRE/bin/qq" --version)"
+            test "$got_ver" = "qq ${REL_VER}"
+            out_nat="$("$TMP_PRE/bin/qq" run -t native "$WORK_DIR/hello.qq")"
+            test "$out_nat" = "hello from qq"
+            out_int="$("$TMP_PRE/bin/qq" run -t interp "$WORK_DIR/hello.qq")"
+            test "$out_int" = "hello from qq"
+            "$TMP_PRE/bin/qq" build -t aarch64-linux --release "$WORK_DIR/hello.qq" -o "$WORK_DIR/hello_elf"
+            out_elf="$("$WORK_DIR/hello_elf")"
+            test "$out_elf" = "hello from qq"
+          )
+          echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
+
+      - name: Upload Linux ARM64 release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-aarch64-linux
+          path: dist/qq-*-aarch64-linux.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [meta, build-macos, verify-windows, build-linux-x64, build-linux-arm64]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          cargo = Path("Cargo.toml").read_text(encoding="utf-8")
+          ver = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M).group(1)
+          want = f"v{ver}"
+          got = os.environ["GITHUB_REF_NAME"]
+          assert got == want, f"tag mismatch: {got!r} != {want!r}"
+          print(f"Verified tag {got} == Cargo.toml v{ver}")
+          PY
+
+      - name: Download all verified release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          count="$(ls -1 qq-* | wc -l | tr -d ' ')"
+          test "$count" -eq 4
+          ls -lh qq-*
+          LC_ALL=C sha256sum qq-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-assets/qq-* \
+            release-assets/SHA256SUMS.txt \
+            --title "qq ${GITHUB_REF_NAME}" \
+            --generate-notes

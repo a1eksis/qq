@@ -1,0 +1,69 @@
+"""Comparison uses value semantics for scalars and byte views, never aggregate addresses."""
+
+from . import ALL_RT_INTERP_PROFILES, Case
+
+
+def _reject(name, hint, count, code):
+    return Case("operands_" + name, "arith", "check", "err:E116", code,
+                min_count=count, must_contain=(hint,), selfhost_strict=True)
+
+
+CASES = [
+    _reject("records", "cannot compare aggregates", 5, """struct S: x,y uint
+same() bool { a=S{1,2}; b=S{1,2}; a==b }
+fresh() bool: S{1,2}!=S{1,2}
+mixed() bool: S{1,2}==1
+chain(a,b,c S) bool: a<b<c
+"""),
+    _reject("indirect", "cannot compare aggregates", 2, """iface I: get() uint
+objects(a,b I) bool: a==b
+closures(a,b Fn() uint) bool: a!=b
+"""),
+    _reject("containers", "cannot compare aggregates", 5, """arrays() bool: [1,2]==[1,2]
+mixed() bool: [1,2]==1
+pair() bool: (1,2)==1
+named(a,b (uint,uint)) bool: a!=b
+member(a,b byte[2]) bool: a in b
+"""),
+    _reject("tagged", "cannot compare aggregates", 3, """enum E:
+ A
+ B(x uint)
+mixed() bool: E.B(1)==1
+values(a,b E) bool: a==b
+unit(a E) bool: a in E.A
+"""),
+    _reject("pointers", "compatible scalar", 5, """address(x uint) bool: &x==1
+reverse(p *uint) bool: 1!=p
+element(p *uint,q *byte) bool: p==q
+chain(p *uint) bool: p==p==1
+member(p *uint) bool: p in p,1
+"""),
+    _reject("offsets", "pointer offset", 2, """struct Off: n uint
+record(p *byte,d Off) uses mem: _=p+d
+flag(p *byte) uses mem: _=p-true
+"""),
+    _reject("subtraction", "cannot subtract a pointer from a non-pointer", 1, """reverse(p *byte) uses mem: _=1-p
+"""),
+    _reject("scalars", "compatible scalar", 5, """enum A: first last
+enum B: first last
+distinct() bool: A.first==B.first
+number() bool: A.first==0
+flag() bool: true in 1
+skip(): return
+empty() bool: skip()==skip()
+callback(f fn(uint) uint) bool: f==0
+"""),
+    Case("operands_values", "arith", "run", "pass", """enum State: off on
+struct S: x,y uint
+step(n uint) uint: n+1
+main():
+ x=1; y=1; p=&x; q const *uint=p
+ assert(p==q && p!=&y && (q in &y,p))
+ s=State.on
+ assert(State.off!=s && State.off<=s<=State.on && (s in State.off,State.on))
+ cb fn(uint) uint=step
+ assert(cb==step && (true in false,true))
+ opt ?S=S{1,2}
+ assert(opt!=none && none!=opt)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+]

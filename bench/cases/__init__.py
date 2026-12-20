@@ -47,21 +47,25 @@ class Case:
 
 
 def build_cases() -> list[Case]:
-    from . import spatial, arithmetic, evaluation, constants, reflection, builtins, limits, types, effects
+    from . import composition, operands
+    from . import spatial, arithmetic, comparison, evaluation, constants, reflection, builtins, limits, types, effects
     from . import modules, declarations, initialization, moves, defer, escapes
-    from . import aliasing, slices, invalidation, views, fields, guards, mutability, indirect
-    from . import cleanup_alias, iteration, transfer, projection, store_alias
+    from . import aliasing, slices, splits, invalidation, views, fields, guards, mutability, indirect
+    from . import cleanup_alias, iteration, transfer, projection, store_alias, cursor
     from . import closures, destruction, replacement, replace, implicit, pending, discard, wire
 
     return [
         *spatial.CASES,
         *arithmetic.CASES,
+        *comparison.CASES,
+        *operands.CASES,
         *evaluation.CASES,
         *constants.CASES,
         *reflection.CASES,
         *builtins.CASES,
         *limits.CASES,
         *types.CASES,
+        *composition.CASES,
         *effects.CASES,
         *modules.CASES,
         *declarations.CASES,
@@ -71,10 +75,12 @@ def build_cases() -> list[Case]:
         *escapes.CASES,
         *aliasing.CASES,
         *slices.CASES,
+        *splits.CASES,
         *iteration.CASES,
         *transfer.CASES,
         *projection.CASES,
         *store_alias.CASES,
+        *cursor.CASES,
         *cleanup_alias.CASES,
         *invalidation.CASES,
         *views.CASES,

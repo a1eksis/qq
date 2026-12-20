@@ -12,7 +12,7 @@ python3 bench/cli_resources.py
 python3 bench/find.py --qqc target/release/qqc
 python3 bench/safety_report.py --qqc target/release/qqc
 python3 bench/test_roots.py --wasm
-QQ_STD=std ./bin/qq d -t wasm32 examples/iteration.qq
+QQ_STD=std ./bin/qq d -t wasm32 tests/qq/iteration.qq
 python3 bench/fix_edits.py --stage0 target/release/qqc
 python3 bench/safety_matrix.py --both --strict -j 1
 python3 bench/diff_fuzz.py --batches 1 --jobs 1

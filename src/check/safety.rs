@@ -1,4 +1,5 @@
 pub(super) mod closure_flow;
+pub(super) mod cursor;
 pub(super) mod lambda_flow;
 mod loops;
 mod store;
@@ -153,9 +154,7 @@ impl Checker<'_> {
                 self.safety_expr(arena, id, sum, sc, st, Dest::Read);
                 match self.expr_res.get(&id) {
                     Some(ExprRes::Local(n)) => {
-                        if !sc.auto.pointees.is_empty() && let Some(v) = sc.lookup(n) {
-                            sc.auto.pointees.remove(&v);
-                        }
+                        if let Some(v) = sc.lookup(n) { self.take_local_address(sc, v, self.expr_ty[id.0 as usize]); }
                         true
                     }
                     Some(ExprRes::WithField(wn, ..)) => sc.with_roots.get(wn).is_some_and(|w| w.is_local_esc),

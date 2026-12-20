@@ -1,0 +1,110 @@
+/// Pure-qq 0-trust Numeric & 2D Geometry Shared Library (`-t dylib --emit-header`).
+/// Demonstrates building a standalone C11/C++11/ctypes library with NO `main()`:
+///   qq build -t dylib --release --emit-header examples/dylib_math.qq
+/// Showcases POD structs (`Vec2`, `BBox`), read-only `const []f64` slices (`dot_product`,
+/// `l2_norm` via hardware IEEE-754 `math.sqrt`), in-place mutable slices (`scale_all`, `axpy`),
+/// `str` FNV-1a checksum (`ascii_checksum`), and inline `test` blocks with 0 `trust`.
+
+import std/math
+
+/// 2D double-precision point or vector (C-ABI POD).
+struct Vec2:
+ x, y f64
+
+/// Axis-aligned 2D bounding box (C-ABI POD, nested struct).
+struct BBox:
+ min, max Vec2
+
+/// Returns the vector sum `a + b`.
+vec2_add(a, b Vec2) Vec2:
+ Vec2{x=a.x + b.x y=a.y + b.y}
+
+/// Returns Euclidean distance between `a` and `b`.
+vec2_dist(a, b Vec2) f64:
+ dx = b.x - a.x
+ dy = b.y - a.y
+ math.sqrt(dx * dx + dy * dy)
+
+/// Returns the area of bounding box `b` (`0.0` if inverted or empty).
+bbox_area(b BBox) f64:
+ w = b.max.x - b.min.x
+ h = b.max.y - b.min.y
+ if w <= 0.0 || h <= 0.0: 0.0 else: w * h
+
+/// Computes the tight axis-aligned bounding box of `pts` (`0` box if empty).
+bbox_from_points(pts const []Vec2) BBox:
+ if pts.len == 0: return BBox{min=Vec2{} max=Vec2{}}
+ lo = pts[0]
+ hi = pts[0]
+ for i in 1..pts.len:
+  p = pts[i]
+  if p.x < lo.x: lo.x = p.x
+  if p.y < lo.y: lo.y = p.y
+  if p.x > hi.x: hi.x = p.x
+  if p.y > hi.y: hi.y = p.y
+ BBox{min=lo max=hi}
+
+/// Computes the inner product over the shared prefix of `a` and `b`.
+dot_product(a, b const []f64) f64:
+ n = if a.len < b.len: a.len else: b.len
+ acc = 0.0
+ for i..n: acc += a[i] * b[i]
+ acc
+
+/// Computes the Euclidean L2 norm `sqrt(sum(x_i^2))` using hardware IEEE-754 `math.sqrt`.
+l2_norm(xs const []f64) f64:
+ acc = 0.0
+ for v in xs: acc += v * v
+ math.sqrt(acc)
+
+/// Multiplies every element of `xs` in place by `factor`.
+scale_all(xs []f64, factor f64):
+ for i..xs.len: xs[i] *= factor
+
+/// Computes in-place BLAS-style `y[i] += alpha * x[i]` over the shared prefix.
+axpy(y []f64, x const []f64, alpha f64):
+ n = if y.len < x.len: y.len else: x.len
+ for i..n: y[i] += alpha * x[i]
+
+/// Computes a deterministic 64-bit FNV-1a checksum over string `s`.
+ascii_checksum(s str) uint:
+ h uint = 0xcbf2_9ce4_8422_2325
+ for b in s:
+  h ^= b as uint
+  h *= 0x0000_0100_0000_01b3
+ h
+
+test "dylib_math vectors, bounding boxes, and geometry":
+ a = Vec2{x=1.5 y=-2.0}
+ b = Vec2{x=4.5 y=2.0}
+ s = vec2_add(a, b)
+ assert(s.x == 6.0 && s.y == 0.0)
+ assert(math.abs_f(vec2_dist(a, b) - 5.0) < 1e-12)
+ pts Vec2[4] = [
+  Vec2{x=2.0 y=5.0},
+  Vec2{x=-1.0 y=3.0},
+  Vec2{x=4.0 y=-2.0},
+  Vec2{x=1.0 y=1.0},
+ ]
+ box = bbox_from_points(pts[..])
+ assert(box.min.x == -1.0 && box.min.y == -2.0 && box.max.x == 4.0 && box.max.y == 5.0)
+ assert(math.abs_f(bbox_area(box) - 35.0) < 1e-12)
+ empty = bbox_from_points(pts[..0])
+ assert(bbox_area(empty) == 0.0)
+ inv = BBox{min=Vec2{x=5.0 y=5.0} max=Vec2{x=1.0 y=2.0}}
+ assert(bbox_area(inv) == 0.0)
+
+test "dylib_math slices, l2_norm, scale_all, axpy, and ascii_checksum":
+ u f64[3] = [3.0, 4.0, 0.0]
+ v f64[3] = [2.0, -1.0, 5.0]
+ assert(math.abs_f(dot_product(u[..], v[..]) - 2.0) < 1e-12)
+ assert(math.abs_f(dot_product(u[..2], v[..]) - 2.0) < 1e-12)
+ assert(math.abs_f(l2_norm(u[..]) - 5.0) < 1e-12)
+ assert(l2_norm(u[..0]) == 0.0)
+ scale_all(u[..], 2.5)
+ assert(math.abs_f(u[0] - 7.5) < 1e-12 && math.abs_f(u[1] - 10.0) < 1e-12)
+ axpy(u[..], v[..], -0.5)
+ assert(math.abs_f(u[0] - 6.5) < 1e-12 && math.abs_f(u[1] - 10.5) < 1e-12 && math.abs_f(u[2] + 2.5) < 1e-12)
+ // Standard 64-bit FNV-1a test vectors: "" and "foobar".
+ assert(ascii_checksum("") == 0xcbf2_9ce4_8422_2325)
+ assert(ascii_checksum("foobar") == 0x8594_4171_f739_67e8)

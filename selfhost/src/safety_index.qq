@@ -25,6 +25,15 @@ index_conflict(sc *SCtx,v,field uint) bool:
 // The pointer copied by a loop can update its pointee without writing the incoming slice.
 struct IterRoot: root, copy uint
 
+// A write through a scalar offset still uses the original local pointer.
+offset_local(sm *Sema,id,via uint) uint:
+ if via==NO: return NO
+ e=&sm.ctx.exprs[id]
+ if e.kind!=EK_BINARY || (e.a!=BO_ADD && e.a!=BO_SUB): return NO
+ a=sm.einfo[e.b]
+ if a.rk!=RK_LOCAL || a.ty!=via || !sm.is_ptr(via) || !sm.is_int(sm.einfo[e.c].ty): return NO
+ if sm.tys[sm.tys[via].a].kind in K_INT,K_BOOL,K_FLOAT: a.r1 else: NO
+
 copied_ptr(sm *Sema, ty uint) bool:
  if ty == NO || !sm.is_ptr(ty): return false
  base = ty
@@ -41,39 +50,6 @@ iter_conflict(sc *SCtx,root,via uint) bool:
  for e in sc.iter_own:
   if e.root==root && (via==NO || e.copy!=via): return true
  false
-
-struct _Bound: n uint, local bool
-struct _Span: root uint, lo,hi _Bound
-
-_bound(sm *Sema,id,omitted uint,pair bool) ?_Bound:
- if id==NO: return _Bound{omitted false}
- ei=sm.einfo[id]; e=sm.ctx.exprs[id]
- if ei.ty!=T_U64: return none
- if e.kind==EK_INT: return _Bound{e.ival false}
- if e.kind==EK_IDENT:
-  if ei.rk==RK_CONST: return _Bound{ei.r1 false}
-  if pair && ei.rk==RK_LOCAL: return _Bound{ei.r1 true}
- none
-
-_at_most(a,b _Bound) bool:
- if a.local || b.local: return a.local && b.local && a.n==b.n
- a.n<=b.n
-
-// Two direct, side-effect-free slices keep the descriptor and split point fixed.
-_slice_bounds(sm *Sema,id uint,pair bool) ?_Span:
- e=sm.ctx.exprs[id]
- if e.kind!=EK_SLICE: return none
- base=sm.einfo[e.a]
- if base.rk!=RK_LOCAL || base.ty==NO: return none
- t=sm.tys[base.ty]
- if t.kind!=K_ARRAY && !(pair && (t.kind in K_SLICE,K_BYTES)): return none
- if t.kind!=K_BYTES && !(sm.tys[t.a].kind in K_INT,K_FLOAT,K_BOOL): return none
- n=if t.kind==K_ARRAY: t.b else: 0xffff_ffff_ffff_ffff
- lo=_bound(sm,e.b,0,pair) else return none
- hi=_bound(sm,e.c,n,pair) else return none
- if (!lo.local && lo.n>n) || (!hi.local && hi.n>n): return none
- if !lo.local && !hi.local && lo.n>hi.n: return none
- _Span{base.r1 lo hi}
 
 // A slice of an inline array stays in that field. Stored views can point across fields.
 struct _FieldArg: root,slot uint, view bool
@@ -107,11 +83,12 @@ sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
  if no_escape:
   if a=_inline_arg(sc,lhs):
    if b=_inline_arg(sc,rhs): return (a.view || b.view) && a.root==b.root && a.slot!=b.slot
- if ctx.exprs[lhs].kind==EK_SLICE:
-  if !no_escape: return false
-  x=_slice_bounds(sm,lhs,ex.ival==2) else return false
-  y=_slice_bounds(sm,rhs,ex.ival==2) else return false
-  return x.root==y.root && (_at_most(x.hi,y.lo) || _at_most(y.hi,x.lo))
+ if no_escape && (ctx.exprs[lhs].kind==EK_SLICE || sc.splits.named.len>0):
+  // Only explicit arguments can change a bound. Defaults are appended constants.
+  n=ex.ival
+  while n>0 && ctx.cargs[ex.d+n-1].is_def: n--
+  if n==3 && sm.fns[f].par_n==3 && safety_split.three_slices(sc,ex.d): return true
+  if safety_split.disjoint(sc,lhs,rhs,n==2): return true
  a=sm.einfo[lhs]; b=sm.einfo[rhs]
  if a.rk!=RK_LOCAL || b.rk!=RK_LOCAL || a.ty==NO || b.ty==NO || !sm.is_ptr(a.ty) || !sm.is_ptr(b.ty): return false
  // Distinct inline addresses need not imply distinct stored pointers.

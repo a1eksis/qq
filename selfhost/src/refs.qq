@@ -41,7 +41,7 @@ _rw_pat(w *RW, p_s, p_n, ln, col uint) uses alloc:
   pt = w.ctx.pats[p_s + i]
   if pt.kind != PK_VAR: continue
   if pt.s == w.q_name && (w.q_qual.len == 0 || w.q_is_type): _add_hit(w, w.cur_fi, ln, col)
-  elif w.q_qual.len > 0 && pt.s.len == w.q_qual.len + 1 + w.q_name.len && pt.s[w.q_qual.len] == '.' && pt.s[0..w.q_qual.len] == w.q_qual && pt.s[w.q_qual.len + 1..pt.s.len] == w.q_name:
+  elif w.q_qual.len > 0 && pt.s.len == w.q_qual.len + 1 + w.q_name.len && pt.s[w.q_qual.len] == '.' && pt.s[..w.q_qual.len] == w.q_qual && pt.s[w.q_qual.len + 1..pt.s.len] == w.q_name:
    _add_hit(w, w.cur_fi, ln, col)
 
 _rw_if(w *RW, id, d uint) uses alloc:
@@ -315,8 +315,8 @@ cmd_std(st, n uint) int uses io alloc mem:
  if sdir.len == 0 { io.eprintln("qq std: std/ directory not found (set QQ_STD)"); return 1 }
  if mod_arg.len > 0:
   sub = mod_arg
-  if str.starts_with(sub, "std/"): sub = sub[4..sub.len]
-  if str.ends_with(sub, ".qq"): sub = sub[0..sub.len - 3]
+  if str.starts_with(sub, "std/"): sub = sub[4..]
+  if str.ends_with(sub, ".qq"): sub = sub[..sub.len - 3]
   if sub.len == 0 || !pkg_cache.is_safe_rel_path(sub) { io.eprint("qq std: invalid module: "); io.eprintln(mod_arg); return 2 }
   fp = join2(&sp, pkg_cache.join_raw(&sp, sdir, sub), ".qq")
   if fs.path_kind(fp) != fs.PK_FILE { io.eprint("qq std: module not found: "); io.eprintln(mod_arg); return 1 }
@@ -340,24 +340,30 @@ scan_std(sp *Pool,sdir str,as_json bool,terms const *Vec<str>) int uses io alloc
  io.print(sb.as_str())
  0
 
-/// Shared arguments for direct references and transitive impact.
+/// Parse symbol queries and share project loading and diagnostics.
 cmd_refs(st, n uint, cmd str) int uses io alloc mem:
- transitive = cmd == "impact"; tests = false
+ transitive = cmd == "impact"; own = cmd == "ownership"; tests = false; bad = false
  cnt_only = false; as_json = false; query = ""; files = vec.new<str>()
  for i in st..n:
   a = os.argv(i)
-  if a == "--count": cnt_only = true
+  if !own && a == "--count": cnt_only = true
   elif transitive && a == "--tests": tests = true
   elif a == "--json": as_json = true
-  elif str.starts_with(a, "-"): return err_flag(cmd, a)
+  elif str.starts_with(a, "-"):
+   if !own: return err_flag(cmd,a)
+   bad=true
   elif query.len == 0: query = a
   else: files.push(a)
+ if own && (bad || query.len==0):
+  if as_json: _=query_error(query,ownership.USAGE,true)
+  else: io.eprintln(ownership.USAGE)
+  return 2
  if query.len == 0 { io.eprintln(if transitive: "usage: qq impact <Name> [--tests] [--count] [--json] [files...]" else: "usage: qq refs <Name> [--count] [--json] [files...]"); return 2 }
  fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
- ctx.quiet = transitive && as_json
+ ctx.quiet = (transitive || own) && as_json
  lrc = _load_cli(&fsp, &files, &ctx)
- if transitive:
-  if lrc == 0: lrc = impact.run(&ctx, query, cnt_only, as_json, tests)
+ if transitive || own:
+  if lrc == 0: lrc = if own: ownership.run(&ctx,query,as_json) else: impact.run(&ctx,query,cnt_only,as_json,tests)
   if as_json && ctx.errs > 0:
    out = str.buf_new()
    autofix.check_json(&ctx, true, 0, "", "", &out); io.print(out.as_str())

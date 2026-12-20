@@ -55,8 +55,9 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  need_args = rt_bit(used, RT_ARGS_LEN) || rt_bit(used, RT_ARG)
  need_env = rt_bit(used, RT_GETENV)
  need_heap = need_path || need_cstr || need_env || rt_bit(used, RT_RUN_PROC)
- need_alloc = need_args || need_heap || rt_bit(used, RT_ALLOC) || rt_bit(used, RT_REALLOC)
- need_free = need_heap || rt_bit(used, RT_FREE) || rt_bit(used, RT_POLL)
+ need_sync_new = rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
+ need_alloc = need_args || need_heap || need_sync_new || rt_bit(used, RT_ALLOC) || rt_bit(used, RT_REALLOC)
+ need_free = need_heap || rt_bit(used, RT_FREE) || rt_bit(used, RT_POLL) || rt_bit(used, RT_MU_FREE) || rt_bit(used, RT_CV_FREE) || rt_bit(used, RT_TH_SPAWN)
  need_fmt = rt_bit(used, RT_PRINT_U) || rt_bit(used, RT_PRINT_I)
  // Reserve cleanup before emitting the failure path, ahead of socket thunks.
  for id in RT_TCP_LISTEN..(RT_POLL + 1):
@@ -114,6 +115,19 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  if rt_bit(used, RT_STR_EQ): rpos[RT_STR_EQ] = emit_str_eq(a, true)
  if rt_bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a, bc)
  if rt_bit(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(a, ro, true)
+ if need_sync_new:
+  sn = _emit_sync_new(a, alloc_pos)
+  if rt_bit(used, RT_MU_NEW): rpos[RT_MU_NEW] = sn
+  if rt_bit(used, RT_CV_NEW): rpos[RT_CV_NEW] = sn
+ if rt_bit(used, RT_MU_FREE): rpos[RT_MU_FREE] = free_pos
+ if rt_bit(used, RT_CV_FREE): rpos[RT_CV_FREE] = free_pos
+ if rt_bit(used, RT_MU_LOCK): rpos[RT_MU_LOCK] = _emit_k32_ptr1(a, imps, "AcquireSRWLockExclusive")
+ if rt_bit(used, RT_MU_UNLOCK): rpos[RT_MU_UNLOCK] = _emit_k32_ptr1(a, imps, "ReleaseSRWLockExclusive")
+ if rt_bit(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_cv_wait(a, imps)
+ if rt_bit(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_k32_ptr1(a, imps, "WakeConditionVariable")
+ if rt_bit(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_k32_ptr1(a, imps, "WakeAllConditionVariable")
+ if rt_bit(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, imps, free_pos)
+ if rt_bit(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a, imps)
  for id in 1..x64_asm.RT_COUNT:
   if rt_bit(used, id) && rpos[id] == ast.NO: return rt_err(rpos, "x86_64-windows does not support requested runtime op")
  used_sz = if need_env: env_off + 8 else: env_off
@@ -326,4 +340,84 @@ _emit_rename(a *Asm, imps *Vec<str>, cstr_pos, free_pos uint) uint:
  a.mov_rr(RCX, RDI); a.mov_rr(RDX, RBX); a.mov_ri64(R8, 1); k32(a, imps, "MoveFileExA"); _bool_status(a, RSI)
  a.mov_rr(RCX, RDI); a.call_pos(free_pos); a.mov_rr(RCX, RBX); a.call_pos(free_pos)
  a.mov_rr(RAX, RSI); epilog(a, 3, RBX, RSI, RDI)
+ p
+
+/// Zero-initialized 16B allocation for Win32 `SRWLOCK` / `CONDITION_VARIABLE`.
+_emit_sync_new(a *Asm, alloc_pos uint) uint:
+ p = prolog(a, 0, 0, 0, 0, 32)
+ a.mov_ri64(RCX, 16); a.call_pos(alloc_pos)
+ a.xor32(RCX, RCX); a.store(RAX, 0, RCX, 8); a.store(RAX, 8, RCX, 8)
+ epilog(a, 0, 0, 0, 0)
+ p
+
+/// Forward non-null handle pointer in `RCX` to a 1-arg `kernel32.dll` void sync API.
+_emit_k32_ptr1(a *Asm, imps *Vec<str>, nm str) uint:
+ p = a.pos()
+ a.test_(RCX, RCX); j_null = a.jcc_rel32(CC_E)
+ _= prolog(a, 0, 0, 0, 0, 32)
+ k32(a, imps, nm)
+ epilog(a, 0, 0, 0, 0)
+ a.patch_here(j_null); a.ret_()
+ p
+
+/// `cond_wait(cv, mu)` -> `SleepConditionVariableSRW(cv, mu, INFINITE, 0)`.
+_emit_cv_wait(a *Asm, imps *Vec<str>) uint:
+ p = a.pos()
+ a.test_(RCX, RCX); j_n0 = a.jcc_rel32(CC_E)
+ a.test_(RDX, RDX); j_n1 = a.jcc_rel32(CC_E)
+ _= prolog(a, 0, 0, 0, 0, 32)
+ a.mov_ri64(R8, 0xffffffff); a.xor32(R9, R9)
+ k32(a, imps, "SleepConditionVariableSRW")
+ epilog(a, 0, 0, 0, 0)
+ a.patch_here(j_n0); a.patch_here(j_n1); a.ret_()
+ p
+
+/// `thread_spawn(fn_ptr, arg) -> HANDLE`: heap-packs `{fn_ptr, arg}`, launches Win32 `CreateThread`
+/// at a `LPTHREAD_START_ROUTINE` trampoline that unpacks, frees the thunk, calls `fn_ptr(arg)`, and
+/// returns `0` (`DWORD`). Returns `0` on null `fn_ptr`, OOM, or `CreateThread` failure.
+_emit_th_spawn(a *Asm, imps *Vec<str>, free_pos uint) uint:
+ tramp = prolog(a, 2, RBX, RSI, 0, 32)
+ a.load(RBX, RCX, 0, 8); a.load(RSI, RCX, 8, 8)
+ a.call_pos(free_pos)
+ a.mov_rr(RCX, RSI); a.call_r(RBX)
+ a.xor32(RAX, RAX)
+ epilog(a, 2, RBX, RSI, 0)
+
+ p = prolog(a, 3, RBX, RSI, RDI, 48)
+ a.test_(RCX, RCX); j_nfn = a.jcc_rel32(CC_E)
+ a.mov_rr(RBX, RCX); a.mov_rr(RSI, RDX)
+ k32(a, imps, "GetProcessHeap")
+ a.test_(RAX, RAX); j_nh = a.jcc_rel32(CC_E)
+ a.mov_rr(RCX, RAX); a.xor32(RDX, RDX); a.mov_ri64(R8, 16)
+ k32(a, imps, "HeapAlloc")
+ a.test_(RAX, RAX); j_na = a.jcc_rel32(CC_E)
+ a.mov_rr(RDI, RAX)
+ a.store(RDI, 0, RBX, 8); a.store(RDI, 8, RSI, 8)
+ a.xor32(RAX, RAX)
+ a.store(RSP, 32, RAX, 8); a.store(RSP, 40, RAX, 8)
+ a.xor32(RCX, RCX); a.xor32(RDX, RDX)
+ lr = a.lea_rip(R8); _= a.patch_rel32(lr, tramp)
+ a.mov_rr(R9, RDI)
+ k32(a, imps, "CreateThread")
+ a.test_(RAX, RAX); j_ok = a.jcc_rel32(CC_NE)
+ a.mov_rr(RCX, RDI); a.call_pos(free_pos)
+ a.patch_here(j_nfn); a.patch_here(j_nh); a.patch_here(j_na)
+ a.xor32(RAX, RAX)
+ a.patch_here(j_ok)
+ epilog(a, 3, RBX, RSI, RDI)
+ p
+
+/// `thread_join(handle) -> int`: `WaitForSingleObject(handle, INFINITE)` then `CloseHandle(handle)`.
+_emit_th_join(a *Asm, imps *Vec<str>) uint:
+ p = a.pos()
+ a.test_(RCX, RCX); j_null = a.jcc_rel32(CC_E)
+ _= prolog(a, 1, RBX, 0, 0, 32)
+ a.mov_rr(RBX, RCX); a.mov_ri64(RDX, 0xffffffff)
+ k32(a, imps, "WaitForSingleObject")
+ a.mov_rr32(RAX, RAX); a.test_(RAX, RAX); j_wf = a.jcc_rel32(CC_NE)
+ a.mov_rr(RCX, RBX); k32(a, imps, "CloseHandle")
+ _bool_status(a, RAX); j_ok = a.jmp_rel32()
+ a.patch_here(j_wf); a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_ok); epilog(a, 1, RBX, 0, 0)
+ a.patch_here(j_null); a.mov_ri64(RAX, U64_MAX); a.ret_()
  p

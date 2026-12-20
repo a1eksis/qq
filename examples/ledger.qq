@@ -1,0 +1,161 @@
+/// Pure-qq 0-trust Double-Entry Financial Ledger CLI Showcase (`v0.8` stdlib).
+/// Unites `std/decimal` (128-bit exact currency + `Round.HalfEven`), `std/uuid`
+/// (RFC 9562 v7 IDs via `V7Clock` + `parse`/`write_into`), `std/bufio` (zero-alloc
+/// `reader_str` + `read_line_into`), `std/collections` (`StrSet` + `Deque`),
+/// `const []T`, `f"..."` direct views, and M3b automatic deterministic destruction
+/// (0 `trust`, 0 `uses mem`, 0 `use`, 0 manual `.close()`).
+
+import std/bufio
+import std/collections
+import std/decimal
+import std/io
+import std/str
+import std/uuid
+import std/vec
+
+type LedgerErr = badrec | badacct | badamt | baduuid | overflow | read | toolong | rand
+
+const SAMPLE_JOURNAL = "# tx_uuid|debit|credit|amount|memo\n018f22e2-79b0-7001-8000-000000000001|cash|revenue|1000.00|invoice-101\n018f22e2-79b0-7002-8000-000000000002|cash|revenue|0.10|micro-a\n018f22e2-79b0-7003-8000-000000000003|cash|revenue|0.20|micro-b\n018f22e2-79b0-7004-8000-000000000004|payroll|cash|325.45|biweekly\n018f22e2-79b0-7005-8000-000000000005|fees|cash|19.99|gateway\n018f22e2-79b0-7006-8000-000000000006|cash|revenue|250.00|retainer\n"
+
+/// Bounded-ring audit trail record (pure POD for `collections.Deque`).
+struct AuditEntry:
+ tx_id uuid.Uuid
+ debit_idx, credit_idx uint
+ amount decimal.Decimal
+
+/// Parsed and balanced ledger summary (pure POD return value).
+struct LedgerSummary:
+ posted, active_accts, audit_len uint
+ total_volume, net_cash, fee_provision decimal.Decimal
+ first_tx, last_tx uuid.Uuid
+
+_find_acct(chart const []str, name str) ?uint:
+ for i..chart.len:
+  if chart[i] == name: return i
+ none
+
+_fmt_money(d decimal.Decimal) str.Buf uses alloc:
+ b = str.buf_with_cap(32)
+ _ = d.write_fixed_into(&b, 2, decimal.Round.HalfEven)
+ b
+
+_fmt_uuid(u uuid.Uuid) str.Buf uses alloc:
+ b = str.buf_with_cap(36)
+ u.write_into(&b)
+ b
+
+_money_eq(d decimal.Decimal, want str) bool uses alloc { b = _fmt_money(d); b.as_str() == want }
+_uuid_eq(u uuid.Uuid, want str) bool uses alloc { b = _fmt_uuid(u); b.as_str() == want }
+
+/// Reuses a line buffer to parse pipe-delimited entries, validates exact
+/// double-entry conservation (`sum(balances) == 0.00`), tracks active accounts in
+/// `StrSet`, and maintains a bounded `Deque` audit ring buffer of the latest `audit_cap`
+/// postings plus a `Round.HalfEven` fee provision at `fee_rate`.
+process_journal(journal str, chart const []str, fee_rate decimal.Decimal, audit_cap uint, out_bal *vec.Vec<decimal.Decimal>) LedgerSummary!LedgerErr uses alloc io:
+ out_bal.clear()
+ for _..chart.len: out_bal.push(decimal.zero())
+ active = collections.str_set()
+ audit = collections.deque_new<AuditEntry>()
+ r = bufio.reader_str(journal)
+ line = str.buf_with_cap(128)
+ posted = 0
+ volume = decimal.zero()
+ first_tx = uuid.nil()
+ last_tx = uuid.nil()
+ while true:
+  line.clear()
+  if !r.read_line_into(&line)?: break
+  s = str.trim(line.as_str())
+  if s.len == 0 || s[0] == '#': continue
+  parts = str.split_byte(s, '|')
+  if parts.len < 4: fail badrec
+  tx = uuid.parse(parts[0]) else fail baduuid
+  if tx.version() != 7 || tx.variant() != uuid.VAR_RFC: fail baduuid
+  if posted > 0 && last_tx.cmp(tx) >= 0: fail baduuid
+  di = _find_acct(chart, parts[1]) else fail badacct
+  ci = _find_acct(chart, parts[2]) else fail badacct
+  if di == ci: fail badacct
+  amt = decimal.parse(parts[3]) else fail badamt
+  if amt.is_neg(): fail badamt
+  amt = amt.rescale(2, decimal.Round.HalfEven) else fail overflow
+  if amt.is_zero(): fail badamt
+  out_bal[di] = out_bal[di].add(amt) else fail overflow
+  out_bal[ci] = out_bal[ci].sub(amt) else fail overflow
+  volume = volume.add(amt) else fail overflow
+  _ = active.add(chart[di])
+  _ = active.add(chart[ci])
+  if audit_cap > 0:
+   if audit.len() >= audit_cap: _ = audit.pop_front()
+   audit.push_back(AuditEntry{tx_id=tx debit_idx=di credit_idx=ci amount=amt})
+  if posted == 0: first_tx = tx
+  last_tx = tx
+  posted++
+ // Verify exact double-entry conservation: sum of all account balances must equal 0.
+ check = decimal.zero()
+ for i..out_bal.len: check = check.add(out_bal[i]) else fail overflow
+ assert(check.is_zero())
+ // Compute exact banker's-rounded (HalfEven) fee reserve on gross volume.
+ raw_fee = volume.mul(fee_rate) else fail overflow
+ fee_prov = raw_fee.rescale(2, decimal.Round.HalfEven) else fail overflow
+ // Stamp strictly monotonic closing audit IDs via RFC 9562 V7Clock and verify parse round-trip.
+ clk = uuid.v7_clock()
+ close_a = clk.next_at(1_714_000_000_000)?
+ close_b = clk.next_at(1_714_000_000_000)?
+ assert(close_a.version() == 7 && close_b.version() == 7 && close_a.cmp(close_b) < 0)
+ cb = _fmt_uuid(close_b)
+ assert((uuid.parse(cb.as_str()) ?? uuid.nil()).eq(close_b))
+ cash_bal = if out_bal.len > 0: out_bal[0] else: decimal.zero()
+ LedgerSummary{
+  posted=posted active_accts=active.len() audit_len=audit.len()
+  total_volume=volume net_cash=cash_bal fee_provision=fee_prov
+  first_tx=first_tx last_tx=last_tx
+ }
+
+test "ledger double-entry conservation, exact decimal math, and HalfEven rounding":
+ chart str[5] = ["cash", "revenue", "payroll", "fees", "escrow"]
+ rate = decimal.parse("0.025") else trap()
+ bals = vec.new<decimal.Decimal>()
+ sm = process_journal(SAMPLE_JOURNAL, chart[..], rate, 3, &bals)?
+ assert(sm.posted == 6 && sm.active_accts == 4 && sm.audit_len == 3)
+ // 1000.00 + 0.10 + 0.20 + 250.00 - 325.45 - 19.99 == 904.86 (zero float drift!).
+ assert(_money_eq(sm.net_cash, "904.86") && _money_eq(bals[1], "-1250.30"))
+ assert(_money_eq(bals[2], "325.45") && _money_eq(bals[3], "19.99") && bals[4].is_zero())
+ // Gross volume = 1595.74; 1595.74 * 0.025 = 39.8935 -> HalfEven 39.89.
+ assert(_money_eq(sm.total_volume, "1595.74") && _money_eq(sm.fee_provision, "39.89"))
+ // Exact HalfEven banker's tie checks on cents: 0.005 -> 0.00, 0.015 -> 0.02, 0.025 -> 0.02.
+ t0 = (decimal.parse("0.005") else trap()).rescale(2, decimal.Round.HalfEven) else trap()
+ t1 = (decimal.parse("0.015") else trap()).rescale(2, decimal.Round.HalfEven) else trap()
+ t2 = (decimal.parse("0.025") else trap()).rescale(2, decimal.Round.HalfEven) else trap()
+ assert(_money_eq(t0, "0.00") && _money_eq(t1, "0.02") && _money_eq(t2, "0.02"))
+ assert(_uuid_eq(sm.first_tx, "018f22e2-79b0-7001-8000-000000000001") && _uuid_eq(sm.last_tx, "018f22e2-79b0-7006-8000-000000000006"))
+
+test "ledger rejects malformed records, unknown accounts, and non-monotonic v7 IDs":
+ chart str[2] = ["cash", "revenue"]
+ rate = decimal.parse("0.01") else trap()
+ bals = vec.new<decimal.Decimal>()
+ bad_acct = false
+ _ = process_journal("018f22e2-79b0-7001-8000-000000000001|bogus|cash|1.00|x\n", chart[..], rate, 2, &bals) !badacct: bad_acct = true !_: trap()
+ assert(bad_acct)
+ tiny = false
+ _ = process_journal("018f22e2-79b0-7001-8000-000000000001|cash|revenue|0.005", chart[..], rate, 2, &bals) !badamt: tiny = true !_: trap()
+ assert(tiny && bals[0].is_zero() && bals[1].is_zero())
+ bad_order = false
+ _ = process_journal("018f22e2-79b0-7002-8000-000000000002|cash|revenue|1.00|a\n018f22e2-79b0-7001-8000-000000000001|cash|revenue|1.00|b\n", chart[..], rate, 2, &bals) !baduuid: bad_order = true !_: trap()
+ assert(bad_order)
+ // Deterministic UUIDv7 factory round-trip check.
+ det = uuid.v7_at(0x018f_22e2_79b0, 0x0007, 0x0000_0000_0000_0042)
+ assert(_uuid_eq(det, "018f22e2-79b0-7007-8000-000000000042"))
+
+main() uses alloc io:
+ chart str[5] = ["cash", "revenue", "payroll", "fees", "escrow"]
+ rate = decimal.parse("0.025") else return
+ bals = vec.new<decimal.Decimal>()
+ sm = process_journal(SAMPLE_JOURNAL, chart[..], rate, 4, &bals) !_: { io.eprintln("ledger: processing failed"); return }
+ vol = _fmt_money(sm.total_volume)
+ cash = _fmt_money(sm.net_cash)
+ fee = _fmt_money(sm.fee_provision)
+ ftx = _fmt_uuid(sm.first_tx)
+ ltx = _fmt_uuid(sm.last_tx)
+ io.println(f"ledger posted={sm.posted} active_accounts={sm.active_accts} audit_window={sm.audit_len}")
+ io.println(f"totals volume={vol.as_str()} net_cash={cash.as_str()} fee_half_even={fee.as_str()}")
+ io.println(f"range {ftx.as_str()} .. {ltx.as_str()}")

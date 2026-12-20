@@ -1,0 +1,203 @@
+//! A byte view can outlive a cursor advance. Keep the original owner and
+//! every transitive borrow, and exempt only the receiver's scalar writes.
+use super::*;
+use super::super::fstr::may_exit;
+
+// Disjoint from zero-based field slots, tagged parameter rows and whole values.
+pub(in super::super) const VIEW: usize = usize::MAX / 2;
+pub(in super::super) const ADVANCE: usize = VIEW - 1;
+
+impl Checker<'_> {
+    fn byte_view(&self, id: ExprId) -> bool {
+        self.is_ty(id, |t| matches!(t, Ty::Str)
+            || matches!(t, Ty::Slice { is_const: true, inner } if *inner == self.types.u8_))
+    }
+
+    fn number(&self, id: ExprId) -> bool {
+        self.is_ty(id, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. }))
+    }
+
+    fn counter(&self, a: &Arena, id: ExprId) -> bool {
+        self.number(id) && (self.direct_self_field(a, id) || matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))))
+    }
+
+    fn direct_self_field(&self, a: &Arena, id: ExprId) -> bool {
+        match self.expr_res.get(&id) {
+            Some(ExprRes::SelfField(..)) => true,
+            Some(ExprRes::FieldAccess(..)) if let Expr::Field { base, .. } = a.get_expr(id).0 =>
+                matches!(self.expr_res.get(base), Some(ExprRes::Local(n)) if n == "self"),
+            _ => false,
+        }
+    }
+
+    fn cursor_base(a: &Arena, mut id: ExprId) -> Option<ExprId> {
+        while let Expr::Slice { base, start, end } = *a.get_expr(id).0 {
+            if start.is_some_and(|i| may_exit(a, i)) || end.is_some_and(|i| may_exit(a, i)) { return None; }
+            id = base;
+        }
+        Some(id)
+    }
+
+    // Follow a single projection, including a read through a standard Buf.
+    fn byte_source(&self, a: &Arena, mut id: ExprId) -> bool {
+        if !self.byte_view(id) { return false; }
+        if let Expr::Cast { inner, .. } = *a.get_expr(id).0 { id = inner; }
+        let Some(id) = Self::cursor_base(a, id) else { return false };
+        if self.byte_view(id) && self.direct_self_field(a, id) { return true; }
+        matches!(a.get_expr(id).0, Expr::Call { args, .. } if args.is_empty())
+            && matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { recv, func })
+                if self.direct_self_field(a, *recv) && self.scalar_storage(*recv)
+                    && self.vec_buf_elem(self.expr_ty[recv.0 as usize]).is_some_and(|v| v.2 == self.types.u8_)
+                    && matches!(self.fns[func.0 as usize].name.as_str(), "as_str" | "as_slice"))
+    }
+
+    // Require a straight-line return with at most one binding of the returned
+    // value. Control flow and side effects in other expressions lose this proof.
+    fn byte_return(&self, a: &Arena, fid: FnId) -> bool {
+        let Some((f, _, req, ens, body)) = self.fn_bodies.get(fid.0 as usize) else { return false };
+        let sig = &self.fns[fid.0 as usize];
+        if *f != fid || !req.is_empty() || !ens.is_empty() || sig.has_trust || sig.has_arena_trust
+            || sig.declared_effects.0 & Effects::MEM.0 != 0 { return false; }
+        let Some((&last, prefix)) = body.split_last() else { return false };
+        let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *a.get_stmt(last).0 else { return false };
+        let mut init = None;
+        for &sid in prefix {
+            if let Some(value) = self.local_init(a, sid, ret) {
+                if init.replace(value).is_some() { return false; }
+                continue;
+            }
+            match *a.get_stmt(sid).0 {
+                Stmt::Guard { cond, action: GuardAction::Fail(_) } if !may_exit(a, cond) => {}
+                Stmt::IncDec { target, .. } if self.counter(a, target) => {}
+                Stmt::Assign { target, value, .. } if self.counter(a, target) && !may_exit(a, value) => {}
+                Stmt::DeclVar { value: Some(v), .. } if self.number(v) && !may_exit(a, v) => {}
+                _ => return false,
+            }
+        }
+        self.byte_source(a, init.unwrap_or(ret))
+    }
+
+    pub(in super::super) fn cursor_view(&self, a: &Arena, id: ExprId, root: VarId, sc: &SCtx) -> bool {
+        if !self.byte_view(id) { return false; }
+        // A propagating call binds a view on its success path only.
+        let id = match a.get_expr(id).0 {
+            Expr::Try(inner) => *inner,
+            Expr::Catch { inner, arms, .. } if arms.iter().all(|arm| self.block_exits(a, &arm.body, false)) => *inner,
+            _ => id,
+        };
+        if sc.self_vid == Some(root) { return self.byte_source(a, id); }
+        let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&id) else { return false };
+        matches!(self.expr_res.get(&recv), Some(ExprRes::Local(n)) if sc.lookup(n) == Some(root))
+            && self.is_ty(recv, |t| matches!(t, Ty::Struct(_))) && self.byte_return(a, func)
+    }
+
+    // A local cursor may pass through one caller-owned slice. Keep its owner edges.
+    pub(in super::super) fn input_view(&self, a: &Arena, sum: &SafetySummaries, st: &State, recv: ExprId, fid: FnId, v: VarId) -> bool {
+        let i = fid.0 as usize;
+        if sum.fn_ret_borrows[i] != 1 || sum.fn_ret_arena[i] != 0 || !st.param_alias.contains(&v)
+            || st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v) || st.retained.contains(&v)
+            || st.arena_borrows.contains_key(&v) || st.glob_alias.contains_key(&v)
+            || !self.is_local_expr(recv) || sum.is_owning_expr(&self.types, &self.expr_ty, recv) { return false; }
+        let Some(origins) = st.borrows.get(&v) else { return false };
+        if origins.is_empty() || origins.iter().any(|o| o & (SLICE_PARAM | ROW_TABLE) != SLICE_PARAM) { return false; }
+        let ty = self.expr_ty[recv.0 as usize];
+        if ty == NO_TY { return false; }
+        let Ty::Struct(sid) = *self.types.get(ty) else { return false };
+        let mut view = false;
+        for f in &self.types.structs[sid.0 as usize].fields {
+            if f.ty == NO_TY { return false; }
+            match self.types.get(f.ty) {
+                Ty::Bool | Ty::Int { .. } | Ty::Float { .. } => {}
+                Ty::Slice { is_const: true, inner } if !view && *inner == self.types.u8_ => view = true,
+                _ => return false,
+            }
+        }
+        view && self.byte_return(a, fid)
+    }
+
+    pub(in super::super) fn cursor_write(&self, a: &Arena, id: ExprId, key: u32, sum: &SafetySummaries) -> bool {
+        let call = ExprId(key ^ (1 << 30));
+        if call == id {
+            if !self.number(id) { return false; }
+            return self.direct_self_field(a, id) || matches!(a.get_expr(id).0, Expr::Field { base, .. }
+                if matches!(self.expr_res.get(base), Some(ExprRes::Local(_))) && self.is_ty(*base, |t| matches!(t, Ty::Struct(_))));
+        }
+        matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) && self.is_ty(id, |t| matches!(t, Ty::Struct(_)))
+            && matches!(self.expr_res.get(&call), Some(ExprRes::MethodCall { recv, func }) if *recv == id && sum.scalar_receiver(*func))
+    }
+
+    pub(in super::super) fn classify_receivers(&self, arena: &Arena, sum: &mut SafetySummaries) {
+        for (fid, _, reqs, ens, body) in &self.fn_bodies {
+            let i = fid.0 as usize;
+            if sum.fn_mutates_param[i] != 1 || body.is_empty() { continue; }
+            let f = &self.fns[i];
+            let Some(sid) = f.recv else { continue };
+            if !reqs.is_empty() || !ens.is_empty() || f.declared_effects.0 & Effects::MEM.0 != 0 { continue; }
+            if f.has_trust || f.has_arena_trust || !sum.fn_stores_arg[i].is_empty()
+                || sum.fn_closes_arg[i] | sum.fn_stores_global[i] | sum.fn_arena_mut[i] | sum.fn_backing_mut[i] != 0 { continue; }
+            // A scalar in a raw descriptor can be part of its storage metadata.
+            if self.types.structs[sid.0 as usize].fields.iter().any(|v| v.ty == NO_TY || matches!(self.types.get(v.ty), Ty::Error | Ty::Ptr { .. })) { continue; }
+            if self.scalar_block(arena, sum, body) { sum.receiver_write[i] = ReceiverWrite::Scalar; }
+        }
+    }
+
+    fn scalar_target(&self, a: &Arena, sum: &SafetySummaries, id: ExprId) -> bool {
+        if !self.is_ty(id, |t| !matches!(t, Ty::Error)) || sum.is_owning_expr(&self.types, &self.expr_ty, id) { return false; }
+        if matches!(self.expr_res.get(&id), Some(ExprRes::Local(n)) if n != "self") { return true; }
+        self.number(id) && self.direct_self_field(a, id)
+    }
+
+    // Calls need a separate proof. Check bounds and every decoder argument.
+    fn scalar_read(&self, a: &Arena, sum: &SafetySummaries, mut id: ExprId) -> bool {
+        if !self.is_ty(id, |t| !matches!(t, Ty::Error)) || sum.is_owning_expr(&self.types, &self.expr_ty, id) { return false; }
+        if let Expr::Try(call) = *a.get_expr(id).0 { id = call; }
+        if let Expr::Cast { inner, .. } = *a.get_expr(id).0 {
+            if self.number(id) && self.number(inner) { return self.scalar_read(a, sum, inner); }
+            if self.expr_ty[id.0 as usize] == self.types.str_ { id = inner; }
+        }
+        let Some(id) = Self::cursor_base(a, id) else { return false };
+        let Expr::Call { args, .. } = a.get_expr(id).0 else { return !may_exit(a, id) };
+        use RuntimeFn as R;
+        if let Some(ExprRes::Builtin(Builtin::Rt(R::Crc32U8 | R::Crc32U32 | R::Crc32U64 | R::Popcnt
+            | R::Clz | R::Ctz | R::Bswap32 | R::Bswap64 | R::Umulh))) = self.expr_res.get(&id) {
+            return args.iter().all(|x| self.scalar_read(a, sum, x.value));
+        }
+        if let Some(&ExprRes::Fn(func)) = self.expr_res.get(&id) {
+            let f = &self.fns[func.0 as usize];
+            if f.params.len() != args.len() || f.has_trust || f.has_arena_trust
+                || f.declared_effects.0 | f.inferred_effects.0 != 0 { return false; }
+            if f.recv.is_some() {
+                // A direct take(n)? can feed a scalar decoder without mutating the input.
+                return sum.fn_mutates_param[func.0 as usize] == 1 && self.byte_return(a, func)
+                    && args.iter().all(|x| !may_exit(a, x.value));
+            }
+            return f.recv_enum.is_none() && sum.fn_mutates_param[func.0 as usize] == 0
+                && self.number(id) && f.params.iter().all(|&(_, ty, _)| ty != NO_TY && match *self.types.get(ty) {
+                    Ty::Int { .. } | Ty::Float { .. } | Ty::Bool | Ty::Str => true,
+                    Ty::Slice { is_const: true, inner } => inner == self.types.u8_,
+                    _ => false,
+                }) && args.iter().all(|x| self.scalar_read(a, sum, x.value));
+        }
+        let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&id) else { return false };
+        args.is_empty() && self.scalar_storage(recv) && !may_exit(a, recv) && !sum.mutates_slot(func, 0)
+            && sum.fn_ret_borrows[func.0 as usize] == 1 && !sum.closes_slot(func, 0)
+            && matches!(self.fns[func.0 as usize].name.as_str(), "as_str" | "as_slice")
+    }
+
+    fn scalar_block(&self, a: &Arena, sum: &SafetySummaries, body: &[StmtId]) -> bool {
+        let read = |e| self.scalar_read(a, sum, e);
+        let block = |b: &[StmtId]| self.scalar_block(a, sum, b);
+        body.iter().all(|&s| match a.get_stmt(s).0 {
+            Stmt::Assign { target, value, .. } => self.scalar_target(a, sum, *target) && read(*value),
+            Stmt::IncDec { target, .. } => self.scalar_target(a, sum, *target),
+            Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::DeclVar { value: Some(e), .. } => read(*e),
+            Stmt::Guard { cond, action } => read(*cond) && !matches!(action, GuardAction::Return(Some(e)) if !read(*e)),
+            Stmt::If { cond_bind: None, cond, then_body, elifs, else_body } => read(*cond) && block(then_body)
+                && elifs.iter().all(|(n, c, b)| n.is_none() && read(*c) && block(b)) && block(else_body),
+            Stmt::While { bind: None, cond, invs, body } => invs.is_empty() && read(*cond) && block(body),
+            Stmt::ForRange { start, end, invs, body, .. } => invs.is_empty() && read(*start) && read(*end) && block(body),
+            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Fail(_) => true,
+            _ => false,
+        })
+    }
+}

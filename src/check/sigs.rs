@@ -431,7 +431,7 @@ fn push_fn_tail<'a>(p: &mut Vec<String>, ps: &[String], ret: &str, errs: impl In
     if trust.0 { p.push(if trust.1 { "\"trust\":true,\"arena\":true" } else { "\"trust\":true" }.into()); }
 }
 
-pub(super) fn emit_fn_fix(sm: &SourceMap, diags: &mut DiagBag, code: &'static str, span: Span, msg: String, at: u32, insert: &str) {
+pub(super) fn emit_insert(sm: &SourceMap, diags: &mut DiagBag, code: &'static str, span: Span, msg: String, at: u32, insert: &str) {
     if let Some(f) = sm.files.get(span.file.0 as usize) && at > span.start && at <= span.end {
         let line = f.line_number(at);
         diags.error_fix(code, span, msg, crate::span::Fix { line, at: at as usize, old: String::new(), new: insert.into() });

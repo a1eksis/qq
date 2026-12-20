@@ -2,7 +2,7 @@
 
 import pool.*
 
-qq_version() str: "0.8.0"
+qq_version() str: "0.8.1"
 
 /// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
 tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
@@ -47,20 +47,16 @@ find_cli_std_dir(sp *Pool) str uses io alloc mem:
  load.find_std_dir(sp, mf)
 
 resolve_cli_file(sp *Pool, arg str) str uses io alloc mem:
- if arg.len == 0 || fs.path_kind(arg) != fs.PK_MISSING: return arg
- if str.starts_with(arg, "std/"):
-  sub = arg[4..arg.len]
-  if sub.len > 0 && pkg_cache.is_safe_rel_path(sub):
-   sd = find_cli_std_dir(sp)
-   if sd.len > 0:
-    base = pkg_cache.join_raw(sp, sd, sub)
-    if str.ends_with(sub, ".qq"):
-     if fs.path_kind(base) != fs.PK_MISSING: return base
-    else:
-     c1 = join2(sp, base, ".qq")
-     if fs.path_kind(c1) != fs.PK_MISSING: return c1
-     if fs.path_kind(base) != fs.PK_MISSING: return base
- arg
+ if !str.starts_with(arg,"std/") || fs.path_kind(arg)!=fs.PK_MISSING: return arg
+ sub=arg[4..]
+ if sub.len==0 || !pkg_cache.is_safe_rel_path(sub): return arg
+ sd=find_cli_std_dir(sp)
+ if sd.len==0: return arg
+ base=pkg_cache.join_raw(sp,sd,sub)
+ if !str.ends_with(sub,".qq"):
+  file=join2(sp,base,".qq")
+  if fs.path_kind(file)!=fs.PK_MISSING: return file
+ if fs.path_kind(base)!=fs.PK_MISSING: base else: arg
 
 resolve_inputs(sp *Pool,files *Vec<str>) str uses io alloc mem:
  if files.len==0:
@@ -123,6 +119,18 @@ err_arg(sub str, fl str) int uses io:
  io.eprint("qq "); io.eprint(sub); io.eprint(": missing value for "); io.eprintln(fl)
  2
 
+// Read through EOF even after matching the last byte, including exact chunk multiples.
+file_same(path,src str,scratch bytes) bool uses io:
+ if scratch.len==0 || !fs.is_file(path): return false
+ f=fs.open(path) !_: return false
+ pos=0
+ while true:
+  got=f.read(scratch) !_: return false
+  if got==0: break
+  if got>src.len-pos || (scratch[..got] as str)!=src[pos..pos+got]: return false
+  pos+=got
+ pos==src.len
+
 _write_atomic(sp *Pool, dst str, data str) bool uses io alloc mem:
  if fs.path_kind(dst) == fs.PK_LINK { io.eprint("qq fmt: refusing to write symlink: "); io.eprintln(dst); return false }
  err = ""
@@ -149,19 +157,15 @@ cmd_fmt(st, n uint) int uses io alloc mem:
   if ent.len==0: return 2
   files.push(ent)
  diff_n = 0; fail_n = 0
- for fi..files.len:
-  fp = files[fi]
-  read_ok = true
-  raw = fs.read_all(fp) !_:
-   read_ok = false
-   ""
-  if !read_ok { io.eprint("qq fmt: read failed: "); io.eprintln(fp); fail_n++; continue }
+ input=str.buf_new()
+ for fp in files:
+  fs.read_into(fp,&input) !_ { io.eprint("qq fmt: read failed: "); io.eprintln(fp); fail_n++; continue }
+  raw=input.as_str()
   use ob=fmt.format_src(raw,mode); out=ob.as_str()
   changed = out != raw
   if chk_only { if changed { io.println(fp); diff_n++ } }
   elif write_back { if changed && !_write_atomic(&sp, fp, out): fail_n++ }
   else: io.print(out)
-  if (raw.ptr as uint) != 0: free(raw.ptr as *byte)
 
  if fail_n > 0 || (chk_only && diff_n > 0): 1 else: 0
 
@@ -216,10 +220,10 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   i++
  if atomic&&(!fix||dry_run): return _check_usage(st,n,"qq check: --atomic requires --fix without --dry-run")
  from_mf=files.len==0
- if from_mf:
-  ent,msg=project_entry(&fsp)
+ // Repairs, including previews, must target the literal path supplied by the caller.
+ if from_mf || !fix:
+  msg=resolve_inputs(&fsp,&files)
   if msg.len>0: return _check_usage(st,n,msg)
-  files.push(ent)
  use edits=vec.new<load.Edit>(); use preview=str.buf_new()
  use touched=vec.new<Buf>()
  tot_ed = 0; tot_fl = 0; remaining = 8; aborted = false

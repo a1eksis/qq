@@ -148,8 +148,12 @@ impl Checker<'_> {
             }
             Expr::Binary { op, lhs, rhs } => {
                 let d = if op.is_cmp() && self.is_ty(*lhs, |t| matches!(t, Ty::Opt(_))) { Dest::Statement } else { Dest::Read };
-                let (le, re) = (self.safety_expr(arena, *lhs, sum, sc, st, d), self.safety_expr(arena, *rhs, sum, sc, st, d));
-                matches!(op, BinOp::Add | BinOp::Sub) && (le || re)
+                let le = self.safety_expr(arena, *lhs, sum, sc, st, d);
+                let offset = matches!(op, BinOp::Add | BinOp::Sub);
+                let re = if offset && self.is_ty(*lhs, |t| matches!(t, Ty::Ptr { .. })) {
+                    self.check_index_arg(arena, *lhs, *rhs, sum, sc, st)
+                } else { self.safety_expr(arena, *rhs, sum, sc, st, d) };
+                offset && (le || re)
             }
             Expr::InList { val, items } => {
                 self.safety_expr(arena, *val, sum, sc, st, Dest::Read);
@@ -263,7 +267,7 @@ impl Checker<'_> {
         }
         if pending_recv { self.check_receiver_args(arena, sc, sum, id, args); }
         let key = id.0 | (1 << 30);
-        if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.fn_mutates_self[f.0 as usize] && let Some(sv) = sc.self_vid {
+        if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.mutates_receiver(*f) && let Some(sv) = sc.self_vid {
             st.invalidate_param_views(None, Some(span));
             self.invalidate_owner(sc, st, sv, None, key, span);
             if sum.arena_mutates_slot(*f, 0) || sum.closes_slot(*f, 0) || sum.fn_backing_mut[f.0 as usize] & 1 != 0 { self.invalidate_arena_owner(st, sv, None, Some(span)); }
@@ -282,13 +286,14 @@ impl Checker<'_> {
                     self.emit_e122(sc, span, "cannot call method storing receiver reference to local stack variable in a global".into());
                 }
                 if sum.closes_slot(*func, 0) { self.close_argument(arena, id, *recv, *func, 0, span, sum, sc, st); }
-                else if sum.fn_mutates_self[func.0 as usize] {
+                else if sum.mutates_receiver(*func) {
                     self.arm_call(arena, *recv, id, sc, st);
                     self.invalidate_target(arena, sum, sc, st, *recv, key, span);
                     if sum.arena_mutates_slot(*func, 0) || self.in_ar_place(arena, &sum.is_ar, *recv) { self.invalidate_target_arena(arena, sum, sc, st, *recv, span); }
                     else if sum.fn_backing_mut[func.0 as usize] & 1 != 0 { self.invalidate_storage(arena, sum, sc, st, *recv, span); }
                 }
-                return self.check_call_args(arena, id, *func, Some((*recv, rvid, can_st, recv_is_local)), args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st);
+                let local = recv_is_local && (recv_esc || !rvid.is_some_and(|v| self.input_view(arena, sum, st, *recv, *func, v)));
+                return self.check_call_args(arena, id, *func, Some((*recv, rvid, can_st, local)), args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st);
             }
             Some(ExprRes::IfaceCall { recv, iface, method }) => {
                 if !args.is_empty() { arg_owns.push(self.expr_owners(arena, *recv, sum, sc, st)); }
@@ -379,118 +384,6 @@ impl Checker<'_> {
                         self.retain_arg(arena, id, pl, pvid, args[j].value, &arg_owns[j], sum, sc, st);
                     }
                 }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn collect_expr_muts(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, muts: &mut Vec<super::safety_borrow::PlaceBorrow>, reads: &mut Vec<super::safety_borrow::PlaceKey>) {
-        match arena.get_expr(id).0 {
-            Expr::Trust { body, .. } => self.collect_stmts_muts(arena, body, sum, sc, st, muts, reads),
-            Expr::Call { callee, args, .. } => {
-                let res = self.expr_res.get(&id);
-                let is_close = args.is_empty() && matches!(arena.get_expr(*callee).0, Expr::Field { name, .. } if name == "close");
-                match res {
-                    Some(ExprRes::MethodCall { recv, func }) => {
-                        let is_arena = !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !self.in_ar_place(arena, &sum.is_ar, *recv) && (sum.fn_ret_arena[func.0 as usize] & 1 != 0);
-                        if is_close || (sum.fn_mutates_self[func.0 as usize] && !is_arena) { self.push_recv_borrows(arena, *recv, true, sum, sc, st, muts); }
-                        self.collect_expr_muts(arena, *recv, sum, sc, st, muts, reads);
-                    }
-                    Some(ExprRes::Fn(f)) if sum.fn_mutates_self[f.0 as usize] => {
-                        if let Some((borrow, arena_slot)) = self.implicit_borrow(res, sum, sc)
-                            && (!arena_slot || sum.fn_ret_arena[f.0 as usize] & 1 == 0) { muts.push(borrow); }
-                    }
-                    Some(ExprRes::PushFStr { recv, .. }) => if let Some(r) = recv {
-                        self.push_recv_borrows(arena, *r, true, sum, sc, st, muts);
-                        self.collect_expr_muts(arena, *r, sum, sc, st, muts, reads);
-                    },
-                    Some(ExprRes::IfaceCall { recv, .. }) => {
-                        self.push_recv_borrows(arena, *recv, true, sum, sc, st, muts);
-                        self.collect_expr_muts(arena, *recv, sum, sc, st, muts, reads);
-                    }
-                    Some(ExprRes::Builtin(Builtin::DropVal(Some(_)) | Builtin::Rt(RuntimeFn::Free | RuntimeFn::Realloc))) => {
-                        if let Some(a0) = args.first() { self.push_arg_borrows(arena, peel_casts(arena, a0.value), true, sum, sc, st, muts); }
-                    }
-                    _ => if !matches!(arena.get_expr(*callee).0, Expr::Ident(_)) { self.collect_expr_muts(arena, *callee, sum, sc, st, muts, reads); },
-                }
-                for (ai, a) in args.iter().enumerate() {
-                    let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
-                    let (arena_arg, fn_muts) = match res {
-                        Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => (!sum.closes_slot(*f, pi + 1) && !sum.arena_mutates_slot(*f, pi + 1) && !self.in_ar_place(arena, &sum.is_ar, a.value) && (pi < 63 && sum.fn_ret_arena[f.0 as usize] & (1u64 << (pi + 1)) != 0), sum.mutates_slot(*f, pi + 1)),
-                        _ => (false, true),
-                    };
-                    if fn_muts {
-                        self.push_arg_mutations((arena, sum, st), sc, a.value, (*callee, res, pi), arena_arg, muts);
-                    }
-                    self.collect_expr_muts(arena, a.value, sum, sc, st, muts, reads);
-                }
-            }
-            Expr::Index { base, idx, .. } => {
-                self.collect_place_keys(arena, id, sc, st, reads);
-                self.collect_expr_muts(arena, *base, sum, sc, st, muts, reads);
-                self.collect_expr_muts(arena, *idx, sum, sc, st, muts, reads);
-            }
-            Expr::Slice { base, start, end } => {
-                self.collect_place_keys(arena, *base, sc, st, reads);
-                self.collect_expr_muts(arena, *base, sum, sc, st, muts, reads);
-                for x in [*start, *end].into_iter().flatten() { self.collect_expr_muts(arena, x, sum, sc, st, muts, reads); }
-            }
-            Expr::Field { base: x, .. } | Expr::Unary { inner: x, .. } | Expr::Deref(x) | Expr::Cast { inner: x, .. } | Expr::Try(x) | Expr::AddrOf(x) =>
-                self.collect_expr_muts(arena, *x, sum, sc, st, muts, reads),
-            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => {
-                self.collect_expr_muts(arena, *lhs, sum, sc, st, muts, reads);
-                self.collect_expr_muts(arena, *rhs, sum, sc, st, muts, reads);
-            }
-            Expr::FStr(ps) => for p in ps { if let FPart::Expr(e, _) = p { self.collect_expr_muts(arena, *e, sum, sc, st, muts, reads); } },
-            Expr::ArrayLit(es) | Expr::ChainedCmp { vals: es, .. } => for &e in es { self.collect_expr_muts(arena, e, sum, sc, st, muts, reads); },
-            Expr::StructLit { fields, .. } => for f in fields { self.collect_expr_muts(arena, f.value, sum, sc, st, muts, reads); },
-            Expr::InList { val, items } => { self.collect_expr_muts(arena, *val, sum, sc, st, muts, reads); for &e in items { self.collect_expr_muts(arena, e, sum, sc, st, muts, reads); } }
-            Expr::IfExpr { cond, then_body, elifs, else_body, .. } =>
-                self.collect_if_muts(arena, *cond, then_body, elifs, else_body, sum, sc, st, muts, reads),
-            Expr::MatchExpr { scrut, arms } => {
-                self.collect_expr_muts(arena, *scrut, sum, sc, st, muts, reads);
-                for a in arms { self.collect_stmts_muts(arena, &a.body, sum, sc, st, muts, reads); }
-            }
-            Expr::Catch { inner, arms, .. } => {
-                self.collect_expr_muts(arena, *inner, sum, sc, st, muts, reads);
-                for a in arms { self.collect_stmts_muts(arena, &a.body, sum, sc, st, muts, reads); }
-            }
-            _ => {}
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn collect_if_muts(&self, arena: &Arena, cond: ExprId, then_b: &[StmtId], elifs: &[(Option<String>, ExprId, Vec<StmtId>)], else_b: &[StmtId], sum: &SafetySummaries, sc: &SCtx, st: &State, muts: &mut Vec<super::safety_borrow::PlaceBorrow>, reads: &mut Vec<super::safety_borrow::PlaceKey>) {
-        self.collect_expr_muts(arena, cond, sum, sc, st, muts, reads);
-        self.collect_stmts_muts(arena, then_b, sum, sc, st, muts, reads);
-        for (_, c, b) in elifs { self.collect_expr_muts(arena, *c, sum, sc, st, muts, reads); self.collect_stmts_muts(arena, b, sum, sc, st, muts, reads); }
-        self.collect_stmts_muts(arena, else_b, sum, sc, st, muts, reads);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn collect_stmts_muts(&self, arena: &Arena, stmts: &[StmtId], sum: &SafetySummaries, sc: &SCtx, st: &State, muts: &mut Vec<super::safety_borrow::PlaceBorrow>, reads: &mut Vec<super::safety_borrow::PlaceKey>) {
-        for &sid in stmts {
-            match arena.get_stmt(sid).0 {
-                Stmt::Assign { target, value, .. } => {
-                    self.push_keys(arena, *target, true, sc, st, muts);
-                    self.collect_expr_muts(arena, *target, sum, sc, st, muts, reads);
-                    self.collect_expr_muts(arena, *value, sum, sc, st, muts, reads);
-                }
-                Stmt::IncDec { target, .. } => { self.push_keys(arena, *target, true, sc, st, muts); self.collect_expr_muts(arena, *target, sum, sc, st, muts, reads); }
-                Stmt::Expr(e) | Stmt::UseBind { value: e, .. } | Stmt::Unpack { value: e, .. } | Stmt::With(e) | Stmt::DeclVar { value: Some(e), .. } | Stmt::Return(Some(e)) =>
-                    self.collect_expr_muts(arena, *e, sum, sc, st, muts, reads),
-                Stmt::Guard { cond, action } => {
-                    self.collect_expr_muts(arena, *cond, sum, sc, st, muts, reads);
-                    if let GuardAction::Return(Some(e)) = action { self.collect_expr_muts(arena, *e, sum, sc, st, muts, reads); }
-                }
-                Stmt::If { cond, then_body, elifs, else_body, .. } =>
-                    self.collect_if_muts(arena, *cond, then_body, elifs, else_body, sum, sc, st, muts, reads),
-                Stmt::While { cond, body, .. } => { self.collect_expr_muts(arena, *cond, sum, sc, st, muts, reads); self.collect_stmts_muts(arena, body, sum, sc, st, muts, reads); }
-                Stmt::ForRange { start, end, body, .. } => { self.collect_expr_muts(arena, *start, sum, sc, st, muts, reads); self.collect_expr_muts(arena, *end, sum, sc, st, muts, reads); self.collect_stmts_muts(arena, body, sum, sc, st, muts, reads); }
-                Stmt::ForIter { iter, filter, body, .. } => { self.collect_expr_muts(arena, *iter, sum, sc, st, muts, reads); if let Some(f) = filter { self.collect_expr_muts(arena, *f, sum, sc, st, muts, reads); } self.collect_stmts_muts(arena, body, sum, sc, st, muts, reads); }
-                Stmt::Match { scrut, arms } => { self.collect_expr_muts(arena, *scrut, sum, sc, st, muts, reads); for a in arms { self.collect_stmts_muts(arena, &a.body, sum, sc, st, muts, reads); } }
-                Stmt::Defer(b) | Stmt::Trust { body: b, .. } => self.collect_stmts_muts(arena, b, sum, sc, st, muts, reads),
-                _ => {}
             }
         }
     }

@@ -1,0 +1,120 @@
+/// Collect nested mutations and indexed reads for one E132 operand group.
+import ast.*; import safety_state.*; import tys.*
+
+expr(sc *SCtx, grp, id uint, st *State) uses alloc:
+ sm=sc.sm; ctx=sm.ctx
+ while id!=NO:
+  ex=&ctx.exprs[id]; k=ex.kind
+  if k<=EK_DOTIDENT: return
+  if k in EK_FIELD,EK_DEREF,EK_TRY,EK_ADDROF { id=ex.a; continue }
+  if k in EK_UNARY,EK_CAST { id=ex.b; continue }
+  if k==EK_BINARY { left=ex.b; id=ex.c; expr(sc,grp,left,st); continue }
+  if k==EK_COALESCE { left=ex.a; id=ex.b; expr(sc,grp,left,st); continue }
+  if k==EK_INDEX:
+   base=ex.a; index=ex.b
+   safety_alias.collect_place_keys(sc,grp,id,st,false)
+   expr(sc,grp,index,st)
+   id=base; continue
+  if k==EK_SLICE:
+   base=ex.a; lo=ex.b; hi=ex.c
+   safety_alias.collect_place_keys(sc,grp,base,st,false)
+   expr(sc,grp,lo,st)
+   expr(sc,grp,hi,st)
+   id=base; continue
+  if k==EK_TRUST: _block(sc,grp,ex.a,ex.b,st)
+  elif k==EK_CALL:
+   callee=ex.a; first=ex.d; n=ex.ival
+   ce=&ctx.exprs[callee]; ck=ce.kind; recv=ce.a
+   info=&sm.einfo[callee]; rk=info.rk; r1=info.r1; r2=info.r2
+   if rk==RK_METHOD:
+    closing=n==0&&ck==EK_FIELD&&ce.s.len==5&&ce.s=="close"
+    is_ar=sc.sum.is_arena_slot(r1,0)&&(r2==1||!safety_sum.in_ar_place(sm,&sc.sum.is_ar,recv))
+    if r2==0:
+     if closing||(sc.sum.mut_self[r1]!=0&&!is_ar): safety_alias.push_recv_borrows(sc,grp,recv,true,st,true)
+     expr(sc,grp,recv,st)
+    elif sc.self_vid!=NO&&(closing||(sc.sum.mut_self[r1]!=0&&!is_ar)):
+     sc.al_muts.push(PlaceBorrow{grp=grp rk=sc.self_vid pid=0 is_mut=true})
+   elif rk==RK_IFACE_CALL:
+    safety_alias.push_recv_borrows(sc,grp,recv,true,st,true)
+    expr(sc,grp,recv,st)
+   elif rk==RK_BUILTIN&&(r1==BI_FREE||r1==BI_REALLOC||(r1==BI_DROP_VAL&&r2!=NO)):
+    if n>0: safety_alias.push_arg_borrows(sc,grp,safety_util.peel_casts(ctx,ctx.cargs[first].val),true,st,true)
+   elif ck!=EK_IDENT: expr(sc,grp,callee,st)
+   for ai..n:
+    pi=safety_util.arg_to_param(sm,id,ai); av=ctx.cargs[first+ai].val
+    ar_arg=false; fn_muts=true
+    if rk in RK_FN,RK_METHOD:
+     ar_arg=sc.sum.is_arena_slot(r1,pi+1)&&!safety_sum.in_ar_place(sm,&sc.sum.is_ar,av)
+     fn_muts=sc.sum.mutates_slot(r1,pi+1)
+    if fn_muts:
+     if !ar_arg&&safety_alias.call_arg_is_mut(sm,callee,pi):
+      safety_alias.push_call_borrows(sc,grp,av,callee,pi,true,st,true)
+     elif safety_util.is_escape_expr_ty(sm,av):
+      start=sc.al_muts.len
+      safety_alias.push_arg_borrows(sc,grp,av,false,st,true)
+      w=start
+      for j in start..sc.al_muts.len:
+       if sc.al_muts[j].is_mut { sc.al_muts[w]=sc.al_muts[j]; w++ }
+      sc.al_muts.truncate(w)
+    expr(sc,grp,av,st)
+  elif k==EK_FSTR:
+   s=ex.a
+   for i..ex.c:
+    part=ctx.ids[s+i]
+    if part!=NO: expr(sc,grp,part,st)
+  elif k in EK_ARRAY,EK_CHAINED:
+   s=ex.a
+   for i..ex.b: expr(sc,grp,ctx.ids[s+i],st)
+  elif k==EK_STRUCT:
+   s=ex.b
+   for i..ex.c: expr(sc,grp,ctx.lfields[s+i].val,st)
+  elif k==EK_IN:
+   s=ex.b; n=ex.c
+   expr(sc,grp,ex.a,st)
+   for i..n: expr(sc,grp,ctx.ids[s+i],st)
+  elif k==EK_IF: _branches(sc,grp,ex.a,st)
+  elif k==EK_MATCH: _arms(sc,grp,ex.a,ex.b,ex.c,st)
+  elif k==EK_CATCH:
+   s=ex.b; n=ex.c
+   expr(sc,grp,ex.a,st)
+   for i..n { arm=&ctx.carms[s+i]; _block(sc,grp,arm.b_s,arm.b_n,st) }
+  return
+
+_branches(sc *SCtx, grp, id uint, st *State) uses alloc:
+ ctx=sc.sm.ctx; d=&ctx.ifs[id]
+ expr(sc,grp,d.cond,st)
+ _block(sc,grp,d.th_s,d.th_n,st)
+ for i..d.el_n:
+  el=&ctx.elifs[d.el_s+i]
+  expr(sc,grp,el.cond,st)
+  _block(sc,grp,el.b_s,el.b_n,st)
+ _block(sc,grp,d.eb_s,d.eb_n,st)
+
+_arms(sc *SCtx, grp, value, s, n uint, st *State) uses alloc:
+ ctx=sc.sm.ctx
+ expr(sc,grp,value,st)
+ for i..n { arm=&ctx.arms[s+i]; _block(sc,grp,arm.b_s,arm.b_n,st) }
+
+_block(sc *SCtx, grp, s, n uint, st *State) uses alloc:
+ ctx=sc.sm.ctx
+ for i..n:
+  row=&ctx.stmts[ctx.ids[s+i]]
+  k=row.kind; a=row.a; b=row.b; c=row.c; d=row.d
+  if k in SK_ASSIGN,SK_INCDEC:
+   safety_alias.push_keys(sc,grp,a,true,st,true)
+   expr(sc,grp,a,st)
+   if k==SK_ASSIGN: expr(sc,grp,c,st)
+  elif k in SK_EXPR,SK_USE,SK_WITH,SK_RETURN: expr(sc,grp,a,st)
+  elif k==SK_DECL: expr(sc,grp,b,st)
+  elif k==SK_UNPACK: expr(sc,grp,c,st)
+  elif k==SK_GUARD:
+   expr(sc,grp,a,st)
+   if b==GK_RETURN: expr(sc,grp,c,st)
+  elif k==SK_IF: _branches(sc,grp,a,st)
+  elif k==SK_WHILE { expr(sc,grp,a,st); _block(sc,grp,b,c,st) }
+  elif k in SK_FOR_RANGE,SK_FOR_ITER:
+   expr(sc,grp,a,st)
+   if b!=NO: expr(sc,grp,b,st)
+   _block(sc,grp,c,d,st)
+  elif k==SK_MATCH: _arms(sc,grp,a,b,c,st)
+  elif k in SK_DEFER,SK_TRUST: _block(sc,grp,a,b,st)

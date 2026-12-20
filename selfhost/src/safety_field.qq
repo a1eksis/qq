@@ -7,7 +7,10 @@ import ast.*; import tys.*; import safety_state.*
 PARAM_VEC = 1 << 63
 param_vec(f uint) bool: f>=PARAM_VEC && f!=NO
 join_slot(a,b uint) uint: if a==b: a elif param_vec(a)&&param_vec(b): PARAM_VEC else: 0
-disjoint(write,view uint) bool: write!=view && (write<PARAM_VEC || (view>PARAM_VEC && view!=NO))
+disjoint(write,view uint) bool:
+ // A scalar write cannot relocate inline numeric storage or a projected byte view.
+ if write==safety_cursor.ADVANCE: return view<PARAM_VEC
+ view!=safety_cursor.VIEW && write!=view && (write<PARAM_VEC || (view>PARAM_VEC && view!=NO))
 
 param_root(sc *SCtx, st *State, id uint) uint:
  sm=sc.sm; ei=sm.einfo[id]; v=ei.r1
@@ -79,9 +82,9 @@ move_views(sc *SCtx,st *State,id,dst,ty uint):
  if ei.rk!=RK_LOCAL || ei.ty!=ty || dst>=st.flags.len: return
  for i..st.borrows.len:
   e=st.borrows[i]
-  if e.own==ei.r1 && e.field!=0 && !param_vec(e.field) && e.src<st.flags.len: st.borrows[i].own=dst
+  if e.own==ei.r1 && e.field!=0 && e.field!=safety_cursor.VIEW && !param_vec(e.field) && e.src<st.flags.len: st.borrows[i].own=dst
 
-borrow(sc *SCtx,st *State,val,own uint) uint:
+borrow(sc *SCtx,st *State,val,own uint) uint uses alloc:
  sm=sc.sm; ex=sm.ctx.exprs[val]; id=NO
  // A subslice stays in its base allocation, including through a named view.
  while ex.kind==EK_SLICE:
@@ -97,6 +100,7 @@ borrow(sc *SCtx,st *State,val,own uint) uint:
    e=st.borrows[i]
    if e.src==src && e.own==own: return e.field
   return 0
+ if safety_cursor.view(sc,val,own): return safety_cursor.VIEW
  if ex.kind==EK_ADDROF:
   root,f=_param_row(sc,st,ex.a)
   if root==NO || root!=own: return 0

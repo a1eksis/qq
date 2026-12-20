@@ -1,0 +1,203 @@
+/// A byte view can outlive scalar cursor writes. All owners still apply.
+import ast.*; import tys.*; import safety_state.*
+
+// Outside ordinary field slots, parameter rows and whole values.
+VIEW=(1<<63)-1
+ADVANCE=VIEW-1
+
+_bytes(sm *Sema,id uint) bool:
+ ty=sm.einfo[id].ty
+ ty==T_STR || (sm.is_const_slice(ty) && sm.tys[ty].a==T_U8)
+
+_self_field(sm *Sema,id uint) bool:
+ k=sm.einfo[id].rk
+ k==RK_SELF_FIELD || (k==RK_FIELD && sm.einfo[sm.ctx.exprs[id].a].rk==RK_SELF)
+
+_base(sm *Sema,id uint) uint:
+ ctx=sm.ctx
+ while ctx.exprs[id].kind==EK_SLICE:
+  e=ctx.exprs[id]
+  if fstr.expr_may_exit(ctx,e.b) || fstr.expr_may_exit(ctx,e.c): return NO
+  id=e.a
+ id
+
+_source(sm *Sema,id uint) uint:
+ if !_bytes(sm,id): return NO
+ ctx=sm.ctx
+ if ctx.exprs[id].kind==EK_CAST: id=ctx.exprs[id].b
+ id=_base(sm,id); if id==NO: return NO
+ if _bytes(sm,id) && _self_field(sm,id): return sm.einfo[id].r2
+ ex=ctx.exprs[id]
+ if ex.kind!=EK_CALL || ex.ival!=0: return NO
+ ci=sm.einfo[ex.a]
+ if ci.rk!=RK_METHOD || ci.r2!=0: return NO
+ recv=ctx.exprs[ex.a].a; ty=sm.einfo[recv].ty
+ if _self_field(sm,recv) && safety_field.scalar_storage(sm,ty) && sm.vec_buf_elem(ty)==T_U8 && (sm.fns[ci.r1].name in "as_str","as_slice"): return sm.einfo[recv].r2
+ NO
+
+_number(sm *Sema,id uint) bool:
+ ty=sm.einfo[id].ty
+ ty!=NO && (sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT)
+
+_counter(sm *Sema,id uint) bool: _number(sm,id) && (sm.einfo[id].rk==RK_LOCAL || _self_field(sm,id))
+
+// Follow a straight-line return through at most one local binding.
+return_field(sm *Sema,fid uint) uint:
+ f=&sm.fns[fid]; ctx=sm.ctx
+ if f.body_n==0 || f.req_n!=0 || f.ens_n!=0 || f.has_trust || f.has_arena_trust || (f.decl_eff&EFF_MEM)!=0: return NO
+ start=f.body_s; n=f.body_n
+ last=ctx.stmts[ctx.ids[start+n-1]]
+ if !(last.kind in SK_RETURN,SK_EXPR) || last.a==NO: return NO
+ init=NO
+ for i..n-1:
+  sid=ctx.ids[start+i]; s=ctx.stmts[sid]
+  v=safety_util.local_init(sm,sid,last.a)
+  if v!=NO:
+   if init!=NO: return NO
+   init=v
+  elif s.kind==SK_GUARD:
+   if s.b!=GK_FAIL || fstr.expr_may_exit(ctx,s.a): return NO
+  elif s.kind==SK_INCDEC:
+   if !_counter(sm,s.a): return NO
+  elif s.kind==SK_ASSIGN:
+   if !_counter(sm,s.a) || fstr.expr_may_exit(ctx,s.c): return NO
+  elif s.kind!=SK_DECL || s.b==NO || !_number(sm,s.b) || fstr.expr_may_exit(ctx,s.b): return NO
+ _source(sm,if init==NO: last.a else: init)
+
+view(sc *SCtx,id,own uint) bool uses alloc:
+ sm=sc.sm
+ if !_bytes(sm,id): return false
+ // Propagation binds a view on the success path only.
+ wrap=sm.ctx.exprs[id]
+ if wrap.kind==EK_CATCH:
+  for i..wrap.c:
+   arm=sm.ctx.carms[wrap.b+i]
+   if !safety_util.block_exits(sm,arm.b_s,arm.b_n): return false
+ if wrap.kind in EK_TRY,EK_CATCH: id=wrap.a
+ if sc.self_vid==own: return _source(sm,id)!=NO
+ ex=sm.ctx.exprs[id]
+ if ex.kind!=EK_CALL: return false
+ ci=sm.einfo[ex.a]
+ if ci.rk!=RK_METHOD || ci.r2!=0: return false
+ base=sm.einfo[sm.ctx.exprs[ex.a].a]
+ base.rk==RK_LOCAL && base.r1==own && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT && return_field(sm,ci.r1)!=NO
+
+// A local cursor may pass through one caller-owned slice. Keep its owner edges.
+input_view(sc *SCtx,st *State,recv,fid,v uint) bool:
+ sm=sc.sm; sum=sc.sum
+ if sum.ret_b[fid]!=1 || sum.ret_a[fid]!=0 || v>=st.flags.len: return false
+ if (st.flags[v]&(FL_ALIAS|FL_RD|FL_STORED|FL_PAL))!=FL_PAL: return false
+ e=sm.einfo[recv]
+ if e.rk!=RK_LOCAL || e.ty==NO || sm.tys[e.ty].kind!=K_STRUCT || sum.is_owning_expr(sm,recv): return false
+ found=false
+ for b in st.borrows:
+  if b.src==v:
+   if (b.own&(SLICE_PARAM|ROW_TABLE))!=SLICE_PARAM: return false
+   found=true
+ if !found: return false
+ for b in st.arena: if b.src==v: return false
+ for b in st.glob_alias: if b.src==v: return false
+ si=sm.structs[sm.tys[e.ty].a]; view=false
+ for i..si.f_n:
+  ty=sm.sfields[si.f_s+i].ty
+  if ty==NO: return false
+  if sm.tys[ty].kind in K_BOOL,K_INT,K_FLOAT: continue
+  if view || !sm.is_const_slice(ty) || sm.tys[ty].a!=T_U8: return false
+  view=true
+ view && return_field(sm,fid)!=NO
+
+write(sc *SCtx,id,key uint) uint:
+ sm=sc.sm; e=sm.einfo[id]; call=key^(1<<30)
+ if call==id:
+  if !_number(sm,id): return 0
+  if _self_field(sm,id): return ADVANCE
+  if e.rk!=RK_FIELD: return 0
+  base=sm.einfo[sm.ctx.exprs[id].a]
+  if base.rk==RK_LOCAL && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT: return ADVANCE
+ elif e.rk==RK_LOCAL && e.ty!=NO && sm.tys[e.ty].kind==K_STRUCT && call<sm.ctx.exprs.len:
+  ex=sm.ctx.exprs[call]
+  if ex.kind!=EK_CALL: return 0
+  ci=sm.einfo[ex.a]
+  if ci.rk==RK_METHOD && ci.r2==0 && sm.ctx.exprs[ex.a].a==id && sc.sum.scalar_receiver(ci.r1): return ADVANCE
+ 0
+
+scalar(sm *Sema,sum const *safety_sum.SafetySum,i uint) bool:
+ f=&sm.fns[i]
+ if sum.mut_param[i]!=1 || f.body_n==0 || f.recv>=sm.structs.len || f.has_trust || f.has_arena_trust: return false
+ if f.req_n!=0 || f.ens_n!=0 || (f.decl_eff&EFF_MEM)!=0: return false
+ if sum.stores.has(i) || (sum.closes_arg[i]|sum.stores_global[i]|sum.arena_mut[i]|sum.backing_mut[i])!=0: return false
+ // A scalar in a raw descriptor can be part of its storage metadata.
+ si=&sm.structs[f.recv]
+ for j..si.f_n:
+  ty=sm.sfields[si.f_s+j].ty
+  if ty==NO || ty==T_ERR || sm.is_ptr(ty): return false
+ _block(sm,sum,f.body_s,f.body_n)
+
+_target(sm *Sema,sum const *safety_sum.SafetySum,id uint) bool:
+ e=sm.einfo[id]
+ if e.ty==NO || e.ty==T_ERR || sum.is_owning_expr(sm,id): return false
+ if e.rk==RK_LOCAL: return true
+ _number(sm,id) && _self_field(sm,id)
+
+// Calls need a separate proof. Check bounds and every decoder argument.
+_read(sm *Sema,sum const *safety_sum.SafetySum,id uint) bool:
+ if id==NO || sm.einfo[id].ty==NO || sm.einfo[id].ty==T_ERR || sum.is_owning_expr(sm,id): return false
+ ctx=sm.ctx
+ if ctx.exprs[id].kind==EK_TRY: id=ctx.exprs[id].a
+ if ctx.exprs[id].kind==EK_CAST:
+  inner=ctx.exprs[id].b
+  if _number(sm,id) && _number(sm,inner): return _read(sm,sum,inner)
+  if sm.einfo[id].ty==T_STR: id=inner
+ id=_base(sm,id); if id==NO: return false
+ e=ctx.exprs[id]
+ if e.kind!=EK_CALL: return !fstr.expr_may_exit(ctx,id)
+ ci=sm.einfo[e.a]
+ if ci.rk==RK_BUILTIN && (BI_CRC32_U8<=ci.r1<=BI_BSWAP64 || ci.r1==BI_UMULH):
+  for i..e.ival:
+   if !_read(sm,sum,ctx.cargs[e.d+i].val): return false
+  return true
+ if ci.rk==RK_FN || (ci.rk==RK_METHOD && ci.r2==1):
+  fid=ci.r1; f=sm.fns[fid]
+  if f.par_n!=e.ival || f.has_trust || f.has_arena_trust || (f.decl_eff|f.inf_eff)!=0: return false
+  if f.recv!=NO:
+   // A direct take(n)? can feed a scalar decoder without mutating the input.
+   if f.recv>=sm.structs.len || sum.mut_param[fid]!=1 || return_field(sm,fid)==NO: return false
+   for i..e.ival:
+    if fstr.expr_may_exit(ctx,ctx.cargs[e.d+i].val): return false
+   return true
+  if sum.mut_param[fid]!=0 || !_number(sm,id): return false
+  for i..e.ival:
+   ty=sm.fparams[f.par_s+i].ty
+   if ty==NO: return false
+   if !(sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT,K_STR) && !(sm.is_const_slice(ty) && sm.tys[ty].a==T_U8): return false
+   if !_read(sm,sum,ctx.cargs[e.d+i].val): return false
+  return true
+ if e.ival!=0 || ci.rk!=RK_METHOD || ci.r2!=0 || sum.mutates_slot(ci.r1,0): return false
+ if sum.ret_b[ci.r1]!=1 || sum.closes_slot(ci.r1,0): return false
+ recv=ctx.exprs[e.a].a
+ safety_field.scalar_storage(sm,sm.einfo[recv].ty) && !fstr.expr_may_exit(ctx,recv) && (sm.fns[ci.r1].name in "as_str","as_slice")
+
+_block(sm *Sema,sum const *safety_sum.SafetySum,s,n uint) bool:
+ ctx=sm.ctx
+ for i..n:
+  st=ctx.stmts[ctx.ids[s+i]]; k=st.kind
+  if k in SK_ASSIGN,SK_INCDEC:
+   if !_target(sm,sum,st.a) || (k==SK_ASSIGN && !_read(sm,sum,st.c)): return false
+  elif k==SK_EXPR || (k==SK_RETURN && st.a!=NO):
+   if !_read(sm,sum,st.a): return false
+  elif k==SK_DECL:
+   if !_read(sm,sum,st.b): return false
+  elif k==SK_GUARD:
+   if !_read(sm,sum,st.a) || (st.b==GK_RETURN && st.c!=NO && !_read(sm,sum,st.c)): return false
+  elif k==SK_IF:
+   d=ctx.ifs[st.a]
+   if d.has_bind || !_read(sm,sum,d.cond) || !_block(sm,sum,d.th_s,d.th_n) || !_block(sm,sum,d.eb_s,d.eb_n): return false
+   for j..d.el_n:
+    b=ctx.elifs[d.el_s+j]
+    if b.has_bind || !_read(sm,sum,b.cond) || !_block(sm,sum,b.b_s,b.b_n): return false
+  elif k==SK_WHILE:
+   if st.flag || st.f!=0 || !_read(sm,sum,st.a) || !_block(sm,sum,st.b,st.c): return false
+  elif k==SK_FOR_RANGE:
+   if st.f!=0 || !_read(sm,sum,st.a) || !_read(sm,sum,st.b) || !_block(sm,sum,st.c,st.d): return false
+  elif !(k in SK_RETURN,SK_BREAK,SK_CONT,SK_FAIL): return false
+ true

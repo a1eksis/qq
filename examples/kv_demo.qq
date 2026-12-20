@@ -1,18 +1,17 @@
-/// Pure-qq 0-trust Crash-Safe Embedded WAL Key-Value Store Demo & Benchmark.
-/// Inserts 1,000 keys (batched + individual), reads 10,000 lookups, deletes 500 keys,
-/// compacts, reopens & verifies deterministic CRC-32 checksum, cleans up `/tmp/qq_kv_demo.wal`,
-/// and reports 9-run median ops/sec (`put`, `batch_put`, `get`, `compact`, `reopen`).
+/// Insert 1,000 keys into a temporary WAL, perform 10,000 lookups and delete half the keys.
+/// Compact, reopen and verify the checksum, then report median throughput over nine runs.
 
 const GOLDEN_CRC_1K word = 0x34060c0b
 
 type DemoErr = io | badmagic | corrupt | badkey | toolarge
 
-struct _TmpWal: p str.Buf
-_TmpWal.close() uses alloc io { if p.len > 0: _ = fs.remove(p.as_str()); p.close() }
+struct _TmpWal: path str
+_TmpWal.close() uses io: _ = fs.remove(path)
 
-_tmp_wal(path str) _TmpWal uses alloc io:
- _ = fs.remove(path)
- b = str.buf_with_cap(path.len); b.push(path); _TmpWal{p = b}
+// Only claim cleanup after exclusive creation. The file closes before kv.open initializes it.
+_tmp_wal(path str) _TmpWal!io uses io:
+ _file = fs.create_excl(path) !open: fail io
+ _TmpWal{path}
 
 _sort9(a []uint):
  for i in 1..a.len:
@@ -31,7 +30,7 @@ _build_pairs(n uint, kpool, vpool *str.Buf) uses alloc:
 
 run_demo(path str, n, lookups uint) (word, uint, uint)!DemoErr uses alloc io:
  if n == 0: fail badkey
- _guard = _tmp_wal(path)
+ _guard = _tmp_wal(path)?
  kpool = str.buf_with_cap(n * 10); vpool = str.buf_with_cap(n * 18)
  _build_pairs(n, &kpool, &vpool)
  ks = str.split_byte(kpool.as_str(), '\n'); vs = str.split_byte(vpool.as_str(), '\n')
@@ -61,16 +60,20 @@ run_demo(path str, n, lookups uint) (word, uint, uint)!DemoErr uses alloc io:
   crc = bytes.crc32(db2.get(k) ?? "", bytes.crc32(k, crc))
  (crc, wal_before, wal_after)
 
-_bench_one(path str, ks, vs []str, t_put, t_batch, t_get, t_cmp, t_open *uint) uint!DemoErr uses alloc io:
+_bench_one(ks, vs const []str, t_put, t_batch, t_get, t_cmp, t_open *uint) uint!DemoErr uses alloc io:
  n = ks.len
  if n == 0 || vs.len != n: fail badkey
- _guard = _tmp_wal(path); sink = 0
+ sink = 0
  if true:
-  db = kv.open(path)?
+  put = fs.temp_file_path("qq_kv_put_")?
+  _single = _tmp_wal(put.as_str())?
+  db = kv.open(put.as_str())?
   t0 = os.now_ns()
   for i..n: db.put(ks[i], vs[i])?
   *t_put = os.now_ns() - t0
- _ = fs.remove(path)
+ batch = fs.temp_file_path("qq_kv_batch_")?
+ path = batch.as_str()
+ _batch = _tmp_wal(path)?
  if true:
   db = kv.open(path)?
   t0 = os.now_ns(); db.put_batch(ks, vs)?; *t_batch = os.now_ns() - t0
@@ -88,13 +91,29 @@ _bench_one(path str, ks, vs []str, t_put, t_batch, t_get, t_cmp, t_open *uint) u
  sink += db2.len(); sink
 
 test "kv_demo end-to-end persistence, compaction, and checksum":
- pb = f"/tmp/qq_kv_test_demo_{os.pid()}.wal"
- crc1, b1, a1 = run_demo(pb.as_str(), 100, 1000)?
- crc2, b2, a2 = run_demo(pb.as_str(), 100, 1000)?
- assert(crc1 == crc2 && b1 == b2 && a1 == a2 && a1 < b1 && !fs.exists(pb.as_str()))
+ pb = fs.temp_file_path("qq_kv_test_")?
+ path = pb.as_str()
+ crc1, b1, a1 = run_demo(path, 100, 1000)?
+ crc2, b2, a2 = run_demo(path, 100, 1000)?
+ assert(crc1 == crc2 && b1 == b2 && a1 == a2 && a1 < b1 && !fs.exists(path))
+
+test "kv_demo leaves an occupied path alone":
+ pb = fs.temp_file_path("qq_kv_taken_")?
+ path = pb.as_str()
+ file = fs.create_excl(path)?
+ defer: _ = fs.remove(path)
+ file.write_all("keep")?
+ file.close()
+ _ = run_demo(path, 2, 2) !io {
+  data = fs.read_buf(path)?
+  assert(data.as_str() == "keep")
+  return
+ }
+ assert(false)
 
 main() uses io alloc:
- demo_path = "/tmp/qq_kv_demo.wal"
+ pb = fs.temp_file_path("qq_kv_demo_") !io { io.eprintln("kv_demo: temp path failed"); return }
+ demo_path = pb.as_str()
  crc, wal_b, wal_a = run_demo(demo_path, 1000, 10000) !_ { io.eprintln("kv_demo: demo failed"); return }
  if crc != GOLDEN_CRC_1K || fs.exists(demo_path) { io.eprintln("kv_demo: verification mismatch"); return }
  kpool = str.buf_with_cap(12000); vpool = str.buf_with_cap(20000)
@@ -102,25 +121,20 @@ main() uses io alloc:
  ks = str.split_byte(kpool.as_str(), '\n'); vs = str.split_byte(vpool.as_str(), '\n')
  tp uint[9]; tb uint[9]; tg uint[9]; tc uint[9]; to uint[9]; sink = 0
  wp = 0; wb = 0; wg = 0; wc = 0; wo = 0
- sink += _bench_one(demo_path, ks.as_slice(), vs.as_slice(), &wp, &wb, &wg, &wc, &wo) !_ { io.eprintln("kv_demo: warmup failed"); return }
+ sink += _bench_one(ks.as_slice(), vs.as_slice(), &wp, &wb, &wg, &wc, &wo) !_ { io.eprintln("kv_demo: warmup failed"); return }
  for r..9:
   p = 0; b = 0; g = 0; c = 0; o = 0
-  sink += _bench_one(demo_path, ks.as_slice(), vs.as_slice(), &p, &b, &g, &c, &o) !_ { io.eprintln("kv_demo: bench failed"); return }
+  sink += _bench_one(ks.as_slice(), vs.as_slice(), &p, &b, &g, &c, &o) !_ { io.eprintln("kv_demo: bench failed"); return }
   tp[r] = p; tb[r] = b; tg[r] = g; tc[r] = c; to[r] = o
  _sort9(tp[..]); _sort9(tb[..]); _sort9(tg[..]); _sort9(tc[..]); _sort9(to[..])
- out = str.buf_new()
- out.push("kv_demo crc=0x"); out.push_uint_fmt(crc as uint, (1 << 8) | 8)
- out.push(" wal_bytes="); out.push_u64(wal_b); out.push("->"); out.push_u64(wal_a)
- out.push(" sink="); out.push_u64(sink); io.println(out.as_str())
+ out = str.buf_with_cap(192)
+ out.push(f"kv_demo crc=0x{crc:08x} wal_bytes={wal_b}->{wal_a} sink={sink}")
+ io.println(out.as_str())
  out.clear()
- out.push("median_ops_s: put="); out.push_u64(_ops_s(1000, tp[4]))
- out.push(" batch_put="); out.push_u64(_ops_s(1000, tb[4]))
- out.push(" get="); out.push_u64(_ops_s(10000, tg[4]))
- out.push(" compact="); out.push_u64(_ops_s(1, tc[4]))
- out.push(" reopen="); out.push_u64(_ops_s(1, to[4])); io.println(out.as_str())
+ out.push(f"median_ops_s: put={_ops_s(1000, tp[4])} batch_put={_ops_s(1000, tb[4])} get={_ops_s(10000, tg[4])}")
+ out.push(f" compact={_ops_s(1, tc[4])} reopen={_ops_s(1, to[4])}")
+ io.println(out.as_str())
  out.clear()
- out.push("median_us: put_1k="); out.push_u64(tp[4] / 1000)
- out.push(" batch_1k="); out.push_u64(tb[4] / 1000)
- out.push(" get_10k="); out.push_u64(tg[4] / 1000)
- out.push(" compact_500="); out.push_u64(tc[4] / 1000)
- out.push(" reopen_500="); out.push_u64(to[4] / 1000); io.println(out.as_str())
+ out.push(f"median_us: put_1k={tp[4] / 1000} batch_1k={tb[4] / 1000} get_10k={tg[4] / 1000}")
+ out.push(f" compact_500={tc[4] / 1000} reopen_500={to[4] / 1000}")
+ io.println(out.as_str())

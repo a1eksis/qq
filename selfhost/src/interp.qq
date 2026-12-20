@@ -9,14 +9,13 @@ struct RunRes:
 RunRes.close() uses alloc { stdout.close(); stderr.close() }
 
 /// Runs `entry` with host OS/FS/net/process builtins enabled (used by CLI `qq run`/`test -t interp`).
-run_fn_os(sm *tys.Sema, entry uint, argv []str, release bool) RunRes uses alloc mem io sync net: _run_fn(sm,entry,argv,release,false)
+run_fn_os(sm *tys.Sema, entry uint, argv const []str, release bool) RunRes uses alloc mem io sync net: _run_fn(sm,entry,argv,release,false)
 
 test_fn(sm *tys.Sema,entry uint,redirect,release bool) ?bool uses alloc mem io sync net:
- use argv=vec.new<str>()
- use ir=_run_fn(sm,entry,argv.as_slice(),release,redirect)
+ use ir=_run_fn(sm,entry,[],release,redirect)
  if ir.unsupported: none else: ir.ok&&ir.code==0
 
-_run_fn(sm *tys.Sema, entry uint, argv []str, release,redirect bool) RunRes uses alloc mem io sync net:
+_run_fn(sm *tys.Sema, entry uint, argv const []str, release,redirect bool) RunRes uses alloc mem io sync net:
  if entry == NO || entry >= sm.fns.len:
   return RunRes{code=TRAP_MEM stdout=str.buf_new() stderr=str.buf_new()}
  vm = vm_new(sm, argv, true); vm.redirect=redirect; vm.release=release
@@ -404,7 +403,7 @@ _exec_for_iter(vm *Vm, st Stmt, si tys.StmtInfo):
   if st.flag: wr_u64(vm, loc_addr(vm, si.var2_id), idx)
   if esz > 0 && idx > (0xffffffffffffffff / esz) { interp_rt.trap(vm, TRAP_MEM); break }
   ea = base + idx * esz
-  if is_scalar(vm.sm, si.var_ty) { sv = rd_scalar(vm, ea, si.var_ty); wr_scalar(vm, va, si.var_ty, sv) }
+  if is_scalar(vm.sm, si.var_ty): wr_scalar(vm, va, si.var_ty, rd_scalar(vm, ea, si.var_ty))
   else: mem_copy(vm, va, ea, esz)
   if vm.flow != FL_NONE: break
   skip = false
@@ -460,7 +459,8 @@ exec_match_val(vm *Vm, scrut, a_s, a_n, rslot, rty uint) uses alloc mem io sync 
    for bi..pi0.b_n:
     pb = vm.sm.pbinds[pi0.b_s + bi]; if pb.var_id == NO: continue
     bj = patterns.bind_index(vm.sm, ar.p_s, ar.p_s + hit, bi)
-    if bj != NO && bj < vh.f_n { fa = sa + vm.sm.vfields[vh.f_s + bj].off; la = loc_addr(vm, pb.var_id); if is_scalar(vm.sm, pb.ty) { sv = rd_scalar(vm, fa, pb.ty); wr_scalar(vm, la, pb.ty, sv) } else: mem_copy(vm, la, fa, vm.sm.ty_size(pb.ty)) }
+    if bj != NO && bj < vh.f_n:
+     bind_slot(vm, pb.var_id, pb.ty, sa + vm.sm.vfields[vh.f_s + bj].off)
     push_imp(vm, pb.var_id, true)
   ms,mn=drop_plan.match_drops_of(vm.sm,arm_idx)
   for k..mn:

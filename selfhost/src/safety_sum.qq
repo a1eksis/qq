@@ -1,5 +1,7 @@
 /// Interprocedural safety summaries: owning structs, mutates-self/param, borrow/arena flow, global stores, closes.
 import ast.*; import safety_util.*; import tys.*
+// mut_self is zero for no writes, one for general writes and two for scalar fields.
+SCALAR_WRITE = 2
 struct SafetySum:
  owning, is_ar, has_ar, mut_self Vec<byte>
  rebound, ret_b, ret_a, stores_global, closes_arg, must_closes_arg, closes_ptr, mut_param, arena_mut, backing_mut, iface_cl, iface_sg Vec<uint>
@@ -15,6 +17,7 @@ SafetySum.stores_to_global(fid, slot uint) bool: slot >= 64 || (stores_global[fi
 SafetySum.closes_slot(fid, slot uint) bool: slot >= 64 || (closes_arg[fid] & (1 << slot)) != 0
 SafetySum.must_closes_slot(fid, slot uint) bool: slot < 64 && (must_closes_arg[fid] & (1 << slot)) != 0
 SafetySum.mutates_slot(fid, slot uint) bool: slot >= 64 || (mut_param[fid] & (1 << slot)) != 0
+SafetySum.scalar_receiver(fid uint) bool: mut_self[fid]==SCALAR_WRITE
 SafetySum.arena_mutates_slot(fid, slot uint) bool: slot >= 64 || (arena_mut[fid] & (1 << slot)) != 0
 SafetySum.is_arena_slot(fid, slot uint) bool: slot < 64 && !closes_slot(fid, slot) && !arena_mutates_slot(fid, slot) && (ret_a[fid] & (1 << slot)) != 0
 
@@ -405,7 +408,9 @@ compute_summaries_cg(sm *Sema, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>) Sa
  _flow_fp(sm, &out, cg_head, cg_edges)
  drop_live.compute_must_closes(sm, &out, cg_head, cg_edges)
  safety_arena.compute_iface_summaries(sm, &out)
- for fi..nf: out.mut_self[fi] = if sm.fns[fi].recv != NO && (out.mut_param[fi] & 1) != 0: 1 else: 0
+ for fi..nf:
+  if sm.fns[fi].recv!=NO && (out.mut_param[fi]&1)!=0:
+   out.mut_self[fi]=if safety_cursor.scalar(sm,&out,fi): SCALAR_WRITE else: 1
  out
 
 _flow_fp(sm *Sema, out *SafetySum, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>) uses alloc mem:

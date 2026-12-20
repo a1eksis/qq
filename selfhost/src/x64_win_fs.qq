@@ -40,7 +40,8 @@ emit_chmod_exec(a *Asm, imps *Vec<str>, path_pos, free_pos uint) uint uses alloc
  p
 
 // Strip the extended DOS prefix for drives and UNC shares. Copy forward
-// into the original buffer so the returned pointer remains freeable.
+// into the original buffer so the returned pointer remains freeable, then
+// normalize `\` to `/` so cross-platform path predicates work identically.
 _dos_name(a *Asm):
  a.mov_rr(RAX, RSI); a.mov_rr(RDX, RDI)
  a.cmp_i(RDX, 7); j_short = a.jcc_rel32(CC_B)
@@ -57,6 +58,14 @@ _dos_name(a *Asm):
  a.u8(0xf3); a.u8(0xa4) // rep movsb
  a.store(RDI, 0, RCX, 1) // rep consumed RCX, now zero
  a.patch_here(j_short); a.patch_here(j_plain); a.patch_here(j_not_unc); a.patch_here(j_other)
+ a.xor32(RCX, RCX); a.test_(RDX, RDX); j_norm = a.jcc_rel32(CC_E)
+ lp = a.pos()
+ a.load_idx(R8, RAX, RCX, 0, 0, 1)
+ a.cmp_i(R8, 92); j_keep = a.jcc_rel32(CC_NE)
+ a.store_idx_i(RAX, RCX, 0, 0, 47, 1)
+ a.patch_here(j_keep)
+ a.add_i(RCX, 1); a.cmp(RCX, RDX); a.jcc_pos(CC_B, lp)
+ a.patch_here(j_norm)
 
 emit_realpath(a *Asm, imps *Vec<str>, path_pos, alloc_pos, free_pos uint) uint uses alloc:
  p = prolog(a, 3, RBX, RSI, RDI, 56)

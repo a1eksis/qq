@@ -485,3 +485,14 @@ try_br_short_str(g *AGen, op, lhs, rhs uint, on_true bool) bool uses alloc mem:
   else { off = g.loc_off[lid]; if ln == 0: ld64_fp(g, 15, off + 8) elif off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(14, 15, 29, off as int) } else { fp_addr(g, 14, off); g.a.ldp_off(14, 15, 14, 0) } }
  else { if a64_expr.is_addr(g, var_e): a64_expr.emit_addr(g, var_e) else: a64_expr.emit_val(g, var_e, 0); if ln == 0: g.a.ldr_uoff(15, 0, 8, 8) else: g.a.ldp_off(14, 15, 0, 0) }
  emit_short_str_cmp(g, pr, lr, s, (op == BO_EQ) == on_true); true
+emit_ret_copy(g *AGen, sr, rs, rty uint) uses alloc mem:
+ if g.sm.is_opt(rty) { isz = g.sm.ty_size(g.sm.unwrap_opt(rty)); a64_opt4.emit_copy_fp_src(g, sr, rs, isz); ld_fp_scalar(g, 17, rs + isz, T_U8); if isz <= 4095: g.a.str_uoff(17, sr, 1, isz) else { g.a.add_sub_const(15, sr, isz, 16, false); g.a.str_uoff(17, 15, 1, 0) } }
+ else: a64_opt4.emit_copy_fp_src(g, sr, rs, g.sm.ty_size(rty))
+try_ret_opt_local(g *AGen, eid uint) bool uses alloc mem:
+ f = g.sm.fns[g.cur_fn]; sm = g.sm; if f.ens_n != 0 || g.clean.len != 0 || f.ret_lid != NO || !fn_has_sret(sm, f.ret, f.fallible) || !sm.is_opt(f.ret): return false
+ inn = sm.unwrap_opt(f.ret); ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; isz = sm.ty_size(inn)
+ if ei.ty != inn || is_scalar(sm, inn) || ex.kind != EK_IDENT || ei.rk != RK_LOCAL || is_sroa_loc(g, ei.r1) || drop_plan.has_temp(sm, eid): return false
+ sr = if g.sret_reg != 0: g.sret_reg elif isz <= 128 { ld64_fp(g, 0, g.sret_off); 0 } else { ld64_fp(g, 14, g.sret_off); 14 }
+ if is_sp_param(g, ei.r1) { ld_loc(g, 15, g.sp_ptr[ei.r1], T_U64); ld_loc(g, 16, g.sp_len[ei.r1], T_U64); g.a.stp_off(15, 16, sr, 0) } elif is_ptr_param(g, ei.r1) { pl = g.sp_ptr[ei.r1]; pr = g.loc_reg[pl]; if pr == 0 { ld64_fp(g, 15, g.loc_off[pl]); pr = 15 }; emit_copy(g, sr, pr, isz) } else { a64_opt4.emit_copy_fp_src(g, sr, g.loc_off[ei.r1], isz) }
+ if isz > 128 { ld_sret(g, 14); sr = 14 }; g.a.movz(17, 1, 0); if isz <= 4095: g.a.str_uoff(17, sr, 1, isz) else { g.a.add_sub_const(15, sr, isz, 16, false); g.a.str_uoff(17, 15, 1, 0) }
+ if sr != 0 { g.a.mov_reg(0, sr) }; if f.fallible { g.a.movz(1, 0, 0) }; emit_epilog(g); true

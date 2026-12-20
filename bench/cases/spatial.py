@@ -148,6 +148,10 @@ main() uses io:
  q = p + 16
  assert(*(q - 8) == 22)
  assert((q - p) == (16 as int))
+ d int=p-q
+ assert(d==-16 && p-p==0)
+ assert(*(8+p)==22)
+ assert(q+d==p)
  p += 8
  assert(*p == 22)
  p -= 8
@@ -365,6 +369,18 @@ const More uint[2]=[Count,WIDTH]
 main():
  assert(Sizes.len==4 && Sizes[0]==8 && Sizes[1]==8)
  assert(Sizes[2]==9 && Sizes[3]==16 && More[0]==4 && More[1]==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "a64_shared_immediate", "spatial", "run", "pass",
+        """width(raw byte[4]) uint:
+ local byte[4]
+ assert(local.len==raw.len)
+ assert(local.len-raw.len==0)
+ local.len+raw.len
+main():
+ block byte[4]
+ assert(width(block)==8)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(

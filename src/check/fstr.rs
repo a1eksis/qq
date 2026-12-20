@@ -18,6 +18,7 @@ pub(super) fn may_exit(a: &Arena, id: ExprId) -> bool {
         | Expr::AddrOf(inner) | Expr::Deref(inner) => may_exit(a, *inner),
         Expr::Index { base: l, idx: r, .. } | Expr::Binary { lhs: l, rhs: r, .. }
         | Expr::Coalesce { lhs: l, rhs: r } => may_exit(a, *l) || may_exit(a, *r),
+        Expr::ChainedCmp { vals, .. } => vals.iter().any(|&v| may_exit(a, v)),
         Expr::Slice { base, start, end } => may_exit(a, *base) || start.is_some_and(|x| may_exit(a, x)) || end.is_some_and(|x| may_exit(a, x)),
         _ => true,
     }

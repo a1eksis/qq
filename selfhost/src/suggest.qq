@@ -19,16 +19,19 @@ _add(c Choice,s str) Choice:
  if c.ambiguous||s==c.hit||!_near(c.want,s): return c
  Choice{c.want s c.hit.len>0}
 
+// Lexer names borrow the source. Exclude synthetic names outside it.
+name_start(ctx const *Ctx,ex Expr) ?uint:
+ if ex.file>=ctx.files.len: return none
+ raw=ctx.files[ex.file].src
+ start=trust { (ex.s.ptr as uint)-(raw.ptr as uint) }
+ if start<=raw.len&&ex.s.len<=raw.len-start: start else: none
+
 _report(ctx *Ctx,ex Expr,c Choice,code,prefix str):
  msg=pool.join3(&ctx.sp,prefix,ex.s,"'")
- if !c.ambiguous&&c.hit.len>0&&ex.file<ctx.files.len:
-  raw=ctx.files[ex.file].src
-  // Lexer names borrow the source. Exclude synthetic names outside it.
-  start=trust { (ex.s.ptr as uint)-(raw.ptr as uint) }
-  if start<=raw.len&&ex.s.len<=raw.len-start:
-   end=start+ex.s.len
+ if !c.ambiguous&&c.hit.len>0:
+  if start=name_start(ctx,ex):
    sb=f"{msg} (try '{c.hit}')"
-   err_fix_at(ctx,code,ex.file,ex.line,ex.col,ctx.sp.take(&sb),FX_NONE,start,c.hit,end)
+   err_fix_at(ctx,code,ex.file,ex.line,ex.col,ctx.sp.take(&sb),FX_NONE,start,c.hit,start+ex.s.len)
    return
  err_code(ctx,code,ex.file,ex.line,ex.col,msg)
 

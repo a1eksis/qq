@@ -360,14 +360,14 @@ _check_fields(cfg ScopeCfg, sc *Scope, ra *query_cache.RefAcc, m Mod, first peer
 
 struct Edit: path,before,after Buf
 Edit.close() uses alloc { path.close(); before.close(); after.close() }
-load_files(ctx *Ctx, files *Vec<str>) bool uses alloc mem io { empty=vec.new<Edit>(); load_edits(ctx,files,empty.as_slice()) }
+load_files(ctx *Ctx, files *Vec<str>) bool uses alloc mem io: load_edits(ctx,files,[])
 
-load_edits(ctx *Ctx,files *Vec<str>,edits []Edit) bool uses alloc mem io:
+load_edits(ctx *Ctx,files *Vec<str>,edits const []Edit) bool uses alloc mem io:
  plan=query_cache.new(false)
  load_plan(ctx,files,edits,&plan)
 
 /// Replay the same path, package and trust checks. Reuse only identical module inputs.
-load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool uses alloc mem io:
+load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bool uses alloc mem io:
  count=0; plan.changed=false
  lsp = pool_new()
  fdir = if files.len > 0: str.path_dir(files[0]) else: "."
@@ -388,6 +388,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
  dc = _dc_new(); ps = _pkg_new(if mf.found: mf.root else: "")
  seen_p = map.str_new(); seen_n = map.str_new(); miss = map.str_new(); rmap = map.str_new()
  refs = vec.new<str>(); psc = prs.scratch_new(); toks = vec.new<tok.Tok>(); ind = vec.new<uint>()
+ tail=query_cache.Tail{copy=pool_new()}
  cfg = ScopeCfg{dirs=&dirs roots=&user_roots}
  sc = Scope{dc=&dc ps=&ps seen=&seen_p}
  q = vec.new<QMod>(); bindings=vec.new<Binding>(); ok=true
@@ -427,13 +428,20 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
   replay=mid<plan.edges.len
   if replay && !plan.matches(ctx,mid,np,mnm,src,trusted):
    // The queue only refers to roots and the verified prefix. Parse this read in place.
-   plan.rewind(ctx,mid); replay=false
+   tail.save(plan,ctx,mid)
+   plan.rewind(ctx,mid,tail.end!=0); replay=false
   pe=ctx.exprs.len; pt_s=ctx.tys.len; first=peer_refs.start(ctx)
+  cached=NO
   if replay: free_str(src)
   else:
    if !str.is_utf8(src) { free_str(src); ok=load_error(ctx,join2(&lsp,"qqc: invalid UTF-8 source: ",np)); break }
    np_c = ctx.sp.dup(np); mnm_c = ctx.sp.dup(mnm)
-   ctx.files.push(File{=src path=np_c})
+   file=File{=src path=np_c}
+   if mid<tail.end:
+    old=ctx.files[mid].src
+    cached=tail.reuse(old,np,mnm,src,trusted,&refs)
+    free_str(old); ctx.files[mid]=file
+   else: ctx.files.push(file)
    lex.lex_into(ctx,mid,src,&toks,&ind)
    mid = prs.parse_module_with(ctx, mnm_c, mid, &toks, &psc)
    ctx.mods[mid].is_std = trusted
@@ -444,18 +452,20 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
    bindings.push(Binding{slot=m.imp_s+ii path=ir.item.canon})
    if ir.st == _ST_OK && ir.item.path.len > 0: q.push(ir.item)
   if !ok: break
-  pm=if replay: plan.edges[mid].prelude elif sdir.len>0 || plan.keep: imports.collect_prelude_refs(ctx,m,pe,pt_s) else: 0
+  pm=if replay: plan.edges[mid].prelude elif ctx.errs==0: cached else: NO
+  scan=pm==NO
+  if scan: pm=if sdir.len>0 || plan.keep: imports.collect_prelude_refs(ctx,m,pe,pt_s) else: 0
   if sdir.len > 0:
    if (pm & 1) != 0 { pv = _probe(&lsp, cfg, &sc, sdir, "vec", sdir_c, "std/vec", "", sdir, sdir_c, NO, true); if pv.st == _ST_OK && pv.item.path.len > 0: q.push(pv.item) }
    if (pm & 2) != 0 { ps2 = _probe(&lsp, cfg, &sc, sdir, "str", sdir_c, "std/str", "", sdir, sdir_c, NO, true); if ps2.st == _ST_OK && ps2.item.path.len > 0: q.push(ps2.item) }
    if sc.err.len>0 { ok=false; break }
   fast_miss = cur.pkg_root.len == 0 && !cur.in_std && _has_dir(cfg.dirs, cdir)
-  if !replay:
+  if scan:
    refs.clear()
    ra = query_cache.RefAcc{=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs gen=(mid+1)<<32 fm=fast_miss&&!plan.keep}
    query_cache.collect(&ra,m,pe,first.stmts,first.pats)
    if ctx.errs==0: _check_fields(cfg,&sc,&ra,m,first)
-   if plan.keep && ctx.errs==0: plan.record(ctx,pm,&refs)
+  if !replay && plan.keep && ctx.errs==0: plan.record(ctx,pm,&refs)
   rs = if replay { e=plan.edges[mid]; plan.names[e.first..e.first+e.n] } else: refs.as_slice()
   for r in rs:
    if fast_miss && miss.has(r): continue
@@ -463,6 +473,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
    if rr.st == _ST_ERR { ok = false; break }
    if rr.st == _ST_OK { if rr.item.path.len > 0: q.push(rr.item) }
    elif fast_miss: miss.set(r, 1)
+ if tail.end>ctx.mods.len: query_cache.trim_files(ctx,ctx.mods.len)
  if sc.err.len>0: ok=load_error(ctx,sc.err.as_str())
  if ok && count<plan.edges.len: plan.rewind(ctx,count)
  // Bind the selected file, including aliases, after assigning module IDs in queue order.

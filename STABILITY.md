@@ -1,4 +1,4 @@
-# `qq` Stability & Machine-Interface Contract (v0.7.2)
+# `qq` Stability & Machine-Interface Contract
 
 This document defines the stability tiers, machine-readable JSON schemas, persistent query protocol, exit codes, diagnostic code registry, keyword rules, reproducibility guarantees, and evolution policy for `qq v0.7.2+`. Pin `bin/qq` (or Stage 0 `qqc`) and `std/` to the exact same repository revision; check the active compiler version with `qq --version`.
 
@@ -18,6 +18,7 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | CLI presets (`c`, `t`, `d`, `s`, `m`, `x`, `v`) | `Stable v0.7+` | `bench/repro_check.py` |
 | `qq c --json` / `qqc check --json` & `--fix --dry-run --json` edit contract | `Stable v0.7+` | `bench/fix_edits.py`, `bench/repro_check.py` |
 | `qq safety --json`, `qq cost --json`, `qq impact --json` | `Stable v0.7+` | `bench/safety_report.py`, `bench/query_session.py` |
+| `qq ownership --json` and `ownership NAME` in `qq serve` | `Evolving` | `bench/query_session.py` |
 | `qq find --json` and `find TERMS...` in `qq serve` | `Evolving` | `bench/find.py`, `bench/cli_resources.py` |
 | `qq sigs --json`, `qq map --json`, `qq verify --json`, `qq test --json` | `Stable v0.7+` | `bench/query_session.py`, `bench/repro_check.py` |
 | `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `refs`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
@@ -44,8 +45,9 @@ Consumers MUST tolerate additive fields on every JSON object, treat human-readab
 
 - Single-object envelope: `{"ok": bool}` plus optional `"errors": [Diag]`, `"warnings": [Diag]`, `"fixed": uint`, `"edits": [Edit]`, and `"dead": str` (when `--dead` finds unused symbols).
 - `Diag` object: `{"code": str, "file": str, "line": uint, "col": uint, "msg": str}` plus optional `"mutation": {"file": str, "line": uint, "col": uint}` (on `E130` when the invalidating mutation site is uniquely tracked) and optional `"suggest": {"p": [uint, uint], "s": str}` (on `E107`/`E108`/`E109` when a unique single-edit spelling correction exists).
-- Compiler-specific diagnostic fields (`Evolving`): `bin/qq` may include `"fix": "add_try:..." | "add_err:..." | "add_eff:..."`, while Stage 0 `qqc` may include `"level": "error"|"warning"` and `"fix": {"line": uint, "p": [uint, uint], "old": str, "new": str}`. Cross-compiler consumers MUST apply source patches from the top-level `"edits"` array rather than per-diagnostic `"fix"`.
-- `qq check --fix --dry-run --json` (`Stable v0.7+`): Runs one repair pass without modifying files and returns `"fixed": uint` and `"edits": [{"file": str, "p": [uint, uint], "s": str}]` in descending byte-offset order per file so consumers can replay edits sequentially on original bytes. `--fix` repairs `E104`, `E105`, and `E112` only and NEVER auto-applies `"suggest"` spans. `qq check --fix --atomic` rechecks repaired files in memory before publishing writes with best-effort multi-file rollback on write failure.
+- Compiler-specific diagnostic fields (`Evolving`): `bin/qq` may include `"fix": "add_try:..." | "add_err:..." | "add_eff:..." | "add_view:.as_str()"`, while Stage 0 `qqc` may include `"level": "error"|"warning"` and `"fix": {"line": uint, "p": [uint, uint], "old": str, "new": str}`. Cross-compiler consumers MUST apply source patches from the top-level `"edits"` array rather than per-diagnostic `"fix"`.
+- `qq check --fix --dry-run --json` (`Stable v0.7+`): Runs one repair pass without modifying files. When edits are available, the response includes `"fixed": uint` and `"edits": [{"file": str, "p": [uint, uint], "s": str}]` in descending byte-offset order per file so consumers can replay edits sequentially on original bytes. `--fix` repairs `E104`, `E105`, `E112` and selected `E116` comparisons. For binary `==` or `!=` between a named `str.Buf` and another named buffer, byte view identifier or string literal, it inserts `.as_str()` after each buffer name. It never applies `"suggest"` spans automatically. `qq check --fix --atomic` rechecks repaired files in memory before publishing writes with best-effort multi-file rollback on write failure.
+- Read-only checks resolve a missing `std/NAME` or `std/NAME.qq` root through the SDK, as in `qq serve`. An existing literal path takes precedence. All `--fix` modes, including previews, use only the requested paths or manifest roots.
 - Legacy `qqc check --jsonl` (`Evolving`, Stage 0 only): Emits zero output on clean success; on diagnostics, streams one `Diag` JSON object per line in discovery order followed by an optional `{"fixed": uint, "edits": [Edit]}` summary line.
 
 ### `qq explain E130 [--json]` (`Evolving`)
@@ -72,6 +74,15 @@ Look up one registered `E` code with three decimal digits. The compiler reads it
 - Without `--count`: emits a JSON array `[ImpactRow, ...]` ordered by shortest static dependency depth, where each `ImpactRow` is `{"file": str, "line": uint, "col": uint, "depth": uint, "kind": "fn"|"test", "name": str}`. Edges cover direct calls, global initializers, function values, interface conversions, and compiler-generated helpers; dynamic dispatch targets may be missed.
 - With `--count`: emits the non-negative integer total on `stdout`.
 - On missing or ambiguous symbol query: emits `{"ok": false, "err": str, "query": str}` with exit `1`. On check error: exits `1` with check diagnostics.
+
+### `qq ownership NAME --json` (`Evolving`)
+
+`qq ownership Buf.as_str --json std/str.qq` emits `{"ok":true,"name":"str.Buf.as_str","params":["self"],"return_owning":false,"return_from":["self"],"arena_from":[],"may_mutate":[]}`.
+
+- `params` lists the receiver, if any, followed by parameters in declaration order. The other arrays use the same names and order.
+- `return_owning` classifies the result type. An optional owner still has an owning type when the runtime value is `none`. `return_from` lists possible input dependencies, including borrows and transfers. `arena_from` lists possible arena sources. `may_mutate` lists inputs flagged by the checker's parameter mutation summary. An empty array alone cannot establish independence or purity.
+- Optional `scalar_only` lists inputs whose mutations the checker confined to scalar fields. Optional `return_field` names the receiver field that supplies a returned byte view. For example, `qq ownership Reader.take --json std/bytes.qq` reports `"scalar_only":["self"]` and `"return_field":"src"`. A missing key means the checker offers no such proof. A caller must still preserve the storage that backs the view.
+- Qualify ambiguous names with the receiver or module. Missing, ambiguous, generic or unavailable summaries and functions with more than 63 explicit parameters return `{"ok":false,"err":str,"query":str}` with status 1. Check failures return the usual diagnostic envelope. Invalid arguments exit with status 2.
 
 ### `qq find TERMS... --json` (`Evolving`)
 
@@ -123,8 +134,9 @@ Look up one registered `E` code with three decimal digits. The compiler reads it
   - `x NAME [-b N | --bytes N]` — returns `{"ok":true,"out": str}` containing `qq x NAME` (definition, callees, references), capped to `N` UTF-8 bytes (`N >= 4`; `...\n` marks truncation).
   - `refs NAME [--count]` — returns `{"ok":true,"out":[...]}` with the same direct reference rows as `qq refs NAME --json`. Each row has `file`, `line`, `col`, `in` and `src`. With `--count`, `out` is the number of rows. A missing name gives an empty list or zero. Reference searches need a successful parse and work even when type checking fails.
   - `impact NAME [--tests] [--count]` — returns `{"ok":true,"out": [ImpactRow]}` or `{"ok":true,"out": uint}` (with `--count`).
+  - `ownership NAME` returns the `qq ownership NAME --json` object directly (`Evolving`).
   - `find TERMS...` returns `{"ok":true,"out":[...]}` with the same ranked rows as `qq find --json`. Send plain whitespace-separated terms, for example `find parse decimal`. The search covers the entire standard library even if the project fails to load. The session reuses the index only while module paths and file contents still match. Missing terms or flags return `{"ok":false,"err":"expected find TERMS..."}`.
-- **Error replies:** Oversized lines return `{"ok":false,"err":"request exceeds 4096 bytes"}`; invalid UTF-8 lines return `{"ok":false,"err":"invalid UTF-8 request"}`; malformed commands return `{"ok":false,"err":"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | find TERMS..."}`; missing or ambiguous `impact` symbols return `{"ok":false,"err": str, "query"?: str}`; check/parse failures return `{"ok":false,"errors":[...]}` matching `qq c --json`.
+- **Error replies:** Oversized lines return `{"ok":false,"err":"request exceeds 4096 bytes"}`; invalid UTF-8 lines return `{"ok":false,"err":"invalid UTF-8 request"}`; malformed commands return `{"ok":false,"err":"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | ownership Name | find TERMS..."}`; missing or ambiguous `impact` symbols return `{"ok":false,"err": str, "query"?: str}`; check/parse failures return `{"ok":false,"errors":[...]}` matching `qq c --json`.
 - **Fresh-process equivalence:** For every request and file edit state (including same-mtime rewrites, symlink swaps, manifest edits, and added/removed peer modules), `qq serve` replies MUST match a fresh `bin/qq` process byte for byte (verified continuously by `bench/query_session.py`).
 
 ## Diagnostic Code Permanence (`Stable v0.7+`)

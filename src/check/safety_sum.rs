@@ -1,7 +1,7 @@
 use super::collect::Checker;
 use super::fx::*;
 use super::safety_cache::{FlowCache, FlowInputs};
-pub(super) use super::safety_arena::{SafetySummaries, StoreMat};
+pub(super) use super::safety_arena::{ReceiverWrite, SafetySummaries, StoreMat};
 use super::safety_util::*;
 use super::*;
 
@@ -75,13 +75,18 @@ impl Checker<'_> {
         fg_map = self.compute_fnptr_glob(&st_g, |ty, f, shift| {
             super::safety_arena::merge_stores(fnptr_stores.entry(ty).or_default(), &st_m[f.0 as usize], shift);
         });
-        let mut_self = self.fns.iter().zip(&mp_a).map(|(s, &m)| (s.recv.is_some() || s.recv_enum.is_some()) && m & 1 != 0).collect();
+        let receiver_write = self.fns.iter().zip(&mp_a).map(|(s, &m)| {
+            if (s.recv.is_some() || s.recv_enum.is_some()) && m & 1 != 0 { ReceiverWrite::Other } else { ReceiverWrite::None }
+        }).collect();
         let mut sum = SafetySummaries {
-            owning, is_ar, has_ar, fn_must_close_arg: vec![0; nf], fn_mutates_self: mut_self, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
+            owning, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
             fn_stores_arg: st_m, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_mutates_param: mp_a,
             fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_stores, fnptr_glob: fg_map, closure_cap_flows,
         };
-        if conv_f { self.compute_must_close_args(arena, &mut sum); }
+        if conv_f {
+            self.compute_must_close_args(arena, &mut sum);
+            self.classify_receivers(arena, &mut sum);
+        }
         sum
     }
 

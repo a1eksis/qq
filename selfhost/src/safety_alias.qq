@@ -41,12 +41,10 @@ collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
  sm = sc.sm; ctx = sm.ctx; smk = sc.c_segs.len; cur = id
  while cur != NO && cur < ctx.exprs.len:
   ei = &sm.einfo[cur]; rk = ei.rk
-  if rk == RK_SELF_FIELD:
-   fnm = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].name
-   sc.c_segs.push(fnm)
-   pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
-   _push_pk(sc, to_ar, PlaceKey{grp=grp rk=_vid_rk(sc.self_vid) pid=pid}); return
-  if rk == RK_SELF:
+  if rk in RK_SELF_FIELD,RK_SELF:
+   if rk == RK_SELF_FIELD:
+    fnm = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].name
+    sc.c_segs.push(fnm)
    pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
    _push_pk(sc, to_ar, PlaceKey{grp=grp rk=_vid_rk(sc.self_vid) pid=pid}); return
   if rk == RK_GLOBAL:
@@ -117,7 +115,7 @@ push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses a
    for i..gs.len { gi = gs[i]; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=rm}) }
    gs.close()
 
-_is_iface_or_clos(sm *Sema, t uint) bool: t != NO && (sm.tys[t].kind == K_IFACE || sm.tys[t].kind == K_CLOSURE)
+_is_iface_or_clos(sm *Sema, t uint) bool: t != NO && (sm.tys[t].kind in K_IFACE,K_CLOSURE)
 
 param_type(sm *Sema, callee,pi uint) uint:
  cei=&sm.einfo[callee]; rk=cei.rk
@@ -141,7 +139,7 @@ call_arg_is_mut(sm *Sema, callee uint, pi uint) bool uses alloc:
  if rk == RK_BUILTIN:
   bid = cei.r1
   if bid == BI_DROP_VAL: return cei.r2 != NO && pi == 0
-  if bid == BI_STORE || bid == BI_MEMZERO || bid == BI_MEMCPY || bid == BI_FREE || bid == BI_REALLOC || bid == BI_SYS_RANDOM || bid == BI_SHA256_BLOCK: return pi == 0
+  if bid in BI_STORE,BI_MEMZERO,BI_MEMCPY,BI_FREE,BI_REALLOC,BI_SYS_RANDOM,BI_SHA256_BLOCK: return pi == 0
   if bid == BI_READ_FD: return pi == 1
   if bid == BI_POLL: return pi == 2
   return false
@@ -162,7 +160,7 @@ store_aliases(sc *SCtx,st *State,dst,base uint) Vec<uint> uses alloc:
  if base==NO || sc.fid==NO: return out
  sm=sc.sm; ty=sm.einfo[base].ty
  if ty==NO || sm.tys[ty].kind!=K_SLICE: return out
- f=sm.fns[sc.fid]
+ f=&sm.fns[sc.fid]
  use origins=safety_borrow.expr_owners(sc,base,st)
  for root in origins.b:
   if (root&SLICE_PARAM)==0: continue
@@ -184,7 +182,7 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) u
  if k==EK_ADDROF:
   ea=ex.a; push_keys(sc,grp,ea,em,st,to_mut)
   if ctx.exprs[ea].kind==EK_INDEX:
-   base=ctx.exprs[ea].a; b=sm.einfo[base]
+   base=ctx.exprs[ea].a; b=&sm.einfo[base]
    if b.ty!=NO && (sm.tys[b.ty].kind in K_SLICE,K_BYTES):
     via=if b.rk==RK_LOCAL: SLICE_PARAM|b.r1 else: 0
     ow=safety_borrow.expr_owners(sc,base,st)
@@ -192,8 +190,8 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) u
     own_close(&ow)
   return
  if k==EK_SLICE:
-  base=ex.a; blk=sm.einfo[base]
-  if blk.ty!=NO && (sm.tys[blk.ty].kind in K_SLICE,K_BYTES):
+  base=ex.a; bt=sm.einfo[base].ty
+  if bt!=NO && (sm.tys[bt].kind in K_SLICE,K_BYTES):
    push_arg_borrows(sc,grp,base,em,st,to_mut)
    return
  if k == EK_FIELD && ex.s.len == 3 && ex.s == "ptr":
@@ -209,19 +207,18 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) u
   for i..iv: _push_agg_elem(sc, grp, ctx.cargs[ed + i].val, em, st, to_mut)
   return
  if !(ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0): return
- mt = em || _is_iface_or_clos(sm, ty)
  if k == EK_IDENT && rk == RK_LOCAL:
-  v = r1; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=v pid=0 is_mut=mt})
+  v = r1; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=v pid=0 is_mut=em})
   if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
-   for i..st.borrows.len { if st.borrows[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=st.borrows[i].own pid=0 is_mut=mt}) } }
-   for i..st.glob_alias.len { if st.glob_alias[i].src == v { gi = st.glob_alias[i].own; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=mt}) } }
+   for i..st.borrows.len { if st.borrows[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=st.borrows[i].own pid=0 is_mut=em}) } }
+   for i..st.glob_alias.len { if st.glob_alias[i].src == v { gi = st.glob_alias[i].own; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=em}) } }
   return
  ow = safety_borrow.expr_owners(sc, arg, st)
- for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=ow.b[i] pid=0 is_mut=mt})
+ for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=ow.b[i] pid=0 is_mut=em})
  own_close(&ow)
  if sc.sm.globals.len > 0:
   gs = vec.new<uint>(); expr_globals(sc, arg, st, &gs)
-  for i..gs.len { gi = gs[i]; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=mt}) }
+  for i..gs.len { gi = gs[i]; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=em}) }
   gs.close()
 
 _push_arena_own(sc *SCtx, grp, id uint, st *State) uses alloc:
@@ -240,28 +237,26 @@ _push_arena_own(sc *SCtx, grp, id uint, st *State) uses alloc:
  for i..ow.a.len: sc.al_arena.push(PlaceKey{grp=grp rk=ow.a[i] pid=0})
  own_close(&ow)
 
-_is_no_mut_no_read(sm *Sema, eid, d uint) bool:
- ctx = sm.ctx; id = eid; dp = d
- while dp < 16:
-  ex = &ctx.exprs[id]; k = ex.kind
-  if k <= EK_DOTIDENT: return true
-  if k == EK_FIELD || k == EK_DEREF || k == EK_TRY || k == EK_ADDROF { id = ex.a; dp++; continue }
-  if k == EK_UNARY || k == EK_CAST { id = ex.b; dp++; continue }
-  if k == EK_BINARY { eb = ex.b; ec = ex.c; return _is_no_mut_no_read(sm, eb, dp + 1) && _is_no_mut_no_read(sm, ec, dp + 1) }
-  if k == EK_COALESCE { ea = ex.a; eb = ex.b; return _is_no_mut_no_read(sm, ea, dp + 1) && _is_no_mut_no_read(sm, eb, dp + 1) }
-  return false
- false
-
-_is_no_mut(sm *Sema, eid, d uint) bool:
- ctx = sm.ctx; id = eid; dp = d
- while dp < 16:
-  ex = &ctx.exprs[id]; k = ex.kind
-  if k <= EK_DOTIDENT: return true
-  if k == EK_FIELD || k == EK_DEREF || k == EK_TRY || k == EK_ADDROF { id = ex.a; dp++; continue }
-  if k == EK_UNARY || k == EK_CAST { id = ex.b; dp++; continue }
-  if k == EK_BINARY { eb = ex.b; ec = ex.c; return _is_no_mut(sm, eb, dp + 1) && _is_no_mut(sm, ec, dp + 1) }
-  if k == EK_INDEX || k == EK_COALESCE { ea = ex.a; eb = ex.b; return _is_no_mut(sm, ea, dp + 1) && _is_no_mut(sm, eb, dp + 1) }
-  if k == EK_SLICE { ea = ex.a; eb = ex.b; ec = ex.c; return _is_no_mut(sm, ea, dp + 1) && (eb == NO || _is_no_mut(sm, eb, dp + 1)) && (ec == NO || _is_no_mut(sm, ec, dp + 1)) }
+// Keep indexed reads visible when deciding whether to skip an argument.
+_is_no_mut(sm *Sema, id, depth uint, indexed bool=false) bool:
+ ctx=sm.ctx
+ while depth<16:
+  ex=&ctx.exprs[id]; k=ex.kind
+  if k<=EK_DOTIDENT: return true
+  depth++
+  if k in EK_FIELD,EK_DEREF,EK_TRY,EK_ADDROF { id=ex.a; continue }
+  if k in EK_UNARY,EK_CAST { id=ex.b; continue }
+  if k==EK_BINARY:
+   if !_is_no_mut(sm,ex.b,depth,indexed): return false
+   id=ex.c; continue
+  if k==EK_COALESCE || (indexed && k==EK_INDEX):
+   if !_is_no_mut(sm,ex.a,depth,indexed): return false
+   id=ex.b; continue
+  if indexed && k==EK_SLICE:
+   lo=ex.b; hi=ex.c
+   if !_is_no_mut(sm,ex.a,depth,true): return false
+   if lo!=NO && !_is_no_mut(sm,lo,depth,true): return false
+   return hi==NO || _is_no_mut(sm,hi,depth,true)
   return false
  false
 
@@ -275,10 +270,10 @@ _arg_is_empty(sm *Sema, eid uint) bool:
   if ei.iface_impl != NO || (ty < sm.ty_flags.len && (sm.ty_flags[ty] & 65) != 0): return false
   if k == EK_IDENT: return true
   if k == EK_CAST { id = ex.b; dp++; continue }
-  if k == EK_FIELD: return !(ex.s.len == 3 && ex.s == "ptr") && _is_no_mut_no_read(sm, ex.a, 0)
-  if k == EK_UNARY: return _is_no_mut_no_read(sm, ex.b, 0)
-  if k == EK_DEREF || k == EK_TRY: return _is_no_mut_no_read(sm, ex.a, 0)
-  if k == EK_BINARY: return _is_no_mut_no_read(sm, ex.b, 0) && _is_no_mut_no_read(sm, ex.c, 0)
+  if k == EK_FIELD: return !(ex.s.len == 3 && ex.s == "ptr") && _is_no_mut(sm, ex.a, 0)
+  if k == EK_UNARY: return _is_no_mut(sm, ex.b, 0)
+  if k == EK_DEREF || k == EK_TRY: return _is_no_mut(sm, ex.a, 0)
+  if k == EK_BINARY: return _is_no_mut(sm, ex.b, 0) && _is_no_mut(sm, ex.c, 0)
   return false
  false
 
@@ -291,7 +286,7 @@ _arg_can_mut(sm *Sema, eid uint, pmut bool) bool:
   ex = &ctx.exprs[cur]; k = ex.kind
   if k == EK_CAST { cur = ex.b; dp++; continue }
   if k == EK_STRUCT || k == EK_ARRAY || k == EK_CALL: return true
-  return !_is_no_mut(sm, cur, 0)
+  return !_is_no_mut(sm, cur, 0, indexed=true)
  true
 
 report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>, check_pairs bool, fi, ln, col uint) uses alloc mem io:
@@ -347,7 +342,7 @@ check_sibling_list_aliasing(sc *SCtx, id uint, is_st bool, st *State) uses alloc
   et = sm.einfo[e].ty
   em = et < sm.ty_flags.len && (sm.ty_flags[et] & 2) != 0
   push_arg_borrows(sc, i, e, em, st, false)
-  if ek != EK_IDENT: safety_expr.collect_expr_muts(sc, i, e, st)
+  if ek != EK_IDENT: safety_mut.expr(sc, i, e, st)
   _push_arena_own(sc, i, e, st)
  report_aliasing(sc, st, id, gm, mm, rm, am, 0, &slots, true, fi, ln, col)
  sc.al_grps.truncate(gm); sc.al_muts.truncate(mm); sc.al_reads.truncate(rm); sc.al_arena.truncate(am); sc.al_paths.truncate(pm); slots.close()
@@ -376,7 +371,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   ne = 0; any_m = false; all_u = true; seen_v = 0
   if rk == RK_METHOD:
    ne = 1
-   if sc.sum.mut_self[r1] != 0 || (r2 == 0 && !_is_no_mut(sm, ctx.exprs[ea].a, 0)): any_m = true
+   if sc.sum.mut_self[r1] != 0 || (r2 == 0 && !_is_no_mut(sm, ctx.exprs[ea].a, 0, indexed=true)): any_m = true
    rv0 = if r2 == 1: (if sc.self_vid == NO || (sc.self_vid < st.flags.len && (st.flags[sc.self_vid] & FL_EDGED) == 0): 63 else: NO) else: _unedged_vid(sc, st, ctx.exprs[ea].a)
    if rv0 != NO: seen_v = 1 << rv0 else: all_u = false
   for ai..eival:
@@ -410,18 +405,15 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
  fi = ex.file; ln = ex.line; col = ex.col
  gm = sc.al_grps.len; mm = sc.al_muts.len; rm = sc.al_reads.len; am = sc.al_arena.len; pm = sc.al_paths.len
  g = 0
- if rk == RK_METHOD:
-  rm_ = sc.sum.mut_self[r1] != 0
-  if r2 == 0:
-   rv = ctx.exprs[ea].a; push_recv_borrows(sc, g, rv, rm_, st, false)
-   if ctx.exprs[rv].kind != EK_IDENT: safety_expr.collect_expr_muts(sc, g, rv, st)
+ if rk in RK_METHOD,RK_IFACE_CALL:
+  dynamic = rk == RK_IFACE_CALL
+  mutable = dynamic || sc.sum.mut_self[r1] != 0
+  if dynamic || r2 == 0:
+   rv = ctx.exprs[ea].a
+   push_recv_borrows(sc, g, rv, mutable, st, false)
+   if ctx.exprs[rv].kind != EK_IDENT: safety_mut.expr(sc, g, rv, st)
    _push_arena_own(sc, g, rv, st)
-  elif sc.self_vid != NO: sc.al_grps.push(PlaceBorrow{grp=g rk=sc.self_vid pid=0 is_mut=rm_})
-  g++
- elif rk == RK_IFACE_CALL:
-  rv = ctx.exprs[ea].a; push_recv_borrows(sc, g, rv, true, st, false)
-  if ctx.exprs[rv].kind != EK_IDENT: safety_expr.collect_expr_muts(sc, g, rv, st)
-  _push_arena_own(sc, g, rv, st)
+  elif sc.self_vid != NO: sc.al_grps.push(PlaceBorrow{grp=g rk=sc.self_vid pid=0 is_mut=mutable})
   g++
  for ai..eival:
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
@@ -429,7 +421,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   pi = safety_util.arg_to_param(sm, id, ai)
   exclusive=call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av)
   push_call_borrows(sc,g,av,ea,pi,exclusive,st,false)
-  if ak != EK_IDENT: safety_expr.collect_expr_muts(sc, g, av, st)
+  if ak != EK_IDENT: safety_mut.expr(sc, g, av, st)
   _push_arena_own(sc, g, av, st)
   g++
  amask = 0; slots = vec.new<byte>()
@@ -443,7 +435,10 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   elif rk == RK_IFACE_CALL { if ng > 64 { slots.push(0) }; gg++ }
   for ai..eival:
    av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
-   ar_a = ak > EK_NONE && is_fn_m && !sc.sum.closes_slot(r1, safety_util.arg_to_param(sm, id, ai) + 1) && !sc.sum.arena_mutates_slot(r1, safety_util.arg_to_param(sm, id, ai) + 1) && !safety_sum.in_ar_place(sm, &sc.sum.is_ar, av)
+   ar_a = false
+   if ak > EK_NONE && is_fn_m:
+    slot = safety_util.arg_to_param(sm, id, ai) + 1
+    ar_a = !sc.sum.closes_slot(r1, slot) && !sc.sum.arena_mutates_slot(r1, slot) && !safety_sum.in_ar_place(sm, &sc.sum.is_ar, av)
    if ar_a && gg < 64: amask |= 1 << gg
    if ng > 64: slots.push(if ar_a: 1 else: 0)
    gg++

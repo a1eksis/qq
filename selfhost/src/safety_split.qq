@@ -1,0 +1,122 @@
+/// Track side-effect-free scalar slices at their binding, before any shadowing.
+import ast.*; import tys.*; import safety_state.*
+
+struct _Bound: n uint, local bool
+struct _Span: root uint, lo,hi _Bound
+
+_bound(sm *Sema,id,omitted,root,limit uint,dynamic bool) ?_Bound:
+ if id==NO: return _Bound{omitted false}
+ ei=sm.einfo[id]; e=sm.ctx.exprs[id]
+ if ei.ty!=T_U64: return none
+ if e.kind==EK_INT: return _Bound{e.ival false}
+ if ei.rk==RK_SLICE_LEN && e.kind==EK_FIELD:
+  base=sm.einfo[e.a]
+  if base.rk==RK_LOCAL && base.r1==root: return _Bound{limit false}
+ if e.kind==EK_IDENT:
+  if ei.rk==RK_CONST: return _Bound{ei.r1 false}
+  if dynamic && ei.rk==RK_LOCAL: return _Bound{ei.r1 true}
+ none
+
+_at_most(a,b _Bound) bool:
+ if a.local || b.local: return a.local && b.local && a.n==b.n
+ a.n<=b.n
+
+// Only read local bounds when every intervening operand is side-effect-free.
+_slice_bounds(sm *Sema,id uint,dynamic bool) ?_Span:
+ e=sm.ctx.exprs[id]
+ if e.kind!=EK_SLICE: return none
+ base=sm.einfo[e.a]
+ if base.rk!=RK_LOCAL || base.ty==NO: return none
+ t=sm.tys[base.ty]
+ if t.kind!=K_ARRAY && !(dynamic && (t.kind in K_SLICE,K_BYTES)): return none
+ if t.kind!=K_BYTES && !(sm.tys[t.a].kind in K_INT,K_FLOAT,K_BOOL): return none
+ n=if t.kind==K_ARRAY: t.b else: 0xffff_ffff_ffff_ffff
+ lo=_bound(sm,e.b,0,base.r1,n,dynamic) else return none
+ hi=_bound(sm,e.c,n,base.r1,n,dynamic) else return none
+ if (!lo.local && lo.n>n) || (!hi.local && hi.n>n): return none
+ if !lo.local && !hi.local && lo.n>hi.n: return none
+ _Span{base.r1 lo hi}
+
+struct _Named: id uint, span _Span
+struct Facts: named Vec<_Named>, addressed Vec<uint>
+
+Facts.clear() { named.clear(); addressed.clear() }
+
+_touches(x _Span,v uint) bool:
+ x.root==v || (x.lo.local && x.lo.n==v) || (x.hi.local && x.hi.n==v)
+
+// The middle slice has passed its own lo <= hi check before the callee runs.
+_between(m,a,b _Span) bool:
+ (_at_most(a.hi,m.lo) && _at_most(m.hi,b.lo)) || (_at_most(b.hi,m.lo) && _at_most(m.hi,a.lo))
+
+three_slices(sc *SCtx,first uint) bool:
+ ctx=sc.sm.ctx
+ x=_part(sc,ctx.cargs[first].val,true) else return false
+ y=_part(sc,ctx.cargs[first+1].val,true) else return false
+ z=_part(sc,ctx.cargs[first+2].val,true) else return false
+ if x.root!=y.root || x.root!=z.root: return false
+ for v in sc.splits.addressed:
+  if _touches(x,v) || _touches(y,v) || _touches(z,v): return false
+ if !(_between(x,y,z) || _between(y,x,z) || _between(z,x,y)): return false
+ sc.dl.proof_uses++
+ true
+
+// A write on any path retires the proof, including changes to the split point.
+Facts.forget(v uint):
+ i=named.len
+ while i>0:
+  i--; e=named[i]
+  if e.id==v || _touches(e.span,v): _=named.swap_remove(i)
+
+address(sc *SCtx,v,ty uint) uses alloc:
+ if sc.dl.pointees.len>0: _=sc.dl.pointees.remove(v)
+ if sc.splits.named.len>0: sc.splits.forget(v)
+ if ty==NO || (ty!=T_U64 && !(sc.sm.tys[ty].kind in K_SLICE,K_BYTES)): return
+ if !safety_util.has_u(&sc.splits.addressed,v): sc.splits.addressed.push(v)
+
+bind(sc *SCtx,v,id uint) uses alloc:
+ x=_slice_bounds(sc.sm,id,true) else return
+ sc.splits.forget(v)
+ for a in sc.splits.addressed:
+  if a==v || _touches(x,a): return
+ sc.splits.named.push(_Named{v x})
+
+_part(sc *SCtx,id uint,dynamic bool) ?_Span:
+ ei=sc.sm.einfo[id]
+ if dynamic && ei.rk==RK_LOCAL: return sc.splits.get(ei.r1)
+ _slice_bounds(sc.sm,id,dynamic)
+
+disjoint(sc *SCtx,lhs,rhs uint,pair bool) bool:
+ x=_part(sc,lhs,pair) else return false
+ y=_part(sc,rhs,pair) else return false
+ if sc.splits.named.len>0: sc.dl.proof_uses++
+ _separate(x,y)
+
+Facts.get(v uint) ?_Span:
+ for e in named:
+  if e.id==v: return e.span
+ none
+
+_separate(x,y _Span) bool:
+ // Bounds checks rule out reversed slices, so hi<=lo means empty.
+ x.root==y.root && (_at_most(x.hi,y.lo) || _at_most(y.hi,x.lo) || _at_most(x.hi,x.lo) || _at_most(y.hi,y.lo))
+
+separate_named(sc *SCtx,st *State,a,b,key,via uint) bool uses alloc:
+ if a==NO || sc.splits.named.len<2: return false
+ x=sc.splits.get(a) else return false
+ y=sc.splits.get(b) else return false
+ sc.dl.proof_uses++
+ if _separate(x,y): return true
+ // Only this call's live arguments can witness the middle range.
+ if via==NO || sc.in_trust || x.root!=y.root || sc.splits.named.len<3: return false
+ sm=sc.sm; ctx=sm.ctx; id=key^(1<<30)
+ if id>=ctx.exprs.len: return false
+ call=ctx.exprs[id]
+ if call.kind!=EK_CALL || call.ival!=3: return false
+ i=NO; j=NO
+ for k..3:
+  ei=sm.einfo[ctx.cargs[call.d+k].val]
+  if ei.rk!=RK_LOCAL || (ei.r1<st.inv_own.len && st.inv_own[ei.r1].own!=NO): return false
+  if ei.r1==a: i=k
+  if ei.r1==b: j=k
+ i!=NO && j!=NO && safety_index.sibling_args(sc,st,id,i,j)

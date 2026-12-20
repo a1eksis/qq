@@ -168,8 +168,8 @@ _audit_mod(sp *Pool, ctx *Ctx, mid uint, mask *uint, err *str) bool uses alloc:
  for ii..md.imp_n:
   im = ctx.imports[md.imp_s + ii]
   ip = im.path
-  if str.starts_with(ip, "std/"): ip = ip[4..ip.len]
-  if str.ends_with(ip, ".qq"): ip = ip[0..ip.len - 3]
+  if str.starts_with(ip, "std/"): ip = ip[4..]
+  if str.ends_with(ip, ".qq"): ip = ip[..ip.len - 3]
   me = _std_mod_eff(ip)
   if me != 0:
    al = if im.alias.len > 0: im.alias else: path_base(ip)
@@ -213,21 +213,20 @@ audit_effects(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
  files = vec.new<str>()
  if !_collect_qq(sp, sdir, &files, err): return ""
  sort_strs(&files)
+ buf=str.buf_new()
  mask = 0
  for i..files.len:
   fp = files[i]
-  src = fs.read_all(fp) !_:
+  fs.read_into(fp,&buf) !_:
    *err = join2(sp, "read:", fp); return ""
-  if !str.is_utf8(src) { pkg_cache.free_str(src); *err = join2(sp, "bad_utf8:", fp); return "" }
+  src=buf.as_str()
+  if !str.is_utf8(src) { *err = join2(sp, "bad_utf8:", fp); return "" }
   ctx = ctx_new(); ctx.silent = true
   fi = ctx.files.len; ctx.files.push(File{path=fp =src})
   toks=lex.lex_vec(&ctx,fi,src)
   mid = prs.parse_module(&ctx, str.path_stem(fp), fi, toks)
-  ok = true
-  if ctx.errs > 0 { *err = join2(sp, "parse_err:", path_base(fp)); ok = false }
-  else: ok = _audit_mod(sp, &ctx, mid, &mask, err)
-  pkg_cache.free_str(src)
-  if !ok: return ""
+  if ctx.errs > 0 { *err = join2(sp, "parse_err:", path_base(fp)); return "" }
+  if !_audit_mod(sp, &ctx, mid, &mask, err): return ""
  eff_fmt(sp, mask)
 
 collect_sigs(sp *Pool, pkg_dir str, out *Vec<str>, err *str) bool uses io alloc mem:
@@ -236,17 +235,19 @@ collect_sigs(sp *Pool, pkg_dir str, out *Vec<str>, err *str) bool uses io alloc 
  files = vec.new<str>()
  if !_collect_qq(sp, sdir, &files, err): return false
  sort_strs(&files)
+ buf=str.buf_new()
  for i..files.len:
   fp = files[i]
-  src = fs.read_all(fp) !_:
+  fs.read_into(fp,&buf) !_:
    *err = "read"; return false
-  if !str.is_utf8(src) { pkg_cache.free_str(src); *err = "bad_utf8"; return false }
+  src=buf.as_str()
+  if !str.is_utf8(src) { *err = "bad_utf8"; return false }
   ctx = ctx_new(); ctx.silent = true
   fi = ctx.files.len; ctx.files.push(File{path=fp =src})
   toks=lex.lex_vec(&ctx,fi,src)
   mnm = str.path_stem(fp)
   mid = prs.parse_module(&ctx, mnm, fi, toks)
-  if ctx.errs > 0 { pkg_cache.free_str(src); *err = "parse_err"; return false }
+  if ctx.errs > 0 { *err = "parse_err"; return false }
   md = ctx.mods[mid]
   for di..md.decl_n:
    dl = ctx.decls[md.decl_s + di]
@@ -286,5 +287,4 @@ collect_sigs(sp *Pool, pkg_dir str, out *Vec<str>, err *str) bool uses io alloc 
     sigs.fmt_ast_params_ex(&ctx, dl.a, dl.b, true, false, false, ",", "uint", &sb)
     if dl.ty != NO { sb.push_byte(' '); sigs.fmt_te_ex(&ctx, dl.ty, ",", "uint", &sb) }
     out.push(sp.take(&sb))
-  pkg_cache.free_str(src)
  true

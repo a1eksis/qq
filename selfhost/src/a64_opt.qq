@@ -413,16 +413,27 @@ try_assign_opt(g *AGen, st Stmt, tt uint) bool uses alloc mem:
     a64_expr.emit_coerce(g, st.c, tt, 0); g.esp = oe; g.a.str_reg(0, r.br, r.ir, sz); return true
   if ae.kind == EK_INDEX && !ae.flag && is_call_free(g.sm, g.cur_fn, ae.b):
    at = g.sm.einfo[ae.a].ty; bty = g.sm.tys[at]; is_vb = g.sm.vec_buf_elem(at) != NO
-   if (is_vb || bty.kind == tys.K_SLICE || bty.kind == tys.K_BYTES) && g.sm.ctx.exprs[ae.a].kind == EK_IDENT && g.sm.einfo[ae.a].rk == tys.RK_LOCAL && g.esp < g.esp_lim && is_call_free(g.sm, g.cur_fn, st.c):
-    ir = pinned_read(g, ae.b); lid = g.sm.einfo[ae.a].r1
+   if (is_vb || bty.kind == tys.K_SLICE || bty.kind == tys.K_BYTES) && g.sm.ctx.exprs[ae.a].kind == EK_IDENT && g.sm.einfo[ae.a].rk == tys.RK_LOCAL && is_call_free(g.sm, g.cur_fn, st.c):
+    ir = pinned_read(g, ae.b); k_add = 0; lid = g.sm.einfo[ae.a].r1
+    if ir == 0 && g.sm.einfo[ae.b].ty == tys.T_U64 && g.sm.ctx.exprs[ae.b].kind == EK_BINARY && g.sm.ctx.exprs[ae.b].a == BO_ADD:
+     r0 = pinned_read(g, g.sm.ctx.exprs[ae.b].b); k0 = small_imm(g.sm, g.sm.ctx.exprs[ae.b].c)
+     if r0 != 0 && k0 >= 1 && k0 <= 0xfff { ir = r0; k_add = k0 }
     if ir != 0 && !g.sm.is_signed(g.sm.einfo[ae.b].ty) && !is_sroa_loc(g, lid):
-     pr = 9 + g.esp
-     if bty.kind == tys.K_PTR { ld_loc(g, 14, lid, tys.T_U64); g.a.ldp_off(pr, 16, 14, 0) }
-     elif is_sp_param(g, lid) { ld_loc(g, pr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, 16, g.sp_len[lid], tys.T_U64) }
-     elif is_ptr_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], tys.T_U64); g.a.ldp_off(pr, 16, 14, 0) }
-     elif g.loc_off[lid] <= 504 && (g.loc_off[lid] & 7) == 0 { g.used_fp = true; g.a.ldp_off(pr, 16, 29, g.loc_off[lid] as int) }
-     else { fp_addr(g, 14, g.loc_off[lid]); g.a.ldp_off(pr, 16, 14, 0) }
-     g.a.cmp(ir, 16); tw = g.a.reserve(); a64_chk.push_trap_br(g, tw, a64_chk.TRAP_BOUNDS, a64_asm.CC_HS, 0); g.esp++; a64_expr.emit_coerce(g, st.c, tt, 0); g.esp--; g.a.str_reg(0, pr, ir, sz); return true
+     sp_reg = bty.kind != tys.K_PTR && is_sp_param(g, lid) && g.loc_reg[g.sp_ptr[lid]] != 0 && g.loc_reg[g.sp_len[lid]] != 0
+     if sp_reg:
+      pr = g.loc_reg[g.sp_ptr[lid]]; lr = g.loc_reg[g.sp_len[lid]]
+      if k_add == 0 { g.a.cmp(ir, lr); tw = g.a.reserve(); a64_chk.push_trap_br(g, tw, a64_chk.TRAP_BOUNDS, a64_asm.CC_HS, 0); a64_expr.emit_coerce(g, st.c, tt, 0); g.a.str_reg(0, pr, ir, sz); return true }
+      if can_simple(g.sm, st.c, tt) || (pinned_of(g, st.c) != 0 && g.sm.einfo[st.c].ty == tt) { g.a.add_imm(15, ir, k_add); g.a.cmp(15, lr); tw = g.a.reserve(); a64_chk.push_trap_br(g, tw, a64_chk.TRAP_BOUNDS, a64_asm.CC_HS, 0); vr = pinned_of(g, st.c); if vr == 0 { si = small_imm(g.sm, st.c); if si == 0 { vr = 31 } elif si <= 0xfff { g.a.movz(17, si, 0); vr = 17 } else { _= try_emit_simple(g, st.c, 0); vr = 0 } }; g.a.str_reg(vr, pr, 15, sz); return true }
+      if g.esp < g.esp_lim { ir2 = 9 + g.esp; g.a.add_imm(ir2, ir, k_add); g.a.cmp(ir2, lr); tw = g.a.reserve(); a64_chk.push_trap_br(g, tw, a64_chk.TRAP_BOUNDS, a64_asm.CC_HS, 0); g.esp++; a64_expr.emit_coerce(g, st.c, tt, 0); g.esp--; g.a.str_reg(0, pr, ir2, sz); return true }
+     elif g.esp < g.esp_lim:
+      pr = 9 + g.esp
+      if bty.kind == tys.K_PTR { ld_loc(g, 14, lid, tys.T_U64); g.a.ldp_off(pr, 16, 14, 0) }
+      elif is_sp_param(g, lid) { ld_loc(g, pr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, 16, g.sp_len[lid], tys.T_U64) }
+      elif is_ptr_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], tys.T_U64); g.a.ldp_off(pr, 16, 14, 0) }
+      elif g.loc_off[lid] <= 504 && (g.loc_off[lid] & 7) == 0 { g.used_fp = true; g.a.ldp_off(pr, 16, 29, g.loc_off[lid] as int) }
+      else { fp_addr(g, 14, g.loc_off[lid]); g.a.ldp_off(pr, 16, 14, 0) }
+      ir2 = if k_add == 0: ir else { g.a.add_imm(15, ir, k_add); 15 }
+      g.a.cmp(ir2, 16); tw = g.a.reserve(); a64_chk.push_trap_br(g, tw, a64_chk.TRAP_BOUNDS, a64_asm.CC_HS, 0); g.esp++; a64_expr.emit_coerce(g, st.c, tt, 0); g.esp--; if k_add != 0 { g.a.add_imm(15, ir, k_add) }; g.a.str_reg(0, pr, ir2, sz); return true
    bp = if bty.kind == tys.K_PTR && !is_vb: pinned_of(g, ae.a) else: 0
    if bp != 0:
     if can_simple(g.sm, st.c, tt) || (pinned_of(g, st.c) != 0 && g.sm.einfo[st.c].ty == tt):

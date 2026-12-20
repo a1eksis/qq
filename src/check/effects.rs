@@ -86,7 +86,7 @@ impl Checker<'_> {
                 let msg = format!("function '{}' performs undeclared effect(s): {effects}{hint}", f.display_name(&self.types));
                 let (start, at) = self.header_ends.get(fi).copied().unwrap_or_default();
                 let prefix = if start == at { " uses " } else { " " };
-                super::sigs::emit_fn_fix(self.sm, self.diags, "E105", f.span, msg, at, &format!("{prefix}{effects}"));
+                super::sigs::emit_insert(self.sm, self.diags, "E105", f.span, msg, at, &format!("{prefix}{effects}"));
             }
         }
         // A generic implementation can acquire effects through implicit cleanup.

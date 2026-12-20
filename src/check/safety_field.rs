@@ -2,6 +2,7 @@
 use super::fx::NO_TY;
 use super::collect::Checker;
 use super::safety_state::{OwnerPair, SCtx, State, Storage, VarId};
+use super::safety::cursor;
 use super::*;
 
 // A parameter row survives scalar sibling writes. Its low bits identify a
@@ -15,7 +16,9 @@ pub(super) fn join_slot(a: usize, b: usize) -> Option<usize> {
 }
 
 pub(super) fn disjoint(write: usize, view: usize) -> bool {
-    write != view && (write < PARAM_VEC || view > PARAM_VEC && view != usize::MAX)
+    // A scalar write cannot relocate inline numeric storage or a projected byte view.
+    if write == cursor::ADVANCE { return view < PARAM_VEC; }
+    view != cursor::VIEW && write != view && (write < PARAM_VEC || view > PARAM_VEC && view != usize::MAX)
 }
 
 impl State {
@@ -293,7 +296,7 @@ impl Checker<'_> {
         let Some(src) = sc.lookup(n) else { return };
         let mut transfers = Vec::new();
         st.fields.retain(|&(v, owner), field| {
-            if owner != src || param_vec(*field) || v as usize >= sc.vid_name.len() { return true; }
+            if owner != src || *field == cursor::VIEW || param_vec(*field) || v as usize >= sc.vid_name.len() { return true; }
             transfers.push((v, *field));
             false
         });
@@ -411,6 +414,7 @@ impl Checker<'_> {
             value = *base;
         }
         if let Some(v) = self.view_source(arena, value, sc) { return st.fields.get(&(v, root)).copied(); }
+        if self.cursor_view(arena, value, root, sc) { return Some(cursor::VIEW); }
         let base = match arena.get_expr(value).0 {
             Expr::AddrOf(i) => return self.parameter_row(arena, *i, sc, st).and_then(|(v, f)| (root == v).then_some(f)),
             Expr::Slice { base, .. } => *base,
@@ -428,9 +432,7 @@ impl Checker<'_> {
         };
         pair.and_then(|(src, field)| (src == root).then_some(field))
     }
-}
 
-impl Checker<'_> {
     pub(super) fn vec_has_mut_ptr(&self, ty: TyId) -> bool {
         self.vec_buf_elem(ty).is_some_and(|(_, _, elem)|
             super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), elem, &mut Vec::new()))

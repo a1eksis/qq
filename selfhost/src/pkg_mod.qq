@@ -10,12 +10,12 @@ resolve_dep_dir(sp *Pool, root str, name str, verify bool, err *str) str uses io
 _print_err(msg str, as_json bool) int uses io alloc: pkg_cache.print_err(msg, as_json, 1)
 
 run_pkg(cmd str, st uint, n uint) int uses io alloc mem:
- use sp = pool_new()
+ sp = pool_new()
  _run(&sp, cmd, st, n)
 
 _run(sp *Pool, cmd str, st uint, n uint) int uses io alloc mem:
  as_json = false; dry = false; has_allow = false; allow_mask = 0; alias = ""
- use pos = vec.new<str>()
+ pos = vec.new<str>()
  i = st
  while i < n:
   a = os.argv(i)
@@ -54,11 +54,11 @@ _check_allow(sp *Pool, pkgs *Vec<LockedPkg>, allow_mask uint, err *str) bool use
  true
 
 _prune_added_pins(deps *Vec<Dep>, added *Vec<Dep>, pins *Vec<LockedPkg>) uses alloc:
- use am = map.str_new()
+ am = map.str_new()
  for i..added.len: am.set(added[i].name, 1)
- use pm = map.str_new()
+ pm = map.str_new()
  for i..pins.len: pm.set(pins[i].name, i)
- use keep = map.str_new(); use q = vec.new<str>()
+ keep = map.str_new(); q = vec.new<str>()
  for i..deps.len:
   nm = deps[i].name
   if !am.has(nm) && !keep.has(nm) && pm.has(nm) { keep.set(nm, 1); q.push(nm) }
@@ -74,17 +74,17 @@ _prune_added_pins(deps *Vec<Dep>, added *Vec<Dep>, pins *Vec<LockedPkg>) uses al
  i=pins.len
  while i>0:
   i--
-  if !keep.has(pins[i].name): use removed=pins.swap_remove(i)
+  if !keep.has(pins[i].name) { rm = pins.swap_remove(i); _ = rm.name }
 
 _cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool, allow_mask uint, as_json bool) int uses io alloc mem:
  if pos.len == 0: return _print_err("usage: add <spec>...", as_json)
  if alias.len > 0 && pos.len > 1: return _print_err("as_single_spec", as_json)
  err = ""
- use deps = vec.new<Dep>()
+ deps = vec.new<Dep>()
  if !read_deps(sp, root, &deps, &err): return _print_err(err, as_json)
- use pins = vec.new<LockedPkg>(); has_l = false
+ pins = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pins, &has_l, &err): return _print_err(err, as_json)
- use added = vec.new<Dep>()
+ added = vec.new<Dep>()
  for i..pos.len:
   d = parse_cli_spec(sp, pos[i], root, alias, &err)
   if d.kind == 0: return _print_err(err, as_json)
@@ -94,7 +94,7 @@ _cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool,
    if deps[j].name == d.name { deps[j] = d; rep = true; break }
   if !rep: deps.push(d)
  if has_l: _prune_added_pins(&deps, &added, &pins)
- use ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, has_l, true, true)
+ ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, has_l, true, true)
  if !ro.ok: return _print_err(ro.err, as_json)
  if has_allow && !_check_allow(sp, &ro.pkgs, allow_mask, &err): return _print_err(err, as_json)
  if !dry:
@@ -103,7 +103,7 @@ _cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool,
    if !upsert_dep(sp, tp, added[i], &err): return _print_err(err, as_json)
   if !pkg_lock.write_lockfile(sp, root, &ro.pkgs, &err): return _print_err(err, as_json)
  if as_json:
-  use sb = str.buf_new(); sb.push(if dry: "{\"dry\":true,\"pkgs\":[" else: "{\"ok\":true,\"pkgs\":[")
+  sb = str.buf_new(); sb.push(if dry: "{\"dry\":true,\"pkgs\":[" else: "{\"ok\":true,\"pkgs\":[")
   for i..added.len:
    if i > 0: sb.push_byte(',')
    pi = find_pkg(&ro.pkgs, added[i].name)
@@ -111,7 +111,7 @@ _cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool,
   sb.push("]}"); io.println(sb.as_str())
  else:
   tag = if dry: "dry " else: "ok "
-  use sb = str.buf_new()
+  sb = str.buf_new()
   for i..added.len:
    pi = find_pkg(&ro.pkgs, added[i].name)
    if pi == ast.NO: continue
@@ -124,36 +124,36 @@ _cmd_rm(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem:
  if pos.len != 1: return _print_err("usage: rm <name>", as_json)
  nm = sp.dup(pos[0])
  err = ""
- use deps = vec.new<Dep>()
+ deps = vec.new<Dep>()
  if !read_deps(sp, root, &deps, &err): return _print_err(err, as_json)
  found = false
  for i..deps.len:
   if deps[i].name == nm { _=deps.swap_remove(i); found = true; break }
  if !found: return _print_err(join2(sp, "not_found:", nm), as_json)
- use pins = vec.new<LockedPkg>(); has_l = false
+ pins = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pins, &has_l, &err): return _print_err(err, as_json)
- use ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, has_l, true, true)
+ ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, has_l, true, true)
  if !ro.ok: return _print_err(ro.err, as_json)
  if !remove_dep(sp, pkg_cache.join_raw(sp, root, "qq.toml"), nm, &err): return _print_err(err, as_json)
  if !pkg_lock.write_lockfile(sp, root, &ro.pkgs, &err): return _print_err(err, as_json)
  if as_json:
-  use sb = str.buf_new(); sb.push("{\"ok\":true,\"rm\":"); json.push_str(&sb, nm); sb.push_byte('}')
+  sb = str.buf_new(); sb.push("{\"ok\":true,\"rm\":"); json.push_str(&sb, nm); sb.push_byte('}')
   io.println(sb.as_str())
  else: io.println(join2(sp, "rm ", nm))
  0
 
 _cmd_sync(sp *Pool, root str, is_sync bool, has_allow bool, allow_mask uint, as_json bool) int uses io alloc mem:
  err = ""
- use deps = vec.new<Dep>()
+ deps = vec.new<Dep>()
  if !read_deps(sp, root, &deps, &err): return _print_err(err, as_json)
- use pins = vec.new<LockedPkg>(); has_l = false
+ pins = vec.new<LockedPkg>(); has_l = false
  if is_sync && !read_lockfile(sp, root, &pins, &has_l, &err): return _print_err(err, as_json)
- use ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, is_sync && has_l, is_sync, is_sync)
+ ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, is_sync && has_l, is_sync, is_sync)
  if !ro.ok: return _print_err(ro.err, as_json)
  if has_allow && !_check_allow(sp, &ro.pkgs, allow_mask, &err): return _print_err(err, as_json)
  if !pkg_lock.write_lockfile(sp, root, &ro.pkgs, &err): return _print_err(err, as_json)
  cnt = ro.pkgs.len
- use sb = str.buf_new()
+ sb = str.buf_new()
  if as_json:
   sb.push(f"{{\"ok\":true,\"n\":{cnt}")
   if is_sync: sb.push(f",\"cached\":{ro.cached},\"fetched\":{ro.fetched}")
@@ -165,9 +165,9 @@ _cmd_sync(sp *Pool, root str, is_sync bool, has_allow bool, allow_mask uint, as_
  0
 
 _cmd_list(sp *Pool, root str, as_json bool) int uses io alloc mem:
- err = ""; use pkgs = vec.new<LockedPkg>(); has_l = false
+ err = ""; pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
- use sb = str.buf_new()
+ sb = str.buf_new()
  if as_json:
   sb.push_byte('[')
   for i..pkgs.len { if i > 0: sb.push_byte(','); push_pkg_json(&sb, &pkgs[i]) }
@@ -183,10 +183,10 @@ _cmd_list(sp *Pool, root str, as_json bool) int uses io alloc mem:
  0
 
 _cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem:
- err = ""; use pkgs = vec.new<LockedPkg>(); has_l = false
+ err = ""; pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
  fails = 0
- use sb = str.buf_new()
+ sb = str.buf_new()
  if as_json: sb.push("{\"bad\":[")
  for i..pkgs.len:
   p = &pkgs[i]; ve = ""
@@ -208,15 +208,15 @@ _cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem:
 _cmd_info(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem:
  if pos.len != 1: return _print_err("usage: info <name>", as_json)
  nm = sp.dup(pos[0])
- err = ""; use pkgs = vec.new<LockedPkg>(); has_l = false
+ err = ""; pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
  pi = find_pkg(&pkgs, nm)
  if pi == ast.NO: return _print_err(join2(sp, "not_found:", nm), as_json)
  p = &pkgs[pi]
  if !pkg_cache.verify_cached(sp, p.sha, &err): return _print_err(err, as_json)
- use sigs_v = vec.new<str>()
+ sigs_v = vec.new<str>()
  if !pkg_audit.collect_sigs(sp, pkg_cache.pkg_cache_dir(sp, p.sha), &sigs_v, &err): return _print_err(err, as_json)
- use sb = str.buf_new()
+ sb = str.buf_new()
  if as_json:
   sb.push("{\"name\":"); json.push_str(&sb, p.name); sb.push(",\"ver\":"); json.push_str(&sb, p.ver)
   sb.push(",\"sha\":"); json.push_str(&sb, p.sha[..12]); sb.push(",\"sha256\":"); json.push_str(&sb, p.sha)

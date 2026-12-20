@@ -1,12 +1,10 @@
 use super::collect::*;
-use super::consts::MODE_CMP;
 use super::fx::*;
 use super::stmt::IfParts;
 use super::*;
 
 impl Checker<'_> {
-    #[inline]
-    pub(super) fn check_expr(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, expected: Option<TyId>) -> TyId {
+    #[inline] pub(super) fn check_expr(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, expected: Option<TyId>) -> TyId {
         self.check_expr_inner(arena, ctx, id, expected, MODE_VAL)
     }
 
@@ -15,16 +13,13 @@ impl Checker<'_> {
         let as_callee = mode & MODE_CALLEE != 0;
         if matches!(e, Expr::Call { .. } | Expr::Catch { .. }) { self.clear_expr_err(id); }
         let exp_in = self.unwrap_exp(expected);
+        let before = self.diags.items.len();
         let saved_tail = (ctx.in_inf_ret_tail, ctx.discard_tail);
         let disc = mode & (MODE_DISCARD | MODE_STMT);
         let block = matches!(e, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. } | Expr::Catch { .. });
         if block { (ctx.in_inf_ret_tail, ctx.discard_tail) = (disc == 0, disc != 0); }
         let ty = match e {
-            Expr::Int(v) => {
-                let t = exp_in.filter(|&t| self.types.is_int(t)).unwrap_or(self.types.u64_);
-                if ctx.report { self.check_int_lit_range(*v, false, t, span); }
-                t
-            }
+            Expr::Int(v) => self.check_literal(ctx, id, *v, false, exp_in, span),
             Expr::Float(_) => exp_in.filter(|&t| self.types.is_float(t)).unwrap_or(self.types.f64_),
             Expr::Bool(_) => self.types.bool_,
             Expr::Char(_) => self.types.u8_,
@@ -39,9 +34,8 @@ impl Checker<'_> {
             Expr::ArrayLit(elems) => self.check_array_lit(arena, ctx, elems, exp_in),
             Expr::Unary { op, inner } if *op == UnOp::Neg && matches!(arena.get_expr(*inner).0, Expr::Int(_)) => {
                 let Expr::Int(v) = *arena.get_expr(*inner).0 else { unreachable!() };
-                let t = exp_in.filter(|&t| self.types.is_int(t)).unwrap_or(self.types.i64_);
+                let t = self.check_literal(ctx, *inner, v, true, exp_in, span);
                 self.expr_ty[inner.0 as usize] = t;
-                if ctx.report { self.check_int_lit_range(v, true, t, span); }
                 t
             }
             Expr::Unary { op, inner } => {
@@ -50,16 +44,15 @@ impl Checker<'_> {
                     if ctx.report && matches!(op, UnOp::Neg | UnOp::BitNot) && matches!(self.types.get(it), Ty::Ptr { .. }) {
                         self.diags.error("E116", span, "invalid unary operator on pointer type");
                     }
+                    if ctx.report && *op == UnOp::BitNot && self.types.is_float(it) {
+                        self.diags.error("E116", span, "invalid bitwise operator on float");
+                    }
                     if *op == UnOp::Not { self.types.bool_ } else { it }
                 }
             }
             Expr::Binary { op, lhs, rhs } => self.check_binary(arena, ctx, *op, *lhs, *rhs, exp_in, span),
-            Expr::ChainedCmp { vals, .. } => self.check_chained_cmp(arena, ctx, vals),
-            Expr::InList { val, items } => {
-                let vt = self.check_expr(arena, ctx, *val, None);
-                for &it in items { self.check_expr_inner(arena, ctx, it, Some(vt), MODE_CMP); }
-                self.types.bool_
-            }
+            Expr::ChainedCmp { vals, .. } => self.check_comparisons(arena, ctx, vals.iter().copied(), false),
+            Expr::InList { val, items } => self.check_comparisons(arena, ctx, std::iter::once(*val).chain(items.iter().copied()), true),
             Expr::Field { base, name } => self.check_field(arena, ctx, id, *base, name, (exp_in, mode)),
             Expr::Call { .. } => self.check_call(arena, ctx, id, expected),
             Expr::Index { base, idx, checked } => {
@@ -196,6 +189,7 @@ impl Checker<'_> {
             Expr::Lambda { params, body } => self.check_lambda(arena, ctx, id, params, body, expected),
         };
         if block { (ctx.in_inf_ret_tail, ctx.discard_tail) = saved_tail; }
+        if block && ctx.report && disc == 0 && self.diags.items.len() == before { self.check_value_block(arena, id, ty); }
         self.expr_ty[id.0 as usize] = ty;
         if matches!(self.types.get(ty), Ty::Array { .. }) && self.is_const_lvalue(arena, ctx, id) { self.const_arr_exprs.insert(id); }
         if ctx.report && mode & (MODE_ALLOW_ERR | MODE_DISCARD) == 0 && self.expr_has_err[id.0 as usize]
@@ -360,46 +354,6 @@ impl Checker<'_> {
         self.failed_projection(ctx, bt)
     }
 
-    pub(super) fn check_cmp_signs(&mut self, ctx: &FnCtx, lt: TyId, rt: TyId, span: Span) {
-        if ctx.report && self.types.is_int(lt) && self.types.is_int(rt)
-            && !self.types.can_widen(lt, rt) && !self.types.can_widen(rt, lt)
-        {
-            self.diags.error("E116", span, format!("cannot compare signed and unsigned integers '{}' and '{}'", self.types.display(lt), self.types.display(rt)));
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn check_binary(&mut self, arena: &Arena, ctx: &mut FnCtx, op: BinOp, lhs: ExprId, rhs: ExprId, exp_in: Option<TyId>, span: Span) -> TyId {
-        if matches!(op, BinOp::Div | BinOp::Rem) { ctx.used_effects = ctx.used_effects.union(Effects::DIV); }
-        if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
-            self.check_expr(arena, ctx, lhs, Some(self.types.bool_));
-            self.check_expr(arena, ctx, rhs, Some(self.types.bool_));
-            return self.types.bool_;
-        }
-        let is_cmp = op.is_cmp();
-        let arith_exp = (!is_cmp).then_some(exp_in).flatten().filter(|&t| self.types.is_int(t) || self.types.is_float(t));
-        let (lt, rt) = if arith_exp.is_none() && self.is_flex_lit(arena, ctx, lhs) && !self.is_pos_flex(arena, ctx, rhs) {
-            let rt = self.check_expr(arena, ctx, rhs, None);
-            (self.check_expr_inner(arena, ctx, lhs, Some(rt), MODE_CMP), rt)
-        } else {
-            let lt = self.check_expr(arena, ctx, lhs, arith_exp);
-            (lt, self.check_expr_inner(arena, ctx, rhs, Some(lt), MODE_CMP))
-        };
-        let (lp, rp) = (matches!(self.types.get(lt), Ty::Ptr { .. }), matches!(self.types.get(rt), Ty::Ptr { .. }));
-        if lp || rp {
-            if matches!(op, BinOp::Add | BinOp::Sub) {
-                if ctx.report && op == BinOp::Add && lp && rp { self.diags.error("E116", span, "cannot add two pointers"); }
-                ctx.used_effects = ctx.used_effects.union(Effects::MEM);
-            } else if ctx.report && matches!(op, BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr) {
-                self.diags.error("E116", span, "invalid binary operator on pointer type");
-            }
-        }
-        if op.is_cmp() { self.check_cmp_signs(ctx, lt, rt, span); }
-        if is_cmp { self.types.bool_ }
-        else if matches!(op, BinOp::Shl | BinOp::Shr) || !self.types.can_widen(lt, rt) { lt }
-        else { rt }
-    }
-
     fn check_struct_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, ty: Option<&TypeExpr>, fields: &[LitField], expected: Option<TyId>, span: Span) -> TyId {
         if matches!(ty, Some(TypeExpr::Tuple(v)) if v.is_empty()) {
             return self.check_tuple_lit(arena, ctx, fields, expected, span);
@@ -477,8 +431,7 @@ impl Checker<'_> {
         ty
     }
 
-    #[inline]
-    pub(super) fn check_std_ptr_field(&self, ctx: &mut FnCtx, sid: StructId, fty: TyId) {
+    #[inline] pub(super) fn check_std_ptr_field(&self, ctx: &mut FnCtx, sid: StructId, fty: TyId) {
         let si = &self.types.structs[sid.0 as usize];
         if !si.name.starts_with("__tup$") && si.module != ctx.module && self.mod_is_std[si.module] && matches!(self.types.get(fty), Ty::Ptr { .. }) {
             ctx.used_effects = ctx.used_effects.union(Effects::MEM);
@@ -486,6 +439,9 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_ptr_assign(&mut self, ctx: &mut FnCtx, tt: TyId, op: AssignOp, span: Span) {
+        if ctx.report && self.types.is_float(tt) && matches!(op, AssignOp::Rem | AssignOp::And | AssignOp::Or | AssignOp::Xor | AssignOp::Shl | AssignOp::Shr) {
+            self.diags.error("E116", span, "invalid compound assignment operator on float");
+        }
         if !matches!(self.types.get(tt), Ty::Ptr { .. }) { return; }
         if matches!(op, AssignOp::Add | AssignOp::Sub) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
         else if ctx.report && matches!(op, AssignOp::Mul | AssignOp::Div | AssignOp::Rem | AssignOp::And | AssignOp::Or | AssignOp::Xor | AssignOp::Shl | AssignOp::Shr) {

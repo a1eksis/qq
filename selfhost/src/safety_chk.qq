@@ -68,6 +68,27 @@ unify_arm(fc *chk.FnCtx, a ArmRes, et, bs, bn uint, req_c, strict_v bool, fi, ln
   check_tail_compat(fc, bs, bn, et, a.ty, ef, el, ec)
  ArmRes{ty=u ca=ca div=false}
 
+// A zero default has only the first enum variant active and no present optionals.
+_zero_closes(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc mem:
+ if ty == NO || has_u(seen, ty): return false
+ seen.push(ty)
+ if drop_plan.explicit_close(sm, ty): return true
+ t = sm.tys[ty]
+ if t.kind == K_ARRAY: return t.b > 0 && _zero_closes(sm, t.a, seen)
+ if t.kind == K_STRUCT:
+  s = sm.structs[t.a]
+  for i..s.f_n:
+   if _zero_closes(sm, sm.sfields[s.f_s + i].ty, seen): return true
+ if t.kind == K_ENUM && sm.enums[t.a].v_n > 0:
+  v = sm.evars[sm.enums[t.a].v_s]
+  for i..v.f_n:
+   if _zero_closes(sm, sm.vfields[v.f_s + i].ty, seen): return true
+ false
+
+zero_closes(sm *Sema, ty uint) bool uses alloc mem:
+ use seen = vec.new<uint>()
+ _zero_closes(sm, ty, &seen)
+
 check_fn_tail(fc *chk.FnCtx, fid, tail, before uint) uses alloc mem io:
  sm = fc.sm; f = sm.fns[fid]
  if f.ret == T_VOID || f.ret == T_ERR: return
@@ -76,9 +97,13 @@ check_fn_tail(fc *chk.FnCtx, fid, tail, before uint) uses alloc mem io:
   // check_stmt has already validated a typed expression tail.
   if ls.kind != SK_EXPR: check_tail_compat(fc, f.body_s, f.body_n, tail, f.ret, ls.file, ls.line, ls.col)
  if !fc.report || sm.ctx.errs != before: return
- // A value-producing partial match may use its type's zero default.
- if tail != T_VOID && !has_nonnull_default0(sm, f.ret): return
- if !block_exits(sm, f.body_s, f.body_n, tail != T_VOID):
+ // The first empty return may precede the value that determines the result type.
+ if fc.empty_return != NO:
+  st = sm.ctx.stmts[fc.empty_return]
+  err_code(sm.ctx, "E116", st.file, st.line, st.col, "missing return value")
+  return
+ // A partial match may default to zero only if that will not fabricate an owner.
+ if !block_exits(sm, f.body_s, f.body_n, tail != T_VOID) && (tail == T_VOID || has_nonnull_default0(sm, f.ret) || zero_closes(sm, f.ret)):
   msg = trust { pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' must return a value on all paths") }
   err_code(sm.ctx, "E116", f.file, f.line, f.col, msg)
 
@@ -203,11 +228,14 @@ check_assign_rhs(fc *chk.FnCtx, tt, op, val, fi, ln, col uint) uses alloc mem io
  is_pa = fc.sm.is_ptr(tt) && (op == AO_ADD || op == AO_SUB)
  rexp = if is_pa: T_U64 elif op == AO_QQ: fc.sm.unwrap_opt(tt) else: tt
  vt = cexpr.check_expr(fc, val, rexp)
- if is_pa:
-  if fc.report && vt != T_ERR && !fc.sm.is_int(vt):
-   msg = trust { pool.join3(&fc.sm.ctx.sp, "pointer offset must be an integer, got '", fc.sm.fmt_ty(vt), "'") }
-   err_code(fc.sm.ctx, "E116", fi, ln, col, msg)
- elif op != AO_SHL && op != AO_SHR: _=ccall.check_iface_box(fc, val, vt, rexp, fi, ln, col)
+ if is_pa || op==AO_SHL || op==AO_SHR:
+  if fc.report && !fc.sm.is_float(tt) && vt!=T_ERR && !fc.sm.is_int(vt):
+   what=if is_pa: "pointer offset" else: "shift count"
+   tn=fc.sm.fmt_ty(vt)
+   b=f"{what} must be an integer, got '{tn}'"
+   msg=fc.sm.ctx.sp.take(&b)
+   err_code(fc.sm.ctx,"E116",fi,ln,col,msg)
+ else: _=ccall.check_iface_box(fc,val,vt,rexp,fi,ln,col)
 
 emit_e112(fc *chk.FnCtx, ex Expr) uses alloc mem io:
  end=ex.end as uint

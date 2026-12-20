@@ -424,3 +424,31 @@ main() uses mem alloc:
         for name, value in [("leaf", "Leaf{1}"), ("box", "Box{Leaf{1}}")]
     ],
 ]
+
+CASES += [
+    Case("m3b_late_close", "temporal", "run", "pass", _TRACE + """struct Box<T>: n uint
+maybe(n uint) ?Leaf: Leaf{n}
+Box<T>.close() uses mem:
+ if last=maybe(n) {}
+main() uses mem:
+ if true: b=Box<uint>{3}
+ assert(trace==3&&count==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("m3b_assignment_disarm", "temporal", "run", "pass", _TRACE + """struct Cell<T>: val T
+struct Box<T>: p *Cell<T>
+Box<T>.put(v T,ok bool) bool uses mem:
+ if ok { p.val=v; return true }
+ false
+send(ok bool) uses mem:
+ dest Cell<Leaf>
+ b=Box<Leaf>{&dest}
+ done=b.put(Leaf{1},ok)
+ record(2)
+ if done: dest.val.close()
+main() uses mem:
+ send(true)
+ assert(trace==21&&count==2)
+ send(false)
+ assert(trace==2112&&count==4)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+]

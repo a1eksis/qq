@@ -41,7 +41,7 @@ _env_clone(v *Ver, e *Env) Env uses alloc:
  for x in e.rels { r.rels.push(x) }
  for o in e.offs { r.offs.push(o) }
  r.bloom = e.bloom; r.dead = e.dead; r.over = e.over; r.br = e.br; r
-_env_put(v *Ver, e Env) uses alloc { if v.epool.len >= 32 { e.close(); return }; v.epool.push(e) }
+_env_put(v *Ver, e Env) uses alloc { if v.epool.len >= 32: return; v.epool.push(e) }
 _env_take(v *Ver, dst *Env, src Env) uses alloc { old = Env{}; trust { memcpy((&old) as *byte, dst as const *byte, Env.size) }; *dst = src; _env_put(v, old) }
 
 _push_pc(v *Ver, eid uint, neg bool) bool uses alloc { if v.opts.smt_dir.len == 0 || v.peek || v.in_ind || eid == NO { return false }; w = Walk{}; emask(v.ctx, v.sm, eid, &w); v.pc.push(eid); v.pn.push(neg); v.pv.push(!w.vmem); v.pm.push(w.vmask); true }
@@ -464,7 +464,7 @@ _ver_new(ctx *Ctx, sm *Sema, opts VerOpts, wobs, telid bool) Ver uses alloc:
  Ver{=ctx sm opts want_obs=wobs track_elid=telid assume_req=true dst_lid=NO inv_ctx=InvCtx{iv=NO elem=NO} elid=el fn_pure=pf}
 
 compute_elidable_live(ctx *Ctx, sm *Sema, fn_live *Vec<bool>, div_only bool, assume_req bool) Vec<bool> uses alloc:
- use v = _ver_new(ctx, sm, VerOpts{brief=true}, false, true)
+ v = _ver_new(ctx, sm, VerOpts{brief=true}, false, true)
  v.div_only = div_only; v.assume_req = assume_req
  hl = fn_live.len >= sm.fns.len
  for fid..sm.fns.len { if hl && !fn_live[fid] { continue }; f = sm.fns[fid]; _verify_fn(&v, fid, f, f.name) }
@@ -473,7 +473,7 @@ compute_elidable_live(ctx *Ctx, sm *Sema, fn_live *Vec<bool>, div_only bool, ass
  out
 
 run_verify(ctx *Ctx, sm *Sema, opts VerOpts) VerRes uses alloc mem io:
- use v = _ver_new(ctx, sm, opts, true, false)
+ v = _ver_new(ctx, sm, opts, true, false)
  h = crypto.sha256_init()
  for xi..sm.externs.len:
   ex = sm.externs[xi]; if ex.req_n == 0 && ex.ens_n == 0 { continue }
@@ -488,7 +488,7 @@ run_verify(ctx *Ctx, sm *Sema, opts VerOpts) VerRes uses alloc mem io:
   if !opts.counts_only { if f.recv!=NO: name=pool.join3(&ctx.sp,sm.recv_name(f.recv),".",f.name); cert_hash_fn(&h,ctx,f,name) }
   _verify_fn(&v,fid,f,name)
  if opts.counts_only: return VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed}
- if v.smt_q.len > 0 { use tpc = vec.new<uint>(); use tpn = vec.new<bool>(); use tpv = vec.new<bool>(); for i..v.smt_q.len { tpc.clear(); tpn.clear(); tpv.clear(); ps = v.smt_ps[i]; pl = v.smt_pn[i]; for j..pl { tpc.push(v.spc[ps + j]); tpn.push(v.spn[ps + j]); tpv.push(v.spv[ps + j]) }; smt_emit(ctx, sm, v.smt_q[i], &tpc, &tpn, &tpv) } }
+ if v.smt_q.len > 0 { tpc = vec.new<uint>(); tpn = vec.new<bool>(); tpv = vec.new<bool>(); for i..v.smt_q.len { tpc.clear(); tpn.clear(); tpv.clear(); ps = v.smt_ps[i]; pl = v.smt_pn[i]; for j..pl { tpc.push(v.spc[ps + j]); tpn.push(v.spn[ps + j]); tpv.push(v.spv[ps + j]) }; smt_emit(ctx, sm, v.smt_q[i], &tpc, &tpn, &tpv) } }
  cert = cert_finish(&h, &v.obs, &ctx.sp)
  st = RepStats{=proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed elidable=v.elidable cert brief=opts.brief json=opts.json}
  VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed text=fmt_report(&v.obs, st, &ctx.sp)}

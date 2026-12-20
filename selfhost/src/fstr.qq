@@ -141,19 +141,16 @@ parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
     at++
    stoks=lex.lex_vec(ctx,p.file,esrc,el,ec)
    for j..stoks.len: stoks[j].start+=base+es
-   sub = prs.Parser{ctx=ctx sc=p.sc file=p.file toks=trust { stoks.ptr[0..stoks.len] } pos=0 no_icatch=false stop_as=false in_arg=false in_brace=false pending_gt=false depth_hit=false tdepth=0 depth=p.depth + 1}
+   sub = prs.Parser{=ctx sc=p.sc file=p.file toks=stoks.as_slice() depth=p.depth + 1}
    eid = pexpr.parse_expr(&sub)
    ck = sub.cur().kind
    if ck != TK_EOF && ck != TK_NL: err_code(ctx, "E010", p.file, ln, col, "unexpected trailing tokens in f-string interpolation")
-   stoks.close()
    pids.push(eid); pstrs.push(spec)
   else { lit.push_byte(b); i++ }
  _push_lit(ctx, &lit, &pids, &pstrs)
- lit.close()
  ps = ctx.ids.len; for j..pids.len: ctx.ids.push(pids[j])
  ss = ctx.strs.len; for j..pstrs.len: ctx.strs.push(pstrs[j])
- cnt = pids.len; pids.close(); pstrs.close()
- ex = mk_e(EK_FSTR, p.file, ln, col); ex.a = ps; ex.b = ss; ex.c = cnt
+ ex = mk_e(EK_FSTR, p.file, ln, col); ex.a = ps; ex.b = ss; ex.c = pids.len
  add_e(ctx, ex)
 
 check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
@@ -174,7 +171,7 @@ check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
    et = cexpr.check_expr(fc, pe, NO); pex = ctx.exprs[pe]; code = parse_fspec(sp)
    if et == T_ERR: mn = ""
    elif code == 0x20000:
-    if fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, trust { pool.join3(&ctx.sp, "invalid f-string format spec ':", sp, "'") })
+    if fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, pool.join3(&ctx.sp, "invalid f-string format spec ':", sp, "'"))
    elif code == 120:
     if sm.is_int(et): mn = "push_hex"
     elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, "format ':x' requires integer type")
@@ -183,7 +180,7 @@ check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
     elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, "format ':c' requires integer/byte type")
    elif (code & 0x10000) != 0:
     if sm.is_int(et): mn = if ((code >> 8) & 255) == 0 && sm.is_signed(et): "push_int_fmt" else: "push_uint_fmt"
-    elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, trust { pool.join3(&ctx.sp, "format ':", sp, "' requires integer type") })
+    elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, pool.join3(&ctx.sp, "format ':", sp, "' requires integer type"))
    else:
     t = sm.tys[et]; tk = t.kind
     if tk == K_STR || tk == K_BYTES || (tk == K_SLICE && t.a == T_U8): mn = "push"
@@ -192,7 +189,7 @@ check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
     elif tk == K_FLOAT: mn = "push_f64"
     elif tk == K_STRUCT && t.a == bsid: mn = "push_buf"
     elif tk == K_PTR && sm.tys[t.a].kind == K_STRUCT && sm.tys[t.a].a == bsid: mn = "push_buf"
-    elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, trust { pool.join3(&ctx.sp, "cannot format type '", sm.fmt_ty(et), "' in f-string") })
+    elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, pool.join3(&ctx.sp, "cannot format type '", sm.fmt_ty(et), "' in f-string"))
   pfid = if mn.len > 0: (sm.method_map.get(pool.key_mi_buf(kb, bsid, mn, &ctx.sp)) ?? bnew) else: bnew
   if mn.len > 0: fc.record_call(pfid)
   pfns.push(pfid)
@@ -200,8 +197,8 @@ check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
  cf = if guard && ctx.mods[smi].is_std: lambda.lookup_close_fn(fc, bty, ex.file, ex.line, ex.col) else: NO
  if cf != NO { fc.record_call(cf); pfns.push(cf) }
  sm.einfo[id].r2 = cf; sm.einfo[id].r3 = 0
- os = sm.push_tids(&pfns); pn = pfns.len; pfns.close()
- sm.einfo[id].r1 = bnew; sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = pn
+ os = sm.push_tids(&pfns)
+ sm.einfo[id].r1 = bnew; sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = pfns.len
  bty
 
 _add_calls(sm *Sema, id, f, extra uint):

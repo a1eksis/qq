@@ -125,12 +125,14 @@ pub(super) struct FnCtx {
     pub report: bool,
     pub in_probe: bool,
     pub value_return: bool,
+    pub empty_return: Option<Span>,
 }
 
 impl FnCtx {
     pub fn reset(&mut self, fn_id: Option<FnId>, module: usize, recv: Option<StructId>, report: bool) {
         (self.fn_id, self.module, self.recv, self.recv_enum, self.report) = (fn_id, module, recv, None, report);
         self.value_return = false;
+        self.empty_return = None;
         self.discard_tail = false;
         self.scopes.clear(); self.captures.clear(); self.withs.clear();
         if !self.type_subst.is_empty() { self.type_subst.clear(); }
@@ -422,21 +424,6 @@ impl Checker<'_> {
             } else if i == 1 { self.check_compat_expr(ctx, a.value, at, cpb, sp); }
         }
         self.types.void
-    }
-
-    pub(super) fn check_int_lit_range(&mut self, v: u64, neg: bool, ty: TyId, span: Span) {
-        let Ty::Int { bits, signed } = *self.types.get(ty) else { return };
-        let ok = if signed {
-            let lim = 1u64 << (bits - 1);
-            if neg { v <= lim } else { v < lim }
-        } else {
-            let max = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-            (!neg || v == 0) && v <= max
-        };
-        if !ok {
-            let disp = if neg { format!("-{v}") } else { format!("{v}") };
-            self.diags.error("E116", span, format!("integer literal {disp} out of range for '{}'", self.types.display(ty)));
-        }
     }
 
     pub(super) fn check_alloc_builtin(&mut self, ctx: &mut FnCtx, is_realloc: bool, name: &str, call: &super::call::CallSite<'_>) -> TyId {

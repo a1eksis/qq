@@ -3,6 +3,17 @@ use super::{lambda::send_container_args, safety_sum::SafetySummaries};
 use super::safety_util::{contains_mut_ptr, has_nonnull_default, is_send_ty};
 use super::*;
 
+// A bare place statement reads its source. An explicit _= consumes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Dest { Read, Move, Return, Statement, Discard }
+
+impl Dest {
+    pub fn takes(self) -> bool { matches!(self, Self::Move | Self::Return | Self::Discard) }
+    pub fn discards(self) -> bool { matches!(self, Self::Statement | Self::Discard) }
+    pub fn nested(self) -> Self { if self == Self::Return { Self::Move } else { self } }
+    pub fn value(self) -> Self { if self.takes() { Self::Move } else { Self::Read } }
+}
+
 pub(super) type VarId = u32;
 pub(super) type OwnerPair = (FxSet<VarId>, FxSet<VarId>);
 
@@ -450,13 +461,12 @@ impl Checker<'_> {
         }
     }
 
-    // Discarded rvalues have no binding to register for scope cleanup.
-    pub(super) fn warn_discard(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, id: ExprId, explicit: bool) {
-        if !self.warn_leaks || !sum.is_owning_expr(&self.types, &self.expr_ty, id) { return; }
-        let (expr, span) = arena.get_expr(id);
-        let fresh = matches!(expr, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_) | Expr::Try(_) | Expr::FStr(_));
-        if (fresh || (explicit && !matches!(expr, Expr::None))) && sc.seen_e131.insert(id) {
-            self.diags.warn("E131", span, "discarded owning value may leak, bind it for automatic cleanup");
+    pub(super) fn warn_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, mut id: ExprId) {
+        if !self.warn_leaks { return; }
+        while let Expr::Try(x) | Expr::Cast { inner: x, .. } = arena.get_expr(id).0 { id = *x; }
+        if sum.is_owning_expr(&self.types, &self.expr_ty, id) && self.produces_owner(arena, id)
+            && sc.seen_e131.insert(id) {
+            self.diags.warn("E131", arena.get_expr(id).1, "projecting from a temporary owner may leak, bind it for automatic cleanup");
         }
     }
 }

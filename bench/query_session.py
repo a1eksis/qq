@@ -25,11 +25,15 @@ def session(qq, cwd, *entries):
 
         def request(line, fresh=False):
             if fresh:
-                args = [line, "--json"] if line in ("c", "safety") else line.split()
+                impact = line.startswith("impact ")
+                structured = line in ("c", "safety", "cost") or impact
+                args = [*line.split(), "--json"] if structured else line.split()
                 one = subprocess.run([qq, *args, *entries], cwd=cwd, env=env, capture_output=True, timeout=15)
                 assert not one.stderr, (line, one.stderr[:500])
-                if line in ("c", "safety"):
+                if structured:
                     result = json.loads(one.stdout)
+                    if impact and one.returncode == 0:
+                        return {"ok": True, "out": result}
                     assert result["ok"] == (one.returncode == 0)
                     return result
                 assert one.returncode == 0, (line, one.stdout[:500])
@@ -114,7 +118,27 @@ def check(qq, cwd):
         for body in ("f() uses io: x=Leaf{1}", "f() Leaf: Leaf{1}",
                      pending + "f() Leaf!err uses io: g(Leaf{1},h()?)", pending + "f() Leaf: Leaf{1}"):
             main.write_text(leaf + body + "\n")
-            assert same(query, "c", "safety")["ok"]
+            assert same(query, "c", "safety", "cost")["ok"]
+    # Switch between materialized defaults and the source call, including an invalid revision.
+    defaults = "plus(x uint=3) uint: x+1\n"
+    with session(qq, cwd, main.name) as query:
+        for op in ("cost", "c", "safety"):
+            main.write_text(defaults + "main(): assert(plus()==4)\n")
+            same(query, op, "s", "x main", "c", "safety", "cost", "x plus")
+            main.write_text(defaults + "main(): missing(plus())\n")
+            assert not same(query, op, "x main", "c", "safety", "cost")["ok"]
+    # Reverse calls and default arguments belong to a single checked revision.
+    with session(qq, cwd, main.name) as query:
+        main.write_text(defaults + 'main(): assert(plus()==4)\ntest "check": main()\n')
+        result = same(query, "impact plus", "x main", "safety", "cost", "impact plus --tests")
+        assert [x["name"] for x in result["out"]] == ["check"]
+        assert same(query, "impact main --count --tests")["out"] == 1
+        assert not same(query, "impact unknown")["ok"]
+        assert not query("impact")["ok"] and not query("impact plus --bad")["ok"]
+        main.write_text(defaults + "main(): missing(plus())\n")
+        assert not same(query, "c", "impact plus")["ok"]
+        main.write_text(defaults + "main(): assert(true)\n")
+        assert same(query, "cost", "impact plus --count")["out"] == 0
     original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"
     main.write_text(original)
     with session(qq, cwd, "main.qq") as query:
@@ -213,13 +237,13 @@ def timings(qq, cwd, n):
     dep = entry.with_name("pstmt.qq")
     original, source = entry.read_bytes(), dep.read_bytes()
     changed = original.replace(b't == "wasm"', b't == "wasi"', 1)
-    late = source.replace(b"_parse_body(p, 0)", b"_parse_body(p, 1)", 1)
+    late = source.replace(b"_parse_body(p, 0", b"_parse_body(p, 1", 1)
     assert changed != original and late != source
     edits = {"edit": (entry, original, changed, "c"),
              "edit dep": (dep, source, late, "c"),
              "edit dep x": (dep, source, late, "x pstmt.parse_block -b 2048")}
     with session(qq, cwd, ENTRY) as query:
-        for cmd in ("c", "safety", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
+        for cmd in ("c", "safety", "cost", "impact str.Buf.push --count", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
             line = edits[cmd][3] if cmd in edits else cmd
             assert same(query, line)["ok"]
             live, cold = [], []

@@ -2,7 +2,7 @@
 
 import pool.*
 
-qq_version() str: "0.7.1"
+qq_version() str: "0.7.2"
 
 /// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
 tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
@@ -165,19 +165,33 @@ cmd_fmt(st, n uint) int uses io alloc mem:
 
  if fail_n > 0 || (chk_only && diff_n > 0): 1 as int else: 0 as int
 
-parse_stack_limit(sub, s str, out *uint) bool uses io:
- if s.len == 0 { io.eprint("qq "); io.eprint(sub); io.eprintln(": invalid --stack-limit '' (expected unsigned bytes)"); return false }
- v = 0; mx = ~0
- for i..s.len:
-  c = s[i] as uint
-  if c < ('0' as uint) || c > ('9' as uint) { io.eprint("qq "); io.eprint(sub); io.eprint(": invalid --stack-limit '"); io.eprint(s); io.eprintln("' (expected unsigned bytes)"); return false }
-  d = c - ('0' as uint)
-  if v > (mx - d) / 10 { io.eprint("qq "); io.eprint(sub); io.eprint(": invalid --stack-limit '"); io.eprint(s); io.eprintln("' (expected unsigned bytes)"); return false }
-  v = v * 10 + d
- *out = v; true
+_stack_bytes(s str) ?uint:
+ if str.contains(s,"_"): return none
+ str.parse_u64(s[(str.starts_with(s,"+") as uint)..]) !_ { return none }
+
+parse_stack_limit(sub,s str,out *uint) bool uses io:
+ n=_stack_bytes(s) else {
+  io.eprint("qq "); io.eprint(sub); io.eprint(": invalid --stack-limit '"); io.eprint(s); io.eprintln("' (expected unsigned bytes)")
+  return false
+ }
+ *out=n
+ true
+
+// Look for --json even after the first invalid flag.
+_check_usage(st,n uint,msg str) int uses io alloc mem:
+ for i in st..n:
+  if os.argv(i)=="--json":
+   ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+   ctx.quiet=true
+   _=load.load_error(&ctx,msg)
+   autofix.render_check(&ctx,false,true,true,0,0,false,"","")
+   return 2
+ io.eprintln(msg)
+ 2
 
 cmd_check(st,n uint,compact bool) int uses io alloc mem:
  as_json = false; fix = false; dry_run = false; atomic=false; dead = false; timings = false; warn_leaks = false; freestanding = false; has_sl = false; stack_limit = 0
+ use fsp=pool_new()
  use files=vec.new<str>()
  i = st
  while i < n:
@@ -192,19 +206,19 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   elif a == "--warn-leaks": warn_leaks = true
   elif a == "--freestanding": freestanding = true
   elif a == "--stack-limit":
-   if i + 1 >= n: return err_arg("check", a)
+   if i+1>=n: return _check_usage(st,n,"qq check: missing value for --stack-limit")
    i++
-   if !parse_stack_limit("check", os.argv(i), &stack_limit): return 2
-   has_sl = true
-  elif str.starts_with(a, "-"): return err_flag("check", a)
+   s=os.argv(i)
+   stack_limit=_stack_bytes(s) else return _check_usage(st,n,join3(&fsp,"qq check: invalid --stack-limit '",s,"' (expected unsigned bytes)"))
+   has_sl=true
+  elif str.starts_with(a,"-"): return _check_usage(st,n,join2(&fsp,"qq check: unknown flag ",a))
   else: files.push(a)
   i++
- if atomic&&(!fix||dry_run) { io.eprintln("qq check: --atomic requires --fix without --dry-run"); return 2 }
- from_mf = files.len == 0
- use fsp=pool_new()
- if files.len==0:
-  ent=resolve_entry(&fsp)
-  if ent.len==0: return 2
+ if atomic&&(!fix||dry_run): return _check_usage(st,n,"qq check: --atomic requires --fix without --dry-run")
+ from_mf=files.len==0
+ if from_mf:
+  ent,msg=project_entry(&fsp)
+  if msg.len>0: return _check_usage(st,n,msg)
   files.push(ent)
  use edits=vec.new<load.Edit>(); use preview=str.buf_new()
  use touched=vec.new<Buf>()
@@ -294,11 +308,14 @@ cmd_sigs(st,n uint,no_deps bool) int uses io alloc mem:
 
  0
 
+query_error_json(query,msg str,b *Buf) uses alloc:
+ b.push("{\"ok\":false,\"err\":"); sigs.push_jstr(b,msg)
+ b.push(",\"query\":"); sigs.push_jstr(b,query); b.push("}\n")
+
 query_error(query, msg str, json bool) int uses io alloc:
  if json:
   use b = str.buf_with_cap(query.len + msg.len + 40)
-  b.push("{\"ok\":false,\"err\":"); sigs.push_jstr(&b, msg)
-  b.push(",\"query\":"); sigs.push_jstr(&b, query); b.push("}\n"); io.print(b.as_str())
+  query_error_json(query,msg,&b); io.print(b.as_str())
  else { io.eprint(msg); io.eprint(": "); io.eprintln(query) }
  1
 

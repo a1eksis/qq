@@ -35,7 +35,7 @@ _split_slash(s str, out *Vec<str>) uses alloc:
 _rel_path(sp *Pool, base str, tgt str) str uses alloc:
  bn = norm_path(sp, base)
  tn = norm_path(sp, tgt)
- use bs = vec.new<str>(); use ts = vec.new<str>()
+ bs = vec.new<str>(); ts = vec.new<str>()
  _split_slash(bn, &bs)
  _split_slash(tn, &ts)
  c = 0
@@ -137,9 +137,9 @@ _reuse_cached(sp *Pool, root str, pin_idx uint, pins const *Vec<LockedPkg>, pmap
  eff = pkg_audit.audit_effects(sp, cdir, &ro.err)
  if eff.len == 0: return false
  if eff != lp.effects { ro.err = join3(sp, "lock_effects_mismatch:", lp.name, join2(sp, "=", eff)); return false }
- use cdeps = vec.new<Dep>()
+ cdeps = vec.new<Dep>()
  if !read_deps(sp, cdir, &cdeps, &ro.err): return false
- use cseen = map.str_new(); cnames = vec.new<str>()
+ cseen = map.str_new(); cnames = vec.new<str>()
  bad = false
  for ci..cdeps.len:
   cd = cdeps[ci]
@@ -156,7 +156,7 @@ _reuse_cached(sp *Pool, root str, pin_idx uint, pins const *Vec<LockedPkg>, pmap
    cseen.set(dn, 1); cnames.push(dn)
    dv = sp.dup(ds.val); dr = sp.dup(ds.rev)
    q.push(QItem{name=dn kind=ds.kind val=dv rev=dr from_dir=root direct=false allow_path=false})
- if bad { cnames.close(); return false }
+ if bad: return false
  sort_strs(&cnames); dedup_strs(&cnames)
  ln = sp.dup(lp.name); lv = sp.dup(lp.ver); ls = sp.dup(normalize_source(sp, lp.source)); lsh = sp.dup(lp.sha)
  rmap.set(ln, ro.pkgs.len)
@@ -167,11 +167,11 @@ _reuse_cached(sp *Pool, root str, pin_idx uint, pins const *Vec<LockedPkg>, pmap
 resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins bool, use_cache bool, strict bool) ResOut uses io alloc mem:
  ro = ResOut{pkgs=vec.new<LockedPkg>()}
  reg_env = _env_reg(sp)
- use pmap = map.str_new()
+ pmap = map.str_new()
  if use_pins:
   for i..pins.len: pmap.set(pins[i].name, i)
- use rmap = map.str_new()
- use q = vec.new<QItem>()
+ rmap = map.str_new()
+ q = vec.new<QItem>()
  sort_deps(deps)
  for i..deps.len:
   d = deps[i]
@@ -201,7 +201,7 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
     continue
   exp_sha = if pi != ast.NO: pins[pi].sha else: ""
   src_dir = ""; tmp_dir = ""; src_str = ""; ver_str = ""; child_base = ""; child_allow = false
-  use idx_deps = vec.new<Dep>()
+  idx_deps = vec.new<Dep>()
   if it.kind == SPEC_PATH:
    ap = if it.val.len > 0 && it.val[0] == '/': it.val else: pkg_cache.join_raw(sp, it.from_dir, it.val)
    if !pkg_cache.require_real_dir(sp, ap, &ro.err): break
@@ -225,7 +225,7 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
    iu = join3(sp, base, "/index/", join2(sp, it.name, ".toml"))
    itxt = pkg_fetch.fetch_index_text(sp, iu, &ro.err)
    if ro.err.len > 0: break
-   use vers = vec.new<IdxVer>()
+   vers = vec.new<IdxVer>()
    if !parse_index(sp, itxt, &vers, &ro.err): break
    if vers.len == 0 { ro.err = join2(sp, "no_versions:", it.name); break }
    want = if it.val == "latest" && pi != ast.NO: _spec_from_locked(&pins[pi], it.name).val else: it.val
@@ -267,11 +267,11 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
   eff = pkg_audit.audit_effects(sp, cdir, &ro.err)
   if eff.len == 0: break
   if strict && pi != ast.NO && eff != pins[pi].effects { ro.err = join3(sp, "lock_effects_mismatch:", it.name, join2(sp, "=", eff)); break }
-  use mdeps = vec.new<Dep>()
+  mdeps = vec.new<Dep>()
   if !read_deps(sp, cdir, &mdeps, &ro.err): break
   it_name = sp.dup(it.name)
   cbase = if child_base.len > 0: sp.dup(child_base) else: cdir
-  use cseen = map.str_new(); cnames = vec.new<str>()
+  cseen = map.str_new(); cnames = vec.new<str>()
   for di..idx_deps.len:
    cd = idx_deps[di]
    cseen.set(cd.name, 1); cnames.push(cd.name)
@@ -283,13 +283,13 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
    if !child_allow && cd.kind == SPEC_PATH { ro.err = "remote_path"; bad_c = true; break }
    cseen.set(cd.name, 1); cnames.push(cd.name)
    q.push(QItem{name=cd.name kind=cd.kind val=cd.val rev=cd.rev from_dir=cbase direct=false allow_path=child_allow})
-  if bad_c { cnames.close(); break }
+  if bad_c: break
   sort_strs(&cnames); dedup_strs(&cnames)
   rmap.set(it_name, ro.pkgs.len)
   ro.pkgs.push(LockedPkg{=sha name=it_name ver=ver_str source=src_str effects=eff deps=cnames})
   ro.fetched++
  if ro.err.len == 0:
-  use col = vec.with_cap<uint>(ro.pkgs.len)
+  col = vec.with_cap<uint>(ro.pkgs.len)
   for _..ro.pkgs.len: col.push(0)
   for k..ro.pkgs.len:
    if col[k] == 0 && !_dfs_cycle(&ro.pkgs, &rmap, k, &col, &ro.err): break
@@ -300,9 +300,9 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
 
 /// Resolves a locked dependency's verified `src/` dir (or `""` if not found; sets `err` on failure).
 resolve_dep_dir(sp *Pool, root str, name str, verify bool, err *str) str uses io alloc mem:
- use pkgs = vec.new<LockedPkg>(); has_l = false
+ pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, err): return ""
- use deps = vec.new<Dep>()
+ deps = vec.new<Dep>()
  if !read_deps(sp, root, &deps, err): return ""
  li = find_pkg(&pkgs, name)
  di = ast.NO

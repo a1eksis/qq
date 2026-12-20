@@ -269,14 +269,14 @@ _match_exits(sm *Sema, scrut, start, count uint, value bool) bool:
   if !block_exits(sm, ar.b_s, ar.b_n, value): return false
  true
 
-_expr_exits(sm *Sema, id uint, value bool) bool:
+expr_exits(sm *Sema, id uint, value bool) bool uses alloc:
  if id == NO: return false
  ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
  if k == EK_IF: return _if_exits(sm, ex.a, value)
  if k == EK_MATCH: return _match_exits(sm, ex.a, ex.b, ex.c, value)
  if k == EK_TRUST: return block_exits(sm, ex.a, ex.b, value)
  if k == EK_CATCH:
-  if !_expr_exits(sm, ex.a, value): return false
+  if !expr_exits(sm, ex.a, value): return false
   for i..ex.c:
    ca = ctx.carms[ex.b + i]
    if !block_exits(sm, ca.b_s, ca.b_n, value): return false
@@ -293,7 +293,7 @@ block_exits(sm *Sema, s, n uint, value bool = false) bool uses alloc:
   sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind
   if k == SK_RETURN || k == SK_FAIL || k == SK_BREAK || k == SK_CONT: return true
   if k == SK_WHILE && sm.sinfo[sid].flag: return true
-  if k == SK_EXPR && _expr_exits(sm, st.a, tail): return true
+  if k == SK_EXPR && expr_exits(sm, st.a, tail): return true
   if k == SK_IF && _if_exits(sm, st.a, tail): return true
   if k == SK_MATCH && _match_exits(sm, st.a, st.b, st.c, tail): return true
   if k == SK_TRUST && block_exits(sm, st.a, st.b, tail): return true
@@ -414,6 +414,8 @@ check_ptr_bin(fc *chk.FnCtx, lt, rt, op, fi, ln, col uint) uses alloc mem io:
   err_code(fc.sm.ctx, "E116", fi, ln, col, "invalid binary operator on pointer type")
 
 check_ptr_assign(fc *chk.FnCtx, tt, op, fi, ln, col uint) uses alloc mem io:
+ if fc.report && fc.sm.is_float(tt) && AO_REM<=op<=AO_SHR:
+  err_code(fc.sm.ctx,"E116",fi,ln,col,"invalid compound assignment operator on float")
  if !fc.sm.is_ptr(tt): return
  if op == AO_ADD || op == AO_SUB { fc.eff |= EFF_MEM; return }
  if fc.report && (op == AO_MUL || op == AO_DIV || op == AO_REM || op == AO_AND || op == AO_OR || op == AO_XOR || op == AO_SHL || op == AO_SHR):

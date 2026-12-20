@@ -7,7 +7,8 @@ Use bin/qq. Stage 0 qqc owns check/sigs/test, C11/native and interp. Presets and
 
 ## CLI
 - `qq help CMD` lists flags. Presets accept the same flags and files as their expansions, including --json.
-- `qq serve [files...]` keeps the unchanged module prefix parsed across edits. Send one line per query (`c`, `s`, `x Name [-b N]`, `safety`). Read one JSON line (ok, errors/err or out). EOF exits.
+- `qq serve [files...]` reuses checked code until edits. One query and one JSON reply per line. Send `c`, `safety` or `cost` for reports. Read `out` for `s` or `x NAME [-b N]` (text) and `impact NAME [--tests] [--count]` (rows or count). On failure read `errors` or `err`. EOF exits.
+- `qq cost --json FILE` gives effects, estimated frame and stack bytes (null stack for recursion or indirect calls), and direct alloc/realloc sites per function. Callees and loops affect actual allocations.
 - `qq safety [--json] [files...]` aggregates `trust` + `trust arena`, typed `mem` ops (incl. instantiated generics), `E131` leak hints, ownership errors, and `proved`/`disproved`/`unknown`/`assumed` counts (`ok` may include `unknown`/`assumed`; check errors emit `null` verify counts).
 - `qq m` = map --summary, `qq s` = sigs --no-deps --lines (parse only unless --layout), `qq x Name` = context --dense Name (definition, callees, refs). Add -b N to cap text at N UTF-8 bytes (min 4, ... marks omissions).
 - `qq impact Vec.reserve --tests --json std/vec` lists dependent tests by shortest static path, including imports. Pass their `file` paths to `qq d`. Dynamic calls can be missed. Omit `--tests` to include functions, add `--count` for just the total.

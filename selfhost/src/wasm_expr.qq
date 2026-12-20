@@ -21,7 +21,7 @@ emit_store_val(g *WGen, eid, ty uint) uses alloc mem:
 is_addr(g *WGen, eid uint) bool { k = g.sm.ctx.exprs[eid].kind; ei = g.sm.einfo[eid]; !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !g.sm.ctx.exprs[eid].flag) || k == EK_DEREF) }
 
 emit_val_i32_off(g *WGen, eid uint) uint uses alloc mem:
- if is_addr(g, eid) && !is_scalar(g.sm, g.sm.einfo[eid].ty) && drop_plan.expr_acts(g.sm, eid).1 == 0 && drop_plan.pending_cf(g.sm, eid) == NO: return emit_addr_i32_off(g, eid)
+ if is_addr(g, eid) && !is_scalar(g.sm, g.sm.einfo[eid].ty) && drop_plan.expr_acts(g.sm, eid).1 == 0 && !drop_plan.has_temp(g.sm, eid): return emit_addr_i32_off(g, eid)
  emit_coerce_i32(g, eid, g.sm.einfo[eid].ty); 0
 
 _ptr_i32_loc(g *WGen, ei tys.ExprInfo) uint:
@@ -129,7 +129,7 @@ emit_coerce(g *WGen, eid, to, dst uint) uses alloc mem:
   return
  if to == NO || to == tys.T_ERR || to == tys.T_VOID || fr == to { emit_val(g, eid, dst); return }
  a = g.sm.tys[fr]; b = g.sm.tys[to]
- if b.kind == tys.K_OPT && a.kind != tys.K_OPT:
+ if b.kind == tys.K_OPT:
   d = if dst != NO: dst else: alloc_tmp_ty(g, to)
   inn = b.a; isz = g.sm.ty_size(inn)
   emit_into_fp(g, eid, inn, d)
@@ -190,7 +190,7 @@ _load_lval(g *WGen, eid, ty, dst uint):
  if dst != NO { fp_addr_i32(g, dst); emit_addr_i32(g, eid); emit_copy_n(g, g.sm.ty_size(ty)); fp_addr(g, dst); return }
  emit_addr(g, eid)
 
-emit_val(g *WGen, eid, dst uint) uses alloc mem { _emit_val(g, eid, dst); if g.sm.drops.pend_map.len > 0: push_pending(g, eid, dst) }
+emit_val(g *WGen, eid, dst uint) uses alloc mem { _emit_val(g, eid, dst); if g.sm.drops.pend_map.len > 0: drop_temp.wasm_push_pending(g, eid, dst) }
 _emit_val(g *WGen, eid, dst uint) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; k = ex.kind
  if ei.rk == tys.RK_CONST { i64c(&g.b, wasm_reg.norm_const(ei.r1, g.sm.tys[ei.ty])); return }

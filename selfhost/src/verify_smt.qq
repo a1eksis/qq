@@ -253,12 +253,12 @@ lhs_mem(ctx *Ctx, sm *Sema, id uint) bool { cur = id; d = 0; while cur != NO && 
 match_fs(ctx *Ctx, sm *Sema, id, nloc uint, is_len bool) FSlot:
  if id == NO || id >= ctx.exprs.len { return FSlot{} }
  ex = &ctx.exprs[id]; ei = &sm.einfo[id]
- if ex.kind == EK_IDENT && ei.rk == RK_SELF_FIELD { return FSlot{kind=FK_SELF f1=ei.r2 f2=NO is_len=is_len is_mem=true} }
+ if ex.kind == EK_IDENT && ei.rk == RK_SELF_FIELD { return FSlot{kind=FK_SELF f1=ei.r2 f2=NO =is_len is_mem=true} }
  if ex.kind == EK_FIELD && ei.rk == RK_FIELD && ex.a < ctx.exprs.len:
   be = &ctx.exprs[ex.a]; bi = &sm.einfo[ex.a]
-  if be.kind == EK_IDENT && bi.rk == RK_LOCAL && bi.r1 < nloc { return FSlot{kind=FK_LOC_F root=bi.r1 f1=ei.r2 f2=NO is_len=is_len is_mem=ei.r3 != 0} }
-  if be.kind == EK_IDENT && bi.rk == RK_SELF_FIELD { return FSlot{kind=FK_SELF_F f1=bi.r2 f2=ei.r2 is_len=is_len is_mem=true} }
-  if be.kind == EK_FIELD && bi.rk == RK_FIELD && be.a < ctx.exprs.len { b2 = &ctx.exprs[be.a]; bi2 = &sm.einfo[be.a]; if b2.kind == EK_IDENT && bi2.rk == RK_LOCAL && bi2.r1 < nloc { return FSlot{kind=FK_LOC_FF root=bi2.r1 f1=bi.r2 f2=ei.r2 is_len=is_len is_mem=(ei.r3 != 0) || (bi.r3 != 0)} } }
+  if be.kind == EK_IDENT && bi.rk == RK_LOCAL && bi.r1 < nloc { return FSlot{kind=FK_LOC_F root=bi.r1 f1=ei.r2 f2=NO =is_len is_mem=ei.r3 != 0} }
+  if be.kind == EK_IDENT && bi.rk == RK_SELF_FIELD { return FSlot{kind=FK_SELF_F f1=bi.r2 f2=ei.r2 =is_len is_mem=true} }
+  if be.kind == EK_FIELD && bi.rk == RK_FIELD && be.a < ctx.exprs.len { b2 = &ctx.exprs[be.a]; bi2 = &sm.einfo[be.a]; if b2.kind == EK_IDENT && bi2.rk == RK_LOCAL && bi2.r1 < nloc { return FSlot{kind=FK_LOC_FF root=bi2.r1 f1=bi.r2 f2=ei.r2 =is_len is_mem=(ei.r3 != 0) || (bi.r3 != 0)} } }
  FSlot{}
 add_fs(fs_v *Vec<FSlot>, fs FSlot) uses alloc { if fs.kind == 0 || fs_v.len >= MAX_FSLOTS { return }; for x in *fs_v { if x.kind == fs.kind && x.root == fs.root && x.f1 == fs.f1 && x.f2 == fs.f2 && x.is_len == fs.is_len { return } }; fs_v.push(fs) }
 _fast_ex(ctx *Ctx, sm *Sema, id uint, div_only bool) bool:
@@ -420,7 +420,7 @@ _write_ok(p str, data str) uses io { fs.write_all(p, data) !_: return }
 
 smt_emit(ctx *Ctx, sm *Sema, g SmtGoal, pc *Vec<uint>, pn *Vec<bool>, pv *Vec<bool>) uses alloc io:
  if g.idx == 0 { _mk_dir_ok(g.dir) }
- use em = Smt{=ctx sm decls=str.buf_with_cap(256) out=str.buf_with_cap(512)}
+ em = Smt{=ctx sm decls=str.buf_with_cap(256) out=str.buf_with_cap(512)}
  for i..pc.len { if pv[i] { em.out.push(if pn[i]: "(assert (not " else: "(assert "); _emit_bool(&em, pc[i]); em.out.push(if pn[i]: "))\n" else: ")\n") } }
  if g.ret_lid != NO && g.ret_expr != NO { em.out.push("(assert (= "); _decl_s(&em, g.ret_lid, false); em.out.push_byte(' '); _emit_bv(&em, g.ret_expr); em.out.push("))\n") }
  em.out.push("(assert (not ")
@@ -429,7 +429,7 @@ smt_emit(ctx *Ctx, sm *Sema, g SmtGoal, pc *Vec<uint>, pn *Vec<bool>, pv *Vec<bo
  elif g.gl == GL_SDIV { em.out.push("(and (distinct "); _emit_bv(&em, g.e2); em.out.push(" #x0000000000000000) (not (and (= "); _emit_bv(&em, g.e1); em.out.push(f" #x{smin_u(g.bits):016x}) (= "); _emit_bv(&em, g.e2); em.out.push(" #xffffffffffffffff))))") }
  else { if g.sg { em.out.push("(and (bvsge "); _emit_bv(&em, g.e1); em.out.push(" #x0000000000000000) ") }; em.out.push("(bvult "); _emit_bv(&em, g.e1); em.out.push_byte(' '); if g.has_clen { _bv64(&em.out, g.clen) } elif g.e2 != NO && ctx.exprs[g.e2].kind == EK_IDENT && sm.einfo[g.e2].rk == RK_LOCAL { _decl_s(&em, sm.einfo[g.e2].r1, true) } else { _decl_u(&em) }; em.out.push(if g.sg: "))" else: ")") }
  em.out.push("))\n")
- use full = str.buf_with_cap(em.decls.len + em.out.len + 256)
+ full = str.buf_with_cap(em.decls.len + em.out.len + 256)
  full.push("(set-option :produce-models true)\n(set-logic QF_BV)\n; "); _san(&full, g.fn_name); full.push(f" {kind_name(g.kind)}\n{em.decls.as_str()}")
  f = sm.fns[g.fid]; np = umin(f.par_n, 64)
  for i..np:
@@ -438,7 +438,7 @@ smt_emit(ctx *Ctx, sm *Sema, g SmtGoal, pc *Vec<uint>, pn *Vec<bool>, pv *Vec<bo
   if ty.kind == K_BOOL { full.push(f"(assert (bvule v_{i} #x0000000000000001))\n") }
   elif ty.kind == K_INT && ty.a > 0 && ty.a < 64 { if ty.flag { full.push(f"(assert (and (bvsge v_{i} #x{smin_u(ty.a):016x}) (bvsle v_{i} #x{smax_u(ty.a):016x})))\n") } else { full.push(f"(assert (bvule v_{i} #x{wmask(ty.a):016x}))\n") } }
  full.push(f"{em.out.as_str()}(check-sat)\n(exit)\n")
- use pb = str.buf_with_cap(g.dir.len + 96); pb.push(g.dir)
+ pb = str.buf_with_cap(g.dir.len + 96); pb.push(g.dir)
  if g.dir.len > 0 && g.dir[g.dir.len - 1] != '/' { pb.push_byte('/') }
  _san(&pb, g.fn_name); pb.push(f"_{kind_name(g.kind)}_s{g.idx}.smt2")
  _write_ok(pb.as_str(), full.as_str())
@@ -456,14 +456,14 @@ cert_hash_ext(h *crypto.Sha256, ctx *Ctx, ex ExtInfo) uses mem:
  for i..ex.req_n { e = ctx.exprs[ctx.ids[ex.req_s + i]]; _hu(h, e.kind); _hu(h, e.line); _hu(h, e.col) }
  for i..ex.ens_n { e = ctx.exprs[ctx.ids[ex.ens_s + i]]; _hu(h, e.kind); _hu(h, e.line); _hu(h, e.col) }
 cert_finish(h *crypto.Sha256, obs *Vec<Ob>, sp *pool.Pool) str uses alloc mem:
- use lines = vec.with_cap<str>(obs.len)
+ lines = vec.with_cap<str>(obs.len)
  for i..obs.len { o = obs[i]; lb = str.buf_with_cap(o.fn_name.len + 32); lb.push(f"{o.fn_name}|{kind_name(o.kind)}|{o.line}|{status_name(o.status)}\n"); lines.push(sp.take(&lb)) }
  pool.sort_strs(&lines); _hs(h, "obs"); for s in lines { _hs(h, s) }
  dig byte[32]; h.finish(dig.ptr); hb = str.buf_with_cap(64); hb.push_hex_bytes(dig.ptr as const *byte, 32); sp.take(&hb)
 _fmt_brief(obs *Vec<Ob>, sb *Buf) uses alloc:
- use gsp = pool.pool_new(); use gmap = map.str_new(); use grps = vec.new<_BG>(); use nxt = vec.with_cap<uint>(obs.len)
+ gsp = pool.pool_new(); gmap = map.str_new(); grps = vec.new<_BG>(); nxt = vec.with_cap<uint>(obs.len)
  for _..obs.len: nxt.push(NO)
- use kb = str.buf_with_cap(96)
+ kb = str.buf_with_cap(96)
  for i..obs.len:
   o = obs[i]; if !(o.status in ST_DISPROVED, ST_UNKNOWN): continue
   det = if o.status == ST_DISPROVED && !_is_boiler(o.detail): o.detail else: ""
@@ -471,7 +471,7 @@ _fmt_brief(obs *Vec<Ob>, sb *Buf) uses alloc:
   if det.len > 0 { kb.push_byte(1); kb.push(det) }
   if gi = gmap.get(kb.as_str()) { g = grps[gi]; nxt[g.tail] = i; g.tail = i; grps[gi] = g }
   else { gi = grps.len; gmap.set(gsp.dup(kb.as_str()), gi); grps.push(_BG{=det st=o.status kind=o.kind fn_name=o.fn_name head=i tail=i}) }
- use lns = vec.new<uint>()
+ lns = vec.new<uint>()
  for g in grps:
   lns.clear(); cur = g.head; while cur != NO { lns.push(obs[cur].line); cur = nxt[cur] }
   lns.sort_by(|a, b| if *a < *b: -1 elif *a > *b: 1 else: 0)

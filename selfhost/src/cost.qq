@@ -1,0 +1,72 @@
+/// Static resource estimates for checked source functions and tests in requested files.
+import ast.*; import tys.*
+
+_types(sm *Sema, start, n uint, out *Buf):
+ if n == 0: return
+ out.push_byte('<')
+ for j..n:
+  if j > 0: out.push_byte(',')
+  out.push(sm.fmt_ty(sm.substs[start + j].ty))
+ out.push_byte('>')
+
+_name(sm *Sema, f const *FnInfo, out *Buf):
+ if f.is_test { out.push(f.name); return }
+ out.push(sm.ctx.mods[f.module].name); out.push_byte('.')
+ if f.decl == 0:
+  out.push(f"<lambda@{f.line}:{f.col}>"); _types(sm, f.sub_s, f.sub_n, out)
+  return
+ fd = sm.ctx.fndecls[(f.decl as uint) - 1]
+ rn = f.sub_n - fd.tp_n
+ if fd.recv.len > 0:
+  out.push(fd.recv); _types(sm, f.sub_s, rn, out); out.push_byte('.')
+ out.push(fd.name); _types(sm, f.sub_s + rn, fd.tp_n, out)
+
+_json(f const *FnInfo, c const *safety_stack.Cost, path, name str, out *Buf):
+ out.push("{\"file\":"); sigs.push_jstr(out, path)
+ out.push(f",\"line\":{f.line},\"col\":{f.col}")
+ out.push(",\"kind\":"); sigs.push_jstr(out, if f.is_test: "test" elif f.decl == 0: "lambda" else: "fn")
+ out.push(",\"name\":"); sigs.push_jstr(out, name)
+ out.push(",\"inferred_effects\":"); sigs.push_eff_json(out, f.inf_eff)
+ out.push(f",\"frame_est_bytes\":{c.frame},\"stack_est_bytes\":")
+ if n = c.stack: out.push_u64(n)
+ else: out.push("null")
+ out.push(f",\"alloc_sites\":{c.alloc_sites},\"realloc_sites\":{c.realloc_sites}")
+ out.push(if c.indirect: ",\"has_indirect_call\":true" else: ",\"has_indirect_call\":false")
+ out.push(if f.calls_extern: ",\"calls_extern\":true}" else: ",\"calls_extern\":false}")
+
+report(sm *Sema, files *Vec<str>, json bool, out *Buf) bool uses io alloc mem:
+ ctx = sm.ctx
+ if ctx.errs > 0:
+  if json: autofix.check_json(ctx,true,0,"","",out,false)
+  return false
+ use roots = map.str_new()
+ for p in files: roots.set(pool.norm_path(&ctx.sp, p), 1)
+ use costs = safety_stack.estimates(sm)
+ use label = str.buf_new()
+ if json: out.push("{\"ok\":true,\"functions\":[")
+ first = true
+ for i..sm.fns.len:
+  f = sm.fns[i]
+  if f.decl == 0 && !f.is_test && drop_plan.is_helper(sm, i): continue
+  path = ctx.files[f.file].path
+  if !roots.has(path): continue
+  label.clear(); _name(sm, &f, &label)
+  c = &costs[i]
+  if json:
+   if !first: out.push_byte(',')
+   _json(&f, c, path, label.as_str(), out)
+   first = false
+  else:
+   out.push(f"{path}:{f.line} ")
+   if f.is_test { out.push("test "); sigs.push_jstr(out, label.as_str()) }
+   else: out.push(label.as_str())
+   out.push(f" frame~{c.frame} stack~")
+   if n = c.stack: out.push_u64(n)
+   else: out.push_byte('?')
+   out.push(f" alloc_sites={c.alloc_sites} realloc_sites={c.realloc_sites} ")
+   out.push(pkg_audit.eff_fmt(&ctx.sp, f.inf_eff))
+   if c.indirect: out.push(" indirect")
+   if f.calls_extern: out.push(" extern")
+   out.push_byte('\n')
+ if json: out.push("]}\n")
+ true

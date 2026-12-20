@@ -247,8 +247,8 @@ _load_in_str(g *AGen, eid, rptr, rlen uint, tmp *uint) uses alloc mem:
 
 /// Emits fast direct-branch `x in a, b, c` for scalars and strings onto `g.brs`.
 try_br_in(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
- sm = g.sm; vt = sm.einfo[ex.a].ty
- if ex.c == 0 || sm.is_float(vt): return false
+ sm = g.sm; vt = bk_util.cmp_ty(sm.einfo[ex.a].ty)
+ if ex.c == 0: return false
  if sm.is_str_like(vt):
   ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
   sp_lid = if ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL && is_sp_param(g, aei.r1): aei.r1 else: NO
@@ -286,20 +286,26 @@ try_br_in(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
    return true
  all_cf = true
  for i..ex.c { if !a64_opt.is_call_free(sm, g.cur_fn, sm.ctx.ids[ex.b + i]) { all_cf = false; break } }
- vr = a64_reg.pinned_read(g, ex.a)
+ vr = if vt == tys.T_F64: 0 else: a64_reg.pinned_read(g, ex.a)
  if vr != 0 && vr < 19 && !all_cf: vr = 0
  used_esp = false; vs = 0
  if vr == 0:
-  if all_cf && g.esp < g.esp_lim { p0 = g.a.pos(); a64_expr.emit_val(g, ex.a, 0); vr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, vr, p0); used_esp = true }
-  else { vs = alloc_tmp_ty(g, vt); a64_expr.emit_val(g, ex.a, 0); st_fp_scalar(g, 0, vs, vt) }
+  if all_cf && g.esp < g.esp_lim:
+   p0 = g.a.pos(); a64_expr.emit_coerce(g, ex.a, vt, 0)
+   vr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, vr, p0); used_esp = true
+  else { vs = alloc_tmp_ty(g, vt); a64_expr.emit_coerce(g, ex.a, vt, 0); st_fp_scalar(g, 0, vs, vt) }
  hb = g.brs.len
  for i..ex.c:
   it = sm.ctx.ids[ex.b + i]; last = i + 1 == ex.c; br_eq = on_true || !last
-  cr = vr
-  if cr == 0 { ld_fp_scalar(g, 14, vs, vt); cr = 14 }
+  cr = if vr == 0: 14 else: vr
+  if vr == 0 && vt != tys.T_F64: ld_fp_scalar(g, cr, vs, vt)
   imm = a64_reg.small_imm(sm, it)
-  if imm == 0 { g.brs.push((g.a.reserve() << 10) | ((if br_eq: 16 else: 17) << 5) | cr); continue }
-  if imm <= 0xfff { g.a.cmp_imm(cr, imm) }
+  if vt == tys.T_F64:
+   a64_expr.emit_coerce(g, it, vt, 0)
+   if vr == 0: ld64_fp(g, cr, vs)
+   g.a.fmov_to(true, 0, cr); g.a.fmov_to(true, 1, 0); g.a.fcmp(true, 0, 1)
+  elif imm == 0 { g.brs.push((g.a.reserve() << 10) | ((if br_eq: 16 else: 17) << 5) | cr); continue }
+  elif imm <= 0xfff { g.a.cmp_imm(cr, imm) }
   else:
    qr = a64_reg.pinned_read(g, it)
    if qr != 0: g.a.cmp(cr, qr)

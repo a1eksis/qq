@@ -1,19 +1,19 @@
 /// Transitive static function dependencies for qq impact.
 import ast.*; import tys.*
 
+struct Graph: heads Vec<uint>, edges Vec<chk.CgEdge>
+
+Graph.clear():
+ heads.clear(); edges.clear()
+
 // Invert the same resolved edges as tree shaking. Include function values, interface
 // conversions and synthetic closures/drops. Global initializers connect their dependencies to users.
-_collect(sm *Sema, decl uint, ids, depth *Vec<uint>):
+Graph._build(sm *Sema):
  nf = sm.fns.len; n = nf + sm.globals.len
- use heads = vec.with_cap<uint>(n); use edges = vec.new<chk.CgEdge>()
+ heads.reserve(n)
  use seen = vec.with_cap<bool>(n); use calls = vec.new<uint>()
  use no_globals = vec.new<bool>(); use no_arrays = vec.new<bool>()
- for i..n:
-  heads.push(NO); seen.push(false)
-  root = i < nf && (sm.fns[i].decl as uint) == decl
-  depth.push(if root: 0 else: NO)
-  if root: ids.push(i)
- if ids.len == 0: return
+ for _..n { heads.push(NO); seen.push(false) }
  // Prepend in reverse order so equal-depth siblings follow the checked function table.
  for k..n:
   walk = reach.Walk{=sm fn_live=&seen glob_live=&no_globals ca_live=&no_arrays wl=&calls split_globals=true}
@@ -24,6 +24,15 @@ _collect(sm *Sema, decl uint, ids, depth *Vec<uint>):
    edges.push(chk.CgEdge{id, heads[c]}); heads[c] = edges.len - 1
    seen[c] = false
   calls.clear()
+
+Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>):
+ nf = sm.fns.len; n = nf + sm.globals.len
+ for i..n:
+  root = i < nf && (sm.fns[i].decl as uint) == decl
+  depth.push(if root: 0 else: NO)
+  if root: ids.push(i)
+ if ids.len == 0: return
+ if heads.len == 0: _build(sm)
  i = 0
  while i < ids.len:
   id = ids[i]; i++
@@ -32,9 +41,8 @@ _collect(sm *Sema, decl uint, ids, depth *Vec<uint>):
    caller = edges[e].caller; e = edges[e].next
    if depth[caller] == NO { depth[caller] = depth[id] + 1; ids.push(caller) }
 
-run(ctx *Ctx, query str, count, json, tests bool) int uses io alloc mem:
- sm = chk.check(ctx); defer cli_aux.close_checked(&sm)
- if ctx.errs > 0: return 1
+Graph.report(sm *Sema, query str, count, json, tests bool, b *Buf) str uses alloc mem:
+ ctx = sm.ctx
  decl = 0
  for m in ctx.mods:
   for j..m.decl_n:
@@ -42,13 +50,13 @@ run(ctx *Ctx, query str, count, json, tests bool) int uses io alloc mem:
    if d.kind != DK_FN: continue
    fd = ctx.fndecls[d.a]
    if !sym.matches(m.name, fd.recv, fd.name, query): continue
-   if decl != 0: return cli_aux.query_error(query, "ambiguous function, qualify with module or receiver", json)
+   if decl != 0: return "ambiguous function, qualify with module or receiver"
    decl = d.a + 1
- if decl == 0: return cli_aux.query_error(query, "function not found", json)
+ if decl == 0: return "function not found"
  use ids = vec.new<uint>(); use depth = vec.with_cap<uint>(sm.fns.len + sm.globals.len)
- _collect(&sm, decl, &ids, &depth)
+ _collect(sm, decl, &ids, &depth)
  // Traverse each specialization independently, then emit each source declaration once.
- use shown = map.u64_new(); use label = str.buf_new(); use b = str.buf_new()
+ use shown = map.u64_new(); use label = str.buf_new()
  if json && !count: b.push_byte('[')
  total = 0
  for i in ids:
@@ -70,18 +78,27 @@ run(ctx *Ctx, query str, count, json, tests bool) int uses io alloc mem:
    label.push(fd.name)
   if json:
    if total > 1: b.push_byte(',')
-   b.push("{\"file\":"); sigs.push_jstr(&b, path)
+   b.push("{\"file\":"); sigs.push_jstr(b, path)
    b.push(",\"line\":"); b.push_u64(f.line); b.push(",\"col\":"); b.push_u64(f.col)
-   b.push(",\"depth\":"); b.push_u64(depth[i]); b.push(",\"kind\":"); sigs.push_jstr(&b, kind)
-   b.push(",\"name\":"); sigs.push_jstr(&b, label.as_str()); b.push_byte('}')
+   b.push(",\"depth\":"); b.push_u64(depth[i]); b.push(",\"kind\":"); sigs.push_jstr(b, kind)
+   b.push(",\"name\":"); sigs.push_jstr(b, label.as_str()); b.push_byte('}')
   else:
    b.push(path); b.push_byte(':'); b.push_u64(f.line); b.push_byte(' ')
    b.push_u64(depth[i]); b.push_byte(' '); b.push(kind); b.push_byte(' ')
-   if f.is_test: sigs.push_jstr(&b, label.as_str())
+   if f.is_test: sigs.push_jstr(b, label.as_str())
    else: b.push(label.as_str())
    b.push_byte('\n')
  if count: b.push_u64(total)
  elif json: b.push_byte(']')
+ ""
+
+run(ctx *Ctx, query str, count, json, tests bool) int uses io alloc mem:
+ sm = chk.check(ctx); defer cli_aux.close_checked(&sm)
+ if ctx.errs > 0: return 1
+ use graph = Graph{}
+ use b = str.buf_new()
+ msg = graph.report(&sm, query, count, json, tests, &b)
+ if msg.len > 0: return cli_aux.query_error(query, msg, json)
  if count || json: b.push_byte('\n')
  io.print(b.as_str())
  0

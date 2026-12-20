@@ -43,7 +43,6 @@ _operations(sm *Sema) Ops:
 report(sm *Sema,json bool,out *Buf) bool uses alloc mem io:
  ctx=sm.ctx
  a=audit.count(ctx)
- chk.check_into(sm,true,false,false,0)
  owners=0
  for i..ctx.diags.len:
   if ctx.diags[i].code in "E122","E123","E130","E132","E133","E134": owners++
@@ -72,14 +71,15 @@ report(sm *Sema,json bool,out *Buf) bool uses alloc mem io:
   out.push_byte('\n')
  ok
 
-run(st,n uint) int uses io alloc mem:
+/// Share argument parsing, input resolution and diagnostics for checked reports.
+run(st,n uint,estimate bool=false) int uses io alloc mem:
  use sp=pool.pool_new()
  use files=vec.new<str>()
  json=false; msg=""
  for i in st..n:
   a=os.argv(i)
   if a=="--json": json=true
-  elif str.starts_with(a,"-"): msg=pool.join2(&sp,"qq safety: unknown flag ",a)
+  elif str.starts_with(a,"-"): msg=pool.join2(&sp,if estimate: "qq cost: unknown flag " else: "qq safety: unknown flag ",a)
   else: files.push(a)
  if msg.len==0: msg=resolve_inputs(&sp,&files)
  ctx=ctx_new(); defer close_ctx_srcs(&ctx)
@@ -90,7 +90,8 @@ run(st,n uint) int uses io alloc mem:
   if json { autofix.check_json(&ctx,true,0,"","",&out); io.print(out.as_str()) }
   return if msg.len>0: 2 else: 1
  sm=sema_new(&ctx)
- ok=report(&sm,json,&out)
+ chk.check_into(&sm,!estimate,false,false,0)
+ ok=if estimate: cost.report(&sm,&files,json,&out) else: report(&sm,json,&out)
  close_checked(&sm)
  io.print(out.as_str())
  if ok: 0 else: 1

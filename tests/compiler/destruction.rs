@@ -196,6 +196,27 @@ fn implicit_cleanup_effects_follow_moves_and_aliases() {
     let two = format!("{LEAF}f(x,y Leaf,c bool) uses mem:\n p=if c: &x else: &y\n");
     assert_error(&format!("{two} p.close()\n"), "E123");
     let discard = format!("{LEAF}f() uses mem:\n x=Leaf{{1}}\n _=Leaf{{2}}\n");
-    let json = check_src_json(&discard, CheckOpts { warn_leaks: true, ..Default::default() });
-    assert_eq!(json.matches("E131").count(), 1, "{json}");
+    let warnings = |src: &str| check_src_json(src, CheckOpts { warn_leaks: true, ..Default::default() });
+    assert!(warnings(&discard).is_empty());
+    let projected = discard.replace("_=Leaf{2}", "_=Leaf{2}.n");
+    assert_eq!(warnings(&projected).matches("E131").count(), 1);
+}
+
+#[test]
+fn discarded_results_close_once_before_the_next_statement() {
+    let src = format!("{LEAF}{}", "\
+make(ok bool) Leaf!bad { ok else bad; Leaf{1} }
+take(ok bool)!bad uses mem:
+ x=Leaf{2}
+ defer { trace=10*trace+3 }
+ _=make(ok)?
+ _=x
+ trace=10*trace+4
+main() uint uses mem:
+ take(false) !bad: trace=10*trace+5
+ take(true) !bad: assert(false)
+ trace
+");
+    let (_, _, prog) = compile_src(&src).unwrap();
+    run_all_backends("discard_cleanup", &prog, 3251243, None);
 }

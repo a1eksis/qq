@@ -219,13 +219,13 @@ _emit_assign(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
     c = x64_opt.const_u64(g.sm, st.c)
     if c.ok && !g.sm.is_float(si.var_ty) { g.a.mov_ri64(r, c.v); norm_reg(g, r, si.var_ty); return }
     rr = x64_reg.pinned_read(g, st.c)
-    if rr != 0 && g.sm.einfo[st.c].ty == si.var_ty && drop_plan.pending_cf(g.sm, st.c) == NO { g.a.mov_rr(r, rr); return }
+    if rr != 0 && g.sm.einfo[st.c].ty == si.var_ty && !drop_plan.has_temp(g.sm, st.c) { g.a.mov_rr(r, rr); return }
    x64_expr.emit_val(g, st.c, 0); st_loc(g, RAX, si.var_id, si.var_ty)
   else: x64_expr.emit_val(g, st.c, g.loc_off[si.var_id])
   return
  tt = g.sm.einfo[st.a].ty
  if st.b == AO_SET { ra = drop_plan.rep_act(g.sm, sid, 0); if ra.lid != NO { x64_call.emit_rep_assign(g, ra, st.c, tt); return } }
- if drop_plan.expr_acts(g.sm, st.c).1 == 0 && drop_plan.pending_cf(g.sm, st.c) == NO && (x64_opt.try_local_assign(g, st, tt) || x64_opt.try_field_store(g, st, tt) || x64_opt.try_idx_store(g, st, tt)): return
+ if drop_plan.expr_acts(g.sm, st.c).1 == 0 && !drop_plan.has_temp(g.sm, st.c) && (x64_opt.try_local_assign(g, st, tt) || x64_opt.try_field_store(g, st, tt) || x64_opt.try_idx_store(g, st, tt)): return
  x64_expr.emit_addr(g, st.a)
  aslot = alloc_tmp(g, 8, 8); st64_fp(g, RAX, aslot)
  if st.b == AO_SET:
@@ -263,7 +263,7 @@ _emit_assign(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
    g.a.cmovcc(cc, RCX, RAX)
   st_scalar(g, RCX, R10, tt); return
  bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
- x64_expr.emit_val(g, st.c, 0); g.a.mov_rr(RCX, RAX)
+ x64_expr.emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mov_rr(RCX, RAX)
  ld64_fp(g, R10, aslot); ld_scalar(g, RAX, R10, tt)
  x64_expr.emit_bin_op(g, bop, tt)
  ld64_fp(g, R10, aslot); st_scalar(g, RAX, R10, tt)

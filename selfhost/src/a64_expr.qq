@@ -38,7 +38,7 @@ emit_coerce(g *AGen, eid, to, dst uint) uses alloc mem:
  fr = g.sm.einfo[eid].ty
  if to == NO || to == T_ERR || to == T_VOID || fr == to { emit_val(g, eid, dst); return }
  a = g.sm.tys[fr]; b = g.sm.tys[to]
- if b.kind == K_OPT && a.kind != K_OPT:
+ if b.kind == K_OPT:
   d = if dst != 0: dst else: alloc_tmp_ty(g, to)
   inn = b.a; isz = g.sm.ty_size(inn)
   emit_coerce(g, eid, inn, if is_scalar(g.sm, inn): 0 else: d)
@@ -109,7 +109,7 @@ _load_lval(g *AGen, eid, ty, dst uint):
 
 emit_val(g *AGen, eid, dst uint) uses alloc mem:
  _emit_val(g, eid, dst)
- if g.sm.drops.pend_map.len > 0: push_pending(g, eid, dst)
+ if g.sm.drops.pend_map.len > 0: drop_temp.a64_push_pending(g, eid, dst)
 
 _emit_val(g *AGen, eid, dst uint) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]
@@ -330,6 +330,8 @@ _emit_bin(g *AGen, eid uint, ex Expr, ty uint):
  if (op == BO_EQ || op == BO_NE) && g.sm.is_str_like(lt) && g.sm.is_str_like(rt):
   a64_opt4.emit_str_eq(g, op, ex.b, ex.c); return
  cty = if is_cmp(op): g.sm.unify(lt, rt) else: ty
+ if lt != rt && g.sm.is_float(cty):
+  a64_inl.emit_fp_pair(g, ex, cty); emit_bin_op(g, op, cty); return
  if a64_opt.try_bin_opt(g, op, ex.b, ex.c, cty): return
  pr = a64_reg.pinned_of(g, ex.b)
  is_i64 = (g.sm.tys[cty].kind == K_INT && g.sm.tys[cty].a == 64) || g.sm.tys[cty].kind == K_PTR
@@ -351,14 +353,14 @@ _emit_bin(g *AGen, eid uint, ex Expr, ty uint):
  g.no_div_chk = is_elid(g, eid); emit_bin_op(g, op, cty); g.no_div_chk = false
 
 _emit_chained(g *AGen, ex Expr):
- v0 = g.sm.ctx.ids[ex.a]; pt = g.sm.einfo[v0].ty
- emit_val(g, v0, 0)
+ v0 = g.sm.ctx.ids[ex.a]; pt = bk_util.cmp_ty(g.sm.einfo[v0].ty)
+ emit_coerce(g, v0, pt, 0)
  ps = alloc_tmp(g, 8, 8); st64_fp(g, 0, ps)
  fb = g.scr.len
  for i..ex.d:
   vid = g.sm.ctx.ids[ex.a + i + 1]; op = g.sm.ctx.ids[ex.c + i]
-  ct = g.sm.einfo[vid].ty
-  emit_val(g, vid, 0)
+  ct = bk_util.cmp_ty(g.sm.einfo[vid].ty)
+  emit_coerce(g, vid, ct, 0)
   cs = alloc_tmp(g, 8, 8); st64_fp(g, 0, cs)
   g.a.mov_reg(1, 0); ld64_fp(g, 0, ps)
   emit_bin_op(g, op, g.sm.unify(pt, ct))

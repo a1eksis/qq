@@ -198,7 +198,7 @@ struct W: buf str.Buf
 f1(v *vec.Vec<uint>): v.len = 100
 f2(v *vec.Vec<uint>): v.cap = 100
 f3(w *W): w.buf.len = 8
-f4(): _ = sync.Mutex{h=0x41414141}
+f4() uses alloc sync: _ = sync.Mutex{h=0x41414141}
 """,
         must_contain=("mem",),
         min_count=4,
@@ -232,8 +232,8 @@ f(): _ = 99 as C
 import std/net
 import std/http
 import std/str
-f1(): _ = sync.WaitGroup{count=99}
-f2(): _ = net.TcpStream{fd=2}
+f1() uses alloc sync: _ = sync.WaitGroup{count=99}
+f2() uses io: _ = net.TcpStream{fd=2}
 m(r *http.Req): r.raw = str.Buf{}
 """,
         must_contain=("mem",),
@@ -244,14 +244,14 @@ m(r *http.Req): r.raw = str.Buf{}
         "a4_08_std_no_empty_err", "cap", "check", "err:E105",
         """import std/sync
 import std/net
-f1(): _ = sync.Mutex{}
-f2():
+f1() uses alloc sync: _ = sync.Mutex{}
+f2() uses alloc sync:
  m sync.Mutex
  _ = m
-f3(): _ = sync.Cond{}
-f4(): _ = sync.Thread{}
-f5(): _ = net.TcpStream{}
-f6():
+f3() uses alloc sync: _ = sync.Cond{}
+f4() uses sync: _ = sync.Thread{}
+f5() uses io: _ = net.TcpStream{}
+f6() uses io:
  s net.TcpStream
  _ = s
 """,
@@ -313,22 +313,22 @@ f6():
     ),
     Case(
         "a5_pod_fs_file_empty_err", "cap", "check", "err:E105",
-        "import std/fs\nf(): _ = fs.File{}\n",
+        "import std/fs\nf() uses io: _ = fs.File{}\n",
         selfhost_strict=True,
     ),
     Case(
         "a5_pod_fs_file_lit_err", "cap", "check", "err:E105",
-        "import std/fs\nf(): _ = fs.File{fd=3}\n",
+        "import std/fs\nf() uses io: _ = fs.File{fd=3}\n",
         selfhost_strict=True,
     ),
     Case(
         "a5_pod_http_server_empty_err", "cap", "check", "err:E105",
-        "import std/http\nf(): _ = http.Server{}\n",
+        "import std/http\nf() uses io: _ = http.Server{}\n",
         selfhost_strict=True,
     ),
     Case(
         "a5_pod_sync_barrier_empty_err", "cap", "check", "err:E105",
-        "import std/sync\nf(): _ = sync.Barrier{}\n",
+        "import std/sync\nf() uses alloc sync: _ = sync.Barrier{}\n",
         selfhost_strict=True,
     ),
     Case(
@@ -338,7 +338,7 @@ f6():
     ),
     Case(
         "a5_pod_h2conn_empty_err", "cap", "check", "err:E105",
-        "import std/h2\nf(): _ = h2.H2Conn{}\n",
+        "import std/h2\nf() uses alloc io: _ = h2.H2Conn{}\n",
         selfhost_strict=True,
     ),
     Case(
@@ -356,10 +356,10 @@ f6():
         """import std/par
 import std/sync
 import std/async
-f1(): _ = par.Locked<uint>{}
-f2(): _ = sync.RwLock{}
-f3(): _ = sync.Semaphore{}
-f4(): _ = async.Waker{}
+f1() uses alloc sync: _ = par.Locked<uint>{}
+f2() uses alloc sync: _ = sync.RwLock{}
+f3() uses alloc sync: _ = sync.Semaphore{}
+f4() uses io: _ = async.Waker{}
 """,
         must_contain=("mem",),
         min_count=4,

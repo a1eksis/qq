@@ -418,9 +418,12 @@ track_owned_local(sc *SCtx, lid uint, nm str, ty, fi, ln, col uint) uses alloc:
   sc.seen_owned[lid] = 1
   sc.owned.push(OwnedItem{lid=lid fi=fi ln=ln col=col})
 
-warn_discard_owning(sc *SCtx, eid uint) uses alloc mem io:
- if !sc.warn_leaks || eid == NO || !sc.sum.is_owning_expr(sc.sm, eid): return
- if safety_util.set_has_add(&sc.seen_e131, (1 << 56) | eid) { ex = sc.sm.ctx.exprs[eid]; safety_util.emit_warn_e131(sc.sm.ctx, ex.file, ex.line, ex.col, "discarded owning value may leak without calling '.close()'") }
+warn_projection(sc *SCtx, eid uint) uses alloc mem io:
+ if !sc.warn_leaks || eid == NO: return
+ id = eid; ctx = sc.sm.ctx
+ while true { ex = &ctx.exprs[id]; if ex.kind == EK_TRY { id = ex.a } elif ex.kind == EK_CAST { id = ex.b } else { break } }
+ if sc.sum.is_owning_expr(sc.sm, id) && drop_live.produces_owner(sc.sm, id) && safety_util.set_has_add(&sc.seen_e131, (1 << 56) | id):
+  ex = ctx.exprs[id]; safety_util.emit_warn_e131(ctx, ex.file, ex.line, ex.col, "projecting from a temporary owner may leak, bind it for automatic cleanup")
 
 warn_unclosed_range(sc *SCtx, st *State, s, e uint) uses alloc mem io:
  mask = FL_CLOSED | FL_MOVED | FL_RAII | FL_DEFER

@@ -22,6 +22,24 @@ fn standard_library_identity() {
 }
 
 #[test]
+fn check_json_reports_load_failures_and_separates_timings() {
+    let dir = TempDir::new("check_json");
+    let run = |flags: &[&str]| Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .arg("check").args(flags).arg("main.qq").current_dir(&dir.0).output().unwrap();
+    let missing = run(&["--json"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stderr.is_empty());
+    assert!(missing.stdout.starts_with(br#"{"ok":false,"errors":[{"level":"error","code":"E001","#));
+    dir.write("main.qq", "main(): _=1\n");
+    let timed = run(&["--json", "--timings"]);
+    assert!(timed.status.success());
+    assert_eq!(timed.stdout, b"{\"ok\":true}\n");
+    assert!(timed.stderr.starts_with(br#"{"timings":"check","#));
+    assert!(run(&["--jsonl"]).stdout.is_empty());
+    assert_eq!(run(&["--jsonl", "--json"]).status.code(), Some(2));
+}
+
+#[test]
 fn nested_relative_input_uses_project_manifest() {
     let project = TempDir::new("relative_manifest");
     project.write("qq.toml", "src = \"lib\"\n");

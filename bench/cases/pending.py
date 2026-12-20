@@ -12,7 +12,7 @@ send2(a,b Leaf,n uint) uses mem: record(n)
 """
 
 
-def _trials(label, rows, extra=""):
+def _trials(label, rows, extra="", group="pending"):
     # Each trace covers failure then success. Count catches a close of zeroed storage.
     fns, main = [_GATE, extra], ["main() uses mem:"]
     for i, (body, trace) in enumerate(rows):
@@ -20,7 +20,7 @@ def _trials(label, rows, extra=""):
         main.extend((" trace=0; count=0", f" trial{i}(false) !bad: record(8)",
                      f" trial{i}(true) !bad: record(8)",
                      f" assert(trace=={trace}&&count=={len(str(trace))})"))
-    return _run("pending_" + label, "".join(fns) + "\n".join(main) + "\n")
+    return _run(group + "_" + label, "".join(fns) + "\n".join(main) + "\n")
 
 
 CASES = [
@@ -144,4 +144,62 @@ main() uses alloc mem:
  f(true) !bad: assert(false)
  assert(trace==1321)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("m3b_return_selected", "temporal", "run", "pass", """import std/str
+struct Packet: data str.Buf, n uint
+pick(b bool) str.Buf uses alloc:
+ x=str.repeat("x",2)
+ y=str.repeat("y",2)
+ if b: x else: y
+optional(b bool) ?str.Buf uses alloc: if b: pick(true) else: none
+fallback(b bool) str.Buf uses alloc:
+ y=pick(false)
+ optional(b) ?? y
+packet(b bool) Packet uses alloc:
+ x=pick(true)
+ y=pick(false)
+ return match b { true: Packet{x,1}, false: Packet{y,2} }
+main() uses alloc:
+ for i..2:
+  b=i==0
+  s=if b: "xx" else: "yy"
+  a=fallback(b)
+  p=packet(b)
+  assert(a.as_str()==s&&p.data.as_str()==s&&p.n==i+1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("m3b_return_selected_view", "temporal", "check", "err:E122", """import std/str
+struct Packet: data str.Buf, text str
+f(ok bool) Packet uses alloc:
+ x=str.repeat("x",2)
+ y=str.repeat("y",2)
+ if ok: Packet{x,""} else: Packet{y,x.as_str()}
+""", allow_extra=("E130",), selfhost_strict=True),
+    Case("m3b_return_selected_defer", "temporal", "check", "err:E123", """import std/str
+f(ok bool) str.Buf uses alloc:
+ x=str.repeat("x",2)
+ defer x.close()
+ if ok: x else: str.repeat("y",2)
+""", selfhost_strict=True),
+    Case("m3b_pending_index_exit", "temporal", "run", "pass", """import std/vec
+idx(ok bool) uint!bad { ok else bad; 0 }
+opt(ok bool) ?uint: if ok: 0 else: none
+read(ok bool) uint!bad uses alloc:
+ v=vec.new<uint>()
+ v.push(5)
+ v[idx(ok)?]
+checked(ok bool) ?uint uses alloc:
+ use v=vec.new<uint>()
+ v.push(6)
+ v?[opt(ok)?]
+main() uses alloc:
+ assert((read(false) !bad: 7)==7 && (read(true) !bad: 0)==5)
+ assert((checked(false) ?? 8)==8 && (checked(true) ?? 0)==6)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("m3b_pending_index_mutation", "temporal", "check", "err:E132", """import std/vec
+idx(ok bool) uint!bad { ok else bad; 0 }
+grow(v *vec.Vec<uint>) uint uses alloc { v.push(7); 0 }
+read(ok bool) uint!bad uses alloc:
+ v=vec.new<uint>()
+ v.push(5)
+ v[idx(ok)?+grow(&v)]
+""", selfhost_strict=True),
 ]

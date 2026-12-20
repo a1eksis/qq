@@ -1,26 +1,53 @@
 /// Expression parsing (Pratt precedence climbing + postfix + primary).
 
 import ast.*; import prs.*; import tok.*
+
+const _BOP byte[54] = [
+ BO_EQ,BO_NE,BO_LE,BO_GE,BO_LAND,BO_LOR,BO_SHL,BO_SHR,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+ BO_ADD,BO_SUB,BO_MUL,BO_DIV,BO_REM,BO_AND,BO_OR,BO_XOR,0,BO_LT,BO_GT
+]
+const _BPREC byte[19] = [0,1,2,3,3,3,3,3,3,4,5,6,7,7,8,8,9,9,9]
+
+_mk_es(p *Parser, k, ln, col, a uint, s str) uint uses alloc mem:
+ id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
+ ep = &p.ctx.exprs.ptr[id]; ep.kind = k; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = a; ep.b = 0; ep.c = 0; ep.d = 0; ep.s = s; ep.ival = 0; ep.flag = false; ep.end = 0
+ p.ctx.exprs.len = id + 1; id
+
+_mk_e3(p *Parser, k, ln, col, a, b, c uint) uint uses alloc mem:
+ id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
+ ep = &p.ctx.exprs.ptr[id]; ep.kind = k; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = a; ep.b = b; ep.c = c; ep.d = 0; ep.s = ""; ep.ival = 0; ep.flag = false; ep.end = 0
+ p.ctx.exprs.len = id + 1; id
+
+_mk_eiv(p *Parser, k, ln, col, iv uint, fl bool) uint uses alloc mem:
+ id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
+ ep = &p.ctx.exprs.ptr[id]; ep.kind = k; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = 0; ep.b = 0; ep.c = 0; ep.d = 0; ep.s = ""; ep.ival = iv; ep.flag = fl; ep.end = 0
+ p.ctx.exprs.len = id + 1; id
+
 parse_expr(p *Parser) uint uses alloc mem io:
- if !p.enter(): return p.bad_e()
- r = _parse_expr_in(p); p.leave(); r
+ if p.depth_hit || p.depth >= MAX_NEST { if !p.enter(): return p.bad_e() }
+ else: p.depth++
+ lhs = _parse_bin(p, 1)
+ if !p.pending_eq && p.pos < p.toks.len:
+  k = p.toks.ptr[p.pos].kind
+  if k == TK_QQ:
+   ch = 0
+   while !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_QQ:
+    p.pos++; ch++; if _hit_chain(p, ch): break
+    rhs = _parse_bin(p, 1); le = &p.ctx.exprs.ptr[lhs]
+    lhs = _mk_e3(p, EK_COALESCE, le.line, le.col, lhs, rhs, 0)
+   if !p.pending_eq && p.pos < p.toks.len: k = p.toks.ptr[p.pos].kind else: k = TK_EOF
+  if k == TK_CATCH:
+   p.pos++; cs = _parse_catch_arms(p); pr = p.eat(TK_QUESTION); le = &p.ctx.exprs.ptr[lhs]
+   ln = le.line; col = le.col
+   lhs = add_e(p.ctx, Expr{kind=EK_CATCH file=p.file line=ln =col a=lhs b=cs.s c=cs.n flag=pr})
+ p.depth--; lhs
 
 _hit_chain(p *Parser, n uint) bool uses alloc mem io:
  if p.depth_hit: return true
  if n < 256: return false
  if !p.ctx.silent { p.depth_hit = true; t = p.cur(); err_code(p.ctx, "E020", p.file, t.line, t.col, "expression nesting depth exceeds limit"); p.pos = p.toks.len } else { p.ctx.errs++ }
  true
-
-_parse_expr_in(p *Parser) uint uses alloc mem io:
- lhs = _parse_bin(p, 1); ch = 0
- while p.eat(TK_QQ):
-  ch++; if _hit_chain(p, ch): break
-  rhs = _parse_bin(p, 1); le = p.ctx.exprs[lhs]
-  ex = mk_e(EK_COALESCE, p.file, le.line, le.col); ex.a = lhs; ex.b = rhs; lhs = add_e(p.ctx, ex)
- if p.eat(TK_CATCH):
-  cs = _parse_catch_arms(p); pr = p.eat(TK_QUESTION); le = p.ctx.exprs[lhs]
-  ex = mk_e(EK_CATCH, p.file, le.line, le.col); ex.a = lhs; ex.b = cs.s; ex.c = cs.n; ex.flag = pr; lhs = add_e(p.ctx, ex)
- lhs
 
 _parse_arm_block(p *Parser) Span:
  if p.at(TK_COLON) && p.peek_kind(1) == TK_LBRACE: p.bump()
@@ -51,64 +78,56 @@ _parse_catch_arms(p *Parser) Span:
  commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
 
 _peek_binop(p *Parser) uint:
- match p.peek_kind(0):
-  TK_OROR: BO_LOR
-  TK_ANDAND: BO_LAND
-  TK_EQEQ: BO_EQ
-  TK_BANGEQ: BO_NE
-  TK_LT: BO_LT
-  TK_LTEQ: BO_LE
-  TK_GT: BO_GT
-  TK_GTEQ: BO_GE
-  TK_PIPE: BO_OR
-  TK_CARET: BO_XOR
-  TK_AMP: BO_AND
-  TK_SHL: BO_SHL
-  TK_SHR: BO_SHR
-  TK_PLUS: BO_ADD
-  TK_MINUS: BO_SUB
-  TK_STAR: BO_MUL
-  TK_SLASH: BO_DIV
-  TK_PCT: BO_REM
-  _: 0
+ if p.pending_eq || p.pos >= p.toks.len: return 0
+ k = p.toks.ptr[p.pos].kind
+ if 50 <= k <= 103: _BOP.ptr[k - 50] as uint else: 0
 
 _parse_bin(p *Parser, min_p uint) uint:
- lhs = _parse_cast(p); ch = 0
+ lhs = if !p.pending_eq && p.pos < p.toks.len && (p.toks.ptr[p.pos].kind in TK_MINUS, TK_TILDE, TK_BANG, TK_AMP, TK_STAR): _parse_unary(p) else: _parse_postfix(p)
+ if p.pending_eq || p.pos >= p.toks.len: return lhs
+ k = p.toks.ptr[p.pos].kind
+ if k == TK_AS:
+  cch = 0
+  while !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_AS && !(p.stop_as && pstmt.at_cond_as_bind(p)):
+   cch++; if _hit_chain(p, cch): break
+   p.pos++; ty = p.parse_ty()
+   ln = p.ctx.exprs.ptr[lhs].line; col = p.ctx.exprs.ptr[lhs].col
+   lhs = _mk_e3(p, EK_CAST, ln, col, ty, lhs, 0)
+  if p.pending_eq || p.pos >= p.toks.len: return lhs
+  k = p.toks.ptr[p.pos].kind
+ bop = _BOP.ptr; bprec = _BPREC.ptr; ch = 0
  while true:
-  if min_p <= 3 && p.eat(TK_IN):
+  if 50 <= k <= 103:
+   op = bop[k - 50] as uint
+   if op == 0: break
+   pr = bprec[op] as uint
+   if pr < min_p: break
    ch++; if _hit_chain(p, ch): break
-   lhs = _parse_in(p, lhs)
-   continue
-  op = _peek_binop(p)
-  if op == 0: break
-  pr = bin_prec(op)
-  if pr < min_p: break
-  ch++; if _hit_chain(p, ch): break
-  p.bump()
-  le = p.ctx.exprs[lhs]
-  if is_cmp(op):
-   rhs = _parse_bin(p, 4)
-   no = _peek_binop(p)
-   if no == 0 || !is_cmp(no):
-    ex = mk_e(EK_BINARY, p.file, le.line, le.col)
-    ex.a = op; ex.b = lhs; ex.c = rhs
-    lhs = add_e(p.ctx, ex)
+   p.pos++
+   ln = p.ctx.exprs.ptr[lhs].line; col = p.ctx.exprs.ptr[lhs].col
+   if is_cmp(op):
+    rhs = _parse_bin(p, 4)
+    no = _peek_binop(p)
+    if no == 0 || !is_cmp(no):
+     lhs = _mk_e3(p, EK_BINARY, ln, col, op, lhs, rhs)
+    else:
+     vm = p.sc.ids.len; om = p.sc.ids2.len
+     p.sc.ids.push(lhs); p.sc.ids.push(rhs); p.sc.ids2.push(op)
+     while no != 0 && is_cmp(no):
+      ch++; if _hit_chain(p, ch): break
+      p.pos++; p.sc.ids2.push(no); rv = _parse_bin(p, 4); p.sc.ids.push(rv)
+      no = _peek_binop(p)
+     vs = p.commit_ids(vm); os = commit<uint>(&p.ctx.ids, &p.sc.ids2, om)
+     lhs = add_e(p.ctx, Expr{kind=EK_CHAINED file=p.file line=ln =col a=vs.s b=vs.n c=os.s d=os.n})
    else:
-    vm = p.sc.ids.len; om = p.sc.ids2.len
-    p.sc.ids.push(lhs); p.sc.ids.push(rhs); p.sc.ids2.push(op)
-    while no != 0 && is_cmp(no):
-     ch++; if _hit_chain(p, ch): break
-     p.bump(); p.sc.ids2.push(no); rv = _parse_bin(p, 4); p.sc.ids.push(rv)
-     no = _peek_binop(p)
-    vs = p.commit_ids(vm); os = commit<uint>(&p.ctx.ids, &p.sc.ids2, om)
-    ex = mk_e(EK_CHAINED, p.file, le.line, le.col)
-    ex.a = vs.s; ex.b = vs.n; ex.c = os.s; ex.d = os.n
-    lhs = add_e(p.ctx, ex)
-  else:
-   rhs = _parse_bin(p, pr + 1)
-   ex = mk_e(EK_BINARY, p.file, le.line, le.col)
-   ex.a = op; ex.b = lhs; ex.c = rhs
-   lhs = add_e(p.ctx, ex)
+    rhs = _parse_bin(p, pr + 1)
+    lhs = _mk_e3(p, EK_BINARY, ln, col, op, lhs, rhs)
+  elif k == TK_IN && min_p <= 3:
+   p.pos++; ch++; if _hit_chain(p, ch): break
+   lhs = _parse_in(p, lhs)
+  else: break
+  if p.pending_eq || p.pos >= p.toks.len: break
+  k = p.toks.ptr[p.pos].kind
  lhs
 
 _parse_in(p *Parser, val uint) uint:
@@ -127,109 +146,117 @@ _parse_in(p *Parser, val uint) uint:
   i0 = _parse_bin(p, 4); p.sc.ids.push(i0)
   while !p.in_arg && p.eat(TK_COMMA):
    i1 = _parse_bin(p, 4); p.sc.ids.push(i1)
- ve = p.ctx.exprs[val]; ip = p.commit_ids(im)
- ex = mk_e(EK_IN, p.file, ve.line, ve.col)
- ex.a = val; ex.b = ip.s; ex.c = ip.n
- add_e(p.ctx, ex)
-
-_parse_cast(p *Parser) uint:
- lhs = _parse_unary(p); ch = 0
- while p.at(TK_AS) && !(p.stop_as && pstmt.at_cond_as_bind(p)):
-  ch++; if _hit_chain(p, ch): break
-  p.bump()
-  ty = p.parse_ty()
-  le = p.ctx.exprs[lhs]
-  ex = mk_e(EK_CAST, p.file, le.line, le.col)
-  ex.a = ty; ex.b = lhs
-  lhs = add_e(p.ctx, ex)
- lhs
+ ve = &p.ctx.exprs.ptr[val]; ln = ve.line; col = ve.col; ip = p.commit_ids(im)
+ _mk_e3(p, EK_IN, ln, col, val, ip.s, ip.n)
 
 _parse_unary(p *Parser) uint:
- if !p.enter(): return p.bad_e()
- r = _parse_unary_in(p); p.leave(); r
-
-_parse_unary_in(p *Parser) uint:
- t = p.cur()
- k = t.kind
- if k == TK_MINUS || k == TK_TILDE || k == TK_BANG:
-  p.bump()
-  op = if k == TK_MINUS: UO_NEG elif k == TK_TILDE: UO_BNOT else: UO_NOT
-  ex = mk_e(EK_UNARY, p.file, t.line, t.col)
-  ex.a = op; ex.b = _parse_unary(p)
-  return add_e(p.ctx, ex)
- if p.eat(TK_AMP):
-  ex = mk_e(EK_ADDROF, p.file, t.line, t.col)
-  ex.a = _parse_unary(p)
-  return add_e(p.ctx, ex)
- if p.eat(TK_STAR):
-  ct = p.cur()
-  t1 = p.peek(1)
-  if ct.kind == TK_IDENT && pool.is_scalar_name(ct.text) && t1.kind == TK_LPAREN && !t1.ws:
-   ty = p.parse_ty()
-   _=p.expect(TK_LPAREN, "`(`")
-   pc = p.in_arg; pa = p.stop_as
-   p.in_arg = false; p.stop_as = false
-   inn = parse_expr(p)
-   p.in_arg = pc; p.stop_as = pa
-   _=p.expect(TK_RPAREN, "`)`")
-   pt = add_te(p.ctx, TyExpr{kind=TE_PTR a=ty s="" s2=""})
-   ce = mk_e(EK_CAST, p.file, t.line, t.col)
-   ce.a = pt; ce.b = inn
-   cid = add_e(p.ctx, ce)
-   de = mk_e(EK_DEREF, p.file, t.line, t.col)
-   de.a = cid
-   return add_e(p.ctx, de)
-  ex = mk_e(EK_DEREF, p.file, t.line, t.col)
-  ex.a = _parse_unary(p)
-  return add_e(p.ctx, ex)
- _parse_postfix(p)
-
-_mk_field(p *Parser, e uint, nm str, ln, col uint) uint:
- fe = mk_e(EK_FIELD, p.file, ln, col)
- fe.a = e; fe.s = nm
- add_e(p.ctx, fe)
+ if p.depth_hit || p.depth >= MAX_NEST { if !p.enter(): return p.bad_e() }
+ else: p.depth++
+ r = 0
+ if p.pending_eq || p.pos >= p.toks.len: r = _parse_postfix(p)
+ else:
+  t = &p.toks.ptr[p.pos]; k = t.kind; ln = t.line; col = t.col
+  if k == TK_MINUS || k == TK_TILDE || k == TK_BANG:
+   p.pos++
+   op = if k == TK_MINUS: UO_NEG elif k == TK_TILDE: UO_BNOT else: UO_NOT
+   sub = _parse_unary(p)
+   r = _mk_e3(p, EK_UNARY, ln, col, op, sub, 0)
+  elif k == TK_AMP:
+   p.pos++; sub = _parse_unary(p)
+   r = _mk_e3(p, EK_ADDROF, ln, col, sub, 0, 0)
+  elif k == TK_STAR:
+   p.pos++
+   done = false
+   if p.pos + 1 < p.toks.len:
+    ct = &p.toks.ptr[p.pos]; t1 = &p.toks.ptr[p.pos + 1]
+    if ct.kind == TK_IDENT && pool.is_scalar_name(ct.text) && t1.kind == TK_LPAREN && !t1.ws:
+     ty = p.parse_ty(); _=p.expect(TK_LPAREN, "`(`")
+     pc = p.in_arg; pa = p.stop_as; p.in_arg = false; p.stop_as = false
+     inn = parse_expr(p); p.in_arg = pc; p.stop_as = pa; _=p.expect(TK_RPAREN, "`)`")
+     pt = add_te(p.ctx, TyExpr{kind=TE_PTR a=ty})
+     cid = _mk_e3(p, EK_CAST, ln, col, pt, inn, 0)
+     r = _mk_e3(p, EK_DEREF, ln, col, cid, 0, 0); done = true
+   if !done { sub = _parse_unary(p); r = _mk_e3(p, EK_DEREF, ln, col, sub, 0, 0) }
+  else: r = _parse_postfix(p)
+ p.depth--; r
 
 _parse_postfix(p *Parser) uint:
- ln=p.cur_line(); col=p.cur_col()
- e = _parse_primary(p); ch = 0
- while true:
-  if p.eat(TK_DOT):
-   nm = if p.at(TK_INT) { idx = p.bump().ival; pool.join_u(&p.ctx.sp, "_", idx) } else: p.expect_member_id("field or method name")
-   e = _mk_field(p, e, nm, ln, col)
-  elif p.eat(TK_QDOT):
-   te = mk_e(EK_TRY, p.file, ln, col); te.a = e; e = add_e(p.ctx, te)
-   nm = if p.at(TK_INT) { idx = p.bump().ival; pool.join_u(&p.ctx.sp, "_", idx) } else: p.expect_member_id("field or method name")
-   e = _mk_field(p, e, nm, ln, col)
-  elif p.at_tight(TK_LBRACE) && _is_type_expr(p, e):
-   te = _expr_to_te(p, e); e = _parse_struct_lit(p, ln, col, te)
-  elif p.at_tight(TK_LT) && _can_have_ta(p, e):
-   nx = _try_gen_post(p, e, ln, col)
-   if nx == NO: break
-   e = nx
-  elif p.at_tight(TK_LPAREN): e = _parse_call(p, e, Span{}, ln, col)
-  elif p.at(TK_QLBRACK) || p.at_tight(TK_LBRACK): e = _parse_idx(p, e, ln, col)
-  elif p.eat(TK_QUESTION) { te = mk_e(EK_TRY, p.file, ln, col); te.a = e; e = add_e(p.ctx, te) }
-  elif !p.no_icatch && _at_icatch(p): e = _parse_icatch(p, e, ln, col)
-  else: break
+ e = 0; ln = 1; col = 1
+ if p.pending_eq || p.pos >= p.toks.len:
+  t0 = p.cur(); ln = t0.line; col = t0.col; p.perr("expected expression"); _=p.bump()
+  e = _mk_eiv(p, EK_INT, ln, col, 0, false)
+ else:
+  t0 = &p.toks.ptr[p.pos]; k0 = t0.kind; ln = t0.line; col = t0.col; iv = t0.ival; st = t0.start
+  if k0 == TK_IDENT:
+   s = p.bump_str(); id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
+   ep = &p.ctx.exprs.ptr[id]; ep.kind = EK_IDENT; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = 0; ep.b = 0; ep.c = 0; ep.d = 0; ep.s = s; ep.ival = 0; ep.flag = false; ep.end = 0
+   p.ctx.exprs.len = id + 1; e = id
+  elif k0 == TK_INT:
+   p.pos++; id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
+   ep = &p.ctx.exprs.ptr[id]; ep.kind = EK_INT; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = 0; ep.b = 0; ep.c = 0; ep.d = 0; ep.s = ""; ep.ival = iv; ep.flag = false; ep.end = 0
+   p.ctx.exprs.len = id + 1; e = id
+  elif k0 == TK_STR { s = p.bump_str(); e = _mk_es(p, EK_STR, ln, col, 0, s) }
+  elif k0 == TK_TRUE || k0 == TK_FALSE { p.pos++; e = _mk_eiv(p, EK_BOOL, ln, col, 0, k0 == TK_TRUE) }
+  elif k0 == TK_CHAR { p.pos++; e = _mk_eiv(p, EK_CHAR, ln, col, iv, false) }
+  elif k0 == TK_NONE { p.pos++; e = _mk_e3(p, EK_NONE, ln, col, 0, 0, 0) }
+  else: e = _parse_primary_slow(p, k0, ln, col, st)
+ ch = 0
+ while !p.pending_eq && p.pos < p.toks.len:
+  t = &p.toks.ptr[p.pos]; k = t.kind
+  if k < TK_QDOT: break
+  tight = !t.ws
+  match k:
+   TK_DOT:
+    p.pos++
+    nm = if p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT: p.bump_str() elif p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_INT { idx = p.toks.ptr[p.pos].ival; p.pos++; pool.join_u(&p.ctx.sp, "_", idx) } else: p.expect_member_id("field or method name")
+    id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
+    ep = &p.ctx.exprs.ptr[id]; ep.kind = EK_FIELD; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = e; ep.b = 0; ep.c = 0; ep.d = 0; ep.s = nm; ep.ival = 0; ep.flag = false; ep.end = 0
+    p.ctx.exprs.len = id + 1; e = id
+   TK_LPAREN:
+    if !tight: break
+    e = _parse_call(p, e, Span{}, ln, col)
+   TK_LBRACK:
+    if !tight: break
+    e = _parse_idx(p, e, false, ln, col)
+   TK_LBRACE:
+    if !tight || !_is_type_expr(p, e): break
+    te = _expr_to_te(p, e); e = _parse_struct_lit(p, ln, col, te)
+   TK_LT:
+    if !tight || !_can_have_ta(p, e): break
+    nx = _try_gen_post(p, e, ln, col)
+    if nx == NO: break
+    e = nx
+   TK_QUESTION:
+    p.pos++; e = _mk_e3(p, EK_TRY, ln, col, e, 0, 0)
+   TK_QDOT:
+    p.pos++; e = _mk_e3(p, EK_TRY, ln, col, e, 0, 0)
+    nm = if p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT: p.bump_str() elif p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_INT { idx = p.toks.ptr[p.pos].ival; p.pos++; pool.join_u(&p.ctx.sp, "_", idx) } else: p.expect_member_id("field or method name")
+    e = _mk_es(p, EK_FIELD, ln, col, e, nm)
+   TK_QLBRACK:
+    e = _parse_idx(p, e, true, ln, col)
+   TK_BANG:
+    if p.no_icatch || !_at_icatch(p): break
+    e = _parse_icatch(p, e, ln, col)
+   _: break
   ch++; if _hit_chain(p, ch): break
  e
 
 _can_have_ta(p *Parser, id uint) bool:
- ex = p.ctx.exprs[id]
+ ex = &p.ctx.exprs.ptr[id]
  if ex.kind == EK_IDENT: return !pool.is_scalar_name(ex.s)
  ex.kind == EK_FIELD
 
 _is_type_expr(p *Parser, id uint) bool:
- ex = p.ctx.exprs[id]
- if ex.kind == EK_IDENT: return pool.is_upper(ex.s)
- if ex.kind == EK_FIELD && pool.is_upper(ex.s):
-  return p.ctx.exprs[ex.a].kind == EK_IDENT
- false
+ ex = &p.ctx.exprs.ptr[id]; s = ex.s
+ up = (s.len > 0 && 'A' <= s[0] <= 'Z') || (s.len > 1 && s[0] == '_' && 'A' <= s[1] <= 'Z')
+ if !up: return false
+ if ex.kind == EK_IDENT: return true
+ ex.kind == EK_FIELD && p.ctx.exprs.ptr[ex.a].kind == EK_IDENT
 
 _expr_to_te(p *Parser, id uint) uint:
- ex = p.ctx.exprs[id]
+ ex = &p.ctx.exprs.ptr[id]
  if ex.kind == EK_IDENT: return add_te(p.ctx, TyExpr{kind=TE_NAMED s=ex.s})
- add_te(p.ctx, TyExpr{kind=TE_QUAL s=p.ctx.exprs[ex.a].s s2=ex.s})
+ add_te(p.ctx, TyExpr{kind=TE_QUAL s=p.ctx.exprs.ptr[ex.a].s s2=ex.s})
 
 _try_gen_post(p *Parser, e, ln, col uint) uint:
  mk = p.save()
@@ -244,14 +271,11 @@ _try_gen_post(p *Parser, e, ln, col uint) uint:
  if p.at(TK_DOT) && (p.peek_kind(1) in TK_IDENT, TK_WITH) && p.peek_kind(2) == TK_LPAREN:
   p.bump()
   nm = p.expect_member_id("method name")
-  cal = _mk_field(p, e, nm, ln, col)
+  cal = _mk_es(p, EK_FIELD, ln, col, e, nm)
   return _parse_call(p, cal, tas, ln, col)
  k = p.peek_kind(0)
  ok_ref = (k in TK_DOT, TK_COMMA, TK_RPAREN, TK_RBRACK, TK_RBRACE, TK_SEMI, TK_NL, TK_DEDENT, TK_EOF, TK_AS, TK_EQEQ, TK_BANGEQ) || (p.at_id() && (p.peek_kind(1) in TK_EQ, TK_COLON)) || (k == TK_EQ && p.cur().ws && p.peek_kind(1) == TK_IDENT)
- if ok_ref:
-  ge = mk_e(EK_GENERIC_REF, p.file, ln, col)
-  ge.a = e; ge.b = tas.s; ge.c = tas.n
-  return add_e(p.ctx, ge)
+ if ok_ref: return _mk_e3(p, EK_GENERIC_REF, ln, col, e, tas.s, tas.n)
  p.restore(mk)
  NO
 
@@ -262,145 +286,147 @@ _arg_name(p *Parser) str:
  ""
 
 _parse_call(p *Parser, cal uint, tas Span, ln, col uint) uint:
- p.bump()
- sf = p.enter_sub(true)
- am = p.sc.cargs.len
- while !p.at(TK_RPAREN) && !p.at(TK_EOF):
-  p.skip_nl_doc()
-  if p.at(TK_RPAREN) || p.at(TK_EOF): break
-  bef = p.pos
-  nm = _arg_name(p)
-  av = pstmt.parse_bound_value(p); p.sc.cargs.push(CallArg{name=nm has_name=nm.len!=0 val=av})
-  _=p.eat(TK_COMMA)
-  if p.pos == bef: p.bump()
- p.leave_sub(sf)
- parsed=p.expect(TK_RPAREN, "`)`")
- ap = commit<CallArg>(&p.ctx.cargs, &p.sc.cargs, am)
- ex = mk_e(EK_CALL, p.file, ln, col)
- if parsed:
-  end=p.toks[p.pos-1].start+1
-  if end<=NO: ex.end=end as word
- ex.a = cal; ex.b = tas.s; ex.c = tas.n; ex.d = ap.s; ex.ival = ap.n
- add_e(p.ctx, ex)
+ p.pos++
+ sia = p.in_arg; ssa = p.stop_as; sii = p.in_inline_if; sve = p.val_end
+ p.in_arg = true; p.stop_as = false; p.in_inline_if = false; p.val_end = 0
+ am = p.sc.cargs.len; tl = p.toks.len
+ while p.pos < tl:
+  if !p.pending_eq:
+   while p.pos < tl { kk = p.toks.ptr[p.pos].kind; if kk != TK_NL && kk != TK_SEMI && kk != TK_DOC: break; p.pos++ }
+   if p.pos >= tl: break
+   k = p.toks.ptr[p.pos].kind
+   if k == TK_RPAREN || k == TK_EOF: break
+   bef = p.pos; nm = ""
+   if k == TK_IDENT && p.pos + 1 < tl && (p.toks.ptr[p.pos + 1].kind in TK_EQ, TK_COLON) { nm = p.bump_str(); p.pos++ }
+   elif k == TK_MAXEQ { p.pos++; nm = "max" }
+   elif k == TK_MINEQ { p.pos++; nm = "min" }
+   av = parse_expr(p)
+   if !p.pending_eq && p.pos < tl:
+    kk = p.toks.ptr[p.pos].kind
+    if kk == TK_ELSE:
+     av = pstmt.finish_bound_else(p, av)
+     if !p.pending_eq && p.pos < tl && p.toks.ptr[p.pos].kind == TK_COMMA: p.pos++
+    elif kk == TK_COMMA: p.pos++
+   sl = p.sc.cargs.len
+   if sl == p.sc.cargs.cap: p.sc.cargs.reserve(1)
+   cp = &p.sc.cargs.ptr[sl]; cp.name = nm; cp.has_name = nm.len != 0; cp.is_def = false; cp.val = av; p.sc.cargs.len = sl + 1
+   if p.pos == bef: _=p.bump()
+  else:
+   bef = p.pos; av = pstmt.parse_bound_value(p); p.sc.cargs.push(CallArg{val=av})
+   _=p.eat(TK_COMMA); if p.pos == bef: _=p.bump()
+ p.in_arg = sia; p.stop_as = ssa; p.in_inline_if = sii; p.val_end = sve
+ parsed = if !p.pending_eq && p.pos < tl && p.toks.ptr[p.pos].kind == TK_RPAREN { p.pos++; true } else: p.expect(TK_RPAREN, "`)`")
+ ap_s = 0; ap_n = 0
+ if p.sc.cargs.len > am:
+  ap_n = p.sc.cargs.len - am; ap_s = p.ctx.cargs.len
+  if ap_s + ap_n > p.ctx.cargs.cap: p.ctx.cargs.reserve(ap_n)
+  for ci..ap_n { v = p.sc.cargs.ptr[am + ci]; p.ctx.cargs.ptr[ap_s + ci] = v }
+  p.ctx.cargs.len = ap_s + ap_n; p.sc.cargs.len = am
+ end word = 0
+ if parsed { e1 = p.toks.ptr[p.pos - 1].start + 1; if e1 <= NO: end = e1 as word }
+ id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
+ ep = &p.ctx.exprs.ptr[id]; ep.kind = EK_CALL; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = cal; ep.b = tas.s; ep.c = tas.n; ep.d = ap_s; ep.s = ""; ep.ival = ap_n; ep.flag = false; ep.end = end
+ p.ctx.exprs.len = id + 1; id
 
-_parse_idx(p *Parser, base, ln, col uint) uint:
- is_chk = p.eat(TK_QLBRACK)
- if !is_chk: p.bump()
- sf = p.enter_sub(false)
- ex = mk_e(EK_INDEX, p.file, ln, col)
- if !is_chk && (p.eat(TK_DOTDOT) || p.eat(TK_COLON)):
-  ex.kind = EK_SLICE; ex.a = base; ex.b = NO
-  ex.c = if !p.at(TK_RBRACK): parse_expr(p) else: NO
+_parse_idx(p *Parser, base uint, is_chk bool, ln, col uint) uint:
+ p.pos++
+ sia = p.in_arg; ssa = p.stop_as; sii = p.in_inline_if; sve = p.val_end
+ p.in_arg = false; p.stop_as = false; p.in_inline_if = false; p.val_end = 0
+ ek = EK_INDEX; eb = 0; ec = 0
+ if !is_chk && !p.pending_eq && p.pos < p.toks.len && (p.toks.ptr[p.pos].kind in TK_DOTDOT, TK_COLON):
+  p.pos++; ek = EK_SLICE; eb = NO
+  ec = if !p.at(TK_RBRACK): parse_expr(p) else: NO
  else:
   first = parse_expr(p)
-  if !is_chk && (p.eat(TK_DOTDOT) || p.eat(TK_COLON)):
-   ex.kind = EK_SLICE; ex.a = base; ex.b = first
-   ex.c = if !p.at(TK_RBRACK): parse_expr(p) else: NO
-  else:
-   ex.kind = EK_INDEX; ex.a = base; ex.b = first; ex.flag = is_chk
- p.leave_sub(sf)
- _=p.expect(TK_RBRACK, "`]`")
- add_e(p.ctx, ex)
+  if !is_chk && !p.pending_eq && p.pos < p.toks.len && (p.toks.ptr[p.pos].kind in TK_DOTDOT, TK_COLON):
+   p.pos++; ek = EK_SLICE; eb = first
+   ec = if !p.at(TK_RBRACK): parse_expr(p) else: NO
+  else: eb = first
+ p.in_arg = sia; p.stop_as = ssa; p.in_inline_if = sii; p.val_end = sve
+ if !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_RBRACK: p.pos++ else: _=p.expect(TK_RBRACK, "`]`")
+ id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
+ ep = &p.ctx.exprs.ptr[id]; ep.kind = ek; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = base; ep.b = eb; ep.c = ec; ep.d = 0; ep.s = ""; ep.ival = 0; ep.flag = is_chk; ep.end = 0
+ p.ctx.exprs.len = id + 1; id
 
 _at_icatch(p *Parser) bool:
  if !p.at(TK_BANG) || p.peek_kind(1) != TK_IDENT: return false
- k2 = p.peek_kind(2)
- k2 == TK_COLON || k2 == TK_LBRACE
+ k2 = p.peek_kind(2); k2 == TK_COLON || k2 == TK_LBRACE
 
 _parse_icatch(p *Parser, inn uint, ln uint, col uint) uint:
  am = p.sc.carms.len; ch = 0
  while _at_icatch(p):
   ch++; if _hit_chain(p, ch): break
-  p.bump()
-  tg = p.expect_id("error tag")
-  prev = p.no_icatch
-  p.no_icatch = true
-  bd = _parse_arm_block(p)
-  p.no_icatch = prev
-  iw = tg == "_"
+  p.bump(); tg = p.expect_id("error tag"); prev = p.no_icatch; p.no_icatch = true
+  bd = _parse_arm_block(p); p.no_icatch = prev; iw = tg == "_"
   p.sc.carms.push(CatchArm{tag=if iw: "" else: tg is_wild=iw b_s=bd.s b_n=bd.n})
  ap = commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
- ex = mk_e(EK_CATCH, p.file, ln, col)
- ex.a = inn; ex.b = ap.s; ex.c = ap.n; ex.flag = true
- add_e(p.ctx, ex)
+ add_e(p.ctx, Expr{kind=EK_CATCH file=p.file line=ln =col a=inn b=ap.s c=ap.n flag=true})
 
-_parse_primary(p *Parser) uint:
- t0 = p.cur(); k = t0.kind; ln = t0.line; col = t0.col; iv = t0.ival; st = t0.start
- if k == TK_INT { p.bump(); ex = mk_e(EK_INT, p.file, ln, col); ex.ival = iv; return add_e(p.ctx, ex) }
- if k == TK_FLOAT { ex = mk_e(EK_FLOAT, p.file, ln, col); ex.s = p.bump_str(); return add_e(p.ctx, ex) }
- if k in TK_TRUE, TK_FALSE { p.bump(); ex = mk_e(EK_BOOL, p.file, ln, col); ex.flag = k == TK_TRUE; return add_e(p.ctx, ex) }
- if k == TK_CHAR { p.bump(); ex = mk_e(EK_CHAR, p.file, ln, col); ex.ival = iv; return add_e(p.ctx, ex) }
- if k == TK_STR { ex = mk_e(EK_STR, p.file, ln, col); ex.s = p.bump_str(); return add_e(p.ctx, ex) }
- if k == TK_FSTR { raw = p.bump_str(); return fstr.parse_fstr(p, raw, ln, col, st + 2) }
- if k == TK_NONE { p.bump(); return add_e(p.ctx, mk_e(EK_NONE, p.file, ln, col)) }
- if k == TK_IDENT { ex = mk_e(EK_IDENT, p.file, ln, col); ex.s = p.bump_str(); return add_e(p.ctx, ex) }
- if k == TK_DOT { p.bump(); ex = mk_e(EK_DOTIDENT, p.file, ln, col); ex.s = p.expect_id("enum variant"); return add_e(p.ctx, ex) }
- if k == TK_LBRACK: return _parse_arr_lit(p, ln, col)
- if k == TK_LBRACE: return _parse_struct_lit(p, ln, col, NO)
- if k == TK_IF:
-  pb = p.in_brace; p.in_brace = true; ex = mk_e(EK_IF, p.file, ln, col); ex.a = pstmt.parse_if_data(p, true); p.in_brace = pb
-  return add_e(p.ctx, ex)
- if k == TK_MATCH:
-  pb = p.in_brace; p.in_brace = true; mp = pstmt.parse_match_parts(p, true); p.in_brace = pb
-  ex = mk_e(EK_MATCH, p.file, ln, col); ex.a = mp.scrut; ex.b = mp.s; ex.c = mp.n
-  return add_e(p.ctx, ex)
- if k == TK_TRUST:
-  p.bump(); ia = p.at_id() && p.cur().text == "arena"; if ia { p.bump() }; pb = p.in_brace; p.in_brace = true; bd = pstmt.parse_block_in(p, true, false); p.in_brace = pb
-  ex = mk_e(EK_TRUST, p.file, ln, col); ex.a = bd.s; ex.b = bd.n; ex.flag = ia
-  return add_e(p.ctx, ex)
- if k in TK_PIPE, TK_OROR: return _parse_lambda(p, ln, col)
- if k == TK_LPAREN:
-  pc = _try_paren_cast(p, ln, col)
-  if pc != NO: return pc
-  p.bump(); sf = p.enter_sub(false)
-  inn = pstmt.parse_bound_value(p)
-  if p.eat(TK_COMMA):
-   fm = p.sc.lfields.len; p.sc.lfields.push(LitField{val=inn line=ln =col})
-   while !p.at(TK_RPAREN) && !p.at(TK_EOF):
-    bef = p.pos; fl = p.cur_line(); fc = p.cur_col(); fv = pstmt.parse_bound_value(p)
-    p.sc.lfields.push(LitField{val=fv line=fl col=fc})
-    _=p.eat(TK_COMMA); if p.pos == bef: p.bump()
-   p.leave_sub(sf); _=p.expect(TK_RPAREN, "`)`")
-   fp = commit<LitField>(&p.ctx.lfields, &p.sc.lfields, fm)
-   ex = mk_e(EK_STRUCT, p.file, ln, col); ex.a = NO; ex.b = fp.s; ex.c = fp.n; ex.flag = true
-   return add_e(p.ctx, ex)
-  p.leave_sub(sf); _=p.expect(TK_RPAREN, "`)`"); return inn
- p.perr("expected expression")
- p.bump()
- add_e(p.ctx, mk_e(EK_INT, p.file, ln, col))
+_parse_primary_slow(p *Parser, k, ln, col, st uint) uint:
+ match k:
+  TK_LPAREN:
+   pc = _try_paren_cast(p, ln, col)
+   if pc != NO: return pc
+   p.pos++; sf = p.enter_sub(false)
+   inn = pstmt.parse_bound_value(p)
+   if p.eat(TK_COMMA):
+    fm = p.sc.lfields.len; p.sc.lfields.push(LitField{val=inn line=ln =col})
+    while !p.at(TK_RPAREN) && !p.at(TK_EOF):
+     bef = p.pos; fl = p.cur_line(); fc = p.cur_col(); fv = pstmt.parse_bound_value(p)
+     p.sc.lfields.push(LitField{val=fv line=fl col=fc})
+     _=p.eat(TK_COMMA); if p.pos == bef: _=p.bump()
+    p.leave_sub(sf); _=p.expect(TK_RPAREN, "`)`")
+    fp = commit<LitField>(&p.ctx.lfields, &p.sc.lfields, fm)
+    return add_e(p.ctx, Expr{kind=EK_STRUCT file=p.file line=ln =col a=NO b=fp.s c=fp.n flag=true})
+   p.leave_sub(sf); _=p.expect(TK_RPAREN, "`)`"); inn
+  TK_IF:
+   pb = p.in_brace; p.in_brace = true; id = pstmt.parse_if_data(p, true); p.in_brace = pb
+   _mk_e3(p, EK_IF, ln, col, id, 0, 0)
+  TK_LBRACK: _parse_arr_lit(p, ln, col)
+  TK_LBRACE: _parse_struct_lit(p, ln, col, NO)
+  TK_FSTR:
+   raw = p.bump_str(); fstr.parse_fstr(p, raw, ln, col, st + 2)
+  TK_DOT:
+   p.pos++; s = p.expect_id("enum variant"); _mk_es(p, EK_DOTIDENT, ln, col, 0, s)
+  TK_FLOAT:
+   s = p.bump_str(); _mk_es(p, EK_FLOAT, ln, col, 0, s)
+  TK_MATCH:
+   pb = p.in_brace; p.in_brace = true; mp = pstmt.parse_match_parts(p, true); p.in_brace = pb
+   _mk_e3(p, EK_MATCH, ln, col, mp.scrut, mp.s, mp.n)
+  TK_TRUST:
+   p.pos++; ia = p.at_id() && p.toks.ptr[p.pos].text == "arena"; if ia { p.pos++ }; pb = p.in_brace; p.in_brace = true; bd = pstmt.parse_block_in(p, true, false); p.in_brace = pb
+   add_e(p.ctx, Expr{kind=EK_TRUST file=p.file line=ln =col a=bd.s b=bd.n flag=ia})
+  TK_PIPE|TK_OROR: _parse_lambda(p, ln, col)
+  _:
+   p.perr("expected expression"); _=p.bump()
+   _mk_eiv(p, EK_INT, ln, col, 0, false)
 
 _try_paren_cast(p *Parser, ln, col uint) uint:
- t1 = p.peek(1); k1 = t1.kind
+ if p.pos + 1 >= p.toks.len: return NO
+ t1 = &p.toks.ptr[p.pos + 1]; k1 = t1.kind
  starts = k1 in TK_CONST, TK_LBRACK, TK_QUESTION, TK_QLBRACK, TK_FN
  if !starts && k1 == TK_STAR:
-  t2 = p.peek(2); k2 = t2.kind
-  starts = (k2 in TK_CONST, TK_STAR, TK_LBRACK, TK_QUESTION, TK_FN) || (k2 == TK_IDENT && (pool.is_scalar_name(t2.text) || pool.is_upper(t2.text)))
+  if p.pos + 2 < p.toks.len:
+   t2 = &p.toks.ptr[p.pos + 2]; k2 = t2.kind
+   starts = (k2 in TK_CONST, TK_STAR, TK_LBRACK, TK_QUESTION, TK_FN) || (k2 == TK_IDENT && (pool.is_scalar_name(t2.text) || pool.is_upper(t2.text)))
  if !starts && k1 == TK_IDENT: starts = pool.is_scalar_name(t1.text)
  if !starts: return NO
- mk = p.save(); p.ctx.silent = true; p.bump()
+ mk = p.save(); p.ctx.silent = true; p.pos++
  ty = p.parse_ty()
  k = p.peek_kind(1)
  fol = k in TK_IDENT, TK_INT, TK_FLOAT, TK_CHAR, TK_STR, TK_TRUE, TK_FALSE, TK_NONE, TK_LPAREN, TK_LBRACE, TK_TILDE, TK_BANG, TK_AMP
  if p.ctx.errs != mk.errs || !p.at(TK_RPAREN) || !fol { p.restore(mk); return NO }
- p.ctx.silent = mk.silent; p.bump()
+ p.ctx.silent = mk.silent; p.pos++
  inn = _parse_unary(p)
- ex = mk_e(EK_CAST, p.file, ln, col); ex.a = ty; ex.b = inn
- add_e(p.ctx, ex)
+ _mk_e3(p, EK_CAST, ln, col, ty, inn, 0)
 
 _parse_arr_lit(p *Parser, ln, col uint) uint:
- p.bump()
- sf = p.enter_sub(true)
- im = p.sc.ids.len
+ p.bump(); sf = p.enter_sub(true); im = p.sc.ids.len
  while !p.at(TK_RBRACK) && !p.at(TK_EOF):
-  bef = p.pos
-  ae = pstmt.parse_bound_value(p); p.sc.ids.push(ae)
-  _=p.eat(TK_COMMA)
+  bef = p.pos; ae = pstmt.parse_bound_value(p); p.sc.ids.push(ae); _=p.eat(TK_COMMA)
   if p.pos == bef: p.bump()
- p.leave_sub(sf)
- _=p.expect(TK_RBRACK, "`]`")
- ip = p.commit_ids(im)
- ex = mk_e(EK_ARRAY, p.file, ln, col); ex.a = ip.s; ex.b = ip.n
- add_e(p.ctx, ex)
+ p.leave_sub(sf); _=p.expect(TK_RBRACK, "`]`"); ip = p.commit_ids(im)
+ _mk_e3(p, EK_ARRAY, ln, col, ip.s, ip.n, 0)
 
 _parse_struct_lit(p *Parser, ln, col, te uint) uint:
  _=p.expect(TK_LBRACE, "`{`")
@@ -427,8 +453,7 @@ _parse_struct_lit(p *Parser, ln, col, te uint) uint:
  if shorthand && p.sc.lfields.len == fm: err_code(p.ctx, "E018", p.file, ln, col, "expected a field after '='")
  p.leave_sub(sf); _=p.expect(TK_RBRACE, "`}`")
  fp = commit<LitField>(&p.ctx.lfields, &p.sc.lfields, fm)
- ex = mk_e(EK_STRUCT, p.file, ln, col); ex.a = te; ex.b = fp.s; ex.c = fp.n
- add_e(p.ctx, ex)
+ _mk_e3(p, EK_STRUCT, ln, col, te, fp.s, fp.n)
 
 _parse_lambda(p *Parser, ln, col uint) uint:
  lm = p.sc.lps.len

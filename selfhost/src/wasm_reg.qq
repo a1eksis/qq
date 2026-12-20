@@ -313,7 +313,7 @@ is_simple_cmp(g *WGen, eid uint) bool:
  ex.kind == EK_BINARY && is_cmp(ex.a) && !g.sm.is_str_like(g.sm.einfo[ex.b].ty) && !g.sm.is_float(g.sm.unify(g.sm.einfo[ex.b].ty, g.sm.einfo[ex.c].ty)) && is_pure_cheap(g, ex.b) && is_pure_cheap(g, ex.c)
 
 is_pure_cheap(g *WGen, eid uint) bool:
- sm = g.sm; if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.pending_cf(sm, eid) != NO: return false
+ sm = g.sm; if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; k = ex.kind
  if k == EK_INT || k == EK_BOOL || k == EK_CHAR || k == EK_FLOAT || k == EK_STR: return true
  if ei.rk == RK_CONST || ei.rk == RK_FNVAL || ei.rk == RK_CONST_ARR || (ei.rk == RK_ENUM_VAL && !sm.enums[ei.r1].is_tagged): return true
@@ -370,7 +370,7 @@ emit_coalesce(g *WGen, ex Expr, ty, dst uint) uses alloc mem:
  ot = g.sm.einfo[ex.a].ty
  if !g.sm.is_opt(ot) { wasm_expr.emit_val(g, ex.a, dst); return }
  isz = g.sm.ty_size(ty); sc = is_scalar(g.sm, ty); ae = g.sm.ctx.exprs[ex.a]
- if sc && drop_plan.expr_acts(g.sm, ex.a).1 == 0 && ((ae.kind == EK_IDENT && g.sm.einfo[ex.a].rk == RK_LOCAL) || ae.kind == EK_CALL):
+ if sc && drop_plan.expr_acts(g.sm, ex.a).1 == 0 && !drop_plan.has_temp(g.sm, ex.a) && ((ae.kind == EK_IDENT && g.sm.einfo[ex.a].rk == RK_LOCAL) || ae.kind == EK_CALL):
   od = if ae.kind == EK_IDENT: g.loc_off[g.sm.einfo[ex.a].r1] else { td = alloc_tmp_ty(g, ot); wasm_expr.emit_val(g, ex.a, td); emit_drop_fp(g); td }
   lget(&g.b, g.fp_loc); mem_op(&g.b, I32_LD8_U, 0, od + isz); begin_if(g, I64)
   lget(&g.b, g.fp_loc); ld_scalar_at(g, ty, od); wasm_enc.op(&g.b, ELSE); wasm_expr.emit_coerce(g, ex.b, ty, NO)
@@ -419,12 +419,12 @@ try_range_cond(g *WGen, eid uint, neg bool) bool uses alloc mem:
 emit_chained_i32(g *WGen, eid uint, ex Expr, neg bool) uses alloc mem:
  if try_range_cond(g, eid, neg): return
  begin_blk(g, I32)
- v0 = g.sm.ctx.ids[ex.a]; pt = g.sm.einfo[v0].ty
+ v0 = g.sm.ctx.ids[ex.a]; pt = bk_util.cmp_ty(g.sm.einfo[v0].ty)
  ploc = alloc_i64(g); cloc = alloc_i64(g)
- wasm_expr.emit_val(g, v0, NO); w_lset(g, ploc)
+ wasm_expr.emit_coerce(g, v0, pt, NO); w_lset(g, ploc)
  for i..ex.d:
-  vid = g.sm.ctx.ids[ex.a + i + 1]; op = g.sm.ctx.ids[ex.c + i]; ct = g.sm.einfo[vid].ty
-  wasm_expr.emit_val(g, vid, NO); lset(&g.b, cloc)
+  vid = g.sm.ctx.ids[ex.a + i + 1]; op = g.sm.ctx.ids[ex.c + i]; ct = bk_util.cmp_ty(g.sm.einfo[vid].ty)
+  wasm_expr.emit_coerce(g, vid, ct, NO); lset(&g.b, cloc)
   w_lget(g, ploc); lget(&g.b, cloc); emit_cmp_i32(g, op, g.sm.unify(pt, ct))
   wasm_enc.op(&g.b, I32_EQZ); begin_if(g, VOID); i32c(&g.b, (if neg: 1 else: 0) as int); br(&g.b, 1); end_blk(g)
   tmp = ploc; ploc = cloc; cloc = tmp; pt = ct
@@ -433,8 +433,8 @@ emit_chained_i32(g *WGen, eid uint, ex Expr, neg bool) uses alloc mem:
 emit_chained(g *WGen, eid uint, ex Expr) uses alloc mem { emit_chained_i32(g, eid, ex, false); emit_zext32(g) }
 
 emit_in_i32(g *WGen, ex Expr, neg bool) uses alloc mem:
- vt = g.sm.einfo[ex.a].ty; is_s = g.sm.is_str_like(vt)
- if !is_s && ex.c > 0 && ex.c <= 8:
+ vt = bk_util.cmp_ty(g.sm.einfo[ex.a].ty); is_s = g.sm.is_str_like(vt)
+ if !is_s && vt != T_F64 && ex.c > 0 && ex.c <= 8:
   ap = true; for i..ex.c { if !is_pure_cheap(g, g.sm.ctx.ids[ex.b + i]) { ap = false; break } }
   if ap:
    ae = g.sm.ctx.exprs[ex.a]; aei = g.sm.einfo[ex.a]
@@ -456,8 +456,8 @@ emit_in_i32(g *WGen, ex Expr, neg bool) uses alloc mem:
    wasm_expr.push_str_pair(g, it); call(&g.b, g.str_eq_fn)
   else:
    w_lget(g, vs); ic = const_u64(g.sm, it)
-   if ic.ok && ic.v == 0: wasm_enc.op(&g.b, I64_EQZ)
-   else { wasm_expr.emit_val(g, it, NO); wasm_enc.op(&g.b, I64_EQ) }
+   if vt != T_F64 && ic.ok && ic.v == 0: wasm_enc.op(&g.b, I64_EQZ)
+   else { wasm_expr.emit_coerce(g, it, bk_util.fp_rhs(vt), NO); emit_cmp_i32(g, BO_EQ, vt) }
   begin_if(g, VOID); i32c(&g.b, (if neg: 0 else: 1) as int); br(&g.b, 1); end_blk(g)
  i32c(&g.b, (if neg: 1 else: 0) as int); end_blk(g)
 

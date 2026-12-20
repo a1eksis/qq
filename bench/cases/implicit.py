@@ -469,13 +469,6 @@ main() uses io:
 ]
 
 CASES += [
-    Case("m3b_discard_" + label, "temporal", "check", "warn:E131",
-         _TRACE + "make() Leaf: Leaf{2}\nf() uses mem:\n " + body + "\n",
-         check_flags=("--warn-leaks",), selfhost_strict=True)
-    for label, body in (("literal", "_=Leaf{1}"), ("call", "make(); record(1)"))
-]
-
-CASES += [
     _run("lazy_"+name, """hit(x Leaf) bool uses mem { record(5); true }
 num(x Leaf) uint uses mem { record(5); 3 }
 f(b bool) uses mem:

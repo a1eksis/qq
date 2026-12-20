@@ -2,7 +2,7 @@
 use super::collect::Checker;
 use super::fx::{FxMap, NO_TY};
 use super::safety_defer::Cleanup;
-use super::safety_state::{SCtx, State, VarId};
+use super::safety_state::{Dest, SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::*;
 
@@ -34,10 +34,13 @@ pub(crate) struct Owner {
     pub trusted: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Temp { Pending, Discard }
+
 #[derive(Default)]
 pub(crate) struct Plans {
     pub owners: Vec<Owner>,
-    pub pending: FxMap<ExprId, FnId>,
+    pub temps: FxMap<ExprId, (FnId, Temp)>,
     pub by_site: FxMap<Binding, usize>,
     pub arm_moves: FxMap<Arm, usize>,
     pub changes: FxMap<ExprId, Vec<(usize, bool)>>,
@@ -57,6 +60,17 @@ pub(super) struct Locals {
 }
 
 impl Plans {
+    pub(super) fn ret_local(&self, sc: &SCtx, name: &str, id: ExprId, aggregate: ExprId, out: &mut Vec<VarId>) {
+        let Some(v) = sc.lookup(name) else { return };
+        // A moved owner can only be closed on another path. An earlier operand
+        // transfers at aggregate construction, after any fallible siblings.
+        if let Some(&i) = sc.auto.ids.get(&v) {
+            let disarmed = |e| self.changes.get(&e).is_some_and(|c| c.contains(&(i, false)));
+            if disarmed(id) || (aggregate != id && disarmed(aggregate)) { return; }
+        }
+        if !out.contains(&v) { out.push(v); }
+    }
+
     fn record(&mut self, id: ExprId, index: usize, live: bool) {
         let changes = self.changes.entry(id).or_default();
         if !changes.contains(&(index, live)) { changes.push((index, live)); }
@@ -86,17 +100,23 @@ impl Plans {
 
 impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, ret: bool, take: bool) -> bool {
+    pub(super) fn safety_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
+        // Plan at the producer. An optional test can select a fresh value on
+        // one branch and a borrowed place on the other.
+        if dest.discards() && sum.is_owning_expr(&self.types, &self.expr_ty, id)
+            && (self.produces_owner(arena, id) || (dest == Dest::Discard && self.is_local_expr(id))) {
+            self.drop_temp(arena, sc, id, sc.in_trust, Temp::Discard);
+        }
         let many = match arena.get_expr(id).0 {
             Expr::Call { args, .. } => args.len() > 1,
             Expr::StructLit { fields, .. } => fields.len() > 1,
             Expr::ArrayLit(items) => items.len() > 1,
             _ => false,
         };
-        if !many { return self.read_expr(arena, id, sum, sc, st, ret, take, false); }
+        if !many { return self.read_expr(arena, id, sum, sc, st, dest, false); }
         let depth = sc.cleanups.last().map_or(0, Vec::len);
         let mark = sc.auto.pending.len();
-        let result = self.read_expr(arena, id, sum, sc, st, ret, take, false);
+        let result = self.read_expr(arena, id, sum, sc, st, dest, false);
         while sc.auto.pending.len() > mark {
             let v = sc.auto.pending.pop().unwrap();
             self.drops.implicit.disarm(sc, st, v, id);
@@ -109,16 +129,16 @@ impl Checker<'_> {
     // their lexical guard until dispatch, and a failing producer owns no value.
     pub(super) fn operand(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, later: bool) -> bool {
         if !later || !sum.is_owning_expr(&self.types, &self.expr_ty, id) {
-            return self.safety_expr(arena, id, sum, sc, st, false, true);
+            return self.safety_expr(arena, id, sum, sc, st, Dest::Move);
         }
         let source = super::safety_util::peel_casts(arena, id);
         if matches!(arena.get_expr(source).0, Expr::Ident(_)) {
             let prev = sc.auto.argument.replace(source);
-            let escapes = self.safety_expr(arena, id, sum, sc, st, false, true);
+            let escapes = self.safety_expr(arena, id, sum, sc, st, Dest::Move);
             sc.auto.argument = prev;
             return escapes;
         }
-        let escapes = self.safety_expr(arena, id, sum, sc, st, false, true);
+        let escapes = self.safety_expr(arena, id, sum, sc, st, Dest::Move);
         if !matches!(arena.get_expr(source).0, Expr::None)
             && !matches!(self.expr_res.get(&source), Some(ExprRes::FStr { pending: true, .. }))
             && let Some(scope) = sc.cleanups.last_mut() {
@@ -127,10 +147,15 @@ impl Checker<'_> {
         escapes
     }
 
-    pub(super) fn drop_pending(&mut self, arena: &Arena, sc: &SCtx, id: ExprId, trusted: bool) {
-        if self.drops.implicit.pending.contains_key(&id) { return; }
+    pub(super) fn produces_owner(&self, arena: &Arena, id: ExprId) -> bool {
+        matches!(arena.get_expr(id).0, Expr::Call { .. } | Expr::ArrayLit(_) | Expr::StructLit { .. } | Expr::FStr(_))
+            || matches!(self.expr_res.get(&id), Some(ExprRes::EnumVal(..)))
+    }
+
+    pub(super) fn drop_temp(&mut self, arena: &Arena, sc: &SCtx, id: ExprId, trusted: bool, when: Temp) {
+        if self.drops.implicit.temps.contains_key(&id) { return; }
         if let Some((_, method)) = self.temp_owner(sc, self.expr_ty[id.0 as usize], arena.get_expr(id).1, trusted) {
-            self.drops.implicit.pending.insert(id, method);
+            self.drops.implicit.temps.insert(id, (method, when));
         }
     }
 
@@ -240,7 +265,10 @@ impl Checker<'_> {
     pub(super) fn check_exit(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
         if sc.cleanups.iter().any(|scope| !scope.is_empty()) {
             let mut fail = st.clone();
+            // A failed ? exits before any enclosing index can access its base.
+            let active = std::mem::take(&mut sc.index_roots);
             self.run_cleanups_checking_ret(arena, 0, None, sum, sc, &mut fail, &mut 0);
+            sc.index_roots = active;
         }
     }
 

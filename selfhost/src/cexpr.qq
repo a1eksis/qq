@@ -8,10 +8,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  ctx = fc.sm.ctx; k = ctx.exprs[id].kind
  fc.sm.einfo[id].fallible = false; fc.sm.einfo[id].err_n = 0; fc.sm.einfo[id].is_const_arr = false
  ein = if exp == NO: NO else: fc.sm.unwrap_opts(exp)
- if k == EK_INT:
-  ty = if ein != NO && fc.sm.is_int(ein): ein else: T_U64
-  if ty != T_U64: safety_util.check_int_lit_range(fc.sm, ctx.exprs[id].ival, false, ty, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, fc.report)
-  fc.sm.einfo[id].ty = ty; return ty
+ if k == EK_INT: return numeric.integer(fc,id,ein,id)
  if k == EK_BOOL { fc.sm.einfo[id].ty = T_BOOL; return T_BOOL }
  if k == EK_STR { ty = if ein == T_BYTES && (fc.in_trust || (fc.decl_eff & EFF_MEM) != 0): T_BYTES else: T_STR; fc.sm.einfo[id].ty = ty; return ty }
  if k == EK_FLOAT { ty = if ein != NO && fc.sm.is_float(ein): ein else: T_F64; fc.sm.einfo[id].ty = ty; return ty }
@@ -30,34 +27,15 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  elif k == EK_UNARY:
   if ex.a == UO_NOT { _=check_expr(fc, ex.b, T_BOOL); ty = T_BOOL }
   elif ex.a == UO_NEG && fc.sm.ctx.exprs[ex.b].kind == EK_INT:
-   ue = if ein != NO && fc.sm.is_int(ein): ein else: T_I64
-   fc.sm.einfo[ex.b].ty = ue
-   safety_util.check_int_lit_range(fc.sm, fc.sm.ctx.exprs[ex.b].ival, true, ue, ex.file, ex.line, ex.col, fc.report)
-   ty = ue
+   ty=numeric.integer(fc,ex.b,ein,id)
   elif ex.a == UO_NEG && consts.try_neg_untyped(fc, ex.b, ein, mode, ex.file, ex.line, ex.col) != NO:
    ty = fc.sm.einfo[ex.b].ty
   else:
    ty = check_expr(fc, ex.b, if ein != NO: ein else: exp)
    if fc.report && (ex.a == UO_NEG || ex.a == UO_BNOT) && fc.sm.is_ptr(ty): err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "invalid unary operator on pointer type")
- elif k == EK_BINARY:
-  ty = _check_bin(fc, ex, ein)
- elif k == EK_CHAINED:
-  prev = NO; skip = NO
-  for i..ex.b:
-   vid = fc.sm.ctx.ids[ex.a + i]
-   if !consts.is_flex_lit(fc, vid):
-    prev = check_expr(fc, vid, NO); skip = i; break
-  for i..ex.b:
-   if i == skip: continue
-   vid = fc.sm.ctx.ids[ex.a + i]
-   vt = check_expr_m(fc, vid, prev, consts.MODE_CMP)
-   if prev != NO { vex = fc.sm.ctx.exprs[vid]; safety_util.check_mixed_cmp(fc.sm, prev, vt, vex.file, vex.line, vex.col, fc.report) }
-   if prev == NO && !consts.is_pos_flex(fc, vid): prev = vt
-  ty = T_BOOL
- elif k == EK_IN:
-  vt = check_expr(fc, ex.a, NO)
-  for i..ex.c: _=check_expr_m(fc, fc.sm.ctx.ids[ex.b + i], vt, consts.MODE_CMP)
-  ty = T_BOOL
+   if fc.report && ex.a==UO_BNOT && fc.sm.is_float(ty): err_code(ctx,"E116",ex.file,ex.line,ex.col,"invalid bitwise operator on float")
+ elif k == EK_BINARY: ty=numeric.binary(fc,ex,ein)
+ elif k in EK_CHAINED,EK_IN: ty=numeric.comparisons(fc,ex)
  elif k == EK_CAST:
   ty = mono.resolve_ty(fc.sm, fc.module, ex.a, fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report)
   is_if = fc.sm.is_iface(ty)
@@ -111,6 +89,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   ty = _check_arr_lit(fc, ex, ein)
  elif k in EK_IF, EK_MATCH, EK_TRUST, EK_CATCH:
   // A discarded branch may still have a type hint from an earlier arm.
+  before=ctx.errs
   prev_tail=fc.in_inf_ret_tail; prev_discard=fc.discard_tail
   fc.discard_tail=(mode & 12)!=0; fc.in_inf_ret_tail=!fc.discard_tail
   if k == EK_IF:
@@ -123,6 +102,8 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    ty = check_trust(fc, ex.a, ex.b, exp, ex.flag)
    if safety_chk.block_has_const_arr(fc.sm, ex.a, ex.b): fc.sm.einfo[id].is_const_arr = true
   else: ty = _check_catch(fc, id, ex, exp, mode)
+  if fc.report && !fc.discard_tail && ctx.errs == before && !safety_util.expr_exits(fc.sm, id, true) && safety_chk.zero_closes(fc.sm, ty):
+   err_code(ctx, "E116", ex.file, ex.line, ex.col, "owning expression must yield a value on all paths")
   fc.in_inf_ret_tail=prev_tail; fc.discard_tail=prev_discard
  elif k == EK_GENERIC_REF: ty = lambda.check_generic_ref(fc, id, ex, as_cal)
  elif k == EK_FSTR: ty = fstr.check_fstr(fc, id, ex)
@@ -365,18 +346,6 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
  if is_prop && bt != T_ERR: return _ty_prop(fc, id, bt, ex)
  if fc.report && bt != T_ERR: suggest.member(fc,ex,bt,as_cal)
  infer.projection(fc,bt)
-
-_check_bin(fc *FnCtx, ex Expr, ein uint) uint:
- op = ex.a
- if op == BO_DIV || op == BO_REM: fc.eff |= EFF_DIV
- if op == BO_LAND || op == BO_LOR { _=check_expr(fc, ex.b, T_BOOL); _=check_expr(fc, ex.c, T_BOOL); return T_BOOL }
- ic = is_cmp(op); aexp = if !ic && ein != NO && (fc.sm.is_int(ein) || fc.sm.is_float(ein)): ein else: NO
- lt = T_ERR; rt = T_ERR
- if aexp == NO && consts.is_flex_lit(fc, ex.b) && !consts.is_pos_flex(fc, ex.c) { rt = check_expr(fc, ex.c, NO); lt = check_expr_m(fc, ex.b, rt, consts.MODE_CMP) }
- else { lt = check_expr(fc, ex.b, aexp); rt = check_expr_m(fc, ex.c, lt, consts.MODE_CMP) }
- safety_util.check_ptr_bin(fc, lt, rt, op, ex.file, ex.line, ex.col)
- if ic { safety_util.check_mixed_cmp(fc.sm, lt, rt, ex.file, ex.line, ex.col, fc.report); return T_BOOL }
- if op == BO_SHL || op == BO_SHR || !fc.sm.can_widen(lt, rt): lt else: rt
 
 _check_struct_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint:
  st = if ex.a != NO: mono.resolve_ty(fc.sm, fc.module, ex.a, fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report) else: ein

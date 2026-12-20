@@ -1,8 +1,8 @@
 //! Emit the checker's cleanup plan. Only mixed control paths need a flag.
 use crate::ast::{ExprId, StmtId};
-use crate::check::implicit::{Binding, LIVE};
+use crate::check::implicit::{Binding, LIVE, Temp};
 use crate::mir::lower::{Cleanup, Lowerer, Val, VarLoc};
-use crate::mir::{Inst, Local, fn_is_fallible};
+use crate::mir::{Inst, Local, MBinOp, fn_is_fallible};
 use crate::types::{FnId, Ty, TyId};
 
 impl Lowerer<'_> {
@@ -42,15 +42,20 @@ impl Lowerer<'_> {
         if let Some(r) = flag { self.emit(Inst::Const(r, 1)); }
     }
 
-    pub(super) fn apply_owner_changes(&mut self, id: ExprId, val: Val) {
-        if let Some(&method) = self.c.drops.implicit.pending.get(&id) {
+    pub(super) fn apply_owner_changes(&mut self, id: ExprId, val: Val, err: Option<Local>) {
+        if let Some(&(method, when)) = self.c.drops.implicit.temps.get(&id) {
             let ty = self.c.ty_of(id);
             let var_loc = match val {
                 Val::Scalar(reg) => VarLoc::Reg(reg, ty),
                 Val::Addr(addr) => VarLoc::AddrRef(addr, ty),
-                Val::Void => unreachable!("pending owner has no value"),
+                Val::Void => unreachable!("temporary owner has no value"),
             };
-            self.cleanups.push(Cleanup::Close { var_loc, is_ptr: false, method, flag: None });
+            if matches!(when, Temp::Discard) {
+                let ok = err.map(|r| { let zero = self.const_u64(0); self.bin(MBinOp::Eq, r, zero) });
+                self.run_drop(var_loc, false, method, ok);
+            } else {
+                self.cleanups.push(Cleanup::Close { var_loc, is_ptr: false, method, flag: None });
+            }
         }
         if self.drop_flags.is_empty() { return; }
         if let Some(changes) = self.c.drops.implicit.changes.get(&id) {

@@ -377,4 +377,117 @@ const WIDTH=Box.size+1
 const Small uint[WIDTH]=[7]
 """, must_contain=("length mismatch",), selfhost_strict=True,
     ),
+    Case(
+        "float_width_operands", "arith", "run", "pass",
+        """mut trace=0
+small(x f32,n uint) f32 uses mem { trace=trace*10+n; x }
+big(x f64,n uint) f64 uses mem { trace=trace*10+n; x }
+mix(x,y f64,z f32) f64: x*z+y
+choose(x f32,y f64) uint: if x<y: 7 else: 8
+main() uses mem:
+ a f32=2.5
+ b=3.5
+ near=3.500000000001
+ c f32=3.5
+ assert(a+b==6.0 && b+a==6.0)
+ assert(mix(b,1.0,a)==9.75 && choose(c,b)==8)
+ assert(c==b && b==c && c<near)
+ x=b
+ x+=a
+ d f64[1]
+ d[0]=b
+ d[0]+=a
+ assert(x==6.0 && d[0]==6.0)
+ assert(small(a,1)+big(b,2)==6.0 && trace==12)
+ trace=0
+ assert(small(a,1)<big(b,2)<=small(c,3))
+ assert(trace==123)
+ trace=0
+ assert(!(big(b,1)<small(a,2)<big(b,3)))
+ assert(trace==12)
+ trace=0
+ assert((big(b,1) in small(a,2),small(c,3),big(b,4)))
+ assert(trace==123)
+ assert((small(c,5) in big(b,6),small(a,7)))
+ assert(trace==12356)
+ assert((c in a,c) && (b in b) && !(c in near))
+ nan=0.0/0.0
+ assert((-0.0 in 0.0) && !(nan in nan))
+""",
+        profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "float_call_liveness", "arith", "run", "pass",
+        """struct Owner: n uint
+mut trace=0
+Owner.close() uses mem: trace=trace*10+n
+calc(x,y f64) f64: (x+y)*(x-y)
+member(v,x,y f64) bool: v in calc(x,y)
+product(v,x,y f64) f64: (v+1.0)*calc(x,y)
+live(a,b,c,d,e,f f32) f64: calc(e,f)+a+b+c+d+e+f
+main() uses mem:
+ Owner{1}
+ assert(trace==1)
+ assert(member(21,5,2) && !member(22,5,2))
+ assert(product(4,5,2)==105)
+ assert(live(5,2,3,4,6,1)==56)
+""",
+        profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case("float_integer_context", "arith", "run", "pass", """const K=3
+const N=-3
+f(x f32=K) f32: x
+g(x f64=1/2) f64: x
+pick(x,y f64) f64:
+ a f64=if x<y: 13 else: 42
+ a
+wide(x f32) f64: 1+x
+main():
+ assert(2.0+132==134&&132+2.0==134&&3*2.5==7.5&&2.5*3==7.5)
+ assert(N*2.5==-7.5&&-2.5*K==-7.5&&-3*-2.5==7.5)
+ assert(f()==3.0&&g()==0.5&&pick(1,2)==13&&pick(2,1)==42)
+ assert(0<2.5<3&&-3<-2.5<0&&wide(16777216)==16777216)
+ x f32=16777218
+ y f64=9223372036854775808
+ assert(x==16777218.0&&y==0x8000000000000000)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("float_const_fold", "arith", "run", "pass", """const Half f64=1/2
+const A f64[4]=[1/2,3*2.5,-(1/4),9007199254740994]
+const R f32=16777216+1-16777216
+const C=1.25+2.75
+const D=1.5*3
+const E=4<4.25
+mut G f64=1/2
+calc() f64 uses div: 1/2
+main() uses mem div:
+ assert(Half==0.5&&A[0]==Half&&G==Half&&calc()==Half)
+ assert(A[1]==7.5&&A[2]==-0.25&&A[3]==9007199254740994.0)
+ assert(R==0&&C==4&&D==4.5&&E)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("float_inference_membership", "arith", "run", "pass", """one<T>() T: 1 as T
+member(b byte,u uint) bool: (300 in b,u)&&(300 in u,b)
+main():
+ assert(member(3,300)&&!(-1 in one(),2))
+ assert((1.0 in one(),2))
+ x f32=2
+ assert((x in 1,2)&&(2 in x,3))
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("float_integer_inexact", "arith", "check", "err:E116", """const N=9007199254740993
+a() f32: 16777217
+b() f64: -9007199254740993
+c(x f64) f64: N+x
+""", min_count=3, selfhost_strict=True),
+    Case("float_const_inexact", "arith", "check", "err:E116", """const Bad f32=16777217
+const A f64[1]=[9007199254740993]
+""", min_count=2, selfhost_strict=True),
+    Case("float_typed_mixed", "arith", "check", "err:E116", """a(n uint) uint: n*2.5
+b(n int) bool: n<2.5
+c(n uint) bool: 1.0 in n,2
+""", min_count=3, selfhost_strict=True),
+    Case("float_integer_ops", "arith", "check", "err:E116", """a(x f64) f64: x%2
+b(x f64) f64: ~x
+c(x f64) f64: x&7
+d() { x=4.0; x<<=2 }
+e() { x=3; x<<=true; x>>=1.5 }
+""", min_count=6, selfhost_strict=True),
 ]

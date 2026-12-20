@@ -295,22 +295,9 @@ impl Lowerer<'_> {
         }
         if let Ty::Opt(to_inner) = *types.get(to) {
             let dst = self.zero_slot(to);
-            if let Ty::Opt(from_inner) = *types.get(from) {
-                let src = val.as_addr();
-                let haddr = self.opt_tag_addr(src, from_inner);
-                let has = self.load_scalar(haddr, types.u8_, false);
-                let (some_bb, done_bb) = (self.new_block(), self.new_block());
-                self.branch(has, some_bb, done_bb);
-                self.switch_to(some_bb);
-                let iv = self.read_addr(src, from_inner);
-                let ci = self.coerce(iv, from_inner, to_inner);
-                self.write_opt_some(dst, ci, to_inner);
-                self.jump(done_bb);
-                self.switch_to(done_bb);
-            } else {
-                let ci = self.coerce(val, from, to_inner);
-                self.write_opt_some(dst, ci, to_inner);
-            }
+            // T -> ?T adds a present layer even when T is itself optional.
+            let ci = self.coerce(val, from, to_inner);
+            self.write_opt_some(dst, ci, to_inner);
             return Val::Addr(dst);
         }
         if let Ty::Array { len, .. } = *types.get(from) && types.is_slice_like(to) {

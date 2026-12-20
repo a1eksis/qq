@@ -86,16 +86,6 @@ round(x f64) f64:
  half=1<<(1074-e)
  f64_from_bits((b+half)&(~((half<<1)-1)))
 
-/// Scales `x` by `2^e` without premature overflow/underflow.
-_ldexp(x f64,exp int) f64:
- if x==0.0||!is_finite(x)||exp==0: return x
- e=exp; v=x
- if e>2100: e=2100
- if e<-2100: e=-2100
- while e>512 { v*=f64_from_bits(1535<<52); e-=512 }
- while e<-512 { v*=f64_from_bits(511<<52); e+=512 }
- v*f64_from_bits(((e+1023) as uint)<<52)
-
 /// IEEE-754 square root (handles `-0.0`, negatives -> NaN, `+Inf`, subnormals, `DBL_MAX`).
 sqrt(x f64) f64:
  b=f64_bits(x)
@@ -108,39 +98,79 @@ sqrt(x f64) f64:
  g=0.5*(g+v/g); g=0.5*(g+v/g); g=0.5*(g+v/g); g=0.5*(g+v/g); g=0.5*(g+v/g)
  g*scale
 
-/// Natural exponential `e^(hi + lo)` (accurate to `< 1 ULP`, including subnormals down to `-745`).
+/// Natural exponential `e^(hi + lo)` with a small correction in `lo`.
 _exp2(hi,lo f64) f64:
  if hi!=hi: return hi
- if hi>=709.782712893384: return inf()
- if hi<=-745.1332191019412: return 0.0
+ // Bound k to [-1076,1024]. Near either limit the low part can decide the result.
+ if hi>=710.0: return inf()
+ if hi<=-746.0: return 0.0
  if hi==0.0&&lo==0.0: return 1.0
  t=hi*1.44269504088896340736
  k=(t+(if t>=0.0: 0.5 else: -0.5)) as int
  kf=k as f64
- r=((hi-kf*_LN2_HI)-kf*_LN2_LO)+lo
- r2=r*r
- pe=(((((1.0/479001600.0*r2+1.0/3628800.0)*r2+1.0/40320.0)*r2+1.0/720.0)*r2+1.0/24.0)*r2+0.5)*r2+1.0
- po=(((((1.0/6227020800.0*r2+1.0/39916800.0)*r2+1.0/362880.0)*r2+1.0/5040.0)*r2+1.0/120.0)*r2+1.0/6.0)*r2+1.0
- y=pe+r*po
- if k>=-1022&&k<=1023: y*f64_from_bits(((k+1023) as uint)<<52) else: _ldexp(y,k)
+ rh=hi-kf*_LN2_HI; rl=lo-kf*_LN2_LO
+ r=rh+rl; r2=r*r
+ // Scale the tails by 12! (even) and 13! (odd).
+ even=((r2+132.0)*r2+11880.0)*r2+665280.0
+ odd=((r2+156.0)*r2+17160.0)*r2+1235520.0
+ pe=(r2*(1.0/479001600.0)*even+1.0/24.0)*r2+0.5
+ po=r*((r2*(1.0/6227020800.0)*odd+1.0/120.0)*r2+1.0/6.0)
+ // Round the odd part before combining.
+ y=1.0+(rh+(rl+r2*(pe+po)))
+ if k>=-1022&&k<=1023: return y*f64_from_bits(((k+1023) as uint)<<52)
+ // Split the scale into two normal factors to round subnormals only once.
+ if k==1024: return (y+y)*f64_from_bits(2046<<52)
+ y*f64_from_bits(((k+2045) as uint)<<52)*f64_from_bits(1<<52)
 
 /// Natural exponential `e^x`.
 exp(x f64) f64: _exp2(x,0.0)
 
-/// High-precision `(hi, lo)` natural logarithm for finite `x > 0` (used by `ln` and `pow`).
-_ln2(x f64) (f64,f64):
- b=f64_bits(x); adj int = 0
- if b<(1<<52) { b=f64_bits(x*18014398509481984.0); adj=-54 }
+// ln(32/(32-i)), split so the high part adds exactly to k*_LN2_HI.
+const _LOG_H f64[17] = [
+ 0.0,0.03174869829672389,0.06453852111008018,0.09844007279025391,
+ 0.13353139255195856,0.1698990367585793,0.20763936475850642,0.2468600778374821,
+ 0.2876820722594857,0.3302416866645217,0.3746934493537992,0.4212134650442749,
+ 0.47000362910330296,0.5212969235144556,0.5753641445189714,0.6325225583277643,
+ _LN2_HI
+]
+const _LOG_L f64[17] = [
+ 0.0,1.7856413832663092e-11,2.749098912058627e-11,2.299861246079568e-11,
+ 7.25640622027401e-11,3.6818159145389496e-11,1.9738084340965946e-11,9.404370311993247e-11,
+ 1.9229520585108423e-10,2.0605516209605815e-10,8.76114697071436e-11,3.202862439995472e-11,
+ 1.4243259802349563e-10,1.1883053020762634e-10,3.8459041170216847e-10,4.1574619414680667e-10,
+ _LN2_LO
+]
+
+// Finite nonzero magnitude bx. Keep the low part of ln(x) through the product by y.
+_pow_finite(bx,uy uint,y f64) f64:
+ b=bx; adj int = 0
+ if b<(1<<52) { b=f64_bits(f64_from_bits(b)*18014398509481984.0); adj=-54 }
  k=((b>>52) as int)-1023+adj
- m=f64_from_bits((b&_MANT)|(1023<<52))
- if m>1.4142135623730951 { m*=0.5; k++ }
- u=(m-1.0)/(m+1.0); s=u*u; s2=s*s
- pe=(((1.0/19.0*s2+1.0/15.0)*s2+1.0/11.0)*s2+1.0/7.0)*s2+1.0/3.0
- po=((1.0/17.0*s2+1.0/13.0)*s2+1.0/9.0)*s2+1.0/5.0
- q=2.0*u+2.0*u*s*(pe+s*po)
- kf=k as f64; hi=kf*_LN2_HI; lo=kf*_LN2_LO+q
- s1=hi+lo; e1=lo-(s1-hi)
- (s1,e1)
+ // Scale the 53-bit significand by the nearest integer to 2^57/m.
+ // The multiplier lies in [16,32]. The signed remainder fits exactly in f64.
+ m=(b&_MANT)|(1<<52)
+ scale=((1<<57)+(m>>1))/m
+ i=32-scale
+ iz=(m*scale-(1<<57)) as int
+ z=(iz as f64)*(1.0/144115188075855872.0)
+ t=z*z
+ // Scale by lcm(3..13) = 360360.
+ pe=(((30030.0*t+36036.0)*t+45045.0)*t+60060.0)*t+90090.0
+ po=((((27720.0*t+32760.0)*t+40040.0)*t+51480.0)*t+72072.0)*t+120120.0
+ kf=k as f64
+ a=kf*_LN2_HI+_LOG_H[i]; c=kf*_LN2_LO+_LOG_L[i]
+ // Split off the exactly representable square of the top 26 bits of z.
+ zh=(((iz+33554432)>>26) as f64)*(1.0/2147483648.0)
+ q=-0.5*zh*zh; rem=t*z*(1.0/360360.0)*(po-z*pe)-0.5*(z-zh)*(z+zh)
+ w=a+z; h=w+q
+ l=((z-(w-a))+(q-(h-w)))+(c+rem)
+ // Split the cubic estimate so the leading product is exact. Keep the full tail in low.
+ hi=f64_from_bits(f64_bits(h+t*z*(1.0/3.0))&0xffff_ffff_f800_0000)
+ low=(h-hi)+l
+ yh=f64_from_bits(uy&0xffff_ffff_f800_0000); yl=y-yh
+ p1=y*hi
+ e1=((yh*hi-p1)+yl*hi)+y*low
+ _exp2(p1,e1)
 
 /// Natural logarithm `ln(x)` (IEEE-754 edge cases + subnormals + `1e300`/`1e-300`).
 ln(x f64) f64:
@@ -149,39 +179,44 @@ ln(x f64) f64:
  if x==0.0: return -inf()
  if x==1.0: return 0.0
  if x>1.7976931348623157e308: return x
- t=_ln2(x)
- t.0+t.1
+ b=f64_bits(x); adj int = 0
+ if b<(1<<52) { b=f64_bits(x*18014398509481984.0); adj=-54 }
+ k=((b>>52) as int)-1023+adj
+ m=f64_from_bits((b&_MANT)|(1023<<52))
+ if m>1.4142135623730951 { m*=0.5; k++ }
+ d=m-1.0; u=d/(m+1.0); s=u*u; s2=s*s
+ pe=(((1.0/19.0*s2+1.0/15.0)*s2+1.0/11.0)*s2+1.0/7.0)*s2+1.0/3.0
+ po=((1.0/17.0*s2+1.0/13.0)*s2+1.0/9.0)*s2+1.0/5.0
+ // Use 2*u = d - d*u to avoid losing the low bits as m approaches one.
+ q=d+u*(2.0*s*(pe+s*po)-d)
+ kf=k as f64; hi=kf*_LN2_HI; lo=kf*_LN2_LO+q
+ hi+lo
 
 _is_odd_int(y f64) bool { ay=abs_f(y); trunc(ay)==ay&&ay<9007199254740992.0&&((ay as uint)&1)==1 }
 
 /// IEEE-754 `pow(x, y)` covering all special cases (NaN, `+-Inf`, `+-0.0`, negative bases).
 pow(x,y f64) f64:
  if y==0.0||x==1.0: return 1.0
- if is_nan(x)||is_nan(y): return nan()
- if x==0.0:
-  nz=(f64_bits(x)&_SIGN)!=0; odd=_is_odd_int(y)
-  if y<0.0: return if nz&&odd: -inf() else: inf()
-  return if nz&&odd: -0.0 else: 0.0
- if x==-1.0&&is_inf(y): return 1.0
- if is_inf(y):
-  ax=abs_f(x)
-  if y>0.0: return if ax>1.0: inf() else: 0.0
-  return if ax<1.0: inf() else: 0.0
- if is_inf(x):
-  odd=_is_odd_int(y)
-  if x>0.0: return if y>0.0: inf() else: 0.0
-  if y>0.0: return if odd: -inf() else: inf()
-  return if odd: -0.0 else: 0.0
- neg=false; ax=x
- if x<0.0:
-  if trunc(y)!=y: return nan()
-  neg=_is_odd_int(y); ax=-x
- l=_ln2(ax)
- lh=f64_from_bits(f64_bits(l.0)&0xffff_ffff_f800_0000); ll=l.0-lh
- yh=f64_from_bits(f64_bits(y)&0xffff_ffff_f800_0000); yl=y-yh
- p1=y*l.0
- e1=if is_finite(p1): ((((yh*lh-p1)+yh*ll)+yl*lh)+yl*ll)+y*l.1 else: 0.0
- r=_exp2(p1,e1)
+ ux=f64_bits(x); uy=f64_bits(y)
+ bx=ux&~_SIGN; by=uy&~_SIGN
+ if bx==0||bx>=_EXP||by>=_EXP:
+  if bx>_EXP||by>_EXP: return nan()
+  if by==_EXP:
+   if x==-1.0: return 1.0
+   return if (bx>(1023<<52))==(y>0.0): inf() else: 0.0
+  // A negative exponent exchanges zero and infinity.
+  v=if (bx==0)==(y<0.0): inf() else: 0.0
+  return if (ux&_SIGN)!=0&&_is_odd_int(y): -v else: v
+ // For y = 1, -1 or 2 a single operation suffices.
+ if by==(1023<<52): return if y>0.0: x else: 1.0/x
+ if uy==(1024<<52): return x*x
+ // Every finite y with |y| >= 2^53 is an even integer.
+ neg=false
+ if (ux&_SIGN)!=0&&by<(1076<<52):
+  i=y as int
+  if (i as f64)!=y: return nan()
+  neg=(i&1)!=0
+ r=_pow_finite(bx,uy,y)
  if neg: -r else: r
 
 /// Range reduction `x = q * (pi/2) + r` with `|r| <= pi/4` (Cody-Waite + Payne-Hanek).
@@ -347,10 +382,37 @@ test "math IEEE-754 edge cases and transcendentals":
  // exp & ln: boundaries, subnormals, 1e300, 1e-300.
  assert(exp(0.0)==1.0&&abs_f(exp(1.0)-E)<1e-15&&exp(800.0)==pi&&exp(-800.0)==0.0&&exp(-740.0)>0.0&&is_nan(exp(qn)))
  assert(ln(1.0)==0.0&&abs_f(ln(E)-1.0)<1e-15&&ln(0.0)==ni&&ln(pi)==pi&&is_nan(ln(-1.0))&&abs_f(ln(1e300)-690.7755278982137)<1e-12&&abs_f(ln(1e-300)+690.7755278982137)<1e-12&&abs_f(ln(sub)+744.4400719213812)<1e-11)
+ // Adjacent f64 inputs at the exp overflow and underflow boundaries.
+ hi=0x4086_2e42_fefa_39ef; lo=0xc087_4910_d52d_3052
+ top=f64_bits(exp(f64_from_bits(hi)))
+ assert(top==0x7fef_ffff_ffff_ff2a||top==0x7fef_ffff_ffff_ff2b)
+ assert(exp(f64_from_bits(hi+1))==pi)
+ assert(exp(f64_from_bits(lo-1))==sub&&exp(f64_from_bits(lo))==0.0)
+ // Both nearest neighbors are valid at this half-ln(2) reduction boundary.
+ mid=f64_bits(exp(f64_from_bits(0xc065_b444_8e7f_d9af)))
+ assert(mid==0x3046_a09e_667f_3ce8||mid==0x3046_a09e_667f_3ce9)
+ max=f64_from_bits(_EXP-1)
+ assert(pow(max,1.0)==max&&pow(2.0,1024.0)==pi&&pow(2.0,-1075.0)==0.0)
  // pow: IEEE-754 special cases & high precision.
  assert(pow(qn,0.0)==1.0&&pow(0.0,0.0)==1.0&&pow(1.0,qn)==1.0&&pow(1.0,pi)==1.0&&pow(-1.0,pi)==1.0&&pow(-1.0,ni)==1.0)
  assert(pow(nz,-3.0)==ni&&pow(nz,-2.0)==pi&&f64_bits(pow(nz,3.0))==_SIGN&&f64_bits(pow(nz,2.0))==0)
+ assert(pow(-1.9,-1.0)==-1.0/1.9&&pow(-1.9,2.0)==1.9*1.9)
+ assert(pow(-sub,-1.0)==ni&&f64_bits(pow(-sub,2.0))==0)
+ assert(pow(-1.0,9007199254740991.0)==-1.0&&pow(-1.0,9007199254740992.0)==1.0)
+ assert(is_nan(pow(-1.0,4503599627370495.5))&&pow(ni,0.5)==pi&&f64_bits(pow(ni,-3.0))==_SIGN)
  assert(is_nan(pow(-2.0,0.5))&&abs_f(pow(-2.0,3.0)+8.0)<1e-14&&abs_f(pow(2.0,10.0)-1024.0)<1e-12&&abs_f(pow(10.0,300.0)-1e300)<1e286)
+ // The two neighbors of one expose rounding in the low part of ln.
+ above=f64_from_bits(0x3ff0_0000_0000_0001); below=f64_from_bits(0x3fef_ffff_ffff_ffff)
+ assert(f64_bits(ln(above))==f64_bits(above-1.0)-1&&ln(below)==below-1.0)
+ p=f64_bits(pow(above,(1<<60) as f64))
+ assert(0x5704_1c7a_8814_be18<=p<=0x5704_1c7a_8814_be1a)
+ assert(pow(below,f64_from_bits(hi)/(below-1.0))==pi)
+ assert(pow(above,f64_from_bits(lo)/(above-1.0))==sub)
+ // Large exponents near a reduction boundary and near the normal/subnormal divide.
+ a=f64_bits(pow(1.4592313182032706,-1542.569921633056))
+ b=f64_bits(pow(0.9696969696969697,23016.903914681236))
+ assert(0x0b5f_81df_fe60_3750<=a<=0x0b5f_81df_fe60_3752)
+ assert(0x0012_2fd2_90eb_9fa1<=b<=0x0012_2fd2_90eb_9fa3)
  // sin, cos, atan, atan2 including 1e300 and signed zero.
  assert(f64_bits(sin(nz))==_SIGN&&sin(0.0)==0.0&&cos(0.0)==1.0&&cos(nz)==1.0&&is_nan(sin(pi))&&is_nan(cos(ni)))
  assert(abs_f(sin(PI*0.5)-1.0)<1e-15&&abs_f(cos(PI)+1.0)<1e-15&&abs_f(sin(1e300)+0.8178819121159085)<1e-15&&abs_f(cos(1e300)+0.5753861119575491)<1e-15)

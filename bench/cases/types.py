@@ -416,4 +416,22 @@ repeat(ok bool,a *uint) *uint: match ok { false|false: a }
 mismatch(n uint) uint: match n { true: 1, _: 0 }
 """, min_count=3, must_contain=("boolean pattern requires bool", "non-exhaustive match"), selfhost_strict=True,
     ),
+    Case(
+        "nested_optional_wrap", "cap", "run", "pass",
+        """struct Entry: n uint
+some(ok bool) ?Entry: if ok: Entry{4} else: none
+wrap(ok bool) ? ?Entry: if ok: some(true) else: none
+read(v ? ?Entry) uint:
+ if inner=v: return (inner ?? Entry{3}).n
+ 2
+main():
+ assert(read(wrap(false))==2)
+ assert(read(wrap(true))==4)
+ assert(read(some(false))==3)
+ assert(read(some(true))==4)
+ v ? ?Entry=some(false)
+ assert(read(v)==3)
+ assert(read(some(false) as ? ?Entry)==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
 ]

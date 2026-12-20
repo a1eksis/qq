@@ -172,7 +172,7 @@ check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=
  false
 
 _run_item(sc *SCtx, it Cleanup, st *State, fe *uint) uses alloc mem io:
- if it.kind == CK_PENDING { drop_live.note_pending(sc, it.cid, it.in_trust); return }
+ if it.kind == CK_PENDING { drop_live.note_temp(sc, it.cid, it.in_trust, false); return }
  if it.kind == CK_IMP { drop_live.run_imp_cleanup(sc, it, st); return }
  if it.kind == CK_RAII:
   if it.bind_vid < st.flags.len: st.flags[it.bind_vid] = st.flags[it.bind_vid] & (~FL_RAII)
@@ -201,7 +201,7 @@ _run_item(sc *SCtx, it Cleanup, st *State, fe *uint) uses alloc mem io:
  ot = sc.in_trust; ol = sc.warn_leaks; od = st.diverged
  sc.in_trust = it.in_trust; sc.warn_leaks = false; st.diverged = false; outer = sc.defer_base; sc.defer_base = sc.cleanups.len
  s0 = sc.sm.ctx.stmts[it.sid]; dfe = *fe
- _=safety.safety_block(sc, s0.a, s0.b, st, false, false, &dfe)
+ _=safety.safety_block(sc, s0.a, s0.b, st, drop_live.DEST_STMT, &dfe)
  sc.defer_base = outer; sc.in_trust = ot; sc.warn_leaks = ol; st.diverged = od
 
 run_cleanups_to(sc *SCtx, from uint, st *State, fe *uint) uses alloc mem io:
@@ -281,9 +281,9 @@ run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State, fe *uin
     emit_e130(sc, snap.eid | (1 << 28), snap.fi, snap.ln, snap.col, trust { pool.join3(&sc.sm.ctx.sp, "value is invalidated by 'defer'/'use' cleanup of '", on, "'") }, inv.mutation)
 
 // A branch's result is live across its local cleanup even before it is bound.
-run_scope_cleanups(sc *SCtx, from uint, st *State, fe *uint, s,n uint, tail_ret bool) uses alloc mem io:
- if tail_ret && sc.ret_snap.has { run_block_cleanups_ret(sc, from, st, fe); return }
- if !tail_ret && n>0:
+run_scope_cleanups(sc *SCtx, from uint, st *State, fe *uint, s,n uint, dest byte) uses alloc mem io:
+ if dest == drop_live.DEST_RET && sc.ret_snap.has { run_block_cleanups_ret(sc, from, st, fe); return }
+ if !drop_live.dest_discards(dest) && dest != drop_live.DEST_RET && n>0:
   sid=sc.sm.ctx.ids[s+n-1]; last=sc.sm.ctx.stmts[sid]
   if last.kind==SK_EXPR || last.kind==SK_IF || last.kind==SK_MATCH || last.kind==SK_TRUST:
    snap=rsnap_new()

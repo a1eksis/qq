@@ -72,9 +72,7 @@ impl Lowerer<'_> {
         else { self.lower_lvalue(recv) }
     }
 
-    pub(super) fn lower_expr(&mut self, id: ExprId) -> Val {
-        self.lower_expr_fallible(id, false).0
-    }
+    pub(super) fn lower_expr(&mut self, id: ExprId) -> Val { self.lower_expr_fallible(id, false).0 }
 
     pub(super) fn lower_expr_discard(&mut self, id: ExprId) {
         let _ = self.lower_expr_inner(id, false, true);
@@ -91,7 +89,7 @@ impl Lowerer<'_> {
         let e = c.program.arena.get_expr(id).0;
         let base = self.cleanups.len();
         let (val, err) = if let Expr::Call { callee, args, .. } = e {
-            self.lower_call(id, *callee, args, ty, catch_err)
+            self.lower_call(id, *callee, args, ty, catch_err || discard)
         } else if let Some(res) = c.expr_res.get(&id) && let Some(val) = self.lower_expr_res(res, e, ty) {
             (val, None)
         } else if let Expr::Catch { inner, arms, propagate } = e {
@@ -125,7 +123,7 @@ impl Lowerer<'_> {
         };
         // Transfer before handling a callee's own error.
         if matches!(e, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_)) { self.cleanups.truncate(base); }
-        if !self.terminated { self.apply_owner_changes(id, val); }
+        if !self.terminated { self.apply_owner_changes(id, val, err); }
         if !discard && !self.terminated && let Some(&vt_idx) = c.expr_iface_box.get(&id) && !c.types.is_opt(ty) {
             match val {
                 Val::Scalar(p) => return (self.box_iface(p, vt_idx), err),
@@ -274,19 +272,22 @@ impl Lowerer<'_> {
             Expr::Coalesce { lhs, rhs } => {
                 let (truthy, bval, bty) = self.lower_cond_with_bind(*lhs);
                 if self.terminated { return None; }
-                let res_var = self.alloc_var_loc(ty, false);
-                let (some_bb, none_bb, join_bb) = (self.new_block(), self.new_block(), self.new_block());
-                self.branch(truthy, some_bb, none_bb);
-                self.switch_to(some_bb);
-                self.write_var(res_var, bval, bty);
-                self.jump(join_bb);
-                self.switch_to(none_bb);
-                if let Some(rv) = self.lower_expr_ok(*rhs) {
-                    self.write_var(res_var, rv, c.ty_of(*rhs));
+                let (result, _) = self.alloc_expr_dest(ty, discard);
+                let (none_bb, join_bb) = (self.new_block(), self.new_block());
+                if let Some(rv) = result {
+                    let some_bb = self.new_block();
+                    self.branch(truthy, some_bb, none_bb);
+                    self.switch_to(some_bb);
+                    self.write_var(rv, bval, bty);
                     self.jump(join_bb);
-                }
+                } else { self.branch(truthy, join_bb, none_bb); }
+                self.switch_to(none_bb);
+                if let Some(rv) = result {
+                    if let Some(v) = self.lower_expr_ok(*rhs) { self.write_var(rv, v, c.ty_of(*rhs)); }
+                } else { self.lower_expr_discard(*rhs); }
+                self.jump(join_bb);
                 self.switch_to(join_bb);
-                self.read_var(res_var)
+                result.map_or(Val::Void, |r| self.read_var(r))
             }
             Expr::AddrOf(inner) => Val::Scalar(self.lvalue_ok(*inner)?),
             Expr::Deref(inner) => {

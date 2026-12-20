@@ -16,6 +16,7 @@ mod lambda;
 mod layout;
 mod locals;
 mod mono;
+mod numeric;
 mod patterns;
 mod reserve;
 mod safety;

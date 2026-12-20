@@ -171,7 +171,7 @@ impl Checker<'_> {
 
     fn run_cleanup_item(&mut self, arena: &Arena, item: &Cleanup, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
         match item {
-            Cleanup::Pending(id, trusted) => self.drop_pending(arena, sc, *id, *trusted),
+            Cleanup::Pending(id, trusted) => self.drop_temp(arena, sc, *id, *trusted, super::implicit::Temp::Pending),
             Cleanup::Implicit(v) => self.drop_local(arena, sc, st, sum, *v, None),
             Cleanup::Raii { cid, bind_vid, ty, targets, span } => {
                 st.raii.remove(bind_vid);
@@ -201,7 +201,7 @@ impl Checker<'_> {
                 let outer = std::mem::replace(&mut sc.defer_base, sc.cleanups.len());
                 if let Stmt::Defer(body) = arena.get_stmt(*sid).0 {
                     let mut dfe = *fe;
-                    self.safety_block(arena, body, sum, sc, st, false, false, &mut dfe);
+                    self.safety_block(arena, body, sum, sc, st, Dest::Statement, &mut dfe);
                 }
                 sc.defer_base = outer;
                 (sc.scopes, sc.with_roots, sc.in_trust, st.diverged) = (os, ow, ot, od);
@@ -219,23 +219,23 @@ impl Checker<'_> {
         }
     }
 
-    fn collect_ret_vids(&self, arena: &Arena, id: ExprId, sc: &SCtx, out: &mut Vec<VarId>, d: u32) {
+    fn collect_ret_vids(&self, arena: &Arena, id: ExprId, aggregate: ExprId, sc: &SCtx, out: &mut Vec<VarId>, d: u32) {
         if d > 32 || !self.is_escape_expr_ty(id) { return; }
         match arena.get_expr(id).0 {
-            Expr::Ident(n) if self.is_local_expr(id) => if let Some(v) = sc.lookup(n) && !out.contains(&v) { out.push(v); },
-            Expr::Cast { inner: x, .. } | Expr::Try(x) | Expr::AddrOf(x) | Expr::Field { base: x, .. } | Expr::Index { base: x, .. } | Expr::Slice { base: x, .. } => {
-                self.collect_ret_vids(arena, *x, sc, out, d + 1);
-            }
-            Expr::StructLit { fields, .. } => for f in fields { self.collect_ret_vids(arena, f.value, sc, out, d + 1); },
-            Expr::ArrayLit(es) => for &e in es { self.collect_ret_vids(arena, e, sc, out, d + 1); },
-            Expr::Coalesce { lhs, rhs } => { self.collect_ret_vids(arena, *lhs, sc, out, d + 1); self.collect_ret_vids(arena, *rhs, sc, out, d + 1); }
+            Expr::Ident(n) if self.is_local_expr(id) => self.drops.implicit.ret_local(sc, n, id, aggregate, out),
+            Expr::Cast { inner, .. } => self.collect_ret_vids(arena, *inner, aggregate, sc, out, d + 1),
+            Expr::Try(x) | Expr::AddrOf(x) | Expr::Field { base: x, .. } | Expr::Index { base: x, .. } | Expr::Slice { base: x, .. } =>
+                self.collect_ret_vids(arena, *x, *x, sc, out, d + 1),
+            Expr::StructLit { fields, .. } => for f in fields { self.collect_ret_vids(arena, f.value, id, sc, out, d + 1); },
+            Expr::ArrayLit(es) => for &e in es { self.collect_ret_vids(arena, e, id, sc, out, d + 1); },
+            Expr::Coalesce { lhs, rhs } => for &e in [lhs, rhs] { self.collect_ret_vids(arena, e, e, sc, out, d + 1); },
             Expr::IfExpr { then_body, elifs, else_body, .. } => {
                 for b in [then_body.as_slice(), else_body.as_slice()] { self.collect_tail_ret_vids(arena, b, sc, out, d + 1); }
                 for (_, _, b) in elifs { self.collect_tail_ret_vids(arena, b, sc, out, d + 1); }
             }
             Expr::MatchExpr { arms, .. } => for a in arms { self.collect_tail_ret_vids(arena, &a.body, sc, out, d + 1); },
             Expr::Catch { inner, arms, .. } => {
-                self.collect_ret_vids(arena, *inner, sc, out, d + 1);
+                self.collect_ret_vids(arena, *inner, *inner, sc, out, d + 1);
                 for a in arms { self.collect_tail_ret_vids(arena, &a.body, sc, out, d + 1); }
             }
             Expr::Trust { body, .. } => self.collect_tail_ret_vids(arena, body, sc, out, d + 1),
@@ -244,14 +244,14 @@ impl Checker<'_> {
     }
 
     fn collect_tail_ret_vids(&self, arena: &Arena, body: &[StmtId], sc: &SCtx, out: &mut Vec<VarId>, d: u32) {
-        if let Some(&s) = body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 { self.collect_ret_vids(arena, *e, sc, out, d); }
+        if let Some(&s) = body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 { self.collect_ret_vids(arena, *e, *e, sc, out, d); }
     }
 
     pub(super) fn capture_ret_snap(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Option<RetSnap> {
         if !self.is_escape_expr_ty(id) { return None; }
         let own = self.expr_owners(arena, id, sum, sc, st);
         let mut vids = Vec::new();
-        self.collect_ret_vids(arena, id, sc, &mut vids, 0);
+        self.collect_ret_vids(arena, id, id, sc, &mut vids, 0);
         if own.0.is_empty() && own.1.is_empty() && vids.is_empty() { return None; }
         let field = if own.0.len() == 1 && own.1.is_empty() {
             self.view_slot(arena, id, *own.0.iter().next().unwrap(), sc, st)
@@ -316,9 +316,9 @@ impl Checker<'_> {
     pub(super) fn check_index_arg(&mut self, arena: &Arena, base: ExprId, idx: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         let mut roots = FxSet::default();
         self.collect_place_owners(arena, base, sum, sc, st, &mut roots);
-        if roots.is_empty() { self.safety_expr(arena, idx, sum, sc, st, false, false); return; }
+        if roots.is_empty() { self.safety_expr(arena, idx, sum, sc, st, Dest::Read); return; }
         sc.index_roots.push(roots);
-        self.safety_expr(arena, idx, sum, sc, st, false, false);
+        self.safety_expr(arena, idx, sum, sc, st, Dest::Read);
         sc.index_roots.pop();
     }
 
@@ -340,9 +340,9 @@ impl Checker<'_> {
             Expr::Ident(n) if matches!(self.expr_res.get(&id), Some(ExprRes::Capture(..))) => {
                 self.emit_e123(sc, id, sp, format!("cannot move captured owning variable '{n}' out of closure"));
             }
-            Expr::Ident(_) if matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..) | ExprRes::WithField(..))) => {
-                self.emit_e123(sc, id, sp, "cannot move owning field out of struct; borrow with '&' instead".into());
-            }
+            _ if matches!(self.expr_res.get(&id), Some(ExprRes::Global(_))) => self.emit_e123(sc, id, sp, "cannot move a global owning value, borrow with '&' instead".into()),
+            Expr::Ident(_) if matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..) | ExprRes::WithField(..))) =>
+                self.emit_e123(sc, id, sp, "cannot move owning field out of struct; borrow with '&' instead".into()),
             Expr::Field { .. } if !matches!(self.expr_res.get(&id), Some(ExprRes::EnumVal(..))) => self.emit_e123(sc, id, sp, "cannot move owning field out of struct; borrow with '&' instead".into()),
             Expr::Index { .. } | Expr::Deref(_) => self.emit_e123(sc, id, sp, "cannot move owning value out of indexed/dereferenced place; borrow with '&' instead".into()),
             Expr::Cast { inner, .. } if sum.is_owning_expr(&self.types, &self.expr_ty, *inner) => self.consume_place(arena, *inner, sum, sc, st),

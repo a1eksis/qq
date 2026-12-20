@@ -76,7 +76,7 @@ f():
         "a3_c3_std_invar_ok", "cap", "check", "pass",
         """import std/vec
 import std/str
-f(v *vec.Vec<uint>) uint:
+f(v *vec.Vec<uint>) uint uses alloc:
  _ = vec.Vec<uint>{}
  _ = str.Buf{}
  v.len
@@ -117,7 +117,7 @@ g():
     ),
     Case(
         "a5_c4_wrap_given_ok", "cap", "check", "pass",
-        "import std/net\nstruct W: x uint, ln net.TcpListener\nf(ln net.TcpListener): _ = W{x=1 ln=ln}\n",
+        "import std/net\nstruct W: x uint, ln net.TcpListener\nf(ln net.TcpListener) uses io: _ = W{x=1 ln=ln}\n",
         selfhost_strict=True,
     ),
     Case(

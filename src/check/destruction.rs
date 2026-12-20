@@ -64,6 +64,21 @@ impl Checker<'_> {
         self.declared_close(self.types.get(ty)) != Cleanup::Trivial
     }
 
+    // A missing match arm would synthesize an all-zero value. Only the first
+    // enum variant is active, an optional is absent, and empty arrays own nothing.
+    pub(super) fn zero_closes(&self, ty: TyId, seen: &mut Vec<TyId>) -> bool {
+        if ty == super::fx::NO_TY || seen.contains(&ty) { return false; }
+        seen.push(ty);
+        if self.explicit_close(ty) { return true; }
+        match *self.types.get(ty) {
+            Ty::Array { inner, len: 1.. } => self.zero_closes(inner, seen),
+            Ty::Struct(s) => self.types.structs[s.0 as usize].fields.iter().any(|f| self.zero_closes(f.ty, seen)),
+            Ty::Enum(e) => self.types.enums[e.0 as usize].variants.first()
+                .is_some_and(|v| v.fields.iter().any(|(_, t, _)| self.zero_closes(*t, seen))),
+            _ => false,
+        }
+    }
+
     pub(super) fn direct_owners(&self) -> Vec<bool> {
         let structs = (0..self.types.structs.len()).map(|i| Ty::Struct(StructId(i as u32)));
         let enums = (0..self.types.enums.len()).map(|i| Ty::Enum(EnumId(i as u32)));

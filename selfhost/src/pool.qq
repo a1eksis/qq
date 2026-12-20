@@ -40,7 +40,7 @@ Pool.take(b *Buf) str uses alloc:
 /// Transfers `b`'s heap buffer into `self` without copying, returning its slice and disarming `b`.
 Pool.adopt_buf(b *str.Buf) str uses alloc mem:
  if b.len == 0:
-  if (b.ptr as uint) != 0 { trust { free(b.ptr); b.ptr = 0 as *byte }; b.cap = 0 }
+  if (b.ptr as uint) != 0 { free(b.ptr); b.ptr = 0 as *byte; b.cap = 0 }
   return ""
  trust arena:
   p = 0 as *byte; n = b.len
@@ -156,7 +156,21 @@ path_join(sp *Pool, a str, b str) str uses alloc mem:
  raw = if a[a.len - 1] == '/': join2(sp, a, b) else: join3(sp, a, "/", b)
  norm_path(sp, raw)
 
-norm_path(sp *Pool, p str) str uses alloc mem:
+_is_clean_path(p str) bool:
+ if p.len == 0: return false
+ if p.len == 1: return true
+ if p[p.len - 1] == '/': return false
+ i = if p[0] == '/': 1 else: 0
+ while i < p.len:
+  c = p[i]
+  if c == '/': return false
+  if c == '.' && (i + 1 == p.len || p[i + 1] == '/' || (p[i + 1] == '.' && (i + 2 == p.len || p[i + 2] == '/'))): return false
+  while i < p.len && p[i] != '/': i++
+  if i < p.len: i++
+ true
+
+norm_path(sp *Pool, p str) str uses alloc:
+ if _is_clean_path(p): return sp.dup(p)
  b = path.norm(p)
  sp.take(&b)
 

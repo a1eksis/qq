@@ -295,7 +295,7 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State, fe: &mut u64) {
         let pa = self.is_param_alias_expr(arena, value, sum, sc, st);
-        let esc = self.safety_expr(arena, value, sum, sc, st, false, true);
+        let esc = self.safety_expr(arena, value, sum, sc, st, super::safety_state::Dest::Move);
         let own = self.expr_owners(arena, value, sum, sc, st);
         let vt = self.expr_ty[value.0 as usize];
         let elems: Vec<TyId> = match *self.types.get(vt) {

@@ -14,6 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MASK = (1 << 64) - 1
 ARITHMETIC = """\
 mix(x,y uint) uint: umulh(x,y)
+carry_mul(a0,a1,b0,b4 uint) uint:
+ b4_19=b4*19; lo=a0*b0; hi=umulh(a0,b0)
+ p=a1*b4_19; lo+=p; hi+=umulh(a1,b4_19)+((lo<p) as uint)
+ (lo>>51)|(hi<<13)
 bump(p *uint) uint { n=*p; *p+=1; n }
 adjust(e int,p uint,neg bool) int:
  e+=if neg: -(p as int) else: p as int
@@ -42,6 +46,7 @@ main() uses io:
  print_u(read(&a,3,5,7,11))
  print_u(read(&b,3,5,7,11))
  print_u(read(&c,1,2,3,4))
+ print_u(carry_mul(0x123456789abcd,0x23456789abcde,0x6789abcdef012,0x3333333333333))
 """
 
 RUNTIME = r"""
@@ -79,6 +84,7 @@ def expected_results():
     yield 1
     yield from (-2, 2, -4, 4, -8, 8, -9, 9)
     yield from (71, 86, 10)
+    yield 4974820708380858
 
 
 def build(args, target, directory, name, source):

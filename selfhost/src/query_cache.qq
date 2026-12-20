@@ -50,31 +50,49 @@ Plan.rewind(ctx *Ctx,n uint) uses alloc mem:
 
 struct RefAcc { ctx *Ctx, seen *map.StrMap, rmap *map.StrMap, miss *map.StrMap, out *Vec<str>, gen uint, fm bool }
 
-collect(ra *RefAcc,m Mod,pe,ps_s,pp uint) uses alloc mem:
- for ei in pe..ra.ctx.exprs.len:
-  k = ra.ctx.exprs[ei].kind; ea = ra.ctx.exprs[ei].a
+collect(ra *RefAcc, m Mod, pe, ps_s, pp uint) uses alloc mem:
+ en = ra.ctx.exprs.len; done1 = 0
+ for ei in pe..en:
+  k = ra.ctx.exprs.ptr[ei].kind
+  if k < EK_CAST: continue
   if k == EK_FIELD:
-   if ra.ctx.exprs[ea].kind == EK_IDENT:
+   ea = ra.ctx.exprs.ptr[ei].a
+   if ra.ctx.exprs.ptr[ea].kind == EK_IDENT:
     bs = ra.ctx.exprs[ea].s
-    if !is_upper(bs): _add_ref(ra, bs, true)
-  elif k == EK_CAST: _collect_te(ra, ea)
-  elif k == EK_STRUCT && ea != NO: _collect_te(ra, ea)
-  elif k == EK_CALL || k == EK_GENERIC_REF:
-   eb = ra.ctx.exprs[ei].b; ec = ra.ctx.exprs[ei].c
-   for ti..ec: _collect_te(ra, ra.ctx.ids[eb + ti])
-  elif k == EK_LAMBDA:
-   eb = ra.ctx.exprs[ei].b
-   for li..eb { lt = ra.ctx.lam_params[ea + li].ty; if lt != NO: _collect_te(ra, lt) }
-  elif k == EK_FSTR: _add_ref(ra, "str")
- for pi in pp..ra.ctx.pats.len:
-  p = ra.ctx.pats[pi]
-  if p.kind==PK_VAR && p.b_n==0 && !p.dot:
-   if dot=str.index_of_byte(p.s,'.'):
-    name=p.s[..dot]
-    if !is_upper(name): _add_ref(ra,name)
- for si in ps_s..ra.ctx.stmts.len:
-  if ra.ctx.stmts[si].kind == SK_DECL: _collect_te(ra, ra.ctx.stmts[si].a)
- for di..m.decl_n: _collect_decl(ra, ra.ctx.decls[m.decl_s + di])
+    if bs.len == 1:
+     ch = bs[0]
+     if 'a' <= ch <= 'z':
+      bm = 1 << ((ch - 'a') as uint)
+      if (done1 & bm) == 0 && _add_ref_done(ra, bs, true): done1 |= bm
+     elif ch == '_': _ = _add_ref_done(ra, bs, true)
+    elif bs.len > 1 && !(('A' <= bs[0] <= 'Z') || (bs[0] == '_' && 'A' <= bs[1] <= 'Z')) && bs != "self":
+     _ = _add_ref_done(ra, bs, true)
+  elif k == EK_CALL:
+   ec = ra.ctx.exprs.ptr[ei].c
+   if ec > 0 { eb = ra.ctx.exprs.ptr[ei].b; for ti..ec: _collect_te(ra, ra.ctx.ids.ptr[eb + ti]) }
+  elif k == EK_CAST: _collect_te(ra, ra.ctx.exprs.ptr[ei].a)
+  elif k == EK_STRUCT:
+   ea = ra.ctx.exprs.ptr[ei].a
+   if ea != NO: _collect_te(ra, ea)
+  elif k >= EK_GENERIC_REF:
+   if k == EK_GENERIC_REF:
+    ec = ra.ctx.exprs.ptr[ei].c
+    if ec > 0 { eb = ra.ctx.exprs.ptr[ei].b; for ti..ec: _collect_te(ra, ra.ctx.ids.ptr[eb + ti]) }
+   elif k == EK_LAMBDA:
+    eb = ra.ctx.exprs.ptr[ei].b
+    if eb > 0 { ea = ra.ctx.exprs.ptr[ei].a; for li..eb { lt = ra.ctx.lam_params.ptr[ea + li].ty; if lt != NO: _collect_te(ra, lt) } }
+   elif k == EK_FSTR: _add_ref(ra, "str")
+ pn = ra.ctx.pats.len
+ for pi in pp..pn:
+  if ra.ctx.pats.ptr[pi].kind == PK_VAR && ra.ctx.pats.ptr[pi].b_n == 0 && !ra.ctx.pats.ptr[pi].dot:
+   ps = ra.ctx.pats[pi].s
+   if dot = str.index_of_byte(ps, '.'):
+    name = ps[..dot]
+    if !is_upper(name): _add_ref(ra, name)
+ sn = ra.ctx.stmts.len
+ for si in ps_s..sn:
+  if ra.ctx.stmts.ptr[si].kind == SK_DECL { sa = ra.ctx.stmts.ptr[si].a; _collect_te(ra, sa) }
+ for di..m.decl_n { dl = ra.ctx.decls[m.decl_s + di]; _collect_decl(ra, dl) }
  if m.imp_n>0:
   w=0
   for j..ra.out.len:
@@ -83,7 +101,7 @@ collect(ra *RefAcc,m Mod,pe,ps_s,pp uint) uses alloc mem:
   ra.out.truncate(w)
  sort_strs(ra.out)
 
-_is_imported(ctx *Ctx, imp_s uint, imp_n uint, name str) bool:
+_is_imported(ctx const *Ctx, imp_s uint, imp_n uint, name str) bool:
  for ii..imp_n:
   imp = ctx.imports[imp_s + ii]
   if imp.alias == name: return true
@@ -94,14 +112,18 @@ _is_imported(ctx *Ctx, imp_s uint, imp_n uint, name str) bool:
 
 // A bare generation marks an unconditional reference. A field-only entry
 // counts unresolved occurrences above gen+1, which means all were shadowed.
-_add_ref(ra *RefAcc,s str,field bool=false) uses alloc:
- if s.len==0 || s=="self": return
- n=ra.rmap.get(s) ?? 0
- if n==ra.gen: return
- if n<ra.gen:
-  if ra.seen.has(s) || (ra.fm && ra.miss.has(s)) { ra.rmap.set(s,ra.gen); return }
-  ra.out.push(s); n=ra.gen+1
- ra.rmap.set(s,if field: n+1 else: ra.gen)
+_add_ref_done(ra *RefAcc, s str, field bool) bool uses alloc:
+ if s.len == 0 || s == "self": return false
+ n = ra.rmap.get(s) ?? 0
+ if n == ra.gen: return true
+ if n < ra.gen:
+  if ra.seen.has(s) || (ra.fm && ra.miss.has(s)) { ra.rmap.set(s, ra.gen); return true }
+  ra.out.push(s); n = ra.gen + 1
+ ra.rmap.set(s, if field: n + 1 else: ra.gen)
+ !field
+
+_add_ref(ra *RefAcc, s str, field bool = false) uses alloc:
+ _ = _add_ref_done(ra, s, field)
 
 _collect_decl(ra *RefAcc, dl Decl) uses alloc:
  ctx = ra.ctx; k = dl.kind

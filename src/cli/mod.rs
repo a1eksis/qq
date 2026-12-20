@@ -38,7 +38,7 @@ pub fn main() -> i32 {
         "test" => test::cmd_test(&args[1..]),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
-        | "fmt" | "doc" | "lsp" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" => delegate_selfhost(&args),
+        | "fmt" | "doc" | "lsp" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
             eprintln!("qqc: unknown subcommand '{other}'");
             print_usage();
@@ -103,7 +103,7 @@ fn print_usage() {
          Usage:\n  \
            qq init [dir]\n  \
            qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
-           qq check [--json|--compact] [--fix [--dry-run|--atomic]] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--timings] [files...]\n  \
+           qq check [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--timings] [files...]\n  \
            qq sigs [--pub] [--json] [--no-deps] [--layout] [--lines] [files...]\n  \
            qq sym <Name> [--dense] [--json] [files...]\n  \
            qq refs <Name> [--json] [files...]\n  \
@@ -111,6 +111,7 @@ fn print_usage() {
            qq context <Name> [--json] [files...]\n  \
            qq std [module]\n  \
            qq audit [--json] [files...]\n  \
+           qq cost [--json] [files...]\n  \
            qq safety [--json] [files...]\n  \
            qq map [--json] [--summary] [--module m] [--no-verify] [--lines] [files...]\n  \
            qq verify [--json|--brief] [--no-tests] [--smt-dir dir] [files...]\n  \
@@ -220,12 +221,26 @@ fn write_file(path: &PathBuf, data: &[u8], cmd: &str) -> i32 {
 }
 
 fn cmd_check(args: &[String]) -> i32 {
-    let (mut json, mut compact, mut fix, mut show_t, mut warn_leaks, mut freestanding) = (false, false, false, false, false, false);
+    let usage = |msg: &str| {
+        if args.iter().any(|a| a == "--json") {
+            let (mut sm, mut diags) = (SourceMap::new(), DiagBag::default());
+            loader::input_error(&mut sm, &mut diags, msg);
+            let mut out = String::from(r#"{"ok":false"#);
+            diags.append_json_groups(&sm, &mut out);
+            println!("{out}}}");
+        } else {
+            eprintln!("{msg}");
+        }
+        2
+    };
+    let (mut json, mut jsonl, mut compact) = (false, false, false);
+    let (mut fix, mut show_t, mut warn_leaks, mut freestanding) = (false, false, false, false);
     let (mut stack_limit, mut files, mut i) = (None, Vec::new(), 0);
     let mut batch = fix::Batch::default();
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--jsonl" => jsonl = true,
             "--compact" | "-c" => compact = true,
             "--fix" => fix = true,
             "--dry-run" => batch.dry_run = true,
@@ -234,30 +249,32 @@ fn cmd_check(args: &[String]) -> i32 {
             "--freestanding" => freestanding = true,
             "--stack-limit" => match parse_stack_limit(args, &mut i, "check") {
                 Ok(n) => stack_limit = Some(n),
-                Err(e) => { eprintln!("{e}"); return 2; }
+                Err(e) => return usage(&e),
             },
             "--timings" => show_t = true,
-            s if s.starts_with('-') => { eprintln!("qq check: unknown flag '{s}'"); return 2; }
+            s if s.starts_with('-') => return usage(&format!("qq check: unknown flag '{s}'")),
             _ => files.push(PathBuf::from(&args[i])),
         }
         i += 1;
     }
+    if json && jsonl {
+        return usage("qq check: choose either --json or --jsonl");
+    }
     if batch.atomic && (!fix || batch.dry_run) {
-        eprintln!("qq check: --atomic requires --fix without --dry-run");
-        return 2;
+        return usage("qq check: --atomic requires --fix without --dry-run");
     }
     let manifest = files.is_empty();
-    let files = match resolve_or_exit(&files, "qq check") { Ok(f) => f, Err(c) => return c };
+    let files = match resolve_input_files(&files) { Ok(f) => f, Err(e) => return usage(&format!("qq check: {e}")) };
     let opts = CheckOpts { warn_leaks, freestanding, stack_limit };
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
     let (ok, sm, diags) = loop {
-        let (ok, mut sm, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits) {
+        let (ok, mut sm, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json) {
             Ok((s, _, d)) => (true, s, d),
             Err((s, d)) => (false, s, d),
         };
         if fix && passes < 8 && !aborted {
-            let n = fix::apply_fixes(&sm, &diags, &files, manifest, &mut batch, json);
+            let n = fix::apply_fixes(&sm, &diags, &files, manifest, &mut batch, json || jsonl);
             total_fixed += n;
             if n > 0 && !batch.dry_run { passes += 1; continue; }
         }
@@ -281,18 +298,25 @@ fn cmd_check(args: &[String]) -> i32 {
         }
         break (ok, sm, diags);
     };
-    if show_t { if json { tm.print_json("check"); } else { tm.print("check"); } }
-    if !diags.items.is_empty() {
-        if json { print!("{}", diags.render_json(&sm)); }
-        else if compact { print!("{}", render_compact(&sm, &diags)); }
-        else { eprint!("{}", diags.render_human(&sm)); }
-    }
-    if total_fixed > 0 {
-        if json && batch.dry_run {
-            println!("{{\"fixed\":{total_fixed},\"edits\":[{}]}}", batch.preview);
-        } else if json {
-            println!("{{\"fixed\":{total_fixed}}}");
-        } else {
+    if json || jsonl {
+        use std::fmt::Write;
+        if show_t { tm.print_json("check"); }
+        let mut out = if json { format!("{{\"ok\":{ok}") } else { diags.render_json(&sm) };
+        if json { diags.append_json_groups(&sm, &mut out); }
+        if total_fixed > 0 {
+            out.push(if json { ',' } else { '{' });
+            let _ = write!(out, "\"fixed\":{total_fixed}");
+            if batch.dry_run { let _ = write!(out, ",\"edits\":[{}]", batch.preview); }
+        }
+        if json || total_fixed > 0 { out.push_str("}\n"); }
+        print!("{out}");
+    } else {
+        if show_t { tm.print("check"); }
+        if !diags.items.is_empty() {
+            if compact { print!("{}", render_compact(&sm, &diags)); }
+            else { eprint!("{}", diags.render_human(&sm)); }
+        }
+        if total_fixed > 0 {
             let verb = if batch.dry_run { "would apply" } else { "applied" };
             eprintln!("qq check --fix: {verb} {total_fixed} fix(es)");
         }

@@ -60,7 +60,7 @@ eval_coerce(vm *Vm, eid, to, dst uint) uint uses alloc mem io sync net:
  fr = vm.sm.einfo[eid].ty
  if to == NO || to == T_ERR || to == T_VOID || fr == to: return eval_val(vm, eid, dst)
  a = vm.sm.tys[fr]; b = vm.sm.tys[to]
- if b.kind == K_OPT && a.kind != K_OPT:
+ if b.kind == K_OPT:
   d = if dst != NO: dst else: sp_alloc(vm, vm.sm.ty_size(to), vm.sm.ty_align(to))
   if vm.flow != FL_NONE: return 0
   eval_into(vm, eid, b.a, d)
@@ -97,7 +97,7 @@ eval_cast_scalar(sm *Sema, v, fr, to uint) uint uses mem:
   if a.a == 64 && b.a == 32: return _f32_to_u(_u_to_f64(v) as f32)
   return v
  if a.kind == K_FLOAT && b.kind == K_INT:
-  f = if a.a == 64: _u_to_f64(v) else: (_u_to_f32(v) as f64)
+  f = float_value(v,fr)
   r = 0
   if f != f: r = 0
   elif b.flag:
@@ -126,7 +126,7 @@ _load_lval(vm *Vm, eid, ty, dst uint) uint:
  if dst != NO { mem_copy(vm, dst, a, vm.sm.ty_size(ty)); return dst }
  a
 
-eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net { r = _eval_val(vm, eid, dst); if vm.sm.drops.pend_map.len > 0: push_pending(vm, eid, r); r }
+eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net { r = _eval_val(vm, eid, dst); if vm.sm.drops.pend_map.len > 0: interp.push_pending(vm, eid, r); r }
 _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
  step(vm); if vm.flow != FL_NONE: return 0
  ex = vm.sm.ctx.exprs[eid]; ei = vm.sm.einfo[eid]; k = ex.kind
@@ -191,7 +191,7 @@ _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
    if vm.clean.len == cb: vm.sp = fsp
    if vm.flow != FL_NONE: break
   if vm.clean.len != cb: interp.finish_args(vm, cb)
-  if vm.flow != FL_NONE { vm.sp = msp; return 0 }
+  if vm.flow != FL_NONE { if vm.flow == FL_FAIL && vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }; vm.sp = msp; return 0 }
   mem_copy(vm, d, ts, si.size); vm.sp = msp; apply_expr_acts(vm, eid); return d
  if k == EK_ARRAY:
   aty = vm.sm.tys[ei.ty]; esz = vm.sm.ty_size(aty.a); tot = esz * aty.b
@@ -204,7 +204,7 @@ _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
    if vm.clean.len == cb: vm.sp = fsp
    if vm.flow != FL_NONE: break
   if vm.clean.len != cb: interp.finish_args(vm, cb)
-  if vm.flow != FL_NONE { vm.sp = msp; return 0 }
+  if vm.flow != FL_NONE { if vm.flow == FL_FAIL && vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }; vm.sp = msp; return 0 }
   mem_copy(vm, d, ts, tot); vm.sp = msp; apply_expr_acts(vm, eid); return d
  if k == EK_IF || k == EK_MATCH || k == EK_TRUST:
   if ei.ty == T_VOID:
@@ -233,20 +233,21 @@ _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
    if dst != NO { mem_copy(vm, dst, ov, isz); return dst }
    return ov
   r = eval_val(vm, ex.a, dst); apply_expr_acts(vm, eid); return r
- if k == EK_CATCH: return _eval_catch(vm, ex, ei, dst)
+ if k == EK_CATCH: return _eval_catch(vm, eid, ex, ei, dst)
  if k == EK_COALESCE: return _eval_coalesce(vm, ex, ei.ty, dst)
  0
 
+float_value(v,ty uint) f64 uses mem: if ty==T_F64: _u_to_f64(v) else: _u_to_f32(v) as f64
+float_op(op,lv,rv,ty uint) uint uses mem:
+ if ty==T_F32 && !is_cmp(op):
+  x=_u_to_f32(lv); y=_u_to_f32(rv)
+  return _f32_to_u(match op { BO_ADD: x+y, BO_SUB: x-y, BO_MUL: x*y, _: x/y })
+ a=float_value(lv,ty); b=float_value(rv,ty)
+ if is_cmp(op): return (match op { BO_EQ: a==b, BO_NE: a!=b, BO_LT: a<b, BO_LE: a<=b, BO_GT: a>b, _: a>=b }) as uint
+ _f64_to_u(match op { BO_ADD: a+b, BO_SUB: a-b, BO_MUL: a*b, _: a/b })
+
 eval_bin_op(vm *Vm, op, lv, rv, ty uint) uint uses mem:
- t = vm.sm.tys[ty]
- if t.kind == K_FLOAT:
-  dbl = t.a == 64; a = if dbl: _u_to_f64(lv) else: _u_to_f32(lv) as f64; b = if dbl: _u_to_f64(rv) else: _u_to_f32(rv) as f64
-  if is_cmp(op):
-   ok = match op { BO_EQ: a == b, BO_NE: a != b, BO_LT: a < b, BO_LE: a <= b, BO_GT: a > b, _: a >= b }
-   return if ok: 1 else: 0
-  if dbl: return _f64_to_u(match op { BO_ADD: a + b, BO_SUB: a - b, BO_MUL: a * b, _: a / b })
-  a3 = _u_to_f32(lv); b3 = _u_to_f32(rv)
-  return _f32_to_u(match op { BO_ADD: a3 + b3, BO_SUB: a3 - b3, BO_MUL: a3 * b3, _: a3 / b3 })
+ if vm.sm.is_float(ty): return float_op(op,lv,rv,ty)
  if (op == BO_DIV || op == BO_REM) && rv == 0 { interp_rt.trap(vm, TRAP_DIV0); return 0 }
  consts.eval_int_op(vm.sm, op, lv, rv, ty)
 
@@ -254,17 +255,15 @@ _eval_bin(vm *Vm, ex Expr, ty uint) uint:
  op = ex.a
  if op == BO_LAND || op == BO_LOR:
   lv = eval_val(vm, ex.b, NO); if vm.flow != FL_NONE: return 0
-  if op == BO_LAND && lv == 0: return 0
-  if op == BO_LOR && lv != 0: return 1
-  rv = eval_val(vm, ex.c, NO); return if rv != 0: 1 else: 0
+  if (lv!=0)==(op==BO_LOR): return (lv!=0) as uint
+  return (eval_val(vm,ex.c,NO)!=0) as uint
  lt = vm.sm.einfo[ex.b].ty; rt = vm.sm.einfo[ex.c].ty
  if (op == BO_EQ || op == BO_NE) && vm.sm.is_str_like(lt) && vm.sm.is_str_like(rt):
   la = eval_val(vm, ex.b, NO); if vm.flow != FL_NONE: return 0
   p1 = rd_u64(vm, la); n1 = rd_u64(vm, la + 8)
   ra = eval_val(vm, ex.c, NO); if vm.flow != FL_NONE: return 0
   p2 = rd_u64(vm, ra); n2 = rd_u64(vm, ra + 8)
-  eq = str_eq_g(vm, p1, n1, p2, n2)
-  return if (if op == BO_NE: !eq else: eq): 1 else: 0
+  return (str_eq_g(vm,p1,n1,p2,n2)==(op==BO_EQ)) as uint
  cty = if is_cmp(op): vm.sm.unify(lt, rt) else: ty
  lv = if vm.sm.is_float(cty): eval_coerce(vm, ex.b, cty, NO) else: eval_val(vm, ex.b, NO)
  if vm.flow != FL_NONE: return 0
@@ -273,25 +272,26 @@ _eval_bin(vm *Vm, ex Expr, ty uint) uint:
  eval_bin_op(vm, op, lv, rv, cty)
 
 _eval_chained(vm *Vm, ex Expr) uint:
- v0 = vm.sm.ctx.ids[ex.a]; pt = vm.sm.einfo[v0].ty; pv = eval_val(vm, v0, NO)
+ v0 = vm.sm.ctx.ids[ex.a]; pt = bk_util.cmp_ty(vm.sm.einfo[v0].ty); pv = eval_coerce(vm, v0, pt, NO)
  if vm.flow != FL_NONE: return 0
  for i..ex.d:
-  vid = vm.sm.ctx.ids[ex.a + i + 1]; op = vm.sm.ctx.ids[ex.c + i]; ct = vm.sm.einfo[vid].ty
-  cv = eval_val(vm, vid, NO); if vm.flow != FL_NONE: return 0
+  vid = vm.sm.ctx.ids[ex.a + i + 1]; op = vm.sm.ctx.ids[ex.c + i]; ct = bk_util.cmp_ty(vm.sm.einfo[vid].ty)
+  cv = eval_coerce(vm, vid, ct, NO); if vm.flow != FL_NONE: return 0
   if eval_bin_op(vm, op, pv, cv, vm.sm.unify(pt, ct)) == 0: return 0
   pv = cv; pt = ct
  1
 
 _eval_in(vm *Vm, ex Expr) uint:
- vt = vm.sm.einfo[ex.a].ty; vv = eval_val(vm, ex.a, NO)
+ vt = bk_util.cmp_ty(vm.sm.einfo[ex.a].ty); vv = eval_coerce(vm, ex.a, vt, NO)
  if vm.flow != FL_NONE: return 0
  is_s = vm.sm.is_str_like(vt)
  p1 = if is_s: rd_u64(vm, vv) else: 0
  n1 = if is_s: rd_u64(vm, vv + 8) else: 0
  for i..ex.c:
-  it = vm.sm.ctx.ids[ex.b + i]; iv = eval_val(vm, it, NO)
+  it = vm.sm.ctx.ids[ex.b + i]; iv = eval_coerce(vm, it, bk_util.fp_rhs(vt), NO)
   if vm.flow != FL_NONE: return 0
   if is_s { p2 = rd_u64(vm, iv); n2 = rd_u64(vm, iv + 8); if str_eq_g(vm, p1, n1, p2, n2): return 1 }
+  elif vt == T_F64 { if eval_bin_op(vm, BO_EQ, vv, iv, vt) != 0: return 1 }
   elif vv == iv: return 1
  0
 
@@ -328,7 +328,7 @@ _eval_slice(vm *Vm, ex Expr, ty, dst uint) uint:
  if esz > 0 && lo > (0xffffffffffffffff / esz) { interp_rt.trap(vm, TRAP_MEM); return 0 }
  wr_u64(vm, d, base + lo * esz); wr_u64(vm, d + 8, hi - lo); d
 
-_eval_catch(vm *Vm, ex Expr, ei ExprInfo, dst uint) uint:
+_eval_catch(vm *Vm, eid uint, ex Expr, ei ExprInfo, dst uint) uint:
  ii = vm.sm.einfo[ex.a]; if !ii.fallible: return eval_val(vm, ex.a, dst)
  rty = ii.ty; sc = is_scalar(vm.sm, rty)
  vs = if rty == T_VOID: NO elif !sc && dst != NO: dst else: sp_alloc(vm, vm.sm.ty_size(rty), vm.sm.ty_align(rty))
@@ -343,7 +343,7 @@ _eval_catch(vm *Vm, ex Expr, ei ExprInfo, dst uint) uint:
    if ca.is_wild || pool.fnv1a_32(ca.tag) == etag { interp.exec_block_val(vm, ca.b_s, ca.b_n, avs, arty); caught = true; break }
   if !caught:
    if (ex.flag && vm.cur_fn != NO && vm.sm.fns[vm.cur_fn].fallible) || (ei.fallible && !ex.flag):
-    vm.flow = FL_FAIL; vm.err_tag = etag
+    vm.flow = FL_FAIL; vm.err_tag = etag; if vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }
    else: interp_rt.trap(vm, TRAP_UNHANDLED)
  if vm.flow != FL_NONE || rty == T_VOID: return 0
  if sc: rd_scalar(vm, vs, rty) else: vs
@@ -382,7 +382,7 @@ _dispatch_fn(vm *Vm, eid, fid, self_v uint, ex Expr, ei ExprInfo, use_ord bool, 
  apply_expr_acts(vm, eid)
  interp.call_fn(vm, fid, self_v, ab, f.par_n, sr)
  vm.astack.len = ab
- if vm.flow != FL_NONE { vm.sp = msp; return 0 }
+ if vm.flow != FL_NONE { if vm.flow == FL_FAIL && vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }; vm.sp = msp; return 0 }
  if hs && dst == NO: return sr
  vm.sp = msp
  if hs: sr else: vm.ret_val
@@ -449,7 +449,7 @@ _eval_call(vm *Vm, eid uint, ex Expr, dst uint) uint:
    vf = vm.sm.vfields[v.f_s + vm.sm.arg_slot(ei.ord_s, ei.ord_n, i)]; eval_into(vm, vm.sm.ctx.cargs[ex.d + i].val, vf.ty, ts + vf.off)
    if vm.flow != FL_NONE: break
   if vm.clean.len != cb: interp.finish_args(vm, cb)
-  if vm.flow != FL_NONE { vm.sp = msp; return 0 }
+  if vm.flow != FL_NONE { if vm.flow == FL_FAIL && vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }; vm.sp = msp; return 0 }
   mem_copy(vm, d, ts, en.size); vm.sp = msp; apply_expr_acts(vm, eid); return d
  is_cl = ci.ty != NO && vm.sm.tys[ci.ty].kind == K_CLOSURE
  fv = eval_val(vm, ex.a, NO); if vm.flow != FL_NONE: return 0

@@ -44,7 +44,6 @@ _check_idx(sp *Pool, cur *IdxVer, seen *map.StrMap, err *str) bool uses alloc:
  true
 
 struct _ArrIter: text, hdr, dup_key str, strict, active bool, i uint, keys map.StrMap
-_ArrIter.close() uses alloc: keys.close()
 
 // Steps a TOML `[[hdr]]` stream: 0=EOF, 1=flush active section, 2=kv in (*k,*v), 3=err.
 _ArrIter.step(sp *Pool, k *str, v *str, err *str) uint uses alloc mem:
@@ -73,12 +72,12 @@ read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str)
  *has_lock = true
  text = read_text(sp, p, err)
  if (*err).len > 0: return false
- use seen = map.str_new()
- use it = _ArrIter{=text hdr="pkg" strict=true keys=map.str_new()}
+ seen = map.str_new()
+ it = _ArrIter{=text hdr="pkg" strict=true keys=map.str_new()}
  cur = _empty_pkg(); k = ""; v = ""
  while true:
   st = it.step(sp, &k, &v, err)
-  if st == 0 { cur.close(); sort_locked(out); return true }
+  if st == 0 { sort_locked(out); return true }
   if st == 3: break
   if st == 1:
    if !_check_pkg(sp, &cur, &seen, err): break
@@ -94,12 +93,11 @@ read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str)
   elif k == "deps":
    if !parse_str_arr(sp, v, &cur.deps) { *err = "lock_bad_deps"; break }
   if !vo { *err = "bad_escape"; break }
- cur.close()
  false
 
 write_lockfile(sp *Pool, root str, pkgs *Vec<LockedPkg>, err *str) bool uses io alloc mem:
  sort_locked(pkgs)
- use sb = str.buf_new()
+ sb = str.buf_new()
  sb.push("# qq.lock v1 — deterministic; do not hand-edit\n")
  for i..pkgs.len:
   p = &pkgs[i]
@@ -117,12 +115,12 @@ write_lockfile(sp *Pool, root str, pkgs *Vec<LockedPkg>, err *str) bool uses io 
  pkg_cache.write_atomic(sp, pkg_cache.join_raw(sp, root, "qq.lock"), sb.as_str(), err)
 
 parse_index(sp *Pool, text str, out *Vec<IdxVer>, err *str) bool uses alloc mem:
- use seen = map.str_new()
- use it = _ArrIter{=text hdr="version" dup_key="idx_dup_key" keys=map.str_new()}
+ seen = map.str_new()
+ it = _ArrIter{=text hdr="version" dup_key="idx_dup_key" keys=map.str_new()}
  cur = _empty_idx(); k = ""; v = ""
  while true:
   st = it.step(sp, &k, &v, err)
-  if st == 0 { cur.close(); return true }
+  if st == 0: return true
   if st == 3: break
   if st == 1:
    if !_check_idx(sp, &cur, &seen, err): break
@@ -139,7 +137,6 @@ parse_index(sp *Pool, text str, out *Vec<IdxVer>, err *str) bool uses alloc mem:
   elif k == "deps":
    if !parse_str_arr(sp, v, &cur.deps) { *err = "idx_bad_deps"; break }
   if !vo { *err = "bad_escape"; break }
- cur.close()
  false
 
 find_pkg(pkgs *Vec<LockedPkg>, name str) uint:

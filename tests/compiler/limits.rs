@@ -207,11 +207,13 @@ struct Box: item Leaf
 mut g=mk0()
 run() uses mem:
  use x=mk0()
- use y=g
+ drop_val(&g)
  z=mk0()
  drop_val(&z)
 main() uint uses mem { run(); count }
 ";
+    let moved = main.replace("drop_val(&g)", "use y=g");
+    assert_error(&format!("{owners}{moved}{chain}"), "E123");
     let (_, _, prog) = compile_src(&format!("{owners}{main}{chain}")).unwrap();
     crate::common::run_all_backends("infer_cleanup", &prog, 3, None);
 }

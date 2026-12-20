@@ -92,6 +92,46 @@ test "reader": assert(read() == 3)
     assert not err["ok"] and err["errors"][0]["code"] == "E108"
 
 
+def check_cost(run, tmp):
+    (tmp / "dep.qq").write_text("leaf() uint { pad byte[64]; pad[0] as uint }\n")
+    (tmp / "unit.qq").write_text("""import dep
+main() uint: dep.leaf() + dep.leaf()
+scratch(n uint) uses alloc:
+ for i..n:
+  trust { free(realloc(alloc(i + 1), i + 2)) }
+wrap() uses alloc: scratch(3)
+rec(n uint) uint: if n == 0: 0 else: rec(n - 1)
+apply(f fn(uint) uint) uint: (f)(1)
+via() uint: apply(rec)
+invoke(cb Fn(uint) uint uses alloc) uint uses alloc: cb(1)
+closure() uint uses alloc: invoke(|x| { trust { free(alloc(x)) }; x })
+id<T>(x T) T: x
+test "generic": assert(id<uint>(2) == 2 && id<str>("s") == "s")
+""")
+
+    def rows(*files):
+        data = json.loads(run("cost", "--json", *files, cwd=tmp))
+        assert data["ok"]
+        return {r["name"]: r for r in data["functions"]}
+
+    unit = rows("unit.qq")
+    assert "dep.leaf" not in unit and {"unit.id<str>", "unit.id<uint>", "generic"} <= unit.keys()
+    leaf = rows("unit.qq", "dep.qq")["dep.leaf"]
+    limit = unit["unit.main"]["stack_est_bytes"]
+    assert limit == unit["unit.main"]["frame_est_bytes"] + leaf["frame_est_bytes"]
+    run("check", "--stack-limit", str(limit), "unit.qq", cwd=tmp)
+    run("check", "--stack-limit", str(limit - 1), "unit.qq", cwd=tmp, code=1)
+    assert all(unit["unit." + name]["stack_est_bytes"] is None for name in ("rec", "apply", "via"))
+    assert unit["unit.apply"]["has_indirect_call"] and not unit["unit.via"]["has_indirect_call"]
+    assert unit["unit.scratch"]["alloc_sites"] == unit["unit.scratch"]["realloc_sites"] == 1
+    assert unit["unit.wrap"]["alloc_sites"] == 0 and "alloc" in unit["unit.wrap"]["inferred_effects"]
+    callback, = (r for r in unit.values() if r["kind"] == "lambda")
+    assert callback["alloc_sites"] == 1 and unit["unit.closure"]["alloc_sites"] == 0
+    (tmp / "broken.qq").write_text("f(): missing()\n")
+    err = json.loads(run("cost", "--json", "broken.qq", cwd=tmp, code=1))
+    assert not err["ok"] and err["errors"][0]["code"] == "E108"
+
+
 def check(qq, tmp):
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
     cli = build(qq, tmp, env)
@@ -103,12 +143,13 @@ def check(qq, tmp):
         return r.stdout
 
     check_impact(run, tmp)
+    check_cost(run, tmp)
     hello = "examples/hello.qq"
     for cmd in ("c", "sigs", "m", "map --json --dead", "doc", "v", "safety --json", "x main", "run -t interp"):
         run(*cmd.split(), hello)
     for target in ("aarch64", "x64-linux", "wasm32", "c11"):
         run("build", "-t", target, "-o", tmp / "out", hello)
-    run("serve", hello, stdin="c\nsafety\ns\nx main\n" * 3)
+    run("serve", hello, stdin="c\nsafety\ncost\ns\nx main\nimpact main\nimpact unknown\n" * 3)
     run("c", "--dead", ENTRY)
     bad = tmp / "bad.qq"
     for src in ("main(\n", "main(): bad\n"):

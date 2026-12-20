@@ -3,6 +3,16 @@
 import ast.*; import drop_plan.*; import safety_state.*; import safety_util.*; import tys.*
 LV_LIVE = 1 as byte; LV_DEAD = 2 as byte; LV_BOTH = 3 as byte
 AK_EXPR = 0 as byte; AK_STMT = 1 as byte; AK_IF = 2 as byte; AK_ELIF = 3 as byte; AK_MATCH = 4 as byte
+DEST_READ = 0 as byte; DEST_MOVE = 1 as byte; DEST_RET = 2 as byte; DEST_STMT = 3 as byte; DEST_DISC = 4 as byte
+
+dest_takes(d byte) bool: d == DEST_MOVE || d == DEST_RET || d == DEST_DISC
+dest_discards(d byte) bool: d == DEST_STMT || d == DEST_DISC
+dest_nested(d byte) byte: if d == DEST_RET: DEST_MOVE else: d
+dest_value(d byte) byte: if dest_takes(d): DEST_MOVE else: DEST_READ
+
+produces_owner(sm *Sema, id uint) bool:
+ k = sm.ctx.exprs[id].kind
+ k == EK_CALL || k == EK_ARRAY || k == EK_STRUCT || k == EK_FSTR || sm.einfo[id].rk == RK_ENUM_VAL
 
 struct MustCtx: sm *Sema, sum *safety_sum.SafetySum, direct, d_stk Vec<uint>, cur, exits, dmask uint, div bool
 
@@ -225,13 +235,19 @@ end_late(sc *SCtx, eid, pm, cm uint, st *State) uses alloc mem:
  for i in pm..lc.pend_vid.len { v = lc.pend_vid[i]; if v < st.live.len { st.live[v] = LV_DEAD }; _add_act(lc, AK_EXPR, eid, v, ACT_DISARM) }
  lc.pend_vid.len = pm; sc.cleanups.len = cm
 
-note_pending(sc *SCtx, eid uint, in_trust bool) uses alloc mem:
+note_temp(sc *SCtx, eid uint, in_trust, is_discard bool) uses alloc mem:
  lc = &sc.dl
  if lc.fid == NO || lc.pend_seen.has(eid): return
  ex = sc.sm.ctx.exprs[eid]; ty = sc.sm.einfo[eid].ty
  if ty == NO || ty == T_ERR: return
  lc.pend_seen.set(eid, 1); lc.active = true
- lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col in_trust=in_trust})
+ lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col in_trust=in_trust is_discard=is_discard})
+
+note_no_skip(sc *SCtx, eid uint) uses alloc mem:
+ lc = &sc.dl
+ if lc.fid == NO || eid == NO || lc.pend_seen.has(eid): return
+ lc.pend_seen.set(eid, 1); lc.active = true
+ lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=NO fi=0 ln=0 col=0 in_trust=false is_discard=false})
 
 on_close_vid(sc *SCtx, cid, vid uint, path str, st *State) uses alloc mem:
  lc = &sc.dl
@@ -338,7 +354,7 @@ on_try_exit(sc *SCtx, st *State) uses alloc mem io:
  i = sc.cleanups.len
  while i > sc.defer_base:
   i--; it = sc.cleanups[i]
-  if it.kind == CK_PENDING { note_pending(sc, it.cid, it.in_trust); continue }
+  if it.kind == CK_PENDING { note_temp(sc, it.cid, it.in_trust, false); continue }
   if it.kind != CK_IMP || !sc.dl.active: continue
   v = it.bind_vid
   if v < st.live.len && v < sc.dl.nloc && sc.dl.elig[v] != 0 && st.live[v] != 0:

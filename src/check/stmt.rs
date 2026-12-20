@@ -65,7 +65,7 @@ impl Checker<'_> {
 
         let before = self.diags.items.len();
         ctx.in_inf_ret_tail = ret_inferred;
-        let tail_ty = self.check_block(arena, ctx, &body, (!ret_inferred).then_some(old_ret));
+        let tail_ty = self.check_block(arena, ctx, &body, (!ret_inferred && old_ret != self.types.void).then_some(old_ret));
         ctx.in_inf_ret_tail = false;
         if ret_inferred {
             if !report && !ctx.value_return && tail_ty == self.types.void { self.callbacks.observe_tail(fi, arena, &body); }
@@ -78,11 +78,15 @@ impl Checker<'_> {
             self.check_tail_compat(arena, ctx, &body, tail_ty, old_ret, arena.get_stmt(last).1);
         }
         let ret = self.fns[fi].ret;
-        // A value-producing partial match may use its type's zero default.
+        // Infer before diagnosing an empty return, even if it precedes the first value.
+        if let Some(span) = ctx.empty_return && ret != self.types.void && ret != self.types.error && self.diags.items.len() == before {
+            self.diags.error("E116", span, format!("missing return value of type '{}'", self.types.display(ret)));
+        }
+        // A partial match may default to zero only if that will not fabricate an owner.
         // A void tail must always transfer control instead of falling through.
         if report && ret != self.types.void && ret != self.types.error && self.diags.items.len() == before
-            && (tail_ty == self.types.void || self.check_nonnull_ty(ret))
-            && !self.block_exits(arena, &body, tail_ty != self.types.void) {
+            && !self.block_exits(arena, &body, tail_ty != self.types.void)
+            && (tail_ty == self.types.void || self.check_nonnull_ty(ret) || self.zero_closes(ret, &mut Vec::new())) {
             let name = self.fns[fi].display_name(&self.types);
             self.diags.error("E116", sig_span, format!("function '{name}' must return a value on all paths"));
         }
@@ -360,7 +364,7 @@ impl Checker<'_> {
         let rhs_exp = if is_ptr_addsub { self.types.u64_ } else if op == AssignOp::QQ { self.types.unwrap_opt(tt).unwrap_or(tt) } else { tt };
         let vt = self.check_expr(arena, ctx, value, Some(rhs_exp));
         if matches!(op, AssignOp::Shl | AssignOp::Shr) || is_ptr_addsub {
-            if ctx.report && vt != self.types.error && !self.types.is_int(vt) {
+            if ctx.report && !self.types.is_float(tt) && vt != self.types.error && !self.types.is_int(vt) {
                 let msg = if is_ptr_addsub { "pointer offset must be an integer, got '{}'" } else { "shift count must be an integer, got '{}'" };
                 self.diags.error("E116", span, msg.replace("{}", &self.types.display(vt)));
             }
@@ -378,15 +382,23 @@ impl Checker<'_> {
             Some(v) => {
                 let vt = self.check_expr(arena, ctx, v, (!ret_inferred).then_some(ret));
                 if ret_inferred {
+                    if ctx.report && vt == self.types.void && !self.expr_exits(arena, v, false) { ctx.empty_return.get_or_insert(span); }
                     if vt != self.types.error { self.merge_inferred_ret_expr(ctx, vt, Some(v), span); }
                 } else {
                     self.check_compat_expr(ctx, v, vt, ret, span);
                 }
             }
-            None if !ret_inferred && ret != self.types.void && ret != self.types.error && ctx.report => {
+            None if ret_inferred && ctx.report => { ctx.empty_return.get_or_insert(span); }
+            None if ret != self.types.void && ret != self.types.error && ctx.report => {
                 self.diags.error("E116", span, format!("missing return value of type '{}'", self.types.display(ret)));
             }
             None => {}
+        }
+    }
+
+    pub(super) fn check_value_block(&mut self, arena: &Arena, id: ExprId, ty: TyId) {
+        if !self.expr_exits(arena, id, true) && self.zero_closes(ty, &mut Vec::new()) {
+            self.diags.error("E116", arena.get_expr(id).1, "owning expression must yield a value on all paths");
         }
     }
 

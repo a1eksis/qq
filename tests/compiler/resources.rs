@@ -45,7 +45,7 @@ fn foreign_fields() {
     dir.rejects("vl", "import std/vec\nf(v *vec.Vec<uint>): v.len = 100\n", "E105");
     dir.rejects("vc", "import std/vec\nf(v *vec.Vec<uint>): v.cap = 100\n", "E105");
     dir.rejects("va", "import std/vec\nf(v *vec.Vec<uint>): _ = &v.len\n", "E105");
-    dir.rejects("vt", "import std/vec\nf(): _ = vec.Vec<uint>{len=100}\n", "E105");
+    dir.rejects("vt", "import std/vec\nf() uses alloc: _ = vec.Vec<uint>{len=100}\n", "E105");
     dir.rejects("bl", "import std/str\nstruct W: buf str.Buf\nf(w *W): w.buf.len = 8\n", "E105");
     dir.rejects("ml", "import std/sync\nf(): _ = sync.Mutex{h=1}\n", "E105");
     dir.rejects("mw", "import std/sync\nf(m *sync.Mutex): m.h = 1\n", "E105");
@@ -53,7 +53,7 @@ fn foreign_fields() {
     dir.rejects("me", "import std/sync\nf(): _ = sync.Mutex{}\n", "E105");
     dir.accepts(
         "ok",
-        "import std/vec\nimport std/str\nf(v *vec.Vec<uint>) uint:\n _ = vec.Vec<uint>{}\n _ = str.Buf{}\n v.len\n",
+        "import std/vec\nimport std/str\nf(v *vec.Vec<uint>) uint uses alloc:\n _ = vec.Vec<uint>{}\n _ = str.Buf{}\n v.len\n",
     );
 }
 
@@ -372,7 +372,7 @@ fn handle_fields_and_methods() {
         ("fs_mut.qq", "import std/fs\nf(x *fs.File): x.fd = 4\n"),
         ("fs_emp.qq", "import std/fs\nf(): _ = fs.File{}\n"),
         ("fs_un.qq", "import std/fs\nf(): x fs.File\n"),
-        ("fs_dl_lit.qq", "import std/fs\nimport std/vec\nf(): _ = fs.DirList{raw=\"a\" names=vec.new<str>()}\n"),
+        ("fs_dl_lit.qq", "import std/fs\nimport std/vec\nf() uses alloc: _ = fs.DirList{raw=\"a\" names=vec.new<str>()}\n"),
         ("fs_dl_mut.qq", "import std/fs\nf(d *fs.DirList): d.raw = \"b\"\n"),
         ("http_mut.qq", "import std/http\nimport std/net\nf(s *http.Server, l net.TcpListener): s.ln = l\n"),
         ("http_emp.qq", "import std/http\nf(): _ = http.Server{}\n"),
@@ -386,7 +386,7 @@ fn handle_fields_and_methods() {
         dir.rejects(name, src, "E105");
     }
     dir.accepts("once_emp_ok", "import std/sync\nf(): _ = sync.Once{}\n");
-    dir.accepts("fs_dl_emp_ok", "import std/fs\nf(): _ = fs.DirList{}\n");
+    dir.accepts("fs_dl_emp_ok", "import std/fs\nf() uses alloc: _ = fs.DirList{}\n");
 
     // Struct field / method name collision -> E116
     for (name, src) in [

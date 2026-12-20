@@ -147,8 +147,8 @@ _sort_dedup_hits(ctx const *Ctx, v *Vec<RefHit>) uses alloc:
  n=v.len
  if n<=1: return
  // Rank the distinct file paths once, then sort hits by integer coordinates.
- use order=vec.with_cap<uint>(ctx.files.len)
- use rank=vec.with_cap<uint>(ctx.files.len)
+ order=vec.with_cap<uint>(ctx.files.len)
+ rank=vec.with_cap<uint>(ctx.files.len)
  for _..ctx.files.len: rank.push(NO)
  for h in v:
   if rank[h.fi]==NO { rank[h.fi]=0; order.push(h.fi) }
@@ -162,8 +162,8 @@ _sort_dedup_hits(ctx const *Ctx, v *Vec<RefHit>) uses alloc:
 /// Collects deterministically sorted AST references to `query` without mutating `ctx`.
 collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc mem:
  qm = ""; qq = ""; qn = ""; sym.parse_query(query, &qm, &qq, &qn)
- use mods = map.str_new(); use aliases = map.str_new(); use locals = map.str_new()
- use avals = vec.new<str>(); use lvals = vec.new<str>(); use cals = vec.new<CalRef>()
+ mods = map.str_new(); aliases = map.str_new(); locals = map.str_new()
+ avals = vec.new<str>(); lvals = vec.new<str>(); cals = vec.new<CalRef>()
  w=RW{=ctx q_mod=qm q_qual=qq q_name=qn q_is_type=is_upper(qq) mods=&mods aliases=&aliases locals=&locals avals=&avals lvals=&lvals =hits cals=&cals}
  if w.q_is_type: for mi..ctx.mods.len: w.mods.set(ctx.mods[mi].name,1)
  // Parser.def_uint creates implicit types, and dotted patterns may include spaces.
@@ -198,7 +198,7 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
  _sort_dedup_hits(ctx, hits)
 
 _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_json bool, sb *Buf) uses alloc:
- fi=NO; use li=LineIdx{}
+ fi=NO; li=LineIdx{}
  shown = if limit == 0 || hits.len <= limit: hits.len else: limit
  if as_json: sb.push_byte('[')
  for i..shown:
@@ -219,10 +219,10 @@ push_jstr_u(sb *Buf, ln, col uint) uses alloc { sb.push_u64(ln); sb.push(",\"col
 _set_uniq(mp *map.StrMap, k str, v uint) uses alloc { if _ = mp.get(k): mp.set(k, NO) else: mp.set(k, v) }
 
 _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str>) uses alloc:
- use mods = map.str_new(); use qmap = map.str_new(); use bmap = map.str_new(); use mmap = map.str_new()
- use slots=vec.new<sym.DeclId>()
- use aliases = map.str_new(); use locals = map.str_new(); use avals = vec.new<str>(); use lvals = vec.new<str>()
- use hits = vec.new<RefHit>(); use cals = vec.new<CalRef>(); use seen = map.str_new(); use sb = str.buf_with_cap(128)
+ mods = map.str_new(); qmap = map.str_new(); bmap = map.str_new(); mmap = map.str_new()
+ slots=vec.new<sym.DeclId>()
+ aliases = map.str_new(); locals = map.str_new(); avals = vec.new<str>(); lvals = vec.new<str>()
+ hits = vec.new<RefHit>(); cals = vec.new<CalRef>(); seen = map.str_new(); sb = str.buf_with_cap(128)
  w=RW{=ctx mode=1 mods=&mods aliases=&aliases locals=&locals avals=&avals lvals=&lvals hits=&hits cals=&cals}
  for id in found:
   mi=id.mi; gidx=id.di; dl=ctx.decls[gidx]
@@ -234,7 +234,7 @@ _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str
   _rw_ss(&w, fd.body_s, fd.body_n, 0)
   if w.cals.len==0: continue
   if slots.len==0:
-   use names=map.str_new()
+   names=map.str_new()
    // An ambiguous query needs one shared index for all its declarations.
    if found.len==1: for c in w.cals: names.set(c.name,1)
    for cm..ctx.mods.len:
@@ -295,7 +295,7 @@ cmd_std(st, n uint) int uses io alloc mem:
   elif str.starts_with(a, "-"): return err_flag("std", a)
   elif mod_arg.len == 0: mod_arg = a
   else { io.eprintln("usage: qq std [mod] [--all] [--lines] [--json]"); return 2 }
- use sp = pool_new(); sdir = find_cli_std_dir(&sp)
+ sp = pool_new(); sdir = find_cli_std_dir(&sp)
  if sdir.len == 0 { io.eprintln("qq std: std/ directory not found (set QQ_STD)"); return 1 }
  if mod_arg.len > 0:
   sub = mod_arg
@@ -305,22 +305,22 @@ cmd_std(st, n uint) int uses io alloc mem:
   fp = join2(&sp, pkg_cache.join_raw(&sp, sdir, sub), ".qq")
   if fs.path_kind(fp) != fs.PK_FILE { io.eprint("qq std: module not found: "); io.eprintln(mod_arg); return 1 }
   ctx = ctx_new(); defer close_ctx_srcs(&ctx)
-  use fv = vec.with_cap<str>(1); fv.push(fp)
+  fv = vec.with_cap<str>(1); fv.push(fp)
   if !parse_files_only(&ctx, &fv): return 1
   io.print(doc.format_sigs_ast(&ctx, SigsOpts{no_deps=true no_std=false layout=false lines=true json=as_json only_pub=!show_all root_mod=sub}))
   return 0
  dl = fs.list_dir(sdir) !_:
   io.eprintln("qq std: cannot read std/"); return 1
- use names = vec.new<str>()
+ names = vec.new<str>()
  for i..dl.names.len { nm = dl.names[i]; if nm.len > 3 && str.ends_with(nm, ".qq"): names.push(sp.dup(nm)) }
- dl.close(); sort_strs(&names); use sb = str.buf_with_cap(names.len * 80 + 16); cnt = 0
+ dl.close(); sort_strs(&names); sb = str.buf_with_cap(names.len * 80 + 16); cnt = 0
  if as_json: sb.push_byte('[')
  for i..names.len:
   nm = names[i]; stem = nm[0..nm.len - 3]; fp = pkg_cache.join_raw(&sp, sdir, nm)
   if fs.path_kind(fp) != fs.PK_FILE: continue
   rok = true; src = fs.read_all(fp) !_ { rok = false; "" }
   if !rok: continue
-  use li = build_lines(src); loc = li.nlines; mdoc = if loc > 0: doc.strip_doc(get_line(src, &li, 1)) else: ""
+  li = build_lines(src); loc = li.nlines; mdoc = if loc > 0: doc.strip_doc(get_line(src, &li, 1)) else: ""
   ctx = ctx_new(); ctx.silent = true; fi = ctx.files.len; ctx.files.push(File{path=fp =src})
   toks=lex.lex_vec(&ctx,fi,src); mid = prs.parse_module(&ctx, stem, fi, toks)
   nt = 0; nf = 0; doc.count_pub_ast(&ctx, mid, &nt, &nf)
@@ -338,7 +338,7 @@ cmd_std(st, n uint) int uses io alloc mem:
 /// Shared arguments for direct references and transitive impact.
 cmd_refs(st, n uint, cmd str) int uses io alloc mem:
  transitive = cmd == "impact"; tests = false
- cnt_only = false; as_json = false; query = ""; use files = vec.new<str>()
+ cnt_only = false; as_json = false; query = ""; files = vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if a == "--count": cnt_only = true
@@ -348,18 +348,18 @@ cmd_refs(st, n uint, cmd str) int uses io alloc mem:
   elif query.len == 0: query = a
   else: files.push(a)
  if query.len == 0 { io.eprintln(if transitive: "usage: qq impact <Name> [--tests] [--count] [--json] [files...]" else: "usage: qq refs <Name> [--count] [--json] [files...]"); return 2 }
- use fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
+ fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
  ctx.quiet = transitive && as_json
  lrc = _load_cli(&fsp, &files, &ctx)
  if transitive:
   if lrc == 0: lrc = impact.run(&ctx, query, cnt_only, as_json, tests)
   if as_json && ctx.errs > 0:
-   use out = str.buf_new()
+   out = str.buf_new()
    autofix.check_json(&ctx, true, 0, "", "", &out); io.print(out.as_str())
   return lrc
  if lrc != 0: return lrc
- use hits = vec.new<RefHit>(); use wsp = pool_new(); collect_refs(&wsp, &ctx, query, &hits)
- use sb = str.buf_with_cap(hits.len * 48 + 32)
+ hits = vec.new<RefHit>(); wsp = pool_new(); collect_refs(&wsp, &ctx, query, &hits)
+ sb = str.buf_with_cap(hits.len * 48 + 32)
  if cnt_only { sb.push_u64(hits.len); sb.push_byte('\n') }
  else { _render_refs(&ctx, &hits, 0, 0, as_json, &sb); if as_json: sb.push_byte('\n') }
  io.print(sb.as_str())
@@ -367,7 +367,7 @@ cmd_refs(st, n uint, cmd str) int uses io alloc mem:
 
 // A dense one-line body may exceed the entire budget. Render its declaration from the AST.
 _outline(ctx *Ctx, id sym.DeclId, query str, room uint, sb *Buf) uses alloc:
- use sig = str.buf_new(); use loc = str.buf_new()
+ sig = str.buf_new(); loc = str.buf_new()
  m=ctx.mods[id.mi]; dl=ctx.decls[id.di]
  if dl.kind == DK_FN: doc.fmt_ast_fn_to(ctx, ctx.fndecls[dl.a], &sig)
  else: _ = doc.fmt_ast_decl_to(ctx, dl, false, &sig)
@@ -383,7 +383,7 @@ _outline(ctx *Ctx, id sym.DeclId, query str, room uint, sb *Buf) uses alloc:
 
 /// `qq context <Name> [--dense] [--limit N|--all] [-b N|--json] [files...]`
 cmd_context(st,n uint,dense bool) int uses io alloc mem:
- as_json = false; show_all = false; limit = 25; budget = 0; query = ""; use files = vec.new<str>(); i = st
+ as_json = false; show_all = false; limit = 25; budget = 0; query = ""; files = vec.new<str>(); i = st
  while i < n:
   a = os.argv(i)
   if a == "--dense": dense = true
@@ -403,26 +403,26 @@ cmd_context(st,n uint,dense bool) int uses io alloc mem:
   i++
  if budget > 0 && as_json { io.eprintln("qq context: --bytes cannot be combined with --json"); return 2 }
  if query.len == 0 { io.eprintln("usage: qq context <Name> [--dense] [--limit N|--all] [-b N|--json] [files...]"); return 2 }
- use fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
+ fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
  lrc = _load_cli(&fsp, &files, &ctx)
  if lrc != 0: return lrc
- use sb=str.buf_new()
+ sb=str.buf_new()
  if !format_context(&ctx,query,dense,as_json,if show_all: 0 else: limit,budget,&sb):
   return query_error(query, "not found", as_json)
  io.print(sb.as_str())
  0
 
 format_context(ctx *Ctx,query str,dense,as_json bool,lim,budget uint,sb *Buf) bool uses alloc mem:
- use found=vec.new<sym.DeclId>()
- use body=sym.select_sym(ctx,query,dense,as_json,budget,&found)
+ found=vec.new<sym.DeclId>()
+ body=sym.select_sym(ctx,query,dense,as_json,budget,&found)
  sout=body.as_str()
  if sout.len==0: return false
  if budget>0 && sout.len>budget-4:
   _outline(ctx,found[0],query,budget-4,sb)
   sb.push("...\n")
   return true
- use csp=pool_new()
- use cals=vec.new<str>(); _collect_callees(&csp,ctx,&found,&cals)
+ csp=pool_new()
+ cals=vec.new<str>(); _collect_callees(&csp,ctx,&found,&cals)
  sb.reserve(if budget>0: sout.len+64 else: sout.len+cals.len*48+64)
  cal_head=0
  if as_json:
@@ -435,7 +435,7 @@ format_context(ctx *Ctx,query str,dense,as_json bool,lim,budget uint,sb *Buf) bo
    for ci..cals.len:
     if budget > 0 && sb.len > budget: break
     sb.push(cals[ci]); sb.push_byte('\n')
- use hits=vec.new<RefHit>(); use hsp=pool_new()
+ hits=vec.new<RefHit>(); hsp=pool_new()
  // If even an empty references header would be cut, its contents cannot affect output.
  if budget==0 || sb.len+"// refs (0)\n".len<=budget: collect_refs(&hsp,ctx,query,&hits)
  if as_json:
@@ -467,6 +467,7 @@ cmd_help(cmd str) int uses io:
  elif cmd in "context","x": _h("usage: qq context <Name> [--dense] [--limit N|--all] [-b N|--bytes N|--json] [files...]   x=--dense", "Definition, callees, refs. -b caps UTF-8 bytes (min 4), an upper bound on byte-level BPE tokens. ... marks omissions.", "qq x Pool.alloc_bytes -b 800 src/main.qq")
  elif cmd in "map","m": _h("usage: qq map [--summary] [--no-edges] [--no-std] [--dead] [--no-verify] [-m M] [--lines] [--json] [--timings] [files...]   m=--summary", "Emit whole-repo module symbol, effect, and dependency map (--no-std omits std/* nodes and edges).", "qq map --summary --no-std src/main.qq")
  elif cmd in "verify","v": _h("usage: qq verify [--brief] [--no-tests] [--smt-dir dir] [--json] [--timings] [files...]   v=--brief", "Verify req/ens contracts and bounds/division obligations.", "qq verify --brief examples/contracts.qq")
+ elif cmd=="cost": _h("usage: qq cost [--json] [files...]", "Counts direct alloc/realloc sites per input function. Stack omits startup and externs. Unknown on recursion or indirect calls.", "qq cost --json std/vec")
  elif cmd=="safety":
   _h("usage: qq safety [--json] [files...]", "Count trust blocks, typed memory operations and verification outcomes across all loaded modules.\nUnchecked = mem calls + raw pointer operations + mem casts + global accesses, including instantiated generics. E131 indicates a possible leak. Unknown or assumed obligations can remain on success.", "qq safety --json src/main.qq")
  elif cmd == "audit":
@@ -474,7 +475,7 @@ cmd_help(cmd str) int uses io:
  elif cmd == "doc": _h("usage: qq doc [--no-deps] [--no-std] [-o out.md] [files...]", "Generate Markdown API documentation (--no-deps documents only target file(s); supports std/<mod>).", "qq doc --no-deps std/crypto > crypto.md")
  elif cmd == "fmt": _h("usage: qq fmt [--canon|--pretty|--dense] [--check|-w] [files...]", "Format qq source files in canonical, pretty, or dense style.", "qq fmt --check src/main.qq")
  elif cmd == "init": _h("usage: qq init <name>", "Scaffold a new qq project with qq.toml and src/main.qq.", "qq init myapp")
- elif cmd == "serve": _h("usage: qq serve [files...]", "One stdin line per request: c | safety | s | x Name [-b N]. One JSON reply per line. EOF closes the session.", "printf 'c\\ns\\nx main -b 512\\n' | qq serve src/main.qq")
+ elif cmd == "serve": _h("usage: qq serve [files...]", "One stdin line per request: c | safety | cost | s | x Name [-b N] | impact Name [--tests] [--count]. One JSON reply per line. EOF closes the session.", "printf 'c\\ns\\nx main -b 512\\n' | qq serve src/main.qq")
  elif cmd == "lsp": _h("usage: qq lsp", "Run the qq Language Server Protocol server over stdio.", "qq lsp")
  elif cmd == "help": _h("usage: qq help [cmd]", "Show overall usage or concise help for a single subcommand.", "qq help context")
  elif cmd == "version": _h("usage: qq version", "Print the qq compiler version.", "qq version")

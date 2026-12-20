@@ -276,7 +276,7 @@ impl Checker<'_> {
         })
     }
 
-    fn expr_exits(&self, arena: &Arena, id: ExprId, value: bool) -> bool {
+    pub(super) fn expr_exits(&self, arena: &Arena, id: ExprId, value: bool) -> bool {
         match arena.get_expr(id).0 {
             Expr::IfExpr { then_body, elifs, else_body, .. } => {
                 !else_body.is_empty() && self.block_exits(arena, then_body, value)

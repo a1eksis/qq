@@ -6,6 +6,10 @@ struct OptU: ok bool, v uint
 struct BrFix: idx, cc, reg uint
 struct IdxRef: ok bool, br, ir uint
 
+// Register liveness and scratch allocation must agree with call emission.
+inline_args_ok(sm *tys.Sema, fid, n uint) bool:
+ n == sm.fns[fid].par_n && (n <= 1 || sm.drops.pend_map.len == 0) && !drop_plan.fn_has_drops(sm, fid)
+
 const_u64(sm *tys.Sema, eid uint) OptU:
  et = sm.einfo[eid].ty; tk = sm.tys[et].kind
  if tk != tys.K_INT && tk != tys.K_BOOL: return OptU{}
@@ -110,7 +114,7 @@ is_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
   ea = sm.ctx.exprs[id].a; crk = sm.einfo[ea].rk; cr1 = sm.einfo[ea].r1; iv = sm.ctx.exprs[id].ival; ed = sm.ctx.exprs[id].d
   if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || cr1 == tys.BI_UMULH || (cr1 >= tys.BI_AT_LOAD && cr1 <= tys.BI_AT_CAS)) { for i..iv { if !is_call_free(sm, cur_fn, sm.ctx.cargs[ed + i].val): return false }; return true }
   if crk != tys.RK_FN && crk != tys.RK_METHOD: return false
-  if !a64_inl.can_inline_fn(sm, cur_fn, cr1, crk == tys.RK_METHOD, false): return false
+  if !inline_args_ok(sm, cr1, iv) || !a64_inl.can_inline_fn(sm, cur_fn, cr1, crk == tys.RK_METHOD, false): return false
   if crk == tys.RK_METHOD && sm.einfo[ea].r2 == 0:
    base = sm.ctx.exprs[ea].a
    if sm.is_ptr(sm.einfo[base].ty) && !is_call_free(sm, cur_fn, base): return false
@@ -192,7 +196,7 @@ try_bin_opt(g *AGen, op, lhs, rhs, cty uint) bool uses alloc mem:
    dbl = ct.a == 64
    me = g.sm.ctx.exprs[lhs]; ae = rhs
    if me.kind != EK_BINARY || me.a != BO_MUL { me = g.sm.ctx.exprs[rhs]; ae = lhs }
-   if me.kind == EK_BINARY && me.a == BO_MUL:
+   if me.kind == EK_BINARY && me.a == BO_MUL && g.sm.einfo[me.b].ty == cty && g.sm.einfo[me.c].ty == cty:
     ar = pinned_of(g, ae)
     if ar != 0 && pinned_of(g, me.b) != 0 && pinned_of(g, me.c) != 0:
      g.a.fmov_to(dbl, 1, pinned_of(g, me.b)); g.a.fmov_to(dbl, 2, pinned_of(g, me.c))
@@ -268,9 +272,7 @@ emit_br_if(g *AGen, cond uint, on_true bool) BrFix uses alloc mem:
    cty = g.sm.unify(lt, rt); ct = g.sm.tys[cty]
    if ct.kind == tys.K_FLOAT:
     dbl = ct.a == 64
-    a64_expr.emit_val(g, ex.b, 0)
-    ls = alloc_tmp(g, 8, 8); st64_fp(g, 0, ls)
-    a64_expr.emit_val(g, ex.c, 0); g.a.mov_reg(1, 0); ld64_fp(g, 0, ls)
+    a64_inl.emit_fp_pair(g, ex, cty)
     g.a.fmov_to(dbl, 0, 0); g.a.fmov_to(dbl, 1, 1); g.a.fcmp(dbl, 0, 1)
     cc = fp_cc(ex.a)
     if !on_true: cc ^= 1

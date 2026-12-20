@@ -70,18 +70,32 @@ fn mod_name_of(path: &Path) -> String {
 }
 
 pub fn load_and_check(files: &[PathBuf]) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
-    load_inner(files, CheckOpts::default(), None, None, &[])
+    load_inner(files, CheckOpts::default(), None, None, &[], false)
 }
 
 pub fn load_and_check_opts_std(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
-    load_inner(files, opts, trusted_std, None, &[])
+    load_inner(files, opts, trusted_std, None, &[], false)
 }
 
-pub(super) fn load_and_check_timed(files: &[PathBuf], opts: CheckOpts, timings: Option<&mut Timings>, edits: &[super::fix::Edit]) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
-    load_inner(files, opts, None, timings, edits)
+pub(super) fn load_and_check_timed(files: &[PathBuf], opts: CheckOpts, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+    load_inner(files, opts, None, timings, edits, json)
 }
 
-fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, timings: Option<&mut Timings>, edits: &[super::fix::Edit]) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+// Invocation and input failures have no source span.
+pub(super) fn input_error(sm: &mut SourceMap, diags: &mut DiagBag, msg: impl Into<String>) {
+    let file = sm.add("<input>", None, String::new());
+    diags.error("E001", crate::span::Span::new(file, 0, 0), msg);
+}
+
+fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+    let fail = |mut sm: SourceMap, mut diags: DiagBag, msg: String| {
+        if json {
+            input_error(&mut sm, &mut diags, msg);
+        } else {
+            eprintln!("{msg}");
+        }
+        (sm, diags)
+    };
     let mut sm = SourceMap::new();
     let mut diags = DiagBag::default();
     let mut arena = Arena::default();
@@ -92,8 +106,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     for path in files {
         // Explicit roots follow the same regular-file rule as imports.
         if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
-            eprintln!("qqc: expected a regular file: {}", path.display());
-            return Err((sm, diags));
+            return Err(fail(sm, diags, format!("qqc: expected a regular file: {}", path.display())));
         }
         queue.push_back(path.clone());
     }
@@ -107,7 +120,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         .unwrap_or_else(|| PathBuf::from("."));
     let manifest = match Manifest::discover(&first_dir) {
         Ok(m) => m,
-        Err(e) => { eprintln!("qq: {e}"); return Err((sm, diags)); }
+        Err(e) => return Err(fail(sm, diags, format!("qq: {e}"))),
     };
     let root_canon = manifest.as_ref().and_then(|m| fs::canonicalize(&m.root).ok());
     let trusted_dir = trusted_std.map(Path::to_path_buf).or_else(super::project::find_trusted_std_dir);
@@ -185,10 +198,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         let staged = edits.iter().find(|e| e.path == path);
         let src = match staged.map_or_else(|| fs::read_to_string(&path), |e| Ok(e.after.clone())) {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!("qqc: cannot read {}: {e}", path.display());
-                return Err((sm, diags));
-            }
+            Err(e) => return Err(fail(sm, diags, format!("qqc: cannot read {}: {e}", path.display()))),
         };
 
         let fid = sm.add(path.display().to_string(), Some(path.clone()), src);
@@ -215,14 +225,10 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
                         && !imp.path.starts_with("std/")
                         && let Err(e) = ensure_no_locked_import(&mf.root)
                     {
-                        eprintln!("qqc: {e}");
-                        return Err((sm, diags));
+                        return Err(fail(sm, diags, format!("qqc: {e}")));
                     }
                 }
-                Err(e) => {
-                    eprintln!("qqc: import error for '{}': {e}", imp.path);
-                    return Err((sm, diags));
-                }
+                Err(e) => return Err(fail(sm, diags, format!("qqc: import error for '{}': {e}", imp.path))),
             }
         }
 
@@ -310,7 +316,7 @@ pub struct CompileOpts {
 }
 
 pub fn compile_mir(files: &[PathBuf], co: CompileOpts, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram), i32> {
-    match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit }, timings.as_deref_mut(), &[]) {
+    match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit }, timings.as_deref_mut(), &[], false) {
         Ok((sm, checked, diags)) => {
             if !diags.items.is_empty() { eprint!("{}", diags.render_human(&sm)); }
             let tl = Instant::now();

@@ -73,7 +73,9 @@ def check(qq, seed, cwd):
     assert report(OWNER)["possible_leaks"] == 0
     assert not run("c", "--warn-leaks", "--json").get("warnings")
     discarded = OWNER.replace("x=Handle", "_=Handle")
-    d = report(discarded)
+    assert report(discarded)["possible_leaks"] == 0
+    projected = discarded.replace("Handle{1}", "Handle{1}.n")
+    d = report(projected)
     assert d["possible_leaks"] == 1
     warn, = d["warnings"]
     assert (warn["code"], warn["file"], warn["line"], warn["col"]) == ("E131", "main.qq", 4, 4)
@@ -90,6 +92,9 @@ def check(qq, seed, cwd):
     d = report('f() uses alloc:\n use b=str.buf_new()\n s=b.as_str()\n b.push("abc")\n _=s.len\n', 1)
     assert d["ownership_errors"] == 1 and d["errors"][0]["code"] == "E130", d
     assert d["errors"][0]["mutation"] == {"file": "main.qq", "line": 4, "col": 2}
+    if seed:
+        seed_err, = run("check", "--json", exe=seed, code=1)["errors"]
+        assert seed_err["code"] == "E130" and seed_err["mutation"] == d["errors"][0]["mutation"]
     main.write_text("f() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n p=v.at(0) else return\n v.push(2)\n v.push(3)\n _=*p\n")
     err, = run("c", "--json", code=1)["errors"]
     assert (err["code"], err["line"], err["col"]) == ("E130", 7, 5), err
@@ -114,6 +119,8 @@ def check(qq, seed, cwd):
         dep.write_text("value() uint: 1\n" + OWNER)
         assert same(query, "safety", "c", "safety")["possible_leaks"] == 0
         dep.write_text("value() uint: 1\n" + discarded)
+        assert same(query, "safety", "c", "safety")["possible_leaks"] == 0
+        dep.write_text("value() uint: 1\n" + projected)
         assert same(query, "safety", "c", "safety")["possible_leaks"] == 1
         dep.write_text("value() uint: 1\n" + OWNER + " x.close()\n x.close()\n")
         assert same(query, "safety", "c", "safety")["ownership_errors"] == 1

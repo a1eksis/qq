@@ -1,0 +1,159 @@
+"""An explicit _= consumes its result. A bare expression reads places and closes fresh owners."""
+from . import ALL_RT_INTERP_PROFILES, Case
+from .destruction import _TRACE
+from .implicit import _check, _run
+from .pending import _trials
+
+
+def _discard(label, rows, extra=""):
+    # Record 7 before lexical cleanup to distinguish immediate and scope-end closes.
+    return _trials(label, [(code + "\n record(7)", trace) for code, trace in rows], extra, "discard")
+
+
+CASES = [
+    _discard("value", [
+        ("fresh()", 1717),
+        ("_=Leaf{2}", 2727),
+        ("Leaf{1}", 1717),
+        ("_=fresh()", 1717),
+        ("_=relay(Leaf{2})", 2727),
+        ("_=Leaf{1} as Leaf", 1717),
+    ]),
+    _discard("place", [
+        ("x=Leaf{3}\n _=x", 3737),
+        ("x=Leaf{3}\n x\n record(x.n)", 373373),
+        ("x=Leaf{3}\n x as Leaf\n record(x.n)", 373373),
+        ("x=Leaf{3}\n if ok: _=x", 7337),
+        ("x=Leaf{3}\n _=if ok: x else: Leaf{2}", 27337),
+        ("x=Leaf{3}\n if ok: x else: Leaf{2}\n record(x.n)", 2373373),
+    ]),
+    _discard("branch", [
+        ("_=if ok: Leaf{1} else: Leaf{2}", 2717),
+        ("_=match ok { true: Leaf{1}, false: Leaf{2} }", 2717),
+        ("_=trust { fresh() }", 1717),
+        ("trust { fresh() }", 1717),
+        ("x=Leaf{1}\n _=trust { y=Leaf{2}; x } as Leaf", 127127),
+        ("x=if ok: Leaf{2} else: Leaf{3}\n record(x.n)", 373272),
+    ]),
+    _discard("error", [
+        ("_=maybe(ok)", 717),
+        ("_=maybe(ok)?", 817),
+        ("maybe(ok)?", 817),
+        ("_=maybe(ok) !bad: Leaf{2}", 2717),
+        ("maybe(ok) !bad: record(3)", 3717),
+        ("_=maybe(ok) !bad: record(3)", 3717),
+        ("_=maybe(ok) !bad: return", 17),
+    ]),
+    _discard("nested", [
+        ("x=Leaf{3}\n _=maybe(ok) !bad: x", 37173),
+        ("_=maybe(ok) !bad: if ok: Leaf{3} else: Leaf{2}", 2717),
+        ("_=maybe(ok) !bad: { a=Leaf{2}; Leaf{3} }", 32717),
+        ("_=maybe(ok) catch bad: maybe(true) catch bad: record(2)", 1717),
+        ("_=gate(ok) !bad: Leaf{2}", 32737),
+        ("_=pack(Leaf{1},gate(ok)?)", 318317),
+    ], "pack(x Leaf,n uint) Leaf: x\n"),
+    _discard("optional", [
+        ("_=opt(ok)", 717),
+        ("_=opt(ok) ?? Leaf{2}", 2717),
+        ("x=opt(ok)\n _=x", 717),
+        ("x=opt(ok)\n _=x ?? Leaf{2}", 2717),
+        ("_=opt(ok) else return", 17),
+        ("x=Leaf{3}\n opt(ok) ?? x\n record(x.n)", 3731373),
+        ("_=read(ok) ?? 0", 717),
+        ("_=test_opt(ok) ?? 0", 717),
+    ], """read(ok bool) ?uint uses mem { _=opt(ok)?; 4 }
+test_opt(ok bool) ?uint uses mem { opt(ok)?; 4 }
+"""),
+    _discard("optional_source", [
+        ("x ?Leaf=Leaf{3}\n (if ok: opt(true) else: x) ?? Leaf{2}", 73173),
+        ("x ?Leaf=Leaf{3}\n (match ok { true: opt(true), false: x }) ?? Leaf{2}", 73173),
+        ("x ?Leaf=Leaf{3}\n (choice(ok) !bad: x) ?? Leaf{2}", 73173),
+        ("(trust { opt(ok) }) ?? Leaf{2}", 2717),
+        ("(nested(false) ?? opt(ok)) ?? Leaf{2}", 2717),
+        ("_=read_mixed(ok) ?? 0", 4371437),
+        ("_=Leaf{1} as ?Leaf", 1717),
+        ("y=Leaf{4}\n _=y as ?Leaf", 4747),
+        ("y=Leaf{4}\n y as ?Leaf\n record(y.n)", 474474),
+    ], """choice(ok bool) ?Leaf!bad { ok else bad; opt(true) }
+nested(ok bool) ? ?Leaf: if ok: opt(true) else: none
+read_mixed(ok bool) ?uint uses mem:
+ x ?Leaf=Leaf{3}
+ (if ok: opt(true) else: x)?
+ record(4)
+ 5
+"""),
+    _discard("aggregate", [
+        ("_=Pair{Leaf{1},Leaf{2}}", 217217),
+        ("_=[Leaf{1},Leaf{2}]", 217217),
+        ("_=(Leaf{1},Leaf{2})", 217217),
+        ("_=E.One(Leaf{2})", 2727),
+        ("_=Tag.Empty", 3737),
+        ("_=match E.One(Leaf{4}) { One(x): x, Zero: Leaf{5} }", 4747),
+    ], """struct Pair: a,b Leaf
+enum E: Zero, One(Leaf)
+enum Tag: Empty, One(uint)
+Tag.close() uses mem: record(3)
+"""),
+    _discard("scope", [
+        ("defer record(4)\n _=fresh()", 174174),
+        ("defer { _=fresh() }", 7171),
+        ("for i..2: _=Leaf{i+1}", 127127),
+        ("for i..2: if i==0: Leaf{1} else: Leaf{2}", 127127),
+        ("if x=opt(ok): _=x", 717),
+    ]),
+    _trials("tail", [
+        ("for i..2: fresh()", 1111),
+        ("i=0\n while i<2 { i++; fresh() }", 1111),
+        ("if ok: fresh()", 1),
+        ("if ok: fresh() else: record(3)", 31),
+        ("match ok { true: fresh(), false: record(3) }", 31),
+        ("defer fresh()", 11),
+        ("defer { y=Leaf{2}; fresh() }", 1212),
+    ], group="discard"),
+    _run("discard_return", """make(ok bool) Leaf!bad { ok else bad; Leaf{1} }
+take(ok bool) Leaf uses mem:
+ _=make(ok) !bad: return Leaf{5}
+ Leaf{2}
+main() uses mem:
+ _=take(false)
+ _=take(true)
+ assert(trace==512&&count==3)
+"""),
+    _run("discard_continue", """main() uses mem:
+ for i..3:
+  x=Leaf{i+1}
+  if i==1: continue
+  _=x
+  record(7)
+ assert(trace==17237&&count==5)
+"""),
+    Case("m3b_discard_buffer", "temporal", "run", "pass", "import std/str\n" + _TRACE + """struct Blob: b str.Buf
+Blob.close() uses alloc mem:
+ assert(b.as_str()=="hello7")
+ b.close()
+ record(1)
+make(ok bool) Blob!bad uses alloc { ok else bad; Blob{f"hello{7}"} }
+f(ok bool)!bad uses alloc mem:
+ _=make(ok)?
+ record(2)
+main() uses alloc mem:
+ f(false) !bad: record(3)
+ f(true) !bad: assert(false)
+ assert(trace==312&&count==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("discard_effect", "mk() Leaf: Leaf{1}\nf() uses io: _=mk()\n", "err:E105"),
+    _check("discard_defer_effect", "f(): defer Leaf{1}\n", "err:E105"),
+    _check("discard_reuse", "f() uses mem:\n x=Leaf{1}\n _=x\n _=x.n\n", "err:E123"),
+    _check("discard_use", "f() uses mem:\n use x=Leaf{1}\n _=x\n", "err:E123"),
+    _check("discard_deferred", "f() uses mem:\n x=Leaf{1}\n defer x.close()\n _=x\n", "err:E123"),
+    _check("discard_invalid", "struct Bad: n uint\nBad.close() uint: n\nf(): _=Bad{1}\n", "err:E116"),
+    Case("m3b_discard_projection", "temporal", "check", "warn:E131",
+         _TRACE + "make() Leaf: Leaf{2}\nf() uses mem: _=make().n\n",
+         check_flags=("--warn-leaks",), selfhost_strict=True),
+    *[
+        Case("m3b_discard_" + label, "temporal", "check", "pass",
+             _TRACE + "make() Leaf: Leaf{2}\nf() uses mem:\n " + body + "\n",
+             check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True)
+        for label, body in (("literal", "_=Leaf{1}"), ("call", "make(); record(1)"))
+    ],
+]

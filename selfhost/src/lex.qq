@@ -2,25 +2,42 @@
 
 import tok.*
 
-_CC_IS = 1
-_CC_IC = 2
-_CC_DG = 4
-_CC_HX = 8
-_CC_WS = 16
-_CC_SQ = 32
-_CC_P1 = 64
+_CC_IS = 1; _CC_IC = 2; _CC_DG = 4; _CC_HX = 8; _CC_WS = 16; _CC_SQ = 32; _CC_P1 = 64; _CC_OP = 128
 
-// Bitmask table: 1=id_start 2=id_cont 4=digit 8=hex 16=sp/tab 32=str_stop 64=single_punct
+// Bitmask table: 1=id_start 2=id_cont 4=digit 8=hex 16=sp/tab 32=str_stop 64=single_punct 128=op
 const _CC byte[256] = [
  0,0,0,0,0,0,0,0,0,16,32,0,0,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
- 16,0,32,0,0,0,0,0,64,64,0,0,64,0,0,0,14,14,14,14,14,14,14,14,14,14,0,64,0,0,0,0,
- 64,11,11,11,11,11,11,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,64,32,64,0,3,
- 0,11,11,11,11,11,11,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,64,0,64,64,0,
+ 16,128,32,0,0,128,128,0,64,64,128,128,64,128,128,128,14,14,14,14,14,14,14,14,14,14,128,64,128,128,128,128,
+ 64,11,11,11,11,11,11,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,64,32,64,128,3,
+ 0,11,11,11,11,11,11,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,64,128,64,64,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 ]
+
+// First-letter -> bitmask of valid keyword lengths (bit k = length k+2, for 'a'..'w').
+const _KW_FL byte[23] = [1,8,0x48,8,0x14,0x0f,0,0,0x19,0,0,0,0x0a,4,0,0x12,0,0x10,0x10,0x0c,6,0,0x0c]
+
+_kw_fast(sp const *byte, st, wl uint, ch byte) uint uses mem:
+ b1 = sp[st + 1]
+ if wl == 2:
+  return if ch == 'i': (if b1 == 'f': TK_IF elif b1 == 'n': TK_IN else: TK_IDENT) elif ch == 'a': (if b1 == 's': TK_AS else: TK_IDENT) elif b1 == 'n': TK_FN else: TK_IDENT
+ b2 = sp[st + 2]
+ if wl == 3:
+  return if ch == 'f' && b1 == 'o' && b2 == 'r': TK_FOR elif ch == 'm' && b1 == 'u' && b2 == 't': TK_MUT elif ch == 'p' && b1 == 'u' && b2 == 'b': TK_PUB elif ch == 'u' && b1 == 's' && b2 == 'e': TK_USE else: TK_IDENT
+ b3 = sp[st + 3]
+ if wl == 4:
+  if ch == 'e': return if b1 == 'l' && b2 == 'i' && b3 == 'f': TK_ELIF elif b1 == 'l' && b2 == 's' && b3 == 'e': TK_ELSE elif b1 == 'n' && b2 == 'u' && b3 == 'm': TK_ENUM else: TK_IDENT
+  if ch == 't': return if b1 == 'r' && b2 == 'u' && b3 == 'e': TK_TRUE elif b1 == 'y' && b2 == 'p' && b3 == 'e': TK_TYPE elif b1 == 'e' && b2 == 's' && b3 == 't': TK_TEST else: TK_IDENT
+  return if ch == 'n' && b1 == 'o' && b2 == 'n' && b3 == 'e': TK_NONE elif ch == 'u' && b1 == 's' && b2 == 'e' && b3 == 's': TK_USES elif ch == 'w' && b1 == 'i' && b2 == 't' && b3 == 'h': TK_WITH elif ch == 'f' && b1 == 'a' && b2 == 'i' && b3 == 'l': TK_FAIL else: TK_IDENT
+ b4 = sp[st + 4]
+ if wl == 5:
+  return match ch { 'b': if b1=='r'&&b2=='e'&&b3=='a'&&b4=='k': TK_BREAK else: TK_IDENT, 'c': if b1=='o'&&b2=='n'&&b3=='s'&&b4=='t': TK_CONST elif b1=='a'&&b2=='t'&&b3=='c'&&b4=='h': TK_CATCH else: TK_IDENT, 'd': if b1=='e'&&b2=='f'&&b3=='e'&&b4=='r': TK_DEFER else: TK_IDENT, 'f': if b1=='a'&&b2=='l'&&b3=='s'&&b4=='e': TK_FALSE else: TK_IDENT, 'i': if b1=='f'&&b2=='a'&&b3=='c'&&b4=='e': TK_IFACE else: TK_IDENT, 'm': if b1=='a'&&b2=='t'&&b3=='c'&&b4=='h': TK_MATCH else: TK_IDENT, 't': if b1=='r'&&b2=='u'&&b3=='s'&&b4=='t': TK_TRUST else: TK_IDENT, 'w': if b1=='h'&&b2=='i'&&b3=='l'&&b4=='e': TK_WHILE else: TK_IDENT, _: TK_IDENT }
+ b5 = sp[st + 5]
+ if wl == 6:
+  return match ch { 'r': if b1=='e'&&b2=='t'&&b3=='u'&&b4=='r'&&b5=='n': TK_RETURN else: TK_IDENT, 's': if b1=='t'&&b2=='r'&&b3=='u'&&b4=='c'&&b5=='t': TK_STRUCT else: TK_IDENT, 'i': if b1=='m'&&b2=='p'&&b3=='o'&&b4=='r'&&b5=='t': TK_IMPORT else: TK_IDENT, 'e': if b1=='x'&&b2=='t'&&b3=='e'&&b4=='r'&&b5=='n': TK_EXTERN else: TK_IDENT, 'p': if b1=='a'&&b2=='c'&&b3=='k'&&b4=='e'&&b5=='d': TK_PACKED else: TK_IDENT, _: TK_IDENT }
+ if b1=='o'&&b2=='n'&&b3=='t'&&b4=='i'&&b5=='n'&&sp[st+6]=='u'&&sp[st+7]=='e': TK_CONTINUE else: TK_IDENT
 
 // Direct TK_* mapping for unconditional single-char punctuation: ( ) , ; @ [ ] { } ~
 const _P1 byte[128] = [
@@ -32,19 +49,11 @@ const _P1 byte[128] = [
 
 struct Lexer:
  ctx *ast.Ctx
- file uint
+ file, i, line, lstart, top_ind, last_k, pdepth, bdepth uint
  src str
- i uint
- line uint
- lstart uint
  out *Vec<Tok>
  indents *Vec<uint>
- top_ind uint
- last_k uint
- pdepth uint
- bdepth uint
- at_start bool
- saw_ws bool
+ at_start, saw_ws bool
 
 // SAFETY: caller owns toks and ind for the duration of _lex_raw; detached via uint addrs to avoid aliasing ctx/toks/ind in callers.
 _lex_raw(ctx *ast.Ctx, fi uint, src str, toks_a, ind_a, ln, col uint) uses alloc mem io:
@@ -67,7 +76,6 @@ lex_into(ctx *ast.Ctx, fi uint, src str, toks *Vec<Tok>, ind *Vec<uint>, ln uint
 lex_vec(ctx *ast.Ctx, fi uint, src str, ln uint=1, col uint=1) Vec<Tok> uses alloc mem io:
  toks = vec.new<Tok>(); ind = vec.new<uint>()
  lex_into(ctx,fi,src,&toks,&ind,ln,col)
- ind.close()
  toks
 
 Lexer.err_at(st uint, code, msg str) uses io alloc mem:
@@ -87,86 +95,147 @@ Lexer.emit_nl(st uint, en uint) uses alloc:
  push_raw(TK_NL, st, en, 0, "", false)
 
 Lexer.run() uses alloc mem io:
- s = src; n = s.len
+ s = src; sp = s.ptr; n = s.len; ccp = _CC.ptr; p1p = _P1.ptr; kwp = _KW_FL.ptr
  ci = i; ln = line; ls = lstart; pd = pdepth; bd = bdepth
  ast_f = at_start; sws = saw_ws; lk = last_k; tind = top_ind
+ ol = out.len; oc = out.cap
  while ci < n:
   if ast_f && pd == 0:
    if bd > 0:
-    while ci < n && (_CC[s[ci] as uint] & _CC_WS) != 0: ci++
+    while ci < n && (ccp[sp[ci] as uint] & _CC_WS) != 0: ci++
     ast_f = false; sws = false
     if ci >= n: break
    else:
     lst = ci; j = ci
-    while j < n && s[j] == ' ': j++
+    while j < n && sp[j] == ' ': j++
     if j < n:
-     fc = s[j]
+     fc = sp[j]
      if fc == '\n' { ci = j + 1; ln++; ls = ci; continue }
-     if fc != '\t' && fc != '\r' && fc != '/' && (j - lst) == tind:
-      ci = j; ast_f = false; sws = false
+     if fc == '/' && j + 1 < n && sp[j + 1] == '/' && !(j + 2 < n && sp[j + 2] == '/' && (j + 3 >= n || sp[j + 3] != '/')):
+      j += 2
+      if off = str.index_of_byte(s[j..], '\n') { j += off + 1; ln++; ls = j } else: j = n
+      ci = j; continue
+     fast_ind = fc != '\t' && fc != '\r' && fc != '/'
+     col = j - lst
+     if fast_ind && col == tind { ci = j; ast_f = false; sws = false }
+     elif fast_ind && col > tind:
+      indents.push(col); tind = col
+      if ol >= oc { out.len = ol; out.reserve(64); oc = out.cap }
+      tp = &out.ptr[ol]; tp.kind = TK_INDENT; tp.start = lst; tp.len = col; tp.ival = 0; tp.line = ln; tp.col = 1; tp.ws = false; tp.text = ""
+      ol++; lk = TK_INDENT; ci = j; ast_f = false; sws = false
+     elif fast_ind && indents.len >= 2 && indents[indents.len - 2] == col:
+      indents.truncate(indents.len - 1); tind = col
+      if ol >= oc { out.len = ol; out.reserve(64); oc = out.cap }
+      tp = &out.ptr[ol]; tp.kind = TK_DEDENT; tp.start = lst; tp.len = col; tp.ival = 0; tp.line = ln; tp.col = 1; tp.ws = false; tp.text = ""
+      ol++; lk = TK_DEDENT; ci = j; ast_f = false; sws = false
      else:
-      i = ci; line = ln; lstart = ls; pdepth = pd; bdepth = bd; at_start = ast_f; saw_ws = sws; last_k = lk
+      i = ci; line = ln; lstart = ls; pdepth = pd; bdepth = bd; at_start = ast_f; saw_ws = sws; last_k = lk; top_ind = tind; out.len = ol
       cont = handle_line_start()
-      ci = i; ln = line; ls = lstart; pd = pdepth; bd = bdepth; ast_f = at_start; sws = saw_ws; lk = last_k; tind = top_ind
+      ci = i; ln = line; ls = lstart; pd = pdepth; bd = bdepth; ast_f = at_start; sws = saw_ws; lk = last_k; tind = top_ind; ol = out.len; oc = out.cap
       if cont: continue
       if ci >= n: break
     else:
      ci = j; break
+  if sp[ci] == ' ':
+   sws = true; ci++
+   if ci < n && (sp[ci] == ' ' || sp[ci] == '\t'):
+    ci++
+    while ci < n && (sp[ci] == ' ' || sp[ci] == '\t'): ci++
+   if ci >= n: break
   st = ci
-  ch = s[st]
-  cc = _CC[ch as uint]
+  ch = sp[st]
+  cc = ccp[ch as uint]
   tk = TK_EOF; en = st + 1; iv = 0; tx = ""
   if (cc & _CC_IS) != 0:
-   if (ch in 'r', 'f') && en < n && s[en] == '"':
-    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk
+   if (ch == 'f' || ch == 'r') && en < n && sp[en] == '"':
+    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk; out.len = ol
     if ch == 'r': lex_raw_str() else: lex_fstr()
-    ci = i; ln = line; ls = lstart; sws = saw_ws; lk = last_k
+    ci = i; ln = line; ls = lstart; sws = saw_ws; lk = last_k; ol = out.len; oc = out.cap
     continue
    j = en
-   while j < n && (_CC[s[j] as uint] & _CC_IC) != 0: j++
-   en = j; ci = j; wl = j - st
-   w = s[st..en]
-   if wl == 3 && ch == 'm' && j < n && s[j] == '=' && sws && pd == 0 && (j + 1 >= n || s[j + 1] != '=') && (w in "max", "min"):
-    if out.len > 0 && (lk in TK_IDENT, TK_RBRACK, TK_RPAREN):
-     en = j + 1; ci = en; tk = if w == "max": TK_MAXEQ else: TK_MINEQ; tx = w
-   if tk == TK_EOF:
-    tk = if wl <= 8 && ((0x17c >> wl) & 1) != 0 && 'a' <= ch <= 'w': kw_kind(w) else: TK_IDENT
-    if tk == TK_IDENT: tx = w
-  elif (cc & _CC_WS) != 0:
-   j = en
-   while j < n && (_CC[s[j] as uint] & _CC_WS) != 0: j++
-   ci = j; sws = true; continue
+   if j >= n || (ccp[sp[j] as uint] & _CC_IC) == 0:
+    ci = en; tk = TK_IDENT; tx = s[st..en]
+   else:
+    j++
+    while j < n && (ccp[sp[j] as uint] & _CC_IC) != 0: j++
+    en = j; ci = j; wl = j - st
+    if ch == 'm' && wl == 3 && j < n && sp[j] == '=' && sws && pd == 0 && (j + 1 >= n || sp[j + 1] != '='):
+     w = s[st..en]
+     if (w in "max", "min") && ol > 0 && (lk in TK_IDENT, TK_RBRACK, TK_RPAREN):
+      en = j + 1; ci = en; tk = if w == "max": TK_MAXEQ else: TK_MINEQ; tx = w
+    if tk == TK_EOF:
+     tk = if wl <= 8 && 'a' <= ch <= 'w' && (kwp[(ch - 'a') as uint] & (1 << (wl - 2))) != 0: _kw_fast(sp, st, wl, ch) else: TK_IDENT
+     if tk == TK_IDENT: tx = s[st..en]
   elif (cc & _CC_P1) != 0:
-   tk = _P1[(ch & 127) as uint] as uint
+   tk = p1p[ch as uint] as uint
    if tk <= TK_RBRACE:
     if tk in TK_LPAREN, TK_LBRACK: pd++
     elif tk in TK_RPAREN, TK_RBRACK { if pd > 0: pd-- }
     elif tk == TK_LBRACE: bd++
     elif bd > 0: bd--
    ci = en
+  elif (cc & _CC_OP) != 0:
+   b1 byte = if en < n: sp[en] else: 0
+   match ch:
+    '.':
+     if b1 == '.':
+      if st + 2 < n && sp[st + 2] == '=' { tk = TK_DOTDOTEQ; en = st + 3 } else { tk = TK_DOTDOT; en = st + 2 }
+     else: tk = TK_DOT
+    '=': if b1 == '=' { tk = TK_EQEQ; en = st + 2 } elif b1 == '>' { tk = TK_FATARROW; en = st + 2 } else: tk = TK_EQ
+    ':': if b1 == '=' { tk = TK_COLONEQ; en = st + 2 } else: tk = TK_COLON
+    '+': if b1 == '+' { tk = TK_PLUSPLUS; en = st + 2 } elif b1 == '=' { tk = TK_PLUSEQ; en = st + 2 } else: tk = TK_PLUS
+    '-': if b1 == '-' { tk = TK_MINUSMINUS; en = st + 2 } elif b1 == '=' { tk = TK_MINUSEQ; en = st + 2 } elif b1 == '>' { tk = TK_ARROW; en = st + 2 } else: tk = TK_MINUS
+    '*': if b1 == '=' { tk = TK_STAREQ; en = st + 2 } else: tk = TK_STAR
+    '&': if b1 == '&' { tk = TK_ANDAND; en = st + 2 } elif b1 == '=' { tk = TK_ANDEQ; en = st + 2 } else: tk = TK_AMP
+    '!': if b1 == '=' { tk = TK_BANGEQ; en = st + 2 } else: tk = TK_BANG
+    '<':
+     if b1 == '<':
+      if st + 2 < n && sp[st + 2] == '=' { tk = TK_SHLEQ; en = st + 3 } else { tk = TK_SHL; en = st + 2 }
+     elif b1 == '=' { tk = TK_LTEQ; en = st + 2 } else: tk = TK_LT
+    '>':
+     if b1 == '>':
+      if st + 2 < n && sp[st + 2] == '=' { tk = TK_SHREQ; en = st + 3 } else { tk = TK_SHR; en = st + 2 }
+     elif b1 == '=' { tk = TK_GTEQ; en = st + 2 } else: tk = TK_GT
+    '/':
+     if b1 == '/':
+      if off = str.index_of_byte(s[st + 2..], '\n'): ci = st + 2 + off else: ci = n
+      continue
+     elif b1 == '=' { tk = TK_SLASHEQ; en = st + 2 } else: tk = TK_SLASH
+    '|': if b1 == '|' { tk = TK_OROR; en = st + 2 } elif b1 == '=' { tk = TK_OREQ; en = st + 2 } else: tk = TK_PIPE
+    '?':
+     if b1 == '?':
+      if st + 2 < n && sp[st + 2] == '=' { tk = TK_QQEQ; en = st + 3 } else { tk = TK_QQ; en = st + 2 }
+     elif b1 == '.' { tk = TK_QDOT; en = st + 2 }
+     elif b1 == '[' && !sws && ol > 0 && allows_qlbrack(lk) { tk = TK_QLBRACK; en = st + 2; pd++ }
+     else: tk = TK_QUESTION
+    '%': if b1 == '=' { tk = TK_PCTEQ; en = st + 2 } else: tk = TK_PCT
+    '^': if b1 == '=' { tk = TK_CARETEQ; en = st + 2 } else: tk = TK_CARET
+    _: _ = 0
+   ci = en
   elif ch == '\n':
    if pd == 0:
     if lk > TK_DEDENT:
-     out.push(Tok{kind=TK_NL start=st len=1 line=ln col=st - ls + 1})
-     lk = TK_NL
+     if ol >= oc { out.len = ol; out.reserve(64); oc = out.cap }
+     tp = &out.ptr[ol]; tp.kind = TK_NL; tp.start = st; tp.len = 1; tp.ival = 0; tp.line = ln; tp.col = st - ls + 1; tp.ws = false; tp.text = ""
+     ol++; lk = TK_NL
     ast_f = true; sws = false
    else: sws = true
    ci = en; ln++; ls = ci; continue
   elif (cc & _CC_DG) != 0:
-   b1 byte = if en < n: s[en] else: 0
+   b1 byte = if en < n: sp[en] else: 0
    if ch == '0' && (b1 in 'x', 'X', 'b', 'B', 'o', 'O'):
-    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk
+    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk; out.len = ol
     lex_radix(b1)
-    ci = i; sws = saw_ws; lk = last_k
+    ci = i; sws = saw_ws; lk = last_k; ol = out.len; oc = out.cap
     continue
    j = en; v = (ch - '0') as uint
    while j < n:
-    c = s[j]
-    if (_CC[c as uint] & _CC_DG) != 0 { v = v * 10 + (c - '0') as uint; j++ }
+    c = sp[j]
+    if '0' <= c <= '9' { v = v * 10 + (c - '0') as uint; j++ }
     elif c == '_': j++
     else: break
    tk = TK_INT; en = j; iv = v
-   if j < n && ((s[j]=='.' && lk!=TK_DOT && lk!=TK_QDOT) || (s[j] in 'e','E')):
+   if j < n && ((sp[j]=='.' && lk!=TK_DOT && lk!=TK_QDOT) || (sp[j] in 'e','E')):
     en=_float_end(s,j)
     if en>j:
      tk=TK_FLOAT; tx=_float_text(ctx,s[st..en])
@@ -179,67 +248,34 @@ Lexer.run() uses alloc mem io:
    ci=en
   elif ch == '"':
    j = en
-   while j < n && (_CC[s[j] as uint] & _CC_SQ) == 0: j++
-   if j < n && s[j] == '"':
+   while j < n && (ccp[sp[j] as uint] & _CC_SQ) == 0: j++
+   if j < n && sp[j] == '"':
     en = j + 1; ci = en; tk = TK_STR; tx = s[st + 1..j]
    else:
-    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk
+    i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk; out.len = ol
     lex_str()
-    ci = i; sws = saw_ws; lk = last_k
+    ci = i; sws = saw_ws; lk = last_k; ol = out.len; oc = out.cap
     continue
   elif ch == '\'':
-   i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk
+   i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk; out.len = ol
    lex_char()
-   ci = i; sws = saw_ws; lk = last_k
+   ci = i; sws = saw_ws; lk = last_k; ol = out.len; oc = out.cap
    continue
+  elif (cc & _CC_WS) != 0:
+   j = en
+   while j < n && (ccp[sp[j] as uint] & _CC_WS) != 0: j++
+   ci = j; sws = true; continue
   elif ch == '\r':
    sws = true; ci = en; continue
   else:
-   b1 byte = if en < n: s[en] else: 0
-   match ch:
-    '.':
-     if b1 == '.':
-      if st + 2 < n && s[st + 2] == '=' { tk = TK_DOTDOTEQ; en = st + 3 } else { tk = TK_DOTDOT; en = st + 2 }
-     else: tk = TK_DOT
-    '=': if b1 == '=' { tk = TK_EQEQ; en = st + 2 } elif b1 == '>' { tk = TK_FATARROW; en = st + 2 } else: tk = TK_EQ
-    ':': if b1 == '=' { tk = TK_COLONEQ; en = st + 2 } else: tk = TK_COLON
-    '+': if b1 == '+' { tk = TK_PLUSPLUS; en = st + 2 } elif b1 == '=' { tk = TK_PLUSEQ; en = st + 2 } else: tk = TK_PLUS
-    '-': if b1 == '-' { tk = TK_MINUSMINUS; en = st + 2 } elif b1 == '=' { tk = TK_MINUSEQ; en = st + 2 } elif b1 == '>' { tk = TK_ARROW; en = st + 2 } else: tk = TK_MINUS
-    '*': if b1 == '=' { tk = TK_STAREQ; en = st + 2 } else: tk = TK_STAR
-    '&': if b1 == '&' { tk = TK_ANDAND; en = st + 2 } elif b1 == '=' { tk = TK_ANDEQ; en = st + 2 } else: tk = TK_AMP
-    '!': if b1 == '=' { tk = TK_BANGEQ; en = st + 2 } else: tk = TK_BANG
-    '<':
-     if b1 == '<':
-      if st + 2 < n && s[st + 2] == '=' { tk = TK_SHLEQ; en = st + 3 } else { tk = TK_SHL; en = st + 2 }
-     elif b1 == '=' { tk = TK_LTEQ; en = st + 2 } else: tk = TK_LT
-    '>':
-     if b1 == '>':
-      if st + 2 < n && s[st + 2] == '=' { tk = TK_SHREQ; en = st + 3 } else { tk = TK_SHR; en = st + 2 }
-     elif b1 == '=' { tk = TK_GTEQ; en = st + 2 } else: tk = TK_GT
-    '/':
-     if b1 == '/':
-      j = st + 2
-      while j < n && s[j] != '\n': j++
-      ci = j; continue
-     elif b1 == '=' { tk = TK_SLASHEQ; en = st + 2 } else: tk = TK_SLASH
-    '|': if b1 == '|' { tk = TK_OROR; en = st + 2 } elif b1 == '=' { tk = TK_OREQ; en = st + 2 } else: tk = TK_PIPE
-    '?':
-     if b1 == '?':
-      if st + 2 < n && s[st + 2] == '=' { tk = TK_QQEQ; en = st + 3 } else { tk = TK_QQ; en = st + 2 }
-     elif b1 == '.' { tk = TK_QDOT; en = st + 2 }
-     elif b1 == '[' && !sws && out.len > 0 && allows_qlbrack(lk) { tk = TK_QLBRACK; en = st + 2; pd++ }
-     else: tk = TK_QUESTION
-    '%': if b1 == '=' { tk = TK_PCTEQ; en = st + 2 } else: tk = TK_PCT
-    '^': if b1 == '=' { tk = TK_CARETEQ; en = st + 2 } else: tk = TK_CARET
-    _:
-     i = en; line = ln; lstart = ls; err_at(st, "E006", "unexpected character")
-     if ch>=128 { while en<n && (s[en]&192)==128: en++ }
-     ci = en; sws = false; continue
-   ci = en
-  ws = sws; sws = false
-  out.push(Tok{kind=tk start=st len=en - st ival=iv line=ln col=st - ls + 1 =ws text=tx})
-  lk = tk
- i = ci; line = ln; lstart = ls; pdepth = pd; bdepth = bd; at_start = ast_f; saw_ws = sws; last_k = lk
+   i = en; line = ln; lstart = ls; err_at(st, "E006", "unexpected character")
+   if ch>=128 { while en<n && (sp[en]&192)==128: en++ }
+   ci = en; sws = false; continue
+  if ol >= oc { out.len = ol; out.reserve(64); oc = out.cap }
+  tp = &out.ptr[ol]; tp.kind = tk; tp.start = st; tp.len = en - st; tp.ival = iv
+  tp.line = ln; tp.col = st - ls + 1; tp.ws = sws; tp.text = tx
+  ol++; sws = false; lk = tk
+ i = ci; line = ln; lstart = ls; pdepth = pd; bdepth = bd; at_start = ast_f; saw_ws = sws; last_k = lk; top_ind = tind; out.len = ol
  emit_nl(n, n)
  while indents.len > 1:
   indents.truncate(indents.len - 1)

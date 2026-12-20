@@ -18,16 +18,37 @@ def check(qq, stage0, wd):
         result = subprocess.run([exe, "check", *args, *inputs], cwd=wd, capture_output=True,
                                 env=dict(os.environ, QQ_STD=str(ROOT / "std")), timeout=15)
         assert result.returncode == status, (exe, args, result.stdout[:500], result.stderr[:500])
+        if "--json" in args and status == 2:
+            assert not result.stderr, result.stderr
         return result.stdout
 
     def report(q, status, *args, manifest=False):
-        out = run(q, status, "--json", *args, manifest=manifest)
-        if q == qq:
-            return json.loads(out)
-        # The bootstrap emits one JSON line per diagnostic and a final repair summary.
-        rows = [json.loads(line) for line in out.splitlines()]
-        summary = rows.pop() if rows and "fixed" in rows[-1] else {}
-        return {"errors": rows, **summary}
+        data = json.loads(run(q, status, "--json", *args, manifest=manifest))
+        assert data["ok"] is (status == 0), data
+        return data
+
+    for q in filter(None, (qq, stage0)):
+        for args in ((), ("--stack-limit",), ("--atomic",), ("--stack-limit", "18446744073709551616")):
+            err, = report(q, 2, *args, manifest=True)["errors"]
+            assert err["code"] == "E001" and err["file"] == "<input>" and err["msg"]
+        bad = '--bad"flag'
+        reply = json.loads(run(q, 2, bad, "--json"))
+        assert not reply["ok"] and bad in reply["errors"][0]["msg"]
+        path.write_text("f(): _=1\n")
+        assert report(q, 0, "--stack-limit", "+4096") == {"ok": True}
+
+    if stage0:
+        # A repair, an error and a warning share one report. The legacy stream keeps discovery order.
+        path.write_text("struct H: n uint, text str\nH.close(): n=0\nf(): _=H{1,\"q\"}.text\ng(): print_u(1)\n")
+        flags = ("--fix", "--dry-run", "--warn-leaks")
+        dry = report(stage0, 1, *flags)
+        assert dry["fixed"] == len(dry["edits"]) == 1
+        err, = dry["errors"]
+        warn, = dry["warnings"]
+        assert (err["code"], warn["code"]) == ("E105", "E131")
+        rows = [json.loads(line) for line in run(stage0, 1, "--jsonl", *flags).splitlines()]
+        assert rows == [warn, err, {"fixed": 1, "edits": dry["edits"]}]
+        assert report(stage0, 0, "--fix", "--warn-leaks") == {"ok": True, "warnings": [warn], "fixed": 1}
 
     def verify(marked, *inserts):
         # Each @ marks an insertion point in the unmodified source.
@@ -63,7 +84,7 @@ def check(qq, stage0, wd):
             path.write_bytes(raw)
             run(q, 0, "--fix", *flags)
             assert path.read_bytes() == expected, (q, path.read_bytes(), expected)
-            run(q, 0, "--fix", *flags)
+            assert report(q, 0, "--fix", *flags) == {"ok": True}
             assert path.read_bytes() == expected
 
     verify('f(x=1) uint!bad: x\nmain() { a=f(f()@)@; b=1+f()@ }\n')

@@ -12,7 +12,7 @@ struct FnCtx:
  scopes Vec<ScopeVar>
  depth uint
  withs Vec<WithVar>
- next_lid, inf_ret uint
+ next_lid, inf_ret, empty_return uint
  has_inf, inf_ret_ca, has_callbacks, value_return bool
  raised Vec<str>
  eff, decl_eff, drop_eff, loop_d, trust_n uint
@@ -56,7 +56,7 @@ FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
  scopes.len = 0; depth = 0; withs.len = 0
  next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false; value_return = false; discard_tail = false
- raised.len = 0; eff = 0; drop_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO
+ raised.len = 0; eff = 0; drop_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
  in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; trust_n = 0
 
 FnCtx.close() uses alloc { scopes.close(); withs.close(); raised.close(); cg_head.close(); cg_edges.close(); eff_head.close(); eff_edges.close(); cg_seen.close(); eff_seen.close() }
@@ -127,7 +127,7 @@ _safety_range(fc *FnCtx, from, to uint) uses alloc mem io:
     drop_live.reg_elig(&sc, &st, pi, pty, f_fi, f_ln, f_col, true, false)
    if !skip_s: safety_borrow.check_chan_send(&sc, pty, f_fi, f_ln, f_col)
   if !skip_s: safety_borrow.check_chan_send(&sc, f_ret, f_fi, f_ln, f_col)
-  _=safety.safety_block(&sc, f_bs, f_bn, &st, f_ret != T_VOID, f_ret != T_VOID, &fe, 0)
+  _=safety.safety_block(&sc, f_bs, f_bn, &st, if f_ret == T_VOID: drop_live.DEST_STMT else: drop_live.DEST_RET, &fe, 0)
   drop_live.commit_fn(&sc.dl, sm, fi)
   if fe > MAX_TY_BYTES: err_code(sm.ctx, "E117", f_fi, f_ln, f_col, trust { pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, sm.fns[fi]), "' local stack size exceeds 1 GiB") })
 
@@ -154,7 +154,7 @@ check_new_fns(fc *FnCtx, from uint) uses alloc mem io:
    cfs.clear(); fc.fn_id = fi; ls = sm.drops.fn_loc_s[fi]; ln = sm.drops.fn_loc_n[fi]
    for lid..ln { ld = sm.drops.loc_drops[ls + lid]; if ld.kind != drop_plan.DROP_NONE || ld.has_rep { cf = _resolve_cf(fc, ld.ty, ld.fi, ld.ln, ld.col, &cfs, false); if cf != NO: sm.drops.loc_drops[ls + lid].cfid = cf } }
    for ui in unp0..sm.drops.unp_drops.len { ud = sm.drops.unp_drops[ui]; if ud.fid == fi { cf = _resolve_cf(fc, ud.ty, ud.fi, ud.ln, ud.col, &cfs, false); if cf != NO: sm.drops.unp_drops[ui].cfid = cf } }
-   for pi in pend0..sm.drops.pend_drops.len { pd = sm.drops.pend_drops[pi]; if pd.fid == fi { cf = _resolve_cf(fc, pd.ty, pd.fi, pd.ln, pd.col, &cfs, pd.in_trust); if cf != NO: sm.drops.pend_map.set(pd.eid, cf) } }
+   for pi in pend0..sm.drops.pend_drops.len { pd = sm.drops.pend_drops[pi]; if pd.fid == fi { if pd.ty == NO { sm.drops.pend_map.set(pd.eid, drop_plan.TEMP_NO_SKIP) } else { cf = _resolve_cf(fc, pd.ty, pd.fi, pd.ln, pd.col, &cfs, pd.in_trust); if cf != NO: sm.drops.pend_map.set(pd.eid, cf | (if pd.is_discard: drop_plan.TEMP_DISCARD else: 0)) } } }
    sm.drops.fn_cf_s[fi] = sm.drops.fn_cfs.len; sm.drops.fn_cf_n[fi] = cfs.len; for ci..cfs.len: sm.drops.fn_cfs.push(cfs[ci])
   for ri in rep0..sm.drops.rep_acts.len { r = sm.drops.rep_acts[ri]; sm.drops.rep_acts[ri].cfid = sm.drops.loc_drops[sm.drops.fn_loc_s[r.fid] + r.lid].cfid }
   cur = end
@@ -278,7 +278,7 @@ _check_fn(fc *FnCtx, fid uint) bool:
   if pr.use_fields { sid = sm.struct_of(pr.ty); if sid != NO: fc.withs.push(WithVar{=lid sid is_ptr=sm.is_ptr(pr.ty)}) }
  for i..f.req_n: _=check_cond(fc, sm.ctx.ids[f.req_s + i])
  before = sm.ctx.errs; fc.in_inf_ret_tail = f.ret_inf
- tail = check_block(fc, f.body_s, f.body_n, if f.ret_inf: NO else: f.ret)
+ tail = check_block(fc, f.body_s, f.body_n, if f.ret_inf || f.ret == T_VOID: NO else: f.ret)
  fc.in_inf_ret_tail = false; chg = false
  if f.ret_inf:
   if tail==T_VOID && !fc.value_return && infer.void_tail(sm.ctx,f.body_s,f.body_n): sm.fns[fid].settled_void=true
@@ -324,7 +324,6 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   if tail_exp != NO && t != T_VOID && t != T_ERR: return ccall.check_iface_box(fc, sa, t, tail_exp, ctx.stmts[sid].file, ctx.stmts[sid].line, ctx.stmts[sid].col)
   return t
  if k == SK_IF: return check_if(fc, ctx.stmts[sid].a, tail_exp, false)
- if k == SK_RETURN { _check_ret(fc, ctx.stmts[sid].a, ctx.stmts[sid].file, ctx.stmts[sid].line, ctx.stmts[sid].col); return T_VOID }
  st = ctx.stmts[sid]
  if k == SK_DECL:
   vt = mono.resolve_ty(fc.sm, fc.module, st.a, fc.sub_s, fc.sub_n, st.file, st.line, st.col, fc.report)
@@ -341,7 +340,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_FAIL || (k == SK_GUARD && st.b == GK_FAIL):
   if fc.in_defer && fc.report: err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "'fail' cannot exit a 'defer' block")
   fc.add_err(st.s); return T_VOID
- if k == SK_GUARD && st.b == GK_RETURN { _check_ret(fc, st.c, st.file, st.line, st.col); return T_VOID }
+ if k == SK_RETURN || (k == SK_GUARD && st.b == GK_RETURN) { _check_ret(fc, sid, if k == SK_RETURN: st.a else: st.c); return T_VOID }
  if k == SK_BREAK || k == SK_CONT || k == SK_GUARD:
   if k == SK_BREAK || (k == SK_GUARD && st.b == GK_BREAK): fc.loop_break = true
   if fc.report && fc.loop_d == 0: err_code(fc.sm.ctx, if fc.in_defer: "E116" else: "E119", st.file, st.line, st.col, if fc.in_defer: "'break'/'continue' cannot exit a 'defer' block" else: "'break'/'continue' used outside of a loop")
@@ -380,17 +379,20 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   fc.sm.sinfo[sid].extra = cf; fc.sm.sinfo[sid].flag = fc.sm.is_ptr(vt); return T_VOID
  T_VOID
 
-_check_ret(fc *FnCtx, eid, fi, ln, col uint):
- if fc.in_defer && fc.report: err_code(fc.sm.ctx, "E116", fi, ln, col, "'return' is not allowed inside a 'defer' block")
+_check_ret(fc *FnCtx, sid, eid uint):
+ st = fc.sm.ctx.stmts[sid]
+ if fc.in_defer && fc.report: err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "'return' is not allowed inside a 'defer' block")
  if fc.fn_id == NO: return
  f = fc.sm.fns[fc.fn_id]
  if eid == NO:
-  if fc.report && !f.ret_inf && f.ret != T_VOID && f.ret != T_ERR: err_code(fc.sm.ctx, "E116", f.file, f.line, f.col, "missing return value")
+  if fc.report && f.ret_inf { if fc.empty_return == NO: fc.empty_return = sid }
+  elif fc.report && f.ret != T_VOID && f.ret != T_ERR: err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "missing return value")
   return
  fc.value_return=true
  exp = if f.ret_inf: NO else: f.ret
  vt = cexpr.check_expr(fc, eid, exp); ex = fc.sm.ctx.exprs[eid]
  if exp != NO: _=ccall.check_iface_box(fc, eid, vt, exp, ex.file, ex.line, ex.col)
+ if fc.report && f.ret_inf && vt == T_VOID && fc.empty_return == NO && !expr_exits(fc.sm, eid, false): fc.empty_return = sid
  if f.ret_inf && vt != T_ERR: merge_inf_ret_e(fc, vt, eid, ex.file, ex.line, ex.col)
 
 _check_assign(fc *FnCtx, sid uint, st Stmt):

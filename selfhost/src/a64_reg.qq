@@ -162,8 +162,8 @@ _scan_e(g *AGen, sc *Scan, id, depth uint) uses alloc mem:
    inl_f = false; inl_v = false; inl_t = false
    if g.cur_fn != NO && (ci.rk == RK_FN || ci.rk == RK_METHOD):
     cf = &g.sm.fns[ci.r1]; cbn = cf.body_n; cpn = cf.par_n; cfl = cf.fallible
-    if cbn == 3 && ci.rk == RK_FN && cpn == 1 && !cfl && a64_inl.is_bitcast_fn(g.sm, ci.r1): inl_f = true
-    elif cbn >= 1 && cbn <= 2 && cpn <= 4 && ex.ival == cpn && !cfl && !drop_plan.fn_has_drops(g.sm, ci.r1):
+    if cbn == 3 && ci.rk == RK_FN && cpn == 1 && ex.ival == 1 && !cfl && a64_inl.is_bitcast_fn(g.sm, ci.r1): inl_f = true
+    elif cbn >= 1 && cbn <= 2 && cpn <= 4 && !cfl && a64_opt.inline_args_ok(g.sm, ci.r1, ex.ival):
      inl_f = a64_inl.can_inline_fn(g.sm, g.cur_fn, ci.r1, ci.rk == RK_METHOD, false)
      if !inl_f: inl_v = a64_inl.can_inline_void(g.sm, g.cur_fn, ci.r1, ci.rk == RK_METHOD)
      if !inl_f && !inl_v: inl_t = a64_inl.can_inline_fn(g.sm, g.cur_fn, ci.r1, ci.rk == RK_METHOD, true)
@@ -422,11 +422,11 @@ pinned_of(g *AGen, eid uint) uint:
 
 /// Like `pinned_of`, but unwraps zero-cost casts and recognizes pinned `self` and scalar-replaced `str`/`slice` fields.
 pinned_read(g *AGen, eid uint) uint:
- sm = g.sm; if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.pending_cf(sm, eid) != NO: return 0
+ sm = g.sm; if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return 0
  cur = eid; k = trust { sm.ctx.exprs.ptr[cur].kind }
  while k == EK_CAST:
   b = trust { sm.ctx.exprs.ptr[cur].b }
-  if !is_noop_cast(sm, trust { sm.einfo.ptr[b].ty }, trust { sm.einfo.ptr[cur].ty }) || drop_plan.expr_acts(sm, b).1 > 0 || drop_plan.pending_cf(sm, b) != NO: return 0
+  if !is_noop_cast(sm, trust { sm.einfo.ptr[b].ty }, trust { sm.einfo.ptr[cur].ty }) || drop_plan.expr_acts(sm, b).1 > 0 || drop_plan.has_temp(sm, b): return 0
   cur = b; k = trust { sm.ctx.exprs.ptr[cur].kind }
  if k == EK_IDENT:
   rk = trust { sm.einfo.ptr[cur].rk }
@@ -452,7 +452,7 @@ _ld_base_fld(g *AGen, base_r, off, et, rd uint) { sz = g.sm.ty_size(et); g.a.ldr
 /// Returns `true` if `eid` matches `pt` without coercion and `try_emit_simple` can emit it using only `rd` and `X16`.
 can_simple(sm *Sema, eid, pt uint) bool:
  et = sm.einfo[eid].ty
- if et != pt || !is_scalar(sm, et) || sm.is_float(et) || drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.pending_cf(sm, eid) != NO: return false
+ if et != pt || !is_scalar(sm, et) || sm.is_float(et) || drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
  k = sm.ctx.exprs[eid].kind
  if k == EK_CAST && is_noop_cast(sm, sm.einfo[sm.ctx.exprs[eid].b].ty, et): return can_simple(sm, sm.ctx.exprs[eid].b, sm.einfo[sm.ctx.exprs[eid].b].ty)
  rk = sm.einfo[eid].rk

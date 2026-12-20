@@ -212,9 +212,28 @@ impl DiagBag {
         out
     }
 
+    /// JSON Lines for library callers and the bootstrap's legacy CLI output.
     pub fn render_json(&self, sm: &SourceMap) -> String {
         let mut out = String::new();
-        for d in &self.items {
+        Self::json_rows(sm, &mut out, self.items.iter(), '\n');
+        if !out.is_empty() { out.push('\n'); }
+        out
+    }
+
+    pub(crate) fn append_json_groups(&self, sm: &SourceMap, out: &mut String) {
+        for (level, prefix) in [(Level::Error, ",\"errors\":["), (Level::Warning, ",\"warnings\":[")] {
+            let mut rows = self.items.iter().filter(|d| d.level == level).peekable();
+            if rows.peek().is_none() { continue; }
+            out.push_str(prefix);
+            Self::json_rows(sm, out, rows, ',');
+            out.push(']');
+        }
+    }
+
+    fn json_rows<'a>(sm: &SourceMap, out: &mut String, rows: impl Iterator<Item = &'a Diag>, separator: char) {
+        use std::fmt::Write;
+        for (i, d) in rows.enumerate() {
+            if i != 0 { out.push(separator); }
             let (fname, line, col) = if (d.span.file.0 as usize) < sm.files.len() {
                 let f = sm.get(d.span.file);
                 let (l, c) = f.line_col(d.span.start);
@@ -222,32 +241,31 @@ impl DiagBag {
             } else {
                 ("<unknown>", 1, 1)
             };
-            out.push_str(&format!(
+            let _ = write!(out,
                 "{{\"level\":\"{}\",\"code\":\"{}\",\"file\":\"{}\",\"line\":{line},\"col\":{col},\"msg\":\"{}\"",
                 d.level.as_str(),
                 d.code,
                 json_esc(fname),
                 json_esc(&d.msg),
-            ));
+            );
             if let Some(site) = d.mutation && let Some(file) = sm.files.get(site.file.0 as usize) {
                 let (line, col) = file.line_col(site.start);
-                out.push_str(&format!(",\"mutation\":{{\"file\":\"{}\",\"line\":{line},\"col\":{col}}}", json_esc(&file.name)));
+                let _ = write!(out, ",\"mutation\":{{\"file\":\"{}\",\"line\":{line},\"col\":{col}}}", json_esc(&file.name));
             }
             if let Some(ref h) = d.hint {
-                out.push_str(&format!(",\"suggest\":{{\"p\":[{},{}],\"s\":\"{}\"}}", d.span.start, d.span.end, json_esc(h)));
+                let _ = write!(out, ",\"suggest\":{{\"p\":[{},{}],\"s\":\"{}\"}}", d.span.start, d.span.end, json_esc(h));
             }
             if let Some(ref fx) = d.fix {
                 let at = fx.at;
-                out.push_str(&format!(
+                let _ = write!(out,
                     ",\"fix\":{{\"line\":{},\"p\":[{at},{}],\"old\":\"{}\",\"new\":\"{}\"}}",
                     fx.line, at + fx.old.len(),
                     json_esc(&fx.old),
                     json_esc(&fx.new)
-                ));
+                );
             }
-            out.push_str("}\n");
+            out.push('}');
         }
-        out
     }
 }
 

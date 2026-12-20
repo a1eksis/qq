@@ -261,7 +261,7 @@ bad() uint uses alloc:
     Case(
         "w48_vec_for_move_owning_e123_err", "temporal", "check", "err:E123",
         """import std/vec
-f(vv *vec.Vec<vec.Vec<uint>>):
+f(vv *vec.Vec<vec.Vec<uint>>) uses alloc:
  for x in vv:
   _ = x
 """,
@@ -353,7 +353,7 @@ f(x S0) uses alloc:
         "import std/vec\n"
         + "".join(f"struct S{i}: item S{i+1}\n" for i in range(80))
         + """struct S80: inner vec.Vec<uint>
-f(x S0):
+f(x S0) uses alloc:
  y=x
  _=y
  _=x
@@ -364,7 +364,7 @@ f(x S0):
         "import std/vec\n"
         + "".join(f"enum E{i}: More(E{i+1}), End\n" for i in range(40))
         + """enum E40: Item(vec.Vec<uint>), End
-f(x E0):
+f(x E0) uses alloc:
  y=x
  _=y
  _=x
@@ -453,6 +453,43 @@ b() uses alloc:
         """import std/str
 enum E: A(str.Buf), B(str.Buf), End
 f(e *E) uses alloc: match e { .A(x) | E.B(x): x.close(), _: return }
+""", selfhost_strict=True,
+    ),
+    Case(
+        "global_owner_move", "temporal", "check", "err:E123",
+        """struct Leaf: n uint
+Leaf.close() {}
+mut G Leaf
+mut H=trust { G }
+mut I=trust { if true: G as Leaf else: Leaf{2} }
+relay<T>(x T) T: x
+take(x Leaf) {}
+call() uses mem: take(G)
+forward() uses mem: _=relay(G)
+retg() Leaf uses mem: G
+discard() uses mem: _=G
+""", min_count=6, selfhost_strict=True,
+    ),
+    Case(
+        "global_owner_bind", "temporal", "check", "err:E123",
+        """struct Leaf: n uint
+Leaf.close() {}
+enum E: A(Leaf), B
+mut M E
+mut O ?Leaf
+arm() uses mem: match M { A(x): x.close(), B: {} }
+cond() uses mem: if x=O: x.close()
+loop() uses mem: while O as x: x.close()
+""", min_count=3, selfhost_strict=True,
+    ),
+    Case(
+        "global_owner_borrow", "temporal", "check", "pass",
+        """struct Leaf: n uint
+Leaf.close() {}
+mut G Leaf
+mut H=trust { G.n }
+read(x *Leaf) uint: x.n
+f() uses mem { G.n=3; _=read(&G); _=G.n; G.close() }
 """, selfhost_strict=True,
     ),
 ]

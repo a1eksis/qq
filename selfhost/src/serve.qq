@@ -25,13 +25,14 @@ struct Watch:
 struct Session:
  sm tys.Sema
  plan query_cache.Plan
+ graph impact.Graph
  watch Watch
  vpool VerifyPool
- check_out,safety_out,sig,scratch,x_buf Buf
+ check_out,safety_out,cost_out,sig,scratch,x_buf Buf
  x_map map.StrMap
  x_vals Vec<str>
  x_pool pool.Pool
- valid bool
+ valid,typed bool
 
 Watch.clear() uses alloc:
  ready=false; req_files.clear(); miss_paths.clear(); watch_dirs.clear(); dir_raws.clear()
@@ -209,15 +210,16 @@ Watch.same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool,scratch *Buf) b
  true
 
 Session._clear_caches() uses alloc:
- check_out.clear(); safety_out.clear(); sig.clear()
+ check_out.clear(); safety_out.clear(); cost_out.clear(); sig.clear()
  x_map.clear(); x_vals.clear(); x_pool.rewind(pool.PoolMark{})
 
 Session.close() uses alloc mem sync:
  vpool.close()
  watch.close()
  plan.close()
+ drop_val(&graph)
  close_checked(&sm)
- check_out.close(); safety_out.close(); sig.close(); scratch.close(); x_buf.close()
+ check_out.close(); safety_out.close(); cost_out.close(); sig.close(); scratch.close(); x_buf.close()
  x_map.close(); x_vals.close(); x_pool.close()
 
 // Keep the large tables allocated across revisions. Every index restarts at zero.
@@ -258,6 +260,12 @@ Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io
  // A failed dependency can still leave every requested root complete.
  if roots && (valid || files.len<=plan.edges.len) && same_roots(files,sp): return true
  if !roots && valid && plan.edges.len>0 && plan.edges.len==ctx.files.len && watch.same(ctx,files,sp,&vpool,&scratch): return true
+ if typed:
+  graph.clear()
+  ctx.original_calls.clear()
+  _clear_checker(&sm)
+  plan.rewind(ctx,plan.edges.len)
+  typed=false
  watch.clear()
  use edits=vec.new<load.Edit>()
  if roots || plan.edges.len==0: plan.rewind(ctx,0)
@@ -278,24 +286,38 @@ Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io
  _clear_caches()
  valid
 
-// The checker expands default arguments in place. Context must see the original call.
-Session.check(report bool) uses alloc mem io:
- if (report&&safety_out.len>0)||(!report&&check_out.len>0): return
+// Default arguments are materialized in place. Keep the source view between
+// requests and restore the checked argument lists only for semantic queries.
+_swap_defaults(ctx *Ctx,source bool):
+ n=ctx.original_calls.len
+ for i..n:
+  j=if source: n-i-1 else: i
+  c=ctx.original_calls[j]; ex=&ctx.exprs[c.id]
+  saved=DefaultCall{c.id,ex.d,ex.ival}
+  ex.d=c.start; ex.ival=c.n
+  ctx.original_calls[j]=saved
+
+Session._begin_typed() uses alloc mem io:
  ctx=sm.ctx
- ctx.parsed_exprs=ctx.exprs.len
- if report: _=safety_report.report(&sm,true,&safety_out)
- else: chk.check_into(&sm,false,false,false,0)
- ctx.parsed_exprs=0
- for i..ctx.original_calls.len:
-  c=ctx.original_calls[ctx.original_calls.len-1-i]
-  ctx.exprs[c.id].d=c.start
-  ctx.exprs[c.id].ival=c.n
- ctx.original_calls.clear()
- if !report: autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out)
- dst=if report: &safety_out else: &check_out
+ if typed: _swap_defaults(ctx,false)
+ else:
+  ctx.parsed_exprs=ctx.exprs.len
+  chk.check_into(&sm,true,false,false,0)
+  ctx.parsed_exprs=0
+  typed=true
+
+Session.check(op str,files *Vec<str>) str uses alloc mem io:
+ if op=="safety" && safety_out.len>0: return safety_out.as_str()
+ if op=="cost" && cost_out.len>0: return cost_out.as_str()
+ if op=="c" && check_out.len>0: return check_out.as_str()
+ ctx=sm.ctx; _begin_typed()
+ if op=="safety": _=safety_report.report(&sm,true,&safety_out)
+ elif op=="cost": _=cost.report(&sm,files,true,&cost_out)
+ else: autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out,false)
+ _swap_defaults(ctx,true)
+ dst=if op=="safety": &safety_out elif op=="cost": &cost_out else: &check_out
  if !str.is_utf8(dst.as_str()) { dst.clear(); _error(dst,"invalid UTF-8 result") }
- _clear_checker(&sm)
- plan.rewind(ctx,plan.edges.len)
+ dst.as_str()
 
 _word(s str,pos *uint) str:
  i=*pos
@@ -317,15 +339,22 @@ _text(out *Buf,s str) uses alloc:
 
 Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc mem io sync:
  pos=0; op=_word(line,&pos)
- name=if op=="x": _word(line,&pos) else: ""
+ named=op in "x","impact"
+ name=if named: _word(line,&pos) else: ""
  opt=_word(line,&pos)
- cap=0; bad=false
+ cap=0; bad=false; tests=false; count=false
  if op=="x" && opt in "-b","--bytes":
   cap=str.parse_u64(_word(line,&pos)) !_ { 0 }
   bad=cap<4 || _word(line,&pos).len>0
+ elif op=="impact":
+  while opt.len>0:
+   if opt=="--tests": tests=true
+   elif opt=="--count": count=true
+   else { bad=true; break }
+   opt=_word(line,&pos)
  elif opt.len>0: bad=true
- if bad || !(op in "c","s","x","safety") || (op=="x" && name.len==0):
-  _error(out,"expected c | safety | s | x Name [-b N]")
+ if bad || (!named && !(op in "c","s","safety","cost")) || (named && name.len==0):
+  _error(out,"expected c | safety | cost | s | x Name [-b N] | impact Name [--tests] [--count]")
   return false
  msg=resolve_inputs(sp,files)
  if msg.len>0 { _error(out,msg); return false }
@@ -334,10 +363,19 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out)
   else: _error(out,"cannot load project")
   return false
- if op in "c","safety":
-  check(op=="safety")
-  out.push(if op=="c": check_out.as_str() else: safety_out.as_str())
+ if op in "c","safety","cost":
+  out.push(check(op,files))
   return true
+ elif op=="impact":
+  _begin_typed()
+  if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out,false)
+  else:
+   out.push("{\"ok\":true,\"out\":")
+   err=graph.report(&sm,name,count,true,tests,out)
+   if err.len>0 { out.clear(); query_error_json(name,err,out) }
+   else: out.push("}\n")
+  _swap_defaults(ctx,true)
+  return false
  elif op=="s":
   if sig.len==0:
    use s=str.buf_new()

@@ -140,11 +140,11 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint) uses alloc mem io sync net
  if vm.fn_lay_s[fid] == NO: _build_fn_lay(vm, fid)
  if vm.flow != FL_NONE { vm.call_depth--; return }
  f = vm.sm.fns[fid]; fsz = vm.fn_lay_sz[fid]
- osp = vm.sp; ofp = vm.fp; ols = vm.lay_s; oself = vm.self_slot; ofn = vm.cur_fn; ocb = vm.clean.len; osk = vm.ret_skip_lid
+ osp = vm.sp; ofp = vm.fp; ols = vm.lay_s; oself = vm.self_slot; ofn = vm.cur_fn; ocb = vm.clean.len; osk = vm.ret_skip_lid; oig = vm.ignore_fail_eid
  nfp = if fsz > 0: sp_alloc(vm, fsz, 16) else: vm.sp
  if vm.flow != FL_NONE { vm.call_depth--; return }
  if fsz > 0: mem_zero(vm, nfp, fsz)
- vm.fp = nfp; vm.lay_s = vm.fn_lay_s[fid]; vm.cur_fn = fid; vm.ret_skip_lid = NO
+ vm.fp = nfp; vm.lay_s = vm.fn_lay_s[fid]; vm.cur_fn = fid; vm.ret_skip_lid = NO; vm.ignore_fail_eid = NO
  vm.self_slot = if f.recv != NO: nfp else: 0
  if f.recv != NO: wr_u64(vm, vm.self_slot, self_v)
  elif arg_n == 0 && drop_plan.is_helper(vm.sm, fid): wr_u64(vm, loc_addr(vm, 0), self_v)
@@ -183,7 +183,19 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint) uses alloc mem io sync net
     else { mem_copy(vm, sret, rs, vm.sm.ty_size(f.ret)); vm.ret_val = sret }
    elif vm.flow == FL_NONE: vm.ret_val = 0
   elif vm.flow == FL_FAIL: _exec_cleanups(vm, ocb, NO)
- vm.clean.len = ocb; vm.sp = osp; vm.fp = ofp; vm.lay_s = ols; vm.self_slot = oself; vm.cur_fn = ofn; vm.ret_skip_lid = osk; vm.call_depth--
+ vm.clean.len = ocb; vm.sp = osp; vm.fp = ofp; vm.lay_s = ols; vm.self_slot = oself; vm.cur_fn = ofn; vm.ret_skip_lid = osk; vm.ignore_fail_eid = oig; vm.call_depth--
+
+push_pending(vm *Vm, eid, r uint) uses alloc mem io sync net:
+ if vm.flow != FL_NONE: return
+ cf = drop_plan.pending_cf(vm.sm, eid)
+ if cf != NO:
+  ty = vm.sm.einfo[eid].ty; s = r
+  if is_scalar(vm.sm, ty) { s = sp_alloc(vm, vm.sm.ty_size(ty), vm.sm.ty_align(ty)); if vm.flow != FL_NONE { return }; wr_scalar(vm, s, ty, r) }
+  vm.clean.push(Cleanup{is_use=true s=s cfid=cf}); return
+ dcf = drop_plan.discard_cf(vm.sm, eid); if dcf == NO: return
+ ty = vm.sm.einfo[eid].ty; msp = vm.sp; s = r
+ if is_scalar(vm.sm, ty) { s = sp_alloc(vm, vm.sm.ty_size(ty), vm.sm.ty_align(ty)); if vm.flow != FL_NONE { return }; wr_scalar(vm, s, ty, r) }
+ _call_drop(vm, dcf, s); vm.sp = msp
 
 _call_drop(vm *Vm, cfid, addr uint) uses alloc mem io sync net:
  if cfid == NO || vm.flow != FL_NONE: return
@@ -339,7 +351,12 @@ exec_stmt(vm *Vm, sid uint) uses alloc mem io sync net:
 
 _exec_assign(vm *Vm, sid uint, st Stmt, si tys.StmtInfo):
  te = vm.sm.ctx.exprs[st.a]
- if te.kind == EK_IDENT && te.s == "_" { _=eval_val(vm, st.c, NO); return }
+ if te.kind == EK_IDENT && te.s == "_":
+  fal = vm.sm.einfo[st.c].fallible
+  if fal: vm.ignore_fail_eid = st.c
+  _=eval_val(vm, st.c, NO)
+  if fal { if vm.ignore_fail_eid == 0xfffffffffffffffe { vm.flow = FL_NONE; vm.err_tag = 0 }; vm.ignore_fail_eid = NO }
+  return
  if si.is_new { eval_into(vm, st.c, si.var_ty, loc_addr(vm, si.var_id)); push_imp(vm, si.var_id, true); return }
  tt = vm.sm.einfo[st.a].ty
  if st.b == AO_SET && te.kind == EK_IDENT && vm.sm.einfo[st.a].rk == tys.RK_LOCAL:

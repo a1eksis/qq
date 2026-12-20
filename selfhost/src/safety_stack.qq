@@ -1,7 +1,10 @@
 /// Static worst-case stack usage bound check (`--stack-limit N`, `E136`).
 
 import ast.*; import tys.*
+struct Cost: frame uint, stack ?uint, alloc_sites, realloc_sites uint, indirect bool
+
 struct SlScan:
+ alloc_sites, realloc_sites uint
  cur, ret_ty uint
  c_s, c_n uint
  ind_ex uint
@@ -9,16 +12,15 @@ struct SlScan:
  seen *Vec<byte>
 
 struct SlDfs:
+ diagnose bool
  sm *Sema
  limit uint
  cpool *Vec<uint>
  cs, cn, ind, frames *Vec<uint>
- color Vec<byte>
- state Vec<byte> // 0=unvisited, 1=unbounded, 2=bounded
+ state Vec<byte> // 0=new, 1=unbounded, 2=bounded, 3=visiting
  memo Vec<uint>
  ch_s, ch_n, ch_pool, stk Vec<uint>
- rep_cyc, rep_ind Vec<byte>
-SlDfs.close() uses alloc { color.close(); state.close(); memo.close(); ch_s.close(); ch_n.close(); ch_pool.close(); stk.close(); rep_cyc.close(); rep_ind.close() }
+SlDfs.close() uses alloc { state.close(); memo.close(); ch_s.close(); ch_n.close(); ch_pool.close(); stk.close() }
 
 _sat_add(a, b uint) uint:
  mx = ~0
@@ -158,7 +160,10 @@ _scan_expr(sm *Sema, id uint, sc *SlScan, cpool *Vec<uint>) uses alloc mem:
    et = sm.einfo[id].ty
    if et != NO && !_is_scalar(sm, et): _add_slot(sm, &sc.cur, et)
   elif rk == RK_BUILTIN && cei.r1 == BI_DROP_VAL && cei.r2 != NO: _add_callee(sc, cpool, cei.r2)
-  elif rk == RK_BUILTIN || rk == RK_EXTERN || rk == RK_CONST: _ = 0
+  elif rk == RK_BUILTIN:
+   if cei.r1 == BI_ALLOC: sc.alloc_sites++
+   elif cei.r1 == BI_REALLOC: sc.realloc_sites++
+  elif rk == RK_EXTERN || rk == RK_CONST: _ = 0
   elif cei.ty != NO && (sm.tys[cei.ty].kind == K_FNPTR || sm.tys[cei.ty].kind == K_CLOSURE):
    if sc.ind_ex == NO: sc.ind_ex = id
   rt = sm.einfo[id].ty
@@ -228,10 +233,11 @@ _emit_over(sm *Sema, fi, ln, col uint, nm str, tot, lim uint, ch str) uses alloc
 
 _dfs(d *SlDfs, u uint) bool uses alloc mem io:
  st = d.state[u]
- if st != 0: return st == 2
- if d.color[u] == 1:
-  if d.rep_cyc[u] == 0:
-   d.rep_cyc[u] = 1; pos = 0
+ if st == 3:
+  // The first back edge proves this function unbounded, even while its scan finishes.
+  d.state[u] = 1
+  if d.diagnose:
+   pos = 0
    for i..d.stk.len { if d.stk[i] == u { pos = i; break } }
    use cyc = vec.with_cap<uint>(d.stk.len - pos + 1)
    for i in pos..d.stk.len: cyc.push(d.stk[i])
@@ -242,34 +248,46 @@ _dfs(d *SlDfs, u uint) bool uses alloc mem io:
    f = d.sm.fns[u]; msg = d.sm.ctx.sp.take(&sb)
    err_code(d.sm.ctx, "E136", f.file, f.line, f.col, msg)
   return false
- d.color[u] = 1; d.stk.push(u); unb = false
- if d.ind[u] != NO:
-  unb = true
-  if d.rep_ind[u] == 0:
-   d.rep_ind[u] = 1; ex = d.sm.ctx.exprs[d.ind[u]]
-   sb = str.buf_with_cap(128)
-   nm = safety_util.fn_disp(d.sm, d.sm.fns[u])
-   sb.push("unbounded stack usage: indirect call in '"); sb.push(nm)
-   sb.push("' under --stack-limit "); sb.push_u64(d.limit)
-   msg = d.sm.ctx.sp.take(&sb)
-   err_code(d.sm.ctx, "E136", ex.file, ex.line, ex.col, msg)
+ if st != 0: return st == 2
+ d.state[u] = 3; d.stk.push(u)
+ unb = d.ind[u] != NO
+ if unb && d.diagnose:
+  ex = d.sm.ctx.exprs[d.ind[u]]
+  sb = str.buf_with_cap(128)
+  nm = safety_util.fn_disp(d.sm, d.sm.fns[u])
+  sb.push("unbounded stack usage: indirect call in '"); sb.push(nm)
+  sb.push("' under --stack-limit "); sb.push_u64(d.limit)
+  msg = d.sm.ctx.sp.take(&sb)
+  err_code(d.sm.ctx, "E136", ex.file, ex.line, ex.col, msg)
  msub = 0; best = NO; s0 = d.cs[u]; n0 = d.cn[u]
  for i..n0:
   c = d.cpool[s0 + i]
   if !_dfs(d, c): unb = true
   elif best == NO || d.memo[c] > msub { msub = d.memo[c]; best = c }
- d.stk.len--; d.color[u] = 2
+ d.stk.len--
  if unb { d.state[u] = 1; return false }
+ d.memo[u] = _sat_add(d.frames[u], msub); d.state[u] = 2
+ if !d.diagnose: return true
  ps = d.ch_pool.len; d.ch_pool.push(u); pn = 1
  if best != NO:
   bs = d.ch_s[best]; bn = d.ch_n[best]
   for i..bn { cv = d.ch_pool[bs + i]; d.ch_pool.push(cv) }
   pn += bn
- d.ch_s[u] = ps; d.ch_n[u] = pn; d.memo[u] = _sat_add(d.frames[u], msub); d.state[u] = 2
+ d.ch_s[u] = ps; d.ch_n[u] = pn
  true
 
 check_stack_limit(sm *Sema, has_lim bool, limit uint) uses alloc mem io:
  if !has_lim: return
+ use unused = vec.new<Cost>()
+ _analyze(sm, limit, true, &unused)
+
+/// One record per checked function. An unknown callee makes the whole chain unknown.
+estimates(sm *Sema) Vec<Cost> uses alloc mem io:
+ rows = vec.with_cap<Cost>(sm.fns.len)
+ _analyze(sm, 0, false, &rows)
+ rows
+
+_analyze(sm *Sema, limit uint, diagnose bool, rows *Vec<Cost>) uses alloc mem io:
  nf = sm.fns.len
  use cpool = vec.new<uint>(); use cs = vec.with_cap<uint>(nf); use cn = vec.with_cap<uint>(nf)
  use ind = vec.with_cap<uint>(nf); use frames = vec.with_cap<uint>(nf)
@@ -293,9 +311,13 @@ check_stack_limit(sm *Sema, has_lim bool, limit uint) uses alloc mem io:
    pt = sm.fparams[f.par_s + pi].ty
    if pt != NO && (!_is_scalar(sm, pt) || sbase + pi >= 8 || sc.addr[pi] != 0): _add_slot(sm, &cur, pt)
   cs.push(sc.c_s); cn.push(sc.c_n); ind.push(sc.ind_ex); frames.push(_sat_align(cur, 16))
+  if !diagnose: rows.push(Cost{frame=frames[fi] alloc_sites=sc.alloc_sites realloc_sites=sc.realloc_sites indirect=sc.ind_ex!=NO})
   for k..sc.c_n: sc.seen[cpool[sc.c_s + k]] = 0
- use d = SlDfs{sm=sm limit=limit cpool=&cpool cs=&cs cn=&cn ind=&ind frames=&frames color=vec.with_cap<byte>(nf) state=vec.with_cap<byte>(nf) memo=vec.with_cap<uint>(nf) ch_s=vec.with_cap<uint>(nf) ch_n=vec.with_cap<uint>(nf) ch_pool=vec.new<uint>() stk=vec.new<uint>() rep_cyc=vec.with_cap<byte>(nf) rep_ind=vec.with_cap<byte>(nf)}
- for _i..nf { d.color.push(0); d.state.push(0); d.memo.push(0); d.ch_s.push(0); d.ch_n.push(0); d.rep_cyc.push(0); d.rep_ind.push(0) }
+ use d = SlDfs{=diagnose sm=sm limit=limit cpool=&cpool cs=&cs cn=&cn ind=&ind frames=&frames state=vec.with_cap<byte>(nf) memo=vec.with_cap<uint>(nf) ch_s=vec.with_cap<uint>(nf) ch_n=vec.with_cap<uint>(nf) ch_pool=vec.new<uint>() stk=vec.new<uint>()}
+ for _i..nf { d.state.push(0); d.memo.push(0); d.ch_s.push(0); d.ch_n.push(0) }
+ if !diagnose:
+  for i..nf { if _dfs(&d, i): rows[i].stack = d.memo[i] }
+  return
  use roots = vec.new<uint>()
  for fi..nf { f = sm.fns[fi]; if !f.is_test && f.recv == NO && f.name == "main" { roots.push(fi) } }
  if roots.len == 0:

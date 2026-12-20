@@ -89,18 +89,18 @@ _parse_hdr_len(hdr str) ?uint:
  none
 
 _send_msg(body str) uses io alloc:
- use hb=str.buf_with_cap(32+(if body.len<=4096: body.len else: 0))
+ hb=str.buf_with_cap(32+(if body.len<=4096: body.len else: 0))
  hb.push(f"Content-Length: {body.len}\r\n\r\n")
  if body.len<=4096 { hb.push(body); _=io.write_all_fd(1,hb.as_str()) }
  elif io.write_all_fd(1,hb.as_str()): _=io.write_all_fd(1,body)
 
 _send_res(id_raw str, res str) uses io alloc:
- use sb = str.buf_with_cap(id_raw.len + res.len + 36)
+ sb = str.buf_with_cap(id_raw.len + res.len + 36)
  sb.push(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{res}}}")
  _send_msg(sb.as_str())
 
 _send_err(id_raw str, code int, msg str) uses io alloc:
- use sb = str.buf_with_cap(id_raw.len + msg.len + 64)
+ sb = str.buf_with_cap(id_raw.len + msg.len + 64)
  sb.push(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"error\":{{\"code\":{code},\"message\":"); json.push_str(&sb, msg); sb.push("}}")
  _send_msg(sb.as_str())
 
@@ -182,7 +182,7 @@ _eat(p *json.Parser,c byte) bool:
 _change_text(arr str,out *Buf) bool uses alloc:
  p=json.parser(arr)
  if !_eat(&p,'['): return false
- use key=str.buf_new()
+ key=str.buf_new()
  while _eat(&p,'{'):
   found=false
   while true:
@@ -212,7 +212,7 @@ _parse_doc(ctx *Ctx,path,text str,idents *Vec<uint>) uint uses alloc mem io:
  ctx.quiet = true
  ctx.files.push(File{=path src=text})
  toks=lex.lex_vec(ctx,0,text)
- if ctx.errs>0 { toks.close(); return NO }
+ if ctx.errs>0: return NO
  for t in toks:
   if t.kind==tok.TK_IDENT: idents.push(t.start)
  st = str.path_stem(path)
@@ -243,7 +243,7 @@ _tok_width(line str,i uint) uint:
  end-i
 
 _publish(uri str,v int,diagnostics str) uses alloc io:
- use sb=str.buf_with_cap(uri.len+diagnostics.len+128)
+ sb=str.buf_with_cap(uri.len+diagnostics.len+128)
  sb.push("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
  json.push_str(&sb,uri)
  if v!=NO: sb.push(f",\"version\":{v}")
@@ -296,7 +296,7 @@ Docs.publish(i uint) uses io alloc mem:
  _publish(entries[i].uri,entries[i].version,reply.as_str())
 
 Docs._select(params str) bool uses alloc mem io:
- use ub=str.buf_new()
+ ub=str.buf_new()
  if !_get_uri(params,&ub): return false
  i=idx.get(ub.as_str()) else return false
  _load(i); true
@@ -304,8 +304,8 @@ Docs._select(params str) bool uses alloc mem io:
 Docs.format(id_raw,params str) uses io alloc mem:
  if !_select(params) || !parsed { _send_res(id_raw,"[]"); return }
  text=entries[current].text
- use fb = fmt.format_src(text, fmt.FM_CANON); formatted = fb.as_str()
- use sb = str.buf_with_cap(formatted.len + 96)
+ fb = fmt.format_src(text, fmt.FM_CANON); formatted = fb.as_str()
+ sb = str.buf_with_cap(formatted.len + 96)
  ln = li.offs.len - 1
  sb.push(f"[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{ln},\"character\":{_utf16(sigs.get_line(text,&li,ln+1))}}}}},\"newText\":")
  json.push_str(&sb, formatted); sb.push("}]")
@@ -392,7 +392,7 @@ Docs.hover(id_raw,params str) uses io alloc mem:
  ln=_get_u64(po,"line"); off=0
  word=if ln<li.offs.len: _word_at(sigs.get_line(entries[current].text,&li,ln+1),_get_u64(po,"character"),&off) else: ""
  if word.len==0 || !_identifier(li.offs[ln]+off,word) { _send_res(id_raw,"null"); return }
- use md = str.buf_new(); md.push("```qq\n"); hits = 0
+ md = str.buf_new(); md.push("```qq\n"); hits = 0
  m=ctx.mods[0]; dl_line=0
  for di..m.decl_n:
   if hits >= 4: break
@@ -405,14 +405,14 @@ Docs.hover(id_raw,params str) uses io alloc mem:
  if hits == 0 { _send_res(id_raw, "null"); return }
  md.push("\n```")
  _push_docs(entries[current].text,&li,dl_line,&md)
- use sb = str.buf_with_cap(md.len + 48)
+ sb = str.buf_with_cap(md.len + 48)
  sb.push("{\"contents\":{\"kind\":\"markdown\",\"value\":"); json.push_str(&sb, md.as_str()); sb.push("}}")
  _send_res(id_raw, sb.as_str())
 
 run_lsp() int uses io alloc mem:
- use rd = Reader{buf=str.buf_new()}
- use docs = Docs{idx=map.str_new() current=NO}
- use msg = str.buf_new(); use meth = str.buf_new(); use ub = str.buf_new(); use tb = str.buf_new()
+ rd = Reader{buf=str.buf_new()}
+ docs = Docs{idx=map.str_new() current=NO}
+ msg = str.buf_new(); meth = str.buf_new(); ub = str.buf_new(); tb = str.buf_new()
  shutdown = false; code int = 0
  while rd.read_msg(&msg):
   ms = msg.as_str()

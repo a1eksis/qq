@@ -43,14 +43,16 @@ Pin the compiler and `std/` to the same revision. The command and output formats
 ```sh
 ./bin/qq c --json examples/hello.qq
 ./bin/qq check --fix --dry-run --json examples/hello.qq
-printf 'c\ns\nx main -b 512\nsafety\n' | ./bin/qq serve examples/hello.qq
+printf 'c\ns\nx main -b 512\nsafety\ncost\nimpact main --count\n' | ./bin/qq serve examples/hello.qq
 ```
 
-- `qq c --json` returns one JSON object. Check `ok` and route diagnostics by `code`. Treat messages as display text and tolerate additional fields. The Rust bootstrap command `qqc check --json` emits individual diagnostic records and can be silent on success.
+- `qq c --json` and `qqc check --json` return one object per check. Exit status 0 means success, 1 means a check or input failed and 2 means an invocation error. Invocation errors include an E001 diagnostic. Read `ok` and route entries in the optional `errors` and `warnings` arrays by `code`. Repairs can add `fixed` and `edits`. Treat messages as display text and tolerate additional fields. Timings go to stderr.
+- Existing Rust bootstrap consumers can use `qqc check --jsonl` for individual diagnostic records, a separate repair summary when applicable and no output on clean success.
 - When `E130` reports an invalidated borrow, the main location points to its use. If the compiler tracked the earlier mutation, `mutation` gives its `file`, `line` and `col`. Both locations use one-based lines and columns.
 - `qq impact Vec.reserve --tests --json std/vec` lists tests that depend on the method through known static edges. Include each reported `file` when running `qq d`. Dynamic calls may be missing.
 - A dry run reports proposed edits without writing changes. Each edit has a `file`, a half-open byte range `p` and replacement text `s`. Apply edits to the original bytes in descending offset order per file. A proposed fix can still return a failing check status. Use `qq check --fix --atomic` to recheck before writing.
-- `qq serve` reads one UTF-8 request per line and writes one JSON reply per request. Send `c` for a check, `s` for signatures, `x NAME -b N` for context or `safety` for a safety report. Close stdin to end the session. A successful safety report can still contain unresolved obligations.
+- `qq serve` reads one UTF-8 request per line and writes one JSON reply per request. Send `c`, `safety` or `cost` for a report. Read `out` for signatures (`s`), context (`x NAME -b N`) and reverse dependencies (`impact NAME [--tests] [--count]`). Close stdin to end the session. A successful safety report can still contain unresolved obligations.
+- `qq cost --json examples/hello.qq` lists inferred effects, estimated stack and frame sizes, and direct allocation sites in each function. Use runtime measurements for peak memory and allocation counts.
 
 Run the [protocol checks](bench/README.md#checks) when changing diagnostics, edits or the query session.
 

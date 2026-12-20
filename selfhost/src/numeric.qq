@@ -1,0 +1,109 @@
+/// Numeric literal inference and operand compatibility.
+import ast.*; import chk.*; import tys.*; import cexpr.*
+
+// Count significant bits after stripping trailing zeroes.
+fits_float(v,ty uint) bool: clz(v)+ctz(v)>=(if ty==T_F32: 64-24 else: 64-53)
+
+float_bits(sm *Sema,v uint,neg bool,ty uint) uint uses mem:
+ bits=interp_expr.eval_cast_scalar(sm,v,T_U64,ty)
+ if neg: bits^=if ty==T_F32: 1<<31 else: 1<<63
+ bits
+
+as_float(fc *FnCtx,id,v uint,neg,ovf bool,ty,site uint) uint uses io alloc mem:
+ sm=fc.sm
+ if fc.report && (ovf || !fits_float(v,ty)):
+  e=sm.ctx.exprs[site]
+  err_code(sm.ctx,"E116",e.file,e.line,e.col,if ty==T_F32: "integer not exactly representable as 'f32'" else: "integer not exactly representable as 'f64'")
+ bits=float_bits(sm,v,neg,ty)
+ sm.einfo[id].rk=RK_CONST; sm.einfo[id].r1=bits; sm.einfo[id].r2=1
+ ty
+
+integer(fc *FnCtx,id,ein,site uint) uint uses io alloc mem:
+ sm=fc.sm; ctx=sm.ctx
+ neg=id!=site
+ ty=if neg: T_I64 else: T_U64
+ if ein==T_F32 || ein==T_F64: ty=as_float(fc,id,ctx.exprs[id].ival,false,false,ein,site)
+ else:
+  sm.einfo[id].rk=RK_NONE
+  if ein!=NO && sm.is_int(ein): ty=ein
+  if neg || ty!=T_U64:
+   e=ctx.exprs[site]
+   safety_util.check_int_lit_range(sm,ctx.exprs[id].ival,neg,ty,e.file,e.line,e.col,fc.report)
+ sm.einfo[id].ty=ty
+ ty
+
+_check_pair(fc *FnCtx,a,b uint,e Expr) uses alloc mem io:
+ if fc.report && a!=T_ERR && b!=T_ERR && fc.sm.is_float(a)!=fc.sm.is_float(b):
+  err_code(fc.sm.ctx,"E116",e.file,e.line,e.col,"both operands must be floating point")
+
+comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
+ member=e.kind==EK_IN; ctx=fc.sm.ctx
+ n=if member: e.c+1 else: e.b
+ first=NO; best=consts.POS
+ for i..n:
+  id=if !member: ctx.ids[e.a+i] elif i==0: e.a else: ctx.ids[e.b+i-1]
+  r=consts.rank(fc,id)
+  if first==NO || r>best { first=id; best=r }
+  if best==consts.FIXED: break
+ if first==NO: return T_BOOL
+ // A generic list item still takes its hint from the tested value.
+ hint=if member && first!=e.a: check_expr(fc,e.a,NO) else: NO
+ t=check_expr_m(fc,first,hint,consts.MODE_CMP)
+ use_head=hint!=NO && !fc.sm.is_float(t)
+ if use_head:
+  _check_pair(fc,hint,t,ctx.exprs[first])
+  t=hint
+ for i..n:
+  id=if !member: ctx.ids[e.a+i] elif i==0: e.a else: ctx.ids[e.b+i-1]
+  if id==first || (use_head && id==e.a): continue
+  v=check_expr_m(fc,id,t,consts.MODE_CMP)
+  x=ctx.exprs[id]
+  if !member: safety_util.check_mixed_cmp(fc.sm,t,v,x.file,x.line,x.col,fc.report)
+  _check_pair(fc,t,v,x)
+ T_BOOL
+
+binary(fc *FnCtx, ex Expr, ein uint) uint uses io alloc mem:
+ op = ex.a
+ if op == BO_DIV || op == BO_REM: fc.eff |= EFF_DIV
+ if op == BO_LAND || op == BO_LOR { _=check_expr(fc, ex.b, T_BOOL); _=check_expr(fc, ex.c, T_BOOL); return T_BOOL }
+ ic = is_cmp(op); aexp = if !ic && ein != NO && (fc.sm.is_int(ein) || fc.sm.is_float(ein)): ein else: NO
+ lt = T_ERR; rt = T_ERR
+ rank=if aexp==NO || aexp==T_F32 || aexp==T_F64: consts.rank(fc,ex.b) else: consts.FIXED
+ if rank!=consts.FIXED && rank<consts.rank(fc,ex.c) { rt = check_expr(fc, ex.c, aexp); lt = check_expr_m(fc, ex.b, rt, consts.MODE_CMP) }
+ else { lt = check_expr(fc, ex.b, aexp); rt = check_expr_m(fc, ex.c, lt, consts.MODE_CMP) }
+ safety_util.check_ptr_bin(fc, lt, rt, op, ex.file, ex.line, ex.col)
+ _check_pair(fc,lt,rt,ex)
+ if fc.report && ((BO_OR<=op<=BO_SHR)||op==BO_REM) && (fc.sm.is_float(lt)||fc.sm.is_float(rt)):
+  err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"invalid binary operator on float")
+ if ic { safety_util.check_mixed_cmp(fc.sm, lt, rt, ex.file, ex.line, ex.col, fc.report); return T_BOOL }
+ if op == BO_SHL || op == BO_SHR || !fc.sm.can_widen(lt, rt): lt else: rt
+
+_fixed_float(ctx *Ctx,id uint) bool:
+ e=ctx.exprs[id]
+ if e.kind==EK_FLOAT: return false
+ if e.kind==EK_UNARY && e.a==UO_NEG:
+  k=ctx.exprs[e.b].kind
+  return k!=EK_INT && k!=EK_FLOAT
+ true
+
+_operand(sm *Sema,id uint,v consts.CVal,ty uint,rep bool) ?uint uses alloc mem io:
+ if v.is_fl: return interp_expr.eval_cast_scalar(sm,v.val,v.ty,ty)
+ if v.untyped && !v.ovf && fits_float(v.mag,ty): return float_bits(sm,v.mag,v.is_neg,ty)
+ if rep:
+  e=sm.ctx.exprs[id]
+  err_code(sm.ctx,"E116",e.file,e.line,e.col,"expected a float or an exactly representable integer")
+ none
+
+fold(sm *Sema,e Expr,a,b consts.CVal,goal uint,rep bool) consts.CVal uses alloc mem io:
+ ty=NO
+ if a.is_fl && _fixed_float(sm.ctx,e.b): ty=a.ty
+ if b.is_fl && _fixed_float(sm.ctx,e.c): ty=if ty==NO: b.ty else: sm.unify(ty,b.ty)
+ if ty==NO: ty=if goal==NO: T_F64 else: goal
+ x=_operand(sm,e.b,a,ty,rep) else return consts.CVal{}
+ y=_operand(sm,e.c,b,ty,rep) else return consts.CVal{}
+ cmp=is_cmp(e.a)
+ if !cmp && !(BO_ADD<=e.a<=BO_DIV):
+  if rep: err_code(sm.ctx,"E116",e.file,e.line,e.col,"invalid binary operator on float")
+  return consts.CVal{}
+ bits=interp_expr.float_op(e.a,x,y,ty)
+ consts.CVal{ok=true ty=if cmp: T_BOOL else: ty val=bits is_fl=!cmp}

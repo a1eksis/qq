@@ -80,6 +80,38 @@ b3(e E, p *uint) *uint:
         selfhost_strict=True,
     ),
     Case(
+        "result_void_discard_ok", "temporal", "check", "pass",
+        """value() uint: 1
+fall() uint !oops: fail oops
+literal() void: 7
+branch(b bool) void: if b { value() } else { "done" }
+pick(n uint) void: match n { 1: value() }
+guard(b bool) void { b else return; value() }
+handled() void: fall() !oops: _=0
+propagate() void !oops: fall()?
+apply(cb Fn(uint) void): cb(1)
+callback(): apply(|n| n+1)
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "result_void_return_err", "temporal", "check", "err:E116",
+        """value() uint: 1
+literal() void: return 1
+guard(b bool) void { b else return value(); _=0 }
+apply(cb Fn(uint) void): cb(1)
+callback(): apply(|n| { return n+1 })
+""",
+        min_count=3, selfhost_strict=True,
+    ),
+    Case(
+        "result_void_unhandled_err", "temporal", "check", "err:E112",
+        """fall() uint !oops: fail oops
+bad() void: fall()
+""",
+        selfhost_strict=True,
+    ),
+    Case(
         "result_void_tail_err", "temporal", "check", "err:E116",
         """work(x *uint): *x+=1
 lost(x *uint) uint: work(x)
@@ -103,6 +135,82 @@ five(c bool) uint: trust { if c: return 5 }
 six(n uint) uint: if n==0 { 1 } elif n==1 { 2 }
 """,
         min_count=6,
+        selfhost_strict=True,
+    ),
+    Case(
+        "result_inferred_empty_err", "temporal", "check", "err:E116",
+        """struct Leaf: n uint
+Leaf.close() uses mem: n+=1
+work(): _=0
+early(b bool): if b { return } else { Leaf{1} }
+late(b bool): if b { return 2 } else { return }
+guard(b bool) { b else return; Leaf{3} }
+unwrap(x ?uint) { v=x else return; v }
+void_call(b bool): if b { return work() } else { Leaf{4} }
+generic<T>(b bool,v T): if b { return } else { v }
+main(): _=generic(true,1)
+""",
+        min_count=6, must_contain=("missing return value",), selfhost_strict=True,
+    ),
+    Case(
+        "result_empty_callbacks_err", "temporal", "check", "err:E116",
+        """apply(cb Fn(bool) uint) uint: cb(true)
+captured(n uint) uint: apply(|b| { b else return; n })
+plain() { cb=|b bool| { if b { return } else { 7 } }; _=cb(true) }
+inferred(n uint) { cb=|b bool| { b else return; n }; _=cb(true) }
+typed(b bool) ?uint { b else return; 1 }
+""",
+        min_count=4, must_contain=("missing return value",), selfhost_strict=True,
+    ),
+    Case(
+        "result_empty_void_ok", "temporal", "check", "pass",
+        """work(): _=0
+early(b bool) { if b: return; work() }
+guard(b bool) void { b else return; work() }
+empty(b bool): if b { return work() } else { return }
+maybe(b bool) ?uint { b else return none; 3 }
+unwrap(x ?uint) { n=x else return none; n }
+abort(b bool) uses panic { if b: return trap(); 1 }
+callback() { cb=|b bool| { b else return; work() }; cb(true) }
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "result_partial_owner_err", "temporal", "check", "err:E116",
+        """struct Leaf: n uint
+Leaf.close() uses mem: n+=1
+struct Box<T>: item T
+enum E: live(Leaf), empty
+direct(b bool): match b { true: Leaf{1} }
+nested(n uint) Box<Leaf>: match n { 1: Box<Leaf>{Leaf{2}} }
+active(n uint) E: match n { 1: E.empty }
+array(n uint): match n { 1: [Leaf{3}] }
+""",
+        min_count=4, must_contain=("must return a value on all paths",), selfhost_strict=True,
+    ),
+    Case(
+        "result_partial_expression_err", "temporal", "check", "err:E116",
+        """struct Leaf: n uint
+Leaf.close() uses mem: n+=1
+direct(n uint) Leaf: return match n { 0: Leaf{1} }
+local(n uint) uses mem: a=match n { 1: Leaf{2} }
+nested(b bool): return if b { match b { false: Leaf{3} } } else { Leaf{4} }
+""",
+        min_count=3, must_contain=("owning expression must yield a value",), selfhost_strict=True,
+    ),
+    Case(
+        "result_partial_empty_ok", "temporal", "check", "pass",
+        """struct Leaf: n uint
+Leaf.close() uses mem: n+=1
+struct Box: v ?Leaf
+enum E: empty, live(Leaf)
+inactive(n uint) E: match n { 1: E.live(Leaf{2}) }
+maybe(n uint) ?Leaf: match n { 1: Leaf{3} }
+nested(n uint): match n { 1: Box{Leaf{4}} }
+empty(n uint, a Leaf[0]) Leaf[0]: match n { 1: a }
+complete(b bool): match b { true: Leaf{1}, false: Leaf{2} }
+ignored(n uint) uses mem { match n { 1: Leaf{4} }; _=0 }
+""",
         selfhost_strict=True,
     ),
     Case(
@@ -165,8 +273,8 @@ f(c bool) uses alloc:
         """import std/sync
 struct W: c sync.Chan<*int>
 f1(c *sync.Chan<*int>): _ = c
-f2(c ?sync.Chan<*int>): _ = c
-f3(w W): _ = w
+f2(c ?sync.Chan<*int>) uses alloc sync: _ = c
+f3(w W) uses alloc sync: _ = w
 """,
         min_count=3,
         selfhost_strict=True,

@@ -154,7 +154,7 @@ unquote_checked(sp *Pool, raw str, ok *bool) str uses alloc:
    if !hok || cp == 0 || (0xd800 <= cp <= 0xdfff) || cp > 0x10ffff { *ok = false; break }
    _push_utf8(&sb, cp)
   else { *ok = false; break }
- if !(*ok) { sb.close(); return "" }
+ if !(*ok): return ""
  sp.take(&sb)
 
 unquote(sp *Pool, raw str) str uses alloc:
@@ -243,9 +243,9 @@ _parse_dep_val(sp *Pool, name str, raw str) Dep uses alloc:
  s = str.trim(raw)
  bad = Dep{}
  if s.len >= 2 && s[0] == '{' && s[s.len - 1] == '}':
-  use parts = vec.new<str>()
+  parts = vec.new<str>()
   _split_commas(s[1..s.len - 1], &parts)
-  use seen = map.str_new()
+  seen = map.str_new()
   has_p = false; pv = ""
   has_g = false; gv = ""
   has_r = false; rv = "HEAD"
@@ -289,7 +289,7 @@ read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str) bool uses io alloc mem:
 
 parse_deps_str(sp *Pool, text str, out *Vec<Dep>, err *str) bool uses alloc mem:
  in_root = true; in_d = false; saw_d = false
- use seen = map.str_new()
+ seen = map.str_new()
  i = 0
  while true:
   ln = next_toml_line(text, &i)
@@ -309,8 +309,7 @@ parse_deps_str(sp *Pool, text str, out *Vec<Dep>, err *str) bool uses alloc mem:
       vo = true; _=unquote_checked(sp, rv, &vo)
       if !vo { *err = "bad_escape"; return false }
    continue
-  eq = if x = find_eq(ln): x else:
-   *err = "bad_dep_line"; return false
+  eq = find_eq(ln) else { *err = "bad_dep_line"; return false }
   ko = true; k = unquote_checked(sp, ln[..eq], &ko)
   if !ko { *err = "bad_escape"; return false }
   if !is_valid_pkg_name(k) { *err = join2(sp, "bad_pkg:", k); return false }
@@ -344,7 +343,7 @@ _split_lines(text str, out *Vec<str>) uses alloc:
 _edit_deps(sp *Pool, toml_path str, name str, has_new bool, nd Dep, err *str) bool uses io alloc mem:
  text = if fs.path_kind(toml_path) == fs.PK_MISSING: "" else: read_text(sp, toml_path, err)
  if (*err).len > 0: return false
- use lines = vec.new<str>()
+ lines = vec.new<str>()
  _split_lines(text, &lines)
  ds = ast.NO; de = lines.len
  for i..lines.len:
@@ -354,14 +353,14 @@ _edit_deps(sp *Pool, toml_path str, name str, has_new bool, nd Dep, err *str) bo
     if ds != ast.NO { *err = "dup_deps_section"; return false }
     ds = i
    elif ds != ast.NO && de == lines.len: de = i
- use sb = str.buf_new()
+ sb = str.buf_new()
  if ds == ast.NO:
   if !has_new: return true
   for l in lines: sb.push(f"{l}\n")
   if lines.len > 0 && str.trim(lines[lines.len - 1]).len > 0: sb.push_byte('\n')
   sb.push(f"[deps]\n{_fmt_dep_line(sp, nd)}\n")
  else:
-  use body = vec.new<str>()
+  body = vec.new<str>()
   wrote = false
   for i in (ds + 1)..de:
    raw = lines[i]

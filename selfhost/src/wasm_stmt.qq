@@ -133,7 +133,7 @@ _emit_return(g *WGen, eid uint):
  else: _emit_default_ret(g)
 
 _emit_drop(g *WGen, eid uint) { ty = g.sm.einfo[eid].ty; if ty != tys.T_VOID && ty != tys.T_ERR: emit_drop_fp(g) }
-_emit_jump(g *WGen, is_brk bool) { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, lc.cbase); br(&g.b, g.depth - (if is_brk: lc.brk_d else: lc.cnt_d)) }
+_emit_jump(g *WGen, is_brk bool) { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, if is_brk: lc.cbase else: lc.cont_base); br(&g.b, g.depth - (if is_brk: lc.brk_d else: lc.cnt_d)) }
 
 emit_stmt(g *WGen, sid uint) uses alloc mem:
  m = g.tcur; mw = g.wcur; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
@@ -257,7 +257,7 @@ _emit_while(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
  if !hi && !st.flag && !wasm_iface.has_cont(g.sm, st.b, st.c) && wasm_reg.is_simple_cmp(g, st.a):
   wasm_reg.emit_cond_i32(g, st.a, false); begin_if(g, VOID); bd = g.depth
   begin_loop(g); ld = g.depth
-  g.loops.push(LoopCtx{brk_d=bd cnt_d=ld cbase=g.clean.len})
+  g.loops.push(LoopCtx{brk_d=bd cnt_d=ld cbase=g.clean.len cont_base=g.clean.len})
   emit_block(g, st.b, st.c); g.loops.len--
   wasm_reg.emit_cond_i32(g, st.a, false); br_if(&g.b, 0)
   end_blk(g); end_blk(g); return
@@ -271,10 +271,13 @@ _emit_while(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
  elif !(g.sm.ctx.exprs[st.a].kind == EK_BOOL && g.sm.ctx.exprs[st.a].flag) { wasm_reg.emit_cond_i32(g, st.a, true); br_if(&g.b, 1) }
  reset_tmp(g, mc); g.wcur = mw
  if st.flag && hi { _emit_invs(g, st); begin_blk(g, VOID) }
- g.loops.push(LoopCtx{brk_d=bd cnt_d=if st.flag && hi: g.depth else: ld cbase=wb})
- emit_block(g, st.b, st.c, wb)
+ cb=if st.flag && hi: g.clean.len else: wb
+ g.loops.push(LoopCtx{brk_d=bd cnt_d=if st.flag && hi: g.depth else: ld cbase=wb cont_base=cb})
+ emit_block(g, st.b, st.c, cb)
  g.loops.len--
- if st.flag && hi { end_blk(g); _emit_invs(g, st) }
+ if st.flag && hi:
+  end_blk(g); _emit_invs(g, st)
+  emit_cleanups(g,wb); g.clean.len=wb
  br(&g.b, 0)
  end_blk(g); end_blk(g)
 
@@ -297,7 +300,7 @@ _emit_for_range(g *WGen, st Stmt, si tys.StmtInfo):
   wasm_enc.op(&g.b, I64_GT_U); br_if(&g.b, 0)
   begin_loop(g); _emit_invs(g, st)
   if hc: begin_blk(g, VOID)
-  cd = g.depth; g.loops.push(LoopCtx{brk_d=bd cnt_d=cd cbase=g.clean.len})
+  cd = g.depth; g.loops.push(LoopCtx{brk_d=bd cnt_d=cd cbase=g.clean.len cont_base=g.clean.len})
   emit_block(g, st.c, st.d); g.loops.len--
   if hc: end_blk(g)
   _emit_invs(g, st); _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
@@ -309,7 +312,7 @@ _emit_for_range(g *WGen, st Stmt, si tys.StmtInfo):
   wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 0)
   begin_loop(g)
   if hc: begin_blk(g, VOID)
-  cd = g.depth; g.loops.push(LoopCtx{brk_d=bd cnt_d=cd cbase=g.clean.len})
+  cd = g.depth; g.loops.push(LoopCtx{brk_d=bd cnt_d=cd cbase=g.clean.len cont_base=g.clean.len})
   emit_block(g, st.c, st.d); g.loops.len--
   if hc: end_blk(g)
   if iprom { w_lget(g, iw); i64c(&g.b, 1); wasm_enc.op(&g.b, I64_ADD); ltee(&g.b, iw) }
@@ -318,7 +321,7 @@ _emit_for_range(g *WGen, st Stmt, si tys.StmtInfo):
  begin_loop(g); _emit_invs(g, st); _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
  wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 1)
  if hc: begin_blk(g, VOID)
- cd = g.depth; g.loops.push(LoopCtx{brk_d=bd cnt_d=cd cbase=g.clean.len})
+ cd = g.depth; g.loops.push(LoopCtx{brk_d=bd cnt_d=cd cbase=g.clean.len cont_base=g.clean.len})
  emit_block(g, st.c, st.d); g.loops.len--
  if hc: end_blk(g)
  _inc_iv(g, iprom, iw, ioff); br(&g.b, 0); end_blk(g); end_blk(g)
@@ -362,7 +365,7 @@ _emit_for_iter(g *WGen, st Stmt, si tys.StmtInfo):
  else: emit_copy_n(g, esz)
  if st.b != NO { mf = g.tcur; mw = g.wcur; wasm_reg.emit_cond_i32(g, st.b, true); br_if(&g.b, 0); reset_tmp(g, mf); g.wcur = mw }
  if hi { _emit_invs(g, st); begin_blk(g, VOID) }
- g.loops.push(LoopCtx{brk_d=bd cnt_d=if hi: g.depth else: cd cbase=g.clean.len})
+ g.loops.push(LoopCtx{brk_d=bd cnt_d=if hi: g.depth else: cd cbase=g.clean.len cont_base=g.clean.len})
  emit_block(g, st.c, st.d)
  g.loops.len--
  if hi { end_blk(g); _emit_invs(g, st) }

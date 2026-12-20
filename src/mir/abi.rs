@@ -1,4 +1,4 @@
-use crate::ast::ExprId;
+use crate::ast::{ExprId, Stmt, StmtId};
 use crate::mir::lower::{Cleanup, Lowerer, Val, VarLoc};
 use crate::mir::{BasicBlock, BlockId, Inst, Local, MBinOp, MUnOp, TRAP_ENS, TRAP_UNHANDLED_ERR, Term};
 use crate::types::{Layout, MAX_TYPE_BYTES, Ty, TyId};
@@ -354,13 +354,23 @@ impl Lowerer<'_> {
 
     pub(super) fn emit_trap_if_zero(&mut self, cond: Local, code: u32) { self.emit_trap_if(cond, code, false); }
 
+    pub(super) fn register_defer(&mut self, sid: StmtId) {
+        // Later declarations can shadow these bindings. Keep their locations, not a copy of their values.
+        self.cleanups.push(Cleanup::Defer(sid, self.scopes.len()));
+        self.scopes.push(HashMap::new());
+    }
+
     pub(super) fn finish_scope(&mut self, cleanup_depth: usize) {
+        let depth = self.cleanups[cleanup_depth..].iter().find_map(|c| match c {
+            Cleanup::Defer(_, depth) => Some(*depth),
+            _ => None,
+        }).unwrap_or(self.scopes.len());
         if !self.terminated {
             self.run_cleanups_from(cleanup_depth, true);
         } else {
             self.cleanups.truncate(cleanup_depth);
         }
-        self.scopes.pop();
+        self.scopes.truncate(depth - 1);
     }
 
     fn drain_pending_to(&mut self, target_len: usize) {
@@ -404,11 +414,11 @@ impl Lowerer<'_> {
 
     fn exec_cleanup(&mut self, c: Cleanup) {
         match c {
-            Cleanup::Defer(stmts) => {
-                let cd = self.cleanups.len();
-                self.scopes.push(HashMap::new());
-                self.lower_stmts(&stmts);
-                self.finish_scope(cd);
+            Cleanup::Defer(sid, depth) => {
+                let Stmt::Defer(body) = self.c.program.arena.get_stmt(sid).0 else { unreachable!() };
+                let later = self.scopes.split_off(depth);
+                self.lower_tail(body, crate::mir::lower::TailDest::None);
+                self.scopes.extend(later);
             }
             Cleanup::Close { var_loc, is_ptr, method, flag } => self.run_drop(var_loc, is_ptr, method, flag),
         }

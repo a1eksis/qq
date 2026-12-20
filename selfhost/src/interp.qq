@@ -9,17 +9,17 @@ struct RunRes:
 RunRes.close() uses alloc { stdout.close(); stderr.close() }
 
 /// Runs `entry` with host OS/FS/net/process builtins enabled (used by CLI `qq run`/`test -t interp`).
-run_fn_os(sm *tys.Sema, entry uint, argv []str) RunRes uses alloc mem io sync net: _run_fn(sm,entry,argv,true,false)
+run_fn_os(sm *tys.Sema, entry uint, argv []str, release bool) RunRes uses alloc mem io sync net: _run_fn(sm,entry,argv,release,false)
 
-test_fn(sm *tys.Sema,entry uint,redirect bool) ?bool uses alloc mem io sync net:
+test_fn(sm *tys.Sema,entry uint,redirect,release bool) ?bool uses alloc mem io sync net:
  use argv=vec.new<str>()
- use ir=_run_fn(sm,entry,argv.as_slice(),true,redirect)
+ use ir=_run_fn(sm,entry,argv.as_slice(),release,redirect)
  if ir.unsupported: none else: ir.ok&&ir.code==0
 
-_run_fn(sm *tys.Sema, entry uint, argv []str, allow_os,redirect bool) RunRes uses alloc mem io sync net:
+_run_fn(sm *tys.Sema, entry uint, argv []str, release,redirect bool) RunRes uses alloc mem io sync net:
  if entry == NO || entry >= sm.fns.len:
   return RunRes{code=TRAP_MEM stdout=str.buf_new() stderr=str.buf_new()}
- vm = vm_new(sm, argv, allow_os); vm.redirect=redirect
+ vm = vm_new(sm, argv, true); vm.redirect=redirect; vm.release=release
  if vm.flow == FL_NONE: _init_globals(&vm)
  sr = 0; ef = sm.fns[entry]; hs = has_sret(sm, ef.ret)
  if vm.flow == FL_NONE && hs: sr = sp_alloc(&vm, sm.ty_size(ef.ret), sm.ty_align(ef.ret))
@@ -153,7 +153,7 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint) uses alloc mem io sync net
   if is_scalar(vm.sm, pt): wr_scalar(vm, la, pt, av)
   else: mem_copy(vm, la, av, vm.sm.ty_size(pt))
  for pi..f.par_n: push_imp(vm, pi, true)
- for i..f.req_n:
+ for i..(if vm.release: 0 else: f.req_n):
   if vm.flow != FL_NONE: break
   msp = vm.sp; v = eval_val(vm, vm.sm.ctx.ids[f.req_s + i], NO); vm.sp = msp
   if vm.flow == FL_NONE && v == 0: interp_rt.trap(vm, TRAP_REQ)
@@ -173,7 +173,7 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint) uses alloc mem io sync net
    for i..f.body_n { exec_stmt(vm, vm.sm.ctx.ids[f.body_s + i]); if vm.flow != FL_NONE: break }
   if vm.flow == FL_NONE || vm.flow == FL_RET:
    vm.flow = FL_NONE
-   for i..f.ens_n:
+   for i..(if vm.release: 0 else: f.ens_n):
     msp = vm.sp; v = eval_val(vm, vm.sm.ctx.ids[f.ens_s + i], NO); vm.sp = msp
     if vm.flow != FL_NONE: break
     if v == 0 { interp_rt.trap(vm, TRAP_ENS); break }
@@ -266,6 +266,7 @@ exec_opt_none_ret(vm *Vm) uses mem:
  vm.flow = FL_RET
 
 _exec_invs(vm *Vm, st Stmt):
+ if vm.release: return
  for q..st.f { msp = vm.sp; v = eval_val(vm, vm.sm.ctx.ids[st.e + q], NO); vm.sp = msp; if vm.flow != FL_NONE: return; if v == 0 { interp_rt.trap(vm, TRAP_INV); return } }
 
 exec_stmt(vm *Vm, sid uint) uses alloc mem io sync net:
@@ -304,9 +305,10 @@ exec_stmt(vm *Vm, sid uint) uses alloc mem io sync net:
    if st.flag { apply_stmt_acts(vm, sid); bind_cond(vm, ct, si.var_id, si.var_ty, cv); push_imp(vm, si.var_id, true) }
    vm.sp = lsp; if vm.flow != FL_NONE: break
    if st.flag && st.f > 0 { _exec_invs(vm, st); if vm.flow != FL_NONE: break }
-   exec_block(vm, st.b, st.c, wb)
+   exec_block(vm, st.b, st.c)
+   if st.flag && st.f > 0 && (vm.flow==FL_NONE || vm.flow==FL_CONT) { vm.flow=FL_NONE; _exec_invs(vm,st) }
+   if vm.clean.len>wb: _exec_cleanups(vm,wb)
    if loop_done(vm): break
-   if st.flag && st.f > 0 { _exec_invs(vm, st); if vm.flow != FL_NONE: break }
  elif k == SK_FOR_RANGE:
   la = loc_addr(vm, si.var_id)
   cur = eval_coerce(vm, st.a, tys.T_U64, NO); if vm.flow != FL_NONE { vm.sp = msp; return }

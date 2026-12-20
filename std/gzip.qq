@@ -63,7 +63,7 @@ _huff_build(lens *byte,nsym uint,allow_single bool,allow_empty bool,ht *HT,bits 
  if left>0&&(!allow_single||total!=1||cnt[1]!=1): return false
  for s..nsym:
   l=lens[s] as uint
-  if l>0 { sym[offs[l]]=s as half; offs[l]++ }
+  if l>0&&l<16 { sym[offs[l]]=s as half; offs[l]++ }
  lbase=_LBASE.ptr as const *half; lext=_LEXT.ptr as const *byte
  dbase=_DBASE.ptr as const *half; dext=_DEXT.ptr as const *byte
  fast[0]=0; rev=0; si=0
@@ -108,6 +108,8 @@ _fill_fast(tab *u32,n uint,lim uint):
 
 // The first byte picks a fixed code. Only literals 144-255 use bit nine.
 _build_fixed(lit *HT,dst *HT):
+ // Clear slow-path counts so invalid fixed codes (286/287, dist 30/31) never reuse a prior dynamic tree.
+ memzero(lit.cnt as *byte,128); memzero(dst.cnt as *byte,128)
  rev uint[16]=[0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15]
  lbase=_LBASE.ptr as const *half; lext=_LEXT.ptr as const *byte
  dbase=_DBASE.ptr as const *half; dext=_DEXT.ptr as const *byte
@@ -139,13 +141,15 @@ _build_dyn(br *BR,lit *HT,dst *HT) bool:
  clens byte[19]
  for i..hclen:
   if !br._fill(3): return false
-  clens[ord[i]]=(br.buf&7) as byte; br.buf>>=3; br.bits-=3
+  oi=ord[i]; if oi<19: clens[oi]=(br.buf&7) as byte
+  br.buf>>=3; br.bits-=3
  if !_huff_build(clens.ptr,19,false,false,lit,7,0): return false
  total=hlit+hdist; lens byte[320]; idx=0
+ if total>320: return false
  while idx<total:
   s=_code_len(br,lit)
   if s>18: return false
-  if s<16 { lens[idx]=s as byte; idx++ }
+  if s<16 { if idx<320 { lens[idx]=s as byte; idx++ } }
   else:
    if s==16&&idx==0: return false
    eb=if s==16: 2 elif s==17: 3 else: 7
@@ -153,8 +157,8 @@ _build_dyn(br *BR,lit *HT,dst *HT) bool:
    if !br._fill(eb): return false
    rep=base+(br.buf&((1<<eb)-1)); br.buf>>=eb; br.bits-=eb
    if rep>total-idx: return false
-   val=if s==16: lens[idx-1] else: 0
-   for _..rep { lens[idx]=val; idx++ }
+   val byte=if s==16&&idx>0&&idx<=320: lens[idx-1] else: 0
+   for _..rep { if idx<320 { lens[idx]=val; idx++ } }
  if lens[256]==0: return false
  _huff_build(lens.ptr,hlit,true,false,lit,_FBITS,1)&&_huff_build(lens.ptr+hlit,hdist,true,true,dst,_DBITS,2)
 
@@ -164,7 +168,7 @@ _copy_match(optr *byte,olen uint,dist uint,mlen uint):
  // 32 bytes of slack so only the logical match length counts toward max_out.
  gap=dist
  if gap==1:
-  b=optr[olen-1]; for k..8: optr[olen+k]=b
+  w=(optr[olen-1] as uint)*0x0101_0101_0101_0101; memcpy(dp as *byte,&w,8)
   sp=dp; dp+=8; gap=8
  while dp<end&&gap<32:
   memcpy(dp as *byte,sp as const *byte,gap)
@@ -192,7 +196,14 @@ _inflate_huff(br *BR,out *str.Buf,out_start uint,max_out uint,lit *HT,dst *HT) u
     if (e&0x10000)!=0:
      bl=e>>24; bb>>=bl; bn-=bl; optr[olen]=e as byte; olen++
      e=lfast[bb&_FMASK] as uint
-     if (e&0x10000)!=0 { bl=e>>24; bb>>=bl; bn-=bl; optr[olen]=e as byte; olen++; continue }
+     if (e&0x10000)!=0:
+      bl=e>>24; bb>>=bl; bn-=bl; optr[olen]=e as byte; olen++
+      e=lfast[bb&_FMASK] as uint
+      if (e&0x10000)!=0:
+       bl=e>>24; bb>>=bl; bn-=bl; optr[olen]=e as byte; olen++
+       e=lfast[bb&_FMASK] as uint
+       if (e&0x10000)!=0 { bl=e>>24; bb>>=bl; bn-=bl; optr[olen]=e as byte; olen++ }
+      continue
     mlen=0
     if (e&0x20000)!=0:
      bl=e>>24; bb>>=bl; bn-=bl; eb=(e>>12)&15
@@ -220,8 +231,13 @@ _inflate_huff(br *BR,out *str.Buf,out_start uint,max_out uint,lit *HT,dst *HT) u
      dist=(dbase[dsym] as uint)+(bb&((1<<deb)-1)); bb>>=deb; bn-=deb
     if dist>olen-out_start: return _EBAD
     dp=(optr as uint)+olen
-    if dist>=16&&mlen<=16: memcpy(dp as *byte,(dp-dist) as const *byte,16)
-    elif dist>=32&&mlen<=32: memcpy(dp as *byte,(dp-dist) as const *byte,32)
+    if dist>=16:
+     if mlen<=16: memcpy(dp as *byte,(dp-dist) as const *byte,16)
+     elif dist>=32:
+      sp=dp-dist; end=dp+mlen
+      while dp<end { memcpy(dp as *byte,sp as const *byte,32); dp+=32; sp+=32 }
+     else: _copy_match(optr,olen,dist,mlen)
+    elif dist>=8&&mlen<=8: memcpy(dp as *byte,(dp-dist) as const *byte,8)
     else: _copy_match(optr,olen,dist,mlen)
     olen+=mlen
   // Safe exact tail loop (near end of input or max_out).
@@ -429,7 +445,9 @@ test "crc32, deflate inflate, and gzip":
  bad_hdist byte[4] = [0xc5,0x03,0,0]
  bad_ovsub byte[6] = [5,0,0,0x49,0x92,0x24]
  bad_dist byte[3] = [0x43,0x00,0x00]
- assert(_inf_err(bad_hlit[..],64)==_EBAD&&_inf_err(bad_hdist[..],64)==_EBAD&&_inf_err(bad_ovsub[..],64)==_EBAD&&_inf_err(bad_dist[..],64)==_EBAD)
+ // Invalid fixed code 286 after dynamic block must not fall through to stale dynamic tree.
+ bad_fx286 byte[16] = [4,226,161,0,0,0,0,0,32,176,229,47,213,112,99,0]
+ assert(_inf_err(bad_hlit[..],64)==_EBAD&&_inf_err(bad_hdist[..],64)==_EBAD&&_inf_err(bad_ovsub[..],64)==_EBAD&&_inf_err(bad_dist[..],64)==_EBAD&&_inf_err(bad_fx286[..],64)==_EBAD)
  // Cross-member backreference must fail (window resets between concatenated gzip members).
  bad_xmem byte[41] = [31,139,8,0,0,0,0,0,0,255,75,4,0,67,190,183,232,1,0,0,0,31,139,8,0,0,0,0,0,0,255,0x43,0,0,0,0,0,0,0,0,0]
  assert(_gz_err(bad_xmem[..],64)==_EBAD)
@@ -437,57 +455,39 @@ test "crc32, deflate inflate, and gzip":
 test "DEFLATE fixed and dynamic tables, short copies and exact limits":
  // Two fixed blocks, an empty dynamic block with no distances, then fixed again.
  blocks byte[19]=[114,4,200,9,64,0,28,136,0,0,0,0,0,242,183,62,115,6,0]
- abc=inflate(blocks[..],3)?
- assert(abc.as_str()=="ABC")
+ abc=inflate(blocks[..],3)?; assert(abc.as_str()=="ABC")
  assert(_inf_err(blocks[..],2)==_EBOMB&&_inf_err(blocks[0..18],3)==_EBAD)
- repeated=str.repeat("abc",301)
- stream=deflate_str(repeated.as_str())
- plain=inflate_str(stream.as_str(),repeated.len)?
- assert(plain.as_str()==repeated.as_str())
- assert(_inf_err(stream[..],repeated.len-1)==_EBOMB)
+ repeated=str.repeat("abc",301); stream=deflate_str(repeated.as_str())
+ plain=inflate_str(stream.as_str(),repeated.len)?; assert(plain.as_str()==repeated.as_str()&&_inf_err(stream[..],repeated.len-1)==_EBOMB)
 
-_rt_gz(s str) uses alloc:
- d=deflate_str(s); u=inflate_str(d.as_str(),s.len) !_: trap()
- assert(u.as_str()==s)
- g=compress_str(s); ug=decompress_str(g.as_str(),s.len) !_: trap()
- assert(ug.as_str()==s)
+_rt_gz(s str) bool uses alloc:
+ d=deflate_str(s); u=inflate_str(d.as_str(),s.len) !_: return false
+ if u.as_str()!=s: return false
+ g=compress_str(s); ug=decompress_str(g.as_str(),s.len) !_: return false
+ ug.as_str()==s
 
 test "deflate and gzip compression roundtrips":
- _rt_gz(""); _rt_gz("a"); _rt_gz("ab"); _rt_gz("abc"); _rt_gz("abcd"); _rt_gz("aaaaa")
- _rt_gz("hello hello hello world! the quick brown fox jumps over the lazy dog.")
- // 100 KiB repetitive RLE roundtrip + strong compression ratio.
- rle=str.repeat("A",102400)
- gr=compress_str(rle.as_str()); assert(gr.len<1024)
+ assert(_rt_gz("")&&_rt_gz("a")&&_rt_gz("ab")&&_rt_gz("abc")&&_rt_gz("abcd")&&_rt_gz("aaaaa")&&_rt_gz("hello hello hello world! the quick brown fox jumps over the lazy dog."))
+ rle=str.repeat("A",102400); gr=compress_str(rle.as_str()); assert(gr.len<1024)
  ur=decompress_str(gr.as_str(),102400)?; assert(ur.as_str()==rle.as_str())
- // > 65535B incompressible pseudo-random bytes -> multi-block stored fallback without bloat.
  rnd=str.buf_with_cap(70000); x=0x123456789abcdef1
  for _..70000 { x^=x<<13; x^=x>>7; x^=x<<17; rnd.push_byte((x&0xff) as byte) }
  dr=deflate_str(rnd.as_str()); assert(dr.len==70000+10)
  udr=inflate_str(dr.as_str(),70000)?; assert(udr.as_str()==rnd.as_str())
  gr2=compress_str(rnd.as_str()); assert(gr2.len==70000+10+18)
  ugr2=decompress_str(gr2.as_str(),70000)?; assert(ugr2.as_str()==rnd.as_str())
- // 32 KiB+ exact sliding-window distance boundary: compressible filler exercises fixed-Huffman dist==32768 and dist==32769.
- win=str.buf_with_cap(34000)
- pat1="BOUNDARY_32K_EXACT_MATCH_ALPHA!!"
- pat2="BOUNDARY_32K_OVER_LIMIT_BETA!!!!"
- win.push(pat1); win.push(pat2)
- fill=str.repeat("01234567",4088); win.push(fill.as_str())
- win.push(pat1) // offset 32768 -> dist == 32768 (valid max window)
- win.push_byte('Z')
- win.push(pat2) // offset 32801 -> dist == 32769 (must not match offset 32)
+ win=str.buf_with_cap(34000); pat1="BOUNDARY_32K_EXACT_MATCH_ALPHA!!"; pat2="BOUNDARY_32K_OVER_LIMIT_BETA!!!!"
+ win.push(pat1); win.push(pat2); fill=str.repeat("01234567",4088); win.push(fill.as_str())
+ win.push(pat1); win.push_byte('Z'); win.push(pat2) // dist==32768 (valid) and dist==32769 (must not match)
  wd=deflate_str(win.as_str()); assert(wd.len<1024)
  wu=inflate_str(wd.as_str(),win.len)?; assert(wu.as_str()==win.as_str())
- wg=compress_str(win.as_str()); wug=decompress_str(wg.as_str(),win.len)?
- assert(wug.as_str()==win.as_str())
- // Concatenated gzip members created by compress_str.
+ wg=compress_str(win.as_str()); wug=decompress_str(wg.as_str(),win.len)?; assert(wug.as_str()==win.as_str())
  m1=compress_str("first member "); m2=compress_str("second member")
  cat=str.buf_new(); cat.push(m1.as_str()); cat.push(m2.as_str())
  ucat=decompress_str(cat.as_str(),64)?; assert(ucat.as_str()=="first member second member")
- // Mixed compressible 65535B chunk + incompressible 128B chunk (stored fallback with non-zero saved_bn).
  mix=str.repeat("abcdef0123456789",4096); mx=0x9e3779b97f4a7c15
  for _..128 { mx^=mx<<13; mx^=mx>>7; mx^=mx<<17; mix.push_byte((mx&0xff) as byte) }
- _rt_gz(mix.as_str())
- // Byte-slice APIs deflate/compress.
+ assert(_rt_gz(mix.as_str()))
  sb byte[12] = ['q','q','q','q','q','q','q','q','1','2','3','4']
  sd=deflate(sb[..]); su=inflate(sd[..],16)?; assert(su.as_str()=="qqqqqqqq1234")
  sg=compress(sb[..]); sgu=decompress(sg[..],16)?; assert(sgu.as_str()=="qqqqqqqq1234")

@@ -1,0 +1,172 @@
+/// Browser DOM, Event, and HTML5 Canvas2D bindings for the `-t web` WASM target.
+/// All public functions require only `uses io` (zero `uses mem` leaked to callers).
+
+const PTR_MOVE word = 0
+const PTR_DOWN word = 1
+const PTR_UP word = 2
+
+/// Opaque DOM element handle (`id == 0` represents a null/missing element).
+struct El: id word
+
+/// Opaque HTML5 Canvas 2D rendering context handle (`id == 0` represents null).
+struct Ctx2d: id word
+
+El.valid() bool: id != 0
+Ctx2d.valid() bool: id != 0
+
+/// Packs RGBA8 color into little-endian `word` matching `std/gfx` and Canvas2D ImageData.
+rgba(r, g, b, a byte) word:
+ (r as word) | ((g as word) << 8) | ((b as word) << 16) | ((a as word) << 24)
+
+/// Packs opaque RGB8 color (`a = 255`).
+rgb(r, g, b byte) word: rgba(r, g, b, 255)
+
+mut _slots int[64]
+
+/// Reads app state slot `k` (`0..63`) for event callbacks without requiring `uses mem` in callers.
+slot_get(k word) int uses io:
+ if k >= 64: return 0
+ trust { _slots[k] }
+
+/// Writes app state slot `k` (`0..63`) for event callbacks without requiring `uses mem` in callers.
+slot_set(k word, v int) uses io:
+ if k >= 64: return
+ trust { _slots[k] = v }
+
+/// Stores a `Ctx2d` handle in app state slot `k` (`0..63`).
+slot_set_ctx(k word, c Ctx2d) uses io: slot_set(k, c.id as int)
+
+/// Loads a `Ctx2d` handle from app state slot `k` (`0..63`).
+slot_ctx(k word) Ctx2d uses io: Ctx2d{id = slot_get(k) as word}
+
+extern "web_body" _web_body() word uses io
+extern "web_el" _web_el(tp, tl word) word uses io
+extern "web_by_id" _web_by_id(ip, il word) word uses io
+extern "web_set_text" _web_set_text(id, sp, sl word) uses io
+extern "web_set_attr" _web_set_attr(id, kp, kl, vp, vl word) uses io
+extern "web_set_style" _web_set_style(id, kp, kl, vp, vl word) uses io
+extern "web_append" _web_append(parent, child word) uses io
+extern "web_remove" _web_remove(id word) uses io
+extern "web_clear" _web_clear(id word) uses io
+extern "web_on_click" _web_on_click(id word, cb fn()) uses io
+extern "web_on_input" _web_on_input(id word, cb fn(const *byte, word)) uses io
+extern "web_on_keydown" _web_on_keydown(id word, cb fn(word)) uses io
+extern "web_on_pointer" _web_on_pointer(id word, cb fn(word, f64, f64)) uses io
+extern "web_request_frame" _web_request_frame(cb fn(f64)) uses io
+extern "web_dispatch_click" _web_dispatch_click(id word) uses io
+extern "web_canvas_ctx" _web_canvas_ctx(id, w, h word) word uses io
+extern "web_clear_rect" _web_clear_rect(ctx word, x, y, w, h f64) uses io
+extern "web_fill_rect" _web_fill_rect(ctx word, x, y, w, h f64, rgba word) uses io
+extern "web_fill_text" _web_fill_text(ctx, sp, sl word, x, y f64, rgba word) uses io
+extern "web_blit_rgba" _web_blit_rgba(ctx, ptr, len, w, h word) uses io
+extern "web_log" _web_log(sp, sl word) uses io
+extern "web_now_ms" _web_now_ms() f64 uses io
+
+// --- DOM ---
+
+/// Returns the document `<body>` element handle.
+body() El uses io:
+ El{id = trust { _web_body() }}
+
+/// Creates a detached DOM element with tag name `tag` (e.g. `"div"`, `"button"`, `"canvas"`).
+el(tag str) El uses io:
+ El{id = trust { _web_el((tag.ptr as uint) as word, tag.len as word) }}
+
+/// Queries a DOM element by its `id` attribute (`El{id=0}` if absent).
+by_id(id str) El uses io:
+ El{id = trust { _web_by_id((id.ptr as uint) as word, id.len as word) }}
+
+/// Sets `textContent` of element `e`.
+set_text(e El, s str) uses io:
+ trust { _web_set_text(e.id, (s.ptr as uint) as word, s.len as word) }
+
+/// Sets attribute `k = v` on element `e`.
+set_attr(e El, k, v str) uses io:
+ trust { _web_set_attr(e.id, (k.ptr as uint) as word, k.len as word, (v.ptr as uint) as word, v.len as word) }
+
+/// Sets inline CSS style property `k: v` on element `e`.
+set_style(e El, k, v str) uses io:
+ trust { _web_set_style(e.id, (k.ptr as uint) as word, k.len as word, (v.ptr as uint) as word, v.len as word) }
+
+/// Appends `child` as the last child of `parent`.
+append(parent, child El) uses io:
+ trust { _web_append(parent.id, child.id) }
+
+/// Detaches `e` from its parent element.
+remove(e El) uses io:
+ trust { _web_remove(e.id) }
+
+/// Removes all children and clears text content of `e`.
+clear(e El) uses io:
+ trust { _web_clear(e.id) }
+
+// --- Events ---
+
+/// Registers a click callback `cb` on element `e`.
+on_click(e El, cb fn()) uses io:
+ trust { _web_on_click(e.id, cb) }
+
+/// Registers an input callback receiving a temporary UTF-8 buffer `(ptr, len)` freed after `cb` returns.
+on_input(e El, cb fn(const *byte, word)) uses io:
+ trust { _web_on_input(e.id, cb) }
+
+/// Registers a keydown callback receiving the numeric key code.
+on_keydown(e El, cb fn(word)) uses io:
+ trust { _web_on_keydown(e.id, cb) }
+
+/// Registers a pointer callback receiving `(kind, x, y)` where `kind` is `PTR_MOVE`, `PTR_DOWN`, or `PTR_UP`.
+on_pointer(e El, cb fn(word, f64, f64)) uses io:
+ trust { _web_on_pointer(e.id, cb) }
+
+/// Schedules `cb(timestamp_ms)` on the next browser animation frame.
+request_frame(cb fn(f64)) uses io:
+ trust { _web_request_frame(cb) }
+
+/// Programmatically dispatches a DOM click event on `e` (useful for deterministic self-tests).
+dispatch_click(e El) uses io:
+ trust { _web_dispatch_click(e.id) }
+
+// --- Canvas 2D & `std/gfx` Framebuffer Bridge ---
+
+/// Configures `<canvas>` dimensions `(w, h)` and returns its 2D rendering context handle.
+canvas_ctx(e El, w, h word) Ctx2d uses io:
+ Ctx2d{id = trust { _web_canvas_ctx(e.id, w, h) }}
+
+/// Clears rectangle `(x, y, w, h)` to transparent black.
+clear_rect(c Ctx2d, x, y, w, h f64) uses io:
+ trust { _web_clear_rect(c.id, x, y, w, h) }
+
+/// Fills rectangle `(x, y, w, h)` with packed RGBA8 color `rgba`.
+fill_rect(c Ctx2d, x, y, w, h f64, rgba word) uses io:
+ trust { _web_fill_rect(c.id, x, y, w, h, rgba) }
+
+/// Draws text `s` at `(x, y)` with packed RGBA8 color `rgba`.
+fill_text(c Ctx2d, s str, x, y f64, rgba word) uses io:
+ trust { _web_fill_text(c.id, (s.ptr as uint) as word, s.len as word, x, y, rgba) }
+
+/// Zero-copy blits an RGBA8 framebuffer (`w * h * 4` bytes, e.g. `std/gfx.Framebuffer.as_bytes()`) onto `<canvas>`.
+blit_rgba(c Ctx2d, px []byte, w, h word) uses io:
+ need = (w as uint) * (h as uint) * 4
+ if need == 0 || px.len < need: return
+ trust { _web_blit_rgba(c.id, (px.ptr as uint) as word, need as word, w, h) }
+
+// --- Logging & Timing ---
+
+/// Writes a line to the browser console (or stdout under `qq run -t web`).
+log(s str) uses io:
+ trust { _web_log((s.ptr as uint) as word, s.len as word) }
+
+/// Returns monotonic high-resolution time in milliseconds (`performance.now()`).
+now_ms() f64 uses io:
+ trust { _web_now_ms() }
+
+test "web handles, pointer constants, and rgba packing":
+ e0 = El{}; e1 = El{id = 7 as word}
+ c0 = Ctx2d{}; c1 = Ctx2d{id = 3 as word}
+ assert(!e0.valid() && e1.valid())
+ assert(!c0.valid() && c1.valid())
+ assert(PTR_MOVE == 0 && PTR_DOWN == 1 && PTR_UP == 2)
+ assert(rgba(0x12, 0x34, 0x56, 0x78) == 0x78563412)
+ assert(rgb(79, 140, 255) == rgba(79, 140, 255, 255))
+ slot_set(0, 42); assert(slot_get(0) == 42)
+ slot_set(0, 0); assert(slot_get(0) == 0 && slot_get(99) == 0)

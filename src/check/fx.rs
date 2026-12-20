@@ -97,6 +97,11 @@ pub(super) enum TypeNode { Struct(StructId), Enum(EnumId) }
 #[derive(Clone, Copy)]
 pub(super) enum ImplicitField { SelfField(StructId, usize), WithField(usize, StructId, usize) }
 
+// Keep loop bindings read-only across captures without qualifying copied values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindingKind { Local, Loop, Receiver }
+pub(super) type ScopeBinding = (String, TyId, BindingKind);
+
 #[derive(Default)]
 pub(super) struct FnCtx {
     pub fn_id: Option<FnId>,
@@ -104,7 +109,7 @@ pub(super) struct FnCtx {
     pub recv: Option<StructId>,
     pub recv_enum: Option<EnumId>,
     pub scopes: super::locals::Locals,
-    pub captures: Vec<(String, TyId, bool)>,
+    pub captures: Vec<ScopeBinding>,
     pub withs: Vec<(String, StructId)>,
     pub type_subst: FxMap<String, TyId>,
     pub used_effects: Effects,
@@ -120,6 +125,8 @@ pub(super) struct FnCtx {
     pub in_inf_ret_tail: bool,
     // A discarded branch may still have a type hint from an earlier arm.
     pub discard_tail: bool,
+    // A result inferred from a peer can widen, unlike a declared destination.
+    pub peer_tail: bool,
     pub called_extern: bool,
     pub trust_blocks: u32,
     pub report: bool,
@@ -134,6 +141,7 @@ impl FnCtx {
         self.value_return = false;
         self.empty_return = None;
         self.discard_tail = false;
+        self.peer_tail = false;
         self.scopes.clear(); self.captures.clear(); self.withs.clear();
         if !self.type_subst.is_empty() { self.type_subst.clear(); }
         (self.used_effects, self.drop_effects) = (Effects::EMPTY, Effects::EMPTY);
@@ -141,7 +149,7 @@ impl FnCtx {
         (self.inferred_ret, self.inferred_ret_ca, self.loop_depth, self.in_defer, self.in_trust, self.has_arena_trust, self.declares_mem, self.in_inf_ret_tail, self.called_extern, self.trust_blocks) = (None, false, 0, false, false, false, false, false, false, 0);
     }
 
-    #[inline] pub fn lookup_capture(&self, name: &str) -> Option<(usize, TyId, bool)> { self.captures.iter().enumerate().find_map(|(i, (n, t, s))| (n == name).then_some((i, *t, *s))) }
+    #[inline] pub fn lookup_capture(&self, name: &str) -> Option<(usize, TyId, bool)> { self.captures.iter().enumerate().find_map(|(i, (n, t, s))| (n == name).then_some((i, *t, *s == BindingKind::Receiver))) }
 }
 
 impl Checker<'_> {
@@ -323,9 +331,12 @@ impl Checker<'_> {
     pub(super) fn is_const_lvalue(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
         let ty_at = |e: ExprId| (self.expr_ty[e.0 as usize] != NO_TY).then(|| self.types.get(self.expr_ty[e.0 as usize]));
         match arena.get_expr(id).0 {
-            Expr::Ident(n) => self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) || (!ctx.withs.is_empty() && ctx.lookup(n).is_none()
-                && ctx.withs.iter().rev().find(|(_, sid)| self.types.structs[sid.0 as usize].field_index(n).is_some())
-                    .is_some_and(|(wn, _)| ctx.lookup(wn).is_some_and(|t| matches!(self.types.get(t), Ty::Ptr { is_const: true, .. })))),
+            Expr::Ident(n) => {
+                if let Some(b) = ctx.local(n).or_else(|| ctx.captures.iter().find(|b| b.0 == *n)) { return b.2 != BindingKind::Local; }
+                self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id)
+                    || ctx.withs.iter().rev().find(|(_, sid)| self.types.structs[sid.0 as usize].field_index(n).is_some())
+                        .is_some_and(|(wn, _)| ctx.lookup(wn).is_some_and(|t| matches!(self.types.get(t), Ty::Ptr { is_const: true, .. })))
+            }
             Expr::Deref(inner) => ty_at(*inner).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. })),
             Expr::Field { base, .. } => self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) || match ty_at(*base) {
                 Some(Ty::Ptr { is_const, .. }) => *is_const,
@@ -339,6 +350,17 @@ impl Checker<'_> {
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    pub(super) fn check_mutation(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId, span: Span) {
+        if !ctx.report || !self.is_const_lvalue(arena, ctx, id) { return; }
+        match self.expr_res.get(&id) {
+            Some(ExprRes::Local(n)) if ctx.local(n).is_some_and(|b| b.2 == BindingKind::Receiver) =>
+                self.diags.error("E114", span, "cannot assign to method receiver 'self'"),
+            Some(ExprRes::Local(n)) => self.diags.error("E114", span, format!("cannot assign to loop variable '{n}'")),
+            Some(ExprRes::Capture(i, _)) => self.diags.error("E114", span, format!("cannot assign to immutable captured variable '{}'", ctx.captures[*i].0)),
+            _ => self.diags.error("E114", span, "cannot mutate through 'const' pointer or immutable target"),
         }
     }
 

@@ -5,7 +5,7 @@ use super::fx::*;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Rank { Positive, Negative, Float, Fixed }
+pub(super) enum Rank { Positive, Negative, Float, Fixed }
 
 impl ExactInt {
     pub(super) fn fits_float(self, single: bool) -> bool {
@@ -108,7 +108,7 @@ impl Checker<'_> {
         }
     }
 
-    fn rank(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Rank {
+    pub(super) fn rank(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Rank {
         match arena.get_expr(id).0 {
             Expr::Int(_) | Expr::None | Expr::DotIdent(_) => Rank::Positive,
             Expr::Float(_) => Rank::Float,
@@ -173,23 +173,25 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_binary(&mut self, arena: &Arena, ctx: &mut FnCtx, op: BinOp, lhs: ExprId, rhs: ExprId, exp_in: Option<TyId>, span: Span) -> TyId {
+    pub(super) fn check_binary(&mut self, arena: &Arena, ctx: &mut FnCtx, op: BinOp, lhs: ExprId, rhs: ExprId, exp_in: Option<TyId>, span: Span, peer: u8) -> TyId {
         if matches!(op, BinOp::Div | BinOp::Rem) { ctx.used_effects = ctx.used_effects.union(Effects::DIV); }
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
             self.check_expr(arena, ctx, lhs, Some(self.types.bool_));
             self.check_expr(arena, ctx, rhs, Some(self.types.bool_));
             return self.types.bool_;
         }
+        // A bounded result can fit a narrower destination than either input.
+        let peer = if matches!(op, BinOp::And | BinOp::Shr | BinOp::Rem) { super::expr::MODE_PEER } else { peer };
         let is_cmp = op.is_cmp();
         let arith_exp = (!is_cmp).then_some(exp_in).flatten().filter(|&t| self.types.is_int(t) || self.types.is_float(t));
         let (lt, rt) = if arith_exp.is_none_or(|t| self.types.is_float(t))
             && let rank = self.rank(arena, ctx, lhs)
             && rank != Rank::Fixed && rank < self.rank(arena, ctx, rhs)
         {
-            let rt = self.check_expr(arena, ctx, rhs, arith_exp);
+            let rt = self.check_expr_inner(arena, ctx, rhs, arith_exp, peer);
             (self.check_expr_inner(arena, ctx, lhs, Some(rt), MODE_CMP), rt)
         } else {
-            let lt = self.check_expr(arena, ctx, lhs, arith_exp);
+            let lt = self.check_expr_inner(arena, ctx, lhs, arith_exp, peer);
             (lt, self.check_expr_inner(arena, ctx, rhs, Some(lt), MODE_CMP))
         };
         if is_cmp && (self.types.is_opt(lt) || self.types.is_opt(rt)) {

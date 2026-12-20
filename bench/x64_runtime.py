@@ -53,6 +53,10 @@ RUNTIME = r"""
 import std/fs
 import std/os
 main() uint uses io alloc panic:
+ if os.argc()==1: trap()
+ if os.argc()==2:
+  for i..1 inv i<1: _=i
+ if os.argc()==3 { a=[1,2]; return a[os.argc()] }
  assert(os.env_or("QQ_X64_TEST","")=="a=b c")
  if os.argc()==5:
   assert(os.argv(1)=="one two" && os.argv(2)=="" && os.argv(3)=="a\"b\\c" && os.argv(4)=="tail \\")
@@ -121,6 +125,10 @@ def check(args, target, directory):
 
     if runtime is None:
         return
+    for n, code in enumerate((4, 6, 5)):
+        run = subprocess.run([*runner, runtime, *(["x"] * n)], capture_output=True, timeout=30)
+        if run.returncode != 1 or run.stderr != f"qq trap 0x{code:02x}\n".encode():
+            raise AssertionError((target, code, run))
     data = directory / "input files"
     data.mkdir()
     sample = data / "a b"

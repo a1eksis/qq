@@ -171,10 +171,10 @@ emit_stmt(g *XGen, sid uint) uses alloc mem:
   if st.b == GK_FAIL { g.a.mov_ri64(RDX, pool.fnv1a_32(st.s)); emit_fail_rdx(g) }
   elif st.b == GK_RETURN: _emit_return(g, st.c)
   elif st.b == GK_BREAK { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, lc.cbase); g.brks.push(g.a.jmp_rel32()) }
-  elif st.b == GK_CONT { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, lc.cbase); g.cnts.push(g.a.jmp_rel32()) }
+  elif st.b == GK_CONT { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, lc.cont_base); g.cnts.push(g.a.jmp_rel32()) }
   x64_opt.patch_brs(g, b0)
  elif k == SK_BREAK { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, lc.cbase); g.brks.push(g.a.jmp_rel32()) }
- elif k == SK_CONT { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, lc.cbase); g.cnts.push(g.a.jmp_rel32()) }
+ elif k == SK_CONT { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, lc.cont_base); g.cnts.push(g.a.jmp_rel32()) }
  elif k == SK_IF: emit_if_val(g, st.a, 0, tys.T_VOID)
  elif k == SK_WHILE: _emit_while(g, sid, st, si)
  elif k == SK_FOR_RANGE: _emit_for_range(g, st, si)
@@ -275,7 +275,7 @@ _bind_cond(g *XGen, ct, lid, vt, cslot uint):
   else { fp_addr(g, R10, g.loc_off[lid]); emit_copy(g, R10, R11, g.sm.ty_size(vt)) }
  else { ld64_fp(g, RAX, cslot); st_loc(g, RAX, lid, vt) }
 
-_push_loop(g *XGen): g.loops.push(LoopCtx{brk_s=g.brks.len cnt_s=g.cnts.len cbase=g.clean.len})
+_push_loop(g *XGen): g.loops.push(LoopCtx{brk_s=g.brks.len cnt_s=g.cnts.len cbase=g.clean.len cont_base=g.clean.len})
 _patch_cont(g *XGen):
  lc = g.loops[g.loops.len - 1]
  for i in lc.cnt_s..g.cnts.len: g.a.patch_here(g.cnts[i])
@@ -303,8 +303,10 @@ _emit_while(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
  _emit_truthy(g, ct); g.a.test_(RAX, RAX); j_end = g.a.jcc_rel32(CC_E)
  wb = g.clean.len; emit_stmt_acts(g, sid)
  _bind_cond(g, ct, si.var_id, si.var_ty, cslot); push_imp(g, si.var_id, true); _emit_invs(g, st)
- reset_tmp(g, mc); emit_block(g, st.b, st.c, wb); _patch_cont(g)
+ g.loops[g.loops.len-1].cont_base=g.clean.len
+ reset_tmp(g, mc); emit_block(g, st.b, st.c); _patch_cont(g)
  _emit_invs(g, st)
+ emit_cleanups(g,wb); g.clean.len=wb
  g.a.jmp_pos(top); g.a.patch_here(j_end); _pop_loop(g)
 
 _cmp_range_idx(g *XGen, lid, ir, bmode, bval uint):

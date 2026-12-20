@@ -9,7 +9,7 @@ lookup_method_c(fc *chk.FnCtx, sid uint, nm str, targs Vec<uint>, fi, ln, col ui
  os = fc.sm.ctx.silent; if fc.in_fp { fc.sm.ctx.silent = fc.old_sil }
  r = mono.lookup_method(fc.sm, sid, nm, targs, fi, ln, col, fc.report,tmpl); fc.sm.ctx.silent = os; r
 
-check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
+check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint uses alloc mem io:
  // Handle explicit generic calls (`f<T>(...)`, `mod.f<T>(...)`, `x.m<T>(...)`)
  if ex.c > 0:
   return _check_gen_call(fc, id, ex)
@@ -23,18 +23,18 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
    if ce.kind == EK_IDENT && fc.lookup(ce.s) == NO && (fc.cap_n == 0 || closure.lookup_capture(fc, ce.s) == NO) && find_with_field(fc, ce.s) == NO:
     kb byte[128]
     if fc.sm.gfn_map.has(pool.key_mi_buf(kb, fc.module, ce.s, &fc.sm.ctx.sp)):
-     return infer.infer_gen_call(fc, id, ex, fc.module, ce.s, exp)
+     return infer.infer_gen_call(fc, id, ex, fc.module, ce.s, exp, literal_hint)
     if fc.module < fc.sm.has_imp.len && fc.sm.has_imp[fc.module] != 0 && !imports.has_sym(fc.sm, fc.module, ce.s, imports.PK_VALUE) && (fc.recv == NO || fc.recv >= RECV_ENUM || fc.sm.field_idx(fc.recv, ce.s) == NO):
      gtmi = imports.resolve_imported(fc.sm, fc.module, ce.s, imports.PK_CALLABLE, ce.file, ce.line, ce.col, false)
      if gtmi < imports.IMP_AMBIG && fc.sm.gfn_map.has(pool.key_mi_buf(kb, gtmi, ce.s, &fc.sm.ctx.sp)):
-      return infer.infer_gen_call(fc, id, ex, gtmi, ce.s, exp)
+      return infer.infer_gen_call(fc, id, ex, gtmi, ce.s, exp, literal_hint)
    elif ce.kind == EK_FIELD && fc.sm.ctx.exprs[ce.a].kind == EK_IDENT:
     tmi = as_mod_prefix(fc, ce.a); kb byte[128]
     if tmi != NO && fc.sm.gfn_map.has(pool.key_mi_buf(kb, tmi, ce.s, &fc.sm.ctx.sp)):
-     return infer.infer_gen_call(fc, id, ex, tmi, ce.s, exp)
+     return infer.infer_gen_call(fc, id, ex, tmi, ce.s, exp, literal_hint)
   if fc.sm.may_be_poly_m(ce.s):
    if ce.kind == EK_IDENT && fc.recv != NO && fc.lookup(ce.s) == NO && find_with_field(fc, ce.s) == NO:
-    mt = infer.try_infer_method_call(fc, id, ex, fc.recv, true, ce.s, exp)
+    mt = infer.try_infer_method_call(fc, id, ex, fc.recv, true, ce.s, exp, literal_hint)
     if mt != NO: return mt
    elif ce.kind == EK_FIELD && as_mod_prefix(fc, ce.a) == NO:
     sr = fc.report; se = fc.eff; srl = fc.raised.len; fc.report = false
@@ -43,7 +43,7 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
     sid0 = fc.sm.struct_of(bt0); eid0 = fc.sm.enum_of(bt0)
     rid0 = if sid0 != NO: sid0 elif eid0 != NO: RECV_ENUM | eid0 else: NO
     if rid0!=NO:
-     mt = infer.try_infer_method_call(fc, id, ex, rid0, false, ce.s, exp)
+     mt = infer.try_infer_method_call(fc, id, ex, rid0, false, ce.s, exp, literal_hint)
      if mt != NO: return mt
  ct = check_expr_m(fc, ex.a, exp, 1)
  ci = fc.sm.einfo[ex.a]
@@ -67,7 +67,7 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
    av = fc.sm.ctx.cargs[ex.d + i].val
    at = check_expr(fc, av, pt)
    if i + 1 < ex.ival: fstr.guard_arg(fc, av, ex.d + i + 1, ex.d + ex.ival)
-   if pt != NO: _check_arg(fc,av,at,pt,&ex)
+   if pt != NO: _check_arg(fc,av,at,pt)
   if fc.report && ex.ival != cty.b:
    coll.arg_count(fc.sm.ctx, ex, if cty.kind == K_CLOSURE: "closure" else: "function pointer", cty.b)
   if cty.kind == K_CLOSURE { fc.eff |= clos_eff(cty); return clos_ret(cty) }
@@ -149,9 +149,11 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
   else: err_code(fc.sm.ctx,"E111",ce.file,ce.line,ce.col,"non-generic call takes no type arguments")
  check_args_err(fc,ex)
 
-_check_arg(fc *chk.FnCtx, id, actual, expected uint, ex *Expr):
+_check_arg(fc *chk.FnCtx, id, actual, expected uint):
  if fc.report && infer.contains_void(fc.sm,actual): _=infer.value_error(fc,id)
- else: _=check_iface_box(fc,id,actual,expected,ex.file,ex.line,ex.col)
+ else:
+  ex=&fc.sm.ctx.exprs[id]
+  _=check_iface_box(fc,id,actual,expected,ex.file,ex.line,ex.col)
 
 _check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str):
  sm = fc.sm; ci = sm.einfo[ex.a]; k = ci.rk
@@ -183,7 +185,7 @@ _check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str):
   else:
    vt = check_expr(fc, ca.val, pt)
    if i + 1 < ex.ival && k != RK_ENUM_VAL: fstr.guard_arg(fc, ca.val, ex.d + i + 1, ex.d + ex.ival)
-   if pt != NO: _check_arg(fc,ca.val,vt,pt,&ex)
+   if pt != NO: _check_arg(fc,ca.val,vt,pt)
  if allow_def && ex.ival < n:
   coll.materialize_defaults(fc, id, ex, ci.r1, ps, n, &os, bad_arg)
  sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = n

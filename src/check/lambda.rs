@@ -265,7 +265,12 @@ impl Checker<'_> {
         for (i, nm) in names.iter().enumerate() {
             if nm == "_" { continue; }
             let ft = elems.get(i).copied().unwrap_or(self.types.error);
-            if let Some(prev) = ctx.lookup(nm) {
+            let binding = ctx.local(nm).or_else(|| ctx.captures.iter().find(|b| b.2 == BindingKind::Receiver && b.0 == *nm));
+            if let Some(&(_, prev, kind)) = binding {
+                if ctx.report && kind != BindingKind::Local && ft != self.types.error && elems.len() == names.len() {
+                    self.diags.error("E116", span, format!("cannot assign to immutable binding '{nm}'"));
+                }
+                if kind == BindingKind::Receiver { continue; }
                 if ctx.report && prev != self.types.error && ft != self.types.error && !self.types.can_widen(ft, prev) {
                     self.diags.error("E116", span, format!("type mismatch unpacking '{nm}': expected '{}', got '{}'", self.types.display(prev), self.types.display(ft)));
                 }
@@ -422,7 +427,7 @@ impl Checker<'_> {
             let inferred = if tmpl.type_params.is_empty() { Some(Vec::new()) } else {
                 let rps = if tmpl.recv_type_params.is_empty() && !rargs.is_empty() { self.generic_enums[tmod].get(&tname).map_or_else(Vec::new, |g| g.type_params.clone()) } else { tmpl.recv_type_params.clone() };
                 let mut preset = Self::make_subst(&rps, &rargs);
-                self.infer_call_targs(ctx, &tmpl.type_params, &tmpl.params, call, tmpl.ret.as_ref(), &mut preset)
+                self.infer_call_targs(ctx, &tmpl.type_params, (tmod, &tmpl.params), call, tmpl.ret.as_ref(), &mut preset)
             };
             let Some(inferred) = inferred else { return Some(self.types.void); };
             match self.lookup_enum_method(eid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| { self.check_args_untyped(ctx, call); self.types.error }) }

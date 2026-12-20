@@ -96,12 +96,13 @@ _match_len(p const *byte,a,b,max_len uint) uint:
  while k<max_len&&p[a+k]==p[b+k]: k++
  k
 
+// Continues hash-chain search starting at `v0` (caller already checked head if `best_l > 3`).
 // Returns packed `(best_len << 16) | best_dist`, or 0 if no match beats `min_len`.
-_find_chain(p const *byte,pos,max_len uint,prev const *u32,v0,cur4,min_mc uint) uint:
+_find_chain(p const *byte,pos,max_len uint,prev const *u32,v0,cur4,min_mc uint,init_d uint) uint:
  best_l=min_mc&0xffff; steps=min_mc>>16
- if max_len<=best_l: return 0
+ if max_len<=best_l: return if init_d==0: 0 else: (best_l<<16)|init_d
  lim_v=if pos>=_WSIZE: pos-_WSIZE+1 else: 1
- v=v0; best_d=0
+ v=v0; best_d=init_d
  if best_l==3:
   while v>=lim_v&&steps>0:
    steps--; cand=v-1
@@ -167,38 +168,39 @@ deflate_into(p const *byte,n uint,out *str.Buf) uses alloc mem:
    res=0; idx=pos+1
    if v!=0&&idx-v<=_WSIZE:
     c0=v-1
-    if _le32(pb,c0)==cur4||(miss<32&&(prev[c0&_WMASK] as uint)!=0):
-     mc=if miss>=32: 1 elif miss>=8: 4 else: _MAX_CHAIN
+    if _le32(pb,c0)==cur4:
      rem=cend-pos; mlim=if rem>258: 258 else: rem
-     res=_find_chain(pb,pos,mlim,prev,v,cur4,(mc<<16)|3)
+     ml0=_match_len(pb,c0,pos,mlim); d0=pos-c0
+     mc=if miss>=32: 1 elif miss>=8: 4 else: _MAX_CHAIN
+     v1=prev[c0&_WMASK] as uint
+     res=if ml0>=64||ml0>=mlim||mc<=1||v1==0||idx-v1>_WSIZE: (ml0<<16)|d0 else: _find_chain(pb,pos,mlim,prev,v1,cur4,((mc-1)<<16)|ml0,d0)
+    elif miss<32:
+     v1=prev[c0&_WMASK] as uint
+     if v1!=0&&idx-v1<=_WSIZE:
+      mc=if miss>=8: 4 else: _MAX_CHAIN
+      rem=cend-pos; mlim=if rem>258: 258 else: rem
+      res=_find_chain(pb,pos,mlim,prev,v1,cur4,((mc-1)<<16)|3,0)
    prev[pos&_WMASK]=v as u32
    head[h]=idx as u32
    if res!=0:
     ml=res>>16; dist=res&0xffff; ins_from=pos+1
     if ml<32&&pos+1+ml<cend:
      nc4=_le32(pb,pos+1); nh=_hash4(nc4,mask); nv=head[nh] as uint
+     nres=0
      if nv!=0&&idx+1-nv<=_WSIZE:
       nc0=nv-1
-      nres=if pb[nc0+ml]==pb[pos+1+ml]||(prev[nc0&_WMASK] as uint)!=0:
+      if pb[nc0+ml]==pb[pos+1+ml]||(prev[nc0&_WMASK] as uint)!=0:
        nrem=cend-(pos+1); nmlim=if nrem>258: 258 else: nrem
-       _find_chain(pb,pos+1,nmlim,prev,nv,nc4,(4<<16)|ml)
-      else: 0
-      if nres!=0:
-       le=lit_lut[pb[pos] as uint] as uint
-       bb|=(le&0x1ff)<<bn; bn+=le>>9
-       if bn>=32 { w32=bb as u32; memcpy((optr as uint+olen) as *byte,&w32,4); olen+=4; bb>>=32; bn-=32 }
-       pos++
-       prev[pos&_WMASK]=nv as u32
-       head[nh]=(idx+1) as u32
-       ml=nres>>16; dist=nres&0xffff; ins_from=pos+1
-      else:
-       prev[(pos+1)&_WMASK]=nv as u32
-       head[nh]=(idx+1) as u32
-       ins_from=pos+2
+       nres=_find_chain(pb,pos+1,nmlim,prev,nv,nc4,(4<<16)|ml,0)
+     if nres!=0:
+      le=lit_lut[pb[pos] as uint] as uint
+      bb|=(le&0x1ff)<<bn; bn+=le>>9
+      if bn>=32 { w32=bb as u32; memcpy((optr as uint+olen) as *byte,&w32,4); olen+=4; bb>>=32; bn-=32 }
+      pos++
+      ml=nres>>16; dist=nres&0xffff; ins_from=pos+1
+      prev[pos&_WMASK]=nv as u32; head[nh]=(idx+1) as u32
      else:
-      prev[(pos+1)&_WMASK]=nv as u32
-      head[nh]=(idx+1) as u32
-      ins_from=pos+2
+      prev[(pos+1)&_WMASK]=nv as u32; head[nh]=(idx+1) as u32; ins_from=pos+2
     lc=len_code[ml-3] as uint
     bb|=(lc&0x1fff)<<bn; bn+=7+(lc>>13)
     if dist<=256:

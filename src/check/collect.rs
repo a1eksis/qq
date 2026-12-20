@@ -44,7 +44,7 @@ pub(super) struct Checker<'a> {
     pub mono_methods: FxMap<MethodMonoKey, FnId>,
     pub mono_enum_methods: FxMap<(EnumId, String, Vec<TyId>), FnId>,
     pub lambda_fns: FxMap<(ExprId, Vec<TyId>), FnId>,
-    pub fn_captures: FxMap<FnId, Vec<(String, TyId, bool)>>,
+    pub fn_captures: FxMap<FnId, Vec<ScopeBinding>>,
     pub tuple_map: FxMap<Vec<TyId>, StructId>,
     pub fn_type_subst: FxMap<FnId, FxMap<String, TyId>>,
     pub pending_mono: Vec<PendingMono>,

@@ -16,7 +16,7 @@ struct FnCtx:
  has_inf, inf_ret_ca, has_callbacks, value_return bool
  raised Vec<str>
  eff, decl_eff, drop_eff, loop_d, trust_n uint
- report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, in_probe, warn_leaks bool
+ report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, peer_tail, in_probe, warn_leaks bool
  ret_lid uint
  cg_head, eff_head Vec<uint>
  cg_edges Vec<CgEdge>
@@ -55,7 +55,7 @@ FnCtx.record_call(callee uint,drop bool=false) uses alloc mem:
 FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
  scopes.len = 0; depth = 0; withs.len = 0
- next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false; value_return = false; discard_tail = false
+ next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false; value_return = false; discard_tail = false; peer_tail = false
  raised.len = 0; eff = 0; drop_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
  in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; trust_n = 0
 
@@ -312,17 +312,19 @@ check_trust(fc *FnCtx, s, n, tail_exp uint, is_arena bool) uint uses alloc mem i
  fc.eff = pe | (fc.eff & (~EFF_MEM)); fc.in_trust = pt; res
 
 check_block(fc *FnCtx, s uint, n uint, tail_exp uint) uint uses alloc mem io:
- sw = fc.withs.len; si = fc.in_inf_ret_tail; last = T_VOID
+ sw = fc.withs.len; si = fc.in_inf_ret_tail; sp = fc.peer_tail; last = T_VOID
  for i..n:
   it = i + 1 == n; fc.in_inf_ret_tail = si && it
+  fc.peer_tail = it && (sp || tail_exp==NO)
   last = check_stmt(fc, fc.sm.ctx.ids[s + i], if it: tail_exp else: NO)
- fc.in_inf_ret_tail = si; fc.withs.len = sw; last
+ fc.in_inf_ret_tail = si; fc.peer_tail = sp; fc.withs.len = sw; last
 
 check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  ctx = fc.sm.ctx; k = ctx.stmts[sid].kind
  if k == SK_EXPR:
   sa = ctx.stmts[sid].a
-  t = cexpr.check_expr_m(fc, sa, tail_exp, if fc.discard_tail || (tail_exp == NO && !fc.in_inf_ret_tail): 8 else: 0)
+  discard=fc.discard_tail || (tail_exp==NO && !fc.in_inf_ret_tail)
+  t=cexpr.check_expr_m(fc,sa,tail_exp,if discard: 8 elif fc.peer_tail: cexpr.MODE_PEER else: 0)
   // Coerce here only when the enclosing block needs the converted type to join arms.
   if tail_exp != NO && t != T_VOID && t != T_ERR && t != tail_exp:
    sm = fc.sm; tin = sm.unwrap_opts(tail_exp)
@@ -342,7 +344,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_INCDEC:
   tt = cexpr.check_expr(fc, st.a, NO); safety_chk.check_std_field_write(fc, st.a)
   if fc.sm.is_ptr(tt): fc.eff |= EFF_MEM
-  if fc.report && is_const_lval(fc, st.a): err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, "cannot mutate constant")
+  if fc.report && is_const_lval(fc, st.a): safety_chk.report_const_write(fc, st, fc.sm.einfo[st.a].rk)
   return T_VOID
  if k == SK_GUARD: _=check_cond(fc, st.a)
  if k == SK_FAIL || (k == SK_GUARD && st.b == GK_FAIL):
@@ -410,14 +412,17 @@ _check_assign(fc *FnCtx, sid uint, st Stmt):
  if te.kind == EK_IDENT:
   if te.s == "_" { _=cexpr.check_expr_m(fc, st.c, NO, 4); return }
   idx = fc.lookup(te.s)
+  ci = if idx == NO && fc.cap_n > 0: closure.lookup_capture(fc, te.s) else: NO
   tt = NO
   if idx != NO:
    sv = fc.scopes[idx]; tt = sv.ty
-   if fc.report && sv.is_const: err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, pool.join3(&fc.sm.ctx.sp, "cannot assign to loop variable '", te.s, "'"))
+   if fc.report && sv.is_const: safety_chk.report_const_write(fc, st, RK_LOCAL)
    fc.sm.einfo[st.a].rk = RK_LOCAL; fc.sm.einfo[st.a].r1 = sv.lid
-  elif fc.cap_n > 0 && closure.lookup_capture(fc, te.s) != NO:
-   ci = closure.lookup_capture(fc, te.s); cp = fc.sm.caps[fc.cap_s + ci]; tt = cp.ty
-   if fc.report && cp.is_const: err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, pool.join3(&fc.sm.ctx.sp, "cannot assign to immutable captured variable '", te.s, "'"))
+  elif fc.recv != NO && te.s == "self":
+   tt = cexpr.check_expr(fc, st.a, NO); if fc.report: safety_chk.report_const_write(fc, st, RK_SELF)
+  elif ci != NO:
+   cp = fc.sm.caps[fc.cap_s + ci]; tt = cp.ty
+   if fc.report && cp.is_const: safety_chk.report_const_write(fc, st, RK_CAPTURE)
    fc.sm.einfo[st.a].rk = RK_CAPTURE; fc.sm.einfo[st.a].r1 = ci; fc.sm.einfo[st.a].r2 = if cp.is_self: 1 else: 0
   else:
    kb byte[128]; wi = cexpr.find_with_field(fc, te.s)
@@ -454,7 +459,7 @@ _check_assign(fc *FnCtx, sid uint, st Stmt):
   return
  tt = cexpr.check_expr(fc, st.a, NO); safety_chk.check_std_field_write(fc, st.a)
  check_ptr_assign(fc, tt, st.b, st.file, st.line, st.col)
- if fc.report && is_const_lval(fc, st.a): err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, "cannot mutate constant")
+ if fc.report && is_const_lval(fc, st.a): safety_chk.report_const_write(fc, st, fc.sm.einfo[st.a].rk)
  safety_chk.check_assign_rhs(fc, tt, st.b, st.c, st.file, st.line, st.col)
 
 check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io:

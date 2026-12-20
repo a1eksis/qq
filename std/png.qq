@@ -1,0 +1,344 @@
+/// Pure-qq RFC 2083 lossless PNG encoder and decoder (RGBA8/RGB8 encode;
+/// 8-bit Gray/RGB/Gray+Alpha/RGBA decode, all 5 scanline filters, CRC-32 + Adler-32).
+
+import std/bytes
+import std/gzip
+import std/str
+import std/vec
+
+const _MAX_DIM uint = 16384
+const _PNG_SIG = "\x89PNG\r\n\x1a\n"
+
+type PngErr = badpng | crc | deflate | oom | badsize
+
+/// Decoded RGBA8 image (`w * h * 4` bytes, row-major top-to-bottom).
+struct Image:
+ w, h uint
+ px vec.Vec<byte>
+
+Image.as_bytes() []byte: px.as_slice()
+Image.close() uses alloc: px.close()
+
+_adler32(data []byte) word:
+ s1 uint = 1; s2 uint = 0; i uint = 0; n = data.len
+ while i < n:
+  rem = n - i
+  blk = if rem > 5552: 5552 else: rem
+  for b in data[i..i + blk] { s1 += b as uint; s2 += s1 }
+  s1 %= 65521; s2 %= 65521; i += blk
+ ((s2 << 16) | s1) as word
+
+_paeth(a, b, c byte) byte:
+ ai = a as int; bi = b as int; ci = c as int
+ p = ai + bi - ci
+ pa = p - ai; if pa < 0: pa = -pa
+ pb = p - bi; if pb < 0: pb = -pb
+ pc = p - ci; if pc < 0: pc = -pc
+ if pa <= pb && pa <= pc: a
+ elif pb <= pc: b
+ else: c
+
+_abs8(b byte) uint { v = b as uint; if v < 128: v else: 256 - v }
+
+_push_be32(out *str.Buf, v uint) uses alloc:
+ b byte[4] = [((v >> 24) & 0xff) as byte, ((v >> 16) & 0xff) as byte, ((v >> 8) & 0xff) as byte, (v & 0xff) as byte]
+ out.push(b[..] as str)
+
+_write_chunk(out *str.Buf, tag str, payload []byte) uses alloc:
+ out.reserve(12 + payload.len)
+ _push_be32(out, payload.len)
+ out.push(tag)
+ if payload.len > 0: out.push(payload as str)
+ _push_be32(out, bytes.crc32_bytes(payload, bytes.crc32(tag)) as uint)
+
+_zero_vec(n uint) vec.Vec<byte> uses alloc:
+ v = vec.with_cap<byte>(n); zeros byte[256]; rem = n
+ while rem > 0 { k = if rem > 256: 256 else: rem; v.extend_slice(zeros[..k]); rem -= k }
+ v
+
+_encode_raw(w, h, bpp uint, ctype byte, src []byte, out *str.Buf)!PngErr uses alloc:
+ if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM || bpp == 0 || bpp > 4: fail badsize
+ stride = w * bpp
+ if src.len != h * stride: fail badsize
+ filt = str.buf_with_cap(h * (stride + 1))
+ c1v = _zero_vec(stride); c2v = _zero_vec(stride); c4v = _zero_vec(stride)
+ c1 = c1v.as_slice(); c2 = c2v.as_slice(); c4 = c4v.as_slice()
+ if c1.len != stride || c2.len != stride || c4.len != stride: fail oom
+ for y..h:
+  row_off = y * stride
+  row = src[row_off..row_off + stride]
+  if row.len != stride: fail badsize
+  sum0 uint = 0; sum1 uint = 0; sum2 uint = 0; sum4 uint = 0
+  if y == 0:
+   for x..stride:
+    cur = row[x]
+    left byte = 0
+    if x >= bpp { lx = x - bpp; if lx < stride: left = row[lx] }
+    d1 = cur - left
+    c1[x] = d1; c2[x] = cur; c4[x] = d1
+    a0 = _abs8(cur); a1 = _abs8(d1)
+    sum0 += a0; sum1 += a1; sum2 += a0; sum4 += a1
+  else:
+   prev = src[row_off - stride..row_off]
+   if prev.len != stride: fail badsize
+   for x..stride:
+    cur = row[x]; up = prev[x]
+    left byte = 0; ul byte = 0
+    if x >= bpp { lx = x - bpp; if lx < stride { left = row[lx]; ul = prev[lx] } }
+    d1 = cur - left; d2 = cur - up; d4 = cur - _paeth(left, up, ul)
+    c1[x] = d1; c2[x] = d2; c4[x] = d4
+    sum0 += _abs8(cur); sum1 += _abs8(d1); sum2 += _abs8(d2); sum4 += _abs8(d4)
+  best_f byte = 0; best_s = sum0
+  if sum1 < best_s { best_s = sum1; best_f = 1 }
+  if sum2 < best_s { best_s = sum2; best_f = 2 }
+  if sum4 < best_s { best_f = 4 }
+  filt.push_byte(best_f)
+  if best_f == 0: filt.push(row as str)
+  elif best_f == 1: filt.push(c1 as str)
+  elif best_f == 2: filt.push(c2 as str)
+  else: filt.push(c4 as str)
+ defl = gzip.deflate_str(filt.as_str())
+ adler = _adler32(filt[..])
+ idat = str.buf_with_cap(defl.len + 6)
+ idat.push_byte(0x78); idat.push_byte(0x01); idat.push(defl.as_str()); _push_be32(&idat, adler as uint)
+ ihdr byte[13]
+ bytes.write_u32_be(ihdr[..], 0, w); bytes.write_u32_be(ihdr[..], 4, h)
+ ihdr[8] = 8; ihdr[9] = ctype
+ out.reserve(57 + idat.len)
+ out.push(_PNG_SIG)
+ _write_chunk(out, "IHDR", ihdr[..])
+ _write_chunk(out, "IDAT", idat[..])
+ _write_chunk(out, "IEND", ihdr[..0])
+
+/// Encodes an RGBA8 image (`w * h * 4` bytes) as an RFC 2083 PNG into `out`.
+encode_rgba(w, h uint, rgba []byte, out *str.Buf)!PngErr uses alloc:
+ _encode_raw(w, h, 4, 6, rgba, out)?
+
+/// Encodes an RGB8 image (`w * h * 3` bytes) as an RFC 2083 PNG into `out`.
+encode_rgb(w, h uint, rgb []byte, out *str.Buf)!PngErr uses alloc:
+ _encode_raw(w, h, 3, 2, rgb, out)?
+
+_unfilter(rb []byte, h, stride, bpp uint)!PngErr:
+ if bpp == 0 || bpp > 4 || stride < bpp: fail badpng
+ row_bytes = stride + 1
+ for y..h:
+  row_off = y * row_bytes
+  cur_off = row_off + 1
+  if row_off >= rb.len || cur_off > rb.len || rb.len - cur_off < stride: fail badpng
+  ftype = rb[row_off]
+  if ftype == 0: continue
+  row = rb[cur_off..cur_off + stride]
+  if row.len != stride: fail badpng
+  if ftype == 1:
+   for x in bpp..stride:
+    lx = x - bpp
+    if lx < stride: row[x] += row[lx]
+  elif ftype == 2:
+   if y > 0:
+    prev_off = cur_off - row_bytes
+    if prev_off > rb.len || rb.len - prev_off < stride: fail badpng
+    prev = rb[prev_off..prev_off + stride]
+    if prev.len != stride: fail badpng
+    for x..stride: row[x] += prev[x]
+  elif ftype == 3:
+   if y == 0:
+    for x in bpp..stride:
+     lx = x - bpp
+     if lx < stride: row[x] += row[lx] >> 1
+   else:
+    prev_off = cur_off - row_bytes
+    if prev_off > rb.len || rb.len - prev_off < stride: fail badpng
+    prev = rb[prev_off..prev_off + stride]
+    if prev.len != stride: fail badpng
+    for x..bpp: row[x] += prev[x] >> 1
+    for x in bpp..stride:
+     lx = x - bpp
+     if lx < stride: row[x] += (((row[lx] as uint) + (prev[x] as uint)) >> 1) as byte
+  elif ftype == 4:
+   if y == 0:
+    for x in bpp..stride:
+     lx = x - bpp
+     if lx < stride: row[x] += row[lx]
+   else:
+    prev_off = cur_off - row_bytes
+    if prev_off > rb.len || rb.len - prev_off < stride: fail badpng
+    prev = rb[prev_off..prev_off + stride]
+    if prev.len != stride: fail badpng
+    for x..bpp: row[x] += prev[x]
+    for x in bpp..stride:
+     lx = x - bpp
+     if lx < stride: row[x] += _paeth(row[lx], prev[x], prev[lx])
+  else: fail badpng
+
+_expand_rgba(rb []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses alloc:
+ stride = w * bpp; row_bytes = stride + 1
+ px = vec.with_cap<byte>(w * h * 4)
+ if ctype == 6:
+  for y..h:
+   o = y * row_bytes + 1
+   if o <= rb.len && rb.len - o >= stride: px.extend_slice(rb[o..o + stride])
+  return px
+ tmp byte[256]
+ for y..h:
+  o = y * row_bytes + 1
+  if o > rb.len || rb.len - o < stride: break
+  row = rb[o..o + stride]
+  x uint = 0
+  while x < w:
+   rem = w - x
+   cnt = if rem > 64: 64 else: rem
+   do uint = 0
+   if ctype == 2:
+    sb = x * 3; se = sb + cnt * 3
+    if se > row.len: break
+    s = row[sb..se]
+    so uint = 0
+    while so <= s.len && s.len - so >= 3 && do <= 252:
+     tmp[do] = s[so]; tmp[do + 1] = s[so + 1]; tmp[do + 2] = s[so + 2]; tmp[do + 3] = 255
+     so += 3; do += 4
+   elif ctype == 4:
+    sb = x * 2; se = sb + cnt * 2
+    if se > row.len: break
+    s = row[sb..se]
+    so uint = 0
+    while so <= s.len && s.len - so >= 2 && do <= 252:
+     g = s[so]
+     tmp[do] = g; tmp[do + 1] = g; tmp[do + 2] = g; tmp[do + 3] = s[so + 1]
+     so += 2; do += 4
+   else:
+    if x + cnt > row.len: break
+    s = row[x..x + cnt]
+    so uint = 0
+    while so < s.len && do <= 252:
+     g = s[so]
+     tmp[do] = g; tmp[do + 1] = g; tmp[do + 2] = g; tmp[do + 3] = 255
+     so++; do += 4
+   px.extend_slice(tmp[..do])
+   x += cnt
+ px
+
+/// Decodes an RFC 2083 PNG (8-bit Gray, RGB, Gray+Alpha, RGBA) into normalized RGBA8 `Image`.
+decode(data []byte) Image!PngErr uses alloc:
+ if data.len < 33 || (data[..8] as str) != _PNG_SIG: fail badpng
+ pos uint = 8; w uint = 0; h uint = 0; ctype byte = 0
+ seen_ihdr = false; seen_idat = false; seen_iend = false; idat_done = false
+ idat = str.buf_new()
+ while pos < data.len:
+  if data.len - pos < 12: fail badpng
+  clen = bytes.read_u32_be(data, pos)
+  if clen > 0x7fff_ffff || clen > data.len - pos - 12: fail badpng
+  tag = data[pos + 4..pos + 8] as str
+  if tag.len != 4: fail badpng
+  cdata = data[pos + 8..pos + 8 + clen]
+  want_crc = bytes.read_u32_be(data, pos + 8 + clen) as word
+  if bytes.crc32_bytes(data[pos + 4..pos + 8 + clen]) != want_crc: fail crc
+  pos += 12 + clen
+  if !seen_ihdr:
+   if tag != "IHDR" || cdata.len != 13: fail badpng
+   w = bytes.read_u32_be(cdata, 0); h = bytes.read_u32_be(cdata, 4)
+   if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM: fail badsize
+   if cdata[8] != 8 || cdata[10] != 0 || cdata[11] != 0 || cdata[12] != 0: fail badpng
+   ctype = cdata[9]
+   if ctype != 0 && ctype != 2 && ctype != 4 && ctype != 6: fail badpng
+   seen_ihdr = true
+  elif tag == "IHDR": fail badpng
+  elif tag == "IDAT":
+   if idat_done: fail badpng
+   if clen > 268_435_456 - idat.len: fail oom
+   idat.push(cdata as str); seen_idat = true
+  elif tag == "IEND":
+   if clen != 0: fail badpng
+   seen_iend = true; break
+  else:
+   if seen_idat: idat_done = true
+   if tag == "PLTE":
+    if ctype == 0 || ctype == 4 || seen_idat || clen == 0 || clen > 768 || clen % 3 != 0: fail badpng
+   elif (tag[0] & 0x20) == 0: fail badpng
+ if !seen_ihdr || !seen_idat || !seen_iend || pos != data.len: fail badpng
+ z = idat[..]
+ if z.len < 6: fail deflate
+ cmf = z[0] as uint; flg = z[1] as uint
+ if (cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20) != 0: fail deflate
+ bpp uint = if ctype == 6: 4 elif ctype == 2: 3 elif ctype == 4: 2 else: 1
+ stride = w * bpp; raw_len = h * (stride + 1)
+ raw = gzip.inflate(z[2..z.len - 4], raw_len) !baddeflate: fail deflate !bomb: fail deflate
+ if raw.len != raw_len: fail deflate
+ if _adler32(raw[..]) != (bytes.read_u32_be(z, z.len - 4) as word): fail crc
+ _unfilter(raw[..], h, stride, bpp)?
+ px = _expand_rgba(raw[..], w, h, bpp, ctype)
+ Image{=w =h =px}
+
+_dec_err(d []byte) uint uses alloc:
+ _ = decode(d) !badpng: return 1 !crc: return 2 !deflate: return 3 !oom: return 4 !badsize: return 5
+ 0
+
+_build_raw_png(w, h uint, ctype byte, filt_rows []byte, split_idat bool, out *str.Buf) uses alloc:
+ ihdr byte[13]; bytes.write_u32_be(ihdr[..], 0, w); bytes.write_u32_be(ihdr[..], 4, h)
+ ihdr[8] = 8; ihdr[9] = ctype
+ defl = gzip.deflate(filt_rows); adler = _adler32(filt_rows)
+ z = str.buf_with_cap(defl.len + 6)
+ z.push_byte(0x78); z.push_byte(0x01); z.push(defl.as_str()); _push_be32(&z, adler as uint)
+ out.push(_PNG_SIG); _write_chunk(out, "IHDR", ihdr[..])
+ if split_idat && z.len > 4 { mid = z.len >> 1; _write_chunk(out, "IDAT", z[..mid]); _write_chunk(out, "IDAT", z[mid..]) }
+ else: _write_chunk(out, "IDAT", z[..])
+ _write_chunk(out, "IEND", ihdr[..0])
+
+test "png encode/decode roundtrip (RGBA, RGB, filters, adversarial)":
+ w uint = 17; h uint = 13
+ rgba_v = _zero_vec(w * h * 4); rgba = rgba_v.as_slice()
+ for y..h:
+  for x..w:
+   o = (y * w + x) * 4
+   rgba[o] = ((x * 15 + y * 7) & 255) as byte; rgba[o + 1] = ((x * 3 + y * 19) & 255) as byte
+   rgba[o + 2] = ((x * 11 ^ y * 23) & 255) as byte; rgba[o + 3] = (if (x + y) % 5 == 0: 128 else: 255) as byte
+ enc = str.buf_new(); encode_rgba(w, h, rgba, &enc)?
+ img = decode(enc[..])?
+ assert(img.w == w && img.h == h && bytes.eq(img.as_bytes(), rgba))
+ // RGB8 roundtrip (expands A=255).
+ rgb_v = _zero_vec(8 * 6 * 3); rgb = rgb_v.as_slice()
+ for i..48 { rgb[i * 3] = (i * 5) as byte; rgb[i * 3 + 1] = (255 - i * 4) as byte; rgb[i * 3 + 2] = (i * 9) as byte }
+ enc_rgb = str.buf_new(); encode_rgb(8, 6, rgb, &enc_rgb)?
+ img_rgb = decode(enc_rgb[..])?; rpx = img_rgb.as_bytes()
+ assert(img_rgb.w == 8 && img_rgb.h == 6 && rpx.len == 192)
+ for i..48: assert(rpx[i * 4] == rgb[i * 3] && rpx[i * 4 + 1] == rgb[i * 3 + 1] && rpx[i * 4 + 2] == rgb[i * 3 + 2] && rpx[i * 4 + 3] == 255)
+ // All 5 filter types (None=0, Sub=1, Up=2, Avg=3, Paeth=4) + multi-IDAT + Gray(0) & Gray+Alpha(4).
+ f5 byte[50]
+ f5[0] = 0; f5[1] = 10; f5[2] = 20; f5[3] = 30; f5[4] = 40; f5[5] = 50; f5[6] = 60; f5[7] = 70; f5[8] = 80; f5[9] = 90
+ f5[10] = 1; f5[11] = 5; f5[12] = 15; f5[13] = 25; for k in 4..10: f5[10 + k] = 5
+ f5[20] = 2; for k..9: f5[21 + k] = ((k % 3) + 1) as byte
+ f5[30] = 3; f5[40] = 4; for k..9: f5[41 + k] = 1
+ p5 = str.buf_new(); _build_raw_png(3, 5, 2, f5[..], true, &p5)
+ im5 = decode(p5[..])?; b5 = im5.as_bytes()
+ assert(im5.w == 3 && im5.h == 5 && b5[0] == 10 && b5[4] == 40 && b5[12] == 5 && b5[16] == 10 && b5[20] == 15)
+ assert(b5[24] == 6 && b5[25] == 17 && b5[26] == 28 && b5[36] == 3 && b5[40] == 7 && b5[48] == 4)
+ fg byte[4] = [0, 100, 2, 50]; pg = str.buf_new(); _build_raw_png(1, 2, 0, fg[..], false, &pg)
+ img_g = decode(pg[..])?; gp = img_g.as_bytes()
+ assert(gp[0] == 100 && gp[1] == 100 && gp[2] == 100 && gp[3] == 255 && gp[4] == 150 && gp[7] == 255)
+ fga byte[6] = [0, 80, 120, 4, 20, 10]; pga = str.buf_new(); _build_raw_png(1, 2, 4, fga[..], false, &pga)
+ img_ga = decode(pga[..])?; gap = img_ga.as_bytes()
+ assert(gap[0] == 80 && gap[3] == 120 && gap[4] == 100 && gap[5] == 100 && gap[7] == 130)
+ // Adversarial checks: bad magic, truncated, bad chunk CRC, bad Adler-32, filter>=5, depth/interlace, 100000x100000, missing IDAT/IEND.
+ bad_m = str.buf_new(); bad_m.push(enc.as_str()); bad_m[0] = 0
+ bad_crc = str.buf_new(); bad_crc.push(enc.as_str()); bad_crc[29] ^= 1
+ assert(_dec_err(bad_m[..]) == 1 && _dec_err(enc[..20]) == 1 && _dec_err(bad_crc[..]) == 2 && _dec_err(enc[..enc.len - 12]) == 1)
+ bad_ad = str.buf_new(); bad_ad.push(pg.as_str()); bad_ad[bad_ad.len - 17] ^= 1
+ idat_len = bytes.read_u32_be(bad_ad[..], 33)
+ bytes.write_u32_be(bad_ad[..], 41 + idat_len, bytes.crc32_bytes(bad_ad[37..41 + idat_len]) as uint)
+ assert(_dec_err(bad_ad[..]) == 2)
+ bf byte[4] = [5, 10, 0, 20]; pbf = str.buf_new(); _build_raw_png(1, 2, 0, bf[..], false, &pbf)
+ assert(_dec_err(pbf[..]) == 1)
+ bh byte[13]; bytes.write_u32_be(bh[..], 0, 100000); bytes.write_u32_be(bh[..], 4, 100000); bh[8] = 8; bh[9] = 6
+ big_h = str.buf_new(); big_h.push(_PNG_SIG); _write_chunk(&big_h, "IHDR", bh[..]); _write_chunk(&big_h, "IEND", bh[..0])
+ assert(_dec_err(big_h[..]) == 5)
+ bytes.write_u32_be(bh[..], 0, 1); bytes.write_u32_be(bh[..], 4, 1); bh[8] = 16
+ bd16 = str.buf_new(); bd16.push(_PNG_SIG); _write_chunk(&bd16, "IHDR", bh[..]); _write_chunk(&bd16, "IEND", bh[..0])
+ bh[8] = 8; bh[12] = 1
+ bintl = str.buf_new(); bintl.push(_PNG_SIG); _write_chunk(&bintl, "IHDR", bh[..]); _write_chunk(&bintl, "IEND", bh[..0])
+ bh[12] = 0
+ no_idat = str.buf_new(); no_idat.push(_PNG_SIG); _write_chunk(&no_idat, "IHDR", bh[..]); _write_chunk(&no_idat, "IEND", bh[..0])
+ assert(_dec_err(bd16[..]) == 1 && _dec_err(bintl[..]) == 1 && _dec_err(no_idat[..]) == 1)
+ e_err = 0
+ encode_rgba(0, 4, rgba[..0], &enc) !badsize: e_err = 5 !_: e_err = 9
+ assert(e_err == 5)
+ encode_rgb(1, 1, rgba[..2], &enc) !badsize: e_err = 6 !_: e_err = 9
+ assert(e_err == 6)

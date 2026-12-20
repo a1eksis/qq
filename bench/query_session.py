@@ -17,8 +17,8 @@ ENTRY = "selfhost/src/main.qq"
 
 
 @contextmanager
-def session(qq, cwd, *entries):
-    env = dict(os.environ, QQ_STD=str(ROOT / "std"))
+def session(qq, cwd, *entries, std=ROOT / "std"):
+    env = dict(os.environ, QQ_STD=str(std))
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen([qq, "serve", *entries], cwd=cwd, env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
@@ -66,6 +66,71 @@ def same(query, *requests):
         cold = query(cmd, True)
         assert live == cold, (cmd, str(live)[:400], str(cold)[:400])
     return live
+
+
+def check_link_targets(qq, cwd):
+    # Identical directory entries and source bytes can resolve to different roots.
+    for name in ("a", "b"):
+        d = cwd / name / "lib"
+        d.mkdir(parents=True)
+        (d / "widget.qq").write_text("struct Item: n uint\nwho() uint: 1\n")
+        (d / "read.qq").write_text("import widget\nread() uint: widget.Item{1}.n\n")
+    link = cwd / "via"
+
+    def point(name):
+        link.unlink(missing_ok=True)
+        link.symlink_to(name, target_is_directory=True)
+
+    with session(qq, cwd, "via/lib/widget.qq", "b/lib/widget.qq") as query:
+        for name, count in (("a", 2), ("b", 1), ("a", 2)):
+            point(name)
+            assert same(query, "x who")["out"].count("(fn who)") == count
+    for entry, std in (("via", "a"), ("a", "via")):
+        with session(qq, cwd, f"{entry}/lib/read.qq", std=cwd / std / "lib") as query:
+            for name in ("a", "b", "a"):
+                point(name)
+                assert same(query, "c")["ok"] == (name == "b")
+            if std == "via":
+                link.unlink()
+                assert same(query, "c")["ok"]
+                point("a")
+                assert not same(query, "c")["ok"]
+
+
+def check_project_changes(qq, cwd):
+    src = cwd / "src"
+    (src / "app").mkdir(parents=True)
+    mf = cwd / "qq.toml"
+    inner = src / "qq.toml"
+    inner.write_bytes(b"")
+    entry = src / "app" / "main.qq"
+    entry.write_text("main(): _=0\n")
+    valid = 'entry="src/app/main.qq"\n'
+    mf.write_text(valid)
+    # Enough roots to exercise concurrent verification, with a partial batch at the end.
+    paths = [src / f"unit{i}.qq" for i in range(35)]
+    for i, path in enumerate(paths):
+        path.write_text(f"f{i}() uint: 1\n")
+    with session(qq, cwd, *(f"src/{p.name}" for p in paths)) as query:
+        assert same(query, "c")["ok"]
+        # An empty manifest leaves the parent manifest in effect.
+        mf.write_text('entry="../outside.qq"\n')
+        assert not same(query, "c")["ok"]
+        inner.unlink()
+        mf.write_text(valid)
+        assert same(query, "c")["ok"]
+        entry.unlink()
+        entry.symlink_to(paths[0])
+        assert not same(query, "c")["ok"]
+        entry.unlink()
+        entry.write_text("main(): _=0\n")
+        assert same(query, "c")["ok"]
+        for p in (paths[0], paths[17], paths[-1]):
+            text = p.read_text()
+            p.write_text(text.replace(": 1", ": z"))
+            assert not same(query, "c")["ok"]
+            p.write_text(text)
+            assert same(query, "c")["ok"]
 
 
 def check_ref_order(qq, cwd):
@@ -313,7 +378,11 @@ if __name__ == "__main__":
         check(args.qq.resolve(), Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         check_ref_order(args.qq.resolve(), Path(tmp))
-        print("session checks passed", flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        check_link_targets(args.qq.resolve(), Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        check_project_changes(args.qq.resolve(), Path(tmp))
+    print("session checks passed", flush=True)
     if args.bench:
         with tempfile.TemporaryDirectory() as tmp:
             timings(args.qq.resolve(), Path(tmp), args.n)

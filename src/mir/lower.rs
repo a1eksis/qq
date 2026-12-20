@@ -49,7 +49,7 @@ impl VarLoc {
 
 #[derive(Debug, Clone)]
 pub(super) enum Cleanup {
-    Defer(Vec<StmtId>),
+    Defer(StmtId, usize),
     Close { var_loc: VarLoc, is_ptr: bool, method: FnId, flag: Option<Local> },
 }
 
@@ -57,7 +57,8 @@ pub(super) enum Cleanup {
 pub(super) struct LoopTarget {
     pub(super) break_bb: BlockId,
     pub(super) cont_bb: BlockId,
-    pub(super) cleanup_depth: usize,
+    pub(super) break_depth: usize,
+    pub(super) cont_depth: usize,
 }
 
 #[derive(Debug, Clone, Copy)]

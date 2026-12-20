@@ -76,12 +76,12 @@ impl Lowerer<'_> {
                 if let Some(ve) = *value {
                     let vt = c.ty_of(ve);
                     if let Some(v) = self.lower_expr_ok(ve) {
-                        let loc = self.bind_var(name, ty);
+                        let loc = self.bind_var_shadow(name, ty);
                         self.write_var(loc, v, vt);
                         self.bind_drop(Binding::Local(sid, 0), loc);
                     }
                 } else {
-                    let loc = self.bind_var(name, ty);
+                    let loc = self.bind_var_shadow(name, ty);
                     self.zero_var(loc);
                     self.bind_drop(Binding::Local(sid, 0), loc);
                 }
@@ -131,7 +131,7 @@ impl Lowerer<'_> {
                 self.lower_for_iter(vars, *iter, *filter, invs, body);
             }
             Stmt::Match { scrut, arms } => self.lower_match(*scrut, arms, TailDest::None),
-            Stmt::Defer(body) => self.cleanups.push(Cleanup::Defer(body.clone())),
+            Stmt::Defer(_) => self.register_defer(sid),
             Stmt::Trust { body, .. } => self.lower_tail(body, TailDest::None),
             Stmt::With(e) => {
                 let et = c.ty_of(*e);
@@ -147,7 +147,7 @@ impl Lowerer<'_> {
                 let vt = c.ty_of(*value);
                 let bt = c.stmt_var_ty.get(&sid).copied().unwrap_or(vt);
                 let Some(v) = self.lower_expr_ok(*value) else { return };
-                let loc = self.bind_var(name, bt);
+                let loc = self.bind_var_shadow(name, bt);
                 self.write_var(loc, v, vt);
                 if let Some(&method) = c.stmt_close.get(&sid) {
                     let is_ptr = matches!(c.types.get(bt), Ty::Ptr { .. });
@@ -192,7 +192,7 @@ impl Lowerer<'_> {
 
     fn emit_loop_jump(&mut self, is_break: bool) {
         if let Some(lp) = self.loops.last().copied() {
-            self.run_cleanups_from(lp.cleanup_depth, false);
+            self.run_cleanups_from(if is_break { lp.break_depth } else { lp.cont_depth }, false);
             self.jump(if is_break { lp.break_bb } else { lp.cont_bb });
         }
     }

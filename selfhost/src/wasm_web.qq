@@ -1,0 +1,259 @@
+/// Browser WebAssembly target (`-t web`): `extern "env"` scalar ABI lowering,
+/// isomorphic browser JS runtime (`qq_web.js`), HTML shell, and headless Node DOM runner.
+
+import ast.*; import tys.*; import wasm_enc.*; import wasm_gen.*
+
+_ext_val_ty(sm const *Sema, ty uint) uint:
+ t = sm.tys[ty]; k = t.kind
+ if k == K_BOOL || k == K_PTR || k == K_FNPTR: return I32
+ if k == K_ENUM: return if !sm.enums[t.a].is_tagged: I32 else: 0
+ if k == K_INT: return if t.a <= 32: I32 else: I64
+ if k == K_FLOAT: return if t.a == 32: F32 else: F64
+ 0
+
+mark_extern(g *WGen, xid uint) uses alloc:
+ if xid == NO || xid >= g.sm.externs.len || g.ext_imp[xid] != NO: return
+ xe = g.sm.externs[xid]
+ for i..xe.par_n:
+  if _ext_val_ty(g.sm, g.sm.tids[xe.par_s + i]) == 0 { fail_err(g, "wasm: extern requires scalar params/return"); return }
+ if xe.ret != T_VOID && _ext_val_ty(g.sm, xe.ret) == 0 { fail_err(g, "wasm: extern requires scalar params/return"); return }
+ g.ext_imp[xid] = g.ext_list.len
+ g.ext_list.push(xid)
+
+emit_ext_imports(sm const *Sema, ext_list const *Vec<uint>, ext_imp *Vec<uint>, st *SigTab, imp_tid *Vec<uint>) uses alloc mem:
+ for i..ext_list.len:
+  xid = ext_list[i]; xe = sm.externs[xid]
+  ext_imp[xid] = imp_tid.len
+  b = str.buf_with_cap(xe.par_n + 6); b.push_byte(0x60); uleb(&b, xe.par_n)
+  for pi..xe.par_n: b.push_byte(_ext_val_ty(sm, sm.tids[xe.par_s + pi]) as byte)
+  if xe.ret == T_VOID: b.push_byte(0)
+  else { b.push_byte(1); b.push_byte(_ext_val_ty(sm, xe.ret) as byte) }
+  imp_tid.push(sig_intern(st, &b))
+
+_coerce_ext_arg(g *WGen, pt uint) uses alloc mem:
+ wt = _ext_val_ty(g.sm, pt)
+ if wt == I32: emit_wrap(g)
+ elif wt == F32 { emit_wrap(g); op(&g.b, F32_REINT_I32) }
+ elif wt == F64: op(&g.b, F64_REINT_I64)
+
+emit_ext_call(g *WGen, ex Expr, ei ExprInfo, xid uint) uses alloc mem:
+ xe = g.sm.externs[xid]
+ if ei.ord_s == 0:
+  for ai..ex.ival:
+   pt = g.sm.tids[xe.par_s + ai]
+   wasm_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, NO)
+   _coerce_ext_arg(g, pt)
+ else:
+  slots = vec.with_cap<uint>(xe.par_n)
+  for _i..xe.par_n: slots.push(wasm_reg.alloc_i64(g))
+  for ai..ex.ival:
+   pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai); pt = g.sm.tids[xe.par_s + pi]
+   wasm_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, NO); w_lset(g, slots[pi])
+  for pi..xe.par_n { w_lget(g, slots[pi]); _coerce_ext_arg(g, g.sm.tids[xe.par_s + pi]) }
+  slots.close()
+ g.has_call = true; call(&g.b, g.ext_imp[xid])
+ rt = xe.ret
+ if rt == T_VOID: return
+ rwt = _ext_val_ty(g.sm, rt); rty = g.sm.tys[rt]
+ if rwt == I32:
+  if g.sm.is_signed(rt) { op(&g.b, I64_SEXT32); if rty.a < 32: norm_i64(g, rt) }
+  else { emit_zext32(g); if rty.kind == K_BOOL || (rty.kind == K_INT && rty.a < 32): norm_i64(g, rt) }
+ elif rwt == F32 { op(&g.b, I32_REINT_F32); emit_zext32(g) }
+ elif rwt == F64: op(&g.b, I64_REINT_F64)
+
+_push_html_esc(sb *Buf, s str) uses alloc:
+ for ch in s:
+  if ch == '&': sb.push("&amp;")
+  elif ch == '<': sb.push("&lt;")
+  elif ch == '>': sb.push("&gt;")
+  elif ch == '"': sb.push("&quot;")
+  else: sb.push_byte(ch)
+
+web_index_html(title str) Buf uses alloc mem:
+ sb = str.buf_with_cap(512)
+ sb.push("<!doctype html>\n<html lang=\"en\">\n<head>\n")
+ sb.push(" <meta charset=\"utf-8\">\n <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n <title>")
+ _push_html_esc(&sb, if title.len > 0: title else: "qq web")
+ sb.push("</title>\n <style>\n")
+ sb.push("  :root{color-scheme:dark}*{box-sizing:border-box}\n")
+ sb.push("  body{margin:0;background:#12151c;color:#eef2f9;font:15px/1.5 system-ui,-apple-system,sans-serif}\n")
+ sb.push("  button{background:#252c3c;color:#eef2f9;border:1px solid #30394c;border-radius:6px;cursor:pointer}\n")
+ sb.push("  button:hover{background:#323c52;border-color:#4f8cff}\n")
+ sb.push("  canvas{display:block;border-radius:6px;border:1px solid #30394c}\n")
+ sb.push(" </style>\n</head>\n<body>\n <script type=\"module\" src=\"./qq_web.js\"></script>\n</body>\n</html>\n")
+ sb
+
+_push_web_env(sb *Buf, is_node bool) uses alloc mem:
+ if !is_node: sb.push("export ")
+ sb.push("function createWebImports(doc,state){\n")
+ sb.push(" const dec=new TextDecoder('utf-8'),enc=new TextEncoder();\n")
+ sb.push(" const fb=new ArrayBuffer(8),fdv=new DataView(fb);\n")
+ sb.push(" const f64Bits=(v)=>{fdv.setFloat64(0,+v,true);return fdv.getBigInt64(0,true);};\n")
+ sb.push(" const sl=(p,n)=>{const l=n>>>0;return l===0?new Uint8Array(0):new Uint8Array(state.mem.buffer,p>>>0,l);};\n")
+ sb.push(" const gs=(p,n)=>dec.decode(sl(p,n));\n")
+ sb.push(" const rgbaCss=(c)=>{const u=c>>>0;return 'rgba('+(u&255)+','+((u>>>8)&255)+','+((u>>>16)&255)+','+(((u>>>24)&255)/255)+')';};\n")
+ sb.push(" const els=[null],elIds=new Map(),ctxs=[null];\n")
+ sb.push(" const regEl=(e)=>{if(!e)return 0;const k=elIds.get(e);if(k!==undefined)return k;const id=els.length;els.push(e);elIds.set(e,id);return id;};\n")
+ sb.push(" const getEl=(id)=>els[id>>>0]||null;\n")
+ sb.push(" const regCtx=(c)=>{if(!c)return 0;const id=ctxs.length;ctxs.push(c);return id;};\n")
+ sb.push(" const getCtx=(id)=>ctxs[id>>>0]||null;\n")
+ sb.push(" const callCb=(ci,...args)=>{const E=state.exports,t=E&&E.__qq_tbl;if(!t)return;const f=t.get(ci>>>0);if(f)f(...args);};\n")
+ sb.push(" function fmtF64(v){\n")
+ sb.push("  if(Number.isNaN(v))return 'nan';if(!Number.isFinite(v))return v<0?'-inf':'inf';\n")
+ sb.push("  if(v===0)return Object.is(v,-0)?'-0':'0';\n")
+ sb.push("  const s=v<0?'-':'',p=Math.abs(v).toExponential(14).split('e'),e=parseInt(p[1],10);\n")
+ sb.push("  const tr=p[0].replace(/0+$/,'').replace(/\\.$/,'');\n")
+ sb.push("  if(e<-4||e>=15)return s+tr+'e'+(e>=0?'+':'-')+String(Math.abs(e)).padStart(2,'0');\n")
+ sb.push("  const d=tr.replace('.','');if(e<0)return s+'0.'+'0'.repeat(-e-1)+d;\n")
+ sb.push("  const il=e+1;return s+(il>=d.length?d+'0'.repeat(il-d.length):d.slice(0,il)+'.'+d.slice(il));\n }\n")
+ if is_node:
+  sb.push(" const outLn=(s)=>process.stdout.write(s+'\\n'),errLn=(s)=>process.stderr.write(s+'\\n');\n")
+  sb.push(" const outRaw=(b)=>process.stdout.write(b),errRaw=(b)=>process.stderr.write(b);\n")
+ else:
+  sb.push(" const outLn=(s)=>{if(state.out)state.out(s);else console.log(s);};\n")
+  sb.push(" const errLn=(s)=>{if(state.err)state.err(s);else console.error(s);};\n")
+  sb.push(" const outRaw=(b)=>outLn(dec.decode(b)),errRaw=(b)=>errLn(dec.decode(b));\n")
+ sb.push(" const allocStr=(b)=>{const p=state.exports.qq_alloc(b.length+1)>>>0,u=new Uint8Array(state.mem.buffer);u.set(b,p);u[p+b.length]=0;return p;};\n")
+ sb.push(" const retBytes=(b,ol)=>{const o=ol>>>0;if(b===null){if(o)new DataView(state.mem.buffer).setBigUint64(o,0n,true);return 0;}const p=allocStr(b);if(o)new DataView(state.mem.buffer).setBigUint64(o,BigInt(b.length),true);return p;};\n")
+ sb.push(" const argCache=new Map();\n")
+ sb.push(" return{env:{\n")
+ sb.push("  trap(c){throw{qqTrap:c>>>0};},\n")
+ sb.push("  exit(c){throw{qqExit:BigInt.asUintN(64,c)};},\n")
+ sb.push("  print_str(p,n){outLn(gs(p,n));},\n")
+ sb.push("  eprint_str(p,n){errLn(gs(p,n));},\n")
+ sb.push("  print_u64(v){outLn(BigInt.asUintN(64,v).toString());},\n")
+ sb.push("  print_i64(v){outLn(BigInt.asIntN(64,v).toString());},\n")
+ sb.push("  print_f64(v){outLn(fmtF64(v));},\n")
+ sb.push("  write_fd(fd,p,n){const k=fd|0,s=sl(p,n);if(k===1){outRaw(s);return s.length;}if(k===2){errRaw(s);return s.length;}return -1;},\n")
+ sb.push("  read_fd(){return -1;},open_fd(){return -1;},close_fd(){return -1;},file_size(){return -1n;},\n")
+ sb.push("  file_exists(){return 0;},remove_file(){return -1;},mkdir(){return -1;},chmod_exec(){return -1;},\n")
+ sb.push("  path_kind(){return -1;},read_dir(p,n,ol){return retBytes(null,ol);},rename_path(){return -1;},remove_dir(){return -1;},\n")
+ sb.push("  real_path(p,n,ol){return retBytes(null,ol);},run_proc(){return -1;},\n")
+ if is_node:
+  sb.push("  get_pid(){return process.pid>>>0;},\n")
+  sb.push("  args_len(){return state.args.length;},\n")
+  sb.push("  arg_ptr(i){const k=i>>>0;if(k>=state.args.length)return 0;if(!argCache.has(k))argCache.set(k,allocStr(enc.encode(state.args[k])));return argCache.get(k);},\n")
+  sb.push("  arg_len(i){const k=i>>>0;return k>=state.args.length?0:enc.encode(state.args[k]).length;},\n")
+  sb.push("  getenv(p,n,ol){const v=process.env[gs(p,n)];return retBytes(v===undefined?null:enc.encode(v),ol);},\n")
+  sb.push("  clock_ns(){return process.hrtime.bigint()-state.t0;},\n")
+  sb.push("  sys_random(p,n){try{const s=sl(p,n);if(s.length)crypto.randomFillSync(s);return 0;}catch(_){return -1;}},\n")
+ else:
+  sb.push("  get_pid(){return 1;},args_len(){return 0;},arg_ptr(){return 0;},arg_len(){return 0;},\n")
+  sb.push("  getenv(p,n,ol){return retBytes(null,ol);},\n")
+  sb.push("  clock_ns(){return BigInt(Math.round((typeof performance!=='undefined'&&performance.now?performance.now():Date.now())*1e6));},\n")
+  sb.push("  sys_random(p,n){try{const s=sl(p,n);if(s.length&&typeof crypto!=='undefined'&&crypto.getRandomValues)crypto.getRandomValues(s);return 0;}catch(_){return -1;}},\n")
+ sb.push("  web_body(){return regEl(doc.body);},\n")
+ sb.push("  web_el(p,n){return regEl(doc.createElement(gs(p,n)));},\n")
+ sb.push("  web_by_id(p,n){return regEl(doc.getElementById(gs(p,n)));},\n")
+ sb.push("  web_set_text(id,p,n){const e=getEl(id);if(e)e.textContent=gs(p,n);},\n")
+ sb.push("  web_set_attr(id,kp,kl,vp,vl){const e=getEl(id);if(e)e.setAttribute(gs(kp,kl),gs(vp,vl));},\n")
+ sb.push("  web_set_style(id,kp,kl,vp,vl){const e=getEl(id);if(e&&e.style){const k=gs(kp,kl),v=gs(vp,vl);if(e.style.setProperty)e.style.setProperty(k,v);else e.style[k]=v;}},\n")
+ sb.push("  web_append(pid,cid){const p=getEl(pid),c=getEl(cid);if(p&&c)p.appendChild(c);},\n")
+ sb.push("  web_remove(id){const e=getEl(id);if(e){if(e.remove)e.remove();else if(e.parentNode)e.parentNode.removeChild(e);}},\n")
+ sb.push("  web_clear(id){const e=getEl(id);if(e){if(e.replaceChildren)e.replaceChildren();else e.textContent='';}},\n")
+ sb.push("  web_on_click(id,cb){const e=getEl(id),ci=cb>>>0;if(e)e.addEventListener('click',()=>callCb(ci));},\n")
+ sb.push("  web_on_input(id,cb){const e=getEl(id),ci=cb>>>0;if(e)e.addEventListener('input',(ev)=>{\n")
+ sb.push("   const v=String((ev&&ev.target&&ev.target.value!==undefined)?ev.target.value:(e.value||''));\n")
+ sb.push("   const b=enc.encode(v),p=allocStr(b);try{callCb(ci,BigInt(p),BigInt(b.length));}finally{if(typeof state.exports.qq_free==='function')state.exports.qq_free(p);}\n  });},\n")
+ sb.push("  web_on_keydown(id,cb){const e=getEl(id),ci=cb>>>0;if(e)e.addEventListener('keydown',(ev)=>{\n")
+ sb.push("   const k=ev?((ev.keyCode|0)||(ev.key&&ev.key.length===1?ev.key.charCodeAt(0):0)):0;callCb(ci,BigInt(k>>>0));\n  });},\n")
+ sb.push("  web_on_pointer(id,cb){const e=getEl(id),ci=cb>>>0;if(!e)return;\n")
+ sb.push("   const fire=(kind)=>(ev)=>{let x=0,y=0;if(ev){if(typeof e.getBoundingClientRect==='function'&&ev.clientX!==undefined){const r=e.getBoundingClientRect();x=ev.clientX-r.left;y=ev.clientY-r.top;}else{x=+(ev.x??ev.offsetX??0);y=+(ev.y??ev.offsetY??0);}}callCb(ci,BigInt(kind),f64Bits(x),f64Bits(y));};\n")
+ sb.push("   e.addEventListener('pointermove',fire(0));e.addEventListener('pointerdown',fire(1));e.addEventListener('pointerup',fire(2));\n  },\n")
+ sb.push("  web_request_frame(cb){const ci=cb>>>0,raf=state.raf||(typeof requestAnimationFrame==='function'?requestAnimationFrame:(f)=>setTimeout(()=>f(Date.now()),16));raf((ts)=>callCb(ci,f64Bits(ts)));},\n")
+ sb.push("  web_dispatch_click(id){const e=getEl(id);if(e){if(e.dispatchEvent)e.dispatchEvent(typeof Event==='function'?new Event('click'):{type:'click'});else if(e.click)e.click();}},\n")
+ sb.push("  web_canvas_ctx(id,w,h){const e=getEl(id);if(!e)return 0;e.width=w>>>0;e.height=h>>>0;return regCtx(e.getContext?e.getContext('2d'):null);},\n")
+ sb.push("  web_clear_rect(cid,x,y,w,h){const c=getCtx(cid);if(c)c.clearRect(x,y,w,h);},\n")
+ sb.push("  web_fill_rect(cid,x,y,w,h,rgba){const c=getCtx(cid);if(c){c.fillStyle=rgbaCss(rgba);c.fillRect(x,y,w,h);}},\n")
+ sb.push("  web_fill_text(cid,p,n,x,y,rgba){const c=getCtx(cid);if(c){c.fillStyle=rgbaCss(rgba);c.fillText(gs(p,n),x,y);}},\n")
+ sb.push("  web_blit_rgba(cid,p,n,w,h){const c=getCtx(cid);if(!c)return;const ww=w>>>0,hh=h>>>0,need=ww*hh*4;if(!need||(n>>>0)<need)return;\n")
+ sb.push("   const view=new Uint8ClampedArray(state.mem.buffer,p>>>0,need);\n")
+ sb.push("   const img=typeof ImageData==='function'?new ImageData(view,ww,hh):{data:view,width:ww,height:hh};c.putImageData(img,0,0);},\n")
+ sb.push("  web_log(p,n){outLn(gs(p,n));},\n")
+ sb.push("  web_now_ms(){return typeof performance!=='undefined'&&performance.now?performance.now():Date.now();},\n")
+ sb.push(" }};\n}\n")
+
+web_js_runtime(wasm_name str) Buf uses alloc mem:
+ sb = str.buf_with_cap(5120)
+ sb.push("// Generated by qq -t web (zero-dependency isomorphic WebAssembly browser runtime)\n")
+ _push_web_env(&sb, false)
+ sb.push("export async function boot(wasmUrl='./")
+ sb.push_esc_c(wasm_name)
+ sb.push("',doc=document){\n")
+ sb.push(" const state={mem:null,exports:null},imports=createWebImports(doc,state);\n")
+ sb.push(" let inst;\n")
+ sb.push(" if(typeof WebAssembly.instantiateStreaming==='function'){\n")
+ sb.push("  try{inst=(await WebAssembly.instantiateStreaming(fetch(wasmUrl),imports)).instance;}\n")
+ sb.push("  catch(_){const buf=await(await fetch(wasmUrl)).arrayBuffer();inst=(await WebAssembly.instantiate(buf,imports)).instance;}\n")
+ sb.push(" }else{const buf=await(await fetch(wasmUrl)).arrayBuffer();inst=(await WebAssembly.instantiate(buf,imports)).instance;}\n")
+ sb.push(" const E=inst.exports;state.exports=E;state.mem=E.memory;\n")
+ sb.push(" if(typeof E.__qq_init==='function')E.__qq_init();\n")
+ sb.push(" if(typeof E.main==='function')E.main();else if(typeof E._start==='function')E._start();\n")
+ sb.push(" return{instance:inst,state};\n}\n")
+ sb.push("if(typeof window!=='undefined'&&typeof document!=='undefined')boot().catch((e)=>console.error(e));\n")
+ sb
+
+web_node_runner(wasm_path str, is_test bool = false) Buf uses alloc mem:
+ sb = str.buf_with_cap(7200)
+ sb.push("const fs=require('fs'),crypto=require('crypto');\n")
+ sb.push("const wasmPath=\""); sb.push_esc_c(wasm_path); sb.push("\";\n")
+ sb.push("const bytes=fs.readFileSync(wasmPath);\n")
+ if is_test:
+  sb.push("const testIdx=process.argv.length>2?parseInt(process.argv[2],10):-1;\n")
+  sb.push("const progArgs=[wasmPath,...process.argv.slice(3)];\n")
+ else:
+  sb.push("const progArgs=[wasmPath,...process.argv.slice(2)];\n")
+ sb.push("const _ct=new Uint32Array(256);for(let i=0;i<256;i++){let c=i;for(let k=0;k<8;k++)c=(c&1)?(0xedb88320^(c>>>1)):(c>>>1);_ct[i]=c>>>0;}\n")
+ sb.push("const crc32=(u)=>{let c=0xffffffff;for(let i=0;i<u.length;i++)c=_ct[(c^u[i])&255]^(c>>>8);return(c^0xffffffff)>>>0;};\n")
+ sb.push("const allCtxs=[];\n")
+ sb.push("class MockCtx2d{constructor(el){this.el=el;this.fillStyle='';this.draws=[];allCtxs.push(this);}\n")
+ sb.push(" clearRect(x,y,w,h){this.draws.push({op:'clear',x,y,w,h});}\n")
+ sb.push(" fillRect(x,y,w,h){this.draws.push({op:'rect',x,y,w,h,s:this.fillStyle});}\n")
+ sb.push(" fillText(t,x,y){this.draws.push({op:'text',t,x,y,s:this.fillStyle});}\n")
+ sb.push(" putImageData(img,x,y){this.draws.push({op:'blit',x,y,w:img.width,h:img.height,len:img.data.length,crc:crc32(img.data)});}\n}\n")
+ sb.push("class MockEl{constructor(tag){this.tag=String(tag).toLowerCase();this.id='';this.textContent='';this.value='';this.width=0;this.height=0;this.attrs={};this.children=[];this.parentNode=null;this._ls={};this._ctx=null;\n")
+ sb.push("  this.style={_m:{},setProperty(k,v){this._m[k]=String(v);}};}\n")
+ sb.push(" setAttribute(k,v){const s=String(v);this.attrs[k]=s;if(k==='id')this.id=s;if(k==='value')this.value=s;}\n")
+ sb.push(" getAttribute(k){return Object.prototype.hasOwnProperty.call(this.attrs,k)?this.attrs[k]:null;}\n")
+ sb.push(" appendChild(c){if(c.parentNode)c.parentNode.removeChild(c);c.parentNode=this;this.children.push(c);return c;}\n")
+ sb.push(" removeChild(c){const i=this.children.indexOf(c);if(i>=0){this.children.splice(i,1);c.parentNode=null;}return c;}\n")
+ sb.push(" remove(){if(this.parentNode)this.parentNode.removeChild(this);}\n")
+ sb.push(" replaceChildren(){for(const c of this.children)c.parentNode=null;this.children=[];this.textContent='';}\n")
+ sb.push(" addEventListener(t,f){(this._ls[t]||(this._ls[t]=[])).push(f);}\n")
+ sb.push(" dispatchEvent(ev){const t=ev&&ev.type,ls=this._ls[t];if(ls)for(const f of ls.slice())f(ev);return true;}\n")
+ sb.push(" click(){return this.dispatchEvent({type:'click',target:this});}\n")
+ sb.push(" getContext(k){if(k!=='2d')return null;if(!this._ctx)this._ctx=new MockCtx2d(this);return this._ctx;}\n}\n")
+ sb.push("const findId=(n,id)=>{if(n.id===id)return n;for(const c of n.children){const r=findId(c,id);if(r)return r;}return null;};\n")
+ sb.push("const doc={body:new MockEl('body'),createElement:(t)=>new MockEl(t),getElementById:(id)=>findId(doc.body,id)};\n")
+ sb.push("const rafQ=[];const state={mem:null,exports:null,args:progArgs,t0:process.hrtime.bigint(),raf:(f)=>{rafQ.push(f);}};\n")
+ _push_web_env(&sb, true)
+ sb.push("const inst=new WebAssembly.Instance(new WebAssembly.Module(bytes),createWebImports(doc,state));\n")
+ sb.push("const E=inst.exports;state.exports=E;state.mem=E.memory;let code=0;\n")
+ sb.push("function runEvents(){\n")
+ sb.push(" const raw=process.env.QQ_WEB_EVENTS||'';if(!raw)return;\n")
+ sb.push(" for(const part of raw.split(';')){\n")
+ sb.push("  const ev=part.trim();const ci=ev.indexOf(':');if(ci<0)continue;\n")
+ sb.push("  const kind=ev.slice(0,ci),rest=ev.slice(ci+1);\n")
+ sb.push("  if(kind==='click'){const e=rest.startsWith('#')?doc.getElementById(rest.slice(1)):doc.body;if(e)e.click();}\n")
+ sb.push("  else if(kind==='input'){const eq=rest.indexOf('='),sel=eq<0?rest:rest.slice(0,eq),v=eq<0?'':rest.slice(eq+1),e=sel.startsWith('#')?doc.getElementById(sel.slice(1)):doc.body;if(e){e.value=v;e.dispatchEvent({type:'input',target:e});}}\n")
+ sb.push("  else if(kind==='keydown'){const eq=rest.indexOf('='),sel=eq<0?'':rest.slice(0,eq),kc=parseInt(eq<0?rest:rest.slice(eq+1),10)||0,e=sel.startsWith('#')?doc.getElementById(sel.slice(1)):doc.body;if(e)e.dispatchEvent({type:'keydown',keyCode:kc});}\n")
+ sb.push("  else if(kind==='pointer'){const eq=rest.indexOf('='),sel=eq<0?'':rest.slice(0,eq),ps=(eq<0?rest:rest.slice(eq+1)).split(','),e=sel.startsWith('#')?doc.getElementById(sel.slice(1)):doc.body;const pt=ps[0]==='down'?'pointerdown':ps[0]==='up'?'pointerup':'pointermove';if(e)e.dispatchEvent({type:pt,x:parseFloat(ps[1]||'0'),y:parseFloat(ps[2]||'0')});}\n")
+ sb.push("  else if(kind==='frame'){const ts=parseFloat(rest||'16')||16,q=rafQ.splice(0,rafQ.length);for(const f of q)f(ts);}\n }\n}\n")
+ sb.push("try{\n")
+ if is_test:
+  sb.push(" code=E.__qq_test_run(testIdx)|0;\n")
+  sb.push(" if(code===1&&typeof E.qq_last_err==='function'){const err=E.qq_last_err()>>>0;if(err)process.stderr.write('qq error 0x'+err.toString(16)+'\\n');}\n")
+ else:
+  sb.push(" if(typeof E.__qq_init==='function')E.__qq_init();\n")
+  sb.push(" const r=typeof E.main==='function'?E.main():E._start();\n")
+  sb.push(" runEvents();\n")
+  sb.push(" const err=typeof E.qq_last_err==='function'?(E.qq_last_err()>>>0):0;\n")
+  sb.push(" if(err){process.stderr.write('qq error 0x'+err.toString(16)+'\\n');code=1;}\n")
+  sb.push(" else if(typeof r==='bigint')code=Number(r&0xffn);\n")
+  sb.push(" else if(typeof r==='number')code=r&0xff;\n")
+  sb.push(" if(process.env.QQ_WEB_TRACE==='1')process.stderr.write('WEB_TRACE '+JSON.stringify(allCtxs.map((c)=>({id:c.el.id,w:c.el.width,h:c.el.height,draws:c.draws})))+'\\n');\n")
+ sb.push("}catch(e){\n")
+ sb.push(" if(e&&e.qqTrap!==undefined){process.stderr.write('qq trap 0x'+e.qqTrap.toString(16)+'\\n');code=1;}\n")
+ sb.push(" else if(e&&e.qqExit!==undefined)code=Number(e.qqExit&0xffn);\n")
+ sb.push(" else{console.error(e);code=2;}\n}\nprocess.exit(code);\n")
+ sb

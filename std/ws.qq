@@ -1,0 +1,309 @@
+/// Pure-qq RFC 6455 WebSocket handshake (RFC 3174 SHA-1 + Base64) and framing codec.
+
+import std/bytes
+import std/crypto
+import std/str
+
+const OP_CONT byte = 0
+const OP_TEXT byte = 1
+const OP_BIN byte = 2
+const OP_CLOSE byte = 8
+const OP_PING byte = 9
+const OP_PONG byte = 10
+
+const _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+type WsErr = incomplete | badframe | badopcode | badrsv | badlen | badctrl | toolarge
+
+/// Decoded RFC 6455 WebSocket frame (payload is already unmasked when `masked == true`).
+struct Frame:
+ fin bool
+ opcode byte
+ masked bool
+ mask byte[4]
+ payload str.Buf
+
+Frame.close() uses alloc: payload.close()
+
+_rotl32(x word, n uint) word: (x << n) | (x >> (32 - n))
+
+_sha1_block(h []word, blk str):
+ if h.len < 5 || blk.len < 64: return
+ w word[80]
+ for i..16:
+  o = i * 4
+  w[i] = ((blk[o] as word) << 24) | ((blk[o + 1] as word) << 16) | ((blk[o + 2] as word) << 8) | (blk[o + 3] as word)
+ for i in 16..80:
+  w[i] = _rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+ a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4]
+ for i..80:
+  f word = 0
+  k word = 0
+  if i < 20 { f = (b & c) | ((~b) & d); k = 0x5a827999 as word }
+  elif i < 40 { f = b ^ c ^ d; k = 0x6ed9eba1 as word }
+  elif i < 60 { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc as word }
+  else { f = b ^ c ^ d; k = 0xca62c1d6 as word }
+  t = _rotl32(a, 5) + f + e + k + w[i]
+  e = d; d = c; c = _rotl32(b, 30); b = a; a = t
+ h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e
+
+/// Pure-qq RFC 3174 SHA-1 digest of `msg` written as 20 bytes into `out`.
+_sha1(msg str, out []byte):
+ if out.len < 20: return
+ h word[5] = [0x67452301 as word, 0xefcdab89 as word, 0x98badcfe as word, 0x10325476 as word, 0xc3d2e1f0 as word]
+ blk byte[64]
+ n = msg.len
+ i uint = 0
+ while i <= n && n - i >= 64:
+  _sha1_block(h[..], msg[i..i + 64])
+  i += 64
+ tail = msg[i..]
+ rem = tail.len
+ for k..64: blk[k] = 0
+ for k..rem:
+  if k < 64: blk[k] = tail[k]
+ if rem < 64: blk[rem] = 0x80
+ if rem >= 56:
+  _sha1_block(h[..], blk[..] as str)
+  for k..56: blk[k] = 0
+ bits = n * 8
+ bytes.write_u64_be(blk[..], 56, bits)
+ _sha1_block(h[..], blk[..] as str)
+ for j..5: bytes.write_u32_be(out, j * 4, h[j] as uint)
+
+/// Computes RFC 6455 §1.3 `Sec-WebSocket-Accept = Base64(SHA1(client_key + GUID))`.
+accept_key(client_key str, out *str.Buf) uses alloc:
+ comb = str.buf_with_cap(client_key.len + _WS_GUID.len)
+ comb.push(client_key)
+ comb.push(_WS_GUID)
+ dig byte[20]
+ _sha1(comb.as_str(), dig[..])
+ b64 = crypto.b64_encode_str(dig[..] as str)
+ out.push(b64.as_str())
+
+/// Builds an RFC 6455 §4.1 HTTP/1.1 client WebSocket Upgrade request into `out`.
+client_handshake_req(host, path, key str, out *str.Buf) uses alloc:
+ p = if path.len == 0: "/" else: path
+ out.reserve(128 + host.len + p.len + key.len)
+ out.push("GET "); out.push(p); out.push(" HTTP/1.1\r\n")
+ out.push("Host: "); out.push(host); out.push("\r\n")
+ out.push("Upgrade: websocket\r\nConnection: Upgrade\r\n")
+ out.push("Sec-WebSocket-Key: "); out.push(key); out.push("\r\n")
+ out.push("Sec-WebSocket-Version: 13\r\n\r\n")
+
+/// Builds an RFC 6455 §4.2.2 HTTP/1.1 101 Switching Protocols response into `out`.
+server_handshake_resp(client_key str, out *str.Buf) uses alloc:
+ out.reserve(140)
+ out.push("HTTP/1.1 101 Switching Protocols\r\n")
+ out.push("Upgrade: websocket\r\nConnection: Upgrade\r\n")
+ out.push("Sec-WebSocket-Accept: ")
+ accept_key(client_key, out)
+ out.push("\r\n\r\n")
+
+/// Constant-time verification of a server `Sec-WebSocket-Accept` header value.
+verify_accept(client_key, server_accept str) bool uses alloc:
+ want = str.buf_with_cap(32)
+ accept_key(client_key, &want)
+ crypto.ct_eq_str(want.as_str(), server_accept)
+
+/// Fast in-place RFC 6455 §5.3 XOR masking (8 bytes/iter via LE u64 words).
+mask_bytes(buf []byte, mask byte[4]):
+ m0 = mask[0]; m1 = mask[1]; m2 = mask[2]; m3 = mask[3]
+ if (m0 | m1 | m2 | m3) == 0: return
+ m32 = (m0 as uint) | ((m1 as uint) << 8) | ((m2 as uint) << 16) | ((m3 as uint) << 24)
+ m64 = m32 | (m32 << 32)
+ n = buf.len
+ i uint = 0
+ while n - i >= 8:
+  bytes.write_u64_le(buf, i, bytes.read_u64_le(buf, i) ^ m64)
+  i += 8
+ while i < n:
+  buf[i] ^= mask[i & 3]
+  i++
+
+/// Encodes an RFC 6455 frame into `out` (supports 7-bit, 16-bit, and 64-bit lengths).
+encode_frame(fin bool, opcode byte, payload []byte, masked bool, mask byte[4], out *str.Buf) uses alloc:
+ plen = payload.len
+ out.reserve(14 + plen)
+ fbit byte = if fin: 0x80 else: 0
+ b0 = fbit | (opcode & 0x0f)
+ mbit byte = if masked: 0x80 else: 0
+ hdr byte[14]
+ hlen uint = 2
+ hdr[0] = b0
+ if plen < 126:
+  hdr[1] = mbit | (plen as byte)
+ elif plen <= 65535:
+  hdr[1] = mbit | 126
+  bytes.write_u16_be(hdr[..], 2, plen)
+  hlen = 4
+ else:
+  hdr[1] = mbit | 127
+  bytes.write_u64_be(hdr[..], 2, plen)
+  hlen = 10
+ if masked:
+  hdr[hlen] = mask[0]; hdr[hlen + 1] = mask[1]; hdr[hlen + 2] = mask[2]; hdr[hlen + 3] = mask[3]
+  hlen += 4
+ out.push(hdr[..hlen] as str)
+ if plen > 0:
+  pstart = out.len
+  out.push(payload as str)
+  if masked: mask_bytes(out[pstart..], mask)
+
+_valid_opcode(op byte) bool:
+ op <= 2 || (op >= 8 && op <= 10)
+
+/// Decodes one RFC 6455 frame from `data`, returning `(frame, bytes_consumed)`.
+/// Rejects RSV bits, reserved opcodes, non-minimal/MSB lengths, bad control frames, and `> max_len`.
+decode_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses alloc:
+ if data.len < 2: fail incomplete
+ b0 = data[0]; b1 = data[1]
+ if (b0 & 0x70) != 0: fail badrsv
+ fin = (b0 & 0x80) != 0
+ opcode = b0 & 0x0f
+ if !_valid_opcode(opcode): fail badopcode
+ is_ctrl = opcode >= 8
+ if is_ctrl && !fin: fail badctrl
+ masked = (b1 & 0x80) != 0
+ len7 = (b1 & 0x7f) as uint
+ pos uint = 2
+ plen = len7
+ if len7 == 126:
+  if data.len - pos < 2: fail incomplete
+  plen = bytes.read_u16_be(data, pos)
+  pos += 2
+  if plen < 126: fail badlen
+ elif len7 == 127:
+  if data.len - pos < 8: fail incomplete
+  plen = bytes.read_u64_be(data, pos)
+  pos += 8
+  if (plen >> 63) != 0 || plen < 65536: fail badlen
+ if is_ctrl && plen > 125: fail badctrl
+ if plen > max_len: fail toolarge
+ m0 byte = 0; m1 byte = 0; m2 byte = 0; m3 byte = 0
+ if masked:
+  if data.len - pos < 4: fail incomplete
+  ms = data[pos..pos + 4]
+  if ms.len < 4: fail incomplete
+  m0 = ms[0]; m1 = ms[1]; m2 = ms[2]; m3 = ms[3]
+  pos += 4
+ if data.len - pos < plen: fail incomplete
+ payload = str.buf_with_cap(plen)
+ fr = Frame{=fin =opcode =masked =payload}
+ fr.mask[0] = m0; fr.mask[1] = m1; fr.mask[2] = m2; fr.mask[3] = m3
+ if plen > 0:
+  fr.payload.push(data[pos..pos + plen] as str)
+  if masked: mask_bytes(fr.payload[..], fr.mask)
+ (fr, pos + plen)
+
+/// Encodes an RFC 6455 §5.5.1 Close frame (2-byte BE status code + optional reason, capped at 123B).
+build_close(code half, reason str, masked bool, mask byte[4], out *str.Buf) uses alloc:
+ rlen = if reason.len > 123: 123 else: reason.len
+ body byte[125]
+ body[0] = (code >> 8) as byte
+ body[1] = (code & 0xff) as byte
+ for i..rlen: body[2 + i] = reason[i]
+ encode_frame(true, OP_CLOSE, body[..2 + rlen], masked, mask, out)
+
+/// Encodes an RFC 6455 §5.5.3 Pong frame echoing `ping_payload` (capped at 125B).
+build_pong(ping_payload []byte, masked bool, mask byte[4], out *str.Buf) uses alloc:
+ plen = if ping_payload.len > 125: 125 else: ping_payload.len
+ encode_frame(true, OP_PONG, ping_payload[..plen], masked, mask, out)
+
+_ws_err(d []byte, lim uint = 16_777_216) uint uses alloc:
+ _ = decode_frame(d, lim) !incomplete: return 1 !badframe: return 2 !badopcode: return 3 !badrsv: return 4 !badlen: return 5 !badctrl: return 6 !toolarge: return 7
+ 0
+
+_sha1_eq(msg, want str) bool uses alloc:
+ dig byte[20]
+ _sha1(msg, dig[..])
+ hx = crypto.hex_encode_str(dig[..] as str)
+ hx.as_str() == want
+
+_rt_frame(fin bool, op byte, plen uint, masked bool, m byte[4]) bool uses alloc:
+ src = str.buf_with_cap(plen)
+ for i..plen: src.push_byte(((i * 73 + 19) & 255) as byte)
+ wire = str.buf_new()
+ encode_frame(fin, op, src[..], masked, m, &wire)
+ fr, used = decode_frame(wire[..]) !_: return false
+ if used != wire.len || fr.fin != fin || fr.opcode != op || fr.masked != masked: return false
+ if fr.payload.as_str() != src.as_str(): return false
+ !masked || (fr.mask[0] == m[0] && fr.mask[1] == m[1] && fr.mask[2] == m[2] && fr.mask[3] == m[3])
+
+test "ws rfc6455 handshake, framing, masking, and adversarial checks":
+ // 1. RFC 3174 SHA-1 NIST vectors (0B, "abc", 55B, 56B, 64B, 65B boundaries).
+ assert(_sha1_eq("", "da39a3ee5e6b4b0d3255bfef95601890afd80709"))
+ assert(_sha1_eq("abc", "a9993e364706816aba3e25717850c26c9cd0d89d"))
+ assert(_sha1_eq("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "84983e441c3bd26ebaae4aa1f95129e5e54670f1"))
+ aa = str.repeat("a", 65)
+ assert(_sha1_eq(aa.as_str()[..55], "c1c8bbdc22796e28c0e15163d20899b65621d65a"))
+ assert(_sha1_eq(aa.as_str()[..56], "c2db330f6083854c99d4b5bfb6e8f29f201be699"))
+ assert(_sha1_eq(aa.as_str()[..64], "0098ba824b5c16427bd7a1122a5a442a25ec644d"))
+ assert(_sha1_eq(aa.as_str(), "11655326c708d70319be2610e8a57d9a5b959d3b"))
+ // 2. RFC 6455 §1.3 exact handshake vector + req/resp/verify.
+ key = "dGhlIHNhbXBsZSBub25jZQ=="
+ acc = str.buf_new()
+ accept_key(key, &acc)
+ assert(acc.as_str() == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+ assert(verify_accept(key, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+ assert(!verify_accept(key, "s3pPLMBiTxaQ9kYGzzhZRbK+xOp="))
+ assert(!verify_accept(key, "short"))
+ req = str.buf_new()
+ client_handshake_req("server.example.com", "/chat", key, &req)
+ assert(str.starts_with(req.as_str(), "GET /chat HTTP/1.1\r\nHost: server.example.com\r\n"))
+ assert(str.contains(req.as_str(), "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+ resp = str.buf_new()
+ server_handshake_resp(key, &resp)
+ assert(str.starts_with(resp.as_str(), "HTTP/1.1 101 Switching Protocols\r\n"))
+ assert(str.contains(resp.as_str(), "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"))
+ // 3. Framing roundtrips: 0B, 125B, 126B, 1000B, 65536B (masked & unmasked).
+ m byte[4] = [0x37, 0xfa, 0x21, 0x3d]
+ z byte[4] = [0, 0, 0, 0]
+ for plen in [0, 1, 7, 8, 9, 125, 126, 1000, 65536]:
+  assert(_rt_frame(true, OP_BIN, plen, false, z))
+  assert(_rt_frame(true, OP_TEXT, plen, true, m))
+ assert(_rt_frame(false, OP_CONT, 37, true, m))
+ // RFC 6455 §5.7 exact masked "Hello" wire vector: 81 85 37 fa 21 3d 7f 9f 4d 51 58.
+ rfc_hello byte[11] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+ wh = str.buf_new()
+ hello_b byte[5] = ['H', 'e', 'l', 'l', 'o']
+ encode_frame(true, OP_TEXT, hello_b[..], true, m, &wh)
+ assert(bytes.eq(wh[..], rfc_hello[..]))
+ fh, uh = decode_frame(rfc_hello[..])?
+ assert(uh == 11 && fh.fin && fh.opcode == OP_TEXT && fh.masked && fh.payload.as_str() == "Hello")
+ // 4. Control frames: close & pong + back-to-back multi-frame stream.
+ ctrl = str.buf_new()
+ build_close(1000 as half, "normal", true, m, &ctrl)
+ build_pong(hello_b[..], false, z, &ctrl)
+ fc, uc = decode_frame(ctrl[..])?
+ assert(fc.fin && fc.opcode == OP_CLOSE && fc.payload.len == 8 && bytes.read_u16_be(fc.payload[..], 0) == 1000 && fc.payload.as_str()[2..] == "normal")
+ fp, up = decode_frame(ctrl[uc..])?
+ assert(uc + up == ctrl.len && fp.fin && fp.opcode == OP_PONG && !fp.masked && fp.payload.as_str() == "Hello")
+ // Long close reason (>123B) caps cleanly to 125B control frame.
+ long_r = str.repeat("x", 200)
+ lc = str.buf_new(); build_close(1001 as half, long_r.as_str(), false, z, &lc)
+ flc, _ = decode_frame(lc[..])?; assert(flc.payload.len == 125)
+ // 5. Adversarial malformed frames.
+ assert(_ws_err(rfc_hello[..0]) == 1 && _ws_err(rfc_hello[..1]) == 1 && _ws_err(rfc_hello[..5]) == 1 && _ws_err(rfc_hello[..10]) == 1)
+ // RSV1, RSV2, RSV3 set.
+ rsv1 byte[2] = [0xc1, 0x00]; rsv2 byte[2] = [0xa1, 0x00]; rsv3 byte[2] = [0x91, 0x00]
+ assert(_ws_err(rsv1[..]) == 4 && _ws_err(rsv2[..]) == 4 && _ws_err(rsv3[..]) == 4)
+ // Reserved opcodes 3..7 and 11..15.
+ for rop in [3, 4, 5, 6, 7, 11, 12, 13, 14, 15]:
+  bo byte[2] = [(0x80 | rop) as byte, 0]
+  assert(_ws_err(bo[..]) == 3)
+ // Fragmented control frames (CLOSE/PING/PONG with fin=0).
+ for cop in [8, 9, 10]:
+  fc0 byte[2] = [cop as byte, 0]
+  assert(_ws_err(fc0[..]) == 6)
+ // Control frame payload > 125.
+ big_ping byte[130]; big_ping[0] = 0x89; big_ping[1] = 126; big_ping[2] = 0; big_ping[3] = 126
+ assert(_ws_err(big_ping[..]) == 6)
+ // Non-minimal 16-bit (<126) & 64-bit (<65536) encodings + MSB set on 64-bit length.
+ nm16 byte[4] = [0x82, 126, 0, 125]
+ nm64 byte[10] = [0x82, 127, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+ msb64 byte[10] = [0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 1]
+ assert(_ws_err(nm16[..]) == 5 && _ws_err(nm64[..]) == 5 && _ws_err(msb64[..]) == 5)
+ // Truncated extended length headers & max_len exceeded.
+ assert(_ws_err(nm16[..3]) == 1 && _ws_err(nm64[..9]) == 1)
+ assert(_ws_err(rfc_hello[..], 4) == 7)

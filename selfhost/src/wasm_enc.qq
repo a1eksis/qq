@@ -1,7 +1,7 @@
 /// Binary WebAssembly 32-bit section, LEB128, signature, opcode, and runtime-helper encoder.
 
 // Value & block types
-I32 = 0x7f; I64 = 0x7e; F64 = 0x7c; FUNCREF = 0x70; VOID = 0x40
+I32 = 0x7f; I64 = 0x7e; F32 = 0x7d; F64 = 0x7c; FUNCREF = 0x70; VOID = 0x40
 
 // Fixed memory layout, global indices, and trap codes
 RODATA_BASE = 0x1000; STACK_SIZE = 4194304; PAGE_SIZE = 65536
@@ -63,7 +63,7 @@ struct SigTab: sp pool.Pool, keys Vec<str>, m map.StrMap
 sig_new() SigTab: SigTab{sp=pool.pool_new() keys=vec.new<str>() m=map.str_new()}
 sig_close(st *SigTab) uses alloc { st.keys.close(); st.m.close(); st.sp.close() }
 
-_sig_intern(st *SigTab, raw *Buf) uint:
+sig_intern(st *SigTab, raw *Buf) uint uses alloc mem:
  s = raw.as_str()
  if id = st.m.get(s) { raw.close(); return id }
  id = st.keys.len; k = st.sp.dup(s); st.keys.push(k); st.m.set(k, id); raw.close(); id
@@ -72,7 +72,7 @@ sig_i64(st *SigTab, np uint, has_ret bool) uint uses alloc mem:
  b = str.buf_with_cap(np + 6); b.push_byte(0x60); uleb(&b, np)
  for _i..np: b.push_byte(I64)
  if has_ret { b.push_byte(1); b.push_byte(I64) } else: b.push_byte(0)
- _sig_intern(st, &b)
+ sig_intern(st, &b)
 
 sig_code(st *SigTab, c uint) uint uses alloc mem:
  b = str.buf_with_cap(10); b.push_byte(0x60)
@@ -92,7 +92,7 @@ sig_code(st *SigTab, c uint) uint uses alloc mem:
  elif c == 13 { b.push_byte(3); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(0) }
  elif c == 14 { b.push_byte(1); b.push_byte(i6); b.push_byte(1); b.push_byte(i3) }
  else { b.push_byte(3); b.push_byte(i6); b.push_byte(i6); b.push_byte(i3); b.push_byte(1); b.push_byte(i6) }
- _sig_intern(st, &b)
+ sig_intern(st, &b)
 
 rt_name(r uint) str:
  match r:

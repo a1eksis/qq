@@ -9,6 +9,7 @@ pub(super) struct CallSite<'b> {
     pub(super) type_args: &'b [TypeExpr],
     pub(super) args: &'b [CallArg],
     pub(super) expected: Option<TyId>,
+    pub(super) literal_hint: bool,
     pub(super) span: Span,
 }
 
@@ -16,9 +17,9 @@ pub(super) struct CallSite<'b> {
 enum ParamList { Fn(FnId), Extern(ExternId), Enum(EnumId, usize), Iface(IfaceId, usize) }
 
 impl Checker<'_> {
-    pub(super) fn check_call(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, expected: Option<TyId>) -> TyId {
+    pub(super) fn check_call(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, expected: Option<TyId>, literal_hint: bool) -> TyId {
         let (Expr::Call { callee, type_args, args }, span) = arena.get_expr(id) else { unreachable!() };
-        let call = CallSite { arena, id, callee: *callee, type_args, args, expected, span };
+        let call = CallSite { arena, id, callee: *callee, type_args, args, expected, literal_hint, span };
         let ty = match arena.get_expr(*callee).0 {
             Expr::Ident(n) => self.check_ident_call(ctx, n, &call),
             Expr::DotIdent(vname) => {
@@ -194,7 +195,7 @@ impl Checker<'_> {
             let inferred = if tmpl.type_params.is_empty() { Some(Vec::new()) } else {
                 let rps = if tmpl.recv_type_params.is_empty() && !rargs.is_empty() { self.generic_structs[tmod].get(&tname).map_or_else(Vec::new, |g| g.type_params.clone()) } else { tmpl.recv_type_params.clone() };
                 let mut preset = Self::make_subst(&rps, &rargs);
-                self.infer_call_targs(ctx, &tmpl.type_params, &tmpl.params, call, tmpl.ret.as_ref(), &mut preset)
+                self.infer_call_targs(ctx, &tmpl.type_params, (tmod, &tmpl.params), call, tmpl.ret.as_ref(), &mut preset)
             };
             let Some(inferred) = inferred else { return Some(self.types.void); };
             match self.instantiate_method(sid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
@@ -214,7 +215,7 @@ impl Checker<'_> {
     fn check_generic_fn_call(&mut self, ctx: &mut FnCtx, tmod: usize, name: &str, call: &CallSite<'_>) -> TyId {
         let tmpl = self.generic_fns[tmod][name].clone();
         let mut map = FxMap::default();
-        let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, &tmpl.params, call, tmpl.ret.as_ref(), &mut map)
+        let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, (tmod, &tmpl.params), call, tmpl.ret.as_ref(), &mut map)
             else { self.note_void_call(ctx, call, &tmpl); return self.types.void; };
         let Some(fid) = self.instantiate_fn(tmod, name, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
         if ctx.report {
@@ -239,7 +240,7 @@ impl Checker<'_> {
         }
         let vparams: Vec<Param> = tmpl.variants[vidx].fields.iter().map(|f| Param { name: f.name.clone(), ty: f.ty.clone(), use_fields: false, default: None, span: f.span }).collect();
         let mut map = FxMap::default();
-        let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, &vparams, call, None, &mut map)
+        let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, (tmod, &vparams), call, None, &mut map)
             else { return self.types.void; };
         let Some(eid) = self.instantiate_enum(tmod, ename, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
         self.check_enum_ctor(ctx, eid, vidx, call)

@@ -9,6 +9,60 @@ Item.close() uses mem: calls+=n
 
 CASES = [
     Case(
+        "defer_shadow_local", "temporal", "run", "pass",
+        """mut log=0
+mark(v uint) uses mem: log=log*10+v
+go(stop bool) uses mem:
+ x=1
+ defer mark(x)
+ x=2
+ p=&x
+ x uint=3
+ assert(*p==2 && x==3)
+ defer mark(x)
+ if stop:
+  x uint=4
+  defer mark(x)
+  return
+ x=5
+main() uses mem:
+ go(true)
+ go(false)
+ assert(log==43252)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "defer_shadow_owner", "temporal", "run", "pass",
+        """mut log=0
+struct Item: n uint
+Item.close() uses mem: log=log*10+n
+go() uses mem:
+ use x=Item{1}
+ use x=Item{2}
+ x Item=Item{3}
+ defer x.close()
+ x Item=Item{4}
+ assert(x.n==4)
+main() uses mem:
+ go()
+ assert(log==4321)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "defer_shadow_nested", "temporal", "run", "pass",
+        """mut log=0
+mark(v uint) uses mem: log=log*10+v
+go() uses mem:
+ x uint=1
+ defer { defer mark(x); x uint=2; mark(x) }
+ x uint=3
+ defer mark(x)
+main() uses mem:
+ go()
+ assert(log==321)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "drop_eval_primitive", "temporal", "run", "pass",
         """main():
  n uint=37

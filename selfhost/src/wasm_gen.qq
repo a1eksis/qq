@@ -3,15 +3,15 @@
 import ast.*; import tys.*; import wasm_enc.*
 struct WasmOut: ok bool, err str, data Buf
 struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid, flag_lid uint
-struct LoopCtx: brk_d, cnt_d, cbase uint
+struct LoopCtx: brk_d, cnt_d, cbase, cont_base uint
 
 struct WGen:
  sm *Sema
  b, ro Buf
  ro_map, sdesc_map map.StrMap
- glob_off, fn_slot, ca_off, reach, table_fns, table_idx, rt_imp, ind_sigs, ind_tid, vtbl_off, sdesc_ro, sdesc_ln Vec<uint>
+ glob_off, fn_slot, ca_off, reach, table_fns, table_idx, rt_imp, ext_imp, ext_list, ind_sigs, ind_tid, vtbl_off, sdesc_ro, sdesc_ln Vec<uint>
  glob_base, glob_sz, rt_used, imp_trap, fn_base, last_err_fn, chk_idx_fn, chk_u32_fn, copy16_fn, mcpy_fn, mzero_fn, alloc_fn, realloc_fn, free_fn, str_eq_fn, crc32_fn, bswap64_fn, sha256_fn, sha2_k_off, umulh_fn, init_fn, sdesc_base, zero_ro, zero_ro_sz uint
- has_trap, has_idx, has_div, has_str_eq, has_crc32, has_bswap, has_sha2, has_umulh, has_init, has_ind, need_alloc, need_realloc, need_free, need_u32, release, unchecked, self_nopin, has_call, cur_has_ret bool
+ has_trap, has_idx, has_div, has_str_eq, has_crc32, has_bswap, has_sha2, has_umulh, has_init, has_ind, need_alloc, need_realloc, need_free, need_u32, release, unchecked, is_web, self_nopin, has_call, cur_has_ret bool
  err str
  cur_fn, sret_loc, self_off, self_wloc, self_i32, self_rd, scan_d, tcur, tmax, tpin, fp_loc, psp_loc, ti0, t0, t1, depth, n_prom, n_pi32, wbase, wcur, wmax, last_ret_pos, last_fp_s, last_fp_e, last_zext_e, last_lset_pos, last_lset_e, last_lset_loc uint
  loc_off, loc_ty, loc_wloc, loc_i32, loc_nopin, loc_used, loc_wr, loc_rd, ret_s, ret_e, ret_d Vec<uint>
@@ -108,17 +108,17 @@ intern_str_desc(g *WGen, s str) uint uses alloc mem:
 need_zero_ro(g *WGen, sz uint):
  if sz > g.zero_ro_sz && sz <= 32: g.zero_ro_sz = sz
 
-emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool) WasmOut uses alloc mem:
+emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool = false) WasmOut uses alloc mem:
  if !is_test && (entry == NO || entry >= sm.fns.len):
   return WasmOut{ok=false err="wasm: missing entry function" data=str.buf_new()}
  g = WGen{
   sm=sm b=str.buf_with_cap(512) ro=str.buf_with_cap(256) ro_map=map.str_new() sdesc_map=map.str_new()
   glob_off=vec.with_cap<uint>(sm.globals.len) fn_slot=vec.with_cap<uint>(sm.fns.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len)
   reach=vec.new<uint>() table_fns=vec.new<uint>() table_idx=vec.with_cap<uint>(sm.fns.len)
-  rt_imp=vec.with_cap<uint>(RT_COUNT) ind_sigs=vec.new<uint>() ind_tid=vec.new<uint>() vtbl_off=vec.with_cap<uint>(sm.iimpls.len) sdesc_ro=vec.new<uint>() sdesc_ln=vec.new<uint>()
+  rt_imp=vec.with_cap<uint>(RT_COUNT) ext_imp=vec.with_cap<uint>(sm.externs.len) ext_list=vec.new<uint>() ind_sigs=vec.new<uint>() ind_tid=vec.new<uint>() vtbl_off=vec.with_cap<uint>(sm.iimpls.len) sdesc_ro=vec.new<uint>() sdesc_ln=vec.new<uint>()
   imp_trap=NO last_err_fn=NO chk_idx_fn=NO chk_u32_fn=NO copy16_fn=NO mcpy_fn=NO mzero_fn=NO
   alloc_fn=NO realloc_fn=NO free_fn=NO str_eq_fn=NO crc32_fn=NO bswap64_fn=NO sha256_fn=NO umulh_fn=NO init_fn=NO
-  release=release unchecked=unchecked
+  release=release unchecked=unchecked is_web=is_web
   err="" cur_fn=NO sret_loc=NO self_wloc=NO self_i32=NO last_fp_s=NO last_fp_e=NO last_zext_e=NO last_lset_pos=NO last_lset_e=NO last_lset_loc=NO
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_wloc=vec.new<uint>() loc_i32=vec.new<uint>() loc_nopin=vec.new<uint>() loc_used=vec.new<uint>() loc_wr=vec.new<uint>() loc_rd=vec.new<uint>()
   ret_s=vec.new<uint>() ret_e=vec.new<uint>() ret_d=vec.new<uint>() clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() elid=vec.new<bool>()
@@ -128,6 +128,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool) WasmOut use
  for _i..sm.const_arrs.len: g.ca_off.push(NO)
  for _i..sm.iimpls.len: g.vtbl_off.push(NO)
  for _i..wasm_enc.RT_COUNT: g.rt_imp.push(NO)
+ for _i..sm.externs.len: g.ext_imp.push(NO)
  // 1. Global layout
  goff = 0
  for gi..sm.globals.len:
@@ -152,7 +153,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool) WasmOut use
   for i..f.ens_n: _walk_e(&g, sm.ctx.ids[f.ens_s + i])
   _walk_s(&g, f.body_s, f.body_n)
  if g.err.len > 0 { em = g.err; tests.close(); drop_val(&g); return WasmOut{ok=false err=em data=str.buf_new()} }
- if g.need_realloc { g.need_alloc = true; g.need_free = true }
+ if g.need_realloc || is_web { g.need_alloc = true; g.need_free = true }
  if g.need_alloc || g.need_u32: g.has_trap = true
  if (!g.unchecked && g.has_idx) || g.has_div { fl = vec.with_cap<bool>(sm.fns.len); for fi..sm.fns.len { fl.push(g.fn_slot[fi] != NO) }; g.elid = verify.compute_elidable_live(sm.ctx, sm, &fl, g.unchecked || !g.has_idx, !g.release); fl.close() }
  if g.has_sha2:
@@ -177,7 +178,8 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool) WasmOut use
  if g.has_trap { g.imp_trap = 0; imp_nm.push("trap"); imp_tid.push(sig_code(&st, 10)) }
  for r..wasm_enc.RT_COUNT:
   if (g.rt_used & (1 << r)) != 0 { g.rt_imp[r] = imp_nm.len; imp_nm.push(rt_name(r)); imp_tid.push(sig_code(&st, rt_sc(r))) }
- h0 = imp_nm.len
+ wasm_web.emit_ext_imports(sm, &g.ext_list, &g.ext_imp, &st, &imp_tid)
+ h0 = imp_tid.len
  g.last_err_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 8))
  if g.has_trap && g.has_idx { g.chk_idx_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 12)) }
  if g.has_trap && (g.need_alloc || g.need_u32) { g.chk_u32_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 14)) }
@@ -207,9 +209,10 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool) WasmOut use
  uleb(&sec, st.keys.len)
  for i..st.keys.len: sec.push(st.keys[i])
  section(&out, SEC_TYPE, &sec); sec.len = 0
- if imp_nm.len > 0:
-  uleb(&sec, imp_nm.len)
+ if imp_tid.len > 0:
+  uleb(&sec, imp_tid.len)
   for i..imp_nm.len { put_str(&sec, "env"); put_str(&sec, imp_nm[i]); sec.push_byte(0); uleb(&sec, imp_tid[i]) }
+  for i..g.ext_list.len { put_str(&sec, "env"); put_str(&sec, sm.externs[g.ext_list[i]].link); sec.push_byte(0); uleb(&sec, imp_tid[imp_nm.len + i]) }
   section(&out, SEC_IMPORT, &sec); sec.len = 0
  uleb(&sec, fn_tids.len)
  for i..fn_tids.len: uleb(&sec, fn_tids[i])
@@ -224,9 +227,11 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool) WasmOut use
  if g.need_alloc: mut_i32_global(&sec, heap_base)
  if g.need_free: mut_i32_global(&sec, 0)
  section(&out, SEC_GLOBAL, &sec); sec.len = 0
- uleb(&sec, 2 + (if g.need_alloc: 1 else: 0) + (if g.has_init: 1 else: 0) + (if is_test: 1 else: 2))
+ uleb(&sec, 2 + (if g.need_alloc: 1 else: 0) + (if is_web && g.need_free: 1 else: 0) + (if g.table_fns.len > 0: 1 else: 0) + (if g.has_init: 1 else: 0) + (if is_test: 1 else: 2))
  put_exp(&sec, "memory", 2, 0); put_exp(&sec, "qq_last_err", 0, g.last_err_fn)
  if g.need_alloc: put_exp(&sec, "qq_alloc", 0, g.alloc_fn)
+ if is_web && g.need_free: put_exp(&sec, "qq_free", 0, g.free_fn)
+ if g.table_fns.len > 0: put_exp(&sec, "__qq_tbl", 1, 0)
  if g.has_init: put_exp(&sec, "__qq_init", 0, g.init_fn)
  if is_test: put_exp(&sec, "__qq_test_run", 0, tr_fn) else { put_exp(&sec, "main", 0, mw_fn); put_exp(&sec, "_start", 0, sw_fn) }
  section(&out, SEC_EXPORT, &sec); sec.len = 0
@@ -330,7 +335,7 @@ _walk_e(g *WGen, id uint):
  ex = g.sm.ctx.exprs[id]; ei = g.sm.einfo[id]; k = ex.kind
  if ei.rk == RK_FN || ei.rk == RK_METHOD: mark_fn(g, ei.r1)
  elif ei.rk == RK_FNVAL || ei.rk == RK_CLOSURE { mark_fn(g, ei.r1); wasm_iface.add_table_fn(g, ei.r1) }
- elif ei.rk == RK_EXTERN: fail_err(g, pool.join2(&g.sm.ctx.sp, "wasm: unsupported extern function ", g.sm.externs[ei.r1].name))
+ elif ei.rk == RK_EXTERN: wasm_web.mark_extern(g, ei.r1)
  elif ei.rk == RK_CONST_ARR && g.ca_off[ei.r1] == NO { co = consts.intern_one_const_arr(g.sm, ei.r1, &g.ro); g.ca_off[ei.r1] = co }
  if ei.iface_impl != NO && ei.iface_impl < g.sm.iimpls.len: wasm_iface.mark_impl(g, ei.iface_impl)
  if k == EK_STR || ei.rk == RK_CONST_STR { _=intern_str_desc(g, if ei.rk == RK_CONST_STR: g.sm.strs[ei.r1] else: ex.s); return }

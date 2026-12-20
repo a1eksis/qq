@@ -6,6 +6,7 @@ mod expr;
 mod fmt;
 mod fstr;
 mod implicit;
+mod loops;
 mod lower;
 mod opt;
 mod opt_loop;

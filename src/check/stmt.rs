@@ -45,8 +45,8 @@ impl Checker<'_> {
         ctx.recv_enum = recv_enum;
         ctx.declares_mem = decl_eff.0 & Effects::MEM.0 != 0;
         if !self.fns[fi].defaults.is_empty() { self.check_fn_defaults(arena, fi, report); }
-        if let Some(sid) = recv { let t = self.types.intern(Ty::Struct(sid)); let pt = self.types.ptr(false, t); ctx.define("self", pt); }
-        else if let Some(eid) = recv_enum { let t = self.types.intern(Ty::Enum(eid)); let pt = self.types.ptr(false, t); ctx.define("self", pt); }
+        if let Some(sid) = recv { let t = self.types.intern(Ty::Struct(sid)); let pt = self.types.ptr(false, t); ctx.bind("self", pt, BindingKind::Receiver); }
+        else if let Some(eid) = recv_enum { let t = self.types.intern(Ty::Enum(eid)); let pt = self.types.ptr(false, t); ctx.bind("self", pt, BindingKind::Receiver); }
         let nparams = self.fns[fi].params.len();
         for pi in 0..nparams {
             let (pt, uf) = (self.fns[fi].params[pi].1, self.fns[fi].params[pi].2);
@@ -127,15 +127,14 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_block(&mut self, arena: &Arena, ctx: &mut FnCtx, stmts: &[StmtId], tail_exp: Option<TyId>) -> TyId {
-        let saved_withs = ctx.withs.len();
+        let (saved_withs, saved_inf, saved_peer) = (ctx.withs.len(), ctx.in_inf_ret_tail, ctx.peer_tail);
         let mut last = self.types.void;
-        let saved_inf = ctx.in_inf_ret_tail;
         for (i, &sid) in stmts.iter().enumerate() {
             let is_t = i + 1 == stmts.len();
-            ctx.in_inf_ret_tail = saved_inf && is_t;
+            (ctx.in_inf_ret_tail, ctx.peer_tail) = (saved_inf && is_t, is_t && (saved_peer || tail_exp.is_none()));
             last = self.check_stmt(arena, ctx, sid, is_t.then_some(tail_exp).flatten());
         }
-        ctx.in_inf_ret_tail = saved_inf;
+        (ctx.in_inf_ret_tail, ctx.peer_tail) = (saved_inf, saved_peer);
         ctx.withs.truncate(saved_withs);
         last
     }
@@ -175,7 +174,8 @@ impl Checker<'_> {
         let (st, span) = arena.get_stmt(sid);
         match st {
             Stmt::Expr(e) => {
-                let m = if ctx.discard_tail || (tail_exp.is_none() && !ctx.in_inf_ret_tail) { MODE_STMT } else { MODE_VAL };
+                let discard = ctx.discard_tail || (tail_exp.is_none() && !ctx.in_inf_ret_tail);
+                let m = if discard { MODE_STMT } else if ctx.peer_tail { super::expr::MODE_PEER } else { MODE_VAL };
                 let t = self.check_expr_inner(arena, ctx, *e, tail_exp, m);
                 let Some(exp) = tail_exp.filter(|_| t != self.types.void && t != self.types.error) else { return t };
                 let inner = self.types.unwrap_opts(exp);
@@ -202,9 +202,7 @@ impl Checker<'_> {
                 let tt = self.check_expr(arena, ctx, *target, None);
                 self.check_std_field_write(arena, ctx, *target);
                 if matches!(self.types.get(tt), Ty::Ptr { .. }) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
-                if ctx.report && self.is_const_lvalue(arena, ctx, *target) {
-                    self.diags.error("E114", span, "cannot mutate through 'const' pointer or immutable target");
-                }
+                self.check_mutation(arena, ctx, *target, span);
             }
             Stmt::Return(val) => self.check_return_val(arena, ctx, *val, span),
             Stmt::Fail(tag) => self.check_fail(ctx, tag, span),
@@ -251,7 +249,7 @@ impl Checker<'_> {
                 self.check_expr(arena, ctx, *start, Some(self.types.u64_));
                 self.check_expr(arena, ctx, *end, Some(self.types.u64_));
                 ctx.push_scope();
-                ctx.define(var, self.types.u64_);
+                ctx.bind(var, self.types.u64_, BindingKind::Loop);
                 if ctx.report { self.stmt_var_ty.insert(sid, self.types.u64_); }
                 for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
                 self.check_loop_body(arena, ctx, body);
@@ -260,8 +258,8 @@ impl Checker<'_> {
                 let it = self.check_expr(arena, ctx, *iter, None);
                 let et = self.vec_buf_elem(it).map(|x| x.2).or_else(|| self.types.elem_ty(it)).unwrap_or(self.types.u64_);
                 ctx.push_scope();
-                if let Some(iv) = idx_var { ctx.define(iv, self.types.u64_); }
-                ctx.define(var, et);
+                if let Some(iv) = idx_var { ctx.bind(iv, self.types.u64_, BindingKind::Loop); }
+                ctx.bind(var, et, BindingKind::Loop);
                 if ctx.report { self.stmt_var_ty.insert(sid, et); }
                 if let Some(fl) = filter { self.check_cond(arena, ctx, *fl, None, None); }
                 for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
@@ -357,9 +355,7 @@ impl Checker<'_> {
         self.expr_ty[target.0 as usize] = tt;
         self.check_std_field_write(arena, ctx, target);
         self.check_ptr_assign(ctx, tt, op, span);
-        if ctx.report && self.is_const_lvalue(arena, ctx, target) {
-            self.diags.error("E114", span, "cannot assign through 'const' pointer or immutable target");
-        }
+        self.check_mutation(arena, ctx, target, span);
         let is_ptr_addsub = matches!(self.types.get(tt), Ty::Ptr { .. }) && matches!(op, AssignOp::Add | AssignOp::Sub);
         let rhs_exp = if is_ptr_addsub { self.types.u64_ } else if op == AssignOp::QQ { self.types.unwrap_opt(tt).unwrap_or(tt) } else { tt };
         let vt = self.check_expr(arena, ctx, value, Some(rhs_exp));

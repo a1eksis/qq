@@ -57,11 +57,13 @@ _is_x64_lin(t str) bool: t == "x86_64-linux" || t == "x64-linux"
 _is_x64_win(t str) bool: t == "x86_64-windows" || t == "x64-windows" || t == "pe"
 _is_x64_raw(t str) bool: t == "x86_64-raw" || t == "x64-raw"
 _is_wasm(t str) bool: t == "wasm32" || t == "wasm"
-_is_run_tgt(t str) bool: _is_a64(t) || t == "native" || _is_wasm(t) || t == "interp"
+_is_web(t str) bool: t == "web" || t == "wasm-web"
+_is_run_tgt(t str) bool: _is_a64(t) || t == "native" || _is_wasm(t) || _is_web(t) || t == "interp"
 
 _def_out(t str) str:
  if t == "c11": "a.c"
  elif _is_wasm(t): "a.wasm"
+ elif _is_web(t): "web_out"
  elif t == "aarch64-raw" || _is_x64_raw(t): "a.bin"
  elif _is_x64_win(t): "a.exe"
  else: "a.out"
@@ -159,8 +161,8 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
  if _is_x64_raw(tgt):
   use r = x64_gen.emit_raw_ex(sm, entry, release, unchecked)
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
- if _is_wasm(tgt):
-  use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked)
+ if _is_wasm(tgt) || _is_web(tgt):
+  use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked, _is_web(tgt))
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
  if tgt == "c11":
   return if write_file_out(out, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), false): 0 as int else: 1 as int
@@ -169,8 +171,22 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
  io.eprint("qq: unsupported target "); io.eprintln(tgt)
  2 as int
 
-_write_wasm_runner(sp *Pool, wasm_p str, is_test bool) str:
- use js = wasm_node.node_runner(wasm_p, is_test)
+_emit_web_bundle(sp *Pool, sm *tys.Sema, entry uint, release, unchecked bool, out, title str) int:
+ use r = wasm_gen.emit_wasm_ex(sm, entry, release, false, unchecked, true)
+ if !r.ok { io.eprint("qq: "); io.eprintln(r.err); return 1 as int }
+ d = if out.len > 1 && out[out.len - 1] == '/': out[0..out.len - 1] else: out
+ k = fs.path_kind(d)
+ if k == fs.PK_MISSING { fs.mkdir_all(d) !_ { io.eprint("qq: mkdir failed: "); io.eprintln(d); return 1 as int } }
+ elif k != fs.PK_DIR { io.eprint("qq: not a directory: "); io.eprintln(d); return 1 as int }
+ use js = wasm_web.web_js_runtime("app.wasm")
+ use html = wasm_web.web_index_html(title)
+ ok = write_file_out(join2(sp, d, "/app.wasm"), r.data.as_str(), false)
+ if ok: ok = write_file_out(join2(sp, d, "/qq_web.js"), js.as_str(), false)
+ if ok: ok = write_file_out(join2(sp, d, "/index.html"), html.as_str(), false)
+ if ok: 0 as int else: 1 as int
+
+_write_wasm_runner(sp *Pool, wasm_p str, is_test, is_web bool) str:
+ use js = if is_web: wasm_web.web_node_runner(wasm_p, is_test) else: wasm_node.node_runner(wasm_p, is_test)
  js_p = tmp_path(sp, "wr", ".cjs")
  ok = write_file_out(js_p, js.as_str(), false)
  if !ok { _ = remove_file(js_p); return "" }
@@ -191,7 +207,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
   use args=vec.with_cap<str>(fl.pargs.len+1)
   args.push(fl.files[0])
   for i..fl.pargs.len: args.push(fl.pargs[i])
-  use ir=interp.run_fn_os(&sm,sm.main_fn,args.as_slice())
+  use ir=interp.run_fn_os(&sm,sm.main_fn,args.as_slice(),fl.release)
   t3=os.now_ns()
   if fl.timings: print_timings(t1-t0,t2-t1,"run",t3-t2,t3-t0)
   if ir.stdout.len>0: io.print(ir.stdout.as_str())
@@ -200,7 +216,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
   if ir.unsupported { io.eprintln("qq run: unsupported op in interp (use -t aarch64|native)"); return 2 }
   io.eprint("qq trap "); io.eprintln(fmt_u(&sm.ctx.sp,ir.code))
   return 1
- rc=_emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out)
+ rc=if cmd=="build"&&_is_web(fl.target): _emit_web_bundle(paths,&sm,sm.main_fn,fl.release,fl.unchecked,out,str.path_stem(fl.files[0])) else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out)
  t3=os.now_ns()
  if fl.timings: print_timings(t1-t0,t2-t1,"emit",t3-t2,t3-t0)
  rc
@@ -218,7 +234,8 @@ _cmd_compile(cmd str,st,n uint) int:
   out=if fl.has_out: fl.out else: _def_out(fl.target)
   return _compile(&paths,&fl,cmd,out)
  if fl.target=="interp": return _compile(&paths,&fl,cmd,"")
- wasm=_is_wasm(fl.target)
+ web=_is_web(fl.target)
+ wasm=_is_wasm(fl.target)||web
  art=tmp_path(&paths,"run",if wasm: ".wasm" else: "")
  defer: _=remove_file(art)
  rc=_compile(&paths,&fl,cmd,art)
@@ -226,7 +243,7 @@ _cmd_compile(cmd str,st,n uint) int:
  use av=vec.with_cap<str>(fl.pargs.len+2)
  js_p=""
  if wasm:
-  js_p=_write_wasm_runner(&paths,art,false)
+  js_p=_write_wasm_runner(&paths,art,false,web)
   if js_p.len==0: return 1
   av.push("node"); av.push(js_p)
  else: av.push(art)
@@ -258,7 +275,8 @@ _cmd_test(st,n uint,cmd str) int:
  if !_is_run_tgt(fl.target) { io.eprint("qq test: unsupported target "); io.eprintln(fl.target); return 2 as int }
  use paths=pool_new()
  if fl.files.len == 0 { ent = resolve_entry(&paths); if ent.len==0 { return 2 }; fl.files.push(ent) }
- wasm = _is_wasm(fl.target)
+ web = _is_web(fl.target)
+ wasm = _is_wasm(fl.target) || web
  use_interp = fl.target == "interp"
  diff_tgt = if fl.target == "native": "aarch64" else: "native"
  total = 0; failed = 0; skips=0; jcnt = 0
@@ -298,7 +316,7 @@ _cmd_test(st,n uint,cmd str) int:
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" else: "")
   js_p = ""; dbin = ""
   bok = if use_interp: true else: _emit_target(&sp, &sm, ast.NO, fl.target, "0", fl.release, true, fl.unchecked, bin) == (0 as int)
-  if bok && wasm { js_p = _write_wasm_runner(&sp, bin, true); if js_p.len == 0: bok = false }
+  if bok && wasm { js_p = _write_wasm_runner(&sp, bin, true, web); if js_p.len == 0: bok = false }
   if bok && fl.diff:
    dbin = tmp_path(&sp, "tdf", "")
    if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin) != (0 as int): bok = false
@@ -316,12 +334,12 @@ _cmd_test(st,n uint,cmd str) int:
    fid=cases[ti]; idx_s=fmt_u(&sp,ti)
    ok=false; skipped=false
    if use_interp:
-    if res=interp.test_fn(&sm,fid,fl.as_json): ok=res
+    if res=interp.test_fn(&sm,fid,fl.as_json,fl.release): ok=res
     else { skipped=true; ok=true }
    else: ok=_exec_test_idx(wasm,fl.as_json,bin,js_p,idx_s)==(0 as int)
    if ok&&fl.diff:
     ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==(0 as int)
-    if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json) ?? true
+    if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json,fl.release) ?? true
    if !ok { failed++; skipped=false }
    elif skipped: skips++
    if fl.as_json:

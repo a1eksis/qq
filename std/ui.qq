@@ -1,0 +1,443 @@
+/// Zero-steady-state-allocation immediate-mode UI over `std/gfx` instanced SDFs
+/// with compile-time reflected `Ui.edit<T>(target *T)` struct editing.
+
+import std/gfx
+import std/mem
+import std/str
+
+const _FNV_OFFSET word = 0x811c9dc5
+const _FNV_PRIME word = 0x01000193
+
+_fnv_mix(h word, s str) word:
+ r = h
+ for b in s: r = (r ^ (b as word)) * _FNV_PRIME
+ r
+
+_clamp_f64(x, lo, hi f64) f64: if x < lo: lo elif x > hi: hi else: x
+
+_round_px(v f32) f32:
+ if v >= 0.0 as f32: ((v + (0.5 as f32)) as int) as f32
+ else: ((v - (0.5 as f32)) as int) as f32
+
+_push_f2(b *str.Buf, v f64) uses alloc:
+ if v < 0.0 { b.push_byte('-'); v = -v }
+ s = v * 100.0
+ scaled = (s + 0.5) as uint
+ b.push_u64(scaled / 100); b.push_byte('.')
+ frac = scaled % 100
+ b.push_byte(('0' as uint + frac / 10) as byte)
+ b.push_byte(('0' as uint + frac % 10) as byte)
+
+_draw_centered_buf(dl *gfx.DrawList, b const *str.Buf, x, bw, y f32, col word, sc f32) uses alloc:
+ s = b.as_str()
+ tx = _round_px(x + (bw - gfx.measure_text(s, sc)) * (0.5 as f32))
+ dl.text(tx, y, s, col, sc)
+
+/// Per-frame pointer and keyboard input snapshot.
+struct Input:
+ mx, my f32
+ down, pressed, released bool
+ key word
+
+/// Constructs a per-frame `Input` snapshot with optional pointer and key fields.
+input_new(mx f32 = 0.0 as f32, my f32 = 0.0 as f32, down bool = false, pressed bool = false, released bool = false, key word = 0 as word) Input:
+ Input{=mx =my =down =pressed =released =key}
+
+/// Color palette and layout metrics for `Ui`.
+struct Theme:
+ bg, panel, border, btn, btn_hot, btn_act, accent, text, muted word
+ pad, gap, radius, row_h, font_scale f32
+
+/// Default high-contrast dark theme.
+theme_dark() Theme:
+ Theme{
+  bg = gfx.rgb(18, 21, 28), panel = gfx.rgb(26, 31, 43), border = gfx.rgb(48, 57, 76),
+  btn = gfx.rgb(37, 44, 60), btn_hot = gfx.rgb(50, 60, 82), btn_act = gfx.rgb(64, 78, 108),
+  accent = gfx.rgb(79, 140, 255), text = gfx.rgb(238, 242, 249), muted = gfx.rgb(146, 160, 184),
+  pad = 6.0 as f32, gap = 3.0 as f32, radius = 4.0 as f32, row_h = 17.0 as f32, font_scale = 1.0 as f32
+ }
+
+struct LayoutFrame:
+ x, y, w, h, cx, cy, gap, pad, max_cross, panel_y f32
+ count, bg_idx uint
+ row, is_panel bool
+
+/// Immediate-mode UI context backed by reusable `DrawList`, bump `Arena`, and `Buf`.
+struct Ui:
+ dl gfx.DrawList
+ arena mem.Arena
+ frames LayoutFrame[32]
+ id_stack word[32]
+ sp, id_sp uint
+ hot, active, focus, seq word
+ input Input
+ theme Theme
+ w, h, last_x, last_y, last_w, last_h f32
+ scratch str.Buf
+
+/// When rebuilding a UI between events, pass the previous frame's active control to continue a drag.
+new(rect_cap uint = 256, active word = 0) Ui uses alloc:
+ Ui{dl = gfx.draw_list_new(rect_cap), arena = mem.arena_new(4096), theme = theme_dark(), scratch = str.buf_with_cap(128), =active}
+
+Ui.close() uses alloc { dl.close(); arena.close(); scratch.close() }
+Ui.frame_str(s str) str uses alloc: arena.dup(s) ?? s
+Ui.last_rect() (f32, f32, f32, f32): (last_x, last_y, last_w, last_h)
+Ui.draw_list() const *gfx.DrawList: &dl
+Ui.rect_count() uint: dl.len()
+Ui.rect_cap() uint: dl.cap()
+Ui.arena_used() uint: arena.used
+Ui.scratch_cap() uint: scratch.cap
+
+Ui._push_id(s str):
+ cur = if id_sp > 0: id_stack[id_sp - 1] else: _FNV_OFFSET
+ hv = _fnv_mix(cur, s)
+ if id_sp < 32 { id_stack[id_sp] = hv; id_sp++ }
+
+Ui._pop_id(): if id_sp > 1: id_sp--
+
+Ui._widget_id(label str, tag word) word:
+ hv = if id_sp > 0: id_stack[id_sp - 1] else: _FNV_OFFSET
+ seq++
+ hv = (hv ^ ((seq << 4) ^ tag)) * _FNV_PRIME
+ for b in label: hv = (hv ^ (b as word)) * _FNV_PRIME
+ if hv == 0: 1 as word else: hv
+
+Ui._hit(x, y, rw, rh f32) bool:
+ input.mx >= x && input.mx < x + rw && input.my >= y && input.my < y + rh
+
+Ui._alloc(req_w, req_h f32) (f32, f32, f32, f32):
+ if sp == 0 { last_x = 0.0 as f32; last_y = 0.0 as f32; last_w = req_w; last_h = req_h; return (0.0 as f32, 0.0 as f32, req_w, req_h) }
+ i = sp - 1
+ rx = frames[i].cx; ry = frames[i].cy
+ is_row = frames[i].row
+ rw = if req_w > 0.0 as f32: req_w else: (if is_row: 80.0 as f32 else: frames[i].w)
+ rh = req_h
+ if is_row { frames[i].cx = rx + rw + frames[i].gap; if rh > frames[i].max_cross: frames[i].max_cross = rh }
+ else { frames[i].cy = ry + rh + frames[i].gap; if rw > frames[i].max_cross: frames[i].max_cross = rw }
+ frames[i].count++
+ last_x = rx; last_y = ry; last_w = rw; last_h = rh
+ (rx, ry, rw, rh)
+
+Ui._advance_parent(ow, oh f32):
+ if sp == 0: return
+ i = sp - 1
+ if frames[i].row { frames[i].cx += ow + frames[i].gap; if oh > frames[i].max_cross: frames[i].max_cross = oh }
+ else { frames[i].cy += oh + frames[i].gap; if ow > frames[i].max_cross: frames[i].max_cross = ow }
+ frames[i].count++
+
+Ui.begin_frame(inp Input, fw, fh f32) uses alloc:
+ input = inp; w = fw; h = fh
+ arena.reset(); dl.clear(); scratch.clear()
+ hot = 0; seq = 0; id_stack[0] = _FNV_OFFSET; id_sp = 1
+ dl.rect(0.0 as f32, 0.0 as f32, fw, fh, theme.bg)
+ p = theme.pad
+ iw = fw - p * (2.0 as f32); ih = fh - p * (2.0 as f32)
+ if iw < 0.0 as f32: iw = 0.0 as f32
+ if ih < 0.0 as f32: ih = 0.0 as f32
+ frames[0] = LayoutFrame{x=p y=p w=iw h=ih cx=p cy=p gap=theme.gap pad=p}
+ sp = 1
+
+Ui.end_frame() { if !input.down: active = 0; sp = 0 }
+
+Ui._begin_box(gap, pad f32, is_row bool):
+ if sp == 0 || sp >= 32: return
+ p = frames[sp - 1]
+ avail = if p.row: (p.x + p.w) - p.cx else: p.w
+ iw = avail - pad * (2.0 as f32)
+ if iw < 0.0 as f32: iw = 0.0 as f32
+ nx = p.cx + pad; ny = p.cy + pad
+ frames[sp] = LayoutFrame{x=nx y=ny w=iw h=0.0 as f32 cx=nx cy=ny =gap =pad row=is_row}
+ sp++
+
+Ui._end_box():
+ if sp <= 1: return
+ sp--; c = frames[sp]
+ ow = 0.0 as f32; oh = 0.0 as f32
+ if c.row:
+  iw = if c.count > 0: (c.cx - c.x) - c.gap else: 0.0 as f32
+  ow = iw + c.pad * (2.0 as f32); oh = c.max_cross + c.pad * (2.0 as f32)
+ else:
+  ih = if c.count > 0: (c.cy - c.y) - c.gap else: 0.0 as f32
+  ow = (if c.w > 0.0 as f32: c.w else: c.max_cross) + c.pad * (2.0 as f32)
+  oh = ih + c.pad * (2.0 as f32)
+ _advance_parent(ow, oh)
+
+Ui.begin_col(gap, pad f32): _begin_box(gap, pad, false)
+Ui.end_col(): _end_box()
+Ui.begin_row(gap, pad f32): _begin_box(gap, pad, true)
+Ui.end_row(): _end_box()
+
+Ui.begin_panel(title str) uses alloc:
+ if sp == 0 || sp >= 32: return
+ p = frames[sp - 1]
+ px = p.cx; py = p.cy
+ pw = if p.row: (p.x + p.w) - p.cx else: p.w
+ if pw < 0.0 as f32: pw = 0.0 as f32
+ t = frame_str(title)
+ _push_id(t)
+ pad = theme.pad; sc = theme.font_scale
+ init_h = theme.row_h + pad * (2.0 as f32)
+ dl.shadow(px, py + (2.0 as f32), pw, init_h, theme.radius, 4.0 as f32, gfx.rgba(0, 0, 0, 96))
+ bg_idx = dl.len()
+ dl.rrect(px, py, pw, init_h, theme.radius, theme.panel, theme.border, 1.0 as f32)
+ head_h = pad
+ if t.len > 0:
+  th = (7.0 as f32) * sc
+  dl.text(px + pad, py + pad, t, theme.accent, sc)
+  head_h = th + pad * (2.0 as f32)
+  dl.rect(px + pad, py + head_h - (3.0 as f32), pw - pad * (2.0 as f32), 1.0 as f32, theme.border)
+ iw = pw - pad * (2.0 as f32)
+ if iw < 0.0 as f32: iw = 0.0 as f32
+ nx = px + pad; ny = py + head_h
+ frames[sp] = LayoutFrame{x=nx y=ny w=iw cx=nx cy=ny gap=theme.gap =pad panel_y=py =bg_idx is_panel=true}
+ sp++
+
+Ui.end_panel():
+ if sp <= 1: return
+ sp--; c = frames[sp]
+ ih = if c.count > 0: (c.cy - c.y) - c.gap else: 0.0 as f32
+ ph = (c.y - c.panel_y) + ih + c.pad
+ pw = c.w + c.pad * (2.0 as f32)
+ if c.is_panel:
+  dl.set_height(c.bg_idx, ph)
+  if c.bg_idx > 0: dl.set_height(c.bg_idx - 1, ph)
+ _pop_id()
+ _advance_parent(pw, ph)
+
+Ui.label(s str) uses alloc:
+ sc = theme.font_scale
+ rh = (7.0 as f32) * sc + (4.0 as f32)
+ req_w = if sp > 0 && frames[sp - 1].row: gfx.measure_text(s, sc) + (4.0 as f32) else: 0.0 as f32
+ rx, ry, _, lh = _alloc(req_w, rh)
+ dl.text(rx, _round_px(ry + (lh - (7.0 as f32) * sc) * (0.5 as f32)), s, theme.text, sc)
+
+// Reserve the value first. The built-in font advances six pixels per byte.
+_draw_pair(dl *gfx.DrawList, t const *Theme, k, v str, x, right, y f32) uses alloc:
+ sc=t.font_scale
+ if sc<=0 || right<=x: return
+ vx=_round_px(right-gfx.measure_text(v,sc))
+ if vx>=x && v.len>0:
+  dl.text(vx,y,v,t.text,sc)
+  right=vx-(4.0 as f32)
+ if right<=x: return
+ if gfx.measure_text(k,sc)>right-x:
+  n=(((right-x)/sc+1)/6) as uint
+  if n<k.len: k=k[..n]
+ dl.text(x,y,k,t.muted,sc)
+
+_draw_num(dl *gfx.DrawList, t const *Theme, k str, b const *str.Buf, x, right, y f32) uses alloc:
+ _draw_pair(dl,t,k,b.as_str(),x,right,y)
+
+Ui.label_kv(k, v str) uses alloc:
+ rx, ry, rw, rh = _alloc(0.0 as f32, theme.row_h)
+ ty = _round_px(ry + (rh - (7.0 as f32) * theme.font_scale) * (0.5 as f32))
+ _draw_pair(&dl,&theme,k,v,rx+2,rx+rw-2,ty)
+
+Ui._click_box(id word, x, y, rw, rh f32) (bool, bool):
+ hov = input.mx >= x && input.mx < x + rw && input.my >= y && input.my < y + rh
+ if hov:
+  hot = id
+  if input.pressed && active == 0 { active = id; focus = id }
+ clicked = active == id && input.released && hov
+ if active == id && !input.down: active = 0
+ (hov, clicked)
+
+Ui.button(s str) bool uses alloc:
+ sc = theme.font_scale
+ id = _widget_id(s, 1 as word)
+ tw = if s.len == 0: 0.0 as f32 else: ((s.len * 6 - 1) as f32) * sc
+ req_w = if sp > 0 && frames[sp - 1].row: tw + (16.0 as f32) else: 0.0 as f32
+ rx, ry, rw, rh = _alloc(req_w, theme.row_h)
+ hov = input.mx >= rx && input.mx < rx + rw && input.my >= ry && input.my < ry + rh
+ if hov { hot = id; if input.pressed && active == 0 { active = id; focus = id } }
+ clicked = active == id && input.released && hov
+ if active == id && !input.down: active = 0
+ is_act = active == id
+ bg = if is_act: theme.btn_act elif hov: theme.btn_hot else: theme.btn
+ bdr = if hov || is_act: theme.accent else: theme.border
+ dl.rrect(rx, ry, rw, rh, theme.radius, bg, bdr, 1.0 as f32)
+ tx0 = rx + (rw - tw) * (0.5 as f32)
+ ty0 = ry + (rh - (7.0 as f32) * sc) * (0.5 as f32)
+ tx = (if tx0 >= 0.0 as f32: (tx0 + (0.5 as f32)) as int else: (tx0 - (0.5 as f32)) as int) as f32
+ ty = (if ty0 >= 0.0 as f32: (ty0 + (0.5 as f32)) as int else: (ty0 - (0.5 as f32)) as int) as f32
+ dl.text(tx, ty, s, theme.text, sc)
+ clicked
+
+Ui.checkbox(s str, v *bool) bool uses alloc:
+ sc = theme.font_scale
+ id = _widget_id(s, 2 as word)
+ rx, ry, rw, rh = _alloc(0.0 as f32, theme.row_h)
+ hov, clicked = _click_box(id, rx, ry, rw, rh)
+ changed = false
+ if clicked { *v = !(*v); changed = true }
+ box = 12.0 as f32
+ bx = rx + (2.0 as f32); by = _round_px(ry + (rh - box) * (0.5 as f32))
+ on = *v
+ bg = if on: theme.accent elif hov: theme.btn_hot else: theme.btn
+ bdr = if hov || on: theme.accent else: theme.border
+ dl.rrect(bx, by, box, box, 3.0 as f32, bg, bdr, 1.0 as f32)
+ if on: dl.rrect(bx + (3.0 as f32), by + (3.0 as f32), 6.0 as f32, 6.0 as f32, 1.5 as f32, theme.text, 0 as word, 0.0 as f32)
+ ty = _round_px(ry + (rh - (7.0 as f32) * sc) * (0.5 as f32))
+ dl.text(bx + box + (6.0 as f32), ty, s, theme.text, sc)
+ changed
+
+Ui.slider_f64(s str, v *f64, lo, hi f64) bool uses alloc:
+ sc = theme.font_scale
+ id = _widget_id(s, 3 as word)
+ rx, ry, rw, rh = _alloc(0.0 as f32, theme.row_h)
+ split = _round_px(rw * (0.42 as f32))
+ tx = rx + split; tw = rw - split
+ ty = ry + (2.0 as f32); th = rh - (4.0 as f32)
+ if tw < 24.0 as f32: tw = 24.0 as f32
+ hov = _hit(tx, ty, tw, th)
+ if hov { hot = id; if input.pressed && active == 0 { active = id; focus = id } }
+ changed = false
+ if active == id && (input.down || input.pressed) && hi > lo:
+  nt = _clamp_f64(((input.mx - tx) as f64) / (tw as f64), 0.0, 1.0)
+  nv = lo + nt * (hi - lo)
+  if nv != *v { *v = nv; changed = true }
+ if active == id && !input.down: active = 0
+ ly = _round_px(ry + (rh - (7.0 as f32) * sc) * (0.5 as f32))
+ bdr = if hov || active == id: theme.accent else: theme.border
+ dl.rrect(tx, ty, tw, th, theme.radius, theme.btn, bdr, 1.0 as f32)
+ tf = (if hi > lo: _clamp_f64((*v - lo) / (hi - lo), 0.0, 1.0) else: 0.0) as f32
+ fw = _round_px((tw - (2.0 as f32)) * tf)
+ if fw >= 2.0 as f32: dl.rrect(tx + (1.0 as f32), ty + (1.0 as f32), fw, th - (2.0 as f32), 3.0 as f32, theme.accent, 0 as word, 0.0 as f32)
+ kx = tx + _round_px((tw - (6.0 as f32)) * tf)
+ dl.rrect(kx, ty + (1.0 as f32), 6.0 as f32, th - (2.0 as f32), 2.0 as f32, theme.text, 0 as word, 0.0 as f32)
+ scratch.clear(); _push_f2(&scratch, *v)
+ _draw_num(&dl,&theme,s,&scratch,rx+2,tx-theme.pad,ly)
+ changed
+
+Ui.slider_f32(s str, v *f32, lo, hi f32) bool uses alloc:
+ val = (*v) as f64
+ ch = slider_f64(s, &val, lo as f64, hi as f64)
+ if ch: *v = val as f32
+ ch
+
+Ui._stepper_draw(s str, rx, ry, rw, rh f32, id_m, id_p word) (bool, bool) uses alloc:
+ sc = theme.font_scale
+ split = _round_px(rw * (0.42 as f32))
+ cx = rx + split; cw = rw - split; bw = 18.0 as f32
+ ly = _round_px(ry + (rh - (7.0 as f32) * sc) * (0.5 as f32))
+ dl.text(rx + (2.0 as f32), ly, s, theme.muted, sc)
+ hm, cm = _click_box(id_m, cx, ry, bw, rh)
+ bg_m = if active == id_m: theme.btn_act elif hm: theme.btn_hot else: theme.btn
+ dl.rrect(cx, ry, bw, rh, theme.radius, bg_m, if hm: theme.accent else: theme.border, 1.0 as f32)
+ dl.text(_round_px(cx + (bw - (5.0 as f32) * sc) * (0.5 as f32)), ly, "-", theme.text, sc)
+ px = cx + cw - bw
+ hp, cp = _click_box(id_p, px, ry, bw, rh)
+ bg_p = if active == id_p: theme.btn_act elif hp: theme.btn_hot else: theme.btn
+ dl.rrect(px, ry, bw, rh, theme.radius, bg_p, if hp: theme.accent else: theme.border, 1.0 as f32)
+ dl.text(_round_px(px + (bw - (5.0 as f32) * sc) * (0.5 as f32)), ly, "+", theme.text, sc)
+ vx = cx + bw + (2.0 as f32); vw = cw - bw * (2.0 as f32) - (4.0 as f32)
+ if vw > 4.0 as f32:
+  dl.rrect(vx, ry, vw, rh, 3.0 as f32, theme.panel, theme.border, 1.0 as f32)
+  _draw_centered_buf(&dl, &scratch, vx, vw, ly, theme.text, sc)
+ (cm, cp)
+
+Ui.stepper_int(s str, v *int, lo, hi, step int) bool uses alloc:
+ id_m = _widget_id(s, 4 as word); id_p = _widget_id(s, 5 as word)
+ rx, ry, rw, rh = _alloc(0.0 as f32, theme.row_h)
+ scratch.clear(); scratch.push_i64(*v)
+ cm, cp = _stepper_draw(s, rx, ry, rw, rh, id_m, id_p)
+ changed = false
+ if cm { nv = if *v - lo > step: *v - step else: lo; if nv != *v { *v = nv; changed = true } }
+ if cp { nv = if hi - *v > step: *v + step else: hi; if nv != *v { *v = nv; changed = true } }
+ changed
+
+Ui.stepper_uint(s str, v *uint, lo, hi, step uint) bool uses alloc:
+ id_m = _widget_id(s, 6 as word); id_p = _widget_id(s, 7 as word)
+ rx, ry, rw, rh = _alloc(0.0 as f32, theme.row_h)
+ scratch.clear(); scratch.push_u64(*v)
+ cm, cp = _stepper_draw(s, rx, ry, rw, rh, id_m, id_p)
+ changed = false
+ if cm { nv = if *v > lo && *v - lo > step: *v - step else: lo; if nv != *v { *v = nv; changed = true } }
+ if cp { nv = if *v < hi && hi - *v > step: *v + step else: hi; if nv != *v { *v = nv; changed = true } }
+ changed
+
+/// Compile-time reflected struct editor: generates widgets for every field of `T`
+/// with zero boilerplate, zero runtime type tables, and zero `trust`.
+Ui.edit<T>(target *T) bool uses alloc:
+ changed = false
+ if T.kind == "struct":
+  for f in T.fields:
+   match f.type.kind:
+    "bool":
+     if checkbox(f.name, f.ptr(target)): changed = true
+    "float":
+     if f.type.size == 8:
+      if slider_f64(f.name, f.ptr(target), 0.0, 1.0): changed = true
+     elif f.type.size == 4:
+      if slider_f32(f.name, f.ptr(target), 0.0 as f32, 1.0 as f32): changed = true
+    "int":
+     if f.type.size == 8:
+      if stepper_int(f.name, f.ptr(target), -1000, 1000, 1): changed = true
+     else:
+      iv = f.get(target) as int
+      lo int = if f.type.size == 1: -128 else: -1000
+      hi int = if f.type.size == 1: 127 else: 1000
+      if stepper_int(f.name, &iv, lo, hi, 1) { *f.ptr(target) = iv as f.type; changed = true }
+    "uint":
+     if f.type.size == 8:
+      if stepper_uint(f.name, f.ptr(target), 0, 1000, 1): changed = true
+     else:
+      uv = f.get(target) as uint
+      hi uint = if f.type.size == 1: 255 else: 1000
+      if stepper_uint(f.name, &uv, 0, hi, 1) { *f.ptr(target) = uv as f.type; changed = true }
+    "str": label_kv(f.name, f.get(target))
+    "struct":
+     begin_panel(f.name)
+     if self.edit<f.type>(f.ptr(target)): changed = true
+     end_panel()
+    _: label_kv(f.name, f.type.name)
+ changed
+
+struct _SubCfg: mute bool, ch byte
+struct _TestCfg: volume f64, gain f32, offset int, fps uint, enabled bool, title str, sub _SubCfg
+
+test "ui layout, interaction, zero steady-state allocs, and reflected edit<T>":
+ ui = new(256)
+ cfg = _TestCfg{volume=0.5 gain=0.25 as f32 offset=-5 fps=60 enabled=false title="demo" sub=_SubCfg{mute=false ch=2}}
+ ui.begin_frame(Input{}, 320.0 as f32, 240.0 as f32)
+ ui.begin_panel("Root")
+ _ = ui.edit<_TestCfg>(&cfg)
+ ui.begin_row(6.0 as f32, 0.0 as f32)
+ _ = ui.button("Apply")
+ bx, by, bw, bh = ui.last_rect()
+ ui.end_row()
+ ui.end_panel()
+ ui.end_frame()
+ assert(ui.dl.len() > 20)
+ cap1 = ui.dl.cap(); scap1 = ui.scratch.cap; a1 = ui.arena.used
+ ui.begin_frame(Input{mx = bx + bw * (0.5 as f32), my = by + bh * (0.5 as f32), down = true, pressed = true}, 320.0 as f32, 240.0 as f32)
+ ui.begin_panel("Root"); _ = ui.edit<_TestCfg>(&cfg)
+ ui.begin_row(6.0 as f32, 0.0 as f32); c_down = ui.button("Apply"); ui.end_row()
+ ui.end_panel(); ui.end_frame()
+ assert(!c_down && ui.dl.cap() == cap1 && ui.scratch.cap == scap1 && ui.arena.used == a1)
+ ui.begin_frame(Input{mx = bx + bw * (0.5 as f32), my = by + bh * (0.5 as f32), down = false, released = true}, 320.0 as f32, 240.0 as f32)
+ ui.begin_panel("Root"); _ = ui.edit<_TestCfg>(&cfg)
+ ui.begin_row(6.0 as f32, 0.0 as f32); c_up = ui.button("Apply"); ui.end_row()
+ ui.end_panel(); ui.end_frame()
+ assert(c_up && ui.dl.cap() == cap1 && ui.scratch.cap == scap1 && ui.arena.used == a1)
+ ui.begin_frame(Input{mx = 24.0 as f32, my = 113.0 as f32, down = false, pressed = true, released = true}, 320.0 as f32, 240.0 as f32)
+ ui.begin_panel("Root"); ch = ui.edit<_TestCfg>(&cfg); ui.end_panel(); ui.end_frame()
+ assert(ch && cfg.enabled)
+
+test "slider text stays clear of the track":
+ u=new()
+ for w in [64,92,160,320]:
+  for v in [0.0,0.5,1.0]:
+   val=v
+   u.begin_frame(Input{},w as f32,40)
+   _=u.slider_f64("long_parameter_name",&val,0.0,1.0)
+   u.end_frame()
+   x,_,width,_=u.last_rect()
+   track=x+_round_px(width*(0.42 as f32))
+   digits=0
+   for r in u.dl.as_rects():
+    if r.flags!=gfx.FLAG_GLYPH: continue
+    assert(r.x+r.w<=track)
+    if r.fill==u.theme.text: digits++
+   if w==64: assert(digits==0)
+   else: assert(digits==4)

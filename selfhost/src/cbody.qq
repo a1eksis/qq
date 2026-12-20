@@ -132,13 +132,13 @@ emit_stmt(g *CGen, sid uint) uses alloc mem:
   if st.b == GK_FAIL: emit_fail_u(g, pool.fnv1a_32(st.s))
   elif st.b == GK_RETURN: _emit_return(g, st.c)
   elif st.b == GK_BREAK { emit_cleanups(g, g.lbase); w(g, "break;\n") }
-  elif st.b == GK_CONT { emit_cleanups(g, g.lbase); _emit_cont(g) }
+  elif st.b == GK_CONT { emit_cleanups(g, g.cont_base); _emit_cont(g) }
   w(g, "}\n"); return
  if k == SK_BREAK { emit_cleanups(g, g.lbase); w(g, "break;\n"); return }
- if k == SK_CONT { emit_cleanups(g, g.lbase); _emit_cont(g); return }
+ if k == SK_CONT { emit_cleanups(g, g.cont_base); _emit_cont(g); return }
  if k == SK_IF { emit_if_val(g, st.a, 0, 0, tys.T_VOID); return }
  if k == SK_WHILE:
-  olb = g.lbase; g.lbase = g.clean.len
+  olb = g.lbase; ocb = g.cont_base; g.lbase = g.clean.len; g.cont_base = g.lbase
   ocl = g.cont_lbl; ocu = g.cont_used; g.cont_lbl = NO; g.cont_used = false
   w(g, "while(1){\n")
   if !st.flag: _emit_invs(g, st)
@@ -158,19 +158,22 @@ emit_stmt(g *CGen, sid uint) uses alloc mem:
    if g.sm.is_opt(ct) && g.sm.ty_size(si.var_ty) == 0 { w(g, "{0}") }
    else { w_tm(g, ctm); if g.sm.is_opt(ct): w(g, ".v") }
    w(g, ";\n"); push_imp(g, si.var_id, true)
-   if !g.release && st.f > 0 { _emit_invs(g, st); g.cont_lbl = g.lbl; g.lbl++ }
+   if !g.release && st.f > 0:
+    _emit_invs(g,st); g.cont_lbl=g.lbl; g.lbl++
+    g.cont_base=g.clean.len
   for i..st.c: emit_stmt(g, g.sm.ctx.ids[st.b + i])
-  emit_cleanups(g, base); g.clean.len = base
+  emit_cleanups(g,g.cont_base); g.clean.len=g.cont_base
   if st.flag && !g.release && st.f > 0:
    if g.cont_used { w(g, "qql_"); wu(g, g.cont_lbl); w(g, ":;\n") }
    _emit_invs(g, st)
+   emit_cleanups(g,base); g.clean.len=base
   w(g, "}\n}\n")
-  g.lbase = olb; g.cont_lbl = ocl; g.cont_used = ocu; return
+  g.lbase = olb; g.cont_base = ocb; g.cont_lbl = ocl; g.cont_used = ocu; return
  if k == SK_FOR_RANGE:
   ms = g.eb.len; emit_coerce(g, st.a, tys.T_U64); ns = g.eb.len - ms
   me = g.eb.len; emit_coerce(g, st.b, tys.T_U64); ne = g.eb.len - me
   iv = si.var_id; et = next_tmp(g)
-  olb = g.lbase; g.lbase = g.clean.len
+  olb = g.lbase; ocb = g.cont_base; g.lbase = g.clean.len; g.cont_base = g.lbase
   ocl = g.cont_lbl; ocu = g.cont_used; g.cont_lbl = NO; g.cont_used = false
   if st.flag:
    lo_t = next_tmp(g); nx_t = next_tmp(g); go_t = next_tmp(g)
@@ -190,7 +193,7 @@ emit_stmt(g *CGen, sid uint) uses alloc mem:
     w(g, ";for(;;"); w_lv(g, iv); w(g, "++){\n"); _emit_invs(g, st); w(g, "if("); w_lv(g, iv); w(g, ">="); w_tm(g, et); w(g, ")break;\n")
    else { w(g, ";for(;"); w_lv(g, iv); wb(g, '<'); w_tm(g, et); wb(g, ';'); w_lv(g, iv); w(g, "++){\n") }
    emit_block(g, st.c, st.d); w(g, "}}\n")
-  g.lbase = olb; g.cont_lbl = ocl; g.cont_used = ocu; return
+  g.lbase = olb; g.cont_base = ocb; g.cont_lbl = ocl; g.cont_used = ocu; return
  if k == SK_FOR_ITER { _emit_for_iter(g, st, si); return }
  if k == SK_TRUST { emit_block(g, st.a, st.b); return }
  if k == SK_MATCH { emit_match_val(g, st.a, st.b, st.c, 0, 0, tys.T_VOID); return }
@@ -304,7 +307,7 @@ _emit_for_iter(g *CGen, st Stmt, si tys.StmtInfo):
  idx_rk = if st.flag: 1 as uint else: 2 as uint
  idx_id = if st.flag: si.var2_id else: next_tmp(g)
  ity = g.sm.tys[it_ty]; vbe = g.sm.vec_buf_elem(it_ty)
- olb = g.lbase; g.lbase = g.clean.len
+ olb = g.lbase; ocb = g.cont_base; g.lbase = g.clean.len; g.cont_base = g.lbase
  ocl = g.cont_lbl; ocu = g.cont_used; g.cont_lbl = NO; g.cont_used = false
  wb(g, '{'); w(g, cty(g, it_ty)); wb(g, ' '); w_tm(g, it_t); wb(g, '='); eb_flush(g, m); w(g, ";\n")
  pt_v = NO; ln_v = NO
@@ -325,7 +328,7 @@ _emit_for_iter(g *CGen, st Stmt, si tys.StmtInfo):
  emit_block(g, st.c, st.d)
  if !g.release && st.f > 0 { if g.cont_used { w(g, "qql_"); wu(g, g.cont_lbl); w(g, ":;\n") }; _emit_invs(g, st) }
  w(g, "}}\n")
- g.lbase = olb; g.cont_lbl = ocl; g.cont_used = ocu
+ g.lbase = olb; g.cont_base = ocb; g.cont_lbl = ocl; g.cont_used = ocu
 
 emit_if_val(g *CGen, id uint, rk, rid uint, rty uint) uses alloc mem:
  d = g.sm.ctx.ifs[id]; w(g, "{\n"); ct = g.sm.einfo[d.cond].ty; b0 = g.clean.len

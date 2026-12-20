@@ -1,6 +1,6 @@
 // Only wide scopes need a lookup index. Keep the ordered bindings for shadowing
 // and suggestions. A bucket links its entries newest first using slot numbers.
-use super::fx::{FnCtx, FxHasher};
+use super::fx::{BindingKind, FnCtx, FxHasher, ScopeBinding};
 use crate::types::TyId;
 use std::hash::Hasher;
 
@@ -8,14 +8,14 @@ const LINEAR_LIMIT: usize = 16;
 
 #[derive(Default)]
 pub(super) struct Locals {
-    entries: Vec<(String, TyId)>,
+    entries: Vec<ScopeBinding>,
     marks: Vec<usize>,
     heads: Vec<usize>,
     prev: Vec<usize>,
 }
 
 impl Locals {
-    pub fn iter(&self) -> impl Iterator<Item = &(String, TyId)> { self.entries.iter() }
+    pub fn iter(&self) -> impl Iterator<Item = &ScopeBinding> { self.entries.iter() }
 
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -35,7 +35,9 @@ impl Locals {
         self.prev.push(std::mem::replace(&mut self.heads[slot], i));
     }
 
-    pub fn push(&mut self, binding: (String, TyId)) {
+    pub fn push(&mut self, (name, ty): (String, TyId)) { self.insert((name, ty, BindingKind::Local)); }
+
+    fn insert(&mut self, binding: ScopeBinding) {
         let n = self.entries.len();
         self.entries.push(binding);
         if n < LINEAR_LIMIT && self.heads.is_empty() { return; }
@@ -80,25 +82,30 @@ impl FnCtx {
     }
 
     #[inline]
-    pub fn lookup(&self, name: &str) -> Option<TyId> {
+    pub fn local(&self, name: &str) -> Option<&ScopeBinding> {
         let s = &self.scopes;
         if s.heads.is_empty() {
-            return s.entries.iter().rev().find_map(|(n, t)| (n == name).then_some(*t));
+            return s.entries.iter().rev().find(|(n, ..)| n == name);
         }
-        s.bucket_entries(name).find_map(|i| (s.entries[i].0 == name).then_some(s.entries[i].1))
+        s.bucket_entries(name).find_map(|i| (s.entries[i].0 == name).then_some(&s.entries[i]))
     }
 
-    pub fn define(&mut self, name: &str, ty: TyId) {
+    #[inline]
+    pub fn lookup(&self, name: &str) -> Option<TyId> { self.local(name).map(|b| b.1) }
+
+    pub fn define(&mut self, name: &str, ty: TyId) { self.bind(name, ty, BindingKind::Local); }
+
+    pub fn bind(&mut self, name: &str, ty: TyId, kind: BindingKind) {
         let s = &mut self.scopes;
         let start = s.marks.last().copied().unwrap_or(0);
         // Redefinition targets the first match in this block. Lookup sees
         // the newest entry, including parameters appended by the lambda checker.
         let slot = if s.heads.is_empty() {
-            s.entries[start..].iter().position(|(n, _)| n == name).map(|i| i + start)
+            s.entries[start..].iter().position(|(n, ..)| n == name).map(|i| i + start)
         } else {
             s.bucket_entries(name).take_while(|&i| i >= start).filter(|&i| s.entries[i].0 == name).last()
         };
-        if let Some(i) = slot { s.entries[i].1 = ty; }
-        else { s.push((name.into(), ty)); }
+        if let Some(i) = slot { s.entries[i].1 = ty; s.entries[i].2 = kind; }
+        else { s.insert((name.into(), ty, kind)); }
     }
 }

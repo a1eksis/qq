@@ -7,10 +7,11 @@ import std/str
 struct _Mant: w word[84], n uint
 
 _Mant.mul_add(k,c uint):
- for i..n:
+ lim=if n<84: n else: 84
+ for i..lim:
   c+=(w[i] as uint)*k
   w[i]=c as word; c>>=32
- if c!=0 { w[n]=c as word; n++ }
+ if c!=0&&lim<84 { w[lim]=c as word; n=lim+1 }
 
 _Mant.shift(k uint):
  while k>=32 { mul_add(1<<32,0); k-=32 }
@@ -20,21 +21,24 @@ _Mant.pow5(k uint):
  while k>=13 { mul_add(1220703125,0); k-=13 }
  for _..k: mul_add(5,0)
 
-_Mant.bits() uint: n*32+32-clz(w[n-1] as uint)
+_Mant.bits() uint: if n==0||n>84: 0 else: n*32+32-clz(w[n-1] as uint)
 _Mant.cmp(b const *_Mant) int:
  if n!=b.n: return (n-b.n) as int
- i=n
- while i>0:
-  i--
-  if w[i]!=b.w[i]: return ((w[i] as uint)-(b.w[i] as uint)) as int
+ lim=if n<=84: n else: 84
+ for k..lim:
+  i=lim-1-k
+  if i<84&&w[i]!=b.w[i]: return ((w[i] as uint)-(b.w[i] as uint)) as int
  0
 
 _Mant.sub(b const *_Mant):
+ lim=if n<=84: n else: 84
+ blim=if b.n<=84: b.n else: 84
  borrow=0
- for i..n:
+ for i..lim:
   v=(w[i] as uint)-borrow
-  if i<b.n: v-=b.w[i] as uint
+  if i<blim: v-=b.w[i] as uint
   w[i]=v as word; borrow=v>>63
+ n=lim
  while n>0&&w[n-1]==0: n--
 
 _decimal_slow(digits str,e int) f64:
@@ -108,7 +112,7 @@ _scaled(digits str,m uint,e int,truncated bool) f64:
   // If 5^j divides m, only the integer conversion rounds.
   if !truncated&&-18<=e&&e<0:
    j=(-e) as uint; p=((_POW10[j] as int) as uint)>>j
-   if m%p==0: return ((m/p) as f64)/((1<<j) as f64)
+   if p!=0&&m%p==0: return ((m/p) as f64)/((1<<j) as f64)
   return _decimal_slow(digits,e)
  mant=(h>>shift)+((rem>=half) as uint)
  _f64_from_bits(((biased as uint)<<52)+mant)
@@ -119,15 +123,20 @@ _f64_to_bits(v f64) uint { u=0; trust { memcpy(&u,&v,8) }; u }
 /// Rounds a prevalidated JSON number or normalized decimal literal to nearest f64, ties to even.
 /// Returns `none` on overflow to infinity.
 parse_f64_str(s str) ?f64:
- // At most 15 digits plus a point fit exactly before scaling.
- if s.len<=16:
-  i=0; m=0
-  while i<s.len&&(s[i]-'0')<=9 { m=m*10+(s[i]-'0') as uint; i++ }
-  if i==s.len: return m as f64
-  if s[i]=='.':
-   i++; dot=i
-   while i<s.len&&(s[i]-'0')<=9 { m=m*10+(s[i]-'0') as uint; i++ }
-   if i==s.len: return ((m as int) as f64)/_POW10[i-dot]
+ // At most 15 digits plus a point (and optional '-') fit exactly before scaling.
+ n=s.len
+ if n>0&&n<=17:
+  neg=s[0]=='-'
+  i=neg as uint
+  if n-i<=16&&i<n:
+   m=0
+   while i<n&&(s[i]-'0')<=9 { m=m*10+(s[i]-'0') as uint; i++ }
+   if i==n { v=m as f64; return if neg: -v else: v }
+   if s[i]=='.'&&i>(neg as uint):
+    i++; dot=i
+    while i<n&&(s[i]-'0')<=9 { m=m*10+(s[i]-'0') as uint; i++ }
+    d=i-dot
+    if i==n&&d>0&&d<23 { v=((m as int) as f64)/_POW10[d]; return if neg: -v else: v }
  i=0
  read_f64(s,&i,true)
 
@@ -148,7 +157,7 @@ read_f64(s str,pos *uint,leading_zeros bool=false) ?f64:
    else: dropped++
   elif c=='.'&&dot==0:
    dot=i+1
-   if dot==s.len||(s[dot]-'0')>9: return none
+   if dot>=s.len||(s[dot]-'0')>9: return none
    while s.len-i>8&&m<100_000_000_000:
     tail=str.read_digits8(s,i+1) else break
     m=m*100_000_000+tail; i+=8
@@ -159,7 +168,7 @@ read_f64(s str,pos *uint,leading_zeros bool=false) ?f64:
  if i<s.len&&(s[i]|0x20)=='e':
   i++; en=i<s.len&&s[i]=='-'
   if en||(i<s.len&&s[i]=='+'): i++
-  if i==s.len||(s[i]-'0')>9: return none
+  if i>=s.len||(s[i]-'0')>9: return none
   p=0
   while i<s.len&&(s[i]-'0')<=9:
    if p<s.len+400: p=p*10+(s[i]-'0') as uint
@@ -181,7 +190,10 @@ read_f64(s str,pos *uint,leading_zeros bool=false) ?f64:
 _log10_pow2(e int) int: (e*78913)>>18
 
 _emit_decimal(b *str.Buf,m uint,q int) uses alloc:
- while m>=10&&m%10==0 { m/=10; q++ }
+ if m>=10&&m%10==0:
+  m/=10; q++
+  while m>=1000&&m%1000==0 { m/=1000; q+=3 }
+  while m>=10&&m%10==0 { m/=10; q++ }
  if q==0 { b.push_u64(m); return }
  n=str.digits10(m) as int
  point=q+n
@@ -262,7 +274,10 @@ write_f64(b *str.Buf,v f64) bool uses alloc:
  e=((if exp==0: 1 else: exp) as int)-1075
  if -52<=e<=0:
   t=(-e) as uint
-  if (m&((1<<t)-1))==0 { _emit_decimal(b,m>>t,0); return true }
+  if (m&((1<<t)-1))==0:
+   iv=m>>t
+   if iv%10!=0 { b.push_u64(iv); return true }
+   _emit_decimal(b,iv,0); return true
  // Below 1e9, multiples of 1e-6 are farther apart than one ulp.
  if v<1e9:
   fixed=(v*1e6+0.5) as int
@@ -273,8 +288,12 @@ write_f64(b *str.Buf,v f64) bool uses alloc:
  true
 
 _push_nl_indent(b *str.Buf,n uint) uses alloc:
- b.reserve(n+1)
- trust { p=b.ptr+b.len; p[0]='\n'; for k..n { p[1+k]=' ' }; b.len+=n+1 }
+ if b.cap-b.len<=n: b.reserve(n+1)
+ trust:
+  p=b.ptr+b.len; p[0]='\n'; k=0
+  while n-k>=8 { w=0x2020_2020_2020_2020; memcpy(p+1+k,&w,8); k+=8 }
+  while k<n { p[1+k]=' '; k++ }
+  b.len+=n+1
 
 /// Pretty-prints a pre-validated RFC 8259 JSON document with `indent` spaces per level (capped at 16).
 pretty_valid(s str,indent uint) str.Buf uses alloc:
@@ -308,7 +327,7 @@ pretty_valid(s str,indent uint) str.Buf uses alloc:
   elif c==',':
    out.push_byte(','); _push_nl_indent(&out,depth*step); i++
   elif c==':':
-   out.push(": "); i++
+   out.push_byte(':'); out.push_byte(' '); i++
   else:
    st=i
    trust:
@@ -320,35 +339,32 @@ pretty_valid(s str,indent uint) str.Buf uses alloc:
    out.push(s[st..i])
  out
 
-_check_f64(s str,want uint):
- v=parse_f64_str(s) else { assert(false) }
- assert(_f64_to_bits(v)==want)
+_f64_eq(s str,want uint) bool:
+ v=parse_f64_str(s) else { return false }
+ _f64_to_bits(v)==want
 
 test "json_ext f64 exact boundaries, subnormals, and overflow":
- _check_f64("1.7976931348623157e308",0x7fefffffffffffff)
- _check_f64("-1.7976931348623157e308",0xffefffffffffffff)
- _check_f64("1.7976931348623158e308",0x7fefffffffffffff)
+ assert(_f64_eq("1.7976931348623157e308",0x7fefffffffffffff))
+ assert(_f64_eq("-1.7976931348623157e308",0xffefffffffffffff))
+ assert(_f64_eq("1.7976931348623158e308",0x7fefffffffffffff))
  if _=parse_f64_str("1.7976931348623159e308"): assert(false)
  if _=parse_f64_str("1e309"): assert(false)
- _check_f64("1e308",0x7fe1ccf385ebc8a0)
- _check_f64("1e-308",0x000730d67819e8d2)
- _check_f64("1e22",0x4480f0cf064dd592)
- _check_f64("1e23",0x44b52d02c7e14af6)
- _check_f64("0.1",0x3fb999999999999a)
- _check_f64("5e-324",1)
- _check_f64("4.9406564584124654e-324",1)
- _check_f64("1e-324",0)
- _check_f64("-0",0x8000000000000000)
- _check_f64("-000000000000000001.25",0xbff4000000000000)
- _check_f64("-1e-99999999999999999999",0x8000000000000000)
- _check_f64("2.2250738585072014e-308",0x0010000000000000)
- _check_f64("2.4703282292062328e-324",1)
- _check_f64("9007199254740993.0",0x4340000000000000)
- _check_f64("9007199254740995.0",0x4340000000000002)
+ assert(_f64_eq("1e308",0x7fe1ccf385ebc8a0)&&_f64_eq("1e-308",0x000730d67819e8d2))
+ assert(_f64_eq("1e22",0x4480f0cf064dd592)&&_f64_eq("1e23",0x44b52d02c7e14af6))
+ assert(_f64_eq("0.1",0x3fb999999999999a)&&_f64_eq("5e-324",1)&&_f64_eq("4.9406564584124654e-324",1)&&_f64_eq("1e-324",0))
+ assert(_f64_eq("-0",0x8000000000000000)&&_f64_eq("-0.0",0x8000000000000000)&&_f64_eq("-000000000000000001.25",0xbff4000000000000))
+ assert(_f64_eq("-1e-99999999999999999999",0x8000000000000000)&&_f64_eq("2.2250738585072014e-308",0x0010000000000000)&&_f64_eq("2.4703282292062328e-324",1))
+ assert(_f64_eq("9007199254740993.0",0x4340000000000000)&&_f64_eq("9007199254740995.0",0x4340000000000002))
+ // write_f64 IEEE-754 edge cases: -0.0, subnormals, DBL_MAX, NaN/Inf rejection.
+ wb=str.buf_new()
+ assert(write_f64(&wb,_f64_from_bits(0x8000_0000_0000_0000))&&wb.as_str()=="-0"); wb.clear()
+ assert(write_f64(&wb,_f64_from_bits(1))&&wb.as_str()=="5e-324"); wb.clear()
+ assert(write_f64(&wb,_f64_from_bits(0x7fef_ffff_ffff_ffff))&&_f64_eq(wb.as_str(),0x7fef_ffff_ffff_ffff)); wb.clear()
+ assert(!write_f64(&wb,_f64_from_bits(0x7ff0_0000_0000_0000))&&!write_f64(&wb,_f64_from_bits(0x7ff8_0000_0000_0000)))
  // Midpoint at 1, then a nonzero digit beyond the retained precision.
  b=str.buf_new()
  b.push("1.00000000000000011102230246251565404236316680908203125")
- _check_f64(b.as_str(),0x3ff0000000000000)
+ assert(_f64_eq(b.as_str(),0x3ff0000000000000))
  for _..768: b.push_byte('0')
  b.push_byte('1')
- _check_f64(b.as_str(),0x3ff0000000000001)
+ assert(_f64_eq(b.as_str(),0x3ff0000000000001))

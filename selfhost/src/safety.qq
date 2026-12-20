@@ -473,11 +473,16 @@ _safety_loop(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair,
   sc.loops.push(LoopEdges{cleanup_depth=lcm brk=state_new(0) cont=state_new(0) in_index=sc.idx_own.len>sc.idx_base})
   if v0 != NO && w_ty != NO: drop_live.reg_elig(sc, &ls, v0, w_ty, w_fi, w_ln, w_col, false, false)
   lfe = *fe; _=safety_block(sc, bs, bn, &ls, drop_live.DEST_STMT, if iter == 0: fe else: &lfe, lcm)
+  ed = pop_loop(&sc.loops)
+  if ed.has_cont:
+   if ls.diverged: state_reset_copy(&ls,&ed.cont)
+   else: _=state_union_chg(&ls,&ed.cont)
+  safety_defer.collect_edges(sc,&ed,&brk,&has_brk)
+  // Check before the next condition replaces a moved or closed binding.
+  if cond!=NO && v0!=NO && !ls.diverged:
+   for k..in_: _=safety_expr.safety_expr(sc,sc.sm.ctx.ids[is_+k],&ls,drop_live.DEST_READ)
   chg = !ls.diverged && (safety_arena.state_union_chg_loop(st, &ls, &sc.born, myl) || drop_live.union_live_loop(st, &ls, &sc.born, myl))
   safety_defer.state_put(sc, ls)
-  ed = pop_loop(&sc.loops)
-  if ed.has_cont && (safety_arena.state_union_chg_loop(st, &ed.cont, &sc.born, myl) || drop_live.union_live_loop(st, &ed.cont, &sc.born, myl)): chg = true
-  safety_defer.collect_edges(sc, &ed, &brk, &has_brk)
   if !chg { conv = true; break }
  sc.cloop = ploop; sc.warn_leaks = sw
  if !conv: saturate_state(sc, st)

@@ -61,7 +61,7 @@ impl Checker<'_> {
         let mut choice = Choice::new(name);
         let mi = module.unwrap_or(ctx.module);
         if module.is_none() {
-            for (n, t) in ctx.scopes.iter().map(|(n, t)| (n, t)).chain(ctx.captures.iter().map(|(n, t, _)| (n, t))) {
+            for (n, t, _) in ctx.scopes.iter().chain(&ctx.captures) {
                 if !call || matches!(self.types.get(*t), Ty::FnPtr { .. } | Ty::Closure { .. }) { choice.add(n); }
             }
             if let Some(s) = ctx.recv { choice.fields(self, ctx, s, call); }

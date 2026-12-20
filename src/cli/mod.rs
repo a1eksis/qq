@@ -75,7 +75,7 @@ fn is_delegated_target(t: &str) -> bool {
         || matches!(
             t,
             "elf64" | "x86_64" | "pe" | "win64" | "windows-x64" | "aarch64-linux" | "arm64-linux"
-                | "wasm" | "wasm32" | "aarch64" | "arm64" | "macho" | "fast" | "aarch64-macos"
+                | "wasm" | "wasm32" | "web" | "wasm-web" | "aarch64" | "arm64" | "macho" | "fast" | "aarch64-macos"
                 | "aarch64-raw" | "raw"
         )
 }
@@ -141,8 +141,8 @@ fn print_usage() {
            qq doc [-o out.md] [files...]\n  \
            qq fmt [--pretty|--dense|--write|--check] <files...>\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
-           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|wasm32|c11] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
-           qq run [-t native|aarch64|wasm32|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
+           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|wasm32|web|c11] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
+           qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
            qq test [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k substr] [files...]\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
            qq help <cmd> | qq lsp | qq version"

@@ -3,6 +3,9 @@ use super::fx::*;
 use super::stmt::IfParts;
 use super::*;
 
+// A peer guides arithmetic, but cannot force a generic call to narrow.
+pub(super) const MODE_PEER: u8 = 32;
+
 impl Checker<'_> {
     #[inline] pub(super) fn check_expr(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, expected: Option<TyId>) -> TyId {
         self.check_expr_inner(arena, ctx, id, expected, MODE_VAL)
@@ -14,10 +17,14 @@ impl Checker<'_> {
         if matches!(e, Expr::Call { .. } | Expr::Catch { .. }) { self.clear_expr_err(id); }
         let exp_in = self.unwrap_exp(expected);
         let before = self.diags.items.len();
-        let saved_tail = (ctx.in_inf_ret_tail, ctx.discard_tail);
+        let saved_tail = (ctx.in_inf_ret_tail, ctx.discard_tail, ctx.peer_tail);
         let disc = mode & (MODE_DISCARD | MODE_STMT);
+        let peer = if mode & (super::consts::MODE_CMP | MODE_PEER) != 0 { MODE_PEER } else { MODE_VAL };
         let block = matches!(e, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. } | Expr::Catch { .. });
-        if block { (ctx.in_inf_ret_tail, ctx.discard_tail) = (disc == 0, disc != 0); }
+        if block {
+            (ctx.in_inf_ret_tail, ctx.discard_tail) = (disc == 0, disc != 0);
+            ctx.peer_tail = !matches!(e, Expr::Catch { .. }) && (expected.is_none() || peer != 0);
+        }
         let ty = match e {
             Expr::Int(v) => self.check_literal(ctx, id, *v, false, exp_in, span),
             Expr::Float(_) => exp_in.filter(|&t| self.types.is_float(t)).unwrap_or(self.types.f64_),
@@ -40,7 +47,7 @@ impl Checker<'_> {
             }
             Expr::Unary { op, inner } => {
                 if *op == UnOp::Neg && let Some(t) = self.try_neg_untyped(arena, ctx, *inner, exp_in, mode, span) { t } else {
-                    let it = self.check_expr(arena, ctx, *inner, if *op == UnOp::Not { Some(self.types.bool_) } else { exp_in.or(expected) });
+                    let it = self.check_expr_inner(arena, ctx, *inner, if *op == UnOp::Not { Some(self.types.bool_) } else { exp_in.or(expected) }, peer);
                     if ctx.report && matches!(op, UnOp::Neg | UnOp::BitNot) && matches!(self.types.get(it), Ty::Ptr { .. }) {
                         self.diags.error("E116", span, "invalid unary operator on pointer type");
                     }
@@ -50,11 +57,11 @@ impl Checker<'_> {
                     if *op == UnOp::Not { self.types.bool_ } else { it }
                 }
             }
-            Expr::Binary { op, lhs, rhs } => self.check_binary(arena, ctx, *op, *lhs, *rhs, exp_in, span),
+            Expr::Binary { op, lhs, rhs } => self.check_binary(arena, ctx, *op, *lhs, *rhs, exp_in, span, peer),
             Expr::ChainedCmp { vals, .. } => self.check_comparisons(arena, ctx, vals.iter().copied(), false),
             Expr::InList { val, items } => self.check_comparisons(arena, ctx, std::iter::once(*val).chain(items.iter().copied()), true),
             Expr::Field { base, name } => self.check_field(arena, ctx, id, *base, name, (exp_in, mode)),
-            Expr::Call { .. } => self.check_call(arena, ctx, id, expected),
+            Expr::Call { .. } => self.check_call(arena, ctx, id, expected, peer == MODE_VAL),
             Expr::Index { base, idx, checked } => {
                 let bt = self.check_expr(arena, ctx, *base, None);
                 self.check_expr(arena, ctx, *idx, Some(self.types.u64_));
@@ -80,7 +87,9 @@ impl Checker<'_> {
                 else if bt == self.types.str_ { self.types.str_ } else {
                     let et = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt)).unwrap_or(self.types.u8_);
                     if exp_in == Some(self.types.str_) && et == self.types.u8_ { self.types.str_ } else {
-                        if ctx.report && !ctx.in_trust && !ctx.declares_mem && (self.const_arr_exprs.contains(base) || self.is_const_lvalue(arena, ctx, *base)) {
+                        // A read-only binding can still point to a mutable Vec or Buf.
+                        let mutable_view = vb.is_some() && matches!(self.types.get(bt), Ty::Ptr { is_const: false, .. });
+                        if !mutable_view && ctx.report && !ctx.in_trust && !ctx.declares_mem && (self.const_arr_exprs.contains(base) || self.is_const_lvalue(arena, ctx, *base)) {
                             self.diags.error("E114", span, "cannot slice immutable 'const' array into mutable slice");
                         }
                         self.types.slice(et)
@@ -115,7 +124,7 @@ impl Checker<'_> {
                 r
             }
             Expr::Try(inner) => {
-                let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | disc);
+                let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | disc | peer);
                 if ctx.in_defer && ctx.report && (self.expr_has_err[inner.0 as usize] || self.types.is_opt(it)) {
                     self.diags.error("E116", span, "'?' cannot exit a 'defer' block");
                 }
@@ -126,7 +135,7 @@ impl Checker<'_> {
                 else { it }
             }
             Expr::Catch { inner, arms, propagate } => {
-                let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | disc);
+                let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | disc | peer);
                 let mut rem = self.expr_err.get(inner).cloned().unwrap_or_default();
                 let mut has_ca = self.const_arr_exprs.contains(inner);
                 for arm in arms {
@@ -160,7 +169,7 @@ impl Checker<'_> {
                     rt
                 } else {
                     let lexp = expected.map(|t| if self.types.is_opt(t) { t } else { self.types.opt(t) });
-                    let lt = self.check_expr(arena, ctx, *lhs, lexp);
+                    let lt = self.check_expr_inner(arena, ctx, *lhs, lexp, peer);
                     let unwrapped = self.types.unwrap_opt(lt).unwrap_or(lt);
                     let rt = self.check_expr(arena, ctx, *rhs, Some(unwrapped));
                     self.check_compat_expr(arena, ctx, *rhs, rt, unwrapped, arena.get_expr(*rhs).1);
@@ -188,7 +197,7 @@ impl Checker<'_> {
             Expr::GenericRef { base, type_args } => self.check_generic_ref(arena, ctx, id, *base, type_args, as_callee),
             Expr::Lambda { params, body } => self.check_lambda(arena, ctx, id, params, body, expected),
         };
-        if block { (ctx.in_inf_ret_tail, ctx.discard_tail) = saved_tail; }
+        if block { (ctx.in_inf_ret_tail, ctx.discard_tail, ctx.peer_tail) = saved_tail; }
         if block && ctx.report && disc == 0 && self.diags.items.len() == before { self.check_value_block(arena, id, ty); }
         self.expr_ty[id.0 as usize] = ty;
         if matches!(self.types.get(ty), Ty::Array { .. }) && self.is_const_lvalue(arena, ctx, id) { self.const_arr_exprs.insert(id); }
@@ -422,7 +431,8 @@ impl Checker<'_> {
         let mut et = elem_exp.unwrap_or(ft);
         if let Some(exp) = elem_exp { self.check_compat_expr(arena, ctx, first, ft, exp, arena.get_expr(first).1); }
         for &el in &elems[1..] {
-            let t = self.check_expr(arena, ctx, el, Some(et));
+            let mode = if elem_exp.is_none() { MODE_PEER } else { MODE_VAL };
+            let t = self.check_expr_inner(arena, ctx, el, Some(et), mode);
             if elem_exp.is_none() && self.types.can_widen(et, t) { et = t; }
             else { self.check_compat_expr(arena, ctx, el, t, et, arena.get_expr(el).1); }
         }

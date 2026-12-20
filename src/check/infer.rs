@@ -217,7 +217,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    pub(super) fn infer_call_targs(&mut self, ctx: &mut FnCtx, tparams: &[String], params: &[Param], call: &CallSite<'_>, ret: Option<&TypeExpr>, preset: &mut FxMap<String, TyId>) -> Option<Vec<TyId>> {
+    pub(super) fn infer_call_targs(&mut self, ctx: &mut FnCtx, tparams: &[String], (module, params): (usize, &[Param]), call: &CallSite<'_>, ret: Option<&TypeExpr>, preset: &mut FxMap<String, TyId>) -> Option<Vec<TyId>> {
         if !call.type_args.is_empty() {
             return Some(call.type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, call.span)).collect());
         }
@@ -236,7 +236,7 @@ impl Checker<'_> {
         }
         if has_lam && !pending {
             let inp = InferInput { arena: call.arena, tparams, params, args: call.args, arg_tys: &arg_tys, ret_exp: ret.zip(call.expected) };
-            self.infer_type_args(&inp, preset);
+            self.infer_type_args(ctx, &inp, preset, call.literal_hint);
             for (i, a) in call.args.iter().enumerate() {
                 if !matches!(call.arena.get_expr(a.value).0, Expr::Lambda { .. }) { continue; }
                 let pidx = a.name.as_ref().and_then(|an| params.iter().position(|p| p.name == *an)).unwrap_or(i);
@@ -259,8 +259,50 @@ impl Checker<'_> {
             return None;
         }
         let inp = InferInput { arena: call.arena, tparams, params, args: call.args, arg_tys: &arg_tys, ret_exp: ret.zip(call.expected) };
-        self.infer_type_args(&inp, preset);
-        Some(tparams.iter().map(|tp| preset.get(tp).copied().unwrap_or(self.types.u64_)).collect())
+        self.infer_type_args(ctx, &inp, preset, call.literal_hint);
+        Some(tparams.iter().map(|tp| {
+            preset.get(tp).copied().unwrap_or_else(|| self.slot_default(&inp, module, tp))
+        }).collect())
+    }
+
+    // Never visit another call or default while inferring a template.
+    fn default_atom(&self, arena: &Arena, module: usize, id: ExprId) -> Option<TyId> {
+        let (mi, n) = match arena.get_expr(id).0 {
+            Expr::Str(_) => return Some(self.types.str_),
+            Expr::Bool(_) => return Some(self.types.bool_),
+            Expr::Float(_) => return Some(self.types.f64_),
+            Expr::Unary { op: UnOp::Neg, inner } => return match arena.get_expr(*inner).0 {
+                Expr::Int(v) if *v != 0 => Some(self.types.i64_),
+                Expr::Float(_) => Some(self.types.f64_),
+                _ => None,
+            },
+            Expr::Ident(n) if self.has_value(module, n) => (module, n),
+            Expr::Ident(n) => (self.find_imported_mod_ro(module, n, Self::has_value).ok()??, n),
+            // Type properties and .len can shadow a module with the same name.
+            Expr::Field { base, name } if name != "len" && !super::reflect::is_any_type_prop(name) => {
+                let Expr::Ident(m) = arena.get_expr(*base).0 else { return None };
+                (self.lookup_module(module, m)?, name)
+            }
+            _ => return None,
+        };
+        let &(ty, _, private) = self.consts[mi].get(n)?;
+        if private && mi != module || self.types.can_widen(ty, self.types.u64_) { return None; }
+        // Preserve the historical uint fallback for nonnegative untyped values, including -0.
+        (!self.const_untyped[mi].get(n).is_some_and(|v| v.fits(64, false))).then_some(ty)
+    }
+
+    // An omitted argument is a last resort, after the caller and its result.
+    fn slot_default(&self, inp: &InferInput<'_>, module: usize, name: &str) -> TyId {
+        if inp.args.len() >= inp.params.len() { return self.types.u64_; }
+        for (i, p) in inp.params.iter().enumerate() {
+            let Some(id) = p.default else { continue };
+            let mut ty = &p.ty;
+            while let TypeExpr::Opt(inner) = ty { ty = inner; }
+            if !matches!(ty, TypeExpr::Named(n) if n == name) { continue; }
+            if inp.args.iter().enumerate().any(|(j, a)| a.name.as_ref().map_or(i == j, |k| k == &p.name)) { continue; }
+            if let Some(t) = self.default_atom(inp.arena, module, id) { return t; }
+        }
+        self.types.u64_
     }
 
     // Unresolved results are provisionally void. Preserve that marker through
@@ -297,16 +339,56 @@ impl Checker<'_> {
         }
     }
 
-    fn infer_type_args(&self, inp: &InferInput<'_>, out: &mut FxMap<String, TyId>) {
-        for want_lit in [false, true] {
+    fn infer_type_args(&self, ctx: &FnCtx, inp: &InferInput<'_>, out: &mut FxMap<String, TyId>, literal_hint: bool) {
+        let context = literal_hint && inp.ret_exp.is_some();
+        let mut delayed = false;
+        for literals in [false, true] {
+            if literals && !delayed { break; }
             for (i, (a, &at)) in inp.args.iter().zip(inp.arg_tys).enumerate() {
-                let is_lit = matches!(inp.arena.get_expr(a.value).0, Expr::Int(_) | Expr::Float(_) | Expr::None);
-                if is_lit != want_lit { continue; }
+                let expr = inp.arena.get_expr(a.value).0;
+                let lit = matches!(expr, Expr::Int(_) | Expr::Float(_) | Expr::None);
+                if lit && !literals { delayed = true; continue; }
+                let alias = context && matches!(expr, Expr::Ident(_) | Expr::Field { .. } | Expr::Unary { op: UnOp::Neg, .. })
+                    && self.rank(inp.arena, ctx, a.value) != super::numeric::Rank::Fixed;
+                if literals && !lit && !alias { continue; }
                 let pidx = a.name.as_ref().and_then(|an| inp.params.iter().position(|p| p.name == *an)).unwrap_or(i);
-                if let Some(p) = inp.params.get(pidx) { self.match_type_expr(inp.tparams, &p.ty, at, out); }
+                let Some(p) = inp.params.get(pidx) else { continue };
+                if context && (lit || alias) && self.infer_literal(inp, &p.ty, at, out, literals) {
+                    delayed = true;
+                } else if lit == literals {
+                    self.match_type_expr(inp.tparams, &p.ty, at, out);
+                }
             }
         }
         if let Some((rte, exp)) = inp.ret_exp { self.match_type_expr(inp.tparams, rte, exp, out); }
+    }
+
+    // Keep an already compatible default. Otherwise let typed arguments bind
+    // the slot before taking its destination as a hint for this literal.
+    fn infer_literal(&self, inp: &InferInput<'_>, pt: &TypeExpr, at: TyId, out: &mut FxMap<String, TyId>, apply: bool) -> bool {
+        let Some((mut ret, mut exp)) = inp.ret_exp else { return false };
+        let (pt, raw) = match (pt, self.types.get(at)) {
+            (TypeExpr::Opt(p), Ty::Opt(t)) => (p.as_ref(), *t),
+            _ => (pt, at),
+        };
+        let TypeExpr::Named(name) = pt else { return false };
+        if out.contains_key(name) || !inp.tparams.contains(name) { return false; }
+        while let (TypeExpr::Opt(r), Ty::Opt(t)) = (ret, self.types.get(exp)) { ret = r; exp = *t; }
+        let hint = if let TypeExpr::Named(n) = ret {
+            if n != name || self.types.can_widen(raw, exp) { return false; }
+            if self.types.is_opt(at) { exp } else { self.types.unwrap_opts(exp) }
+        } else {
+            let mut hints = FxMap::default();
+            self.match_type_expr(inp.tparams, ret, self.types.unwrap_opts(exp), &mut hints);
+            let Some(&t) = hints.get(name) else { return false };
+            t
+        };
+        let inner = self.types.unwrap_opts(hint);
+        let fits = if self.types.is_opt(at) { !self.types.is_opt(raw) || self.types.is_opt(hint) }
+            else { self.types.is_float(inner) || (self.types.is_int(inner) && self.types.is_int(raw)) };
+        if !fits || hint == raw || hint == self.types.void || hint == self.types.error { return false; }
+        if apply { out.insert(name.clone(), hint); }
+        true
     }
 
     fn match_type_expr(&self, tparams: &[String], pat: &TypeExpr, actual: TyId, out: &mut FxMap<String, TyId>) {

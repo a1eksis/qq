@@ -45,6 +45,35 @@ CASES = [
     _check("comparison", "const K=127\nf(x i8) bool: K==x && x==K"),
     _check("arithmetic", "const K=1\nf(x i8) i8: K+x\ng(x i8) i8: x+K"),
     _check("peer", "f() byte: palette.MAX", extra_files=(("palette.qq", "const MAX=255\n"),)),
+    Case(
+        "generic_default_context", "arith", "run", "pass",
+        """import helper
+const K uint=9
+const SMALL byte=7
+label<T>(x T=helper.LABEL) T:x
+flag<T>(x T=true) T:x
+ratio<T>(x T=1.5) T:x
+width<T>(x T=SMALL) uint:T.size
+main():
+ s=label()
+ b=flag()
+ f=ratio()
+ g f32=ratio()
+ n=helper.signed(mark=1)
+ i i8=helper.signed()
+ w=width()
+ v=late()
+ assert(s=="qq" && b && f==1.5 && g==1.5)
+ assert(n== -3 && i== -3 && w==8 && width<byte>()==1 && v==1)
+late():1
+""", extra_files=(("helper.qq", """const LABEL="qq"
+const K=-3
+signed<T>(x T=K,mark uint=0) T:x
+"""),), profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _check("generic_default_explicit", "pick<T>(n T=-1) T:n\nf() uint:pick<uint>()", "err:E116"),
+    _check("generic_default_arg", "pick<T>(a T=-1,b T=7) T:a\nf(n uint) uint:pick(b=n)", "err:E116"),
+    _check("generic_default_bound", "pick<T>(n T=-129) T:n\nf() i8:pick()", "err:E116"),
     _check("peer_typed", "f() byte: palette.K", "err:E116", extra_files=(("palette.qq", "const K uint=1\n"),)),
     *[_check(name + "_above", "const K=256\n" + code, "err:E116") for name, code in (
         ("local", "f():\n x byte=K"),
@@ -115,4 +144,57 @@ main() uses div:
  assert((high(x) ?? 0)==128 && mid(x as word)==18 && rem(x)==255)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    Case(
+        "generic_literal_context", "arith", "run", "pass",
+        """const K=7
+const ALL=18446744073709551615
+struct Box<T>: n T
+id<T>(x T) T:x
+first<T>(x,y T) T:x
+wrap<T>(x T) ?T:x
+box<T>(x T) Box<T>:Box<T>{n=x}
+width<T>(x T) T:sizeof(T) as T
+size<T>(x T) uint:sizeof(T)
+take(x byte) byte:x
+low() byte:id(256)&255
+branch(b byte,c bool) uint { r=if c:b else:id(256); r }
+matcharm(b byte,c bool) uint { r=match c {true:b,false:id(256)}; r }
+main():
+ b byte=id(9)
+ i i8=id(-128)
+ f f32=id(16777216)
+ g f32=id(1.5)
+ c byte=first(x=K,y=b)
+ n i8=first(-1,i)
+ opt ?byte=wrap(2)
+ absent ?byte=id(none)
+ rec Box<byte> =box(3)
+ assert(b==9 && i== -128 && c==7 && n== -1)
+ assert(f==16777216 && g==1.5)
+ assert((opt ?? 0)==2 && absent==none && rec.n==3)
+ assert(b+take(id(7))==16)
+ assert(b<id(256) && b+id(256)==265 && b+(id(256)+1)==266)
+ assert(b>width(0) && 0<b<id(256) && b in (id(256),9))
+ nested ? ?uint=id(none)
+ if inner=nested { assert(inner==none) } else: assert(false)
+ v=first(K,b)
+ a=[b,id(256)]
+ assert(size(v)==8 && size(first(-1,i))==8 && first(ALL,b)==ALL)
+ assert(a[1]==256 && size(a[0])==8)
+ assert(branch(b,false)==256 && matcharm(b,false)==256)
+ assert(low()==0 && take(width(7)&255)==8)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[_check("generic_"+name, "id<T>(x T) T:x\nfirst<T>(x,y T) T:x\n"+code, "err:E116") for name, code in (
+        ("typed", "const K uint=7\nf() byte:id(K)"),
+        ("value", "f(x uint) byte:id(x)"),
+        ("cast", "f() byte:id(7 as uint)"),
+        ("wide", "f(x uint) byte:first(1,x)"),
+        ("wide_alias", "const K=7\nf(x uint) byte:first(K,x)"),
+        ("overflow", "f() byte:id(256)"),
+        ("unsigned", "f() byte:id(-1)"),
+        ("negative", "f() i8:id(-129)"),
+        ("precision", "f() f32:id(16777217)"),
+        ("explicit", "f() byte:id<uint>(7)"),
+    )],
 ]

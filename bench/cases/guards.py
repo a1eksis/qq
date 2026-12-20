@@ -4,6 +4,119 @@ deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
 deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
     Case(
+        "method_receiver_write", "cap", "check", "err:E114",
+        """struct Row: n uint
+invoke(cb Fn() void): cb()
+Row.change(q *Row) uses mem:
+ self=q
+ self++
+ invoke(|| { self=q })
+ invoke(|| { invoke(|| { self=self }) })
+""", min_count=4, selfhost_strict=True,
+        must_contain=("cannot assign to method receiver 'self'",
+                      "cannot assign to immutable captured variable 'self'"),
+    ),
+    Case(
+        "method_receiver_borrow", "cap", "check", "err:E116",
+        """struct Row: n uint
+invoke(cb Fn() void): cb()
+change(p **Row,q *Row): *p=q
+pair(p *Row) (*Row,uint): (p,1)
+Row.check(q *Row):
+ change(&self,q)
+ self,_=pair(q)
+ invoke(|| { self,_=pair(q) })
+""", min_count=3, selfhost_strict=True,
+        must_contain=("got 'const **Row'", "cannot assign to immutable binding 'self'"),
+    ),
+    Case(
+        "method_receiver_pointee", "cap", "run", "pass",
+        """struct Row: n uint
+invoke(cb Fn() void): cb()
+inc(p *Row): p.n++
+read(p const **Row) uint: (*p).n
+Row.bump():
+ *self=Row{1}
+ n++
+ self.n++
+ inc(self)
+ invoke(|| { self.n++ })
+ assert(read(&self)==5)
+main():
+ r=Row{}
+ r.bump()
+ assert(r.n==5)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "loop_binding_write", "cap", "check", "err:E114",
+        """struct Row: n uint
+invoke(cb Fn() void): cb()
+Row.check(): for self..2 { invoke(|| { self++ }) }
+f(rows []Row):
+ for i,row in rows:
+  i+=1
+  row.n++
+  invoke(|| { i=3 })
+ for j..4: j=0
+ vals=[0,1]
+ for x in vals inv x<2 { x++; continue }
+""", min_count=6, selfhost_strict=True,
+        must_contain=("cannot assign to immutable captured variable 'self'",
+                      "cannot assign to loop variable 'x'",
+                      "cannot assign to immutable captured variable 'i'",
+                      "cannot mutate through 'const' pointer or immutable target"),
+    ),
+    Case(
+        "loop_binding_receiver", "cap", "run", "pass",
+        """struct Row: n uint
+value(cb Fn() uint) uint: cb()
+invoke(cb Fn() void): cb()
+Row.check():
+ for self..2: assert(value(|| self)==self)
+ assert(value(|| self.n)==8)
+ self uint=3
+ invoke(|| { self++ })
+ assert(value(|| self)==4)
+Row.change(other *Row):
+ self *Row=other
+ self.n=3
+ n=4
+main():
+ row=Row{8}
+ row.check()
+ assert(row.n==8)
+ other=Row{}
+ row.change(&other)
+ assert(row.n==4 && other.n==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "loop_binding_borrow", "cap", "check", "err:E116",
+        """write(p *uint): *p=2
+pair() (uint,uint): (1,2)
+f():
+ for i..2 { write(&i); i,_=pair() }
+""", min_count=2, selfhost_strict=True,
+    ),
+    Case(
+        "loop_binding_copy", "cap", "check", "pass",
+        """write(p *uint): *p=2
+read(p const *uint) uint: *p
+f(i uint,p *uint):
+ vals=[i]
+ for i,x in vals:
+  tmp=x
+  write(&tmp)
+  _=read(&i)
+  if true { i uint=1; i++ }
+  x uint=x
+  write(&x)
+ for q in [p]: *q=1
+ i++
+""", selfhost_strict=True,
+    ),
+    Case(
         "c7_trust_arena_ok", "temporal", "check", "pass",
         """struct P: buf *byte, used uint
 pnew() P uses alloc: trust { P{buf=alloc(32) used=0} }

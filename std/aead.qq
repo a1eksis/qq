@@ -6,45 +6,13 @@
 import std/crypto
 
 const KEY_BYTES = 32; const NONCE_BYTES = 12; const XNONCE_BYTES = 24; const TAG_BYTES = 16
+const MAX_MSG_BYTES uint = 0x3f_ffff_ffc0
 const _C0 word = 0x61707865; const _C1 word = 0x3320646e; const _C2 word = 0x79622d32; const _C3 word = 0x6b206574
 
-_u32_le(s str,o uint) word:
- if o+4>s.len: return 0
- b=s[o..o+4]
- if b.len<4: return 0
- (b[0] as word)|((b[1] as word)<<8)|((b[2] as word)<<16)|((b[3] as word)<<24)
-
-_put32_le(out []byte,o uint,v word):
- if o+4>out.len: return
- b=out[o..o+4]
- if b.len<4: return
- b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte
-
-_u64_le(s str,o uint) uint:
- if o+8>s.len: return 0
- b=s[o..o+8]
- if b.len<8: return 0
- (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56)
-
-_put64_le(out []byte,o,v uint):
- if o+8>out.len: return
- b=out[o..o+8]
- if b.len<8: return
- b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte
- b[4]=(v>>32) as byte; b[5]=(v>>40) as byte; b[6]=(v>>48) as byte; b[7]=(v>>56) as byte
-
-_xor16(sb str,db []byte,o uint,v0,v1,v2,v3 word):
- if o+16>sb.len||o+16>db.len: return
- s=sb[o..o+16]; d=db[o..o+16]
- if s.len<16||d.len<16: return
- w=v0^((s[0] as word)|((s[1] as word)<<8)|((s[2] as word)<<16)|((s[3] as word)<<24))
- d[0]=w as byte; d[1]=(w>>8) as byte; d[2]=(w>>16) as byte; d[3]=(w>>24) as byte
- w=v1^((s[4] as word)|((s[5] as word)<<8)|((s[6] as word)<<16)|((s[7] as word)<<24))
- d[4]=w as byte; d[5]=(w>>8) as byte; d[6]=(w>>16) as byte; d[7]=(w>>24) as byte
- w=v2^((s[8] as word)|((s[9] as word)<<8)|((s[10] as word)<<16)|((s[11] as word)<<24))
- d[8]=w as byte; d[9]=(w>>8) as byte; d[10]=(w>>16) as byte; d[11]=(w>>24) as byte
- w=v3^((s[12] as word)|((s[13] as word)<<8)|((s[14] as word)<<16)|((s[15] as word)<<24))
- d[12]=w as byte; d[13]=(w>>8) as byte; d[14]=(w>>16) as byte; d[15]=(w>>24) as byte
+_u32_le(s str,o uint) word { if o+4>s.len { return 0 }; b=s[o..o+4]; if b.len<4 { return 0 }; (b[0] as word)|((b[1] as word)<<8)|((b[2] as word)<<16)|((b[3] as word)<<24) }
+_put32_le(out []byte,o uint,v word) { if o+4>out.len { return }; b=out[o..o+4]; if b.len<4 { return }; b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte }
+_u64_le(s str,o uint) uint { if o+8>s.len { return 0 }; b=s[o..o+8]; if b.len<8 { return 0 }; (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56) }
+_put64_le(out []byte,o,v uint) { if o+8>out.len { return }; b=out[o..o+8]; if b.len<8 { return }; b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte; b[4]=(v>>32) as byte; b[5]=(v>>40) as byte; b[6]=(v>>48) as byte; b[7]=(v>>56) as byte }
 
 // 20-round ChaCha20 core permutation operating in-place on 16 register-resident `word`s.
 _chacha20_rounds(st *word[16]):
@@ -79,11 +47,8 @@ _chacha20_init(init *word[16],key,nonce str,counter word):
  for k..8: (*init)[4+k]=_u32_le(key,k<<2)
  (*init)[12]=counter
  (*init)[13]=_u32_le(nonce,0); (*init)[14]=_u32_le(nonce,4); (*init)[15]=_u32_le(nonce,8)
-
 // Radix-2^64 Poly1305 state (`p = 2^130 - 5`, invariant `h2 <= 4`, `r0,r1 < 2^60`, `r1s = 5*(r1/4) < 2^61`).
-struct _Poly:
- r0,r1,r1s,s0,s1,h0,h1,h2 uint
-
+struct _Poly: r0,r1,r1s,s0,s1,h0,h1,h2 uint
 _poly_init(key32 str) _Poly:
  r0=_u64_le(key32,0)&0x0fff_fffc_0fff_ffff
  r1=_u64_le(key32,8)&0x0fff_fffc_0fff_fffc
@@ -130,11 +95,12 @@ _poly_blocks(st *_Poly,data str) uint:
 
 _poly_pad16(st *_Poly,data str):
  off=_poly_blocks(st,data)
- rem=data.len-off
- if rem>0:
-  tmp byte[16]
-  for j..rem: tmp[j]=data[off+j]
-  _poly_step(st,_u64_le(tmp[..] as str,0),_u64_le(tmp[..] as str,8),1)
+ if off<data.len:
+  src=data[off..]
+  if src.len<16:
+   tmp byte[16]
+   for j..src.len: tmp[j]=src[j]
+   _poly_step(st,_u64_le(tmp[..] as str,0),_u64_le(tmp[..] as str,8),1)
 
 _poly_finish(st *_Poly,tag []byte):
  h0=st.h0; h1=st.h1; h2=st.h2
@@ -155,20 +121,17 @@ _chacha20_xor_4x(key,nonce str,counter word,src str,dst []byte,do_poly bool,st *
  k0=_u32_le(key,0); k1=_u32_le(key,4); k2=_u32_le(key,8); k3=_u32_le(key,12)
  k4=_u32_le(key,16); k5=_u32_le(key,20); k6=_u32_le(key,24); k7=_u32_le(key,28)
  n0=_u32_le(nonce,0); n1=_u32_le(nonce,4); n2=_u32_le(nonce,8)
- ctr=counter
- x0 word[4]; x1 word[4]; x2 word[4]; x3 word[4]
- x4 word[4]; x5 word[4]; x6 word[4]; x7 word[4]
- x8 word[4]; x9 word[4]; x10 word[4]; x11 word[4]
- x12 word[4]; x13 word[4]; x14 word[4]; x15 word[4]
- i=0; n=src.len
- while n-i>=256:
+ x0 word[4]; x1 word[4]; x2 word[4]; x3 word[4]; x4 word[4]; x5 word[4]; x6 word[4]; x7 word[4]
+ x8 word[4]; x9 word[4]; x10 word[4]; x11 word[4]; x12 word[4]; x13 word[4]; x14 word[4]; x15 word[4]
+ i=0
+ while src.len-i>=256:
   sb=src[i..i+256]; db=dst[i..i+256]
   if sb.len<256||db.len<256: break
   for l..4:
    x0[l]=_C0; x1[l]=_C1; x2[l]=_C2; x3[l]=_C3
    x4[l]=k0; x5[l]=k1; x6[l]=k2; x7[l]=k3
    x8[l]=k4; x9[l]=k5; x10[l]=k6; x11[l]=k7
-   x12[l]=ctr+(l as word); x13[l]=n0; x14[l]=n1; x15[l]=n2
+   x12[l]=counter+(l as word); x13[l]=n0; x14[l]=n1; x15[l]=n2
   for _r..10:
    for l..4:
     a0=x0[l]+x4[l]; a1=x1[l]+x5[l]; a2=x2[l]+x6[l]; a3=x3[l]+x7[l]
@@ -198,20 +161,35 @@ _chacha20_xor_4x(key,nonce str,counter word,src str,dst []byte,do_poly bool,st *
     x0[l]=a0; x1[l]=a1; x2[l]=a2; x3[l]=a3; x4[l]=b0; x5[l]=b1; x6[l]=b2; x7[l]=b3
     x8[l]=c0; x9[l]=c1; x10[l]=c2; x11[l]=c3; x12[l]=d0; x13[l]=d1; x14[l]=d2; x15[l]=d3
   for l..4:
-   x0[l]+=_C0; x1[l]+=_C1; x2[l]+=_C2; x3[l]+=_C3
-   x4[l]+=k0; x5[l]+=k1; x6[l]+=k2; x7[l]+=k3
-   x8[l]+=k4; x9[l]+=k5; x10[l]+=k6; x11[l]+=k7
-   x12[l]+=ctr+(l as word); x13[l]+=n0; x14[l]+=n1; x15[l]+=n2
-  _xor16(sb,db,0,x0[0],x1[0],x2[0],x3[0]); _xor16(sb,db,16,x4[0],x5[0],x6[0],x7[0])
-  _xor16(sb,db,32,x8[0],x9[0],x10[0],x11[0]); _xor16(sb,db,48,x12[0],x13[0],x14[0],x15[0])
-  _xor16(sb,db,64,x0[1],x1[1],x2[1],x3[1]); _xor16(sb,db,80,x4[1],x5[1],x6[1],x7[1])
-  _xor16(sb,db,96,x8[1],x9[1],x10[1],x11[1]); _xor16(sb,db,112,x12[1],x13[1],x14[1],x15[1])
-  _xor16(sb,db,128,x0[2],x1[2],x2[2],x3[2]); _xor16(sb,db,144,x4[2],x5[2],x6[2],x7[2])
-  _xor16(sb,db,160,x8[2],x9[2],x10[2],x11[2]); _xor16(sb,db,176,x12[2],x13[2],x14[2],x15[2])
-  _xor16(sb,db,192,x0[3],x1[3],x2[3],x3[3]); _xor16(sb,db,208,x4[3],x5[3],x6[3],x7[3])
-  _xor16(sb,db,224,x8[3],x9[3],x10[3],x11[3]); _xor16(sb,db,240,x12[3],x13[3],x14[3],x15[3])
+   x0[l]+=_C0; x1[l]+=_C1; x2[l]+=_C2; x3[l]+=_C3; x4[l]+=k0; x5[l]+=k1; x6[l]+=k2; x7[l]+=k3
+   x8[l]+=k4; x9[l]+=k5; x10[l]+=k6; x11[l]+=k7; x12[l]+=counter+(l as word); x13[l]+=n0; x14[l]+=n1; x15[l]+=n2
+  p=0; w word=0
+  for l..4:
+   p=l*64
+   w=x0[l]^((sb[p] as word)|((sb[p+1] as word)<<8)|((sb[p+2] as word)<<16)|((sb[p+3] as word)<<24)); db[p]=w as byte; db[p+1]=(w>>8) as byte; db[p+2]=(w>>16) as byte; db[p+3]=w>>24
+   w=x1[l]^((sb[p+4] as word)|((sb[p+5] as word)<<8)|((sb[p+6] as word)<<16)|((sb[p+7] as word)<<24)); db[p+4]=w as byte; db[p+5]=(w>>8) as byte; db[p+6]=(w>>16) as byte; db[p+7]=w>>24
+   w=x2[l]^((sb[p+8] as word)|((sb[p+9] as word)<<8)|((sb[p+10] as word)<<16)|((sb[p+11] as word)<<24)); db[p+8]=w as byte; db[p+9]=(w>>8) as byte; db[p+10]=(w>>16) as byte; db[p+11]=w>>24
+   w=x3[l]^((sb[p+12] as word)|((sb[p+13] as word)<<8)|((sb[p+14] as word)<<16)|((sb[p+15] as word)<<24)); db[p+12]=w as byte; db[p+13]=(w>>8) as byte; db[p+14]=(w>>16) as byte; db[p+15]=w>>24
+  for l..4:
+   p=l*64
+   w=x4[l]^((sb[p+16] as word)|((sb[p+17] as word)<<8)|((sb[p+18] as word)<<16)|((sb[p+19] as word)<<24)); db[p+16]=w as byte; db[p+17]=(w>>8) as byte; db[p+18]=(w>>16) as byte; db[p+19]=w>>24
+   w=x5[l]^((sb[p+20] as word)|((sb[p+21] as word)<<8)|((sb[p+22] as word)<<16)|((sb[p+23] as word)<<24)); db[p+20]=w as byte; db[p+21]=(w>>8) as byte; db[p+22]=(w>>16) as byte; db[p+23]=w>>24
+   w=x6[l]^((sb[p+24] as word)|((sb[p+25] as word)<<8)|((sb[p+26] as word)<<16)|((sb[p+27] as word)<<24)); db[p+24]=w as byte; db[p+25]=(w>>8) as byte; db[p+26]=(w>>16) as byte; db[p+27]=w>>24
+   w=x7[l]^((sb[p+28] as word)|((sb[p+29] as word)<<8)|((sb[p+30] as word)<<16)|((sb[p+31] as word)<<24)); db[p+28]=w as byte; db[p+29]=(w>>8) as byte; db[p+30]=(w>>16) as byte; db[p+31]=w>>24
+  for l..4:
+   p=l*64
+   w=x8[l]^((sb[p+32] as word)|((sb[p+33] as word)<<8)|((sb[p+34] as word)<<16)|((sb[p+35] as word)<<24)); db[p+32]=w as byte; db[p+33]=(w>>8) as byte; db[p+34]=(w>>16) as byte; db[p+35]=w>>24
+   w=x9[l]^((sb[p+36] as word)|((sb[p+37] as word)<<8)|((sb[p+38] as word)<<16)|((sb[p+39] as word)<<24)); db[p+36]=w as byte; db[p+37]=(w>>8) as byte; db[p+38]=(w>>16) as byte; db[p+39]=w>>24
+   w=x10[l]^((sb[p+40] as word)|((sb[p+41] as word)<<8)|((sb[p+42] as word)<<16)|((sb[p+43] as word)<<24)); db[p+40]=w as byte; db[p+41]=(w>>8) as byte; db[p+42]=(w>>16) as byte; db[p+43]=w>>24
+   w=x11[l]^((sb[p+44] as word)|((sb[p+45] as word)<<8)|((sb[p+46] as word)<<16)|((sb[p+47] as word)<<24)); db[p+44]=w as byte; db[p+45]=(w>>8) as byte; db[p+46]=(w>>16) as byte; db[p+47]=w>>24
+  for l..4:
+   p=l*64
+   w=x12[l]^((sb[p+48] as word)|((sb[p+49] as word)<<8)|((sb[p+50] as word)<<16)|((sb[p+51] as word)<<24)); db[p+48]=w as byte; db[p+49]=(w>>8) as byte; db[p+50]=(w>>16) as byte; db[p+51]=w>>24
+   w=x13[l]^((sb[p+52] as word)|((sb[p+53] as word)<<8)|((sb[p+54] as word)<<16)|((sb[p+55] as word)<<24)); db[p+52]=w as byte; db[p+53]=(w>>8) as byte; db[p+54]=(w>>16) as byte; db[p+55]=w>>24
+   w=x14[l]^((sb[p+56] as word)|((sb[p+57] as word)<<8)|((sb[p+58] as word)<<16)|((sb[p+59] as word)<<24)); db[p+56]=w as byte; db[p+57]=(w>>8) as byte; db[p+58]=(w>>16) as byte; db[p+59]=w>>24
+   w=x15[l]^((sb[p+60] as word)|((sb[p+61] as word)<<8)|((sb[p+62] as word)<<16)|((sb[p+63] as word)<<24)); db[p+60]=w as byte; db[p+61]=(w>>8) as byte; db[p+62]=(w>>16) as byte; db[p+63]=w>>24
   if do_poly: _=_poly_blocks(st,db as str)
-  ctr+=4; i+=256
+  counter+=4; i+=256
  i
 
 _chacha20_xor_tail(key,nonce str,counter word,src str,dst []byte):
@@ -233,22 +211,25 @@ _chacha20_xor_tail(key,nonce str,counter word,src str,dst []byte):
   _chacha20_rounds(&blk)
   ks byte[64]
   for j..16: _put32_le(ks[..],j<<2,blk[j]+init[j])
-  rem=n-i
-  for j..rem: dst[i+j]=src[i+j]^ks[j]
+  sb=src[i..n]; db=dst[i..n]
+  if sb.len<64&&db.len==sb.len:
+   for j..sb.len: db[j]=sb[j]^ks[j]
 
 /// RFC 8439 §2.4 ChaCha20 stream cipher XOR with read-only `str` inputs (`dst = src ^ keystream`).
 chacha20_xor_str(key,nonce str,counter word,src str,dst []byte)!badlen:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||src.len!=dst.len: fail badlen
+ if src.len>0&&((src.len-1)>>6)>0xffff_ffff-(counter as uint): fail badlen
  dummy=_Poly{}
  off=_chacha20_xor_4x(key,nonce,counter,src,dst,false,&dummy)
  if off<src.len: _chacha20_xor_tail(key,nonce,counter+((off>>6) as word),src[off..],dst[off..])
 
 /// RFC 8439 §2.4 ChaCha20 stream cipher XOR (`dst = src ^ keystream`).
-chacha20_xor(key []byte,nonce []byte,counter word,src []byte,dst []byte)!badlen: chacha20_xor_str(key as str,nonce as str,counter,src as str,dst)?
+chacha20_xor(key,nonce []byte,counter word,src,dst []byte)!badlen: chacha20_xor_str(key as str,nonce as str,counter,src as str,dst)?
 
 /// RFC 8439 §2.4 ChaCha20 stream cipher XOR in place (`buf ^= keystream`).
-chacha20_xor_inplace(key []byte,nonce []byte,counter word,buf []byte)!badlen:
+chacha20_xor_inplace(key,nonce []byte,counter word,buf []byte)!badlen:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES: fail badlen
+ if buf.len>0&&((buf.len-1)>>6)>0xffff_ffff-(counter as uint): fail badlen
  init word[16]; blk word[16]
  _chacha20_init(&init,key as str,nonce as str,counter)
  i=0; n=buf.len
@@ -267,11 +248,12 @@ chacha20_xor_inplace(key []byte,nonce []byte,counter word,buf []byte)!badlen:
   _chacha20_rounds(&blk)
   ks byte[64]
   for j..16: _put32_le(ks[..],j<<2,blk[j]+init[j])
-  rem=n-i
-  for j..rem: buf[i+j]^=ks[j]
+  db=buf[i..n]
+  if db.len<64:
+   for j..db.len: db[j]^=ks[j]
 
 /// `draft-irtf-cfrg-xchacha` §2.2 HChaCha20 subkey derivation (32B key + 16B nonce -> 32B subkey).
-hchacha20(key []byte,nonce16 []byte,out []byte)!badlen:
+hchacha20(key,nonce16,out []byte)!badlen:
  if key.len!=KEY_BYTES||nonce16.len!=16||out.len!=KEY_BYTES: fail badlen
  st word[16]
  st[0]=_C0; st[1]=_C1; st[2]=_C2; st[3]=_C3
@@ -282,50 +264,61 @@ hchacha20(key []byte,nonce16 []byte,out []byte)!badlen:
  for k..4 { _put32_le(out,k<<2,st[k]); _put32_le(out,(4+k)<<2,st[12+k]) }
 
 /// RFC 8439 §2.5 Poly1305 one-time authenticator (`key32` = 32 B, `tag` = 16 B).
-poly1305_mac(key32 []byte,msg []byte,tag []byte)!badlen:
+poly1305_mac(key32,msg,tag []byte)!badlen:
  if key32.len!=KEY_BYTES||tag.len!=TAG_BYTES: fail badlen
  st=_poly_init(key32 as str)
  off=_poly_blocks(&st,msg as str)
- rem=msg.len-off
- if rem>0:
-  tmp byte[16]
-  for j..rem: tmp[j]=msg[off+j]
-  tmp[rem]=1
-  _poly_step(&st,_u64_le(tmp[..] as str,0),_u64_le(tmp[..] as str,8),0)
+ if off<msg.len:
+  src=msg[off..]
+  if src.len<16:
+   tmp byte[16]
+   for j..src.len: tmp[j]=src[j]
+   tmp[src.len]=1
+   _poly_step(&st,_u64_le(tmp[..] as str,0),_u64_le(tmp[..] as str,8),0)
  _poly_finish(&st,tag)
 
 _aead_otk(key,nonce str) _Poly:
- init word[16]; blk word[16]; otk byte[32]
+ init word[16]; blk word[16]
  _chacha20_init(&init,key,nonce,0)
  for j..16: blk[j]=init[j]
  _chacha20_rounds(&blk)
- for j..8: _put32_le(otk[..],j<<2,blk[j]+init[j])
- _poly_init(otk[..] as str)
+ r0=(((blk[0]+init[0]) as uint)|(((blk[1]+init[1]) as uint)<<32))&0x0fff_fffc_0fff_ffff
+ r1=(((blk[2]+init[2]) as uint)|(((blk[3]+init[3]) as uint)<<32))&0x0fff_fffc_0fff_fffc
+ s0=((blk[4]+init[4]) as uint)|(((blk[5]+init[5]) as uint)<<32)
+ s1=((blk[6]+init[6]) as uint)|(((blk[7]+init[7]) as uint)<<32)
+ _Poly{=r0 r1 r1s=r1+(r1>>2) s0 s1}
 
 _aead_tag(key,nonce,aad,ct str,tag []byte):
  st=_aead_otk(key,nonce); _poly_pad16(&st,aad); _poly_pad16(&st,ct)
  _poly_step(&st,aad.len,ct.len,1); _poly_finish(&st,tag)
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption of `pt0 || pt1` (read-only `str` inputs, zero-copy 4x SIMD).
-seal_parts(key,nonce,aad,pt0,pt1 str,ct []byte,tag []byte)!badlen:
- if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||pt0.len>ct.len||pt1.len!=ct.len-pt0.len||tag.len!=TAG_BYTES: fail badlen
+seal_parts(key,nonce,aad,pt0,pt1 str,ct,tag []byte)!badlen:
+ if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||pt0.len>ct.len||pt1.len!=ct.len-pt0.len||tag.len!=TAG_BYTES||ct.len>MAX_MSG_BYTES: fail badlen
  st=_aead_otk(key,nonce); _poly_pad16(&st,aad)
  poly_off=_chacha20_xor_4x(key,nonce,1,pt0,ct[..pt0.len],true,&st)
  off=poly_off; rem0=pt0.len-off
  if rem0+pt1.len>0:
   ctr=1+((off>>6) as word)
   if rem0+pt1.len<=256:
-   rb byte[256]
-   for i..rem0 { rb[i]=pt0[off+i] }; for i..pt1.len { rb[rem0+i]=pt1[i] }
-   _chacha20_xor_tail(key,nonce,ctr,rb[..rem0+pt1.len] as str,ct[off..])
+   rb byte[256]; s0=pt0[off..]
+   if s0.len==rem0&&s0.len<=256&&rem0+pt1.len<=256:
+    for i..s0.len { rb[i]=s0[i] }
+    rb1=rb[rem0..rem0+pt1.len]
+    if rb1.len==pt1.len: for i..pt1.len { rb1[i]=pt1[i] }
+    _chacha20_xor_tail(key,nonce,ctr,rb[..rem0+pt1.len] as str,ct[off..])
   else:
    full0=rem0&(~63)
    if full0>0 { _chacha20_xor_tail(key,nonce,ctr,pt0[off..off+full0],ct[off..off+full0]); off+=full0; ctr+=(full0>>6) as word; rem0-=full0 }
    p1=0
-   if rem0>0:
+   if rem0>0&&rem0<64:
     blk byte[64]; take=64-rem0; if take>pt1.len: take=pt1.len
-    for i..rem0 { blk[i]=pt0[off+i] }; for i..take { blk[rem0+i]=pt1[i] }
-    _chacha20_xor_tail(key,nonce,ctr,blk[..rem0+take] as str,ct[off..off+rem0+take])
+    s0=pt0[off..]; s1=pt1[..take]
+    if s0.len==rem0&&s1.len==take&&rem0+take<=64:
+     for i..rem0 { blk[i]=s0[i] }
+     b1=blk[rem0..rem0+take]
+     if b1.len==take: for i..take { b1[i]=s1[i] }
+     _chacha20_xor_tail(key,nonce,ctr,blk[..rem0+take] as str,ct[off..off+rem0+take])
     off+=rem0+take; p1=take; ctr+=1
    if p1<pt1.len:
     off1=_chacha20_xor_4x(key,nonce,ctr,pt1[p1..],ct[off..],false,&st)
@@ -334,63 +327,67 @@ seal_parts(key,nonce,aad,pt0,pt1 str,ct []byte,tag []byte)!badlen:
  _poly_step(&st,aad.len,ct.len,1); _poly_finish(&st,tag)
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption with read-only `str` inputs (no `E132` on sub-slices).
-seal_str(key,nonce,aad,pt str,ct []byte,tag []byte)!badlen: seal_parts(key,nonce,aad,pt,"",ct,tag)?
+seal_str(key,nonce,aad,pt str,ct,tag []byte)!badlen: seal_parts(key,nonce,aad,pt,"",ct,tag)?
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption (L1-fused 256B ChaCha20 + Poly1305).
-seal(key []byte,nonce []byte,aad []byte,pt []byte,ct []byte,tag []byte)!badlen: seal_parts(key as str,nonce as str,aad as str,pt as str,"",ct,tag)?
+seal(key,nonce,aad,pt,ct,tag []byte)!badlen: seal_parts(key as str,nonce as str,aad as str,pt as str,"",ct,tag)?
 
 /// Constant-time RFC 8439 §2.8 Poly1305 tag verification (read-only `str` inputs, zero decryption).
 verify_tag_str(key,nonce,aad,ct,tag str)!badlen|badtag:
- if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES: fail badlen
+ if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES||ct.len>MAX_MSG_BYTES: fail badlen
  calc byte[16]; _aead_tag(key,nonce,aad,ct,calc[..])
  if !crypto.ct_eq_str(calc[..] as str,tag): fail badtag
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD decryption with read-only `str` inputs (no `E132` on sub-slices).
 open_str(key,nonce,aad,ct,tag str,pt []byte)!badlen|badtag:
- if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||ct.len!=pt.len||tag.len!=TAG_BYTES: fail badlen
+ if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||ct.len!=pt.len||tag.len!=TAG_BYTES||ct.len>MAX_MSG_BYTES: fail badlen
  ok=true; verify_tag_str(key,nonce,aad,ct,tag) catch { badlen: fail badlen badtag: ok=false }
  if !ok { for i..pt.len { pt[i]=0 }; fail badtag }
  chacha20_xor_str(key,nonce,1,ct,pt)?
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD decryption with constant-time tag check (`crypto.ct_eq`).
-open(key []byte,nonce []byte,aad []byte,ct []byte,tag []byte,pt []byte)!badlen|badtag: open_str(key as str,nonce as str,aad as str,ct as str,tag as str,pt)?
+open(key,nonce,aad,ct,tag,pt []byte)!badlen|badtag: open_str(key as str,nonce as str,aad as str,ct as str,tag as str,pt)?
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD in-place encryption.
-seal_inplace(key []byte,nonce []byte,aad []byte,buf []byte,tag []byte)!badlen:
- if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES: fail badlen
+seal_inplace(key,nonce,aad,buf,tag []byte)!badlen:
+ if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES||buf.len>MAX_MSG_BYTES: fail badlen
  chacha20_xor_inplace(key,nonce,1,buf)?; _aead_tag(key as str,nonce as str,aad as str,buf as str,tag)
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD in-place decryption (wipes `buf` on `badtag`).
-open_inplace(key []byte,nonce []byte,aad []byte,buf []byte,tag []byte)!badlen|badtag:
- if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES: fail badlen
+open_inplace(key,nonce,aad,buf,tag []byte)!badlen|badtag:
+ if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES||buf.len>MAX_MSG_BYTES: fail badlen
  ok=true; verify_tag_str(key as str,nonce as str,aad as str,buf as str,tag as str) catch { badlen: fail badlen badtag: ok=false }
  if !ok { for i..buf.len { buf[i]=0 }; fail badtag }
  chacha20_xor_inplace(key,nonce,1,buf)?
 
 /// `draft-irtf-cfrg-xchacha` §2.3 XChaCha20-Poly1305 AEAD encryption (24-byte nonce).
-xseal(key []byte,nonce24 []byte,aad []byte,pt []byte,ct []byte,tag []byte)!badlen:
- if key.len!=KEY_BYTES||nonce24.len!=XNONCE_BYTES||pt.len!=ct.len||tag.len!=TAG_BYTES: fail badlen
+xseal(key,nonce24,aad,pt,ct,tag []byte)!badlen:
+ if key.len!=KEY_BYTES||nonce24.len!=XNONCE_BYTES||pt.len!=ct.len||tag.len!=TAG_BYTES||ct.len>MAX_MSG_BYTES: fail badlen
  sub byte[32]; sn byte[12]; hchacha20(key,nonce24[..16],sub[..])?
- for i..8 { sn[4+i]=nonce24[16+i] }; seal(sub[..],sn[..],aad,pt,ct,tag)?
+ for i..8 { sn[4+i]=nonce24[16+i] }
+ ok=true; seal(sub[..],sn[..],aad,pt,ct,tag) catch { badlen: ok=false }
+ for i..32 { sub[i]=0 }; for i..12 { sn[i]=0 }
+ if !ok: fail badlen
 
 /// `draft-irtf-cfrg-xchacha` §2.3 XChaCha20-Poly1305 AEAD decryption (24-byte nonce).
-xopen(key []byte,nonce24 []byte,aad []byte,ct []byte,tag []byte,pt []byte)!badlen|badtag:
- if key.len!=KEY_BYTES||nonce24.len!=XNONCE_BYTES||ct.len!=pt.len||tag.len!=TAG_BYTES: fail badlen
+xopen(key,nonce24,aad,ct,tag,pt []byte)!badlen|badtag:
+ if key.len!=KEY_BYTES||nonce24.len!=XNONCE_BYTES||ct.len!=pt.len||tag.len!=TAG_BYTES||ct.len>MAX_MSG_BYTES: fail badlen
  sub byte[32]; sn byte[12]; hchacha20(key,nonce24[..16],sub[..])?
- for i..8 { sn[4+i]=nonce24[16+i] }; open(sub[..],sn[..],aad,ct,tag,pt)?
+ for i..8 { sn[4+i]=nonce24[16+i] }
+ st=0; open(sub[..],sn[..],aad,ct,tag,pt) catch { badlen: st=1 badtag: st=2 }
+ for i..32 { sub[i]=0 }; for i..12 { sn[i]=0 }
+ if st==1: fail badlen
+ if st==2: fail badtag
 
 _from_hex(hx str,out []byte):
- for i..out.len:
-  h=hx[i*2]; l=hx[i*2+1]
-  hi=(if h>='a': h-'a'+10 else: h-'0') as uint
-  lo=(if l>='a': l-'a'+10 else: l-'0') as uint
-  out[i]=((hi<<4)|lo) as byte
+ if hx.len<out.len*2: return
+ for i..out.len { k=i*2; if k+1>=hx.len { break }; h=hx[k]; l=hx[k+1]; out[i]=((((if h>='a': h-'a'+10 else: h-'0') as uint)<<4)|((if l>='a': l-'a'+10 else: l-'0') as uint)) as byte }
 
 _hex_eq(b []byte,hx str) bool:
  if hx.len!=b.len*2: return false
  dig="0123456789abcdef"
  for i..b.len:
-  v=b[i] as uint
-  if hx[i*2]!=dig[v>>4]||hx[i*2+1]!=dig[v&15]: return false
+  v=b[i] as uint; k=i*2
+  if k+1>=hx.len||hx[k]!=dig[v>>4]||hx[k+1]!=dig[v&15]: return false
  true
 
 test "aead RFC 8439 ChaCha20, Poly1305, and Appendix A.1-A.4 vectors":
@@ -489,3 +486,12 @@ test "aead RFC 8439 §2.8.2, Appendix A.5, and XChaCha20-Poly1305 vectors":
   for i..330 { assert(sp_c[i]==c330[i]) }; for i..16 { assert(sp_t[i]==t5[i]) }
   open_str(km[..32] as str,km[32..44] as str,km[44..56] as str,sp_c[..] as str,sp_t[..] as str,sp_d[..]) catch { _: trap() }
   for i..330 { assert(sp_d[i]==m330[i]) }
+ // Empty plaintext + empty AAD, counter-overflow guard (0xffff_ffff: 64B ok, 65B fail), open_inplace badtag wipe.
+ e0 byte[0]; etag byte[16]; seal(k[..],n[..],e0[..],e0[..],e0[..],etag[..]) catch { _: trap() }
+ open(k[..],n[..],e0[..],e0[..],etag[..],e0[..]) catch { _: trap() }
+ b65 byte[65]; o65 byte[65]; chacha20_xor(k[..],n[..],0xffff_ffff,b65[..64],o65[..64]) catch { _: trap() }
+ ov1=false; chacha20_xor(k[..],n[..],0xffff_ffff,b65[..],o65[..]) !badlen: ov1=true
+ ov2=false; chacha20_xor_inplace(k[..],n[..],0xffff_ffff,b65[..]) !badlen: ov2=true
+ for i..64 { o65[i]=0x55 }; etag[0]^=1; ov3=false
+ open_inplace(k[..],n[..],e0[..],o65[..64],etag[..]) catch { badtag: ov3=true badlen: {} }
+ oz byte=0; for i..64 { oz|=o65[i] }; assert(ov1&&ov2&&ov3&&oz==0)

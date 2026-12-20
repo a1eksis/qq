@@ -3,25 +3,26 @@ use crate::span::Span;
 use crate::types::{Effects, ErrSet, FnId, TyId};
 
 use super::collect::Checker;
-use super::fx::{FnCtx, FxSet, NO_TY};
+use super::fx::{BindingKind, FnCtx, FxSet, NO_TY};
 use super::{ExprRes, FnSig};
+
+type Capture = (String, TyId, Option<usize>, BindingKind);
 
 struct CapScan<'a> {
     arena: &'a Arena,
     ctx: &'a FnCtx,
     locals: Vec<&'a str>,
     seen: FxSet<&'a str>,
-    out: Vec<(String, TyId, Option<usize>, bool)>,
+    out: Vec<Capture>,
 }
 
 impl<'a> CapScan<'a> {
     fn note_ident(&mut self, n: &'a str) -> bool {
         if self.locals.contains(&n) || self.seen.contains(n) { return true; }
-        if let Some(t) = self.ctx.lookup(n) {
-            let receiver = n == "self" && (self.ctx.recv.is_some() || self.ctx.recv_enum.is_some());
-            self.out.push((n.into(), t, None, receiver));
-        } else if let Some((ci, t, receiver)) = self.ctx.lookup_capture(n) {
-            self.out.push((n.into(), t, Some(ci), receiver));
+        if let Some(&(_, t, kind)) = self.ctx.local(n) {
+            self.out.push((n.into(), t, None, kind));
+        } else if let Some((ci, t, _)) = self.ctx.lookup_capture(n) {
+            self.out.push((n.into(), t, Some(ci), self.ctx.captures[ci].2));
         } else { return false; }
         self.seen.insert(n);
         true
@@ -45,7 +46,7 @@ impl<'a> Visit<'a> for CapScan<'a> {
 }
 
 impl Checker<'_> {
-    pub(super) fn find_lambda_captures(&self, arena: &Arena, ctx: &FnCtx, params: &[LambdaParam], body: &[StmtId]) -> Vec<(String, TyId, Option<usize>, bool)> {
+    pub(super) fn find_lambda_captures(&self, arena: &Arena, ctx: &FnCtx, params: &[LambdaParam], body: &[StmtId]) -> Vec<Capture> {
         let mut s = CapScan { arena, ctx, locals: Vec::new(), seen: FxSet::default(), out: Vec::new() };
         for lp in params { s.bind(&lp.name); }
         s.block(body);
@@ -56,9 +57,9 @@ impl Checker<'_> {
     pub(super) fn check_closure_lambda(
         &mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId,
         params: &[LambdaParam], ptys: Vec<TyId>, body: &[StmtId],
-        caps: Vec<(String, TyId, Option<usize>, bool)>, exp_ret: Option<TyId>, exp_eff: Option<Effects>, span: Span,
+        caps: Vec<Capture>, exp_ret: Option<TyId>, exp_eff: Option<Effects>, span: Span,
     ) -> TyId {
-        let fn_caps: Vec<(String, TyId, bool)> = caps.iter().map(|(n, t, _, s)| (n.clone(), *t, *s)).collect();
+        let fn_caps: Vec<_> = caps.iter().map(|(n, t, _, k)| (n.clone(), *t, *k)).collect();
         if ctx.in_probe {
             let mut lctx = FnCtx::default();
             lctx.reset(None, ctx.module, None, false);
@@ -126,7 +127,7 @@ impl Checker<'_> {
             if sig.fallible || !sig.errs.is_empty() {
                 self.diags.error("E116", span, "cannot convert fallible lambda to closure");
             }
-            let cap_info: Vec<(String, Option<usize>, bool)> = caps.iter().map(|(n, _, oc, s)| (n.clone(), *oc, *s)).collect();
+            let cap_info: Vec<(String, Option<usize>, bool)> = caps.iter().map(|(n, _, oc, k)| (n.clone(), *oc, *k == BindingKind::Receiver)).collect();
             self.expr_res.insert(id, ExprRes::Closure { thunk: fid, captures: cap_info });
         }
         if self.pending_callback(fid) { return self.types.void; }

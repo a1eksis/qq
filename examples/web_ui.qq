@@ -1,0 +1,130 @@
+/// Full-stack browser SDF UI showcase: bridges `std/ui` (compile-time reflected `ui.edit<T>`)
+/// and `std/gfx` (320x240 analytical SDF rasterizer) directly to HTML5 `<canvas>` via `std/web.blit_rgba`.
+/// Zero JavaScript layout code, zero npm, zero bundler, zero `uses mem`.
+
+import std/web
+import std/gfx
+import std/math
+import std/ui
+import std/str
+
+struct Audio:
+ mute bool
+ channels uint
+
+struct Settings:
+ volume f64
+ fps uint
+ gain f32
+ offset int
+ dark_mode bool
+ title str
+ audio Audio
+
+const SLOT_CTX word = 0
+const SLOT_ACTIVE word = 1
+const LIVE word = 2
+const SAVED word = 9
+
+// Each settings bank uses seven slots. Preserve the exact slider values across events.
+load_cfg(base word = LIVE) Settings uses io:
+ Settings{
+  volume = math.f64_from_bits(web.slot_get(base) as uint),
+  fps = web.slot_get(base+1) as uint,
+  gain = math.f64_from_bits(web.slot_get(base+2) as uint) as f32,
+  offset = web.slot_get(base+3),
+  dark_mode = web.slot_get(base+4) != 0,
+  title = "qq-web-ui",
+  audio = Audio{mute = web.slot_get(base+5) != 0, channels = web.slot_get(base+6) as uint}
+ }
+
+save_cfg(cfg const *Settings, base word = LIVE) uses io:
+ web.slot_set(base, math.f64_bits(cfg.volume) as int)
+ web.slot_set(base+1, cfg.fps as int)
+ web.slot_set(base+2, math.f64_bits(cfg.gain as f64) as int)
+ web.slot_set(base+3, cfg.offset)
+ web.slot_set(base+4, cfg.dark_mode as int)
+ web.slot_set(base+5, cfg.audio.mute as int)
+ web.slot_set(base+6, cfg.audio.channels as int)
+
+render_dashboard(u *ui.Ui, cfg *Settings, inp ui.Input) (bool, bool, bool) uses alloc:
+ u.begin_frame(inp, 320.0 as f32, 240.0 as f32)
+ u.begin_panel("Settings")
+ changed = u.edit<Settings>(cfg)
+ u.begin_row(6.0 as f32, 0.0 as f32)
+ applied = u.button("Apply")
+ reset = u.button("Reset")
+ u.end_row()
+ u.end_panel()
+ u.end_frame()
+ (changed, applied, reset)
+
+blit_frame(ctx web.Ctx2d, u *ui.Ui, cfg *Settings, fb *gfx.Framebuffer, inp ui.Input) word uses io alloc:
+ changed, applied, reset = render_dashboard(u, cfg, inp)
+ if applied: save_cfg(cfg, SAVED)
+ if reset: *cfg = load_cfg(SAVED)
+ if changed || reset: save_cfg(cfg)
+ // Steppers draw before changing the value. Refresh on release without replaying the click.
+ if reset || (changed && inp.released):
+  _ = render_dashboard(u, cfg, ui.input_new(mx = inp.mx, my = inp.my))
+ fb.clear(u.theme.bg)
+ fb.rasterize(u.draw_list())
+ web.blit_rgba(ctx, fb.as_bytes(), fb.w as word, fb.h as word)
+ fb.checksum()
+
+on_ptr(kind word, x, y f64) uses io alloc:
+ cfg = load_cfg()
+ pressed = kind == web.PTR_DOWN
+ active word = if pressed: 0 else: web.slot_get(SLOT_ACTIVE) as word
+ down = pressed || (kind == web.PTR_MOVE && active != 0)
+ use u = ui.new(active = active)
+ use fb = gfx.fb_new(320, 240)
+ inp = ui.input_new(x as f32, y as f32, down, pressed, kind == web.PTR_UP)
+ crc = blit_frame(web.slot_ctx(SLOT_CTX), &u, &cfg, &fb, inp)
+ web.slot_set(SLOT_ACTIVE, u.active as int)
+ use sb = str.buf_with_cap(48)
+ sb.push("live crc=0x"); sb.push_uint_fmt(crc as uint, (1 << 8) | 8)
+ web.set_text(web.by_id("status"), sb.as_str())
+
+main() uses io alloc:
+ root = web.body()
+ wrap = web.el("main")
+ web.set_style(wrap, "max-width", "360px")
+ web.set_style(wrap, "margin", "24px auto")
+ title = web.el("h2")
+ web.set_text(title, "qq Reflected SDF UI (WASM)")
+ web.append(wrap, title)
+ cv = web.el("canvas")
+ web.set_attr(cv, "id", "ui")
+ web.set_style(cv, "width", "320px")
+ web.set_style(cv, "height", "240px")
+ web.append(wrap, cv)
+ st = web.el("pre")
+ web.set_attr(st, "id", "status")
+ web.append(wrap, st)
+ web.append(root, wrap)
+ ctx = web.canvas_ctx(cv, 320, 240)
+ web.slot_set_ctx(SLOT_CTX, ctx)
+ web.on_pointer(cv, on_ptr)
+ cfg = Settings{volume = 0.25, fps = 60, gain = 0.5 as f32, offset = -4, dark_mode = false, title = "qq-web-ui", audio = Audio{mute = false, channels = 2}}
+ use u = ui.new()
+ use fb = gfx.fb_new(320, 240)
+ assert(fb.w == 320 && fb.h == 240)
+ // Two identical renders must produce bit-identical framebuffers.
+ crc1 = blit_frame(ctx, &u, &cfg, &fb, ui.input_new())
+ crc2 = blit_frame(ctx, &u, &cfg, &fb, ui.input_new())
+ assert(crc1 != 0 && crc1 == crc2)
+ // Synthetic interaction: toggle `dark_mode` checkbox and verify framebuffer changes & blits cleanly.
+ _ = blit_frame(ctx, &u, &cfg, &fb, ui.input_new(mx = 24.0 as f32, my = 113.0 as f32, pressed = true, released = true))
+ assert(cfg.dark_mode)
+ crc_after = blit_frame(ctx, &u, &cfg, &fb, ui.input_new())
+ assert(crc_after != 0 && crc_after != crc1)
+ save_cfg(&cfg)
+ save_cfg(&cfg, SAVED)
+ use sb = str.buf_with_cap(80)
+ sb.push("WEB_UI_OK crc1=0x"); sb.push_uint_fmt(crc1 as uint, (1 << 8) | 8)
+ sb.push(" crc2=0x"); sb.push_uint_fmt(crc_after as uint, (1 << 8) | 8)
+ sb.push(" rects="); sb.push_u64(u.rect_count())
+ msg = sb.as_str()
+ web.set_text(st, msg)
+ web.log(msg)

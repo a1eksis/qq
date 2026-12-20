@@ -1,6 +1,68 @@
-from . import ALL_RT_INTERP_PROFILES, Case
+from . import ALL_RT_INTERP_PROFILES, DEV_RT_PROFILES, INTERP_ONLY_PROFILE, Case
+
+_BOUND_WHILE = """mut closed=0
+struct Leaf: n uint
+Leaf.close() uses mem { closed+=n; n=0 }
+next(i *uint) ?Leaf:
+ if *i==2: return none
+ *i+=1
+ Leaf{*i}
+main() uses mem:
+ i=0
+ while x=next(&i) inv x.n==i:
+"""
 
 CASES = [
+    *[
+        Case("loop_inv_" + name, "arith", "run", "trap:0x06",
+             "main():\n n=0\n " + loop + "\n", profiles=INTERP_ONLY_PROFILE + DEV_RT_PROFILES,
+             selfhost_strict=True)
+        for name, loop in [
+            ("empty", "for i..0 inv false: n++"),
+            ("terminal", "for i..3 inv i<3: n++"),
+            ("false", "while false inv false: n++"),
+            ("continue", "while n<2 inv n<2 { n++; continue }"),
+            ("inclusive", "for i in 0xffff_ffff_ffff_ffff..=0xffff_ffff_ffff_ffff inv n==0: n++"),
+            ("defer", "for i..=0 inv n==0 { defer n=1; continue }"),
+            ("guard", "for i..=0 inv n==0 { n++; n==0 else continue }"),
+            ("iter", "a=[0,1]\n for x in a if x>0 inv n==0: n++"),
+        ]
+    ],
+    Case(
+        "loop_inv_skip", "arith", "run", "pass",
+        """main():
+ a=[0,1]
+ n=0
+ for x in a if x>0 inv x>0 && n==0 { n++; break }
+ assert(n==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "loop_inv_release", "arith", "run", "pass",
+        """f(x uint) uint req x>0 ens ret>0: x
+main():
+ for i..1 inv false: assert(f(i)==0)
+""", profiles=(("interp", ("-t", "interp", "--release")), ("nat-rel", ("-t", "native", "--release"))),
+        selfhost_strict=True,
+    ),
+    Case(
+        "loop_inv_binding", "temporal", "run", "pass",
+        _BOUND_WHILE + """  defer closed+=5
+  if i==1: continue
+  _=x.n
+ assert(closed==13)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[
+        Case("loop_inv_binding_" + name, "temporal", "check", expected,
+             _BOUND_WHILE + "  " + body + "\n", selfhost_strict=True)
+        for name, body, expected in [
+            ("close", "if i==1: x.close()", "err:E123"),
+            ("continue", "x.close()\n  continue", "err:E123"),
+            ("move", "t=x\n  _=t.n", "err:E123"),
+            ("break", "x.close()\n  break", "pass"),
+        ]
+    ],
     Case(
         "c10_arr_over_1gib_err", "arith", "check", "err:E117",
         """f():

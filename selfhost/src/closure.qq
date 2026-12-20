@@ -42,14 +42,14 @@ _sh_def(cs *CapScan, nm str) uses alloc:
 _note_id(cs *CapScan, nm str) uses alloc:
  if nm.len == 0 || nm == "_" || _sh_has(cs, nm) || _out_has(cs, nm): return
  fc = cs.fc
- if nm == "self" && fc.recv != NO:
-  rt = fc.sm.recv_ty(fc.recv)
-  cs.out.push(CapItem{name="self" ty=fc.sm.mk_ptr(false, rt) outer_lid=NO outer_cap=NO is_self=true is_const=true})
-  return
  idx = fc.lookup(nm)
  if idx != NO:
   sv = fc.scopes[idx]
   cs.out.push(CapItem{name=nm ty=sv.ty outer_lid=sv.lid outer_cap=NO is_const=sv.is_const})
+  return
+ if nm == "self" && fc.recv != NO:
+  rt = fc.sm.recv_ty(fc.recv)
+  cs.out.push(CapItem{name="self" ty=fc.sm.mk_ptr(false, rt) outer_lid=NO outer_cap=NO is_self=true is_const=true})
   return
  oci = lookup_capture(fc, nm)
  if oci != NO:
@@ -60,6 +60,9 @@ _scan_pat(cs *CapScan, pid uint) uses alloc:
  pt = cs.ctx.pats[pid]
  if pt.kind == PK_VAR:
   for j..pt.b_n: _sh_def(cs, cs.ctx.strs[pt.b_s + j])
+
+_new_name(cs *CapScan, nm str) bool:
+ !_sh_has(cs,nm) && !(cs.fc.recv != NO && nm == "self") && cs.fc.lookup(nm) == NO && lookup_capture(cs.fc,nm) == NO
 
 _scan_stmts(cs *CapScan, s, n uint) uses alloc:
  ctx = cs.ctx
@@ -72,7 +75,7 @@ _scan_stmts(cs *CapScan, s, n uint) uses alloc:
    _scan_e(cs, st.c); te = ctx.exprs[st.a]
    if te.kind == EK_IDENT:
     if te.s != "_":
-     if st.b == AO_SET && !_sh_has(cs, te.s) && cs.fc.lookup(te.s) == NO && lookup_capture(cs.fc, te.s) == NO: _sh_def(cs, te.s)
+     if st.b == AO_SET && _new_name(cs, te.s): _sh_def(cs, te.s)
      else: _note_id(cs, te.s)
    else: _scan_e(cs, st.a)
   elif k == SK_UNPACK:
@@ -80,7 +83,7 @@ _scan_stmts(cs *CapScan, s, n uint) uses alloc:
    for j..st.b:
     nm = ctx.strs[st.a + j]
     if nm != "_":
-     if !_sh_has(cs, nm) && cs.fc.lookup(nm) == NO && lookup_capture(cs.fc, nm) == NO: _sh_def(cs, nm)
+     if _new_name(cs, nm): _sh_def(cs, nm)
      else: _note_id(cs, nm)
   elif k == SK_INCDEC: _scan_e(cs, st.a)
   elif k == SK_RETURN { if st.a != NO: _scan_e(cs, st.a) }

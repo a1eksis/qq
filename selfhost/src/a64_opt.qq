@@ -85,7 +85,7 @@ _emit_sdiv_const(g *AGen, lhs, du uint, is_rem bool) bool:
 
 _addr_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
  if id == NO: return true
- k = sm.ctx.exprs[id].kind; if k == EK_IDENT: return true
+ k = sm.ctx.exprs[id].kind; if k == EK_IDENT { return true }; if k == EK_DEREF: return is_call_free(sm, cur_fn, sm.ctx.exprs[id].a)
  if k == EK_FIELD: return if sm.einfo[id].r3 == 0: _addr_call_free(sm, cur_fn, sm.ctx.exprs[id].a) else: is_call_free(sm, cur_fn, sm.ctx.exprs[id].a)
  if k == EK_INDEX: return !sm.ctx.exprs[id].flag && _addr_call_free(sm, cur_fn, sm.ctx.exprs[id].a) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].b)
  is_call_free(sm, cur_fn, id)
@@ -368,24 +368,24 @@ _resolve_idx(g *AGen, eid, btmp, itmp uint) IdxRef:
  IdxRef{ok=true br=br ir=ir}
 
 try_idx_load(g *AGen, eid, rd uint) bool uses alloc mem:
- ty = g.sm.einfo[eid].ty
- if !is_scalar(g.sm, ty): return false
+ ex = g.sm.ctx.exprs[eid]; ty = g.sm.einfo[eid].ty
+ if ex.kind != EK_INDEX || ex.flag || small_imm(g.sm, ex.b) <= 0xfff || !is_scalar(g.sm, ty): return false
  sz = g.sm.ty_size(ty)
  if sz != 1 && sz != 2 && sz != 4 && sz != 8: return false
  r = _resolve_idx(g, eid, 14, 15)
  br = 0; ir = 0
  if r.ok { br = r.br; ir = r.ir }
  else:
-  ex = g.sm.ctx.exprs[eid]
-  if ex.kind != EK_INDEX || ex.flag || a64_chk.idx_needs_chk(g, eid, ex) || g.sm.vec_buf_elem(g.sm.einfo[ex.a].ty) != NO || !is_call_free(g.sm, g.cur_fn, ex.b): return false
+  if a64_chk.idx_needs_chk(g, eid, ex) || g.sm.vec_buf_elem(g.sm.einfo[ex.a].ty) != NO || !is_call_free(g.sm, g.cur_fn, ex.b): return false
   bty = g.sm.tys[g.sm.einfo[ex.a].ty]
   if bty.kind == tys.K_PTR:
    br = pinned_of(g, ex.a)
    if br == 0: return false
    a64_expr.emit_val(g, ex.b, 0); ir = 0
   elif bty.kind == tys.K_ARRAY && g.sm.ctx.exprs[ex.a].kind == EK_IDENT && (g.sm.einfo[ex.a].rk == tys.RK_LOCAL || g.sm.einfo[ex.a].rk == tys.RK_CONST_ARR):
-   ir = pinned_read(g, ex.b); if ir == 0 { a64_expr.emit_val(g, ex.b, 0) }
-   if g.sm.einfo[ex.a].rk == tys.RK_LOCAL { fp_addr(g, 14, g.loc_off[g.sm.einfo[ex.a].r1]) } else { a64_rt.emit_ro_addr(&g.a, 14, g.ca_off[g.sm.einfo[ex.a].r1]) }; br = 14
+   off_c = 0 as uint; ir = pinned_read(g, ex.b)
+   if ir == 0 && g.sm.einfo[ex.a].rk == tys.RK_CONST_ARR && g.sm.ctx.exprs[ex.b].kind == EK_BINARY && g.sm.ctx.exprs[ex.b].a == BO_ADD && g.sm.tys[g.sm.einfo[ex.b].ty].kind == tys.K_INT && g.sm.tys[g.sm.einfo[ex.b].ty].a == 64 { ib = g.sm.ctx.exprs[ex.b].b; ic = g.sm.ctx.exprs[ex.b].c; rb = pinned_read(g, ib); rc = pinned_read(g, ic); if rb != 0 { kc = small_imm(g.sm, ic); if kc <= 0xfff && kc < bty.b { ir = rb; off_c = kc * sz } } elif rc != 0 { kc = small_imm(g.sm, ib); if kc <= 0xfff && kc < bty.b { ir = rc; off_c = kc * sz } } }
+   if ir == 0 { a64_expr.emit_val(g, ex.b, 0) }; if g.sm.einfo[ex.a].rk == tys.RK_LOCAL { fp_addr(g, 14, g.loc_off[g.sm.einfo[ex.a].r1]) } else { a64_rt.emit_ro_addr(&g.a, 14, g.ca_off[g.sm.einfo[ex.a].r1] + off_c) }; br = 14
   else: return false
  g.a.ldr_reg(rd, br, ir, sz)
  if g.sm.is_signed(ty) { if sz == 1: g.a.sxtb(rd, rd) elif sz == 2: g.a.sxth(rd, rd) elif sz == 4: g.a.sxtw(rd, rd) }

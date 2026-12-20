@@ -61,7 +61,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  // Reserve cleanup before emitting the failure path, ahead of socket thunks.
  for id in RT_TCP_LISTEN..(RT_POLL + 1):
   if rt_bit(used, id) { _= intern_imp(ws, "WSACleanup"); break }
- trap_pos = if has_trap || need_alloc: _emit_exit(a, imps, ws, true) else: 0
+ trap_pos = if has_trap || need_alloc: x64_trap.windows(a,ro,imps,ws,need_alloc) else: 0
  chkstk_pos = if need_chkstk: _emit_chkstk(a) else: 0
  alloc_pos = if need_alloc: _emit_alloc(a, imps, trap_pos) else: 0
  free_pos = if need_free: _emit_free(a, imps) else: 0
@@ -84,7 +84,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  if need_env: rpos[RT_GETENV] = x64_win_proc.emit_getenv(a, env_off)
  if rt_bit(used, RT_RUN_PROC): rpos[RT_RUN_PROC] = x64_win_proc.emit_run_proc(a, imps, alloc_pos, free_pos)
  x64_win_net.emit(a, imps, ws, used, path_pos, free_pos, &rpos)
- if rt_bit(used, RT_EXIT): rpos[RT_EXIT] = _emit_exit(a, imps, ws, false)
+ if rt_bit(used, RT_EXIT): rpos[RT_EXIT] = _emit_exit(a, imps, ws)
  if rt_bit(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _emit_rw_fd(a, imps, ws, true)
  if rt_bit(used, RT_READ_FD): rpos[RT_READ_FD] = _emit_rw_fd(a, imps, ws, false)
  if rt_bit(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _emit_close_fd(a, imps, ws)
@@ -118,7 +118,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  used_sz = if need_env: env_off + 8 else: env_off
  dsz = pool.align_u(if used_sz < 16: 16 else: used_sz, 16)
  // Windows startup receives a code offset in the shared entry field.
- RtOut{argc_off=init_pos data_sz=dsz trap_pos=trap_pos chkstk_pos=chkstk_pos rt_pos=rpos err=""}
+ RtOut{argc_off=init_pos data_sz=dsz chkstk_pos=chkstk_pos rt_pos=rpos err=""}
 
 _emit_cpu_count(a *Asm, imps *Vec<str>) uint:
  p = prolog(a, 0, 0, 0, 0, 32)
@@ -128,9 +128,8 @@ _emit_cpu_count(a *Asm, imps *Vec<str>) uint:
  epilog(a, 0, 0, 0, 0)
  p
 
-_emit_exit(a *Asm, imps, ws *Vec<str>, trap bool) uint:
+_emit_exit(a *Asm, imps, ws *Vec<str>) uint:
  p = prolog(a, 0, 0, 0, 0, if ws.len > 0: 48 else: 32)
- if trap: a.mov_ri64(RCX, 1)
  x64_win_net.finish(a, imps, ws)
  p
 
@@ -143,7 +142,7 @@ _emit_alloc(a *Asm, imps *Vec<str>, trap_pos uint) uint:
  a.mov_rr(RCX, RAX); a.mov_ri64(RDX, 0); a.mov_rr(R8, RBX)
  k32(a, imps, "HeapAlloc"); a.test_(RAX, RAX); j2 = a.jcc_rel32(CC_E)
  epilog(a, 1, RBX, 0, 0)
- a.patch_here(j0); a.patch_here(j1); a.patch_here(j2); trap_oom(a, RCX, trap_pos)
+ a.patch_here(j0); a.patch_here(j1); a.patch_here(j2); a.jmp_pos(trap_pos)
  p
 
 _emit_free(a *Asm, imps *Vec<str>) uint:
@@ -167,11 +166,11 @@ _emit_realloc(a *Asm, imps *Vec<str>, alloc_pos, trap_pos uint) uint:
  a.mov_rr(RCX, RAX); a.mov_ri64(RDX, 0); a.mov_rr(R8, RBX); a.mov_rr(R9, RSI)
  k32(a, imps, "HeapReAlloc"); a.test_(RAX, RAX); j2 = a.jcc_rel32(CC_E)
  epilog(a, 2, RBX, RSI, 0)
- a.patch_here(j0); a.patch_here(j1); a.patch_here(j2); trap_oom(a, RCX, trap_pos)
+ a.patch_here(j0); a.patch_here(j1); a.patch_here(j2); a.jmp_pos(trap_pos)
  a.patch_here(j_null); a.mov_rr(RCX, RDX); a.jmp_pos(alloc_pos)
  p
 
-_write_file(a *Asm, imps *Vec<str>, h, ptr, len uint):
+write_file(a *Asm, imps *Vec<str>, h, ptr, len uint) uses alloc:
  a.mov_ri64(RAX, 0); a.store(RSP, 32, RAX, 8)
  a.mov_rr(RCX, h); a.mov_rr(RDX, ptr); a.mov_rr(R8, len)
  _clamp(a, R8, RAX, 0x7fffffff)
@@ -263,21 +262,21 @@ _emit_puts(a *Asm, imps *Vec<str>, std_h, nl uint) uint:
  p = prolog(a, 3, RBX, RSI, RDI, 48)
  a.mov_rr(RBX, RCX); a.mov_rr(RSI, RDX)
  a.mov_ri64(RCX, std_h); k32(a, imps, "GetStdHandle"); a.mov_rr(RDI, RAX)
- _write_file(a, imps, RDI, RBX, RSI)
+ write_file(a, imps, RDI, RBX, RSI)
  lea_ro(a, RBX, nl); a.mov_ri64(RSI, 1)
- _write_file(a, imps, RDI, RBX, RSI)
+ write_file(a, imps, RDI, RBX, RSI)
  epilog(a, 3, RBX, RSI, RDI)
  p
 
 _emit_print_int(a *Asm, imps *Vec<str>, fmt_pos uint, signed bool) uint:
  p = prolog(a, 2, RBX, RSI, 0, 80); emit_print_int_prep(a, fmt_pos, 79, RCX, RDX, signed)
  a.mov_rr(RBX, RAX); a.lea(RSI, RDX, 1); a.mov_ri64(RCX, 0xfffffffffffffff5); k32(a, imps, "GetStdHandle")
- a.mov_rr(R10, RAX); _write_file(a, imps, R10, RBX, RSI); epilog(a, 2, RBX, RSI, 0); p
+ a.mov_rr(R10, RAX); write_file(a, imps, R10, RBX, RSI); epilog(a, 2, RBX, RSI, 0); p
 
 _emit_print_f(a *Asm, imps *Vec<str>, fmt_f uint) uint:
  p = prolog(a, 2, RBX, RSI, 0, 96); a.lea(RDX, RSP, 48); a.call_pos(fmt_f)
  a.lea(RBX, RSP, 48); a.mov_rr(RSI, RAX); a.mov_ri64(RCX, 0xfffffffffffffff5); k32(a, imps, "GetStdHandle")
- a.mov_rr(R10, RAX); _write_file(a, imps, R10, RBX, RSI); epilog(a, 2, RBX, RSI, 0); p
+ a.mov_rr(R10, RAX); write_file(a, imps, R10, RBX, RSI); epilog(a, 2, RBX, RSI, 0); p
 
 _emit_clock_ns(a *Asm, imps *Vec<str>) uint:
  p = prolog(a, 0, 0, 0, 0, 48)

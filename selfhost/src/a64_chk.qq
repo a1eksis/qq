@@ -135,7 +135,10 @@ _emit_idx_base(g *AGen, ex_a, br, lr uint, is_raw_ptr, is_arr, chk, bp_keep bool
  if is_raw_ptr:
   if !bp_keep { emit_val(g, ex_a, 0); g.a.mov_reg(br, 0) }
  elif is_arr:
-  if g.sm.ctx.exprs[ex_a].kind == EK_IDENT && g.sm.einfo[ex_a].rk == tys.RK_CONST_ARR { a64_rt.emit_ro_addr(&g.a, br, g.ca_off[g.sm.einfo[ex_a].r1]); return }
+  if bp_keep: return
+  if g.sm.ctx.exprs[ex_a].kind == EK_IDENT:
+   ei = g.sm.einfo[ex_a]; if ei.rk == tys.RK_CONST_ARR { a64_rt.emit_ro_addr(&g.a, br, g.ca_off[ei.r1]); return }
+   if ei.rk == tys.RK_LOCAL { if is_ptr_param(g, ei.r1) { ld_loc(g, br, g.sp_ptr[ei.r1], tys.T_U64) } else { fp_addr(g, br, g.loc_off[ei.r1]) }; return }
   if is_addr(g, ex_a): emit_addr(g, ex_a) else: emit_val(g, ex_a, 0)
   g.a.mov_reg(br, 0)
  else: _emit_seq_hdr(g, ex_a, br, lr, chk)
@@ -152,8 +155,8 @@ emit_idx_addr(g *AGen, eid uint, ex Expr, ety uint) uses alloc mem:
  is_raw_ptr = bty.kind == tys.K_PTR && sm.vec_buf_elem(bt) == NO
  c = a64_reg.small_imm(sm, ex.b); pr_i = a64_reg.pinned_of(g, ex.b)
  simp = c <= 0xfff || pr_i != 0 || a64_reg.can_simple(sm, ex.b, sm.einfo[ex.b].ty)
- bp = if is_raw_ptr: a64_reg.pinned_of(g, ex.a) else: 0
- bp_keep = bp != 0 && (simp || bp >= 19 || a64_opt.is_call_free(sm, g.cur_fn, ex.b))
+ bp = if is_raw_ptr: a64_reg.pinned_of(g, ex.a) elif is_arr && sm.ctx.exprs[ex.a].kind == EK_DEREF: a64_reg.pinned_read(g, sm.ctx.exprs[ex.a].a) else: 0
+ bp_keep = bp != 0 && (simp || (is_raw_ptr && bp >= 19) || a64_opt.is_call_free(sm, g.cur_fn, ex.b))
  need = if chk && !is_arr && !is_raw_ptr: 2 else: 1
  use_esp = !simp && !bp_keep && g.esp + need <= g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.b)
  br = if bp_keep: bp elif use_esp: 9 + g.esp else: 1
@@ -188,8 +191,8 @@ try_idx_load_chk(g *AGen, eid, rd uint) bool uses alloc mem:
  chk = idx_needs_chk(g, eid, ex)
  c = a64_reg.small_imm(sm, ex.b); pr_i = a64_reg.pinned_of(g, ex.b)
  simp = c <= 0xfff || pr_i != 0 || a64_reg.can_simple(sm, ex.b, sm.einfo[ex.b].ty)
- bp = if is_raw_ptr: a64_reg.pinned_of(g, ex.a) else: 0
- bp_keep = bp != 0 && (simp || bp >= 19 || a64_opt.is_call_free(sm, g.cur_fn, ex.b))
+ bp = if is_raw_ptr: a64_reg.pinned_of(g, ex.a) elif is_arr && sm.ctx.exprs[ex.a].kind == EK_DEREF: a64_reg.pinned_read(g, sm.ctx.exprs[ex.a].a) else: 0
+ bp_keep = bp != 0 && (simp || (is_raw_ptr && bp >= 19) || a64_opt.is_call_free(sm, g.cur_fn, ex.b))
  need = if chk && !is_arr && !is_raw_ptr: 2 else: 1
  use_esp = !simp && !bp_keep && g.esp + need <= g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.b)
  if !simp && !bp_keep && !use_esp: return false

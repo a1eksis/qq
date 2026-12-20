@@ -97,14 +97,6 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint) uses a
    check_freestanding(fc.sm, freestanding); safety_stack.check_stack_limit(fc.sm, has_sl, stack_limit)
  saw_diag.close(); fc.close()
 
-_resolve_cf(fc *FnCtx, cfs *Vec<uint>, ty, fi, ln, col uint, tf bool=false) uint uses alloc mem io:
- sm = fc.sm; cf = drop_plan.lookup_close_fn(fc, ty, fi, ln, col)
- if cf == NO: return NO
- msg = drop_plan.invalid_close(sm, cf)
- if msg.len > 0: err_code(sm.ctx, "E116", fi, ln, col, msg)
- fc.in_trust = tf; fc.record_call(cf, true); fc.in_trust = false
- push_u_uniq(cfs, cf); cf
-
 resolve_drops(fc *FnCtx, from, end uint, ui=0, pi=0, rep0=0) uses alloc mem io:
  sm = fc.sm; use cfs = vec.new<uint>()
  fc.in_fp = true; fc.report = true; fc.in_trust = false
@@ -114,25 +106,29 @@ resolve_drops(fc *FnCtx, from, end uint, ui=0, pi=0, rep0=0) uses alloc mem io:
   for lid..sm.drops.fn_loc_n[fi]:
    ld = sm.drops.loc_drops[ls + lid]
    if ld.kind != drop_plan.DROP_NONE || ld.has_rep:
-    cf = _resolve_cf(fc, &cfs, ld.ty, ld.fi, ld.ln, ld.col)
+    cf = drop_plan.resolve_close(fc, &cfs, ld.ty, ld.fi, ld.ln, ld.col)
     if cf != NO: sm.drops.loc_drops[ls + lid].cfid = cf
   // commit_fn appends groups in function order, including late specializations.
   while ui < sm.drops.unp_drops.len && sm.drops.unp_drops[ui].fid == fi:
    ud = sm.drops.unp_drops[ui]
-   cf = _resolve_cf(fc, &cfs, ud.ty, ud.fi, ud.ln, ud.col)
+   cf = drop_plan.resolve_close(fc, &cfs, ud.ty, ud.fi, ud.ln, ud.col)
    if cf != NO: sm.drops.unp_drops[ui].cfid = cf
    ui++
   while pi < sm.drops.pend_drops.len && sm.drops.pend_drops[pi].fid == fi:
    pd = sm.drops.pend_drops[pi]; pi++
    if pd.ty == NO { sm.drops.pend_map.set(pd.eid, drop_plan.TEMP_NO_SKIP); continue }
-   cf = _resolve_cf(fc, &cfs, pd.ty, pd.fi, pd.ln, pd.col, pd.in_trust)
+   cf = drop_plan.resolve_close(fc, &cfs, pd.ty, pd.fi, pd.ln, pd.col, pd.in_trust)
    mode = if pd.is_discard: drop_plan.TEMP_DISCARD elif pd.is_index: drop_plan.TEMP_INDEX else: 0
    if cf != NO: sm.drops.pend_map.set(pd.eid, cf | mode)
+  while rep0<sm.drops.rep_acts.len && sm.drops.rep_acts[rep0].fid==fi:
+   r=sm.drops.rep_acts[rep0]; cf=sm.drops.loc_drops[ls+r.lid].cfid
+   if r.target!=NO:
+    e=sm.ctx.exprs[r.target]; ei=sm.einfo[r.target]
+    cf=if r.kind==drop_plan.REP_NONE: NO else: drop_plan.resolve_close(fc,&cfs,ei.ty,e.file,e.line,e.col,r.in_trust)
+    sm.drops.rep_acts[rep0].off=sm.sfields[sm.structs[ei.r1].f_s+ei.r2].off
+   sm.drops.rep_acts[rep0].cfid=cf; rep0++
   sm.drops.fn_cf_s[fi] = sm.drops.fn_cfs.len; sm.drops.fn_cf_n[fi] = cfs.len
   for ci..cfs.len: sm.drops.fn_cfs.push(cfs[ci])
- for ri in rep0..sm.drops.rep_acts.len:
-  r = sm.drops.rep_acts[ri]
-  sm.drops.rep_acts[ri].cfid = sm.drops.loc_drops[sm.drops.fn_loc_s[r.fid] + r.lid].cfid
 
 check_new_fns(fc *FnCtx, from uint) uses alloc mem io:
  sm = fc.sm; cur = from
@@ -337,6 +333,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  st = ctx.stmts[sid]
  if k == SK_DECL:
   vt = mono.resolve_ty(fc.sm, fc.module, st.a, fc.sub_s, fc.sub_n, st.file, st.line, st.col, fc.report)
+  if vt == T_VOID && fc.report: err_code(ctx, "E116", st.file, st.line, st.col, "local cannot have type void")
   if st.b != NO { et = cexpr.check_expr(fc, st.b, vt); _=ccall.check_iface_box(fc, st.b, et, vt, st.file, st.line, st.col) }
   elif safety_chk.has_no_empty_std(fc.sm, fc.module, vt, 0): fc.eff |= EFF_MEM
   vid = fc.define(st.s, vt); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = vt; return T_VOID
@@ -384,7 +381,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   vt = cexpr.check_expr(fc, st.a, NO); lid = fc.define(st.s, vt)
   fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = vt
   inn = if fc.sm.is_ptr(vt): fc.sm.tys[vt].a else: vt
-  cf = lambda.lookup_close_fn(fc, inn, st.file, st.line, st.col)
+  cf = drop_plan.lookup_close_fn(fc, inn, st.file, st.line, st.col)
   if cf != NO { if fc.report && fc.sm.is_const_ptr(vt) { err_code(ctx,"E114",st.file,st.line,st.col,"'use' cannot close through a const pointer") }; lambda.apply_close(fc,cf,st.file,st.line,st.col,false) }
   fc.sm.sinfo[sid].extra = cf; fc.sm.sinfo[sid].flag = fc.sm.is_ptr(vt); return T_VOID
  T_VOID
@@ -449,6 +446,7 @@ _check_assign(fc *FnCtx, sid uint, st Stmt):
      _=cexpr.check_expr(fc, st.c, NO)
      return
     vt = cexpr.check_expr(fc, st.c, NO)
+    if vt == T_VOID: vt = infer.value_error(fc, st.c)
     lid = fc.define(te.s, vt)
     fc.sm.einfo[st.a].ty = vt; fc.sm.einfo[st.a].rk = RK_LOCAL; fc.sm.einfo[st.a].r1 = lid
     fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = vt; fc.sm.sinfo[sid].is_new = true

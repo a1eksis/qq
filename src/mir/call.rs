@@ -251,7 +251,7 @@ impl Lowerer<'_> {
     fn lower_rt_call(&mut self, rf: RuntimeFn, args: &[CallArg]) -> Option<Val> {
         let mut rt_args = Vec::with_capacity(rf.arity());
         match rf {
-            RuntimeFn::OpenFd => {
+            RuntimeFn::OpenFd | RuntimeFn::TcpConnect => {
                 self.push_rt_str(args, 0, &mut rt_args)?;
                 rt_args.push(self.arg_scalar(args, 1)?);
                 rt_args.push(self.arg_scalar(args, 2)?);
@@ -260,7 +260,7 @@ impl Lowerer<'_> {
                 self.push_rt_str(args, 0, &mut rt_args)?;
                 self.push_rt_str(args, 1, &mut rt_args)?;
             }
-            RuntimeFn::TcpListen | RuntimeFn::TcpConnect => {
+            RuntimeFn::TcpListen => {
                 self.push_rt_str(args, 0, &mut rt_args)?;
                 rt_args.push(self.arg_scalar(args, 1)?);
             }

@@ -6,7 +6,7 @@ An empirical log of recurring first-attempt agent friction patterns observed whi
 
 | ID | Friction Pattern | Diagnostic | Status | Per-Site Workaround Cost (`o200k` / `cl100k`) | Retry Cost Impact |
 | --- | --- | --- | --- | ---: | --- |
-| `F01` | Disjoint mutable sub-slices of one array/buffer in a single call (`aead.seal(ss[0..32], ss[32..44], ...)`) | `E132` | `FIXED in v0.7.4` (constant-disjoint local-array/same-descriptor ranges; dynamic bounds stay `E132`) | `+31` / `+31` tok | Eliminated for constant-bound disjoint slices |
+| `F01` | Disjoint mutable sub-slices of one array/buffer in a single call (`aead.seal(ss[0..32], ss[32..44], ...)`) | `E132` | `FIXED in v0.7.4` (constant-disjoint local-array/same-descriptor ranges; extended to shared local split points) | `+31` / `+31` tok | Eliminated for constant-bound disjoint slices |
 | `F02` | Fresh-owner scalar/optional field & `Vec`/`Buf` index projection (`_ = mk().n`, `mk().item != none`, `mk_vec()[i]`) | `E131` | `FIXED in v0.7.3` (M3b-4/5; borrowed/owner projections remain `E131`) | `+3` / `+3` tok | Eliminated for fresh scalar/optional/index projections |
 | `F03` | Top-level `str` constants (`DATA = "..."`) rejected as non-const | `E124` | `FIXED in v0.7.4` (`.rodata` `str` consts, `.len`, defaults, `match`) | `+4` / `+4` tok | Eliminated across all 6 backends (`-10` `o200k` tok in `bench/agent_cost`) |
 | `F04` | Optional equality `opt == none` / `none == opt` fails late in C11 emit | C11 emit | `FIXED in v0.7.3` (both orders + nested `?T` + owning temp drop) | `+2` / `+2` tok | Eliminated across all 6 backends |
@@ -27,7 +27,8 @@ An empirical log of recurring first-attempt agent friction patterns observed whi
 
 - **Observed during:** Pure-`qq` cryptography (`std/aead.qq`, `std/x25519.qq`, `std/pq.qq`) and packet slicing where key, nonce, and output slices come from non-overlapping sub-ranges of a single `byte[64]` shared-secret buffer.
 - **Natural first attempt (`29` `o200k` / `30` `cl100k`):** `aead.seal(ss[0..32], ss[32..44], aad[..], pt[..], ct[..], tag[..])?`
-- **Resolution (`v0.7.4`):** Both compilers now prove constant-range disjointness (`b <= c`) on direct literal/uint-const/omitted slices of the same local scalar array (or same `bytes`/`[]T` descriptor in a two-arg call) passed to a non-retaining function, while tightening implicit whole-array slice coercions and overlapping parameter slices (`5,400/5,400` sweep, `53/53` strict matrix cases in `bench/cases/slices.py`). Dynamic bounds and unrelated named descriptors remain conservatively `E132`.
+- **Resolution (`v0.7.4`):** Both compilers now prove constant-range disjointness (`b <= c`) on direct literal/uint-const/omitted slices of the same local scalar array (or same `bytes`/`[]T` descriptor in a two-arg call) passed to a non-retaining function, while tightening implicit whole-array slice coercions and overlapping parameter slices (`5,400/5,400` sweep, `53/53` strict matrix cases in `bench/cases/slices.py`). Dynamically computed boundaries were outside this proof.
+- **Shared split points.** Both `write(a[..mid],a[mid..])` and the reverse order work for a local `uint` boundary when both arguments are direct slices of the same scalar array or slice. The split point stays fixed during argument evaluation. The call must be direct and non-retaining. Bounds checks still apply at runtime. Independent boundaries, shifted descriptors, calls in the bounds and pointer-bearing elements remain conservative. See `slice_split_at_local` and `slice_dynamic_oob` in `bench/cases/slices.py`.
 
 ### `F02` — Fresh-Owner Field & Index Projection (`E131`, `FIXED in v0.7.3` for fresh scalar/optional/index projections)
 
@@ -74,6 +75,7 @@ Both checkers accept the assignment when the final operation proves the value fi
 
 - **Before (`v0.6.x`):** Every heap-owning local (`str.Buf`, `Vec<T>`, `StrMap`, `Arena`, custom `T.close()`) required explicit `use x = ...` or `defer x.close()`, pending rvalue temporaries (`send(make_buffer(), read_header()?)`) leaked on later operand early exits, and discarded fresh owners (`_ = mk()`) leaked with `E131`.
 - **Resolution:** Unified structural destruction (`v0.6.7`), automatic named/bind drops (`v0.7.0`, eliminating `99.7%` of explicit `use` across `std/` in `v0.7.1`), pending rvalue LIFO unwinds (`v0.7.1`), and immediate cleanup of discarded fresh owning expressions (`v0.7.2`) across all 6 backends.
+- **Field replacement.** A direct write `p.item=make()` evaluates the replacement before dropping the old field. An already closed field skips that drop. A conditional close uses a flag only when needed. This applies to direct fields of initialized, automatically managed structural owners. A later whole-record move or exit while the owner is only partly live still gives `E123`. See `bench/cases/destruction.py`.
 
 ### `F10` — Contextual Narrowing of Untyped Integer Constants (`FIXED in v0.6.6`)
 

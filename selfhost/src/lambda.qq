@@ -120,7 +120,7 @@ check_generic_ref(fc *FnCtx, id uint, ex Expr, as_cal bool) uint uses alloc mem 
   fc.record_caller(fid); sm.einfo[id].rk = RK_FN; sm.einfo[id].r1 = fid
   return sm.fns[fid].ret
  fc.record_call(fid)
- f = sm.fns[fid]; fc.eff |= safety_util.fn_eff(f)
+ f = sm.fns[fid]; safety_util.apply_effects(fc,fid,false)
  if fc.report && (f.fallible || f.err_n > 0):
   err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot convert fallible function to function pointer")
  sm.einfo[id].rk = RK_FNVAL; sm.einfo[id].r1 = fid
@@ -178,7 +178,7 @@ check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
   lctx.close()
  ptys.close()
  fc.record_call(fid)
- f = sm.fns[fid]; fc.eff |= safety_util.fn_eff(f)
+ f = sm.fns[fid]; safety_util.apply_effects(fc,fid,false)
  if fc.report && (f.fallible || f.err_n > 0):
   err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot convert fallible lambda to function pointer")
  sm.einfo[id].rk = RK_FNVAL; sm.einfo[id].r1 = fid
@@ -266,9 +266,6 @@ check_opt_try(fc *FnCtx, id uint, ex Expr, it uint) uint uses alloc mem io:
  sm.einfo[id].rk = RK_OPT_TRY; sm.einfo[id].r1 = it
  sm.unwrap_opt(it)
 
-lookup_close_fn(fc *FnCtx, ty, fi, ln, col uint) uint uses alloc mem io:
- drop_plan.lookup_close_fn(fc, ty, fi, ln, col)
-
 apply_close(fc *FnCtx,cf,fi,ln,col uint,drop bool) uses alloc mem io:
  if fc.report { msg = drop_plan.invalid_close(fc.sm, cf); if msg.len > 0: err_code(fc.sm.ctx, "E116", fi, ln, col, msg) }
  fc.record_call(cf,drop)
@@ -283,7 +280,7 @@ check_drop_val(fc *FnCtx, id uint, ex Expr) uint uses alloc mem io:
    t = sm.tys[pt]
    if t.kind == K_PTR && t.flag { if fc.report: err_code(ctx, "E114", e0.file, e0.line, e0.col, "'drop_val' requires a mutable pointer") }
    elif t.kind == K_PTR:
-    cf = lookup_close_fn(fc, t.a, ex.file, ex.line, ex.col)
+    cf = drop_plan.lookup_close_fn(fc, t.a, ex.file, ex.line, ex.col)
     if cf != NO: apply_close(fc,cf,ex.file,ex.line,ex.col,true)
    elif fc.report: suggest.typed(sm,"E116",e0.file,e0.line,e0.col,"'drop_val' expects '*T', got",pt)
  for i in 1..ex.ival: _=cexpr.check_expr(fc, ctx.cargs[ex.d + i].val, NO)

@@ -124,17 +124,16 @@ DrawList.measure_text(s str, scale f32 = 1.0 as f32) f32:
  ((s.len * 6 - 1) as f32) * scale
 
 DrawList.text(x, y f32, s str, color word, scale f32 = 1.0 as f32) uses alloc:
- if s.len == 0 || scale <= 0.0 as f32: return
- gw = (5.0 as f32) * scale
- gh = (7.0 as f32) * scale
- adv = (6.0 as f32) * scale
- uv_sz = _pack16(5, 7)
- cx = x
- for ch in s:
+ if s.len == 0 || scale <= 0: return
+ adv = 6 * scale
+ rec = SdfRect{=y w=5 * scale h=7 * scale fill=color =clip_xy =clip_wh flags=FLAG_GLYPH uv_wh=_pack16(5, 7)}
+ for i..s.len:
+  ch = s[i]
   if ch != ' ':
-   g = if ch > 32 && ch < 127: (ch - 32) as word else: ('?' - 32) as word
-   rects.push(SdfRect{x=cx =y w=gw h=gh fill=color =clip_xy =clip_wh glyph=g flags=FLAG_GLYPH uv_wh=uv_sz})
-  cx += adv
+   rec.x = x
+   rec.glyph = if ch > 32 && ch < 127: (ch - 32) as word else: ('?' - 32) as word
+   rects.push(rec)
+  x += adv
 
 // --- Analytical Q8 Fixed-Point SDF Math (bit-exact across all backends) ---
 
@@ -248,6 +247,41 @@ _rast_glyph(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
    if ((row_bits >> (gx as uint)) & 1) != 0:
     _blend(buf, row_off + px_i * 4, fr, fg, fb, fa)
 
+// Pixel centers in [cx - span_x, cx + span_x], clipped to [bx0, bx1).
+_interior(cx, span_x int, bx0, bx1 uint) (uint, uint):
+ if span_x > 0:
+  lo_i = (cx - span_x + 127) >> 8
+  hi_i = ((cx + span_x - 128) >> 8) + 1
+  lo_i max= bx0 as int; hi_i min= bx1 as int
+  if lo_i < hi_i: return (lo_i as uint, hi_i as uint)
+ (bx1, bx1)
+
+_shadow_alpha(d, soft_q int, sa uint) uint:
+ if d >= soft_q: return 0
+ if d <= -soft_q: return sa
+ t = (((soft_q - d) * 256) / (soft_q * 2)) as uint
+ cov = (t * t * (768 - 2 * t)) >> 16
+ (sa * cov + 128) >> 8
+
+// Matching a span shifted by one RGBA pixel proves all its pixels are identical.
+_shadow_span(buf []byte, sr, sg, sb byte, a uint):
+ if a >= 255 || (buf.len >= 64 && (buf[..buf.len - 4] as str) == (buf[4..] as str)):
+  _blend(buf, 0, sr, sg, sb, a)
+  n = 4
+  while n < buf.len:
+   bytes.copy_within(buf, n, 0, if n < buf.len - n: n else: buf.len - n)
+   n += n
+  return
+ inv = 255 - a
+ sr_a = (sr as uint) * a + 127; sg_a = (sg as uint) * a + 127; sb_a = (sb as uint) * a + 127
+ o = buf.len
+ while o >= 4:
+  o -= 4
+  buf[o] = _div255(sr_a + (buf[o] as uint) * inv) as byte
+  buf[o + 1] = _div255(sg_a + (buf[o + 1] as uint) * inv) as byte
+  buf[o + 2] = _div255(sb_a + (buf[o + 2] as uint) * inv) as byte
+  buf[o + 3] = (a + _div255((buf[o + 3] as uint) * inv + 127)) as byte
+
 _rast_shadow(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
  sr = (rec.fill & 0xff) as byte
  sg = ((rec.fill >> 8) & 0xff) as byte
@@ -265,34 +299,20 @@ _rast_shadow(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
  soft_q = _to_q8(rec.soft)
  if soft_q < 128: soft_q = 128
  ix_q = hx_q - r_q; iy_q = hy_q - r_q
- span = soft_q * 2
- lim_s = r_q - soft_q
- if lim_s > 0: lim_s = 0
- inv_s = 255 - sa
- sr_a = (sr as uint) * sa + 127; sg_a = (sg as uint) * sa + 127; sb_a = (sb as uint) * sa + 127
+ // Here ax <= min(0, r - soft). Coverage is full or depends only on y.
+ span_x = hx_q - (if r_q > soft_q: r_q else: soft_q)
+ lo, hi = _interior(cx_q, span_x, bx0, bx1)
  for py in by0..by1:
   ay = _abs_i((((py as int) << 8) + 128) - cy_q) - iy_q
   row_off = py * w * 4
-  in_y = ay <= lim_s
-  for px_i in bx0..bx1:
+  if lo < hi:
+   a = _shadow_alpha(ay - r_q, soft_q, sa)
+   if a > 0: _shadow_span(buf[row_off + lo * 4..row_off + hi * 4], sr, sg, sb, a)
+  // Only the two end segments need the full distance calculation.
+  for i in bx0..(bx1 - (hi - lo)):
+   px_i = if i < lo: i else: i + (hi - lo)
    ax = _abs_i((((px_i as int) << 8) + 128) - cx_q) - ix_q
-   if in_y && ax <= lim_s:
-    o = row_off + px_i * 4
-    if sa >= 255 { buf[o] = sr; buf[o + 1] = sg; buf[o + 2] = sb; buf[o + 3] = 255 }
-    else:
-     buf[o] = _div255(sr_a + (buf[o] as uint) * inv_s) as byte
-     buf[o + 1] = _div255(sg_a + (buf[o + 1] as uint) * inv_s) as byte
-     buf[o + 2] = _div255(sb_a + (buf[o + 2] as uint) * inv_s) as byte
-     oa = sa + _div255((buf[o + 3] as uint) * inv_s + 127)
-     buf[o + 3] = (if oa > 255: 255 else: oa) as byte
-    continue
-   d = _sdf_q8(ax, ay, r_q)
-   if d >= soft_q: continue
-   cov uint = 256
-   if d > -soft_q:
-    t = (((soft_q - d) * 256) / span) as uint
-    cov = (t * t * (768 - 2 * t)) >> 16
-   ea = (sa * cov + 128) >> 8
+   ea = _shadow_alpha(_sdf_q8(ax, ay, r_q), soft_q, sa)
    if ea > 0: _blend(buf, row_off + px_i * 4, sr, sg, sb, ea)
 
 _rast_rect_px(buf []byte, o uint, ax, ay, r_q, bw_q int, has_bdr bool, fr, fg, fb byte, fa uint, br, bg, bb byte, ba uint):
@@ -361,19 +381,11 @@ _rast_rect(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
    _fill_span(buf, (py * w + sx0) * 4, cnt, tile[..])
   return
  ix_q = hx_q - r_q; iy_q = hy_q - r_q
- // Exact opaque interior span bounds for scanline fast-path (bit-exact with full SDF).
+ // With ax <= 0, d = max(ax, ay) - r. Only x needs the extra clamp to zero.
  lim = r_q - (if has_bdr: bw_q else: 0) - 128
- if lim > 0: lim = 0
- span_x = ix_q + lim
- in_x0 = bx1; in_x1 = bx1
- if fa == 255 && span_x > 0:
-  lo_i = (cx_q - span_x + 127) >> 8
-  hi_i = ((cx_q + span_x - 128) >> 8) + 1
-  if lo_i < bx0 as int: lo_i = bx0 as int
-  if hi_i > bx1 as int: hi_i = bx1 as int
-  while lo_i < hi_i && _abs_i(((lo_i << 8) + 128) - cx_q) > span_x: lo_i++
-  while hi_i > lo_i && _abs_i((((hi_i - 1) << 8) + 128) - cx_q) > span_x: hi_i--
-  if lo_i < hi_i { in_x0 = lo_i as uint; in_x1 = hi_i as uint; _make_tile(tile[..], fr, fg, fb, 255) }
+ span_x = ix_q + (if lim < 0: lim else: 0)
+ in_x0, in_x1 = _interior(cx_q, if fa == 255: span_x else: 0, bx0, bx1)
+ if in_x0 < in_x1: _make_tile(tile[..], fr, fg, fb, 255)
  for py in by0..by1:
   ay = _abs_i((((py as int) << 8) + 128) - cy_q) - iy_q
   row_off = py * w * 4
@@ -457,6 +469,7 @@ test "gfx sdf rect layout, rasterize, ppm, checksum":
  dl.text(12.0 as f32, 16.0 as f32, "QQ 0.7", rgb(240, 244, 255), 1.0 as f32)
  dl.pop_clip()
  assert(dl.len() == 7 && dl.measure_text("QQ", 1.0 as f32) == 11.0 as f32 && dl.as_rects().len == 7)
+ assert(dl.as_rects()[4].x == 30 && dl.as_rects()[4].glyph == 16) // Space advances before '0'.
  fb = fb_new(64, 48)
  fb.clear(rgb(18, 21, 28))
  fb.rasterize(&dl)
@@ -476,3 +489,11 @@ test "gfx sdf rect layout, rasterize, ppm, checksum":
  assert(ppm.len == 13 + 64 * 48 * 3)
  dl.clear()
  assert(dl.len() == 0 && dl.cap() == cap0)
+
+test "gfx clipped shadow covers uniform rows and one distinct last pixel":
+ dl = draw_list_new()
+ dl.rect(33, 4, 1, 4, rgb(180, 42, 1))
+ dl.push_clip(1, 2, 33, 9)
+ dl.shadow(-8, 1, 50, 11, 3, 2.5, rgba(217, 124, 39, 109))
+ fb = fb_new(35, 12); fb.clear(rgba(10, 30, 90, 47)); fb.rasterize(&dl)
+ assert(fb.checksum() == 0x42c46cf5)

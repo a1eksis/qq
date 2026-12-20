@@ -2,7 +2,7 @@
 use super::collect::Checker;
 use super::fx::{FxMap, NO_TY};
 use super::safety_defer::Cleanup;
-use super::safety_state::{Dest, SCtx, State, VarId};
+use super::safety_state::{Dest, OwnerPair, SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::*;
 
@@ -44,6 +44,7 @@ pub(crate) struct Plans {
     pub by_site: FxMap<Binding, usize>,
     pub arm_moves: FxMap<Arm, usize>,
     pub changes: FxMap<ExprId, Vec<(usize, bool)>>,
+    pub fields: FxMap<usize, Vec<(usize, usize)>>,
     pub writes: FxMap<Binding, (usize, u8)>,
     pub mutations: FxMap<StmtId, usize>,
 }
@@ -313,6 +314,59 @@ impl Checker<'_> {
         }
     }
 
+    // The parent remains armed. A field needs its own effect edge even when
+    // the caller returns the whole record and never closes its other fields.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replace_field(&mut self, arena: &Arena, sid: StmtId, target: ExprId, base: ExprId, reinit: bool,
+                                own: &OwnerPair, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&base) else { return };
+        let Some(v) = sc.lookup(n) else { return };
+        let Some(&parent) = sc.auto.ids.get(&v) else { return };
+        let Expr::Field { name, .. } = arena.get_expr(target).0 else { return };
+        let Some(idx) = self.field_slot(parent, name) else { return };
+        let ty = self.expr_ty[target.0 as usize];
+        let span = arena.get_stmt(sid).1;
+        let bits = if !reinit { LIVE } else {
+            let field = format!(".{name}");
+            let mut bits = 0;
+            for ((root, path), &maybe) in &st.closed_paths {
+                if *root != v || !super::safety_state::paths_overlap(&field, path) { continue; }
+                if path != &field { bits = 0; break; }
+                bits = if maybe { LIVE | DEAD } else { DEAD };
+            }
+            if bits == 0 {
+                self.emit_e123(sc, target, span, "cannot replace a field with a closed subfield".into());
+                return;
+            }
+            bits
+        };
+        if bits & LIVE != 0 {
+            self.check_cleanup_borrow(arena, sc, st, v, ty, target, span, sum, false);
+            if own.0.contains(&v) || own.1.contains(&v) {
+                self.emit_e130(sc, target.0, span, "replacement value borrows from the record being updated".into(), None);
+            }
+            if self.drops.implicit.owners[idx].method.is_none() {
+                let method = self.lookup_close_fn(ty, span, true);
+                self.drops.implicit.owners[idx].method = method;
+                self.drops.implicit.owners[idx].span = span;
+            }
+            self.drops.implicit.owners[idx].trusted &= sc.in_trust;
+        }
+        let plan = &mut self.drops.implicit;
+        let entry = plan.writes.entry(Binding::Local(sid, 0)).or_insert((idx, 0));
+        entry.1 |= bits;
+        plan.owners[idx].flag |= entry.1 == (LIVE | DEAD);
+    }
+
+    pub(super) fn close_field(&mut self, sc: &mut SCtx, v: VarId, path: &str, id: ExprId, span: Span) {
+        let Some(&parent) = sc.auto.ids.get(&v) else { return };
+        let Some(field) = path.strip_prefix('.').and_then(|nm| self.field_slot(parent, nm)) else { return };
+        if sc.auto.conditional {
+            self.emit_e123(sc, id, span, "helper may leave an owning field only conditionally closed".into());
+        }
+        self.drops.implicit.record(id, field, false);
+    }
+
     pub(super) fn arm_write(&mut self, arena: &Arena, place: ExprId, sid: StmtId, sc: &SCtx, st: &mut State) {
         if !st.live.is_empty() && let Some(v) = self.local_root_vid(arena, place, sc)
             && let Some(bit) = st.live.get_mut(&v) && *bit != LIVE {
@@ -344,14 +398,14 @@ impl Checker<'_> {
             let Some(method) = self.lookup_close_fn(ty, span, true) else { return };
             self.drops.implicit.owners[idx].method = Some(method);
         }
-        if self.partial_drop(st, v, "", ty) || (self.explicit_close(ty) && st.closed_paths.iter().any(|(p, _)| *p == v)) {
+        if self.partial_drop(st, v, "", ty) || (self.explicit_close(ty) && st.closed_paths.keys().any(|(p, _)| *p == v)) {
             self.emit_e123(sc, id, span, format!("cannot implicitly close '{}' with a closed field", sc.name_of(v)));
         }
         self.check_cleanup_borrow(arena, sc, st, v, ty, id, span, sum, true);
         if replace.is_none() {
             let active = std::mem::take(&mut sc.iter_owners);
             // The declaration identifies the owner but does not perform the close.
-            self.invalidate_field(sc, st, v, None, id.0, span, None, true);
+            self.invalidate_field(sc, st, (v, None), None, id.0, span, None, true, None);
             sc.iter_owners = active;
             self.invalidate_arena_owner(st, v, None, None);
             st.closed.insert(v);
@@ -435,13 +489,8 @@ impl Checker<'_> {
 impl Checker<'_> {
     // A may-alias set does not identify which owner actually lost its cleanup.
     pub(super) fn check_close_roots(&mut self, sc: &mut SCtx, st: &State, id: ExprId, span: Span, mut roots: impl Iterator<Item = VarId>) {
-        if st.live.is_empty() { return; }
-        let Some(first) = roots.next() else { return };
-        for v in roots {
-            if v != first && (st.live.contains_key(&first) || st.live.contains_key(&v)) {
-                self.emit_e123(sc, id, span, "ambiguous cleanup target, close each owner in its own branch".into());
-                return;
-            }
+        if roots.any(|v| st.live.contains_key(&v)) {
+            self.emit_e123(sc, id, span, "ambiguous cleanup target, close each owner in its own branch".into());
         }
     }
 }

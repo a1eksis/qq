@@ -4,7 +4,7 @@ use super::collect::Checker;
 use super::implicit::Binding;
 use super::fx::*;
 use super::safety_defer::{merge_ret_snap, new_sctx};
-use super::lambda::is_par_mod;
+use super::lambda::{is_par_mod, send_container_args};
 use super::safety_state::*;
 use super::safety_sum::*;
 use super::safety_util::*;
@@ -24,6 +24,33 @@ struct LoopParts<'b> {
 }
 
 impl Checker<'_> {
+    pub(super) fn check_chan_send(&mut self, ty: TyId, span: Span, sc: &mut SCtx) {
+        if sc.in_trust || sc.fn_has_mem || sc.skip_send { return; }
+        if let Some((name, elem)) = self.non_send_element(ty, &mut Vec::new())
+            && sc.seen_e134.insert((span.file.0, span.start))
+        {
+            self.diags.error("E134", span, format!("'{name}<{}>' requires a Send element type", self.types.display(elem)));
+        }
+    }
+
+    // One diagnostic per source site. Walk borrowed fields and stop at the first failing element.
+    fn non_send_element(&self, ty: TyId, seen: &mut Vec<TyId>) -> Option<(&str, TyId)> {
+        if ty == NO_TY || seen.contains(&ty) { return None; }
+        seen.push(ty);
+        let mm = self.mod_meta();
+        if let Some((name, args)) = send_container_args(&self.types, mm, ty) {
+            let elem = args.iter().copied().find(|&et| !is_send_ty(&self.types, mm, et, &mut Vec::new()))?;
+            return Some((name, elem));
+        }
+        match *self.types.get(ty) {
+            Ty::Ptr { inner, .. } | Ty::Opt(inner) | Ty::Slice(inner) | Ty::Array { inner, .. } => self.non_send_element(inner, seen),
+            Ty::Struct(sid) => self.types.structs[sid.0 as usize].fields.iter().find_map(|f| self.non_send_element(f.ty, seen)),
+            Ty::Enum(eid) => self.types.enums[eid.0 as usize].variants.iter().flat_map(|v| &v.fields)
+                .find_map(|f| self.non_send_element(f.1, seen)),
+            _ => None,
+        }
+    }
+
     pub(super) fn check_safety(&mut self, arena: &Arena, start: usize) {
         let sum = self.compute_summaries(arena);
         let mut seen = Vec::new();
@@ -79,6 +106,10 @@ impl Checker<'_> {
                 self.track_local(&mut sc, &mut st, &sum, Binding::Param(self.fns[fi].id, pi), pv, *pt, sig_span, true);
                 if is_ref { self.track_enum_param(&sum, &mut st, pv, *pt); }
                 if matches!(self.types.struct_id_of(*pt), Some((_, true))) { st.seed_pointer_param(pv); }
+                if is_ref && matches!(self.types.get(*pt), Ty::Bytes | Ty::Slice(_)) {
+                    let table = matches!(*self.types.get(*pt), Ty::Slice(t) if self.copied_row(t) && is_escape_ty(&self.types, t, &mut seen));
+                    st.borrows.entry(pv).or_default().insert(SLICE_PARAM | pv | if table { ROW_TABLE } else { 0 });
+                }
                 self.check_chan_send(*pt, sig_span, &mut sc);
             }
             self.check_chan_send(ret, sig_span, &mut sc);
@@ -147,6 +178,7 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_block(&mut self, arena: &Arena, stmts: &[StmtId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
+        let depth = sc.scopes.len();
         sc.scopes.push(FxMap::default());
         sc.cleanups.push(std::mem::take(&mut sc.auto.bindings));
         let saved_rd = (!st.raii.is_empty() || !st.deferred.is_empty() || !st.deferred_paths.is_empty()
@@ -173,7 +205,7 @@ impl Checker<'_> {
         }
         sc.cleanups.pop();
         if let Some((r, d, dp)) = saved_rd { (st.raii, st.deferred, st.deferred_paths) = (r, d, dp); }
-        sc.scopes.pop();
+        sc.scopes.truncate(depth);
         last && !st.diverged
     }
 
@@ -282,12 +314,16 @@ impl Checker<'_> {
                 {
                     self.collect_place_owners(arena, *iter, sum, sc, st, &mut iown.0);
                 }
-                if self.stmt_var_ty.get(&sid).is_some_and(|&t| sum.is_owning_ty(&self.types, t)) {
+                let elem = self.stmt_var_ty.get(&sid).copied();
+                if elem.is_some_and(|t| sum.is_owning_ty(&self.types, t)) {
                     self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for'; index with '&' instead".into());
                 }
-                sc.iter_owners.push(iown.0.clone());
+                let mark = sc.iter_owners.len();
+                let copy = elem.filter(|&t| self.copied_pointer(t));
+                sc.iter_owners.extend(iown.0.iter().map(|&root| (root, copy.filter(|_| root & SLICE_PARAM != 0))));
+                if elem.is_some_and(|t| self.copied_row(t)) { iown.0.retain(|v| v & ROW_TABLE == 0); }
                 self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), idx_var.as_deref()], v0_esc: ie, v0_pa: ipa, v0_owners: iown, filter: *filter, invs, body }, sum, sc, st, fe);
-                sc.iter_owners.pop();
+                sc.iter_owners.truncate(mark);
             }
             Stmt::Defer(body) => self.register_defer(arena, sid, body, sc, st),
             Stmt::Trust { body, .. } => {
@@ -302,10 +338,11 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn safety_assign(&mut self, arena: &Arena, sid: StmtId, target: ExprId, op: AssignOp, value: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
-        let mut idx_roots = FxSet::default();
-        if expr_has_indirect_target(arena, target) { self.collect_place_owners(arena, target, sum, sc, st, &mut idx_roots); }
-        let pushed = !idx_roots.is_empty();
-        if pushed { sc.index_roots.push(idx_roots); }
+        let mark = sc.index_roots.len();
+        if expr_has_indirect_target(arena, target) {
+            let base = match *arena.get_expr(target).0 { Expr::Index { base, .. } => base, _ => target };
+            self.reserve_index(arena, target, base, sum, sc, st);
+        }
         let pa = if op == AssignOp::Set { self.is_param_alias_expr(arena, value, sum, sc, st) } else { false };
         if !st.fields.is_empty() && op == AssignOp::Set && let Some(ExprRes::Local(name)) = self.expr_res.get(&target) && sc.lookup(name).is_none() {
             self.move_views(sc, st, value, self.expr_ty[target.0 as usize], (1, sid.0), name);
@@ -316,7 +353,7 @@ impl Checker<'_> {
         let mut val_esc = self.safety_expr(arena, value, sum, sc, st, dest);
         let tt = self.expr_ty[target.0 as usize];
         let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
-        if pushed { sc.index_roots.pop(); }
+        sc.index_roots.truncate(mark);
 
         let tt_in = if tt != NO_TY { self.types.unwrap_opts(tt) } else { NO_TY };
         if op == AssignOp::Set && matches!(arena.get_expr(value).0, Expr::ArrayLit(_)) && tt_in != NO_TY && self.types.is_slice_like(tt_in) { val_esc = true; }
@@ -342,6 +379,7 @@ impl Checker<'_> {
             self.bind_checked_value(arena, vid, value, sum, sc, st);
             return;
         }
+        let mut reinit = false;
         if op != AssignOp::Set || !matches!(te, Expr::Ident(_)) {
             if op == AssignOp::Set && let Expr::Deref(inner) = te && self.revive_closed_deref(arena, *inner, sc, st) {
                 // Whole-pointee overwrite of closed (non-freed) pointer reinitializes it.
@@ -349,20 +387,22 @@ impl Checker<'_> {
                 && let Some((v, p)) = self.extract_var_path(arena, target, sc)
                 && !p.is_empty() && !st.closed.contains(&v) && !st.freed.contains(&v) && !st.moved.contains(&v) && st.is_path_closed(v, &p)
             {
+                reinit = true;
                 self.safety_expr(arena, *base, sum, sc, st, Dest::Read);
             } else {
                 self.safety_expr(arena, target, sum, sc, st, Dest::Place);
             }
+        }
+        if op == AssignOp::Set && let Expr::Field { base, .. } = te && sum.is_owning_expr(&self.types, &self.expr_ty, target) {
+            self.replace_field(arena, sid, target, *base, reinit, &own, sum, sc, st);
         }
         self.arm_write(arena, target, sid, sc, st);
         self.invalidate_target(arena, sum, sc, st, target, target.0 | (1 << 30), span);
         if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
         if op == AssignOp::Set && let Some((v, p)) = self.extract_var_path(arena, target, sc) { st.revive_path(v, &p); }
         if op == AssignOp::Set {
-            if let Some(root) = self.local_root_vid(arena, target, sc) {
-                st.add_owners(root, &own);
-                if pa { self.retain_vec_param(arena, target, root, value, sum, sc, st); }
-            }
+            let root = self.store_owners(arena, target, sum, sc, st, &own);
+            if pa && let Some(v) = root { self.retain_vec_param(arena, target, v, value, sum, sc, st); }
             self.write_pointer(arena, target, value, sum, sc, st);
         }
         if val_esc {

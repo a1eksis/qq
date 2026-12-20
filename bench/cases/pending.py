@@ -40,6 +40,12 @@ main() uses alloc mem:
 """
 
 
+_PAIR = """struct Pair: a,b Leaf
+pair() Pair: Pair{Leaf{1},Leaf{2}}
+make(n uint) Leaf uses mem { record(7); Leaf{n} }
+"""
+
+
 def _trials(label, rows, extra="", group="pending"):
     # Each trace covers failure then success. Count catches a close of zeroed storage.
     fns, main = [_GATE, extra], ["main() uses mem:"]
@@ -52,6 +58,41 @@ def _trials(label, rows, extra="", group="pending"):
 
 
 CASES = [
+    _trials("field_join", [
+        ("p=pair()\n if ok: p.a.close()\n p.a=make(p.b.n+1)", 71231723),
+        ("p=pair()\n if ok: p.a.close() else: p.b.close()\n p.a=make(3)\n p.b=make(4)", 271743177243),
+        ("p=pair()\n if ok { q=&p.a; drop_val(q) }\n p.a=make(3)\n if !ok: p.a.close()\n p.a=make(4)", 713724177324),
+        ("p=pair()\n if ok { q=&p.a; defer q.close() }\n p.a=make(3)\n if !ok: drop_val(&p)", 71231723),
+        ("p=pair()\n q=&p.a\n if ok { use item=q }\n p.a=make(3)", 71231723),
+        ("p=pair()\n ok else return\n if ok: p.a.close()\n p.a=make(3)", 211723),
+        ("p=pair()\n for i..2 { p.a=make(i+3); if ok: p.a.close() }\n p.a=make(5)", 7173742571374725),
+    ], _PAIR, group="replace"),
+    _check("field_ambiguous_close", _PAIR + """f(b bool) uses mem:
+ p=pair()
+ q=if b: &p.a else: &p.b
+ q.close()
+ p.a=Leaf{3}
+ p.b=Leaf{4}
+""", "err:E123"),
+    _check("field_partial_close", _PAIR + """struct Box: p Pair
+f(b bool) uses mem:
+ x=Box{pair()}
+ if b: drop_val(&x.p) else: x.p.a.close()
+ x.p=pair()
+""", "err:E123"),
+    _check("field_early_exit", _PAIR + """f(b bool) uses mem:
+ p=pair()
+ if b: p.a.close()
+ b else return
+ p.a=Leaf{3}
+""", "err:E123"),
+    *[
+        _check("field_replace_" + label, _PAIR + """f(b bool) uses mem:
+ p=pair()
+ if b: p.a.close()
+""" + f" {write}\n", "err:E123")
+        for label, write in [("parent", "p=pair()"), ("unpack", "p,q=(pair(),pair())")]
+    ],
     _trials("call", [
         ("send(Leaf{1},gate(ok)?)", 318351),
         ("send(fresh(),gate(ok)?)", 318351),
@@ -230,6 +271,36 @@ read(ok bool) uint!bad uses alloc:
  v.push(5)
  v[idx(ok)?+grow(&v)]
 """, selfhost_strict=True),
+    Case("m3b_index_siblings", "temporal", "run", "pass", """import std/vec
+import std/str
+struct Pair: rows,other Vec<uint>
+Pair.update(): rows[0]=self.other.pop() ?? 0
+append(b *Buf) uint uses alloc { b.push("y"); 0 }
+struct Text: a,b Buf
+main() uses alloc:
+ s=Pair{vec.new<uint>(),vec.new<uint>()}
+ s.rows.push(3)
+ s.other.push(0); s.other.push(7); s.other.push(9)
+ s.rows[0]=s.other.pop() ?? 0
+ assert(s.rows[0]==9)
+ s.update()
+ assert(s.rows[s.other.pop() ?? 1]==7 && s.other.len==0)
+ s.other.push(0)
+ assert((s.rows?[s.other.pop() ?? 1] ?? 2)==7)
+ t=Text{str.buf_new(),str.buf_new()}
+ t.a.push("x")
+ assert(t.a[append(&t.b)]=='x' && t.b.len==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    *(Case("m3b_index_sibling_" + name, "temporal", "check", "err:E132", """import std/vec
+struct Pair: rows Vec<uint>, other """ + ty + "\n" + body + "\n", selfhost_strict=True)
+      for name, ty, body in (
+        ("same", "Vec<uint>", "Pair.update(): rows[0]=self.rows.pop() ?? 0"),
+        ("outer", "Vec<uint>", "Pair.update(): rows[0]=other[rows.pop() ?? 0]"),
+        ("pointer", "*Vec<uint>", "Pair.update(): rows[0]=other.pop() ?? 0"),
+        ("alias", "Vec<uint>", "update(s Pair) uses alloc { p=&s.rows; s.rows[0]=p.pop() ?? 0 }"),
+        ("views", "Vec<str>", "Pair.read(): _=other[rows.pop() ?? 0]"),
+        ("record", "Vec<Row>", "struct Row: n uint\nPair.update(): other[0].n=rows.pop() ?? 0"),
+    )),
     Case("m3b_index_function_exit", "temporal", "run", "pass", """import std/vec
 idx(ok bool) uint!bad { ok else bad; 0 }
 opt(ok bool) ?uint: if ok: 5 else: none

@@ -9,9 +9,9 @@ ACT_DISARM = 0 as byte; ACT_ARM = 1 as byte
 BR_IF = 0; BR_ELIF = 1; BR_MATCH = 2; MATCH_UNP_TAG = 1 << 40
 TEMP_INDEX = (1 as uint) << 61; TEMP_DISCARD = (1 as uint) << 62; TEMP_NO_SKIP = (1 as uint) << 63
 
-struct LocDrop: ty, cfid, flag_lid, fi, ln, col uint, kind byte, is_param, no_init, has_rep bool
+struct LocDrop: ty, cfid, flag_lid, fi, ln, col, field_s, field_n uint, kind byte, is_param, no_init, has_rep, has_field_rep bool
 struct FlagAct: flag_lid uint, val byte
-struct RepAct: fid, lid, cfid, flag_lid uint, kind byte
+struct RepAct: fid, lid, cfid, flag_lid, target, off uint, kind byte, in_trust bool
 struct UnpDrop: fid, idx, ty, cfid, fi, ln, col uint
 struct PendDrop: fid, eid, ty, fi, ln, col uint, in_trust, is_discard, is_index bool
 
@@ -62,7 +62,7 @@ loc_drop(sm *Sema, fid, lid uint) LocDrop:
 is_local_drop_active(sm *Sema, fid, lid uint) bool:
  if fid >= sm.drops.fn_loc_n.len || lid >= sm.drops.fn_loc_n[fid]: return false
  ld = sm.drops.loc_drops[sm.drops.fn_loc_s[fid] + lid]
- ld.kind != DROP_NONE || ld.has_rep
+ ld.kind != DROP_NONE || ld.has_rep || ld.has_field_rep
 
 expr_acts(sm *Sema, eid uint) (uint, uint):
  if sm.drops.expr_act_map.len == 0: return (0, 0)
@@ -273,6 +273,14 @@ lookup_close_fn(fc *chk.FnCtx, ty, fi, ln, col uint) uint uses alloc mem io:
  elif st == CL_LIMIT:
   mono.emit_mono_limit(fc.sm, fi, ln, col, fc.report)
  NO
+
+resolve_close(fc *chk.FnCtx, cfs *Vec<uint>, ty, fi, ln, col uint, tf bool=false) uint uses alloc mem io:
+ sm = fc.sm; cf = lookup_close_fn(fc, ty, fi, ln, col)
+ if cf == NO: return NO
+ msg = invalid_close(sm, cf)
+ if msg.len > 0: err_code(sm.ctx, "E116", fi, ln, col, msg)
+ fc.in_trust = tf; fc.record_call(cf, true); fc.in_trust = false
+ safety_util.push_u_uniq(cfs, cf); cf
 
 invalid_close(sm *Sema, fid uint) str uses alloc mem:
  use pending = vec.new<uint>(); use seen = vec.new<uint>()

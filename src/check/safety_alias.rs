@@ -1,13 +1,28 @@
 //! E132 checks across independent operands of a call, record or array.
 use super::collect::Checker;
-use super::fx::NO_TY;
+use super::fx::{FxSet, NO_TY};
 use super::safety_borrow::{PlaceBorrow, PlaceKey};
-use super::safety_state::{SCtx, State, VarId, paths_overlap};
+use super::safety_state::{OwnerPair, ROW_TABLE, SCtx, SLICE_PARAM, State, VarId, paths_overlap};
 use super::safety_sum::SafetySummaries;
 use super::safety_util::contains_mut_ptr;
 use super::*;
 
 type Inputs<'a> = (&'a Arena, &'a SafetySummaries, &'a State);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    Constant(u64),
+    Local(VarId),
+}
+
+impl Bound {
+    fn strictly_before(self, other: Self) -> bool {
+        matches!((self, other), (Self::Constant(a), Self::Constant(b)) if a < b)
+    }
+    fn at_most(self, other: Self) -> bool {
+        self == other || self.strictly_before(other)
+    }
+}
 
 #[derive(Default)]
 struct Operand {
@@ -18,9 +33,15 @@ struct Operand {
     arena_slot: bool,
 }
 
+// Matching '#descriptor' keys already have exact index paths. Different
+// descriptors can have different offsets into the very same backing array.
+fn alias_overlap(a: &str, b: &str) -> bool {
+    if a.starts_with('#') || b.starts_with('#') { a != b } else { paths_overlap(a, b) }
+}
+
 impl Operand {
     fn conflicts(&self, root: &str, path: &str, mutable: bool) -> bool {
-        self.borrows.iter().any(|(r, _, p, m)| (*m || mutable) && root == r && paths_overlap(path, p))
+        self.borrows.iter().any(|(r, _, p, m)| (*m || mutable) && root == r && alias_overlap(path, p))
     }
 }
 
@@ -29,6 +50,92 @@ fn literal(arena: &Arena, id: ExprId) -> bool {
 }
 
 impl Checker<'_> {
+    pub(super) fn push_address(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, mutable: bool, out: &mut Vec<PlaceBorrow>) {
+        self.push_keys(arena, id, mutable, sc, st, out);
+        let Expr::Index { base, .. } = *arena.get_expr(id).0 else { return };
+        if !self.is_ty(base, |t| matches!(t, Ty::Bytes | Ty::Slice(_))) { return; }
+        let via = match self.expr_res.get(&base) {
+            Some(ExprRes::Local(n)) => sc.lookup(n).map(|v| format!("#{v}")),
+            _ => None,
+        };
+        for o in self.expr_owners(arena, base, sum, sc, st).0 {
+            out.push((format!("#{o}"), sc.name_of(o).to_string(), via.clone().unwrap_or_default(), mutable));
+        }
+    }
+
+    pub(super) fn store_base(arena: &Arena, mut id: ExprId) -> ExprId {
+        while let Expr::Slice { base, .. } = *arena.get_expr(id).0 { id = base; }
+        id
+    }
+
+    pub(super) fn store_owners(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State, own: &OwnerPair) -> Option<VarId> {
+        if own.0.is_empty() && own.1.is_empty() { return self.local_root_vid(arena, id, sc); }
+        let mut cur = id;
+        let place = loop {
+            match *arena.get_expr(cur).0 {
+                Expr::Field { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Struct(_))) => cur = base,
+                Expr::Index { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Array { .. })) => cur = base,
+                Expr::Index { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Slice(_))) => break Self::store_base(arena, base),
+                _ => break id,
+            }
+        };
+        let dst = self.local_root_vid(arena, place, sc);
+        if place != id { self.share_store((arena, sum), place, dst, sc, st, own); }
+        if let Some(v) = dst { st.add_owners(v, own); }
+        dst
+    }
+
+    // An indexed store also reaches earlier copies of the same incoming slice.
+    pub(super) fn share_store(&self, (arena, sum): (&Arena, &SafetySummaries), base: ExprId, dst: Option<VarId>, sc: &SCtx, st: &mut State, own: &OwnerPair) {
+        if (own.0.is_empty() && own.1.is_empty()) || !self.is_ty(base, |t| matches!(t, Ty::Slice(_))) { return; }
+        let Some(fid) = sc.auto.caller else { return };
+        let owners = self.expr_owners(arena, base, sum, sc, st).0;
+        let mut aliases = Vec::new();
+        for (i, (_, ty, _)) in self.fns[fid.0 as usize].params.iter().enumerate() {
+            if *ty != self.expr_ty[base.0 as usize] { continue; }
+            let Some(&v) = sc.decl_vids.get(&(0, i as u32 + 1)) else { continue };
+            let tag = SLICE_PARAM | v;
+            let Some(root) = [tag, tag | ROW_TABLE].into_iter().find(|r| owners.contains(r)) else { continue };
+            aliases.extend(st.borrows.iter().filter_map(|(&w, bs)| (Some(w) != dst && bs.contains(&root)).then_some(w)));
+        }
+        for w in aliases { st.add_owners(w, own); }
+    }
+
+    // A scalar pointer chain cannot reach the table of pointers containing it.
+    pub(super) fn copied_pointer(&self, mut t: TyId) -> bool {
+        if t == NO_TY || !matches!(self.types.get(t), Ty::Ptr { .. }) { return false; }
+        while let Ty::Ptr { inner, .. } = self.types.get(t) { t = *inner; }
+        matches!(self.types.get(t), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
+    }
+
+    // An index pins its entire owner unless both operands directly select
+    // independent scalar Vec/Buf fields. A pointer expression is not such a proof.
+    pub(super) fn index_slot(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State) -> Option<(VarId, usize)> {
+        if !self.scalar_storage(id) { return None; }
+        match *self.expr_res.get(&id)? {
+            ExprRes::SelfField(_, f) => Some((sc.self_vid?, f)),
+            ExprRes::FieldAccess(_, f) => {
+                let Expr::Field { base, .. } = *arena.get_expr(id).0 else { return None };
+                if let Some(ExprRes::Local(n)) = self.expr_res.get(&base) && let Some(v) = sc.self_vid && sc.lookup(n) == Some(v) {
+                    return Some((v, f));
+                }
+                self.local_root_vid(arena, id, sc)?;
+                self.inline_field(arena, id, sc, st)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn reserve_index(&self, arena: &Arena, id: ExprId, base: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
+        let mut roots = FxSet::default();
+        self.collect_place_owners(arena, id, sum, sc, st, &mut roots);
+        if roots.len() == 1 && let Some((v, f)) = self.index_slot(arena, base, sc, st) && roots.contains(&v) {
+            sc.index_roots.push((v, Some(f)));
+        } else {
+            sc.index_roots.extend(roots.into_iter().map(|v| (v, None)));
+        }
+    }
+
     pub(super) fn array_view(&self, id: ExprId, dest: TyId) -> bool {
         self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && dest != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(dest))
     }
@@ -51,8 +158,9 @@ impl Checker<'_> {
     }
 
     // Direct slices of one scalar array have a common origin. A slice descriptor
-    // can be rebound, so only compare it across two side-effect-free arguments.
-    fn slice_bounds(&self, arena: &Arena, sc: &SCtx, id: ExprId, pair: bool) -> Option<(VarId, u64, u64)> {
+    // and a dynamic split point must stay fixed during argument evaluation.
+    // Only read locals across two direct slices with side-effect-free bounds.
+    fn slice_bounds(&self, arena: &Arena, sc: &SCtx, id: ExprId, pair: bool) -> Option<(VarId, Bound, Bound)> {
         let Expr::Slice { base, start, end } = *arena.get_expr(id).0 else { return None };
         let ExprRes::Local(name) = self.expr_res.get(&base)? else { return None };
         let ty = self.expr_ty[base.0 as usize];
@@ -67,13 +175,15 @@ impl Checker<'_> {
         let bound = |id: ExprId| {
             if self.expr_ty[id.0 as usize] != self.types.u64_ { return None; }
             match (arena.get_expr(id).0, self.expr_res.get(&id)) {
-                (Expr::Int(n), _) | (Expr::Ident(_), Some(ExprRes::Const(n))) => Some(*n),
+                (Expr::Int(n), _) | (Expr::Ident(_), Some(ExprRes::Const(n))) => Some(Bound::Constant(*n)),
+                (Expr::Ident(_), Some(ExprRes::Local(n))) if pair => sc.lookup(n).map(Bound::Local),
                 _ => None,
             }
         };
-        let lo = start.map_or(Some(0), bound)?;
-        let hi = end.map_or(Some(len), bound)?;
-        if lo > hi || hi > len { return None; }
+        let limit = Bound::Constant(len);
+        let lo = start.map_or(Some(Bound::Constant(0)), bound)?;
+        let hi = end.map_or(Some(limit), bound)?;
+        if hi.strictly_before(lo) || limit.strictly_before(hi) || limit.strictly_before(lo) { return None; }
         Some((sc.lookup(name)?, lo, hi))
     }
 
@@ -86,7 +196,7 @@ impl Checker<'_> {
         let part = |arg: &CallArg| self.slice_bounds(arena, sc, arg.value, args.len() == 2);
         if let (Some((x, lo, hi)), Some((y, start, end))) = (args.get(i).and_then(part), args.get(j).and_then(part)) {
             let f = fid.0 as usize;
-            return x == y && (hi <= start || end <= lo)
+            return x == y && (hi.at_most(start) || end.at_most(lo))
                 && sum.fn_ret_borrows[f] | sum.fn_ret_arena[f] | sum.fn_stores_global[f] == 0;
         }
         let field = |idx| {
@@ -188,7 +298,7 @@ impl Checker<'_> {
                 if hit.is_none() {
                     hit = b.mutations.iter().find_map(|(r, name, p, _)| {
                         let borrowed = a.conflicts(r, p, true) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j));
-                        (borrowed || a.reads.iter().chain(&a.arenas).any(|(root, _, path)| root == r && paths_overlap(path, p))).then_some(name)
+                        (borrowed || a.reads.iter().chain(&a.arenas).any(|(root, _, path)| root == r && alias_overlap(path, p))).then_some(name)
                     });
                 }
                 if let Some(dn) = hit {

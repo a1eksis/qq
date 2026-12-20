@@ -374,10 +374,19 @@ impl Lowerer<'_> {
     }
 
     fn drain_pending_to(&mut self, target_len: usize) {
+        // Defers run newest first. Move each hidden scope aside only once per exit.
+        let mut later = Vec::new();
         while self.pending_cleanups.len() > target_len && !self.terminated {
-            let c = self.pending_cleanups.pop().unwrap();
-            self.exec_cleanup(c);
+            match self.pending_cleanups.pop().unwrap() {
+                Cleanup::Defer(sid, depth) => {
+                    let Stmt::Defer(body) = self.c.program.arena.get_stmt(sid).0 else { unreachable!() };
+                    later.extend(self.scopes.drain(depth..).rev());
+                    self.lower_tail(body, crate::mir::lower::TailDest::None);
+                }
+                Cleanup::Close { var_loc, is_ptr, method, flag } => self.run_drop(var_loc, is_ptr, method, flag),
+            }
         }
+        self.scopes.extend(later.into_iter().rev());
         self.pending_cleanups.truncate(target_len);
     }
 
@@ -385,21 +394,21 @@ impl Lowerer<'_> {
         let orig_len = self.cleanups.len();
         if !self.terminated {
             if !self.in_cleanup && orig_len > start_depth {
-                self.pending_cleanups = self.cleanups[start_depth..].to_vec();
+                self.pending_cleanups.extend_from_slice(&self.cleanups[start_depth..]);
                 (self.in_cleanup, self.cleanup_base, self.cleanup_end) = (true, start_depth, orig_len);
                 self.drain_pending_to(0);
                 (self.in_cleanup, self.cleanup_base, self.cleanup_end) = (false, 0, 0);
             } else if self.in_cleanup && start_depth >= self.cleanup_end && orig_len > start_depth {
                 let target = self.pending_cleanups.len();
                 let prev_end = std::mem::replace(&mut self.cleanup_end, orig_len);
-                self.pending_cleanups.extend(self.cleanups[start_depth..].iter().cloned());
+                self.pending_cleanups.extend_from_slice(&self.cleanups[start_depth..]);
                 self.drain_pending_to(target);
                 self.cleanup_end = prev_end;
             } else if self.in_cleanup && start_depth < self.cleanup_end {
                 let lo = start_depth.min(self.cleanup_base);
                 let mut items = self.cleanups[lo..self.cleanup_base].to_vec();
-                items.extend(self.pending_cleanups.iter().cloned());
-                items.extend(self.cleanups[self.cleanup_end..].iter().cloned());
+                items.extend_from_slice(&self.pending_cleanups);
+                items.extend_from_slice(&self.cleanups[self.cleanup_end..]);
                 let prev_pending = std::mem::replace(&mut self.pending_cleanups, items);
                 let (prev_base, prev_end) = (self.cleanup_base, self.cleanup_end);
                 (self.cleanup_base, self.cleanup_end) = (lo, orig_len);
@@ -409,18 +418,6 @@ impl Lowerer<'_> {
         }
         if pop {
             self.cleanups.truncate(start_depth);
-        }
-    }
-
-    fn exec_cleanup(&mut self, c: Cleanup) {
-        match c {
-            Cleanup::Defer(sid, depth) => {
-                let Stmt::Defer(body) = self.c.program.arena.get_stmt(sid).0 else { unreachable!() };
-                let later = self.scopes.split_off(depth);
-                self.lower_tail(body, crate::mir::lower::TailDest::None);
-                self.scopes.extend(later);
-            }
-            Cleanup::Close { var_loc, is_ptr, method, flag } => self.run_drop(var_loc, is_ptr, method, flag),
         }
     }
 

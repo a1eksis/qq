@@ -84,25 +84,6 @@ _branches(sc *SCtx,st *State,id,call,off uint,out *Vec<_Path>) bool uses alloc:
   if !_tail(sc,st,el.b_s,el.b_n,call,off,out): ok=false
  ok
 
-// Returning a field through a single temporary preserves the same address.
-getter_result(sm *Sema,fid uint) uint:
- f=sm.fns[fid]
- if f.req_n!=0 || f.ens_n!=0 || f.body_n==0 || f.body_n>2: return NO
- last=sm.ctx.stmts[sm.ctx.ids[f.body_s+f.body_n-1]]
- if !(last.kind in SK_EXPR,SK_RETURN) || last.a==NO: return NO
- if f.body_n==1: return last.a
- local_init(sm,sm.ctx.ids[f.body_s],last.a)
-
-local_init(sm *Sema,sid,id uint) uint:
- ret=sm.einfo[id]
- if ret.rk!=RK_LOCAL: return NO
- first=sm.ctx.stmts[sid]
- if first.kind==SK_DECL && sm.sinfo[sid].var_id==ret.r1: return first.b
- if first.kind==SK_ASSIGN && first.b==AO_SET:
-  ei=sm.einfo[first.a]
-  if ei.rk==RK_LOCAL && ei.r1==ret.r1: return first.c
- NO
-
 // A getter can return &p.field or a pointer stored in a field.
 _getter(sc *SCtx,st *State,call,val uint,out *Vec<_Path>) bool uses alloc:
  sm=sc.sm; ex=sm.ctx.exprs[val]; take=ex.kind==EK_ADDROF
@@ -212,7 +193,7 @@ _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<_Path>) bool uses alloc:
   use refs=vec.new<_Path>()
   if ci.rk==RK_FN:
    if address:
-    v=getter_result(sm,ci.r1)
+    v=safety_util.getter_result(sm,ci.r1)
     if v!=NO && _getter(sc,st,id,v,out): return true
    if _single_body(sm,ci.r1)!=NO:
     if _tail(sc,st,sm.fns[ci.r1].body_s,1,id,off,&refs) { _resolve(sc,st,&refs,out); return true }
@@ -329,6 +310,13 @@ _values(sc *SCtx,st *State,id uint,incoming bool=false) Vec<_Path> uses alloc:
       if t!=NO && sm.is_ptr(t) && sm.tys[t].a==sm.tys[ei.ty].a: input.push(_Path{pi 0 Projection{}})
  input
 
+// Closing an inline field through a local pointer leaves its parent armed.
+projected(sc *SCtx,st *State,id uint,out ?*Vec<CPath> = none) bool uses alloc:
+ if !sc.dl.active || id==NO || sc.sm.einfo[id].ty==NO || !sc.sm.is_ptr(sc.sm.einfo[id].ty): return false
+ use roots=_values(sc,st,id)
+ for p in roots { if p.via.pid==0 || p.base>=sc.dl.nloc || sc.dl.elig[p.base]==0: return false }
+ if v=out { for p in roots { if v.len==0 || v[0].vid!=p.base || v[0].pid+1!=p.via.pid: v.push(CPath{vid=p.base pid=p.via.pid-1}) } }
+ roots.len>0
 pointer_roots(sc *SCtx,st *State,id uint,out *Vec<uint>) uses alloc:
  sm=sc.sm; ei=sm.einfo[id]
  if !(ei.rk in RK_FIELD,RK_LOCAL) || ei.ty==NO || !sm.is_ptr(ei.ty): return
@@ -355,6 +343,7 @@ _close_alias(sc *SCtx,st *State,vid,v,cid,fi,ln,col uint,kd str) uses alloc mem 
   for j..paths.len { if paths[j]==path { dup=true; break } }
   if !dup: paths.push(path)
  if paths.len==0: paths.push("")
+ if paths.len>1 && v<st.live.len && st.live[v]!=0: emit_e123(sc,cid,fi,ln,col,"ambiguous cleanup target, close each owner in its own branch")
  for path in paths: safety.close_vid(sc,cid,v,path,fi,ln,col,st,kd,cid|(1<<30),vid)
  if v!=vid: _=state_set_inv(st,vid,invalidated(v,fi,ln,col),true)
 
@@ -390,7 +379,9 @@ affect_pointers(sc *SCtx,st *State,target,cid,fi,ln,col uint,kd str) uses alloc 
      if v==root.vid: continue
      path=_name(sc,roots[i].via); dup=false
      for j..i:
-      if roots[j].base==v && _name(sc,roots[j].via)==path { dup=true; break }
+      if roots[j].base!=v: continue
+      if _name(sc,roots[j].via)==path { dup=true; break }
+      if v<st.live.len && st.live[v]!=0: emit_e123(sc,cid,fi,ln,col,"ambiguous cleanup target, close each owner in its own branch")
      if dup: continue
      if suffix.len>0: path=pool.join2(sc.sp,path,suffix)
      safety.close_vid(sc,cid,v,path,fi,ln,col,st,kd,key,skip)
@@ -465,6 +456,9 @@ retain_vec_param(sc *SCtx,st *State,dst,v,src uint) uses alloc:
 // A stored view may refer to a pointer parameter even when that parameter has no local borrow edges.
 retain_arg(sc *SCtx,st *State,id,dst,v,src,idx uint) uses alloc mem io:
  sm=sc.sm
+ if sc.c_obn[idx]>0 || sc.c_oan[idx]>0:
+  use aliases=safety_alias.store_aliases(sc,st,v,dst)
+  for alias in aliases: safety_expr.add_flat_own(sc,st,alias,idx)
  if v!=NO { safety_expr.add_flat_own(sc,st,v,idx); retain_vec_param(sc,st,dst,v,src) }
  ei=sm.einfo[src]
  if ei.ty==NO || !sm.is_ptr(ei.ty) || !sc.sum.is_owning_ty(sm,sm.tys[ei.ty].a): return

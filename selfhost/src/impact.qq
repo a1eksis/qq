@@ -8,31 +8,35 @@ Graph.clear():
 
 // Invert the same resolved edges as tree shaking. Include function values, interface
 // conversions and synthetic closures/drops. Global initializers connect their dependencies to users.
-Graph._build(sm *Sema):
+Graph._build(sm *Sema,conservative bool):
  nf = sm.fns.len; n = nf + sm.globals.len
- heads.reserve(n)
- use seen = vec.with_cap<bool>(n); use calls = vec.new<uint>()
+ // For test selection only, add a node reaching every unresolved call.
+ size=n+(conservative as uint)
+ heads.reserve(size)
+ use seen = vec.with_cap<bool>(size); use calls = vec.new<uint>()
  use no_globals = vec.new<bool>(); use no_arrays = vec.new<bool>()
- for _..n { heads.push(NO); seen.push(false) }
+ for _..size { heads.push(NO); seen.push(false) }
  // Prepend in reverse order so equal-depth siblings follow the checked function table.
  for k..n:
-  walk = reach.Walk{=sm fn_live=&seen glob_live=&no_globals ca_live=&no_arrays wl=&calls split_globals=true}
+  walk = reach.Walk{=sm fn_live=&seen glob_live=&no_globals ca_live=&no_arrays wl=&calls split_globals=true watch_calls=conservative}
   id = n - k - 1
   if id < nf: reach.walk_fn(&walk, id)
   else: reach.walk_global(&walk, id - nf)
+  if walk.indirect: calls.push(n)
   for c in calls:
    edges.push(chk.CgEdge{id, heads[c]}); heads[c] = edges.len - 1
    seen[c] = false
   calls.clear()
 
-Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>):
+Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>, conservative bool=false):
  nf = sm.fns.len; n = nf + sm.globals.len
  for i..n:
   root = i < nf && (sm.fns[i].decl as uint) == decl
   depth.push(if root: 0 else: NO)
   if root: ids.push(i)
  if ids.len == 0: return
- if heads.len == 0: _build(sm)
+ if conservative { depth.push(0); ids.push(n) }
+ if heads.len!=depth.len { clear(); _build(sm,conservative) }
  i = 0
  while i < ids.len:
   id = ids[i]; i++
@@ -41,8 +45,7 @@ Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>):
    caller = edges[e].caller; e = edges[e].next
    if depth[caller] == NO { depth[caller] = depth[id] + 1; ids.push(caller) }
 
-Graph.report(sm *Sema, query str, count, json, tests bool, b *Buf) str uses alloc mem:
- ctx = sm.ctx
+_resolve(ctx *Ctx,query str) (uint,str):
  decl = 0
  for m in ctx.mods:
   for j..m.decl_n:
@@ -50,9 +53,26 @@ Graph.report(sm *Sema, query str, count, json, tests bool, b *Buf) str uses allo
    if d.kind != DK_FN: continue
    fd = ctx.fndecls[d.a]
    if !sym.matches(m.name, fd.recv, fd.name, query): continue
-   if decl != 0: return "ambiguous function, qualify with module or receiver"
+   if decl != 0: return (0,"ambiguous function, qualify with module or receiver")
    decl = d.a + 1
- if decl == 0: return "function not found"
+ (decl,if decl==0: "function not found" else: "")
+
+// Depth is indexed by function ID. An empty vector keeps all root tests.
+affected(sm *Sema,query str,depth *Vec<uint>) str uses alloc mem:
+ decl,msg=_resolve(sm.ctx,query)
+ if msg.len>0: return msg
+ use graph=Graph{}
+ use ids=vec.new<uint>()
+ depth.reserve(sm.fns.len+sm.globals.len+1)
+ graph._collect(sm,decl,&ids,depth,true)
+ for i..sm.globals.len:
+  if depth[sm.fns.len+i]!=NO && reach.startup(sm,i) { depth.clear(); break }
+ ""
+
+Graph.report(sm *Sema, query str, count, json, tests bool, b *Buf) str uses alloc mem:
+ ctx = sm.ctx
+ decl,msg=_resolve(ctx,query)
+ if msg.len>0: return msg
  use ids = vec.new<uint>(); use depth = vec.with_cap<uint>(sm.fns.len + sm.globals.len)
  _collect(sm, decl, &ids, &depth)
  // Traverse each specialization independently, then emit each source declaration once.

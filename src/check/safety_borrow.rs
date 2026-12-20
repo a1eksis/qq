@@ -88,6 +88,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn collect_owners(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
+        let prior = (!st.borrows.is_empty() && self.copied_row(self.expr_ty[id.0 as usize])).then(|| std::mem::take(&mut out.0));
+        self.all_owners(arena, id, sum, sc, st, out);
+        if let Some(prev) = prior { out.0.retain(|v| v & ROW_TABLE == 0); out.0.extend(prev); }
+    }
+
+    fn all_owners(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
         use RuntimeFn as R;
         match arena.get_expr(id).0 {
             Expr::AddrOf(inner) => {
@@ -374,11 +380,9 @@ impl Checker<'_> {
             self.push_arg_borrows(arena, e, em, sum, sc, st, out);
         };
         match arena.get_expr(arg).0 {
-            Expr::AddrOf(inner) => { self.push_keys(arena, *inner, eff_mut, sc, st, out); return; }
-            Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Slice(_) | Ty::Bytes)) => {
-                self.push_arg_borrows(arena, *base, eff_mut, sum, sc, st, out);
-                return;
-            }
+            Expr::AddrOf(inner) => return self.push_address((arena, sum, st), sc, *inner, eff_mut, out),
+            Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Slice(_) | Ty::Bytes)) =>
+                return self.push_arg_borrows(arena, *base, eff_mut, sum, sc, st, out),
             Expr::Field { base, name } if name == "ptr" && matches!(self.expr_res.get(base), Some(ExprRes::SelfField(..) | ExprRes::Global(..))) => {
                 let bt = self.expr_ty[base.0 as usize];
                 if bt != NO_TY && (matches!(self.types.get(bt), Ty::Array { .. }) || self.vec_buf_elem(bt).is_some()) {

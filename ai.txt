@@ -1,4 +1,4 @@
-# qq v0.7.5 Agent Bootstrap
+# qq v0.7.6 Agent Bootstrap
 Statically typed, no-GC, lifetime-free systems lang. 1 file=1 mod; pub default, _name priv; peer/std auto-resolve; Vec/Buf preloaded.
 
 ## Syntax & Types
@@ -15,7 +15,7 @@ Ops & numbers: wrapping +-*, trapping /%, masked <<>>, lo<=x<=hi, x in 1,2, s?[i
 ## Top 10 Traps
 1. : a; b fails E017; use { a; b } (no :) or indent.
 2. E116 for mixed int/float or unproven narrowing. For x uint, b byte=x&255, b=x>>56 or b=x%256 fit. Use as to truncate.
-3. Dynamic-bound mut sub-slices fail E132; constant-disjoint local-array/same-slice ranges (a[0..32],a[32..44]) are allowed on non-retaining calls.
+3. Avoid E132 with disjoint constant ranges or f(a[..m],a[m..]) on one scalar array/slice. Use a local uint m and a direct non-retaining pair.
 4. mem whitelist (E105/E116): *p safe; p+1 p[i] .ptr load/store int->*T/Enum str->bytes need mem/trust.
 5. Zero-import std/peers: str.buf_new() vec.new<uint>() auto-resolve; _name priv (E113).
 6. Grouped types apply left: f(a,b *T) types BOTH *T; f(a,b) defaults BOTH uint.
@@ -41,16 +41,16 @@ main() uses io alloc: print_u(run("42")!bad: 0)
 
 ## Agent CLI
 Check: qq c [--json --warn-leaks] F; --fix --dry-run --json/--atomic (E104/105/112).
-Inspect: qq s(sigs) m(map) x Name -b 512(byte cap) impact T.m --tests --json.
-Test: qq t, d(diff vs interp -k S), v, safety --json, cost --json.
+Inspect via qq explain E130 [--json] (offline), s(sigs) m(map) x Name -b 512(byte cap) impact T.m --tests --json.
+Test with qq t or d(diff vs interp), -k S or --affected Name (one root, keeps possible indirect callers). Also v, safety --json, cost --json.
 Serve: qq serve [files] (JSON lines: c s x Name [-b N] safety cost impact Name [--tests --count], <=4096B, EOF exits).
-Build: qq build -t aarch64(-linux|-raw) x86_64-(linux|windows|raw) wasm32 web c11 native [-O0..3 --release --unchecked --freestanding --stack-limit N] F (bounds ON in --release).
+Build: qq build -t aarch64(-linux|-raw) x86_64-(linux|windows|raw) riscv64-(linux|raw) wasm32 web c11 native [-O0..3 --release --unchecked --freestanding --stack-limit N] F (bounds ON in --release).
 
-## Stdlib (48 mods, mod.sym; *=0 trust)
+## Stdlib (53 mods, mod.sym; *=0 trust)
 aead*: ChaCha20 XChaCha20-Poly1305
 async: Runtime Step Waker timers
 bytes: LE/BE fill reverse crc32 Writer
-cli: parse Args has get get_u64
+cli*: parse Args has get get_u64
 crypto: SHA256 HMAC HKDF B64 hex ct_eq
 csv*: RFC4180 Reader Row Table parse_all write_row
 ed25519*: Ed25519 keygen sign verify
@@ -58,40 +58,45 @@ fs: File read write atomic dir
 gfx*: 64B SdfRect DrawList 5x7 font SDF Framebuffer PPM CRC32
 gzip: DEFLATE/gzip decode crc32
 gzip_enc: DEFLATE/gzip encode
-h2: HTTP/2 frames HEADERS pseudo_order
-hpack: HPACK DynTable Huffman enc/dec
-http: HTTP/1.1 + PQ HTTPS(tls_net)
+h2*: HTTP/2 frames HEADERS pseudo_order flow-control
+hpack*: HPACK DynTable Huffman enc/dec
+html*: zero-copy HTML5 scanner attrs entity decode
+http: HTTP/1.1 + get_url + PQ HTTPS(tls_net)
+http_wire*: checked HTTP token/decimal/chunk/line parsers
 io: print println eprint write_all_fd
 json: RFC8259 Parser push_str/f64
 json_ext: float parse/fmt pretty
-log: JSON logger DEBUG..ERR
+kv*: crash-safe CRC32 WAL KV store put/get/del/batch/compact
+log*: JSON logger DEBUG..ERR
 map: StrMap U64Map (new_keyed)
 math: sin cos tan exp ln pow sqrt clamp
 mem: Arena push dup [trust arena]
-net: TcpListener TcpStream Poller
+metal: pure-QQ Apple Silicon Metal GPU instanced-SDF renderer
+net: TcpListener TcpStream connect_for_write Poller
 os: argc argv env now_ns pid
 par: Work RangeWork parallel
-path: join dir base ext stem clean
+path*: join dir base ext stem clean is_safe_rel
 png*: RFC2083 lossless PNG encode_rgba/rgb decode
 pq*: ML-KEM-768 KEM
 rand: xoshiro256** Rng CSPRNG
-regex: Regex Match Captures NFA
-regex_ext: regex opcodes
+regex*: Regex Match Captures NFA PikeVM
+regex_ext*: regex opcodes
+serde*: comptime reflection JSON & binary to/from_json/bin eq<T>
 sha3*: SHA3-256/512 SHAKE Keccak256
 sha512*: SHA512 SHA384 HMAC-512/384
-sort: sort_u64 sort_i64 sort_by bsearch_u64
+sort: sort_u64 sort_i64 sort_str sort_by bsearch_u64
 str: UTF-8 Buf find parse/fmt_u64
 sync: Atomic Mutex Cond RwLock Chan Pool
-tar: USTAR PAX Archive Writer
-testing: ok eq_u ne_u eq_s
-time: Instant Dur from_ns
+tar*: USTAR PAX Archive Writer
+testing*: ok eq_u ne_u eq_s
+time*: Instant Dur DateTime RFC3339 parse/fmt
 tls*: TLS 1.3 JA3 JA4
 tls13*: TLS1.3 key_sched records X25519MLKEM768
 tls_net*: PQ TLS1.3+Ed25519 TlsStream over TCP
 toml*: TOML 1.0 Doc Item
 ui*: 0-alloc immediate UI + reflected Ui.edit<T>
-url: Url parse encode query
+url*: Url parse encode normalize_path query
 vec: Vec<T> new push pop at retain sort_by
-web: -t web DOM Events Canvas2D blit_rgba
+web: -t web DOM Events typed state WebGPU/Canvas2D blit_rgba
 ws*: RFC6455 WebSocket SHA1 handshake frames
 x25519*: X25519 X25519MLKEM768

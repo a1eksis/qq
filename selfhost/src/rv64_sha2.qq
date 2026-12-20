@@ -1,0 +1,151 @@
+/// Pure RV64I CPU runtime thunks: SHA-256 single-block compress, IEEE 802.3 CRC-32,
+/// `memmove`, `memset`, and `str_eq` (shared by `riscv64-linux` and `riscv64-raw`).
+
+import rv64_asm.*
+import a64_asm: put32
+
+_ror32(a *Asm, rd, rs, n, tmp uint) uses alloc:
+ a.srliw(rd, rs, n)
+ a.slliw(tmp, rs, 32 - n)
+ a.or_(rd, rd, tmp)
+
+/// Emits pure RV64I scalar SHA-256 single-block compress (`a0 = st *u32`, `a1 = blk const *byte`).
+emit_sha256_block(a *Asm, ro *Buf) uint uses alloc:
+ while (ro.len & 15) != 0: ro.push_byte(0)
+ k_off = ro.len
+ for i..64: put32(ro, a64_sha2.k_word(i))
+ entry = a.pos()
+ a.addi(SP, SP, -384 as int)
+ a.sd(RA, SP, 288 as int); a.sd(FP, SP, 296 as int)
+ a.sd(S1, SP, 304 as int); a.sd(S2, SP, 312 as int)
+ for k..8: a.sd(S3 + k, SP, (320 + k * 8) as int)
+ a.mv(S1, A0)
+ emit_ro_addr(a, S2, k_off)
+ // Snapshot initial H[0..7] into [sp + 256 .. +287]
+ for k..8 { a.lw(T0, S1, (k * 4) as int); a.sw(T0, SP, (256 + k * 4) as int) }
+ // Load 16 big-endian 32-bit words from blk (alignment-safe) into W[0..15] at [sp + 0..63]
+ a.li(T0, 0)
+ lp_b = a.pos()
+ a.add(T1, A1, T0)
+ a.lbu(A2, T1, 0 as int); a.slli(A2, A2, 24)
+ a.lbu(A3, T1, 1 as int); a.slli(A3, A3, 16); a.or_(A2, A2, A3)
+ a.lbu(A3, T1, 2 as int); a.slli(A3, A3, 8); a.or_(A2, A2, A3)
+ a.lbu(A3, T1, 3 as int); a.or_(A2, A2, A3)
+ a.add(T2, SP, T0); a.sw(A2, T2, 0 as int)
+ a.addi(T0, T0, 4 as int); a.li(T3, 64); a.b_pos(BR_LTU, T0, T3, lp_b)
+ // Expand message schedule W[16..63]
+ lp_s = a.pos()
+ a.add(T1, SP, T0)
+ a.lw(A2, T1, -60 as int); a.lw(A3, T1, -8 as int)
+ _ror32(a, A4, A2, 7, T2); _ror32(a, A5, A2, 18, T2); a.xor_(A4, A4, A5)
+ a.srliw(A5, A2, 3); a.xor_(A4, A4, A5)
+ _ror32(a, A5, A3, 17, T2); _ror32(a, A6, A3, 19, T2); a.xor_(A5, A5, A6)
+ a.srliw(A6, A3, 10); a.xor_(A5, A5, A6)
+ a.lw(A2, T1, -64 as int); a.lw(A3, T1, -28 as int)
+ a.addw(A4, A4, A5); a.addw(A2, A2, A3); a.addw(A4, A4, A2); a.sw(A4, T1, 0 as int)
+ a.addi(T0, T0, 4 as int); a.li(T3, 256); a.b_pos(BR_LTU, T0, T3, lp_s)
+ // Load working vars a..h into S3..S10
+ for k..8: a.lw(S3 + k, SP, (256 + k * 4) as int)
+ a.li(T0, 0)
+ // 64 compression rounds
+ lp_r = a.pos()
+ _ror32(a, A2, S7, 6, T2); _ror32(a, A3, S7, 11, T2); a.xor_(A2, A2, A3)
+ _ror32(a, A3, S7, 25, T2); a.xor_(A2, A2, A3) // S1(e)
+ a.and_(A3, S7, S8); a.not_(A4, S7); a.and_(A4, A4, S9); a.xor_(A3, A3, A4) // ch(e,f,g)
+ a.addw(A2, A2, S10); a.addw(A2, A2, A3) // h + S1 + ch
+ a.add(T1, S2, T0); a.lw(A3, T1, 0 as int); a.addw(A2, A2, A3) // + K[i]
+ a.add(T1, SP, T0); a.lw(A3, T1, 0 as int); a.addw(A2, A2, A3) // + W[i] = t1
+ _ror32(a, A3, S3, 2, T2); _ror32(a, A4, S3, 13, T2); a.xor_(A3, A3, A4)
+ _ror32(a, A4, S3, 22, T2); a.xor_(A3, A3, A4) // S0(a)
+ a.and_(A4, S3, S4); a.and_(A5, S3, S5); a.xor_(A4, A4, A5)
+ a.and_(A5, S4, S5); a.xor_(A4, A4, A5) // maj(a,b,c)
+ a.addw(A3, A3, A4) // t2 = S0 + maj
+ a.mv(S10, S9); a.mv(S9, S8); a.mv(S8, S7); a.addw(S7, S6, A2)
+ a.mv(S6, S5); a.mv(S5, S4); a.mv(S4, S3); a.addw(S3, A2, A3)
+ a.addi(T0, T0, 4 as int); a.li(T3, 256); a.b_pos(BR_LTU, T0, T3, lp_r)
+ // Accumulate back into H[0..7]
+ for k..8:
+  a.lw(T0, SP, (256 + k * 4) as int)
+  a.addw(T0, T0, S3 + k)
+  a.sw(T0, S1, (k * 4) as int)
+ // Restore callee-saved registers and return
+ for k..8: a.ld(S3 + k, SP, (320 + k * 8) as int)
+ a.ld(S2, SP, 312 as int); a.ld(S1, SP, 304 as int)
+ a.ld(FP, SP, 296 as int); a.ld(RA, SP, 288 as int)
+ a.addi(SP, SP, 384 as int); a.ret()
+ entry
+
+/// Emits pure RV64I IEEE 802.3 CRC-32 thunk (`a0 = crc`, `a1 = data`, `a2 = nbits` -> `a0`).
+emit_crc32_sw(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.slli(A0, A0, 32); a.srli(A0, A0, 32)
+ a.li(T0, 0xedb88320)
+ lp = a.pos()
+ a.xor_(T1, A0, A1)
+ a.srli(A0, A0, 1)
+ a.andi(T1, T1, 1 as int)
+ a.bcc(BR_EQ, T1, ZERO, 2 as int)
+ a.xor_(A0, A0, T0)
+ a.srli(A1, A1, 1)
+ a.addi(A2, A2, -1 as int)
+ a.b_pos(BR_NE, A2, ZERO, lp)
+ a.ret()
+ p
+
+_copy_loop(a *Asm, bwd bool) uint uses alloc:
+ l8 = a.pos()
+ a.li(T3, 8); j1 = a.b_fwd(BR_LTU, T2, T3)
+ if bwd { a.addi(T1, T1, -8 as int); a.addi(T0, T0, -8 as int) }
+ a.ld(T4, T1, 0 as int); a.sd(T4, T0, 0 as int)
+ if !bwd { a.addi(T1, T1, 8 as int); a.addi(T0, T0, 8 as int) }
+ a.addi(T2, T2, -8 as int); a.j_pos(l8)
+ a.patch_j_here(j1); jdone = a.b_fwd(BR_EQ, T2, ZERO)
+ l1 = a.pos()
+ if bwd { a.addi(T1, T1, -1 as int); a.addi(T0, T0, -1 as int) }
+ a.lbu(T4, T1, 0 as int); a.sb(T4, T0, 0 as int)
+ if !bwd { a.addi(T1, T1, 1 as int); a.addi(T0, T0, 1 as int) }
+ a.addi(T2, T2, -1 as int); a.b_pos(BR_NE, T2, ZERO, l1)
+ jdone
+
+emit_memmove(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.mv(T0, A0); a.mv(T1, A1); a.mv(T2, A2)
+ j0 = a.b_fwd(BR_EQ, T2, ZERO)
+ j1 = a.b_fwd(BR_EQ, T0, T1)
+ jbwd = a.b_fwd(BR_LTU, T1, T0)
+ jf = _copy_loop(a, false); jskip = a.j_fwd()
+ a.patch_j_here(jbwd); a.add(T0, T0, T2); a.add(T1, T1, T2)
+ jb = _copy_loop(a, true)
+ a.patch_j_here(j0); a.patch_j_here(j1); a.patch_j_here(jf)
+ a.patch_j_here(jskip); a.patch_j_here(jb); a.ret()
+ p
+
+emit_memset(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.andi(T1, A1, 0xff as int); a.li(T3, 0x0101010101010101); a.mul(T1, T1, T3)
+ a.mv(T0, A0); a.mv(T2, A2)
+ l8 = a.pos()
+ a.li(T3, 8); j1 = a.b_fwd(BR_LTU, T2, T3)
+ a.sd(T1, T0, 0 as int); a.addi(T0, T0, 8 as int); a.addi(T2, T2, -8 as int); a.j_pos(l8)
+ a.patch_j_here(j1); jdone = a.b_fwd(BR_EQ, T2, ZERO)
+ l1 = a.pos()
+ a.sb(T1, T0, 0 as int); a.addi(T0, T0, 1 as int)
+ a.addi(T2, T2, -1 as int); a.b_pos(BR_NE, T2, ZERO, l1)
+ a.patch_j_here(jdone); a.ret()
+ p
+
+emit_str_eq(a *Asm) uint uses alloc:
+ p = a.pos()
+ j_ne0 = a.b_fwd(BR_NE, A1, A3)
+ j_eq0 = a.b_fwd(BR_EQ, A1, ZERO)
+ l8 = a.pos()
+ a.li(T0, 8); j_l1 = a.b_fwd(BR_LTU, A1, T0)
+ a.ld(T1, A0, 0 as int); a.ld(T2, A2, 0 as int); j_ne1 = a.b_fwd(BR_NE, T1, T2)
+ a.addi(A0, A0, 8 as int); a.addi(A2, A2, 8 as int); a.addi(A1, A1, -8 as int); a.j_pos(l8)
+ a.patch_j_here(j_l1); j_eq1 = a.b_fwd(BR_EQ, A1, ZERO)
+ l1 = a.pos()
+ a.lbu(T1, A0, 0 as int); a.lbu(T2, A2, 0 as int); j_ne2 = a.b_fwd(BR_NE, T1, T2)
+ a.addi(A0, A0, 1 as int); a.addi(A2, A2, 1 as int); a.addi(A1, A1, -1 as int); a.b_pos(BR_NE, A1, ZERO, l1)
+ a.patch_j_here(j_eq0); a.patch_j_here(j_eq1); a.li(A0, 1); a.ret()
+ a.patch_j_here(j_ne0); a.patch_j_here(j_ne1); a.patch_j_here(j_ne2); a.li(A0, 0); a.ret()
+ p

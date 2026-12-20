@@ -53,6 +53,7 @@ Use `--section cli,cross,pkg,stdlib` for all workloads or `--qq PATH --qq-a64 OT
 
 | Script | Measures | Additional tools |
 | --- | --- | --- |
+| [links.py](links.py) | HTML extraction, loopback HTTP, startup and peak memory in QQ, Rust, Go and Python | Rust, Go and optional curl. See [the examples](links/) |
 | `suite.py --qq bin/qq` | Compile time, runtime, sizes and token counts | Clang and Rust. Node.js enables WebAssembly timings and `js-tiktoken` enables `o200k_base` counts |
 | `suite_v3.py --only div_mix` | Runtime across languages. Omit `--only` for all cases | Clang, Rust and Go 1.22 or later |
 | `suite_swift.py` | Swift compile time, sizes and runtime | `swiftc` |

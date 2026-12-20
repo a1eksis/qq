@@ -78,7 +78,7 @@ Args.get_i64(name str) ?int uses mem:
 Args.pos_len() uint: pos.len
 
 /// Returns positional argument `i` (bounds-checked; named `pos_at` to avoid colliding with the `pos` field).
-Args.pos_at(i uint) str: pos[i]
+Args.pos_at(i uint) str req i<pos.len: pos[i]
 
 /// Releases internal storage (does not free borrowed `argv` strings).
 Args.close() uses alloc { flags.close(); vals.close(); pos.close(); rest.close() }
@@ -131,3 +131,18 @@ test "cli adversarial edge cases (missing val before --, neg args, empty, repeat
  a9=parse(av9[..],1,"o")
  assert(a9.pos_len()==3&&a9.pos_at(0)=="-1"&&a9.pos_at(1)=="-3.14"&&a9.pos_at(2)=="-=bad")
  assert((a9.get_i64("o") ?? 0)==-42&&(a9.get_u64("k") ?? 0)==2&&!a9.has("1")&&a9.has("1.2.3"))
+ // Huge integer overflow, i64/u64 boundaries, multiple `=` in value, second `--` in rest, unknown flags, `-5` valued override.
+ av10 str[13] = [
+  "qq","--u_max=18446744073709551615","--u_ovf=18446744073709551616","--u_huge=999999999999999999999999",
+  "--i_max=9223372036854775807","--i_min=-9223372036854775808","--i_ovf=9223372036854775808","--i_unf=-9223372036854775809",
+  "--eq=a=b=c","--unk","-5","--","--"
+ ]
+ a10=parse(av10[..],1,",o,,")
+ imin=(0x8000_0000_0000_0000) as int; imax=(0x7fff_ffff_ffff_ffff) as int; umax=0xffff_ffff_ffff_ffff
+ assert((a10.get_u64("u_max") ?? 0)==umax&&(a10.get_i64("i_max") ?? 0)==imax&&(a10.get_i64("i_min") ?? 0)==imin)
+ assert(a10.get_u64("u_ovf")==none&&a10.get_u64("u_huge")==none&&a10.get_i64("i_ovf")==none&&a10.get_i64("i_unf")==none)
+ assert((a10.get("eq") ?? "")=="a=b=c"&&a10.has("unk")&&a10.get("unk")==none&&!a10.has("nope"))
+ assert(a10.pos_len()==1&&a10.pos_at(0)=="-5"&&a10.rest.len==1&&a10.rest[0]=="--")
+ av11 str[3] = ["qq","-5","val"]
+ a11=parse(av11[..],1,"5")
+ assert((a11.get("5") ?? "")=="val"&&a11.pos_len()==0)

@@ -416,6 +416,39 @@ bad(q *sync.Chan<Hook>) uses alloc sync: q.close()
         must_contain=("function 'bad'", "mem"), selfhost_strict=True,
     ),
     Case(
+        "forward_cast_loses_provisional_mem", "cap", "check", "pass",
+        """adjust() uses io:
+ n=number()
+ print_i(n as int)
+ print_i(int(n))
+relay() uses io: adjust()
+main() uses io: relay()
+number(): source()
+source(): 55
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "forward_cast_preserves_real_mem", "cap", "check", "err:E105",
+        """mut counter=0
+read() uses io:
+ n=number()
+ print_i(n as int)
+main() uses io: read()
+number() uses mem: counter
+""",
+        must_contain=("function 'main'", "mem"), min_count=2, selfhost_strict=True,
+    ),
+    Case(
+        "forward_cast_callback", "cap", "check", "pass",
+        """adjust() uses io: print_i(number() as int)
+run(f fn()): f()
+main() uses io: run(adjust)
+number(): 7
+""",
+        selfhost_strict=True,
+    ),
+    Case(
         "fn_effects_nested_params", "cap", "check", "pass",
         """apply(cb Fn(Fn() uint uses io, uint) uint uses alloc, left, right uint, mem=3) uint uses alloc:
  cb(|| 1, left+right)+mem

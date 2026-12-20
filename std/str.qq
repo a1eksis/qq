@@ -30,17 +30,19 @@ strip_prefix(s,pre str) str: if starts_with(s,pre): s[pre.len..] else: s
 strip_suffix(s,suf str) str: if ends_with(s,suf): s[..s.len-suf.len] else: s
 
 eq_ignore_ascii(a,b str) bool:
- if a.len!=b.len: return false
- for i..a.len:
-  ca=a[i]; cb=b[i]
-  if 'A'<=ca<='Z': ca+=32
-  if 'A'<=cb<='Z': cb+=32
-  if ca!=cb: return false
+ n=a.len; if n!=b.len: return false
+ for j..n/8:
+  i=j*8; x,y=trust { (_u64_le(a.ptr,i),_u64_le(b.ptr,i)) }
+  // Set bit 7 before subtraction so lanes do not borrow. Only ASCII letters may differ by bit 5.
+  z=(x|(160*_SWAR_ONES))-97*_SWAR_ONES
+  letters=(z^(z-26*_SWAR_ONES))&~x&_SWAR_HIGH
+  if (x^y)&~(letters>>2)!=0: return false
+ for i in (n&~7)..n:
+  x=a[i]; y=b[i]
+  if x!=y&&((x^y)!=32||(x|32)-'a'>=26): return false
  true
-
 _u64_le(p const *byte,o uint) uint:
  (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
-
 _splat(ch byte) uint: (ch as uint)*_SWAR_ONES
 // Only the first set lane is exact. Reverse before subtraction for a last hit.
 _hits(x uint) uint: ((x-_SWAR_ONES)&(~x))&_SWAR_HIGH
@@ -364,17 +366,14 @@ Buf.push_f64(v f64) uses alloc:
   n=6; while n>0&&d[n-1]=='0': n--
   for j..n: push_byte(d[j])
  if sci { push_byte('e'); if e>=0 { push_byte('+') }; push_i64(e) }
-
 Buf.push_line(s str) uses alloc { push(s); push_byte('\n') }
 Buf.truncate(n uint): if n<len: len=n
 Buf.clear(): len=0
 Buf.close() uses alloc { if (ptr as uint)!=0 { trust { free(ptr); ptr=0 as *byte }; len=0; cap=0 } }
-
 _ascii_case(s str,low byte) Buf uses alloc:
  out=buf_with_cap(s.len); out.len=s.len
- for i,c in s: out[i]=if low<=c<=low+25: c^32 else: c
+ for i,c in s: out[i]=c^(((c-low<26) as byte)<<5)
  out
-
 to_lower(s str) Buf uses alloc: _ascii_case(s,'A')
 to_upper(s str) Buf uses alloc: _ascii_case(s,'a')
 
@@ -479,7 +478,9 @@ test "str helpers, parsing, and utf8":
  assert(eq_ignore_ascii("AbC1","aBc1")&&!eq_ignore_ascii("ab","abc")&&!eq_ignore_ascii("ab","ac"))
  assert(strip_prefix("pre_x","pre_")=="x"&&strip_prefix("x","pre_")=="x"&&strip_suffix("x.qq",".qq")=="x"&&strip_suffix("x",".qq")=="x")
  assert((rfind("ababa","aba") ?? 99)==2&&(rfind("abc","") ?? 99)==3&&(rfind("abc","z") ?? 99)==99&&count("ababa","aba")==1&&count("aaaa","aa")==2&&count("ab","")==3)
- tl=to_lower("Hi!Z"); tu=to_upper("Hi!a"); assert(tl.as_str()=="hi!z"&&tu.as_str()=="HI!A")
+ s0="@AZ[\x80az{Hi!"; tl=to_lower(s0); tu=to_upper(s0)
+ assert(tl.as_str()=="@az[\x80az{hi!"&&tu.as_str()=="@AZ[\x80AZ{HI!")
+ assert(eq_ignore_ascii(tl.as_str(),tu.as_str())&&!eq_ignore_ascii("@A@ABCDZ","\x60a@abcdz"))
  sp=split_byte("a,,b,",','); assert(sp.len==4&&sp[0]=="a"&&sp[1]==""&&sp[2]=="b"&&sp[3]=="")
  jn=join(sp.as_slice(),"-"); rp=replace_all("a-b-c","-","=="); rp0=replace_all("abc","","x"); rep=repeat("ab",3); bl=buf_new(); bl.push_line("hi")
  assert(jn.as_str()=="a--b-"&&rp.as_str()=="a==b==c"&&rp0.as_str()=="abc"&&rep.as_str()=="ababab"&&bl.as_str()=="hi\n")

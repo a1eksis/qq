@@ -4,6 +4,25 @@ import ast.*; import pool.*; import tys.*
 MAX_TY_BYTES = 1073741824
 FS_FORBID = 142 // EFF_ALLOC | EFF_IO | EFF_NET | EFF_SYNC
 
+// Returning a field through a single temporary preserves the same address.
+getter_result(sm *Sema,fid uint) uint:
+ f=sm.fns[fid]
+ if f.req_n!=0 || f.ens_n!=0 || f.body_n==0 || f.body_n>2: return NO
+ last=sm.ctx.stmts[sm.ctx.ids[f.body_s+f.body_n-1]]
+ if !(last.kind in SK_EXPR,SK_RETURN) || last.a==NO: return NO
+ if f.body_n==1: return last.a
+ local_init(sm,sm.ctx.ids[f.body_s],last.a)
+
+local_init(sm *Sema,sid,id uint) uint:
+ ret=sm.einfo[id]
+ if ret.rk!=RK_LOCAL: return NO
+ first=sm.ctx.stmts[sid]
+ if first.kind==SK_DECL && sm.sinfo[sid].var_id==ret.r1: return first.b
+ if first.kind==SK_ASSIGN && first.b==AO_SET:
+  ei=sm.einfo[first.a]
+  if ei.rk==RK_LOCAL && ei.r1==ret.r1: return first.c
+ NO
+
 is_std_mod(ctx *Ctx, mi uint) bool: mi < ctx.mods.len && ctx.mods[mi].is_std
 
 init_ty_flags(sm *Sema) bool uses alloc mem: safety_flags.init(sm)
@@ -450,6 +469,8 @@ clear_strmap(m *map.StrMap):
 
 // In generic functions, only effects arising solely from type-dependent drops pass through.
 apply_effects(fc *chk.FnCtx,fid uint,drop bool):
+ // Recorded edges propagate once the types settle. A provisional cast can lose its mem effect.
+ if fc.in_fp && fc.report && fc.fn_id!=NO && !fc.in_probe: return
  f=fc.sm.fns[fid]; all=fn_eff(f)
  if fc.fn_id==NO || !fc.sm.fns[fc.fn_id].is_mono || fc.sm.fns[fc.fn_id].sub_n==0 || fc.in_probe { fc.eff|=all; return }
  derived=if drop: all else: f.drop_eff

@@ -6,8 +6,28 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def check_input(qq: Path, release: bool) -> None:
+    source = """import std/web
+show(s str) uses io: web.log(s)
+raw(p const *byte,n word) uses io: print_u(n as uint)
+main() uses io:
+ e=web.node(web.body(),"input","q")
+ web.on_text(e,show)
+ web.on_input(e,raw)
+ web.on_text(e,|s| web.log(s))
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = Path(tmp) / "input.qq"
+        app.write_text(source)
+        cmd = [qq, "run", "-t", "web", *(["--release"] if release else []), app]
+        env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_WEB_EVENTS="input:#q=AΩ🦊;input:#q=")
+        p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+        assert p.returncode == 0 and p.stdout.splitlines() == ["AΩ🦊", "7", "AΩ🦊", "", "0", ""], (p.stdout, p.stderr)
 
 
 def check(qq: Path, release: bool) -> None:
@@ -54,4 +74,5 @@ if __name__ == "__main__":
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     args = parser.parse_args()
     for mode in (False, True):
+        check_input(args.qq.resolve(), mode)
         check(args.qq.resolve(), mode)

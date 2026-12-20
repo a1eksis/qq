@@ -329,11 +329,17 @@ obj_get(json str,key str) ?str:
 
 /// Appends `s` to `b` as a strictly escaped RFC 8259 JSON string (including quotes).
 push_str(b *str.Buf,s str) uses alloc:
- n=s.len; b.reserve(if n<=0x7fff_ffff_ffff_fffd: n+2 else: 2)
+ p=b.len; i=0; n=s.len; need=if n<=_I64_MAX_U-2: n+2 else: 2
+ if p>b.cap||b.cap-p<need: b.reserve(need)
  trust:
-  sp=s.ptr as const *byte; bp=b.ptr; o=b.len; cap=b.cap
+  if n<8&&b.cap-p>=9:
+   dst=(b.ptr+p)[..9]
+   while i<n:
+    c=s[i]; if c<0x20||c in '"','\\': break
+    dst[i+1]=c; i++
+   if i==n { dst[0]='"'; dst[n+1]='"'; b.len=p+n+2; return }
+  b.push_byte('"'); sp=s.ptr as const *byte; bp=b.ptr; o=b.len+i; cap=b.cap; run=i
   m5c=0x5c5c_5c5c_5c5c_5c5c; m20=0x2020_2020_2020_2020; m01=_SWAR_ONES
-  bp[o]='"'; o++; i=0; run=0
   while i<n:
    while n-i>=8:
     w=_u64_le(sp,i); q=w^0x2222_2222_2222_2222
@@ -342,15 +348,16 @@ push_str(b *str.Buf,s str) uses alloc:
     if m!=0 { i+=ctz(m)>>3; break }
     i+=8
    if i>=n: break
-   c=sp[i]
+   c=s[i]
    if c=='"'||c=='\\'||c<0x20:
     rl=i-run; if rl+7>cap-o { b.len=o; b.reserve(rl+7); bp=b.ptr; cap=b.cap }
     if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }
-    ec byte=match c { '"': '"', '\\': '\\', 0x08: 'b', 0x0c: 'f', 0x0a: 'n', 0x0d: 'r', 0x09: 't', _: 0 }
+    ec=if c>=0x20: c elif 8<=c<=13: "btn\x00fr"[c-8] else: 0
     bp[o]='\\'
     if ec!=0 { bp[o+1]=ec; o+=2 }
     else { hp="0123456789abcdef".ptr; bp[o+1]='u'; bp[o+2]='0'; bp[o+3]='0'; bp[o+4]=hp[c>>4]; bp[o+5]=hp[c&15]; o+=6 }
     run=i+1
+   elif i-run>=8&&n-i<8 { i=n-8; continue } // Cover the tail with one word overlapping a clean prefix.
    i++
   rl=n-run; if rl+1>cap-o { b.len=o; b.reserve(rl+1); bp=b.ptr }
   if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }
@@ -437,8 +444,8 @@ test "json valid docs, escapes, surrogates, and obj_get":
  eb=str.buf_new(); raw byte[5] = ['a','"',0x00,0x1f,'\n']; push_str(&eb,raw[..] as str)
  assert(eb.as_str()=="\"a\\\"\\u0000\\u001f\\n\""&&validate(eb.as_str()))
  u8b=str.buf_new(); u8d=str.buf_new()
- for k..16:
-  u8b.clear(); u8d.clear(); inp=str.repeat("x",k); inp.push("é😀\"\\\x01\x1f")
+ for k..16: for tail in ["","é","\"","\\","\x1f","\x08\t\n\x0b\x0c\r","é😀\"\\\x01\x1f"]:
+  u8b.clear(); u8d.clear(); inp=str.repeat("x",k); inp.push(tail)
   push_str(&u8b,inp.as_str()); assert(validate(u8b.as_str()))
   up=parser(u8b.as_str()); assert(up.parse_str(&u8d)&&u8d.as_str()==inp.as_str())
  assert((obj_get("{\"\":1,\"a\\u0000b\":2}","") ?? "")=="1"&&(obj_get("{\"\":1,\"a\\u0000b\":2}","a\x00b") ?? "")=="2")

@@ -61,6 +61,52 @@ def _forward(last, value):
 
 CASES = [
     Case(
+        "m3b_replace_field", "temporal", "run", "pass",
+        _TRACE + """struct Pair: a,b Leaf
+mk(ok bool) Leaf!bad uses mem { record(7); ok else bad; Leaf{3} }
+set(p Pair,ok bool) !bad uses mem: p.b=mk(ok)?
+main() uses mem:
+ if true:
+  p=Pair{Leaf{1},Leaf{2}}
+  p.a=Leaf{3}
+  p.b=Leaf{4}
+ assert(trace==1243 && count==4)
+ set(Pair{Leaf{1},Leaf{2}},false) !bad: record(9)
+ assert(trace==12437219 && count==8)
+ set(Pair{Leaf{1},Leaf{2}},true) !bad: record(9)
+ assert(trace==124372197231 && count==12)
+ if true:
+  p=Pair{Leaf{1},Leaf{2}}
+  drop_val(&p.b)
+  p.b=Leaf{3}
+ assert(trace==124372197231231 && count==15)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "m3b_field_only_effect", "cap", "check", "pass",
+        _TRACE + """struct Log: n uint
+Log.close() uses io: print_u(n)
+struct Pair: a Leaf, b Log
+put(p Pair) Pair uses mem { p.a=Leaf{3}; p }
+trusted(p Pair) Pair { trust { p.a=Leaf{3} }; p }
+""", selfhost_strict=True,
+    ),
+    Case("m3b_field_self_borrow", "temporal", "check", "err:E130",
+        """import std/str
+struct Part: buf str.Buf, text str
+struct Record: part Part
+f() uses alloc:
+ p=Record{Part{str.buf_new(),""}}; p.part.buf.push("text")
+ p.part=Part{str.buf_new(),p.part.buf.as_str()}
+""", selfhost_strict=True,
+    ),
+    Case(
+        "m3b_field_missing_effect", "cap", "check", "err:E105",
+        _TRACE + """struct Pair: a,b Leaf
+put(p Pair) Pair { p.b=Leaf{3}; p }
+""", selfhost_strict=True,
+    ),
+    Case(
         "m3a_override", "temporal", "run", "pass",
         _TRACE + """struct Manual<T>: item T
 Manual<T>.close() uses mem: record(8)

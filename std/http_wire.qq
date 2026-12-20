@@ -1,0 +1,106 @@
+/// Checked HTTP/1.1 lexical primitives. End offsets are exclusive.
+import std/str
+
+const _S20 = 0x2020_2020_2020_2020; const _S21 = 0x2121_2121_2121_2121; const _S01 = 0x0101_0101_0101_0101; const _S80 = 0x8080_8080_8080_8080
+// HTTP token characters, one bit per byte value.
+const _TCHAR uint[4] = [0x03ff_6cfa_0000_0000, 0x57ff_ffff_c7ff_fffe, 0, 0]
+
+// The callers require eight bytes remaining. Keep every load bounds-checked.
+_word(s str,i uint) uint:
+ lo=(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)
+ lo|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56)
+
+token(s str,start,end uint) ?uint:
+ if end>s.len: return none
+ i=start
+ while i<end:
+  c=s[i]
+  if ((_TCHAR[c>>6]>>(c&63))&1)==0: break
+  i++
+ if i==start: none else: i
+
+_ows(s str,start,end uint) uint { i=start; while i<end&&(s[i]==' '||s[i]=='\t'): i++; i }
+
+clean(s str,no_sp bool) bool:
+ i=0; n=s.len
+ if n>=8:
+  lo=if no_sp: _S21 else: _S20
+  while n-i>=8 { w=_word(s,i); if ((w|(w-lo)|(w+_S01))&_S80)!=0: break; i+=8 }
+ while i<n { c=s[i]; if no_sp { if c<=0x20||c>=0x7f: return false } elif c==0x7f||(c<0x20&&c!='\t'): return false; i++ }
+ true
+
+decimal(s str) ?uint:
+ if s.len==0: return none
+ v=0
+ for c in s:
+  if !str.is_digit(c): return none
+  d=(c-'0') as uint
+  if v>1844674407370955161||(v==1844674407370955161&&d>5): return none
+  v=v*10+d
+ v
+
+chunk_size(s str,lo,hi uint) ?uint:
+ if hi>s.len: return none
+ v=0; i=lo
+ while i<hi:
+  c=s[i]; d=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: break
+  if v>(0xffff_ffff_ffff_ffff>>4): return none
+  v=(v<<4)|d; i++
+ if i==lo: return none
+ if i==hi: return v
+ if !clean(s[i..hi],false): return none
+ while i<hi:
+  i=_ows(s,i,hi); if i==hi||s[i]!=';': return none
+  i=token(s,_ows(s,i+1,hi),hi)?; eq=_ows(s,i,hi)
+  if eq==hi||s[eq]!='=': continue
+  i=_ows(s,eq+1,hi); if i==hi: return none
+  if s[i]=='"' { i++; while i<hi&&s[i]!='"' { if s[i]=='\\' { i++ }; i++ }; if i>=hi: return none; i++ }
+  else: i=token(s,i,hi)?
+ v
+
+crlf(s str,from,lim uint,bad *bool) ?uint:
+ if lim>s.len { *bad=true; return none }
+ i=from
+ while i<lim:
+  c=s[i]
+  if c=='\n' { *bad=true; return none }
+  if c=='\r' { if lim-i<2: return none; if s[i+1]!='\n' { *bad=true; return none }; return i }
+  i++
+  if i-from>=4&&lim-i>=8:
+   while lim-i>=8 { w=_word(s,i); if ((w|(w-_S20))&_S80)!=0: break; i+=8 }
+ none
+
+/// Locate CRLF at the end of a field, accepting a final value without CRLF for extra headers.
+value_end(s str,i,end uint) ?uint:
+ if end>s.len||i>end: return none
+ while i<end:
+  while end-i>=8:
+   w=_word(s,i); m=(w|(w-_S20)|(w+_S01))&_S80
+   if m!=0 { i+=ctz(m)>>3; break }
+   i+=8
+  if i==end: break
+  c=s[i]
+  if (c>=0x20&&c!=0x7f)||c=='\t' { i++; continue }
+  if c!='\r'||end-i<2||s[i+1]!='\n': return none
+  break
+ i
+
+test "wire bounds, numeric framing and line endings":
+ assert((decimal("18446744073709551615") ?? 0)==0xffff_ffff_ffff_ffff)
+ for bad in ["","_","1_0","+2","-0","0 ","18446744073709551616"]: assert(decimal(bad)==none)
+ assert(token("ok",0,3)==none&&chunk_size("3",0,2)==none)
+ assert((token("abc: 1",0,6) ?? 0)==3&&value_end("v\n",0,2)==none)
+ assert((value_end("0123456789\r\n",0,12) ?? 0)==10)
+ bad=false
+ assert(crlf("partial\r",0,8,&bad)==none&&!bad)
+ assert(crlf("bad\n",0,4,&bad)==none&&bad)
+
+test "wire token and field value alphabets":
+ one byte[1]
+ for i..256:
+  c=i as byte; one[0]=c; s=one[..] as str
+  name=str.is_alnum(c)||str.index_of_byte("!#$%&'*+-.^_`|~",c)!=none
+  val=c=='\t'||(c>=0x20&&c!=0x7f)
+  assert((token(s,0,1)!=none)==name)
+  assert(clean(s,false)==val&&(value_end(s,0,1)!=none)==val)
+  assert(clean(s,true)==(0x20<c<0x7f))

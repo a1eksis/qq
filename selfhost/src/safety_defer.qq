@@ -90,7 +90,8 @@ register_raii(sc *SCtx, sid, bvid, val, fi, ln, col uint, st *State) uses alloc 
  ptr = sc.sm.is_ptr(sc.sm.einfo[val].ty)
  amb = if ptr: check_multi_owner(sc, sid | (1 << 29), val, fi, ln, col, st) else: false
  if ptr && !amb:
-  _snap_raii(sc, val, st, &tmp)
+  if !safety_pointer.projected(sc,st,val,&tmp): _snap_raii(sc,val,st,&tmp)
+  elif tmp.len>1 { emit_e123(sc,sid|(1<<29),fi,ln,col,"ambiguous cleanup target, close each owner in its own branch"); return }
   for i..tmp.len { if tmp[i].pid == NO: drop_live.note_defer_disarm(sc, sid, tmp[i].vid, st) }
  for i..tmp.len: sc.cl_paths.push(tmp[i])
  pn = tmp.len
@@ -120,7 +121,7 @@ register_defer(sc *SCtx, sid uint, st *State) uses alloc mem io:
   ce = mcls[i]
   if check_multi_owner(sc, sid | (1 << 29), ce, s0.file, s0.line, s0.col, st): continue
   use rts = vec.new<uint>(); _collect_close_roots(sc, ce, st, &rts)
-  if rts.len == 1: drop_live.note_defer_disarm(sc, sid, rts[0], st)
+  if rts.len==1 && !safety_pointer.projected(sc,st,ce): drop_live.note_defer_disarm(sc,sid,rts[0],st)
  vn = sc.cl_vids.len - vs; pn = sc.cl_paths.len - ps
  sc.cleanups.push(Cleanup{kind=CK_DEFER cid=0 bind_vid=NO fi=s0.file ln=s0.line col=s0.col sid=sid p_s=ps p_n=pn v_s=vs v_n=vn in_trust=sc.in_trust})
 

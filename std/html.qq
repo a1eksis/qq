@@ -1,0 +1,251 @@
+/// Static HTML scanner for extraction. Names and values borrow the source and preserve original spelling.
+/// Use for static UTF-8 extraction only. It neither builds an HTML tree nor sanitizes markup.
+import std/str
+import std/map
+
+struct Page: src str
+struct Tag: name, raw str
+struct Attr: key, value str
+struct Attrs: pos uint, names map.U64Map
+
+attrs() Attrs: Attrs{names=map.u64_new()}
+/// Reset for the next tag. Keep small tables without clearing a large allocation on every later tag.
+Attrs.clear() uses alloc:
+ pos=0
+ if names.cap>128: names.close() else: names.clear()
+
+parse(src str) Page: Page{=src}
+
+/// Fold a tag or attribute name to ASCII lowercase, borrowing the input when possible.
+lower(s str,scratch *str.Buf) str uses alloc:
+ for i,c in s:
+  if 'A'<=c<='Z':
+   scratch.clear(); scratch.push(s[..i])
+   for b in s[i..]: scratch.push_byte(if 'A'<=b<='Z': b+32 else: b)
+   return scratch.as_str()
+ s
+_space(c byte) bool: c==' '||'\t'<=c<='\n'||c in '\r',12
+
+trim(s str) str:
+ lo=0; hi=s.len
+ while lo<hi&&_space(s[lo]): lo++
+ while lo<hi&&_space(s[hi-1]): hi--
+ s[lo..hi]
+
+/// Consume a raw element through its end tag, leaving embedded markup alone.
+Page.raw(pos *uint,name str) str:
+ start=*pos; s=src; n=s.len; i=start
+ if start>=n { *pos=n; return "" }
+ while str.find(s[i..],"</") as off:
+  end=i+off; i=end+2
+  if name.len>=n-i: break
+  j=i+name.len
+  if (s[j] in '>','/'||_space(s[j]))&&str.eq_ignore_ascii(s[i..j],name):
+   *pos=if k=str.index_of_byte(s[j..],'>'): j+k+1 else: n
+   return s[start..end]
+ *pos=n; s[start..]
+
+/// Get the next tag, skipping comments and script, style and title content.
+/// End tags retain the leading slash. Pass a buffer to collect intervening text.
+Page.next(pos *uint,text ?*str.Buf=none) ?Tag uses alloc:
+ s=src; n=s.len; i=*pos
+ while i<n:
+  start=i
+  i+=str.index_of_byte(s[i..],'<') ?? (n-i)
+  if b=text: if i>start: push_decoded(b,s[start..i])
+  if i==n: break
+  i++
+  if i==n||!(str.is_alpha(s[i])||s[i] in '/','!','?'):
+   if b=text: b.push_byte('<')
+   continue
+  if s[i]=='!'&&str.starts_with(s[i..],"!--"):
+   end=str.find(s[i+3..],"-->") else break
+   i+=end+6
+   continue
+  first=i
+  if s[i]=='/': i++
+  while i<n&&!_space(s[i])&&s[i]!='/'&&s[i]!='>': i++
+  name=s[first..i]; attrs=i
+  while i<n&&s[i]!='>':
+   c=s[i]; i++
+   if c in '\'','"':
+    off=str.index_of_byte(s[i..],c) else { *pos=n; return none }
+    i+=off+1
+  if i==n: break
+  *pos=i+1
+  if (name.len==5||name.len==6)&&(str.eq_ignore_ascii(name,"script")||str.eq_ignore_ascii(name,"style")||str.eq_ignore_ascii(name,"title")):
+   _=raw(pos,name); i=*pos
+  else: return Tag{name s[attrs..i]}
+ *pos=n; none
+
+/// Consume the element and return its decoded, trimmed text, borrowing the input or scratch.
+Page.text(pos *uint,name str,scratch *str.Buf) str uses alloc:
+ if str.eq_ignore_ascii(name,"textarea"): return trim(decode(raw(pos,name),scratch))
+ scratch.clear()
+ depth=1
+ while next(pos,scratch) as t:
+  if str.eq_ignore_ascii(t.name,name): depth++
+  elif t.name.len==name.len+1&&t.name[0]=='/'&&str.eq_ignore_ascii(t.name[1..],name):
+   depth--
+   if depth==0: break
+ trim(scratch.as_str())
+
+/// Raw attributes in source order. Boolean values are empty strings.
+Tag._read(pos *uint) ?Attr:
+ s=raw; i=*pos; n=s.len
+ while i<n&&(_space(s[i])||s[i] in '/','='): i++
+ if i>=n: return none
+ start=i
+ while i<n&&!_space(s[i])&&s[i]!='='&&s[i]!='/': i++
+ key=s[start..i]
+ while i<n&&_space(s[i]): i++
+ v=""
+ if i<n&&s[i]=='=':
+  i++
+  while i<n&&_space(s[i]): i++
+  if i<n&&s[i] in '\'','"':
+   q=s[i]; i++; start=i
+   while i<n&&s[i]!=q: i++
+   v=s[start..i]
+   if i<n: i++
+  else:
+   start=i
+   while i<n&&!_space(s[i]): i++
+   v=s[start..i]
+ *pos=i; Attr{key v}
+
+/// First raw value, distinguishing absent from present but empty.
+Tag.attr(key str) ?str:
+ i=0
+ while _read(&i) as a: if str.eq_ignore_ascii(a.key,key): return a.value
+ none
+
+/// Iterate unique names in source order, matching without ASCII case. Call it.clear() before switching tags.
+Tag.next_attr(it *Attrs) ?Attr uses alloc:
+ while it.pos<raw.len:
+  start=it.pos
+  a=_read(&it.pos)?
+  h=0
+  for c in a.key: h=h*131+(if 'A'<=c<='Z': c+32 else: c) as uint
+  dup=false
+  while it.names.get(h) as p:
+   prev=_read(&p)?
+   if str.eq_ignore_ascii(prev.key,a.key) { dup=true; break }
+   h++
+  if !dup:
+   it.names.set(h,start)
+   return a
+ none
+
+_scalar(b *str.Buf,n uint):
+ if n==0||0xd800<=n<=0xdfff||n>0x10ffff: n=0xfffd
+ if n<128 { b.push_byte(n as byte); return }
+ if n<2048: b.push_byte((0xc0|(n>>6)) as byte)
+ else:
+  if n<65536: b.push_byte((0xe0|(n>>12)) as byte)
+  else:
+   b.push_byte((0xf0|(n>>18)) as byte)
+   b.push_byte((0x80|((n>>12)&63)) as byte)
+  b.push_byte((0x80|((n>>6)&63)) as byte)
+ b.push_byte((0x80|(n&63)) as byte)
+
+_entity(b *str.Buf,name str) bool:
+ match name:
+  "amp","AMP": b.push_byte('&')
+  "lt","LT": b.push_byte('<')
+  "gt","GT": b.push_byte('>')
+  "quot","QUOT": b.push_byte('"')
+  "apos": b.push_byte('\'')
+  "nbsp": b.push("\xc2\xa0")
+  "copy","COPY": b.push("©")
+  "reg","REG": b.push("®")
+  "trade": b.push("™")
+  "eacute": b.push("é")
+  "ndash": b.push("–")
+  "mdash": b.push("—")
+  "hellip": b.push("…")
+  "lsquo": b.push("‘")
+  "rsquo": b.push("’")
+  "ldquo": b.push("“")
+  "rdquo": b.push("”")
+  _:
+   if name.len<2||name[0]!='#': return false
+   hex=name[1] in 'x','X'
+   start=if hex: 2 else: 1
+   if start==name.len: return false
+   n=0
+   for c in name[start..]:
+    d=match c { '0'..='9': c-'0', 'a'..='f': c-'a'+10, 'A'..='F': c-'A'+10, _: return false }
+    if d>=10&&!hex: return false
+    if n<=0x10ffff: n=n*(if hex: 16 else: 10)+(d as uint)
+   _scalar(b,n)
+ true
+
+/// Decode common named and decimal/hex character references terminated by a semicolon.
+/// The result borrows the input when unchanged or the caller's reusable scratch buffer.
+decode(s str,scratch *str.Buf) str uses alloc:
+ i=str.index_of_byte(s,'&') else return s
+ scratch.clear(); _decode(s,i,scratch); scratch.as_str()
+
+/// Decode a text span into a buffer, preserving entity boundaries at intervening tags.
+push_decoded(out *str.Buf,s str) uses alloc:
+ if i=str.index_of_byte(s,'&'): _decode(s,i,out)
+ else: out.push(s)
+
+_decode(s str,i uint,scratch *str.Buf) uses alloc:
+ start=0
+ while true:
+  scratch.push(s[start..i]); start=i+1
+  end=start
+  if end<s.len&&s[end]=='#': end++
+  while end<s.len&&str.is_alnum(s[end]): end++
+  if end<s.len&&s[end]==';'&&_entity(scratch,s[start..end]): start=end+1
+  else: scratch.push_byte('&')
+  off=str.index_of_byte(s[start..],'&') else break
+  i=start+off
+ if start<s.len: scratch.push(s[start..])
+
+test "skip non-content and keep borrowed text and attributes":
+ h=parse("<!--<a>--><STYLE><input></style><title>skip</TITLE><ScRipt></scripted><a></script/><A HREF='x>y' href=z ID=1 hidden> &#32;Go <b>日</b>&<i>amp;</i>&#9;</a><input>")
+ p=0; scratch=str.buf_new(); it=attrs()
+ t=h.next(&p) else { assert(false); return }
+ assert(t.name=="A"&&(t.attr("href")??"")=="x>y"&&t.attr("absent")==none)
+ assert((t.attr("hidden")??"no")=="")
+ keys=str.buf_new()
+ while t.next_attr(&it) as a: keys.push(a.key)
+ assert(keys.as_str()=="HREFIDhidden")
+ assert(h.text(&p,"a",&scratch)=="Go 日&amp;")
+ end=h.next(&p) else { assert(false); return }
+ assert(end.name=="input"&&p==h.src.len)
+ assert(h.next(&p)==none)
+ p=0xffff_ffff_ffff_ffff; assert(h.raw(&p,"a")==""&&p==h.src.len)
+
+test "raw text, nested elements and unfinished markup":
+ h=parse("A<B> &amp; </TEXTAREA ><b>X<b>Y</b>Z</b> 1 < 2 <!--")
+ p=0; b=str.buf_new()
+ assert(h.text(&p,"textarea",&b)=="A<B> &")
+ _=h.next(&p)
+ assert(h.text(&p,"b",&b)=="XYZ")
+ assert(h.next(&p,&b)==none&&b.as_str()=="XYZ 1 < 2 "&&p==h.src.len)
+ for s in ["<","<tag","<tag a='>","<!--","<script>broken</scripted>"]:
+  page=parse(s); p=0
+  assert(page.next(&p)==none&&p==s.len)
+
+test "decode numeric Unicode scalars and preserve unknown references":
+ b=str.buf_new()
+ assert(decode("&lt;&AMP;&gt;&#65;&#xE9;&#X6587;&#x1f600;",&b)=="<&>Aé文😀")
+ assert(decode("&#0;&#xD800;&#1114112;&#9999999999999999999999;",&b)=="����")
+ assert(decode("&&amp;lt;&unknown;&#x;&#A;&#12g;&amp",&b)=="&&lt;&unknown;&#x;&#A;&#12g;&amp")
+ assert(decode("&#00000000000000000000000000000000000065;",&b)=="A")
+ assert(lower("HREF-é",&b)=="href-é"&&lower("href",&b)=="href")
+
+test "a wide tag does not retain stale keys or offsets":
+ b=str.buf_new()
+ for i..160: b.push(f" k{i}=v")
+ b.push(" K0=x k159=y")
+ t=Tag{raw=b.as_str()}; it=attrs(); n=0
+ while t.next_attr(&it) as a { assert(a.value=="v"); n++ }
+ assert(n==160); it.clear()
+ u=Tag{raw=" K0=next"}
+ a=u.next_attr(&it) else { assert(false); return }
+ assert(a.value=="next"&&u.next_attr(&it)==none)

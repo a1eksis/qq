@@ -2,7 +2,7 @@
 
 import cli_aux.*; import pool.*
 struct Flags:
- target, opt, out, filter str
+ target, opt, out, filter, affected str
  release, unchecked, has_out, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl bool
  stack_limit uint
  files, pargs Vec<str>
@@ -11,7 +11,7 @@ _usage():
  io.eprint("qq "); io.eprint(qq_version()); io.eprintln(" <cmd> [flags] [files...]   qq help <cmd>")
  io.eprintln("c=check --compact | t=test --fail-only | d=test --diff --fail-only")
  io.eprintln("s=sigs --no-deps --lines | m=map --summary | x=context --dense | v=verify --brief")
- io.eprintln("build | run | sym Name | refs Name | impact Name | std [mod] | fmt | doc | audit | safety | cost | init | serve | lsp | version")
+ io.eprintln("build | run | sym Name | refs Name | impact Name | std [mod] | explain E### | fmt | doc | audit | safety | cost | init | serve | lsp | version")
  io.eprintln("get | add | rm | sync | tidy | list | pkg-verify | cache | info")
 
 main() int uses io alloc mem sync net:
@@ -27,6 +27,7 @@ main() int uses io alloc mem sync net:
   ha = os.argv(hi)
   if ha == "--": break
   if ha in "-h","--help": return refs.cmd_help(cmd)
+ if cmd=="explain": return cmd_explain(2,n)
  if pkg_mod.is_pkg_cmd(cmd): return pkg_mod.run_pkg(cmd, 2, n)
  if cmd == "init":
   if n < 3 { io.eprintln("usage: qq init <name>"); return 2 as int }
@@ -56,6 +57,8 @@ _is_a64(t str) bool: t == "aarch64" || t == "arm64" || t == "macho" || t == "fas
 _is_x64_lin(t str) bool: t == "x86_64-linux" || t == "x64-linux"
 _is_x64_win(t str) bool: t == "x86_64-windows" || t == "x64-windows" || t == "pe"
 _is_x64_raw(t str) bool: t == "x86_64-raw" || t == "x64-raw"
+_is_rv64_lin(t str) bool: t == "riscv64-linux" || t == "rv64-linux"
+_is_rv64_raw(t str) bool: t == "riscv64-raw" || t == "rv64-raw"
 _is_wasm(t str) bool: t == "wasm32" || t == "wasm"
 _is_web(t str) bool: t == "web" || t == "wasm-web"
 _is_run_tgt(t str) bool: _is_a64(t) || t == "native" || _is_wasm(t) || _is_web(t) || t == "interp"
@@ -64,7 +67,7 @@ _def_out(t str) str:
  if t == "c11": "a.c"
  elif _is_wasm(t): "a.wasm"
  elif _is_web(t): "web_out"
- elif t == "aarch64-raw" || _is_x64_raw(t): "a.bin"
+ elif t == "aarch64-raw" || _is_x64_raw(t) || _is_rv64_raw(t): "a.bin"
  elif _is_x64_win(t): "a.exe"
  else: "a.out"
 
@@ -86,6 +89,11 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif allow_out && a == "-o":
    if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
    i++; fl.out = os.argv(i); fl.has_out = true
+  elif is_test && a=="--affected":
+   if fl.affected.len>0 || i+1>=n || os.argv(i+1).len==0 || str.starts_with(os.argv(i+1),"-"):
+    io.eprintln("qq test: expected one symbol after --affected")
+    fl.target="ERR"; return fl
+   i++; fl.affected=os.argv(i)
   elif is_test && a == "-k":
    if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
    i++; fl.filter = os.argv(i)
@@ -160,6 +168,12 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
  if _is_x64_raw(tgt):
   use r = x64_gen.emit_raw_ex(sm, entry, release, unchecked)
+  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
+ if _is_rv64_lin(tgt):
+  use r = rv64_gen.emit_linux_ex(sm, entry, release, unchecked)
+  return if write_buf_out(out, r.ok, r.err, &r.data, true): 0 as int else: 1 as int
+ if _is_rv64_raw(tgt):
+  use r = rv64_gen.emit_raw_ex(sm, entry, release, unchecked)
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
  if _is_wasm(tgt) || _is_web(tgt):
   use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked, _is_web(tgt))
@@ -271,6 +285,7 @@ _cmd_test(st,n uint,cmd str) int:
  use fl = _parse_flags("test", st, n, false, true)
  if cmd!="test": fl.fail_only=true
  if cmd=="d": fl.diff=true
+ if fl.affected.len>0 && fl.files.len>1 { io.eprintln("qq test --affected: specify one root file"); return 2 }
  if fl.target=="ERR": return 2
  if !_is_run_tgt(fl.target) { io.eprint("qq test: unsupported target "); io.eprintln(fl.target); return 2 as int }
  use paths=pool_new()
@@ -304,12 +319,20 @@ _cmd_test(st,n uint,cmd str) int:
    if fl.as_json: _push_jcase(&jb, &jcnt, fpath, "<check>", false,false)
    else { io.print("  FAIL  "); io.print(fpath); io.println("  [check error]") }
    continue
+  use depth=vec.new<uint>()
+  if fl.affected.len>0:
+   msg=impact.affected(&sm,fl.affected,&depth)
+   if msg.len>0:
+    total++; failed++
+    _=query_error(fl.affected,msg,false)
+    if fl.as_json: _push_jcase(&jb,&jcnt,fpath,"<affected>",false,false)
+    continue
   // Only the root module was requested. The drivers number the remaining tests in order.
   use cases=vec.new<uint>()
   for i..sm.fns.len:
    f = sm.fns[i]
    if !f.is_test: continue
-   if f.module == 0 && (fl.filter.len == 0 || str.contains(f.name, fl.filter)): cases.push(i)
+   if f.module == 0 && (depth.len==0 || depth[i]!=ast.NO) && (fl.filter.len == 0 || str.contains(f.name, fl.filter)): cases.push(i)
    else: sm.fns[i].is_test = false
   if cases.len==0: continue
   use sp=pool_new()

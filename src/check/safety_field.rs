@@ -89,6 +89,8 @@ impl State {
 }
 
 impl Checker<'_> {
+    pub(super) fn copied_row(&self, ty: TyId) -> bool { ty == self.types.str_ || self.flat_record(ty) }
+
     fn flat_record(&self, elem: TyId) -> bool {
         if elem == NO_TY { return false; }
         let Ty::Struct(sid) = *self.types.get(elem) else { return false };
@@ -175,7 +177,7 @@ impl Checker<'_> {
     pub(super) fn returned_view(&self, id: ExprId, arg: ExprId) -> bool {
         let ty = self.expr_ty[id.0 as usize];
         let at = self.expr_ty[arg.0 as usize];
-        (ty == self.types.str_ || self.flat_record(ty)) && at != NO_TY
+        self.copied_row(ty) && at != NO_TY
             && self.types.struct_id_of(at).is_some_and(|(s, p)| p && self.has_indexed_views(s))
     }
 
@@ -189,7 +191,7 @@ impl Checker<'_> {
             // A pointer taken from arena storage depends on its lifetime, not on other allocations.
             let arena_ptr = elem != NO_TY && matches!(self.types.get(elem), Ty::Ptr { .. })
                 && sum.is_ar.get(sid.0 as usize) == Some(&true);
-            let strong = !arena_ptr && elem != self.types.str_ && !self.flat_record(elem);
+            let strong = !arena_ptr && !self.copied_row(elem);
             let dest = if strong { &mut out.0 } else { &mut out.1 };
             self.collect_place_owners(arena, base, sum, sc, st, dest);
         }
@@ -471,6 +473,7 @@ impl Checker<'_> {
     // The callee keeps a view of the source. A pointer parameter can itself name the owner.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn retain_arg(&mut self, arena: &Arena, id: ExprId, dst: ExprId, root: Option<VarId>, src: ExprId, owners: &OwnerPair, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        self.share_store((arena, sum), dst, root, sc, st, owners);
         if let Some(v) = root {
             st.add_owners(v, owners);
             self.retain_vec_param(arena, dst, v, src, sum, sc, st);

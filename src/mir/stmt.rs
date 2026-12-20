@@ -248,7 +248,9 @@ impl Lowerer<'_> {
                 }
             } else if self.target_has_index_or_slice(target) {
                 if let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) && let Some(addr) = self.lvalue_ok(target) { self.store_val(addr, cv, tt); }
-            } else if let Some(addr) = self.lvalue_ok(target) && let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) { self.store_val(addr, cv, tt); }
+            } else if let Some(addr) = self.lvalue_ok(target) && let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) {
+                self.store_after_drop(sid, addr, cv, tt);
+            }
             return;
         }
         let (reg, addr, lhs, rhs) = if let Some(VarLoc::Reg(r, _)) = self.lookup_local_target(target) {

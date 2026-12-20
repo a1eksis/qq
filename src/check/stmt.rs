@@ -188,6 +188,7 @@ impl Checker<'_> {
             }
             Stmt::DeclVar { name, ty, value } => {
                 let vt = self.resolve_type_ctx(ctx, ty, span);
+                if ctx.report && vt == self.types.void { self.diags.error("E116", span, "local cannot have type void"); }
                 if let Some(v) = value {
                     let et = self.check_expr(arena, ctx, *v, Some(vt));
                     self.check_compat_expr(arena, ctx, *v, et, vt, span);
@@ -343,6 +344,7 @@ impl Checker<'_> {
                     return;
                 }
                 let vt = self.check_expr(arena, ctx, value, None);
+                let vt = if vt == self.types.void { self.value_error(ctx, arena.get_expr(value).1) } else { vt };
                 ctx.define(name, vt);
                 self.expr_ty[target.0 as usize] = vt;
                 if ctx.report { self.expr_res.insert(target, ExprRes::Local(name.clone())); }

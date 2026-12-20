@@ -84,6 +84,9 @@ def check(qq, seed, cwd):
         assert data["possible_leaks"] == len(data.get("warnings", []))
         return data
 
+    # The first inference pass sees an unresolved return type at both casts.
+    d = report("f() int: (value() as int) + int(value())\nvalue(): 7\n")
+    assert d["ok"] and d["mem_casts"] == d["unchecked_operations"] == 0, d
     d = report(MEM)
     assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"]) == (2, 1, 2)
     assert (d["root_unsafe_blocks"], d["root_uses_mem"]) == (2, 2), d

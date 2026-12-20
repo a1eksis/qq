@@ -1,0 +1,62 @@
+/// Bare-metal RISC-V 64-bit NS16550A UART0 kernel for the QEMU `virt` machine.
+///
+/// Build (freestanding flat binary, position-independent `auipc+addi`):
+///   qq build --freestanding --stack-limit 4096 -t riscv64-raw -o kernel.bin examples/kernel_rv64.qq
+///
+/// QEMU `virt` NS16550A UART0 registers (base 0x1000_0000):
+///   +0x00  THR  Transmit Holding Register (write TX byte)
+///   +0x01  IER  Interrupt Enable Register (0x00 = disable IRQs)
+///   +0x02  FCR  FIFO Control Register (0x01 = enable FIFO)
+///   +0x03  LCR  Line Control Register (0x03 = 8N1)
+///   +0x05  LSR  Line Status Register (bit 5 = THRE, bit 6 = TEMT)
+
+const UART_THR = 0x1000_0000
+const UART_IER = 0x1000_0001
+const UART_FCR = 0x1000_0002
+const UART_LCR = 0x1000_0003
+const UART_LSR = 0x1000_0005
+const LSR_THRE byte = 0x20
+const LSR_TEMT byte = 0x40
+
+// Architectural RV64I encodings emitted via `asm_u32`.
+const INSN_NOP   = 0x00000013 // addi x0, x0, 0
+const INSN_FENCE = 0x0ff0000f // fence iorw, iorw
+const INSN_WFI   = 0x10500073 // wfi
+
+_mmio_read(addr uint) byte uses mem mmio:
+ load(addr as const *byte)
+
+_mmio_write(addr uint, v byte) uses mem mmio:
+ store(addr as *byte, v)
+
+_barrier() uses mmio:
+ asm_u32(INSN_FENCE)
+
+uart_init() uses mem mmio:
+ _mmio_write(UART_IER, 0x00)
+ _mmio_write(UART_FCR, 0x01)
+ _mmio_write(UART_LCR, 0x03)
+ _barrier()
+
+uart_putc(b byte) uses mem mmio:
+ while (_mmio_read(UART_LSR) & LSR_THRE) == 0:
+  asm_u32(INSN_NOP)
+ _mmio_write(UART_THR, b)
+
+uart_puts(s str) uses mem mmio:
+ for b in s: uart_putc(b)
+
+uart_flush() uses mem mmio:
+ while (_mmio_read(UART_LSR) & (LSR_THRE | LSR_TEMT)) != (LSR_THRE | LSR_TEMT):
+  asm_u32(INSN_NOP)
+
+halt() uses mmio:
+ _barrier()
+ while true:
+  asm_u32(INSN_WFI)
+
+main() uses mem mmio:
+ uart_init()
+ uart_puts("qq-os: hello NS16550A rv64\r\n")
+ uart_flush()
+ halt()

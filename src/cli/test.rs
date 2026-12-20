@@ -18,7 +18,10 @@ fn needs_native_runtime(mir: &MirProgram, entries: &[FnId]) -> bool {
             && f.blocks
                 .iter()
                 .flat_map(|b| &b.insts)
-                .any(|inst| matches!(inst, Inst::Runtime { func, .. } if func.uses_threads_or_net()))
+                .any(|inst| {
+                    matches!(inst, Inst::ExternCall { .. })
+                        || matches!(inst, Inst::Runtime { func, .. } if func.uses_threads_or_net())
+                })
     })
 }
 

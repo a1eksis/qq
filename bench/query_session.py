@@ -96,6 +96,14 @@ def check_link_targets(qq, cwd):
                 point("a")
                 assert not same(query, "c")["ok"]
 
+    # A direct link as QQ_STD must follow installation changes, just like a linked parent.
+    with session(qq, cwd, "a/lib/read.qq", std=link) as query:
+        for name in ("a/lib", "b/lib", "a/lib"):
+            point(name)
+            assert same(query, "c")["ok"] == (name == "b/lib")
+        link.unlink()
+        assert same(query, "c")["ok"]
+
 
 def check_project_changes(qq, cwd):
     src = cwd / "src"

@@ -1,0 +1,138 @@
+/// Pure-qq 0-trust Crash-Safe Embedded WAL Key-Value Store Demo & Benchmark.
+/// Inserts 1,000 keys (batched + individual), reads 10,000 lookups, deletes 500 keys,
+/// compacts, reopens & verifies deterministic CRC-32 checksum, cleans up `/tmp/qq_kv_demo.wal`,
+/// and reports 9-run median ops/sec (`put`, `batch_put`, `get`, `compact`, `reopen`).
+
+import std/bytes
+import std/fs
+import std/io
+import std/kv
+import std/os
+import std/str
+import std/vec
+
+const GOLDEN_CRC_1K word = 0x34060c0b
+
+type DemoErr = io | badmagic | corrupt | badkey | toolarge
+
+struct _TmpWal: p str.Buf
+_TmpWal.close() uses alloc io { if p.len > 0: _ = fs.remove(p.as_str()); p.close() }
+
+_tmp_wal(path str) _TmpWal uses alloc io:
+ _ = fs.remove(path)
+ b = str.buf_with_cap(path.len); b.push(path); _TmpWal{p = b}
+
+_sort9(a []uint):
+ for i in 1..a.len:
+  k = a[i]; j = i
+  while j > 0 && a[j - 1] > k { a[j] = a[j - 1]; j-- }
+  a[j] = k
+
+_ops_s(ops, ns uint) uint: if ns == 0: 0 else: (ops * 1_000_000_000) / ns
+
+_build_pairs(n uint, kpool, vpool *str.Buf) uses alloc:
+ kpool.clear(); vpool.clear()
+ for i..n:
+  if i > 0 { kpool.push_byte('\n'); vpool.push_byte('\n') }
+  kpool.push("key_"); kpool.push_uint_fmt(i, 4)
+  vpool.push("val_"); vpool.push_uint_fmt(i * 37 + 11, 6); vpool.push("_data")
+
+run_demo(path str, n, lookups uint) (word, uint, uint)!DemoErr uses alloc io:
+ if n == 0: fail badkey
+ _guard = _tmp_wal(path)
+ kpool = str.buf_with_cap(n * 10); vpool = str.buf_with_cap(n * 18)
+ _build_pairs(n, &kpool, &vpool)
+ ks = str.split_byte(kpool.as_str(), '\n'); vs = str.split_byte(vpool.as_str(), '\n')
+ if ks.len != n || vs.len != n: fail corrupt
+ half = n / 2; crc word = 0; wal_before = 0; wal_after = 0
+ if true:
+  db = kv.open(path)?
+  db.put_batch(ks.as_slice()[..half], vs.as_slice()[..half])?
+  for i in half..n:
+   if i < ks.len && i < vs.len: db.put(ks[i], vs[i])?
+  if db.len() != n: fail corrupt
+  for r..lookups:
+   idx = (r * 131) % n
+   if idx < ks.len: crc = bytes.crc32(db.get(ks[idx]) ?? "", crc)
+  for i..half:
+   kidx = i * 2
+   if kidx < ks.len { if !db.del(ks[kidx])?: fail corrupt }
+  wal_before = db.stats().wal_bytes; db.compact()?; wal_after = db.stats().wal_bytes
+  if db.len() != n - half || db.stats().dead_bytes != 0 || wal_after >= wal_before: fail corrupt
+  db.close()
+ if true:
+  db2 = kv.open_strict(path)?
+  if db2.len() != n - half || db2.stats().truncated_tail_bytes != 0: fail corrupt
+  out_ks = vec.new<str.Buf>(); db2.keys_with_prefix("key_", &out_ks)
+  if out_ks.len != n - half: fail corrupt
+  for i..out_ks.len:
+   if i >= out_ks.len: break
+   k = (&out_ks[i]).as_str()
+   crc = bytes.crc32(db2.get(k) ?? "", bytes.crc32(k, crc))
+  db2.close()
+ (crc, wal_before, wal_after)
+
+_bench_one(path str, ks, vs []str, t_put, t_batch, t_get, t_cmp, t_open *uint) uint!DemoErr uses alloc io:
+ n = ks.len
+ if n == 0 || vs.len != n: fail badkey
+ _guard = _tmp_wal(path); sink = 0
+ if true:
+  db = kv.open(path)?
+  t0 = os.now_ns()
+  for i..n: db.put(ks[i], vs[i])?
+  *t_put = os.now_ns() - t0; db.close()
+ _ = fs.remove(path)
+ if true:
+  db = kv.open(path)?
+  t0 = os.now_ns(); db.put_batch(ks, vs)?; *t_batch = os.now_ns() - t0
+  t1 = os.now_ns()
+  for r..10000:
+   idx = (r * 131) % n
+   if v = db.get(ks[idx]): sink += v.len
+  *t_get = os.now_ns() - t1
+  del_n = n / 2
+  for i..del_n:
+   kidx = i * 2
+   if kidx < n: _ = db.del(ks[kidx])?
+  t2 = os.now_ns(); db.compact()?; *t_cmp = os.now_ns() - t2; db.close()
+ t3 = os.now_ns(); db2 = kv.open_strict(path)?; *t_open = os.now_ns() - t3
+ sink += db2.len(); db2.close(); sink
+
+test "kv_demo end-to-end persistence, compaction, and checksum":
+ pb = str.buf_new()
+ pb.push("/tmp/qq_kv_test_demo_"); pb.push_u64(os.pid()); pb.push(".wal")
+ crc1, b1, a1 = run_demo(pb.as_str(), 100, 1000)?
+ crc2, b2, a2 = run_demo(pb.as_str(), 100, 1000)?
+ assert(crc1 == crc2 && b1 == b2 && a1 == a2 && a1 < b1 && !fs.exists(pb.as_str()))
+
+main() uses io alloc:
+ demo_path = "/tmp/qq_kv_demo.wal"
+ crc, wal_b, wal_a = run_demo(demo_path, 1000, 10000) !_ { io.eprintln("kv_demo: demo failed"); return }
+ if crc != GOLDEN_CRC_1K || fs.exists(demo_path) { io.eprintln("kv_demo: verification mismatch"); return }
+ kpool = str.buf_with_cap(12000); vpool = str.buf_with_cap(20000)
+ _build_pairs(1000, &kpool, &vpool)
+ ks = str.split_byte(kpool.as_str(), '\n'); vs = str.split_byte(vpool.as_str(), '\n')
+ tp uint[9]; tb uint[9]; tg uint[9]; tc uint[9]; to uint[9]; sink = 0
+ wp = 0; wb = 0; wg = 0; wc = 0; wo = 0
+ sink += _bench_one(demo_path, ks.as_slice(), vs.as_slice(), &wp, &wb, &wg, &wc, &wo) !_ { io.eprintln("kv_demo: warmup failed"); return }
+ for r..9:
+  p = 0; b = 0; g = 0; c = 0; o = 0
+  sink += _bench_one(demo_path, ks.as_slice(), vs.as_slice(), &p, &b, &g, &c, &o) !_ { io.eprintln("kv_demo: bench failed"); return }
+  tp[r] = p; tb[r] = b; tg[r] = g; tc[r] = c; to[r] = o
+ _sort9(tp[..]); _sort9(tb[..]); _sort9(tg[..]); _sort9(tc[..]); _sort9(to[..])
+ out = str.buf_new()
+ out.push("kv_demo crc=0x"); out.push_uint_fmt(crc as uint, (1 << 8) | 8)
+ out.push(" wal_bytes="); out.push_u64(wal_b); out.push("->"); out.push_u64(wal_a)
+ out.push(" sink="); out.push_u64(sink); io.println(out.as_str())
+ out.clear()
+ out.push("median_ops_s: put="); out.push_u64(_ops_s(1000, tp[4]))
+ out.push(" batch_put="); out.push_u64(_ops_s(1000, tb[4]))
+ out.push(" get="); out.push_u64(_ops_s(10000, tg[4]))
+ out.push(" compact="); out.push_u64(_ops_s(1, tc[4]))
+ out.push(" reopen="); out.push_u64(_ops_s(1, to[4])); io.println(out.as_str())
+ out.clear()
+ out.push("median_us: put_1k="); out.push_u64(tp[4] / 1000)
+ out.push(" batch_1k="); out.push_u64(tb[4] / 1000)
+ out.push(" get_10k="); out.push_u64(tg[4] / 1000)
+ out.push(" compact_500="); out.push_u64(tc[4] / 1000)
+ out.push(" reopen_500="); out.push_u64(to[4] / 1000); io.println(out.as_str())

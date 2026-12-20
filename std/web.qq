@@ -1,5 +1,8 @@
-/// Browser DOM, Event, and HTML5 Canvas2D bindings for the `-t web` WASM target.
+/// Browser DOM, Event, HTML5 Canvas2D, and WebGPU instanced-SDF bindings for `-t web`.
 /// All public functions require only `uses io` (zero `uses mem` leaked to callers).
+
+import std/gfx
+import std/math
 
 const PTR_MOVE word = 0
 const PTR_DOWN word = 1
@@ -21,6 +24,59 @@ rgba(r, g, b, a byte) word:
 /// Packs opaque RGB8 color (`a = 255`).
 rgb(r, g, b byte) word: rgba(r, g, b, 255)
 
+// A snapshot belongs to this page. Keep it separate from numbered slots used by older apps.
+struct _State: name str, size, n uint, data uint[64]
+mut _state _State
+
+_put<T>(s *_State, v const *T) bool:
+ if T.has_close: return false
+ elif T.kind == "struct" || T.kind == "tuple":
+  for f in T.fields: if !_put<f.type>(s, f.ptr(v)): return false
+ elif T.kind == "array":
+  for i..(*v).len: if !_put(s, &(*v)[i]): return false
+ else:
+  if s.n == s.data.len: return false
+  if T.kind == "bool" || T.kind == "uint" || T.kind == "int": s.data[s.n] = *v as uint
+  elif T.kind == "float": s.data[s.n] = math.f64_bits(*v as f64)
+  else: return false
+  s.n++
+ true
+
+_get<T>(s const *_State, i *uint, v *T) bool:
+ if T.has_close: return false
+ elif T.kind == "struct" || T.kind == "tuple":
+  for f in T.fields: if !_get<f.type>(s, i, f.ptr(v)): return false
+ elif T.kind == "array":
+  for j..(*v).len: if !_get(s, i, &(*v)[j]): return false
+ else:
+  if *i >= s.n: return false
+  x = s.data[*i]
+  if T.kind == "bool": *v = x != 0
+  elif T.kind == "uint" || T.kind == "int": *v = x as T
+  elif T.kind == "float": *v = math.f64_from_bits(x) as T
+  else: return false
+  *i += 1
+ true
+
+/// Saves one record across callbacks on this page. Supports up to 64 numbers and booleans, including nested records, arrays and web handles.
+/// Returns false without replacing the last snapshot for owners, references, strings and other unsupported fields.
+save<T>(v const *T) bool uses io:
+ s = _State{name = T.name, size = T.size}
+ if !_put<T>(&s, v): return false
+ trust { _state = s }
+ true
+
+/// Reads a copy of the last saved app state. Returns none before save or for a different record.
+load<T>() ?T uses io:
+ if T.has_close: none
+ else:
+  i = 0; out T
+  trust {
+   if _state.name != T.name || _state.size != T.size: return none
+   if !_get<T>(&_state, &i, &out) || i != _state.n: return none
+  }
+  out
+
 mut _slots int[64]
 
 /// Reads app state slot `k` (`0..63`) for event callbacks without requiring `uses mem` in callers.
@@ -32,6 +88,12 @@ slot_get(k word) int uses io:
 slot_set(k word, v int) uses io:
  if k >= 64: return
  trust { _slots[k] = v }
+
+/// Stores an `El` handle in app state slot `k` (`0..63`).
+slot_set_el(k word, e El) uses io: slot_set(k, e.id as int)
+
+/// Loads an `El` handle from app state slot `k` (`0..63`).
+slot_el(k word) El uses io: El{id = slot_get(k) as word}
 
 /// Stores a `Ctx2d` handle in app state slot `k` (`0..63`).
 slot_set_ctx(k word, c Ctx2d) uses io: slot_set(k, c.id as int)
@@ -50,6 +112,7 @@ extern "web_remove" _web_remove(id word) uses io
 extern "web_clear" _web_clear(id word) uses io
 extern "web_on_click" _web_on_click(id word, cb fn()) uses io
 extern "web_on_input" _web_on_input(id word, cb fn(const *byte, word)) uses io
+extern "web_on_text" _web_on_text(id word, cb fn(str), invoke fn(fn(str), const *byte, word)) uses io
 extern "web_on_keydown" _web_on_keydown(id word, cb fn(word)) uses io
 extern "web_on_pointer" _web_on_pointer(id word, cb fn(word, f64, f64)) uses io
 extern "web_request_frame" _web_request_frame(cb fn(f64)) uses io
@@ -59,6 +122,9 @@ extern "web_clear_rect" _web_clear_rect(ctx word, x, y, w, h f64) uses io
 extern "web_fill_rect" _web_fill_rect(ctx word, x, y, w, h f64, rgba word) uses io
 extern "web_fill_text" _web_fill_text(ctx, sp, sl word, x, y f64, rgba word) uses io
 extern "web_blit_rgba" _web_blit_rgba(ctx, ptr, len, w, h word) uses io
+extern "web_gpu_init" _web_gpu_init(id, w, h word) word uses io
+extern "web_gpu_ready" _web_gpu_ready(id word) word uses io
+extern "web_gpu_present" _web_gpu_present(id, ptr, count, w, h, clear_rgba word) word uses io
 extern "web_log" _web_log(sp, sl word) uses io
 extern "web_now_ms" _web_now_ms() f64 uses io
 
@@ -92,6 +158,21 @@ set_style(e El, k, v str) uses io:
 append(parent, child El) uses io:
  trust { _web_append(parent.id, child.id) }
 
+/// Appends a child and optionally sets its id and text content.
+node(parent El, tag str, id str = "", label str = "") El uses io:
+ e = el(tag)
+ if id != "": set_attr(e, "id", id)
+ if label != "": set_text(e, label)
+ append(parent, e)
+ e
+
+/// Appends a button with a click handler. The returned handle can be styled or disabled.
+button(parent El, id, label str, cb fn()) El uses io:
+ e = node(parent, "button", id, label)
+ set_attr(e, "type", "button")
+ on_click(e, cb)
+ e
+
 /// Detaches `e` from its parent element.
 remove(e El) uses io:
  trust { _web_remove(e.id) }
@@ -109,6 +190,19 @@ on_click(e El, cb fn()) uses io:
 /// Registers an input callback receiving a temporary UTF-8 buffer `(ptr, len)` freed after `cb` returns.
 on_input(e El, cb fn(const *byte, word)) uses io:
  trust { _web_on_input(e.id, cb) }
+
+// Borrow from an event-local view so E122 rejects callbacks that retain the text.
+struct _Input: ptr const *byte, len word
+_Input.as_str() str: trust { ptr[..len as uint] as str }
+
+// Infer R so the bridge is checked only when used. The import requires void.
+/// Calls a `fn(str)` handler with borrowed UTF-8 text. Copy it to keep it beyond the callback.
+on_text<R>(e El, cb fn(str) R) uses io:
+ invoke = |f fn(str), p const *byte, n word| {
+  input = _Input{p, n}
+  f(input.as_str())
+ }
+ trust { _web_on_text(e.id, cb, invoke) }
 
 /// Registers a keydown callback receiving the numeric key code.
 on_keydown(e El, cb fn(word)) uses io:
@@ -146,9 +240,39 @@ fill_text(c Ctx2d, s str, x, y f64, rgba word) uses io:
 
 /// Zero-copy blits an RGBA8 framebuffer (`w * h * 4` bytes, e.g. `std/gfx.Framebuffer.as_bytes()`) onto `<canvas>`.
 blit_rgba(c Ctx2d, px []byte, w, h word) uses io:
- need = (w as uint) * (h as uint) * 4
- if need == 0 || px.len < need: return
- trust { _web_blit_rgba(c.id, (px.ptr as uint) as word, need as word, w, h) }
+ pixels = (w as uint) * (h as uint)
+ if pixels == 0 || pixels > 0x3fff_ffff || pixels > px.len / 4: return
+ trust { _web_blit_rgba(c.id, (px.ptr as uint) as word, (pixels * 4) as word, w, h) }
+
+/// Blits a software framebuffer at its native dimensions.
+blit(c Ctx2d, fb *gfx.Framebuffer) uses io:
+ if fb.w <= 0xffff_ffff && fb.h <= 0xffff_ffff:
+  blit_rgba(c, fb.as_bytes(), fb.w as word, fb.h as word)
+
+// --- WebGPU Instanced-SDF Presenter ---
+
+/// Initializes a WebGPU instanced-SDF pipeline on `<canvas>` `e` at size `(w, h)`.
+/// Returns `true` when the GPU device is active, `false` when unavailable or still initializing.
+gpu_init(e El, w, h word) bool uses io:
+ if !e.valid() || w == 0 || h == 0: return false
+ trust { _web_gpu_init(e.id, w, h) != 0 }
+
+/// Returns `true` if WebGPU instanced-SDF presentation is active on `<canvas>` `e`.
+gpu_ready(e El) bool uses io:
+ if !e.valid(): return false
+ trust { _web_gpu_ready(e.id) != 0 }
+
+/// Zero-copy submits `count` 64-byte `SdfRect` structs at `rects_ptr` to WebGPU in one instanced draw call.
+/// Returns `false` if WebGPU is unavailable so callers can fall back to Canvas2D.
+gpu_present_raw(e El, rects_ptr const *byte, count, w, h, clear_rgba word) bool uses io:
+ if !e.valid() || w == 0 || h == 0: return false
+ trust { _web_gpu_present(e.id, if count == 0: 0 as word else: (rects_ptr as uint) as word, count, w, h, clear_rgba) != 0 }
+
+/// Zero-copy submits `rects` (`[]gfx.SdfRect`, 64 B stride) to WebGPU in a single instanced draw call.
+/// Returns `false` when WebGPU is unavailable so callers can fall back to `Framebuffer.rasterize` + `blit_rgba`.
+gpu_present(e El, rects []gfx.SdfRect, w, h, clear_rgba word) bool uses io:
+ if !e.valid() || w == 0 || h == 0: return false
+ trust { _web_gpu_present(e.id, if rects.len == 0: 0 as word else: (rects.ptr as uint) as word, rects.len as word, w, h, clear_rgba) != 0 }
 
 // --- Logging & Timing ---
 
@@ -170,3 +294,26 @@ test "web handles, pointer constants, and rgba packing":
  assert(rgb(79, 140, 255) == rgba(79, 140, 255, 255))
  slot_set(0, 42); assert(slot_get(0) == 42)
  slot_set(0, 0); assert(slot_get(0) == 0 && slot_get(99) == 0)
+ slot_set_el(1, e1); assert(slot_el(1).id == 7)
+ slot_set_el(1, e0); assert(!slot_el(1).valid())
+ assert(gfx.SdfRect.size == 64)
+
+struct _WebState: ctx Ctx2d, theme word, offset int, active bool, gain f32, fps f64, flags byte[2]
+struct _OtherState: x uint
+struct _OverflowState: x uint[65]
+struct _ViewState: x uint, title str
+
+test "typed page state across callbacks":
+ v = _WebState{ctx=Ctx2d{id=7} theme=2 offset=-3 active=true gain=0.375 fps=-0.0 flags=[0,255]}
+ assert(save(&v))
+ slot_set(0, 42)
+ v.offset = 7
+ assert(!save(&_OverflowState{}) && !save(&_ViewState{title="transient"}))
+ assert(load<_OtherState>() == none)
+ a = load<_WebState>() else { assert(false); return }
+ assert(a.ctx.id == 7 && a.theme == 2 && a.offset == -3 && a.active && a.gain == 0.375)
+ assert(math.f64_bits(a.fps) == 0x8000_0000_0000_0000 && a.flags[0] == 0 && a.flags[1] == 255)
+ a.offset++
+ b = load<_WebState>() else { assert(false); return }
+ assert(b.offset == -3 && slot_get(0) == 42)
+ slot_set(0, 0)

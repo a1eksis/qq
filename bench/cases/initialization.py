@@ -80,6 +80,17 @@ b3(e E, p *uint) *uint:
         selfhost_strict=True,
     ),
     Case(
+        "result_void_binding_err", "temporal", "check", "err:E116",
+        """mark(): _=0
+bad(b bool):
+ t=mark()
+ u=if b: mark() else: mark()
+ v void
+ w void=mark()
+""",
+        min_count=4, selfhost_strict=True,
+    ),
+    Case(
         "result_void_discard_ok", "temporal", "check", "pass",
         """value() uint: 1
 fall() uint !oops: fail oops

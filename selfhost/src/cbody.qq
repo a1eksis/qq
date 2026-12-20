@@ -103,12 +103,13 @@ _emit_cont(g *CGen):
  if g.cont_lbl != NO { g.cont_used = true; w(g, "goto qql_"); wu(g, g.cont_lbl); w(g, ";\n") }
  else: w(g, "continue;\n")
 
+_emit_discard(g *CGen, eid uint):
+ m = g.eb.len; emit_expr(g, eid)
+ if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
+
 emit_stmt(g *CGen, sid uint) uses alloc mem:
  st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
- if k == SK_EXPR:
-  m = g.eb.len; emit_expr(g, st.a)
-  if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
-  return
+ if k == SK_EXPR { _emit_discard(g, st.a); return }
  if k == SK_DECL:
   if st.b != NO:
    m = g.eb.len; emit_coerce(g, st.b, si.var_ty)
@@ -237,6 +238,7 @@ _emit_return(g *CGen, eid uint):
   wb(g, '{'); w(g, cty(g, f.ret)); wb(g, ' '); w_tm(g, rt); wb(g, '='); eb_flush(g, m); w(g, ";\n")
   _emit_ens_ret(g, 2, rt, true, sk); w(g, "}\n")
  else:
+  if eid != NO: _emit_discard(g, eid)
   if !g.release && f.ens_n > 0:
    for i..f.ens_n { m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
   emit_cleanups(g, 0)
@@ -254,10 +256,7 @@ _pin_lval_eb(g *CGen, eid, tt uint):
 
 _emit_assign(g *CGen, sid uint, st Stmt, si tys.StmtInfo):
  te = g.sm.ctx.exprs[st.a]
- if te.kind == EK_IDENT && te.s == "_":
-  m = g.eb.len; emit_expr(g, st.c)
-  if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
-  return
+ if te.kind == EK_IDENT && te.s == "_" { _emit_discard(g, st.c); return }
  if si.is_new:
   m = g.eb.len; emit_coerce(g, st.c, si.var_ty)
   w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '='); eb_flush(g, m); w(g, ";\n")
@@ -266,14 +265,17 @@ _emit_assign(g *CGen, sid uint, st Stmt, si tys.StmtInfo):
  if g.sm.ty_size(tt) == 0:
   if !is_pure_expr(g, st.a) { m = g.eb.len; emit_expr(g, st.a); if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") } }
   m = g.eb.len; emit_coerce(g, st.c, tt); if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
+  if st.b==AO_SET && te.kind==EK_FIELD:
+   ra=drop_plan.rep_act(g.sm,sid,0); emit_rep_drop(g,ra)
+   if ra.flag_lid!=NO: w_flag_set(g,ra.flag_lid,1)
   emit_stmt_acts(g, sid); return
  ei = g.sm.einfo[st.a]
- if st.b == AO_SET && te.kind == EK_IDENT && ei.rk == tys.RK_LOCAL:
+ if st.b == AO_SET:
   ra = drop_plan.rep_act(g.sm, sid, 0)
   if ra.lid != NO:
    m = g.eb.len; emit_coerce(g, st.c, tt); rt = next_tmp(g)
    wb(g, '{'); w(g, cty(g, tt)); wb(g, ' '); w_tm(g, rt); wb(g, '='); eb_flush(g, m); w(g, ";\n")
-   emit_rep_drop(g, ra); w_lv(g, ra.lid); wb(g, '='); w_tm(g, rt); w(g, ";\n")
+   emit_rep_drop(g, ra); w_rep_slot(g, ra); wb(g, '='); w_tm(g, rt); w(g, ";\n")
    if ra.flag_lid != NO: w_flag_set(g, ra.flag_lid, 1)
    w(g, "}\n"); return
  if te.kind == EK_IDENT && ei.rk == tys.RK_LOCAL && g.sm.tys[tt].kind == tys.K_INT && g.sm.tys[tt].a >= 32:

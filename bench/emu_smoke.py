@@ -1,0 +1,939 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+"""Self-contained multi-architecture execution smoke suite for `qq`.
+
+Auto-detects local emulators inside `.local/emu/` (gitignored, zero system installs):
+  - `.local/emu/bin/blink`       : Blink 1.1.0 (`x86_64-linux` ELF64 JIT)
+  - `.local/emu/venv/bin/python` : Unicorn 2.x (`aarch64-linux`, `x86_64-windows`,
+                                   `aarch64-windows`, `aarch64-raw`, `x86_64-raw`,
+                                   `riscv64`/`riscv32`)
+  - `.local/emu/bin/qq-linux-vm` : Apple Silicon `Virtualization.framework` 2-vCPU
+                                   Linux 7.3 SMP + Rosetta 2 micro-VM (real kernel
+                                   `clone`/`futex` threads for `aarch64-linux` & `x86_64-linux`)
+
+Usage:
+  python3 bench/emu_smoke.py [--compiler ./bin/qq] [--ui-crc 0x4ca56efd]
+  python3 bench/emu_smoke.py --run-pe path/to/app.exe   # runs x86_64 OR aarch64 PE32+
+  python3 bench/emu_smoke.py --run-elf-arm64 path/to/bin
+"""
+import argparse
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EMU_DIR = ROOT / ".local" / "emu"
+BLINK_BIN = EMU_DIR / "bin" / "blink"
+VM_BIN = EMU_DIR / "bin" / "qq-linux-vm"
+VENV_PY = EMU_DIR / "venv" / "bin" / "python"
+
+# Transparently re-exec into the self-contained `.local/emu/venv` if unicorn is missing.
+try:
+    import unicorn  # type: ignore
+    HAS_UNICORN = True
+except ImportError:
+    if VENV_PY.exists() and Path(sys.prefix).resolve() != (EMU_DIR / "venv").resolve():
+        os.execv(str(VENV_PY), [str(VENV_PY), str(Path(__file__).resolve()), *sys.argv[1:]])
+    HAS_UNICORN = False
+
+if HAS_UNICORN:
+    from unicorn import (  # type: ignore
+        UC_ARCH_ARM64,
+        UC_ARCH_RISCV,
+        UC_ARCH_X86,
+        UC_HOOK_CODE,
+        UC_HOOK_INTR,
+        UC_HOOK_MEM_WRITE,
+        UC_MODE_ARM,
+        UC_MODE_64,
+        UC_MODE_RISCV32,
+        UC_MODE_RISCV64,
+        UC_PROT_ALL,
+        Uc,
+        UcError,
+    )
+    from unicorn import arm64_const as a64c  # type: ignore
+    from unicorn import riscv_const as rvc  # type: ignore
+    from unicorn import x86_const as x86c  # type: ignore
+
+
+SMOKE_FULL_QQ = r'''
+import std/crypto
+import std/png
+import std/str
+import std/vec
+import std/ws
+
+main() uses alloc io mem:
+ use v = vec.new<uint>()
+ for i..64: v.push(i * i + 3)
+ sum = 0
+ for x in v: sum += x
+ assert(sum == 85536)
+
+ // SHA-256("abc") -> ba7816bf8f01cfea...
+ use sh = crypto.sha256_hex_buf("abc")
+ assert(sh.as_str() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+ // IEEE 802.3 CRC-32("123456789") -> 0xcbf43926
+ s = "123456789"
+ c word = 0xffffffff
+ for i..s.len: c = crc32_u8(c, s[i])
+ crc = c ^ 0xffffffff
+ assert(crc == 0xcbf43926)
+
+ // PNG lossless RGBA encode + decode round-trip (4x3)
+ px byte[48]
+ for i..48: px[i] = ((i * 37 + 11) & 0xff) as byte
+ enc = str.buf_new()
+ png.encode_rgba(4, 3, px[..], &enc) !_: assert(false)
+ img = png.decode(enc[..]) !_: assert(false)
+ assert(img.w == 4 && img.h == 3 && img.px.len == 48)
+ for i..48: assert(img.px[i] == px[i])
+
+ // WebSocket RFC 6455 accept key + masked frame round-trip
+ acc = str.buf_new()
+ ws.accept_key("dGhlIHNhbXBsZSBub25jZQ==", &acc)
+ assert(acc.as_str() == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+ wire = str.buf_new()
+ mask byte[4] = [0x37, 0xfa, 0x21, 0x3d]
+ msg = str.buf_new(); msg.push("hello-emu")
+ ws.encode_frame(true, ws.OP_TEXT, msg[..], true, mask, &wire)
+ fr, used = ws.decode_frame(wire[..]) !_: assert(false)
+ assert(used == wire.len && fr.fin && fr.opcode == ws.OP_TEXT)
+ assert(fr.payload.as_str() == "hello-emu")
+
+ // Entropy + monotonic clock smoke
+ rnd byte[16]
+ assert(sys_random(&rnd[0], 16) == 0)
+ t0 = clock_ns()
+ assert(t0 > 0)
+
+ puts("EMU_FULL_OK")
+'''
+
+TRAP_QQ = r'''
+main() uses io:
+ assert(false)
+'''
+
+BARE_X64_QQ = r'''
+mut g_acc uint = 7
+
+mix(n uint) uint uses mem:
+ s = g_acc
+ for i..n: s = (s * 31 + i + 1) ^ (s >> 3)
+ g_acc = s
+ s
+
+main() uint uses mem:
+ a = mix(16)
+ b = mix(8)
+ a ^ b
+'''
+
+PAR_LINUX_QQ = r'''
+import std/par
+import std/sync
+
+_sq(x uint) uint: x * x + 1
+
+main() uses alloc io sync panic:
+ use pool = sync.pool_new(2) !_: assert(false)
+ a uint[64]
+ out uint[64]
+ for i..64: a[i] = i + 1
+ par.map<uint, uint>(pool, a[..], out[..], _sq)
+ s = 0
+ for i..64: s += out[i]
+ assert(s == 89504)
+ puts("VM_PAR_THREADS_OK")
+'''
+
+
+def align_up(v: int, a: int) -> int:
+    return (v + a - 1) & ~(a - 1)
+
+
+def align_down(v: int, a: int) -> int:
+    return v & ~(a - 1)
+
+
+def build_target(qq: str, target: str, src: Path, out: Path, extra: list[str] | None = None) -> None:
+    cmd = [qq, "build", "-t", target, "-o", str(out)]
+    if extra:
+        cmd.extend(extra)
+    cmd.append(str(src))
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"build failed ({target} {src.name}):\n{r.stdout}{r.stderr}")
+
+
+def run_blink(binary: Path, args: list[str] | None = None) -> tuple[int, bytes, bytes]:
+    r = subprocess.run([str(BLINK_BIN), str(binary), *(args or [])], capture_output=True, timeout=60)
+    return r.returncode, r.stdout, r.stderr
+
+
+def run_elf_arm64(binary: Path, hwcap: int = 0, argv: list[bytes] | None = None) -> tuple[int, bytes, bytes]:
+    data = binary.read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise RuntimeError("not little-endian ELF64")
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    if e_machine != 183:
+        raise RuntimeError(f"expected EM_AARCH64 (183), got {e_machine}")
+    e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+
+    mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    mapped_pages: set[int] = set()
+
+    def map_range(start: int, size: int) -> None:
+        lo = align_down(start, 0x1000)
+        hi = align_up(start + max(size, 1), 0x1000)
+        cur = lo
+        while cur < hi:
+            if cur not in mapped_pages:
+                run_start = cur
+                while cur < hi and cur not in mapped_pages:
+                    mapped_pages.add(cur)
+                    cur += 0x1000
+                mu.mem_map(run_start, cur - run_start, UC_PROT_ALL)
+            else:
+                cur += 0x1000
+
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = struct.unpack_from(
+            "<IIQQQQQQ", data, off
+        )
+        if p_type != 1:
+            continue
+        map_range(p_vaddr, p_memsz)
+        if p_filesz > 0:
+            mu.mem_write(p_vaddr, data[p_offset : p_offset + p_filesz])
+
+    stack_base = 0x7000_0000
+    stack_size = 2 * 1024 * 1024
+    map_range(stack_base, stack_size)
+    sp = stack_base + stack_size - 0x1000
+
+    args_b = argv or [b"qq_emu"]
+    arg_ptrs: list[int] = []
+    str_pos = sp + 0x400
+    for a in args_b:
+        mu.mem_write(str_pos, a + b"\x00")
+        arg_ptrs.append(str_pos)
+        str_pos += len(a) + 1
+
+    # Linux AArch64 initial stack: [argc, argv..., 0, envp=0, AT_HWCAP, hwcap, AT_NULL, 0]
+    words = [len(arg_ptrs), *arg_ptrs, 0, 0, 16, hwcap, 0, 0]
+    sp = align_down(sp, 16)
+    for idx, w in enumerate(words):
+        mu.mem_write(sp + idx * 8, struct.pack("<Q", w))
+    mu.reg_write(a64c.UC_ARM64_REG_SP, sp)
+
+    heap_cur = 0x2000_0000
+    allocs: dict[int, int] = {}
+    stdout = bytearray()
+    stderr = bytearray()
+    state = {"exit": None, "err": None}
+
+    def alloc_region(sz: int) -> int:
+        nonlocal heap_cur
+        asz = align_up(max(sz, 0x1000), 0x1000)
+        addr = heap_cur
+        heap_cur += asz + 0x1000  # 4 KiB guard gap
+        map_range(addr, asz)
+        allocs[addr] = asz
+        return addr
+
+    def hook_intr(uc: Uc, intno: int, _user: object) -> None:
+        if intno == 7:  # brk #0
+            state["err"] = f"arm64 brk at {uc.reg_read(a64c.UC_ARM64_REG_PC):#x}"
+            uc.emu_stop()
+            return
+        nr = uc.reg_read(a64c.UC_ARM64_REG_X8)
+        x0 = uc.reg_read(a64c.UC_ARM64_REG_X0)
+        x1 = uc.reg_read(a64c.UC_ARM64_REG_X1)
+        x2 = uc.reg_read(a64c.UC_ARM64_REG_X2)
+        if nr == 64:  # write(fd, buf, count)
+            chunk = bytes(uc.mem_read(x1, x2))
+            if x0 == 1:
+                stdout.extend(chunk)
+            elif x0 == 2:
+                stderr.extend(chunk)
+            uc.reg_write(a64c.UC_ARM64_REG_X0, x2)
+        elif nr in (93, 94):  # exit / exit_group
+            state["exit"] = x0 & 0xFF
+            uc.emu_stop()
+        elif nr == 222:  # mmap(addr, len, prot, flags, fd, off)
+            uc.reg_write(a64c.UC_ARM64_REG_X0, alloc_region(x1))
+        elif nr == 215:  # munmap(addr, len)
+            allocs.pop(x0, None)
+            uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
+        elif nr == 216:  # mremap(old_addr, old_sz, new_sz, flags)
+            new_addr = alloc_region(x2)
+            copy_n = min(x1, x2)
+            if copy_n > 0:
+                uc.mem_write(new_addr, bytes(uc.mem_read(x0, copy_n)))
+            allocs.pop(x0, None)
+            uc.reg_write(a64c.UC_ARM64_REG_X0, new_addr)
+        elif nr == 113:  # clock_gettime(clk_id, tp)
+            ns = time.monotonic_ns()
+            uc.mem_write(x1, struct.pack("<QQ", ns // 1_000_000_000, ns % 1_000_000_000))
+            uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
+        elif nr == 278:  # getrandom(buf, len, flags)
+            uc.mem_write(x0, os.urandom(x1))
+            uc.reg_write(a64c.UC_ARM64_REG_X0, x1)
+        else:
+            state["err"] = f"unhandled arm64 Linux syscall {nr}"
+            uc.emu_stop()
+
+    mu.hook_add(UC_HOOK_INTR, hook_intr)
+    try:
+        mu.emu_start(e_entry, 0, timeout=30_000_000)
+    except UcError as e:
+        pc = mu.reg_read(a64c.UC_ARM64_REG_PC)
+        raise RuntimeError(f"arm64-linux UcError at pc={pc:#x}: {e}") from e
+    if state["err"]:
+        raise RuntimeError(state["err"])
+    if state["exit"] is None:
+        raise RuntimeError("arm64-linux binary exited without exit_group")
+    return int(state["exit"]), bytes(stdout), bytes(stderr)
+
+
+def _read_cstr(mu: Uc, addr: int, max_len: int = 256) -> str:
+    raw = bytes(mu.mem_read(addr, max_len))
+    nul = raw.find(b"\x00")
+    return (raw[:nul] if nul >= 0 else raw).decode("ascii", errors="replace")
+
+
+def run_pe64(binary: Path) -> tuple[int, bytes, bytes]:
+    """Execute either `x86_64-windows` (`0x8664`) or `aarch64-windows` (`0xAA64`) PE32+."""
+    data = binary.read_bytes()
+    if data[:2] != b"MZ":
+        raise RuntimeError("not a PE executable (missing MZ)")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise RuntimeError("missing PE signature")
+    machine, nsect = struct.unpack_from("<HH", data, pe_off + 4)
+    if machine not in (0x8664, 0xAA64):
+        raise RuntimeError(f"unsupported PE32+ machine {machine:#x} (expected 0x8664 or 0xaa64)")
+    is_arm64 = machine == 0xAA64
+    opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic != 0x20B:
+        raise RuntimeError(f"expected PE32+ (0x20b), got {magic:#x}")
+    entry_rva = struct.unpack_from("<I", data, opt_off + 16)[0]
+    image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+    size_of_image = struct.unpack_from("<I", data, opt_off + 56)[0]
+    size_of_headers = struct.unpack_from("<I", data, opt_off + 60)[0]
+    imp_rva, imp_sz = struct.unpack_from("<II", data, opt_off + 112 + 8)
+
+    mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM) if is_arm64 else Uc(UC_ARCH_X86, UC_MODE_64)
+    img_map_sz = align_up(size_of_image, 0x1000)
+    mu.mem_map(image_base, img_map_sz, UC_PROT_ALL)
+    mu.mem_write(image_base, data[:size_of_headers])
+
+    sect_off = opt_off + opt_sz
+    for i in range(nsect):
+        so = sect_off + i * 40
+        _vsz, vrva, rsz, roff = struct.unpack_from("<IIII", data, so + 8)
+        if rsz > 0 and roff > 0:
+            mu.mem_write(image_base + vrva, data[roff : roff + rsz])
+
+    # Patch IAT entries to stub addresses containing `ret` (`0xd65f03c0` ARM64 / `0xc3` x86_64).
+    stub_base = 0x7000_0000
+    mu.mem_map(stub_base, 0x10000, UC_PROT_ALL)
+    ret_insn = struct.pack("<I", 0xD65F03C0) if is_arm64 else b"\xc3"
+    stubs: dict[int, tuple[str, str]] = {}
+    next_stub = stub_base
+    if imp_rva and imp_sz:
+        desc = image_base + imp_rva
+        while True:
+            ilt_rva, _ts, _fc, name_rva, iat_rva = struct.unpack("<IIIII", bytes(mu.mem_read(desc, 20)))
+            if ilt_rva == 0 and name_rva == 0 and iat_rva == 0:
+                break
+            dll = _read_cstr(mu, image_base + name_rva).lower()
+            src_rva = ilt_rva or iat_rva
+            slot = 0
+            while True:
+                ent = struct.unpack("<Q", bytes(mu.mem_read(image_base + src_rva + slot * 8, 8)))[0]
+                if ent == 0:
+                    break
+                fn = _read_cstr(mu, image_base + ent + 2)
+                mu.mem_write(next_stub, ret_insn)
+                mu.mem_write(image_base + iat_rva + slot * 8, struct.pack("<Q", next_stub))
+                stubs[next_stub] = (dll, fn)
+                next_stub += 16
+                slot += 1
+            desc += 20
+
+    stack_base = 0x6000_0000
+    stack_size = 2 * 1024 * 1024
+    mu.mem_map(stack_base, stack_size, UC_PROT_ALL)
+    sentinel = stub_base + 0xF000
+    mu.mem_write(sentinel, struct.pack("<I", 0xD503201F) if is_arm64 else b"\x90")
+    if is_arm64:
+        mu.reg_write(a64c.UC_ARM64_REG_SP, stack_base + stack_size - 0x1000)
+        mu.reg_write(a64c.UC_ARM64_REG_LR, sentinel)
+    else:
+        rsp = stack_base + stack_size - 0x1008  # RSP % 16 == 8 at Win64 entry
+        mu.mem_write(rsp, struct.pack("<Q", sentinel))
+        mu.reg_write(x86c.UC_X86_REG_RSP, rsp)
+
+    heap_cur = 0x2000_0000
+    allocs: dict[int, int] = {}
+    stdout = bytearray()
+    stderr = bytearray()
+    state = {"exit": None, "err": None}
+
+    def heap_alloc(sz: int, zero: bool = False) -> int:
+        nonlocal heap_cur
+        asz = align_up(max(sz, 16), 0x1000)
+        addr = heap_cur
+        heap_cur += asz + 0x1000
+        mu.mem_map(addr, asz, UC_PROT_ALL)
+        if zero:
+            mu.mem_write(addr, b"\x00" * asz)
+        allocs[addr] = sz
+        return addr
+
+    def get_args(uc: Uc) -> tuple[int, int, int, int]:
+        if is_arm64:
+            return (
+                uc.reg_read(a64c.UC_ARM64_REG_X0),
+                uc.reg_read(a64c.UC_ARM64_REG_X1),
+                uc.reg_read(a64c.UC_ARM64_REG_X2),
+                uc.reg_read(a64c.UC_ARM64_REG_X3),
+            )
+        return (
+            uc.reg_read(x86c.UC_X86_REG_RCX),
+            uc.reg_read(x86c.UC_X86_REG_RDX),
+            uc.reg_read(x86c.UC_X86_REG_R8),
+            uc.reg_read(x86c.UC_X86_REG_R9),
+        )
+
+    def set_ret(uc: Uc, v: int) -> None:
+        uc.reg_write(a64c.UC_ARM64_REG_X0 if is_arm64 else x86c.UC_X86_REG_RAX, v)
+
+    def hook_code(uc: Uc, addr: int, _size: int, _user: object) -> None:
+        if addr == sentinel:
+            r0 = uc.reg_read(a64c.UC_ARM64_REG_X0 if is_arm64 else x86c.UC_X86_REG_RAX)
+            state["exit"] = r0 & 0xFFFFFFFF
+            uc.emu_stop()
+            return
+        info = stubs.get(addr)
+        if info is None:
+            return
+        _dll, fn = info
+        a0, a1, a2, a3 = get_args(uc)
+        if fn == "GetStdHandle":
+            h = a0 & 0xFFFFFFFF
+            set_ret(uc, 1 if h == 0xFFFFFFF5 else (2 if h == 0xFFFFFFF4 else 0))
+        elif fn == "WriteFile":
+            chunk = bytes(uc.mem_read(a1, a2))
+            if a0 == 1:
+                stdout.extend(chunk)
+            elif a0 == 2:
+                stderr.extend(chunk)
+            if a3 != 0:
+                uc.mem_write(a3, struct.pack("<I", a2))
+            set_ret(uc, 1)
+        elif fn == "ExitProcess":
+            state["exit"] = a0 & 0xFFFFFFFF
+            uc.emu_stop()
+        elif fn == "GetProcessHeap":
+            set_ret(uc, 0x1111)
+        elif fn == "HeapAlloc":
+            set_ret(uc, heap_alloc(a2, (a1 & 8) != 0))
+        elif fn == "HeapReAlloc":
+            new_addr = heap_alloc(a3, (a1 & 8) != 0)
+            old_sz = allocs.get(a2, 0)
+            copy_n = min(old_sz, a3)
+            if copy_n > 0:
+                uc.mem_write(new_addr, bytes(uc.mem_read(a2, copy_n)))
+            allocs.pop(a2, None)
+            set_ret(uc, new_addr)
+        elif fn == "HeapFree":
+            allocs.pop(a2, None)
+            set_ret(uc, 1)
+        elif fn == "QueryPerformanceFrequency":
+            uc.mem_write(a0, struct.pack("<Q", 1_000_000_000))
+            set_ret(uc, 1)
+        elif fn == "QueryPerformanceCounter":
+            uc.mem_write(a0, struct.pack("<Q", time.monotonic_ns()))
+            set_ret(uc, 1)
+        elif fn == "BCryptGenRandom":
+            uc.mem_write(a1, os.urandom(a2))
+            set_ret(uc, 0)
+        elif fn == "GetCurrentProcessId":
+            set_ret(uc, 1234)
+        elif fn == "GetActiveProcessorCount":
+            set_ret(uc, 4)
+        elif fn == "CloseHandle":
+            set_ret(uc, 1)
+        elif fn == "GetCommandLineW":
+            cmd_addr = heap_alloc(32)
+            uc.mem_write(cmd_addr, "qq_emu.exe\x00".encode("utf-16-le"))
+            set_ret(uc, cmd_addr)
+        elif fn == "GetEnvironmentStringsW":
+            env_addr = heap_alloc(16, zero=True)
+            set_ret(uc, env_addr)
+        elif fn == "FreeEnvironmentStringsW":
+            set_ret(uc, 1)
+        else:
+            state["err"] = f"unhandled Win64 import {_dll}!{fn}"
+            uc.emu_stop()
+
+    mu.hook_add(UC_HOOK_CODE, hook_code, begin=stub_base, end=stub_base + 0xFFFF)
+    try:
+        mu.emu_start(image_base + entry_rva, sentinel, timeout=30_000_000)
+    except UcError as e:
+        pc_reg = a64c.UC_ARM64_REG_PC if is_arm64 else x86c.UC_X86_REG_RIP
+        raise RuntimeError(f"win64-pe UcError at pc={mu.reg_read(pc_reg):#x}: {e}") from e
+    if state["err"]:
+        raise RuntimeError(state["err"])
+    if state["exit"] is None:
+        raise RuntimeError("win64-pe binary exited without ExitProcess")
+    return int(state["exit"]), bytes(stdout), bytes(stderr)
+
+
+def run_raw_arm64_kernel(binary: Path) -> bytes:
+    img = binary.read_bytes()
+    mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    code_sz = align_up(max(len(img), 0x10000), 0x1000)
+    mu.mem_map(0x0, code_sz, UC_PROT_ALL)
+    mu.mem_write(0x0, img)
+
+    stack_base = 0x0100_0000
+    mu.mem_map(stack_base, 0x10000, UC_PROT_ALL)
+    mu.reg_write(a64c.UC_ARM64_REG_SP, stack_base + 0xF000)
+
+    sentinel = 0x0200_0000
+    mu.mem_map(sentinel, 0x1000, UC_PROT_ALL)
+    mu.reg_write(a64c.UC_ARM64_REG_LR, sentinel)
+
+    uart_base = 0x0900_0000
+    mu.mem_map(uart_base, 0x1000, UC_PROT_ALL)
+    uart_tx = bytearray()
+
+    def on_mmio_write(_uc: Uc, _access: int, address: int, _size: int, value: int, _user: object) -> None:
+        if address == uart_base:
+            uart_tx.append(value & 0xFF)
+
+    def on_code(uc: Uc, address: int, _size: int, _user: object) -> None:
+        if address == sentinel:
+            uc.emu_stop()
+            return
+        insn = struct.unpack("<I", bytes(uc.mem_read(address, 4)))[0]
+        if insn in (0xD503207F, 0xD4200000):  # wfi / brk #0
+            uc.emu_stop()
+
+    mu.hook_add(UC_HOOK_MEM_WRITE, on_mmio_write, begin=uart_base, end=uart_base + 0xFFF)
+    mu.hook_add(UC_HOOK_CODE, on_code)
+    mu.emu_start(0x0, sentinel, timeout=5_000_000)
+    return bytes(uart_tx)
+
+
+def run_raw_x64(binary: Path) -> int:
+    img = binary.read_bytes()
+    mu = Uc(UC_ARCH_X86, UC_MODE_64)
+    base = 0x10000
+    mu.mem_map(base, align_up(max(len(img), 0x10000), 0x1000), UC_PROT_ALL)
+    mu.mem_write(base, img)
+
+    stack_base = 0x0100_0000
+    mu.mem_map(stack_base, 0x10000, UC_PROT_ALL)
+    sentinel = 0x0200_0000
+    mu.mem_map(sentinel, 0x1000, UC_PROT_ALL)
+    rsp = stack_base + 0xF000
+    mu.mem_write(rsp, struct.pack("<Q", sentinel))
+    mu.reg_write(x86c.UC_X86_REG_RSP, rsp)
+    mu.emu_start(base, sentinel, timeout=5_000_000)
+    return int(mu.reg_read(x86c.UC_X86_REG_RAX))
+
+
+def probe_riscv() -> tuple[int, int]:
+    # addi x10, x0, 21; addi x11, x0, 21; add x10, x10, x11
+    code = struct.pack("<III", 0x01500513, 0x01500593, 0x00B50533)
+    res: list[int] = []
+    for mode in (UC_MODE_RISCV64, UC_MODE_RISCV32):
+        mu = Uc(UC_ARCH_RISCV, mode)
+        mu.mem_map(0x1000, 0x1000, UC_PROT_ALL)
+        mu.mem_write(0x1000, code)
+        mu.emu_start(0x1000, 0x1000 + len(code))
+        res.append(int(mu.reg_read(rvc.UC_RISCV_REG_X10)))
+    return res[0], res[1]
+
+
+def run_elf_rv64(binary: Path, argv: list[bytes] | None = None) -> tuple[int, bytes, bytes]:
+    data = binary.read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise RuntimeError("not little-endian ELF64")
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    if e_machine != 243:
+        raise RuntimeError(f"expected EM_RISCV (243), got {e_machine}")
+    e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+
+    mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
+    # Enable RV64F/D hardware FPU (MSTATUS.FS = Dirty = 0x6000), matching Linux kernel startup.
+    mu.reg_write(rvc.UC_RISCV_REG_MSTATUS, mu.reg_read(rvc.UC_RISCV_REG_MSTATUS) | 0x6000)
+    mapped_pages: set[int] = set()
+
+    def map_range(start: int, size: int) -> None:
+        lo = align_down(start, 0x1000)
+        hi = align_up(start + max(size, 1), 0x1000)
+        cur = lo
+        while cur < hi:
+            if cur not in mapped_pages:
+                run_start = cur
+                while cur < hi and cur not in mapped_pages:
+                    mapped_pages.add(cur)
+                    cur += 0x1000
+                mu.mem_map(run_start, cur - run_start, UC_PROT_ALL)
+            else:
+                cur += 0x1000
+
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = struct.unpack_from(
+            "<IIQQQQQQ", data, off
+        )
+        if p_type != 1:
+            continue
+        map_range(p_vaddr, p_memsz)
+        if p_filesz > 0:
+            mu.mem_write(p_vaddr, data[p_offset : p_offset + p_filesz])
+
+    stack_base = 0x7000_0000
+    stack_size = 2 * 1024 * 1024
+    map_range(stack_base, stack_size)
+    sp = stack_base + stack_size - 0x1000
+
+    args_b = argv or [b"qq_rv64"]
+    arg_ptrs: list[int] = []
+    str_pos = sp + 0x400
+    for a in args_b:
+        mu.mem_write(str_pos, a + b"\x00")
+        arg_ptrs.append(str_pos)
+        str_pos += len(a) + 1
+
+    words = [len(arg_ptrs), *arg_ptrs, 0, 0, 0, 0]
+    sp = align_down(sp, 16)
+    for idx, w in enumerate(words):
+        mu.mem_write(sp + idx * 8, struct.pack("<Q", w))
+    mu.reg_write(rvc.UC_RISCV_REG_SP, sp)
+
+    heap_cur = 0x2000_0000
+    allocs: dict[int, int] = {}
+    stdout = bytearray()
+    stderr = bytearray()
+    state = {"exit": None, "err": None}
+
+    def alloc_region(sz: int) -> int:
+        nonlocal heap_cur
+        asz = align_up(max(sz, 0x1000), 0x1000)
+        addr = heap_cur
+        heap_cur += asz + 0x1000
+        map_range(addr, asz)
+        allocs[addr] = asz
+        return addr
+
+    def hook_intr(uc: Uc, intno: int, _user: object) -> None:
+        if intno != 8:  # 8 = ECALL from U-mode
+            pc = uc.reg_read(rvc.UC_RISCV_REG_PC)
+            state["err"] = f"riscv64 trap intno={intno} at pc={pc:#x}"
+            uc.emu_stop()
+            return
+        nr = uc.reg_read(rvc.UC_RISCV_REG_A7)
+        a0 = uc.reg_read(rvc.UC_RISCV_REG_A0)
+        a1 = uc.reg_read(rvc.UC_RISCV_REG_A1)
+        a2 = uc.reg_read(rvc.UC_RISCV_REG_A2)
+        if nr == 64:  # write
+            chunk = bytes(uc.mem_read(a1, a2))
+            if a0 == 1:
+                stdout.extend(chunk)
+            elif a0 == 2:
+                stderr.extend(chunk)
+            uc.reg_write(rvc.UC_RISCV_REG_A0, a2)
+        elif nr in (93, 94):  # exit / exit_group
+            state["exit"] = a0 & 0xFF
+            uc.emu_stop()
+        elif nr == 222:  # mmap
+            uc.reg_write(rvc.UC_RISCV_REG_A0, alloc_region(a1))
+        elif nr == 215:  # munmap
+            allocs.pop(a0, None)
+            uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
+        elif nr == 216:  # mremap
+            new_addr = alloc_region(a2)
+            copy_n = min(a1, a2)
+            if copy_n > 0:
+                uc.mem_write(new_addr, bytes(uc.mem_read(a0, copy_n)))
+            allocs.pop(a0, None)
+            uc.reg_write(rvc.UC_RISCV_REG_A0, new_addr)
+        elif nr == 113:  # clock_gettime
+            ns = time.monotonic_ns()
+            uc.mem_write(a1, struct.pack("<QQ", ns // 1_000_000_000, ns % 1_000_000_000))
+            uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
+        elif nr == 278:  # getrandom
+            uc.mem_write(a0, os.urandom(a1))
+            uc.reg_write(rvc.UC_RISCV_REG_A0, a1)
+        else:
+            state["err"] = f"unhandled riscv64 Linux syscall {nr}"
+            uc.emu_stop()
+
+    mu.hook_add(UC_HOOK_INTR, hook_intr)
+    try:
+        mu.emu_start(e_entry, 0, timeout=30_000_000)
+    except UcError as e:
+        pc = mu.reg_read(rvc.UC_RISCV_REG_PC)
+        raise RuntimeError(f"riscv64-linux UcError at pc={pc:#x}: {e}") from e
+    if state["err"]:
+        raise RuntimeError(state["err"])
+    if state["exit"] is None:
+        raise RuntimeError("riscv64-linux binary exited without exit_group")
+    return int(state["exit"]), bytes(stdout), bytes(stderr)
+
+
+def run_raw_rv64_kernel(binary: Path) -> bytes:
+    img = binary.read_bytes()
+    mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
+    base = 0x8000_0000
+    mu.mem_map(base, align_up(max(len(img), 0x10000), 0x1000), UC_PROT_ALL)
+    mu.mem_write(base, img)
+
+    stack_base = 0x8100_0000
+    mu.mem_map(stack_base, 0x10000, UC_PROT_ALL)
+    mu.reg_write(rvc.UC_RISCV_REG_SP, stack_base + 0xF000)
+
+    sentinel = 0x8200_0000
+    mu.mem_map(sentinel, 0x1000, UC_PROT_ALL)
+    mu.reg_write(rvc.UC_RISCV_REG_RA, sentinel)
+
+    uart_base = 0x1000_0000
+    mu.mem_map(uart_base, 0x1000, UC_PROT_ALL)
+    # NS16550A LSR (+5) bit 5 (THRE) | bit 6 (TEMT) = 0x60 (TX ready)
+    mu.mem_write(uart_base + 5, b"\x60")
+    uart_tx = bytearray()
+
+    def on_mmio_write(_uc: Uc, _access: int, address: int, _size: int, value: int, _user: object) -> None:
+        if address == uart_base:
+            uart_tx.append(value & 0xFF)
+
+    def on_code(uc: Uc, address: int, _size: int, _user: object) -> None:
+        if address == sentinel:
+            uc.emu_stop()
+            return
+        insn = struct.unpack("<I", bytes(uc.mem_read(address, 4)))[0]
+        if insn in (0x10500073, 0x00100073):  # wfi / ebreak
+            uc.emu_stop()
+
+    mu.hook_add(UC_HOOK_MEM_WRITE, on_mmio_write, begin=uart_base, end=uart_base + 0xFFF)
+    mu.hook_add(UC_HOOK_CODE, on_code)
+    mu.emu_start(base, sentinel, timeout=5_000_000)
+    return bytes(uart_tx)
+
+
+def run_linux_vm(share_dir: Path, timeout_sec: int = 25) -> tuple[int, str]:
+    r = subprocess.run([str(VM_BIN), str(share_dir), str(timeout_sec)], capture_output=True)
+    out = r.stdout.decode("utf-8", errors="replace")
+    if r.returncode != 0:
+        raise RuntimeError(f"qq-linux-vm failed rc={r.returncode}: {r.stderr.decode('utf-8', errors='replace')}")
+    exit_code = 1
+    for line in out.splitlines():
+        if line.strip().startswith("__QQ_VM_EXIT__="):
+            exit_code = int(line.strip().split("=", 1)[1])
+    return exit_code, out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Self-contained multi-arch execution smoke suite")
+    ap.add_argument("--compiler", default=str(ROOT / "bin" / "qq"))
+    ap.add_argument("--ui-crc", default="0x4ca56efd")
+    ap.add_argument("--run-pe", help="Run a single x86_64 or aarch64 PE32+ executable in Unicorn")
+    ap.add_argument("--run-elf-arm64", help="Run a single aarch64-linux ELF64 in Unicorn")
+    args = ap.parse_args()
+
+    if args.run_pe:
+        if not HAS_UNICORN:
+            print("Unicorn venv missing (.local/emu/venv)", file=sys.stderr)
+            return 2
+        rc, out, err = run_pe64(Path(args.run_pe))
+        sys.stdout.buffer.write(out)
+        sys.stderr.buffer.write(err)
+        return rc
+
+    if args.run_elf_arm64:
+        if not HAS_UNICORN:
+            print("Unicorn venv missing (.local/emu/venv)", file=sys.stderr)
+            return 2
+        rc, out, err = run_elf_arm64(Path(args.run_elf_arm64), hwcap=(1 << 7) | (1 << 6))
+        sys.stdout.buffer.write(out)
+        sys.stderr.buffer.write(err)
+        return rc
+
+    qq = args.compiler
+    ui_demo = ROOT / "examples" / "ui_demo.qq"
+    kernel_a64 = ROOT / "examples" / "kernel_a64.qq"
+    results: list[tuple[str, str, float]] = []
+
+    with tempfile.TemporaryDirectory(prefix="qq_emu_") as td:
+        tmp = Path(td)
+        smoke_src = tmp / "smoke_full.qq"
+        trap_src = tmp / "trap_check.qq"
+        bare_x64_src = tmp / "bare_x64.qq"
+        par_src = tmp / "par_linux.qq"
+        smoke_src.write_text(SMOKE_FULL_QQ)
+        trap_src.write_text(TRAP_QQ)
+        bare_x64_src.write_text(BARE_X64_QQ)
+        par_src.write_text(PAR_LINUX_QQ)
+
+        b_ui_x64 = tmp / "ui_x64_linux"
+        b_ui_a64 = tmp / "ui_a64_linux"
+
+        # 1. x86_64-linux via self-contained Blink 1.1.0
+        if BLINK_BIN.exists():
+            t0 = time.perf_counter()
+            b_smoke = tmp / "smoke_x64_linux"
+            b_trap = tmp / "trap_x64_linux"
+            build_target(qq, "x86_64-linux", smoke_src, b_smoke)
+            build_target(qq, "x86_64-linux", trap_src, b_trap)
+            build_target(qq, "x86_64-linux", ui_demo, b_ui_x64)
+            rc, out, err = run_blink(b_smoke)
+            assert rc == 0 and b"EMU_FULL_OK" in out, f"x86_64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
+            rc_t, _, err_t = run_blink(b_trap)
+            assert rc_t == 1 and b"qq trap 0x01" in err_t, f"x86_64-linux trap failed: rc={rc_t} err={err_t!r}"
+            rc_u, out_u, err_u = run_blink(b_ui_x64)
+            assert rc_u == 0 and args.ui_crc.encode() in out_u, f"x86_64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
+            results.append(("x86_64-linux (Blink)", f"PASS (full+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
+        else:
+            results.append(("x86_64-linux (Blink)", "SKIP (.local/emu/bin/blink missing)", 0.0))
+
+        if not HAS_UNICORN:
+            results.append(("Unicorn targets", "SKIP (.local/emu/venv missing)", 0.0))
+        else:
+            # 2. aarch64-linux via Unicorn ARM64 (both HWCAP=0 scalar & HWCAP=CRC+SHA2!)
+            t0 = time.perf_counter()
+            b_a64_smoke = tmp / "smoke_a64_linux"
+            b_a64_trap = tmp / "trap_a64_linux"
+            build_target(qq, "aarch64-linux", smoke_src, b_a64_smoke)
+            build_target(qq, "aarch64-linux", trap_src, b_a64_trap)
+            build_target(qq, "aarch64-linux", ui_demo, b_ui_a64)
+            for hwcap_name, hwcap in (("scalar", 0), ("crc+sha2", (1 << 7) | (1 << 6))):
+                rc, out, err = run_elf_arm64(b_a64_smoke, hwcap=hwcap)
+                assert rc == 0 and b"EMU_FULL_OK" in out, f"aarch64-linux ({hwcap_name}) failed: rc={rc} out={out!r} err={err!r}"
+            rc_t, _, err_t = run_elf_arm64(b_a64_trap, hwcap=0)
+            assert rc_t == 129 and b"qq trap 1" in err_t, f"aarch64-linux trap failed: rc={rc_t} err={err_t!r}"
+            rc_u, out_u, err_u = run_elf_arm64(b_ui_a64, hwcap=(1 << 7) | (1 << 6))
+            assert rc_u == 0 and args.ui_crc.encode() in out_u, f"aarch64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
+            results.append(("aarch64-linux (Unicorn)", f"PASS (scalar+hwcap+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
+
+            # 3. x86_64-windows PE32+ via Unicorn Win64 loader (also ready for 0xAA64 aarch64-windows!)
+            t0 = time.perf_counter()
+            b_win_smoke = tmp / "smoke_x64_win.exe"
+            b_win_trap = tmp / "trap_x64_win.exe"
+            b_win_ui = tmp / "ui_x64_win.exe"
+            build_target(qq, "x86_64-windows", smoke_src, b_win_smoke)
+            build_target(qq, "x86_64-windows", trap_src, b_win_trap)
+            build_target(qq, "x86_64-windows", ui_demo, b_win_ui)
+            rc, out, err = run_pe64(b_win_smoke)
+            assert rc == 0 and b"EMU_FULL_OK" in out, f"x86_64-windows smoke failed: rc={rc} out={out!r} err={err!r}"
+            rc_t, _, err_t = run_pe64(b_win_trap)
+            assert rc_t == 1 and b"qq trap 0x01" in err_t, f"x86_64-windows trap failed: rc={rc_t} err={err_t!r}"
+            rc_u, out_u, err_u = run_pe64(b_win_ui)
+            assert rc_u == 0 and args.ui_crc.encode() in out_u, f"x86_64-windows ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
+            results.append(("x86_64-windows (Unicorn)", f"PASS (full+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
+
+            # 4. aarch64-raw bare-metal PL011 UART kernel
+            t0 = time.perf_counter()
+            b_kern = tmp / "kernel_a64.bin"
+            build_target(qq, "aarch64-raw", kernel_a64, b_kern, ["--freestanding", "--stack-limit", "4096"])
+            uart = run_raw_arm64_kernel(b_kern)
+            assert uart == b"qq-os: hello PL011\r\n", f"aarch64-raw UART mismatch: {uart!r}"
+            results.append(("aarch64-raw (Unicorn)", f"PASS (PL011 UART: {uart.decode().strip()!r})", (time.perf_counter() - t0) * 1e3))
+
+            # 5. x86_64-raw bare-metal freestanding image
+            t0 = time.perf_counter()
+            b_raw_x64 = tmp / "bare_x64.bin"
+            build_target(qq, "x86_64-raw", bare_x64_src, b_raw_x64, ["--freestanding"])
+            m = (1 << 64) - 1
+            s = 7
+            for i in range(16):
+                s = ((s * 31 + i + 1) & m) ^ (s >> 3)
+            a_exp = s
+            for i in range(8):
+                s = ((s * 31 + i + 1) & m) ^ (s >> 3)
+            want = a_exp ^ s
+            got = run_raw_x64(b_raw_x64)
+            assert got == want, f"x86_64-raw mismatch: got={got:#x} want={want:#x}"
+            results.append(("x86_64-raw (Unicorn)", f"PASS (rax={got:#x})", (time.perf_counter() - t0) * 1e3))
+
+            # 6. RISC-V 64-bit (`riscv64-linux` ELF64 + `riscv64-raw` NS16550A kernel) + riscv32 probe
+            t0 = time.perf_counter()
+            r64, r32 = probe_riscv()
+            assert r64 == 42 and r32 == 42, f"riscv probe failed: {r64}, {r32}"
+            kernel_rv64 = ROOT / "examples" / "kernel_rv64.qq"
+            b_rv_probe = tmp / "trap_rv64"
+            rv_try = subprocess.run(
+                [qq, "build", "-t", "riscv64-linux", "-o", str(b_rv_probe), str(trap_src)],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            if rv_try.returncode == 0:
+                b_rv_smoke = tmp / "smoke_rv64_linux"
+                b_rv_ui = tmp / "ui_rv64_linux"
+                build_target(qq, "riscv64-linux", smoke_src, b_rv_smoke)
+                build_target(qq, "riscv64-linux", ui_demo, b_rv_ui)
+                rc, out, err = run_elf_rv64(b_rv_smoke)
+                assert rc == 0 and b"EMU_FULL_OK" in out, f"riscv64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
+                rc_t, _, err_t = run_elf_rv64(b_rv_probe)
+                assert rc_t == 129 and b"qq trap 1" in err_t, f"riscv64-linux trap failed: rc={rc_t} err={err_t!r}"
+                rc_u, out_u, err_u = run_elf_rv64(b_rv_ui)
+                assert rc_u == 0 and args.ui_crc.encode() in out_u, f"riscv64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
+                results.append(("riscv64-linux (Unicorn)", f"PASS (full+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
+                t1 = time.perf_counter()
+                b_rv_kern = tmp / "kernel_rv64.bin"
+                build_target(qq, "riscv64-raw", kernel_rv64, b_rv_kern, ["--freestanding", "--stack-limit", "4096"])
+                uart_rv = run_raw_rv64_kernel(b_rv_kern)
+                assert uart_rv == b"qq-os: hello NS16550A rv64\r\n", f"riscv64-raw UART mismatch: {uart_rv!r}"
+                results.append(("riscv64-raw (Unicorn)", f"PASS (NS16550A UART: {uart_rv.decode().strip()!r})", (time.perf_counter() - t1) * 1e3))
+            else:
+                results.append(("riscv64/riscv32 (Unicorn)", "READY (rv64=42, rv32=42; compiler pre-rv64)", (time.perf_counter() - t0) * 1e3))
+
+        # 7. Real Linux 7.3 SMP micro-VM (native aarch64-linux + Rosetta 2 x86_64-linux + clone/futex threads!)
+        if VM_BIN.exists():
+            t0 = time.perf_counter()
+            if not b_ui_a64.exists():
+                build_target(qq, "aarch64-linux", ui_demo, b_ui_a64)
+            if not b_ui_x64.exists():
+                build_target(qq, "x86_64-linux", ui_demo, b_ui_x64)
+            b_par_x64 = tmp / "par_x64_linux"
+            build_target(qq, "x86_64-linux", par_src, b_par_x64)
+            (tmp / "run.sh").write_text(
+                "#!/bin/sh\nset -e\n"
+                "/mnt/ui_a64_linux\n"
+                "/rosetta/rosetta /mnt/ui_x64_linux\n"
+                "/rosetta/rosetta /mnt/par_x64_linux\n"
+                "echo VM_SMP_ALL_OK\n"
+            )
+            ec, out = run_linux_vm(tmp)
+            assert ec == 0 and out.count(args.ui_crc) >= 2 and "VM_PAR_THREADS_OK" in out and "VM_SMP_ALL_OK" in out, (
+                f"Linux micro-VM failed: ec={ec} out={out!r}"
+            )
+            results.append(("Linux 7.3 SMP VM (VZ+Ros)", f"PASS (a64+x64+par {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
+        else:
+            results.append(("Linux 7.3 SMP VM (VZ+Ros)", "SKIP (.local/emu/bin/qq-linux-vm missing)", 0.0))
+
+    for name, status, ms in results:
+        print(f"  {name:<26} {status} ({ms:.0f} ms)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

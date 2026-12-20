@@ -2,28 +2,20 @@
 /// sparse registry indices. Uses an arena `str.Buf` with `(off, len)` spans in
 /// `Doc` so internal reallocation never invalidates stored strings.
 
-import std/map
-import std/str
-import std/vec
+import std/map; import std/str; import std/vec
 
-const TK_TABLE = 1
-const TK_ARRAY_TABLE = 2
-const TK_KV = 3
+const TK_TABLE = 1; const TK_ARRAY_TABLE = 2; const TK_KV = 3
 
-struct Item:
- kind uint
- sec_off, sec_len, key_off, key_len, val_off, val_len, line uint
- has_sec bool
-
+struct Item: kind, sec_off, sec_len, key_off, key_len, val_off, val_len, line uint, has_sec bool
 struct Doc: items vec.Vec<Item>, pool str.Buf
 struct Kv: key str, val str
 
 Doc.len() uint: items.len
-Doc.kind(i uint) uint: items[i].kind
-Doc.line(i uint) uint: items[i].line
-Doc.section(i uint) str { it=&items[i]; item_str(self,it.sec_off,it.sec_len) }
-Doc.key(i uint) str { it=&items[i]; item_str(self,it.key_off,it.key_len) }
-Doc.val(i uint) str { it=&items[i]; item_str(self,it.val_off,it.val_len) }
+Doc.kind(i uint) uint: items.get(i).kind
+Doc.line(i uint) uint: items.get(i).line
+Doc.section(i uint) str { it=items.get(i); item_str(self,it.sec_off,it.sec_len) }
+Doc.key(i uint) str { it=items.get(i); item_str(self,it.key_off,it.key_len) }
+Doc.val(i uint) str { it=items.get(i); item_str(self,it.val_off,it.val_len) }
 
 /// First matching key in a dot-joined section. The empty section selects root keys only.
 Doc.get(sec,k str) ?str:
@@ -36,94 +28,124 @@ Doc.get(sec,k str) ?str:
  none
 
 Doc.close() uses alloc { items.close(); pool.close() }
+item_str(d *Doc,off uint,n uint) str { if n==0||off>d.pool.len||n>d.pool.len-off: "" else: d.pool.as_str()[off..off+n] }
 
-item_str(d *Doc,off uint,n uint) str:
- if n==0: return ""
- assert(off<=d.pool.len&&n<=d.pool.len-off)
- d.pool.as_str()[off..off+n]
-
-// Bit 0: safe in strings, 1: bare key, 2: bad ctrl, 3: bare val, 4: group bare val.
-const _CH byte[256] = [
- 4,4,4,4,4,4,4,4,4,8,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
- 9,25,0,1,25,25,25,0,25,25,25,25,9,27,25,25,27,27,27,27,27,27,27,27,27,27,25,25,25,9,25,25,
- 25,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,9,24,9,25,27,
- 25,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,9,25,9,25,4,
- 25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,
- 25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,
- 25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,
- 25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,
-]
+// 256B register-hoisted LUT (bit 6 set for ASCII): 0=safe str, 1=bare key, 2=bad ctrl, 3=bare val, 4=group bare val.
+const _CH = "DDDDDDDDDHDDDDDDDDDDDDDDDDDDDDDDIY@AYYY@YYYYI[YY[[[[[[[[[[YYYIYYY[[[[[[[[[[[[[[[[[[[[[[[[[[IXIY[Y[[[[[[[[[[[[[[[[[[[[[[[[[[IYIYDYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY"
 
 _is_hws(c byte) bool: c==' '||c=='\t'
-_is_bad_ctrl(c byte) bool: (_CH[c as uint]&4)!=0
-_is_bare(c byte) bool: (_CH[c as uint]&2)!=0
-_skip_hws(s str,p *uint):
- i=*p; n=s.len
- trust { sp=s.ptr as const *byte; while i<n&&(sp[i]==' '||sp[i]=='\t'): i++ }
- *p=i
+_skip_hws(s str,p *uint) { i=*p; n=s.len; while i<n&&(s[i]==' '||s[i]=='\t'): i++; *p=i }
 
 _skip_ws_nl(s str,p,ln *uint) bool:
- i=*p; l=*ln; n=s.len; ok=true
- trust:
-  sp=s.ptr as const *byte; ch=_CH.ptr as const *byte
-  while i<n:
-   c=sp[i]
-   if c==' '||c=='\t': i++
-   elif c=='\r' { if i+1>=n||sp[i+1]!='\n' { ok=false; break }; i+=2; l++ }
-   elif c=='\n' { i++; l++ }
-   elif c=='#':
-    while i<n&&sp[i]!='\n'&&sp[i]!='\r':
-     if (ch[sp[i] as uint]&4)!=0 { ok=false; break }
-     i++
-    if !ok: break
-   else: break
- *p=i; *ln=l; ok
+ i=*p; l=*ln; n=s.len
+ while i<n:
+  c=s[i]
+  if c==' '||c=='\t': i++
+  elif c=='\r' { if i+1>=n||s[i+1]!='\n': return false; i+=2; l++ }
+  elif c=='\n' { i++; l++ }
+  elif c=='#':
+   while i<n&&s[i]!='\n'&&s[i]!='\r' { if (_CH[s[i] as uint]&4)!=0: return false; i++ }
+  else: break
+ *p=i; *ln=l; true
 
-_parse_hex_cp(s str,i uint,cnt uint) ?uint:
- if cnt>s.len-i: return none
+_parse_hex_cp(s str,i,cnt uint) ?uint:
+ if i>s.len||cnt>s.len-i: return none
  cp=0
- for k..cnt:
-  c=s[i+k]
+ for c in s[i..i+cnt]:
   d=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: return none
   cp=(cp<<4)|d
- if (cp>=0xd800&&cp<=0xdfff)||cp>0x10ffff: return none
- cp
+ if (cp>=0xd800&&cp<=0xdfff)||cp>0x10ffff: none else: cp
 
-_push_cp(pool *str.Buf,cp uint):
+_push_cp(pool *str.Buf,cp uint) uses alloc:
  if cp<=0x7f: pool.push_byte(cp as byte)
  elif cp<=0x7ff { pool.push_byte((0xc0|(cp>>6)) as byte); pool.push_byte((0x80|(cp&0x3f)) as byte) }
  elif cp<=0xffff { pool.push_byte((0xe0|(cp>>12)) as byte); pool.push_byte((0x80|((cp>>6)&0x3f)) as byte); pool.push_byte((0x80|(cp&0x3f)) as byte) }
  else { pool.push_byte((0xf0|(cp>>18)) as byte); pool.push_byte((0x80|((cp>>12)&0x3f)) as byte); pool.push_byte((0x80|((cp>>6)&0x3f)) as byte); pool.push_byte((0x80|(cp&0x3f)) as byte) }
 
-// Delay slices until the last pool mutation. Unescaped spans can borrow the input.
-const _COPY=1
-const _BORROW=2
-const _SKIP=3
+// Strict TOML 1.0 bare scalar validation (bool, i64 dec / u64 radix int, float, RFC 3339 date/time).
+_valid_dec(s str,lead_zero bool) bool:
+ if s.len==0||(!lead_zero&&s.len>1&&s[0]=='0'): return false
+ prev_u=true
+ for c in s { if '0'<=c<='9': prev_u=false elif c=='_' { if prev_u: return false; prev_u=true } else: return false }
+ !prev_u
+
+_dig2(s str,o,lo,hi uint) bool:
+ if o>s.len||s.len-o<2: return false
+ a=s[o]; b=s[o+1]
+ '0'<=a<='9'&&'0'<=b<='9'&&lo<=(((a-'0') as uint)*10+((b-'0') as uint))<=hi
+
+_valid_time(t str,tz bool) bool:
+ if t.len<8||!_dig2(t,0,0,23)||t[2]!=':'||!_dig2(t,3,0,59)||t[5]!=':'||!_dig2(t,6,0,60): return false
+ i=8
+ if i<t.len&&t[i]=='.' { i++; fd=i; while i<t.len&&'0'<=t[i]<='9': i++; if i==fd: return false }
+ if i==t.len: return true
+ if !tz: return false
+ if t[i]=='Z'||t[i]=='z': return i+1==t.len
+ if i<t.len:
+  tzs=t[i..]
+  if tzs.len==6&&(tzs[0]=='+'||tzs[0]=='-')&&_dig2(tzs,1,0,23)&&tzs[3]==':'&&_dig2(tzs,4,0,59): return true
+ false
+
+_valid_bare_slow(v str) bool:
+ n=v.len; if n==0: return false
+ if n>=3&&v[0]=='0'&&(v[1] in 'x','o','b'):
+  base=if v[1]=='x': 16 elif v[1]=='o': 8 else: 2
+  lq=0xffff_ffff_ffff_ffff/base; lr=0xffff_ffff_ffff_ffff%base; u=0; pu=true
+  for c in v[2..]:
+   if c=='_' { if pu: return false; pu=true; continue }
+   d=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: return false
+   if d>=base||u>lq||(u==lq&&d>lr): return false
+   u=u*base+d; pu=false
+  return !pu
+ if n>=10&&v[4]=='-'&&v[7]=='-':
+  for k..4 { if v[k]<'0'||v[k]>'9': return false }
+  if !_dig2(v,5,1,12)||!_dig2(v,8,1,31): return false
+  return if n==10: true elif v[10] in 'T','t',' ': _valid_time(v[11..],true) else: false
+ if n>=8&&v[2]==':': return _valid_time(v,false)
+ neg=v[0]=='-'; r=v[(if v[0]=='+'||neg: 1 else: 0)..]
+ if r.len==0: return false
+ if r=="inf"||r=="nan": return true
+ dp=str.index_of_byte(r,'.') ?? r.len
+ ep=if x=str.index_of_byte(r,'e'): x elif y=str.index_of_byte(r,'E'): y else: r.len
+ if dp<r.len||ep<r.len:
+  ie=if dp<ep: dp else: ep
+  if !_valid_dec(r[..ie],false): return false
+  if dp<r.len { if ep<=dp+1||!_valid_dec(r[dp+1..ep],true): return false }
+  if ep<r.len { es=ep+1; if es<r.len&&(r[es]=='+'||r[es]=='-'): es++; if !_valid_dec(r[es..],true): return false }
+  return true
+ if !_valid_dec(r,false): return false
+ lim=if neg: 0x8000_0000_0000_0000 else: 0x7fff_ffff_ffff_ffff
+ lq=lim/10; lr=lim%10; u=0
+ for c in r { if c=='_': continue; d=(c-'0') as uint; if u>lq||(u==lq&&d>lr): return false; u=u*10+d }
+ true
+
+_valid_bare(v str) bool:
+ n=v.len; if n==0: return false
+ c0=v[0]
+ if c0=='t': return v=="true"
+ if c0=='f': return v=="false"
+ if '0'<=c0<='9'&&n<=18&&(n==1||c0!='0'):
+  ok=true; for c in v { if c<'0'||c>'9' { ok=false; break } }; if ok: return true
+ _valid_bare_slow(v)
+
+const _COPY=1; const _BORROW=2; const _SKIP=3
 struct _Span: off,len uint, borrowed bool
 struct _Entry: off,len uint, val _Span
+_Span._text(raw,ps str) str: if len==0: "" elif borrowed: raw[off..off+len] else: ps[off..off+len]
 
-_Span._text(raw,ps str) str:
- if len==0: "" elif borrowed: raw[off..off+len] else: ps[off..off+len]
-
-_u64_le(p const *byte,o uint) uint:
- (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
-
-_read_str(s str,p *uint,pool *str.Buf,mode uint) ?_Span:
- i=*p; n=s.len
- if i>=n: return none
- q=s[i]
- if q!='"'&&q!='\'': return none
+_read_str(s str,p *uint,pool *str.Buf,mode uint) ?_Span uses alloc:
+ i=*p; n=s.len; if i>=n: return none
+ q=s[i]; if q!='"'&&q!='\'': return none
  i++; st=i; saved=pool.len
  while i<n:
-  trust:
-   sp=s.ptr as const *byte; ch=_CH.ptr as const *byte
-   if q=='"':
-    while n-i>=8:
-     w=_u64_le(sp,i); dq=w^0x2222_2222_2222_2222; bs=w^0x5c5c_5c5c_5c5c_5c5c
-     m=(w|(w-0x2020_2020_2020_2020)|(w+0x0101_0101_0101_0101)|((dq-0x0101_0101_0101_0101)&(~dq))|((bs-0x0101_0101_0101_0101)&(~bs)))&0x8080_8080_8080_8080
-     if m!=0 { i+=ctz(m)>>3; break }
-     i+=8
-   while i<n&&(ch[sp[i] as uint]&1)!=0: i++
+  if q=='"':
+   while i<=n&&n-i>=8:
+    w=(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56)
+    dq=w^0x2222_2222_2222_2222; bs=w^0x5c5c_5c5c_5c5c_5c5c
+    m=(w|(w-0x2020_2020_2020_2020)|(w+0x0101_0101_0101_0101)|((dq-0x0101_0101_0101_0101)&(~dq))|((bs-0x0101_0101_0101_0101)&(~bs)))&0x8080_8080_8080_8080
+    if m!=0 { i+=ctz(m)>>3; break }
+    i+=8
+  while i<n&&(_CH[s[i] as uint]&1)!=0: i++
   if i>=n: return none
   c=s[i]
   if c==q:
@@ -134,52 +156,47 @@ _read_str(s str,p *uint,pool *str.Buf,mode uint) ?_Span:
   if (_CH[c as uint]&4)!=0: return none
   if c=='\\'&&q=='"':
    if mode!=_SKIP: pool.push(s[st..i])
-   i++
-   if i>=n: return none
+   i++; if i>=n: return none
    e=s[i]
-   if e=='u'||e=='U':
-    un=if e=='u': 4 else: 8
-    cp=_parse_hex_cp(s,i+1,un)?
-    if mode!=_SKIP: _push_cp(pool,cp)
-    i+=un
-   else:
-    b=match e { '"': '"' '\\': '\\' 'n': '\n' 'r': '\r' 't': '\t' 'b': 8 'f': 12 _: return none }
-    if mode!=_SKIP: pool.push_byte(b)
+   if e=='u'||e=='U' { un=if e=='u': 4 else: 8; cp=_parse_hex_cp(s,i+1,un)?; if mode!=_SKIP: _push_cp(pool,cp); i+=un }
+   else { b=match e { '"': '"' '\\': '\\' 'n': '\n' 'r': '\r' 't': '\t' 'b': 8 'f': 12 _: return none }; if mode!=_SKIP: pool.push_byte(b) }
    st=i+1
   i++
  none
 
-// Each decoded segment is scoped by its parent ID. Offsets survive pool growth.
-const _IMPLICIT=0
-const _DOTTED=4
+const _IMPLICIT=0; const _DOTTED=4
 struct _Key: parent,off,len,kind uint
 struct _Keys: ids map.U64Map, parts vec.Vec<_Key>, small _Key[8], sn uint
 
 _keys() _Keys: _Keys{ids=map.u64_new() parts=vec.new<_Key>()}
 _Keys._count() uint: if parts.len>0: parts.len else: sn
-_Keys._get(idx uint) _Key: if parts.len>0: parts[idx] else: small[idx]
+_Keys._get(idx uint) _Key: if parts.len>0: parts.get(idx) elif idx<8: small[idx] else: _Key{}
 
-_Keys._add(ps str,off,parent,kind uint) ?uint:
+// Returns 0 on conflict, 1 to reuse existing ID, 2 to allocate fresh array-table element.
+_merge_key(k *_Key,kind uint) uint:
+ if k.kind==TK_KV||kind==TK_KV: return 0
+ if kind==_IMPLICIT||(kind==_DOTTED&&k.kind==_DOTTED): return 1
+ if kind==TK_ARRAY_TABLE&&k.kind==TK_ARRAY_TABLE: return 2
+ if k.kind!=_IMPLICIT||kind==TK_ARRAY_TABLE: return 0
+ k.kind=kind; 1
+
+_Keys._add(ps str,off,parent,kind uint) ?uint uses alloc:
  seg=ps[off..]
- // Inline stack storage for <= 8 keys (inline tables & small files): zero heap allocations.
  if parts.len==0&&sn<8:
   j=sn
   while j>0:
-   j--
+   j--; if j>=8: break
    k=&small[j]
    if k.parent!=parent||k.len!=seg.len||ps[k.off..k.off+k.len]!=seg: continue
-   if k.kind==TK_KV||kind==TK_KV: return none
-   if kind==_IMPLICIT||(kind==_DOTTED&&k.kind==_DOTTED): return j+1
-   if kind==TK_ARRAY_TABLE&&k.kind==TK_ARRAY_TABLE: break
-   if k.kind!=_IMPLICIT||kind==TK_ARRAY_TABLE: return none
-   k.kind=kind; return j+1
-  small[sn]=_Key{=parent off len=seg.len =kind}; sn++; return sn
+   r=_merge_key(k,kind); if r==0: return none elif r==1: return j+1 else: break
+  if sn<8 { small[sn]=_Key{=parent off len=seg.len =kind}; sn++; return sn }
  if parts.len==0:
-  parts.reserve(16)
-  for j..sn:
+  parts.reserve(16); lim=if sn<8: sn else: 8
+  for j..lim:
    k=small[j]; parts.push(k); ks=ps[k.off..k.off+k.len]; kh=str.hash(ks)^k.parent
    while true:
     eid=ids.get(kh) else break
+    if eid==0||eid>parts.len: return none
     ek=&parts[eid-1]
     if ek.parent==k.parent&&ek.len==k.len&&ps[ek.off..ek.off+ek.len]==ks: break
     kh++
@@ -187,143 +204,136 @@ _Keys._add(ps str,off,parent,kind uint) ?uint:
  h=str.hash(seg)^parent
  while true:
   id=ids.get(h) else break
+  if id==0||id>parts.len: return none
   k=&parts[id-1]
   if k.parent!=parent||k.len!=seg.len||ps[k.off..k.off+k.len]!=seg { h++; continue }
-  if k.kind==TK_KV||kind==TK_KV: return none
-  if kind==_IMPLICIT||(kind==_DOTTED&&k.kind==_DOTTED): return id
-  // A new array element must get a fresh ID, including for its child tables.
-  if kind==TK_ARRAY_TABLE&&k.kind==TK_ARRAY_TABLE: break
-  if k.kind!=_IMPLICIT||kind==TK_ARRAY_TABLE: return none
-  k.kind=kind; return id
- parts.push(_Key{=parent off len=seg.len =kind})
- ids.set(h,parts.len); parts.len
+  r=_merge_key(k,kind); if r==0: return none elif r==1: return id else: break
+ parts.push(_Key{=parent off len=seg.len =kind}); ids.set(h,parts.len); parts.len
 
-_Keys._read(s str,p *uint,pool *str.Buf,parent,kind uint) ?uint:
+_Keys._read(s str,p *uint,pool *str.Buf,parent,kind uint) ?uint uses alloc:
  id=parent; n=s.len
  while true:
-  i=*p
-  if i>=n: return none
+  i=*p; if i>=n: return none
   off=pool.len; c=s[i]
-  if c=='"'||c=='\'':
-   _=_read_str(s,p,pool,_COPY)?
-  elif _is_bare(c):
-   st=i; i++
-   trust { sp=s.ptr as const *byte; ch=_CH.ptr as const *byte; while i<n&&(ch[sp[i] as uint]&2)!=0: i++ }
-   pool.push(s[st..i]); *p=i
+  if c=='"'||c=='\'' { _=_read_str(s,p,pool,_COPY)?; i=*p }
+  elif (_CH[c as uint]&2)!=0 { st=i; i++; while i<n&&(_CH[s[i] as uint]&2)!=0: i++; pool.push(s[st..i]) }
   else: return none
-  _skip_hws(s,p)
-  if *p>=n||s[*p]!='.': return _add(pool.as_str(),off,id,kind)
+  while i<n&&(s[i]==' '||s[i]=='\t'): i++
+  if i>=n||s[i]!='.' { *p=i; return _add(pool.as_str(),off,id,kind) }
   id=_add(pool.as_str(),off,id,if kind==TK_KV: _DOTTED else: _IMPLICIT)?
-  *p=*p+1; _skip_hws(s,p); pool.push_byte('.')
+  i++; while i<n&&(s[i]==' '||s[i]=='\t'): i++
+  *p=i; pool.push_byte('.')
  none
 
-_space(s str,p,ln *uint,arr bool) bool:
- if arr: return _skip_ws_nl(s,p,ln)
- _skip_hws(s,p); true
+_scan_bare_in_group(s str,start uint) uint:
+ i=start; n=s.len
+ while i<n:
+  while i<n&&(_CH[s[i] as uint]&16)!=0: i++
+  if i>=n: break
+  b=s[i]
+  if b==' '&&i-start==10&&start<=n&&n-start>7&&s[start+4]=='-'&&s[start+7]=='-'&&n-i>3&&s[i+3]==':' { i++; continue }
+  if b in ',','}',']','#','\r','\n',' ','\t': break
+  return start
+ if i==start||!_valid_bare(s[start..i]): return start
+ i
 
-// Only the outer parse_inline_table call collects spans. Nested groups keep their raw text.
+_scan_arr(s str,p,ln *uint,pool *str.Buf,depth uint) bool uses alloc:
+ if depth>=64: return false
+ cur=*p; n=s.len; if cur>=n: return false
+ *p=cur+1
+ while true:
+  if !_skip_ws_nl(s,p,ln): return false
+  cur=*p; if cur>=n: return false
+  c=s[cur]
+  if c==']' { *p=cur+1; return true }
+  if c=='"'||c=='\'': _=_read_str(s,p,pool,_SKIP) else return false
+  elif c=='[' { if !_scan_arr(s,p,ln,pool,depth+1): return false }
+  elif c=='{' { if !_group(s,p,ln,pool,depth+1,none): return false }
+  else { e=_scan_bare_in_group(s,cur); if e==cur: return false; *p=e }
+  if !_skip_ws_nl(s,p,ln): return false
+  cur=*p; if cur>=n: return false
+  if s[cur]==']' { *p=cur+1; return true }
+  if s[cur]!=',': return false
+  *p=cur+1
+ false
+
 _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool uses alloc:
  if depth>=64: return false
- arr=s[*p]=='['; end=if arr: ']' else: '}'
+ cur=*p; n=s.len; if cur>=n: return false
  mode=if _=fields: _BORROW else: _SKIP
- saved=pool.len; *p=*p+1
- keys=_keys()
+ saved=pool.len; *p=cur+1; keys=_keys()
  while true:
-  if !_space(s,p,ln,arr)||*p>=s.len: return false
-  if s[*p]==end { if !arr&&keys._count()>0: return false; break }
-  ko=pool.len
-  if !arr:
-   _=keys._read(s,p,pool,0,TK_KV) else return false
-   if *p>=s.len||s[*p]!='=': return false
-   *p=*p+1; _skip_hws(s,p)
-   if *p>=s.len: return false
-  kl=pool.len-ko; start=*p; c=s[start]
-  val=if c=='"'||c=='\'':
-   _read_str(s,p,pool,mode) else return false
+  cur=*p; while cur<n&&(s[cur]==' '||s[cur]=='\t'): cur++
+  if cur>=n: return false
+  if s[cur]=='}' { if keys._count()>0: return false; break }
+  *p=cur; ko=pool.len
+  _=keys._read(s,p,pool,0,TK_KV) else return false
+  cur=*p; if cur>=n||s[cur]!='=': return false
+  cur++; while cur<n&&(s[cur]==' '||s[cur]=='\t'): cur++
+  if cur>=n: return false
+  *p=cur; kl=pool.len-ko; start=cur; c=s[start]
+  val=if c=='"'||c=='\'': _read_str(s,p,pool,mode) else return false
   else:
-   if c=='['||c=='{':
-    if !_group(s,p,ln,pool,depth+1,none): return false
-   else:
-    i=start; n=s.len
-    while i<n:
-     trust { sp=s.ptr as const *byte; ch=_CH.ptr as const *byte; while i<n&&(ch[sp[i] as uint]&16)!=0: i++ }
-     if i>=n: break
-     b=s[i]
-     // Date-times can use a space between the date and time.
-     if b==' '&&i-start==10&&s[start+4]=='-'&&s[start+7]=='-'&&n-i>3&&s[i+3]==':' { i++; continue }
-     if b in ',','}',']','#','\r','\n',' ','\t': break
-     return false
-    if i==start: return false
-    *p=i
+   if c=='[' { if !_scan_arr(s,p,ln,pool,depth+1): return false }
+   elif c=='{' { if !_group(s,p,ln,pool,depth+1,none): return false }
+   else { e=_scan_bare_in_group(s,start); if e==start: return false; *p=e }
    _Span{off=start len=*p-start borrowed=true}
   if out=fields: out.push(_Entry{off=ko len=kl =val})
-  if !_space(s,p,ln,arr)||*p>=s.len: return false
-  if s[*p]==end: break
-  if s[*p]!=',': return false
-  *p=*p+1
+  cur=*p; while cur<n&&(s[cur]==' '||s[cur]=='\t'): cur++
+  if cur>=n: return false
+  if s[cur]=='}': break
+  if s[cur]!=',': return false
+  *p=cur+1
  if mode==_SKIP: pool.truncate(saved)
- *p=*p+1; true
+ *p=cur+1; true
 
-_parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool:
- pos=0; ln=1; cur_so=0; cur_sl=0; section=0
- kest=src.len>>5; if kest>4096: kest=4096
+_join_sec(pool *str.Buf,cur_so,cur_sl,start,dlen uint) uint uses alloc:
+ iso=pool.len; tb=str.buf_with_cap(cur_sl+1+dlen); ps=pool.as_str()
+ tb.push(ps[cur_so..cur_so+cur_sl]); tb.push_byte('.'); tb.push(ps[start..start+dlen])
+ pool.push(tb.as_str()); iso
+
+_parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool uses alloc:
+ pos=0; ln=1; cur_so=0; cur_sl=0; section=0; sn=src.len
+ kest=sn>>5; if kest>4096: kest=4096
  keys=if kest>=16: _Keys{ids=map.u64_with_cap(kest) parts=vec.with_cap<_Key>(kest)} else: _keys()
  while true:
   before=ln
   if !_skip_ws_nl(src,&pos,&ln): return false
-  if pos==src.len: return true
+  if pos>=sn: return true
   if items.len>0&&ln==before: return false
   start_ln=ln; start=pool.len
   if src[pos]=='[':
-   pos++; arr=pos<src.len&&src[pos]=='['
-   if arr: pos++
-   _skip_hws(src,&pos)
-   kind=if arr: TK_ARRAY_TABLE else: TK_TABLE
+   pos++; arr=pos<sn&&src[pos]=='['; if arr: pos++
+   _skip_hws(src,&pos); kind=if arr: TK_ARRAY_TABLE else: TK_TABLE
    section=keys._read(src,&pos,pool,0,kind) else return false
-   if pos>=src.len||src[pos]!=']': return false
-   pos++
-   if arr { if pos>=src.len||src[pos]!=']': return false; pos++ }
+   if pos>=sn||src[pos]!=']': return false
+   pos++; if arr { if pos>=sn||src[pos]!=']': return false; pos++ }
    cur_so=start; cur_sl=pool.len-start
    items.push(Item{=kind sec_off=start sec_len=cur_sl line=start_ln has_sec=true})
   else:
    id=keys._read(src,&pos,pool,section,TK_KV) else return false
-   if pos>=src.len||src[pos]!='=': return false
-   pos++; _skip_hws(src,&pos)
-   if pos>=src.len: return false
-   k=keys._get(id-1)
-   iso=cur_so; isl=cur_sl
+   if pos>=sn||src[pos]!='=': return false
+   pos++; _skip_hws(src,&pos); if pos>=sn: return false
+   vc=src[pos]
+   k=keys._get(id-1); iso=cur_so; isl=cur_sl
    if k.off>start:
     if section==0 { iso=start; isl=k.off-start-1 }
-    else:
-     iso=pool.len; dlen=k.off-start-1; pool.reserve(cur_sl+1+dlen)
-     trust:
-      bp=pool.ptr
-      memcpy(bp+iso,bp+cur_so,cur_sl)
-      bp[iso+cur_sl]='.'
-      memcpy(bp+iso+cur_sl+1,bp+start,dlen)
-      pool.len=iso+cur_sl+1+dlen
-     isl=pool.len-iso
-   vc=src[pos]; vo=pool.len
-   if vc=='"'||vc=='\'':
-    _=_read_str(src,&pos,pool,_COPY) else return false
-   elif vc=='['||vc=='{':
-    vs=pos
-    if !_group(src,&pos,&ln,pool,0,none): return false
-    pool.push(src[vs..pos])
+    else { iso=_join_sec(pool,cur_so,cur_sl,start,k.off-start-1); isl=pool.len-iso }
+   vo=pool.len
+   if vc=='"'||vc=='\'': _=_read_str(src,&pos,pool,_COPY) else return false
+   elif vc=='[' { vs=pos; if !_scan_arr(src,&pos,&ln,pool,0): return false; pool.push(src[vs..pos]) }
+   elif vc=='{' { vs=pos; if !_group(src,&pos,&ln,pool,0,none): return false; pool.push(src[vs..pos]) }
    else:
-    vs=pos; sn=src.len
-    trust { sp=src.ptr as const *byte; ch=_CH.ptr as const *byte; while pos<sn&&(ch[sp[pos] as uint]&8)!=0: pos++ }
+    vs=pos; while pos<sn&&(_CH[src[pos] as uint]&8)!=0: pos++
     if pos<sn&&src[pos]!='\n'&&src[pos]!='\r'&&src[pos]!='#': return false
-    ve=pos
-    while ve>vs&&_is_hws(src[ve-1]): ve--
-    if ve==vs: return false
-    pool.push(src[vs..ve])
-   vl=pool.len-vo
-   items.push(Item{kind=TK_KV sec_off=iso sec_len=isl key_off=k.off key_len=k.len val_off=vo val_len=vl line=start_ln has_sec=(section!=0||k.off>start)})
+    raw_v=src[vs..pos]; ve=raw_v.len; while ve>0&&_is_hws(raw_v[ve-1]): ve--
+    if ve==0||!_valid_bare(raw_v[..ve]): return false
+    pool.push(raw_v[..ve])
+   items.push(Item{kind=TK_KV sec_off=iso sec_len=isl key_off=k.off key_len=k.len val_off=vo val_len=pool.len-vo line=start_ln has_sec=(section!=0||k.off>start)})
  true
 
 /// Parses `src` with single-line strings and up to 64 nested arrays/inline tables.
-/// Bare scalars remain untyped. Escaped NULs are valid, so check paths separately.
+/// Bare scalars are validated per TOML 1.0 and stored as raw text.
 parse(src str) Doc!badtoml uses alloc:
  str.is_utf8(src) else badtoml
  est=src.len>>5; if est<16 { est=16 } elif est>8192 { est=8192 }
@@ -342,59 +352,45 @@ unquote(raw str,pool *str.Buf) str!badtoml uses alloc:
  p==raw.len else { pool.truncate(saved); fail badtoml }
  span._text(raw,pool.as_str())
 
-_arr_into(raw str,out *vec.Vec<str>,pool *str.Buf) bool:
+_arr_into(raw str,out *vec.Vec<str>,pool *str.Buf) bool uses alloc:
  p=0; ln=1
- if !_skip_ws_nl(raw,&p,&ln): return false
- if p>=raw.len||raw[p]!='[': return false
+ if !_skip_ws_nl(raw,&p,&ln)||p>=raw.len||raw[p]!='[': return false
  p++; spans=vec.new<_Span>()
  while true:
-  if !_skip_ws_nl(raw,&p,&ln): return false
-  if p>=raw.len: return false
+  if !_skip_ws_nl(raw,&p,&ln)||p>=raw.len: return false
   if raw[p]==']' { p++; break }
   span=_read_str(raw,&p,pool,_BORROW) else return false
   spans.push(span)
-  if !_skip_ws_nl(raw,&p,&ln): return false
-  if p>=raw.len: return false
+  if !_skip_ws_nl(raw,&p,&ln)||p>=raw.len: return false
   if raw[p]==']' { p++; break }
   if raw[p]!=',': return false
   p++
- if !_skip_ws_nl(raw,&p,&ln): return false
- if p!=raw.len: return false
- _emit_arr(raw,pool.as_str(),&spans,out)
- true
+ if !_skip_ws_nl(raw,&p,&ln)||p!=raw.len: return false
+ _emit_arr(raw,pool.as_str(),&spans,out); true
 
-_emit_arr(raw,ps str,spans *vec.Vec<_Span>,out *vec.Vec<str>):
- out.reserve(spans.len)
- for i..spans.len: out.push(spans[i]._text(raw,ps))
+_emit_arr(raw,ps str,spans *vec.Vec<_Span>,out *vec.Vec<str>) uses alloc { out.reserve(spans.len); for sp in spans: out.push(sp._text(raw,ps)) }
 
 /// Parses a TOML string array `["a", "b"]` (comments/newlines/trailing comma allowed).
 /// Output slices borrow raw and pool until either is mutated or released.
 parse_str_array(raw str,out *vec.Vec<str>,pool *str.Buf)!badtoml uses alloc:
  str.is_utf8(raw) else badtoml
- pool_s=pool.len
- _arr_into(raw,out,pool) else { pool.truncate(pool_s); fail badtoml }
+ pool_s=pool.len; _arr_into(raw,out,pool) else { pool.truncate(pool_s); fail badtoml }
 
-_tbl_into(raw str,out *vec.Vec<Kv>,pool *str.Buf) bool:
+_tbl_into(raw str,out *vec.Vec<Kv>,pool *str.Buf) bool uses alloc:
  p=0; ln=1; _skip_hws(raw,&p)
  if p>=raw.len||raw[p]!='{': return false
  spans=vec.new<_Entry>()
  if !_group(raw,&p,&ln,pool,0,&spans): return false
- _skip_hws(raw,&p)
- if p!=raw.len: return false
- _emit_tbl(raw,pool.as_str(),&spans,out)
- true
+ _skip_hws(raw,&p); if p!=raw.len: return false
+ _emit_tbl(raw,pool.as_str(),&spans,out); true
 
-_emit_tbl(raw,ps str,spans *vec.Vec<_Entry>,out *vec.Vec<Kv>):
- out.reserve(spans.len)
- for i..spans.len:
-  e=&spans[i]; out.push(Kv{key=ps[e.off..e.off+e.len] val=e.val._text(raw,ps)})
+_emit_tbl(raw,ps str,spans *vec.Vec<_Entry>,out *vec.Vec<Kv>) uses alloc { out.reserve(spans.len); for e in spans: out.push(Kv{key=ps[e.off..e.off+e.len] val=e.val._text(raw,ps)}) }
 
 /// Parses a TOML inline table `{ ver = "1.0.0", path = "../x" }`.
 /// Output slices borrow raw and pool until either is mutated or released.
 parse_inline_table(raw str,out *vec.Vec<Kv>,pool *str.Buf)!badtoml uses alloc:
  str.is_utf8(raw) else badtoml
- pool_s=pool.len
- _tbl_into(raw,out,pool) else { pool.truncate(pool_s); fail badtoml }
+ pool_s=pool.len; _tbl_into(raw,out,pool) else { pool.truncate(pool_s); fail badtoml }
 
 _is_bad(s str) bool { d=parse(s) !badtoml: return true; false }
 
@@ -403,14 +399,11 @@ test "toml manifest, lockfile, arrays, inline tables, and errors":
  d=parse(src)?
  assert((d.get("","name") ?? "")=="qqc"&&(d.get("","version") ?? "")=="0.2.0"&&(d.get("","port") ?? "")=="8080"&&(d.get("","ok") ?? "")=="true")
  assert((d.get("","msg") ?? "")=="hi\n#notcomment\t\"q\""&&(d.get("deps","quoted.k") ?? "")=="v")
- pool=str.buf_new(); kvs=vec.new<Kv>()
- parse_inline_table(d.get("deps","http") ?? "",&kvs,&pool)?
+ pool=str.buf_new(); kvs=vec.new<Kv>(); parse_inline_table(d.get("deps","http") ?? "",&kvs,&pool)?
  assert(kvs.len==3&&kvs.get(0).key=="ver"&&kvs.get(0).val=="1.0.0"&&kvs.get(1).key=="path"&&kvs.get(1).val=="../x"&&kvs.get(2).key=="opt"&&kvs.get(2).val=="true")
- ap=str.buf_new(); arr=vec.new<str>()
- parse_str_array(d.get("pkg","tags") ?? "",&arr,&ap)?
+ ap=str.buf_new(); arr=vec.new<str>(); parse_str_array(d.get("pkg","tags") ?? "",&arr,&ap)?
  assert(arr.len==3&&arr.get(0)=="a"&&arr.get(1)=="b\nc"&&arr.get(2)=="d")
- found_at=false
- for i..d.len(): if d.kind(i)==TK_ARRAY_TABLE&&d.section(i)=="pkg": found_at=true
+ found_at=false; for i..d.len(): if d.kind(i)==TK_ARRAY_TABLE&&d.section(i)=="pkg": found_at=true
  assert(found_at)
  assert(_is_bad("[]")&&_is_bad("[[]]")&&_is_bad("[a")&&_is_bad("[[a]")&&_is_bad("[a]]"))
  assert(_is_bad("[a.]")&&_is_bad("[.a]")&&_is_bad("= 1")&&_is_bad("k")&&_is_bad("k ="))
@@ -421,7 +414,6 @@ test "toml manifest, lockfile, arrays, inline tables, and errors":
  wantu byte[11] = [0x41,0xc3,0xa9,0xe2,0x98,0x83,0xf0,0x9f,0x98,0x80,0x00]
  assert((du.get("","u") ?? "")==wantu[0..11] as str&&(du.get("","k") ?? "")=="ok")
  assert(_is_bad("k = \"\\uD800\"")&&_is_bad("k = \"\\uDFFF\"")&&_is_bad("k = \"\\U00110000\"")&&_is_bad("k = \"\\u12\"")&&_is_bad("k = \"\\u00GG\"")&&_is_bad("k = \"\\U0001F60\""))
- // [""] cannot spoof root "", duplicate keys rejected, quoted vs dotted keys distinguished, escapes in arrays, bare \r and 0x7f rejected.
  de=parse("name = \"root\"\n\"a.b\" = \"q\"\na.b = \"d\"\n[\"\"]\nname = \"spoof\"\n")?
  assert((de.get("","name") ?? "")=="root"&&(de.get("","a.b") ?? "")=="q"&&(de.get("a","b") ?? "")=="d")
  de2=parse("[\"\"]\nk = \"v\"\n")?; if _=de2.get("","k") { assert(false) }
@@ -435,24 +427,28 @@ test "toml manifest, lockfile, arrays, inline tables, and errors":
  parse_inline_table("{ a = 1, \"a\" = 2 }",&ik,&ip) !badtoml: it_bad=true
  assert(it_bad&&ik.len==0&&ip.as_str()=="keep")
 
-test "toml key scopes and utf8":
+test "toml key scopes, scalars, utf8, and adversarial hardening":
  assert(_is_bad("x=1\n[x]")&&_is_bad("[x]\n[[x]]")&&_is_bad("[[x]]\n[x]")&&_is_bad("x=[]\n[[x]]"))
  assert(_is_bad("x.y=1\n[x]\nz=2")&&_is_bad("[x.y]\n[[x]]")&&_is_bad("x=1\n[x.y]"))
  assert(_is_bad("x='\xff'")&&_is_bad("#\xff"))
- d=parse("[[x]]\n[x.y]\na=1\n[[x]]\n[x.y]\na=2")?
- assert(d.len()==6&&d.val(2)=="1"&&d.val(5)=="2")
+ d=parse("[[x]]\n[x.y]\na=1\n[[x]]\n[x.y]\na=2")?; assert(d.len()==6&&d.val(2)=="1"&&d.val(5)=="2")
  e=parse("[a.b]\nc=1\n[a]\nx.y=2\nx.z=3\n[a.x.sub]\nv=4")?
  assert((e.get("a.b","c") ?? "")=="1"&&(e.get("a.x","y") ?? "")=="2"&&(e.get("a.x","z") ?? "")=="3")
- f=parse("['a.b']\nk=1\n[a . b]\nk=2")?
- assert(f.len()==4&&f.val(1)=="1"&&f.val(3)=="2")
+ f=parse("['a.b']\nk=1\n[a . b]\nk=2")?; assert(f.len()==4&&f.val(1)=="1"&&f.val(3)=="2")
+ // Valid scalars: i64 bounds, underscores, radix ints, floats, inf/nan, RFC 3339 date/time.
+ ds=parse("a=9223372036854775807\nb=-9223372036854775808\nc=1_000_000\nd=0xdead_beef\ne=0o755\nf=0b1010_0101\ng=3.14_15\nh=-1.5e-10\ni=+inf\nj=nan\nk=2026-12-20\nl=2026-12-20 07:28:27+02:00\nm=07:28:27.5\nn=[2026-12-20 07:28:27Z,0]\n")?
+ assert((ds.get("","a") ?? "")=="9223372036854775807"&&(ds.get("","b") ?? "")=="-9223372036854775808"&&(ds.get("","l") ?? "")=="2026-12-20 07:28:27+02:00")
+ // Adversarial: integer overflow, bad underscores, leading zeros, bad floats, unclosed multiline, raw ctrl chars.
+ assert(_is_bad("x=9223372036854775808")&&_is_bad("x=-9223372036854775809")&&_is_bad("x=0x1_0000_0000_0000_0000"))
+ assert(_is_bad("x=1__0")&&_is_bad("x=_1")&&_is_bad("x=1_")&&_is_bad("x=01")&&_is_bad("x=-01")&&_is_bad("x=0x_1")&&_is_bad("x=0x1_"))
+ assert(_is_bad("x=1._0")&&_is_bad("x=1_.0")&&_is_bad("x=1.")&&_is_bad("x=1e_2")&&_is_bad("x=true false")&&_is_bad("x=[1__0]"))
+ assert(_is_bad("x=\"\"\"unclosed")&&_is_bad("x='''unclosed")&&_is_bad("x=\"a\x00b\"")&&_is_bad("x=\"a\x08b\"")&&_is_bad("x='a\x00b'"))
 
 test "toml compound syntax, nesting, and deferred text":
  assert(_is_bad("v={a=1,a=2}")&&_is_bad("v=[{x=1,x.y=2}]")&&_is_bad("v={x={k=1,}}"))
  assert(_is_bad("v=[{x=1\n}]")&&_is_bad("v=[1 2]")&&_is_bad("v=['x' 'y']")&&_is_bad("v=[1,,2]"))
- d=parse("k={a=[1,\r\n# ok\n2,],b='x'}\nother=3")?
- assert(d.line(1)==4)
- pool=str.buf_new(); kv=vec.new<Kv>()
- parse_inline_table(d.val(0),&kv,&pool)?
+ d=parse("k={a=[1,\r\n# ok\n2,],b='x'}\nother=3")?; assert(d.line(1)==4)
+ pool=str.buf_new(); kv=vec.new<Kv>(); parse_inline_table(d.val(0),&kv,&pool)?
  assert(kv.len==2&&kv.get(0).val=="[1,\r\n# ok\n2,]"&&kv.get(1).val=="x")
  nested=str.buf_new()
  for n in 64..66:

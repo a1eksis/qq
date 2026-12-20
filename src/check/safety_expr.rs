@@ -349,7 +349,7 @@ impl Checker<'_> {
                     let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
                     if ms && !sum.closes_slot(func, pi + 1) { self.arm_call(arena, pl, id, sc, st); }
                     if !is_ptr { self.mutate_wrapper(arena, pl, func, pi, key, span, sum, sc, st); }
-                    self.invalidate_target(arena, sum, sc, st, pl, key, span);
+                    self.invalidate_via(arena, sum, sc, st, (pl, Some(pt)), key, span);
                     if ms && !st.retained.is_empty() && (pi >= 63 || sum.fn_backing_mut[func.0 as usize] & (1 << (pi + 1)) != 0) { self.invalidate_incoming(pl, key, span, sc, st, sum); }
                     if sum.arena_mutates_slot(func, pi + 1) || (ms && self.in_ar_place(arena, &sum.is_ar, pl)) {
                         self.invalidate_target_arena(arena, sum, sc, st, pl, span);
@@ -365,10 +365,11 @@ impl Checker<'_> {
     fn taint_mut_ptr_args(&mut self, arena: &Arena, id: ExprId, func: FnId, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         for (ai, a) in args.iter().enumerate() {
             let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
-            if let Some(&(_, pt, _)) = self.fns[func.0 as usize].params.get(pi) && matches!(self.types.get(pt), Ty::Ptr { is_const: false, .. })
+            if let Some(&(_, pt, _)) = self.fns[func.0 as usize].params.get(pi) && matches!(self.types.get(pt), Ty::Ptr { is_const: false, .. } | Ty::Slice(_))
                 && can_store_escape(&self.types, self.mod_meta(), pt, &mut Vec::new())
             {
                 let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
+                let pl = if matches!(self.types.get(pt), Ty::Slice(_)) { Self::store_base(arena, pl) } else { pl };
                 let pvid = self.local_root_vid(arena, pl, sc);
                 for (j, &e) in arg_escs.iter().enumerate() {
                     let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);

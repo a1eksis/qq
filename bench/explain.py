@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Check offline diagnostic guidance against the registry and a real invalidated view."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(qq, qqc, wd):
+    registry = (ROOT / "STABILITY.md").read_text().split("## Diagnostic Code Permanence", 1)[1].split("\n## ", 1)[0]
+    codes = set(re.findall(r"`(E[0-9]{3})`", registry))
+    rows = re.findall(r"\b(E[0-9]{3}) [^|\n]+\|", (ROOT / "selfhost/src/explain.qq").read_text())
+    assert sorted(rows) == sorted(codes), (rows, codes)
+    env = dict(os.environ, QQ_STD=str(wd / "absent"), QQ_CACHE=str(wd / "cache"))
+
+    def run(*args, status=0, exe=qq):
+        p = subprocess.run([exe, *args], cwd=wd, capture_output=True, env=env, timeout=8)
+        assert p.returncode == status and not p.stderr, (exe, args, p)
+        return json.loads(p.stdout) if "--json" in args else p.stdout.decode()
+
+    answers = {}
+    for code in sorted(codes):
+        ans = run("explain", code, "--json")
+        assert ans["ok"] and ans["code"] == code and ans["msg"] and ans["action"], ans
+        assert ans["level"] == ("warning" if code == "E131" else "error"), ans
+        if qqc:
+            assert run("explain", "--json", code, exe=qqc) == ans
+        answers[code] = ans
+
+    # Discovery must stay off even when the current directory looks like a project.
+    (wd / "qq.toml").write_text('entry="absent.qq"\n')
+    for exe in filter(None, (qq, qqc)):
+        ans = answers["E130"]
+        assert run("explain", "--json", "E130", exe=exe) == ans
+        assert run("explain", "E130", exe=exe) == f"E130 {ans['msg']}. {ans['action']}\n"
+        for args in ((), ("130",), ("E13",), ("E1300",), ("E13x",), ("E130", "E112"), ("--bad", "E130")):
+            bad = run("explain", *args, "--json", status=2, exe=exe)
+            assert not bad["ok"] and bad["errors"][0]["code"] == "E001", bad
+        bad = run("explain", "E999", "--json", status=1, exe=exe)
+        assert not bad["ok"] and bad["query"] == "E999" and bad["err"], bad
+    (wd / "qq.toml").unlink()
+
+    env["QQ_STD"] = str(ROOT / "std")
+    src = wd / "p.qq"
+    body = "f() uses alloc:\n b=str.buf_new()\n s=b.as_str()\n"
+    for exe in filter(None, (qq, qqc)):
+        src.write_text(body + ' b.push("x")\n _=s.len\n')
+        err, = run("check", "--json", src.name, status=1, exe=exe)["errors"]
+        assert err["code"] == "E130" and err["mutation"]["line"] == 4, err
+        assert "mutation" in answers[err["code"]]["action"]
+        src.write_text(body + ' _=s.len\n b.push("x")\n')
+        assert run("check", "--json", src.name, exe=exe)["ok"]
+    print(f"{len(codes)} diagnostic explanations passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        check(args.qq.resolve(), args.qqc and args.qqc.resolve(), Path(tmp))

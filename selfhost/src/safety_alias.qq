@@ -12,7 +12,11 @@ _rk_name(sc *SCtx, rk uint) str uses alloc:
 _push_pb(sc *SCtx, to_mut bool, pb PlaceBorrow) uses alloc { if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb) }
 _push_pk(sc *SCtx, to_ar bool, pk PlaceKey) uses alloc { if to_ar: sc.al_arena.push(pk) else: sc.al_reads.push(pk) }
 _add_ap(sc *SCtx, p str) uint uses alloc { if p.len == 0 { return 0 }; sc.al_paths.push(p); sc.al_paths.len }
-_ap_overlap(sc *SCtx, a, b uint) bool { a == 0 || b == 0 || paths_overlap(sc.al_paths[a - 1], sc.al_paths[b - 1]) }
+// Addresses through the same descriptor already have precise index paths.
+// A different descriptor need not start at the same backing offset.
+_ap_overlap(sc *SCtx, a, b uint) bool:
+ if ((a|b)&SLICE_PARAM)!=0: return a!=b
+ a == 0 || b == 0 || paths_overlap(sc.al_paths[a - 1], sc.al_paths[b - 1])
 
 _join_al_path(sc *SCtx, start uint) str uses alloc:
  n = sc.c_segs.len
@@ -151,6 +155,26 @@ _push_agg_elem(sc *SCtx, grp, e uint, eff_mut bool, st *State, to_mut bool) uses
  em = eff_mut || _is_mut_ptr_ty(sc.sm, et) || sc.sm.is_iface(et)
  push_arg_borrows(sc, grp, e, em, st, to_mut)
 
+store_base(ctx *Ctx,id uint) uint:
+ while ctx.exprs[id].kind==EK_SLICE: id=ctx.exprs[id].a
+ id
+
+// An indexed store also reaches earlier copies of the same incoming slice.
+store_aliases(sc *SCtx,st *State,dst,base uint) Vec<uint> uses alloc:
+ out=vec.new<uint>()
+ if base==NO || sc.fid==NO: return out
+ sm=sc.sm; ty=sm.einfo[base].ty
+ if ty==NO || sm.tys[ty].kind!=K_SLICE: return out
+ f=sm.fns[sc.fid]
+ use origins=safety_borrow.expr_owners(sc,base,st)
+ for root in origins.b:
+  if (root&SLICE_PARAM)==0: continue
+  p=root&~(SLICE_PARAM|ROW_TABLE)
+  if p>=f.par_n || sm.fparams[f.par_s+p].ty!=ty: continue
+  for a in st.borrows:
+   if a.src!=dst && a.own==root: out.push(a.src)
+ out
+
 push_call_borrows(sc *SCtx,grp,arg,callee,pi uint,exclusive bool,st *State,to_mut bool) uses alloc:
  push_arg_borrows(sc,grp,arg,exclusive,st,to_mut)
  sm=sc.sm; at=sm.einfo[arg].ty
@@ -160,7 +184,16 @@ push_call_borrows(sc *SCtx,grp,arg,callee,pi uint,exclusive bool,st *State,to_mu
 push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) uses alloc:
  sm = sc.sm; ctx = sm.ctx; ei = &sm.einfo[arg]; ex = &ctx.exprs[arg]; k = ex.kind; ty = ei.ty; rk = ei.rk; r1 = ei.r1
  em = is_mut || ei.iface_impl != NO || sm.is_iface(ty)
- if k == EK_ADDROF { ea = ex.a; push_keys(sc, grp, ea, em, st, to_mut); return }
+ if k==EK_ADDROF:
+  ea=ex.a; push_keys(sc,grp,ea,em,st,to_mut)
+  if ctx.exprs[ea].kind==EK_INDEX:
+   base=ctx.exprs[ea].a; b=sm.einfo[base]
+   if b.ty!=NO && (sm.tys[b.ty].kind in K_SLICE,K_BYTES):
+    via=if b.rk==RK_LOCAL: SLICE_PARAM|b.r1 else: 0
+    ow=safety_borrow.expr_owners(sc,base,st)
+    for o in ow.b: _push_pb(sc,to_mut,PlaceBorrow{grp o via em})
+    own_close(&ow)
+  return
  if k==EK_SLICE:
   base=ex.a; blk=sm.einfo[base]
   if blk.ty!=NO && (sm.tys[blk.ty].kind in K_SLICE,K_BYTES):
@@ -274,7 +307,7 @@ report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot 
    for j in (i + 1)..gn:
     b = sc.al_grps[j]
     if a.grp != b.grp && (a.is_mut || b.is_mut) && a.rk == b.rk && _ap_overlap(sc, a.pid, b.pid):
-     if !safety_field.sibling_args(sc,st,id,a.grp,b.grp) { hit=a.rk; break }
+     if !safety_index.sibling_args(sc,st,id,a.grp,b.grp) { hit=a.rk; break }
    if hit != NO: break
   if hit == NO && an > am:
    for i in am..an:
@@ -446,6 +479,7 @@ unpack(sc *SCtx,sid uint,st *State,fe *uint) uses alloc mem io:
    if lid<st.flags.len: st.flags[lid]&=~FL_RD
   elif lid<st.flags.len && (st.flags[lid]&FL_RD)!=0:
    emit_e123(sc,val,fi,ln,col,trust { pool.join3(&ctx.sp,"cannot reassign '",nm,"' while managed by 'use'/'defer'") })
+  if !fresh: drop_live.note_replace(sc,sid,i,lid,st)
   if sc.warn_leaks: safety_borrow.track_owned_local(sc,lid,nm,ft,fi,ln,col)
   if !safety_util.is_escape_ty0(sm,ft): state_bind_expr(sc,st,lid,false,false,NO)
   else:
@@ -455,7 +489,6 @@ unpack(sc *SCtx,sid uint,st *State,fe *uint) uses alloc mem io:
    else: state_bind_ref(st,lid,esc,pa,&shared)
    bind_globals(sc,lid,src,st)
   if fresh: drop_live.reg_elig(sc,st,lid,ft,fi,ln,col,false,false)
-  else: drop_live.note_replace(sc,sid,i,lid,st)
  // A later binding can itself borrow the old destination.
  if rebind:
   for i..si.extra:

@@ -48,40 +48,26 @@ call_fn(g *WGen, fid uint) uses alloc { g.has_call = true; call(&g.b, g.fn_base 
 emit_epilog_ret(g *WGen) uses alloc { rs = g.b.len; lget(&g.b, g.psp_loc); gset(&g.b, GLOB_SP); g.ret_s.push(rs); g.ret_e.push(g.b.len); g.ret_d.push(g.depth); op(&g.b, RET); g.last_ret_pos = g.b.len }
 emit_copy_n(g *WGen, n uint) uses alloc:
  if n == 0 { op(&g.b, DROP); op(&g.b, DROP) }
+ elif n == 1 || n == 2 || n == 4 || n == 8 { mem_op(&g.b, if n == 1: I64_LD8_U elif n == 2: I64_LD16_U elif n == 4: I64_LD32_U else: I64_LD, 0, 0); mem_op(&g.b, if n == 1: I64_ST8 elif n == 2: I64_ST16 elif n == 4: I64_ST32 else: I64_ST, 0, 0) }
  elif n == 16 && g.copy16_fn != NO: call(&g.b, g.copy16_fn)
  elif g.mcpy_fn != NO { i32c_u(&g.b, n); call(&g.b, g.mcpy_fn) }
  else { i32c_u(&g.b, n); mem_copy(&g.b) }
-emit_zero_n(g *WGen, n uint) uses alloc { if g.mzero_fn != NO { i32c_u(&g.b, n); call(&g.b, g.mzero_fn) } else { i32c(&g.b, 0); i32c_u(&g.b, n); mem_fill(&g.b) } }
+emit_zero_n(g *WGen, n uint) uses alloc:
+ if n == 0 { op(&g.b, DROP) }
+ elif n == 1 || n == 2 || n == 4 || n == 8 { i64c(&g.b, 0); mem_op(&g.b, if n == 1: I64_ST8 elif n == 2: I64_ST16 elif n == 4: I64_ST32 else: I64_ST, 0, 0) }
+ elif g.mzero_fn != NO { i32c_u(&g.b, n); call(&g.b, g.mzero_fn) }
+ else { i32c(&g.b, 0); i32c_u(&g.b, n); mem_fill(&g.b) }
 emit_zero_fp(g *WGen, off, n uint) uses alloc:
  if n == 0: return
  if n == 1 || n == 2 || n == 4 || n == 8 { lget(&g.b, g.fp_loc); i64c(&g.b, 0); mem_op(&g.b, if n == 1: I64_ST8 elif n == 2: I64_ST16 elif n == 4: I64_ST32 else: I64_ST, 0, off); return }
  fp_addr_i32(g, off); emit_zero_n(g, n)
 emit_copy_fp(g *WGen, doff, soff, n uint) uses alloc:
  if n == 0: return
- if n == 1 || n == 2 || n == 4 || n == 8:
-  lget(&g.b, g.fp_loc); lget(&g.b, g.fp_loc)
-  mem_op(&g.b, if n == 1: I64_LD8_U elif n == 2: I64_LD16_U elif n == 4: I64_LD32_U else: I64_LD, 0, soff)
-  mem_op(&g.b, if n == 1: I64_ST8 elif n == 2: I64_ST16 elif n == 4: I64_ST32 else: I64_ST, 0, doff); return
+ if n == 1 || n == 2 || n == 4 || n == 8 { lget(&g.b, g.fp_loc); lget(&g.b, g.fp_loc); mem_op(&g.b, if n == 1: I64_LD8_U elif n == 2: I64_LD16_U elif n == 4: I64_LD32_U else: I64_LD, 0, soff); mem_op(&g.b, if n == 1: I64_ST8 elif n == 2: I64_ST16 elif n == 4: I64_ST32 else: I64_ST, 0, doff); return }
  fp_addr_i32(g, doff); fp_addr_i32(g, soff); emit_copy_n(g, n)
-
-alloc_tmp(g *WGen, sz, al uint) uint:
- a = if al < 8: 8 elif al > 16: 16 else: al
- off = pool.align_u(g.tcur, a); g.tcur = off + (if sz == 0: 8 else: sz)
- if g.tcur > g.tmax: g.tmax = g.tcur
- off
-
-ld_scalar_at(g *WGen, ty, off uint) uses alloc:
- sz = g.sm.ty_size(ty)
- if sz == 0 { op(&g.b, DROP); i64c(&g.b, 0); return }
- sg = g.sm.is_signed(ty)
- oc = if sz == 1: (if sg: I64_LD8_S else: I64_LD8_U) elif sz == 2: (if sg: I64_LD16_S else: I64_LD16_U) elif sz == 4: (if sg: I64_LD32_S else: I64_LD32_U) else: I64_LD
- mem_op(&g.b, oc, 0, off)
-
-st_scalar_at(g *WGen, ty, off uint) uses alloc:
- sz = g.sm.ty_size(ty)
- if sz == 0 { op(&g.b, DROP); op(&g.b, DROP); return }
- oc = if sz == 1: I64_ST8 elif sz == 2: I64_ST16 elif sz == 4: I64_ST32 else: I64_ST
- mem_op(&g.b, oc, 0, off)
+alloc_tmp(g *WGen, sz, al uint) uint { a = if al < 8: 8 elif al > 16: 16 else: al; off = pool.align_u(g.tcur, a); g.tcur = off + (if sz == 0: 8 else: sz); if g.tcur > g.tmax { g.tmax = g.tcur }; off }
+ld_scalar_at(g *WGen, ty, off uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { op(&g.b, DROP); i64c(&g.b, 0); return }; sg = g.sm.is_signed(ty); mem_op(&g.b, if sz == 1: (if sg: I64_LD8_S else: I64_LD8_U) elif sz == 2: (if sg: I64_LD16_S else: I64_LD16_U) elif sz == 4: (if sg: I64_LD32_S else: I64_LD32_U) else: I64_LD, 0, off) }
+st_scalar_at(g *WGen, ty, off uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { op(&g.b, DROP); op(&g.b, DROP); return }; mem_op(&g.b, if sz == 1: I64_ST8 elif sz == 2: I64_ST16 elif sz == 4: I64_ST32 else: I64_ST, 0, off) }
 
 norm_i64(g *WGen, ty uint) uses alloc:
  t = g.sm.tys[ty]
@@ -487,7 +473,9 @@ emit_expr_acts(g *WGen, eid uint) uses alloc { s, n = drop_plan.expr_acts(g.sm, 
 emit_stmt_acts(g *WGen, sid uint) uses alloc { s, n = drop_plan.stmt_acts(g.sm, sid); emit_acts(g, s, n) }
 push_imp(g *WGen, lid uint, init bool) uses alloc:
  if g.cur_fn == NO || lid == NO: return
- ld = drop_plan.loc_drop(g.sm, g.cur_fn, lid); if ld.kind == drop_plan.DROP_NONE || ld.cfid == NO: return
+ ld = drop_plan.loc_drop(g.sm, g.cur_fn, lid)
+ for i..ld.field_n: set_drop_flag(g, ld.field_s + i, 1)
+ if ld.kind == drop_plan.DROP_NONE || ld.cfid == NO: return
  fl = if ld.kind == drop_plan.DROP_FLAG && ld.flag_lid != NO: ld.flag_lid + 1 else: 0
  if fl != 0: set_drop_flag(g, ld.flag_lid, if init: 1 else: 0)
  g.clean.push(Cleanup{is_use=true is_ptr=false s=0 n=0 lid=lid cfid=ld.cfid flag_lid=fl})

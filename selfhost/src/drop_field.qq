@@ -1,0 +1,77 @@
+/// Liveness of direct owning fields of an initialized structural local.
+import ast.*; import tys.*; import safety_state.*; import safety_util.*; import drop_plan.*; import drop_live.*
+
+// Field actions follow ordinary local actions in the same index space.
+struct FieldSlot: parent, member, flag uint, mixed bool
+
+// A path is definitely closed only if it is closed on both incoming edges.
+join_old(dst, src *State) bool:
+ changed=false
+ for i..dst.cpaths.len:
+  p=dst.cpaths[i]
+  if p.maybe || p.vid>=src.live.len || src.live[p.vid]==0: continue
+  both=false
+  for q in src.cpaths { if q.vid==p.vid && q.pid==p.pid { both=!q.maybe; break } }
+  if !both { dst.cpaths[i].maybe=true; changed=true }
+ changed
+
+join_new(dst *State,p CPath) bool uses alloc:
+ for q in dst.cpaths { if q.vid==p.vid && q.pid==p.pid: return false }
+ if p.vid<dst.live.len && dst.live[p.vid]!=0: p.maybe=true
+ dst.cpaths.push(p); true
+
+_slot(lc *LiveCtx, parent, member uint) uint uses alloc:
+ for i..lc.fields.len:
+  f=lc.fields[i]
+  if f.parent==parent && f.member==member: return i
+ lc.fields.push(FieldSlot{parent member NO false}); lc.fields.len-1
+
+closed_slot(sc *SCtx, cid, v uint, path str, fi, ln, col uint) uint uses alloc mem io:
+ sm=sc.sm; ld=sc.dl.loc_info[v]
+ if ld.no_init || path[0]!='.' || sm.tys[ld.ty].kind!=K_STRUCT: return NO
+ sid=sm.tys[ld.ty].a
+ if sm.structs[sid].is_packed || explicit_close(sm,ld.ty): return NO
+ member=sm.field_idx(sid,path[1..])
+ if member==NO || !sc.sum.is_owning_ty(sm,sm.sfields[sm.structs[sid].f_s+member].ty): return NO
+ if sc.dl.in_ambig:
+  emit_e123(sc,cid,fi,ln,col,"helper may leave an owning field only conditionally closed")
+  return NO
+ sc.dl.nloc+_slot(&sc.dl,v,member)
+
+closed_bits(sc *SCtx, st *State, v uint, nm str) byte:
+ lv=0 as byte
+ for p in st.cpaths:
+  if p.vid!=v: continue
+  path=sc.cp_strs[p.pid]
+  if path[0]!='.' || !path_covers(nm,path[1..]): continue
+  if path.len!=nm.len+1: return 0
+  lv=if p.maybe: LV_BOTH else: LV_DEAD
+ lv
+
+note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) uses alloc mem io:
+ sm=sc.sm; ei=sm.einfo[target]; base=sm.einfo[sm.ctx.exprs[target].a]; v=base.r1
+ if base.rk!=RK_LOCAL || ei.rk!=RK_FIELD || ei.r3!=0 || v>=sc.dl.nloc || sc.dl.elig[v]==0 || v>=st.live.len: return
+ if sc.dl.loc_info[v].no_init || sm.structs[ei.r1].is_packed || explicit_close(sm,base.ty): return
+ lv=if reinit: closed_bits(sc,st,v,sm.sfields[sm.structs[ei.r1].f_s+ei.r2].name) else: LV_LIVE
+ s=sm.ctx.stmts[sid]
+ if lv==0 { emit_e123(sc,target,s.file,s.line,s.col,"cannot replace a field with a closed subfield"); return }
+ if (lv&LV_LIVE)!=0:
+  if has_u(&own.b,v) || has_u(&own.a,v): emit_e130(sc,target,s.file,s.line,s.col,"replacement value borrows from the record being updated",SourceLoc{})
+  _=safety_defer.check_cleanup_borrow(sc,st,v,ei.ty,target,s.file,s.line,s.col,target)
+  sc.dl.loc_info[v].has_field_rep=true
+ lc=&sc.dl; k=sid<<16; child=_slot(lc,v,ei.r2)
+ if idx=lc.rep_idx.get(k) { lc.reps[idx].live|=lv; lv=lc.reps[idx].live }
+ else { lc.rep_idx.set(k,lc.reps.len); lc.reps.push(RawRep{=sid target child lid=v live=lv in_trust=sc.in_trust}) }
+ if lv==LV_BOTH: lc.fields[child].mixed=true
+
+// Allocate a contiguous group of flags only for fields with mixed writes.
+assign_flags(lc *LiveCtx,sm *Sema,fid,lid uint):
+ start=sm.fns[fid].nlocals
+ for i..lc.fields.len:
+  if lc.fields[i].parent==lid && lc.fields[i].mixed:
+   lc.fields[i].flag=sm.fns[fid].nlocals; sm.fns[fid].nlocals++
+ lc.loc_info[lid].field_s=start
+ lc.loc_info[lid].field_n=sm.fns[fid].nlocals-start
+
+flag(lc const *LiveCtx,lid uint) uint:
+ if lid<lc.nloc: lc.loc_info[lid].flag_lid else: lc.fields[lid-lc.nloc].flag

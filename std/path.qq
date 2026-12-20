@@ -2,6 +2,18 @@
 
 import std/str
 
+// 0: normal byte, 1: '/', 2: forbidden in safe relative paths (NUL, '\n', '\r', ':', '\\').
+const _SAFE_CL byte[256]=[
+ 2,0,0,0,0,0,0,0,0,0,2,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,2,0,0,0,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+]
+
 _strip_slash(p str) uint:
  n=p.len
  while n>0&&p[n-1]=='/': n--
@@ -75,24 +87,70 @@ _is_clean(p str) bool:
  if n==1: return true
  if p[n-1]=='/': return false
  i=if p[0]=='/': 1 else: 0
+ pslash=0x80
+ ones=0x0101_0101_0101_0101; hb=0x8080_8080_8080_8080
+ while i<=n&&n-i>=8:
+  w=(p[i] as uint)|((p[i+1] as uint)<<8)|((p[i+2] as uint)<<16)|((p[i+3] as uint)<<24)|((p[i+4] as uint)<<32)|((p[i+5] as uint)<<40)|((p[i+6] as uint)<<48)|((p[i+7] as uint)<<56)
+  xs=w^0x2f2f_2f2f_2f2f_2f2f; sh=((xs-ones)&(~xs))&hb
+  xd=w^0x2e2e_2e2e_2e2e_2e2e; dh=((xd-ones)&(~xd))&hb
+  sus=((sh<<8)|pslash)&(sh|dh)
+  if sus!=0:
+   while sus!=0:
+    k=i+((ctz(sus)>>3)&7); sus&=sus-1
+    if k<n:
+     if p[k]=='/': return false
+     j=k+1
+     if j>=n||p[j]=='/': return false
+     if p[j]=='.'&&(j+1>=n||p[j+1]=='/'): return false
+  pslash=sh>>56; i+=8
+ prev=pslash!=0
  while i<n:
   c=p[i]
-  if c=='/': return false
-  if c=='.':
-   j=i+1
-   if j>=n||p[j]=='/': return false
-   if p[j]=='.':
-    k=j+1
-    if k>=n||p[k]=='/': return false
-  off=str.index_of_byte(p[i..],'/') else return true
-  i+=off+1
+  if prev:
+   if c=='/': return false
+   if c=='.':
+    j=i+1
+    if j>=n||p[j]=='/': return false
+    if p[j]=='.'&&(j+1>=n||p[j+1]=='/'): return false
+  prev=c=='/'; i++
  true
+
+_norm_small(p str) str.Buf uses alloc:
+ n=p.len; tmp byte[256]; ol=0
+ abs=n>0&&p[0]=='/'
+ if abs { tmp[0]='/'; ol=1 }
+ keep=ol; i=keep
+ while i<n:
+  if p[i]=='/' { i++; continue }
+  if p[i]=='.':
+   j=i+1
+   if j==n: break
+   if p[j]=='/' { i=j+1; continue }
+   if p[j]=='.'&&(j+1==n||p[j+1]=='/'):
+    i=j+1; if i<n: i++
+    if ol>keep:
+     m=ol; while m>keep { m--; if m<256&&tmp[m]=='/': break }
+     ol=m
+    elif !abs:
+     if keep>0&&ol<256 { tmp[ol]='/'; ol++ }
+     if ol<=254 { tmp[ol]='.'; tmp[ol+1]='.'; ol+=2 }
+     keep=ol
+    continue
+  if ol>0&&ol<=256&&tmp[ol-1]!='/'&&ol<256 { tmp[ol]='/'; ol++ }
+  while i<n&&p[i]!='/':
+   if ol<256 { tmp[ol]=p[i]; ol++ }
+   i++
+  if i<n: i++
+ if ol==0 { tmp[0]='.'; ol=1 }
+ out=str.buf_with_cap(ol); if ol<=256: out.push(tmp[..ol] as str)
+ out
 
 /// Normalizes `p` lexically: collapses `//`, drops `.`, resolves `a/..`,
 /// preserves leading `/` for absolute paths and leading `..` for relative paths.
 norm(p str) str.Buf uses alloc:
  if _is_clean(p) { out=str.buf_with_cap(p.len); out.push(p); return out }
- out=str.buf_with_cap(if p.len==0: 1 else: p.len)
+ if p.len<=256: return _norm_small(p)
+ out=str.buf_with_cap(p.len)
  abs=is_abs(p)
  if abs: out.push_byte('/')
  // Leading .. and the root slash cannot be removed.
@@ -110,7 +168,7 @@ norm(p str) str.Buf uses alloc:
      out.truncate(n)
     elif !abs { if keep>0: out.push_byte('/'); out.push(".."); keep=out.len }
     continue
-  s=i; i+=str.index_of_byte(p[i..],'/') ?? (p.len-i)
+  s=i; while i<p.len&&p[i]!='/': i++
   if out.len>0&&out[out.len-1]!='/': out.push_byte('/')
   out.push(p[s..i]); if i<p.len: i++
  if out.len==0: out.push_byte('.')
@@ -129,12 +187,12 @@ is_safe_rel(p str) bool:
  i=0; segs=0; has_real=false
  while i<n:
   s=i
-  while i<n&&p[i]!='/':
-   if p[i]<='\\'&&p[i] in 0,'\\','\r','\n',':': return false
-   i++
-  seg=p[s..i]; segs++
-  if seg.len==0||segs>64||seg=="..": return false
-  if seg!=".": has_real=true
+  while i<n&&_SAFE_CL[p[i] as uint]==0: i++
+  if i<n&&p[i]!='/': return false
+  slen=i-s; segs++
+  if slen==0||segs>64: return false
+  if slen==2&&s+1<n&&p[s]=='.'&&p[s+1]=='.': return false
+  if slen!=1||(s<n&&p[s]!='.'): has_real=true
   if i<n: i++
  has_real
 
@@ -160,9 +218,17 @@ test "path helpers, norm, and is_safe_rel":
  assert(parent("/a/b/c")=="/a/b"&&parent("x")==".")
  we1=with_ext("a/b.qq","c"); we2=with_ext("a/b.qq",".rs"); we3=with_ext("a/b.qq",""); we4=with_ext("a/b","qq"); we5=with_ext("a/.gitignore","bak")
  assert(we1.as_str()=="a/b.c"&&we2.as_str()=="a/b.rs"&&we3.as_str()=="a/b"&&we4.as_str()=="a/b.qq"&&we5.as_str()=="a/.gitignore.bak")
- // Adversarial edge cases: clean alias, clean fast-path parity, trailing slashes, dot segments, special with_ext.
+ // Adversarial edge cases: root escape, dotfiles, NUL bytes, Windows backslash, >256B dirty paths, SWAR boundaries.
  c1=clean("/usr/local/lib/qq/std/path.qq"); c2=clean("a/..b/c"); c3=clean("."); c4=clean("/"); c5=clean("///"); c6=clean("././."); c7=clean("a/."); c8=clean("..a/b")
  assert(c1.as_str()=="/usr/local/lib/qq/std/path.qq"&&c2.as_str()=="a/..b/c"&&c3.as_str()=="."&&c4.as_str()=="/"&&c5.as_str()=="/"&&c6.as_str()=="."&&c7.as_str()=="a"&&c8.as_str()=="..a/b")
+ c9=clean("/../../../etc/passwd"); c10=clean("/a/b/../../../c"); c11=clean("a/b/../../../c"); c12=clean("///a///b///")
+ c13=clean("/.gitignore"); c14=clean("12345678/.gitignore"); c15=clean("1234567/.."); c16=clean("12345678//a")
+ assert(c9.as_str()=="/etc/passwd"&&c10.as_str()=="/c"&&c11.as_str()=="../c"&&c12.as_str()=="/a/b")
+ assert(c13.as_str()=="/.gitignore"&&c14.as_str()=="12345678/.gitignore"&&c15.as_str()=="."&&c16.as_str()=="12345678/a")
+ cnul=clean(nul[..] as str); assert(cnul.as_str()==nul[..] as str)
+ assert(!is_safe_rel("\\a")&&!is_safe_rel("C:\\foo")&&!is_safe_rel("a\\..\\b")&&!is_safe_rel("a/b/\x00"))
+ long_d=str.buf_new(); for _..70 { long_d.push("ab/../cd/") }
+ clong=clean(long_d.as_str()); assert(clong.len==209&&str.starts_with(clong.as_str(),"cd/cd/"))
  we6=with_ext("/","x"); we7=with_ext("","x"); we8=with_ext("a/..","x"); we9=with_ext("a/b.qq/","rs")
  assert(we6.as_str()=="/"&&we7.as_str()==""&&we8.as_str()=="a/.."&&we9.as_str()=="a/b.rs")
  assert(ext(".")==""&&ext("a/..")==""&&ext("a/b.qq/")==".qq"&&stem(".")=="."&&stem("a/..")==".."&&!is_safe_rel("./.")&&!is_safe_rel("././")&&is_safe_rel("a/..."))

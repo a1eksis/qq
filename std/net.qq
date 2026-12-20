@@ -10,9 +10,14 @@ _has_nul(s str) bool:
 
 struct TcpStream: fd int
 
-connect(host str,port uint) TcpStream!net uses net:
+connect(host str,port uint) TcpStream!net uses net: _connect(host,port,false)?
+
+/// For callers that write immediately and require a reply. Connection errors can surface on I/O.
+connect_for_write(host str,port uint) TcpStream!net uses net: _connect(host,port,true)?
+
+_connect(host str,port uint,write_first bool) TcpStream!net uses net:
  host.len>0&&!_has_nul(host)&&port>0&&port<=65535 else net
- fd=tcp_connect(host,port)
+ fd=tcp_connect(host,port,write_first)
  fd>=0 else net
  TcpStream{=fd}
 
@@ -137,8 +142,12 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  hi byte[2]=['h','e']
  assert(c.write_bytes(hi[..])?==2&&c.write_str("llo")?==3&&c.write_str("")?==0&&s.poll_read(0x1_0000_0000))
  pl.add(s.fd,POLL_IN); assert(pl.wait(0x1_0000_0000)?==1&&(pl.revents(0)&POLL_IN)!=0&&pl.revents(99)==0)
+ pl.clear(); for _..32: pl.add(-1,POLL_IN)
+ assert(pl.wait(0)?==0&&pl.revents(31)==0)
+ pl.add(s.fd,POLL_IN); assert(pl.wait(0)?==1&&(pl.revents(32)&POLL_IN)!=0)
  s.read_exact(buf[..])?; assert(buf[..] as str=="hello"&&c.write_str("ab")?==2)
- c.set_nonblock(true)?; ln.set_nonblock(true)?; c.close(); ln.close()
+ assert(fd_set_nonblock(-1,true)<0)
+ c.set_nonblock(true)?; c.set_nonblock(false)?; ln.set_nonblock(true)?; c.close(); ln.close()
  e=false; s.read_exact(buf[..]) !eof: e=true !net: assert(false)
  assert(e&&s.read_into(buf[..])?==0)
  sc=TcpStream{fd=-1}; lc=TcpListener{fd=-1}; assert(!sc.poll_read(0))
@@ -150,3 +159,18 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  e=false; _la=lc.accept() !net { e=true; TcpStream{fd=-1} }; assert(e)
  e=false; lc.set_nonblock(true) !net { e=true }; assert(e)
  sc.close(); lc.close()
+
+test "tcp_connect eager default and first write":
+ h="127.0.0.1"
+ l=listen(h,0)?; p=l.port()?
+ pl=poller(); pl.add(l.fd,POLL_IN)
+ for i..3:
+  fd=if i==0: tcp_connect(h,p) elif i==1: tcp_connect(h,p,false) else: tcp_connect(h,p,true)
+  assert(fd>=0)
+  c=TcpStream{=fd}
+  if i==2: _=c.write_str("q")?
+  pl.wait(1000)?==1 else net
+  s=l.accept()?
+  if i!=2: _=c.write_str("q")?
+  b byte[1]=[0]; s.read_exact(b[..])?
+  assert(b[0]=='q')

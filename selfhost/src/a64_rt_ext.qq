@@ -193,7 +193,8 @@ _emit_tcp_local_port(a *Asm, imps *Vec<str>) uint:
  p
 
 _emit_tcp_connect(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
- p = _save3(a, 128, 80) // [0..16]=sa, [16..64]=hints(48B), [64]=res/one
+ p = _save3(a, 128, 80) // [0..16]=sa, [16..64]=hints/endpoints, [64]=res/one
+ a.str_uoff(3,SP,1,72) // write_first
  a.movz(3, 0xffff, 0); a.cmp(2, 3); j_bad_port = a.reserve()
  a.mov_reg(21, 2); a.bl_pos(cstr_pos); a.mov_reg(19, 0)
  _init_sockaddr(a, 21)
@@ -214,7 +215,16 @@ _emit_tcp_connect(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  a.movz(0, 2, 0); a.movz(1, 1, 0); a.movz(2, 0, 0); call_imp(a, imps, "_socket")
  a.sxtw(22, 0); a.cmp_imm(22, 0); j_bad_sock = a.reserve()
  _set_sockopt_one(a, imps, 22, 64, 0x1022) // SO_NOSIGPIPE
- a.mov_reg(0, 22); a.mov_sp(1, 31); a.movz(2, 16, 0); call_imp(a, imps, "_connect")
+ a.mov_reg(0,22); a.ldr_uoff(9,SP,1,72); eager=a.reserve()
+ // sa_endpoints_t at sp+16 reuses hints. Leave source fields zero, set dstaddr/len.
+ a.mov_sp(9,SP); a.movz(10,16,0)
+ a.stp_off(31,31,SP,16); a.stp_off(31,9,SP,32); a.str_uoff(10,SP,8,48)
+ a.add_imm(1,SP,16); a.mov_reg(2,31); a.movz(3,1,0) // CONNECT_RESUME_ON_READ_WRITE
+ for i..4: a.mov_reg(4+i,31)
+ call_imp(a,imps,"_connectx"); checked=a.reserve()
+ a.patch_cbz_here(eager,9)
+ a.mov_sp(1,31); a.movz(2,16,0); call_imp(a,imps,"_connect")
+ a.patch_b_here(checked)
  a.sxtw(0, 0); a.cmp_imm(0, 0); j_bad_conn = a.reserve()
  a.mov_reg(0, 22); j_done = a.reserve()
  a.patch_cc_here(j_bad_conn, CC_LT)
@@ -232,18 +242,19 @@ _emit_tcp_connect(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  p
 
 _emit_fd_set_nonblock(a *Asm, imps *Vec<str>) uint:
- // `_fcntl` is variadic on macOS ARM64 -> 3rd arg at `[sp, #0]`.
+ // Darwin variadic args go on the stack. FIONBIO updates only O_NONBLOCK.
  p = _save2(a, 48, 16)
  a.mov_reg(19, 0); a.mov_reg(20, 1)
- a.str_uoff(31, 31, 8, 0); a.movz(1, 3, 0); call_imp(a, imps, "_fcntl") // F_GETFL
+ a.str_uoff(1, SP, 4, 8); a.add_imm(2, SP, 8); a.str_uoff(2, SP, 8, 0)
+ a.mov_imm64(1, 0x8004667e); call_imp(a, imps, "_ioctl")
+ j_ok = a.reserve()
+ // Keep fcntl for descriptors without FIONBIO support.
+ a.mov_reg(0, 19); a.str_uoff(31, SP, 8, 0); a.movz(1, 3, 0); call_imp(a, imps, "_fcntl")
  a.sxtw(2, 0); a.cmp_imm(2, 0); j_fail = a.reserve()
- a.movz(3, 4, 0) // O_NONBLOCK = 0x4
- a.orr(4, 2, 3); a.mvn(5, 3); a.and_(5, 2, 5)
+ a.movz(3, 4, 0); a.orr(4, 2, 3); a.bic(5, 2, 3) // O_NONBLOCK = 0x4
  a.cmp_imm(20, 0); a.csel(2, 4, 5, CC_NE)
- a.str_uoff(2, 31, 8, 0); a.mov_reg(0, 19); a.movz(1, 4, 0); call_imp(a, imps, "_fcntl") // F_SETFL
- a.sxtw(0, 0); j_done = a.reserve()
- a.patch_cc_here(j_fail, CC_LT); a.movn(0, 0, 0)
- a.patch_b_here(j_done)
+ a.str_uoff(2, SP, 8, 0); a.mov_reg(0, 19); a.movz(1, 4, 0); call_imp(a, imps, "_fcntl")
+ a.patch_cbz_w_here(j_ok, 0); a.patch_cc_here(j_fail, CC_LT); a.sxtw(0, 0)
  _rest2(a, 48, 16)
  p
 

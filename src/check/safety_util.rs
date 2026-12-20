@@ -467,7 +467,7 @@ impl Checker<'_> {
         if et == self.types.error || e_div { return (res, res_ca || e_ca, false); }
         if res == self.types.void || et == self.types.void {
             let other = if res == self.types.void { et } else { res };
-            if req_c && ctx.report && (strict_void || self.check_nonnull_ty(other)) {
+            if other != self.types.void && req_c && ctx.report && (strict_void || self.check_nonnull_ty(other)) {
                 self.diags.error("E116", span, format!("incompatible branch types: expected '{}', got 'void'", self.types.display(other)));
             }
             return (if strict_void { other } else { self.types.void }, res_ca || e_ca, false);

@@ -207,7 +207,7 @@ _call_drop(vm *Vm, cfid, addr uint) uses alloc mem io sync net:
 _exec_rep_drop(vm *Vm, ra drop_plan.RepAct) uses alloc mem io sync net:
  if ra.cfid == NO || ra.kind == drop_plan.REP_NONE || vm.flow != FL_NONE: return
  if ra.kind == drop_plan.REP_FLAG && ra.flag_lid != NO && rd_u8(vm, loc_addr(vm, ra.flag_lid)) == 0: return
- _call_drop(vm, ra.cfid, loc_addr(vm, ra.lid))
+ _call_drop(vm, ra.cfid, loc_addr(vm, ra.lid) + ra.off)
 
 _exec_cleanups(vm *Vm, base uint, skip_lid uint = NO):
  sf = vm.flow; setag = vm.err_tag
@@ -256,9 +256,9 @@ _exec_return(vm *Vm, eid uint):
  f = vm.sm.fns[vm.cur_fn]
  if eid != NO && f.ret != tys.T_VOID:
   rs = _ret_slot_addr(vm, f); eval_into(vm, eid, f.ret, rs)
-  if vm.flow != FL_NONE: return
-  vm.ret_skip_lid = drop_plan.ret_skip_lid(vm.sm, vm.cur_fn, eid)
- vm.flow = FL_RET
+  if vm.flow == FL_NONE: vm.ret_skip_lid = drop_plan.ret_skip_lid(vm.sm, vm.cur_fn, eid)
+ elif eid != NO: _=eval_val(vm, eid, NO)
+ if vm.flow == FL_NONE: vm.flow = FL_RET
 
 exec_opt_none_ret(vm *Vm) uses mem:
  f = vm.sm.fns[vm.cur_fn]; vm.ret_skip_lid = NO
@@ -361,14 +361,14 @@ _exec_assign(vm *Vm, sid uint, st Stmt, si tys.StmtInfo):
   return
  if si.is_new { eval_into(vm, st.c, si.var_ty, loc_addr(vm, si.var_id)); push_imp(vm, si.var_id, true); return }
  tt = vm.sm.einfo[st.a].ty
- if st.b == AO_SET && te.kind == EK_IDENT && vm.sm.einfo[st.a].rk == tys.RK_LOCAL:
+ if st.b == AO_SET:
   ra = drop_plan.rep_act(vm.sm, sid, 0)
   if ra.lid != NO:
    sz = vm.sm.ty_size(tt); ts = sp_alloc(vm, sz, vm.sm.ty_align(tt))
    if vm.flow != FL_NONE: return
    eval_into(vm, st.c, tt, ts); if vm.flow != FL_NONE: return
    _exec_rep_drop(vm, ra); if vm.flow != FL_NONE: return
-   mem_copy(vm, loc_addr(vm, ra.lid), ts, sz)
+   mem_copy(vm, loc_addr(vm, ra.lid) + ra.off, ts, sz)
    if ra.flag_lid != NO: set_drop_flag(vm, ra.flag_lid, 1)
    return
  a = eval_addr(vm, st.a); if vm.flow != FL_NONE: return

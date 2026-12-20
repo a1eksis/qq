@@ -47,6 +47,10 @@ Consumers MUST tolerate additive fields on every JSON object, treat human-readab
 - `qq check --fix --dry-run --json` (`Stable v0.7+`): Runs one repair pass without modifying files and returns `"fixed": uint` and `"edits": [{"file": str, "p": [uint, uint], "s": str}]` in descending byte-offset order per file so consumers can replay edits sequentially on original bytes. `--fix` repairs `E104`, `E105`, and `E112` only and NEVER auto-applies `"suggest"` spans. `qq check --fix --atomic` rechecks repaired files in memory before publishing writes with best-effort multi-file rollback on write failure.
 - Legacy `qqc check --jsonl` (`Evolving`, Stage 0 only): Emits zero output on clean success; on diagnostics, streams one `Diag` JSON object per line in discovery order followed by an optional `{"fixed": uint, "edits": [Edit]}` summary line.
 
+### `qq explain E130 [--json]` (`Evolving`)
+
+Look up one registered `E` code with three decimal digits. The compiler reads its built-in guidance without loading a project. `qqc explain` delegates to `bin/qq`. JSON success returns `{"ok":true,"code":str,"level":"error"|"warning","msg":str,"action":str}`. Treat `action` as guidance and recheck any change. Unallocated codes return `{"ok":false,"err":str,"query":str}` with exit `1`. Invalid syntax returns the `E001` invocation envelope with exit `2`.
+
 ### `qq safety --json` (`Stable v0.7+`)
 
 - Always emits one JSON object covering the full loaded module closure (including transitive dependencies): `{"ok": bool, "unsafe_blocks": uint, "trust_arena": uint, "uses_mem": uint, "root_unsafe_blocks": uint, "root_uses_mem": uint, "extern": uint, "axioms": uint, "ownership_errors": uint, "possible_leaks": uint, "unchecked_operations": uint|null, "unresolved_obligations": uint|null}` plus optional `"errors": [Diag]` and `"warnings": [Diag]`.
@@ -90,6 +94,7 @@ Consumers MUST tolerate additive fields on every JSON object, treat human-readab
 
 - Envelope: `{"total": uint, "passed": uint, "failed": uint}` plus optional `"skipped": uint` (present when `skipped > 0`, e.g. interpreter-unsupported tests under `--diff`) and optional `"cases": [{"file": str, "name": str, "skipped"?: true, "ok": bool}]`.
 - Only tests declared in directly requested root files execute; `-k substr` filters before test-driver generation; child test output is routed to `stderr` when `--json` is set.
+- `--affected NAME` accepts one root or the manifest entry. It selects tests that may call the function or method, including transitive calls through imports, generated cleanup and unresolved calls. An affected startup initializer keeps all root tests. `-k` further filters by name. Missing or ambiguous symbols fail with an `<affected>` case. Qualify the name with its module or receiver.
 
 ### Package Manager JSON Commands (`Evolving`)
 

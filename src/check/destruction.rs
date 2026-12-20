@@ -1,7 +1,7 @@
 //! Resolve cleanup over inline storage. Queries need no code or monomorphization.
 use super::collect::Checker;
 use super::fx::FxSet;
-use super::safety_state::{State, VarId, paths_overlap};
+use super::safety_state::{SCtx, State, VarId, paths_overlap};
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,6 +203,27 @@ impl Checker<'_> {
         None
     }
 
+    // Only a mixed replacement needs a runtime flag. Keep its identity stable
+    // across explicit closes, repeated visits to a loop, and all writes.
+    pub(super) fn field_slot(&mut self, parent: usize, name: &str) -> Option<usize> {
+        let src = self.drops.implicit.owners[parent];
+        let Ty::Struct(s) = *self.types.get(src.ty) else { return None };
+        let def = &self.types.structs[s.0 as usize];
+        if !src.armed || def.packed || self.explicit_close(src.ty) { return None; }
+        let field = def.field_index(name)?;
+        let ty = def.fields[field].ty;
+        if !self.has_close(ty) { return None; }
+        let plan = &mut self.drops.implicit;
+        let slots = plan.fields.entry(parent).or_default();
+        if let Some(&(_, i)) = slots.iter().find(|(f, _)| *f == field) { return Some(i); }
+        let idx = plan.owners.len();
+        slots.push((field, idx));
+        plan.owners.push(super::implicit::Owner {
+            ty, method: None, flag: false, exits: 0, trusted: true, ..src
+        });
+        Some(idx)
+    }
+
     // A move can occur without a generated helper. Follow inline storage in the type.
     // A nested explicit hook may read its entire receiver.
     fn drops_path(&self, mut ty: TyId, mut path: &str) -> bool {
@@ -231,7 +252,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn partial_drop(&self, st: &State, vid: VarId, root: &str, ty: TyId) -> bool {
-        st.closed_paths.iter().any(|(v, path)| {
+        st.closed_paths.keys().any(|(v, path)| {
             *v == vid && paths_overlap(root, path)
                 && (path.len() <= root.len() || self.drops_path(ty, &path[root.len()..]))
         })
@@ -246,7 +267,7 @@ impl Checker<'_> {
         })
     }
 
-    pub(super) fn already_closed(&self, id: ExprId, vid: VarId, path: &str, st: &State, kind: &str) -> bool {
+    fn already_closed(&self, id: ExprId, vid: VarId, path: &str, st: &State, kind: &str) -> bool {
         if st.closed.contains(&vid) { return true; }
         if st.closed_paths.is_empty() || (kind == "free" && path.is_empty()) { return false; }
         if let Some(ExprRes::Builtin(Builtin::DropVal(Some(f)))) = self.expr_res.get(&id)
@@ -254,5 +275,30 @@ impl Checker<'_> {
             return self.partial_drop(st, vid, path, ty);
         }
         st.is_path_closed(vid, path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn close_vid(&mut self, call_id: ExprId, vid: VarId, path: &str, span: Span, sc: &mut SCtx, st: &mut State, kind: &str, key: u32, skip: Option<VarId>) {
+        let nm = sc.name_of(vid).to_string();
+        if sc.cap_vids.contains(&vid) {
+            self.emit_e123(sc, call_id, span, format!("cannot close captured variable '{nm}' inside closure"));
+            return;
+        }
+        if st.moved.contains(&vid) { self.emit_e123(sc, call_id, span, format!("use of moved owning value '{nm}'")); }
+        else if path.is_empty() && st.raii.contains(&vid) { self.emit_e123(sc, call_id, span, format!("cannot manually {kind} 'use' variable '{nm}' (closed automatically at scope exit)")); }
+        else if st.is_path_deferred(vid, path) { self.emit_e123(sc, call_id, span, format!("cannot manually {kind} '{nm}{path}' (already scheduled in 'defer')")); }
+        else if self.already_closed(call_id, vid, path, st, kind) {
+            self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed '{nm}{path}'"));
+        }
+        if path.is_empty() {
+            if sc.auto.conditional && st.live.contains_key(&vid) {
+                self.emit_e123(sc, call_id, span, format!("helper may leave '{nm}' only conditionally closed"));
+            }
+            self.drops.implicit.disarm(sc, st, vid, call_id);
+        } else { self.close_field(sc, vid, path, call_id, span); }
+        st.mark_path_closed(vid, path);
+        if path.is_empty() && matches!(kind, "free" | "realloc") { st.freed.insert(vid); }
+        self.invalidate_owner(sc, st, vid, skip, key, span);
+        self.invalidate_arena_owner(st, vid, None, Some(span));
     }
 }

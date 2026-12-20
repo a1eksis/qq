@@ -235,13 +235,21 @@ emit_stmt_acts(g *CGen, sid uint) uses alloc mem { s, n = drop_plan.stmt_acts(g.
 push_imp(g *CGen, lid uint, init_live bool) uses alloc mem:
  if g.cur_fn == NO: return
  ld = drop_plan.loc_drop(g.sm, g.cur_fn, lid)
+ for i..ld.field_n: w_flag_set(g, ld.field_s + i, 1)
  if ld.kind == drop_plan.DROP_NONE || ld.cfid == NO: return
  if ld.flag_lid != NO: w_flag_set(g, ld.flag_lid, if init_live: 1 else: 0)
  g.clean.push(Cleanup{is_use=true is_ptr=false s=0 n=0 lid=lid cfid=ld.cfid flag_lid=if ld.flag_lid != NO: ld.flag_lid + 1 else: 0})
+w_rep_slot(g *CGen, ra drop_plan.RepAct) uses alloc mem:
+ if ra.target!=NO && g.sm.ty_size(g.sm.einfo[ra.target].ty)==0:
+  w(g,"*(("); w(g,cty(g,g.sm.einfo[ra.target].ty)); w(g,"*)((uint8_t*)&"); w_lv(g,ra.lid); wb(g,'+'); wu(g,ra.off); w(g,"))"); return
+ w_lv(g, ra.lid)
+ if ra.target!=NO:
+  ei=g.sm.einfo[ra.target]
+  w(g,".qqm_"); w(g,g.sm.sfields[g.sm.structs[ei.r1].f_s+ei.r2].name)
 emit_rep_drop(g *CGen, ra drop_plan.RepAct) uses alloc mem:
  if ra.cfid == NO || ra.kind == drop_plan.REP_NONE: return
  if ra.kind == drop_plan.REP_FLAG && ra.flag_lid != NO { w(g, "if("); w_lv(g, ra.flag_lid); wb(g, ')') }
- w(g, "qqf_"); wu(g, ra.cfid); w(g, "(&"); w_lv(g, ra.lid); w(g, ");\n")
+ w(g, "qqf_"); wu(g, ra.cfid); w(g, "(&"); w_rep_slot(g, ra); w(g, ");\n")
 
 w_rvar(g *CGen, rk, rid uint) uses alloc mem:
  if rk == 1: w_lv(g, rid)

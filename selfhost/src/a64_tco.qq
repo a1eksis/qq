@@ -461,10 +461,13 @@ _pre_br(g *AGen, f FnInfo, id uint, blid *uint[2], nb uint, on_true bool) uses a
 /// Emits pre-prologue shrink-wrapped fast-exit guards for non-frameless functions; returns # of leading stmts to skip in slow path.
 try_emit_pre_guards(g *AGen, fid uint) uint uses alloc mem:
  sm = g.sm; f = sm.fns[fid]
- if f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || f.body_n < 2 || g.tco_pos != NO || fn_has_sret(sm, f.ret, false): return 0
+ if f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || f.body_n == 0 || g.tco_pos != NO || fn_has_sret(sm, f.ret, false): return 0
  nslots = (if f.recv != NO: 1 else: 0) + f.par_n
  if nslots > 8: return 0
  blid uint[2]; beid uint[2]; nb = 0 as uint
+ if f.body_n == 1:
+  if f.ret == T_VOID { st0 = sm.ctx.stmts[sm.ctx.ids[f.body_s]]; if st0.kind == SK_IF { d0 = sm.ctx.ifs[st0.a]; if !d0.has_bind && d0.el_n == 0 && d0.eb_n == 0 && _pre_cond_ok(sm, f, d0.cond, &blid, 0, 0) { b0 = g.brs.len; _pre_br(g, f, d0.cond, &blid, 0, true); g.a.ret(); a64_opt.patch_br_list_here(g, b0) } } }
+  return 0
  gcond uint[3]; gret uint[3]; ginv bool[3]; ng = 0 as uint
  scan_i = 0 as uint; pure_guards = true
  while scan_i < f.body_n - 1 && ng < 3:

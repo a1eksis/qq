@@ -2,7 +2,7 @@
 
 import pool.*
 
-qq_version() str: "0.7.5"
+qq_version() str: "0.7.6"
 
 /// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
 tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
@@ -318,6 +318,28 @@ query_error(query, msg str, json bool) int uses io alloc:
   query_error_json(query,msg,&b); io.print(b.as_str())
  else { io.eprint(msg); io.eprint(": "); io.eprintln(query) }
  1
+
+const EXPLAIN_USAGE="usage: qq explain E### [--json]"
+
+cmd_explain(st,n uint) int uses io alloc mem:
+ code=""; as_json=false
+ for i in st..n:
+  a=os.argv(i)
+  if a=="--json": as_json=true
+  elif code.len==0 && a.len==4 && a[0]=='E' && str.is_digit(a[1]) && str.is_digit(a[2]) && str.is_digit(a[3]): code=a
+  else: return _check_usage(st,n,EXPLAIN_USAGE)
+ if code.len==0: return _check_usage(st,n,EXPLAIN_USAGE)
+ item=explain.lookup(code) else return query_error(code,"unknown diagnostic",as_json)
+ msg,action=item
+ if as_json:
+  b=str.buf_with_cap(msg.len+action.len+80)
+  b.push("{\"ok\":true,\"code\":\""); b.push(code); b.push("\",\"level\":\"")
+  b.push(if code=="E131": "warning" else: "error")
+  b.push("\",\"msg\":"); sigs.push_jstr(&b,msg)
+  b.push(",\"action\":"); sigs.push_jstr(&b,action); b.push("}")
+  io.println(b.as_str())
+ else { io.print(code); io.print(" "); io.print(msg); io.print(". "); io.println(action) }
+ 0
 
 cmd_sym(st, n uint) int uses io alloc mem:
  dense = false; as_json = false; query = ""

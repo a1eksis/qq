@@ -229,6 +229,33 @@ _flat_record(sm *Sema,elem uint) bool:
   if ft==NO || !(sm.tys[ft].kind in K_INT,K_BOOL,K_FLOAT,K_STR): return false
  true
 
+// Follow inline fields and array indices to their enclosing slice element.
+store_table(sm *Sema,id uint) uint:
+ while true:
+  ex=sm.ctx.exprs[id]
+  if ex.kind!=EK_FIELD && ex.kind!=EK_INDEX: return NO
+  id=ex.a; ty=sm.einfo[id].ty
+  if ty==NO: return NO
+  k=sm.tys[ty].kind
+  if ex.kind==EK_INDEX && k==K_SLICE: return safety_alias.store_base(sm.ctx,id)
+  if (if ex.kind==EK_FIELD: k!=K_STRUCT else: k!=K_ARRAY): return NO
+ NO
+
+copied_row(sm *Sema,t uint) bool: t==T_STR || _flat_record(sm,t)
+
+// A copied row keeps the owners of the string data. Its former storage slot is independent.
+trim_tables(out *Vec<uint>,start uint):
+ w=start
+ for i in start..out.len:
+  if (out[i]&ROW_TABLE)==0 { out[w]=out[i]; w++ }
+ out.truncate(w)
+
+index_owners(sc *SCtx,base uint,st *State,out *OwnPair) uses alloc:
+ if index_owns(sc.sm,base):
+  if index_strong(sc,base): safety_borrow.collect_place_owners(sc,base,st,&out.b)
+  else: safety_borrow.collect_place_owners(sc,base,st,&out.a)
+ safety_borrow.collect_owners(sc,base,st,out)
+
 index_owns(sm *Sema, id uint) bool:
  ei=sm.einfo[id]
  if ei.rk!=RK_FIELD && ei.rk!=RK_SELF_FIELD: return false
@@ -347,7 +374,7 @@ index_strong(sc *SCtx,id uint) bool:
  sm=sc.sm; ei=sm.einfo[id]; elem=sm.vec_buf_elem(ei.ty)
  // A pointer taken from arena storage depends on its lifetime, not on other allocations.
  if sm.is_ptr(elem) && ei.r1<sc.sum.is_ar.len && sc.sum.is_ar[ei.r1]!=0: return false
- elem!=T_STR && !_flat_record(sm,elem)
+ !copied_row(sm,elem)
 
 invalidate_storage(sc *SCtx,st *State,id,fi,ln,col uint) uses alloc:
  sm=sc.sm; ei=sm.einfo[id]
@@ -357,7 +384,7 @@ invalidate_storage(sc *SCtx,st *State,id,fi,ln,col uint) uses alloc:
 
 return_view(sm *Sema,id,av uint) bool:
  ty=sm.einfo[id].ty
- if ty==NO || (ty!=T_STR && !_flat_record(sm,ty)): return false
+ if !copied_row(sm,ty): return false
  at=sm.einfo[av].ty
  if at==NO || !sm.is_ptr(at): return false
  sid=sm.struct_of(at)
@@ -384,46 +411,6 @@ transfers_storage(sm *Sema,id uint) bool:
  if (ei.rk==RK_FIELD || ei.rk==RK_SELF_FIELD) && sm.vec_buf_elem(ei.ty)==T_U8: return backing(sm,ex.a)
  true
 
-_bound(sm *Sema,id,omitted uint) ?uint:
- if id==NO: return omitted
- ei=sm.einfo[id]; e=sm.ctx.exprs[id]
- if ei.ty!=T_U64: return none
- if e.kind==EK_INT: return e.ival
- if e.kind==EK_IDENT && ei.rk==RK_CONST: return ei.r1
- none
-
-// Direct scalar ranges use element offsets. Descriptors can be rebound,
-// so compare them only across two side-effect-free arguments.
-_slice_bounds(sm *Sema,id uint,pair bool) (uint,uint,uint):
- e=sm.ctx.exprs[id]
- if e.kind!=EK_SLICE: return (NO,0,0)
- base=sm.einfo[e.a]
- if base.rk!=RK_LOCAL || base.ty==NO: return (NO,0,0)
- t=sm.tys[base.ty]
- if t.kind!=K_ARRAY && !(pair && (t.kind in K_SLICE,K_BYTES)): return (NO,0,0)
- if t.kind!=K_BYTES && !(sm.tys[t.a].kind in K_INT,K_FLOAT,K_BOOL): return (NO,0,0)
- n=if t.kind==K_ARRAY: t.b else: 0xffff_ffff_ffff_ffff
- lo=_bound(sm,e.b,0) else return (NO,0,0)
- hi=_bound(sm,e.c,n) else return (NO,0,0)
- if lo>hi || hi>n: return (NO,0,0)
- (base.r1,lo,hi)
-
-// Only relax the conflict between these operands, never the mutation checks.
-sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
- sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]
- if ex.kind!=EK_CALL || i>=ex.ival || j>=ex.ival: return false
- fn_=sm.einfo[ex.a]; f=fn_.r1
- if fn_.rk!=RK_FN || sm.fns[f].recv!=NO || sm.fns[f].par_n>=64 || sc.sum.stores.has(f): return false
- lhs=ctx.cargs[ex.d+i].val; rhs=ctx.cargs[ex.d+j].val
- if ctx.exprs[lhs].kind==EK_SLICE:
-  x,lo,hi=_slice_bounds(sm,lhs,ex.ival==2)
-  y,start,end=_slice_bounds(sm,rhs,ex.ival==2)
-  return x!=NO && x==y && (hi<=start || end<=lo) && (sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])==0
- a=sm.einfo[lhs]; b=sm.einfo[rhs]
- if a.rk!=RK_LOCAL || b.rk!=RK_LOCAL || a.ty==NO || b.ty==NO || !sm.is_ptr(a.ty) || !sm.is_ptr(b.ty): return false
- // Distinct inline addresses need not imply distinct stored pointers.
- separate_storage(st,a.r1,b.r1,false) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[a.ty].a) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[b.ty].a)
-
 simple_call(sm *Sema, id uint) bool:
  ex = sm.ctx.exprs[id]
  if ex.kind != EK_CALL || fstr.expr_may_exit(sm.ctx, ex.a): return false
@@ -441,7 +428,7 @@ fresh_storage(sm *Sema, fid, ty uint) bool:
  if n == 0: return false
  last = sm.ctx.stmts[sm.ctx.ids[start + n - 1]]
  if !(last.kind in SK_EXPR,SK_RETURN) || last.a == NO: return false
- init = if n == 1: safety_pointer.getter_result(sm, fid) else: safety_pointer.local_init(sm, sm.ctx.ids[start], last.a)
+ init = if n == 1: safety_util.getter_result(sm, fid) else: safety_util.local_init(sm, sm.ctx.ids[start], last.a)
  if init == NO || sm.einfo[init].ty != ty || !simple_call(sm, init): return false
  ctor = sm.einfo[sm.ctx.exprs[init].a]
  if ctor.rk != RK_FN || !_storage_constructor(sm, ty, ctor.r1): return false

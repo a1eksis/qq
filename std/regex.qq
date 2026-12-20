@@ -53,7 +53,7 @@ Comp._esc_byte() ?byte:
 Comp._parse_class() bool:
  if pos>=pat.len: return false
  id=re.cls_new(classes); neg=false; ci=(flags&_FL_I)!=0
- if pat[pos]=='^' { neg=true; pos++ }
+ if pos<pat.len&&pat[pos]=='^' { neg=true; pos++ }
  first=true
  while pos<pat.len:
   c=pat[pos]
@@ -63,12 +63,12 @@ Comp._parse_class() bool:
    pos++; if pos>=pat.len: return false
    if re.cls_add_shorthand(classes,id,pat[pos]):
     pos++
-    if pat.len-pos>1&&pat[pos]=='-'&&pat[pos+1]!=']': return false
+    if pos<pat.len&&pat.len-pos>1&&pat[pos]=='-'&&pat[pos+1]!=']': return false
     continue
    lo=_esc_byte() else return false
   else { lo=c; pos++ }
-  if pat.len-pos>1&&pat[pos]=='-'&&pat[pos+1]!=']':
-   pos++; hi=pat[pos]; pos++
+  if pos<pat.len&&pat.len-pos>1&&pat[pos]=='-'&&pat[pos+1]!=']':
+   hi=pat[pos+1]; pos+=2
    if hi=='\\':
     if pos>=pat.len||pat[pos] in 'd','w','s','D','W','S': return false
     hi=_esc_byte() else return false
@@ -129,54 +129,37 @@ Comp._atom() bool:
 
 Comp._parse_num_rep() ?uint:
  st=pos; v=0
- while pos<pat.len&&'0'<=pat[pos]<='9':
-  v=v*10+((pat[pos]-'0') as uint)
-  if v>_MAX_OPS: return none
-  pos++
+ while pos<pat.len&&'0'<=pat[pos]<='9' { v=v*10+((pat[pos]-'0') as uint); if v>_MAX_OPS: return none; pos++ }
  if pos==st: none else: v
 
 Comp._apply_repeat(s,e uint) bool:
- pos++
- mn=_parse_num_rep() else return false
- mx=mn; has_mx=true
- if pos<pat.len&&pat[pos]==',':
-  pos++
-  if pos<pat.len&&pat[pos]=='}': has_mx=false
-  elif v2=_parse_num_rep(): mx=v2
-  else: return false
+ pos++; mn=_parse_num_rep() else return false; mx=mn; has_mx=true
+ if pos<pat.len&&pat[pos]==',' { pos++; if pos<pat.len&&pat[pos]=='}' { has_mx=false } elif v2=_parse_num_rep() { mx=v2 } else: return false }
  if pos>=pat.len||pat[pos]!='}'||(has_mx&&mx<mn): return false
- pos++; lazy=false
- if pos<pat.len&&pat[pos]=='?' { pos++; lazy=true; has_lazy=true }
+ pos++; lazy=false; if pos<pat.len&&pat[pos]=='?' { pos++; lazy=true; has_lazy=true }
  qcnt++; if qcnt>_MAX_QUANT: return false
  if has_mx&&mx==0 { ops.truncate(s); return true }
- if !has_mx&&mn==0:
-  if ops.len+2>_MAX_OPS: return false
-  re.ins_op(ops,s,re.mk_split(s+1,ops.len+2,lazy)); ops.push(re.Op{kind=re.OP_JMP a=s}); return true
+ if !has_mx&&mn==0 { if ops.len+2>_MAX_OPS: return false; re.ins_op(ops,s,re.mk_split(s+1,ops.len+2,lazy)); ops.push(re.Op{kind=re.OP_JMP a=s}); return true }
  ln=e-s; mand=if mn>0: mn else: 1
  for _i in 1..mand { if !re.clone_ops(ops,s,e,_MAX_OPS): return false }
  if !has_mx { if ops.len>=_MAX_OPS: return false; ops.push(re.mk_split(ops.len-ln,ops.len+1,lazy)); return true }
  opt=mx-mn; skip=if mn==0: 1 else: 0; rem=opt-skip
  if rem*(1+ln)+(if mn==0: 1 else: 0)>_MAX_OPS-ops.len: return false
  end_pre=ops.len+rem*(1+ln)
- for _i in skip..opt:
-  ops.push(re.mk_split(ops.len+1,end_pre,lazy))
-  if !re.clone_ops(ops,s,e,_MAX_OPS): return false
+ for _i in skip..opt { ops.push(re.mk_split(ops.len+1,end_pre,lazy)); if !re.clone_ops(ops,s,e,_MAX_OPS): return false }
  if mn==0: re.ins_op(ops,s,re.mk_split(s+1,ops.len+1,lazy))
  true
 
 Comp._cat() bool:
  while pos<pat.len:
   c=pat[pos]; if c=='|'||c==')': break
-  s=ops.len; if !_atom(): return false
-  e=ops.len
+  s=ops.len; if !_atom() { return false }; e=ops.len
   if pos<pat.len&&pat[pos] in '*','+','?','{':
-   if e==s: return false
+   q=pat[pos]; if e==s: return false
    if qcnt>0&&e>s+1&&!has_wide_rep: has_wide_rep=re.wide_repeat(ops,s,e)
-   q=pat[pos]
    if q=='{' { if !_apply_repeat(s,e): return false }
    else:
-    pos++; lazy=false
-    if pos<pat.len&&pat[pos]=='?' { pos++; lazy=true; has_lazy=true }
+    pos++; lazy=false; if pos<pat.len&&pat[pos]=='?' { pos++; lazy=true; has_lazy=true }
     qcnt++; if qcnt>_MAX_QUANT||ops.len+2>_MAX_OPS: return false
     if q=='?': re.ins_op(ops,s,re.mk_split(s+1,ops.len+1,lazy))
     elif q=='*' { re.ins_op(ops,s,re.mk_split(s+1,ops.len+2,lazy)); ops.push(re.Op{kind=re.OP_JMP a=s}) }
@@ -185,14 +168,12 @@ Comp._cat() bool:
  true
 
 Comp._alt() bool:
- s=ops.len
- if !_cat(): return false
+ s=ops.len; if !_cat(): return false
  while pos<pat.len&&pat[pos]=='|':
   has_alt=true; pos++; if ops.len+2>_MAX_OPS: return false
-  re.ins_op(ops,s,re.Op{kind=re.OP_SPLIT a=s+1 b=ops.len+2})
-  j=ops.len; ops.push(re.Op{kind=re.OP_JMP})
+  re.ins_op(ops,s,re.Op{kind=re.OP_SPLIT a=s+1 b=ops.len+2}); j=ops.len; ops.push(re.Op{kind=re.OP_JMP})
   if !_cat(): return false
-  ops.ptr[j].a=ops.len
+  sl=ops.as_slice(); if j<sl.len: sl[j].a=sl.len
  true
 
 /// Compiles `pat` into a linear-time NFA/PikeVM. Fails with `badregex` if invalid.
@@ -200,150 +181,181 @@ compile(pat str) Regex!badregex uses alloc:
  if pat.len>_MAX_PAT: fail badregex
  ops=vec.new<re.Op>(); classes=vec.new<uint>()
  cp=Comp{=pat ngroups=1 ops=&ops classes=&classes}
- trust { cp._alt() }&&cp.pos==pat.len&&ops.len<_MAX_OPS else badregex
+ cp._alt()&&cp.pos==pat.len&&ops.len<_MAX_OPS else badregex
  ops.push(re.Op{kind=re.OP_MATCH})
- trust { re.verify_ops(&ops,classes.len>>2) } else badregex
+ re.verify_ops(&ops,classes.len>>2) else badregex
  n=ops.len; tmask=vec.new<uint>(); eps=vec.new<uint>()
  has_bm=n<=64&&!cp.has_lazy&&!cp.has_wb&&!cp.has_ml&&!cp.has_alt
  has_bm_match=n<=64&&!cp.has_wb&&!cp.has_ml; has_anchor=false
  mbit=if has_bm_match: 1<<(n-1) else: 0
- pfx byte[32]; pr=trust { re.extract_pfx(&ops,pfx.ptr) }
- pfx_exact=(pr&0x100)!=0; pfx_len=pr&0xff
+ pfx byte[32]; pr=re.extract_pfx(&ops,pfx[..])
+ pfx_exact=(pr&0x100)!=0; pfx_len=pr&0x3f; if pfx_len>32: pfx_len=32
  fc byte[3]; fc_cnt=0
- // Exact literals bypass the bitmask VM. Keep ops for subgroup offsets.
  if has_bm_match&&!pfx_exact:
-  tmask.reserve(256)
-  trust:
-   memzero(tmask.ptr as *byte,256*8)
-   tmask.len=256; live=mbit
+  tmask.reserve(256); for _..256: tmask.push(0)
+  tm=tmask.as_slice(); os=ops.as_slice(); cs=classes.as_slice(); live=mbit
+  if tm.len>=256:
    for pc..n:
-    o=ops.ptr[pc]; bit=1<<pc
-    if o.kind==re.OP_CHAR { tmask.ptr[o.a]|=bit; if o.b!=0&&o.a>=97&&o.a<=122: tmask.ptr[o.a-32]|=bit; live|=bit }
-    elif o.kind==re.OP_ANY { for b..256 { if o.a!=0||b!=10: tmask.ptr[b]|=bit }; live|=bit }
+    if pc>=os.len: break
+    o=os[pc]; bit=1<<pc
+    if o.kind==re.OP_CHAR { if o.a<256 { tm[o.a]|=bit; if o.b!=0&&o.a>=97&&o.a<=122: tm[o.a-32]|=bit }; live|=bit }
+    elif o.kind==re.OP_ANY { for b..256 { if o.a!=0||b!=10: tm[b]|=bit }; live|=bit }
     elif o.kind==re.OP_CLASS:
      live|=bit
-     for w..4:
-      m=classes.ptr[(o.a<<2)+w]
-      while m!=0 { tmask.ptr[(w<<6)+ctz(m)]|=bit; m&=m-1 }
+     for w..4 { ci=(o.a<<2)+w; if ci<cs.len { m=cs[ci]; while m!=0 { bi=(w<<6)+(ctz(m)&63); if bi<256 { tm[bi]|=bit }; m&=m-1 } } }
     elif o.kind==re.OP_BOL||o.kind==re.OP_EOL: has_anchor=true
-   modes=if has_anchor: 4 else: 1; eps.reserve(modes*n)
-   for mode..modes:
-    ab=(mode&1)!=0; ae=(mode&2)!=0
-    for pc..n: eps.push(re.eps_closure(&ops,pc,ab,ae,live))
-   // Greedy one-byte runs have monotone endpoints. A later wide repeat
-   // can prefer a shorter match if two active instructions accept one byte.
-   if has_bm&&cp.has_wide_rep&&re.overlap(tmask.ptr,eps.ptr,eps.len,mbit): has_bm=false
-   if pfx_len<2:
-    s0=eps.ptr[0]
-    if s0!=0&&(s0&mbit)==0&&(!has_anchor||(eps.ptr[n]==s0&&(eps.ptr[2*n]&mbit)==0)):
-     cnt=0; lo=256; hi=0
-     for b..256:
-      if (tmask.ptr[b]&s0)!=0 { if cnt==0 { lo=b }; hi=b; if cnt<3 { fc[cnt]=b as byte }; cnt++ }
-     if cnt>=1&&cnt<=3: fc_cnt=cnt
-     elif cnt>=4&&hi<128&&hi-lo+1==cnt { fc[0]=lo as byte; fc[1]=hi as byte; fc_cnt=4 }
+  modes=if has_anchor: 4 else: 1; eps.reserve(modes*64)
+  for mode..modes { ab=(mode&1)!=0; ae=(mode&2)!=0; for pc..n { eps.push(re.eps_closure(&ops,pc,ab,ae,live)) }; for _ in n..64 { eps.push(0) } }
+  ep=eps.as_slice()
+  if has_bm&&cp.has_wide_rep&&re.overlap(tm,ep,mbit): has_bm=false
+  if pfx_len<2&&tm.len>=256&&ep.len>=64:
+   s0=ep[0]
+   if s0!=0&&(s0&mbit)==0&&(!has_anchor||(ep.len>=256&&ep[64]==s0&&(ep[128]&mbit)==0)):
+    cnt=0; lo=256; hi=0
+    for b..256 { if (tm[b]&s0)!=0 { if cnt==0 { lo=b }; hi=b; if cnt<3 { fc[cnt]=b as byte }; cnt++ } }
+    if cnt>=1&&cnt<=3: fc_cnt=cnt
+    elif cnt>=4&&hi<128&&hi-lo+1==cnt { fc[0]=lo as byte; fc[1]=hi as byte; fc_cnt=4 }
  ng=if cp.ngroups>re.MAX_CAPS: re.MAX_CAPS else: cp.ngroups
  r=Regex{=ops classes tmask eps pfx_len fc_cnt has_bm has_bm_match has_anchor pfx_exact match_bit=mbit ngroups=ng}
  for i..pfx_len: r.pfx[i]=pfx[i]
  for i..(if fc_cnt==4: 2 else: fc_cnt): r.fc[i]=fc[i]
  r
 
-_bm_skip(r const *Regex,s str,pos,s0 uint) uint:
+_bm_skip_fc(fcc uint,f0,f1,f2 byte,tm []uint,s str,pos,s0 uint) uint:
  slen=s.len; if pos>=slen: return slen
- if r.pfx_len>=2: return if off=str.find(s[pos..],r.pfx[..r.pfx_len] as str): pos+off else: slen
- p=s.ptr as const *byte
- if r.fc_cnt==4: return re.scan_range(p,pos,slen,r.fc[0],r.fc[1])
- if r.fc_cnt>0: return re.scan_fc(p,pos,slen,r.fc[..r.fc_cnt] as str)
- tm=r.tmask.ptr; while pos<slen&&(tm[p[pos] as uint]&s0)==0: pos++
+ if fcc==4: return re.scan_range(s,pos,f0,f1)
+ if fcc==1: return re.scan_b1(s,pos,f0)
+ if fcc==2: return re.scan_b2(s,pos,f0,f1)
+ if fcc==3: return re.scan_b3(s,pos,f0,f1,f2)
+ if tm.len>=256: while pos<slen&&(tm[s[pos] as uint]&s0)==0: pos++
  pos
 
+_bm_is_match_pfx(r *Regex,s str,pl uint) bool:
+ tm=r.tmask.as_slice(); ep=r.eps.as_slice(); if tm.len<256||ep.len<64||pl>32: return false
+ pb byte[32]; for i..pl { pb[i]=r.pfx[i] }; pf=pb[..pl] as str; slen=s.len; mbit=r.match_bit; s0=ep[0]
+ if (s0&mbit)!=0: return true
+ cur=0; pos=0
+ while pos<slen:
+  if cur==0 { off=str.find(s[pos..],pf) else return false; pos+=off; if pos>=slen: return false }
+  hit=(cur|s0)&tm[s[pos] as uint]; pos++; if hit==0 { cur=0; continue }
+  nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
+  if (nxt&mbit)!=0: return true
+  cur=nxt
+ false
+
 _bm_is_match(r *Regex,s str) bool:
- if r.pfx_exact: return str.contains(s,r.pfx[..r.pfx_len] as str)
- slen=s.len; p=s.ptr as const *byte; tm=r.tmask.ptr; ep=r.eps.ptr; mbit=r.match_bit; s0=ep[0]
+ pl=if r.pfx_len<=32: r.pfx_len else: 0
+ if r.pfx_exact: return str.contains(s,r.pfx[..pl] as str)
+ if !r.has_anchor&&pl>=2: return _bm_is_match_pfx(r,s,pl)
+ tm=r.tmask.as_slice(); ep=r.eps.as_slice(); if tm.len<256||ep.len<64: return false
+ fcc=r.fc_cnt; f0=r.fc[0]; f1=r.fc[1]; f2=r.fc[2]; slen=s.len; mbit=r.match_bit; s0=ep[0]
  if !r.has_anchor:
   if (s0&mbit)!=0: return true
   cur=0; pos=0
   while pos<slen:
-   if cur==0 { pos=_bm_skip(r,s,pos,s0); if pos>=slen: return false }
-   hit=(cur|s0)&tm[p[pos] as uint]; pos++
-   if hit==0 { cur=0; continue }
-   nxt=ep[ctz(hit)+1]; hit&=hit-1
-   while hit!=0 { nxt|=ep[ctz(hit)+1]; hit&=hit-1 }
+   if cur==0:
+    if fcc==4 { pos=re.scan_range(s,pos,f0,f1) } elif fcc==1 { pos=re.scan_b1(s,pos,f0) } elif fcc==2 { pos=re.scan_b2(s,pos,f0,f1) } elif fcc==3 { pos=re.scan_b3(s,pos,f0,f1,f2) } else { while pos<slen&&(tm[s[pos] as uint]&s0)==0: pos++ }
+    if pos>=slen: return false
+   hit=(cur|s0)&tm[s[pos] as uint]; pos++; if hit==0 { cur=0; continue }
+   nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
    if (nxt&mbit)!=0: return true
    cur=nxt
   return false
- n=r.ops.len; cur=0; pos=0
+ if ep.len<256: return false
+ pb byte[32]; if pl>=2 { for i..pl: pb[i]=r.pfx[i] }; pf=pb[..pl] as str; cur=0; pos=0
  while true:
   if cur==0&&pos>0&&pos<slen:
-   if s0==0 { if ep[2*n]==0: return false; pos=slen }
-   elif (s0&mbit)==0 { pos=_bm_skip(r,s,pos,s0) }
-  cur|=ep[((if pos==0: 1 else: 0)|(if pos==slen: 2 else: 0))*n]
+   if s0==0 { if ep[128]==0: return false; pos=slen }
+   elif (s0&mbit)==0 { pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: _bm_skip_fc(fcc,f0,f1,f2,tm,s,pos,s0) }
+  cur|=ep[((if pos==0: 1 else: 0)|(if pos==slen: 2 else: 0))<<6]
   if (cur&mbit)!=0: return true
-  if pos==slen: return false
-  hit=cur&tm[p[pos] as uint]; pos++
-  if hit==0 { cur=0; continue }
-  neb=if pos==slen: 2*n else: 0; nxt=ep[neb+ctz(hit)+1]; hit&=hit-1
-  while hit!=0 { nxt|=ep[neb+ctz(hit)+1]; hit&=hit-1 }
+  if pos>=slen: return false
+  hit=cur&tm[s[pos] as uint]; pos++; if hit==0 { cur=0; continue }
+  neb=if pos==slen: 128 else: 0; nxt=ep[neb+((ctz(hit)+1)&63)]; hit&=hit-1
+  while hit!=0 { nxt|=ep[neb+((ctz(hit)+1)&63)]; hit&=hit-1 }
   cur=nxt
  false
 
 _bm_find_full(r *Regex,s str,pos uint) ?Match:
- n=r.ops.len; slen=s.len; p=s.ptr as const *byte; tm=r.tmask.ptr; ep=r.eps.ptr; mbit=r.match_bit; ha=r.has_anchor; s0=ep[0]
+ n=r.ops.len; tm=r.tmask.as_slice(); ep=r.eps.as_slice(); ha=r.has_anchor
+ if n==0||n>64||tm.len<256||ep.len<64||(ha&&ep.len<256): return none
+ pl=if r.pfx_len<=32: r.pfx_len else: 0; pb byte[32]; if pl>=2 { for i..pl: pb[i]=r.pfx[i] }
+ pf=pb[..pl] as str; fcc=r.fc_cnt; f0=r.fc[0]; f1=r.fc[1]; f2=r.fc[2]; slen=s.len; mbit=r.match_bit; s0=ep[0]
  cs uint[64]; ns uint[64]; cur=0; found=false; bs=0; be=0
  while true:
   if !found:
    if cur==0:
-    if !ha { if (s0&mbit)==0 { pos=_bm_skip(r,s,pos,s0) } }
-    elif pos>0&&pos<slen { if s0==0 { if ep[2*n]==0: break; pos=slen } elif (s0&mbit)==0 { pos=_bm_skip(r,s,pos,s0) } }
-   eb=if ha: ((if pos==0: 1 else: 0)|(if pos==slen: 2 else: 0))*n else: 0
-   sm=ep[eb]&(~cur); while sm!=0 { b=sm&(0-sm); q=ctz(sm); cur|=b; cs[q]=pos; sm&=sm-1 }
-  if cur==0 { if found||!ha||pos==slen: break; pos++; continue }
+    if !ha { if (s0&mbit)==0 { pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: _bm_skip_fc(fcc,f0,f1,f2,tm,s,pos,s0) } }
+    elif pos>0&&pos<slen { if s0==0 { if ep.len>=256&&ep[128]==0: break; pos=slen } elif (s0&mbit)==0 { pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: _bm_skip_fc(fcc,f0,f1,f2,tm,s,pos,s0) } }
+   eb=if ha&&ep.len>=256: ((if pos==0: 1 else: 0)|(if pos==slen: 2 else: 0))<<6 else: 0
+   sm=(if eb<ep.len: ep[eb] else: 0)&(~cur); while sm!=0 { b=sm&(0-sm); q=ctz(sm)&63; cur|=b; cs[q]=pos; sm&=sm-1 }
+  if cur==0 { if found||!ha||pos>=slen: break; pos++; continue }
   if (cur&mbit)!=0 { st=cs[n-1]; if !found||st<bs||(st==bs&&pos>be) { found=true; bs=st; be=pos } }
-  if pos==slen: break
-  hit=cur&tm[p[pos] as uint]; pos++; neb=if ha&&pos==slen: 2*n else: 0; nxt=0
+  if pos>=slen: break
+  hit=cur&tm[s[pos] as uint]; pos++; neb=if ha&&ep.len>=256&&pos==slen: 128 else: 0; nxt=0
   while hit!=0:
-   pc=ctz(hit); hit&=hit-1; st=cs[pc]; em=ep[neb+pc+1]
-   while em!=0 { qb=em&(0-em); q=ctz(em); em&=em-1; if (nxt&qb)==0||st<ns[q] { nxt|=qb; ns[q]=st } }
-  tmp=nxt; while tmp!=0 { q=ctz(tmp); cs[q]=ns[q]; tmp&=tmp-1 }
+   pc=ctz(hit)&63; hit&=hit-1; st=cs[pc]; ei=neb+((pc+1)&63); em=if ei<ep.len: ep[ei] else: 0
+   while em!=0 { qb=em&(0-em); q=ctz(em)&63; em&=em-1; if (nxt&qb)==0||st<ns[q] { nxt|=qb; ns[q]=st } }
+  tmp=nxt; while tmp!=0 { q=ctz(tmp)&63; cs[q]=ns[q]; tmp&=tmp-1 }
   cur=nxt
  if found: Match{start=bs end=be} else: none
 
-_bm_find(r *Regex,s str,start_pos uint) ?Match:
- if r.pfx_exact:
-  off=str.find(s[start_pos..],r.pfx[..r.pfx_len] as str)?
-  st=start_pos+off; return Match{start=st end=st+r.pfx_len}
- ep=r.eps.ptr; s0=ep[0]; mbit=r.match_bit
- if r.has_anchor||(s0&mbit)!=0: return _bm_find_full(r,s,start_pos)
- slen=s.len; p=s.ptr as const *byte; tm=r.tmask.ptr; pos=start_pos
+_bm_find_pfx(r *Regex,s str,start_pos,pl uint) ?Match:
+ tm=r.tmask.as_slice(); ep=r.eps.as_slice(); if tm.len<256||ep.len<64||pl>32: return none
+ pb byte[32]; for i..pl { pb[i]=r.pfx[i] }; pf=pb[..pl] as str; s0=ep[0]; mbit=r.match_bit; slen=s.len; pos=start_pos
  while pos<slen:
-  pos=_bm_skip(r,s,pos,s0)
-  if pos>=slen: return none
+  off=str.find(s[pos..],pf) else return none; pos+=off; if pos>=slen: return none
   st0=pos; cur=s0; found=false; be=pos; has_alt=false; alt=0
   while pos<slen:
-   cm=tm[p[pos] as uint]
-   if !found&&!has_alt&&pos>st0&&(cm&(s0&(~cur)))!=0 { has_alt=true; alt=pos }
-   hit=cur&cm; pos++
-   if hit==0: break
-   nxt=ep[ctz(hit)+1]; hit&=hit-1
-   while hit!=0 { nxt|=ep[ctz(hit)+1]; hit&=hit-1 }
-   if (nxt&mbit)!=0 { found=true; be=pos }
-   cur=nxt
-  if found: return Match{start=st0 end=be}
+   cm=tm[s[pos] as uint]; if !has_alt&&pos>st0&&(cm&(s0&(~cur)))!=0 { has_alt=true; alt=pos }
+   hit=cur&cm; pos++; if hit==0: break
+   nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
+   cur=nxt; if (nxt&mbit)!=0 { found=true; be=pos; break }
+  if found:
+   while pos<slen { hit=cur&tm[s[pos] as uint]; pos++; if hit==0 { break }; nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }; if (nxt&mbit)!=0 { be=pos }; cur=nxt }
+   return Match{start=st0 end=be}
   if has_alt { if alt==pos-1 { pos=alt; continue }; return _bm_find_full(r,s,alt) }
  none
 
-Regex._find_caps(s str,pos,n uint,sl *uint) bool uses alloc mem:
+_bm_find(r *Regex,s str,start_pos uint) ?Match:
+ pl=if r.pfx_len<=32: r.pfx_len else: 0
+ if r.pfx_exact { off=str.find(s[start_pos..],r.pfx[..pl] as str)?; st=start_pos+off; return Match{start=st end=st+pl} }
+ tm=r.tmask.as_slice(); ep=r.eps.as_slice(); if tm.len<256||ep.len<64: return none
+ s0=ep[0]; mbit=r.match_bit
+ if r.has_anchor||(s0&mbit)!=0: return _bm_find_full(r,s,start_pos)
+ if pl>=2: return _bm_find_pfx(r,s,start_pos,pl)
+ fcc=r.fc_cnt; f0=r.fc[0]; f1=r.fc[1]; f2=r.fc[2]; slen=s.len; pos=start_pos
+ while pos<slen:
+  if fcc==4 { pos=re.scan_range(s,pos,f0,f1) } elif fcc==1 { pos=re.scan_b1(s,pos,f0) } elif fcc==2 { pos=re.scan_b2(s,pos,f0,f1) } elif fcc==3 { pos=re.scan_b3(s,pos,f0,f1,f2) } else { while pos<slen&&(tm[s[pos] as uint]&s0)==0: pos++ }
+  if pos>=slen: return none
+  st0=pos; cur=s0; found=false; be=pos; has_alt=false; alt=0
+  while pos<slen:
+   cm=tm[s[pos] as uint]; if !has_alt&&pos>st0&&(cm&(s0&(~cur)))!=0 { has_alt=true; alt=pos }
+   hit=cur&cm; pos++; if hit==0: break
+   nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
+   cur=nxt; if (nxt&mbit)!=0 { found=true; be=pos; break }
+  if found:
+   while pos<slen { hit=cur&tm[s[pos] as uint]; pos++; if hit==0 { break }; nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }; if (nxt&mbit)!=0 { be=pos }; cur=nxt }
+   return Match{start=st0 end=be}
+  if has_alt { if alt==pos-1 { pos=alt; continue }; return _bm_find_full(r,s,alt) }
+ none
+
+Regex._find_caps(s str,pos,n uint,sl []uint) bool uses alloc:
  if has_bm:
   m=_bm_find(self,s,pos) else return false
-  if n<=2 { sl[0]=m.start; sl[1]=m.end; return true }
-  return re.pike_run(&ops,&classes,s,m.start,n,sl)
- re.pike_run_pfx(&ops,&classes,s,pos,n,sl,pfx[..pfx_len] as str,fc[..if fc_cnt==4: 2 else: fc_cnt] as str,fc_cnt==4)
+  if n<=2 { if sl.len>=2 { sl[0]=m.start; sl[1]=m.end }; return true }
+  return re.pike_run(&ops,&classes,s,m.start,n,sl,true)
+ pl=if pfx_len<=32: pfx_len else: 0; fl=if fc_cnt==4: 2 elif fc_cnt<=3: fc_cnt else: 0
+ pf byte[32]; for i..pl: pf[i]=pfx[i]
+ fb byte[3]; for i..fl: fb[i]=fc[i]
+ re.pike_run_pfx(&ops,&classes,s,pos,n,sl,pf[..pl] as str,fb[..fl] as str,fc_cnt==4)
 
 /// Finds the leftmost-first match and up to 16 capture groups in linear time (PikeVM).
 Regex.captures(s str) ?Captures uses alloc:
  if ops.len==0: return none
  ng=if ngroups==0: 1 elif ngroups>re.MAX_CAPS: re.MAX_CAPS else: ngroups
  sl uint[32]
- if !trust { _find_caps(s,0,ng*2,sl.ptr) }: return none
+ if !_find_caps(s,0,ng*2,sl[..]): return none
  c=Captures{count=ng}
  for i..re.MAX_CAPS:
   if i<ng { c.starts[i]=sl[i*2]; c.ends[i]=sl[i*2+1] } else { c.starts[i]=NO_GROUP; c.ends[i]=NO_GROUP }
@@ -352,43 +364,38 @@ Regex.captures(s str) ?Captures uses alloc:
 /// Finds the first match at or after byte `pos` (preserving anchor context of full `s`).
 Regex.find_from(s str,pos uint) ?Match uses alloc:
  if ops.len==0||pos>s.len: return none
- if has_bm: return trust { _bm_find(self,s,pos) }
- sl uint[2]
- if trust { _find_caps(s,pos,2,sl.ptr) }: Match{start=sl[0] end=sl[1]} else: none
-
+ if has_bm: return _bm_find(self,s,pos)
+ sl uint[2]; if _find_caps(s,pos,2,sl[..]): Match{start=sl[0] end=sl[1]} else: none
 /// Finds the first match of `self` in `s` in linear time.
 Regex.find(s str) ?Match uses alloc: find_from(s,0)
 /// Returns true iff `self` matches anywhere in `s`.
 Regex.is_match(s str) bool uses alloc:
  if ops.len==0: return false
- if has_bm_match: return trust { _bm_is_match(self,s) }
+ if has_bm_match: return _bm_is_match(self,s)
  find_from(s,0)!=none
 /// Returns all non-overlapping matches in `s` (advances by 1 byte on zero-length matches).
 Regex.find_all(s str) vec.Vec<Match> uses alloc:
  out=vec.new<Match>(); pos=0
- while pos<=s.len:
-  m=find_from(s,pos) else break
-  out.push(m)
-  if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end
+ while pos<=s.len { m=find_from(s,pos) else break; out.push(m); if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out
 
 Regex._replace(s,rep str,all bool) str.Buf uses alloc:
- // str.replace_all reserves the entire input. Avoid that for large, shrinking replacements.
+ if ops.len==0 { b=str.buf_with_cap(s.len); b.push(s); return b }
  expand=rep.len>=2&&str.index_of_byte(rep,'$')!=none
- if all&&pfx_exact&&!expand&&(s.len<=65536||rep.len>=pfx_len):
+ if all&&pfx_exact&&!expand&&pfx_len<=32&&(s.len<=65536||rep.len>=pfx_len):
   return str.replace_all(s,pfx[..pfx_len] as str,rep)
  b=str.buf_with_cap(if s.len>65536: 256 else: s.len)
  last=0; pos=0
  if !expand&&has_bm:
   while pos<=s.len:
-   m=find_from(s,pos) else break
+   m=_bm_find(self,s,pos) else break
    if m.start>last: b.push(s[last..m.start])
    b.push(rep); last=m.end; pos=last
    if !all: break
    if m.start==last { if last==s.len: break; pos++ }
  else:
-  sl uint[32]; n=if expand: ngroups*2 else: 2
-  while pos<=s.len&&trust { _find_caps(s,pos,n,sl.ptr) }:
+  sl uint[32]; ng=if ngroups>re.MAX_CAPS: re.MAX_CAPS else: ngroups; n=if expand: ng*2 else: 2
+  while pos<=s.len&&_find_caps(s,pos,n,sl[..]):
    ms=sl[0]; if ms>last: b.push(s[last..ms])
    if expand: re.expand_rep(&b,s,rep,sl[..n]) else: b.push(rep)
    last=sl[1]; pos=last
@@ -403,10 +410,7 @@ Regex.replace_all(s,rep str) str.Buf uses alloc: _replace(s,rep,true)
 /// Splits `s` around all non-overlapping matches (advances by 1 byte on zero-length matches).
 Regex.split(s str) vec.Vec<str> uses alloc:
  out=vec.new<str>(); last=0; pos=0
- while pos<=s.len:
-  m=find_from(s,pos) else break
-  out.push(s[last..m.start]); last=m.end
-  if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end
+ while pos<=s.len { m=find_from(s,pos) else break; out.push(s[last..m.start]); last=m.end; if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out.push(s[last..]); out
 /// Escapes all regex metacharacters in `s` with a leading backslash.
 escape(s str) str.Buf uses alloc: re.escape(s)
@@ -416,11 +420,13 @@ is_match(pat,s str) bool!badregex uses alloc { r=compile(pat)?; r.is_match(s) }
 glob(pat,s str) bool: re.glob(pat,s)
 
 _bad_re(p str) bool { r=compile(p) !badregex: return true; false }
-_check_par(pat,s str):
- r=compile(pat) !_: trap()
- assert(r.has_bm); bm=r.find(s); im=r.is_match(s); sl uint[2]; pk=re.pike_run(&r.ops,&r.classes,s,0,2,sl.ptr)
- assert(im==pk); if m1=bm { assert(pk&&m1.start==sl[0]&&m1.end==sl[1]) } else: assert(!pk)
-_chk_find(pat,s str,st,en uint) { r=compile(pat) !_: { trap() }; m=r.find(s) else trap(); assert(m.start==st&&m.end==en) }
+_check_par(pat,s str) bool:
+ r=compile(pat) !_: return false
+ if !r.has_bm: return false
+ bm=r.find(s); im=r.is_match(s); sl uint[2]; pk=re.pike_run(&r.ops,&r.classes,s,0,2,sl[..])
+ if im!=pk: return false
+ if m1=bm: pk&&m1.start==sl[0]&&m1.end==sl[1] else: !pk
+_chk_find(pat,s str,st,en uint) bool { r=compile(pat) !_: return false; m=r.find(s) else return false; m.start==st&&m.end==en }
 
 test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  assert(is_match("abc","xxabcyy")?&&!is_match("abc","abx")?&&is_match("^abc$","abc")?&&is_match("\\Aabc\\z","abc")?)
@@ -433,7 +439,7 @@ test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  assert(is_match("^\\d\\D\\w\\W\\s\\S$","1a_! x")?&&!is_match("^\\D$","5")?&&!is_match("^\\W$","_")?&&!is_match("^\\S$","\t")?)
  assert(is_match("^a{3}$","aaa")?&&!is_match("^a{3}$","aa")?&&is_match("^a{2,4}$","aaa")?&&!is_match("^a{2,4}$","aaaaa")?)
  assert(is_match("^a{2,}$","aaaaa")?&&is_match("^a{0,2}$","")?&&is_match("^a{0}$","")?&&is_match("^a{0,3}?b$","aaab")?)
- _chk_find("<.*?>","<a><b>",0,3); _chk_find("a{2,4}?","aaaa",0,2); _chk_find("a+?","aaa",0,1); _chk_find("a??","aaa",0,0)
+ assert(_chk_find("<.*?>","<a><b>",0,3)&&_chk_find("a{2,4}?","aaaa",0,2)&&_chk_find("a+?","aaa",0,1)&&_chk_find("a??","aaa",0,0))
  r0g=compile("(a){0}(b)")?; c0=r0g.captures("b") else trap(); assert(c0.count==3&&(c0.get(1,"b") ?? "!")=="!"&&(c0.get(2,"b") ?? "")=="b")
  rc=compile("(?:id:)?(\\w+)=(\\d+)")?
  cp=rc.captures("  id:foo=42 ") else trap(); assert(cp.count==3&&(cp.get(0,"  id:foo=42 ") ?? "")=="id:foo=42"&&(cp.get(1,"  id:foo=42 ") ?? "")=="foo"&&(cp.get(2,"  id:foo=42 ") ?? "")=="42")
@@ -445,53 +451,39 @@ test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  rzm=compile("(?m)^")?; rzmr=rzm.replace_all("a\nb",">"); assert(rzmr.as_str()==">a\n>b")
  rs=compile(",")?; sp=rs.split("a,,b"); assert(sp.len==3&&sp[0]=="a"&&sp[1]==""&&sp[2]=="b")
  esc=escape("a.b[0]+(c)?"); assert(esc.as_str()=="a\\.b\\[0\\]\\+\\(c\\)\\?")
- _check_par("",""); _check_par("^$",""); _check_par("^foo$","foo"); _check_par("(a*)*b","aaaaab")
- _check_par("a*","aaab"); _check_par("(?i)abc","xAbCy"); _check_par("$","ab")
+ assert(_check_par("","")&&_check_par("^$","")&&_check_par("^foo$","foo")&&_check_par("(a*)*b","aaaaab"))
+ assert(_check_par("a*","aaab")&&_check_par("(?i)abc","xAbCy")&&_check_par("$","ab"))
  assert(is_match("^a?b?$","")?&&is_match("^a?b?$","a")?&&is_match("^a?b?$","b")?&&is_match("^a?b?$","ab")?&&!is_match("^a?b?$","ba")?)
  assert(is_match("^(a|b?)$","")?&&is_match("^(a|b?)$","a")?&&is_match("^(a|b?)$","b")?&&is_match("^(x|(?:a|b))$","b")?)
  assert(is_match("^a*b*$","bb")?&&is_match("^a+b*$","a")?&&is_match("^a+b*$","abb")?&&is_match("^(a|b{0,2})$","")?&&is_match("^(a|b{0,2})$","bb")?)
  assert(is_match("(^|,)foo(,|$)","x,foo,y")?&&is_match("(^|,)foo(,|$)","foo")?)
- rlf=compile("a|ab")?; assert(!rlf.has_bm)
- mlf=rlf.find("ab") else trap(); assert(mlf.start==0&&mlf.end==1)
- mfa=rlf.find_all("ab"); msp=rlf.split("ab"); mra=rlf.replace_all("ab","X")
- assert(mfa.len==1&&mfa[0].start==0&&mfa[0].end==1&&msp.len==2&&msp[0]==""&&msp[1]=="b"&&mra.as_str()=="Xb")
- clf=rlf.captures("ab") else trap(); assert((clf.get(0,"ab") ?? "")=="a")
+ rlf=compile("a|ab")?; mlf=rlf.find("ab") else trap(); mfa=rlf.find_all("ab"); msp=rlf.split("ab"); mra=rlf.replace_all("ab","X"); clf=rlf.captures("ab") else trap()
+ assert(!rlf.has_bm&&mlf.start==0&&mlf.end==1&&mfa.len==1&&mfa[0].start==0&&mfa[0].end==1&&msp.len==2&&msp[0]==""&&msp[1]=="b"&&mra.as_str()=="Xb"&&(clf.get(0,"ab") ?? "")=="a")
  r70=compile("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
  assert(!r70.has_bm&&r70.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
- // ReDoS immunity: (a+)+b, a?^25 a^25, and a{0,25}a{25} vs a^25 (linear time PikeVM).
- redos=compile("(a+)+b")?; assert(!redos.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
- if _=redos.captures("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"): assert(false)
- r25=compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaaaaaaa")?
- assert(r25.is_match("aaaaaaaaaaaaaaaaaaaaaaaaa")&&!r25.is_match("aaaaaaaaaaaaaaaaaaaaaaaa"))
- assert(is_match("a{0,25}a{25}","aaaaaaaaaaaaaaaaaaaaaaaaa")?&&!is_match("a{0,25}a{25}","aaaaaaaaaaaaaaaaaaaaaaaa")?)
- for bad in ["[","(",")","*","*a","[abc","[z-a]","[]","[^]","a\\","\\","a**","a{999999}","a{5,2}","a{}","{2}","(?x)a","(?)","(?-)","(?i-)","(?--i)","(?-:a)","[0-\\d]","[a-\\w]","[\\d-9]","[\\s-z]"]:
-  assert(_bad_re(bad))
- assert(is_match("(?i)foo|bar","BAR")?&&is_match("(?i)foo|bar","FOO")?&&is_match("((?i)foo|bar)c","BARc")?&&!is_match("((?i)foo|bar)c","BARC")?)
- assert(is_match("^[\\d-]+$","1-2")?&&is_match("^[-\\d]+$","-9")?)
- rsp0=compile("")?; sp0=rsp0.split("ab"); assert(sp0.len==4&&sp0[0]==""&&sp0[1]=="a"&&sp0[2]=="b"&&sp0[3]=="")
- rsp1=compile("a*")?; sp1=rsp1.split("b"); assert(sp1.len==3&&sp1[0]==""&&sp1[1]=="b"&&sp1[2]=="")
- rsp2=compile("$")?; sp2=rsp2.split("ab"); assert(sp2.len==2&&sp2[0]=="ab"&&sp2[1]=="")
- _check_par("NEEDLE_[0-9]+","xxxxNEEDLE_xNEEDLE_42zz"); _check_par("aba[0-9]+","abababa9")
- _check_par("(?i)hello","0123456789HeLLo!"); _check_par("exact_lit","01234567exact_lit9")
- ralt=compile("FATAL_\\d+|ERROR_\\d+|WARN_\\d+")?; assert(!ralt.has_bm&&ralt.has_bm_match&&ralt.fc_cnt==3&&ralt.is_match("0123456789WARN_7")&&!ralt.is_match("0123456789INFO_7"))
- rpfx=compile("KEY_(\\w+)")?; cp2=rpfx.captures("0123456789KEY_! KEY_ok") else trap(); assert((cp2.get(1,"0123456789KEY_! KEY_ok") ?? "")=="ok")
- r16=compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)")?; c16=r16.captures("xxabcdefghijklmno") else trap(); assert(c16.count==16&&(c16.get(15,"xxabcdefghijklmno") ?? "")=="o")
- ma=ralt.find("FATAL_x....WARN_3") else trap(); assert(ma.start==11&&ma.end==17)
+ redos=compile("(a+)+b")?; redos2=compile("(a*)*b")?; r25=compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaaaaaaa")?
+ assert(!redos.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")&&redos.captures("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")==none&&!redos2.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+ assert(r25.is_match("aaaaaaaaaaaaaaaaaaaaaaaaa")&&!r25.is_match("aaaaaaaaaaaaaaaaaaaaaaaa")&&is_match("a{0,25}a{25}","aaaaaaaaaaaaaaaaaaaaaaaaa")?&&!is_match("a{0,25}a{25}","aaaaaaaaaaaaaaaaaaaaaaaa")?)
+ for bad in ["[","(",")","*","*a","[abc","[z-a]","[]","[^]","a\\","\\","a**","a++","a*?+","a{0,5}??","a{999999999}","a{5,2}","a{}","{2}","(?x)a","(?)","(?-)","(?i-)","(?--i)","(?-:a)","[0-\\d]","[a-\\w]","[\\d-9]","[\\s-z]"]: assert(_bad_re(bad))
+ re_ea=compile("a||b")?; rea_r=re_ea.replace_all("xb","Z"); assert(_chk_find("a||b","b",0,0)&&_chk_find("a||b","ab",0,1)&&rea_r.as_str()=="ZxZbZ")
+ rnul=compile("a\x00b")?; rnulc=compile("[\x00-\x05]+")?; assert(rnul.is_match("xxa\x00byy")&&!rnul.is_match("xxa\x01byy")&&_chk_find("[\x00-\x05]+","zzzzzzzz\x00\x03z",8,10))
+ rz0=Regex{}; rz0r=rz0.replace_all("abc","$0"); assert(!rz0.is_match("a")&&rz0.find("a")==none&&rz0.captures("a")==none&&rz0r.as_str()=="abc")
+ assert(is_match("(?i)foo|bar","BAR")?&&is_match("(?i)foo|bar","FOO")?&&is_match("((?i)foo|bar)c","BARc")?&&!is_match("((?i)foo|bar)c","BARC")?&&is_match("^[\\d-]+$","1-2")?&&is_match("^[-\\d]+$","-9")?)
+ rsp0=compile("")?; sp0=rsp0.split("ab"); rsp1=compile("a*")?; sp1=rsp1.split("b"); rsp2=compile("$")?; sp2=rsp2.split("ab")
+ assert(sp0.len==4&&sp0[0]==""&&sp0[1]=="a"&&sp0[2]=="b"&&sp0[3]==""&&sp1.len==3&&sp1[0]==""&&sp1[1]=="b"&&sp1[2]==""&&sp2.len==2&&sp2[0]=="ab"&&sp2[1]=="")
+ assert(_check_par("NEEDLE_[0-9]+","xxxxNEEDLE_xNEEDLE_42zz")&&_check_par("aba[0-9]+","abababa9")&&_check_par("(?i)hello","0123456789HeLLo!")&&_check_par("exact_lit","01234567exact_lit9"))
+ ralt=compile("FATAL_\\d+|ERROR_\\d+|WARN_\\d+")?; ma=ralt.find("FATAL_x....WARN_3") else trap()
+ assert(!ralt.has_bm&&ralt.has_bm_match&&ralt.fc_cnt==3&&ralt.is_match("0123456789WARN_7")&&!ralt.is_match("0123456789INFO_7")&&ma.start==11&&ma.end==17)
+ rpfx=compile("KEY_(\\w+)")?; cp2=rpfx.captures("0123456789KEY_! KEY_ok") else trap(); r16=compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)")?; c16=r16.captures("xxabcdefghijklmno") else trap()
+ assert((cp2.get(1,"0123456789KEY_! KEY_ok") ?? "")=="ok"&&c16.count==16&&(c16.get(15,"xxabcdefghijklmno") ?? "")=="o")
  lit=compile("(ab)")?; changed=lit.replace_all("ababa","X"); assert(changed.as_str()=="XXa")
- _chk_find("a?(ab)?","ab",0,1); _chk_find("za?(ab)?","zab",0,2); _chk_find("a+(ab)?","aaab",0,3); _chk_find("^a?(ab)?","ab",0,1)
- _chk_find("a?(^a*)?","aaa",0,1); _check_par("(a+)+a","aaa"); _check_par("a?b(ca)?","abca"); _check_par("(?:ab)+a?","aba")
- pick=compile("za?(ab)?")?; pm=pick.find_all("zab-zab"); ps=pick.split("zab-zab")
- assert(pm.len==2&&pm[1].start==4&&pm[1].end==6&&ps.len==3&&ps[1]=="b-")
- cp3=pick.captures("zab") else trap(); assert(cp3.ends[0]==2&&cp3.starts[1]==NO_GROUP)
- pr=pick.replace_all("zab-zab","X"); assert(pr.as_str()=="Xb-Xb")
- // SWAR ASCII range skip (fc_cnt==4): high-bit bytes, boundary bytes lo-1/lo/hi/hi+1, and long non-$ replace.
- rrng=compile("[0-9]+")?; assert(rrng.fc_cnt==4&&rrng.fc[0]=='0'&&rrng.fc[1]=='9')
- _check_par("[0-9]+","......../\x80\xff:0123"); _check_par("[A-Z][a-z]+","........@\x80\xfe[Abc")
- rlong=rrng.replace_all("9","LONG_REPLACEMENT"); assert(rlong.as_str()=="LONG_REPLACEMENT")
- // Anchored bailout (^...), ^foo|$ jump, $ SWAR skip, anchor-alt parity, bm-prefiltered captures, compile-bomb & depth limits.
- _check_par("^NEEDLE_[0-9]+","xxxxNEEDLE_1"); _check_par("[0-9]+$","xxxx1234yyyy56"); _check_par("[0-9]+$","xxxx1234yyyy")
- _chk_find("^foo|$","bar",3,3); _chk_find("^a|b$","a",0,1); _chk_find("^a|b$","xxb",2,3); _chk_find("b|$","xx",2,2)
- rcp=compile("(a*)(a)")?; cpa=rcp.captures("xxaaa") else trap(); assert((cpa.get(1,"xxaaa") ?? "")=="aa"&&(cpa.get(2,"xxaaa") ?? "")=="a")
- rb=compile("^abc")?; assert(rb.find_from("xabc",1)==none); assert(_bad_re("((a{10}){10}){50}"))
- deep=str.repeat("(",35); deep.push("a"); deep.push_buf(&str.repeat(")",35)); assert(_bad_re(deep.as_str()))
+ assert(_chk_find("a?(ab)?","ab",0,1)&&_chk_find("za?(ab)?","zab",0,2)&&_chk_find("a+(ab)?","aaab",0,3)&&_chk_find("^a?(ab)?","ab",0,1)&&_chk_find("a?(^a*)?","aaa",0,1)&&_check_par("(a+)+a","aaa")&&_check_par("a?b(ca)?","abca")&&_check_par("(?:ab)+a?","aba"))
+ pick=compile("za?(ab)?")?; pm=pick.find_all("zab-zab"); ps=pick.split("zab-zab"); cp3=pick.captures("zab") else trap(); pr=pick.replace_all("zab-zab","X")
+ assert(pm.len==2&&pm[1].start==4&&pm[1].end==6&&ps.len==3&&ps[1]=="b-"&&cp3.ends[0]==2&&cp3.starts[1]==NO_GROUP&&pr.as_str()=="Xb-Xb")
+ rrng=compile("[0-9]+")?; rlong=rrng.replace_all("9","LONG_REPLACEMENT")
+ assert(rrng.fc_cnt==4&&rrng.fc[0]=='0'&&rrng.fc[1]=='9'&&_check_par("[0-9]+","......../\x80\xff:0123")&&_check_par("[A-Z][a-z]+","........@\x80\xfe[Abc")&&rlong.as_str()=="LONG_REPLACEMENT")
+ assert(_check_par("^NEEDLE_[0-9]+","xxxxNEEDLE_1")&&_check_par("[0-9]+$","xxxx1234yyyy56")&&_check_par("[0-9]+$","xxxx1234yyyy"))
+ assert(_chk_find("^foo|$","bar",3,3)&&_chk_find("^a|b$","a",0,1)&&_chk_find("^a|b$","xxb",2,3)&&_chk_find("b|$","xx",2,2))
+ rcp=compile("(a*)(a)")?; cpa=rcp.captures("xxaaa") else trap(); rb=compile("^abc")?; deep=str.repeat("(",35); deep.push("a"); deep.push_buf(&str.repeat(")",35))
+ assert((cpa.get(1,"xxaaa") ?? "")=="aa"&&(cpa.get(2,"xxaaa") ?? "")=="a"&&rb.find_from("xabc",1)==none&&_bad_re("((a{10}){10}){50}")&&_bad_re(deep.as_str()))
  assert(glob("*","*x")&&glob("a*b","a*xxb")&&glob("*.qq","main.qq")&&glob("a?c*e","abcxxe")&&!glob("a?c","ac"))

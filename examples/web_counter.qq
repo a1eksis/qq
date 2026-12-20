@@ -2,18 +2,15 @@
 /// Uses `std/web` with zero `uses mem`: DOM creation, styling, `on_click` callbacks, and Canvas2D progress bar.
 
 import std/web
-import std/str
 
-const SLOT_COUNT word = 0
-const SLOT_CTX word = 1
+struct App: count int, ctx web.Ctx2d
 
-render() uses io alloc:
- n = web.slot_get(SLOT_COUNT)
- use sb = str.buf_with_cap(32)
- sb.push("Count: "); sb.push_i64(n)
+render(app App) uses io alloc:
+ n = app.count
+ sb = f"Count: {n}"
  s = sb.as_str()
  web.set_text(web.by_id("count"), s)
- ctx = web.slot_ctx(SLOT_CTX)
+ ctx = app.ctx
  web.clear_rect(ctx, 0.0, 0.0, 240.0, 28.0)
  web.fill_rect(ctx, 0.0, 0.0, 240.0, 28.0, web.rgb(26, 31, 43))
  clamped int = if n < 0: 0 elif n > 10: 10 else: n
@@ -22,45 +19,42 @@ render() uses io alloc:
  web.fill_text(ctx, s, 8.0, 19.0, web.rgb(238, 242, 249))
  web.log(s)
 
-on_inc() uses io alloc { web.slot_set(SLOT_COUNT, web.slot_get(SLOT_COUNT) + 1); render() }
-on_dec() uses io alloc { web.slot_set(SLOT_COUNT, web.slot_get(SLOT_COUNT) - 1); render() }
-on_reset() uses io alloc { web.slot_set(SLOT_COUNT, 0); render() }
+change(delta int) uses io alloc:
+ app = web.load<App>() else { return }
+ if delta == 0: app.count = 0 else: app.count += delta
+ assert(web.save(&app))
+ render(app)
+
+on_inc() uses io alloc: change(1)
+on_dec() uses io alloc: change(-1)
+on_reset() uses io alloc: change(0)
 
 mk_btn(parent web.El, id, label str, cb fn()) web.El uses io:
- b = web.el("button")
- web.set_attr(b, "id", id)
- web.set_text(b, label)
+ b = web.button(parent, id, label, cb)
  web.set_style(b, "margin-right", "8px")
  web.set_style(b, "padding", "8px 14px")
- web.on_click(b, cb)
- web.append(parent, b)
  b
 
+_click(b web.El, want int) uses io:
+ web.dispatch_click(b)
+ app = web.load<App>() else { assert(false); return }
+ assert(app.count == want)
+
 main() uses io alloc:
- root = web.body()
- card = web.el("main")
+ card = web.node(web.body(), "main")
  web.set_style(card, "max-width", "320px")
  web.set_style(card, "margin", "40px auto")
  web.set_style(card, "padding", "16px")
- h = web.el("h1")
- web.set_attr(h, "id", "count")
- web.append(card, h)
- row = web.el("div")
+ _ = web.node(card, "h1", "count")
+ row = web.node(card, "div")
  web.set_style(row, "margin", "12px 0")
  b_inc = mk_btn(row, "inc", "+1", on_inc)
  b_dec = mk_btn(row, "dec", "-1", on_dec)
  b_rst = mk_btn(row, "reset", "Reset", on_reset)
- web.append(card, row)
- cv = web.el("canvas")
- web.set_attr(cv, "id", "bar")
- web.append(card, cv)
- web.append(root, card)
- ctx = web.canvas_ctx(cv, 240, 28)
- web.slot_set_ctx(SLOT_CTX, ctx)
- web.slot_set(SLOT_COUNT, 0)
- render()
- web.dispatch_click(b_inc); assert(web.slot_get(SLOT_COUNT) == 1)
- web.dispatch_click(b_inc); assert(web.slot_get(SLOT_COUNT) == 2)
- web.dispatch_click(b_dec); assert(web.slot_get(SLOT_COUNT) == 1)
- web.dispatch_click(b_rst); assert(web.slot_get(SLOT_COUNT) == 0)
+ cv = web.node(card, "canvas", "bar")
+ app = App{ctx = web.canvas_ctx(cv, 240, 28)}
+ assert(web.save(&app))
+ render(app)
+ _click(b_inc, 1); _click(b_inc, 2)
+ _click(b_dec, 1); _click(b_rst, 0)
  web.log("WEB_COUNTER_OK")

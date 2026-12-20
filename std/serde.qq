@@ -1,0 +1,464 @@
+/// Zero-boilerplate compile-time reflection JSON (RFC 8259) and compact
+/// little-endian binary codec (`to_json`, `to_json_buf`, `from_json`,
+/// `from_json_into`, `from_json_partial`, `to_bin`, `to_bin_buf`, `from_bin`,
+/// `from_bin_into`, and structural `eq`).
+///
+/// Supports structs (incl. nested structs and owning `str.Buf` with full
+/// RFC 8259 escape/surrogate decoding), tuples, fixed arrays `E[N]`,
+/// non-owning optionals `?U`, `str` (zero-copy unescaped JSON slices; use
+/// `str.Buf` when JSON escapes may appear), `bool`, all signed/unsigned
+/// integer widths (`i8`..`int`, `byte`..`uint`), and `f32`/`f64`.
+/// Zero `trust`, zero `uses mem`.
+
+import std/str
+import std/json
+import std/math
+
+type SerdeErr = badjson | badtype | badnum | overflow | missing | trailing | badbin | eof | baddepth
+
+const _MAX_DEPTH uint = 64; const _U64_MAX uint = 0xffff_ffff_ffff_ffff
+const _I8_MIN int = -128; const _I8_MAX int = 127
+const _I16_MIN int = -32768; const _I16_MAX int = 32767
+const _I32_MIN int = -2147483648; const _I32_MAX int = 2147483647
+
+struct _JCur: pos, depth uint
+
+_skip_ws(src str, c *_JCur):
+ p = c.pos; n = src.len
+ if p < n && src[p] <= 0x20:
+  while p < n && src[p] in ' ', '\n', '\r', '\t': p++
+  c.pos = p
+
+_peek(src str, c *_JCur) ?byte { _skip_ws(src, c); if c.pos < src.len: src[c.pos] else: none }
+_is_val_start(ch byte) bool: ch in '"', '{', '[', 't', 'f', 'n', '-' || ('0' <= ch && ch <= '9')
+
+_expect_ch(src str, c *_JCur, want byte) !SerdeErr:
+ ch = _peek(src, c) else badjson
+ if ch == want: return
+ if _is_val_start(ch): fail badtype else: fail badjson
+
+_scan_int_prefix(s str, signed bool) uint:
+ i uint = 0; n = s.len
+ if signed && i < n && s[i] == '-': i++
+ if i >= n: return 0
+ ch = s[i]
+ if ch == '0':
+  i++
+  if i < n && '0' <= s[i] && s[i] <= '9': return 0
+ elif '1' <= ch && ch <= '9':
+  i++
+  while i < n && '0' <= s[i] && s[i] <= '9': i++
+ else: return 0
+ i
+
+_is_valid_int_tok(s str, signed bool) bool:
+ i = _scan_int_prefix(s, signed)
+ i > 0 && !(i < s.len && s[i] in '.', 'e', 'E')
+
+_is_valid_num_tok(s str) bool:
+ i = _scan_int_prefix(s, true); n = s.len
+ if i == 0: return false
+ if i < n && s[i] == '.':
+  i++; if i >= n || s[i] < '0' || s[i] > '9': return false
+  while i < n && '0' <= s[i] && s[i] <= '9': i++
+ if i < n && s[i] in 'e', 'E':
+  i++; if i < n && s[i] in '+', '-': i++
+  if i >= n || s[i] < '0' || s[i] > '9': return false
+  while i < n && '0' <= s[i] && s[i] <= '9': i++
+ true
+
+_skip_leaf(src str, c *_JCur) !SerdeErr:
+ p0 = c.pos; if p0 >= src.len: fail badjson
+ pr = json.parser(src[p0..])
+ if !pr.skip_val() || pr.pos > src.len - p0: fail badjson
+ c.pos = p0 + pr.pos
+
+_skip_val(src str, c *_JCur) !SerdeErr:
+ ch = _peek(src, c) else badjson
+ if ch == '{':
+  if c.depth >= _MAX_DEPTH: fail baddepth
+  c.pos++; c.depth++
+  if (_peek(src, c) else badjson) == '}' { c.pos++; c.depth--; return }
+  while true:
+   if (_peek(src, c) else badjson) != '"': fail badjson
+   _skip_leaf(src, c)?
+   if (_peek(src, c) else badjson) != ':': fail badjson
+   c.pos++
+   _skip_val(src, c)?
+   sep = _peek(src, c) else badjson
+   if sep == '}' { c.pos++; c.depth--; return }
+   if sep != ',': fail badjson
+   c.pos++
+ elif ch == '[':
+  if c.depth >= _MAX_DEPTH: fail baddepth
+  c.pos++; c.depth++
+  if (_peek(src, c) else badjson) == ']' { c.pos++; c.depth--; return }
+  while true:
+   _skip_val(src, c)?
+   sep = _peek(src, c) else badjson
+   if sep == ']' { c.pos++; c.depth--; return }
+   if sep != ',': fail badjson
+   c.pos++
+ else: _skip_leaf(src, c)?
+
+_parse_raw_str(src str, c *_JCur) str!SerdeErr:
+ _expect_ch(src, c, '"')?; p0 = c.pos; if p0 >= src.len: fail badjson
+ pr = json.parser(src[p0..]); _ = pr.parse_raw_str() else badjson
+ n = pr.pos; if n < 2 || n > src.len - p0: fail badjson
+ c.pos = p0 + n; src[p0 + 1..p0 + n - 1]
+
+_parse_buf_str(src str, c *_JCur, dst *str.Buf) !SerdeErr uses alloc:
+ _expect_ch(src, c, '"')?; p0 = c.pos; if p0 >= src.len: fail badjson
+ pr = json.parser(src[p0..]); dst.clear()
+ if !pr.parse_str(dst) || pr.pos > src.len - p0: fail badjson
+ c.pos = p0 + pr.pos
+
+_parse_bool(src str, c *_JCur) bool!SerdeErr:
+ ch = _peek(src, c) else badjson
+ if ch != 't' && ch != 'f' { if _is_val_start(ch): fail badtype else: fail badjson }
+ p0 = c.pos; if p0 >= src.len: fail badjson
+ pr = json.parser(src[p0..]); b = pr.parse_bool() else badjson
+ if pr.pos > src.len - p0: fail badjson
+ c.pos = p0 + pr.pos; b
+
+_parse_null(src str, c *_JCur) !SerdeErr:
+ _expect_ch(src, c, 'n')?; p0 = c.pos; if p0 >= src.len: fail badjson
+ pr = json.parser(src[p0..])
+ if !pr.parse_null() || pr.pos > src.len - p0: fail badjson
+ c.pos = p0 + pr.pos
+
+_parse_i64(src str, c *_JCur) int!SerdeErr:
+ ch = _peek(src, c) else badjson
+ if ch != '-' && (ch < '0' || ch > '9') { if _is_val_start(ch): fail badtype else: fail badjson }
+ p0 = c.pos; if p0 >= src.len: fail badjson
+ rest = src[p0..]; pr = json.parser(rest)
+ if iv = pr.parse_i64() { if pr.pos > src.len - p0: fail badjson; c.pos = p0 + pr.pos; return iv }
+ if _is_valid_int_tok(rest, true): fail overflow else: fail badnum
+
+_parse_u64(src str, c *_JCur) uint!SerdeErr:
+ ch = _peek(src, c) else badjson
+ if ch == '-': fail badnum
+ if ch < '0' || ch > '9' { if _is_val_start(ch): fail badtype else: fail badjson }
+ p0 = c.pos; if p0 >= src.len: fail badjson
+ rest = src[p0..]; pr = json.parser(rest)
+ if uv = pr.parse_u64() { if pr.pos > src.len - p0: fail badjson; c.pos = p0 + pr.pos; return uv }
+ if _is_valid_int_tok(rest, false): fail overflow else: fail badnum
+
+_parse_f64(src str, c *_JCur) f64!SerdeErr:
+ ch = _peek(src, c) else badjson
+ if ch != '-' && (ch < '0' || ch > '9') { if _is_val_start(ch): fail badtype else: fail badjson }
+ p0 = c.pos; if p0 >= src.len: fail badjson
+ rest = src[p0..]; pr = json.parser(rest)
+ if fv = pr.parse_f64() { if pr.pos > src.len - p0: fail badjson; c.pos = p0 + pr.pos; return fv }
+ if _is_valid_num_tok(rest): fail overflow else: fail badnum
+
+_f32_to_bits(v f32) uint:
+ b = math.f64_bits(v as f64)
+ sign = (b >> 32) & 0x8000_0000; exp64 = (b >> 52) & 0x7ff; mant64 = b & 0x000f_ffff_ffff_ffff
+ if exp64 == 0: return sign
+ if exp64 == 0x7ff:
+  return if mant64 == 0: sign | 0x7f80_0000 else: sign | 0x7fc0_0000 | ((mant64 >> 29) & 0x007f_ffff)
+ if exp64 >= 897:
+  return if exp64 > 1150: sign | 0x7f80_0000 else: sign | ((exp64 - 896) << 23) | (mant64 >> 29)
+ if exp64 < 874: return sign
+ sign | (((1 << 52) | mant64) >> (926 - exp64))
+
+_f32_from_bits(u uint) f32:
+ u32 = u & 0xffff_ffff; sign = (u32 & 0x8000_0000) << 32; exp32 = (u32 >> 23) & 0xff; mant32 = u32 & 0x007f_ffff
+ if exp32 == 0:
+  if mant32 == 0: return math.f64_from_bits(sign) as f32
+  v = (mant32 as f64) * math.f64_from_bits(874 << 52)
+  return (if sign != 0: -v else: v) as f32
+ if exp32 == 0xff: return math.f64_from_bits(sign | 0x7ff0_0000_0000_0000 | (mant32 << 29)) as f32
+ math.f64_from_bits(sign | ((exp32 + 896) << 52) | (mant32 << 29)) as f32
+
+_bin_put_u16(out *str.Buf, v uint) uses alloc { b byte[2] = [v as byte, (v >> 8) as byte]; out.push(b[..] as str) }
+_bin_put_u32(out *str.Buf, v uint) uses alloc { b byte[4] = [v as byte, (v >> 8) as byte, (v >> 16) as byte, (v >> 24) as byte]; out.push(b[..] as str) }
+_bin_put_u64(out *str.Buf, v uint) uses alloc { b byte[8] = [v as byte, (v >> 8) as byte, (v >> 16) as byte, (v >> 24) as byte, (v >> 32) as byte, (v >> 40) as byte, (v >> 48) as byte, (v >> 56) as byte]; out.push(b[..] as str) }
+_bin_put_str(out *str.Buf, s str) uses alloc { _bin_put_u32(out, s.len); out.push(s) }
+
+_bin_get_u8(data []byte, pos *uint) uint!SerdeErr:
+ p = *pos; if p >= data.len: fail eof
+ *pos = p + 1; data[p] as uint
+
+_bin_get_u16(data []byte, pos *uint) uint!SerdeErr:
+ p = *pos; if p > data.len || data.len - p < 2: fail eof
+ *pos = p + 2; (data[p] as uint) | ((data[p + 1] as uint) << 8)
+
+_bin_get_u32(data []byte, pos *uint) uint!SerdeErr:
+ p = *pos; if p > data.len || data.len - p < 4: fail eof
+ *pos = p + 4; (data[p] as uint) | ((data[p + 1] as uint) << 8) | ((data[p + 2] as uint) << 16) | ((data[p + 3] as uint) << 24)
+
+_bin_get_u64(data []byte, pos *uint) uint!SerdeErr:
+ p = *pos; if p > data.len || data.len - p < 8: fail eof
+ *pos = p + 8
+ lo = (data[p] as uint) | ((data[p + 1] as uint) << 8) | ((data[p + 2] as uint) << 16) | ((data[p + 3] as uint) << 24)
+ hi = (data[p + 4] as uint) | ((data[p + 5] as uint) << 8) | ((data[p + 6] as uint) << 16) | ((data[p + 7] as uint) << 24)
+ lo | (hi << 32)
+
+_bin_get_str(data []byte, pos *uint) str!SerdeErr:
+ n = _bin_get_u32(data, pos)?; p = *pos
+ if p > data.len || data.len - p < n: fail eof
+ *pos = p + n; s = data[p..p + n] as str
+ if !str.is_utf8(s): fail badbin
+ s
+
+/// Appends RFC 8259 JSON encoding of `*v` to `out` using compile-time reflection.
+to_json<T>(v const *T, out *str.Buf) uses alloc:
+ if T.kind == "struct" && T.name == "Buf" && T.has_close: json.push_str(out, v.as_str())
+ elif T.kind == "struct":
+  out.push_byte('{')
+  for i, f in T.fields { if i > 0: out.push_byte(','); json.push_str(out, f.name); out.push_byte(':'); to_json<f.type>(f.ptr(v), out) }
+  out.push_byte('}')
+ elif T.kind == "tuple":
+  out.push_byte('[')
+  for i, f in T.fields { if i > 0: out.push_byte(','); to_json<f.type>(f.ptr(v), out) }
+  out.push_byte(']')
+ elif T.kind == "array":
+  out.push_byte('[')
+  for i..(*v).len { if i > 0: out.push_byte(','); to_json(&(*v)[i], out) }
+  out.push_byte(']')
+ elif T.kind == "opt":
+  if !T.has_close { if x = *v: to_json(&x, out) else: out.push("null") } else: out.push("null")
+ elif T.kind == "str": json.push_str(out, *v)
+ elif T.kind == "bool": out.push_bool(*v)
+ elif T.kind == "int": out.push_i64(*v as int)
+ elif T.kind == "uint": out.push_u64(*v as uint)
+ elif T.kind == "float" { if !json.push_f64(out, *v as f64): out.push("null") }
+ else: out.push("null")
+
+/// Encodes `*v` as RFC 8259 JSON into a new owning `str.Buf`.
+to_json_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(128); to_json<T>(v, &out); out }
+
+_from_json_opt<U>(src str, c *_JCur, dst *?U, strict bool) !SerdeErr uses alloc:
+ if (_peek(src, c) else badjson) == 'n' { _parse_null(src, c)?; *dst = none; return }
+ x U; _from_json_val<U>(src, c, &x, strict)?; *dst = x
+
+_from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
+ if T.kind == "struct" && T.name == "Buf" && T.has_close: _parse_buf_str(src, c, dst)?
+ elif T.kind == "struct":
+  if c.depth >= _MAX_DEPTH: fail baddepth
+  _expect_ch(src, c, '{')?; c.pos++; c.depth++
+  seen uint = 0
+  if (_peek(src, c) else badjson) == '}': c.pos++
+  else:
+   while true:
+    if (_peek(src, c) else badjson) != '"': fail badjson
+    p0 = c.pos; if p0 >= src.len: fail badjson
+    pr = json.parser(src[p0..]); kbuf = str.buf_new(); key = ""
+    if _ = pr.parse_raw_str():
+     kn = pr.pos; if kn < 2 || kn > src.len - p0: fail badjson
+     c.pos = p0 + kn; key = src[p0 + 1..p0 + kn - 1]
+    else:
+     if !pr.parse_str(&kbuf) || pr.pos > src.len - p0: fail badjson
+     c.pos = p0 + pr.pos; key = kbuf.as_str()
+    if (_peek(src, c) else badjson) != ':': fail badjson
+    c.pos++
+    matched = false
+    for i, f in T.fields:
+     if key == f.name:
+      _from_json_val<f.type>(src, c, f.ptr(dst), strict)?
+      if i < 64: seen |= (1 << i)
+      matched = true; break
+    if !matched: _skip_val(src, c)?
+    sep = _peek(src, c) else badjson
+    if sep == '}' { c.pos++; break }
+    if sep != ',': fail badjson
+    c.pos++
+  c.depth--
+  if strict && T.field_count > 0:
+   if T.field_count < 64 { if seen != ((1 << T.field_count) - 1): fail missing }
+   elif T.field_count == 64 { if seen != _U64_MAX: fail missing }
+ elif T.kind == "tuple":
+  if c.depth >= _MAX_DEPTH: fail baddepth
+  _expect_ch(src, c, '[')?; c.pos++; c.depth++
+  for i, f in T.fields:
+   if i > 0 { sep = _peek(src, c) else badjson; if sep == ']': fail missing; if sep != ',': fail badjson; c.pos++ }
+   elif (_peek(src, c) else badjson) == ']': fail missing
+   _from_json_val<f.type>(src, c, f.ptr(dst), strict)?
+  if (_peek(src, c) else badjson) != ']': fail badjson
+  c.pos++; c.depth--
+ elif T.kind == "array":
+  if c.depth >= _MAX_DEPTH: fail baddepth
+  _expect_ch(src, c, '[')?; c.pos++; c.depth++
+  for i..(*dst).len:
+   if i > 0 { sep = _peek(src, c) else badjson; if sep == ']': fail missing; if sep != ',': fail badjson; c.pos++ }
+   elif (_peek(src, c) else badjson) == ']': fail missing
+   _from_json_val(src, c, &(*dst)[i], strict)?
+  if (_peek(src, c) else badjson) != ']': fail badjson
+  c.pos++; c.depth--
+ elif T.kind == "opt":
+  if !T.has_close: _from_json_opt(src, c, dst, strict)? else: fail badtype
+ elif T.kind == "str": *dst = _parse_raw_str(src, c)?
+ elif T.kind == "bool": *dst = _parse_bool(src, c)?
+ elif T.kind == "int":
+  iv = _parse_i64(src, c)?
+  if T.size == 1 { if iv < _I8_MIN || iv > _I8_MAX: fail overflow }
+  elif T.size == 2 { if iv < _I16_MIN || iv > _I16_MAX: fail overflow }
+  elif T.size == 4 { if iv < _I32_MIN || iv > _I32_MAX: fail overflow }
+  *dst = iv as T
+ elif T.kind == "uint":
+  uv = _parse_u64(src, c)?
+  if T.size == 1 { if uv > 255: fail overflow }
+  elif T.size == 2 { if uv > 65535: fail overflow }
+  elif T.size == 4 { if uv > 4294967295: fail overflow }
+  *dst = uv as T
+ elif T.kind == "float":
+  fv = _parse_f64(src, c)?
+  if T.size == 4 { f32v = fv as f32; if !math.is_finite(f32v as f64): fail overflow; *dst = f32v as T }
+  else: *dst = fv as T
+ else: fail badtype
+
+/// Strictly decodes RFC 8259 JSON into `T` (all struct fields required, max depth 64).
+from_json<T>(src str) T!SerdeErr uses alloc:
+ c = _JCur{}; out T
+ _from_json_val<T>(src, &c, &out, true)?
+ _skip_ws(src, &c); if c.pos != src.len: fail trailing
+ out
+
+/// Decodes RFC 8259 JSON into existing `*dst`, updating only present struct fields.
+from_json_into<T>(src str, dst *T) !SerdeErr uses alloc:
+ c = _JCur{}
+ _from_json_val<T>(src, &c, dst, false)?
+ _skip_ws(src, &c); if c.pos != src.len: fail trailing
+
+/// Decodes RFC 8259 JSON into zero-initialized `T`, leaving omitted struct fields zeroed.
+from_json_partial<T>(src str) T!SerdeErr uses alloc { out T; from_json_into<T>(src, &out)?; out }
+
+/// Appends deterministic compact little-endian binary encoding of `*v` to `out`.
+to_bin<T>(v const *T, out *str.Buf) uses alloc:
+ if T.kind == "struct" && T.name == "Buf" && T.has_close: _bin_put_str(out, v.as_str())
+ elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: to_bin<f.type>(f.ptr(v), out)
+ elif T.kind == "array": for i..(*v).len: to_bin(&(*v)[i], out)
+ elif T.kind == "opt":
+  if !T.has_close { if x = *v { out.push_byte(1); to_bin(&x, out) } else: out.push_byte(0) }
+ elif T.kind == "str": _bin_put_str(out, *v)
+ elif T.kind == "bool": out.push_byte(if *v: 1 else: 0)
+ elif T.kind == "int":
+  u = (*v as int) as uint
+  if T.size == 1: out.push_byte(u as byte)
+  elif T.size == 2: _bin_put_u16(out, u)
+  elif T.size == 4: _bin_put_u32(out, u)
+  else: _bin_put_u64(out, u)
+ elif T.kind == "uint":
+  u = *v as uint
+  if T.size == 1: out.push_byte(u as byte)
+  elif T.size == 2: _bin_put_u16(out, u)
+  elif T.size == 4: _bin_put_u32(out, u)
+  else: _bin_put_u64(out, u)
+ elif T.kind == "float":
+  if T.size == 4: _bin_put_u32(out, _f32_to_bits(*v as f32))
+  else: _bin_put_u64(out, math.f64_bits(*v as f64))
+
+/// Encodes `*v` in compact little-endian binary format into a new owning `str.Buf`.
+to_bin_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(if T.size > 64: T.size else: 64); to_bin<T>(v, &out); out }
+
+_from_bin_opt<U>(data []byte, pos *uint, dst *?U) !SerdeErr uses alloc:
+ tag = _bin_get_u8(data, pos)?
+ if tag == 0 { *dst = none; return }
+ if tag != 1: fail badbin
+ x U; _from_bin_at<U>(data, pos, &x)?; *dst = x
+
+_from_bin_at<T>(data []byte, pos *uint, dst *T) !SerdeErr uses alloc:
+ if T.kind == "struct" && T.name == "Buf" && T.has_close { s = _bin_get_str(data, pos)?; dst.clear(); dst.push(s) }
+ elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: _from_bin_at<f.type>(data, pos, f.ptr(dst))?
+ elif T.kind == "array": for i..(*dst).len: _from_bin_at(data, pos, &(*dst)[i])?
+ elif T.kind == "opt":
+  if !T.has_close: _from_bin_opt(data, pos, dst)? else: fail badtype
+ elif T.kind == "str": *dst = _bin_get_str(data, pos)?
+ elif T.kind == "bool" { b = _bin_get_u8(data, pos)?; if b > 1: fail badbin; *dst = b == 1 }
+ elif T.kind == "int" || T.kind == "uint":
+  u uint = 0
+  if T.size == 1: u = _bin_get_u8(data, pos)?
+  elif T.size == 2: u = _bin_get_u16(data, pos)?
+  elif T.size == 4: u = _bin_get_u32(data, pos)?
+  else: u = _bin_get_u64(data, pos)?
+  *dst = u as T
+ elif T.kind == "float":
+  if T.size == 4 { u = _bin_get_u32(data, pos)?; *dst = _f32_from_bits(u) as T }
+  else { u = _bin_get_u64(data, pos)?; *dst = math.f64_from_bits(u) as T }
+ else: fail badtype
+
+/// Decodes compact binary wire data into `*dst`, rejecting truncation or trailing bytes.
+from_bin_into<T>(data []byte, dst *T) !SerdeErr uses alloc:
+ pos uint = 0
+ _from_bin_at<T>(data, &pos, dst)?
+ if pos != data.len: fail trailing
+
+/// Decodes compact binary wire data into a new `T`.
+from_bin<T>(data []byte) T!SerdeErr uses alloc { out T; from_bin_into<T>(data, &out)?; out }
+
+/// Compile-time reflected structural equality over structs, `str.Buf`, tuples, arrays, optionals, and scalars.
+eq<T>(a, b const *T) bool:
+ if T.kind == "struct" && T.name == "Buf" && T.has_close: a.as_str() == b.as_str()
+ elif T.kind == "struct" || T.kind == "tuple":
+  for f in T.fields { if !eq<f.type>(f.ptr(a), f.ptr(b)): return false }
+  true
+ elif T.kind == "array":
+  for i..(*a).len { if !eq(&(*a)[i], &(*b)[i]): return false }
+  true
+ elif T.kind == "opt":
+  if !T.has_close { if av = *a { if bv = *b: eq(&av, &bv) else: false } else: *b == none } else: false
+ else: *a == *b
+
+struct _TSub: host str, note str.Buf, port half, flag bool
+struct _TRec: b byte, h half, w word, u uint, s8 i8, s16 i16, s32 i32, s64 int, f4 f32, f8 f64, ok bool, tag str, pair (i16, bool), arr byte[3], opt ?int, sub _TSub
+
+_err_code<T>(src str) uint uses alloc:
+ _ = from_json<T>(src) catch { badjson: return 1, badtype: return 2, badnum: return 3, overflow: return 4, missing: return 5, trailing: return 6, baddepth: return 9, _: return 99 }
+ 0
+
+_bin_err<T>(data []byte) uint uses alloc:
+ _ = from_bin<T>(data) catch { badbin: return 7, eof: return 8, trailing: return 6, _: return 99 }
+ 0
+
+test "serde json and binary roundtrip, nested structs, widths, adversarial":
+ note = str.buf_new(); note.push("hi \"qq\"\nπ😀")
+ rec = _TRec{b=255 h=65535 w=4294967295 u=0xffff_ffff_ffff_ffff s8=-128 s16=-32768 s32=-2147483648 s64=(0x8000_0000_0000_0000 as int) f4=-0.125 as f32 f8=3.141592653589793 ok=true tag="v1" pair=(-42 as i16, true) arr=[1, 2, 3] opt=77 sub=_TSub{host="api.local" =note port=8443 flag=false}}
+ jb = to_json_buf<_TRec>(&rec)
+ assert(json.validate(jb.as_str()))
+ dec = from_json<_TRec>(jb.as_str())!_: trap()
+ assert(eq<_TRec>(&rec, &dec) && dec.sub.note.as_str() == "hi \"qq\"\nπ😀")
+ // Escaped keys, reordered keys, unknown nested fields skipped, partial patch preserving defaults.
+ patched = from_json<_TRec>(jb.as_str())!_: trap()
+ from_json_into<_TRec>("{\"extra\":{\"x\":[1,true,null]},\"sub\":{\"\\u0070ort\":9000,\"note\":\"line1\\n\\uD83D\\uDE00\"},\"opt\":null}", &patched)!_: trap()
+ assert(patched.sub.port == 9000 && patched.sub.host == "api.local" && patched.sub.note.as_str() == "line1\n😀" && patched.opt == none && patched.s8 == -128 && !eq<_TRec>(&rec, &patched))
+ // Binary roundtrip including extreme signed/unsigned widths, subnormal f32, negative zero f64.
+ bb = to_bin_buf<_TRec>(&rec)
+ bdec = from_bin<_TRec>(bb[..])!_: trap()
+ assert(eq<_TRec>(&rec, &bdec) && bdec.sub.note.as_str() == "hi \"qq\"\nπ😀")
+ sub_f32 = _f32_from_bits(1); fb32 = to_bin_buf<f32>(&sub_f32)
+ assert(_f32_to_bits(from_bin<f32>(fb32[..])!_: trap()) == 1)
+ nz = math.f64_from_bits(0x8000_0000_0000_0000); fb64 = to_bin_buf<f64>(&nz); jnz = to_json_buf<f64>(&nz)
+ assert(math.f64_bits(from_bin<f64>(fb64[..])!_: trap()) == 0x8000_0000_0000_0000 && math.f64_bits(from_json<f64>(jnz.as_str())!_: trap()) == 0x8000_0000_0000_0000)
+ nf = math.inf(); jnf = to_json_buf<f64>(&nf); bnf = to_bin_buf<f64>(&nf)
+ assert(jnf.as_str() == "null" && math.is_inf(from_bin<f64>(bnf[..])!_: trap()))
+ // Width bounds & adversarial JSON rejections (incl. duplicate keys & depth 64 vs 65).
+ assert(_err_code<i8>("128") == 4 && _err_code<i8>("-129") == 4 && _err_code<i16>("32768") == 4 && _err_code<i32>("2147483648") == 4)
+ assert(_err_code<int>("9223372036854775808") == 4 && _err_code<int>("-9223372036854775809") == 4)
+ assert(_err_code<byte>("256") == 4 && _err_code<half>("65536") == 4 && _err_code<word>("4294967296") == 4 && _err_code<uint>("18446744073709551616") == 4)
+ assert(_err_code<uint>("-1") == 3 && _err_code<byte>("-0") == 3 && _err_code<int>("1.5") == 3 && _err_code<int>("01") == 3)
+ assert(_err_code<f32>("1e40") == 4 && _err_code<f64>("1e999") == 4 && _err_code<f64>("1.") == 3)
+ assert(_err_code<int>("\"42\"") == 2 && _err_code<bool>("1") == 2 && _err_code<_TSub>("[]") == 2 && _err_code<(int, bool)>("{}") == 2)
+ assert(_err_code<_TSub>("{\"host\":\"a\"}") == 5 && _err_code<_TSub>("{\"host\":\"a\",\"host\":\"b\",\"note\":\"x\",\"port\":1}") == 5)
+ assert(_err_code<(int, bool)>("[1]") == 5 && _err_code<byte[3]>("[1,2]") == 5)
+ assert(_err_code<int>("42 extra") == 6 && _err_code<_TSub>("{\"host\":\"a\",\"note\":\"b\",\"port\":1,\"flag\":true} 0") == 6)
+ assert(_err_code<str>("\"a\\nb\"") == 1 && _err_code<_TSub>("{\"host\":\"a\",}") == 1)
+ dup = from_json<_TSub>("{\"host\":\"a\",\"host\":\"b\",\"note\":\"old\",\"note\":\"new\",\"port\":1,\"flag\":true}")!_: trap()
+ assert(dup.host == "b" && dup.note.as_str() == "new")
+ part = from_json_partial<_TSub>("{\"port\":443}")!_: trap()
+ assert(part.port == 443 && part.host == "" && part.note.as_str() == "" && !part.flag)
+ // Exact nesting depth boundary: 64 total (1 struct + 63 arrays) passes, 65 fails baddepth.
+ ok64 = str.buf_new(); ok64.push("{\"host\":\"a\",\"note\":\"b\",\"port\":1,\"flag\":true,\"x\":")
+ for _..63: ok64.push_byte('[')
+ for _..63: ok64.push_byte(']')
+ ok64.push_byte('}'); assert(_err_code<_TSub>(ok64.as_str()) == 0)
+ deep = str.buf_new(); deep.push("{\"host\":\"a\",\"note\":\"b\",\"port\":1,\"flag\":true,\"x\":")
+ for _..64: deep.push_byte('[')
+ for _..64: deep.push_byte(']')
+ deep.push_byte('}'); assert(_err_code<_TSub>(deep.as_str()) == 9)
+ // Adversarial binary rejections: eof, bad bool, invalid UTF-8, trailing garbage.
+ assert(_bin_err<_TRec>(bb[..bb.len - 1]) == 8)
+ bad_b byte[1] = [2]; assert(_bin_err<bool>(bad_b[..]) == 7)
+ bad_u8 byte[6] = [2, 0, 0, 0, 0xc0, 0xaf]; assert(_bin_err<str>(bad_u8[..]) == 7)
+ bb.push_byte(0); assert(_bin_err<_TRec>(bb[..]) == 6)

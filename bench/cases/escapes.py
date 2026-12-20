@@ -382,6 +382,15 @@ f(e *E):
  match e { E.A(p) | B(p): *p=&x, _: return }
 """, selfhost_strict=True,
     ),
+    Case(
+        "web_input_borrow_ends_at_callback", "temporal", "check", "err:E122",
+        """import std/web
+mut held str
+save(text str) uses mem: held=text
+main() uses io mem: web.on_text(web.body(),save)
+""",
+        selfhost_strict=True,
+    ),
 ]
 
 # Slot zero belongs to the receiver. Exercise both ends of the store matrix, including bit 63.

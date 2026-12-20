@@ -9,6 +9,35 @@ Item.close() uses mem: calls+=n
 
 CASES = [
     Case(
+        "void_return_order", "temporal", "run", "pass",
+        """mut log=0
+mark(n uint) uses mem: log=10*log+n
+struct Item: n uint
+Item.close() uses mem: mark(n)
+write(n uint)!bad uses mem:
+ mark(n)
+ if n==0: fail bad
+doit(n uint)!bad uses mem:
+ defer mark(3)
+ item=Item{2}
+ n!=1 else return mark(1)
+ return write(n)?
+check(n uint) uses mem:
+ doit(n) !bad: return mark(4)
+ mark(5)
+branch(b bool) uses mem:
+ return if b: mark(1) else: mark(2)
+pick(n uint) uses mem:
+ return match n { 1: mark(3), _: mark(4) }
+main() uses mem:
+ check(1); check(6); check(0)
+ assert(log==123562350234)
+ log=0
+ branch(true); branch(false); pick(1); pick(0)
+ assert(log==1234)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "defer_shadow_local", "temporal", "run", "pass",
         """mut log=0
 mark(v uint) uses mem: log=log*10+v
@@ -62,6 +91,16 @@ main() uses mem:
  assert(log==321)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    *[
+        Case("defer_with_" + name, "temporal", "check", result, f"""struct P: a uint
+go(s *P,d **uint):
+ l=P{{1}}
+ with {first}
+ defer {{ defer {{ *d=&a }}; with {later}; _=a }}
+ with {later}
+""", selfhost_strict=True)
+        for name, first, later, result in (("param", "s", "l", "pass"), ("local", "l", "s", "err:E122"))
+    ],
     Case(
         "drop_eval_primitive", "temporal", "run", "pass",
         """main():

@@ -12,7 +12,7 @@ Reach.close() uses alloc:
  ca_live.close()
 
 // Impact assigns globals IDs after the functions. Tree shaking follows their initializers directly.
-struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, split_globals bool
+struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, split_globals, watch_calls, indirect bool
 
 _is_std(ctx *Ctx, mi uint) bool:
  if mi >= ctx.mods.len: return false
@@ -97,7 +97,13 @@ _walk_e(w *Walk, id uint):
  elif k in EK_INDEX, EK_COALESCE { _walk_e(w, ex.a); _walk_e(w, ex.b) }
  elif k in EK_ADDROF, EK_DEREF, EK_FIELD, EK_TRY: _walk_e(w, ex.a)
  elif k == EK_SLICE { _walk_e(w, ex.a); if ex.b != NO: _walk_e(w, ex.b); if ex.c != NO: _walk_e(w, ex.c) }
- elif k == EK_CALL { _walk_e(w, ex.a); for i..ex.ival: _walk_e(w, ctx.cargs[ex.d + i].val) }
+ elif k == EK_CALL:
+  if w.watch_calls && !w.indirect:
+   if ex.a>=sm.einfo.len: w.indirect=true
+   else:
+    c=&sm.einfo[ex.a]
+    w.indirect=if c.rk==RK_BUILTIN: c.r1==BI_TH_SPAWN else: !(c.rk in RK_FN,RK_METHOD,RK_FNVAL,RK_CLOSURE,RK_ENUM_VAL)
+  _walk_e(w, ex.a); for i..ex.ival: _walk_e(w, ctx.cargs[ex.d + i].val)
  elif k in EK_CHAINED, EK_ARRAY { for i..ex.b: _walk_e(w, ctx.ids[ex.a + i]) }
  elif k == EK_FSTR { if id < sm.einfo.len { ei2 = sm.einfo[id]; _mark_fn(w, ei2.r1); for i..ei2.ord_n: _mark_fn(w, sm.tids[ei2.ord_s + i]) }; for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _walk_e(w, pe) } }
  elif k == EK_IN { _walk_e(w, ex.a); for i..ex.c: _walk_e(w, ctx.ids[ex.b + i]) }
@@ -106,6 +112,10 @@ _walk_e(w *Walk, id uint):
  elif k == EK_MATCH: _walk_match(w, ex.a, ex.b, ex.c)
  elif k == EK_TRUST: _walk_ss(w, ex.a, ex.b)
  elif k == EK_CATCH { _walk_e(w, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _walk_ss(w, ca.b_s, ca.b_n) } }
+
+startup(sm *Sema,gi uint) bool:
+ id=sm.globals[gi].val
+ id!=NO && _has_call(sm.ctx,id)
 
 _run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>) uses alloc:
  ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len
@@ -122,7 +132,7 @@ _run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>) uses alloc:
     f = sm.fns[fid]
     if !f.is_test && !f.is_mono && !f.is_priv && !_is_std(ctx, f.module) && (f.recv == NO || !pool.is_priv(sm.recv_name(f.recv))):
      _mark_fn(&w, fid)
- for gi..ng { gv = sm.globals[gi].val; if gv != NO && _has_call(ctx, gv): _mark_glob(&w, gi) }
+ for gi..ng { if startup(sm,gi): _mark_glob(&w,gi) }
  qi = 0
  while qi < w.wl.len:
   walk_fn(&w, w.wl[qi]); qi++

@@ -272,7 +272,10 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
  if bid == BI_ARGS_LEN || bid == BI_CPU_COUNT || bid == BI_GETPID || bid == BI_CLOCK_NS:
   call_rt(g, if bid == BI_ARGS_LEN: RT_ARGS_LEN elif bid == BI_CPU_COUNT: RT_CPU_COUNT elif bid == BI_GETPID: RT_GETPID else: RT_CLOCK_NS); return
  if bid == BI_TCP_LISTEN || bid == BI_TCP_CONN:
-  ss = _ev_slot(g, ex, 0, T_STR); _ev(g, ex, 1, T_U64)
+  ss = _ev_slot(g, ex, 0, T_STR)
+  if ex.ival==3:
+   port=_ev_slot(g,ex,1,T_U64); _ev(g,ex,2,T_BOOL); ld64_fp(g,RAX,port)
+  else: _ev(g, ex, 1, T_U64)
   g.a.mov_rr(x64_rt_linux.arg_reg(w, 2), RAX); ld64_fp(g, R10, ss)
   g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8, 8)
   call_rt(g, if bid == BI_TCP_LISTEN: RT_TCP_LISTEN else: RT_TCP_CONN); return
@@ -466,15 +469,15 @@ emit_rep_drop(g *XGen, ra drop_plan.RepAct) uses alloc:
  if ra.cfid == ast.NO || ra.kind == drop_plan.REP_NONE: return
  j_sk = ast.NO
  if ra.kind == drop_plan.REP_FLAG && ra.flag_lid != ast.NO { ld_fp_scalar(g, R11, g.loc_off[ra.flag_lid], T_BOOL); g.a.test_(R11, R11); j_sk = g.a.jcc_rel32(CC_E) }
- call_close_slot(g, g.loc_off[ra.lid], ra.cfid, false)
+ call_close_slot(g, g.loc_off[ra.lid] - ra.off, ra.cfid, false)
  if j_sk != ast.NO: g.a.patch_here(j_sk)
 
 emit_rep_assign(g *XGen, ra drop_plan.RepAct, rhs, tt uint) uses alloc mem:
  ts = alloc_tmp_ty(g, tt); x64_expr.emit_coerce(g, rhs, tt, if is_scalar(g.sm, tt): 0 else: ts)
  if is_scalar(g.sm, tt): st_fp_scalar(g, RAX, ts, tt)
  emit_rep_drop(g, ra)
- if is_scalar(g.sm, tt) { ld_fp_scalar(g, RAX, ts, tt); st_fp_scalar(g, RAX, g.loc_off[ra.lid], tt) }
- else: emit_copy_fp(g, g.loc_off[ra.lid], ts, g.sm.ty_size(tt))
+ if is_scalar(g.sm, tt) { ld_fp_scalar(g, RAX, ts, tt); st_fp_scalar(g, RAX, g.loc_off[ra.lid] - ra.off, tt) }
+ else: emit_copy_fp(g, g.loc_off[ra.lid] - ra.off, ts, g.sm.ty_size(tt))
  if ra.flag_lid != ast.NO: set_drop_flag(g, ra.flag_lid, 1)
 
 emit_unp_drops(g *XGen, sid, ts, sti_fs uint) uses alloc:

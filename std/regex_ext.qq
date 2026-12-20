@@ -1,6 +1,6 @@
 /// PikeVM execution engine and bytecode helpers backing `std/regex`.
 /// Runs in `O(|pat| * |s| * nslots)` time with leftmost-first priority and an
-/// explicit heap epsilon-DFS stack (zero recursion, zero backtracking, zero ReDoS).
+/// explicit epsilon-DFS stack (zero recursion, zero backtracking, zero ReDoS, 0 trust/mem).
 
 import std/str
 import std/vec
@@ -36,52 +36,65 @@ cls_new(cs *vec.Vec<uint>) uint uses alloc:
  for _i..4: cs.push(0)
  id
 
-cls_set(cs *vec.Vec<uint>,id,b uint) uses mem:
- cs.ptr[(id<<2)+(b>>6)]|=1<<(b&63)
+cls_set(cs *vec.Vec<uint>,id,b uint):
+ sl=cs.as_slice(); idx=(id<<2)+(b>>6)
+ if idx<sl.len: sl[idx]|=1<<(b&63)
 
-cls_set_ci(cs *vec.Vec<uint>,id,b uint,ci bool) uses mem:
+cls_set_ci(cs *vec.Vec<uint>,id,b uint,ci bool):
  cls_set(cs,id,b)
  if ci&&((b>=65&&b<=90)||(b>=97&&b<=122)): cls_set(cs,id,b^32)
 
-cls_has(cs const *vec.Vec<uint>,id,b uint) bool uses mem:
- (cs.ptr[(id<<2)+(b>>6)]&(1<<(b&63)))!=0
+cls_has(cs const *vec.Vec<uint>,id,b uint) bool:
+ idx=(id<<2)+(b>>6)
+ if idx>=cs.len: return false
+ (cs[idx]&(1<<(b&63)))!=0
 
-cls_inv(cs *vec.Vec<uint>,id uint) uses mem:
- for k..4: cs.ptr[(id<<2)+k]^=0xffff_ffff_ffff_ffff
+cls_inv(cs *vec.Vec<uint>,id uint):
+ sl=cs.as_slice(); base=id<<2
+ if base<=sl.len&&sl.len-base>=4:
+  sl[base]^=0xffff_ffff_ffff_ffff; sl[base+1]^=0xffff_ffff_ffff_ffff
+  sl[base+2]^=0xffff_ffff_ffff_ffff; sl[base+3]^=0xffff_ffff_ffff_ffff
 
-cls_add_shorthand(cs *vec.Vec<uint>,id uint,ch byte) bool uses mem:
+cls_add_shorthand(cs *vec.Vec<uint>,id uint,ch byte) bool:
  neg=ch in 'D','W','S'
  lc=if neg: ch+32 else: ch
  if lc!='d'&&lc!='w'&&lc!='s': return false
- // ASCII masks for 0..63 (digits or whitespace) and 64..127 (letters and underscore).
  inv_mask=if neg: ~0 else: 0
  lo=if lc=='s': 0x0000_0001_0000_3e00 else: 0x03ff_0000_0000_0000
  hi=if lc=='w': 0x07ff_fffe_87ff_fffe else: 0
- i=id<<2
- cs.ptr[i]|=lo^inv_mask; cs.ptr[i+1]|=hi^inv_mask
- cs.ptr[i+2]|=inv_mask; cs.ptr[i+3]|=inv_mask
+ sl=cs.as_slice(); i=id<<2
+ if i<=sl.len&&sl.len-i>=4:
+  sl[i]|=lo^inv_mask; sl[i+1]|=hi^inv_mask
+  sl[i+2]|=inv_mask; sl[i+3]|=inv_mask
  true
 
-ins_op(ops *vec.Vec<Op>,idx uint,op Op) uses alloc mem:
+ins_op(ops *vec.Vec<Op>,idx uint,op Op) uses alloc:
  ops.push(op)
- i=ops.len-1
- while i>idx { ops.ptr[i]=ops.ptr[i-1]; i-- }
- ops.ptr[idx]=op
- for k..ops.len:
+ sl=ops.as_slice()
+ if idx>=sl.len: return
+ i=sl.len-1
+ while i>idx&&i<sl.len { sl[i]=sl[i-1]; i-- }
+ sl[idx]=op
+ for k..sl.len:
   if k==idx: continue
   thr=if k<idx: idx+1 else: idx
-  o=ops.ptr[k]
-  if o.kind==OP_JMP&&o.a>=thr: ops.ptr[k].a=o.a+1
+  o=sl[k]
+  if o.kind==OP_JMP&&o.a>=thr { o.a=o.a+1; sl[k]=o }
   elif o.kind==OP_SPLIT:
-   if o.a>=thr: ops.ptr[k].a=o.a+1
-   if o.b>=thr: ops.ptr[k].b=o.b+1
+   if o.a>=thr: o.a=o.a+1
+   if o.b>=thr: o.b=o.b+1
+   sl[k]=o
 
-clone_ops(ops *vec.Vec<Op>,s,e,max_ops uint) bool uses alloc mem:
+clone_ops(ops *vec.Vec<Op>,s,e,max_ops uint) bool uses alloc:
+ if e<s||e>ops.len: return false
  ln=e-s
- if ln>max_ops-ops.len: return false
+ if ops.len>max_ops||ln>max_ops-ops.len: return false
  base=ops.len
  for k..ln:
-  o=ops.ptr[s+k]
+  sl=ops.as_slice()
+  idx=s+k
+  if idx>=sl.len: return false
+  o=sl[idx]
   if o.kind==OP_JMP: o.a=o.a-s+base
   elif o.kind==OP_SPLIT { o.a=o.a-s+base; o.b=o.b-s+base }
   ops.push(o)
@@ -89,18 +102,20 @@ clone_ops(ops *vec.Vec<Op>,s,e,max_ops uint) bool uses alloc mem:
 
 // A group containing one byte test and only jumps or saves still matches a
 // run of that one byte class. Count anchors too, since they constrain offsets.
-wide_repeat(ops const *vec.Vec<Op>,start,end uint) bool uses mem:
+wide_repeat(ops const *vec.Vec<Op>,start,end uint) bool:
+ lim=if end<ops.len: end else: ops.len
  seen=false
- for pc in start..end:
-  if ops.ptr[pc].kind in OP_CHAR,OP_ANY,OP_CLASS,OP_BOL,OP_EOL:
+ for pc in start..lim:
+  if ops[pc].kind in OP_CHAR,OP_ANY,OP_CLASS,OP_BOL,OP_EOL:
    if seen: return true
    seen=true
  false
 
 // Test simultaneous consumers within one epsilon closure, never across starts.
-overlap(tm,eps const *uint,n,match_bit uint) bool uses mem:
+overlap(tm,eps []uint,match_bit uint) bool:
+ if tm.len<256: return false
  checked=0
- for i..n:
+ for i..eps.len:
   mask=eps[i]&(~match_bit)
   if (mask&(mask-1))==0||(mask&(~checked))==0: continue
   checked=mask
@@ -112,20 +127,24 @@ overlap(tm,eps const *uint,n,match_bit uint) bool uses mem:
 mk_split(first,second uint,lazy bool) Op:
  if lazy: Op{kind=OP_SPLIT a=second b=first} else: Op{kind=OP_SPLIT a=first b=second}
 
-eps_closure(ops *vec.Vec<Op>,start uint,at_bol,at_eol bool,live uint) uint uses mem:
+eps_closure(ops *vec.Vec<Op>,start uint,at_bol,at_eol bool,live uint) uint:
+ sl=ops.as_slice(); n=sl.len
+ if start>=n||n>64: return 0
  m=1<<start; todo=m
  while todo!=0:
-  pc=ctz(todo); todo&=todo-1; o=ops.ptr[pc]; add=0
+  pc=ctz(todo); todo&=todo-1
+  if pc>=n: continue
+  o=sl[pc]; add=0
   if o.kind==OP_JMP: add=1<<o.a
   elif o.kind==OP_SPLIT: add=(1<<o.a)|(1<<o.b)
   elif o.kind==OP_SAVE||o.kind==OP_BOL&&at_bol||o.kind==OP_EOL&&at_eol: add=1<<(pc+1)
   todo|=add&(~m); m|=add
  m&live
 
-verify_ops(ops *vec.Vec<Op>,ncls uint) bool uses mem:
- n=ops.len
+verify_ops(ops *vec.Vec<Op>,ncls uint) bool:
+ sl=ops.as_slice(); n=sl.len
  for pc..n:
-  o=ops.ptr[pc]; k=o.kind
+  o=sl[pc]; k=o.kind
   if k==OP_JMP { if o.a>=n: return false }
   elif k==OP_SPLIT { if o.a>=n||o.b>=n: return false }
   elif k==OP_MATCH: _=0
@@ -167,180 +186,208 @@ glob(pat,s str) bool:
  while pi<pat.len&&pat[pi]=='*': pi++
  pi==pat.len
 
-_u64_le(p const *byte,o uint) uint:
- (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+scan_b1(s str,pos uint,b0 byte) uint:
+ if pos>=s.len: return s.len
+ if off=str.index_of_byte(s[pos..],b0): pos+off else: s.len
 
-scan_b1(p const *byte,pos,slen uint,b0 byte) uint uses mem:
- if pos>=slen: return slen
- p0=(b0 as uint)*0x0101_0101_0101_0101
- while slen-pos>=8:
-  x=_u64_le(p,pos)^p0; m=((x-0x0101_0101_0101_0101)&(~x))&0x8080_8080_8080_8080
+scan_b2(s str,pos uint,b0,b1 byte) uint:
+ n=s.len; if pos>=n: return n
+ ones=0x0101_0101_0101_0101; hb=0x8080_8080_8080_8080
+ p0=(b0 as uint)*ones; p1=(b1 as uint)*ones
+ while pos<=n&&n-pos>=8:
+  w=(s[pos] as uint)|((s[pos+1] as uint)<<8)|((s[pos+2] as uint)<<16)|((s[pos+3] as uint)<<24)|((s[pos+4] as uint)<<32)|((s[pos+5] as uint)<<40)|((s[pos+6] as uint)<<48)|((s[pos+7] as uint)<<56)
+  x0=w^p0; x1=w^p1
+  m=(((x0-ones)&(~x0))|((x1-ones)&(~x1)))&hb
   if m!=0: return pos+(ctz(m)>>3)
   pos+=8
- while pos<slen&&p[pos]!=b0: pos++
+ while pos<n&&s[pos]!=b0&&s[pos]!=b1: pos++
  pos
 
-scan_b2(p const *byte,pos,slen uint,b0,b1 byte) uint uses mem:
- if pos>=slen: return slen
- p0=(b0 as uint)*0x0101_0101_0101_0101; p1=(b1 as uint)*0x0101_0101_0101_0101
- while slen-pos>=8:
-  w=_u64_le(p,pos)
-  x0=w^p0; m0=((x0-0x0101_0101_0101_0101)&(~x0))&0x8080_8080_8080_8080
-  x1=w^p1; m1=((x1-0x0101_0101_0101_0101)&(~x1))&0x8080_8080_8080_8080
-  m=m0|m1
+scan_b3(s str,pos uint,b0,b1,b2 byte) uint:
+ n=s.len; if pos>=n: return n
+ ones=0x0101_0101_0101_0101; hb=0x8080_8080_8080_8080
+ p0=(b0 as uint)*ones; p1=(b1 as uint)*ones; p2=(b2 as uint)*ones
+ while pos<=n&&n-pos>=8:
+  w=(s[pos] as uint)|((s[pos+1] as uint)<<8)|((s[pos+2] as uint)<<16)|((s[pos+3] as uint)<<24)|((s[pos+4] as uint)<<32)|((s[pos+5] as uint)<<40)|((s[pos+6] as uint)<<48)|((s[pos+7] as uint)<<56)
+  x0=w^p0; x1=w^p1; x2=w^p2
+  m=(((x0-ones)&(~x0))|((x1-ones)&(~x1))|((x2-ones)&(~x2)))&hb
   if m!=0: return pos+(ctz(m)>>3)
   pos+=8
- while pos<slen&&p[pos]!=b0&&p[pos]!=b1: pos++
+ while pos<n&&s[pos]!=b0&&s[pos]!=b1&&s[pos]!=b2: pos++
  pos
 
-scan_b3(p const *byte,pos,slen uint,b0,b1,b2 byte) uint uses mem:
- if pos>=slen: return slen
- p0=(b0 as uint)*0x0101_0101_0101_0101; p1=(b1 as uint)*0x0101_0101_0101_0101; p2=(b2 as uint)*0x0101_0101_0101_0101
- while slen-pos>=8:
-  w=_u64_le(p,pos)
-  x0=w^p0; m0=((x0-0x0101_0101_0101_0101)&(~x0))&0x8080_8080_8080_8080
-  x1=w^p1; m1=((x1-0x0101_0101_0101_0101)&(~x1))&0x8080_8080_8080_8080
-  x2=w^p2; m2=((x2-0x0101_0101_0101_0101)&(~x2))&0x8080_8080_8080_8080
-  m=m0|m1|m2
-  if m!=0: return pos+(ctz(m)>>3)
-  pos+=8
- while pos<slen&&p[pos]!=b0&&p[pos]!=b1&&p[pos]!=b2: pos++
- pos
-
-scan_fc(p const *byte,pos,slen uint,c str) uint uses mem:
- if c.len==1: scan_b1(p,pos,slen,c[0])
- elif c.len==2: scan_b2(p,pos,slen,c[0],c[1])
- elif c.len==3: scan_b3(p,pos,slen,c[0],c[1],c[2])
+scan_fc(s str,pos uint,c str) uint:
+ if c.len==1: scan_b1(s,pos,c[0])
+ elif c.len==2: scan_b2(s,pos,c[0],c[1])
+ elif c.len==3: scan_b3(s,pos,c[0],c[1],c[2])
  else: pos
 
 /// 8-byte SWAR scan for the first byte in contiguous ASCII range `lo..=hi` (`lo <= hi < 128`).
-scan_range(p const *byte,pos,slen uint,lo,hi byte) uint uses mem:
- if pos>=slen: return slen
+scan_range(s str,pos uint,lo,hi byte) uint:
+ n=s.len; if pos>=n: return n
+ if s[pos]>=lo&&s[pos]<=hi: return pos
+ pos++
  ones=0x0101_0101_0101_0101; hb=0x8080_8080_8080_8080
  add_lo=(128-(lo as uint))*ones; add_hi=(127-(hi as uint))*ones
- while slen-pos>=8:
-  w=_u64_le(p,pos); w7=w&(~hb)
+ while pos<=n&&n-pos>=8:
+  w=(s[pos] as uint)|((s[pos+1] as uint)<<8)|((s[pos+2] as uint)<<16)|((s[pos+3] as uint)<<24)|((s[pos+4] as uint)<<32)|((s[pos+5] as uint)<<40)|((s[pos+6] as uint)<<48)|((s[pos+7] as uint)<<56)
+  w7=w&(~hb)
   m=(~w)&(w7+add_lo)&(~(w7+add_hi))&hb
   if m!=0: return pos+(ctz(m)>>3)
   pos+=8
- while pos<slen&&(p[pos]<lo||p[pos]>hi): pos++
+ while pos<n&&(s[pos]<lo||s[pos]>hi): pos++
  pos
 
 /// Extracts mandatory case-sensitive literal prefix (up to 32B) from compiled ops.
 /// Sets bit 8 (`0x100`) if the entire regex is an exact literal (`<= 32` bytes).
-extract_pfx(ops *vec.Vec<Op>,out *byte) uint uses mem:
- pc=0; steps=0; plen=0; n=ops.len
+extract_pfx(ops *vec.Vec<Op>,out []byte) uint:
+ sl=ops.as_slice(); n=sl.len; maxp=if out.len<32: out.len else: 32
+ pc=0; steps=0; plen=0
  while pc<n&&steps<64:
-  steps++; o=ops.ptr[pc]
+  steps++; o=sl[pc]
   if o.kind==OP_SAVE: pc++
   elif o.kind==OP_JMP: pc=o.a
   elif o.kind==OP_CHAR&&o.b==0:
-   if plen>=32: return plen
+   if plen>=maxp: return plen
    out[plen]=o.a as byte; plen++; pc++
   elif o.kind==OP_MATCH: return if plen>0: plen|0x100 else: 0
   else: break
  plen
 
-_add_thread(ops const *vec.Vec<Op>,s str,sp,pc,gen,nslots uint,seen,lst,sl,work,stk,uv *uint,ln *uint):
+_cls_has_sl(cs []uint,id,b uint) bool:
+ idx=(id<<2)+(b>>6)
+ if idx>=cs.len: return false
+ (cs[idx]&(1<<(b&63)))!=0
+
+_add_thread(ops []Op,s str,sp,pc,gen,nslots uint,seen,lst,sl,work,stk,uv []uint,ln *uint):
+ n=ops.len
+ if sp>s.len||seen.len<n||lst.len<n||stk.len==0||work.len<MAX_SLOTS||nslots>MAX_SLOTS: return
  top=0; ut=0
  stk[0]=pc; top=1
  while top>0:
-  top--; cmd=stk[top]
-  if (cmd&_UNDO_BIT)!=0 { ut--; work[cmd&31]=uv[ut]; continue }
+  top--; if top>=stk.len: break
+  cmd=stk[top]
+  if (cmd&_UNDO_BIT)!=0 { if ut>0 { ut--; if ut<uv.len: work[cmd&31]=uv[ut] }; continue }
   p=cmd
-  if seen[p]==gen: continue
-  seen[p]=gen; o=ops.ptr[p]; k=o.kind
-  if k==OP_JMP { stk[top]=o.a; top++ }
-  elif k==OP_SPLIT { stk[top]=o.b; top++; stk[top]=o.a; top++ }
+  if p>=n||seen[p]==gen: continue
+  seen[p]=gen; o=ops[p]; k=o.kind
+  if k==OP_JMP { if top<stk.len { stk[top]=o.a; top++ } }
+  elif k==OP_SPLIT { if top+1<stk.len { stk[top]=o.b; stk[top+1]=o.a; top+=2 } }
   elif k==OP_SAVE:
-   if o.a<nslots { uv[ut]=work[o.a]; ut++; work[o.a]=sp; stk[top]=_UNDO_BIT|o.a; top++ }
-   stk[top]=p+1; top++
+   if o.a<nslots&&ut<uv.len&&top<stk.len { uv[ut]=work[o.a]; ut++; work[o.a]=sp; stk[top]=_UNDO_BIT|o.a; top++ }
+   if top<stk.len { stk[top]=p+1; top++ }
   elif k==OP_BOL:
-   if sp==0||(o.a!=0&&s[sp-1]=='\n') { stk[top]=p+1; top++ }
+   if sp==0||(o.a!=0&&s[sp-1]=='\n') { if top<stk.len { stk[top]=p+1; top++ } }
   elif k==OP_EOL:
-   if sp==s.len||(o.a!=0&&s[sp]=='\n') { stk[top]=p+1; top++ }
+   if sp==s.len||(o.a!=0&&sp<s.len&&s[sp]=='\n') { if top<stk.len { stk[top]=p+1; top++ } }
   elif k==OP_WB||k==OP_NWB:
    wb=(sp>0&&is_word(s[sp-1]))!=(sp<s.len&&is_word(s[sp]))
-   if wb==(k==OP_WB) { stk[top]=p+1; top++ }
+   if wb==(k==OP_WB) { if top<stk.len { stk[top]=p+1; top++ } }
   else:
-   idx=*ln; lst[idx]=p; *ln=idx+1
+   idx=*ln
+   if idx<lst.len { lst[idx]=p; *ln=idx+1 }
    base=p*nslots
-   for j..nslots: sl[base+j]=work[j]
+   if base<=sl.len&&sl.len-base>=nslots:
+    dst=sl[base..base+nslots]
+    if dst.len>=nslots: for j..nslots: dst[j]=work[j]
 
-_pike_exec(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx,fc str,is_rng bool,cur,nxt,seen,csl,nsl,stk,uv *uint) bool uses mem:
- n=ops.len; slen=s.len; sp=start_pos; raw=s.ptr as const *byte
- for i..n { seen[i]=0 }
+_pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool,cur,nxt,seen,csl,nsl,stk,uv []uint) bool:
+ n=ops.len; slen=s.len; sp=start_pos
+ if n==0||sp>slen||nslots<2||nslots>MAX_SLOTS||out.len<nslots||seen.len<n||cur.len<n||nxt.len<n: return false
  work uint[32]
  clen=0; nlen=0; cgen=1; matched=false
- while true:
-  if !matched:
-   if clen==0:
-    if pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
-    elif is_rng&&fc.len==2 { sp=scan_range(raw,sp,slen,fc[0],fc[1]); if sp==slen: break }
-    elif fc.len>0 { sp=scan_fc(raw,sp,slen,fc); if sp==slen: break }
+ bol_only=ops[0].kind==OP_BOL&&ops[0].a==0
+ bol_ml=ops[0].kind==OP_BOL&&ops[0].a!=0
+ while sp<=slen:
+  if !matched&&(!anch||sp==start_pos):
+   if !anch&&clen==0:
+    if bol_only&&sp>0: break
+    if bol_ml&&sp>0&&s[sp-1]!='\n':
+     if off=str.index_of_byte(s[sp..slen],'\n') { sp+=off+1 } else: break
+    elif pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
+    elif is_rng&&fc.len==2 { sp=scan_range(s,sp,fc[0],fc[1]); if sp==slen: break }
+    elif fc.len>0 { sp=scan_fc(s,sp,fc); if sp==slen: break }
+   if sp>slen: break
    work[0]=sp; for j in 1..nslots: work[j]=NO_CAP
-   _add_thread(ops,s,sp,0,cgen,nslots,seen,cur,csl,work.ptr,stk,uv,&clen)
-  if clen==0 { if matched||sp==slen: break; cgen++; sp++; continue }
+   _add_thread(ops,s,sp,0,cgen,nslots,seen,cur,csl,work[..],stk,uv,&clen)
+  if clen==0 { if matched||anch||sp==slen: break; cgen++; sp++; continue }
   ngen=cgen+1; nlen=0
   for i..clen:
-   p=cur[i]; o=ops.ptr[p]
+   if i>=cur.len: break
+   p=cur[i]; if p>=n||p>=csl.len: continue
+   o=ops[p]
    if o.kind==OP_MATCH:
-    base=p*nslots; for j..nslots: out[j]=csl[base+j]
+    base=p*nslots
+    if base<=csl.len&&csl.len-base>=nslots:
+     src=csl[base..base+nslots]
+     if src.len>=nslots: for j..nslots: out[j]=src[j]
     out[1]=sp; matched=true; break
    if sp<slen:
-    ch=raw[sp] as uint
+    ch=s[sp] as uint
     ok=if o.kind==OP_CHAR: (if o.b!=0: lower_ascii(ch)==o.a else: ch==o.a)
     elif o.kind==OP_ANY: o.a!=0||ch!=10
-    elif o.kind==OP_CLASS: cls_has(classes,o.a,ch)
+    elif o.kind==OP_CLASS: _cls_has_sl(classes,o.a,ch)
     else: false
     if ok:
-     base=p*nslots; for j..nslots: work[j]=csl[base+j]
-     _add_thread(ops,s,sp+1,p+1,ngen,nslots,seen,nxt,nsl,work.ptr,stk,uv,&nlen)
+     base=p*nslots
+     if base<=csl.len&&csl.len-base>=nslots:
+      src=csl[base..base+nslots]
+      if src.len>=nslots: for j..nslots: work[j]=src[j]
+      _add_thread(ops,s,sp+1,p+1,ngen,nslots,seen,nxt,nsl,work[..],stk,uv,&nlen)
   tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
   if sp==slen: break
   sp++
  matched
 
-_add_thread2(ops const *vec.Vec<Op>,s str,sp,pc,gen,st uint,seen,lst,sl,stk *uint,ln *uint):
+_add_thread2(ops []Op,s str,sp,pc,gen,st uint,seen,lst,sl,stk []uint,ln *uint):
+ n=ops.len
+ if sp>s.len||seen.len<n||lst.len<n||sl.len<n||stk.len==0: return
  stk[0]=pc; top=1
  while top>0:
-  top--; p=stk[top]
-  if seen[p]==gen: continue
-  seen[p]=gen; o=ops.ptr[p]; k=o.kind
-  if k==OP_JMP { stk[top]=o.a; top++ }
-  elif k==OP_SPLIT { stk[top]=o.b; top++; stk[top]=o.a; top++ }
-  elif k==OP_SAVE { stk[top]=p+1; top++ }
-  elif k==OP_BOL { if sp==0||(o.a!=0&&s[sp-1]=='\n') { stk[top]=p+1; top++ } }
-  elif k==OP_EOL { if sp==s.len||(o.a!=0&&s[sp]=='\n') { stk[top]=p+1; top++ } }
+  top--; if top>=stk.len: break
+  p=stk[top]
+  if p>=n||seen[p]==gen: continue
+  seen[p]=gen; o=ops[p]; k=o.kind
+  if k==OP_JMP { if top<stk.len { stk[top]=o.a; top++ } }
+  elif k==OP_SPLIT { if top+1<stk.len { stk[top]=o.b; stk[top+1]=o.a; top+=2 } }
+  elif k==OP_SAVE { if top<stk.len { stk[top]=p+1; top++ } }
+  elif k==OP_BOL { if sp==0||(o.a!=0&&s[sp-1]=='\n') { if top<stk.len { stk[top]=p+1; top++ } } }
+  elif k==OP_EOL { if sp==s.len||(o.a!=0&&sp<s.len&&s[sp]=='\n') { if top<stk.len { stk[top]=p+1; top++ } } }
   elif k==OP_WB||k==OP_NWB:
    wb=(sp>0&&is_word(s[sp-1]))!=(sp<s.len&&is_word(s[sp]))
-   if wb==(k==OP_WB) { stk[top]=p+1; top++ }
-  else { idx=*ln; lst[idx]=p; *ln=idx+1; sl[p]=st }
+   if wb==(k==OP_WB) { if top<stk.len { stk[top]=p+1; top++ } }
+  else { idx=*ln; if idx<lst.len { lst[idx]=p; *ln=idx+1 }; sl[p]=st }
 
-// Fast PikeVM specialization for `nslots == 2` (find/find_all/split/non-capture replace):
-// carries a single `start_pos` per thread with zero `work`/`uv` stack overhead.
-_pike_exec2(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos uint,out *uint,pfx,fc str,is_rng bool,cur,nxt,seen,csl,nsl,stk *uint) bool uses mem:
- n=ops.len; slen=s.len; sp=start_pos; raw=s.ptr as const *byte
- for i..n { seen[i]=0 }
- clen=0; cgen=1; matched=false; bol_only=ops.ptr[0].kind==OP_BOL&&ops.ptr[0].a==0
- while true:
+// Fast PikeVM specialization for `nslots == 2` (find/find_all/split/non-capture replace).
+_pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,is_rng bool,cur,nxt,seen,csl,nsl,stk []uint) bool:
+ n=ops.len; slen=s.len; sp=start_pos
+ if n==0||sp>slen||out.len<2||seen.len<n||cur.len<n||nxt.len<n||csl.len<n||nsl.len<n: return false
+ clen=0; cgen=1; matched=false
+ bol_only=ops[0].kind==OP_BOL&&ops[0].a==0
+ bol_ml=ops[0].kind==OP_BOL&&ops[0].a!=0
+ while sp<=slen:
   if !matched:
    if clen==0:
     if bol_only&&sp>0: break
-    if pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
-    elif is_rng&&fc.len==2 { sp=scan_range(raw,sp,slen,fc[0],fc[1]); if sp==slen: break }
-    elif fc.len>0 { sp=scan_fc(raw,sp,slen,fc); if sp==slen: break }
+    if bol_ml&&sp>0&&s[sp-1]!='\n':
+     if off=str.index_of_byte(s[sp..slen],'\n') { sp+=off+1 } else: break
+    elif pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
+    elif is_rng&&fc.len==2 { sp=scan_range(s,sp,fc[0],fc[1]); if sp==slen: break }
+    elif fc.len>0 { sp=scan_fc(s,sp,fc); if sp==slen: break }
+   if sp>slen: break
    _add_thread2(ops,s,sp,0,cgen,sp,seen,cur,csl,stk,&clen)
   if clen==0 { if matched||sp==slen: break; cgen++; sp++; continue }
   ngen=cgen+1; nlen=0
   for i..clen:
-   p=cur[i]; o=ops.ptr[p]
+   if i>=cur.len: break
+   p=cur[i]; if p>=n||p>=csl.len: continue
+   o=ops[p]
    if o.kind==OP_MATCH { out[0]=csl[p]; out[1]=sp; matched=true; break }
    if sp<slen:
-    ch=raw[sp] as uint
+    ch=s[sp] as uint
     ok=if o.kind==OP_CHAR: (if o.b!=0: lower_ascii(ch)==o.a else: ch==o.a)
     elif o.kind==OP_ANY: o.a!=0||ch!=10
-    elif o.kind==OP_CLASS: cls_has(classes,o.a,ch)
+    elif o.kind==OP_CLASS: _cls_has_sl(classes,o.a,ch)
     else: false
     if ok: _add_thread2(ops,s,sp+1,p+1,ngen,csl[p],seen,nxt,nsl,stk,&nlen)
   tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
@@ -348,48 +395,42 @@ _pike_exec2(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos 
   sp++
  matched
 
-_pike2_s64(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos uint,out *uint,pfx,fc str,is_rng bool) bool uses mem:
+_zvec(m uint) vec.Vec<uint> uses alloc { v=vec.with_cap<uint>(m); for _..m: v.push(0); v }
+
+_pike2_s64(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,is_rng bool) bool:
  cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[64]; nsl uint[64]; stk uint[130]
- _pike_exec2(ops,classes,s,start_pos,out,pfx,fc,is_rng,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr)
+ _pike_exec2(ops,classes,s,start_pos,out,pfx,fc,is_rng,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..])
 
-_pike_s16(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx,fc str,is_rng bool) bool uses mem:
+_pike_s16(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool) bool:
  cur uint[16]; nxt uint[16]; seen uint[16]; csl uint[96]; nsl uint[96]; stk uint[34]; uv uint[17]
- _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
+ _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],uv[..])
 
-_pike_s64(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx,fc str,is_rng bool) bool uses mem:
+_pike_s64(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool) bool:
  cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[512]; nsl uint[512]; stk uint[130]; uv uint[65]
- _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
+ _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],uv[..])
 
-_pike_s64_lg(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx,fc str,is_rng bool) bool uses mem:
+_pike_s64_lg(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool) bool:
  cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[2048]; nsl uint[2048]; stk uint[130]; uv uint[65]
- _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
+ _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],uv[..])
 
 /// Skip to the required literal or a possible first byte only when no threads remain.
-/// Uses zero-alloc stack buffers for `n <= 64` and a single heap block for larger NFAs.
-pike_run_pfx(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str,fc str="",is_rng bool=false) bool uses alloc mem:
+/// Uses zero-alloc stack buffers for `n <= 64` and safe `Vec` buffers for larger NFAs.
+pike_run_pfx(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out []uint,pfx str,fc str="",is_rng bool=false,anch bool=false) bool uses alloc:
  n=ops.len
- if n==0||start_pos>s.len||nslots<2||nslots>MAX_SLOTS: return false
- if nslots==2:
-  if n<=64: return _pike2_s64(ops,classes,s,start_pos,out,pfx,fc,is_rng)
-  tot=n*7+2
-  blk=alloc(tot*8) as *uint; b=blk as uint
-  ok=_pike_exec2(ops,classes,s,start_pos,out,pfx,fc,is_rng,blk,(b+n*8) as *uint,(b+n*16) as *uint,(b+n*24) as *uint,(b+n*32) as *uint,(b+n*40) as *uint)
-  free(blk as *byte); return ok
+ if n==0||start_pos>s.len||nslots<2||nslots>MAX_SLOTS||out.len<nslots: return false
+ os=ops.as_slice(); cs=classes.as_slice()
+ if nslots==2&&!anch:
+  if n<=64: return _pike2_s64(os,cs,s,start_pos,out,pfx,fc,is_rng)
+  cur=_zvec(n); nxt=_zvec(n); seen=_zvec(n); csl=_zvec(n); nsl=_zvec(n); stk=_zvec(n*2+2)
+  return _pike_exec2(os,cs,s,start_pos,out,pfx,fc,is_rng,cur.as_slice(),nxt.as_slice(),seen.as_slice(),csl.as_slice(),nsl.as_slice(),stk.as_slice())
  nsl_sz=n*nslots
- if n<=16&&nsl_sz<=96: return _pike_s16(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng)
- if n<=64&&nsl_sz<=512: return _pike_s64(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng)
- if n<=64: return _pike_s64_lg(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng)
- tot=n*3+nsl_sz*2+n*2+2+n+1
- blk=alloc(tot*8) as *uint
- b=blk as uint
- cur=blk; nxt=(b+n*8) as *uint; seen=(b+n*16) as *uint
- csl=(b+n*24) as *uint; nsl=(b+(n*3+nsl_sz)*8) as *uint
- stk=(b+(n*3+nsl_sz*2)*8) as *uint; uv=(b+(n*5+2+nsl_sz*2)*8) as *uint
- ok=_pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,cur,nxt,seen,csl,nsl,stk,uv)
- free(blk as *byte)
- ok
+ if n<=16&&nsl_sz<=96: return _pike_s16(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch)
+ if n<=64&&nsl_sz<=512: return _pike_s64(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch)
+ if n<=64: return _pike_s64_lg(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch)
+ cur=_zvec(n); nxt=_zvec(n); seen=_zvec(n); csl=_zvec(nsl_sz); nsl=_zvec(nsl_sz); stk=_zvec(n*2+2); uv=_zvec(n+1)
+ _pike_exec(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur.as_slice(),nxt.as_slice(),seen.as_slice(),csl.as_slice(),nsl.as_slice(),stk.as_slice(),uv.as_slice())
 
 /// Executes leftmost-first PikeVM from `start_pos`, storing `nslots` capture offsets
 /// (`0,1` = full match, `2k,2k+1` = group `k`) in `out`. Returns `true` iff matched.
-pike_run(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint) bool uses alloc mem:
- pike_run_pfx(ops,classes,s,start_pos,nslots,out,"")
+pike_run(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out []uint,anch bool=false) bool uses alloc:
+ pike_run_pfx(ops,classes,s,start_pos,nslots,out,"","",false,anch)

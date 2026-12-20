@@ -30,6 +30,14 @@ impl Lowerer<'_> {
     pub(super) fn bind_drop(&mut self, site: Binding, loc: VarLoc) {
         let plans = &self.c.drops.implicit;
         let Some(&idx) = plans.by_site.get(&site) else { return };
+        if let Some(fields) = plans.fields.get(&idx) {
+            for &(_, child) in fields {
+                if plans.owners[child].flag {
+                    let r = self.const_u64(1);
+                    self.drop_flags.insert(child, r);
+                }
+            }
+        }
         let owner = plans.owners[idx];
         let Some(method) = owner.method else { return };
         let flag = owner.flag.then(|| {
@@ -40,6 +48,21 @@ impl Lowerer<'_> {
         if owner.exits & LIVE != 0 {
             self.cleanups.push(Cleanup::Close { var_loc: loc, is_ptr: false, method, flag });
         }
+    }
+
+    pub(super) fn store_after_drop(&mut self, sid: StmtId, addr: Local, mut val: Val, ty: TyId) {
+        let site = Binding::Local(sid, 0);
+        let plans = &self.c.drops.implicit;
+        if let Some(&(idx, bits)) = plans.writes.get(&site) && plans.owners[idx].method.is_some() {
+            if bits & LIVE != 0 && matches!(val, Val::Addr(_)) {
+                let slot = self.alloc_slot_ty(ty);
+                let tmp = self.stack_addr(slot);
+                self.store_val(tmp, val, ty);
+                val = Val::Addr(tmp);
+            }
+            self.drop_before_write(site, VarLoc::AddrRef(addr, ty));
+        }
+        self.store_val(addr, val, ty);
     }
 
     pub(super) fn drop_before_write(&mut self, site: Binding, loc: VarLoc) {

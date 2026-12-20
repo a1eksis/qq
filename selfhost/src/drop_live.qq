@@ -174,11 +174,12 @@ collect_defer_closes_ex(sm *Sema, must_cl *Vec<uint>, s, n uint, all_out, must_o
   elif k in SK_TRUST, SK_DEFER: collect_defer_closes_ex(sm, must_cl, st.a, st.b, all_out, must_out, is_must)
 
 struct RawAct: key, lid uint, kind, val byte
-struct RawRep: sid, slot, lid uint, live byte
+struct RawRep: sid, slot, lid, target, child uint, live byte, in_trust bool
 
 struct LiveCtx:
  fid, nloc, arg_eid, br_key uint; br_kind byte; active, in_ambig bool
  elig, exit_live, need_flag, has_rep Vec<byte>
+ fields Vec<drop_field.FieldSlot>
  loc_info Vec<LocDrop>; pend_vid, unp_sid Vec<uint>; acts Vec<RawAct>; reps Vec<RawRep>; unps Vec<UnpDrop>; pends Vec<PendDrop>
  rep_idx, act_seen, unp_seen, pend_seen map.U64Map
 
@@ -189,7 +190,7 @@ live_reset(lc *LiveCtx, fid, nloc uint) uses alloc:
  lc.fid = fid; lc.nloc = nloc; lc.arg_eid = NO; lc.br_key = NO; lc.br_kind = 0; lc.active = false; lc.in_ambig = false
  safety_arena.zero_bvec(&lc.elig, nloc); safety_arena.zero_bvec(&lc.exit_live, nloc); safety_arena.zero_bvec(&lc.need_flag, nloc); safety_arena.zero_bvec(&lc.has_rep, nloc)
  lc.loc_info.clear(); for _i..nloc: lc.loc_info.push(LocDrop{ty=NO cfid=NO flag_lid=NO})
- lc.pend_vid.clear(); lc.acts.clear(); lc.reps.clear(); lc.unps.clear(); lc.unp_sid.clear(); lc.pends.clear()
+ lc.fields.clear(); lc.pend_vid.clear(); lc.acts.clear(); lc.reps.clear(); lc.unps.clear(); lc.unp_sid.clear(); lc.pends.clear()
  if lc.rep_idx.len > 0: clear_u64map(&lc.rep_idx)
  if lc.act_seen.len > 0: clear_u64map(&lc.act_seen)
  if lc.unp_seen.len > 0: clear_u64map(&lc.unp_seen)
@@ -213,7 +214,7 @@ transferred(lc *LiveCtx,v,id,parent uint) bool:
  lc.act_seen.has(_act_key(AK_EXPR,id,v,ACT_DISARM)) || (parent!=NO && lc.act_seen.has(_act_key(AK_EXPR,parent,v,ACT_DISARM)))
 
 _add_act(lc *LiveCtx, kind byte, key, lid uint, val byte) uses alloc mem:
- if key == NO || lid >= lc.nloc || lc.elig[lid] == 0: return
+ if key==NO || lid>=lc.nloc+lc.fields.len || (lid<lc.nloc && lc.elig[lid]==0): return
  k=_act_key(kind,key,lid,val)
  if lc.act_seen.has(k): return
  lc.act_seen.set(k, 1); lc.acts.push(RawAct{=key lid kind val})
@@ -252,10 +253,12 @@ note_no_skip(sc *SCtx, eid uint) uses alloc mem:
  lc.pend_seen.set(eid, 1); lc.active = true
  lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=NO fi=0 ln=0 col=0 in_trust=false is_discard=false})
 
-on_close_vid(sc *SCtx, cid, vid uint, path str, st *State) uses alloc mem:
- lc = &sc.dl
- if lc.in_ambig || path.len > 0 || vid >= lc.nloc || lc.elig[vid] == 0: return
- if vid < st.live.len: st.live[vid] = LV_DEAD
+on_close_vid(sc *SCtx, cid, vid uint, path str, st *State, fi, ln, col uint) uses alloc mem io:
+ if vid>=sc.dl.nloc || sc.dl.elig[vid]==0: return
+ if path.len>0 { vid=drop_field.closed_slot(sc,cid,vid,path,fi,ln,col); if vid==NO: return }
+ elif sc.dl.in_ambig: return
+ elif vid<st.live.len: st.live[vid]=LV_DEAD
+ lc=&sc.dl
  if (cid & (1 << 29)) != 0: _add_act(lc, AK_STMT, cid & (~(1 << 29)), vid, ACT_DISARM)
  elif cid < sc.sm.ctx.exprs.len: _add_act(lc, AK_EXPR, cid, vid, ACT_DISARM)
 
@@ -296,13 +299,21 @@ arm_call_args(sc *SCtx, id, rk, r1, ea, ed, eival uint, st *State) uses alloc me
   if rk == RK_IFACE_CALL: note_arm(sc, false, id, ctx.exprs[ea].a, st)
   for ai..eival { av = ctx.cargs[ed + ai].val; at = sm.einfo[av].ty; if at != NO && ((sm.is_ptr(at) && !sm.is_const_ptr(at)) || contains_mut_ptr0(sm, at)): note_arm(sc, false, id, peel_casts(ctx, av), st) }
 
-note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem:
- lc = &sc.dl
- if lid >= lc.nloc || lc.elig[lid] == 0 || lid >= st.live.len: return
+// Rebinding clears closed paths. Validate the previous value first.
+_check_whole(sc *SCtx, st *State, v uint) uses alloc mem io:
+ ld=sc.dl.loc_info[v]
+ if partial_drop(sc,st,v,"",ld.ty):
+  nm=lname(sc,v)
+  emit_e123(sc,v|(1<<26),ld.fi,ld.ln,ld.col,trust { pool.join3(&sc.sm.ctx.sp, "cannot implicitly close '", nm, "' with a closed field") })
+
+note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem io:
+ if lid >= sc.dl.nloc || sc.dl.elig[lid] == 0 || lid >= st.live.len: return
  lv = st.live[lid]; if lv == 0: lv = LV_DEAD
+ if st.cpaths.len>0 && (lv & LV_LIVE) != 0: _check_whole(sc, st, lid)
+ lc = &sc.dl
  k = (sid << 16) | slot
  if idx = lc.rep_idx.get(k) { lc.reps[idx].live |= lv; lv = lc.reps[idx].live }
- else { lc.rep_idx.set(k, lc.reps.len); lc.reps.push(RawRep{=sid slot lid live=lv}) }
+ else { lc.rep_idx.set(k, lc.reps.len); lc.reps.push(RawRep{=sid slot lid live=lv target=NO}) }
  if (lv & LV_LIVE) != 0: lc.has_rep[lid] = 1
  if lv == LV_BOTH: lc.need_flag[lid] = 1
  st.live[lid] = LV_LIVE
@@ -344,8 +355,7 @@ run_imp_cleanup(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
  sc.dl.exit_live[v] |= lv
  if (lv & LV_LIVE) == 0: return
  ty = sc.dl.loc_info[v].ty
- if partial_drop(sc, st, v, "", ty):
-  nm = lname(sc, v); emit_e123(sc, it.cid, it.fi, it.ln, it.col, trust { pool.join3(&sc.sm.ctx.sp, "cannot implicitly close '", nm, "' with a closed field") })
+ if st.cpaths.len>0: _check_whole(sc, st, v)
  _=safety_defer.check_cleanup_borrow(sc, st, v, ty, it.cid, it.fi, it.ln, it.col, implicit=true)
  n = sc.iter_own.len; sc.iter_own.len = 0
  invalidate_owner(sc, st, v, NO, it.cid | (1 << 30), it.fi, it.ln, it.col, true)
@@ -362,8 +372,7 @@ on_try_exit(sc *SCtx, st *State) uses alloc mem io:
   v = it.bind_vid
   if v < st.live.len && v < sc.dl.nloc && sc.dl.elig[v] != 0 && st.live[v] != 0:
    sc.dl.exit_live[v] |= st.live[v]
-   if (st.live[v] & LV_LIVE) != 0 && partial_drop(sc, st, v, "", sc.dl.loc_info[v].ty):
-    nm = lname(sc, v); emit_e123(sc, it.cid, it.fi, it.ln, it.col, trust { pool.join3(&sc.sm.ctx.sp, "cannot implicitly close '", nm, "' with a closed field") })
+   if st.cpaths.len>0 && (st.live[v] & LV_LIVE) != 0: _check_whole(sc, st, v)
 
 ret_direct_vid(sc *SCtx, eid, exit_base uint) uint:
  if !sc.dl.active || eid == NO: return NO
@@ -374,14 +383,14 @@ ret_direct_vid(sc *SCtx, eid, exit_base uint) uint:
  for i in exit_base..sc.cleanups.len { if sc.cleanups[i].kind == CK_IMP && sc.cleanups[i].bind_vid == v: return v }
  NO
 
-_push_grouped_acts(d *Drops, is_stmt bool, raw *Vec<RawAct>, loc_info *Vec<LocDrop>, kind byte) uses alloc mem:
- n = raw.len
+_push_grouped_acts(d *Drops, is_stmt bool, lc *LiveCtx, kind byte) uses alloc mem:
+ raw=&lc.acts; n=raw.len
  for i..n:
   if raw[i].kind != kind: continue
-  fl = loc_info[raw[i].lid].flag_lid; key = raw[i].key
+  fl = drop_field.flag(lc,raw[i].lid); key = raw[i].key
   if fl == NO || (if is_stmt: d.stmt_act_map.has(key) else: d.expr_act_map.has(key)): continue
   s0 = d.flag_acts.len
-  for j in i..n { if raw[j].kind == kind && raw[j].key == key { flj = loc_info[raw[j].lid].flag_lid; if flj != NO { d.flag_acts.push(FlagAct{flag_lid=flj val=raw[j].val}) } } }
+  for j in i..n { if raw[j].kind == kind && raw[j].key == key { flj = drop_field.flag(lc,raw[j].lid); if flj != NO { d.flag_acts.push(FlagAct{flag_lid=flj val=raw[j].val}) } } }
   pk = (s0 << 32) | (d.flag_acts.len - s0)
   if is_stmt: d.stmt_act_map.set(key, pk) else: d.expr_act_map.set(key, pk)
 
@@ -396,19 +405,23 @@ commit_fn(lc *LiveCtx, sm *Sema, fid uint) uses alloc mem:
   kd = if el == LV_BOTH || nf_: DROP_FLAG elif el == LV_LIVE: DROP_STATIC else: DROP_NONE
   fl = NO; if kd == DROP_FLAG { fl = sm.fns[fid].nlocals; sm.fns[fid].nlocals++ }
   lc.loc_info[lid].kind = kd; lc.loc_info[lid].flag_lid = fl; lc.loc_info[lid].has_rep = hr
-  if kd != DROP_NONE || hr: any_act = true
+  if lc.fields.len>0: drop_field.assign_flags(lc,sm,fid,lid)
+  if kd != DROP_NONE || hr || lc.loc_info[lid].has_field_rep: any_act = true
  if !any_act: return
  d = &sm.drops
  d.fn_has_drop[fid] = 1; d.fn_flag_s[fid] = orig; d.fn_flag_n[fid] = sm.fns[fid].nlocals - orig
  d.fn_loc_s[fid] = d.loc_drops.len; d.fn_loc_n[fid] = orig
  for lid..orig: d.loc_drops.push(lc.loc_info[lid])
- _push_grouped_acts(d, false, &lc.acts, &lc.loc_info, AK_EXPR)
- _push_grouped_acts(d, true, &lc.acts, &lc.loc_info, AK_STMT)
+ _push_grouped_acts(d, false, lc, AK_EXPR)
+ _push_grouped_acts(d, true, lc, AK_STMT)
  for i..lc.acts.len { a = lc.acts[i]; if a.kind >= AK_IF { fl = lc.loc_info[a.lid].flag_lid; if fl != NO { d.branch_act_map.set((((a.kind - AK_IF) as uint) << 32) | a.key, fl) } } }
  for i..lc.reps.len:
   r = lc.reps[i]; ld = lc.loc_info[r.lid]
   rk = if r.live == LV_BOTH: REP_FLAG elif r.live == LV_LIVE: REP_STATIC else: REP_NONE
-  if rk != REP_NONE || ld.flag_lid != NO { d.rep_map.set((r.sid << 16) | r.slot, d.rep_acts.len); d.rep_acts.push(RepAct{=fid lid=r.lid cfid=NO flag_lid=ld.flag_lid kind=rk}) }
+  fl=if r.target==NO: ld.flag_lid else: lc.fields[r.child].flag
+  if rk==REP_NONE && fl==NO: continue
+  d.rep_map.set((r.sid << 16) | r.slot, d.rep_acts.len)
+  d.rep_acts.push(RepAct{=fid lid=r.lid cfid=NO flag_lid=fl target=r.target kind=rk in_trust=r.in_trust})
  for i..lc.unps.len:
   sid = lc.unp_sid[i]; if d.unp_map.has(sid): continue
   s0 = d.unp_drops.len
@@ -452,7 +465,7 @@ _fresh_base(sm *Sema, base uint, storage bool) bool:
   if f.recv != NO: return false
   n = f.body_n; start = f.body_s; fid = ci.r1
   if storage && safety_field.fresh_storage(sm, fid, sm.einfo[base].ty): return true
-  v = safety_pointer.getter_result(sm, fid)
+  v = safety_util.getter_result(sm, fid)
   if v == NO && n == 2:
    first = sm.ctx.stmts[sm.ctx.ids[start]]; last = sm.ctx.stmts[sm.ctx.ids[start + 1]]
    if first.kind == SK_GUARD && first.b == GK_FAIL && !fstr.expr_may_exit(sm.ctx, first.a):

@@ -1,25 +1,16 @@
-/// Minimal RFC 3986 URL parser, percent-encoder/decoder, and query helpers.
+/// Minimal RFC 3986 URL parser, percent-encoder/decoder, path normalizer, and query helpers.
 
 import std/str
 
 /// Parsed HTTP(S) URL borrowing slices from the original input string.
 struct Url: scheme, host, path, query str, port uint
 
-// 0..15 are hex digits, 16 marks other unreserved bytes, 17 needs escaping.
-const _CLASS byte[256]=[
- 17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,
- 17,17,17,17,17,17,17,17,17,17,17,17,17,16,16,17,0,1,2,3,4,5,6,7,8,9,17,17,17,17,17,17,
- 17,10,11,12,13,14,15,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,17,17,17,16,
- 17,10,11,12,13,14,15,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,17,17,16,17,
- 17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,
- 17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,
- 17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,
- 17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17
-]
+// 256B register-hoisted LUT ('0'+0..15: hex, '@': other unres, 'A': sub-delim, 'B': other).
+const _CLS = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBABAAAAAAA@@B0123456789BABABBB:;<=>?@@@@@@@@@@@@@@@@@@@@BBBB@B:;<=>?@@@@@@@@@@@@@@@@@@@@BBB@BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 
-_is_unres(c byte) bool: _CLASS[c]!=17
-
-_is_sub_delim(c byte) bool: c<64&&((0x2800_1fd2_0000_0000>>(c as uint))&1)!=0
+_cls(c byte) uint: (_CLS[c as uint]-'0') as uint
+_is_unres(c byte) bool: _CLS[c as uint]<='@'
+_is_sub_delim(c byte) bool: _CLS[c as uint]=='A'
 
 _is_ipv4(s str) bool:
  i=0; octs=0
@@ -45,7 +36,7 @@ _is_ipv6(h str) bool:
  while i<h.len:
   st=i
   while i<h.len&&h[i]!=':'&&h[i]!='.':
-   if _CLASS[h[i]]>15: return false
+   if _CLS[h[i] as uint]>'?': return false
    i++
   if i<h.len&&h[i]=='.':
    if !_is_ipv4(h[st..h.len]): return false
@@ -62,126 +53,154 @@ _is_ipv6(h str) bool:
    if i==h.len: break
  if has_dc: grps<=7 else: grps==8
 
-_u32_le(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
-_u64_le(p const *byte,o uint) uint:
- (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
-
 /// Parses `http://host[:port][/path][?query]` or `https://...` (strips `#fragment`).
-/// Rejects control chars, whitespace, userinfo (`@`), backslashes, empty hosts, and ports outside `1..=65535`.
+/// Rejects control chars, whitespace, userinfo (`@`), backslashes, empty hosts,
+/// invalid `%XX` / `%00` escapes, and ports outside `1..=65535`.
 parse(s str) Url!badurl:
- n=s.len; ok=true; scheme=""; port=0; i=0; ae=n; host=""
- trust:
-  p=s.ptr as const *byte; lut=_CLASS.ptr as const *byte; k=0
-  while n-k>=8:
-   w=_u64_le(p,k); bs=w^0x5c5c_5c5c_5c5c_5c5c
-   m=(w|(w-0x2121_2121_2121_2121)|(w+0x0101_0101_0101_0101)|((bs-0x0101_0101_0101_0101)&(~bs)))&0x8080_8080_8080_8080
-   if m!=0 { ok=false; break }
-   k+=8
-  if ok:
-   while k<n { c=p[k]; if c<=0x20||c>=0x7f||c=='\\' { ok=false; break }; k++ }
-  if ok:
-   if n>=8&&(_u64_le(p,0)|0x0000_0020_2020_2020)==0x2f2f_3a73_7074_7468 { scheme="https"; port=443; i=8 }
-   elif n>=7&&(_u32_le(p,0)|0x2020_2020)==0x7074_7468&&p[4]==':'&&p[5]=='/'&&p[6]=='/' { scheme="http"; port=80; i=7 }
-   else: ok=false
-  if ok:
-   if i>=n: ok=false
-   elif p[i]=='[':
-    k=i+1
-    while k<n&&p[k]!=']': k++
-    if k>=n||k<=i+1: ok=false
-    else:
-     host=s[i+1..k]
-     if !_is_ipv6(host): ok=false
-     else:
-      k++
-      if k<n&&p[k]==':':
-       k++; ps=k; pv=0
-       while k<n&&'0'<=p[k]<='9' { pv=pv*10+((p[k]-'0') as uint); k++; if k-ps>5: break }
-       if k==ps||k-ps>5||pv==0||pv>65535: ok=false else: port=pv
-      if ok&&k<n&&p[k]!='/'&&p[k]!='?'&&p[k]!='#': ok=false
-      ae=k
-   else:
-    k=i
-    while k<n:
-     c=p[k]
-     if lut[c]!=17||_is_sub_delim(c): k++
-     elif c=='%':
-      if n-k<3||(lut[p[k+1]]|lut[p[k+2]])>15 { ok=false; break }
-      k+=3
-     else: break
-    if ok&&k==i: ok=false
-    if ok:
-     host=s[i..k]
-     if k<n&&p[k]==':':
-      k++; ps=k; pv=0
-      while k<n&&'0'<=p[k]<='9' { pv=pv*10+((p[k]-'0') as uint); k++; if k-ps>5: break }
-      if k==ps||k-ps>5||pv==0||pv>65535: ok=false else: port=pv
-     if ok&&k<n&&p[k]!='/'&&p[k]!='?'&&p[k]!='#': ok=false
-     ae=k
- ok else badurl
- end=n; qi=n
- if ae<end:
-  if k=str.index_of_byte(s[ae..],'#'): end=ae+k
-  qi=ae+(str.index_of_byte(s[ae..end],'?') ?? (end-ae))
+ n=s.len
+ if n<8: fail badurl
+ w0=(s[0] as uint)|((s[1] as uint)<<8)|((s[2] as uint)<<16)|((s[3] as uint)<<24)|((s[4] as uint)<<32)|((s[5] as uint)<<40)|((s[6] as uint)<<48)|((s[7] as uint)<<56)
+ scheme="https"; port=443; i=8
+ if (w0|0x0000_0020_2020_2020)==0x2f2f_3a73_7074_7468:
+  if n<9: fail badurl
+ elif ((w0&0xffff_ffff)|0x2020_2020)==0x7074_7468&&s[4]==':'&&s[5]=='/'&&s[6]=='/':
+  scheme="http"; port=80; i=7
+ else: fail badurl
+ k=i; host=""
+ if i>=n: fail badurl
+ if s[i]=='[':
+  k=i+1
+  while k<n&&s[k]!=']': k++
+  if k>=n||k<=i+1: fail badurl
+  host=s[i+1..k]
+  if !_is_ipv6(host): fail badurl
+  k++
+ else:
+  while k<n:
+   c=s[k]
+   if _CLS[c as uint]<='A': k++
+   elif c=='%':
+    if n-k<3: fail badurl
+    hi=_CLS[s[k+1] as uint]-'0'; lo=_CLS[s[k+2] as uint]-'0'
+    if (hi|lo)>15||(hi|lo)==0: fail badurl
+    k+=3
+   else: break
+  if k==i: fail badurl
+  host=s[i..k]
+ if k<n&&s[k]==':':
+  k++; ps=k; pv=0
+  while k<n&&'0'<=s[k]<='9':
+   pv=pv*10+((s[k]-'0') as uint); k++
+   if k-ps>5: fail badurl
+  if k==ps||pv==0||pv>65535: fail badurl
+  port=pv
+ if k<n&&s[k]!='/'&&s[k]!='?'&&s[k]!='#': fail badurl
+ ae=k; has_pct=0; end=n; qi=n
+ while k<=n&&n-k>=8:
+  w=(s[k] as uint)|((s[k+1] as uint)<<8)|((s[k+2] as uint)<<16)|((s[k+3] as uint)<<24)|((s[k+4] as uint)<<32)|((s[k+5] as uint)<<40)|((s[k+6] as uint)<<48)|((s[k+7] as uint)<<56)
+  bs=w^0x5c5c_5c5c_5c5c_5c5c
+  if ((w|(w-0x2121_2121_2121_2121)|(w+0x0101_0101_0101_0101)|((bs-0x0101_0101_0101_0101)&(~bs)))&0x8080_8080_8080_8080)!=0: fail badurl
+  xp=w^0x2525_2525_2525_2525; has_pct|=(xp-0x0101_0101_0101_0101)&(~xp)
+  if end==n { xh=w^0x2323_2323_2323_2323; mh=((xh-0x0101_0101_0101_0101)&(~xh))&0x8080_8080_8080_8080; if mh!=0: end=k+(ctz(mh)>>3) }
+  if qi==n { xq=w^0x3f3f_3f3f_3f3f_3f3f; mq=((xq-0x0101_0101_0101_0101)&(~xq))&0x8080_8080_8080_8080; if mq!=0: qi=k+(ctz(mq)>>3) }
+  k+=8
+ while k<n:
+  c=s[k]
+  if c<=0x20||c>=0x7f||c=='\\': fail badurl
+  if c=='%': has_pct=0x80
+  elif c=='#'&&end==n: end=k
+  elif c=='?'&&qi==n: qi=k
+  k++
+ if (has_pct&0x8080_8080_8080_8080)!=0:
+  p=ae
+  while str.index_of_byte(s[p..],'%') as off:
+   p+=off
+   if p>n||n-p<3: fail badurl
+   hi=_CLS[s[p+1] as uint]-'0'; lo=_CLS[s[p+2] as uint]-'0'
+   if (hi|lo)>15||(hi|lo)==0: fail badurl
+   p+=3
+ if qi>end: qi=end
  path=if qi>ae: s[ae..qi] else: "/"
  query=if qi<end: s[qi+1..end] else: ""
  Url{=scheme host path query port}
 
+/// Normalizes a URL path per RFC 3986 §5.2.4 (resolves `.` and `..` segments without escaping `/`).
+normalize_path(path str) str.Buf uses alloc:
+ n=path.len
+ if n==0 { out=str.buf_with_cap(1); out.push_byte('/'); return out }
+ out=str.buf_with_cap(n)
+ i=0
+ while i<n:
+  if path[i]=='/':
+   if i+1<n&&path[i+1]=='.':
+    if i+2==n { out.push_byte('/'); break }
+    if i+2<n&&path[i+2]=='/' { i+=2; continue }
+    if i+2<n&&path[i+2]=='.'&&(i+3==n||(i+3<n&&path[i+3]=='/')):
+     while out.len>0&&out[out.len-1]!='/': out.truncate(out.len-1)
+     if out.len>0: out.truncate(out.len-1)
+     if i+3==n { out.push_byte('/'); break }
+     i+=3; continue
+   j=i+1; while j<n&&path[j]!='/': j++
+   out.push(path[i..j]); i=j
+  else:
+   if path[i]=='.':
+    if i+1==n: break
+    if i+1<n&&path[i+1]=='/' { i+=2; continue }
+    if i+1<n&&path[i+1]=='.'&&(i+2==n||(i+2<n&&path[i+2]=='/')) { i=if i+2==n: n else: i+3; continue }
+   j=i; while j<n&&path[j]!='/': j++
+   out.push(path[i..j]); i=j
+ if out.len==0&&path.len>0&&path[0]=='/': out.push_byte('/')
+ out
+
+const _HEX = "0123456789ABCDEF"
+
 /// Percent-encodes `s` per RFC 3986 (leaves `A-Za-z0-9-_.~` unescaped).
 encode(s str) str.Buf uses alloc:
- hex="0123456789ABCDEF"; n=s.len
+ n=s.len
  if n==0: return str.buf_new()
- if n<=1024:
-  b=str.buf_with_cap(n*3)
-  trust:
-   p=s.ptr as const *byte; lut=_CLASS.ptr as const *byte; hp=hex.ptr as const *byte
-   bp=b.ptr; o=0
-   for i..n:
-    c=p[i]
-    if lut[c]!=17 { bp[o]=c; o++ }
-    else { bp[o]='%'; bp[o+1]=hp[c>>4]; bp[o+2]=hp[c&15]; o+=3 }
-   b.len=o
-  return b
- b=str.buf_with_cap(if n>0x3fff_ffff_ffff_ffff: 256 else: n+(n>>1)+8)
- i=0; run=0; o=0
- trust:
-  p=s.ptr as const *byte; lut=_CLASS.ptr as const *byte; hp=hex.ptr as const *byte
-  bp=b.ptr; cap=b.cap
-  while i<n:
-   c=p[i]
-   if lut[c]!=17 { i++; continue }
-   rl=i-run
-   if rl+3>cap-o { b.len=o; b.reserve(rl+3); bp=b.ptr; cap=b.cap }
-   if rl>0 { memcpy(bp+o,p+run,rl); o+=rl }
-   bp[o]='%'; bp[o+1]=hp[c>>4]; bp[o+2]=hp[c&15]; o+=3
-   i++; run=i
-  rl=i-run
-  if rl>0:
-   if rl>cap-o { b.len=o; b.reserve(rl); bp=b.ptr }
-   memcpy(bp+o,p+run,rl); o+=rl
-  b.len=o
+ i=0
+ while i<n&&_CLS[s[i] as uint]<='@': i++
+ if i==n { b=str.buf_with_cap(n); b.push(s); return b }
+ cap=if n<=1024: n*3 elif n>0x3fff_ffff_ffff_ffff: 256 else: n+(n>>1)+8
+ b=str.buf_with_cap(cap)
+ if i>0: b.push(s[..i])
+ tmp byte[256]
+ while i<n:
+  o=0
+  while i<n&&o<=252:
+   c=s[i] as uint
+   if _CLS[c]<='@':
+    tmp[o]=c as byte; o++; i++
+    while i<n&&o<=252&&_CLS[s[i] as uint]<='@' { tmp[o]=s[i]; o++; i++ }
+   else:
+    tmp[o]='%'; tmp[o+1]=_HEX[c>>4]; tmp[o+2]=_HEX[c&15]; o+=3; i++
+  b.push(tmp[..o] as str)
  b
 
 /// Strict RFC 3986 percent-decoder (fails `badurl` on truncated or non-hex `%XX`).
 decode(s str) str.Buf!badurl uses alloc:
  n=s.len
  if n==0: return str.buf_new()
+ first=str.index_of_byte(s,'%') else { b=str.buf_with_cap(n); b.push(s); return b }
  b=str.buf_with_cap(n)
- i=0; o=0
- trust:
-  p=s.ptr as const *byte; bp=b.ptr; hl=_CLASS.ptr as const *byte
-  while i<n:
-   while n-i>=8:
-    w=_u64_le(p,i); q=w^0x2525_2525_2525_2525
+ if first>0: b.push(s[..first])
+ tmp byte[256]; i=first
+ while i<n:
+  o=0
+  while i<n&&o<256:
+   while i<=n&&n-i>=8&&o<=248:
+    w=(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56)
+    q=w^0x2525_2525_2525_2525
     if (((q-0x0101_0101_0101_0101)&(~q))&0x8080_8080_8080_8080)!=0: break
-    memcpy(bp+o,&w,8); o+=8; i+=8
-   while i<n&&p[i]!='%' { bp[o]=p[i]; o++; i++ }
-   if i==n: break
-   n-i>=3 else badurl
-   hi=hl[p[i+1]]; lo=hl[p[i+2]]
-   (hi|lo)<=15 else badurl
-   bp[o]=((hi<<4)|lo) as byte; o++; i+=3
-  b.len=o
+    tmp[o]=s[i]; tmp[o+1]=s[i+1]; tmp[o+2]=s[i+2]; tmp[o+3]=s[i+3]; tmp[o+4]=s[i+4]; tmp[o+5]=s[i+5]; tmp[o+6]=s[i+6]; tmp[o+7]=s[i+7]
+    o+=8; i+=8
+   while i<n&&o<256&&s[i]!='%' { tmp[o]=s[i]; o++; i++ }
+   if i>=n||o>=256: break
+   if n-i<3: fail badurl
+   hi=_CLS[s[i+1] as uint]-'0'; lo=_CLS[s[i+2] as uint]-'0'
+   if (hi|lo)>15: fail badurl
+   tmp[o]=((hi<<4)|lo) as byte; o++; i+=3
+  b.push(tmp[..o] as str)
  b
 
 /// Returns the first raw (undecoded) value for `key` in an `&`-separated query string.
@@ -193,9 +212,9 @@ query_get(query,key str) ?str:
   amp=i+(str.index_of_byte(query[i..],'&') ?? (query.len-i))
   if amp>i&&amp-i>=key.len:
    part=query[i..amp]
-   if part[..key.len]==key:
+   if key.len<=part.len&&part[..key.len]==key:
     if key.len==part.len: return ""
-    if part[key.len]=='=': return part[key.len+1..]
+    if key.len<part.len&&part[key.len]=='=': return part[key.len+1..]
   if amp==query.len: break
   i=amp+1
  none
@@ -250,8 +269,8 @@ test "url parse, encode/decode, and query":
   c=k as byte; all[k]=c
   exp_u=('A'<=c<='Z')||('a'<=c<='z')||('0'<=c<='9')||c=='-'||c=='_'||c=='.'||c=='~'
   assert(_is_unres(c)==exp_u&&_is_sub_delim(c)==(c in '!','$','&','\'','(',')','*','+',',',';','='))
-  exp_h=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint elif exp_u: 16 else: 17
-  assert(_CLASS[k]==exp_h)
+  exp_h=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint elif exp_u: 16 elif _is_sub_delim(c): 17 else: 18
+  assert(_cls(c)==exp_h)
  ea=encode(all[0..256] as str)
  da=decode(ea.as_str())?
  assert(da.as_str()==(all[0..256] as str))
@@ -259,3 +278,21 @@ test "url parse, encode/decode, and query":
  assert(ep.as_str()=="plain_unres-09.~")
  dp=decode("plain_unres-09.~")?
  assert(dp.as_str()=="plain_unres-09.~")
+
+test "url adversarial RFC 3986 hardening and path normalization":
+ // Userinfo/authority confusion, multiple @, empty host, empty port, port overflow.
+ assert(_bad_url("http://good.com@evil.com/")&&_bad_url("http://a@b@evil.com/")&&_bad_url("http://@evil.com/"))
+ assert(_bad_url("https://")&&_bad_url("http:///path")&&_bad_url("http://?q")&&_bad_url("http://#f"))
+ assert(_bad_url("http://example.com:")&&_bad_url("http://[::1]:")&&_bad_url("http://example.com:999999")&&_bad_url("http://example.com:65536/a"))
+ // IPv6 bracket matching & trailing junk.
+ assert(_bad_url("http://[]/")&&_bad_url("http://[::1]junk/a")&&_bad_url("http://[::1]:80x/")&&_bad_url("http://[[::1]]/"))
+ // CRLF, NUL, tab, DEL, non-ASCII smuggling in scheme/host/path/query/fragment.
+ assert(_bad_url("http://ex.com/\r\nX: 1")&&_bad_url("http://ex.com/?a=1\n")&&_bad_url("http://ex.com/#f\r")&&_bad_url("http://ex.com/a\x00b"))
+ assert(_bad_url("ht\x00tp://ex.com/")&&_bad_url("http://ex.com/\t")&&_bad_url("http://ex.com/\x7f")&&_bad_url("http://ex.com/\x80"))
+ // Invalid % escapes and %00 NUL smuggling in host, path, query, and fragment.
+ assert(_bad_url("http://ex.com/a%")&&_bad_url("http://ex.com/a%2")&&_bad_url("http://ex.com/a%GG")&&_bad_url("http://ex.com/a%00b"))
+ assert(_bad_url("http://ex.com/?k=%2")&&_bad_url("http://ex.com/?k=%00")&&_bad_url("http://ex.com/#%ZZ")&&_bad_url("http://a%00b/"))
+ // RFC 3986 §5.2.4 path normalization (blocks .. traversal above root).
+ n1=normalize_path("/a/b/c/./../../g"); n2=normalize_path("/../../etc/passwd"); n3=normalize_path("/a/b/..")
+ n4=normalize_path("/a/b/."); n5=normalize_path(""); n6=normalize_path("mid/content=5/../6")
+ assert(n1.as_str()=="/a/g"&&n2.as_str()=="/etc/passwd"&&n3.as_str()=="/a/"&&n4.as_str()=="/a/b/"&&n5.as_str()=="/"&&n6.as_str()=="mid/6")

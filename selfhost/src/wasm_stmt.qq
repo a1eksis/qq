@@ -130,14 +130,20 @@ _emit_return(g *WGen, eid uint):
    emit_epilog_ret(g); return
   rs = _ret_slot(g, f); sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, eid)
   wasm_reg.emit_into_slot(g, eid, f.ret, rs); _finish_ret_slot(g, rs, sk)
- else: _emit_default_ret(g)
+ else:
+  if eid != NO: _emit_discard(g, eid)
+  _emit_default_ret(g)
+
+_emit_discard(g *WGen, eid uint):
+ wasm_iface.emit_stmt_expr(g, eid)
+ if g.sm.einfo[eid].rk == tys.RK_PUSH_FSTR: emit_expr_acts(g, eid)
 
 _emit_drop(g *WGen, eid uint) { ty = g.sm.einfo[eid].ty; if ty != tys.T_VOID && ty != tys.T_ERR: emit_drop_fp(g) }
 _emit_jump(g *WGen, is_brk bool) { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, if is_brk: lc.cbase else: lc.cont_base); br(&g.b, g.depth - (if is_brk: lc.brk_d else: lc.cnt_d)) }
 
 emit_stmt(g *WGen, sid uint) uses alloc mem:
  m = g.tcur; mw = g.wcur; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
- if k == SK_EXPR { wasm_iface.emit_stmt_expr(g, st.a); if g.sm.einfo[st.a].rk == tys.RK_PUSH_FSTR: emit_expr_acts(g, st.a) }
+ if k == SK_EXPR: _emit_discard(g, st.a)
  elif k == SK_DECL:
   if wasm_reg.is_prom(g, si.var_id) { if st.b != NO { wasm_expr.emit_coerce(g, st.b, si.var_ty, NO); wasm_reg.w_set_loc(g, si.var_id) } else { i64c(&g.b, 0); w_lset(g, g.loc_wloc[si.var_id]) } }
   else { lo = g.loc_off[si.var_id]; if st.b != NO: wasm_expr.emit_into_fp(g, st.b, si.var_ty, lo) else: emit_zero_fp(g, lo, g.sm.ty_size(si.var_ty)) }
@@ -183,7 +189,7 @@ emit_stmt(g *WGen, sid uint) uses alloc mem:
 
 _emit_assign(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
  te = g.sm.ctx.exprs[st.a]
- if te.kind == EK_IDENT && te.s == "_" { wasm_iface.emit_stmt_expr(g, st.c); if g.sm.einfo[st.c].rk == tys.RK_PUSH_FSTR { emit_expr_acts(g, st.c) }; if g.sm.einfo[st.c].fallible { i32c(&g.b, 0); gset(&g.b, GLOB_ERR) }; return }
+ if te.kind == EK_IDENT && te.s == "_" { _emit_discard(g, st.c); if g.sm.einfo[st.c].fallible { i32c(&g.b, 0); gset(&g.b, GLOB_ERR) }; return }
  if si.is_new { wasm_reg.emit_into_loc(g, st.c, si.var_ty, si.var_id); return }
  tei = g.sm.einfo[st.a]; tt = tei.ty
  if st.b == AO_SET { ra = drop_plan.rep_act(g.sm, sid, 0); if ra.lid != NO { wasm_reg.emit_rep_assign(g, ra, st.c, tt); return } }

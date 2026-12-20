@@ -59,7 +59,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "build" => cmd_build(&args[1..], stdout),
         "run" => cmd_run(&args[1..], stdout),
         "test" => test::cmd_test(&args[1..], stdout),
-        "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve"
+        "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
         | "fmt" | "doc" | "lsp" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
@@ -126,6 +126,7 @@ fn print_usage() {
          Usage:\n  \
            qq init [dir]\n  \
            qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
+           qq explain E### [--json] (via bin/qq)\n  \
            qq check [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--timings] [files...]\n  \
            qq sigs [--pub] [--json] [--no-deps] [--layout] [--lines] [files...]\n  \
            qq sym <Name> [--dense] [--json] [files...]\n  \

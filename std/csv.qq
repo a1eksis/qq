@@ -54,17 +54,17 @@ struct Table:
 Table.rows() uint: if row_starts.len>0: row_starts.len-1 else: 0
 
 Table.row_len(r uint) uint:
- if r+1>=row_starts.len: return 0
+ if r>=rows(): return 0
  row_starts[r+1]-row_starts[r]
 
 Table.at(r,c uint) ?str:
- if r+1>=row_starts.len: return none
+ if r>=rows(): return none
  base=row_starts[r]
  if c>=row_starts[r+1]-base: return none
  _cell_at(src,&pool,cells[base+c])
 
 Table.get(r,c uint) str:
- assert(r+1<row_starts.len)
+ assert(r<rows())
  base=row_starts[r]
  assert(c<row_starts[r+1]-base)
  _cell_at(src,&pool,cells[base+c])
@@ -138,7 +138,7 @@ Reader._parse_row(cells *vec.Vec<_Cell>,pool *str.Buf)!badquote uses alloc:
 /// Returns `false` at EOF; fails `badquote` on malformed quotes or invalid delimiter.
 Reader.next_row(out *Row) bool!badquote uses alloc:
  out.cells.clear(); out.scratch.clear(); out.src=src
- if pos>=src.len: return false
+ if pos>=src.len&&!trailing: return false
  if _bad_delim(delim) { pos=src.len; fail badquote }
  trailing=false
  _parse_row(&out.cells,&out.scratch) !badquote { out.cells.clear(); pos=src.len; fail badquote }
@@ -232,6 +232,8 @@ test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
  // Empty input, single field, trailing comma, empty lines, CRLF & LF.
  t0=parse_all("")?; assert(t0.rows()==0&&t0.at(0,0)==none)
  t1=parse_all("solo")?; assert(t1.rows()==1&&t1.row_len(0)==1&&t1.get(0,0)=="solo")
+ last=0xffff_ffff_ffff_ffff
+ assert(t0.row_len(last)==0&&t0.at(last,0)==none&&t1.row_len(last)==0&&t1.at(last,0)==none)
  t2=parse_all("a,b,")?; assert(t2.rows()==1&&t2.row_len(0)==3&&t2.get(0,0)=="a"&&t2.get(0,1)=="b"&&t2.get(0,2)=="")
  t3=parse_all(",a,,\r\n\r\nx,y\n")?
  assert(t3.rows()==3&&t3.row_len(0)==4&&t3.get(0,0)==""&&t3.get(0,1)=="a"&&t3.get(0,3)=="")
@@ -285,6 +287,13 @@ test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
  tout=str.buf_new(); write_row(&tout,["a,b","c;d","e\"f"],';')
  assert(tout.as_str()=="a,b;\"c;d\";\"e\"\"f\"\n")
  trt=parse_all(tout.as_str(),';')?; assert(trt.get(0,0)=="a,b"&&trt.get(0,1)=="c;d"&&trt.get(0,2)=="e\"f")
+
+test "csv row after a field consumes the final empty column":
+ r=reader("a,"); sc=str.buf_new(); row=row_new()
+ a=r.next_field(&sc)? else trap()
+ assert(a.val=="a"&&!a.end_row)
+ assert(r.next_row(&row)?&&row.len()==1&&row.get(0)=="")
+ assert(!r.next_row(&row)?&&r.next_field(&sc)?==none)
 
 test "csv 10000-row stress":
  buf=str.buf_with_cap(500000)

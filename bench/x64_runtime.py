@@ -24,6 +24,15 @@ adjust(e int,p uint,neg bool) int:
  e max= if neg: -9 else: 2
  e min= if neg: -2 else: 9
  e
+// Promoting a 32-byte payload to ?Quad crosses the inline copy threshold.
+struct Quad: a,b,c,d uint
+quad(x uint) ?Quad:
+ y=x+1
+ Quad{y,y+1,y+2,y+3}
+struct Wide: buf byte[33]
+branch(x uint) ?Wide:
+ y=x+1
+ if y==8: Wide{} else: none
 enum Record: A(uint,byte), B(byte[120],byte,uint), End
 read(v *Record,x,y,m,n uint) uint:
  match v { .A(q,k) | .B(_,k,q): q+(k as uint)+x+y+m+n, _: x+y+m+n }
@@ -39,6 +48,10 @@ main() uses io:
  for i..4:
   print_i(adjust(0,i*4,true))
   print_i(adjust(0,i*4,false))
+ q=quad(7) else return
+ print_u(q.a+q.b+q.c+q.d)
+ print_u((branch(7)!=none) as uint)
+ print_u((branch(8)==none) as uint)
  pad byte[120]
  a=Record.A(42,3)
  b=Record.B(pad,7,53)
@@ -87,6 +100,7 @@ def expected_results():
     yield 0xBFFFFFFFFFFFFFFF
     yield 1
     yield from (-2, 2, -4, 4, -8, 8, -9, 9)
+    yield from (38, 1, 1)
     yield from (71, 86, 10)
     yield 4974820708380858
 

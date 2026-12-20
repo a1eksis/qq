@@ -30,12 +30,14 @@ CASES = [
         "cond_broadcast()", "tcp_listen()", "tcp_connect()", "tcp_local_port()", "tcp_accept()",
         "fd_set_nonblock()", "poll_fds()", "crc32_u8()", "crc32_u32()", "crc32_u64()",
         "popcnt()", "clz()", "ctz()", "bswap32()", "bswap64()", "sys_random()", "asm_u32()",
+        'tcp_connect("x",1,false,i,i)',
         "sha256_block()", "drop_val()", "umulh()",
     ), "E111"),
     _check("types", (
         "puts(1)", 'print_u("x")', "print_f(true)", "assert(1)", "alloc(false)",
         'align_up(u,"x")', "getenv(true)", "sys_read_dir(1)", 'open_fd("x",0,true)',
         "arg(false)", "atomic_store(p,true)", 'popcnt("x")', "sleep_ns(true)",
+        'tcp_connect("x",1,i)', 'tcp_connect("x",1,false,true)',
         'tcp_connect("x",false)', "fd_set_nonblock(i,1)", "thread_spawn(false,u)",
     ), "E116"),
     _check("pointers", (
@@ -52,6 +54,7 @@ CASES = [
     _check("valid", (
         "sizeof(uint)", "uint(1)", "load(cp)", "store(p,u)", "memcpy(b,cb,1)",
         "read_fd(i,b,1)", "write_fd(i,cb,1)", "assert(true)", "atomic_store(p,u)",
+        'tcp_connect("x",u)', 'tcp_connect("x",u,true)', 'tcp_connect("x",u,false,i)',
         "thread_spawn(u,u)", "fd_set_nonblock(i,true)", "align_up(u,8)",
     )),
 ]

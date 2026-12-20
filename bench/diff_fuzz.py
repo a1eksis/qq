@@ -12,6 +12,7 @@ and interfaces — then compares exact stdout + exit code across:
   4. selfhost `aarch64 --release`
   5. selfhost `interp`
   6. selfhost `wasm32` (executed via Node.js; all batches incl. iface)
+  7–8. optional selfhost x86_64-linux (dev and release via --x64-runner)
 """
 from __future__ import annotations
 
@@ -183,10 +184,16 @@ def gen_closure_fstr_fn(rng: random.Random, idx: int) -> str:
 
 
 def gen_struct_copy_bce_fn(rng: random.Random, idx: int) -> str:
-    # Exercise 24B, 64B, 112B, 144B struct copy/zero (LDP/STP paths) + Vec BCE + slices
+    # The optional tag can push a small payload past the inline copy threshold.
     n = rng.randint(8, 24)
+    size = (31, 32, 33, 40, 64, 65, 127)[n % 7]
     return "\n".join([
-        f"_fn_{idx}(seed uint) uint uses alloc:",
+        f"struct Tail{idx}: data byte[{size}]",
+        f"_tail_{idx}(x uint) ?Tail{idx}:",
+        f" y=x+1",
+        f" if y==8: Tail{idx}{{}} else: none",
+        f"_fn_{idx}(seed uint) uint uses alloc panic:",
+        f" if _tail_{idx}(7)==none||_tail_{idx}(8)!=none: trap()",
         f" b1 = Big96{{a=[seed, seed+1, seed+2, seed+3, seed+4, seed+5, seed+6, seed+7, seed+8, seed+9, seed+10, seed+11]}}",
         f" b2 = b1; b3 Big96; b3 = b2",
         f" use v = vec.with_cap<uint>({n})",
@@ -731,9 +738,9 @@ FieldBox.mutate_around_call(k uint) uint:
  self.u = self.u + mid; u++; b = (mid & 0xff) as byte; w = 0 as word; w++; iw--; iu--
  mid ^ u ^ (w as uint) ^ (b as uint) ^ ((ib as int) as uint) ^ (iu as uint)
 FieldBox.addr_self(k uint) uint:
+ u = u + k
+ w = w ^ (k as word)
  p = &self
- (*p).u = (*p).u + k
- (*p).w = (*p).w ^ (k as word)
  (*p).u ^ ((*p).w as uint)
 FieldBox.sib_tail_to_fn(a, b uint) uint:
  return _sib_leaf_dst(u, a, b)
@@ -846,7 +853,7 @@ MulBox.eval(x uint) uint: x * k + 1
 """
 
 
-def build_batch_program(seed: int, n_fns: int, with_iface: bool) -> str:
+def batch_programs(seed: int, n_fns: int, with_iface: bool):
     rng = random.Random(seed)
     order = [
         gen_arith_fn,
@@ -871,34 +878,48 @@ def build_batch_program(seed: int, n_fns: int, with_iface: bool) -> str:
     rng.shuffle(order)
     if with_iface:
         order.insert(0, gen_iface_fn)
-    parts = [PREAMBLE_COMMON]
-    if with_iface:
-        parts.append(PREAMBLE_IFACE)
+    prelude = PREAMBLE_COMMON + (PREAMBLE_IFACE if with_iface else "")
+    # Keep RNG draws and function IDs stable when splitting a large batch.
+    functions = []
     for i in range(n_fns):
-        g = order[i] if i < len(order) else rng.choice(order)
-        parts.append(g(rng, i))
-    main_lines = ["main() uses alloc io mem:"]
-    for i in range(n_fns):
-        s_in = rng.randint(1, 0xffffffff)
-        main_lines.append(f" print_u(_fn_{i}({s_in}))")
-    parts.append("\n".join(main_lines) + "\n")
-    return "\n\n".join(parts)
+        gen = order[i] if i < len(order) else rng.choice(order)
+        functions.append(gen(rng, i))
+    calls = [f" print_u(_fn_{i}({rng.randint(1, 0xffffffff)}))" for i in range(n_fns)]
+    first = 0
+    while first < n_fns:
+        end = first
+        lines = prelude.count("\n") + 1
+        while end < n_fns:
+            lines += functions[end].count("\n") + 2
+            if lines > 500:
+                break
+            end += 1
+        assert end > first, "a single generated function plus helpers exceeds 500 lines"
+        main = ["main() uses alloc io mem panic:", *calls[first:end]]
+        source = prelude + "\n".join([*functions[first:end], *main]) + "\n"
+        assert len(source.splitlines()) <= 500
+        yield first, end - first, source
+        first = end
 
 
-def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args) -> str:
+def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args, first, count) -> str:
     def run(*cmd):
         return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
 
     reference = None
     mismatches = []
-    for name, compiler, target, flags in (
+    profiles = [
         ("stage0", args.stage0, "native", ("--release",)),
         ("native_rel", args.qq, "native", ("--release",)),
         ("a64_dev", args.qq, "aarch64", ()),
         ("a64_rel", args.qq, "aarch64", ("--release",)),
         ("interp", args.qq, "interp", ()),
         ("wasm32", args.qq, "wasm32", ()),
-    ):
+    ]
+    if args.x64_runner:
+        profiles += [("x64_dev", args.qq, "x86_64-linux", ()),
+                     ("x64_rel", args.qq, "x86_64-linux", ("--release",))]
+    for name, compiler, target, flags in profiles:
         if target == "interp":
             result = run(compiler, "run", "-t", target, src)
         else:
@@ -906,34 +927,41 @@ def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args) -> 
             build = run(compiler, "build", "-t", target, *flags, src, "-o", exe)
             if build.returncode:
                 return f"{name} build failed ({build.returncode})\n{build.stdout}{build.stderr}"
-            result = run("node", wasm_js, exe) if target == "wasm32" else run(exe)
+            if target == "x86_64-linux":
+                result = run(args.x64_runner, exe)
+            elif target == "wasm32":
+                result = run("node", wasm_js, exe)
+            else:
+                result = run(exe)
 
         if result.returncode:
             return f"{name} failed ({result.returncode})\n{result.stderr}"
         if reference is None:
             reference = result.stdout
-            if len(reference.splitlines()) != args.fns:
-                return f"stage0 printed {len(reference.splitlines())} results, expected {args.fns}"
+            if len(reference.splitlines()) != count:
+                return f"stage0 printed {len(reference.splitlines())} results, expected {count}"
         elif reference != result.stdout:
             for i, (expected, actual) in enumerate(zip_longest(reference.splitlines(True), result.stdout.splitlines(True))):
                 if expected != actual:
-                    mismatches.append(f"{name} _fn_{i} expected {expected!r}, got {actual!r}")
+                    mismatches.append(f"{name} _fn_{first+i} expected {expected!r}, got {actual!r}")
                     break
     return "\n".join(mismatches)
 
 
 def run_batch(index, tmp, wasm_js, env, args):
     seed = args.seed + index * 7919
-    source = build_batch_program(seed, args.fns, index % 4 == 3)
     with tempfile.TemporaryDirectory(dir=tmp) as folder:
         src = Path(folder) / "prog.qq"
-        src.write_text(source, encoding="utf-8")
-        try:
-            error = compare(src.parent, src, wasm_js, env, args)
-        except (subprocess.TimeoutExpired, OSError) as e:
-            error = str(e)
-    if not error:
-        return ""
+        for first, count, source in batch_programs(seed, args.fns, index % 4 == 3):
+            src.write_text(source, encoding="utf-8")
+            try:
+                error = compare(src.parent, src, wasm_js, env, args, first, count)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                error = str(e)
+            if error:
+                break
+        else:
+            return ""
     failures = Path(REPO) / ".local" / "bench" / "failures"
     failures.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=failures, prefix=f"seed-{seed}-", suffix=".qq", delete=False, encoding="utf-8") as f:
@@ -945,6 +973,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Multi-backend differential fuzzer for qq")
     ap.add_argument("--stage0", default=STAGE0, help="Bootstrap compiler binary")
     ap.add_argument("--qq", default=SELFHOST, help="Path to selfhost qq binary (default bin/qq)")
+    ap.add_argument("--x64-runner", help="also execute debug and release x86_64-linux binaries with this runner")
     ap.add_argument("--batches", type=int, default=64, help="Number of randomized batch programs (default 64)")
     ap.add_argument("--fns", type=int, default=16, help="Functions per batch program (default 16 -> 1024 fns total)")
     ap.add_argument("--seed", type=int, default=20261219, help="Base PRNG seed")
@@ -966,9 +995,10 @@ def main() -> int:
 
     dt = time.monotonic() - t0
     total_fns = args.batches * args.fns
+    profiles = 8 if args.x64_runner else 6
     iface_batches = sum(1 for i in range(args.batches) if i % 4 == 3)
     print(
-        f"diff_fuzz: {ok_n}/{args.batches} batches ({total_fns} fns: {args.batches}x6-backend incl. wasm32 + "
+        f"diff_fuzz: {ok_n}/{args.batches} batches ({total_fns} fns: {profiles} profiles incl. wasm32 + "
         f"{iface_batches} iface batches) — {len(fail_msgs)} failures in {dt:.2f}s"
     )
     for m in fail_msgs[:10]:

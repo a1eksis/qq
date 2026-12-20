@@ -11,10 +11,10 @@ main() uses io alloc sync panic:
  use p = sync.pool_new(2)?
  s uint[8]; d uint[8]
  for i..8: s[i] = i + 2
- par.map(p, s[0..8], d[0..8], |x| x * 3)
+ par.map(&p, s[0..8], d[0..8], |x| x * 3)
  assert(d[0] == 6 && d[7] == 27)
  r1 = 0; r2 = 0
- par.join2(p, |x| x + 10, 5, |y| y * 4, 6, &r1, &r2)
+ par.join2(&p, |x| x + 10, 5, |y| y * 4, 6, &r1, &r2)
  assert(r1 == 15 && r2 == 24)
 """,
         profiles=ALL_RT_PROFILES,

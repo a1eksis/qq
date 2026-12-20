@@ -635,12 +635,11 @@ _work(lo uint, hi uint, raw uint):
 main() uses io alloc mem sync panic:
  n = 64000000 + (args_len() >> 20)
  p = sync.pool_new(0) !_: trap()
- defer p.close()
  acc = sync.atomic(0)
- sync.par_for(p, 1024, _work, (&acc) as uint)
+ sync.par_for(&p, 1024, _work, (&acc) as uint)
  acc.store(0)
  t0 = clock_ns()
- sync.par_for(p, n, _work, (&acc) as uint)
+ sync.par_for(&p, n, _work, (&acc) as uint)
  dt = clock_ns() - t0
  print_u(dt); print_u(acc.load())
 """, [], "sync.qq"))

@@ -2,20 +2,26 @@
 import x64_asm.*; import x64_rt_linux.*
 
 _CLOSE=3; _POLL=7; _SOCKET=41; _CONNECT=42; _ACCEPT=43
-_BIND=49; _LISTEN=50; _GETSOCKNAME=51; _SETSOCKOPT=54; _FCNTL=72
+_BIND=49; _LISTEN=50; _GETSOCKNAME=51; _SETSOCKOPT=54; _GETSOCKOPT=55
+_FCNTL=72
 _NONBLOCK=0x800
 
 emit(a *Asm,used uint,pos *Vec<uint>,alloc_pos,free_pos uint) uses alloc:
+ timed=rt_bit(used,RT_TCP_TIMED); clock=pos[RT_CLOCK_NS]
+ wait=if timed||rt_bit(used,RT_POLL): _wait(a,clock) else: 0
  if rt_bit(used,RT_TCP_LISTEN)||rt_bit(used,RT_TCP_CONN):
   parse=_ipv4(a)
   if rt_bit(used,RT_TCP_LISTEN): pos[RT_TCP_LISTEN]=_socket(a,parse,true)
-  if rt_bit(used,RT_TCP_CONN): pos[RT_TCP_CONN]=_socket(a,parse,false)
+  if rt_bit(used,RT_TCP_CONN):
+   pos[RT_TCP_CONN]=a.pos()
+   if timed { a.xor32(RCX,RCX); pos[RT_TCP_TIMED]=a.pos() }
+   _=_socket(a,parse,false,if timed: wait else: 0,clock)
  if rt_bit(used,RT_TCP_PORT): pos[RT_TCP_PORT]=_port(a)
  if rt_bit(used,RT_TCP_ACCEPT):
   pos[RT_TCP_ACCEPT]=a.pos(); a.mov_ri64(RSI,0); a.mov_ri64(RDX,0)
   _retry(a,_ACCEPT); norm_sys(a,false); a.ret_()
  if rt_bit(used,RT_FD_NB): pos[RT_FD_NB]=_nonblock(a)
- if rt_bit(used,RT_POLL): pos[RT_POLL]=_poll(a,alloc_pos,free_pos)
+ if rt_bit(used,RT_POLL): pos[RT_POLL]=_poll(a,alloc_pos,free_pos,wait)
 
 // Static zero-libc target. Accept strict dotted IPv4 and localhost.
 _ipv4(a *Asm) uint:
@@ -49,8 +55,57 @@ _ipv4(a *Asm) uint:
  a.mov_rr(RAX,R10); a.bswap32(RAX); a.ret_()
  p
 
-_socket(a *Asm,parse uint,listener bool) uint:
+// poll(p,n,ms) with an optional monotonic deadline in R9 for pending connects.
+// Linux syscalls preserve R8, R9 and R10. The caller needs p back in RDI.
+_wait(a *Asm,clock uint) uint:
+ p=a.pos()
+ a.mov_rr(R8,RDI); a.mov_rr(R10,RSI)
+ a.test_(R9,R9); pending=a.jcc_rel32(CC_NE)
+ a.test_(RDX,RDX); plain=a.jcc_rel32(CC_LE)
+ a.call_pos(clock); a.test_(RAX,RAX); failed=a.jcc_rel32(CC_S)
+ a.imul_i(R9,RDX,1000000); a.add(R9,RAX)
+ a.patch_here(plain); retry=a.pos()
+ a.mov_rr(RDI,R8); a.mov_rr(RSI,R10); sys(a,_POLL)
+ a.cmp_i(RAX,-4); done=a.jcc_rel32(CC_NE)
+ a.test_(RDX,RDX); a.jcc_pos(CC_S,retry); zero=a.jcc_rel32(CC_E)
+ a.patch_here(pending)
+ a.call_pos(clock); a.test_(RAX,RAX); error=a.jcc_rel32(CC_S)
+ a.mov_rr(RCX,R9); a.sub(RCX,RAX); expired=a.jcc_rel32(CC_BE)
+ a.lea(RAX,RCX,999999); a.xor32(RDX,RDX); a.mov_ri64(RCX,1000000)
+ a.div(RCX); a.mov_rr(RDX,RAX); a.jmp_pos(retry)
+ a.patch_here(zero); a.patch_here(expired); a.xor32(RAX,RAX)
+ a.patch_here(failed); a.patch_here(error); a.mov_rr(RDI,R8)
+ a.patch_here(done); a.ret_()
+ p
+
+_finish_connect(a *Asm,wait uint):
+ a.test_(R9,R9); blocking=a.jcc_rel32(CC_E)
+ a.test_(RAX,RAX); ready=a.jcc_rel32(CC_E)
+ a.cmp_i(RAX,-115); pending=a.jcc_rel32(CC_E) // EINPROGRESS
+ a.cmp_i(RAX,-4); interrupted=a.jcc_rel32(CC_E) // EINTR, do not repeat connect
+ bad=a.pos(); a.mov_ri64(RAX,U64_MAX); done=a.jmp_rel32()
+ a.patch_here(pending); a.patch_here(interrupted)
+ a.store(RSP,0,R12,4); a.mov_ri64(RAX,4); a.store(RSP,4,RAX,4) // POLLOUT
+ a.mov_rr(RDI,RSP); a.mov_ri64(RSI,1); a.call_pos(wait)
+ a.cmp_i(RAX,1); a.jcc_pos(CC_NE,bad)
+ a.load(RAX,RSP,6,2); a.test32_i(RAX,4); a.jcc_pos(CC_E,bad)
+ // SO_ERROR and socklen are adjacent 32-bit words. Require both 0 and 4.
+ a.mov_ri64(RAX,(4<<32)|0xffffffff); a.store(RSP,8,RAX,8)
+ a.mov_rr(RDI,R12); a.mov_ri64(RSI,1); a.mov_ri64(RDX,4)
+ a.lea(R10,RSP,8); a.lea(R8,RSP,12); sys(a,_GETSOCKOPT)
+ a.test_(RAX,RAX); a.jcc_pos(CC_NE,bad)
+ a.load(RAX,RSP,8,8); a.mov_ri64(RCX,4<<32); a.cmp(RAX,RCX); a.jcc_pos(CC_NE,bad)
+ // Only SOCK_NONBLOCK was set on this fresh socket.
+ a.patch_here(ready); a.mov_rr(RDI,R12); a.mov_ri64(RSI,4); a.xor32(RDX,RDX); sys(a,_FCNTL)
+ a.patch_here(done); a.patch_here(blocking)
+
+_socket(a *Asm,parse uint,listener bool,wait uint=0,clock uint=0) uint:
+ timed=wait!=0
  p=prolog(a,1,R12,0,0,24)
+ limit=0
+ if timed:
+  a.cmp_i(RCX,2147483647); limit=a.jcc_rel32(CC_A)
+  a.store(RSP,16,RCX,4)
  a.cmp_i(RDX,65535); port=a.jcc_rel32(CC_A)
  a.mov_ri64(RAX,2); a.store(RSP,0,RAX,8)
  a.bswap32(RDX); a.shr_i(RDX,16); a.store(RSP,2,RDX,2)
@@ -60,17 +115,29 @@ _socket(a *Asm,parse uint,listener bool) uint:
  a.call_pos(parse); a.test_(RAX,RAX); invalid=a.jcc_rel32(CC_S)
  a.store(RSP,4,RAX,4)
  if listener: a.patch_here(any)
- a.mov_ri64(RDI,2); a.mov_ri64(RSI,1); a.mov_ri64(RDX,0); sys(a,_SOCKET)
+ a.mov_ri64(RDI,2); a.mov_ri64(RSI,1)
+ if timed:
+  a.load(RAX,RSP,16,4); a.test_(RAX,RAX); plain=a.jcc_rel32(CC_E)
+  a.or_i(RSI,_NONBLOCK as int); a.patch_here(plain)
+ a.mov_ri64(RDX,0); sys(a,_SOCKET)
  a.test_(RAX,RAX); no_fd=a.jcc_rel32(CC_S); a.mov_rr(R12,RAX)
+ clock_fail=0
+ if timed:
+  a.load(R9,RSP,16,4); a.test_(R9,R9); blocking=a.jcc_rel32(CC_E)
+  a.call_pos(clock); a.test_(RAX,RAX); clock_fail=a.jcc_rel32(CC_S)
+  a.imul_i(R9,R9,1000000); a.add(R9,RAX); a.patch_here(blocking)
  if listener:
   a.mov_rr(RDI,R12); a.mov_ri64(RSI,1); a.mov_ri64(RDX,2)
   a.lea(R10,RSP,16); a.store(R10,0,RSI,4); a.mov_ri64(R8,4); sys(a,_SETSOCKOPT)
  a.mov_rr(RDI,R12); a.mov_rr(RSI,RSP); a.mov_ri64(RDX,16); sys(a,if listener: _BIND else: _CONNECT)
+ if timed: _finish_connect(a,wait)
  a.test_(RAX,RAX); rejected=a.jcc_rel32(CC_S)
  if listener:
   a.mov_rr(RDI,R12); a.mov_ri64(RSI,128); sys(a,_LISTEN); a.test_(RAX,RAX)
  a.mov_rr(RAX,R12); ok=a.jcc_rel32(CC_GE)
+ if timed: a.patch_here(clock_fail)
  a.patch_here(rejected); a.mov_rr(RDI,R12); sys(a,_CLOSE)
+ if timed: a.patch_here(limit)
  a.patch_here(port); a.patch_here(invalid); a.patch_here(no_fd); a.mov_ri64(RAX,U64_MAX)
  a.patch_here(ok); epilog(a,1,R12,0,0)
  p
@@ -97,7 +164,7 @@ _retry(a *Asm,n uint):
  lp=a.pos(); sys(a,n); a.cmp_i(RAX,-4); a.jcc_pos(CC_E,lp)
 
 // pollfd packs a 32-bit fd and two 16-bit event masks. Keep small waits on stack.
-_poll(a *Asm,alloc_pos,free_pos uint) uint:
+_poll(a *Asm,alloc_pos,free_pos,wait uint) uint:
  p=prolog(a,3,R12,R13,R14,152)
  a.cmp_i(RCX,268435456); huge=a.jcc_rel32(CC_A)
  a.mov_rr(R12,RDI); a.mov_rr(R13,RSI); a.mov_rr(R14,RCX); a.store(RSP,128,RDX,8)
@@ -114,13 +181,14 @@ _poll(a *Asm,alloc_pos,free_pos uint) uint:
  a.mov_rr(R9,R8); a.and_i(R9,2); a.add(R8,R9)
  a.store_idx(RDI,RCX,3,4,R8,4)
  a.add_i(RCX,1); a.cmp(RCX,R14); a.jcc_pos(CC_B,fill)
- a.patch_here(empty); a.mov_rr(RSI,R14); a.load(RDX,RSP,136,8); _retry(a,_POLL)
+ a.patch_here(empty); a.mov_rr(RSI,R14); a.load(RDX,RSP,136,8); a.xor32(R9,R9); a.call_pos(wait)
  norm_sys(a,false); a.mov_rr(R12,RAX)
  a.test_(RAX,RAX); bad=a.jcc_rel32(CC_S)
  a.test_(R14,R14); skip=a.jcc_rel32(CC_E)
  a.load(RSI,RSP,128,8); a.mov_ri64(RCX,0)
  read=a.pos()
- a.load_idx(R8,RDI,RCX,3,6,1); a.mov_rr(R9,R8); a.mov_rr(R10,R8)
+ a.load_idx(R8,RDI,RCX,3,6,1); a.test_(R12,R12); a.cmovcc(CC_E,R8,R12)
+ a.mov_rr(R9,R8); a.mov_rr(R10,R8)
  a.and_i(R8,1); a.and_i(R9,28); a.shr_i(R9,1); a.or_(R8,R9)
  a.and_i(R10,32); a.shr_i(R10,3); a.or_(R8,R10)
  a.store_idx(RSI,RCX,3,0,R8,8)

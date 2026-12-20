@@ -1,0 +1,267 @@
+/// Pure-QQ Decoupled Desktop Window & Instanced-SDF UI Demo (`std/window` + `std/ui` + `std/gfx`).
+/// Runs a real interactive macOS AppKit + Metal window by default, and switches to deterministic
+/// headless GPU/CPU CI mode when `QQ_WINDOW_HEADLESS=1` is set (zero `trust`, zero `uses mem`).
+
+import std/bytes
+import std/gfx
+import std/io
+import std/os
+import std/str
+import std/ui
+import std/window
+
+struct Camera:
+ zoom f64
+ pan int
+
+struct Settings:
+ fog f64
+ ridges uint
+ night bool
+ label str
+ cam Camera
+
+struct Parity:
+ total_px, within3_px, exact_px, max_diff uint
+
+struct LayoutHits:
+ btn_x, btn_y, sld_x, sld_y, sld_w, rst_x, rst_y f32
+
+type DemoErr = bad_size | no_backend | create_failed
+
+default_settings() Settings:
+ Settings{
+  fog = 0.25,
+  ridges = 5,
+  night = false,
+  label = "ridgeline",
+  cam = Camera{zoom = 0.5, pan = 0}
+ }
+
+/// Builds a pure `std/gfx` instanced-SDF ridgeline scene (decoupled from `std/ui`).
+draw_ridgeline(dl *gfx.DrawList, fw, fh f32, scene uint, sun_height f64, cfg const *Settings) uses alloc:
+ dl.clear()
+ sky = if cfg.night: gfx.rgb(14, 18, 34) else: gfx.rgb(24, 34, 58)
+ haze = if cfg.night: gfx.rgb(28, 36, 62) else: gfx.rgb(58, 78, 118)
+ dl.rect(0, 0, fw, fh, sky)
+ dl.rect(0, fh * (0.45 as f32), fw, fh * (0.55 as f32), haze)
+ sun_t = (if sun_height < 0.0: 0.0 elif sun_height > 100.0: 100.0 else: sun_height) / 100.0
+ sx = fw * (0.68 as f32) + (((scene % 5) as f32) - (2.0 as f32)) * (14.0 as f32)
+ sy = fh * ((0.72 - sun_t * 0.54) as f32)
+ sun_col = if cfg.night: gfx.rgb(210, 224, 255) else: gfx.rgb(255, 204, 108)
+ dl.shadow(sx - (16.0 as f32), sy - (16.0 as f32), 32.0, 32.0, 16.0, 10.0, gfx.rgba(255, 190, 96, 110))
+ dl.rrect(sx - (14.0 as f32), sy - (14.0 as f32), 28.0, 28.0, 14.0, sun_col, 0, 0)
+ layers = if cfg.ridges < 2: 2 elif cfg.ridges > 8: 8 else: cfg.ridges
+ for li..layers:
+  lf = (li + 1) as f32
+  base_y = fh * ((0.42 as f32) + lf * (0.08 as f32))
+  shade = if cfg.night: 24 + li * 7 else: 34 + li * 10
+  col = gfx.rgb((shade & 255) as byte, ((shade + 12) & 255) as byte, ((shade + 28) & 255) as byte)
+  cols uint = 10
+  cw = fw / (cols as f32) + (2.0 as f32)
+  for ci..cols:
+   h_hash = ((scene * 31 + li * 17 + ci * 13) % 11) as f32
+   py = base_y - h_hash * (4.0 as f32)
+   dl.rrect((ci as f32) * (fw / (cols as f32)) - (1.0 as f32), py, cw, fh - py + (4.0 as f32), 6.0, col, 0, 0)
+ dl.rrect(8.0, 8.0, 148.0, 22.0, 4.0, gfx.rgba(14, 18, 28, 210), gfx.rgb(79, 140, 255), 1.0)
+ dl.text(14.0, 15.0, "RIDGELINE SDF GPU", gfx.rgb(238, 242, 249), 1.0)
+
+/// Renders the immediate-mode UI frame using `win.input()`, `win.width()`, `win.height()`.
+render_ui_frame(u *ui.Ui, inp ui.Input, fw, fh f32, scene *uint, sun_height *f64, cfg *Settings) LayoutHits uses alloc:
+ u.begin_frame(inp, fw, fh)
+ u.begin_panel("Ridgeline Studio")
+ u.begin_row(6.0, 0.0)
+ if u.button("New scene"): *scene += 1
+ bx, by, bw, bh = u.last_rect()
+ if u.button("Reset") { *scene = 0; *sun_height = 50.0; *cfg = default_settings() }
+ rx, ry, rw, rh = u.last_rect()
+ u.end_row()
+ _ = u.slider_f64("Sun height", sun_height, 0.0, 100.0)
+ sx, sy, sw, sh = u.last_rect()
+ _ = u.edit<Settings>(cfg)
+ u.end_panel()
+ u.end_frame()
+ LayoutHits{
+  btn_x = bx + bw * (0.5 as f32), btn_y = by + bh * (0.5 as f32),
+  sld_x = sx, sld_y = sy + sh * (0.5 as f32), sld_w = sw,
+  rst_x = rx + rw * (0.5 as f32), rst_y = ry + rh * (0.5 as f32)
+ }
+
+_abs_diff(a, b byte) uint: if a >= b: (a - b) as uint else: (b - a) as uint
+
+compare_rgba(gpu, cpu []byte) Parity:
+ n_b = if gpu.len < cpu.len: gpu.len else: cpu.len
+ n_px = n_b >> 2
+ w3 uint = 0; ex uint = 0; mx uint = 0
+ for p..n_px:
+  o = p * 4
+  if o + 3 >= n_b: break
+  d0 = _abs_diff(gpu[o], cpu[o]); d1 = _abs_diff(gpu[o + 1], cpu[o + 1])
+  d2 = _abs_diff(gpu[o + 2], cpu[o + 2]); d3 = _abs_diff(gpu[o + 3], cpu[o + 3])
+  pm = d0
+  if d1 > pm: pm = d1
+  if d2 > pm: pm = d2
+  if d3 > pm: pm = d3
+  if pm == 0: ex++
+  if pm <= 3: w3++
+  if pm > mx: mx = pm
+ Parity{total_px = n_px, within3_px = w3, exact_px = ex, max_diff = mx}
+
+_sort_u64(a []uint):
+ for i in 1..a.len:
+  k = a[i]; j = i
+  while j > 0 && a[j - 1] > k { a[j] = a[j - 1]; j-- }
+  a[j] = k
+
+_bench_present(win *window.Window, dl const *gfx.DrawList) uint uses alloc io:
+ for _..3: win.present(dl)
+ samples uint[15]
+ for r..15:
+  t0 = os.now_ns()
+  win.present(dl)
+  samples[r] = os.now_ns() - t0
+ _sort_u64(samples[..])
+ samples[7]
+
+/// Runs a deterministic scripted session through the exact `while win.running():` loop.
+run_scripted_session(use_gpu bool) (word, word, uint, f64, uint, uint, uint, word)!DemoErr uses alloc io:
+ use win = window.open_headless("Ridgeline", 320, 240, use_gpu)?
+ use u = ui.new(512)
+ use scene_dl = gfx.draw_list_new(256)
+ cfg = default_settings()
+ scene uint = 0
+ sun_height f64 = 50.0
+ hits = LayoutHits{}
+ step uint = 0
+ ui_crc word = 0
+ ev_mask word = 0
+ while win.running():
+  ev = win.events()
+  if ev.key_down == window.KEY_SPACE: scene++
+  if ev.text_str() == "ok": ev_mask |= 1
+  if ev.scroll_dy == (3.0 as f32): ev_mask |= 2
+  if (ev.mods & window.MOD_SHIFT) != 0: ev_mask |= 4
+  if ev.resized && win.width() == (360.0 as f32) && win.height() == (260.0 as f32): ev_mask |= 8
+  hits = render_ui_frame(&u, win.input(), win.width(), win.height(), &scene, &sun_height, &cfg)
+  win.present(u.draw_list())
+  ui_crc = win.last_frame_crc()
+  step++
+  if step == 1:
+   // Frame 2: press "New scene" button
+   win.inject_pointer(hits.btn_x, hits.btn_y, true)
+  elif step == 2:
+   // Frame 3: release "New scene" button -> scene == 1
+   win.inject_pointer(hits.btn_x, hits.btn_y, false)
+  elif step == 3:
+   // Frame 4: press "Sun height" slider at 75% of track (track starts at x + round(w * 0.42))
+   split = (((hits.sld_w * (0.42 as f32)) + (0.5 as f32)) as int) as f32
+   tx = hits.sld_x + split; tw = hits.sld_w - split
+   win.inject_pointer(tx + tw * (0.75 as f32), hits.sld_y, true)
+  elif step == 4:
+   // Frame 5: release slider + keyboard Space (scene == 2) + text + scroll
+   win.inject_pointer(hits.sld_x + hits.sld_w * (0.85 as f32), hits.sld_y, false)
+   win.inject_key(window.KEY_SPACE, true, window.MOD_SHIFT)
+   win.inject_text("ok")
+   win.inject_scroll(0.0, 3.0)
+  elif step == 5:
+   // Frame 6: resize window to 360x260
+   win.inject_resize(360, 260)
+  else:
+   win.request_close()
+ // Also present the decoupled pure `std/gfx` ridgeline scene on the resized 360x260 window.
+ draw_ridgeline(&scene_dl, win.width(), win.height(), scene, sun_height, &cfg)
+ win.present(&scene_dl)
+ scene_crc = win.last_frame_crc()
+ med_ns = _bench_present(&win, u.draw_list())
+ (ui_crc, scene_crc, scene, sun_height, win.frame_count(), u.rect_count(), med_ns, ev_mask)
+
+_push_fixed2(out *str.Buf, scaled uint) uses alloc:
+ out.push_u64(scaled / 100); out.push_byte('.')
+ frac = scaled % 100
+ out.push_byte(('0' as uint + frac / 10) as byte)
+ out.push_byte(('0' as uint + frac % 10) as byte)
+
+run_demo() !DemoErr uses alloc io:
+ use win = window.open("Ridgeline", 640, 400)?
+ if !win.is_headless():
+  // Interactive macOS desktop mode: live AppKit + Metal window until closed or Esc pressed.
+  use u = ui.new(512)
+  cfg = default_settings()
+  scene uint = 0; sun_height f64 = 50.0
+  while win.running():
+   ev = win.events()
+   if ev.key_down == window.KEY_ESC { win.request_close(); break }
+   if ev.key_down == window.KEY_SPACE: scene++
+   _ = render_ui_frame(&u, win.input(), win.width(), win.height(), &scene, &sun_height, &cfg)
+   win.present(u.draw_list())
+  return
+ // Headless CI mode: run scripted session, GPU-vs-CPU parity check, and warm timing.
+ use dev = win.device_name()
+ ui_crc, scene_crc, scene, sun_h, frames, rects, gpu_ns, _ = run_scripted_session(true)?
+ cpu_ui_crc, _, _, _, _, _, cpu_ns, _ = run_scripted_session(false)?
+ // Compare GPU vs CPU pixels at 320x240 on identical UI state.
+ use gwin = window.open_headless("G", 320, 240, true)?
+ use cwin = window.open_headless("C", 320, 240, false)?
+ use u = ui.new(512)
+ cfg = default_settings(); sc uint = scene; sh = sun_h
+ _ = render_ui_frame(&u, ui.input_new(), 320.0, 240.0, &sc, &sh, &cfg)
+ gwin.present(u.draw_list()); cwin.present(u.draw_list())
+ par = compare_rgba(gwin.readback_rgba(), cwin.readback_rgba())
+ pct_x100 = if par.total_px > 0: (par.within3_px * 10000 + par.total_px / 2) / par.total_px else: 0
+ use out = str.buf_with_cap(256)
+ out.push("WINDOW_UI_OK dev=\""); out.push(dev.as_str()); out.push("\"")
+ out.push(" scene="); out.push_u64(scene)
+ out.push(" rects="); out.push_u64(rects)
+ out.push(" frames="); out.push_u64(frames)
+ out.push(" gpu_us="); out.push_u64(gpu_ns / 1000)
+ out.push(" cpu_us="); out.push_u64(cpu_ns / 1000)
+ out.push(" parity_le3="); _push_fixed2(&out, pct_x100); out.push("%")
+ out.push(" max_diff="); out.push_u64(par.max_diff)
+ out.push(" ui_crc=0x"); out.push_uint_fmt(ui_crc as uint, (1 << 8) | 8)
+ out.push(" scene_crc=0x"); out.push_uint_fmt(scene_crc as uint, (1 << 8) | 8)
+ out.push(" cpu_crc=0x"); out.push_uint_fmt(cpu_ui_crc as uint, (1 << 8) | 8)
+ io.println(out.as_str())
+
+main() uses alloc io:
+ run_demo() !_: {}
+
+test "window_ui appkit bridge and CAMetalLayer probe":
+ assert(window.available() && window.appkit_probe())
+
+test "window_ui headless scripted gestures, state updates, resize, clipboard, and deterministic CRC":
+ ui_crc1, scene_crc1, scene1, sun1, frames1, rects1, _, mask1 = run_scripted_session(true)?
+ ui_crc2, scene_crc2, scene2, sun2, frames2, rects2, _, mask2 = run_scripted_session(true)?
+ assert(scene1 == 2 && scene2 == 2 && sun1 > 70.0 && sun1 < 80.0 && sun1 == sun2 && mask1 == 15 && mask2 == 15)
+ assert(ui_crc1 != 0 && ui_crc1 == ui_crc2 && scene_crc1 != 0 && scene_crc1 == scene_crc2)
+ assert(frames1 == frames2 && rects1 == rects2 && rects1 >= 80)
+ // Verify clipboard & steady-state repeat frame determinism inside an explicit loop.
+ use win = window.open_headless("ClipCheck", 320, 240, true)?
+ assert(win.clipboard_set("ridgeline-preset-42"))
+ use clip = win.clipboard_get()
+ assert(clip.as_str() == "ridgeline-preset-42")
+ use u = ui.new(512)
+ cfg = default_settings(); sc uint = 1; sh f64 = 60.0
+ _ = render_ui_frame(&u, ui.input_new(), win.width(), win.height(), &sc, &sh, &cfg)
+ win.present(u.draw_list()); c1 = win.last_frame_crc()
+ win.present(u.draw_list()); c2 = win.last_frame_crc()
+ assert(c1 != 0 && c1 == c2)
+
+test "window_ui gpu vs cpu pixel parity and decoupled present_rgba":
+ use gwin = window.open_headless("GPU", 320, 240, true)?
+ use cwin = window.open_headless("CPU", 320, 240, false)?
+ assert(gwin.uses_gpu() && !cwin.uses_gpu())
+ use u = ui.new(512)
+ cfg = default_settings(); sc uint = 2; sh f64 = 75.0
+ _ = render_ui_frame(&u, ui.input_new(mx = 40.0, my = 32.0), 320.0, 240.0, &sc, &sh, &cfg)
+ gwin.present(u.draw_list()); cwin.present(u.draw_list())
+ par = compare_rgba(gwin.readback_rgba(), cwin.readback_rgba())
+ assert(par.total_px == 320 * 240 && par.within3_px * 100 >= par.total_px * 99 && par.max_diff <= 4)
+ // Also check decoupled pure `std/gfx` ridgeline scene GPU-vs-CPU parity.
+ use dl = gfx.draw_list_new(256)
+ draw_ridgeline(&dl, 320.0, 240.0, sc, sh, &cfg)
+ gwin.present(&dl); cwin.present(&dl)
+ spar = compare_rgba(gwin.readback_rgba(), cwin.readback_rgba())
+ assert(spar.within3_px * 100 >= spar.total_px * 99 && spar.max_diff <= 4)
+ // Decoupled raw RGBA8 presentation produces exact CRC parity.
+ gwin.present_rgba(cwin.readback_rgba())
+ assert(gwin.last_frame_crc() == cwin.last_frame_crc() && bytes.eq(gwin.readback_rgba(), cwin.readback_rgba()))

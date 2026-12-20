@@ -110,12 +110,15 @@ impl Checker<'_> {
         let mut closes = Vec::new();
         collect_defer_closes(arena, &self.expr_res, body, &mut closes);
         let (mut managed, mut managed_paths) = (Vec::new(), Vec::new());
-        for ce in closes {
+        for mut ce in closes {
+            while let Expr::Deref(inner) = arena.get_expr(ce).0 { ce = *inner; }
             if let Some((v, p)) = self.extract_var_path(arena, ce, sc) {
-                if p.is_empty() && self.is_ty(ce, |t| matches!(t, Ty::Ptr { .. })) && let Some(bs) = st.borrows.get(&v) && !bs.is_empty() {
-                    for &o in bs { if st.deferred.insert(o) { managed.push(o); } }
-                } else if p.is_empty() {
+                if p.is_empty() {
+                    // A deferred close reads its receiver at exit. Keep both the binding and its targets.
                     if st.deferred.insert(v) { managed.push(v); }
+                    if self.is_ty(ce, |t| matches!(t, Ty::Ptr { .. })) && let Some(bs) = st.borrows.get(&v) {
+                        for &o in bs { if st.deferred.insert(o) { managed.push(o); } }
+                    }
                 } else if st.deferred_paths.insert((v, p.clone())) {
                     managed_paths.push((v, p));
                 }

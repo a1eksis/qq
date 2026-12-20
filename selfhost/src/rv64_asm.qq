@@ -92,7 +92,7 @@ enc_j(rd uint, off int) uint:
  b20 = (u >> 20) & 1; b19_12 = (u >> 12) & 0xff; b11 = (u >> 11) & 1; b10_1 = (u >> 1) & 0x3ff
  (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | ((rd & 31) << 7) | 0x6f
 
-_fits12(v int) bool: v >= (-2048 as int) && v <= (2047 as int)
+_fits12(v int) bool: v >= -2048 && v <= 2047
 
 // --- RV64I integer ALU & moves ---
 Asm.lui(rd, hi20 uint) uses alloc: emit(enc_u(0x37, rd, hi20))
@@ -130,15 +130,15 @@ Asm.subw(rd, rs1, rs2 uint) uses alloc: emit(enc_r(0x3b, rd, 0, rs1, rs2, 0x20))
 Asm.mv(rd, rs uint) uses alloc:
  if rd != rs: addi(rd, rs, 0)
 Asm.neg(rd, rs uint) uses alloc: sub(rd, ZERO, rs)
-Asm.not_(rd, rs uint) uses alloc: xori(rd, rs, -1 as int)
-Asm.seqz(rd, rs uint) uses alloc: sltiu(rd, rs, 1 as int)
+Asm.not_(rd, rs uint) uses alloc: xori(rd, rs, -1)
+Asm.seqz(rd, rs uint) uses alloc: sltiu(rd, rs, 1)
 Asm.snez(rd, rs uint) uses alloc: sltu(rd, ZERO, rs)
 
 /// Materializes any 64-bit constant `v` into `rd` without clobbering other registers.
 Asm.li(rd, v uint) uses alloc:
  sv = v as int
- if sv >= (-2048 as int) && sv <= (2047 as int) { addi(rd, ZERO, sv); return }
- if sv >= (-2147483648 as int) && sv <= (2147483647 as int):
+ if sv >= -2048 && sv <= 2047 { addi(rd, ZERO, sv); return }
+ if sv >= -2147483648 && sv <= 2147483647:
   lo = (v & 0xfff) as int
   if lo >= 2048: lo -= 4096
   hi = ((v - (lo as uint)) & 0xffffffff)
@@ -193,7 +193,7 @@ Asm.store(rs, base uint, off int, sz uint) uses alloc:
 
 // --- Branches, jumps & PC-relative patching ---
 Asm.jal(rd uint, byte_off int) uses alloc:
- if byte_off < (-1048576 as int) || byte_off > (1048574 as int) || ((byte_off as uint) & 1) != 0: overflow = true
+ if byte_off < -1048576 || byte_off > (1048574) || ((byte_off as uint) & 1) != 0: overflow = true
  emit(enc_j(rd, byte_off))
 
 Asm.jalr(rd, rs1 uint, imm int) uses alloc: emit(enc_i(0x67, rd, 0, rs1, imm))
@@ -201,7 +201,7 @@ Asm.ret() uses alloc: emit(RET_W as uint)
 
 Asm.bcc(f3, rs1, rs2 uint, word_off int) uses alloc:
  bo = word_off * 4
- if bo < (-4096 as int) || bo > (4094 as int): overflow = true
+ if bo < -4096 || bo > (4094): overflow = true
  emit(enc_b(f3, rs1, rs2, bo))
 
 Asm.j_fwd() uint uses alloc: reserve()
@@ -214,28 +214,28 @@ Asm.call_pos(target uint) uses alloc:
 
 /// Emits long-range forward conditional branch (`b<inv> +8; jal x0, target`); returns `jal` slot index.
 Asm.b_fwd(f3, rs1, rs2 uint) uint uses alloc:
- bcc(f3 ^ 1, rs1, rs2, 2 as int)
+ bcc(f3 ^ 1, rs1, rs2, 2)
  reserve()
 
 /// Emits conditional branch to already-emitted word index `target` (auto-widens if > 4 KiB).
 Asm.b_pos(f3, rs1, rs2, target uint) uses alloc:
  d = ((target as int) - (words.len as int)) * 4
- if d >= (-4096 as int) && d <= (4094 as int): emit(enc_b(f3, rs1, rs2, d))
- else { bcc(f3 ^ 1, rs1, rs2, 2 as int); jal(ZERO, d - 4) }
+ if d >= -4096 && d <= 4094: emit(enc_b(f3, rs1, rs2, d))
+ else { bcc(f3 ^ 1, rs1, rs2, 2); jal(ZERO, d - 4) }
 
 Asm.patch_j_here(idx uint):
  d = ((words.len as int) - (idx as int)) * 4
- if d < (-1048576 as int) || d > (1048574 as int): overflow = true
+ if d < -1048576 || d > (1048574): overflow = true
  words[idx] = enc_j(ZERO, d) as word
 
 Asm.patch_call_here(idx uint):
  d = ((words.len as int) - (idx as int)) * 4
- if d < (-1048576 as int) || d > (1048574 as int): overflow = true
+ if d < -1048576 || d > (1048574): overflow = true
  words[idx] = enc_j(RA, d) as word
 
 Asm.patch_b_here(idx, f3, rs1, rs2 uint):
  d = ((words.len as int) - (idx as int)) * 4
- if d < (-4096 as int) || d > (4094 as int): overflow = true
+ if d < -4096 || d > (4094): overflow = true
  words[idx] = enc_b(f3, rs1, rs2, d) as word
 
 /// Patches reserved 2-word pair at `idx` into `auipc rd, hi20; addi rd, rd, lo12` (±2 GiB).
@@ -244,7 +244,7 @@ Asm.patch_auipc_addi(idx, rd, pc, target uint):
  lo = ((delta as uint) & 0xfff) as int
  if lo >= 2048: lo -= 4096
  hi = delta - lo
- if hi < (-2147483648 as int) || hi > (2147483647 as int): overflow = true
+ if hi < -2147483648 || hi > (2147483647): overflow = true
  words[idx] = enc_u(0x17, rd, hi as uint) as word
  words[idx + 1] = enc_i(0x13, rd, 0, rd, lo) as word
 
@@ -254,7 +254,7 @@ Asm.patch_auipc_jalr(idx, pc, target uint, tail bool):
  lo = ((delta as uint) & 0xfff) as int
  if lo >= 2048: lo -= 4096
  hi = delta - lo
- if hi < (-2147483648 as int) || hi > (2147483647 as int): overflow = true
+ if hi < -2147483648 || hi > (2147483647): overflow = true
  base = if tail: T6 else: RA
  link = if tail: ZERO else: RA
  words[idx] = enc_u(0x17, base, hi as uint) as word

@@ -28,9 +28,9 @@ _work(lo,hi,raw) uses mem sync:
  _=out.add(acc)
 main() uses io alloc mem sync panic:
  n=1800000000+(args_len()>>20)
- use p=sync.pool_new(0) !_: trap()
+ p=sync.pool_new(0) !_: trap()
  acc=sync.atomic(0)
- sync.par_for(p,n,_work,(&acc) as uint)
+ sync.par_for(&p,n,_work,(&acc) as uint)
  print_u(acc.load())
 """,
         "rs": """\
@@ -146,9 +146,9 @@ _work(lo,hi,raw) uses mem sync:
  _=out.add(acc)
 main() uses io alloc mem sync panic:
  n=1800000000+(args_len()>>20)
- use p=sync.pool_new(0) !_: trap()
+ p=sync.pool_new(0) !_: trap()
  acc=sync.atomic(0)
- sync.par_for(p,n,_work,(&acc) as uint)
+ sync.par_for(&p,n,_work,(&acc) as uint)
  print_u(acc.load())
 """,
         "rs": """\

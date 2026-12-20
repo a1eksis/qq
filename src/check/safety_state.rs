@@ -52,6 +52,7 @@ pub(super) struct State {
     pub fields: FxMap<(VarId, VarId), usize>,
     pub arena_borrows: FxMap<VarId, FxSet<VarId>>,
     pub glob_alias: FxMap<VarId, FxSet<u32>>,
+    pub const_views: FxSet<VarId>,
     pub invalidated: FxMap<VarId, (VarId, Option<Span>)>,
     pub param_views: u64,
     pub diverged: bool,
@@ -77,6 +78,7 @@ impl State {
         if !b.alias.is_empty() { self.alias.extend(b.alias.iter().copied()); }
         if !b.retained.is_empty() { self.retained.extend(b.retained.iter().copied()); }
         if !b.param_alias.is_empty() { self.param_alias.extend(b.param_alias.iter().copied()); }
+        if !b.const_views.is_empty() { self.const_views.extend(b.const_views.iter().copied()); }
         for (&v, &bits) in &b.live { *self.live.entry(v).or_default() |= bits; }
         self.merge_fields(b);
         merge_borrows(&mut self.borrows, &b.borrows);
@@ -267,10 +269,13 @@ impl Checker<'_> {
             let on = sc.name_of(owner).to_string();
             self.emit_e130(sc, key, span, format!("cannot mutate '{on}' while iterating over it"), None);
         }
-        if st.borrows.is_empty() || owner & SLICE_PARAM != 0 { return; }
+        if st.borrows.is_empty() { return; }
+        let sp = owner & SLICE_PARAM != 0;
+        if sp && via.is_some_and(|t| self.copied_pointer(t)) { return; }
+        let raw = owner & !(SLICE_PARAM | ROW_TABLE);
         st.independent.remove(&owner);
         for (&s, owners) in &st.borrows {
-            if s == owner || skip == Some(s) || !owners.contains(&owner) { continue; }
+            if s == owner || s == raw || skip == Some(s) || !owners.contains(&owner) || (sp && !st.const_views.contains(&s)) { continue; }
             if let Some(a) = skip && st.separate_storage(a, s, true) { continue; }
             if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && super::safety_field::disjoint(f, g) { if owner < 64 && super::safety_field::param_vec(g) { st.param_views |= 1 << owner; } continue; }
             record_invalidation(&mut st.invalidated, s, owner, (!implicit).then_some(span));
@@ -443,6 +448,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn bind_globals(&self, arena: &Arena, vid: VarId, val: ExprId, sc: &SCtx, st: &mut State) {
+        self.note_const_view(vid, self.expr_ty[val.0 as usize], st);
         self.bind_field(arena, vid, val, sc, st);
         let mut gs = FxSet::default();
         self.expr_globals(arena, val, sc, st, &mut gs);

@@ -411,7 +411,7 @@ impl<'a> Vm<'a> {
             TcpListen => { self.require_os()?; self.rt_tcp_listen(arg(0), arg(1), arg(2)) }
             TcpLocalPort => { self.require_os()?; Some(self.rt_tcp_local_port(arg(0) as i64)) }
             TcpAccept => { self.require_os()?; self.rt_tcp_accept(arg(0) as i64) }
-            TcpConnect => { self.require_os()?; self.rt_tcp_connect(arg(0), arg(1), arg(2)) }
+            TcpConnect => { self.require_os()?; self.rt_tcp_connect(arg(0), arg(1), arg(2), arg(4)) }
             FdSetNonblock => { self.require_os()?; Some(self.rt_fd_set_nonblock(arg(0) as i64, arg(1))) }
             PollFds => { self.require_os()?; self.rt_poll_fds(arg(0), arg(1), arg(2), arg(3), arg(4)) }
             AsmU32 | ThreadSpawn | ThreadJoin | CondWait => self.trap(0x1f),

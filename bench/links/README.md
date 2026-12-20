@@ -11,6 +11,12 @@ The QQ app uses the borrowed tag and attribute views in `std/html`, a reusable b
 
 The first command stays on your machine. It builds the [QQ](links.qq), [Rust](links.rs) and [Go](links.go) examples in a temporary directory and runs them alongside [Python](links.py). All four must match [the expected JSON](fixture.json) for [the sample page](fixture.html). The optional `--live` check downloads `https://example.com/` once with curl and sends the same HTML through all four loopback servers. A page with no links or controls gives two empty arrays.
 
+## Check individual GETs
+
+Run `QQ_STD=std ./bin/qq run bench/links/latency.qq -- 50 4096 first 0` for 50 requests with a 4,096-byte body. The arguments are the request count, body size in bytes, connection mode and delay between requests in microseconds. Compare `first` with `eager`, then change the body to 4,097 bytes or the delay to 2,000. The first mode permits a deferred connection on Darwin. Both modes can connect eagerly on other targets.
+
+Each GET uses a fresh loopback connection and a five-second budget. This probe measures the call through receipt of the whole response, then verifies status and every byte. It excludes extraction, pacing and output. It reports the listener port, counts and nearest-rank p50, p95, p99 and maximum in nanoseconds for completed GETs. On a failed GET it reports the partial counts and failed duration and exits nonzero without retrying. Keep failed runs when comparing distributions. The four-language benchmark measures complete batches separately.
+
 ## Run one app
 
 ```sh

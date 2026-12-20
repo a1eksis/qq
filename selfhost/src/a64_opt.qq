@@ -58,11 +58,11 @@ _emit_udiv_reg(g *AGen, lr, d uint, is_rem bool) bool:
 _emit_udiv_const(g *AGen, lhs, d uint, is_rem bool) bool { if d == 1 { a64_expr.emit_val(g, lhs, 0); if is_rem: g.a.movz(0, 0, 0); return true }; if (d & (d - 1)) != 0 && !magic.magic_u64(d).ok: return false; lr = _emit_lhs_reg(g, lhs); _emit_udiv_reg(g, lr, d, is_rem) }
 
 _emit_sdiv_reg(g *AGen, lr, du uint, is_rem bool) bool:
- if du == ((1 as uint) << 63): return false
+ if du == (1 << 63): return false
  di = du as int
- if di == (1 as int) { if is_rem: g.a.movz(0, 0, 0) elif lr != 0: g.a.mov_reg(0, lr); return true }
- if di == (-1 as int) { if is_rem: g.a.movz(0, 0, 0) else: g.a.neg(0, lr); return true }
- neg_d = di < (0 as int); ad = if neg_d: 0 - du else: du
+ if di == 1 { if is_rem: g.a.movz(0, 0, 0) elif lr != 0: g.a.mov_reg(0, lr); return true }
+ if di == -1 { if is_rem: g.a.movz(0, 0, 0) else: g.a.neg(0, lr); return true }
+ neg_d = di < 0; ad = if neg_d: 0 - du else: du
  if (ad & (ad - 1)) == 0:
   k = a64_asm.ctz64(ad); g.a.asr_imm(16, lr, 63); g.a.lsr_imm(16, 16, 64 - k); g.a.add(15, lr, 16); g.a.asr_imm(15, 15, k)
   if is_rem: g.a.rrr_shift(0xcb000000, 0, lr, 15, 0, k) elif neg_d: g.a.neg(0, 15) else: g.a.mov_reg(0, 15)
@@ -70,17 +70,17 @@ _emit_sdiv_reg(g *AGen, lr, du uint, is_rem bool) bool:
  m = magic.magic_i64(ad as int)
  if !m.ok: return false
  mr = load_imm64(g, 17, m.magic as uint); g.a.smulh(15, lr, mr)
- if m.magic < (0 as int): g.a.add(15, 15, lr)
+ if m.magic < 0: g.a.add(15, 15, lr)
  g.a.asr_imm(15, 15, m.shift); qd = if is_rem || neg_d: 15 else: 0
  g.a.rrr_shift(0x8b000000, qd, 15, 15, 1, 63)
  if is_rem: _emit_rem_sub(g, lr, 15, ad) elif neg_d: g.a.neg(0, 15)
  true
 
 _emit_sdiv_const(g *AGen, lhs, du uint, is_rem bool) bool:
- if du == ((1 as uint) << 63): return false
- di = du as int; if di == (1 as int) { a64_expr.emit_val(g, lhs, 0); if is_rem: g.a.movz(0, 0, 0); return true }
- ad = if di < (0 as int): 0 - du else: du
- if di != (-1 as int) && (ad & (ad - 1)) != 0 && !magic.magic_i64(ad as int).ok: return false
+ if du == (1 << 63): return false
+ di = du as int; if di == 1 { a64_expr.emit_val(g, lhs, 0); if is_rem: g.a.movz(0, 0, 0); return true }
+ ad = if di < 0: 0 - du else: du
+ if di != -1 && (ad & (ad - 1)) != 0 && !magic.magic_i64(ad as int).ok: return false
  lr = _emit_lhs_reg(g, lhs); _emit_sdiv_reg(g, lr, du, is_rem)
 
 _addr_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
@@ -383,7 +383,7 @@ try_idx_load(g *AGen, eid, rd uint) bool uses alloc mem:
    if br == 0: return false
    a64_expr.emit_val(g, ex.b, 0); ir = 0
   elif bty.kind == tys.K_ARRAY && g.sm.ctx.exprs[ex.a].kind == EK_IDENT && (g.sm.einfo[ex.a].rk == tys.RK_LOCAL || g.sm.einfo[ex.a].rk == tys.RK_CONST_ARR):
-   off_c = 0 as uint; ir = pinned_read(g, ex.b)
+   off_c = 0; ir = pinned_read(g, ex.b)
    if ir == 0 && g.sm.einfo[ex.a].rk == tys.RK_CONST_ARR && g.sm.ctx.exprs[ex.b].kind == EK_BINARY && g.sm.ctx.exprs[ex.b].a == BO_ADD && g.sm.tys[g.sm.einfo[ex.b].ty].kind == tys.K_INT && g.sm.tys[g.sm.einfo[ex.b].ty].a == 64 { ib = g.sm.ctx.exprs[ex.b].b; ic = g.sm.ctx.exprs[ex.b].c; rb = pinned_read(g, ib); rc = pinned_read(g, ic); if rb != 0 { kc = small_imm(g.sm, ic); if kc <= 0xfff && kc < bty.b { ir = rb; off_c = kc * sz } } elif rc != 0 { kc = small_imm(g.sm, ib); if kc <= 0xfff && kc < bty.b { ir = rc; off_c = kc * sz } } }
    if ir == 0 { a64_expr.emit_val(g, ex.b, 0) }; if g.sm.einfo[ex.a].rk == tys.RK_LOCAL { fp_addr(g, 14, g.loc_off[g.sm.einfo[ex.a].r1]) } else { a64_rt.emit_ro_addr(&g.a, 14, g.ca_off[g.sm.einfo[ex.a].r1] + off_c) }; br = 14
   else: return false
@@ -429,11 +429,11 @@ try_assign_opt(g *AGen, st Stmt, tt uint) bool uses alloc mem:
     ir = pinned_read(g, ae.b); lid = g.sm.einfo[ae.a].r1
     if ir != 0 && !g.sm.is_signed(g.sm.einfo[ae.b].ty) && !is_sroa_loc(g, lid):
      pr = 9 + g.esp
-     if bty.kind == tys.K_PTR { ld_loc(g, 14, lid, tys.T_U64); g.a.ldp_off(pr, 16, 14, 0 as int) }
+     if bty.kind == tys.K_PTR { ld_loc(g, 14, lid, tys.T_U64); g.a.ldp_off(pr, 16, 14, 0) }
      elif is_sp_param(g, lid) { ld_loc(g, pr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, 16, g.sp_len[lid], tys.T_U64) }
-     elif is_ptr_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], tys.T_U64); g.a.ldp_off(pr, 16, 14, 0 as int) }
+     elif is_ptr_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], tys.T_U64); g.a.ldp_off(pr, 16, 14, 0) }
      elif g.loc_off[lid] <= 504 && (g.loc_off[lid] & 7) == 0 { g.used_fp = true; g.a.ldp_off(pr, 16, 29, g.loc_off[lid] as int) }
-     else { fp_addr(g, 14, g.loc_off[lid]); g.a.ldp_off(pr, 16, 14, 0 as int) }
+     else { fp_addr(g, 14, g.loc_off[lid]); g.a.ldp_off(pr, 16, 14, 0) }
      g.a.cmp(ir, 16); tw = g.a.reserve(); a64_chk.push_trap_br(g, tw, a64_chk.TRAP_BOUNDS, a64_asm.CC_HS, 0); g.esp++; a64_expr.emit_coerce(g, st.c, tt, 0); g.esp--; g.a.str_reg(0, pr, ir, sz); return true
    bp = if bty.kind == tys.K_PTR && !is_vb: pinned_of(g, ae.a) else: 0
    if bp != 0:

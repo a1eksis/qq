@@ -124,7 +124,7 @@ try_fast_slice(g *AGen, ex Expr, ty, d, dst uint) bool uses alloc mem:
  else: g.a.add_sub_const(14, bp, limm * esz, 16, false)
  if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(14, 15, FP, d as int); if dst == 0 { fp_addr(g, 0, d) }; return true }
  fp_addr(g, 0, d)
- g.a.stp_off(14, 15, 0, 0 as int)
+ g.a.stp_off(14, 15, 0, 0)
  true
 
 /// Fast single-wildcard `!_: fallback` catch for scalar results (zero stack spills on happy path!).
@@ -314,8 +314,8 @@ try_neon_count_byte(g *AGen, st Stmt, si tys.StmtInfo, eimm, er, eslot uint) use
  g.a.mov_reg(13, 12)
  g.a.movi_16b_0(4); g.a.movi_16b_0(5); g.a.movi_16b_0(6); g.a.movi_16b_0(7)
  g.a.align16(); inner = g.a.pos()
- g.a.ldp_q_post(16, 17, 11, 32 as int)
- g.a.ldp_q_post(18, 19, 11, 32 as int)
+ g.a.ldp_q_post(16, 17, 11, 32)
+ g.a.ldp_q_post(18, 19, 11, 32)
  if kval == 0:
   g.a.cmeq_16b_0(16, 16); g.a.cmeq_16b_0(17, 17); g.a.cmeq_16b_0(18, 18); g.a.cmeq_16b_0(19, 19)
  else:
@@ -356,7 +356,7 @@ load_sp_param(g *AGen, i, base_r uint) uses alloc:
  pl = g.sp_ptr[i]; ll = g.sp_len[i]
  pr = g.loc_reg[pl]; lr = g.loc_reg[ll]
  po = g.loc_off[pl]; lo = g.loc_off[ll]
- if pr != 0 && lr != 0 { g.a.ldp_off(pr, lr, base_r, 0 as int); return }
+ if pr != 0 && lr != 0 { g.a.ldp_off(pr, lr, base_r, 0); return }
  br = base_r
  if pr == br { g.a.mov_reg(15, br); br = 15 }
  if pr != 0: g.a.ldr_uoff(pr, br, 8, 0)
@@ -428,7 +428,7 @@ color_fn(g *AGen, self_s, self_e, self_wt uint, has_self, self_nopin, has_sret, 
   cur_ce--; g.scr[bci] = g.scr[cur_ce]
   bs = if best < n: trust { g.sc_s.ptr[best] } else: self_s
   be = if best < n: trust { g.sc_e.ptr[best] } else: self_e
-  used_r = 0 as uint
+  used_r = 0
   p_end = g.scr.len
   trust:
    scr_p = g.scr.ptr; ss_p = g.sc_s.ptr; se_p = g.sc_e.ptr; lr_p = g.loc_reg.ptr
@@ -436,27 +436,27 @@ color_fn(g *AGen, self_s, self_e, self_wt uint, has_self, self_nopin, has_sret, 
     j = scr_p[pi]
     js = if j < n: ss_p[j] else: self_s
     je = if j < n: se_p[j] else: self_e
-    if !(je < bs || be < js) { jr = if j < n: lr_p[j] else: g.self_reg; used_r |= (1 as uint) << jr }
+    if !(je < bs || be < js) { jr = if j < n: lr_p[j] else: g.self_reg; used_r |= 1 << jr }
   no_call = is_lf || (!has_cl && !_crosses(&g.sc_cpts, bs, be))
   got = 255
   if no_call:
-   for k..6 { r = 3 + k; if (used_r & ((1 as uint) << r)) == 0 { got = r; break } }
+   for k..6 { r = 3 + k; if (used_r & (1 << r)) == 0 { got = r; break } }
    if got == 255 && (used_r & 4) == 0: got = 2
    if got == 255 && !keep_esp5:
-    for k..3 { r = 13 - k; if (used_r & ((1 as uint) << r)) == 0 { got = r; break } }
+    for k..3 { r = 13 - k; if (used_r & (1 << r)) == 0 { got = r; break } }
   if got == 255:
-   for k..10 { r = 19 + k; if (used_r & ((1 as uint) << r)) == 0 { got = r; break } }
+   for k..10 { r = 19 + k; if (used_r & (1 << r)) == 0 { got = r; break } }
   if best < n: g.loc_reg[best] = got else: g.self_reg = got
   if got != 255 { g.scr.push(best); _mark_reg(g, got) }
  if has_sret:
   if is_lf:
-   used_all = 0 as uint
-   for pi in pb..g.scr.len { j = g.scr[pi]; jr = if j < n: g.loc_reg[j] else: g.self_reg; used_all |= (1 as uint) << jr }
+   used_all = 0
+   for pi in pb..g.scr.len { j = g.scr[pi]; jr = if j < n: g.loc_reg[j] else: g.self_reg; used_all |= 1 << jr }
    got = 0
-   for k..6 { r = 3 + k; if (used_all & ((1 as uint) << r)) == 0 { got = r; break } }
+   for k..6 { r = 3 + k; if (used_all & (1 << r)) == 0 { got = r; break } }
    if got == 0 && (used_all & 4) == 0: got = 2
    if got == 0 && !keep_esp5:
-    for k..3 { r = 13 - k; if (used_all & ((1 as uint) << r)) == 0 { got = r; break } }
+    for k..3 { r = 13 - k; if (used_all & (1 << r)) == 0 { got = r; break } }
    if got != 0 { g.sret_reg = got; _mark_reg(g, got) }
   elif (g.n_saved & 1) == 1 && g.n_saved < 10 { g.sret_reg = 19 + g.n_saved; g.n_saved++ }
  g.scr.len = cb
@@ -480,7 +480,7 @@ _alloc_const_reg(g *AGen, cost uint) uint:
 /// Assigns free leaf `X3..X8, X13..X11` then callee-saved `X19..X28` regs to hoisted constants and `hwcaps`.
 assign_hoisted(g *AGen):
  // Allocate highest-cost constants first so 3-4 insn immediates always get free leaf regs before 1-insn ones.
- done = 0 as uint
+ done = 0
  for _step..g.hc_n:
   bi = NO; bc = 0
   for i..g.hc_n:

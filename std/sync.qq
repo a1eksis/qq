@@ -238,7 +238,10 @@ Chan<T>.close() uses alloc sync:
 
 struct Job: f fn(uint), arg uint
 
-struct Pool:
+/// Owning worker pool. Moving the handle leaves the worker state at a stable address.
+struct Pool: state *PoolState
+
+struct PoolState:
  jobs Chan<Job>
  threads vec.Vec<Thread>
  pending Atomic
@@ -248,35 +251,40 @@ struct Pool:
  pmu Mutex
  pcv Cond
 
-_wake_waiters(p *Pool) uses sync:
- if p.waiters.load()>0 { p.pmu.lock(); p.pcv.broadcast(); p.pmu.unlock() }
+_wake_waiters(p *PoolState) uses sync:
+ if p.waiters.load()>0: p.wake_all()
 
 _pool_worker(raw uint) uses mem sync:
- p=raw as *Pool
+ p=raw as *PoolState
  while p.jobs.recv() as j:
   j.f(j.arg)
   if p.pending.sub(1)==1: _wake_waiters(p)
 
-pool_new(workers uint) *Pool!thread uses alloc io sync panic:
+/// Owns the workers until scope exit. Pass `&p` to `par_for` and `std/par` helpers.
+pool_new(workers uint) Pool!thread uses alloc io sync panic:
  nw=if workers==0: cpu_count() else: workers
  if nw==0: nw=1
  if nw>4096: nw=4096
- qcap=(1 as uint)<<(64-clz(nw*16-1))
- p=trust { alloc(Pool.size) as *Pool }
+ qcap=1<<(64-clz(nw*16-1))
+ p=trust { alloc(PoolState.size) as *PoolState }
  p.jobs=chan<Job>(qcap); p.threads=vec.with_cap<Thread>(nw)
  p.pending=atomic(0); p.active=atomic(0); p.waiters=atomic(0); p.closing_f=atomic(0)
  p.nworkers=nw; p.par_head=0; p.pmu=mutex(); p.pcv=cond()
  for _..nw:
-  th=trust { spawn(_pool_worker,p as uint) !_ { p.close(); fail thread } }
+  th=trust { spawn(_pool_worker,p as uint) !_ { p._close(); fail thread } }
   p.threads.push(th)
- p
+ Pool{state=p}
 
-Pool.size() uint: nworkers
-Pool.is_closing() bool uses sync: closing_f.load()!=0
-Pool.wake_all() uses sync { pmu.lock(); pcv.broadcast(); pmu.unlock() }
-Pool.wait_flag(flag *Atomic,want uint,wait_set *Atomic) uses sync { pmu.lock(); wait_set.store(1); while flag.load()!=want: pcv.wait(&pmu); pmu.unlock() }
+Pool.size() uint: state.nworkers
+Pool.is_closing() bool uses sync: state.closing_f.load()!=0
+PoolState.wake_all() uses sync { pmu.lock(); pcv.broadcast(); pmu.unlock() }
+Pool.wake_all() uses sync: state.wake_all()
+Pool.wait_flag(flag *Atomic,want uint,wait_set *Atomic) uses sync:
+ p=state; p.pmu.lock(); wait_set.store(1)
+ while flag.load()!=want: p.pcv.wait(&p.pmu)
+ p.pmu.unlock()
 
-Pool._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
+PoolState._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
  _=active.inc()
  if closing_f.load()!=0 { if active.sub(1)==1: _wake_waiters(self); return false }
  _=pending.inc()
@@ -284,16 +292,21 @@ Pool._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
  if !ok&&pending.sub(1)==1: _wake_waiters(self)
  if active.sub(1)==1: _wake_waiters(self)
  ok
-Pool.submit(f fn(uint),arg uint) bool uses mem sync: _sub(f,arg,true)
-Pool.try_submit(f fn(uint),arg uint) bool uses mem sync: _sub(f,arg,false)
+Pool.submit(f fn(uint),arg uint) bool uses mem sync: state._sub(f,arg,true)
+Pool.try_submit(f fn(uint),arg uint) bool uses mem sync: state._sub(f,arg,false)
 
 Pool.wait() uses sync:
- if pending.load()==0: return
- pmu.lock(); _=waiters.inc()
- while pending.load()>0: pcv.wait(&pmu)
- _=waiters.dec(); pmu.unlock()
+ p=state; if p.pending.load()==0: return
+ p.pmu.lock(); _=p.waiters.inc()
+ while p.pending.load()>0: p.pcv.wait(&p.pmu)
+ _=p.waiters.dec(); p.pmu.unlock()
 
 Pool.close() uses alloc sync:
+ if state as uint==0: return
+ state._close()
+ trust { state=0 as *PoolState }
+
+PoolState._close() uses alloc sync:
  closing_f.store(1)
  pmu.lock(); _=waiters.inc()
  while active.load()>0||pending.load()>0: pcv.wait(&pmu)
@@ -318,7 +331,7 @@ _drain_par(s *ParState) uses sync:
   f(lo,hi,ctx)
 
 _run_par(raw uint) uses mem sync:
- p=raw as *Pool
+ p=raw as *PoolState
  p.pmu.lock()
  cur=p.par_head
  while cur!=0&&(cur as *ParState).rem_claims==0: cur=(cur as *ParState).link
@@ -331,7 +344,9 @@ _run_par(raw uint) uses mem sync:
 
 /// Splits `[0, n)` dynamically across `p` (zero heap allocation, nesting-safe).
 par_for(p *Pool,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
- if n==0: return
+ if n>0: _par_for(p.state,n,f,ctx)
+
+_par_for(p *PoolState,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
  nw=p.nworkers
  if nw==0: nw=1
  if nw>4096: nw=4096
@@ -414,7 +429,7 @@ test "sync try_submit, par_for cancel safety, Semaphore overflow":
  assert(p2.try_submit(_block_job,(&tc2) as uint)&&p2.try_submit(_block_job,(&tc2) as uint))
  while tc2.started.load()<2: _=0
  uc=atomic(0); for _..8: assert(p2.try_submit(_inc_job,(&uc) as uint))
- ps=atomic(0); par_for(p2,200,_sum_range,(&ps) as uint); assert(ps.load()==200)
+ ps=atomic(0); par_for(&p2,200,_sum_range,(&ps) as uint); assert(ps.load()==200)
  tc2.gate.store(1); p2.wait(); assert(tc2.done.load()==2&&uc.load()==8)
 
 struct _MpmcArg: ch *Chan<uint>, base,cnt uint, sum *Atomic

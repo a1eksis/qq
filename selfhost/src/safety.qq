@@ -25,7 +25,7 @@ check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false) uses alloc mem 
   skip_s = !has_chan || safety_util.is_sync_mod(sm.ctx, f_mod) || lambda.is_par_mod(sm.ctx, f_mod)
   has_r = f_recv != NO; nloc = if has_r: f_nloc + 1 else: f_nloc; svid = if has_r: f_nloc else: NO
   safety_defer.reset_sctx(&sc, nloc, svid, fi, esc_ret, fn_mem, skip_s, fc.warn_leaks); sc.has_rd = false
-  safety_arena.zero_uvec(&sc.born, nloc); sc.lseq = 0; sc.cloop = 0
+  safety_arena.zero_uvec(&sc.born, nloc); safety_arena.zero_bvec(&sc.const_views, nloc); sc.lseq = 0; sc.cloop = 0
   drop_live.live_reset(&sc.dl, fi, nloc); safety_defer.state_reset_n(&st, nloc); fe = 0
   if has_r: sc.is_param[svid] = 2
   for pi..f_pn:
@@ -39,6 +39,7 @@ check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false) uses alloc mem 
     elem=sm.vec_buf_elem(pty)
     if is_ref && elem!=NO && safety_arena.has_ext_mut_ptr0(sm,elem): st.flags[pi]|=FL_STORED
     if is_ref: patterns.track_param(&sc, &st, pi, pty)
+    safety_index.note_const_view(&sc, pi, pty)
     if is_ref && (pi>=64 || ((sum.rebound[fi]>>pi)&1)!=0) && sm.is_ptr(pty) && sm.struct_of(pty)!=NO: safety_pointer.seed_param(&st,pi)
     drop_live.reg_elig(&sc, &st, pi, pty, f_fi, f_ln, f_col, true, false)
    if !skip_s: check_chan_send(&sc, pty, f_fi, f_ln, f_col)
@@ -211,6 +212,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   if !view && !rhs_e && vid < st.flags.len && (st.flags[vid] & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0:
    nf = st.flags[vid] & (~FL_FLOW); if esc { nf = nf | FL_ALIAS }; st.flags[vid] = nf
   else { state_bind_expr(sc, st, vid, esc, pa, sb, view); if sb != NO { bind_globals(sc, vid, sb, st) } }
+  safety_index.note_const_view(sc, vid, vt)
   if ctx.stmts[sid].s != "_": drop_live.reg_elig(sc, st, vid, vt, fi, ln, col, false, sb == NO)
  elif k == SK_USE:
   vt = si.var_ty; vid = si.var_id; ex_ = si.extra; _mb(sc, vid); pa = is_param_alias_expr(sc, st, sa)
@@ -218,7 +220,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   esc = safety_expr.safety_expr(sc, sa, st, drop_live.DEST_MOVE)
   if !sc.skip_send: check_chan_send(sc, vt, fi, ln, col)
   state_bind_expr(sc, st, vid, esc, pa, sa)
-  bind_globals(sc, vid, sa, st)
+  safety_index.note_const_view(sc, vid, vt); bind_globals(sc, vid, sa, st)
   if vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_RAII; sc.has_rd = true }
   if ex_ != NO: safety_defer.register_raii(sc, sid, vid, sa, fi, ln, col, st)
  elif k == SK_UNPACK: safety_alias.unpack(sc,sid,st,fe)
@@ -267,6 +269,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   im = sc.iter_own.len
   if iown.b.len>0: safety_index.reserve_iter(sc,&iown.b,vt)
   if iown.b.len>0 && safety_field.copied_row(sm,vt): safety_field.trim_tables(&iown.b,0)
+  safety_index.note_const_view(sc, vid, vt)
   _safety_loop(sc, NO, vid, v2id, ie, ipa, &iown, false, sb, se, sf, sc_, sd, st, fe)
   sc.iter_own.len = im
  elif k == SK_DEFER { sc.has_rd = true; safety_defer.register_defer(sc, sid, st) }
@@ -312,11 +315,12 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
   if !view && !rhs_e && vid < st.flags.len && (st.flags[vid] & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0:
    nf = st.flags[vid] & (~FL_FLOW); if vesc { nf = nf | FL_ALIAS }; st.flags[vid] = nf
   else { state_bind_expr(sc, st, vid, vesc, pa, sc_, view); bind_globals(sc, vid, sc_, st) }
+  safety_index.note_const_view(sc, vid, tt)
   if sm.sinfo[sid].is_new: drop_live.reg_elig(sc, st, vid, tt, fi, ln, col, false, false)
   return
  table=if is_set && sc_esc: safety_field.store_table(sm,sa) else: NO
  rt = if is_set: local_root_vid(sm, if table==NO: sa else: table) else: NO
- need_own = is_set && sc_esc && (rt!=NO || table!=NO)
+ need_own = is_set && sc_esc
  own = if need_own: expr_owners(sc, sc_, st) else: own_new()
  if !is_set || tek != EK_IDENT:
   skip_t = false
@@ -336,27 +340,20 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
     use aliases=safety_alias.store_aliases(sc,st,rt,table)
     for v in aliases: state_add_owners(st,v,&own)
    if rt!=NO { state_add_owners(st, rt, &own); safety_pointer.retain_vec_param(sc,st,sa,rt,sc_) }
+   safety_index.store_indirect_owners(sc, st, sa, rt, &own)
   if tek==EK_FIELD || tek==EK_DEREF: safety_pointer.write_pointer(sc,st,sa,sc_)
  if vesc:
   if is_loc && (sb == AO_QQ || sb == AO_ADD || sb == AO_SUB):
    v = sm.einfo[sa].r1
    if v < st.flags.len: st.flags[v] = st.flags[v] | FL_ALIAS
-  else:
-   kd = if safety_util.is_escape_expr_ty(sm, sa): escape_store_target(sc, st, sa, false) else: ""
-   if kd.len > 0:
-    vx = &ctx.exprs[sc_]; vf = vx.file; vl = vx.line; vc = vx.col
-    msg = trust { pool.join3(&ctx.sp, "cannot store reference to local stack variable into ", kd, " (dangling pointer)") }
-    emit_e122(sc, vf, vl, vc, msg)
-   else:
-    rt2 = local_root_vid(sm, sa)
-    if rt2 != NO && rt2 < st.flags.len: st.flags[rt2] = st.flags[rt2] | FL_ALIAS
+  else: safety_index.taint_assign_escape(sc, st, sa, sc_)
 
 _is_owning_opt(sc *SCtx, eid uint) bool { sm = sc.sm; t = sm.tys[sm.einfo[eid].ty]; t.kind == tys.K_OPT && sc.sum.is_owning_ty(sm, t.a) }
 
 _bind_if(sc *SCtx, dst *State, src *State, cond, vid, vty uint, bk byte, bkey uint, ce, cpa bool) uses alloc mem io:
  _mb(sc, vid); cown = expr_owners(sc, cond, src)
  if _is_owning_opt(sc, cond) { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = bk; sc.dl.br_key = bkey; consume_place(sc, cond, dst); sc.dl.br_kind = ok; sc.dl.br_key = oky }
- state_bind(dst, vid, ce, cpa, cown); cx = &sc.sm.ctx.exprs[cond]
+ state_bind(dst, vid, ce, cpa, cown); safety_index.note_const_view(sc, vid, vty); cx = &sc.sm.ctx.exprs[cond]
  drop_live.reg_elig(sc, dst, vid, vty, cx.file, cx.line, cx.col, false, false)
 
 safety_if(sc *SCtx, id uint, st *State, dest byte, fe *uint) bool uses alloc mem io:
@@ -449,7 +446,7 @@ safety_match(sc *SCtx, scrut, a_s, a_n uint, st *State, dest byte, fe *uint) boo
     pi = &sm.pinfo[ap_s + j]; pb_s = pi.b_s; pb_n = pi.b_n
     for bi..pb_n:
      pb = sm.pbinds[pb_s + bi]; if pb.var_id == NO: continue
-     _mb(sc, pb.var_id)
+     _mb(sc, pb.var_id); safety_index.note_const_view(sc, pb.var_id, pb.ty)
      if patterns.bind_payload(sc, &sa, pb, scrut, se, spa, &sown) { binds_own = true; drop_live.reg_elig(sc, &sa, pb.var_id, pb.ty, a_fi, a_ln, a_col, false, false) }
    if binds_own { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = drop_live.AK_MATCH; sc.dl.br_key = a_s + i; consume_place(sc, scrut, &sa); sc.dl.br_kind = ok; sc.dl.br_key = oky; drop_live.note_match_ignores(sc, a_s + i, ap_s, ap_n, a_fi, a_ln, a_col) }
   if sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
@@ -475,22 +472,21 @@ _safety_loop(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair,
    if v0 != NO: v0o = expr_owners(sc, cond, &ls)
    if cc { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = drop_live.AK_STMT; sc.dl.br_key = w_sid; consume_place(sc, cond, &ls); sc.dl.br_kind = ok; sc.dl.br_key = oky }
   elif v0 != NO && (v0o_in.b.len > 0 || v0o_in.a.len > 0): v0o = own_clone(v0o_in)
-  if v0 != NO: state_bind(&ls, v0, v0e, v0pa, v0o)
+  if v0 != NO { state_bind(&ls, v0, v0e, v0pa, v0o); if w_ty != NO: safety_index.note_const_view(sc, v0, w_ty) }
   if v1 != NO: state_bind(&ls, v1, false, false, own_new())
   if flt != NO: _=safety_expr.safety_expr(sc, flt, &ls, drop_live.DEST_READ)
   for k..in_: _=safety_expr.safety_expr(sc, sc.sm.ctx.ids[is_ + k], &ls, drop_live.DEST_READ)
-  lcm = sc.cleanups.len
-  sc.loops.push(LoopEdges{cleanup_depth=lcm brk=state_new(0) cont=state_new(0) in_index=sc.idx_own.len>sc.idx_base})
+  mark = sc.cleanups.len
   if v0 != NO && w_ty != NO: drop_live.reg_elig(sc, &ls, v0, w_ty, w_fi, w_ln, w_col, false, false)
+  lcm = if in_ > 0: sc.cleanups.len else: mark
+  sc.loops.push(LoopEdges{cleanup_depth=lcm brk=state_new(0) cont=state_new(0) in_index=sc.idx_own.len>sc.idx_base})
   lfe = *fe; _=safety_block(sc, bs, bn, &ls, drop_live.DEST_STMT, if iter == 0: fe else: &lfe, lcm)
   ed = pop_loop(&sc.loops)
   if ed.has_cont:
    if ls.diverged: state_reset_copy(&ls,&ed.cont)
    else: _=state_union_chg(&ls,&ed.cont)
-  safety_defer.collect_edges(sc,&ed,&brk,&has_brk)
-  // Check before the next condition replaces a moved or closed binding.
-  if cond!=NO && v0!=NO && !ls.diverged:
-   for k..in_: _=safety_expr.safety_expr(sc,sc.sm.ctx.ids[is_+k],&ls,drop_live.DEST_READ)
+  checks = if cond!=NO && v0!=NO: in_ else: 0
+  safety_defer.finish_iteration(sc,&ed,&brk,&has_brk,&ls,mark,is_,checks,&lfe)
   chg = !ls.diverged && (safety_arena.state_union_chg_loop(st, &ls, &sc.born, myl) || drop_live.union_live_loop(st, &ls, &sc.born, myl))
   safety_defer.state_put(sc, ls)
   if !chg { conv = true; break }

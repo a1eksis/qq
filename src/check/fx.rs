@@ -328,27 +328,28 @@ impl Checker<'_> {
         else { a }
     }
 
+    fn is_deep_const(&self, arena: &Arena, ctx: &FnCtx, mut id: ExprId) -> bool {
+        let ty_at = |e: ExprId| (self.expr_ty[e.0 as usize] != NO_TY).then(|| self.types.get(self.expr_ty[e.0 as usize]));
+        loop {
+            match arena.get_expr(id).0 {
+                Expr::Ident(n) => return self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id)
+                    || (ctx.local(n).is_none() && ctx.withs.iter().rev().find(|(_, sid)| self.types.structs[sid.0 as usize].field_index(n).is_some())
+                        .is_some_and(|(wn, _)| ctx.lookup(wn).is_some_and(|t| matches!(self.types.get(t), Ty::Ptr { is_const: true, .. })))),
+                Expr::Deref(b) => { if ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. })) { return true; } id = *b; }
+                Expr::Field { base: b, .. } => { if self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) || ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. })) { return true; } id = *b; }
+                Expr::Index { base: b, .. } => { if ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. } | Ty::Str)) { return true; } id = *b; }
+                _ => return false,
+            }
+        }
+    }
+
     pub(super) fn is_const_lvalue(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        if self.is_deep_const(arena, ctx, id) { return true; }
         let ty_at = |e: ExprId| (self.expr_ty[e.0 as usize] != NO_TY).then(|| self.types.get(self.expr_ty[e.0 as usize]));
         match arena.get_expr(id).0 {
-            Expr::Ident(n) => {
-                if let Some(b) = ctx.local(n).or_else(|| ctx.captures.iter().find(|b| b.0 == *n)) { return b.2 != BindingKind::Local; }
-                self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id)
-                    || ctx.withs.iter().rev().find(|(_, sid)| self.types.structs[sid.0 as usize].field_index(n).is_some())
-                        .is_some_and(|(wn, _)| ctx.lookup(wn).is_some_and(|t| matches!(self.types.get(t), Ty::Ptr { is_const: true, .. })))
-            }
-            Expr::Deref(inner) => ty_at(*inner).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. })),
-            Expr::Field { base, .. } => self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) || match ty_at(*base) {
-                Some(Ty::Ptr { is_const, .. }) => *is_const,
-                Some(Ty::Struct(_)) => self.is_const_lvalue(arena, ctx, *base),
-                _ => false,
-            },
-            Expr::Index { base, .. } => match ty_at(*base) {
-                Some(Ty::Ptr { is_const, .. }) => *is_const,
-                Some(Ty::Str) => true,
-                Some(Ty::Array { .. }) => self.is_const_lvalue(arena, ctx, *base),
-                _ => false,
-            },
+            Expr::Ident(n) => ctx.local(n).or_else(|| ctx.captures.iter().find(|b| b.0 == *n)).is_some_and(|b| b.2 != BindingKind::Local),
+            Expr::Field { base, .. } => matches!(ty_at(*base), Some(Ty::Struct(_))) && self.is_const_lvalue(arena, ctx, *base),
+            Expr::Index { base, .. } => matches!(ty_at(*base), Some(Ty::Array { .. })) && self.is_const_lvalue(arena, ctx, *base),
             _ => false,
         }
     }

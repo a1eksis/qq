@@ -37,10 +37,10 @@ Asm.pos() uint: words.len
 Asm.nop() uses alloc: emit(0xd503201f)
 Asm.reserve() uint uses alloc:
  if words.len == words.cap: words.reserve(1)
- trust { n = words.len; words.ptr[n] = 0xd503201f as word; words.len = n + 1; n }
+ trust { n = words.len; words.ptr[n] = 0xd503201f; words.len = n + 1; n }
 Asm.reserve_pair() uint uses alloc:
  if words.len + 2 > words.cap: words.reserve(2)
- trust { n = words.len; words.ptr[n] = 0xd503201f as word; words.ptr[n + 1] = 0xd503201f as word; words.len = n + 2; n }
+ trust { n = words.len; words.ptr[n] = 0xd503201f; words.ptr[n + 1] = 0xd503201f; words.len = n + 2; n }
 Asm.add_fix(k, idx, a, b uint, tail bool) uses alloc:
  fixups.push(Fixup{kind=k idx=idx a=a b=b tail=tail})
  no_retarget = words.len
@@ -329,7 +329,7 @@ Asm.align16() uses alloc: no_retarget = words.len
 Asm.bl_pos(target uint) uses alloc: bl((target as int) - (words.len as int))
 
 Asm.patch_adrp_add(idx, rd, pc, target uint):
- mask = ~(0xfff as uint)
+ mask = ~0xfff
  pages = (((target & mask) as int) - ((pc & mask) as int)) >> 12
  words[idx] = encode_adrp(rd, pages)
  words[idx + 1] = (0x91000000 | ((target & 0xfff) << 10) | (rd << 5) | rd) as word
@@ -373,11 +373,11 @@ peep_can_retarget(w uint) bool:
 peep_kill_r(sb *byte, sv *uint, va, r uint) uint:
  rb = r as byte
  for wi..4:
-  if (va & ((1 as uint) << wi)) == 0: continue
+  if (va & (1 << wi)) == 0: continue
   v = trust { sv[wi] }; rem = v; base = wi << 6
-  while rem != 0 { k = ctz(rem); rem &= rem - 1; if (trust { sb[base + k] } & 31) == rb: v ^= (1 as uint) << k }
+  while rem != 0 { k = ctz(rem); rem &= rem - 1; if (trust { sb[base + k] } & 31) == rb: v ^= 1 << k }
   trust { sv[wi] = v }
-  if v == 0: va ^= (1 as uint) << wi
+  if v == 0: va ^= 1 << wi
  va
 
 // Conservative GPR read/write status for `r` (< 31): 0 = neither, 1 = writes `r` (no read), 2 = reads `r` or unknown.
@@ -414,8 +414,8 @@ _dead_d(wp *word, tp *uint, tot, start, r, dep uint, ret_x1 bool) bool:
    w = wp[k] as uint
    if w == 0 { k++; continue }
    if w == 0xd503201f:
-    if (tp[k >> 6] & ((1 as uint) << (k & 63))) != 0:
-     if (tp[nw + (k >> 6)] & ((1 as uint) << (k & 63))) != 0 && r >= 9 && r <= 17: return true
+    if (tp[k >> 6] & (1 << (k & 63))) != 0:
+     if (tp[nw + (k >> 6)] & (1 << (k & 63))) != 0 && r >= 9 && r <= 17: return true
      return false
     k++; continue
    steps++
@@ -455,7 +455,7 @@ peep_thread_tgt(wp *word, tot, self, t uint) uint:
   for _h..4:
    if cur >= tot || cur == self: break
    w = wp[cur] as uint
-   if w == 0 { nx = cur + 1; while nx < tot && wp[nx] == (0 as word) { nx++ }; if nx < tot && nx != self { cur = nx; continue }; break }
+   if w == 0 { nx = cur + 1; while nx < tot && wp[nx] == 0 { nx++ }; if nx < tot && nx != self { cur = nx; continue }; break }
    if (w & 0xfc000000) != 0x14000000: break
    nt = (cur as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
    if nt < 0 || (nt as uint) >= tot || (nt as uint) == cur || (nt as uint) == self: break
@@ -463,9 +463,9 @@ peep_thread_tgt(wp *word, tot, self, t uint) uint:
  cur
 
 peep_compact(wp *word, mp *uint, tot uint) uint:
- out = 0 as uint
+ out = 0
  trust:
-  for k..tot { mp[k] = out; if wp[k] != (0 as word): out++ }
+  for k..tot { mp[k] = out; if wp[k] != 0: out++ }
   mp[tot] = out; if out == tot: return tot
   for k..tot:
    w = wp[k] as uint; if w == 0: continue

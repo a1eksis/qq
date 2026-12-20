@@ -119,7 +119,7 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  if _bit(used, RT_ARG): rpos[RT_ARG] = _emit_arg(a, argc_off)
  if _bit(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
  if _bit(used, RT_PUTS) || _bit(used, RT_EPUTS):
-  nl = ro.len; ro.push_byte('\n' as byte)
+  nl = ro.len; ro.push_byte('\n')
   if _bit(used, RT_PUTS): rpos[RT_PUTS] = _emit_puts(a, nl, 1)
   if _bit(used, RT_EPUTS): rpos[RT_EPUTS] = _emit_puts(a, nl, 2)
  if _bit(used, RT_PRINT_U): rpos[RT_PRINT_U] = _emit_print_int(a, fmt_pos, false)
@@ -140,7 +140,7 @@ emit_start(a *Asm, argc_off, hwc_off, main_pos uint) uint uses alloc:
  a.ldr_uoff(0, 31, 8, 0)
  a.add_imm(1, 31, 8)
  emit_glob_addr(a, 16, argc_off)
- a.stp_off(0, 1, 16, 0 as int)
+ a.stp_off(0, 1, 16, 0)
  if hwc_off != NO: a64_crc.emit_init_hwcaps_linux(a, hwc_off)
  a.bl_pos(main_pos)
  _svc(a, SYS_EXIT_GROUP)
@@ -149,15 +149,21 @@ emit_start(a *Asm, argc_off, hwc_off, main_pos uint) uint uses alloc:
 
 /// Offset-0 stub for flat `aarch64-raw` images: calls `init` (returned fixup idx) then `entry`, then returns.
 emit_raw_entry(a *Asm, entry uint) uint uses alloc:
- a.stp_pre(FP, LR, SP, -16 as int)
+ a.stp_pre(FP, LR, SP, -16)
  init_fix = a.reserve()
  ci = a.reserve(); a.add_fix(FX_FN, ci, entry, 0, false)
- a.ldp_post(FP, LR, SP, 16 as int)
+ a.ldp_post(FP, LR, SP, 16)
  a.ret()
  init_fix
 
 _emit_sys_leaf(a *Asm, nr uint) uint:
- p = a.pos(); _svc(a, nr); _norm_err(a); a.ret(); p
+ p = a.pos()
+ if nr in SYS_READ,SYS_WRITE:
+  a.mov_reg(9, 0); retry = a.pos()
+  a.mov_reg(0, 9); _svc(a, nr)
+  _cmn_imm(a, 0, 4); a.b_cc(CC_EQ, (retry as int) - (a.pos() as int))
+ else: _svc(a, nr) // Never retry close.
+ _norm_err(a); a.ret(); p
 
 _emit_sys_random(a *Asm) uint:
  p = a.pos()
@@ -175,7 +181,7 @@ _emit_sys_random(a *Asm) uint:
 
 _emit_trap(a *Asm, fmt_pos uint) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -80 as int); a.stp_off(19, 20, 31, 16 as int)
+ a.stp_pre(29, 30, 31, -80); a.stp_off(19, 20, 31, 16)
  a.mov_reg(19, 0)
  emit_write_tag(a, fmt_pos, 80, 0x2070617274207171, 0) // "qq trap " in LE
  a.movz(1, 63, 0); a.and_(0, 19, 1); a.add_imm(0, 0, 128)
@@ -186,7 +192,7 @@ _emit_trap(a *Asm, fmt_pos uint) uint:
 /// Rounded to 4 KiB (divides 4/16/64 KiB Linux ARM64 kernel pages) so small `realloc`s avoid syscalls.
 _emit_alloc(a *Asm, trap_pos uint) uint:
  p = a.pos()
- a.cbnz(0, 2 as int); a.movz(0, 1, 0)
+ a.cbnz(0, 2); a.movz(0, 1, 0)
  a.cmp_imm(0, 0); j_hi = a.reserve()
  a.add_imm(9, 0, 15); a.add_imm_lsl12(9, 9, 1) // size + 16 + 4095
  a.movn(10, 4095, 0); a.and_(9, 9, 10)
@@ -209,7 +215,7 @@ _emit_free(a *Asm) uint:
 _emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
  p = a.pos()
  j_null = a.reserve()
- a.cbnz(1, 2 as int); a.movz(1, 1, 0)
+ a.cbnz(1, 2); a.movz(1, 1, 0)
  a.cmp_imm(1, 0); j_hi = a.reserve()
  a.add_imm(9, 1, 15); a.add_imm_lsl12(9, 9, 1)
  a.movn(10, 4095, 0); a.and_(9, 9, 10)
@@ -229,31 +235,31 @@ _emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
 
 _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:
  p = a.pos()
- a.cmp_imm(2, 4); a.b_cc(CC_LS, 3 as int); a.movn(0, 0, 0); a.ret()
- a.stp_pre(29, 30, 31, -48 as int); a.stp_off(19, 20, 31, 16 as int); a.stp_off(21, 22, 31, 32 as int)
+ a.cmp_imm(2, 4); a.b_cc(CC_LS, 3); a.movn(0, 0, 0); a.ret()
+ a.stp_pre(29, 30, 31, -48); a.stp_off(19, 20, 31, 16); a.stp_off(21, 22, 31, 32)
  a.mov_reg(19, 2); a.mov_reg(20, 3)
  a.bl_pos(cstr_pos); a.mov_reg(21, 0)
  a.movz(2, 0, 0) // O_RDONLY
- a.cmp_imm(19, 1); a.b_cc(CC_NE, 2 as int); a.movz(2, 0x241, 0) // O_WRONLY|O_CREAT|O_TRUNC
- a.cmp_imm(19, 2); a.b_cc(CC_NE, 2 as int); a.movz(2, 0x42, 0)  // O_RDWR|O_CREAT
- a.cmp_imm(19, 3); a.b_cc(CC_NE, 2 as int); a.movz(2, 0x441, 0) // O_WRONLY|O_CREAT|O_APPEND
- a.cmp_imm(19, 4); a.b_cc(CC_NE, 2 as int); a.movz(2, 0x00c1, 0) // O_WRONLY|O_CREAT|O_EXCL
- a.cbnz(20, 2 as int); a.movz(20, 0o644, 0)
+ a.cmp_imm(19, 1); a.b_cc(CC_NE, 2); a.movz(2, 0x241, 0) // O_WRONLY|O_CREAT|O_TRUNC
+ a.cmp_imm(19, 2); a.b_cc(CC_NE, 2); a.movz(2, 0x42, 0)  // O_RDWR|O_CREAT
+ a.cmp_imm(19, 3); a.b_cc(CC_NE, 2); a.movz(2, 0x441, 0) // O_WRONLY|O_CREAT|O_APPEND
+ a.cmp_imm(19, 4); a.b_cc(CC_NE, 2); a.movz(2, 0x00c1, 0) // O_WRONLY|O_CREAT|O_EXCL
+ a.cbnz(20, 2); a.movz(20, 0o644, 0)
  a.movn(0, _AT_FDCWD_INV, 0); a.mov_reg(1, 21); a.mov_reg(3, 20)
  _svc(a, SYS_OPENAT); _norm_err(a)
  a.mov_reg(19, 0); a.mov_reg(0, 21); a.bl_pos(free_pos); a.mov_reg(0, 19)
- a.ldp_off(21, 22, 31, 32 as int); a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 48 as int); a.ret()
+ a.ldp_off(21, 22, 31, 32); a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 48); a.ret()
  p
 
 _emit_at_call(a *Asm, cstr_pos, free_pos, nr, arg2 uint, eq0 bool) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -32 as int); a.stp_off(19, 20, 31, 16 as int)
+ a.stp_pre(29, 30, 31, -32); a.stp_off(19, 20, 31, 16)
  a.bl_pos(cstr_pos); a.mov_reg(19, 0)
  a.movn(0, _AT_FDCWD_INV, 0); a.mov_reg(1, 19); a.movz(2, arg2, 0); a.movz(3, 0, 0)
  _svc(a, nr)
  if eq0 { a.cmp_imm(0, 0); a.cset(20, CC_EQ) } else { _norm_err(a); a.mov_reg(20, 0) }
  a.mov_reg(0, 19); a.bl_pos(free_pos); a.mov_reg(0, 20)
- a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 32 as int); a.ret()
+ a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 32); a.ret()
  p
 
 _emit_file_size(a *Asm) uint:
@@ -268,7 +274,7 @@ _emit_file_size(a *Asm) uint:
 /// `arg(idx)` -> `(X0=ptr, X1=len)` matching `a64_rt.RT_ARG` (`(0, 0)` when out of range).
 _emit_arg(a *Asm, argc_off uint) uint:
  p = a.pos()
- emit_glob_addr(a, 1, argc_off); a.ldp_off(2, 3, 1, 0 as int)
+ emit_glob_addr(a, 1, argc_off); a.ldp_off(2, 3, 1, 0)
  a.cmp(0, 2); j_oob = a.reserve()
  a.ldr_reg_lsl3(0, 3, 0); a.mov_reg(1, 0)
  lp = a.pos()
@@ -282,7 +288,7 @@ _emit_clock_ns(a *Asm) uint:
  p = a.pos()
  a.sub_imm(31, 31, 16)
  a.movz(0, 1, 0); a.mov_sp(1, 31); _svc(a, SYS_CLOCK_GETTIME) // CLOCK_MONOTONIC
- a.ldp_off(0, 1, 31, 0 as int); a.add_imm(31, 31, 16)
+ a.ldp_off(0, 1, 31, 0); a.add_imm(31, 31, 16)
  a.mov_imm64(2, 1000000000); a.madd(0, 0, 2, 1); a.ret()
  p
 
@@ -296,7 +302,7 @@ _emit_puts(a *Asm, nl, fd uint) uint:
 
 _emit_print_int(a *Asm, fmt_pos uint, signed bool) uint:
  p = emit_print_int_prep(a, fmt_pos, signed); _svc(a, SYS_WRITE)
- a.ldp_post(29, 30, 31, 48 as int); a.ret(); p
+ a.ldp_post(29, 30, 31, 48); a.ret(); p
 
 _copy_loop(a *Asm, bwd bool) uint:
  l8 = a.pos(); a.cmp_imm(16, 8); j1 = a.reserve()

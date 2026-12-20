@@ -17,33 +17,39 @@ w_u16_be(p *byte,o,v uint) uses mem { p[o]=(v>>8) as byte; p[o+1]=v as byte }
 w_u32_be(p *byte,o,v uint) uses mem: w_u32_le(p,o,_swap32(v))
 w_u64_be(p *byte,o,v uint) uses mem: w_u64_le(p,o,bswap64(v))
 
-read_u16_le(s bytes,o uint) uint { assert(o<=s.len&&s.len-o>=2); (s[o] as uint)|((s[o+1] as uint)<<8) }
-read_u32_le(s bytes,o uint) uint { assert(o<=s.len&&s.len-o>=4); trust { r_u32_le(s.ptr,o) } }
-read_u64_le(s bytes,o uint) uint { assert(o<=s.len&&s.len-o>=8); trust { r_u64_le(s.ptr,o) } }
-read_u16_be(s bytes,o uint) uint { assert(o<=s.len&&s.len-o>=2); ((s[o] as uint)<<8)|(s[o+1] as uint) }
+read_u16_le(s bytes,o uint) uint { b=s[o..o+2]; if b.len<2: return 0; (b[0] as uint)|((b[1] as uint)<<8) }
+read_u32_le(s bytes,o uint) uint { b=s[o..o+4]; if b.len<4: return 0; (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24) }
+read_u64_le(s bytes,o uint) uint { b=s[o..o+8]; if b.len<8: return 0; (b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56) }
+read_u16_be(s bytes,o uint) uint { b=s[o..o+2]; if b.len<2: return 0; ((b[0] as uint)<<8)|(b[1] as uint) }
 read_u32_be(s bytes,o uint) uint: _swap32(read_u32_le(s,o))
 read_u64_be(s bytes,o uint) uint: bswap64(read_u64_le(s,o))
-write_u16_le(s bytes,o,v uint) { assert(o<=s.len&&s.len-o>=2); s[o]=v as byte; s[o+1]=(v>>8) as byte }
-write_u32_le(s bytes,o,v uint) { assert(o<=s.len&&s.len-o>=4); trust { w_u32_le(s.ptr,o,v) } }
-write_u64_le(s bytes,o,v uint) { assert(o<=s.len&&s.len-o>=8); trust { w_u64_le(s.ptr,o,v) } }
-write_u16_be(s bytes,o,v uint) { assert(o<=s.len&&s.len-o>=2); s[o]=(v>>8) as byte; s[o+1]=v as byte }
+write_u16_le(s bytes,o,v uint) { b=s[o..o+2]; if b.len<2: return; b[0]=v as byte; b[1]=(v>>8) as byte }
+write_u32_le(s bytes,o,v uint) { b=s[o..o+4]; if b.len<4: return; b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte }
+write_u64_le(s bytes,o,v uint) { b=s[o..o+8]; if b.len<8: return; b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte; b[4]=(v>>32) as byte; b[5]=(v>>40) as byte; b[6]=(v>>48) as byte; b[7]=(v>>56) as byte }
+write_u16_be(s bytes,o,v uint) { b=s[o..o+2]; if b.len<2: return; b[0]=(v>>8) as byte; b[1]=v as byte }
 write_u32_be(s bytes,o,v uint): write_u32_le(s,o,_swap32(v))
 write_u64_be(s bytes,o,v uint): write_u64_le(s,o,bswap64(v))
+
+const _Z64 byte[64] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 
 struct Writer: buf str.Buf
 
 writer() Writer: Writer{buf=str.buf_new()}
 writer_with_cap(cap uint) Writer uses alloc: Writer{buf=str.buf_with_cap(cap)}
 Writer.u8(v byte) uses alloc: buf.push_byte(v)
-Writer.u16_le(v uint) uses alloc { buf.reserve(2); trust { w_u16_le(buf.ptr,buf.len,v); buf.len+=2 } }
-Writer.u32_le(v uint) uses alloc { buf.reserve(4); trust { w_u32_le(buf.ptr,buf.len,v); buf.len+=4 } }
-Writer.u64_le(v uint) uses alloc { buf.reserve(8); trust { w_u64_le(buf.ptr,buf.len,v); buf.len+=8 } }
-Writer.u16_be(v uint) uses alloc { buf.reserve(2); trust { w_u16_be(buf.ptr,buf.len,v); buf.len+=2 } }
+Writer.u16_le(v uint) uses alloc { t byte[2]=[v as byte,(v>>8) as byte]; buf.push(t[..] as str) }
+Writer.u32_le(v uint) uses alloc { t byte[4]=[v as byte,(v>>8) as byte,(v>>16) as byte,(v>>24) as byte]; buf.push(t[..] as str) }
+Writer.u64_le(v uint) uses alloc { t byte[8]=[v as byte,(v>>8) as byte,(v>>16) as byte,(v>>24) as byte,(v>>32) as byte,(v>>40) as byte,(v>>48) as byte,(v>>56) as byte]; buf.push(t[..] as str) }
+Writer.u16_be(v uint) uses alloc { t byte[2]=[(v>>8) as byte,v as byte]; buf.push(t[..] as str) }
 Writer.u32_be(v uint) uses alloc: u32_le(_swap32(v))
 Writer.u64_be(v uint) uses alloc: u64_le(bswap64(v))
 Writer.str(s str) uses alloc: buf.push(s)
 Writer.bytes(s bytes) uses alloc: buf.push(s as str)
-Writer.zeros(n uint) uses alloc { if n==0: return; buf.reserve(n); trust { memzero(buf.ptr+buf.len,n); buf.len+=n } }
+Writer.zeros(n uint) uses alloc:
+ if n==0: return
+ buf.reserve(n); rem=n
+ while rem>=64 { buf.push(_Z64[..] as str); rem-=64 }
+ if rem>0: buf.push(_Z64[..rem] as str)
 Writer.align(a uint) uses alloc { if a<=1: return; rem=buf.len%a; if rem>0: zeros(a-rem) }
 Writer.patch_u32_le(off,v uint): write_u32_le(buf[..],off,v)
 Writer.len() uint: buf.len
@@ -82,7 +88,7 @@ copy_slice(dst,src bytes) uint:
  n
 
 copy_within(a bytes,dst,src,n uint):
- assert(src<=a.len&&n<=a.len-src&&dst<=a.len&&n<=a.len-dst)
+ _=a[src..src+n]; _=a[dst..dst+n]
  if n>0&&dst!=src: trust { memcpy(a.ptr+dst,a.ptr+src,n) }
 
 reverse(a bytes):
@@ -109,49 +115,66 @@ const _CRC_M256 u32[32] = [
  0xd4b8c91a,0x72009475,0xe40128ea,0x13735795,0x26e6af2a,0x4dcd5e54,0x9b9abca8,0xec447f11
 ]
 
-_crc_sh(v u32,m const *u32) u32 uses mem:
+_crc_sh(v u32,m const *u32[32]) u32:
  r u32=0; x=v as uint
  for b..16:
-  lo=(x&1)*(m[b*2] as uint)
-  hi=((x>>1)&1)*(m[b*2+1] as uint)
+  lo=(x&1)*((*m)[b*2] as uint)
+  hi=((x>>1)&1)*((*m)[b*2+1] as uint)
   r^=(lo^hi) as u32; x>>=2
  r
 
-_crc32_4w(p const *byte,c u32,lane uint,m const *u32) u32 uses mem:
- b=p as uint
- p1=(b+lane) as const *byte; p2=(b+lane*2) as const *byte; p3=(b+lane*3) as const *byte
+_crc32_4w(s str,c u32,lane uint,m const *u32[32]) u32:
+ if lane==0||s.len<lane*4: return c
+ s0=s[..lane]; s1=s[lane..lane*2]; s2=s[lane*2..lane*3]; s3=s[lane*3..lane*4]
+ if s0.len<lane||s1.len<lane||s2.len<lane||s3.len<lane: return c
  c0=c; c1 u32=0; c2 u32=0; c3 u32=0; j=0
- while j<lane:
-  c0=crc32_u64(c0,r_u64_le(p,j)); c1=crc32_u64(c1,r_u64_le(p1,j))
-  c2=crc32_u64(c2,r_u64_le(p2,j)); c3=crc32_u64(c3,r_u64_le(p3,j))
-  c0=crc32_u64(c0,r_u64_le(p,j+8)); c1=crc32_u64(c1,r_u64_le(p1,j+8))
-  c2=crc32_u64(c2,r_u64_le(p2,j+8)); c3=crc32_u64(c3,r_u64_le(p3,j+8))
-  c0=crc32_u64(c0,r_u64_le(p,j+16)); c1=crc32_u64(c1,r_u64_le(p1,j+16))
-  c2=crc32_u64(c2,r_u64_le(p2,j+16)); c3=crc32_u64(c3,r_u64_le(p3,j+16))
-  c0=crc32_u64(c0,r_u64_le(p,j+24)); c1=crc32_u64(c1,r_u64_le(p1,j+24))
-  c2=crc32_u64(c2,r_u64_le(p2,j+24)); c3=crc32_u64(c3,r_u64_le(p3,j+24))
+ while j<=lane&&lane-j>=32:
+  c0=crc32_u64(c0,(s0[j] as uint)|((s0[j+1] as uint)<<8)|((s0[j+2] as uint)<<16)|((s0[j+3] as uint)<<24)|((s0[j+4] as uint)<<32)|((s0[j+5] as uint)<<40)|((s0[j+6] as uint)<<48)|((s0[j+7] as uint)<<56))
+  c1=crc32_u64(c1,(s1[j] as uint)|((s1[j+1] as uint)<<8)|((s1[j+2] as uint)<<16)|((s1[j+3] as uint)<<24)|((s1[j+4] as uint)<<32)|((s1[j+5] as uint)<<40)|((s1[j+6] as uint)<<48)|((s1[j+7] as uint)<<56))
+  c2=crc32_u64(c2,(s2[j] as uint)|((s2[j+1] as uint)<<8)|((s2[j+2] as uint)<<16)|((s2[j+3] as uint)<<24)|((s2[j+4] as uint)<<32)|((s2[j+5] as uint)<<40)|((s2[j+6] as uint)<<48)|((s2[j+7] as uint)<<56))
+  c3=crc32_u64(c3,(s3[j] as uint)|((s3[j+1] as uint)<<8)|((s3[j+2] as uint)<<16)|((s3[j+3] as uint)<<24)|((s3[j+4] as uint)<<32)|((s3[j+5] as uint)<<40)|((s3[j+6] as uint)<<48)|((s3[j+7] as uint)<<56))
+  c0=crc32_u64(c0,(s0[j+8] as uint)|((s0[j+9] as uint)<<8)|((s0[j+10] as uint)<<16)|((s0[j+11] as uint)<<24)|((s0[j+12] as uint)<<32)|((s0[j+13] as uint)<<40)|((s0[j+14] as uint)<<48)|((s0[j+15] as uint)<<56))
+  c1=crc32_u64(c1,(s1[j+8] as uint)|((s1[j+9] as uint)<<8)|((s1[j+10] as uint)<<16)|((s1[j+11] as uint)<<24)|((s1[j+12] as uint)<<32)|((s1[j+13] as uint)<<40)|((s1[j+14] as uint)<<48)|((s1[j+15] as uint)<<56))
+  c2=crc32_u64(c2,(s2[j+8] as uint)|((s2[j+9] as uint)<<8)|((s2[j+10] as uint)<<16)|((s2[j+11] as uint)<<24)|((s2[j+12] as uint)<<32)|((s2[j+13] as uint)<<40)|((s2[j+14] as uint)<<48)|((s2[j+15] as uint)<<56))
+  c3=crc32_u64(c3,(s3[j+8] as uint)|((s3[j+9] as uint)<<8)|((s3[j+10] as uint)<<16)|((s3[j+11] as uint)<<24)|((s3[j+12] as uint)<<32)|((s3[j+13] as uint)<<40)|((s3[j+14] as uint)<<48)|((s3[j+15] as uint)<<56))
+  c0=crc32_u64(c0,(s0[j+16] as uint)|((s0[j+17] as uint)<<8)|((s0[j+18] as uint)<<16)|((s0[j+19] as uint)<<24)|((s0[j+20] as uint)<<32)|((s0[j+21] as uint)<<40)|((s0[j+22] as uint)<<48)|((s0[j+23] as uint)<<56))
+  c1=crc32_u64(c1,(s1[j+16] as uint)|((s1[j+17] as uint)<<8)|((s1[j+18] as uint)<<16)|((s1[j+19] as uint)<<24)|((s1[j+20] as uint)<<32)|((s1[j+21] as uint)<<40)|((s1[j+22] as uint)<<48)|((s1[j+23] as uint)<<56))
+  c2=crc32_u64(c2,(s2[j+16] as uint)|((s2[j+17] as uint)<<8)|((s2[j+18] as uint)<<16)|((s2[j+19] as uint)<<24)|((s2[j+20] as uint)<<32)|((s2[j+21] as uint)<<40)|((s2[j+22] as uint)<<48)|((s2[j+23] as uint)<<56))
+  c3=crc32_u64(c3,(s3[j+16] as uint)|((s3[j+17] as uint)<<8)|((s3[j+18] as uint)<<16)|((s3[j+19] as uint)<<24)|((s3[j+20] as uint)<<32)|((s3[j+21] as uint)<<40)|((s3[j+22] as uint)<<48)|((s3[j+23] as uint)<<56))
+  c0=crc32_u64(c0,(s0[j+24] as uint)|((s0[j+25] as uint)<<8)|((s0[j+26] as uint)<<16)|((s0[j+27] as uint)<<24)|((s0[j+28] as uint)<<32)|((s0[j+29] as uint)<<40)|((s0[j+30] as uint)<<48)|((s0[j+31] as uint)<<56))
+  c1=crc32_u64(c1,(s1[j+24] as uint)|((s1[j+25] as uint)<<8)|((s1[j+26] as uint)<<16)|((s1[j+27] as uint)<<24)|((s1[j+28] as uint)<<32)|((s1[j+29] as uint)<<40)|((s1[j+30] as uint)<<48)|((s1[j+31] as uint)<<56))
+  c2=crc32_u64(c2,(s2[j+24] as uint)|((s2[j+25] as uint)<<8)|((s2[j+26] as uint)<<16)|((s2[j+27] as uint)<<24)|((s2[j+28] as uint)<<32)|((s2[j+29] as uint)<<40)|((s2[j+30] as uint)<<48)|((s2[j+31] as uint)<<56))
+  c3=crc32_u64(c3,(s3[j+24] as uint)|((s3[j+25] as uint)<<8)|((s3[j+26] as uint)<<16)|((s3[j+27] as uint)<<24)|((s3[j+28] as uint)<<32)|((s3[j+29] as uint)<<40)|((s3[j+30] as uint)<<48)|((s3[j+31] as uint)<<56))
   j+=32
  _crc_sh(_crc_sh(_crc_sh(c0,m)^c1,m)^c2,m)^c3
 
-/// Raw IEEE 802.3 CRC-32 update.
-crc32_raw(crc uint,p const *byte,n uint) uint uses mem:
+_crc32_str(crc uint,s str) uint:
+ n=s.len
  if n==0: return crc&0xffffffff
  c=((crc^0xffffffff)&0xffffffff) as u32
  i=0
- while n-i>=4096 { c=_crc32_4w(((p as uint)+i) as const *byte,c,1024,_CRC_M1K.ptr as const *u32); i+=4096 }
- while n-i>=1024 { c=_crc32_4w(((p as uint)+i) as const *byte,c,256,_CRC_M256.ptr as const *u32); i+=1024 }
- while n-i>=32:
-  c=crc32_u64(c,r_u64_le(p,i)); i+=8
-  c=crc32_u64(c,r_u64_le(p,i)); i+=8
-  c=crc32_u64(c,r_u64_le(p,i)); i+=8
-  c=crc32_u64(c,r_u64_le(p,i)); i+=8
- while n-i>=8 { c=crc32_u64(c,r_u64_le(p,i)); i+=8 }
- if n-i>=4 { c=crc32_u32(c,r_u32_le(p,i) as u32); i+=4 }
- while i<n { c=crc32_u8(c,p[i]); i++ }
+ while i<=n&&n-i>=4096 { c=_crc32_4w(s[i..i+4096],c,1024,&_CRC_M1K); i+=4096 }
+ while i<=n&&n-i>=1024 { c=_crc32_4w(s[i..i+1024],c,256,&_CRC_M256); i+=1024 }
+ while i<=n&&n-i>=32:
+  c=crc32_u64(c,(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56))
+  c=crc32_u64(c,(s[i+8] as uint)|((s[i+9] as uint)<<8)|((s[i+10] as uint)<<16)|((s[i+11] as uint)<<24)|((s[i+12] as uint)<<32)|((s[i+13] as uint)<<40)|((s[i+14] as uint)<<48)|((s[i+15] as uint)<<56))
+  c=crc32_u64(c,(s[i+16] as uint)|((s[i+17] as uint)<<8)|((s[i+18] as uint)<<16)|((s[i+19] as uint)<<24)|((s[i+20] as uint)<<32)|((s[i+21] as uint)<<40)|((s[i+22] as uint)<<48)|((s[i+23] as uint)<<56))
+  c=crc32_u64(c,(s[i+24] as uint)|((s[i+25] as uint)<<8)|((s[i+26] as uint)<<16)|((s[i+27] as uint)<<24)|((s[i+28] as uint)<<32)|((s[i+29] as uint)<<40)|((s[i+30] as uint)<<48)|((s[i+31] as uint)<<56))
+  i+=32
+ while i<=n&&n-i>=8:
+  c=crc32_u64(c,(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56))
+  i+=8
+ if i<=n&&n-i>=4:
+  c=crc32_u32(c,((s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)) as u32)
+  i+=4
+ while i<n { c=crc32_u8(c,s[i]); i++ }
  ((c as uint)^0xffffffff)&0xffffffff
 
-crc32(data str,init word=0) word: trust { crc32_raw(init as uint,data.ptr,data.len) as word }
-crc32_bytes(data bytes,init word=0) word: trust { crc32_raw(init as uint,data.ptr as const *byte,data.len) as word }
+/// Raw IEEE 802.3 CRC-32 update.
+crc32_raw(crc uint,p const *byte,n uint) uint uses mem: _crc32_str(crc,p[..n] as str)
+
+crc32(data str,init word=0) word: _crc32_str(init as uint,data) as word
+crc32_bytes(data bytes,init word=0) word: _crc32_str(init as uint,data as str) as word
 
 test "bytes endian, Writer, and slices":
  raw byte[16]; rs=raw[..]
@@ -170,7 +193,14 @@ test "bytes endian, Writer, and slices":
  w.patch_u32_le(off,0xcafebabe); s=w.as_str()
  assert(s[..4]=="\x7fELF"&&r_u32_le(s.ptr,4)==0xcafebabe&&r_u16_le(s.ptr,8)==0x0201&&r_u16_be(s.ptr,10)==0x0304&&r_u32_be(s.ptr,12)==0x05060708)
  assert(r_u64_le(s.ptr,16)==0x1122334455667788&&r_u64_be(s.ptr,24)==0x8877665544332211&&s[32]==0xaa&&s[33]==0xbb&&s[34]==0&&s[39]==0)
- w0=writer(); w0.align(1); assert(w0.len()==0)
+ w0=writer(); w0.align(0); w0.align(1); w0.align(4); w0.align(8); assert(w0.len()==0)
+ for a_al in [0,1,4,8]:
+  for pre..9:
+   wa=writer(); for k..pre: wa.u8((k+1) as byte)
+   wa.align(a_al)
+   want=if a_al<=1||pre%a_al==0: pre else: pre+(a_al-(pre%a_al))
+   assert(wa.len()==want)
+   for k in pre..want: assert(wa.as_str()[k]==0)
  a byte[128]; b byte[128]; fill(a[..],0x5a); fill(b[..],0x5a); assert(eq(a[..],b[..]))
  b[2]=0x99; assert(!eq(a[..],b[..])&&!eq(a[..3],b[..])&&(find_byte(b[..],0x99)??99)==2&&(find_byte(b[..],0x00)??99)==99)
  fill(a[..],0); assert(a[0]==0&&a[127]==0)
@@ -178,20 +208,41 @@ test "bytes endian, Writer, and slices":
  assert(copy_slice(d[..],c[1..])==3&&eq(d[..],c[1..4])&&starts_with(c[..],c2[..2])&&ends_with(c[..],c2[3..])&&!starts_with(c[..2],c2[..]))
  assert((index_of(c[..],c2[2..4])??99)==2&&(index_of(c[..],c2[..0])??99)==0&&(index_of(c[..2],c2[..])??99)==99)
  reverse(c[..]); assert(c[0]==5&&c[1]==4&&c[2]==3&&c[3]==2&&c[4]==1)
- rv byte[33]
- for ln in [15,16,17,18,31,32,33]:
+ rv byte[34]
+ for ln..34:
   for k..ln: rv[k]=k as byte
   reverse(rv[..ln]); for k..ln: assert(rv[k]==(ln-1-k) as byte)
-  fill(rv[..ln],0x3c); for k..ln: assert(rv[k]==0x3c)
-  fill(rv[..ln],0); for k..ln: assert(rv[k]==0)
- ov byte[5]=[1,2,3,4,5]; copy_within(ov[..],1,0,3); assert(ov[0]==1&&ov[1]==1&&ov[2]==2&&ov[3]==3&&ov[4]==5)
- copy_within(ov[..],0,1,3); assert(ov[0]==1&&ov[1]==2&&ov[2]==3&&ov[3]==3&&ov[4]==5)
- copied=trust { copy_slice(ov.ptr[1..5],ov.ptr[..5]) }; assert(copied==4&&ov[1]==1&&ov[2]==2&&ov[4]==3)
+ fl byte[132]
+ for ln..131:
+  fill(fl[..],0xff); fill(fl[1..1+ln],0x3c)
+  assert(fl[0]==0xff&&fl[1+ln]==0xff)
+  for k..ln: assert(fl[1+k]==0x3c)
+  fill(fl[1..1+ln],0)
+  assert(fl[0]==0xff&&fl[1+ln]==0xff)
+  for k..ln: assert(fl[1+k]==0)
+ ov byte[96]
+ for ln in [0,1,7,8,15,16,17,31,32,33,64,65]:
+  for k..96: ov[k]=k as byte
+  copy_within(ov[..],7,3,ln) // overlapping forward (dst > src)
+  for k..ln: assert(ov[7+k]==(3+k) as byte)
+  for k..96: ov[k]=k as byte
+  copy_within(ov[..],3,7,ln) // overlapping backward (dst < src)
+  for k..ln: assert(ov[3+k]==(7+k) as byte)
+  copy_within(ov[..],3,3,ln) // noop dst == src
+  for k..ln: assert(ov[3+k]==(7+k) as byte)
 
 test "search unaligned bytes, high bits and CRC-32":
  h byte[18]=[0x80,0x81,0x80,0,1,0xff,0x80,0x81,0x80,0xff,0x80,0x81,0x80,0xff,0,1,0xff,0x80]
  q byte[2]=[0x80,0x81]; s=h[..] as str; p=q[..] as str
  assert((find_byte(h[1..],0x80)??99)==1&&(index_of(h[1..],q[..])??99)==5&&(str.rfind(s,p)??99)==10&&str.count(s,p)==3&&str.count(s,p[..1])==7)
  assert(crc32("")==0&&crc32("123456789")==0xcbf43926&&crc32("",0xcbf43926)==0xcbf43926&&crc32("6789",crc32("12345"))==0xcbf43926&&crc32_bytes(h[..])==crc32(s))
+ // Unaligned CRC-32 for lengths 0..129 checked against bit-by-bit IEEE 802.3 reference.
+ ubuf byte[132]; for i..132: ubuf[i]=((i*73+29)&255) as byte
+ rc=0xffffffff; assert(crc32_bytes(ubuf[1..1])==0)
+ for ln in 1..130:
+  rc^=ubuf[ln] as uint
+  for _..8: rc=(rc>>1)^(if (rc&1)!=0: 0xedb88320 else: 0)
+  want=(rc^0xffffffff) as word
+  assert(crc32_bytes(ubuf[1..1+ln])==want&&crc32(ubuf[1..1+ln] as str)==want)
  big byte[4105]; for i..4105: big[i]=((i*37+17)&255) as byte
  assert(crc32_bytes(big[..1024])==crc32_bytes(big[512..1024],crc32_bytes(big[..512]))&&crc32_bytes(big[..4096])==crc32(big[..4096] as str)&&crc32_bytes(big[137..],crc32_bytes(big[..137]))==crc32_bytes(big[..]))

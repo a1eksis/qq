@@ -2,17 +2,17 @@
 
 import cgen.*; import cval.*; import tys.*
 emit_preamble(g *CGen, is_test bool) uses alloc mem:
- n_fcntl = has(g, BI_OPEN_FD) || has(g, BI_FD_NB)
+ n_ndb = has(g, BI_TCP_CONN)
+ n_poll = has(g, BI_POLL) || n_ndb
+ n_fcntl = n_ndb || has(g, BI_OPEN_FD) || has(g, BI_FD_NB)
  n_uni = has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_CLOSE_FD) || has(g, BI_FILE_SIZE) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_REMOVE_DIR) || has(g, BI_GETPID) || has(g, BI_CPU_COUNT) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
  n_stat = has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_PATH_KIND)
  n_dir = has(g, BI_READ_DIR)
  n_sock = has(g, BI_TCP_LISTEN) || has(g, BI_TCP_PORT) || has(g, BI_TCP_ACCEPT) || has(g, BI_TCP_CONN)
- n_err = has(g, BI_MKDIR) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_TCP_ACCEPT) || has(g, BI_RUN_PROC) || has(g, BI_POLL) || has(g, BI_SLEEP_NS)
+ n_err = n_ndb || has(g, BI_MKDIR) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_TCP_ACCEPT) || has(g, BI_RUN_PROC) || has(g, BI_POLL) || has(g, BI_SLEEP_NS)
  n_sp = has(g, BI_RUN_PROC)
- n_time = has(g, BI_CLOCK_NS) || has(g, BI_SLEEP_NS)
+ n_time = n_poll || has(g, BI_CLOCK_NS) || has(g, BI_SLEEP_NS)
  n_pth = has(g, BI_TH_SPAWN) || has(g, BI_TH_JOIN) || has(g, BI_MU_NEW) || has(g, BI_MU_FREE) || has(g, BI_MU_LOCK) || has(g, BI_MU_UNLOCK) || has(g, BI_CV_NEW) || has(g, BI_CV_FREE) || has(g, BI_CV_WAIT) || has(g, BI_CV_SIG) || has(g, BI_CV_BCAST)
- n_ndb = has(g, BI_TCP_CONN)
- n_poll = has(g, BI_POLL)
  n_spstd = has(g, BI_RENAME) || has(g, BI_REALPATH)
  n_rand = has(g, BI_SYS_RANDOM); n_sha = has(g, BI_SHA256_BLOCK)
  if n_fcntl || n_uni || n_stat || n_dir || n_err || n_sp || n_time || n_pth || n_sock || n_poll || n_spstd || n_rand || n_sha:
@@ -131,7 +131,7 @@ _dfs_struct(g *CGen, sid uint, svis, evis, tvis *Vec<byte>):
   if !si.is_packed && si.align > 1 { w(g, "_Alignas("); wu(g, si.align); w(g, ") ") }
   w(g, "uint8_t _e;")
  else:
-  cur = 0 as uint; any = false; sal = if si.is_packed || si.align < 1: 1 else: si.align
+  cur = 0; any = false; sal = if si.is_packed || si.align < 1: 1 else: si.align
   for i..si.f_n:
    f = g.sm.sfields[si.f_s + i]; fsz = g.sm.ty_size(f.ty)
    if fsz == 0: continue
@@ -165,7 +165,7 @@ _dfs_enum(g *CGen, eid uint, svis, evis, tvis *Vec<byte>):
    has_nz = false
    for j..v.f_n { if g.sm.ty_size(g.sm.vfields[v.f_s + j].ty) > 0 { has_nz = true; break } }
    if !has_nz: continue
-   w(g, "struct { "); cur = 0 as uint
+   w(g, "struct { "); cur = 0
    for j..v.f_n:
     vf = g.sm.vfields[v.f_s + j]; fsz = g.sm.ty_size(vf.ty)
     if fsz == 0: continue
@@ -266,12 +266,43 @@ emit_sync_net(g *CGen) uses alloc mem:
   w(g, "static int64_t qq_tcp_port(uint64_t fd){struct sockaddr_in sa;socklen_t sl=sizeof(sa);if(getsockname((int)fd,(struct sockaddr*)&sa,&sl)<0)return -1;return(int64_t)ntohs(sa.sin_port);}\n")
  if has(g, BI_TCP_ACCEPT):
   w(g, "static int64_t qq_tcp_accept(uint64_t fd){int c;do{c=accept((int)fd,NULL,NULL);}while(c<0&&errno==EINTR);if(c>=0)qq_nosigpipe(c);return(int64_t)c;}\n")
+ if has(g, BI_TCP_CONN) || has(g, BI_POLL):
+  w(g, "static int qq_wait_ms(struct pollfd *p, nfds_t n, int ms, uint64_t end) {\n")
+  w(g, " for(;;){\n")
+  w(g, "  if(ms>0){\n")
+  w(g, "   uint64_t now=qq_clock_ns();\n")
+  w(g, "   if(!end) end=now+(uint64_t)ms*1000000;\n")
+  w(g, "   else if(now>=end) return 0;\n")
+  w(g, "   else ms=(int)((end-now+999999)/1000000);\n")
+  w(g, "  }\n")
+  w(g, "  int rc=poll(p,n,ms);\n")
+  w(g, "  if(rc>=0 || errno!=EINTR) return rc;\n")
+  w(g, "  if(!ms) return 0;\n")
+  w(g, " }\n")
+  w(g, "}\n")
  if has(g, BI_TCP_CONN):
-  w(g, "static int64_t qq_tcp_conn(uint64_t hp,uint64_t hl,uint64_t port,uint64_t first){if(port>65535ULL)return -1;char *h=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)hp,hl});struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons((uint16_t)port);if(inet_pton(AF_INET,h,&sa.sin_addr)!=1){struct addrinfo hints,*res=NULL;memset(&hints,0,sizeof(hints));hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;if(getaddrinfo(h,NULL,&hints,&res)!=0||!res||!res->ai_addr||res->ai_addrlen<sizeof(sa)){if(res)freeaddrinfo(res);free(h);return -1;}memcpy(&sa,res->ai_addr,sizeof(sa));sa.sin_port=htons((uint16_t)port);freeaddrinfo(res);}free(h);int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;int rc;\n#if defined(__APPLE__) && defined(CONNECT_RESUME_ON_READ_WRITE)\n if (first) { sa_endpoints_t ep = {.sae_dstaddr=(struct sockaddr*)&sa, .sae_dstaddrlen=sizeof(sa)}; rc=connectx(fd,&ep,SAE_ASSOCID_ANY,CONNECT_RESUME_ON_READ_WRITE,NULL,0,NULL,NULL); } else\n#else\n (void)first;\n#endif\n rc=connect(fd,(struct sockaddr*)&sa,sizeof(sa)); if(rc<0){close(fd);return -1;}qq_nosigpipe(fd);return(int64_t)fd;}\n")
+  w(g, "static int qq_connect_ms(int fd, struct sockaddr_in *sa, int ms) {\n")
+  w(g, " if(!ms) return connect(fd,(struct sockaddr*)sa,sizeof(*sa));\n")
+  w(g, " uint64_t end=qq_clock_ns()+(uint64_t)ms*1000000;\n")
+  w(g, " int flags=fcntl(fd,F_GETFL,0);\n")
+  w(g, " if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) return -1;\n")
+  w(g, " if(connect(fd,(struct sockaddr*)sa,sizeof(*sa))<0){\n")
+  w(g, "  if(errno!=EINPROGRESS && errno!=EINTR) return -1;\n")
+  w(g, "  struct pollfd p={fd,POLLOUT,0};\n")
+  w(g, "  int rc=qq_wait_ms(&p,1,ms,end);\n")
+  w(g, "  if(!rc){errno=ETIMEDOUT;return -1;}\n")
+  w(g, "  if(rc<0 || !(p.revents&POLLOUT)) return -1;\n")
+  w(g, "  int e=0; socklen_t n=sizeof(e);\n")
+  w(g, "  if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&n)<0 || n!=sizeof(e)) return -1;\n")
+  w(g, "  if(e){errno=e;return -1;}\n")
+  w(g, " }\n")
+  w(g, " return fcntl(fd,F_SETFL,flags);\n")
+  w(g, "}\n")
+  w(g, "static int64_t qq_tcp_conn(uint64_t hp,uint64_t hl,uint64_t port,uint64_t first,uint64_t ms){if(port>65535ULL||ms>2147483647ULL)return -1;char *h=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)hp,hl});struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons((uint16_t)port);if(inet_pton(AF_INET,h,&sa.sin_addr)!=1){struct addrinfo hints,*res=NULL;memset(&hints,0,sizeof(hints));hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;if(getaddrinfo(h,NULL,&hints,&res)!=0||!res||!res->ai_addr||res->ai_addrlen<sizeof(sa)){if(res)freeaddrinfo(res);free(h);return -1;}memcpy(&sa,res->ai_addr,sizeof(sa));sa.sin_port=htons((uint16_t)port);freeaddrinfo(res);}free(h);int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;int rc;\n#if defined(__APPLE__) && defined(CONNECT_RESUME_ON_READ_WRITE)\n if (first) { sa_endpoints_t ep = {.sae_dstaddr=(struct sockaddr*)&sa, .sae_dstaddrlen=sizeof(sa)}; rc=connectx(fd,&ep,SAE_ASSOCID_ANY,CONNECT_RESUME_ON_READ_WRITE,NULL,0,NULL,NULL); } else\n#else\n (void)first;\n#endif\n rc=qq_connect_ms(fd,&sa,(int)ms); if(rc<0){close(fd);return -1;}qq_nosigpipe(fd);return(int64_t)fd;}\n")
  if has(g, BI_FD_NB):
   w(g, "#ifdef __APPLE__\n#include <sys/ioctl.h>\n#endif\nstatic int64_t qq_set_nb(uint64_t fd,uint64_t nb){\n#ifdef __APPLE__\n int on=nb!=0; if(ioctl((int)fd,FIONBIO,&on)==0)return 0;\n#endif\nint fl=fcntl((int)fd,F_GETFL,0);if(fl<0)return -1;return fcntl((int)fd,F_SETFL,nb?(fl|O_NONBLOCK):(fl&~O_NONBLOCK))<0?-1:0;}\n")
  if has(g, BI_POLL):
-  w(g, "static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd))return -1;struct pollfd small[32], *pf=n<=32?small:(struct pollfd*)malloc((size_t)n*sizeof(*pf));if(!pf)return -1;for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=(int)fd;pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc;do{rc=poll(pf,(nfds_t)n,t);}while(rc<0&&errno==EINTR);if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=pf[i].revents;uint64_t out=(rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0);memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}if(n>32)free(pf);return(int64_t)rc;}\n")
+  w(g, "static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd))return -1;struct pollfd small[32], *pf=n<=32?small:(struct pollfd*)malloc((size_t)n*sizeof(*pf));if(!pf)return -1;for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=(int)fd;pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc=qq_wait_ms(pf,(nfds_t)n,t,0);if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=(rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0);memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}if(n>32)free(pf);return(int64_t)rc;}\n")
 
 idx_const_ok(sm *Sema, ieid, len uint) bool:
  if ieid >= sm.ctx.exprs.len || ieid >= sm.einfo.len: return false
@@ -281,8 +312,8 @@ idx_const_ok(sm *Sema, ieid, len uint) bool:
  if it >= sm.tys.len: return false
  t = &sm.tys[it]
  if t.kind != K_INT || t.a == 0: return false
- if t.flag: return ix.ival < ((1 as uint) << (t.a - 1))
- if t.a < 64: return ix.ival < ((1 as uint) << t.a)
+ if t.flag: return ix.ival < (1 << (t.a - 1))
+ if t.a < 64: return ix.ival < (1 << t.a)
  true
 
 emit_const_arrs(g *CGen, r *reach.Reach) uses alloc mem:
@@ -333,7 +364,7 @@ emit_index(g *CGen, eid uint, ex ast.Expr) uses alloc mem:
   is_p = bty.kind == K_PTR
   sep = if is_p: ")->qqm_" else: ").qqm_"
   aei = g.sm.einfo[ex.a]
-  bkind = 0 as uint; bid = 0 as uint
+  bkind = 0; bid = 0
   if !is_p && is_addr(g, ex.a) && aei.rk == RK_LOCAL:
    bkind = 1; bid = aei.r1
   elif !is_p && is_addr(g, ex.a):
@@ -398,7 +429,7 @@ emit_chk_idx(g *CGen, ex ast.Expr, ty uint) uses alloc mem:
 
 emit_slice(g *CGen, ex ast.Expr, ty uint) uses alloc mem:
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; vbe = g.sm.vec_buf_elem(bt)
- mbp = g.eb.len; bkind = 0 as uint; pt = ast.NO; ln = ast.NO; alen = 0 as uint
+ mbp = g.eb.len; bkind = 0; pt = ast.NO; ln = ast.NO; alen = 0
  if vbe != ast.NO:
   emit_expr(g, ex.a); btm = next_tmp(g)
   w(g, cty(g, bt)); wb(g, ' '); w_tm(g, btm); wb(g, '='); eb_flush(g, mbp); w(g, ";\n")

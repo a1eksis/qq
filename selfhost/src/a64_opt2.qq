@@ -125,7 +125,7 @@ try_unroll4(g *AGen, st Stmt, ilid, ir, eimm, er, eslot uint) uses alloc mem:
  g.a.cmp(ir, 16); j_s1 = g.a.reserve()
  g.a.sub(16, 16, ir); g.a.cmp_imm(16, 4); j_s2 = g.a.reserve()
  // Check for `tmp0 = i + C` (no other uses of `i`) -> IV strength-reduced 30-insn loop.
- iv_c_ok = false; iv_c = 0 as uint; iv_tmp = NO
+ iv_c_ok = false; iv_c = 0; iv_tmp = NO
  sid0 = sm.ctx.ids[st.c]; s0 = sm.ctx.stmts[sid0]; si0 = sm.sinfo[sid0]
  if s0.b == AO_SET && si0.is_new:
   e0 = sm.ctx.exprs[s0.c]
@@ -170,12 +170,12 @@ emit_memmove_small(g *AGen, dst, src, n uint) uses alloc:
  elif n < 8 { g.a.ldr_uoff(16, 15, 4, 0); g.a.ldur_w(17, 15, 4, (n - 4) as int); g.a.str_uoff(16, 14, 4, 0); g.a.stur_w(17, 14, 4, (n - 4) as int) }
  elif n == 8 { g.a.ldr_uoff(16, 15, 8, 0); g.a.str_uoff(16, 14, 8, 0) }
  elif n < 16 { g.a.ldr_uoff(16, 15, 8, 0); g.a.ldur(17, 15, (n - 8) as int); g.a.str_uoff(16, 14, 8, 0); g.a.stur(17, 14, (n - 8) as int) }
- elif n == 16 { g.a.ldp_off(16, 17, 15, 0 as int); g.a.stp_off(16, 17, 14, 0 as int) }
- elif n == 24 { g.a.ldp_off(16, 17, 15, 0 as int); g.a.ldr_uoff(0, 15, 8, 16); g.a.stp_off(16, 17, 14, 0 as int); g.a.str_uoff(0, 14, 8, 16) }
- elif n == 32 { g.a.ldp_off(16, 17, 15, 0 as int); g.a.ldp_off(0, 1, 15, 16 as int); g.a.stp_off(16, 17, 14, 0 as int); g.a.stp_off(0, 1, 14, 16 as int) }
+ elif n == 16 { g.a.ldp_off(16, 17, 15, 0); g.a.stp_off(16, 17, 14, 0) }
+ elif n == 24 { g.a.ldp_off(16, 17, 15, 0); g.a.ldr_uoff(0, 15, 8, 16); g.a.stp_off(16, 17, 14, 0); g.a.str_uoff(0, 14, 8, 16) }
+ elif n == 32 { g.a.ldp_off(16, 17, 15, 0); g.a.ldp_off(0, 1, 15, 16); g.a.stp_off(16, 17, 14, 0); g.a.stp_off(0, 1, 14, 16) }
  else:
-  g.a.ldp_off(16, 17, 15, 0 as int); g.a.ldur(0, 15, (n - 16) as int); g.a.ldur(1, 15, (n - 8) as int)
-  g.a.stp_off(16, 17, 14, 0 as int); g.a.stur(0, 14, (n - 16) as int); g.a.stur(1, 14, (n - 8) as int)
+  g.a.ldp_off(16, 17, 15, 0); g.a.ldur(0, 15, (n - 16) as int); g.a.ldur(1, 15, (n - 8) as int)
+  g.a.stp_off(16, 17, 14, 0); g.a.stur(0, 14, (n - 16) as int); g.a.stur(1, 14, (n - 8) as int)
 
 _try_br_chained(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
  sm = g.sm
@@ -240,11 +240,11 @@ _load_in_str(g *AGen, eid, rptr, rlen uint, tmp *uint) uses alloc mem:
   if is_sp_param(g, lid) { ld_loc(g, rptr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, rlen, g.sp_len[lid], tys.T_U64); return }
   off = g.loc_off[lid]
   if off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(rptr, rlen, FP, off as int); return }
-  fp_addr(g, 14, off); g.a.ldp_off(rptr, rlen, 14, 0 as int); return
+  fp_addr(g, 14, off); g.a.ldp_off(rptr, rlen, 14, 0); return
  if *tmp == 0 { *tmp = alloc_tmp(g, 16, 8) }
  a64_expr.emit_val(g, eid, *tmp)
  if *tmp <= 504 && (*tmp & 7) == 0 { g.used_fp = true; g.a.ldp_off(rptr, rlen, FP, *tmp as int) }
- else { fp_addr(g, 15, *tmp); g.a.ldp_off(rptr, rlen, 15, 0 as int) }
+ else { fp_addr(g, 15, *tmp); g.a.ldp_off(rptr, rlen, 15, 0) }
 
 /// Emits fast direct-branch `x in a, b, c` for scalars and strings onto `g.brs`.
 try_br_in(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
@@ -263,7 +263,7 @@ try_br_in(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
    _load_in_str(g, it, 2, 3, &rs)
    if sp_lid != NO { ld_loc(g, 0, g.sp_ptr[sp_lid], tys.T_U64); ld_loc(g, 1, g.sp_len[sp_lid], tys.T_U64) }
    elif vs <= 504 && (vs & 7) == 0 { g.used_fp = true; g.a.ldp_off(0, 1, FP, vs as int) }
-   else { fp_addr(g, 14, vs); g.a.ldp_off(0, 1, 14, 0 as int) }
+   else { fp_addr(g, 14, vs); g.a.ldp_off(0, 1, 14, 0) }
    call_rt(g, a64_rt.RT_STR_EQ)
    g.brs.push((g.a.reserve() << 10) | ((if !on_true && last: 16 else: 17) << 5))
   if !on_true && ex.c > 1:
@@ -273,10 +273,10 @@ try_br_in(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
   return true
  if !is_scalar(sm, vt): return false
  if ex.c >= 3 && (sm.tys[vt].kind == tys.K_INT || sm.tys[vt].kind == tys.K_ENUM):
-  ok_m = true; mn = 1025 as uint; mx = 0 as uint
+  ok_m = true; mn = 1025; mx = 0
   for i..ex.c { it = sm.ctx.ids[ex.b + i]; ik = sm.tys[sm.einfo[it].ty].kind; cv = a64_reg.small_imm(sm, it); if (ik != tys.K_INT && ik != tys.K_ENUM) || cv > 1024 || cv != a64_chk.norm_const(cv, sm.tys[vt]) { ok_m = false; break }; if cv < mn: mn = cv; if cv > mx: mx = cv }
   if ok_m && mx - mn <= 63:
-   mask = 0 as uint; for i..ex.c { mask |= (1 as uint) << (a64_reg.small_imm(sm, sm.ctx.ids[ex.b + i]) - mn) }
+   mask = 0; for i..ex.c { mask |= 1 << (a64_reg.small_imm(sm, sm.ctx.ids[ex.b + i]) - mn) }
    cr = a64_reg.pinned_read(g, ex.a); if cr == 0 { a64_expr.emit_val(g, ex.a, 0) }
    ir = if mn == 0: cr else { g.a.sub_imm(16, cr, mn); 16 }
    g.a.cmp_imm(ir, mx - mn); j_no = NO
@@ -355,14 +355,14 @@ _jlt(a, b uint, sg bool) bool: if sg: (a as int) < (b as int) else: a < b
 /// Emits O(1) `adr + add lsl #2 + br` jump table for dense scalar/tagged-enum `match` (`span <= 127`).
 try_emit_match_jtab(g *AGen, sr, sslot, sty, a_s, a_n, rslot, rty uint, is_tag bool) bool uses alloc mem:
  sm = g.sm; sg = !is_tag && sm.is_signed(sty); t = sm.tys[sty]
- def_arm = NO; lim = a_n; has_v = false; mn = 0 as uint; mx = 0 as uint; narms = 0
+ def_arm = NO; lim = a_n; has_v = false; mn = 0; mx = 0; narms = 0
  for i..a_n:
   ar = sm.ctx.arms[a_s + i]
   if arm_is_wild(sm, ar, sg) { def_arm = i; lim = i; break }
   if ar.p_n == 0: continue
   narms++
   for j..ar.p_n:
-   pid = ar.p_s + j; pt = sm.ctx.pats[pid]; k = pt.kind; lo = 0 as uint; hi = 0 as uint
+   pid = ar.p_s + j; pt = sm.ctx.pats[pid]; k = pt.kind; lo = 0; hi = 0
    if k == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, sg); if md == 0: continue; if md != 1 || sp_u > 127: return false; lo = lo_u; hi = lo_u + sp_u }
    elif k == PK_INT || k == PK_CHAR || k == PK_VAR:
     lo = if k == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if (!pi.is_const && pi.vid == NO) || (is_tag && pi.is_const): return false; pi.vid }
@@ -371,22 +371,22 @@ try_emit_match_jtab(g *AGen, sr, sslot, sty, a_s, a_n, rslot, rty uint, is_tag b
    if !has_v { mn = lo; mx = hi; has_v = true } else { if _jlt(lo, mn, sg): mn = lo; if _jlt(mx, hi, sg): mx = hi }
  if !has_v || narms < 6 || lim > 254 || mx - mn > 127: return false
  span = mx - mn; tbl byte[128]; used byte[256]; ncov = 0
- for k..(span + 1): tbl[k] = 255 as byte
+ for k..(span + 1): tbl[k] = 255
  for i..lim:
   ar = sm.ctx.arms[a_s + i]
   for j..ar.p_n:
    pid = ar.p_s + j; pt = sm.ctx.pats[pid]; k = pt.kind
-   if k == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, sg); if md == 1 { for q..(sp_u + 1) { ix = (lo_u - mn) + q; if tbl[ix] == (255 as byte) { tbl[ix] = i as byte; used[i] = 1 as byte; ncov++ } } } }
-   else { v = if k == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) elif k == PK_CHAR: pt.ival else: sm.pinfo[pid].vid; ix = v - mn; if tbl[ix] == (255 as byte) { tbl[ix] = i as byte; used[i] = 1 as byte; ncov++ } }
+   if k == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, sg); if md == 1 { for q..(sp_u + 1) { ix = (lo_u - mn) + q; if tbl[ix] == 255 { tbl[ix] = i as byte; used[i] = 1; ncov++ } } } }
+   else { v = if k == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) elif k == PK_CHAR: pt.ival else: sm.pinfo[pid].vid; ix = v - mn; if tbl[ix] == 255 { tbl[ix] = i as byte; used[i] = 1; ncov++ } }
  if ncov * 3 < span + 1: return false
  ir = if mn == 0: sr else { if (0 - mn) <= 0xfff: g.a.add_imm(16, sr, 0 - mn) else: g.a.add_sub_const(16, sr, mn, 17, true); 16 }
  g.a.cmp_imm(ir, span); j_def = g.a.reserve()
- g.a.adr(17, 12 as int); g.a.add_lsl(17, 17, ir, 2); g.a.br(17)
+ g.a.adr(17, 12); g.a.add_lsl(17, 17, ir, 2); g.a.br(17)
  jtab = g.a.pos(); for _k..(span + 1): _= g.a.reserve()
- apos uint[256]; last_i = NO; for i..lim { if used[i] != (0 as byte): last_i = i }
+ apos uint[256]; last_i = NO; for i..lim { if used[i] != 0: last_i = i }
  has_def = def_arm != NO || (rty != tys.T_VOID && rslot == NO); eb = g.scr.len
  for i..lim:
-  if used[i] == (0 as byte): continue
+  if used[i] == 0: continue
   g.a.no_retarget = g.a.words.len; apos[i] = g.a.pos(); ar = sm.ctx.arms[a_s + i]
   if is_tag: a64_stmt.emit_match_bind(g, sslot, sty, ar)
   a64_stmt.emit_block_val(g, ar.b_s, ar.b_n, rslot, rty)
@@ -395,7 +395,7 @@ try_emit_match_jtab(g *AGen, sr, sslot, sty, a_s, a_n, rslot, rty uint, is_tag b
  if def_arm != NO { dar = sm.ctx.arms[a_s + def_arm]; a64_stmt.emit_block_val(g, dar.b_s, dar.b_n, rslot, rty) }
  elif rty != tys.T_VOID && rslot == NO: g.a.movz(0, 0, 0)
  dd = (def_pos as int) - (j_def as int); g.a.chk19(dd); g.a.words[j_def] = encode_b_cond(CC_HI, dd)
- for k..(span + 1) { tgt = if tbl[k] == (255 as byte): def_pos else: apos[tbl[k] as uint]; dj = (tgt as int) - ((jtab + k) as int); g.a.chk26(dj); g.a.words[jtab + k] = encode_b(dj) }
+ for k..(span + 1) { tgt = if tbl[k] == 255: def_pos else: apos[tbl[k] as uint]; dj = (tgt as int) - ((jtab + k) as int); g.a.chk26(dj); g.a.words[jtab + k] = encode_b(dj) }
  for i in eb..g.scr.len: g.a.patch_b_here(g.scr[i])
  g.scr.len = eb; true
 
@@ -433,13 +433,13 @@ _emit_jtab_hdr(g *AGen, lid, vty, mn, span uint, j_def *uint) uint uses alloc:
  sr = g.loc_reg[lid]; if sr == 0 { ld_loc(g, 0, lid, vty); sr = 0 }
  ir = if mn == 0: sr else { g.a.sub_imm(16, sr, mn); 16 }
  g.a.cmp_imm(ir, span); *j_def = g.a.reserve()
- g.a.adr(17, 12 as int); g.a.add_lsl(17, 17, ir, 2); g.a.br(17)
+ g.a.adr(17, 12); g.a.add_lsl(17, 17, ir, 2); g.a.br(17)
  jtab = g.a.pos(); for _k..(span + 1): _= g.a.reserve()
  jtab
 
 _patch_jtab(g *AGen, j_def, jtab, def_pos, span uint, tbl *byte[64], apos *uint[64]):
  dd = (def_pos as int) - (j_def as int); g.a.chk19(dd); g.a.words[j_def] = encode_b_cond(CC_HI, dd)
- for k..(span + 1) { b = (*tbl)[k]; tgt = if b == (255 as byte): def_pos else: (*apos)[b as uint]; dj = (tgt as int) - ((jtab + k) as int); g.a.chk26(dj); g.a.words[jtab + k] = encode_b(dj) }
+ for k..(span + 1) { b = (*tbl)[k]; tgt = if b == 255: def_pos else: (*apos)[b as uint]; dj = (tgt as int) - ((jtab + k) as int); g.a.chk26(dj); g.a.words[jtab + k] = encode_b(dj) }
 
 /// Emits O(1) jump table for dense `if v == C0 ... elif v == C1 ...` prefix (`>= 4` branches, `span <= 63`).
 try_emit_if_jtab(g *AGen, if_id, rslot, rty, tail_fid uint) bool uses alloc mem:
@@ -453,16 +453,16 @@ try_emit_if_jtab(g *AGen, if_id, rslot, rty, tail_fid uint) bool uses alloc mem:
   if nmx - nmn > 63: break
   mn = nmn; mx = nmx; lim++
  if lim < 4: return false
- span = mx - mn; tbl byte[64]; used byte[64]; ncov = 0; for k..(span + 1): tbl[k] = 255 as byte
+ span = mx - mn; tbl byte[64]; used byte[64]; ncov = 0; for k..(span + 1): tbl[k] = 255
  for i..lim:
   cnt = 0; _= _collect_eq_vals(sm, if i == 0: d.cond else: sm.ctx.elifs[d.el_s + i - 1].cond, &lid, &vty, &vals, &cnt)
-  for q..cnt { ix = vals[q] - mn; if tbl[ix] == (255 as byte) { tbl[ix] = i as byte; used[i] = 1 as byte; ncov++ } }
+  for q..cnt { ix = vals[q] - mn; if tbl[ix] == 255 { tbl[ix] = i as byte; used[i] = 1; ncov++ } }
  if ncov < 4 || ncov * 3 < span + 1: return false
  j_def = 0; jtab = _emit_jtab_hdr(g, lid, vty, mn, span, &j_def)
- apos uint[64]; last_i = NO; for i..lim { if used[i] != (0 as byte): last_i = i }
+ apos uint[64]; last_i = NO; for i..lim { if used[i] != 0: last_i = i }
  has_def = lim < tot || d.eb_n > 0 || (rty != tys.T_VOID && rslot == NO); eb = g.scr.len; m = g.tcur
  for i..lim:
-  if used[i] == (0 as byte): continue
+  if used[i] == 0: continue
   reset_tmp(g, m); g.a.no_retarget = g.a.words.len; apos[i] = g.a.pos()
   bs = if i == 0: d.th_s else: sm.ctx.elifs[d.el_s + i - 1].b_s; bn = if i == 0: d.th_n else: sm.ctx.elifs[d.el_s + i - 1].b_n
   if tail_fid != NO: a64_stmt.emit_fn_tail(g, tail_fid, bs, bn)
@@ -484,15 +484,15 @@ try_emit_seq_if_jtab(g *AGen, s, idx, n uint) uint uses alloc mem:
   if nmx - nmn > 63: break
   mn = nmn; mx = nmx; lim++
  if lim < 4: return 0
- span = mx - mn; tbl byte[64]; used byte[64]; ncov = 0; for k..(span + 1): tbl[k] = 255 as byte
+ span = mx - mn; tbl byte[64]; used byte[64]; ncov = 0; for k..(span + 1): tbl[k] = 255
  for i..lim:
   d = sm.ctx.ifs[sm.ctx.stmts[sm.ctx.ids[s + idx + i]].a]
   cnt = 0; _= _collect_eq_vals(sm, d.cond, &lid, &vty, &vals, &cnt)
-  for q..cnt { ix = vals[q] - mn; if tbl[ix] == (255 as byte) { tbl[ix] = i as byte; used[i] = 1 as byte; ncov++ } }
+  for q..cnt { ix = vals[q] - mn; if tbl[ix] == 255 { tbl[ix] = i as byte; used[i] = 1; ncov++ } }
  if ncov < 4 || ncov * 3 < span + 1: return 0
  j_def = 0; jtab = _emit_jtab_hdr(g, lid, vty, mn, span, &j_def); apos uint[64]; m = g.tcur
  for i..lim:
-  if used[i] == (0 as byte): continue
+  if used[i] == 0: continue
   reset_tmp(g, m); g.a.no_retarget = g.a.words.len; apos[i] = g.a.pos()
   d = sm.ctx.ifs[sm.ctx.stmts[sm.ctx.ids[s + idx + i]].a]; a64_stmt.emit_block(g, d.th_s, d.th_n)
  reset_tmp(g, m); g.a.no_retarget = g.a.words.len; def_pos = g.a.pos()

@@ -150,12 +150,12 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem
  _emit_reach_fns(&g, entry, false)
  if g.err.len > 0 { em = g.err; drop_val(&g); return _err_out(em) }
  _= g.a.patch_rel32(init_c, g.init_pos)
- raw_ok = (1 << RT_MEMMOVE) | (1 << RT_MEMSET) | (1 << RT_STR_EQ) | (1 << RT_SHA256_BLOCK)
+ raw_ok = (1 << RT_MEMMOVE) | (1 << RT_MEMZERO) | (1 << RT_STR_EQ) | (1 << RT_SHA256_BLOCK)
  if (g.rt_used & (~raw_ok)) != 0 { drop_val(&g); return _err_out("x86_64-raw does not support OS runtime op") }
  use rpos = vec.with_cap<uint>(RT_COUNT)
  for _i..x64_asm.RT_COUNT: rpos.push(ast.NO)
- if (g.rt_used & (1 << RT_MEMMOVE)) != 0: rpos[RT_MEMMOVE] = emit_memmove(&g.a, false)
- if (g.rt_used & (1 << RT_MEMSET)) != 0: rpos[RT_MEMSET] = emit_memset(&g.a, false)
+ if (g.rt_used & (1 << RT_MEMMOVE)) != 0: rpos[RT_MEMMOVE] = emit_memmove(&g.a)
+ if (g.rt_used & (1 << RT_MEMZERO)) != 0: rpos[RT_MEMZERO] = emit_memzero(&g.a)
  if (g.rt_used & (1 << RT_STR_EQ)) != 0: rpos[RT_STR_EQ] = emit_str_eq(&g.a, false)
  if (g.rt_used & (1 << RT_SHA256_BLOCK)) != 0: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(&g.a, &g.ro, false)
  g.a.align_nop(16)
@@ -183,14 +183,14 @@ alloc_tmp(g *XGen, sz, al uint) uint:
 
 alloc_tmp_ty(g *XGen, ty uint) uint: alloc_tmp(g, g.sm.ty_size(ty), g.sm.ty_align(ty))
 
-fp_addr(g *XGen, rd, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; g.a.lea(rd, RBP, (0 as int) - (off as int)) }
-ld64_fp(g *XGen, rt, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; g.a.load(rt, RBP, (0 as int) - (off as int), 8) }
-st64_fp(g *XGen, rt, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; g.a.store(RBP, (0 as int) - (off as int), rt, 8) }
+fp_addr(g *XGen, rd, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; g.a.lea(rd, RBP, 0 - (off as int)) }
+ld64_fp(g *XGen, rt, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; g.a.load(rt, RBP, 0 - (off as int), 8) }
+st64_fp(g *XGen, rt, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; g.a.store(RBP, 0 - (off as int), rt, 8) }
 add_const(g *XGen, rd, rn, off uint) uses alloc { if off == 0 { g.a.mov_rr(rd, rn); return }; if off <= 0x7fffffff: g.a.lea(rd, rn, off as int) else { g.a.mov_rr(rd, rn); g.a.mov_ri64(R11, off); g.a.add(rd, R11) } }
 ld_scalar(g *XGen, rt, addr, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { g.a.mov_ri64(rt, 0); return }; if g.sm.is_signed(ty): g.a.load_s(rt, addr, 0, sz) else: g.a.load(rt, addr, 0, sz) }
 st_scalar(g *XGen, rt, addr, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz != 0: g.a.store(addr, 0, rt, sz) }
-ld_fp_scalar(g *XGen, rt, off, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { g.a.mov_ri64(rt, 0); return }; if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; if g.sm.is_signed(ty): g.a.load_s(rt, RBP, (0 as int) - (off as int), sz) else: g.a.load(rt, RBP, (0 as int) - (off as int), sz) }
-st_fp_scalar(g *XGen, rs, off, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0: return; if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; g.a.store(RBP, (0 as int) - (off as int), rs, sz) }
+ld_fp_scalar(g *XGen, rt, off, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { g.a.mov_ri64(rt, 0); return }; if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; if g.sm.is_signed(ty): g.a.load_s(rt, RBP, 0 - (off as int), sz) else: g.a.load(rt, RBP, 0 - (off as int), sz) }
+st_fp_scalar(g *XGen, rs, off, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0: return; if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }; g.a.store(RBP, 0 - (off as int), rs, sz) }
 
 mov_norm(g *XGen, rd, rs, ty uint) uses alloc:
  t = g.sm.tys[ty]
@@ -220,7 +220,8 @@ st_sret(g *XGen, rs uint) uses alloc { if g.sret_reg != 0: g.a.mov_rr(g.sret_reg
 
 call_rt(g *XGen, rtid uint) uses alloc:
  g.rt_used |= (1 << rtid)
- p = g.a.call_rel32()
+ mem = rtid == RT_MEMMOVE || rtid == RT_MEMZERO
+ p = g.a.call_rel32(if mem: rtid as byte else: 0)
  g.a.add_fix(FX_RT, p, rtid)
 
 call_trap(g *XGen, code uint) uses alloc:
@@ -233,59 +234,50 @@ trap_if(g *XGen, cc, code uint) uses alloc:
  g.has_trap = true
  p = g.a.jcc_trap(cc); g.a.add_fix(FX_TRAP, p, code)
 
-emit_copy(g *XGen, dst, src, n uint) uses alloc:
+// All aggregate destinations are already in R10. Never shuffle arguments through pinned locals.
+emit_copy(g *XGen, src, n uint) uses alloc:
  if n == 0: return
  if n <= 32:
-  d = dst; s = src
-  if d == RCX || s == RCX:
-   if d == R11 && s == R10 { g.a.mov_rr(RCX, R10); g.a.mov_rr(R10, R11); g.a.mov_rr(R11, RCX) }
-   elif d == R11 { g.a.mov_rr(R10, d); g.a.mov_rr(R11, s) }
-   else { g.a.mov_rr(R11, s); g.a.mov_rr(R10, d) }
-   d = R10; s = R11
+  s = src
+  if s == RCX { g.a.mov_rr(R11, s); s = R11 }
   o = 0
-  while o + 8 <= n { g.a.load(RCX, s, o as int, 8); g.a.store(d, o as int, RCX, 8); o += 8 }
-  while o + 4 <= n { g.a.load(RCX, s, o as int, 4); g.a.store(d, o as int, RCX, 4); o += 4 }
-  while o + 2 <= n { g.a.load(RCX, s, o as int, 2); g.a.store(d, o as int, RCX, 2); o += 2 }
-  while o < n { g.a.load(RCX, s, o as int, 1); g.a.store(d, o as int, RCX, 1); o++ }
+  while o + 8 <= n { g.a.load(RCX, s, o as int, 8); g.a.store(R10, o as int, RCX, 8); o += 8 }
+  while o + 4 <= n { g.a.load(RCX, s, o as int, 4); g.a.store(R10, o as int, RCX, 4); o += 4 }
+  while o + 2 <= n { g.a.load(RCX, s, o as int, 2); g.a.store(R10, o as int, RCX, 2); o += 2 }
+  while o < n { g.a.load(RCX, s, o as int, 1); g.a.store(R10, o as int, RCX, 1); o++ }
   return
- a0 = arg_reg(g.is_win, 0); a1 = arg_reg(g.is_win, 1)
- if dst == a1 && src == a0 { g.a.mov_rr(R10, dst); g.a.mov_rr(a1, src); g.a.mov_rr(a0, R10) }
- elif dst == a1 { g.a.mov_rr(a0, dst); g.a.mov_rr(a1, src) }
- else { g.a.mov_rr(a1, src); g.a.mov_rr(a0, dst) }
- g.a.mov_ri64(arg_reg(g.is_win, 2), n); call_rt(g, RT_MEMMOVE)
+ g.a.mov_rr(R11, src); g.a.mov_ri64(RCX, n); call_rt(g, RT_MEMMOVE)
 
-emit_zero(g *XGen, dst, n uint) uses alloc:
+emit_zero(g *XGen, n uint) uses alloc:
  if n == 0: return
  if n <= 32:
-  d = dst; if d == R11 { g.a.mov_rr(R10, d); d = R10 }
   g.a.mov_ri64(R11, 0); o = 0
-  while o + 8 <= n { g.a.store(d, o as int, R11, 8); o += 8 }
-  while o + 4 <= n { g.a.store(d, o as int, R11, 4); o += 4 }
-  while o + 2 <= n { g.a.store(d, o as int, R11, 2); o += 2 }
-  while o < n { g.a.store(d, o as int, R11, 1); o++ }
+  while o + 8 <= n { g.a.store(R10, o as int, R11, 8); o += 8 }
+  while o + 4 <= n { g.a.store(R10, o as int, R11, 4); o += 4 }
+  while o + 2 <= n { g.a.store(R10, o as int, R11, 2); o += 2 }
+  while o < n { g.a.store(R10, o as int, R11, 1); o++ }
   return
- g.a.mov_rr(arg_reg(g.is_win, 0), dst); g.a.mov_ri64(arg_reg(g.is_win, 1), 0)
- g.a.mov_ri64(arg_reg(g.is_win, 2), n); call_rt(g, RT_MEMSET)
+ g.a.mov_ri64(RCX, n); call_rt(g, RT_MEMZERO)
 
 emit_zero_fp(g *XGen, off, n uint) uses alloc:
  if n == 0: return
- if n > 32 { fp_addr(g, R10, off); emit_zero(g, R10, n); return }
+ if n > 32 { fp_addr(g, R10, off); emit_zero(g, n); return }
  if off > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }
  g.a.mov_ri64(R11, 0); o = 0
- while o + 8 <= n { g.a.store(RBP, (0 as int) - ((off - o) as int), R11, 8); o += 8 }
- while o + 4 <= n { g.a.store(RBP, (0 as int) - ((off - o) as int), R11, 4); o += 4 }
- while o + 2 <= n { g.a.store(RBP, (0 as int) - ((off - o) as int), R11, 2); o += 2 }
- while o < n { g.a.store(RBP, (0 as int) - ((off - o) as int), R11, 1); o++ }
+ while o + 8 <= n { g.a.store(RBP, 0 - ((off - o) as int), R11, 8); o += 8 }
+ while o + 4 <= n { g.a.store(RBP, 0 - ((off - o) as int), R11, 4); o += 4 }
+ while o + 2 <= n { g.a.store(RBP, 0 - ((off - o) as int), R11, 2); o += 2 }
+ while o < n { g.a.store(RBP, 0 - ((off - o) as int), R11, 1); o++ }
 
 emit_copy_fp(g *XGen, doff, soff, n uint) uses alloc:
  if n == 0 || doff == soff: return
- if n > 32 { fp_addr(g, R10, doff); fp_addr(g, R11, soff); emit_copy(g, R10, R11, n); return }
+ if n > 32 { fp_addr(g, R10, doff); fp_addr(g, R11, soff); emit_copy(g, R11, n); return }
  if doff > _MAX_FRAME || soff > _MAX_FRAME { set_err(g, "x86_64 frame offset overflow"); return }
  o = 0
- while o + 8 <= n { g.a.load(RCX, RBP, (0 as int) - ((soff - o) as int), 8); g.a.store(RBP, (0 as int) - ((doff - o) as int), RCX, 8); o += 8 }
- while o + 4 <= n { g.a.load(RCX, RBP, (0 as int) - ((soff - o) as int), 4); g.a.store(RBP, (0 as int) - ((doff - o) as int), RCX, 4); o += 4 }
- while o + 2 <= n { g.a.load(RCX, RBP, (0 as int) - ((soff - o) as int), 2); g.a.store(RBP, (0 as int) - ((doff - o) as int), RCX, 2); o += 2 }
- while o < n { g.a.load(RCX, RBP, (0 as int) - ((soff - o) as int), 1); g.a.store(RBP, (0 as int) - ((doff - o) as int), RCX, 1); o++ }
+ while o + 8 <= n { g.a.load(RCX, RBP, 0 - ((soff - o) as int), 8); g.a.store(RBP, 0 - ((doff - o) as int), RCX, 8); o += 8 }
+ while o + 4 <= n { g.a.load(RCX, RBP, 0 - ((soff - o) as int), 4); g.a.store(RBP, 0 - ((doff - o) as int), RCX, 4); o += 4 }
+ while o + 2 <= n { g.a.load(RCX, RBP, 0 - ((soff - o) as int), 2); g.a.store(RBP, 0 - ((doff - o) as int), RCX, 2); o += 2 }
+ while o < n { g.a.load(RCX, RBP, 0 - ((soff - o) as int), 1); g.a.store(RBP, 0 - ((doff - o) as int), RCX, 1); o++ }
 
 intern_ro(g *XGen, s str) uint uses alloc mem:
  if s.len == 0: return 0
@@ -298,7 +290,7 @@ _finish_epilog(g *XGen):
  if g.frameless || g.n_saved == 0 || g.ret_jmps.len == 0: return
  if g.ret_jmps[g.ret_jmps.len - 1] + 4 == g.a.pos() && g.a.last_patch != g.a.pos() { g.a.code.len -= 5; g.ret_jmps.len-- }
  for i..g.ret_jmps.len: g.a.patch_here(g.ret_jmps[i])
- g.ret_jmps.clear(); g.a.lea(RSP, RBP, (0 as int) - ((g.n_saved * 8) as int))
+ g.ret_jmps.clear(); g.a.lea(RSP, RBP, 0 - ((g.n_saved * 8) as int))
  i = g.n_saved; while i > 0 { i--; g.a.pop(g.saved_regs[i]) }
  g.a.pop(RBP); g.a.ret_()
 
@@ -311,9 +303,9 @@ _patch_frame(g *XGen, p uint):
  if g.tmax > _MAX_FRAME - sh { set_err(g, "x86_64 stack frame too large"); return }
  tot = pool.align_u(g.tmax + sh, 16); sub = if tot > save_sz: tot - save_sz else: 0; nres = if g.is_win: 10 else: 7
  if sub == 0 { g.a.nop_pad_at(p, nres); return }
- if g.is_win && sub >= 4096 { g.need_chkstk = true; g.a.code[p] = 0xb8 as byte; g.a.put32_at(p + 1, sub); g.a.code[p + 5] = 0xe8 as byte; g.a.add_fix(FX_CHKSTK, p + 6, 0) }
- elif sub <= 127 { g.a.code[p] = 0x48 as byte; g.a.code[p + 1] = 0x83 as byte; g.a.code[p + 2] = 0xec as byte; g.a.code[p + 3] = sub as byte; g.a.nop_pad_at(p + 4, nres - 4) }
- else { g.a.code[p] = 0x48 as byte; g.a.code[p + 1] = 0x81 as byte; g.a.code[p + 2] = 0xec as byte; g.a.put32_at(p + 3, sub); if nres > 7: g.a.nop_pad_at(p + 7, nres - 7) }
+ if g.is_win && sub >= 4096 { g.need_chkstk = true; g.a.code[p] = 0xb8; g.a.put32_at(p + 1, sub); g.a.code[p + 5] = 0xe8; g.a.add_fix(FX_CHKSTK, p + 6, 0) }
+ elif sub <= 127 { g.a.code[p] = 0x48; g.a.code[p + 1] = 0x83; g.a.code[p + 2] = 0xec; g.a.code[p + 3] = sub as byte; g.a.nop_pad_at(p + 4, nres - 4) }
+ else { g.a.code[p] = 0x48; g.a.code[p + 1] = 0x81; g.a.code[p + 2] = 0xec; g.a.put32_at(p + 3, sub); if nres > 7: g.a.nop_pad_at(p + 7, nres - 7) }
 
 _frameless_fixes_ok(a *Asm, sf uint) bool { for i in sf..a.fixes.len { k = a.fixes[i].kind; if k == FX_FN || k == FX_RT || k == FX_TRAP || k == FX_CHKSTK: return false }; true }
 
@@ -323,7 +315,7 @@ _alloc_loc_slot(g *XGen, sz, al uint) uint:
  off = pool.align_u(g.tcur + s, a); g.tcur = off; if off > g.tmax { g.tmax = off }; off
 
 _alloc_locals(g *XGen) uses alloc:
- n = g.loc_ty.len; unp = 0 as uint; last = 0 as uint
+ n = g.loc_ty.len; unp = 0; last = 0
  for i..n { g.loc_off.push(0); if g.loc_reg[i] == 0 { unp++; last = i } }
  if unp == 0: return
  if unp == 1 { ty = g.loc_ty[last]; sz = g.sm.ty_size(ty); al = g.sm.ty_align(ty); lo = if is_scalar(g.sm, ty) && sz < 8: _alloc_loc_slot(g, sz, al) else: alloc_tmp(g, sz, al); g.loc_off[last] = lo; g.tcur = pool.align_u(g.tcur, 8); if g.tcur > g.tmax { g.tmax = g.tcur }; return }
@@ -373,7 +365,7 @@ _emit_fn(g *XGen, fid uint):
    sl = (if has_sret: 1 else: 0) + (if f.recv != ast.NO: 1 else: 0)
    for i..f.par_n:
     pt = g.sm.fparams[f.par_s + i].ty
-    if !is_scalar(g.sm, pt) { sr = arg_reg(g.is_win, sl); if sr == RCX { sr = RAX }; fp_addr(g, R10, g.loc_off[i]); emit_copy(g, R10, sr, g.sm.ty_size(pt)) }
+    if !is_scalar(g.sm, pt) { sr = arg_reg(g.is_win, sl); if sr == RCX { sr = RAX }; fp_addr(g, R10, g.loc_off[i]); emit_copy(g, sr, g.sm.ty_size(pt)) }
     sl++
    if sv_rcx: g.a.mov_rr(RCX, RAX)
    x64_call.emit_params_reg(g, &f, has_sret, nslots, n_arg, sbase)
@@ -389,7 +381,7 @@ _emit_fn(g *XGen, fid uint):
    for i..f.par_n:
     pt = g.sm.fparams[f.par_s + i].ty; ld64_fp(g, R11, raw[sl]); sl++
     if is_scalar(g.sm, pt): st_loc(g, R11, i, pt)
-    else { fp_addr(g, R10, g.loc_off[i]); emit_copy(g, R10, R11, g.sm.ty_size(pt)) }
+    else { fp_addr(g, R10, g.loc_off[i]); emit_copy(g, R11, g.sm.ty_size(pt)) }
    reset_tmp(g, m_raw)
   x64_stmt.emit_fn_body(g, fid)
   if g.frameless:
@@ -434,7 +426,7 @@ _emit_init(g *XGen, glive *Vec<bool>):
     x64_expr.emit_coerce(g, gl.val, gl.ty, 0)
     ts = alloc_tmp(g, 8, 8); st64_fp(g, RAX, ts)
     lea_glob(&g.a, R10, g.glob_off[gi]); ld64_fp(g, R11, ts)
-    emit_copy(g, R10, R11, g.sm.ty_size(gl.ty))
+    emit_copy(g, R11, g.sm.ty_size(gl.ty))
    reset_tmp(g, m)
  emit_epilog(g)
  if !g.frameless: _patch_frame(g, fp_p)

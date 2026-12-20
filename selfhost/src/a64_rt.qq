@@ -11,7 +11,7 @@ RT_TH_SPAWN = 33; RT_TH_JOIN = 34; RT_SLEEP_NS = 35; RT_CPU_COUNT = 36
 RT_MU_NEW = 37; RT_MU_FREE = 38; RT_MU_LOCK = 39; RT_MU_UNLOCK = 40
 RT_CV_NEW = 41; RT_CV_FREE = 42; RT_CV_WAIT = 43; RT_CV_SIG = 44; RT_CV_BCAST = 45
 RT_TCP_LISTEN = 46; RT_TCP_PORT = 47; RT_TCP_ACCEPT = 48; RT_TCP_CONN = 49; RT_FD_NB = 50; RT_POLL = 51
-RT_SYS_RANDOM = 52; RT_SHA256_BLOCK = 53; RT_CRC32_SW = 54; RT_COUNT = 55
+RT_SYS_RANDOM = 52; RT_SHA256_BLOCK = 53; RT_CRC32_SW = 54; RT_TCP_TIMED = 55; RT_COUNT = 56
 
 struct RtOut:
  argc_off, data_sz, fmt_pos, trap_pos, init_hwc_pos uint
@@ -61,13 +61,32 @@ emit_write_tag_prep(a *Asm, fmt_pos, fend, tag8, lead uint) uses alloc:
 emit_write_tag(a *Asm, imps *Vec<str>, fmt_pos, fend, tag8, lead uint) uses alloc:
  emit_write_tag_prep(a, fmt_pos, fend, tag8, lead); call_imp(a, imps, "_write")
 
+// Darwin errno is a thread-local int. Only -1/EINTR can be replayed.
+cmp_eintr(a *Asm, imps *Vec<str>) uses alloc:
+ call_imp(a, imps, "___error")
+ a.ldr_uoff(0, 0, 4, 0); a.cmp_imm(0, 4)
+
+_emit_fd(a *Asm, imps *Vec<str>, sym str) uint:
+ p = a.pos()
+ a.stp_pre(2, LR, SP, -32); a.stp_off(0, 1, SP, 16)
+ retry = a.pos()
+ call_imp(a, imps, sym)
+ ok = a.reserve()
+ cmp_eintr(a, imps)
+ a.ldp_off(0, 1, SP, 16); a.ldr_uoff(2, SP, 8, 0)
+ a.b_cc(CC_EQ, (retry as int) - (a.pos() as int))
+ a.movn(0, 0, 0)
+ a.patch_tbz_here(ok, 0, 63)
+ a.ldp_post(2, LR, SP, 32); a.ret()
+ p
+
 emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool, imps *Vec<str>, ro *Buf) RtOut uses alloc mem:
  argc_off = align_up(glob_sz, 16)
  rpos = vec.with_cap<uint>(RT_COUNT)
  rimp = vec.with_cap<uint>(RT_COUNT)
  for _i..RT_COUNT:
   rpos.push(ast.NO); rimp.push(ast.NO)
- need_cstr = _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC) || _bit(used, RT_GETENV) || _bit(used, RT_RUN_PROC) || _bit(used, RT_PATH_KIND) || _bit(used, RT_READ_DIR) || _bit(used, RT_RENAME) || _bit(used, RT_RMDIR) || _bit(used, RT_REALPATH) || _bit(used, RT_TCP_LISTEN) || _bit(used, RT_TCP_CONN)
+ need_cstr = _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC) || _bit(used, RT_GETENV) || _bit(used, RT_RUN_PROC) || _bit(used, RT_PATH_KIND) || _bit(used, RT_READ_DIR) || _bit(used, RT_RENAME) || _bit(used, RT_RMDIR) || _bit(used, RT_REALPATH) || _bit(used, RT_TCP_LISTEN) || _bit(used, RT_TCP_CONN) || _bit(used, RT_TCP_TIMED)
  need_trap = has_trap || need_cstr || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_RUN_PROC) || _bit(used, RT_READ_DIR) || _bit(used, RT_TH_SPAWN) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW) || _bit(used, RT_POLL)
  need_fmt = need_fmt_extra || need_trap || _bit(used, RT_PRINT_U) || _bit(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: 0
@@ -76,17 +95,17 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool,
  if _bit(used, RT_ALLOC): rpos[RT_ALLOC] = _emit_alloc_thunk(a, imps, trap_pos, "_malloc", 0)
  if _bit(used, RT_REALLOC): rpos[RT_REALLOC] = _emit_alloc_thunk(a, imps, trap_pos, "_realloc", 1)
  if _bit(used, RT_FREE): rimp[RT_FREE] = intern_imp(imps, "_free")
- if _bit(used, RT_WRITE_FD): rimp[RT_WRITE_FD] = intern_imp(imps, "_write")
- if _bit(used, RT_READ_FD): rimp[RT_READ_FD] = intern_imp(imps, "_read")
+ if _bit(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _emit_fd(a, imps, "_write")
+ if _bit(used, RT_READ_FD): rpos[RT_READ_FD] = _emit_fd(a, imps, "_read")
  if _bit(used, RT_EXIT): rimp[RT_EXIT] = intern_imp(imps, "_exit")
  if _bit(used, RT_MEMMOVE): rimp[RT_MEMMOVE] = intern_imp(imps, "_memmove")
  if _bit(used, RT_MEMSET): rimp[RT_MEMSET] = intern_imp(imps, "_memset")
  if _bit(used, RT_CLOSE_FD):
   p = a.pos()
-  a.stp_pre(FP, LR, SP, -16 as int)
+  a.stp_pre(FP, LR, SP, -16)
   call_imp(a, imps, "_close")
   a.sxtw(X0, X0)
-  a.ldp_post(FP, LR, SP, 16 as int); a.ret()
+  a.ldp_post(FP, LR, SP, 16); a.ret()
   rpos[RT_CLOSE_FD] = p
  if _bit(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, imps, cstr_pos)
  if _bit(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a, imps)
@@ -122,8 +141,8 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool,
  if _bit(used, RT_REALPATH): rpos[RT_REALPATH] = _emit_realpath(a, imps, cstr_pos)
  if _bit(used, RT_GETPID):
   p = a.pos()
-  a.stp_pre(29, 30, 31, -16 as int); call_imp(a, imps, "_getpid"); a.mov32(0, 0)
-  a.ldp_post(29, 30, 31, 16 as int); a.ret()
+  a.stp_pre(29, 30, 31, -16); call_imp(a, imps, "_getpid"); a.mov32(0, 0)
+  a.ldp_post(29, 30, 31, 16); a.ret()
   rpos[RT_GETPID] = p
  need_crc = _bit(used, RT_CRC32_SW); need_sha = _bit(used, RT_SHA256_BLOCK)
  if need_sha: rpos[RT_SHA256_BLOCK] = a64_sha2.emit_sha256_block(a, ro, hwc_off)
@@ -144,7 +163,7 @@ emit_fmt_u64(a *Asm) uint uses alloc:
 
 _emit_trap(a *Asm, imps *Vec<str>, fmt_pos uint) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -80 as int); a.stp_off(19, 20, 31, 16 as int)
+ a.stp_pre(29, 30, 31, -80); a.stp_off(19, 20, 31, 16)
  a.mov_reg(19, 0)
  // "qq trap " in LE
  emit_write_tag(a, imps, fmt_pos, 80, 0x2070617274207171, 0)
@@ -154,18 +173,18 @@ _emit_trap(a *Asm, imps *Vec<str>, fmt_pos uint) uint:
 
 _emit_alloc_thunk(a *Asm, imps *Vec<str>, trap_pos uint, sym str, sz_r uint) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -16 as int)
+ a.stp_pre(29, 30, 31, -16)
  a.cmp_imm(sz_r, 0); j_hi = a.reserve()
- a.cbnz(sz_r, 2 as int); a.movz(sz_r, 1, 0)
+ a.cbnz(sz_r, 2); a.movz(sz_r, 1, 0)
  call_imp(a, imps, sym)
  j_oom = a.reserve()
- a.ldp_post(29, 30, 31, 16 as int); a.ret()
+ a.ldp_post(29, 30, 31, 16); a.ret()
  a.patch_cc_here(j_hi, CC_MI); a.patch_cbz_here(j_oom, 0); a.movz(0, 0x12, 0); a.bl_pos(trap_pos)
  p
 
 emit_cstr(a *Asm, trap_pos uint, use_imp bool, imps *Vec<str>, alloc_pos, mm_pos uint) uint uses alloc:
  p = a.pos()
- a.stp_pre(29, 30, 31, -48 as int); a.stp_off(19, 20, 31, 16 as int); a.stp_off(21, 22, 31, 32 as int)
+ a.stp_pre(29, 30, 31, -48); a.stp_off(19, 20, 31, 16); a.stp_off(21, 22, 31, 32)
  a.mov_reg(19, 0); a.mov_reg(20, 1)
  a.adds_imm(0, 1, 1); j_ovf = a.reserve()
  if use_imp: call_imp(a, imps, "_malloc") else: a.bl_pos(alloc_pos)
@@ -176,7 +195,7 @@ emit_cstr(a *Asm, trap_pos uint, use_imp bool, imps *Vec<str>, alloc_pos, mm_pos
  if use_imp: call_imp(a, imps, "_memcpy") else: a.bl_pos(mm_pos)
  a.patch_cbz_here(j_nul, 20)
  a.add(2, 21, 20); a.str_uoff(31, 2, 1, 0); a.mov_reg(0, 21)
- a.ldp_off(21, 22, 31, 32 as int); a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 48 as int); a.ret()
+ a.ldp_off(21, 22, 31, 32); a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 48); a.ret()
  a.patch_cc_here(j_ovf, CC_HS)
  if j_oom != ast.NO: a.patch_cbz_here(j_oom, 21)
  a.movz(0, 0x12, 0); a.bl_pos(trap_pos)
@@ -184,26 +203,26 @@ emit_cstr(a *Asm, trap_pos uint, use_imp bool, imps *Vec<str>, alloc_pos, mm_pos
 
 _emit_open_fd(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  p = a.pos()
- a.cmp_imm(2, 4); a.b_cc(CC_LS, 3 as int); a.movn(0, 0, 0); a.ret()
- a.stp_pre(29, 30, 31, -48 as int); a.stp_off(19, 20, 31, 16 as int); a.stp_off(21, 22, 31, 32 as int)
+ a.cmp_imm(2, 4); a.b_cc(CC_LS, 3); a.movn(0, 0, 0); a.ret()
+ a.stp_pre(29, 30, 31, -48); a.stp_off(19, 20, 31, 16); a.stp_off(21, 22, 31, 32)
  a.mov_reg(19, 2); a.mov_reg(20, 3)
  a.bl_pos(cstr_pos); a.mov_reg(21, 0)
  a.movz(1, 0, 0)
- a.cmp_imm(19, 1); a.b_cc(CC_NE, 2 as int); a.movz(1, 0x601, 0)
- a.cmp_imm(19, 2); a.b_cc(CC_NE, 2 as int); a.movz(1, 0x202, 0)
- a.cmp_imm(19, 3); a.b_cc(CC_NE, 2 as int); a.movz(1, 0x209, 0)
- a.cmp_imm(19, 4); a.b_cc(CC_NE, 2 as int); a.movz(1, 0x0a01, 0)
+ a.cmp_imm(19, 1); a.b_cc(CC_NE, 2); a.movz(1, 0x601, 0)
+ a.cmp_imm(19, 2); a.b_cc(CC_NE, 2); a.movz(1, 0x202, 0)
+ a.cmp_imm(19, 3); a.b_cc(CC_NE, 2); a.movz(1, 0x209, 0)
+ a.cmp_imm(19, 4); a.b_cc(CC_NE, 2); a.movz(1, 0x0a01, 0)
  a.mov_reg(0, 21)
  a.sub_imm(31, 31, 16); a.str_uoff(20, 31, 8, 0)
  call_imp(a, imps, "_open")
  a.add_imm(31, 31, 16)
  a.sxtw(19, 0); a.mov_reg(0, 21); call_imp(a, imps, "_free"); a.mov_reg(0, 19)
- a.ldp_off(21, 22, 31, 32 as int); a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 48 as int); a.ret()
+ a.ldp_off(21, 22, 31, 32); a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 48); a.ret()
  p
 
 _emit_file_size(a *Asm, imps *Vec<str>) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -48 as int); a.stp_off(19, 20, 31, 16 as int); a.stp_off(21, 22, 31, 32 as int)
+ a.stp_pre(29, 30, 31, -48); a.stp_off(19, 20, 31, 16); a.stp_off(21, 22, 31, 32)
  a.mov_reg(19, 0); a.movz(1, 0, 0); a.movz(2, 1, 0); call_imp(a, imps, "_lseek")
  a.mov_reg(20, 0); a.cmp_imm(20, 0); j_bad = a.reserve()
  a.mov_reg(0, 19); a.movz(1, 0, 0); a.movz(2, 2, 0); call_imp(a, imps, "_lseek")
@@ -212,37 +231,37 @@ _emit_file_size(a *Asm, imps *Vec<str>) uint:
  a.mov_reg(0, 21); j_ok = a.reserve()
  a.patch_cc_here(j_bad, CC_LT); a.movn(0, 0, 0)
  a.patch_b_here(j_ok)
- a.ldp_off(21, 22, 31, 32 as int); a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 48 as int); a.ret()
+ a.ldp_off(21, 22, 31, 32); a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 48); a.ret()
  p
 
 _emit_cstr_call(a *Asm, imps *Vec<str>, cstr_pos uint, sym str, has_a1 bool, a1 uint, eq0 bool) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -32 as int); a.stp_off(19, 20, 31, 16 as int)
+ a.stp_pre(29, 30, 31, -32); a.stp_off(19, 20, 31, 16)
  a.bl_pos(cstr_pos); a.mov_reg(19, 0)
  if has_a1: a.movz(1, a1, 0)
  call_imp(a, imps, sym)
  if eq0 { a.cmp32(0, 31); a.cset(20, CC_EQ) } else { a.sxtw(20, 0) }
  a.mov_reg(0, 19); call_imp(a, imps, "_free"); a.mov_reg(0, 20)
- a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 32 as int); a.ret()
+ a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 32); a.ret()
  p
 
 _emit_arg(a *Asm, imps *Vec<str>, argc_off uint) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -32 as int); a.stp_off(19, 20, 31, 16 as int)
+ a.stp_pre(29, 30, 31, -32); a.stp_off(19, 20, 31, 16)
  emit_glob_addr(a, 1, argc_off)
- a.ldp_off(2, 3, 1, 0 as int)
+ a.ldp_off(2, 3, 1, 0)
  a.cmp(0, 2); j_oob = a.reserve()
  a.ldr_reg_lsl3(19, 3, 0)
  a.mov_reg(0, 19); call_imp(a, imps, "_strlen")
  a.mov_reg(1, 0); a.mov_reg(0, 19); j_done = a.reserve()
  a.patch_cc_here(j_oob, CC_HS); a.movz(0, 0, 0); a.movz(1, 0, 0)
  a.patch_b_here(j_done)
- a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 32 as int); a.ret()
+ a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 32); a.ret()
  p
 
 _emit_getenv(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -32 as int); a.stp_off(19, 20, 31, 16 as int)
+ a.stp_pre(29, 30, 31, -32); a.stp_off(19, 20, 31, 16)
  a.bl_pos(cstr_pos); a.mov_reg(19, 0)
  call_imp(a, imps, "_getenv"); a.mov_reg(20, 0)
  a.mov_reg(0, 19); call_imp(a, imps, "_free")
@@ -251,49 +270,49 @@ _emit_getenv(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  a.mov_reg(1, 0); a.mov_reg(0, 20); j_done = a.reserve()
  a.patch_cbz_here(j_nil, 20); a.movz(0, 0, 0); a.movz(1, 0, 0)
  a.patch_b_here(j_done)
- a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 32 as int); a.ret()
+ a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 32); a.ret()
  p
 
 _emit_puts(a *Asm, imps *Vec<str>, nl, fd uint) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -16 as int)
+ a.stp_pre(29, 30, 31, -16)
  j_empty = a.reserve()
  a.mov_reg(2, 1); a.mov_reg(1, 0); a.movz(0, fd, 0); call_imp(a, imps, "_write")
  a.patch_cbz_here(j_empty, 1)
  a.movz(0, fd, 0); emit_ro_addr(a, 1, nl); a.movz(2, 1, 0); call_imp(a, imps, "_write")
- a.ldp_post(29, 30, 31, 16 as int); a.ret()
+ a.ldp_post(29, 30, 31, 16); a.ret()
  p
 
 emit_print_int_prep(a *Asm, fmt_pos uint, signed bool) uint uses alloc:
  p = a.pos()
- a.stp_pre(29, 30, 31, -48 as int)
+ a.stp_pre(29, 30, 31, -48)
  a.movz(2, '\n' as uint, 0); a.str_uoff(2, 31, 1, 47)
  if signed:
-  a.movz(6, 0, 0); a.cmp_imm(0, 0); a.b_cc(CC_GE, 3 as int)
+  a.movz(6, 0, 0); a.cmp_imm(0, 0); a.b_cc(CC_GE, 3)
   a.neg(0, 0); a.movz(6, 1, 0)
  a.add_imm(1, 31, 47); a.bl_pos(fmt_pos)
  if signed:
-  a.cbz(6, 5 as int); a.sub_imm(0, 0, 1); a.movz(2, '-' as uint, 0)
+  a.cbz(6, 5); a.sub_imm(0, 0, 1); a.movz(2, '-' as uint, 0)
   a.str_uoff(2, 0, 1, 0); a.add_imm(1, 1, 1)
  a.add_imm(2, 1, 1); a.mov_reg(1, 0); a.movz(0, 1, 0)
  p
 
 _emit_print_int(a *Asm, imps *Vec<str>, fmt_pos uint, signed bool) uint:
  p = emit_print_int_prep(a, fmt_pos, signed); call_imp(a, imps, "_write")
- a.ldp_post(29, 30, 31, 48 as int); a.ret(); p
+ a.ldp_post(29, 30, 31, 48); a.ret(); p
 
 _emit_print_f(a *Asm, imps *Vec<str>, ro *Buf) uint:
  foff = _ro_add(ro, "%.15g\n\0")
  p = a.pos()
- a.sub_imm(31, 31, 64); a.stp_off(29, 30, 31, 48 as int)
+ a.sub_imm(31, 31, 64); a.stp_off(29, 30, 31, 48)
  a.str_uoff(0, 31, 8, 0)
  a.add_imm(0, 31, 16); a.movz(1, 32, 0); emit_ro_addr(a, 2, foff)
  call_imp(a, imps, "_snprintf")
  a.sxtw(2, 0); a.cmp_imm(2, 0); j_done = a.reserve()
- a.cmp_imm(2, 32); a.b_cc(CC_LT, 2 as int); a.movz(2, 31, 0)
+ a.cmp_imm(2, 32); a.b_cc(CC_LT, 2); a.movz(2, 31, 0)
  a.movz(0, 1, 0); a.add_imm(1, 31, 16); call_imp(a, imps, "_write")
  a.patch_cc_here(j_done, CC_LE)
- a.ldp_off(29, 30, 31, 48 as int); a.add_imm(31, 31, 64); a.ret()
+ a.ldp_off(29, 30, 31, 48); a.add_imm(31, 31, 64); a.ret()
  p
 
 _emit_str_eq(a *Asm, imps *Vec<str>) uint:
@@ -309,12 +328,12 @@ _emit_str_eq(a *Asm, imps *Vec<str>) uint:
  a.patch_cc_here(j_gt16, CC_HI)
  a.cmp_imm(1, 64); j_slow = a.reserve()
  lp16 = a.pos()
- a.ldp_off(4, 5, 0, 0 as int); a.ldp_off(6, 7, 2, 0 as int)
+ a.ldp_off(4, 5, 0, 0); a.ldp_off(6, 7, 2, 0)
  a.eor(4, 4, 6); a.eor(5, 5, 7); a.orr(4, 4, 5); j_ne16 = a.reserve()
  a.add_imm(0, 0, 16); a.add_imm(2, 2, 16); a.sub_imm(1, 1, 16)
  a.cmp_imm(1, 16); a.b_cc(CC_HI, (lp16 as int) - (a.pos() as int))
  a.add(0, 0, 1); a.add(2, 2, 1)
- a.ldp_off(4, 5, 0, -16 as int); a.ldp_off(6, 7, 2, -16 as int)
+ a.ldp_off(4, 5, 0, -16); a.ldp_off(6, 7, 2, -16)
  a.eor(4, 4, 6); a.eor(5, 5, 7); a.orr(4, 4, 5); a.cmp_imm(4, 0); a.cset(0, CC_EQ); a.ret()
  a.patch_cc_here(j_lt8, CC_LO)
  a.cmp_imm(1, 4); j_lt4 = a.reserve()
@@ -327,19 +346,19 @@ _emit_str_eq(a *Asm, imps *Vec<str>) uint:
  a.add_imm(0, 0, 1); a.add_imm(2, 2, 1); a.sub_imm(1, 1, 1); a.cbnz(1, (lp as int) - (a.pos() as int))
  a.patch_cbz_here(j_z, 1); a.patch_cc_here(j_same, CC_EQ); a.movz(0, 1, 0); a.ret()
  a.patch_cc_here(j_slow, CC_HI)
- a.stp_pre(29, 30, 31, -16 as int)
+ a.stp_pre(29, 30, 31, -16)
  a.mov_reg(3, 1); a.mov_reg(1, 2); a.mov_reg(2, 3)
  call_imp(a, imps, "_memcmp")
  a.cmp32(0, 31); a.cset(0, CC_EQ)
- a.ldp_post(29, 30, 31, 16 as int); a.ret()
+ a.ldp_post(29, 30, 31, 16); a.ret()
  a.patch_cc_here(j_ne, CC_NE); a.patch_cbnz_here(j_ne16, 4); a.patch_cc_here(j_ne1, CC_NE); a.movz(0, 0, 0); a.ret()
  p
 
 _emit_run_proc(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint:
  p = a.pos()
  a.sub_imm(31, 31, 80)
- a.stp_off(29, 30, 31, 16 as int); a.stp_off(19, 20, 31, 32 as int)
- a.stp_off(21, 22, 31, 48 as int); a.stp_off(23, 24, 31, 64 as int)
+ a.stp_off(29, 30, 31, 16); a.stp_off(19, 20, 31, 32)
+ a.stp_off(21, 22, 31, 48); a.stp_off(23, 24, 31, 64)
  j_empty = a.reserve()
  a.mov_reg(19, 0); a.mov_reg(20, 1); a.mov_reg(21, 2)
  a.add_imm(0, 21, 1); a.lsl_imm(0, 0, 3); call_imp(a, imps, "_malloc"); a.mov_reg(22, 0)
@@ -360,7 +379,7 @@ _emit_run_proc(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint:
  j_f1 = a.reserve()
  a.ldr_uoff(0, 31, 4, 8)
  a.lsr_imm(24, 0, 8); a.movz(1, 0xff, 0); a.and_(24, 24, 1)
- a.movz(1, 0x7f, 0); a.and_(1, 0, 1); a.cbz(1, 2 as int); a.add_imm(24, 1, 128)
+ a.movz(1, 0x7f, 0); a.and_(1, 0, 1); a.cbz(1, 2); a.add_imm(24, 1, 128)
  j_clean = a.reserve()
  a.patch_cbnz_here(j_f0, 24); a.patch_cc_here(j_f1, CC_LT); a.movn(24, 0, 0)
  a.patch_b_here(j_clean)
@@ -372,8 +391,8 @@ _emit_run_proc(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint:
  j_ret = a.reserve()
  a.patch_cbz_here(j_empty, 2); a.movn(0, 0, 0)
  a.patch_b_here(j_ret)
- a.ldp_off(23, 24, 31, 64 as int); a.ldp_off(21, 22, 31, 48 as int)
- a.ldp_off(19, 20, 31, 32 as int); a.ldp_off(29, 30, 31, 16 as int)
+ a.ldp_off(23, 24, 31, 64); a.ldp_off(21, 22, 31, 48)
+ a.ldp_off(19, 20, 31, 32); a.ldp_off(29, 30, 31, 16)
  a.add_imm(31, 31, 80); a.ret()
  a.patch_cbz_here(j_oom, 22); a.movz(0, 0x12, 0); a.bl_pos(trap_pos)
  p
@@ -381,34 +400,34 @@ _emit_run_proc(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint:
 /// macOS arm64: sizeof(stat)=144, offsetof(st_mode)=4 (u16), S_IFMT=0xf000.
 _emit_path_kind(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  p = a.pos()
- a.sub_imm(31, 31, 176); a.stp_off(29, 30, 31, 144 as int); a.stp_off(19, 20, 31, 160 as int)
+ a.sub_imm(31, 31, 176); a.stp_off(29, 30, 31, 144); a.stp_off(19, 20, 31, 160)
  a.bl_pos(cstr_pos); a.mov_reg(19, 0); a.mov_sp(1, 31); call_imp(a, imps, "_lstat"); a.sxtw(20, 0)
  a.mov_reg(0, 19); call_imp(a, imps, "_free")
  a.cmp_imm(20, 0); j_err = a.reserve()
  a.ldr_uoff(1, 31, 2, 4); a.movz(2, 0xf000, 0); a.and_(1, 1, 2); a.movz(0, 0, 0)
- a.movz(2, 0x8000, 0); a.cmp(1, 2); a.b_cc(CC_NE, 2 as int); a.movz(0, 1, 0)
- a.movz(2, 0x4000, 0); a.cmp(1, 2); a.b_cc(CC_NE, 2 as int); a.movz(0, 2, 0)
- a.movz(2, 0xa000, 0); a.cmp(1, 2); a.b_cc(CC_NE, 2 as int); a.movz(0, 3, 0)
+ a.movz(2, 0x8000, 0); a.cmp(1, 2); a.b_cc(CC_NE, 2); a.movz(0, 1, 0)
+ a.movz(2, 0x4000, 0); a.cmp(1, 2); a.b_cc(CC_NE, 2); a.movz(0, 2, 0)
+ a.movz(2, 0xa000, 0); a.cmp(1, 2); a.b_cc(CC_NE, 2); a.movz(0, 3, 0)
  j_done = a.reserve()
  a.patch_cc_here(j_err, CC_LT); a.movn(0, 0, 0)
  a.patch_b_here(j_done)
- a.ldp_off(19, 20, 31, 160 as int); a.ldp_off(29, 30, 31, 144 as int); a.add_imm(31, 31, 176); a.ret()
+ a.ldp_off(19, 20, 31, 160); a.ldp_off(29, 30, 31, 144); a.add_imm(31, 31, 176); a.ret()
  p
 
 _emit_rename(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -48 as int); a.stp_off(19, 20, 31, 16 as int); a.stp_off(21, 22, 31, 32 as int)
+ a.stp_pre(29, 30, 31, -48); a.stp_off(19, 20, 31, 16); a.stp_off(21, 22, 31, 32)
  a.mov_reg(19, 2); a.mov_reg(20, 3); a.bl_pos(cstr_pos); a.mov_reg(21, 0)
  a.mov_reg(0, 19); a.mov_reg(1, 20); a.bl_pos(cstr_pos); a.mov_reg(19, 0)
  a.mov_reg(0, 21); a.mov_reg(1, 19); call_imp(a, imps, "_rename"); a.sxtw(20, 0)
  a.mov_reg(0, 21); call_imp(a, imps, "_free"); a.mov_reg(0, 19); call_imp(a, imps, "_free"); a.mov_reg(0, 20)
- a.ldp_off(21, 22, 31, 32 as int); a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 48 as int); a.ret()
+ a.ldp_off(21, 22, 31, 32); a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 48); a.ret()
  p
 
 /// Matches `_emit_getenv` `?str` ABI: `(X0=ptr, X1=len)` -> `(X0=ptr, X1=len)` (`(0, 0)` on err).
 _emit_realpath(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -32 as int); a.stp_off(19, 20, 31, 16 as int)
+ a.stp_pre(29, 30, 31, -32); a.stp_off(19, 20, 31, 16)
  a.bl_pos(cstr_pos); a.mov_reg(19, 0); a.movz(1, 0, 0)
  call_imp(a, imps, "_realpath$DARWIN_EXTSN"); a.mov_reg(20, 0)
  a.mov_reg(0, 19); call_imp(a, imps, "_free")
@@ -416,14 +435,14 @@ _emit_realpath(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  a.mov_reg(0, 20); call_imp(a, imps, "_strlen"); a.mov_reg(1, 0); a.mov_reg(0, 20); j_done = a.reserve()
  a.patch_cbz_here(j_nil, 20); a.movz(0, 0, 0); a.movz(1, 0, 0)
  a.patch_b_here(j_done)
- a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 32 as int); a.ret()
+ a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 32); a.ret()
  p
 
 /// Matches `_emit_getenv` `?str` ABI; macOS arm64: d_namlen@18 (u16), d_name@21.
 _emit_read_dir(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint:
  p = a.pos()
- a.stp_pre(29, 30, 31, -64 as int); a.stp_off(19, 20, 31, 16 as int)
- a.stp_off(21, 22, 31, 32 as int); a.stp_off(23, 24, 31, 48 as int)
+ a.stp_pre(29, 30, 31, -64); a.stp_off(19, 20, 31, 16)
+ a.stp_off(21, 22, 31, 32); a.stp_off(23, 24, 31, 48)
  a.bl_pos(cstr_pos); a.mov_reg(20, 0); call_imp(a, imps, "_opendir"); a.mov_reg(19, 0)
  a.mov_reg(0, 20); call_imp(a, imps, "_free")
  j_err = a.reserve()
@@ -451,8 +470,8 @@ _emit_read_dir(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint:
  a.mov_reg(0, 19); call_imp(a, imps, "_closedir"); a.mov_reg(0, 20); a.mov_reg(1, 21); j_ret = a.reserve()
  a.patch_cbz_here(j_err, 19); a.movz(0, 0, 0); a.movz(1, 0, 0)
  a.patch_b_here(j_ret)
- a.ldp_off(23, 24, 31, 48 as int); a.ldp_off(21, 22, 31, 32 as int)
- a.ldp_off(19, 20, 31, 16 as int); a.ldp_post(29, 30, 31, 64 as int); a.ret()
+ a.ldp_off(23, 24, 31, 48); a.ldp_off(21, 22, 31, 32)
+ a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 64); a.ret()
  a.patch_cc_here(j_ovf0, CC_HS); a.patch_cc_here(j_ovf1, CC_HS)
  a.patch_cbz_here(j_oom1, 20); a.patch_cbz_here(j_oom0, 20); a.movz(0, 0x12, 0); a.bl_pos(trap_pos)
  p

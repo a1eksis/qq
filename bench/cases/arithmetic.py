@@ -248,6 +248,20 @@ main() uses io mem:
         selfhost_strict=True,
     ),
     Case(
+        "a5_rt_tcp_connect_args", "arith", "run", "pass",
+        """tick(n *uint,i uint) uint { *n+=1; assert(*n==i); i }
+host(n *uint) str { _=tick(n,1); "127.0.0.1" }
+main() uses net panic:
+ n=0
+ assert(tcp_connect(host(&n),65536+tick(&n,2),tick(&n,3)==3,tick(&n,4) as int)<0)
+ assert(n==4)
+ assert(tcp_connect("127.0.0.1",1,false,-1)<0)
+ assert(tcp_connect("127.0.0.1",1,true,0x80000000)<0)
+""",
+        profiles=ALL_RT_INTERP_PROFILES,
+        selfhost_strict=True,
+    ),
+    Case(
         "a5_rt_interp_net_roundtrip_ok", "arith", "run", "pass",
         """main() uses io net mem panic:
  assert(fd_set_nonblock(0 as int, true) == (-1 as int))

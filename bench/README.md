@@ -19,7 +19,7 @@ python3 bench/diff_fuzz.py --batches 1 --jobs 1
 - `QQ_STD=std ./bin/qq run bench/fuzz.qq -- 100` runs 100 seeded standard library checks.
 - `safety_report.py` compares `qq safety --json` and the live `safety` request against `audit`, `check` and `verify`. Unknown and assumed obligations can remain after a successful check.
 - `cli_resources.py` builds a temporary C11 compiler with allocation counters and checks normal and error exits. Set `CC` to choose the compiler. It defaults to Clang.
-- Add `--bench` to either session script for latency measurements. Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js.
+- Add `--bench` to either session script for latency measurements. Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js. Pass `--x64-runner .local/emu/bin/blink` to also run Linux x86-64 executables in debug and release modes.
 - `python3 bench/repro_check.py --strict` compares artifacts across build environments. It uses `strings`, `bin/qq`, `bin/qq-a64` and `target/release/qqc`.
 - `python3 bench/x64_runtime.py` cross-builds Linux and Windows probes and executes them on matching hosts. Pass `--target x64-linux --runner PATH` for arithmetic under emulation. Add `--runtime` if the runner supports file operations, inherited environment variables and launching child processes. `validate_bins.py` inspects existing ELF, PE and raw files using `file` and a target-aware `objdump`.
 
@@ -54,6 +54,7 @@ Use `--section cli,cross,pkg,stdlib` for all workloads or `--qq PATH --qq-a64 OT
 | Script | Measures | Additional tools |
 | --- | --- | --- |
 | [links.py](links.py) | HTML extraction, loopback HTTP, startup and peak memory in QQ, Rust, Go and Python | Rust, Go and optional curl. See [the examples](links/) |
+| [links/latency.qq](links/README.md#check-individual-gets) | Per-request loopback HTTP latency and failures, with exact body checks | QQ |
 | `suite.py --qq bin/qq` | Compile time, runtime, sizes and token counts | Clang and Rust. Node.js enables WebAssembly timings and `js-tiktoken` enables `o200k_base` counts |
 | `suite_v3.py --only div_mix` | Runtime across languages. Omit `--only` for all cases | Clang, Rust and Go 1.22 or later |
 | `suite_swift.py` | Swift compile time, sizes and runtime | `swiftc` |

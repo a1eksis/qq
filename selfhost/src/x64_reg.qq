@@ -39,7 +39,7 @@ _rec(g *XGen, sc *Scan, lid, ty, w uint):
  if lid == NO: return
  _ensure(g, sc, lid)
  g.loc_ty[lid] = ty; g.loc_wt[lid] += w
- if !is_scalar(g.sm, ty) { sc.uses_r89 = true; if _big_ty(g.sm, ty): _call_pt(g, sc) }
+ if !is_scalar(g.sm, ty): sc.uses_r89 = true
  if sc.in_defer: g.loc_nopin[lid] = 1
  _mark_pt(g, sc, lid)
 
@@ -60,12 +60,9 @@ _mark_addr(g *XGen, sc *Scan, eid uint):
  elif ex.kind == EK_FIELD && ei.rk == RK_FIELD && ei.r3 == 0: _mark_addr(g, sc, ex.a)
  elif ex.kind == EK_INDEX && !ex.flag && g.sm.tys[g.sm.einfo[ex.a].ty].kind == K_ARRAY: _mark_addr(g, sc, ex.a)
 
-_big_ty(sm *Sema, ty uint) bool: ty != NO && !is_scalar(sm, ty) && sm.ty_size(ty) > 32
-
-_is_leaf_bi(sm *Sema, bid, rty uint, ex Expr) bool:
- if bid == BI_CAST || bid == BI_ALIGN_UP || bid == BI_ASM_U32 || bid == BI_UMULH: return true
- if bid == BI_LOAD: return is_scalar(sm, rty)
- if bid == BI_STORE { pt = sm.tys[sm.einfo[sm.ctx.cargs[ex.d].val].ty].a; return is_scalar(sm, pt) }
+// The memory helpers use only scratch registers. No size-dependent calls cross local live ranges.
+_is_leaf_bi(bid uint) bool:
+ if bid in BI_CAST,BI_ALIGN_UP,BI_ASM_U32,BI_UMULH,BI_LOAD,BI_STORE,BI_MEMZERO,BI_MEMCPY: return true
  (bid >= BI_CRC32_U8 && bid <= BI_BSWAP64) || (bid >= BI_AT_LOAD && bid <= BI_AT_CAS)
 
 scan_init_expr(g *XGen, id uint) uses alloc:
@@ -74,7 +71,7 @@ scan_init_expr(g *XGen, id uint) uses alloc:
 
 _scan_e(g *XGen, sc *Scan, id, depth uint):
  ex = g.sm.ctx.exprs[id]; ei = g.sm.einfo[id]; k = ex.kind; w = _w_of(depth)
- if !is_scalar(g.sm, ei.ty) { sc.uses_r89 = true; if _big_ty(g.sm, ei.ty): _call_pt(g, sc) }
+ if !is_scalar(g.sm, ei.ty): sc.uses_r89 = true
  if k == EK_IDENT:
   if ei.rk == RK_LOCAL: _touch(g, sc, ei.r1, w)
   elif ei.rk == RK_CAPTURE: _touch(g, sc, 0, w)
@@ -116,7 +113,7 @@ _scan_e(g *XGen, sc *Scan, id, depth uint):
   if ci.rk == RK_METHOD:
    if ci.r2 != 0: _touch_self(sc, w)
    else { base = g.sm.ctx.exprs[ex.a].a; if !g.sm.is_ptr(g.sm.einfo[base].ty): _mark_addr(g, sc, base) }
-  if !(ci.rk == RK_BUILTIN && _is_leaf_bi(g.sm, ci.r1, ei.ty, ex)): _call_pt(g, sc)
+  if !(ci.rk == RK_BUILTIN && _is_leaf_bi(ci.r1)): _call_pt(g, sc)
   _scan_e(g, sc, ex.a, depth)
   for i..ex.ival: _scan_e(g, sc, g.sm.ctx.cargs[ex.d + i].val, depth)
   if ci.rk == RK_METHOD && ci.r2 != 0: _touch_self(sc, 0)
@@ -154,7 +151,6 @@ _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
   sid = g.sm.ctx.ids[s + i]; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
   if k == SK_EXPR: _scan_e(g, sc, st.a, depth)
   elif k == SK_DECL:
-   if _big_ty(g.sm, si.var_ty): _call_pt(g, sc)
    if st.b != NO { _scan_e(g, sc, st.b, depth); sc.pt++ }
    _rec(g, sc, si.var_id, si.var_ty, w)
   elif k == SK_ASSIGN:
@@ -170,7 +166,6 @@ _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
   elif k == SK_USE { sc.has_cl = true; _call_pt(g, sc); _rec(g, sc, si.var_id, si.var_ty, w); _nopin(g, sc, si.var_id); _scan_e(g, sc, st.a, depth) }
   elif k == SK_UNPACK:
    sc.uses_r89 = true
-   if _big_ty(g.sm, si.var_ty): _call_pt(g, sc)
    _scan_e(g, sc, st.c, depth)
    if si.var_id != NO && si.var_ty != NO && g.sm.tys[si.var_ty].kind == K_STRUCT:
     sti = g.sm.structs[g.sm.tys[si.var_ty].a]
@@ -226,8 +221,7 @@ _scan_if(g *XGen, sc *Scan, id, depth uint):
 _scan_match(g *XGen, sc *Scan, scrut, a_s, a_n, depth uint):
  w = _w_of(depth)
  sty = g.sm.einfo[scrut].ty
- // Matching *Enum snapshots its payload. Copies over 64 bytes call memmove.
- if g.sm.is_str_like(sty) || (g.sm.is_ptr(sty) && _big_ty(g.sm, g.sm.tys[sty].a)): _call_pt(g, sc)
+ if g.sm.is_str_like(sty): _call_pt(g, sc)
  _scan_e(g, sc, scrut, depth)
  for i..a_n:
   sc.pt++; ar = g.sm.ctx.arms[a_s + i]
@@ -248,11 +242,11 @@ _add_saved(g *XGen, r uint):
  g.saved_regs[g.n_saved] = r; g.n_saved++
 
 _pick_pool(pool uint[8], pn, used, pref uint) uint:
- if pref != NO && (used & ((1 as uint) << pref)) == 0:
+ if pref != NO && (used & (1 << pref)) == 0:
   for i..pn { if pool[i] == pref: return pref }
  for i..pn:
   r = pool[i]
-  if (used & ((1 as uint) << r)) == 0: return r
+  if (used & (1 << r)) == 0: return r
  0
 
 _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
@@ -274,10 +268,10 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
    id = cands[ci]; cr = if id < n: g.loc_reg[id] else: g.self_reg; cw = if id < n: g.loc_wt[id] else: sc.self_wt
    if cr == 0 && cw > bw { bw = cw; best = id }
   if best == NO: break
-  bs = if best < n: g.sc_s[best] else: sc.self_s; be = if best < n: g.sc_e[best] else: sc.self_e; used = 0 as uint
+  bs = if best < n: g.sc_s[best] else: sc.self_s; be = if best < n: g.sc_e[best] else: sc.self_e; used = 0
   for pi..pinned.len:
    j = pinned[pi]; js = if j < n: g.sc_s[j] else: sc.self_s; je = if j < n: g.sc_e[j] else: sc.self_e
-   if !(je < bs || be < js) { jr = if j < n: g.loc_reg[j] else: g.self_reg; used |= (1 as uint) << jr }
+   if !(je < bs || be < js) { jr = if j < n: g.loc_reg[j] else: g.self_reg; used |= 1 << jr }
   no_call = is_lf || (!sc.has_cl && !_crosses(&g.sc_cpts, bs, be)); pref = NO; got = 0
   if no_call:
    if best == n && sret_sh < n_arg: pref = x64_rt_linux.arg_reg(g.is_win, sret_sh)
@@ -288,8 +282,8 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
   else: g.self_reg = if got != 0: got else: 255
   if got != 0: pinned.push(best)
  if has_sret && is_lf && lf_n > 0:
-  used_all = 0 as uint
-  for pi..pinned.len { j = pinned[pi]; jr = if j < n: g.loc_reg[j] else: g.self_reg; used_all |= (1 as uint) << jr }
+  used_all = 0
+  for pi..pinned.len { j = pinned[pi]; jr = if j < n: g.loc_reg[j] else: g.self_reg; used_all |= 1 << jr }
   sr = _pick_pool(lf_pool, lf_n, used_all, x64_rt_linux.arg_reg(g.is_win, 0))
   if sr != 0: g.sret_reg = sr
  for i..n { if g.loc_reg[i] == 255: g.loc_reg[i] = 0 }
@@ -300,11 +294,10 @@ plan_fn(g *XGen, fid uint) uses alloc:
  g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear()
  g.n_saved = 0; g.self_reg = 0; g.sret_reg = 0; g.is_lf = false; g.uses_r89 = false
  sc = _scan_new(g, f.nlocals, true)
- if !is_scalar(g.sm, f.ret) { sc.uses_r89 = true; if _big_ty(g.sm, f.ret): _call_pt(g, &sc) }
+ if !is_scalar(g.sm, f.ret): sc.uses_r89 = true
  for _i..f.nlocals { g.loc_ty.push(T_U64); g.loc_wt.push(0); g.loc_nopin.push(0) }
  for i..f.par_n:
   pt = g.sm.fparams[f.par_s + i].ty; _rec(g, &sc, i, pt, 1)
-  if _big_ty(g.sm, pt): _call_pt(g, &sc)
  if f.recv != NO { sc.self_s = 0; sc.self_wt = 1 }
  if f.ret_lid != NO { _rec(g, &sc, f.ret_lid, f.ret, 1); _nopin(g, &sc, f.ret_lid) }
  if !g.release:
@@ -395,7 +388,7 @@ try_emit_simple(g *XGen, eid, rd uint) bool uses alloc:
  if k == EK_INT || k == EK_CHAR { g.a.mov_ri64(rd, if k == EK_CHAR: ex.ival & 0xff else: ex.ival); norm_reg(g, rd, et); return true }
  if k == EK_BOOL { g.a.mov_ri64(rd, if ex.flag: 1 else: 0); return true }
  if k == EK_FLOAT { g.a.mov_ri64(rd, _fl_bits(ex.s, sm.tys[et].a == 32)); return true }
- if k == EK_UNARY && ex.a == UO_NEG && sm.is_float(et) && sm.ctx.exprs[ex.b].kind == EK_FLOAT { is32 = sm.tys[et].a == 32; g.a.mov_ri64(rd, _fl_bits(sm.ctx.exprs[ex.b].s, is32) ^ (if is32: 0x80000000 else: (1 as uint) << 63)); return true }
+ if k == EK_UNARY && ex.a == UO_NEG && sm.is_float(et) && sm.ctx.exprs[ex.b].kind == EK_FLOAT { is32 = sm.tys[et].a == 32; g.a.mov_ri64(rd, _fl_bits(sm.ctx.exprs[ex.b].s, is32) ^ (if is32: 0x80000000 else: 1 << 63)); return true }
  if k == EK_IDENT && rk == RK_LOCAL { ld_loc(g, rd, ei.r1, et); return true }
  if k == EK_IDENT && rk == RK_SELF { ld_self(g, rd); return true }
  if k == EK_IDENT && rk == RK_SELF_FIELD:

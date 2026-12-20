@@ -365,9 +365,7 @@ impl Checker<'_> {
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd))) => pi == 1,
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PollFds))) => pi == 2,
             Some(ExprRes::Builtin(_) | ExprRes::PushFStr { .. }) => false,
-            _ => self.call_param_type(callee, res, pi).is_some_and(|t| {
-                matches!(self.types.get(t), Ty::Ptr { is_const: false, .. } | Ty::Slice(_) | Ty::Bytes)
-            }),
+            _ => self.call_param_type(callee, res, pi).is_some_and(|t| contains_mut_ptr(&self.types, t, &mut Vec::new())),
         }
     }
 
@@ -376,7 +374,7 @@ impl Checker<'_> {
         let is_boxed_iface = self.expr_iface_box.contains_key(&arg) || self.is_ty(arg, |t| matches!(t, Ty::Iface(_) | Ty::Closure { .. }));
         let eff_mut = is_mut || is_boxed_iface;
         let push_elem = |e: ExprId, out: &mut Vec<PlaceBorrow>| {
-            let em = eff_mut || self.is_ty(e, |t| matches!(t, Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Closure { .. }));
+            let em = eff_mut || { let et = self.expr_ty[e.0 as usize]; et != NO_TY && contains_mut_ptr(&self.types, et, &mut Vec::new()) };
             self.push_arg_borrows(arena, e, em, sum, sc, st, out);
         };
         match arena.get_expr(arg).0 {
@@ -430,8 +428,10 @@ impl Checker<'_> {
                     return is_p.then_some("dereferenced parameter");
                 }
                 Some(ExprRes::Local(n)) => {
-                    return (derefed && sc.lookup(n).is_some_and(|v| sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v)))
-                        .then_some("dereferenced parameter");
+                    return derefed.then(|| sc.lookup(n).and_then(|v| {
+                        if sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) { Some("dereferenced parameter") }
+                        else if st.glob_alias.contains_key(&v) { Some("global variable") } else { None }
+                    })).flatten();
                 }
                 _ => {}
             }
@@ -459,8 +459,8 @@ impl Checker<'_> {
     pub(super) fn taint_escape_target(&mut self, arena: &Arena, target: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         if let Some(kind) = self.escape_store_target(arena, target, sum, sc, st, true) {
             self.emit_e122(sc, span, format!("cannot store reference to local stack variable into {kind} (dangling pointer)"));
-        } else if let Some(r) = self.local_root_vid(arena, target, sc) {
-            st.alias.insert(r);
+        } else {
+            self.taint_local_targets(arena, target, sum, sc, st);
         }
     }
 

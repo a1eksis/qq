@@ -39,8 +39,8 @@ rgb(r, g, b byte) word: rgba(r, g, b, 255)
 _pack16(a, b uint) word: ((a & 0xffff) | ((b & 0xffff) << 16)) as word
 
 _clamp_u16(v f32) uint:
- if v <= 0.0 as f32: 0
- elif v >= 65535.0 as f32: 65535
+ if v <= 0.0: 0
+ elif v >= 65535.0: 65535
  else: v as uint
 
 /// Universal 64-byte GPU-aligned instanced SDF primitive (1:1 Metal/WGSL/CPU layout).
@@ -61,14 +61,14 @@ struct DrawList:
  clip_xy, clip_wh word
 
 draw_list_new(cap uint = 256) DrawList uses alloc:
- DrawList{rects = vec.with_cap<SdfRect>(cap), clip_xy = 0 as word, clip_wh = 0xffff_ffff as word}
+ DrawList{rects = vec.with_cap<SdfRect>(cap), clip_xy = 0, clip_wh = 0xffff_ffff}
 
 DrawList.clear():
  rects.clear()
  clip_sp = 0
  clip_over = 0
- clip_xy = 0 as word
- clip_wh = 0xffff_ffff as word
+ clip_xy = 0
+ clip_wh = 0xffff_ffff
 
 DrawList.len() uint: rects.len
 DrawList.cap() uint: rects.cap
@@ -79,7 +79,7 @@ DrawList.set_height(idx uint, nh f32):
 DrawList.close() uses alloc: rects.close()
 
 DrawList._sync_clip():
- if clip_sp == 0 { clip_xy = 0 as word; clip_wh = 0xffff_ffff as word; return }
+ if clip_sp == 0 { clip_xy = 0; clip_wh = 0xffff_ffff; return }
  c = clips[clip_sp - 1]
  x0 = _clamp_u16(c.x0); y0 = _clamp_u16(c.y0)
  x1 = _clamp_u16(c.x1); y1 = _clamp_u16(c.y1)
@@ -90,8 +90,8 @@ DrawList._sync_clip():
 
 DrawList.push_clip(x, y, w, h f32):
  nx0 = x; ny0 = y
- nx1 = x + (if w > 0.0 as f32: w else: 0.0 as f32)
- ny1 = y + (if h > 0.0 as f32: h else: 0.0 as f32)
+ nx1 = x + (if w > 0.0: w else: 0.0)
+ ny1 = y + (if h > 0.0: h else: 0.0)
  if clip_sp > 0:
   p = clips[clip_sp - 1]
   if nx0 < p.x0: nx0 = p.x0
@@ -108,22 +108,22 @@ DrawList.pop_clip():
 DrawList.rect(x, y, w, h f32, fill word) uses alloc:
  rects.push(SdfRect{=x =y =w =h =fill =clip_xy =clip_wh flags=FLAG_RECT})
 
-DrawList.rrect(x, y, w, h, radius f32, fill, border word, border_w f32 = 0.0 as f32) uses alloc:
+DrawList.rrect(x, y, w, h, radius f32, fill, border word, border_w f32 = 0.0) uses alloc:
  rects.push(SdfRect{=x =y =w =h =radius =border_w =fill =border =clip_xy =clip_wh flags=FLAG_RECT})
 
 DrawList.shadow(x, y, w, h, radius, soft f32, color word) uses alloc:
  rects.push(SdfRect{=x =y =w =h =radius =soft fill=color =clip_xy =clip_wh flags=FLAG_SHADOW})
 
 /// Measures width of ASCII text `s` rendered with the built-in 5x7 font.
-measure_text(s str, scale f32 = 1.0 as f32) f32:
- if s.len == 0: return 0.0 as f32
+measure_text(s str, scale f32 = 1.0) f32:
+ if s.len == 0: return 0.0
  ((s.len * 6 - 1) as f32) * scale
 
-DrawList.measure_text(s str, scale f32 = 1.0 as f32) f32:
- if s.len == 0: return 0.0 as f32
+DrawList.measure_text(s str, scale f32 = 1.0) f32:
+ if s.len == 0: return 0.0
  ((s.len * 6 - 1) as f32) * scale
 
-DrawList.text(x, y f32, s str, color word, scale f32 = 1.0 as f32) uses alloc:
+DrawList.text(x, y f32, s str, color word, scale f32 = 1.0) uses alloc:
  if s.len == 0 || scale <= 0: return
  adv = 6 * scale
  rec = SdfRect{=y w=5 * scale h=7 * scale fill=color =clip_xy =clip_wh flags=FLAG_GLYPH uv_wh=_pack16(5, 7)}
@@ -151,7 +151,7 @@ _to_q8(x f32) int: ((x as f64) * 256.0) as int
 
 _isqrt_u64(n uint) uint:
  if n == 0: return 0
- x = (1 as uint) << ((65 - clz(n)) >> 1)
+ x = 1 << ((65 - clz(n)) >> 1)
  while true:
   y = (x + n / x) >> 1
   if y >= x: return x
@@ -409,7 +409,7 @@ Framebuffer.rasterize(dl const *DrawList):
  wi = w as int; hi = h as int
  for i..dl.rects.len:
   rec = dl.rects[i]
-  if rec.w <= 0.0 as f32 || rec.h <= 0.0 as f32: continue
+  if rec.w <= 0.0 || rec.h <= 0.0: continue
   cx0 = (rec.clip_xy & 0xffff) as int
   cy0 = ((rec.clip_xy >> 16) & 0xffff) as int
   cw = (rec.clip_wh & 0xffff) as int
@@ -422,7 +422,7 @@ Framebuffer.rasterize(dl const *DrawList):
   pad = 1.0 as f32
   if rec.flags == FLAG_SHADOW:
    s = if rec.soft > 0.5 as f32: rec.soft else: 0.5 as f32
-   pad = s + (1.0 as f32)
+   pad = s + 1.0
   elif rec.flags == FLAG_GLYPH:
    pad = 0.5 as f32
   bx0 = _floor_i(rec.x - pad); by0 = _floor_i(rec.y - pad)
@@ -463,12 +463,12 @@ test "gfx sdf rect layout, rasterize, ppm, checksum":
  assert(rgb(10, 20, 30) == rgba(10, 20, 30, 255))
  dl = draw_list_new(16)
  assert(dl.len() == 0 && dl.cap() == 16)
- dl.shadow(6.0 as f32, 8.0 as f32, 52.0 as f32, 32.0 as f32, 6.0 as f32, 4.0 as f32, rgba(0, 0, 0, 128))
- dl.rrect(6.0 as f32, 6.0 as f32, 52.0 as f32, 32.0 as f32, 6.0 as f32, rgb(32, 42, 64), rgb(80, 140, 255), 1.5 as f32)
- dl.push_clip(10.0 as f32, 10.0 as f32, 40.0 as f32, 20.0 as f32)
- dl.text(12.0 as f32, 16.0 as f32, "QQ 0.7", rgb(240, 244, 255), 1.0 as f32)
+ dl.shadow(6.0, 8.0, 52.0, 32.0, 6.0, 4.0, rgba(0, 0, 0, 128))
+ dl.rrect(6.0, 6.0, 52.0, 32.0, 6.0, rgb(32, 42, 64), rgb(80, 140, 255), 1.5 as f32)
+ dl.push_clip(10.0, 10.0, 40.0, 20.0)
+ dl.text(12.0, 16.0, "QQ 0.7", rgb(240, 244, 255), 1.0)
  dl.pop_clip()
- assert(dl.len() == 7 && dl.measure_text("QQ", 1.0 as f32) == 11.0 as f32 && dl.as_rects().len == 7)
+ assert(dl.len() == 7 && dl.measure_text("QQ", 1.0) == 11.0 && dl.as_rects().len == 7)
  assert(dl.as_rects()[4].x == 30 && dl.as_rects()[4].glyph == 16) // Space advances before '0'.
  fb = fb_new(64, 48)
  fb.clear(rgb(18, 21, 28))

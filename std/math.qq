@@ -286,14 +286,47 @@ _cos_k(r f64) f64:
 sin(x f64) f64:
  if x-x!=0: return nan()
  if x==0: return x
- q,r=_trig_red(x)
- if q==0: _sin_k(r) elif q==1: _cos_k(r) elif q==2: -_sin_k(r) else: -_cos_k(r)
+ ax=abs_f(x)
+ q=0; r=0.0
+ if ax<1048576:
+  t=x*0.63661977236758134308
+  k=(t+(if t>=0: 0.5 else: -0.5)) as int
+  kf=k as f64; q=(k as uint)&3
+  r=((x-kf*_PIO2_1)-kf*_PIO2_2)-kf*_PIO2_3
+ else { q,r=_trig_red_big(x,ax) }
+ if (q&1)==0 { v=_sin_k(r); if q==0: v else: -v }
+ else { v=_cos_k(r); if q==1: v else: -v }
 
 cos(x f64) f64:
  if x-x!=0: return nan()
  if x==0: return 1
+ ax=abs_f(x)
+ q=0; r=0.0
+ if ax<1048576:
+  t=x*0.63661977236758134308
+  k=(t+(if t>=0: 0.5 else: -0.5)) as int
+  kf=k as f64; q=(k as uint)&3
+  r=((x-kf*_PIO2_1)-kf*_PIO2_2)-kf*_PIO2_3
+ else { q,r=_trig_red_big(x,ax) }
+ if (q&1)==0 { v=_cos_k(r); if q==0: v else: -v }
+ else { v=_sin_k(r); if q==3: v else: -v }
+
+/// Tangent `tan(x)` with IEEE-754 edge cases (`±0.0`, `±Inf`/`NaN` -> `NaN`) and Payne-Hanek reduction.
+tan(x f64) f64:
+ if x-x!=0: return nan()
+ if x==0: return x
  q,r=_trig_red(x)
- if q==0: _cos_k(r) elif q==1: -_sin_k(r) elif q==2: -_cos_k(r) else: _sin_k(r)
+ s=_sin_k(r); c=_cos_k(r)
+ if (q&1)==0: s/c else: -c/s
+
+/// Overflow- and underflow-safe Euclidean distance `sqrt(x^2 + y^2)` (IEEE-754: `hypot(±Inf, NaN) == +Inf`).
+hypot(x,y f64) f64:
+ if is_inf(x)||is_inf(y): return inf()
+ if is_nan(x)||is_nan(y): return nan()
+ ax=abs_f(x); ay=abs_f(y)
+ hi=if ax>ay: ax else: ay; lo=if ax>ay: ay else: ax
+ if hi==0: return 0
+ r=lo/hi; hi*sqrt(1+r*r)
 
 atan(x f64) f64:
  if x!=x||x==0: return x
@@ -430,8 +463,23 @@ test "math IEEE-754 edge cases and transcendentals":
  b=f64_bits(pow(0.9696969696969697,23016.903914681236))
  assert(0x0b5f_81df_fe60_3750<=a<=0x0b5f_81df_fe60_3752)
  assert(0x0012_2fd2_90eb_9fa1<=b<=0x0012_2fd2_90eb_9fa3)
- // sin, cos, atan, atan2 including 1e300 and signed zero.
- assert(f64_bits(sin(nz))==_SIGN&&sin(0)==0&&cos(0)==1&&cos(nz)==1&&is_nan(sin(pi))&&is_nan(cos(ni)))
+ // sin, cos, tan, hypot, atan, atan2 including DBL_MAX, subnormals, NaN, +-Inf, and signed zero.
+ assert(f64_bits(sin(nz))==_SIGN&&sin(0)==0&&cos(0)==1&&cos(nz)==1&&is_nan(sin(pi))&&is_nan(cos(ni))&&is_nan(sin(qn))&&is_nan(cos(qn)))
  assert(abs_f(sin(PI*0.5)-1)<1e-15&&abs_f(cos(PI)+1)<1e-15&&abs_f(sin(1e300)+0.8178819121159085)<1e-15&&abs_f(cos(1e300)+0.5753861119575491)<1e-15)
- assert(f64_bits(atan(nz))==_SIGN&&abs_f(atan(1)-PI*0.25)<1e-15&&abs_f(atan(pi)-PI*0.5)<1e-15)
+ assert(abs_f(sin(max)-4.961954789184062e-3)<1e-15&&abs_f(cos(max)+0.9999876894265599)<1e-15&&sin(sub)==sub&&sin(-sub)==-sub&&cos(sub)==1)
+ assert(f64_bits(tan(nz))==_SIGN&&tan(0)==0&&is_nan(tan(pi))&&is_nan(tan(ni))&&is_nan(tan(qn)))
+ assert(abs_f(tan(PI*0.25)-1)<1e-15&&abs_f(tan(1)-1.557407724654902)<1e-14&&abs_f(tan(-1)+1.557407724654902)<1e-14&&abs_f(tan(1e300)-1.4214488238747242)<1e-14)
+ assert(hypot(pi,qn)==pi&&hypot(qn,ni)==pi&&hypot(ni,pi)==pi&&is_nan(hypot(qn,1))&&is_nan(hypot(1,qn)))
+ assert(f64_bits(hypot(nz,nz))==0&&hypot(-3,4)==5&&hypot(max,0)==max&&hypot(1.5e308,1.5e308)==pi)
+ assert(abs_f(hypot(1e308,1e308)-1.4142135623730951e308)<1e294&&abs_f(hypot(1e-320,1e-320)-1.4140158783976476e-320)<1e-322&&hypot(3*sub,4*sub)==5*sub)
+ assert(f64_bits(atan(nz))==_SIGN&&abs_f(atan(1)-PI*0.25)<1e-15&&abs_f(atan(pi)-PI*0.5)<1e-15&&is_nan(atan(qn)))
  assert(f64_bits(atan2(nz,0))==_SIGN&&abs_f(atan2(nz,nz)+PI)<1e-15&&abs_f(atan2(0,nz)-PI)<1e-15&&abs_f(atan2(1e300,1e300)-PI*0.25)<1e-15&&abs_f(atan2(1e-300,-1e-300)-PI*0.75)<1e-15&&abs_f(atan2(pi,-pi)-PI*0.75)<1e-15)
+ assert(is_nan(atan2(qn,1))&&is_nan(atan2(1,qn))&&abs_f(atan2(1,0)-PI*0.5)<1e-15&&abs_f(atan2(-1,nz)+PI*0.5)<1e-15&&abs_f(atan2(sub,sub)-PI*0.25)<1e-15&&abs_f(atan2(max,max)-PI*0.25)<1e-15)
+ // Additional adversarial IEEE-754 edge cases across sqrt, exp, ln, pow, clamp_f, copysign, rounding.
+ submax=f64_from_bits((1<<52)-1); dmin=f64_from_bits(1<<52); snan=f64_from_bits(_EXP|1)
+ assert(is_nan(snan)&&is_nan(sqrt(ni))&&is_nan(sqrt(-sub))&&abs_f(sqrt(max)-1.3407807929942596e154)<1e139&&abs_f(sqrt(submax)-1.4916681462400412e-154)<1e-168)
+ assert(exp(nz)==1&&exp(pi)==pi&&exp(ni)==0&&exp(sub)==1&&is_nan(ln(ni))&&is_nan(ln(qn))&&abs_f(ln(max)-709.782712893384)<1e-12&&abs_f(ln(dmin)+708.3964185322641)<1e-12&&abs_f(ln(submax)+708.3964185322641)<1e-12)
+ assert(pow(nz,ni)==pi&&f64_bits(pow(nz,pi))==0&&pow(ni,3)==ni&&pow(ni,2)==pi&&f64_bits(pow(ni,-2))==0&&pow(ni,pi)==pi&&pow(ni,ni)==0)
+ assert(is_nan(pow(-1,qn))&&pow(qn,nz)==1&&f64_bits(pow(-2,-1075))==_SIGN&&pow(0.1,1e308)==0&&pow(0.1,-1e308)==pi)
+ assert(f64_bits(clamp_f(nz,0,1))==0&&f64_bits(clamp_f(0,-1,nz))==_SIGN&&clamp_f(pi,-1,1)==1&&clamp_f(ni,-1,1)==-1)
+ assert(f64_bits(copysign(1,nz))==f64_bits(-1)&&f64_bits(copysign(-1,0))==f64_bits(1)&&(f64_bits(copysign(qn,-1))&_SIGN)!=0&&is_nan(floor(qn))&&is_nan(ceil(qn))&&is_nan(round(qn))&&round(pi)==pi&&round(ni)==ni&&f64_bits(round(-0.49999999999999994))==_SIGN)

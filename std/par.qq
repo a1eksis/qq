@@ -170,7 +170,8 @@ reduce<C>(p *sync.Pool,n uint,ctx C,chunk_fn fn(uint,uint,const *C) uint,comb fn
  trust { jb=RedJob<C>{q=n/chunks r=n%chunks =ctx f=chunk_fn slots=&slots[0]}; sl=RangeSlot{w=&jb}; sync.par_for(p,chunks,_run_rwork,(&sl) as uint) }
  acc=init; for c..chunks { acc=comb(acc,slots[c].v) }; acc
 
-struct JoinBox<A,R>: rc,state,waiter sync.Atomic, pool *sync.Pool, f fn(A) R, arg A, res R, slot WorkSlot
+// After publication the caller may move the handle. Notify through the stable worker state.
+struct JoinBox<A,R>: rc,state,waiter sync.Atomic, pool *sync.PoolState, f fn(A) R, arg A, res R, slot WorkSlot
 
 JoinBox<A,R>.exec() uses alloc mem sync:
  if state.cas(0,1)==0:
@@ -184,7 +185,7 @@ join2<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *R1,r2 *R2) u
  if p.is_closing() { *r1=f1(a1); *r2=f2(a2); return }
  trust:
   jb=alloc(JoinBox<A,R1>.size) as *JoinBox<A,R1>
-  jb.rc=sync.atomic(2); jb.state=sync.atomic(0); jb.waiter=sync.atomic(0); jb.pool=p; jb.f=f1; jb.arg=a1; jb.slot.w=jb
+  jb.rc=sync.atomic(2); jb.state=sync.atomic(0); jb.waiter=sync.atomic(0); jb.pool=p.state; jb.f=f1; jb.arg=a1; jb.slot.w=jb
   p.try_submit(_run_work,(&jb.slot) as uint) else { a A; memcpy(&a,&jb.arg,A.size); memzero(&jb.arg,A.size); free(jb); *r1=f1(a); *r2=f2(a2); return }
   *r2=f2(a2)
   if jb.state.cas(0,1)==0 { a A; memcpy(&a,&jb.arg,A.size); memzero(&jb.arg,A.size); *r1=f1(a) }
@@ -221,9 +222,9 @@ test "par go, Scope, Locked, Shared, SharedLock, OneShot, map, reduce, join2":
  os=oneshot<uint>(); rt=go_void(_rpc_srv,RpcReq{x=14 reply=os.clone()})?
  assert((os.recv()??0)==43); _=rt.join()
  p=sync.pool_new(4)?; src uint[16]; dst uint[16]; for i..16: src[i]=i+1
- map(p,src[..],dst[..],|x| x*x); assert(dst[0]==1&&dst[15]==256)
- tot=reduce(p,100,SumCtx{scale=2},|lo,hi,c| { s=0; for i in lo..hi { s+=(i+1)*c.scale }; s },|a,b| a+b,0)
- r1,r2=join(p,|x| x*x,9,|y| y*y,11); assert(tot==10100&&r1==81&&r2==121)
+ map(&p,src[..],dst[..],|x| x*x); assert(dst[0]==1&&dst[15]==256)
+ tot=reduce(&p,100,SumCtx{scale=2},|lo,hi,c| { s=0; for i in lo..hi { s+=(i+1)*c.scale }; s },|a,b| a+b,0)
+ r1,r2=join(&p,|x| x*x,9,|y| y*y,11); assert(tot==10100&&r1==81&&r2==121)
 
 struct FibArg: p_raw,n uint
 _pfib(a FibArg) uint uses alloc sync:
@@ -235,8 +236,8 @@ _drop_os(os OneShot<uint>) uses alloc io sync { sleep_ns(2_000_000) }
 _drop_os_now(os OneShot<uint>) uses alloc sync {}
 
 test "par recursive join2, OneShot close wakeup, chunk overflow":
- p1=sync.pool_new(1)?; assert(_pfib(FibArg{p_raw=p1 as uint n=12})==144); p1.wait()
- p2=sync.pool_new(2)?; assert(_pfib(FibArg{p_raw=p2 as uint n=12})==144); p2.wait()
+ p1=sync.pool_new(1)?; assert(_pfib(FibArg{p_raw=(&p1) as uint n=12})==144); p1.wait()
+ p2=sync.pool_new(2)?; assert(_pfib(FibArg{p_raw=(&p2) as uint n=12})==144); p2.wait()
  os1=oneshot<uint>(); t1=go_void(_drop_os,os1.clone())?
  if _=os1.recv(): assert(false)
  _=t1.join()
@@ -250,10 +251,20 @@ test "par recursive join2, OneShot close wakeup, chunk overflow":
   prev=0
   for c..64 { lo,hi=_chunk_bounds(big,64,c); assert(lo==prev&&hi>lo); prev=hi }
   assert(prev==big)
- assert(reduce(p2,1<<62,SumCtx{scale=1},|lo,hi,_c| hi-lo,|a,b| a+b,0)==(1<<62))
+ assert(reduce(&p2,1<<62,SumCtx{scale=1},|lo,hi,_c| hi-lo,|a,b| a+b,0)==(1<<62))
 
 _release_share(v Shared<uint>) uses alloc sync {}
 _echo_share(v Shared<uint>) Shared<uint>: v
+
+test "par moving a pool keeps queued jobs alive until scope exit":
+ gate=oneshot<uint>(); done=oneshot<uint>()
+ if true:
+  p=sync.pool_new(1)?
+  assert(pool_submit(&p,|g OneShot<uint>| { _=g.recv() },gate.clone()))
+  assert(pool_submit(&p,_rpc_srv,RpcReq{x=3 reply=done.clone()}))
+  moved=p; assert(moved.size()==1)
+  gate.cancel()
+ assert((done.try_recv()??0)==10)
 
 test "par closes discarded owners once":
  s=shared(9); a=shared(1); b=shared(2); c=shared(3)
@@ -274,11 +285,11 @@ test "par closes discarded owners once":
   assert(!os.send(s.clone())&&s.strong_count()==1)
  if true { _f=go(_echo_share,s.clone())? }
  assert(s.strong_count()==1)
- p=sync.pool_new(1)?; assert(pool_submit(p,_release_share,s.clone())); p.wait(); assert(s.strong_count()==1)
- if true { _j=join(p,_echo_share,s.clone(),_echo_share,a.clone()) }
- gate=oneshot<uint>(); assert(pool_submit(p,|g OneShot<uint>| { _=g.recv() },gate.clone()))
- if true { _w=join(p,_echo_share,s.clone(),_echo_share,a.clone()) }
+ p=sync.pool_new(1)?; assert(pool_submit(&p,_release_share,s.clone())); p.wait(); assert(s.strong_count()==1)
+ if true { _j=join(&p,_echo_share,s.clone(),_echo_share,a.clone()) }
+ gate=oneshot<uint>(); assert(pool_submit(&p,|g OneShot<uint>| { _=g.recv() },gate.clone()))
+ if true { _w=join(&p,_echo_share,s.clone(),_echo_share,a.clone()) }
  gate.cancel(); p.wait(); assert(s.strong_count()==1&&a.strong_count()==1)
- p.jobs.shutdown(); assert(!pool_submit(p,_release_share,s.clone())&&s.strong_count()==1)
- if true { _k=join(p,_echo_share,s.clone(),_echo_share,a.clone()) }
+ trust { p.state.jobs.shutdown() }; assert(!pool_submit(&p,_release_share,s.clone())&&s.strong_count()==1)
+ if true { _k=join(&p,_echo_share,s.clone(),_echo_share,a.clone()) }
  assert(s.strong_count()==1&&a.strong_count()==1)

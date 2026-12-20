@@ -207,22 +207,22 @@ alloc_tmp(g *RGen, sz, al uint) uint:
  off
 
 alloc_tmp_ty(g *RGen, ty uint) uint: alloc_tmp(g, g.sm.ty_size(ty), g.sm.ty_align(ty))
-fp_addr(g *RGen, rd, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.add_imm(rd, FP, (0 as int) - (off as int)) }
-ld64_fp(g *RGen, rd, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.load(rd, FP, (0 as int) - (off as int), 8, false) }
-st64_fp(g *RGen, rs, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.store(rs, FP, (0 as int) - (off as int), 8) }
+fp_addr(g *RGen, rd, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.add_imm(rd, FP, 0 - (off as int)) }
+ld64_fp(g *RGen, rd, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.load(rd, FP, 0 - (off as int), 8, false) }
+st64_fp(g *RGen, rs, off uint) uses alloc { if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.store(rs, FP, 0 - (off as int), 8) }
 add_const(g *RGen, rd, rn, off uint) uses alloc: g.a.add_imm(rd, rn, off as int)
-ld_scalar(g *RGen, rd, addr, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { g.a.li(rd, 0); return }; g.a.load(rd, addr, 0 as int, sz, g.sm.is_signed(ty)) }
-st_scalar(g *RGen, rs, addr, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz != 0: g.a.store(rs, addr, 0 as int, sz) }
-ld_fp_scalar(g *RGen, rd, off, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { g.a.li(rd, 0); return }; if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.load(rd, FP, (0 as int) - (off as int), sz, g.sm.is_signed(ty)) }
-st_fp_scalar(g *RGen, rs, off, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0: return; if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.store(rs, FP, (0 as int) - (off as int), sz) }
+ld_scalar(g *RGen, rd, addr, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { g.a.li(rd, 0); return }; g.a.load(rd, addr, 0, sz, g.sm.is_signed(ty)) }
+st_scalar(g *RGen, rs, addr, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz != 0: g.a.store(rs, addr, 0, sz) }
+ld_fp_scalar(g *RGen, rd, off, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { g.a.li(rd, 0); return }; if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.load(rd, FP, 0 - (off as int), sz, g.sm.is_signed(ty)) }
+st_fp_scalar(g *RGen, rs, off, ty uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0: return; if off > _MAX_FRAME { set_err(g, "riscv64 frame offset overflow"); return }; g.a.store(rs, FP, 0 - (off as int), sz) }
 
 norm_reg(g *RGen, rd, ty uint) uses alloc:
  t = g.sm.tys[ty]
  if t.kind == K_BOOL { g.a.snez(rd, rd); return }
  if t.kind == K_INT:
-  if t.a == 8 { if t.flag { g.a.slli(rd, rd, 56); g.a.srai(rd, rd, 56) } else { g.a.andi(rd, rd, 0xff as int) }; return }
+  if t.a == 8 { if t.flag { g.a.slli(rd, rd, 56); g.a.srai(rd, rd, 56) } else { g.a.andi(rd, rd, 0xff) }; return }
   if t.a == 16 { g.a.slli(rd, rd, 48); if t.flag: g.a.srai(rd, rd, 48) else: g.a.srli(rd, rd, 48); return }
-  if t.a == 32 { if t.flag { g.a.addiw(rd, rd, 0 as int) } else { g.a.slli(rd, rd, 32); g.a.srli(rd, rd, 32) }; return }
+  if t.a == 32 { if t.flag { g.a.addiw(rd, rd, 0) } else { g.a.slli(rd, rd, 32); g.a.srli(rd, rd, 32) }; return }
 
 ld_loc(g *RGen, rd, lid, ty uint) uses alloc: ld_fp_scalar(g, rd, g.loc_off[lid], ty)
 st_loc(g *RGen, rs, lid, ty uint) uses alloc: st_fp_scalar(g, rs, g.loc_off[lid], ty)
@@ -277,9 +277,9 @@ intern_ro(g *RGen, s str) uint uses alloc mem:
  off = g.ro.len; g.ro.push(s); g.ro.push_byte(0); g.ro_map.set(s, off); off
 
 emit_epilog(g *RGen) uses alloc:
- g.a.ld(RA, FP, -8 as int)
+ g.a.ld(RA, FP, -8)
  g.a.mv(T6, FP)
- g.a.ld(FP, T6, -16 as int)
+ g.a.ld(FP, T6, -16)
  g.a.mv(SP, T6)
  g.a.ret()
 
@@ -292,7 +292,7 @@ _patch_frame(g *RGen, p uint):
  if g.tmax > _MAX_FRAME { set_err(g, "riscv64 stack frame too large"); return }
  tot = pool.align_u(if g.tmax < 16: 16 else: g.tmax, 16)
  if tot <= 2032:
-  g.a.words[p] = enc_i(0x13, SP, 0, SP, (0 as int) - (tot as int)) as word
+  g.a.words[p] = enc_i(0x13, SP, 0, SP, 0 - (tot as int)) as word
   g.a.words[p + 1] = enc_s(0x23, 3, SP, RA, (tot - 8) as int) as word
   g.a.words[p + 2] = enc_s(0x23, 3, SP, FP, (tot - 16) as int) as word
   g.a.words[p + 3] = enc_i(0x13, FP, 0, SP, tot as int) as word
@@ -304,9 +304,9 @@ _patch_frame(g *RGen, p uint):
   g.a.words[p + 1] = enc_i(0x1b, T6, 0, T6, lo) as word
   g.a.words[p + 2] = enc_r(0x33, SP, 0, SP, T6, 0x20) as word
   g.a.words[p + 3] = enc_r(0x33, T6, 0, SP, T6, 0x00) as word
-  g.a.words[p + 4] = enc_s(0x23, 3, T6, RA, -8 as int) as word
-  g.a.words[p + 5] = enc_s(0x23, 3, T6, FP, -16 as int) as word
-  g.a.words[p + 6] = enc_i(0x13, FP, 0, T6, 0 as int) as word
+  g.a.words[p + 4] = enc_s(0x23, 3, T6, RA, -8) as word
+  g.a.words[p + 5] = enc_s(0x23, 3, T6, FP, -16) as word
+  g.a.words[p + 6] = enc_i(0x13, FP, 0, T6, 0) as word
 
 // --- Function, init, and main emission ---
 _emit_fn(g *RGen, fid uint) uses alloc mem:
@@ -399,15 +399,15 @@ _emit_init(g *RGen, glive *Vec<bool>) uses alloc mem:
 
 _emit_main(g *RGen, entry uint, is_test bool) uint uses alloc:
  pos = g.a.pos()
- g.a.addi(SP, SP, -32 as int)
- g.a.sd(RA, SP, 24 as int); g.a.sd(FP, SP, 16 as int); g.a.sd(S1, SP, 8 as int)
- g.a.addi(FP, SP, 32 as int)
+ g.a.addi(SP, SP, -32)
+ g.a.sd(RA, SP, 24); g.a.sd(FP, SP, 16); g.a.sd(S1, SP, 8)
+ g.a.addi(FP, SP, 32)
  if !is_test:
   g.a.call_pos(g.init_pos)
   ef = g.sm.fns[entry]
   if !is_scalar(g.sm, ef.ret) && ef.ret != T_VOID:
    rsz = pool.align_u(g.sm.ty_size(ef.ret), 16)
-   if rsz > 0: g.a.add_imm(SP, SP, (0 as int) - (rsz as int))
+   if rsz > 0: g.a.add_imm(SP, SP, 0 - (rsz as int))
    g.a.mv(A0, SP)
   call_fn(g, entry)
   j_err = NO
@@ -415,17 +415,17 @@ _emit_main(g *RGen, entry uint, is_test bool) uint uses alloc:
    g.a.slli(A1, A1, 32); g.a.srli(A1, A1, 32)
    j_ok = g.a.b_fwd(BR_EQ, A1, ZERO)
    g.a.li(A0, 1); j_err = g.a.j_fwd(); g.a.patch_j_here(j_ok)
-  if g.sm.is_int(ef.ret): g.a.andi(A0, A0, 0xff as int) else: g.a.li(A0, 0)
+  if g.sm.is_int(ef.ret): g.a.andi(A0, A0, 0xff) else: g.a.li(A0, 0)
   if j_err != NO: g.a.patch_j_here(j_err)
  else:
-  g.a.li(S1, (-1 as int) as uint)
+  g.a.li(S1, -1 as uint)
   call_rt(g, RT_ARGS_LEN); g.a.li(T0, 2); j_all = g.a.b_fwd(BR_LTU, A0, T0)
   g.a.li(A0, 1); call_rt(g, RT_ARG)
   g.a.li(S1, 0); g.a.li(T0, 0); g.a.li(T3, 10)
   lp = g.a.pos()
   j_pe = g.a.b_fwd(BR_GEU, T0, A1)
-  g.a.add(T1, A0, T0); g.a.lbu(T2, T1, 0 as int); g.a.addi(T2, T2, -48 as int)
-  g.a.mul(S1, S1, T3); g.a.add(S1, S1, T2); g.a.addi(T0, T0, 1 as int); g.a.j_pos(lp)
+  g.a.add(T1, A0, T0); g.a.lbu(T2, T1, 0); g.a.addi(T2, T2, -48)
+  g.a.mul(S1, S1, T3); g.a.add(S1, S1, T2); g.a.addi(T0, T0, 1); g.a.j_pos(lp)
   g.a.patch_j_here(j_pe); g.a.patch_j_here(j_all)
   use dones = vec.new<uint>(); ti = 0
   for fi..g.sm.fns.len:
@@ -440,9 +440,9 @@ _emit_main(g *RGen, entry uint, is_test bool) uint uses alloc:
   j_z = g.a.b_fwd(BR_LT, S1, ZERO); g.a.li(A0, 3); dones.push(g.a.j_fwd())
   g.a.patch_j_here(j_z); g.a.li(A0, 0)
   for i..dones.len: g.a.patch_j_here(dones[i])
- g.a.addi(SP, FP, -32 as int)
- g.a.ld(S1, SP, 8 as int); g.a.ld(FP, SP, 16 as int); g.a.ld(RA, SP, 24 as int)
- g.a.addi(SP, SP, 32 as int); g.a.ret()
+ g.a.addi(SP, FP, -32)
+ g.a.ld(S1, SP, 8); g.a.ld(FP, SP, 16); g.a.ld(RA, SP, 24)
+ g.a.addi(SP, SP, 32); g.a.ret()
  pos
 
 // --- Drop-flag & cleanup helpers ---

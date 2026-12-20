@@ -25,6 +25,12 @@ index_conflict(sc *SCtx,v,field uint) bool:
 // The pointer copied by a loop can update its pointee without writing the incoming slice.
 struct IterRoot: root, copy uint
 
+copied_ptr(sm *Sema, ty uint) bool:
+ if ty == NO || !sm.is_ptr(ty): return false
+ base = ty
+ while base != NO && sm.is_ptr(base): base = sm.tys[base].a
+ base != NO && (sm.tys[base].kind in K_INT, K_FLOAT, K_BOOL)
+
 reserve_iter(sc *SCtx,roots const *Vec<uint>,ty uint) uses alloc:
  sm=sc.sm; base=ty
  while base!=NO && sm.is_ptr(base): base=sm.tys[base].a
@@ -85,3 +91,126 @@ sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
  if a.rk!=RK_LOCAL || b.rk!=RK_LOCAL || a.ty==NO || b.ty==NO || !sm.is_ptr(a.ty) || !sm.is_ptr(b.ty): return false
  // Distinct inline addresses need not imply distinct stored pointers.
  safety_field.separate_storage(st,a.r1,b.r1,false) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[a.ty].a) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[b.ty].a)
+
+_has_const_view(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
+ if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return false
+ seen.push(ty); t = sm.tys[ty]; k = t.kind
+ if k == K_STR || (k == K_PTR && t.flag): return true
+ if k == K_OPT || k == K_ARRAY: return _has_const_view(sm, t.a, seen)
+ if k == K_STRUCT:
+  si = sm.structs[t.a]
+  for i..si.f_n { if _has_const_view(sm, sm.sfields[si.f_s + i].ty, seen) { return true } }
+  return false
+ if k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if _has_const_view(sm, sm.vfields[vi.f_s + j].ty, seen) { return true } } }
+ false
+
+note_const_view(sc *SCtx, vid, ty uint) uses alloc:
+ if vid >= sc.const_views.len || ty == NO || ty == T_ERR || sc.const_views[vid] != 0: return
+ t = sc.sm.tys[ty]; k = t.kind
+ if k == K_STR || (k == K_PTR && t.flag) { sc.const_views[vid] = 1; return }
+ if k != K_OPT && k != K_ARRAY && k != K_STRUCT && k != K_ENUM: return
+ use seen = vec.new<uint>()
+ if _has_const_view(sc.sm, ty, &seen): sc.const_views[vid] = 1
+
+has_glob_alias(st *State, v uint) bool:
+ if st.glob_alias.len == 0 || v >= st.flags.len || (st.flags[v] & FL_EDGED) == 0: return false
+ for i..st.glob_alias.len { if st.glob_alias[i].src == v: return true }
+ false
+
+_has_borrow(st *State, src, own uint) bool:
+ for i..st.borrows.len { if st.borrows[i].src == src && st.borrows[i].own == own: return true }
+ false
+
+_direct_borrow_targets(st *State, cand *Vec<uint>, out *Vec<uint>) uses alloc:
+ for i..cand.len:
+  o = cand[i]
+  if (o & SLICE_PARAM) != 0: continue
+  shad = false
+  for j..cand.len:
+   u = cand[j]
+   if u != o && (u & SLICE_PARAM) == 0 && _has_borrow(st, u, o) && !_has_borrow(st, o, u) { shad = true; break }
+  if !shad: safety_util.push_u_uniq(out, o)
+
+indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str uses alloc:
+ sm = sc.sm; ctx = sm.ctx; use steps = vec.new<byte>(); cur = target
+ while cur != NO && cur < ctx.exprs.len:
+  ex = &ctx.exprs[cur]; k = ex.kind
+  if k == EK_DEREF { steps.push(1); cur = ex.a }
+  elif k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { steps.push(1) }; cur = ex.a }
+  elif k == EK_INDEX:
+   bt = sm.einfo[ex.a].ty
+   if bt != NO && sm.is_ptr(bt) { steps.push(1); cur = ex.a }
+   elif bt != NO && (sm.tys[bt].kind in K_SLICE, K_BYTES) { steps.push(2); cur = safety_alias.store_base(ctx, ex.a) }
+   else: cur = ex.a
+  elif k == EK_SLICE { steps.push(2); cur = ex.a }
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_ADDROF || k == EK_TRY: cur = ex.a
+  else: break
+ if steps.len == 0: return ""
+ steps.reverse()
+ use cur_vids = vec.new<uint>(); esc = ""; si = 0
+ rv = local_root_vid(sm, cur)
+ if rv != NO: cur_vids.push(rv)
+ else:
+  use ow = safety_borrow.expr_owners(sc, cur, st)
+  _direct_borrow_targets(st, &ow.b, &cur_vids); si = 1
+  if cur_vids.len == 0:
+   if safety_borrow.is_param_alias_expr(sc, st, cur): esc = "dereferenced parameter"
+   use gs = vec.new<uint>(); expr_globals(sc, cur, st, &gs)
+   if gs.len > 0: esc = "global variable"
+ for step_i in si..steps.len:
+  st_k = steps[step_i]; use next = vec.new<uint>()
+  for v in cur_vids:
+   has_loc = false
+   for bi..st.borrows.len:
+    if st.borrows[bi].src == v:
+     o = st.borrows[bi].own; safety_util.push_u_uniq(&next, o)
+     if (o & SLICE_PARAM) == 0: has_loc = true
+   if !has_loc:
+    if has_glob_alias(st, v): esc = "global variable"
+    elif (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0): esc = "dereferenced parameter"
+    elif st_k == 2: safety_util.push_u_uniq(&next, v)
+  cur_vids.clear(); _direct_borrow_targets(st, &next, &cur_vids)
+ for v in cur_vids: safety_util.push_u_uniq(out, v)
+ esc
+
+store_indirect_owners(sc *SCtx, st *State, target, dst uint, own *OwnPair) uses alloc:
+ if own.b.len == 0 && own.a.len == 0: return
+ use tgts = vec.new<uint>(); _ = indirect_store_targets(sc, st, target, &tgts)
+ for v in tgts:
+  if v == dst || safety_util.has_u(&own.b, v) || safety_util.has_u(&own.a, v): continue
+  state_add_owners(st, v, own)
+
+taint_assign_escape(sc *SCtx, st *State, target, val uint) uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx; is_e = safety_util.is_escape_expr_ty(sm, target)
+ if is_e:
+  kd = safety_borrow.escape_store_target(sc, st, target, false)
+  if kd.len > 0:
+   vx = &ctx.exprs[val]; vf = vx.file; vl = vx.line; vc = vx.col
+   msg = trust { pool.join3(&ctx.sp, "cannot store reference to local stack variable into ", kd, " (dangling pointer)") }
+   emit_e122(sc, vf, vl, vc, msg); return
+ rt = local_root_vid(sm, target)
+ if rt != NO && rt < st.flags.len: st.flags[rt] |= FL_ALIAS
+ if !is_e: return
+ use tgts = vec.new<uint>(); esc = indirect_store_targets(sc, st, target, &tgts)
+ if tgts.len == 0 && esc.len > 0:
+  vx = &ctx.exprs[val]; vf = vx.file; vl = vx.line; vc = vx.col
+  msg = trust { pool.join3(&ctx.sp, "cannot store reference to local stack variable into ", esc, " (dangling pointer)") }
+  emit_e122(sc, vf, vl, vc, msg); return
+ for v in tgts { if v < st.flags.len: st.flags[v] |= FL_ALIAS }
+
+taint_local_targets(sc *SCtx, st *State, target uint) uses alloc:
+ sm = sc.sm; r = local_root_vid(sm, target)
+ if r != NO:
+  if r < st.flags.len: st.flags[r] |= FL_ALIAS
+  tt = sm.einfo[target].ty
+  if tt != NO && (sm.tys[tt].kind in K_PTR, K_SLICE, K_BYTES):
+   use bs = vec.new<uint>(); use tgts = vec.new<uint>()
+   for bi..st.borrows.len { if st.borrows[bi].src == r: safety_util.push_u_uniq(&bs, st.borrows[bi].own) }
+   _direct_borrow_targets(st, &bs, &tgts)
+   for v in tgts { if v < st.flags.len: st.flags[v] |= FL_ALIAS }
+  return
+ use tgts = vec.new<uint>(); _ = indirect_store_targets(sc, st, target, &tgts)
+ for v in tgts { if v < st.flags.len: st.flags[v] |= FL_ALIAS }

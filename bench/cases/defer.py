@@ -183,6 +183,74 @@ f3(c bool) uses alloc:
         selfhost_strict=True,
     ),
     Case(
+        "defer_pointer_rebind", "temporal", "check", "err:E123",
+        """import std/str
+before() uses alloc:
+ a=str.buf_new()
+ b=str.buf_new()
+ p=&a
+ defer p.close()
+ p=&b
+after() uses alloc:
+ a=str.buf_new()
+ q=&a
+ defer q.close()
+ b=str.buf_new()
+ q=&b
+explicit() uses alloc:
+ a=str.buf_new()
+ b=str.buf_new()
+ r=&a
+ defer (*r).close()
+ r=&b
+""",
+        must_contain=("cannot reassign 'p'", "cannot reassign 'q'", "cannot reassign 'r'"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "defer_pointer_scope", "temporal", "check", "pass",
+        """struct Item: n uint
+Item.close(): n=0
+struct Row: item Item
+branch(flag bool):
+ for i..3:
+  a=Item{i}
+  b=Item{0}
+  p=&a
+  q=p
+  if flag:
+   defer q.close()
+   if i==0: continue
+   (*q).n+=1
+   p=&b
+  q=&b
+  q.n=i
+nested():
+ a=Row{Item{1}}
+ b=Row{Item{2}}
+ p=&a.item
+ if true:
+  defer (*p).close()
+  p.n=3
+ a.item=Item{4}
+ p=&b.item
+ p.n=5
+ordinary():
+ a=Item{1}
+ b=Item{2}
+ p=&a
+ defer _=p.n
+ p=&b
+shadow():
+ a=Item{1}
+ b=Item{2}
+ p=&a
+ defer p.close()
+ p *Item=&b
+ defer p.close()
+""", selfhost_strict=True,
+    ),
+    Case(
         "a5_c3_defer_ret_tail_err", "temporal", "check", "err:E130",
         "import std/vec\nbad(v *vec.Vec<uint>) []uint uses alloc:\n s = v.as_slice()\n defer: v.close()\n s\n",
         selfhost_strict=True,

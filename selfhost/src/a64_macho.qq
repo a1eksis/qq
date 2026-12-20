@@ -126,7 +126,7 @@ _put_at(base uint, end *uint, off uint, src const *byte, n uint):
 build_macho(l *MachoLayout, code_p const *byte, code_len uint, ro const *Buf, imps *Vec<str>, data_sz, entry_off uint) Buf uses alloc mem:
  // 1. 12-byte ARM64 GOT stubs
  stubs = str.buf_with_cap(imps.len * 12)
- mask = ~(0xfff as uint)
+ mask = ~0xfff
  for i..imps.len:
   svm = TEXT_VMADDR + l.stubs_off + i * 12
   gvm = TEXT_VMADDR + l.dc_off + i * 8
@@ -269,13 +269,13 @@ _icf_eq(wp const *word, fxp const *Fixup, trp const *uint, canon const *uint, f1
 
 _flush_traps(words *Vec<word>, fixups *Vec<Fixup>, traps *Vec<uint>, ov *bool, has_trap *bool) uses alloc mem:
  if traps.len == 0: return
- *has_trap = true; done = 0 as uint; tn = traps.len
+ *has_trap = true; done = 0; tn = traps.len
  for i..tn:
-  code = (traps[i] >> 10) & 63; bit = (1 as uint) << code
+  code = (traps[i] >> 10) & 63; bit = 1 << code
   if (done & bit) != 0: continue
   done |= bit; pos = words.len
   if words.len + 2 > words.cap: words.reserve(2)
-  trust { words.ptr[pos] = (0xd2800000 | ((code & 0xffff) << 5)) as word; words.ptr[pos + 1] = 0xd503201f as word; words.len = pos + 2 }
+  trust { words.ptr[pos] = (0xd2800000 | ((code & 0xffff) << 5)) as word; words.ptr[pos + 1] = 0xd503201f; words.len = pos + 2 }
   fixups.push(Fixup{kind=FX_TRAP idx=pos + 1 a=0 b=0 tail=false})
   for j in i..tn:
    w = traps[j]
@@ -289,26 +289,26 @@ _flush_traps(words *Vec<word>, fixups *Vec<Fixup>, traps *Vec<uint>, ov *bool, h
 
 _icf_fold(wp const *word, fxp const *Fixup, trp const *uint, fpp, fep, fxsp, fxep, trsp, trep const *uint, cp *uint, nf, fx_tot uint) uses alloc mem:
  use pinned = vec.with_cap<byte>(nf); use base_h = vec.with_cap<uint>(nf)
- n_live = 0 as uint
- for fid..nf { pinned.push(0 as byte); base_h.push(0); trust { cp[fid] = fid } }
+ n_live = 0
+ for fid..nf { pinned.push(0); base_h.push(0); trust { cp[fid] = fid } }
  bhp = base_h.ptr; pinp = pinned.ptr
  trust:
   for fi..fx_tot:
    fx = fxp[fi]
-   if fx.kind == FX_FNADDR && fx.a < nf: pinp[fx.a] = 1 as byte
+   if fx.kind == FX_FNADDR && fx.a < nf: pinp[fx.a] = 1
   for fid..nf:
    s0 = fpp[fid]; e0 = fep[fid]
    if e0 <= s0: continue
    n_live++; wlen = e0 - s0; fxn = fxep[fid] - fxsp[fid]; trn = trep[fid] - trsp[fid]
    h = _icf_mix(0xcbf29ce484222325, (wlen << 32) ^ (fxn << 16) ^ trn)
-   k = 0 as uint
+   k = 0
    while k + 1 < wlen { h = (h ^ ((wp[s0 + k] as uint) | ((wp[s0 + k + 1] as uint) << 32))) * 0x9e3779b97f4a7c15; k += 2 }
    if k < wlen { h = (h ^ (wp[s0 + k] as uint)) * 0x9e3779b97f4a7c15 }
    ts = trsp[fid]
    for k..trn { tw = trp[ts + k]; h = _icf_mix(h, (((tw >> 16) - s0) << 16) | (tw & 0xffff)) }
    bhp[fid] = h
  if n_live < 2: return
- hcap = 64 as uint
+ hcap = 64
  while hcap < n_live * 3: hcap <<= 1
  hmask = hcap - 1
  use ht = vec.with_cap<uint>(hcap); use hth = vec.with_cap<uint>(hcap)
@@ -316,11 +316,11 @@ _icf_fold(wp const *word, fxp const *Fixup, trp const *uint, fpp, fep, fxsp, fxe
  htp = ht.ptr; hthp = hth.ptr
  for _rd..8:
   trust { memzero(htp as *byte, hcap * 8) }
-  merged = 0 as uint
+  merged = 0
   // Pass 0 registers address-taken (pinned) fns first (never folded); pass 1 folds unpinned fns.
   for pass..2:
    for fid..nf:
-    is_pin = trust { pinp[fid] } != (0 as byte)
+    is_pin = trust { pinp[fid] } != 0
     if (pass == 0) != is_pin || trust { cp[fid] } != fid: continue
     s0 = trust { fpp[fid] }; e0 = trust { fep[fid] }; if e0 <= s0: continue
     h = _icf_fn_hash(trust { bhp[fid] }, fxp, cp, s0, trust { fxsp[fid] }, trust { fxep[fid] }, fid, nf)
@@ -377,7 +377,7 @@ _icf_emit_out(wp const *word, fxp const *Fixup, trp const *uint, fpp *uint, fep,
   if out_w.len + emit_n > out_w.cap: out_w.reserve(emit_n)
   if cut > 0:
    cpn = wlen - cut
-   trust { memcpy((out_w.ptr as uint + np * 4) as *byte, (wp as uint + s0 * 4) as const *byte, cpn * 4); out_w.ptr[np + cpn] = 0 as word; out_w.len = np + emit_n }
+   trust { memcpy((out_w.ptr as uint + np * 4) as *byte, (wp as uint + s0 * 4) as const *byte, cpn * 4); out_w.ptr[np + cpn] = 0; out_w.len = np + emit_n }
    ep_ppos.push(np + cpn); ep_pid.push(eid)
   else:
    trust { memcpy((out_w.ptr as uint + np * 4) as *byte, (wp as uint + s0 * 4) as const *byte, wlen * 4); out_w.len = np + wlen }
@@ -393,7 +393,7 @@ _icf_emit_out(wp const *word, fxp const *Fixup, trp const *uint, fpp *uint, fep,
    ep_out[j] = out_w.len; trust { memcpy((out_w.ptr as uint + out_w.len * 4) as *byte, (wp as uint + ep_s[j] * 4) as const *byte, el * 4); out_w.len += el }
  for i..ep_ppos.len:
   p = ep_ppos[i]; off = (ep_out[ep_pid[i]] as int) - (p as int)
-  if off < (-33554432 as int) || off > (33554431 as int) { *ov = true } else { trust { out_w.ptr[p] = encode_b(off) } }
+  if off < -33554432 || off > (33554431) { *ov = true } else { trust { out_w.ptr[p] = encode_b(off) } }
  new_init = out_w.len; ilen = init_e - init_s
  if ilen > 0:
   if out_w.len + ilen > out_w.cap: out_w.reserve(ilen)
@@ -428,39 +428,39 @@ peep_tail(wp *word, tp *uint, fx_p *Fixup, sw, body, tot, sf, fx_n uint, has_jta
  trust:
   for i in body..tot:
    w = wp[i] as uint
-   if (w & 0xfc000000) != 0x14000000 || (has_jtab && (tp[i >> 6] & ((1 as uint) << (i & 63))) != 0): continue
+   if (w & 0xfc000000) != 0x14000000 || (has_jtab && (tp[i >> 6] & (1 << (i & 63))) != 0): continue
    t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
    if t <= (body as int) || (t as uint) >= tot || (t as uint) == i: continue
    p1 = i; p2 = t as uint; best1 = i; best2 = p2; cnt = 0
    while p1 > body && p2 > body:
-    if (tp[p1 >> 6] & ((1 as uint) << (p1 & 63))) != 0: break
+    if (tp[p1 >> 6] & (1 << (p1 & 63))) != 0: break
     q1 = p1 - 1; bad = false
-    while q1 >= body && wp[q1] == (0 as word):
-     if (tp[q1 >> 6] & ((1 as uint) << (q1 & 63))) != 0 { bad = true; break }
+    while q1 >= body && wp[q1] == 0:
+     if (tp[q1 >> 6] & (1 << (q1 & 63))) != 0 { bad = true; break }
      if q1 == body { bad = true; break }
      q1--
-    if bad || wp[q1] == (0 as word): break
-    q2 = p2 - 1; while q2 > body && wp[q2] == (0 as word): q2--
-    if wp[q2] == (0 as word) || q1 == q2 || (q2 >= q1 && q2 <= i): break
+    if bad || wp[q1] == 0: break
+    q2 = p2 - 1; while q2 > body && wp[q2] == 0: q2--
+    if wp[q2] == 0 || q1 == q2 || (q2 >= q1 && q2 <= i): break
     wk = wp[q2] as uint
     if wp[q1] != wp[q2] || (wk & 0x18000000) == 0x10000000 || (wk & 0x3b000000) == 0x18000000 || wk == 0xd503201f: break
     best1 = q1; best2 = q2; p1 = q1; p2 = q2; cnt++
    if cnt > 0:
     wp[best1] = encode_b((best2 as int) - (best1 as int))
-    for z in (best1 + 1)..(i + 1): wp[z] = 0 as word
-    tp[best2 >> 6] |= (1 as uint) << (best2 & 63); has_del = true
+    for z in (best1 + 1)..(i + 1): wp[z] = 0
+    tp[best2 >> 6] |= 1 << (best2 & 63); has_del = true
   if fx_n > sf:
-   tc_chk = 0 as uint
+   tc_chk = 0
    for fi in sf..fx_n:
     fx = fx_p[fi]
     if fx.kind != FX_FN || fx.tail || fx.idx < sw + body || fx.idx >= sw + tot: continue
     ci = fx.idx - sw
-    if wp[ci] != (0xd503201f as word): continue
-    k = ci + 1; ok_ep = false; ep_end = 0 as uint
+    if wp[ci] != 0xd503201f: continue
+    k = ci + 1; ok_ep = false; ep_end = 0
     while k < tot && k <= ci + 10:
      wk = wp[k] as uint
      if wk == 0 { k++; continue }
-     if (tp[k >> 6] & ((1 as uint) << (k & 63))) != 0: break
+     if (tp[k >> 6] & (1 << (k & 63))) != 0: break
      if wk == 0xd65f03c0 { ok_ep = true; ep_end = k; break }
      rn = (wk >> 5) & 31
      if (((wk & 0xffc00000) == 0xa9400000 || (wk & 0xffc00000) == 0xa8c00000) && (rn == 29 || rn == 31) && (wk & 31) >= 19 && ((wk >> 10) & 31) >= 19) || ((wk & 0xffc00000) == 0xf9400000 && (rn == 29 || rn == 31) && (wk & 31) >= 19) || (wk & 0xff8003ff) == 0x910003ff { k++; continue }
@@ -473,8 +473,8 @@ peep_tail(wp *word, tp *uint, fx_p *Fixup, sw, body, tot, sf, fx_n uint, has_jta
        if wk != 0 && ((wk & 0xff8003e0) == 0x910003a0 || (wk & 0xff8003e0) == 0x910003e0 || (wk & 0xffe0ffe0) == 0xaa1d03e0 || (wk & 0xff8003ff) == 0xd10003ff || (wk & 0x3fc003e0) == 0x390003e0 || (wk & 0xffc003e0) == 0xa90003e0) && (wk & 0xff8003ff) != 0x910003ff { tc_chk = 2; break }
      if tc_chk == 2: break
      wpos = ci
-     for m in (ci + 1)..ep_end: (if wp[m] != (0 as word) { wp[wpos] = wp[m]; wpos++ })
-     wp[wpos] = 0xd503201f as word
-     for m in (wpos + 1)..(ep_end + 1): wp[m] = 0 as word
+     for m in (ci + 1)..ep_end: (if wp[m] != 0 { wp[wpos] = wp[m]; wpos++ })
+     wp[wpos] = 0xd503201f
+     for m in (wpos + 1)..(ep_end + 1): wp[m] = 0
      fx_p[fi].idx = sw + wpos; fx_p[fi].tail = true; has_del = true
  has_del

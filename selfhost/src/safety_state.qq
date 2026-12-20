@@ -61,7 +61,7 @@ struct SCtx:
  c_bp, c_ap, c_obs, c_obn, c_oas, c_oan, tmp_u Vec<uint>
  c_segs Vec<str>
  tmp_own OwnPair
- born Vec<uint>; lseq, cloop uint
+ born Vec<uint>; const_views Vec<byte>; lseq, cloop uint
 
 own_new() OwnPair: OwnPair{b=vec.new<uint>() a=vec.new<uint>()}
 OwnPair.close() uses alloc { b.close(); a.close() }
@@ -104,13 +104,8 @@ state_reset_copy(dst *State, src *State) uses alloc:
 
 pop_loop(v *Vec<LoopEdges>) LoopEdges: v.swap_remove(v.len-1)
 
-path_covers(sh, lg str) bool:
- if sh.len == 0: return true
- if lg.len < sh.len || !str.starts_with(lg, sh): return false
- lg.len == sh.len || lg[sh.len] == '.' || lg[sh.len] == '['
-
-paths_overlap(a, b str) bool:
- if a.len <= b.len: path_covers(a, b) else: path_covers(b, a)
+path_covers(sh, lg str) bool { if sh.len == 0 { return true }; lg.len >= sh.len && str.starts_with(lg, sh) && (lg.len == sh.len || lg[sh.len] == '.' || lg[sh.len] == '[') }
+paths_overlap(a, b str) bool: if a.len <= b.len: path_covers(a, b) else: path_covers(b, a)
 
 invalidated(own uint, fi uint=0, ln uint=0, col uint=0) Invalidation: Invalidation{own own SourceLoc{fi ln col}}
 state_set_inv(st *State, lid uint, inv Invalidation, overwrite bool, source_first bool=false) bool uses alloc:
@@ -367,12 +362,14 @@ _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit 
   nm = lname(sc, own); emit_e132(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while indexing it") })
  if sc.iter_own.len > 0 && safety_index.iter_conflict(sc,own,via):
   nm = lname(sc, own); emit_e130(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while iterating over it") }, SourceLoc{})
- if (own&SLICE_PARAM)!=0: return
+ sp = (own & SLICE_PARAM) != 0
+ if sp && safety_index.copied_ptr(sc.sm, via): return
+ raw = own & (~(SLICE_PARAM | ROW_TABLE))
  for i..st.borrows.len:
   e = st.borrows[i]
-  if field!=0 && e.field!=0 && safety_field.disjoint(field,e.field) { if e.own==own && own<64 && safety_field.param_vec(e.field) { st.param_views|=1<<own }; continue }
-  if e.src != own && e.src != skip && e.own == own && !safety_field.separate_storage(st,skip,e.src,true):
-   _=state_set_inv(st,e.src,if implicit: invalidated(own) else: invalidated(own,fi,ln,col),true)
+  if e.src == own || e.src == raw || e.src == skip || e.own != own || (sp && !(e.src < sc.const_views.len && sc.const_views[e.src] != 0)): continue
+  if field!=0 && e.field!=0 && safety_field.disjoint(field,e.field) { if own<64 && safety_field.param_vec(e.field) { st.param_views|=1<<own }; continue }
+  if !safety_field.separate_storage(st,skip,e.src,true): _=state_set_inv(st,e.src,if implicit: invalidated(own) else: invalidated(own,fi,ln,col),true)
 
 invalidate_arena_owner(st *State, own uint, fi uint=0, ln uint=0, col uint=0, skip uint=NO) uses alloc:
  for i..st.arena.len:
@@ -474,6 +471,7 @@ expr_globals(sc *SCtx, eid uint, st *State, out *Vec<uint>) uses alloc:
 bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
  if vid >= st.flags.len: return
  sm = sc.sm; vty = if val != NO && val < sm.einfo.len: sm.einfo[val].ty else: NO
+ safety_index.note_const_view(sc, vid, vty)
  if vty!=NO && sm.is_ptr(vty) { safety_field.bind_param_alias(sc,st,vid,val); safety_pointer.bind_pointers(sc,st,vid,val) }
  elif vty!=NO && sm.tys[vty].kind==K_STRUCT: safety_pointer.bind_pointers(sc,st,vid,val)
  if vty!=NO && (st.flags[vid]&FL_PAL)!=0: safety_field.move_retained(sc,st,vid,val)

@@ -13,7 +13,7 @@ _icf_fn_hash(base_h uint, fxp const *Fix, canon const *uint, s0, fs, fe, fid, nf
 _icf_eq(cp const *byte, fxp const *Fix, canon const *uint, f1, f2, s1, e1, s2, e2, fs1, fe1, fs2, fe2, nf uint) bool:
  blen = e1 - s1; fxn = fe1 - fs1; if e2 - s2 != blen || fe2 - fs2 != fxn: return false
  trust:
-  k = 0 as uint; p1 = cp as uint + s1; p2 = cp as uint + s2
+  k = 0; p1 = cp as uint + s1; p2 = cp as uint + s2
   while k + 8 <= blen { if load((p1 + k) as const *uint) != load((p2 + k) as const *uint): return false; k += 8 }
   while k < blen { if cp[s1 + k] != cp[s2 + k]: return false; k++ }
   for i..fxn:
@@ -25,26 +25,26 @@ _icf_eq(cp const *byte, fxp const *Fix, canon const *uint, f1, f2, s1, e1, s2, e
  true
 
 _icf_fold(cp const *byte, fxp const *Fix, fpp, fep, fxsp, fxep const *uint, canp *uint, pinp *byte, nf, fx_tot uint) uses alloc mem:
- use base_h = vec.with_cap<uint>(nf); n_live = 0 as uint
- for fid..nf { base_h.push(0); trust { canp[fid] = fid; pinp[fid] = 0 as byte } }
+ use base_h = vec.with_cap<uint>(nf); n_live = 0
+ for fid..nf { base_h.push(0); trust { canp[fid] = fid; pinp[fid] = 0 } }
  bhp = base_h.ptr
  trust:
-  for fi..fx_tot { fx = fxp[fi]; if fx.kind == FX_FNADDR && fx.a < nf: pinp[fx.a] = 1 as byte }
+  for fi..fx_tot { fx = fxp[fi]; if fx.kind == FX_FNADDR && fx.a < nf: pinp[fx.a] = 1 }
   for fid..nf:
    s0 = fpp[fid]; e0 = fep[fid]; if e0 <= s0: continue
-   n_live++; blen = e0 - s0; h = _icf_mix(0xcbf29ce484222325, (blen << 24) ^ (fxep[fid] - fxsp[fid])); p = cp as uint + s0; k = 0 as uint
+   n_live++; blen = e0 - s0; h = _icf_mix(0xcbf29ce484222325, (blen << 24) ^ (fxep[fid] - fxsp[fid])); p = cp as uint + s0; k = 0
    while k + 8 <= blen { h = (h ^ load((p + k) as const *uint)) * 0x9e3779b97f4a7c15; k += 8 }
    while k < blen { h = (h ^ (cp[s0 + k] as uint)) * 0x9e3779b97f4a7c15; k++ }
    bhp[fid] = h
  if n_live < 2: return
- hcap = 64 as uint; while hcap < n_live * 3: hcap <<= 1
+ hcap = 64; while hcap < n_live * 3: hcap <<= 1
  hmask = hcap - 1; use ht = vec.with_cap<uint>(hcap); use hth = vec.with_cap<uint>(hcap)
  for _i..hcap { ht.push(0); hth.push(0) }; htp = ht.ptr; hthp = hth.ptr
  for _rd..10:
-  trust { memzero(htp as *byte, hcap * 8) }; merged = 0 as uint
+  trust { memzero(htp as *byte, hcap * 8) }; merged = 0
   for pass..2:
    for fid..nf:
-    is_pin = trust { pinp[fid] } != (0 as byte); if (pass == 0) != is_pin || trust { canp[fid] } != fid: continue
+    is_pin = trust { pinp[fid] } != 0; if (pass == 0) != is_pin || trust { canp[fid] } != fid: continue
     s0 = trust { fpp[fid] }; e0 = trust { fep[fid] }; if e0 <= s0: continue
     h = _icf_fn_hash(trust { bhp[fid] }, fxp, canp, s0, trust { fxsp[fid] }, trust { fxep[fid] }, fid, nf); sl = h & hmask; hit = ast.NO
     trust:
@@ -56,24 +56,24 @@ _icf_fold(cp const *byte, fxp const *Fix, fpp, fep, fxsp, fxep const *uint, canp
 _match_epilog(cp const *byte, fxp const *Fix, s0, e0, fs, fe uint) uint:
  if e0 < s0 + 256: return 0
  trust:
-  if cp[e0 - 1] != (0xc3 as byte) || cp[e0 - 2] != (0x5d as byte): return 0
-  p = e0 - 2; np = 0 as uint
+  if cp[e0 - 1] != 0xc3 || cp[e0 - 2] != 0x5d: return 0
+  p = e0 - 2; np = 0
   while np < 7 && p > s0 + 4:
    b = cp[p - 1] as uint
-   if p >= s0 + 6 && cp[p - 2] == (0x41 as byte) && b >= 0x5c && b <= 0x5f && !(p >= s0 + 5 && cp[p - 5] == (0x48 as byte) && cp[p - 4] == (0x8d as byte) && cp[p - 3] == (0x65 as byte)) { p -= 2; np++ }
+   if p >= s0 + 6 && cp[p - 2] == 0x41 && b >= 0x5c && b <= 0x5f && !(p >= s0 + 5 && cp[p - 5] == 0x48 && cp[p - 4] == 0x8d && cp[p - 3] == 0x65) { p -= 2; np++ }
    elif b == 0x5b || b == 0x5e || b == 0x5f { p -= 1; np++ }
    else: break
   if np == 0: return 0
-  es = 0 as uint
-  if p >= s0 + 5 && cp[p - 4] == (0x48 as byte) && cp[p - 3] == (0x8d as byte) && cp[p - 2] == (0x65 as byte) { d8 = cp[p - 1] as uint; es = if d8 == ((0 - np * 8) & 0xff) || d8 == ((128 - np * 8) & 0xff): p - 4 else: p }
-  elif p >= s0 + 8 && cp[p - 7] == (0x48 as byte) && cp[p - 6] == (0x8d as byte) && cp[p - 5] == (0xa5 as byte) { es = if cp[p - 4] == (0x80 as byte) && cp[p - 3] == (0 as byte) && cp[p - 2] == (0 as byte) && cp[p - 1] == (0 as byte): p - 7 else: p }
+  es = 0
+  if p >= s0 + 5 && cp[p - 4] == 0x48 && cp[p - 3] == 0x8d && cp[p - 2] == 0x65 { d8 = cp[p - 1] as uint; es = if d8 == ((0 - np * 8) & 0xff) || d8 == ((128 - np * 8) & 0xff): p - 4 else: p }
+  elif p >= s0 + 8 && cp[p - 7] == 0x48 && cp[p - 6] == 0x8d && cp[p - 5] == 0xa5 { es = if cp[p - 4] == 0x80 && cp[p - 3] == 0 && cp[p - 2] == 0 && cp[p - 1] == 0: p - 7 else: p }
   else: return 0
   el = e0 - es; if el < 7: return 0
   for fi in fs..fe { if fxp[fi].off + 4 > es: return 0 }; el
 
 _put32_b(b *Buf, off, v uint) uses mem { b[off] = (v & 0xff) as byte; b[off + 1] = ((v >> 8) & 0xff) as byte; b[off + 2] = ((v >> 16) & 0xff) as byte; b[off + 3] = ((v >> 24) & 0xff) as byte }
 _append_bytes(dst *Buf, src const *byte, off, n uint) uses alloc mem { if n == 0: return; dst.reserve(n); trust { memcpy((dst.ptr as uint + dst.len) as *byte, (src as uint + off) as const *byte, n); dst.len += n } }
-_push_jmp32_slot(dst *Buf) uint uses alloc { dst.push_byte(0xe9 as byte); p = dst.len; dst.push_byte(0 as byte); dst.push_byte(0 as byte); dst.push_byte(0 as byte); dst.push_byte(0 as byte); p }
+_push_jmp32_slot(dst *Buf) uint uses alloc { dst.push_byte(0xe9); p = dst.len; dst.push_byte(0); dst.push_byte(0); dst.push_byte(0); dst.push_byte(0); p }
 
 _icf_emit_out(cp const *byte, fxp const *Fix, fpp *uint, fep, fxsp, fxep, canp const *uint, pinp const *byte, out_c *Buf, out_fx *Vec<Fix>, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe uint, ov *bool) uint uses alloc mem:
  use new_pos = vec.with_cap<uint>(nf); use fn_ep = vec.with_cap<uint>(nf); for _i..nf { new_pos.push(0); fn_ep.push(ast.NO) }
@@ -96,7 +96,7 @@ _icf_emit_out(cp const *byte, fxp const *Fix, fpp *uint, fep, fxsp, fxep, canp c
  for fid..nf:
   s0 = trust { fpp[fid] }; e0 = trust { fep[fid] }; if e0 <= s0: continue
   c = trust { canp[fid] }
-  if c != fid { if trust { pinp[fid] } != (0 as byte) { trust { new_pos.ptr[fid] = out_c.len }; out_fx.push(Fix{kind=FX_FN off=_push_jmp32_slot(out_c) a=c}) }; continue }
+  if c != fid { if trust { pinp[fid] } != 0 { trust { new_pos.ptr[fid] = out_c.len }; out_fx.push(Fix{kind=FX_FN off=_push_jmp32_slot(out_c) a=c}) }; continue }
   eid = fn_ep[fid]; el = if eid != ast.NO: ep_l[eid] else: 0
   cut = if eid != ast.NO && ep_cnt[eid] >= 2 && (el - 5) * ep_cnt[eid] > el: el else: 0
   blen = e0 - s0; np = out_c.len; trust { new_pos.ptr[fid] = np }
@@ -104,14 +104,14 @@ _icf_emit_out(cp const *byte, fxp const *Fix, fpp *uint, fep, fxsp, fxep, canp c
   for fi in (trust { fxsp[fid] })..(trust { fxep[fid] }) { fx = trust { fxp[fi] }; fx.off = np + (fx.off - s0); if fx.kind == FX_FN && fx.a < nf { fx.a = trust { canp[fx.a] } }; out_fx.push(fx) }
  use ep_out = vec.with_cap<uint>(ep_s.len); for _j..ep_s.len: ep_out.push(0)
  for j..ep_s.len { el = ep_l[j]; if ep_cnt[j] >= 2 && (el - 5) * ep_cnt[j] > el { ep_out[j] = out_c.len; _append_bytes(out_c, cp, ep_s[j], el) } }
- for i..ep_ppos.len { p = ep_ppos[i]; diff = (ep_out[ep_pid[i]] as int) - ((p + 4) as int); if diff < ((0 as int) - (2147483648 as int)) || diff > (2147483647 as int) { *ov = true } else { _put32_b(out_c, p, diff as uint) } }
+ for i..ep_ppos.len { p = ep_ppos[i]; diff = (ep_out[ep_pid[i]] as int) - ((p + 4) as int); if diff < (0 - 2147483648) || diff > (2147483647) { *ov = true } else { _put32_b(out_c, p, diff as uint) } }
  new_init = out_c.len; if init_e > init_s: _append_bytes(out_c, cp, init_s, init_e - init_s)
  for fi in init_fxs..init_fxe { fx = trust { fxp[fi] }; fx.off = new_init + (fx.off - init_s); if fx.kind == FX_FN && fx.a < nf { fx.a = trust { canp[fx.a] } }; out_fx.push(fx) }
- trust { npp = new_pos.ptr; for fid..nf { if fep[fid] <= fpp[fid] { fpp[fid] = 0; continue }; c = canp[fid]; fpp[fid] = if c == fid || pinp[fid] != (0 as byte): npp[fid] else: npp[c] } }
+ trust { npp = new_pos.ptr; for fid..nf { if fep[fid] <= fpp[fid] { fpp[fid] = 0; continue }; c = canp[fid]; fpp[fid] = if c == fid || pinp[fid] != 0: npp[fid] else: npp[c] } }
  new_init
 
 compact(a *Asm, fn_pos, fn_end, fn_fxs, fn_fxe *Vec<uint>, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe uint) uint uses alloc mem:
- use canon = vec.with_cap<uint>(nf); use pinned = vec.with_cap<byte>(nf); for _i..nf { canon.push(0); pinned.push(0 as byte) }
+ use canon = vec.with_cap<uint>(nf); use pinned = vec.with_cap<byte>(nf); for _i..nf { canon.push(0); pinned.push(0) }
  _icf_fold(a.code.ptr, a.fixes.ptr, fn_pos.ptr, fn_end.ptr, fn_fxs.ptr, fn_fxe.ptr, canon.ptr, pinned.ptr, nf, a.fixes.len)
  use out_c = str.buf_with_cap(a.code.len + 64); use out_fx = vec.with_cap<Fix>(a.fixes.len + 64); ov = a.overflow
  new_init = _icf_emit_out(a.code.ptr, a.fixes.ptr, fn_pos.ptr, fn_end.ptr, fn_fxs.ptr, fn_fxe.ptr, canon.ptr, pinned.ptr, &out_c, &out_fx, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe, &ov)
@@ -123,7 +123,7 @@ compact(a *Asm, fn_pos, fn_end, fn_fxs, fn_fxe *Vec<uint>, nf, raw_hdr, raw_fx, 
 // --- Upgraded Post-emit x86-64 Function Optimizer ---
 _rd_i32(c *Buf, o uint) int { v = (c[o] as uint) | ((c[o + 1] as uint) << 8) | ((c[o + 2] as uint) << 16) | ((c[o + 3] as uint) << 24); if (v & 0x80000000) != 0: (v | 0xffffffff00000000) as int else: v as int }
 _rd_i8(c *Buf, o uint) int { v = c[o] as uint; if (v & 0x80) != 0: (v | 0xffffffffffffff00) as int else: v as int }
-_kill(ip *XInsn, i uint) uses mem { ip[i].kind = XI_DEAD; ip[i].len = 0; ip[i].mod = 1 as byte }
+_kill(ip *XInsn, i uint) uses mem { ip[i].kind = XI_DEAD; ip[i].len = 0; ip[i].mod = 1 }
 _next_live(ip const *XInsn, m, i uint) uint { k = i + 1; while k < m && ip[k].kind == XI_DEAD { k++ }; k }
 
 _FL = (1 as uint) << 16; _ALL = 0x1ffff as uint
@@ -132,7 +132,7 @@ _raw_sib(cp const *byte, mp, e, rx, il, mode uint) (uint, uint, uint):
  if mp + 1 >= e: return (0, 0, 0)
  m = cp[mp] as uint; md = m >> 6
  if md == 3 || (m & 7) != 4: return (0, 0, 0)
- dl = if md == 0: 0 as uint elif md == 1: 1 else: 4
+ dl = if md == 0: 0 elif md == 1: 1 else: 4
  if mp + 2 + dl + il > e: return (0, 0, 0)
  sb = cp[mp + 1] as uint; if md == 0 && (sb & 7) == 5: return (0, 0, 0)
  rg = ((m >> 3) & 7) | (((rx >> 2) & 1) << 3); bs = (sb & 7) | ((rx & 1) << 3); ix = ((sb >> 3) & 7) | (((rx >> 1) & 1) << 3)
@@ -141,21 +141,21 @@ _raw_sib(cp const *byte, mp, e, rx, il, mode uint) (uint, uint, uint):
  (mp + 2 + dl + il, (1 << bs) | (1 << ix), 0)
 
 _raw_rw(cp const *byte, off, ln uint) (uint, uint, bool):
- p = off; e = off + ln; rd = 0 as uint; wr = 0 as uint; mem = false
+ p = off; e = off + ln; rd = 0; wr = 0; mem = false
  while p < e:
   b = cp[p] as uint
   if b == 0x66 || b == 0xf2 || b == 0xf3:
-   pfx = b; q = p + 1; rx = 0 as uint
+   pfx = b; q = p + 1; rx = 0
    if q < e && (cp[q] as uint) >= 0x40 && (cp[q] as uint) <= 0x4f { rx = cp[q] as uint; q++ }
-   if q + 2 < e && cp[q] == (0x0f as byte):
+   if q + 2 < e && cp[q] == 0x0f:
     op = cp[q + 1] as uint; m = cp[q + 2] as uint
     if (m >> 6) == 3:
      rg = ((m >> 3) & 7) | (((rx >> 2) & 1) << 3); rm = (m & 7) | ((rx & 1) << 3)
      if pfx == 0x66 && (op == 0x6e || op == 0x7e || op == 0x2e || op == 0x57) { if op == 0x6e { rd |= (1 << rm) & ~wr } elif op == 0x7e { wr |= 1 << rm } elif op == 0x2e { wr |= _FL }; p = q + 3; continue }
      if pfx != 0x66 && (op == 0x58 || op == 0x59 || op == 0x5a || op == 0x5c || op == 0x5e || op == 0x2a || op == 0x2c) { if op == 0x2a { rd |= (1 << rm) & ~wr } elif op == 0x2c { wr |= 1 << rg }; p = q + 3; continue }
-   if pfx == 0x66 && q < e && cp[q] == (0x89 as byte) { np, sr, _ = _raw_sib(cp, q + 1, e, rx, 0, 1); if np != 0 { rd |= sr & ~wr; mem = true; p = np; continue } }
+   if pfx == 0x66 && q < e && cp[q] == 0x89 { np, sr, _ = _raw_sib(cp, q + 1, e, rx, 0, 1); if np != 0 { rd |= sr & ~wr; mem = true; p = np; continue } }
    return (_ALL, 0, true)
-  rx = 0 as uint; q = p; if b >= 0x40 && b <= 0x4f { rx = b; q++; if q >= e: return (_ALL, 0, true) }
+  rx = 0; q = p; if b >= 0x40 && b <= 0x4f { rx = b; q++; if q >= e: return (_ALL, 0, true) }
   op = cp[q] as uint
   if rx == 0x48 && op == 0x99 { rd |= (1 << RAX) & ~wr; wr |= 1 << RDX; p = q + 1; continue }
   if op == 0xf7 && q + 1 < e { m = cp[q + 1] as uint; ext = (m >> 3) & 7; if (m >> 6) == 3 && (ext == 4 || ext == 5) { rm = (m & 7) | ((rx & 1) << 3); rd |= ((1 << RAX) | (1 << rm)) & ~wr; wr |= (1 << RAX) | (1 << RDX) | _FL; p = q + 2; continue } }
@@ -165,7 +165,7 @@ _raw_rw(cp const *byte, off, ln uint) (uint, uint, bool):
    if md == 3 && op2 >= 0x40 && op2 <= 0x4f { rg = ((m >> 3) & 7) | (((rx >> 2) & 1) << 3); rm = (m & 7) | ((rx & 1) << 3); rd |= ((1 << rg) | (1 << rm) | _FL) & ~wr; p = q + 3; continue }
    if op2 == 0xb6 || op2 == 0xb7 || op2 == 0xbe || op2 == 0xbf { np, sr, sw = _raw_sib(cp, q + 2, e, rx, 0, 0); if np != 0 { rd |= sr & ~wr; wr |= sw; mem = true; p = np; continue } }
   if op == 0x8b || op == 0x63 || op == 0x88 || op == 0x89 || ((op == 0xc6 || op == 0xc7) && q + 1 < e && (((cp[q + 1] as uint) >> 3) & 7) == 0):
-   il = if op == 0xc6: 1 as uint elif op == 0xc7: 4 else: 0; md2 = if op == 0x8b || op == 0x63: 0 as uint elif op == 0x88 || op == 0x89: 1 else: 2
+   il = if op == 0xc6: 1 elif op == 0xc7: 4 else: 0; md2 = if op == 0x8b || op == 0x63: 0 elif op == 0x88 || op == 0x89: 1 else: 2
    np, sr, sw = _raw_sib(cp, q + 1, e, rx, il, md2); if np != 0 { rd |= sr & ~wr; wr |= sw; mem = true; p = np; continue }
   return (_ALL, 0, true)
  (rd, wr, mem)
@@ -175,13 +175,14 @@ _insn_rw(cp const *byte, x XInsn) (uint, uint):
  if k == XI_DEAD || k == XI_JMP32 || k == XI_JMP8: return (0, 0)
  if k == XI_JCC32 || k == XI_JCC8 || k == XI_JTRAP: return (_FL, 0)
  if k == XI_SETCC: return ((1 << (x.r1 as uint)) | _FL, 0)
- if k == XI_MOV_RI: return (0, (1 << (x.r1 as uint)) | (if x.sz == (1 as byte): _FL else: 0))
+ if k == XI_MOV_RI: return (0, (1 << (x.r1 as uint)) | (if x.sz == 1: _FL else: 0))
  if k == XI_ALU_RR || k == XI_ALU_RI: return (xinsn_reads(x), xinsn_writes(x) | _FL)
  if k == XI_TEST || k == XI_CMP_M: return (xinsn_reads(x), _FL)
  if k == XI_RET: return (xinsn_reads(x), _ALL)
  if k == XI_PROLOG: return (_ALL, 0)
  if k == XI_RAW { rd, wr, _ = _raw_rw(cp, x.off, x.len); return (rd, wr) }
  if k == XI_CALL:
+  if x.r1 != 0: return (xinsn_reads(x), xinsn_writes(x) | _FL)
   sz = x.sz as uint; wr = (1 << RAX) | (1 << RCX) | (1 << RDX) | (1 << R8) | (1 << R9) | (1 << R10) | (1 << R11) | _FL
   if sz == 0: return ((1 << RDI) | (1 << RSI) | (1 << RDX) | (1 << RCX) | (1 << R8) | (1 << R9) | (1 << RSP) | (1 << RBP), wr)
   am = sz >> 1; rd = (1 << RSP) | (1 << RBP)
@@ -196,7 +197,7 @@ _liveness(cp const *byte, ip const *XInsn, m uint, lin, lout, ird, iwr *uint) us
  lin[m] = _ALL; lout[m] = _ALL
  for _it..12:
   chg = false; i = m
-  while i > 0 { i--; x = ip[i]; k = x.kind; lo = if k == XI_RET: 0 as uint elif k == XI_JMP32 || k == XI_JMP8: lin[x.aux as uint] elif k == XI_JCC32 || k == XI_JCC8: lin[i + 1] | lin[x.aux as uint] else: lin[i + 1]; li = ird[i] | (lo & ~iwr[i]); lout[i] = lo; if li != lin[i] { lin[i] = li; chg = true } }
+  while i > 0 { i--; x = ip[i]; k = x.kind; lo = if k == XI_RET: 0 elif k == XI_JMP32 || k == XI_JMP8: lin[x.aux as uint] elif k == XI_JCC32 || k == XI_JCC8: lin[i + 1] | lin[x.aux as uint] else: lin[i + 1]; li = ird[i] | (lo & ~iwr[i]); lout[i] = lo; if li != lin[i] { lin[i] = li; chg = true } }
   if !chg: break
 
 _resolve_split(a *Asm, end_off uint) bool uses alloc mem:
@@ -220,93 +221,93 @@ _resolve_split(a *Asm, end_off uint) bool uses alloc mem:
   rel = if k == XI_JMP32: _rd_i32(&a.code, x.off + 1) elif k == XI_JCC32: _rd_i32(&a.code, x.off + 2) else: _rd_i8(&a.code, x.off + 1)
   tu = (((x.off + x.len) as int) + rel) as uint; ti = if tu == end_off: m else: x64_find_off(&a.ins, tu)
   if ti < m && a.ins[ti].off != tu: return false
-  a.ins[i].aux = ti as int; a.ins[i].mod = 1 as byte
+  a.ins[i].aux = ti as int; a.ins[i].mod = 1
   if k == XI_JMP8 { a.ins[i].kind = XI_JMP32; a.ins[i].len = 5 } elif k == XI_JCC8 { a.ins[i].kind = XI_JCC32; a.ins[i].len = 6 }
  true
 
 _cfg_pass(ip *XInsn, m, tu uint) bool uses mem:
  is_tgt = tu as *byte; memzero(is_tgt, m + 1); has_j = false
- for i..m { if x64_is_j(ip[i].kind) { t = ip[i].aux as uint; while t < m && ip[t].kind == XI_DEAD { t++ }; hops = 0; while t < m && x64_is_unc(ip[t].kind) && hops < 8 { nt = ip[t].aux as uint; while nt < m && ip[nt].kind == XI_DEAD { nt++ }; if nt == t: break; t = nt; hops++ }; ip[i].aux = t as int; is_tgt[t] = 1 as byte; has_j = true } }
+ for i..m { if x64_is_j(ip[i].kind) { t = ip[i].aux as uint; while t < m && ip[t].kind == XI_DEAD { t++ }; hops = 0; while t < m && x64_is_unc(ip[t].kind) && hops < 8 { nt = ip[t].aux as uint; while nt < m && ip[nt].kind == XI_DEAD { nt++ }; if nt == t: break; t = nt; hops++ }; ip[i].aux = t as int; is_tgt[t] = 1; has_j = true } }
  if has_j:
   for i..m:
    k = ip[i].kind
-   if k == XI_JMP32 { t = ip[i].aux as uint; if t == _next_live(ip, m, i) { _kill(ip, i); continue }; if t < m && ip[t].kind == XI_RET { ip[i].kind = XI_RET; ip[i].len = 1; ip[i].mod = 1 as byte; continue } }
-   if k == XI_JCC32 { n = _next_live(ip, m, i); if n < m && is_tgt[n] == (0 as byte) && ip[n].kind == XI_JMP32 && (ip[i].aux as uint) == _next_live(ip, m, n) { ip[i].r1 = ((ip[i].r1 as uint) ^ 1) as byte; ip[i].aux = ip[n].aux; ip[i].mod = 1 as byte; _kill(ip, n) } }
+   if k == XI_JMP32 { t = ip[i].aux as uint; if t == _next_live(ip, m, i) { _kill(ip, i); continue }; if t < m && ip[t].kind == XI_RET { ip[i].kind = XI_RET; ip[i].len = 1; ip[i].mod = 1; continue } }
+   if k == XI_JCC32 { n = _next_live(ip, m, i); if n < m && is_tgt[n] == 0 && ip[n].kind == XI_JMP32 && (ip[i].aux as uint) == _next_live(ip, m, n) { ip[i].r1 = ((ip[i].r1 as uint) ^ 1) as byte; ip[i].aux = ip[n].aux; ip[i].mod = 1; _kill(ip, n) } }
   memzero(is_tgt, m + 1); has_j = false
-  for i..m { if x64_is_j(ip[i].kind) { t = ip[i].aux as uint; while t < m && ip[t].kind == XI_DEAD { t++ }; ip[i].aux = t as int; is_tgt[t] = 1 as byte; has_j = true } }
- for i..m { if ip[i].kind == XI_JMP32 || ip[i].kind == XI_RET { k = i + 1; while k < m && is_tgt[k] == (0 as byte) { if ip[k].kind != XI_DEAD { _kill(ip, k) }; k++ } } }
+  for i..m { if x64_is_j(ip[i].kind) { t = ip[i].aux as uint; while t < m && ip[t].kind == XI_DEAD { t++ }; ip[i].aux = t as int; is_tgt[t] = 1; has_j = true } }
+ for i..m { if ip[i].kind == XI_JMP32 || ip[i].kind == XI_RET { k = i + 1; while k < m && is_tgt[k] == 0 { if ip[k].kind != XI_DEAD { _kill(ip, k) }; k++ } } }
  has_j
 
 _stlf_pass(cp const *byte, ip *XInsn, m, tu uint) uses mem:
- is_tgt = tu as const *byte; sdisp int[8]; sreg byte[8]; ssz byte[8]; smask = 0 as uint; sn = 0 as uint
+ is_tgt = tu as const *byte; sdisp int[8]; sreg byte[8]; ssz byte[8]; smask = 0; sn = 0
  for i..m:
-  if is_tgt[i] != (0 as byte): smask = 0
+  if is_tgt[i] != 0: smask = 0
   x = ip[i]; k = x.kind; if k == XI_DEAD || k == XI_JTRAP: continue
-  if k == XI_RAW { rd, wr, mem = _raw_rw(cp, x.off, x.len); if mem || rd == _ALL { smask = 0 } elif wr != 0 && smask != 0 { for j..8 { b = (1 as uint) << j; if (smask & b) != 0 && (wr & (1 << (sreg[j] as uint))) != 0: smask &= ~b } }; continue }
+  if k == XI_RAW { rd, wr, mem = _raw_rw(cp, x.off, x.len); if mem || rd == _ALL { smask = 0 } elif wr != 0 && smask != 0 { for j..8 { b = 1 << j; if (smask & b) != 0 && (wr & (1 << (sreg[j] as uint))) != 0: smask &= ~b } }; continue }
   if k == XI_CALL || k == XI_PROLOG || k == XI_RET || k == XI_LEAVE || x64_is_j(k) || ((k == XI_STORE || k == XI_STORE_I) && x.r1 != (RBP as byte)) { smask = 0; continue }
   if (k == XI_STORE || k == XI_STORE_I) && x.r1 == (RBP as byte):
-   d = x.aux; nb = x.sz as int; hit = 8 as uint
-   if smask != 0 { for j..8 { b = (1 as uint) << j; if (smask & b) != 0 && sdisp[j] < d + nb && d < sdisp[j] + (ssz[j] as int) { smask &= ~b }; if hit == 8 && (smask & b) == 0 { hit = j } } } else: hit = 0
-   if k == XI_STORE && (x.sz == (8 as byte) || x.sz == (1 as byte)) { if hit == 8 { hit = sn & 7; sn++ }; sdisp[hit] = d; sreg[hit] = x.r2; ssz[hit] = x.sz; smask |= (1 as uint) << hit }
+   d = x.aux; nb = x.sz as int; hit = 8
+   if smask != 0 { for j..8 { b = 1 << j; if (smask & b) != 0 && sdisp[j] < d + nb && d < sdisp[j] + (ssz[j] as int) { smask &= ~b }; if hit == 8 && (smask & b) == 0 { hit = j } } } else: hit = 0
+   if k == XI_STORE && (x.sz == 8 || x.sz == 1) { if hit == 8 { hit = sn & 7; sn++ }; sdisp[hit] = d; sreg[hit] = x.r2; ssz[hit] = x.sz; smask |= 1 << hit }
    continue
-  if k == XI_LOAD && x.r2 == (RBP as byte) && (x.sz == (8 as byte) || x.sz == (1 as byte)):
-   d = x.aux; fnd = 8 as uint; empty = 8 as uint
-   if smask != 0 { for j..8 { b = (1 as uint) << j; if (smask & b) != 0 { if sdisp[j] == d && ssz[j] == x.sz: fnd = j } elif empty == 8: empty = j } } else: empty = 0
+  if k == XI_LOAD && x.r2 == (RBP as byte) && (x.sz == 8 || x.sz == 1):
+   d = x.aux; fnd = 8; empty = 8
+   if smask != 0 { for j..8 { b = 1 << j; if (smask & b) != 0 { if sdisp[j] == d && ssz[j] == x.sz: fnd = j } elif empty == 8: empty = j } } else: empty = 0
    if fnd < 8:
     sr = sreg[fnd]
-    if x.sz == (8 as byte):
+    if x.sz == 8:
      if sr == x.r1 { _kill(ip, i); continue }
-     ip[i].kind = XI_MOV_RR; ip[i].r2 = sr; ip[i].aux = 0 as int; ip[i].len = 3; ip[i].mod = 1 as byte
-    else { ip[i].kind = XI_MOVZX8; ip[i].r2 = sr; ip[i].sz = 1 as byte; ip[i].aux = 0 as int; ip[i].len = xinsn_len(ip[i]); ip[i].mod = 1 as byte }
-    for j..8 { b = (1 as uint) << j; if (smask & b) != 0 && sreg[j] == x.r1: smask &= ~b }; continue
-   if smask != 0 { for j..8 { b = (1 as uint) << j; if (smask & b) != 0 && sreg[j] == x.r1: smask &= ~b } }
+     ip[i].kind = XI_MOV_RR; ip[i].r2 = sr; ip[i].aux = 0; ip[i].len = 3; ip[i].mod = 1
+    else { ip[i].kind = XI_MOVZX8; ip[i].r2 = sr; ip[i].sz = 1; ip[i].aux = 0; ip[i].len = xinsn_len(ip[i]); ip[i].mod = 1 }
+    for j..8 { b = 1 << j; if (smask & b) != 0 && sreg[j] == x.r1: smask &= ~b }; continue
+   if smask != 0 { for j..8 { b = 1 << j; if (smask & b) != 0 && sreg[j] == x.r1: smask &= ~b } }
    if empty == 8 { empty = sn & 7; sn++ }
-   sdisp[empty] = d; sreg[empty] = x.r1; ssz[empty] = x.sz; smask |= (1 as uint) << empty; continue
+   sdisp[empty] = d; sreg[empty] = x.r1; ssz[empty] = x.sz; smask |= 1 << empty; continue
   if smask != 0:
    wm = xinsn_writes(x)
    if (wm & (1 << RBP)) != 0: smask = 0
-   elif wm != 0 { for j..8 { b = (1 as uint) << j; if (smask & b) != 0 && (wm & (1 << (sreg[j] as uint))) != 0: smask &= ~b } }
+   elif wm != 0 { for j..8 { b = 1 << j; if (smask & b) != 0 && (wm & (1 << (sreg[j] as uint))) != 0: smask &= ~b } }
 
 _dse_pass(cp const *byte, ip *XInsn, m, tu uint, lout const *uint) uses mem:
- is_tgt = tu as const *byte; dd int[8]; di uint[8]; dmask = 0 as uint; dn = 0 as uint; zm = 0 as uint
+ is_tgt = tu as const *byte; dd int[8]; di uint[8]; dmask = 0; dn = 0; zm = 0
  for i..m:
-  if is_tgt[i] != (0 as byte) { zm = 0; dmask = 0 }
+  if is_tgt[i] != 0 { zm = 0; dmask = 0 }
   x = ip[i]; k = x.kind; if k == XI_DEAD: continue
   if k == XI_JTRAP { dmask = 0; continue }
   if k == XI_RAW { rd, wr, mem = _raw_rw(cp, x.off, x.len); if mem || rd == _ALL { dmask = 0; zm = 0 } else { zm &= ~wr }; continue }
-  if k == XI_MOV_RI && x.sz == (1 as byte):
-   bit = (1 as uint) << (x.r1 as uint)
+  if k == XI_MOV_RI && x.sz == 1:
+   bit = 1 << (x.r1 as uint)
    if (zm & bit) != 0 && (lout[i] & _FL) == 0 { _kill(ip, i); continue }
    zm |= bit; continue
   if k == XI_CALL || k == XI_PROLOG || k == XI_RET || k == XI_LEAVE || x64_is_j(k) { zm = 0; dmask = 0; continue }
   if (k == XI_LEA && x.r2 == (RBP as byte)) || (k == XI_LEA_IDX && (x.r2 == (RBP as byte) || x.sz == (RBP as byte))) || ((k == XI_LOAD || k == XI_LOAD_S) && x.r2 != (RBP as byte)) || (k == XI_CMP_M && x.r1 != (RBP as byte)):
    dmask = 0
   elif dmask != 0 && (k == XI_LOAD || k == XI_LOAD_S) && x.r2 == (RBP as byte):
-   d = x.aux; nb = x.sz as int; for j..8 { b = (1 as uint) << j; if (dmask & b) != 0 && dd[j] < d + nb && d < dd[j] + (8 as int): dmask &= ~b }
+   d = x.aux; nb = x.sz as int; for j..8 { b = 1 << j; if (dmask & b) != 0 && dd[j] < d + nb && d < dd[j] + 8: dmask &= ~b }
   elif dmask != 0 && k == XI_CMP_M && x.r1 == (RBP as byte):
-   d = x.aux; nb = if x.sz == (3 as byte): 1 as int else: 8 as int; for j..8 { b = (1 as uint) << j; if (dmask & b) != 0 && dd[j] < d + nb && d < dd[j] + (8 as int): dmask &= ~b }
+   d = x.aux; nb = if x.sz == 3: 1 as int else: 8; for j..8 { b = 1 << j; if (dmask & b) != 0 && dd[j] < d + nb && d < dd[j] + 8: dmask &= ~b }
   elif (k == XI_STORE || k == XI_STORE_I) && x.r1 == (RBP as byte):
-   d = x.aux; nb = x.sz as int; hit = 8 as uint
-   if dmask != 0 { for j..8 { b = (1 as uint) << j; if (dmask & b) != 0 { if k == XI_STORE && x.sz == (8 as byte) && dd[j] == d { _kill(ip, di[j]); dmask &= ~b; hit = j } elif dd[j] < d + nb && d < dd[j] + (8 as int) { dmask &= ~b } }; if hit == 8 && (dmask & b) == 0: hit = j } } else: hit = 0
-   if k == XI_STORE && x.sz == (8 as byte) { if hit == 8 { hit = dn & 7; dn++ }; dd[hit] = d; di[hit] = i; dmask |= (1 as uint) << hit }
+   d = x.aux; nb = x.sz as int; hit = 8
+   if dmask != 0 { for j..8 { b = 1 << j; if (dmask & b) != 0 { if k == XI_STORE && x.sz == 8 && dd[j] == d { _kill(ip, di[j]); dmask &= ~b; hit = j } elif dd[j] < d + nb && d < dd[j] + 8 { dmask &= ~b } }; if hit == 8 && (dmask & b) == 0: hit = j } } else: hit = 0
+   if k == XI_STORE && x.sz == 8 { if hit == 8 { hit = dn & 7; dn++ }; dd[hit] = d; di[hit] = i; dmask |= 1 << hit }
   wm = xinsn_writes(x); if (wm & (1 << RBP)) != 0 { dmask = 0 }; zm &= ~wm
 
 _fold_lea(ip *XInsn, m, i, n uint, is_tgt const *byte, lin const *uint, lout *uint) bool uses mem:
- x = ip[i]; r = x.r1; b = x.r2; d1 = x.aux; rb = (1 as uint) << (r as uint); bb = (1 as uint) << (b as uint)
- uidx uint[8]; nu = 0 as uint; old_b = x.len; new_b = 0 as uint; dead = false; ok = true; j = n; steps = 0 as uint; last_j = i
+ x = ip[i]; r = x.r1; b = x.r2; d1 = x.aux; rb = 1 << (r as uint); bb = 1 << (b as uint)
+ uidx uint[8]; nu = 0; old_b = x.len; new_b = 0; dead = false; ok = true; j = n; steps = 0; last_j = i
  while j < m && steps < 12:
-  if is_tgt[j] != (0 as byte) { dead = (lin[j] & rb) == 0; break }
+  if is_tgt[j] != 0 { dead = (lin[j] & rb) == 0; break }
   u = ip[j]; uk = u.kind; if uk == XI_DEAD { j++; continue }
   steps++; last_j = j
   if uk == XI_CALL || uk == XI_RAW || uk == XI_PROLOG || uk == XI_RET || uk == XI_LEAVE || uk == XI_JTRAP || x64_is_j(uk) { dead = (lin[j] & rb) == 0; break }
   rd = xinsn_reads(u); wr = xinsn_writes(u)
   if (rd & rb) != 0:
    if nu < 8 && (uk == XI_LOAD || uk == XI_LOAD_S || (uk == XI_LEA && nu == 0)) && u.r2 == r && x64_i32(d1 + u.aux):
-    tu = u; tu.r2 = b; tu.aux = d1 + u.aux; if uk == XI_LEA && tu.aux == (0 as int) { tu.kind = XI_MOV_RR }
+    tu = u; tu.r2 = b; tu.aux = d1 + u.aux; if uk == XI_LEA && tu.aux == 0 { tu.kind = XI_MOV_RR }
     uidx[nu] = j; nu++; old_b += u.len; new_b += xinsn_len(tu)
     if u.r1 == r { dead = true; break }
     if (wr & bb) != 0 { dead = (lout[j] & rb) == 0; break }
-   elif nu < 8 && (uk == XI_STORE || (uk == XI_STORE_I && u.sz == (1 as byte))) && u.r1 == r && (uk == XI_STORE_I || u.r2 != r) && x64_i32(d1 + u.aux):
+   elif nu < 8 && (uk == XI_STORE || (uk == XI_STORE_I && u.sz == 1)) && u.r1 == r && (uk == XI_STORE_I || u.r2 != r) && x64_i32(d1 + u.aux):
     tu = u; tu.r1 = b; tu.aux = d1 + u.aux; uidx[nu] = j; nu++; old_b += u.len; new_b += xinsn_len(tu)
    else { ok = false; break }
   else:
@@ -318,8 +319,8 @@ _fold_lea(ip *XInsn, m, i, n uint, is_tgt const *byte, lin const *uint, lout *ui
  for k..nu:
   uj = uidx[k]; u = ip[uj]
   if u.kind == XI_STORE || u.kind == XI_STORE_I { u.r1 = b } else { u.r2 = b }
-  u.aux = d1 + u.aux; if u.kind == XI_LEA && u.aux == (0 as int) { u.kind = XI_MOV_RR }
-  u.len = xinsn_len(u); u.mod = 1 as byte; ip[uj] = u
+  u.aux = d1 + u.aux; if u.kind == XI_LEA && u.aux == 0 { u.kind = XI_MOV_RR }
+  u.len = xinsn_len(u); u.mod = 1; ip[uj] = u
  for k in i..last_j: lout[k] |= bb
  _kill(ip, i); true
 
@@ -328,72 +329,72 @@ _peep_pass(ip *XInsn, m, tu uint, lin const *uint, lout *uint) bool uses mem:
  for i..m:
   x = ip[i]; k = x.kind; if k == XI_DEAD || k == XI_PROLOG || k == XI_RAW || k == XI_JTRAP: continue
   if k == XI_MOV_RR && x.r1 == x.r2 { _kill(ip, i); chg = true; continue }
-  if k == XI_LEA && x.aux == (0 as int):
+  if k == XI_LEA && x.aux == 0:
    if x.r1 == x.r2 { _kill(ip, i); chg = true; continue }
-   ip[i].kind = XI_MOV_RR; ip[i].len = 3; ip[i].mod = 1 as byte; x = ip[i]; k = XI_MOV_RR; chg = true
-  r1b = (1 as uint) << (x.r1 as uint)
-  if (k == XI_MOV_RR || k == XI_LEA || k == XI_MOVZX8 || k == XI_MOV32 || (k == XI_MOV_RI && (x.sz != (1 as byte) || (lout[i] & _FL) == 0))) && (lout[i] & r1b) == 0:
+   ip[i].kind = XI_MOV_RR; ip[i].len = 3; ip[i].mod = 1; x = ip[i]; k = XI_MOV_RR; chg = true
+  r1b = 1 << (x.r1 as uint)
+  if (k == XI_MOV_RR || k == XI_LEA || k == XI_MOVZX8 || k == XI_MOV32 || (k == XI_MOV_RI && (x.sz != 1 || (lout[i] & _FL) == 0))) && (lout[i] & r1b) == 0:
    _kill(ip, i); chg = true; continue
-  n = _next_live(ip, m, i); if n >= m || is_tgt[n] != (0 as byte): continue
+  n = _next_live(ip, m, i); if n >= m || is_tgt[n] != 0: continue
   y = ip[n]; yk = y.kind
   if k == XI_MOV_RR:
-   d = x.r1; s = x.r2; db = (1 as uint) << (d as uint)
+   d = x.r1; s = x.r2; db = 1 << (d as uint)
    if yk == XI_MOV_RR && ((y.r1 == s && y.r2 == d) || (y.r1 == d && y.r2 == s)) { _kill(ip, n); chg = true; continue }
    if yk == XI_MOV_RR && y.r2 == d && (lout[n] & db) == 0:
-    if y.r1 == s { _kill(ip, i); _kill(ip, n) } else { ip[i].r1 = y.r1; ip[i].mod = 1 as byte; _kill(ip, n) }
+    if y.r1 == s { _kill(ip, i); _kill(ip, n) } else { ip[i].r1 = y.r1; ip[i].mod = 1; _kill(ip, n) }
     chg = true; continue
-   if yk == XI_ALU_RI && y.r1 == d && s != (RBP as byte) && ((y.sz as uint) == ALU_ADD || (y.sz as uint) == ALU_SUB) && ((y.sz as uint) == ALU_ADD || y.aux != ((0 as int) - (2147483648 as int))) && (lout[n] & _FL) == 0:
-    dv = if (y.sz as uint) == ALU_ADD: y.aux else: (0 as int) - y.aux
-    ny = XInsn{off=y.off kind=(if dv == (0 as int): XI_MOV_RR else: XI_LEA) r1=d r2=s sz=8 as byte mod=1 as byte aux=dv}
+   if yk == XI_ALU_RI && y.r1 == d && s != (RBP as byte) && ((y.sz as uint) == ALU_ADD || (y.sz as uint) == ALU_SUB) && ((y.sz as uint) == ALU_ADD || y.aux != (0 - 2147483648)) && (lout[n] & _FL) == 0:
+    dv = if (y.sz as uint) == ALU_ADD: y.aux else: 0 - y.aux
+    ny = XInsn{off=y.off kind=(if dv == 0: XI_MOV_RR else: XI_LEA) r1=d r2=s sz=8 mod=1 aux=dv}
     nl = xinsn_len(ny); if nl <= x.len + y.len { ny.len = nl; ip[n] = ny; _kill(ip, i); chg = true; continue }
-   if yk == XI_IMUL && y.sz == (1 as byte) && y.r2 == d && (y.r1 == d || (lout[n] & db) == 0) { ip[n].r2 = s; ip[n].mod = 1 as byte; _kill(ip, i); chg = true; continue }
-   if yk == XI_STORE && (y.r1 == d || y.r2 == d) && (lout[n] & db) == 0 { ny = y; if ny.r1 == d { ny.r1 = s }; if ny.r2 == d { ny.r2 = s }; nl = xinsn_len(ny); if nl <= x.len + y.len { ip[n] = ny; ip[n].len = nl; ip[n].mod = 1 as byte; _kill(ip, i); chg = true; continue } }
-   if (yk == XI_LOAD || yk == XI_LOAD_S || yk == XI_LEA) && y.r2 == d && (y.r1 == d || (lout[n] & db) == 0) { ny = y; ny.r2 = s; nl = xinsn_len(ny); if nl <= x.len + y.len { ip[n] = ny; ip[n].len = nl; ip[n].mod = 1 as byte; _kill(ip, i); chg = true; continue } }
-   if yk == XI_ALU_RR && (y.r2 == d || ((y.sz as uint) == ALU_CMP && y.r1 == d)) && (y.r1 != d || (y.sz as uint) == ALU_CMP) && (lout[n] & db) == 0 { if y.r1 == d { ip[n].r1 = s }; if y.r2 == d { ip[n].r2 = s }; ip[n].mod = 1 as byte; _kill(ip, i); chg = true; continue }
-   if ((yk == XI_TEST && y.r1 == d && y.r2 == d) || (yk == XI_ALU_RI && (y.sz as uint) == ALU_CMP && y.r1 == d)) && (lout[n] & db) == 0 { ip[n].r1 = s; if yk == XI_TEST { ip[n].r2 = s }; ip[n].len = xinsn_len(ip[n]); ip[n].mod = 1 as byte; _kill(ip, i); chg = true; continue }
-  if k == XI_MOV32 && x.sz == (0 as byte) && x.r1 == x.r2 && yk == XI_STORE && y.sz <= (4 as byte) && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & r1b) == 0 { _kill(ip, i); chg = true; continue }
-  if k == XI_MOVZX8 && x.r1 == x.r2 && yk == XI_STORE && y.sz == (1 as byte) && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & r1b) == 0 { _kill(ip, i); chg = true; continue }
-  if ((k == XI_LOAD && x.sz <= (4 as byte)) || k == XI_MOVZX8 || (k == XI_MOV32 && x.sz == (0 as byte))) && yk == XI_MOV32 && y.sz == (0 as byte) && y.r1 == x.r1 && y.r2 == x.r1 { _kill(ip, n); chg = true; continue }
-  if k == XI_MOV_RI && x.sz <= (1 as byte):
-   if yk == XI_ALU_RR && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & r1b) == 0 { ny = XInsn{off=y.off kind=XI_ALU_RI r1=y.r1 r2=0 as byte sz=y.sz mod=1 as byte aux=x.aux}; nl = xinsn_len(ny); if nl <= x.len + y.len { ny.len = nl; ip[n] = ny; _kill(ip, i); chg = true; continue } }
+   if yk == XI_IMUL && y.sz == 1 && y.r2 == d && (y.r1 == d || (lout[n] & db) == 0) { ip[n].r2 = s; ip[n].mod = 1; _kill(ip, i); chg = true; continue }
+   if yk == XI_STORE && (y.r1 == d || y.r2 == d) && (lout[n] & db) == 0 { ny = y; if ny.r1 == d { ny.r1 = s }; if ny.r2 == d { ny.r2 = s }; nl = xinsn_len(ny); if nl <= x.len + y.len { ip[n] = ny; ip[n].len = nl; ip[n].mod = 1; _kill(ip, i); chg = true; continue } }
+   if (yk == XI_LOAD || yk == XI_LOAD_S || yk == XI_LEA) && y.r2 == d && (y.r1 == d || (lout[n] & db) == 0) { ny = y; ny.r2 = s; nl = xinsn_len(ny); if nl <= x.len + y.len { ip[n] = ny; ip[n].len = nl; ip[n].mod = 1; _kill(ip, i); chg = true; continue } }
+   if yk == XI_ALU_RR && (y.r2 == d || ((y.sz as uint) == ALU_CMP && y.r1 == d)) && (y.r1 != d || (y.sz as uint) == ALU_CMP) && (lout[n] & db) == 0 { if y.r1 == d { ip[n].r1 = s }; if y.r2 == d { ip[n].r2 = s }; ip[n].mod = 1; _kill(ip, i); chg = true; continue }
+   if ((yk == XI_TEST && y.r1 == d && y.r2 == d) || (yk == XI_ALU_RI && (y.sz as uint) == ALU_CMP && y.r1 == d)) && (lout[n] & db) == 0 { ip[n].r1 = s; if yk == XI_TEST { ip[n].r2 = s }; ip[n].len = xinsn_len(ip[n]); ip[n].mod = 1; _kill(ip, i); chg = true; continue }
+  if k == XI_MOV32 && x.sz == 0 && x.r1 == x.r2 && yk == XI_STORE && y.sz <= 4 && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & r1b) == 0 { _kill(ip, i); chg = true; continue }
+  if k == XI_MOVZX8 && x.r1 == x.r2 && yk == XI_STORE && y.sz == 1 && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & r1b) == 0 { _kill(ip, i); chg = true; continue }
+  if ((k == XI_LOAD && x.sz <= 4) || k == XI_MOVZX8 || (k == XI_MOV32 && x.sz == 0)) && yk == XI_MOV32 && y.sz == 0 && y.r1 == x.r1 && y.r2 == x.r1 { _kill(ip, n); chg = true; continue }
+  if k == XI_MOV_RI && x.sz <= 1:
+   if yk == XI_ALU_RR && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & r1b) == 0 { ny = XInsn{off=y.off kind=XI_ALU_RI r1=y.r1 r2=0 sz=y.sz mod=1 aux=x.aux}; nl = xinsn_len(ny); if nl <= x.len + y.len { ny.len = nl; ip[n] = ny; _kill(ip, i); chg = true; continue } }
    if yk == XI_TEST && y.r1 == x.r1 && y.r2 == x.r1 && (lout[n] & r1b) == 0:
     n2 = _next_live(ip, m, n)
-    if n2 < m && is_tgt[n2] == (0 as byte) && ip[n2].kind == XI_JCC32 && (ip[n2].r1 == (CC_E as byte) || ip[n2].r1 == (CC_NE as byte)) && (lout[n2] & _FL) == 0:
-     if (x.aux == (0 as int)) == (ip[n2].r1 == (CC_E as byte)) { ip[n2].kind = XI_JMP32; ip[n2].r1 = 0 as byte; ip[n2].len = 5; ip[n2].mod = 1 as byte } else: _kill(ip, n2)
+    if n2 < m && is_tgt[n2] == 0 && ip[n2].kind == XI_JCC32 && (ip[n2].r1 == (CC_E as byte) || ip[n2].r1 == (CC_NE as byte)) && (lout[n2] & _FL) == 0:
+     if (x.aux == 0) == (ip[n2].r1 == (CC_E as byte)) { ip[n2].kind = XI_JMP32; ip[n2].r1 = 0; ip[n2].len = 5; ip[n2].mod = 1 } else: _kill(ip, n2)
      _kill(ip, i); _kill(ip, n); chg = true; continue
    if yk == XI_MOVZX8 && y.r2 == x.r1 && (y.r1 == x.r1 || (lout[n] & r1b) == 0):
     nv = (x.aux as uint) & 0xff
-    if nv != 0 || x.sz == (1 as byte) || (lout[n] & _FL) == 0 { nx = x; nx.r1 = y.r1; nx.aux = nv as int; nx.sz = (if nv == 0: 1 else: 0) as byte; nl = xinsn_len(nx); if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1 as byte; _kill(ip, n); chg = true; continue } }
-   if yk == XI_STORE && y.sz == (1 as byte) && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & r1b) == 0 && (x.sz == (0 as byte) || (lout[n] & _FL) == 0) { ny = y; ny.kind = XI_STORE_I; ny.r2 = ((x.aux as uint) & 0xff) as byte; nl = xinsn_len(ny); if nl <= x.len + y.len { ip[n] = ny; ip[n].len = nl; ip[n].mod = 1 as byte; _kill(ip, i); chg = true; continue } }
-  if k == XI_LEA && yk == XI_ALU_RI && y.r1 == x.r1 && ((y.sz as uint) == ALU_ADD || (y.sz as uint) == ALU_SUB) && (lout[n] & _FL) == 0 { dv = if (y.sz as uint) == ALU_ADD: x.aux + y.aux else: x.aux - y.aux; if x64_i32(dv) { nx = x; nx.aux = dv; if dv == (0 as int) { nx.kind = XI_MOV_RR }; nl = xinsn_len(nx); if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1 as byte; _kill(ip, n); chg = true; continue } } }
-  if k == XI_LOAD || k == XI_LOAD_S || k == XI_LEA || k == XI_LEA_RIP || k == XI_MOVZX8 || (k == XI_MOV_RI && x.sz <= (1 as byte)):
-   if yk == XI_MOV_RR && y.r2 == x.r1 && (y.r1 == x.r1 || (lout[n] & r1b) == 0) { nx = x; nx.r1 = y.r1; nl = xinsn_len(nx); if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1 as byte; _kill(ip, n); chg = true; continue } }
+    if nv != 0 || x.sz == 1 || (lout[n] & _FL) == 0 { nx = x; nx.r1 = y.r1; nx.aux = nv as int; nx.sz = (if nv == 0: 1 else: 0) as byte; nl = xinsn_len(nx); if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1; _kill(ip, n); chg = true; continue } }
+   if yk == XI_STORE && y.sz == 1 && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & r1b) == 0 && (x.sz == 0 || (lout[n] & _FL) == 0) { ny = y; ny.kind = XI_STORE_I; ny.r2 = ((x.aux as uint) & 0xff) as byte; nl = xinsn_len(ny); if nl <= x.len + y.len { ip[n] = ny; ip[n].len = nl; ip[n].mod = 1; _kill(ip, i); chg = true; continue } }
+  if k == XI_LEA && yk == XI_ALU_RI && y.r1 == x.r1 && ((y.sz as uint) == ALU_ADD || (y.sz as uint) == ALU_SUB) && (lout[n] & _FL) == 0 { dv = if (y.sz as uint) == ALU_ADD: x.aux + y.aux else: x.aux - y.aux; if x64_i32(dv) { nx = x; nx.aux = dv; if dv == 0 { nx.kind = XI_MOV_RR }; nl = xinsn_len(nx); if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1; _kill(ip, n); chg = true; continue } } }
+  if k == XI_LOAD || k == XI_LOAD_S || k == XI_LEA || k == XI_LEA_RIP || k == XI_MOVZX8 || (k == XI_MOV_RI && x.sz <= 1):
+   if yk == XI_MOV_RR && y.r2 == x.r1 && (y.r1 == x.r1 || (lout[n] & r1b) == 0) { nx = x; nx.r1 = y.r1; nl = xinsn_len(nx); if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1; _kill(ip, n); chg = true; continue } }
    if yk == XI_MOV_RR || yk == XI_LOAD || yk == XI_LOAD_S || yk == XI_LEA || yk == XI_LEA_RIP || yk == XI_STORE:
     n2 = _next_live(ip, m, n)
-    if n2 < m && is_tgt[n2] == (0 as byte) && ip[n2].kind == XI_MOV_RR && ip[n2].r2 == x.r1 && ip[n2].r1 != x.r1 && ((xinsn_reads(y) | xinsn_writes(y)) & (r1b | ((1 as uint) << (ip[n2].r1 as uint)))) == 0 && (lout[n2] & r1b) == 0 { nx = x; nx.r1 = ip[n2].r1; nl = xinsn_len(nx); if nl <= x.len + ip[n2].len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1 as byte; _kill(ip, n2); chg = true; continue } }
+    if n2 < m && is_tgt[n2] == 0 && ip[n2].kind == XI_MOV_RR && ip[n2].r2 == x.r1 && ip[n2].r1 != x.r1 && ((xinsn_reads(y) | xinsn_writes(y)) & (r1b | (1 << (ip[n2].r1 as uint)))) == 0 && (lout[n2] & r1b) == 0 { nx = x; nx.r1 = ip[n2].r1; nl = xinsn_len(nx); if nl <= x.len + ip[n2].len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1; _kill(ip, n2); chg = true; continue } }
   if k == XI_LEA && _fold_lea(ip, m, i, n, is_tgt, lin, lout) { chg = true; continue }
   if k == XI_LOAD:
-   r = x.r1; b = x.r2; disp = x.aux; rb = r1b; bb = (1 as uint) << (b as uint)
-   if x.sz == (1 as byte) && yk == XI_MOVZX8 && y.r2 == r && (y.r1 == r || (lout[n] & rb) == 0) { nx = x; nx.r1 = y.r1; nl = xinsn_len(nx); if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1 as byte; _kill(ip, n); chg = true; continue } }
-   if x.sz == (8 as byte):
-    if ((yk == XI_TEST && y.r1 == r && y.r2 == r) || (yk == XI_ALU_RI && (y.sz as uint) == ALU_CMP && y.r1 == r && y.aux >= ((0 as int) - (128 as int)) && y.aux <= (127 as int))) && (lout[n] & rb) == 0 { ny = XInsn{off=y.off kind=XI_CMP_M r1=b r2=(if yk == XI_TEST: 0 else: (y.aux as uint) & 0xff) as byte sz=2 as byte mod=1 as byte aux=disp}; nl = xinsn_len(ny); if nl <= x.len + y.len { ny.len = nl; ip[n] = ny; _kill(ip, i); chg = true; continue } }
+   r = x.r1; b = x.r2; disp = x.aux; rb = r1b; bb = 1 << (b as uint)
+   if x.sz == 1 && yk == XI_MOVZX8 && y.r2 == r && (y.r1 == r || (lout[n] & rb) == 0) { nx = x; nx.r1 = y.r1; nl = xinsn_len(nx); if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1; _kill(ip, n); chg = true; continue } }
+   if x.sz == 8:
+    if ((yk == XI_TEST && y.r1 == r && y.r2 == r) || (yk == XI_ALU_RI && (y.sz as uint) == ALU_CMP && y.r1 == r && y.aux >= (0 - 128) && y.aux <= 127)) && (lout[n] & rb) == 0 { ny = XInsn{off=y.off kind=XI_CMP_M r1=b r2=(if yk == XI_TEST: 0 else: (y.aux as uint) & 0xff) as byte sz=2 mod=1 aux=disp}; nl = xinsn_len(ny); if nl <= x.len + y.len { ny.len = nl; ip[n] = ny; _kill(ip, i); chg = true; continue } }
     ci = n; folded = false
     for _sk..3:
-     if ci >= m || is_tgt[ci] != (0 as byte): break
+     if ci >= m || is_tgt[ci] != 0: break
      cy = ip[ci]; cyk = cy.kind
      if cyk == XI_ALU_RR && (cy.sz as uint) == ALU_CMP && cy.r1 != cy.r2 && (cy.r1 == r || cy.r2 == r):
-      if (lout[ci] & rb) == 0 { ny = XInsn{off=cy.off kind=XI_CMP_M r1=b r2=(if cy.r1 == r: cy.r2 else: cy.r1) sz=(if cy.r1 == r: 0 else: 1) as byte mod=1 as byte aux=disp}; nl = xinsn_len(ny); if nl <= x.len + cy.len { ny.len = nl; ip[ci] = ny; _kill(ip, i); for kk in i..ci { lout[kk] |= bb }; chg = true; folded = true } }
+      if (lout[ci] & rb) == 0 { ny = XInsn{off=cy.off kind=XI_CMP_M r1=b r2=(if cy.r1 == r: cy.r2 else: cy.r1) sz=(if cy.r1 == r: 0 else: 1) as byte mod=1 aux=disp}; nl = xinsn_len(ny); if nl <= x.len + cy.len { ny.len = nl; ip[ci] = ny; _kill(ip, i); for kk in i..ci { lout[kk] |= bb }; chg = true; folded = true } }
       break
      if !(cyk == XI_MOV_RR || cyk == XI_LEA || cyk == XI_MOV_RI || cyk == XI_MOV32 || cyk == XI_MOVZX8 || ((cyk == XI_LOAD || cyk == XI_LOAD_S) && cy.r2 == b)) || ((xinsn_reads(cy) | xinsn_writes(cy)) & rb) != 0 || (xinsn_writes(cy) & bb) != 0: break
      ci = _next_live(ip, m, ci)
     if folded: continue
-   elif x.sz == (1 as byte) && (lout[n] & rb) == 0 && ((yk == XI_TEST && y.r1 == r && y.r2 == r) || (yk == XI_ALU_RI && (y.sz as uint) == ALU_CMP && y.r1 == r && y.aux >= (0 as int) && y.aux <= (255 as int))):
+   elif x.sz == 1 && (lout[n] & rb) == 0 && ((yk == XI_TEST && y.r1 == r && y.r2 == r) || (yk == XI_ALU_RI && (y.sz as uint) == ALU_CMP && y.r1 == r && y.aux >= 0 && y.aux <= 255)):
     n2 = _next_live(ip, m, n)
-    if n2 < m && is_tgt[n2] == (0 as byte) && ip[n2].kind == XI_JCC32 && (ip[n2].r1 == (CC_E as byte) || ip[n2].r1 == (CC_NE as byte)) && (lout[n2] & _FL) == 0 { ny = XInsn{off=y.off kind=XI_CMP_M r1=b r2=(if yk == XI_TEST: 0 else: (y.aux as uint) & 0xff) as byte sz=3 as byte mod=1 as byte aux=disp}; nl = xinsn_len(ny); if nl <= x.len + y.len { ny.len = nl; ip[n] = ny; _kill(ip, i); chg = true; continue } }
+    if n2 < m && is_tgt[n2] == 0 && ip[n2].kind == XI_JCC32 && (ip[n2].r1 == (CC_E as byte) || ip[n2].r1 == (CC_NE as byte)) && (lout[n2] & _FL) == 0 { ny = XInsn{off=y.off kind=XI_CMP_M r1=b r2=(if yk == XI_TEST: 0 else: (y.aux as uint) & 0xff) as byte sz=3 mod=1 aux=disp}; nl = xinsn_len(ny); if nl <= x.len + y.len { ny.len = nl; ip[n] = ny; _kill(ip, i); chg = true; continue } }
   if k == XI_SETCC && yk == XI_MOVZX8 && y.r1 == x.r1 && y.r2 == x.r1:
    n2 = _next_live(ip, m, n); n3 = if n2 < m: _next_live(ip, m, n2) else: m
-   if n3 < m && is_tgt[n2] == (0 as byte) && is_tgt[n3] == (0 as byte) && ip[n2].kind == XI_TEST && ip[n2].r1 == x.r1 && ip[n2].r2 == x.r1 && ip[n3].kind == XI_JCC32 && (ip[n3].r1 == (CC_E as byte) || ip[n3].r1 == (CC_NE as byte)) && (lout[n3] & (r1b | _FL)) == 0 { cc = x.r2 as uint; if ip[n3].r1 == (CC_E as byte) { cc = cc ^ 1 }; ip[n3].r1 = cc as byte; ip[n3].mod = 1 as byte; _kill(ip, i); _kill(ip, n); _kill(ip, n2); chg = true; continue }
-  if (k == XI_ALU_RR || k == XI_ALU_RI) && (x.sz as uint) != ALU_CMP && yk == XI_TEST && y.r1 == x.r1 && y.r2 == x.r1 { n2 = _next_live(ip, m, n); if n2 < m && is_tgt[n2] == (0 as byte) && ip[n2].kind == XI_JCC32 && (ip[n2].r1 == (CC_E as byte) || ip[n2].r1 == (CC_NE as byte) || ip[n2].r1 == (CC_S as byte)) && (lout[n2] & _FL) == 0 { _kill(ip, n); chg = true } }
+   if n3 < m && is_tgt[n2] == 0 && is_tgt[n3] == 0 && ip[n2].kind == XI_TEST && ip[n2].r1 == x.r1 && ip[n2].r2 == x.r1 && ip[n3].kind == XI_JCC32 && (ip[n3].r1 == (CC_E as byte) || ip[n3].r1 == (CC_NE as byte)) && (lout[n3] & (r1b | _FL)) == 0 { cc = x.r2 as uint; if ip[n3].r1 == (CC_E as byte) { cc = cc ^ 1 }; ip[n3].r1 = cc as byte; ip[n3].mod = 1; _kill(ip, i); _kill(ip, n); _kill(ip, n2); chg = true; continue }
+  if (k == XI_ALU_RR || k == XI_ALU_RI) && (x.sz as uint) != ALU_CMP && yk == XI_TEST && y.r1 == x.r1 && y.r2 == x.r1 { n2 = _next_live(ip, m, n); if n2 < m && is_tgt[n2] == 0 && ip[n2].kind == XI_JCC32 && (ip[n2].r1 == (CC_E as byte) || ip[n2].r1 == (CC_NE as byte) || ip[n2].r1 == (CC_S as byte)) && (lout[n2] & _FL) == 0 { _kill(ip, n); chg = true } }
  chg
 
 _is_rbp_mem(x XInsn) bool:
@@ -401,51 +402,51 @@ _is_rbp_mem(x XInsn) bool:
 
 /// Per-function optimal RBP frame bias (`B = 128` or sliding-window `B > 128`) to convert `disp32` `[rbp+d]` to `disp8`.
 _rbp_bias_pass(ip *XInsn, m uint) bool uses alloc mem:
- n_leave = 0 as uint; n_far = 0 as uint; n_tot = 0 as uint
+ n_leave = 0; n_far = 0; n_tot = 0
  for i in 1..m:
   x = ip[i]; k = x.kind; if k == XI_DEAD: continue
   if k == XI_LEAVE { n_leave++; continue }
-  if _is_rbp_mem(x) { n_tot++; if x.aux < ((0 as int) - (128 as int)) { n_far++ } }
+  if _is_rbp_mem(x) { n_tot++; if x.aux < (0 - 128) { n_far++ } }
  if n_far < 2: return false
  use disps = vec.with_cap<int>(n_tot); for i in 1..m { x = ip[i]; if x.kind != XI_DEAD && _is_rbp_mem(x): disps.push(x.aux) }
  dp = disps.ptr; nd = disps.len; gap = nd >> 1
  while gap > 0 { for i in gap..nd { v = dp[i]; j = i; while j >= gap && dp[j - gap] > v { dp[j] = dp[j - gap]; j -= gap }; dp[j] = v }; gap >>= 1 }
  in0 = 0 as int; in128 = 0 as int
- for i..nd { d = dp[i]; if d >= ((0 as int) - (128 as int)) && d <= (127 as int) { in0++ }; if d >= ((0 as int) - (256 as int)) && d <= (-1 as int) { in128++ } }
+ for i..nd { d = dp[i]; if d >= (0 - 128) && d <= 127 { in0++ }; if d >= (0 - 256) && d <= -1 { in128++ } }
  best_b = 0 as int; best_sav = 0 as int
- sav128 = (in128 - in0) * (3 as int) - (4 as int) - ((n_leave * 4) as int)
- if sav128 > best_sav { best_sav = sav128; best_b = 128 as int }
- r = 0 as uint
+ sav128 = (in128 - in0) * 3 - 4 - ((n_leave * 4) as int)
+ if sav128 > best_sav { best_sav = sav128; best_b = 128 }
+ r = 0
  for l..nd:
-  lo = dp[l]; if lo >= ((0 as int) - (256 as int)): break
+  lo = dp[l]; if lo >= (0 - 256): break
   if l > 0 && lo == dp[l - 1]: continue
-  hi = lo + (255 as int); while r < nd && dp[r] <= hi: r++
-  b = ((0 as int) - (128 as int)) - lo
-  if b <= (128 as int) || b > (0x3fffffff as int) || !x64_i32(dp[0] + b) || !x64_i32(dp[nd - 1] + b): continue
-  ov = (7 as int) + ((n_leave * 7) as int) + (if n_leave == 0: 7 as int else: 0 as int)
-  sav = (((r - l) as int) - in0) * (3 as int) - ov
+  hi = lo + 255; while r < nd && dp[r] <= hi: r++
+  b = ((0 as int) - 128) - lo
+  if b <= 128 || b > (0x3fffffff) || !x64_i32(dp[0] + b) || !x64_i32(dp[nd - 1] + b): continue
+  ov = (7 as int) + ((n_leave * 7) as int) + (if n_leave == 0: 7 else: 0)
+  sav = (((r - l) as int) - in0) * 3 - ov
   if sav > best_sav { best_sav = sav; best_b = b }
- if best_b <= (0 as int): return false
- ip[0].aux = best_b; ip[0].len += if best_b <= (128 as int): 4 else: 7; ip[0].mod = 1 as byte
- for i in 1..m { x = ip[i]; k = x.kind; if k == XI_DEAD { continue }; if k == XI_LEAVE { ip[i].aux = best_b; ip[i].len = if best_b == (128 as int): 5 else: 8; ip[i].mod = 1 as byte; continue }; if _is_rbp_mem(x) { ip[i].aux += best_b; ip[i].len = xinsn_len(ip[i]); ip[i].mod = 1 as byte } }
+ if best_b <= 0: return false
+ ip[0].aux = best_b; ip[0].len += if best_b <= 128: 4 else: 7; ip[0].mod = 1
+ for i in 1..m { x = ip[i]; k = x.kind; if k == XI_DEAD { continue }; if k == XI_LEAVE { ip[i].aux = best_b; ip[i].len = if best_b == 128: 5 else: 8; ip[i].mod = 1; continue }; if _is_rbp_mem(x) { ip[i].aux += best_b; ip[i].len = xinsn_len(ip[i]); ip[i].mod = 1 } }
  true
 
 _store_imm_pass(ip *XInsn, m, tu uint, biased bool, lin const *uint, lout *uint) uses mem:
  is_tgt = tu as const *byte
  for i..m:
   x = ip[i]
-  if biased && x.kind == XI_LEA && x.r2 == (RBP as byte) { n = _next_live(ip, m, i); if n < m && is_tgt[n] == (0 as byte): _= _fold_lea(ip, m, i, n, is_tgt, lin, lout); continue }
-  if x.kind != XI_MOV_RI || x.sz != (0 as byte): continue
-  r = x.r1; n = _next_live(ip, m, i); if n >= m || is_tgt[n] != (0 as byte): continue
+  if biased && x.kind == XI_LEA && x.r2 == (RBP as byte) { n = _next_live(ip, m, i); if n < m && is_tgt[n] == 0: _= _fold_lea(ip, m, i, n, is_tgt, lin, lout); continue }
+  if x.kind != XI_MOV_RI || x.sz != 0: continue
+  r = x.r1; n = _next_live(ip, m, i); if n >= m || is_tgt[n] != 0: continue
   y = ip[n]; si = n
-  if !(y.kind == XI_STORE && (y.sz == (4 as byte) || y.sz == (8 as byte)) && y.r2 == r && y.r1 != r):
+  if !(y.kind == XI_STORE && (y.sz == 4 || y.sz == 8) && y.r2 == r && y.r1 != r):
    if y.kind == XI_STORE || y.kind == XI_LOAD || y.kind == XI_MOV_RR || y.kind == XI_LEA || y.kind == XI_LEA_RIP:
     n2 = _next_live(ip, m, n)
-    if n2 < m && is_tgt[n2] == (0 as byte) && ip[n2].kind == XI_STORE && (ip[n2].sz == (4 as byte) || ip[n2].sz == (8 as byte)) && ip[n2].r2 == r && ip[n2].r1 != r && ((xinsn_reads(y) | xinsn_writes(y)) & ((1 as uint) << (r as uint))) == 0 { si = n2 } else: continue
+    if n2 < m && is_tgt[n2] == 0 && ip[n2].kind == XI_STORE && (ip[n2].sz == 4 || ip[n2].sz == 8) && ip[n2].r2 == r && ip[n2].r1 != r && ((xinsn_reads(y) | xinsn_writes(y)) & (1 << (r as uint))) == 0 { si = n2 } else: continue
    else: continue
   st = ip[si]
-  if st.aux < ((0 as int) - (128 as int)) || st.aux > (127 as int) || (lout[si] & ((1 as uint) << (r as uint))) != 0: continue
-  ny = XInsn{off=st.off kind=XI_STORE_I r1=st.r1 r2=((st.aux as uint) & 0xff) as byte sz=st.sz mod=1 as byte aux=x.aux}
+  if st.aux < (0 - 128) || st.aux > (127) || (lout[si] & (1 << (r as uint))) != 0: continue
+  ny = XInsn{off=st.off kind=XI_STORE_I r1=st.r1 r2=((st.aux as uint) & 0xff) as byte sz=st.sz mod=1 aux=x.aux}
   nl = xinsn_len(ny); if nl <= x.len + st.len { ny.len = nl; ip[si] = ny; _kill(ip, i) }
 
 opt_fn(a *Asm, pro_keep uint) uses alloc: trust { _opt_fn_impl(a, pro_keep) }
@@ -468,25 +469,25 @@ _opt_fn_impl(a *Asm, pro_keep uint) uses alloc mem:
  if _peep_pass(ip, m, tu, lip, lop) { _stlf_pass(cp, ip, m, tu); _liveness(cp, ip, m, lip, lop, lrp, lwp); _= _peep_pass(ip, m, tu, lip, lop); if has_j { has_j = _cfg_pass(ip, m, tu) }; _liveness(cp, ip, m, lip, lop, lrp, lwp) }
  biased = has_pro && !a.fn_raw_rbp && _rbp_bias_pass(ip, m)
  _store_imm_pass(ip, m, tu, biased, lip, lop)
- cur = 0 as uint
+ cur = 0
  if has_j:
   for _r..6:
-   cur = 0 as uint; for i..m { np[i] = cur; cur += ip[i].len }; np[m] = cur; chg = false
-   for i..m { k = ip[i].kind; if k == XI_JMP32 || k == XI_JCC32 { t = ip[i].aux as uint; d = if t > i: (np[t] as int) - ((np[i] + ip[i].len) as int) else: (np[t] as int) - ((np[i] + 2) as int); if d >= ((0 as int) - (128 as int)) && d <= (127 as int) { ip[i].kind = if k == XI_JMP32: XI_JMP8 else: XI_JCC8; ip[i].len = 2; ip[i].mod = 1 as byte; chg = true } } }
+   cur = 0; for i..m { np[i] = cur; cur += ip[i].len }; np[m] = cur; chg = false
+   for i..m { k = ip[i].kind; if k == XI_JMP32 || k == XI_JCC32 { t = ip[i].aux as uint; d = if t > i: (np[t] as int) - ((np[i] + ip[i].len) as int) else: (np[t] as int) - ((np[i] + 2) as int); if d >= (0 - 128) && d <= 127 { ip[i].kind = if k == XI_JMP32: XI_JMP8 else: XI_JCC8; ip[i].len = 2; ip[i].mod = 1; chg = true } } }
    if !chg: break
-   if _r == 5 { cur = 0 as uint; for i..m { np[i] = cur; cur += ip[i].len }; np[m] = cur }
+   if _r == 5 { cur = 0; for i..m { np[i] = cur; cur += ip[i].len }; np[m] = cur }
  else { for i..m { np[i] = cur; cur += ip[i].len }; np[m] = cur }
  a.tmp_code.clear(); if cur > a.tmp_code.cap: a.tmp_code.reserve(cur)
- cp_u = a.code.ptr as uint; i = 0 as uint
+ cp_u = a.code.ptr as uint; i = 0
  while i < m:
   x = ip[i]; k = x.kind; if k == XI_DEAD { i++; continue }
   if k == XI_PROLOG:
    if pro_keep > 0 { memcpy((a.tmp_code.ptr as uint + a.tmp_code.len) as *byte, (cp_u + x.off) as const *byte, pro_keep); a.tmp_code.len += pro_keep }
-   if x.aux > (0 as int) { nb = ((0 as int) - x.aux) as uint; a.tmp_code.push_byte(0x48 as byte); a.tmp_code.push_byte(0x8d as byte); if x.aux <= (128 as int) { a.tmp_code.push_byte(0x6d as byte); a.tmp_code.push_byte((nb & 0xff) as byte) } else { a.tmp_code.push_byte(0xad as byte); a.tmp_code.push_byte((nb & 0xff) as byte); a.tmp_code.push_byte(((nb >> 8) & 0xff) as byte); a.tmp_code.push_byte(((nb >> 16) & 0xff) as byte); a.tmp_code.push_byte(((nb >> 24) & 0xff) as byte) } }
+   if x.aux > (0) { nb = ((0 as int) - x.aux) as uint; a.tmp_code.push_byte(0x48); a.tmp_code.push_byte(0x8d); if x.aux <= 128 { a.tmp_code.push_byte(0x6d); a.tmp_code.push_byte((nb & 0xff) as byte) } else { a.tmp_code.push_byte(0xad); a.tmp_code.push_byte((nb & 0xff) as byte); a.tmp_code.push_byte(((nb >> 8) & 0xff) as byte); a.tmp_code.push_byte(((nb >> 16) & 0xff) as byte); a.tmp_code.push_byte(((nb >> 24) & 0xff) as byte) } }
    i++; continue
   if x64_is_j(k) { t = x.aux as uint; rel = (np[t] as int) - ((np[i] + x.len) as int); xinsn_emit(&a.tmp_code, x, rel); i++; continue }
-  if x.mod == (0 as byte) { rs = x.off; rl = x.len; j = i + 1; while j < m && ip[j].kind != XI_DEAD && ip[j].kind != XI_PROLOG && !x64_is_j(ip[j].kind) && ip[j].mod == (0 as byte) && ip[j].off == rs + rl { rl += ip[j].len; j++ }; memcpy((a.tmp_code.ptr as uint + a.tmp_code.len) as *byte, (cp_u + rs) as const *byte, rl); a.tmp_code.len += rl; i = j; continue }
-  xinsn_emit(&a.tmp_code, x, 0 as int); i++
+  if x.mod == 0 { rs = x.off; rl = x.len; j = i + 1; while j < m && ip[j].kind != XI_DEAD && ip[j].kind != XI_PROLOG && !x64_is_j(ip[j].kind) && ip[j].mod == 0 && ip[j].off == rs + rl { rl += ip[j].len; j++ }; memcpy((a.tmp_code.ptr as uint + a.tmp_code.len) as *byte, (cp_u + rs) as const *byte, rl); a.tmp_code.len += rl; i = j; continue }
+  xinsn_emit(&a.tmp_code, x, 0); i++
  if a.tmp_code.len != np[m]: return
  if a.tmp_code.len > 0 { if a.fn_p + a.tmp_code.len > a.code.cap { a.code.reserve(a.fn_p + a.tmp_code.len - a.code.len) }; memcpy((a.code.ptr as uint + a.fn_p) as *byte, a.tmp_code.ptr, a.tmp_code.len) }
  a.code.len = a.fn_p + a.tmp_code.len; a.last_patch = 0xffffffffffffffff; w = a.fn_sf

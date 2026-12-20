@@ -1,0 +1,62 @@
+/// One fresh HTTP/1.1 connection per request. Report every partial run before exiting.
+import links
+import std/http
+import std/par
+import std/sort
+import std/str
+import std/vec
+
+_host="127.0.0.1"
+
+_rank(s []uint,p uint) uint:
+ if s.len==0: return 0
+ s[(s.len*p-1)/100]
+
+_report(samples []uint,port,planned,failed_ns uint):
+ n=samples.len
+ failed=if n<planned: 1 else: 0
+ sort.slice_u64(samples)
+ b=str.buf_new()
+ b.push(f"port={port} planned={planned} attempted={n+failed} completed={n} failed={failed}")
+ if failed>0: b.push(f" failed_ns={failed_ns}")
+ if n>0:
+  b.push(f" p50_ns={_rank(samples,50)} p95_ns={_rank(samples,95)} p99_ns={_rank(samples,99)} max_ns={samples[n-1]}")
+ puts(b.as_str())
+
+_get(eager bool,port,size uint) http.Resp!net|badhttp|limit:
+ if eager: return http.request_ordered("GET",_host,port,"/","","",size,5000)?
+ http.request_timeout("GET",_host,port,"/","","",size,5000)?
+
+_run(count,size,pause_us uint,eager bool):
+ listener=http.serve_listen(_host,0) !_: exit(1)
+ port=listener.port() !_: exit(1)
+ body=str.repeat("x",size)
+ page=str.repeat("x",size)
+ samples=vec.with_cap<uint>(count)
+ server=par.go(links.serve,links.Server{=listener page count}) !_: exit(1)
+ for i..count:
+  if i>0&&pause_us>0: sleep_ns(pause_us*1000)
+  start=clock_ns()
+  response=_get(eager,port,size) !_{ _report(samples.as_slice(),port,count,clock_ns()-start); exit(1) }
+  elapsed=clock_ns()-start
+  if response.status!=200||response.body()!=body.as_str():
+   _report(samples.as_slice(),port,count,elapsed)
+   eputs("Unexpected response")
+   exit(1)
+  samples.push(elapsed)
+ _report(samples.as_slice(),port,count,0)
+ if !server.join(): exit(1)
+
+main() uses alloc io net sync panic:
+ if args_len()!=5||!(arg(3) in "first","eager"):
+  eputs("usage: latency COUNT BYTES first|eager PAUSE_US")
+  exit(2)
+ count=str.parse_u64(arg(1)) !_: exit(2)
+ size=str.parse_u64(arg(2)) !_: exit(2)
+ pause=str.parse_u64(arg(4)) !_: exit(2)
+ if count==0||count>1_000_000||size>4_194_304||pause>60_000_000: exit(2)
+ _run(count,size,pause,arg(3)=="eager")
+
+test "nearest-rank latency":
+ s uint[4]=[1,4,5,9]
+ assert(_rank(s[..],50)==4&&_rank(s[..],99)==9)

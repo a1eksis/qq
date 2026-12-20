@@ -359,6 +359,21 @@ f() uses alloc sync:
 """,
         selfhost_strict=True,
     ),
+    *[
+        Case(
+            "pool_" + name, "temporal", "check", "err:" + code,
+            "import std/sync\nf() uses io alloc sync panic:\n p=sync.pool_new(1)?\n " + body + "\n",
+            selfhost_strict=True,
+        )
+        for name, code, body in (
+            ("move", "E123", "q=p; p.wait(); q.wait()"),
+            ("double_close", "E123", "p.close(); p.close()"),
+            ("drop_close", "E123", "drop_val(&p); p.close()"),
+            ("borrow", "E130", "q=&p; p.close(); q.wait()"),
+            ("old_pointer", "E116", "q *sync.Pool=p; q.wait()"),
+            ("duplicate", "E105", "q=sync.Pool{state=p.state}; q.wait()"),
+        )
+    ],
     Case(
         "p05_par_map_nonsend_err", "temporal", "check", "err:E134",
         """import std/par

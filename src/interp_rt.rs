@@ -320,8 +320,8 @@ impl Vm<'_> {
         }
     }
 
-    pub(crate) fn rt_tcp_connect(&mut self, hp: u64, hl: u64, port: u64) -> Option<u64> {
-        if port > 65535 { return Some(u64::MAX); }
+    pub(crate) fn rt_tcp_connect(&mut self, hp: u64, hl: u64, port: u64, ms: u64) -> Option<u64> {
+        if port > 65535 || ms > i32::MAX as u64 { return Some(u64::MAX); }
         let host = self.read_string(hp, hl)?;
         if host.is_empty() { return Some(u64::MAX); }
         let fd = self.tr(next_free_fd(&self.socks, SOCK_FD_BASE, MAX_SOCKS), 0x22)?;
@@ -332,7 +332,10 @@ impl Vm<'_> {
             let Some(a) = it.find(SocketAddr::is_ipv4) else { return Some(u64::MAX); };
             a
         };
-        let Ok(s) = TcpStream::connect(addr) else { return Some(u64::MAX); };
+        let result = if ms == 0 { TcpStream::connect(addr) } else {
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(ms))
+        };
+        let Ok(s) = result else { return Some(u64::MAX); };
         self.socks.insert(fd, GuestSock::Stream(s));
         Some(fd as u64)
     }
@@ -381,7 +384,7 @@ impl Vm<'_> {
         if rc < 0 { return Some(u64::MAX); }
         for i in 0..n {
             let out: u64 = if bad[i] { 4 } else {
-                let rv = pf[i].revents;
+                let rv = if rc == 0 { 0 } else { pf[i].revents };
                 u64::from(rv & 0x1 != 0) | (u64::from(rv & 0x4 != 0) << 1)
                     | (u64::from(rv & (0x8 | 0x20) != 0) << 2) | (u64::from(rv & 0x10 != 0) << 3)
             };
@@ -406,11 +409,15 @@ fn unix_poll(fds: &mut [PollFd], timeout: i32) -> i32 {
     type NfdsT = std::ffi::c_ulong;
     unsafe extern "C" { fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32; }
     let ptr = if fds.is_empty() { std::ptr::null_mut() } else { fds.as_mut_ptr() };
+    let start = std::time::Instant::now();
+    let mut ms = timeout;
     loop {
         // SAFETY: `ptr` is null when `fds` is empty, otherwise points to `fds.len()` initialized `PollFd` values.
-        let rc = unsafe { poll(ptr, fds.len() as NfdsT, timeout) };
-        if rc < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted { continue; }
-        return rc;
+        let rc = unsafe { poll(ptr, fds.len() as NfdsT, ms) };
+        if rc >= 0 || std::io::Error::last_os_error().kind() != ErrorKind::Interrupted { return rc; }
+        let elapsed = start.elapsed().as_millis();
+        if elapsed >= timeout as u128 { return 0; }
+        ms = timeout - elapsed as i32;
     }
 }
 

@@ -104,7 +104,7 @@ _emit_iface_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
 
 _emit_fn_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
  fid = ci.r1; f = g.sm.fns[fid]
- eb_m = g.eb.len; rp_n = 0 as uint
+ eb_m = g.eb.len; rp_n = 0
  if ci.rk == RK_METHOD:
   if ci.r2 != 0 { ew(g, "qqv_self") }
   else:
@@ -264,14 +264,17 @@ _emit_tcp_host(g *CGen, ex ast.Expr, conn bool):
  w(g, "qqt_str "); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
  ew(g, if conn: "qq_tcp_conn" else: "qq_tcp_listen")
  ew(g, "((uint64_t)(uintptr_t)"); ew_tm(g, tm); ew(g, ".ptr,"); ew_tm(g, tm); ew(g, ".len,")
- m = g.eb.len; _a_eb(g, ex, 1, T_U64)
- if conn:
-  if ex.ival==3:
-   // Freeze the port before evaluating a possibly effectful write_first.
-   port=next_tmp(g)
-   w(g, "uint64_t "); w_tm(g,port); wb(g,'='); eb_flush(g,m); w(g,";\n")
-   ew_tm(g,port)
-  ewb(g,','); _a_eb(g,ex,2,T_BOOL)
+ // Freeze each scalar before the next operand can mutate it.
+ n=if conn: 4 else: 2
+ for i in 1..n:
+  if i>1: ewb(g,',')
+  m=g.eb.len
+  _a_eb(g,ex,i,if i==1: T_U64 elif i==2: T_BOOL else: T_I64)
+  if i+1<ex.ival:
+   v=next_tmp(g)
+   w(g,"uint64_t "); w_tm(g,v)
+   wb(g,'='); eb_flush(g,m); w(g,";\n")
+   ew_tm(g,v)
  ewb(g,')')
 
 emit_fstr(g *CGen, ex ast.Expr, ei ExprInfo) uses alloc mem:
@@ -362,7 +365,7 @@ _emit_opt_str(g *CGen, ex ast.Expr, rty uint, fn_ str):
 emit_closure(g *CGen, ei ExprInfo) uses alloc mem:
  if ei.r4 == 0 { ew(g, "((qqt_clos){(uint64_t)(uintptr_t)&qqf_"); ewu(g, ei.r1); ew(g, ",NULL})"); return }
  if ei.r2 != ast.NO:
-  seen = false; j = 0 as uint
+  seen = false; j = 0
   while j < g.clos_lids.len { if g.clos_lids[j] == ei.r2 { seen = true; break }; j += 2 }
   if !seen { g.clos_lids.push(ei.r2); g.clos_lids.push(ei.r4) }
  for ci..ei.r4:

@@ -253,8 +253,7 @@ impl Lowerer<'_> {
         match rf {
             RuntimeFn::OpenFd | RuntimeFn::TcpConnect => {
                 self.push_rt_str(args, 0, &mut rt_args)?;
-                rt_args.push(self.arg_scalar(args, 1)?);
-                rt_args.push(self.arg_scalar(args, 2)?);
+                for i in 1..rf.arity() - 1 { rt_args.push(self.arg_scalar(args, i)?); }
             }
             RuntimeFn::Rename => {
                 self.push_rt_str(args, 0, &mut rt_args)?;

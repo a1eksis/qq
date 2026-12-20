@@ -260,7 +260,7 @@ _req_impl(method,host str,port uint,path,eh,body str,max_body uint,has_to bool,t
  dl=if has_to: clock_ns()+(to_ms as uint)*1_000_000 else: 0
  // A write-first connection is pending until the reply. Do not replay a failed write.
  first=has_to&&!raw_order&&0<rb.len<=2048
- c=if first: net.connect_for_write(host,port)? else: net.connect(host,port)?
+ c=if has_to: net.connect_timeout(host,port,to_ms,first)? else: net.connect(host,port)?
  if has_to: c.set_nonblock(true)?
  trust { _write_to(&c,rb.ptr as const *byte,rb.len,has_to,dl,first) } else net
  raw=str.buf_new(); hs=vec.with_cap<Header>(4); h=_read_to(&c,&raw,&hs,max_body,is_head,has_to,dl)?
@@ -268,7 +268,7 @@ _req_impl(method,host str,port uint,path,eh,body str,max_body uint,has_to bool,t
 
 /// Sends an HTTP/1.1 request (`extra_hdrs` is `Name: Value\r\n` lines, validated against injection).
 request(method,host str,port uint,path,extra_hdrs,body str,max_body uint) Resp!net|badhttp|limit uses alloc io net: _req_impl(method,host,port,path,extra_hdrs,body,max_body,false,0,false)?
-/// Like `request`, enforcing a total `poll_fds` read/write budget in milliseconds (`1..=86_400_000`).
+/// Shares one millisecond budget (1..=86_400_000) across connection, writes and reads. Synchronous DNS cannot be interrupted.
 request_timeout(method,host str,port uint,path,extra_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net { 1<=timeout_ms<=_MAX_TO_MS else badhttp; _req_impl(method,host,port,path,extra_hdrs,body,max_body,true,timeout_ms,false)? }
 /// Like `request_timeout`, emitting validated `ordered_hdrs` verbatim in caller order (appending `Host`/`Connection: close`/`Content-Length` only when omitted).
 request_ordered(method,host str,port uint,path,ordered_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net { 1<=timeout_ms<=_MAX_TO_MS else badhttp; _req_impl(method,host,port,path,ordered_hdrs,body,max_body,true,timeout_ms,true)? }
@@ -283,7 +283,7 @@ patch(host str,port uint,path,ct,body str,max_body uint) Resp!net|badhttp|limit 
 del(host str,port uint,path str,max_body uint) Resp!net|badhttp|limit uses alloc io net: request("DELETE",host,port,path,"","",max_body)?
 
 /// Fetch an HTTP(S) URL into an owned buffer, up to max_body bytes.
-/// HTTP uses this module directly and returns only 2xx bodies. Its timeout covers I/O after connect.
+/// HTTP uses this module directly and returns only 2xx bodies. Its timeout covers TCP connection and I/O. DNS may take longer.
 /// HTTPS uses curl with certificate checks and HTTPS-only redirects. Use curl 8.4+ to cap unknown-length transfers in flight.
 get_url(address str,max_body uint=4194304,timeout_s uint=15) str.Buf!badurl|fetch|limit|io uses net io alloc:
  u=url.parse(address)?

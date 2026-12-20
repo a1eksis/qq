@@ -16,13 +16,13 @@ _usage():
 
 main() int uses io alloc mem sync net:
  n = os.argc()
- if n <= 1 { _usage(); return 0 as int }
+ if n <= 1 { _usage(); return 0 }
  cmd = os.argv(1)
- if cmd in "-h","--help" { _usage(); return 0 as int }
+ if cmd in "-h","--help" { _usage(); return 0 }
  if cmd == "help":
   if n >= 3: return refs.cmd_help(os.argv(2))
-  _usage(); return 0 as int
- if cmd in "-V","--version","version" { io.print("qq "); io.println(qq_version()); return 0 as int }
+  _usage(); return 0
+ if cmd in "-V","--version","version" { io.print("qq "); io.println(qq_version()); return 0 }
  for hi in 2..n:
   ha = os.argv(hi)
   if ha == "--": break
@@ -30,7 +30,7 @@ main() int uses io alloc mem sync net:
  if cmd=="explain": return cmd_explain(2,n)
  if pkg_mod.is_pkg_cmd(cmd): return pkg_mod.run_pkg(cmd, 2, n)
  if cmd == "init":
-  if n < 3 { io.eprintln("usage: qq init <name>"); return 2 as int }
+  if n < 3 { io.eprintln("usage: qq init <name>"); return 2 }
   return init.run_init(os.argv(2))
  if cmd == "serve": return serve.run(2,n)
  if cmd == "lsp": return lsp.run_lsp()
@@ -51,7 +51,7 @@ main() int uses io alloc mem sync net:
  if cmd in "test","t","d": return _cmd_test(2,n,cmd)
  io.eprint("qq: unknown command '"); io.eprint(cmd); io.eprintln("'")
  _usage()
- 2 as int
+ 2
 
 _is_a64(t str) bool: t == "aarch64" || t == "arm64" || t == "macho" || t == "fast"
 _is_x64_lin(t str) bool: t == "x86_64-linux" || t == "x64-linux"
@@ -59,6 +59,7 @@ _is_x64_win(t str) bool: t == "x86_64-windows" || t == "x64-windows" || t == "pe
 _is_x64_raw(t str) bool: t == "x86_64-raw" || t == "x64-raw"
 _is_rv64_lin(t str) bool: t == "riscv64-linux" || t == "rv64-linux"
 _is_rv64_raw(t str) bool: t == "riscv64-raw" || t == "rv64-raw"
+_is_rv32_raw(t str) bool: t == "riscv32-raw" || t == "rv32-raw"
 _is_wasm(t str) bool: t == "wasm32" || t == "wasm"
 _is_web(t str) bool: t == "web" || t == "wasm-web"
 _is_run_tgt(t str) bool: _is_a64(t) || t == "native" || _is_wasm(t) || _is_web(t) || t == "interp"
@@ -67,7 +68,7 @@ _def_out(t str) str:
  if t == "c11": "a.c"
  elif _is_wasm(t): "a.wasm"
  elif _is_web(t): "web_out"
- elif t == "aarch64-raw" || _is_x64_raw(t) || _is_rv64_raw(t): "a.bin"
+ elif t == "aarch64-raw" || _is_x64_raw(t) || _is_rv64_raw(t) || _is_rv32_raw(t): "a.bin"
  elif _is_x64_win(t): "a.exe"
  else: "a.out"
 
@@ -144,8 +145,8 @@ _compile_c_bin(sp *Pool, c_src str, out str, opt str) bool:
  av.push(tmp_c); av.push("-o"); av.push(link_out)
  if !is_mac: av.push("-lm")
  rc = os.exec(av.as_slice())
- ok = rc == (0 as int) && valid_output(out, fs.path_kind(out))
- if ok && (!fs.is_file(link_out) || sys_rename(link_out, out) != (0 as int)):
+ ok = rc == 0 && valid_output(out, fs.path_kind(out))
+ if ok && (!fs.is_file(link_out) || sys_rename(link_out, out) != 0):
   fs.copy_file_ex(link_out, out, true) !_ { io.eprint("qq: move failed: "); io.eprintln(out); ok = false }
  fs.remove_all(stage_dir) !_: _ = 0
  ok
@@ -153,51 +154,54 @@ _compile_c_bin(sp *Pool, c_src str, out str, opt str) bool:
 _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str) int:
  if _is_a64(tgt):
   use b = a64_gen.emit_macho_ex(sm, entry, release, is_test, unchecked)
-  return if write_buf_out(out, b.len > 0, "aarch64: frame/branch out of range", &b, true): 0 as int else: 1 as int
+  return if write_buf_out(out, b.len > 0, "aarch64: frame/branch out of range", &b, true): 0 else: 1
  if tgt == "aarch64-linux":
   use r = a64_gen.emit_linux_elf_ex(sm, entry, release, is_test, unchecked)
-  return if write_buf_out(out, r.ok, r.err, &r.buf, true): 0 as int else: 1 as int
+  return if write_buf_out(out, r.ok, r.err, &r.buf, true): 0 else: 1
  if tgt == "aarch64-raw":
   use r = a64_gen.emit_raw_ex(sm, entry, release, unchecked)
-  return if write_buf_out(out, r.ok, r.err, &r.buf, false): 0 as int else: 1 as int
+  return if write_buf_out(out, r.ok, r.err, &r.buf, false): 0 else: 1
  if _is_x64_lin(tgt):
   use r = x64_gen.emit_linux_ex(sm, entry, release, is_test, unchecked)
-  return if write_buf_out(out, r.ok, r.err, &r.data, true): 0 as int else: 1 as int
+  return if write_buf_out(out, r.ok, r.err, &r.data, true): 0 else: 1
  if _is_x64_win(tgt):
   use r = x64_gen.emit_windows_ex(sm, entry, release, is_test, unchecked)
-  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
+  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
  if _is_x64_raw(tgt):
   use r = x64_gen.emit_raw_ex(sm, entry, release, unchecked)
-  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
+  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
  if _is_rv64_lin(tgt):
   use r = rv64_gen.emit_linux_ex(sm, entry, release, unchecked)
-  return if write_buf_out(out, r.ok, r.err, &r.data, true): 0 as int else: 1 as int
+  return if write_buf_out(out, r.ok, r.err, &r.data, true): 0 else: 1
  if _is_rv64_raw(tgt):
   use r = rv64_gen.emit_raw_ex(sm, entry, release, unchecked)
-  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
+  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
+ if _is_rv32_raw(tgt):
+  use r = rv32_gen.emit_raw_ex(sm, entry, release, unchecked)
+  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
  if _is_wasm(tgt) || _is_web(tgt):
   use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked, _is_web(tgt))
-  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 as int else: 1 as int
+  return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
  if tgt == "c11":
-  return if write_file_out(out, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), false): 0 as int else: 1 as int
+  return if write_file_out(out, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), false): 0 else: 1
  if tgt == "native":
-  return if _compile_c_bin(sp, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), out, opt): 0 as int else: 1 as int
+  return if _compile_c_bin(sp, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), out, opt): 0 else: 1
  io.eprint("qq: unsupported target "); io.eprintln(tgt)
- 2 as int
+ 2
 
 _emit_web_bundle(sp *Pool, sm *tys.Sema, entry uint, release, unchecked bool, out, title str) int:
  use r = wasm_gen.emit_wasm_ex(sm, entry, release, false, unchecked, true)
- if !r.ok { io.eprint("qq: "); io.eprintln(r.err); return 1 as int }
+ if !r.ok { io.eprint("qq: "); io.eprintln(r.err); return 1 }
  d = if out.len > 1 && out[out.len - 1] == '/': out[0..out.len - 1] else: out
  k = fs.path_kind(d)
- if k == fs.PK_MISSING { fs.mkdir_all(d) !_ { io.eprint("qq: mkdir failed: "); io.eprintln(d); return 1 as int } }
- elif k != fs.PK_DIR { io.eprint("qq: not a directory: "); io.eprintln(d); return 1 as int }
+ if k == fs.PK_MISSING { fs.mkdir_all(d) !_ { io.eprint("qq: mkdir failed: "); io.eprintln(d); return 1 } }
+ elif k != fs.PK_DIR { io.eprint("qq: not a directory: "); io.eprintln(d); return 1 }
  use js = wasm_web.web_js_runtime("app.wasm")
  use html = wasm_web.web_index_html(title)
  ok = write_file_out(join2(sp, d, "/app.wasm"), r.data.as_str(), false)
  if ok: ok = write_file_out(join2(sp, d, "/qq_web.js"), js.as_str(), false)
  if ok: ok = write_file_out(join2(sp, d, "/index.html"), html.as_str(), false)
- if ok: 0 as int else: 1 as int
+ if ok: 0 else: 1
 
 _write_wasm_runner(sp *Pool, wasm_p str, is_test, is_web bool) str:
  use js = if is_web: wasm_web.web_node_runner(wasm_p, is_test) else: wasm_node.node_runner(wasm_p, is_test)
@@ -287,7 +291,7 @@ _cmd_test(st,n uint,cmd str) int:
  if cmd=="d": fl.diff=true
  if fl.affected.len>0 && fl.files.len>1 { io.eprintln("qq test --affected: specify one root file"); return 2 }
  if fl.target=="ERR": return 2
- if !_is_run_tgt(fl.target) { io.eprint("qq test: unsupported target "); io.eprintln(fl.target); return 2 as int }
+ if !_is_run_tgt(fl.target) { io.eprint("qq test: unsupported target "); io.eprintln(fl.target); return 2 }
  use paths=pool_new()
  if fl.files.len == 0 { ent = resolve_entry(&paths); if ent.len==0 { return 2 }; fl.files.push(ent) }
  web = _is_web(fl.target)
@@ -338,11 +342,11 @@ _cmd_test(st,n uint,cmd str) int:
   use sp=pool_new()
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" else: "")
   js_p = ""; dbin = ""
-  bok = if use_interp: true else: _emit_target(&sp, &sm, ast.NO, fl.target, "0", fl.release, true, fl.unchecked, bin) == (0 as int)
+  bok = if use_interp: true else: _emit_target(&sp, &sm, ast.NO, fl.target, "0", fl.release, true, fl.unchecked, bin) == 0
   if bok && wasm { js_p = _write_wasm_runner(&sp, bin, true, web); if js_p.len == 0: bok = false }
   if bok && fl.diff:
    dbin = tmp_path(&sp, "tdf", "")
-   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin) != (0 as int): bok = false
+   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin) != 0: bok = false
   if !bok:
    total += cases.len; failed += cases.len
    for ti..cases.len:
@@ -359,9 +363,9 @@ _cmd_test(st,n uint,cmd str) int:
    if use_interp:
     if res=interp.test_fn(&sm,fid,fl.as_json,fl.release): ok=res
     else { skipped=true; ok=true }
-   else: ok=_exec_test_idx(wasm,fl.as_json,bin,js_p,idx_s)==(0 as int)
+   else: ok=_exec_test_idx(wasm,fl.as_json,bin,js_p,idx_s)==0
    if ok&&fl.diff:
-    ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==(0 as int)
+    ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==0
     if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json,fl.release) ?? true
    if !ok { failed++; skipped=false }
    elif skipped: skips++
@@ -388,4 +392,4 @@ _cmd_test(st,n uint,cmd str) int:
    sb.push(" passed, "); sb.push_u64(failed); sb.push(" failed")
   if skips>0 { sb.push(", "); sb.push_u64(skips); sb.push(" skipped") }
  io.println(sb.as_str())
- if failed > 0: 1 as int else: 0 as int
+ if failed > 0: 1 else: 0

@@ -61,17 +61,17 @@ patch_pos_frame(g *AGen, p uint) uses alloc mem: patch_pos_frame_ex(g, p, false)
 patch_pos_frame_ex(g *AGen, p uint, can_del bool) uses alloc mem:
  fsz = pool.align_u(g.tmax, 16)
  if fsz >= (1 << 28) { g.has_err = true; return }
- if can_del && fsz <= 512 && p + 1 < g.a.words.len && g.a.words[p + 1] == (0xa9007bfd as word):
+ if can_del && fsz <= 512 && p + 1 < g.a.words.len && g.a.words[p + 1] == 0xa9007bfd:
   q = ((0 - (fsz as int)) >> 3) as uint
   g.a.words[p] = (0xa9800000 | ((q & 0x7f) << 15) | (30 << 10) | (31 << 5) | 29) as word
-  g.a.words[p + 1] = 0 as word
+  g.a.words[p + 1] = 0
  else: _patch_sp_adj(g, p, fsz, true)
  for i..g.ep_patches.len:
   ep = g.ep_patches[i]
-  if can_del && fsz <= 504 && ep > 0 && g.a.words[ep - 1] == (0xa9407bfd as word):
+  if can_del && fsz <= 504 && ep > 0 && g.a.words[ep - 1] == 0xa9407bfd:
    q = (fsz >> 3) & 0x7f
    g.a.words[ep - 1] = (0xa8c00000 | (q << 15) | (30 << 10) | (31 << 5) | 29) as word
-   g.a.words[ep] = 0 as word
+   g.a.words[ep] = 0
   else: _patch_sp_adj(g, ep, fsz, false)
  g.ep_patches.clear()
 
@@ -409,8 +409,8 @@ try_ret_agg(g *AGen, eid uint) bool uses alloc mem:
  if ex.kind == EK_STRUCT && ei.ty == f.ret && a64_opt5.try_ret_struct(g, eid): return true
  if ex.kind == EK_STR && ei.ty == f.ret:
   ld_sret(g, 0); ro = intern_ro(g, ex.s); a64_rt.emit_ro_addr(&g.a, 1, ro)
-  if ex.s.len == 0: g.a.stp_off(1, 31, 0, 0 as int)
-  else { g.a.mov_imm64(15, ex.s.len); g.a.stp_off(1, 15, 0, 0 as int) }
+  if ex.s.len == 0: g.a.stp_off(1, 31, 0, 0)
+  else { g.a.mov_imm64(15, ex.s.len); g.a.stp_off(1, 15, 0, 0) }
   if f.fallible: g.a.movz(1, 0, 0)
   emit_epilog(g); return true
  if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL && ei.ty == f.ret && !is_sp_param(g, ei.r1):
@@ -441,8 +441,8 @@ try_fast_agg_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:
  if ck == EK_STR && cei.ty == tt:
   a64_expr.emit_addr(g, st.a)
   ro = intern_ro(g, ce.s); a64_rt.emit_ro_addr(&g.a, 1, ro)
-  if ce.s.len == 0: g.a.stp_off(1, 31, 0, 0 as int)
-  else { g.a.mov_imm64(15, ce.s.len); g.a.stp_off(1, 15, 0, 0 as int) }
+  if ce.s.len == 0: g.a.stp_off(1, 31, 0, 0)
+  else { g.a.mov_imm64(15, ce.s.len); g.a.stp_off(1, 15, 0, 0) }
   return true
  if ck == EK_NONE:
   a64_expr.emit_addr(g, st.a); emit_zero(g, 0, sz); return true
@@ -467,7 +467,7 @@ _load_str_regs(g *AGen, eid, rptr, rlen uint) bool uses alloc mem:
   if is_sp_param(g, lid) { ld_loc(g, rptr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, rlen, g.sp_len[lid], tys.T_U64); return true }
   off = g.loc_off[lid]
   if off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(rptr, rlen, FP, off as int); return true }
-  fp_addr(g, 14, off); g.a.ldp_off(rptr, rlen, 14, 0 as int); return true
+  fp_addr(g, 14, off); g.a.ldp_off(rptr, rlen, 14, 0); return true
  false
 
 _is_simple_str(sm *tys.Sema, eid uint) bool { k = sm.ctx.exprs[eid].kind; k == EK_STR || (k == EK_IDENT && sm.einfo[eid].rk == tys.RK_LOCAL) }
@@ -487,14 +487,14 @@ emit_str_eq(g *AGen, op, lhs, rhs uint) uses alloc mem:
  b0 = g.brs.len; if a64_opt5.try_br_short_str(g, op, lhs, rhs, true) { g.a.movz(0, 0, 0); j_e = g.a.reserve(); a64_opt.patch_br_list_here(g, b0); g.a.movz(0, 1, 0); g.a.patch_b_here(j_e); return }
  if _is_simple_str(sm, lhs) && _is_simple_str(sm, rhs) { _= _load_str_regs(g, lhs, 0, 1); _= _load_str_regs(g, rhs, 2, 3) }
  elif _is_ro_str(g, lhs):
-  if a64_expr.is_addr(g, rhs) { a64_expr.emit_addr(g, rhs); g.a.ldp_off(2, 3, 0, 0 as int) }
-  else { rs = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, rhs, rs); if rs <= 504 && (rs & 7) == 0 { g.used_fp = true; g.a.ldp_off(2, 3, FP, rs as int) } else { fp_addr(g, 15, rs); g.a.ldp_off(2, 3, 15, 0 as int) } }
+  if a64_expr.is_addr(g, rhs) { a64_expr.emit_addr(g, rhs); g.a.ldp_off(2, 3, 0, 0) }
+  else { rs = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, rhs, rs); if rs <= 504 && (rs & 7) == 0 { g.used_fp = true; g.a.ldp_off(2, 3, FP, rs as int) } else { fp_addr(g, 15, rs); g.a.ldp_off(2, 3, 15, 0) } }
   _= _load_str_regs(g, lhs, 0, 1)
- elif _is_simple_str(sm, rhs) && a64_expr.is_addr(g, lhs) { a64_expr.emit_addr(g, lhs); g.a.ldp_off(0, 1, 0, 0 as int); _= _load_str_regs(g, rhs, 2, 3) }
+ elif _is_simple_str(sm, rhs) && a64_expr.is_addr(g, lhs) { a64_expr.emit_addr(g, lhs); g.a.ldp_off(0, 1, 0, 0); _= _load_str_regs(g, rhs, 2, 3) }
  else:
   ls = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, lhs, ls)
   if _is_simple_str(sm, rhs) { _= _load_str_regs(g, rhs, 2, 3) }
-  else { rs = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, rhs, rs); if rs <= 504 && (rs & 7) == 0 { g.used_fp = true; g.a.ldp_off(2, 3, FP, rs as int) } else { fp_addr(g, 15, rs); g.a.ldp_off(2, 3, 15, 0 as int) } }
-  if ls <= 504 && (ls & 7) == 0 { g.used_fp = true; g.a.ldp_off(0, 1, FP, ls as int) } else { fp_addr(g, 14, ls); g.a.ldp_off(0, 1, 14, 0 as int) }
+  else { rs = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, rhs, rs); if rs <= 504 && (rs & 7) == 0 { g.used_fp = true; g.a.ldp_off(2, 3, FP, rs as int) } else { fp_addr(g, 15, rs); g.a.ldp_off(2, 3, 15, 0) } }
+  if ls <= 504 && (ls & 7) == 0 { g.used_fp = true; g.a.ldp_off(0, 1, FP, ls as int) } else { fp_addr(g, 14, ls); g.a.ldp_off(0, 1, 14, 0) }
  call_rt(g, a64_rt.RT_STR_EQ)
  if op == BO_NE { g.a.cmp_imm(0, 0); g.a.cset(0, CC_EQ) }

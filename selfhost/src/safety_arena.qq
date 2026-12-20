@@ -24,11 +24,16 @@ direct_mask_ext(fl *safety_sum.FlowCtx, id uint, wrap bool, d uint) uint:
  if k == EK_CAST: return direct_mask_ext(fl, ex.b, wrap, d + 1)
  if k == EK_ADDROF || k == EK_TRY: return direct_mask_ext(fl, ex.a, wrap, d + 1)
  if k == EK_INDEX && (wrap || sm.is_ptr(ei.ty)): return direct_mask_ext(fl, ex.a, true, d + 1)
- if k == EK_IDENT && ei.rk == RK_LOCAL:
+ if k == EK_IDENT && (ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD):
   r1 = ei.r1
   if fl.loop_depth > 0 && r1 < fl.read_stamp.len: fl.read_stamp[r1] = fl.stamp
   dm = if r1 < fl.direct.len: fl.direct[r1] else: 0
   return if wrap && r1 < fl.env_b.len: dm | fl.env_b[r1] else: dm
+ if k == EK_IDENT && ei.rk == RK_CAPTURE:
+  if !fl.in_lambda: return 2
+  ci = ei.r1
+  dm = if ci < fl.cap_dir.len: fl.cap_dir[ci] else: 0
+  return if wrap && ci < fl.cap_b.len: dm | fl.cap_b[ci] else: dm
  if k == EK_COALESCE: return direct_mask_ext(fl, ex.a, wrap, d + 1) | direct_mask_ext(fl, ex.b, wrap, d + 1)
  if k == EK_STRUCT && wrap:
   acc = 0
@@ -239,10 +244,7 @@ is_const_recv(sm *Sema, id uint) bool:
   if t != NO && (sm.is_const_ptr(t) || sm.tys[t].kind == K_STR): return true
   if sm.einfo[cur].rk == RK_CONST_ARR: return true
   ex = sm.ctx.exprs[cur]; k = ex.kind
-  if (k == EK_FIELD || k == EK_INDEX) && sm.einfo[ex.a].ty != NO:
-   bt = sm.tys[sm.einfo[ex.a].ty]
-   if bt.kind == K_PTR && !bt.flag: return false
-   cur = ex.a
+  if (k == EK_FIELD || k == EK_INDEX) && sm.einfo[ex.a].ty != NO: cur = ex.a
   elif k == EK_DEREF: cur = ex.a
   else: return false
   d++
@@ -311,19 +313,6 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, st *State) bool uses al
   if _ae_bit(am, aes, ai) && is_escape_expr_ty(sm, av0) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
  (any_esc || m.resc) && is_escape_expr_ty(sm, id)
-
-is_global_place(sm *Sema, id uint) bool:
- cur = id; d = 0
- while cur != NO && cur < sm.ctx.exprs.len && d < 32:
-  rk = sm.einfo[cur].rk
-  if rk == RK_GLOBAL || rk == RK_CAPTURE: return true
-  ex = &sm.ctx.exprs[cur]; k = ex.kind
-  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_ADDROF: cur = ex.a
-  elif k == EK_CAST: cur = ex.b
-  elif k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB) { eb = ex.b; ec = ex.c; return is_global_place(sm, eb) || is_global_place(sm, ec) }
-  else: return false
-  d++
- false
 
 is_mut_bi0(bid uint) bool:
  match bid:
@@ -396,7 +385,7 @@ call_close_recv(fl *safety_sum.FlowCtx, recv uint, has_r, cp0 bool):
  if recv == NO { b0 = if has_r: 1 else: 0; fl.close |= b0; if cp0 { fl.close_p |= b0 }; return }
  sm = fl.sm; root = recv; via_pf = sm.is_ptr(sm.einfo[recv].ty)
  while sm.ctx.exprs[root].kind == EK_FIELD { if root != recv && sm.is_ptr(sm.einfo[root].ty) { via_pf = true }; root = sm.ctx.exprs[root].a }
- wrap = via_pf || cp0; tgt = if wrap || sm.is_ptr(sm.einfo[root].ty): root else: recv
+ wrap = via_pf || cp0; tgt = if wrap || sm.is_ptr(sm.einfo[root].ty) || sm.einfo[root].rk == RK_WITH_FIELD: root else: recv
  dm = direct_mask_ext(fl, tgt, wrap, 0)
  fl.close |= dm; if wrap: fl.close_p |= dm
 

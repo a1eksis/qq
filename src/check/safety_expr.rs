@@ -9,6 +9,7 @@ impl Checker<'_> {
     pub(super) fn read_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, projected: bool) -> bool {
         let (ret_pos, consume) = (dest == Dest::Return, dest.takes());
         let (e, span) = arena.get_expr(id);
+        if let Some(&ExprRes::FnVal(f)) = self.expr_res.get(&id) { self.check_par_call_send(f, span, sc); }
         let mut dfe = 0u64;
         let esc = match e {
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } =>

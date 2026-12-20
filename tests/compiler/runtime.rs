@@ -183,6 +183,7 @@ fn network_effects() {
         ("port", "_ = tcp_local_port(100 as int)"),
         ("accept", "_ = tcp_accept(100 as int)"),
         ("conn", "_ = tcp_connect(\"127.0.0.1\", 1)"),
+        ("timed", "_ = tcp_connect(\"127.0.0.1\", 1, false, 1000)"),
         ("nb", "_ = fd_set_nonblock(0 as int, true)"),
         ("poll", "fds int[1]; ev uint[1]; rev uint[1]; _ = poll_fds(&fds[0], &ev[0], &rev[0], 1, 0 as int)"),
     ] {

@@ -1,4 +1,6 @@
+pub(super) mod lambda_flow;
 mod loops;
+mod store;
 
 use super::collect::Checker;
 use super::implicit::Binding;
@@ -110,6 +112,7 @@ impl Checker<'_> {
                     let table = matches!(*self.types.get(*pt), Ty::Slice(t) if self.copied_row(t) && is_escape_ty(&self.types, t, &mut seen));
                     st.borrows.entry(pv).or_default().insert(SLICE_PARAM | pv | if table { ROW_TABLE } else { 0 });
                 }
+                self.note_const_view(pv, *pt, &mut st);
                 self.check_chan_send(*pt, sig_span, &mut sc);
             }
             self.check_chan_send(ret, sig_span, &mut sc);
@@ -243,7 +246,7 @@ impl Checker<'_> {
                 let vid = sc.def_var((2, sid.0), name);
                 if vt != NO_TY { self.check_chan_send(vt, span, sc); }
                 st.raii.remove(&vid); st.deferred.remove(&vid);
-                st.bind(vid, esc, pa, own);
+                st.bind(vid, esc, pa, own); self.note_const_view(vid, vt, st);
                 self.track_local(sc, st, sum, Binding::Local(sid, 0), vid, vt, span, value.is_some());
                 if let Some(v) = value { self.bind_checked_value(arena, vid, *v, sum, sc, st); }
             }
@@ -375,7 +378,7 @@ impl Checker<'_> {
                     v
                 }
             };
-            st.bind(vid, val_esc, pa, own);
+            st.bind(vid, val_esc, pa, own); self.note_const_view(vid, tt, st);
             self.bind_checked_value(arena, vid, value, sum, sc, st);
             return;
         }
@@ -408,10 +411,8 @@ impl Checker<'_> {
         if val_esc {
             if let Expr::Ident(n) = te && self.is_local_expr(target) && matches!(op, AssignOp::QQ | AssignOp::Add | AssignOp::Sub) {
                 if let Some(v) = sc.lookup(n) { st.alias.insert(v); }
-            } else if self.is_escape_expr_ty(target) && let Some(kind) = self.escape_store_target(arena, target, sum, sc, st, false) {
-                self.emit_e122(sc, arena.get_expr(value).1, format!("cannot store reference to local stack variable into {kind} (dangling pointer)"));
-            } else if let Some(root) = self.local_root_vid(arena, target, sc) {
-                st.alias.insert(root);
+            } else {
+                self.taint_assign_escape(arena, target, value, sum, sc, st);
             }
         }
     }
@@ -426,7 +427,7 @@ impl Checker<'_> {
         sc.scopes.push(FxMap::default());
         if let Some(b) = p.cond_bind {
             let bv = self.bind_condition(arena, p.cond, b, sum, sc, &mut s_then);
-            s_then.bind(bv, ce, cpa, cown);
+            s_then.bind(bv, ce, cpa, cown); self.note_const_view(bv, self.expr_ty[p.cond.0 as usize], &mut s_then);
         }
         sc.ret_snap = None;
         esc |= self.safety_block(arena, p.then_body, sum, sc, &mut s_then, if has_else { dest } else { Dest::Statement }, fe) && has_else;
@@ -442,7 +443,7 @@ impl Checker<'_> {
             sc.scopes.push(FxMap::default());
             if let Some(b) = eb {
                 let bv = self.bind_condition(arena, *ec, b, sum, sc, &mut se);
-                se.bind(bv, ece, epa, eown);
+                se.bind(bv, ece, epa, eown); self.note_const_view(bv, self.expr_ty[ec.0 as usize], &mut se);
             }
             sc.ret_snap = None;
             esc |= self.safety_block(arena, ebody, sum, sc, &mut se, if has_else { dest } else { Dest::Statement }, fe) && has_else;

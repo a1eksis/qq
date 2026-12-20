@@ -335,7 +335,9 @@ escape_store_target(sc *SCtx, st *State, id uint, allow_direct bool) str uses al
   if rk == RK_WITH_FIELD:
    ip = (ei.r1 < sc.with_has.len && sc.with_has[ei.r1] != 0 && sc.with_roots[ei.r1].is_param_esc) || _is_ref_or_pal(sc, st, ei.r1)
    return if ip: "dereferenced parameter" else: ""
-  if rk == RK_LOCAL: return if derefed && _is_ref_or_pal(sc, st, ei.r1): "dereferenced parameter" else: ""
+  if rk == RK_LOCAL:
+   if !derefed: return ""
+   return if safety_index.has_glob_alias(st, ei.r1): "global variable" elif _is_ref_or_pal(sc, st, ei.r1): "dereferenced parameter" else: ""
   ex = sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_DEREF { derefed = true; cur = ex.a }
   elif k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { derefed = true }; cur = ex.a }
@@ -356,9 +358,7 @@ taint_escape_target(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc me
  if kd.len > 0:
   msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot store reference to local stack variable into ", kd, " (dangling pointer)") }
   emit_e122(sc, fi, ln, col, msg)
- else:
-  r = local_root_vid(sc.sm, target)
-  if r != NO && r < st.flags.len: st.flags[r] = st.flags[r] | FL_ALIAS
+ else: safety_index.taint_local_targets(sc, st, target)
 
 _tail_param_alias(sc *SCtx, st *State, s, n uint) bool uses alloc:
  if n == 0: return false

@@ -2,6 +2,12 @@ from . import Case, ALL_RT_INTERP_PROFILES
 
 CASES = [
     Case(
+        "entry_before_import", "cap", "run", "pass",
+        "import helper\nmain(): assert(helper.value()==42)\n",
+        extra_files=(("helper.qq", "value() uint: 42\nmain(): assert(false)\n"),),
+        profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "grouped_slice_parameters", "cap", "run", "pass",
         """struct b: n uint
 legacy(cb fn(fn() b []uint), x []uint) uint: x.len

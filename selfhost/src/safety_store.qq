@@ -36,10 +36,24 @@ Table.unknown() uses alloc:
  for i..64: rows.push(~0)
  for i..spans.len: spans[i]=Span{0 64}
 
+Table.merge_from(other *Table) uses alloc:
+ for fid..spans.len:
+  ro=other.spans[fid]
+  if ro.n==0: continue
+  r=spans[fid]; n=if r.n>ro.n: r.n else: ro.n; buf uint[64]
+  for i..r.n: buf[i]=rows[r.start+i]
+  for i..ro.n: buf[i]|=other.rows[ro.start+i]
+  _=update(fid,buf[..n])
+
 expand(fl *safety_sum.FlowCtx, dm, vm uint):
  if dm==0 || vm==0: return
  fl.store_n max=64-clz(dm)
  while dm!=0 { i=ctz(dm); dm&=dm-1; fl.store[i]|=vm }
+
+expand_a(fl *safety_sum.FlowCtx, dm, vm uint):
+ if dm==0 || vm==0: return
+ fl.store_an max=64-clz(dm)
+ while dm!=0 { i=ctz(dm); dm&=dm-1; fl.store_a[i]|=vm }
 
 // Slot zero is self. Share the last bit on very wide calls.
 slot(pi uint) uint: if pi<63: pi+1 else: 63
@@ -63,21 +77,270 @@ external(sm *Sema,id uint) bool uses alloc:
   return safety_arena.has_ext_mut_ptr0(sm,ty)
  true
 
-propagate(fl *safety_sum.FlowCtx,fid uint,slots *uint,writable,gdst,hi_all uint):
- span=fl.sum.stores.spans[fid]
- for d..span.n:
+propagate(fl *safety_sum.FlowCtx,fid uint,sb,sa,sexprs *uint,writable,gdst,hi_all uint) uses alloc:
+ sp0=fl.sum.stores.spans[fid]; spa=fl.sum.stores_a.spans[fid]
+ n=if sp0.n>spa.n: sp0.n else: spa.n
+ for d..n:
   bit=1<<d
-  if ((gdst|writable)&bit)==0: continue
-  row=fl.sum.stores.rows[span.start+d]
-  values=0
-  while row!=0:
-   s=ctz(row); row&=row-1
-   values|=trust { slots[s] }
-  if (gdst&bit)!=0: fl.glob|=values
-  if (writable&bit)!=0: expand(fl,trust { slots[d] },values)
+  r0=if d<sp0.n: fl.sum.stores.rows[sp0.start+d] else: 0
+  ra=if d<spa.n: fl.sum.stores_a.rows[spa.start+d] else: 0
+  if r0==0 && ra==0: continue
+  vb=0; va=0
+  while r0!=0:
+   s=ctz(r0); r0&=r0-1
+   sbv=trust { sb[s] }; sav=trust { sa[s] }
+   vb|=sbv; va|=sav
+   if (gdst&bit)!=0: fl.glob|=sbv|sav
+  while ra!=0:
+   s=ctz(ra); ra&=ra-1
+   su=trust { sb[s] }|trust { sa[s] }
+   va|=su
+   if (gdst&bit)!=0: fl.glob|=su
+  if (writable&bit)!=0 { du=trust { sb[d] }|trust { sa[d] }; expand(fl,du,vb); expand_a(fl,du,va) }
+  de=trust { sexprs[d] }
+  if (vb!=0 || va!=0) && de!=NO: propagate_call_store_flow(fl,de,vb,va)
  if hi_all!=0:
   any=hi_all
-  for k..64: any|=trust { slots[k] }
+  for k..64: any|=trust { sb[k] }|trust { sa[k] }
   expand(fl,any,any)
   fl.glob|=hi_all; fl.mut_p|=hi_all; fl.backing_m|=hi_all
   if !fl.in_arena_trust: fl.ar_m|=hi_all
+
+loop_flow(fl *safety_sum.FlowCtx, sid, imb, ima uint) uses alloc:
+ sm = fl.sm; ctx = sm.ctx; st = &ctx.stmts[sid]; sk = st.kind
+ any_max = fl.max_chg_read; fl.loop_depth++
+ for _it..8:
+  fl.stamp++; my_s = fl.stamp; fl.max_chg_read = 0
+  if sk == SK_WHILE:
+   lid = if st.flag: sm.sinfo[sid].var_id else: NO
+   if lid != NO { cb = safety_sum.expr_flow(fl, st.a); safety_sum.add_env(fl, lid, cb, fl.last_a); track_flow_bind(fl, lid, st.a) }
+   elif ctx.exprs[st.a].kind > EK_DOTIDENT: safety_sum.expr_eff(fl, st.a)
+   for q..st.f { ie = ctx.ids[st.e + q]; if ctx.exprs[ie].kind > EK_DOTIDENT: safety_sum.expr_eff(fl, ie) }
+   _=safety_sum.stmts_flow(fl, st.b, st.c, false)
+  elif sk == SK_FOR_RANGE:
+   for q..st.f { ie = ctx.ids[st.e + q]; if ctx.exprs[ie].kind > EK_DOTIDENT: safety_sum.expr_eff(fl, ie) }
+   _=safety_sum.stmts_flow(fl, st.c, st.d, false)
+  else:
+   lid = sm.sinfo[sid].var_id
+   if lid!=NO && safety_util.is_escape_ty0(sm,sm.sinfo[sid].var_ty) { safety_sum.add_env(fl,lid,imb,ima); track_flow_bind(fl, lid, st.a) }
+   if st.b != NO && ctx.exprs[st.b].kind > EK_DOTIDENT: safety_sum.expr_eff(fl, st.b)
+   for q..st.f { ie = ctx.ids[st.e + q]; if ctx.exprs[ie].kind > EK_DOTIDENT: safety_sum.expr_eff(fl, ie) }
+   _=safety_sum.stmts_flow(fl, st.c, st.d, false)
+  if fl.max_chg_read > any_max: any_max = fl.max_chg_read
+  if fl.max_chg_read < my_s { fl.max_chg_read = any_max; fl.loop_depth--; return }
+ nl = fl.env_b.len; top = ~0
+ for i..nl { fl.env_b[i] = fl.all_params; fl.env_a[i] = 0 }
+ fl.ret |= fl.all_params; fl.ret_a = 0; fl.mut_slots = top; fl.store_an = 0
+ for k..64 { fl.store[k] = top; fl.store_a[k] = 0 }
+ fl.store_n = 64; fl.glob = top; fl.close = top; fl.close_p = top; fl.mut_p = top; fl.ar_m = top; fl.backing_m = top
+ fl.max_chg_read = fl.stamp; fl.loop_depth--
+
+with_direct_mask(fl *safety_sum.FlowCtx, eid uint) uint:
+ sm = fl.sm; id = eid
+ while id != NO && sm.ctx.exprs[id].kind == EK_FIELD:
+  b = sm.ctx.exprs[id].a
+  if sm.is_ptr(sm.einfo[b].ty) { id = b; break }
+  id = b
+ safety_sum.direct_mask(fl, id)
+
+_tail_is_glob(fl *safety_sum.FlowCtx, s, n uint) bool:
+ if n == 0: return false
+ ls = &fl.sm.ctx.stmts[fl.sm.ctx.ids[s + n - 1]]
+ ls.kind == SK_EXPR && is_global_flow(fl, ls.a)
+
+is_global_flow(fl *safety_sum.FlowCtx, eid uint) bool:
+ sm = fl.sm; ctx = sm.ctx; id = eid; d = 0
+ while id != NO && id < ctx.exprs.len && d < 32:
+  ei = &sm.einfo[id]; rk = ei.rk
+  if rk == RK_GLOBAL: return true
+  if rk == RK_CAPTURE: return if fl.in_lambda: ei.r1 < fl.cap_glob.len && fl.cap_glob[ei.r1] != 0 else: true
+  if rk == RK_LOCAL || rk == RK_WITH_FIELD:
+   r1 = ei.r1
+   if fl.loop_depth > 0 && r1 < fl.read_stamp.len: fl.read_stamp[r1] = fl.stamp
+   return r1 < fl.glob_loc.len && fl.glob_loc[r1] != 0
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_DEREF || k == EK_ADDROF || k == EK_TRY { id = ex.a; d++; continue }
+  if k == EK_CAST { id = ex.b; d++; continue }
+  if k == EK_COALESCE: return is_global_flow(fl, ex.a) || is_global_flow(fl, ex.b)
+  if k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB): return is_global_flow(fl, ex.b) || is_global_flow(fl, ex.c)
+  if k == EK_STRUCT { for i..ex.c { if is_global_flow(fl, ctx.lfields[ex.b + i].val) { return true } }; return false }
+  if k == EK_ARRAY { for i..ex.b { if is_global_flow(fl, ctx.ids[ex.a + i]) { return true } }; return false }
+  if k == EK_IF:
+   di = &ctx.ifs[ex.a]
+   if _tail_is_glob(fl, di.th_s, di.th_n) || _tail_is_glob(fl, di.eb_s, di.eb_n): return true
+   for i..di.el_n { el = &ctx.elifs[di.el_s + i]; if _tail_is_glob(fl, el.b_s, el.b_n) { return true } }
+   return false
+  if k == EK_MATCH { for i..ex.c { ar = &ctx.arms[ex.b + i]; if _tail_is_glob(fl, ar.b_s, ar.b_n) { return true } }; return false }
+  if k == EK_TRUST: return _tail_is_glob(fl, ex.a, ex.b)
+  if k == EK_CATCH { if is_global_flow(fl, ex.a) { return true }; for i..ex.c { ca = &ctx.carms[ex.b + i]; if _tail_is_glob(fl, ca.b_s, ca.b_n) { return true } }; return false }
+  if k == EK_CALL:
+   cei = &sm.einfo[ex.a]; crk = cei.rk
+   if crk == RK_FN || crk == RK_METHOD:
+    fm = fl.sum.ret_b[cei.r1] | fl.sum.ret_a[cei.r1]
+    if crk == RK_METHOD && cei.r2 == 0 && (fm & 1) != 0 && is_global_flow(fl, ctx.exprs[ex.a].a): return true
+    for ai..ex.ival:
+     pi = safety_util.arg_to_param(sm, id, ai)
+     if pi < 63 && (fm & (1 << (pi + 1))) != 0 && is_global_flow(fl, ctx.cargs[ex.d + ai].val): return true
+    return false
+   if crk == RK_ENUM_VAL { for ai..ex.ival { if is_global_flow(fl, ctx.cargs[ex.d + ai].val) { return true } }; return false }
+  return false
+ false
+
+_add_pts(fl *safety_sum.FlowCtx, src, dst uint) uses alloc:
+ if src == dst || src == NO || dst == NO: return
+ for i..fl.pts_s.len { if fl.pts_s[i] == src && fl.pts_d[i] == dst: return }
+ fl.pts_s.push(src); fl.pts_d.push(dst)
+ if fl.loop_depth > 0 && src < fl.read_stamp.len { rs = fl.read_stamp[src]; if rs > fl.max_chg_read: fl.max_chg_read = rs }
+
+_set_glob_loc(fl *safety_sum.FlowCtx, lid uint):
+ if lid < fl.glob_loc.len && fl.glob_loc[lid] == 0:
+  fl.glob_loc[lid] = 1
+  if fl.loop_depth > 0 && lid < fl.read_stamp.len { rs = fl.read_stamp[lid]; if rs > fl.max_chg_read: fl.max_chg_read = rs }
+
+_flow_place_locals(fl *safety_sum.FlowCtx, eid uint, out *Vec<uint>) uses alloc:
+ sm = fl.sm; ctx = sm.ctx; id = eid; d = 0
+ while id != NO && id < ctx.exprs.len && d < 32:
+  ei = &sm.einfo[id]
+  if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD { safety_util.push_u_uniq(out, ei.r1); return }
+  ex = &ctx.exprs[id]; k = ex.kind
+  if k == EK_FIELD && sm.is_ptr(sm.einfo[ex.a].ty) { collect_flow_refs(fl, ex.a, out, 0); return }
+  if k == EK_DEREF { collect_flow_refs(fl, ex.a, out, 0); return }
+  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_ADDROF || k == EK_TRY { id = ex.a; d++; continue }
+  if k == EK_CAST { id = ex.b; d++; continue }
+  collect_flow_refs(fl, id, out, 0); return
+
+_tail_flow_refs(fl *safety_sum.FlowCtx, s, n uint, out *Vec<uint>, d uint) uses alloc:
+ if n == 0: return
+ ls = &fl.sm.ctx.stmts[fl.sm.ctx.ids[s + n - 1]]
+ if ls.kind == SK_EXPR: collect_flow_refs(fl, ls.a, out, d)
+
+collect_flow_refs(fl *safety_sum.FlowCtx, id uint, out *Vec<uint>, d uint) uses alloc:
+ if id == NO || d > 16 || id >= fl.sm.ctx.exprs.len: return
+ sm = fl.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
+ if k == EK_ADDROF { _flow_place_locals(fl, ex.a, out); return }
+ if k == EK_IDENT:
+  ei = &sm.einfo[id]
+  if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD:
+   key = ei.r1
+   if fl.loop_depth > 0 && key < fl.read_stamp.len: fl.read_stamp[key] = fl.stamp
+   for i..fl.pts_s.len { if fl.pts_s[i] == key: safety_util.push_u_uniq(out, fl.pts_d[i]) }
+   if ei.ty != NO && sm.tys[ei.ty].kind == K_ARRAY: safety_util.push_u_uniq(out, key)
+  return
+ if k == EK_SLICE:
+  bt = sm.einfo[ex.a].ty
+  if bt != NO && (sm.tys[bt].kind == K_ARRAY || sm.vec_buf_elem(bt) != NO): _flow_place_locals(fl, ex.a, out)
+  collect_flow_refs(fl, ex.a, out, d + 1); return
+ if k == EK_FIELD { if ex.s == "ptr" { _flow_place_locals(fl, ex.a, out) } else { collect_flow_refs(fl, ex.a, out, d + 1) }; return }
+ if k == EK_INDEX || k == EK_TRY { collect_flow_refs(fl, ex.a, out, d + 1); return }
+ if k == EK_CAST { collect_flow_refs(fl, ex.b, out, d + 1); return }
+ if k == EK_COALESCE { collect_flow_refs(fl, ex.a, out, d + 1); collect_flow_refs(fl, ex.b, out, d + 1); return }
+ if k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB) { collect_flow_refs(fl, ex.b, out, d + 1); collect_flow_refs(fl, ex.c, out, d + 1); return }
+ if k == EK_STRUCT { for i..ex.c { collect_flow_refs(fl, ctx.lfields[ex.b + i].val, out, d + 1) }; return }
+ if k == EK_ARRAY { for i..ex.b { collect_flow_refs(fl, ctx.ids[ex.a + i], out, d + 1) }; return }
+ if k == EK_IF:
+  di = &ctx.ifs[ex.a]
+  _tail_flow_refs(fl, di.th_s, di.th_n, out, d + 1); _tail_flow_refs(fl, di.eb_s, di.eb_n, out, d + 1)
+  for i..di.el_n { el = &ctx.elifs[di.el_s + i]; _tail_flow_refs(fl, el.b_s, el.b_n, out, d + 1) }
+  return
+ if k == EK_MATCH { for i..ex.c { ar = &ctx.arms[ex.b + i]; _tail_flow_refs(fl, ar.b_s, ar.b_n, out, d + 1) }; return }
+ if k == EK_CATCH { collect_flow_refs(fl, ex.a, out, d + 1); for i..ex.c { ca = &ctx.carms[ex.b + i]; _tail_flow_refs(fl, ca.b_s, ca.b_n, out, d + 1) }; return }
+ if k == EK_TRUST { _tail_flow_refs(fl, ex.a, ex.b, out, d + 1); return }
+ if k == EK_CALL:
+  cei = &sm.einfo[ex.a]; crk = cei.rk
+  if crk == RK_FN || crk == RK_METHOD:
+   fm = fl.sum.ret_b[cei.r1] | fl.sum.ret_a[cei.r1]
+   if crk == RK_METHOD && cei.r2 == 0 && (fm & 1) != 0: _flow_place_locals(fl, ctx.exprs[ex.a].a, out)
+   for ai..ex.ival:
+    pi = safety_util.arg_to_param(sm, id, ai)
+    if pi < 63 && (fm & (1 << (pi + 1))) != 0: collect_flow_refs(fl, ctx.cargs[ex.d + ai].val, out, d + 1)
+  elif crk == RK_ENUM_VAL: for ai..ex.ival { collect_flow_refs(fl, ctx.cargs[ex.d + ai].val, out, d + 1) }
+
+track_flow_bind(fl *safety_sum.FlowCtx, lid, val uint) uses alloc:
+ if lid == NO || val == NO: return
+ if is_global_flow(fl, val): _set_glob_loc(fl, lid)
+ use refs = vec.new<uint>(); collect_flow_refs(fl, val, &refs, 0)
+ for r in refs: _add_pts(fl, lid, r)
+
+flow_store_targets(fl *safety_sum.FlowCtx, target uint, out *Vec<uint>) uses alloc:
+ sm = fl.sm; ctx = sm.ctx; use steps = vec.new<byte>(); cur = target
+ while cur != NO && cur < ctx.exprs.len:
+  ex = &ctx.exprs[cur]; k = ex.kind
+  if k == EK_DEREF { steps.push(1); cur = ex.a }
+  elif k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { steps.push(1) }; cur = ex.a }
+  elif k == EK_INDEX:
+   bt = sm.einfo[ex.a].ty
+   if bt != NO && sm.is_ptr(bt) { steps.push(1); cur = ex.a }
+   elif bt != NO && (sm.tys[bt].kind in K_SLICE, K_BYTES) { steps.push(2); cur = safety_alias.store_base(ctx, ex.a) }
+   else: cur = ex.a
+  elif k == EK_SLICE { steps.push(2); cur = ex.a }
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_ADDROF || k == EK_TRY: cur = ex.a
+  else: break
+ if steps.len == 0:
+  ei = &sm.einfo[cur]
+  if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD: safety_util.push_u_uniq(out, ei.r1)
+  return
+ steps.reverse()
+ use cur_lids = vec.new<uint>(); si = 0
+ ei = &sm.einfo[cur]
+ if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD: cur_lids.push(ei.r1)
+ else { collect_flow_refs(fl, cur, &cur_lids, 0); si = 1 }
+ for _ in si..steps.len:
+  use next = vec.new<uint>()
+  for n in cur_lids:
+   if fl.loop_depth > 0 && n < fl.read_stamp.len: fl.read_stamp[n] = fl.stamp
+   for i..fl.pts_s.len { if fl.pts_s[i] == n: safety_util.push_u_uniq(&next, fl.pts_d[i]) }
+  cur_lids.clear(); for x in next: cur_lids.push(x)
+ for x in cur_lids: safety_util.push_u_uniq(out, x)
+
+propagate_indirect_flow(fl *safety_sum.FlowCtx, target, val, vb, va uint) uses alloc:
+ use tgts = vec.new<uint>(); flow_store_targets(fl, target, &tgts)
+ if tgts.len == 0: return
+ use refs = vec.new<uint>(); collect_flow_refs(fl, val, &refs, 0)
+ is_g = is_global_flow(fl, val)
+ for t in tgts:
+  if vb != 0 || va != 0:
+   safety_sum.add_env(fl, t, vb, va)
+   if t < fl.glob_loc.len && fl.glob_loc[t] != 0: fl.glob |= vb | va
+  if is_g: _set_glob_loc(fl, t)
+  for r in refs: _add_pts(fl, t, r)
+
+propagate_call_store_flow(fl *safety_sum.FlowCtx, dst_expr, vb, va uint) uses alloc:
+ if vb == 0 && va == 0: return
+ sm = fl.sm; dt = sm.einfo[dst_expr].ty; use tgts = vec.new<uint>()
+ if dt != NO && (sm.tys[dt].kind in K_PTR, K_SLICE, K_BYTES): collect_flow_refs(fl, dst_expr, &tgts, 0)
+ else: _flow_place_locals(fl, dst_expr, &tgts)
+ for t in tgts:
+  safety_sum.add_env(fl, t, vb, va)
+  if t < fl.glob_loc.len && fl.glob_loc[t] != 0: fl.glob |= vb | va
+
+lambda_flow(fl *safety_sum.FlowCtx, id, bs, bn uint) uint uses alloc:
+ sm = fl.sm; ei = &sm.einfo[id]; fid = ei.r1; cs = ei.r3; cn = ei.r4
+ nl = if fid < sm.fns.len: sm.fns[fid].nlocals else: 0
+ sub = safety_sum.FlowCtx{=sm sum=fl.sum any_m=fl.any_m in_lambda=true has_dir=true all_params=fl.all_params mut_slots=fl.mut_slots record_vec=fl.record_vec has_alloc=fl.has_alloc in_arena_trust=fl.in_arena_trust}
+ safety_arena.zero_uvec(&sub.env_b, nl); safety_arena.zero_uvec(&sub.env_a, nl)
+ safety_arena.zero_uvec(&sub.direct, nl); safety_arena.zero_uvec(&sub.read_stamp, nl)
+ safety_arena.zero_bvec(&sub.glob_loc, nl)
+ for ci..cn:
+  cp = sm.caps[cs + ci]
+  if cp.outer_cap != NO:
+   oc = cp.outer_cap
+   sub.cap_b.push(if oc < fl.cap_b.len: fl.cap_b[oc] else: 0)
+   sub.cap_a.push(if oc < fl.cap_a.len: fl.cap_a[oc] else: 0)
+   sub.cap_dir.push(if oc < fl.cap_dir.len: fl.cap_dir[oc] else: 0)
+   sub.cap_glob.push(if oc < fl.cap_glob.len: fl.cap_glob[oc] else: 0)
+  elif cp.is_self { sub.cap_b.push(1); sub.cap_a.push(0); sub.cap_dir.push(1); sub.cap_glob.push(0) }
+  else:
+   ol = cp.outer_lid
+   if fl.loop_depth > 0 && ol < fl.read_stamp.len: fl.read_stamp[ol] = fl.stamp
+   sub.cap_b.push(if ol < fl.env_b.len: fl.env_b[ol] else: 0)
+   sub.cap_a.push(if ol < fl.env_a.len: fl.env_a[ol] else: 0)
+   sub.cap_dir.push(if ol < fl.direct.len: fl.direct[ol] else: 0)
+   sub.cap_glob.push(if ol < fl.glob_loc.len: fl.glob_loc[ol] else: 0)
+ _=safety_sum.stmts_flow(&sub, bs, bn, true)
+ fl.mut_slots |= sub.mut_slots; fl.mut_p |= sub.mut_p; fl.ar_m |= sub.ar_m; fl.backing_m |= sub.backing_m
+ fl.close |= sub.close; fl.close_p |= sub.close_p; fl.glob |= sub.glob
+ if sub.used_fp: fl.used_fp = true
+ for i..sub.store_n: expand(fl, 1 << i, sub.store[i])
+ for i..sub.store_an: expand_a(fl, 1 << i, sub.store_a[i])
+ rb = sub.ret; fl.last_a = sub.ret_a; drop_val(&sub); rb

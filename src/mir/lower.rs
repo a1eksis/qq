@@ -248,7 +248,9 @@ pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Resu
     for (fid, _, reqs, ens, body) in &checked.fn_bodies {
         let sig = &checked.fns[fid.0 as usize];
         if sig.is_test { tests.push((sig.name.clone(), *fid)); }
-        else if sig.recv.is_none() && sig.recv_enum.is_none() && sig.name == "main" { main_fn = Some(*fid); }
+        else if sig.recv.is_none() && sig.recv_enum.is_none() && sig.name == "main" && (main_fn.is_none() || sig.module == 0) {
+            main_fn = Some(*fid);
+        }
         fns.push(lower_fn(&ctx, sig, reqs, ens, body, &mut rodata)?);
     }
     fns.sort_by_key(|f| f.id.0);

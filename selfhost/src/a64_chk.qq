@@ -26,8 +26,8 @@ idx_const_ok(sm *tys.Sema, ieid, len uint) bool uses mem:
  if it >= sm.tys.len: return false
  t = sm.tys[it]
  if t.kind != tys.K_INT || t.a == 0: return false
- if t.flag: return ix.ival < ((1 as uint) << (t.a - 1))
- if t.a < 64: return ix.ival < ((1 as uint) << t.a)
+ if t.flag: return ix.ival < (1 << (t.a - 1))
+ if t.a < 64: return ix.ival < (1 << t.a)
  true
 
 /// True when an unchecked-syntax `EK_INDEX` (`!ex.flag`) still requires a runtime bounds check.
@@ -58,10 +58,10 @@ push_trap_br(g *AGen, wi, code, cc, reg uint) uses alloc:
 /// Emits shared per-function cold trap stubs (1 per distinct trap code) and patches all queued `trap_brs`.
 flush_trap_stubs(g *AGen) uses alloc mem:
  if g.trap_brs.len == 0: return
- done = 0 as uint
+ done = 0
  for i..g.trap_brs.len:
   code = (g.trap_brs[i] >> 10) & 63
-  bit = (1 as uint) << code
+  bit = 1 << code
   if (done & bit) != 0: continue
   done |= bit
   pos = g.a.pos()
@@ -92,7 +92,7 @@ _emit_seq_hdr(g *AGen, ex_a, br, lr uint, chk bool) uses alloc mem:
  if bty.kind == tys.K_PTR:
   bp = a64_reg.pinned_read(g, ex_a)
   if bp == 0 { emit_val(g, ex_a, 0); bp = 0 }
-  if chk: g.a.ldp_off(br, lr, bp, 0 as int) else: g.a.ldr_uoff(br, bp, 8, 0)
+  if chk: g.a.ldp_off(br, lr, bp, 0) else: g.a.ldr_uoff(br, bp, 8, 0)
   return
  if ea.kind == EK_IDENT && aei.rk == tys.RK_LOCAL:
   lid = aei.r1
@@ -118,7 +118,7 @@ _emit_seq_hdr(g *AGen, ex_a, br, lr uint, chk bool) uses alloc mem:
    if p == 0 { emit_val(g, fc.base, 0); p = 0 }
    if chk { g.a.ldp_off(br, lr, p, fc.off as int) } else { g.a.ldr_uoff(br, p, 8, fc.off) }; return
  emit_val(g, ex_a, 0)
- if chk: g.a.ldp_off(br, lr, 0, 0 as int) else: g.a.ldr_uoff(br, 0, 8, 0)
+ if chk: g.a.ldp_off(br, lr, 0, 0) else: g.a.ldr_uoff(br, 0, 8, 0)
 
 /// Emits `rd = br + ir * esz` using shifted-reg `add`/`sub` for `2^k`, `(2^s±1)*2^k`, else `mov_imm64 + madd`.
 /// Caller must ensure `tmp != br && tmp != ir` and `br, ir < 31`.
@@ -126,7 +126,7 @@ emit_scale_add(a *a64_asm.Asm, rd, br, ir, tmp, esz uint) uses alloc:
  if esz == 0 { if br != rd: a.mov_reg(rd, br); return }
  k = ctz(esz); odd = esz >> k
  if odd == 1 { if k == 0: a.add(rd, br, ir) else: a.add_lsl(rd, br, ir, k); return }
- if odd < ((1 as uint) << 62):
+ if odd < (1 << 62):
   if ((odd - 1) & (odd - 2)) == 0 { a.add_lsl(tmp, ir, ir, ctz(odd - 1)); a.add_lsl(rd, br, tmp, k); return }
   if ((odd + 1) & odd) == 0 { a.sub_lsl(tmp, ir, ir, ctz(odd + 1)); a.sub_lsl(rd, br, tmp, k); return }
  a.mov_imm64(tmp, esz); a.madd(rd, ir, tmp, br)
@@ -231,7 +231,7 @@ emit_slice(g *AGen, ex Expr, ty, dst uint) uses alloc mem:
   if pr == 0 { p0 = g.a.pos(); emit_val(g, ex.a, 0); pr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, pr, p0); emit_coerce(g, ex.c, tys.T_U64, 0); g.esp-- }
   else { emit_coerce(g, ex.c, tys.T_U64, 0) }
   if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(pr, 0, 29, d as int); if dst == 0 { fp_addr(g, 0, d) }; return }
-  fp_addr(g, 14, d); g.a.stp_off(pr, 0, 14, 0 as int); if dst == 0 { g.a.mov_reg(0, 14) }; return
+  fp_addr(g, 14, d); g.a.stp_off(pr, 0, 14, 0); if dst == 0 { g.a.mov_reg(0, 14) }; return
  if is_seq_kind(bty.kind) && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == tys.RK_LOCAL && is_sp_param(g, sm.einfo[ex.a].r1):
   slid = sm.einfo[ex.a].r1; pr = g.loc_reg[g.sp_ptr[slid]]; lr = g.loc_reg[g.sp_len[slid]]
   if pr != 0 && lr != 0 && (ex.b == NO || a64_opt.is_call_free(sm, g.cur_fn, ex.b)) && (ex.c == NO || a64_opt.is_call_free(sm, g.cur_fn, ex.c)):
@@ -245,14 +245,14 @@ emit_slice(g *AGen, ex Expr, ty, dst uint) uses alloc mem:
     if !g.unchecked { if br != 31 { g.a.cmp(br, er); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }; if ex.c != NO { g.a.cmp(er, lr); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) } }
     if br == 31 { g.a.mov_reg(15, er); g.a.mov_reg(17, pr) } else { g.a.sub(15, er, br); emit_scale_add(&g.a, 17, pr, br, 16, sm.ty_size(sm.elem_ty(ty))) }
     if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(17, 15, 29, d as int); if dst == 0 { fp_addr(g, 0, d) }; return }
-    fp_addr(g, 0, d); g.a.stp_off(17, 15, 0, 0 as int); return
+    fp_addr(g, 0, d); g.a.stp_off(17, 15, 0, 0); return
  if bty.kind == tys.K_ARRAY && is_addr(g, ex.a) { emit_addr(g, ex.a); if rval_root(sm, ex.a) != NO: pin_tmp(g) }
  elif !(is_seq_kind(bty.kind) && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == tys.RK_LOCAL && is_sp_param(g, sm.einfo[ex.a].r1)) { emit_val(g, ex.a, 0); if bty.kind == tys.K_ARRAY && rval_root(sm, ex.a) != NO: pin_tmp(g) }
  ps = alloc_tmp(g, 8, 8); ls = alloc_tmp(g, 8, 8)
  if bty.kind == tys.K_PTR && !is_vb { st64_fp(g, 0, ps); st64_fp(g, 31, ls) }
  elif bty.kind == tys.K_ARRAY { st64_fp(g, 0, ps); g.a.mov_imm64(1, bty.b); st64_fp(g, 1, ls) }
  elif is_seq_kind(bty.kind) && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == tys.RK_LOCAL && is_sp_param(g, sm.einfo[ex.a].r1) { slid = sm.einfo[ex.a].r1; ld_loc(g, 1, g.sp_ptr[slid], tys.T_U64); ld_loc(g, 17, g.sp_len[slid], tys.T_U64); st64_fp(g, 1, ps); st64_fp(g, 17, ls) }
- else { g.a.ldp_off(1, 17, 0, 0 as int); st64_fp(g, 1, ps); st64_fp(g, 17, ls) }
+ else { g.a.ldp_off(1, 17, 0, 0); st64_fp(g, 1, ps); st64_fp(g, 17, ls) }
  ss = alloc_tmp(g, 8, 8)
  if ex.b != NO { emit_coerce(g, ex.b, tys.T_U64, 0); st64_fp(g, 0, ss) } else { st64_fp(g, 31, ss) }
  if ex.c != NO: emit_coerce(g, ex.c, tys.T_U64, 0) else: ld64_fp(g, 0, ls)
@@ -260,7 +260,7 @@ emit_slice(g *AGen, ex Expr, ty, dst uint) uses alloc mem:
  if !g.unchecked && (is_seq_kind(bty.kind) || is_vb) { ld64_fp(g, 14, ls); g.a.cmp(1, 0); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0); g.a.cmp(0, 14); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
  ld64_fp(g, 17, ps); g.a.sub(15, 0, 1); emit_scale_add(&g.a, 17, 17, 1, 14, sm.ty_size(sm.elem_ty(ty)))
  if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(17, 15, 29, d as int); if dst == 0 { fp_addr(g, 0, d) }; return }
- fp_addr(g, 0, d); g.a.stp_off(17, 15, 0, 0 as int)
+ fp_addr(g, 0, d); g.a.stp_off(17, 15, 0, 0)
 
 /// Emits dev-mode contract/invariant assertions `ids[s..s+n]` trapping `code` when false.
 emit_asserts(g *AGen, s, n, code uint) uses alloc mem:
@@ -457,7 +457,7 @@ emit_sroa_init(g *AGen, lid, rhs uint) uses alloc mem:
   if !is_sc(g, fty):
    g.a.ldp_off(1, 15, 0, foff as int); lo = g.loc_off[fl]
    if lo <= 504 && (lo & 7) == 0 { g.used_fp = true; g.a.stp_off(1, 15, 29, lo as int) }
-   else { fp_addr(g, 14, lo); g.a.stp_off(1, 15, 14, 0 as int) }
+   else { fp_addr(g, 14, lo); g.a.stp_off(1, 15, 14, 0) }
    continue
   fr = g.loc_reg[fl]; rd = if fr != 0: fr else: 1
   g.a.ldr_uoff(rd, 0, sz, foff)
@@ -495,6 +495,6 @@ finalize_loc_refs(g *AGen, par_n uint) uses mem:
   if l1 { _kill_sroa(g, sidx); continue }
   g.sp_ptr[i] = NO; g.loc_wt[pl] = 0; g.loc_nopin[pl] |= 1
   if sidx != NO && (g.sc_spb[i] & 9) == 0 && (g.loc_nopin[i] & 1) == 0 && g.sroa[sidx].n >= 1:
-   sb = 0 as uint; for k..g.sroa[sidx].n { sb += if is_sc(g, g.sroa[sidx].ty_flid[k] >> 32): 8 else: 16 }
+   sb = 0; for k..g.sroa[sidx].n { sb += if is_sc(g, g.sroa[sidx].ty_flid[k] >> 32): 8 else: 16 }
    if sb < ty_size_c(g, g.loc_ty[i]) { g.sp_len[i] = sidx; continue }
   _kill_sroa(g, sidx)

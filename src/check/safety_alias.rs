@@ -82,6 +82,7 @@ impl Checker<'_> {
         let dst = self.local_root_vid(arena, place, sc);
         if place != id { self.share_store((arena, sum), place, dst, sc, st, own); }
         if let Some(v) = dst { st.add_owners(v, own); }
+        self.store_indirect_owners(arena, id, dst, sum, sc, st, own);
         dst
     }
 

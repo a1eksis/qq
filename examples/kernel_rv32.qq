@@ -1,0 +1,58 @@
+/// Bare-metal RISC-V 32-bit (`RV32IM`) NS16550A UART0 MCU kernel for QEMU `virt` / SiFive / ESP32-C3 class MCUs.
+///
+/// Build (freestanding flat binary, position-independent `auipc+addi`, < 1 KiB):
+///   qq build --freestanding --stack-limit 4096 -t riscv32-raw -o kernel_rv32.bin examples/kernel_rv32.qq
+
+const UART_BASE word = 0x1000_0000
+const INSN_NOP = 0x00000013   // addi x0, x0, 0
+const INSN_FENCE = 0x0ff0000f // fence iorw, iorw
+
+const CRC_LUT word[16] = [
+ 0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
+ 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+ 0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+ 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
+]
+
+struct Sample: v, w word
+
+_mmio_r(off word) byte uses mem mmio:
+ trust { load(((UART_BASE + off) as uint) as const *byte) }
+
+_mmio_w(off word, v byte) uses mem mmio:
+ trust { store(((UART_BASE + off) as uint) as *byte, v) }
+
+uart_putc(b byte) uses mem mmio:
+ while (_mmio_r(5) & 0x20) == 0: asm_u32(INSN_NOP)
+ _mmio_w(0, b)
+
+main() word uses mem mmio panic:
+ // NS16550A init: IER=0 (no IRQs), FCR=1 (FIFO on), LCR=3 (8N1)
+ _mmio_w(1, 0x00)
+ _mmio_w(2, 0x01)
+ _mmio_w(3, 0x03)
+ asm_u32(INSN_FENCE)
+ // Banner + CRC-32 over const nibble LUT ("123456789" -> 0xcbf43926)
+ for b in "qq-os: hello NS16550A rv32\r\ncrc=0x": uart_putc(b)
+ crc word = 0xffffffff
+ for b in "123456789":
+  crc ^= b as word
+  for _..2: crc = (crc >> 4) ^ CRC_LUT[crc & 15]
+ crc ^= 0xffffffff
+ // Print verified 8-digit hex CRC to UART0
+ sh i32 = 28
+ while sh >= 0:
+  d word = (crc >> (sh as word)) & 15
+  if d >= 10: d += 39
+  uart_putc((d + 48) as byte)
+  sh -= 4
+ uart_putc('\r'); uart_putc('\n')
+ // Struct + array + slice loop exercising RV32M mul/divu/remu & 64-bit uint
+ samples Sample[3] = [Sample{v=100 w=3}, Sample{v=250 w=5}, Sample{v=400 w=7}]
+ tot uint = 0x1_0000_0000
+ for x in samples[..]:
+  p = x.v * x.w
+  tot += ((p / 7) + (p % 7)) as uint
+ while (_mmio_r(5) & 0x60) != 0x60: asm_u32(INSN_NOP)
+ if crc != 0xcbf43926 || tot != 0x1_0000_0276: trap()
+ 0x51513200

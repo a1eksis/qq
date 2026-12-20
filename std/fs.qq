@@ -10,18 +10,18 @@ PK_FILE = 1 as int
 PK_DIR = 2 as int
 PK_LINK = 3 as int
 
-/// Owned streaming file handle (call `.close()` or bind with `use`; double-close is a safe no-op).
+/// Owned streaming file handle. Scope exit closes it unless ownership moves.
 struct File: fd int
 
 _free_raw(raw str) uses alloc:
  if raw.len>0: trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }
 
-/// Owned directory entry list (single heap buffer; call `.close()` or bind with `use`).
+/// Directory entries borrow the buffer owned by the list.
 struct DirList: raw str, names vec.Vec<str>
 
 DirList.close() uses alloc { _free_raw(raw); raw=""; names.close() }
 
-/// Owned line list backed by a single heap buffer (call `.close()` or bind with `use`).
+/// Line views borrow the buffer owned by the list.
 struct Lines: raw str, items vec.Vec<str>
 Lines.close() uses alloc { _free_raw(raw); raw=""; items.close() }
 
@@ -135,10 +135,11 @@ read_lines(path str) Lines!open|read uses io alloc:
  raw=""
  if b.len>0: raw=trust { pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
  items=vec.new<str>(); i=0
- while i<raw.len:
-  end=if off=str.index_of_byte(raw[i..],'\n'): i+off else: raw.len
-  items.push(if end>i&&raw[end-1]=='\r': raw[i..end-1] else: raw[i..end])
+ while str.index_of_byte(raw[i..],'\n') as off:
+  end=i+off
+  items.push(if off>0&&raw[end-1]=='\r': raw[i..end-1] else: raw[i..end])
   i=end+1
+ if i<raw.len: items.push(raw[i..])
  Lines{=raw items}
 
 _write_file(path,data str,flags uint)!open|write uses io:
@@ -410,9 +411,9 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  remove(ef.as_str())?
  // Edge cases: read_lines, NUL-byte rejection, mkdir_all(""/"/"/file/trailing-slash), empty & missing walk_dir/list_dir, bad copy_file.
  lf=str.buf_new(); _push_join(&lf,td.as_str(),"lines.txt")
- write_all(lf.as_str(),"one\r\ntwo\nthree")?
+ write_all(lf.as_str(),"one\r\ntwo\nthree\r")?
  ls=read_lines(lf.as_str())?
- assert(ls.items.len==3&&ls.items[0]=="one"&&ls.items[1]=="two"&&ls.items[2]=="three")
+ assert(ls.items.len==3&&ls.items[0]=="one"&&ls.items[1]=="two"&&ls.items[2]=="three\r")
  write_all(lf.as_str(),"")?; ls0=read_lines(lf.as_str())?; assert(ls0.items.len==0)
  nul_p=str.buf_new(); nul_p.push(lf.as_str()); nul_p.push_byte(0); nul_p.push("x"); np=nul_p.as_str()
  assert(!exists(np)&&!is_file(np)&&path_kind(np)==PK_MISSING)

@@ -55,12 +55,17 @@ _read(source str) Buf!open|read|fetch:
 
 struct Server: listener http.Server,page Buf,count uint
 
-_serve(s Server) bool:
- for _..s.count:
-  conn=s.listener.accept() !_: return false
-  req=http.read_req(&conn,0) !_: return false
-  if req.method!="GET"||req.path!="/": return false
-  http.write_resp(&conn,200,"text/html",s.page.as_str()) !_: return false
+_error(i,n uint,stage str) bool:
+ msg=f"Server {stage} failed on GET {i+1}/{n}"
+ eputs(msg.as_str())
+ false
+
+serve(s Server) bool uses alloc io net:
+ for i..s.count:
+  conn=s.listener.accept() !_: return _error(i,s.count,"accept")
+  req=http.read_req(&conn,0) !_: return _error(i,s.count,"read")
+  if req.method!="GET"||req.path!="/": return _error(i,s.count,"request")
+  http.write_resp(&conn,200,"text/html",s.page.as_str()) !_: return _error(i,s.count,"write")
  true
 
 _run(page Buf,loopback bool,count uint,timed bool):
@@ -70,7 +75,7 @@ _run(page Buf,loopback bool,count uint,timed bool):
   listener=http.serve_listen("127.0.0.1",0) !_: {eputs("Cannot listen on loopback");exit(1)}
   port=listener.port() !_: exit(1)
   size=page.len
-  server=par.go(_serve,Server{=listener page count}) !_: exit(1)
+  server=par.go(serve,Server{=listener page count}) !_: exit(1)
   start=clock_ns()
   for i..count:
    resp=http.request_timeout("GET","127.0.0.1",port,"/","","",size,5000) catch {

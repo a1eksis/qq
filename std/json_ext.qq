@@ -1,5 +1,6 @@
 /// Decimal conversion shared by JSON and qq literals, plus JSON pretty-printing.
 
+import std/math
 import std/str
 
 // Every binary64 rounding midpoint has at most 768 significant decimal digits
@@ -72,7 +73,7 @@ _decimal_slow(digits str,e int) f64:
  cmp=a.cmp(&b)
  if cmp>0||(cmp==0&&(sticky||(m&1)!=0)): m++
  biased=if e > -1022: (e+1022) as uint else: 0
- _f64_from_bits((biased<<52)+m)
+ math.f64_from_bits((biased<<52)+m)
 
 const _POW10 f64[23] = [1e0,1e1,1e2,1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12,1e13,1e14,1e15,1e16,1e17,1e18,1e19,1e20,1e21,1e22]
 
@@ -115,13 +116,10 @@ _scaled(digits str,m uint,e int,truncated bool) f64:
    if p!=0&&m%p==0: return ((m/p) as f64)/((1<<j) as f64)
   return _decimal_slow(digits,e)
  mant=(h>>shift)+((rem>=half) as uint)
- _f64_from_bits(((biased as uint)<<52)+mant)
-
-_f64_from_bits(u uint) f64 { v=0.0; trust { memcpy(&v,&u,8) }; v }
-_f64_to_bits(v f64) uint { u=0; trust { memcpy(&u,&v,8) }; u }
+ math.f64_from_bits(((biased as uint)<<52)+mant)
 
 /// Rounds a prevalidated JSON number or normalized decimal literal to nearest f64, ties to even.
-/// Returns `none` on overflow to infinity.
+/// Returns `none` on overflow to infinity or trailing non-numeric characters.
 parse_f64_str(s str) ?f64:
  // At most 15 digits plus a point (and optional '-') fit exactly before scaling.
  n=s.len
@@ -138,7 +136,8 @@ parse_f64_str(s str) ?f64:
     d=i-dot
     if i==n&&d>0&&d<23 { v=((m as int) as f64)/_POW10[d]; return if neg: -v else: v }
  i=0
- read_f64(s,&i,true)
+ v=read_f64(s,&i,true)?
+ if i!=s.len: none else: v
 
 /// Scans one number and advances pos only on success. Only qq literals allow leading zeros.
 read_f64(s str,pos *uint,leading_zeros bool=false) ?f64:
@@ -264,7 +263,7 @@ _coefficient(m uint,e,q int) uint:
 
 /// Appends a finite binary64 value with the nearest shortest round-tripping decimal.
 write_f64(b *str.Buf,v f64) bool uses alloc:
- bits=_f64_to_bits(v)
+ bits=math.f64_bits(v)
  exp=(bits>>52)&2047
  if exp==2047: return false
  if bits>>63!=0 { b.push_byte('-'); v=-v }
@@ -287,13 +286,13 @@ write_f64(b *str.Buf,v f64) bool uses alloc:
  if n!=0: _emit_decimal(b,n,q) else: _shortest_slow(b,m,e)
  true
 
-_push_nl_indent(b *str.Buf,n uint) uses alloc:
- if b.cap-b.len<=n: b.reserve(n+1)
- trust:
-  p=b.ptr+b.len; p[0]='\n'; k=0
-  while n-k>=8 { w=0x2020_2020_2020_2020; memcpy(p+1+k,&w,8); k+=8 }
-  while k<n { p[1+k]=' '; k++ }
-  b.len+=n+1
+const _NL_SP = "\n                                                                "
+const _C_NL_SP = ",\n                                                                "
+
+_push_sp(b *str.Buf,n uint) uses alloc:
+ rem=n
+ while rem>=64 { b.push(_NL_SP[1..]); rem-=64 }
+ if rem>0: b.push(_NL_SP[1..rem+1])
 
 /// Pretty-prints a pre-validated RFC 8259 JSON document with `indent` spaces per level (capped at 16).
 pretty_valid(s str,indent uint) str.Buf uses alloc:
@@ -304,44 +303,72 @@ pretty_valid(s str,indent uint) str.Buf uses alloc:
  depth=0; i=0
  while i<n:
   c=s[i]
-  if c==0x20||c==0x0a||c==0x0d||c==0x09:
-   trust { p=s.ptr as const *byte; i++; while i<n&&(p[i]==0x20||p[i]==0x0a||p[i]==0x0d||p[i]==0x09): i++ }
-   continue
   if c=='"':
-   st=i; i++
-   trust:
-    p=s.ptr as const *byte
+   st=i; i++; done=false
+   while i<n&&n-i>=8:
+    b=s[i..i+8]
+    if b.len<8: break
+    w=(b[0] as uint)|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56)
+    q=w^0x2222_2222_2222_2222; bs=w^0x5c5c_5c5c_5c5c_5c5c
+    m=(((q-0x0101_0101_0101_0101)&(~q))|((bs-0x0101_0101_0101_0101)&(~bs)))&0x8080_8080_8080_8080
+    if m==0 { i+=8; continue }
+    off=ctz(m)>>3; i+=off
+    if b[off]=='"' { i++; done=true; break }
+    i++; if i<n: i++
+   if !done:
     while i<n:
-     sc=p[i]; i++
+     sc=s[i]; i++
+     if sc=='"': break
      if sc=='\\'&&i<n: i++
-     elif sc=='"': break
    out.push(s[st..i])
-  elif c=='['||c=='{':
-   out.push_byte(c); i++
-   trust { p=s.ptr as const *byte; while i<n&&(p[i]==0x20||p[i]==0x0a||p[i]==0x0d||p[i]==0x09): i++ }
-   if i<n&&((c=='['&&s[i]==']')||(c=='{'&&s[i]=='}')) { out.push_byte(s[i]); i++ }
-   else { if depth<128: depth++; _push_nl_indent(&out,depth*step) }
-  elif c==']'||c=='}':
-   if depth>0: depth--
-   _push_nl_indent(&out,depth*step); out.push_byte(c); i++
   elif c==',':
-   out.push_byte(','); _push_nl_indent(&out,depth*step); i++
+   ind=depth*step
+   if ind<=64: out.push(_C_NL_SP[..ind+2])
+   else { out.push(_C_NL_SP); _push_sp(&out,ind-64) }
+   i++
   elif c==':':
    out.push_byte(':'); out.push_byte(' '); i++
+  elif c=='['||c=='{':
+   out.push_byte(c); i++
+   while i<n:
+    wc=s[i]
+    if wc>0x20||(wc!=0x20&&wc!=0x0a&&wc!=0x0d&&wc!=0x09): break
+    i++
+   if i<n&&s[i]==c+2 { out.push_byte(s[i]); i++ }
+   else:
+    if depth<128: depth++
+    ind=depth*step
+    if ind<=64: out.push(_NL_SP[..ind+1])
+    else { out.push(_NL_SP); _push_sp(&out,ind-64) }
+  elif c==']'||c=='}':
+   if depth>0: depth--
+   ind=depth*step
+   if ind<=64: out.push(_NL_SP[..ind+1])
+   else { out.push(_NL_SP); _push_sp(&out,ind-64) }
+   out.push_byte(c); i++
+  elif c<=0x20&&(c==0x20||c==0x0a||c==0x0d||c==0x09):
+   i++
+   while i<n:
+    wc=s[i]
+    if wc>0x20||(wc!=0x20&&wc!=0x0a&&wc!=0x0d&&wc!=0x09): break
+    i++
   else:
    st=i
-   trust:
-    p=s.ptr as const *byte
-    while i<n:
-     tc=p[i]
-     if tc in 0x20,0x0a,0x0d,0x09,',',':',']','}','[','{','"': break
-     i++
+   while i<n:
+    tc=s[i]
+    if tc in 0x20,0x0a,0x0d,0x09,',',':',']','}','[','{','"': break
+    i++
    out.push(s[st..i])
  out
 
 _f64_eq(s str,want uint) bool:
  v=parse_f64_str(s) else { return false }
- _f64_to_bits(v)==want
+ math.f64_bits(v)==want
+
+_bad_rf64(s str) bool:
+ pos=0
+ if _=read_f64(s,&pos,false): return false
+ pos==0
 
 test "json_ext f64 exact boundaries, subnormals, and overflow":
  assert(_f64_eq("1.7976931348623157e308",0x7fefffffffffffff))
@@ -349,22 +376,39 @@ test "json_ext f64 exact boundaries, subnormals, and overflow":
  assert(_f64_eq("1.7976931348623158e308",0x7fefffffffffffff))
  if _=parse_f64_str("1.7976931348623159e308"): assert(false)
  if _=parse_f64_str("1e309"): assert(false)
+ if _=parse_f64_str("123abc"): assert(false)
+ if _=parse_f64_str("NaN"): assert(false)
+ if _=parse_f64_str("Infinity"): assert(false)
  assert(_f64_eq("1e308",0x7fe1ccf385ebc8a0)&&_f64_eq("1e-308",0x000730d67819e8d2))
  assert(_f64_eq("1e22",0x4480f0cf064dd592)&&_f64_eq("1e23",0x44b52d02c7e14af6))
  assert(_f64_eq("0.1",0x3fb999999999999a)&&_f64_eq("5e-324",1)&&_f64_eq("4.9406564584124654e-324",1)&&_f64_eq("1e-324",0))
+ assert(_f64_eq("2.4703282292062327e-324",0)&&_f64_eq("2.4703282292062328e-324",1))
  assert(_f64_eq("-0",0x8000000000000000)&&_f64_eq("-0.0",0x8000000000000000)&&_f64_eq("-000000000000000001.25",0xbff4000000000000))
- assert(_f64_eq("-1e-99999999999999999999",0x8000000000000000)&&_f64_eq("2.2250738585072014e-308",0x0010000000000000)&&_f64_eq("2.4703282292062328e-324",1))
+ assert(_f64_eq("0e99999999999999999999",0)&&_f64_eq("-0e99999999999999999999",0x8000000000000000))
+ assert(_f64_eq("-1e-99999999999999999999",0x8000000000000000)&&_f64_eq("2.2250738585072014e-308",0x0010000000000000))
  assert(_f64_eq("9007199254740993.0",0x4340000000000000)&&_f64_eq("9007199254740995.0",0x4340000000000002))
+ // Strict RFC 8259 rejections (NaN, Inf, leading +, leading/trailing ., leading 0, empty exp).
+ for bad in ["","-","+1",".5","1.","01","-01","00","1e","1e+","1e-","NaN","Inf","Infinity","-Infinity","1e309"]:
+  assert(_bad_rf64(bad))
  // write_f64 IEEE-754 edge cases: -0.0, subnormals, DBL_MAX, NaN/Inf rejection.
  wb=str.buf_new()
- assert(write_f64(&wb,_f64_from_bits(0x8000_0000_0000_0000))&&wb.as_str()=="-0"); wb.clear()
- assert(write_f64(&wb,_f64_from_bits(1))&&wb.as_str()=="5e-324"); wb.clear()
- assert(write_f64(&wb,_f64_from_bits(0x7fef_ffff_ffff_ffff))&&_f64_eq(wb.as_str(),0x7fef_ffff_ffff_ffff)); wb.clear()
- assert(!write_f64(&wb,_f64_from_bits(0x7ff0_0000_0000_0000))&&!write_f64(&wb,_f64_from_bits(0x7ff8_0000_0000_0000)))
- // Midpoint at 1, then a nonzero digit beyond the retained precision.
+ assert(write_f64(&wb,math.f64_from_bits(0x8000_0000_0000_0000))&&wb.as_str()=="-0"); wb.clear()
+ assert(write_f64(&wb,math.f64_from_bits(1))&&wb.as_str()=="5e-324"); wb.clear()
+ assert(write_f64(&wb,math.f64_from_bits(0x7fef_ffff_ffff_ffff))&&_f64_eq(wb.as_str(),0x7fef_ffff_ffff_ffff)); wb.clear()
+ assert(!write_f64(&wb,math.f64_from_bits(0x7ff0_0000_0000_0000))&&!write_f64(&wb,math.f64_from_bits(0x7ff8_0000_0000_0000)))
+ // Midpoint at 1 + overlong mantissa with trailing nonzero beyond 768 digits + huge cancelling exponent.
  b=str.buf_new()
  b.push("1.00000000000000011102230246251565404236316680908203125")
  assert(_f64_eq(b.as_str(),0x3ff0000000000000))
  for _..768: b.push_byte('0')
  b.push_byte('1')
  assert(_f64_eq(b.as_str(),0x3ff0000000000001))
+ b.clear(); b.push("0."); for _..1000 { b.push_byte('0') }; b.push("1e1001")
+ assert(_f64_eq(b.as_str(),0x3ff0000000000000))
+ // pretty_valid: escapes, empty containers, indent clamp (>16), and deep-nesting indentation DoS cap (>128).
+ p0=pretty_valid("{\"a\":[ ],\"b\":\"x\\\\\\\"y\",\"c\":{}}",2)
+ assert(p0.as_str()=="{\n  \"a\": [],\n  \"b\": \"x\\\\\\\"y\",\n  \"c\": {}\n}")
+ p1=pretty_valid("[1]",99); assert(p1.as_str()=="[\n                1\n]")
+ deep=str.repeat("[",140); deep.push("1"); close_d=str.repeat("]",140); deep.push(close_d.as_str())
+ pd=pretty_valid(deep.as_str(),16)
+ assert(pd.len<140*2100&&str.contains(pd.as_str(),"1"))

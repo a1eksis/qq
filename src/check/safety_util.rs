@@ -180,8 +180,8 @@ pub(super) fn contains_mut_ptr(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>
     if ty == NO_TY || seen.contains(&ty) { return false; }
     seen.push(ty);
     match *types.get(ty) {
-        Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Bytes | Ty::Closure { .. } => true,
-        Ty::Opt(i) | Ty::Array { inner: i, .. } | Ty::Slice(i) => contains_mut_ptr(types, i, seen),
+        Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Slice(_) | Ty::Bytes | Ty::Closure { .. } => true,
+        Ty::Opt(i) | Ty::Array { inner: i, .. } => contains_mut_ptr(types, i, seen),
         Ty::Struct(s) => types.structs[s.0 as usize].fields.iter().any(|f| contains_mut_ptr(types, f.ty, seen)),
         Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| contains_mut_ptr(types, *ft, seen))),
         _ => false,
@@ -356,7 +356,7 @@ impl Checker<'_> {
         let base = si.generic_origin.as_ref().map_or(si.name.as_str(), |o| o.1.as_str());
         matches!(
             (std_short_name(self.mod_meta(), si.module), base),
-            (Some("sync"), "Mutex" | "Cond" | "Thread" | "Barrier" | "RwLock" | "Semaphore" | "MutexGuard" | "RwReadGuard" | "RwWriteGuard" | "SemGuard")
+            (Some("sync"), "Mutex" | "Cond" | "Thread" | "Barrier" | "RwLock" | "Semaphore" | "MutexGuard" | "RwReadGuard" | "RwWriteGuard" | "SemGuard" | "Pool")
             | (Some("par"), "Future" | "Scope" | "LockGuard" | "Locked" | "Shared" | "SharedLock" | "OneShot")
             | (Some("async"), "Waker") | (Some("net"), "TcpStream" | "TcpListener" | "UdpSocket" | "Poller")
             | (Some("fs"), "File") | (Some("http"), "Server") | (Some("h2"), "H2Conn")

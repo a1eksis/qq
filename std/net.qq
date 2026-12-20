@@ -10,14 +10,19 @@ _has_nul(s str) bool:
 
 struct TcpStream: fd int
 
-connect(host str,port uint) TcpStream!net uses net: _connect(host,port,false)?
+connect(host str,port uint) TcpStream!net uses net: _connect(host,port,false,0)?
 
 /// For callers that write immediately and require a reply. Connection errors can surface on I/O.
-connect_for_write(host str,port uint) TcpStream!net uses net: _connect(host,port,true)?
+connect_for_write(host str,port uint) TcpStream!net uses net: _connect(host,port,true,0)?
 
-_connect(host str,port uint,write_first bool) TcpStream!net uses net:
+/// Limits the TCP handshake after name resolution. With write_first, the caller also bounds I/O.
+connect_timeout(host str,port uint,timeout_ms int,write_first bool=false) TcpStream!net uses net:
+ 0<timeout_ms<=0x7fff_ffff else net
+ _connect(host,port,write_first,timeout_ms)?
+
+_connect(host str,port uint,write_first bool,timeout_ms int) TcpStream!net uses net:
  host.len>0&&!_has_nul(host)&&port>0&&port<=65535 else net
- fd=tcp_connect(host,port,write_first)
+ fd=tcp_connect(host,port,write_first,timeout_ms)
  fd>=0 else net
  TcpStream{=fd}
 
@@ -164,13 +169,18 @@ test "tcp_connect eager default and first write":
  h="127.0.0.1"
  l=listen(h,0)?; p=l.port()?
  pl=poller(); pl.add(l.fd,POLL_IN)
- for i..3:
-  fd=if i==0: tcp_connect(h,p) elif i==1: tcp_connect(h,p,false) else: tcp_connect(h,p,true)
+ assert(tcp_connect(h,p,false,-1)<0&&tcp_connect(h,p,true,0x80000000)<0)
+ for i..5:
+  first=i==2||i==4
+  fd=if i==0: tcp_connect(h,p) elif i<=2: tcp_connect(h,p,first) else: tcp_connect(h,p,first,1000)
   assert(fd>=0)
   c=TcpStream{=fd}
-  if i==2: _=c.write_str("q")?
+  if first: _=c.write_str("q")?
   pl.wait(1000)?==1 else net
   s=l.accept()?
-  if i!=2: _=c.write_str("q")?
+  if !first: _=c.write_str("q")?
   b byte[1]=[0]; s.read_exact(b[..])?
   assert(b[0]=='q')
+ rejected=false
+ _bad=connect_timeout(h,p,0) !net { rejected=true; TcpStream{fd=-1} }
+ assert(rejected)

@@ -117,8 +117,7 @@ push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses a
    for i..gs.len { gi = gs[i]; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=rm}) }
    gs.close()
 
-_is_mut_ptr_ty(sm *Sema, t uint) bool: t != NO && sm.tys[t].kind == K_PTR && !sm.tys[t].flag
-_is_mut_arg_ty(sm *Sema, t uint) bool { if t == NO { return false }; ty = sm.tys[t]; (ty.kind == K_PTR && !ty.flag) || ty.kind == K_SLICE || ty.kind == K_BYTES }
+_is_iface_or_clos(sm *Sema, t uint) bool: t != NO && (sm.tys[t].kind == K_IFACE || sm.tys[t].kind == K_CLOSURE)
 
 _param_type(sm *Sema, callee,pi uint) uint:
  cei=&sm.einfo[callee]; rk=cei.rk
@@ -146,13 +145,11 @@ call_arg_is_mut(sm *Sema, callee uint, pi uint) bool uses alloc:
   if bid == BI_READ_FD: return pi == 1
   if bid == BI_POLL: return pi == 2
   return false
- ty=_param_type(sm,callee,pi)
- if rk==RK_ENUM_VAL: return ty!=NO && safety_util.contains_mut_ptr0(sm,ty)
- _is_mut_arg_ty(sm,ty)
+ ty = _param_type(sm, callee, pi)
+ ty != NO && safety_util.contains_mut_ptr0(sm, ty)
 
 _push_agg_elem(sc *SCtx, grp, e uint, eff_mut bool, st *State, to_mut bool) uses alloc:
- et = sc.sm.einfo[e].ty
- em = eff_mut || _is_mut_ptr_ty(sc.sm, et) || sc.sm.is_iface(et)
+ em = eff_mut || safety_util.contains_mut_ptr0(sc.sm, sc.sm.einfo[e].ty)
  push_arg_borrows(sc, grp, e, em, st, to_mut)
 
 store_base(ctx *Ctx,id uint) uint:
@@ -183,7 +180,7 @@ push_call_borrows(sc *SCtx,grp,arg,callee,pi uint,exclusive bool,st *State,to_mu
 
 push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) uses alloc:
  sm = sc.sm; ctx = sm.ctx; ei = &sm.einfo[arg]; ex = &ctx.exprs[arg]; k = ex.kind; ty = ei.ty; rk = ei.rk; r1 = ei.r1
- em = is_mut || ei.iface_impl != NO || sm.is_iface(ty)
+ em = is_mut || ei.iface_impl != NO || _is_iface_or_clos(sm, ty)
  if k==EK_ADDROF:
   ea=ex.a; push_keys(sc,grp,ea,em,st,to_mut)
   if ctx.exprs[ea].kind==EK_INDEX:
@@ -212,7 +209,7 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) u
   for i..iv: _push_agg_elem(sc, grp, ctx.cargs[ed + i].val, em, st, to_mut)
   return
  if !(ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0): return
- mt = em || sm.is_iface(ty)
+ mt = em || _is_iface_or_clos(sm, ty)
  if k == EK_IDENT && rk == RK_LOCAL:
   v = r1; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=v pid=0 is_mut=mt})
   if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
@@ -290,7 +287,7 @@ _arg_can_mut(sm *Sema, eid uint, pmut bool) bool:
  ctx = sm.ctx; cur = eid; dp = 0
  while dp < 16:
   ei = &sm.einfo[cur]
-  if ei.iface_impl != NO || sm.is_iface(ei.ty): return true
+  if ei.iface_impl != NO || _is_iface_or_clos(sm, ei.ty): return true
   ex = &ctx.exprs[cur]; k = ex.kind
   if k == EK_CAST { cur = ex.b; dp++; continue }
   if k == EK_STRUCT || k == EK_ARRAY || k == EK_CALL: return true
@@ -487,7 +484,7 @@ unpack(sc *SCtx,sid uint,st *State,fe *uint) uses alloc mem io:
    if frozen.len>0: state_bind_ref(st,lid,esc,pa,&frozen[i])
    elif literal: state_bind_expr(sc,st,lid,esc,pa,src)
    else: state_bind_ref(st,lid,esc,pa,&shared)
-   bind_globals(sc,lid,src,st)
+   safety_index.note_const_view(sc,lid,ft); bind_globals(sc,lid,src,st)
   if fresh: drop_live.reg_elig(sc,st,lid,ft,fi,ln,col,false,false)
  // A later binding can itself borrow the old destination.
  if rebind:

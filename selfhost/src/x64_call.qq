@@ -10,7 +10,7 @@ emit_fstr(g *XGen, ex ast.Expr, ei ExprInfo, dst uint) uses alloc mem:
  r0 = x64_rt_linux.arg_reg(g.is_win, 0); r1 = x64_rt_linux.arg_reg(g.is_win, 1); r2 = x64_rt_linux.arg_reg(g.is_win, 2)
  fp_addr(g, r0, d); g.a.mov_ri64(r1, est); p0 = g.a.call_rel32(); g.a.mark_call(2, g.is_win); g.a.add_fix(FX_FN, p0, ei.r1)
  for i..ex.c:
-  pfid = g.sm.tids[ei.ord_s + i]; pe = g.sm.ctx.ids[ex.a + i]; na = 2 as uint
+  pfid = g.sm.tids[ei.ord_s + i]; pe = g.sm.ctx.ids[ex.a + i]; na = 2
   if pe == ast.NO:
    ls = g.sm.ctx.strs[ex.b + i]; stmp = alloc_tmp(g, 16, 8); ro = intern_ro(g, ls)
    fp_addr(g, RAX, stmp); x64_rt_linux.lea_ro(&g.a, R10, ro); g.a.mov_ri64(R11, ls.len)
@@ -44,7 +44,7 @@ emit_call(g *XGen, eid uint, ex ast.Expr, dst uint) uses alloc mem:
 
 _SLOT_ADDR = (1 as uint) << 62; _SLOT_IMM = (1 as uint) << 61; _SLOT_REG = (1 as uint) << 60; _SLOT_MASK = _SLOT_REG - 1
 _is_cs_reg(w bool, r uint) bool: r == RBX || (r >= R12 && r <= R15) || (w && (r == RDI || r == RSI))
-_last_impure(sm *Sema, ex ast.Expr) uint { m = 0 as uint; for i..ex.ival { if !x64_opt.is_call_free(sm, sm.ctx.cargs[ex.d + i].val): m = i + 1 }; m }
+_last_impure(sm *Sema, ex ast.Expr) uint { m = 0; for i..ex.ival { if !x64_opt.is_call_free(sm, sm.ctx.cargs[ex.d + i].val): m = i + 1 }; m }
 
 _ld_slot(g *XGen, dst, sv uint):
  if (sv & _SLOT_ADDR) != 0: fp_addr(g, dst, sv & _SLOT_MASK)
@@ -237,25 +237,20 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
  if bid == BI_LOAD:
   _ev(g, ex, 0, ast.NO)
   if is_scalar(g.sm, rty): ld_scalar(g, RAX, RAX, rty)
-  elif dst != 0 { fp_addr(g, R10, dst); emit_copy(g, R10, RAX, g.sm.ty_size(rty)); fp_addr(g, RAX, dst) }
+  elif dst != 0 { fp_addr(g, R10, dst); emit_copy(g, RAX, g.sm.ty_size(rty)); fp_addr(g, RAX, dst) }
   return
  if bid == BI_STORE:
   pe_id = g.sm.ctx.cargs[ex.d].val; pt = g.sm.tys[g.sm.einfo[pe_id].ty].a
   ps = _ev_slot(g, ex, 0, ast.NO)
   if is_scalar(g.sm, pt) { _ev(g, ex, 1, pt); ld64_fp(g, R10, ps); st_scalar(g, RAX, R10, pt) }
-  else { vs = _ev_slot(g, ex, 1, pt); ld64_fp(g, R10, ps); ld64_fp(g, R11, vs); emit_copy(g, R10, R11, g.sm.ty_size(pt)) }
+  else { vs = _ev_slot(g, ex, 1, pt); ld64_fp(g, R10, ps); ld64_fp(g, R11, vs); emit_copy(g, R11, g.sm.ty_size(pt)) }
   return
  if bid == BI_MEMZERO:
   ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64)
-  g.a.test_(RAX, RAX); jz = g.a.jcc_rel32(CC_E)
-  g.a.mov_rr(x64_rt_linux.arg_reg(w, 2), RAX); ld64_fp(g, x64_rt_linux.arg_reg(w, 0), ps)
-  g.a.mov_ri64(x64_rt_linux.arg_reg(w, 1), 0); call_rt(g, RT_MEMSET); g.a.patch_here(jz); return
+  g.a.mov_rr(RCX, RAX); ld64_fp(g, R10, ps); call_rt(g, RT_MEMZERO); return
  if bid == BI_MEMCPY:
   ds = _ev_slot(g, ex, 0, ast.NO); ss = _ev_slot(g, ex, 1, ast.NO); _ev(g, ex, 2, T_U64)
-  g.a.test_(RAX, RAX); jz = g.a.jcc_rel32(CC_E)
-  g.a.mov_rr(x64_rt_linux.arg_reg(w, 2), RAX)
-  ld64_fp(g, x64_rt_linux.arg_reg(w, 0), ds); ld64_fp(g, x64_rt_linux.arg_reg(w, 1), ss)
-  call_rt(g, RT_MEMMOVE); g.a.patch_here(jz); return
+  g.a.mov_rr(RCX, RAX); ld64_fp(g, R10, ds); ld64_fp(g, R11, ss); call_rt(g, RT_MEMMOVE); return
  if bid == BI_ASSERT { b0 = g.brs.len; x64_opt.emit_br_list(g, g.sm.ctx.cargs[ex.d].val, true); call_trap(g, 1); x64_opt.patch_brs(g, b0); return }
  if bid == BI_TRAP { call_trap(g, 4); return }
  if bid == BI_ALIGN_UP:
@@ -273,12 +268,16 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
   call_rt(g, if bid == BI_ARGS_LEN: RT_ARGS_LEN elif bid == BI_CPU_COUNT: RT_CPU_COUNT elif bid == BI_GETPID: RT_GETPID else: RT_CLOCK_NS); return
  if bid == BI_TCP_LISTEN || bid == BI_TCP_CONN:
   ss = _ev_slot(g, ex, 0, T_STR)
-  if ex.ival==3:
-   port=_ev_slot(g,ex,1,T_U64); _ev(g,ex,2,T_BOOL); ld64_fp(g,RAX,port)
+  if ex.ival>=3:
+   port=_ev_slot(g,ex,1,T_U64); _ev(g,ex,2,T_BOOL)
+   if ex.ival==4:
+    _ev(g,ex,3,T_I64); g.a.mov_rr(x64_rt_linux.arg_reg(w,3),RAX)
+    g.rt_used|=1<<RT_TCP_CONN // Timed entry shares the socket thunk and Winsock setup.
+   ld64_fp(g,RAX,port)
   else: _ev(g, ex, 1, T_U64)
   g.a.mov_rr(x64_rt_linux.arg_reg(w, 2), RAX); ld64_fp(g, R10, ss)
   g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8, 8)
-  call_rt(g, if bid == BI_TCP_LISTEN: RT_TCP_LISTEN else: RT_TCP_CONN); return
+  call_rt(g, if bid == BI_TCP_LISTEN: RT_TCP_LISTEN elif ex.ival==4: RT_TCP_TIMED else: RT_TCP_CONN); return
  if bid == BI_FD_NB || bid == BI_POLL:
   use slots = vec.with_cap<uint>(ex.ival)
   for i..ex.ival:

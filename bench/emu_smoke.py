@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 EMU_DIR = ROOT / ".local" / "emu"
@@ -63,12 +64,28 @@ if HAS_UNICORN:
 
 SMOKE_FULL_QQ = r'''
 import std/crypto
+import std/http
 import std/png
 import std/str
 import std/vec
 import std/ws
 
+mut trace=0
+struct Owner: n uint
+Owner.close() uses mem: trace=10*trace+n
+struct Pair: a,b Owner
+
 main() uses alloc io mem:
+ // Replacement must close and update the projected field, even at a nonzero offset.
+ if true { p=Pair{Owner{1} Owner{2}}; p.b=Owner{4} }
+ assert(trace==241)
+
+ // Header is a 32-byte payload implicitly returned as ?Header.
+ raw=str.buf_new()
+ raw.push("GET / HTTP/1.1\r\nHost: 127.0.0.1:54512\r\nConnection: close\r\n\r\n")
+ rq=http.parse_req_buf(raw,0) !_: assert(false)
+ assert((rq.header("Host") ?? "")=="127.0.0.1:54512"&&(rq.header("Connection") ?? "")=="close")
+
  use v = vec.new<uint>()
  for i..64: v.push(i * i + 3)
  sum = 0
@@ -143,11 +160,11 @@ import std/sync
 _sq(x uint) uint: x * x + 1
 
 main() uses alloc io sync panic:
- use pool = sync.pool_new(2) !_: assert(false)
+ pool = sync.pool_new(2) !_: assert(false)
  a uint[64]
  out uint[64]
  for i..64: a[i] = i + 1
- par.map<uint, uint>(pool, a[..], out[..], _sq)
+ par.map<uint, uint>(&pool, a[..], out[..], _sq)
  s = 0
  for i..64: s += out[i]
  assert(s == 89504)
@@ -178,7 +195,36 @@ def run_blink(binary: Path, args: list[str] | None = None) -> tuple[int, bytes, 
     return r.returncode, r.stdout, r.stderr
 
 
-def run_elf_arm64(binary: Path, hwcap: int = 0, argv: list[bytes] | None = None) -> tuple[int, bytes, bytes]:
+def check_fd_retry(qq: str, target: str, run: Callable, tmp: Path) -> None:
+    # asm-generic syscall numbers. Force one EINTR before each short transfer.
+    src, binary = tmp / "fd.qq", tmp / ("fd_" + target)
+    src.write_text('''
+main() int uses io mem:
+ b byte[7]
+ if trust { read_fd(0,&b[0],7) }!=2: return 1
+ if trust { write_fd(1,"hello".ptr,5) }!=3: return 2
+ if trust { read_fd(0,&b[0],1) }!=0: return 3
+ if trust { write_fd(1,"no".ptr,2) }!=-1: return 4
+ if close_fd(0)!=-1: return 5
+ 0
+''')
+    build_target(qq, target, src, binary)
+    plan = [(63, 7, -4), (63, 7, 2), (64, 5, -4), (64, 5, 3), (63, 1, 0), (64, 2, -11), (57, 0, -4)]
+    pointers = {}
+
+    def step(nr: int, fd: int, ptr: int, count: int) -> int:
+        assert plan, (target, "unexpected retry", nr)
+        want, size, result = plan.pop(0)
+        assert nr == want and fd == (1 if nr == 64 else 0), (target, nr, fd, want)
+        if size:
+            assert ptr and count == size and pointers.setdefault((nr, size), ptr) == ptr, (target, nr, count, ptr)
+        return result & 0xffff_ffff_ffff_ffff
+
+    status, _, _ = run(binary, fd_step=step)
+    assert status == 0 and not plan, (target, status, plan)
+
+
+def run_elf_arm64(binary: Path, hwcap: int = 0, argv: list[bytes] | None = None, *, fd_step: Callable | None = None) -> tuple[int, bytes, bytes]:
     data = binary.read_bytes()
     if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise RuntimeError("not little-endian ELF64")
@@ -260,6 +306,9 @@ def run_elf_arm64(binary: Path, hwcap: int = 0, argv: list[bytes] | None = None)
         x0 = uc.reg_read(a64c.UC_ARM64_REG_X0)
         x1 = uc.reg_read(a64c.UC_ARM64_REG_X1)
         x2 = uc.reg_read(a64c.UC_ARM64_REG_X2)
+        if fd_step and nr in (57, 63, 64):
+            uc.reg_write(a64c.UC_ARM64_REG_X0, fd_step(nr, x0, x1, x2))
+            return
         if nr == 64:  # write(fd, buf, count)
             chunk = bytes(uc.mem_read(x1, x2))
             if x0 == 1:
@@ -572,7 +621,7 @@ def probe_riscv() -> tuple[int, int]:
     return res[0], res[1]
 
 
-def run_elf_rv64(binary: Path, argv: list[bytes] | None = None) -> tuple[int, bytes, bytes]:
+def run_elf_rv64(binary: Path, argv: list[bytes] | None = None, *, fd_step: Callable | None = None) -> tuple[int, bytes, bytes]:
     data = binary.read_bytes()
     if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise RuntimeError("not little-endian ELF64")
@@ -656,6 +705,9 @@ def run_elf_rv64(binary: Path, argv: list[bytes] | None = None) -> tuple[int, by
         a0 = uc.reg_read(rvc.UC_RISCV_REG_A0)
         a1 = uc.reg_read(rvc.UC_RISCV_REG_A1)
         a2 = uc.reg_read(rvc.UC_RISCV_REG_A2)
+        if fd_step and nr in (57, 63, 64):
+            uc.reg_write(rvc.UC_RISCV_REG_A0, fd_step(nr, a0, a1, a2))
+            return
         if nr == 64:  # write
             chunk = bytes(uc.mem_read(a1, a2))
             if a0 == 1:
@@ -739,6 +791,44 @@ def run_raw_rv64_kernel(binary: Path) -> bytes:
     mu.hook_add(UC_HOOK_CODE, on_code)
     mu.emu_start(base, sentinel, timeout=5_000_000)
     return bytes(uart_tx)
+
+
+def run_raw_rv32_kernel(binary: Path) -> tuple[bytes, int]:
+    img = binary.read_bytes()
+    mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
+    base = 0x8000_0000
+    mu.mem_map(base, align_up(max(len(img), 0x10000), 0x1000), UC_PROT_ALL)
+    mu.mem_write(base, img)
+
+    stack_base = 0x8100_0000
+    mu.mem_map(stack_base, 0x10000, UC_PROT_ALL)
+    mu.reg_write(rvc.UC_RISCV_REG_SP, stack_base + 0xF000)
+
+    sentinel = 0x8200_0000
+    mu.mem_map(sentinel, 0x1000, UC_PROT_ALL)
+    mu.reg_write(rvc.UC_RISCV_REG_RA, sentinel)
+
+    uart_base = 0x1000_0000
+    mu.mem_map(uart_base, 0x1000, UC_PROT_ALL)
+    mu.mem_write(uart_base + 5, b"\x60")
+    uart_tx = bytearray()
+
+    def on_mmio_write(_uc: Uc, _access: int, address: int, _size: int, value: int, _user: object) -> None:
+        if address == uart_base:
+            uart_tx.append(value & 0xFF)
+
+    def on_code(uc: Uc, address: int, _size: int, _user: object) -> None:
+        if address == sentinel:
+            uc.emu_stop()
+            return
+        insn = struct.unpack("<I", bytes(uc.mem_read(address, 4)))[0]
+        if insn in (0x10500073, 0x00100073):  # wfi / ebreak
+            uc.emu_stop()
+
+    mu.hook_add(UC_HOOK_MEM_WRITE, on_mmio_write, begin=uart_base, end=uart_base + 0xFFF)
+    mu.hook_add(UC_HOOK_CODE, on_code)
+    mu.emu_start(base, sentinel, timeout=5_000_000)
+    return bytes(uart_tx), int(mu.reg_read(rvc.UC_RISCV_REG_A0)) & 0xFFFFFFFF
 
 
 def run_linux_vm(share_dir: Path, timeout_sec: int = 25) -> tuple[int, str]:
@@ -826,6 +916,7 @@ def main() -> int:
             build_target(qq, "aarch64-linux", smoke_src, b_a64_smoke)
             build_target(qq, "aarch64-linux", trap_src, b_a64_trap)
             build_target(qq, "aarch64-linux", ui_demo, b_ui_a64)
+            check_fd_retry(qq, "aarch64-linux", run_elf_arm64, tmp)
             for hwcap_name, hwcap in (("scalar", 0), ("crc+sha2", (1 << 7) | (1 << 6))):
                 rc, out, err = run_elf_arm64(b_a64_smoke, hwcap=hwcap)
                 assert rc == 0 and b"EMU_FULL_OK" in out, f"aarch64-linux ({hwcap_name}) failed: rc={rc} out={out!r} err={err!r}"
@@ -890,6 +981,7 @@ def main() -> int:
                 b_rv_ui = tmp / "ui_rv64_linux"
                 build_target(qq, "riscv64-linux", smoke_src, b_rv_smoke)
                 build_target(qq, "riscv64-linux", ui_demo, b_rv_ui)
+                check_fd_retry(qq, "riscv64-linux", run_elf_rv64, tmp)
                 rc, out, err = run_elf_rv64(b_rv_smoke)
                 assert rc == 0 and b"EMU_FULL_OK" in out, f"riscv64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
                 rc_t, _, err_t = run_elf_rv64(b_rv_probe)
@@ -903,6 +995,19 @@ def main() -> int:
                 uart_rv = run_raw_rv64_kernel(b_rv_kern)
                 assert uart_rv == b"qq-os: hello NS16550A rv64\r\n", f"riscv64-raw UART mismatch: {uart_rv!r}"
                 results.append(("riscv64-raw (Unicorn)", f"PASS (NS16550A UART: {uart_rv.decode().strip()!r})", (time.perf_counter() - t1) * 1e3))
+                kernel_rv32 = ROOT / "examples" / "kernel_rv32.qq"
+                b_rv32_kern = tmp / "kernel_rv32.bin"
+                rv32_try = subprocess.run(
+                    [qq, "build", "--freestanding", "--stack-limit", "4096", "-t", "riscv32-raw", "-o", str(b_rv32_kern), str(kernel_rv32)],
+                    cwd=ROOT, capture_output=True, text=True,
+                )
+                if rv32_try.returncode == 0:
+                    t2 = time.perf_counter()
+                    uart32, rv32_a0 = run_raw_rv32_kernel(b_rv32_kern)
+                    assert uart32 == b"qq-os: hello NS16550A rv32\r\ncrc=0xcbf43926\r\n" and rv32_a0 == 0x51513200, (
+                        f"riscv32-raw mismatch: uart={uart32!r} a0={rv32_a0:#x}"
+                    )
+                    results.append(("riscv32-raw (Unicorn)", f"PASS ({b_rv32_kern.stat().st_size} B, a0={rv32_a0:#x})", (time.perf_counter() - t2) * 1e3))
             else:
                 results.append(("riscv64/riscv32 (Unicorn)", "READY (rv64=42, rv32=42; compiler pre-rv64)", (time.perf_counter() - t0) * 1e3))
 

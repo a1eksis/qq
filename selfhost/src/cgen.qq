@@ -80,13 +80,13 @@ can_inline_c(g *CGen, eid uint) bool:
  false
 
 has(g *CGen, bid uint) bool:
- if bid < 64: (g.bi & ((1 as uint) << bid)) != 0
- elif bid < 128: (g.bi_hi & ((1 as uint) << (bid - 64))) != 0
+ if bid < 64: (g.bi & (1 << bid)) != 0
+ elif bid < 128: (g.bi_hi & (1 << (bid - 64))) != 0
  else: false
 
 _scan_used(g *CGen, is_test bool):
  sm = g.sm
- bm = 0 as uint; bh = 0 as uint
+ bm = 0; bh = 0
  n_ei = sm.einfo.len
  trust:
   ep = sm.einfo.ptr
@@ -94,8 +94,8 @@ _scan_used(g *CGen, is_test bool):
    if ep[i].rk == RK_BUILTIN:
     r1 = ep[i].r1
     if r1 > 0:
-     if r1 < 64: bm |= (1 as uint) << r1
-     elif r1 < 128: bh |= (1 as uint) << (r1 - 64)
+     if r1 < 64: bm |= 1 << r1
+     elif r1 < 128: bh |= 1 << (r1 - 64)
  g.bi = bm; g.bi_hi = bh
  nd = false; hc = false; ni = false; ns = false
  unchk = g.unchecked
@@ -199,7 +199,7 @@ bf_u(b *Buf, n uint) uses alloc mem:
   if n < 100 { o = n << 1; p[0] = dig[o]; p[1] = dig[o + 1]; b.len += 2; return }
   if n < 1000 { h = (n * 41) >> 12; o = (n - h * 100) << 1; p[0] = ('0' as uint + h) as byte; p[1] = dig[o]; p[2] = dig[o + 1]; b.len += 3; return }
   if n < 10000 { hi = (n * 5243) >> 19; lo = (n - hi * 100) << 1; ho = hi << 1; p[0] = dig[ho]; p[1] = dig[ho + 1]; p[2] = dig[lo]; p[3] = dig[lo + 1]; b.len += 4; return }
-  d byte[20]; dp = d.ptr; k = 0 as uint; x = n
+  d byte[20]; dp = d.ptr; k = 0; x = n
   while x > 0 { dp[k] = ('0' as uint + x % 10) as byte; x /= 10; k++ }
   for i..k: p[i] = dp[k - 1 - i]
   b.len += k
@@ -364,7 +364,7 @@ _emit_runtime(g *CGen):
  if has(g, BI_REALLOC): w(g, "static inline uint8_t *qq_realloc(uint8_t *p,uint64_t n){if(QQ_UNLIKELY(n>((uint64_t)((size_t)-1)>>1)))qq_trap(0x12);uint8_t *q=(uint8_t*)realloc(p,(size_t)(n?n:1));if(QQ_UNLIKELY(!q))qq_trap(0x12);return q;}\n")
  if g.need_cstr: w(g, "static char *qq_cstr(qqt_str s){if(QQ_UNLIKELY(s.len==UINT64_MAX))qq_trap(0x12);char *r=(char*)malloc((size_t)s.len+1);if(QQ_UNLIKELY(!r))qq_trap(0x12);if(s.len)memcpy(r,s.ptr,(size_t)s.len);r[s.len]=0;return r;}\n")
  if has(g, BI_WRITE_FD): w(g, "static int64_t qq_write_fd(uint64_t fd,const uint8_t *p,uint64_t n){if(fd==1)fflush(stdout);else if(fd==2)fflush(stderr);if(!n)return 0;ssize_t r;\n#if !defined(SO_NOSIGPIPE) && defined(MSG_NOSIGNAL)\ndo{r=send((int)fd,p,(size_t)n,MSG_NOSIGNAL);}while(r<0&&errno==EINTR);if(r<0&&errno==ENOTSOCK){do{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);}\n#else\ndo{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);\n#endif\nreturn(int64_t)r;}\n")
- if has(g, BI_READ_FD): w(g, "static int64_t qq_read_fd(uint64_t fd,uint8_t *p,uint64_t n){return n?(int64_t)read((int)fd,p,(size_t)n):0;}\n")
+ if has(g, BI_READ_FD): w(g, "static int64_t qq_read_fd(uint64_t fd,uint8_t *p,uint64_t n){if(!n)return 0;ssize_t r;do{r=read((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);return(int64_t)r;}\n")
  if has(g, BI_OPEN_FD): w(g, "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic int64_t qq_open_fd(qqt_str s,uint64_t fl,uint64_t m){int of=fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):-1;if(of<0)return -1;char *r=qq_cstr(s);int fd=open(r,of,(mode_t)(m?m:0644));free(r);return(int64_t)fd;}\n")
  if has(g, BI_FILE_SIZE): w(g, "static int64_t qq_file_size(uint64_t fd){off_t c=lseek((int)fd,0,SEEK_CUR);if(c<0)return -1;off_t e=lseek((int)fd,0,SEEK_END);lseek((int)fd,c,SEEK_SET);return(int64_t)e;}\n")
  if has(g, BI_FILE_EXISTS): w(g, "static bool qq_file_exists(qqt_str s){char *r=qq_cstr(s);bool ok=access(r,F_OK)==0;free(r);return ok;}\n")
@@ -381,7 +381,7 @@ _emit_runtime(g *CGen):
  if has(g, BI_ARG): w(g, "static qqt_str qq_arg(uint64_t i){if(i>=(uint64_t)qq_argc)return(qqt_str){0,0};return(qqt_str){(uint8_t*)qq_argv[i],(uint64_t)strlen(qq_argv[i])};}\n")
  if has(g, BI_RUN_PROC): w(g, "static int64_t qq_run_proc(uint64_t *ptrs,uint64_t *lens,uint64_t argc){if(!argc)return -1;if(QQ_UNLIKELY(argc>=(UINT64_MAX/sizeof(char*))-1))qq_trap(0x12);char **av=(char**)malloc(((size_t)argc+1)*sizeof(char*));if(QQ_UNLIKELY(!av))qq_trap(0x12);for(uint64_t i=0;i<argc;i++)av[i]=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)ptrs[i],lens[i]});av[argc]=NULL;fflush(stdout);fflush(stderr);pid_t pid=0;int rc=posix_spawnp(&pid,av[0],NULL,NULL,av,environ);for(uint64_t i=0;i<argc;i++)free(av[i]);free(av);if(rc!=0)return -1;int st=0;if(waitpid(pid,&st,0)<0)return -1;return WIFEXITED(st)?(int64_t)WEXITSTATUS(st):-1;}\n")
  if has(g, BI_GETENV): w(g, "static const char *qq_getenv_raw(qqt_str s,uint64_t *ol){char *r=qq_cstr(s);const char *v=getenv(r);free(r);*ol=v?(uint64_t)strlen(v):0;return v;}\n")
- if has(g, BI_CLOCK_NS): w(g, "static uint64_t qq_clock_ns(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return(uint64_t)ts.tv_sec*1000000000ULL+(uint64_t)ts.tv_nsec;}\n")
+ if has(g, BI_CLOCK_NS) || has(g, BI_TCP_CONN) || has(g, BI_POLL): w(g, "static uint64_t qq_clock_ns(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return(uint64_t)ts.tv_sec*1000000000ULL+(uint64_t)ts.tv_nsec;}\n")
  if has(g, BI_PUTS): w(g, "static inline void qq_puts(qqt_str s){if(s.len)fwrite(s.ptr,1,(size_t)s.len,stdout);fputc('\\n',stdout);}\n")
  if has(g, BI_EPUTS): w(g, "static inline void qq_eputs(qqt_str s){if(s.len)fwrite(s.ptr,1,(size_t)s.len,stderr);fputc('\\n',stderr);}\n")
  cgen_rt.emit_sync_net(g)
@@ -435,7 +435,7 @@ _emit_iimpls(g *CGen, r *reach.Reach):
 
 _splice_clos_envs(g *CGen, btop uint):
  m = g.eb.len
- i = 0 as uint
+ i = 0
  while i < g.clos_lids.len:
   ew(g, "uint64_t "); ew_lv(g, g.clos_lids[i]); ewb(g, '['); ewu(g, g.clos_lids[i + 1]); ew(g, "];\n")
   i += 2

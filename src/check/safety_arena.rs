@@ -3,7 +3,7 @@
 use super::collect::Checker;
 use super::fx::{FxMap, NO_TY};
 use super::layout::value_node;
-use super::safety_cache::FlowInputs;
+use super::safety_sum::FlowCtx;
 use super::safety_state::{OwnerPair, SCtx, State};
 use super::safety_util::{ModMeta, chan_elem_ty, contains_mut_ptr, peel_casts};
 use super::*;
@@ -48,17 +48,6 @@ fn ty_has_ar(types: &TypeArena, has_ar: &[bool], ty: TyId) -> bool {
 }
 
 impl Checker<'_> {
-    pub(super) fn is_global_place(&self, arena: &Arena, mut id: ExprId) -> bool {
-        loop {
-            if matches!(self.expr_res.get(&id), Some(ExprRes::Global(_) | ExprRes::Capture(..))) { return true; }
-            match arena.get_expr(id).0 {
-                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::AddrOf(base) | Expr::Cast { inner: base, .. } => id = *base,
-                Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } => return self.is_global_place(arena, *lhs) || self.is_global_place(arena, *rhs),
-                _ => return false,
-            }
-        }
-    }
-
     pub(super) fn propagate_type_flags(&self, owning: &mut [bool]) -> (Vec<bool>, Vec<bool>) {
         let mut is_ar = vec![false; self.types.structs.len()];
         let mut has_ar = vec![false; owning.len()];
@@ -161,50 +150,55 @@ impl Checker<'_> {
         let _ = self.revive_closed_deref(arena, peel_casts(arena, arg), sc, st);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn direct_mask_ext(&self, arena: &Arena, id: ExprId, direct: &FxMap<String, u64>, env: &FxMap<String, (u64, u64)>, rb: FlowInputs<'_>, wrap: bool, d: u32) -> u64 {
+    pub(super) fn direct_mask_ext(&self, arena: &Arena, id: ExprId, fl: &FlowCtx<'_>, wrap: bool, d: u32) -> u64 {
         if d > 64 { return 0; }
         match arena.get_expr(id).0 {
-            Expr::Cast { inner: x, .. } | Expr::AddrOf(x) | Expr::Try(x) => self.direct_mask_ext(arena, *x, direct, env, rb, wrap, d + 1),
-            Expr::Index { base: x, .. } if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.direct_mask_ext(arena, *x, direct, env, rb, true, d + 1),
-            Expr::Ident(n) if matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) => {
-                let dm = direct.get(n).copied().unwrap_or(0);
-                if wrap { dm | env.get(n).map_or(0, |v| v.0) } else { dm }
-            }
-            Expr::Coalesce { lhs, rhs } => self.direct_mask_ext(arena, *lhs, direct, env, rb, wrap, d + 1) | self.direct_mask_ext(arena, *rhs, direct, env, rb, wrap, d + 1),
-            Expr::StructLit { fields, .. } if wrap => fields.iter().fold(0, |a, f| a | self.direct_mask_ext(arena, f.value, direct, env, rb, true, d + 1)),
-            Expr::ArrayLit(es) if wrap => es.iter().fold(0, |a, &e| a | self.direct_mask_ext(arena, e, direct, env, rb, true, d + 1)),
-            Expr::Trust { body, .. } => self.tail_direct_mask(arena, body, direct, env, rb, wrap, d + 1),
+            Expr::Cast { inner: x, .. } | Expr::AddrOf(x) | Expr::Try(x) => self.direct_mask_ext(arena, *x, fl, wrap, d + 1),
+            Expr::Index { base: x, .. } if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.direct_mask_ext(arena, *x, fl, true, d + 1),
+            Expr::Ident(_) => match self.expr_res.get(&id) {
+                Some(ExprRes::Local(n) | ExprRes::WithField(n, ..)) => {
+                    let dm = fl.direct.get(n).copied().unwrap_or(0);
+                    if wrap { dm | fl.env.get(n).map_or(0, |v| v.0) } else { dm }
+                }
+                Some(ExprRes::Capture(ci, _)) if fl.in_lambda => {
+                    let dm = fl.cap_dir.get(*ci).copied().unwrap_or(0);
+                    if wrap { dm | fl.cap_env.get(*ci).map_or(0, |v| v.0) } else { dm }
+                }
+                _ => 0,
+            },
+            Expr::Coalesce { lhs, rhs } => self.direct_mask_ext(arena, *lhs, fl, wrap, d + 1) | self.direct_mask_ext(arena, *rhs, fl, wrap, d + 1),
+            Expr::StructLit { fields, .. } if wrap => fields.iter().fold(0, |a, f| a | self.direct_mask_ext(arena, f.value, fl, true, d + 1)),
+            Expr::ArrayLit(es) if wrap => es.iter().fold(0, |a, &e| a | self.direct_mask_ext(arena, e, fl, true, d + 1)),
+            Expr::Trust { body, .. } => self.tail_direct_mask(arena, body, fl, wrap, d + 1),
             Expr::IfExpr { then_body, elifs, else_body, .. } => {
-                let mut m = self.tail_direct_mask(arena, then_body, direct, env, rb, wrap, d + 1) | self.tail_direct_mask(arena, else_body, direct, env, rb, wrap, d + 1);
-                for (_, _, b) in elifs { m |= self.tail_direct_mask(arena, b, direct, env, rb, wrap, d + 1); }
+                let mut m = self.tail_direct_mask(arena, then_body, fl, wrap, d + 1) | self.tail_direct_mask(arena, else_body, fl, wrap, d + 1);
+                for (_, _, b) in elifs { m |= self.tail_direct_mask(arena, b, fl, wrap, d + 1); }
                 m
             }
-            Expr::MatchExpr { arms, .. } => arms.iter().fold(0, |a, ar| a | self.tail_direct_mask(arena, &ar.body, direct, env, rb, wrap, d + 1)),
-            Expr::Catch { inner, arms, .. } => arms.iter().fold(self.direct_mask_ext(arena, *inner, direct, env, rb, wrap, d + 1), |a, ar| a | self.tail_direct_mask(arena, &ar.body, direct, env, rb, wrap, d + 1)),
+            Expr::MatchExpr { arms, .. } => arms.iter().fold(0, |a, ar| a | self.tail_direct_mask(arena, &ar.body, fl, wrap, d + 1)),
+            Expr::Catch { inner, arms, .. } => arms.iter().fold(self.direct_mask_ext(arena, *inner, fl, wrap, d + 1), |a, ar| a | self.tail_direct_mask(arena, &ar.body, fl, wrap, d + 1)),
             Expr::Call { args, .. } => match self.expr_res.get(&id) {
-                Some(ExprRes::EnumConstruct(..)) if wrap => args.iter().fold(0, |a, x| a | self.direct_mask_ext(arena, x.value, direct, env, rb, true, d + 1)),
-                Some(ExprRes::Builtin(Builtin::Cast(_) | Builtin::Load)) => args.first().map_or(0, |a| self.direct_mask_ext(arena, a.value, direct, env, rb, wrap, d + 1)),
-                Some(ExprRes::Fn(func)) if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.call_direct_mask(arena, id, None, *func, args, direct, env, rb, wrap, d + 1),
-                Some(ExprRes::MethodCall { recv, func }) if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.call_direct_mask(arena, id, Some(*recv), *func, args, direct, env, rb, wrap, d + 1),
+                Some(ExprRes::EnumConstruct(..)) if wrap => args.iter().fold(0, |a, x| a | self.direct_mask_ext(arena, x.value, fl, true, d + 1)),
+                Some(ExprRes::Builtin(Builtin::Cast(_) | Builtin::Load)) => args.first().map_or(0, |a| self.direct_mask_ext(arena, a.value, fl, wrap, d + 1)),
+                Some(ExprRes::Fn(func)) if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.call_direct_mask(arena, id, None, *func, args, fl, wrap, d + 1),
+                Some(ExprRes::MethodCall { recv, func }) if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.call_direct_mask(arena, id, Some(*recv), *func, args, fl, wrap, d + 1),
                 _ => 0,
             },
             _ => 0,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn tail_direct_mask(&self, arena: &Arena, body: &[StmtId], direct: &FxMap<String, u64>, env: &FxMap<String, (u64, u64)>, rb: FlowInputs<'_>, wrap: bool, d: u32) -> u64 {
-        body.last().and_then(|s| if let Stmt::Expr(e) = arena.get_stmt(*s).0 { Some(self.direct_mask_ext(arena, *e, direct, env, rb, wrap, d)) } else { None }).unwrap_or(0)
+    fn tail_direct_mask(&self, arena: &Arena, body: &[StmtId], fl: &FlowCtx<'_>, wrap: bool, d: u32) -> u64 {
+        body.last().and_then(|s| if let Stmt::Expr(e) = arena.get_stmt(*s).0 { Some(self.direct_mask_ext(arena, *e, fl, wrap, d)) } else { None }).unwrap_or(0)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn call_direct_mask(&self, arena: &Arena, id: ExprId, recv: Option<ExprId>, func: FnId, args: &[CallArg], direct: &FxMap<String, u64>, env: &FxMap<String, (u64, u64)>, rb: FlowInputs<'_>, wrap: bool, d: u32) -> u64 {
-        let fm = rb.return_mask(func.0 as usize);
-        let mut m = if fm & 1 != 0 { recv.map_or(0, |r| self.direct_mask_ext(arena, r, direct, env, rb, wrap, d)) } else { 0 };
+    fn call_direct_mask(&self, arena: &Arena, id: ExprId, recv: Option<ExprId>, func: FnId, args: &[CallArg], fl: &FlowCtx<'_>, wrap: bool, d: u32) -> u64 {
+        let fm = fl.rb.return_mask(func.0 as usize);
+        let mut m = if fm & 1 != 0 { recv.map_or(0, |r| self.direct_mask_ext(arena, r, fl, wrap, d)) } else { 0 };
         for (ai, a) in args.iter().enumerate() {
             let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
-            if pi < 63 && fm & (1u64 << (pi + 1)) != 0 { m |= self.direct_mask_ext(arena, a.value, direct, env, rb, wrap, d); }
+            if pi < 63 && fm & (1u64 << (pi + 1)) != 0 { m |= self.direct_mask_ext(arena, a.value, fl, wrap, d); }
         }
         m
     }
@@ -348,8 +342,7 @@ impl Checker<'_> {
             if t != NO_TY && matches!(self.types.get(t), Ty::Ptr { is_const: true, .. } | Ty::Str) { return true; }
             if matches!(self.expr_res.get(&id), Some(ExprRes::ConstArray(_))) { return true; }
             match arena.get_expr(id).0 {
-                Expr::Field { base, .. } | Expr::Index { base, .. } if self.expr_ty[base.0 as usize] != NO_TY && !matches!(self.types.get(self.expr_ty[base.0 as usize]), Ty::Ptr { is_const: false, .. }) => id = *base,
-                Expr::Deref(b) => id = *b,
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) => id = *base,
                 _ => return false,
             }
         }

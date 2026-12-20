@@ -18,13 +18,14 @@ RT_ALLOC = 1; RT_REALLOC = 2; RT_FREE = 3; RT_WRITE_FD = 4; RT_READ_FD = 5; RT_E
 RT_CLOSE_FD = 7; RT_OPEN_FD = 8; RT_FILE_SIZE = 9; RT_FILE_EXISTS = 10; RT_REMOVE_FILE = 11
 RT_MKDIR = 12; RT_CHMOD_EXEC = 13; RT_ARGS_LEN = 14; RT_ARG = 15; RT_GETENV = 16
 RT_CLOCK_NS = 17; RT_PUTS = 18; RT_EPUTS = 19; RT_PRINT_U = 20; RT_PRINT_I = 21
-RT_PRINT_F = 22; RT_RUN_PROC = 23; RT_MEMMOVE = 24; RT_MEMSET = 25; RT_STR_EQ = 26
+RT_PRINT_F = 22; RT_RUN_PROC = 23; RT_MEMMOVE = 24; RT_MEMZERO = 25; RT_STR_EQ = 26
 RT_SLEEP_NS = 27; RT_SYS_RANDOM = 28; RT_SHA256_BLOCK = 29
 RT_GETPID = 30; RT_PATH_KIND = 31; RT_RENAME = 32; RT_REMOVE_DIR = 33; RT_REALPATH = 34; RT_READ_DIR = 35; RT_CPU_COUNT = 36
 RT_TCP_LISTEN = 37; RT_TCP_CONN = 38; RT_TCP_PORT = 39; RT_TCP_ACCEPT = 40
 RT_FD_NB = 41; RT_POLL = 42
 RT_TH_SPAWN = 43; RT_TH_JOIN = 44; RT_MU_NEW = 45; RT_MU_FREE = 46; RT_MU_LOCK = 47; RT_MU_UNLOCK = 48
-RT_CV_NEW = 49; RT_CV_FREE = 50; RT_CV_WAIT = 51; RT_CV_SIG = 52; RT_CV_BCAST = 53; RT_COUNT = 54
+RT_CV_NEW = 49; RT_CV_FREE = 50; RT_CV_WAIT = 51; RT_CV_SIG = 52; RT_CV_BCAST = 53
+RT_TCP_TIMED = 54; RT_COUNT = 55
 
 // Post-emit instruction tags for framed x86-64 functions
 XI_RAW byte = 0; XI_PROLOG byte = 1; XI_JMP32 byte = 2; XI_JCC32 byte = 3; XI_JMP8 byte = 4; XI_JCC8 byte = 5
@@ -57,7 +58,7 @@ Asm.close() uses alloc { code.close(); fixes.close(); ins.close(); tmp_code.clos
 Asm._rec(s uint, k, r1, r2, sz byte, aux int) uses alloc:
  if !in_fn: return
  if rec_end < s: ins.push(XInsn{off=rec_end len=s - rec_end kind=XI_RAW})
- ins.push(XInsn{off=s len=code.len - s kind=k r1=r1 r2=r2 sz=sz mod=0 as byte aux=aux})
+ ins.push(XInsn{off=s len=code.len - s kind=k r1=r1 r2=r2 sz=sz mod=0 aux=aux})
  rec_end = code.len
 
 Asm.pos() uint: code.len
@@ -78,8 +79,8 @@ Asm._sib(sc, idx, base uint): u8((sc << 6) | ((idx & 7) << 3) | (base & 7))
 
 Asm._mem_rm(reg, base uint, disp int):
  b3 = base & 7
- if disp == (0 as int) && b3 != 5 { _modrm(0, reg, base); if b3 == 4: u8(0x24) }
- elif disp >= ((0 as int) - (128 as int)) && disp <= (127 as int) { _modrm(1, reg, base); if b3 == 4: u8(0x24); u8(disp as uint) }
+ if disp == 0 && b3 != 5 { _modrm(0, reg, base); if b3 == 4: u8(0x24) }
+ elif disp >= (0 - 128) && disp <= 127 { _modrm(1, reg, base); if b3 == 4: u8(0x24); u8(disp as uint) }
  else { _modrm(2, reg, base); if b3 == 4: u8(0x24); u32(disp as uint) }
 Asm._f7(ext, r uint) { _rex(true, 0, 0, r, false); u8(0xf7); _modrm(3, ext, r) }
 
@@ -98,17 +99,17 @@ Asm.align_nop(al uint) uses alloc:
 Asm.nop_pad_at(off, n uint) uses alloc:
  p = off; r = n
  while r > 0:
-  if r >= 7 { code[p] = 0x0f as byte; code[p + 1] = 0x1f as byte; code[p + 2] = 0x80 as byte; _put32(p + 3, 0); p += 7; r -= 7 }
-  elif r >= 5 { if r == 6 { code[p] = 0x66 as byte; p++ }; code[p] = 0x0f as byte; code[p + 1] = 0x1f as byte; code[p + 2] = 0x44 as byte; code[p + 3] = 0 as byte; code[p + 4] = 0 as byte; r = 0 }
-  elif r >= 3 { code[p] = 0x0f as byte; code[p + 1] = 0x1f as byte; code[p + 2] = (if r == 4: 0x40 else: 0) as byte; if r == 4 { code[p + 3] = 0 as byte }; r = 0 }
-  elif r == 2 { code[p] = 0x66 as byte; code[p + 1] = 0x90 as byte; r = 0 }
-  else { code[p] = 0x90 as byte; r = 0 }
+  if r >= 7 { code[p] = 0x0f; code[p + 1] = 0x1f; code[p + 2] = 0x80; _put32(p + 3, 0); p += 7; r -= 7 }
+  elif r >= 5 { if r == 6 { code[p] = 0x66; p++ }; code[p] = 0x0f; code[p + 1] = 0x1f; code[p + 2] = 0x44; code[p + 3] = 0; code[p + 4] = 0; r = 0 }
+  elif r >= 3 { code[p] = 0x0f; code[p + 1] = 0x1f; code[p + 2] = (if r == 4: 0x40 else: 0) as byte; if r == 4 { code[p + 3] = 0 }; r = 0 }
+  elif r == 2 { code[p] = 0x66; code[p + 1] = 0x90; r = 0 }
+  else { code[p] = 0x90; r = 0 }
  if in_fn && off >= fn_p && off <= fn_p + fn_nres && off + n == fn_p + fn_nres: x64_icf.opt_fn(self, off - fn_p)
 
 // --- Moves & addressing ---
 Asm.mov_rr(dst, src uint) uses alloc:
- if dst != src { s = code.len; _rex(true, src, 0, dst, false); u8(0x89); _modrm(3, src, dst); _rec(s, XI_MOV_RR, dst as byte, src as byte, 8 as byte, 0 as int) }
-Asm.mov_rr32(dst, src uint) uses alloc { s = code.len; _rex(false, src, 0, dst, false); u8(0x89); _modrm(3, src, dst); _rec(s, XI_MOV32, dst as byte, src as byte, 0 as byte, 0 as int) }
+ if dst != src { s = code.len; _rex(true, src, 0, dst, false); u8(0x89); _modrm(3, src, dst); _rec(s, XI_MOV_RR, dst as byte, src as byte, 8, 0) }
+Asm.mov_rr32(dst, src uint) uses alloc { s = code.len; _rex(false, src, 0, dst, false); u8(0x89); _modrm(3, src, dst); _rec(s, XI_MOV32, dst as byte, src as byte, 0, 0) }
 
 /// Load 64-bit constant. Note: `v == 0` emits `xor r32, r32` (clobbers CPU flags).
 Asm.mov_ri64(dst, v uint) uses alloc:
@@ -117,17 +118,17 @@ Asm.mov_ri64(dst, v uint) uses alloc:
  elif v <= 0xffffffff { _rex(false, 0, 0, dst, false); u8(0xb8 + (dst & 7)); u32(v) }
  elif v >= 0xffffffff80000000 { _rex(true, 0, 0, dst, false); u8(0xc7); _modrm(3, 0, dst); u32(v) }
  else { _rex(true, 0, 0, dst, false); u8(0xb8 + (dst & 7)); u64(v) }
- if fits: _rec(s, XI_MOV_RI, dst as byte, 0 as byte, (if v == 0: 1 else: 0) as byte, v as int)
- else: _rec(s, XI_MOV_RI, dst as byte, 0 as byte, 2 as byte, 0 as int)
+ if fits: _rec(s, XI_MOV_RI, dst as byte, 0, (if v == 0: 1 else: 0) as byte, v as int)
+ else: _rec(s, XI_MOV_RI, dst as byte, 0, 2, 0)
 
 Asm.lea(dst, base uint, disp int) uses alloc:
- if disp == (0 as int) { mov_rr(dst, base); return }
+ if disp == 0 { mov_rr(dst, base); return }
  s = code.len; _rex(true, dst, 0, base, false); u8(0x8d); _mem_rm(dst, base, disp)
- _rec(s, XI_LEA, dst as byte, base as byte, 8 as byte, disp)
+ _rec(s, XI_LEA, dst as byte, base as byte, 8, disp)
 
 Asm._sib_rm(reg, base, idx, sc uint, disp int):
- if disp == (0 as int) && (base & 7) != 5 { _modrm(0, reg, 4); _sib(sc, idx, base) }
- elif disp >= ((0 as int) - (128 as int)) && disp <= (127 as int) { _modrm(1, reg, 4); _sib(sc, idx, base); u8(disp as uint) }
+ if disp == 0 && (base & 7) != 5 { _modrm(0, reg, 4); _sib(sc, idx, base) }
+ elif disp >= (0 - 128) && disp <= 127 { _modrm(1, reg, 4); _sib(sc, idx, base); u8(disp as uint) }
  else { _modrm(2, reg, 4); _sib(sc, idx, base); u32(disp as uint) }
 
 Asm.lea_idx(dst, base, idx, sc uint, disp int) uses alloc:
@@ -137,7 +138,7 @@ Asm.lea_idx(dst, base, idx, sc uint, disp int) uses alloc:
 
 Asm.lea_rip(dst uint) uint uses alloc:
  s = code.len; _rex(true, dst, 0, 0, false); u8(0x8d); _modrm(0, dst, 5); p = rel32_slot()
- _rec(s, XI_LEA_RIP, dst as byte, 0 as byte, 8 as byte, 0 as int); p
+ _rec(s, XI_LEA_RIP, dst as byte, 0, 8, 0); p
 
 // --- Loads & stores ---
 Asm.load(dst, base uint, disp int, nb uint) uses alloc:
@@ -192,14 +193,14 @@ Asm.store_idx_i(base, idx, sc uint, disp int, imm int, nb uint) uses alloc:
 // --- Integer ALU ---
 Asm.alu_rr(g, dst, src uint) uses alloc:
  s = code.len; _rex(true, src, 0, dst, false); u8((g << 3) | 1); _modrm(3, src, dst)
- _rec(s, XI_ALU_RR, dst as byte, src as byte, g as byte, 0 as int)
+ _rec(s, XI_ALU_RR, dst as byte, src as byte, g as byte, 0)
 Asm.alu_ri(g, dst uint, imm int) uses alloc:
- if g == ALU_CMP && imm == (0 as int) { test_(dst, dst); return }
- s = code.len; w = !(g == ALU_AND && imm >= (0 as int) && imm <= (0x7fffffff as int))
- if imm >= ((0 as int) - (128 as int)) && imm <= (127 as int) { _rex(w, 0, 0, dst, false); u8(0x83); _modrm(3, g, dst); u8(imm as uint) }
+ if g == ALU_CMP && imm == 0 { test_(dst, dst); return }
+ s = code.len; w = !(g == ALU_AND && imm >= 0 && imm <= 0x7fffffff)
+ if imm >= (0 - 128) && imm <= 127 { _rex(w, 0, 0, dst, false); u8(0x83); _modrm(3, g, dst); u8(imm as uint) }
  elif dst == RAX { if w { u8(0x48) }; u8((g << 3) | 5); u32(imm as uint) }
  else { _rex(w, 0, 0, dst, false); u8(0x81); _modrm(3, g, dst); u32(imm as uint) }
- _rec(s, XI_ALU_RI, dst as byte, 0 as byte, g as byte, imm)
+ _rec(s, XI_ALU_RI, dst as byte, 0, g as byte, imm)
 Asm.adc_i0(d uint) uses alloc { _rex(true, 0, 0, d, false); u8(0x83); _modrm(3, 2, d); u8(0) }
 
 Asm.add(d, s uint) uses alloc: alu_rr(ALU_ADD, d, s)
@@ -207,7 +208,7 @@ Asm.alu32_rr(g, dst, src uint) uses alloc { _rex(false, src, 0, dst, false); u8(
 Asm.add32(d, s uint) uses alloc: alu32_rr(ALU_ADD, d, s)
 Asm.and32(d, s uint) uses alloc: alu32_rr(ALU_AND, d, s)
 Asm.xor32(d, s uint) uses alloc: alu32_rr(ALU_XOR, d, s)
-Asm.not32(r uint) uses alloc { s = code.len; _rex(false, 0, 0, r, false); u8(0xf7); _modrm(3, 2, r); _rec(s, XI_UNARY, r as byte, 0 as byte, 0 as byte, 0 as int) }
+Asm.not32(r uint) uses alloc { s = code.len; _rex(false, 0, 0, r, false); u8(0xf7); _modrm(3, 2, r); _rec(s, XI_UNARY, r as byte, 0, 0, 0) }
 Asm.sub(d, s uint) uses alloc: alu_rr(ALU_SUB, d, s)
 Asm.and_(d, s uint) uses alloc: alu_rr(ALU_AND, d, s)
 Asm.or_(d, s uint) uses alloc: alu_rr(ALU_OR, d, s)
@@ -221,25 +222,25 @@ Asm.xor_i(d uint, v int) uses alloc: alu_ri(ALU_XOR, d, v)
 Asm.cmp_i(a uint, v int) uses alloc: alu_ri(ALU_CMP, a, v)
 Asm.test_i(d uint, v int) uses alloc { _rex(true, 0, 0, d, false); u8(0xf7); _modrm(3, 0, d); u32(v as uint) }
 Asm.test32_i(d, v uint) uses alloc { _rex(false, 0, 0, d, false); u8(0xf7); _modrm(3, 0, d); u32(v) }
-Asm.bswap32(r uint) uses alloc { s = code.len; _rex(false, 0, 0, r, false); u8(0x0f); u8(0xc8 + (r & 7)); _rec(s, XI_UNARY, r as byte, 0 as byte, 0 as byte, 0 as int) }
-Asm.bswap64(r uint) uses alloc { s = code.len; _rex(true, 0, 0, r, false); u8(0x0f); u8(0xc8 + (r & 7)); _rec(s, XI_UNARY, r as byte, 0 as byte, 0 as byte, 0 as int) }
+Asm.bswap32(r uint) uses alloc { s = code.len; _rex(false, 0, 0, r, false); u8(0x0f); u8(0xc8 + (r & 7)); _rec(s, XI_UNARY, r as byte, 0, 0, 0) }
+Asm.bswap64(r uint) uses alloc { s = code.len; _rex(true, 0, 0, r, false); u8(0x0f); u8(0xc8 + (r & 7)); _rec(s, XI_UNARY, r as byte, 0, 0, 0) }
 Asm.bsr(d, s uint) uses alloc { _rex(true, d, 0, s, false); u8(0x0f); u8(0xbd); _modrm(3, d, s) }
 Asm.bsf(d, s uint) uses alloc { _rex(true, d, 0, s, false); u8(0x0f); u8(0xbc); _modrm(3, d, s) }
-Asm.xchg_m(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; _rex(true, reg, 0, base, false); u8(0x87); _mem_rm(reg, base, 0 as int) }
-Asm.lock_xadd(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; u8(0xf0); _rex(true, reg, 0, base, false); u8(0x0f); u8(0xc1); _mem_rm(reg, base, 0 as int) }
-Asm.lock_cmpxchg(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; u8(0xf0); _rex(true, reg, 0, base, false); u8(0x0f); u8(0xb1); _mem_rm(reg, base, 0 as int) }
-Asm.xchg_m32(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; _rex(false, reg, 0, base, false); u8(0x87); _mem_rm(reg, base, 0 as int) }
-Asm.lock_xadd32(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; u8(0xf0); _rex(false, reg, 0, base, false); u8(0x0f); u8(0xc1); _mem_rm(reg, base, 0 as int) }
-Asm.lock_cmpxchg32(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; u8(0xf0); _rex(false, reg, 0, base, false); u8(0x0f); u8(0xb1); _mem_rm(reg, base, 0 as int) }
-Asm.test_(a, b uint) uses alloc { s = code.len; _rex(true, b, 0, a, false); u8(0x85); _modrm(3, b, a); _rec(s, XI_TEST, a as byte, b as byte, 8 as byte, 0 as int) }
-Asm.imul(d, s uint) uses alloc { st = code.len; _rex(true, d, 0, s, false); u8(0x0f); u8(0xaf); _modrm(3, d, s); _rec(st, XI_IMUL, d as byte, s as byte, 0 as byte, 0 as int) }
+Asm.xchg_m(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; _rex(true, reg, 0, base, false); u8(0x87); _mem_rm(reg, base, 0) }
+Asm.lock_xadd(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; u8(0xf0); _rex(true, reg, 0, base, false); u8(0x0f); u8(0xc1); _mem_rm(reg, base, 0) }
+Asm.lock_cmpxchg(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; u8(0xf0); _rex(true, reg, 0, base, false); u8(0x0f); u8(0xb1); _mem_rm(reg, base, 0) }
+Asm.xchg_m32(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; _rex(false, reg, 0, base, false); u8(0x87); _mem_rm(reg, base, 0) }
+Asm.lock_xadd32(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; u8(0xf0); _rex(false, reg, 0, base, false); u8(0x0f); u8(0xc1); _mem_rm(reg, base, 0) }
+Asm.lock_cmpxchg32(base, reg uint) uses alloc { if base == RBP { fn_raw_rbp = true }; u8(0xf0); _rex(false, reg, 0, base, false); u8(0x0f); u8(0xb1); _mem_rm(reg, base, 0) }
+Asm.test_(a, b uint) uses alloc { s = code.len; _rex(true, b, 0, a, false); u8(0x85); _modrm(3, b, a); _rec(s, XI_TEST, a as byte, b as byte, 8, 0) }
+Asm.imul(d, s uint) uses alloc { st = code.len; _rex(true, d, 0, s, false); u8(0x0f); u8(0xaf); _modrm(3, d, s); _rec(st, XI_IMUL, d as byte, s as byte, 0, 0) }
 Asm.imul_i(d, s uint, v int) uses alloc:
  st = code.len; _rex(true, d, 0, s, false)
- if v >= ((0 as int) - (128 as int)) && v <= (127 as int) { u8(0x6b); _modrm(3, d, s); u8(v as uint) }
+ if v >= (0 - 128) && v <= 127 { u8(0x6b); _modrm(3, d, s); u8(v as uint) }
  else { u8(0x69); _modrm(3, d, s); u32(v as uint) }
- _rec(st, XI_IMUL, d as byte, s as byte, 1 as byte, v)
-Asm.not_(r uint) uses alloc { s = code.len; _f7(2, r); _rec(s, XI_UNARY, r as byte, 0 as byte, 0 as byte, 0 as int) }
-Asm.neg(r uint) uses alloc { s = code.len; _f7(3, r); _rec(s, XI_UNARY, r as byte, 0 as byte, 0 as byte, 0 as int) }
+ _rec(st, XI_IMUL, d as byte, s as byte, 1, v)
+Asm.not_(r uint) uses alloc { s = code.len; _f7(2, r); _rec(s, XI_UNARY, r as byte, 0, 0, 0) }
+Asm.neg(r uint) uses alloc { s = code.len; _f7(3, r); _rec(s, XI_UNARY, r as byte, 0, 0, 0) }
 Asm.mul(r uint) uses alloc: _f7(4, r)
 Asm.imul1(r uint) uses alloc: _f7(5, r)
 Asm.div(r uint) uses alloc: _f7(6, r)
@@ -250,13 +251,13 @@ Asm._sh_i(op, d, k uint):
  kk = k & 63; if kk == 0: return
  s = code.len; _rex(true, 0, 0, d, false)
  if kk == 1 { u8(0xd1); _modrm(3, op, d) } else { u8(0xc1); _modrm(3, op, d); u8(kk) }
- _rec(s, XI_UNARY, d as byte, 0 as byte, 0 as byte, 0 as int)
+ _rec(s, XI_UNARY, d as byte, 0, 0, 0)
 Asm._sh_cl(op, d uint) { _rex(true, 0, 0, d, false); u8(0xd3); _modrm(3, op, d) }
 Asm._sh32_i(op, d, k uint):
  kk = k & 31; if kk == 0: return
  s = code.len; _rex(false, 0, 0, d, false)
  if kk == 1 { u8(0xd1); _modrm(3, op, d) } else { u8(0xc1); _modrm(3, op, d); u8(kk) }
- _rec(s, XI_UNARY, d as byte, 0 as byte, 0 as byte, 0 as int)
+ _rec(s, XI_UNARY, d as byte, 0, 0, 0)
 Asm.shr32_i(d, k uint) uses alloc: _sh32_i(SH_SHR, d, k)
 Asm.ror32_i(d, k uint) uses alloc: _sh32_i(SH_ROR, d, k)
 Asm.ror_i(d, k uint) uses alloc: _sh_i(SH_ROR, d, k)
@@ -267,12 +268,12 @@ Asm.shl(d uint) uses alloc: _sh_cl(SH_SHL, d)
 Asm.shr(d uint) uses alloc: _sh_cl(SH_SHR, d)
 Asm.sar(d uint) uses alloc: _sh_cl(SH_SAR, d)
 
-Asm.movsx8(d, s uint) uses alloc { st = code.len; _rex(true, d, 0, s, false); u8(0x0f); u8(0xbe); _modrm(3, d, s); _rec(st, XI_MOV32, d as byte, s as byte, 1 as byte, 0 as int) }
-Asm.movsx16(d, s uint) uses alloc { st = code.len; _rex(true, d, 0, s, false); u8(0x0f); u8(0xbf); _modrm(3, d, s); _rec(st, XI_MOV32, d as byte, s as byte, 2 as byte, 0 as int) }
-Asm.movsx32(d, s uint) uses alloc { st = code.len; _rex(true, d, 0, s, false); u8(0x63); _modrm(3, d, s); _rec(st, XI_MOV32, d as byte, s as byte, 3 as byte, 0 as int) }
-Asm.movzx8(d, s uint) uses alloc { st = code.len; _rex(false, d, 0, s, s >= 4); u8(0x0f); u8(0xb6); _modrm(3, d, s); _rec(st, XI_MOVZX8, d as byte, s as byte, 1 as byte, 0 as int) }
-Asm.movzx16(d, s uint) uses alloc { st = code.len; _rex(false, d, 0, s, false); u8(0x0f); u8(0xb7); _modrm(3, d, s); _rec(st, XI_MOV32, d as byte, s as byte, 4 as byte, 0 as int) }
-Asm.setcc(cc, d uint) uses alloc { st = code.len; _rex(false, 0, 0, d, d >= 4); u8(0x0f); u8(0x90 | (cc & 15)); _modrm(3, 0, d); _rec(st, XI_SETCC, d as byte, (cc & 15) as byte, 1 as byte, 0 as int) }
+Asm.movsx8(d, s uint) uses alloc { st = code.len; _rex(true, d, 0, s, false); u8(0x0f); u8(0xbe); _modrm(3, d, s); _rec(st, XI_MOV32, d as byte, s as byte, 1, 0) }
+Asm.movsx16(d, s uint) uses alloc { st = code.len; _rex(true, d, 0, s, false); u8(0x0f); u8(0xbf); _modrm(3, d, s); _rec(st, XI_MOV32, d as byte, s as byte, 2, 0) }
+Asm.movsx32(d, s uint) uses alloc { st = code.len; _rex(true, d, 0, s, false); u8(0x63); _modrm(3, d, s); _rec(st, XI_MOV32, d as byte, s as byte, 3, 0) }
+Asm.movzx8(d, s uint) uses alloc { st = code.len; _rex(false, d, 0, s, s >= 4); u8(0x0f); u8(0xb6); _modrm(3, d, s); _rec(st, XI_MOVZX8, d as byte, s as byte, 1, 0) }
+Asm.movzx16(d, s uint) uses alloc { st = code.len; _rex(false, d, 0, s, false); u8(0x0f); u8(0xb7); _modrm(3, d, s); _rec(st, XI_MOV32, d as byte, s as byte, 4, 0) }
+Asm.setcc(cc, d uint) uses alloc { st = code.len; _rex(false, 0, 0, d, d >= 4); u8(0x0f); u8(0x90 | (cc & 15)); _modrm(3, 0, d); _rec(st, XI_SETCC, d as byte, (cc & 15) as byte, 1, 0) }
 Asm.cmovcc(cc, d, s uint) uses alloc { _rex(true, d, 0, s, false); u8(0x0f); u8(0x40 | (cc & 15)); _modrm(3, d, s) }
 
 // --- SSE2 scalar floats ---
@@ -290,23 +291,23 @@ Asm.cvtsd2ss(d, s uint) uses alloc: _sse(0xf2, false, 0x5a, d, s)
 Asm.xorp(dbl bool, d, s uint) uses alloc: _sse(if dbl: 0x66 else: 0, false, 0x57, d, s)
 
 // --- Control flow & stack ---
-Asm.push(r uint) uses alloc { s = code.len; _rex(false, 0, 0, r, false); u8(0x50 + (r & 7)); _rec(s, XI_PUSH, r as byte, 0 as byte, 8 as byte, 0 as int) }
-Asm.pop(r uint) uses alloc { s = code.len; _rex(false, 0, 0, r, false); u8(0x58 + (r & 7)); _rec(s, XI_POP, r as byte, 0 as byte, 8 as byte, 0 as int) }
-Asm.jmp_rel32() uint uses alloc { s = code.len; u8(0xe9); p = rel32_slot(); _rec(s, XI_JMP32, 0 as byte, 0 as byte, 0 as byte, 0 as int); p }
-Asm.jcc_rel32(cc uint) uint uses alloc { s = code.len; u8(0x0f); u8(0x80 | (cc & 15)); p = rel32_slot(); _rec(s, XI_JCC32, (cc & 15) as byte, 0 as byte, 0 as byte, 0 as int); p }
-Asm.jcc_trap(cc uint) uint uses alloc { s = code.len; u8(0x0f); u8(0x80 | (cc & 15)); p = rel32_slot(); _rec(s, XI_JTRAP, (cc & 15) as byte, 0 as byte, 0 as byte, 0 as int); p }
-Asm.call_rel32() uint uses alloc { s = code.len; u8(0xe8); p = rel32_slot(); _rec(s, XI_CALL, 0 as byte, 0 as byte, 0 as byte, 0 as int); p }
+Asm.push(r uint) uses alloc { s = code.len; _rex(false, 0, 0, r, false); u8(0x50 + (r & 7)); _rec(s, XI_PUSH, r as byte, 0, 8, 0) }
+Asm.pop(r uint) uses alloc { s = code.len; _rex(false, 0, 0, r, false); u8(0x58 + (r & 7)); _rec(s, XI_POP, r as byte, 0, 8, 0) }
+Asm.jmp_rel32() uint uses alloc { s = code.len; u8(0xe9); p = rel32_slot(); _rec(s, XI_JMP32, 0, 0, 0, 0); p }
+Asm.jcc_rel32(cc uint) uint uses alloc { s = code.len; u8(0x0f); u8(0x80 | (cc & 15)); p = rel32_slot(); _rec(s, XI_JCC32, (cc & 15) as byte, 0, 0, 0); p }
+Asm.jcc_trap(cc uint) uint uses alloc { s = code.len; u8(0x0f); u8(0x80 | (cc & 15)); p = rel32_slot(); _rec(s, XI_JTRAP, (cc & 15) as byte, 0, 0, 0); p }
+Asm.call_rel32(mem byte = 0) uint uses alloc { s = code.len; u8(0xe8); p = rel32_slot(); _rec(s, XI_CALL, mem, 0, 0, 0); p }
 Asm.mark_call(n uint, w bool):
  if !in_fn || ins.len == 0 || ins[ins.len - 1].kind != XI_CALL: return
- m = if w { if n == 0: 0 elif n == 1: 8 elif n == 2: 12 elif n == 3: 28 else: 60 } else { if n >= 6: 63 else: ((1 as uint) << n) - 1 }
+ m = if w { if n == 0: 0 elif n == 1: 8 elif n == 2: 12 elif n == 3: 28 else: 60 } else { if n >= 6: 63 else: (1 << n) - 1 }
  ins[ins.len - 1].sz = ((if !w: 128 else: 0) | 1 | (m << 1)) as byte
 Asm.call_r(r uint) uses alloc { _rex(false, 0, 0, r, false); u8(0xff); _modrm(3, 2, r) }
 Asm.jmp_r(r uint) uses alloc { _rex(false, 0, 0, r, false); u8(0xff); _modrm(3, 4, r) }
 Asm.call_rip() uint uses alloc { u8(0xff); u8(0x15); rel32_slot() }
-Asm.leave_() uses alloc { s = code.len; u8(0xc9); _rec(s, XI_LEAVE, 0 as byte, 0 as byte, 0 as byte, 0 as int) }
-Asm.ret_() uses alloc { s = code.len; u8(0xc3); _rec(s, XI_RET, 0 as byte, 0 as byte, 0 as byte, 0 as int) }
-Asm.jmp_rel8(rel uint) uses alloc { s = code.len; u8(0xeb); u8(rel); _rec(s, XI_JMP8, 0 as byte, 0 as byte, 0 as byte, 0 as int) }
-Asm.jcc_rel8(cc, rel uint) uses alloc { s = code.len; u8(0x70 | (cc & 15)); u8(rel); _rec(s, XI_JCC8, (cc & 15) as byte, 0 as byte, 0 as byte, 0 as int) }
+Asm.leave_() uses alloc { s = code.len; u8(0xc9); _rec(s, XI_LEAVE, 0, 0, 0, 0) }
+Asm.ret_() uses alloc { s = code.len; u8(0xc3); _rec(s, XI_RET, 0, 0, 0, 0) }
+Asm.jmp_rel8(rel uint) uses alloc { s = code.len; u8(0xeb); u8(rel); _rec(s, XI_JMP8, 0, 0, 0, 0) }
+Asm.jcc_rel8(cc, rel uint) uses alloc { s = code.len; u8(0x70 | (cc & 15)); u8(rel); _rec(s, XI_JCC8, (cc & 15) as byte, 0, 0, 0) }
 Asm.rep_movsb() uses alloc { u8(0xf3); u8(0xa4) }
 Asm.syscall_() uses alloc { u8(0x0f); u8(0x05) }
 Asm.ud2() uses alloc { u8(0x0f); u8(0x0b) }
@@ -322,23 +323,23 @@ Asm.put32_at(off, v uint) uses alloc:
 
 Asm.patch_rel32(off, target uint) bool:
  diff = (target as int) - ((off + 4) as int)
- if diff < ((0 as int) - (2147483648 as int)) || diff > (2147483647 as int) { overflow = true; return false }
+ if diff < (0 - 2147483648) || diff > (2147483647) { overflow = true; return false }
  _put32(off, diff as uint); true
 
 Asm.patch_here(off uint) { last_patch = code.len; _= patch_rel32(off, code.len) }
 
 Asm.patch_vm(off, code_vm, target_vm uint) bool:
  diff = (target_vm as int) - ((code_vm + off + 4) as int)
- if diff < ((0 as int) - (2147483648 as int)) || diff > (2147483647 as int) { overflow = true; return false }
+ if diff < (0 - 2147483648) || diff > (2147483647) { overflow = true; return false }
  _put32(off, diff as uint); true
 
 Asm.jmp_pos(target uint) uses alloc:
  d = (target as int) - ((code.len + 2) as int)
- if d >= ((0 as int) - (128 as int)) && d <= (127 as int) { jmp_rel8(d as uint); return }
+ if d >= (0 - 128) && d <= 127 { jmp_rel8(d as uint); return }
  p = jmp_rel32(); _= patch_rel32(p, target)
 Asm.jcc_pos(cc, target uint) uses alloc:
  d = (target as int) - ((code.len + 2) as int)
- if d >= ((0 as int) - (128 as int)) && d <= (127 as int) { jcc_rel8(cc, d as uint); return }
+ if d >= (0 - 128) && d <= 127 { jcc_rel8(cc, d as uint); return }
  p = jcc_rel32(cc); _= patch_rel32(p, target)
 Asm.call_pos(target uint) uses alloc:
  p = call_rel32(); _= patch_rel32(p, target)
@@ -352,15 +353,15 @@ _b_rex(b *Buf, w bool, r, x, bb uint, force bool) uses alloc:
 _b_modrm(b *Buf, m, reg, rm uint) uses alloc: _b_u8(b, (m << 6) | ((reg & 7) << 3) | (rm & 7))
 _b_mem_rm(b *Buf, reg, base uint, disp int) uses alloc:
  b3 = base & 7
- if disp == (0 as int) && b3 != 5 { _b_modrm(b, 0, reg, base); if b3 == 4: _b_u8(b, 0x24) }
- elif disp >= ((0 as int) - (128 as int)) && disp <= (127 as int) { _b_modrm(b, 1, reg, base); if b3 == 4: _b_u8(b, 0x24); _b_u8(b, disp as uint) }
+ if disp == 0 && b3 != 5 { _b_modrm(b, 0, reg, base); if b3 == 4: _b_u8(b, 0x24) }
+ elif disp >= (0 - 128) && disp <= 127 { _b_modrm(b, 1, reg, base); if b3 == 4: _b_u8(b, 0x24); _b_u8(b, disp as uint) }
  else { _b_modrm(b, 2, reg, base); if b3 == 4: _b_u8(b, 0x24); _b_u32(b, disp as uint) }
 
 _rex_len(w bool, r, bb uint, force bool) uint: if w || r >= 8 || bb >= 8 || force: 1 else: 0
 _mem_rm_len(base uint, disp int) uint:
  b3 = base & 7; sib = if b3 == 4: 1 else: 0
- if disp == (0 as int) && b3 != 5: 1 + sib
- elif disp >= ((0 as int) - (128 as int)) && disp <= (127 as int): 2 + sib
+ if disp == 0 && b3 != 5: 1 + sib
+ elif disp >= (0 - 128) && disp <= 127: 2 + sib
  else: 5 + sib
 
 xinsn_len(x XInsn) uint:
@@ -393,9 +394,9 @@ xinsn_len(x XInsn) uint:
   d = if r2 >= 128: (r2 | 0xffffffffffffff00) as int else: r2 as int
   return _rex_len(sz == 8, 0, r1, false) + 5 + _mem_rm_len(r1, d)
  if k == XI_ALU_RI:
-  if sz == ALU_CMP && x.aux == (0 as int): return 3
-  w = !(sz == ALU_AND && x.aux >= (0 as int) && x.aux <= (0x7fffffff as int))
-  if x.aux >= ((0 as int) - (128 as int)) && x.aux <= (127 as int): return _rex_len(w, 0, r1, false) + 3
+  if sz == ALU_CMP && x.aux == 0: return 3
+  w = !(sz == ALU_AND && x.aux >= 0 && x.aux <= 0x7fffffff)
+  if x.aux >= (0 - 128) && x.aux <= 127: return _rex_len(w, 0, r1, false) + 3
   if r1 == RAX: return (if w: 1 else: 0) + 5
   return _rex_len(w, 0, r1, false) + 6
  if k == XI_CMP_M:
@@ -403,8 +404,8 @@ xinsn_len(x XInsn) uint:
   if sz == 2: return 3 + _mem_rm_len(r1, x.aux)
   return _rex_len(false, 0, r1, false) + 2 + _mem_rm_len(r1, x.aux)
  if k == XI_MOVZX8: return _rex_len(false, r1, r2, r2 >= 4) + 3
- if k == XI_IMUL && sz == 1: return if x.aux >= ((0 as int) - (128 as int)) && x.aux <= (127 as int): 4 else: 7
- if k == XI_LEAVE: return if x.aux == (0 as int): 1 elif x.aux == (128 as int): 5 else: 8
+ if k == XI_IMUL && sz == 1: return if x.aux >= (0 - 128) && x.aux <= 127: 4 else: 7
+ if k == XI_LEAVE: return if x.aux == 0: 1 elif x.aux == 128: 5 else: 8
  if k == XI_RET: return 1
  x.len
 
@@ -446,9 +447,9 @@ xinsn_emit(b *Buf, x XInsn, rel int) uses alloc:
   _b_rex(b, sz == 8, 0, 0, r1, false); _b_u8(b, 0xc7); _b_mem_rm(b, 0, r1, d); _b_u32(b, x.aux as uint); return
  if k == XI_ALU_RR { _b_rex(b, true, r2, 0, r1, false); _b_u8(b, (sz << 3) | 1); _b_modrm(b, 3, r2, r1); return }
  if k == XI_ALU_RI:
-  if sz == ALU_CMP && x.aux == (0 as int) { _b_rex(b, true, r1, 0, r1, false); _b_u8(b, 0x85); _b_modrm(b, 3, r1, r1); return }
-  w = !(sz == ALU_AND && x.aux >= (0 as int) && x.aux <= (0x7fffffff as int))
-  if x.aux >= ((0 as int) - (128 as int)) && x.aux <= (127 as int) { _b_rex(b, w, 0, 0, r1, false); _b_u8(b, 0x83); _b_modrm(b, 3, sz, r1); _b_u8(b, x.aux as uint) }
+  if sz == ALU_CMP && x.aux == 0 { _b_rex(b, true, r1, 0, r1, false); _b_u8(b, 0x85); _b_modrm(b, 3, r1, r1); return }
+  w = !(sz == ALU_AND && x.aux >= 0 && x.aux <= 0x7fffffff)
+  if x.aux >= (0 - 128) && x.aux <= 127 { _b_rex(b, w, 0, 0, r1, false); _b_u8(b, 0x83); _b_modrm(b, 3, sz, r1); _b_u8(b, x.aux as uint) }
   elif r1 == RAX { if w { _b_u8(b, 0x48) }; _b_u8(b, (sz << 3) | 5); _b_u32(b, x.aux as uint) }
   else { _b_rex(b, w, 0, 0, r1, false); _b_u8(b, 0x81); _b_modrm(b, 3, sz, r1); _b_u32(b, x.aux as uint) }
   return
@@ -459,11 +460,11 @@ xinsn_emit(b *Buf, x XInsn, rel int) uses alloc:
   else { _b_rex(b, false, 0, 0, r1, false); _b_u8(b, 0x80); _b_mem_rm(b, 7, r1, x.aux); _b_u8(b, r2) }
   return
  if k == XI_MOVZX8 { _b_rex(b, false, r1, 0, r2, r2 >= 4); _b_u8(b, 0x0f); _b_u8(b, 0xb6); _b_modrm(b, 3, r1, r2); return }
- if k == XI_IMUL && sz == 1 { _b_rex(b, true, r1, 0, r2, false); if x.aux >= ((0 as int) - (128 as int)) && x.aux <= (127 as int) { _b_u8(b, 0x6b); _b_modrm(b, 3, r1, r2); _b_u8(b, x.aux as uint) } else { _b_u8(b, 0x69); _b_modrm(b, 3, r1, r2); _b_u32(b, x.aux as uint) }; return }
+ if k == XI_IMUL && sz == 1 { _b_rex(b, true, r1, 0, r2, false); if x.aux >= (0 - 128) && x.aux <= 127 { _b_u8(b, 0x6b); _b_modrm(b, 3, r1, r2); _b_u8(b, x.aux as uint) } else { _b_u8(b, 0x69); _b_modrm(b, 3, r1, r2); _b_u32(b, x.aux as uint) }; return }
  if k == XI_RET { _b_u8(b, 0xc3); return }
  if k == XI_LEAVE:
-  if x.aux == (0 as int) { _b_u8(b, 0xc9) }
-  elif x.aux == (128 as int) { _b_u8(b, 0x48); _b_u8(b, 0x83); _b_u8(b, 0xed); _b_u8(b, 0x80); _b_u8(b, 0xc9) }
+  if x.aux == 0 { _b_u8(b, 0xc9) }
+  elif x.aux == 128 { _b_u8(b, 0x48); _b_u8(b, 0x83); _b_u8(b, 0xed); _b_u8(b, 0x80); _b_u8(b, 0xc9) }
   else { _b_u8(b, 0x48); _b_u8(b, 0x8d); _b_u8(b, 0xa5); _b_u32(b, x.aux as uint); _b_u8(b, 0x5d) }
 
 xinsn_reads(x XInsn) uint:
@@ -471,12 +472,13 @@ xinsn_reads(x XInsn) uint:
  if k == XI_DEAD || k == XI_JMP32 || k == XI_JCC32 || k == XI_JMP8 || k == XI_JCC8 || k == XI_JTRAP || k == XI_LEA_RIP || k == XI_MOV_RI: return 0
  if k == XI_MOV_RR || k == XI_LEA || k == XI_LOAD || k == XI_LOAD_S || k == XI_MOVZX8 || k == XI_MOV32: return 1 << r2
  if k == XI_STORE || k == XI_ALU_RR || k == XI_TEST: return (1 << r1) | (1 << r2)
- if k == XI_IMUL: return if x.sz == (0 as byte): (1 << r1) | (1 << r2) else: 1 << r2
+ if k == XI_IMUL: return if x.sz == 0: (1 << r1) | (1 << r2) else: 1 << r2
  if k == XI_LEA_IDX: return (1 << r2) | (1 << (x.sz as uint))
- if k == XI_CMP_M: return if x.sz <= (1 as byte): (1 << r1) | (1 << r2) else: 1 << r1
+ if k == XI_CMP_M: return if x.sz <= 1: (1 << r1) | (1 << r2) else: 1 << r1
  if k == XI_STORE_I || k == XI_ALU_RI || k == XI_SETCC || k == XI_UNARY: return 1 << r1
  if k == XI_PUSH: return (1 << r1) | (1 << RSP)
  if k == XI_POP: return 1 << RSP
+ if k == XI_CALL && r1 != 0: return (1 << RSP) | (1 << R10) | (1 << RCX) | (if r1 == RT_MEMMOVE: 1 << R11 else: 0)
  if k == XI_LEAVE: return 1 << RBP
  if k == XI_RET: return 0xffff ^ ((1 << RCX) | (1 << R8) | (1 << R9) | (1 << R10) | (1 << R11))
  0xffff
@@ -488,5 +490,6 @@ xinsn_writes(x XInsn) uint:
  if k == XI_PUSH: return 1 << RSP
  if k == XI_POP: return (1 << r1) | (1 << RSP)
  if k == XI_LEAVE: return (1 << RSP) | (1 << RBP)
+ if k == XI_CALL && r1 != 0: return (1 << RAX) | (1 << R10) | (1 << RCX) | (if r1 == RT_MEMMOVE: 1 << R11 else: 0)
  if k == XI_RAW || k == XI_PROLOG || k == XI_CALL: return 0xffff
  0

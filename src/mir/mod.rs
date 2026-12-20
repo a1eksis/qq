@@ -182,8 +182,8 @@ impl RuntimeFn {
             | Self::PathKind | Self::RemoveDir | Self::Crc32U8 | Self::Crc32U32 | Self::Crc32U64 | Self::Umulh | Self::SysRandom | Self::Sha256Block => 2,
             Self::WriteFd | Self::ReadFd | Self::RunProc | Self::Getenv | Self::AtomicCas
             | Self::TcpListen | Self::ReadDir | Self::RealPath => 3,
-            Self::OpenFd | Self::Rename | Self::TcpConnect => 4,
-            Self::PollFds => 5,
+            Self::OpenFd | Self::Rename => 4,
+            Self::TcpConnect | Self::PollFds => 5,
         }
     }
 }

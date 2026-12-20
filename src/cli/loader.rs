@@ -99,16 +99,16 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     let mut sm = SourceMap::new();
     let mut diags = DiagBag::default();
     let mut arena = Arena::default();
-    let mut modules = Vec::new();
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut modules: Vec<Module> = Vec::new();
+    let mut seen_paths = HashMap::new();
     let mut seen_names: HashSet<String> = HashSet::new();
-    let mut queue = VecDeque::with_capacity(files.len());
+    let mut queue: VecDeque<(_, Option<(usize, usize)>)> = VecDeque::with_capacity(files.len());
     for path in files {
         // Explicit roots follow the same regular-file rule as imports.
         if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
             return Err(fail(sm, diags, format!("qqc: expected a regular file: {}", path.display())));
         }
-        queue.push_back(path.clone());
+        queue.push_back((path.clone(), None));
     }
 
     let first_dir = files
@@ -177,21 +177,28 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     let mut d_lex = Duration::ZERO;
     let mut d_parse = Duration::ZERO;
     let mut d_scan = Duration::ZERO;
-    while let Some(path) = queue.pop_front() {
+    while let Some((path, from)) = queue.pop_front() {
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let is_std = std_canon.as_ref().is_some_and(|sd| canon.starts_with(sd));
-        if !seen_paths.insert(canon) {
-            continue;
+        let mi = *seen_paths.entry(canon).or_insert(modules.len());
+        if let Some((source, slot)) = from {
+            modules[source].imports[slot].target = Some(mi);
         }
+        if mi != modules.len() { continue; }
         let mut mod_name = mod_name_of(&path);
         if seen_names.contains(&mod_name) {
-            // Avoid silent collision when `a/util.qq` and `b/util.qq` are both loaded.
-            let parent = path
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or("mod");
-            mod_name = format!("{parent}_{mod_name}");
+            let parent = path.parent().and_then(Path::file_name).and_then(|s| s.to_str());
+            let prefix = if is_std { "std" } else {
+                parent.filter(|s| !s.starts_with(|c: char| c.is_ascii_digit())
+                    && s.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())).unwrap_or("mod")
+            };
+            let base = format!("{prefix}_{mod_name}");
+            mod_name.clone_from(&base);
+            let mut suffix = mi;
+            while seen_names.contains(&mod_name) {
+                mod_name = format!("{base}_{suffix}");
+                suffix += 1;
+            }
         }
         seen_names.insert(mod_name.clone());
 
@@ -217,9 +224,9 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
             .unwrap_or_else(|| Path::new("."));
 
         // 1. Explicit `import path [as alias]` declarations.
-        for imp in &m.imports {
+        for (ii, imp) in m.imports.iter().enumerate() {
             match resolve_import_path(&imp.path, cur_dir, &search_dirs, root_canon.as_deref(), std_search_canon.as_deref()) {
-                Ok(Some(found)) => queue.push_back(found),
+                Ok(Some(found)) => queue.push_back((found, Some((mi, ii)))),
                 Ok(None) => {
                     if let Some(ref mf) = manifest
                         && !imp.path.starts_with("std/")
@@ -237,7 +244,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
             for (sym, mname, file) in [("Vec", "vec", "vec.qq"), ("Buf", "str", "str.qq")] {
                 if refs.contains(sym) && m.name != mname && !mod_shadows_prelude(&m, sym)
                     && let Ok(Some(p)) = safe_join_file(sd, file)
-                { queue.push_back(p); }
+                { queue.push_back((p, None)); }
             }
         }
         for r in refs {
@@ -246,12 +253,12 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
             if has_qq(&mut dir_cache, cur_dir, r)
                 && let Ok(Some(p)) = safe_join_file(cur_dir, &rel)
                 && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
-            { queue.push_back(p); continue; }
+            { queue.push_back((p, None)); continue; }
             for dir in &search_dirs {
                 if has_qq(&mut dir_cache, dir, r)
                     && let Ok(Some(p)) = safe_join_file(dir, &rel)
                     && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
-                { queue.push_back(p); break; }
+                { queue.push_back((p, None)); break; }
             }
         }
         modules.push(m);
@@ -284,13 +291,13 @@ fn resolve_import_path(imp: &str, cur_dir: &Path, search_dirs: &[PathBuf], root_
     let rel = if imp.ends_with(".qq") { imp.to_string() } else { format!("{imp}.qq") };
     let chk = |c: PathBuf| if within_allowed(&c, root_canon, std_canon) { Ok(Some(c)) } else { Err(format!("import escapes root: '{imp}'")) };
     if let Some(c) = safe_join_file(cur_dir, &rel)? { return chk(c); }
-    let stripped = imp.strip_prefix("std/");
     for dir in search_dirs {
         if let Some(cand) = safe_join_file(dir, &rel)? { return chk(cand); }
-        if let Some(s) = stripped && dir.file_name().and_then(|n| n.to_str()) == Some("std") {
-            let srel = if s.ends_with(".qq") { s.to_string() } else { format!("{s}.qq") };
-            if let Some(sc) = safe_join_file(dir, &srel)? { return chk(sc); }
-        }
+    }
+    if let (Some(dir), Some(name)) = (std_canon, rel.strip_prefix("std/"))
+        && let Some(found) = safe_join_file(dir, name)?
+    {
+        return chk(found);
     }
     Ok(None)
 }

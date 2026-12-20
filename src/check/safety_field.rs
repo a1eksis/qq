@@ -43,13 +43,6 @@ impl State {
         }
     }
 
-    pub(super) fn add_owners(&mut self, vid: VarId, owners: &OwnerPair) {
-        if !owners.0.is_empty() || !owners.1.is_empty() { self.independent.remove(&vid); }
-        if !self.fields.is_empty() { for &o in &owners.0 { self.fields.remove(&(vid, o)); } }
-        if !owners.0.is_empty() { self.borrows.entry(vid).or_default().extend(owners.0.iter().copied()); }
-        if !owners.1.is_empty() { self.arena_borrows.entry(vid).or_default().extend(owners.1.iter().copied()); }
-    }
-
     pub(super) fn separate_storage(&self, a: VarId, b: VarId, isolated: bool) -> bool {
         if self.independent.len() < 2 { return false; }
         let field = |v| {
@@ -64,6 +57,7 @@ impl State {
 
     /// A join can retain a field only if all incoming borrows from that root agree.
     pub(super) fn merge_fields(&mut self, other: &Self) {
+        self.merge_inherited(other);
         self.param_views |= other.param_views;
         self.param_roots |= other.param_roots;
         for p in &other.pointers { if !self.pointers.contains(p) { self.pointers.push(p.clone()); } }
@@ -411,9 +405,7 @@ impl Checker<'_> {
             && self.is_ty(*base, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice(_))) {
             value = *base;
         }
-        if let Some(ExprRes::Local(name)) = self.expr_res.get(&value) {
-            return st.fields.get(&(sc.lookup(name)?, root)).copied();
-        }
+        if let Some(v) = self.view_source(arena, value, sc) { return st.fields.get(&(v, root)).copied(); }
         let base = match arena.get_expr(value).0 {
             Expr::AddrOf(i) => return self.parameter_row(arena, *i, sc, st).and_then(|(v, f)| (root == v).then_some(f)),
             Expr::Slice { base, .. } => *base,

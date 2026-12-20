@@ -20,6 +20,7 @@ struct PkgState:
 
 struct QMod: path str, canon str, forced str, pkg_root str, pkg_canon str, pkg_idx uint, in_std bool
 struct ImpRes: st uint, item QMod
+struct Binding: slot uint, path str
 struct AccRes: st uint, canon str
 struct ScopeCfg: dirs,roots const *Vec<str>
 struct Scope: err Buf, dc *DirCache, ps *PkgState, seen *map.StrMap
@@ -28,7 +29,6 @@ Scope.close() uses alloc: err.close()
 _empty_qm() QMod: QMod{pkg_idx=NO}
 _res_none() ImpRes: ImpRes{st=_ST_NONE item=_empty_qm()}
 _res_err() ImpRes: ImpRes{st=_ST_ERR item=_empty_qm()}
-_res_seen() ImpRes: ImpRes{st=_ST_OK item=_empty_qm()}
 
 Scope.reject(a,b str,c str="") uses alloc:
  err.push(f"{a}{b}{c}")
@@ -259,7 +259,7 @@ _probe(sp *Pool, cfg ScopeCfg, sc *Scope, base str, rel str, single_root str, la
   if dv == 0: return _res_none()
   if dv >= 2: dcan = sc.dc.canons[dv - 2]
   cand = _join_qq(sp, base, pstem)
- if sc.seen.has(cand): return _res_seen()
+ if sc.seen.has(cand): return ImpRes{st=_ST_OK item=QMod{canon=cand pkg_idx=NO}}
  ar = _accept_file(sp, cand, single_root, cfg, sc, label, dcan, pstem)
  if ar.st == _ST_ERR: return _res_err()
  if ar.st == _ST_NONE: return _res_none()
@@ -390,7 +390,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
  refs = vec.new<str>(); psc = prs.scratch_new(); toks = vec.new<tok.Tok>(); ind = vec.new<uint>()
  cfg = ScopeCfg{dirs=&dirs roots=&user_roots}
  sc = Scope{dc=&dc ps=&ps seen=&seen_p}
- q = vec.new<QMod>(); ok=true
+ q = vec.new<QMod>(); bindings=vec.new<Binding>(); ok=true
  for f in *files:
   np0 = norm_path(&lsp, f)
   ar=_accept_file(&lsp,np0,"",cfg,&sc,np0,"","")
@@ -405,10 +405,16 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
   cur = q[qi]; qi++; np = cur.path
   if sc.seen.has(np): continue
   canon = cur.canon
-  if sc.seen.has(canon) { sc.seen.set(np, 1); continue }
-  sc.seen.set(np, 1); sc.seen.set(canon, 1)
+  if prev=sc.seen.get(canon) { sc.seen.set(np,prev); continue }
+  sc.seen.set(np,count); sc.seen.set(canon,count)
   mnm = if cur.forced.len > 0: cur.forced else: str.path_stem(np)
-  if seen_n.has(mnm): mnm = join3(&lsp, path_base(str.path_dir(np)), "_", mnm)
+  if seen_n.has(mnm):
+   prefix=if cur.in_std: "std" else: path_base(str.path_dir(np))
+   valid=prefix.len>0&&str.is_alpha(prefix[0])
+   for b in prefix: if !str.is_alnum(b) { valid=false; break }
+   base=join3(&lsp,if valid: prefix else: "mod","_",mnm)
+   mnm=base; suffix=count
+   while seen_n.has(mnm) { mnm=join_u(&lsp,join2(&lsp,base,"_"),suffix); suffix++ }
   seen_n.set(mnm, 1)
   src = fs.read_all(np) !_ { ok=load_error(ctx,join2(&lsp,"qqc: cannot read ",np)); break; "" }
   for ei..edits.len { edit=&edits[ei]
@@ -435,6 +441,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
   for ii..m.imp_n:
    ir = _resolve_imp(&lsp, cfg, sdir, sdir_c, &sc, cur, cdir, ctx.imports[m.imp_s + ii].path)
    if ir.st == _ST_ERR { ok = false; break }
+   bindings.push(Binding{slot=m.imp_s+ii path=ir.item.canon})
    if ir.st == _ST_OK && ir.item.path.len > 0: q.push(ir.item)
   if !ok: break
   pm=if replay: plan.edges[mid].prelude elif sdir.len>0 || plan.keep: imports.collect_prelude_refs(ctx,m,pe,pt_s) else: 0
@@ -458,4 +465,9 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
    elif fast_miss: miss.set(r, 1)
  if sc.err.len>0: ok=load_error(ctx,sc.err.as_str())
  if ok && count<plan.edges.len: plan.rewind(ctx,count)
+ // Bind the selected file, including aliases, after assigning module IDs in queue order.
+ if ok:
+  for b in bindings:
+   target=sc.seen.get(b.path) ?? NO
+   if ctx.imports[b.slot].target!=target { ctx.imports[b.slot].target=target; plan.changed=true }
  ok && ctx.errs == 0

@@ -149,7 +149,7 @@ def check(qq, tmp):
         run(*cmd.split(), hello)
     for target in ("aarch64", "x64-linux", "wasm32", "c11"):
         run("build", "-t", target, "-o", tmp / "out", hello)
-    run("serve", hello, stdin="c\nsafety\ncost\ns\nx main\nimpact main\nimpact unknown\n" * 3)
+    run("serve", hello, stdin="c\nsafety\ncost\ns\nx main\nrefs main\nrefs main --count\nimpact main\nimpact unknown\n" * 3)
     run("c", "--dead", ENTRY)
     bad = tmp / "bad.qq"
     for src in ("main(\n", "main(): bad\n"):

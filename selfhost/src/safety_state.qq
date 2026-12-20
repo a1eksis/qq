@@ -8,11 +8,11 @@ CK_RAII = 1; CK_DEFER = 2; CK_IMP = 3; CK_PENDING = 4
 SLICE_PARAM = 1 << 61; ROW_TABLE = 1 << 60 // Tag incoming data separately from its descriptor.
 struct Storage: vid, mask uint, isolated bool
 struct IndexRoot: root,field uint
-struct BEdge: src, own, field uint
+struct BEdge: src, own, field uint, inherited bool
 struct Invalidation: own, reported uint, mutation SourceLoc // Joins keep the flow owner even when reporting an earlier source arm.
 struct Projection: off,pid uint
 struct Pointer: src, own, field uint, via Projection
-struct CPath: vid, pid uint, maybe bool
+struct CPath: vid, pid uint, maybe bool, pin uint
 struct OwnPair: b, a Vec<uint>
 struct OwnedItem: lid, fi, ln, col uint
 struct Cleanup: kind, cid, bind_vid, fi, ln, col, sid, p_s, p_n, v_s, v_n uint, in_trust bool
@@ -124,8 +124,9 @@ merge_edge(v *Vec<BEdge>, e BEdge) bool uses alloc:
  for i..v.len:
   if v[i].src!=e.src || v[i].own!=e.own: continue
   f=safety_field.join_slot(v[i].field,e.field)
-  if f==v[i].field: return false
-  v[i].field=f
+  via=v[i].inherited && e.inherited
+  if f==v[i].field && via==v[i].inherited: return false
+  v[i]=BEdge{e.src e.own f via}
   return true
  v.push(e)
  true
@@ -133,7 +134,6 @@ merge_edge(v *Vec<BEdge>, e BEdge) bool uses alloc:
 state_add_edge(v *Vec<BEdge>, src, own uint) bool uses alloc: merge_edge(v,BEdge{src=src own=own})
 
 state_clear_edges(v *Vec<BEdge>, lid uint):
- if v.len == 0: return
  w = 0
  for i..v.len { if v[i].src != lid { v[w] = v[i]; w++ } }
  v.truncate(w)
@@ -220,7 +220,7 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
    if k == EK_IDENT:
     ei = &sm.einfo[cur]; rk = ei.rk
     if rk == RK_LOCAL { if ei.iface_impl == NO && ei.r1 < st.flags.len && (st.flags[ei.r1] & FL_EDGED) == 0 { no_own = true } }
-    elif rk != RK_SELF: no_own = true
+    elif rk != RK_SELF && rk != RK_CAPTURE: no_own = true
     break
    if k == EK_FIELD { if (st.pointers.len>0 && sm.is_ptr(vty)) || ex.s=="ptr" { break }; cur = ex.a; d++; continue }
    if k == EK_INDEX || k == EK_TRY { ea=ex.a; if k==EK_INDEX && safety_field.index_owns(sm,ea) { break }; cur=ea; d++; continue }
@@ -237,6 +237,7 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
  safety_borrow.collect_owners(sc, val, st, &o)
  if view: safety_borrow.collect_place_owners(sc,val,st,&o.b)
  state_bind_ref(st, vid, is_esc, is_pa, &o)
+ if o.b.len>1 && sm.is_ptr(vty): safety_index.mark_inherited(sc,st,val,o.b.len)
  if o.a.len==0:
   if o.b.len>0: safety_field.bind_storage(sc,st,vid,val)
   for i..o.b.len:
@@ -281,17 +282,6 @@ state_is_path_deferred(sc *SCtx, st *State, vid uint, path str) bool:
   if dp.vid == vid && paths_overlap(sc.cp_strs[dp.pid], path): return true
  false
 
-state_add_dpath(sc *SCtx, st *State, vid uint, path str) uint uses alloc mem:
- if vid >= st.flags.len: return NO
- pid = intern_cpath(sc, path)
- for i..st.dpaths.len { if st.dpaths[i].vid == vid && st.dpaths[i].pid == pid { return NO } }
- st.dpaths.push(CPath{vid=vid pid=pid}); pid
-
-state_rem_dpath(st *State, vid, pid uint):
- w = 0
- for i..st.dpaths.len { dp = st.dpaths[i]; if !(dp.vid == vid && dp.pid == pid) { st.dpaths[w] = dp; w++ } }
- st.dpaths.truncate(w)
-
 state_revive_path(sc *SCtx, st *State, vid uint, path str):
  if vid >= st.flags.len: return
  if path.len == 0:
@@ -335,6 +325,7 @@ lname(sc *SCtx, vid uint) str uses alloc:
   while sc.lid_name.len < sc.nloc: sc.lid_name.push("")
   f = sc.sm.fns[sc.fid]
   for pi..f.par_n { if pi < sc.nloc { sc.lid_name[pi] = sc.sm.fparams[f.par_s + pi].name } }
+  for ci..f.cap_n { cv = safety_arena.cap_vid(sc, ci); if cv < sc.nloc: sc.lid_name[cv] = sc.sm.caps[f.cap_s + ci].name }
   safety_borrow.build_lid_names(sc, f)
  if vid < sc.lid_name.len && sc.lid_name[vid].len > 0: sc.lid_name[vid] else: "?"
 
@@ -386,6 +377,7 @@ invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col u
  invalidate_owner(sc, st, v, NO, key, fi, ln, col)
 
 invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=NO) uses alloc mem io:
+ if st.dpaths.len>0 && key==(target|(1<<30)): safety_defer.check_defer_write(sc,st,target,fi,ln,col)
  if sc.sm.einfo[target].rk==RK_FIELD || safety_pointer.pointer_alias(sc,st,target):
   safety_pointer.affect_pointers(sc,st,target,key,fi,ln,col,"")
  if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
@@ -395,9 +387,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
  index=0
  if sc.idx_own.len>sc.idx_base { _, f = safety_index.index_slot(sc,st,target); index=f }
  root,field=safety_field.write_slot(sc,st,target,key)
- if field!=0:
-  _invalidate_field(sc,st,root,NO,key,fi,ln,col,field,index=index)
-  return
+ if field!=0 { _invalidate_field(sc,st,root,NO,key,fi,ln,col,field,index=index); return }
  while cur != NO && cur < sm.ctx.exprs.len:
   ei = &sm.einfo[cur]; rk = ei.rk
   if rk == RK_SELF_FIELD || rk == RK_SELF:
@@ -405,6 +395,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
    if sc.self_vid != NO: _invalidate_field(sc,st,sc.self_vid,NO,key,fi,ln,col,0,index=index)
    return
   if rk == RK_WITH_FIELD { safety_field.invalidate_param_views(st,NO,fi,ln,col); v = with_vid(sc, ei.r1); invalidate_vid_deep(sc, st, v, derefed, key, fi, ln, col); return }
+  if rk == RK_CAPTURE { v = safety_arena.cap_vid(sc, ei.r1); if v != NO { invalidate_vid_deep(sc, st, v, derefed || via_idx, key, fi, ln, col) }; return }
   ex = &sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT:
    if rk == RK_LOCAL:
@@ -423,7 +414,11 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
   elif k == EK_ADDROF: cur = ex.a
   elif k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { fv = sm.ctx.lfields[eb + i].val; if contains_mut_ptr0(sm, sm.einfo[fv].ty) { invalidate_target(sc, st, fv, key, fi, ln, col) } }; return }
   elif k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { ev = sm.ctx.ids[ea + i]; if contains_mut_ptr0(sm, sm.einfo[ev].ty) { invalidate_target(sc, st, ev, key, fi, ln, col) } }; return }
-  else { safety_field.invalidate_param_views(st,NO,fi,ln,col); ow = safety_borrow.expr_owners(sc, target, st); for i..ow.b.len { invalidate_owner(sc, st, ow.b[i], NO, key, fi, ln, col) }; own_close(&ow); return }
+  else:
+   guard=if key==(target|(1<<30)): safety_defer.guard_receiver(sm,cur) else: NO
+   safety_field.invalidate_param_views(st,NO,fi,ln,col); ow=safety_borrow.expr_owners(sc,cur,st)
+   for i..ow.b.len: invalidate_owner(sc,st,ow.b[i],guard,key,fi,ln,col)
+   own_close(&ow); return
 
 invalidate_target_arena(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc:
  if st.arena.len == 0: return

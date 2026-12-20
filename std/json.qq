@@ -29,8 +29,8 @@ _hex4(s str,i uint) ?uint:
  if sub.len<4: return none
  v=0
  for k..4:
-  c=sub[k]
-  d=match c { '0'..='9': (c-'0') as uint 'a'..='f': (c-'a'+10) as uint 'A'..='F': (c-'A'+10) as uint _: return none }
+  c=sub[k]; d=(c-'0') as uint
+  if d>9 { d=((c|0x20)-'a') as uint; if d>5: return none; d+=10 }
   v=(v<<4)|d
  v
 
@@ -41,18 +41,21 @@ _utf8_encode(cp uint,out *byte) uint:
  elif cp<=0xffff { out[0]=(0xe0|(cp>>12)) as byte; out[1]=(0x80|((cp>>6)&0x3f)) as byte; out[2]=(0x80|(cp&0x3f)) as byte; 3 }
  else { out[0]=(0xf0|(cp>>18)) as byte; out[1]=(0x80|((cp>>12)&0x3f)) as byte; out[2]=(0x80|((cp>>6)&0x3f)) as byte; out[3]=(0x80|(cp&0x3f)) as byte; 4 }
 
-_scan_str(ptr const *byte,n,p0 uint) uint:
- p=p0
+// ASCII XOR leaves the top bits unchanged. Use w|marks to stop on high bytes,
+// ~w&marks to pass them through. Only the first marked lane is exact.
+_str_marks(w uint) uint:
+ (w-0x2020_2020_2020_2020)|((w^0x2222_2222_2222_2222)-_SWAR_ONES)|((w^0x5c5c_5c5c_5c5c_5c5c)-_SWAR_ONES)
+
+_scan_str(ptr const *byte,n,p uint,wide bool) uint: // Once a run needs UTF-8 validation, skip high bytes in bulk.
  while n-p>=8:
-  w=_u64_le(ptr,p); q=w^0x2222_2222_2222_2222; bs=w^0x5c5c_5c5c_5c5c_5c5c
-  m=(w|(w-0x2020_2020_2020_2020)|((q-_SWAR_ONES)&(~q))|((bs-_SWAR_ONES)&(~bs)))&_SWAR_HIGH
-  if m!=0: return p+(ctz(m)>>3)
+  w=_u64_le(ptr,p)
+  m=(w|_str_marks(w))&_SWAR_HIGH
+  if m!=0 { if wide: m&=~w; if m!=0: return p+(ctz(m)>>3) }
   p+=8
  while p<n { c=ptr[p]; if c=='"'||c=='\\'||c<0x20||c>=0x80: break; p++ }
  p
 
-_ws_slow(ptr const *byte,n uint,p0 uint) uint:
- p=p0
+_ws_slow(ptr const *byte,n,p uint) uint:
  while p<n { b=ptr[p]; if b==0x20||b==0x0a||b==0x0d||b==0x09: p++ else: break }
  p
 
@@ -96,8 +99,7 @@ _skip_str_slow(src str,p0 uint) uint:
   else: p++
  0
 
-_skip_frac_exp(ptr const *byte,n uint,p0 uint) uint:
- p=p0
+_skip_frac_exp(ptr const *byte,n,p uint) uint:
  if p<n&&ptr[p]=='.':
   p++; if p>=n||(ptr[p]-'0')>9: return 0
   while p<n&&(ptr[p]-'0')<=9: p++
@@ -121,10 +123,8 @@ _skip_val_u(src str,p0 uint,d0 uint) uint:
   if c=='"':
    p++
    while n-p>=8:
-    w=_u64_le(ptr,p); q=w^0x2222_2222_2222_2222
-    m=w|(w-0x2020_2020_2020_2020)|((q-_SWAR_ONES)&(~q))
-    q=w^0x5c5c_5c5c_5c5c_5c5c
-    m=(m|((q-_SWAR_ONES)&(~q)))&_SWAR_HIGH
+    w=_u64_le(ptr,p)
+    m=(w|_str_marks(w))&_SWAR_HIGH
     if m!=0 { p+=ctz(m)>>3; break }
     p+=8
    if p>=n: return 0
@@ -189,7 +189,7 @@ Parser.parse_raw_str() ?str:
   if p>=n||ptr[p]!='"' { pos=saved; return none }
   p++; start=p; has_hi=false
   while p<n:
-   p=_scan_str(ptr,n,p)
+   p=_scan_str(ptr,n,p,has_hi)
    if p>=n: break
    c=ptr[p]
    if c=='"' { s=src[start..p]; if has_hi&&!str.is_utf8(s) { pos=saved; return none }; pos=p+1; return s }
@@ -205,8 +205,8 @@ Parser.parse_str(out *str.Buf) bool uses alloc:
   ptr=src.ptr as const *byte
   if p>=n||ptr[p]!='"' { pos=saved; return false }
   p++; run=p; has_hi=false; tmp byte[4]
-  while p<n:
-   p=_scan_str(ptr,n,p)
+  while p<src.len:
+   if src[p]!='\\': p=_scan_str(ptr,n,p,has_hi)
    if p>=n: break
    c=ptr[p]
    if c<0x20: break
@@ -216,7 +216,7 @@ Parser.parse_str(out *str.Buf) bool uses alloc:
    pr=Parser{=src pos=p+1}
    en=pr._parse_esc(tmp.ptr) else break
    if en>4: break
-   out.reserve(en); for k..en { out.ptr[out.len+k]=tmp[k] }; out.len+=en
+   for k..en: out.push_byte(tmp[k])
    p=pr.pos; run=p; has_hi=false
  pos=saved; out.truncate(out_saved); false
 
@@ -298,10 +298,8 @@ obj_get(json str,key str) ?str:
    if p>=n||ptr[p]!='"': return none
    p++; kstart=p; matched=false
    while n-p>=8:
-    w=_u64_le(ptr,p); q=w^0x2222_2222_2222_2222
-    m=w|(w-0x2020_2020_2020_2020)|((q-_SWAR_ONES)&(~q))
-    q=w^0x5c5c_5c5c_5c5c_5c5c
-    m=(m|((q-_SWAR_ONES)&(~q)))&_SWAR_HIGH
+    w=_u64_le(ptr,p)
+    m=(w|_str_marks(w))&_SWAR_HIGH
     if m!=0 { p+=ctz(m)>>3; break }
     p+=8
    if p>=n: return none
@@ -339,12 +337,10 @@ push_str(b *str.Buf,s str) uses alloc:
     dst[i+1]=c; i++
    if i==n { dst[0]='"'; dst[n+1]='"'; b.len=p+n+2; return }
   b.push_byte('"'); sp=s.ptr as const *byte; bp=b.ptr; o=b.len+i; cap=b.cap; run=i
-  m5c=0x5c5c_5c5c_5c5c_5c5c; m20=0x2020_2020_2020_2020; m01=_SWAR_ONES
   while i<n:
    while n-i>=8:
-    w=_u64_le(sp,i); q=w^0x2222_2222_2222_2222
-    m=((w-m20)&(~w))|((q-m01)&(~q))
-    q=w^m5c; m=(m|((q-m01)&(~q)))&_SWAR_HIGH
+    w=_u64_le(sp,i)
+    m=_str_marks(w)&(~w)&_SWAR_HIGH
     if m!=0 { i+=ctz(m)>>3; break }
     i+=8
    if i>=n: break
@@ -444,6 +440,9 @@ test "json valid docs, escapes, surrogates, and obj_get":
  eb=str.buf_new(); raw byte[5] = ['a','"',0x00,0x1f,'\n']; push_str(&eb,raw[..] as str)
  assert(eb.as_str()=="\"a\\\"\\u0000\\u001f\\n\""&&validate(eb.as_str()))
  u8b=str.buf_new(); u8d=str.buf_new()
+ utf=parser("\"東京🚀東京\" \"éééééé\\n\\u00e9\\u00C9漢字\"")
+ assert((utf.parse_raw_str() ?? "")=="東京🚀東京"&&utf.pos==18)
+ assert(utf.parse_raw_str()==none&&utf.pos==18&&utf.parse_str(&u8d)&&u8d.as_str()=="éééééé\néÉ漢字"&&utf.pos==utf.src.len)
  for k..16: for tail in ["","é","\"","\\","\x1f","\x08\t\n\x0b\x0c\r","é😀\"\\\x01\x1f"]:
   u8b.clear(); u8d.clear(); inp=str.repeat("x",k); inp.push(tail)
   push_str(&u8b,inp.as_str()); assert(validate(u8b.as_str()))

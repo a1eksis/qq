@@ -45,8 +45,9 @@ pub(super) struct State {
     pub param_roots: u64,
     pub raii: FxSet<VarId>,
     pub deferred: FxSet<VarId>,
-    pub deferred_paths: FxSet<(VarId, String)>,
+    pub deferred_paths: FxMap<(VarId, String), usize>, // length through the last pointer
     pub borrows: FxMap<VarId, FxSet<VarId>>,
+    pub inherited: FxSet<(VarId, VarId)>,
     pub independent: FxMap<VarId, Storage>,
     pub pointers: Vec<(VarId, usize, VarId, super::safety_pointer::Origin)>,
     pub fields: FxMap<(VarId, VarId), usize>,
@@ -91,6 +92,7 @@ impl State {
         self.closed.remove(&vid);
         self.freed.remove(&vid);
         self.independent.remove(&vid);
+        self.inherited.retain(|&(v, _)| v != vid);
         if !self.closed_paths.is_empty() { self.closed_paths.retain(|(v, _), _| *v != vid); }
         self.moved.remove(&vid);
         self.invalidated.remove(&vid);
@@ -110,7 +112,7 @@ impl State {
 
     pub(super) fn is_path_deferred(&self, vid: VarId, path: &str) -> bool {
         (path.is_empty() && self.deferred.contains(&vid))
-            || (!self.deferred_paths.is_empty() && self.deferred_paths.iter().any(|(v, p)| *v == vid && paths_overlap(p, path)))
+            || (!self.deferred_paths.is_empty() && self.deferred_paths.keys().any(|(v, p)| *v == vid && paths_overlap(p, path)))
     }
 
     pub(super) fn mark_path_closed(&mut self, vid: VarId, path: &str) {
@@ -161,6 +163,7 @@ pub(super) struct LoopEdges {
 pub(super) struct WithRoot {
     pub is_param_esc: bool,
     pub is_local_esc: bool,
+    pub is_const: bool,
     pub vid: Option<VarId>,
 }
 
@@ -182,7 +185,7 @@ pub(super) struct SCtx {
     pub index_roots: Vec<IndexRoot>,
     pub cleanups: Vec<Vec<super::safety_defer::Cleanup>>,
     pub auto: super::implicit::Locals,
-    pub tail_owners: FxMap<ExprId, OwnerPair>,
+    pub tail_owners: FxMap<ExprId, (OwnerPair, FxSet<VarId>)>,
     pub ret_snap: Option<super::safety_defer::RetSnap>,
     pub defer_base: usize,
     pub seen_e114: FxSet<u32>,
@@ -217,17 +220,6 @@ impl SCtx {
         self.vid_name.get((vid & !(SLICE_PARAM | ROW_TABLE)) as usize).map_or("?", String::as_str)
     }
 
-    pub(super) fn saturate_state(&self, st: &mut State) {
-        st.independent.clear();
-        let all: Vec<VarId> = (0..self.vid_name.len() as VarId).collect();
-        for &v in &all { st.alias.insert(v); }
-        for (&s, owners) in &st.borrows {
-            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert((o, None)); }
-        }
-        for (&s, owners) in &st.arena_borrows {
-            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert((o, None)); }
-        }
-    }
 }
 
 impl Checker<'_> {
@@ -299,6 +291,7 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_via(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, (mut target, arg): (ExprId, Option<TyId>), key: u32, span: Span) {
         let assignment = key == target.0 | (1 << 30);
+        if assignment && !st.deferred_paths.is_empty() { self.check_defer_write(arena, target, sc, st, span); }
         if !assignment && (matches!(arena.get_expr(target).0, Expr::Field { .. }) || self.pointer_alias(target, sc, st)) {
             self.affect_pointers(arena, target, key, span, sum, sc, st, None);
         }
@@ -379,7 +372,8 @@ impl Checker<'_> {
                 }
                 _ => {
                     st.invalidate_param_views(None, Some(span));
-                    for o in self.expr_owners(arena, target, sum, sc, st).0 { self.invalidate_owner(sc, st, o, None, key, span); }
+                    let guard = if assignment { self.guard_receiver(sc, target) } else { None };
+                    for o in self.expr_owners(arena, target, sum, sc, st).0 { self.invalidate_owner(sc, st, o, guard, key, span); }
                     return;
                 }
             }

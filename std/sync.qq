@@ -81,13 +81,13 @@ struct WaitGroup: mu Mutex, cv Cond, count,waiters uint
 waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond()}
 WaitGroup.add(n uint) uses sync panic { mu.lock(); if n>(_NO_MASK-count) { mu.unlock(); trap() }; count+=n; mu.unlock() }
 WaitGroup.done() uses sync { mu.lock(); if count>0 { count--; if count==0&&waiters>0: cv.broadcast() }; mu.unlock() }
-WaitGroup.wait() uses sync { mu.lock(); if count>0 { waiters++; while count>0: cv.wait(&mu); waiters-- }; mu.unlock() }
-WaitGroup.close() uses alloc sync { cv.close(); mu.close() }
+WaitGroup.wait() uses sync { mu.lock(); if count>0 { waiters++; while count>0: cv.wait(&mu); waiters--; if waiters==0: cv.broadcast() }; mu.unlock() }
+WaitGroup.close() uses alloc sync { if trust { atomic_load(&mu.h) }==0: return; mu.lock(); while count==0&&waiters>0: cv.wait(&mu); mu.unlock(); cv.close(); mu.close() }
 
-struct Barrier: mu Mutex, cv Cond, n,count,gen uint
+struct Barrier: mu Mutex, cv Cond, n,count,gen,waiters uint
 barrier(n uint) Barrier uses alloc sync: Barrier{mu=mutex() cv=cond() n=(if n==0: 1 else: n)}
-Barrier.wait() uses sync { if n<=1: return; mu.lock(); g=gen; count++; if count>=n { count=0; gen++; cv.broadcast() } else { while gen==g: cv.wait(&mu) }; mu.unlock() }
-Barrier.close() uses alloc sync { cv.close(); mu.close() }
+Barrier.wait() uses sync { if n<=1: return; mu.lock(); g=gen; count++; if count>=n { count=0; gen++; cv.broadcast() } else { waiters++; while gen==g: cv.wait(&mu); waiters--; if waiters==0: cv.broadcast() }; mu.unlock() }
+Barrier.close() uses alloc sync { if trust { atomic_load(&mu.h) }==0: return; mu.lock(); while waiters>0: cv.wait(&mu); mu.unlock(); cv.close(); mu.close() }
 
 struct Thread: h uint
 spawn(f fn(uint),arg uint) Thread!thread uses mem sync { h=thread_spawn(f,arg); h!=0 else thread; Thread{=h} }
@@ -224,7 +224,7 @@ Chan<T>._mark_closed() uses sync:
 Chan<T>.shutdown() uses sync { _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast(); mu.unlock() }
 
 Chan<T>.close() uses alloc sync:
- if mu.h==0: return
+ if trust { atomic_load(&mu.h) }==0: return
  _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast()
  trust { while atomic_load(&wait_empty)+atomic_load(&wait_full)>0: not_full.wait(&mu) }
  if T.has_close:
@@ -279,19 +279,24 @@ Pool.size() uint: state.nworkers
 Pool.is_closing() bool uses sync: state.closing_f.load()!=0
 PoolState.wake_all() uses sync { pmu.lock(); pcv.broadcast(); pmu.unlock() }
 Pool.wake_all() uses sync: state.wake_all()
+_dec_active(p *PoolState) uses sync:
+ while true:
+  cur=p.active.load()
+  if (cur&_CLOSED_BIT)!=0 { p.pmu.lock(); if (p.active.sub(1)&(~_CLOSED_BIT))==1: p.pcv.broadcast(); p.pmu.unlock(); return }
+  if p.active.cas(cur,cur-1)==cur: return
+
 Pool.wait_flag(flag *Atomic,want uint,wait_set *Atomic) uses sync:
- p=state; p.pmu.lock(); wait_set.store(1)
+ p=state; p.pmu.lock(); _=p.waiters.inc(); wait_set.store(1)
  while flag.load()!=want: p.pcv.wait(&p.pmu)
+ _=p.waiters.dec(); if p.closing_f.load()!=0: p.pcv.broadcast()
  p.pmu.unlock()
 
 PoolState._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
- _=active.inc()
- if closing_f.load()!=0 { if active.sub(1)==1: _wake_waiters(self); return false }
+ if (active.inc()&_CLOSED_BIT)!=0 { _dec_active(self); return false }
  _=pending.inc()
  ok=jobs._send(Job{=f arg},blk)
  if !ok&&pending.sub(1)==1: _wake_waiters(self)
- if active.sub(1)==1: _wake_waiters(self)
- ok
+ _dec_active(self); ok
 Pool.submit(f fn(uint),arg uint) bool uses mem sync: state._sub(f,arg,true)
 Pool.try_submit(f fn(uint),arg uint) bool uses mem sync: state._sub(f,arg,false)
 
@@ -299,7 +304,8 @@ Pool.wait() uses sync:
  p=state; if p.pending.load()==0: return
  p.pmu.lock(); _=p.waiters.inc()
  while p.pending.load()>0: p.pcv.wait(&p.pmu)
- _=p.waiters.dec(); p.pmu.unlock()
+ _=p.waiters.dec(); if p.closing_f.load()!=0: p.pcv.broadcast()
+ p.pmu.unlock()
 
 Pool.close() uses alloc sync:
  if state as uint==0: return
@@ -308,8 +314,10 @@ Pool.close() uses alloc sync:
 
 PoolState._close() uses alloc sync:
  closing_f.store(1)
- pmu.lock(); _=waiters.inc()
- while active.load()>0||pending.load()>0: pcv.wait(&pmu)
+ pmu.lock()
+ while true { cur=active.load(); if active.cas(cur,cur|_CLOSED_BIT)==cur: break }
+ _=waiters.inc()
+ while (active.load()&(~_CLOSED_BIT))>0||pending.load()>0||waiters.load()>1: pcv.wait(&pmu)
  _=waiters.dec(); pmu.unlock()
  jobs.shutdown()
  threads.close(); jobs.close(); pcv.close(); pmu.close()
@@ -358,10 +366,7 @@ _par_for(p *PoolState,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
  nchunks=(n-1)/chunk+1; sub=nw-1
  st=ParState{next=atomic(0) helpers=atomic(0) =n =chunk =nchunks =ctx rem_claims=sub =f}
  arg=(&st) as uint
- _=p.active.inc()
- if p.closing_f.load()!=0:
-  if p.active.sub(1)==1: _wake_waiters(p)
-  f(0,n,ctx); return
+ if (p.active.inc()&_CLOSED_BIT)!=0 { _dec_active(p); f(0,n,ctx); return }
  p.pmu.lock(); st.link=p.par_head; p.par_head=arg; p.pmu.unlock()
  _=p.pending.add(sub)
  pu=p as uint; pushed=0
@@ -382,8 +387,9 @@ _par_for(p *PoolState,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
  if st.helpers.load()>0:
   p.pmu.lock(); _=p.waiters.inc()
   while st.helpers.load()>0: p.pcv.wait(&p.pmu)
-  _=p.waiters.dec(); p.pmu.unlock()
- if p.active.sub(1)==1: _wake_waiters(p)
+  _=p.waiters.dec(); if p.closing_f.load()!=0: p.pcv.broadcast()
+  p.pmu.unlock()
+ _dec_active(p)
 
 _bo_worker(raw uint) uses mem sync panic:
  a=raw as *uint

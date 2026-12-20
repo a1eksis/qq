@@ -72,6 +72,7 @@ _snap_raii(sc *SCtx, target uint, st *State, out *Vec<CPath>) uses alloc mem:
   pid = if vp.path.len == 0: NO else: intern_cpath(sc, vp.path)
   out.push(CPath{vid=vp.vid pid=pid}); return
  ex = ctx.exprs[target]; k = ex.kind
+ if sm.einfo[target].rk == RK_CAPTURE { v = safety_arena.cap_vid(sc, sm.einfo[target].r1); if v != NO { out.push(CPath{vid=v pid=NO}) }; return }
  if k == EK_ADDROF || k == EK_TRY { _snap_raii(sc, ex.a, st, out); return }
  if k == EK_CAST { _snap_raii(sc, ex.b, st, out); return }
  if k == EK_STRUCT:
@@ -98,10 +99,50 @@ register_raii(sc *SCtx, sid, bvid, val, fi, ln, col uint, st *State) uses alloc 
  if !ptr || pn > 0:
   sc.cleanups.push(Cleanup{kind=CK_RAII cid=sid | (1 << 29) bind_vid=bvid fi=fi ln=ln col=col sid=sid p_s=ps p_n=pn v_s=0 v_n=0 in_trust=false})
 
+state_add_dpath(sc *SCtx, st *State, vid uint, path str, pin uint) uint uses alloc mem:
+ if vid >= st.flags.len: return NO
+ pid = intern_cpath(sc, path)
+ for i..st.dpaths.len { if st.dpaths[i].vid == vid && st.dpaths[i].pid == pid { return NO } }
+ st.dpaths.push(CPath{vid=vid pid=pid pin=pin}); pid
+
+state_rem_dpath(st *State, vid, pid uint):
+ w = 0
+ for i..st.dpaths.len { dp = st.dpaths[i]; if !(dp.vid == vid && dp.pid == pid) { st.dpaths[w] = dp; w++ } }
+ st.dpaths.truncate(w)
+
 _defer_vid(sc *SCtx, st *State, v uint) uses alloc:
  if v < st.flags.len && (st.flags[v] & FL_DEFER) == 0:
   st.flags[v] |= FL_DEFER
   sc.cl_vids.push(v)
+
+// Pin through the last pointer, leaving writes to the object itself alone.
+_defer_pin(sc *SCtx,recv uint,path str) ?uint uses alloc:
+ sm=sc.sm; id=recv
+ while id!=NO:
+  if sm.is_ptr(sm.einfo[id].ty):
+   if id==recv: return path.len
+   vp=safety_borrow.extract_var_path(sc,id)
+   if vp.ok: return vp.path.len
+   break
+  ex=sm.ctx.exprs[id]
+  if !(ex.kind in EK_FIELD,EK_INDEX,EK_DEREF): break
+  id=ex.a
+ none
+
+check_defer_write(sc *SCtx,st *State,target,fi,ln,col uint) uses alloc mem io:
+ sm=sc.sm; ty=sm.einfo[target].ty
+ if ty==NO || !(sm.tys[ty].kind in K_PTR,K_STRUCT,K_ARRAY): return
+ ctx=sm.ctx; id=target
+ while ctx.exprs[id].kind==EK_DEREF: id=ctx.exprs[id].a
+ vp=safety_borrow.extract_var_path(sc,id)
+ if !vp.ok: return
+ for dp in st.dpaths:
+  prefix=vp.path.len<dp.pin || (vp.path.len==dp.pin && id==target)
+  if dp.vid==vp.vid && dp.pin!=0 && prefix && paths_overlap(vp.path,sc.cp_strs[dp.pid]):
+   name=pool.join2(&ctx.sp,lname(sc,vp.vid),vp.path)
+   msg=pool.join3(&ctx.sp,"cannot reassign '",name,"' while managed by 'use'/'defer'")
+   emit_e123(sc,target,fi,ln,col,msg)
+   return
 
 register_defer(sc *SCtx, sid uint, st *State) uses alloc mem io:
  sm = sc.sm; s0 = sm.ctx.stmts[sid]; use cls = vec.new<uint>(); use mcls = vec.new<uint>()
@@ -119,7 +160,9 @@ register_defer(sc *SCtx, sid uint, st *State) uses alloc mem io:
     for j..st.borrows.len:
      if st.borrows[j].src == vp.vid: _defer_vid(sc, st, st.borrows[j].own)
   else:
-   pid = state_add_dpath(sc, st, vp.vid, vp.path)
+   pin=_defer_pin(sc,ce,vp.path)
+   if pin!=none: _defer_vid(sc,st,vp.vid)
+   pid = state_add_dpath(sc, st, vp.vid, vp.path, pin ?? 0)
    if pid != NO: sc.cl_paths.push(CPath{vid=vp.vid pid=pid})
  for i..mcls.len:
   ce = mcls[i]
@@ -128,6 +171,17 @@ register_defer(sc *SCtx, sid uint, st *State) uses alloc mem io:
   if rts.len==1 && !safety_pointer.projected(sc,st,ce): drop_live.note_defer_disarm(sc,sid,rts[0],st)
  vn = sc.cl_vids.len - vs; pn = sc.cl_paths.len - ps
  sc.cleanups.push(Cleanup{kind=CK_DEFER cid=0 bind_vid=NO fi=s0.file ln=s0.line col=s0.col sid=sid p_s=ps p_n=pn v_s=vs v_n=vn in_trust=sc.in_trust})
+
+// Writing the protected value does not replace or release the guard.
+guard_receiver(sm *Sema,call uint) uint:
+ ex=sm.ctx.exprs[call]
+ if ex.kind!=EK_CALL: return NO
+ ce=sm.einfo[ex.a]
+ if ce.rk!=RK_METHOD || sm.fns[ce.r1].name!="as_mut": return NO
+ r=sm.einfo[sm.ctx.exprs[ex.a].a]
+ if r.rk!=RK_LOCAL || r.ty==NO || sm.tys[r.ty].kind!=K_STRUCT: return NO
+ si=sm.structs[sm.tys[r.ty].a]
+ if si.is_mono && si.orig_name=="LockGuard" && lambda.is_par_mod(sm.ctx,si.orig_mod): r.r1 else: NO
 
 // Dropping inline buffers and resetting borrowed fields never reads a stale view.
 _shallow_close(sc *SCtx, sid uint) bool:

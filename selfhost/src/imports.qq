@@ -17,13 +17,9 @@ PK_ERRALIAS = 11
 PK_ASSIGN = 12
 PK_GENUM = 13
 
-resolve_imp_mod(sm *Sema, imp_path str) uint uses alloc mem:
- last = path_base(imp_path)
- if str.ends_with(last, ".qq"): last = last[0..last.len - 3]
- if m0 = sm.mod_map.get(imp_path): return m0
- if str.starts_with(imp_path, "std/"):
-  if ms = sm.mod_map.get(join2(&sm.ctx.sp, "std_", last)): return ms
- sm.mod_map.get(last) ?? NO
+resolve_imp_mod(sm *Sema, imp Import) uint uses mem:
+ if imp.target!=NO: return imp.target
+ sm.mod_map.get(imp.path) ?? NO
 
 _list_has(sm *Sema, head uint, tmi uint) bool:
  cur = head
@@ -47,10 +43,8 @@ reg_imports(sm *Sema) uses alloc mem:
   m = sm.ctx.mods[mi]
   for ii..m.imp_n:
    imp = sm.ctx.imports[m.imp_s + ii]
-   last = path_base(imp.path)
-   if str.ends_with(last, ".qq"): last = last[0..last.len - 3]
-   al = if imp.alias.len > 0: imp.alias else: last
-   tmi = resolve_imp_mod(sm, imp.path)
+   al = import_alias(imp)
+   tmi = resolve_imp_mod(sm, imp)
    if tmi == NO: continue
    sm.alias_map.set(key_mi(&sm.ctx.sp, mi, al), tmi)
    if imp.kind == IK_ALL:
@@ -88,15 +82,14 @@ has_sym(sm *Sema, tmi uint, nm str, pk uint) bool uses alloc mem:
  kbuf byte[128]
  _has_sym_buf(sm, tmi, nm, pk, kbuf)
 
-/// Validates selective/wildcard import targets after all declarations are registered.
+/// Validates explicit imports after all declarations are registered.
 validate_imports(sm *Sema) uses alloc mem io:
  ctx = sm.ctx
  for mi..ctx.mods.len:
   m = ctx.mods[mi]
   for ii..m.imp_n:
    imp = ctx.imports[m.imp_s + ii]
-   if imp.kind == IK_NONE: continue
-   tmi = resolve_imp_mod(sm, imp.path)
+   tmi = resolve_imp_mod(sm, imp)
    if tmi == NO:
     err_code(ctx, "E108", m.file, imp.line, imp.col, trust { join3(&ctx.sp, "unknown module '", imp.path, "'") })
     continue

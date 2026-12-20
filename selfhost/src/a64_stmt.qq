@@ -254,6 +254,11 @@ _emit_assign(g *AGen, sid uint, st Stmt, si tys.StmtInfo):
  tt = g.sm.einfo[st.a].ty
  if st.b == AO_SET:
   ra = drop_plan.rep_act(g.sm, sid, 0)
+  if ra.kind == drop_plan.REP_ADDR:
+   emit_addr(g, st.a); dst = alloc_tmp(g, 8, 8); st64_fp(g, 0, dst)
+   ts = alloc_tmp_ty(g, tt); emit_coerce(g, st.c, tt, ts)
+   ld64_fp(g, 0, dst); ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, ra.cfid, 0, false)
+   ld64_fp(g, 14, dst); a64_opt4.emit_copy_fp_src(g, 14, ts, g.sm.ty_size(tt)); return
   if ra.lid != NO { emit_rep_assign(g, ra, st.c, tt); return }
  pr = a64_reg.pinned_of(g, st.a)
  if pr != 0:
@@ -293,29 +298,28 @@ patch_cont(g *AGen) uses mem { lc = g.loops[g.loops.len - 1]; for i in lc.cnt_s.
 pop_loop(g *AGen) uses mem { lc = g.loops[g.loops.len - 1]; for i in lc.brk_s..g.brks.len { a64_opt.patch_br_word(&g.a, g.brks[i], g.a.words.len) }; g.brks.len = lc.brk_s; g.cnts.len = lc.cnt_s; g.loops.len-- }
 
 _emit_while(g *AGen, sid uint, st Stmt, si tys.StmtInfo):
- push_loop(g)
  has_inv = !g.release && st.f > 0
- if !st.flag && !has_inv && a64_opt5.try_strided_byte_fill(g, st) { pop_loop(g); return }
- if !st.flag && !has_inv && g.sm.ctx.exprs[st.a].kind == EK_BOOL && g.sm.ctx.exprs[st.a].flag { if g.release { g.a.align16() }; top = g.a.pos(); emit_block(g, st.b, st.c); patch_cont(g); g.a.b((top as int) - (g.a.pos() as int)); pop_loop(g); return }
+ if !st.flag && !has_inv && a64_opt5.try_strided_byte_fill(g, st): return
+ if !st.flag && !has_inv && g.sm.ctx.exprs[st.a].kind == EK_BOOL && g.sm.ctx.exprs[st.a].flag { push_loop(g); if g.release { g.a.align16() }; top = g.a.pos(); emit_block(g, st.b, st.c); patch_cont(g); g.a.b((top as int) - (g.a.pos() as int)); pop_loop(g); return }
  if !st.flag && !has_inv && a64_opt.is_small_cond(g.sm, st.a, 0):
   mc = g.tcur; j_end = g.brs.len; a64_opt2.emit_br_list(g, st.a, false); reset_tmp(g, mc)
-  if g.release { g.a.align16() }; body = g.a.pos(); emit_block(g, st.b, st.c); patch_cont(g)
+  if g.release { g.a.align16() }; body = g.a.pos(); push_loop(g); emit_block(g, st.b, st.c); patch_cont(g)
   j_bk = g.brs.len; a64_opt2.emit_br_list(g, st.a, true); a64_opt.patch_br_list_to(g, j_bk, body); reset_tmp(g, mc)
   a64_opt.patch_br_list_here(g, j_end); pop_loop(g); return
  if g.release { g.a.align16() }; top = g.a.pos(); mc = g.tcur
  if !st.flag:
   if has_inv: a64_chk.emit_invs(g, st)
   j_end = g.brs.len; a64_opt2.emit_br_list(g, st.a, false); reset_tmp(g, mc)
-  emit_block(g, st.b, st.c); patch_cont(g)
+  push_loop(g); emit_block(g, st.b, st.c); patch_cont(g)
   g.a.b((top as int) - (g.a.pos() as int)); a64_opt.patch_br_list_here(g, j_end); pop_loop(g); return
  wb=g.clean.len; tag=0; j_end=0
  if a64_call.emit_reg_opt_call(g,st.a):
-  tag=1; j_end=g.a.reserve(); emit_stmt_acts(g,sid)
+  tag=1; j_end=g.a.reserve(); push_loop(g); emit_stmt_acts(g,sid)
   if si.var_id!=NO { st_loc(g,0,si.var_id,si.var_ty); push_imp(g,si.var_id,true) }
  else:
   ct=g.sm.einfo[st.a].ty; emit_val(g,st.a,0)
   cslot=alloc_tmp(g,8,8); st64_fp(g,0,cslot)
-  _emit_truthy(g,ct); j_end=g.a.reserve(); emit_stmt_acts(g,sid)
+  _emit_truthy(g,ct); j_end=g.a.reserve(); push_loop(g); emit_stmt_acts(g,sid)
   _bind_cond(g,ct,si.var_id,si.var_ty,cslot); push_imp(g,si.var_id,true)
  reset_tmp(g,mc)
  g.loops[g.loops.len-1].cont_base=g.clean.len

@@ -1,0 +1,115 @@
+/// C11 loops. A transfer in a nested header still targets the enclosing body,
+/// even when the C condition or filter runs inside another physical loop.
+import ast.*; import cgen.*; import cval.*; import cbody.*
+
+struct Targets: base, keep, stop, step uint
+
+_enter(g *CGen) Targets:
+ outer = g.jumps
+ g.jumps = Targets{g.clean.len,g.clean.len,NO,NO}
+ outer
+
+jump(g *CGen, stop bool) uses alloc mem:
+ emit_cleanups(g, if stop: g.jumps.base else: g.jumps.keep)
+ id = if stop: g.jumps.stop else: g.jumps.step
+ if id == NO:
+  id = next_tmp(g)
+  if stop: g.jumps.stop = id else: g.jumps.step = id
+ w(g, "goto qql_"); wu(g, id); w(g, ";\n")
+
+_label(g *CGen, id uint):
+ if id != NO { w(g, "qql_"); wu(g, id); w(g, ":;\n") }
+
+_leave(g *CGen, outer Targets):
+ _label(g, g.jumps.stop)
+ g.jumps = outer
+
+_emit_invs(g *CGen, st Stmt):
+ if g.release || st.f == 0: return
+ for q..st.f:
+  m = g.eb.len; emit_expr(g, g.sm.ctx.ids[st.e + q])
+  w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(6);\n")
+
+emit_while(g *CGen, sid uint, st Stmt, si tys.StmtInfo) uses alloc mem:
+ w(g, "while(1){\n")
+ if !st.flag: _emit_invs(g, st)
+ ct = g.sm.einfo[st.a].ty
+ ctm = NO
+ if st.flag:
+  m = g.eb.len; emit_expr(g, st.a); ctm = next_tmp(g)
+  w(g, cty(g, ct)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, m); w(g, ";\nif(!(")
+  w_truthy_tm(g, ctm, ct); w(g, "))break;\n")
+ else:
+  m = g.eb.len; emit_truthy(g, st.a)
+  w(g, "if(!("); eb_flush(g, m); w(g, "))break;\n")
+ outer = _enter(g); w(g, "{\n")
+ if st.flag:
+  emit_stmt_acts(g, sid)
+  w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '=')
+  if g.sm.is_opt(ct) && g.sm.ty_size(si.var_ty) == 0 { w(g, "{0}") }
+  else { w_tm(g, ctm); if g.sm.is_opt(ct): w(g, ".v") }
+  w(g, ";\n"); push_imp(g, si.var_id, true)
+  if !g.release && st.f > 0:
+   _emit_invs(g, st)
+   g.jumps.keep=g.clean.len
+ for i..st.c: emit_stmt(g, g.sm.ctx.ids[st.b + i])
+ emit_cleanups(g,g.jumps.keep); g.clean.len=g.jumps.keep
+ _label(g, g.jumps.step)
+ if st.flag && !g.release && st.f > 0:
+  _emit_invs(g, st)
+  emit_cleanups(g, g.jumps.base); g.clean.len = g.jumps.base
+ w(g, "}\n}\n")
+ _leave(g, outer)
+
+_body(g *CGen, st Stmt, post bool):
+ if post: _emit_invs(g, st)
+ emit_block(g, st.c, st.d)
+ _label(g, g.jumps.step)
+ if post: _emit_invs(g, st)
+
+emit_range(g *CGen, st Stmt, si tys.StmtInfo) uses alloc mem:
+ // The upper bound can mutate a local read by the lower bound.
+ iv = si.var_id; lo_t = if st.flag: next_tmp(g) else: iv; et = next_tmp(g)
+ m = g.eb.len; emit_coerce(g, st.a, tys.T_U64)
+ w(g, "{uint64_t "); w_rvar(g, if st.flag: 2 else: 1, lo_t); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+ emit_coerce(g, st.b, tys.T_U64)
+ w(g, "uint64_t "); w_tm(g, et); wb(g, '='); eb_flush(g, m)
+ outer = _enter(g)
+ if st.flag:
+  nx_t = next_tmp(g); go_t = next_tmp(g)
+  w(g, ";if("); w_tm(g, lo_t); w(g, "<="); w_tm(g, et); w(g, "){uint64_t "); w_tm(g, nx_t); wb(g, '='); w_tm(g, lo_t)
+  w(g, ";bool "); w_tm(g, go_t); w(g, "=1;while("); w_tm(g, go_t); w(g, "){uint64_t "); w_lv(g, iv); wb(g, '='); w_tm(g, nx_t)
+  wb(g, ';'); w_tm(g, go_t); w(g, "=("); w_lv(g, iv); wb(g, '<'); w_tm(g, et); w(g, ");if("); w_tm(g, go_t); wb(g, ')'); w_tm(g, nx_t); wb(g, '='); w_lv(g, iv); w(g, "+1;\n")
+  _body(g, st, true)
+  w(g, "}}}\n")
+ else:
+  if !g.release && st.f > 0:
+   w(g, ";for(;;"); w_lv(g, iv); w(g, "++){\n"); _emit_invs(g, st); w(g, "if("); w_lv(g, iv); w(g, ">="); w_tm(g, et); w(g, ")break;\n")
+  else { w(g, ";for(;"); w_lv(g, iv); wb(g, '<'); w_tm(g, et); wb(g, ';'); w_lv(g, iv); w(g, "++){\n") }
+  _body(g, st, false); w(g, "}}\n")
+ _leave(g, outer)
+
+emit_iter(g *CGen, st Stmt, si tys.StmtInfo) uses alloc mem:
+ it_ty = g.sm.einfo[st.a].ty; m = g.eb.len; emit_expr(g, st.a); it_t = next_tmp(g)
+ idx_rk = if st.flag: 1 else: 2
+ idx_id = if st.flag: si.var2_id else: next_tmp(g)
+ ity = g.sm.tys[it_ty]; vbe = g.sm.vec_buf_elem(it_ty)
+ wb(g, '{'); w(g, cty(g, it_ty)); wb(g, ' '); w_tm(g, it_t); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+ pt_v = NO; ln_v = NO
+ if vbe != NO:
+  sep = if ity.kind == tys.K_PTR: "->qqm_" else: ".qqm_"
+  pt_v = next_tmp(g); ln_v = next_tmp(g)
+  w(g, cty(g, vbe)); w(g, " *"); w_tm(g, pt_v); wb(g, '='); w_tm(g, it_t); w(g, sep); w(g, "ptr;uint64_t "); w_tm(g, ln_v); wb(g, '='); w_tm(g, it_t); w(g, sep); w(g, "len;\n")
+ w(g, "uint64_t "); w_rvar(g, idx_rk, idx_id); w(g, "=0;for(;"); w_rvar(g, idx_rk, idx_id); wb(g, '<')
+ if vbe != NO: w_tm(g, ln_v)
+ elif ity.kind == tys.K_ARRAY { wu(g, ity.b); w(g, "ULL") }
+ else { w_tm(g, it_t); w(g, ".len") }
+ wb(g, ';'); w_rvar(g, idx_rk, idx_id); w(g, "++){\n")
+ w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '=')
+ if vbe != NO { w_tm(g, pt_v); wb(g, '[') } else { w_tm(g, it_t); w(g, if ity.kind == tys.K_ARRAY: ".d[" else: ".ptr[") }
+ w_rvar(g, idx_rk, idx_id); w(g, "];\n")
+ if st.b != NO { mf = g.eb.len; emit_expr(g, st.b); w(g, "if(!("); eb_flush(g, mf); w(g, "))continue;\n") }
+ outer = _enter(g)
+ _body(g, st, true)
+ w(g, "}}\n")
+ _leave(g, outer)

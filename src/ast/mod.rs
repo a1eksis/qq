@@ -58,7 +58,8 @@ pub enum ImportItems {
 
 #[derive(Debug, Clone)]
 pub struct ImportDecl {
-    /// Path segments or relative path without `.qq` (e.g. `"std/fs"` or `"util"`).
+    /// Module selected by the loader. Import paths need not have unique stems.
+    pub target: Option<usize>,
     pub path: String,
     /// Optional local alias (defaults to last path segment).
     pub alias: Option<String>,

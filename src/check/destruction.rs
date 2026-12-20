@@ -1,6 +1,7 @@
 //! Resolve cleanup over inline storage. Queries need no code or monomorphization.
 use super::collect::Checker;
 use super::fx::FxSet;
+use super::safety_sum::SafetySummaries;
 use super::safety_state::{SCtx, State, VarId, paths_overlap};
 use super::*;
 
@@ -222,6 +223,64 @@ impl Checker<'_> {
             ty, method: None, flag: false, exits: 0, trusted: true, ..src
         });
         Some(idx)
+    }
+
+    // Resolve the initializer in its original scope, before a declaration can shadow it.
+    pub(super) fn def_local(&self, arena: &Arena, key: (u32, u32), name: &str, init: Option<ExprId>, sum: &SafetySummaries, sc: &mut SCtx) -> VarId {
+        let root = match init.map(|e| arena.get_expr(e).0) {
+            Some(Expr::AddrOf(place)) if sum.is_owning_expr(&self.types, &self.expr_ty, *place) => self.projected_root(arena, *place, sc),
+            Some(Expr::AddrOf(place)) => self.descriptor_local(*place, sc),
+            _ => None,
+        };
+        let v = sc.def_var(key, name);
+        if let Some(root) = root { sc.auto.pointees.insert(v, root); }
+        v
+    }
+
+    // Only fresh address bindings can prove the pointee. Rebinding a pointer
+    // or taking its address retires the proof, even on a conditional path.
+    fn projected_root(&self, arena: &Arena, mut id: ExprId, sc: &SCtx) -> Option<VarId> {
+        loop {
+            if let Some(ExprRes::Local(n)) = self.expr_res.get(&id) { return sc.lookup(n); }
+            let base = match arena.get_expr(id).0 {
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) => *base,
+                _ => return None,
+            };
+            let ty = self.expr_ty[base.0 as usize];
+            if ty == super::fx::NO_TY { return None; }
+            let inline = |t| matches!(*self.types.get(t), Ty::Struct(s)
+                if !self.types.structs[s.0 as usize].packed && !self.explicit_close(t));
+            if let Ty::Ptr { inner, .. } = *self.types.get(ty) {
+                if sc.in_trust || !sc.loops.is_empty() || sc.defer_base != 0 { return None; }
+                if !matches!(arena.get_expr(id).0, Expr::Deref(_)) && !inline(inner) { return None; }
+                let ExprRes::Local(n) = self.expr_res.get(&base)? else { return None };
+                return sc.auto.pointees.get(&sc.lookup(n)?).copied();
+            }
+            if !matches!(self.types.get(ty), Ty::Array { .. }) && !inline(ty) { return None; }
+            id = base;
+        }
+    }
+
+    // Keep direct fields on their existing per-field flags. Deeper writes can
+    // close only fully initialized inline storage with a definitely live owner.
+    pub(super) fn replacement_slot(&mut self, arena: &Arena, sid: StmtId, target: ExprId, sc: &SCtx, st: &State, reinit: bool) -> Option<(VarId, usize)> {
+        use super::implicit::{Binding, LIVE, Owner};
+        if let Expr::Field { base, name } = arena.get_expr(target).0
+            && let Some(ExprRes::Local(n)) = self.expr_res.get(base)
+            && let Some(v) = sc.lookup(n) && let Some(&parent) = sc.auto.ids.get(&v)
+        {
+            return Some((v, self.field_slot(parent, name)?));
+        }
+        let v = self.projected_root(arena, target, sc)?;
+        let src = self.drops.implicit.owners[*sc.auto.ids.get(&v)?];
+        if !src.armed || reinit || st.live.get(&v) != Some(&LIVE)
+            || st.closed_paths.keys().any(|(root, _)| *root == v) { return None; }
+        let plan = &mut self.drops.implicit;
+        if let Some(&(idx, _)) = plan.writes.get(&Binding::Local(sid, 0)) { return Some((v, idx)); }
+        let idx = plan.owners.len();
+        let ty = self.expr_ty[target.0 as usize];
+        plan.owners.push(Owner { ty, method: None, flag: false, exits: 0, trusted: true, ..src });
+        Some((v, idx))
     }
 
     // A move can occur without a generated helper. Follow inline storage in the type.

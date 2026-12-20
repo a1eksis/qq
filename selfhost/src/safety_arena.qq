@@ -235,23 +235,35 @@ has_ext_mut_ptr(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
 has_ext_mut_ptr0(sm *Sema, ty uint) bool uses alloc:
  seen = vec.new<uint>(); r = has_ext_mut_ptr(sm, ty, &seen); seen.close(); r
 
-is_const_recv(sm *Sema, id uint) bool:
+cap_vid(sc *SCtx, ci uint) uint:
+ if sc.fid == NO: return NO
+ cn = sc.sm.fns[sc.fid].cap_n
+ if ci < cn && sc.nloc >= cn: sc.nloc - cn + ci else: NO
+
+is_cap_vid(sc *SCtx, vid uint) bool:
+ if sc.fid == NO: return false
+ cn = sc.sm.fns[sc.fid].cap_n
+ cn > 0 && vid < sc.nloc && vid >= sc.nloc - cn
+
+is_const_recv(sc *SCtx, id uint) bool:
+ sm = sc.sm
  if id == NO || id >= sm.einfo.len: return false
  if sm.einfo[id].is_const_arr: return true
  cur = id; d = 0
  while cur != NO && cur < sm.einfo.len && d < 32:
-  t = sm.einfo[cur].ty
+  ei = &sm.einfo[cur]; t = ei.ty
   if t != NO && (sm.is_const_ptr(t) || sm.tys[t].kind == K_STR): return true
-  if sm.einfo[cur].rk == RK_CONST_ARR: return true
+  if ei.rk == RK_CONST_ARR: return true
+  if ei.rk == RK_WITH_FIELD: return ei.r1 < sc.with_has.len && (sc.with_has[ei.r1] & 2) != 0
   ex = sm.ctx.exprs[cur]; k = ex.kind
   if (k == EK_FIELD || k == EK_INDEX) && sm.einfo[ex.a].ty != NO: cur = ex.a
-  elif k == EK_DEREF: cur = ex.a
+  elif k == EK_DEREF || k == EK_TRY || k == EK_SLICE: cur = ex.a
   else: return false
   d++
  false
 
 check_const_method_call(sc *SCtx, id, recv, fid, fi, ln, col uint, is_close bool) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem || !is_const_recv(sc.sm, recv): return
+ if sc.in_trust || sc.fn_has_mem || !is_const_recv(sc, recv): return
  muts = is_close || sc.sum.mut_self[fid] != 0 || sc.sum.mutates_slot(fid, 0) || sc.sum.closes_slot(fid, 0) || sc.sum.stores_to_global(fid, 0)
  if !muts && sc.sum.stores.has(fid) { for d in 1..sc.sum.stores.spans[fid].n { if sc.sum.stores_into(fid, d, 0) { muts = true; break } } }
  if muts && set_has_add(&sc.seen_e114, id):
@@ -283,8 +295,8 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
    safety.close_target(sc, id, av0, fi, ln, col, st, "close")
   elif aty != NO && contains_mut_ptr0(sm, aty):
    invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av, fi, ln, col)
-  if any_esc && aty != NO && sm.tys[aty].kind == K_PTR && !sm.tys[aty].flag:
-   safety_borrow.taint_escape_target(sc, st, av, fi, ln, col)
+  if any_esc && aty != NO && safety_index.can_receive_escape(sm, aty):
+   safety_index.taint_escape_arg(sc, st, av0, fi, ln, col)
   if _ae_bit(am, aes, ai) && (pi >= 63 || (gm & (1 << (pi + 1))) != 0):
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into interface method storing it in a global")
   if rvid != NO && om + ai < sc.c_obn.len: safety_expr.add_flat_own(sc, st, rvid, om + ai)
@@ -308,8 +320,8 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, st *State) bool uses al
    safety.close_target(sc, id, av0, fi, ln, col, st, "close")
   elif aty != NO && contains_mut_ptr0(sm, aty):
    invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av, fi, ln, col)
-  if any_esc && aty != NO && sm.tys[aty].kind == K_PTR && !sm.tys[aty].flag:
-   safety_borrow.taint_escape_target(sc, st, av, fi, ln, col)
+  if any_esc && aty != NO && safety_index.can_receive_escape(sm, aty):
+   safety_index.taint_escape_arg(sc, st, av0, fi, ln, col)
   if _ae_bit(am, aes, ai) && is_escape_expr_ty(sm, av0) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
  (any_esc || m.resc) && is_escape_expr_ty(sm, id)

@@ -36,7 +36,17 @@ Archive.close() uses alloc { names.close(); entries.close(); data="" }
 
 entry_name(a *Archive,i uint) str: a.entry_name(i)
 entry_data(a *Archive,i uint) str: a.entry_data(i)
-is_safe_rel_path(p str) bool: path.is_safe_rel(p)
+_has_inner_dot(p str) bool:
+ n=p.len; while n>0&&p[n-1]=='/': n--
+ i=if n>=2&&p[0]=='.'&&p[1]=='/': 2 else: 0
+ if i>=n: return true
+ while i<n:
+  s=i; while i<n&&p[i]!='/': i++
+  if i-s==1&&s<n&&p[s]=='.': return true
+  if i<n: i++
+ false
+
+is_safe_rel_path(p str) bool: path.is_safe_rel(p)&&!_has_inner_dot(p)
 
 _cstr_len(f str) uint: str.index_of_byte(f,0) ?? f.len
 
@@ -138,10 +148,7 @@ _parse_into(s str,max_entries uint,max_total uint,names *str.Buf,entries *vec.Ve
    acc+=(w0&mask)+(w1&mask)+(w2&mask)+(w3&mask)
    acc+=((w0>>8)&mask)+((w1>>8)&mask)+((w2>>8)&mask)+((w3>>8)&mask)
    k+=32
-  if acc==0:
-   zeros++; pos+=512
-   if zeros==2: return if pax_path.len>0: _EBAD else: _OK
-   continue
+  if acc==0 { zeros++; pos+=512; continue }
   if zeros>0: return _EBAD
   wcw=(h[148] as uint)|((h[149] as uint)<<8)|((h[150] as uint)<<16)|((h[151] as uint)<<24)|((h[152] as uint)<<32)|((h[153] as uint)<<40)|((h[154] as uint)<<48)|((h[155] as uint)<<56)
   t6=(wcw>>48)&0xff; t7=wcw>>56
@@ -192,7 +199,7 @@ _parse_into(s str,max_entries uint,max_total uint,names *str.Buf,entries *vec.Ve
     _parse_prefix_entry(h,_cstr_len(h[..100]),is_dir,mode,size,data_off,max_entries,max_total,&seen,&total,names,entries)
    if rc!=_OK: return rc
   pos=next_pos
- _EBAD
+ if zeros>=2&&pax_path.len==0: _OK else: _EBAD
 
 /// Parses a POSIX ustar tar archive from `s` (borrowed zero-copy) with strict limits.
 parse_str(s str,max_entries uint,max_total uint) Archive!badtar|unsafe|limit uses alloc:
@@ -475,6 +482,10 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  // Signed checksum spoof (-128 instead of +128 -> -256 delta) must be rejected.
  ssum int=0; for i in 148..156 { b0[i]=' ' }; for i..512 { v=b0[i]; ssum+=if v>=128: (v as int)-256 else: v as int }
  _=_put_oct(b0[..],148,7,ssum as uint); b0[155]=' '; assert(_tar_err(b0.as_str(),8,1024)==_EBAD)
- // Single 512B zero block followed by non-zero header must be rejected.
+ // Single 512B zero block followed by non-zero header, post-EOF smuggling, and inner `.` segments must be rejected.
  b0.clear(); _push_zeros(&b0,512); _raw_tar(&b0,"a.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
  assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"a.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024); _raw_tar(&b0,"smug.txt","",'0',0o644,"x")
+ assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"a/./b.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
+ assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE&&!is_safe_rel_path("a/./b")&&!is_safe_rel_path("dir/.")&&!is_safe_rel_path("././a"))

@@ -54,6 +54,7 @@ pub(super) struct Locals {
     pub caller: Option<FnId>,
     pub bindings: Vec<Cleanup>,
     pub ids: FxMap<VarId, usize>,
+    pub pointees: FxMap<VarId, VarId>,
     pub conditional: bool,
     pub arm: Option<Arm>,
     argument: Option<ExprId>,
@@ -295,6 +296,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn bind_condition(&mut self, arena: &Arena, id: ExprId, name: &str, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> VarId {
+        self.check_const_value(arena, id, None, sum, sc);
         let ty = self.expr_ty[id.0 as usize];
         // Resolve the source before shadowing it in "if x=x".
         let var = sc.intern_vid((4, id.0), name);
@@ -317,16 +319,13 @@ impl Checker<'_> {
     // The parent remains armed. A field needs its own effect edge even when
     // the caller returns the whole record and never closes its other fields.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn replace_field(&mut self, arena: &Arena, sid: StmtId, target: ExprId, base: ExprId, reinit: bool,
+    pub(super) fn replace_field(&mut self, arena: &Arena, sid: StmtId, target: ExprId, reinit: bool,
                                 own: &OwnerPair, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
-        let Some(ExprRes::Local(n)) = self.expr_res.get(&base) else { return };
-        let Some(v) = sc.lookup(n) else { return };
-        let Some(&parent) = sc.auto.ids.get(&v) else { return };
-        let Expr::Field { name, .. } = arena.get_expr(target).0 else { return };
-        let Some(idx) = self.field_slot(parent, name) else { return };
+        let Some((v, idx)) = self.replacement_slot(arena, sid, target, sc, st, reinit) else { return };
         let ty = self.expr_ty[target.0 as usize];
         let span = arena.get_stmt(sid).1;
         let bits = if !reinit { LIVE } else {
+            let Expr::Field { name, .. } = arena.get_expr(target).0 else { return };
             let field = format!(".{name}");
             let mut bits = 0;
             for ((root, path), &maybe) in &st.closed_paths {
@@ -378,6 +377,7 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn drop_local(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries,
                              v: VarId, replace: Option<Binding>) {
+        if replace.is_some() && !sc.auto.pointees.is_empty() { sc.auto.pointees.remove(&v); }
         let Some(bits) = st.live.remove(&v) else { return };
         let idx = sc.auto.ids[&v];
         let plans = &mut self.drops.implicit;

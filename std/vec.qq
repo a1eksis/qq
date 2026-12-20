@@ -35,7 +35,11 @@ Vec<T>.pop() ?T { if len==0: return none; len--; trust { load(ptr+len*T.size) } 
 Vec<T>.last() ?T { if len==0: return none; trust { *(ptr+(len-1)*T.size) } }
 Vec<T>.at(i uint) ?const *T: if i<len: &self[i] else: none
 Vec<T>.get(i uint) T { assert(i<len); trust { *(ptr+i*T.size) } }
-Vec<T>.set(i uint,val T) { assert(i<len); if T.has_close: drop_val(trust { ptr+i*T.size }); trust { *(ptr+i*T.size)=val } }
+Vec<T>._drop_at(i uint):
+ if T.size==0 { z uint=0; drop_val(trust { (&z) as *T }) }
+ else: drop_val(trust { ptr+i*T.size })
+
+Vec<T>.set(i uint,val T) { assert(i<len); if T.has_close: _drop_at(i); trust { *(ptr+i*T.size)=val } }
 
 Vec<T>.swap_remove(i uint) T:
  assert(i<len); len--
@@ -51,7 +55,7 @@ Vec<T>.is_empty() bool: len==0
 
 Vec<T>.truncate(n uint):
  if n>=len: return
- if T.has_close: for i in n..len: drop_val(trust { ptr+i*T.size })
+ if T.has_close: for i in n..len: _drop_at(i)
  len=n
 
 Vec<T>.clear(): truncate(0)
@@ -71,33 +75,35 @@ Vec<T>.extend_slice(s []T) uses alloc:
   len+=n
 
 Vec<T>.close() uses alloc:
- if (ptr as uint)!=0:
-  if T.has_close: for i..len: drop_val(trust { ptr+i*T.size })
-  trust { free(ptr as *byte); ptr=0 as *T }
+ if T.has_close: for i..len: _drop_at(i)
+ trust { if (ptr as uint)!=0&&T.size>0: free(ptr as *byte); ptr=0 as *T }
  len=0; cap=0
 
 Vec<T>.find_by(pred Fn(const *T) bool) ?uint:
- for i..len: if pred(trust { (ptr+i*T.size) as const *T }): return i
+ z uint=0
+ for i..len: if pred(trust { ((if T.size==0: (&z) as *T else: ptr)+i*T.size) as const *T }): return i
  none
 
 Vec<T>.any(pred Fn(const *T) bool) bool: if _=find_by(pred): true else: false
 
 Vec<T>.all(pred Fn(const *T) bool) bool:
- for i..len: if !pred(trust { (ptr+i*T.size) as const *T }): return false
+ z uint=0
+ for i..len: if !pred(trust { ((if T.size==0: (&z) as *T else: ptr)+i*T.size) as const *T }): return false
  true
 
 /// Keeps elements matching `pred(&elem)` in order; drops removed owners.
 Vec<T>.retain(pred Fn(const *T) bool):
- w=0; p=ptr
- while w<len&&pred(trust { (p+w*T.size) as const *T }): w++
+ z uint=0; w=0
+ while w<len&&pred(trust { ((if T.size==0: (&z) as *T else: ptr)+w*T.size) as const *T }): w++
  if w==len: return
- if T.has_close: drop_val(trust { p+w*T.size })
+ if T.has_close: _drop_at(w)
  for r in w+1..len:
-  pr=trust { p+r*T.size }
+  pr=trust { (if T.size==0: (&z) as *T else: ptr)+r*T.size }
   if !pred(pr as const *T):
-   if T.has_close: drop_val(pr)
+   if T.has_close: _drop_at(r)
    continue
-  trust { memcpy(p+w*T.size,pr,T.size) }; w++
+  if T.size>0: trust { memcpy(ptr+w*T.size,pr,T.size) }
+  w++
  len=w
 
 Vec<T>._swap(i,j uint):
@@ -154,15 +160,15 @@ Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
      nl-=m; nr-=m; sl+=m; sr+=m
      if nl==0: l+=32
      if nr==0: r-=32
-    i=l-1; j=r
-    while true:
-     i++; while cmp(p+i*T.size,piv)<0: i++
-     j--; while cmp(p+j*T.size,piv)>0: j--
+    i=l; j=r
+    while i<j:
+     while i<j&&cmp(p+i*T.size,piv)<0: i++
+     while j>i&&cmp(p+(j-1)*T.size,piv)>0: j--
      if i>=j: break
-     _swap(i,j)
-    _swap(lo,j)
-    if j-lo<hi-j-1 { slo.ptr[sp]=j+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep; sp++; hi=j }
-    else { slo.ptr[sp]=lo; shi.ptr[sp]=j; sdep.ptr[sp]=dep; sp++; lo=j+1 }
+     j--; _swap(i,j); i++
+    k=i-1; _swap(lo,k)
+    if k-lo<hi-k-1 { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep; sp++; hi=k }
+    else { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep; sp++; lo=k+1 }
   for i in 1..len:
    if cmp(p+(i-1)*T.size,p+i*T.size)<=0: continue
    j=i
@@ -250,3 +256,9 @@ test "Vec ZST, extend_slice self-aliasing, and adversarial sort":
  op=with_cap<uint>(256); for i..128 { op.push(i) }; for i..128 { op.push(127-i) }
  op.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)
  for i..256: assert(op[i]==(i>>1))
+ // Non-SWO comparators must terminate in-bounds and preserve all elements.
+ ns1=with_cap<uint>(96); ns2=with_cap<uint>(96)
+ for i..96 { ns1.push(i+1); ns2.push(i+1) }
+ ns1.sort_by(|_a,_b| -1); ns2.sort_by(|_a,_b| 1)
+ s1=0; s2=0; for i..96 { s1+=ns1[i]; s2+=ns2[i] }
+ assert(s1==4656&&s2==4656)

@@ -404,7 +404,7 @@ fn standard_library_value_types() {
     let dir = TempDir::with_resources();
     dir.write("std/crypto.qq", "struct Sha256: n uint\n");
     dir.write("std/json.qq", "struct Parser: src str, pos uint\n");
-    dir.write("std/time.qq", "struct Dur: ns uint\n");
+    dir.write("std/time.qq", "struct Dur: ns uint\nstruct DateTime: off_sec int\n");
     dir.write("std/http.qq", "struct Header: name_off, name_len uint\n");
     dir.write("std/h2.qq", "struct H2Conn: fd int\nstruct Setting: id, val uint\n");
 
@@ -418,5 +418,5 @@ fn standard_library_value_types() {
     ] {
         dir.rejects(name, src, "E105");
     }
-    dir.accepts("pod_ok", "import std/time\nimport std/http\nimport std/h2\nf() uint:\n d = time.Dur{ns=5}\n d.ns = 6\n h = http.Header{name_off=1 name_len=2}\n s = h2.Setting{id=3 val=4}\n d.ns + h.name_off + s.val\n");
+    dir.accepts("pod_ok", "import std/time\nimport std/http\nimport std/h2\nf() uint:\n d = time.Dur{ns=5}\n d.ns = 6\n t = time.DateTime{}\n t.off_sec = -3600\n h = http.Header{name_off=1 name_len=2}\n s = h2.Setting{id=3 val=4}\n d.ns + h.name_off + s.val\n");
 }

@@ -59,20 +59,31 @@ _emit_call(g *CGen, eid uint, ex ast.Expr):
  g.aoff.len = ab; g.alen.len = ab; g.eb.len = eb_m
  if rtm != ast.NO: ew_tm(g, rtm)
 
-_eval_ord(g *CGen, ex ast.Expr, ei ExprInfo, par_s uint, flat bool) uint:
- ab = g.aoff.len
+// Capture a deferred C expression before a later operand can change its value.
+_save(g *CGen, m uint, ty str, ptr bool=false):
+ tm = next_tmp(g)
+ w(g, ty); w(g, if ptr: " *" else: " "); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+ ew_tm(g, tm)
+
+_arg_effect(g *CGen, arg uint) bool:
+ av = g.sm.ctx.cargs[arg].val
+ g.sm.ctx.exprs[av].kind > ast.EK_NONE && !is_pure_expr(g, av)
+
+_last_effect(g *CGen, ex ast.Expr) uint:
  end = ex.ival
- if end > 1:
-  while end > 0 && is_pure_expr(g, g.sm.ctx.cargs[ex.d + end - 1].val): end--
+ while end > 0 && !_arg_effect(g, ex.d + end - 1): end--
+ end
+
+_eval_ord(g *CGen, ex ast.Expr, ei ExprInfo, par_s uint, flat bool, last uint=ast.NO) uint:
+ ab = g.aoff.len
+ end = if last != ast.NO: last elif ex.ival > 1: _last_effect(g, ex) else: 0
  for ai..ex.ival:
   pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai)
   pt = if flat: g.sm.tids[par_s + pi] else: g.sm.fparams[par_s + pi].ty
   av = g.sm.ctx.cargs[ex.d + ai].val
   m = g.eb.len; cval.emit_coerce(g, av, pt)
   if ai < end && ai + 1 < ex.ival && g.sm.ctx.exprs[av].kind > ast.EK_NONE:
-   tm = next_tmp(g)
-   w(g, cgen.cty(g, pt)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
-   ew_tm(g, tm)
+   _save(g, m, cgen.cty(g, pt))
   g.aoff.push(m); g.alen.push(g.eb.len - m)
  ab
 
@@ -104,20 +115,24 @@ _emit_iface_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
 
 _emit_fn_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
  fid = ci.r1; f = g.sm.fns[fid]
- eb_m = g.eb.len; rp_n = 0
+ eb_m = g.eb.len; rp_n = 0; last = ast.NO
  if ci.rk == RK_METHOD:
   if ci.r2 != 0 { ew(g, "qqv_self") }
   else:
    base = g.sm.ctx.exprs[ex.a].a; bt = g.sm.einfo[base].ty
    rt_ = g.sm.recv_ty(f.recv); rt_s = cgen.cty(g, rt_)
-   if g.sm.is_ptr(bt) { ewb(g, '('); ew(g, rt_s); ew(g, "*)("); cval.emit_expr(g, base); ewb(g, ')') }
-   elif is_addr(g, base) { ew(g, "(&("); cval.emit_lval(g, base); ew(g, "))") }
+   ptr = g.sm.is_ptr(bt); addr = ptr || is_addr(g, base)
+   if ptr { ewb(g, '('); ew(g, rt_s); ew(g, "*)("); cval.emit_expr(g, base); ewb(g, ')') }
+   elif addr { ew(g, "(&("); cval.emit_lval(g, base); ew(g, "))") }
    else:
     cval.emit_expr(g, base); rtm = next_tmp(g)
     w(g, rt_s); wb(g, ' '); w_tm(g, rtm); wb(g, '='); eb_flush(g, eb_m); w(g, ";\n")
     ewb(g, '&'); ew_tm(g, rtm)
+   if addr && ex.ival > 0 && (ptr || g.sm.ctx.exprs[base].kind != ast.EK_IDENT):
+    last = _last_effect(g, ex)
+    if last > 0: _save(g, eb_m, rt_s, true)
   rp_n = g.eb.len - eb_m
- ab = _eval_ord(g, ex, ei, f.par_s, false)
+ ab = _eval_ord(g, ex, ei, f.par_s, false, last)
  tm = ast.NO
  if f.fallible { tm = next_tmp(g); w_retty(g, f.fallible, f.ret); wb(g, ' '); w_tm(g, tm); wb(g, '=') }
  elif f.ret != T_VOID { tm = next_tmp(g); w(g, cgen.cty(g, f.ret)); wb(g, ' '); w_tm(g, tm); wb(g, '=') }
@@ -136,7 +151,12 @@ _eb_call1(g *CGen, pre str, ex ast.Expr, t0 uint, suf str):
  ew(g, pre); _a_eb(g, ex, 0, t0); ew(g, suf)
 
 _eb_call2(g *CGen, pre str, ex ast.Expr, t0 uint, mid str, t1 uint, suf str):
- ew(g, pre); _a_eb(g, ex, 0, t0); ew(g, mid); _a_eb(g, ex, 1, t1); ew(g, suf)
+ ew(g, pre); m = g.eb.len; _a_eb(g, ex, 0, t0)
+ if ex.ival >= 2 && _arg_effect(g, ex.d + 1):
+  av = g.sm.ctx.cargs[ex.d].val
+  if g.sm.ctx.exprs[av].kind > ast.EK_NONE:
+   _save(g, m, cgen.cty(g, if t0 == ast.NO: g.sm.einfo[av].ty else: t0))
+ ew(g, mid); _a_eb(g, ex, 1, t1); ew(g, suf)
 
 _emit_bi(g *CGen, ex ast.Expr, rty, bid, cty_ uint):
  if bid == BI_CAST:
@@ -246,12 +266,7 @@ _emit_bi(g *CGen, ex ast.Expr, rty, bid, cty_ uint):
  if bid == BI_SHA256_BLOCK:
   m0 = g.eb.len; _a_eb(g, ex, 0, ast.NO); n0 = g.eb.len - m0; m1 = g.eb.len; _a_eb(g, ex, 1, ast.NO); n1 = g.eb.len - m1
   w(g, "qq_sha256_block((void*)("); eb_span_w(g, m0, n0); w(g, "),(const void*)("); eb_span_w(g, m1, n1); w(g, "));\n"); g.eb.len = m0; return
- if bid == BI_UMULH:
-  if ex.ival >= 2 && !is_pure_expr(g, g.sm.ctx.cargs[ex.d + 1].val):
-   m = g.eb.len; _a_eb(g, ex, 0, T_U64); t0 = next_tmp(g)
-   w(g, "uint64_t "); w_tm(g, t0); wb(g, '='); eb_flush(g, m); w(g, ";\n")
-   ew(g, "qq_umulh("); ew_tm(g, t0); ewb(g, ','); _a_eb(g, ex, 1, T_U64); ewb(g, ')'); return
-  _eb_call2(g, "qq_umulh(", ex, T_U64, ",", T_U64, ")"); return
+ if bid == BI_UMULH { _eb_call2(g, "qq_umulh(", ex, T_U64, ",", T_U64, ")"); return }
  if bid == BI_DROP_VAL:
   m = g.eb.len; _a_eb(g, ex, 0, ast.NO)
   if cty_ != ast.NO { w(g, "qqf_"); wu(g, cty_); wb(g, '('); eb_flush(g, m); w(g, ");\n") }

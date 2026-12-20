@@ -2,6 +2,12 @@
 import ast.*; import tys.*
 struct Span: start,n uint
 struct Table: spans Vec<Span>, rows Vec<uint>
+struct CapFlow: start,n,addr_caps,glob_src,param_src uint
+struct CapFlows: idx Vec<uint>, meta Vec<CapFlow>, wb,wa,ib,ia Vec<uint>
+
+cap_flows_new() CapFlows uses alloc: CapFlows{idx=vec.new<uint>() meta=vec.new<CapFlow>() wb=vec.new<uint>() wa=vec.new<uint>() ib=vec.new<uint>() ia=vec.new<uint>()}
+CapFlows.close() uses alloc { idx.close(); meta.close(); wb.close(); wa.close(); ib.close(); ia.close() }
+cap_bit(ci uint) uint: 1 << (if ci < 62: ci else: 62)
 
 new(n uint) Table uses alloc:
  v=vec.with_cap<Span>(n)
@@ -153,7 +159,11 @@ is_global_flow(fl *safety_sum.FlowCtx, eid uint) bool:
  while id != NO && id < ctx.exprs.len && d < 32:
   ei = &sm.einfo[id]; rk = ei.rk
   if rk == RK_GLOBAL: return true
-  if rk == RK_CAPTURE: return if fl.in_lambda: ei.r1 < fl.cap_glob.len && fl.cap_glob[ei.r1] != 0 else: true
+  if rk == RK_CAPTURE:
+   if !fl.in_lambda: return true
+   ci = ei.r1; ck = fl.env_b.len + ci
+   if fl.loop_depth > 0 && ck < fl.read_stamp.len: fl.read_stamp[ck] = fl.stamp
+   return ci < fl.cap_glob.len && fl.cap_glob[ci] != 0
   if rk == RK_LOCAL || rk == RK_WITH_FIELD:
    r1 = ei.r1
    if fl.loop_depth > 0 && r1 < fl.read_stamp.len: fl.read_stamp[r1] = fl.stamp
@@ -202,6 +212,7 @@ _flow_place_locals(fl *safety_sum.FlowCtx, eid uint, out *Vec<uint>) uses alloc:
  while id != NO && id < ctx.exprs.len && d < 32:
   ei = &sm.einfo[id]
   if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD { safety_util.push_u_uniq(out, ei.r1); return }
+  if ei.rk == RK_CAPTURE && fl.in_lambda { safety_util.push_u_uniq(out, fl.env_b.len + ei.r1); return }
   ex = &ctx.exprs[id]; k = ex.kind
   if k == EK_FIELD && sm.is_ptr(sm.einfo[ex.a].ty) { collect_flow_refs(fl, ex.a, out, 0); return }
   if k == EK_DEREF { collect_flow_refs(fl, ex.a, out, 0); return }
@@ -220,8 +231,8 @@ collect_flow_refs(fl *safety_sum.FlowCtx, id uint, out *Vec<uint>, d uint) uses 
  if k == EK_ADDROF { _flow_place_locals(fl, ex.a, out); return }
  if k == EK_IDENT:
   ei = &sm.einfo[id]
-  if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD:
-   key = ei.r1
+  if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD || (ei.rk == RK_CAPTURE && fl.in_lambda):
+   key = if ei.rk == RK_CAPTURE: fl.env_b.len + ei.r1 else: ei.r1
    if fl.loop_depth > 0 && key < fl.read_stamp.len: fl.read_stamp[key] = fl.stamp
    for i..fl.pts_s.len { if fl.pts_s[i] == key: safety_util.push_u_uniq(out, fl.pts_d[i]) }
    if ei.ty != NO && sm.tys[ei.ty].kind == K_ARRAY: safety_util.push_u_uniq(out, key)
@@ -279,11 +290,13 @@ flow_store_targets(fl *safety_sum.FlowCtx, target uint, out *Vec<uint>) uses all
  if steps.len == 0:
   ei = &sm.einfo[cur]
   if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD: safety_util.push_u_uniq(out, ei.r1)
+  elif ei.rk == RK_CAPTURE && fl.in_lambda: safety_util.push_u_uniq(out, fl.env_b.len + ei.r1)
   return
  steps.reverse()
  use cur_lids = vec.new<uint>(); si = 0
  ei = &sm.einfo[cur]
  if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD: cur_lids.push(ei.r1)
+ elif ei.rk == RK_CAPTURE && fl.in_lambda: cur_lids.push(fl.env_b.len + ei.r1)
  else { collect_flow_refs(fl, cur, &cur_lids, 0); si = 1 }
  for _ in si..steps.len:
   use next = vec.new<uint>()
@@ -293,16 +306,37 @@ flow_store_targets(fl *safety_sum.FlowCtx, target uint, out *Vec<uint>) uses all
   cur_lids.clear(); for x in next: cur_lids.push(x)
  for x in cur_lids: safety_util.push_u_uniq(out, x)
 
+_upd_target(fl *safety_sum.FlowCtx, t, vb, va uint, is_g bool) uses alloc:
+ if t < fl.env_b.len:
+  if vb != 0 || va != 0 { safety_sum.add_env(fl, t, vb, va); if t < fl.glob_loc.len && fl.glob_loc[t] != 0: fl.glob |= vb | va }
+  if is_g: _set_glob_loc(fl, t)
+ elif fl.in_lambda:
+  ci = t - fl.env_b.len
+  if ci < fl.cap_b.len && (vb != 0 || va != 0):
+   nb = fl.cap_b[ci] | vb; na = fl.cap_a[ci] | va
+   if nb != fl.cap_b[ci] || na != fl.cap_a[ci]:
+    fl.cap_b[ci] = nb; fl.cap_a[ci] = na
+    if fl.loop_depth > 0 && t < fl.read_stamp.len && fl.read_stamp[t] > fl.max_chg_read: fl.max_chg_read = fl.read_stamp[t]
+   if ci < fl.cap_wb.len { fl.cap_wb[ci] |= vb; fl.cap_wa[ci] |= va }
+   if ci < fl.cap_glob.len && fl.cap_glob[ci] != 0: fl.glob |= vb | va
+  if is_g && ci < fl.cap_glob.len && fl.cap_glob[ci] == 0:
+   fl.cap_glob[ci] = 1
+   if fl.loop_depth > 0 && t < fl.read_stamp.len && fl.read_stamp[t] > fl.max_chg_read: fl.max_chg_read = fl.read_stamp[t]
+
+assign_cap_flow(fl *safety_sum.FlowCtx, ci, val, vb, va uint) uses alloc:
+ sm = fl.sm; vt = sm.einfo[val].ty; ev = vt < sm.ty_flags.len && (sm.ty_flags[vt] & 1) != 0
+ evb = if ev: vb else: 0; eva = if ev: va else: 0; key = fl.env_b.len + ci
+ _upd_target(fl, key, evb, eva, is_global_flow(fl, val))
+ if (evb != 0 || eva != 0) && ci < fl.cap_dir.len { dm = safety_sum.direct_mask(fl, val); if dm != 0: fl.cap_dir[ci] |= dm }
+ track_flow_bind(fl, key, val)
+
 propagate_indirect_flow(fl *safety_sum.FlowCtx, target, val, vb, va uint) uses alloc:
  use tgts = vec.new<uint>(); flow_store_targets(fl, target, &tgts)
  if tgts.len == 0: return
  use refs = vec.new<uint>(); collect_flow_refs(fl, val, &refs, 0)
  is_g = is_global_flow(fl, val)
  for t in tgts:
-  if vb != 0 || va != 0:
-   safety_sum.add_env(fl, t, vb, va)
-   if t < fl.glob_loc.len && fl.glob_loc[t] != 0: fl.glob |= vb | va
-  if is_g: _set_glob_loc(fl, t)
+  _upd_target(fl, t, vb, va, is_g)
   for r in refs: _add_pts(fl, t, r)
 
 propagate_call_store_flow(fl *safety_sum.FlowCtx, dst_expr, vb, va uint) uses alloc:
@@ -310,37 +344,74 @@ propagate_call_store_flow(fl *safety_sum.FlowCtx, dst_expr, vb, va uint) uses al
  sm = fl.sm; dt = sm.einfo[dst_expr].ty; use tgts = vec.new<uint>()
  if dt != NO && (sm.tys[dt].kind in K_PTR, K_SLICE, K_BYTES): collect_flow_refs(fl, dst_expr, &tgts, 0)
  else: _flow_place_locals(fl, dst_expr, &tgts)
- for t in tgts:
-  safety_sum.add_env(fl, t, vb, va)
-  if t < fl.glob_loc.len && fl.glob_loc[t] != 0: fl.glob |= vb | va
+ for t in tgts: _upd_target(fl, t, vb, va, false)
 
 lambda_flow(fl *safety_sum.FlowCtx, id, bs, bn uint) uint uses alloc:
  sm = fl.sm; ei = &sm.einfo[id]; fid = ei.r1; cs = ei.r3; cn = ei.r4
  nl = if fid < sm.fns.len: sm.fns[fid].nlocals else: 0
  sub = safety_sum.FlowCtx{=sm sum=fl.sum any_m=fl.any_m in_lambda=true has_dir=true all_params=fl.all_params mut_slots=fl.mut_slots record_vec=fl.record_vec has_alloc=fl.has_alloc in_arena_trust=fl.in_arena_trust}
  safety_arena.zero_uvec(&sub.env_b, nl); safety_arena.zero_uvec(&sub.env_a, nl)
- safety_arena.zero_uvec(&sub.direct, nl); safety_arena.zero_uvec(&sub.read_stamp, nl)
- safety_arena.zero_bvec(&sub.glob_loc, nl)
+ safety_arena.zero_uvec(&sub.direct, nl); safety_arena.zero_uvec(&sub.read_stamp, nl + cn)
+ safety_arena.zero_bvec(&sub.glob_loc, nl); safety_arena.zero_uvec(&sub.cap_wb, cn); safety_arena.zero_uvec(&sub.cap_wa, cn)
  for ci..cn:
   cp = sm.caps[cs + ci]
   if cp.outer_cap != NO:
    oc = cp.outer_cap
-   sub.cap_b.push(if oc < fl.cap_b.len: fl.cap_b[oc] else: 0)
-   sub.cap_a.push(if oc < fl.cap_a.len: fl.cap_a[oc] else: 0)
-   sub.cap_dir.push(if oc < fl.cap_dir.len: fl.cap_dir[oc] else: 0)
-   sub.cap_glob.push(if oc < fl.cap_glob.len: fl.cap_glob[oc] else: 0)
+   sub.cap_b.push(if oc < fl.cap_b.len: fl.cap_b[oc] else: 0); sub.cap_a.push(if oc < fl.cap_a.len: fl.cap_a[oc] else: 0)
+   sub.cap_dir.push(if oc < fl.cap_dir.len: fl.cap_dir[oc] else: 0); sub.cap_glob.push(if oc < fl.cap_glob.len: fl.cap_glob[oc] else: 0)
   elif cp.is_self { sub.cap_b.push(1); sub.cap_a.push(0); sub.cap_dir.push(1); sub.cap_glob.push(0) }
   else:
    ol = cp.outer_lid
    if fl.loop_depth > 0 && ol < fl.read_stamp.len: fl.read_stamp[ol] = fl.stamp
-   sub.cap_b.push(if ol < fl.env_b.len: fl.env_b[ol] else: 0)
-   sub.cap_a.push(if ol < fl.env_a.len: fl.env_a[ol] else: 0)
-   sub.cap_dir.push(if ol < fl.direct.len: fl.direct[ol] else: 0)
-   sub.cap_glob.push(if ol < fl.glob_loc.len: fl.glob_loc[ol] else: 0)
+   sub.cap_b.push(if ol < fl.env_b.len: fl.env_b[ol] else: 0); sub.cap_a.push(if ol < fl.env_a.len: fl.env_a[ol] else: 0)
+   sub.cap_dir.push(if ol < fl.direct.len: fl.direct[ol] else: 0); sub.cap_glob.push(if ol < fl.glob_loc.len: fl.glob_loc[ol] else: 0)
  _=safety_sum.stmts_flow(&sub, bs, bn, true)
  fl.mut_slots |= sub.mut_slots; fl.mut_p |= sub.mut_p; fl.ar_m |= sub.ar_m; fl.backing_m |= sub.backing_m
  fl.close |= sub.close; fl.close_p |= sub.close_p; fl.glob |= sub.glob
  if sub.used_fp: fl.used_fp = true
  for i..sub.store_n: expand(fl, 1 << i, sub.store[i])
  for i..sub.store_an: expand_a(fl, 1 << i, sub.store_a[i])
+ for ci..cn:
+  cp = sm.caps[cs + ci]; wb = sub.cap_wb[ci]; wa = sub.cap_wa[ci]; gl = sub.cap_glob[ci] != 0
+  if cp.outer_cap != NO:
+   oc = cp.outer_cap; _upd_target(fl, fl.env_b.len + oc, wb, wa, gl)
+   if (wb != 0 || wa != 0) && oc < fl.cap_dir.len: fl.cap_dir[oc] |= sub.cap_dir[ci]
+   if (sub.addr_caps & cap_bit(ci)) != 0: fl.addr_caps |= cap_bit(oc)
+  elif !cp.is_self && cp.outer_lid != NO:
+   ol = cp.outer_lid; _upd_target(fl, ol, wb, wa, gl)
+   if (wb != 0 || wa != 0) && ol < fl.direct.len && sub.cap_dir[ci] != 0: fl.direct[ol] |= sub.cap_dir[ci]
+  dk = if cp.outer_cap != NO: fl.env_b.len + cp.outer_cap elif !cp.is_self: cp.outer_lid else: NO
+  if dk != NO:
+   for pi..sub.pts_s.len:
+    if sub.pts_s[pi] == nl + ci && sub.pts_d[pi] >= nl:
+     cj = sub.pts_d[pi] - nl
+     if cj < cn { cp2 = sm.caps[cs + cj]; rk = if cp2.outer_cap != NO: fl.env_b.len + cp2.outer_cap elif !cp2.is_self: cp2.outer_lid else: NO; if rk != NO: _add_pts(fl, dk, rk) }
  rb = sub.ret; fl.last_a = sub.ret_a; drop_val(&sub); rb
+
+compute_closure_cap_flows(sm *Sema, out *safety_sum.SafetySum, any_m *Vec<uint>) uses alloc:
+ nf = sm.fns.len; any_c = false
+ for fi..nf { if sm.fns[fi].cap_n > 0 { any_c = true; break } }
+ if !any_c: return
+ out.cap_flows.idx.reserve(nf); for _i..nf: out.cap_flows.idx.push(NO)
+ for fi..nf:
+  f = &sm.fns[fi]; cn = f.cap_n
+  if cn == 0: continue
+  nl = f.nlocals; f_pn = f.par_n; f_bs = f.body_s; f_bn = f.body_n; pm = if cn < 63: ~(1 << 63) else: ~0
+  fl = safety_sum.FlowCtx{=sm sum=out any_m=any_m in_lambda=true has_dir=true mut_slots=~0 all_params=if cn >= 63: ~0 else: (1 << cn) - 1}
+  safety_arena.zero_uvec(&fl.env_b, nl); safety_arena.zero_uvec(&fl.env_a, nl)
+  safety_arena.zero_uvec(&fl.direct, nl); safety_arena.zero_uvec(&fl.read_stamp, nl + cn)
+  safety_arena.zero_bvec(&fl.glob_loc, nl); safety_arena.zero_uvec(&fl.cap_wb, cn); safety_arena.zero_uvec(&fl.cap_wa, cn)
+  if cn < 63:
+   for pi in 1..f_pn { if pi < nl { fl.env_b[pi] = 1 << 63; fl.direct[pi] = 1 << 63 } }
+  for ci..cn { b = cap_bit(ci); fl.cap_b.push(b); fl.cap_a.push(0); fl.cap_dir.push(b); fl.cap_glob.push(0) }
+  _=safety_sum.stmts_flow(&fl, f_bs, f_bn, true)
+  st = out.cap_flows.wb.len
+  for ci..cn:
+   slot = if ci < 62: ci else: 62
+   out.cap_flows.wb.push(fl.cap_wb[ci] & pm); out.cap_flows.wa.push(fl.cap_wa[ci] & pm)
+   out.cap_flows.ib.push((if slot < fl.store_n: fl.store[slot] else: 0) & pm)
+   out.cap_flows.ia.push((if slot < fl.store_an: fl.store_a[slot] else: 0) & pm)
+  ps = if cn < 63: ((if 63 < fl.store_n: fl.store[63] else: 0) | (if 63 < fl.store_an: fl.store_a[63] else: 0)) & pm else: 0
+  out.cap_flows.idx[fi] = out.cap_flows.meta.len
+  out.cap_flows.meta.push(CapFlow{start=st n=cn addr_caps=fl.addr_caps & pm glob_src=fl.glob & pm param_src=ps})
+  drop_val(&fl)

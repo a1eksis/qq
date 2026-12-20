@@ -58,3 +58,18 @@ impl Checker<'_> {
         (st.raii, st.deferred) = (raii, deferred);
     }
 }
+
+impl SCtx {
+    fn saturate_state(&self, st: &mut State) {
+        st.independent.clear();
+        st.inherited.clear();
+        let all: Vec<VarId> = (0..self.vid_name.len() as VarId).collect();
+        for &v in &all { st.alias.insert(v); }
+        for (&s, owners) in &st.borrows {
+            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert((o, None)); }
+        }
+        for (&s, owners) in &st.arena_borrows {
+            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert((o, None)); }
+        }
+    }
+}

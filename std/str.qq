@@ -293,24 +293,24 @@ Buf.push_u64(v uint) uses alloc:
 Buf.push_i64(v int) uses alloc { if v<0 { push_byte('-'); push_u64(0-(v as uint)) } else: push_u64(v as uint) }
 Buf.push_hex(v uint) uses alloc: push_uint_fmt(v,1<<8)
 
+Buf._push_dec_pad(v,n uint) uses alloc:
+ if n<=2 { if n==2&&v<10: push_byte('0'); push_u64(v); return }
+ d=digits10(v); n max=d; reserve(n); o=len; len+=n
+ for i..n-d: self[o+i]='0'
+ _=fmt_u64(v,self[o..])
 /// Formats unsigned integer `v` with packed `spec = (kind << 8) | width` (kind: 0=dec, 1=hex, 2=HEX, 3=bin).
 Buf.push_uint_fmt(v,spec uint) uses alloc:
  kind=spec>>8; n=spec&255
- if kind==0:
-  if n<=2 { if n==2&&v<10: push_byte('0'); push_u64(v); return }
-  d=digits10(v); n max=d; reserve(n); o=len; len+=n
-  for i..n-d: self[o+i]='0'
-  _=fmt_u64(v,self[o..]); return
+ if kind==0 { _push_dec_pad(v,n); return }
  dig=if kind==2: "0123456789ABCDEF" else: "0123456789abcdef"
  step=if kind==3: 1 else: 4; mask=(1<<step)-1
  n max=if kind==3: 64-clz(v|1) else: (67-clz(v|1))>>2
  reserve(n); len+=n
  trust { for i..n { ptr[len-1-i]=dig.ptr[v&mask]; v>>=step } }
-
 /// Formats signed integer `v` zero-padded to minimum total width `w` (including leading `-`).
 Buf.push_int_fmt(v int,w uint) uses alloc:
- if v<0 { push_byte('-'); push_uint_fmt(0-(v as uint),if w>1: w-1 else: 0) }
- else { push_uint_fmt(v as uint,w) }
+ if v<0 { push_byte('-'); _push_dec_pad(0-(v as uint),if w>1: w-1 else: 0) }
+ else { _push_dec_pad(v as uint,w) }
 
 /// Appends `n` bytes from `data` as `2 * n` lowercase hexadecimal ASCII characters.
 Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem:
@@ -471,6 +471,7 @@ test "str helpers, parsing, and utf8":
  b.clear(); b.push_uint_fmt(7,2); b.push_uint_fmt(123,6); b.push_i64(-100); b.push_u64(999); b.push_u64(1000); assert(b.as_str()=="07000123-1009991000")
  b.clear(); b.push_uint_fmt(0x2a,(1<<8)|4); b.push_byte(','); b.push_uint_fmt(0xdead,(2<<8)|6); b.push_byte(','); b.push_uint_fmt(5,(3<<8)|4); b.push_byte(','); b.push_int_fmt(-5,4)
  assert(b.as_str()=="002a,00DEAD,0101,-005")
+ b.clear(); b.push_int_fmt(42,256); assert(b.len==256&&ends_with(b.as_str(),"42"))
  cnt=0; tot=0; split_each("a,,bc",',',|p| { cnt++; tot+=p.len }); assert(cnt==3&&tot==3)
  lcnt=0; ltot=0; lines_each("hi\r\nworld\n",|ln| { lcnt++; ltot+=ln.len }); assert(lcnt==2&&ltot==7)
  lcnt2=0; lines_each("",|_| { lcnt2++ }); assert(lcnt2==0)
@@ -494,7 +495,5 @@ test "str helpers, parsing, and utf8":
  assert((find("aaaaaaaaaaaaab","aab") ?? 99)==11&&(find("0123456789abcdef","89") ?? 99)==8&&(find("0123456789abcdef","ef") ?? 99)==14)
  assert((find("0123456789abcdef","0123456789abcdef") ?? 99)==0&&(find("0123456789abcdef","0123456789abcdeg") ?? 99)==99)
  assert(is_utf8("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
- ec=buf_new(); ec_raw byte[4]=[0x00,0x0b,'F',0xff]; ec.push_esc_c(ec_raw[..] as str)
- assert(ec.as_str()=="\\000\\013F\\377")
- hb=buf_with_cap(3); hb.push("ABC"); trust { hb.push_hex_bytes(hb.ptr,hb.len) }
- assert(hb.as_str()=="ABC414243")
+ ec=buf_new(); ec_raw byte[4]=[0x00,0x0b,'F',0xff]; ec.push_esc_c(ec_raw[..] as str); assert(ec.as_str()=="\\000\\013F\\377")
+ hb=buf_with_cap(3); hb.push("ABC"); trust { hb.push_hex_bytes(hb.ptr,hb.len) }; assert(hb.as_str()=="ABC414243")

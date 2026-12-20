@@ -1,4 +1,4 @@
-/// Agent-first CLI discovery commands: `qq std`, `qq refs`, `qq impact`, `qq context`, and `qq help <cmd>`.
+/// Agent-first CLI discovery commands: `qq std`, `qq refs`, `qq impact` and `qq context`.
 
 import ast.*; import cli_aux.*; import pool.*; import sigs.*
 struct RefHit: fi, line, col uint, encl str
@@ -129,8 +129,8 @@ _rw_e(w *RW, id, d uint) uses alloc:
 _setup_imps(w *RW, m Mod) uses alloc:
  w.aliases.clear(); w.avals.clear(); w.bare_mod_ok = w.q_qual.len > 0 && !w.q_is_type && m.name == w.q_qual
  for ii..m.imp_n:
-  imp = w.ctx.imports[m.imp_s + ii]; st = str.path_stem(imp.path)
-  if imp.alias.len > 0 { w.avals.push(st); w.aliases.set(imp.alias, w.avals.len) }
+  imp = w.ctx.imports[m.imp_s + ii]; st = import_name(w.ctx,imp); al=import_alias(imp)
+  if al!=st { w.avals.push(st); w.aliases.set(al, w.avals.len) }
   if !w.q_is_type && st == w.q_qual:
    if imp.kind == IK_ALL: w.bare_mod_ok = true
    elif imp.kind == IK_LIST { for ji..imp.item_n { if w.ctx.imp_items[imp.item_s + ji].name == w.q_name: w.bare_mod_ok = true } }
@@ -168,7 +168,7 @@ _sort_dedup_hits(ctx const *Ctx, v *Vec<RefHit>, order *Vec<uint>) uses alloc:
  for r in 1..v.len { if v[r].fi != v[w - 1].fi || v[r].line != v[w - 1].line { v[w] = v[r]; w++ } }
  v.truncate(w)
 
-/// Collects deterministically sorted AST references to `query` without mutating `ctx`.
+/// Collects deterministically sorted AST references without mutating the context.
 collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc mem:
  qm = ""; qq = ""; qn = ""; sym.parse_query(query, &qm, &qq, &qn)
  mods = map.str_new(); aliases = map.str_new(); locals = map.str_new()
@@ -277,7 +277,7 @@ _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str
     if hv == NO: hv = qmap.get(join3(wsp, m.name, ".", cr.name)) ?? NO
     if hv == NO:
      for ii..m.imp_n:
-      imp = ctx.imports[m.imp_s + ii]; st = str.path_stem(imp.path)
+      imp = ctx.imports[m.imp_s + ii]; st = import_name(ctx,imp)
       if imp.kind == IK_ALL: hv = qmap.get(join3(wsp, st, ".", cr.name)) ?? NO
       elif imp.kind == IK_LIST { for ji..imp.item_n { if ctx.imp_items[imp.item_s + ji].name == cr.name { hv = qmap.get(join3(wsp, st, ".", cr.name)) ?? NO; break } } }
       if hv != NO: break
@@ -372,14 +372,17 @@ cmd_refs(st, n uint, cmd str) int uses io alloc mem:
   if as_json && ctx.errs > 0:
    out = str.buf_new()
    autofix.check_json(&ctx, true, 0, "", "", &out); io.print(out.as_str())
-  return lrc
- if lrc != 0: return lrc
- hits = vec.new<RefHit>(); wsp = pool_new(); collect_refs(&wsp, &ctx, query, &hits)
- sb = str.buf_with_cap(hits.len * 48 + 32)
- if cnt_only { sb.push_u64(hits.len); sb.push_byte('\n') }
- else { _render_refs(&ctx, &hits, 0, 0, as_json, &sb); if as_json: sb.push_byte('\n') }
- io.print(sb.as_str())
- 0
+ elif lrc==0:
+  sb=str.buf_new(); format_refs(&ctx,query,cnt_only,as_json,&sb)
+  if cnt_only || as_json: sb.push_byte('\n')
+  io.print(sb.as_str())
+ lrc
+
+format_refs(ctx const *Ctx,query str,count,as_json bool,sb *Buf) uses alloc mem:
+ hits=vec.new<RefHit>(); wsp=pool_new()
+ collect_refs(&wsp,ctx,query,&hits)
+ if count: sb.push_u64(hits.len)
+ else { sb.reserve(hits.len*48+32); _render_refs(ctx,&hits,0,0,as_json,sb) }
 
 // A dense one-line body may exceed the entire budget. Render its declaration from the AST.
 _outline(ctx *Ctx, id sym.DeclId, query str, room uint, sb *Buf) uses alloc:
@@ -466,35 +469,3 @@ format_context(ctx *Ctx,query str,dense,as_json bool,lim,budget uint,sb *Buf) bo
    if cut == cal_head: cut = sout.len
    sb.truncate(cut); sb.push("...\n")
  true
-
-_h(u, d, ex str) int uses io { io.eprintln(u); io.eprintln(d); io.eprint("  ex: "); io.eprintln(ex); 0 }
-
-/// `qq help <cmd>` / `qq <cmd> --help`
-cmd_help(cmd str) int uses io:
- if cmd == "build": _h("usage: qq build [-t aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11|native] [-O0..-O3] [--release] [--unchecked] [--freestanding] [--stack-limit N] [--warn-leaks] [--timings] [-o out] [files...]", "Compile qq source to native, aarch64-*, x86_64-*, riscv64-*, riscv32-raw, wasm32/web, or c11.", "qq build -t native -O2 -o app src/main.qq")
- elif cmd == "run": _h("usage: qq run [-t aarch64|native|wasm32|interp] [-O0..-O3] [--release] [--unchecked] [--freestanding] [--stack-limit N] [--warn-leaks] [--timings] [files...] [-- args...]", "Compile (or interpret) and run a qq program.", "qq run examples/hello.qq -- arg1")
- elif cmd in "test","t","d": _h("usage: qq test [-t aarch64|native|wasm32|interp] [-k sub] [--affected Name] [--fail-only] [--json] [--diff] [--release] [--unchecked] [--freestanding] [--warn-leaks] [files...]   t=--fail-only d=--diff --fail-only", "Run root tests. --affected selects callers in one root, including possible indirect calls. --diff cross-checks backends.", "qq test --fail-only std/str.qq")
- elif cmd in "check","c": _h("usage: qq check [--fix [--dry-run|--atomic]] [--compact] [--json] [--dead] [--freestanding] [--stack-limit N] [--warn-leaks] [--timings] [files...]   c=--compact", "Check types, effects and safety. --fix --dry-run --json gives byte edits. --fix --atomic publishes after a clean recheck.", "qq check --compact --warn-leaks src/main.qq")
- elif cmd in "sigs","s": _h("usage: qq sigs [--no-deps] [--no-std] [--pub] [--layout] [--lines] [--json] [--timings] [files...]   s=--no-deps --lines", "Print compact API signatures (--no-deps without --layout skips deps & typecheck; --no-std skips std/*; supports std/<mod>).", "qq sigs --no-std --pub --lines src/main.qq")
- elif cmd=="explain": _h(EXPLAIN_USAGE,"Look up a diagnostic and next action without loading a project.","qq explain E130 --json")
- elif cmd == "sym": _h("usage: qq sym <Name> [--dense] [--json] [files...]", "Extract exact source of a declaration (name, mod.name, Type.method, mod.Type.method).", "qq sym Pool.alloc_bytes src/main.qq")
- elif cmd == "std": _h("usage: qq std [mod] [--all] [--lines] [--json]", "List stdlib modules (LOC/types/fns/doc) or print signatures for one module (public by default).", "qq std http")
- elif cmd == "impact": _h("usage: qq impact <Name> [--tests] [--count] [--json] [files...]", "List functions and tests depending on a function or method in loaded files. Depth counts static edges through referenced globals, function values, interface conversions and generated helpers. Dynamic targets are unresolved.", "qq impact Vec.reserve --tests std/vec")
- elif cmd == "refs": _h("usage: qq refs <Name> [--count] [--json] [files...]", "Find sorted AST references/usages of a symbol (sym, mod.sym, Type.method) without typecheck.", "qq refs Pool.alloc_bytes src/main.qq")
- elif cmd in "context","x": _h("usage: qq context <Name> [--dense] [--limit N|--all] [-b N|--bytes N|--json] [files...]   x=--dense", "Definition, callees, refs. -b caps UTF-8 bytes (min 4), an upper bound on byte-level BPE tokens. ... marks omissions.", "qq x Pool.alloc_bytes -b 800 src/main.qq")
- elif cmd in "map","m": _h("usage: qq map [--summary] [--no-edges] [--no-std] [--dead] [--no-verify] [-m M] [--lines] [--json] [--timings] [files...]   m=--summary", "Emit whole-repo module symbol, effect, and dependency map (--no-std omits std/* nodes and edges).", "qq map --summary --no-std src/main.qq")
- elif cmd in "verify","v": _h("usage: qq verify [--brief] [--no-tests] [--smt-dir dir] [--json] [--timings] [files...]   v=--brief", "Verify req/ens contracts and bounds/division obligations.", "qq verify --brief examples/contracts.qq")
- elif cmd=="cost": _h("usage: qq cost [--json] [files...]", "Counts direct alloc/realloc sites per input function. Stack omits startup and externs. Unknown on recursion or indirect calls.", "qq cost --json std/vec")
- elif cmd=="safety":
-  _h("usage: qq safety [--json] [files...]", "Count trust blocks, typed memory operations and verification outcomes across all loaded modules.\nUnchecked = mem calls + raw pointer operations + mem casts + global accesses, including instantiated generics. E131 indicates a possible leak. Unknown or assumed obligations can remain on success.", "qq safety --json src/main.qq")
- elif cmd == "audit":
-  _h("usage: qq audit [--no-deps] [--no-std] [--summary] [--json] [files...]", "Report TCB footprint (trust, trust arena, uses mem, extern + req/ens axioms) without typecheck.", "qq audit --summary --no-std src/main.qq")
- elif cmd == "doc": _h("usage: qq doc [--no-deps] [--no-std] [-o out.md] [files...]", "Generate Markdown API documentation (--no-deps documents only target file(s); supports std/<mod>).", "qq doc --no-deps std/crypto > crypto.md")
- elif cmd == "fmt": _h("usage: qq fmt [--canon|--pretty|--dense] [--check|-w] [files...]", "Format qq source files in canonical, pretty, or dense style.", "qq fmt --check src/main.qq")
- elif cmd == "init": _h("usage: qq init <name>", "Scaffold a new qq project with qq.toml and src/main.qq.", "qq init myapp")
- elif cmd == "serve": _h("usage: qq serve [files...]", "One stdin line per request: c | safety | cost | s | x Name [-b N] | impact Name [--tests] [--count]. One JSON reply per line. EOF closes the session.", "printf 'c\\ns\\nx main -b 512\\n' | qq serve src/main.qq")
- elif cmd == "lsp": _h("usage: qq lsp", "Run the qq Language Server Protocol server over stdio.", "qq lsp")
- elif cmd == "help": _h("usage: qq help [cmd]", "Show overall usage or concise help for a single subcommand.", "qq help context")
- elif cmd == "version": _h("usage: qq version", "Print the qq compiler version.", "qq version")
- elif pkg_mod.is_pkg_cmd(cmd): _h("usage: qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [args...] [--json]", "Manage dependencies in qq.toml, qq.lock, and the global SHA-256 cache.", "qq get --allow-effects pure,alloc mathx@1.0.0")
- else { io.eprint("qq help: unknown command '"); io.eprint(cmd); io.eprintln("'"); 2 }

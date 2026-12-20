@@ -56,18 +56,21 @@ _is_ipv6(h str) bool:
 /// Parses `http://host[:port][/path][?query]` or `https://...` (strips `#fragment`).
 /// Rejects control chars, whitespace, userinfo (`@`), backslashes, empty hosts,
 /// invalid `%XX` / `%00` escapes, and ports outside `1..=65535`.
-parse(s str) Url!badurl:
+parse(s str) Url!badurl: (parse_target(s)?).0
+
+/// Also returns the original path and query before any fragment, preserving an explicit `?`.
+/// An omitted path contributes no bytes, so the second result may be empty or start with `?`.
+parse_target(s str) (Url,str)!badurl:
  n=s.len
  if n<8: fail badurl
  w0=(s[0] as uint)|((s[1] as uint)<<8)|((s[2] as uint)<<16)|((s[3] as uint)<<24)|((s[4] as uint)<<32)|((s[5] as uint)<<40)|((s[6] as uint)<<48)|((s[7] as uint)<<56)
  scheme="https"; port=443; i=8
  if (w0|0x0000_0020_2020_2020)==0x2f2f_3a73_7074_7468:
   if n<9: fail badurl
- elif ((w0&0xffff_ffff)|0x2020_2020)==0x7074_7468&&s[4]==':'&&s[5]=='/'&&s[6]=='/':
+ elif ((w0&0x00ff_ffff_ffff_ffff)|0x2020_2020)==0x002f_2f3a_7074_7468:
   scheme="http"; port=80; i=7
  else: fail badurl
  k=i; host=""
- if i>=n: fail badurl
  if s[i]=='[':
   k=i+1
   while k<n&&s[k]!=']': k++
@@ -107,9 +110,10 @@ parse(s str) Url!badurl:
  while k<n:
   c=s[k]
   if c<=0x20||c>=0x7f||c=='\\': fail badurl
-  if c=='%': has_pct=0x80
-  elif c=='#'&&end==n: end=k
-  elif c=='?'&&qi==n: qi=k
+  if c<='?':
+   if c=='%': has_pct=0x80
+   elif c=='#'&&end==n: end=k
+   elif c=='?'&&qi==n: qi=k
   k++
  if (has_pct&0x8080_8080_8080_8080)!=0:
   p=ae
@@ -122,7 +126,7 @@ parse(s str) Url!badurl:
  if qi>end: qi=end
  path=if qi>ae: s[ae..qi] else: "/"
  query=if qi<end: s[qi+1..end] else: ""
- Url{=scheme host path query port}
+ (Url{=scheme host path query port},s[ae..end])
 
 /// Normalizes a URL path per RFC 3986 §5.2.4 (resolves `.` and `..` segments without escaping `/`).
 normalize_path(path str) str.Buf uses alloc:
@@ -296,3 +300,11 @@ test "url adversarial RFC 3986 hardening and path normalization":
  n1=normalize_path("/a/b/c/./../../g"); n2=normalize_path("/../../etc/passwd"); n3=normalize_path("/a/b/..")
  n4=normalize_path("/a/b/."); n5=normalize_path(""); n6=normalize_path("mid/content=5/../6")
  assert(n1.as_str()=="/a/g"&&n2.as_str()=="/etc/passwd"&&n3.as_str()=="/a/"&&n4.as_str()=="/a/b/"&&n5.as_str()=="/"&&n6.as_str()=="mid/6")
+
+test "preserve absent and empty queries in request targets":
+ a,x=parse_target("http://example.test/items#?")?
+ b,y=parse_target("http://example.test/items?#note")?
+ c,z=parse_target("https://example.test?")?
+ d=parse("http://example.test/items?#note")?
+ assert(a.query==""&&b.query==""&&x=="/items"&&y=="/items?")
+ assert(c.path=="/"&&z=="?"&&d.path=="/items"&&d.query=="")

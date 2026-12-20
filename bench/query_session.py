@@ -25,14 +25,14 @@ def session(qq, cwd, *entries, std=ROOT / "std"):
 
         def request(line, fresh=False):
             if fresh:
-                impact = line.startswith("impact ")
-                structured = line in ("c", "safety", "cost") or impact
+                rows = line.startswith(("impact ", "refs "))
+                structured = line in ("c", "safety", "cost") or rows
                 args = [*line.split(), "--json"] if structured else line.split()
                 one = subprocess.run([qq, *args, *entries], cwd=cwd, env=env, capture_output=True, timeout=15)
                 assert not one.stderr, (line, one.stderr[:500])
                 if structured:
                     result = json.loads(one.stdout)
-                    if impact and one.returncode == 0:
+                    if rows and one.returncode == 0:
                         return {"ok": True, "out": result}
                     assert result["ok"] == (one.returncode == 0)
                     return result
@@ -66,6 +66,49 @@ def same(query, *requests):
         cold = query(cmd, True)
         assert live == cold, (cmd, str(live)[:400], str(cold)[:400])
     return live
+
+
+def check_import_targets(qq, cwd):
+    sdk = cwd / "libqq"
+    sdk.mkdir()
+    (cwd / "amount.qq").write_text("local() uint: 10\n")
+    (sdk / "amount.qq").write_text("remote() uint: 42\n")
+    entry = cwd / "main.qq"
+    imports = ["import amount as a", 'import "std/amount.qq" as b']
+    with session(qq, cwd, "main.qq", std=sdk) as query:
+        for order in [imports, imports[::-1], imports]:
+            entry.write_text("\n".join(order) + "\nmain(): assert(a.local()+b.remote()==52)\n")
+            assert same(query, "c")["ok"]
+            hints = same(query, "x main")["out"]
+            assert ".local() uint" in hints and ".remote() uint" in hints, hints
+            result = subprocess.check_output([qq, "map", "--json", "main.qq"], cwd=cwd,
+                                             env=dict(os.environ, QQ_STD=str(sdk)), timeout=10)
+            mods = json.loads(result)["mods"]
+            assert set(mods[0]["e"]) == {m["m"] for m in mods[1:]} and len(mods[0]["e"]) == 2
+            for mod in mods[1:]:
+                assert mod["m"].isidentifier()
+                name = mod["m"] + "." + mod["fn"][0]["n"]
+                hits = same(query, "refs " + name)["out"]
+                assert [(h["file"], h["line"], h["in"]) for h in hits] == [("main.qq", 3, "main")]
+                assert same(query, "refs " + name + " --count")["out"] == 1
+                assert same(query, "impact " + name + " --count")["out"] == 1
+
+        # Unchanged entry, disappearing dependency. A sibling of the same name must never take its place.
+        folder = cwd / "other"
+        folder.mkdir()
+        dep = folder / "amount.qq"
+        entry.write_text("import amount as a\nimport other/amount as b\nmain(): assert(a.local()+b.local()==52)\n")
+        for present in (False, True, False, True):
+            if present:
+                dep.write_text("local() uint: 42\n")
+            elif dep.exists():
+                dep.unlink()
+            result = same(query, "c")
+            assert result["ok"] == present
+            if present:
+                assert same(query, "refs other_amount.local --count")["out"] == 1
+            else:
+                assert result["errors"][0]["code"] == "E108"
 
 
 def check_link_targets(qq, cwd):
@@ -140,6 +183,17 @@ def check_project_changes(qq, cwd):
             p.write_text(text)
             assert same(query, "c")["ok"]
 
+        # Compare the first byte of a second chunk and require EOF after an exact multiple.
+        path = paths[17]
+        prefix = b"//" + b"\nf17() uint: ".rjust(65536 - 2)
+        ok = (prefix + b"1").ljust(131072)
+        changed = (prefix + b"z").ljust(131072)
+        stamp = path.stat().st_mtime_ns
+        for data, valid in ((ok, True), (changed, False), (ok, True), (ok + b"z", False), (ok, True)):
+            path.write_bytes(data)
+            os.utime(path, ns=(stamp, stamp))
+            assert same(query, "c")["ok"] == valid
+
 
 def check_ref_order(qq, cwd):
     # Reverse input order and two calls per line exercise path ranking and deduplication.
@@ -158,7 +212,7 @@ def check_ref_order(qq, cwd):
     (cwd / "late.qq").write_text("id(x Item) Item: x\nother(\n x Item, y Item\n) Item: y\nimport items: Item\n")
     with session(qq, cwd, "late.qq") as query:
         same(query, "c", "x items.Item")
-        hits = json.loads(query("refs Item --json", True)["out"])
+        hits = same(query, "refs Item")["out"]
         assert [(h["line"], h["col"]) for h in hits] == [(1, 1), (2, 1), (3, 2), (5, 15)]
 
 
@@ -228,11 +282,15 @@ def check(qq, cwd):
         assert [x["name"] for x in result["out"]] == ["check"]
         assert same(query, "impact main --count --tests")["out"] == 1
         assert not same(query, "impact unknown")["ok"]
-        assert not query("impact")["ok"] and not query("impact plus --bad")["ok"]
+        for bad in ("impact", "impact plus --bad", "refs", "refs --count", "refs plus --tests"):
+            assert not query(bad)["ok"]
+        assert same(query, "refs plus", "refs plus --count")["out"] == 1
         main.write_text(defaults + "main(): missing(plus())\n")
         assert not same(query, "c", "impact plus")["ok"]
+        assert same(query, "refs plus")["out"][0]["src"] == "main(): missing(plus())"
         main.write_text(defaults + "main(): assert(true)\n")
-        assert same(query, "cost", "impact plus --count")["out"] == 0
+        assert same(query, "cost", "impact plus --count", "refs plus --count")["out"] == 0
+        assert same(query, "refs plus")["out"] == []
     # A late edit may change a call target while keeping the same module count.
     leaf_path = cwd / "leaf.qq"
     main.write_text("main(): assert(helper.value()==1)\n")
@@ -354,7 +412,7 @@ def timings(qq, cwd, n):
              "edit dep": (dep, source, late, "c"),
              "edit dep x": (dep, source, late, "x pstmt.parse_block -b 2048")}
     with session(qq, cwd, ENTRY) as query:
-        for cmd in ("c", "safety", "cost", "impact str.Buf.push --count", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
+        for cmd in ("c", "safety", "cost", "impact str.Buf.push --count", "refs str.Buf.push --count", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
             line = edits[cmd][3] if cmd in edits else cmd
             assert same(query, line)["ok"]
             live, cold = [], []
@@ -386,6 +444,8 @@ if __name__ == "__main__":
         check(args.qq.resolve(), Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         check_ref_order(args.qq.resolve(), Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        check_import_targets(args.qq.resolve(), Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         check_link_targets(args.qq.resolve(), Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:

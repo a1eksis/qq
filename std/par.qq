@@ -104,10 +104,10 @@ SharedLock<T>.take_last() ?T uses alloc sync:
  none
 SharedLock<T>.close() uses alloc sync { if _last=take_last() {} }
 
-struct OsBox<T>: rc uint, mu sync.Mutex, cv sync.Cond, state,waiters uint, val T
+struct OsBox<T>: rc uint, mu sync.Mutex, cv sync.Cond, state,waiters,wake_gen uint, val T
 /// Ref-counted single-value cross-thread promise/future.
 struct OneShot<T>: p *OsBox<T>
-oneshot<T>() OneShot<T> uses alloc sync: trust { b=alloc(OsBox<T>.size) as *OsBox<T>; b.rc=1; b.mu=sync.mutex(); b.cv=sync.cond(); b.state=0; b.waiters=0; OneShot<T>{p=b} }
+oneshot<T>() OneShot<T> uses alloc sync: trust { b=alloc(OsBox<T>.size) as *OsBox<T>; b.rc=1; b.mu=sync.mutex(); b.cv=sync.cond(); b.state=0; b.waiters=0; b.wake_gen=0; OneShot<T>{p=b} }
 OneShot<T>.clone() OneShot<T> uses sync panic { assert((p as uint)!=0); p.mu.lock(); p.rc++; p.mu.unlock(); OneShot<T>{=p} }
 OneShot<T>.send(v T) bool uses sync panic { assert((p as uint)!=0); p.mu.lock(); if p.state==0 { p.val=v; p.state=1; if p.waiters>0: p.cv.broadcast(); p.mu.unlock(); return true }; p.mu.unlock(); false }
 OneShot<T>.cancel() uses sync panic { assert((p as uint)!=0); p.mu.lock(); if p.state==0 { p.state=2; if p.waiters>0: p.cv.broadcast() }; p.mu.unlock() }
@@ -115,7 +115,11 @@ OneShot<T>.recv() ?T uses sync panic:
  assert((p as uint)!=0)
  trust:
   p.mu.lock()
-  if p.state==0&&p.rc>1 { p.waiters++; while p.state==0&&p.rc>1: p.cv.wait(&p.mu); p.waiters-- }
+  if p.state==0:
+   p.waiters++
+   if p.waiters>=p.rc { p.wake_gen++; if p.waiters>1: p.cv.broadcast() }
+   else { g=p.wake_gen; while p.state==0&&p.wake_gen==g: p.cv.wait(&p.mu) }
+   p.waiters--
   if p.state==1 { out T; memcpy(&out,&p.val,T.size); p.state=3; p.mu.unlock(); return out }
   p.mu.unlock()
  none
@@ -127,7 +131,7 @@ OneShot<T>.close() uses alloc sync:
  if (p as uint)==0: return
  bp=p; trust { p=0 as *OsBox<T> }
  bp.mu.lock(); bp.rc--; rem=bp.rc
- if rem==1&&bp.state==0&&bp.waiters>0: bp.cv.broadcast()
+ if rem>0&&bp.state==0&&bp.waiters>=rem { bp.wake_gen++; bp.cv.broadcast() }
  bp.mu.unlock()
  if rem==0 { if bp.state==1: drop_val(&bp.val); bp.cv.close(); bp.mu.close(); trust { free(bp) } }
 
@@ -141,10 +145,15 @@ for_each<C>(p *sync.Pool,n uint,ctx C,f fn(uint,uint,const *C)) uses sync:
 
 struct MapJob<T,R>: src *T, dst *R, f fn(T) R
 MapJob<T,R>.run(lo,hi uint) uses mem sync { for i in lo..hi: dst[i]=(f)(src[i]) }
+_drop_at_ptr<R>(base *R,i uint):
+ if R.size==0 { z uint=0; drop_val(trust { (&z) as *R }) }
+ else: drop_val(trust { base+i*R.size })
+
 /// Parallel element-wise `dst[i] = f(src[i])`.
 map<T,R>(p *sync.Pool,src []T,dst []R,f fn(T) R) uses sync panic:
  assert(src.len==dst.len)
  if src.len==0: return
+ if R.has_close: for i..dst.len: trust { _drop_at_ptr(dst.ptr,i) }
  trust { jb=MapJob<T,R>{src=src.ptr dst=dst.ptr =f}; sl=RangeSlot{w=&jb}; sync.par_for(p,src.len,_run_rwork,(&sl) as uint) }
 
 struct PadSlot: v uint, _p byte[56]
@@ -180,24 +189,32 @@ JoinBox<A,R>.exec() uses alloc mem sync:
   if waiter.load()!=0: pool.wake_all()
  if rc.sub(1)==1: free(self)
 
-/// Deadlock-free work-stealing fork-join on `p`.
-join2<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *R1,r2 *R2) uses alloc sync:
- if p.is_closing() { *r1=f1(a1); *r2=f2(a2); return }
+_put_slot<R>(dst *R,val R,drop_old bool):
+ if drop_old&&R.has_close { _old=_exchange(dst,val) }
+ else { trust { *dst=val } }
+
+_join2<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *R1,r2 *R2,drop_old bool) uses alloc sync:
+ if p.is_closing() { _put_slot(r1,f1(a1),drop_old); _put_slot(r2,f2(a2),drop_old); return }
  trust:
   jb=alloc(JoinBox<A,R1>.size) as *JoinBox<A,R1>
   jb.rc=sync.atomic(2); jb.state=sync.atomic(0); jb.waiter=sync.atomic(0); jb.pool=p.state; jb.f=f1; jb.arg=a1; jb.slot.w=jb
-  p.try_submit(_run_work,(&jb.slot) as uint) else { a A; memcpy(&a,&jb.arg,A.size); memzero(&jb.arg,A.size); free(jb); *r1=f1(a); *r2=f2(a2); return }
-  *r2=f2(a2)
-  if jb.state.cas(0,1)==0 { a A; memcpy(&a,&jb.arg,A.size); memzero(&jb.arg,A.size); *r1=f1(a) }
+  p.try_submit(_run_work,(&jb.slot) as uint) else { a A; memcpy(&a,&jb.arg,A.size); memzero(&jb.arg,A.size); free(jb); _put_slot(r1,f1(a),drop_old); _put_slot(r2,f2(a2),drop_old); return }
+  _put_slot(r2,f2(a2),drop_old)
+  if jb.state.cas(0,1)==0 { a A; memcpy(&a,&jb.arg,A.size); memzero(&jb.arg,A.size); _put_slot(r1,f1(a),drop_old) }
   else:
    if jb.state.load()!=2: for _..1024 { if jb.state.load()==2: break }
    if jb.state.load()!=2: p.wait_flag(&jb.state,2,&jb.waiter)
-   memcpy(r1,&jb.res,R1.size); memzero(&jb.res,R1.size)
+   if drop_old&&R1.has_close { _old=_exchange(r1,load(&jb.res)); memzero(&jb.res,R1.size) }
+   else { memcpy(r1,&jb.res,R1.size); memzero(&jb.res,R1.size) }
   if jb.rc.sub(1)==1: free(jb)
+
+/// Deadlock-free work-stealing fork-join on `p`.
+join2<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *R1,r2 *R2) uses alloc sync:
+ _join2(p,f1,a1,f2,a2,r1,r2,true)
 
 /// Tuple-returning deadlock-free fork-join.
 join<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B) (R1,R2) uses alloc sync:
- trust { r1 R1; r2 R2; join2(p,f1,a1,f2,a2,&r1,&r2); (r1,r2) }
+ trust { r1 R1; r2 R2; _join2(p,f1,a1,f2,a2,&r1,&r2,false); (r1,r2) }
 
 struct AddArg: lk SharedLock<uint>, n uint
 struct SumCtx: scale uint

@@ -1,5 +1,7 @@
 use super::{collect::Checker, fx::*, safety_state::*, safety_sum::*, safety_util::*, *};
 
+mod projection;
+
 pub(super) type PlaceKey = (String, String, String);
 pub(super) type PlaceBorrow = (String, String, String, bool);
 
@@ -121,10 +123,7 @@ impl Checker<'_> {
                 else if self.is_escape_expr_ty(id) { self.collect_owners(arena, *base, sum, sc, st, out); }
             }
             Expr::Index { base, .. } => if self.is_escape_expr_ty(id) { self.index_owners(arena, *base, sum, sc, st, out); },
-            Expr::Deref(inner) if self.is_ty(id, |t| matches!(t, Ty::Enum(_))) => {
-                self.collect_place_owners(arena, id, sum, sc, st, &mut out.0);
-                self.collect_place_arena(arena, *inner, sum, sc, st, &mut out.1);
-            }
+            Expr::Deref(ptr) if self.is_escape_expr_ty(id) => self.deref_owners(arena, (id, *ptr), sum, sc, st, out),
             Expr::Cast { inner: base, .. } | Expr::Try(base) => self.collect_owners(arena, *base, sum, sc, st, out),
             Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } | Expr::Coalesce { lhs, rhs } => {
                 self.collect_owners(arena, *lhs, sum, sc, st, out);
@@ -193,7 +192,7 @@ impl Checker<'_> {
     pub(super) fn collect_tail_owners(&self, arena: &Arena, body: &[StmtId], sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
         let Some(&last) = body.last() else { return };
         match arena.get_stmt(last).0 {
-            Stmt::Expr(e) => if let Some((b, a)) = sc.tail_owners.get(e) {
+            Stmt::Expr(e) => if let Some(((b, a), _)) = sc.tail_owners.get(e) {
                 out.0.extend(b.iter().copied());
                 out.1.extend(a.iter().copied());
             } else { self.collect_owners(arena, *e, sum, sc, st, out); },

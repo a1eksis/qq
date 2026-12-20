@@ -57,7 +57,7 @@ impl Parser<'_> {
         } else {
             (self.eat(&TokKind::As).then(|| self.expect_ident("import alias").0), ImportItems::None)
         };
-        ImportDecl { path, alias, items, span: self.span_from(start) }
+        ImportDecl { path, alias, items, target: None, span: self.span_from(start) }
     }
 
     pub(super) fn parse_decl(&mut self, doc: String) -> Option<Decl> {

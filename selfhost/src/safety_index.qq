@@ -119,19 +119,37 @@ has_glob_alias(st *State, v uint) bool:
  for i..st.glob_alias.len { if st.glob_alias[i].src == v: return true }
  false
 
-_has_borrow(st *State, src, own uint) bool:
- for i..st.borrows.len { if st.borrows[i].src == src && st.borrows[i].own == own: return true }
- false
+// A dependency inherited through &record constrains its lifetime but isn't a store target.
+_inherited(sc *SCtx,st *State,id,root uint) bool:
+ sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]
+ if ex.kind==EK_ADDROF:
+  ei=sm.einfo[ex.a]
+  return ei.rk==RK_LOCAL && ei.r1!=root
+ if sm.einfo[id].rk==RK_LOCAL:
+  v=sm.einfo[id].r1
+  for e in st.borrows { if e.src==v && e.own==root: return e.inherited }
+  return true
+ if ex.kind==EK_MATCH:
+  for i..ex.c:
+   a=ctx.arms[ex.b+i]
+   if !_tail(sc,st,a.b_s,a.b_n,root): return false
+  return true
+ if ex.kind!=EK_IF: return false
+ d=ctx.ifs[ex.a]
+ if !_tail(sc,st,d.th_s,d.th_n,root) || !_tail(sc,st,d.eb_s,d.eb_n,root): return false
+ for i..d.el_n:
+  el=ctx.elifs[d.el_s+i]
+  if !_tail(sc,st,el.b_s,el.b_n,root): return false
+ true
 
-_direct_borrow_targets(st *State, cand *Vec<uint>, out *Vec<uint>) uses alloc:
- for i..cand.len:
-  o = cand[i]
-  if (o & SLICE_PARAM) != 0: continue
-  shad = false
-  for j..cand.len:
-   u = cand[j]
-   if u != o && (u & SLICE_PARAM) == 0 && _has_borrow(st, u, o) && !_has_borrow(st, o, u) { shad = true; break }
-  if !shad: safety_util.push_u_uniq(out, o)
+_tail(sc *SCtx,st *State,s,n,root uint) bool:
+ if n==0: return false
+ ctx=sc.sm.ctx; stmt=ctx.stmts[ctx.ids[s+n-1]]
+ stmt.kind==SK_EXPR && _inherited(sc,st,stmt.a,root)
+
+mark_inherited(sc *SCtx,st *State,val,n uint):
+ for i in st.borrows.len-n..st.borrows.len:
+  if _inherited(sc,st,val,st.borrows[i].own): st.borrows[i].inherited=true
 
 indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str uses alloc:
  sm = sc.sm; ctx = sm.ctx; use steps = vec.new<byte>(); cur = target
@@ -155,7 +173,8 @@ indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str use
  if rv != NO: cur_vids.push(rv)
  else:
   use ow = safety_borrow.expr_owners(sc, cur, st)
-  _direct_borrow_targets(st, &ow.b, &cur_vids); si = 1
+  for v in ow.b { if (v & SLICE_PARAM) == 0: cur_vids.push(v) }
+  si = 1
   if cur_vids.len == 0:
    if safety_borrow.is_param_alias_expr(sc, st, cur): esc = "dereferenced parameter"
    use gs = vec.new<uint>(); expr_globals(sc, cur, st, &gs)
@@ -165,14 +184,15 @@ indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str use
   for v in cur_vids:
    has_loc = false
    for bi..st.borrows.len:
-    if st.borrows[bi].src == v:
-     o = st.borrows[bi].own; safety_util.push_u_uniq(&next, o)
-     if (o & SLICE_PARAM) == 0: has_loc = true
+    if st.borrows[bi].src == v && !st.borrows[bi].inherited:
+     o = st.borrows[bi].own
+     if (o & SLICE_PARAM) == 0 { safety_util.push_u_uniq(&next, o); has_loc = true }
    if !has_loc:
     if has_glob_alias(st, v): esc = "global variable"
     elif (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0): esc = "dereferenced parameter"
     elif st_k == 2: safety_util.push_u_uniq(&next, v)
-  cur_vids.clear(); _direct_borrow_targets(st, &next, &cur_vids)
+  cur_vids.clear()
+  for v in next: cur_vids.push(v)
  for v in cur_vids: safety_util.push_u_uniq(out, v)
  esc
 
@@ -206,11 +226,153 @@ taint_local_targets(sc *SCtx, st *State, target uint) uses alloc:
  if r != NO:
   if r < st.flags.len: st.flags[r] |= FL_ALIAS
   tt = sm.einfo[target].ty
-  if tt != NO && (sm.tys[tt].kind in K_PTR, K_SLICE, K_BYTES):
-   use bs = vec.new<uint>(); use tgts = vec.new<uint>()
-   for bi..st.borrows.len { if st.borrows[bi].src == r: safety_util.push_u_uniq(&bs, st.borrows[bi].own) }
-   _direct_borrow_targets(st, &bs, &tgts)
-   for v in tgts { if v < st.flags.len: st.flags[v] |= FL_ALIAS }
+  if tt != NO && ((sm.tys[tt].kind in K_PTR, K_SLICE, K_BYTES) || safety_util.contains_mut_ptr0(sm, tt)):
+   for i..st.borrows.len { e=st.borrows[i]; if e.src == r && !e.inherited && e.own < st.flags.len: st.flags[e.own] |= FL_ALIAS }
   return
  use tgts = vec.new<uint>(); _ = indirect_store_targets(sc, st, target, &tgts)
  for v in tgts { if v < st.flags.len: st.flags[v] |= FL_ALIAS }
+
+_can_recv_esc(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
+ if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return false
+ seen.push(ty); t = sm.tys[ty]; k = t.kind
+ if (k == K_PTR && !t.flag) || k == K_IFACE || k == K_CLOSURE: return true
+ if k == K_SLICE: return safety_util.is_escape_ty0(sm, t.a)
+ if k == K_OPT || k == K_ARRAY: return _can_recv_esc(sm, t.a, seen)
+ if k == K_STRUCT:
+  vb = sm.vec_buf_elem(ty)
+  if vb != NO: return safety_util.is_escape_ty0(sm, vb)
+  si = sm.structs[t.a]
+  for i..si.f_n { if _can_recv_esc(sm, sm.sfields[si.f_s + i].ty, seen) { return true } }
+  return false
+ if k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if _can_recv_esc(sm, sm.vfields[vi.f_s + j].ty, seen) { return true } } }
+ false
+
+can_receive_escape(sm *Sema, ty uint) bool uses alloc:
+ use seen = vec.new<uint>(); _can_recv_esc(sm, ty, &seen)
+
+taint_escape_arg(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[target]; k = ex.kind
+ if k == EK_ADDROF || k == EK_TRY { taint_escape_arg(sc, st, ex.a, fi, ln, col); return }
+ if k == EK_CAST { taint_escape_arg(sc, st, ex.b, fi, ln, col); return }
+ if k == EK_STRUCT:
+  eb = ex.b; ec = ex.c
+  for i..ec { fv = ctx.lfields[eb + i].val; ft = sm.einfo[fv].ty; if ft != NO && can_receive_escape(sm, ft) { taint_escape_arg(sc, st, fv, fi, ln, col) } }
+  return
+ if k == EK_ARRAY:
+  ea = ex.a; eb = ex.b
+  for i..eb { ev = ctx.ids[ea + i]; et = sm.einfo[ev].ty; if et != NO && can_receive_escape(sm, et) { taint_escape_arg(sc, st, ev, fi, ln, col) } }
+  return
+ if k == EK_CALL && sm.einfo[ex.a].rk == RK_ENUM_VAL:
+  ed = ex.d; eival = ex.ival
+  for i..eival { av = ctx.cargs[ed + i].val; at = sm.einfo[av].ty; if at != NO && can_receive_escape(sm, at) { taint_escape_arg(sc, st, av, fi, ln, col) } }
+  return
+ if k == EK_SLICE:
+  ea = ex.a; bt = sm.einfo[ea].ty
+  if bt != NO && sm.tys[bt].kind == K_ARRAY && !safety_util.contains_mut_ptr0(sm, sm.tys[bt].a): taint_local_targets(sc, st, ea)
+  else: taint_escape_arg(sc, st, ea, fi, ln, col)
+  return
+ safety_borrow.taint_escape_target(sc, st, target, fi, ln, col)
+
+_emit_const_copy(sc *SCtx, id uint, msg str) uses alloc mem io:
+ if safety_util.set_has_add(&sc.seen_e114, id):
+  ex = sc.sm.ctx.exprs[id]; err_code(sc.sm.ctx, "E114", ex.file, ex.line, ex.col, msg)
+
+_check_const_tail(sc *SCtx, s, n, tty uint) uses alloc mem io:
+ if n == 0: return
+ ls = &sc.sm.ctx.stmts[sc.sm.ctx.ids[s + n - 1]]
+ if ls.kind == SK_EXPR: check_const_value(sc, ls.a, tty)
+
+_is_const_rooted(sc *SCtx, eid uint) bool:
+ sm = sc.sm; ctx = sm.ctx; cur = eid; d = 0
+ while cur != NO && cur < ctx.exprs.len && d < 32:
+  if safety_arena.is_const_recv(sc, cur): return true
+  ex = &ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_TRY || k == EK_SLICE: cur = ex.a
+  elif k == EK_CALL:
+   cei = &sm.einfo[ex.a]
+   if cei.rk == RK_METHOD && cei.r2 == 0 && ((sc.sum.ret_b[cei.r1] | sc.sum.ret_a[cei.r1]) & 1) != 0: cur = ctx.exprs[ex.a].a
+   else: return false
+  else: return false
+  d++
+ false
+
+check_const_write_target(sc *SCtx, target uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || target == NO: return
+ ex = &sc.sm.ctx.exprs[target]; k = ex.kind
+ if (k == EK_FIELD || k == EK_INDEX || k == EK_DEREF) && _is_const_rooted(sc, ex.a):
+  _emit_const_copy(sc, target, "cannot mutate through 'const' pointer or immutable target")
+
+check_const_value(sc *SCtx, id, tty uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || id == NO: return
+ sm = sc.sm
+ if tty != NO && !safety_util.contains_mut_ptr0(sm, tty): return
+ ty = sm.einfo[id].ty
+ if ty == NO || !safety_util.contains_mut_ptr0(sm, ty): return
+ ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
+ if k == EK_COALESCE { ea = ex.a; eb = ex.b; check_const_value(sc, ea, tty); check_const_value(sc, eb, tty); return }
+ if k == EK_TRY { check_const_value(sc, ex.a, tty); return }
+ if k == EK_CAST { check_const_value(sc, ex.b, ty); return }
+ if k == EK_IF:
+  d = &ctx.ifs[ex.a]; ts = d.th_s; tn = d.th_n; es = d.eb_s; en = d.eb_n; ls_ = d.el_s; ln_ = d.el_n
+  _check_const_tail(sc, ts, tn, tty); _check_const_tail(sc, es, en, tty)
+  for i..ln_ { el = &ctx.elifs[ls_ + i]; _check_const_tail(sc, el.b_s, el.b_n, tty) }
+  return
+ if k == EK_MATCH { eb = ex.b; ec = ex.c; for i..ec { ar = &ctx.arms[eb + i]; _check_const_tail(sc, ar.b_s, ar.b_n, tty) }; return }
+ if k == EK_CATCH { ea = ex.a; eb = ex.b; ec = ex.c; check_const_value(sc, ea, tty); for i..ec { ca = &ctx.carms[eb + i]; _check_const_tail(sc, ca.b_s, ca.b_n, tty) }; return }
+ if _is_const_rooted(sc, id): _emit_const_copy(sc, id, "cannot copy mutable pointer or slice out of 'const' target")
+
+check_const_ret(sc *SCtx, id uint) uses alloc mem io:
+ rt = if sc.fid != NO: sc.sm.fns[sc.fid].ret else: NO
+ check_const_value(sc, id, rt)
+
+check_const_match(sc *SCtx, scrut, bty uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || bty == NO || !safety_util.contains_mut_ptr0(sc.sm, bty): return
+ if _is_const_rooted(sc, scrut): _emit_const_copy(sc, scrut, "cannot copy mutable pointer or slice out of 'const' target")
+ else: check_const_value(sc, scrut, NO)
+
+check_const_for(sc *SCtx, iter, ety, fi, ln, col uint) uses alloc mem io:
+ if !sc.in_trust && !sc.fn_has_mem && ety != NO && safety_util.contains_mut_ptr0(sc.sm, ety) && _is_const_rooted(sc, iter):
+  if safety_util.set_has_add(&sc.seen_e114, iter): err_code(sc.sm.ctx, "E114", fi, ln, col, "cannot iterate mutable pointers or slices out of 'const' target")
+
+check_const_struct_lit(sc *SCtx, sid, id uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem: return
+ sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; eb = ex.b; ec = ex.c; si = &sm.structs[sid]; fs = si.f_s; fn_ = si.f_n
+ for i..ec:
+  lf = &ctx.lfields[eb + i]; lv = lf.val
+  fk = if lf.has_name: sm.field_idx(sid, lf.name) else: i
+  fty = if fk < fn_: sm.sfields[fs + fk].ty else: NO
+  check_const_value(sc, lv, fty)
+
+check_const_array_lit(sc *SCtx, id uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem: return
+ sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ea = ex.a; eb = ex.b; ty = sm.einfo[id].ty
+ et = if ty != NO && (sm.tys[ty].kind in K_ARRAY, K_SLICE): sm.tys[ty].a else: NO
+ for i..eb: check_const_value(sc, ctx.ids[ea + i], et)
+
+_slot_readonly(sum *safety_sum.SafetySum, fid, slot uint) bool:
+ if slot >= 64 || sum.mutates_slot(fid, slot) || sum.closes_slot(fid, slot) || sum.stores_to_global(fid, slot): return false
+ if ((sum.ret_b[fid] | sum.ret_a[fid]) & (1 << slot)) != 0: return false
+ if sum.stores.has(fid):
+  sp = sum.stores.spans[fid]
+  for d..sp.n { if (sum.stores.rows[sp.start + d] & (1 << slot)) != 0: return false }
+ true
+
+check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || rk == RK_BUILTIN: return
+ sm = sc.sm; ctx = sm.ctx
+ for ai..eival:
+  pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; pty = NO
+  if rk == RK_FN || rk == RK_METHOD:
+   if _slot_readonly(sc.sum, r1, pi + 1): continue
+   f = &sm.fns[r1]; if pi < f.par_n: pty = sm.fparams[f.par_s + pi].ty
+  elif rk == RK_IFACE_CALL:
+   im = &sm.imethods[sm.ifaces[r1].im_s + r2]; if pi < im.par_n: pty = sm.tids[im.par_s + pi]
+  elif rk == RK_ENUM_VAL:
+   vi = &sm.evars[sm.enums[r1].v_s + r2]; if ai < vi.f_n: pty = sm.vfields[vi.f_s + ai].ty
+  else:
+   ct = sm.einfo[ea].ty
+   if ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE):
+    t = sm.tys[ct]; if pi < t.b: pty = sm.tids[t.a + pi]
+  check_const_value(sc, av, pty)

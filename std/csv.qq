@@ -74,19 +74,19 @@ Table.close() uses alloc { pool.close(); cells.close(); row_starts.close(); src=
 _bad_delim(d byte) bool: d=='"'||d=='\n'||d=='\r'
 
 _read_quoted(src str,pos *uint,pool *str.Buf) _Cell!badquote uses alloc:
- p=*pos+1; st=p; n=src.len; po=pool.len; copied=false
- while true:
-  rel=str.index_of_byte(src[p..],'"') else badquote
+ p=*pos+1; n=src.len; po=pool.len
+ while str.index_of_byte(src[p..],'"') as rel:
   q=p+rel
   if q+1<n&&src[q+1]=='"':
-   pool.push(src[st..q+1]); copied=true; p=q+2; st=p
+   if p==q: pool.push_byte('"') else: pool.push(src[p..q+1])
+   p=q+2
   else:
    *pos=q+1
-   if copied:
-    if q>st: pool.push(src[st..q])
+   if pool.len!=po:
+    if q>p: pool.push(src[p..q])
     return _Cell{tag_off=_POOL_BIT|po len=pool.len-po}
-   return _Cell{tag_off=st len=q-st}
- _Cell{}
+   return _Cell{tag_off=p len=q-p}
+ fail badquote
 
 _end_quoted(src str,pos *uint,delim byte) uint!badquote:
  p=*pos; n=src.len
@@ -106,15 +106,16 @@ Reader._no_quote_until(raw_end uint) bool:
 
 Reader._parse_row(cells *vec.Vec<_Cell>,pool *str.Buf)!badquote uses alloc:
  n=src.len; d=delim
- has_nl=false
- line_end=if off=str.index_of_byte(src[pos..],'\n') { has_nl=true; pos+off } else: n
- raw_end=if has_nl&&line_end>pos&&src[line_end-1]=='\r': line_end-1 else: line_end
- if _no_quote_until(raw_end):
-  i=pos
-  while str.index_of_byte(src[i..raw_end],d) as off { cells.push(_Cell{tag_off=i len=off}); i+=off+1 }
-  cells.push(_Cell{tag_off=i len=raw_end-i})
-  pos=if has_nl: line_end+1 else: n
-  return
+ // An opening quote already rules out a plain row, including when the field spans lines.
+ if pos>=n||src[pos]!='"':
+  line_end=if off=str.index_of_byte(src[pos..],'\n'): pos+off else: n
+  raw_end=if line_end<n&&line_end>pos&&src[line_end-1]=='\r': line_end-1 else: line_end
+  if _no_quote_until(raw_end):
+   i=pos
+   while str.index_of_byte(src[i..raw_end],d) as off { cells.push(_Cell{tag_off=i len=off}); i+=off+1 }
+   cells.push(_Cell{tag_off=i len=raw_end-i})
+   pos=if line_end<n: line_end+1 else: n
+   return
  while true:
   if pos<n&&src[pos]=='"':
    cells.push(_read_quoted(src,&pos,pool)?)
@@ -192,20 +193,31 @@ parse_all(src str,delim byte = ',') Table!badquote uses alloc:
   row_starts.push(cells.len)
  Table{=src pool cells row_starts}
 
-/// Appends one RFC 4180 field to `out`, quoting iff `val` contains `delim`, `"`, `\n`, or `\r`.
+/// Appends one RFC 4180 field to `out`. Quotes the field if `val` contains `delim`, `"`, `\n`, or `\r`.
 write_field(out *str.Buf,val str,delim byte = ',') uses alloc:
- needs=false
- for c in val:
-  if c==delim||c in '"','\n','\r' { needs=true; break }
- if !needs { out.push(val); return }
+ // Short plain fields need one pass. On long fields the bulk scan also finds the first quote to double.
+ if val.len<64:
+  needs=false
+  for c in val:
+   if c==delim||c in '"','\n','\r' { needs=true; break }
+  if !needs { out.push(val); return }
+ q=str.index_of_byte(val,'"')??val.len
+ if val.len>=64&&q==val.len&&str.index_of_byte(val,delim)==none&&str.index_of_byte(val,'\n')==none&&str.index_of_byte(val,'\r')==none:
+  out.push(val); return
  out.push_byte('"')
  i=0
- while str.index_of_byte(val[i..],'"') as off:
-  out.push(val[i..i+off]); out.push("\"\""); i+=off+1
- out.push(val[i..]); out.push_byte('"')
+ while q<val.len:
+  if q>i: out.push(val[i..q])
+  out.push("\"\""); i=q+1
+  if i==val.len: break
+  off=str.index_of_byte(val[i..],'"') else break
+  q=i+off
+ if i<val.len: out.push(val[i..])
+ out.push_byte('"')
 
-/// Appends one RFC 4180 row (delim-separated fields plus `\n`) to `out`.
+/// Appends a row plus `\n`, quoting a lone empty field to distinguish it from a blank row.
 write_row(out *str.Buf,cols []str,delim byte = ',') uses alloc:
+ if cols.len==1&&cols[0].len==0 { out.push("\"\"\n"); return }
  for i,col in cols:
   if i>0: out.push_byte(delim)
   write_field(out,col,delim)
@@ -311,3 +323,19 @@ test "csv 10000-row stress":
  assert(n==10000&&qcnt==200)
  t=parse_all(buf.as_str())?
  assert(t.rows()==10000&&t.get(0,2)=="note, \"0\""&&t.get(9999,0)=="9999"&&t.get(9999,2)=="active")
+
+test "csv writer distinguishes one empty field from a blank record":
+ out=str.buf_new()
+ write_row(&out,[""])
+ write_row(&out,["",""],';')
+ assert(out.as_str()=="\"\"\n;\n")
+ t=parse_all(out.as_str(),';')?
+ assert(t.rows()==2&&t.row_len(0)==1&&t.get(0,0)==""&&t.row_len(1)==2)
+
+test "csv long fields, custom delimiters and doubled quotes":
+ name=str.repeat("茶",22)
+ b=str.buf_new(); b.push(name.as_str()); b.push(";\"\"")
+ out=str.buf_new()
+ write_row(&out,[b.as_str(),name.as_str(),""],';')
+ r=reader(out.as_str(),';'); row=row_new()
+ assert(r.next_row(&row)?&&row.len()==3&&row.get(0)==b.as_str()&&row.get(1)==name.as_str()&&row.get(2)=="")

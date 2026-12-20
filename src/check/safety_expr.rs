@@ -11,7 +11,7 @@ impl Checker<'_> {
         let (e, span) = arena.get_expr(id);
         if let Some(&ExprRes::FnVal(f)) = self.expr_res.get(&id) { self.check_par_call_send(f, span, sc); }
         let mut dfe = 0u64;
-        let esc = match e {
+        match e {
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } =>
                 return self.safety_if(arena, &IfParts { cond_bind, cond: *cond, then_body, elifs, else_body }, sum, sc, st, dest, &mut dfe),
             Expr::MatchExpr { scrut, arms } => return self.safety_match(arena, *scrut, arms, sum, sc, st, dest, &mut dfe),
@@ -21,6 +21,10 @@ impl Checker<'_> {
                 sc.in_trust = prev;
                 return r;
             }
+            _ => {}
+        }
+        if ret_pos { let rt = sc.auto.caller.map(|f| self.fns[f.0 as usize].ret); self.check_const_value(arena, id, rt, sum, sc); }
+        let esc = match e {
             Expr::Ident(n) => {
                 if self.is_local_expr(id) && let Some(v) = sc.lookup(n) {
                     if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{n}'")); }
@@ -50,7 +54,7 @@ impl Checker<'_> {
                 false
             }
             Expr::ArrayLit(es) => {
-                self.check_elements((arena, sum, st), sc, id, es.iter().copied(), span);
+                self.check_const_array_lit(arena, id, es, sum, sc); self.check_elements((arena, sum, st), sc, id, es.iter().copied(), span);
                 let mut a = false;
                 for (i, &x) in es.iter().enumerate() {
                     a |= self.operand(arena, x, sum, sc, st, i + 1 < es.len());
@@ -60,7 +64,7 @@ impl Checker<'_> {
             Expr::StructLit { fields, .. } => {
                 let ty = self.expr_ty[id.0 as usize];
                 self.check_chan_send(ty, span, sc);
-                if ty != NO_TY && let Ty::Struct(sid) = *self.types.get(ty) { self.check_struct_lit_init(sid, ty, fields, span, sc); }
+                if ty != NO_TY && let Ty::Struct(sid) = *self.types.get(ty) { self.check_const_struct_lit(arena, sid, fields, sum, sc); self.check_struct_lit_init(sid, ty, fields, span, sc); }
                 self.check_elements((arena, sum, st), sc, id, fields.iter().map(|f| f.value), span);
                 let sid_opt = (ty != NO_TY).then(|| if let Ty::Struct(s) = *self.types.get(ty) { Some(s) } else { None }).flatten();
                 let mut a = false;
@@ -89,9 +93,9 @@ impl Checker<'_> {
             }
             Expr::Unary { inner, .. } => { self.safety_expr(arena, *inner, sum, sc, st, Dest::Read); false }
             Expr::Deref(inner) => {
-                self.safety_expr(arena, *inner, sum, sc, st, Dest::Read);
+                let be = self.safety_expr(arena, *inner, sum, sc, st, Dest::Read);
                 if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
-                false
+                be && self.deref_escapes(arena, id, sc, st)
             }
             Expr::Field { base, name } => {
                 self.plan_projection(arena, sc, sum, id, *base, dest);
@@ -168,21 +172,7 @@ impl Checker<'_> {
                 }
                 return ie || ae;
             }
-            Expr::Lambda { .. } => {
-                if let Some(ExprRes::Closure { captures, .. }) = self.expr_res.get(&id).cloned() {
-                    for (cn, _, is_s) in &captures {
-                        if !is_s && let Some(v) = sc.lookup(cn) {
-                            if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("closure captures closed/freed variable '{cn}'")); }
-                            else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("closure captures moved owning value '{cn}'")); }
-                            else if let Some(&(own, mutation)) = st.invalidated.get(&v) {
-                                let on = sc.name_of(own).to_string();
-                                self.emit_e130(sc, id.0, span, format!("use of '{cn}' invalidated by mutation of '{on}'"), mutation);
-                            }
-                        }
-                    }
-                    !captures.is_empty()
-                } else { false }
-            }
+            Expr::Lambda { .. } => self.safety_lambda(id, span, sum, sc, st),
             _ => false,
         };
         if ret_pos && !st.diverged && sc.esc_ret && esc {
@@ -255,6 +245,7 @@ impl Checker<'_> {
         let mut recv_esc = false;
         if !matches!(ce, Expr::Ident(_)) || matches!(res, None | Some(ExprRes::Local(_))) { recv_esc = self.safety_expr(arena, callee, sum, sc, st, Dest::Read); }
         let ord = self.call_arg_order.get(&id).cloned();
+        self.check_const_call_args(arena, callee, args, res.as_ref(), ord.as_deref(), sum, sc);
         let wide = args.len() >= 64 || ord.as_ref().is_some_and(|o| o.iter().any(|&p| p >= 63));
         let track = matches!(res, Some(ExprRes::IfaceCall { .. })) || matches!(res.as_ref(),
             Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) if wide || !sum.fn_stores_arg[f.0 as usize].is_empty());

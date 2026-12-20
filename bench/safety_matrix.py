@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import re
 import tempfile
@@ -109,6 +109,16 @@ def eval_check(qq_bin: str, case: Case, src: str, env: dict[str, str], cwd: str 
         return RunResult(False, f"got {tag}", out)
 
     return RunResult(False, f"bad-exp:{case.expected}", out)
+
+
+def paired_seed_case(case: Case) -> Case:
+    # qqc delegates direct ARM64 to its sibling bin/qq, which can differ from --selfhost.
+    if case.kind != "run":
+        return case
+    profiles = tuple(p for p in case.profiles if p[1][:2] != ("-t", "aarch64"))
+    if not profiles:
+        raise ValueError(f"{case.name} needs a Stage 0 runtime profile")
+    return replace(case, profiles=profiles)
 
 
 def eval_run(qq_bin: str, case: Case, src: str, out_dir: str, env: dict[str, str]) -> RunResult:
@@ -281,7 +291,8 @@ def main(argv: list[str]) -> int:
             futs = {}
             for c in cases:
                 if run_s0:
-                    futs[pool.submit(run_case, stage0_bin, "s0", c, tmp_dir, env, False)] = ("s0", c.name)
+                    seed = paired_seed_case(c) if run_sh else c
+                    futs[pool.submit(run_case, stage0_bin, "s0", seed, tmp_dir, env, False)] = ("s0", c.name)
                 if run_sh:
                     futs[pool.submit(run_case, selfhost_bin, "sh", c, tmp_dir, env, not args.strict)] = ("sh", c.name)
             for fut in as_completed(futs):

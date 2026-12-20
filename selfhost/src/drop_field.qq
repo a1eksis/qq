@@ -48,10 +48,42 @@ closed_bits(sc *SCtx, st *State, v uint, nm str) byte:
   lv=if p.maybe: LV_BOTH else: LV_DEAD
  lv
 
+_inline(sm *Sema, ty uint) bool:
+ t=sm.tys[ty]
+ t.kind==K_STRUCT && !sm.structs[t.a].is_packed && !explicit_close(sm,ty)
+
+// A fresh address binding proves the pointee until a rebind or address-taking.
+_root(sc *SCtx, target uint) uint:
+ sm=sc.sm; id=target
+ while true:
+  if sm.einfo[id].rk==RK_LOCAL: return sm.einfo[id].r1
+  e=sm.ctx.exprs[id]
+  if !(e.kind in EK_FIELD,EK_INDEX,EK_DEREF): return NO
+  id=e.a; base=sm.einfo[id]; if base.ty==NO: return NO
+  t=sm.tys[base.ty]
+  if t.kind==K_PTR:
+   if sc.in_trust || sc.loops.len!=0 || sc.defer_base!=0 || base.rk!=RK_LOCAL: return NO
+   if e.kind!=EK_DEREF && !_inline(sm,t.a): return NO
+   return sc.dl.pointees.get(base.r1) ?? NO
+  if t.kind!=K_ARRAY && !_inline(sm,base.ty): return NO
+ NO
+
+bind_addr(sc *SCtx, lid, eid uint) uses alloc mem:
+ e=sc.sm.ctx.exprs[eid]
+ if e.kind!=EK_ADDROF: return
+ v=if sc.sum.is_owning_expr(sc.sm,e.a): _root(sc,e.a) else: safety_projection.descriptor_local(sc,e.a)
+ if v!=NO: sc.dl.pointees.set(lid,v)
+
 note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) uses alloc mem io:
- sm=sc.sm; ei=sm.einfo[target]; base=sm.einfo[sm.ctx.exprs[target].a]; v=base.r1
- if base.rk!=RK_LOCAL || ei.rk!=RK_FIELD || ei.r3!=0 || v>=sc.dl.nloc || sc.dl.elig[v]==0 || v>=st.live.len: return
- if sc.dl.loc_info[v].no_init || sm.structs[ei.r1].is_packed || explicit_close(sm,base.ty): return
+ sm=sc.sm; ei=sm.einfo[target]; base=sm.einfo[sm.ctx.exprs[target].a]
+ direct=base.rk==RK_LOCAL && ei.rk==RK_FIELD && ei.r3==0
+ v=if direct: base.r1 else: _root(sc,target)
+ if v>=sc.dl.nloc || sc.dl.elig[v]==0 || v>=st.live.len || sc.dl.loc_info[v].no_init: return
+ if direct:
+  if sm.structs[ei.r1].is_packed || explicit_close(sm,base.ty): return
+ else:
+  if reinit || (st.live[v]!=LV_LIVE && !pending_close(sc,st,v)): return
+  for p in st.cpaths { if p.vid==v: return }
  lv=if reinit: closed_bits(sc,st,v,sm.sfields[sm.structs[ei.r1].f_s+ei.r2].name) else: LV_LIVE
  s=sm.ctx.stmts[sid]
  if lv==0 { emit_e123(sc,target,s.file,s.line,s.col,"cannot replace a field with a closed subfield"); return }
@@ -59,7 +91,7 @@ note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) u
   if has_u(&own.b,v) || has_u(&own.a,v): emit_e130(sc,target,s.file,s.line,s.col,"replacement value borrows from the record being updated",SourceLoc{})
   _=safety_defer.check_cleanup_borrow(sc,st,v,ei.ty,target,s.file,s.line,s.col,target)
   sc.dl.loc_info[v].has_field_rep=true
- lc=&sc.dl; k=sid<<16; child=_slot(lc,v,ei.r2)
+ lc=&sc.dl; k=sid<<16; child=if direct: _slot(lc,v,ei.r2) else: NO
  if idx=lc.rep_idx.get(k) { lc.reps[idx].live|=lv; lv=lc.reps[idx].live }
  else { lc.rep_idx.set(k,lc.reps.len); lc.reps.push(RawRep{=sid target child lid=v live=lv in_trust=sc.in_trust}) }
  if lv==LV_BOTH: lc.fields[child].mixed=true

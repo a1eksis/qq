@@ -20,10 +20,10 @@ check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false) uses alloc mem 
    if g.val != NO { safety_defer.state_reset_n(&st, 0); _=safety_expr.safety_expr(&sc, g.val, &st, drop_live.DEST_MOVE) }
  for fi in from..to:
   if drop_plan.is_helper(sm, fi): continue
-  fp = &sm.fns[fi]; f_recv = fp.recv; f_ret = fp.ret; f_deff = fp.decl_eff; f_mod = fp.module; f_nloc = fp.nlocals; f_ps = fp.par_s; f_pn = fp.par_n; f_bs = fp.body_s; f_bn = fp.body_n; f_fi = fp.file; f_ln = fp.line; f_col = fp.col
+  fp = &sm.fns[fi]; f_recv = fp.recv; f_ret = fp.ret; f_deff = fp.decl_eff; f_mod = fp.module; f_nloc = fp.nlocals; f_cn = fp.cap_n; f_ps = fp.par_s; f_pn = fp.par_n; f_bs = fp.body_s; f_bn = fp.body_n; f_fi = fp.file; f_ln = fp.line; f_col = fp.col
   esc_ret = safety_util.is_escape_ty0(sm, f_ret); fn_mem = (f_deff & tys.EFF_MEM) != 0
   skip_s = !has_chan || safety_util.is_sync_mod(sm.ctx, f_mod) || lambda.is_par_mod(sm.ctx, f_mod)
-  has_r = f_recv != NO; nloc = if has_r: f_nloc + 1 else: f_nloc; svid = if has_r: f_nloc else: NO
+  has_r = f_recv != NO; nloc = f_nloc + (if has_r: 1 else: 0) + f_cn; svid = if has_r: f_nloc else: NO
   safety_defer.reset_sctx(&sc, nloc, svid, fi, esc_ret, fn_mem, skip_s, fc.warn_leaks); sc.has_rd = false
   safety_arena.zero_uvec(&sc.born, nloc); safety_arena.zero_bvec(&sc.const_views, nloc); sc.lseq = 0; sc.cloop = 0
   drop_live.live_reset(&sc.dl, fi, nloc); safety_defer.state_reset_n(&st, nloc); fe = 0
@@ -55,7 +55,7 @@ safety_place(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  if k == EK_IDENT:
   _=safety_expr.safety_expr(sc, id, st, drop_live.DEST_READ)
   ei = &sm.einfo[id]
-  if ei.rk == tys.RK_LOCAL: return true
+  if ei.rk == tys.RK_LOCAL { if sc.dl.pointees.len>0 { _=sc.dl.pointees.remove(ei.r1) }; return true }
   if ei.rk == tys.RK_WITH_FIELD: return ei.r1 < sc.with_has.len && sc.with_has[ei.r1] != 0 && sc.with_roots[ei.r1].is_local_esc
   return false
  ea = ex.a
@@ -104,6 +104,7 @@ consume_place(sc *SCtx, id uint, st *State) uses alloc mem io:
 
 close_vid(sc *SCtx, cid, vid uint, path str, fi, ln, col uint, st *State, kd str, key uint, skip uint=NO) uses alloc mem io:
  ctx = sc.sm.ctx
+ if safety_arena.is_cap_vid(sc, vid) { msg = f"cannot close captured variable '{lname(sc, vid)}' inside closure"; emit_e123(sc, cid, fi, ln, col, ctx.sp.take(&msg)); return }
  if vid < st.flags.len:
   fl = st.flags[vid]
   if (fl & FL_MOVED) != 0 { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&ctx.sp, "use of moved owning value '", nm, "'") }) }
@@ -201,7 +202,8 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
    view=array_view(sm,sbt,vt)
    if rhs_e: pa = is_param_alias_expr(sc, st, sb)
    if st.borrows.len > 0: safety_field.move_views(sc, st, sb, vid, vt)
-   esc = safety_expr.safety_expr(sc, sb, st, drop_live.DEST_MOVE)
+   safety_index.check_const_value(sc, sb, vt); esc = safety_expr.safety_expr(sc, sb, st, drop_live.DEST_MOVE)
+   drop_field.bind_addr(sc,vid,sb)
    if ctx.exprs[sb].kind == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(vt)): esc = true
   elif !sc.in_trust && !sc.fn_has_mem && vt < sm.ty_flags.len && (sm.ty_flags[vt] & 4) != 0:
    msg = f"uninitialized variable '{ctx.stmts[sid].s}' contains non-null pointer, interface, or fn pointer '{sm.fmt_ty(vt)}'"
@@ -217,25 +219,26 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
  elif k == SK_USE:
   vt = si.var_ty; vid = si.var_id; ex_ = si.extra; _mb(sc, vid); pa = is_param_alias_expr(sc, st, sa)
   if st.borrows.len > 0: safety_field.move_views(sc, st, sa, vid, vt)
-  esc = safety_expr.safety_expr(sc, sa, st, drop_live.DEST_MOVE)
+  safety_index.check_const_value(sc, sa, vt); esc = safety_expr.safety_expr(sc, sa, st, drop_live.DEST_MOVE)
   if !sc.skip_send: check_chan_send(sc, vt, fi, ln, col)
   state_bind_expr(sc, st, vid, esc, pa, sa)
+  drop_field.bind_addr(sc,vid,sa)
   safety_index.note_const_view(sc, vid, vt); bind_globals(sc, vid, sa, st)
   if vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_RAII; sc.has_rd = true }
   if ex_ != NO: safety_defer.register_raii(sc, sid, vid, sa, fi, ln, col, st)
  elif k == SK_UNPACK: safety_alias.unpack(sc,sid,st,fe)
  elif k == SK_INCDEC:
-  _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_PLACE); drop_live.note_arm(sc, true, sid, sa, st)
+  _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_PLACE); safety_index.check_const_write_target(sc, sa); drop_live.note_arm(sc, true, sid, sa, st)
   invalidate_target(sc, st, sa, sa | (1 << 30), fi, ln, col)
   if !sc.in_trust && st.arena.len > 0 && (safety_sum.in_ar_place(sm, &sc.sum.is_ar, sa) || safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, sa)): invalidate_target_arena(sc, st, sa, fi, ln, col)
  elif k == SK_WITH:
   wl = si.var_id; ip = escape_store_target(sc, st, sa, true).len > 0
   vid = local_root_vid(sm, sa)
-  ee = safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ)
+  safety_index.check_const_value(sc, sa, NO); ee = safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ)
   il = ee || (!sm.is_ptr(sm.einfo[sa].ty) && vid != NO)
   if wl < sc.nloc:
-   while sc.with_has.len <= wl { sc.with_has.push(0); sc.with_roots.push(WithRoot{is_param_esc=false is_local_esc=false vid=NO}) }
-   sc.with_has[wl] = 1; sc.with_roots[wl] = WithRoot{is_param_esc=ip is_local_esc=il vid=vid}
+   ic = safety_arena.is_const_recv(sc, sa); while sc.with_has.len <= wl { sc.with_has.push(0); sc.with_roots.push(WithRoot{is_param_esc=false is_local_esc=false vid=NO}) }
+   sc.with_has[wl] = if ic: 3 else: 1; sc.with_roots[wl] = WithRoot{is_param_esc=ip is_local_esc=il vid=vid}
  elif k == SK_FAIL { safety_defer.function_exit(sc,NO,st,fe); st.diverged = true }
  elif k == SK_BREAK { safety_defer.loop_jump(sc, true, st, fe); st.diverged = true }
  elif k == SK_CONT { safety_defer.loop_jump(sc, false, st, fe); st.diverged = true }
@@ -253,6 +256,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
  elif k == SK_MATCH: return safety_match(sc, sa, sb, sc_, st, dest, fe)
  elif k == SK_WHILE:
   vid = if sfl: si.var_id else: NO; wty = if sfl: si.var_ty else: NO; cc = sfl && sc.sum.is_owning_ty(sm, wty)
+  if sfl: safety_index.check_const_value(sc, sa, NO)
   v0o = own_new(); _safety_loop(sc, sa, vid, NO, false, false, &v0o, cc, NO, se, sf, sb, sc_, st, fe, sid, wty, fi, ln, col)
  elif k == SK_FOR_RANGE:
   vid = si.var_id; _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ); _=safety_expr.safety_expr(sc, sb, st, drop_live.DEST_READ)
@@ -262,10 +266,9 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   ipa = is_param_alias_expr(sc, st, sa)
   ie = safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ)
   iown = expr_owners(sc, sa, st)
-  if sm.tys[sm.einfo[sa].ty].kind == tys.K_ARRAY || sm.vec_buf_elem(sm.einfo[sa].ty) != NO:
-   collect_place_owners(sc, sa, st, &iown.b)
-  if sc.sum.is_owning_ty(sm, vt):
-   emit_e123(sc, sa, fi, ln, col, "cannot move owning element out of iterator in 'for'; index with '&' instead")
+  if sm.tys[sm.einfo[sa].ty].kind == tys.K_ARRAY || sm.vec_buf_elem(sm.einfo[sa].ty) != NO: collect_place_owners(sc, sa, st, &iown.b)
+  safety_index.check_const_for(sc, sa, vt, fi, ln, col)
+  if sc.sum.is_owning_ty(sm, vt) { emit_e123(sc, sa, fi, ln, col, "cannot move owning element out of iterator in 'for'; index with '&' instead") }
   im = sc.iter_own.len
   if iown.b.len>0: safety_index.reserve_iter(sc,&iown.b,vt)
   if iown.b.len>0 && safety_field.copied_row(sm,vt): safety_field.trim_tables(&iown.b,0)
@@ -285,27 +288,29 @@ array_view(sm *tys.Sema,src,dst uint) bool:
 
 _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; s0 = &ctx.stmts[sid]; sa = s0.a; sb = s0.b; sc_ = s0.c; fi = s0.file; ln = s0.line; col = s0.col
- im = sc.idx_own.len
- if safety_util.expr_has_indirect_target(sm, sa):
-  t=ctx.exprs[sa]
-  safety_index.reserve_index(sc,st,sa,if t.kind==EK_INDEX: t.a else: sa)
- is_set = sb == AO_SET
- tek = ctx.exprs[sa].kind; is_loc = tek == EK_IDENT && safety_util.is_local_expr(sm, sa)
+ im=sc.idx_own.len; tek=ctx.exprs[sa].kind; vk=ctx.exprs[sc_].kind
+ indirect=if tek==EK_IDENT: NO else: safety_util.indirect_target(sm,sa)
+ if indirect==EK_INDEX: _=safety_expr.safety_expr(sc,sa,st,drop_live.DEST_PLACE)
+ // Pure reads need no reservation. An owning name can move even without a call.
+ if indirect!=NO && (vk>EK_IDENT || (vk==EK_IDENT && sc.sum.is_owning_expr(sm,sc_))):
+  safety_index.reserve_index(sc,st,sa,if tek==EK_INDEX: ctx.exprs[sa].a else: sa)
+ is_set = sb == AO_SET; is_loc = tek == EK_IDENT && safety_util.is_local_expr(sm, sa)
  sct = sm.einfo[sc_].ty; sc_esc = sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0
  rhs_e = is_set && is_loc && sc_esc
  pa = if rhs_e: is_param_alias_expr(sc, st, sc_) else: false
  if rhs_e && st.borrows.len > 0 && sm.sinfo[sid].is_new: safety_field.move_views(sc, st, sc_, sm.einfo[sa].r1, sm.einfo[sa].ty)
  is_disc = is_set && tek == EK_IDENT && ctx.exprs[sa].s == "_"; dest = if is_disc: drop_live.DEST_DISC elif is_set: drop_live.DEST_MOVE else: drop_live.DEST_READ
- vesc = if ctx.exprs[sc_].kind > EK_NONE: safety_expr.safety_expr(sc, sc_, st, dest) else: false
+ if is_set && !is_disc { safety_index.check_const_value(sc, sc_, sm.einfo[sa].ty) }
+ vesc = if vk<=EK_NONE: false elif sb==AO_QQ && indirect==EK_INDEX: safety_expr.lazy_expr(sc,sc_,st,drop_live.DEST_MOVE) else: safety_expr.safety_expr(sc,sc_,st,dest)
  sc.idx_own.len = im
  if is_disc: return
  tt = sm.einfo[sa].ty
- if is_set && ctx.exprs[sc_].kind == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(tt)): vesc = true
+ if is_set && vk == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(tt)): vesc = true
  if is_set && is_loc:
   view=array_view(sm,sct,tt)
   if !sc.skip_send: check_chan_send(sc, tt, fi, ln, col)
   vid = sm.einfo[sa].r1
-  if sm.sinfo[sid].is_new { note_local(sc,vid,tt,fe) }
+  if sm.sinfo[sid].is_new { note_local(sc,vid,tt,fe); drop_field.bind_addr(sc,vid,sc_) }
   else:
    if vid < st.flags.len && (st.flags[vid] & FL_RD) != 0:
     emit_e123(sc, sa, fi, ln, col, trust { pool.join3(&ctx.sp, "cannot reassign '", ctx.exprs[sa].s, "' while managed by 'use'/'defer'") })
@@ -318,24 +323,23 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
   safety_index.note_const_view(sc, vid, tt)
   if sm.sinfo[sid].is_new: drop_live.reg_elig(sc, st, vid, tt, fi, ln, col, false, false)
   return
- table=if is_set && sc_esc: safety_field.store_table(sm,sa) else: NO
- rt = if is_set: local_root_vid(sm, if table==NO: sa else: table) else: NO
  need_own = is_set && sc_esc
  own = if need_own: expr_owners(sc, sc_, st) else: own_new()
  if !is_set || tek != EK_IDENT:
   skip_t = false
-  if is_set && tek == EK_FIELD && st.cpaths.len > 0:
+  if indirect!=EK_INDEX && is_set && tek==EK_FIELD && st.cpaths.len>0:
    vp0 = extract_var_path(sc, sa)
    if vp0.ok && vp0.path.len > 0 && vp0.vid < st.flags.len && (st.flags[vp0.vid] & (FL_CLOSED | FL_MOVED)) == 0 && state_is_path_closed(sc, st, vp0.vid, vp0.path):
     _=safety_expr.safety_expr(sc, ctx.exprs[sa].a, st, drop_live.DEST_READ); skip_t = true
-  if !skip_t: _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_PLACE)
-  if is_set && tek==EK_FIELD && sc.sum.is_owning_expr(sm,sa): drop_field.note_replace(sc, st, sid, sa, skip_t, &own)
- invalidate_target(sc, st, sa, sa | (1 << 30), fi, ln, col); drop_live.note_arm(sc, true, sid, sa, st)
+  if indirect!=EK_INDEX && !skip_t: _=safety_expr.safety_expr(sc,sa,st,drop_live.DEST_PLACE)
+  if is_set && (tek in EK_FIELD,EK_INDEX,EK_DEREF) && sc.sum.is_owning_expr(sm,sa): drop_field.note_replace(sc, st, sid, sa, skip_t, &own)
+ safety_index.check_const_write_target(sc, sa); invalidate_target(sc, st, sa, sa | (1 << 30), fi, ln, col); drop_live.note_arm(sc, true, sid, sa, st)
  if !sc.in_trust && st.arena.len > 0 && (safety_sum.in_ar_place(sm, &sc.sum.is_ar, sa) || safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, sa)): invalidate_target_arena(sc, st, sa, fi, ln, col)
  if is_set:
   if st.cpaths.len > 0 || tek == EK_INDEX:
    vp = extract_var_path(sc, sa); if vp.ok: state_revive_path(sc, st, vp.vid, vp.path)
   if need_own:
+   table=safety_field.store_table(sm,sa); rt=local_root_vid(sm,if table==NO: sa else: table)
    if table!=NO && (own.b.len>0 || own.a.len>0):
     use aliases=safety_alias.store_aliases(sc,st,rt,table)
     for v in aliases: state_add_owners(st,v,&own)
@@ -351,7 +355,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
 _is_owning_opt(sc *SCtx, eid uint) bool { sm = sc.sm; t = sm.tys[sm.einfo[eid].ty]; t.kind == tys.K_OPT && sc.sum.is_owning_ty(sm, t.a) }
 
 _bind_if(sc *SCtx, dst *State, src *State, cond, vid, vty uint, bk byte, bkey uint, ce, cpa bool) uses alloc mem io:
- _mb(sc, vid); cown = expr_owners(sc, cond, src)
+ safety_index.check_const_value(sc, cond, NO); _mb(sc, vid); cown = expr_owners(sc, cond, src)
  if _is_owning_opt(sc, cond) { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = bk; sc.dl.br_key = bkey; consume_place(sc, cond, dst); sc.dl.br_kind = ok; sc.dl.br_key = oky }
  state_bind(dst, vid, ce, cpa, cown); safety_index.note_const_view(sc, vid, vty); cx = &sc.sm.ctx.exprs[cond]
  drop_live.reg_elig(sc, dst, vid, vty, cx.file, cx.line, cx.col, false, false)
@@ -446,7 +450,7 @@ safety_match(sc *SCtx, scrut, a_s, a_n uint, st *State, dest byte, fe *uint) boo
     pi = &sm.pinfo[ap_s + j]; pb_s = pi.b_s; pb_n = pi.b_n
     for bi..pb_n:
      pb = sm.pbinds[pb_s + bi]; if pb.var_id == NO: continue
-     _mb(sc, pb.var_id); safety_index.note_const_view(sc, pb.var_id, pb.ty)
+     _mb(sc, pb.var_id); safety_index.note_const_view(sc, pb.var_id, pb.ty); safety_index.check_const_match(sc, scrut, pb.ty)
      if patterns.bind_payload(sc, &sa, pb, scrut, se, spa, &sown) { binds_own = true; drop_live.reg_elig(sc, &sa, pb.var_id, pb.ty, a_fi, a_ln, a_col, false, false) }
    if binds_own { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = drop_live.AK_MATCH; sc.dl.br_key = a_s + i; consume_place(sc, scrut, &sa); sc.dl.br_kind = ok; sc.dl.br_key = oky; drop_live.note_match_ignores(sc, a_s + i, ap_s, ap_n, a_fi, a_ln, a_col) }
   if sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)

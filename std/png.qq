@@ -221,7 +221,7 @@ _expand_rgba(rb []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses alloc:
 decode(data []byte) Image!PngErr uses alloc:
  if data.len < 33 || (data[..8] as str) != _PNG_SIG: fail badpng
  pos uint = 8; w uint = 0; h uint = 0; ctype byte = 0
- seen_ihdr = false; seen_idat = false; seen_iend = false; idat_done = false
+ seen_ihdr = false; seen_idat = false; seen_iend = false; idat_done = false; seen_plte = false
  idat = str.buf_new()
  while pos < data.len:
   if data.len - pos < 12: fail badpng
@@ -252,7 +252,8 @@ decode(data []byte) Image!PngErr uses alloc:
   else:
    if seen_idat: idat_done = true
    if tag == "PLTE":
-    if ctype == 0 || ctype == 4 || seen_idat || clen == 0 || clen > 768 || clen % 3 != 0: fail badpng
+    if seen_plte || ctype == 0 || ctype == 4 || seen_idat || clen == 0 || clen > 768 || clen % 3 != 0: fail badpng
+    seen_plte = true
    elif (tag[0] & 0x20) == 0: fail badpng
  if !seen_ihdr || !seen_idat || !seen_iend || pos != data.len: fail badpng
  z = idat[..]
@@ -342,3 +343,9 @@ test "png encode/decode roundtrip (RGBA, RGB, filters, adversarial)":
  assert(e_err == 5)
  encode_rgb(1, 1, rgba[..2], &enc) !badsize: e_err = 6 !_: e_err = 9
  assert(e_err == 6)
+ // Duplicate PLTE and trailing junk inside IDAT zlib stream must fail.
+ pal byte[3] = [255, 0, 0]; zok byte[16] = [0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, 0, 0, 0, 0, 0, 0x00, 0x05, 0x00, 0x01]
+ zjk byte[20] = [0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, 0, 0, 0, 0, 0, 0x4a, 0x55, 0x4e, 0x4b, 0x00, 0x05, 0x00, 0x01]
+ dp = str.buf_new(); dp.push(_PNG_SIG); _write_chunk(&dp, "IHDR", bh[..]); _write_chunk(&dp, "PLTE", pal[..]); _write_chunk(&dp, "PLTE", pal[..]); _write_chunk(&dp, "IDAT", zok[..]); _write_chunk(&dp, "IEND", bh[..0])
+ jk = str.buf_new(); jk.push(_PNG_SIG); _write_chunk(&jk, "IHDR", bh[..]); _write_chunk(&jk, "IDAT", zjk[..]); _write_chunk(&jk, "IEND", bh[..0])
+ assert(_dec_err(dp[..]) == 1 && _dec_err(jk[..]) == 3)

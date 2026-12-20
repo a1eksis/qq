@@ -4,6 +4,16 @@ use qq::cli::load_and_check_opts_std;
 use std::process::Command;
 
 #[test]
+fn std_imports_follow_the_configured_root() {
+    let dir = TempDir::new("custom_std");
+    dir.write("libqq/amount.qq", "num() uint: 3\n");
+    dir.write("libqq/calc.qq", "import std/amount: num\nvalue() uint: num()\n");
+    let main = dir.write("main.qq", "import std/calc as c\nf() uint: c.value()\n");
+    let result = load_and_check_opts_std(&[main], CheckOpts::default(), Some(&dir.0.join("libqq")));
+    assert!(result.is_ok());
+}
+
+#[test]
 fn standard_library_identity() {
     // std spoofing blocked
     let sp_dir = TempDir::new("spoof");

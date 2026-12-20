@@ -197,7 +197,7 @@ _open_impl(path str, strict bool) Db!KvErr uses alloc io:
  if pk == fs.PK_DIR || pk == fs.PK_OTHER: fail io
  if pk == fs.PK_MISSING { wal = _init_empty_wal(path)?; return _new_db(path, wal) }
  raw = fs.read_buf(path) !open: fail io !read: fail io
- if raw.len == 0 { wal = _init_empty_wal(path)?; return _new_db(path, wal) }
+ if raw.len == 0 { if strict: fail corrupt; wal = _init_empty_wal(path)?; return _new_db(path, wal) }
  data = raw[..]
  if data.len < MAGIC.len || (data[..8] as str) != MAGIC: fail badmagic
  wal = fs.open_append(path) !open: fail io
@@ -420,7 +420,7 @@ test "kv wal put/get/del/batch/prefix/compact and crash recovery":
  tf_bm = _test_path("badmagic"); pb = tf_bm.p.as_str()
  fs.write_all(pb, "NOT_QQKV_HEADER")?; assert(_open_err_code(pb, false) == 1)
  fs.write_all(pb, "QQK")?; assert(_open_err_code(pb, false) == 1)
- fs.write_all(pb, "")?
+ fs.write_all(pb, "")?; assert(_open_err_code(pb, true) == 2)
  if true:
   de = open(pb)?; assert(de.len() == 0 && de.stats().wal_bytes == 8)
   got_bk = false; de.put("", "v") !badkey { got_bk = true } !_ { assert(false) }; assert(got_bk)

@@ -286,3 +286,85 @@ check_drop_val(fc *FnCtx, id uint, ex Expr) uint uses alloc mem io:
  for i in 1..ex.ival: _=cexpr.check_expr(fc, ctx.cargs[ex.d + i].val, NO)
  sm.einfo[ex.a].r2 = cf; sm.einfo[id].r2 = cf
  T_VOID
+
+_gather_cap(st *safety_state.State, vids *Vec<uint>, loc_src *Vec<byte>, cn, mb, ma, addr_caps uint, ob, oa *Vec<uint>) bool uses alloc:
+ ls = false
+ for si..cn:
+  b = safety_store.cap_bit(si); sv = vids[si]
+  if (mb & b) != 0:
+   if sv != NO:
+    if (addr_caps & b) != 0: safety_util.push_u_uniq(ob, sv)
+    for bi..st.borrows.len { if st.borrows[bi].src == sv: safety_util.push_u_uniq(ob, st.borrows[bi].own) }
+    for ai..st.arena.len { if st.arena[ai].src == sv: safety_util.push_u_uniq(oa, st.arena[ai].own) }
+   if loc_src[si] != 0: ls = true
+  if (ma & b) != 0:
+   if sv != NO:
+    safety_util.push_u_uniq(oa, sv)
+    for bi..st.borrows.len { if st.borrows[bi].src == sv: safety_util.push_u_uniq(oa, st.borrows[bi].own) }
+    for ai..st.arena.len { if st.arena[ai].src == sv: safety_util.push_u_uniq(oa, st.arena[ai].own) }
+   if loc_src[si] != 0: ls = true
+ ls
+
+_add_cap_own(st *safety_state.State, tv uint, ob, oa *Vec<uint>) uses alloc:
+ if tv >= st.flags.len: return
+ for i..ob.len { if ob[i] != tv: safety_state.state_add_borrow(st, tv, ob[i]) }
+ for i..oa.len { if oa[i] != tv: safety_state.state_add_arena(st, tv, oa[i]) }
+
+_is_esc_vid(sc *safety_state.SCtx, st *safety_state.State, v uint) bool:
+ (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & safety_state.FL_PAL) != 0) || safety_index.has_glob_alias(st, v)
+
+safety_lambda(sc *safety_state.SCtx, id, fi, ln, col uint, st *safety_state.State) bool uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx; ei = &sm.einfo[id]; thunk = ei.r1; cs = ei.r3; cn = ei.r4
+ for ci..cn:
+  cp = sm.caps[cs + ci]
+  if !cp.is_self && cp.outer_cap == NO && cp.outer_lid < st.flags.len:
+   fl = st.flags[cp.outer_lid]
+   if (fl & safety_state.FL_CLOSED) != 0: safety_state.emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "closure captures closed/freed variable '", cp.name, "'") })
+   elif (fl & safety_state.FL_MOVED) != 0: safety_state.emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "closure captures moved owning value '", cp.name, "'") })
+   elif cp.outer_lid < st.inv_own.len && st.inv_own[cp.outer_lid].own != NO:
+    inv = st.inv_own[cp.outer_lid]; on = safety_state.lname(sc, inv.reported)
+    safety_state.emit_e130(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "use of '", cp.name, "' invalidated by mutation of '"), on, "'") }, inv.mutation)
+ if thunk < sc.sum.cap_flows.idx.len && sc.sum.cap_flows.idx[thunk] != NO && cn > 0:
+  cf = sc.sum.cap_flows.meta[sc.sum.cap_flows.idx[thunk]]; cf_s = cf.start
+  use vids = vec.with_cap<uint>(cn); use esc_dst = vec.with_cap<byte>(cn); use loc_src = vec.with_cap<byte>(cn)
+  for ci..cn:
+   cp = sm.caps[cs + ci]; cty = cp.ty
+   is_p = cty != NO && sm.is_ptr(cty); can_r = cty != NO && safety_index.can_receive_escape(sm, cty)
+   v = if cp.is_self: sc.self_vid elif cp.outer_cap != NO: safety_arena.cap_vid(sc, cp.outer_cap) else: cp.outer_lid
+   ed = cp.is_self || cp.outer_cap != NO || (can_r && v != NO && _is_esc_vid(sc, st, v))
+   ls = !cp.is_self && (((cf.addr_caps & safety_store.cap_bit(ci)) != 0 && !is_p) || (v != NO && v < st.flags.len && (st.flags[v] & safety_state.FL_ALIAS) != 0))
+   vids.push(v); esc_dst.push(if ed: 1 else: 0); loc_src.push(if ls: 1 else: 0)
+  for si..cn:
+   b = safety_store.cap_bit(si)
+   if loc_src[si] != 0 && (cf.glob_src & b) != 0:
+    safety_state.emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into global variable inside closure (dangling pointer)")
+   if loc_src[si] != 0 && (cf.param_src & b) != 0:
+    safety_state.emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter inside closure (dangling pointer)")
+  use ob = vec.new<uint>(); use oa = vec.new<uint>(); use tgts = vec.new<uint>()
+  for di..cn:
+   if di >= cf.n: break
+   ib = sc.sum.cap_flows.ib[cf_s + di]; ia = sc.sum.cap_flows.ia[cf_s + di]
+   if ib != 0 || ia != 0:
+    ob.clear(); oa.clear(); ls = _gather_cap(st, &vids, &loc_src, cn, ib, ia, cf.addr_caps, &ob, &oa)
+    if ls && esc_dst[di] != 0:
+     safety_state.emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter inside closure (dangling pointer)")
+    dv = vids[di]
+    if dv != NO:
+     tgts.clear(); tgts.push(dv)
+     for bi..st.borrows.len { e = st.borrows[bi]; if e.src == dv && !e.inherited && (e.own & safety_state.SLICE_PARAM) == 0: safety_util.push_u_uniq(&tgts, e.own) }
+     for ti..tgts.len:
+      tv = tgts[ti]; _add_cap_own(st, tv, &ob, &oa)
+      if ls:
+       if tv != dv && _is_esc_vid(sc, st, tv):
+        safety_state.emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter inside closure (dangling pointer)")
+       if tv < st.flags.len: st.flags[tv] |= safety_state.FL_ALIAS
+   wb = sc.sum.cap_flows.wb[cf_s + di]; wa = sc.sum.cap_flows.wa[cf_s + di]
+   if wb != 0 || wa != 0:
+    ob.clear(); oa.clear(); ls = _gather_cap(st, &vids, &loc_src, cn, wb, wa, cf.addr_caps, &ob, &oa)
+    if sm.caps[cs + di].outer_cap != NO:
+     for si..cn:
+      if ((wb | wa) & safety_store.cap_bit(si)) != 0 && loc_src[si] != 0 && sm.caps[cs + si].outer_cap == NO:
+       safety_state.emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into captured outer variable (dangling pointer)")
+    dv = vids[di]
+    if dv != NO { _add_cap_own(st, dv, &ob, &oa); if ls && dv < st.flags.len { st.flags[dv] |= safety_state.FL_ALIAS } }
+ cn > 0

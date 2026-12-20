@@ -1,0 +1,142 @@
+"""Replacement cleanup runs on the old projected value after a successful RHS."""
+from . import Case, ALL_RT_INTERP_PROFILES
+from .destruction import _TRACE
+
+_BASE = _TRACE + """struct Pair: a,b Leaf
+struct Box: pad Leaf, inner Pair
+"""
+
+_INDEX = _TRACE + """index(ok bool) uint!bad uses mem { record(9); ok else bad; 1 }
+value(ok bool) uint!bad uses mem { record(7); ok else bad; 4 }
+consume(y Leaf) uint uses mem: y.n
+close(p *Leaf) uint uses mem { p.close(); 1 }
+"""
+
+CASES = [
+    Case(
+        "m3b_index_before_rhs", "temporal", "run", "pass",
+        _INDEX + """struct Item: x Leaf
+struct Cell: v ?uint
+struct Slot: y ?Leaf
+check(want uint) uses mem { assert(trace==want); trace=0 }
+replace(i,v bool) !bad uses mem:
+ a=[Leaf{1},Leaf{2}]; a[index(i)?]=Leaf{value(v)?}
+move(ok bool) !bad uses mem:
+ a=[Item{Leaf{1}},Item{Leaf{2}}]; y=Leaf{3}
+ a[index(ok)?].x=y
+put(p *Leaf,ok bool) !bad uses mem:
+ a=[1,2]; a[close(p)]=value(ok)?
+run() !bad uses mem:
+ a=[1,2]; a[index(true)?]+=value(true)?
+ record(a[1]); check(976)
+ b=[Cell{},Cell{}]
+ b[index(true)?].v??=value(true)?
+ b[index(true)?].v??=value(true)?
+ record(b[1].v ?? 8); check(9794)
+ if true:
+  x=[Slot{},Slot{Leaf{2}}]; y=Leaf{3}; x[index(true)?].y??=y
+ check(932)
+ if true:
+  x=[Slot{},Slot{}]; y=Leaf{3}; x[index(true)?].y??=y
+ check(93)
+ l=1; h=2; p=[&l,&h]
+ *p[index(true)?]=value(true)?
+ record(h); check(974)
+ y=Leaf{3}; a[if y.n==3: 1 else: 0]=consume(y)
+ record(a[1]); check(33)
+main() uses mem:
+ replace(true,true) !bad: record(8)
+ check(97241)
+ replace(false,true) !bad: record(8)
+ check(9218)
+ replace(true,false) !bad: record(8)
+ check(97218)
+ move(false) !bad: record(8)
+ check(93218)
+ move(true) !bad: record(8)
+ check(9231)
+ if true:
+  x=Leaf{1}; put(&x,false) !bad: record(8)
+ check(178)
+ run() !bad: assert(false)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "m3b_index_move_before_rhs", "temporal", "check", "err:E123",
+        _INDEX + "f() uses mem { a=[1,2]; y=Leaf{1}; a[consume(y)]=y.n }\n", selfhost_strict=True,
+    ),
+    Case(
+        "m3b_index_lazy_close", "temporal", "check", "err:E123",
+        _INDEX + """struct Cell: v ?uint
+put(p *Leaf) uses mem { a=[Cell{},Cell{2}]; a[1].v??=close(p) }
+f() uses mem { y=Leaf{1}; put(&y) }
+""", selfhost_strict=True,
+    ),
+    Case(
+        "m3b_index_conditional_close", "temporal", "check", "err:E123",
+        _INDEX + """put(p *Leaf,ok bool) !bad uses mem:
+ a=[1,2]; a[index(ok)?]=close(p)
+f() uses mem { y=Leaf{1}; put(&y,false) !bad: record(8) }
+""", selfhost_strict=True,
+    ),
+    Case(
+        "m3b_replace_projection", "temporal", "run", "pass",
+        _BASE + """mut calls=0
+one() uint uses mem { calls++; 1 }
+make() Leaf uses mem { record(7); Leaf{4} }
+mk(ok bool) Leaf!bad uses mem { record(7); ok else bad; Leaf{4} }
+set(x Box,ok bool) !bad uses mem: x.inner.b=mk(ok)?
+check(want,n uint) uses mem { assert(trace==want && count==n); trace=0; count=0 }
+main() uses mem:
+ set(Box{Leaf{1} Pair{Leaf{2} Leaf{3}}},false) !bad: record(9)
+ check(73219,5)
+ set(Box{Leaf{1} Pair{Leaf{2} Leaf{3}}},true) !bad: record(9)
+ check(73421,5)
+ if true:
+  x=[Leaf{1},Leaf{2}]; defer drop_val(&x); x[one()]=make()
+ check(7241,4); assert(calls==1)
+ if true:
+  x=[Pair{Leaf{1} Leaf{2}},Pair{Leaf{3} Leaf{5}}]
+  y=Leaf{4}; x[1].b=y
+ check(54321,5)
+ if true:
+  x=Leaf{1}; p=&x; defer p.close(); *p=make()
+ check(714,3)
+ if true:
+  x=Leaf{1}; use p=&x; *p=make()
+ check(714,3)
+ if true:
+  x=Pair{Leaf{1} Leaf{2}}; p=&x; p.b=make()
+ check(7241,4)
+ if true:
+  x=Pair{Leaf{1} Leaf{2}}; p *Leaf=&x.b; *p=make()
+ check(7241,4)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "m3b_replace_first_write", "temporal", "run", "pass",
+        """mut calls=0
+struct Leaf: n uint
+Leaf.close() uses mem: calls++
+struct Pair: a,b Leaf
+struct Box: a Pair
+main() uses mem:
+ if true:
+  x Box; x.a.b=Leaf{4}; assert(calls==0)
+ calls=0
+ if true:
+  x Leaf[2]; x[1]=Leaf{4}; assert(calls==0)
+ calls=0
+ if true:
+  x Leaf; p=&x; *p=Leaf{4}; assert(calls==0)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "m3b_replace_projection_effect", "cap", "check", "err:E105",
+        _BASE + "put(x Box) Box { x.inner.b=Leaf{3}; x }\n", selfhost_strict=True,
+    ),
+    Case(
+        "m3b_replace_projection_self", "temporal", "check", "err:E123",
+        _BASE + "put(x Box) uses mem: x.inner.b=x.inner.b\n", selfhost_strict=True,
+    ),
+]

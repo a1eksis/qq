@@ -331,6 +331,7 @@ impl Checker<'_> {
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&value) && sc.lookup(n) == Some(vid) { return; }
         let ty = self.expr_ty[value.0 as usize];
         if ty == NO_TY { return; }
+        if matches!(self.types.get(ty), Ty::Ptr { .. }) { self.mark_inherited(arena, vid, value, sc, st); }
         let off = match *self.types.get(ty) {
             Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Struct(_)) => ADDRESS,
             Ty::Struct(_) => 0,

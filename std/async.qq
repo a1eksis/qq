@@ -10,6 +10,8 @@ const _IO_MASK=net.POLL_IN|net.POLL_OUT
 
 struct Step: state uint, fd int, events,wake_ns uint
 
+Step._valid_io() bool: fd>=0&&(events&_IO_MASK)!=0
+
 ready() Step: Step{state=READY fd=-1}
 done() Step: Step{state=DONE fd=-1}
 wait_read(fd int) Step: Step{=fd state=PENDING_IO events=net.POLL_IN}
@@ -69,40 +71,46 @@ Runtime.cancel(tid uint) { if tid<tasks.len&&tasks[tid].step.state!=DONE: tasks[
 
 Runtime.active_count() uint { n=0; for t in tasks { if t.step.state!=DONE: n++ }; n }
 
+/// Polls each runnable task once per turn, checking I/O even if a peer keeps yielding ready().
 Runtime.run()!net uses alloc io net sync:
  while true:
-  active=0; ran=false; now=clock_ns()
+  now=0; ran=false; io_wait=false
   for i..tasks.len:
    t=tasks[i]
-   if t.step.state==DONE: continue
-   if t.step.state>DONE { tasks[i].step=done(); continue }
-   active++
-   if t.step.state==READY||(t.step.state==PENDING_TIMER&&now>=t.step.wake_ns):
-    ns=t.poll(t.arg); cur=tasks[i]
-    if cur.gen==t.gen&&cur.step.state!=DONE:
-     tasks[i].step=if ns.state>DONE||(ns.state==PENDING_IO&&(ns.fd<0||(ns.events&_IO_MASK)==0)): done() else: ns
-    ran=true
-  if active==0: break
-  if ran: continue
-  poller.clear(); min_wake=0; has_timer=false
+   if t.step.state==PENDING_TIMER:
+    if now==0: now=clock_ns()
+    if now<t.step.wake_ns: continue
+   elif t.step.state!=READY:
+    if t.step.state==PENDING_IO: io_wait=true
+    elif t.step.state!=DONE: tasks[i].step=done()
+    continue
+   ran=true
+   ns=t.poll(t.arg)
+   if tasks[i].gen!=t.gen||tasks[i].step.state==DONE: continue
+   if ns.state==PENDING_IO: io_wait=true
+   tasks[i].step=if ns.state>DONE||(ns.state==PENDING_IO&&!ns._valid_io()): done() else: ns
+  if ran&&!io_wait: continue
+  // Callbacks can reuse slots. Rebuild the wait set and poll with zero timeout if work remains.
+  poller.clear(); timeout int=-1; min_wake=0; has_timer=false
   for i..tasks.len:
-   t=tasks[i]
-   if t.step.state==PENDING_IO:
-    if t.step.fd<0||(t.step.events&_IO_MASK)==0 { tasks[i].step=done(); continue }
-    tasks[i].pslot=poller.len(); poller.add(t.step.fd,t.step.events)
-   elif t.step.state==PENDING_TIMER:
-    if !has_timer||t.step.wake_ns<min_wake { min_wake=t.step.wake_ns; has_timer=true }
-  timeout int=-1; now2=0
-  if has_timer:
-   now2=clock_ns()
-   if min_wake<=now2: timeout=0
-   else { ms=((min_wake-now2-1)/1_000_000)+1; timeout=(if ms>0x7fff_ffff: 0x7fff_ffff else: ms) as int }
+   s=tasks[i].step
+   if s.state==READY: timeout=0
+   elif s.state==PENDING_IO:
+    if !s._valid_io() { tasks[i].step=done(); continue }
+    tasks[i].pslot=poller.len(); poller.add(s.fd,s.events)
+   elif s.state==PENDING_TIMER:
+    if !has_timer||s.wake_ns<min_wake { min_wake=s.wake_ns; has_timer=true }
+  if has_timer&&timeout<0:
+   now=clock_ns()
+   if min_wake<=now: timeout=0
+   else { ms=((min_wake-now-1)/1_000_000)+1; timeout=(if ms>0x7fff_ffff: 0x7fff_ffff else: ms) as int }
   if poller.len()>0:
    _=poller.wait(timeout)?
    for i..tasks.len:
     t=tasks[i]
     if t.step.state==PENDING_IO&&poller.revents(t.pslot)!=0: tasks[i].step=ready()
-  elif has_timer&&min_wake>now2: sleep_ns(min_wake-now2)
+  elif timeout<0: break
+  elif timeout>0: sleep_ns(min_wake-now)
 
 Runtime.close() uses alloc { tasks.close(); poller.close() }
 
@@ -140,3 +148,27 @@ test "async multi-wake drain, self-cancel, cancel-after-DONE, invalid-fd":
  sat=wait_ns(_UMAX); assert(sat.state==PENDING_TIMER&&sat.wake_ns==_UMAX)
  wc=Waker{rx=net.TcpStream{fd=-1} tx=net.TcpStream{fd=-1}}
  assert(!wc.wake()); wc.drain(); wc.close(); w.close()
+
+struct _Fair: fd int, ticks,seen uint, waiting bool
+
+_yield(raw uint) Step uses mem:
+ c=raw as *_Fair; c.ticks++
+ if c.ticks<8: ready() else: done()
+
+_on_read(raw uint) Step uses mem:
+ c=raw as *_Fair
+ if !c.waiting { c.waiting=true; return wait_read(c.fd) }
+ c.seen=c.ticks
+ done()
+
+test "async polls readable sockets alongside runnable tasks":
+ w=waker()?
+ ok=w.wake()
+ assert(ok&&w.rx.poll_read(1000))
+ rt=runtime()
+ for first..2:
+  c=_Fair{fd=w.fd()}; p=(&c) as uint
+  if first==0 { _=rt.spawn(_on_read,p); _=rt.spawn(_yield,p) }
+  else { _=rt.spawn(_yield,p); _=rt.spawn(_on_read,p) }
+  rt.run()?
+  assert(c.seen==first+1&&c.ticks==8&&rt.active_count()==0)

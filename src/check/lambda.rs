@@ -11,7 +11,7 @@ pub(super) fn is_std_pod(m: ModMeta<'_>, mi: usize, name: &str) -> bool {
     matches!(
         (std_short_name(m, mi), name),
         (Some("http"), "Header") | (Some("url"), "Url") | (Some("regex"), "Match" | "Captures")
-        | (Some("regex_ext"), "Op") | (Some("time"), "Instant" | "Dur") | (Some("toml"), "Item" | "Kv")
+        | (Some("regex_ext"), "Op") | (Some("time"), "Instant" | "Dur" | "DateTime") | (Some("toml"), "Item" | "Kv")
         | (Some("tar"), "Entry") | (Some("rand"), "Rng") | (Some("async"), "Step" | "Task")
         | (Some("sync"), "Job") | (Some("h2"), "Setting" | "Prio") | (Some("hpack"), "Hdr")
         | (Some("tls"), "RawExt")
@@ -299,6 +299,7 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State, fe: &mut u64) {
+        self.check_const_value(arena, value, None, sum, sc);
         let pa = self.is_param_alias_expr(arena, value, sum, sc, st);
         let esc = self.safety_expr(arena, value, sum, sc, st, super::safety_state::Dest::Move);
         let vt = self.expr_ty[value.0 as usize];

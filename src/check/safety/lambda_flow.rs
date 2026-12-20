@@ -79,10 +79,12 @@ impl Checker<'_> {
     pub(in super::super) fn loop_flow(&self, fl: &mut FlowCtx<'_>, mut step: impl FnMut(&mut FlowCtx<'_>)) {
         for _ in 0..8 {
             let (env, direct, pts, gl) = (fl.env.clone(), fl.direct.clone(), fl.pts.clone(), fl.glob_locals.clone());
+            let caps = (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps);
             let values = |f: &FlowCtx<'_>| (f.ret, f.ret_a, f.store, f.store_a, f.mut_slots, f.glob, f.close, f.close_p, f.ret_close, f.mut_p, f.ar_m, f.backing_m);
             let before = values(fl);
             step(fl);
-            if before == values(fl) && env == fl.env && direct == fl.direct && pts == fl.pts && gl == fl.glob_locals { return; }
+            if before == values(fl) && env == fl.env && direct == fl.direct && pts == fl.pts && gl == fl.glob_locals
+                && caps == (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps) { return; }
         }
         for v in fl.env.values_mut() { *v = (fl.all_params, 0); }
         fl.ret |= fl.all_params; fl.ret_a = 0; fl.mut_slots = u64::MAX; fl.store_a = [0; 64];
@@ -145,9 +147,17 @@ impl Checker<'_> {
 
     fn flow_place_locals(&self, arena: &Arena, mut id: ExprId, fl: &FlowCtx<'_>, out: &mut Vec<String>) {
         for _ in 0..32 {
-            if let Some(ExprRes::Local(n) | ExprRes::WithField(n, ..)) = self.expr_res.get(&id) {
-                if !out.iter().any(|x| x == n) { out.push(n.clone()); }
-                return;
+            match self.expr_res.get(&id) {
+                Some(ExprRes::Local(n) | ExprRes::WithField(n, ..)) => {
+                    if !out.iter().any(|x| x == n) { out.push(n.clone()); }
+                    return;
+                }
+                Some(ExprRes::Capture(ci, _)) if fl.in_lambda => {
+                    let k = format!("__cap_{ci}");
+                    if !out.iter().any(|x| x == &k) { out.push(k); }
+                    return;
+                }
+                _ => {}
             }
             match arena.get_expr(id).0 {
                 Expr::Field { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) => {
@@ -171,6 +181,11 @@ impl Checker<'_> {
                 let key = match self.expr_res.get(&id) { Some(ExprRes::WithField(wn, ..)) => wn.as_str(), _ => n.as_str() };
                 if let Some(ps) = fl.pts.get(key) { for p in ps { push(out, p); } }
                 if self.is_ty(id, |t| matches!(t, Ty::Array { .. })) { push(out, key); }
+            }
+            Expr::Ident(_) if fl.in_lambda && let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&id) => {
+                let key = format!("__cap_{ci}");
+                if let Some(ps) = fl.pts.get(&key) { for p in ps { push(out, p); } }
+                if self.is_ty(id, |t| matches!(t, Ty::Array { .. })) { push(out, &key); }
             }
             Expr::Slice { base, .. } => {
                 if self.is_ty(*base, |t| matches!(t, Ty::Array { .. }))
@@ -257,13 +272,18 @@ impl Checker<'_> {
             }
         }
         let mut cur_names = Vec::new();
+        let root_key = |r: Option<&ExprRes>| match r {
+            Some(ExprRes::Local(n) | ExprRes::WithField(n, ..)) => Some(n.clone()),
+            Some(ExprRes::Capture(ci, _)) if fl.in_lambda => Some(format!("__cap_{ci}")),
+            _ => None,
+        };
         if steps.is_empty() {
-            if let Some(ExprRes::Local(n) | ExprRes::WithField(n, ..)) = self.expr_res.get(&cur) { cur_names.push(n.clone()); }
+            if let Some(k) = root_key(self.expr_res.get(&cur)) { cur_names.push(k); }
             return cur_names;
         }
         steps.reverse();
-        if let Some(ExprRes::Local(n) | ExprRes::WithField(n, ..)) = self.expr_res.get(&cur) {
-            cur_names.push(n.clone());
+        if let Some(k) = root_key(self.expr_res.get(&cur)) {
+            cur_names.push(k);
         } else {
             self.collect_flow_refs(arena, cur, fl, &mut cur_names, 0);
             steps.remove(0);
@@ -280,23 +300,46 @@ impl Checker<'_> {
         cur_names
     }
 
+    pub(in super::super) fn assign_cap_flow(&self, arena: &Arena, ci: usize, value: ExprId, ev: (u64, u64), fl: &mut FlowCtx<'_>) {
+        if ci < fl.cap_env.len() && ev != (0, 0) {
+            let e = &mut fl.cap_env[ci]; *e = (e.0 | ev.0, e.1 | ev.1);
+            if ci < fl.cap_write_b.len() { fl.cap_write_b[ci] |= ev.0; fl.cap_write_a[ci] |= ev.1; }
+            let dm = self.direct_mask(arena, value, fl); if dm != 0 && ci < fl.cap_dir.len() { fl.cap_dir[ci] |= dm; }
+            if ci < fl.cap_glob.len() && fl.cap_glob[ci] { fl.glob |= ev.0 | ev.1; }
+        }
+        if ci < fl.cap_glob.len() && self.is_global_flow(arena, value, fl) { fl.cap_glob[ci] = true; }
+        let ck = format!("__cap_{ci}");
+        self.track_flow_bind(arena, &ck, value, fl);
+    }
+
+    fn update_flow_target(fl: &mut FlowCtx<'_>, t: &str, v: (u64, u64), is_g: bool, refs: &[String]) {
+        if fl.in_lambda && let Some(s) = t.strip_prefix("__cap_") && let Ok(ci) = s.parse::<usize>() {
+            if v != (0, 0) && ci < fl.cap_env.len() {
+                let e = &mut fl.cap_env[ci]; *e = (e.0 | v.0, e.1 | v.1);
+                if ci < fl.cap_write_b.len() { fl.cap_write_b[ci] |= v.0; fl.cap_write_a[ci] |= v.1; }
+                if ci < fl.cap_glob.len() && fl.cap_glob[ci] { fl.glob |= v.0 | v.1; }
+            }
+            if is_g && ci < fl.cap_glob.len() { fl.cap_glob[ci] = true; }
+        } else {
+            if v != (0, 0) {
+                let e = fl.env.entry(t.to_string()).or_default();
+                (e.0, e.1) = (e.0 | v.0, e.1 | v.1);
+                if fl.glob_locals.contains(t) { fl.glob |= v.0 | v.1; }
+            }
+            if is_g { fl.glob_locals.insert(t.to_string()); }
+        }
+        if !refs.is_empty() {
+            let ps = fl.pts.entry(t.to_string()).or_default();
+            for r in refs { if r != t { ps.insert(r.clone()); } }
+        }
+    }
+
     pub(in super::super) fn propagate_indirect_flow(&self, arena: &Arena, target: ExprId, value: ExprId, v: (u64, u64), fl: &mut FlowCtx<'_>) {
         let targets = self.flow_store_targets(arena, target, fl);
         let mut refs = Vec::new();
         self.collect_flow_refs(arena, value, fl, &mut refs, 0);
         let is_g = self.is_global_flow(arena, value, fl);
-        for t in targets {
-            if v != (0, 0) {
-                let e = fl.env.entry(t.clone()).or_default();
-                (e.0, e.1) = (e.0 | v.0, e.1 | v.1);
-                if fl.glob_locals.contains(&t) { fl.glob |= v.0 | v.1; }
-            }
-            if is_g { fl.glob_locals.insert(t.clone()); }
-            if !refs.is_empty() {
-                let ps = fl.pts.entry(t.clone()).or_default();
-                for r in &refs { if r != &t { ps.insert(r.clone()); } }
-            }
-        }
+        for t in targets { Self::update_flow_target(fl, &t, v, is_g, &refs); }
     }
 
     pub(in super::super) fn propagate_call_store_flow(&self, arena: &Arena, dst_expr: ExprId, val: (u64, u64), fl: &mut FlowCtx<'_>) {
@@ -307,49 +350,63 @@ impl Checker<'_> {
         } else {
             self.flow_place_locals(arena, dst_expr, fl, &mut targets);
         }
-        for t in targets {
-            let e = fl.env.entry(t.clone()).or_default();
-            (e.0, e.1) = (e.0 | val.0, e.1 | val.1);
-            if fl.glob_locals.contains(&t) { fl.glob |= val.0 | val.1; }
-        }
+        for t in targets { Self::update_flow_target(fl, &t, val, false, &[]); }
     }
 
     pub(in super::super) fn lambda_flow(&self, arena: &Arena, id: ExprId, body: &[StmtId], fl: &mut FlowCtx<'_>) -> (u64, u64) {
         let Some(ExprRes::Closure { thunk, captures }) = self.expr_res.get(&id) else { return (0, 0) };
         fl.rb.observe(thunk.0 as usize);
-        let mut cap_env = Vec::with_capacity(captures.len());
-        let mut cap_dir = Vec::with_capacity(captures.len());
-        let mut cap_glob = Vec::with_capacity(captures.len());
-        for (cn, oci, is_s) in captures {
+        let cn = captures.len();
+        let (mut cap_env, mut cap_dir, mut cap_glob) = (Vec::with_capacity(cn), Vec::with_capacity(cn), Vec::with_capacity(cn));
+        for (cn_, oci, is_s) in captures {
             let (ev, dm, gl) = if let Some(ci) = *oci {
                 (fl.cap_env.get(ci).copied().unwrap_or((0, 0)), fl.cap_dir.get(ci).copied().unwrap_or(0), fl.cap_glob.get(ci).copied().unwrap_or(false))
-            } else if *is_s {
-                ((1, 0), 1, false)
-            } else {
-                (fl.env.get(cn).copied().unwrap_or((0, 0)), fl.direct.get(cn).copied().unwrap_or(0), fl.glob_locals.contains(cn))
-            };
-            cap_env.push(ev);
-            cap_dir.push(dm);
-            cap_glob.push(gl);
+            } else if *is_s { ((1, 0), 1, false) }
+            else { (fl.env.get(cn_).copied().unwrap_or((0, 0)), fl.direct.get(cn_).copied().unwrap_or(0), fl.glob_locals.contains(cn_)) };
+            cap_env.push(ev); cap_dir.push(dm); cap_glob.push(gl);
         }
         let mut sub = FlowCtx {
             rb: fl.rb, ra: fl.ra, sm: fl.sm, sm_a: fl.sm_a, sg: fl.sg, cl: fl.cl, clp: fl.clp, mp: fl.mp, am: fl.am, bm: fl.bm,
             is_ar: fl.is_ar, has_ar: fl.has_ar, fg: fl.fg,
             env: FxMap::default(), direct: FxMap::default(), pts: FxMap::default(), glob_locals: FxSet::default(),
-            cap_env, cap_dir, cap_glob, in_lambda: true,
+            cap_env, cap_dir, cap_glob, cap_write_b: vec![0; cn], cap_write_a: vec![0; cn], addr_caps: 0, in_lambda: true,
             all_params: fl.all_params, mut_slots: fl.mut_slots, record_vec: fl.record_vec,
             has_alloc: fl.has_alloc, in_trust: fl.in_trust, in_arena_trust: fl.in_arena_trust,
             ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: 0, close_p: 0, ret_close: 0, mut_p: 0, ar_m: 0, backing_m: 0,
         };
         self.stmts_flow(arena, body, &mut sub, true);
-        fl.mut_slots |= sub.mut_slots;
-        fl.mut_p |= sub.mut_p;
-        fl.ar_m |= sub.ar_m;
-        fl.backing_m |= sub.backing_m;
-        fl.close |= sub.close | sub.ret_close;
-        fl.close_p |= sub.close_p;
-        fl.glob |= sub.glob;
+        fl.mut_slots |= sub.mut_slots; fl.mut_p |= sub.mut_p; fl.ar_m |= sub.ar_m; fl.backing_m |= sub.backing_m;
+        fl.close |= sub.close | sub.ret_close; fl.close_p |= sub.close_p; fl.glob |= sub.glob;
         for i in 0..64 { fl.store[i] |= sub.store[i]; fl.store_a[i] |= sub.store_a[i]; }
+        for (ci, (cn_, oci, is_s)) in captures.iter().enumerate() {
+            let (wb, wa, dm, gl) = (sub.cap_write_b[ci], sub.cap_write_a[ci], sub.cap_dir[ci], sub.cap_glob[ci]);
+            if let Some(oc) = *oci {
+                if oc < fl.cap_env.len() && (wb != 0 || wa != 0) {
+                    let e = &mut fl.cap_env[oc]; *e = (e.0 | wb, e.1 | wa);
+                    if oc < fl.cap_write_b.len() { fl.cap_write_b[oc] |= wb; fl.cap_write_a[oc] |= wa; }
+                    if oc < fl.cap_dir.len() { fl.cap_dir[oc] |= dm; }
+                    if oc < fl.cap_glob.len() && fl.cap_glob[oc] { fl.glob |= wb | wa; }
+                }
+                if gl && oc < fl.cap_glob.len() { fl.cap_glob[oc] = true; }
+                if sub.addr_caps & super::closure_flow::cap_bit(ci) != 0 { fl.addr_caps |= super::closure_flow::cap_bit(oc); }
+            } else if !*is_s {
+                if wb != 0 || wa != 0 {
+                    let e = fl.env.entry(cn_.clone()).or_default(); *e = (e.0 | wb, e.1 | wa);
+                    if dm != 0 { *fl.direct.entry(cn_.clone()).or_default() |= dm; }
+                    if fl.glob_locals.contains(cn_) { fl.glob |= wb | wa; }
+                }
+                if gl { fl.glob_locals.insert(cn_.clone()); }
+            }
+            if let Some(ps) = sub.pts.get(&format!("__cap_{ci}")) {
+                let dst_k = oci.map(|oc| format!("__cap_{oc}")).unwrap_or_else(|| cn_.clone());
+                for r in ps {
+                    if let Some(rs) = r.strip_prefix("__cap_") && let Ok(cj) = rs.parse::<usize>() && let Some((rn, roci, false)) = captures.get(cj) {
+                        let rk = roci.map(|oc| format!("__cap_{oc}")).unwrap_or_else(|| rn.clone());
+                        if rk != dst_k { fl.pts.entry(dst_k.clone()).or_default().insert(rk); }
+                    }
+                }
+            }
+        }
         (sub.ret, sub.ret_a)
     }
 }

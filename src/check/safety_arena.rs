@@ -26,6 +26,7 @@ pub(super) struct SafetySummaries {
     pub fn_backing_mut: Vec<u64>,
     pub iface_summary: FxMap<(IfaceId, usize), (u64, u64)>,
     pub fnptr_glob: FxMap<TyId, u64>,
+    pub closure_cap_flows: FxMap<FnId, super::safety::closure_flow::ClosureCapFlow>,
 }
 
 impl SafetySummaries {
@@ -326,7 +327,7 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_const_method_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, func: FnId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, is_close: bool) {
-        if sc.in_trust || sc.fn_has_mem || !self.is_const_recv(arena, recv) { return; }
+        if sc.in_trust || sc.fn_has_mem || !self.is_const_recv(arena, recv, sc) { return; }
         let mutates = is_close || sum.fn_mutates_self[func.0 as usize] || sum.mutates_slot(func, 0) || sum.closes_slot(func, 0)
             || sum.stores_to_global(func, 0) || sum.fn_stores_arg[func.0 as usize].iter().skip(1).any(|row| row & 1 != 0);
         if mutates {
@@ -335,14 +336,18 @@ impl Checker<'_> {
         }
     }
 
-    fn is_const_recv(&self, arena: &Arena, mut id: ExprId) -> bool {
+    pub(super) fn is_const_recv(&self, arena: &Arena, mut id: ExprId, sc: &SCtx) -> bool {
         if self.const_arr_exprs.contains(&id) { return true; }
         loop {
             let t = self.expr_ty[id.0 as usize];
             if t != NO_TY && matches!(self.types.get(t), Ty::Ptr { is_const: true, .. } | Ty::Str) { return true; }
-            if matches!(self.expr_res.get(&id), Some(ExprRes::ConstArray(_))) { return true; }
+            match self.expr_res.get(&id) {
+                Some(ExprRes::ConstArray(_)) => return true,
+                Some(ExprRes::WithField(wn, ..)) => return sc.with_roots.get(wn).is_some_and(|w| w.is_const),
+                _ => {}
+            }
             match arena.get_expr(id).0 {
-                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) => id = *base,
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::Try(base) | Expr::Slice { base, .. } => id = *base,
                 _ => return false,
             }
         }
@@ -368,7 +373,7 @@ impl Checker<'_> {
                 self.invalidate_target(arena, sum, sc, st, av, key, span);
                 self.invalidate_target_arena(arena, sum, sc, st, av, span);
             }
-            if any_esc && self.is_ty(a.value, |t| matches!(t, Ty::Ptr { is_const: false, .. })) { self.taint_escape_target(arena, av, span, sum, sc, st); }
+            if any_esc && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
             if arg_escs[ai] && (pi >= 63 || gm & (1u64 << (pi + 1)) != 0) {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into interface method storing it in a global".into());
             }
@@ -398,10 +403,7 @@ impl Checker<'_> {
                 self.invalidate_target(arena, sum, sc, st, av, key, span);
                 self.invalidate_target_arena(arena, sum, sc, st, av, span);
             }
-            if any_esc && self.is_ty(a.value, |t| matches!(t, Ty::Ptr { is_const: false, .. })) {
-                let av = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
-                self.taint_escape_target(arena, av, span, sum, sc, st);
-            }
+            if any_esc && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
             if arg_escs[ai] && self.is_escape_expr_ty(a.value) && (ai >= 63 || gm & (1u64 << (ai + 1)) != 0) {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into function pointer call (may store in a global)".into());
             }

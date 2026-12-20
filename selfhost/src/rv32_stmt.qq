@@ -231,7 +231,8 @@ _emit_assign(g *RGen, sid uint, st Stmt, si StmtInfo) uses alloc mem:
   else: rv32_expr.emit_val(g, st.c, g.loc_off[si.var_id])
   return
  tt = g.sm.einfo[st.a].ty; aei = g.sm.einfo[st.a]
- if st.b == AO_SET { ra = drop_plan.rep_act(g.sm, sid, 0); if ra.lid != NO { rv32_call.emit_rep_assign(g, ra, st.c, tt); return } }
+ ra = if st.b == AO_SET: drop_plan.rep_act(g.sm, sid, 0) else: drop_plan.RepAct{lid=NO}
+ if ra.lid != NO && ra.kind != drop_plan.REP_ADDR { rv32_call.emit_rep_assign(g, ra, st.c, tt); return }
  if aei.rk == RK_LOCAL && is_scalar(g.sm, tt) && st.b != AO_QQ && st.b != AO_MAX && st.b != AO_MIN:
   lid = aei.r1
   if st.b == AO_SET { rv32_expr.emit_coerce(g, st.c, tt, 0); st_loc(g, lid, tt); return }
@@ -254,7 +255,10 @@ _emit_assign(g *RGen, sid uint, st Stmt, si StmtInfo) uses alloc mem:
  aslot = alloc_tmp(g, 4, 4); st32_fp(g, A0, aslot)
  if st.b == AO_SET:
   if is_scalar(g.sm, tt) { rv32_expr.emit_coerce(g, st.c, tt, 0); ld32_fp(g, T0, aslot); st_val_addr(g, T0, tt) }
-  else { ts = alloc_tmp_ty(g, tt); rv32_expr.emit_coerce(g, st.c, tt, ts); ld32_fp(g, T0, aslot); fp_addr(g, T1, ts); emit_copy(g, T0, T1, g.sm.ty_size(tt)) }
+  else:
+   ts = alloc_tmp_ty(g, tt); rv32_expr.emit_coerce(g, st.c, tt, ts)
+   if ra.kind == drop_plan.REP_ADDR: rv32_call.call_close_slot(g, aslot, ra.cfid, true)
+   ld32_fp(g, T0, aslot); fp_addr(g, T1, ts); emit_copy(g, T0, T1, g.sm.ty_size(tt))
   return
  if st.b == AO_QQ:
   inn = g.sm.unwrap_opt(tt); isz = g.sm.ty_size(inn)
@@ -316,17 +320,17 @@ _emit_invs(g *RGen, st Stmt) uses alloc mem:
   call_trap(g, 6); g.a.patch_j_here(j_ok); reset_tmp(g, m)
 
 _emit_while(g *RGen, sid uint, st Stmt, si StmtInfo) uses alloc mem:
- _push_loop(g); top = g.a.pos(); mc = g.tcur
+ top = g.a.pos(); mc = g.tcur
  if !st.flag:
   _emit_invs(g, st); ce = g.sm.ctx.exprs[st.a]
   j_end = if ce.kind == EK_BOOL && ce.flag: NO else: _emit_cond_br(g, st.a, false)
-  reset_tmp(g, mc); emit_block(g, st.b, st.c); _patch_cont(g)
+  reset_tmp(g, mc); _push_loop(g); emit_block(g, st.b, st.c); _patch_cont(g)
   g.a.j_pos(top); if j_end != NO { g.a.patch_j_here(j_end) }; _pop_loop(g); return
  ct = g.sm.einfo[st.a].ty; rv32_expr.emit_val(g, st.a, 0)
  cslot = if is_i64(g.sm, ct): alloc_tmp(g, 8, 8) else: alloc_tmp(g, 4, 4)
  if is_i64(g.sm, ct): st64_fp(g, A0, A1, cslot) else: st32_fp(g, A0, cslot)
  _emit_truthy(g, ct); j_end = g.a.b_fwd(BR_EQ, A0, ZERO)
- wb = g.clean.len; emit_stmt_acts(g, sid)
+ _push_loop(g); wb = g.clean.len; emit_stmt_acts(g, sid)
  _bind_cond(g, ct, si.var_id, si.var_ty, cslot); push_imp(g, si.var_id, true); _emit_invs(g, st)
  g.loops[g.loops.len - 1].cont_base = g.clean.len
  reset_tmp(g, mc); emit_block(g, st.b, st.c); _patch_cont(g); _emit_invs(g, st)
@@ -377,7 +381,7 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo) uses alloc mem:
  else: rv32_expr.emit_val(g, st.a, islot)
  ioff = if st.flag: g.loc_off[si.var2_id] else: alloc_tmp(g, 4, 4)
  if st.flag: st64_fp(g, ZERO, ZERO, ioff) else: st32_fp(g, ZERO, ioff)
- esz = g.sm.ty_size(si.var_ty); _push_loop(g); top = g.a.pos(); ld32_fp(g, A0, ioff)
+ esz = g.sm.ty_size(si.var_ty); top = g.a.pos(); ld32_fp(g, A0, ioff)
  if ity.kind == K_ARRAY: g.a.li(T0, ity.b) elif clen != NO: g.a.li(T0, clen) else: ld32_fp(g, T0, islot - (if is_hdr: 4 else: 8))
  j_end = g.a.b_fwd(BR_GEU, A0, T0)
  if ity.kind == K_ARRAY: fp_addr(g, T0, islot) else: ld32_fp(g, T0, islot)
@@ -386,6 +390,7 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo) uses alloc mem:
  else { fp_addr(g, T0, g.loc_off[si.var_id]); emit_copy(g, T0, A0, esz) }
  j_filt = NO
  if st.b != NO { mf = g.tcur; j_filt = _emit_cond_br(g, st.b, false); reset_tmp(g, mf) }
+ _push_loop(g)
  _emit_invs(g, st); emit_block(g, st.c, st.d); _patch_cont(g); _emit_invs(g, st)
  if j_filt != NO: g.a.patch_j_here(j_filt)
  ld32_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st32_fp(g, A0, ioff)

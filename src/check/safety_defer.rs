@@ -1,5 +1,7 @@
 //! Scoped `defer` (LIFO) and snapshotted `use` RAII cleanup execution for safety analysis.
 
+mod bindings;
+
 use super::collect::Checker;
 use super::fx::*;
 use super::safety_state::*;
@@ -106,29 +108,16 @@ impl Checker<'_> {
         out
     }
 
-    pub(super) fn register_defer(&self, arena: &Arena, sid: StmtId, body: &[StmtId], sc: &mut SCtx, st: &mut State) {
-        let mut closes = Vec::new();
-        collect_defer_closes(arena, &self.expr_res, body, &mut closes);
-        let (mut managed, mut managed_paths) = (Vec::new(), Vec::new());
-        for mut ce in closes {
-            while let Expr::Deref(inner) = arena.get_expr(ce).0 { ce = *inner; }
-            if let Some((v, p)) = self.extract_var_path(arena, ce, sc) {
-                if p.is_empty() {
-                    // A deferred close reads its receiver at exit. Keep both the binding and its targets.
-                    if st.deferred.insert(v) { managed.push(v); }
-                    if self.is_ty(ce, |t| matches!(t, Ty::Ptr { .. })) && let Some(bs) = st.borrows.get(&v) {
-                        for &o in bs { if st.deferred.insert(o) { managed.push(o); } }
-                    }
-                } else if st.deferred_paths.insert((v, p.clone())) {
-                    managed_paths.push((v, p));
-                }
-            }
-        }
-        if let Some(top) = sc.cleanups.last_mut() {
-            // Later declarations go in a new scope. Each with root already has a unique statement key.
-            top.push(Cleanup::Defer { sid, depth: sc.scopes.len(), in_trust: sc.in_trust, managed, managed_paths });
-            sc.scopes.push(FxMap::default());
-        }
+    // Writing the protected value does not replace or release the guard.
+    pub(super) fn guard_receiver(&self, sc: &SCtx, call: ExprId) -> Option<VarId> {
+        let ExprRes::MethodCall { recv, func } = self.expr_res.get(&call)? else { return None };
+        let ExprRes::Local(n) = self.expr_res.get(recv)? else { return None };
+        let ty = self.expr_ty[recv.0 as usize];
+        if ty == NO_TY { return None; }
+        let Ty::Struct(sid) = *self.types.get(ty) else { return None };
+        let (m, name, _) = self.types.structs[sid.0 as usize].generic_origin.as_ref()?;
+        if name != "LockGuard" || !super::lambda::is_par_mod(self.mod_meta(), *m) || self.fns[func.0 as usize].name != "as_mut" { return None; }
+        sc.lookup(n)
     }
 
     // Dropping inline buffers and resetting borrowed fields never reads a stale view.
@@ -317,9 +306,18 @@ impl Checker<'_> {
         }
     }
 
+    // A bare owner can move. Literals and non-owning names only need their normal read checks.
+    pub(super) fn needs_index_reservation(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries) -> bool {
+        match arena.get_expr(id).0 {
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None => false,
+            Expr::Ident(_) => sum.is_owning_expr(&self.types, &self.expr_ty, id),
+            _ => true,
+        }
+    }
+
     pub(super) fn check_index_arg(&mut self, arena: &Arena, base: ExprId, idx: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         let mark = sc.index_roots.len();
-        self.reserve_index(arena, base, base, sum, sc, st);
+        if self.needs_index_reservation(arena, idx, sum) { self.reserve_index(arena, base, base, sum, sc, st); }
         self.safety_expr(arena, idx, sum, sc, st, Dest::Read);
         sc.index_roots.truncate(mark);
     }

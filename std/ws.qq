@@ -81,9 +81,15 @@ accept_key(client_key str, out *str.Buf) uses alloc:
  b64 = crypto.b64_encode_str(dig[..] as str)
  out.push(b64.as_str())
 
+_valid_hdr_tok(s str) bool:
+ for c in s { if c <= 0x20 || c >= 0x7f: return false }
+ true
+
 /// Builds an RFC 6455 §4.1 HTTP/1.1 client WebSocket Upgrade request into `out`.
+/// Rejects empty `host`/`key` or control/whitespace chars (`\r`, `\n`, `\0`, spaces).
 client_handshake_req(host, path, key str, out *str.Buf) uses alloc:
  p = if path.len == 0: "/" else: path
+ if host.len == 0 || key.len == 0 || !_valid_hdr_tok(host) || !_valid_hdr_tok(p) || !_valid_hdr_tok(key): return
  out.reserve(128 + host.len + p.len + key.len)
  out.push("GET "); out.push(p); out.push(" HTTP/1.1\r\n")
  out.push("Host: "); out.push(host); out.push("\r\n")
@@ -179,6 +185,7 @@ decode_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses al
   pos += 8
   if (plen >> 63) != 0 || plen < 65536: fail badlen
  if is_ctrl && plen > 125: fail badctrl
+ if opcode == OP_CLOSE && plen == 1: fail badctrl
  if plen > max_len: fail toolarge
  m0 byte = 0; m1 byte = 0; m2 byte = 0; m3 byte = 0
  if masked:
@@ -194,11 +201,21 @@ decode_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses al
  if plen > 0:
   fr.payload.push(data[pos..pos + plen] as str)
   if masked: mask_bytes(fr.payload[..], fr.mask)
+ if opcode == OP_CLOSE && plen >= 2:
+  if fr.payload.len < 2: fail badctrl
+  code = bytes.read_u16_be(fr.payload[..], 0)
+  if !((code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999)): fail badctrl
+  ps = fr.payload.as_str()
+  if ps.len > 2 && !str.is_utf8(ps[2..]): fail badctrl
  (fr, pos + plen)
 
-/// Encodes an RFC 6455 §5.5.1 Close frame (2-byte BE status code + optional reason, capped at 123B).
+/// Encodes an RFC 6455 §5.5.1 Close frame (2-byte BE status code + optional reason, capped at 123B without splitting UTF-8).
 build_close(code half, reason str, masked bool, mask byte[4], out *str.Buf) uses alloc:
  rlen = if reason.len > 123: 123 else: reason.len
+ if rlen < reason.len:
+  while rlen > 0 && rlen < reason.len && (reason[rlen] & 0xc0) == 0x80: rlen--
+ if rlen > 123: rlen = 123
+ if rlen > reason.len: rlen = reason.len
  body byte[125]
  body[0] = (code >> 8) as byte
  body[1] = (code & 0xff) as byte
@@ -307,3 +324,11 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  // Truncated extended length headers & max_len exceeded.
  assert(_ws_err(nm16[..3]) == 1 && _ws_err(nm64[..9]) == 1)
  assert(_ws_err(rfc_hello[..], 4) == 7)
+ // Close frame validation: 1B payload, invalid status code, invalid UTF-8 reason, CRLF injection, UTF-8 truncation.
+ c1b byte[3] = [0x88, 0x01, 0x41]
+ cbad byte[6] = [0x88, 0x04, 0x03, 0xed, 0x41, 0x42]
+ cbadu byte[6] = [0x88, 0x04, 0x03, 0xe8, 0xff, 0xfe]
+ assert(_ws_err(c1b[..]) == 6 && _ws_err(cbad[..]) == 6 && _ws_err(cbadu[..]) == 6)
+ inj = str.buf_new(); client_handshake_req("a.com\r\nX: 1", "/ws", key, &inj); assert(inj.len == 0)
+ u_r = str.repeat("é", 70); ub = str.buf_new(); build_close(1000, u_r.as_str(), false, z, &ub)
+ fu, _ = decode_frame(ub[..])?; assert(fu.payload.len == 124 && str.is_utf8(fu.payload.as_str()[2..]))

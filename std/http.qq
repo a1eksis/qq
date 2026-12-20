@@ -286,13 +286,15 @@ del(host str,port uint,path str,max_body uint) Resp!net|badhttp|limit uses alloc
 /// HTTP uses this module directly and returns only 2xx bodies. Its timeout covers TCP connection and I/O. DNS may take longer.
 /// HTTPS uses curl with certificate checks and HTTPS-only redirects. Use curl 8.4+ to cap unknown-length transfers in flight.
 get_url(address str,max_body uint=4194304,timeout_s uint=15) str.Buf!badurl|fetch|limit|io uses net io alloc:
- u=url.parse(address)?
+ u,target=url.parse_target(address)?
  0<timeout_s<=86400 else badurl
  if u.scheme=="https": return _https(address,max_body,timeout_s)?
  path=str.buf_new()
- path.push(u.path)
- if u.query.len>0 { path.push_byte('?'); path.push(u.query) }
- r=request_timeout("GET",u.host,u.port,path.as_str(),"","",max_body,(timeout_s*1000) as int) !limit: fail limit !_: fail fetch
+ if target.len==0: target="/"
+ elif target[0]=='?':
+  path.reserve(target.len+1)
+  path.push_byte('/'); path.push(target); target=path.as_str()
+ r=request_timeout("GET",u.host,u.port,target,"","",max_body,(timeout_s*1000) as int) !limit: fail limit !_: fail fetch
  200<=r.status<300 else fetch
  out=str.buf_with_cap(r.body_len)
  out.push(r.body())

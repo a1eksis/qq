@@ -37,9 +37,8 @@ collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
   if rk == RK_SELF || rk == RK_SELF_FIELD:
    if sc.self_vid != NO: safety_util.push_u_uniq(out, sc.self_vid)
    return
-  if rk == RK_WITH_FIELD:
-   v = with_vid(sc, ei.r1)
-   safety_util.push_u_uniq(out, v); _ext_borrows(&st.borrows, v, out); return
+  if rk == RK_WITH_FIELD { v = with_vid(sc, ei.r1); safety_util.push_u_uniq(out, v); _ext_borrows(&st.borrows, v, out); return }
+  if rk == RK_CAPTURE { v = safety_arena.cap_vid(sc, ei.r1); if v != NO { safety_util.push_u_uniq(out, v) }; return }
   ex = sm.ctx.exprs[cur]; k = ex.kind
   if k==EK_FIELD: safety_pointer.pointer_roots(sc,st,cur,out)
   if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_ADDROF || k == EK_TRY: cur = ex.a
@@ -107,7 +106,7 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
     for k..tmp.a.len: safety_util.push_u_uniq(&out.a, tmp.a[k])
     own_close(&tmp)
 
-_collect_place_arena(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
+collect_place_arena(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
  sm = sc.sm; cur = id
  while cur != NO && cur < sm.ctx.exprs.len:
   ei = sm.einfo[cur]; ex = sm.ctx.exprs[cur]; k = ex.kind
@@ -128,9 +127,8 @@ collect_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
 _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
  sm = sc.sm; ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
  if k >= EK_INT && k <= EK_NONE: return
- if k == EK_ADDROF { collect_place_owners(sc, ex.a, st, &out.b); _collect_place_arena(sc, ex.a, st, &out.a); return }
- if k == EK_DEREF && sm.einfo[id].ty != NO && sm.tys[sm.einfo[id].ty].kind == K_ENUM:
-  collect_place_owners(sc, id, st, &out.b); _collect_place_arena(sc, ex.a, st, &out.a); return
+ if k == EK_ADDROF { collect_place_owners(sc, ex.a, st, &out.b); collect_place_arena(sc, ex.a, st, &out.a); return }
+ if k == EK_DEREF && safety_util.is_escape_expr_ty(sm, id) { safety_projection.deref_owners(sc, id, ex.a, st, out); return }
  if k == EK_IDENT && safety_util.is_local_expr(sm, id):
   v = sm.einfo[id].r1; _ext_borrows(&st.borrows, v, &out.b); _ext_borrows(&st.arena, v, &out.a)
   if sm.einfo[id].iface_impl != NO && sm.is_ptr(sm.einfo[id].ty): safety_util.push_u_uniq(&out.b, v)
@@ -170,7 +168,8 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
   for ci..cn:
    cp = sm.caps[cs + ci]
    if cp.is_self { if sc.self_vid != NO { safety_util.push_u_uniq(&out.b, sc.self_vid) } }
-   elif cp.outer_cap == NO && cp.outer_lid != NO { safety_util.push_u_uniq(&out.b, cp.outer_lid); _ext_borrows(&st.borrows, cp.outer_lid, &out.b); _ext_borrows(&st.arena, cp.outer_lid, &out.a) }
+   elif cp.outer_cap != NO { v = safety_arena.cap_vid(sc, cp.outer_cap); if v != NO: safety_util.push_u_uniq(&out.b, v) }
+   elif cp.outer_lid != NO { safety_util.push_u_uniq(&out.b, cp.outer_lid); _ext_borrows(&st.borrows, cp.outer_lid, &out.b); _ext_borrows(&st.arena, cp.outer_lid, &out.a) }
   return
  if k == EK_CALL:
   cei = sm.einfo[ex.a]; rk = cei.rk
@@ -374,7 +373,7 @@ is_param_alias_expr(sc *SCtx, st *State, id uint) bool uses alloc:
   if rk == RK_SELF_FIELD || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_CAPTURE: return true
   if rk == RK_WITH_FIELD: return ei.r1 < sc.with_has.len && sc.with_has[ei.r1] != 0 && sc.with_roots[ei.r1].is_param_esc
   ex = ctx.exprs[cur]; k = ex.kind
-  if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_TRY: cur = ex.a
+  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_DEREF || k == EK_TRY: cur = ex.a
   elif k == EK_CAST: cur = ex.b
   elif k == EK_ADDROF:
    return (sm.tys[sm.einfo[ex.a].ty].kind == K_STRUCT || sm.einfo[ex.a].rk == RK_CAPTURE) && escape_store_target(sc, st, ex.a, true).len > 0

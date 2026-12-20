@@ -236,18 +236,15 @@ impl Lowerer<'_> {
 
     fn lower_assign(&mut self, sid: StmtId, target: ExprId, op: AssignOp, value: ExprId) {
         let (tt, vt) = (self.c.ty_of(target), self.c.ty_of(value));
-        if op == AssignOp::QQ {
-            self.lower_assign_qq(target, tt, value, vt);
-            return;
-        }
+        if op == AssignOp::QQ { return self.lower_assign_qq(target, tt, value, vt); }
         if op == AssignOp::Set {
             if let Some(loc) = self.lookup_local_target(target) {
                 if let Some(v) = self.lower_expr_ok(value) {
                     self.drop_before_write(Binding::Local(sid, 0), loc);
                     self.write_var(loc, v, vt);
                 }
-            } else if self.target_has_index_or_slice(target) {
-                if let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) && let Some(addr) = self.lvalue_ok(target) { self.store_val(addr, cv, tt); }
+            } else if self.late_address(target, false) {
+                if let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) && let Some(addr) = self.lvalue_ok(target) { self.store_after_drop(sid, addr, cv, tt); }
             } else if let Some(addr) = self.lvalue_ok(target) && let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) {
                 self.store_after_drop(sid, addr, cv, tt);
             }
@@ -257,7 +254,7 @@ impl Lowerer<'_> {
             let l = self.copy_local(r);
             let Some(rv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)).map(Val::as_scalar) else { return };
             (Some(r), None, l, rv)
-        } else if self.target_has_index_or_slice(target) {
+        } else if self.late_address(target, false) {
             let Some(rv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)).map(Val::as_scalar) else { return };
             let Some(a) = self.lvalue_ok(target) else { return };
             (None, Some(a), self.load_scalar(a, tt, false), rv)
@@ -279,12 +276,15 @@ impl Lowerer<'_> {
         }
     }
 
-    fn target_has_index_or_slice(&self, id: ExprId) -> bool {
+    // Index evaluation reserves the base, so snapshot its address once before the RHS.
+    fn late_address(&self, id: ExprId, ptr: bool) -> bool {
         match self.c.program.arena.get_expr(id).0 {
-            Expr::Index { .. } | Expr::Slice { .. } | Expr::Deref(_) | Expr::Call { .. } => true,
-            Expr::Field { base, .. } => matches!(self.c.types.get(self.c.ty_of(*base)), Ty::Ptr { .. }) || self.target_has_index_or_slice(*base),
-            Expr::Cast { inner: base, .. } => self.target_has_index_or_slice(*base),
-            _ => false,
+            Expr::Index { .. } => false,
+            Expr::Slice { .. } | Expr::Call { .. } => true,
+            Expr::Deref(p) => self.late_address(*p, true),
+            Expr::Field { base, .. } => self.late_address(*base, ptr || matches!(self.c.types.get(self.c.ty_of(*base)), Ty::Ptr { .. })),
+            Expr::Cast { inner, .. } => self.late_address(*inner, ptr),
+            _ => ptr,
         }
     }
 
@@ -303,7 +303,7 @@ impl Lowerer<'_> {
     }
 
     fn lower_assign_qq(&mut self, target: ExprId, tt: TyId, value: ExprId, vt: TyId) {
-        let reeval = self.target_has_index_or_slice(target) && self.expr_may_mutate(value);
+        let reeval = self.late_address(target, false) && self.expr_may_mutate(value);
         if let Ty::Opt(inner) = *self.c.types.get(tt) {
             let Some(addr) = self.lvalue_ok(target) else { return };
             let haddr = self.opt_tag_addr(addr, inner);

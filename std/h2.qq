@@ -172,7 +172,7 @@ H2Resp.header(name str) ?str { ps=hdr_buf.as_str(); for h in hdrs { if h.nlen==n
 H2Resp.close() uses alloc { hdr_buf.close(); hdrs.close(); body.close() }
 
 /// Plaintext HTTP/2 (`h2c`) client connection. Call `close()`.
-struct H2Conn: c net.TcpStream, next_sid, peer_max_frame, local_max_frame, peer_conn_win, peer_init_win word, dt hpack.DynTable
+struct H2Conn: c net.TcpStream, next_sid, peer_max_frame, local_max_frame, peer_conn_win, peer_init_win word, dt hpack.DynTable, dead bool
 
 /// Connects to `host:port` and sends preface, ordered `SETTINGS`, optional `WINDOW_UPDATE` and `PRIORITY`.
 connect_h2c(host str,port uint,cfg *H2Config) H2Conn!net|badh2 uses alloc io net:
@@ -296,7 +296,7 @@ _finish_hdrs(dt *hpack.DynTable,hblk str,hdr_es bool,got_hdr *bool,got_end *bool
 
 /// Sends an HTTP/2 request on a new odd stream ID and collects headers + body.
 H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses alloc io:
- if (next_sid as uint)>0x7fff_fffd||!_valid_req(r): fail badh2
+ if dead||(next_sid as uint)>0x7fff_fffd||!_valid_req(r): fail badh2
  sid=next_sid; next_sid=(next_sid as uint+2) as word
  hb=encode_req_headers(cfg,r); pay=str.buf_with_cap(hb.len+5)
  fl byte=FL_END_HEADERS|(if r.body.len==0: FL_END_STREAM else: 0)
@@ -318,12 +318,12 @@ H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses al
   while bo<r.body.len:
    rem=r.body.len-bo; ch=if rem<mfu: rem else: mfu; bo2=bo+ch
    encode_frame(&wire,FT_DATA,if bo2==r.body.len: FL_END_STREAM else: 0,sid,r.body[bo..bo2])?; bo=bo2
- _=c.write_str(wire.as_str())?
+ dead=true; _=c.write_str(wire.as_str())?
  bl int=if r.body.len>_MAX_WIN: _MAX_WIN as int else: r.body.len as int
  conn_win int=(peer_conn_win as int)-bl
  stream_win int=(peer_init_win as int)-bl
  resp=H2Resp{}; hblk=str.buf_new()
- in_hdr=false; hdr_es=false; got_end=false; got_hdr=false; has_cl=false; cl_val=0; interim=0; nf=0; cont_n=0
+ in_hdr=false; hdr_es=false; got_end=false; got_hdr=false; has_cl=false; cl_val=0; interim=0; nf=0; cont_n=0; got_goaway=false
  while !got_end||in_hdr:
   nf<2048 else limit; nf++
   f=read_frame(&c,local_max_frame as uint) !net: fail net !eof: fail badh2 !badh2: fail badh2
@@ -352,6 +352,7 @@ H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses al
    f.sid!=0&&ps.len==5&&(_ru32(ps,0)&_MAX_WIN)!=(f.sid as uint) else badh2
   elif f.ftype==FT_GOAWAY:
    f.sid==0&&ps.len>=8&&(_ru32(ps,0)&_MAX_WIN)>=(sid as uint) else badh2
+   got_goaway=true
   elif f.ftype==FT_RST:
    f.sid!=0&&ps.len==4&&f.sid!=sid&&(f.sid as uint)<=(sid as uint)&&((f.sid as uint)&1)!=0 else badh2
   elif f.ftype==FT_HEADERS:
@@ -374,7 +375,7 @@ H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses al
    resp.body.push(dp); if (f.flags&FL_END_STREAM)!=0: got_end=true
  got_hdr else badh2
  if has_cl&&r.method!="HEAD"&&resp.status!=304&&resp.body.len!=cl_val: fail badh2
- peer_conn_win=if conn_win>0: conn_win as word else: 0
+ peer_conn_win=if conn_win>0: conn_win as word else: 0; dead=got_goaway
  resp
 
 H2Conn.close() uses alloc io { dt.close(); c.close() }
@@ -486,9 +487,14 @@ test "h2 RFC 9113 adversarial framing, window overflow, and continuation flood":
  h=str.buf_new(); hpack.enc_header(&h,":status","200",false)
  write_frame(&srv,FT_HEADERS,0,1,h.as_str())?; write_frame(&srv,FT_PING,0,0,"12345678")?
  got_il=false; _=cli.send(&cfg,&r,64) !badh2 { got_il=true; H2Resp{} } !_: H2Resp{}
- assert(got_il)
+ got_p=false; _=cli.send(&cfg,&r,64) !badh2 { got_p=true; H2Resp{} } !_: H2Resp{}
+ assert(got_il&&got_p&&cli.dead)
  cli2=connect_h2c("127.0.0.1",port,&cfg)?; srv2=ln.accept()?
  write_frame(&srv2,FT_HEADERS,0,1,h.as_str())?
  for _..33: write_frame(&srv2,FT_CONT,0,1,"")?
  got_fl=false; _=cli2.send(&cfg,&r,64) !limit { got_fl=true; H2Resp{} } !_: H2Resp{}
- assert(got_fl)
+ assert(got_fl&&cli2.dead)
+ cli3=connect_h2c("127.0.0.1",port,&cfg)?; srv3=ln.accept()?
+ write_frame(&srv3,FT_GOAWAY,0,0,"\x00\x00\x00\x01\x00\x00\x00\x00")?; write_frame(&srv3,FT_HEADERS,FL_END_HEADERS|FL_END_STREAM,1,h.as_str())?
+ rg=cli3.send(&cfg,&r,64)?; got_ga=false; _=cli3.send(&cfg,&r,64) !badh2 { got_ga=true; H2Resp{} } !_: H2Resp{}
+ assert(rg.status==200&&got_ga&&cli3.dead)

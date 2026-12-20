@@ -262,8 +262,7 @@ impl Checked {
         for imp in &self.program.modules[from_mod].imports {
             let ImportItems::List(items) = &imp.items else { continue };
             if !items.iter().any(|(n, _)| n == name) { continue; }
-            let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
-            let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else { continue };
+            let Some(tmi) = imp.target else { continue };
             if let Some(&(ct, v, _)) = self.consts.get(&(tmi, name.to_string())) {
                 if sel.is_some_and(|(pm, _, _)| pm != tmi) { return None; }
                 sel = Some((tmi, ct, v));
@@ -273,8 +272,7 @@ impl Checked {
         let mut glob = None;
         for imp in &self.program.modules[from_mod].imports {
             if imp.items != ImportItems::All { continue; }
-            let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
-            let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else { continue };
+            let Some(tmi) = imp.target else { continue };
             if tmi == from_mod { continue; }
             if let Some(&(ct, v, _)) = self.consts.get(&(tmi, name.to_string())) {
                 if glob.is_some_and(|(pm, _, _)| pm != tmi) { return None; }

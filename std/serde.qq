@@ -240,6 +240,7 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
   if c.depth >= _MAX_DEPTH: fail baddepth
   _expect_ch(src, c, '{')?; c.pos++; c.depth++
   seen uint = 0
+  seen_big = if strict && T.field_count > 64: str.repeat("\0", T.field_count) else: str.buf_new()
   if (_peek(src, c) else badjson) == '}': c.pos++
   else:
    while true:
@@ -259,6 +260,7 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
      if key == f.name:
       _from_json_val<f.type>(src, c, f.ptr(dst), strict)?
       if i < 64: seen |= (1 << i)
+      elif i < seen_big.len: seen_big[i] = 1
       matched = true; break
     if !matched: _skip_val(src, c)?
     sep = _peek(src, c) else badjson
@@ -268,7 +270,11 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
   c.depth--
   if strict && T.field_count > 0:
    if T.field_count < 64 { if seen != ((1 << T.field_count) - 1): fail missing }
-   elif T.field_count == 64 { if seen != _U64_MAX: fail missing }
+   else:
+    if seen != _U64_MAX: fail missing
+    if T.field_count > 64:
+     if seen_big.len < T.field_count: fail missing
+     for j in 64..T.field_count { if j < seen_big.len && seen_big[j] == 0: fail missing }
  elif T.kind == "tuple":
   if c.depth >= _MAX_DEPTH: fail baddepth
   _expect_ch(src, c, '[')?; c.pos++; c.depth++
@@ -398,9 +404,13 @@ eq<T>(a, b const *T) bool:
   for i..(*a).len { if !eq(&(*a)[i], &(*b)[i]): return false }
   true
  elif T.kind == "opt":
-  if !T.has_close { if av = *a { if bv = *b: eq(&av, &bv) else: false } else: *b == none } else: false
+  if !T.has_close { if av = *a { if bv = *b: eq(&av, &bv) else: false } else: *b == none }
+  elif *a == none: *b == none
+  elif *b == none: false
+  else: a == b
  else: *a == *b
 
+struct _TOptBuf: s ?str.Buf
 struct _TSub: host str, note str.Buf, port half, flag bool
 struct _TRec: b byte, h half, w word, u uint, s8 i8, s16 i16, s32 i32, s64 int, f4 f32, f8 f64, ok bool, tag str, pair (i16, bool), arr byte[3], opt ?int, sub _TSub
 
@@ -462,3 +472,5 @@ test "serde json and binary roundtrip, nested structs, widths, adversarial":
  bad_b byte[1] = [2]; assert(_bin_err<bool>(bad_b[..]) == 7)
  bad_u8 byte[6] = [2, 0, 0, 0, 0xc0, 0xaf]; assert(_bin_err<str>(bad_u8[..]) == 7)
  bb2 = to_bin_buf<_TRec>(&rec); bb2.push_byte(0); assert(_bin_err<_TRec>(bb2[..]) == 6)
+ ob1 = _TOptBuf{s=none}; ob2 = _TOptBuf{s=none}; ob3 = _TOptBuf{s=str.repeat("x", 1)}
+ assert(eq(&_TOptBuf{s=none}, &ob1) && eq(&ob1, &ob2) && !eq(&ob1, &ob3) && !eq(&ob3, &ob1) && eq(&ob3, &ob3))

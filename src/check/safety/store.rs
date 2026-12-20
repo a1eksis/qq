@@ -16,25 +16,74 @@ fn has_const_view(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>) -> bool {
     }
 }
 
+impl State {
+    pub(in super::super) fn add_owners(&mut self, vid: VarId, owners: &OwnerPair) {
+        if !owners.0.is_empty() || !owners.1.is_empty() { self.independent.remove(&vid); }
+        if !self.inherited.is_empty() { for &o in &owners.0 { self.inherited.remove(&(vid, o)); } }
+        if !self.fields.is_empty() { for &o in &owners.0 { self.fields.remove(&(vid, o)); } }
+        if !owners.0.is_empty() { self.borrows.entry(vid).or_default().extend(owners.0.iter().copied()); }
+        if !owners.1.is_empty() { self.arena_borrows.entry(vid).or_default().extend(owners.1.iter().copied()); }
+    }
+
+    /// A dependency inherited from a pointee is a lifetime constraint, not another address.
+    pub(in super::super) fn merge_inherited(&mut self, other: &Self) {
+        self.inherited.retain(|&(v, root)| {
+            other.inherited.contains(&(v, root)) || !other.borrows.get(&v).is_some_and(|s| s.contains(&root))
+        });
+        for &(v, root) in &other.inherited {
+            if !self.borrows.get(&v).is_some_and(|s| s.contains(&root)) {
+                self.inherited.insert((v, root));
+            }
+        }
+    }
+}
+
+impl Checker<'_> {
+    // Snapshot both kinds of edges together, before arm-local names go out of scope.
+    pub(super) fn save_tail_owners(&self, arena: &Arena, id: ExprId, owners: OwnerPair, sc: &mut SCtx, st: &State) {
+        let mut via = FxSet::default();
+        if owners.0.len() > 1 && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) {
+            for &r in &owners.0 {
+                if self.inherited_owner(arena, id, sc, st, r) { via.insert(r); }
+            }
+        }
+        sc.tail_owners.insert(id, (owners, via));
+    }
+
+    fn inherited_owner(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, root: VarId) -> bool {
+        let tail = |body: &[StmtId]| {
+            let Some(&s) = body.last() else { return false };
+            let Stmt::Expr(e) = arena.get_stmt(s).0 else { return false };
+            sc.tail_owners.get(e).is_some_and(|((bs, _), via)| !bs.contains(&root) || via.contains(&root))
+        };
+        match arena.get_expr(id).0 {
+            Expr::AddrOf(v) => matches!(self.expr_res.get(v), Some(ExprRes::Local(n))
+                if sc.lookup(n).is_some_and(|r| r != root)),
+            Expr::Ident(n) if self.is_local_expr(id) => sc.lookup(n).is_some_and(|v| {
+                st.inherited.contains(&(v, root)) || !st.borrows.get(&v).is_some_and(|bs| bs.contains(&root))
+            }),
+            Expr::IfExpr { then_body, elifs, else_body, .. } => {
+                tail(then_body) && tail(else_body) && elifs.iter().all(|(_, _, b)| tail(b))
+            }
+            Expr::MatchExpr { arms, .. } => arms.iter().all(|a| tail(&a.body)),
+            _ => false,
+        }
+    }
+
+    pub(in super::super) fn mark_inherited(&self, arena: &Arena, v: VarId, val: ExprId, sc: &SCtx, st: &mut State) {
+        let Some(owners) = st.borrows.get(&v) else { return };
+        if owners.len() < 2 { return; }
+        for &root in owners {
+            if self.inherited_owner(arena, val, sc, st, root) {
+                st.inherited.insert((v, root));
+            }
+        }
+    }
+}
+
 impl Checker<'_> {
     pub(in super::super) fn note_const_view(&self, vid: VarId, ty: TyId, st: &mut State) {
         if ty != NO_TY && has_const_view(&self.types, ty, &mut Vec::new()) { st.const_views.insert(vid); }
-    }
-
-    /// Keep only DAG-minimal targets in `cand` so a transitive owner `b0` (borrowed by `s`)
-    /// is not conflated with the direct pointee `s` when `*p = rhs` updates `s`.
-    fn direct_borrow_targets(st: &State, cand: &FxSet<VarId>) -> Vec<VarId> {
-        let mut out = Vec::new();
-        for &o in cand {
-            if o & SLICE_PARAM != 0 { continue; }
-            let shadowed = cand.iter().any(|&u| {
-                u != o && (u & SLICE_PARAM == 0)
-                    && st.borrows.get(&u).is_some_and(|bs| bs.contains(&o))
-                    && !st.borrows.get(&o).is_some_and(|bs| bs.contains(&u))
-            });
-            if !shadowed { out.push(o); }
-        }
-        out
     }
 
     /// Resolve all local `VarId`s whose memory can be written through an indirect target
@@ -81,7 +130,7 @@ impl Checker<'_> {
             cur_vids.push(v);
         } else {
             let own = self.expr_owners(arena, cur, sum, sc, st).0;
-            cur_vids = Self::direct_borrow_targets(st, &own);
+            cur_vids.extend(own.into_iter().filter(|v| v & SLICE_PARAM == 0));
             // Already resolved one level via expr_owners of the non-local expression (e.g. v.as_slice()).
             steps.remove(0);
             if cur_vids.is_empty() && matches!(first_step, Step::Deref | Step::Slice) {
@@ -94,8 +143,15 @@ impl Checker<'_> {
         for step in steps {
             let mut next = FxSet::default();
             for &v in &cur_vids {
-                if let Some(bs) = st.borrows.get(&v) { next.extend(bs.iter().copied()); }
-                let has_local = next.iter().any(|&o| o & SLICE_PARAM == 0);
+                let mut has_local = false;
+                if let Some(bs) = st.borrows.get(&v) {
+                    for &o in bs {
+                        if o & SLICE_PARAM == 0 && !st.inherited.contains(&(v, o)) {
+                            next.insert(o);
+                            has_local = true;
+                        }
+                    }
+                }
                 if !has_local {
                     if st.glob_alias.contains_key(&v) { esc_kind = Some("global variable"); }
                     else if sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) {
@@ -105,7 +161,8 @@ impl Checker<'_> {
                     }
                 }
             }
-            cur_vids = Self::direct_borrow_targets(st, &next);
+            cur_vids.clear();
+            cur_vids.extend(next);
         }
         (cur_vids, esc_kind)
     }
@@ -167,14 +224,174 @@ impl Checker<'_> {
     ) {
         if let Some(r) = self.local_root_vid(arena, target, sc) {
             st.alias.insert(r);
-            if self.is_ty(target, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice(_) | Ty::Bytes))
+            let tt = self.expr_ty[target.0 as usize];
+            if tt != NO_TY && (matches!(self.types.get(tt), Ty::Ptr { .. } | Ty::Slice(_) | Ty::Bytes) || contains_mut_ptr(&self.types, tt, &mut Vec::new()))
                 && let Some(bs) = st.borrows.get(&r)
             {
-                for v in Self::direct_borrow_targets(st, bs) { st.alias.insert(v); }
+                st.alias.extend(bs.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !st.inherited.contains(&(r, v))));
             }
             return;
         }
         let (targets, _) = self.indirect_store_targets(arena, target, sum, sc, st);
         for v in targets { st.alias.insert(v); }
+    }
+
+    pub(in super::super) fn can_receive_escape(&self, ty: TyId) -> bool {
+        fn rec(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut Vec<TyId>) -> bool {
+            if ty == NO_TY || seen.contains(&ty) { return false; }
+            seen.push(ty);
+            match *types.get(ty) {
+                Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Closure { .. } => true,
+                Ty::Slice(i) => is_escape_ty(types, i, &mut Vec::new()),
+                Ty::Opt(i) | Ty::Array { inner: i, .. } => rec(types, m, i, seen),
+                Ty::Struct(s) => {
+                    if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m.names[i], |i| m.is_std[i]) {
+                        return is_escape_ty(types, et, &mut Vec::new());
+                    }
+                    types.structs[s.0 as usize].fields.iter().any(|f| rec(types, m, f.ty, seen))
+                }
+                Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| rec(types, m, *ft, seen))),
+                _ => false,
+            }
+        }
+        rec(&self.types, self.mod_meta(), ty, &mut Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn taint_escape_arg(&mut self, arena: &Arena, target: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        match arena.get_expr(target).0 {
+            Expr::AddrOf(p) | Expr::Cast { inner: p, .. } | Expr::Try(p) => self.taint_escape_arg(arena, *p, span, sum, sc, st),
+            Expr::StructLit { fields, .. } => for f in fields {
+                let ft = self.expr_ty[f.value.0 as usize];
+                if ft != NO_TY && self.can_receive_escape(ft) { self.taint_escape_arg(arena, f.value, span, sum, sc, st); }
+            },
+            Expr::ArrayLit(es) => for &e in es {
+                let et = self.expr_ty[e.0 as usize];
+                if et != NO_TY && self.can_receive_escape(et) { self.taint_escape_arg(arena, e, span, sum, sc, st); }
+            },
+            Expr::Call { args, .. } if matches!(self.expr_res.get(&target), Some(ExprRes::EnumConstruct(..))) => for a in args {
+                let at = self.expr_ty[a.value.0 as usize];
+                if at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
+            },
+            Expr::Slice { base, .. } => {
+                let bt = self.expr_ty[base.0 as usize];
+                if bt != NO_TY && let Ty::Array { inner, .. } = *self.types.get(bt) && !contains_mut_ptr(&self.types, inner, &mut Vec::new()) {
+                    self.taint_local_targets(arena, *base, sum, sc, st);
+                } else {
+                    self.taint_escape_arg(arena, *base, span, sum, sc, st);
+                }
+            }
+            _ => self.taint_escape_target(arena, target, span, sum, sc, st),
+        }
+    }
+
+    fn is_const_rooted(&self, arena: &Arena, mut id: ExprId, sum: &SafetySummaries, sc: &SCtx) -> bool {
+        for _ in 0..32 {
+            if self.is_const_recv(arena, id, sc) { return true; }
+            match arena.get_expr(id).0 {
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::Try(base) | Expr::Slice { base, .. } => id = *base,
+                Expr::Call { .. } => match self.expr_res.get(&id) {
+                    Some(ExprRes::MethodCall { recv, func }) if (sum.fn_ret_borrows[func.0 as usize] | sum.fn_ret_arena[func.0 as usize]) & 1 != 0 => id = *recv,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub(in super::super) fn check_const_write_target(&mut self, arena: &Arena, target: ExprId, sum: &SafetySummaries, sc: &mut SCtx) {
+        if sc.in_trust || sc.fn_has_mem { return; }
+        let base = match arena.get_expr(target).0 {
+            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) => *base,
+            _ => return,
+        };
+        if self.is_const_rooted(arena, base, sum, sc) {
+            self.emit_e114(sc, target, arena.get_expr(target).1, "cannot mutate through 'const' pointer or immutable target".into());
+        }
+    }
+
+    pub(in super::super) fn check_const_value(&mut self, arena: &Arena, id: ExprId, target_ty: Option<TyId>, sum: &SafetySummaries, sc: &mut SCtx) {
+        if sc.in_trust || sc.fn_has_mem { return; }
+        if let Some(tt) = target_ty && tt != NO_TY && !contains_mut_ptr(&self.types, tt, &mut Vec::new()) { return; }
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY || !contains_mut_ptr(&self.types, ty, &mut Vec::new()) { return; }
+        match arena.get_expr(id).0 {
+            Expr::Coalesce { lhs, rhs } => { self.check_const_value(arena, *lhs, target_ty, sum, sc); self.check_const_value(arena, *rhs, target_ty, sum, sc); }
+            Expr::Try(inner) => self.check_const_value(arena, *inner, target_ty, sum, sc),
+            Expr::Cast { inner, .. } => self.check_const_value(arena, *inner, Some(ty), sum, sc),
+            Expr::IfExpr { then_body, elifs, else_body, .. } => {
+                for b in [then_body.as_slice(), else_body.as_slice()].into_iter().chain(elifs.iter().map(|(_, _, b)| b.as_slice())) {
+                    if let Some(&s) = b.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 { self.check_const_value(arena, *e, target_ty, sum, sc); }
+                }
+            }
+            Expr::MatchExpr { arms, .. } => for a in arms {
+                if let Some(&s) = a.body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 { self.check_const_value(arena, *e, target_ty, sum, sc); }
+            },
+            Expr::Catch { inner, arms, .. } => {
+                self.check_const_value(arena, *inner, target_ty, sum, sc);
+                for a in arms { if let Some(&s) = a.body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 { self.check_const_value(arena, *e, target_ty, sum, sc); } }
+            }
+            _ if self.is_const_rooted(arena, id, sum, sc) => {
+                self.emit_e114(sc, id, arena.get_expr(id).1, "cannot copy mutable pointer or slice out of 'const' target".into());
+            }
+            _ => {}
+        }
+    }
+
+    pub(in super::super) fn check_const_match(&mut self, arena: &Arena, scrut: ExprId, bind_ty: TyId, sum: &SafetySummaries, sc: &mut SCtx) {
+        if sc.in_trust || sc.fn_has_mem || bind_ty == NO_TY || !contains_mut_ptr(&self.types, bind_ty, &mut Vec::new()) { return; }
+        if self.is_const_rooted(arena, scrut, sum, sc) {
+            self.emit_e114(sc, scrut, arena.get_expr(scrut).1, "cannot copy mutable pointer or slice out of 'const' target".into());
+        } else { self.check_const_value(arena, scrut, None, sum, sc); }
+    }
+
+    pub(in super::super) fn check_const_for(&mut self, arena: &Arena, iter: ExprId, elem_ty: TyId, span: Span, sum: &SafetySummaries, sc: &mut SCtx) {
+        if !sc.in_trust && !sc.fn_has_mem && elem_ty != NO_TY && contains_mut_ptr(&self.types, elem_ty, &mut Vec::new()) && self.is_const_rooted(arena, iter, sum, sc) {
+            self.emit_e114(sc, iter, span, "cannot iterate mutable pointers or slices out of 'const' target".into());
+        }
+    }
+
+    pub(in super::super) fn check_const_struct_lit(&mut self, arena: &Arena, sid: StructId, fields: &[LitField], sum: &SafetySummaries, sc: &mut SCtx) {
+        if sc.in_trust || sc.fn_has_mem { return; }
+        for (fi, f) in fields.iter().enumerate() {
+            let k = f.name.as_ref().and_then(|n| self.types.structs[sid.0 as usize].field_index(n)).unwrap_or(fi);
+            let fty = self.types.structs[sid.0 as usize].fields.get(k).map(|fd| fd.ty);
+            self.check_const_value(arena, f.value, fty, sum, sc);
+        }
+    }
+
+    pub(in super::super) fn check_const_array_lit(&mut self, arena: &Arena, id: ExprId, es: &[ExprId], sum: &SafetySummaries, sc: &mut SCtx) {
+        if sc.in_trust || sc.fn_has_mem { return; }
+        let et = self.expr_ty[id.0 as usize];
+        let elem_ty = (et != NO_TY).then(|| match *self.types.get(et) { Ty::Array { inner, .. } | Ty::Slice(inner) => Some(inner), _ => None }).flatten();
+        for &e in es { self.check_const_value(arena, e, elem_ty, sum, sc); }
+    }
+
+    fn slot_readonly(sum: &SafetySummaries, f: FnId, slot: usize) -> bool {
+        slot < 64 && !sum.mutates_slot(f, slot) && !sum.closes_slot(f, slot) && !sum.stores_to_global(f, slot)
+            && (sum.fn_ret_borrows[f.0 as usize] | sum.fn_ret_arena[f.0 as usize]) & (1u64 << slot) == 0
+            && !sum.fn_stores_arg[f.0 as usize].iter().any(|row| row & (1u64 << slot) != 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn check_const_call_args(&mut self, arena: &Arena, callee: ExprId, args: &[CallArg], res: Option<&ExprRes>, ord: Option<&[usize]>, sum: &SafetySummaries, sc: &mut SCtx) {
+        if sc.in_trust || sc.fn_has_mem || matches!(res, Some(ExprRes::Builtin(_))) { return; }
+        for (ai, a) in args.iter().enumerate() {
+            let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
+            if let Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) = res && Self::slot_readonly(sum, *f, pi + 1) {
+                continue;
+            }
+            let pty = match res {
+                Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => self.fns[f.0 as usize].params.get(pi).map(|(_, t, _)| *t),
+                Some(ExprRes::IfaceCall { iface, method, .. }) => self.types.ifaces[iface.0 as usize].methods[*method].params.get(pi).map(|(_, t)| *t),
+                Some(ExprRes::EnumConstruct(eid, vi)) => self.types.enums[eid.0 as usize].variants[*vi as usize].fields.get(ai).map(|(_, t, _)| *t),
+                _ => {
+                    let ct = self.expr_ty[callee.0 as usize];
+                    (ct != NO_TY).then(|| match self.types.get(ct) { Ty::FnPtr { params, .. } | Ty::Closure { params, .. } => params.get(pi).copied(), _ => None }).flatten()
+                }
+            };
+            self.check_const_value(arena, a.value, pty, sum, sc);
+        }
     }
 }

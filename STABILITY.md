@@ -19,7 +19,7 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | `qq c --json` / `qqc check --json` & `--fix --dry-run --json` edit contract | `Stable v0.7+` | `bench/fix_edits.py`, `bench/repro_check.py` |
 | `qq safety --json`, `qq cost --json`, `qq impact --json` | `Stable v0.7+` | `bench/safety_report.py`, `bench/query_session.py` |
 | `qq sigs --json`, `qq map --json`, `qq verify --json`, `qq test --json` | `Stable v0.7+` | `bench/query_session.py`, `bench/repro_check.py` |
-| `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
+| `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `refs`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
 | Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |
 | Reserved vs contextual keyword split & core language semantics | `Stable v0.7+` | `cargo test`, `bench/safety_matrix.py` |
 | Reproducible build guarantees (`81/81` strict checks) | `Stable v0.7+` | `bench/repro_check.py --strict` |
@@ -114,8 +114,9 @@ Look up one registered `E` code with three decimal digits. The compiler reads it
   - `cost` — returns the exact `qq cost --json` object.
   - `s` — returns `{"ok":true,"out": str}` containing `qq s` (signatures of requested root files, parse-only).
   - `x NAME [-b N | --bytes N]` — returns `{"ok":true,"out": str}` containing `qq x NAME` (definition, callees, references), capped to `N` UTF-8 bytes (`N >= 4`; `...\n` marks truncation).
+  - `refs NAME [--count]` — returns `{"ok":true,"out":[...]}` with the same direct reference rows as `qq refs NAME --json`. Each row has `file`, `line`, `col`, `in` and `src`. With `--count`, `out` is the number of rows. A missing name gives an empty list or zero. Reference searches need a successful parse and work even when type checking fails.
   - `impact NAME [--tests] [--count]` — returns `{"ok":true,"out": [ImpactRow]}` or `{"ok":true,"out": uint}` (with `--count`).
-- **Error replies:** Oversized lines return `{"ok":false,"err":"request exceeds 4096 bytes"}`; invalid UTF-8 lines return `{"ok":false,"err":"invalid UTF-8 request"}`; malformed commands return `{"ok":false,"err":"expected c | safety | cost | s | x Name [-b N] | impact Name [--tests] [--count]"}`; missing/ambiguous symbols return `{"ok":false,"err": str, "query"?: str}`; check/parse failures return `{"ok":false,"errors":[...]}` matching `qq c --json`.
+- **Error replies:** Oversized lines return `{"ok":false,"err":"request exceeds 4096 bytes"}`; invalid UTF-8 lines return `{"ok":false,"err":"invalid UTF-8 request"}`; malformed commands return `{"ok":false,"err":"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count]"}`; missing or ambiguous `impact` symbols return `{"ok":false,"err": str, "query"?: str}`; check/parse failures return `{"ok":false,"errors":[...]}` matching `qq c --json`.
 - **Fresh-process equivalence:** For every request and file edit state (including same-mtime rewrites, symlink swaps, manifest edits, and added/removed peer modules), `qq serve` replies MUST match a fresh `bin/qq` process byte for byte (verified continuously by `bench/query_session.py`).
 
 ## Diagnostic Code Permanence (`Stable v0.7+`)

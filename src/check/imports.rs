@@ -8,16 +8,17 @@ impl Checker<'_> {
         vec_buf_elem_with(&self.types, id, |mi| &self.mod_name_list[mi], |mi| self.mod_is_std[mi])
     }
 
-    pub(super) fn register_modules(&mut self, modules: &[Module]) {
+    pub(super) fn register_modules(&mut self, modules: &mut [Module]) {
         for (mi, m) in modules.iter().enumerate() { self.mod_names.insert(m.name.clone(), mi); }
-        for (mi, m) in modules.iter().enumerate() {
-            for imp in &m.imports {
+        for (mi, m) in modules.iter_mut().enumerate() {
+            for imp in &mut m.imports {
                 let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
-                let alias = imp.alias.as_deref().unwrap_or(last);
-                let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else {
-                    if imp.items != ImportItems::None {
-                        self.diags.error("E108", imp.span, format!("unknown module '{}'", imp.path));
-                    }
+                let stem = last.strip_suffix(".qq").unwrap_or(last);
+                let alias = imp.alias.as_deref().unwrap_or(stem);
+                // In-memory modules can be supplied by name, never by an unrelated path's stem.
+                if imp.target.is_none() { imp.target = self.mod_names.get(&imp.path).copied(); }
+                let Some(tmi) = imp.target else {
+                    self.diags.error("E108", imp.span, format!("unknown module '{}'", imp.path));
                     continue;
                 };
                 self.mod_aliases[mi].insert(alias.to_string(), tmi);
@@ -44,8 +45,7 @@ impl Checker<'_> {
         for m in modules {
             for imp in &m.imports {
                 let ImportItems::List(items) = &imp.items else { continue };
-                let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
-                let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else { continue };
+                let Some(tmi) = imp.target else { continue };
                 let mname = &self.mod_name_list[tmi];
                 for (name, sp) in items {
                     if name.is_empty() { continue; }

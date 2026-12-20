@@ -376,6 +376,12 @@ Regex.is_match(s str) bool uses alloc:
 /// Returns all non-overlapping matches in `s` (advances by 1 byte on zero-length matches).
 Regex.find_all(s str) vec.Vec<Match> uses alloc:
  out=vec.new<Match>(); pos=0
+ if pfx_exact&&0<pfx_len<=32:
+  needle=pfx[..pfx_len] as str
+  while (if pfx_len==1: str.index_of_byte(s[pos..],needle[0]) else: str.find(s[pos..],needle)) as off:
+   start=pos+off; pos=start+pfx_len
+   out.push(Match{=start end=pos})
+  return out
  while pos<=s.len { m=find_from(s,pos) else break; out.push(m); if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out
 
@@ -409,6 +415,7 @@ Regex.replace(s,rep str) str.Buf uses alloc: _replace(s,rep,false)
 Regex.replace_all(s,rep str) str.Buf uses alloc: _replace(s,rep,true)
 /// Splits `s` around all non-overlapping matches (advances by 1 byte on zero-length matches).
 Regex.split(s str) vec.Vec<str> uses alloc:
+ if pfx_exact&&0<pfx_len<=32: return re.split_literal(s,pfx[..pfx_len] as str)
  out=vec.new<str>(); last=0; pos=0
  while pos<=s.len { m=find_from(s,pos) else break; out.push(s[last..m.start]); last=m.end; if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out.push(s[last..]); out
@@ -477,6 +484,10 @@ test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  rpfx=compile("KEY_(\\w+)")?; cp2=rpfx.captures("0123456789KEY_! KEY_ok") else trap(); r16=compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)")?; c16=r16.captures("xxabcdefghijklmno") else trap()
  assert((cp2.get(1,"0123456789KEY_! KEY_ok") ?? "")=="ok"&&c16.count==16&&(c16.get(15,"xxabcdefghijklmno") ?? "")=="o")
  lit=compile("(ab)")?; changed=lit.replace_all("ababa","X"); assert(changed.as_str()=="XXa")
+ hits=lit.find_all("ababa"); parts=lit.split("ababa")
+ assert(hits.len==2&&hits[1].start==2&&hits[1].end==4&&parts.len==3&&parts[2]=="a")
+ comma=compile("(,)")?; fields=comma.split(",a,,")
+ assert(fields.len==4&&fields[0]==""&&fields[1]=="a"&&fields[2]==""&&fields[3]=="")
  assert(_chk_find("a?(ab)?","ab",0,1)&&_chk_find("za?(ab)?","zab",0,2)&&_chk_find("a+(ab)?","aaab",0,3)&&_chk_find("^a?(ab)?","ab",0,1)&&_chk_find("a?(^a*)?","aaa",0,1)&&_check_par("(a+)+a","aaa")&&_check_par("a?b(ca)?","abca")&&_check_par("(?:ab)+a?","aba"))
  pick=compile("za?(ab)?")?; pm=pick.find_all("zab-zab"); ps=pick.split("zab-zab"); cp3=pick.captures("zab") else trap(); pr=pick.replace_all("zab-zab","X")
  assert(pm.len==2&&pm[1].start==4&&pm[1].end==6&&ps.len==3&&ps[1]=="b-"&&cp3.ends[0]==2&&cp3.starts[1]==NO_GROUP&&pr.as_str()=="Xb-Xb")

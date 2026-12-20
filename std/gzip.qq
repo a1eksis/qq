@@ -349,7 +349,7 @@ inflate_str(s str,max_out uint) str.Buf!baddeflate|bomb uses alloc:
  init=if s.len>max_out/4: max_out else: s.len*4; if init>65536: init=65536
  out=if init>0: str.repeat("\0",init+32) else: str.buf_new()
  pos=0; olen=0; rc=_inflate_into(s,&pos,&out,&olen,max_out)
- rc==_OK else { if rc==_EBOMB: fail bomb; fail baddeflate }
+ rc==_OK&&pos==s.len else { if rc==_EBOMB: fail bomb; fail baddeflate }
  out.truncate(olen); out
 
 inflate(data []byte,max_out uint) str.Buf!baddeflate|bomb uses alloc: inflate_str(data as str,max_out)?
@@ -384,8 +384,8 @@ decompress_str(s str,max_out uint) str.Buf!badgzip|bomb|crc uses alloc:
  n=s.len
  hint=if n>=18&&s[0]==0x1f&&s[1]==0x8b&&s[2]==8: _le32(s,n-4) else: 0
  if hint>max_out: hint=max_out
- if hint>16777216: hint=16777216
- if n<16384&&hint>n*1032: hint=n*1032
+ cap4=if n>16384: 65536 else: n*4
+ if hint>cap4: hint=cap4
  out=if hint>0: str.repeat("\0",hint+32) else: str.buf_new()
  olen=0; rc=_decompress_into(s,&out,&olen,max_out)
  rc==_OK else { if rc==_EBOMB: fail bomb; if rc==_ECRC: fail crc; fail badgzip }
@@ -433,6 +433,7 @@ test "crc32, deflate inflate, and gzip":
  // Decoder edge cases: empty, max_out==0, bad FLG/FHCRC/ISIZE, truncated opts, trailing garbage, bad dyn trees.
  assert(_inf_err(cbuf[0..0],64)==_EBAD&&_gz_err(cbuf[0..0],64)==_EBAD)
  empty_df byte[2] = [3,0]; ed0=inflate(empty_df[..],0)?; assert(ed0.len==0)
+ junk_df byte[3] = [3,0,99]; assert(_inf_err(junk_df[..],64)==_EBAD)
  bad_flg byte[20] = [31,139,8,0x20,0,0,0,0,0,255,3,0,0,0,0,0,0,0,0,0]
  bad_isz byte[20] = [31,139,8,0,0,0,0,0,0,255,3,0,0,0,0,0,1,0,0,0]
  bad_tr2 byte[21] = [31,139,8,0,0,0,0,0,0,255,3,0,0,0,0,0,0,0,0,0,99]

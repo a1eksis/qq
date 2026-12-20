@@ -1,6 +1,6 @@
 /// Expression-level safety checking, two-phase call checking, and nested-call mutation collection.
 import ast.*; import safety_state.*; import tys.*
-_lazy_expr(sc *SCtx, eid uint, st *State, dest byte) bool uses alloc mem io:
+lazy_expr(sc *SCtx, eid uint, st *State, dest byte) bool uses alloc mem io:
  if !sc.dl.active && !drop_live.dest_takes(dest): return safety_expr(sc, eid, st, dest)
  bs = safety_defer.state_take_clone(sc, st); r = safety_expr(sc, eid, &bs, dest)
  if !bs.diverged: _=state_union_chg(st, &bs)
@@ -23,6 +23,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
  if drop_live.dest_discards(dest) && sc.sum.is_owning_expr(sm, id) && (drop_live.produces_owner(sm, id) || (dest == drop_live.DEST_DISC && safety_util.is_local_expr(sm, id))): drop_live.note_temp(sc, id, sc.in_trust, true)
  if !sc.skip_send && sm.einfo[id].rk == RK_FNVAL: lambda.check_par_call_send(sc, sm.einfo[id].r1, ex.file, ex.line, ex.col)
  ret_pos = dest == drop_live.DEST_RET; consume = drop_live.dest_takes(dest)
+ if ret_pos && !(k in EK_IF, EK_MATCH, EK_TRUST): safety_index.check_const_ret(sc, id)
  if k == EK_IDENT:
   ei = &sm.einfo[id]; rk = ei.rk; ety = ei.ty; esc = false
   if rk == RK_LOCAL:
@@ -92,7 +93,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
   // Presence observes only the tag. Discard fresh payloads, keep named owners live.
   d = if is_cmp(op) && sm.is_opt(sm.einfo[eb].ty): drop_live.DEST_STMT else: drop_live.DEST_READ
   le = if ctx.exprs[eb].kind > EK_NONE: safety_expr(sc, eb, st, d) else: false
-  re = if ctx.exprs[ec].kind > EK_NONE: (if op == BO_LAND || op == BO_LOR: _lazy_expr(sc, ec, st, d) else: safety_expr(sc, ec, st, d)) else: false
+  re = if ctx.exprs[ec].kind > EK_NONE: (if op == BO_LAND || op == BO_LOR: lazy_expr(sc, ec, st, d) else: safety_expr(sc, ec, st, d)) else: false
   esc = (op == BO_ADD || op == BO_SUB) && (le || re)
   if ret_pos && esc && !st.diverged && sc.esc_ret:
    emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
@@ -128,13 +129,13 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
  elif k == EK_UNARY: _=safety_expr(sc, eb, st, drop_live.DEST_READ)
  elif k == EK_TRY { esc = safety_expr(sc, ea, st, drop_live.dest_nested(dest)); drop_live.on_try_exit(sc, st) }
  elif k == EK_DEREF:
-  _=safety_expr(sc, ea, st, drop_live.DEST_READ)
+  esc = safety_expr(sc, ea, st, drop_live.DEST_READ) && safety_projection.deref_escapes(sc, id, st)
   if consume && sc.sum.is_owning_expr(sm, id): safety.consume_place(sc, id, st)
  elif k == EK_STRUCT:
   ty = sm.einfo[id].ty
   if !sc.skip_send: safety_borrow.check_chan_send(sc, ty, fi, ln, col)
   sid = if sm.tys[ty].kind == K_STRUCT: sm.tys[ty].a else: NO
-  if sid != NO && !sc.in_trust && !sc.fn_has_mem && ty < sm.ty_flags.len && (sm.ty_flags[ty] & 4) != 0: safety_borrow.check_struct_lit_init(sc, sid, ty, ctx.exprs[id], fi, ln, col)
+  if sid != NO { safety_index.check_const_struct_lit(sc, sid, id); if !sc.in_trust && !sc.fn_has_mem && ty < sm.ty_flags.len && (sm.ty_flags[ty] & 4) != 0 { safety_borrow.check_struct_lit_init(sc, sid, ty, ctx.exprs[id], fi, ln, col) } }
   if ec >= 2: safety_alias.check_sibling_list_aliasing(sc, id, true, st)
   cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
   for i..ec:
@@ -156,20 +157,20 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
   if eb != NO: safety.check_index_arg(sc, ea, eb, st)
   if ec != NO: safety.check_index_arg(sc, ea, ec, st)
  elif k == EK_ARRAY:
-  if eb >= 2: safety_alias.check_sibling_list_aliasing(sc, id, false, st)
+  safety_index.check_const_array_lit(sc, id); if eb >= 2: safety_alias.check_sibling_list_aliasing(sc, id, false, st)
   cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
   for i..eb { if _safety_operand(sc, ctx.ids[ea + i], st, i + 1 < eb): esc = true }
   drop_live.end_late(sc, id, pm, cm, st)
   if (ret_pos && sc.esc_ret) || sm.is_slice_like(sm.einfo[id].ty): esc = true
  elif k == EK_COALESCE:
-  nd = drop_live.dest_nested(dest); le = safety_expr(sc, ea, st, nd); re = _lazy_expr(sc, eb, st, nd); esc = le || re
+  nd = drop_live.dest_nested(dest); le = safety_expr(sc, ea, st, nd); re = lazy_expr(sc, eb, st, nd); esc = le || re
  elif k == EK_FSTR:
   for i..ec { pe = ctx.ids[ea + i]; if pe != NO: _=safety_expr(sc, pe, st, drop_live.DEST_READ) }
  elif k == EK_CHAINED:
-  for i..eb { if i < 2: _=safety_expr(sc, ctx.ids[ea + i], st, drop_live.DEST_READ) else: _=_lazy_expr(sc, ctx.ids[ea + i], st, drop_live.DEST_READ) }
+  for i..eb { if i < 2: _=safety_expr(sc, ctx.ids[ea + i], st, drop_live.DEST_READ) else: _=lazy_expr(sc, ctx.ids[ea + i], st, drop_live.DEST_READ) }
  elif k == EK_IN:
   _=safety_expr(sc, ea, st, drop_live.DEST_READ)
-  for i..ec { if i == 0: _=safety_expr(sc, ctx.ids[eb], st, drop_live.DEST_READ) else: _=_lazy_expr(sc, ctx.ids[eb + i], st, drop_live.DEST_READ) }
+  for i..ec { if i == 0: _=safety_expr(sc, ctx.ids[eb], st, drop_live.DEST_READ) else: _=lazy_expr(sc, ctx.ids[eb + i], st, drop_live.DEST_READ) }
  elif k == EK_CATCH:
   ie = safety_expr(sc, ea, st, drop_live.dest_nested(dest))
   bst = safety_defer.state_take_clone(sc, st); ae = false; has_w = false
@@ -185,17 +186,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
    emit_e122(sc, fi, ln, col, "cannot return reference/slice to local stack variable (dangling pointer)")
   return ie || ae
  elif k == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE:
-  cs = sm.einfo[id].r3; cn = sm.einfo[id].r4
-  for ci..cn:
-   cp = sm.caps[cs + ci]
-   if !cp.is_self && cp.outer_cap == NO && cp.outer_lid < st.flags.len:
-    fl = st.flags[cp.outer_lid]
-    if (fl & FL_CLOSED) != 0: emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "closure captures closed/freed variable '", cp.name, "'") })
-    elif (fl & FL_MOVED) != 0: emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "closure captures moved owning value '", cp.name, "'") })
-    elif cp.outer_lid < st.inv_own.len && st.inv_own[cp.outer_lid].own != NO:
-     inv = st.inv_own[cp.outer_lid]; on = lname(sc, inv.reported)
-     emit_e130(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "use of '", cp.name, "' invalidated by mutation of '"), on, "'") }, inv.mutation)
-  esc = cn > 0
+  esc = lambda.safety_lambda(sc, id, fi, ln, col, st)
  if ret_pos && esc && !st.diverged && sc.esc_ret:
   emit_e122(sc, fi, ln, col, "cannot return reference/slice to local stack variable (dangling pointer)")
  esc
@@ -279,7 +270,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
   if r1 == BI_DROP_VAL && eival == 1 { if r2 != NO { safety.close_target(sc, id, ctx.cargs[ed].val, fi, ln, col, st, "close") } else { _=safety_expr(sc, ctx.cargs[ed].val, st, drop_live.DEST_READ) }; return false }
   if r1 == BI_SIZEOF || r1 == BI_ALIGNOF: return false
  if rk == RK_CONST: return false
- safety_alias.check_call_aliasing(sc, id, st)
+ safety_alias.check_call_aliasing(sc, id, st); safety_index.check_const_call_args(sc, id, ea, rk, r1, r2, ed, eival)
  resc = false
  if ck != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: resc = safety_expr(sc, ea, st, drop_live.DEST_READ)
  need_own = eival > 0 && (rk == RK_IFACE_CALL || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.stores.has(r1) || sm.fns[r1].par_n >= 64)))

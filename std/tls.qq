@@ -208,12 +208,12 @@ _no_dup_h(v *vec.Vec<half>) bool uses alloc:
  for i in 1..chk.len: if chk[i]==chk[i-1]: return false
  true
 
-/// Parses a single TLS record header (`0x14..0x17`, len <= 16384), returning `(type, ver, frag)`.
+/// Parses a single TLS record header (`0x14..0x17`, ver `0x0301..0x0304`), returning `(type, ver, frag)`.
 parse_record(rec str) ?(byte,half,str):
  if rec.len<5: return none
- ct=rec[0]; rl=_ru16(rec,3)
- if ct<0x14||ct>0x17||rl>16384||rl!=rec.len-5: return none
- (ct,_ru16(rec,1) as half,rec[5..5+rl])
+ ct=rec[0]; ver=_ru16(rec,1) as half; rl=_ru16(rec,3); lim=if ct==0x17: 16640 else: 16384
+ if ct<0x14||ct>0x17||ver<0x0301||ver>0x0304||rl>lim||(ct!=0x17&&rl==0)||rl!=rec.len-5: return none
+ (ct,ver,rec[5..5+rl])
 
 /// Parses a TLS Alert record (`0x15`, 2-byte payload), returning `(level, description)`.
 parse_alert(rec str) ?(byte,byte):
@@ -263,7 +263,10 @@ parse_cert_list(rec str,tls13 bool) uint!badtls:
   if b.len-o<3: fail badtls
   cn=((b[o] as uint)<<16)|_ru16(b,o+1); o+=3; if cn==0||cn>b.len-o: fail badtls
   o+=cn; cnt++
-  if tls13 { if b.len-o<2: fail badtls; el=_ru16(b,o); o+=2; if el>b.len-o: fail badtls; o+=el }
+  if tls13:
+   if b.len-o<2: fail badtls
+   el=_ru16(b,o); o+=2; if el>b.len-o: fail badtls
+   ee=o+el; while o<ee { if ee-o<4: fail badtls; xl=_ru16(b,o+2); o+=4; if xl>ee-o: fail badtls; o+=xl }
  cnt
 
 _parse_ch_inner(rec str,cfg *TlsConfig) bool uses alloc:
@@ -461,11 +464,9 @@ test "tls ClientHello, ServerHello, Alert, Cert, GREASE, JA3, JA4":
  wm=encode_client_hello(&minc,rnd[..],sid[..0],ks[..32])?; assert(wm.len==5+256)
  pm=parse_client_hello(wm.as_str())?; assert(pm.sni==""&&pm.groups.len==0&&pm.versions.len==0)
  // Rejections: SNI >255B/NUL, ALPN empty/>255B, pad_to>16384, bad key_share, dup ext, trailing byte, non-zero padding, empty SNI ext, rl>16384.
- big256=str.repeat("a",256)
- sni_long=default_config(big256.as_str()); sni_nul=default_config("a\x00b")
+ big256=str.repeat("a",256); sni_long=default_config(big256.as_str()); sni_nul=default_config("a\x00b")
  assert(_enc_bad(&sni_long,rnd[..],sid[..0],ks[..])&&_enc_bad(&sni_nul,rnd[..],sid[..0],ks[..]))
- alpn0=default_config("a.io"); alpn0.clear_alpn(); alpn0.add_alpn("")
- alpn256=default_config("a.io"); alpn256.clear_alpn(); alpn256.add_alpn(big256.as_str())
+ alpn0=default_config("a.io"); alpn0.clear_alpn(); alpn0.add_alpn(""); alpn256=default_config("a.io"); alpn256.clear_alpn(); alpn256.add_alpn(big256.as_str())
  assert(_enc_bad(&alpn0,rnd[..],sid[..0],ks[..])&&_enc_bad(&alpn256,rnd[..],sid[..0],ks[..]))
  cfg.set_padding(1_000_000); assert(_enc_bad(&cfg,rnd[..],sid[..0],ks[..])); cfg.set_padding(0); assert(_enc_bad(&cfg,rnd[..],sid[..0],ks[..30]))
  cfg.ext_order.push(EXT_EMS); wdup=encode_client_hello(&cfg,rnd[..],sid[..0],ks[..])?; assert(_tls_bad(wdup.as_str()))
@@ -486,12 +487,12 @@ test "tls ClientHello, ServerHello, Alert, Cert, GREASE, JA3, JA4":
  hrr=str.buf_new(); hrr.push("\x02\x00\x00\x34\x03\x03\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c\x00\x13\x01\x00\x00\x0c\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x02\x00\x1d")
  hrro=parse_server_hello(hrr.as_str())?; assert(hrro.is_hrr&&hrro.key_share_group==29)
  assert(parse_cert_list("\x0b\x00\x00\x0d\x00\x00\x0a\x00\x00\x02ab\x00\x00\x02cd",false)?==2&&parse_cert_list("\x0b\x00\x00\x0b\x00\x00\x00\x07\x00\x00\x02ab\x00\x00",true)?==1)
- assert(_cert_bad("\x0b\x00\x00\x08\x00\x00\x05\x00\x00\x04ab",false)&&_cert_bad("\x0b\x00\x00\x06\x00\x00\x03\x00\x00\x00",false))
+ assert(_cert_bad("\x0b\x00\x00\x08\x00\x00\x05\x00\x00\x04ab",false)&&_cert_bad("\x0b\x00\x00\x06\x00\x00\x03\x00\x00\x00",false)&&_cert_bad("\x0b\x00\x00\x0b\x00\x00\x00\x07\x00\x00\x01\xaa\x00\x01\xff",true))
+ assert(parse_record("\x16\x00\x00\x00\x00")==none&&parse_record("\x16\x03\x03\x00\x00")==none)
  sv=vec.new<half>(); for i..64 { sv.push((64-i) as half) }; _sort_h(&sv); assert(sv[0]==1&&sv[63]==64)
  // X25519MLKEM768 (0x11ec, 1216B client / 1120B server key_share) + TLS_CHACHA20_POLY1305_SHA256 (0x1303).
  pqcfg=default_config("pq.example"); pqcs half[1]=[CS_CHACHA20_POLY1305_SHA256]; pqgs half[1]=[GROUP_X25519_MLKEM768]
- pqcfg.set_ciphers(pqcs[..]); pqcfg.set_groups(pqgs[..]); pqcfg.set_key_shares(pqgs[..])
- pqks byte[1216]; for i..1216 { pqks[i]=(i&0xff) as byte }
+ pqcfg.set_ciphers(pqcs[..]); pqcfg.set_groups(pqgs[..]); pqcfg.set_key_shares(pqgs[..]); pqks byte[1216]; for i..1216 { pqks[i]=(i&0xff) as byte }
  pqw=encode_client_hello(&pqcfg,rnd[..],sid[..],pqks[..])?; pqp=parse_client_hello(pqw.as_str())?
  assert(pqp.ciphers[0]==0x1303&&pqp.groups[0]==0x11ec&&pqp.key_share_groups[0]==0x11ec)
  pqsh=str.buf_with_cap(1200); pqsh.push("\x16\x03\x03\x04\x9a\x02\x00\x04\x96\x03\x03"); for _..32 { pqsh.push_byte(2) }

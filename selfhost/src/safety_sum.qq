@@ -3,12 +3,12 @@ import ast.*; import safety_util.*; import tys.*
 struct SafetySum:
  owning, is_ar, has_ar, mut_self Vec<byte>
  rebound, ret_b, ret_a, stores_global, closes_arg, must_closes_arg, closes_ptr, mut_param, arena_mut, backing_mut, iface_cl, iface_sg Vec<uint>
- stores, stores_a safety_store.Table; fnptr_glob map.U64Map; has_any_ar bool
+ stores, stores_a safety_store.Table; fnptr_glob map.U64Map; cap_flows safety_store.CapFlows; has_any_ar bool
 
 SafetySum.close() uses alloc:
  owning.close(); is_ar.close(); has_ar.close(); mut_self.close(); ret_b.close(); ret_a.close()
  rebound.close(); stores.close(); stores_a.close(); stores_global.close(); closes_arg.close(); must_closes_arg.close(); closes_ptr.close(); mut_param.close(); arena_mut.close(); backing_mut.close()
- iface_cl.close(); iface_sg.close(); fnptr_glob.close()
+ iface_cl.close(); iface_sg.close(); fnptr_glob.close(); cap_flows.close()
 
 SafetySum.stores_into(fid, dst, src uint) bool: stores.contains(fid,dst,src)
 SafetySum.stores_to_global(fid, slot uint) bool: slot >= 64 || (stores_global[fid] & (1 << slot)) != 0
@@ -34,10 +34,10 @@ SafetySum.is_owning_expr(sm *Sema, id uint) bool: id < sm.einfo.len && is_owning
 
 struct FlowCtx:
  sm *Sema; sum *SafetySum; any_m *Vec<uint>
- env_b, env_a, direct, read_stamp, pts_s, pts_d, cap_b, cap_a, cap_dir Vec<uint>
+ env_b, env_a, direct, read_stamp, pts_s, pts_d, cap_b, cap_a, cap_dir, cap_wb, cap_wa Vec<uint>
  glob_loc, cap_glob Vec<byte>
  has_alloc, in_arena_trust, used_fp, any_a, has_dir, in_lambda bool
- all_params, mut_slots, ret, ret_a, glob, close, close_p, mut_p, ar_m, backing_m, last_a, stamp, loop_depth, max_chg_read uint
+ all_params, mut_slots, ret, ret_a, glob, close, close_p, mut_p, ar_m, backing_m, last_a, stamp, loop_depth, max_chg_read, addr_caps uint
  rebound, record_vec, store_n, store_an uint; store, store_a uint[64]
 
 add_env(fl *FlowCtx, lid, vb, va uint):
@@ -133,6 +133,7 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
     if li < 64: fl.rebound |= 1 << li
     if !s_lit: safety_store.track_flow_bind(fl, li, sc_)
     if vb != 0 || va != 0 { add_env(fl, li, vb, va); dm = direct_mask(fl, sc_); _add_dir(fl, li, dm) }
+   elif rk == RK_CAPTURE && fl.in_lambda: safety_store.assign_cap_flow(fl, sm.einfo[sa].r1, sc_, vb, va)
    elif rk == RK_SELF_FIELD:
     sct = sm.einfo[sc_].ty
     if (vb != 0 || va != 0) && sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0 { safety_store.expand(fl, 1, vb); safety_store.expand_a(fl, 1, va) }
@@ -233,7 +234,7 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, sb, sa, sexprs *uint, 
  rmb = 0; rma = 0
  if recv == NO { if has_r: rmb = 1 }
  elif !has_st && (any_m & 1) == 0 { if ctx.exprs[recv].kind > EK_DOTIDENT: expr_eff(fl, recv) }
- else { rmb = _flow_value(fl,recv,true); rma = fl.last_a }
+ else { rmb = _flow_value(fl,recv,true,((fm|fa)&1)!=0); rma = fl.last_a }
  rmu = rmb | rma
  writable=0
  if rmu!=0 && (has_st || ((fmp|fam)&1)!=0) && (recv==NO || safety_store.external(sm,recv)): writable=1
@@ -297,9 +298,9 @@ expr_eff(fl *FlowCtx, eid uint) uses alloc:
   if k == EK_IN { ea = ex.a; eb = ex.b; ec = ex.c; if ctx.exprs[ea].kind > EK_DOTIDENT { expr_eff(fl, ea) }; for j..ec { ie = ctx.ids[eb + j]; if ctx.exprs[ie].kind > EK_DOTIDENT { expr_eff(fl, ie) } }; return }
   _=expr_flow(fl, id); return
 
-expr_flow(fl *FlowCtx,id uint) uint uses alloc: _flow_value(fl,id,false)
+expr_flow(fl *FlowCtx,id uint) uint uses alloc: _flow_value(fl,id,false,false)
 // Addressed elements and method receivers keep the indexed place's owner.
-_flow_value(fl *FlowCtx,eid uint,place bool) uint uses alloc:
+_flow_value(fl *FlowCtx,eid uint,place bool,ad bool=false) uint uses alloc:
  sm = fl.sm; ctx = sm.ctx; id = eid
  while id != NO:
   ex = &ctx.exprs[id]; k = ex.kind
@@ -312,15 +313,18 @@ _flow_value(fl *FlowCtx,eid uint,place bool) uint uses alloc:
     fl.last_a = 0; return 0
    if rk == RK_CAPTURE:
     if !fl.in_lambda { fl.last_a = 0; return 2 }
-    ci = ei.r1; if ci < fl.cap_b.len { fl.last_a = fl.cap_a[ci]; return fl.cap_b[ci] }
+    ci = ei.r1; if fl.loop_depth > 0 && fl.env_b.len + ci < fl.read_stamp.len { fl.read_stamp[fl.env_b.len + ci] = fl.stamp }
+    if ad { fl.addr_caps |= safety_store.cap_bit(ci) }
+    if ci < fl.cap_b.len { fl.last_a = fl.cap_a[ci]; return fl.cap_b[ci] }
     fl.last_a = 0; return 0
    fl.last_a = 0; return if rk == RK_SELF_FIELD || rk == RK_SELF: 1 else: 0
   if k == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE: return safety_store.lambda_flow(fl, id, ex.c, ex.d)
   if k==EK_FIELD || k==EK_INDEX || k==EK_DEREF:
    ea=ex.a
-   if k==EK_INDEX { eb=ex.b; if ctx.exprs[eb].kind>EK_DOTIDENT: expr_eff(fl,eb) }
+   if k==EK_INDEX { eb=ex.b; if ctx.exprs[eb].kind>EK_DOTIDENT: expr_eff(fl,eb); bt=sm.einfo[ea].ty; if bt!=NO && (sm.tys[bt].kind in K_PTR,K_SLICE,K_BYTES) { ad=false } }
+   elif k==EK_DEREF || sm.is_ptr(sm.einfo[ea].ty): ad=false
    if !place && !is_escape_expr_ty(sm,id) { if ctx.exprs[ea].kind>EK_DOTIDENT { expr_eff(fl,ea) }; fl.last_a=0; return 0 }
-   if k==EK_FIELD && ex.s=="ptr" && sm.einfo[ea].ty!=NO && sm.tys[sm.einfo[ea].ty].kind==K_ARRAY: place=true
+   if k==EK_FIELD && ex.s=="ptr" && sm.einfo[ea].ty!=NO && sm.tys[sm.einfo[ea].ty].kind==K_ARRAY { place=true; ad=true }
    id=ea; continue
   if k == EK_CALL:
    ea = ex.a; ed = ex.d; eival = ex.ival; cei = &sm.einfo[ea]; rk = cei.rk
@@ -349,8 +353,9 @@ _flow_value(fl *FlowCtx,eid uint,place bool) uint uses alloc:
    if rk == RK_ENUM_VAL { ab = 0; aa = 0; for ai..eival { av = ctx.cargs[ed + ai].val; if ctx.exprs[av].kind > EK_NONE { ab |= expr_flow(fl, av); aa |= fl.last_a } }; fl.last_a = aa; return ab }
    all = 0; c_m = 0; g = 0; cg = true; top = ~0; gm = top
    if rk == RK_IFACE_CALL:
-    rmb = expr_flow(fl, ctx.exprs[ea].a); all = rmb | fl.last_a
-    cg = (sm.imethods[sm.ifaces[cei.r1].im_s + cei.r2].eff & EFF_MEM) != 0
+    ir1 = cei.r1; ir2 = cei.r2
+    rmb = _flow_value(fl, ctx.exprs[ea].a, true, is_escape_expr_ty(sm, id)); all = rmb | fl.last_a
+    cg = (sm.imethods[sm.ifaces[ir1].im_s + ir2].eff & EFF_MEM) != 0
     if cg: g = all
    else:
     cmb = expr_flow(fl, ea); cma = fl.last_a; ct = if ea < sm.einfo.len: cei.ty else: NO
@@ -371,11 +376,11 @@ _flow_value(fl *FlowCtx,eid uint,place bool) uint uses alloc:
    if ctx.exprs[eb].kind > EK_DOTIDENT: expr_eff(fl, eb)
    if ctx.exprs[ec].kind > EK_DOTIDENT: expr_eff(fl, ec)
    fl.last_a = 0; return 0
-  if k == EK_ADDROF { place=true; ea = ex.a; if fl.sum.has_any_ar && !fl.in_arena_trust && !sm.is_const_ptr(sm.einfo[id].ty) && in_ar_place(sm, &fl.sum.is_ar, ea) { fl.ar_m |= _place_mask(fl, ea) }; id = ea; continue }
+  if k == EK_ADDROF { place=true; ad=true; ea = ex.a; if fl.sum.has_any_ar && !fl.in_arena_trust && !sm.is_const_ptr(sm.einfo[id].ty) && in_ar_place(sm, &fl.sum.is_ar, ea) { fl.ar_m |= _place_mask(fl, ea) }; id = ea; continue }
   if k == EK_TRY { id = ex.a; continue }
   if k == EK_CAST { mb = expr_flow(fl, ex.b); ma = fl.last_a; if (mb | ma) != 0 && contains_mut_ptr0(sm, sm.einfo[id].ty) { fl.mut_slots |= mb | ma }; fl.last_a = ma; return mb }
   if k == EK_UNARY { if ctx.exprs[ex.b].kind > EK_DOTIDENT { expr_eff(fl, ex.b) }; fl.last_a = 0; return 0 }
-  if k == EK_SLICE { place=true; ea = ex.a; eb = ex.b; ec = ex.c; if eb != NO && ctx.exprs[eb].kind > EK_DOTIDENT { expr_eff(fl, eb) }; if ec != NO && ctx.exprs[ec].kind > EK_DOTIDENT { expr_eff(fl, ec) }; id = ea; continue }
+  if k == EK_SLICE { place=true; ad=true; ea = ex.a; eb = ex.b; ec = ex.c; if eb != NO && ctx.exprs[eb].kind > EK_DOTIDENT { expr_eff(fl, eb) }; if ec != NO && ctx.exprs[ec].kind > EK_DOTIDENT { expr_eff(fl, ec) }; id = ea; continue }
   if k == EK_COALESCE { ab = expr_flow(fl, ex.a); aa = fl.last_a; bb = expr_flow(fl, ex.b); fl.last_a |= aa; return ab | bb }
   if k==EK_STRUCT:
    ab=0; aa=0
@@ -398,7 +403,7 @@ _flow_value(fl *FlowCtx,eid uint,place bool) uint uses alloc:
 
 compute_summaries_cg(sm *Sema, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>) SafetySum uses alloc mem:
  ns = sm.structs.len; ne = sm.enums.len; nf = sm.fns.len
- out = SafetySum{owning=vec.with_cap<byte>(ns + ne) is_ar=vec.with_cap<byte>(ns) has_ar=vec.with_cap<byte>(ns) mut_self=vec.with_cap<byte>(nf) rebound=vec.with_cap<uint>(nf) ret_b=vec.with_cap<uint>(nf) ret_a=vec.with_cap<uint>(nf) stores=safety_store.new(nf) stores_a=safety_store.new(nf) stores_global=vec.with_cap<uint>(nf) closes_arg=vec.with_cap<uint>(nf) must_closes_arg=vec.with_cap<uint>(nf) closes_ptr=vec.with_cap<uint>(nf) mut_param=vec.with_cap<uint>(nf) arena_mut=vec.with_cap<uint>(nf) backing_mut=vec.with_cap<uint>(nf) iface_cl=vec.new<uint>() iface_sg=vec.new<uint>() fnptr_glob=map.u64_new() has_any_ar=false}
+ out = SafetySum{owning=vec.with_cap<byte>(ns + ne) is_ar=vec.with_cap<byte>(ns) has_ar=vec.with_cap<byte>(ns) mut_self=vec.with_cap<byte>(nf) rebound=vec.with_cap<uint>(nf) ret_b=vec.with_cap<uint>(nf) ret_a=vec.with_cap<uint>(nf) stores=safety_store.new(nf) stores_a=safety_store.new(nf) stores_global=vec.with_cap<uint>(nf) closes_arg=vec.with_cap<uint>(nf) must_closes_arg=vec.with_cap<uint>(nf) closes_ptr=vec.with_cap<uint>(nf) mut_param=vec.with_cap<uint>(nf) arena_mut=vec.with_cap<uint>(nf) backing_mut=vec.with_cap<uint>(nf) iface_cl=vec.new<uint>() iface_sg=vec.new<uint>() fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new() has_any_ar=false}
  safety_arena.zero_bvec(&out.is_ar, ns); safety_arena.zero_bvec(&out.has_ar, ns)
  for fi..nf { rv = sm.fns[fi].recv; if rv != NO && sm.fns[fi].has_arena_trust && rv < ns { out.is_ar[rv] = 1; out.has_ar[rv] = 1; out.has_any_ar = true } }
  for i..ns: out.owning.push(if drop_plan.explicit_close_recv(sm, i): 1 else: 0)
@@ -491,5 +496,5 @@ _flow_fp(sm *Sema, out *SafetySum, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>
    out.ret_b[fi] = top; out.ret_a[fi] = 0; out.stores_global[fi] = top; out.closes_arg[fi] = top; out.closes_ptr[fi] = top; out.mut_param[fi] = top; out.arena_mut[fi] = top; out.backing_mut[fi]=top
   out.stores.unknown()
   _=safety_arena.update_fnptr_glob(sm, &fpc, &out.stores_global, &out.fnptr_glob)
- else: out.stores.merge_from(&out.stores_a)
+ else { safety_store.compute_closure_cap_flows(sm, out, &any_m); out.stores.merge_from(&out.stores_a) }
  drop_val(&fpc)

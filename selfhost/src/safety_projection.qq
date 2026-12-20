@@ -1,0 +1,56 @@
+import ast.*; import safety_state.*; import tys.*
+
+_descriptor(sc *SCtx, id uint) bool:
+ sm=sc.sm; t=sm.einfo[id].ty
+ if t==NO: return false
+ (sm.tys[t].kind in K_STR,K_BYTES,K_SLICE,K_PTR) || (safety_field.copied_row(sm,t) && !sc.sum.is_owning_ty(sm,t))
+
+descriptor_local(sc *SCtx, id uint) uint:
+ ei=sc.sm.einfo[id]
+ if ei.rk==RK_LOCAL && _descriptor(sc,id): ei.r1 else: NO
+
+// A load through a fresh &local copies its value, not the address of the slot.
+// Pointee proofs expire on rebind or address-taking, including on conditional paths.
+view_source(sc *SCtx, id uint) uint:
+ sm=sc.sm
+ if sm.einfo[id].rk==RK_LOCAL: return sm.einfo[id].r1
+ ex=sm.ctx.exprs[id]
+ if ex.kind==EK_ADDROF && sm.einfo[ex.a].ty==T_STR: return descriptor_local(sc,ex.a)
+ if ex.kind!=EK_DEREF: return NO
+ p=sm.ctx.exprs[ex.a]
+ if p.kind==EK_ADDROF: return descriptor_local(sc,p.a)
+ if sc.in_trust || sc.loops.len!=0 || sc.defer_base!=0 || !_descriptor(sc,id): return NO
+ ei=sm.einfo[ex.a]
+ if ei.rk!=RK_LOCAL: return NO
+ sc.dl.pointees.get(ei.r1) ?? NO
+
+deref_escapes(sc *SCtx, id uint, st *State) bool uses alloc:
+ if !safety_util.is_escape_expr_ty(sc.sm,id): return false
+ v=view_source(sc,id)
+ // Borrow and arena dependencies are collected independently of the local escape bit.
+ v>=st.flags.len || (st.flags[v] & FL_ALIAS)!=0
+
+// As in index_owners, a flat row copy retains the table's lifetime, not its slot.
+// Require a single proven origin. Other payloads keep all mutable dependencies.
+_copied_param_row(sc *SCtx, id, ptr uint, st *State) uint:
+ sm = sc.sm
+ if st.param_roots == 0 || !safety_field.copied_row(sm, sm.einfo[id].ty): return NO
+ ei = sm.einfo[ptr]
+ if ei.rk != RK_LOCAL: return NO
+ root = NO
+ for e in st.borrows:
+  if e.src != ei.r1: continue
+  if root != NO || !safety_field.param_vec(e.field): return NO
+  root = e.own
+ if root >= st.flags.len || (st.flags[root] & (FL_ALIAS | FL_PAL | FL_EDGED)) != 0: return NO
+ root
+
+deref_owners(sc *SCtx, id, inner uint, st *State, out *OwnPair) uses alloc:
+ // Loading an element directly is the same projection as indexing by value.
+ ctx=sc.sm.ctx; ptr=ctx.exprs[inner]
+ if ptr.kind == EK_ADDROF && ctx.exprs[ptr.a].kind == EK_INDEX && safety_field.copied_row(sc.sm, sc.sm.einfo[id].ty):
+  safety_borrow.collect_owners(sc, ptr.a, st, out); return
+ root = _copied_param_row(sc, id, inner, st)
+ if root == NO: safety_borrow.collect_place_owners(sc, id, st, &out.b)
+ else: safety_util.push_u_uniq(&out.a, root)
+ safety_borrow.collect_place_arena(sc, inner, st, &out.a)

@@ -14,7 +14,7 @@ const GROUP_X25519 half = 0x001d; const GROUP_X25519_MLKEM768 half = 0x11ec
 const HASH_BYTES = 32; const KEY_BYTES = 32; const IV_BYTES = 12; const TAG_BYTES = 16
 const REC_HDR_BYTES = 5; const REC_OVERHEAD = 22
 const MAX_PLAINTEXT = 16384; const MAX_CIPHERTEXT = 16640
-const _MAX_SEQ uint = 0xffff_ffff_ffff_ffff
+const _MAX_SEQ uint = 0xffff_ffff_ffff_ffff; const STATE_FAILED byte = 255
 
 const _EMPTY_HASH byte[32] = [0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55]
 const _ZERO32 byte[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
@@ -153,7 +153,7 @@ decrypt_record_str(st *TrafficState,record str,out_pt []byte) (byte,uint)!badlen
   end=inner_len; while end>0&&out_pt[end-1]==0: end-=1
   if end==0: fail badrec
   ctype=out_pt[end-1]; pt_len=end-1; out_pt[pt_len]=0
-  if pt_len>MAX_PLAINTEXT { for i..pt_len { out_pt[i]=0 }; fail badrec }
+  if pt_len>MAX_PLAINTEXT||(pt_len==0&&(ctype==CT_HANDSHAKE||ctype==CT_ALERT)) { for i..pt_len { out_pt[i]=0 }; fail badrec }
   st.seq+=1; return (ctype,pt_len)
  ok=true; aead.verify_tag_str(st.key[..] as str,nonce[..] as str,aad,ct,tag) catch { badlen: fail badlen badtag: ok=false }
  if !ok { for i..out_pt.len { out_pt[i]=0 }; fail badtag }
@@ -173,7 +173,7 @@ decrypt_record_str(st *TrafficState,record str,out_pt []byte) (byte,uint)!badlen
   end=pre; while end>0&&out_pt[end-1]==0: end-=1
   if end==0: fail badrec
   last_idx=end-1; last_val=out_pt[last_idx]
- if last_idx>MAX_PLAINTEXT { for k..out_pt.len { out_pt[k]=0 }; fail badrec }
+ if last_idx>MAX_PLAINTEXT||(last_idx==0&&(last_val==CT_HANDSHAKE||last_val==CT_ALERT)) { for k..out_pt.len { out_pt[k]=0 }; fail badrec }
  if last_idx<out_pt.len: out_pt[last_idx]=0
  st.seq+=1; (last_val,last_idx)
 
@@ -221,8 +221,9 @@ sh_extract(sh_hs str,want_group half) ?(str,str):
   o+=xn
  none
 
-/// Encodes a TLS 1.3 `ServerHello` record for `group` and `TLS_CHACHA20_POLY1305_SHA256`.
+/// Encodes a TLS 1.3 `ServerHello` record for `group` and `TLS_CHACHA20_POLY1305_SHA256` (empty on bad lengths).
 encode_server_hello(rnd32,sid str,group half,server_ks str) str.Buf uses alloc:
+ if rnd32.len!=32||sid.len>32||server_ks.len==0||server_ks.len>MAX_PLAINTEXT-58-sid.len: return str.buf_new()
  ext_len=14+server_ks.len; body_len=40+sid.len+ext_len; hs_len=4+body_len
  out=str.buf_with_cap(5+hs_len)
  out.push_byte(CT_HANDSHAKE); _pu16(&out,tls.VER_12 as uint); _pu16(&out,hs_len)
@@ -244,6 +245,7 @@ client_new(sni str,group half) ClientHand: ClientHand{=sni group tr=transcript_n
 /// Generates ephemeral keys and returns the TLS 1.3 `ClientHello` record (updating transcript).
 ClientHand.start() str.Buf!badtls|badstate|badlen|rand uses alloc io:
  if state!=0: fail badstate
+ state=STATE_FAILED
  if group!=GROUP_X25519_MLKEM768&&group!=GROUP_X25519: fail badtls
  rnd byte[32]; rand.fill_random(rnd[..])?; rand.fill_random(sid[..])?; sid_len=32
  cfg=tls.default_config(sni)
@@ -267,6 +269,7 @@ _ee_ok(msg str) bool:
 /// verifies Server `Finished` in constant time, derives app keys, and returns encrypted Client `Finished`.
 ClientHand.finish(server_flight str) str.Buf!badtls|badrec|badtag|badfin|badlen|seqovf|badstate uses alloc:
  if state!=1: fail badstate
+ state=STATE_FAILED
  if server_flight.len<5: fail badrec
  sh_rl=_u16_be(server_flight,3)
  if server_flight[0]!=CT_HANDSHAKE||sh_rl>MAX_PLAINTEXT||sh_rl>server_flight.len-5: fail badrec
@@ -326,6 +329,7 @@ server_new() ServerHand: ServerHand{tr=transcript_new()}
 /// derives keys, and returns `ServerHello || Encrypted{EncryptedExtensions, Finished}`.
 ServerHand.accept(client_hello str) str.Buf!badtls|badrec|badlen|seqovf|badstate|rand uses alloc io:
  if state!=0: fail badstate
+ state=STATE_FAILED
  ch=tls.parse_client_hello(client_hello)?
  has13=false; for v in ch.versions { if v==tls.VER_13: has13=true }
  has_cc=false; for c in ch.ciphers { if c==CS_CHACHA20_POLY1305_SHA256: has_cc=true }
@@ -347,6 +351,7 @@ ServerHand.accept(client_hello str) str.Buf!badtls|badrec|badlen|seqovf|badstate
  if !ok { for i..64 { ss[i]=0 }; fail badtls }
  rnd byte[32]; rand.fill_random(rnd[..])?
  sh_rec=encode_server_hello(rnd[..] as str,sid,sel,srv_ks[..srv_klen] as str)
+ if sh_rec.len<5: fail badlen
  tr.update(ch_hs); tr.update(sh_rec.as_str()[5..])
  tr_ch_sh byte[32]; tr.hash(tr_ch_sh[..])?
  ks=key_schedule_init("")?; ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
@@ -364,6 +369,7 @@ ServerHand.accept(client_hello str) str.Buf!badtls|badrec|badlen|seqovf|badstate
 /// Decrypts and constant-time verifies the client's `Finished` record, completing the handshake.
 ServerHand.finish(client_fin str)!badtls|badrec|badtag|badfin|badlen|seqovf|badstate uses alloc:
  if state!=1: fail badstate
+ state=STATE_FAILED
  cf=if client_fin.len>=6&&client_fin[0]==CT_CHANGE_CIPHER&&client_fin[1]==0x03&&(client_fin[2]==0x03||client_fin[2]==0x01)&&_u16_be(client_fin,3)==1&&client_fin[5]==1: client_fin[6..] else: client_fin
  pt byte[64]; ct,pn=decrypt_record_str(&hs_r,cf,pt[..])?
  if ct!=CT_HANDSHAKE||pn!=36||pt[0]!=HS_FINISHED||pt[1]!=0||pt[2]!=0||pt[3]!=HASH_BYTES as byte: fail badtls
@@ -477,15 +483,16 @@ test "tls13 X25519MLKEM768 and X25519 full handshakes, 16KiB app data, and tampe
   rep="server->client ok!"; rpt byte[18]; for i..18 { rpt[i]=rep[i] }
   rn=encrypt_record(&s.app_w,CT_APP_DATA,rpt[..],wire[..])?
   ct2,dn2=decrypt_record(&c.app_r,wire[..rn],dec[..])?; assert(ct2==CT_APP_DATA&&dn2==18&&dec[..18] as str==rep)
- // Tampered ciphertext -> `badtag`; validly encrypted forged Finished verify_data -> `badfin`.
+ // Tampered ciphertext -> `badtag` + poisoned `STATE_FAILED`; validly encrypted forged Finished -> `badfin` + `STATE_FAILED`.
  c2=client_new("tamper.io",GROUP_X25519_MLKEM768); s2=server_new()
  ch2=c2.start()?; sh2=s2.accept(ch2.as_str())?; cf2=c2.finish(sh2.as_str())?
- bad_cf byte[58]; for i..cf2.len { bad_cf[i]=cf2[i] }; bad_cf[12]^=0x80; rej_tag=false
+ bad_cf byte[58]; for i..cf2.len { bad_cf[i]=cf2[i] }; bad_cf[12]^=0x80; rej_tag=false; rej_retry=false
  s2.finish(bad_cf[..cf2.len] as str) catch { badtag: rej_tag=true _: {} }
+ s2.finish(cf2.as_str()) catch { badstate: rej_retry=true _: {} }
+ c2b=client_new("tamper2.io",GROUP_X25519); s2b=server_new()
+ ch2b=c2b.start()?; _=s2b.accept(ch2b.as_str())?
  fake_hs byte[36]; fake_hs[0]=HS_FINISHED; fake_hs[3]=32; fake_hs[4]=0xaa
- f_st=traffic_state(s2.ks.client_hs_secret[..] as str)?; f_rec byte[58]; f_n=encrypt_record(&f_st,CT_HANDSHAKE,fake_hs[..],f_rec[..])?
- rej_fin=false; s2.finish(f_rec[..f_n] as str) catch { badfin: rej_fin=true _: {} }
- assert(rej_tag&&rej_fin&&s2.state==1)
- c3=client_new("st.io",GROUP_X25519); got_bs=false
- _=c3.finish("") catch { badstate: { got_bs=true; str.buf_new() } _: str.buf_new() }
- assert(got_bs)
+ f_st=traffic_state(s2b.ks.client_hs_secret[..] as str)?; f_rec byte[58]; f_n=encrypt_record(&f_st,CT_HANDSHAKE,fake_hs[..],f_rec[..])?
+ rej_fin=false; s2b.finish(f_rec[..f_n] as str) catch { badfin: rej_fin=true _: {} }
+ bad_sh=encode_server_hello("short","",29,"1234"); assert(rej_tag&&rej_retry&&s2.state==STATE_FAILED&&rej_fin&&s2b.state==STATE_FAILED&&bad_sh.len==0)
+ c3=client_new("st.io",GROUP_X25519); got_bs=false; _=c3.finish("") catch { badstate: { got_bs=true; str.buf_new() } _: str.buf_new() }; assert(got_bs)

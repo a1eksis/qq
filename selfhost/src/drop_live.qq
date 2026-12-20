@@ -104,6 +104,11 @@ _mc_block(mc *MustCtx, s, n uint) uses alloc:
   sid = ctx.ids[s + i]; st = &ctx.stmts[sid]; k = st.kind
   if k in SK_EXPR, SK_WITH, SK_INCDEC: _mc_expr(mc, st.a)
   elif k == SK_DECL { _mc_expr(mc, st.b); lid = sm.sinfo[sid].var_id; if lid < mc.direct.len && st.b != NO { dv = _mc_dir(mc, st.b); mc.direct[lid] = dv } }
+  elif k == SK_ASSIGN && indirect_target(sm,st.a)==EK_INDEX:
+   _mc_expr(mc,st.a)
+   if !mc.div:
+    indexed=mc.cur; _mc_expr(mc,st.c)
+    if st.b==AO_QQ { mc.cur=indexed; mc.div=false }
   elif k == SK_ASSIGN:
    _mc_expr(mc, st.c); te = &ctx.exprs[st.a]
    if te.kind == EK_IDENT && sm.einfo[st.a].rk == RK_LOCAL { lid = sm.einfo[st.a].r1; if lid < mc.direct.len { dv = if sm.sinfo[sid].is_new: _mc_dir(mc, st.c) else: 0; mc.direct[lid] = dv } }
@@ -181,10 +186,10 @@ struct LiveCtx:
  elig, exit_live, need_flag, has_rep Vec<byte>
  fields Vec<drop_field.FieldSlot>
  loc_info Vec<LocDrop>; pend_vid, unp_sid Vec<uint>; acts Vec<RawAct>; reps Vec<RawRep>; unps Vec<UnpDrop>; pends Vec<PendDrop>
- rep_idx, act_seen, unp_seen, pend_seen map.U64Map
+ rep_idx, act_seen, unp_seen, pend_seen, pointees map.U64Map
 
 live_new() LiveCtx:
- LiveCtx{fid=NO arg_eid=NO br_key=NO rep_idx=map.u64_new() act_seen=map.u64_new() unp_seen=map.u64_new() pend_seen=map.u64_new()}
+ LiveCtx{fid=NO arg_eid=NO br_key=NO rep_idx=map.u64_new() act_seen=map.u64_new() unp_seen=map.u64_new() pend_seen=map.u64_new() pointees=map.u64_new()}
 
 live_reset(lc *LiveCtx, fid, nloc uint) uses alloc:
  lc.fid = fid; lc.nloc = nloc; lc.arg_eid = NO; lc.br_key = NO; lc.br_kind = 0; lc.active = false; lc.in_ambig = false
@@ -195,6 +200,7 @@ live_reset(lc *LiveCtx, fid, nloc uint) uses alloc:
  if lc.act_seen.len > 0: clear_u64map(&lc.act_seen)
  if lc.unp_seen.len > 0: clear_u64map(&lc.unp_seen)
  if lc.pend_seen.len > 0: clear_u64map(&lc.pend_seen)
+ if lc.pointees.len > 0: clear_u64map(&lc.pointees)
 
 union_live(dst *State, src *State) bool:
  ch = false; n = dst.live.len
@@ -262,6 +268,13 @@ on_close_vid(sc *SCtx, cid, vid uint, path str, st *State, fi, ln, col uint) use
  if (cid & (1 << 29)) != 0: _add_act(lc, AK_STMT, cid & (~(1 << 29)), vid, ACT_DISARM)
  elif cid < sc.sm.ctx.exprs.len: _add_act(lc, AK_EXPR, cid, vid, ACT_DISARM)
 
+// A pending explicit close disarms the implicit exit action, not the value.
+pending_close(sc *SCtx, st *State, v uint) bool:
+ if st.live[v]!=LV_DEAD || (st.flags[v]&(FL_CLOSED|FL_MOVED))!=0: return false
+ for it in sc.cleanups:
+  if (it.kind in CK_RAII,CK_DEFER) && sc.dl.act_seen.has(_act_key(AK_STMT,it.sid,v,ACT_DISARM)): return true
+ false
+
 note_defer_disarm(sc *SCtx, sid, vid uint, st *State) uses alloc mem:
  lc = &sc.dl
  if vid >= lc.nloc || lc.elig[vid] == 0: return
@@ -307,6 +320,7 @@ _check_whole(sc *SCtx, st *State, v uint) uses alloc mem io:
   emit_e123(sc,v|(1<<26),ld.fi,ld.ln,ld.col,trust { pool.join3(&sc.sm.ctx.sp, "cannot implicitly close '", nm, "' with a closed field") })
 
 note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem io:
+ if sc.dl.pointees.len>0: _=sc.dl.pointees.remove(lid)
  if lid >= sc.dl.nloc || sc.dl.elig[lid] == 0 || lid >= st.live.len: return
  lv = st.live[lid]; if lv == 0: lv = LV_DEAD
  if st.cpaths.len>0 && (lv & LV_LIVE) != 0: _check_whole(sc, st, lid)
@@ -419,7 +433,8 @@ commit_fn(lc *LiveCtx, sm *Sema, fid uint) uses alloc mem:
  for i..lc.reps.len:
   r = lc.reps[i]; ld = lc.loc_info[r.lid]
   rk = if r.live == LV_BOTH: REP_FLAG elif r.live == LV_LIVE: REP_STATIC else: REP_NONE
-  fl=if r.target==NO: ld.flag_lid else: lc.fields[r.child].flag
+  if r.target!=NO && r.child==NO: rk=REP_ADDR
+  fl=if r.target==NO: ld.flag_lid elif r.child==NO: NO else: lc.fields[r.child].flag
   if rk==REP_NONE && fl==NO: continue
   d.rep_map.set((r.sid << 16) | r.slot, d.rep_acts.len)
   d.rep_acts.push(RepAct{=fid lid=r.lid cfid=NO flag_lid=fl target=r.target kind=rk in_trust=r.in_trust})

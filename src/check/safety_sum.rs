@@ -9,7 +9,7 @@ pub(super) struct FlowCtx<'a> {
     pub rb: FlowInputs<'a>, pub ra: &'a [u64], pub sm: &'a [Box<[u64]>], pub sm_a: &'a [Box<[u64]>], pub sg: &'a [u64], pub cl: &'a [u64], pub clp: &'a [u64], pub mp: &'a [u64], pub am: &'a [u64], pub bm: &'a [u64],
     pub is_ar: &'a [bool], pub has_ar: &'a [bool], pub fg: &'a FxMap<TyId, u64>,
     pub env: FxMap<String, (u64, u64)>, pub direct: FxMap<String, u64>, pub pts: FxMap<String, FxSet<String>>, pub glob_locals: FxSet<String>,
-    pub cap_env: Vec<(u64, u64)>, pub cap_dir: Vec<u64>, pub cap_glob: Vec<bool>, pub in_lambda: bool,
+    pub cap_env: Vec<(u64, u64)>, pub cap_dir: Vec<u64>, pub cap_glob: Vec<bool>, pub cap_write_b: Vec<u64>, pub cap_write_a: Vec<u64>, pub addr_caps: u64, pub in_lambda: bool,
     pub all_params: u64, pub mut_slots: u64, pub record_vec: u64, pub has_alloc: bool, pub in_trust: bool, pub in_arena_trust: bool,
     pub ret: u64, pub ret_a: u64, pub store: StoreMat, pub store_a: StoreMat, pub glob: u64, pub close: u64, pub close_p: u64, pub ret_close: u64, pub mut_p: u64, pub ar_m: u64, pub backing_m: u64,
 }
@@ -60,6 +60,9 @@ impl Checker<'_> {
             }
             if !ch { conv_f = true; break; }
         }
+        let closure_cap_flows = if conv_f {
+            self.compute_closure_cap_flows(arena, &ret_b, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map)
+        } else { FxMap::default() };
         if !conv_f {
             for v in [&mut backing, &mut ret_b, &mut st_g, &mut cl_a, &mut mp_a, &mut am_a] { v.fill(u64::MAX); }
             ret_a.fill(0);
@@ -73,7 +76,7 @@ impl Checker<'_> {
         let mut sum = SafetySummaries {
             owning, is_ar, has_ar, fn_must_close_arg: vec![0; nf], fn_mutates_self: mut_self, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
             fn_stores_arg: st_m, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_mutates_param: mp_a,
-            fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_glob: fg_map,
+            fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_glob: fg_map, closure_cap_flows,
         };
         if conv_f { self.compute_must_close_args(arena, &mut sum); }
         sum
@@ -108,7 +111,7 @@ impl Checker<'_> {
         let has_alloc = has_r && ((sig.declared_effects.0 | sig.inferred_effects.0) & Effects::ALLOC.0 != 0);
         let ic = u64::from(has_r && sig.name == "close" && sig.params.is_empty());
         let init_am = u64::from(ic != 0 && sig.recv.is_some_and(|s| has_ar.get(s.0 as usize).copied().unwrap_or(false)));
-        let mut fl = FlowCtx { rb, ra, sm, sm_a, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), cap_env: Vec::new(), cap_dir: Vec::new(), cap_glob: Vec::new(), in_lambda: false, all_params, mut_slots, record_vec, has_alloc, in_trust: false, in_arena_trust: false, ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0, mut_p: ic, ar_m: init_am, backing_m: 0 };
+        let mut fl = FlowCtx { rb, ra, sm, sm_a, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), cap_env: Vec::new(), cap_dir: Vec::new(), cap_glob: Vec::new(), cap_write_b: Vec::new(), cap_write_a: Vec::new(), addr_caps: 0, in_lambda: false, all_params, mut_slots, record_vec, has_alloc, in_trust: false, in_arena_trust: false, ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0, mut_p: ic, ar_m: init_am, backing_m: 0 };
         self.stmts_flow(arena, body, &mut fl, true);
         for d in 0..64 { if fl.mut_slots & (1u64 << d) == 0 { fl.store[d] = 0; fl.store_a[d] = 0; } }
         (fl.ret, fl.ret_a, fl.store, fl.store_a, fl.glob, fl.close | fl.ret_close, fl.close_p, fl.mut_p, fl.ar_m, fl.backing_m)
@@ -151,7 +154,7 @@ impl Checker<'_> {
                     (0, 0)
                 }
                 Stmt::With(e) => {
-                    let m = self.addr_flow(arena, *e, fl);
+                    let m = self.addr_flow(arena, *e, fl, false);
                     if let Some((key, _)) = self.stmt_with_key.get(&sid) {
                         add_env(&mut fl.env, key, m); self.track_flow_bind(arena, key, *e, fl);
                         let dm = self.with_direct_mask(arena, *e, fl); if dm != 0 { *fl.direct.entry(key.clone()).or_default() |= dm; }
@@ -166,6 +169,9 @@ impl Checker<'_> {
                             add_env(&mut fl.env, n, v);
                             let dm = self.direct_mask(arena, *value, fl); if dm != 0 { *fl.direct.entry(n.clone()).or_default() |= dm; }
                         }
+                    } else if fl.in_lambda && let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(target) {
+                        let (ci, ev) = (*ci, if self.is_escape_expr_ty(*value) { v } else { (0, 0) });
+                        self.assign_cap_flow(arena, ci, *value, ev, fl);
                     } else {
                         let _ = self.expr_flow(arena, *target, fl);
                         let pm = self.place_mask(arena, *target, fl);
@@ -257,8 +263,8 @@ impl Checker<'_> {
                 _ => (0, 0),
             },
             Expr::Lambda { body, .. } => self.lambda_flow(arena, id, body, fl),
-            Expr::Field { base, name } if name == "ptr" && self.is_ty(*base, |t| matches!(t, Ty::Array { .. })) => self.addr_flow(arena, *base, fl),
-            Expr::Slice { base, start, end } => { for x in [*start, *end].into_iter().flatten() { let _ = self.expr_flow(arena, x, fl); } self.addr_flow(arena, *base, fl) }
+            Expr::Field { base, name } if name == "ptr" && self.is_ty(*base, |t| matches!(t, Ty::Array { .. })) => self.addr_flow(arena, *base, fl, true),
+            Expr::Slice { base, start, end } => { for x in [*start, *end].into_iter().flatten() { let _ = self.expr_flow(arena, x, fl); } self.addr_flow(arena, *base, fl, true) }
             Expr::Index { base, idx, .. } => { let _ = self.expr_flow(arena, *idx, fl); let m = self.expr_flow(arena, *base, fl); if self.is_escape_expr_ty(id) { m } else { (0, 0) } }
             Expr::ChainedCmp { vals, .. } => { for &x in vals { let _ = self.expr_flow(arena, x, fl); } (0, 0) }
             Expr::InList { val, items } => { let _ = self.expr_flow(arena, *val, fl); for &x in items { let _ = self.expr_flow(arena, x, fl); } (0, 0) }
@@ -266,7 +272,7 @@ impl Checker<'_> {
                 if !fl.in_arena_trust && !self.is_ty(id, |t| matches!(t, Ty::Ptr { is_const: true, .. })) && self.in_ar_place(arena, fl.is_ar, *i) {
                     fl.ar_m |= self.place_mask(arena, *i, fl);
                 }
-                self.addr_flow(arena, *i, fl)
+                self.addr_flow(arena, *i, fl, true)
             }
             Expr::Try(i) => { let r = self.expr_flow(arena, *i, fl); fl.ret_close |= fl.close; r }
             Expr::Cast { inner: i, .. } => {
@@ -338,7 +344,7 @@ impl Checker<'_> {
                 Some(ExprRes::PushFStr { recv, push_fn, .. }) => self.call_flow(arena, id, *recv, *push_fn, args, fl),
                 Some(ExprRes::Fn(func)) => self.call_flow(arena, id, None, *func, args, fl),
                 Some(ExprRes::IfaceCall { recv, iface, method }) => {
-                    let rm = self.addr_flow(arena, *recv, fl);
+                    let rm = self.addr_flow(arena, *recv, fl, self.is_escape_expr_ty(id));
                     let cg = (self.types.ifaces[iface.0 as usize].methods[*method].effects.0 & Effects::MEM.0) != 0;
                     let (mut all, mut g) = (rm.0 | rm.1, if cg { rm.0 | rm.1 } else { 0 });
                     for a in args { let am = self.expr_flow(arena, a.value, fl); let au = am.0 | am.1; all |= au; if cg && self.is_escape_expr_ty(a.value) { g |= au; } }
@@ -375,22 +381,33 @@ impl Checker<'_> {
         }
     }
 
-    fn addr_flow(&self, arena: &Arena, mut id: ExprId, fl: &mut FlowCtx<'_>) -> (u64, u64) {
+    fn addr_flow(&self, arena: &Arena, mut id: ExprId, fl: &mut FlowCtx<'_>, record_addr: bool) -> (u64, u64) {
+        let mut derefed = false;
         loop { match arena.get_expr(id).0 {
-            Expr::Field { base, .. } | Expr::Deref(base) => id = *base,
-            Expr::Index { base, idx, .. } => { let _ = self.expr_flow(arena, *idx, fl); id = *base; }
-            _ => return self.expr_flow(arena, id, fl),
+            Expr::Deref(base) => { derefed = true; id = *base; }
+            Expr::Field { base, .. } => { if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) { derefed = true; } id = *base; }
+            Expr::Index { base, idx, .. } => {
+                let _ = self.expr_flow(arena, *idx, fl);
+                if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice(_) | Ty::Bytes)) { derefed = true; }
+                id = *base;
+            }
+            _ => {
+                if record_addr && !derefed && fl.in_lambda && let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&id) {
+                    fl.addr_caps |= super::safety::closure_flow::cap_bit(*ci);
+                }
+                return self.expr_flow(arena, id, fl);
+            }
         } }
     }
 
     fn call_flow(&self, arena: &Arena, id: ExprId, recv: Option<ExprId>, func: FnId, args: &[CallArg], fl: &mut FlowCtx<'_>) -> (u64, u64) {
         let has_r = self.fns[func.0 as usize].recv.is_some() || self.fns[func.0 as usize].recv_enum.is_some();
-        let rm = recv.map_or_else(|| (u64::from(has_r), 0), |r| self.addr_flow(arena, r, fl));
+        let fi = func.0 as usize;
+        let (fm, fa, fg, fc, fcp, fmp, fam) = (fl.rb.return_mask(fi), fl.ra[fi], fl.sg[fi], fl.cl[fi], fl.clp[fi], fl.mp[fi], fl.am[fi]);
+        let rm = recv.map_or_else(|| (u64::from(has_r), 0), |r| self.addr_flow(arena, r, fl, (fm | fa) & 1 != 0));
         let (mut slots, mut dst_slots, mut spairs, mut sexprs, mut glob_dst) = ([0u64; 64], [0u64; 64], [(0u64, 0u64); 64], [None; 64], u64::from(recv.is_some_and(|r| self.is_global_flow(arena, r, fl))));
         let rd = recv.map_or(rm.0 | rm.1, |r| self.dst_slot_mask(arena, r, rm.0 | rm.1));
         (slots[0], dst_slots[0], spairs[0], sexprs[0]) = (rm.0 | rm.1, rd, rm, recv);
-        let fi = func.0 as usize;
-        let (fm, fa, fg, fc, fcp, fmp, fam) = (fl.rb.return_mask(fi), fl.ra[fi], fl.sg[fi], fl.cl[fi], fl.clp[fi], fl.mp[fi], fl.am[fi]);
         let (mut out, mut out_a, mut hi_all) = (0u64, 0u64, 0u64);
         if fm & 1 != 0 { out |= rm.0; out_a |= rm.1; }
         if fa & 1 != 0 { out_a |= rm.0 | rm.1; }

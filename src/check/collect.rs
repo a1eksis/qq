@@ -91,7 +91,7 @@ pub fn check(program: Program, sm: &SourceMap, diags: &mut DiagBag) -> Checked {
 }
 
 pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, opts: CheckOpts) -> Checked {
-    let Program { mut arena, modules } = program;
+    let Program { mut arena, mut modules } = program;
     let nm = modules.len();
     let mod_name_list = modules.iter().map(|m| m.name.clone()).collect();
     let mod_is_std = modules.iter().map(|m| m.is_std).collect();
@@ -120,7 +120,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         const_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), expanded_reflect: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
     };
 
-    c.register_modules(&modules);
+    c.register_modules(&mut modules);
     c.register_shells(&modules);
     c.resolve_all_err_aliases(&modules);
     c.resolve_types_and_consts(&arena, &modules);

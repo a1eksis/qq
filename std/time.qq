@@ -113,9 +113,16 @@ DateTime.to_unix_sec() int!badtime:
  days=days_from_civil(year,month,day)
  tod=(hour*3600+min*60+sec) as int
  adj=tod-off_sec
- if days<_I64_MIN_DAYS||days>_I64_MAX_DAYS: fail badtime
- if days==_I64_MIN_DAYS&&adj<30592: fail badtime
- if days==_I64_MAX_DAYS&&adj>55807: fail badtime
+ // A UTC offset can carry a local time across one midnight.
+ if days<=_I64_MIN_DAYS+1||days>=_I64_MAX_DAYS-1:
+  if adj<0 { days--; adj+=86400 }
+  elif adj>=86400 { days++; adj-=86400 }
+  if days<_I64_MIN_DAYS||days>_I64_MAX_DAYS: fail badtime
+  if days==_I64_MIN_DAYS:
+   if adj<30592: fail badtime
+   // Midnight on the earliest UTC day is below i64::MIN.
+   return (days+1)*86400+(adj-86400)
+  if days==_I64_MAX_DAYS&&adj>55807: fail badtime
  days*86400+adj
 
 /// Parses a strict RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`).
@@ -280,3 +287,12 @@ test "time civil calendar, leap years, epoch boundaries, and strict RFC 3339":
   "2024-01-01T00:00:00+00:60","2024-01-01T00:00:00+0100","2024-01-01T00:00:00Z ","2024-01-01X00:00:00Z","2024/01/01T00:00:00Z"
  ]: assert(_bad_rfc(bad))
  assert(_bad_rfc("2024-01-01T00:00:00Z\x00"))
+
+test "UTC offset carries across the signed Unix endpoints":
+ lo=DateTime{year=-292_277_022_657 month=1 day=26 hour=8 min=30 sec=52 off_sec=-86340}
+ hi=DateTime{year=292_277_026_596 month=12 day=5 hour=15 min=29 sec=7 off_sec=86340}
+ assert(lo.to_unix_sec()?==(0x8000_0000_0000_0000 as int))
+ assert(hi.to_unix_sec()?==(0x7fff_ffff_ffff_ffff as int))
+ // One second outside the range, even though both local dates are inside.
+ assert(_bad_unix(DateTime{year=-292_277_022_657 month=1 day=28 hour=8 min=28 sec=51 off_sec=86340}))
+ assert(_bad_unix(DateTime{year=292_277_026_596 month=12 day=3 hour=15 min=31 sec=8 off_sec=-86340}))

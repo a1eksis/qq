@@ -92,14 +92,14 @@ pub(super) fn peel_casts(arena: &Arena, mut id: ExprId) -> ExprId {
     id
 }
 
-pub(super) fn expr_has_indirect_target(arena: &Arena, id: ExprId) -> bool {
+pub(super) fn indirect_target(arena: &Arena, id: ExprId) -> Option<&Expr> {
     match arena.get_expr(id).0 {
-        Expr::Index { .. } | Expr::Slice { .. } | Expr::Deref(_) | Expr::Call { .. } => true,
-        Expr::Field { base, .. } | Expr::Cast { inner: base, .. } => expr_has_indirect_target(arena, *base),
-        _ => false,
+        e @ (Expr::Index { .. } | Expr::Slice { .. } | Expr::Call { .. }) => Some(e),
+        e @ Expr::Deref(p) => indirect_target(arena, *p).or(Some(e)),
+        Expr::Field { base, .. } | Expr::Cast { inner: base, .. } => indirect_target(arena, *base),
+        _ => None,
     }
 }
-
 #[inline]
 fn or_tb(a: (bool, bool), b: (bool, bool)) -> (bool, bool) { (a.0 || b.0, a.1 || b.1) }
 

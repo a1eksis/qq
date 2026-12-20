@@ -17,9 +17,23 @@ const_u64(sm *tys.Sema, eid uint) OptU:
  k = sm.ctx.exprs[eid].kind
  if k == EK_INT || k == EK_CHAR: return OptU{ok=true v=a64_chk.norm_const(if k == EK_CHAR: sm.ctx.exprs[eid].ival & 0xff else: sm.ctx.exprs[eid].ival, sm.tys[et])}
  if k == EK_BOOL: return OptU{ok=true v=if sm.ctx.exprs[eid].flag: 1 else: 0}
- if k == EK_UNARY && sm.ctx.exprs[eid].a == UO_NEG && tk == tys.K_INT:
+ if k == EK_UNARY && tk == tys.K_INT:
   c = const_u64(sm, sm.ctx.exprs[eid].b)
-  if c.ok: return OptU{ok=true v=a64_chk.norm_const(0 - c.v, sm.tys[et])}
+  if c.ok:
+   if sm.ctx.exprs[eid].a == UO_NEG: return OptU{ok=true v=a64_chk.norm_const(0 - c.v, sm.tys[et])}
+   if sm.ctx.exprs[eid].a == UO_BNOT: return OptU{ok=true v=a64_chk.norm_const(~c.v, sm.tys[et])}
+ if k == EK_BINARY && tk == tys.K_INT:
+  ex = sm.ctx.exprs[eid]; op = ex.a; t = sm.tys[et]
+  if op in BO_ADD,BO_SUB,BO_MUL,BO_AND,BO_OR,BO_XOR,BO_SHL,BO_SHR:
+   ca = const_u64(sm, ex.b); cb = const_u64(sm, ex.c)
+   if ca.ok && cb.ok:
+    if op == BO_SHL || op == BO_SHR:
+     if cb.v < t.a:
+      v = if op == BO_SHL: ca.v << cb.v elif t.flag: ((ca.v as int) >> cb.v) as uint else: ca.v >> cb.v
+      return OptU{ok=true v=a64_chk.norm_const(v, t)}
+    else:
+     v = if op == BO_ADD: ca.v + cb.v elif op == BO_SUB: ca.v - cb.v elif op == BO_MUL: ca.v * cb.v elif op == BO_AND: ca.v & cb.v elif op == BO_OR: ca.v | cb.v else: ca.v ^ cb.v
+     return OptU{ok=true v=a64_chk.norm_const(v, t)}
  if k == EK_CAST:
   eb = sm.ctx.exprs[eid].b; bk = sm.tys[sm.einfo[eb].ty].kind
   if bk == tys.K_INT || bk == tys.K_BOOL:
@@ -191,18 +205,7 @@ _try_shift_lhs(g *AGen, op, enc, rd, lhs, rhs, cty uint) bool uses alloc mem:
 /// Optimizes integer/float binary ops into immediate, pow2/magic div, ror, madd/fmadd, or shifted-reg ALU.
 try_bin_opt(g *AGen, op, lhs, rhs, cty uint) bool uses alloc mem:
  ct = g.sm.tys[cty]
- if ct.kind == tys.K_FLOAT:
-  if op == BO_MUL && ct.a == 64 && a64_fp.try_ucvtf_fix(g, lhs, rhs): return true
-  if op == BO_ADD:
-   dbl = ct.a == 64
-   me = g.sm.ctx.exprs[lhs]; ae = rhs
-   if me.kind != EK_BINARY || me.a != BO_MUL { me = g.sm.ctx.exprs[rhs]; ae = lhs }
-   if me.kind == EK_BINARY && me.a == BO_MUL && g.sm.einfo[me.b].ty == cty && g.sm.einfo[me.c].ty == cty:
-    ar = pinned_of(g, ae)
-    if ar != 0 && pinned_of(g, me.b) != 0 && pinned_of(g, me.c) != 0:
-     g.a.fmov_to(dbl, 1, pinned_of(g, me.b)); g.a.fmov_to(dbl, 2, pinned_of(g, me.c))
-     g.a.fmov_to(dbl, 0, ar); g.a.fmadd(dbl, 0, 1, 2, 0); g.a.fmov_from(dbl, 0, 0); return true
-  return false
+ if ct.kind == tys.K_FLOAT: return a64_for.try_fp_bin(g, op, lhs, rhs, cty)
  sg = ct.kind == tys.K_INT && ct.flag
  imm = small_imm(g.sm, rhs)
  if imm <= 0xfff:
@@ -272,19 +275,14 @@ emit_br_if(g *AGen, cond uint, on_true bool) BrFix uses alloc mem:
   if g.sm.is_opt(lt): return emit_br_if(g, numeric.opt_arg(g.sm, ex.b, ex.c), on_true == (ex.a == BO_NE))
   if !g.sm.is_str_like(lt) || !g.sm.is_str_like(rt):
    cty = g.sm.unify(lt, rt); ct = g.sm.tys[cty]
-   if ct.kind == tys.K_FLOAT:
-    dbl = ct.a == 64
-    a64_inl.emit_fp_pair(g, ex, cty)
-    g.a.fmov_to(dbl, 0, 0); g.a.fmov_to(dbl, 1, 1); g.a.fcmp(dbl, 0, 1)
-    cc = fp_cc(ex.a)
-    if !on_true: cc ^= 1
-    return BrFix{idx=g.a.reserve() cc=cc reg=0}
+   if ct.kind == tys.K_FLOAT: return a64_for.emit_fp_br(g, ex, cty, on_true)
    sg = ct.kind == tys.K_INT && ct.flag; cc = int_cc(ex.a, sg); if !on_true: cc ^= 1
    imm = small_imm(g.sm, ex.c)
    if imm == 0 && (ex.a == BO_EQ || ex.a == BO_NE || (!sg && (ex.a == BO_GT || ex.a == BO_LE))):
     eo = if ex.a == BO_EQ || ex.a == BO_LE: BO_EQ else: BO_NE
     tb = a64_opt3.try_br_tst(g, ex.b, eo, on_true); if tb.idx != NO: return tb
     lr = _emit_lhs_reg(g, ex.b); return BrFix{idx=g.a.reserve() cc=if (eo == BO_EQ) == on_true: 16 else: 17 reg=lr}
+   tb2 = a64_opt3.try_br_bit_eq(g, ex.b, ex.c, ex.a, on_true); if tb2.idx != NO: return tb2
    if imm <= 0xfff { lr = _emit_lhs_reg(g, ex.b); g.a.cmp_imm(lr, imm); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
    il = small_imm(g.sm, ex.b)
    if il <= 0xfff { fop = if ex.a == BO_LT: BO_GT elif ex.a == BO_LE: BO_GE elif ex.a == BO_GT: BO_LT elif ex.a == BO_GE: BO_LE else: ex.a; rr = _emit_lhs_reg(g, ex.c); if il == 0 && (fop == BO_EQ || fop == BO_NE || (!sg && (fop == BO_GT || fop == BO_LE))) { return BrFix{idx=g.a.reserve() cc=if (fop == BO_EQ || fop == BO_LE) == on_true: 16 else: 17 reg=rr} }; fcc = int_cc(fop, sg); if !on_true { fcc ^= 1 }; g.a.cmp_imm(rr, il); return BrFix{idx=g.a.reserve() cc=fcc reg=0} }
@@ -460,6 +458,7 @@ _is_idx_ok(g *AGen, eid uint) bool:
 /// Emits in-place compound integer assignment into pinned register `pr` (avoiding `mov` round-trips).
 try_pinned_ao(g *AGen, pr, ao, rhs, tt uint) bool uses alloc mem:
  t = g.sm.tys[tt]
+ if t.kind == tys.K_FLOAT: return a64_for.try_fp_pinned_ao(g, pr, ao, rhs, tt)
  if t.kind != tys.K_INT || (t.a != 64 && !(t.a == 32 && !t.flag)): return false
  is_w = t.a == 32
  if ao == AO_ADD || ao == AO_SUB || ao == AO_AND || ao == AO_OR || ao == AO_XOR:

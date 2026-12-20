@@ -111,17 +111,22 @@ impl Checker<'_> {
         // A generic list item still takes its hint from the tested value.
         let hint = (member && best != head).then(|| self.check_expr(arena, ctx, head, None));
         let mut ty = self.check_expr_inner(arena, ctx, best, hint, MODE_CMP);
+        let mut optional = self.types.is_opt(ty) || hint.is_some_and(|t| self.types.is_opt(t));
         let use_head = hint.is_some() && !self.types.is_float(ty);
         if let Some(t) = hint && use_head {
-            self.check_float_pair(ctx, t, ty, arena.get_expr(best).1);
+            if !optional { self.check_float_pair(ctx, t, ty, arena.get_expr(best).1); }
             ty = t;
         }
         for id in ids {
             if id == best || (use_head && id == head) { continue; }
             let vt = self.check_expr_inner(arena, ctx, id, Some(ty), MODE_CMP);
             let span = arena.get_expr(id).1;
+            optional |= self.types.is_opt(vt);
             if !member { self.check_cmp_signs(ctx, ty, vt, span); }
-            self.check_float_pair(ctx, ty, vt, span);
+            if !optional { self.check_float_pair(ctx, ty, vt, span); }
+        }
+        if ctx.report && optional {
+            self.diags.error("E116", arena.get_expr(head).1, "optional comparison requires '== none' or '!= none'");
         }
         self.types.bool_
     }
@@ -160,6 +165,15 @@ impl Checker<'_> {
             let lt = self.check_expr(arena, ctx, lhs, arith_exp);
             (lt, self.check_expr_inner(arena, ctx, rhs, Some(lt), MODE_CMP))
         };
+        if is_cmp && (self.types.is_opt(lt) || self.types.is_opt(rt)) {
+            let literal = matches!(arena.get_expr(lhs).0, Expr::None) || matches!(arena.get_expr(rhs).0, Expr::None);
+            if ctx.report && lt != self.types.error && rt != self.types.error && !(literal && lt == rt && matches!(op, BinOp::Eq | BinOp::Ne)) {
+                let msg = if literal && lt != rt { "'none' requires an optional operand" }
+                    else { "optional comparison requires '== none' or '!= none'" };
+                self.diags.error("E116", span, msg);
+            }
+            return self.types.bool_;
+        }
         let (lp, rp) = (matches!(self.types.get(lt), Ty::Ptr { .. }), matches!(self.types.get(rt), Ty::Ptr { .. }));
         if lp || rp {
             if matches!(op, BinOp::Add | BinOp::Sub) {

@@ -116,3 +116,22 @@ fn manifests_and_delegation() {
     let o = Command::new(env!("CARGO_BIN_EXE_qq")).arg("fmt").arg("--help").current_dir(&p_cwd.0).output().unwrap();
     assert_ne!(o.status.code(), Some(42), "must not execute cwd/bin/qq: {}", String::from_utf8_lossy(&o.stdout));
 }
+
+#[test]
+fn closed_stdout_preserves_status_and_stderr() {
+    let dir = TempDir::new("closed_stdout");
+    dir.write("main.qq", "main() uint uses io:\n puts(\"out\")\n eputs(\"err\")\n 7\n");
+    let run = |args: &[&str]| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader); // Deterministic even for output shorter than the pipe buffer.
+        Command::new(env!("CARGO_BIN_EXE_qqc")).current_dir(&dir.0)
+            .args(args).stdout(writer).output().unwrap()
+    };
+    let ir = run(&["ir", "--no-opt", "main.qq"]);
+    assert!(ir.status.success(), "{}", String::from_utf8_lossy(&ir.stderr));
+    assert!(ir.stderr.is_empty());
+    assert_eq!(run(&["check", "--json", "missing.qq"]).status.code(), Some(1));
+    let program = run(&["run", "-t", "interp", "main.qq"]);
+    assert_eq!(program.status.code(), Some(7));
+    assert_eq!(program.stderr, b"err\n");
+}

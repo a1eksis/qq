@@ -31,6 +31,8 @@ collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
  while cur != NO && cur < sm.ctx.exprs.len:
   ei = sm.einfo[cur]; rk = ei.rk
   if rk == RK_LOCAL:
+   // A pointer copy can still name a parameter's inline storage.
+   if ei.r1<st.flags.len && (st.flags[ei.r1]&FL_PAL)!=0: safety_pointer.pointer_roots(sc,st,cur,out)
    safety_util.push_u_uniq(out, ei.r1); _ext_borrows(&st.borrows, ei.r1, out); return
   if rk == RK_SELF || rk == RK_SELF_FIELD:
    if sc.self_vid != NO: safety_util.push_u_uniq(out, sc.self_vid)
@@ -190,15 +192,15 @@ expr_owners(sc *SCtx, id uint, st *State) OwnPair uses alloc:
  if safety_util.is_escape_expr_ty(sc.sm, id): collect_owners(sc, id, st, &out)
  out
 
-is_capture_root(sm *Sema, id uint) bool:
+capture_root(sm *Sema, id uint) ?str:
  cur = id
  while cur != NO && cur < sm.ctx.exprs.len:
-  if sm.einfo[cur].rk == RK_CAPTURE: return true
+  if sm.einfo[cur].rk == RK_CAPTURE: return sm.ctx.exprs[cur].s
   ex = sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_ADDROF: cur = ex.a
   elif k == EK_CAST: cur = ex.b
-  else: return false
- false
+  else: return none
+ none
 
 // The AST already stores the path in reverse order. Fill the final string
 // backwards instead of imposing a fixed depth or allocating segment arrays.
@@ -365,7 +367,7 @@ is_param_alias_expr(sc *SCtx, st *State, id uint) bool uses alloc:
  sm = sc.sm; ctx = sm.ctx; cur = id
  while cur != NO && cur < ctx.exprs.len:
   ei = sm.einfo[cur]; rk = ei.rk
-  if rk == RK_LOCAL: return _is_ref_or_pal(sc, st, ei.r1)
+  if rk == RK_LOCAL: return _is_ref_or_pal(sc, st, ei.r1) || safety_field.retained_param(st,ei.r1)
   if rk == RK_SELF_FIELD || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_CAPTURE: return true
   if rk == RK_WITH_FIELD: return ei.r1 < sc.with_has.len && sc.with_has[ei.r1] != 0 && sc.with_roots[ei.r1].is_param_esc
   ex = ctx.exprs[cur]; k = ex.kind

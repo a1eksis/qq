@@ -7,7 +7,7 @@ CASES = [
  p *int
  _ = p
 """,
-        selfhost_strict=True,
+        must_contain=("fn pointer '*int'",), selfhost_strict=True,
     ),
     Case(
         "t20_uninit_struct_ptr_field", "temporal", "check", "err:E133",
@@ -252,7 +252,7 @@ unreachable(c bool) uint { if c { return 1 } else { return 2 }; _=0 }
 mut GF fn()
 """,
         min_count=2,
-        selfhost_strict=True,
+        must_contain=("fn pointer '*uint'",), selfhost_strict=True,
     ),
     Case(
         "c6_shadow_byval_ok", "temporal", "check", "pass",

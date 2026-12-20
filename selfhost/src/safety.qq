@@ -1,30 +1,30 @@
 /// Memory-safety analysis driver: E122, E123, E130, E131, E132, E133, E134, E135, and frame-size E117.
 
 import ast.*; import safety_borrow.*; import safety_state.*
-check_safety_cg(sm *tys.Sema, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, warn_leaks, freestanding bool) uses alloc mem io:
- has_chan = safety_util.init_ty_flags(sm)
- use sum = safety_sum.compute_summaries_cg(sm, cg_head, cg_edges)
- use sp = pool.pool_new(); use sc = new_sctx(); sc.sm = sm; sc.sum = &sum; sc.sp = &sp; use st = state_new(0)
- for gi..sm.globals.len:
+check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false) uses alloc mem io:
+ sm=fc.sm; has_chan=safety_util.init_ty_flags(sm)
+ sum=safety_sum.compute_summaries_cg(sm,&fc.cg_head,&fc.cg_edges)
+ sp=pool.pool_new(); sc=new_sctx(sm,&sum,&sp); st=state_new(0)
+ for gi..(if globals: sm.globals.len else: 0):
   g = sm.globals[gi]
   if g.val == NO && safety_util.has_nonnull_default0(sm, g.ty):
-   msg = trust { pool.join3(&sm.ctx.sp, "uninitialized global '", g.name, "' contains non-null pointer, interface, or fn pointer") }
-   err_code(sm.ctx, "E133", g.file, g.line, g.col, msg)
+   msg = f"uninitialized global '{g.name}' contains non-null pointer, interface, or fn pointer '{sm.fmt_ty(g.ty)}'"
+   err_code(sm.ctx, "E133", g.file, g.line, g.col, sm.ctx.sp.take(&msg))
   if g.val == NO && safety_chk.has_no_empty_std(sm, g.module, g.ty, 0):
-   msg = trust { pool.join3(&sm.ctx.sp, "uninitialized global '", g.name, "' contains opaque std handle requiring 'mem'") }
-   err_code(sm.ctx, "E105", g.file, g.line, g.col, msg)
+   msg = f"uninitialized global '{g.name}' contains resource handle '{sm.fmt_ty(g.ty)}'"
+   err_code(sm.ctx, "E105", g.file, g.line, g.col, sm.ctx.sp.take(&msg))
   skip_g = !has_chan || safety_util.is_sync_mod(sm.ctx, g.module) || lambda.is_par_mod(sm.ctx, g.module)
   if g.val != NO || !skip_g:
-   safety_defer.reset_sctx(&sc, 0, NO, NO, false, false, skip_g, false); sc.has_rd = false
+   safety_defer.reset_sctx(&sc, 0, NO, NO, false, false, skip_g, fc.warn_leaks); sc.has_rd = false
    if !skip_g: check_chan_send(&sc, g.ty, g.file, g.line, g.col)
    if g.val != NO { safety_defer.state_reset_n(&st, 0); _=safety_expr.safety_expr(&sc, g.val, &st, drop_live.DEST_MOVE) }
- for fi..sm.fns.len:
+ for fi in from..to:
   if drop_plan.is_helper(sm, fi): continue
   fp = &sm.fns[fi]; f_recv = fp.recv; f_ret = fp.ret; f_deff = fp.decl_eff; f_mod = fp.module; f_nloc = fp.nlocals; f_ps = fp.par_s; f_pn = fp.par_n; f_bs = fp.body_s; f_bn = fp.body_n; f_fi = fp.file; f_ln = fp.line; f_col = fp.col
   esc_ret = safety_util.is_escape_ty0(sm, f_ret); fn_mem = (f_deff & tys.EFF_MEM) != 0
   skip_s = !has_chan || safety_util.is_sync_mod(sm.ctx, f_mod) || lambda.is_par_mod(sm.ctx, f_mod)
   has_r = f_recv != NO; nloc = if has_r: f_nloc + 1 else: f_nloc; svid = if has_r: f_nloc else: NO
-  safety_defer.reset_sctx(&sc, nloc, svid, fi, esc_ret, fn_mem, skip_s, warn_leaks); sc.has_rd = false
+  safety_defer.reset_sctx(&sc, nloc, svid, fi, esc_ret, fn_mem, skip_s, fc.warn_leaks); sc.has_rd = false
   safety_arena.zero_uvec(&sc.born, nloc); sc.lseq = 0; sc.cloop = 0
   drop_live.live_reset(&sc.dl, fi, nloc); safety_defer.state_reset_n(&st, nloc); fe = 0
   if has_r: sc.is_param[svid] = 2
@@ -33,6 +33,8 @@ check_safety_cg(sm *tys.Sema, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, war
    if pi < nloc:
     is_ref = pty < sm.ty_flags.len && (sm.ty_flags[pty] & 9) != 0
     sc.is_param[pi] = if is_ref: 2 else: 1
+    elem=sm.vec_buf_elem(pty)
+    if is_ref && elem!=NO && safety_arena.has_ext_mut_ptr0(sm,elem): st.flags[pi]|=FL_STORED
     if is_ref: patterns.track_param(&sc, &st, pi, pty)
     if is_ref && (pi>=64 || ((sum.rebound[fi]>>pi)&1)!=0) && sm.is_ptr(pty) && sm.struct_of(pty)!=NO: safety_pointer.seed_param(&st,pi)
     drop_live.reg_elig(&sc, &st, pi, pty, f_fi, f_ln, f_col, true, false)
@@ -76,7 +78,6 @@ check_index_arg(sc *SCtx, base, idx uint, st *State) uses alloc mem io:
  if ik == EK_IDENT { _=safety_expr.safety_expr(sc, idx, st, drop_live.DEST_READ); return }
  m = sc.idx_own.len; tmp = vec.new<uint>(); collect_place_owners(sc, base, st, &tmp)
  for i..tmp.len: sc.idx_own.push(tmp[i])
- tmp.close()
  _=safety_expr.safety_expr(sc, idx, st, drop_live.DEST_READ)
  sc.idx_own.len = m
 
@@ -89,9 +90,11 @@ consume_place(sc *SCtx, id uint, st *State) uses alloc mem io:
    if drop_plan.partial_drop(sc, st, v, "", et): emit_e123(sc, id, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot move '", sm.ctx.exprs[id].s, "' with a closed field") })
    st.flags[v] = st.flags[v] | FL_MOVED; drop_live.on_consume(sc, id, v, st)
    invalidate_owner(sc, st, v, NO, id | (1 << 30), fi, ln, col)
-   if st.arena.len > 0: invalidate_arena_owner(st, v)
+   if st.arena.len > 0: invalidate_arena_owner(st, v, fi, ln, col)
  elif rk == tys.RK_GLOBAL: emit_e123(sc, id, fi, ln, col, "cannot move a global owning value, borrow with '&' instead")
- elif k == EK_IDENT && rk == tys.RK_CAPTURE: emit_e123(sc, id, fi, ln, col, "cannot move captured owning variable out of closure")
+ elif k == EK_IDENT && rk == tys.RK_CAPTURE:
+  msg = f"cannot move captured owning variable '{ex.s}' out of closure"
+  emit_e123(sc, id, fi, ln, col, sm.ctx.sp.take(&msg))
  elif (k == EK_IDENT && (rk == tys.RK_SELF_FIELD || rk == tys.RK_WITH_FIELD)) || (k == EK_FIELD && rk != tys.RK_ENUM_VAL): emit_e123(sc, id, fi, ln, col, "cannot move owning field out of struct; borrow with '&' instead")
  elif k == EK_INDEX || k == EK_DEREF: emit_e123(sc, id, fi, ln, col, "cannot move owning value out of indexed/dereferenced place; borrow with '&' instead")
  elif k == EK_CAST { eb = ex.b; if sc.sum.is_owning_expr(sm, eb): consume_place(sc, eb, st) }
@@ -101,12 +104,14 @@ close_vid(sc *SCtx, cid, vid uint, path str, fi, ln, col uint, st *State, kd str
  if vid < st.flags.len:
   fl = st.flags[vid]
   if (fl & FL_MOVED) != 0 { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&ctx.sp, "use of moved owning value '", nm, "'") }) }
-  elif path.len == 0 && (fl & FL_RAII) != 0 { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "cannot manually ", kd, " 'use' variable '"), nm, "'") }) }
+  elif path.len == 0 && (fl & FL_RAII) != 0:
+   msg = f"cannot manually {kd} 'use' variable '{lname(sc, vid)}' (closed automatically at scope exit)"
+   emit_e123(sc, cid, fi, ln, col, ctx.sp.take(&msg))
   elif state_is_path_deferred(sc, st, vid, path) { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "cannot manually ", kd, " '"), pool.join2(&ctx.sp, nm, path), "' (already scheduled in 'defer')") }) }
   elif drop_plan.already_closed(sc, cid, vid, path, st, kd) { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "double-", kd, " of already-closed '"), pool.join2(&ctx.sp, nm, path), "'") }) }
  state_mark_path_closed(sc, st, vid, path); drop_live.on_close_vid(sc, cid, vid, path, st)
  invalidate_owner(sc, st, vid, skip, key, fi, ln, col)
- if st.arena.len > 0: invalidate_arena_owner(st, vid)
+ if st.arena.len > 0: invalidate_arena_owner(st, vid, fi, ln, col)
 
 close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses alloc mem io:
  if safety_defer.check_multi_owner(sc, cid, target, fi, ln, col, st): return
@@ -122,11 +127,13 @@ close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses al
    if safety_pointer.close_aliases(sc,st,vid,cid,fi,ln,col,kd): return
   if p.len>0:
    safety_pointer.affect_pointers(sc,st,target,cid,fi,ln,col,kd)
-   if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target)
+   if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
   close_vid(sc,cid,vid,p,fi,ln,col,st,kd,key)
  else:
   sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[target]; k = ex.kind
-  if is_capture_root(sm, target) { emit_e123(sc, cid, fi, ln, col, "cannot close captured variable inside closure"); return }
+  if nm = capture_root(sm, target):
+   msg = f"cannot close captured variable '{nm}' inside closure"
+   emit_e123(sc, cid, fi, ln, col, ctx.sp.take(&msg)); return
   if k == EK_ADDROF || k == EK_DEREF || k == EK_TRY { ea = ex.a; close_target(sc, cid, ea, fi, ln, col, st, kd) }
   elif k == EK_CAST { eb = ex.b; close_target(sc, cid, eb, fi, ln, col, st, kd) }
   elif k==EK_FIELD: safety_pointer.affect_pointers(sc,st,target,cid,fi,ln,col,kd)
@@ -161,7 +168,8 @@ safety_block(sc *SCtx, s, n uint, st *State, dest byte, fe *uint, base_cm uint=N
 
 _mb(sc *SCtx, v uint) { if sc.cloop > 0 && v < sc.born.len && sc.born[v] == 0 { sc.born[v] = sc.cloop } }
 
-_add_fe(fe *uint, sm *tys.Sema, ty uint):
+note_local(sc *SCtx, v,ty uint, fe *uint):
+ _mb(sc,v); sm=sc.sm
  if ty == NO || ty == tys.T_ERR: return
  sz = sm.ty_size(ty)
  *fe = safety_util.sat_add_sz(*fe, if sz == 0: 1 else: sz)
@@ -178,18 +186,13 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
  if k == SK_ASSIGN { _safety_assign(sc, sid, st, fe); return false }
  if k == SK_IF { sa = s0.a; return safety_if(sc, sa, st, dest, fe) }
  if k == SK_RETURN:
-  sa = s0.a
-  if sc.cleanups.len > 0:
-   sn = safety_defer.rsnap_new(); osk = sc.skip_ret_vid; sc.skip_ret_vid = drop_live.ret_direct_vid(sc, sa, 0)
-   if sa != NO { _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_RET); safety_defer.rsnap_close(&sn); sn = safety_defer.capture_ret_snap(sc, sa, st) }
-   safety_defer.run_cleanups_checking_ret(sc, 0, &sn, st, fe); sc.skip_ret_vid = osk; safety_defer.rsnap_close(&sn)
-  elif sa != NO: _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_RET)
+  safety_defer.function_exit(sc,s0.a,st,fe)
   if sc.warn_leaks: warn_unclosed_range(sc, st, 0, sc.owned.len)
   st.diverged = true; return false
  sa = s0.a; sb = s0.b; sc_ = s0.c; sd = s0.d; se = s0.e; sf = s0.f; sfl = s0.flag; fi = s0.file; ln = s0.line; col = s0.col
  si = &sm.sinfo[sid]
  if k == SK_DECL:
-  vt = si.var_ty; vid = si.var_id; _mb(sc, vid); _add_fe(fe, sm, vt); esc = false; pa = false; rhs_e = false
+  vt = si.var_ty; vid = si.var_id; note_local(sc,vid,vt,fe); esc = false; pa = false; rhs_e = false
   if sb != NO:
    sbt = sm.einfo[sb].ty; rhs_e = sbt < sm.ty_flags.len && (sm.ty_flags[sbt] & 1) != 0
    if rhs_e: pa = is_param_alias_expr(sc, st, sb)
@@ -197,8 +200,8 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
    esc = safety_expr.safety_expr(sc, sb, st, drop_live.DEST_MOVE)
    if ctx.exprs[sb].kind == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(vt)): esc = true
   elif !sc.in_trust && !sc.fn_has_mem && vt < sm.ty_flags.len && (sm.ty_flags[vt] & 4) != 0:
-   msg = trust { pool.join3(&ctx.sp, "uninitialized variable '", ctx.stmts[sid].s, "' contains non-null pointer, interface, or fn pointer") }
-   err_code(ctx, "E133", fi, ln, col, msg)
+   msg = f"uninitialized variable '{ctx.stmts[sid].s}' contains non-null pointer, interface, or fn pointer '{sm.fmt_ty(vt)}'"
+   err_code(ctx, "E133", fi, ln, col, ctx.sp.take(&msg))
   if !sc.skip_send: check_chan_send(sc, vt, fi, ln, col)
   if sc.warn_leaks: track_owned_local(sc, vid, ctx.stmts[sid].s, vt, fi, ln, col)
   if vid < st.flags.len: st.flags[vid] = st.flags[vid] & (~FL_RD)
@@ -215,11 +218,11 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   bind_globals(sc, vid, sa, st)
   if vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_RAII; sc.has_rd = true }
   if ex_ != NO: safety_defer.register_raii(sc, sid, vid, sa, fi, ln, col, st)
- elif k == SK_UNPACK: _safety_unpack(sc, sid, st, fe)
+ elif k == SK_UNPACK: safety_alias.unpack(sc,sid,st,fe)
  elif k == SK_INCDEC:
-  _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ); drop_live.note_arm(sc, true, sid, sa, st)
+  _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_PLACE); drop_live.note_arm(sc, true, sid, sa, st)
   invalidate_target(sc, st, sa, sa | (1 << 30), fi, ln, col)
-  if !sc.in_trust && st.arena.len > 0 && (safety_sum.in_ar_place(sm, &sc.sum.is_ar, sa) || safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, sa)): invalidate_target_arena(sc, st, sa)
+  if !sc.in_trust && st.arena.len > 0 && (safety_sum.in_ar_place(sm, &sc.sum.is_ar, sa) || safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, sa)): invalidate_target_arena(sc, st, sa, fi, ln, col)
  elif k == SK_WITH:
   wl = si.var_id; ip = escape_store_target(sc, st, sa, true).len > 0
   vid = local_root_vid(sm, sa)
@@ -228,28 +231,27 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   if wl < sc.nloc:
    while sc.with_has.len <= wl { sc.with_has.push(0); sc.with_roots.push(WithRoot{is_param_esc=false is_local_esc=false vid=NO}) }
    sc.with_has[wl] = 1; sc.with_roots[wl] = WithRoot{is_param_esc=ip is_local_esc=il vid=vid}
- elif k == SK_FAIL { safety_defer.run_cleanups_to(sc, 0, st, fe); st.diverged = true }
+ elif k == SK_FAIL { safety_defer.function_exit(sc,NO,st,fe); st.diverged = true }
  elif k == SK_BREAK { safety_defer.loop_jump(sc, true, st, fe); st.diverged = true }
  elif k == SK_CONT { safety_defer.loop_jump(sc, false, st, fe); st.diverged = true }
  elif k == SK_GUARD:
   _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ)
   if sb == GK_RETURN:
    if sc_ != NO || sc.cleanups.len > 0:
-    gs = safety_defer.state_take_clone(sc, st); sn = safety_defer.rsnap_new(); osk = sc.skip_ret_vid; sc.skip_ret_vid = drop_live.ret_direct_vid(sc, sc_, 0)
-    if sc_ != NO { _=safety_expr.safety_expr(sc, sc_, &gs, drop_live.DEST_RET); if sc.cleanups.len > 0 { safety_defer.rsnap_close(&sn); sn = safety_defer.capture_ret_snap(sc, sc_, &gs) } }
-    safety_defer.run_cleanups_checking_ret(sc, 0, &sn, &gs, fe); sc.skip_ret_vid = osk
+    gs = safety_defer.state_take_clone(sc, st)
+    safety_defer.function_exit(sc,sc_,&gs,fe)
     if sc.warn_leaks: warn_unclosed_range(sc, &gs, 0, sc.owned.len)
-    safety_defer.rsnap_close(&sn); safety_defer.state_put(sc, gs)
+    safety_defer.state_put(sc, gs)
    elif sc.warn_leaks: warn_unclosed_range(sc, st, 0, sc.owned.len)
-  elif sb == GK_FAIL && sc.cleanups.len > 0 { gs = safety_defer.state_take_clone(sc, st); safety_defer.run_cleanups_to(sc, 0, &gs, fe); safety_defer.state_put(sc, gs) }
+  elif sb == GK_FAIL && sc.cleanups.len > 0 { gs = safety_defer.state_take_clone(sc, st); safety_defer.function_exit(sc,NO,&gs,fe); safety_defer.state_put(sc, gs) }
   elif sb == GK_BREAK || sb == GK_CONT { gs = safety_defer.state_take_clone(sc, st); safety_defer.loop_jump(sc, sb == GK_BREAK, &gs, fe); safety_defer.state_put(sc, gs) }
  elif k == SK_MATCH: return safety_match(sc, sa, sb, sc_, st, dest, fe)
  elif k == SK_WHILE:
   vid = if sfl: si.var_id else: NO; wty = if sfl: si.var_ty else: NO; cc = sfl && sc.sum.is_owning_ty(sm, wty)
-  v0o = own_new(); _safety_loop(sc, sa, vid, NO, false, false, &v0o, cc, NO, se, sf, sb, sc_, st, fe, sid, wty, fi, ln, col); own_close(&v0o)
+  v0o = own_new(); _safety_loop(sc, sa, vid, NO, false, false, &v0o, cc, NO, se, sf, sb, sc_, st, fe, sid, wty, fi, ln, col)
  elif k == SK_FOR_RANGE:
   vid = si.var_id; _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ); _=safety_expr.safety_expr(sc, sb, st, drop_live.DEST_READ)
-  v0o = own_new(); _safety_loop(sc, NO, vid, NO, false, false, &v0o, false, NO, se, sf, sc_, sd, st, fe); own_close(&v0o)
+  v0o = own_new(); _safety_loop(sc, NO, vid, NO, false, false, &v0o, false, NO, se, sf, sc_, sd, st, fe)
  elif k == SK_FOR_ITER:
   vid = si.var_id; v2id = if sfl: si.var2_id else: NO; vt = si.var_ty
   ipa = is_param_alias_expr(sc, st, sa)
@@ -261,7 +263,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
    emit_e123(sc, sa, fi, ln, col, "cannot move owning element out of iterator in 'for'; index with '&' instead")
   im = sc.iter_own.len; for i..iown.b.len: sc.iter_own.push(iown.b[i])
   _safety_loop(sc, NO, vid, v2id, ie, ipa, &iown, false, sb, se, sf, sc_, sd, st, fe)
-  sc.iter_own.len = im; own_close(&iown)
+  sc.iter_own.len = im
  elif k == SK_DEFER { sc.has_rd = true; safety_defer.register_defer(sc, sid, st) }
  elif k == SK_TRUST:
   prev = sc.in_trust; sc.in_trust = true
@@ -269,34 +271,12 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   sc.in_trust = prev; return r
  false
 
-_safety_unpack(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
- sm = sc.sm; ctx = sm.ctx; s0 = &ctx.stmts[sid]; sa = s0.a; sc_ = s0.c; fi = s0.file; ln = s0.line; col = s0.col
- si = &sm.sinfo[sid]; svid = si.var_id; svty = si.var_ty; sv2 = si.var2_id; sextra = si.extra
- pa = is_param_alias_expr(sc, st, sc_)
- esc = safety_expr.safety_expr(sc, sc_, st, drop_live.DEST_MOVE)
- if svid == NO || svty == NO || sm.tys[svty].kind != tys.K_STRUCT: return
- f_s = sm.structs[sm.tys[svty].a].f_s
- for i..sextra:
-  lid = sm.tids[svid + i]; ft = sm.sfields[f_s + i].ty
-  if lid == NO { drop_live.note_unpack_ignore(sc, sid, i, ft, fi, ln, col); continue }
-  nm = ctx.strs[sa + i]; is_n = i < 64 && (sv2 & (1 << i)) != 0
-  if !sc.skip_send: check_chan_send(sc, ft, fi, ln, col)
-  if is_n { _mb(sc, lid); _add_fe(fe, sm, ft); if lid < st.flags.len: st.flags[lid] = st.flags[lid] & (~FL_RD) }
-  else:
-   if lid < st.flags.len && (st.flags[lid] & FL_RD) != 0: emit_e123(sc, sc_, fi, ln, col, trust { pool.join3(&ctx.sp, "cannot reassign '", nm, "' while managed by 'use'/'defer'") })
-   invalidate_owner(sc, st, lid, lid, sc_ | (1 << 30), fi, ln, col)
-  if sc.warn_leaks: track_owned_local(sc, lid, nm, ft, fi, ln, col)
-  state_bind_expr(sc, st, lid, esc, pa, sc_); bind_globals(sc, lid, sc_, st)
-  if is_n: drop_live.reg_elig(sc, st, lid, ft, fi, ln, col, false, false)
-  else: drop_live.note_replace(sc, sid, i, lid, st)
-
 _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; s0 = &ctx.stmts[sid]; sa = s0.a; sb = s0.b; sc_ = s0.c; fi = s0.file; ln = s0.line; col = s0.col
  im = sc.idx_own.len
  if safety_util.expr_has_indirect_target(sm, sa):
   tmp = vec.new<uint>(); collect_place_owners(sc, sa, st, &tmp)
   for i..tmp.len: sc.idx_own.push(tmp[i])
-  tmp.close()
  is_set = sb == AO_SET
  tek = ctx.exprs[sa].kind; is_loc = tek == EK_IDENT && safety_util.is_local_expr(sm, sa)
  sct = sm.einfo[sc_].ty; sc_esc = sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0
@@ -312,7 +292,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  if is_set && is_loc:
   if !sc.skip_send: check_chan_send(sc, tt, fi, ln, col)
   vid = sm.einfo[sa].r1
-  if sm.sinfo[sid].is_new { _mb(sc, vid); _add_fe(fe, sm, tt) }
+  if sm.sinfo[sid].is_new { note_local(sc,vid,tt,fe) }
   else:
    if vid < st.flags.len && (st.flags[vid] & FL_RD) != 0:
     emit_e123(sc, sa, fi, ln, col, trust { pool.join3(&ctx.sp, "cannot reassign '", ctx.exprs[sa].s, "' while managed by 'use'/'defer'") })
@@ -333,15 +313,14 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
    vp0 = extract_var_path(sc, sa)
    if vp0.ok && vp0.path.len > 0 && vp0.vid < st.flags.len && (st.flags[vp0.vid] & (FL_CLOSED | FL_MOVED)) == 0 && state_is_path_closed(sc, st, vp0.vid, vp0.path):
     _=safety_expr.safety_expr(sc, ctx.exprs[sa].a, st, drop_live.DEST_READ); skip_t = true
-  if !skip_t: _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ)
+  if !skip_t: _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_PLACE)
  invalidate_target(sc, st, sa, sa | (1 << 30), fi, ln, col); drop_live.note_arm(sc, true, sid, sa, st)
- if !sc.in_trust && st.arena.len > 0 && (safety_sum.in_ar_place(sm, &sc.sum.is_ar, sa) || safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, sa)): invalidate_target_arena(sc, st, sa)
+ if !sc.in_trust && st.arena.len > 0 && (safety_sum.in_ar_place(sm, &sc.sum.is_ar, sa) || safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, sa)): invalidate_target_arena(sc, st, sa, fi, ln, col)
  if is_set:
   if st.cpaths.len > 0 || tek == EK_INDEX:
    vp = extract_var_path(sc, sa); if vp.ok: state_revive_path(sc, st, vp.vid, vp.path)
-  if need_own: state_add_owners(st, rt, &own)
+  if need_own { state_add_owners(st, rt, &own); safety_pointer.retain_vec_param(sc,st,sa,rt,sc_) }
   if tek==EK_FIELD || tek==EK_DEREF: safety_pointer.write_pointer(sc,st,sa,sc_)
- if need_own: own_close(&own)
  if vesc:
   if is_loc && (sb == AO_QQ || sb == AO_ADD || sb == AO_SUB):
    v = sm.einfo[sa].r1
@@ -462,7 +441,7 @@ safety_match(sc *SCtx, scrut, a_s, a_n uint, st *State, dest byte, fe *uint) boo
   if is_ret && !sa.diverged && sc.ret_snap.has: safety_defer.rsnap_merge(&rsnap, &sc.ret_snap)
   sc.match_own.len = mark; safety_defer.state_merge_pool(sc, &acc, &has_acc, sa)
  if is_ret: safety_defer.rsnap_move_into(&sc.ret_snap, &rsnap)
- safety_defer.rsnap_close(&rsnap); if any_b: own_close(&sown)
+ safety_defer.rsnap_close(&rsnap)
  if !st.diverged && (sty == NO || !safety_util.match_is_exhaustive(sm, sty, a_s, a_n)):
   state_edge_union(&acc, &has_acc, st)
  safety_arena.finish_join(sc, st, &acc, has_acc); safety_defer.state_put(sc, acc)
@@ -473,20 +452,19 @@ _safety_loop(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair,
  brk = state_new(0); has_brk = false; conv = false; sw = sc.warn_leaks
  for iter..16:
   sc.warn_leaks = sw && iter == 0; ls = safety_defer.state_take_clone(sc, st)
-  v0e = v0e_in; v0pa = v0pa_in; v0o = own_new(); has_vo = false
+  v0e = v0e_in; v0pa = v0pa_in; v0o = own_new()
   if cond != NO:
    if v0 != NO: v0pa = is_param_alias_expr(sc, &ls, cond)
    v0e = safety_expr.safety_expr(sc, cond, &ls, drop_live.DEST_READ)
-   if v0 != NO { v0o = expr_owners(sc, cond, &ls); has_vo = true }
+   if v0 != NO: v0o = expr_owners(sc, cond, &ls)
    if cc { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = drop_live.AK_STMT; sc.dl.br_key = w_sid; consume_place(sc, cond, &ls); sc.dl.br_kind = ok; sc.dl.br_key = oky }
-  elif v0 != NO && (v0o_in.b.len > 0 || v0o_in.a.len > 0) { v0o = own_clone(v0o_in); has_vo = true }
+  elif v0 != NO && (v0o_in.b.len > 0 || v0o_in.a.len > 0): v0o = own_clone(v0o_in)
   if v0 != NO: state_bind(&ls, v0, v0e, v0pa, v0o)
-  elif has_vo: own_close(&v0o)
   if v1 != NO: state_bind(&ls, v1, false, false, own_new())
   if flt != NO: _=safety_expr.safety_expr(sc, flt, &ls, drop_live.DEST_READ)
   for k..in_: _=safety_expr.safety_expr(sc, sc.sm.ctx.ids[is_ + k], &ls, drop_live.DEST_READ)
   lcm = sc.cleanups.len
-  sc.loops.push(LoopEdges{cleanup_depth=lcm brk=state_new(0) cont=state_new(0) has_brk=false has_cont=false})
+  sc.loops.push(LoopEdges{cleanup_depth=lcm brk=state_new(0) cont=state_new(0) in_index=sc.idx_own.len>sc.idx_base})
   if v0 != NO && w_ty != NO: drop_live.reg_elig(sc, &ls, v0, w_ty, w_fi, w_ln, w_col, false, false)
   lfe = *fe; _=safety_block(sc, bs, bn, &ls, drop_live.DEST_STMT, if iter == 0: fe else: &lfe, lcm)
   chg = !ls.diverged && (safety_arena.state_union_chg_loop(st, &ls, &sc.born, myl) || drop_live.union_live_loop(st, &ls, &sc.born, myl))
@@ -497,4 +475,4 @@ _safety_loop(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair,
   if !chg { conv = true; break }
  sc.cloop = ploop; sc.warn_leaks = sw
  if !conv: saturate_state(sc, st)
- if has_brk { _=safety_arena.state_union_chg_loop(st, &brk, &sc.born, myl); _=drop_live.union_live_loop(st, &brk, &sc.born, myl); safety_defer.state_put(sc, brk) } else: state_close(&brk)
+ if has_brk { _=safety_arena.state_union_chg_loop(st, &brk, &sc.born, myl); _=drop_live.union_live_loop(st, &brk, &sc.born, myl); safety_defer.state_put(sc, brk) }

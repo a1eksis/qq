@@ -84,55 +84,58 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint) uses a
   fi = 0
   while fi < fc.sm.fns.len:
    if any_mono || fi >= saw_diag.len || saw_diag[fi] != 0: _=_check_fn(&fc, fi)
-   else: _check_miss_eff(fc.sm, fi)
    fi++
   _=coll.step_mono_se(fc.sm, ms0, me0, true); fc.ms0 = fc.sm.structs.len; fc.me0 = fc.sm.enums.len; fc.warn_leaks = warn_leaks
-  if layout.valid(fc.sm, pending):
+  valid = layout.valid(fc.sm, pending)
+  if valid:
    nf0 = fc.sm.fns.len
-   safety.check_safety_cg(fc.sm, &fc.cg_head, &fc.cg_edges, warn_leaks, false)
+   safety.check_safety_cg(&fc,0,nf0,true)
    drop_plan.finalize_implicit_drops(&fc); drop_plan.materialize_bodies(fc.sm)
-   for fi2 in nf0..fc.sm.fns.len { if !drop_plan.is_helper(fc.sm, fi2): _check_miss_eff(fc.sm, fi2) }
+  // Automatic cleanup can add effects. Emit one complete repair per function.
+  for fi2..fc.sm.fns.len: _report_miss_eff(fc.sm, fi2)
+  if valid:
    check_freestanding(fc.sm, freestanding); safety_stack.check_stack_limit(fc.sm, has_sl, stack_limit)
  saw_diag.close(); fc.close()
 
-_check_miss_eff(sm *Sema, fi uint) uses alloc mem io:
- f = sm.fns[fi]
- if !f.is_priv && !f.is_test { ec = if f.is_mono && f.sub_n > 0: f.inf_eff & (~f.drop_eff) else: f.inf_eff; miss = (ec & (~f.decl_eff)) & EFF_ENF; if miss != 0: report_miss_eff(sm, fi, miss) }
-
-_resolve_cf(fc *FnCtx, ty, fi, ln, col uint, cfs *Vec<uint>, tf bool) uint uses alloc mem io:
+_resolve_cf(fc *FnCtx, cfs *Vec<uint>, ty, fi, ln, col uint, tf bool=false) uint uses alloc mem io:
  sm = fc.sm; cf = drop_plan.lookup_close_fn(fc, ty, fi, ln, col)
- if cf != NO { msg = drop_plan.invalid_close(sm, cf); if msg.len > 0 { err_code(sm.ctx, "E116", fi, ln, col, msg) }; ot = fc.in_trust; fc.in_trust = tf; fc.record_call(cf, true); fc.in_trust = ot; push_u_uniq(cfs, cf) }
- cf
+ if cf == NO: return NO
+ msg = drop_plan.invalid_close(sm, cf)
+ if msg.len > 0: err_code(sm.ctx, "E116", fi, ln, col, msg)
+ fc.in_trust = tf; fc.record_call(cf, true); fc.in_trust = false
+ push_u_uniq(cfs, cf); cf
 
-_safety_range(fc *FnCtx, from, to uint) uses alloc mem io:
- sm = fc.sm; has_chan = init_ty_flags(sm)
- use sum = safety_sum.compute_summaries_cg(sm, &fc.cg_head, &fc.cg_edges)
- use sp = pool.pool_new(); use sc = safety_state.new_sctx(); sc.sm = sm; sc.sum = &sum; sc.sp = &sp; use st = safety_state.state_new(0)
- for fi in from..to:
-  if drop_plan.is_helper(sm, fi): continue
-  fp = &sm.fns[fi]; f_recv = fp.recv; f_ret = fp.ret; f_deff = fp.decl_eff; f_mod = fp.module; f_nloc = fp.nlocals; f_ps = fp.par_s; f_pn = fp.par_n; f_bs = fp.body_s; f_bn = fp.body_n; f_fi = fp.file; f_ln = fp.line; f_col = fp.col
-  esc_ret = is_escape_ty0(sm, f_ret); fn_mem = (f_deff & EFF_MEM) != 0
-  skip_s = !has_chan || is_sync_mod(sm.ctx, f_mod) || lambda.is_par_mod(sm.ctx, f_mod)
-  has_r = f_recv != NO; nloc = if has_r: f_nloc + 1 else: f_nloc; svid = if has_r: f_nloc else: NO
-  safety_defer.reset_sctx(&sc, nloc, svid, fi, esc_ret, fn_mem, skip_s, fc.warn_leaks); sc.has_rd = false
-  safety_arena.zero_uvec(&sc.born, nloc); sc.lseq = 0; sc.cloop = 0
-  drop_live.live_reset(&sc.dl, fi, nloc); safety_defer.state_reset_n(&st, nloc); fe = 0
-  if has_r: sc.is_param[svid] = 2
-  for pi..f_pn:
-   pty = sm.fparams[f_ps + pi].ty
-   if pi < nloc:
-    is_ref = pty < sm.ty_flags.len && (sm.ty_flags[pty] & 9) != 0; sc.is_param[pi] = if is_ref: 2 else: 1
-    if is_ref: patterns.track_param(&sc, &st, pi, pty)
-    if is_ref && (pi >= 64 || ((sum.rebound[fi] >> pi) & 1) != 0) && sm.is_ptr(pty) && sm.struct_of(pty) != NO: safety_pointer.seed_param(&st, pi)
-    drop_live.reg_elig(&sc, &st, pi, pty, f_fi, f_ln, f_col, true, false)
-   if !skip_s: safety_borrow.check_chan_send(&sc, pty, f_fi, f_ln, f_col)
-  if !skip_s: safety_borrow.check_chan_send(&sc, f_ret, f_fi, f_ln, f_col)
-  _=safety.safety_block(&sc, f_bs, f_bn, &st, if f_ret == T_VOID: drop_live.DEST_STMT else: drop_live.DEST_RET, &fe, 0)
-  drop_live.commit_fn(&sc.dl, sm, fi)
-  if fe > MAX_TY_BYTES: err_code(sm.ctx, "E117", f_fi, f_ln, f_col, trust { pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, sm.fns[fi]), "' local stack size exceeds 1 GiB") })
+resolve_drops(fc *FnCtx, from, end uint, ui=0, pi=0, rep0=0) uses alloc mem io:
+ sm = fc.sm; use cfs = vec.new<uint>()
+ fc.in_fp = true; fc.report = true; fc.in_trust = false
+ for fi in from..end:
+  if !drop_plan.fn_has_drops(sm, fi): continue
+  cfs.clear(); fc.fn_id = fi; ls = sm.drops.fn_loc_s[fi]
+  for lid..sm.drops.fn_loc_n[fi]:
+   ld = sm.drops.loc_drops[ls + lid]
+   if ld.kind != drop_plan.DROP_NONE || ld.has_rep:
+    cf = _resolve_cf(fc, &cfs, ld.ty, ld.fi, ld.ln, ld.col)
+    if cf != NO: sm.drops.loc_drops[ls + lid].cfid = cf
+  // commit_fn appends groups in function order, including late specializations.
+  while ui < sm.drops.unp_drops.len && sm.drops.unp_drops[ui].fid == fi:
+   ud = sm.drops.unp_drops[ui]
+   cf = _resolve_cf(fc, &cfs, ud.ty, ud.fi, ud.ln, ud.col)
+   if cf != NO: sm.drops.unp_drops[ui].cfid = cf
+   ui++
+  while pi < sm.drops.pend_drops.len && sm.drops.pend_drops[pi].fid == fi:
+   pd = sm.drops.pend_drops[pi]; pi++
+   if pd.ty == NO { sm.drops.pend_map.set(pd.eid, drop_plan.TEMP_NO_SKIP); continue }
+   cf = _resolve_cf(fc, &cfs, pd.ty, pd.fi, pd.ln, pd.col, pd.in_trust)
+   mode = if pd.is_discard: drop_plan.TEMP_DISCARD elif pd.is_index: drop_plan.TEMP_INDEX else: 0
+   if cf != NO: sm.drops.pend_map.set(pd.eid, cf | mode)
+  sm.drops.fn_cf_s[fi] = sm.drops.fn_cfs.len; sm.drops.fn_cf_n[fi] = cfs.len
+  for ci..cfs.len: sm.drops.fn_cfs.push(cfs[ci])
+ for ri in rep0..sm.drops.rep_acts.len:
+  r = sm.drops.rep_acts[ri]
+  sm.drops.rep_acts[ri].cfid = sm.drops.loc_drops[sm.drops.fn_loc_s[r.fid] + r.lid].cfid
 
 check_new_fns(fc *FnCtx, from uint) uses alloc mem io:
- sm = fc.sm; cur = from; use cfs = vec.new<uint>()
+ sm = fc.sm; cur = from
  for _pass..32:
   if cur >= sm.fns.len: break
   any_fn = false; mr0 = sm.mono_rep.len; pe = sm.ctx.errs; d0 = sm.ctx.diags.len; sm.ctx.silent = true; had_err = false
@@ -147,16 +150,8 @@ check_new_fns(fc *FnCtx, from uint) uses alloc mem io:
   if had_err || any_mr { i = cur; while i < sm.fns.len { if !drop_plan.is_helper(sm, i): _=_check_fn(fc, i); i++ } }
   _=coll.step_mono_se(sm, fc.ms0, fc.me0, true); fc.ms0 = sm.structs.len; fc.me0 = sm.enums.len
   end = sm.fns.len; unp0 = sm.drops.unp_drops.len; pend0 = sm.drops.pend_drops.len; rep0 = sm.drops.rep_acts.len
-  _safety_range(fc, cur, end)
-  fc.in_fp = true; fc.report = true; fc.in_trust = false
-  for fi in cur..end:
-   if fi >= sm.drops.fn_has_drop.len || sm.drops.fn_has_drop[fi] == 0: continue
-   cfs.clear(); fc.fn_id = fi; ls = sm.drops.fn_loc_s[fi]; ln = sm.drops.fn_loc_n[fi]
-   for lid..ln { ld = sm.drops.loc_drops[ls + lid]; if ld.kind != drop_plan.DROP_NONE || ld.has_rep { cf = _resolve_cf(fc, ld.ty, ld.fi, ld.ln, ld.col, &cfs, false); if cf != NO: sm.drops.loc_drops[ls + lid].cfid = cf } }
-   for ui in unp0..sm.drops.unp_drops.len { ud = sm.drops.unp_drops[ui]; if ud.fid == fi { cf = _resolve_cf(fc, ud.ty, ud.fi, ud.ln, ud.col, &cfs, false); if cf != NO: sm.drops.unp_drops[ui].cfid = cf } }
-   for pi in pend0..sm.drops.pend_drops.len { pd = sm.drops.pend_drops[pi]; if pd.fid == fi { if pd.ty == NO { sm.drops.pend_map.set(pd.eid, drop_plan.TEMP_NO_SKIP) } else { cf = _resolve_cf(fc, pd.ty, pd.fi, pd.ln, pd.col, &cfs, pd.in_trust); if cf != NO: sm.drops.pend_map.set(pd.eid, cf | (if pd.is_discard: drop_plan.TEMP_DISCARD else: 0)) } } }
-   sm.drops.fn_cf_s[fi] = sm.drops.fn_cfs.len; sm.drops.fn_cf_n[fi] = cfs.len; for ci..cfs.len: sm.drops.fn_cfs.push(cfs[ci])
-  for ri in rep0..sm.drops.rep_acts.len { r = sm.drops.rep_acts[ri]; sm.drops.rep_acts[ri].cfid = sm.drops.loc_drops[sm.drops.fn_loc_s[r.fid] + r.lid].cfid }
+  safety.check_safety_cg(fc,cur,end)
+  resolve_drops(fc, cur, end, unp0, pend0, rep0)
   cur = end
 
 _record_rev(sm *Sema, revs *Vec<uint>, idx, fi, ln, col uint, old_sil bool) bool uses alloc mem io:
@@ -242,7 +237,7 @@ _check_global(fc *FnCtx, gi uint, rep bool) uint:
  t = cexpr.check_expr(fc, g.val, if g.ty_inf: NO else: g.ty)
  if !g.ty_inf: _=ccall.check_iface_box(fc, g.val, t, g.ty, g.file, g.line, g.col)
  elif rep && infer.contains_void(sm,t): _=infer.value_error(fc,g.val)
- if rep && (fc.eff & EFF_ENF) != 0 { g2 = sm.globals.ptr[gi]; err_code(sm.ctx, "E105", g2.file, g2.line, g2.col, trust { pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "global '", g2.name, "' initializer cannot perform effect(s): "), fmt_eff(&sm.ctx.sp, fc.eff & EFF_ENF)) }) }
+ if rep && (fc.eff & EFF_ENF) != 0 { g2 = sm.globals.ptr[gi]; err_code(sm.ctx, "E105", g2.file, g2.line, g2.col, trust { pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "global '", g2.name, "' initializer performs disallowed effect(s): "), fmt_eff(&sm.ctx.sp, fc.eff & EFF_ENF)) }) }
  t
 _report_miss_errs(sm *Sema, fid uint, raised *Vec<str>):
  f = sm.fns[fid]; sb = str.buf_with_cap(32)
@@ -260,8 +255,15 @@ _report_miss_errs(sm *Sema, fid uint, raised *Vec<str>):
    for i..excluded.len { for j..raised.len { if excluded[i]==raised[j] { err_code(sm.ctx,"E104",f.file,f.line,f.col,msg); return } } }
   err_fix_at(sm.ctx,"E104",f.file,f.line,f.col,msg,FX_ADD_ERR,fd.err_at as uint,ms)
  else: err_code(sm.ctx,"E104",f.file,f.line,f.col,msg)
-report_miss_eff(sm *Sema, fid uint, miss uint) uses alloc mem io:
- f = sm.fns[fid]; ms = fmt_eff(&sm.ctx.sp, miss)
+_report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
+ fp = &sm.fns[fid]
+ if fp.is_priv || fp.is_test: return
+ ec = if fp.is_mono && fp.sub_n > 0: fp.inf_eff & (~fp.drop_eff) else: fp.inf_eff
+ miss = (ec & (~fp.decl_eff)) & EFF_ENF
+ if miss == 0: return
+ f = *fp
+ if drop_plan.is_helper(sm, fid): return
+ ms = fmt_eff(&sm.ctx.sp, miss)
  hint = if (miss & EFF_MEM) != 0 && cexpr.stmts_mutate_vb_len(sm, f.module, f.body_s, f.body_n): " (use .truncate() or .clear())" else: ""
  msg = pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' performs undeclared effect(s): "), ms, hint)
  if f.decl==0 { err_code(sm.ctx,"E105",f.file,f.line,f.col,msg); return }
@@ -298,7 +300,6 @@ _check_fn(fc *FnCtx, fid uint) bool:
  elif f.has_err_exp:
   if fc.in_fp { if safety_chk.has_miss_err(sm, fid, &fc.raised) { fc.need_rep = true } }
   else: _report_miss_errs(sm, fid, &fc.raised)
- if !fc.in_fp && !f.is_priv && !f.is_test { miss = (fc.eff & (~f.decl_eff)) & EFF_ENF; if miss != 0: report_miss_eff(sm, fid, miss) }
  if fc.has_trust && !sm.fns.ptr[fid].has_trust: sm.fns.ptr[fid].has_trust = true
  sm.fns.ptr[fid].has_arena_trust = fc.has_arena_trust; sm.fns.ptr[fid].trust_n = fc.trust_n; sm.fns.ptr[fid].nlocals = fc.next_lid; sm.fns.ptr[fid].ret_lid = fc.ret_lid
  sm.mono_depth = prev_md; chg

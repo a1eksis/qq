@@ -53,9 +53,8 @@ impl Lowerer<'_> {
             Expr::Index { base, idx, .. } => {
                 let bt = c.ty_of(*base);
                 let esz = c.types.layout(self.index_elem_ty(bt)).size;
-                let Some(iv) = self.lower_scalar_ok(*idx) else { return self.const_u64(0) };
                 let (ptr, len) = self.lower_slice_parts(*base, bt);
-                if self.terminated { return self.const_u64(0); }
+                let Some(iv) = self.lower_scalar_ok(*idx) else { return self.const_u64(0) };
                 self.emit_bounds_check(bt, iv, len);
                 self.elem_addr(ptr, iv, esz)
             }
@@ -88,7 +87,7 @@ impl Lowerer<'_> {
         let ty = c.ty_of(id);
         let e = c.program.arena.get_expr(id).0;
         let base = self.cleanups.len();
-        let (val, err) = if let Expr::Call { callee, args, .. } = e {
+        let (mut val, err) = if let Expr::Call { callee, args, .. } = e {
             self.lower_call(id, *callee, args, ty, catch_err || discard)
         } else if let Some(res) = c.expr_res.get(&id) && let Some(val) = self.lower_expr_res(res, e, ty) {
             (val, None)
@@ -123,6 +122,9 @@ impl Lowerer<'_> {
         };
         // Transfer before handling a callee's own error.
         if matches!(e, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_)) { self.cleanups.truncate(base); }
+        if self.cleanups.len() > base && matches!(e, Expr::Field { .. } | Expr::Index { .. }) {
+            val = self.finish_projection(base, val, ty, matches!(e, Expr::Field { .. }));
+        }
         if !self.terminated { self.apply_owner_changes(id, val, err); }
         if !discard && !self.terminated && let Some(&vt_idx) = c.expr_iface_box.get(&id) && !c.types.is_opt(ty) {
             match val {
@@ -326,9 +328,8 @@ impl Lowerer<'_> {
         let bt = self.c.ty_of(base);
         let et = self.index_elem_ty(bt);
         let esz = self.c.types.layout(et).size;
-        let iv = self.lower_scalar_ok(idx)?;
         let (ptr, len) = self.lower_slice_parts(base, bt);
-        if self.terminated { return None; }
+        let iv = self.lower_scalar_ok(idx)?;
         if checked {
             let dst = self.zero_slot(ty);
             let ok = self.bin(MBinOp::LtU, iv, len);
@@ -400,8 +401,7 @@ impl Lowerer<'_> {
     }
 
     fn lower_in_list(&mut self, val: ExprId, items: &[ExprId]) -> Option<Val> {
-        let vt = self.c.ty_of(val);
-        let vv = self.lower_expr_ok(val)?;
+        let (vt, vv) = (self.c.ty_of(val), self.lower_expr_ok(val)?);
         let (zero, one) = (self.const_u64(0), self.const_u64(1));
         let res = self.copy_local(zero);
         let (hit_bb, done_bb) = (self.new_block(), self.new_block());
@@ -489,6 +489,7 @@ impl Lowerer<'_> {
             return Some(Val::Scalar(res));
         }
         let (lt, rt) = (self.c.ty_of(lhs), self.c.ty_of(rhs));
+        if op.is_cmp() && let Ty::Opt(t) = *self.c.types.get(lt) { return self.lower_presence(op, lhs, rhs, t); }
         let (lv, rv) = (self.lower_expr_ok(lhs)?, self.lower_expr_ok(rhs)?);
         if op.is_cmp() { return Some(Val::Scalar(self.emit_cmp(op, lv, lt, rv, rt))); }
         let ls = self.coerce_ok(lv, lt, out_ty)?.as_scalar();

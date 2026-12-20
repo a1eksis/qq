@@ -132,7 +132,7 @@ pub fn find_std_dir(manifest: Option<&Manifest>) -> Option<PathBuf> {
     None
 }
 
-pub fn cmd_init(args: &[String]) -> i32 {
+pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
     let dir = args
         .first()
         .map(PathBuf::from)
@@ -172,6 +172,6 @@ pub fn cmd_init(args: &[String]) -> i32 {
         eprintln!("qqc init: {e}");
         return 1;
     }
-    println!("initialized qq project '{name}' in {}", dir.display());
+    stdout.print(format_args!("initialized qq project '{name}' in {}\n", dir.display()));
     0
 }

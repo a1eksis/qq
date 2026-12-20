@@ -434,4 +434,63 @@ main():
  assert(read(some(false) as ? ?Entry)==3)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    Case(
+        "optional_presence", "cap", "run", "pass",
+        """import std/vec
+mut hits=0
+probe(ok bool) ?uint uses mem { hits++; if ok: 0 else: none }
+has<T>(o ?T) bool: none!=o
+main() uses alloc mem:
+ x ?uint=none; y ?uint=0; nested ? ?uint=x
+ assert(x==none && none==x && y!=none && none!=y)
+ assert(nested!=none && has<?uint>(nested))
+ assert(none==none && !(none!=none) && has<str>(""))
+ if probe(false)==none: hits+=10
+ if none!=probe(true): hits+=20
+ assert(true || probe(false)!=none)
+ assert(hits==32)
+ v=vec.new<uint>()
+ assert(v.pop()==none && none==v?[99])
+ v.push(0)
+ assert(v.pop()!=none && v.len==0)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "optional_presence_cleanup", "cap", "run", "pass",
+        """mut trace=0
+struct Leaf: n uint
+Leaf.close() uses mem { trace=trace*10+n; n=0 }
+mk(n uint) ?Leaf: if n>0: Leaf{n} else: none
+attempt(ok bool) ?Leaf!bad { ok else bad; mk(4) }
+step(ok bool) bool!bad uses mem: attempt(ok)?!=none
+branch(flag bool) uses mem:
+ x=mk(3)
+ assert((if flag: mk(2) else: x)!=none)
+ assert(x!=none)
+main() uses mem:
+ assert(none!=mk(1))
+ assert(trace==1)
+ if none==mk(0): assert(trace==1)
+ assert(step(false) !bad: true)
+ assert(trace==1)
+ assert(step(true) !bad: false)
+ assert(trace==14)
+ assert(true || mk(6)!=none)
+ assert(trace==14)
+ branch(true)
+ assert(trace==1423)
+ branch(false)
+ assert(trace==14233)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "optional_presence_invalid", "cap", "check", "err:E116",
+        """check(a,b ?uint) bool: a==b
+order(a ?uint) bool: a<none
+wrong(a uint) bool: a==none
+chain(a ?uint) bool: none==a==none
+member(a ?uint) bool: a in none,none
+hint(a ?uint) bool: 0 in a
+""", min_count=6, must_contain=("== none", "'none' requires an optional operand"), selfhost_strict=True,
+    ),
 ]

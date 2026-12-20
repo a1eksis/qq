@@ -38,7 +38,7 @@ struct FlowCtx:
  env_b, env_a, direct, read_stamp, any_m Vec<uint>
  has_alloc, in_arena_trust, used_fp, any_a, has_dir bool
  all_params, ret, ret_a, glob, close, close_p, mut_p, ar_m, backing_m, last_a, stamp, loop_depth, max_chg_read uint
- rebound,store_n uint; store uint[64]
+ rebound,record_vec,store_n uint; store uint[64]
 
 _add_env(fl *FlowCtx, lid, vb, va uint):
  if lid < fl.env_b.len && (vb != 0 || va != 0):
@@ -271,6 +271,7 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots *uint, has_st bo
   if (fmp & 1) != 0 && writable!=0:
    fl.mut_p |= rmu
    if (rmu & ~fl.backing_m)!=0 && ((sum.backing_mut[fid]&1)!=0 || safety_field.mutates_storage(sm,recv)): fl.backing_m|=rmu
+   elif (rmu&fl.record_vec)!=0 && recv!=NO && !safety_field.record_vector(sm,sm.einfo[recv].ty): fl.backing_m|=rmu&fl.record_vec
   if writable!=0 && rmb != 0 && (fl.ar_m & rmb) != rmb && !fl.in_arena_trust && ((fam & 1) != 0 || (sum.has_any_ar && (fmp & 1) != 0 && recv != NO && in_ar_place(sm, &sum.is_ar, recv))): fl.ar_m |= rmb
   if (fc & 1) != 0: safety_arena.call_close_recv(fl, recv, has_r, (fcp & 1) != 0)
  args_m = any_m & (~1)
@@ -295,6 +296,7 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots *uint, has_st bo
    if (writable&bit)!=0 && (fmp & bit) != 0:
     fl.mut_p |= au
     if (au & ~fl.backing_m)!=0 && (sum.backing_mut[fid]&bit)!=0 && safety_field.transfers_storage(sm,av): fl.backing_m|=au
+    elif (au&fl.record_vec)!=0 && !safety_field.record_vector(sm,sm.einfo[av].ty): fl.backing_m|=au&fl.record_vec
    if (writable&bit)!=0 && amb != 0 && (fl.ar_m & amb) != amb && !fl.in_arena_trust && ((fam & bit) != 0 || (sum.has_any_ar && (fmp & bit) != 0 && in_ar_place(sm, &sum.is_ar, av))): fl.ar_m |= amb
    if (fc & bit) != 0 { wr = (fcp & bit) != 0; dm = safety_arena.direct_mask_ext(fl, av, wr, 0); fl.close |= dm; if wr: fl.close_p |= dm }
  if has_st: safety_store.propagate(fl,fid,slots,writable,gdst,hi_all)
@@ -453,12 +455,13 @@ _flow_fp(sm *Sema, out *SafetySum, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>
    if need_za { safety_arena.zero_uvec(&fl.env_a, nl); need_za = false } else { safety_arena.grow_uvec(&fl.env_a, nl) }
    if need_zd { safety_arena.zero_uvec(&fl.direct, nl); need_zd = false } else { safety_arena.grow_uvec(&fl.direct, nl) }
    safety_arena.grow_uvec(&fl.read_stamp, nl)
-   has_d = f_recv != NO
+   has_d = f_recv != NO; fl.record_vec=0
    for pi..f_pn:
     if pi >= nl: break
     pt = sm.fparams[f_ps + pi].ty; bit = 1 << safety_store.slot(pi); ptf = if pt < sm.ty_flags.len: sm.ty_flags[pt] else: 0
     if (ptf & 1) != 0 { fl.env_b[pi] = bit; ap |= bit }
     if (ptf & 130) != 0 { fl.direct[pi] = bit; ap |= bit; has_d = true }
+    if (ptf & 130)!=0 && safety_field.record_vector(sm,pt): fl.record_vec|=bit
    if ap == 0: continue
    if has_d: need_zd = true
    fl.all_params = ap; fl.has_alloc = f_recv != NO && (f_eff & EFF_ALLOC) != 0; fl.has_dir = has_d; fl.any_a = false

@@ -228,13 +228,16 @@ patch_brs(g *XGen, b0 uint) uses mem:
  for i in b0..g.brs.len: g.a.patch_here(g.brs[i])
  g.brs.len = b0
 
+emit_tag(g *XGen, id, ty uint) uses alloc mem:
+ isz = g.sm.ty_size(g.sm.unwrap_opt(ty))
+ x64_expr.emit_val(g, id, 0)
+ if isz <= 0x7fffffff: g.a.load(RAX, RAX, isz as int, 1)
+ else { add_const(g, R10, RAX, isz); g.a.load(RAX, R10, 0, 1) }
+
 emit_br_list(g *XGen, cond uint, on_true bool) uses alloc mem:
  ct = g.sm.einfo[cond].ty
  if g.sm.is_opt(ct):
-  isz = g.sm.ty_size(g.sm.unwrap_opt(ct))
-  x64_expr.emit_val(g, cond, 0)
-  if isz <= 0x7fffffff: g.a.load(RAX, RAX, isz as int, 1)
-  else { add_const(g, R10, RAX, isz); g.a.load(RAX, R10, 0, 1) }
+  emit_tag(g, cond, ct)
   g.a.test_(RAX, RAX); g.brs.push(g.a.jcc_rel32(if on_true: CC_NE else: CC_E)); return
  ex = g.sm.ctx.exprs[cond]; k = ex.kind
  if k == EK_UNARY && ex.a == UO_NOT { emit_br_list(g, ex.b, !on_true); return }
@@ -249,6 +252,7 @@ emit_br_list(g *XGen, cond uint, on_true bool) uses alloc mem:
   return
  if k == EK_BINARY && is_cmp(ex.a):
   lt = g.sm.einfo[ex.b].ty; rt = g.sm.einfo[ex.c].ty
+  if g.sm.is_opt(lt) { emit_br_list(g, numeric.opt_arg(g.sm, ex.b, ex.c), on_true == (ex.a == BO_NE)); return }
   if !(g.sm.is_str_like(lt) && g.sm.is_str_like(rt)):
    ut = g.sm.unify(lt, rt); t = g.sm.tys[ut]
    if t.kind == K_FLOAT:

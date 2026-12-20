@@ -17,8 +17,7 @@ _ensure(g *AGen, sc *Scan, lid uint):
 
 _mark_pt(g *AGen, sc *Scan, lid uint):
  if !sc.track: return
- if g.sc_s[lid] == NO || sc.pt < g.sc_s[lid]: g.sc_s[lid] = sc.pt
- ep = if sc.in_defer: NO - 1 else: sc.pt; if ep > g.sc_e[lid]: g.sc_e[lid] = ep
+ trust { if g.sc_s.ptr[lid] == NO || sc.pt < g.sc_s.ptr[lid] { g.sc_s.ptr[lid] = sc.pt }; ep = if sc.in_defer: NO - 1 else: sc.pt; if ep > g.sc_e.ptr[lid] { g.sc_e.ptr[lid] = ep } }
 
 _touch_self(sc *Scan, w uint):
  if !sc.track: return
@@ -44,10 +43,10 @@ _ext_loop(g *AGen, sc *Scan, lp_s, lp_e uint):
    if sv != NO && sv < lp_s && ep[v] >= lp_s && lp_e > ep[v]: ep[v] = lp_e
  if sc.self_s != NO && sc.self_s < lp_s && sc.self_e >= lp_s && lp_e > sc.self_e: sc.self_e = lp_e
 
-_rec(g *AGen, sc *Scan, lid, ty, w uint) { if lid == NO: return; _ensure(g, sc, lid); g.loc_ty[lid] = ty; g.loc_wt[lid] += w; if sc.in_defer { g.loc_nopin[lid] |= 1 }; _mark_pt(g, sc, lid) }
+_rec(g *AGen, sc *Scan, lid, ty, w uint) { if lid == NO: return; if lid >= g.loc_ty.len: _ensure(g, sc, lid); trust { g.loc_ty.ptr[lid] = ty; g.loc_wt.ptr[lid] += w; if sc.in_defer { g.loc_nopin.ptr[lid] |= 1 } }; _mark_pt(g, sc, lid) }
 
-_touch(g *AGen, sc *Scan, lid, w uint) { if lid == NO: return; _ensure(g, sc, lid); g.loc_wt[lid] += w; if sc.in_defer { g.loc_nopin[lid] |= 1 }; _mark_pt(g, sc, lid) }
-_nopin(g *AGen, sc *Scan, lid uint) { if lid == NO: return; _ensure(g, sc, lid); g.loc_nopin[lid] |= 1 }
+_touch(g *AGen, sc *Scan, lid, w uint) { if lid == NO: return; if lid >= g.loc_ty.len: _ensure(g, sc, lid); trust { g.loc_wt.ptr[lid] += w; if sc.in_defer { g.loc_nopin.ptr[lid] |= 1 } }; _mark_pt(g, sc, lid) }
+_nopin(g *AGen, sc *Scan, lid uint) { if lid == NO: return; if lid >= g.loc_ty.len: _ensure(g, sc, lid); trust { g.loc_nopin.ptr[lid] |= 1 } }
 
 _mark_addr(g *AGen, sc *Scan, eid uint):
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
@@ -70,10 +69,7 @@ _ptr_root(g *AGen, eid uint) uint:
 _scan_ro(g *AGen, sc *Scan, eid, depth uint, allow_loc bool):
  if sc.has_ptr && trust { g.sm.ctx.exprs.ptr[eid].kind } == EK_IDENT && trust { g.sm.einfo.ptr[eid].rk } == RK_LOCAL:
   lid = trust { g.sm.einfo.ptr[eid].r1 }
-  if is_ptr_param(g, lid) && (allow_loc || (g.cur_fn != NO && lid < g.sm.fns[g.cur_fn].par_n)):
-   _big_call(g, sc, trust { g.sm.einfo.ptr[eid].ty }); _touch(g, sc, g.sp_ptr[lid], _w_of(depth))
-   if lid < g.sc_spb.len { g.sc_spb[lid] |= 8 }
-   return
+  if is_ptr_param(g, lid) && (allow_loc || (g.cur_fn != NO && lid < g.sm.fns[g.cur_fn].par_n)) { _big_call(g, sc, trust { g.sm.einfo.ptr[eid].ty }); _touch(g, sc, g.sp_ptr[lid], _w_of(depth)); if lid < g.sc_spb.len { g.sc_spb[lid] |= 8 }; return }
  _scan_e(g, sc, eid, depth)
 
 _scan_sp(g *AGen, sc *Scan, eid, depth uint) bool:
@@ -88,7 +84,7 @@ _scan_e(g *AGen, sc *Scan, id, depth uint) uses alloc mem:
  k = trust { g.sm.ctx.exprs.ptr[id].kind }
  if k <= EK_STR: return
  ty0 = trust { g.sm.einfo.ptr[id].ty }
- if sc.track: _big_call(g, sc, ty0)
+ if sc.track && ty0 < g.ty_sc.len && (trust { g.ty_sc.ptr[ty0] } & 4) != 0 { sc.not_leaf = true; g.sc_cpts.push(sc.pt); if !sc.in_sib: sc.has_nc = true }
  if k == EK_IDENT:
   rk0 = trust { g.sm.einfo.ptr[id].rk }
   if rk0 == RK_LOCAL { r1 = trust { g.sm.einfo.ptr[id].r1 }; _touch(g, sc, r1, _w_of(depth)); _sp_bad_lid(g, sc, r1) }
@@ -157,6 +153,8 @@ _scan_e(g *AGen, sc *Scan, id, depth uint) uses alloc mem:
   is_ro_bi = false; inl_ro = false
   if sc.track:
    if ci.rk == RK_BUILTIN && ci.r1 == BI_MEMCPY { bc = a64_inl.match_scalar_memcpy(g.sm, ex); if bc.ok { _touch(g, sc, bc.dlid, w); _touch(g, sc, bc.slid, w); return } }
+   if (ci.rk == RK_EXTERN && ex.ival > 0) || (ci.rk == RK_ENUM_VAL && g.sm.enums[ci.r1].is_tagged) || (ci.rk != RK_FN && ci.rk != RK_METHOD && ci.rk != RK_BUILTIN && ci.rk != RK_IFACE_CALL && ci.rk != RK_EXTERN && ci.rk != RK_ENUM_VAL): sc.needs_fp = true
+   if ci.rk == RK_BUILTIN && (ci.r1 == BI_ARG || ci.r1 == BI_GETENV || ci.r1 == BI_READ_DIR || ci.r1 == BI_REALPATH || ci.r1 == BI_OPEN_FD || ci.r1 == BI_WRITE_FD || ci.r1 == BI_READ_FD || ci.r1 == BI_RUN_PROC || ci.r1 == BI_RENAME || ci.r1 == BI_POLL || ci.r1 == BI_REALLOC || ci.r1 == BI_ALIGN_UP || ci.r1 == BI_SYS_RANDOM || ci.r1 == BI_SHA256_BLOCK || ci.r1 == BI_TH_SPAWN || ci.r1 == BI_CV_WAIT || ci.r1 == BI_FD_NB || ci.r1 == BI_TCP_LISTEN || ci.r1 == BI_TCP_CONN): sc.needs_fp = true
    is_bi = ci.rk == RK_BUILTIN && ((ci.r1 >= BI_CRC32_U8 && ci.r1 <= BI_BSWAP64) || ci.r1 == BI_UMULH || (ci.r1 >= BI_AT_LOAD && ci.r1 <= BI_AT_CAS))
    is_ro_bi = ci.rk == RK_BUILTIN && ((ci.r1 >= BI_CRC32_U8 && ci.r1 <= BI_BSWAP64) || ci.r1 == BI_UMULH || ci.r1 == BI_CAST || ci.r1 == BI_LOAD || ci.r1 == BI_AT_LOAD || ci.r1 == BI_ALIGN_UP || ci.r1 == BI_ASSERT || ci.r1 == BI_TRAP)
    inl_f = false; inl_v = false; inl_t = false
@@ -190,7 +188,7 @@ _scan_e(g *AGen, sc *Scan, id, depth uint) uses alloc mem:
    if pe != NO { pt = g.sm.einfo[pe].ty; if !g.sm.is_ptr(pt) && g.sm.struct_of(pt) != NO { _mark_addr(g, sc, pe) }; _scan_e(g, sc, pe, depth) }
   sc.pt++; _wr_pt(g, sc, 0)
  elif k == EK_LAMBDA && ei.rk == RK_CLOSURE:
-  sc.not_leaf = true
+  sc.not_leaf = true; sc.needs_fp = true
   if ei.r2 != NO && ei.ord_s != NO { _rec(g, sc, ei.r2, ei.ord_s, 1); _nopin(g, sc, ei.r2) }
   for ci..ei.r4:
    cp = g.sm.caps[ei.r3 + ci]
@@ -333,6 +331,7 @@ _scan_match(g *AGen, sc *Scan, scrut, a_s, a_n, depth uint):
  sty = if g.sm.is_ptr(sty0) && g.sm.tys[g.sm.tys[sty0].a].kind == K_ENUM: g.sm.tys[sty0].a else: sty0
  _scan_e(g, sc, scrut, depth)
  if g.sm.is_str_like(sty0) || _big_ty(g, sty) { sc.not_leaf = true; _call_pt(g, sc) }
+ if !is_sc(g, sty) && g.sm.tys[sty].kind == K_ENUM && g.sm.enums[g.sm.tys[sty].a].is_tagged: sc.needs_fp = true
  for i..a_n:
   sc.pt++; ar = g.sm.ctx.arms[a_s + i]
   for j..ar.p_n:
@@ -340,7 +339,7 @@ _scan_match(g *AGen, sc *Scan, scrut, a_s, a_n, depth uint):
    for bi..pi.b_n { pb = g.sm.pbinds[pi.b_s + bi]; _big_call(g, sc, pb.ty); _rec(g, sc, pb.var_id, pb.ty, w) }
   _scan_stmts(g, sc, ar.b_s, ar.b_n, depth)
 
-_big_ty(g *AGen, ty uint) bool { ty != NO && !is_sc(g, ty) && ty_size_c(g, ty) > 128 }
+_big_ty(g *AGen, ty uint) bool { ty < g.ty_sc.len && (trust { g.ty_sc.ptr[ty] } & 4) != 0 }
 find_hoisted(g *AGen, v uint) uint { for i..g.hc_n { if g.hc_v[i] == v && g.hc_r[i] != 0: return g.hc_r[i] }; 0 }
 load_imm64(g *AGen, fallback, v uint) uint uses alloc { hr = find_hoisted(g, v); if hr != 0: return hr; g.a.mov_imm64(fallback, v); fallback }
 

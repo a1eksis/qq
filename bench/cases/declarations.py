@@ -422,4 +422,24 @@ main():
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
         for size in (64, 72, 128, 136, 144)
     ],
+    Case(
+        "catch_tuple_braced_body", "cap", "run", "pass",
+        """pair(ok bool) (byte,uint)!bad { ok else bad; (7 as byte,42) }
+calc() uint!bad: fail bad
+pick(ok bool) uint: if ok: calc() catch bad: 42 else { 3 }
+braced(ok bool) uint: if ok: calc() catch bad: { 42 } else { 3 }
+main():
+ assert(pick(true)==42 && pick(false)==3)
+ assert(braced(true)==42 && braced(false)==3)
+ hits=0
+ a,b=pair(false) catch { bad: { hits++; (1 as byte,2) } _: (0 as byte,0) }
+ assert(hits==1 && a==1 && b==2)
+ c,d=pair(false) catch bad: { hits+=2; (3 as byte,4) }
+ assert(hits==3 && c==3 && d==4)
+ _,_=pair(false) catch { bad: { hits=7; (0 as byte,0) } }
+ assert(hits==7)
+ x,y=pair(true) !bad: { hits=99; (0 as byte,0) }
+ assert(hits==7 && x==7 && y==42)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
 ]

@@ -62,28 +62,6 @@ _is_ipv6(h str) bool:
    if i==h.len: break
  if has_dc: grps<=7 else: grps==8
 
-_is_reg_name(h str) bool:
- if h.len==0: return false
- i=0
- while i<h.len:
-  c=h[i]
-  if _is_unres(c)||_is_sub_delim(c): i++
-  elif c=='%':
-   if h.len-i<3: return false
-   if (_CLASS[h[i+1]]|_CLASS[h[i+2]])>15: return false
-   i+=3
-  else: return false
- true
-
-_parse_port(s str) ?uint:
- if s.len==0||s.len>5: return none
- v=0
- for c in s:
-  if c<'0'||c>'9': return none
-  v=v*10+((c-'0') as uint)
- if v==0||v>65535: return none
- v
-
 _u32_le(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
 _u64_le(p const *byte,o uint) uint:
  (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
@@ -91,9 +69,9 @@ _u64_le(p const *byte,o uint) uint:
 /// Parses `http://host[:port][/path][?query]` or `https://...` (strips `#fragment`).
 /// Rejects control chars, whitespace, userinfo (`@`), backslashes, empty hosts, and ports outside `1..=65535`.
 parse(s str) Url!badurl:
- n=s.len; ok=true; scheme=""; port=0; i=0
+ n=s.len; ok=true; scheme=""; port=0; i=0; ae=n; host=""
  trust:
-  p=s.ptr as const *byte; k=0
+  p=s.ptr as const *byte; lut=_CLASS.ptr as const *byte; k=0
   while n-k>=8:
    w=_u64_le(p,k); bs=w^0x5c5c_5c5c_5c5c_5c5c
    m=(w|(w-0x2121_2121_2121_2121)|(w+0x0101_0101_0101_0101)|((bs-0x0101_0101_0101_0101)&(~bs)))&0x8080_8080_8080_8080
@@ -105,27 +83,43 @@ parse(s str) Url!badurl:
    if n>=8&&(_u64_le(p,0)|0x0000_0020_2020_2020)==0x2f2f_3a73_7074_7468 { scheme="https"; port=443; i=8 }
    elif n>=7&&(_u32_le(p,0)|0x2020_2020)==0x7074_7468&&p[4]==':'&&p[5]=='/'&&p[6]=='/' { scheme="http"; port=80; i=7 }
    else: ok=false
+  if ok:
+   if i>=n: ok=false
+   elif p[i]=='[':
+    k=i+1
+    while k<n&&p[k]!=']': k++
+    if k>=n||k<=i+1: ok=false
+    else:
+     host=s[i+1..k]
+     if !_is_ipv6(host): ok=false
+     else:
+      k++
+      if k<n&&p[k]==':':
+       k++; ps=k; pv=0
+       while k<n&&'0'<=p[k]<='9' { pv=pv*10+((p[k]-'0') as uint); k++; if k-ps>5: break }
+       if k==ps||k-ps>5||pv==0||pv>65535: ok=false else: port=pv
+      if ok&&k<n&&p[k]!='/'&&p[k]!='?'&&p[k]!='#': ok=false
+      ae=k
+   else:
+    k=i
+    while k<n:
+     c=p[k]
+     if lut[c]!=17||_is_sub_delim(c): k++
+     elif c=='%':
+      if n-k<3||(lut[p[k+1]]|lut[p[k+2]])>15 { ok=false; break }
+      k+=3
+     else: break
+    if ok&&k==i: ok=false
+    if ok:
+     host=s[i..k]
+     if k<n&&p[k]==':':
+      k++; ps=k; pv=0
+      while k<n&&'0'<=p[k]<='9' { pv=pv*10+((p[k]-'0') as uint); k++; if k-ps>5: break }
+      if k==ps||k-ps>5||pv==0||pv>65535: ok=false else: port=pv
+     if ok&&k<n&&p[k]!='/'&&p[k]!='?'&&p[k]!='#': ok=false
+     ae=k
  ok else badurl
- ae=n
- for k in i..n { c=s[k]; if c=='/'||c=='?'||c=='#' { ae=k; break } }
- auth=s[i..ae]
- auth.len>0 else badurl
- host=""
- if auth[0]=='[':
-  rb=str.index_of_byte(auth,']') ?? 0
-  rb>1 else badurl
-  host=auth[1..rb]
-  _is_ipv6(host) else badurl
-  if rb+1<auth.len:
-   if auth[rb+1]!=':': fail badurl
-   port=_parse_port(auth[rb+2..]) else badurl
- else:
-  col=str.index_of_byte(auth,':') ?? auth.len
-  host=auth[..col]
-  _is_reg_name(host) else badurl
-  if col<auth.len:
-   port=_parse_port(auth[col+1..]) else badurl
- end=s.len; qi=end
+ end=n; qi=n
  if ae<end:
   if k=str.index_of_byte(s[ae..],'#'): end=ae+k
   qi=ae+(str.index_of_byte(s[ae..end],'?') ?? (end-ae))
@@ -135,9 +129,19 @@ parse(s str) Url!badurl:
 
 /// Percent-encodes `s` per RFC 3986 (leaves `A-Za-z0-9-_.~` unescaped).
 encode(s str) str.Buf uses alloc:
- hex="0123456789ABCDEF"
- n=s.len
+ hex="0123456789ABCDEF"; n=s.len
  if n==0: return str.buf_new()
+ if n<=1024:
+  b=str.buf_with_cap(n*3)
+  trust:
+   p=s.ptr as const *byte; lut=_CLASS.ptr as const *byte; hp=hex.ptr as const *byte
+   bp=b.ptr; o=0
+   for i..n:
+    c=p[i]
+    if lut[c]!=17 { bp[o]=c; o++ }
+    else { bp[o]='%'; bp[o+1]=hp[c>>4]; bp[o+2]=hp[c&15]; o+=3 }
+   b.len=o
+  return b
  b=str.buf_with_cap(if n>0x3fff_ffff_ffff_ffff: 256 else: n+(n>>1)+8)
  i=0; run=0; o=0
  trust:

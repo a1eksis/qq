@@ -1,0 +1,160 @@
+# `qq` Stability & Machine-Interface Contract (v0.7.2)
+
+This document defines the stability tiers, machine-readable JSON schemas, persistent query protocol, exit codes, diagnostic code registry, keyword rules, reproducibility guarantees, and evolution policy for `qq v0.7.2+`. Pin `bin/qq` (or Stage 0 `qqc`) and `std/` to the exact same repository revision; check the active compiler version with `qq --version`.
+
+## Stability Tiers
+
+| Tier | Meaning | Change Policy |
+| --- | --- | --- |
+| `Stable v0.7+` | Machine interfaces and core guarantees relied on by coding agents, CI harnesses, and editors across `0.7.x` and subsequent `0.x` releases. | Additive changes only within `0.x` minor lines; breaking changes require a minor version bump (`0.x+1.0`), a migration note, and updated protocol tests in `bench/`. |
+| `Evolving` | Functional interfaces whose core shape works today but may gain new variants, flags, or refinements before `1.0`. | May change between minor `0.x` releases with changelog notes; consumers should ignore unknown fields and match on documented keys only. |
+| `Experimental` | Early-stage features, backend-specific options, or human-facing text formatting not yet frozen as a wire contract. | Subject to change in any pre-1.0 release without deprecation windows. |
+
+### Surface Classification Matrix
+
+| Surface | Tier | Verification Harness |
+| --- | --- | --- |
+| CLI exit-code contract (`0`, `1`, `2` + `E001`) | `Stable v0.7+` | `bench/fix_edits.py`, `bench/safety_report.py` |
+| CLI presets (`c`, `t`, `d`, `s`, `m`, `x`, `v`) | `Stable v0.7+` | `bench/repro_check.py` |
+| `qq c --json` / `qqc check --json` & `--fix --dry-run --json` edit contract | `Stable v0.7+` | `bench/fix_edits.py`, `bench/repro_check.py` |
+| `qq safety --json`, `qq cost --json`, `qq impact --json` | `Stable v0.7+` | `bench/safety_report.py`, `bench/query_session.py` |
+| `qq sigs --json`, `qq map --json`, `qq verify --json`, `qq test --json` | `Stable v0.7+` | `bench/query_session.py`, `bench/repro_check.py` |
+| `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
+| Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |
+| Reserved vs contextual keyword split & core language semantics | `Stable v0.7+` | `cargo test`, `bench/safety_matrix.py` |
+| Reproducible build guarantees (`81/81` strict checks) | `Stable v0.7+` | `bench/repro_check.py --strict` |
+| `qq list --json`, `qq info <name> --json`, `qq pkg-verify --json` | `Evolving` | `bench/suite_all.py --section pkg` |
+| `qqc check --jsonl` legacy stream & compiler-specific diagnostic `fix`/`level` fields | `Evolving` | `bench/fix_edits.py` |
+| `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/repro_check.py` |
+| `x86_64-windows` execution, `aarch64-raw`/`x86_64-raw`, SMT `.smt2` export format | `Experimental` | `bench/x64_runtime.py`, `bench/validate_bins.py` |
+
+## Exit-Code Contract (`Stable v0.7+`)
+
+- `0` — Success: clean check, passing (or passing + skipped) test run, verification with `disproved == 0`, valid package verification, or clean `qq serve` shutdown on `stdin` EOF.
+- `1` — Operational or program failure: lex/parse/type/safety/check errors, failed tests, `disproved > 0` verification obligations, missing/unreadable source files, missing/ambiguous symbol query (`qq impact`, `qq sym`), failed package verification, or failed atomic `--fix` write/rollback.
+- `2` — Invocation or CLI error: unknown flags, missing required arguments, invalid integer limits (for example `--stack-limit` overflow or missing value), or incompatible flag combinations (for example `--atomic` without `--fix`, or `--atomic --dry-run --fix`). When `--json` is passed to `check`/`c`, `safety`, or `cost`, exit `2` emits `{"ok":false,"errors":[{"code":"E001","file":"<input>","line":1,"col":1,"msg":"..."}]}` on `stdout` with empty `stderr`.
+- Stream hygiene: When `--json` is requested on structured commands, `stdout` contains strictly valid JSON (one object, array, or integer as specified below) and diagnostics/timings/child test logs go to `stderr` (with empty `stderr` on clean `--json` checks and exit-2 invocation errors).
+
+## CLI JSON Envelopes
+
+Consumers MUST tolerate additive fields on every JSON object, treat human-readable `msg` and `err` strings as display text, and route logic by boolean `ok`, diagnostic `code`, and documented keys. All `line` and `col` fields are 1-based; all byte-range `p: [start, end]` pairs are half-open UTF-8 byte offsets `[start, end)` into the unmodified source file.
+
+### `qq c --json`, `qq check --json`, `qqc check --json`, & Legacy `qqc check --jsonl` (`Stable v0.7+` / `--jsonl` `Evolving`)
+
+- Single-object envelope: `{"ok": bool}` plus optional `"errors": [Diag]`, `"warnings": [Diag]`, `"fixed": uint`, `"edits": [Edit]`, and `"dead": str` (when `--dead` finds unused symbols).
+- `Diag` object: `{"code": str, "file": str, "line": uint, "col": uint, "msg": str}` plus optional `"mutation": {"file": str, "line": uint, "col": uint}` (on `E130` when the invalidating mutation site is uniquely tracked) and optional `"suggest": {"p": [uint, uint], "s": str}` (on `E107`/`E108`/`E109` when a unique single-edit spelling correction exists).
+- Compiler-specific diagnostic fields (`Evolving`): `bin/qq` may include `"fix": "add_try:..." | "add_err:..." | "add_eff:..."`, while Stage 0 `qqc` may include `"level": "error"|"warning"` and `"fix": {"line": uint, "p": [uint, uint], "old": str, "new": str}`. Cross-compiler consumers MUST apply source patches from the top-level `"edits"` array rather than per-diagnostic `"fix"`.
+- `qq check --fix --dry-run --json` (`Stable v0.7+`): Runs one repair pass without modifying files and returns `"fixed": uint` and `"edits": [{"file": str, "p": [uint, uint], "s": str}]` in descending byte-offset order per file so consumers can replay edits sequentially on original bytes. `--fix` repairs `E104`, `E105`, and `E112` only and NEVER auto-applies `"suggest"` spans. `qq check --fix --atomic` rechecks repaired files in memory before publishing writes with best-effort multi-file rollback on write failure.
+- Legacy `qqc check --jsonl` (`Evolving`, Stage 0 only): Emits zero output on clean success; on diagnostics, streams one `Diag` JSON object per line in discovery order followed by an optional `{"fixed": uint, "edits": [Edit]}` summary line.
+
+### `qq safety --json` (`Stable v0.7+`)
+
+- Always emits one JSON object covering the full loaded module closure (including transitive dependencies): `{"ok": bool, "unsafe_blocks": uint, "trust_arena": uint, "uses_mem": uint, "root_unsafe_blocks": uint, "root_uses_mem": uint, "extern": uint, "axioms": uint, "ownership_errors": uint, "possible_leaks": uint, "unchecked_operations": uint|null, "unresolved_obligations": uint|null}` plus optional `"errors": [Diag]` and `"warnings": [Diag]`.
+- `"root_unsafe_blocks"` (`trust` + `trust arena` blocks) and `"root_uses_mem"` (functions/methods declaring `uses mem`) count ONLY declarations in the directly requested root input file(s), excluding imported `std/` and local/package dependencies, so CI and agent gates can enforce strict `0`-unsafe user TCB without losing whole-program totals.
+- When checking succeeds (`unchecked_operations` is non-null), the object also includes `"mem_calls": uint`, `"raw_pointer_ops": uint`, `"mem_casts": uint`, `"global_accesses": uint`, `"proved": uint`, `"disproved": uint`, and `"assumed": uint`, satisfying `unchecked_operations == mem_calls + raw_pointer_ops + mem_casts + global_accesses` and `unsafe_blocks == trust + trust_arena`.
+- When checking fails, verification is skipped and `"unchecked_operations"` and `"unresolved_obligations"` are `null`.
+- Semantics of `"ok"`: `"ok": true` means zero check errors and `disproved == 0`; `"unresolved_obligations"` and `"assumed"` may still be non-zero and MUST be inspected separately by strict consumers.
+
+### `qq cost --json` (`Stable v0.7+`)
+
+- Success envelope: `{"ok": true, "functions": [FnCost]}` covering all checked functions, generic specializations, lambdas, and tests declared in the directly requested root files (omitting synthetic compiler drop helpers).
+- `FnCost` object: `{"file": str, "line": uint, "col": uint, "kind": "fn"|"lambda"|"test", "name": str, "inferred_effects": [str], "frame_est_bytes": uint, "stack_est_bytes": uint|null, "alloc_sites": uint, "realloc_sites": uint, "has_indirect_call": bool, "calls_extern": bool}`.
+- `"stack_est_bytes"` uses the `--stack-limit` static call-chain model (excluding runtime startup and `extern` frames) and becomes `null` on recursion or unresolved indirect calls. `"alloc_sites"` and `"realloc_sites"` count direct builtin call sites in the function body, not runtime execution counts or callee allocations.
+- On check error, emits `{"ok": false, "errors": [Diag]}` with exit `1`.
+
+### `qq impact NAME [--tests] [--count] --json` (`Stable v0.7+`)
+
+- Without `--count`: emits a JSON array `[ImpactRow, ...]` ordered by shortest static dependency depth, where each `ImpactRow` is `{"file": str, "line": uint, "col": uint, "depth": uint, "kind": "fn"|"test", "name": str}`. Edges cover direct calls, global initializers, function values, interface conversions, and compiler-generated helpers; dynamic dispatch targets may be missed.
+- With `--count`: emits the non-negative integer total on `stdout`.
+- On missing or ambiguous symbol query: emits `{"ok": false, "err": str, "query": str}` with exit `1`. On check error: exits `1` with check diagnostics.
+
+### `qq sigs --json` / `qq s --json` (`Stable v0.7+`)
+
+- Envelope: `{"modules": [ModSig]}` where each `ModSig` has `"name": str`, optional `"file": str` (with `--lines`), and optional arrays `"consts"`, `"globals"`, `"enums"`, `"structs"`, and `"fns"`.
+- `"enums"` entries: `{"name": str, "variants": [str]}` plus optional `"tagged": true`, `"type_params": [str]`, `"payloads": [{"name": str, "fields": [{"name": str, "ty": str}]}]` (payload metadata is additive while `"variants"` stays a flat list of names), optional `"size": uint` / `"align": uint` (with `--layout`), and optional `"line": uint` (with `--lines`).
+- `"structs"` entries: `{"name": str}` plus optional `"packed": true`, `"type_params": [str]`, `"fields": [{"name": str, "ty": str, "offset"?: uint}]`, `"size": uint`, `"align": uint`, and `"line": uint`.
+- `"fns"` entries: `{"name": str}` (methods formatted as `"Recv.method"`) plus optional `"type_params": [str]`, `"params": [{"name": str, "ty": str, "use"?: true}]` (receiver type params listed before method type params), `"ret": str`, `"errs": [str]`, `"uses": [str]`, `"trust": true`, `"arena": true`, and `"line": uint`.
+
+### `qq map --json` / `qq m --json` (`Stable v0.7+`)
+
+- Envelope: `{"mods": [ModMap]}`.
+- Full mode (`qq map --json`): each `ModMap` includes `"m": str` (module name), optional `"e": [str]` (imported module names, omitted with `--no-edges`), optional `"S": [str]` (structs), optional `"E": [str]` (enums), optional `"fn": [{"n": str, "a": uint, "r"?: str, "err"?: str, "u"?: str}]` (function/method name, arity, return type, error tags or `"*"`, comma-joined effects), and optional `"l": {name: line}` (with `--lines`).
+- Summary mode (`qq map --summary --json` / `qq m --json`): `"S"`, `"E"`, and `"fn"` hold integer declaration counts instead of symbol arrays.
+
+### `qq verify --json` / `qq v --json` (`Stable v0.7+`)
+
+- Envelope: `{"proved": uint, "disproved": uint, "unknown": uint, "assumed": uint, "elidable": uint, "cert": str}` plus optional `"obligations": [{"fn": str, "line": uint, "kind": str, "status": "proved"|"disproved"|"unknown"|"assumed", "detail"?: str}]`.
+- `"cert"` is a deterministic 64-hex SHA-256 digest of the verified function/extern inputs and obligation results (not a formal proof object). `--brief` / `qq v --json` filters `"obligations"` to unresolved/disproved items while keeping top-level counts intact.
+
+### `qq test --json` / `qq t --json` / `qq d --json` (`Stable v0.7+`)
+
+- Envelope: `{"total": uint, "passed": uint, "failed": uint}` plus optional `"skipped": uint` (present when `skipped > 0`, e.g. interpreter-unsupported tests under `--diff`) and optional `"cases": [{"file": str, "name": str, "skipped"?: true, "ok": bool}]`.
+- Only tests declared in directly requested root files execute; `-k substr` filters before test-driver generation; child test output is routed to `stderr` when `--json` is set.
+
+### Package Manager JSON Commands (`Evolving`)
+
+- `qq list --json`: emits a JSON array `[{"name": str, "ver": str, "sha": str, "uses": str, "deps"?: [str]}]` (`[]` when no dependencies are locked).
+- `qq info <name> --json`: emits `{"name": str, "ver": str, "sha": str, "sha256": str, "uses": str, "deps"?: [str], "sigs"?: [str]}`.
+- `qq pkg-verify --json`: emits `{"ok": true, "n": uint}` when all locked packages match their cached SHA-256 trees, or `{"bad": [{"name": str, "err": str}], "ok": false, "n": uint}` with exit `1`.
+- Error envelope across package commands (`list`, `info`, `pkg-verify`, `get`/`add`, `rm`, `sync`, `tidy`, `cache`): `{"ok": false, "err": str}` with exit `1` (for example `{"ok":false,"err":"no_qq_toml"}`).
+
+## Persistent `qq serve` Protocol (`Stable v0.7+`)
+
+`qq serve [files...]` starts a read-only, single-process query daemon reusing parsed module prefixes, checked semantic tables, and reverse call graphs across disk edits until `stdin` reaches EOF.
+
+- **Framing:** Line-delimited UTF-8 over `stdin` and `stdout` (`\n`-terminated; `\r\n` tolerated). Maximum request line length is `4096` bytes excluding `\n`. Every request produces exactly one single-line JSON reply terminated by `\n`. Closing `stdin` (EOF) flushes pending replies and exits with status `0`.
+- **Supported requests:**
+  - `c` — returns the exact `qq c --json` object (`{"ok":true}` or `{"ok":false,"errors":[...]}`).
+  - `safety` — returns the exact `qq safety --json` object.
+  - `cost` — returns the exact `qq cost --json` object.
+  - `s` — returns `{"ok":true,"out": str}` containing `qq s` (signatures of requested root files, parse-only).
+  - `x NAME [-b N | --bytes N]` — returns `{"ok":true,"out": str}` containing `qq x NAME` (definition, callees, references), capped to `N` UTF-8 bytes (`N >= 4`; `...\n` marks truncation).
+  - `impact NAME [--tests] [--count]` — returns `{"ok":true,"out": [ImpactRow]}` or `{"ok":true,"out": uint}` (with `--count`).
+- **Error replies:** Oversized lines return `{"ok":false,"err":"request exceeds 4096 bytes"}`; invalid UTF-8 lines return `{"ok":false,"err":"invalid UTF-8 request"}`; malformed commands return `{"ok":false,"err":"expected c | safety | cost | s | x Name [-b N] | impact Name [--tests] [--count]"}`; missing/ambiguous symbols return `{"ok":false,"err": str, "query"?: str}`; check/parse failures return `{"ok":false,"errors":[...]}` matching `qq c --json`.
+- **Fresh-process equivalence:** For every request and file edit state (including same-mtime rewrites, symlink swaps, manifest edits, and added/removed peer modules), `qq serve` replies MUST match a fresh `bin/qq` process byte for byte (verified continuously by `bench/query_session.py`).
+
+## Diagnostic Code Permanence (`Stable v0.7+`)
+
+Allocated diagnostic codes are permanent and NEVER reassigned to a different meaning. Retired codes remain reserved tombstones. New checks allocate unused numbers.
+
+- **CLI & Lexer (`E001..E007`):** `E001` CLI invocation / input / file I/O / mixed-tab indentation error; `E002` numeric literal overflow or malformed float/radix or inconsistent dedent; `E003` unterminated/unescaped string or f-string literal; `E004` invalid/non-ASCII/unterminated char literal; `E006` unexpected character; `E007` invalid escape sequence.
+- **Parser & Syntactic Limits (`E010..E020`):** `E010` malformed f-string interpolation syntax; `E011` expected token; `E012` unexpected top-level token; `E013` invalid test declaration; `E014` invalid default-argument position or context; `E015` invalid array length expression; `E016` expected indented block; `E017` unbraced `: a; b` multi-statement body outside `{ ... }`; `E018` invalid struct shorthand, empty f-string `{}`, or empty/non-terminating `else { ... }` guard; `E019` invalid interface method declaration; `E020` parser nesting (`512`) or generic monomorphization (`64` depth / `8,192` total / `4,096 B` mangled name) limit exceeded.
+- **Semantic & Type System (`E100..E124`):** `E100` fallback/generic semantic error; `E101` unknown effect; `E102` unknown type; `E104` undeclared error tag (autofixable); `E105` undeclared effect or forbidden foreign/container field write (autofixable for missing effects); `E106` compound-assign to undeclared variable; `E107` unknown enum variant or pattern error (optional `suggest`); `E108` undefined identifier or duplicate struct literal field (optional `suggest`); `E109` undefined field or method (optional `suggest`); `E110` call to non-callable value; `E111` wrong argument arity; `E112` unhandled fallible call (autofixable); `E113` access/import of `_`-private symbol; `E114` immutable/`const` mutation or coercion; `E115` missing struct field; `E116` type/range/mixed-sign/return/cleanup/inference mismatch; `E117` type/frame size `> 1 GiB` or recursive value cycle; `E118` ambiguous wildcard import; `E119` `break`/`continue` outside loop; `E120` error-tag FNV-1a hash collision; `E121` unknown or duplicate named argument; `E124` non-constant expression where constant required (const decls, defaults, `asm_u32`).
+- **Ownership, Borrowing, Safety, & Resource Limits (`E122..E123`, `E130..E136`):** `E122` dangling stack/arena/closure escape; `E123` use-after-move, use-after-close, double-close, partial-field drop, or ambiguous multi-owner close; `E130` borrow/iterator/stale-pointer invalidation (optional `"mutation": {"file", "line", "col"}`); `E131` discarded-owner/projection leak warning (`--warn-leaks`, `qq safety`); `E132` call-site or expression aliasing XOR mutability; `E133` uninitialized non-null `*T`/`iface`/`fn` or forbidden zero-init opaque resource; `E134` non-`Send` `Chan<T>` type; `E135` `--freestanding` violation; `E136` `--stack-limit <bytes>` violation.
+
+## CLI Preset Permanence (`Stable v0.7+`)
+
+Single-letter presets are permanent aliases that forward all additional flags (including `--json`, `-k`, `-b`, `--fix`, `--warn-leaks`) and file arguments identically to their long expansions:
+
+| Preset | Permanent Expansion | Purpose |
+| --- | --- | --- |
+| `qq c` | `qq check --compact` | Fast compact type, effect, and ownership check |
+| `qq t` | `qq test --fail-only` | Run inline `test` blocks in requested root files |
+| `qq d` | `qq test --diff --fail-only` | Differential test across compiled backend and interpreter |
+| `qq s` | `qq sigs --no-deps --lines` | Parse-only public/private signatures with line numbers |
+| `qq m` | `qq map --summary` | Module dependency and declaration count summary |
+| `qq x` | `qq context --dense` | Symbol definition, callees, and references (`-b N` byte cap) |
+| `qq v` | `qq verify --brief` | Static obligation proof summary (`bounds`, `div0`, contracts) |
+
+## Reserved vs Contextual Keywords (`Stable v0.7+`)
+
+- **Reserved keywords (33 total, exact parity across `selfhost/src/lex.qq` and `src/lexer/token.rs`):** `as`, `break`, `catch`, `const`, `continue`, `defer`, `elif`, `else`, `enum`, `extern`, `fail`, `false`, `fn`, `for`, `if`, `iface`, `import`, `in`, `match`, `mut`, `none`, `packed`, `pub`, `return`, `struct`, `test`, `true`, `trust`, `type`, `use`, `uses`, `while`, `with`. Reserved keywords cannot be used as identifiers.
+- **Contextual keywords (usable as normal identifiers outside their syntactic positions):**
+  - `req`, `ens`, `inv` — contract preconditions/postconditions on function/extern headers or leading body lines, and loop invariants on `while`/`for`; freely usable as variable, parameter, struct field, enum payload, function, and method names.
+  - `arena` — recognized immediately after `trust` in `trust arena { ... }` / `trust arena: stmt`; normal identifier everywhere else.
+  - `max=`, `min=` — compound assignment operators when preceded by whitespace after an lvalue (`x max= y`); `max` and `min` remain normal identifiers everywhere else.
+  - `ret` — bound to the return value inside `ens` postconditions; normal identifier everywhere else.
+  - `self` — implicit `*Type` receiver inside `Type.method(...)` bodies.
+- **Keyword addition rule:** New language constructs MUST prefer contextual keywords or existing syntax before reserving any new global identifier.
+
+## Reproducible Build Contract (`Stable v0.7+`)
+
+- Verified by `python3 bench/repro_check.py --strict` (`81/81` checks passing on `v0.7.2`: `81 PASS, 0 FAIL, 0 SKIP`).
+- **Bit-exact direct binaries:** `aarch64`, `aarch64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `aarch64-raw`, `x86_64-raw`, and `c11` outputs are byte-identical across different working directories, consecutive builds separated by wall-clock time, `bin/qq` vs `bin/qq-a64`, and self-hosted bootstrap stages (`s2 == s3`).
+- **Zero environment leakage:** PE32+ binaries emit `TimeDateStamp == 0x00000000`; `bin/qq` and `bin/qq-a64` contain zero `/Users/` or `/tmp/` path strings (`strings` check enforced in `repro_check.py`); C11 output is invariant to absolute vs relative input paths.
+- **Deterministic tooling outputs:** `qq check --json`, `qq test --json`, `qq check --fix --dry-run --json`, `qq x ... -b N`, `qq doc`, `qq verify --smt-dir`, and `qq sync` (`qq.lock`) emit byte-identical output across repeated runs and directories.
+
+## Language & Standard Library Evolution Policy
+
+- **Pre-1.0 (`0.x.y`, current):** `bin/qq`, Stage 0 `qqc`, and `std/` are versioned and pinned as a single unit. Additive JSON fields, new `std/` modules/functions, and new diagnostic codes may ship in any patch or minor release. Any breaking change to a `Stable v0.7+` machine protocol requires a minor version bump (`0.x+1.0`), a documented migration path, and simultaneous updates to both compilers and the verification suite in `bench/`.
+- **Post-1.0 (`1.x.y`, planned):** Semantic versioning applies to the language syntax, `std/` public APIs, CLI flags, and machine JSON schemas. Deprecating any `Stable` CLI flag, JSON key, or `std/` signature requires at least two minor releases with deprecation warnings before removal. Protocol framing or breaking wire changes to `qq serve` or `--json` envelopes will require explicit version negotiation before activation.

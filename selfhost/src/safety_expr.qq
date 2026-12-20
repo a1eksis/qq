@@ -52,7 +52,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
    emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
   return esc
  if k == EK_FIELD:
-  ea = ex.a; safety_borrow.warn_projection(sc, ea); is_ptr_f = ex.s.len == 3 && ex.s == "ptr"; id_ty = sm.einfo[id].ty
+  ea = ex.a; drop_live.plan_projection(sc, id, ea, dest); is_ptr_f = ex.s.len == 3 && ex.s == "ptr"; id_ty = sm.einfo[id].ty
   itf = if id_ty < sm.ty_flags.len: sm.ty_flags[id_ty] else: 0
   be = false; done = false
   if st.inv_own.len > 0 && !is_ptr_f && sm.einfo[id].rk==RK_FIELD && (itf & 1) == 0:
@@ -89,8 +89,10 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
   return esc
  if k == EK_BINARY:
   op = ex.a; eb = ex.b; ec = ex.c
-  le = if ctx.exprs[eb].kind > EK_NONE: safety_expr(sc, eb, st, drop_live.DEST_READ) else: false
-  re = if ctx.exprs[ec].kind > EK_NONE: (if op == BO_LAND || op == BO_LOR: _lazy_expr(sc, ec, st, drop_live.DEST_READ) else: safety_expr(sc, ec, st, drop_live.DEST_READ)) else: false
+  // Presence observes only the tag. Discard fresh payloads, keep named owners live.
+  d = if is_cmp(op) && sm.is_opt(sm.einfo[eb].ty): drop_live.DEST_STMT else: drop_live.DEST_READ
+  le = if ctx.exprs[eb].kind > EK_NONE: safety_expr(sc, eb, st, d) else: false
+  re = if ctx.exprs[ec].kind > EK_NONE: (if op == BO_LAND || op == BO_LOR: _lazy_expr(sc, ec, st, d) else: safety_expr(sc, ec, st, d)) else: false
   esc = (op == BO_ADD || op == BO_SUB) && (le || re)
   if ret_pos && esc && !st.diverged && sc.esc_ret:
    emit_e122(sc, ctx.exprs[id].file, ctx.exprs[id].line, ctx.exprs[id].col, "cannot return reference/slice to local stack variable (dangling pointer)")
@@ -106,10 +108,10 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
  if k == EK_TRUST { ea = ex.a; eb = ex.b; prev = sc.in_trust; sc.in_trust = true; r = safety.safety_block(sc, ea, eb, st, dest, &dfe); sc.in_trust = prev; return r }
  ea = ex.a; eb = ex.b; ec = ex.c; fi = ex.file; ln = ex.line; col = ex.col; esc = false
  if k == EK_ADDROF:
-  if !sc.in_trust && st.arena.len > 0 && !sm.is_const_ptr(sm.einfo[id].ty) && safety_sum.in_ar_place(sm, &sc.sum.is_ar, ea): invalidate_target_arena(sc, st, ea)
+  if !sc.in_trust && st.arena.len > 0 && !sm.is_const_ptr(sm.einfo[id].ty) && safety_sum.in_ar_place(sm, &sc.sum.is_ar, ea): invalidate_target_arena(sc, st, ea, ex.file, ex.line, ex.col)
   esc = safety.safety_place(sc, ea, st)
  elif k == EK_INDEX:
-  safety_borrow.warn_projection(sc, ea); be = safety_expr(sc, ea, st, drop_live.DEST_READ)
+  drop_live.plan_projection(sc, id, ea, dest); be = safety_expr(sc, ea, st, drop_live.DEST_READ)
   safety.check_index_arg(sc, ea, eb, st)
   if st.cpaths.len > 0:
    ip = safety_borrow.extract_var_path(sc, id)
@@ -235,9 +237,10 @@ _inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
     pl = _unwrap_addr(ctx, ctx.cargs[ed + ai].val)
     if !is_p: safety_pointer.mutate_wrapper(sc,st,pl,fid,pi,key,fi,ln,col)
     invalidate_target(sc, st, pl, key, fi, ln, col)
+    if ms && (pi>=63 || (sc.sum.backing_mut[fid]&(1<<(pi+1)))!=0): safety_field.invalidate_incoming(sc,st,pl,key,fi,ln,col)
     if has_ar && (sc.sum.arena_mutates_slot(fid, pi + 1) || (ms && safety_sum.in_ar_place(sm, &sc.sum.is_ar, pl))):
-     invalidate_target_arena(sc, st, pl)
-    elif has_ar && ms && (pi>=63 || (sc.sum.backing_mut[fid]&(1<<(pi+1)))!=0): safety_field.invalidate_storage(sc,st,pl)
+     invalidate_target_arena(sc, st, pl, fi, ln, col)
+    elif has_ar && ms && (pi>=63 || (sc.sum.backing_mut[fid]&(1<<(pi+1)))!=0): safety_field.invalidate_storage(sc,st,pl,fi,ln,col)
 
 _ae_at(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 else: aes[i] != 0
 
@@ -326,12 +329,12 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
     elif sc.sum.mut_self[fid] != 0:
      drop_live.note_arm(sc, false, id, rv, st)
      invalidate_target(sc, st, rv, key, fi, ln, col)
-     if st.arena.len > 0 && (sc.sum.arena_mutates_slot(fid, 0) || safety_sum.in_ar_place(sm, &sc.sum.is_ar, rv)): invalidate_target_arena(sc, st, rv)
-     elif st.arena.len>0 && (sc.sum.backing_mut[fid]&1)!=0: safety_field.invalidate_storage(sc,st,rv)
+     if st.arena.len > 0 && (sc.sum.arena_mutates_slot(fid, 0) || safety_sum.in_ar_place(sm, &sc.sum.is_ar, rv)): invalidate_target_arena(sc, st, rv, fi, ln, col)
+     elif st.arena.len>0 && (sc.sum.backing_mut[fid]&1)!=0: safety_field.invalidate_storage(sc,st,rv,fi,ln,col)
    elif sc.self_vid != NO && sc.sum.mut_self[fid] != 0:
-    safety_field.invalidate_param_views(st,NO)
+    safety_field.invalidate_param_views(st,NO,fi,ln,col)
     invalidate_owner(sc, st, sc.self_vid, NO, key, fi, ln, col)
-    if sc.sum.arena_mutates_slot(fid, 0) || sc.sum.closes_slot(fid, 0) || (sc.sum.backing_mut[fid]&1)!=0: invalidate_arena_owner(st, sc.self_vid)
+    if sc.sum.arena_mutates_slot(fid, 0) || sc.sum.closes_slot(fid, 0) || (sc.sum.backing_mut[fid]&1)!=0: invalidate_arena_owner(st, sc.self_vid, fi, ln, col)
    if (fm & 1) != 0 && recv_is_local: ret = true
   if eival > 0:
    _inval_mut_args(sc, id, fid, st)

@@ -2,7 +2,8 @@
 
 import ast.*; import safety_util.*; import tys.*
 FL_CLOSED = 1 as byte; FL_MOVED = 2 as byte; FL_ALIAS = 4 as byte; FL_PAL = 8 as byte
-FL_RAII = 16 as byte; FL_DEFER = 32 as byte; FL_FLOW = 15 as byte; FL_RD = 48 as byte; FL_EDGED = 64 as byte
+FL_RAII = 16 as byte; FL_DEFER = 32 as byte; FL_RD = 48 as byte; FL_EDGED = 64 as byte; FL_STORED = 128 as byte
+FL_FLOW = 0x8f as byte; FL_FLOW_WORD = (FL_FLOW as uint)*0x0101010101010101
 CK_RAII = 1; CK_DEFER = 2; CK_IMP = 3; CK_PENDING = 4
 
 struct Storage: vid, mask uint, isolated bool
@@ -26,17 +27,16 @@ struct State:
  pointers Vec<Pointer>
  independent Vec<Storage>
  inv_own Vec<Invalidation>
- param_views uint
- has_param_view, diverged bool
+ param_views,param_roots uint, diverged bool
 
-struct LoopEdges: cleanup_depth uint, brk, cont State, has_brk, has_cont bool
+struct LoopEdges: cleanup_depth uint, brk, cont State, has_brk, has_cont, in_index bool
 
 struct SCtx:
  sm *Sema
  sum *safety_sum.SafetySum
  sp *pool.Pool
  dl drop_live.LiveCtx
- nloc, self_vid, fid, defer_base, skip_ret_vid uint
+ nloc, self_vid, fid, defer_base, skip_ret_vid, idx_base uint
  is_param Vec<byte>
  with_has Vec<byte>
  with_roots Vec<WithRoot>
@@ -78,10 +78,6 @@ state_new(nloc uint) State uses alloc:
  for _i..nloc { f.push(0); lv.push(0) }
  State{flags=f live=lv cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<Invalidation>()}
 
-State.close() uses alloc:
- pointers.close(); independent.close(); flags.close(); live.close(); cpaths.close(); dpaths.close(); borrows.close(); arena.close(); glob_alias.close(); inv_own.close()
-state_close(st *State) uses alloc: st.close()
-
 _copy_pod<T>(dst *Vec<T>, src *Vec<T>) uses alloc:
  dst.clear(); n = src.len
  if n == 0: return
@@ -103,7 +99,7 @@ state_reset_copy(dst *State, src *State) uses alloc:
  if src.arena.len > 0: _copy_pod<BEdge>(&dst.arena, &src.arena) elif dst.arena.len > 0: dst.arena.clear()
  if src.glob_alias.len > 0: _copy_pod<BEdge>(&dst.glob_alias, &src.glob_alias) elif dst.glob_alias.len > 0: dst.glob_alias.clear()
  if src.inv_own.len > 0: _copy_pod<Invalidation>(&dst.inv_own, &src.inv_own) elif dst.inv_own.len > 0: dst.inv_own.clear()
- dst.has_param_view=src.has_param_view; dst.param_views=src.param_views; dst.diverged = src.diverged
+ dst.param_views=src.param_views; dst.param_roots=src.param_roots; dst.diverged = src.diverged
 
 pop_loop(v *Vec<LoopEdges>) LoopEdges: v.swap_remove(v.len-1)
 
@@ -127,12 +123,13 @@ state_set_inv(st *State, lid uint, inv Invalidation, overwrite bool, source_firs
  else: st.inv_own[lid].own=inv.own
  prev!=inv.own
 
-// A join with an unprojected or different incoming field widens to the whole root.
+// Keep a common parameter-row proof when only the vector field differs.
 merge_edge(v *Vec<BEdge>, e BEdge) bool uses alloc:
  for i..v.len:
   if v[i].src!=e.src || v[i].own!=e.own: continue
-  if v[i].field==0 || v[i].field==e.field: return false
-  v[i].field=0
+  f=safety_field.join_slot(v[i].field,e.field)
+  if f==v[i].field: return false
+  v[i].field=f
   return true
  v.push(e)
  true
@@ -148,7 +145,7 @@ state_clear_edges(v *Vec<BEdge>, lid uint):
 _or_flags(dp *byte, sp *byte, n uint) bool uses mem:
  ch = false; i = 0
  while i + 8 <= n:
-  dw = *((dp + i) as *uint); nw = dw | (*((sp + i) as *uint) & 0x0f0f0f0f0f0f0f0f)
+  dw = *((dp + i) as *uint); nw = dw | (*((sp + i) as *uint) & FL_FLOW_WORD)
   if nw != dw { *((dp + i) as *uint) = nw; ch = true }
   i += 8
  while i < n:
@@ -216,7 +213,7 @@ state_bind_ref(st *State, vid uint, is_esc, is_pa bool, o *OwnPair) uses alloc:
  for i..o.a.len: st.arena.push(BEdge{src=vid own=o.a[i]})
 
 state_bind(st *State, vid uint, is_esc, is_pa bool, own OwnPair) uses alloc:
- o = own; state_bind_ref(st, vid, is_esc, is_pa, &o); own_close(&o)
+ state_bind_ref(st, vid, is_esc, is_pa, &own)
 
 state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint) uses alloc:
  if vid >= st.flags.len: return
@@ -331,10 +328,10 @@ saturate_state(sc *SCtx, st *State) uses alloc:
  for i..st.borrows.len: _=state_set_inv(st, st.borrows[i].src, invalidated(st.borrows[i].own), false)
  for i..st.arena.len: _=state_set_inv(st, st.arena[i].src, invalidated(st.arena[i].own), false)
 
-new_sctx() SCtx uses alloc mem:
- trust { SCtx{sm=0 as *Sema sum=0 as *safety_sum.SafetySum sp=0 as *pool.Pool dl=drop_live.live_new() nloc=0 self_vid=NO fid=NO defer_base=0 skip_ret_vid=NO is_param=vec.new<byte>() with_has=vec.new<byte>() with_roots=vec.new<WithRoot>() lid_name=vec.new<str>() seen_owned=vec.new<byte>() cp_strs=vec.new<str>() cp_map=map.str_new() esc_ret=false in_trust=false fn_has_mem=false skip_send=true warn_leaks=false names_built=false has_rd=false loops=vec.new<LoopEdges>() iter_own=vec.new<uint>() idx_own=vec.new<uint>() match_own=vec.new<uint>() cleanups=vec.new<Cleanup>() cl_paths=vec.new<CPath>() cl_vids=vec.new<uint>() ret_snap=RetSnap{has=false fi=0 ln=0 col=0 eid=0 own=own_new() vids=vec.new<uint>()} owned=vec.new<OwnedItem>() seen_e114=map.u64_new() seen_e122=map.u64_new() seen_e123=map.u64_new() seen_e130=map.u64_new() seen_e131=map.u64_new() seen_e132=map.u64_new() seen_e134=map.u64_new() spool=vec.new<State>() al_grps=vec.new<PlaceBorrow>() al_muts=vec.new<PlaceBorrow>() al_reads=vec.new<PlaceKey>() al_arena=vec.new<PlaceKey>() al_paths=vec.new<str>() c_bp=vec.new<uint>() c_ap=vec.new<uint>() c_obs=vec.new<uint>() c_obn=vec.new<uint>() c_oas=vec.new<uint>() c_oan=vec.new<uint>() tmp_u=vec.new<uint>() c_segs=vec.new<str>() tmp_own=own_new() born=vec.new<uint>() lseq=0 cloop=0} }
-
-close_sctx(sc *SCtx) uses alloc: drop_val(sc)
+new_sctx(sm *Sema,sum *safety_sum.SafetySum,sp *pool.Pool) SCtx uses alloc mem:
+ SCtx{=sm sum sp dl=drop_live.live_new() self_vid=NO fid=NO skip_ret_vid=NO skip_send=true
+  cp_map=map.str_new() seen_e114=map.u64_new() seen_e122=map.u64_new() seen_e123=map.u64_new()
+  seen_e130=map.u64_new() seen_e131=map.u64_new() seen_e132=map.u64_new() seen_e134=map.u64_new()}
 
 lname(sc *SCtx, vid uint) str uses alloc:
  if vid != NO && vid == sc.self_vid: return "self"
@@ -359,31 +356,30 @@ emit_e130(sc *SCtx, key, fi, ln, col uint, msg str, mutation SourceLoc) uses all
  if ctx.diags.len>before: ctx.diags[before].mutation=mutation
 emit_e132(sc *SCtx, key, fi, ln, col uint, msg str) uses alloc mem io { if set_has_add(&sc.seen_e132, key) { err_code(sc.sm.ctx, "E132", fi, ln, col, msg) } }
 
-invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint) uses alloc mem io:
- _invalidate_field(sc,st,own,skip,key,fi,ln,col,0)
+invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit bool=false) uses alloc mem io:
+ _invalidate_field(sc,st,own,skip,key,fi,ln,col,0,implicit)
 
-_invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint) uses alloc mem io:
+_invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit bool=false) uses alloc mem io:
  safety_field.forget_storage(st,own)
  if sc.match_own.len > 0 && has_u(&sc.match_own, own):
   emit_e123(sc, key, fi, ln, col, "cannot move or mutate an owning payload through an enum pointer"); return
- if sc.idx_own.len > 0 && has_u(&sc.idx_own, own):
+ if sc.idx_own.len > sc.idx_base && has_u(&sc.idx_own, own, sc.idx_base):
   nm = lname(sc, own); emit_e132(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while indexing it") })
  if sc.iter_own.len > 0 && has_u(&sc.iter_own, own):
   nm = lname(sc, own); emit_e130(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while iterating over it") }, SourceLoc{})
  for i..st.borrows.len:
   e = st.borrows[i]
-  if field!=0 && e.field!=0 && field!=e.field { if e.own==own && own<64 && e.field==safety_field.PARAM_VEC { st.param_views|=1<<own }; continue }
+  if field!=0 && e.field!=0 && safety_field.disjoint(field,e.field) { if e.own==own && own<64 && safety_field.param_vec(e.field) { st.param_views|=1<<own }; continue }
   if e.src != own && e.src != skip && e.own == own && !safety_field.separate_storage(st,skip,e.src,true):
-   _=state_set_inv(st,e.src,invalidated(own,fi,ln,col),true)
+   _=state_set_inv(st,e.src,if implicit: invalidated(own) else: invalidated(own,fi,ln,col),true)
 
-invalidate_arena_owner_skip(st *State, own, skip uint) uses alloc:
+invalidate_arena_owner(st *State, own uint, fi uint=0, ln uint=0, col uint=0, skip uint=NO) uses alloc:
  for i..st.arena.len:
   e = st.arena[i]
-  if e.src != own && e.src != skip && e.own == own: _=state_set_inv(st, e.src, invalidated(own), true)
+  if e.src != own && e.src != skip && e.own == own: _=state_set_inv(st, e.src, invalidated(own,fi,ln,col), true)
 
-invalidate_arena_owner(st *State, own uint) uses alloc: invalidate_arena_owner_skip(st, own, NO)
 invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col uint) uses alloc mem io:
- if st.has_param_view && (expand || (v<st.flags.len && (st.flags[v]&FL_PAL)!=0)): safety_field.invalidate_param_views(st,v)
+ if st.param_roots!=0 && (expand || (v<st.flags.len && (st.flags[v]&(FL_PAL|FL_STORED))!=0)): safety_field.invalidate_param_views(st,v,fi,ln,col)
  if expand && st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
   m = sc.tmp_u.len
   for i..st.borrows.len { if st.borrows[i].src == v: sc.tmp_u.push(st.borrows[i].own) }
@@ -392,28 +388,29 @@ invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col u
  invalidate_owner(sc, st, v, NO, key, fi, ln, col)
 
 invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint) uses alloc mem io:
- if sc.sm.einfo[target].rk==RK_FIELD: safety_pointer.affect_pointers(sc,st,target,key,fi,ln,col,"")
- if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target)
+ if sc.sm.einfo[target].rk==RK_FIELD || safety_pointer.pointer_alias(sc,st,target):
+  safety_pointer.affect_pointers(sc,st,target,key,fi,ln,col,"")
+ if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
  if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0: return
  sm = sc.sm; cur = target; derefed = false; via_idx = false
- field=safety_field.slot(sc,st,target)
+ root,field=safety_field.write_slot(sc,st,target,key)
  if field!=0:
-  _invalidate_field(sc,st,sm.einfo[sm.ctx.exprs[target].a].r1,NO,key,fi,ln,col,field)
+  _invalidate_field(sc,st,root,NO,key,fi,ln,col,field)
   return
  while cur != NO && cur < sm.ctx.exprs.len:
   ei = &sm.einfo[cur]; rk = ei.rk
   if rk == RK_SELF_FIELD || rk == RK_SELF:
-   safety_field.invalidate_param_views(st,NO)
+   safety_field.invalidate_param_views(st,NO,fi,ln,col)
    if sc.self_vid != NO: invalidate_owner(sc, st, sc.self_vid, NO, key, fi, ln, col)
    return
-  if rk == RK_WITH_FIELD { safety_field.invalidate_param_views(st,NO); v = with_vid(sc, ei.r1); invalidate_vid_deep(sc, st, v, derefed, key, fi, ln, col); return }
+  if rk == RK_WITH_FIELD { safety_field.invalidate_param_views(st,NO,fi,ln,col); v = with_vid(sc, ei.r1); invalidate_vid_deep(sc, st, v, derefed, key, fi, ln, col); return }
   ex = &sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT:
    if rk == RK_LOCAL:
     r1=ei.r1; ty=ei.ty; keep=if derefed: safety_field.storage_info(st,r1) else: Storage{}
     invalidate_vid_deep(sc, st, r1, derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty)), key, fi, ln, col)
     if keep.isolated: st.independent.push(keep)
-   elif ex.s!="_": safety_field.invalidate_param_views(st,NO)
+   elif ex.s!="_": safety_field.invalidate_param_views(st,NO,fi,ln,col)
    return
   if k == EK_DEREF { derefed = true; cur = ex.a }
   elif k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { derefed = true }; cur = ex.a }
@@ -425,16 +422,15 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint) uses alloc
   elif k == EK_ADDROF: cur = ex.a
   elif k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { fv = sm.ctx.lfields[eb + i].val; if contains_mut_ptr0(sm, sm.einfo[fv].ty) { invalidate_target(sc, st, fv, key, fi, ln, col) } }; return }
   elif k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { ev = sm.ctx.ids[ea + i]; if contains_mut_ptr0(sm, sm.einfo[ev].ty) { invalidate_target(sc, st, ev, key, fi, ln, col) } }; return }
-  else { safety_field.invalidate_param_views(st,NO); ow = safety_borrow.expr_owners(sc, target, st); for i..ow.b.len { invalidate_owner(sc, st, ow.b[i], NO, key, fi, ln, col) }; own_close(&ow); return }
+  else { safety_field.invalidate_param_views(st,NO,fi,ln,col); ow = safety_borrow.expr_owners(sc, target, st); for i..ow.b.len { invalidate_owner(sc, st, ow.b[i], NO, key, fi, ln, col) }; own_close(&ow); return }
 
-invalidate_target_arena(sc *SCtx, st *State, target uint) uses alloc:
+invalidate_target_arena(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc:
  if st.arena.len == 0: return
  owns = vec.new<uint>(); safety_borrow.collect_place_owners(sc, target, st, &owns)
  ow = safety_borrow.expr_owners(sc, target, st)
  for i..ow.b.len: push_u_uniq(&owns, ow.b[i])
  own_close(&ow)
- for i..owns.len: invalidate_arena_owner(st, owns[i])
- owns.close()
+ for i..owns.len: invalidate_arena_owner(st, owns[i], fi, ln, col)
 
 _tail_globals(sc *SCtx, s, n uint, st *State, out *Vec<uint>) uses alloc:
  if n == 0: return
@@ -476,6 +472,7 @@ bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
  sm = sc.sm; vty = if val != NO && val < sm.einfo.len: sm.einfo[val].ty else: NO
  if vty!=NO && sm.is_ptr(vty) { safety_field.bind_param_alias(sc,st,vid,val); safety_pointer.bind_pointers(sc,st,vid,val) }
  elif vty!=NO && sm.tys[vty].kind==K_STRUCT: safety_pointer.bind_pointers(sc,st,vid,val)
+ if vty!=NO && (st.flags[vid]&FL_PAL)!=0: safety_field.move_retained(sc,st,vid,val)
  if sm.globals.len == 0 || !(vty < sm.ty_flags.len && (sm.ty_flags[vty] & 1) != 0):
   if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)
   return
@@ -483,7 +480,6 @@ bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
  gs = vec.new<uint>(); expr_globals(sc, val, st, &gs)
  if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)
  if gs.len > 0 { for i..gs.len { st.glob_alias.push(BEdge{src=vid own=gs[i]}) }; st.flags[vid] = st.flags[vid] | FL_EDGED }
- gs.close()
 
 local_root_vid(sm *Sema, id uint) uint:
  cur = id

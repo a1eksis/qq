@@ -5,17 +5,10 @@
 
 import std/crypto
 
-const KEY_BYTES = 32
-const NONCE_BYTES = 12
-const XNONCE_BYTES = 24
-const TAG_BYTES = 16
+const KEY_BYTES = 32; const NONCE_BYTES = 12; const XNONCE_BYTES = 24; const TAG_BYTES = 16
+const _C0 word = 0x61707865; const _C1 word = 0x3320646e; const _C2 word = 0x79622d32; const _C3 word = 0x6b206574
 
-const _C0 word = 0x61707865
-const _C1 word = 0x3320646e
-const _C2 word = 0x79622d32
-const _C3 word = 0x6b206574
-
-_u32_le(s []byte,o uint) word:
+_u32_le(s str,o uint) word:
  if o+4>s.len: return 0
  b=s[o..o+4]
  if b.len<4: return 0
@@ -27,7 +20,7 @@ _put32_le(out []byte,o uint,v word):
  if b.len<4: return
  b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte
 
-_u64_le(s []byte,o uint) uint:
+_u64_le(s str,o uint) uint:
  if o+8>s.len: return 0
  b=s[o..o+8]
  if b.len<8: return 0
@@ -40,7 +33,7 @@ _put64_le(out []byte,o,v uint):
  b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte
  b[4]=(v>>32) as byte; b[5]=(v>>40) as byte; b[6]=(v>>48) as byte; b[7]=(v>>56) as byte
 
-_xor16(sb []byte,db []byte,o uint,v0,v1,v2,v3 word):
+_xor16(sb str,db []byte,o uint,v0,v1,v2,v3 word):
  if o+16>sb.len||o+16>db.len: return
  s=sb[o..o+16]; d=db[o..o+16]
  if s.len<16||d.len<16: return
@@ -81,7 +74,7 @@ _chacha20_rounds(st *word[16]):
  (*st)[8]=x8; (*st)[9]=x9; (*st)[10]=x10; (*st)[11]=x11
  (*st)[12]=x12; (*st)[13]=x13; (*st)[14]=x14; (*st)[15]=x15
 
-_chacha20_init(init *word[16],key []byte,nonce []byte,counter word):
+_chacha20_init(init *word[16],key,nonce str,counter word):
  (*init)[0]=_C0; (*init)[1]=_C1; (*init)[2]=_C2; (*init)[3]=_C3
  for k..8: (*init)[4+k]=_u32_le(key,k<<2)
  (*init)[12]=counter
@@ -91,7 +84,7 @@ _chacha20_init(init *word[16],key []byte,nonce []byte,counter word):
 struct _Poly:
  r0,r1,r1s,s0,s1,h0,h1,h2 uint
 
-_poly_init(key32 []byte) _Poly:
+_poly_init(key32 str) _Poly:
  r0=_u64_le(key32,0)&0x0fff_fffc_0fff_ffff
  r1=_u64_le(key32,8)&0x0fff_fffc_0fff_fffc
  _Poly{r0=r0 r1=r1 r1s=r1+(r1>>2) s0=_u64_le(key32,16) s1=_u64_le(key32,24)}
@@ -112,7 +105,7 @@ _poly_step(st *_Poly,m0,m1,hib uint):
  st.h0=h0; st.h1=h1; st.h2=h2
 
 // Register-resident inner loop over full 16-byte blocks (0 bounds checks, fused 64-bit LE loads).
-_poly_blocks(st *_Poly,data []byte) uint:
+_poly_blocks(st *_Poly,data str) uint:
  h0=st.h0; h1=st.h1; h2=st.h2
  r0=st.r0; r1=st.r1; r1s=st.r1s
  i=0; n=data.len
@@ -135,13 +128,13 @@ _poly_blocks(st *_Poly,data []byte) uint:
  st.h0=h0; st.h1=h1; st.h2=h2
  i
 
-_poly_pad16(st *_Poly,data []byte):
+_poly_pad16(st *_Poly,data str):
  off=_poly_blocks(st,data)
  rem=data.len-off
  if rem>0:
   tmp byte[16]
   for j..rem: tmp[j]=data[off+j]
-  _poly_step(st,_u64_le(tmp[..],0),_u64_le(tmp[..],8),1)
+  _poly_step(st,_u64_le(tmp[..] as str,0),_u64_le(tmp[..] as str,8),1)
 
 _poly_finish(st *_Poly,tag []byte):
  h0=st.h0; h1=st.h1; h2=st.h2
@@ -158,7 +151,7 @@ _poly_finish(st *_Poly,tag []byte):
 
 // 4-way interleaved 256B ChaCha20 XOR (auto-vectorizes to 128-bit NEON on C11 -O3,
 // optionally feeds each L1-hot 256B ciphertext chunk directly to Poly1305 in `seal`).
-_chacha20_xor_4x(key []byte,nonce []byte,counter word,src []byte,dst []byte,do_poly bool,st *_Poly) uint:
+_chacha20_xor_4x(key,nonce str,counter word,src str,dst []byte,do_poly bool,st *_Poly) uint:
  k0=_u32_le(key,0); k1=_u32_le(key,4); k2=_u32_le(key,8); k3=_u32_le(key,12)
  k4=_u32_le(key,16); k5=_u32_le(key,20); k6=_u32_le(key,24); k7=_u32_le(key,28)
  n0=_u32_le(nonce,0); n1=_u32_le(nonce,4); n2=_u32_le(nonce,8)
@@ -217,11 +210,11 @@ _chacha20_xor_4x(key []byte,nonce []byte,counter word,src []byte,dst []byte,do_p
   _xor16(sb,db,160,x8[2],x9[2],x10[2],x11[2]); _xor16(sb,db,176,x12[2],x13[2],x14[2],x15[2])
   _xor16(sb,db,192,x0[3],x1[3],x2[3],x3[3]); _xor16(sb,db,208,x4[3],x5[3],x6[3],x7[3])
   _xor16(sb,db,224,x8[3],x9[3],x10[3],x11[3]); _xor16(sb,db,240,x12[3],x13[3],x14[3],x15[3])
-  if do_poly: _=_poly_blocks(st,db)
+  if do_poly: _=_poly_blocks(st,db as str)
   ctr+=4; i+=256
  i
 
-_chacha20_xor_tail(key []byte,nonce []byte,counter word,src []byte,dst []byte):
+_chacha20_xor_tail(key,nonce str,counter word,src str,dst []byte):
  init word[16]; blk word[16]
  _chacha20_init(&init,key,nonce,counter)
  i=0; n=src.len
@@ -243,18 +236,21 @@ _chacha20_xor_tail(key []byte,nonce []byte,counter word,src []byte,dst []byte):
   rem=n-i
   for j..rem: dst[i+j]=src[i+j]^ks[j]
 
-/// RFC 8439 §2.4 ChaCha20 stream cipher XOR (`dst = src ^ keystream`).
-chacha20_xor(key []byte,nonce []byte,counter word,src []byte,dst []byte)!badlen:
+/// RFC 8439 §2.4 ChaCha20 stream cipher XOR with read-only `str` inputs (`dst = src ^ keystream`).
+chacha20_xor_str(key,nonce str,counter word,src str,dst []byte)!badlen:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||src.len!=dst.len: fail badlen
  dummy=_Poly{}
  off=_chacha20_xor_4x(key,nonce,counter,src,dst,false,&dummy)
  if off<src.len: _chacha20_xor_tail(key,nonce,counter+((off>>6) as word),src[off..],dst[off..])
 
+/// RFC 8439 §2.4 ChaCha20 stream cipher XOR (`dst = src ^ keystream`).
+chacha20_xor(key []byte,nonce []byte,counter word,src []byte,dst []byte)!badlen: chacha20_xor_str(key as str,nonce as str,counter,src as str,dst)?
+
 /// RFC 8439 §2.4 ChaCha20 stream cipher XOR in place (`buf ^= keystream`).
 chacha20_xor_inplace(key []byte,nonce []byte,counter word,buf []byte)!badlen:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES: fail badlen
  init word[16]; blk word[16]
- _chacha20_init(&init,key,nonce,counter)
+ _chacha20_init(&init,key as str,nonce as str,counter)
  i=0; n=buf.len
  while n-i>=64:
   db=buf[i..i+64]
@@ -279,93 +275,108 @@ hchacha20(key []byte,nonce16 []byte,out []byte)!badlen:
  if key.len!=KEY_BYTES||nonce16.len!=16||out.len!=KEY_BYTES: fail badlen
  st word[16]
  st[0]=_C0; st[1]=_C1; st[2]=_C2; st[3]=_C3
- for k..8: st[4+k]=_u32_le(key,k<<2)
- for k..4: st[12+k]=_u32_le(nonce16,k<<2)
+ ks=key as str; ns=nonce16 as str
+ for k..8: st[4+k]=_u32_le(ks,k<<2)
+ for k..4: st[12+k]=_u32_le(ns,k<<2)
  _chacha20_rounds(&st)
  for k..4 { _put32_le(out,k<<2,st[k]); _put32_le(out,(4+k)<<2,st[12+k]) }
 
 /// RFC 8439 §2.5 Poly1305 one-time authenticator (`key32` = 32 B, `tag` = 16 B).
 poly1305_mac(key32 []byte,msg []byte,tag []byte)!badlen:
  if key32.len!=KEY_BYTES||tag.len!=TAG_BYTES: fail badlen
- st=_poly_init(key32)
- off=_poly_blocks(&st,msg)
+ st=_poly_init(key32 as str)
+ off=_poly_blocks(&st,msg as str)
  rem=msg.len-off
  if rem>0:
   tmp byte[16]
   for j..rem: tmp[j]=msg[off+j]
   tmp[rem]=1
-  _poly_step(&st,_u64_le(tmp[..],0),_u64_le(tmp[..],8),0)
+  _poly_step(&st,_u64_le(tmp[..] as str,0),_u64_le(tmp[..] as str,8),0)
  _poly_finish(&st,tag)
 
-_aead_otk(key []byte,nonce []byte) _Poly:
+_aead_otk(key,nonce str) _Poly:
  init word[16]; blk word[16]; otk byte[32]
  _chacha20_init(&init,key,nonce,0)
  for j..16: blk[j]=init[j]
  _chacha20_rounds(&blk)
  for j..8: _put32_le(otk[..],j<<2,blk[j]+init[j])
- _poly_init(otk[..])
+ _poly_init(otk[..] as str)
 
-_aead_tag(key []byte,nonce []byte,aad []byte,ct []byte,tag []byte):
- st=_aead_otk(key,nonce)
- _poly_pad16(&st,aad)
- _poly_pad16(&st,ct)
- _poly_step(&st,aad.len,ct.len,1)
- _poly_finish(&st,tag)
+_aead_tag(key,nonce,aad,ct str,tag []byte):
+ st=_aead_otk(key,nonce); _poly_pad16(&st,aad); _poly_pad16(&st,ct)
+ _poly_step(&st,aad.len,ct.len,1); _poly_finish(&st,tag)
 
+/// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption of `pt0 || pt1` (read-only `str` inputs, zero-copy 4x SIMD).
+seal_parts(key,nonce,aad,pt0,pt1 str,ct []byte,tag []byte)!badlen:
+ if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||pt0.len>ct.len||pt1.len!=ct.len-pt0.len||tag.len!=TAG_BYTES: fail badlen
+ st=_aead_otk(key,nonce); _poly_pad16(&st,aad)
+ poly_off=_chacha20_xor_4x(key,nonce,1,pt0,ct[..pt0.len],true,&st)
+ off=poly_off; rem0=pt0.len-off
+ if rem0+pt1.len>0:
+  ctr=1+((off>>6) as word)
+  if rem0+pt1.len<=256:
+   rb byte[256]
+   for i..rem0 { rb[i]=pt0[off+i] }; for i..pt1.len { rb[rem0+i]=pt1[i] }
+   _chacha20_xor_tail(key,nonce,ctr,rb[..rem0+pt1.len] as str,ct[off..])
+  else:
+   full0=rem0&(~63)
+   if full0>0 { _chacha20_xor_tail(key,nonce,ctr,pt0[off..off+full0],ct[off..off+full0]); off+=full0; ctr+=(full0>>6) as word; rem0-=full0 }
+   p1=0
+   if rem0>0:
+    blk byte[64]; take=64-rem0; if take>pt1.len: take=pt1.len
+    for i..rem0 { blk[i]=pt0[off+i] }; for i..take { blk[rem0+i]=pt1[i] }
+    _chacha20_xor_tail(key,nonce,ctr,blk[..rem0+take] as str,ct[off..off+rem0+take])
+    off+=rem0+take; p1=take; ctr+=1
+   if p1<pt1.len:
+    off1=_chacha20_xor_4x(key,nonce,ctr,pt1[p1..],ct[off..],false,&st)
+    if off1<pt1.len-p1: _chacha20_xor_tail(key,nonce,ctr+((off1>>6) as word),pt1[p1+off1..],ct[off+off1..])
+  _poly_pad16(&st,ct[poly_off..] as str)
+ _poly_step(&st,aad.len,ct.len,1); _poly_finish(&st,tag)
+
+/// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption with read-only `str` inputs (no `E132` on sub-slices).
+seal_str(key,nonce,aad,pt str,ct []byte,tag []byte)!badlen: seal_parts(key,nonce,aad,pt,"",ct,tag)?
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption (L1-fused 256B ChaCha20 + Poly1305).
-seal(key []byte,nonce []byte,aad []byte,pt []byte,ct []byte,tag []byte)!badlen:
- if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||pt.len!=ct.len||tag.len!=TAG_BYTES: fail badlen
- st=_aead_otk(key,nonce)
- _poly_pad16(&st,aad)
- off=_chacha20_xor_4x(key,nonce,1,pt,ct,true,&st)
- if off<pt.len:
-  _chacha20_xor_tail(key,nonce,1+((off>>6) as word),pt[off..],ct[off..])
-  _poly_pad16(&st,ct[off..])
- _poly_step(&st,aad.len,ct.len,1)
- _poly_finish(&st,tag)
+seal(key []byte,nonce []byte,aad []byte,pt []byte,ct []byte,tag []byte)!badlen: seal_parts(key as str,nonce as str,aad as str,pt as str,"",ct,tag)?
+
+/// Constant-time RFC 8439 §2.8 Poly1305 tag verification (read-only `str` inputs, zero decryption).
+verify_tag_str(key,nonce,aad,ct,tag str)!badlen|badtag:
+ if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES: fail badlen
+ calc byte[16]; _aead_tag(key,nonce,aad,ct,calc[..])
+ if !crypto.ct_eq_str(calc[..] as str,tag): fail badtag
+
+/// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD decryption with read-only `str` inputs (no `E132` on sub-slices).
+open_str(key,nonce,aad,ct,tag str,pt []byte)!badlen|badtag:
+ if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||ct.len!=pt.len||tag.len!=TAG_BYTES: fail badlen
+ ok=true; verify_tag_str(key,nonce,aad,ct,tag) catch { badlen: fail badlen badtag: ok=false }
+ if !ok { for i..pt.len { pt[i]=0 }; fail badtag }
+ chacha20_xor_str(key,nonce,1,ct,pt)?
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD decryption with constant-time tag check (`crypto.ct_eq`).
-/// Verifies tag before decrypting; on `badtag`, zeroes `pt` completely.
-open(key []byte,nonce []byte,aad []byte,ct []byte,tag []byte,pt []byte)!badlen|badtag:
- if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||ct.len!=pt.len||tag.len!=TAG_BYTES: fail badlen
- calc byte[16]
- _aead_tag(key,nonce,aad,ct,calc[..])
- if !crypto.ct_eq_str(calc[..] as str,tag as str):
-  for i..pt.len: pt[i]=0
-  fail badtag
- chacha20_xor(key,nonce,1,ct,pt)?
+open(key []byte,nonce []byte,aad []byte,ct []byte,tag []byte,pt []byte)!badlen|badtag: open_str(key as str,nonce as str,aad as str,ct as str,tag as str,pt)?
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD in-place encryption.
 seal_inplace(key []byte,nonce []byte,aad []byte,buf []byte,tag []byte)!badlen:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES: fail badlen
- chacha20_xor_inplace(key,nonce,1,buf)?
- _aead_tag(key,nonce,aad,buf,tag)
+ chacha20_xor_inplace(key,nonce,1,buf)?; _aead_tag(key as str,nonce as str,aad as str,buf as str,tag)
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD in-place decryption (wipes `buf` on `badtag`).
 open_inplace(key []byte,nonce []byte,aad []byte,buf []byte,tag []byte)!badlen|badtag:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES: fail badlen
- calc byte[16]
- _aead_tag(key,nonce,aad,buf,calc[..])
- if !crypto.ct_eq_str(calc[..] as str,tag as str):
-  for i..buf.len: buf[i]=0
-  fail badtag
+ ok=true; verify_tag_str(key as str,nonce as str,aad as str,buf as str,tag as str) catch { badlen: fail badlen badtag: ok=false }
+ if !ok { for i..buf.len { buf[i]=0 }; fail badtag }
  chacha20_xor_inplace(key,nonce,1,buf)?
 
 /// `draft-irtf-cfrg-xchacha` §2.3 XChaCha20-Poly1305 AEAD encryption (24-byte nonce).
 xseal(key []byte,nonce24 []byte,aad []byte,pt []byte,ct []byte,tag []byte)!badlen:
  if key.len!=KEY_BYTES||nonce24.len!=XNONCE_BYTES||pt.len!=ct.len||tag.len!=TAG_BYTES: fail badlen
- sub byte[32]; sn byte[12]
- hchacha20(key,nonce24[..16],sub[..])?
- for i..8: sn[4+i]=nonce24[16+i]
- seal(sub[..],sn[..],aad,pt,ct,tag)?
+ sub byte[32]; sn byte[12]; hchacha20(key,nonce24[..16],sub[..])?
+ for i..8 { sn[4+i]=nonce24[16+i] }; seal(sub[..],sn[..],aad,pt,ct,tag)?
 
 /// `draft-irtf-cfrg-xchacha` §2.3 XChaCha20-Poly1305 AEAD decryption (24-byte nonce).
 xopen(key []byte,nonce24 []byte,aad []byte,ct []byte,tag []byte,pt []byte)!badlen|badtag:
  if key.len!=KEY_BYTES||nonce24.len!=XNONCE_BYTES||ct.len!=pt.len||tag.len!=TAG_BYTES: fail badlen
- sub byte[32]; sn byte[12]
- hchacha20(key,nonce24[..16],sub[..])?
- for i..8: sn[4+i]=nonce24[16+i]
- open(sub[..],sn[..],aad,ct,tag,pt)?
+ sub byte[32]; sn byte[12]; hchacha20(key,nonce24[..16],sub[..])?
+ for i..8 { sn[4+i]=nonce24[16+i] }; open(sub[..],sn[..],aad,ct,tag,pt)?
 
 _from_hex(hx str,out []byte):
  for i..out.len:
@@ -470,3 +481,11 @@ test "aead RFC 8439 §2.8.2, Appendix A.5, and XChaCha20-Poly1305 vectors":
  for i..114: assert(dec[i]==pt[i])
  got_bl=false; seal(k[..31],n[..],aad[..],pt[..],ct[..],tag[..]) catch { badlen: got_bl=true }; assert(got_bl)
  got_bl=false; xopen(k[..],xn[..23],aad[..],ct[..],tag[..],dec[..]) catch { badlen: got_bl=true badtag: {} }; assert(got_bl)
+ // Read-only `str` sub-slice ergonomics (zero E132) + `seal_parts` across small & >256B splits.
+ km byte[56]; for i..32 { km[i]=k5[i] }; for i..12 { km[32+i]=n5[i] }; for i..12 { km[44+i]=a5[i] }
+ sp_c byte[330]; sp_t byte[16]; sp_d byte[330]
+ for split in [0,1,63,64,65,255,256,329,330]:
+  seal_parts(km[..32] as str,km[32..44] as str,km[44..56] as str,m330[..split] as str,m330[split..] as str,sp_c[..],sp_t[..]) catch { _: trap() }
+  for i..330 { assert(sp_c[i]==c330[i]) }; for i..16 { assert(sp_t[i]==t5[i]) }
+  open_str(km[..32] as str,km[32..44] as str,km[44..56] as str,sp_c[..] as str,sp_t[..] as str,sp_d[..]) catch { _: trap() }
+  for i..330 { assert(sp_d[i]==m330[i]) }

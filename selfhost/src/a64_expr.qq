@@ -23,8 +23,8 @@ emit_addr(g *AGen, eid uint) uses alloc mem:
   if ei.r3 != 0: ld64_fp(g, 0, lo) else: fp_addr(g, 0, lo)
   g.a.add_sub_const(0, 0, off, 16, false); return
  if ex.kind == EK_DEREF { emit_val(g, ex.a, 0); return }
- if ex.kind == EK_FIELD && ei.rk == RK_FIELD && a64_opt4.try_emit_field_addr(g, eid): return
- if ex.kind == EK_FIELD && ei.rk == RK_FIELD:
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && !drop_temp.field_needs_copy(g.sm, ei.ty, ex.a):
+  if a64_opt4.try_emit_field_addr(g, eid): return
   off = g.sm.sfields[g.sm.structs[ei.r1].f_s + ei.r2].off
   if ei.r3 != 0: emit_val(g, ex.a, 0)
   elif is_addr(g, ex.a): emit_addr(g, ex.a)
@@ -108,13 +108,12 @@ _load_lval(g *AGen, eid, ty, dst uint):
  elif dst != 0 { a64_opt4.emit_copy_fp_dst(g, dst, 0, g.sm.ty_size(ty)) }
 
 emit_val(g *AGen, eid, dst uint) uses alloc mem:
- _emit_val(g, eid, dst)
- if g.sm.drops.pend_map.len > 0: drop_temp.a64_push_pending(g, eid, dst)
-
+ act = drop_plan.temp_action(g.sm, eid)
+ d = if (act & drop_plan.TEMP_INDEX) != 0: alloc_tmp_ty(g, g.sm.einfo[eid].ty) else: dst
+ _emit_val(g, eid, d)
+ if act != drop_plan.TEMP_NO_SKIP: drop_temp.a64_push_pending(g, eid, d, act)
 _emit_val(g *AGen, eid, dst uint) uses alloc mem:
- ex = g.sm.ctx.exprs[eid]
- ei = g.sm.einfo[eid]
- k = ex.kind
+ ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; k = ex.kind
  if ei.rk == RK_CONST { cv = a64_chk.norm_const(ei.r1, g.sm.tys[ei.ty]); hr = if cv > 0xffff: a64_reg.find_hoisted(g, cv) else: 0; if hr != 0: g.a.mov_reg(0, hr) else: g.a.mov_imm64(0, cv); return }
  if ei.rk == RK_FNVAL:
   i = g.a.reserve_pair(); g.a.add_fix(a64_asm.FX_FNADDR, i, ei.r1, 0, false); return
@@ -188,10 +187,12 @@ _emit_val(g *AGen, eid, dst uint) uses alloc mem:
    elif g.sm.ctx.exprs[ex.a].kind == EK_IDENT && g.sm.einfo[ex.a].rk == RK_LOCAL && is_sp_param(g, g.sm.einfo[ex.a].r1): ld_loc(g, 0, g.sp_ptr[g.sm.einfo[ex.a].r1], T_U64)
    elif !a64_opt4.try_load_field_to(g, eid, 0, T_U64) { emit_val(g, ex.a, 0); g.a.ldr_uoff(0, 0, 8, 0) }
    return
-  _load_lval(g, eid, ei.ty, dst); return
+  cf = drop_plan.pending_cf(g.sm, ex.a); if cf == NO { _load_lval(g, eid, ei.ty, dst); return }
+  owner = alloc_tmp_ty(g, g.sm.einfo[ex.a].ty)
+  _emit_val(g, ex.a, owner); drop_temp.a64_field(g, owner, ei, cf, dst); return
  if k == EK_INDEX:
-  if !ex.flag { _load_lval(g, eid, ei.ty, dst); return }
-  _emit_chk_idx(g, ex, ei.ty, dst); return
+  cb = g.clean.len; if !ex.flag: _load_lval(g, eid, ei.ty, dst) else: _emit_chk_idx(g, ex, ei.ty, dst)
+  if g.clean.len > cb { drop_temp.a64_index(g, cb) }; return
  if k == EK_SLICE { a64_chk.emit_slice(g, ex, ei.ty, dst); return }
  if k == EK_CALL { a64_call.emit_call(g, eid, ex, dst); return }
  if k == EK_STRUCT:
@@ -322,7 +323,7 @@ emit_bin_op(g *AGen, op, ty uint) uses alloc:
 
 _emit_bin(g *AGen, eid uint, ex Expr, ty uint):
  op = ex.a
- if op == BO_LAND || op == BO_LOR:
+ if op == BO_LAND || op == BO_LOR || (is_cmp(op) && g.sm.is_opt(g.sm.einfo[ex.b].ty)):
   b0 = g.brs.len; a64_opt2.emit_br_list(g, eid, false)
   g.a.movz(0, 1, 0); j_e = g.a.reserve()
   a64_opt.patch_br_list_here(g, b0); g.a.movz(0, 0, 0); g.a.patch_b_here(j_e); return

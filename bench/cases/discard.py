@@ -147,13 +147,51 @@ main() uses alloc mem:
     _check("discard_use", "f() uses mem:\n use x=Leaf{1}\n _=x\n", "err:E123"),
     _check("discard_deferred", "f() uses mem:\n x=Leaf{1}\n defer x.close()\n _=x\n", "err:E123"),
     _check("discard_invalid", "struct Bad: n uint\nBad.close() uint: n\nf(): _=Bad{1}\n", "err:E116"),
-    Case("m3b_discard_projection", "temporal", "check", "warn:E131",
-         _TRACE + "make() Leaf: Leaf{2}\nf() uses mem: _=make().n\n",
-         check_flags=("--warn-leaks",), selfhost_strict=True),
+    _trials("scalar", [
+        ("record(maybe(ok)?.n+3)", 814),
+        ("n=fresh().n\n record(n+3)", 1414),
+        ("_=Leaf{2}.n", 22),
+        ("defer record(5)\n _=fresh().n\n record(3)", 135135),
+        ("send(Leaf{2},fresh().n+gate(ok)?)", 13281362),
+        ("send(Leaf{2},gate(ok)?+fresh().n)", 3283162),
+        ("x=Leaf{2}\n if ok: _=fresh().n\n record(x.n)", 22122),
+        ("if Wrap{Leaf{2},ok}.ready: record(4)", 224),
+    ], "struct Wrap: item Leaf, ready bool\n", group="projection"),
+    _run("projection_copy", """struct Handle<T>: item T, n uint
+Handle<T>.close() uses mem { record(n); n=9 }
+make(n uint) Handle<uint>: Handle<uint>{0,n}
+mark(n uint) uint uses mem { record(7); n }
+read() uint uses mem: make(3).n
+main() uses mem:
+ n=make(mark(2)).n
+ assert(n==2 && trace==72)
+ assert(read()==3 && trace==723 && count==3)
+"""),
+    _run("projection_borrow", """read(x *Leaf) Leaf: trust { load(x) }
+Leaf.peek() uint: n
+f() uses mem:
+ x=Leaf{3}
+ assert(load(&x).n==3&&read(&x).n==3&&x.peek()==3&&count==0)
+main() uses mem:
+ f()
+ assert(trace==3&&count==1)
+"""),
+    _check("projection_effect", "make() Leaf: Leaf{1}\nf() uint: make().n\n", "err:E105"),
+    _check("projection_invalid", "struct Bad: n uint\nBad.close() uint: n\nf(): _=Bad{1}.n\n", "err:E116"),
+    *[
+        Case("m3b_" + label, "temporal", "check", "warn:E131",
+             _TRACE + code + "\n", check_flags=("--warn-leaks",), selfhost_strict=True)
+        for label, code in (
+            ("discard_projection", 'struct View: x Leaf, text str\nmake() View: View{Leaf{2},"v"}\nf() uses mem: _=make().text'),
+            ("projection_owner", "struct Pair: x,y Leaf\nf() void uses mem: Pair{Leaf{1},Leaf{2}}.x"),
+            ("projection_set", "make() Leaf: Leaf{2}\nf(): make().n=3"),
+            ("projection_global", "make() Leaf: Leaf{2}\nmut n=make().n"),
+        )
+    ],
     *[
         Case("m3b_discard_" + label, "temporal", "check", "pass",
              _TRACE + "make() Leaf: Leaf{2}\nf() uses mem:\n " + body + "\n",
              check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True)
-        for label, body in (("literal", "_=Leaf{1}"), ("call", "make(); record(1)"))
+        for label, body in (("literal", "_=Leaf{1}"), ("call", "make(); record(1)"), ("scalar", "_=make().n"))
     ],
 ]

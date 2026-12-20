@@ -73,6 +73,7 @@ impl Checker<'_> {
                 seen.clear();
                 let is_ref = is_escape_ty(&self.types, *pt, &mut seen) || sum.is_owning_ty(&self.types, *pt);
                 sc.params.insert(pv, is_ref);
+                if is_ref && self.vec_has_mut_ptr(*pt) { st.retained.insert(pv); }
                 self.track_local(&mut sc, &mut st, &sum, Binding::Param(self.fns[fi].id, pi), pv, *pt, sig_span, true);
                 if is_ref { self.track_enum_param(&sum, &mut st, pv, *pt); }
                 if matches!(self.types.struct_id_of(*pt), Some((_, true))) { st.seed_pointer_param(pv); }
@@ -227,10 +228,10 @@ impl Checker<'_> {
             Stmt::Unpack { names, value } => self.safety_unpack(arena, sid, names, *value, span, sum, sc, st, fe),
             Stmt::Assign { target, op, value } => self.safety_assign(arena, sid, *target, *op, *value, span, sum, sc, st, fe),
             Stmt::IncDec { target, .. } => {
-                self.safety_expr(arena, *target, sum, sc, st, Dest::Read);
+                self.safety_expr(arena, *target, sum, sc, st, Dest::Place);
                 self.arm_write(arena, *target, sid, sc, st);
                 self.invalidate_target(arena, sum, sc, st, *target, target.0 | (1 << 30), span);
-                if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, *target) || self.ty_has_ar_expr(&sum.has_ar, *target)) { self.invalidate_target_arena(arena, sum, sc, st, *target); }
+                if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, *target) || self.ty_has_ar_expr(&sum.has_ar, *target)) { self.invalidate_target_arena(arena, sum, sc, st, *target, span); }
             }
             Stmt::With(target) => {
                 let is_p = self.escape_store_target(arena, *target, sum, sc, st, true).is_some();
@@ -242,11 +243,10 @@ impl Checker<'_> {
                 }
             }
             Stmt::Return(val) => {
-                let snap = val.and_then(|v| { self.safety_expr(arena, v, sum, sc, st, Dest::Return); self.capture_ret_snap(arena, v, sum, sc, st) });
-                self.run_cleanups_checking_ret(arena, 0, snap.as_ref(), sum, sc, st, fe);
+                self.function_exit(arena, *val, sum, sc, st, fe);
                 st.diverged = true;
             }
-            Stmt::Fail(_) => { self.run_cleanups_to(arena, 0, sum, sc, st, fe); st.diverged = true; }
+            Stmt::Fail(_) => { self.function_exit(arena, None, sum, sc, st, fe); st.diverged = true; }
             Stmt::Break => { self.loop_jump(arena, true, sum, sc, st, fe); st.diverged = true; }
             Stmt::Continue => { self.loop_jump(arena, false, sum, sc, st, fe); st.diverged = true; }
             Stmt::Guard { cond, action } => {
@@ -254,10 +254,9 @@ impl Checker<'_> {
                 match action {
                     GuardAction::Return(v) => {
                         let mut gs = st.clone();
-                        let snap = v.and_then(|e| { self.safety_expr(arena, e, sum, sc, &mut gs, Dest::Return); self.capture_ret_snap(arena, e, sum, sc, &gs) });
-                        self.run_cleanups_checking_ret(arena, 0, snap.as_ref(), sum, sc, &mut gs, fe);
+                        self.function_exit(arena, *v, sum, sc, &mut gs, fe);
                     }
-                    GuardAction::Fail(_) => { let mut gs = st.clone(); self.run_cleanups_to(arena, 0, sum, sc, &mut gs, fe); }
+                    GuardAction::Fail(_) => { let mut gs = st.clone(); self.function_exit(arena, None, sum, sc, &mut gs, fe); }
                     GuardAction::Break | GuardAction::Continue => { let mut gs = st.clone(); self.loop_jump(arena, matches!(action, GuardAction::Break), sum, sc, &mut gs, fe); }
                 }
             }
@@ -350,15 +349,18 @@ impl Checker<'_> {
             {
                 self.safety_expr(arena, *base, sum, sc, st, Dest::Read);
             } else {
-                self.safety_expr(arena, target, sum, sc, st, Dest::Read);
+                self.safety_expr(arena, target, sum, sc, st, Dest::Place);
             }
         }
         self.arm_write(arena, target, sid, sc, st);
         self.invalidate_target(arena, sum, sc, st, target, target.0 | (1 << 30), span);
-        if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target); }
+        if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
         if op == AssignOp::Set && let Some((v, p)) = self.extract_var_path(arena, target, sc) { st.revive_path(v, &p); }
         if op == AssignOp::Set {
-            if let Some(root) = self.local_root_vid(arena, target, sc) { st.add_owners(root, &own); }
+            if let Some(root) = self.local_root_vid(arena, target, sc) {
+                st.add_owners(root, &own);
+                if pa { self.retain_vec_param(arena, target, root, value, sum, sc, st); }
+            }
             self.write_pointer(arena, target, value, sum, sc, st);
         }
         if val_esc {
@@ -472,7 +474,7 @@ impl Checker<'_> {
             }
             if let Some(f) = lp.filter { self.safety_expr(arena, f, sum, sc, &mut ls, Dest::Read); }
             for &iv in lp.invs { self.safety_expr(arena, iv, sum, sc, &mut ls, Dest::Read); }
-            sc.loops.push(LoopEdges { cleanup_depth: sc.cleanups.len(), ..Default::default() });
+            sc.loops.push(LoopEdges { cleanup_depth: sc.cleanups.len(), in_index: !sc.index_roots.is_empty(), ..Default::default() });
             let mut lfe = *fe;
             self.safety_block(arena, lp.body, sum, sc, &mut ls, Dest::Statement, if iter == 0 { fe } else { &mut lfe });
             let mut edges = sc.loops.pop().unwrap();

@@ -199,7 +199,9 @@ fn implicit_cleanup_effects_follow_moves_and_aliases() {
     let warnings = |src: &str| check_src_json(src, CheckOpts { warn_leaks: true, ..Default::default() });
     assert!(warnings(&discard).is_empty());
     let projected = discard.replace("_=Leaf{2}", "_=Leaf{2}.n");
-    assert_eq!(warnings(&projected).matches("E131").count(), 1);
+    assert!(warnings(&projected).is_empty());
+    let view = format!("{LEAF}{}", "struct View: l Leaf, text str\nf() uses mem: _=View{Leaf{2},\"v\"}.text\n");
+    assert_eq!(warnings(&view).matches("E131").count(), 1);
 }
 
 #[test]

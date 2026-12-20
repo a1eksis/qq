@@ -47,7 +47,7 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked bool) A
  wcap = sm.ctx.stmts.len * 12; if wcap < 4096: wcap = 4096
  rcap = if sm.ctx.stmts.len > 4096: sm.ctx.stmts.len else: 4096
  nt = sm.tys.len; tsz = vec.with_cap<uint>(nt); tsc = vec.with_cap<byte>(nt)
- for ti..nt { tsz.push(sm.ty_size(ti)); tsc.push(((if is_scalar(sm, ti): 1 else: 0) | (if is_reg_opt(sm, ti): 2 else: 0)) as byte) }
+ for ti..nt { sz = sm.ty_size(ti); sc = is_scalar(sm, ti); tsz.push(sz); tsc.push(((if sc: 1 else: 0) | (if is_reg_opt(sm, ti): 2 else: 0) | (if !sc && sz > 128: 4 else: 0)) as byte) }
  pb = vec.with_cap<byte>(256); for _i..256: pb.push(0 as byte)
  g = AGen{
   sm=sm a=asm_with_cap(wcap) ro=str.buf_with_cap(rcap) ro_map=map.str_new()
@@ -78,14 +78,20 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked bool) A
  if !is_raw { g.hwc_off = pool.align_u(goff, 8); goff = g.hwc_off + 8 }
  g.glob_sz = goff; consts.intern_const_arrs(sm, &r.ca_live, &g.ro, &g.ca_off)
  init_fix = if is_raw: emit_raw_entry(&g.a, entry) else: NO
- for fid..sm.fns.len:
-  if g.trap_brs.len > 0 && g.a.pos() - (g.trap_brs[0] >> 16) > 190000: a64_chk.flush_trap_stubs(&g)
+ raw_hdr = g.a.words.len; raw_fx = g.a.fixups.len; nf = sm.fns.len
+ use fn_end = vec.with_cap<uint>(nf); use fn_fxs = vec.with_cap<uint>(nf); use fn_fxe = vec.with_cap<uint>(nf)
+ use fn_trs = vec.with_cap<uint>(nf); use fn_tre = vec.with_cap<uint>(nf); use fn_el = vec.with_cap<byte>(nf)
+ for fid..nf:
   if g.release && r.fn_live[fid]: g.a.align16()
-  g.fn_pos.push(g.a.pos())
-  if r.fn_live[fid] && !g.has_err && !g.a.overflow: _emit_fn(&g, fid)
- a64_chk.flush_trap_stubs(&g)
- g.init_pos = g.a.pos()
+  g.fn_pos.push(g.a.pos()); fn_fxs.push(g.a.fixups.len); fn_trs.push(g.trap_brs.len)
+  el = if r.fn_live[fid] && !g.has_err && !g.a.overflow: _emit_fn(&g, fid) else: 0
+  fn_el.push(el as byte); fn_end.push(g.a.pos()); fn_fxe.push(g.a.fixups.len); fn_tre.push(g.trap_brs.len)
+ use fn_traps = vec.with_cap<uint>(g.trap_brs.len)
+ if g.trap_brs.len > 0: trust { memcpy(fn_traps.ptr as *byte, g.trap_brs.ptr as const *byte, g.trap_brs.len * 8); fn_traps.len = g.trap_brs.len }
+ init_s = g.a.pos(); init_fxs = g.a.fixups.len
  _emit_init(&g, &r.glob_live)
+ init_e = g.a.pos(); init_fxe = g.a.fixups.len
+ g.init_pos = if !g.has_err && !g.a.overflow: a64_macho.icf_compact(&g.a, &g.fn_pos, &fn_end, &fn_fxs, &fn_fxe, &fn_trs, &fn_tre, &fn_traps, &fn_el, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe, &g.has_trap) else: init_s
  // Zero-reloc PIE-safe interface vtables as 1-word `b <method>` jump tables at `fn_pos[fns.len + ii]`.
  for ii..sm.iimpls.len:
   g.fn_pos.push(g.a.pos())
@@ -308,13 +314,13 @@ begin_frame(g *AGen) uint uses alloc:
 
 patch_frame(g *AGen, p uint) uses alloc mem: a64_opt4.patch_pos_frame(g, p)
 
-_emit_fn(g *AGen, fid uint):
+_emit_fn(g *AGen, fid uint) uint:
  f = g.sm.fns[fid]
  g.cur_fn = fid; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false
  g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.sp_ptr.clear(); g.sp_len.clear()
- if a64_inl.is_bitcast_fn(g.sm, fid) { if ty_size_c(g, f.ret) == 4 { if g.sm.is_signed(f.ret): g.a.sxtw(0, 0) else: g.a.mov32(0, 0) }; g.a.ret(); return }
+ if a64_inl.is_bitcast_fn(g.sm, fid) { if ty_size_c(g, f.ret) == 4 { if g.sm.is_signed(f.ret): g.a.sxtw(0, 0) else: g.a.mov32(0, 0) }; g.a.ret(); return 0 }
  has_dr = drop_plan.fn_has_drops(g.sm, fid)
- if !has_dr && (a64_tco.try_emit_shrinkwrap(g, fid) || a64_peep.try_emit_tiny_leaf(g, fid) || a64_opt5.try_emit_cold_guard(g, fid)): return
+ if !has_dr && (a64_tco.try_emit_shrinkwrap(g, fid) || a64_peep.try_emit_tiny_leaf(g, fid) || a64_opt5.try_emit_cold_guard(g, fid)): return 0
  a64_reg.plan_fn(g, fid)
  g.tco_pos = NO; g.tco_acc_reg = 0
  tk = if has_dr: 0 else: a64_tco.plan_tco(g, fid)
@@ -381,14 +387,15 @@ _emit_fn(g *AGen, fid uint):
   if g.crc_stubs.len > 0: a64_crc.flush_crc_stubs(g)
   rx1 = f.fallible || is_ropt(g, f.ret)
   if g.frameless:
-   if g.tmax == base_sz && !g.used_fp && a64_opt2.frameless_ok(&g.a, sw, sf) { a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return }
+   if g.tmax == base_sz && !g.used_fp && a64_opt2.frameless_ok(&g.a, sw, sf) { ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return ep }
    try_csp = g.tmax == base_sz && !g.used_fp
   elif g.compact_sp:
-   if g.tmax == base_sz && !g.used_fp && (!try_lcsp || a64_opt2.frameless_ok(&g.a, sw, sf)) { a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return }
+   if g.tmax == base_sz && !g.used_fp && (!try_lcsp || a64_opt2.frameless_ok(&g.a, sw, sf)) { ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return ep }
    if try_lcsp { try_lcsp = false; try_csp = g.tmax == base_sz && !g.used_fp } else { try_csp = false }
-  else { a64_opt4.patch_pos_frame_ex(g, fp_patch, true); a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return }
+  else { a64_opt4.patch_pos_frame_ex(g, fp_patch, true); ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return ep }
   g.a.words.len = sw; g.a.fixups.len = sf; g.trap_brs.len = st_tr; g.a.no_retarget = sw; g.a.overflow = sov; g.has_err = serr; g.tco_pos = sv_tco; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false; g.shared_ep = false; g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear()
   g.tcur = base_sz; g.tmax = base_sz; g.tpin = base_sz; g.esp = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
+ 0
 
 _emit_init(g *AGen, glive *Vec<bool>):
  g.cur_fn = NO; g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear(); g.sp_ptr.clear(); g.sp_len.clear()

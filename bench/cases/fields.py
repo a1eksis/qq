@@ -4,6 +4,124 @@ deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
 deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
     Case(
+        "param_row_swap", "temporal", "run", "pass",
+        """import std/vec
+struct Entry: name str, start,n uint
+struct Change: id,start,n uint
+struct Log: entries vec.Vec<Entry>, changes vec.Vec<Change>
+swap(p *Log) uses panic:
+ for j..p.changes.len:
+  c=p.changes[j]; r=&p.entries[c.id]
+  p.changes[j]=Change{c.id,r.start,r.n}
+  r.start=c.start; r.n=c.n
+main() uses alloc panic:
+ use p=Log{vec.new<Entry>() vec.new<Change>()}
+ p.entries.push(Entry{"f" 1 2})
+ p.changes.push(Change{0 3 4})
+ swap(&p)
+ assert(p.entries[0].start==3 && p.changes[0].n==2)
+ swap(&p)
+ assert(p.entries[0].n==2 && p.changes[0].start==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[
+        Case("param_row_" + name, "temporal", "check", expected,
+             """import std/vec
+struct Row: n uint
+struct Pair: a,b vec.Vec<Row>, link *Pair, seen uint
+inspect(p,other *Pair, cond bool, cb fn(*Pair)) uint uses alloc panic:
+ r=&p.a[0]
+ """ + body + "\n r.n\n", selfhost_strict=True)
+        for name, expected, body in (
+            ("sibling", "pass", "p.b[0]=Row{r.n}"),
+            ("different_join", "pass", "if cond { r=&p.b[0] }; p.seen+=1"),
+            ("same", "err:E130", "p.a[1]=Row{r.n}"),
+            ("branch", "err:E130", "if cond { r=&p.b[0] }; p.b[0]=Row{3}"),
+            ("pointer", "err:E130", "p.link.a[0]=Row{3}"),
+            ("linked_source", "err:E130", "r=&p.link.a[0]; p.b[0]=Row{3}"),
+            ("alias", "err:E130", "p.b[0]=Row{3}; q=p; q.a[0]=Row{4}"),
+            ("foreign", "err:E130", "if cond { r=&other.a[0] }; p.b[0]=Row{3}"),
+            ("growth", "err:E130", "p.b[0]=Row{3}\n p.a.reserve(32)"),
+            ("same_after", "err:E130", "p.b[0]=Row{3}\n p.a[0]=Row{4}"),
+            ("sibling_reserve", "err:E130", "p.b[0]=Row{3}; p.b.reserve(32)"),
+            ("call", "err:E130", "p.b[0]=Row{3}; cb(p)"),
+        )
+    ],
+    *[
+        Case("param_row_defer_" + field, "temporal", "check", expected,
+             """import std/vec
+struct Row: n uint
+struct Pair: a,b vec.Vec<Row>
+inspect(p *Pair) *Row uses panic:
+ defer p.""" + field + "[0]=Row{1}\n &p.a[0]\n", selfhost_strict=True)
+        for field, expected in (("a", "err:E130"), ("b", "pass"))
+    ],
+    Case(
+        "field_subslice", "temporal", "run", "pass",
+        """import std/str
+import std/vec
+struct Doc: text str.Buf
+struct LineIdx: offs vec.Vec<uint>
+struct Scan: doc Doc, lines LineIdx
+inspect(s *Scan) uses alloc panic:
+ tail=s.doc.text.as_str()[1..]
+ s.lines.offs.push(1)
+ assert(tail=="bc")
+ starts=s.lines.offs[..]
+ copy=starts[..]
+ s.doc.text.push("d")
+ assert(copy[0]==1)
+main() uses alloc panic:
+ use s=Scan{Doc{str.repeat("abc",1)} LineIdx{vec.new<uint>()}}
+ inspect(&s)
+ assert(s.doc.text.as_str()=="abcd")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[
+        Case("field_subslice_" + name, "temporal", "check", "err:E130",
+             """import std/str
+struct Doc: text str.Buf
+struct Pair: """ + fields + """
+inspect(s *Pair, b bool) uint uses alloc:
+ v=s.a.text.as_str()[1..]
+ """ + body + "\n v.len\n", selfhost_strict=True)
+        for name, fields, body in (
+            ("own", "a,b Doc", 's.a.text.push("!")'),
+            ("join", "a,b Doc", 'if b: v=s.b.text.as_str()[..]\n s.b.text.push("!")'),
+            ("alias", "a,b *Doc", 's.b.text.push("!")'),
+        )
+    ],
+    *[
+        Case("field_view_" + name, "temporal", "check", expected,
+             """import std/str
+import std/vec
+struct Doc: text str.Buf
+struct Scan: doc Doc
+struct Holder: p *Scan
+keep(v str) str:v
+inspect(s *Scan) """ + ty + " uses alloc panic:\n " + body + "\n", selfhost_strict=True)
+        for name, expected, ty, body in (
+            ("alias", "err:E130", "uint", 'q=s; v=s.doc.text.as_str(); q.doc.text.push("!"); v.len'),
+            ("reverse", "err:E130", "uint", 'q=s; v=q.doc.text.as_str(); s.doc.text.push("!"); v.len'),
+            ("fresh", "pass", "uint", 'q=s; s.doc.text.push("!"); q.doc.text.as_str().len'),
+            ("retained", "err:E130", "uint", 'use h=vec.new<Holder>(); h.push(Holder{s})\n v=s.doc.text.as_str(); h[0].p.doc.text.push("!"); v.len'),
+            ("loaded", "err:E130", "uint", 'use h=vec.new<Holder>(); h.push(Holder{s})\n v=h[0].p.doc.text.as_str(); s.doc.text.push("!"); v.len'),
+            ("defer", "err:E130", "str", 'q=s; defer q.doc.text.push("!")\n keep(s.doc.text.as_str())'),
+        )
+    ],
+    *[
+        Case("field_view_" + name, "temporal", "check", "err:E130",
+             """import std/str
+import std/vec
+struct Scan: text str.Buf
+struct Holder: p *Scan
+""" + code + "\n", selfhost_strict=True)
+        for name, code in (
+            ("input", 'get(s *Scan,h vec.Vec<Holder>) uint uses alloc panic:\n v=s.text.as_str(); h[0].p.text.push("!"); v.len'),
+            ("drop", 'Holder.close() uses alloc:p.text.push("!")\nget(s *Scan) str uses alloc:\n h=vec.new<Holder>(); h.push(Holder{s}); s.text.as_str()'),
+        )
+    ],
+    Case(
         "param_field_buffer", "temporal", "run", "pass",
         """import std/str
 import std/vec

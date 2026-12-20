@@ -36,6 +36,9 @@ _check_pair(fc *FnCtx,a,b uint,e Expr) uses alloc mem io:
  if fc.report && a!=T_ERR && b!=T_ERR && fc.sm.is_float(a)!=fc.sm.is_float(b):
   err_code(fc.sm.ctx,"E116",e.file,e.line,e.col,"both operands must be floating point")
 
+// After checking optional equality, only the nonliteral operand needs evaluation.
+opt_arg(sm *Sema,a,b uint) uint: if sm.ctx.exprs[a].kind==EK_NONE: b else: a
+
 comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
  member=e.kind==EK_IN; ctx=fc.sm.ctx
  n=if member: e.c+1 else: e.b
@@ -49,9 +52,10 @@ comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
  // A generic list item still takes its hint from the tested value.
  hint=if member && first!=e.a: check_expr(fc,e.a,NO) else: NO
  t=check_expr_m(fc,first,hint,consts.MODE_CMP)
+ optional=fc.sm.is_opt(t) || (hint!=NO && fc.sm.is_opt(hint))
  use_head=hint!=NO && !fc.sm.is_float(t)
  if use_head:
-  _check_pair(fc,hint,t,ctx.exprs[first])
+  if !optional: _check_pair(fc,hint,t,ctx.exprs[first])
   t=hint
  for i..n:
   id=if !member: ctx.ids[e.a+i] elif i==0: e.a else: ctx.ids[e.b+i-1]
@@ -59,7 +63,11 @@ comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
   v=check_expr_m(fc,id,t,consts.MODE_CMP)
   x=ctx.exprs[id]
   if !member: safety_util.check_mixed_cmp(fc.sm,t,v,x.file,x.line,x.col,fc.report)
-  _check_pair(fc,t,v,x)
+  optional=optional || fc.sm.is_opt(v)
+  if !optional: _check_pair(fc,t,v,x)
+ if fc.report && optional:
+  x=ctx.exprs[if member: e.a else: ctx.ids[e.a]]
+  err_code(ctx,"E116",x.file,x.line,x.col,"optional comparison requires '== none' or '!= none'")
  T_BOOL
 
 binary(fc *FnCtx, ex Expr, ein uint) uint uses io alloc mem:
@@ -71,6 +79,12 @@ binary(fc *FnCtx, ex Expr, ein uint) uint uses io alloc mem:
  rank=if aexp==NO || aexp==T_F32 || aexp==T_F64: consts.rank(fc,ex.b) else: consts.FIXED
  if rank!=consts.FIXED && rank<consts.rank(fc,ex.c) { rt = check_expr(fc, ex.c, aexp); lt = check_expr_m(fc, ex.b, rt, consts.MODE_CMP) }
  else { lt = check_expr(fc, ex.b, aexp); rt = check_expr_m(fc, ex.c, lt, consts.MODE_CMP) }
+ if ic && (fc.sm.is_opt(lt) || fc.sm.is_opt(rt)):
+  literal = fc.sm.ctx.exprs[ex.b].kind==EK_NONE || fc.sm.ctx.exprs[ex.c].kind==EK_NONE
+  if fc.report && lt!=T_ERR && rt!=T_ERR && !(literal && lt==rt && (op==BO_EQ || op==BO_NE)):
+   msg=if literal && lt!=rt: "'none' requires an optional operand" else: "optional comparison requires '== none' or '!= none'"
+   err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,msg)
+  return T_BOOL
  safety_util.check_ptr_bin(fc, lt, rt, op, ex.file, ex.line, ex.col)
  _check_pair(fc,lt,rt,ex)
  if fc.report && ((BO_OR<=op<=BO_SHR)||op==BO_REM) && (fc.sm.is_float(lt)||fc.sm.is_float(rt)):

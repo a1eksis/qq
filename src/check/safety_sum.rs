@@ -8,19 +8,16 @@ use super::*;
 struct FlowCtx<'a> {
     rb: FlowInputs<'a>, ra: &'a [u64], sm: &'a [Box<[u64]>], sg: &'a [u64], cl: &'a [u64], clp: &'a [u64], mp: &'a [u64], am: &'a [u64], bm: &'a [u64],
     is_ar: &'a [bool], has_ar: &'a [bool], fg: &'a FxMap<TyId, u64>,
-    env: FxMap<String, (u64, u64)>, direct: FxMap<String, u64>, all_params: u64,
+    env: FxMap<String, (u64, u64)>, direct: FxMap<String, u64>, all_params: u64, record_vec: u64,
     has_alloc: bool, in_trust: bool, in_arena_trust: bool,
     ret: u64, ret_a: u64, store: StoreMat, glob: u64, close: u64, close_p: u64, ret_close: u64, mut_p: u64, ar_m: u64, backing_m: u64,
 }
 
 #[inline] fn or_pair(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { (a.0 | b.0, a.1 | b.1) }
-
 #[inline] fn add_env(env: &mut FxMap<String, (u64, u64)>, name: &str, v: (u64, u64)) {
     if v != (0, 0) { let e = env.entry(name.to_string()).or_default(); (e.0, e.1) = (e.0 | v.0, e.1 | v.1); }
 }
-
 #[inline] fn promote_arena(fl: &FlowCtx<'_>, v: (u64, u64)) -> (u64, u64) { if fl.in_arena_trust && fl.has_alloc && v.0 & 1 != 0 { (v.0 & !1, v.1 | 1) } else { v } }
-
 fn expand_store(store: &mut StoreMat, mut d: u64, vm: u64) {
     while d != 0 { let i = d.trailing_zeros() as usize; d &= d - 1; store[i] |= vm; }
 }
@@ -93,7 +90,7 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn compute_fn_flow(&self, arena: &Arena, fi: usize, body: &[StmtId], rb: FlowInputs<'_>, ra: &[u64], sm: &[Box<[u64]>], sg: &[u64], cl: &[u64], clp: &[u64], mp: &[u64], am: &[u64], bm: &[u64], is_ar: &[bool], has_ar: &[bool], fg: &FxMap<TyId, u64>, seen: &mut Vec<TyId>) -> (u64, u64, StoreMat, u64, u64, u64, u64, u64, u64) {
-        let (mut env, mut direct, mut all_params) = (FxMap::default(), FxMap::default(), 0u64);
+        let (mut env, mut direct, mut all_params, mut record_vec) = (FxMap::default(), FxMap::default(), 0u64, 0u64);
         let sig = &self.fns[fi];
         if self.drops.helpers.contains_key(&sig.id) {
             // drop_val supplies its target in receiver slot 0, including for arrays and optionals.
@@ -110,12 +107,13 @@ impl Checker<'_> {
             if is_escape_ty(&self.types, *pt, seen) { env.insert(pn.clone(), (bit, 0)); all_params |= bit; }
             if matches!(self.types.get(*pt), Ty::Ptr { .. }) || { seen.clear(); contains_mut_ptr(&self.types, *pt, seen) } {
                 direct.insert(pn.clone(), bit); all_params |= bit;
+                if self.record_vector(*pt) { record_vec |= bit; }
             }
         }
         let has_alloc = has_r && ((sig.declared_effects.0 | sig.inferred_effects.0) & Effects::ALLOC.0 != 0);
         let ic = u64::from(has_r && sig.name == "close" && sig.params.is_empty());
         let init_am = u64::from(ic != 0 && sig.recv.is_some_and(|s| has_ar.get(s.0 as usize).copied().unwrap_or(false)));
-        let mut fl = FlowCtx { rb, ra, sm, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct, all_params, has_alloc, in_trust: false, in_arena_trust: false, ret: 0, ret_a: 0, store: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0, mut_p: ic, ar_m: init_am, backing_m: 0 };
+        let mut fl = FlowCtx { rb, ra, sm, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct, all_params, record_vec, has_alloc, in_trust: false, in_arena_trust: false, ret: 0, ret_a: 0, store: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0, mut_p: ic, ar_m: init_am, backing_m: 0 };
         self.stmts_flow(arena, body, &mut fl, true);
         (fl.ret, fl.ret_a, fl.store, fl.glob, fl.close | fl.ret_close, fl.close_p, fl.mut_p, fl.ar_m, fl.backing_m)
     }
@@ -449,6 +447,7 @@ impl Checker<'_> {
         if fmp & 1 != 0 {
             fl.mut_p |= rd;
             if fl.bm[fi] & 1 != 0 || recv.is_some_and(|r| self.mutates_storage(arena,r)) { fl.backing_m |= rd; }
+            else if rd & fl.record_vec != 0 && recv.is_some_and(|r| !self.record_vector(self.expr_ty[r.0 as usize])) { fl.backing_m |= rd & fl.record_vec; }
         }
         if !fl.in_arena_trust && (fam & 1 != 0 || (fmp & 1 != 0 && recv.is_some_and(|r| self.in_ar_place(arena, fl.is_ar, r)))) { fl.ar_m |= rm.0 & rd; }
         if fc & 1 != 0 {
@@ -481,6 +480,7 @@ impl Checker<'_> {
             if fmp & bit != 0 {
                 fl.mut_p |= ad;
                 if fl.bm[fi] & bit != 0 && self.transfers_storage(arena, a.value) { fl.backing_m |= ad; }
+                else if ad & fl.record_vec != 0 && !self.record_vector(self.expr_ty[a.value.0 as usize]) { fl.backing_m |= ad & fl.record_vec; }
             }
             if !fl.in_arena_trust && (fam & bit != 0 || (fmp & bit != 0 && self.in_ar_place(arena, fl.is_ar, a.value))) { fl.ar_m |= am.0 & ad; }
             if fc & bit != 0 { let wrap = fcp & bit != 0; let dm = self.direct_mask_ext(arena, a.value, &fl.direct, &fl.env, fl.rb, wrap, 0); fl.close |= dm; if wrap { fl.close_p |= dm; } }

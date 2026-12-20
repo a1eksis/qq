@@ -356,21 +356,22 @@ _emit_bi(g *AGen, ex ast.Expr, rty, bid, cty, dst uint):
  if bid == BI_ARG:
   d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
   _ev(g, ex, 0, T_U64); call_rt(g, RT_ARG)
-  fp_addr(g, 14, d); g.a.str_uoff(0, 14, 8, 0); g.a.str_uoff(1, 14, 8, 8); g.a.mov_reg(0, 14); return
+  fp_addr(g, 14, d); g.a.stp_off(0, 1, 14, 0 as int); g.a.mov_reg(0, 14); return
  if bid == BI_GETENV || bid == BI_READ_DIR || bid == BI_REALPATH:
   d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
-  _ev(g, ex, 0, T_STR); g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+  _ev(g, ex, 0, T_STR); g.a.ldp_off(0, 1, 0, 0 as int)
   call_rt(g, if bid == BI_GETENV: RT_GETENV elif bid == BI_READ_DIR: RT_READ_DIR else: RT_REALPATH)
-  fp_addr(g, 14, d); g.a.str_uoff(0, 14, 8, 0); g.a.str_uoff(1, 14, 8, 8)
+  fp_addr(g, 14, d); g.a.stp_off(0, 1, 14, 0 as int)
   g.a.cmp_imm(0, 0); g.a.cset(2, a64_asm.CC_NE); g.a.str_uoff(2, 14, 1, 16); g.a.mov_reg(0, 14); return
  if bid == BI_PUTS || bid == BI_EPUTS || bid == BI_FILE_EXISTS || bid == BI_REMOVE_FILE || bid == BI_MKDIR || bid == BI_CHMOD_EXEC || bid == BI_PATH_KIND || bid == BI_REMOVE_DIR:
-  _ev(g, ex, 0, T_STR); g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0)
+  ae0 = g.sm.ctx.cargs[ex.d].val
+  if g.sm.ctx.exprs[ae0].kind == ast.EK_STR && g.sm.einfo[ae0].ty == T_STR { s0 = g.sm.ctx.exprs[ae0].s; ro = intern_ro(g, s0); a64_rt.emit_ro_addr(&g.a, 0, ro); if s0.len == 0: g.a.movz(1, 0, 0) else: g.a.mov_imm64(1, s0.len) }
+  else { _ev(g, ex, 0, T_STR); g.a.ldp_off(0, 1, 0, 0 as int) }
   rt = if bid == BI_PUTS: RT_PUTS elif bid == BI_EPUTS: RT_EPUTS elif bid == BI_FILE_EXISTS: RT_FILE_EXISTS elif bid == BI_REMOVE_FILE: RT_REMOVE_FILE elif bid == BI_MKDIR: RT_MKDIR elif bid == BI_CHMOD_EXEC: RT_CHMOD_EXEC elif bid == BI_PATH_KIND: RT_PATH_KIND else: RT_RMDIR
   call_rt(g, rt); return
  if bid == BI_OPEN_FD:
   ss = _ev_slot(g, ex, 0, T_STR); fs_ = _ev_slot(g, ex, 1, T_U64); _ev(g, ex, 2, T_U64)
-  g.a.mov_reg(3, 0); ld64_fp(g, 2, fs_); ld64_fp(g, 14, ss)
-  g.a.ldr_uoff(0, 14, 8, 0); g.a.ldr_uoff(1, 14, 8, 8)
+  g.a.mov_reg(3, 0); ld64_fp(g, 2, fs_); ld64_fp(g, 14, ss); g.a.ldp_off(0, 1, 14, 0 as int)
   call_rt(g, RT_OPEN_FD); return
  if bid == BI_WRITE_FD || bid == BI_READ_FD || bid == BI_RUN_PROC:
   a0 = _ev_slot(g, ex, 0, if bid == BI_RUN_PROC: ast.NO else: T_U64); a1 = _ev_slot(g, ex, 1, ast.NO); _ev(g, ex, 2, T_U64)
@@ -378,10 +379,8 @@ _emit_bi(g *AGen, ex ast.Expr, rty, bid, cty, dst uint):
   call_rt(g, if bid == BI_WRITE_FD: RT_WRITE_FD elif bid == BI_READ_FD: RT_READ_FD else: RT_RUN_PROC); return
  if bid == BI_GETPID { call_rt(g, RT_GETPID); return }
  if bid == BI_RENAME:
-  os = _ev_slot(g, ex, 0, T_STR); _ev(g, ex, 1, T_STR)
-  g.a.ldr_uoff(2, 0, 8, 0); g.a.ldr_uoff(3, 0, 8, 8)
-  ld64_fp(g, 14, os); g.a.ldr_uoff(0, 14, 8, 0); g.a.ldr_uoff(1, 14, 8, 8)
-  call_rt(g, RT_RENAME); return
+  os = _ev_slot(g, ex, 0, T_STR); _ev(g, ex, 1, T_STR); g.a.ldp_off(2, 3, 0, 0 as int)
+  ld64_fp(g, 14, os); g.a.ldp_off(0, 1, 14, 0 as int); call_rt(g, RT_RENAME); return
  if try_emit_isa_to(g, ex, bid, cty, 0): return
  _emit_v3_bi(g, ex, bid)
 
@@ -491,7 +490,7 @@ _emit_v3_bi(g *AGen, ex ast.Expr, bid uint):
   call_rt(g, rt); return
  if bid == BI_TCP_LISTEN || bid == BI_TCP_CONN:
   ss = _ev_slot(g, ex, 0, T_STR); _ev(g, ex, 1, T_U64)
-  g.a.mov_reg(2, 0); ld64_fp(g, 14, ss); g.a.ldr_uoff(0, 14, 8, 0); g.a.ldr_uoff(1, 14, 8, 8)
+  g.a.mov_reg(2, 0); ld64_fp(g, 14, ss); g.a.ldp_off(0, 1, 14, 0 as int)
   call_rt(g, if bid == BI_TCP_LISTEN: RT_TCP_LISTEN else: RT_TCP_CONN); return
  if bid == BI_POLL:
   a0 = _ev_slot(g, ex, 0, ast.NO); a1 = _ev_slot(g, ex, 1, ast.NO); a2 = _ev_slot(g, ex, 2, ast.NO); a3 = _ev_slot(g, ex, 3, ast.NO)

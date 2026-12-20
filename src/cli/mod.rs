@@ -14,28 +14,51 @@ pub use loader::{load_and_check, load_and_check_opts_std};
 use loader::{CompileOpts, Timings, compile_mir, finish_run, load_and_check_timed, resolve_input_files};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{self, Command};
 use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// Latch the first write failure so diagnostics and cleanup (notably test drivers) still run.
+struct Output(io::Result<()>);
+
+impl Output {
+    fn print(&mut self, args: std::fmt::Arguments<'_>) {
+        if self.0.is_ok() {
+            let mut out = io::stdout().lock();
+            self.0 = out.write_fmt(args).and_then(|()| out.flush());
+        }
+    }
+}
+
 pub fn main() -> i32 {
+    let mut stdout = Output(Ok(()));
+    let status = dispatch(&mut stdout);
+    if let Err(e) = stdout.0 && e.kind() != io::ErrorKind::BrokenPipe {
+        eprintln!("qqc: stdout: {e}");
+        return status.max(1);
+    }
+    status
+}
+
+fn dispatch(stdout: &mut Output) -> i32 {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
         return 0;
     }
     match args[0].as_str() {
-        "-V" | "--version" | "version" => { println!("qq {VERSION}"); 0 }
-        "init" => project::cmd_init(&args[1..]),
-        "check" => cmd_check(&args[1..]),
-        "sigs" => cmd_sigs(&args[1..]),
-        "ir" => cmd_ir(&args[1..]),
+        "-V" | "--version" | "version" => { stdout.print(format_args!("qq {VERSION}\n")); 0 }
+        "init" => project::cmd_init(&args[1..], stdout),
+        "check" => cmd_check(&args[1..], stdout),
+        "sigs" => cmd_sigs(&args[1..], stdout),
+        "ir" => cmd_ir(&args[1..], stdout),
         "build" | "run" if has_delegated_target(&args[1..]) => delegate_selfhost(&args),
-        "build" => cmd_build(&args[1..]),
-        "run" => cmd_run(&args[1..]),
-        "test" => test::cmd_test(&args[1..]),
+        "build" => cmd_build(&args[1..], stdout),
+        "run" => cmd_run(&args[1..], stdout),
+        "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
         | "fmt" | "doc" | "lsp" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
@@ -220,14 +243,14 @@ fn write_file(path: &PathBuf, data: &[u8], cmd: &str) -> i32 {
     fs::write(path, data).map_or_else(|e| { eprintln!("qqc {cmd}: write {}: {e}", path.display()); 1 }, |()| 0)
 }
 
-fn cmd_check(args: &[String]) -> i32 {
-    let usage = |msg: &str| {
+fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
+    let mut usage = |msg: &str| {
         if args.iter().any(|a| a == "--json") {
             let (mut sm, mut diags) = (SourceMap::new(), DiagBag::default());
             loader::input_error(&mut sm, &mut diags, msg);
             let mut out = String::from(r#"{"ok":false"#);
             diags.append_json_groups(&sm, &mut out);
-            println!("{out}}}");
+            stdout.print(format_args!("{out}}}\n"));
         } else {
             eprintln!("{msg}");
         }
@@ -309,11 +332,11 @@ fn cmd_check(args: &[String]) -> i32 {
             if batch.dry_run { let _ = write!(out, ",\"edits\":[{}]", batch.preview); }
         }
         if json || total_fixed > 0 { out.push_str("}\n"); }
-        print!("{out}");
+        stdout.print(format_args!("{out}"));
     } else {
         if show_t { tm.print("check"); }
         if !diags.items.is_empty() {
-            if compact { print!("{}", render_compact(&sm, &diags)); }
+            if compact { stdout.print(format_args!("{}", render_compact(&sm, &diags))); }
             else { eprint!("{}", diags.render_human(&sm)); }
         }
         if total_fixed > 0 {
@@ -324,7 +347,7 @@ fn cmd_check(args: &[String]) -> i32 {
     i32::from(!ok)
 }
 
-fn cmd_sigs(args: &[String]) -> i32 {
+fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
     let (mut json, mut no_deps, mut layout, mut lines) = (false, false, false, false);
     let mut files = Vec::new();
     for a in args {
@@ -348,11 +371,11 @@ fn cmd_sigs(args: &[String]) -> i32 {
                 }).collect())
             } else { None };
             let opts = crate::check::SigsOpts { only_modules, layout, lines };
-            print!("{}", if json { checked.format_sigs_json_opts(&opts) } else { checked.format_sigs_opts(&opts, Some(&sm)) });
+            stdout.print(format_args!("{}", if json { checked.format_sigs_json_opts(&opts) } else { checked.format_sigs_opts(&opts, Some(&sm)) }));
             0
         }
         Err((sm, diags)) => {
-            if json { print!("{}", diags.render_json(&sm)); } else { eprint!("{}", diags.render_human(&sm)); }
+            if json { stdout.print(format_args!("{}", diags.render_json(&sm))); } else { eprint!("{}", diags.render_human(&sm)); }
             1
         }
     }
@@ -369,7 +392,7 @@ fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
     out
 }
 
-fn cmd_ir(args: &[String]) -> i32 {
+fn cmd_ir(args: &[String], stdout: &mut Output) -> i32 {
     let (mut opt, mut release, mut unchecked) = (true, false, false);
     let mut files = Vec::new();
     for a in args {
@@ -387,14 +410,14 @@ fn cmd_ir(args: &[String]) -> i32 {
     let files = match resolve_or_exit(&files, "qqc ir") { Ok(f) => f, Err(c) => return c };
     match compile_mir(&files, CompileOpts { release, unchecked, opt, ..Default::default() }, None) {
         Ok((_, mir)) => {
-            print!("{}", mir.dump());
+            stdout.print(format_args!("{}", mir.dump()));
             0
         }
         Err(c) => c,
     }
 }
 
-fn cmd_build(args: &[String]) -> i32 {
+fn cmd_build(args: &[String], stdout: &mut Output) -> i32 {
     let (f, _, mir, entry, mut tm) = match load_entry(args, true, "build", true) { Ok(x) => x, Err(c) => return c };
     let out = f.out.unwrap_or_else(|| PathBuf::from(match f.target {
         Target::Native | Target::Interp => "a.out",
@@ -417,12 +440,12 @@ fn cmd_build(args: &[String]) -> i32 {
     if f.timings { if f.json { tm.print_json(&tname); } else { tm.print(&tname); } }
     if f.json && rc == 0 {
         let bytes = fs::metadata(&out).map_or(0, |m| m.len());
-        println!("{{\"ok\":true,\"target\":\"{}\",\"out\":\"{}\",\"bytes\":{},\"traps_elided\":{}}}", json_esc(&tname), json_esc(&out.display().to_string()), bytes, tm.traps_elided);
+        stdout.print(format_args!("{{\"ok\":true,\"target\":\"{}\",\"out\":\"{}\",\"bytes\":{},\"traps_elided\":{}}}\n", json_esc(&tname), json_esc(&out.display().to_string()), bytes, tm.traps_elided));
     }
     rc
 }
 
-fn cmd_run(args: &[String]) -> i32 {
+fn cmd_run(args: &[String], stdout: &mut Output) -> i32 {
     let (f, files, mir, entry, _) = match load_entry(args, false, "run", false) { Ok(x) => x, Err(c) => return c };
     let ef = &mir.fns[entry.0 as usize];
     let mut full_args = vec![files[0].display().to_string()];
@@ -431,7 +454,7 @@ fn cmd_run(args: &[String]) -> i32 {
     match f.target {
         Target::Interp => {
             let res = interp::run_opts(&mir, entry, &full_args, true);
-            print!("{}", res.stdout);
+            stdout.print(format_args!("{}", res.stdout));
             eprint!("{}", res.stderr);
             finish_run(&mir, &res, "interp", ef.returns_val)
         }

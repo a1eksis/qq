@@ -152,6 +152,86 @@ impl Checker<'_> {
             || matches!(self.expr_res.get(&id), Some(ExprRes::EnumVal(..)))
     }
 
+    fn independent_scalar(&self, id: ExprId) -> bool {
+        let ty = self.expr_ty[id.0 as usize];
+        ty != NO_TY && matches!(self.types.get(self.types.unwrap_opts(ty)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
+    }
+
+    // A copied handle can contain no references at all, so an empty borrow
+    // summary is not proof of ownership. Require an actual constructor.
+    fn fresh_constructor(&self, arena: &Arena, id: ExprId) -> bool {
+        match arena.get_expr(id).0 {
+            Expr::StructLit { fields, .. } => fields.iter().all(|f| self.fresh_constructor(arena, f.value)),
+            Expr::FStr(parts) => !parts.iter().any(|p| matches!(p, FPart::Expr(e, _) if super::fstr::may_exit(arena, *e))),
+            _ => self.independent_scalar(id) && !super::fstr::may_exit(arena, id),
+        }
+    }
+
+    // Follow a local Vec or Buf only from its standard constructor through
+    // standard pushes. An early return in an argument can bypass it.
+    fn fresh_storage(&self, arena: &Arena, f: FnId) -> bool {
+        let fi = f.0 as usize;
+        let Some((sid, false, _)) = self.vec_buf_elem(self.fns[fi].ret) else { return false };
+        if self.storage_constructor(sid, f) { return true; }
+        let [first, updates @ .., last] = self.fn_bodies[fi].4.as_slice() else { return false };
+        let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *arena.get_stmt(*last).0 else { return false };
+        let Some(init) = self.local_init(arena, *first, ret) else { return false };
+        let Some(&ExprRes::Fn(ctor)) = self.expr_res.get(&init) else { return false };
+        let simple = |id| matches!(arena.get_expr(id).0, Expr::Call { args, .. }
+            if !args.iter().any(|a| super::fstr::may_exit(arena, a.value)));
+        if self.fns[ctor.0 as usize].ret != self.fns[fi].ret || !self.storage_constructor(sid, ctor) || !simple(init) {
+            return false;
+        }
+        let module = self.types.structs[sid.0 as usize].module;
+        updates.iter().all(|&stmt| {
+            let Stmt::Expr(call) = *arena.get_stmt(stmt).0 else { return false };
+            let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&call) else { return false };
+            let method = &self.fns[func.0 as usize];
+            method.module == module && method.recv == Some(sid) && method.ret == self.types.void
+                && matches!(method.name.split('$').next(), Some("push" | "push_byte"))
+                && matches!((self.expr_res.get(&recv), self.expr_res.get(&ret)),
+                    (Some(ExprRes::Local(a)), Some(ExprRes::Local(b))) if a == b) && simple(call)
+        })
+    }
+
+    fn fresh_base(&self, arena: &Arena, mut id: ExprId, index: bool) -> bool {
+        loop {
+            match arena.get_expr(id).0 {
+                Expr::Try(inner) => id = *inner,
+                Expr::Cast { inner, .. } if self.expr_ty[id.0 as usize] == self.expr_ty[inner.0 as usize] => id = *inner,
+                Expr::FStr(_) => return true,
+                Expr::StructLit { .. } => return self.fresh_constructor(arena, id),
+                Expr::Call { .. } => break,
+                _ => return false,
+            }
+        }
+        let Some(&ExprRes::Fn(f)) = self.expr_res.get(&id) else { return false };
+        let sig = &self.fns[f.0 as usize];
+        if sig.recv.is_some() || sig.recv_enum.is_some() { return false; }
+        if index && self.fresh_storage(arena, f) { return true; }
+        let result = self.getter_result(arena, f).or_else(|| {
+            let [guard, tail] = self.fn_bodies[f.0 as usize].4.as_slice() else { return None };
+            let Stmt::Guard { cond, action: GuardAction::Fail(_) } = *arena.get_stmt(*guard).0 else { return None };
+            let (Stmt::Expr(v) | Stmt::Return(Some(v))) = *arena.get_stmt(*tail).0 else { return None };
+            (!super::fstr::may_exit(arena, cond)).then_some(v)
+        });
+        result.is_some_and(|v| self.fresh_constructor(arena, v))
+    }
+
+    pub(super) fn plan_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, read: ExprId, base: ExprId, dest: Dest) {
+        let index = matches!(arena.get_expr(read).0, Expr::Index { .. });
+        let independent = || if index { self.scalar_storage(base) } else {
+            self.independent_scalar(read)
+                && matches!(self.expr_res.get(&read), Some(ExprRes::FieldAccess(..)))
+        };
+        if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, base)
+            && independent() && self.fresh_base(arena, base, index) {
+            self.drop_temp(arena, sc, base, sc.in_trust, Temp::Pending);
+        } else {
+            self.warn_projection(arena, sc, sum, base);
+        }
+    }
+
     pub(super) fn drop_temp(&mut self, arena: &Arena, sc: &SCtx, id: ExprId, trusted: bool, when: Temp) {
         if self.drops.implicit.temps.contains_key(&id) { return; }
         if let Some((_, method)) = self.temp_owner(sc, self.expr_ty[id.0 as usize], arena.get_expr(id).1, trusted) {
@@ -253,9 +333,10 @@ impl Checker<'_> {
         self.check_cleanup_borrow(arena, sc, st, v, ty, id, span, sum, true);
         if replace.is_none() {
             let active = std::mem::take(&mut sc.iter_owners);
-            self.invalidate_owner(sc, st, v, None, id.0, span);
+            // The declaration identifies the owner but does not perform the close.
+            self.invalidate_field(sc, st, v, None, id.0, span, None, true);
             sc.iter_owners = active;
-            self.invalidate_arena_owner(st, v, None);
+            self.invalidate_arena_owner(st, v, None, None);
             st.closed.insert(v);
         }
     }
@@ -265,11 +346,23 @@ impl Checker<'_> {
     pub(super) fn check_exit(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
         if sc.cleanups.iter().any(|scope| !scope.is_empty()) {
             let mut fail = st.clone();
-            // A failed ? exits before any enclosing index can access its base.
-            let active = std::mem::take(&mut sc.index_roots);
-            self.run_cleanups_checking_ret(arena, 0, None, sum, sc, &mut fail, &mut 0);
-            sc.index_roots = active;
+            self.function_exit(arena, None, sum, sc, &mut fail, &mut 0);
         }
+    }
+
+    pub(super) fn function_exit(&mut self, arena: &Arena, value: Option<ExprId>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
+        // An operand can break or continue a loop inside an index. In that case, keep
+        // the base protected until the operand completes and the exit is certain.
+        let indexed = !sc.index_roots.is_empty();
+        let delay = indexed && sc.loops.last().is_some_and(|l| l.in_index);
+        let mut active = (indexed && !delay).then(|| std::mem::take(&mut sc.index_roots));
+        let snap = value.and_then(|v| {
+            self.safety_expr(arena, v, sum, sc, st, Dest::Return);
+            self.capture_ret_snap(arena, v, sum, sc, st)
+        });
+        if delay { active = Some(std::mem::take(&mut sc.index_roots)); }
+        self.run_cleanups_checking_ret(arena, 0, snap.as_ref(), sum, sc, st, fe);
+        if let Some(roots) = active { sc.index_roots = roots; }
     }
 
     #[allow(clippy::too_many_arguments)]

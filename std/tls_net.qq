@@ -1,0 +1,444 @@
+/// Authenticated Post-Quantum TLS 1.3 (`X25519MLKEM768` / `X25519` + `Ed25519` +
+/// `TLS_CHACHA20_POLY1305_SHA256`) encrypted stream over real TCP sockets (`std/net`).
+/// Implements RFC 8446 §4.4.2–§4.4.4 `Certificate` / `CertificateVerify` (sig `0x0807`)
+/// / `Finished` authentication, chunked `TLSCiphertext` streaming, and `close_notify` EOF.
+/// Pure safe `.qq`: zero `trust`, zero `uses mem`, automatic M3b resource cleanup.
+
+import std/crypto; import std/ed25519; import std/net; import std/rand
+import std/str; import std/tls; import std/tls13; import std/x25519
+
+const HS_NEW_SESSION_TICKET byte = 0x04
+const HS_CERTIFICATE byte = 0x0b
+const HS_CERT_VERIFY byte = 0x0f
+const SIG_ED25519 half = 0x0807
+const ALERT_WARNING byte = 1
+const ALERT_FATAL byte = 2
+const ALERT_CLOSE_NOTIFY byte = 0
+const CERT_VERIFY_INPUT_BYTES = 130
+const _CERT_HS_BYTES = 45
+const _EE_CERT_BYTES = 51
+const _CV_HS_BYTES = 72
+const _ALERT_WIRE = 24
+const _MAX_WIRE = 16406
+const _REC_PT_CAP = 16624
+const _REC_WIRE_CAP = 16645
+
+_u16_be(s str,o uint) uint { if o>s.len||s.len-o<2 { return 0 }; b=s[o..o+2]; if b.len<2 { return 0 }; ((b[0] as uint)<<8)|(b[1] as uint) }
+_u24_be(s str,o uint) uint { if o>s.len||s.len-o<3 { return 0 }; b=s[o..o+3]; if b.len<3 { return 0 }; ((b[0] as uint)<<16)|((b[1] as uint)<<8)|(b[2] as uint) }
+
+/// Builds the exact 130-byte RFC 8446 §4.4.3 server `CertificateVerify` signing input:
+/// `64 * 0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || Transcript-Hash(CH..Cert)`.
+cert_verify_input(tr_hash str,out []byte)!badlen:
+ if tr_hash.len!=tls13.HASH_BYTES||out.len!=CERT_VERIFY_INPUT_BYTES: fail badlen
+ ctx="TLS 1.3, server CertificateVerify"
+ if ctx.len!=33: fail badlen
+ for i..64: out[i]=0x20
+ for i..33: out[64+i]=ctx[i]
+ out[97]=0
+ for i..32: out[98+i]=tr_hash[i]
+
+// Encodes an RFC 8446 §4.4.2 `Certificate` handshake carrying a raw 32-byte Ed25519 public key.
+_encode_cert(pk str,out []byte)!badlen:
+ if pk.len!=ed25519.PK_BYTES||out.len!=_CERT_HS_BYTES: fail badlen
+ out[0]=HS_CERTIFICATE; out[1]=0; out[2]=0; out[3]=41
+ out[4]=0; out[5]=0; out[6]=0; out[7]=37
+ out[8]=0; out[9]=0; out[10]=32
+ for i..32: out[11+i]=pk[i]
+ out[43]=0; out[44]=0
+
+// Parses an RFC 8446 §4.4.2 `Certificate` handshake and returns its 32-byte Ed25519 public key.
+_parse_cert_pk(msg str) str!badcert:
+ if msg.len<13||msg[0]!=HS_CERTIFICATE||_u24_be(msg,1)!=msg.len-4: fail badcert
+ if msg[4]!=0: fail badcert
+ list_len=_u24_be(msg,5); if list_len!=msg.len-8||list_len<5: fail badcert
+ clen=_u24_be(msg,8); if clen!=ed25519.PK_BYTES||msg.len-11<clen+2: fail badcert
+ elen=_u16_be(msg,11+clen); if 11+clen+2+elen!=msg.len: fail badcert
+ msg[11..11+clen]
+
+// Signs `tr_hash` per RFC 8446 §4.4.3 and encodes a 72-byte Ed25519 `CertificateVerify` handshake.
+_encode_cert_verify(seed,pk,tr_hash str,out []byte)!badlen:
+ if seed.len!=ed25519.SEED_BYTES||pk.len!=ed25519.PK_BYTES||tr_hash.len!=tls13.HASH_BYTES||out.len!=_CV_HS_BYTES: fail badlen
+ inp byte[CERT_VERIFY_INPUT_BYTES]; cert_verify_input(tr_hash,inp[..])?
+ sd byte[32]; kb byte[32]; sig byte[64]
+ for i..32 { sd[i]=seed[i]; kb[i]=pk[i] }
+ ed25519.sign(sd[..],kb[..],inp[..],sig[..])?
+ for i..32: sd[i]=0
+ out[0]=HS_CERT_VERIFY; out[1]=0; out[2]=0; out[3]=68
+ out[4]=((SIG_ED25519>>8)&0xff) as byte; out[5]=(SIG_ED25519&0xff) as byte
+ out[6]=0; out[7]=ed25519.SIG_BYTES as byte
+ for i..64: out[8+i]=sig[i]
+
+// Verifies an RFC 8446 §4.4.3 Ed25519 `CertificateVerify` handshake against `pinned_pk`.
+_verify_cert_verify(msg,pinned_pk,tr_hash str)!badcert:
+ if pinned_pk.len!=ed25519.PK_BYTES||tr_hash.len!=tls13.HASH_BYTES: fail badcert
+ if msg.len!=_CV_HS_BYTES||msg[0]!=HS_CERT_VERIFY||_u24_be(msg,1)!=68: fail badcert
+ if _u16_be(msg,4)!=(SIG_ED25519 as uint)||_u16_be(msg,6)!=ed25519.SIG_BYTES: fail badcert
+ inp byte[CERT_VERIFY_INPUT_BYTES]; cert_verify_input(tr_hash,inp[..]) catch { _: fail badcert }
+ pkb byte[32]; sigb byte[64]
+ for i..32 { pkb[i]=pinned_pk[i] }; for i..64 { sigb[i]=msg[8+i] }
+ if !ed25519.verify(pkb[..],inp[..],sigb[..]): fail badcert
+
+// Reads one exact TLS record (5-byte header + payload <= `max_len`) over TCP into `out`.
+_read_rec_buf(conn *net.TcpStream,max_len uint,out *str.Buf) (byte,uint)!net|eof|badrec uses io alloc:
+ hdr byte[5]; conn.read_exact(hdr[..])?
+ ct=hdr[0]; rl=_u16_be(hdr[..] as str,3)
+ if ct<tls13.CT_CHANGE_CIPHER||ct>tls13.CT_APP_DATA||rl==0||rl>max_len: fail badrec
+ out.clear(); out.reserve(5+rl); out.push(hdr[..] as str)
+ chunk byte[2048]; rem=rl
+ while rem>0:
+  take=if rem>2048: 2048 else: rem
+  conn.read_exact(chunk[..take])?; out.push(chunk[..take] as str); rem-=take
+ (ct,rl)
+
+_push_enc(st *tls13.TrafficState,ctype byte,pt []byte,out *str.Buf)!badlen|seqovf uses alloc:
+ if pt.len>256: fail badlen
+ wire byte[278]; wn=tls13.encrypt_record(st,ctype,pt,wire[..])?
+ out.push(wire[..wn] as str)
+
+// Validates that a post-handshake `CT_HANDSHAKE` record contains only `NewSessionTicket` messages.
+_is_only_nst(pt []byte) bool:
+ if pt.len<4: return false
+ o=0
+ while o<pt.len:
+  if pt.len-o<4||pt[o]!=HS_NEW_SESSION_TICKET: return false
+  ml=_u24_be(pt as str,o+1)
+  if ml>pt.len-o-4: return false
+  o+=4+ml
+ true
+
+// Reads & decrypts one application-data record (skipping bounded `NewSessionTicket`/empty records,
+// returning `0` and setting `*peer_eof = true` on authenticated `close_notify` alert).
+_read_rec_into(conn *net.TcpStream,rx *tls13.TrafficState,peer_eof *bool,out *str.Buf) uint!net|eof|badrec|badtag|badlen|seqovf|badtls uses io alloc:
+ if *peer_eof: return 0
+ rec byte[_REC_WIRE_CAP]; pt byte[_REC_PT_CAP]; skips=0
+ while true:
+  conn.read_exact(rec[..5])?
+  rl=_u16_be(rec[..5] as str,3)
+  if rec[0]!=tls13.CT_APP_DATA||rec[1]!=0x03||rec[2]!=0x03||rl<1+tls13.TAG_BYTES||rl>tls13.MAX_CIPHERTEXT: fail badrec
+  conn.read_exact(rec[5..5+rl])?
+  ict,pn=tls13.decrypt_record(rx,rec[..5+rl],pt[..])?
+  if ict==tls13.CT_APP_DATA:
+   if pn>0 { out.push(pt[..pn] as str); return pn }
+  elif ict==tls13.CT_ALERT:
+   if pn!=2: fail badrec
+   if (pt[0]==ALERT_WARNING||pt[0]==ALERT_FATAL)&&pt[1]==ALERT_CLOSE_NOTIFY { *peer_eof=true; return 0 }
+   fail badtls
+  elif ict==tls13.CT_HANDSHAKE:
+   if !_is_only_nst(pt[..pn]): fail badtls
+  else: fail badrec
+  skips+=1; if skips>16: fail badrec
+ 0
+
+/// Client-side in-flight TLS 1.3 handshake state (owned; M3b auto-destroys `tr`).
+struct ClientHandshake:
+ group half; sid_len byte; sid byte[32]; dk byte[2432]; tr tls13.Transcript
+
+/// Server-side in-flight TLS 1.3 handshake state (owned; M3b auto-destroys `tr`).
+struct ServerHandshake:
+ group half; tr tls13.Transcript; ks tls13.KeySchedule; hs_r, app_r, app_w tls13.TrafficState
+
+/// Authenticated TLS 1.3 stream over an owned `net.TcpStream`.
+/// Call `shutdown()` to send encrypted `close_notify`, or let M3b auto-call `close()`.
+struct TlsStream:
+ conn net.TcpStream; tx, rx tls13.TrafficState; rbuf str.Buf; roff uint
+ group half; closed, peer_eof bool
+
+/// Encrypts `data` into RFC 8446 `<= 16384`-byte `TLSCiphertext` records and writes all over TCP.
+TlsStream.write_all(data str)!net|badlen|seqovf|closed uses io:
+ if closed: fail closed
+ if data.len==0: return
+ wire byte[_MAX_WIRE]; off=0
+ while off<data.len:
+  take=data.len-off; if take>tls13.MAX_PLAINTEXT: take=tls13.MAX_PLAINTEXT
+  wn=tls13.encrypt_record_str(&tx,tls13.CT_APP_DATA,data[off..off+take],wire[..])?
+  _=conn.write_str(wire[..wn] as str)?
+  off+=take
+
+/// Reads one encrypted TLS 1.3 record over TCP, skips `NewSessionTicket`, handles `close_notify`
+/// (returning `0` on EOF), and appends decrypted application plaintext to `out`.
+TlsStream.read_record(out *str.Buf) uint!net|eof|badrec|badtag|badlen|seqovf|badtls|closed uses io alloc:
+ if closed: fail closed
+ if roff<rbuf.len:
+  rem=rbuf.len-roff; out.push(rbuf.as_str()[roff..]); rbuf.clear(); roff=0; return rem
+ _read_rec_into(&conn,&rx,&peer_eof,out)?
+
+/// Buffered plaintext read into `buf` (returns `0` on `close_notify` EOF or empty `buf`).
+TlsStream.read(buf []byte) uint!net|eof|badrec|badtag|badlen|seqovf|badtls|closed uses io alloc:
+ if closed: fail closed
+ if buf.len==0: return 0
+ if roff>=rbuf.len:
+  rbuf.clear(); roff=0
+  n=_read_rec_into(&conn,&rx,&peer_eof,&rbuf)?
+  if n==0: return 0
+ if roff>rbuf.len: return 0
+ avail=rbuf.len-roff; take=if buf.len<avail: buf.len else: avail
+ src=rbuf.as_str()[roff..roff+take]; if src.len<take: return 0
+ for i..take: buf[i]=src[i]
+ roff+=take; if roff==rbuf.len { rbuf.clear(); roff=0 }
+ take
+
+/// Closes the underlying TCP socket and read buffer (idempotent; auto-invoked by M3b).
+TlsStream.close() uses io alloc { conn.close(); rbuf.close(); roff=0; closed=true }
+
+/// Sends an encrypted TLS 1.3 `close_notify` alert `[1, 0]` (`ctype = 21`) and closes TCP.
+TlsStream.shutdown() uses io alloc:
+ if !closed:
+  al byte[2]=[ALERT_WARNING,ALERT_CLOSE_NOTIFY]; wire byte[_ALERT_WIRE]
+  wn=tls13.encrypt_record(&tx,tls13.CT_ALERT,al[..],wire[..]) catch { _: 0 as uint }
+  if wn>0: _=conn.write_str(wire[..wn] as str) catch { _: 0 as uint }
+ close()
+
+/// Sends a TLS 1.3 `ClientHello` over `conn` for `group` (`GROUP_X25519_MLKEM768` or `GROUP_X25519`).
+client_start(conn *net.TcpStream,sni str,group half) ClientHandshake!net|badtls|badlen|rand uses io alloc:
+ if group!=tls13.GROUP_X25519_MLKEM768&&group!=tls13.GROUP_X25519: fail badtls
+ hs=ClientHandshake{=group sid_len=32 tr=tls13.transcript_new()}
+ rnd byte[32]; rand.fill_random(rnd[..])?; rand.fill_random(hs.sid[..])?
+ cfg=tls.default_config(sni)
+ vs half[1]=[tls.VER_13]; cs half[1]=[tls13.CS_CHACHA20_POLY1305_SHA256]; gs half[1]=[group]; sa half[1]=[SIG_ED25519]
+ es half[5]=[tls.EXT_SNI,tls.EXT_GROUPS,tls.EXT_SIG_ALGS,tls.EXT_SUP_VERS,tls.EXT_KEY_SHARE]
+ cfg.set_versions(vs[..]); cfg.set_ciphers(cs[..]); cfg.set_groups(gs[..]); cfg.set_sig_algs(sa[..]); cfg.set_key_shares(gs[..]); cfg.set_ext_order(es[..])
+ ks_buf byte[1216]; ks_len=0
+ if group==tls13.GROUP_X25519_MLKEM768 { x25519.hybrid_keygen(ks_buf[..],hs.dk[..])?; ks_len=x25519.HYBRID_EK_BYTES }
+ else { x25519.x25519_keygen(hs.dk[..32],ks_buf[..32])?; ks_len=x25519.KEY_BYTES }
+ wire=tls.encode_client_hello(&cfg,rnd[..],hs.sid[..],ks_buf[..ks_len])?
+ if wire.len<9: fail badtls
+ hs.tr.update(wire.as_str()[5..]); _=conn.write_str(wire.as_str())?; hs
+
+/// Completes the client handshake over `conn`: verifies pinned Ed25519 `Certificate` & `CertificateVerify`
+/// (when `server_pk.len == 32`; `""` selects unauthenticated mode), verifies Server `Finished`, sends Client `Finished`.
+client_finish(conn net.TcpStream,hs *ClientHandshake,server_pk str) TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf uses io alloc:
+ if server_pk.len!=0&&server_pk.len!=ed25519.PK_BYTES: fail badlen
+ auth=server_pk.len==ed25519.PK_BYTES
+ rec=str.buf_new(); ct,_=_read_rec_buf(&conn,tls13.MAX_PLAINTEXT,&rec)?
+ if ct!=tls13.CT_HANDSHAKE: fail badrec
+ sh=tls.parse_server_hello(rec.as_str())?
+ if sh.is_hrr||sh.selected_ver!=tls.VER_13||sh.cipher!=tls13.CS_CHACHA20_POLY1305_SHA256||sh.key_share_group!=hs.group: fail badtls
+ sh_hs=rec.as_str()[5..]; echo_sid,server_ks=tls13.sh_extract(sh_hs,hs.group) else badtls
+ if echo_sid.len!=(hs.sid_len as uint)||!crypto.ct_eq_str(echo_sid,hs.sid[..hs.sid_len as uint] as str): fail badtls
+ ss byte[64]; ss_len=0; dk_ok=true
+ if hs.group==tls13.GROUP_X25519_MLKEM768 { x25519.hybrid_decaps_str(hs.dk[..] as str,server_ks,ss[..]) catch { _: dk_ok=false }; ss_len=x25519.HYBRID_SS_BYTES }
+ else { x25519.x25519_str(hs.dk[..32] as str,server_ks,ss[..32]) catch { _: dk_ok=false }; ss_len=x25519.KEY_BYTES }
+ for i..hs.dk.len: hs.dk[i]=0
+ if !dk_ok { for i..64 { ss[i]=0 }; fail badtls }
+ hs.tr.update(sh_hs); tr_ch_sh byte[32]; hs.tr.hash(tr_ch_sh[..])?
+ ks=tls13.key_schedule_init("")?; ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
+ for i..64: ss[i]=0
+ hs_r=tls13.traffic_state(ks.server_hs_secret[..] as str)?; hs_w=tls13.traffic_state(ks.client_hs_secret[..] as str)?
+ stage byte=0; got_ccs=false; hs_buf=str.buf_new(); pt byte[_REC_PT_CAP]; recs=0
+ while stage<4:
+  recs+=1; if recs>32: fail badrec
+  rct,rlen=_read_rec_buf(&conn,tls13.MAX_CIPHERTEXT,&rec)?
+  if rct==tls13.CT_CHANGE_CIPHER { if got_ccs||rlen!=1||rec.len<6||rec[5]!=1 { fail badrec }; got_ccs=true; continue }
+  if rct!=tls13.CT_APP_DATA: fail badrec
+  ict,pn=tls13.decrypt_record_str(&hs_r,rec.as_str(),pt[..])?
+  if ict!=tls13.CT_HANDSHAKE: fail badrec
+  hs_buf.push(pt[..pn] as str); mo=0
+  while true:
+   s=hs_buf.as_str(); if mo>=s.len||s.len-mo<4: break
+   mt=s[mo]; ml=_u24_be(s,mo+1); if ml>s.len-mo-4: break
+   msg=s[mo..mo+4+ml]; mo+=4+ml
+   if stage==0:
+    if mt!=tls13.HS_ENC_EXTENSIONS||ml<2||_u16_be(msg,4)!=ml-2: fail badtls
+    hs.tr.update(msg); stage=if auth: 1 else: 3
+   elif stage==1:
+    if mt!=HS_CERTIFICATE: fail badcert
+    cpk=_parse_cert_pk(msg)?; if !crypto.ct_eq_str(cpk,server_pk): fail badcert
+    hs.tr.update(msg); stage=2
+   elif stage==2:
+    if mt!=HS_CERT_VERIFY: fail badcert
+    tr_cert byte[32]; hs.tr.hash(tr_cert[..])?; _verify_cert_verify(msg,server_pk,tr_cert[..] as str)?
+    hs.tr.update(msg); stage=3
+   elif stage==3:
+    if mt!=tls13.HS_FINISHED||ml!=tls13.HASH_BYTES: fail badtls
+    tr_pre byte[32]; hs.tr.hash(tr_pre[..])?; exp_sf byte[32]; tls13.finished_verify(ks.server_hs_secret[..] as str,tr_pre[..] as str,exp_sf[..])?
+    if !crypto.ct_eq_str(exp_sf[..] as str,msg[4..]): fail badfin
+    hs.tr.update(msg); stage=4
+   else: fail badtls
+  if mo>0:
+   if mo==hs_buf.len: hs_buf.clear()
+   else { tmp=str.buf_new(); tmp.push(hs_buf.as_str()[mo..]); hs_buf.clear(); hs_buf.push(tmp.as_str()) }
+  if stage==4&&hs_buf.len>0: fail badtls
+ tr_sf byte[32]; hs.tr.hash(tr_sf[..])?; ks.derive_master(tr_sf[..] as str)?
+ app_r=tls13.traffic_state(ks.server_app_secret[..] as str)?; app_w=tls13.traffic_state(ks.client_app_secret[..] as str)?
+ cf_vd byte[32]; tls13.finished_verify(ks.client_hs_secret[..] as str,tr_sf[..] as str,cf_vd[..])?
+ cf_hs byte[36]; cf_hs[0]=tls13.HS_FINISHED; cf_hs[3]=tls13.HASH_BYTES as byte; for i..32 { cf_hs[4+i]=cf_vd[i] }
+ hs.tr.update(cf_hs[..] as str)
+ cf_rec byte[58]; cn=tls13.encrypt_record(&hs_w,tls13.CT_HANDSHAKE,cf_hs[..],cf_rec[..])?
+ _=conn.write_str(cf_rec[..cn] as str)?
+ TlsStream{=conn tx=app_w rx=app_r rbuf=str.buf_new() roff=0 group=hs.group closed=false peer_eof=false}
+
+/// Reads `ClientHello` from `conn`, runs key exchange (`want_group == 0` prefers PQ else X25519),
+/// signs Ed25519 `CertificateVerify` (when `server_seed`/`server_pk` are 32 B; `""` = unauth), and sends server flight.
+server_start(conn *net.TcpStream,server_seed,server_pk str,want_group half) ServerHandshake!net|eof|badtls|badrec|badlen|seqovf|rand uses io alloc:
+ auth=server_seed.len>0||server_pk.len>0
+ if auth&&(server_seed.len!=ed25519.SEED_BYTES||server_pk.len!=ed25519.PK_BYTES): fail badlen
+ if want_group!=0&&want_group!=tls13.GROUP_X25519_MLKEM768&&want_group!=tls13.GROUP_X25519: fail badtls
+ ch_raw=str.buf_new(); ct,_=_read_rec_buf(conn,tls13.MAX_PLAINTEXT,&ch_raw)?
+ if ct!=tls13.CT_HANDSHAKE: fail badrec
+ ch=tls.parse_client_hello(ch_raw.as_str())?
+ has13=false; for v in ch.versions { if v==tls.VER_13: has13=true }
+ has_cc=false; for c in ch.ciphers { if c==tls13.CS_CHACHA20_POLY1305_SHA256: has_cc=true }
+ if !has13||!has_cc: fail badtls
+ sel half=0
+ if want_group!=0 { for g in ch.key_share_groups { if g==want_group: sel=want_group } }
+ else:
+  for g in ch.key_share_groups { if g==tls13.GROUP_X25519_MLKEM768: sel=tls13.GROUP_X25519_MLKEM768 }
+  if sel==0: for g in ch.key_share_groups { if g==tls13.GROUP_X25519: sel=tls13.GROUP_X25519 }
+ if sel==0: fail badtls
+ ch_hs=ch_raw.as_str()[5..]; sid,cli_ks=tls13.ch_extract(ch_hs,sel) else badtls
+ srv_ks byte[1120]; srv_klen=0; ss byte[64]; ss_len=0; ok=true
+ if sel==tls13.GROUP_X25519_MLKEM768:
+  x25519.hybrid_encaps_str(cli_ks,srv_ks[..],ss[..]) catch { rand: fail rand _: ok=false }
+  srv_klen=x25519.HYBRID_CT_BYTES; ss_len=x25519.HYBRID_SS_BYTES
+ else:
+  ssk byte[32]; x25519.x25519_keygen(ssk[..],srv_ks[..32])?
+  x25519.x25519_str(ssk[..] as str,cli_ks,ss[..32]) catch { _: ok=false }
+  for i..32 { ssk[i]=0 }; srv_klen=x25519.KEY_BYTES; ss_len=x25519.KEY_BYTES
+ if !ok { for i..64 { ss[i]=0 }; fail badtls }
+ rnd byte[32]; rand.fill_random(rnd[..])?
+ sh_rec=tls13.encode_server_hello(rnd[..] as str,sid,sel,srv_ks[..srv_klen] as str)
+ hs=ServerHandshake{group=sel tr=tls13.transcript_new()}
+ hs.tr.update(ch_hs); hs.tr.update(sh_rec.as_str()[5..])
+ tr_ch_sh byte[32]; hs.tr.hash(tr_ch_sh[..])?
+ hs.ks=tls13.key_schedule_init("")?; hs.ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
+ for i..64: ss[i]=0
+ hs_w=tls13.traffic_state(hs.ks.server_hs_secret[..] as str)?; hs.hs_r=tls13.traffic_state(hs.ks.client_hs_secret[..] as str)?
+ flight=str.buf_with_cap(sh_rec.len+256); flight.push(sh_rec.as_str())
+ ee_hs byte[6]=[tls13.HS_ENC_EXTENSIONS,0,0,2,0,0]; hs.tr.update(ee_hs[..] as str)
+ if auth:
+  cert_hs byte[_CERT_HS_BYTES]; _encode_cert(server_pk,cert_hs[..])?; hs.tr.update(cert_hs[..] as str)
+  ee_cert byte[_EE_CERT_BYTES]; for i..6 { ee_cert[i]=ee_hs[i] }; for i.._CERT_HS_BYTES { ee_cert[6+i]=cert_hs[i] }
+  _push_enc(&hs_w,tls13.CT_HANDSHAKE,ee_cert[..],&flight)?
+  tr_cert byte[32]; hs.tr.hash(tr_cert[..])?
+  cv_hs byte[_CV_HS_BYTES]; _encode_cert_verify(server_seed,server_pk,tr_cert[..] as str,cv_hs[..])?; hs.tr.update(cv_hs[..] as str)
+  _push_enc(&hs_w,tls13.CT_HANDSHAKE,cv_hs[..],&flight)?
+ else: _push_enc(&hs_w,tls13.CT_HANDSHAKE,ee_hs[..],&flight)?
+ tr_pre byte[32]; hs.tr.hash(tr_pre[..])?; sf_vd byte[32]; tls13.finished_verify(hs.ks.server_hs_secret[..] as str,tr_pre[..] as str,sf_vd[..])?
+ sf_hs byte[36]; sf_hs[0]=tls13.HS_FINISHED; sf_hs[3]=tls13.HASH_BYTES as byte; for i..32 { sf_hs[4+i]=sf_vd[i] }
+ hs.tr.update(sf_hs[..] as str); _push_enc(&hs_w,tls13.CT_HANDSHAKE,sf_hs[..],&flight)?
+ tr_sf byte[32]; hs.tr.hash(tr_sf[..])?; hs.ks.derive_master(tr_sf[..] as str)?
+ hs.app_w=tls13.traffic_state(hs.ks.server_app_secret[..] as str)?; hs.app_r=tls13.traffic_state(hs.ks.client_app_secret[..] as str)?
+ _=conn.write_str(flight.as_str())?; hs
+
+/// Completes the server handshake over `conn`: reads & verifies encrypted Client `Finished`.
+server_finish(conn net.TcpStream,hs *ServerHandshake) TlsStream!net|eof|badtls|badrec|badtag|badfin|badlen|seqovf uses io alloc:
+ rec=str.buf_new(); got_ccs=false
+ while true:
+  rct,rlen=_read_rec_buf(&conn,tls13.MAX_CIPHERTEXT,&rec)?
+  if rct==tls13.CT_CHANGE_CIPHER { if got_ccs||rlen!=1||rec.len<6||rec[5]!=1 { fail badrec }; got_ccs=true; continue }
+  if rct!=tls13.CT_APP_DATA: fail badrec
+  break
+ pt byte[_REC_PT_CAP]; ict,pn=tls13.decrypt_record_str(&hs.hs_r,rec.as_str(),pt[..])?
+ if ict!=tls13.CT_HANDSHAKE||pn!=36||pt[0]!=tls13.HS_FINISHED||pt[1]!=0||pt[2]!=0||pt[3]!=(tls13.HASH_BYTES as byte): fail badtls
+ tr_sf byte[32]; hs.tr.hash(tr_sf[..])?; exp_cf byte[32]; tls13.finished_verify(hs.ks.client_hs_secret[..] as str,tr_sf[..] as str,exp_cf[..])?
+ if !crypto.ct_eq_str(exp_cf[..] as str,pt[4..36] as str): fail badfin
+ hs.tr.update(pt[..36] as str)
+ TlsStream{=conn tx=hs.app_w rx=hs.app_r rbuf=str.buf_new() roff=0 group=hs.group closed=false peer_eof=false}
+
+/// Connects via TCP and completes an authenticated TLS 1.3 handshake for `group`.
+dial_group(host str,port uint,server_pk,sni str,group half) TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
+ conn=net.connect(host,port)?; hs=client_start(&conn,sni,group)?; client_finish(conn,&hs,server_pk)?
+
+/// Connects with post-quantum `X25519MLKEM768` + Ed25519 server key pinning (`server_pk` = 32 B, or `""` unauth).
+dial_pq(host str,port uint,server_pk,sni str) TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
+ dial_group(host,port,server_pk,sni,tls13.GROUP_X25519_MLKEM768)?
+
+/// Connects with classical `X25519` + Ed25519 server key pinning (`server_pk` = 32 B, or `""` unauth).
+dial_x25519(host str,port uint,server_pk,sni str) TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
+ dial_group(host,port,server_pk,sni,tls13.GROUP_X25519)?
+
+/// Accepts a TLS 1.3 handshake on `conn` enforcing `group` (`0` = PQ preferred else X25519).
+accept_group(conn net.TcpStream,server_seed,server_pk str,group half) TlsStream!net|eof|badtls|badrec|badtag|badfin|badlen|seqovf|rand uses io alloc:
+ hs=server_start(&conn,server_seed,server_pk,group)?; server_finish(conn,&hs)?
+
+/// Accepts a post-quantum `X25519MLKEM768` authenticated TLS 1.3 connection.
+accept_pq(conn net.TcpStream,server_seed,server_pk str) TlsStream!net|eof|badtls|badrec|badtag|badfin|badlen|seqovf|rand uses io alloc:
+ accept_group(conn,server_seed,server_pk,tls13.GROUP_X25519_MLKEM768)?
+
+/// Accepts a classical `X25519` authenticated TLS 1.3 connection.
+accept_x25519(conn net.TcpStream,server_seed,server_pk str) TlsStream!net|eof|badtls|badrec|badtag|badfin|badlen|seqovf|rand uses io alloc:
+ accept_group(conn,server_seed,server_pk,tls13.GROUP_X25519)?
+
+/// Accepts an authenticated TLS 1.3 connection (prefers `X25519MLKEM768`, falls back to `X25519`).
+accept(conn net.TcpStream,server_seed,server_pk str) TlsStream!net|eof|badtls|badrec|badtag|badfin|badlen|seqovf|rand uses io alloc:
+ accept_group(conn,server_seed,server_pk,0)?
+
+test "tls_net RFC 8446 §4.4.3 CertificateVerify framing and tamper rejection":
+ seed byte[32]; pk byte[32]; ed25519.keygen(seed[..],pk[..])?
+ h byte[32]; for i..32 { h[i]=(i*9+5) as byte }
+ inp byte[130]; cert_verify_input(h[..] as str,inp[..])?
+ for i..64: assert(inp[i]==0x20)
+ assert(inp[64..97] as str=="TLS 1.3, server CertificateVerify"&&inp[97]==0&&inp[98..130] as str==h[..] as str)
+ cert byte[_CERT_HS_BYTES]; _encode_cert(pk[..] as str,cert[..])?
+ assert(tls.parse_cert_list(cert[..] as str,true)?==1&&_parse_cert_pk(cert[..] as str)?==pk[..] as str)
+ cv byte[_CV_HS_BYTES]; _encode_cert_verify(seed[..] as str,pk[..] as str,h[..] as str,cv[..])?
+ assert(cv[0]==HS_CERT_VERIFY&&_u24_be(cv[..] as str,1)==68&&_u16_be(cv[..] as str,4)==(SIG_ED25519 as uint)&&_u16_be(cv[..] as str,6)==64)
+ _verify_cert_verify(cv[..] as str,pk[..] as str,h[..] as str)?
+ bad_pk byte[32]; for i..32 { bad_pk[i]=pk[i] }; bad_pk[0]^=1
+ got_pk=false; _verify_cert_verify(cv[..] as str,bad_pk[..] as str,h[..] as str) !badcert: got_pk=true
+ cv[20]^=0x80; got_sig=false; _verify_cert_verify(cv[..] as str,pk[..] as str,h[..] as str) !badcert: got_sig=true
+ cv[20]^=0x80; cv[5]=0x08; got_alg=false; _verify_cert_verify(cv[..] as str,pk[..] as str,h[..] as str) !badcert: got_alg=true
+ got_bl=false; cert_verify_input(h[..31] as str,inp[..]) !badlen: got_bl=true
+ assert(got_pk&&got_sig&&got_alg&&got_bl)
+
+test "tls_net loopback TCP PQ X25519MLKEM768 >20KiB chunks, NST skip, and close_notify":
+ ln=net.listen("127.0.0.1",0)?; port=ln.port()?
+ seed byte[32]; pk byte[32]; ed25519.keygen(seed[..],pk[..])?
+ big=str.buf_with_cap(24576); for i..24576 { big.push_byte(((i*29+11)&0xff) as byte) }
+ c_tcp=net.connect("127.0.0.1",port)?; s_tcp=ln.accept()?
+ ch=client_start(&c_tcp,"pq.local",tls13.GROUP_X25519_MLKEM768)?
+ sh=server_start(&s_tcp,seed[..] as str,pk[..] as str,tls13.GROUP_X25519_MLKEM768)?
+ cli=client_finish(c_tcp,&ch,pk[..] as str)?; srv=server_finish(s_tcp,&sh)?
+ assert(cli.group==tls13.GROUP_X25519_MLKEM768&&srv.group==tls13.GROUP_X25519_MLKEM768&&!cli.closed&&!srv.closed)
+ // >20 KiB payload auto-chunked into 16384B + 8192B encrypted TLS 1.3 records over loopback TCP.
+ cli.write_all(big.as_str())?
+ got=str.buf_with_cap(24576)
+ n1=srv.read_record(&got)?; n2=srv.read_record(&got)?
+ assert(n1==16384&&n2==8192&&got.as_str()==big.as_str())
+ // Post-handshake NewSessionTicket skipped transparently + buffered partial `read()` + `read_record()`.
+ nst byte[12]=[HS_NEW_SESSION_TICKET,0,0,8,0,0,0,1,0,0,0,2]; nwire byte[64]
+ nwn=tls13.encrypt_record(&srv.tx,tls13.CT_HANDSHAKE,nst[..],nwire[..])?
+ _=srv.conn.write_str(nwire[..nwn] as str)?
+ srv.write_all("hello PQ TLS 1.3 TCP!")?
+ part byte[8]; r1=cli.read(part[..])?; assert(r1==8&&part[..] as str=="hello PQ")
+ tail=str.buf_new(); r2=cli.read_record(&tail)?; assert(r2==13&&tail.as_str()==" TLS 1.3 TCP!")
+ // Encrypted close_notify alert -> clean 0 EOF on peer.
+ srv.shutdown(); eof_b=str.buf_new()
+ assert(cli.read_record(&eof_b)?==0&&cli.peer_eof&&cli.read_record(&eof_b)?==0)
+ cli.shutdown()
+
+test "tls_net loopback TCP X25519 auth, badcert rejection, downgrade, unauth, and EOF":
+ ln=net.listen("127.0.0.1",0)?; port=ln.port()?
+ seed byte[32]; pk byte[32]; ed25519.keygen(seed[..],pk[..])?
+ c1=net.connect("127.0.0.1",port)?; s1=ln.accept()?
+ ch1=client_start(&c1,"x25519.local",tls13.GROUP_X25519)?
+ sh1=server_start(&s1,seed[..] as str,pk[..] as str,tls13.GROUP_X25519)?
+ cli1=client_finish(c1,&ch1,pk[..] as str)?; srv1=server_finish(s1,&sh1)?
+ assert(cli1.group==tls13.GROUP_X25519&&srv1.group==tls13.GROUP_X25519)
+ cli1.write_all("x25519 ping")?; rb=str.buf_new(); assert(srv1.read_record(&rb)?==11&&rb.as_str()=="x25519 ping")
+ srv1.shutdown(); assert(cli1.read_record(&rb)?==0&&cli1.peer_eof); cli1.shutdown()
+ // Wrong pinned server pubkey over real PQ TCP must fail `badcert`.
+ bad_pk byte[32]; for i..32 { bad_pk[i]=pk[i] }; bad_pk[31]^=0x40
+ c2=net.connect("127.0.0.1",port)?; s2=ln.accept()?
+ ch2=client_start(&c2,"wrong.local",tls13.GROUP_X25519_MLKEM768)?
+ _sh2=server_start(&s2,seed[..] as str,pk[..] as str,0)?
+ rej_pk=false
+ _=client_finish(c2,&ch2,bad_pk[..] as str) catch { badcert: { rej_pk=true; TlsStream{conn=net.TcpStream{fd=-1} closed=true} } _: TlsStream{conn=net.TcpStream{fd=-1} closed=true} }
+ assert(rej_pk)
+ // Downgrade (unauth server vs auth client) must fail `badcert`; mutual unauth + abrupt EOF -> `eof`.
+ c3=net.connect("127.0.0.1",port)?; s3=ln.accept()?
+ ch3=client_start(&c3,"down.local",tls13.GROUP_X25519)?
+ _sh3=server_start(&s3,"","",0)?; rej_down=false
+ _=client_finish(c3,&ch3,pk[..] as str) catch { badcert: { rej_down=true; TlsStream{conn=net.TcpStream{fd=-1} closed=true} } _: TlsStream{conn=net.TcpStream{fd=-1} closed=true} }
+ assert(rej_down)
+ c4=net.connect("127.0.0.1",port)?; s4=ln.accept()?
+ ch4=client_start(&c4,"unauth.local",tls13.GROUP_X25519)?
+ sh4=server_start(&s4,"","",0)?
+ ucli=client_finish(c4,&ch4,"")?; usrv=server_finish(s4,&sh4)?
+ usrv.write_all("unauth ok")?; ub=str.buf_new(); assert(ucli.read_record(&ub)?==9&&ub.as_str()=="unauth ok")
+ usrv.close(); got_eof=false
+ _=ucli.read_record(&ub) catch { eof: { got_eof=true; 0 as uint } _: 0 as uint }
+ closed_st=TlsStream{conn=net.TcpStream{fd=-1} closed=true}; got_cl=false
+ closed_st.write_all("x") catch { closed: got_cl=true _: {} }
+ got_cr=false; _=closed_st.read_record(&ub) catch { closed: { got_cr=true; 0 as uint } _: 0 as uint }
+ assert(got_eof&&got_cl&&got_cr)

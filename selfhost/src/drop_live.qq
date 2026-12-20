@@ -3,7 +3,7 @@
 import ast.*; import drop_plan.*; import safety_state.*; import safety_util.*; import tys.*
 LV_LIVE = 1 as byte; LV_DEAD = 2 as byte; LV_BOTH = 3 as byte
 AK_EXPR = 0 as byte; AK_STMT = 1 as byte; AK_IF = 2 as byte; AK_ELIF = 3 as byte; AK_MATCH = 4 as byte
-DEST_READ = 0 as byte; DEST_MOVE = 1 as byte; DEST_RET = 2 as byte; DEST_STMT = 3 as byte; DEST_DISC = 4 as byte
+DEST_READ = 0 as byte; DEST_MOVE = 1 as byte; DEST_RET = 2 as byte; DEST_STMT = 3 as byte; DEST_DISC = 4 as byte; DEST_PLACE = 5 as byte
 
 dest_takes(d byte) bool: d == DEST_MOVE || d == DEST_RET || d == DEST_DISC
 dest_discards(d byte) bool: d == DEST_STMT || d == DEST_DISC
@@ -182,12 +182,8 @@ struct LiveCtx:
  loc_info Vec<LocDrop>; pend_vid, unp_sid Vec<uint>; acts Vec<RawAct>; reps Vec<RawRep>; unps Vec<UnpDrop>; pends Vec<PendDrop>
  rep_idx, act_seen, unp_seen, pend_seen map.U64Map
 
-live_new() LiveCtx uses alloc mem:
- LiveCtx{fid=NO nloc=0 arg_eid=NO br_key=NO br_kind=0 active=false in_ambig=false elig=vec.new<byte>() exit_live=vec.new<byte>() need_flag=vec.new<byte>() has_rep=vec.new<byte>() loc_info=vec.new<LocDrop>() pend_vid=vec.new<uint>() unp_sid=vec.new<uint>() acts=vec.new<RawAct>() reps=vec.new<RawRep>() unps=vec.new<UnpDrop>() pends=vec.new<PendDrop>() rep_idx=map.u64_new() act_seen=map.u64_new() unp_seen=map.u64_new() pend_seen=map.u64_new()}
-
-LiveCtx.close() uses alloc:
- elig.close(); exit_live.close(); need_flag.close(); has_rep.close(); loc_info.close(); pend_vid.close()
- acts.close(); reps.close(); unps.close(); unp_sid.close(); pends.close(); rep_idx.close(); act_seen.close(); unp_seen.close(); pend_seen.close()
+live_new() LiveCtx:
+ LiveCtx{fid=NO arg_eid=NO br_key=NO rep_idx=map.u64_new() act_seen=map.u64_new() unp_seen=map.u64_new() pend_seen=map.u64_new()}
 
 live_reset(lc *LiveCtx, fid, nloc uint) uses alloc:
  lc.fid = fid; lc.nloc = nloc; lc.arg_eid = NO; lc.br_key = NO; lc.br_kind = 0; lc.active = false; lc.in_ambig = false
@@ -209,9 +205,16 @@ union_live_loop(dst *State, src *State, born const *Vec<uint>, myl uint) bool:
  if n > 0 && src.live.len >= n { for i..n { if i >= bl || born[i] < myl { nv = dst.live[i] | src.live[i]; if nv != dst.live[i] { dst.live[i] = nv; ch = true } } } }
  ch
 
+_act_key(kind byte,key,lid uint,val byte) uint: ((kind as uint)<<56)^(key<<22)^(lid<<1)^(val as uint)
+
+// An earlier operand transfers at aggregate construction, after fallible siblings.
+transferred(lc *LiveCtx,v,id,parent uint) bool:
+ if v>=lc.nloc || lc.elig[v]==0: return false
+ lc.act_seen.has(_act_key(AK_EXPR,id,v,ACT_DISARM)) || (parent!=NO && lc.act_seen.has(_act_key(AK_EXPR,parent,v,ACT_DISARM)))
+
 _add_act(lc *LiveCtx, kind byte, key, lid uint, val byte) uses alloc mem:
  if key == NO || lid >= lc.nloc || lc.elig[lid] == 0: return
- k = ((kind as uint) << 56) ^ (key << 22) ^ (lid << 1) ^ (val as uint)
+ k=_act_key(kind,key,lid,val)
  if lc.act_seen.has(k): return
  lc.act_seen.set(k, 1); lc.acts.push(RawAct{=key lid kind val})
 
@@ -235,13 +238,13 @@ end_late(sc *SCtx, eid, pm, cm uint, st *State) uses alloc mem:
  for i in pm..lc.pend_vid.len { v = lc.pend_vid[i]; if v < st.live.len { st.live[v] = LV_DEAD }; _add_act(lc, AK_EXPR, eid, v, ACT_DISARM) }
  lc.pend_vid.len = pm; sc.cleanups.len = cm
 
-note_temp(sc *SCtx, eid uint, in_trust, is_discard bool) uses alloc mem:
+note_temp(sc *SCtx, eid uint, in_trust, is_discard bool, is_index bool = false) uses alloc mem:
  lc = &sc.dl
  if lc.fid == NO || lc.pend_seen.has(eid): return
  ex = sc.sm.ctx.exprs[eid]; ty = sc.sm.einfo[eid].ty
  if ty == NO || ty == T_ERR: return
  lc.pend_seen.set(eid, 1); lc.active = true
- lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col in_trust=in_trust is_discard=is_discard})
+ lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col in_trust=in_trust is_discard=is_discard is_index=is_index})
 
 note_no_skip(sc *SCtx, eid uint) uses alloc mem:
  lc = &sc.dl
@@ -343,9 +346,9 @@ run_imp_cleanup(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
  ty = sc.dl.loc_info[v].ty
  if partial_drop(sc, st, v, "", ty):
   nm = lname(sc, v); emit_e123(sc, it.cid, it.fi, it.ln, it.col, trust { pool.join3(&sc.sm.ctx.sp, "cannot implicitly close '", nm, "' with a closed field") })
- _=safety_defer.check_cleanup_borrow(sc, st, v, ty, it.cid, it.fi, it.ln, it.col)
+ _=safety_defer.check_cleanup_borrow(sc, st, v, ty, it.cid, it.fi, it.ln, it.col, implicit=true)
  n = sc.iter_own.len; sc.iter_own.len = 0
- invalidate_owner(sc, st, v, NO, it.cid | (1 << 30), it.fi, it.ln, it.col)
+ invalidate_owner(sc, st, v, NO, it.cid | (1 << 30), it.fi, it.ln, it.col, true)
  sc.iter_own.len = n
  if st.arena.len > 0: invalidate_arena_owner(st, v)
 
@@ -412,3 +415,51 @@ commit_fn(lc *LiveCtx, sm *Sema, fid uint) uses alloc mem:
   for j in i..lc.unps.len { if lc.unp_sid[j] == sid: d.unp_drops.push(lc.unps[j]) }
   d.unp_map.set(sid, (s0 << 32) | (d.unp_drops.len - s0))
  for i..lc.pends.len: d.pend_drops.push(lc.pends[i])
+
+_plain(sm *Sema, ty uint) bool:
+ if ty == NO: return false
+ t = sm.unwrap_opts(ty)
+ t == T_BOOL || sm.is_int(t) || sm.is_float(t)
+
+// A copied handle may have an empty borrow summary. Require construction,
+// recursively excluding borrowed owners and hidden control-flow exits.
+_fresh_constructor(sm *Sema, id uint) bool:
+ ex = sm.ctx.exprs[id]
+ if ex.kind == EK_STRUCT:
+  for i..ex.c { if !_fresh_constructor(sm, sm.ctx.lfields[ex.b + i].val): return false }
+  return true
+ if ex.kind == EK_FSTR:
+  for i..ex.c { if fstr.expr_may_exit(sm.ctx, sm.ctx.ids[ex.a + i]): return false }
+  return true
+ _plain(sm, sm.einfo[id].ty) && !fstr.expr_may_exit(sm.ctx, id)
+
+_fresh_base(sm *Sema, base uint, index bool) bool:
+ id = base
+ while true:
+  ex = &sm.ctx.exprs[id]
+  if ex.kind == EK_TRY { id = ex.a; continue }
+  if ex.kind == EK_CAST && sm.einfo[id].ty == sm.einfo[ex.b].ty { id = ex.b; continue }
+  if ex.kind == EK_FSTR: return true
+  if ex.kind == EK_STRUCT: return _fresh_constructor(sm, id)
+  if ex.kind != EK_CALL: return false
+  ci = &sm.einfo[ex.a]
+  if ci.rk != RK_FN: return false
+  f = &sm.fns[ci.r1]
+  if f.recv != NO: return false
+  n = f.body_n; start = f.body_s; fid = ci.r1
+  if index && safety_field.fresh_storage(sm, fid, sm.einfo[base].ty): return true
+  v = safety_pointer.getter_result(sm, fid)
+  if v == NO && n == 2:
+   first = sm.ctx.stmts[sm.ctx.ids[start]]; last = sm.ctx.stmts[sm.ctx.ids[start + 1]]
+   if first.kind == SK_GUARD && first.b == GK_FAIL && !fstr.expr_may_exit(sm.ctx, first.a):
+    if last.kind in SK_EXPR,SK_RETURN: v = last.a
+  return v != NO && _fresh_constructor(sm, v)
+ false
+
+plan_projection(sc *SCtx, id, base uint, dest byte) uses alloc mem io:
+ sm = sc.sm
+ if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, base):
+  index = sm.ctx.exprs[id].kind == EK_INDEX
+  copy = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
+  if copy && _fresh_base(sm, base, index) { note_temp(sc, base, sc.in_trust, false, index); return }
+ safety_borrow.warn_projection(sc, base)

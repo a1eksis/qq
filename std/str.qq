@@ -48,23 +48,23 @@ _hits(x uint) uint: ((x-_SWAR_ONES)&(~x))&_SWAR_HIGH
 _mismatch(h,q str,i uint) uint { d=1; while d+1<q.len&&(h[i+d]==q[d]||q[d]==q[0]) { d++ }; d }
 _skip_run(q str,pat uint) uint { i=q.len-1; while i>8&&trust { _u64_le(q.ptr,i-7) }==pat { i-=8 }; i }
 
+// After the first miss, advance 1..8 bytes so all remaining words fit.
 index_of_byte(s str,ch byte) ?uint:
- i=0; n=s.len; pat=_splat(ch)
- trust:
-  p=s.ptr; while n-i>=8:
-   m=_hits(_u64_le(p,i)^pat)
-   if m!=0: return i+(ctz(m)>>3)
-   i+=8
-  while i<n { if p[i]==ch: return i; i++ }
+ n=s.len
+ if n<8 { for i..n { if s[i]==ch: return i }; return none }
+ i=0; step=(n-1)%8+1; pat=_splat(ch)
+ while i<n:
+  m=_hits(trust { _u64_le(s.ptr,i) }^pat); if m!=0: return i+(ctz(m)>>3)
+  i+=step; step=8
  none
 
 last_index_of_byte(s str,ch byte) ?uint:
- i=s.len; pat=_splat(ch)
- while i>=8:
-  m=_hits(bswap64(trust { _u64_le(s.ptr,i-8) })^pat)
-  if m!=0: return i-1-(ctz(m)>>3)
-  i-=8
- while i>0 { i--; if s[i]==ch: return i }
+ i=s.len
+ if i<8 { while i>0 { i--; if s[i]==ch: return i }; return none }
+ step=(i-1)%8+1; pat=_splat(ch)
+ while i>0:
+  m=_hits(bswap64(trust { _u64_le(s.ptr,i-8) })^pat); if m!=0: return i-1-(ctz(m)>>3)
+  i-=step; step=8
  none
 
 // Use Two-Way once failed long comparisons total more than hay.len bytes.
@@ -93,8 +93,8 @@ _two_way(h,q str,start uint,back bool) ?uint:
 
 /// Returns byte index of first occurrence of `needle` in `hay` (or `none`).
 find(hay,needle str) ?uint:
- nl=needle.len; if nl==0 { return 0 }; if nl>hay.len: return none
- if nl==1: return index_of_byte(hay,needle[0])
+ nl=needle.len; if nl==1: return index_of_byte(hay,needle[0])
+ if nl==0 { return 0 }; if nl>hay.len: return none
  first=needle[0]; p0=_splat(first); span=if nl>=16: _skip_run(needle,p0) else: nl-1; while span>1&&needle[span]==first: span--
  orig=span; p1=_splat(needle[span]); lim=hay.len-nl+1; i=0; cost=0
  trust:
@@ -114,8 +114,8 @@ rsplit_once(s,sep str) ?(str,str) { i=rfind(s,sep)?; (s[..i],s[i+sep.len..]) }
 
 /// Returns byte index of last occurrence of `needle` in `hay` (or `none`).
 rfind(hay,needle str) ?uint:
- nl=needle.len; if nl==0 { return hay.len }; if nl>hay.len: return none
- if nl==1: return last_index_of_byte(hay,needle[0])
+ nl=needle.len; if nl==1: return last_index_of_byte(hay,needle[0])
+ if nl==0 { return hay.len }; if nl>hay.len: return none
  first=needle[0]; p0=_splat(first); span=if nl>=16: _skip_run(needle,p0) else: nl-1; while span>1&&needle[span]==first: span--
  i=hay.len-nl+1; cost=0; if i>=64: i=1+last_index_of_byte(hay[span..span+i],needle[span])?
  orig=span; p1=_splat(needle[span])
@@ -153,16 +153,15 @@ _is_cont(b byte) bool: (b&0xc0)==0x80
 is_utf8(s str) bool:
  i=0; n=s.len
  trust:
-  p=s.ptr as const *byte
-  while i<n:
+  p=s.ptr; while i<n:
    b=p[i]
    if b<0x80:
-    if n-i<8 { while i<n&&p[i]<0x80 { i++ }; continue }
-    m=_u64_le(p,i)&_SWAR_HIGH
-    if m==0:
-     while n-i>=32&&((_u64_le(p,i)|_u64_le(p,i+8)|_u64_le(p,i+16)|_u64_le(p,i+24))&_SWAR_HIGH)==0: i+=32
-     while n-i>=8 { m=_u64_le(p,i)&_SWAR_HIGH; if m!=0 { break }; i+=8 }
-     if m==0: continue
+    if n-i<8 { i++; while i<n&&p[i]<0x80 { i++ }; continue }
+    m=_u64_le(p,i)&_SWAR_HIGH; if m==0:
+     first=i+8; while n-i>=32&&((_u64_le(p,i)|_u64_le(p,i+8)|_u64_le(p,i+16)|_u64_le(p,i+24))&_SWAR_HIGH)==0: i+=32
+     i max=first; if i==n: return true
+     while n-i>8 { m=_u64_le(p,i)&_SWAR_HIGH; if m!=0 { break }; i+=8 }
+     if m==0 { i=n-8; m=_u64_le(p,i)&_SWAR_HIGH; if m==0: return true } // Any overlap is known ASCII.
     i+=ctz(m)>>3; b=p[i]
    if b<0xc2||b>0xf4||n-i<2: return false
    c=p[i+1]; if !_is_cont(c): return false
@@ -443,6 +442,7 @@ test "str helpers, parsing, and utf8":
  run.push_buf(&pat); run.push_buf(&pat); run.push("abababab")
  assert((find(run.as_str(),pat.as_str()) ?? 0)==256&&(rfind(run.as_str(),pat.as_str()) ?? 0)==324)
  assert(trim_left("  hi \n")=="hi \n"&&trim_right("  hi \n")=="  hi"&&trim("  hi \n")=="hi")
+ assert((find("0123456789abcdef/","/") ?? 99)==16&&(rfind("/0123456789abcdef","/") ?? 99)==0)
  assert((index_of_byte("abc",'b') ?? 9)==1&&(last_index_of_byte("aba",'a') ?? 9)==2)
  assert(parse_u64("0")?==0&&parse_u64("1_234")?==1234)
  assert(parse_u64("123456789")?==123456789&&parse_u64("123456789012345")?==123456789012345)
@@ -457,7 +457,7 @@ test "str helpers, parsing, and utf8":
  assert(_bad_i64("9223372036854775808")&&_bad_i64("-9223372036854775809"))
  // RFC 3629 UTF-8 valid & invalid sequences.
  assert(is_utf8("1234567🐧")&&!is_utf8("0123456789abcdef0123456789abcde\xf0\x9f\x90"))
- assert(is_utf8("")&&is_utf8("hello ASCII 123"))
+ assert(is_utf8("")&&is_utf8("hello ASCII 123")&&is_utf8("12345678€")&&!is_utf8("12345678\xe2\x82"))
  v2 byte[2]=[0xc3,0xa9]; v3 byte[3]=[0xe2,0x82,0xac]; v4 byte[4]=[0xf0,0x9f,0x98,0x80]; vmax byte[4]=[0xf4,0x8f,0xbf,0xbf]
  assert(is_utf8(v2[..] as str)&&is_utf8(v3[..] as str)&&is_utf8(v4[..] as str)&&is_utf8(vmax[..] as str))
  ov2 byte[2]=[0xc0,0xaf]; ov3 byte[3]=[0xe0,0x9f,0xbf]; ov4 byte[4]=[0xf0,0x8f,0xbf,0xbf]

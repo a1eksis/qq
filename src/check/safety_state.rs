@@ -5,7 +5,7 @@ use super::*;
 
 // A bare place statement reads its source. An explicit _= consumes it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Dest { Read, Move, Return, Statement, Discard }
+pub(super) enum Dest { Read, Place, Move, Return, Statement, Discard }
 
 impl Dest {
     pub fn takes(self) -> bool { matches!(self, Self::Move | Self::Return | Self::Discard) }
@@ -16,6 +16,14 @@ impl Dest {
 
 pub(super) type VarId = u32;
 pub(super) type OwnerPair = (FxSet<VarId>, FxSet<VarId>);
+
+// Preserve the first write for a given owner, including an unknown site.
+pub(super) fn record_invalidation(
+    map: &mut FxMap<VarId, (VarId, Option<Span>)>, src: VarId, owner: VarId, site: Option<Span>,
+) {
+    let prev = map.entry(src).or_insert((owner, site));
+    if prev.0 != owner { *prev = (owner, site); }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Storage { pub mask: u64, pub isolated: bool }
@@ -29,6 +37,8 @@ pub(super) struct State {
     pub live: FxMap<VarId, u8>,
     pub alias: FxSet<VarId>,
     pub param_alias: FxSet<VarId>,
+    pub retained: FxSet<VarId>,
+    pub param_roots: u64,
     pub raii: FxSet<VarId>,
     pub deferred: FxSet<VarId>,
     pub deferred_paths: FxSet<(VarId, String)>,
@@ -58,6 +68,7 @@ impl State {
         if !b.closed_paths.is_empty() { self.closed_paths.extend(b.closed_paths.iter().cloned()); }
         if !b.moved.is_empty() { self.moved.extend(b.moved.iter().copied()); }
         if !b.alias.is_empty() { self.alias.extend(b.alias.iter().copied()); }
+        if !b.retained.is_empty() { self.retained.extend(b.retained.iter().copied()); }
         if !b.param_alias.is_empty() { self.param_alias.extend(b.param_alias.iter().copied()); }
         for (&v, &bits) in &b.live { *self.live.entry(v).or_default() |= bits; }
         self.merge_fields(b);
@@ -75,6 +86,7 @@ impl State {
         self.moved.remove(&vid);
         self.invalidated.remove(&vid);
         if is_esc { self.alias.insert(vid); } else { self.alias.remove(&vid); }
+        if !self.retained.is_empty() { self.retained.remove(&vid); }
         if is_param_alias { self.param_alias.insert(vid); } else { self.param_alias.remove(&vid); }
         if !self.glob_alias.is_empty() { self.glob_alias.remove(&vid); }
         if !self.fields.is_empty() && let Some(old) = self.borrows.get(&vid) { for &o in old { self.fields.remove(&(vid, o)); } }
@@ -133,6 +145,7 @@ pub(super) struct LoopEdges {
     pub cont: State,
     pub has_brk: bool,
     pub has_cont: bool,
+    pub in_index: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -233,11 +246,11 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_owner(&mut self, sc: &mut SCtx, st: &mut State, owner: VarId, skip: Option<VarId>, key: u32, span: Span) {
-        self.invalidate_field(sc, st, owner, skip, key, span, None);
+        self.invalidate_field(sc, st, owner, skip, key, span, None, false);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn invalidate_field(&mut self, sc: &mut SCtx, st: &mut State, owner: VarId, skip: Option<VarId>, key: u32, span: Span, field: Option<usize>) {
+    pub(super) fn invalidate_field(&mut self, sc: &mut SCtx, st: &mut State, owner: VarId, skip: Option<VarId>, key: u32, span: Span, field: Option<usize>, implicit: bool) {
         if sc.match_owners.contains(&owner) { self.emit_e123(sc, ExprId(key), span, "cannot move or mutate an owning payload through an enum pointer".into()); return; }
         if !sc.index_roots.is_empty() && sc.index_roots.iter().any(|s| s.contains(&owner)) {
             let on = sc.name_of(owner).to_string();
@@ -252,43 +265,47 @@ impl Checker<'_> {
         for (&s, owners) in &st.borrows {
             if s == owner || skip == Some(s) || !owners.contains(&owner) { continue; }
             if let Some(a) = skip && st.separate_storage(a, s, true) { continue; }
-            if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && f != g { if owner < 64 && g == super::safety_field::PARAM_VEC { st.param_views |= 1 << owner; } continue; }
-            // Repeated writes must not displace the original invalidation.
-            let prev = st.invalidated.entry(s).or_insert((owner, Some(span)));
-            if prev.0 != owner { *prev = (owner, Some(span)); }
+            if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && super::safety_field::disjoint(f, g) { if owner < 64 && super::safety_field::param_vec(g) { st.param_views |= 1 << owner; } continue; }
+            record_invalidation(&mut st.invalidated, s, owner, (!implicit).then_some(span));
         }
     }
 
-    pub(super) fn invalidate_arena_owner(&self, st: &mut State, owner: VarId, skip: Option<VarId>) {
-        if st.arena_borrows.is_empty() { return; }
-        let mut to_inv = Vec::new();
+    pub(super) fn invalidate_arena_owner(&self, st: &mut State, owner: VarId, skip: Option<VarId>, site: Option<Span>) {
         for (&s, owners) in &st.arena_borrows {
-            if s != owner && skip != Some(s) && owners.contains(&owner) { to_inv.push(s); }
+            if s != owner && skip != Some(s) && owners.contains(&owner) {
+                record_invalidation(&mut st.invalidated, s, owner, site);
+            }
         }
-        for s in to_inv { st.invalidated.insert(s, (owner, None)); }
     }
 
     /// Walk through arbitrary `Field`/`Deref`/`Index` chains and invalidate `owner` + `borrows` of any dereferenced ptr.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_target(&mut self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut State, mut target: ExprId, key: u32, span: Span) {
-        if key != target.0 | (1 << 30) && matches!(arena.get_expr(target).0, Expr::Field { .. }) { self.affect_pointers(arena, target, key, span, sum, sc, st, None); }
-        if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target); }
-        if (!st.fields.is_empty() || st.param_views != 0) && let Some((v, f)) = self.inline_field(arena, target, sc, st) { return self.invalidate_field(sc, st, v, None, key, span, Some(f)); }
+        if key != target.0 | (1 << 30) && (matches!(arena.get_expr(target).0, Expr::Field { .. }) || self.pointer_alias(target, sc, st)) {
+            self.affect_pointers(arena, target, key, span, sum, sc, st, None);
+        }
+        if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
+        if !st.fields.is_empty() || st.param_views != 0 {
+            let field = if key == target.0 | (1 << 30) && matches!(arena.get_expr(target).0, Expr::Index { .. }) {
+                self.row_write(arena, target, sc, st).filter(|_| !sum.is_owning_ty(&self.types, self.expr_ty[target.0 as usize]))
+            } else { self.inline_field(arena, target, sc, st) };
+            if let Some((v, f)) = field { return self.invalidate_field(sc, st, v, None, key, span, Some(f), false); }
+        }
         let (mut derefed, mut via_idx) = (false, false);
         loop {
             if let Some(ExprRes::SelfField(..)) = self.expr_res.get(&target) {
-                st.invalidate_param_views(None);
+                st.invalidate_param_views(None, Some(span));
                 if let Some(sv) = sc.self_vid { self.invalidate_owner(sc, st, sv, None, key, span); }
                 return;
             }
             if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&target) {
-                st.invalidate_param_views(None);
+                st.invalidate_param_views(None, Some(span));
                 let vid = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn));
                 if let Some(v) = vid { self.invalidate_vid_deep(sc, st, v, derefed, key, span); }
                 return;
             }
             if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&target) {
-                st.invalidate_param_views(None);
+                st.invalidate_param_views(None, Some(span));
                 if let Some(&v) = sc.cap_vids.get(*ci) { self.invalidate_vid_deep(sc, st, v, derefed || via_idx, key, span); }
                 return;
             }
@@ -299,9 +316,16 @@ impl Checker<'_> {
                         let is_ptr = et != NO_TY && super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), et, &mut Vec::new());
                         // A field write changes the pointee without rebinding the pointer.
                         let keep = if derefed { st.independent.get(&v).copied().filter(|p| p.isolated) } else { None };
-                        self.invalidate_vid_deep(sc, st, v, derefed || is_ptr || via_idx, key, span);
+                        // A local vector can contain pointers without retaining any parameter yet.
+                        let expand = derefed || via_idx || is_ptr && (matches!(self.types.get(et), Ty::Ptr { .. })
+                            || st.borrows.contains_key(&v) || st.arena_borrows.contains_key(&v) || st.glob_alias.contains_key(&v));
+                        if is_ptr && !expand && !st.param_alias.contains(&v)
+                            && self.vec_buf_elem(et).is_none() {
+                            st.invalidate_param_views(Some(v), None);
+                        }
+                        self.invalidate_vid_deep(sc, st, v, expand, key, span);
                         if let Some(info) = keep { st.independent.insert(v, info); }
-                    } else if n != "_" { st.invalidate_param_views(None); }
+                    } else if n != "_" { st.invalidate_param_views(None, Some(span)); }
                     return;
                 }
                 Expr::Deref(inner) => { derefed = true; target = *inner; }
@@ -330,7 +354,7 @@ impl Checker<'_> {
                     return;
                 }
                 _ => {
-                    st.invalidate_param_views(None);
+                    st.invalidate_param_views(None, Some(span));
                     for o in self.expr_owners(arena, target, sum, sc, st).0 { self.invalidate_owner(sc, st, o, None, key, span); }
                     return;
                 }
@@ -339,20 +363,21 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_vid_deep(&mut self, sc: &mut SCtx, st: &mut State, v: VarId, expand_borrows: bool, key: u32, span: Span) {
-        if expand_borrows || st.param_alias.contains(&v) { st.invalidate_param_views(Some(v)); }
+        if expand_borrows || st.param_alias.contains(&v) || st.retained.contains(&v) { st.invalidate_param_views(Some(v), Some(span)); }
         if expand_borrows && let Some(bs) = st.borrows.get(&v).cloned() {
             for o in bs { self.invalidate_owner(sc, st, o, Some(v), key, span); }
         }
         self.invalidate_owner(sc, st, v, None, key, span);
     }
 
-    pub(super) fn invalidate_target_arena(&self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &mut State, target: ExprId) {
+    pub(super) fn invalidate_target_arena(&self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &mut State, target: ExprId, span: Span) {
+        if st.arena_borrows.is_empty() { return; }
         let mut owns = FxSet::default();
         self.collect_place_owners(arena, target, sum, sc, st, &mut owns);
         let pair = self.expr_owners(arena, target, sum, sc, st);
         owns.extend(pair.0);
         let skip = self.local_root_vid(arena, target, sc);
-        for o in owns { self.invalidate_arena_owner(st, o, skip); }
+        for o in owns { self.invalidate_arena_owner(st, o, skip, Some(span)); }
     }
 
     pub(super) fn can_skip_e130(&self, arena: &Arena, mut id: ExprId) -> bool {

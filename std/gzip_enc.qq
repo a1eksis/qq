@@ -2,6 +2,7 @@
 /// 4-byte hash-chain LZ77 with 8-byte wide match extension, lazy matching,
 /// direct length/distance/literal LUT bitwriter, and automatic stored-block fallback.
 
+import std/bytes
 import std/str
 
 const _HBITS = 14
@@ -284,20 +285,6 @@ deflate_str(s str) str.Buf uses alloc:
  trust { deflate_into(s.ptr,s.len,&out) }
  out
 
-_crc32_fast(p const *byte,n uint) uint:
- if n==0: return 0
- c=0xffffffff as u32; i=0
- while n-i>=32:
-  c=crc32_u64(c,_le64(p,i))
-  c=crc32_u64(c,_le64(p,i+8))
-  c=crc32_u64(c,_le64(p,i+16))
-  c=crc32_u64(c,_le64(p,i+24))
-  i+=32
- while n-i>=8 { c=crc32_u64(c,_le64(p,i)); i+=8 }
- if n-i>=4 { c=crc32_u32(c,_le32(p,i) as u32); i+=4 }
- while i<n { c=crc32_u8(c,p[i]); i++ }
- ((c as uint)^0xffffffff)&0xffffffff
-
 /// Encodes `p[0..n]` into an RFC 1952 gzip stream using caller-supplied `crc`.
 compress_raw(p const *byte,n uint,crc uint) str.Buf uses alloc mem:
  // Reserve the first chunk once, including the header and bitwriter slack.
@@ -316,11 +303,11 @@ compress_raw(p const *byte,n uint,crc uint) str.Buf uses alloc mem:
 
 /// Compresses `data` into an RFC 1952 gzip stream (caller calls `close()`).
 compress(data []byte) str.Buf uses alloc:
- trust { compress_raw(data.ptr as const *byte,data.len,_crc32_fast(data.ptr as const *byte,data.len)) }
+ trust { compress_raw(data.ptr as const *byte,data.len,bytes.crc32_raw(0,data.ptr as const *byte,data.len)) }
 
 /// Compresses `s` into an RFC 1952 gzip stream (caller calls `close()`).
 compress_str(s str) str.Buf uses alloc:
- trust { compress_raw(s.ptr,s.len,_crc32_fast(s.ptr,s.len)) }
+ trust { compress_raw(s.ptr,s.len,bytes.crc32_raw(0,s.ptr,s.len)) }
 
 test "deflate and gzip encoder basics":
  d0=deflate_str("")

@@ -172,7 +172,7 @@ f(ok bool) Packet uses alloc:
  x=str.repeat("x",2)
  y=str.repeat("y",2)
  if ok: Packet{x,""} else: Packet{y,x.as_str()}
-""", allow_extra=("E130",), selfhost_strict=True),
+""", selfhost_strict=True),
     Case("m3b_return_selected_defer", "temporal", "check", "err:E123", """import std/str
 f(ok bool) str.Buf uses alloc:
  x=str.repeat("x",2)
@@ -202,4 +202,111 @@ read(ok bool) uint!bad uses alloc:
  v.push(5)
  v[idx(ok)?+grow(&v)]
 """, selfhost_strict=True),
+    Case("m3b_index_function_exit", "temporal", "run", "pass", """import std/vec
+idx(ok bool) uint!bad { ok else bad; 0 }
+opt(ok bool) ?uint: if ok: 5 else: none
+grow(v *vec.Vec<uint>) uint uses alloc { v.push(7); 0 }
+read(ok bool,mode uint) uint!bad uses alloc:
+ v=vec.new<uint>()
+ v.push(5)
+ if mode==0: return v[if ok: 0 else: return 3]
+ if mode==1: return v[if ok: 0 else: fail bad]
+ if mode==2: return v[trust { ok else bad; 0 }]
+ if mode==3: return v[idx(ok) !bad: return 4]
+ if mode==4: return v[match ok { true: 0, false: return 6 }]
+ if mode==5: return v?[trust { ok else return 7; 0 }] ?? 8
+ if mode==6:
+  v[0]=opt(ok) else return 9
+  return v[0]
+ if mode==7: return v[trust { while !ok { defer v.push(7); return 2 }; 0 }]
+ use w=vec.new<uint>()
+ w.push(8)
+ v[if ok: 0 else: return w[grow(&v)]]
+main() uses alloc:
+ expect uint[9]=[3,1,1,4,6,7,9,2,8]
+ for n in 0..9:
+  assert((read(false,n) !bad: 1)==expect[n])
+  assert((read(true,n) !bad: 0)==5)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    # Indices begun inside an exit and those resumed on the normal path are still active.
+    *(Case("m3b_index_" + name, "temporal", "check", "err:E132", """import std/vec
+grow(v *vec.Vec<uint>) uint uses alloc { v.push(7); 0 }
+read(ok bool) uint uses alloc:
+ v=vec.new<uint>()
+ v.push(5)
+ p=&v
+ v[""" + index + "]\n", selfhost_strict=True) for name, index in (
+        ("after_exit", "(if ok: 0 else: return v[0])+grow(p)"),
+        ("return_value", "if ok: 0 else: return v[grow(p)]"),
+        ("return_break", "trust { for i in 0..2 { return if ok { _=grow(p); break } else: i }; 0 }"),
+        ("return_continue", "trust { for i in 0..2 { return if ok { defer p.push(i); continue } else: i }; 0 }"),
+        ("exit_defer", "if ok: 0 else { defer { _=v[grow(p)] }; return 3 }"),
+    )),
+    Case("m3b_index_scope_defer", "temporal", "check", "err:E132", """import std/vec
+read(v *vec.Vec<uint>) uint uses alloc:
+ v[trust { defer v.push(1); 0 }]
+""", selfhost_strict=True),
+    Case("m3b_index_return_view", "temporal", "check", "err:E130", """import std/vec
+read(v *vec.Vec<uint>,ok bool) []uint uses alloc:
+ s=v.as_slice()
+ _=v[if ok: 0 else { defer v.push(8); return s }]
+ s
+""", selfhost_strict=True),
+    Case("m3b_pending_index_temp", "temporal", "run", "pass", """import std/vec
+make(n uint) vec.Vec<uint> uses alloc:
+ v=vec.new<uint>()
+ v.push(n)
+ v
+idx(ok bool) uint!bad { ok else bad; 0 }
+send(x vec.Vec<uint>,n uint) uses alloc: assert(x[0]==n)
+probe(ok bool)!bad uses alloc:
+ send(make(5),make(5)[idx(ok)?])
+ assert((make(8)?[0] ?? 0)==8)
+ assert((make(9)?[1] ?? 7)==7)
+main() uses alloc:
+ probe(false) !bad: _=0
+ probe(true) !bad: assert(false)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("m3b_pending_index_fresh", "temporal", "check", "pass", """import std/vec
+make() vec.Vec<uint> uses alloc { v=vec.with_cap<uint>(1); v.push(3); v }
+read() uint uses alloc: make()[0]
+""", check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    Case("m3b_pending_index_alias", "temporal", "check", "warn:E131", """import std/vec
+copy(p *vec.Vec<uint>) vec.Vec<uint>: trust { load(p) }
+read(p *vec.Vec<uint>) uint: copy(p)[0]
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_pending_index_effect", "temporal", "check", "err:E105", """import std/vec
+read() ?uint: vec.new<uint>()?[0]
+""", selfhost_strict=True),
+    Case("m3b_pending_index_view", "temporal", "check", "warn:E131", """import std/vec
+make() vec.Vec<str> uses alloc { v=vec.new<str>(); v.push("text"); v }
+read() str uses alloc: make()[0]
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_pending_index_early_copy", "temporal", "check", "warn:E131", """import std/vec
+make(src *vec.Vec<uint>,ok bool) vec.Vec<uint> uses alloc:
+ v=vec.new<uint>()
+ v.push(if ok: 1 else: return trust { load(src) })
+ v
+read(src *vec.Vec<uint>) uint uses alloc: make(src,false)[0]
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_optional_projection", "temporal", "run", "pass", """mut closes=0
+struct Envelope: pad byte, item ?uint, small ?byte, inner ? ?uint
+Envelope.close() uses mem { closes++; item=none; small=none; inner=none }
+full() Envelope: Envelope{1,42,7,42}
+empty() Envelope: Envelope{0,none,none,none}
+fallible(ok bool) Envelope!bad { ok else bad; Envelope{1,42,7,42} }
+read(ok bool) ?uint!bad uses mem: fallible(ok)?.item
+main() uses mem panic:
+ assert(full().item!=none && none==empty().item)
+ assert(closes==2)
+ if none!=full().small: assert(closes==3)
+ x=full().item
+ assert(closes==4 && (x ?? 0)==42)
+ inner=full().inner else trap()
+ assert((inner ?? 0)==42 && closes==5)
+ assert((read(true) !bad: none)!=none)
+ assert((read(false) !bad: none)==none && closes==6)
+ named=full()
+ assert(named.item!=none && closes==6)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

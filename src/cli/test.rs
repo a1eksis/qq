@@ -22,7 +22,7 @@ fn needs_native_runtime(mir: &MirProgram, entries: &[FnId]) -> bool {
     })
 }
 
-pub fn cmd_test(args: &[String]) -> i32 {
+pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     let (mut diff, mut release, mut unchecked, mut warn_leaks, mut json, mut fail_only, mut files) = (false, false, false, false, false, false, Vec::new());
     let mut filter: Option<String> = None;
     let mut ai = 0;
@@ -59,7 +59,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
             Err(_) => {
                 total += 1;
                 failed += 1;
-                emit_res(json, &file.display().to_string(), "<compile>", false, "compile error");
+                emit_res(stdout, json, &file.display().to_string(), "<compile>", false, "compile error");
                 continue;
             }
         };
@@ -116,7 +116,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
 
             if !ok { failed += 1; }
             if !ok || !fail_only {
-                emit_res(json, &file.display().to_string(), tname, ok, &notes.join("; "));
+                emit_res(stdout, json, &file.display().to_string(), tname, ok, &notes.join("; "));
             }
         }
 
@@ -124,21 +124,21 @@ pub fn cmd_test(args: &[String]) -> i32 {
     }
 
     if json {
-        println!("{{\"summary\":true,\"total\":{total},\"passed\":{},\"failed\":{failed}}}", total - failed);
+        stdout.print(format_args!("{{\"summary\":true,\"total\":{total},\"passed\":{},\"failed\":{failed}}}\n", total - failed));
     } else {
-        println!("\n{total} tests, {} passed, {failed} failed", total - failed);
+        stdout.print(format_args!("\n{total} tests, {} passed, {failed} failed\n", total - failed));
     }
     i32::from(failed > 0)
 }
 
-fn emit_res(json: bool, file: &str, name: &str, ok: bool, detail: &str) {
+fn emit_res(stdout: &mut super::Output, json: bool, file: &str, name: &str, ok: bool, detail: &str) {
     if json {
-        println!(
-            "{{\"file\":\"{}\",\"test\":\"{}\",\"ok\":{},\"detail\":\"{}\"}}",
+        stdout.print(format_args!(
+            "{{\"file\":\"{}\",\"test\":\"{}\",\"ok\":{},\"detail\":\"{}\"}}\n",
             json_esc(file), json_esc(name), ok, json_esc(detail)
-        );
+        ));
     } else {
         let tag = if ok { "PASS" } else { "FAIL" };
-        println!("  {tag}  {file} :: \"{name}\"  [{detail}]");
+        stdout.print(format_args!("  {tag}  {file} :: \"{name}\"  [{detail}]\n"));
     }
 }

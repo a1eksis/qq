@@ -230,3 +230,24 @@ f(x *S0,y S0) uint uses alloc:
 """, selfhost_strict=True,
     ),
 ]
+
+CASES += [
+    Case("incoming_vec_" + name, "temporal", "check", expected,
+         """import std/str
+import std/vec
+struct Doc: text str.Buf
+struct Other: text str.Buf
+struct Holder: p *Doc
+act(h *vec.Vec<Holder>) uses alloc panic:
+ """ + body + """
+inspect(s *""" + owner + """,h vec.Vec<Holder>) uint uses alloc panic:
+ v=s.text.as_str(); act(&h); v.len
+""", selfhost_strict=True)
+    for name, owner, body, expected in (
+        ("write", "Doc", 'h[0].p.text.push("!")', "err:E130"),
+        ("local", "Doc", 'p=h[0].p; p.text.push("!")', "err:E130"),
+        ("record", "Doc", 'e=h[0]; e.p.text.push("!")', "err:E130"),
+        ("foreign", "Other", 'h[0].p.text.push("!")', "pass"),
+        ("reserve", "Doc", "h.reserve(2)", "pass"),
+    )
+]

@@ -442,4 +442,23 @@ main() uses alloc:
  assert(z.get(1).x==32 && z[1].x==32 && z.as_slice()[1].x==32)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    Case(
+        "index_evaluation_order", "spatial", "run", "pass",
+        """mut trace=0
+mut item uint[1]
+base() []uint uses mem { trace=trace*10+1; item[..] }
+idx(ok bool) uint!bad uses mem { trace=trace*10+2; ok else bad; 0 }
+read(ok bool)!bad uses mem: _=base()[idx(ok)?]
+checked(ok bool)!bad uses mem: _=base()?[idx(ok)?]
+write(ok bool)!bad uses mem: base()[idx(ok)?]=3
+main() uses mem:
+ read(true) !bad: assert(false)
+ read(false) !bad: trace=trace*10+3
+ checked(true) !bad: assert(false)
+ checked(false) !bad: trace=trace*10+3
+ write(true) !bad: assert(false)
+ write(false) !bad: trace=trace*10+3
+ assert(trace==121231212312123&&item[0]==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
 ]

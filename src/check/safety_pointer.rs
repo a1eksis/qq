@@ -39,13 +39,17 @@ impl Checker<'_> {
     }
 
     // Returning a field through a single temporary preserves the same address.
-    fn getter_result(&self, arena: &Arena, f: FnId) -> Option<ExprId> {
+    pub(super) fn getter_result(&self, arena: &Arena, f: FnId) -> Option<ExprId> {
         let (fid, _, req, ens, body) = self.fn_bodies.get(f.0 as usize)?;
         if *fid != f || !req.is_empty() || !ens.is_empty() || body.len() > 2 { return None; }
         let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = arena.get_stmt(*body.last()?).0 else { return None };
         if body.len() == 1 { return Some(*ret); }
-        let ExprRes::Local(name) = self.expr_res.get(ret)? else { return None };
-        match arena.get_stmt(body[0]).0 {
+        self.local_init(arena, body[0], *ret)
+    }
+
+    pub(super) fn local_init(&self, arena: &Arena, first: StmtId, ret: ExprId) -> Option<ExprId> {
+        let ExprRes::Local(name) = self.expr_res.get(&ret)? else { return None };
+        match arena.get_stmt(first).0 {
             Stmt::DeclVar { name: n, value, .. } if n == name => *value,
             Stmt::Assign { target, op: AssignOp::Set, value }
                 if matches!(self.expr_res.get(target), Some(ExprRes::Local(n)) if n == name) => Some(*value),
@@ -98,7 +102,7 @@ impl Checker<'_> {
         let (root, off) = self.pointer_path(arena, id);
         let mut out = Vec::new();
         if root != id && matches!(self.expr_res.get(&root), Some(ExprRes::FieldAccess(..))) {
-            for (own, _, via) in self.pointer_values(arena, root, sum, sc, st) {
+            for (own, _, via) in self.pointer_values(arena, root, sum, sc, st, false) {
                 out.push((own, off + via.as_ref().map_or(0, |p| p.off), via));
             }
             return out;
@@ -246,7 +250,7 @@ impl Checker<'_> {
                 }
             }
             Expr::Field { .. } if address => {
-                for (owner, _, via) in self.pointer_values(arena, id, sum, sc, st) {
+                for (owner, _, via) in self.pointer_values(arena, id, sum, sc, st, false) {
                     let pos = via.as_ref().map_or(0, |p| p.off);
                     out.push((owner, ADDRESS + pos, via));
                 }
@@ -377,7 +381,7 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn pointer_values(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Vec<Place> {
+    pub(super) fn pointer_values(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, incoming: bool) -> Vec<Place> {
         let mut input = Vec::new();
         if let Some(ExprRes::Local(name)) = self.expr_res.get(&id) {
             // A dependency alone can point into a different layout, e.g. a slot in a channel.
@@ -388,12 +392,75 @@ impl Checker<'_> {
             }
         } else if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) {
             self.pointer_inputs(arena, id, sum, sc, st, None, 0, &mut input);
+            // The caller may already have put a matching record into a vector argument.
+            if incoming && !st.retained.is_empty() && let Some(fid) = sc.auto.caller
+                && matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..)))
+                && let Expr::Index { base, .. } = arena.get_expr(self.pointer_path(arena, id).0).0
+                && self.pointer_root(arena, *base, sc).is_some_and(|v| sc.params.contains_key(&v) && st.retained.contains(&v))
+                && let Ty::Ptr { inner, .. } = *self.types.get(self.expr_ty[id.0 as usize])
+                && self.isolated_storage(inner, &mut 32) && sum.is_owning_ty(&self.types, inner) {
+                for (i, (_, ty, _)) in self.fns[fid.0 as usize].params.iter().enumerate() {
+                    if *ty != NO_TY && matches!(*self.types.get(*ty), Ty::Ptr { inner: t, .. } if inner == t)
+                        && let Some(&v) = sc.decl_vids.get(&(0, i as u32 + 1)) {
+                        input.push((v, 0, None));
+                    }
+                }
+            }
         }
         input
     }
 
+    pub(super) fn pointer_alias(&self, id: ExprId, sc: &SCtx, st: &State) -> bool {
+        if st.param_alias.is_empty() || !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return false; }
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&id) else { return false };
+        sc.lookup(n).is_some_and(|v| st.param_alias.contains(&v) && !st.borrows.contains_key(&v))
+    }
+
+    // A retained aggregate can contain parameter pointers without borrow edges.
+    pub(super) fn store_origins(&self, arena: &Arena, src: ExprId, v: VarId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
+        let Some(fid) = sc.auto.caller else { return };
+        let mut inputs = Vec::new();
+        self.pointer_inputs(arena, src, sum, sc, st, None, 0, &mut inputs);
+        for (i, (_, ty, _)) in self.fns[fid.0 as usize].params.iter().enumerate() {
+            let Some(&root) = sc.decl_vids.get(&(0, i as u32 + 1)) else { continue };
+            if root == v || *ty == NO_TY || !inputs.iter().any(|e| e.0 == root) { continue; }
+            if let Ty::Ptr { inner, .. } = *self.types.get(*ty) && self.isolated_storage(inner, &mut 32) {
+                st.independent.remove(&v);
+                st.borrows.entry(v).or_default().insert(root);
+                // A push through a pointer stores the parameter in the vector itself.
+                for &(alias, key, owner, _) in &st.pointers {
+                    if alias != v || key < ADDRESS || owner == v || owner == root { continue; }
+                    st.independent.remove(&owner);
+                    st.retained.insert(owner);
+                    st.borrows.entry(owner).or_default().insert(root);
+                }
+            }
+        }
+    }
+
+    // A mutating helper can write through a record pointer stored by its caller.
+    pub(super) fn invalidate_incoming(&mut self, id: ExprId, key: u32, span: Span, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries) {
+        let Some(fid) = sc.auto.caller else { return };
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&id) else { return };
+        if st.borrows.is_empty() || !sc.lookup(n).is_some_and(|v| st.retained.contains(&v) && sc.params.contains_key(&v)) { return; }
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY { return; }
+        let Some((_, _, elem)) = self.vec_buf_elem(ty) else { return };
+        if elem == NO_TY { return; }
+        let Ty::Struct(sid) = *self.types.get(elem) else { return };
+        for pi in 0..self.fns[fid.0 as usize].params.len() {
+            let t = self.fns[fid.0 as usize].params[pi].1;
+            if t == NO_TY { continue; }
+            let Ty::Ptr { inner, .. } = *self.types.get(t) else { continue };
+            if self.types.structs[sid.0 as usize].fields.iter().any(|f| f.ty != NO_TY &&
+                matches!(self.types.get(f.ty), Ty::Ptr { inner: u, is_const: false } if *u == inner))
+                && sum.is_owning_ty(&self.types, inner) && self.isolated_storage(inner, &mut 32)
+                && let Some(&v) = sc.decl_vids.get(&(0, pi as u32 + 1)) { self.invalidate_owner(sc, st, v, None, key, span); }
+        }
+    }
+
     pub(super) fn pointer_roots(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
-        for (owner, _, _) in self.pointer_values(arena, id, sum, sc, st) { out.insert(owner); }
+        for (owner, _, _) in self.pointer_values(arena, id, sum, sc, st, true) { out.insert(owner); }
     }
 
     pub(super) fn close_paths(&self, st: &State, v: VarId, owner: VarId) -> FxSet<String> {
@@ -425,7 +492,7 @@ impl Checker<'_> {
         for (owner, field, _) in input {
             if slot.is_none_or(|k| k == field) {
                 self.invalidate_owner(sc, st, owner, None, key, span);
-                self.invalidate_arena_owner(st, owner, None);
+                self.invalidate_arena_owner(st, owner, None, Some(span));
             }
         }
     }

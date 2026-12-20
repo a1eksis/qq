@@ -42,7 +42,7 @@ pub(super) fn merge_ret_snap(dst: &mut Option<RetSnap>, src: Option<RetSnap>) {
     match dst {
         None => *dst = Some((sp, eid, own, vids, field)),
         Some((_, _, do_, dv, df)) => {
-            if *df != field || do_.0 != own.0 { *df = None; }
+            *df = if do_.0 == own.0 { df.zip(field).and_then(|(a, b)| super::safety_field::join_slot(a, b)) } else { None };
             do_.0.extend(own.0);
             do_.1.extend(own.1);
             for v in vids { if !dv.contains(&v) { dv.push(v); } }
@@ -68,7 +68,7 @@ impl Checker<'_> {
             return vec![(v, String::new())];
         }
         if !st.live.is_empty() && self.is_ty(target, |t| matches!(t, Ty::Ptr { .. })) {
-            let roots = self.pointer_values(arena, target, sum, sc, st);
+            let roots = self.pointer_values(arena, target, sum, sc, st, false);
             if !roots.is_empty() {
                 let mut targets = Vec::new();
                 for (v, _, via) in roots {
@@ -145,9 +145,9 @@ impl Checker<'_> {
             _ => false,
         })
     }
-
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_cleanup_borrow(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, vid: VarId, ty: TyId, id: ExprId, span: Span, sum: &SafetySummaries, whole: bool) {
+    pub(super) fn check_cleanup_borrow(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, vid: VarId, ty: TyId, id: ExprId, span: Span, sum: &SafetySummaries, whole: bool) {
+        if whole { self.drop_retained(st, vid, ty, sum, ((id.0 as usize) < arena.exprs.len()).then_some(span)); }
         if let Some(&(owner, mutation)) = st.invalidated.get(&vid) {
             if whole && self.drops_no_views(ty) { return; }
             if super::safety_util::is_send_ty(&self.types, self.mod_meta(), ty, &mut Vec::new()) { return; }
@@ -185,7 +185,7 @@ impl Checker<'_> {
                     let active = std::mem::take(&mut sc.iter_owners);
                     self.invalidate_owner(sc, st, *bind_vid, None, cid.0 | (1 << 30), *span);
                     sc.iter_owners = active;
-                    self.invalidate_arena_owner(st, *bind_vid, None);
+                    self.invalidate_arena_owner(st, *bind_vid, None, Some(*span));
                 }
                 for (vid, path) in targets { self.close_vid(*cid, *vid, path, *span, sc, st, "close", cid.0 | (1 << 30), None); }
             }
@@ -291,7 +291,7 @@ impl Checker<'_> {
             if !own.1.is_empty() { st.arena_borrows.insert(sent, own.1.clone()); }
             if let Some(&root) = own.0.iter().next() && let Some(f) = field {
                 st.fields.insert((sent, root), *f);
-                if root < 64 && *f == super::safety_field::PARAM_VEC { st.param_views |= 1 << root; }
+                if root < 64 && super::safety_field::param_vec(*f) { st.param_roots |= 1 << root; st.param_views |= 1 << root; }
             }
         }
         self.run_cleanups_to(arena, from_depth, sum, sc, st, fe);
@@ -335,7 +335,7 @@ impl Checker<'_> {
                 self.drops.implicit.take(sc, st, v, id);
                 st.moved.insert(v);
                 self.invalidate_owner(sc, st, v, None, id.0 | (1 << 30), sp);
-                self.invalidate_arena_owner(st, v, None);
+                self.invalidate_arena_owner(st, v, None, Some(sp));
             },
             Expr::Ident(n) if matches!(self.expr_res.get(&id), Some(ExprRes::Capture(..))) => {
                 self.emit_e123(sc, id, sp, format!("cannot move captured owning variable '{n}' out of closure"));
@@ -358,10 +358,10 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn capture_root_name(&self, arena: &Arena, mut id: ExprId) -> Option<String> {
-        for _ in 0..64 {
+    fn capture_root_name<'a>(&self, arena: &'a Arena, mut id: ExprId) -> Option<&'a str> {
+        loop {
             if matches!(self.expr_res.get(&id), Some(ExprRes::Capture(..))) {
-                return Some(match arena.get_expr(id).0 { Expr::Ident(n) => n.clone(), _ => "?".into() });
+                return Some(match arena.get_expr(id).0 { Expr::Ident(n) => n.as_str(), _ => "?" });
             }
             match arena.get_expr(id).0 {
                 Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base)
@@ -369,7 +369,6 @@ impl Checker<'_> {
                 _ => return None,
             }
         }
-        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -377,7 +376,7 @@ impl Checker<'_> {
         let mut id = target;
         loop {
             if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) {
-                let roots = self.pointer_values(arena, id, sum, sc, st);
+                let roots = self.pointer_values(arena, id, sum, sc, st, close.is_none());
                 if let Some((cid, kind)) = close {
                     let root = self.extract_var_path(arena, id, sc);
                     let mut suffix = String::new();
@@ -405,7 +404,7 @@ impl Checker<'_> {
             if let Expr::Deref(inner) = arena.get_expr(id).0 { id = *inner; continue; }
             let Expr::Field { base, .. } = arena.get_expr(id).0 else { break };
             id = *base;
-            if close.is_none() && !matches!(arena.get_expr(id).0, Expr::Field { .. }) { break; }
+            if close.is_none() && !matches!(arena.get_expr(id).0, Expr::Field { .. }) && !self.pointer_alias(id, sc, st) { break; }
         }
     }
 
@@ -437,7 +436,7 @@ impl Checker<'_> {
                     if bs.len() > 1 { self.check_close_roots(sc, st, call_id, span, bs.iter().copied()); }
                     for o in bs {
                         for p in self.close_paths(st, vid, o) { self.close_vid(call_id, o, &p, span, sc, st, kind, key, Some(vid)); }
-                        if o != vid { st.invalidated.insert(vid, (o, Some(span))); }
+                        if o != vid { record_invalidation(&mut st.invalidated, vid, o, Some(span)); }
                     }
                     return;
                 }
@@ -445,7 +444,7 @@ impl Checker<'_> {
             if !path.is_empty() {
                 self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind)));
                 if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) {
-                    self.invalidate_target_arena(arena, sum, sc, st, target);
+                    self.invalidate_target_arena(arena, sum, sc, st, target, span);
                 }
             }
             self.close_vid(call_id, vid, &path, span, sc, st, kind, key, None);
@@ -495,6 +494,6 @@ impl Checker<'_> {
         st.mark_path_closed(vid, path);
         if path.is_empty() && matches!(kind, "free" | "realloc") { st.freed.insert(vid); }
         self.invalidate_owner(sc, st, vid, skip, key, span);
-        self.invalidate_arena_owner(st, vid, None);
+        self.invalidate_arena_owner(st, vid, None, Some(span));
     }
 }

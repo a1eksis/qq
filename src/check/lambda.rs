@@ -296,38 +296,55 @@ impl Checker<'_> {
     pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State, fe: &mut u64) {
         let pa = self.is_param_alias_expr(arena, value, sum, sc, st);
         let esc = self.safety_expr(arena, value, sum, sc, st, super::safety_state::Dest::Move);
-        let own = self.expr_owners(arena, value, sum, sc, st);
         let vt = self.expr_ty[value.0 as usize];
-        let elems: Vec<TyId> = match *self.types.get(vt) {
-            Ty::Struct(stid) => self.types.structs[stid.0 as usize].fields.iter().map(|f| f.ty).collect(),
-            _ => Vec::new(),
+        let tuple = match *self.types.get(vt) { Ty::Struct(id) => Some(id), _ => None };
+        // Tuple components are evaluated before any destination changes.
+        let fields = match arena.get_expr(value).0 {
+            Expr::StructLit { ty: Some(TypeExpr::Tuple(_)), fields } if fields.len() == names.len() => Some(fields),
+            _ => None,
         };
+        let shared = fields.is_none().then(|| self.expr_owners(arena, value, sum, sc, st));
+        let mut replaced = Vec::new();
+        let mut frozen = Vec::new();
+        if let Some(items) = fields && self.is_escape_expr_ty(value)
+            && names.iter().any(|n| n != "_" && sc.lookup(n).is_some()) {
+            frozen.extend(items.iter().map(|f| self.expr_owners(arena, f.value, sum, sc, st)));
+        }
         for (i, nm) in names.iter().enumerate() {
-            let ft = elems.get(i).copied().unwrap_or(NO_TY);
+            let ft = tuple.and_then(|t| self.types.structs[t.0 as usize].fields.get(i)).map_or(NO_TY, |f| f.ty);
             let key = super::implicit::Binding::Local(sid, i);
             if nm == "_" {
                 if ft != NO_TY && sum.is_owning_ty(&self.types, ft) { self.drop_ignored(sc, key, ft, span); }
                 continue;
             }
             let f_esc = ft != NO_TY && super::safety_util::is_escape_ty(&self.types, ft, &mut Vec::new());
-            if let Some(vid) = sc.lookup(nm) {
+            let vid = if let Some(vid) = sc.lookup(nm) {
                 if st.raii.contains(&vid) || st.deferred.contains(&vid) {
                     self.emit_e123(sc, value, span, format!("cannot reassign '{nm}' while managed by 'use'/'defer'"));
                 }
                 self.drop_local(arena, sc, st, sum, vid, Some(key));
-                self.invalidate_owner(sc, st, vid, Some(vid), value.0 | (1 << 30), span);
-                if ft != NO_TY { self.check_chan_send(ft, span, sc); }
-                st.bind(vid, esc && f_esc, pa && f_esc, if f_esc { own.clone() } else { Default::default() });
-                if f_esc { self.bind_globals(arena, vid, value, sc, st); }
+                replaced.push((vid,ft));
+                vid
             } else {
                 let vid = sc.def_var(((1 << 31) | i as u32, sid.0), nm);
                 self.track_local(sc, st, sum, key, vid, ft, span, true);
-                if ft != NO_TY {
-                    *fe = fe.saturating_add(self.types.layout(ft).size.max(1));
-                    self.check_chan_send(ft, span, sc);
-                }
-                st.bind(vid, esc && f_esc, pa && f_esc, if f_esc { own.clone() } else { Default::default() });
-                if f_esc { self.bind_globals(arena, vid, value, sc, st); }
+                if ft != NO_TY { *fe = fe.saturating_add(self.types.layout(ft).size.max(1)); }
+                vid
+            };
+            if ft != NO_TY { self.check_chan_send(ft, span, sc); }
+            let src = fields.map_or(value, |items| items[i].value);
+            let owners = if !f_esc { Default::default() }
+                else if let Some(owners) = frozen.get_mut(i) { std::mem::take(owners) }
+                else if let Some(owners) = &shared { owners.clone() }
+                else { self.expr_owners(arena, src, sum, sc, st) };
+            st.bind(vid, esc && f_esc, pa && f_esc, owners);
+            if f_esc { self.bind_globals(arena, vid, src, sc, st); }
+        }
+        // A later binding can itself borrow the old destination.
+        for (vid, ft) in replaced {
+            self.invalidate_owner(sc, st, vid, Some(vid), value.0 | (1 << 30), span);
+            if !st.arena_borrows.is_empty() && ft != NO_TY && sum.is_owning_ty(&self.types, ft) {
+                self.invalidate_arena_owner(st, vid, Some(vid), Some(span));
             }
         }
     }

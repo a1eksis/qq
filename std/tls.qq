@@ -1,12 +1,13 @@
 /// TLS `ClientHello` wire encoder/parser (RFC 8446 / 5246 / 8701 GREASE),
 /// ergonomic-by-default customizable `TlsConfig`, and JA3/JA4 fingerprinting.
-/// Note: full TLS 1.3 record-layer AEAD/ECDHE/X.509 transport is not yet implemented in pure `qq`.
+/// See `std/tls13` for pure-`.qq` TLS 1.3 key schedule, encrypted records, and X25519/X25519MLKEM768 handshake.
 /// Zero `uses mem` in any public API.
 
 import std/bytes; import std/crypto; import std/str; import std/vec
 
 const VER_10 = 0x0301; const VER_11 = 0x0302; const VER_12 = 0x0303; const VER_13 = 0x0304
-const CS_AES_128_GCM_SHA256 = 0x1301; const CS_AES_256_GCM_SHA384 = 0x1302; const CS_CHACHA20_POLY1305 = 0x1303
+const CS_AES_128_GCM_SHA256 = 0x1301; const CS_AES_256_GCM_SHA384 = 0x1302
+const CS_CHACHA20_POLY1305 = 0x1303; const CS_CHACHA20_POLY1305_SHA256 = 0x1303
 const CS_ECDHE_ECDSA_AES_128_GCM = 0xc02b; const CS_ECDHE_RSA_AES_128_GCM = 0xc02f
 const CS_ECDHE_ECDSA_AES_256_GCM = 0xc02c; const CS_ECDHE_RSA_AES_256_GCM = 0xc030
 const CS_ECDHE_ECDSA_CHACHA20 = 0xcca9; const CS_ECDHE_RSA_CHACHA20 = 0xcca8
@@ -15,6 +16,7 @@ const EXT_PADDING = 21; const EXT_EMS = 23; const EXT_CERT_COMP = 27; const EXT_
 const EXT_SUP_VERS = 43; const EXT_PSK_MODES = 45; const EXT_KEY_SHARE = 51; const EXT_ALPS = 17513
 const EXT_RENEG = 65281; const EXT_GREASE = 0x0a0a
 const GRP_P256 = 23; const GRP_P384 = 24; const GRP_P521 = 25; const GRP_X25519 = 29; const GRP_X25519MLKEM768 = 4588
+const GROUP_X25519 = 0x001d; const GROUP_X25519_MLKEM768 = 0x11ec
 
 const _MD5_K word[64] = [
  0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
@@ -486,3 +488,12 @@ test "tls ClientHello, ServerHello, Alert, Cert, GREASE, JA3, JA4":
  assert(parse_cert_list("\x0b\x00\x00\x0d\x00\x00\x0a\x00\x00\x02ab\x00\x00\x02cd",false)?==2&&parse_cert_list("\x0b\x00\x00\x0b\x00\x00\x00\x07\x00\x00\x02ab\x00\x00",true)?==1)
  assert(_cert_bad("\x0b\x00\x00\x08\x00\x00\x05\x00\x00\x04ab",false)&&_cert_bad("\x0b\x00\x00\x06\x00\x00\x03\x00\x00\x00",false))
  sv=vec.new<half>(); for i..64 { sv.push((64-i) as half) }; _sort_h(&sv); assert(sv[0]==1&&sv[63]==64)
+ // X25519MLKEM768 (0x11ec, 1216B client / 1120B server key_share) + TLS_CHACHA20_POLY1305_SHA256 (0x1303).
+ pqcfg=default_config("pq.example"); pqcs half[1]=[CS_CHACHA20_POLY1305_SHA256]; pqgs half[1]=[GROUP_X25519_MLKEM768]
+ pqcfg.set_ciphers(pqcs[..]); pqcfg.set_groups(pqgs[..]); pqcfg.set_key_shares(pqgs[..])
+ pqks byte[1216]; for i..1216 { pqks[i]=(i&0xff) as byte }
+ pqw=encode_client_hello(&pqcfg,rnd[..],sid[..],pqks[..])?; pqp=parse_client_hello(pqw.as_str())?
+ assert(pqp.ciphers[0]==0x1303&&pqp.groups[0]==0x11ec&&pqp.key_share_groups[0]==0x11ec)
+ pqsh=str.buf_with_cap(1200); pqsh.push("\x16\x03\x03\x04\x9a\x02\x00\x04\x96\x03\x03"); for _..32 { pqsh.push_byte(2) }
+ pqsh.push("\x00\x13\x03\x00\x04\x6e\x00\x2b\x00\x02\x03\x04\x00\x33\x04\x64\x11\xec\x04\x60"); for i..1120 { pqsh.push_byte((i&0xff) as byte) }
+ pqsho=parse_server_hello(pqsh.as_str())?; assert(pqsho.cipher==0x1303&&pqsho.selected_ver==0x0304&&pqsho.key_share_group==0x11ec&&!pqsho.is_hrr)

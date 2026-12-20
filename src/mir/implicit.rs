@@ -6,6 +6,17 @@ use crate::mir::{Inst, Local, MBinOp, fn_is_fallible};
 use crate::types::{FnId, Ty, TyId};
 
 impl Lowerer<'_> {
+    // An optional field still points into the owner. Its close method may clear it.
+    pub(super) fn finish_projection(&mut self, base: usize, mut val: Val, ty: TyId, field: bool) -> Val {
+        if field && !self.terminated && matches!(val, Val::Addr(_)) {
+            let off = self.alloc_slot_ty(ty);
+            let dst = self.stack_addr(off);
+            self.store_val(dst, val, ty);
+            val = Val::Addr(dst);
+        }
+        self.run_cleanups_from(base, true);
+        val
+    }
     pub(super) fn bind_cond_var(&mut self, cond: ExprId, bind: Option<(&str, Option<TyId>)>, val: Val, val_ty: TyId) {
         let site = crate::check::implicit::Binding::Cond(cond);
         if let Some((bn, hint)) = bind && (bn != "_" || self.c.drops.implicit.by_site.contains_key(&site)) {

@@ -85,15 +85,18 @@ _branches(sc *SCtx,st *State,id,call,off uint,out *Vec<_Path>) bool uses alloc:
  ok
 
 // Returning a field through a single temporary preserves the same address.
-_getter_result(sm *Sema,fid uint) uint:
+getter_result(sm *Sema,fid uint) uint:
  f=sm.fns[fid]
  if f.req_n!=0 || f.ens_n!=0 || f.body_n==0 || f.body_n>2: return NO
  last=sm.ctx.stmts[sm.ctx.ids[f.body_s+f.body_n-1]]
  if !(last.kind in SK_EXPR,SK_RETURN) || last.a==NO: return NO
  if f.body_n==1: return last.a
- ret=sm.einfo[last.a]
+ local_init(sm,sm.ctx.ids[f.body_s],last.a)
+
+local_init(sm *Sema,sid,id uint) uint:
+ ret=sm.einfo[id]
  if ret.rk!=RK_LOCAL: return NO
- sid=sm.ctx.ids[f.body_s]; first=sm.ctx.stmts[sid]
+ first=sm.ctx.stmts[sid]
  if first.kind==SK_DECL && sm.sinfo[sid].var_id==ret.r1: return first.b
  if first.kind==SK_ASSIGN && first.b==AO_SET:
   ei=sm.einfo[first.a]
@@ -209,7 +212,7 @@ _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<_Path>) bool uses alloc:
   use refs=vec.new<_Path>()
   if ci.rk==RK_FN:
    if address:
-    v=_getter_result(sm,ci.r1)
+    v=getter_result(sm,ci.r1)
     if v!=NO && _getter(sc,st,id,v,out): return true
    if _single_body(sm,ci.r1)!=NO:
     if _tail(sc,st,sm.fns[ci.r1].body_s,1,id,off,&refs) { _resolve(sc,st,&refs,out); return true }
@@ -304,20 +307,32 @@ apply_setter(sc *SCtx,st *State,id,fid uint) uses alloc:
    _store(st,p,sm.ty_size(ei.ty),&input,definite)
   return
 
-_values(sc *SCtx,st *State,id uint) Vec<_Path> uses alloc:
+_values(sc *SCtx,st *State,id uint,incoming bool=false) Vec<_Path> uses alloc:
  input=vec.new<_Path>(); ei=sc.sm.einfo[id]
  if ei.rk==RK_LOCAL:
   // A dependency alone need not point to the owner's inline storage.
   for i..st.pointers.len:
    e=st.pointers[i]
    if e.src==ei.r1 && e.field>=_ADDRESS && e.own!=ei.r1: input.push(_Path{e.own 0 e.via})
- else: _=_inputs(sc,st,id,NO,0,&input)
+ else:
+  _=_inputs(sc,st,id,NO,0,&input)
+  // The caller may already have put a matching record into a vector argument.
+  sm=sc.sm
+  if incoming && ei.rk==RK_FIELD && sc.fid<sm.fns.len && ei.ty!=NO && sm.is_ptr(ei.ty):
+   path=_path(sm,id); ex=sm.ctx.exprs[path.base]
+   if ex.kind==EK_INDEX:
+    owner=_path(sm,ex.a); v=sm.einfo[owner.base]; f=sm.fns[sc.fid]
+    stored=v.rk==RK_LOCAL && v.r1<f.par_n && v.r1<st.flags.len && (st.flags[v.r1]&FL_STORED)!=0
+    if stored && safety_field.storage_parameter(sm,ei.ty) && sc.sum.is_owning_ty(sm,sm.tys[ei.ty].a):
+     for pi..f.par_n:
+      t=sm.fparams[f.par_s+pi].ty
+      if t!=NO && sm.is_ptr(t) && sm.tys[t].a==sm.tys[ei.ty].a: input.push(_Path{pi 0 Projection{}})
  input
 
 pointer_roots(sc *SCtx,st *State,id uint,out *Vec<uint>) uses alloc:
  sm=sc.sm; ei=sm.einfo[id]
- if ei.rk!=RK_FIELD || ei.ty==NO || !sm.is_ptr(ei.ty): return
- use input=_values(sc,st,id)
+ if !(ei.rk in RK_FIELD,RK_LOCAL) || ei.ty==NO || !sm.is_ptr(ei.ty): return
+ use input=_values(sc,st,id,true)
  for i..input.len: safety_util.push_u_uniq(out,input[i].base)
 
 _name(sc *SCtx,p Projection) str: if p.pid==0: "" else: sc.cp_strs[p.pid-1]
@@ -351,13 +366,17 @@ _borrower(sm *Sema,cur uint) uint:
  ei=sm.einfo[cur]
  if ei.rk==RK_LOCAL: ei.r1 else: NO
 
+pointer_alias(sc *SCtx,st *State,id uint) bool:
+ ei=sc.sm.einfo[id]
+ ei.rk==RK_LOCAL && ei.r1<st.flags.len && (st.flags[ei.r1]&(FL_PAL|FL_EDGED))==FL_PAL && ei.ty!=NO && sc.sm.is_ptr(ei.ty)
+
 affect_pointers(sc *SCtx,st *State,target,cid,fi,ln,col uint,kd str) uses alloc mem io:
  if target==NO || cid==(target|(1<<30)): return
  sm=sc.sm; cur=target; key=cid|(1<<30)
  while true:
   ei=sm.einfo[cur]
   if ei.ty!=NO && sm.is_ptr(ei.ty):
-   use roots=_values(sc,st,cur)
+   use roots=_values(sc,st,cur,kd.len==0)
    if kd.len>0:
     root=safety_borrow.extract_var_path(sc,cur)
     suffix=""
@@ -382,7 +401,7 @@ affect_pointers(sc *SCtx,st *State,target,cid,fi,ln,col uint,kd str) uses alloc 
   if sm.ctx.exprs[cur].kind==EK_DEREF { cur=sm.ctx.exprs[cur].a; continue }
   if ei.rk!=RK_FIELD: return
   cur=sm.ctx.exprs[cur].a
-  if kd.len==0 && sm.einfo[cur].rk!=RK_FIELD: return
+  if kd.len==0 && sm.einfo[cur].rk!=RK_FIELD && !pointer_alias(sc,st,cur): return
 
 _forwarded_slot(sm *Sema,fid,pi uint) uint:
  sid=_single_body(sm,fid)
@@ -409,12 +428,44 @@ mutate_wrapper(sc *SCtx,st *State,id,fid,pi,key,fi,ln,col uint) uses alloc mem i
   e=input[i]
   if slot==NO || slot==e.off:
    invalidate_owner(sc,st,e.base,NO,key,fi,ln,col)
-   if st.arena.len>0: invalidate_arena_owner(st,e.base)
+   if st.arena.len>0: invalidate_arena_owner(st,e.base,fi,ln,col)
+
+// A stored pointer parameter can lack local borrow edges.
+retain_vec_param(sc *SCtx,st *State,dst,v,src uint) uses alloc:
+ sm=sc.sm
+ if v>=st.flags.len: return
+ t=sm.einfo[dst].ty
+ while t==NO || sm.vec_buf_elem(t)==NO:
+  if !(sm.ctx.exprs[dst].kind in EK_FIELD,EK_INDEX): return
+  dst=sm.ctx.exprs[dst].a; t=sm.einfo[dst].ty
+ ty=sm.einfo[src].ty
+ if ty==NO || !safety_arena.has_ext_mut_ptr0(sm,ty) || !safety_borrow.is_param_alias_expr(sc,st,src): return
+ known=(st.flags[v]&FL_STORED)!=0; st.flags[v]|=FL_STORED
+ if !known && sm.is_ptr(t):
+  for i..st.borrows.len:
+   e=st.borrows[i]
+   if e.src==v && e.own<st.flags.len: st.flags[e.own]|=FL_STORED
+ elem=sm.vec_buf_elem(t)
+ if sm.tys[ty].kind!=K_STRUCT || !safety_arena.has_ext_mut_ptr0(sm,elem): return
+ // A retained aggregate can contain parameter pointers without borrow edges.
+ use input=vec.new<_Path>()
+ _=_inputs(sc,st,src,NO,0,&input)
+ if sc.fid>=sm.fns.len: return
+ f=sm.fns[sc.fid]
+ for e in input:
+  if e.base==v || e.base>=f.par_n || !safety_field.storage_parameter(sm,sm.fparams[f.par_s+e.base].ty): continue
+  state_add_borrow(st,v,e.base)
+  // A push through a pointer stores the parameter in the vector itself.
+  for i..st.pointers.len:
+   p=st.pointers[i]
+   if p.src!=v || p.field<_ADDRESS || p.own==v || p.own==e.base || p.own>=st.flags.len: continue
+   st.flags[p.own]|=FL_STORED
+   state_add_borrow(st,p.own,e.base)
 
 // A stored view may refer to a pointer parameter even when that parameter has no local borrow edges.
 retain_arg(sc *SCtx,st *State,id,dst,v,src,idx uint) uses alloc mem io:
  sm=sc.sm
- if v!=NO: safety_expr.add_flat_own(sc,st,v,idx)
+ if v!=NO { safety_expr.add_flat_own(sc,st,v,idx); retain_vec_param(sc,st,dst,v,src) }
  ei=sm.einfo[src]
  if ei.ty==NO || !sm.is_ptr(ei.ty) || !sc.sum.is_owning_ty(sm,sm.tys[ei.ty].a): return
  sid=sm.struct_of(ei.ty)

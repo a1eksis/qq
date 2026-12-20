@@ -9,10 +9,31 @@ from pathlib import Path
 
 from query_session import ROOT, same, session
 
-OWNER = """struct Handle: n uint
+OWNER = """struct Handle: n uint, text str
 Handle.close(): n=0
 f():
- x=Handle{1}
+ x=Handle{1,"v"}
+"""
+ARENA_VIEW = """struct Pool: buf *byte, used uint
+Pool.take() []byte uses alloc: trust arena { buf[0..1] }
+Pool.reset(): used=0
+f(p *Pool) uint uses alloc:
+ s=p.take()
+ p.reset()
+ p.reset()
+ s.len
+"""
+PARAM_VIEW = """import std/vec
+struct Row: n uint
+struct Table: rows vec.Vec<Row>
+struct Holder: p *Table
+get(t *Table,i uint) *Row uses alloc panic:
+ defer:
+  use v=vec.new<Holder>()
+  v.push(Holder{t})
+  v[0].p.rows.reserve(32)
+  v[0].p.rows.reserve(64)
+ &t.rows[i]
 """
 MEM = """mut G uint=0
 readp(p *uint) uint uses mem:
@@ -65,16 +86,22 @@ def check(qq, seed, cwd):
 
     d = report(MEM)
     assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"]) == (2, 1, 2)
+    assert (d["root_unsafe_blocks"], d["root_uses_mem"]) == (2, 2), d
     assert (d["mem_calls"], d["raw_pointer_ops"], d["mem_casts"], d["global_accesses"]) == (3, 5, 1, 2), d
     d = report("get<T>(p *T) T: trust {load(p)}\nf(p *uint,b *byte) uint: get<uint>(p)+(get<byte>(b) as uint)\n")
-    assert d["unsafe_blocks"] == 1 and d["mem_calls"] == 2, d
+    assert d["unsafe_blocks"] == 1 and d["root_unsafe_blocks"] == 1 and d["root_uses_mem"] == 0 and d["mem_calls"] == 2, d
+    # F08: safe root code importing std/ reports 0 root TCB while preserving whole-program totals.
+    d = report('import std/str\nf(s str) uint: str.parse_u64(s) !_: 0\n')
+    assert d["ok"] and d["unsafe_blocks"] > 0 and d["root_unsafe_blocks"] == 0 and d["root_uses_mem"] == 0, d
+    out, err = run("safety")
+    assert not err and b"root_trust=0 root_mem=0" in out, (out, err)
     assert report("bad(): assert(false)\n", 1)["disproved"] == 1
     assert report("div(n uint) uint: 1/n\n")["unresolved_obligations"] == 1
     assert report(OWNER)["possible_leaks"] == 0
     assert not run("c", "--warn-leaks", "--json").get("warnings")
     discarded = OWNER.replace("x=Handle", "_=Handle")
     assert report(discarded)["possible_leaks"] == 0
-    projected = discarded.replace("Handle{1}", "Handle{1}.n")
+    projected = discarded.rstrip() + ".text\n"
     d = report(projected)
     assert d["possible_leaks"] == 1
     warn, = d["warnings"]
@@ -102,6 +129,16 @@ def check(qq, seed, cwd):
     d = report("f(flag bool):\n x=1\n y=2\n p=if flag: &x else: &y\n if flag:\n  x=3\n else:\n  y=4\n x=5\n _=*p\n", 1)
     assert d["errors"][0]["msg"] == "use of 'p' invalidated by mutation of 'x'", d
     assert d["errors"][0]["mutation"] == {"file": "main.qq", "line": 6, "col": 3}, d
+    # Repeated writes keep the first site. Building the deferred container is still valid.
+    for src, line, col in ((ARENA_VIEW, 6, 2), (PARAM_VIEW, 9, 3)):
+        err, = report(src, 1)["errors"]
+        expected = {"file": "main.qq", "line": line, "col": col}
+        assert err["code"] == "E130" and err["mutation"] == expected, err
+        if seed:
+            seed_err, = run("check", "--json", exe=seed, code=1)["errors"]
+            assert seed_err["code"] == "E130" and seed_err["mutation"] == expected, seed_err
+    err, = report("bad(raw str.Buf) str uses alloc: raw.as_str()\n", 1)["errors"]
+    assert err["code"] == "E130" and "mutation" not in err, err
     report("f(\n", 1)
     main.unlink()
     assert run("safety", "--json", code=1)["errors"][0]["code"] == "E001"
@@ -134,6 +171,22 @@ def check(qq, seed, cwd):
         main.write_text(MEM)
         assert same(query, "safety", "s", "c", "safety")["unchecked_operations"] == 11
         assert not query("safety unknown")["ok"]
+        # F08: dep TCB excluded from root_unsafe_blocks / root_uses_mem in standalone & qq serve.
+        dep.write_text("raw(p *uint) uint uses mem: load(p)\nvalue(p *uint) uint: trust {raw(p)}\narena_v(p *uint) uint: trust arena {load(p)}\n")
+        main.write_text("main(p *uint) uint: helper.value(p)+helper.arena_v(p)\n")
+        d = same(query, "safety")
+        assert (d["unsafe_blocks"], d["uses_mem"], d["root_unsafe_blocks"], d["root_uses_mem"]) == (2, 1, 0, 0), d
+        main.write_text("mine(p *uint) uint uses mem: load(p)\nmain(p *uint) uint: helper.value(p)+helper.arena_v(p)+trust {mine(p)}\n")
+        d = same(query, "safety")
+        assert (d["unsafe_blocks"], d["uses_mem"], d["root_unsafe_blocks"], d["root_uses_mem"]) == (3, 2, 1, 1), d
+    with session(qq, cwd, main.name, dep.name) as query:
+        d = same(query, "safety")
+        assert (d["unsafe_blocks"], d["uses_mem"], d["root_unsafe_blocks"], d["root_uses_mem"]) == (3, 2, 3, 2), d
+    (cwd / "qq.toml").write_text('entry = "main.qq"\n')
+    with session(qq, cwd) as query:
+        d = same(query, "safety")
+        assert (d["unsafe_blocks"], d["uses_mem"], d["root_unsafe_blocks"], d["root_uses_mem"]) == (3, 2, 1, 1), d
+    (cwd / "qq.toml").unlink()
 
 
 if __name__ == "__main__":

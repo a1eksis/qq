@@ -49,7 +49,6 @@ _emit_chkstk(a *Asm) uint:
 emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
  rpos = vec.with_cap<uint>(RT_COUNT)
  for _i..x64_asm.RT_COUNT: rpos.push(ast.NO)
- if rt_bit(used, RT_PRINT_F): return rt_err(rpos, "x86_64-windows does not support runtime: print_f")
  if (used & (1 | (U64_MAX << RT_COUNT))) != 0: return rt_err(rpos, "x86_64-windows does not support requested runtime op")
  need_cstr = rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR)
  need_path = rt_bit(used, RT_TCP_LISTEN) || rt_bit(used, RT_TCP_CONN) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_REALPATH) || rt_bit(used, RT_READ_DIR)
@@ -104,6 +103,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
   if rt_bit(used, RT_EPUTS): rpos[RT_EPUTS] = _emit_puts(a, imps, 0xfffffffffffffff4, nl)
  if rt_bit(used, RT_PRINT_U): rpos[RT_PRINT_U] = _emit_print_int(a, imps, fmt_pos, false)
  if rt_bit(used, RT_PRINT_I): rpos[RT_PRINT_I] = _emit_print_int(a, imps, fmt_pos, true)
+ if rt_bit(used, RT_PRINT_F) { ff = x64_rt_sys.emit_fmt_f64(a, true); rpos[RT_PRINT_F] = _emit_print_f(a, imps, ff) }
  if rt_bit(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a, imps)
  if rt_bit(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a, imps)
  if rt_bit(used, RT_ARGS_LEN): rpos[RT_ARGS_LEN] = x64_win_args.emit_count(a, args_off)
@@ -270,13 +270,14 @@ _emit_puts(a *Asm, imps *Vec<str>, std_h, nl uint) uint:
  p
 
 _emit_print_int(a *Asm, imps *Vec<str>, fmt_pos uint, signed bool) uint:
- p = prolog(a, 2, RBX, RSI, 0, 80)
- emit_print_int_prep(a, fmt_pos, 79, RCX, RDX, signed)
- a.mov_rr(RBX, RAX); a.lea(RSI, RDX, 1)
- a.mov_ri64(RCX, 0xfffffffffffffff5); k32(a, imps, "GetStdHandle")
- a.mov_rr(R10, RAX); _write_file(a, imps, R10, RBX, RSI)
- epilog(a, 2, RBX, RSI, 0)
- p
+ p = prolog(a, 2, RBX, RSI, 0, 80); emit_print_int_prep(a, fmt_pos, 79, RCX, RDX, signed)
+ a.mov_rr(RBX, RAX); a.lea(RSI, RDX, 1); a.mov_ri64(RCX, 0xfffffffffffffff5); k32(a, imps, "GetStdHandle")
+ a.mov_rr(R10, RAX); _write_file(a, imps, R10, RBX, RSI); epilog(a, 2, RBX, RSI, 0); p
+
+_emit_print_f(a *Asm, imps *Vec<str>, fmt_f uint) uint:
+ p = prolog(a, 2, RBX, RSI, 0, 96); a.lea(RDX, RSP, 48); a.call_pos(fmt_f)
+ a.lea(RBX, RSP, 48); a.mov_rr(RSI, RAX); a.mov_ri64(RCX, 0xfffffffffffffff5); k32(a, imps, "GetStdHandle")
+ a.mov_rr(R10, RAX); _write_file(a, imps, R10, RBX, RSI); epilog(a, 2, RBX, RSI, 0); p
 
 _emit_clock_ns(a *Asm, imps *Vec<str>) uint:
  p = prolog(a, 0, 0, 0, 0, 48)

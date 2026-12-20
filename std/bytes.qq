@@ -127,6 +127,56 @@ reverse(a bytes):
     w_u64_le(p,lo,w1); w_u64_le(p,hi-7,w0); lo+=8; hi-=8
  while lo<hi { t=a[lo]; a[lo]=a[hi]; a[hi]=t; lo++; hi-- }
 
+const _CRC_M1K u32[32] = [
+ 0xf891f16f,0x2a52e49f,0x54a5c93e,0xa94b927c,0x89e622b9,0xc8bd4333,0x4a0b8027,0x9417004e,
+ 0xf35f06dd,0x3dcf0bfb,0x7b9e17f6,0xf73c2fec,0x35095999,0x6a12b332,0xd4256664,0x733bca89,
+ 0xe6779512,0x179e2c65,0x2f3c58ca,0x5e78b194,0xbcf16328,0xa293c011,0x9e568663,0xe7dc0a87,
+ 0x14c9134f,0x2992269e,0x53244d3c,0xa6489a78,0x97e032b1,0xf4b16323,0x3213c007,0x6427800e
+]
+
+_crc_sh1k(v u32) u32 uses mem:
+ r u32=0; x=v as uint; m=_CRC_M1K.ptr as const *u32
+ for b..16:
+  lo=(x&1)*(m[b*2] as uint)
+  hi=((x>>1)&1)*(m[b*2+1] as uint)
+  r^=(lo^hi) as u32; x>>=2
+ r
+
+_crc32_4k(p const *byte,c u32) u32 uses mem:
+ b=p as uint
+ p1=(b+1024) as const *byte; p2=(b+2048) as const *byte; p3=(b+3072) as const *byte
+ c0=c; c1 u32=0; c2 u32=0; c3 u32=0; j=0
+ while j<1024:
+  c0=crc32_u64(c0,r_u64_le(p,j)); c1=crc32_u64(c1,r_u64_le(p1,j))
+  c2=crc32_u64(c2,r_u64_le(p2,j)); c3=crc32_u64(c3,r_u64_le(p3,j))
+  j+=8
+  c0=crc32_u64(c0,r_u64_le(p,j)); c1=crc32_u64(c1,r_u64_le(p1,j))
+  c2=crc32_u64(c2,r_u64_le(p2,j)); c3=crc32_u64(c3,r_u64_le(p3,j))
+  j+=8
+ _crc_sh1k(_crc_sh1k(_crc_sh1k(c0)^c1)^c2)^c3
+
+/// Raw IEEE 802.3 CRC-32 update over `p[0..n]` (hardware 4-way 4 KiB + 8B/4B/1B tail).
+crc32_raw(crc uint,p const *byte,n uint) uint uses mem:
+ if n==0: return crc&0xffffffff
+ c=((crc^0xffffffff)&0xffffffff) as u32
+ i=0
+ while n-i>=4096 { c=_crc32_4k(((p as uint)+i) as const *byte,c); i+=4096 }
+ while n-i>=32:
+  c=crc32_u64(c,r_u64_le(p,i)); i+=8
+  c=crc32_u64(c,r_u64_le(p,i)); i+=8
+  c=crc32_u64(c,r_u64_le(p,i)); i+=8
+  c=crc32_u64(c,r_u64_le(p,i)); i+=8
+ while n-i>=8 { c=crc32_u64(c,r_u64_le(p,i)); i+=8 }
+ if n-i>=4 { c=crc32_u32(c,r_u32_le(p,i) as u32); i+=4 }
+ while i<n { c=crc32_u8(c,p[i]); i++ }
+ ((c as uint)^0xffffffff)&0xffffffff
+
+/// IEEE 802.3 CRC-32 checksum over `data` (optional `init` for incremental streaming updates).
+crc32(data str,init word=0) word: trust { crc32_raw(init as uint,data.ptr,data.len) as word }
+
+/// IEEE 802.3 CRC-32 checksum over byte slice `data` (optional `init` for incremental updates).
+crc32_bytes(data bytes,init word=0) word: trust { crc32_raw(init as uint,data.ptr as const *byte,data.len) as word }
+
 test "bytes endian readers/writers, Writer, and slices":
  raw byte[16]; rs=raw[..]
  write_u16_le(rs,1,0xffff_1234); assert(raw[1]==0x34&&raw[2]==0x12&&read_u16_le(rs,1)==0x1234)
@@ -172,3 +222,7 @@ test "search unaligned bytes, high bits and adjacent values":
  assert((find_byte(h[1..],0x80) ?? 99)==1&&(index_of(h[1..],q[..]) ?? 99)==5)
  s=h[..] as str; p=q[..] as str
  assert((str.rfind(s,p) ?? 99)==10&&str.count(s,p)==3&&str.count(s,p[..1])==7)
+ assert(crc32("")==0&&crc32("123456789")==0xcbf43926&&crc32("",0xcbf43926)==0xcbf43926)
+ assert(crc32("6789",crc32("12345"))==0xcbf43926&&crc32_bytes(h[..])==crc32(s))
+ big byte[4105]; for i..4105: big[i]=((i*37+17)&255) as byte
+ assert(crc32_bytes(big[..4096])==crc32(big[..4096] as str)&&crc32_bytes(big[137..],crc32_bytes(big[..137]))==crc32_bytes(big[..]))

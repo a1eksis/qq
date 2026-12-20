@@ -87,6 +87,9 @@ def check(qq, stage0, wd):
             assert report(q, 0, "--fix", *flags) == {"ok": True}
             assert path.read_bytes() == expected
 
+    # A direct memory effect and implicit destruction need one header edit.
+    verify("import std/sync\nstruct W: ms sync.Mutex[2]\nf()@: _=W{}\n", " uses mem alloc sync")
+    verify("import std/vec\nf(v vec.Vec<uint>) uses io@: _=v.ptr\n", " mem alloc")
     verify('f(x=1) uint!bad: x\nmain() { a=f(f()@)@; b=1+f()@ }\n')
     verify('f(x) uint!bad: x\r\nmain(): _=f(\r\n 2 // )\r\n )@+1')
     verify('f() str!bad: "a"\nmain(): _=@f()@[0]\n', "(", "?)")

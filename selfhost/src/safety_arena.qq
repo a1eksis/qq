@@ -271,7 +271,7 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
  if (resc || r_esc) && (gm & 1) != 0:
   emit_e122(sc, fi, ln, col, "cannot call interface method storing receiver reference to local stack variable in a global")
  if (cm & 1) != 0: safety.close_target(sc, id, rv, fi, ln, col, st, "close")
- else { invalidate_target(sc, st, rv, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, rv) }
+ else { invalidate_target(sc, st, rv, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, rv, fi, ln, col) }
  if any_esc: safety_borrow.taint_escape_target(sc, st, rv, fi, ln, col)
  for ai..eival:
   pi = arg_to_param(sm, id, ai); av0 = ctx.cargs[ed + ai].val; ax = &ctx.exprs[av0]
@@ -280,7 +280,7 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
   if aty != NO && sm.tys[aty].kind != K_CLOSURE && !sc.sum.is_owning_ty(sm, aty) && (pi >= 63 || (cm & (1 << (pi + 1))) != 0) && contains_mut_ptr0(sm, aty):
    safety.close_target(sc, id, av0, fi, ln, col, st, "close")
   elif aty != NO && contains_mut_ptr0(sm, aty):
-   invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av)
+   invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av, fi, ln, col)
   if any_esc && aty != NO && sm.tys[aty].kind == K_PTR && !sm.tys[aty].flag:
    safety_borrow.taint_escape_target(sc, st, av, fi, ln, col)
   if _ae_bit(am, aes, ai) && (pi >= 63 || (gm & (1 << (pi + 1))) != 0):
@@ -295,8 +295,8 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, st *State) bool uses al
  if sm.tys[ct].kind == K_CLOSURE:
   c_own = safety_borrow.expr_owners(sc, callee, st)
   cvid = local_root_vid(sm, callee)
-  for i..c_own.b.len { invalidate_owner(sc, st, c_own.b[i], cvid, key, fi, ln, col); if st.arena.len > 0: invalidate_arena_owner_skip(st, c_own.b[i], cvid) }
-  if st.arena.len > 0: for i..c_own.a.len { invalidate_arena_owner_skip(st, c_own.a[i], cvid) }
+  for i..c_own.b.len { invalidate_owner(sc, st, c_own.b[i], cvid, key, fi, ln, col); if st.arena.len > 0: invalidate_arena_owner(st, c_own.b[i], fi, ln, col, cvid) }
+  if st.arena.len > 0: for i..c_own.a.len { invalidate_arena_owner(st, c_own.a[i], fi, ln, col, cvid) }
   own_close(&c_own)
  gm = sc.sum.fnptr_glob.get(ct) ?? top
  for ai..eival:
@@ -305,7 +305,7 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, st *State) bool uses al
   if aty != NO && !sc.sum.is_owning_ty(sm, aty) && ty_has_mut_owning_ptr0(sm, sc.sum, aty):
    safety.close_target(sc, id, av0, fi, ln, col, st, "close")
   elif aty != NO && contains_mut_ptr0(sm, aty):
-   invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av)
+   invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av, fi, ln, col)
   if any_esc && aty != NO && sm.tys[aty].kind == K_PTR && !sm.tys[aty].flag:
    safety_borrow.taint_escape_target(sc, st, av, fi, ln, col)
   if _ae_bit(am, aes, ai) && is_escape_expr_ty(sm, av0) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
@@ -405,7 +405,7 @@ wipe_div(sc *SCtx, st *State) uses alloc:
  rd = if hrd: save_rd(st) else: vec.new<byte>()
  sdp = if hrd: save_dp(st) else: vec.new<CPath>()
  if st.flags.len > 0 { trust { memzero(st.flags.ptr, st.flags.len) } }
- st.cpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear(); st.has_param_view=false; st.param_views=0; st.diverged = true
+ st.cpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear(); st.param_views=0; st.param_roots=0; st.diverged = true
  if hrd { restore_rd(st, &rd); restore_dp(st, &sdp); rd.close(); sdp.close() }
 
 finish_join(sc *SCtx, st *State, acc *State, has_acc bool) uses alloc:
@@ -423,7 +423,7 @@ state_union_chg_loop(dst *State, src *State, born const *Vec<uint>, myl uint) bo
   trust:
    dp = dst.flags.ptr; sp = src.flags.ptr; bp = born.ptr
    while i + 8 <= n:
-    dw = *((dp + i) as *uint); nw = dw | (*((sp + i) as *uint) & 0x0f0f0f0f0f0f0f0f)
+    dw = *((dp + i) as *uint); nw = dw | (*((sp + i) as *uint) & FL_FLOW_WORD)
     if nw != dw:
      for k..8:
       idx = i + k

@@ -1,4 +1,4 @@
-from . import Case
+from . import ALL_RT_INTERP_PROFILES, Case
 
 CASES = [
     Case(
@@ -272,6 +272,39 @@ f() uint uses alloc:
         selfhost_strict=True,
     ),
     Case(
+        "unpack_component_owners", "temporal", "run", "pass",
+        """import std/vec
+main() uses alloc panic:
+ a=vec.new<uint>(); a.push(1)
+ b=vec.new<uint>(); b.push(2)
+ x,n=(&a[0],a.len)
+ p,q=(&a[0],&b[0])
+ assert(*x==*p)
+ p,q=(q,p)
+ assert(*q==1)
+ a.push(3)
+ assert(n==1 && *p==2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[
+        Case("unpack_" + label, "temporal", "check", result,
+             """import std/vec
+f() uint uses alloc:
+ a=vec.new<uint>(); a.push(1)
+ b=vec.new<uint>(); b.push(2)
+ """ + body + "\n", selfhost_strict=True)
+        for label, result, body in (
+            ("replace_first", "err:E130", "a,p=(vec.new<uint>(),&a[0])\n *p"),
+            ("replace_last", "err:E130", "p,a=(&a[0],vec.new<uint>())\n *p"),
+            ("old_view", "err:E130", "r=&a[0]\n a,p=(vec.new<uint>(),r)\n *p"),
+            ("swapped", "err:E130", "p=&a[0]; q=&b[0]\n p,q=(q,p)\n a.push(3)\n *q"),
+            ("same", "err:E132", "p,q=(&a[0],&a[0])\n *p+*q"),
+            ("slices", "pass", "p,q=(a.as_slice(),b.as_slice())\n a.push(3)\n q[0]"),
+            ("bound", "pass", "pair=(&a[0],a.len)\n p,n=pair\n a.push(3)\n n"),
+            ("old_count", "pass", "n=0\n p,n=(&a[0],a.len)\n a.push(3)\n n"),
+        )
+    ],
+    Case(
         "w41_vec_slice_inval_e130_err", "temporal", "check", "err:E130",
         """import std/vec
 f() uses alloc io:
@@ -382,5 +415,86 @@ peek(v *vec.Vec<uint>) uint uses alloc:
         ("reserve", "v.reserve(10)", "err:E130"),
         ("pop", "_=v.pop()", "err:E130"),
         ("retain", "v.retain(|x| *x==0)", "err:E130"),
+    )
+]
+
+CASES += [
+    Case("vec_retained_" + name, "temporal", "check", expected,
+         """import std/vec
+struct Row: n uint
+struct Table: rows vec.Vec<Row>
+struct Holder: p *Table
+grow(v *vec.Vec<Holder>) uses alloc panic: v[0].p.rows.reserve(32)
+""" + code + "\n", selfhost_strict=True)
+    for name, expected, code in (
+        ("empty", "pass", """get(t *Table,i uint) *Row uses alloc panic:
+ defer { use v=vec.new<Holder>(); v.reserve(2) }
+ &t.rows[i]"""),
+        ("mixed", "pass", """store(t *Table) uses alloc:
+ use side=Table{vec.new<Row>()}
+ use v=vec.new<Holder>()
+ v.push(Holder{t})
+ v.push(Holder{&side})"""),
+        ("moved", "pass", """store(t *Table) uses alloc:
+ use side=Table{vec.new<Row>()}
+ v=vec.new<Holder>()
+ v.push(Holder{t})
+ u=v
+ u.push(Holder{&side})"""),
+        ("unrelated", "pass", """get(t *Table,i uint) uint uses alloc panic:
+ r=&t.rows[i]
+ use side=Table{vec.new<Row>()}
+ use v=vec.new<Holder>()
+ v.push(Holder{&side})
+ grow(&v)
+ r.n"""),
+        ("direct", "err:E130", """get(t *Table,i uint) uint uses alloc panic:
+ r=&t.rows[i]
+ use v=vec.new<Holder>()
+ v.push(Holder{t})
+ v[0].p.rows.reserve(32)
+ r.n"""),
+        ("alias", "err:E130", """get(t *Table,i uint) uint uses alloc panic:
+ use v=vec.new<Holder>()
+ p=&v
+ p.push(Holder{t})
+ r=&t.rows[i]
+ grow(&v)
+ r.n"""),
+        ("assigned", "err:E130", """get(t *Table,i uint,b bool) uint uses alloc panic:
+ r=&t.rows[i]
+ use side=Table{vec.new<Row>()}
+ use v=vec.new<Holder>()
+ v.push(Holder{&side})
+ if b: v[0]=Holder{t}
+ grow(&v)
+ r.n"""),
+        ("param", "err:E130", """get(v vec.Vec<Holder>,t,u *Table,i uint,b bool) uint uses alloc panic:
+ r=if b: &t.rows[i] else: &u.rows[i]
+ grow(&v)
+ r.n"""),
+        ("cleanup", "err:E130", """Holder.close() uses alloc: p.rows.reserve(32)
+get(t *Table,i uint) *Row uses alloc panic:
+ v=vec.new<Holder>()
+ v.push(Holder{t})
+ &t.rows[i]"""),
+    )
+]
+
+CASES += [
+    Case("field_call_" + name, "temporal", "check", expected,
+         """import std/str
+import std/vec
+struct Doc: text str.Buf
+struct Holder: p *Doc
+Doc.grow() uses alloc:text.push("!")
+grow(p *Doc) uses alloc:p.grow()
+inspect(s,t *Doc) uint uses alloc panic:
+ q=s; v=s.text.as_str()
+ """ + call + "\n v.len\n", selfhost_strict=True)
+    for name, call, expected in (
+        ("helper", "grow(q)", "err:E130"), ("method", "q.grow()", "err:E130"),
+        ("rebound", "q=t; grow(q)", "pass"),
+        ("stored", 'use h=vec.new<Holder>(); p=&h; p.push(Holder{s}); h[0].p.grow()', "err:E130"),
     )
 ]

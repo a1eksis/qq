@@ -245,7 +245,7 @@ bad() uint uses alloc:
  b = str.buf_new(); b.push("a"); b.close()
  apply(|| b.len)
 """,
-        selfhost_strict=True,
+        must_contain=("closure captures closed/freed variable 'b'",), selfhost_strict=True,
     ),
     Case(
         "w31_clos_capture_moved_e123_err", "temporal", "check", "err:E123",
@@ -256,7 +256,7 @@ bad() uint uses alloc:
  use c = b
  apply(|| b.len)
 """,
-        selfhost_strict=True,
+        must_contain=("closure captures moved owning value 'b'",), selfhost_strict=True,
     ),
     Case(
         "w48_vec_for_move_owning_e123_err", "temporal", "check", "err:E123",
@@ -277,6 +277,10 @@ f() uses alloc:
 """,
         selfhost_strict=True,
     ),
+    Case("capture_field_chain", "temporal", "check", "err:E123",
+         "import std/str\nstruct Link: next *Link, text str.Buf\nf(h *Link) uses alloc:\n"
+         " c Fn() void uses alloc = || { h" + ".next"*64 + ".text.close() }\n c()\n",
+         must_contain=("cannot close captured variable 'h'",), selfhost_strict=True),
     Case(
         "w61_clos_close_capture_e123_err", "temporal", "check", "err:E123",
         """import std/str
@@ -285,7 +289,7 @@ f() uses alloc:
  c Fn() void uses alloc = || { b.close() }
  c()
 """,
-        selfhost_strict=True,
+        must_contain=("cannot close captured variable 'b'",), selfhost_strict=True,
     ),
     Case(
         "w62_clos_move_capture_e123_err", "temporal", "check", "err:E123",
@@ -296,7 +300,7 @@ f() uses alloc:
  use b2 = c()
  _ = b2.len
 """,
-        selfhost_strict=True,
+        must_contain=("cannot move captured owning variable 'b'",), selfhost_strict=True,
     ),
     Case(
         "w74_drop_val_self_double_e123_err", "temporal", "check", "err:E123",

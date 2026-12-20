@@ -17,7 +17,7 @@ const _M51 uint = 0x7_ffff_ffff_ffff
 const _P2_0 uint = 0xf_ffff_ffff_ffda
 const _P2_N uint = 0xf_ffff_ffff_fffe
 
-_u64_le(s []byte,o uint) uint:
+_u64_le(s str,o uint) uint:
  if o+8>s.len: return 0
  b=s[o..o+8]
  if b.len<8: return 0
@@ -31,7 +31,7 @@ _put64_le(out []byte,o,v uint):
  b[4]=(v>>32) as byte; b[5]=(v>>40) as byte; b[6]=(v>>48) as byte; b[7]=(v>>56) as byte
 
 // Unpacks 32 LE bytes into 5x51-bit limbs, masking bit 255 per RFC 7748 §5.
-_from_bytes(s []byte,f *uint[5]):
+_from_bytes(s str,f *uint[5]):
  w0=_u64_le(s,0); w1=_u64_le(s,8); w2=_u64_le(s,16); w3=_u64_le(s,24)&0x7fff_ffff_ffff_ffff
  (*f)[0]=w0&_M51
  (*f)[1]=((w0>>51)|(w1<<13))&_M51
@@ -173,7 +173,7 @@ _inv(out,z *uint[5]):
  _sqrn(&t0,&t1,5); _mul(out,&t0,&z11)
 
 // Constant-time RFC 7748 Montgomery ladder (`is_base` is public: selects base point u = 9 fast path).
-_ladder(sk []byte,pk []byte,out []byte,is_base bool):
+_ladder(sk,pk str,out []byte,is_base bool):
  e byte[32]
  for i..32: e[i]=sk[i]
  e[0]&=248; e[31]=(e[31]&127)|64
@@ -216,21 +216,26 @@ _ladder(sk []byte,pk []byte,out []byte,is_base bool):
 /// Raw RFC 7748 `X25519(sk, pk)` scalar multiplication (permits all-zero output for RFC test vectors).
 x25519_raw(sk []byte,pk []byte,out []byte)!badlen:
  if sk.len!=KEY_BYTES||pk.len!=KEY_BYTES||out.len!=KEY_BYTES: fail badlen
- _ladder(sk,pk,out,false)
+ _ladder(sk as str,pk as str,out,false)
 
-/// RFC 7748 §6.1 `X25519(sk, pk)` with constant-time all-zero low-order output rejection.
-x25519(sk []byte,pk []byte,out []byte)!badlen|loworder:
+/// RFC 7748 §6.1 `X25519(sk, pk)` with read-only `str` inputs (no `E132` on sub-slices) and low-order rejection.
+x25519_str(sk,pk str,out []byte)!badlen|loworder:
  if sk.len!=KEY_BYTES||pk.len!=KEY_BYTES||out.len!=KEY_BYTES: fail badlen
  _ladder(sk,pk,out,false)
  acc byte=0
  for i..32: acc|=out[i]
  if acc==0: fail loworder
 
-/// Computes the 32-byte X25519 public key `X25519(sk, 9)` from private scalar `sk`.
-x25519_base(sk []byte,pk []byte)!badlen:
+/// RFC 7748 §6.1 `X25519(sk, pk)` with constant-time all-zero low-order output rejection.
+x25519(sk []byte,pk []byte,out []byte)!badlen|loworder: x25519_str(sk as str,pk as str,out)?
+
+/// Computes the 32-byte X25519 public key `X25519(sk, 9)` from read-only private scalar `sk`.
+x25519_base_str(sk str,pk []byte)!badlen:
  if sk.len!=KEY_BYTES||pk.len!=KEY_BYTES: fail badlen
- dummy byte[32]
- _ladder(sk,dummy[..],pk,true)
+ _ladder(sk,"",pk,true)
+
+/// Computes the 32-byte X25519 public key `X25519(sk, 9)` from private scalar `sk`.
+x25519_base(sk []byte,pk []byte)!badlen: x25519_base_str(sk as str,pk)?
 
 /// Generates a random X25519 keypair via OS CSPRNG (`sk` = 32 B, `pk` = 32 B).
 x25519_keygen(sk []byte,pk []byte)!badlen|rand uses io:
@@ -246,16 +251,35 @@ hybrid_keygen_derand(d []byte,z []byte,xsk []byte,ek []byte,dk []byte)!badlen:
  x25519_base(xsk,ek[pq.EK_BYTES..HYBRID_EK_BYTES])?
  for i..32: dk[pq.DK_BYTES+i]=xsk[i]
 
+/// Deterministic TLS 1.3 `X25519MLKEM768` hybrid encapsulation with read-only `str` inputs (no `E132`).
+hybrid_encaps_derand_str(ek,m,xsk str,ct []byte,ss []byte)!badlen|badkey|loworder:
+ if ek.len!=HYBRID_EK_BYTES||m.len!=32||xsk.len!=32||ct.len!=HYBRID_CT_BYTES||ss.len!=HYBRID_SS_BYTES: fail badlen
+ ek_b byte[1184]; m_b byte[32]
+ for i..1184 { ek_b[i]=ek[i] }; for i..32 { m_b[i]=m[i] }
+ pq.mlkem768_encaps_derand(ek_b[..],m_b[..],ct[..pq.CT_BYTES],ss[..pq.SS_BYTES])?
+ ok=true
+ x25519_str(xsk,ek[pq.EK_BYTES..HYBRID_EK_BYTES],ss[pq.SS_BYTES..HYBRID_SS_BYTES]) catch { badlen: fail badlen loworder: ok=false }
+ if !ok { for i..HYBRID_SS_BYTES { ss[i]=0 }; fail loworder }
+ x25519_base_str(xsk,ct[pq.CT_BYTES..HYBRID_CT_BYTES])?
+
 /// Deterministic TLS 1.3 `X25519MLKEM768` hybrid encapsulation (`ct = mlkem_ct || x25519_pk`, `ss = mlkem_ss || x25519_ss`).
 hybrid_encaps_derand(ek []byte,m []byte,xsk []byte,ct []byte,ss []byte)!badlen|badkey|loworder:
  if ek.len!=HYBRID_EK_BYTES||m.len!=32||xsk.len!=32||ct.len!=HYBRID_CT_BYTES||ss.len!=HYBRID_SS_BYTES: fail badlen
  pq.mlkem768_encaps_derand(ek[..pq.EK_BYTES],m,ct[..pq.CT_BYTES],ss[..pq.SS_BYTES])?
  ok=true
  x25519(xsk,ek[pq.EK_BYTES..HYBRID_EK_BYTES],ss[pq.SS_BYTES..HYBRID_SS_BYTES]) catch { badlen: fail badlen loworder: ok=false }
- if !ok:
-  for i..HYBRID_SS_BYTES: ss[i]=0
-  fail loworder
+ if !ok { for i..HYBRID_SS_BYTES { ss[i]=0 }; fail loworder }
  x25519_base(xsk,ct[pq.CT_BYTES..HYBRID_CT_BYTES])?
+
+/// TLS 1.3 `X25519MLKEM768` hybrid decapsulation with read-only `str` inputs (no `E132`).
+hybrid_decaps_str(dk,ct str,ss []byte)!badlen|badkey|loworder:
+ if dk.len!=HYBRID_DK_BYTES||ct.len!=HYBRID_CT_BYTES||ss.len!=HYBRID_SS_BYTES: fail badlen
+ dk_b byte[2400]; ct_b byte[1088]
+ for i..2400 { dk_b[i]=dk[i] }; for i..1088 { ct_b[i]=ct[i] }
+ pq.mlkem768_decaps(dk_b[..],ct_b[..],ss[..pq.SS_BYTES])?
+ ok=true
+ x25519_str(dk[pq.DK_BYTES..HYBRID_DK_BYTES],ct[pq.CT_BYTES..HYBRID_CT_BYTES],ss[pq.SS_BYTES..HYBRID_SS_BYTES]) catch { badlen: fail badlen loworder: ok=false }
+ if !ok { for i..HYBRID_SS_BYTES { ss[i]=0 }; fail loworder }
 
 /// TLS 1.3 `X25519MLKEM768` hybrid decapsulation (`ss = mlkem_ss || x25519_ss`).
 hybrid_decaps(dk []byte,ct []byte,ss []byte)!badlen|badkey|loworder:
@@ -263,9 +287,7 @@ hybrid_decaps(dk []byte,ct []byte,ss []byte)!badlen|badkey|loworder:
  pq.mlkem768_decaps(dk[..pq.DK_BYTES],ct[..pq.CT_BYTES],ss[..pq.SS_BYTES])?
  ok=true
  x25519(dk[pq.DK_BYTES..HYBRID_DK_BYTES],ct[pq.CT_BYTES..HYBRID_CT_BYTES],ss[pq.SS_BYTES..HYBRID_SS_BYTES]) catch { badlen: fail badlen loworder: ok=false }
- if !ok:
-  for i..HYBRID_SS_BYTES: ss[i]=0
-  fail loworder
+ if !ok { for i..HYBRID_SS_BYTES { ss[i]=0 }; fail loworder }
 
 /// Randomized TLS 1.3 `X25519MLKEM768` hybrid keypair generation via OS CSPRNG.
 hybrid_keygen(ek []byte,dk []byte)!badlen|rand uses io:
@@ -273,6 +295,13 @@ hybrid_keygen(ek []byte,dk []byte)!badlen|rand uses io:
  d byte[32]; z byte[32]; xsk byte[32]
  rand.fill_random(d[..])?; rand.fill_random(z[..])?; rand.fill_random(xsk[..])?
  hybrid_keygen_derand(d[..],z[..],xsk[..],ek,dk)?
+
+/// Randomized TLS 1.3 `X25519MLKEM768` hybrid encapsulation with read-only `str` `ek` (no `E132`).
+hybrid_encaps_str(ek str,ct []byte,ss []byte)!badlen|badkey|loworder|rand uses io:
+ if ek.len!=HYBRID_EK_BYTES||ct.len!=HYBRID_CT_BYTES||ss.len!=HYBRID_SS_BYTES: fail badlen
+ m byte[32]; xsk byte[32]
+ rand.fill_random(m[..])?; rand.fill_random(xsk[..])?
+ hybrid_encaps_derand_str(ek,m[..] as str,xsk[..] as str,ct,ss)?
 
 /// Randomized TLS 1.3 `X25519MLKEM768` hybrid encapsulation via OS CSPRNG.
 hybrid_encaps(ek []byte,ct []byte,ss []byte)!badlen|badkey|loworder|rand uses io:
@@ -349,10 +378,10 @@ test "x25519 low-order rejection, non-canonical reduction, and X25519MLKEM768 hy
   assert(got_lo)
  fe uint[5]; enc byte[32]
  _from_hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",pk[..])
- _from_bytes(pk[..],&fe); _to_bytes(&fe,enc[..])
+ _from_bytes(pk[..] as str,&fe); _to_bytes(&fe,enc[..])
  assert(_hex_eq(enc[..],"0000000000000000000000000000000000000000000000000000000000000000"))
  _from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",pk[..])
- _from_bytes(pk[..],&fe); _to_bytes(&fe,enc[..])
+ _from_bytes(pk[..] as str,&fe); _to_bytes(&fe,enc[..])
  assert(_hex_eq(enc[..],"1200000000000000000000000000000000000000000000000000000000000000"))
  got_bl=false; x25519(sk[..31],pk[..],out[..]) catch { badlen: got_bl=true loworder: {} }; assert(got_bl)
  rsk byte[32]; rpk byte[32]; x25519_keygen(rsk[..],rpk[..]) catch { _: trap() }
@@ -366,3 +395,13 @@ test "x25519 low-order rejection, non-canonical reduction, and X25519MLKEM768 hy
  hybrid_decaps(dk[..],ct[..],ss2[..]) catch { loworder: got_lo=true badlen: {} badkey: {} }
  assert(got_lo)
  sz byte=0; for i..64 { sz|=ss2[i] }; assert(sz==0)
+ // Read-only `str` sub-slice ergonomics (zero E132 on shared key buffer).
+ kb byte[64]; for i..32 { kb[i]=rsk[i]; kb[32+i]=rpk[i] }
+ xout byte[32]; xout2 byte[32]
+ x25519_str(kb[..32] as str,kb[32..64] as str,xout[..]) catch { _: trap() }
+ x25519(rsk[..],rpk[..],xout2[..]) catch { _: trap() }
+ for i..32: assert(xout[i]==xout2[i])
+ hct byte[1120]; hss1 byte[64]; hss2 byte[64]
+ hybrid_encaps_str(ek[..] as str,hct[..],hss1[..]) catch { _: trap() }
+ hybrid_decaps_str(dk[..] as str,hct[..] as str,hss2[..]) catch { _: trap() }
+ for i..64: assert(hss1[i]==hss2[i])

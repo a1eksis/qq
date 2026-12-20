@@ -7,13 +7,13 @@ DROP_NONE = 0 as byte; DROP_STATIC = 1 as byte; DROP_FLAG = 2 as byte
 REP_NONE = 0 as byte; REP_STATIC = 1 as byte; REP_FLAG = 2 as byte
 ACT_DISARM = 0 as byte; ACT_ARM = 1 as byte
 BR_IF = 0; BR_ELIF = 1; BR_MATCH = 2; MATCH_UNP_TAG = 1 << 40
-TEMP_DISCARD = (1 as uint) << 62; TEMP_NO_SKIP = (1 as uint) << 63
+TEMP_INDEX = (1 as uint) << 61; TEMP_DISCARD = (1 as uint) << 62; TEMP_NO_SKIP = (1 as uint) << 63
 
 struct LocDrop: ty, cfid, flag_lid, fi, ln, col uint, kind byte, is_param, no_init, has_rep bool
 struct FlagAct: flag_lid uint, val byte
 struct RepAct: fid, lid, cfid, flag_lid uint, kind byte
 struct UnpDrop: fid, idx, ty, cfid, fi, ln, col uint
-struct PendDrop: fid, eid, ty, fi, ln, col uint, in_trust, is_discard bool
+struct PendDrop: fid, eid, ty, fi, ln, col uint, in_trust, is_discard, is_index bool
 
 struct Drops:
  by_ty Vec<byte>
@@ -90,9 +90,10 @@ unp_drops_of(sm *Sema, sid uint) (uint, uint):
 
 match_drops_of(sm *Sema, arm_idx uint) (uint, uint): unp_drops_of(sm, MATCH_UNP_TAG | arm_idx)
 
-pending_cf(sm *Sema, eid uint) uint { if sm.drops.pend_map.len > 0 { if v = sm.drops.pend_map.get(eid) { if (v & (TEMP_DISCARD | TEMP_NO_SKIP)) == 0: return v } }; NO }
-discard_cf(sm *Sema, eid uint) uint { if sm.drops.pend_map.len > 0 { if v = sm.drops.pend_map.get(eid) { if (v & TEMP_DISCARD) != 0: return v & (~TEMP_DISCARD) } }; NO }
-has_temp(sm *Sema, eid uint) bool { if sm.drops.pend_map.len > 0 { if v = sm.drops.pend_map.get(eid): return (v & TEMP_NO_SKIP) == 0 }; false }
+temp_action(sm *Sema, eid uint) uint: if sm.drops.pend_map.len == 0: TEMP_NO_SKIP else: sm.drops.pend_map.get(eid) ?? TEMP_NO_SKIP
+pending_cf(sm *Sema, eid uint) uint { v = temp_action(sm, eid); if (v & (TEMP_DISCARD | TEMP_NO_SKIP)) == 0: v & ~TEMP_INDEX else: NO }
+discard_cf(sm *Sema, eid uint) uint { v = temp_action(sm, eid); if (v & TEMP_DISCARD) != 0: v & ~TEMP_DISCARD else: NO }
+has_temp(sm *Sema, eid uint) bool: temp_action(sm, eid) != TEMP_NO_SKIP
 
 ret_skip_lid(sm *Sema, fid, eid uint) uint:
  if eid == NO || fid >= sm.drops.fn_loc_n.len || sm.drops.fn_loc_n[fid] == 0 || (sm.drops.pend_map.len > 0 && sm.drops.pend_map.has(eid)): return NO
@@ -453,38 +454,10 @@ already_closed(sc *safety_state.SCtx, cid, vid uint, path str, st *safety_state.
     if ht != NO: return partial_drop(sc, st, vid, path, ht)
  safety_state.state_is_path_closed(sc, st, vid, path)
 
-_fn_miss_eff(f FnInfo) uint:
- if f.is_priv || f.is_test: return 0
- ec = if f.is_mono && f.sub_n > 0: f.inf_eff & (~f.drop_eff) else: f.inf_eff
- (ec & (~f.decl_eff)) & EFF_ENF
-
 finalize_implicit_drops(fc *chk.FnCtx) uses alloc mem io:
  sm = fc.sm; nf = sm.fns.len
  if sm.drops.fn_has_drop.len == 0: return
- use old_miss = vec.with_cap<uint>(nf); for fi..nf: old_miss.push(_fn_miss_eff(sm.fns[fi]))
- use cfs = vec.new<uint>(); fi = 0; fc.in_fp = true; fc.report = true; fc.in_trust = false
- while fi < nf:
-  if fi < sm.drops.fn_has_drop.len && sm.drops.fn_has_drop[fi] != 0:
-   cfs.clear(); fc.fn_id = fi; ls = sm.drops.fn_loc_s[fi]; ln = sm.drops.fn_loc_n[fi]
-   for lid..ln:
-    ld = sm.drops.loc_drops[ls + lid]
-    if ld.kind == DROP_NONE && !ld.has_rep: continue
-    cf = lookup_close_fn(fc, ld.ty, ld.fi, ld.ln, ld.col)
-    if cf != NO { msg = invalid_close(sm, cf); if msg.len > 0 { err_code(sm.ctx, "E116", ld.fi, ld.ln, ld.col, msg) }; sm.drops.loc_drops[ls + lid].cfid = cf; fc.record_call(cf, true); safety_util.push_u_uniq(&cfs, cf) }
-   for ui..sm.drops.unp_drops.len:
-    ud = sm.drops.unp_drops[ui]
-    if ud.fid != fi: continue
-    cf = lookup_close_fn(fc, ud.ty, ud.fi, ud.ln, ud.col)
-    if cf != NO { msg = invalid_close(sm, cf); if msg.len > 0 { err_code(sm.ctx, "E116", ud.fi, ud.ln, ud.col, msg) }; sm.drops.unp_drops[ui].cfid = cf; fc.record_call(cf, true); safety_util.push_u_uniq(&cfs, cf) }
-   for pi..sm.drops.pend_drops.len:
-    pd = sm.drops.pend_drops[pi]
-    if pd.fid != fi: continue
-    if pd.ty == NO { sm.drops.pend_map.set(pd.eid, TEMP_NO_SKIP); continue }
-    cf = lookup_close_fn(fc, pd.ty, pd.fi, pd.ln, pd.col)
-    if cf != NO { msg = invalid_close(sm, cf); if msg.len > 0 { err_code(sm.ctx, "E116", pd.fi, pd.ln, pd.col, msg) }; sm.drops.pend_map.set(pd.eid, cf | (if pd.is_discard: TEMP_DISCARD else: 0)); fc.in_trust = pd.in_trust; fc.record_call(cf, true); fc.in_trust = false; safety_util.push_u_uniq(&cfs, cf) }
-   sm.drops.fn_cf_s[fi] = sm.drops.fn_cfs.len; sm.drops.fn_cf_n[fi] = cfs.len; for ci..cfs.len: sm.drops.fn_cfs.push(cfs[ci])
-  fi++
- for ri..sm.drops.rep_acts.len { r = sm.drops.rep_acts[ri]; sm.drops.rep_acts[ri].cfid = sm.drops.loc_drops[sm.drops.fn_loc_s[r.fid] + r.lid].cfid }
+ chk.resolve_drops(fc, 0, nf)
  if sm.fns.len > nf: chk.check_new_fns(fc, nf)
  fc.in_fp = false; safety_util.propagate_effects(fc)
  for ii..sm.iimpls.len:
@@ -493,7 +466,3 @@ finalize_implicit_drops(fc *chk.FnCtx) uses alloc mem io:
    im = sm.imethods[inf.im_s + j]; f2 = sm.fns[sm.tids[imp.fids_s + j]]
    if ((safety_util.fn_eff(f2) & EFF_ENF) & (~im.eff)) != 0:
     err_code(sm.ctx, "E116", f2.file, f2.line, f2.col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' performs undeclared effect") })
- for fi2..nf:
-  if is_helper(sm, fi2): continue
-  nm = _fn_miss_eff(sm.fns[fi2]); om = old_miss[fi2]; diff = nm & (~om)
-  if diff != 0: chk.report_miss_eff(sm, fi2, if om == 0: nm else: diff)

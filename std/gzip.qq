@@ -1,6 +1,7 @@
 /// Pure-qq IEEE 802.3 CRC-32 (hardware `crc32_u64/u32/u8`), RFC 1951 DEFLATE
 /// inflate/deflate, and RFC 1952 gzip decompression/compression.
 
+import std/bytes
 import std/gzip_enc as enc
 import std/str
 
@@ -11,59 +12,20 @@ const _ECRC = 3
 const _FBITS = 10
 const _FSIZE = 1024
 const _FMASK = 1023
+const _DBITS = 8
+const _DSIZE = 256
+const _DMASK = 255
 
 _le16(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)
 _le32(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
 _le64(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
 
-const _CRC_M1K u32[32] = [
- 0xf891f16f,0x2a52e49f,0x54a5c93e,0xa94b927c,0x89e622b9,0xc8bd4333,0x4a0b8027,0x9417004e,
- 0xf35f06dd,0x3dcf0bfb,0x7b9e17f6,0xf73c2fec,0x35095999,0x6a12b332,0xd4256664,0x733bca89,
- 0xe6779512,0x179e2c65,0x2f3c58ca,0x5e78b194,0xbcf16328,0xa293c011,0x9e568663,0xe7dc0a87,
- 0x14c9134f,0x2992269e,0x53244d3c,0xa6489a78,0x97e032b1,0xf4b16323,0x3213c007,0x6427800e
-]
-
-_crc_sh1k(v u32) u32:
- r u32=0; x=v as uint; m=_CRC_M1K.ptr as const *u32
- // Select the contributions of two input bits without data-dependent branches.
- for b..16:
-  lo=(x&1)*(m[b*2] as uint)
-  hi=((x>>1)&1)*(m[b*2+1] as uint)
-  r^=(lo^hi) as u32; x>>=2
- r
-
-_crc32_4k(p const *byte,c u32) u32:
- b=p as uint
- p1=(b+1024) as const *byte; p2=(b+2048) as const *byte; p3=(b+3072) as const *byte
- c0=c; c1 u32=0; c2 u32=0; c3 u32=0; j=0
- while j<1024:
-  c0=crc32_u64(c0,_le64(p,j)); c1=crc32_u64(c1,_le64(p1,j))
-  c2=crc32_u64(c2,_le64(p2,j)); c3=crc32_u64(c3,_le64(p3,j))
-  c0=crc32_u64(c0,_le64(p,j+8)); c1=crc32_u64(c1,_le64(p1,j+8))
-  c2=crc32_u64(c2,_le64(p2,j+8)); c3=crc32_u64(c3,_le64(p3,j+8))
-  j+=16
- _crc_sh1k(_crc_sh1k(_crc_sh1k(c0)^c1)^c2)^c3
-
-_crc32_raw(crc uint,p const *byte,off uint,n uint) uint:
- c=((crc^0xffffffff)&0xffffffff) as u32
- i=off; end=off+n
- while end-i>=4096 { c=_crc32_4k(((p as uint)+i) as const *byte,c); i+=4096 }
- while end-i>=32:
-  c=crc32_u64(c,_le64(p,i)); i+=8
-  c=crc32_u64(c,_le64(p,i)); i+=8
-  c=crc32_u64(c,_le64(p,i)); i+=8
-  c=crc32_u64(c,_le64(p,i)); i+=8
- while end-i>=8 { c=crc32_u64(c,_le64(p,i)); i+=8 }
- if end-i>=4 { c=crc32_u32(c,_le32(p,i) as u32); i+=4 }
- while i<end { c=crc32_u8(c,p[i]); i++ }
- ((c as uint)^0xffffffff)&0xffffffff
-
-_crc32_slice(p const *byte,off uint,n uint) uint: if n==0: 0 else: _crc32_raw(0,p,off,n)
+_crc32_slice(p const *byte,off uint,n uint) uint: bytes.crc32_raw(0,((p as uint)+off) as const *byte,n)
 
 /// Computes or updates IEEE 802.3 CRC-32 checksums.
-crc32(data []byte) uint: trust { _crc32_slice(data.ptr as const *byte,0,data.len) }
-crc32_update(crc uint,data []byte) uint: if data.len==0: crc&0xffffffff else: trust { _crc32_raw(crc,data.ptr as const *byte,0,data.len) }
-crc32_str(s str) uint: trust { _crc32_slice(s.ptr,0,s.len) }
+crc32(data []byte) uint: trust { bytes.crc32_raw(0,data.ptr as const *byte,data.len) }
+crc32_update(crc uint,data []byte) uint: trust { bytes.crc32_raw(crc,data.ptr as const *byte,data.len) }
+crc32_str(s str) uint: trust { bytes.crc32_raw(0,s.ptr,s.len) }
 
 struct BR: p const *byte, n, pos, buf, bits uint
 
@@ -74,15 +36,18 @@ BR._refill():
 BR._fill(need uint) bool { if bits<need: _refill(); bits>=need }
 BR._rewind_bytes() { pos-=bits>>3; buf=0; bits=0 }
 
-struct HT: fast *half, cnt *uint, sym *half
+struct HT: fast *u32, cnt *uint, sym *half
 
 const _LBASE half[29] = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
 const _LEXT byte[29] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
 const _DBASE half[30] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
 const _DEXT byte[30] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
 
-// Build a table of (width << 9) | symbol, plus canonical tables for longer codes.
-_huff_build(lens *byte,nsym uint,allow_single bool,allow_empty bool,ht *HT,bits uint) bool:
+// Pack fast table entries:
+// kind==0 (code-len): (bl<<24) | sym
+// kind==1 (lit/len):  lit=(bl<<24)|0x10000|s, len=(bl<<24)|0x20000|(eb<<12)|base, eob=(bl<<24)|0x40000
+// kind==2 (dist):     (bl<<24)|(deb<<16)|dbase
+_huff_build(lens *byte,nsym uint,allow_single bool,allow_empty bool,ht *HT,bits uint,kind uint) bool:
  fast=ht.fast; cnt=ht.cnt; sym=ht.sym
  for i..16: cnt[i]=0
  for i..nsym:
@@ -94,20 +59,28 @@ _huff_build(lens *byte,nsym uint,allow_single bool,allow_empty bool,ht *HT,bits 
   offs[b]=total; total+=cnt[b]
   left=left*2-(cnt[b] as int)
   if left<0: return false
- if total==0 { memzero(fast as *byte,_FSIZE*2); return allow_empty }
+ if total==0 { memzero(fast as *byte,(1<<bits)*4); return allow_empty }
  if left>0&&(!allow_single||total!=1||cnt[1]!=1): return false
  for s..nsym:
   l=lens[s] as uint
   if l>0 { sym[offs[l]]=s as half; offs[l]++ }
- // Double the prefix table at each depth. A zero entry uses the slow path.
+ lbase=_LBASE.ptr as const *half; lext=_LEXT.ptr as const *byte
+ dbase=_DBASE.ptr as const *half; dext=_DEXT.ptr as const *byte
  fast[0]=0; rev=0; si=0
  for b in 1..(bits+1):
-  size=1<<b // bytes in the previous table of 16-bit entries
+  size=2<<b // bytes in the previous table of 32-bit entries
   memcpy((fast as uint+size) as *byte,fast as const *byte,size)
   for _..cnt[b]:
-   fast[rev]=((b<<9)|(sym[si] as uint)) as half; si++
-   // Increment the canonical code, most significant stored bit first.
-   bit=size>>1
+   s=sym[si] as uint; si++
+   ent=0
+   if kind==0: ent=(b<<24)|s
+   elif kind==1:
+    if s<256: ent=(b<<24)|0x10000|s
+    elif s==256: ent=(b<<24)|0x40000
+    elif s<=285: ent=(b<<24)|0x20000|((lext[s-257] as uint)<<12)|(lbase[s-257] as uint)
+   elif s<30: ent=(b<<24)|((dext[s] as uint)<<16)|(dbase[s] as uint)
+   fast[rev]=ent as u32
+   bit=size>>2
    while (rev&bit)!=0 { rev^=bit; bit>>=1 }
    rev|=bit
  true
@@ -125,24 +98,37 @@ _huff_long(buf uint,ht *HT) uint:
 // Code lengths use at most 7 bits.
 _code_len(br *BR,ht *HT) uint:
  if br.bits<7: br._refill()
- e=ht.fast[br.buf&127] as uint; bl=e>>9
+ e=ht.fast[br.buf&127] as uint; bl=e>>24
  if bl==0||bl>br.bits: return 0xffff
  br.buf>>=bl; br.bits-=bl; e&0x1ff
 
-_fill_fast(tab *half,n uint):
- size=n*2
- while size<_FSIZE*2 { memcpy((tab as uint+size) as *byte,tab as const *byte,size); size*=2 }
+_fill_fast(tab *u32,n uint,lim uint):
+ size=n*4
+ while size<lim*4 { memcpy((tab as uint+size) as *byte,tab as const *byte,size); size*=2 }
 
-// The first byte picks a fixed code. Only literals 144–255 use bit nine.
+// The first byte picks a fixed code. Only literals 144-255 use bit nine.
 _build_fixed(lit *HT,dst *HT):
  rev uint[16]=[0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15]
+ lbase=_LBASE.ptr as const *half; lext=_LEXT.ptr as const *byte
+ dbase=_DBASE.ptr as const *half; dext=_DEXT.ptr as const *byte
  l=lit.fast; d=dst.fast
  for i..256:
   r=(rev[i&15]<<4)|rev[i>>4]
-  e=if r<48: (7<<9)+256+(r>>1) elif r<192: (8<<9)+r-48 elif r<200: (8<<9)+r+88 else: (9<<9)+(r<<1)-256
-  l[i]=e as half; l[i+256]=(if r>=200: e+1 else: e) as half
-  d[i]=((5<<9)+(r>>3)) as half
- _fill_fast(l,512); _fill_fast(d,256)
+  if r<48:
+   s=256+(r>>1)
+   e=if s==256: (7<<24)|0x40000 else: (7<<24)|0x20000|((lext[s-257] as uint)<<12)|(lbase[s-257] as uint)
+   l[i]=e as u32; l[i+256]=e as u32
+  elif r<192:
+   e=(8<<24)|0x10000|(r-48); l[i]=e as u32; l[i+256]=e as u32
+  elif r<200:
+   s=r+88
+   e=if s<=285: (8<<24)|0x20000|((lext[s-257] as uint)<<12)|(lbase[s-257] as uint) else: 0
+   l[i]=e as u32; l[i+256]=e as u32
+  else:
+   e=(9<<24)|0x10000|((r<<1)-256); l[i]=e as u32; l[i+256]=(e+1) as u32
+  ds=r>>3
+  d[i]=(if ds<30: (5<<24)|((dext[ds] as uint)<<16)|(dbase[ds] as uint) else: 0) as u32
+ _fill_fast(l,512,_FSIZE); _fill_fast(d,256,_DSIZE)
 
 _build_dyn(br *BR,lit *HT,dst *HT) bool:
  if !br._fill(14): return false
@@ -154,7 +140,7 @@ _build_dyn(br *BR,lit *HT,dst *HT) bool:
  for i..hclen:
   if !br._fill(3): return false
   clens[ord[i]]=(br.buf&7) as byte; br.buf>>=3; br.bits-=3
- if !_huff_build(clens.ptr,19,false,false,lit,7): return false
+ if !_huff_build(clens.ptr,19,false,false,lit,7,0): return false
  total=hlit+hdist; lens byte[320]; idx=0
  while idx<total:
   s=_code_len(br,lit)
@@ -170,7 +156,7 @@ _build_dyn(br *BR,lit *HT,dst *HT) bool:
    val=if s==16: lens[idx-1] else: 0
    for _..rep { lens[idx]=val; idx++ }
  if lens[256]==0: return false
- _huff_build(lens.ptr,hlit,true,false,lit,_FBITS)&&_huff_build(lens.ptr+hlit,hdist,true,true,dst,_FBITS)
+ _huff_build(lens.ptr,hlit,true,false,lit,_FBITS,1)&&_huff_build(lens.ptr+hlit,hdist,true,true,dst,_DBITS,2)
 
 _copy_match(optr *byte,olen uint,dist uint,mlen uint):
  dp=(optr as uint)+olen; sp=dp-dist; end=dp+mlen
@@ -193,55 +179,108 @@ _inflate_huff(br *BR,out *str.Buf,out_start uint,max_out uint,lit *HT,dst *HT) u
  olen=out.len; ocap=out.cap; optr=out.ptr
  olim=if ocap<max_out: ocap else: max_out
  while true:
+  // Fast loop: guaranteed >=56 bits in bb, >=292B buffer cap, >=260B max_out slack.
+  if bend-bp>=16&&max_out-olen>=260:
+   if ocap-olen<292:
+    out.len=olen; out.reserve(1024); ocap=out.cap; optr=out.ptr
+    olim=if ocap<max_out: ocap else: max_out
+   flim=if ocap-292<max_out-260: ocap-292 else: max_out-260
+   in_lim=bend-16
+   while bp<=in_lim&&olen<=flim:
+    bb|=_le64(src,bp)<<bn; bp+=(63-bn)>>3; bn|=56
+    e=lfast[bb&_FMASK] as uint
+    if (e&0x10000)!=0:
+     bl=e>>24; bb>>=bl; bn-=bl; optr[olen]=e as byte; olen++
+     e=lfast[bb&_FMASK] as uint
+     if (e&0x10000)!=0 { bl=e>>24; bb>>=bl; bn-=bl; optr[olen]=e as byte; olen++; continue }
+    mlen=0
+    if (e&0x20000)!=0:
+     bl=e>>24; bb>>=bl; bn-=bl; eb=(e>>12)&15
+     mlen=(e&0x1ff)+(bb&((1<<eb)-1)); bb>>=eb; bn-=eb
+    elif (e&0x40000)!=0:
+     bl=e>>24; bb>>=bl; bn-=bl
+     out.len=olen; br.buf=bb; br.bits=bn; br.pos=bp; return _OK
+    else:
+     le=_huff_long(bb,lit); bl=le>>9; bb>>=bl; bn-=bl; s=le&0x1ff
+     if s<256 { optr[olen]=s as byte; olen++; continue }
+     if s==256 { out.len=olen; br.buf=bb; br.bits=bn; br.pos=bp; return _OK }
+     if s>285: return _EBAD
+     bb|=_le64(src,bp)<<bn; bp+=(63-bn)>>3; bn|=56
+     li=s-257; eb=lext[li] as uint
+     mlen=(lbase[li] as uint)+(bb&((1<<eb)-1)); bb>>=eb; bn-=eb
+    de=dfast[bb&_DMASK] as uint
+    dist=0
+    if de!=0:
+     dbl=de>>24; bb>>=dbl; bn-=dbl; deb=(de>>16)&15
+     dist=(de&0x7fff)+(bb&((1<<deb)-1)); bb>>=deb; bn-=deb
+    else:
+     de=_huff_long(bb,dst); dbl=de>>9; bb>>=dbl; bn-=dbl; dsym=de&0x1ff
+     if dsym>=30: return _EBAD
+     deb=dext[dsym] as uint
+     dist=(dbase[dsym] as uint)+(bb&((1<<deb)-1)); bb>>=deb; bn-=deb
+    if dist>olen-out_start: return _EBAD
+    dp=(optr as uint)+olen
+    if dist>=16&&mlen<=16: memcpy(dp as *byte,(dp-dist) as const *byte,16)
+    elif dist>=32&&mlen<=32: memcpy(dp as *byte,(dp-dist) as const *byte,32)
+    else: _copy_match(optr,olen,dist,mlen)
+    olen+=mlen
+  // Safe exact tail loop (near end of input or max_out).
   if bn<15:
    if bend-bp>=8 { bb|=_le64(src,bp)<<bn; bp+=(63-bn)>>3; bn|=56 }
    else { while bn<=55&&bp<bend { bb|=(src[bp] as uint)<<bn; bp++; bn+=8 } }
-  e=lfast[bb&_FMASK] as uint
-  if e==0: e=_huff_long(bb,lit)
-  bl=e>>9; if bl>bn: return _EBAD
-  bb>>=bl; bn-=bl; s=e&0x1ff
-  if s<256:
-   if olen<olim { optr[olen]=s as byte; olen++ }
-   else:
-    if olen>=max_out: return _EBOMB
-    out.len=olen; out.push_byte(s as byte); olen=out.len; ocap=out.cap; optr=out.ptr
-    olim=if ocap<max_out: ocap else: max_out
-  elif s==256:
-   out.len=olen; br.buf=bb; br.bits=bn; br.pos=bp
-   return _OK
-  elif s<=285:
-   if bn<33:
-    if bend-bp>=8 { bb|=_le64(src,bp)<<bn; bp+=(63-bn)>>3; bn|=56 }
-    else { while bn<=55&&bp<bend { bb|=(src[bp] as uint)<<bn; bp++; bn+=8 } }
-   li=s-257; eb=lext[li] as uint; mlen=lbase[li] as uint
-   if eb>0:
-    if bn<eb: return _EBAD
-    mlen+=bb&((1<<eb)-1); bb>>=eb; bn-=eb
-   de=dfast[bb&_FMASK] as uint
-   if de==0: de=_huff_long(bb,dst)
-   dbl=de>>9; if dbl>bn: return _EBAD
-   bb>>=dbl; bn-=dbl; dsym=de&0x1ff
-   if dsym>=30: return _EBAD
-   deb=dext[dsym] as uint; dist=dbase[dsym] as uint
-   if deb>0:
-    if bn<deb: return _EBAD
-    dist+=bb&((1<<deb)-1); bb>>=deb; bn-=deb
-   if dist>olen-out_start: return _EBAD
-   if mlen>max_out-olen: return _EBOMB
-   need=mlen+32
-   if ocap-olen<need:
-    out.len=olen; out.reserve(need); ocap=out.cap; optr=out.ptr
-    olim=if ocap<max_out: ocap else: max_out
-   if dist>=16&&mlen<=16 { dp=(optr as uint)+olen; memcpy(dp as *byte,(dp-dist) as const *byte,16) }
-   elif dist>=32&&mlen<=32 { dp=(optr as uint)+olen; memcpy(dp as *byte,(dp-dist) as const *byte,32) }
-   else: _copy_match(optr,olen,dist,mlen)
-   olen+=mlen
-  else: return _EBAD
+  e=lfast[bb&_FMASK] as uint; mlen=0
+  if (e&0x10000)!=0:
+   bl=e>>24; if bl>bn: return _EBAD
+   bb>>=bl; bn-=bl
+   if olen<olim { optr[olen]=e as byte; olen++ }
+   else { if olen>=max_out: return _EBOMB; out.len=olen; out.push_byte(e as byte); olen=out.len; ocap=out.cap; optr=out.ptr; olim=if ocap<max_out: ocap else: max_out }
+   continue
+  elif (e&0x40000)!=0:
+   bl=e>>24; if bl>bn: return _EBAD
+   bb>>=bl; bn-=bl; out.len=olen; br.buf=bb; br.bits=bn; br.pos=bp; return _OK
+  elif (e&0x20000)!=0:
+   bl=e>>24; if bl>bn: return _EBAD
+   bb>>=bl; bn-=bl; eb=(e>>12)&15
+   if bn<eb { while bn<=55&&bp<bend { bb|=(src[bp] as uint)<<bn; bp++; bn+=8 }; if bn<eb: return _EBAD }
+   mlen=(e&0x1ff)+(bb&((1<<eb)-1)); bb>>=eb; bn-=eb
+  else:
+   le=_huff_long(bb,lit); bl=le>>9; if bl>bn: return _EBAD
+   bb>>=bl; bn-=bl; s=le&0x1ff
+   if s<256:
+    if olen<olim { optr[olen]=s as byte; olen++ }
+    else { if olen>=max_out: return _EBOMB; out.len=olen; out.push_byte(s as byte); olen=out.len; ocap=out.cap; optr=out.ptr; olim=if ocap<max_out: ocap else: max_out }
+    continue
+   if s==256 { out.len=olen; br.buf=bb; br.bits=bn; br.pos=bp; return _OK }
+   if s>285: return _EBAD
+   if bn<5 { while bn<=55&&bp<bend { bb|=(src[bp] as uint)<<bn; bp++; bn+=8 } }
+   li=s-257; eb=lext[li] as uint; if bn<eb: return _EBAD
+   mlen=(lbase[li] as uint)+(bb&((1<<eb)-1)); bb>>=eb; bn-=eb
+  if bn<28 { while bn<=55&&bp<bend { bb|=(src[bp] as uint)<<bn; bp++; bn+=8 } }
+  de=dfast[bb&_DMASK] as uint; dist=0
+  if de!=0:
+   dbl=de>>24; if dbl>bn: return _EBAD
+   bb>>=dbl; bn-=dbl; deb=(de>>16)&15; if bn<deb: return _EBAD
+   dist=(de&0x7fff)+(bb&((1<<deb)-1)); bb>>=deb; bn-=deb
+  else:
+   de=_huff_long(bb,dst); dbl=de>>9; if dbl>bn: return _EBAD
+   bb>>=dbl; bn-=dbl; dsym=de&0x1ff; if dsym>=30: return _EBAD
+   deb=dext[dsym] as uint; if bn<deb: return _EBAD
+   dist=(dbase[dsym] as uint)+(bb&((1<<deb)-1)); bb>>=deb; bn-=deb
+  if dist>olen-out_start: return _EBAD
+  if mlen>max_out-olen: return _EBOMB
+  need=mlen+32
+  if ocap-olen<need { out.len=olen; out.reserve(need); ocap=out.cap; optr=out.ptr; olim=if ocap<max_out: ocap else: max_out }
+  dp=(optr as uint)+olen
+  if dist>=16&&mlen<=16: memcpy(dp as *byte,(dp-dist) as const *byte,16)
+  elif dist>=8&&mlen<=8: memcpy(dp as *byte,(dp-dist) as const *byte,8)
+  elif dist>=32&&mlen<=32: memcpy(dp as *byte,(dp-dist) as const *byte,32)
+  else: _copy_match(optr,olen,dist,mlen)
+  olen+=mlen
  _EBAD
 
 _inflate_into(p const *byte,n uint,pos_p *uint,out *str.Buf,max_out uint) uint:
  br=BR{=p n pos=*pos_p}; out_start=out.len
- lf half[_FSIZE]; lc uint[16]; ls half[288]; df half[_FSIZE]; dc uint[16]; ds half[32]
+ lf u32[_FSIZE]; lc uint[16]; ls half[288]; df u32[_DSIZE]; dc uint[16]; ds half[32]
  lit=HT{fast=lf.ptr cnt=lc.ptr sym=ls.ptr}; dst=HT{fast=df.ptr cnt=dc.ptr sym=ds.ptr}
  bfinal=0; fixed=false
  while bfinal==0:
@@ -317,7 +356,7 @@ _decompress_raw(p const *byte,n uint,max_out uint) str.Buf!badgzip|bomb|crc uses
  if hint>max_out: hint=max_out
  if hint>16777216: hint=16777216
  if n<16384&&hint>n*1032: hint=n*1032
- out=if hint>0: str.buf_with_cap(hint+32) else: str.buf_new()
+ out=if hint>0: str.buf_with_cap(hint+292) else: str.buf_new()
  rc=_decompress_into(p,n,&out,max_out)
  rc==_OK else { if rc==_EBOMB: fail bomb; if rc==_ECRC: fail crc; fail badgzip }
  out

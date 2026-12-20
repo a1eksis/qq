@@ -18,6 +18,8 @@ impl Checker<'_> {
             Expr::Ident(n) if self.is_local_expr(id) => {
                 if let Some(v) = sc.lookup(n) {
                     out.insert(v);
+                    // A pointer copy can still name a parameter's inline storage.
+                    if st.param_alias.contains(&v) { self.pointer_roots(arena, id, sum, sc, st, out); }
                     if let Some(bs) = st.borrows.get(&v) { out.extend(bs.iter().copied()); }
                 }
             }
@@ -431,7 +433,7 @@ impl Checker<'_> {
     pub(super) fn is_param_alias_expr(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> bool {
         if !self.is_escape_expr_ty(id) { return false; }
         match self.expr_res.get(&id) {
-            Some(ExprRes::Local(n)) => sc.lookup(n).is_some_and(|v| sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v)),
+            Some(ExprRes::Local(n)) => sc.lookup(n).is_some_and(|v| sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) || st.retained_param(v)),
             Some(ExprRes::SelfField(..)) | Some(ExprRes::Global(_)) | Some(ExprRes::Capture(..)) => true,
             Some(ExprRes::WithField(wn, ..)) => sc.with_roots.get(wn).is_some_and(|w| w.is_param_esc),
             _ => match arena.get_expr(id).0 {

@@ -423,6 +423,15 @@ impl Lowerer<'_> {
         }
     }
 
+    pub(super) fn lower_presence(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, inner: TyId) -> Option<Val> {
+        let id = if matches!(self.c.program.arena.get_expr(lhs).0, Expr::None) { rhs } else { lhs };
+        let addr = self.lower_expr_ok(id)?.as_addr();
+        let tag = self.opt_tag_addr(addr, inner);
+        let has = self.load_scalar(tag, self.c.types.u8_, false);
+        let zero = self.const_u64(0);
+        Some(Val::Scalar(self.bin(if op == BinOp::Eq { MBinOp::Eq } else { MBinOp::Ne }, has, zero)))
+    }
+
     pub(super) fn emit_cmp(&mut self, op: BinOp, lv: Val, lt: TyId, rv: Val, rt: TyId) -> Local {
         use MBinOp as B;
         let types = &self.c.types;

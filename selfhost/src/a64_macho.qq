@@ -235,3 +235,246 @@ build_macho(l *MachoLayout, code_p const *byte, code_len uint, ro const *Buf, im
  memcpy((out.ptr as uint + cs_off) as *byte, sig.ptr, sig.len)
  sig.close(); stubs.close(); got.close(); fixups.close(); le_pre.close()
  out
+
+// --- Safe, deterministic AArch64 Identical Code Folding (ICF) + trap-island compaction ---
+_icf_mix(h, v uint) uint: (h ^ v) * 0x9e3779b97f4a7c15
+
+_icf_fn_hash(base_h uint, fxp const *Fixup, canon const *uint, s0, fs, fe, fid, nf uint) uint:
+ h = base_h
+ trust:
+  for fi in fs..fe:
+   fx = fxp[fi]
+   fa = fx.a
+   if fx.kind == FX_FN && fa < nf { c = canon[fa]; fa = if c == fid: 0xfffffffffffffffe else: c }
+   h = _icf_mix(h, ((fx.idx - s0) << 16) ^ (fx.kind << 8) ^ (fx.b << 1) ^ (if fx.tail: 1 else: 0))
+   h = _icf_mix(h, fa)
+ h ^ (h >> 33)
+
+_icf_eq(wp const *word, fxp const *Fixup, trp const *uint, canon const *uint, f1, f2, s1, e1, s2, e2, fs1, fe1, fs2, fe2, ts1, te1, ts2, te2, nf uint) bool:
+ wlen = e1 - s1; fxn = fe1 - fs1; trn = te1 - ts1
+ if e2 - s2 != wlen || fe2 - fs2 != fxn || te2 - ts2 != trn: return false
+ trust:
+  for k..wlen: (if wp[s1 + k] != wp[s2 + k]: return false)
+  for k..trn:
+   t1 = trp[ts1 + k]; t2 = trp[ts2 + k]
+   if (t1 & 0xffff) != (t2 & 0xffff) || (t1 >> 16) - s1 != (t2 >> 16) - s2: return false
+  for k..fxn:
+   x1 = fxp[fs1 + k]; x2 = fxp[fs2 + k]
+   if x1.kind != x2.kind || x1.b != x2.b || x1.tail != x2.tail || x1.idx - s1 != x2.idx - s2: return false
+   a1 = x1.a; a2 = x2.a
+   if x1.kind == FX_FN && a1 < nf { c1 = canon[a1]; a1 = if c1 == f1: 0xfffffffffffffffe else: c1 }
+   if x2.kind == FX_FN && a2 < nf { c2 = canon[a2]; a2 = if c2 == f2: 0xfffffffffffffffe else: c2 }
+   if a1 != a2: return false
+ true
+
+_flush_traps(words *Vec<word>, fixups *Vec<Fixup>, traps *Vec<uint>, ov *bool, has_trap *bool) uses alloc mem:
+ if traps.len == 0: return
+ *has_trap = true; done = 0 as uint; tn = traps.len
+ for i..tn:
+  code = (traps[i] >> 10) & 63; bit = (1 as uint) << code
+  if (done & bit) != 0: continue
+  done |= bit; pos = words.len
+  if words.len + 2 > words.cap: words.reserve(2)
+  trust { words.ptr[pos] = (0xd2800000 | ((code & 0xffff) << 5)) as word; words.ptr[pos + 1] = 0xd503201f as word; words.len = pos + 2 }
+  fixups.push(Fixup{kind=FX_TRAP idx=pos + 1 a=0 b=0 tail=false})
+  for j in i..tn:
+   w = traps[j]
+   if ((w >> 10) & 63) == code:
+    bi = w >> 16; cc = (w >> 5) & 31; reg = w & 31; d = (pos as int) - (bi as int)
+    if cc == 18 { if d < -33554432 || d >= 33554432 { *ov = true }; words[bi] = encode_b(d) }
+    else:
+     if d < -262144 || d >= 262144: *ov = true
+     words[bi] = if cc == 16: encode_cbz(reg, d) elif cc == 17: encode_cbnz(reg, d) else: encode_b_cond(cc, d)
+ traps.clear()
+
+_icf_fold(wp const *word, fxp const *Fixup, trp const *uint, fpp, fep, fxsp, fxep, trsp, trep const *uint, cp *uint, nf, fx_tot uint) uses alloc mem:
+ use pinned = vec.with_cap<byte>(nf); use base_h = vec.with_cap<uint>(nf)
+ n_live = 0 as uint
+ for fid..nf { pinned.push(0 as byte); base_h.push(0); trust { cp[fid] = fid } }
+ bhp = base_h.ptr; pinp = pinned.ptr
+ trust:
+  for fi..fx_tot:
+   fx = fxp[fi]
+   if fx.kind == FX_FNADDR && fx.a < nf: pinp[fx.a] = 1 as byte
+  for fid..nf:
+   s0 = fpp[fid]; e0 = fep[fid]
+   if e0 <= s0: continue
+   n_live++; wlen = e0 - s0; fxn = fxep[fid] - fxsp[fid]; trn = trep[fid] - trsp[fid]
+   h = _icf_mix(0xcbf29ce484222325, (wlen << 32) ^ (fxn << 16) ^ trn)
+   k = 0 as uint
+   while k + 1 < wlen { h = (h ^ ((wp[s0 + k] as uint) | ((wp[s0 + k + 1] as uint) << 32))) * 0x9e3779b97f4a7c15; k += 2 }
+   if k < wlen { h = (h ^ (wp[s0 + k] as uint)) * 0x9e3779b97f4a7c15 }
+   ts = trsp[fid]
+   for k..trn { tw = trp[ts + k]; h = _icf_mix(h, (((tw >> 16) - s0) << 16) | (tw & 0xffff)) }
+   bhp[fid] = h
+ if n_live < 2: return
+ hcap = 64 as uint
+ while hcap < n_live * 3: hcap <<= 1
+ hmask = hcap - 1
+ use ht = vec.with_cap<uint>(hcap); use hth = vec.with_cap<uint>(hcap)
+ for _i..hcap { ht.push(0); hth.push(0) }
+ htp = ht.ptr; hthp = hth.ptr
+ for _rd..8:
+  trust { memzero(htp as *byte, hcap * 8) }
+  merged = 0 as uint
+  // Pass 0 registers address-taken (pinned) fns first (never folded); pass 1 folds unpinned fns.
+  for pass..2:
+   for fid..nf:
+    is_pin = trust { pinp[fid] } != (0 as byte)
+    if (pass == 0) != is_pin || trust { cp[fid] } != fid: continue
+    s0 = trust { fpp[fid] }; e0 = trust { fep[fid] }; if e0 <= s0: continue
+    h = _icf_fn_hash(trust { bhp[fid] }, fxp, cp, s0, trust { fxsp[fid] }, trust { fxep[fid] }, fid, nf)
+    sl = h & hmask; hit = ast.NO
+    trust:
+     while htp[sl] != 0:
+      pv = htp[sl] - 1
+      if hthp[sl] == h && _icf_eq(wp, fxp, trp, cp, pv, fid, fpp[pv], fep[pv], s0, e0, fxsp[pv], fxep[pv], fxsp[fid], fxep[fid], trsp[pv], trep[pv], trsp[fid], trep[fid], nf) { hit = pv; break }
+      sl = (sl + 1) & hmask
+     if hit != ast.NO { if !is_pin { cp[fid] = hit; merged++ } } else { htp[sl] = fid + 1; hthp[sl] = h }
+  if merged == 0: break
+  trust:
+   for i..nf { c = cp[i]; while cp[c] != c { c = cp[c] }; cp[i] = c }
+
+is_ep_insn(w uint) bool:
+ rn = (w >> 5) & 31
+ if (w & 0xffc00000) == 0xa9400000 && (rn == 29 || rn == 31) && (w & 31) >= 19 && ((w >> 10) & 31) >= 19: return true
+ if (w & 0xffc00000) == 0xa8c00000 && rn == 31 && (w & 31) >= 19 && ((w >> 10) & 31) >= 19: return true
+ if (w & 0xffc00000) == 0xf9400000 && (rn == 29 || rn == 31) && (w & 31) >= 19: return true
+ (w & 0xff8003ff) == 0x910003ff || w == 0x910003bf
+
+_icf_emit_out(wp const *word, fxp const *Fixup, trp const *uint, fpp *uint, fep, fxsp, fxep, trsp, trep, cp const *uint, felp const *byte, out_w *Vec<word>, out_fx *Vec<Fixup>, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe, tr_len uint, ov *bool, has_trap *bool) uint uses alloc mem:
+ use new_pos = vec.with_cap<uint>(nf); use fn_ep = vec.with_cap<uint>(nf)
+ for _i..nf { new_pos.push(0); fn_ep.push(ast.NO) }
+ use ep_s = vec.with_cap<uint>(256); use ep_l = vec.with_cap<uint>(256); use ep_cnt = vec.with_cap<uint>(256); use ep_h = vec.with_cap<uint>(256)
+ use ep_ht = vec.with_cap<uint>(1024); for _i..1024 { ep_ht.push(0) }; eht = ep_ht.ptr
+ for fid..nf:
+  if trust { cp[fid] } != fid: continue
+  s0 = trust { fpp[fid] }; e0 = trust { fep[fid] }; el = trust { felp[fid] as uint }
+  if el < 3 || e0 <= s0 + el: continue
+  es = e0 - el; h = el; trust { for k..el: h = (h ^ (wp[es + k] as uint)) * 0x9e3779b97f4a7c15 }; h ^= h >> 33
+  sl = h & 1023; hit = ast.NO
+  while trust { eht[sl] } != 0:
+   j = trust { eht[sl] } - 1
+   if ep_h[j] == h && ep_l[j] == el:
+    ok = true; js = ep_s[j]; trust { for k..el { if wp[js + k] != wp[es + k] { ok = false; break } } }
+    if ok { hit = j; break }
+   sl = (sl + 1) & 1023
+  if hit != ast.NO { ep_cnt[hit] += 1; fn_ep[fid] = hit }
+  elif ep_s.len < 768 { j = ep_s.len; trust { eht[sl] = j + 1 }; fn_ep[fid] = j; ep_s.push(es); ep_l.push(el); ep_cnt.push(1); ep_h.push(h) }
+ use pend_tr = vec.with_cap<uint>(if tr_len > 256: 256 else: tr_len + 8)
+ use ep_ppos = vec.with_cap<uint>(512); use ep_pid = vec.with_cap<uint>(512)
+ if raw_hdr > 0 { trust { memcpy(out_w.ptr as *byte, wp as const *byte, raw_hdr * 4); out_w.len = raw_hdr } }
+ for fi..raw_fx: out_fx.push(trust { fxp[fi] })
+ for fid..nf:
+  if trust { cp[fid] } != fid: continue
+  s0 = trust { fpp[fid] }; e0 = trust { fep[fid] }
+  if e0 <= s0: continue
+  eid = fn_ep[fid]; cut = if eid != ast.NO && ep_cnt[eid] >= 2: ep_l[eid] else: 0
+  wlen = e0 - s0; emit_n = if cut > 0: wlen - cut + 1 else: wlen
+  if pend_tr.len > 0 && out_w.len + emit_n - (pend_tr[0] >> 16) > 200000:
+   _flush_traps(out_w, out_fx, &pend_tr, ov, has_trap)
+  np = out_w.len; trust { new_pos.ptr[fid] = np }
+  if out_w.len + emit_n > out_w.cap: out_w.reserve(emit_n)
+  if cut > 0:
+   cpn = wlen - cut
+   trust { memcpy((out_w.ptr as uint + np * 4) as *byte, (wp as uint + s0 * 4) as const *byte, cpn * 4); out_w.ptr[np + cpn] = 0 as word; out_w.len = np + emit_n }
+   ep_ppos.push(np + cpn); ep_pid.push(eid)
+  else:
+   trust { memcpy((out_w.ptr as uint + np * 4) as *byte, (wp as uint + s0 * 4) as const *byte, wlen * 4); out_w.len = np + wlen }
+  fs = trust { fxsp[fid] }; fe = trust { fxep[fid] }
+  for fi in fs..fe { fx = trust { fxp[fi] }; fx.idx = np + (fx.idx - s0); out_fx.push(fx) }
+  ts = trust { trsp[fid] }; te = trust { trep[fid] }
+  for ti in ts..te { tw = trust { trp[ti] }; pend_tr.push(((np + ((tw >> 16) - s0)) << 16) | (tw & 0xffff)) }
+ _flush_traps(out_w, out_fx, &pend_tr, ov, has_trap)
+ use ep_out = vec.with_cap<uint>(ep_s.len); for _j..ep_s.len: ep_out.push(0)
+ for j..ep_s.len:
+  if ep_cnt[j] >= 2:
+   el = ep_l[j]; if out_w.len + el > out_w.cap: out_w.reserve(el)
+   ep_out[j] = out_w.len; trust { memcpy((out_w.ptr as uint + out_w.len * 4) as *byte, (wp as uint + ep_s[j] * 4) as const *byte, el * 4); out_w.len += el }
+ for i..ep_ppos.len:
+  p = ep_ppos[i]; off = (ep_out[ep_pid[i]] as int) - (p as int)
+  if off < (-33554432 as int) || off > (33554431 as int) { *ov = true } else { trust { out_w.ptr[p] = encode_b(off) } }
+ new_init = out_w.len; ilen = init_e - init_s
+ if ilen > 0:
+  if out_w.len + ilen > out_w.cap: out_w.reserve(ilen)
+  trust { memcpy((out_w.ptr as uint + new_init * 4) as *byte, (wp as uint + init_s * 4) as const *byte, ilen * 4); out_w.len = new_init + ilen }
+ for fi in init_fxs..init_fxe { fx = trust { fxp[fi] }; fx.idx = new_init + (fx.idx - init_s); out_fx.push(fx) }
+ trust:
+  npp = new_pos.ptr
+  for fid..nf { fpp[fid] = if fep[fid] > fpp[fid]: npp[cp[fid]] else: 0 }
+ new_init
+
+/// Folds identical non-address-taken ARM64 functions to an iterative fixed point,
+/// compacts `__text` + `fixups`, flushes trap stubs in safe <=200k-word islands,
+/// and relocates `_emit_init`. Preserves `FX_FNADDR` pointer equality and bit-exact determinism.
+icf_compact(a *Asm, fn_pos, fn_end, fn_fxs, fn_fxe, fn_trs, fn_tre, fn_traps *Vec<uint>, fn_el *Vec<byte>, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe uint, has_trap *bool) uint uses alloc mem:
+ use canon = vec.with_cap<uint>(nf); for _i..nf: canon.push(0)
+ _icf_fold(a.words.ptr, a.fixups.ptr, fn_traps.ptr, fn_pos.ptr, fn_end.ptr, fn_fxs.ptr, fn_fxe.ptr, fn_trs.ptr, fn_tre.ptr, canon.ptr, nf, a.fixups.len)
+ use out_w = vec.with_cap<word>(a.words.len + 64)
+ use out_fx = vec.with_cap<Fixup>(a.fixups.len + 64)
+ ov = a.overflow
+ new_init = _icf_emit_out(a.words.ptr, a.fixups.ptr, fn_traps.ptr, fn_pos.ptr, fn_end.ptr, fn_fxs.ptr, fn_fxe.ptr, fn_trs.ptr, fn_tre.ptr, canon.ptr, fn_el.ptr, &out_w, &out_fx, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe, fn_traps.len, &ov, has_trap)
+ a.overflow = ov
+ if a.words.cap < out_w.len: a.words.reserve(out_w.len - a.words.len)
+ if out_w.len > 0: trust { memcpy(a.words.ptr as *byte, out_w.ptr as const *byte, out_w.len * 4) }
+ a.words.len = out_w.len; a.no_retarget = out_w.len
+ if a.fixups.cap < out_fx.len: a.fixups.reserve(out_fx.len - a.fixups.len)
+ trust { for i..out_fx.len { a.fixups.ptr[i] = out_fx.ptr[i] }; a.fixups.len = out_fx.len }
+ new_init
+
+/// Pass 2b: fallthrough tail-hoisting (`W; b T -> b T-1`) + safe post-emit tail calls (`bl; epilog; ret -> epilog; b`).
+peep_tail(wp *word, tp *uint, fx_p *Fixup, sw, body, tot, sf, fx_n uint, has_jtab bool) bool:
+ has_del = false
+ trust:
+  for i in body..tot:
+   w = wp[i] as uint
+   if (w & 0xfc000000) != 0x14000000 || (has_jtab && (tp[i >> 6] & ((1 as uint) << (i & 63))) != 0): continue
+   t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
+   if t <= (body as int) || (t as uint) >= tot || (t as uint) == i: continue
+   p1 = i; p2 = t as uint; best1 = i; best2 = p2; cnt = 0
+   while p1 > body && p2 > body:
+    if (tp[p1 >> 6] & ((1 as uint) << (p1 & 63))) != 0: break
+    q1 = p1 - 1; bad = false
+    while q1 >= body && wp[q1] == (0 as word):
+     if (tp[q1 >> 6] & ((1 as uint) << (q1 & 63))) != 0 { bad = true; break }
+     if q1 == body { bad = true; break }
+     q1--
+    if bad || wp[q1] == (0 as word): break
+    q2 = p2 - 1; while q2 > body && wp[q2] == (0 as word): q2--
+    if wp[q2] == (0 as word) || q1 == q2 || (q2 >= q1 && q2 <= i): break
+    wk = wp[q2] as uint
+    if wp[q1] != wp[q2] || (wk & 0x18000000) == 0x10000000 || (wk & 0x3b000000) == 0x18000000 || wk == 0xd503201f: break
+    best1 = q1; best2 = q2; p1 = q1; p2 = q2; cnt++
+   if cnt > 0:
+    wp[best1] = encode_b((best2 as int) - (best1 as int))
+    for z in (best1 + 1)..(i + 1): wp[z] = 0 as word
+    tp[best2 >> 6] |= (1 as uint) << (best2 & 63); has_del = true
+  if fx_n > sf:
+   tc_chk = 0 as uint
+   for fi in sf..fx_n:
+    fx = fx_p[fi]
+    if fx.kind != FX_FN || fx.tail || fx.idx < sw + body || fx.idx >= sw + tot: continue
+    ci = fx.idx - sw
+    if wp[ci] != (0xd503201f as word): continue
+    k = ci + 1; ok_ep = false; ep_end = 0 as uint
+    while k < tot && k <= ci + 10:
+     wk = wp[k] as uint
+     if wk == 0 { k++; continue }
+     if (tp[k >> 6] & ((1 as uint) << (k & 63))) != 0: break
+     if wk == 0xd65f03c0 { ok_ep = true; ep_end = k; break }
+     rn = (wk >> 5) & 31
+     if (((wk & 0xffc00000) == 0xa9400000 || (wk & 0xffc00000) == 0xa8c00000) && (rn == 29 || rn == 31) && (wk & 31) >= 19 && ((wk >> 10) & 31) >= 19) || ((wk & 0xffc00000) == 0xf9400000 && (rn == 29 || rn == 31) && (wk & 31) >= 19) || (wk & 0xff8003ff) == 0x910003ff { k++; continue }
+     break
+    if ok_ep:
+     if tc_chk == 0:
+      tc_chk = 1
+      for k2 in body..tot:
+       wk = wp[k2] as uint
+       if wk != 0 && ((wk & 0xff8003e0) == 0x910003a0 || (wk & 0xff8003e0) == 0x910003e0 || (wk & 0xffe0ffe0) == 0xaa1d03e0 || (wk & 0xff8003ff) == 0xd10003ff || (wk & 0x3fc003e0) == 0x390003e0 || (wk & 0xffc003e0) == 0xa90003e0) && (wk & 0xff8003ff) != 0x910003ff { tc_chk = 2; break }
+     if tc_chk == 2: break
+     wpos = ci
+     for m in (ci + 1)..ep_end: (if wp[m] != (0 as word) { wp[wpos] = wp[m]; wpos++ })
+     wp[wpos] = 0xd503201f as word
+     for m in (wpos + 1)..(ep_end + 1): wp[m] = 0 as word
+     fx_p[fi].idx = sw + wpos; fx_p[fi].tail = true; has_del = true
+ has_del

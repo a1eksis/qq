@@ -1,0 +1,90 @@
+# qq v0.7.3 Agent Bootstrap
+Statically typed, no-GC, lifetime-free systems lang. 1 file=1 mod; pub default, _name priv; peer/std auto-resolve; Vec/Buf preloaded.
+
+## Syntax & Types
+Types: byte half word uint(u8..u64 default) i8 i16 i32 int f32 f64 bool void str(immut) bytes(mut) []T T[N] ?T(none) *T const *T (A,B)(.0/.1, a,b=f()) fn(A)R Fn(A)R(|x| x+1 stack).
+Bindings: x=e (x T=e); mut g=0 global; MAX=255 / const K byte[_]=[1,2]; defaults f(x,k=3) uint: x*k.
+Decls: struct Pt: x,y int; packed struct H: a half; enum E: a b(int); iface W: write(s str) int uses io (16B {data,vtbl}, structural, &x coerces). Box<Pair<uint,int>> ok. Flat col-0 methods (fields bare, self *T): Pt.d2() int: x*x+y*y.
+Literals: Pt{1,2}; Pt{=y x} (stays on after =f: Resp{status=s =raw}); named f(b=g() a=h()) L-to-R. 1_000 0xff 0b10 0o755 3.14 'a' "\x7f" r"raw" f"{x:x} {y:.2}" (:x :X :b :o :0Nd :Nd :.Nf); b.push(f"k={v}") in-place.
+Control: 1-sp indent after : or { a; b } (no : before {). if c: a elif d: b else: e; if x=opt:; while opt as x:; for i..n, _..n, i in a..b/a..=b, x in s, i,x in s if c. match x: _, true/false (exhaustive), -1, a..=b, chars, strs, .V/E.V(a,b), OR a|b (same binds), _: {}.
+Optionals & errors: opt==none/opt!=none (outer tag), opt ?? v; x=opt else return v/break/continue/tag/trap()/{...}; opt? in ?R; guard cond else tag/{...; return}. type E=a|b, E-b, !a|b or !f(), fail a; handle ?, catch {a:0 _:1}, !a: 0, _=f().
+Effects & M3b: uses mem alloc io net mmio panic sync (pub pure, _ infers, test all). trust{...} masks mem; trust arena{...} arena views (alloc). Contextual req ens(ret) inv. Owning locals/params/binds, pending rvalues send(mk(),read()?), discarded mk()/_=mk() drop LIFO on exit (use opt; void T.close() overrides structural drop).
+Ops & numbers: wrapping +-*, trapping /%, masked <<>>, lo<=x<=hi, x in 1,2, s?[i]->?T, s[a..b] s[a..=b], max= min= ??=. Untyped int literals/const narrow in range & promote to f32/f64 if exact; f32->f64; float->bool nonzero (NaN true); bool/enum->float numeric.
+
+## Top 10 Traps
+1. : a; b fails E017; use { a; b } (no :) or indent.
+2. Typed int/float mix/narrowing fails E116; untyped MAX=255 narrows, typed vars need as.
+3. Disjoint mut sub-slices aead.seal(ss[0..32],ss[32..44],...) fail E132; copy one or pass str.
+4. mem whitelist (E105/E116): *p safe; p+1 p[i] .ptr load/store int->*T/Enum str->bytes need mem/trust.
+5. Zero-import std/peers: str.buf_new() vec.new<uint>() auto-resolve; _name priv (E113).
+6. Grouped types apply left: f(a,b *T) types BOTH *T; f(a,b) defaults BOTH uint.
+7. test "name": no uses; qq t/d run only tests in requested root files.
+8. E130 borrow: finish s=b.as_str()/p=v.at(0) before mutating b/v (mutation:{file,line,col}); sibling fields ok.
+9. Borrowed/owner temporary projections warn E131 (fresh scalar/opt/index auto-drop); bind x=mk(); _=x.n.
+10. E114: str literals need mem/trust for bytes; const arrays never coerce to mut []T/bytes.
+
+## Verified Example
+```qq
+struct Acc: sum,n uint
+Acc.add(v){sum+=v;n++}
+parse_u(s str) uint!bad:
+ s.len>0 else bad; r=0
+ for b in s{'0'<=b<='9' else bad;r=r*10+(b-'0') as uint}
+ r
+run(s str) uint!bad uses alloc:
+ sum=0; a=Acc{=sum n=0}; b=str.buf_new()
+ b.push(f"v={parse_u(s)?}"); a.add(b.len); a.sum+parse_u(s)?
+test "acc": assert((run("42")!bad: 0)==46&&(run("x")!bad: 99)==99)
+main() uses io alloc: print_u(run("42")!bad: 0)
+```
+
+## Agent CLI
+Check: qq c [--json --warn-leaks] F; --fix --dry-run --json/--atomic (E104/105/112).
+Inspect: qq s(sigs) m(map) x Name -b 512(byte cap) impact T.m --tests --json.
+Test: qq t, d(diff vs interp -k S), v, safety --json, cost --json.
+Serve: qq serve [files] (JSON lines: c s x Name [-b N] safety cost impact Name [--tests --count], <=4096B, EOF exits).
+Build: qq build -t aarch64(-linux|-raw) x86_64-(linux|windows|raw) wasm32 c11 native [-O0..3 --release --unchecked --freestanding --stack-limit N] F (bounds ON in --release).
+
+## Stdlib (42 mods, mod.sym; *=0 trust)
+aead*: ChaCha20 XChaCha20-Poly1305
+async: Runtime Step Waker timers
+bytes: LE/BE fill reverse crc32 Writer
+cli: parse Args has get get_u64
+crypto: SHA256 HMAC HKDF B64 hex ct_eq
+ed25519*: Ed25519 keygen sign verify
+fs: File read write atomic dir
+gzip: DEFLATE/gzip decode crc32
+gzip_enc: DEFLATE/gzip encode
+h2: HTTP/2 frames HEADERS
+hpack: HPACK DynTable Huffman
+http: HTTP/1.1 parser client
+io: print println eprint write_all_fd
+json: RFC8259 Parser push_str/f64
+json_ext: float parse/fmt pretty
+log: JSON logger DEBUG..ERR
+map: StrMap U64Map (new_keyed)
+math: sin cos tan exp ln pow sqrt clamp
+mem: Arena push dup [trust arena]
+net: TcpListener TcpStream Poller
+os: argc argv env now_ns pid
+par: Work RangeWork parallel
+path: join dir base ext stem
+pq*: ML-KEM-768 KEM
+rand: xoshiro256** Rng CSPRNG
+regex: Regex Match Captures NFA
+regex_ext: regex opcodes
+sha3*: SHA3-256/512 SHAKE Keccak256
+sha512*: SHA512 SHA384 HMAC-512/384
+sort: sort_u64 sort_i64 sort_by bsearch_u64
+str: UTF-8 Buf find parse/fmt_u64
+sync: Atomic Mutex Cond RwLock Chan Pool
+tar: USTAR PAX Archive Writer
+testing: ok eq_u ne_u eq_s
+time: Instant Dur from_ns
+tls: TLS 1.3 JA3 JA4
+tls13*: TLS1.3 key_sched records X25519MLKEM768
+tls_net*: PQ TLS1.3+Ed25519 TlsStream over TCP
+toml*: TOML 1.0 Doc Item
+url: Url parse encode query
+vec: Vec<T> new push pop at retain sort_by
+x25519*: X25519 X25519MLKEM768

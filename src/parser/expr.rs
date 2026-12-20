@@ -1,4 +1,4 @@
-use crate::ast::{BinOp, CallArg, CatchArm, Expr, ExprId, LambdaParam, LitField, Stmt, TypeExpr, UnOp};
+use crate::ast::{BinOp, CallArg, CatchArm, Expr, ExprId, LambdaParam, LitField, Stmt, StmtId, TypeExpr, UnOp};
 use crate::lexer::TokKind;
 use crate::span::Span;
 use crate::types::is_scalar_type_name;
@@ -20,10 +20,6 @@ impl Parser<'_> {
 
     pub(super) fn parse_expr(&mut self) -> ExprId {
         let sp = self.cur().span; if !self.enter_nest() { return self.expr(Expr::Int(0), sp); }
-        let r = self.parse_expr_inner(); self.depth -= 1; r
-    }
-
-    fn parse_expr_inner(&mut self) -> ExprId {
         let mut lhs = self.parse_bin(1);
         let mut steps = 0;
         while self.eat(&TokKind::QQ) {
@@ -34,7 +30,13 @@ impl Parser<'_> {
         }
         self.depth -= steps;
         if self.eat(&TokKind::Catch) { let arms = self.parse_catch_arms(); let propagate = self.eat(&TokKind::Question); let start = self.arena.get_expr(lhs).1; lhs = self.expr(Expr::Catch { inner: lhs, arms, propagate }, start); }
+        self.depth -= 1;
         lhs
+    }
+
+    fn parse_catch_block(&mut self) -> Vec<StmtId> {
+        if self.at(&TokKind::Colon) && self.peek(1).kind == TokKind::LBrace { self.bump(); }
+        self.parse_block()
     }
 
     fn parse_catch_arms(&mut self) -> Vec<CatchArm> {
@@ -49,7 +51,7 @@ impl Parser<'_> {
                     TokKind::Ident(s) => { let s = s.clone(); self.bump(); (s != "_").then_some(s) }
                     _ => None,
                 };
-                let body = self.with_brace(Self::parse_block);
+                let body = self.with_brace(Self::parse_catch_block);
                 arms.push(CatchArm { tag, body });
                 self.eat(&TokKind::Semi); self.eat(&TokKind::Comma);
                 if self.pos == before { self.bump(); }
@@ -62,9 +64,11 @@ impl Parser<'_> {
             let (s, _) = self.expect_ident("tag"); self.bump(); (s != "_").then_some(s)
         } else { None };
         let pv = self.val_end(); self.set_val_end(0);
-        let stmt = self.with_flags(false, false, Self::parse_stmt);
+        let body = self.with_flags(false, false, |p| {
+            if p.at(&TokKind::LBrace) { p.with_brace(Self::parse_block) } else { vec![p.parse_stmt()] }
+        });
         self.set_val_end(pv);
-        vec![CatchArm { tag, body: vec![stmt] }]
+        vec![CatchArm { tag, body }]
     }
 
     fn peek_binop(&self) -> Option<BinOp> {
@@ -311,10 +315,8 @@ impl Parser<'_> {
         while self.at_inline_catch() {
             self.bump();
             let (tag, _) = self.expect_ident("error tag");
-            if self.at(&TokKind::Colon) && self.peek(1).kind == TokKind::LBrace { self.bump(); }
-            let prev = self.no_inline_catch;
-            self.no_inline_catch = true;
-            let body = self.parse_block();
+            let prev = std::mem::replace(&mut self.no_inline_catch, true);
+            let body = self.parse_catch_block();
             self.no_inline_catch = prev;
             arms.push(CatchArm { tag: (tag != "_").then_some(tag), body });
         }
@@ -491,8 +493,7 @@ impl Parser<'_> {
             self.with_brace(Self::parse_block)
         } else {
             let e = self.parse_expr();
-            let sp = self.arena.get_expr(e).1;
-            vec![self.arena.stmt(Stmt::Expr(e), sp)]
+            vec![self.arena.stmt(Stmt::Expr(e), self.arena.get_expr(e).1)]
         };
         self.expr(Expr::Lambda { params, body }, start)
     }

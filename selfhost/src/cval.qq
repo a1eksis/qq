@@ -6,11 +6,10 @@ emit_truthy(g *CGen, eid uint) uses alloc mem:
  else: emit_expr(g, eid)
 
 emit_cond(g *CGen, eid uint) uses alloc mem:
- if trust { g.sm.ctx.exprs.ptr[eid].kind } == EK_BINARY && trust { g.sm.ctx.exprs.ptr[eid].a } == BO_EQ:
-  eb = trust { g.sm.ctx.exprs.ptr[eid].b }; ec = trust { g.sm.ctx.exprs.ptr[eid].c }
-  lt = trust { g.sm.einfo.ptr[eb].ty }; rt = trust { g.sm.einfo.ptr[ec].ty }
-  if !(g.sm.is_str_like(lt) && g.sm.is_str_like(rt)):
-   _emit_bin_bare(g, eid, BO_EQ, eb, ec, trust { g.sm.einfo.ptr[eid].ty }, false); return
+ ex = &g.sm.ctx.exprs[eid]
+ if ex.kind == EK_BINARY && ex.a == BO_EQ:
+  if !(g.sm.is_str_like(g.sm.einfo[ex.b].ty) && g.sm.is_str_like(g.sm.einfo[ex.c].ty)):
+   _emit_bin_bare(g, eid, BO_EQ, ex.b, ex.c, T_BOOL, false); return
  emit_truthy(g, eid)
 
 w_truthy_tm(g *CGen, tid, ty uint) uses alloc mem:
@@ -169,10 +168,13 @@ _emit_expr(g *CGen, eid uint) uses alloc mem:
   if g.sm.ty_size(ty0) != 0:
    r1 = trust { g.sm.einfo.ptr[eid].r1 }; r2 = trust { g.sm.einfo.ptr[eid].r2 }; r3 = trust { g.sm.einfo.ptr[eid].r3 }
    ea = trust { g.sm.ctx.exprs.ptr[eid].a }
+   cb = g.clean.len; m = g.eb.len
    ewb(g, '(')
    if r3 != 0 { emit_expr(g, ea); ew(g, ")->qqm_") }
    else { if is_addr(g, ea): emit_lval(g, ea) else: emit_expr(g, ea); ew(g, ").qqm_") }
-   ew(g, g.sm.sfields[g.sm.structs[r1].f_s + r2].name); return
+   ew(g, g.sm.sfields[g.sm.structs[r1].f_s + r2].name)
+   if g.clean.len > cb: drop_temp.c_projection(g, ty0, cb, m)
+   return
  if rk == RK_SELF { ew(g, "qqv_self"); return }
  if rk == RK_SELF_FIELD:
   ty0 = trust { g.sm.einfo.ptr[eid].ty }
@@ -240,7 +242,9 @@ _emit_expr(g *CGen, eid uint) uses alloc mem:
    return
   emit_lval(g, eid); return
  if k == EK_INDEX:
+  cb = g.clean.len; m = g.eb.len
   if !ex.flag: emit_lval(g, eid) else: cgen_rt.emit_chk_idx(g, ex, ei.ty)
+  if g.clean.len > cb: drop_temp.c_projection(g, ei.ty, cb, m)
   return
  if k == EK_SLICE { cgen_rt.emit_slice(g, ex, ei.ty); return }
  if k == EK_CALL { cbi.emit_call(g, eid, ex); emit_expr_acts(g, eid); return }
@@ -331,6 +335,7 @@ _emit_bin_bare(g *CGen, eid, op, eb, ec, ty uint, wrap bool):
   mr = g.eb.len; emit_truthy(g, ec)
   w_tm(g, tm); wb(g, '='); eb_flush(g, mr); w(g, ";\n}\n}\n"); ew_tm(g, tm); return
  lt = trust { g.sm.einfo.ptr[eb].ty }; rt = trust { g.sm.einfo.ptr[ec].ty }
+ if is_cmp(op) && g.sm.is_opt(lt) { if op == BO_EQ { ewb(g, '!') }; emit_truthy(g, numeric.opt_arg(g.sm, eb, ec)); return }
  ltm = NO
  if trust { g.sm.ctx.exprs.ptr[eb].kind } > EK_NONE && !_is_pure_rhs(g, ec):
   m = g.eb.len; emit_expr(g, eb); ltm = next_tmp(g)

@@ -1,0 +1,259 @@
+/// Shared x86-64 IEEE-754 f64 formatter (`%.15g\n`) and zero-libc Linux AMD64 `clone`/`futex` threads & sync.
+
+import x64_asm.*; import x64_rt_linux.*
+
+_SYS_WRITE = 1; _SYS_MMAP = 9; _SYS_MUNMAP = 11; _SYS_CLONE = 56; _SYS_EXIT = 60; _SYS_FUTEX = 202
+// CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID
+_CLONE_FLAGS = 0x350f00
+_TH_STACK = 0x200000 // 2 MiB demand-paged thread stack + 64B TCB at top
+_FUTEX_WAIT = 0; _FUTEX_WAIT_PRIV = 128; _FUTEX_WAKE_PRIV = 129
+
+_fscale(a *Asm, cmp_bits, op, fac_bits uint, delta int, is_ge bool) uses alloc:
+ a.mov_ri64(RAX, cmp_bits); a.mov_xr(true, 1, RAX)
+ src = if cmp_bits == fac_bits: 1 else: 2
+ if src == 2 { a.mov_ri64(RCX, fac_bits); a.mov_xr(true, 2, RCX) }
+ lp = a.pos()
+ a.ucomis(true, 0, 1); jd = a.jcc_rel32(if is_ge: CC_B else: CC_AE)
+ a.fp_bin(true, op, 0, src); a.add_i(R13, delta); a.jmp_pos(lp)
+ a.patch_here(jd)
+
+_copy_digs(a *Asm, idx, end uint) uses alloc:
+ lp = a.pos()
+ a.cmp(idx, end); jd = a.jcc_rel32(CC_AE)
+ a.load_idx(RAX, RSP, idx, 0, 0, 1); a.store(R12, 0, RAX, 1)
+ a.add_i(R12, 1); a.add_i(idx, 1); a.jmp_pos(lp)
+ a.patch_here(jd)
+
+_emit_zeros(a *Asm, cnt uint) uses alloc:
+ a.test_(cnt, cnt); jd = a.jcc_rel32(CC_E)
+ a.mov_ri64(RAX, '0' as uint)
+ lp = a.pos()
+ a.store(R12, 0, RAX, 1); a.add_i(R12, 1); a.sub_i(cnt, 1); a.jcc_pos(CC_NE, lp)
+ a.patch_here(jd)
+
+/// Formats IEEE-754 f64 bits (`arg0`) into `buf` (`arg1`, >= 32 B) matching `printf("%.15g\n")`.
+/// Returns byte length in `RAX`. Preserves all SysV & Win64 callee-saved registers (incl. RSI/RDI/XMM6..15).
+emit_fmt_f64(a *Asm, is_win bool) uint uses alloc:
+ p = prolog(a, 3, RBX, R12, R13, 32)
+ a.mov_rr(R12, arg_reg(is_win, 1)); a.mov_rr(RBX, R12)
+ a.mov_rr(RAX, arg_reg(is_win, 0))
+ a.mov_rr(R8, RAX); a.shr_i(R8, 63)
+ a.mov_rr(R9, RAX); a.shr_i(R9, 52); a.and_i(R9, 0x7ff)
+ a.mov_ri64(R10, 0x000fffffffffffff); a.and_(R10, RAX)
+ // NaN / +-inf
+ a.cmp_i(R9, 0x7ff); j_fin = a.jcc_rel32(CC_NE)
+ a.test_(R10, R10); j_inf = a.jcc_rel32(CC_E)
+ a.mov_ri64(RCX, 0x0a6e616e); a.store(R12, 0, RCX, 4); a.add_i(R12, 4); j_nan_done = a.jmp_rel32()
+ a.patch_here(j_inf)
+ a.test_(R8, R8); j_pinf = a.jcc_rel32(CC_E)
+ a.mov_ri64(RCX, '-' as uint); a.store(R12, 0, RCX, 1); a.add_i(R12, 1)
+ a.patch_here(j_pinf)
+ a.mov_ri64(RCX, 0x0a666e69); a.store(R12, 0, RCX, 4); a.add_i(R12, 4); j_inf_done = a.jmp_rel32()
+ // Finite: sign + zero check
+ a.patch_here(j_fin)
+ a.test_(R8, R8); j_pos = a.jcc_rel32(CC_E)
+ a.mov_ri64(RCX, '-' as uint); a.store(R12, 0, RCX, 1); a.add_i(R12, 1)
+ a.patch_here(j_pos)
+ a.mov_rr(R11, R9); a.or_(R11, R10); j_nz = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RCX, '0' as uint); a.store(R12, 0, RCX, 1); a.add_i(R12, 1); j_z_done = a.jmp_rel32()
+ // Scale positive |x| into [1.0, 10.0) tracking decimal exponent in R13
+ a.patch_here(j_nz)
+ a.mov_ri64(RCX, 0x7fffffffffffffff); a.and_(RAX, RCX)
+ a.mov_xr(true, 0, RAX); a.mov_ri64(R13, 0)
+ _fscale(a, 0x4341c37937e08000, SSE_DIV, 0x4341c37937e08000, 16, true)   // 1e16
+ _fscale(a, 0x40c3880000000000, SSE_DIV, 0x40c3880000000000, 4, true)    // 1e4
+ _fscale(a, 0x4024000000000000, SSE_DIV, 0x4024000000000000, 1, true)    // 10.0
+ _fscale(a, 0x3c9cd2b297d889bc, SSE_MUL, 0x4341c37937e08000, -16, false) // 1e-16 -> *1e16
+ _fscale(a, 0x3f1a36e2eb1c432d, SSE_MUL, 0x40c3880000000000, -4, false)  // 1e-4  -> *1e4
+ _fscale(a, 0x3ff0000000000000, SSE_MUL, 0x4024000000000000, -1, false)  // 1.0   -> *10.0
+ // Round to 15 significant digits: m = (x * 1e14 + 0.5) as uint
+ a.mov_ri64(RAX, 0x42d6bcc41e900000); a.mov_xr(true, 1, RAX); a.fp_bin(true, SSE_MUL, 0, 1)
+ a.mov_ri64(RAX, 0x3fe0000000000000); a.mov_xr(true, 1, RAX); a.fp_bin(true, SSE_ADD, 0, 1)
+ a.cvtts2si(true, RAX, 0)
+ a.mov_ri64(RCX, 1000000000000000); a.cmp(RAX, RCX); j_mok = a.jcc_rel32(CC_B)
+ a.mov_ri64(RAX, 100000000000000); a.add_i(R13, 1)
+ a.patch_here(j_mok)
+ // Extract 15 decimal digits into [RSP..RSP+14]
+ a.mov_ri64(RCX, 15); a.mov_ri64(R10, 10)
+ lp_dig = a.pos()
+ a.sub_i(RCX, 1); a.mov_ri64(RDX, 0); a.div(R10); a.add_i(RDX, ('0' as uint) as int)
+ a.store_idx(RSP, RCX, 0, 0, RDX, 1)
+ a.test_(RCX, RCX); a.jcc_pos(CC_NE, lp_dig)
+ // Trim trailing zeros; R8 = ln in 1..15
+ a.mov_ri64(R8, 15)
+ lp_trim = a.pos()
+ a.cmp_i(R8, 1); j_t0 = a.jcc_rel32(CC_BE)
+ a.load_idx(RAX, RSP, R8, 0, -1, 1); a.cmp_i(RAX, ('0' as uint) as int); j_t1 = a.jcc_rel32(CC_NE)
+ a.sub_i(R8, 1); a.jmp_pos(lp_trim)
+ a.patch_here(j_t0); a.patch_here(j_t1)
+ // Choose scientific (e10 < -4 || e10 >= 15) vs fixed-point
+ a.cmp_i(R13, -4); j_sci = a.jcc_rel32(CC_L)
+ a.cmp_i(R13, 15); j_fix = a.jcc_rel32(CC_L)
+ // Scientific notation: d0[.d1..d(ln-1)]e[+-]dd[d]
+ a.patch_here(j_sci)
+ a.load(RAX, RSP, 0, 1); a.store(R12, 0, RAX, 1); a.add_i(R12, 1)
+ a.cmp_i(R8, 1); j_nodot = a.jcc_rel32(CC_BE)
+ a.mov_ri64(RAX, '.' as uint); a.store(R12, 0, RAX, 1); a.add_i(R12, 1)
+ a.mov_ri64(RCX, 1); _copy_digs(a, RCX, R8)
+ a.patch_here(j_nodot)
+ a.mov_ri64(RAX, 'e' as uint); a.store(R12, 0, RAX, 1); a.add_i(R12, 1)
+ a.mov_ri64(RAX, '+' as uint); a.mov_rr(R9, R13)
+ a.test_(R9, R9); j_ep = a.jcc_rel32(CC_GE)
+ a.mov_ri64(RAX, '-' as uint); a.neg(R9)
+ a.patch_here(j_ep); a.store(R12, 0, RAX, 1); a.add_i(R12, 1)
+ a.cmp_i(R9, 100); j_lt100 = a.jcc_rel32(CC_B)
+ a.mov_rr(RAX, R9); a.mov_ri64(RDX, 0); a.mov_ri64(RCX, 100); a.div(RCX)
+ a.add_i(RAX, ('0' as uint) as int); a.store(R12, 0, RAX, 1); a.add_i(R12, 1); a.mov_rr(R9, RDX)
+ a.patch_here(j_lt100)
+ a.mov_rr(RAX, R9); a.mov_ri64(RDX, 0); a.mov_ri64(RCX, 10); a.div(RCX)
+ a.add_i(RAX, ('0' as uint) as int); a.store(R12, 0, RAX, 1)
+ a.add_i(RDX, ('0' as uint) as int); a.store(R12, 1, RDX, 1); a.add_i(R12, 2)
+ j_sci_done = a.jmp_rel32()
+ // Fixed-point (-4 <= e10 <= 14)
+ a.patch_here(j_fix)
+ a.test_(R13, R13); j_ge0 = a.jcc_rel32(CC_GE)
+ a.mov_ri64(RAX, 0x2e30); a.store(R12, 0, RAX, 2); a.add_i(R12, 2) // "0."
+ a.mov_rr(RCX, R13); a.neg(RCX); a.sub_i(RCX, 1); _emit_zeros(a, RCX)
+ a.mov_ri64(RCX, 0); _copy_digs(a, RCX, R8); j_neg_done = a.jmp_rel32()
+ a.patch_here(j_ge0)
+ a.lea(R9, R13, 1); a.cmp(R9, R8); j_frac = a.jcc_rel32(CC_B)
+ a.mov_ri64(RCX, 0); _copy_digs(a, RCX, R8)
+ a.mov_rr(RCX, R9); a.sub(RCX, R8); _emit_zeros(a, RCX); j_int_done = a.jmp_rel32()
+ a.patch_here(j_frac)
+ a.mov_ri64(RCX, 0); _copy_digs(a, RCX, R9)
+ a.mov_ri64(RAX, '.' as uint); a.store(R12, 0, RAX, 1); a.add_i(R12, 1)
+ a.mov_rr(RCX, R9); _copy_digs(a, RCX, R8)
+ // Append '\n' and return total length
+ a.patch_here(j_z_done); a.patch_here(j_sci_done); a.patch_here(j_neg_done); a.patch_here(j_int_done)
+ a.mov_ri64(RAX, '\n' as uint); a.store(R12, 0, RAX, 1); a.add_i(R12, 1)
+ a.patch_here(j_nan_done); a.patch_here(j_inf_done)
+ a.mov_rr(RAX, R12); a.sub(RAX, RBX)
+ epilog(a, 3, RBX, R12, R13)
+ p
+
+emit_print_f_linux(a *Asm) uint uses alloc:
+ fmt_f = emit_fmt_f64(a, false)
+ p = prolog(a, 0, 0, 0, 0, 48)
+ a.mov_rr(RSI, RSP); a.call_pos(fmt_f)
+ a.mov_rr(RDX, RAX); a.mov_rr(RSI, RSP); a.mov_ri64(RDI, 1); sys(a, _SYS_WRITE)
+ epilog(a, 0, 0, 0, 0)
+ p
+
+// --- Zero-libc Linux AMD64 OS threads (`clone`) & futex sync (`mutex_*`, `cond_*`) ---
+
+_emit_sync_new(a *Asm, alloc_pos uint) uint uses alloc:
+ p = prolog(a, 0, 0, 0, 0, 0)
+ a.mov_ri64(RDI, 16); a.call_pos(alloc_pos)
+ a.mov_ri64(RCX, 0); a.store(RAX, 0, RCX, 8)
+ epilog(a, 0, 0, 0, 0)
+ p
+
+/// 3-state futex mutex lock (0=unlocked, 1=locked uncontended, 2=locked contended).
+_emit_mu_lock(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.test_(RDI, RDI); j_null = a.jcc_rel32(CC_E)
+ a.mov_ri64(RAX, 0); a.mov_ri64(RCX, 1); a.lock_cmpxchg32(RDI, RCX); j_ok0 = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 2); j_wait = a.jcc_rel32(CC_E)
+ a.mov_ri64(RAX, 2); a.xchg_m32(RDI, RAX); a.test_(RAX, RAX); j_ok1 = a.jcc_rel32(CC_E)
+ lp = a.pos()
+ a.patch_here(j_wait)
+ a.mov_ri64(RSI, _FUTEX_WAIT_PRIV); a.mov_ri64(RDX, 2)
+ a.mov_ri64(R10, 0); a.mov_ri64(R8, 0); a.mov_ri64(R9, 0); sys(a, _SYS_FUTEX)
+ a.mov_ri64(RAX, 2); a.xchg_m32(RDI, RAX); a.test_(RAX, RAX); a.jcc_pos(CC_NE, lp)
+ a.patch_here(j_null); a.patch_here(j_ok0); a.patch_here(j_ok1); a.ret_()
+ p
+
+/// 3-state futex mutex unlock: atomic `xchg 0`; wakes 1 waiter iff previous state was 2 (contended).
+_emit_mu_unlock(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.test_(RDI, RDI); j_null = a.jcc_rel32(CC_E)
+ a.mov_ri64(RAX, 0); a.xchg_m32(RDI, RAX)
+ a.cmp_i(RAX, 2); j_fast = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RSI, _FUTEX_WAKE_PRIV); a.mov_ri64(RDX, 1)
+ a.mov_ri64(R10, 0); a.mov_ri64(R8, 0); a.mov_ri64(R9, 0); sys(a, _SYS_FUTEX)
+ a.patch_here(j_null); a.patch_here(j_fast); a.ret_()
+ p
+
+/// Generation-counter condvar wait: snapshots `*cv`, unlocks `mu`, `FUTEX_WAIT_PRIVATE`, re-locks `mu`.
+_emit_cv_wait(a *Asm, mu_lock_pos, mu_unlock_pos uint) uint uses alloc:
+ p = prolog(a, 3, RBX, R12, R13, 0)
+ a.test_(RDI, RDI); j_n0 = a.jcc_rel32(CC_E)
+ a.test_(RSI, RSI); j_n1 = a.jcc_rel32(CC_E)
+ a.mov_rr(R12, RDI); a.mov_rr(R13, RSI)
+ a.load(RBX, R12, 0, 4)
+ a.mov_rr(RDI, R13); a.call_pos(mu_unlock_pos)
+ a.mov_rr(RDI, R12); a.mov_ri64(RSI, _FUTEX_WAIT_PRIV); a.mov_rr(RDX, RBX)
+ a.mov_ri64(R10, 0); a.mov_ri64(R8, 0); a.mov_ri64(R9, 0); sys(a, _SYS_FUTEX)
+ a.mov_rr(RDI, R13); a.call_pos(mu_lock_pos)
+ a.patch_here(j_n0); a.patch_here(j_n1)
+ epilog(a, 3, RBX, R12, R13)
+ p
+
+/// Condvar wake (`cnt = 1` for signal, `0x7fffffff` for broadcast).
+_emit_cv_wake(a *Asm, cnt uint) uint uses alloc:
+ p = a.pos()
+ a.test_(RDI, RDI); j_null = a.jcc_rel32(CC_E)
+ a.mov_ri64(RAX, 1); a.lock_xadd32(RDI, RAX)
+ a.mov_ri64(RSI, _FUTEX_WAKE_PRIV); a.mov_ri64(RDX, cnt)
+ a.mov_ri64(R10, 0); a.mov_ri64(R8, 0); a.mov_ri64(R9, 0); sys(a, _SYS_FUTEX)
+ a.patch_here(j_null); a.ret_()
+ p
+
+/// `thread_spawn(fn_ptr, arg) -> handle`: mmaps 2 MiB stack + 64B TCB `{ctid u32, pad u32, base u64, len u64}`,
+/// invokes `SYS_CLONE`, runs `fn_ptr(arg)` on 16B-aligned child stack, and exits thread via `SYS_EXIT`.
+_emit_th_spawn(a *Asm) uint uses alloc:
+ p = prolog(a, 3, RBX, R12, R13, 0)
+ a.mov_rr(R12, RDI); a.mov_rr(R13, RSI)
+ a.mov_ri64(RDI, 0); a.mov_ri64(RSI, _TH_STACK); a.mov_ri64(RDX, 3)
+ a.mov_ri64(R10, 0x22); a.mov_ri64(R8, U64_MAX); a.mov_ri64(R9, 0)
+ sys(a, _SYS_MMAP); norm_sys(a, true); a.test_(RAX, RAX); j_nomem = a.jcc_rel32(CC_E)
+ a.lea(RBX, RAX, (_TH_STACK - 64) as int) // 16B-aligned TCB at top of stack mapping
+ a.mov_ri64(RCX, 1); a.store(RBX, 0, RCX, 8) // ctid = 1, pad = 0
+ a.store(RBX, 8, RAX, 8) // stack_base
+ a.mov_ri64(RCX, _TH_STACK); a.store(RBX, 16, RCX, 8) // stack_len
+ a.store(RBX, -16, R12, 8); a.store(RBX, -8, R13, 8) // stash fn_ptr & arg on child stack
+ a.mov_ri64(RDI, _CLONE_FLAGS); a.lea(RSI, RBX, -16) // child_sp (16B aligned)
+ a.mov_rr(RDX, RBX); a.mov_rr(R10, RBX); a.mov_ri64(R8, 0)
+ sys(a, _SYS_CLONE)
+ a.test_(RAX, RAX); j_child = a.jcc_rel32(CC_E); j_err = a.jcc_rel32(CC_S)
+ a.mov_rr(RAX, RBX); j_ok = a.jmp_rel32()
+ a.patch_here(j_err)
+ a.load(RDI, RBX, 8, 8); a.load(RSI, RBX, 16, 8); sys(a, _SYS_MUNMAP)
+ a.patch_here(j_nomem); a.mov_ri64(RAX, 0)
+ a.patch_here(j_ok); epilog(a, 3, RBX, R12, R13)
+ // Child thread entry: RSP = RBX - 16; pop fn_ptr & arg -> RSP = RBX (16B aligned before `call`)
+ a.patch_here(j_child)
+ a.mov_ri64(RBP, 0); a.pop(RAX); a.pop(RDI); a.call_r(RAX)
+ a.mov_ri64(RDI, 0); sys(a, _SYS_EXIT); a.ud2()
+ p
+
+/// `thread_join(handle) -> int`: waits on kernel `CLONE_CHILD_CLEARTID` via non-private `FUTEX_WAIT`, then unmaps stack.
+_emit_th_join(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.test_(RDI, RDI); j_null = a.jcc_rel32(CC_E)
+ lp = a.pos()
+ a.load(RDX, RDI, 0, 4); a.test_(RDX, RDX); j_done = a.jcc_rel32(CC_E)
+ a.mov_ri64(RSI, _FUTEX_WAIT); a.mov_ri64(R10, 0); a.mov_ri64(R8, 0); a.mov_ri64(R9, 0)
+ sys(a, _SYS_FUTEX); a.jmp_pos(lp)
+ a.patch_here(j_done)
+ a.load(RSI, RDI, 16, 8); a.load(RDI, RDI, 8, 8); sys(a, _SYS_MUNMAP)
+ a.mov_ri64(RAX, 0); a.ret_()
+ a.patch_here(j_null); a.mov_ri64(RAX, U64_MAX); a.ret_()
+ p
+
+emit_sync_linux(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos uint) uses alloc:
+ need_new = rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
+ new_pos = if need_new: _emit_sync_new(a, alloc_pos) else: 0
+ if rt_bit(used, RT_MU_NEW): rpos[RT_MU_NEW] = new_pos
+ if rt_bit(used, RT_CV_NEW): rpos[RT_CV_NEW] = new_pos
+ if rt_bit(used, RT_MU_FREE): rpos[RT_MU_FREE] = free_pos
+ if rt_bit(used, RT_CV_FREE): rpos[RT_CV_FREE] = free_pos
+ mlock = if rt_bit(used, RT_MU_LOCK) || rt_bit(used, RT_CV_WAIT): _emit_mu_lock(a) else: 0
+ munlock = if rt_bit(used, RT_MU_UNLOCK) || rt_bit(used, RT_CV_WAIT): _emit_mu_unlock(a) else: 0
+ if rt_bit(used, RT_MU_LOCK): rpos[RT_MU_LOCK] = mlock
+ if rt_bit(used, RT_MU_UNLOCK): rpos[RT_MU_UNLOCK] = munlock
+ if rt_bit(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_cv_wait(a, mlock, munlock)
+ if rt_bit(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_cv_wake(a, 1)
+ if rt_bit(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_cv_wake(a, 0x7fffffff)
+ if rt_bit(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a)
+ if rt_bit(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a)

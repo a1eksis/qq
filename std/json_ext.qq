@@ -272,45 +272,51 @@ write_f64(b *str.Buf,v f64) bool uses alloc:
  if n!=0: _emit_decimal(b,n,q) else: _shortest_slow(b,m,e)
  true
 
-_push_indent(b *str.Buf,n uint) uses alloc:
- for _i..n: b.push_byte(' ')
-
-_skip_ws(s str,i uint) uint:
- while i<s.len&&(s[i]==0x20||s[i]==0x0a||s[i]==0x0d||s[i]==0x09): i++
- i
+_push_nl_indent(b *str.Buf,n uint) uses alloc:
+ b.reserve(n+1)
+ trust { p=b.ptr+b.len; p[0]='\n'; for k..n { p[1+k]=' ' }; b.len+=n+1 }
 
 /// Pretty-prints a pre-validated RFC 8259 JSON document with `indent` spaces per level (capped at 16).
 pretty_valid(s str,indent uint) str.Buf uses alloc:
  step=if indent>16: 16 else: indent
- out=str.buf_with_cap(if s.len>65536: 256 else: s.len)
- depth=0; i=0; n=s.len
+ n=s.len
+ cap=if n>16777216: 65536 elif n<64: 64 else: n+(n>>1)
+ out=str.buf_with_cap(cap)
+ depth=0; i=0
  while i<n:
   c=s[i]
-  if c==0x20||c==0x0a||c==0x0d||c==0x09 { i++; continue }
+  if c==0x20||c==0x0a||c==0x0d||c==0x09:
+   trust { p=s.ptr as const *byte; i++; while i<n&&(p[i]==0x20||p[i]==0x0a||p[i]==0x0d||p[i]==0x09): i++ }
+   continue
   if c=='"':
    st=i; i++
-   while i<n:
-    sc=s[i]; i++
-    if sc=='\\'&&i<n: i++
-    elif sc=='"': break
+   trust:
+    p=s.ptr as const *byte
+    while i<n:
+     sc=p[i]; i++
+     if sc=='\\'&&i<n: i++
+     elif sc=='"': break
    out.push(s[st..i])
   elif c=='['||c=='{':
-   out.push_byte(c); i=_skip_ws(s,i+1)
+   out.push_byte(c); i++
+   trust { p=s.ptr as const *byte; while i<n&&(p[i]==0x20||p[i]==0x0a||p[i]==0x0d||p[i]==0x09): i++ }
    if i<n&&((c=='['&&s[i]==']')||(c=='{'&&s[i]=='}')) { out.push_byte(s[i]); i++ }
-   else { if depth<128: depth++; out.push_byte('\n'); _push_indent(&out,depth*step) }
+   else { if depth<128: depth++; _push_nl_indent(&out,depth*step) }
   elif c==']'||c=='}':
    if depth>0: depth--
-   out.push_byte('\n'); _push_indent(&out,depth*step); out.push_byte(c); i++
+   _push_nl_indent(&out,depth*step); out.push_byte(c); i++
   elif c==',':
-   out.push(",\n"); _push_indent(&out,depth*step); i++
+   out.push_byte(','); _push_nl_indent(&out,depth*step); i++
   elif c==':':
    out.push(": "); i++
   else:
    st=i
-   while i<n:
-    tc=s[i]
-    if tc in 0x20,0x0a,0x0d,0x09,',',':',']','}','[','{','"': break
-    i++
+   trust:
+    p=s.ptr as const *byte
+    while i<n:
+     tc=p[i]
+     if tc in 0x20,0x0a,0x0d,0x09,',',':',']','}','[','{','"': break
+     i++
    out.push(s[st..i])
  out
 

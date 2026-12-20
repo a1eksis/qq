@@ -239,7 +239,6 @@ emit_cmp_i32(g *WGen, op, ty uint) uses alloc:
   BO_GT: if sg: I64_GT_S else: I64_GT_U
   _: if sg: I64_GE_S else: I64_GE_U
  wasm_enc.op(&g.b, oc)
-
 /// Evaluates boolean/optional/truthy condition directly to `i32` (0 or 1), inverted when `neg` is true.
 emit_cond_i32(g *WGen, eid uint, neg bool) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]; k = ex.kind
@@ -259,6 +258,7 @@ emit_cond_i32(g *WGen, eid uint, neg bool) uses alloc mem:
    end_blk(g); return
   if is_cmp(op):
    lt = g.sm.einfo[ex.b].ty; rt = g.sm.einfo[ex.c].ty
+   if g.sm.is_opt(lt) { emit_cond_i32(g, numeric.opt_arg(g.sm, ex.b, ex.c), neg != (op == BO_EQ)); return }
    if (op == BO_EQ || op == BO_NE) && g.sm.is_str_like(lt) && g.sm.is_str_like(rt):
     wasm_expr.push_str_pair(g, ex.b); wasm_expr.push_str_pair(g, ex.c); call(&g.b, g.str_eq_fn)
     if (op == BO_NE) != neg: wasm_enc.op(&g.b, I32_EQZ)
@@ -291,9 +291,9 @@ emit_cond_i32(g *WGen, eid uint, neg bool) uses alloc mem:
  else { wasm_expr.emit_val(g, eid, NO); wasm_enc.op(&g.b, I64_EQZ); if !neg: wasm_enc.op(&g.b, I32_EQZ) }
 
 _try_ld_u8_i32(g *WGen, eid uint) bool:
- ct = g.sm.einfo[eid].ty; t = g.sm.tys[ct]
- if !(ct == T_BOOL || (t.kind == K_INT && t.a == 8)): return false
- ei = g.sm.einfo[eid]
+ ei = g.sm.einfo[eid]; t = g.sm.tys[ei.ty]
+ if !(ei.ty == T_BOOL || (t.kind == K_INT && t.a == 8)): return false
+ if (ei.rk == RK_FIELD || g.sm.ctx.exprs[eid].kind == EK_INDEX) && drop_plan.pending_cf(g.sm, g.sm.ctx.exprs[eid].a) != NO: return false
  if !wasm_expr.is_addr(g, eid) || (ei.rk == RK_LOCAL && is_prom(g, ei.r1)) || (ei.rk == RK_SELF && g.self_wloc != NO): return false
  if ei.rk == RK_CONST || ei.rk == RK_ENUM_VAL || ei.rk == RK_SLICE_LEN || ei.rk == RK_SLICE_PTR || (ei.rk == RK_CAPTURE && ei.r2 != 0): return false
  off = wasm_expr.emit_addr_i32_off(g, eid); mem_op(&g.b, I32_LD8_U, 0, off); true

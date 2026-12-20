@@ -1,0 +1,286 @@
+/// NIST FIPS 180-4 SHA-512 / SHA-384 and RFC 2104 HMAC-SHA-512 / HMAC-SHA-384.
+/// Pure safe `.qq`: zero heap allocations, zero `trust`, zero `uses mem`, zero imports.
+
+const BLOCK_BYTES = 128
+const SHA512_BYTES = 64
+const SHA384_BYTES = 48
+
+const _IV512 uint[8] = [
+ 0x6a09e667f3bcc908,0xbb67ae8584caa73b,0x3c6ef372fe94f82b,0xa54ff53a5f1d36f1,
+ 0x510e527fade682d1,0x9b05688c2b3e6c1f,0x1f83d9abfb41bd6b,0x5be0cd19137e2179
+]
+
+const _IV384 uint[8] = [
+ 0xcbbb9d5dc1059ed8,0x629a292a367cd507,0x9159015a3070dd17,0x152fecd8f70e5939,
+ 0x67332667ffc00b31,0x8eb44a8768581511,0xdb0c2e0d64f98fa7,0x47b5481dbefa4fa4
+]
+
+const _K uint[80] = [
+ 0x428a2f98d728ae22,0x7137449123ef65cd,0xb5c0fbcfec4d3b2f,0xe9b5dba58189dbbc,0x3956c25bf348b538,0x59f111f1b605d019,0x923f82a4af194f9b,0xab1c5ed5da6d8118,
+ 0xd807aa98a3030242,0x12835b0145706fbe,0x243185be4ee4b28c,0x550c7dc3d5ffb4e2,0x72be5d74f27b896f,0x80deb1fe3b1696b1,0x9bdc06a725c71235,0xc19bf174cf692694,
+ 0xe49b69c19ef14ad2,0xefbe4786384f25e3,0x0fc19dc68b8cd5b5,0x240ca1cc77ac9c65,0x2de92c6f592b0275,0x4a7484aa6ea6e483,0x5cb0a9dcbd41fbd4,0x76f988da831153b5,
+ 0x983e5152ee66dfab,0xa831c66d2db43210,0xb00327c898fb213f,0xbf597fc7beef0ee4,0xc6e00bf33da88fc2,0xd5a79147930aa725,0x06ca6351e003826f,0x142929670a0e6e70,
+ 0x27b70a8546d22ffc,0x2e1b21385c26c926,0x4d2c6dfc5ac42aed,0x53380d139d95b3df,0x650a73548baf63de,0x766a0abb3c77b2a8,0x81c2c92e47edaee6,0x92722c851482353b,
+ 0xa2bfe8a14cf10364,0xa81a664bbc423001,0xc24b8b70d0f89791,0xc76c51a30654be30,0xd192e819d6ef5218,0xd69906245565a910,0xf40e35855771202a,0x106aa07032bbd1b8,
+ 0x19a4c116b8d2d0c8,0x1e376c085141ab53,0x2748774cdf8eeb99,0x34b0bcb5e19b48a8,0x391c0cb3c5c95a63,0x4ed8aa4ae3418acb,0x5b9cca4f7763e373,0x682e6ff3d6b2b8a3,
+ 0x748f82ee5defb2fc,0x78a5636f43172f60,0x84c87814a1f0ab72,0x8cc702081a6439ec,0x90befffa23631e28,0xa4506cebde82bde9,0xbef9a3f7b2c67915,0xc67178f2e372532b,
+ 0xca273eceea26619c,0xd186b8c721c0c207,0xeada7dd6cde0eb1e,0xf57d4f7fee6ed178,0x06f067aa72176fba,0x0a637dc5a2c898a6,0x113f9804bef90dae,0x1b710b35131c471b,
+ 0x28db77f523047d84,0x32caab7b40c72493,0x3c9ebe0a15c9bebc,0x431d67c49c100d4c,0x4cc5d4becb3e42b6,0x597f299cfc657e2a,0x5fcb6fab3ad6faec,0x6c44198c4a475817
+]
+
+_put64_be(out []byte,o,v uint):
+ if o+8>out.len: return
+ b=out[o..o+8]
+ if b.len<8: return
+ b[0]=(v>>56) as byte; b[1]=(v>>48) as byte; b[2]=(v>>40) as byte; b[3]=(v>>32) as byte
+ b[4]=(v>>24) as byte; b[5]=(v>>16) as byte; b[6]=(v>>8) as byte; b[7]=v as byte
+
+// 80-round SHA-512 compression: 16-word rolling schedule, 16-round unrolled, zero bounds checks.
+_compress(st *uint[8],blk str):
+ if blk.len<128: return
+ w uint[16]
+ w[0]=((blk[0] as uint)<<56)|((blk[1] as uint)<<48)|((blk[2] as uint)<<40)|((blk[3] as uint)<<32)|((blk[4] as uint)<<24)|((blk[5] as uint)<<16)|((blk[6] as uint)<<8)|(blk[7] as uint)
+ w[1]=((blk[8] as uint)<<56)|((blk[9] as uint)<<48)|((blk[10] as uint)<<40)|((blk[11] as uint)<<32)|((blk[12] as uint)<<24)|((blk[13] as uint)<<16)|((blk[14] as uint)<<8)|(blk[15] as uint)
+ w[2]=((blk[16] as uint)<<56)|((blk[17] as uint)<<48)|((blk[18] as uint)<<40)|((blk[19] as uint)<<32)|((blk[20] as uint)<<24)|((blk[21] as uint)<<16)|((blk[22] as uint)<<8)|(blk[23] as uint)
+ w[3]=((blk[24] as uint)<<56)|((blk[25] as uint)<<48)|((blk[26] as uint)<<40)|((blk[27] as uint)<<32)|((blk[28] as uint)<<24)|((blk[29] as uint)<<16)|((blk[30] as uint)<<8)|(blk[31] as uint)
+ w[4]=((blk[32] as uint)<<56)|((blk[33] as uint)<<48)|((blk[34] as uint)<<40)|((blk[35] as uint)<<32)|((blk[36] as uint)<<24)|((blk[37] as uint)<<16)|((blk[38] as uint)<<8)|(blk[39] as uint)
+ w[5]=((blk[40] as uint)<<56)|((blk[41] as uint)<<48)|((blk[42] as uint)<<40)|((blk[43] as uint)<<32)|((blk[44] as uint)<<24)|((blk[45] as uint)<<16)|((blk[46] as uint)<<8)|(blk[47] as uint)
+ w[6]=((blk[48] as uint)<<56)|((blk[49] as uint)<<48)|((blk[50] as uint)<<40)|((blk[51] as uint)<<32)|((blk[52] as uint)<<24)|((blk[53] as uint)<<16)|((blk[54] as uint)<<8)|(blk[55] as uint)
+ w[7]=((blk[56] as uint)<<56)|((blk[57] as uint)<<48)|((blk[58] as uint)<<40)|((blk[59] as uint)<<32)|((blk[60] as uint)<<24)|((blk[61] as uint)<<16)|((blk[62] as uint)<<8)|(blk[63] as uint)
+ w[8]=((blk[64] as uint)<<56)|((blk[65] as uint)<<48)|((blk[66] as uint)<<40)|((blk[67] as uint)<<32)|((blk[68] as uint)<<24)|((blk[69] as uint)<<16)|((blk[70] as uint)<<8)|(blk[71] as uint)
+ w[9]=((blk[72] as uint)<<56)|((blk[73] as uint)<<48)|((blk[74] as uint)<<40)|((blk[75] as uint)<<32)|((blk[76] as uint)<<24)|((blk[77] as uint)<<16)|((blk[78] as uint)<<8)|(blk[79] as uint)
+ w[10]=((blk[80] as uint)<<56)|((blk[81] as uint)<<48)|((blk[82] as uint)<<40)|((blk[83] as uint)<<32)|((blk[84] as uint)<<24)|((blk[85] as uint)<<16)|((blk[86] as uint)<<8)|(blk[87] as uint)
+ w[11]=((blk[88] as uint)<<56)|((blk[89] as uint)<<48)|((blk[90] as uint)<<40)|((blk[91] as uint)<<32)|((blk[92] as uint)<<24)|((blk[93] as uint)<<16)|((blk[94] as uint)<<8)|(blk[95] as uint)
+ w[12]=((blk[96] as uint)<<56)|((blk[97] as uint)<<48)|((blk[98] as uint)<<40)|((blk[99] as uint)<<32)|((blk[100] as uint)<<24)|((blk[101] as uint)<<16)|((blk[102] as uint)<<8)|(blk[103] as uint)
+ w[13]=((blk[104] as uint)<<56)|((blk[105] as uint)<<48)|((blk[106] as uint)<<40)|((blk[107] as uint)<<32)|((blk[108] as uint)<<24)|((blk[109] as uint)<<16)|((blk[110] as uint)<<8)|(blk[111] as uint)
+ w[14]=((blk[112] as uint)<<56)|((blk[113] as uint)<<48)|((blk[114] as uint)<<40)|((blk[115] as uint)<<32)|((blk[116] as uint)<<24)|((blk[117] as uint)<<16)|((blk[118] as uint)<<8)|(blk[119] as uint)
+ w[15]=((blk[120] as uint)<<56)|((blk[121] as uint)<<48)|((blk[122] as uint)<<40)|((blk[123] as uint)<<32)|((blk[124] as uint)<<24)|((blk[125] as uint)<<16)|((blk[126] as uint)<<8)|(blk[127] as uint)
+ a=(*st)[0]; b=(*st)[1]; c=(*st)[2]; d=(*st)[3]; e=(*st)[4]; f=(*st)[5]; g=(*st)[6]; h=(*st)[7]
+ // Rounds 0..15 (direct input words, no message schedule expansion; in-place state update avoids temp spill)
+ h+=(((e>>14)|(e<<50))^((e>>18)|(e<<46))^((e>>41)|(e<<23)))+(g^(e&(f^g)))+_K[0]+w[0]; d+=h; h+=(((a>>28)|(a<<36))^((a>>34)|(a<<30))^((a>>39)|(a<<25)))+((a&b)|(c&(a|b)))
+ g+=(((d>>14)|(d<<50))^((d>>18)|(d<<46))^((d>>41)|(d<<23)))+(f^(d&(e^f)))+_K[1]+w[1]; c+=g; g+=(((h>>28)|(h<<36))^((h>>34)|(h<<30))^((h>>39)|(h<<25)))+((h&a)|(b&(h|a)))
+ f+=(((c>>14)|(c<<50))^((c>>18)|(c<<46))^((c>>41)|(c<<23)))+(e^(c&(d^e)))+_K[2]+w[2]; b+=f; f+=(((g>>28)|(g<<36))^((g>>34)|(g<<30))^((g>>39)|(g<<25)))+((g&h)|(a&(g|h)))
+ e+=(((b>>14)|(b<<50))^((b>>18)|(b<<46))^((b>>41)|(b<<23)))+(d^(b&(c^d)))+_K[3]+w[3]; a+=e; e+=(((f>>28)|(f<<36))^((f>>34)|(f<<30))^((f>>39)|(f<<25)))+((f&g)|(h&(f|g)))
+ d+=(((a>>14)|(a<<50))^((a>>18)|(a<<46))^((a>>41)|(a<<23)))+(c^(a&(b^c)))+_K[4]+w[4]; h+=d; d+=(((e>>28)|(e<<36))^((e>>34)|(e<<30))^((e>>39)|(e<<25)))+((e&f)|(g&(e|f)))
+ c+=(((h>>14)|(h<<50))^((h>>18)|(h<<46))^((h>>41)|(h<<23)))+(b^(h&(a^b)))+_K[5]+w[5]; g+=c; c+=(((d>>28)|(d<<36))^((d>>34)|(d<<30))^((d>>39)|(d<<25)))+((d&e)|(f&(d|e)))
+ b+=(((g>>14)|(g<<50))^((g>>18)|(g<<46))^((g>>41)|(g<<23)))+(a^(g&(h^a)))+_K[6]+w[6]; f+=b; b+=(((c>>28)|(c<<36))^((c>>34)|(c<<30))^((c>>39)|(c<<25)))+((c&d)|(e&(c|d)))
+ a+=(((f>>14)|(f<<50))^((f>>18)|(f<<46))^((f>>41)|(f<<23)))+(h^(f&(g^h)))+_K[7]+w[7]; e+=a; a+=(((b>>28)|(b<<36))^((b>>34)|(b<<30))^((b>>39)|(b<<25)))+((b&c)|(d&(b|c)))
+ h+=(((e>>14)|(e<<50))^((e>>18)|(e<<46))^((e>>41)|(e<<23)))+(g^(e&(f^g)))+_K[8]+w[8]; d+=h; h+=(((a>>28)|(a<<36))^((a>>34)|(a<<30))^((a>>39)|(a<<25)))+((a&b)|(c&(a|b)))
+ g+=(((d>>14)|(d<<50))^((d>>18)|(d<<46))^((d>>41)|(d<<23)))+(f^(d&(e^f)))+_K[9]+w[9]; c+=g; g+=(((h>>28)|(h<<36))^((h>>34)|(h<<30))^((h>>39)|(h<<25)))+((h&a)|(b&(h|a)))
+ f+=(((c>>14)|(c<<50))^((c>>18)|(c<<46))^((c>>41)|(c<<23)))+(e^(c&(d^e)))+_K[10]+w[10]; b+=f; f+=(((g>>28)|(g<<36))^((g>>34)|(g<<30))^((g>>39)|(g<<25)))+((g&h)|(a&(g|h)))
+ e+=(((b>>14)|(b<<50))^((b>>18)|(b<<46))^((b>>41)|(b<<23)))+(d^(b&(c^d)))+_K[11]+w[11]; a+=e; e+=(((f>>28)|(f<<36))^((f>>34)|(f<<30))^((f>>39)|(f<<25)))+((f&g)|(h&(f|g)))
+ d+=(((a>>14)|(a<<50))^((a>>18)|(a<<46))^((a>>41)|(a<<23)))+(c^(a&(b^c)))+_K[12]+w[12]; h+=d; d+=(((e>>28)|(e<<36))^((e>>34)|(e<<30))^((e>>39)|(e<<25)))+((e&f)|(g&(e|f)))
+ c+=(((h>>14)|(h<<50))^((h>>18)|(h<<46))^((h>>41)|(h<<23)))+(b^(h&(a^b)))+_K[13]+w[13]; g+=c; c+=(((d>>28)|(d<<36))^((d>>34)|(d<<30))^((d>>39)|(d<<25)))+((d&e)|(f&(d|e)))
+ b+=(((g>>14)|(g<<50))^((g>>18)|(g<<46))^((g>>41)|(g<<23)))+(a^(g&(h^a)))+_K[14]+w[14]; f+=b; b+=(((c>>28)|(c<<36))^((c>>34)|(c<<30))^((c>>39)|(c<<25)))+((c&d)|(e&(c|d)))
+ a+=(((f>>14)|(f<<50))^((f>>18)|(f<<46))^((f>>41)|(f<<23)))+(h^(f&(g^h)))+_K[15]+w[15]; e+=a; a+=(((b>>28)|(b<<36))^((b>>34)|(b<<30))^((b>>39)|(b<<25)))+((b&c)|(d&(b|c)))
+ // Rounds 16..79 (4 iterations x 16 rounds with rolling W[0..15]; reuses pinned `x` for W[t])
+ for r in 1..5:
+  k=r<<4
+  if k+16>80: break
+  x=w[1]; y=w[14]; x=w[0]+w[9]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[0]=x
+  h+=(((e>>14)|(e<<50))^((e>>18)|(e<<46))^((e>>41)|(e<<23)))+(g^(e&(f^g)))+_K[k]+x; d+=h; h+=(((a>>28)|(a<<36))^((a>>34)|(a<<30))^((a>>39)|(a<<25)))+((a&b)|(c&(a|b)))
+  x=w[2]; y=w[15]; x=w[1]+w[10]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[1]=x
+  g+=(((d>>14)|(d<<50))^((d>>18)|(d<<46))^((d>>41)|(d<<23)))+(f^(d&(e^f)))+_K[k+1]+x; c+=g; g+=(((h>>28)|(h<<36))^((h>>34)|(h<<30))^((h>>39)|(h<<25)))+((h&a)|(b&(h|a)))
+  x=w[3]; y=w[0]; x=w[2]+w[11]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[2]=x
+  f+=(((c>>14)|(c<<50))^((c>>18)|(c<<46))^((c>>41)|(c<<23)))+(e^(c&(d^e)))+_K[k+2]+x; b+=f; f+=(((g>>28)|(g<<36))^((g>>34)|(g<<30))^((g>>39)|(g<<25)))+((g&h)|(a&(g|h)))
+  x=w[4]; y=w[1]; x=w[3]+w[12]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[3]=x
+  e+=(((b>>14)|(b<<50))^((b>>18)|(b<<46))^((b>>41)|(b<<23)))+(d^(b&(c^d)))+_K[k+3]+x; a+=e; e+=(((f>>28)|(f<<36))^((f>>34)|(f<<30))^((f>>39)|(f<<25)))+((f&g)|(h&(f|g)))
+  x=w[5]; y=w[2]; x=w[4]+w[13]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[4]=x
+  d+=(((a>>14)|(a<<50))^((a>>18)|(a<<46))^((a>>41)|(a<<23)))+(c^(a&(b^c)))+_K[k+4]+x; h+=d; d+=(((e>>28)|(e<<36))^((e>>34)|(e<<30))^((e>>39)|(e<<25)))+((e&f)|(g&(e|f)))
+  x=w[6]; y=w[3]; x=w[5]+w[14]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[5]=x
+  c+=(((h>>14)|(h<<50))^((h>>18)|(h<<46))^((h>>41)|(h<<23)))+(b^(h&(a^b)))+_K[k+5]+x; g+=c; c+=(((d>>28)|(d<<36))^((d>>34)|(d<<30))^((d>>39)|(d<<25)))+((d&e)|(f&(d|e)))
+  x=w[7]; y=w[4]; x=w[6]+w[15]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[6]=x
+  b+=(((g>>14)|(g<<50))^((g>>18)|(g<<46))^((g>>41)|(g<<23)))+(a^(g&(h^a)))+_K[k+6]+x; f+=b; b+=(((c>>28)|(c<<36))^((c>>34)|(c<<30))^((c>>39)|(c<<25)))+((c&d)|(e&(c|d)))
+  x=w[8]; y=w[5]; x=w[7]+w[0]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[7]=x
+  a+=(((f>>14)|(f<<50))^((f>>18)|(f<<46))^((f>>41)|(f<<23)))+(h^(f&(g^h)))+_K[k+7]+x; e+=a; a+=(((b>>28)|(b<<36))^((b>>34)|(b<<30))^((b>>39)|(b<<25)))+((b&c)|(d&(b|c)))
+  x=w[9]; y=w[6]; x=w[8]+w[1]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[8]=x
+  h+=(((e>>14)|(e<<50))^((e>>18)|(e<<46))^((e>>41)|(e<<23)))+(g^(e&(f^g)))+_K[k+8]+x; d+=h; h+=(((a>>28)|(a<<36))^((a>>34)|(a<<30))^((a>>39)|(a<<25)))+((a&b)|(c&(a|b)))
+  x=w[10]; y=w[7]; x=w[9]+w[2]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[9]=x
+  g+=(((d>>14)|(d<<50))^((d>>18)|(d<<46))^((d>>41)|(d<<23)))+(f^(d&(e^f)))+_K[k+9]+x; c+=g; g+=(((h>>28)|(h<<36))^((h>>34)|(h<<30))^((h>>39)|(h<<25)))+((h&a)|(b&(h|a)))
+  x=w[11]; y=w[8]; x=w[10]+w[3]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[10]=x
+  f+=(((c>>14)|(c<<50))^((c>>18)|(c<<46))^((c>>41)|(c<<23)))+(e^(c&(d^e)))+_K[k+10]+x; b+=f; f+=(((g>>28)|(g<<36))^((g>>34)|(g<<30))^((g>>39)|(g<<25)))+((g&h)|(a&(g|h)))
+  x=w[12]; y=w[9]; x=w[11]+w[4]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[11]=x
+  e+=(((b>>14)|(b<<50))^((b>>18)|(b<<46))^((b>>41)|(b<<23)))+(d^(b&(c^d)))+_K[k+11]+x; a+=e; e+=(((f>>28)|(f<<36))^((f>>34)|(f<<30))^((f>>39)|(f<<25)))+((f&g)|(h&(f|g)))
+  x=w[13]; y=w[10]; x=w[12]+w[5]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[12]=x
+  d+=(((a>>14)|(a<<50))^((a>>18)|(a<<46))^((a>>41)|(a<<23)))+(c^(a&(b^c)))+_K[k+12]+x; h+=d; d+=(((e>>28)|(e<<36))^((e>>34)|(e<<30))^((e>>39)|(e<<25)))+((e&f)|(g&(e|f)))
+  x=w[14]; y=w[11]; x=w[13]+w[6]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[13]=x
+  c+=(((h>>14)|(h<<50))^((h>>18)|(h<<46))^((h>>41)|(h<<23)))+(b^(h&(a^b)))+_K[k+13]+x; g+=c; c+=(((d>>28)|(d<<36))^((d>>34)|(d<<30))^((d>>39)|(d<<25)))+((d&e)|(f&(d|e)))
+  x=w[15]; y=w[12]; x=w[14]+w[7]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[14]=x
+  b+=(((g>>14)|(g<<50))^((g>>18)|(g<<46))^((g>>41)|(g<<23)))+(a^(g&(h^a)))+_K[k+14]+x; f+=b; b+=(((c>>28)|(c<<36))^((c>>34)|(c<<30))^((c>>39)|(c<<25)))+((c&d)|(e&(c|d)))
+  x=w[0]; y=w[13]; x=w[15]+w[8]+(((x>>1)|(x<<63))^((x>>8)|(x<<56))^(x>>7))+(((y>>19)|(y<<45))^((y>>61)|(y<<3))^(y>>6)); w[15]=x
+  a+=(((f>>14)|(f<<50))^((f>>18)|(f<<46))^((f>>41)|(f<<23)))+(h^(f&(g^h)))+_K[k+15]+x; e+=a; a+=(((b>>28)|(b<<36))^((b>>34)|(b<<30))^((b>>39)|(b<<25)))+((b&c)|(d&(b|c)))
+ (*st)[0]+=a; (*st)[1]+=b; (*st)[2]+=c; (*st)[3]+=d
+ (*st)[4]+=e; (*st)[5]+=f; (*st)[6]+=g; (*st)[7]+=h
+
+/// Zero-allocation streaming FIPS 180-4 SHA-512 / SHA-384 hasher.
+struct Sha512:
+ h uint[8]
+ buf byte[128]
+ blen, lo_bits, hi_bits uint
+
+/// Creates a new SHA-512 streaming state.
+init() Sha512: Sha512{h=_IV512}
+
+/// Creates a new SHA-384 streaming state.
+init384() Sha512: Sha512{h=_IV384}
+
+/// Resets state to SHA-512 IV and clears buffered bytes.
+Sha512.reset():
+ for i..8: h[i]=_IV512[i]
+ for i..128: buf[i]=0
+ blen=0; lo_bits=0; hi_bits=0
+
+/// Resets state to SHA-384 IV and clears buffered bytes.
+Sha512.reset384():
+ for i..8: h[i]=_IV384[i]
+ for i..128: buf[i]=0
+ blen=0; lo_bits=0; hi_bits=0
+
+/// Absorbs immutable string bytes into the hasher.
+Sha512.update_str(s str):
+ n=s.len
+ b=n<<3; nb=lo_bits+b; hi_bits+=(n>>61)+((nb<lo_bits) as uint); lo_bits=nb
+ if blen>=128: blen=0
+ i=0
+ if blen>0:
+  need=128-blen; take=if n<need: n else: need
+  for j..take: buf[blen+j]=s[j]
+  blen+=take; i=take
+  if blen<128: return
+  tmp=buf; _compress(&h,tmp[..] as str); blen=0
+ while n-i>=128:
+  blk=s[i..i+128]
+  if blk.len<128: break
+  _compress(&h,blk); i+=128
+ rem=n-i
+ for j..rem: buf[j]=s[i+j]
+ blen=rem
+
+/// Absorbs mutable byte slice into the hasher.
+Sha512.update(data []byte): update_str(data as str)
+
+Sha512._finish_words(words uint,out []byte):
+ if blen>=128: blen=0
+ buf[blen]=0x80; blen++
+ if blen>112:
+  for i in blen..128: buf[i]=0
+  tmp=buf; _compress(&h,tmp[..] as str); blen=0
+ for i in blen..112: buf[i]=0
+ _put64_be(buf[..],112,hi_bits)
+ _put64_be(buf[..],120,lo_bits)
+ tmp2=buf; _compress(&h,tmp2[..] as str)
+ for k..words: _put64_be(out,k<<3,h[k])
+
+/// Finalizes SHA-512 digest into 64-byte `out` and resets the state.
+Sha512.finish(out []byte)!badlen:
+ if out.len!=SHA512_BYTES: fail badlen
+ _finish_words(8,out); reset()
+
+/// Finalizes SHA-384 digest into 48-byte `out` and resets the state.
+Sha512.finish384(out []byte)!badlen:
+ if out.len!=SHA384_BYTES: fail badlen
+ _finish_words(6,out); reset384()
+
+/// One-shot FIPS 180-4 SHA-512 over `msg` into 64-byte `out`.
+sha512(msg []byte,out []byte)!badlen:
+ if out.len!=SHA512_BYTES: fail badlen
+ st=init(); st.update(msg); st.finish(out)?
+
+/// One-shot FIPS 180-4 SHA-384 over `msg` into 48-byte `out`.
+sha384(msg []byte,out []byte)!badlen:
+ if out.len!=SHA384_BYTES: fail badlen
+ st=init384(); st.update(msg); st.finish384(out)?
+
+_hmac(key []byte,msg []byte,out []byte,is384 bool)!badlen:
+ dlen=if is384: SHA384_BYTES else: SHA512_BYTES
+ if out.len!=dlen: fail badlen
+ pad byte[128]; inner byte[64]
+ if key.len>128:
+  if is384: sha384(key,pad[..48])? else: sha512(key,pad[..64])?
+ else:
+  for i..key.len: pad[i]=key[i]
+ for i..128: pad[i]^=0x36
+ st=if is384: init384() else: init()
+ st.update(pad[..]); st.update(msg)
+ if is384: st.finish384(inner[..48])? else: st.finish(inner[..])?
+ for i..128: pad[i]^=0x6a
+ st.update(pad[..])
+ if is384 { st.update(inner[..48]); st.finish384(out)? } else { st.update(inner[..]); st.finish(out)? }
+ for i..128: pad[i]=0
+ for i..64: inner[i]=0
+
+/// One-shot RFC 2104 HMAC-SHA-512 into 64-byte `out`.
+hmac_sha512(key []byte,msg []byte,out []byte)!badlen: _hmac(key,msg,out,false)?
+
+/// One-shot RFC 2104 HMAC-SHA-384 into 48-byte `out`.
+hmac_sha384(key []byte,msg []byte,out []byte)!badlen: _hmac(key,msg,out,true)?
+
+_hex_eq(b []byte,hx str) bool:
+ if hx.len!=b.len*2: return false
+ dig="0123456789abcdef"
+ for i..b.len:
+  v=b[i] as uint
+  if hx[i*2]!=dig[v>>4]||hx[i*2+1]!=dig[v&15]: return false
+ true
+
+test "sha512 and sha384 NIST FIPS 180-4 vectors and block boundaries":
+ d64 byte[64]; d48 byte[48]; empty byte[0]
+ sha512(empty[..],d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"))
+ sha384(empty[..],d48[..]) catch { _: trap() }
+ assert(_hex_eq(d48[..],"38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"))
+ st=init(); st.update_str("abc"); st.finish(d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"))
+ st3=init384(); st3.update_str("abc"); st3.finish384(d48[..]) catch { _: trap() }
+ assert(_hex_eq(d48[..],"cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"))
+ v112="abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+ st.update_str(v112); st.finish(d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"))
+ st3.update_str(v112); st3.finish384(d48[..]) catch { _: trap() }
+ assert(_hex_eq(d48[..],"09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"))
+ seq byte[1000]; for i..1000: seq[i]=(i&255) as byte
+ sha512(seq[..],d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"6cd2eda9bf9c0597129029b0054b81e433f6b8b7b499a75eb705efd74bac194149835b1d1a14c48be696e4d588456d512a22eae7aa1b57be2b56eae7d35e08cb"))
+ sha384(seq[..],d48[..]) catch { _: trap() }
+ assert(_hex_eq(d48[..],"cfe84a17cb1c1c9d4e7d1b1f5e7aee4ba0fa7ccaafe00c80b20b94ef4250ecae24321940e3e66510732fe32f386e4cc7"))
+ // Chunked streaming (1B, 7B, 137B) matches one-shot exactly.
+ c1=init(); for i..1000 { c1.update(seq[i..i+1]) }
+ o2 byte[64]; c1.finish(o2[..]) catch { _: trap() }
+ for i..64: assert(o2[i]==d64[i])
+ c7=init(); off=0
+ while off<1000 { end=off+7; if end>1000: end=1000; c7.update(seq[off..end]); off=end }
+ c7.finish(o2[..]) catch { _: trap() }
+ for i..64: assert(o2[i]==d64[i])
+ // Padding boundaries: 111B, 112B, 127B, 128B, 129B.
+ aa byte[129]; for i..129: aa[i]='a'
+ sha512(aa[..111],d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"fa9121c7b32b9e01733d034cfc78cbf67f926c7ed83e82200ef86818196921760b4beff48404df811b953828274461673c68d04e297b0eb7b2b4d60fc6b566a2"))
+ sha512(aa[..112],d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"c01d080efd492776a1c43bd23dd99d0a2e626d481e16782e75d54c2503b5dc32bd05f0f1ba33e568b88fd2d970929b719ecbb152f58f130a407c8830604b70ca"))
+ sha512(aa[..127],d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"828613968b501dc00a97e08c73b118aa8876c26b8aac93df128502ab360f91bab50a51e088769a5c1eff4782ace147dce3642554199876374291f5d921629502"))
+ sha512(aa[..128],d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"b73d1929aa615934e61a871596b3f3b33359f42b8175602e89f7e06e5f658a243667807ed300314b95cacdd579f3e33abdfbe351909519a846d465c59582f321"))
+ sha512(aa[..129],d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"4f681e0bd53cda4b5a2041cc8a06f2eabde44fb16c951fbd5b87702f07aeab611565b19c47fde30587177ebb852e3971bbd8d3fd30da18d71037dfbd98420429"))
+ // badlen checks
+ bad=false; sha512(empty[..],d64[..63]) !badlen { bad=true }; assert(bad)
+ bad=false; sha384(empty[..],d48[..47]) !badlen { bad=true }; assert(bad)
+
+test "hmac_sha512 and hmac_sha384 RFC 4231 vectors":
+ d64 byte[64]; d48 byte[48]
+ k1 byte[20]; for i..20: k1[i]=0x0b
+ m1="Hi There"; m1b byte[8]; for i..8: m1b[i]=m1[i]
+ hmac_sha512(k1[..],m1b[..],d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"))
+ hmac_sha384(k1[..],m1b[..],d48[..]) catch { _: trap() }
+ assert(_hex_eq(d48[..],"afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"))
+ k6 byte[131]; for i..131: k6[i]=0xaa
+ m7="This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+ m7b byte[152]; for i..152: m7b[i]=m7[i]
+ hmac_sha512(k6[..],m7b[..],d64[..]) catch { _: trap() }
+ assert(_hex_eq(d64[..],"e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58"))
+ hmac_sha384(k6[..],m7b[..],d48[..]) catch { _: trap() }
+ assert(_hex_eq(d48[..],"6617178e941f020d351e2f254e8fd32c602420feb0b8fb9adccebb82461e99c5a678cc31e799176d3860e6110c46523e"))
+ bad=false; hmac_sha512(k1[..],m1b[..],d64[..63]) !badlen { bad=true }; assert(bad)
+ bad=false; hmac_sha384(k1[..],m1b[..],d48[..47]) !badlen { bad=true }; assert(bad)

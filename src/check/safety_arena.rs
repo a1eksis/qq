@@ -363,7 +363,7 @@ impl Checker<'_> {
             self.emit_e122(sc, span, "cannot call interface method storing receiver reference to local stack variable in a global".into());
         }
         if cm & 1 != 0 { self.close_target(arena, id, recv, span, sum, sc, st, "close"); }
-        else { self.invalidate_target(arena, sum, sc, st, recv, key, span); self.invalidate_target_arena(arena, sum, sc, st, recv); }
+        else { self.invalidate_target(arena, sum, sc, st, recv, key, span); self.invalidate_target_arena(arena, sum, sc, st, recv, span); }
         if any_esc { self.taint_escape_target(arena, recv, span, sum, sc, st); }
         for (ai, a) in args.iter().enumerate() {
             let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
@@ -373,7 +373,7 @@ impl Checker<'_> {
                 self.close_target(arena, id, a.value, span, sum, sc, st, "close");
             } else if at != NO_TY && contains_mut_ptr(&self.types, at, &mut Vec::new()) {
                 self.invalidate_target(arena, sum, sc, st, av, key, span);
-                self.invalidate_target_arena(arena, sum, sc, st, av);
+                self.invalidate_target_arena(arena, sum, sc, st, av, span);
             }
             if any_esc && self.is_ty(a.value, |t| matches!(t, Ty::Ptr { is_const: false, .. })) { self.taint_escape_target(arena, av, span, sum, sc, st); }
             if arg_escs[ai] && (pi >= 63 || gm & (1u64 << (pi + 1)) != 0) {
@@ -391,9 +391,9 @@ impl Checker<'_> {
             let callee_vid = self.local_root_vid(arena, callee, sc);
             for own in c_own.0 {
                 self.invalidate_owner(sc, st, own, callee_vid, key, span);
-                self.invalidate_arena_owner(st, own, callee_vid);
+                self.invalidate_arena_owner(st, own, callee_vid, Some(span));
             }
-            for aown in c_own.1 { self.invalidate_arena_owner(st, aown, callee_vid); }
+            for aown in c_own.1 { self.invalidate_arena_owner(st, aown, callee_vid, Some(span)); }
         }
         let gm = sum.fnptr_glob.get(&ct).copied().unwrap_or(u64::MAX);
         for (ai, a) in args.iter().enumerate() {
@@ -403,7 +403,7 @@ impl Checker<'_> {
             } else if at != NO_TY && contains_mut_ptr(&self.types, at, &mut Vec::new()) {
                 let av = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
                 self.invalidate_target(arena, sum, sc, st, av, key, span);
-                self.invalidate_target_arena(arena, sum, sc, st, av);
+                self.invalidate_target_arena(arena, sum, sc, st, av, span);
             }
             if any_esc && self.is_ty(a.value, |t| matches!(t, Ty::Ptr { is_const: false, .. })) {
                 let av = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };

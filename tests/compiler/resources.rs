@@ -239,6 +239,15 @@ fn foreign_fields_and_methods() {
 }
 
 #[test]
+fn invalidation_location() {
+    let src = "f(flag bool):\n x=1\n y=2\n p=if flag: &x else: &y\n if flag:\n  x=3\n else:\n  y=4\n x=5\n _=*p\n";
+    let json = common::check_src_json(src, CheckOpts::default());
+    assert!(json.contains(r#""code":"E130","file":"test.qq","line":10,"col":5"#), "{json}");
+    assert!(json.contains("use of 'p' invalidated by mutation of 'x'"), "{json}");
+    assert!(json.contains(r#""mutation":{"file":"test.qq","line":6,"col":3}"#), "{json}");
+}
+
+#[test]
 fn deferred_cleanup() {
     let dir = TempDir::with_resources();
     // defer executed LIFO at block exit / return / tail return / break / continue

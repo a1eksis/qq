@@ -126,9 +126,9 @@ _load_lval(vm *Vm, eid, ty, dst uint) uint:
  if dst != NO { mem_copy(vm, dst, a, vm.sm.ty_size(ty)); return dst }
  a
 
-eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
- step(vm)
- if vm.flow != FL_NONE: return 0
+eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net { r = _eval_val(vm, eid, dst); if vm.sm.drops.pend_map.len > 0: push_pending(vm, eid, r); r }
+_eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
+ step(vm); if vm.flow != FL_NONE: return 0
  ex = vm.sm.ctx.exprs[eid]; ei = vm.sm.einfo[eid]; k = ex.kind
  if ei.rk == RK_CONST: return norm_val(vm.sm, ei.r1, ei.ty)
  if ei.rk == RK_FNVAL: return ei.r1 + 1
@@ -181,29 +181,30 @@ eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
  if k == EK_CALL: return _eval_call(vm, eid, ex, dst)
  if k == EK_STRUCT:
   si = vm.sm.structs[vm.sm.tys[ei.ty].a]
-  d = if dst != NO: dst else: sp_alloc(vm, si.size, si.align)
-  if vm.flow != FL_NONE: return 0
-  msp = vm.sp; ts = sp_alloc(vm, si.size, si.align)
-  if vm.flow != FL_NONE: return 0
-  mem_zero(vm, ts, si.size)
+  d = if dst != NO: dst else: sp_alloc(vm, si.size, si.align); if vm.flow != FL_NONE: return 0
+  msp = vm.sp; ts = sp_alloc(vm, si.size, si.align); if vm.flow != FL_NONE: return 0
+  mem_zero(vm, ts, si.size); cb = vm.clean.len
   for i..ex.c:
    fi = vm.sm.tids[ei.ord_s + i]; if fi == NO: continue
    sf = vm.sm.sfields[si.f_s + fi]; fsp = vm.sp
-   eval_into(vm, vm.sm.ctx.lfields[ex.b + i].val, sf.ty, ts + sf.off); vm.sp = fsp
-   if vm.flow != FL_NONE { vm.sp = msp; return 0 }
+   eval_into(vm, vm.sm.ctx.lfields[ex.b + i].val, sf.ty, ts + sf.off)
+   if vm.clean.len == cb: vm.sp = fsp
+   if vm.flow != FL_NONE: break
+  if vm.clean.len != cb: interp.finish_args(vm, cb)
+  if vm.flow != FL_NONE { vm.sp = msp; return 0 }
   mem_copy(vm, d, ts, si.size); vm.sp = msp; apply_expr_acts(vm, eid); return d
  if k == EK_ARRAY:
   aty = vm.sm.tys[ei.ty]; esz = vm.sm.ty_size(aty.a); tot = esz * aty.b
-  pin = if dst == NO: _rval_slot(vm, eid, ei.ty) else: NO
-  if vm.flow != FL_NONE: return 0
-  d = if dst != NO: dst elif pin != NO: pin else: sp_alloc(vm, tot, vm.sm.ty_align(ei.ty))
-  if vm.flow != FL_NONE: return 0
-  msp = vm.sp; ts = sp_alloc(vm, tot, vm.sm.ty_align(ei.ty))
-  if vm.flow != FL_NONE: return 0
-  mem_zero(vm, ts, tot)
+  pin = if dst == NO: _rval_slot(vm, eid, ei.ty) else: NO; if vm.flow != FL_NONE: return 0
+  d = if dst != NO: dst elif pin != NO: pin else: sp_alloc(vm, tot, vm.sm.ty_align(ei.ty)); if vm.flow != FL_NONE: return 0
+  msp = vm.sp; ts = sp_alloc(vm, tot, vm.sm.ty_align(ei.ty)); if vm.flow != FL_NONE: return 0
+  mem_zero(vm, ts, tot); cb = vm.clean.len
   for i..ex.b:
-   fsp = vm.sp; eval_into(vm, vm.sm.ctx.ids[ex.a + i], aty.a, ts + i * esz); vm.sp = fsp
-   if vm.flow != FL_NONE { vm.sp = msp; return 0 }
+   fsp = vm.sp; eval_into(vm, vm.sm.ctx.ids[ex.a + i], aty.a, ts + i * esz)
+   if vm.clean.len == cb: vm.sp = fsp
+   if vm.flow != FL_NONE: break
+  if vm.clean.len != cb: interp.finish_args(vm, cb)
+  if vm.flow != FL_NONE { vm.sp = msp; return 0 }
   mem_copy(vm, d, ts, tot); vm.sp = msp; apply_expr_acts(vm, eid); return d
  if k == EK_IF || k == EK_MATCH || k == EK_TRUST:
   if ei.ty == T_VOID:
@@ -440,15 +441,16 @@ _eval_call(vm *Vm, eid uint, ex Expr, dst uint) uint:
  if ci.rk == RK_BUILTIN { r = _eval_bi(vm, ex, ei.ty, ci.r1, ci.r2, dst); apply_expr_acts(vm, eid); return r }
  if ci.rk == RK_ENUM_VAL:
   en = vm.sm.enums[ci.r1]; if !en.is_tagged: return ci.r2
-  d = if dst != NO: dst else: sp_alloc(vm, en.size, en.align)
-  if vm.flow != FL_NONE: return 0
-  mem_zero(vm, d, en.size); wr_scalar(vm, d, T_U32, ci.r2)
-  v = vm.sm.evars[en.v_s + ci.r2]
+  d = if dst != NO: dst else: sp_alloc(vm, en.size, en.align); if vm.flow != FL_NONE: return 0
+  msp = vm.sp; ts = sp_alloc(vm, en.size, en.align); if vm.flow != FL_NONE: return 0
+  mem_zero(vm, ts, en.size); wr_scalar(vm, ts, T_U32, ci.r2); v = vm.sm.evars[en.v_s + ci.r2]
   for i..ex.ival:
    if i >= v.f_n: break
-   vf = vm.sm.vfields[v.f_s + vm.sm.arg_slot(ei.ord_s, ei.ord_n, i)]; eval_into(vm, vm.sm.ctx.cargs[ex.d + i].val, vf.ty, d + vf.off)
-   if vm.flow != FL_NONE: return 0
-  apply_expr_acts(vm, eid); return d
+   vf = vm.sm.vfields[v.f_s + vm.sm.arg_slot(ei.ord_s, ei.ord_n, i)]; eval_into(vm, vm.sm.ctx.cargs[ex.d + i].val, vf.ty, ts + vf.off)
+   if vm.flow != FL_NONE: break
+  if vm.clean.len != cb: interp.finish_args(vm, cb)
+  if vm.flow != FL_NONE { vm.sp = msp; return 0 }
+  mem_copy(vm, d, ts, en.size); vm.sp = msp; apply_expr_acts(vm, eid); return d
  is_cl = ci.ty != NO && vm.sm.tys[ci.ty].kind == K_CLOSURE
  fv = eval_val(vm, ex.a, NO); if vm.flow != FL_NONE: return 0
  env = 0

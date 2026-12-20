@@ -24,9 +24,9 @@ impl Checker<'_> {
                 if self.is_local_expr(id) && let Some(v) = sc.lookup(n) {
                     if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{n}'")); }
                     else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("use of moved owning value '{n}'")); }
-                    else if let Some(&own) = st.invalidated.get(&v) {
+                    else if let Some(&(own, mutation)) = st.invalidated.get(&v) {
                         let on = sc.name_of(own).to_string();
-                        self.emit_e130(sc, id.0, span, format!("use of '{n}' invalidated by mutation of '{on}'"));
+                        self.emit_e130(sc, id.0, span, format!("use of '{n}' invalidated by mutation of '{on}'"), mutation);
                     }
                     if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                     self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || st.alias.contains(&v)
@@ -49,23 +49,22 @@ impl Checker<'_> {
                 false
             }
             Expr::ArrayLit(es) => {
-                if es.len() >= 2 { self.check_sibling_list_aliasing(arena, id, es, sum, sc, st, span); }
+                self.check_elements((arena, sum, st), sc, id, es.iter().copied(), span);
                 let mut a = false;
-                for &x in es { a |= self.safety_expr(arena, x, sum, sc, st, false, true); }
+                for (i, &x) in es.iter().enumerate() {
+                    a |= self.operand(arena, x, sum, sc, st, i + 1 < es.len());
+                }
                 a || (ret_pos && sc.esc_ret) || self.is_ty(id, |t| matches!(t, Ty::Slice(_) | Ty::Str | Ty::Bytes))
             }
             Expr::StructLit { fields, .. } => {
                 let ty = self.expr_ty[id.0 as usize];
                 self.check_chan_send(ty, span, sc);
                 if ty != NO_TY && let Ty::Struct(sid) = *self.types.get(ty) { self.check_struct_lit_init(sid, ty, fields, span, sc); }
-                if fields.len() >= 2 {
-                    let vals: Vec<ExprId> = fields.iter().map(|f| f.value).collect();
-                    self.check_sibling_list_aliasing(arena, id, &vals, sum, sc, st, span);
-                }
+                self.check_elements((arena, sum, st), sc, id, fields.iter().map(|f| f.value), span);
                 let sid_opt = (ty != NO_TY).then(|| if let Ty::Struct(s) = *self.types.get(ty) { Some(s) } else { None }).flatten();
                 let mut a = false;
                 for (fi, f) in fields.iter().enumerate() {
-                    a |= self.safety_expr(arena, f.value, sum, sc, st, false, true);
+                    a |= self.operand(arena, f.value, sum, sc, st, fi + 1 < fields.len());
                     if !a && matches!(arena.get_expr(f.value).0, Expr::ArrayLit(_)) && let Some(sid) = sid_opt {
                         let si = &self.types.structs[sid.0 as usize];
                         let k = f.name.as_ref().and_then(|n| si.field_index(n)).unwrap_or(fi);
@@ -106,7 +105,9 @@ impl Checker<'_> {
                     if st.closed.contains(&v) { self.emit_e123(sc, *base, span, format!("use of closed/freed variable '{nm}'")); }
                     else if st.moved.contains(&v) { self.emit_e123(sc, *base, span, format!("use of moved owning value '{nm}'")); }
                     st.alias.contains(&v)
-                } else { self.read_expr(arena, *base, sum, sc, st, false, false, true) };
+                } else if matches!(arena.get_expr(*base).0, Expr::Field { .. }) {
+                    self.read_expr(arena, *base, sum, sc, st, false, false, true)
+                } else { self.safety_expr(arena, *base, sum, sc, st, false, false) };
                 if !projected && !st.closed_paths.is_empty() && let Some((v, p)) = self.extract_var_path(arena, id, sc) && !p.is_empty() && st.is_path_closed(v, &p) {
                     self.emit_e123(sc, id, span, format!("use of closed field '{}{p}'", sc.name_of(v)));
                 }
@@ -167,9 +168,9 @@ impl Checker<'_> {
                         if !is_s && let Some(v) = sc.lookup(cn) {
                             if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{cn}'")); }
                             else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("use of moved owning value '{cn}'")); }
-                            else if let Some(&own) = st.invalidated.get(&v) {
+                            else if let Some(&(own, mutation)) = st.invalidated.get(&v) {
                                 let on = sc.name_of(own).to_string();
-                                self.emit_e130(sc, id.0, span, format!("use of '{cn}' invalidated by mutation of '{on}'"));
+                                self.emit_e130(sc, id.0, span, format!("use of '{cn}' invalidated by mutation of '{on}'"), mutation);
                             }
                         }
                     }
@@ -248,8 +249,8 @@ impl Checker<'_> {
         let mut recv_esc = false;
         if !matches!(ce, Expr::Ident(_)) || matches!(res, None | Some(ExprRes::Local(_))) { recv_esc = self.safety_expr(arena, callee, sum, sc, st, false, false); }
         let (mut arg_escs, mut arg_owns, mut any_esc) = (Vec::with_capacity(args.len()), Vec::with_capacity(args.len()), false);
-        for a in args {
-            let ae = self.safety_expr(arena, a.value, sum, sc, st, false, true);
+        for (i, a) in args.iter().enumerate() {
+            let ae = self.operand(arena, a.value, sum, sc, st, i + 1 < args.len());
             arg_owns.push(self.expr_owners(arena, a.value, sum, sc, st));
             any_esc |= ae;
             arg_escs.push(ae);

@@ -482,3 +482,14 @@ main() uses alloc:
  check(16)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
 ))
+
+for form, expr in [("record", "_=Trio{&x,7,&x}"), ("named", "put(b=&x,n=7,a=&x)")]:
+    CASES.append(Case(
+        f"alias_literal_between_pointers_{form}", "temporal", "check", "err:E132",
+        f"""struct Trio: a *uint, n uint, b *uint
+put(a *uint,n uint,b *uint): *a=*b+n
+f():
+ x=1
+ {expr}
+""", selfhost_strict=True,
+    ))

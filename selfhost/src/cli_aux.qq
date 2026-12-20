@@ -2,7 +2,7 @@
 
 import pool.*
 
-qq_version() str: "0.7.0"
+qq_version() str: "0.7.1"
 
 /// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
 tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
@@ -294,6 +294,14 @@ cmd_sigs(st,n uint,no_deps bool) int uses io alloc mem:
 
  0
 
+query_error(query, msg str, json bool) int uses io alloc:
+ if json:
+  use b = str.buf_with_cap(query.len + msg.len + 40)
+  b.push("{\"ok\":false,\"err\":"); sigs.push_jstr(&b, msg)
+  b.push(",\"query\":"); sigs.push_jstr(&b, query); b.push("}\n"); io.print(b.as_str())
+ else { io.eprint(msg); io.eprint(": "); io.eprintln(query) }
+ 1
+
 cmd_sym(st, n uint) int uses io alloc mem:
  dense = false; as_json = false; query = ""
  use files=vec.new<str>()
@@ -311,10 +319,7 @@ cmd_sym(st, n uint) int uses io alloc mem:
  if !lok: return 1
  use body = sym.find_sym(&ctx,query,dense,as_json)
  out = body.as_str()
- if out.len == 0:
-  if as_json { use sb=str.buf_with_cap(query.len+48); sb.push("{\"ok\":false,\"err\":\"not found\",\"query\":"); sigs.push_jstr(&sb, query); sb.push("}\n"); io.print(sb.as_str()) }
-  else { io.eprint("not found: "); io.eprintln(query) }
-  return 1
+ if out.len == 0: return query_error(query, "not found", as_json)
  io.print(out)
  0
 

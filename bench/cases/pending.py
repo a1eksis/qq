@@ -1,0 +1,147 @@
+"""An earlier operand owns its result until the enclosing call or literal succeeds."""
+from . import ALL_RT_INTERP_PROFILES, Case
+from .implicit import _check, _run
+
+_GATE = """gate(ok bool) uint!bad uses mem { record(3); ok else bad; 5 }
+relay<T>(x T) T: x
+fresh() Leaf: Leaf{1}
+maybe(ok bool) Leaf!bad { ok else bad; Leaf{1} }
+opt(ok bool) ?Leaf: if ok: Leaf{1} else: none
+send(x Leaf,n uint) uses mem: record(n)
+send2(a,b Leaf,n uint) uses mem: record(n)
+"""
+
+
+def _trials(label, rows, extra=""):
+    # Each trace covers failure then success. Count catches a close of zeroed storage.
+    fns, main = [_GATE, extra], ["main() uses mem:"]
+    for i, (body, trace) in enumerate(rows):
+        fns.append(f"trial{i}(ok bool)!bad uses mem:\n {body}\n")
+        main.extend((" trace=0; count=0", f" trial{i}(false) !bad: record(8)",
+                     f" trial{i}(true) !bad: record(8)",
+                     f" assert(trace=={trace}&&count=={len(str(trace))})"))
+    return _run("pending_" + label, "".join(fns) + "\n".join(main) + "\n")
+
+
+CASES = [
+    _trials("call", [
+        ("send(Leaf{1},gate(ok)?)", 318351),
+        ("send(fresh(),gate(ok)?)", 318351),
+        ("send(maybe(true)?,gate(ok)?)", 318351),
+        ("send(maybe(ok)?,gate(ok)?)", 8351),
+        ("send(relay(Leaf{1}),gate(ok)?)", 318351),
+        ("defer record(9)\n send(fresh(),gate(ok)?)", 31983519),
+    ]),
+    _trials("order", [
+        ("send2(Leaf{1},Leaf{2},gate(ok)?)", 32183521),
+        ("send2(b=Leaf{2},a=Leaf{1},n=gate(ok)?)", 31283521),
+        ("send(x=Leaf{1},n=gate(ok)?)", 318351),
+        ("send(n=gate(ok)?,x=Leaf{1})", 38351),
+    ]),
+    _trials("move", [
+        ("x=Leaf{1}\n send(x,gate(ok)?)", 318351),
+        ("x=Leaf{1}\n send(relay(x),gate(ok)?)", 318351),
+        ("x=Leaf{1}\n send(if ok: x else: Leaf{2},gate(ok)?)", 3218351),
+        ("x=Leaf{1}\n send(if ok: Leaf{2} else: x,gate(ok)?)", 3183521),
+        ("x=Leaf{9}\n send2(Leaf{1},x,gate(ok)?)", 31983591),
+    ]),
+    _trials("partial", [
+        ("x=Pair{Leaf{1},gate(ok)?}\n record(x.n)", 318351),
+        ("x=E.Pair(Leaf{1},gate(ok)?)\n record(5)", 318351),
+        ("x Leaf[2]=[Leaf{1},Leaf{gate(ok)?}]\n record(7)", 3183751),
+        ("x=Outer{Leaf{1},Pair{Leaf{2},gate(ok)?}}\n record(x.y.n)", 32183521),
+    ], """struct Pair: x Leaf, n uint
+struct Outer: x Leaf, y Pair
+enum E: Empty, Pair(Leaf,uint)
+"""),
+    _trials("aggregate", [
+        ("arr([Leaf{1},Leaf{2}],gate(ok)?)", 32183521),
+        ("tag(E.B(Leaf{1}),gate(ok)?)", 318351),
+        ("opt_send(opt(ok),gate(ok)?)", 38351),
+        ("opt_send(opt(true),gate(ok)?)", 318351),
+        ("nested(Inner{Leaf{1}},gate(ok)?)", 318351),
+        ("x=Outer{Inner{Leaf{1}},gate(ok)?}\n record(x.n)", 318351),
+    ], """struct Inner: x Leaf
+struct Outer: x Inner, n uint
+enum E: A, B(Leaf)
+arr(x Leaf[2],n uint) uses mem: record(n)
+tag(x E,n uint) uses mem: record(n)
+opt_send(x ?Leaf,n uint) uses mem: record(n)
+nested(x Inner,n uint) uses mem: record(n)
+"""),
+    _trials("branch", [
+        ("send(if ok: Leaf{1} else: Leaf{2},gate(ok)?)", 328351),
+        ("send(match if ok: 1 else: 0 { 1: Leaf{1}, _: Leaf{2} },gate(ok)?)", 328351),
+        ("send(maybe(ok) !bad: Leaf{2},gate(ok)?)", 328351),
+        ("send(opt(ok) ?? Leaf{2},gate(ok)?)", 328351),
+        ("send(trust { Leaf{1} },gate(ok)?)", 318351),
+    ]),
+    _trials("exit", [
+        ("send(Leaf{1},if ok: 5 else: return)", 151),
+        ("send(Leaf{1},if ok: 5 else: fail bad)", 1851),
+        ("send(Leaf{1},if ok { 5 } else { a=Leaf{2}; defer record(3); return })", 32151),
+        ("send(Leaf{1},gate(ok) !bad: return)", 31351),
+        ("send(Leaf{1},gate(ok) !bad: 4)", 341351),
+        ("send(Leaf{1},trust { for i..3: if i==1: break\n  gate(ok)? })", 318351),
+    ]),
+    _trials("dispatch", [
+        ("forward(Leaf{1},gate(true)?,ok)?", 3518351),
+        ("send(Leaf{1},other(Leaf{2},gate(ok)?)?)", 32183251),
+        ("send(Leaf{1},early(Leaf{2},ok)?)", 218251),
+    ], """forward(x Leaf,n uint,ok bool)!bad uses mem { record(n); ok else bad }
+other(x Leaf,n uint) uint!bad uses mem: n
+early(x Leaf,ok bool) uint!bad uses mem { ok else bad; 5 }
+"""),
+    _run("pending_opt", """gate(ok bool) ?uint uses mem { record(3); if ok: 5 else: none }
+send(x Leaf,n uint) uses mem: record(n)
+f(ok bool) ?uint uses mem:
+ send(Leaf{1},gate(ok)?)
+ 6
+main() uses mem:
+ assert((f(false) ?? 8)==8&&trace==31)
+ assert((f(true) ?? 8)==6&&trace==31351&&count==5)
+"""),
+    _run("pending_loop", """send(x Leaf,n uint) uses mem: record(n)
+f() uses mem:
+ for i..5:
+  send(Leaf{1},if i==0: continue elif i==2: break else: 5)
+main() uses mem:
+ f()
+ assert(trace==1511&&count==4)
+"""),
+    _check("pending_no_exit", """id(x uint) uint: x
+keep(x Leaf,n uint) Leaf: x
+a() Leaf: keep(Leaf{1},id(4))
+b(ok bool) Leaf: keep(Leaf{1},if ok: 4 else: 5)
+c() Leaf: keep(Leaf{1},trust { for i..3 { if i==1: break }; 5 })
+d() Leaf: keep(Leaf{1},trust { x=1; x+1 })
+""", "pass"),
+    _check("pending_effect", """gate(ok bool) uint!bad { ok else bad; 4 }
+relay(x Leaf,n uint) Leaf: x
+f(ok bool) Leaf!bad: relay(Leaf{1},gate(ok)?)
+""", "err:E105"),
+    _check("pending_field_effect", """struct Pair: x Leaf, n uint
+gate(ok bool) uint!bad { ok else bad; 5 }
+f(ok bool) Pair!bad: Pair{Leaf{1},gate(ok)?}
+""", "err:E105"),
+    Case("m3b_pending_buffer", "temporal", "run", "pass", """import std/str
+mut trace=0
+struct Blob: b str.Buf
+Blob.close() uses alloc mem:
+ assert(b.as_str()=="abcdabcd")
+ b.close()
+ trace=trace*10+1
+make_buffer() Blob uses alloc: Blob{str.repeat("abcd",2)}
+read_header(ok bool) uint!bad { ok else bad; 8 }
+send(body Blob,n uint) uses alloc mem:
+ assert(body.b.len==n)
+ trace=trace*10+2
+f(ok bool)!bad uses alloc mem:
+ send(make_buffer(),read_header(ok)?)
+main() uses alloc mem:
+ f(false) !bad: trace=trace*10+3
+ assert(trace==13)
+ f(true) !bad: assert(false)
+ assert(trace==1321)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+]

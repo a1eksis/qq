@@ -179,7 +179,7 @@ parse_str(s str,max_entries uint,max_total uint) Archive!badtar|unsafe|limit use
  names=if est>0: str.buf_with_cap(est*24) else: str.buf_new()
  entries=if est>0: vec.with_cap<Entry>(est) else: vec.new<Entry>()
  rc=trust { _parse_into(s,max_entries,max_total,&names,&entries) }
- rc==_OK else { names.close(); entries.close(); if rc==_EUNSAFE: fail unsafe; if rc==_ELIMIT: fail limit; fail badtar }
+ rc==_OK else { if rc==_EUNSAFE: fail unsafe; if rc==_ELIMIT: fail limit; fail badtar }
  Archive{=names entries data=s}
 
 /// Parses a POSIX ustar tar archive from byte slice `data` (borrowed zero-copy).
@@ -270,7 +270,7 @@ Writer.finish() str.Buf uses alloc:
 Writer.close() uses alloc: buf.close()
 
 _tar_err(s str,me uint,mt uint) uint:
- use a=parse_str(s,me,mt) !badtar: return _EBAD !unsafe: return _EUNSAFE !limit: return _ELIMIT
+ a=parse_str(s,me,mt) !badtar: return _EBAD !unsafe: return _EUNSAFE !limit: return _ELIMIT
  _OK
 
 _rechk(b *str.Buf):
@@ -281,58 +281,58 @@ _raw_tar(b *str.Buf,name str,prefix str,tf byte,mode uint,body str) uses alloc:
  _emit_ustar(b,name,prefix,false,tf,mode,body)
 
 _build_sample_tar() str.Buf!badtar uses alloc:
- use w=writer_new()
+ w=writer_new()
  w.add_file("empty.txt","")?
- use b512=str.repeat("X",512)
+ b512=str.repeat("X",512)
  w.add_file("exact512.bin",b512.as_str())?
  w.finish()
 
 test "tar USTAR byte sums for full name and prefix fields":
- use dir=str.repeat("é",49); dir.push("x")
- use full=str.repeat("p",155); full.push(f"/{dir.as_str()}y")
- use body=str.repeat("x",513)
- use w=writer_new()
+ dir=str.repeat("é",49); dir.push("x")
+ full=str.repeat("p",155); full.push(f"/{dir.as_str()}y")
+ body=str.repeat("x",513)
+ w=writer_new()
  w.add_dir(dir.as_str(),0o700)?
  w.add_file(full.as_str(),body.as_str(),0o640)?
- use raw=w.finish()
+ raw=w.finish()
  // Reference octal checksums from Python tarfile.USTAR_FORMAT with mtime=0.
  assert(raw.len==3072&&raw[148..154] as str=="051056"&&raw[660..666] as str=="113110")
- use a=parse_str(raw.as_str(),2,513)?
+ a=parse_str(raw.as_str(),2,513)?
  assert(a.entry_name(0)==dir.as_str()&&a.entry_name(1)==full.as_str()&&a.entry_data(1)==body.as_str())
 
 test "tar Writer, ustar prefix splitting, and roundtrip":
- // Returning finish() from a function with `use w = writer_new()` must transfer ownership cleanly.
- use s0=_build_sample_tar()?
- use as0=parse_str(s0.as_str(),8,1024)?
+ // Returning finish() from a function with automatic writer cleanup must transfer ownership cleanly.
+ s0=_build_sample_tar()?
+ as0=parse_str(s0.as_str(),8,1024)?
  assert(as0.len()==2&&as0.entry_name(0)=="empty.txt"&&as0.entry_data(0)==""&&as0.entry_name(1)=="exact512.bin"&&as0.entry_data(1).len==512)
  // Empty writer produces valid 1024-byte zero EOF archive.
- use w0=writer_new(); use e0=w0.finish()
+ w0=writer_new(); e0=w0.finish()
  assert(e0.len==1024)
- use ae=parse_str(e0.as_str(),8,64)?; assert(ae.len()==0)
+ ae=parse_str(e0.as_str(),8,64)?; assert(ae.len()==0)
  // Default & custom modes, checksum format, files & dirs.
- use w1=writer_new()
+ w1=writer_new()
  w1.add_file("a/b/c.txt","xyz")?
  assert(w1.buf[148..154] as str=="007362"&&w1.buf[155]==' ')
  w1.add_dir("pkg")?
  w1.add_file("pkg/hi.txt","hello tar",0o600)?
  // Long USTAR path (>100B, split into prefix + name, up to exact 155+1+100=256B).
- use lp=str.repeat("seg123456/",15); lp.push("12345/"); use nm100=str.repeat("f",96); nm100.push(".txt")
+ lp=str.repeat("seg123456/",15); lp.push("12345/"); nm100=str.repeat("f",96); nm100.push(".txt")
  lp.push(nm100.as_str())
  assert(lp.len==256)
  w1.add_file(lp.as_str(),"long-ok")?
- use lp257=str.buf_new(); lp257.push(f"{lp.as_str()}x")
- use ld=str.repeat("dir123456/",12); ld.push("sub")
+ lp257=str.buf_new(); lp257.push(f"{lp.as_str()}x")
+ ld=str.repeat("dir123456/",12); ld.push("sub")
  w1.add_dir(ld.as_str(),0o700)?
- use t1=w1.finish()
- use a1=parse(t1[..],16,1024)?
+ t1=w1.finish()
+ a1=parse(t1[..],16,1024)?
  assert(a1.len()==5&&entry_name(&a1,0)=="a/b/c.txt"&&entry_data(&a1,0)=="xyz"&&a1.entries[0].mode==0o644)
  assert(a1.entry_name(1)=="pkg"&&a1.entries[1].is_dir&&a1.entries[1].mode==0o755)
  assert(a1.entry_name(2)=="pkg/hi.txt"&&a1.entry_data(2)=="hello tar"&&a1.entries[2].mode==0o600)
  assert(a1.entry_name(3)==lp.as_str()&&a1.entry_data(3)=="long-ok")
  assert(a1.entry_name(4)==ld.as_str()&&a1.entries[4].is_dir&&a1.entries[4].mode==0o700)
  // Writer rejects unsafe paths, trailing slash on file, >256B or unsplittable >100B name, bad mode.
- use wb=writer_new()
- use uns=str.repeat("a",101)
+ wb=writer_new()
+ uns=str.repeat("a",101)
  bad=0
  wb.add_file("../evil","x") !badtar: bad++
  wb.add_file("/abs","x") !badtar: bad++
@@ -348,14 +348,14 @@ test "tar Writer, ustar prefix splitting, and roundtrip":
  assert(wb.buf[99]=='/'&&wb.buf[345..500] as str==lp.as_str()[..155])
 
 test "tar USTAR prefix-only directory":
- use dir=str.repeat("d",100)
- use full=str.repeat("p",54); full.push(f"/{dir.as_str()}")
- use w=writer_new()
+ dir=str.repeat("d",100)
+ full=str.repeat("p",54); full.push(f"/{dir.as_str()}")
+ w=writer_new()
  w.add_dir(dir.as_str())?
  w.add_dir(full.as_str())?
- use raw=w.finish()
+ raw=w.finish()
  assert(raw[0]==0&&raw[512]==0&&raw[857..1012] as str==full.as_str())
- use a=parse_str(raw.as_str(),2,0)?
+ a=parse_str(raw.as_str(),2,0)?
  assert(a.len()==2&&a.entries[0].is_dir&&a.entry_name(0)==dir.as_str()&&a.entry_name(1)==full.as_str())
 
 test "tar path safety, pax, gnu rejection, and malformed headers":
@@ -365,20 +365,20 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  assert(!is_safe_rel_path("/etc/passwd")&&!is_safe_rel_path("\\a")&&!is_safe_rel_path("a\\b")&&!is_safe_rel_path("C:a")&&!is_safe_rel_path("a//b"))
  nul byte[3] = ['a',0,'b']; assert(!is_safe_rel_path(nul[..] as str))
  // PAX metadata skip + PAX path override + ustar prefix + v7 typeflag 0.
- use t1=str.buf_new()
+ t1=str.buf_new()
  _raw_tar(&t1,"pkg/","",'5',0o755,""); _raw_tar(&t1,"./pkg/hi.txt","",'0',0o644,"hello tar")
  _raw_tar(&t1,"././@PaxHeader","",'x',0,"29 SCHILY.xattr.user.foo=bar\n")
  _raw_tar(&t1,"mod.qq","pkg/sub",'0',0o600,"ok"); _raw_tar(&t1,"old.txt","",0,0o644,"v7")
  _raw_tar(&t1,"pax","",'x',0,"21 path=pax/deep.txt\n")
  _raw_tar(&t1,"trunc.txt","",'0',0o644,"px"); _push_zeros(&t1,1024)
- use a1=parse_str(t1.as_str(),16,1024)?
+ a1=parse_str(t1.as_str(),16,1024)?
  assert(a1.len()==5&&a1.entry_name(0)=="pkg"&&a1.entry_name(1)=="pkg/hi.txt")
  assert(a1.entry_name(2)=="pkg/sub/mod.qq"&&a1.entry_name(3)=="old.txt"&&a1.entry_name(4)=="pax/deep.txt"&&a1.entry_data(4)=="px")
  assert(_tar_err(t1.as_str(),3,1024)==_ELIMIT&&_tar_err(t1.as_str(),16,12)==_ELIMIT)
  assert(_tar_err(t1.as_str()[..511],16,1024)==_EBAD&&_tar_err(t1.as_str()[..1024],16,1024)==_EBAD)
  t1[10]=t1[10]^1; assert(_tar_err(t1.as_str(),16,1024)==_EBAD)
  // Reject symlink, hardlink, GNU longname 'L', traversal, non-zero dir, PAX linkpath/size/traversal.
- use b0=str.buf_new(); _raw_tar(&b0,"l","",'2',0o777,""); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0=str.buf_new(); _raw_tar(&b0,"l","",'2',0o777,""); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"h","",'1',0o644,""); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"././@LongLink","",'L',0,"a/b.txt"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"../evil","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
@@ -392,12 +392,12 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"005 a=\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  b0.clear(); _raw_tar(&b0,"","dir",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  b0.clear(); _raw_tar(&b0,"","dir",'5',0o755,""); _push_zeros(&b0,1024)
- use apd=parse_str(b0.as_str(),8,64)?; assert(apd.len()==1&&apd.entry_name(0)=="dir"&&apd.entries[0].is_dir)
+ apd=parse_str(b0.as_str(),8,64)?; assert(apd.len()==1&&apd.entry_name(0)=="dir"&&apd.entries[0].is_dir)
  // Dangling PAX path before EOF must fail; GNU "ustar  \0" must not misread offset 345 as prefix.
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"14 path=a.txt\n"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  b0.clear(); _raw_tar(&b0,"gnu.txt","ignored",'0',0o644,"ok"); _push_zeros(&b0,1024)
  b0[262]=' '; b0[263]=' '; b0[264]=0; _rechk(&b0)
- use ag=parse_str(b0.as_str(),8,64)?; assert(ag.len()==1&&ag.entry_name(0)=="gnu.txt"&&ag.entry_data(0)=="ok")
+ ag=parse_str(b0.as_str(),8,64)?; assert(ag.len()==1&&ag.entry_name(0)=="gnu.txt"&&ag.entry_data(0)=="ok")
  // Negative/invalid octal & size > remaining buffer (with recomputed valid checksum!).
  b0.clear(); _raw_tar(&b0,"f.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
  b0[124]='-'; _rechk(&b0) // negative size
@@ -405,13 +405,13 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  for i in 124..135 { b0[i]='7' }; b0[135]=0; _rechk(&b0) // huge octal size > remaining buffer
  assert(_tar_err(b0.as_str(),8,1024)==_EBAD)
  // Strict >=1024 length & two zero EOF blocks required; PAX 'x'/'g' size counts toward max_total.
- use z512=str.buf_new(); _push_zeros(&z512,512)
+ z512=str.buf_new(); _push_zeros(&z512,512)
  assert(_tar_err("",8,64)==_EBAD&&_tar_err(z512.as_str(),8,64)==_EBAD)
- use tnoeof=str.buf_new(); _raw_tar(&tnoeof,"a.txt","",'0',0o644,"hi")
+ tnoeof=str.buf_new(); _raw_tar(&tnoeof,"a.txt","",'0',0o644,"hi")
  assert(_tar_err(tnoeof.as_str(),8,64)==_EBAD)
  tnoeof.push(z512.as_str()); assert(_tar_err(tnoeof.as_str(),8,64)==_EBAD)
- tnoeof.push(z512.as_str()); use aok=parse_str(tnoeof.as_str(),8,64)?; assert(aok.len()==1)
- use tpax=str.buf_new()
+ tnoeof.push(z512.as_str()); aok=parse_str(tnoeof.as_str(),8,64)?; assert(aok.len()==1)
+ tpax=str.buf_new()
  _raw_tar(&tpax,"pax","",'x',0,"30 comment=123456789012345678\n")
  _raw_tar(&tpax,"gpax","",'g',0,"10 a=bcde\n")
  _raw_tar(&tpax,"f.txt","",'0',0o644,"ok"); _push_zeros(&tpax,1024)

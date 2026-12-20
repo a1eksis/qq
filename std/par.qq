@@ -107,7 +107,7 @@ Locked<T>.lock() LockGuard<T> uses sync:
 Locked<T>.get() T uses sync { mu.lock(); out=val; mu.unlock(); out }
 _exchange<T>(slot *T,v T) T: trust { t=load(slot); *slot=v; t }
 Locked<T>.set(v T) uses sync:
- if T.has_close { old=swap(v); drop_val(&old) }
+ if T.has_close { old=swap(v) }
  else { mu.lock(); val=v; mu.unlock() }
 Locked<T>.swap(v T) T uses sync { mu.lock(); old=_exchange(&val,v); mu.unlock(); old }
 Locked<T>.close() uses alloc sync { if T.has_close: drop_val(&val); mu.close() }
@@ -143,7 +143,7 @@ Shared<T>.take_last() ?T uses alloc sync:
  none
 
 Shared<T>.close() uses alloc sync:
- if last=take_last(): if T.has_close: drop_val(&last)
+ if _last=take_last() {}
 
 // --- Fused `Arc<Mutex<T>>` (`SharedLock<T>`, single allocation) ---
 
@@ -171,9 +171,7 @@ SharedLock<T>.get() T uses sync panic:
 
 SharedLock<T>.set(v T) uses sync panic:
  assert((p as uint)!=0)
- if T.has_close:
-  p.mu.lock(); old=_exchange(&p.val,v); p.mu.unlock()
-  drop_val(&old)
+ if T.has_close { p.mu.lock(); old=_exchange(&p.val,v); p.mu.unlock() }
  else { p.mu.lock(); p.val=v; p.mu.unlock() }
 
 SharedLock<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: p.rc.load()
@@ -187,7 +185,7 @@ SharedLock<T>.take_last() ?T uses alloc sync:
  none
 
 SharedLock<T>.close() uses alloc sync:
- if last=take_last(): if T.has_close: drop_val(&last)
+ if _last=take_last() {}
 
 // --- Ref-counted Cross-Thread OneShot Promise/Future (`OneShot<T>`) ---
 
@@ -209,7 +207,6 @@ OneShot<T>.send(v T) bool uses sync panic:
  p.mu.lock()
  if p.state==0 { p.val=v; p.state=1; p.cv.broadcast(); p.mu.unlock(); return true }
  p.mu.unlock()
- drop_val(&v)
  false
 
 OneShot<T>.cancel() uses sync panic:
@@ -339,34 +336,32 @@ struct SumCtx: scale uint
 struct RpcReq: x uint, reply OneShot<uint>
 
 _inc_lock(a AddArg) uses alloc sync panic:
- for _..a.n { use g=a.lk.lock(); g.set(g.get()+1) }
- drop_val(&a)
+ for _..a.n { g=a.lk.lock(); g.set(g.get()+1) }
 _rpc_srv(r RpcReq) uses alloc sync panic:
  _=r.reply.send(r.x*3+1)
- drop_val(&r)
 
 test "par go, Scope, Locked, Shared, SharedLock, OneShot, map, reduce, join2":
- use f=go(|x| x*x, 12)?
+ f=go(|x| x*x, 12)?
  assert(f.join()==144)
- use sl=shared_lock<uint>(0)
+ sl=shared_lock<uint>(0)
  if true:
-  use sc=scope()
+  sc=scope()
   for _..2: sc.go(_inc_lock, AddArg{lk=sl.clone() n=250})?
   sc.wait(); sc.wait(); assert(sl.get()==500&&sl.strong_count()==1)
   for _..2: sc.go(_inc_lock, AddArg{lk=sl.clone() n=250})?
  assert(sl.get()==1000&&sl.strong_count()==1)
- use lk=locked<uint>(10)
- if true { use g=lk.lock(); g.set(g.get()+32) }
+ lk=locked<uint>(10)
+ if true { g=lk.lock(); g.set(g.get()+32) }
  assert(lk.get()==42&&lk.swap(99)==42&&lk.get()==99)
  v=vec.new<uint>(); v.push(7); v.push(13)
- use sh=shared(v)
- use sh2=sh.clone()
+ sh=shared(v)
+ sh2=sh.clone()
  assert(sh.strong_count()==2&&sh2.as_ref().get(0)==7&&sh.as_ref().get(1)==13)
- use os=oneshot<uint>()
- use rt=go_void(_rpc_srv, RpcReq{x=14 reply=os.clone()})?
+ os=oneshot<uint>()
+ rt=go_void(_rpc_srv, RpcReq{x=14 reply=os.clone()})?
  assert((os.recv() ?? 0)==43)
  _=rt.join()
- use p=sync.pool_new(4)?
+ p=sync.pool_new(4)?
  src uint[16]; dst uint[16]
  for i..16: src[i]=i+1
  map(p, src[..], dst[..], |x| x*x)
@@ -382,31 +377,31 @@ _pfib(a FibArg) uint uses alloc sync:
  p=trust { a.p_raw as *sync.Pool }
  x, y=join(p, _pfib, FibArg{p_raw=a.p_raw n=a.n-1}, _pfib, FibArg{p_raw=a.p_raw n=a.n-2})
  x+y
-_drop_os(os OneShot<uint>) uses alloc io sync { sleep_ns(2_000_000); os.close() }
-_drop_os_now(os OneShot<uint>) uses alloc sync { os.close() }
+_drop_os(os OneShot<uint>) uses alloc io sync { sleep_ns(2_000_000) }
+_drop_os_now(os OneShot<uint>) uses alloc sync {}
 
 test "par recursive join2 deadlock-free, OneShot close wakeup, chunk overflow":
  // Nested recursive join2 saturating 1-thread and 2-thread pools completes without deadlock.
- use p1=sync.pool_new(1)?
+ p1=sync.pool_new(1)?
  assert(_pfib(FibArg{p_raw=p1 as uint n=12})==144)
  p1.wait()
- use p2=sync.pool_new(2)?
+ p2=sync.pool_new(2)?
  assert(_pfib(FibArg{p_raw=p2 as uint n=12})==144)
  p2.wait()
  // OneShot.close() without send wakes blocked recv() and returns none.
- use os1=oneshot<uint>()
- use t1=go_void(_drop_os, os1.clone())?
+ os1=oneshot<uint>()
+ t1=go_void(_drop_os, os1.clone())?
  if _=os1.recv(): assert(false)
  _=t1.join()
  // Sender closes before recv() returns none immediately, and sole owner can still re-clone & send.
- use os2=oneshot<uint>()
- use t2=go_void(_drop_os_now, os2.clone())?
+ os2=oneshot<uint>()
+ t2=go_void(_drop_os_now, os2.clone())?
  _=t2.join()
  if _=os2.recv(): assert(false)
- if true { use tx_r=os2.clone(); assert(tx_r.send(88)) }; assert((os2.recv() ?? 0)==88)
+ if true { tx_r=os2.clone(); assert(tx_r.send(88)) }; assert((os2.recv() ?? 0)==88)
  // 3-handle OneShot: dropping 1 of 2 senders does NOT cancel remaining sender.
- use os3=oneshot<uint>()
- if true { tx_a=os3.clone(); use tx_b=os3.clone(); tx_a.close(); assert(tx_b.send(77)) }
+ os3=oneshot<uint>()
+ if true { tx_a=os3.clone(); tx_b=os3.clone(); tx_a.close(); assert(tx_b.send(77)) }
  assert((os3.recv() ?? 0)==77)
  // Overflow-free chunk split for huge n (1<<62 + 17 and u64::MAX).
  big=(1<<62)+17
@@ -426,53 +421,53 @@ test "par recursive join2 deadlock-free, OneShot close wakeup, chunk overflow":
  tot_big=reduce(p2, 1<<62, SumCtx{scale=1}, |lo, hi, _c| hi-lo, |a, b| a+b, 0)
  assert(tot_big==(1<<62))
 
-_release_share(v Shared<uint>) uses alloc sync: v.close()
+_release_share(v Shared<uint>) uses alloc sync {}
 _echo_share(v Shared<uint>) Shared<uint>: v
 
 test "par closes discarded owners exactly once":
- use s=shared(9)
- use a=shared(1)
- use b=shared(2)
- use c=shared(3)
+ s=shared(9)
+ a=shared(1)
+ b=shared(2)
+ c=shared(3)
  if true:
-  use l=locked(s.clone())
+  l=locked(s.clone())
   l.set(a.clone())
   assert(s.strong_count()==1&&a.strong_count()==2)
-  if true { use _old=l.swap(b.clone()); assert(a.strong_count()==2&&b.strong_count()==2) }
-  use g=l.lock()
+  if true { _old=l.swap(b.clone()); assert(a.strong_count()==2&&b.strong_count()==2) }
+  g=l.lock()
   g.set(c.clone())
   assert(b.strong_count()==1&&c.strong_count()==2)
  assert(a.strong_count()==1&&c.strong_count()==1)
  if true:
-  use sh=shared_lock(s.clone())
+  sh=shared_lock(s.clone())
   sh.set(a.clone())
   assert(s.strong_count()==1&&a.strong_count()==2)
  assert(a.strong_count()==1)
  if true:
-  use os=oneshot<Shared<uint>>()
+  os=oneshot<Shared<uint>>()
   assert(os.send(s.clone()))
   assert(!os.send(a.clone())&&a.strong_count()==1)
  assert(s.strong_count()==1)
  if true:
-  use os=oneshot<Shared<uint>>()
+  os=oneshot<Shared<uint>>()
   if _=os.try_recv(): assert(false)
   os.cancel()
   if _=os.recv(): assert(false)
   assert(!os.send(s.clone())&&s.strong_count()==1)
- if true { use _f=go(_echo_share,s.clone())? }
+ if true { _f=go(_echo_share,s.clone())? }
  assert(s.strong_count()==1)
- use p=sync.pool_new(1)?
+ p=sync.pool_new(1)?
  assert(pool_submit(p,_release_share,s.clone()))
  p.wait()
  assert(s.strong_count()==1)
  // join transfers owning args cleanly across submit, steal, and submit-fail paths.
- if true { use _j=join(p, _echo_share, s.clone(), _echo_share, a.clone()) }
- use gate=oneshot<uint>()
- assert(pool_submit(p, |g OneShot<uint>| { _=g.recv(); g.close() }, gate.clone()))
- if true { use _w=join(p, _echo_share, s.clone(), _echo_share, a.clone()) }
+ if true { _j=join(p, _echo_share, s.clone(), _echo_share, a.clone()) }
+ gate=oneshot<uint>()
+ assert(pool_submit(p, |g OneShot<uint>| { _=g.recv() }, gate.clone()))
+ if true { _w=join(p, _echo_share, s.clone(), _echo_share, a.clone()) }
  gate.cancel()
  p.wait(); assert(s.strong_count()==1&&a.strong_count()==1)
  p.jobs.shutdown()
  assert(!pool_submit(p,_release_share,s.clone())&&s.strong_count()==1)
- if true { use _k=join(p, _echo_share, s.clone(), _echo_share, a.clone()) }
+ if true { _k=join(p, _echo_share, s.clone(), _echo_share, a.clone()) }
  assert(s.strong_count()==1&&a.strong_count()==1)

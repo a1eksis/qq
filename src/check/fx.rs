@@ -103,9 +103,8 @@ pub(super) struct FnCtx {
     pub module: usize,
     pub recv: Option<StructId>,
     pub recv_enum: Option<EnumId>,
-    pub scopes: Vec<(String, TyId)>,
+    pub scopes: super::locals::Locals,
     pub captures: Vec<(String, TyId, bool)>,
-    pub scope_marks: Vec<usize>,
     pub withs: Vec<(String, StructId)>,
     pub type_subst: FxMap<String, TyId>,
     pub used_effects: Effects,
@@ -133,27 +132,14 @@ impl FnCtx {
         (self.fn_id, self.module, self.recv, self.recv_enum, self.report) = (fn_id, module, recv, None, report);
         self.value_return = false;
         self.discard_tail = false;
-        self.scopes.clear(); self.captures.clear(); self.scope_marks.clear(); self.withs.clear();
+        self.scopes.clear(); self.captures.clear(); self.withs.clear();
         if !self.type_subst.is_empty() { self.type_subst.clear(); }
         (self.used_effects, self.drop_effects) = (Effects::EMPTY, Effects::EMPTY);
         if !self.raised_errs.is_empty() { self.raised_errs.clear(); }
         (self.inferred_ret, self.inferred_ret_ca, self.loop_depth, self.in_defer, self.in_trust, self.has_arena_trust, self.declares_mem, self.in_inf_ret_tail, self.called_extern, self.trust_blocks) = (None, false, 0, false, false, false, false, false, false, 0);
     }
 
-    #[inline] pub fn push_scope(&mut self) { self.scope_marks.push(self.scopes.len()); }
-    #[inline] pub fn pop_scope(&mut self) { if let Some(m) = self.scope_marks.pop() { self.scopes.truncate(m); } }
-    #[inline] pub fn lookup(&self, name: &str) -> Option<TyId> { self.scopes.iter().rev().find_map(|(n, t)| (n == name).then_some(*t)) }
     #[inline] pub fn lookup_capture(&self, name: &str) -> Option<(usize, TyId, bool)> { self.captures.iter().enumerate().find_map(|(i, (n, t, s))| (n == name).then_some((i, *t, *s))) }
-
-    #[inline]
-    pub fn define(&mut self, name: &str, ty: TyId) {
-        let start = self.scope_marks.last().copied().unwrap_or(0);
-        if let Some(slot) = self.scopes[start..].iter_mut().find(|(n, _)| n == name) {
-            slot.1 = ty;
-        } else {
-            self.scopes.push((name.to_string(), ty));
-        }
-    }
 }
 
 impl Checker<'_> {

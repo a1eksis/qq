@@ -288,6 +288,11 @@ impl Lowerer<'_> {
         };
         match pat {
             Pattern::Wild => self.jump(hit_bb),
+            Pattern::Bool(b) => match scalar {
+                Some((v, _, _)) if *b => self.branch(v, hit_bb, miss_bb),
+                Some((v, _, _)) => self.branch(v, miss_bb, hit_bb),
+                None => self.jump(miss_bb),
+            },
             Pattern::Int(v) => match scalar {
                 Some((sv, _, _)) => self.branch_eq_imm(sv, *v as u64, hit_bb, miss_bb),
                 None => self.jump(miss_bb),
@@ -380,8 +385,6 @@ impl Lowerer<'_> {
                     if let Some(v) = self.c.lookup_imported_const(self.module, p0) {
                         return Some(v);
                     }
-                    if p0 == "true" { return Some(1); }
-                    if p0 == "false" { return Some(0); }
                 }
                 self.c.types.enums.iter()
                     .filter(|e| e.module == self.module)

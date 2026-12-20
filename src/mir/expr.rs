@@ -89,11 +89,9 @@ impl Lowerer<'_> {
         let c = self.c;
         let ty = c.ty_of(id);
         let e = c.program.arena.get_expr(id).0;
+        let base = self.cleanups.len();
         let (val, err) = if let Expr::Call { callee, args, .. } = e {
-            let base = self.cleanups.len();
-            let result = self.lower_call(id, *callee, args, ty, catch_err);
-            self.cleanups.truncate(base); // Ownership passes before the caller handles any returned error.
-            result
+            self.lower_call(id, *callee, args, ty, catch_err)
         } else if let Some(res) = c.expr_res.get(&id) && let Some(val) = self.lower_expr_res(res, e, ty) {
             (val, None)
         } else if let Expr::Catch { inner, arms, propagate } = e {
@@ -125,7 +123,9 @@ impl Lowerer<'_> {
         } else {
             (self.lower_expr_val(e, ty, discard).unwrap_or(Val::Void), None)
         };
-        if !self.terminated { self.apply_owner_changes(id); }
+        // Transfer before handling a callee's own error.
+        if matches!(e, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_)) { self.cleanups.truncate(base); }
+        if !self.terminated { self.apply_owner_changes(id, val); }
         if !discard && !self.terminated && let Some(&vt_idx) = c.expr_iface_box.get(&id) && !c.types.is_opt(ty) {
             match val {
                 Val::Scalar(p) => return (self.box_iface(p, vt_idx), err),

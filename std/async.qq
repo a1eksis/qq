@@ -32,13 +32,13 @@ struct Waker: rx, tx net.TcpStream
 waker() Waker!net uses io net:
  nonce byte[16]
  trust { sys_random(nonce.ptr, 16) } == 0 else net
- use ln = net.listen("127.0.0.1", 0)?
+ ln = net.listen("127.0.0.1", 0)?
  port = ln.port()?
  tx = net.connect("127.0.0.1", port)?
- trust { tx.write_all(nonce.ptr, 16) !net { tx.close(); fail net } }
+ trust { tx.write_all(nonce.ptr, 16)? }
  got byte[16]
  for _..16:
-  c = ln.accept() !net { tx.close(); fail net }
+  c = ln.accept()?
   ok = true
   c.set_nonblock(true) !net: ok = false
   off = 0
@@ -51,10 +51,8 @@ waker() Waker!net uses io net:
    diff byte = 0
    for j..16: diff |= got[j] ^ nonce[j]
    if diff == 0:
-    tx.set_nonblock(true) !net { c.close(); tx.close(); fail net }
+    tx.set_nonblock(true)?
     return Waker{=tx rx=c}
-  c.close()
- tx.close()
  fail net
 
 Waker.fd() int: rx.fd
@@ -162,12 +160,12 @@ _wake_bg(raw uint) uses io mem sync:
  _ = c.w.wake()
 
 test "async Waker cross-thread wakeup and cancel":
- use w = waker()?
+ w = waker()?
  flag = sync.atomic(0)
  ctx = WakeCtx{w=&w flag=&flag}
- use rt = runtime()
+ rt = runtime()
  _ = rt.spawn(_wake_poll, (&ctx) as uint)
- use th = sync.spawn(_wake_bg, (&ctx) as uint)?
+ th = sync.spawn(_wake_bg, (&ctx) as uint)?
  rt.run()?
  _ = th.join()
  assert(ctx.hits == 1 && flag.load() == 1)
@@ -208,11 +206,11 @@ _timer_poll(raw uint) Step uses io mem:
 
 test "async multi-wake drain, self-cancel, cancel-after-DONE, invalid-fd":
  // Multi-round cross-thread wake/drain stress test (zero lost wakeups).
- use w = waker()?
+ w = waker()?
  mc = MultiCtx{w=&w sent=sync.atomic(0) seen=sync.atomic(0) target=200}
- use rt = runtime()
+ rt = runtime()
  _ = rt.spawn(_multi_poll, (&mc) as uint)
- use th = sync.spawn(_multi_bg, (&mc) as uint)?
+ th = sync.spawn(_multi_bg, (&mc) as uint)?
  rt.run()?
  _ = th.join()
  assert(mc.sent.load() == 200 && mc.seen.load() == 200)
@@ -236,6 +234,6 @@ test "async multi-wake drain, self-cancel, cancel-after-DONE, invalid-fd":
  assert(thits == 3 && rt.active_count() == 0)
  sat = wait_ns(0xffff_ffff_ffff_ffff)
  assert(sat.state == PENDING_TIMER && sat.wake_ns == 0xffff_ffff_ffff_ffff)
- use wc = Waker{rx=net.TcpStream{fd=-1} tx=net.TcpStream{fd=-1}}
+ wc = Waker{rx=net.TcpStream{fd=-1} tx=net.TcpStream{fd=-1}}
  assert(!wc.wake())
  wc.drain()

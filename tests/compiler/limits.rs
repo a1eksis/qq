@@ -381,3 +381,18 @@ main() uint:
     }
     assert_error(&format!("{defs}main(): _=read(empty)\n"), "E109");
 }
+
+#[test]
+fn wide_local_shadow_and_capture() {
+    let mut src = String::from("wide(flag bool) uint:\n");
+    for i in 0..132 { src.push_str(&format!(" x{i}={i}\n")); }
+    src.push_str(" total=0\n if flag:\n  x3 bool=true\n  if x3: total=x127\n");
+    src.push_str(" read Fn(uint) uint=|n| n+x3+x127\n");
+    for i in 0..132 { src.push_str(&format!(" total+=x{i}\n")); }
+    src.push_str(" read(total)\nmain() uint: wide(true)+wide(false)\n");
+    let (_, _, prog) = compile_src(&src).unwrap();
+    let out = qq::interp::run(&prog, prog.main_fn.unwrap());
+    assert_eq!(out.trapped, None);
+    assert_eq!(out.value, 132 * 131 + 2 * (3 + 127) + 127);
+    assert_error(&src.replace(" read(total)", " if flag: hidden=1\n hidden"), "E108");
+}

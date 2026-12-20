@@ -4,16 +4,7 @@
 
 import a64_gen.*; import a64_asm.*; import a64_reg.*; import ast.*
 
-can_retarget_x0(w uint) bool:
- if (w & 0x3f800000) == 0x11000000 || (w & 0x3f200000) == 0x0b000000 || (w & 0x3fe00000) == 0x0b200000: return true
- if (w & 0x1f800000) == 0x12000000 && (w & 0x60000000) != 0x60000000: return true
- if (w & 0x1f000000) == 0x0a000000 && (w & 0x60000000) != 0x60000000: return true
- if (w & 0x1f800000) == 0x12800000 && (w & 0x60000000) != 0x60000000: return true
- if (w & 0x1f800000) == 0x13000000 && (w & 0x60000000) != 0x20000000: return true
- if (w & 0x5fa00000) == 0x13800000 || (w & 0x7fe04000) == 0x1ac00000 || (w & 0x7fe00000) == 0x5ac00000: return true
- if (w & 0x7f000000) == 0x1b000000 || (w & 0x7fe00800) == 0x1a800000: return true
- if (w & 0x3fc00000) == 0x39400000 || (w & 0x3fe00c00) == 0x38600800 || (w & 0x3fe00c00) == 0x38400000: return true
- (w & 0x7fbffc00) == 0x1e260000 || (w & 0xffbefc00) == 0x9e380000 || (w & 0xfffffc00) == 0x0e013c00
+can_retarget_x0(w uint) bool: peep_can_retarget(w)
 
 /// Patches the last instruction emitted since `p0` from `Rd = X0` to `Rd = rd` when sound.
 retarget_x0(a *Asm, rd, p0 uint) bool uses mem:
@@ -457,15 +448,17 @@ color_fn(g *AGen, self_s, self_e, self_wt uint, has_self, self_nopin, has_sret, 
    for k..10 { r = 19 + k; if (used_r & ((1 as uint) << r)) == 0 { got = r; break } }
   if best < n: g.loc_reg[best] = got else: g.self_reg = got
   if got != 255 { g.scr.push(best); _mark_reg(g, got) }
- if has_sret && is_lf:
-  used_all = 0 as uint
-  for pi in pb..g.scr.len { j = g.scr[pi]; jr = if j < n: g.loc_reg[j] else: g.self_reg; used_all |= (1 as uint) << jr }
-  got = 0
-  for k..6 { r = 3 + k; if (used_all & ((1 as uint) << r)) == 0 { got = r; break } }
-  if got == 0 && (used_all & 4) == 0: got = 2
-  if got == 0 && !keep_esp5:
-   for k..3 { r = 13 - k; if (used_all & ((1 as uint) << r)) == 0 { got = r; break } }
-  if got != 0 { g.sret_reg = got; _mark_reg(g, got) }
+ if has_sret:
+  if is_lf:
+   used_all = 0 as uint
+   for pi in pb..g.scr.len { j = g.scr[pi]; jr = if j < n: g.loc_reg[j] else: g.self_reg; used_all |= (1 as uint) << jr }
+   got = 0
+   for k..6 { r = 3 + k; if (used_all & ((1 as uint) << r)) == 0 { got = r; break } }
+   if got == 0 && (used_all & 4) == 0: got = 2
+   if got == 0 && !keep_esp5:
+    for k..3 { r = 13 - k; if (used_all & ((1 as uint) << r)) == 0 { got = r; break } }
+   if got != 0 { g.sret_reg = got; _mark_reg(g, got) }
+  elif (g.n_saved & 1) == 1 && g.n_saved < 10 { g.sret_reg = 19 + g.n_saved; g.n_saved++ }
  g.scr.len = cb
  for i..n { if g.loc_reg[i] == 255: g.loc_reg[i] = 0 }
  if g.self_reg == 255: g.self_reg = 0

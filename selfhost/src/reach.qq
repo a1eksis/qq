@@ -11,7 +11,8 @@ Reach.close() uses alloc:
  glob_live.close()
  ca_live.close()
 
-struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>
+// Impact assigns globals IDs after the functions. Tree shaking follows their initializers directly.
+struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, split_globals bool
 
 _is_std(ctx *Ctx, mi uint) bool:
  if mi >= ctx.mods.len: return false
@@ -22,10 +23,12 @@ _mark_fn(w *Walk, fid uint):
  if fid < w.fn_live.len && !w.fn_live[fid] { w.fn_live[fid] = true; w.wl.push(fid) }
 
 _mark_glob(w *Walk, gi uint):
+ if w.split_globals { _mark_fn(w, w.sm.fns.len + gi); return }
  if gi < w.glob_live.len && !w.glob_live[gi]:
   w.glob_live[gi] = true
-  gv = w.sm.globals[gi].val
-  if gv != NO: _walk_e(w, gv)
+  walk_global(w, gi)
+
+walk_global(w *Walk, gi uint) uses alloc: _walk_e(w, w.sm.globals[gi].val)
 
 /// Conservatively true if `id` may execute a call or branch with side effects.
 _has_call(ctx *Ctx, id uint) bool:
@@ -122,11 +125,15 @@ _run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>) uses alloc:
  for gi..ng { gv = sm.globals[gi].val; if gv != NO && _has_call(ctx, gv): _mark_glob(&w, gi) }
  qi = 0
  while qi < w.wl.len:
-  fid = w.wl[qi]; qi++; f = sm.fns[fid]
-  for i..f.req_n: _walk_e(&w, ctx.ids[f.req_s + i])
-  for i..f.ens_n: _walk_e(&w, ctx.ids[f.ens_s + i])
-  _walk_ss(&w, f.body_s, f.body_n)
-  if fid < sm.drops.fn_cf_n.len { for k..sm.drops.fn_cf_n[fid]: _mark_fn(&w, sm.drops.fn_cfs[sm.drops.fn_cf_s[fid] + k]) }
+  walk_fn(&w, w.wl[qi]); qi++
+
+/// Visit the checked dependencies of a single function.
+walk_fn(w *Walk, fid uint) uses alloc:
+ sm = w.sm; ctx = sm.ctx; f = sm.fns[fid]
+ for i..f.req_n: _walk_e(w, ctx.ids[f.req_s + i])
+ for i..f.ens_n: _walk_e(w, ctx.ids[f.ens_s + i])
+ _walk_ss(w, f.body_s, f.body_n)
+ if fid < sm.drops.fn_cf_n.len { for k..sm.drops.fn_cf_n[fid]: _mark_fn(w, sm.drops.fn_cfs[sm.drops.fn_cf_s[fid] + k]) }
 
 /// Computes reachable functions and globals via deterministic BFS (zero string allocs).
 compute(sm *Sema, entry uint, is_test bool) Reach uses alloc mem:

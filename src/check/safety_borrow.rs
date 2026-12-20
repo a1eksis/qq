@@ -381,42 +381,6 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_call_aliasing(&mut self, arena: &Arena, id: ExprId, callee: ExprId, args: &[CallArg], res: Option<&ExprRes>, sum: &SafetySummaries, sc: &mut SCtx, st: &State, span: Span) {
-        if sc.in_trust { return; }
-        let cap = args.len() + 1;
-        let (mut groups, mut muts, mut reads, mut arena_g, mut arena_slot) = (
-            Vec::<Vec<PlaceBorrow>>::with_capacity(cap), Vec::<Vec<PlaceBorrow>>::with_capacity(cap),
-            Vec::<Vec<PlaceKey>>::with_capacity(cap), Vec::<Vec<PlaceKey>>::with_capacity(cap), Vec::<bool>::with_capacity(cap),
-        );
-        let push_ag = |e: ExprId, ag: &mut Vec<PlaceKey>| {
-            for o in self.expr_owners(arena, e, sum, sc, st).1 { ag.push((format!("#{o}"), sc.name_of(o).to_string(), String::new())); }
-        };
-        if let Some((r, rm, aslot)) = match res {
-            Some(ExprRes::MethodCall { recv, func }) => Some((*recv, sum.fn_mutates_self[func.0 as usize], !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !self.in_ar_place(arena, &sum.is_ar, *recv))),
-            Some(ExprRes::IfaceCall { recv, .. }) => Some((*recv, true, false)),
-            _ => None,
-        } {
-            let (mut g, mut m, mut rd, mut ag) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            self.push_recv_borrows(arena, r, rm, sum, sc, st, &mut g);
-            self.collect_expr_muts(arena, r, sum, sc, st, &mut m, &mut rd);
-            push_ag(r, &mut ag); groups.push(g); muts.push(m); reads.push(rd); arena_g.push(ag); arena_slot.push(aslot);
-        } else if !args.is_empty() && let Some((g, aslot)) = self.implicit_borrow(res, sum, sc) {
-            groups.push(vec![g]); muts.push(Vec::new()); reads.push(Vec::new()); arena_g.push(Vec::new()); arena_slot.push(aslot);
-        }
-        for (ai, a) in args.iter().enumerate() {
-            let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
-            let aslot = matches!(res, Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) if !sum.closes_slot(*f, pi + 1) && !sum.arena_mutates_slot(*f, pi + 1) && !self.in_ar_place(arena, &sum.is_ar, a.value));
-            let (mut g, mut m, mut rd, mut ag) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            // A callee may close a transferred owner while reading another argument.
-            let exclusive = self.call_arg_is_mut(callee, res, pi) || sum.is_owning_expr(&self.types, &self.expr_ty, a.value);
-            self.push_arg_borrows(arena, a.value, exclusive, sum, sc, st, &mut g);
-            self.collect_expr_muts(arena, a.value, sum, sc, st, &mut m, &mut rd);
-            push_ag(a.value, &mut ag); groups.push(g); muts.push(m); reads.push(rd); arena_g.push(ag); arena_slot.push(aslot);
-        }
-        self.report_aliasing(id, &groups, &muts, &reads, &arena_g, &arena_slot, true, Some((arena, sum, st)), sc, span);
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn escape_store_target(&self, arena: &Arena, mut id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, allow_direct_param: bool) -> Option<&'static str> {
         let mut derefed = allow_direct_param;
         loop {

@@ -429,3 +429,65 @@ _emit_rename(a *Asm, cstr_pos, free_pos uint) uint:
  a.mov_rr(RDI, RBX); a.call_pos(free_pos); a.mov_rr(RDI, R12); a.call_pos(free_pos)
  a.mov_rr(RAX, R13); epilog(a, 3, RBX, R12, R13)
  p
+
+// --- Shared x86-64 post-emit optimizer helpers ---
+x64_is_j(k byte) bool: k == XI_JMP32 || k == XI_JCC32 || k == XI_JMP8 || k == XI_JCC8
+x64_is_unc(k byte) bool: k == XI_JMP32 || k == XI_JMP8
+x64_i32(v int) bool: v >= ((0 as int) - (2147483648 as int)) && v <= (2147483647 as int)
+x64_next_live(ins *Vec<XInsn>, i uint) uint { k = i + 1; while k < ins.len && ins[k].kind == XI_DEAD { k++ }; k }
+x64_find_off(ins *Vec<XInsn>, off uint) uint { lo = 0; hi = ins.len; while lo < hi { mid = (lo + hi) >> 1; if ins[mid].off <= off: lo = mid + 1 else: hi = mid }; if lo > 0: lo - 1 else: 0 }
+
+_reg_dead_d(ins *Vec<XInsn>, start, r, dep uint) bool:
+ bit = 1 << r; steps = 0; k = start
+ while k < ins.len && steps < 16:
+  x = ins[k]; k++; if x.kind == XI_DEAD: continue
+  steps++; kk = x.kind
+  if kk == XI_RET: return (xinsn_reads(x) & bit) == 0
+  if kk == XI_JMP32 || kk == XI_JMP8: return dep == 0 && (x.aux as uint) < ins.len && _reg_dead_d(ins, x.aux as uint, r, 1)
+  if kk == XI_JCC32 || kk == XI_JCC8: return dep == 0 && (x.aux as uint) < ins.len && _reg_dead_d(ins, k, r, 1) && _reg_dead_d(ins, x.aux as uint, r, 1)
+  if kk == XI_CALL: return r == RAX || r == R10 || r == R11
+  if kk == XI_RAW || kk == XI_PROLOG || (xinsn_reads(x) & bit) != 0: return false
+  if (xinsn_writes(x) & bit) != 0: return true
+ false
+x64_reg_dead(ins *Vec<XInsn>, start, r uint) bool: _reg_dead_d(ins, start, r, 0)
+
+x64_flags_dead(ins *Vec<XInsn>, start uint) bool:
+ steps = 0; k = start; jumped = false
+ while k < ins.len && steps < 16:
+  x = ins[k]; k++; if x.kind == XI_DEAD: continue
+  steps++; kk = x.kind
+  if kk == XI_JCC32 || kk == XI_JCC8 || kk == XI_SETCC || kk == XI_RAW || kk == XI_PROLOG: return false
+  if kk == XI_ALU_RR || kk == XI_ALU_RI || kk == XI_TEST || kk == XI_CMP_M || kk == XI_CALL || kk == XI_RET || (kk == XI_MOV_RI && x.sz == (1 as byte)): return true
+  if kk == XI_JMP32 || kk == XI_JMP8:
+   if jumped || (x.aux as uint) >= ins.len: return false
+   k = x.aux as uint; jumped = true
+ false
+
+x64_stlf_pass(ins *Vec<XInsn>, is_tgt *Vec<byte>) uses mem:
+ sdisp int[8]; sreg byte[8]; sok byte[8]; sn = 0; for j..8: sok[j] = 0 as byte
+ for i..ins.len:
+  if is_tgt[i] != (0 as byte): for j..8: sok[j] = 0 as byte
+  x = ins[i]; k = x.kind; if k == XI_DEAD: continue
+  if k == XI_CALL || k == XI_RAW || k == XI_PROLOG || k == XI_RET || k == XI_LEAVE || x64_is_j(k) || ((k == XI_STORE || k == XI_STORE_I) && x.r1 != (RBP as byte)):
+   for j..8: sok[j] = 0 as byte
+   continue
+  if (k == XI_STORE || k == XI_STORE_I) && x.r1 == (RBP as byte):
+   d = x.aux; nb = x.sz as int; hit = 8
+   for j..8 { if sok[j] != (0 as byte) && sdisp[j] < d + nb && d < sdisp[j] + (8 as int): sok[j] = 0 as byte; if hit == 8 && sok[j] == (0 as byte): hit = j }
+   if k == XI_STORE && x.sz == (8 as byte) { if hit == 8 { hit = sn & 7; sn++ }; sdisp[hit] = d; sreg[hit] = x.r2; sok[hit] = 1 as byte }
+   continue
+  if k == XI_LOAD && x.r2 == (RBP as byte) && x.sz == (8 as byte):
+   d = x.aux; fnd = 8; empty = 8
+   for j..8 { if sok[j] != (0 as byte) && sdisp[j] == d: fnd = j; if empty == 8 && sok[j] == (0 as byte): empty = j }
+   if fnd < 8:
+    sr = sreg[fnd]
+    if sr == x.r1 { ins[i].kind = XI_DEAD; ins[i].len = 0; ins[i].mod = 1 as byte; continue }
+    ins[i].kind = XI_MOV_RR; ins[i].r2 = sr; ins[i].aux = 0 as int; ins[i].len = 3; ins[i].mod = 1 as byte
+    for j..8: if sok[j] != (0 as byte) && sreg[j] == x.r1: sok[j] = 0 as byte
+    continue
+   for j..8: if sok[j] != (0 as byte) && sreg[j] == x.r1: sok[j] = 0 as byte
+   if empty == 8 { empty = sn & 7; sn++ }
+   sdisp[empty] = d; sreg[empty] = x.r1; sok[empty] = 1 as byte; continue
+  wm = xinsn_writes(x)
+  if (wm & (1 << RBP)) != 0: for j..8: sok[j] = 0 as byte
+  elif wm != 0: for j..8: if sok[j] != (0 as byte) && (wm & (1 << (sreg[j] as uint))) != 0: sok[j] = 0 as byte

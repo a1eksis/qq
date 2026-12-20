@@ -82,12 +82,17 @@ impl Checker<'_> {
                 } else if ctx.report && scrut_ty != self.types.error {
                     if *dot || !binds.is_empty() || (name.contains('.') && !self.pattern_const(ctx, scrut_ty, name, span)) {
                         self.diags.error("E107", span, format!("variant pattern '{name}' cannot match '{}'", self.types.display(scrut_ty)));
-                    } else if !name.contains('.') && name != "true" && name != "false" {
+                    } else if !name.contains('.') {
                         let _ = self.lookup_const_val(ctx.module, name, span, true);
                     }
                 }
             }
             Pattern::Range { .. } => if ctx.report && scrut_ty != self.types.error && !self.types.is_int(scrut_ty) { self.diags.error("E116", span, "range pattern requires integer or byte scrutinee"); },
+            Pattern::Bool(_) => {
+                if ctx.report && scrut_ty != self.types.error && scrut_ty != self.types.bool_ {
+                    self.diags.error("E116", span, "boolean pattern requires bool scrutinee");
+                }
+            }
             Pattern::Int(_) | Pattern::Char(_) | Pattern::Str(_) => {
                 if ctx.report && let Ty::Enum(eid) = *self.types.get(scrut_ty)
                     && (matches!(pat, Pattern::Str(_)) || self.types.enums[eid.0 as usize].is_tagged)

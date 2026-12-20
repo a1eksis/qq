@@ -89,6 +89,14 @@ def check(qq, seed, cwd):
     assert d["unchecked_operations"] is None and d["unresolved_obligations"] is None
     d = report('f() uses alloc:\n use b=str.buf_new()\n s=b.as_str()\n b.push("abc")\n _=s.len\n', 1)
     assert d["ownership_errors"] == 1 and d["errors"][0]["code"] == "E130", d
+    assert d["errors"][0]["mutation"] == {"file": "main.qq", "line": 4, "col": 2}
+    main.write_text("f() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n p=v.at(0) else return\n v.push(2)\n v.push(3)\n _=*p\n")
+    err, = run("c", "--json", code=1)["errors"]
+    assert (err["code"], err["line"], err["col"]) == ("E130", 7, 5), err
+    assert err["mutation"] == {"file": "main.qq", "line": 5, "col": 2}, err
+    d = report("f(flag bool):\n x=1\n y=2\n p=if flag: &x else: &y\n if flag:\n  x=3\n else:\n  y=4\n x=5\n _=*p\n", 1)
+    assert d["errors"][0]["msg"] == "use of 'p' invalidated by mutation of 'x'", d
+    assert d["errors"][0]["mutation"] == {"file": "main.qq", "line": 6, "col": 3}, d
     report("f(\n", 1)
     main.unlink()
     assert run("safety", "--json", code=1)["errors"][0]["code"] == "E001"
@@ -109,6 +117,9 @@ def check(qq, seed, cwd):
         assert same(query, "safety", "c", "safety")["possible_leaks"] == 1
         dep.write_text("value() uint: 1\n" + OWNER + " x.close()\n x.close()\n")
         assert same(query, "safety", "c", "safety")["ownership_errors"] == 1
+        dep.write_text('value() uint: 1\nf() uses alloc:\n use b=str.buf_new()\n s=b.as_str()\n b.push("abc")\n _=s.len\n')
+        err, = same(query, "safety", "c")["errors"]
+        assert err["mutation"] == {"file": "helper.qq", "line": 5, "col": 2}, err
         dep.write_text("value(\n")
         assert not same(query, "safety", "c")["ok"]
         dep.write_text("value() uint: 1\n")

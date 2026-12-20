@@ -47,6 +47,8 @@ printf 'c\ns\nx main -b 512\nsafety\n' | ./bin/qq serve examples/hello.qq
 ```
 
 - `qq c --json` returns one JSON object. Check `ok` and route diagnostics by `code`. Treat messages as display text and tolerate additional fields. The Rust bootstrap command `qqc check --json` emits individual diagnostic records and can be silent on success.
+- When `E130` reports an invalidated borrow, the main location points to its use. If the compiler tracked the earlier mutation, `mutation` gives its `file`, `line` and `col`. Both locations use one-based lines and columns.
+- `qq impact Vec.reserve --tests --json std/vec` lists tests that depend on the method through known static edges. Include each reported `file` when running `qq d`. Dynamic calls may be missing.
 - A dry run reports proposed edits without writing changes. Each edit has a `file`, a half-open byte range `p` and replacement text `s`. Apply edits to the original bytes in descending offset order per file. A proposed fix can still return a failing check status. Use `qq check --fix --atomic` to recheck before writing.
 - `qq serve` reads one UTF-8 request per line and writes one JSON reply per request. Send `c` for a check, `s` for signatures, `x NAME -b N` for context or `safety` for a safety report. Close stdin to end the session. A successful safety report can still contain unresolved obligations.
 

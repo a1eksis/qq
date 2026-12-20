@@ -447,6 +447,8 @@ impl Parser<'_> {
     fn parse_single_pattern(&mut self) -> Pattern {
         let pat = match &self.cur().kind {
             TokKind::Ident(s) if s == "_" => { self.bump(); Pattern::Wild }
+            TokKind::True => { self.bump(); Pattern::Bool(true) }
+            TokKind::False => { self.bump(); Pattern::Bool(false) }
             TokKind::Int(v) => { let v = i128::from(*v); self.bump(); Pattern::Int(v) }
             TokKind::Minus => {
                 self.bump();

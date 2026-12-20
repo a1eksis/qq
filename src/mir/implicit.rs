@@ -42,7 +42,16 @@ impl Lowerer<'_> {
         if let Some(r) = flag { self.emit(Inst::Const(r, 1)); }
     }
 
-    pub(super) fn apply_owner_changes(&mut self, id: ExprId) {
+    pub(super) fn apply_owner_changes(&mut self, id: ExprId, val: Val) {
+        if let Some(&method) = self.c.drops.implicit.pending.get(&id) {
+            let ty = self.c.ty_of(id);
+            let var_loc = match val {
+                Val::Scalar(reg) => VarLoc::Reg(reg, ty),
+                Val::Addr(addr) => VarLoc::AddrRef(addr, ty),
+                Val::Void => unreachable!("pending owner has no value"),
+            };
+            self.cleanups.push(Cleanup::Close { var_loc, is_ptr: false, method, flag: None });
+        }
         if self.drop_flags.is_empty() { return; }
         if let Some(changes) = self.c.drops.implicit.changes.get(&id) {
             for &(idx, live) in changes {

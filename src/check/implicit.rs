@@ -37,6 +37,7 @@ pub(crate) struct Owner {
 #[derive(Default)]
 pub(crate) struct Plans {
     pub owners: Vec<Owner>,
+    pub pending: FxMap<ExprId, FnId>,
     pub by_site: FxMap<Binding, usize>,
     pub arm_moves: FxMap<Arm, usize>,
     pub changes: FxMap<ExprId, Vec<(usize, bool)>>,
@@ -51,7 +52,7 @@ pub(super) struct Locals {
     pub ids: FxMap<VarId, usize>,
     pub conditional: bool,
     pub arm: Option<Arm>,
-    dispatch: Option<ExprId>,
+    argument: Option<ExprId>,
     pending: Vec<VarId>,
 }
 
@@ -68,29 +69,16 @@ impl Plans {
         }
     }
 
-    pub(super) fn take(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, v: VarId, id: ExprId) {
+    pub(super) fn take(&mut self, sc: &mut SCtx, st: &mut State, v: VarId, id: ExprId) {
         let Some(state) = st.live.get_mut(&v) else { return };
         if let Some(arm) = sc.auto.arm {
             *state = DEAD;
             self.arm_moves.insert(arm, sc.auto.ids[&v]);
             return;
         }
-        // The callee only owns its arguments once the last one has succeeded.
-        if let Some(parent) = sc.auto.dispatch {
-            let direct = |mut e: ExprId| {
-                while let Expr::Cast { inner, .. } = arena.get_expr(e).0 { e = *inner; }
-                e == id
-            };
-            let arg = match arena.get_expr(parent).0 {
-                Expr::Call { args, .. } => args.iter().any(|a| direct(a.value)),
-                Expr::StructLit { fields, .. } => fields.iter().any(|a| direct(a.value)),
-                Expr::ArrayLit(items) => items.iter().copied().any(direct),
-                _ => false,
-            };
-            if arg {
-                sc.auto.pending.push(v);
-                return;
-            }
+        if sc.auto.argument == Some(id) {
+            sc.auto.pending.push(v);
+            return;
         }
         self.disarm(sc, st, v, id);
     }
@@ -99,27 +87,67 @@ impl Plans {
 impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, ret: bool, take: bool) -> bool {
-        if st.live.is_empty() || !matches!(arena.get_expr(id).0, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_)) {
-            return self.read_expr(arena, id, sum, sc, st, ret, take, false);
-        }
-        let prev = sc.auto.dispatch.replace(id);
+        let many = match arena.get_expr(id).0 {
+            Expr::Call { args, .. } => args.len() > 1,
+            Expr::StructLit { fields, .. } => fields.len() > 1,
+            Expr::ArrayLit(items) => items.len() > 1,
+            _ => false,
+        };
+        if !many { return self.read_expr(arena, id, sum, sc, st, ret, take, false); }
+        let depth = sc.cleanups.last().map_or(0, Vec::len);
         let mark = sc.auto.pending.len();
         let result = self.read_expr(arena, id, sum, sc, st, ret, take, false);
         while sc.auto.pending.len() > mark {
             let v = sc.auto.pending.pop().unwrap();
             self.drops.implicit.disarm(sc, st, v, id);
         }
-        sc.auto.dispatch = prev;
+        if let Some(scope) = sc.cleanups.last_mut() { scope.truncate(depth); }
         result
     }
 
+    // Only a later operand can strand a completed rvalue. Named sources keep
+    // their lexical guard until dispatch, and a failing producer owns no value.
+    pub(super) fn operand(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, later: bool) -> bool {
+        if !later || !sum.is_owning_expr(&self.types, &self.expr_ty, id) {
+            return self.safety_expr(arena, id, sum, sc, st, false, true);
+        }
+        let source = super::safety_util::peel_casts(arena, id);
+        if matches!(arena.get_expr(source).0, Expr::Ident(_)) {
+            let prev = sc.auto.argument.replace(source);
+            let escapes = self.safety_expr(arena, id, sum, sc, st, false, true);
+            sc.auto.argument = prev;
+            return escapes;
+        }
+        let escapes = self.safety_expr(arena, id, sum, sc, st, false, true);
+        if !matches!(arena.get_expr(source).0, Expr::None)
+            && !matches!(self.expr_res.get(&source), Some(ExprRes::FStr { pending: true, .. }))
+            && let Some(scope) = sc.cleanups.last_mut() {
+            scope.push(Cleanup::Pending(id, sc.in_trust));
+        }
+        escapes
+    }
+
+    pub(super) fn drop_pending(&mut self, arena: &Arena, sc: &SCtx, id: ExprId, trusted: bool) {
+        if self.drops.implicit.pending.contains_key(&id) { return; }
+        if let Some((_, method)) = self.temp_owner(sc, self.expr_ty[id.0 as usize], arena.get_expr(id).1, trusted) {
+            self.drops.implicit.pending.insert(id, method);
+        }
+    }
+
     pub(super) fn drop_ignored(&mut self, sc: &SCtx, site: Binding, ty: TyId, span: Span) {
-        let Some(caller) = sc.auto.caller else { return };
         if self.drops.implicit.by_site.contains_key(&site) { return; }
-        let Some(method) = self.lookup_close_fn(ty, span, true) else { return };
-        let p = &mut self.drops.implicit;
-        p.by_site.insert(site, p.owners.len());
-        p.owners.push(Owner { caller, span, ty, method: Some(method), armed: true, exits: LIVE, flag: false, trusted: sc.in_trust });
+        if let Some((index, _)) = self.temp_owner(sc, ty, span, sc.in_trust) {
+            self.drops.implicit.by_site.insert(site, index);
+        }
+    }
+
+    fn temp_owner(&mut self, sc: &SCtx, ty: TyId, span: Span, trusted: bool) -> Option<(usize, FnId)> {
+        let caller = sc.auto.caller?;
+        let method = self.lookup_close_fn(ty, span, true)?;
+        let owners = &mut self.drops.implicit.owners;
+        let index = owners.len();
+        owners.push(Owner { caller, span, ty, method: Some(method), armed: true, exits: LIVE, flag: false, trusted });
+        Some((index, method))
     }
 
     #[allow(clippy::too_many_arguments)]

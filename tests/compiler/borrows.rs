@@ -387,3 +387,42 @@ f() uint:
         "E123",
     );
 }
+
+#[test]
+fn summaries_follow_late_direct_and_indirect_calls() {
+    let dir = TempDir::with_std();
+    dir.rejects(
+        "late_return",
+        "\
+first(x *uint) *uint: second(x)
+second(x *uint) *uint: third(x)
+third(x *uint) *uint: x
+f() *uint:
+ n=1
+ first(&n)
+",
+        "E122",
+    );
+    let call = "\
+mut saved const *uint=trust { 0 as const *uint }
+call(p const *uint,cb Fn(const *uint) bool uses mem) bool uses mem: cb(p)
+forward(p const *uint) bool uses mem: call(p,|x| remember(x))
+remember(x const *uint) bool uses mem { saved=x; true }
+f() uses mem:
+ x=7
+ _=forward(&x)
+";
+    dir.rejects("late_store", call, "E122");
+    dir.accepts("late_read", &call.replace("saved=x; true", "true"));
+    let pointer = "\
+mut saved const *uint=trust { 0 as const *uint }
+invoke(cb fn(const *uint) bool,p const *uint) bool: cb(p)
+forward(p const *uint) bool: invoke(remember,p)
+remember(x const *uint) bool { trust { saved=x }; true }
+f():
+ x=7
+ _=forward(&x)
+";
+    dir.rejects("late_fn_store", pointer, "E122");
+    dir.accepts("late_fn_read", &pointer.replace("trust { saved=x }; ", ""));
+}

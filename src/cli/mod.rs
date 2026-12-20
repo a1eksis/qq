@@ -38,7 +38,7 @@ pub fn main() -> i32 {
         "test" => test::cmd_test(&args[1..]),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
-        | "fmt" | "doc" | "lsp" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "audit" | "safety" => delegate_selfhost(&args),
+        | "fmt" | "doc" | "lsp" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" => delegate_selfhost(&args),
         other => {
             eprintln!("qqc: unknown subcommand '{other}'");
             print_usage();
@@ -107,6 +107,7 @@ fn print_usage() {
            qq sigs [--pub] [--json] [--no-deps] [--layout] [--lines] [files...]\n  \
            qq sym <Name> [--dense] [--json] [files...]\n  \
            qq refs <Name> [--json] [files...]\n  \
+           qq impact <Name> [--tests] [--count] [--json] [files...]\n  \
            qq context <Name> [--json] [files...]\n  \
            qq std [module]\n  \
            qq audit [--json] [files...]\n  \

@@ -244,6 +244,7 @@ pub enum GuardAction {
 #[derive(Debug, Clone)]
 pub enum Pattern {
     Wild,
+    Bool(bool),
     Int(i128),
     Char(u8),
     Str(Vec<u8>),

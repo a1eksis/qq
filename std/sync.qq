@@ -182,7 +182,7 @@ Chan<T>._send(val T,blk bool) bool uses sync:
  trust:
   pos=atomic_load(&tail)
   while true:
-   if (pos&_CLOSED_BIT)!=0 { drop_val(&val); return false }
+   if (pos&_CLOSED_BIT)!=0: return false
    i=pos&mask; if mask==_NO_MASK: i=pos%cap
    sl=&slots[i]; want=pos<<1
    dif=(atomic_load(&sl.seq) as int)-(want as int)
@@ -194,9 +194,8 @@ Chan<T>._send(val T,blk bool) bool uses sync:
      if atomic_load(&wait_empty)>0: _wake_r()
      return true
     pos=old
-   elif dif<0 { if !blk { drop_val(&val); return false }; pos=_wait_full(pos,want,&sl.seq) }
+   elif dif<0 { if !blk: return false; pos=_wait_full(pos,want,&sl.seq) }
    else: pos=atomic_load(&tail)
- drop_val(&val)
  false
 
 Chan<T>._recv(blk bool) ?T uses sync:
@@ -387,22 +386,22 @@ _bo_worker(raw uint) uses mem sync panic:
  assert(val.load()==42)
 
 test "sync Barrier, Once, Cancel, RwLock, Semaphore, MutexGuard, Pool":
- use b0=barrier(0); b0.wait()
- use bar=barrier(2); on=once(); inits=atomic(0); hits=atomic(0); val=atomic(0)
+ b0=barrier(0); b0.wait()
+ bar=barrier(2); on=once(); inits=atomic(0); hits=atomic(0); val=atomic(0)
  args uint[5] = [(&bar) as uint,(&on) as uint,(&inits) as uint,(&hits) as uint,(&val) as uint]
- if true { use _t=spawn(_bo_worker,args.ptr as uint)?; _bo_worker(args.ptr as uint) }
+ if true { _t=spawn(_bo_worker,args.ptr as uint)?; _bo_worker(args.ptr as uint) }
  assert(hits.load()==6&&inits.load()==1&&val.load()==42&&!on.begin())
  c=cancel(); assert(!c.is_canceled()); c.trigger(); assert(c.is_canceled()); c.reset(); assert(!c.is_canceled())
- use mu=mutex()
- if true { use _g=mu.guard(); _=1 }
- use rw=rwlock()
- if true { use _r1=rw.rguard(); use _r2=rw.rguard(); _=1 }
- if true { use _w=rw.wguard(); _=1 }
- use sem=semaphore(2)
+ mu=mutex()
+ if true { _g=mu.guard(); _=1 }
+ rw=rwlock()
+ if true { _r1=rw.rguard(); _r2=rw.rguard(); _=1 }
+ if true { _w=rw.wguard(); _=1 }
+ sem=semaphore(2)
  assert(sem.available()==2&&sem.try_acquire()&&sem.available()==1)
- if true { use _sg=sem.guard(); assert(!sem.try_acquire()) }
+ if true { _sg=sem.guard(); assert(!sem.try_acquire()) }
  assert(sem.available()==1); sem.release(); assert(sem.available()==2)
- use p=pool_new(2)?
+ p=pool_new(2)?
  assert(p.size()==2)
  p.wait()
 
@@ -419,11 +418,11 @@ _sum_range(lo, hi, ctx uint) uses mem sync:
 
 test "sync try_submit, par_for cancel safety, Semaphore overflow":
  // Semaphore release saturates at uint max instead of wrapping to 0.
- use smax=semaphore(0xffff_ffff_ffff_ffff)
+ smax=semaphore(0xffff_ffff_ffff_ffff)
  smax.release()
  assert(smax.available()==0xffff_ffff_ffff_ffff)
  // try_submit returns false without blocking when a 1-worker pool queue is full.
- use p1=pool_new(1)?
+ p1=pool_new(1)?
  tc=_TryCtx{started=atomic(0) gate=atomic(0) done=atomic(0)}
  assert(p1.try_submit(_block_job,(&tc) as uint))
  while tc.started.load()==0: _=0
@@ -438,7 +437,7 @@ test "sync try_submit, par_for cancel safety, Semaphore overflow":
  p1.wait()
  assert(tc.done.load()==1&&cnt.load()==pushed)
  // par_for cancel loop preserves unrelated queued jobs (even with busy workers).
- use p2=pool_new(2)?
+ p2=pool_new(2)?
  tc2=_TryCtx{started=atomic(0) gate=atomic(0) done=atomic(0)}
  assert(p2.try_submit(_block_job,(&tc2) as uint))
  assert(p2.try_submit(_block_job,(&tc2) as uint))
@@ -461,18 +460,18 @@ _wait_recver(raw uint) uses mem sync panic { ch=raw as *Chan<uint>; if _v=ch.rec
 test "sync Chan MPMC (cap 1, 3, 64), shutdown with blocked senders and receivers":
  caps uint[3] = [1,3,64]
  for cap in caps:
-  use ch=chan<uint>(cap); tot=atomic(0); n=500
+  ch=chan<uint>(cap); tot=atomic(0); n=500
   p0=_MpmcArg{ch=&ch base=1 cnt=n sum=&tot}; p1=_MpmcArg{ch=&ch base=1+n cnt=n sum=&tot}
-  if true { use tc0=spawn(_mpmc_cons,(&p0) as uint)?; use tc1=spawn(_mpmc_cons,(&p1) as uint)?; defer: ch.shutdown(); use tp0=spawn(_mpmc_prod,(&p0) as uint)?; use tp1=spawn(_mpmc_prod,(&p1) as uint)? }
+  if true { tc0=spawn(_mpmc_cons,(&p0) as uint)?; tc1=spawn(_mpmc_cons,(&p1) as uint)?; defer: ch.shutdown(); tp0=spawn(_mpmc_prod,(&p0) as uint)?; tp1=spawn(_mpmc_prod,(&p1) as uint)? }
   assert(tot.load()==(2*n)*(2*n+1)/2&&ch.is_closed()&&ch.len_approx()==0&&!ch.try_send(1))
- use cw=chan<uint>(1); assert(cw.try_send(7)&&!cw.try_send(8))
- if true { use _tw=spawn(_wait_sender,(&cw) as uint)?; while atomic_load(&cw.wait_full)==0: _=0; cw.shutdown() }
+ cw=chan<uint>(1); assert(cw.try_send(7)&&!cw.try_send(8))
+ if true { _tw=spawn(_wait_sender,(&cw) as uint)?; while atomic_load(&cw.wait_full)==0: _=0; cw.shutdown() }
  assert((cw.recv()??0)==7)
- use cr=chan<uint>(1)
- if true { use _tr=spawn(_wait_recver,(&cr) as uint)?; while atomic_load(&cr.wait_empty)==0: _=0; cr.shutdown() }
- use co=chan<vec.Vec<uint>>(3)
+ cr=chan<uint>(1)
+ if true { _tr=spawn(_wait_recver,(&cr) as uint)?; while atomic_load(&cr.wait_empty)==0: _=0; cr.shutdown() }
+ co=chan<vec.Vec<uint>>(3)
  for k..4 { v=vec.new<uint>(); v.push(k+42); assert(co.try_send(v)==(k<3)) }
- use r=co.try_recv() else trap(); assert(r[0]==42)
+ r=co.try_recv() else trap(); assert(r[0]==42)
  assert(co.len_approx()==2)
 
 // The probe only runs on this thread and the counter outlives the channel.

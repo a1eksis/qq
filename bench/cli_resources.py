@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the self-hosted CLI's outstanding allocation count on success and error exits."""
 import argparse
+import json
 import os
 import subprocess
 import tempfile
@@ -51,6 +52,46 @@ def build(qq, tmp, env):
     return exe
 
 
+def check_impact(run, tmp):
+    # Preserve distinct specializations of get<T> and both readers of the same global.
+    (tmp / "lib.qq").write_text('leaf(n uint) uint: n + 1\ntest "shared": assert(leaf(1) == 2)\n')
+    (tmp / "client.qq").write_text("""import lib as m
+leaf(n uint) uint: n
+struct A: n uint
+A.read() uint: m.leaf(n)
+struct B: n uint
+B.read() uint: leaf(n)
+get<T>(x T) uint: x.read()
+cycle(n uint) uint: if n == 0: get(A{1}) else: cycle(n - 1)
+test "shared": assert(cycle(1) == 2)
+test "other": assert(get(B{1}) == 1)
+mut cached = m.leaf(2)
+read() uint uses mem: cached
+test "global": assert(cached == 3)
+test "reader": assert(read() == 3)
+""")
+    assert run("refs", "lib.leaf", "--count", "client.qq", cwd=tmp) == "3\n"
+    for cmd in ("sym", "context"):
+        err = run(cmd, "missing", "--json", "client.qq", cwd=tmp, code=1)
+        assert json.loads(err) == {"ok": False, "err": "not found", "query": "missing"}
+    args = ("impact", "lib.leaf", "--json", "client.qq")
+    rows = json.loads(run(*args, cwd=tmp))
+    assert len(rows) == 8 and [r["depth"] for r in rows] == [1, 1, 2, 2, 2, 3, 3, 4], rows
+    assert {r["name"] for r in rows if r["kind"] == "fn"} == {
+        "client.A.read", "client.get", "client.cycle", "client.read"}
+    tests = json.loads(run(*args, "--tests", cwd=tmp))
+    assert tests == [r for r in rows if r["kind"] == "test"]
+    assert [(Path(r["file"]).name, r["line"], r["name"]) for r in tests] == [
+        ("lib.qq", 2, "shared"), ("client.qq", 13, "global"),
+        ("client.qq", 14, "reader"), ("client.qq", 9, "shared")]
+    assert run(*args, "--tests", "--count", cwd=tmp) == "4\n"
+    err = run("impact", "leaf", "--json", "client.qq", cwd=tmp, code=1)
+    assert "ambiguous" in json.loads(err)["err"]
+    (tmp / "invalid.qq").write_text("broken() uint: missing()\n")
+    err = json.loads(run("impact", "broken", "--json", "invalid.qq", cwd=tmp, code=1))
+    assert not err["ok"] and err["errors"][0]["code"] == "E108"
+
+
 def check(qq, tmp):
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
     cli = build(qq, tmp, env)
@@ -61,6 +102,7 @@ def check(qq, tmp):
         assert r.returncode == code and r.stderr.endswith("\nlive=0\n"), (args, r.returncode, r.stderr[-400:])
         return r.stdout
 
+    check_impact(run, tmp)
     hello = "examples/hello.qq"
     for cmd in ("c", "sigs", "m", "map --json --dead", "doc", "v", "safety --json", "x main", "run -t interp"):
         run(*cmd.split(), hello)

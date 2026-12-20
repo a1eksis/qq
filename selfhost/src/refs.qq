@@ -1,4 +1,4 @@
-/// Agent-first CLI discovery commands: `qq std`, `qq refs`, `qq context`, and `qq help <cmd>`.
+/// Agent-first CLI discovery commands: `qq std`, `qq refs`, `qq impact`, `qq context`, and `qq help <cmd>`.
 
 import ast.*; import cli_aux.*; import pool.*; import sigs.*
 struct RefHit: fi, line, col uint, encl str
@@ -277,7 +277,11 @@ _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str
  sort_strs(out)
 
 _load_cli(fsp *Pool, files *Vec<str>, ctx *Ctx) int uses io alloc mem:
- if !resolve_cli_files(fsp, files): return 2
+ msg = resolve_inputs(fsp, files)
+ if msg.len > 0:
+  if ctx.quiet: _ = load.load_error(ctx, msg)
+  else: io.eprintln(msg)
+  return 2
  if load.load_files(ctx, files): 0 else: 1
 
 /// `qq std [mod] [--all] [--lines] [--json]`
@@ -331,19 +335,28 @@ cmd_std(st, n uint) int uses io alloc mem:
  io.print(sb.as_str())
  0
 
-/// `qq refs <Name> [--count] [--json] [files...]`
-cmd_refs(st, n uint) int uses io alloc mem:
+/// Shared arguments for direct references and transitive impact.
+cmd_refs(st, n uint, cmd str) int uses io alloc mem:
+ transitive = cmd == "impact"; tests = false
  cnt_only = false; as_json = false; query = ""; use files = vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if a == "--count": cnt_only = true
+  elif transitive && a == "--tests": tests = true
   elif a == "--json": as_json = true
-  elif str.starts_with(a, "-"): return err_flag("refs", a)
+  elif str.starts_with(a, "-"): return err_flag(cmd, a)
   elif query.len == 0: query = a
   else: files.push(a)
- if query.len == 0 { io.eprintln("usage: qq refs <Name> [--count] [--json] [files...]"); return 2 }
+ if query.len == 0 { io.eprintln(if transitive: "usage: qq impact <Name> [--tests] [--count] [--json] [files...]" else: "usage: qq refs <Name> [--count] [--json] [files...]"); return 2 }
  use fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
+ ctx.quiet = transitive && as_json
  lrc = _load_cli(&fsp, &files, &ctx)
+ if transitive:
+  if lrc == 0: lrc = impact.run(&ctx, query, cnt_only, as_json, tests)
+  if as_json && ctx.errs > 0:
+   use out = str.buf_new()
+   autofix.check_json(&ctx, true, 0, "", "", &out); io.print(out.as_str())
+  return lrc
  if lrc != 0: return lrc
  use hits = vec.new<RefHit>(); use wsp = pool_new(); collect_refs(&wsp, &ctx, query, &hits)
  use sb = str.buf_with_cap(hits.len * 48 + 32)
@@ -395,9 +408,7 @@ cmd_context(st,n uint,dense bool) int uses io alloc mem:
  if lrc != 0: return lrc
  use sb=str.buf_new()
  if !format_context(&ctx,query,dense,as_json,if show_all: 0 else: limit,budget,&sb):
-  if as_json { use eb = str.buf_with_cap(query.len + 48); eb.push("{\"ok\":false,\"err\":\"not found\",\"query\":"); push_jstr(&eb, query); eb.push("}\n"); io.print(eb.as_str()) }
-  else { io.eprint("not found: "); io.eprintln(query) }
-  return 1
+  return query_error(query, "not found", as_json)
  io.print(sb.as_str())
  0
 
@@ -451,6 +462,7 @@ cmd_help(cmd str) int uses io:
  elif cmd in "sigs","s": _h("usage: qq sigs [--no-deps] [--no-std] [--pub] [--layout] [--lines] [--json] [--timings] [files...]   s=--no-deps --lines", "Print compact API signatures (--no-deps without --layout skips deps & typecheck; --no-std skips std/*; supports std/<mod>).", "qq sigs --no-std --pub --lines src/main.qq")
  elif cmd == "sym": _h("usage: qq sym <Name> [--dense] [--json] [files...]", "Extract exact source of a declaration (name, mod.name, Type.method, mod.Type.method).", "qq sym Pool.alloc_bytes src/main.qq")
  elif cmd == "std": _h("usage: qq std [mod] [--all] [--lines] [--json]", "List stdlib modules (LOC/types/fns/doc) or print signatures for one module (public by default).", "qq std http")
+ elif cmd == "impact": _h("usage: qq impact <Name> [--tests] [--count] [--json] [files...]", "List functions and tests depending on a function or method in loaded files. Depth counts static edges through referenced globals, function values, interface conversions and generated helpers. Dynamic targets are unresolved.", "qq impact Vec.reserve --tests std/vec")
  elif cmd == "refs": _h("usage: qq refs <Name> [--count] [--json] [files...]", "Find sorted AST references/usages of a symbol (sym, mod.sym, Type.method) without typecheck.", "qq refs Pool.alloc_bytes src/main.qq")
  elif cmd in "context","x": _h("usage: qq context <Name> [--dense] [--limit N|--all] [-b N|--bytes N|--json] [files...]   x=--dense", "Definition, callees, refs. -b caps UTF-8 bytes (min 4), an upper bound on byte-level BPE tokens. ... marks omissions.", "qq x Pool.alloc_bytes -b 800 src/main.qq")
  elif cmd in "map","m": _h("usage: qq map [--summary] [--no-edges] [--no-std] [--dead] [--no-verify] [-m M] [--lines] [--json] [--timings] [files...]   m=--summary", "Emit whole-repo module symbol, effect, and dependency map (--no-std omits std/* nodes and edges).", "qq map --summary --no-std src/main.qq")

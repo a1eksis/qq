@@ -1,83 +1,17 @@
-/// Wave-6E AArch64 post-emit optimizer (split into 4 register-rich passes to avoid frame spills):
-/// Pass 0 `_peep_mark`: branch threading (`b`/`b.cc`/`cbz`/`tbz`), `b -> ret`, target/fixup/trap marking.
-/// Pass 1 `_peep_p1`: intra-BB 64-bit imm CSE, STLF (`str`/`ldr`/`stp`/`ldp`), `mov`/`uxtb` & dead-mov cleanup.
-/// Pass 2 `_peep_p2`: `b +1`, `b.cc+b`, `ldp`/`stp` fusion, `str xzr`, `add fp+mem`, `and/cset+cmp#0`, X0-bounce.
-/// Pass 3 `_peep_compact`: frameless-leaf in-place word compaction and intra-fn/fixup/trap remapping.
-
+/// Wave-6E+ AArch64 post-emit optimizer (4 register-rich passes, <=500 lines).
 import a64_gen.*; import a64_asm.*; import ast.*
 
-_kill_r(sb *byte, sv *uint, va, r uint) uint:
- rb = r as byte
- for wi..4:
-  if (va & ((1 as uint) << wi)) == 0: continue
-  v = trust { sv[wi] }; rem = v; base = wi << 6
-  while rem != 0:
-   k = ctz(rem); rem &= rem - 1
-   if (trust { sb[base + k] } & 31) == rb: v ^= (1 as uint) << k
-  trust { sv[wi] = v }
-  if v == 0: va ^= (1 as uint) << wi
- va
+_kill_copy(csrc *byte, cmask, r uint) uint:
+ if cmask == 0: return 0
+ cm = cmask & ~((1 as uint) << r); m = cm
+ trust { while m != 0 { d = ctz(m); m &= m - 1; if (csrc[d] as uint) == r: cm ^= (1 as uint) << d } }
+ cm
 
-// Conservative GPR read/write status for `r` (< 31): 0 = neither, 1 = writes `r` (no read), 2 = reads `r` or unknown.
-_rw_reg(w, r uint) uint:
- if (w & 0xff800000) == 0xd2800000 || (w & 0xff800000) == 0x92800000 || (w & 0xff8003e0) == 0xb20003e0 || (w & 0x9f000000) == 0x90000000:
-  return if (w & 31) == r: 1 else: 0
- if (w & 0xff800000) == 0xf2800000: return if (w & 31) == r: 2 else: 0
- if (w & 0x7fe0ffe0) == 0x2a0003e0: return if ((w >> 16) & 31) == r: 2 elif (w & 31) == r: 1 else: 0
- if (w & 0x3f800000) == 0x11000000 || (w & 0x3fc00000) == 0x39400000 || (w & 0x3fe00c00) == 0x38400000 || (w & 0x3f800000) == 0x13000000 || (w & 0x3f800000) == 0x12000000 || (w & 0x7fe00000) == 0x5ac00000:
-  return if ((w >> 5) & 31) == r: 2 elif (w & 31) == r: 1 else: 0
- if (w & 0x3fc00000) == 0x39000000 || (w & 0x3fe00c00) == 0x38000000: return if (w & 31) == r || ((w >> 5) & 31) == r: 2 else: 0
- if (w & 0x3fe00c00) == 0x38600800: return if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: 2 elif (w & 31) == r: 1 else: 0
- if (w & 0x3fe00c00) == 0x38200800: return if (w & 31) == r || ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: 2 else: 0
- if (w & 0xffc00000) == 0xa9400000: return if ((w >> 5) & 31) == r: 2 elif (w & 31) == r || ((w >> 10) & 31) == r: 1 else: 0
- if (w & 0xffc00000) == 0xa9000000: return if (w & 31) == r || ((w >> 10) & 31) == r || ((w >> 5) & 31) == r: 2 else: 0
- if (w & 0x7f80001f) == 0x7100001f || (w & 0x7f80001f) == 0x7200001f: return if ((w >> 5) & 31) == r: 2 else: 0
- if (w & 0x1f200000) == 0x0b000000 || (w & 0x1f000000) == 0x0a000000 || (w & 0x7fe04000) == 0x1ac00000 || (w & 0x7fe00800) == 0x1a800000 || (w & 0x7fe0fc00) == 0x1b007c00 || (w & 0xffe0fc00) == 0x9bc07c00 || (w & 0xffe0fc00) == 0x9b407c00:
-  if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: return 2
-  return if (w & 31) == r: 1 else: 0
- if (w & 0x7fe00000) == 0x1b000000:
-  if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r || ((w >> 10) & 31) == r: return 2
-  return if (w & 31) == r: 1 else: 0
- if (w & 0x7fbffc00) == 0x1e260000 || (w & 0xffbefc00) == 0x9e380000: return if (w & 31) == r: 1 else: 0
- if (w & 0x7fbffc00) == 0x1e270000 || (w & 0xffbefc00) == 0x9e220000: return if ((w >> 5) & 31) == r: 2 else: 0
- if (w & 0xffbe0000) == 0x1e200000 || (w & 0xffa00000) == 0x1f000000: return 0
- 2
-
-_reg_dead_after(wp *word, tp *uint, tot, idx, r uint, ret_x1 bool) bool:
- k = idx + 1; steps = 0
+_can_kill_copy(wp *word, tp *uint, tot, ci, i, didx, r uint, ret_x1 bool) bool:
+ if ci >= i || !peep_reg_dead(wp, tp, tot, didx, r, ret_x1): return false
  trust:
-  while k < tot && steps < 12:
-   if (tp[k >> 6] & ((1 as uint) << (k & 63))) != 0: return false
-   w = wp[k] as uint
-   if w == 0 { k++; continue }
-   steps++
-   if w == 0xd65f03c0: return r != 0 && (r != 1 || !ret_x1) && r < 19
-   if (w & 0x18000000) == 0x10000000 && ((w & 0x7c000000) == 0x14000000 || (w & 0xff000010) == 0x54000000 || (w & 0x7c000000) == 0x34000000 || (w & 0xffbffc1f) == 0xd61f0000): return false
-   rw = _rw_reg(w, r)
-   if rw == 1: return true
-   if rw == 2: return false
-   k++
- false
-
-_is_sub_rm_op(w, rd uint) bool:
- if ((w >> 16) & 31) != rd || ((w >> 5) & 31) == rd: return false
- (w & 0x1f200000) == 0x0b000000 || (w & 0x1f000000) == 0x0a000000 || (w & 0x7fe0fc00) == 0x1b007c00 || (w & 0xffe0fc00) == 0x9bc07c00 || (w & 0xffe0fc00) == 0x9b407c00 || ((w & 0x7fe00000) == 0x1b000000 && ((w >> 10) & 31) != rd)
-
-_thread_tgt(wp *word, tot, self, t uint) uint:
- cur = t
- trust:
-  for _h..4:
-   if cur >= tot || cur == self: break
-   w = wp[cur] as uint
-   if w == 0:
-    nx = cur + 1; while nx < tot && wp[nx] == (0 as word): nx++
-    if nx < tot && nx != self { cur = nx; continue }
-    break
-   if (w & 0xfc000000) != 0x14000000: break
-   nt = (cur as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
-   if nt < 0 || (nt as uint) >= tot || (nt as uint) == cur || (nt as uint) == self: break
-   cur = nt as uint
- cur
+  for k in (ci + 1)..i { if (tp[k >> 6] & ((1 as uint) << (k & 63))) != 0: return false; wk = wp[k] as uint; if wk != 0 && peep_rw_reg(wk, r) != 0: return false }
+ true
 
 // Pass 0: frameless-leaf branch threading + target marking. Returns bit 0 = has_del, bit 1 = has_jtab.
 _peep_mark(wp *word, tp *uint, tot uint) uint:
@@ -86,70 +20,78 @@ _peep_mark(wp *word, tp *uint, tot uint) uint:
   for _k..nw: tp[_k] = 0
   tp[0] = 1
   for i..tot:
-   w = wp[i] as uint
-   if w == 0 { flags |= 1; continue }
+   w = wp[i] as uint; if w == 0 { flags |= 1; continue }
    if (w & 0x18000000) == 0x10000000:
     if (w & 0xfc000000) == 0x14000000:
      t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
      if t >= 0 && (t as uint) < tot:
       wt = wp[t as uint] as uint
-      nt = if wt == 0 || (wt & 0xfc000000) == 0x14000000: _thread_tgt(wp, tot, i, t as uint) else: t as uint
+      nt = if wt == 0 || (wt & 0xfc000000) == 0x14000000: peep_thread_tgt(wp, tot, i, t as uint) else: t as uint
       if wp[nt] == (0xd65f03c0 as word): wp[i] = 0xd65f03c0 as word
       else { if nt != (t as uint): wp[i] = (0x14000000 | ((((nt as int) - (i as int)) as uint) & 0x03ffffff)) as word; tp[nt >> 6] |= (1 as uint) << (nt & 63) }
-    elif (w & 0xfc000000) == 0x94000000:
-     t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
-     if t >= 0 && (t as uint) < tot { u = t as uint; tp[u >> 6] |= (1 as uint) << (u & 63) }
+    elif (w & 0xfc000000) == 0x94000000 { t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38); if t >= 0 && (t as uint) < tot { u = t as uint; tp[u >> 6] |= (1 as uint) << (u & 63) } }
     elif (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000:
      t = (i as int) + (((((w >> 5) & 0x7ffff) << 45) as int) >> 45)
      if t >= 0 && (t as uint) < tot:
-      wt = wp[t as uint] as uint
-      nt = if wt == 0 || (wt & 0xfc000000) == 0x14000000: _thread_tgt(wp, tot, i, t as uint) else: t as uint
+      wt = wp[t as uint] as uint; nt = if wt == 0 || (wt & 0xfc000000) == 0x14000000: peep_thread_tgt(wp, tot, i, t as uint) else: t as uint
       nd = (nt as int) - (i as int)
       u = if nt != (t as uint) && nd >= -262144 && nd < 262144 { wp[i] = ((w & 0xff00001f) | (((nd as uint) & 0x7ffff) << 5)) as word; nt } else: t as uint
       tp[u >> 6] |= (1 as uint) << (u & 63)
     elif (w & 0x7e000000) == 0x36000000:
      t = (i as int) + (((((w >> 5) & 0x3fff) << 50) as int) >> 50)
      if t >= 0 && (t as uint) < tot:
-      wt = wp[t as uint] as uint
-      nt = if wt == 0 || (wt & 0xfc000000) == 0x14000000: _thread_tgt(wp, tot, i, t as uint) else: t as uint
+      wt = wp[t as uint] as uint; nt = if wt == 0 || (wt & 0xfc000000) == 0x14000000: peep_thread_tgt(wp, tot, i, t as uint) else: t as uint
       nd = (nt as int) - (i as int)
       u = if nt != (t as uint) && nd >= -8192 && nd < 8192 { wp[i] = ((w & 0xfff8001f) | (((nd as uint) & 0x3fff) << 5)) as word; nt } else: t as uint
       tp[u >> 6] |= (1 as uint) << (u & 63)
     elif (w & 0x9f000000) == 0x10000000:
      d = (((((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)) << 43) as int) >> 43) >> 2; flags |= 2
-     tp[i >> 6] |= (1 as uint) << (i & 63)
-     if i + 1 < tot: tp[(i + 1) >> 6] |= (1 as uint) << ((i + 1) & 63)
-     if i + 2 < tot: tp[(i + 2) >> 6] |= (1 as uint) << ((i + 2) & 63)
+     tp[i >> 6] |= (1 as uint) << (i & 63); if i + 1 < tot { tp[(i + 1) >> 6] |= (1 as uint) << ((i + 1) & 63) }; if i + 2 < tot { tp[(i + 2) >> 6] |= (1 as uint) << ((i + 2) & 63) }
      jt = (i as int) + d
-     if jt >= 0 && (jt as uint) < tot:
-      jk = jt as uint; tp[jk >> 6] |= (1 as uint) << (jk & 63)
-      while jk < tot && (((wp[jk] as uint) & 0xfc000000) == 0x14000000 || wp[jk] == (0xd65f03c0 as word)) { tp[jk >> 6] |= (1 as uint) << (jk & 63); jk++ }
+     if jt >= 0 && (jt as uint) < tot { jk = jt as uint; tp[jk >> 6] |= (1 as uint) << (jk & 63); while jk < tot && (((wp[jk] as uint) & 0xfc000000) == 0x14000000 || wp[jk] == (0xd65f03c0 as word)) { tp[jk >> 6] |= (1 as uint) << (jk & 63); jk++ } }
  flags
 
-// Pass 1: intra-BB STLF forwarding + 64-bit imm CSE + mov/uxtb & dead-mov cleanup (8 params — zero stack args!).
-_peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, sw_sf, body_rx, tot, fx_n uint) bool:
+// Pass 1: fused pre-STLF `add+mem`/`mov#0+str`, 64-bit imm CSE, 31-reg copy-prop, STLF, `uxtb`.
+_peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, sw_sf, body_rx, tot_fxn uint) bool:
  sw = sw_sf & 0xffffffff; fi_cur = sw_sf >> 32
  i = body_rx & 0xffffffff; ret_x1 = (body_rx >> 63) != 0
- sv uint[4] = [0, 0, 0, 0]; ivals uint[31]
- vany = 0 as uint; rmask = 0 as uint; pmov = 0 as uint; pmov_i = 0 as uint; z8 = 0 as uint; imask = 0 as uint
+ tot = tot_fxn & 0xffffffff; fx_n = tot_fxn >> 32
+ sv uint[4] = [0, 0, 0, 0]; ivals uint[31]; csrc byte[31]; cidx uint[31]
+ vany = 0 as uint; rmask = 0 as uint; cmask = 0 as uint; z8 = 0 as uint; imask = 0 as uint
  has_del = false
  trust:
   while i < tot:
    w = wp[i] as uint
    if w == 0 { i++; continue }
-   if (vany | pmov | z8 | imask) != 0 && (tp[i >> 6] & ((1 as uint) << (i & 63))) != 0:
+   if (vany | cmask | z8 | imask) != 0 && (tp[i >> 6] & ((1 as uint) << (i & 63))) != 0:
     while fi_cur < fx_n && fx_p[fi_cur].idx < sw + i: fi_cur++
-    if w == 0xd503201f && fi_cur < fx_n && fx_p[fi_cur].idx == sw + i && fx_p[fi_cur].kind >= FX_RO:
-     rd_fx = fx_p[fi_cur].b; pmov = 0
-     if rd_fx == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; z8 = 0; imask = 0 }
-     elif rd_fx < 31 { rb = (1 as uint) << rd_fx; if (rmask & rb) != 0 { rmask ^= rb; vany = _kill_r(sb, sv.ptr, vany, rd_fx) }; z8 &= ~rb; imask &= ~rb }
+    if w == 0xd503201f && (tp[(((tot + 63) >> 6) << 1) + (i >> 6)] & ((1 as uint) << (i & 63))) == 0 && fi_cur < fx_n && fx_p[fi_cur].idx == sw + i && fx_p[fi_cur].kind >= FX_RO:
+     rd_fx = fx_p[fi_cur].b
+     if rd_fx == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0 }
+     elif rd_fx < 31 { rb = (1 as uint) << rd_fx; if (rmask & rb) != 0 { rmask ^= rb; vany = peep_kill_r(sb, sv.ptr, vany, rd_fx) }; cmask = _kill_copy(csrc.ptr, cmask, rd_fx); z8 &= ~rb; imask &= ~rb }
      fi_cur++; i += 2; continue
     if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }
-    pmov = 0; z8 = 0; imask = 0
+    cmask = 0; z8 = 0; imask = 0
    if w == 0xd503201f { i++; continue }
    hi = w >> 24
+   // 1a0. Pre-STLF `add r, rb, #imm12; mem [r, #off]` -> `mem [rb, #imm12 + off]` (ANY rb < 31!)
+   if hi == 0x91 && (w & 0xffc00000) == 0x91000000:
+    r = w & 31; rb = (w >> 5) & 31
+    if r < 31 && rb < 31 && r != rb:
+     j = i + 1; while j < tot && wp[j] == (0 as word): j++
+     if j < tot && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0:
+      w2 = wp[j] as uint; imm12 = (w >> 10) & 0xfff
+      if ((w2 >> 5) & 31) == r:
+       if (w2 & 0x3f800000) == 0x39000000:
+        sz = w2 >> 30; is_ld = (w2 & 0x00400000) != 0; rt = w2 & 31; nb = imm12 + (((w2 >> 10) & 0xfff) << sz)
+        if (nb & ((1 << sz) - 1)) == 0 && (nb >> sz) <= 4095 && ((is_ld && rt == r) || ((is_ld || rt != r) && peep_reg_dead(wp, tp, tot, j, r, ret_x1))):
+         wp[j] = ((w2 & 0xffc0001f) | ((nb >> sz) << 10) | (rb << 5)) as word; wp[i] = 0 as word; has_del = true; i = j; continue
+       elif (w2 & 0xff800000) == 0xa9000000 && (imm12 & 7) == 0:
+        imm7 = (w2 >> 15) & 0x7f; is_ld = (w2 & 0x00400000) != 0; r1 = w2 & 31; r2 = (w2 >> 10) & 31
+        if (imm7 & 0x40) == 0 && (imm12 >> 3) + imm7 <= 63 && ((is_ld && (r1 == r || r2 == r)) || ((is_ld || (r1 != r && r2 != r)) && peep_reg_dead(wp, tp, tot, j, r, ret_x1))):
+         wp[j] = ((w2 & 0xffc07c1f) | (((imm12 >> 3) + imm7) << 15) | (rb << 5)) as word; wp[i] = 0 as word; has_del = true; i = j; continue
    if ((0x060c >> (hi & 15)) & 1) != 0:
-    // 1a. 64-bit movz/movn (+ movk chain) CSE & duplicate elimination
+    // 1a. 64-bit movz/movn (+ movk chain) CSE, pre-STLF `mov #0; str -> str xzr`, & dup elim
     if (hi == 0xd2 || hi == 0x92) && ((w & 0xff800000) == 0xd2800000 || (w & 0xff800000) == 0x92800000):
      rd = w & 31
      if rd < 31:
@@ -161,7 +103,13 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, sw_sf, body_rx, tot, fx_n ui
        if (w2 & 0xff800000) == 0xf2800000 && (w2 & 31) == rd { sh = ((w2 >> 21) & 3) << 4; v = (v & ~((0xffff as uint) << sh)) | (((w2 >> 5) & 0xffff) << sh); j++ }
        else: break
       clen = j - i; rbit = (1 as uint) << rd
-      if (imask & rbit) != 0 && ivals[rd] == v { for k in i..j { wp[k] = 0 as word }; has_del = true; pmov = 0; i = j; continue }
+      if v == 0 && clen == 1:
+       j2 = j; while j2 < tot && wp[j2] == (0 as word): j2++
+       if j2 < tot && (tp[j2 >> 6] & ((1 as uint) << (j2 & 63))) == 0:
+        w2 = wp[j2] as uint
+        if (w2 & 0x3fc00000) == 0x39000000 && (w2 & 31) == rd && ((w2 >> 5) & 31) != rd && peep_reg_dead(wp, tp, tot, j2, rd, ret_x1):
+         wp[j2] = (w2 | 31) as word; wp[i] = 0 as word; has_del = true; i = j2; continue
+      if (imask & rbit) != 0 && ivals[rd] == v { for k in i..j { wp[k] = 0 as word }; has_del = true; i = j; continue }
       if clen >= 2 && imask != 0:
        hit_r = 31; m = imask
        while m != 0 { r = ctz(m); m &= m - 1; if ivals[r] == v { hit_r = r; break } }
@@ -169,138 +117,152 @@ _peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, sw_sf, body_rx, tot, fx_n ui
         did_sub = false
         if j < tot && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0:
          wn = wp[j] as uint
-         if _is_sub_rm_op(wn, rd) && ((wn & 31) == rd || _reg_dead_after(wp, tp, tot, j, rd, ret_x1)):
-          wp[j] = ((wn & ~(31 << 16)) | (hit_r << 16)) as word; for k in i..j { wp[k] = 0 as word }; has_del = true; pmov = 0; did_sub = true
-         elif (wn & 0x7fbffc00) == 0x1e270000 && ((wn >> 5) & 31) == rd && _reg_dead_after(wp, tp, tot, j, rd, ret_x1):
-          wp[j] = ((wn & ~(31 << 5)) | (hit_r << 5)) as word; for k in i..j { wp[k] = 0 as word }; has_del = true; pmov = 0; did_sub = true
+         if peep_is_sub_rm(wn, rd) && ((wn & 31) == rd || peep_reg_dead(wp, tp, tot, j, rd, ret_x1)):
+          wp[j] = ((wn & ~(31 << 16)) | (hit_r << 16)) as word; for k in i..j { wp[k] = 0 as word }; has_del = true; did_sub = true
+         elif (wn & 0x7fbffc00) == 0x1e270000 && ((wn >> 5) & 31) == rd && peep_reg_dead(wp, tp, tot, j, rd, ret_x1):
+          wp[j] = ((wn & ~(31 << 5)) | (hit_r << 5)) as word; for k in i..j { wp[k] = 0 as word }; has_del = true; did_sub = true
         if !did_sub:
-         wp[i] = (0xaa0003e0 | (hit_r << 16) | rd) as word
-         for k in (i + 1)..j: wp[k] = 0 as word
-         has_del = true
-         if rd == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 } }
-         elif (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rd) }
-         ivals[rd] = v; imask |= rbit
-         if v <= 0xff: z8 |= rbit else: z8 &= ~rbit
-         pmov = if rd == 29: 0 else: ((rd + 1) << 5) | hit_r; pmov_i = i
+         wp[i] = (0xaa0003e0 | (hit_r << 16) | rd) as word; for k in (i + 1)..j { wp[k] = 0 as word }; has_del = true
+         if rd == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0 }
+         else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; cmask = _kill_copy(csrc.ptr, cmask, rd); csrc[rd] = hit_r as byte; cidx[rd] = i; cmask |= rbit }
+         ivals[rd] = v; imask |= rbit; if v <= 0xff: z8 |= rbit else: z8 &= ~rbit
         i = j; continue
-      pmov = 0
-      if rd == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; z8 = 0; imask = 0 }
-      else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rd) }; ivals[rd] = v; imask |= rbit; if v <= 0xff: z8 |= rbit else: z8 &= ~rbit }
+      if rd == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0 }
+      else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; cmask = _kill_copy(csrc.ptr, cmask, rd); ivals[rd] = v; imask |= rbit; if v <= 0xff: z8 |= rbit else: z8 &= ~rbit }
       i = j; continue
-    // 1b. 64-bit reg-to-reg mov tracking, chain-folding, and dead-mov cleanup
+    // 1b. 31-reg copy propagation, chain-folding, and dead-mov cleanup
     if hi == 0xaa && (w & 0xffe0ffe0) == 0xaa0003e0:
      d1 = w & 31; s1 = (w >> 16) & 31
      if d1 < 31 && s1 < 31:
       rbit = (1 as uint) << d1; sbit = (1 as uint) << s1
-      if d1 == s1 || ((imask & rbit) != 0 && (imask & sbit) != 0 && ivals[d1] == ivals[s1]):
+      if d1 == s1 || ((imask & rbit) != 0 && (imask & sbit) != 0 && ivals[d1] == ivals[s1]) || ((cmask & rbit) != 0 && (csrc[d1] as uint) == s1) || ((cmask & sbit) != 0 && (csrc[s1] as uint) == d1):
        wp[i] = 0 as word; has_del = true; i++; continue
-      if pmov != 0:
-       d0 = (pmov >> 5) - 1; s0 = pmov & 31
-       if (d1 == s0 && s1 == d0) || (d1 == d0 && s1 == s0) { wp[i] = 0 as word; has_del = true; i++; continue }
-       elif s1 == d0 && d1 != d0 && d1 != s0:
-        wp[i] = (0xaa0003e0 | (s0 << 16) | d1) as word
-        if (tp[i >> 6] & ((1 as uint) << (i & 63))) == 0 && _reg_dead_after(wp, tp, tot, i, d0, ret_x1):
-         wp[pmov_i] = 0 as word; has_del = true; d0b = (1 as uint) << d0; imask &= ~d0b; z8 &= ~d0b
-        pmov = if d1 == 29: 0 else: ((d1 + 1) << 5) | s0; pmov_i = i
-       else { pmov = if d1 == 29: 0 else: ((d1 + 1) << 5) | s1; pmov_i = i }
-      else { pmov = if d1 == 29: 0 else: ((d1 + 1) << 5) | s1; pmov_i = i }
-      if d1 == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; imask = 0; z8 = 0 }
-      else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, d1) }; if (imask & sbit) != 0 { ivals[d1] = ivals[s1]; imask |= rbit } else { imask &= ~rbit }; if (z8 & sbit) != 0: z8 |= rbit else: z8 &= ~rbit }
+      if (cmask & sbit) != 0:
+       orig = csrc[s1] as uint
+       if orig == d1 { wp[i] = 0 as word; has_del = true; i++; continue }
+       wp[i] = (0xaa0003e0 | (orig << 16) | d1) as word
+       ci = cidx[s1]
+       if _can_kill_copy(wp, tp, tot, ci, i, i, s1, ret_x1):
+        wp[ci] = 0 as word; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, s1); imask &= ~sbit; z8 &= ~sbit
+       s1 = orig; sbit = (1 as uint) << s1
+      if d1 == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; imask = 0; z8 = 0 }
+      else:
+       if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, d1) }
+       cmask = _kill_copy(csrc.ptr, cmask, d1); csrc[d1] = s1 as byte; cidx[d1] = i; cmask |= rbit
+       if (imask & sbit) != 0 { ivals[d1] = ivals[s1]; imask |= rbit } else { imask &= ~rbit }
+       if (z8 & sbit) != 0: z8 |= rbit else: z8 &= ~rbit
      else:
-      pmov = 0
-      if d1 == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; imask = 0; z8 = 0 }
-      elif d1 < 31 { rbit = (1 as uint) << d1; if (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, d1) }; if s1 == 31 { ivals[d1] = 0; imask |= rbit; z8 |= rbit } else { imask &= ~rbit; z8 &= ~rbit } }
+      if d1 == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; imask = 0; z8 = 0 }
+      elif d1 < 31 { rbit = (1 as uint) << d1; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, d1) }; cmask = _kill_copy(csrc.ptr, cmask, d1); if s1 == 31 { ivals[d1] = 0; imask |= rbit; z8 |= rbit } else { imask &= ~rbit; z8 &= ~rbit } }
      i++; continue
-    // 1c. FP-relative str/ldr/stp/ldp STLF forwarding
-    if (hi & 0x3f) == 0x39 && ((w >> 5) & 31) == 29:
-     pmov = 0; sz = w >> 30; boff = ((w >> 10) & 0xfff) << sz; rt = w & 31
+    // 1c. FP-relative str/ldr/stp/ldp STLF forwarding (+ copy-prop into FP store!)
+    if (w & 0x3f800000) == 0x39000000 && ((w >> 5) & 31) == 29:
+     sz = w >> 30; boff = ((w >> 10) & 0xfff) << sz; rt = w & 31
      if (w & 0x00400000) == 0:
+      if rt < 31 && (cmask & ((1 as uint) << rt)) != 0:
+       orig = csrc[rt] as uint; wp[i] = ((w & 0xffffffe0) | orig) as word
+       ci = cidx[rt]
+       if _can_kill_copy(wp, tp, tot, ci, i, i, rt, ret_x1):
+        wp[ci] = 0 as word; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, rt); imask &= ~((1 as uint) << rt); z8 &= ~((1 as uint) << rt)
+       rt = orig
       if boff < 2048:
        si = boff >> 3; wi = si >> 6; sbit = (1 as uint) << (si & 63)
        if sz != 1 && (boff & 7) == 0 { sb[si] = (((if sz == 3: 0 elif sz == 2: 1 else: 2) << 5) | rt) as byte; sv[wi] |= sbit; vany |= (1 as uint) << wi; if rt < 31: rmask |= (1 as uint) << rt }
        else { sv[wi] &= ~sbit; if sv[wi] == 0: vany &= ~((1 as uint) << wi) }
       i++; continue
      if sz != 1 && boff < 2048 && (boff & 7) == 0:
-      si = boff >> 3; wi = si >> 6; sbit = (1 as uint) << (si & 63)
-      wt = if sz == 3: 0 elif sz == 2: 1 else: 2; hit = false
+      si = boff >> 3; wi = si >> 6; sbit = (1 as uint) << (si & 63); wt = if sz == 3: 0 elif sz == 2: 1 else: 2; hit = false
       if (sv[wi] & sbit) != 0 && rt < 31:
        ent = sb[si] as uint; cw = ent >> 5; cr = ent & 31
        if cw <= wt:
         hit = true; rbit = (1 as uint) << rt
-        if cr == 31 { wp[i] = (0xd2800000 | rt) as word; if rt == 29 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 } elif (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rt) }; ivals[rt] = 0; imask |= rbit }
+        if cr == 31 { wp[i] = (0xd2800000 | rt) as word; if rt == 29 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0; cmask = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; cmask = _kill_copy(csrc.ptr, cmask, rt) }; ivals[rt] = 0; imask |= rbit }
         elif wt == 0:
          if rt == cr { wp[i] = 0 as word; has_del = true }
          else:
           wp[i] = (0xaa0003e0 | (cr << 16) | rt) as word
-          if rt == 29 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 } elif (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rt) }
-          if rt != 29 { pmov = ((rt + 1) << 5) | cr; pmov_i = i }
+          if rt == 29 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0; cmask = 0 }
+          else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; cmask = _kill_copy(csrc.ptr, cmask, rt); csrc[rt] = cr as byte; cidx[rt] = i; cmask |= rbit }
           if (imask & ((1 as uint) << cr)) != 0 { ivals[rt] = ivals[cr]; imask |= rbit } else { imask &= ~rbit }
-        elif wt == 1 { wp[i] = (0x2a0003e0 | (cr << 16) | rt) as word; if rt == 29 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 } elif (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rt) }; imask &= ~rbit }
+        elif wt == 1 { wp[i] = (0x2a0003e0 | (cr << 16) | rt) as word; if rt == 29 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0; cmask = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; cmask = _kill_copy(csrc.ptr, cmask, rt) }; imask &= ~rbit }
         else:
          if rt == cr && (z8 & ((1 as uint) << cr)) != 0 { wp[i] = 0 as word; has_del = true }
-         else { wp[i] = (0x53001c00 | (cr << 5) | rt) as word; if rt == 29 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 } elif (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rt) }; imask &= ~rbit }
+         else { wp[i] = (0x53001c00 | (cr << 5) | rt) as word; if rt == 29 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0; cmask = 0 } else { if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; cmask = _kill_copy(csrc.ptr, cmask, rt) }; imask &= ~rbit }
       if !hit:
-       if rt == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; imask = 0 }
-       elif rt < 31 { rbit = (1 as uint) << rt; if (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rt) }; imask &= ~rbit; sb[si] = ((wt << 5) | rt) as byte; sv[wi] |= sbit; vany |= (1 as uint) << wi; rmask |= rbit }
+       if rt == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; imask = 0 }
+       elif rt < 31 { rbit = (1 as uint) << rt; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; cmask = _kill_copy(csrc.ptr, cmask, rt); imask &= ~rbit; sb[si] = ((wt << 5) | rt) as byte; sv[wi] |= sbit; vany |= (1 as uint) << wi; rmask |= rbit }
      else:
-      if rt == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; imask = 0 }
-      elif rt < 31 { rbit = (1 as uint) << rt; if (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rt) }; imask &= ~rbit }
+      if rt == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; imask = 0 }
+      elif rt < 31 { rbit = (1 as uint) << rt; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rt) }; cmask = _kill_copy(csrc.ptr, cmask, rt); imask &= ~rbit }
      if rt == 29 { z8 = 0 } elif rt < 31 { if sz == 0 { z8 |= (1 as uint) << rt } else { z8 &= ~((1 as uint) << rt) } }
      i++; continue
     if hi == 0xa9 && ((w >> 5) & 31) == 29:
-     pmov = 0; imm7 = (w >> 15) & 0x7f; r1 = w & 31; r2 = (w >> 10) & 31
+     imm7 = (w >> 15) & 0x7f; r1 = w & 31; r2 = (w >> 10) & 31
      if (w & 0x00400000) == 0:
       if (imm7 & 0x40) == 0 && imm7 < 255:
        wi1 = imm7 >> 6; sb[imm7] = r1 as byte; sv[wi1] |= (1 as uint) << (imm7 & 63); vany |= (1 as uint) << wi1; if r1 < 31: rmask |= (1 as uint) << r1
        s2 = imm7 + 1; wi2 = s2 >> 6; sb[s2] = r2 as byte; sv[wi2] |= (1 as uint) << (s2 & 63); vany |= (1 as uint) << wi2; if r2 < 31: rmask |= (1 as uint) << r2
       elif vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }
      else:
-      if r1 == 29 || r2 == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; z8 = 0; imask = 0 }
+      if r1 == 29 || r2 == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0 }
       else:
-       if r1 < 31 { rb1 = (1 as uint) << r1; if (rmask & rb1) != 0 { rmask ^= rb1; vany = _kill_r(sb, sv.ptr, vany, r1) }; z8 &= ~rb1; imask &= ~rb1 }
-       if r2 < 31 { rb2 = (1 as uint) << r2; if (rmask & rb2) != 0 { rmask ^= rb2; vany = _kill_r(sb, sv.ptr, vany, r2) }; z8 &= ~rb2; imask &= ~rb2 }
+       if r1 < 31 { rb1 = (1 as uint) << r1; if (rmask & rb1) != 0 { rmask ^= rb1; vany = peep_kill_r(sb, sv.ptr, vany, r1) }; cmask = _kill_copy(csrc.ptr, cmask, r1); z8 &= ~rb1; imask &= ~rb1 }
+       if r2 < 31 { rb2 = (1 as uint) << r2; if (rmask & rb2) != 0 { rmask ^= rb2; vany = peep_kill_r(sb, sv.ptr, vany, r2) }; cmask = _kill_copy(csrc.ptr, cmask, r2); z8 &= ~rb2; imask &= ~rb2 }
        if (imm7 & 0x40) == 0 && imm7 < 255 && r1 < 31 && r2 < 31:
         wi1 = imm7 >> 6; sb[imm7] = r1 as byte; sv[wi1] |= (1 as uint) << (imm7 & 63); vany |= (1 as uint) << wi1; rmask |= (1 as uint) << r1
         s2 = imm7 + 1; wi2 = s2 >> 6; sb[s2] = r2 as byte; sv[wi2] |= (1 as uint) << (s2 & 63); vany |= (1 as uint) << wi2; rmask |= (1 as uint) << r2
      i++; continue
     // 1d. Redundant uxtb elimination
     if hi == 0x53 && (w & 0xfffffc00) == 0x53001c00:
-     pmov = 0; rd = w & 31; rn = (w >> 5) & 31
+     rd = w & 31; rn = (w >> 5) & 31
      if rd == rn && rd < 31 && (z8 & ((1 as uint) << rd)) != 0 { wp[i] = 0 as word; has_del = true }
-     elif rd == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; z8 = 0; imask = 0 }
-     elif rd < 31 { rbit = (1 as uint) << rd; if (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rd) }; z8 |= rbit; imask &= ~rbit }
+     elif rd == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0 }
+     elif rd < 31 { rbit = (1 as uint) << rd; if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }; cmask = _kill_copy(csrc.ptr, cmask, rd); z8 |= rbit; imask &= ~rbit }
      i++; continue
-   // 1e. General instruction state maintenance (inlined classifier — zero BL calls)
-   pmov = 0
-   if (vany | z8 | imask) != 0:
-    if (w & 0x7c000000) == 0x14000000 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; z8 = 0; imask = 0; i++; continue }
+   // 1d2. Copy-prop into cbz/cbnz
+   if cmask != 0 && (w & 0x7e000000) == 0x34000000:
+    rt = w & 31
+    if rt < 31 && (cmask & ((1 as uint) << rt)) != 0:
+     orig = csrc[rt] as uint; wp[i] = ((w & 0xffffffe0) | orig) as word
+     ci = cidx[rt]
+     if _can_kill_copy(wp, tp, tot, ci, i, i - 1, rt, ret_x1):
+      wp[ci] = 0 as word; has_del = true; cmask = _kill_copy(csrc.ptr, cmask, rt); imask &= ~((1 as uint) << rt); z8 &= ~((1 as uint) << rt)
+    i++; continue
+   // 1e. General instruction state maintenance (`k=4` non-FP store preserves imask/z8/cmask!)
+   if (vany | cmask | z8 | imask) != 0:
+    if (w & 0x7c000000) == 0x14000000 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0; i++; continue }
     if (w & 0xff000010) == 0x54000000 || (w & 0x7c000000) == 0x34000000 { i++; continue }
     g5 = (w >> 25) & 15; k = 3
     if g5 == 8 || g5 == 9 { b = w & 0x1f800000; if b == 0x11000000 || b == 0x12800000 || b == 0x12000000 || b == 0x13000000 || (w & 0x1f000000) == 0x10000000 || (w & 0x1fa00000) == 0x13800000: k = 1 }
     elif g5 == 5 || g5 == 13 { if (w & 0x1f000000) == 0x0a000000 || (w & 0x1f200000) == 0x0b000000 || (w & 0x1fe00000) == 0x0b200000 || (w & 0x1fe00800) == 0x1a800000 || (w & 0x1fe00000) == 0x1ac00000 || (w & 0x5fe00000) == 0x5ac00000 || (w & 0x1f000000) == 0x1b000000: k = 1 }
-    elif (g5 & 5) == 4 { if (w & 0x00c00000) != 0 && ((w & 0x3f000000) == 0x39000000 || (w & 0x3f200c00) == 0x38200800 || (w & 0x3f200c00) == 0x38000000) { k = 1 } elif (w & 0x3fc00000) == 0x29400000 { k = 2 } }
-    elif g5 == 7 || g5 == 15 { if (w & 0x7fbffc00) == 0x1e260000 || (w & 0xffbefc00) == 0x9e380000 { k = 1 } elif (w & 0x7fbffc00) == 0x1e270000 || (w & 0xffbefc00) == 0x9e220000 || (w & 0xffbe0000) == 0x1e200000 || (w & 0xffa00000) == 0x1f000000 { k = 0 } }
+    elif (g5 & 5) == 4:
+     if (w & 0x00c00000) != 0 && ((w & 0x3f000000) == 0x39000000 || (w & 0x3f200c00) == 0x38200800 || (w & 0x3f200c00) == 0x38000000) { k = 1 }
+     elif (w & 0x3fc00000) == 0x29400000 { k = 2 }
+     elif (w & 0xffc00000) == 0xad400000 { k = 0 }
+     elif (w & 0x3fc00000) == 0x39000000 || (w & 0x3fe00c00) == 0x38000000 || (w & 0x3fe00c00) == 0x38200800 || (w & 0xffc00000) == 0xa9000000 || (w & 0xffc00000) == 0xad000000 { k = 4 }
+    elif g5 == 7 || g5 == 15 { if (w & 0x7fbffc00) == 0x1e260000 || (w & 0xffbefc00) == 0x9e380000 { k = 1 } elif (w & 0x7fbffc00) == 0x1e270000 || (w & 0xffbefc00) == 0x9e220000 || (w & 0xffbe0000) == 0x1e200000 || (w & 0xffa00000) == 0x1f000000 || (w & 0xfffffc00) == 0x4f00e400 { k = 0 } }
     if k == 1:
      rd = w & 31
-     if rd == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; z8 = 0; imask = 0 }
+     if rd == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0 }
      elif rd < 31:
       rbit = (1 as uint) << rd
-      if (rmask & rbit) != 0 { rmask ^= rbit; vany = _kill_r(sb, sv.ptr, vany, rd) }
-      imask &= ~rbit
+      if (rmask & rbit) != 0 { rmask ^= rbit; vany = peep_kill_r(sb, sv.ptr, vany, rd) }
+      cmask = _kill_copy(csrc.ptr, cmask, rd); imask &= ~rbit
       if (w & 0xffc00000) == 0x39400000 || (w & 0xffe00c00) == 0x38600800 || (w & 0xffe00c00) == 0x38400000 || ((w & 0xffff0000) == 0x92400000 && ((w >> 10) & 63) <= 7) || (w & 0xffff0fe0) == 0x9a9f07e0: z8 |= rbit else: z8 &= ~rbit
     elif k == 2:
      r1 = w & 31; r2 = (w >> 10) & 31
-     if r1 == 29 || r2 == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; z8 = 0; imask = 0 }
+     if r1 == 29 || r2 == 29 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0 }
      else:
-      if r1 < 31 { rb1 = (1 as uint) << r1; if (rmask & rb1) != 0 { rmask ^= rb1; vany = _kill_r(sb, sv.ptr, vany, r1) }; z8 &= ~rb1; imask &= ~rb1 }
-      if r2 < 31 { rb2 = (1 as uint) << r2; if (rmask & rb2) != 0 { rmask ^= rb2; vany = _kill_r(sb, sv.ptr, vany, r2) }; z8 &= ~rb2; imask &= ~rb2 }
-    elif k == 3 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; z8 = 0; imask = 0 }
+      if r1 < 31 { rb1 = (1 as uint) << r1; if (rmask & rb1) != 0 { rmask ^= rb1; vany = peep_kill_r(sb, sv.ptr, vany, r1) }; cmask = _kill_copy(csrc.ptr, cmask, r1); z8 &= ~rb1; imask &= ~rb1 }
+      if r2 < 31 { rb2 = (1 as uint) << r2; if (rmask & rb2) != 0 { rmask ^= rb2; vany = peep_kill_r(sb, sv.ptr, vany, r2) }; cmask = _kill_copy(csrc.ptr, cmask, r2); z8 &= ~rb2; imask &= ~rb2 }
+    elif k == 4 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 } }
+    elif k == 3 { if vany != 0 { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0; vany = 0; rmask = 0 }; cmask = 0; z8 = 0; imask = 0 }
    elif (hi == 0x39 || hi == 0x38 || hi == 0x92 || hi == 0x9a) && ((w & 0xffc00000) == 0x39400000 || (w & 0xffe00c00) == 0x38600800 || (w & 0xffe00c00) == 0x38400000 || ((w & 0xffff0000) == 0x92400000 && ((w >> 10) & 63) <= 7) || (w & 0xffff0fe0) == 0x9a9f07e0):
     rd = w & 31; if rd < 31 { z8 = (1 as uint) << rd }
    i++
  has_del
 
-// Pass 2: local structural peepholes (only 7 live vars — 100% pinned in registers!).
+// Pass 2: local structural peepholes + generalized ANY-reg producer retargeting.
 _peep_p2(wp *word, tp *uint, tot, body uint, has_jtab, ret_x1 bool) bool:
  has_del = false; i = body
  trust:
@@ -326,7 +288,7 @@ _peep_p2(wp *word, tp *uint, tot, body uint, has_jtab, ret_x1 bool) bool:
        if tu == nj:
         bt = (j as int) + (((((wp[j] as uint) & 0x03ffffff) << 38) as int) >> 38)
         if bt >= 0 && (bt as uint) < tot:
-         nt = _thread_tgt(wp, tot, i, bt as uint); nd = (nt as int) - (i as int)
+         nt = peep_thread_tgt(wp, tot, i, bt as uint); nd = (nt as int) - (i as int)
          if nd >= -262144 && nd < 262144:
           inv = if (w1 & 0xff000010) == 0x54000000: w1 ^ 1 else: w1 ^ 0x01000000
           wp[i] = ((inv & 0xff00001f) | (((nd as uint) & 0x7ffff) << 5)) as word; wp[j] = 0 as word
@@ -334,69 +296,63 @@ _peep_p2(wp *word, tp *uint, tot, body uint, has_jtab, ret_x1 bool) bool:
      i++; continue
    hi = w1 >> 24
    if hi >= 0x8a && ((0x0606 >> (hi & 15)) & 1) != 0:
-    // 2c/2d. Adjacent 64-bit ldr+ldr -> ldp, str+str -> stp
-    if hi == 0xf9:
+    // 2c/2d. Adjacent (and 1-separated) 64-bit ldr+ldr -> ldp, str+str -> stp
+    if hi == 0xf9 && ((w1 & 0xffc00000) == 0xf9400000 || (w1 & 0xffc00000) == 0xf9000000):
+     is_ld = (w1 & 0x00400000) != 0; b1 = (w1 >> 5) & 31; r1 = w1 & 31; q1 = (w1 >> 10) & 0xfff
      j = i + 1; while j < tot && wp[j] == (0 as word): j++
      if j < tot && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0:
-      w2 = wp[j] as uint
-      if (w1 & 0xffc00000) == 0xf9400000 && (w2 & 0xffc00000) == 0xf9400000:
-       b1 = (w1 >> 5) & 31; r1 = w1 & 31; r2 = w2 & 31
-       if b1 == ((w2 >> 5) & 31) && r1 < 31 && r2 < 31 && r1 != r2 && r1 != b1:
-        q1 = (w1 >> 10) & 0xfff; q2 = (w2 >> 10) & 0xfff
-        if q2 == q1 + 1 && q1 <= 63 { wp[i] = (0xa9400000 | (q1 << 15) | (r2 << 10) | (b1 << 5) | r1) as word; wp[j] = 0 as word; has_del = true; i = j + 1; continue }
-        if q1 == q2 + 1 && q2 <= 63 { wp[i] = (0xa9400000 | (q2 << 15) | (r1 << 10) | (b1 << 5) | r2) as word; wp[j] = 0 as word; has_del = true; i = j + 1; continue }
-      elif (w1 & 0xffc00000) == 0xf9000000:
-       if (w2 & 0xffc00000) == 0xf9000000:
-        b1 = (w1 >> 5) & 31
-        if b1 == ((w2 >> 5) & 31):
-         r1 = w1 & 31; r2 = w2 & 31; q1 = (w1 >> 10) & 0xfff; q2 = (w2 >> 10) & 0xfff
-         if q2 == q1 + 1 && q1 <= 63 { wp[i] = (0xa9000000 | (q1 << 15) | (r2 << 10) | (b1 << 5) | r1) as word; wp[j] = 0 as word; has_del = true; i = j + 1; continue }
-         if q1 == q2 + 1 && q2 <= 63 { wp[i] = (0xa9000000 | (q2 << 15) | (r1 << 10) | (b1 << 5) | r2) as word; wp[j] = 0 as word; has_del = true; i = j + 1; continue }
-       i++; continue
-    // 2e. `add r, x29, #imm12; ldr/str/ldp/stp [r, #off]` -> `[x29, #imm12 + off]`
-    elif hi == 0x91 && (w1 & 0xffc003e0) == 0x910003a0:
-     r = w1 & 31
-     if r != 29 && r < 31:
+      w2 = wp[j] as uint; match_op = if is_ld: 0xf9400000 else: 0xf9000000; pair_op = if is_ld: 0xa9400000 else: 0xa9000000
+      if (w2 & 0xffc00000) == match_op && ((w2 >> 5) & 31) == b1:
+       r2 = w2 & 31; q2 = (w2 >> 10) & 0xfff
+       if !is_ld || (r1 < 31 && r2 < 31 && r1 != r2 && r1 != b1):
+        if q2 == q1 + 1 && q1 <= 63 { wp[i] = (pair_op | (q1 << 15) | (r2 << 10) | (b1 << 5) | r1) as word; wp[j] = 0 as word; has_del = true; i = j + 1; continue }
+        if q1 == q2 + 1 && q2 <= 63 { wp[i] = (pair_op | (q2 << 15) | (r1 << 10) | (b1 << 5) | r2) as word; wp[j] = 0 as word; has_del = true; i = j + 1; continue }
+      elif b1 < 31 && ((w2 & 0xff800000) == 0xd2800000 || (w2 & 0xffe0ffe0) == 0xaa0003e0 || (w2 & 0x3f800000) == 0x11000000) && peep_rw_reg(w2, b1) == 0 && (r1 >= 31 || peep_rw_reg(w2, r1) == 0):
+       j2 = j + 1; while j2 < tot && wp[j2] == (0 as word): j2++
+       if j2 < tot && (tp[j2 >> 6] & ((1 as uint) << (j2 & 63))) == 0:
+        w3 = wp[j2] as uint
+        if (w3 & 0xffc00000) == match_op && ((w3 >> 5) & 31) == b1:
+         r2 = w3 & 31; q2 = (w3 >> 10) & 0xfff
+         if (r2 >= 31 || peep_rw_reg(w2, r2) == 0) && (!is_ld || (r1 < 31 && r2 < 31 && r1 != r2 && r1 != b1)):
+          if q2 == q1 + 1 && q1 <= 63 { wp[i] = (pair_op | (q1 << 15) | (r2 << 10) | (b1 << 5) | r1) as word; wp[j2] = 0 as word; has_del = true; i = j; continue }
+          if q1 == q2 + 1 && q2 <= 63 { wp[i] = (pair_op | (q2 << 15) | (r1 << 10) | (b1 << 5) | r2) as word; wp[j2] = 0 as word; has_del = true; i = j; continue }
+    // 2f. `movz r, #imm12; add/sub/cmp rn, r -> add/sub/cmp #imm12`
+    elif hi == 0xd2 && (w1 & 0xffe00000) == 0xd2800000 && ((w1 >> 5) & 0xffff) <= 0xfff:
+     r = w1 & 31; imm = (w1 >> 5) & 0xfff
+     if r < 31:
       j = i + 1; while j < tot && wp[j] == (0 as word): j++
       if j < tot && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0:
-       w2 = wp[j] as uint; imm12 = (w1 >> 10) & 0xfff
-       if ((w2 >> 5) & 31) == r:
-        if (w2 & 0x3f800000) == 0x39000000:
-         sz = w2 >> 30; is_ld = (w2 & 0x00400000) != 0; rt = w2 & 31
-         nb = imm12 + (((w2 >> 10) & 0xfff) << sz)
-         if (nb & ((1 << sz) - 1)) == 0 && (nb >> sz) <= 4095 && ((is_ld && rt == r) || ((is_ld || rt != r) && _reg_dead_after(wp, tp, tot, j, r, ret_x1))):
-          wp[j] = ((w2 & 0xffc0001f) | ((nb >> sz) << 10) | (29 << 5)) as word; wp[i] = 0 as word; has_del = true; i = j; continue
-        elif (w2 & 0xff800000) == 0xa9000000 && (imm12 & 7) == 0:
-         imm7 = (w2 >> 15) & 0x7f; is_ld = (w2 & 0x00400000) != 0; r1 = w2 & 31; r2 = (w2 >> 10) & 31
-         if (imm7 & 0x40) == 0 && (imm12 >> 3) + imm7 <= 63 && ((is_ld && (r1 == r || r2 == r)) || ((is_ld || (r1 != r && r2 != r)) && _reg_dead_after(wp, tp, tot, j, r, ret_x1))):
-          wp[j] = ((w2 & 0xffc07c1f) | (((imm12 >> 3) + imm7) << 15) | (29 << 5)) as word; wp[i] = 0 as word; has_del = true; i = j; continue
-    // 2f. mov r, #0; str r, [...] -> str xzr, [...]
-    elif hi == 0xd2 && (w1 & 0xffffffe0) == 0xd2800000:
-     j = i + 1; while j < tot && wp[j] == (0 as word): j++
-     if j < tot && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0:
-      w2 = wp[j] as uint; r = w1 & 31
-      if r < 31 && (w2 & 0x3fc00000) == 0x39000000 && (w2 & 31) == r && ((w2 >> 5) & 31) != r && _reg_dead_after(wp, tp, tot, j, r, ret_x1):
-       wp[j] = (w2 | 31) as word; wp[i] = 0 as word; has_del = true; i = j + 1; continue
-    // 2g. `and/cset rd, ...; cmp rd, #0; (cset eq/ne | b.eq/b.ne)` fusion
+       w2 = wp[j] as uint
+       if (w2 & 0xbfe0fc00) == 0x8b000000:
+        rd2 = w2 & 31; rn2 = (w2 >> 5) & 31; rm2 = (w2 >> 16) & 31; is_sub = (w2 & 0x40000000) != 0
+        if rm2 == r && rn2 < 31 && rd2 < 31 && (rd2 == r || peep_reg_dead(wp, tp, tot, j, r, ret_x1)):
+         wp[j] = ((if is_sub: 0xd1000000 else: 0x91000000) | (imm << 10) | (rn2 << 5) | rd2) as word; wp[i] = 0 as word; has_del = true; i = j; continue
+        elif !is_sub && rn2 == r && rm2 < 31 && rd2 < 31 && (rd2 == r || peep_reg_dead(wp, tp, tot, j, r, ret_x1)):
+         wp[j] = (0x91000000 | (imm << 10) | (rm2 << 5) | rd2) as word; wp[i] = 0 as word; has_del = true; i = j; continue
+       elif (w2 & 0xffe0fc1f) == 0xeb00001f && ((w2 >> 16) & 31) == r && ((w2 >> 5) & 31) < 31 && peep_reg_dead(wp, tp, tot, j, r, ret_x1):
+        wp[j] = (0xf100001f | (imm << 10) | (w2 & 0x3e0)) as word; wp[i] = 0 as word; has_del = true; i = j; continue
+    // 2g. `cset r, cc; cbz/cbnz r -> b.!cc/b.cc` AND `and/cset rd; cmp rd,#0; cset/b.cc`
     elif (hi == 0x92 || hi == 0x8a || hi == 0x9a) && ((w1 & 0xff800000) == 0x92000000 || (w1 & 0xff200000) == 0x8a000000 || (w1 & 0xffff0fe0) == 0x9a9f07e0):
      rd = w1 & 31
      if rd < 31:
       j = i + 1; while j < tot && wp[j] == (0 as word): j++
       if j < tot && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0:
        w2 = wp[j] as uint
+       if hi == 0x9a && (w2 & 0xfe00001f) == (0xb4000000 | rd):
+        nd = ((((w2 >> 5) & 0x7ffff) << 45) as int) >> 45; bt = (j as int) + nd
+        if bt >= 0 && (bt as uint) < tot && peep_reg_dead(wp, tp, tot, j, rd, ret_x1) && ((bt as uint) > 0 && peep_reg_dead(wp, tp, tot, (bt as uint) - 1, rd, ret_x1)):
+         cc = (((w1 >> 12) & 15) ^ 1); if (w2 & 0x01000000) == 0 { cc ^= 1 }
+         wp[j] = encode_b_cond(cc, nd); wp[i] = 0 as word; has_del = true; i = j + 1; continue
        if (w2 & 0xfffffc1f) == 0xf100001f && ((w2 >> 5) & 31) == rd:
         k = j + 1; while k < tot && wp[k] == (0 as word): k++
         if k < tot && (tp[k >> 6] & ((1 as uint) << (k & 63))) == 0:
          w3 = wp[k] as uint
          if (w3 & 0xffffefe0) == 0x9a9f07e0 || (w3 & 0xff00001e) == 0x54000000:
           k2 = k + 1; while k2 < tot && wp[k2] == (0 as word): k2++
-          fl_ok = k2 >= tot || (((wp[k2] as uint) & 0xff000010) != 0x54000000 && ((wp[k2] as uint) & 0x7fe00800) != 0x1a800000)
-          if fl_ok:
-           if ((w1 & 0xfffffc00) == 0x92400000 || hi == 0x9a) && (w3 & 0xffffffe0) == 0x9a9f07e0 && (w3 & 31) == rd:
-            wp[j] = 0 as word; wp[k] = 0 as word; has_del = true
-            if rd != 0 { i = k + 1; continue }
+          if k2 >= tot || (((wp[k2] as uint) & 0xff000010) != 0x54000000 && ((wp[k2] as uint) & 0x7fe00800) != 0x1a800000):
+           if ((w1 & 0xfffffc00) == 0x92400000 || hi == 0x9a) && (w3 & 0xffffffe0) == 0x9a9f07e0 && (w3 & 31) == rd { wp[j] = 0 as word; wp[k] = 0 as word; has_del = true; if rd != 0 { i = k + 1; continue } }
            elif hi != 0x9a { wp[i] = (w1 | 0x60000000) as word; wp[j] = 0 as word; has_del = true; i = j + 1; continue }
-    // 2g2. `tst Rn, #(1<<k); b.eq/b.ne` -> `tbz/tbnz Rn, #k` (when in 14-bit range & flags dead)
+    // 2g2. `tst Rn, #(1<<k); b.eq/b.ne` -> `tbz/tbnz Rn, #k`
     elif hi == 0xf2 && (w1 & 0xffc0fc1f) == 0xf240001f:
      j = i + 1; while j < tot && wp[j] == (0 as word): j++
      if j < tot && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0:
@@ -406,83 +362,131 @@ _peep_p2(wp *word, tp *uint, tot, body uint, has_jtab, ret_x1 bool) bool:
        if nd >= -8192 && nd < 8192:
         k2 = j + 1; while k2 < tot && wp[k2] == (0 as word): k2++
         if k2 >= tot || (((wp[k2] as uint) & 0xff000010) != 0x54000000 && ((wp[k2] as uint) & 0x7fe00800) != 0x1a800000):
-         bit = (64 - ((w1 >> 16) & 63)) & 63
-         wp[i] = 0 as word; wp[j] = encode_tbz((w1 >> 5) & 31, bit, nd, (w2 & 1) != 0)
+         wp[i] = 0 as word; wp[j] = encode_tbz((w1 >> 5) & 31, (64 - ((w1 >> 16) & 63)) & 63, nd, (w2 & 1) != 0)
          has_del = true; i = j + 1; continue
-   // 2h/2i. X0-bounce (`op X0; mov rd, X0`) & immediate dead X0 write (check `w2` BEFORE `tp[j]`!)
-   if (w1 & 31) == 0 && w1 != 0xd503201f && ((hi & 0x3f) != 0x39 || (w1 & 0x00400000) != 0) && (hi != 0xa9 || (w1 & 0x00400000) != 0):
-    j = i + 1; while j < tot && wp[j] == (0 as word): j++
-    if j < tot:
+   // 2h/2i. Generalized ANY-REG producer retargeting (gap 0..3) & immediate dead write elim
+   r = w1 & 31
+   if r < 31 && w1 != 0xd503201f && ((hi & 0x3f) != 0x39 || (w1 & 0x00400000) != 0) && (hi != 0xa9 || (w1 & 0x00400000) != 0) && peep_can_retarget(w1):
+    j = i + 1; gap = 0; done_rt = false
+    while j < tot && gap <= 3:
      w2 = wp[j] as uint
-     if (w2 & 0xffffffe0) == 0xaa0003e0:
+     if w2 == 0 { j++; continue }
+     if (tp[j >> 6] & ((1 as uint) << (j & 63))) != 0: break
+     if (w2 & 0xffe0ffe0) == 0xaa0003e0 && ((w2 >> 16) & 31) == r:
       rd = w2 & 31
-      if rd != 0 && rd < 31 && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0 && a64_opt3.can_retarget_x0(w1) && _reg_dead_after(wp, tp, tot, j, 0, ret_x1):
-       if (w1 & 0xffe0ffe0) == 0xaa0003e0 && ((w1 >> 16) & 31) == rd { wp[i] = 0 as word; wp[j] = 0 as word }
-       else { wp[i] = ((w1 & 0xffffffe0) | rd) as word; wp[j] = 0 as word }
-       has_del = true; i = j + 1; continue
-     elif ((w2 & 31) == 0 || ((w2 & 0xffc00000) == 0xa9400000 && ((w2 >> 10) & 31) == 0)) && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0 && ((w1 & 0xff800000) == 0xd2800000 || (w1 & 0xff800000) == 0x92800000 || (w1 & 0xff8003e0) == 0xb20003e0 || (w1 & 0x7fe0ffe0) == 0x2a0003e0 || (w1 & 0x3f800000) == 0x11000000) && _rw_reg(w2, 0) == 1:
-      wp[i] = 0 as word; has_del = true
+      if rd < 31 && (rd == r || peep_reg_dead(wp, tp, tot, j, r, ret_x1)):
+       ok_g = true
+       if gap > 0:
+        for k in (i + 1)..j { wk = wp[k] as uint; if wk != 0 && peep_rw_reg(wk, rd) != 0 { ok_g = false; break } }
+       if ok_g:
+        if (w1 & 0xffe0ffe0) == 0xaa0003e0 && ((w1 >> 16) & 31) == rd { wp[i] = 0 as word; wp[j] = 0 as word }
+        else { wp[i] = ((w1 & 0xffffffe0) | rd) as word; wp[j] = 0 as word }
+        has_del = true; done_rt = true
+      break
+     if gap == 0 && ((w1 & 0xff800000) == 0xd2800000 || (w1 & 0xff800000) == 0x92800000 || (w1 & 0xff8003e0) == 0xb20003e0 || (w1 & 0x7fe0ffe0) == 0x2a0003e0 || (w1 & 0x3f800000) == 0x11000000) && peep_rw_reg(w2, r) == 1:
+      wp[i] = 0 as word; has_del = true; done_rt = true; break
+     if (w2 & 0x18000000) == 0x10000000 || w2 == 0xd503201f || peep_rw_reg(w2, r) != 0: break
+     gap++; j++
+    if done_rt { i++; continue }
    i++
  has_del
 
-// Pass 3: frameless-leaf in-place compaction & intra-fn branch remapping (3 params!).
-_peep_compact(wp *word, mp *uint, tot uint) uint:
- out = 0 as uint
+// Pass 2b: fallthrough tail-hoisting (`W; b T -> b T-1`) + safe post-emit tail calls (`bl; epilog; ret -> epilog; b`).
+_peep_tail(wp *word, tp *uint, fx_p *Fixup, sw, body, tot, sf, fx_n uint, has_jtab bool) bool:
+ has_del = false
  trust:
-  for k..tot { mp[k] = out; if wp[k] != (0 as word): out++ }
-  mp[tot] = out
-  if out == tot: return tot
-  for k..tot:
-   w = wp[k] as uint
-   if w == 0: continue
-   ni = mp[k]
-   if (w & 0x18000000) == 0x10000000:
-    if (w & 0x7c000000) == 0x14000000:
-     t = (k as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
-     if t >= 0 && (t as uint) <= tot { nd = (mp[t as uint] as int) - (ni as int); w = (if (w >> 31) != 0: 0x94000000 else: 0x14000000) | ((nd as uint) & 0x03ffffff) }
-    elif (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000:
-     t = (k as int) + (((((w >> 5) & 0x7ffff) << 45) as int) >> 45)
-     if t >= 0 && (t as uint) <= tot { nd = (mp[t as uint] as int) - (ni as int); w = (w & 0xff00001f) | (((nd as uint) & 0x7ffff) << 5) }
-    elif (w & 0x7e000000) == 0x36000000:
-     t = (k as int) + (((((w >> 5) & 0x3fff) << 50) as int) >> 50)
-     if t >= 0 && (t as uint) <= tot { nd = (mp[t as uint] as int) - (ni as int); w = (w & 0xfff8001f) | (((nd as uint) & 0x3fff) << 5) }
-    elif (w & 0x9f000000) == 0x10000000:
-     t = (k as int) + (((((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)) << 43) as int) >> 43 >> 2)
-     if t >= 0 && (t as uint) <= tot { nd = ((mp[t as uint] as int) - (ni as int)) << 2; w = 0x10000000 | (((nd as uint) & 3) << 29) | ((((nd as uint) >> 2) & 0x7ffff) << 5) | (w & 31) }
-   wp[ni] = w as word
- out
+  // 1. Fallthrough tail-hoisting
+  for i in body..tot:
+   w = wp[i] as uint
+   if (w & 0xfc000000) != 0x14000000 || (has_jtab && (tp[i >> 6] & ((1 as uint) << (i & 63))) != 0): continue
+   t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
+   if t <= (body as int) || (t as uint) >= tot || (t as uint) == i: continue
+   p1 = i; p2 = t as uint; best1 = i; best2 = p2; cnt = 0
+   while p1 > body && p2 > body:
+    if (tp[p1 >> 6] & ((1 as uint) << (p1 & 63))) != 0: break
+    q1 = p1 - 1; bad = false
+    while q1 >= body && wp[q1] == (0 as word):
+     if (tp[q1 >> 6] & ((1 as uint) << (q1 & 63))) != 0 { bad = true; break }
+     if q1 == body { bad = true; break }
+     q1--
+    if bad || wp[q1] == (0 as word): break
+    q2 = p2 - 1; while q2 > body && wp[q2] == (0 as word): q2--
+    if wp[q2] == (0 as word) || q1 == q2 || (q2 >= q1 && q2 <= i): break
+    wk = wp[q2] as uint
+    if wp[q1] != wp[q2] || (wk & 0x18000000) == 0x10000000 || (wk & 0x3b000000) == 0x18000000 || wk == 0xd503201f: break
+    best1 = q1; best2 = q2; p1 = q1; p2 = q2; cnt++
+   if cnt > 0:
+    wp[best1] = encode_b((best2 as int) - (best1 as int))
+    for z in (best1 + 1)..(i + 1): wp[z] = 0 as word
+    tp[best2 >> 6] |= (1 as uint) << (best2 & 63); has_del = true
+  // 2. Safe post-emit tail calls (`bl foo; <epilog>; ret -> <epilog>; b foo`) when no frame addr escapes & no sp stores
+  if fx_n > sf:
+   can_tc = true
+   for k in body..tot:
+    wk = wp[k] as uint
+    if wk == 0: continue
+    // Disallow `add *, x29/sp, #*` or `sub sp, sp, #*` or `str/stp *, [sp, ...]`
+    if (wk & 0xff8003e0) == 0x910003a0 || (wk & 0xff8003e0) == 0x910003e0 || (wk & 0xffe0ffe0) == 0xaa1d03e0 || (wk & 0xff8003ff) == 0xd10003ff || ((wk & 0x3fc003e0) == 0x390003e0) || ((wk & 0xffc003e0) == 0xa90003e0):
+     if (wk & 0xff8003ff) != 0x910003ff { can_tc = false; break }
+   if can_tc:
+    for fi in sf..fx_n:
+     fx = fx_p[fi]
+     if fx.kind != FX_FN || fx.tail || fx.idx < sw + body || fx.idx >= sw + tot: continue
+     ci = fx.idx - sw
+     if wp[ci] != (0xd503201f as word): continue
+     k = ci + 1; ok_ep = false; ep_end = 0 as uint
+     while k < tot && k <= ci + 10:
+      wk = wp[k] as uint
+      if wk == 0 { k++; continue }
+      if (tp[k >> 6] & ((1 as uint) << (k & 63))) != 0: break
+      if wk == 0xd65f03c0 { ok_ep = true; ep_end = k; break }
+      // Only allow callee-saved restores (`ldp/ldr x19..x30, [x29|sp, ...]`) or `add sp, sp, #...`
+      rn = (wk >> 5) & 31
+      if ((wk & 0xffc00000) == 0xa9400000 || (wk & 0xffc00000) == 0xa8c00000) && (rn == 29 || rn == 31) && (wk & 31) >= 19 && ((wk >> 10) & 31) >= 19 { k++; continue }
+      if (wk & 0xffc00000) == 0xf9400000 && (rn == 29 || rn == 31) && (wk & 31) >= 19 { k++; continue }
+      if (wk & 0xff8003ff) == 0x910003ff { k++; continue }
+      break
+     if ok_ep:
+      // Shift epilogue words down into `ci..`, place `b` fixup at last slot, delete `ret`!
+      wpos = ci
+      for m in (ci + 1)..ep_end:
+       if wp[m] != (0 as word) { wp[wpos] = wp[m]; wpos++ }
+      wp[wpos] = 0xd503201f as word
+      for m in (wpos + 1)..(ep_end + 1): wp[m] = 0 as word
+      fx_p[fi].idx = sw + wpos; fx_p[fi].tail = true; has_del = true
+ has_del
 
-/// Runs all 4 post-emit passes on function `sw..words.len` and shrinks `words.len` in place.
+/// Runs all post-emit passes on function `sw..words.len` and shrinks `words.len` in place.
 peep_and_compact(words *Vec<word>, fixups *Vec<Fixup>, ts *Vec<uint>, pb *Vec<byte>, pmp *Vec<uint>, trap_brs *Vec<uint>, sw, ps, sf, st_tr uint, ret_x1 bool) uses alloc mem:
- if words.len <= sw + 1: return
- tot = words.len - sw; body = ps - sw; nw = (tot + 63) >> 6
- if ts.cap < nw: ts.reserve(nw - ts.len)
- ts.len = nw
+ if words.len <= sw + 2: return
+ tot = words.len - sw; body = ps - sw; nw = (tot + 63) >> 6; need = nw * 3
+ if ts.cap < need: ts.reserve(need - ts.len)
+ ts.len = need
  wp = trust { (words.ptr as uint + sw * 4) as *word }
  tp = ts.ptr
  flags = _peep_mark(wp, tp, tot)
  trust:
+  for _k..nw { tp[nw + _k] = 0; tp[nw * 2 + _k] = tp[_k] }
   for fi in sf..fixups.len:
    fx = fixups.ptr[fi]
    if fx.idx >= sw && fx.idx < sw + tot:
     u = fx.idx - sw; tp[u >> 6] |= (1 as uint) << (u & 63)
+    if fx.kind <= FX_TRAP { tp[nw + (u >> 6)] |= (1 as uint) << (u & 63) }
     if fx.kind >= FX_RO && u + 1 < tot { u2 = u + 1; tp[u2 >> 6] |= (1 as uint) << (u2 & 63) }
-  for ti in st_tr..trap_brs.len:
-   wi = trap_brs.ptr[ti] >> 16
-   if wi >= sw && wi < sw + tot { u = wi - sw; tp[u >> 6] |= (1 as uint) << (u & 63) }
- d1 = _peep_p1(wp, tp, pb.ptr, fixups.ptr, sw | (sf << 32), body | (if ret_x1: (1 as uint) << 63 else: 0), tot, fixups.len)
+  for ti in st_tr..trap_brs.len { wi = trap_brs.ptr[ti] >> 16; if wi >= sw && wi < sw + tot { u = wi - sw; tp[u >> 6] |= (1 as uint) << (u & 63) } }
+  for k in body..tot:
+   wk = wp[k] as uint
+   if wk == 0xd65f03c0 || (wk & 0xfc000000) == 0x14000000 || (wk & 0xfffffc1f) == 0xd61f0000:
+    j = k + 1; while j < tot && (tp[j >> 6] & ((1 as uint) << (j & 63))) == 0 { if wp[j] != (0 as word) { wp[j] = 0 as word; flags |= 1 }; j++ }
+ d1 = _peep_p1(wp, tp, pb.ptr, fixups.ptr, sw | (sf << 32), body | (if ret_x1: (1 as uint) << 63 else: 0), tot | (fixups.len << 32))
  d2 = _peep_p2(wp, tp, tot, body, (flags & 2) != 0, ret_x1)
- if (flags & 1) == 0 && !d1 && !d2: return
+ d3 = _peep_tail(wp, tp, fixups.ptr, sw, body, tot, sf, fixups.len, (flags & 2) != 0)
+ if (flags & 1) == 0 && !d1 && !d2 && !d3: return
  if pmp.cap < tot + 1: pmp.reserve(tot + 1 - pmp.len)
  pmp.len = tot + 1
- out = _peep_compact(wp, pmp.ptr, tot)
+ out = peep_compact(wp, pmp.ptr, tot)
  if out == tot: return
- words.len = sw + out
- mp = pmp.ptr
+ words.len = sw + out; mp = pmp.ptr
  trust:
-  for fi in sf..fixups.len:
-   oi = fixups.ptr[fi].idx
-   if oi >= sw && oi < sw + tot: fixups.ptr[fi].idx = sw + mp[oi - sw]
-  for ti in st_tr..trap_brs.len:
-   tw = trap_brs.ptr[ti]; oi = tw >> 16
-   if oi >= sw && oi < sw + tot: trap_brs.ptr[ti] = ((sw + mp[oi - sw]) << 16) | (tw & 0xffff)
+  for fi in sf..fixups.len { oi = fixups.ptr[fi].idx; if oi >= sw && oi < sw + tot { fixups.ptr[fi].idx = sw + mp[oi - sw] } }
+  for ti in st_tr..trap_brs.len { tw = trap_brs.ptr[ti]; oi = tw >> 16; if oi >= sw && oi < sw + tot { trap_brs.ptr[ti] = ((sw + mp[oi - sw]) << 16) | (tw & 0xffff) } }

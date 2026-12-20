@@ -107,6 +107,14 @@ def check(qq, cwd):
     main = cwd / "main.qq"
     dep = cwd / "helper.qq"
     mf = cwd / "qq.toml"
+    # An earlier revision can need local or pending cleanup at the same function ID.
+    leaf = "struct Leaf: n uint\nLeaf.close() uses io: print_u(n)\n"
+    pending = "g(x Leaf,k uint) Leaf: x\nh() uint!err: 3\n"
+    with session(qq, cwd, main.name) as query:
+        for body in ("f() uses io: x=Leaf{1}", "f() Leaf: Leaf{1}",
+                     pending + "f() Leaf!err uses io: g(Leaf{1},h()?)", pending + "f() Leaf: Leaf{1}"):
+            main.write_text(leaf + body + "\n")
+            assert same(query, "c", "safety")["ok"]
     original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"
     main.write_text(original)
     with session(qq, cwd, "main.qq") as query:

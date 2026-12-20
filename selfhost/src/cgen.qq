@@ -28,7 +28,7 @@ is_addr(g *CGen, eid uint) bool:
 
 is_pure_expr(g *CGen, eid uint) bool:
  sm = g.sm
- if drop_plan.expr_acts(sm, eid).1 > 0: return false
+ if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.pending_cf(sm, eid) != NO: return false
  if trust { sm.einfo.ptr[eid].fallible }: return false
  rk = trust { sm.einfo.ptr[eid].rk }
  if rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_CONST || rk == RK_FNVAL || rk == RK_CONST_ARR: return true
@@ -53,7 +53,7 @@ is_pure_expr(g *CGen, eid uint) bool:
 
 can_inline_c(g *CGen, eid uint) bool:
  sm = g.sm
- if drop_plan.expr_acts(sm, eid).1 > 0: return false
+ if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.pending_cf(sm, eid) != NO: return false
  if trust { sm.einfo.ptr[eid].fallible }: return false
  rk = trust { sm.einfo.ptr[eid].rk }
  if rk == RK_LOCAL || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_CONST || rk == RK_FNVAL || rk == RK_CONST_ARR || rk == RK_ENUM_VAL || rk == RK_CAPTURE: return true
@@ -238,6 +238,11 @@ push_imp(g *CGen, lid uint, init_live bool) uses alloc mem:
  if ld.kind == drop_plan.DROP_NONE || ld.cfid == NO: return
  if ld.flag_lid != NO: w_flag_set(g, ld.flag_lid, if init_live: 1 else: 0)
  g.clean.push(Cleanup{is_use=true is_ptr=false s=0 n=0 lid=lid cfid=ld.cfid flag_lid=if ld.flag_lid != NO: ld.flag_lid + 1 else: 0})
+push_pending(g *CGen, eid, m uint) uses alloc mem:
+ cf = drop_plan.pending_cf(g.sm, eid)
+ if cf == NO || g.eb.len == m: return
+ tm = next_tmp(g); w(g, cty(g, g.sm.einfo[eid].ty)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+ g.clean.push(Cleanup{is_use=true is_ptr=false s=tm n=0 lid=NO cfid=cf flag_lid=0}); ew_tm(g, tm)
 emit_rep_drop(g *CGen, ra drop_plan.RepAct) uses alloc mem:
  if ra.cfid == NO || ra.kind == drop_plan.REP_NONE: return
  if ra.kind == drop_plan.REP_FLAG && ra.flag_lid != NO { w(g, "if("); w_lv(g, ra.flag_lid); wb(g, ')') }

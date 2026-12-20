@@ -346,6 +346,8 @@ try_emit_pair_fld(g *AGen, s, i, n uint) uint uses alloc mem:
 
 emit_copy_off(a *Asm, dr, doff, sr, soff, n uint) uses alloc:
  o = 0
+ if (doff & 15) == 0 && (soff & 15) == 0:
+  while o + 32 <= n && doff + o <= 1008 && soff + o <= 1008 { a.ldp_q_off(16, 17, sr, (soff + o) as int); a.stp_q_off(16, 17, dr, (doff + o) as int); o += 32 }
  while o + 16 <= n { a.ldp_off(16, 17, sr, (soff + o) as int); a.stp_off(16, 17, dr, (doff + o) as int); o += 16 }
  if o + 8 <= n { a.ldr_uoff(17, sr, 8, soff + o); a.str_uoff(17, dr, 8, doff + o); o += 8 }
  if o + 4 <= n { a.ldr_uoff(17, sr, 4, soff + o); a.str_uoff(17, dr, 4, doff + o); o += 4 }
@@ -354,6 +356,8 @@ emit_copy_off(a *Asm, dr, doff, sr, soff, n uint) uses alloc:
 
 emit_zero_off(a *Asm, dr, doff, n uint) uses alloc:
  o = 0
+ if n >= 64 && (doff & 15) == 0 && doff + n <= 1024:
+  a.movi_16b_0(16); while o + 32 <= n { a.stp_q_off(16, 16, dr, (doff + o) as int); o += 32 }
  while o + 16 <= n { a.stp_off(31, 31, dr, (doff + o) as int); o += 16 }
  if o + 8 <= n { a.str_uoff(31, dr, 8, doff + o); o += 8 }
  if o + 4 <= n { a.str_uoff(31, dr, 4, doff + o); o += 4 }
@@ -410,7 +414,7 @@ try_ret_agg(g *AGen, eid uint) bool uses alloc mem:
   if f.fallible: g.a.movz(1, 0, 0)
   emit_epilog(g); return true
  if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL && ei.ty == f.ret && !is_sp_param(g, ei.r1):
-  sr = if g.sret_reg != 0: g.sret_reg else { ld64_fp(g, 14, g.sret_off); 14 }
+  sr = if g.sret_reg != 0: g.sret_reg elif sz <= 128 { ld64_fp(g, 0, g.sret_off); 0 } else { ld64_fp(g, 14, g.sret_off); 14 }
   if is_ptr_param(g, ei.r1) { pl = g.sp_ptr[ei.r1]; pr = g.loc_reg[pl]; if pr == 0 { ld64_fp(g, 15, g.loc_off[pl]); pr = 15 }; emit_copy(g, sr, pr, sz) } else { emit_copy_fp_src(g, sr, g.loc_off[ei.r1], sz) }
   if sz > 128: ld_sret(g, 0) elif sr != 0: g.a.mov_reg(0, sr)
   if f.fallible: g.a.movz(1, 0, 0)

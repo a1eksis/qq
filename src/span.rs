@@ -137,6 +137,7 @@ pub struct Diag {
     pub span: Span,
     pub msg: String,
     pub hint: Option<String>,
+    pub mutation: Option<Span>,
     pub fix: Option<Fix>,
 }
 
@@ -153,6 +154,7 @@ impl DiagBag {
             span,
             msg: msg.into(),
             hint,
+            mutation: None,
             fix,
         });
     }
@@ -227,6 +229,10 @@ impl DiagBag {
                 json_esc(fname),
                 json_esc(&d.msg),
             ));
+            if let Some(site) = d.mutation && let Some(file) = sm.files.get(site.file.0 as usize) {
+                let (line, col) = file.line_col(site.start);
+                out.push_str(&format!(",\"mutation\":{{\"file\":\"{}\",\"line\":{line},\"col\":{col}}}", json_esc(&file.name)));
+            }
             if let Some(ref h) = d.hint {
                 out.push_str(&format!(",\"suggest\":{{\"p\":[{},{}],\"s\":\"{}\"}}", d.span.start, d.span.end, json_esc(h)));
             }

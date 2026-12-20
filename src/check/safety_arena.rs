@@ -3,6 +3,7 @@
 use super::collect::Checker;
 use super::fx::{FxMap, NO_TY};
 use super::layout::value_node;
+use super::safety_cache::FlowInputs;
 use super::safety_state::{OwnerPair, SCtx, State};
 use super::safety_util::{ModMeta, chan_elem_ty, contains_mut_ptr, peel_casts};
 use super::*;
@@ -161,7 +162,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn direct_mask_ext(&self, arena: &Arena, id: ExprId, direct: &FxMap<String, u64>, env: &FxMap<String, (u64, u64)>, rb: &[u64], wrap: bool, d: u32) -> u64 {
+    pub(super) fn direct_mask_ext(&self, arena: &Arena, id: ExprId, direct: &FxMap<String, u64>, env: &FxMap<String, (u64, u64)>, rb: FlowInputs<'_>, wrap: bool, d: u32) -> u64 {
         if d > 64 { return 0; }
         match arena.get_expr(id).0 {
             Expr::Cast { inner: x, .. } | Expr::AddrOf(x) | Expr::Try(x) => self.direct_mask_ext(arena, *x, direct, env, rb, wrap, d + 1),
@@ -193,13 +194,13 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tail_direct_mask(&self, arena: &Arena, body: &[StmtId], direct: &FxMap<String, u64>, env: &FxMap<String, (u64, u64)>, rb: &[u64], wrap: bool, d: u32) -> u64 {
+    fn tail_direct_mask(&self, arena: &Arena, body: &[StmtId], direct: &FxMap<String, u64>, env: &FxMap<String, (u64, u64)>, rb: FlowInputs<'_>, wrap: bool, d: u32) -> u64 {
         body.last().and_then(|s| if let Stmt::Expr(e) = arena.get_stmt(*s).0 { Some(self.direct_mask_ext(arena, *e, direct, env, rb, wrap, d)) } else { None }).unwrap_or(0)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn call_direct_mask(&self, arena: &Arena, id: ExprId, recv: Option<ExprId>, func: FnId, args: &[CallArg], direct: &FxMap<String, u64>, env: &FxMap<String, (u64, u64)>, rb: &[u64], wrap: bool, d: u32) -> u64 {
-        let fm = rb[func.0 as usize];
+    fn call_direct_mask(&self, arena: &Arena, id: ExprId, recv: Option<ExprId>, func: FnId, args: &[CallArg], direct: &FxMap<String, u64>, env: &FxMap<String, (u64, u64)>, rb: FlowInputs<'_>, wrap: bool, d: u32) -> u64 {
+        let fm = rb.return_mask(func.0 as usize);
         let mut m = if fm & 1 != 0 { recv.map_or(0, |r| self.direct_mask_ext(arena, r, direct, env, rb, wrap, d)) } else { 0 };
         for (ai, a) in args.iter().enumerate() {
             let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);

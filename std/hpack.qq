@@ -327,11 +327,11 @@ decode_block_dyn(dt *DynTable,data str,max_hdrs uint,out_buf *str.Buf,out_hdrs *
 
 /// Decodes an HPACK header block using a fresh 4096-byte dynamic table.
 decode_block(data str,max_hdrs uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:
- use dt=dyn_table(4096)
+ dt=dyn_table(4096)
  decode_block_dyn(&dt,data,max_hdrs,out_buf,out_hdrs)?
 
 _hpack_bad(s str,lim uint) bool uses alloc:
- use b=str.buf_new(); use hs=vec.new<Hdr>()
+ b=str.buf_new(); hs=vec.new<Hdr>()
  ok=true
  decode_block(s,lim,&b,&hs) !badhpack: ok=false
  !ok&&b.len==0&&hs.len==0
@@ -341,13 +341,13 @@ test "hpack int codec, static/dynamic table, huffman, and roundtrip":
  assert(static_name(16)=="accept-encoding"&&static_val(16)=="gzip, deflate"&&static_name(61)=="www-authenticate")
  assert(static_name(0)==""&&static_name(62)=="")
  // RFC 7541 C.1.1 (10 with 5-bit prefix) & C.1.2 (1337 with 5-bit prefix) & C.1.3 (42 with 8-bit prefix).
- use ib=str.buf_new()
+ ib=str.buf_new()
  enc_int(&ib,5,0,10); enc_int(&ib,5,0,1337); enc_int(&ib,8,0,42); enc_int(&ib,1,0x80,0)
  is=ib.as_str(); assert(is.len==6&&is[0]==10&&is[1]==31&&is[2]==154&&is[3]==10&&is[4]==42&&is[5]==0x80)
  p=0
  assert((dec_int(is,&p,5) ?? 999)==10&&(dec_int(is,&p,5) ?? 999)==1337&&(dec_int(is,&p,8) ?? 999)==42&&(dec_int(is,&p,1) ?? 999)==0)
  for prefix in 1..=8:
-  use top=str.buf_new()
+  top=str.buf_new()
   enc_int(&top,prefix,0,_U64_MAX)
   pos=0
   assert((dec_int(top.as_str(),&pos,prefix) ?? 0)==_U64_MAX&&pos==top.len)
@@ -356,7 +356,7 @@ test "hpack int codec, static/dynamic table, huffman, and roundtrip":
  op=0; if _=dec_int(ov[..] as str,&op,5): assert(false)
  assert(op==0)
  // Encode/decode preserving exact header order + never_index on authorization.
- use eb=str.buf_new()
+ eb=str.buf_new()
  for i in 1..=61:
   nm=static_name(i); v=static_val(i)
   enc_header(&eb,nm,v,false)
@@ -367,7 +367,7 @@ test "hpack int codec, static/dynamic table, huffman, and roundtrip":
  enc_header(&eb,":method","GET",false); enc_header(&eb,":path","/x",false)
  enc_header(&eb,"authorization","Bearer tok",true); enc_header(&eb,"x-custom","v1",false)
  enc_lit_inc(&eb,0,"x-dyn","d1"); enc_indexed(&eb,62)
- use ob=str.buf_new(); use hs=vec.new<Hdr>()
+ ob=str.buf_new(); hs=vec.new<Hdr>()
  decode_block(eb.as_str(),16,&ob,&hs)?
  ps=ob.as_str(); assert(hs.len==6)
  assert(hdr_name(ps,hs[0])==":method"&&hdr_val(ps,hs[0])=="GET")
@@ -378,7 +378,7 @@ test "hpack int codec, static/dynamic table, huffman, and roundtrip":
  assert(hdr_name(ps,hs[5])=="x-dyn"&&hdr_val(ps,hs[5])=="d1")
  // RFC 7541 C.4.1 Huffman-encoded :authority www.example.com.
  c41="\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"
- use hb=str.buf_new(); use hh=vec.new<Hdr>()
+ hb=str.buf_new(); hh=vec.new<Hdr>()
  decode_block(c41,8,&hb,&hh)?
  hps=hb.as_str(); assert(hh.len==4&&hdr_name(hps,hh[3])==":authority"&&hdr_val(hps,hh[3])=="www.example.com")
  // Invalid indices, update order/count, excess padding, EOS and header budget.
@@ -386,16 +386,16 @@ test "hpack int codec, static/dynamic table, huffman, and roundtrip":
   assert(_hpack_bad(s,8))
  assert(_hpack_bad(c41,2))
  // Decompression bomb guard: tiny indexed repeat expanding past max_bytes fails cleanly without leaking/partial state.
- use bomb=str.buf_new(); use big=str.buf_new()
+ bomb=str.buf_new(); big=str.buf_new()
  for _..500: big.push_byte('a')
  enc_lit_inc(&bomb,0,"x-b",big.as_str())
  for _..200: enc_indexed(&bomb,62)
  assert(_hpack_bad(bomb.as_str(),256))
- use dtb=dyn_table(4096); use ob2=str.buf_new(); use oh2=vec.new<Hdr>(); ok_lim=true
+ dtb=dyn_table(4096); ob2=str.buf_new(); oh2=vec.new<Hdr>(); ok_lim=true
  decode_block_dyn_lim(&dtb,bomb.as_str(),256,600,&ob2,&oh2) !badhpack: ok_lim=false
  assert(!ok_lim&&ob2.len==0&&oh2.len==0)
  // Overflow-safe _evict when hard_max is near _U64_MAX.
- use dth=dyn_table(_U64_MAX); dth.add("k","v"); dth._evict(0); assert(dth.size==0)
+ dth=dyn_table(_U64_MAX); dth.add("k","v"); dth._evict(0); assert(dth.size==0)
 
 test "hpack RFC 7541 edge cases: overflow, size updates, huffman EOS, eviction":
  // Truncated & overflowing varints across prefix widths 1..8.
@@ -407,37 +407,37 @@ test "hpack RFC 7541 edge cases: overflow, size updates, huffman EOS, eviction":
   if _=dec_int(t[..] as str,&p2,pfx): assert(false)
   assert(p2==0)
  // Dynamic table size update > hard_max (both 1st and 2nd update) rejected; shrink+grow accepted.
- use over1=str.buf_new(); enc_int(&over1,5,0x20,4097); assert(_hpack_bad(over1.as_str(),8))
- use over2=str.buf_new(); enc_int(&over2,5,0x20,64); enc_int(&over2,5,0x20,4097); assert(_hpack_bad(over2.as_str(),8))
- use sg=str.buf_new(); enc_int(&sg,5,0x20,0); enc_int(&sg,5,0x20,128); enc_lit_inc(&sg,0,"a","b")
- use dt_sg=dyn_table(4096); use ob_sg=str.buf_new(); use oh_sg=vec.new<Hdr>()
+ over1=str.buf_new(); enc_int(&over1,5,0x20,4097); assert(_hpack_bad(over1.as_str(),8))
+ over2=str.buf_new(); enc_int(&over2,5,0x20,64); enc_int(&over2,5,0x20,4097); assert(_hpack_bad(over2.as_str(),8))
+ sg=str.buf_new(); enc_int(&sg,5,0x20,0); enc_int(&sg,5,0x20,128); enc_lit_inc(&sg,0,"a","b")
+ dt_sg=dyn_table(4096); ob_sg=str.buf_new(); oh_sg=vec.new<Hdr>()
  decode_block_dyn(&dt_sg,sg.as_str(),8,&ob_sg,&oh_sg)?
  assert(dt_sg.max_size==128&&dt_sg.size==34&&oh_sg.len==1)
  // Huffman EOS & padding edges: non-all-1s padding, >7-bit padding, 30-bit EOS, truncated code.
  for bad_h in ["\x00\x01a\x81\x03","\x00\x01a\x82\xfd\xff","\x00\x01a\x82\x07\xff","\x00\x01a\x84\xff\xff\xff\xfe","\x00\x01a\x81\xfe","\x00\x01a\x84\xff\xff\xff\xf0"]:
   assert(_hpack_bad(bad_h,8))
  // Valid 3-bit padding ('0'+111=0x07), 0-bit padding ('Z'=0xfd), and 30-bit symbol ('\n'+11=0xfffffff3).
- use hb2=str.buf_new(); use hh2=vec.new<Hdr>()
+ hb2=str.buf_new(); hh2=vec.new<Hdr>()
  decode_block("\x00\x01a\x81\x07\x00\x01b\x81\xfd\x00\x01c\x84\xff\xff\xff\xf3",8,&hb2,&hh2)?
  s2=hb2.as_str(); assert(hh2.len==3&&hdr_val(s2,hh2[0])=="0"&&hdr_val(s2,hh2[1])=="Z"&&hdr_val(s2,hh2[2])=="\n")
  // Empty header name & value (literal + indexed) and eviction/compaction boundaries.
- use eb0=str.buf_new(); use eh0=vec.new<Hdr>(); use dt0=dyn_table(68)
+ eb0=str.buf_new(); eh0=vec.new<Hdr>(); dt0=dyn_table(68)
  decode_block_dyn(&dt0,"\x40\x00\x00\x00\x00\x00",8,&eb0,&eh0)?
  assert(eh0.len==2&&hdr_name(eb0.as_str(),eh0[0])==""&&dt0.size==32)
  // Exact fit (32+36=68), FIFO eviction, oversize (69>68 evicts all), and RFC 7541 §4.4 self-referential name eviction.
  dt0.add("ab","cd"); assert(dt0.size==68)
- use sr=str.buf_new(); enc_lit_inc(&sr,62,"","0123456789012345678901234567890123")
- use srb=str.buf_new(); use srh=vec.new<Hdr>()
+ sr=str.buf_new(); enc_lit_inc(&sr,62,"","0123456789012345678901234567890123")
+ srb=str.buf_new(); srh=vec.new<Hdr>()
  decode_block_dyn(&dt0,sr.as_str(),8,&srb,&srh)?
  assert(srh.len==1&&hdr_name(srb.as_str(),srh[0])=="ab"&&hdr_val(srb.as_str(),srh[0]).len==34&&dt0.size==68)
  dt0.add("ab","01234567890123456789012345678901234"); assert(dt0.size==0)
  // Empty Huffman string + >=127-byte literal string roundtrip + >64 evictions compaction.
- use l128=str.repeat("z",128); use eb2=str.buf_new(); enc_header(&eb2,"x-long",l128.as_str(),false)
- use ob3=str.buf_new(); use oh3=vec.new<Hdr>()
+ l128=str.repeat("z",128); eb2=str.buf_new(); enc_header(&eb2,"x-long",l128.as_str(),false)
+ ob3=str.buf_new(); oh3=vec.new<Hdr>()
  decode_block(eb2.as_str(),8,&ob3,&oh3)?
  assert(oh3.len==1&&hdr_name(ob3.as_str(),oh3[0])=="x-long"&&hdr_val(ob3.as_str(),oh3[0])==l128.as_str())
  ob3.clear(); oh3.clear(); decode_block("\x00\x01a\x80",8,&ob3,&oh3)?
  assert(oh3.len==1&&hdr_val(ob3.as_str(),oh3[0])=="")
- use dtc=dyn_table(128)
+ dtc=dyn_table(128)
  for _..80: dtc.add("key","value")
  assert(dtc.size<=128&&dtc.head<64)

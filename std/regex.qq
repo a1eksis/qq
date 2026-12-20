@@ -203,9 +203,9 @@ compile(pat str) Regex!badregex uses alloc:
  if pat.len>_MAX_PAT: fail badregex
  ops=vec.new<re.Op>(); classes=vec.new<uint>()
  cp=Comp{=pat ngroups=1 ops=&ops classes=&classes}
- trust { cp._alt() }&&cp.pos==pat.len&&ops.len<_MAX_OPS else { ops.close(); classes.close(); fail badregex }
+ trust { cp._alt() }&&cp.pos==pat.len&&ops.len<_MAX_OPS else badregex
  ops.push(re.Op{kind=re.OP_MATCH})
- trust { re.verify_ops(&ops,classes.len>>2) } else { ops.close(); classes.close(); fail badregex }
+ trust { re.verify_ops(&ops,classes.len>>2) } else badregex
  n=ops.len; tmask=vec.new<uint>(); eps=vec.new<uint>()
  has_bm=n<=64&&!cp.has_lazy&&!cp.has_wb&&!cp.has_ml&&!cp.has_alt
  has_bm_match=n<=64&&!cp.has_wb&&!cp.has_ml; has_anchor=false
@@ -410,14 +410,14 @@ Regex.split(s str) vec.Vec<str> uses alloc:
 /// Escapes all regex metacharacters in `s` with a leading backslash.
 escape(s str) str.Buf uses alloc: re.escape(s)
 /// One-shot compile and match.
-is_match(pat,s str) bool!badregex uses alloc { use r=compile(pat)?; r.is_match(s) }
+is_match(pat,s str) bool!badregex uses alloc { r=compile(pat)?; r.is_match(s) }
 /// Zero-alloc wildcard glob (`*` matches 0+ bytes, `?` matches any 1 byte).
 glob(pat,s str) bool: re.glob(pat,s)
 
-_bad_re(p str) bool { use r=compile(p) !badregex: return true; false }
+_bad_re(p str) bool { r=compile(p) !badregex: return true; false }
 
 _check_par(pat,s str):
- use r=compile(pat) !_: trap()
+ r=compile(pat) !_: trap()
  assert(r.has_bm)
  bm=r.find(s); im=r.is_match(s)
  sl uint[2]; pk=re.pike_run(&r.ops,&r.classes,s,0,2,sl.ptr)
@@ -425,7 +425,7 @@ _check_par(pat,s str):
  if m1=bm { assert(pk&&m1.start==sl[0]&&m1.end==sl[1]) } else: assert(!pk)
 
 _chk_find(pat,s str,st,en uint):
- use r=compile(pat) !_: trap()
+ r=compile(pat) !_: trap()
  m=r.find(s) else trap()
  assert(m.start==st&&m.end==en)
 
@@ -441,58 +441,58 @@ test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  assert(is_match("^a{3}$","aaa")?&&!is_match("^a{3}$","aa")?&&is_match("^a{2,4}$","aaa")?&&!is_match("^a{2,4}$","aaaaa")?)
  assert(is_match("^a{2,}$","aaaaa")?&&is_match("^a{0,2}$","")?&&is_match("^a{0}$","")?&&is_match("^a{0,3}?b$","aaab")?)
  _chk_find("<.*?>","<a><b>",0,3); _chk_find("a{2,4}?","aaaa",0,2); _chk_find("a+?","aaa",0,1); _chk_find("a??","aaa",0,0)
- use r0g=compile("(a){0}(b)")?; c0=r0g.captures("b") else trap(); assert(c0.count==3&&(c0.get(1,"b") ?? "!")=="!"&&(c0.get(2,"b") ?? "")=="b")
- use rc=compile("(?:id:)?(\\w+)=(\\d+)")?
+ r0g=compile("(a){0}(b)")?; c0=r0g.captures("b") else trap(); assert(c0.count==3&&(c0.get(1,"b") ?? "!")=="!"&&(c0.get(2,"b") ?? "")=="b")
+ rc=compile("(?:id:)?(\\w+)=(\\d+)")?
  cp=rc.captures("  id:foo=42 ") else trap(); assert(cp.count==3&&(cp.get(0,"  id:foo=42 ") ?? "")=="id:foo=42"&&(cp.get(1,"  id:foo=42 ") ?? "")=="foo"&&(cp.get(2,"  id:foo=42 ") ?? "")=="42")
- use ra=compile("\\d+")?; mf=ra.find_from("12 34 56",2) else trap(); assert(mf.start==3&&mf.end==5)
- use ms=ra.find_all("12 34 56"); assert(ms.len==3&&ms[0].start==0&&ms[2].end==8)
- use r1=rc.replace("a=1 b=2","$2:$1$$$9$x$"); assert(r1.as_str()=="1:a$$x$ b=2")
- use r2=rc.replace_all("a=1 b=2","[$0->$1]"); assert(r2.as_str()=="[a=1->a] [b=2->b]")
- use rz=compile("a*")?; use rzr=rz.replace_all("b","X"); assert(rzr.as_str()=="XbX")
- use rzm=compile("(?m)^")?; use rzmr=rzm.replace_all("a\nb",">"); assert(rzmr.as_str()==">a\n>b")
- use rs=compile(",")?; use sp=rs.split("a,,b"); assert(sp.len==3&&sp[0]=="a"&&sp[1]==""&&sp[2]=="b")
- use esc=escape("a.b[0]+(c)?"); assert(esc.as_str()=="a\\.b\\[0\\]\\+\\(c\\)\\?")
+ ra=compile("\\d+")?; mf=ra.find_from("12 34 56",2) else trap(); assert(mf.start==3&&mf.end==5)
+ ms=ra.find_all("12 34 56"); assert(ms.len==3&&ms[0].start==0&&ms[2].end==8)
+ r1=rc.replace("a=1 b=2","$2:$1$$$9$x$"); assert(r1.as_str()=="1:a$$x$ b=2")
+ r2=rc.replace_all("a=1 b=2","[$0->$1]"); assert(r2.as_str()=="[a=1->a] [b=2->b]")
+ rz=compile("a*")?; rzr=rz.replace_all("b","X"); assert(rzr.as_str()=="XbX")
+ rzm=compile("(?m)^")?; rzmr=rzm.replace_all("a\nb",">"); assert(rzmr.as_str()==">a\n>b")
+ rs=compile(",")?; sp=rs.split("a,,b"); assert(sp.len==3&&sp[0]=="a"&&sp[1]==""&&sp[2]=="b")
+ esc=escape("a.b[0]+(c)?"); assert(esc.as_str()=="a\\.b\\[0\\]\\+\\(c\\)\\?")
  _check_par("",""); _check_par("^$",""); _check_par("^foo$","foo"); _check_par("(a*)*b","aaaaab")
  _check_par("a*","aaab"); _check_par("(?i)abc","xAbCy"); _check_par("$","ab")
  assert(is_match("^a?b?$","")?&&is_match("^a?b?$","a")?&&is_match("^a?b?$","b")?&&is_match("^a?b?$","ab")?&&!is_match("^a?b?$","ba")?)
  assert(is_match("^(a|b?)$","")?&&is_match("^(a|b?)$","a")?&&is_match("^(a|b?)$","b")?&&is_match("^(x|(?:a|b))$","b")?)
  assert(is_match("^a*b*$","bb")?&&is_match("^a+b*$","a")?&&is_match("^a+b*$","abb")?&&is_match("^(a|b{0,2})$","")?&&is_match("^(a|b{0,2})$","bb")?)
  assert(is_match("(^|,)foo(,|$)","x,foo,y")?&&is_match("(^|,)foo(,|$)","foo")?)
- use rlf=compile("a|ab")?; assert(!rlf.has_bm)
+ rlf=compile("a|ab")?; assert(!rlf.has_bm)
  mlf=rlf.find("ab") else trap(); assert(mlf.start==0&&mlf.end==1)
- use mfa=rlf.find_all("ab"); use msp=rlf.split("ab"); use mra=rlf.replace_all("ab","X")
+ mfa=rlf.find_all("ab"); msp=rlf.split("ab"); mra=rlf.replace_all("ab","X")
  assert(mfa.len==1&&mfa[0].start==0&&mfa[0].end==1&&msp.len==2&&msp[0]==""&&msp[1]=="b"&&mra.as_str()=="Xb")
  clf=rlf.captures("ab") else trap(); assert((clf.get(0,"ab") ?? "")=="a")
- use r70=compile("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+ r70=compile("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
  assert(!r70.has_bm&&r70.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
  // ReDoS immunity: (a+)+b, a?^25 a^25, and a{0,25}a{25} vs a^25 (linear time PikeVM).
- use redos=compile("(a+)+b")?; assert(!redos.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+ redos=compile("(a+)+b")?; assert(!redos.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
  if _=redos.captures("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"): assert(false)
- use r25=compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaaaaaaa")?
+ r25=compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaaaaaaa")?
  assert(r25.is_match("aaaaaaaaaaaaaaaaaaaaaaaaa")&&!r25.is_match("aaaaaaaaaaaaaaaaaaaaaaaa"))
  assert(is_match("a{0,25}a{25}","aaaaaaaaaaaaaaaaaaaaaaaaa")?&&!is_match("a{0,25}a{25}","aaaaaaaaaaaaaaaaaaaaaaaa")?)
  for bad in ["[","(",")","*","*a","[abc","[z-a]","[]","[^]","a\\","\\","a**","a{999999}","a{5,2}","a{}","{2}","(?x)a","(?)","(?-)","(?i-)","(?--i)","(?-:a)","[0-\\d]","[a-\\w]","[\\d-9]","[\\s-z]"]:
   assert(_bad_re(bad))
  assert(is_match("(?i)foo|bar","BAR")?&&is_match("(?i)foo|bar","FOO")?&&is_match("((?i)foo|bar)c","BARc")?&&!is_match("((?i)foo|bar)c","BARC")?)
  assert(is_match("^[\\d-]+$","1-2")?&&is_match("^[-\\d]+$","-9")?)
- use rsp0=compile("")?; use sp0=rsp0.split("ab"); assert(sp0.len==4&&sp0[0]==""&&sp0[1]=="a"&&sp0[2]=="b"&&sp0[3]=="")
- use rsp1=compile("a*")?; use sp1=rsp1.split("b"); assert(sp1.len==3&&sp1[0]==""&&sp1[1]=="b"&&sp1[2]=="")
- use rsp2=compile("$")?; use sp2=rsp2.split("ab"); assert(sp2.len==2&&sp2[0]=="ab"&&sp2[1]=="")
+ rsp0=compile("")?; sp0=rsp0.split("ab"); assert(sp0.len==4&&sp0[0]==""&&sp0[1]=="a"&&sp0[2]=="b"&&sp0[3]=="")
+ rsp1=compile("a*")?; sp1=rsp1.split("b"); assert(sp1.len==3&&sp1[0]==""&&sp1[1]=="b"&&sp1[2]=="")
+ rsp2=compile("$")?; sp2=rsp2.split("ab"); assert(sp2.len==2&&sp2[0]=="ab"&&sp2[1]=="")
  _check_par("NEEDLE_[0-9]+","xxxxNEEDLE_xNEEDLE_42zz"); _check_par("aba[0-9]+","abababa9")
  _check_par("(?i)hello","0123456789HeLLo!"); _check_par("exact_lit","01234567exact_lit9")
- use ralt=compile("FATAL_\\d+|ERROR_\\d+|WARN_\\d+")?; assert(!ralt.has_bm&&ralt.has_bm_match&&ralt.fc_cnt==3&&ralt.is_match("0123456789WARN_7")&&!ralt.is_match("0123456789INFO_7"))
- use rpfx=compile("KEY_(\\w+)")?; cp2=rpfx.captures("0123456789KEY_! KEY_ok") else trap(); assert((cp2.get(1,"0123456789KEY_! KEY_ok") ?? "")=="ok")
- use r16=compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)")?; c16=r16.captures("xxabcdefghijklmno") else trap(); assert(c16.count==16&&(c16.get(15,"xxabcdefghijklmno") ?? "")=="o")
+ ralt=compile("FATAL_\\d+|ERROR_\\d+|WARN_\\d+")?; assert(!ralt.has_bm&&ralt.has_bm_match&&ralt.fc_cnt==3&&ralt.is_match("0123456789WARN_7")&&!ralt.is_match("0123456789INFO_7"))
+ rpfx=compile("KEY_(\\w+)")?; cp2=rpfx.captures("0123456789KEY_! KEY_ok") else trap(); assert((cp2.get(1,"0123456789KEY_! KEY_ok") ?? "")=="ok")
+ r16=compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)")?; c16=r16.captures("xxabcdefghijklmno") else trap(); assert(c16.count==16&&(c16.get(15,"xxabcdefghijklmno") ?? "")=="o")
  ma=ralt.find("FATAL_x....WARN_3") else trap(); assert(ma.start==11&&ma.end==17)
- use lit=compile("(ab)")?; use changed=lit.replace_all("ababa","X"); assert(changed.as_str()=="XXa")
+ lit=compile("(ab)")?; changed=lit.replace_all("ababa","X"); assert(changed.as_str()=="XXa")
  _chk_find("a?(ab)?","ab",0,1); _chk_find("za?(ab)?","zab",0,2); _chk_find("a+(ab)?","aaab",0,3); _chk_find("^a?(ab)?","ab",0,1)
  _chk_find("a?(^a*)?","aaa",0,1); _check_par("(a+)+a","aaa"); _check_par("a?b(ca)?","abca"); _check_par("(?:ab)+a?","aba")
- use pick=compile("za?(ab)?")?; use pm=pick.find_all("zab-zab"); use ps=pick.split("zab-zab")
+ pick=compile("za?(ab)?")?; pm=pick.find_all("zab-zab"); ps=pick.split("zab-zab")
  assert(pm.len==2&&pm[1].start==4&&pm[1].end==6&&ps.len==3&&ps[1]=="b-")
  cp3=pick.captures("zab") else trap(); assert(cp3.ends[0]==2&&cp3.starts[1]==NO_GROUP)
- use pr=pick.replace_all("zab-zab","X"); assert(pr.as_str()=="Xb-Xb")
+ pr=pick.replace_all("zab-zab","X"); assert(pr.as_str()=="Xb-Xb")
  // SWAR ASCII range skip (fc_cnt==4): high-bit bytes, boundary bytes lo-1/lo/hi/hi+1, and long non-$ replace.
- use rrng=compile("[0-9]+")?; assert(rrng.fc_cnt==4&&rrng.fc[0]=='0'&&rrng.fc[1]=='9')
+ rrng=compile("[0-9]+")?; assert(rrng.fc_cnt==4&&rrng.fc[0]=='0'&&rrng.fc[1]=='9')
  _check_par("[0-9]+","......../\x80\xff:0123"); _check_par("[A-Z][a-z]+","........@\x80\xfe[Abc")
- use rlong=rrng.replace_all("9","LONG_REPLACEMENT"); assert(rlong.as_str()=="LONG_REPLACEMENT")
+ rlong=rrng.replace_all("9","LONG_REPLACEMENT"); assert(rlong.as_str()=="LONG_REPLACEMENT")
  assert(glob("*","*x")&&glob("a*b","a*xxb")&&glob("*.qq","main.qq")&&glob("a?c*e","abcxxe")&&!glob("a?c","ac"))

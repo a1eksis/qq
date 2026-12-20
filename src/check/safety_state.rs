@@ -27,7 +27,7 @@ pub(super) struct State {
     pub fields: FxMap<(VarId, VarId), usize>,
     pub arena_borrows: FxMap<VarId, FxSet<VarId>>,
     pub glob_alias: FxMap<VarId, FxSet<u32>>,
-    pub invalidated: FxMap<VarId, VarId>,
+    pub invalidated: FxMap<VarId, (VarId, Option<Span>)>,
     pub param_views: u64,
     pub diverged: bool,
 }
@@ -189,10 +189,10 @@ impl SCtx {
         let all: Vec<VarId> = (0..self.vid_name.len() as VarId).collect();
         for &v in &all { st.alias.insert(v); }
         for (&s, owners) in &st.borrows {
-            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert(o); }
+            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert((o, None)); }
         }
         for (&s, owners) in &st.arena_borrows {
-            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert(o); }
+            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert((o, None)); }
         }
     }
 }
@@ -210,8 +210,11 @@ impl Checker<'_> {
         if sc.seen_e123.insert(id.0) { self.diags.error("E123", span, msg); }
     }
 
-    pub(super) fn emit_e130(&mut self, sc: &mut SCtx, key: u32, span: Span, msg: String) {
-        if sc.seen_e130.insert(key) { self.diags.error("E130", span, msg); }
+    pub(super) fn emit_e130(&mut self, sc: &mut SCtx, key: u32, span: Span, msg: String, mutation: Option<Span>) {
+        if sc.seen_e130.insert(key) {
+            self.diags.error("E130", span, msg);
+            self.diags.items.last_mut().unwrap().mutation = mutation;
+        }
     }
 
     pub(super) fn emit_e132(&mut self, sc: &mut SCtx, key: u32, span: Span, msg: String) {
@@ -231,7 +234,7 @@ impl Checker<'_> {
         }
         if !sc.iter_owners.is_empty() && sc.iter_owners.iter().any(|s| s.contains(&owner)) {
             let on = sc.name_of(owner).to_string();
-            self.emit_e130(sc, key, span, format!("cannot mutate '{on}' while iterating over it"));
+            self.emit_e130(sc, key, span, format!("cannot mutate '{on}' while iterating over it"), None);
         }
         if st.borrows.is_empty() { return; }
         st.independent.remove(&owner);
@@ -239,7 +242,9 @@ impl Checker<'_> {
             if s == owner || skip == Some(s) || !owners.contains(&owner) { continue; }
             if let Some(a) = skip && st.separate_storage(a, s, true) { continue; }
             if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && f != g { if owner < 64 && g == super::safety_field::PARAM_VEC { st.param_views |= 1 << owner; } continue; }
-            st.invalidated.insert(s, owner);
+            // Repeated writes must not displace the original invalidation.
+            let prev = st.invalidated.entry(s).or_insert((owner, Some(span)));
+            if prev.0 != owner { *prev = (owner, Some(span)); }
         }
     }
 
@@ -249,7 +254,7 @@ impl Checker<'_> {
         for (&s, owners) in &st.arena_borrows {
             if s != owner && skip != Some(s) && owners.contains(&owner) { to_inv.push(s); }
         }
-        for s in to_inv { st.invalidated.insert(s, owner); }
+        for s in to_inv { st.invalidated.insert(s, (owner, None)); }
     }
 
     /// Walk through arbitrary `Field`/`Deref`/`Index` chains and invalidate `owner` + `borrows` of any dereferenced ptr.
@@ -404,22 +409,6 @@ impl Checker<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_sibling_list_aliasing(&mut self, arena: &Arena, id: ExprId, elems: &[ExprId], sum: &SafetySummaries, sc: &mut SCtx, st: &State, span: Span) {
-        if sc.in_trust || elems.len() < 2 { return; }
-        let n = elems.len();
-        let (mut groups, mut muts, mut reads, mut arena_g) = (vec![Vec::new(); n], vec![Vec::new(); n], vec![Vec::new(); n], vec![Vec::new(); n]);
-        for (i, &e) in elems.iter().enumerate() {
-            let et = self.expr_ty[e.0 as usize];
-            let em = et != NO_TY && contains_mut_ptr(&self.types, et, &mut Vec::new());
-            self.push_arg_borrows(arena, e, em, sum, sc, st, &mut groups[i]);
-            self.collect_expr_muts(arena, e, sum, sc, st, &mut muts[i], &mut reads[i]);
-            for o in self.expr_owners(arena, e, sum, sc, st).1 { arena_g[i].push((format!("#{o}"), sc.name_of(o).to_string(), String::new())); }
-        }
-        let slots = vec![false; n];
-        self.report_aliasing(id, &groups, &muts, &reads, &arena_g, &slots, true, None, sc, span);
-    }
-
     pub(super) fn check_chan_send(&mut self, ty: TyId, span: Span, sc: &mut SCtx) {
         if sc.in_trust || sc.fn_has_mem || sc.skip_send || ty == NO_TY { return; }
         self.check_chan_send_rec(ty, span, sc, &mut Vec::new());
@@ -459,17 +448,6 @@ impl Checker<'_> {
                 self.diags.error("E133", span, format!("struct literal '{sname}' omits non-null field '{fnm}'"));
             }
         }
-    }
-
-    // An unqualified method call is recorded as Fn with no receiver expression.
-    // Keep its self borrow in the same group as an explicit method receiver.
-    pub(super) fn implicit_borrow(&self, res: Option<&ExprRes>, sum: &SafetySummaries, sc: &SCtx) -> Option<(super::safety_borrow::PlaceBorrow, bool)> {
-        let Some(&ExprRes::Fn(f)) = res else { return None };
-        let vid = sc.self_vid?;
-        let sig = &self.fns[f.0 as usize];
-        if sig.recv.is_none() && sig.recv_enum.is_none() { return None; }
-        let arena_slot = !sum.closes_slot(f, 0) && !sum.arena_mutates_slot(f, 0);
-        Some(((format!("#{vid}"), "self".into(), String::new(), sum.fn_mutates_self[f.0 as usize]), arena_slot))
     }
 
     // Discarded rvalues have no binding to register for scope cleanup.

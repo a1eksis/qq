@@ -1,0 +1,87 @@
+/// Transitive static function dependencies for qq impact.
+import ast.*; import tys.*
+
+// Invert the same resolved edges as tree shaking. Include function values, interface
+// conversions and synthetic closures/drops. Global initializers connect their dependencies to users.
+_collect(sm *Sema, decl uint, ids, depth *Vec<uint>):
+ nf = sm.fns.len; n = nf + sm.globals.len
+ use heads = vec.with_cap<uint>(n); use edges = vec.new<chk.CgEdge>()
+ use seen = vec.with_cap<bool>(n); use calls = vec.new<uint>()
+ use no_globals = vec.new<bool>(); use no_arrays = vec.new<bool>()
+ for i..n:
+  heads.push(NO); seen.push(false)
+  root = i < nf && (sm.fns[i].decl as uint) == decl
+  depth.push(if root: 0 else: NO)
+  if root: ids.push(i)
+ if ids.len == 0: return
+ // Prepend in reverse order so equal-depth siblings follow the checked function table.
+ for k..n:
+  walk = reach.Walk{=sm fn_live=&seen glob_live=&no_globals ca_live=&no_arrays wl=&calls split_globals=true}
+  id = n - k - 1
+  if id < nf: reach.walk_fn(&walk, id)
+  else: reach.walk_global(&walk, id - nf)
+  for c in calls:
+   edges.push(chk.CgEdge{id, heads[c]}); heads[c] = edges.len - 1
+   seen[c] = false
+  calls.clear()
+ i = 0
+ while i < ids.len:
+  id = ids[i]; i++
+  e = heads[id]
+  while e != NO:
+   caller = edges[e].caller; e = edges[e].next
+   if depth[caller] == NO { depth[caller] = depth[id] + 1; ids.push(caller) }
+
+run(ctx *Ctx, query str, count, json, tests bool) int uses io alloc mem:
+ sm = chk.check(ctx); defer cli_aux.close_checked(&sm)
+ if ctx.errs > 0: return 1
+ decl = 0
+ for m in ctx.mods:
+  for j..m.decl_n:
+   d = ctx.decls[m.decl_s + j]
+   if d.kind != DK_FN: continue
+   fd = ctx.fndecls[d.a]
+   if !sym.matches(m.name, fd.recv, fd.name, query): continue
+   if decl != 0: return cli_aux.query_error(query, "ambiguous function, qualify with module or receiver", json)
+   decl = d.a + 1
+ if decl == 0: return cli_aux.query_error(query, "function not found", json)
+ use ids = vec.new<uint>(); use depth = vec.with_cap<uint>(sm.fns.len + sm.globals.len)
+ _collect(&sm, decl, &ids, &depth)
+ // Traverse each specialization independently, then emit each source declaration once.
+ use shown = map.u64_new(); use label = str.buf_new(); use b = str.buf_new()
+ if json && !count: b.push_byte('[')
+ total = 0
+ for i in ids:
+  if i >= sm.fns.len || depth[i] == 0: continue
+  f = sm.fns[i]
+  if tests && !f.is_test: continue
+  if !f.is_test:
+   if f.decl == 0 || shown.has(f.decl as uint): continue
+   shown.set(f.decl as uint, 1)
+  total++
+  if count: continue
+  path = ctx.files[f.file].path; kind = if f.is_test: "test" else: "fn"
+  label.clear()
+  if f.is_test: label.push(f.name)
+  else:
+   fd = ctx.fndecls[(f.decl as uint) - 1]
+   label.push(ctx.mods[f.module].name); label.push_byte('.')
+   if fd.recv.len > 0 { label.push(fd.recv); label.push_byte('.') }
+   label.push(fd.name)
+  if json:
+   if total > 1: b.push_byte(',')
+   b.push("{\"file\":"); sigs.push_jstr(&b, path)
+   b.push(",\"line\":"); b.push_u64(f.line); b.push(",\"col\":"); b.push_u64(f.col)
+   b.push(",\"depth\":"); b.push_u64(depth[i]); b.push(",\"kind\":"); sigs.push_jstr(&b, kind)
+   b.push(",\"name\":"); sigs.push_jstr(&b, label.as_str()); b.push_byte('}')
+  else:
+   b.push(path); b.push_byte(':'); b.push_u64(f.line); b.push_byte(' ')
+   b.push_u64(depth[i]); b.push_byte(' '); b.push(kind); b.push_byte(' ')
+   if f.is_test: sigs.push_jstr(&b, label.as_str())
+   else: b.push(label.as_str())
+   b.push_byte('\n')
+ if count: b.push_u64(total)
+ elif json: b.push_byte(']')
+ if count || json: b.push_byte('\n')
+ io.print(b.as_str())
+ 0

@@ -1,4 +1,4 @@
-from . import Case
+from . import Case, ALL_RT_INTERP_PROFILES
 
 CASES = [
     Case(
@@ -387,5 +387,33 @@ wild(e E) uint: match e { _ | E.B(x): 1 }
 partial(e E) uint: match e { A(x) | D(x,y): x, _: 0 }
 repeat(e E) uint: match e { A(x) | D(x,x): x, _: 0 }
 """, min_count=7, must_contain=("match alternatives", "duplicate pattern binding"), selfhost_strict=True,
+    ),
+]
+
+
+CASES += [
+    Case(
+        "bool_match", "cap", "run", "pass",
+        """select(ok bool,a,b *uint) *uint: match ok { true: a, false: b }
+either(ok bool,a *uint) *uint: match ok { false|true: a }
+pick(ok bool) uint: match ok { false: 5, _: 7 }
+done(ok bool) uint:
+ match ok { true: return 2, false: return 3 }
+main():
+ a=11; b=17
+ for i..10:
+  ok=i%2==0
+  assert(*select(ok,&a,&b)==(if ok: a else: b))
+  assert(*either(ok,&a)==11)
+  assert(pick(ok)==(if ok: 7 else: 5))
+  assert(done(ok)==(if ok: 2 else: 3))
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "bool_match_invalid", "cap", "check", "err:E116",
+        """partial(ok bool,a *uint) *uint: match ok { true: a }
+repeat(ok bool,a *uint) *uint: match ok { false|false: a }
+mismatch(n uint) uint: match n { true: 1, _: 0 }
+""", min_count=3, must_contain=("boolean pattern requires bool", "non-exhaustive match"), selfhost_strict=True,
     ),
 ]

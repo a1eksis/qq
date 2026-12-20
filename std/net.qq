@@ -118,22 +118,22 @@ Poller.revents(i uint) uint: if i<rev.len: rev[i] else: 0
 Poller.close() uses alloc { fds.close(); ev.close(); rev.close() }
 
 test "net loopback, NUL host guard, invalid port, Poller 0-count, and short-read":
- use ln=listen("127.0.0.1",0)?
+ ln=listen("127.0.0.1",0)?
  p=ln.port()?
  assert(p>0&&ln.local_port()?==p)
  // NUL byte truncation guards & invalid host/port rejection.
- l_nul=false; _=listen("127.0.0.1\x00x",0) !net { l_nul=true; TcpListener{fd=-1} }; assert(l_nul)
- l_bad=false; _=listen("not.an.ip",0) !net { l_bad=true; TcpListener{fd=-1} }; assert(l_bad)
- l_port=false; _=listen("127.0.0.1",70000) !net { l_port=true; TcpListener{fd=-1} }; assert(l_port)
- c_nul=false; _=connect("127.0.0.1\x00x",p) !net { c_nul=true; TcpStream{fd=-1} }; assert(c_nul)
- c_emp=false; _=connect("",p) !net { c_emp=true; TcpStream{fd=-1} }; assert(c_emp)
- c_p0=false; _=connect("127.0.0.1",0) !net { c_p0=true; TcpStream{fd=-1} }; assert(c_p0)
- c_phi=false; _=connect("127.0.0.1",70000) !net { c_phi=true; TcpStream{fd=-1} }; assert(c_phi)
+ l_nul=false; l0=listen("127.0.0.1\x00x",0) !net { l_nul=true; TcpListener{fd=-1} }; assert(l_nul)
+ l_bad=false; l0=listen("not.an.ip",0) !net { l_bad=true; TcpListener{fd=-1} }; assert(l_bad)
+ l_port=false; l0=listen("127.0.0.1",70000) !net { l_port=true; TcpListener{fd=-1} }; assert(l_port)
+ c_nul=false; c0=connect("127.0.0.1\x00x",p) !net { c_nul=true; TcpStream{fd=-1} }; assert(c_nul)
+ c_emp=false; c0=connect("",p) !net { c_emp=true; TcpStream{fd=-1} }; assert(c_emp)
+ c_p0=false; c0=connect("127.0.0.1",0) !net { c_p0=true; TcpStream{fd=-1} }; assert(c_p0)
+ c_phi=false; c0=connect("127.0.0.1",70000) !net { c_phi=true; TcpStream{fd=-1} }; assert(c_phi)
  c=connect("127.0.0.1",p)?
- use s=ln.accept()?
+ s=ln.accept()?
  assert(!s.poll_read(0))
  // Poller 0-count / timeout 0 and raw poll_fds 0-count / timeout 0.
- use pl=poller()
+ pl=poller()
  assert(pl.len()==0&&pl.wait(0)?==0&&pl.revents(0)==0)
  fd0 int[1] = [0]; ev0 uint[1] = [0]; rv0 uint[1] = [0]
  assert(poll_fds(fd0.ptr,ev0.ptr,rv0.ptr,0,0)==0)
@@ -161,11 +161,11 @@ test "net loopback, NUL host guard, invalid port, Poller 0-count, and short-read
  s.read_exact(buf[..]) !eof: got_eof=true !net: assert(false)
  assert(got_eof&&s.read_into(buf[..])?==0)
  // Closed fd == -1 guards.
- use sc=TcpStream{fd=-1}; assert(!sc.poll_read(0))
+ sc=TcpStream{fd=-1}; assert(!sc.poll_read(0))
  w_err=false; _=sc.write_str("") !net { w_err=true; 0 }; assert(w_err)
  wa_err=false; sc.write_all(buf.ptr,0) !net { wa_err=true }; assert(wa_err)
  ri_err=false; _=sc.read_into(buf[..0]) !net { ri_err=true; 0 }; assert(ri_err)
  re_err=false
  sc.read_exact(buf[..0]) !net: re_err=true !eof: assert(false)
  assert(re_err)
- use lc=TcpListener{fd=-1}
+ lc=TcpListener{fd=-1}

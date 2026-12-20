@@ -222,7 +222,7 @@ _decode(raw *str.Buf,hs *vec.Vec<Header>,max_body uint,is_req,is_head bool) _Hea
  h
 
 _parse_resp_impl(raw str.Buf,max_body uint,no_body bool) Resp!badhttp|limit uses alloc:
- hs=vec.with_cap<Header>(16); h=_decode(&raw,&hs,max_body,false,no_body) !badhttp { raw.close(); hs.close(); fail badhttp } !limit { raw.close(); hs.close(); fail limit }
+ hs=vec.with_cap<Header>(16); h=_decode(&raw,&hs,max_body,false,no_body)?
  Resp{status=h.status body_off=h.boff body_len=raw.len-h.boff =raw headers=hs}
 
 /// Parses an owned HTTP/1.1 response buffer (takes ownership of `raw`; closes on error).
@@ -230,7 +230,7 @@ parse_resp_buf(raw str.Buf,max_body uint) Resp!badhttp|limit uses alloc: _parse_
 
 /// Parses an owned HTTP/1.1 request buffer (takes ownership of `raw`; closes on error).
 parse_req_buf(raw str.Buf,max_body uint) Req!badhttp|limit uses alloc:
- hs=vec.with_cap<Header>(16); h=_decode(&raw,&hs,max_body,true,false) !badhttp { raw.close(); hs.close(); fail badhttp } !limit { raw.close(); hs.close(); fail limit }
+ hs=vec.with_cap<Header>(16); h=_decode(&raw,&hs,max_body,true,false)?
  s=raw.as_str()
  trust { Req{method=s[..h.sp1] path=s[h.sp1+1..h.sp2] body_off=h.boff body_len=raw.len-h.boff =raw headers=hs} }
 
@@ -338,11 +338,11 @@ _req_impl(method,host str,port uint,path,eh,body str,max_body uint,has_to bool,t
  if hf==0: fail badhttp
  is_head=method=="HEAD"
  dl=if has_to: clock_ns()+(to_ms as uint)*1_000_000 else: 0
- use c=net.connect(host,port)?
+ c=net.connect(host,port)?
  if has_to: c.set_nonblock(true)?
  hint=if path.len>65536||eh.len>65536||body.len>65536: 128 else: 128+path.len+eh.len+body.len
  if true:
-  use rb=str.buf_with_cap(hint)
+  rb=str.buf_with_cap(hint)
   rb.push(f"{method} {path} HTTP/1.1\r\n")
   if raw_order: _push_extra(&rb,eh)
   if (hf&4)==0: _push_host(&rb,host,port)
@@ -353,7 +353,7 @@ _req_impl(method,host str,port uint,path,eh,body str,max_body uint,has_to bool,t
   trust { _write_to(&c,rb.ptr as const *byte,rb.len,has_to,dl) } else net
  raw=str.buf_new()
  rc=trust { _read_to(&c,max_body,is_head,&raw,has_to,dl) }
- rc==_OK else { raw.close(); if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
+ rc==_OK else { if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
  _parse_resp_impl(raw,max_body,is_head)?
 
 /// Sends an HTTP/1.1 request (`extra_hdrs` is `Name: Value\r\n` lines, validated against injection).
@@ -366,7 +366,7 @@ request_timeout(method,host str,port uint,path,extra_hdrs,body str,max_body uint
 request_ordered(method,host str,port uint,path,ordered_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net { 1<=timeout_ms<=_MAX_TO_MS else badhttp; _req_impl(method,host,port,path,ordered_hdrs,body,max_body,true,timeout_ms,true)? }
 
 _req_ct(m,host str,port uint,path,ct,body str,max_body uint) Resp!net|badhttp|limit uses alloc io net:
- use b=str.buf_new()
+ b=str.buf_new()
  if ct.len>0 { _is_clean(ct,false) else badhttp; b.push(f"Content-Type: {ct}\r\n") }
  request(m,host,port,path,b.as_str(),body,max_body)?
 
@@ -386,7 +386,7 @@ status_text(code uint) str:
 read_req(c *net.TcpStream,max_body uint) Req!net|badhttp|limit uses alloc io:
  raw=str.buf_new(); st=_rstate_new(max_body,true); rc=_MORE
  while rc==_MORE: rc=trust { _read_chunk_into(c,&st,&raw,max_body,true,false) }
- rc==_OK else { raw.close(); if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
+ rc==_OK else { if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
  parse_req_buf(raw,max_body)?
 
 /// Writes a response. For chunked transfer, pass an empty body and use `write_chunk` / `write_chunk_end`.
@@ -394,7 +394,7 @@ write_resp_ex(c *net.TcpStream,status uint,extra_hdrs,body str)!net uses alloc i
  ehk=_check_extra_hdrs(extra_hdrs,0,0); chunk=(ehk&2)!=0
  if ehk==0||status<100||status>599||(chunk&&_no_body_st(status)): fail net
  if (chunk||_no_body_st(status))&&body.len>0: fail net
- use b=str.buf_with_cap(if extra_hdrs.len>4096: 128 else: 96+extra_hdrs.len)
+ b=str.buf_with_cap(if extra_hdrs.len>4096: 128 else: 96+extra_hdrs.len)
  b.push(f"HTTP/1.1 {status} {status_text(status)}\r\n")
  _push_extra(&b,extra_hdrs)
  if !chunk&&!_no_body_st(status): b.push(f"Content-Length: {body.len}\r\n")
@@ -405,15 +405,15 @@ write_resp_ex(c *net.TcpStream,status uint,extra_hdrs,body str)!net uses alloc i
 /// Writes an HTTP/1.1 response with `Content-Type` and `Content-Length`.
 write_resp(c *net.TcpStream,status uint,ct str,body str)!net uses alloc io:
  if !_is_clean(ct,false): fail net
- use hb=str.buf_new()
+ hb=str.buf_new()
  if ct.len>0: hb.push(f"Content-Type: {ct}\r\n")
  write_resp_ex(c,status,hb.as_str(),body)?
 
 /// Writes one non-empty RFC 9112 chunk (`<hex>\r\n<data>\r\n`); empty `data` is a no-op.
 write_chunk(c *net.TcpStream,data str)!net uses alloc io:
  if data.len==0: return
- if data.len>65536 { use b=str.buf_with_cap(24); b.push(f"{data.len:x}\r\n"); _=c.write_str(b.as_str())?; _=c.write_str(data)?; _=c.write_str("\r\n")?; return }
- use b=str.buf_with_cap(data.len+20); b.push(f"{data.len:x}\r\n{data}\r\n"); _=c.write_str(b.as_str())?
+ if data.len>65536 { b=str.buf_with_cap(24); b.push(f"{data.len:x}\r\n"); _=c.write_str(b.as_str())?; _=c.write_str(data)?; _=c.write_str("\r\n")?; return }
+ b=str.buf_with_cap(data.len+20); b.push(f"{data.len:x}\r\n{data}\r\n"); _=c.write_str(b.as_str())?
 
 /// Writes the terminating zero-length RFC 9112 chunk (`0\r\n\r\n`).
 write_chunk_end(c *net.TcpStream)!net uses alloc io: _=c.write_str("0\r\n\r\n")?
@@ -425,8 +425,8 @@ Server.close() uses io: ln.close()
 _srv_fn(arg uint):
  a=arg as *uint; sv=a[0] as *Server
  for _..11:
-  use c=sv.accept() !_: return
-  use rq=read_req(&c,4096) !_: return
+  c=sv.accept() !_: return
+  rq=read_req(&c,4096) !_: return
   if rq.method=="GET"&&rq.path=="/hi": write_resp(&c,200,"text/plain","pong") !_: {}
   elif rq.method=="HEAD"&&rq.path=="/hi": write_resp_ex(&c,200,"X-Head: 1\r\n","") !_: {}
   elif rq.method=="POST"&&rq.path=="/echo": write_resp(&c,201,"application/json",rq.body()) !_: {}
@@ -442,58 +442,58 @@ _srv_fn(arg uint):
   elif rq.method=="GET"&&rq.path=="/100x9":
    for _..9: _=c.write_str("HTTP/1.1 100 Continue\r\n\r\n") !_: 0
   elif rq.path=="/ord":
-   use ob=str.buf_new(); rs=rq.raw.as_str()
+   ob=str.buf_new(); rs=rq.raw.as_str()
    for i,h in rq.headers { if i>0 { ob.push_byte(',') }; ob.push(rs[h.name_off..h.name_off+h.name_len]) }
    if rq.body().len>0 { ob.push(f"|{rq.body()}") }
    write_resp(&c,200,"text/plain",ob.as_str()) !_: {}
  store(a[1] as *uint,1)
 
-_resp_err(src str,lim uint) uint { b=str.buf_new(); b.push(src); use r=parse_resp_buf(b,lim) !badhttp: return _EBAD !limit: return _ELIMIT; _OK }
-_req_buf_err(src str,lim uint) uint { b=str.buf_new(); b.push(src); use r=parse_req_buf(b,lim) !badhttp: return _EBAD !limit: return _ELIMIT; _OK }
-_req_err(path,eh str) uint { use r=request("GET","127.0.0.1",1,path,eh,"",64) !badhttp: return _EBAD !_: return 9; _OK }
-_to_err(ms int) uint { use r=request_timeout("GET","127.0.0.1",1,"/","","",64,ms) !badhttp: return _EBAD !_: return 9; _OK }
+_resp_err(src str,lim uint) uint { b=str.buf_new(); b.push(src); r=parse_resp_buf(b,lim) !badhttp: return _EBAD !limit: return _ELIMIT; _OK }
+_req_buf_err(src str,lim uint) uint { b=str.buf_new(); b.push(src); r=parse_req_buf(b,lim) !badhttp: return _EBAD !limit: return _ELIMIT; _OK }
+_req_err(path,eh str) uint { r=request("GET","127.0.0.1",1,path,eh,"",64) !badhttp: return _EBAD !_: return 9; _OK }
+_to_err(ms int) uint { r=request_timeout("GET","127.0.0.1",1,"/","","",64,ms) !badhttp: return _EBAD !_: return 9; _OK }
 
 test "http framing and one-byte reads":
  for bad in ["HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n","HTTP/1.1 103 Hints\r\nTransfer-Encoding: chunked\r\n\r\n","HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: chunked\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: x\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;x=\"open\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n","HTTP/1.1 204 No Content\r\n\r\nx","HTTP/1.1 304 Not Modified\r\n\r\nx"]:
   assert(_resp_err(bad,10)==_EBAD)
  assert(_req_buf_err("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",0)==_EBAD)
  ib=str.buf_new(); ib.push("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nX-Empty:\r\nX-Sp:   \r\nContent-Length: 2\r\n\r\nhi")
- use ir=parse_resp_buf(ib,16)?; assert(ir.status==200&&ir.body()=="hi"&&(ir.header("x-empty") ?? "!")==""&&(ir.header("x-sp") ?? "!")=="")
- use b9=str.buf_new(); for _..9 { b9.push("HTTP/1.1 100 Continue\r\n\r\n") }; b9.push("HTTP/1.1 200 OK\r\n\r\n")
+ ir=parse_resp_buf(ib,16)?; assert(ir.status==200&&ir.body()=="hi"&&(ir.header("x-empty") ?? "!")==""&&(ir.header("x-sp") ?? "!")=="")
+ b9=str.buf_new(); for _..9 { b9.push("HTTP/1.1 100 Continue\r\n\r\n") }; b9.push("HTTP/1.1 200 OK\r\n\r\n")
  assert(_resp_err(b9.as_str(),0)==_EBAD)
  msg="HTTP/1.1 103 Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5 ; x = \"a\\\"b\" ; flag\r\nhello\r\n0\r\nX-Tr: ok\r\n\r\n"
  st=_rstate_new(5,false); rb=str.buf_new()
  for i,c in msg { prev=rb.len; rb.push_byte(c); assert(_rstate_step(&st,&rb,prev,5,false,false)==(if i+1==msg.len: _OK else: _MORE)) }
- use r=parse_resp_buf(rb,5)?; assert(r.body()=="hello"&&st.interim==1&&st.scan_tot==5)
+ r=parse_resp_buf(rb,5)?; assert(r.body()=="hello"&&st.interim==1&&st.scan_tot==5)
 
 test "http parser, chunked TE, security, and loopback":
  b=str.buf_new(); b.push("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nX-Tag:  hi \r\n\r\nhello")
- use rp=parse_resp_buf(b,64)?; assert(rp.status==200&&rp.body()=="hello"&&(rp.header("content-type") ?? "")=="text/plain"&&(rp.header("x-tag") ?? "")=="hi")
+ rp=parse_resp_buf(b,64)?; assert(rp.status==200&&rp.body()=="hello"&&(rp.header("content-type") ?? "")=="text/plain"&&(rp.header("x-tag") ?? "")=="hi")
  cb=str.buf_new(); cb.push("HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\n5;ext=1\r\nhello\r\nA\r\n_012345678\r\n0\r\nX-Tr: ok\r\n\r\n")
- use cr=parse_resp_buf(cb,64)?; assert(cr.body()=="hello_012345678")
+ cr=parse_resp_buf(cb,64)?; assert(cr.body()=="hello_012345678")
  qb=str.buf_new(); qb.push("POST /up HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n")
- use qr=parse_req_buf(qb,64)?; assert(qr.method=="POST"&&qr.path=="/up"&&qr.body()=="abcde")
+ qr=parse_req_buf(qb,64)?; assert(qr.method=="POST"&&qr.path=="/up"&&qr.body()=="abcde")
  for bq in ["GET / HTTP/1.1\r\n\r\n","GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n","GET /\xff HTTP/1.1\r\nHost: a\r\n\r\n","GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n","POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiX"]:
   assert(_req_buf_err(bq,64)==_EBAD)
  for br in ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiX","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nJUNK","HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na","HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\na","HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n","HTTP/1.1 200 O\x01K\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi","HTTP/1.1 200 OK\r\nBad Header: x\r\n\r\n"]:
   assert(_resp_err(br,64)==_EBAD)
  assert(_resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",4)==_ELIMIT&&_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",4)==_ELIMIT)
- use hb=str.buf_new(); _push_host(&hb,"::1",8080); _push_host(&hb,"[::1]",80); assert(hb.as_str()=="Host: [::1]:8080\r\nHost: [::1]\r\n")
- nb=str.buf_new(); nb.push("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"); use r304=parse_resp_buf(nb,10)?; assert(r304.status==304&&r304.body()=="")
+ hb=str.buf_new(); _push_host(&hb,"::1",8080); _push_host(&hb,"[::1]",80); assert(hb.as_str()=="Host: [::1]:8080\r\nHost: [::1]\r\n")
+ nb=str.buf_new(); nb.push("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"); r304=parse_resp_buf(nb,10)?; assert(r304.status==304&&r304.body()=="")
  assert(_check_extra_hdrs("Connection: keep-alive\r\n",0,0)==0&&_check_extra_hdrs("Content-Length: 1\r\nContent-Length: 1",2,1)==0&&_check_extra_hdrs("Transfer-Encoding: chunked",2,0)==0&&_check_extra_hdrs("Content-Length: 5",2,2)==0&&_check_extra_hdrs("Host: a\r\nHost: b",2,0)==0&&_check_extra_hdrs("Host: \r\n",2,0)==0&&_check_extra_hdrs("X: a\x00b",1,0)==0)
  assert(_req_err("/a\r\nEvil: 1","")==_EBAD&&_req_err("/a\x00b","")==_EBAD&&_req_err("/a","X-A: 1\r\nHost: evil\r\n")==_EBAD&&_req_err("/a","Content-Length: 9")==_EBAD&&_req_err("/a","Bad: a\nb")==_EBAD)
  assert(_to_err(0)==_EBAD&&_to_err(-5)==_EBAD&&_to_err(100_000_000)==_EBAD&&status_text(101)=="Switching Protocols"&&status_text(413)=="Payload Too Large"&&status_text(599)=="Unknown")
- use sv=serve_listen("127.0.0.1",0)?; port=sv.port()?
+ sv=serve_listen("127.0.0.1",0)?; port=sv.port()?
  ok=0; args uint[2]=[(&sv) as uint,(&ok) as uint]; th=sync.spawn(_srv_fn,(&args[0]) as uint) !_: trap()
- use g=request_timeout("GET","127.0.0.1",port,"/hi","","",1024,5000)?; assert(g.status==200&&g.body()=="pong")
- use h=head("127.0.0.1",port,"/hi")?; assert(h.status==200&&h.body()==""&&(h.header("x-head") ?? "")=="1")
- use p=post_json("127.0.0.1",port,"/echo","{\"ok\":true}",1024)?; assert(p.status==201&&p.body()=="{\"ok\":true}")
- use ch=get("127.0.0.1",port,"/ch",1024)?; assert(ch.status==200&&ch.body()=="hello")
- use dl=del("127.0.0.1",port,"/x",1024)?; if _=dl.header("content-length") { assert(false) }; assert(dl.status==204&&dl.body()=="")
- use nm=get("127.0.0.1",port,"/304",1024)?; if _=nm.header("content-length") { assert(false) }; assert(nm.status==304&&nm.body()=="")
- use sw=get("127.0.0.1",port,"/101",1024)?; assert(sw.status==101&&(sw.header("upgrade") ?? "")=="websocket")
- use r1=get("127.0.0.1",port,"/100",1024)?; assert(r1.status==200&&r1.body()=="after1xx")
- b100=false; _=get("127.0.0.1",port,"/100x9",1024) !badhttp { b100=true; Resp{} } !_ { trap() }; assert(b100)
- use ro=request_ordered("GET","127.0.0.1",port,"/ord","X-First: 1\r\nHost: 127.0.0.1\r\nX-Second: 2\r\n","",1024,5000)?; assert(ro.status==200&&ro.body()=="X-First,Host,X-Second,Connection")
- use rop=request_ordered("POST","127.0.0.1",port,"/ord","X-A: 1\r\nContent-Length: 3\r\nHost: 127.0.0.1\r\n","abc",1024,5000)?; assert(rop.status==200&&rop.body()=="X-A,Content-Length,Host,Connection|abc")
+ g=request_timeout("GET","127.0.0.1",port,"/hi","","",1024,5000)?; assert(g.status==200&&g.body()=="pong")
+ h=head("127.0.0.1",port,"/hi")?; assert(h.status==200&&h.body()==""&&(h.header("x-head") ?? "")=="1")
+ p=post_json("127.0.0.1",port,"/echo","{\"ok\":true}",1024)?; assert(p.status==201&&p.body()=="{\"ok\":true}")
+ ch=get("127.0.0.1",port,"/ch",1024)?; assert(ch.status==200&&ch.body()=="hello")
+ dl=del("127.0.0.1",port,"/x",1024)?; if _=dl.header("content-length") { assert(false) }; assert(dl.status==204&&dl.body()=="")
+ nm=get("127.0.0.1",port,"/304",1024)?; if _=nm.header("content-length") { assert(false) }; assert(nm.status==304&&nm.body()=="")
+ sw=get("127.0.0.1",port,"/101",1024)?; assert(sw.status==101&&(sw.header("upgrade") ?? "")=="websocket")
+ r1=get("127.0.0.1",port,"/100",1024)?; assert(r1.status==200&&r1.body()=="after1xx")
+ b100=false; r100=get("127.0.0.1",port,"/100x9",1024) !badhttp { b100=true; Resp{} } !_ { trap() }; assert(b100)
+ ro=request_ordered("GET","127.0.0.1",port,"/ord","X-First: 1\r\nHost: 127.0.0.1\r\nX-Second: 2\r\n","",1024,5000)?; assert(ro.status==200&&ro.body()=="X-First,Host,X-Second,Connection")
+ rop=request_ordered("POST","127.0.0.1",port,"/ord","X-A: 1\r\nContent-Length: 3\r\nHost: 127.0.0.1\r\n","abc",1024,5000)?; assert(rop.status==200&&rop.body()=="X-A,Content-Length,Host,Connection|abc")
  th.close(); assert(ok==1)

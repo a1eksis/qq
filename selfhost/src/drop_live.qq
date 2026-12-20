@@ -167,26 +167,27 @@ struct RawAct: key, lid uint, kind, val byte
 struct RawRep: sid, slot, lid uint, live byte
 
 struct LiveCtx:
- fid, nloc, defer_eid, br_key uint; br_kind byte; active, in_ambig bool
+ fid, nloc, arg_eid, br_key uint; br_kind byte; active, in_ambig bool
  elig, exit_live, need_flag, has_rep Vec<byte>
- loc_info Vec<LocDrop>; pend_vid, unp_sid Vec<uint>; acts Vec<RawAct>; reps Vec<RawRep>; unps Vec<UnpDrop>
- rep_idx, act_seen, unp_seen map.U64Map
+ loc_info Vec<LocDrop>; pend_vid, unp_sid Vec<uint>; acts Vec<RawAct>; reps Vec<RawRep>; unps Vec<UnpDrop>; pends Vec<PendDrop>
+ rep_idx, act_seen, unp_seen, pend_seen map.U64Map
 
 live_new() LiveCtx uses alloc mem:
- LiveCtx{fid=NO nloc=0 defer_eid=NO br_key=NO br_kind=0 active=false in_ambig=false elig=vec.new<byte>() exit_live=vec.new<byte>() need_flag=vec.new<byte>() has_rep=vec.new<byte>() loc_info=vec.new<LocDrop>() pend_vid=vec.new<uint>() unp_sid=vec.new<uint>() acts=vec.new<RawAct>() reps=vec.new<RawRep>() unps=vec.new<UnpDrop>() rep_idx=map.u64_new() act_seen=map.u64_new() unp_seen=map.u64_new()}
+ LiveCtx{fid=NO nloc=0 arg_eid=NO br_key=NO br_kind=0 active=false in_ambig=false elig=vec.new<byte>() exit_live=vec.new<byte>() need_flag=vec.new<byte>() has_rep=vec.new<byte>() loc_info=vec.new<LocDrop>() pend_vid=vec.new<uint>() unp_sid=vec.new<uint>() acts=vec.new<RawAct>() reps=vec.new<RawRep>() unps=vec.new<UnpDrop>() pends=vec.new<PendDrop>() rep_idx=map.u64_new() act_seen=map.u64_new() unp_seen=map.u64_new() pend_seen=map.u64_new()}
 
 LiveCtx.close() uses alloc:
  elig.close(); exit_live.close(); need_flag.close(); has_rep.close(); loc_info.close(); pend_vid.close()
- acts.close(); reps.close(); unps.close(); unp_sid.close(); rep_idx.close(); act_seen.close(); unp_seen.close()
+ acts.close(); reps.close(); unps.close(); unp_sid.close(); pends.close(); rep_idx.close(); act_seen.close(); unp_seen.close(); pend_seen.close()
 
 live_reset(lc *LiveCtx, fid, nloc uint) uses alloc:
- lc.fid = fid; lc.nloc = nloc; lc.defer_eid = NO; lc.br_key = NO; lc.br_kind = 0; lc.active = false; lc.in_ambig = false
+ lc.fid = fid; lc.nloc = nloc; lc.arg_eid = NO; lc.br_key = NO; lc.br_kind = 0; lc.active = false; lc.in_ambig = false
  safety_arena.zero_bvec(&lc.elig, nloc); safety_arena.zero_bvec(&lc.exit_live, nloc); safety_arena.zero_bvec(&lc.need_flag, nloc); safety_arena.zero_bvec(&lc.has_rep, nloc)
  lc.loc_info.clear(); for _i..nloc: lc.loc_info.push(LocDrop{ty=NO cfid=NO flag_lid=NO})
- lc.pend_vid.clear(); lc.acts.clear(); lc.reps.clear(); lc.unps.clear(); lc.unp_sid.clear()
+ lc.pend_vid.clear(); lc.acts.clear(); lc.reps.clear(); lc.unps.clear(); lc.unp_sid.clear(); lc.pends.clear()
  if lc.rep_idx.len > 0: clear_u64map(&lc.rep_idx)
  if lc.act_seen.len > 0: clear_u64map(&lc.act_seen)
  if lc.unp_seen.len > 0: clear_u64map(&lc.unp_seen)
+ if lc.pend_seen.len > 0: clear_u64map(&lc.pend_seen)
 
 union_live(dst *State, src *State) bool:
  ch = false; n = dst.live.len
@@ -215,14 +216,22 @@ on_consume(sc *SCtx, eid, v uint, st *State) uses alloc mem:
  lc = &sc.dl
  if v >= lc.nloc || lc.elig[v] == 0 || v == sc.skip_ret_vid: return
  if lc.br_key != NO { if v < st.live.len { st.live[v] = LV_DEAD }; _add_act(lc, lc.br_kind, lc.br_key, v, ACT_DISARM); return }
- if lc.defer_eid != NO { lc.pend_vid.push(v); return }
+ if lc.arg_eid == eid { lc.pend_vid.push(v); return }
  if v < st.live.len: st.live[v] = LV_DEAD
  _add_act(lc, AK_EXPR, eid, v, ACT_DISARM)
 
-end_late(sc *SCtx, eid, pm, prev uint, st *State) uses alloc mem:
+end_late(sc *SCtx, eid, pm, cm uint, st *State) uses alloc mem:
  lc = &sc.dl
  for i in pm..lc.pend_vid.len { v = lc.pend_vid[i]; if v < st.live.len { st.live[v] = LV_DEAD }; _add_act(lc, AK_EXPR, eid, v, ACT_DISARM) }
- lc.pend_vid.len = pm; lc.defer_eid = prev
+ lc.pend_vid.len = pm; sc.cleanups.len = cm
+
+note_pending(sc *SCtx, eid uint, in_trust bool) uses alloc mem:
+ lc = &sc.dl
+ if lc.fid == NO || lc.pend_seen.has(eid): return
+ ex = sc.sm.ctx.exprs[eid]; ty = sc.sm.einfo[eid].ty
+ if ty == NO || ty == T_ERR: return
+ lc.pend_seen.set(eid, 1); lc.active = true
+ lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col in_trust=in_trust})
 
 on_close_vid(sc *SCtx, cid, vid uint, path str, st *State) uses alloc mem:
  lc = &sc.dl
@@ -325,11 +334,12 @@ run_imp_cleanup(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
  if st.arena.len > 0: invalidate_arena_owner(st, v)
 
 on_try_exit(sc *SCtx, st *State) uses alloc mem io:
- if !sc.dl.active: return
+ if sc.cleanups.len <= sc.defer_base: return
  i = sc.cleanups.len
- while i > 0:
+ while i > sc.defer_base:
   i--; it = sc.cleanups[i]
-  if it.kind != CK_IMP: continue
+  if it.kind == CK_PENDING { note_pending(sc, it.cid, it.in_trust); continue }
+  if it.kind != CK_IMP || !sc.dl.active: continue
   v = it.bind_vid
   if v < st.live.len && v < sc.dl.nloc && sc.dl.elig[v] != 0 && st.live[v] != 0:
    sc.dl.exit_live[v] |= st.live[v]
@@ -360,7 +370,7 @@ commit_fn(lc *LiveCtx, sm *Sema, fid uint) uses alloc mem:
  nf = sm.fns.len
  while sm.drops.fn_has_drop.len < nf { sm.drops.fn_has_drop.push(0); sm.drops.fn_loc_s.push(0); sm.drops.fn_loc_n.push(0); sm.drops.fn_flag_s.push(0); sm.drops.fn_flag_n.push(0); sm.drops.fn_cf_s.push(0); sm.drops.fn_cf_n.push(0) }
  if !lc.active: return
- orig = sm.fns[fid].nlocals; any_act = lc.unps.len > 0
+ orig = sm.fns[fid].nlocals; any_act = lc.unps.len > 0 || lc.pends.len > 0
  for lid..orig:
   if lc.elig[lid] == 0: continue
   el = lc.exit_live[lid]; nf_ = lc.need_flag[lid] != 0; hr = lc.has_rep[lid] != 0
@@ -385,3 +395,4 @@ commit_fn(lc *LiveCtx, sm *Sema, fid uint) uses alloc mem:
   s0 = d.unp_drops.len
   for j in i..lc.unps.len { if lc.unp_sid[j] == sid: d.unp_drops.push(lc.unps[j]) }
   d.unp_map.set(sid, (s0 << 32) | (d.unp_drops.len - s0))
+ for i..lc.pends.len: d.pend_drops.push(lc.pends[i])

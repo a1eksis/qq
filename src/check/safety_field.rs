@@ -1,8 +1,5 @@
 //! Projection information for a borrow directly into a local's inline Buf or numeric Vec.
 use super::fx::NO_TY;
-use super::safety_borrow::{PlaceBorrow, PlaceKey};
-use super::safety_state::paths_overlap;
-use super::safety_sum::SafetySummaries;
 use super::collect::Checker;
 use super::safety_state::{OwnerPair, SCtx, State, Storage, VarId};
 use super::*;
@@ -26,7 +23,7 @@ impl State {
         for (&src, roots) in &self.borrows {
             if Some(src) == owner { continue; }
             if let Some(&root) = roots.iter().find(|&&r| r < 64 && active & (1 << r) != 0) {
-                self.invalidated.insert(src, owner.unwrap_or(root));
+                self.invalidated.insert(src, (owner.unwrap_or(root), None));
             }
         }
     }
@@ -385,52 +382,6 @@ impl Checker<'_> {
         {
             st.independent.remove(&v);
             st.borrows.entry(v).or_default().insert(owner);
-        }
-    }
-}
-
-impl Checker<'_> {
-    // Distinct addresses of sibling fields can be passed together to a non-retaining helper.
-    fn sibling_args(&self, (arena, sum, st): (&Arena, &SafetySummaries, &State), sc: &SCtx, id: ExprId, i: usize, j: usize) -> bool {
-        let Some(ExprRes::Fn(fid)) = self.expr_res.get(&id) else { return false };
-        let sig = &self.fns[fid.0 as usize];
-        if sig.recv.is_some() || sig.recv_enum.is_some() || sig.params.len() >= 64 || !sum.fn_stores_arg[fid.0 as usize].is_empty() { return false; }
-        let Expr::Call { args, .. } = arena.get_expr(id).0 else { return false };
-        let field = |idx| {
-            let arg: &CallArg = args.get(idx)?;
-            let ty = self.expr_ty[arg.value.0 as usize];
-            if ty == NO_TY { return None; }
-            let Ty::Ptr {inner, ..} = *self.types.get(ty) else { return None };
-            // Distinct inline addresses need not imply distinct stored pointers.
-            if super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), inner, &mut Vec::new()) { return None; }
-            let ExprRes::Local(name) = self.expr_res.get(&arg.value)? else { return None };
-            sc.lookup(name)
-        };
-        matches!((field(i), field(j)), (Some(a), Some(b)) if st.separate_storage(a, b, false))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn report_aliasing(&mut self, id: ExprId, groups: &[Vec<PlaceBorrow>], muts: &[Vec<PlaceBorrow>], reads: &[Vec<PlaceKey>], arena_g: &[Vec<PlaceKey>], arena_slot: &[bool], check_pairs: bool, call: Option<(&Arena, &SafetySummaries, &State)>, sc: &mut SCtx, span: Span) {
-        for i in 0..groups.len() {
-            for j in 0..groups.len() {
-                if i == j { continue; }
-                let mut hit = if check_pairs && i < j {
-                    groups[i].iter().find_map(|(r1, dn, p1, m1)| groups[j].iter().any(|(r2, _, p2, m2)| (*m1 || *m2) && r1 == r2 && paths_overlap(p1, p2)).then_some(dn.as_str()))
-                } else { None };
-                if hit.is_some() && call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j)) { hit = None; }
-                if hit.is_none() && check_pairs && !arena_g[i].is_empty() && !arena_slot[j] {
-                    hit = arena_g[i].iter().find_map(|(r1, dn, p1)| groups[j].iter().any(|(r2, _, p2, m2)| *m2 && r1 == r2 && paths_overlap(p1, p2)).then_some(dn.as_str()));
-                }
-                if hit.is_none() && !muts[j].is_empty() {
-                    hit = muts[j].iter().find_map(|(r2, dn, p2, _)| (groups[i].iter().any(|(r1, _, p1, _)| r1 == r2 && paths_overlap(p1, p2)) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j))
-                        || reads[i].iter().any(|(r1, _, p1)| r1 == r2 && paths_overlap(p1, p2))
-                        || arena_g[i].iter().any(|(r1, _, p1)| r1 == r2 && paths_overlap(p1, p2))).then_some(dn.as_str()));
-                }
-                if let Some(dn) = hit {
-                    self.emit_e132(sc, id.0, span, format!("cannot borrow '{dn}' as mutable while also borrowed in the same call"));
-                    return;
-                }
-            }
         }
     }
 }

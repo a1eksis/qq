@@ -148,12 +148,19 @@ fn expr_trust_kind(arena: &Arena, id: ExprId) -> (bool, bool) {
     }
 }
 
-pub(super) fn pat_has_wild(p: &Pattern) -> bool {
-    match p { Pattern::Wild => true, Pattern::Or(ps) => ps.iter().any(pat_has_wild), _ => false }
+fn covers(p: &Pattern, value: Option<bool>) -> bool {
+    match p {
+        Pattern::Wild => true,
+        Pattern::Bool(b) => Some(*b) == value,
+        Pattern::Or(ps) => ps.iter().any(|p| covers(p, value)),
+        _ => false,
+    }
 }
 
 pub(super) fn match_is_exhaustive(types: &TypeArena, scrut_ty: TyId, arms: &[MatchArm]) -> bool {
-    if arms.iter().any(|a| pat_has_wild(&a.pat)) { return true; }
+    let has = |v| arms.iter().any(|a| covers(&a.pat, v));
+    if scrut_ty == types.bool_ { return has(Some(false)) && has(Some(true)); }
+    if has(None) { return true; }
     let Some((eid, _)) = types.enum_id_of(scrut_ty) else { return false };
     let en = &types.enums[eid.0 as usize];
     if en.variants.is_empty() { return true; }

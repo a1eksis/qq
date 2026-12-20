@@ -108,18 +108,9 @@ _ew_int(g *CGen, ty, v uint) uses alloc mem:
 
 const_u64(sm *Sema, eid, bits uint) uint:
  ex = &sm.ctx.exprs[eid]; ei = &sm.einfo[eid]
- v = 0 as uint
- if ei.rk == RK_CONST:
-  if ei.r2 != 0: return 0
-  v = ei.r1
- elif ex.kind == EK_INT:
-  v = ex.ival
- else: return 0
- t = &sm.tys[ei.ty]
- if t.kind != K_INT || t.flag: return 0
- v = _mask_bits(v, t.a)
- if v == 0 || _mask_bits(v, bits) != v: return 0
- v
+ v = if ei.rk == RK_CONST { if ei.r2 != 0: return 0; ei.r1 } elif ex.kind == EK_INT: ex.ival else: return 0
+ t = &sm.tys[ei.ty]; if t.kind != K_INT || t.flag: return 0
+ v = _mask_bits(v, t.a); if v == 0 || _mask_bits(v, bits) != v: 0 else: v
 
 _emit_lhs(g *CGen, ltm, ex_b uint) uses alloc mem:
  if ltm != NO: ew_tm(g, ltm) else: emit_expr(g, ex_b)
@@ -160,6 +151,10 @@ _is_scalar_ty(g *CGen, ty uint) bool:
  t.kind == K_ENUM && !g.sm.enums[t.a].is_tagged
 
 emit_expr(g *CGen, eid uint) uses alloc mem:
+ m = g.eb.len; _emit_expr(g, eid)
+ if g.sm.drops.pend_map.len > 0: push_pending(g, eid, m)
+
+_emit_expr(g *CGen, eid uint) uses alloc mem:
  rk = trust { g.sm.einfo.ptr[eid].rk }
  if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); emit_expr_acts(g, eid); return }
  if rk == RK_NONE:
@@ -250,7 +245,7 @@ emit_expr(g *CGen, eid uint) uses alloc mem:
  if k == EK_SLICE { cgen_rt.emit_slice(g, ex, ei.ty); return }
  if k == EK_CALL { cbi.emit_call(g, eid, ex); emit_expr_acts(g, eid); return }
  if k == EK_STRUCT:
-  sid = g.sm.tys[ei.ty].a; tm = next_tmp(g)
+  cb = g.clean.len; sid = g.sm.tys[ei.ty].a; tm = next_tmp(g)
   w(g, "qqs_"); wu(g, sid); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
   si = g.sm.structs[sid]
   for i..ex.c:
@@ -261,14 +256,14 @@ emit_expr(g *CGen, eid uint) uses alloc mem:
    if g.sm.ty_size(sf.ty) == 0:
     if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
    else { w_tm(g, tm); w(g, ".qqm_"); w(g, sf.name); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
-  emit_expr_acts(g, eid); ew_tm(g, tm); return
+  g.clean.len = cb; emit_expr_acts(g, eid); ew_tm(g, tm); return
  if k == EK_ARRAY:
-  aty = g.sm.tys[ei.ty]; tm = next_tmp(g)
+  cb = g.clean.len; aty = g.sm.tys[ei.ty]; tm = next_tmp(g)
   w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
   for i..ex.b:
    m = g.eb.len; emit_coerce(g, g.sm.ctx.ids[ex.a + i], aty.a)
    w_tm(g, tm); w(g, ".d["); wu(g, i); w(g, "]="); eb_flush(g, m); w(g, ";\n")
-  emit_expr_acts(g, eid); ew_tm(g, tm); return
+  g.clean.len = cb; emit_expr_acts(g, eid); ew_tm(g, tm); return
  if k == EK_IF:
   if ei.ty == T_VOID { cbody.emit_if_val(g, ex.a, 0, 0, T_VOID); return }
   d = g.sm.ctx.ifs[ex.a]

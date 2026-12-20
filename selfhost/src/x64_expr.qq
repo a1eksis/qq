@@ -178,7 +178,20 @@ _call_str_eq_slot_expr(g *XGen, ls, re uint):
  ld64_fp(g, x64_rt_linux.arg_reg(w, 0), ls); ld64_fp(g, x64_rt_linux.arg_reg(w, 1), ls - 8)
  call_rt(g, RT_STR_EQ)
 
+_push_pending(g *XGen, eid, dst uint) uses alloc:
+ cf = drop_plan.pending_cf(g.sm, eid)
+ if cf == NO: return
+ ty = g.sm.einfo[eid].ty
+ if is_scalar(g.sm, ty) { ps = alloc_tmp_ty(g, ty); pin_tmp(g); st_fp_scalar(g, RAX, ps, ty); g.clean.push(Cleanup{is_use=true lid=NO s=ps cfid=cf}); return }
+ s = dst
+ if s == 0 { s = alloc_tmp_ty(g, ty); fp_addr(g, R10, s); emit_copy(g, R10, RAX, g.sm.ty_size(ty)); fp_addr(g, RAX, s) }
+ pin_tmp(g); g.clean.push(Cleanup{is_use=true lid=NO s=s cfid=cf})
+
 emit_val(g *XGen, eid, dst uint) uses alloc mem:
+ _emit_val(g, eid, dst)
+ if g.sm.drops.pend_map.len > 0: _push_pending(g, eid, dst)
+
+_emit_val(g *XGen, eid, dst uint) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; k = ex.kind
  if ei.rk == tys.RK_CONST { g.a.mov_ri64(RAX, ei.r1); norm_reg(g, RAX, ei.ty); return }
  if ei.rk == tys.RK_FNVAL { p = g.a.lea_rip(RAX); g.a.add_fix(FX_FNADDR, p, ei.r1); return }
@@ -280,27 +293,23 @@ emit_val(g *XGen, eid, dst uint) uses alloc mem:
 _emit_struct(g *XGen, ex Expr, ei tys.ExprInfo, dst uint):
  si = g.sm.structs[g.sm.tys[ei.ty].a]
  d = if dst != 0 && !fstr_push.ret_slot(g.sm, g.cur_fn, dst, &g.loc_off): dst else: alloc_tmp_ty(g, ei.ty)
- emit_zero_fp(g, d, si.size)
+ emit_zero_fp(g, d, si.size); cb = g.clean.len
  for i..ex.c:
   fi = g.sm.tids[ei.ord_s + i]; if fi == NO: continue
   sf = g.sm.sfields[si.f_s + fi]; mf = g.tcur; ve = g.sm.ctx.lfields[ex.b + i].val
-  if is_scalar(g.sm, sf.ty) { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, RAX, d - sf.off, sf.ty) }
-  else: emit_coerce(g, ve, sf.ty, d - sf.off)
+  if is_scalar(g.sm, sf.ty) { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, RAX, d - sf.off, sf.ty) } else: emit_coerce(g, ve, sf.ty, d - sf.off)
   reset_tmp(g, mf)
- if dst != 0 && d != dst { emit_copy_fp(g, dst, d, si.size); d = dst }
- fp_addr(g, RAX, d)
+ g.clean.len = cb; if dst != 0 && d != dst { emit_copy_fp(g, dst, d, si.size); d = dst }; fp_addr(g, RAX, d)
 
 _emit_array(g *XGen, ex Expr, ty, dst uint):
  aty = g.sm.tys[ty]; esz = g.sm.ty_size(aty.a)
  d = if dst != 0 && !fstr_push.ret_slot(g.sm, g.cur_fn, dst, &g.loc_off): dst else: alloc_tmp_ty(g, ty)
- emit_zero_fp(g, d, esz * aty.b)
+ emit_zero_fp(g, d, esz * aty.b); cb = g.clean.len
  for i..ex.b:
   mf = g.tcur; ve = g.sm.ctx.ids[ex.a + i]
-  if is_scalar(g.sm, aty.a) { emit_coerce(g, ve, aty.a, 0); st_fp_scalar(g, RAX, d - i * esz, aty.a) }
-  else: emit_coerce(g, ve, aty.a, d - i * esz)
+  if is_scalar(g.sm, aty.a) { emit_coerce(g, ve, aty.a, 0); st_fp_scalar(g, RAX, d - i * esz, aty.a) } else: emit_coerce(g, ve, aty.a, d - i * esz)
   reset_tmp(g, mf)
- if dst != 0 && d != dst { emit_copy_fp(g, dst, d, esz * aty.b); d = dst }
- fp_addr(g, RAX, d)
+ g.clean.len = cb; if dst != 0 && d != dst { emit_copy_fp(g, dst, d, esz * aty.b); d = dst }; fp_addr(g, RAX, d)
 
 /// Inputs: lhs in `RAX`, rhs in `RCX`. Output: `RAX`.
 emit_bin_op(g *XGen, op, ty uint) uses alloc:
@@ -473,25 +482,16 @@ _emit_catch(g *XGen, ex Expr, ei tys.ExprInfo, dst uint):
   g.a.cmp(RDX, RCX); j_nx = g.a.jcc_rel32(CC_NE)
   g.a.mov_ri64(RAX, 0); st64_fp(g, RAX, es)
   x64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); dones.push(g.a.jmp_rel32()); g.a.patch_here(j_nx)
- if !has_w:
-  if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible { ld64_fp(g, RDX, es); x64_stmt.emit_fail_rdx(g) }
-  elif !ei.fallible: call_trap(g, 0x11)
- g.a.patch_here(j_ok)
- for i..dones.len: g.a.patch_here(dones[i])
- dones.close()
- if rty != tys.T_VOID:
-  if sc: ld_fp_scalar(g, RAX, vs, rty) else: fp_addr(g, RAX, vs)
+ if !has_w { if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible { ld64_fp(g, RDX, es); x64_stmt.emit_fail_rdx(g) } elif !ei.fallible: call_trap(g, 0x11) }
+ g.a.patch_here(j_ok); for i..dones.len { g.a.patch_here(dones[i]) }; dones.close()
+ if rty != tys.T_VOID { if sc: ld_fp_scalar(g, RAX, vs, rty) else: fp_addr(g, RAX, vs) }
  if ei.fallible && !ex.flag: ld64_fp(g, RDX, es)
 
 _emit_coalesce(g *XGen, ex Expr, ty, dst uint):
  if !g.sm.is_opt(g.sm.einfo[ex.a].ty) { emit_val(g, ex.a, dst); return }
- isz = g.sm.ty_size(ty); sc = is_scalar(g.sm, ty)
- d = if sc: 0 elif dst != 0: dst else: alloc_tmp_ty(g, ty)
- emit_val(g, ex.a, 0)
+ isz = g.sm.ty_size(ty); sc = is_scalar(g.sm, ty); d = if sc: 0 elif dst != 0: dst else: alloc_tmp_ty(g, ty); emit_val(g, ex.a, 0)
  if isz <= 0x7fffffff: g.a.load(RCX, RAX, isz as int, 1) else { add_const(g, R10, RAX, isz); g.a.load(RCX, R10, 0, 1) }
  g.a.test_(RCX, RCX); j_no = g.a.jcc_rel32(CC_E)
  if sc: ld_scalar(g, RAX, RAX, ty) else { fp_addr(g, R10, d); emit_copy(g, R10, RAX, isz) }
- j_end = g.a.jmp_rel32(); g.a.patch_here(j_no)
- emit_coerce(g, ex.b, ty, if sc: 0 else: d)
- g.a.patch_here(j_end)
+ j_end = g.a.jmp_rel32(); g.a.patch_here(j_no); emit_coerce(g, ex.b, ty, if sc: 0 else: d); g.a.patch_here(j_end)
  if !sc: fp_addr(g, RAX, d)

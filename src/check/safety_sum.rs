@@ -1,11 +1,12 @@
 use super::collect::Checker;
 use super::fx::*;
+use super::safety_cache::{FlowCache, FlowInputs};
 pub(super) use super::safety_arena::{SafetySummaries, StoreMat};
 use super::safety_util::*;
 use super::*;
 
 struct FlowCtx<'a> {
-    rb: &'a [u64], ra: &'a [u64], sm: &'a [Box<[u64]>], sg: &'a [u64], cl: &'a [u64], clp: &'a [u64], mp: &'a [u64], am: &'a [u64], bm: &'a [u64],
+    rb: FlowInputs<'a>, ra: &'a [u64], sm: &'a [Box<[u64]>], sg: &'a [u64], cl: &'a [u64], clp: &'a [u64], mp: &'a [u64], am: &'a [u64], bm: &'a [u64],
     is_ar: &'a [bool], has_ar: &'a [bool], fg: &'a FxMap<TyId, u64>,
     env: FxMap<String, (u64, u64)>, direct: FxMap<String, u64>, all_params: u64,
     has_alloc: bool, in_trust: bool, in_arena_trust: bool,
@@ -35,17 +36,22 @@ impl Checker<'_> {
         let (mut ret_b, mut ret_a, mut st_m) = (vec![0u64; nf], vec![0u64; nf], vec![Box::<[u64]>::default(); nf]);
         let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);
         let (mut conv_f, mut fg_dirty, mut fg_map) = (false, true, FxMap::default());
-        for _ in 0..64 {
-            if fg_dirty { fg_map = self.compute_fnptr_glob(&st_g); fg_dirty = false; }
+        let mut cache = FlowCache::new(nf);
+        for pass in 0..64 {
+            if std::mem::take(&mut fg_dirty) {
+                cache.update_globals(&mut fg_map, self.compute_fnptr_glob(&st_g));
+            }
             let mut ch = false;
             for (fid, _, _, _, body) in &self.fn_bodies {
                 let fi = fid.0 as usize;
-                let (m, ma, sm, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, &ret_b, &ret_a, &st_m, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &mut seen);
+                let Some(rb) = cache.begin(fi, &ret_b, pass == 0) else { continue };
+                let (m, ma, sm, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, rb, &ret_a, &st_m, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &mut seen);
                 let (rm, ra) = if esc_ret[fi] { (m, ma) } else { (0, 0) };
                 // The scratch matrix always has 64 rows. Most final summaries need none.
                 let n = sm.iter().rposition(|r| *r != 0).map_or(0, |i| i + 1);
                 let stored = sm[..n] != *st_m[fi];
                 if rm != ret_b[fi] || ra != ret_a[fi] || stored || sg != st_g[fi] || cl != cl_a[fi] || cp != cl_p[fi] || mp != mp_a[fi] || am != am_a[fi] || bm != backing[fi] {
+                    cache.changed(fi);
                     backing[fi] = bm;
                     fg_dirty |= sg != st_g[fi];
                     if stored { st_m[fi] = Box::from(&sm[..n]); }
@@ -86,11 +92,12 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn compute_fn_flow(&self, arena: &Arena, fi: usize, body: &[StmtId], rb: &[u64], ra: &[u64], sm: &[Box<[u64]>], sg: &[u64], cl: &[u64], clp: &[u64], mp: &[u64], am: &[u64], bm: &[u64], is_ar: &[bool], has_ar: &[bool], fg: &FxMap<TyId, u64>, seen: &mut Vec<TyId>) -> (u64, u64, StoreMat, u64, u64, u64, u64, u64, u64) {
+    fn compute_fn_flow(&self, arena: &Arena, fi: usize, body: &[StmtId], rb: FlowInputs<'_>, ra: &[u64], sm: &[Box<[u64]>], sg: &[u64], cl: &[u64], clp: &[u64], mp: &[u64], am: &[u64], bm: &[u64], is_ar: &[bool], has_ar: &[bool], fg: &FxMap<TyId, u64>, seen: &mut Vec<TyId>) -> (u64, u64, StoreMat, u64, u64, u64, u64, u64, u64) {
         let (mut env, mut direct, mut all_params) = (FxMap::default(), FxMap::default(), 0u64);
         let sig = &self.fns[fi];
         if self.drops.helpers.contains_key(&sig.id) {
             // drop_val supplies its target in receiver slot 0, including for arrays and optionals.
+            for &(i, _, _) in &self.eff_callees[fi] { rb.observe(i); }
             let inherited = |m: &[u64]| u64::from(self.eff_callees[fi].iter().any(|&(i, _, _)| m[i] & 1 != 0));
             return (0, 0, [0; 64], inherited(sg), 1, 0, 1, inherited(am), inherited(bm));
         }
@@ -409,7 +416,7 @@ impl Checker<'_> {
                     let ct = self.expr_ty[callee.0 as usize];
                     let cm_u = if ct != NO_TY && matches!(self.types.get(ct), Ty::Closure { .. }) { cm.0 | cm.1 } else { 0 };
                     let gm = if matches!(self.expr_res.get(&id), Some(ExprRes::ExternFn(_))) { Some(u64::MAX) }
-                        else if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) { Some(fl.fg.get(&ct).copied().unwrap_or(u64::MAX)) } else { None };
+                        else if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) { Some(fl.rb.global_mask(fl.fg, ct)) } else { None };
                     let (mut all, mut g) = (0u64, 0u64);
                     for (ai, a) in args.iter().enumerate() { let am = self.expr_flow(arena, a.value, fl); let au = am.0 | am.1; all |= au; if let Some(m) = gm && self.is_escape_expr_ty(a.value) && (ai >= 63 || m & (1u64 << (ai + 1)) != 0) { g |= au; } }
                     if gm.is_some() { fl.mut_p |= all | cm_u; if !fl.in_arena_trust { fl.ar_m |= all | cm_u; } fl.glob |= g; expand_store(&mut fl.store, all, all); (if self.is_escape_expr_ty(id) { all | cm_u } else { all }, 0) } else { (0, 0) }
@@ -434,7 +441,7 @@ impl Checker<'_> {
         let rd = recv.map_or(rm.0 | rm.1, |r| self.dst_slot_mask(arena, r, rm.0 | rm.1));
         (slots[0], dst_slots[0]) = (rm.0 | rm.1, rd);
         let fi = func.0 as usize;
-        let (fm, fa, fg, fc, fcp, fmp, fam) = (fl.rb[fi], fl.ra[fi], fl.sg[fi], fl.cl[fi], fl.clp[fi], fl.mp[fi], fl.am[fi]);
+        let (fm, fa, fg, fc, fcp, fmp, fam) = (fl.rb.return_mask(fi), fl.ra[fi], fl.sg[fi], fl.cl[fi], fl.clp[fi], fl.mp[fi], fl.am[fi]);
         let (mut out, mut out_a, mut hi_all) = (0u64, 0u64, 0u64);
         if fm & 1 != 0 { out |= rm.0; out_a |= rm.1; }
         if fa & 1 != 0 { out_a |= rm.0 | rm.1; }

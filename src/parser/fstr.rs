@@ -1,4 +1,4 @@
-use crate::ast::{Expr, ExprId, FPart};
+use crate::ast::{BinOp, CallArg, Expr, ExprId, FPart, UnOp};
 use crate::lexer::{lex_at, TokKind};
 use crate::span::Span;
 
@@ -88,6 +88,20 @@ fn split_fmt_spec(s: &str) -> (&str, u32) {
 }
 
 impl<'a> Parser<'a> {
+    pub(super) fn comparison(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, start: Span) -> Expr {
+        if !matches!(op, BinOp::Eq | BinOp::Ne)
+            || ![lhs, rhs].iter().any(|&id| matches!(self.arena.get_expr(id).0, Expr::FStr(_)))
+        {
+            return Expr::Binary { op, lhs, rhs };
+        }
+        // Reuse the ordinary non-retaining str argument and temporary cleanup rules.
+        let base = self.arena.expr(Expr::Ident("std/str".into()), start);
+        let callee = self.arena.expr(Expr::Field { base, name: "eq".into() }, start);
+        let args = [lhs, rhs].into_iter().map(|value| CallArg { name: None, value }).collect();
+        let call = Expr::Call { callee, type_args: vec![], args };
+        if op == BinOp::Ne { Expr::Unary { op: UnOp::Not, inner: self.expr(call, start) } } else { call }
+    }
+
     pub(super) fn parse_fstr(&mut self, raw: &[u8], start: Span) -> ExprId {
         let mut parts: Vec<FPart> = Vec::new();
         let mut lit: Vec<u8> = Vec::new();

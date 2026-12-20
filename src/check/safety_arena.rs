@@ -316,8 +316,11 @@ impl Checker<'_> {
                 if shift == 1 && !matches!(t, Ty::Closure { .. }) { continue; }
                 for &fid in fns {
                     let s = &self.fns[fid.0 as usize];
-                    if s.fallible || !s.errs.is_empty() || s.recv.is_some() || s.ret != *ret || s.params.len() != params.len() + shift
-                        || s.params[shift..].iter().zip(params).any(|((_, pt, _), p)| pt != p) { continue; }
+                    if s.fallible || !s.errs.is_empty() || s.recv.is_some() || s.ret != *ret || s.params.len() != params.len() + shift { continue; }
+                    if !s.params[shift..].iter().zip(params).all(|((_, pt, _), p)| match t {
+                        Ty::FnPtr { .. } => self.types.fn_param_accepts(*pt, *p),
+                        _ => pt == p,
+                    }) { continue; }
                     let m = sg[fid.0 as usize];
                     *mask.get_or_insert(0) |= if m == u64::MAX { m } else { m >> shift };
                     matched(ty, fid, shift);
@@ -333,7 +336,7 @@ impl Checker<'_> {
         if sc.in_trust || sc.fn_has_mem || !self.is_const_rooted(arena, recv, sum, sc) { return; }
         if is_close || Self::writes_receiver(sum, func) {
             let nm = self.fns[func.0 as usize].name.clone();
-            self.emit_e114(sc, id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
+            self.emit_e114(id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
         }
     }
 
@@ -364,7 +367,7 @@ impl Checker<'_> {
     pub(super) fn safety_iface_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, iface: IfaceId, method: usize, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], any_esc: bool, recv_esc: bool, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         if !sc.in_trust && !sc.fn_has_mem && self.is_const_rooted(arena, recv, sum, sc) && self.iface_receiver(sum, iface, method, false) {
             let nm = &self.types.ifaces[iface.0 as usize].methods[method].name;
-            self.emit_e114(sc, id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
+            self.emit_e114(id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
         }
         let (cm, gm, stores) = sum.iface_summary.get(&(iface, method))
             .map_or((u64::MAX, u64::MAX, &[u64::MAX; 64][..]), |e| (e.closes, e.global, e.stores.as_slice()));
@@ -431,7 +434,7 @@ pub(super) fn ty_has_mut_owning_ptr(types: &TypeArena, sum: &SafetySummaries, ty
     seen.push(ty);
     match *types.get(ty) {
         Ty::Ptr { is_const: false, inner } => sum.is_owning_ty(types, inner) || ty_has_mut_owning_ptr(types, sum, inner, seen),
-        Ty::Slice(i) | Ty::Opt(i) | Ty::Array { inner: i, .. } => ty_has_mut_owning_ptr(types, sum, i, seen),
+        Ty::Slice { inner: i, .. } | Ty::Opt(i) | Ty::Array { inner: i, .. } => ty_has_mut_owning_ptr(types, sum, i, seen),
         Ty::Struct(s) => types.structs[s.0 as usize].fields.iter().any(|f| ty_has_mut_owning_ptr(types, sum, f.ty, seen)),
         Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| ty_has_mut_owning_ptr(types, sum, *ft, seen))),
         _ => false,
@@ -443,7 +446,7 @@ pub(super) fn has_ext_mut_ptr(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen:
     if ty == NO_TY || seen.contains(&ty) { return false; }
     seen.push(ty);
     match *types.get(ty) {
-        Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Slice(_) | Ty::Bytes | Ty::Closure { .. } => true,
+        Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Slice { is_const: false, .. } | Ty::Bytes | Ty::Closure { .. } => true,
         Ty::Opt(i) | Ty::Array { inner: i, .. } => has_ext_mut_ptr(types, m, i, seen),
         Ty::Struct(s) => {
             if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m.names[i], |i| m.is_std[i]) {

@@ -114,7 +114,7 @@ impl Parser<'_> {
                 while let Some(next_op) = self.peek_binop() && next_op.is_cmp() {
                     self.bump(); ops.push(next_op); vals.push(self.parse_bin(4));
                 }
-                let node = if ops.len() == 1 { Expr::Binary { op: ops[0], lhs: vals[0], rhs: vals[1] } } else { Expr::ChainedCmp { vals, ops } };
+                let node = if ops.len() == 1 { self.comparison(op, lhs, vals[1], start) } else { Expr::ChainedCmp { vals, ops } };
                 lhs = self.expr(node, start);
             } else {
                 let rhs = self.parse_bin(op.prec() + 1);

@@ -396,10 +396,10 @@ impl Checker<'_> {
         match (pat, self.types.get(actual)) {
             (TypeExpr::Named(n), _) if tparams.iter().any(|p| p == n) => { out.entry(n.clone()).or_insert(actual); }
             (TypeExpr::Ptr { inner: pi, .. }, Ty::Ptr { inner: ai, .. })
-            | (TypeExpr::Slice(pi), Ty::Slice(ai) | Ty::Array { inner: ai, .. })
+            | (TypeExpr::Slice { inner: pi, .. }, Ty::Slice { inner: ai, .. } | Ty::Array { inner: ai, .. })
             | (TypeExpr::Array { inner: pi, .. }, Ty::Array { inner: ai, .. })
             | (TypeExpr::Opt(pi), Ty::Opt(ai)) => self.match_type_expr(tparams, pi, *ai, out),
-            (TypeExpr::Slice(pi), Ty::Str | Ty::Bytes) => self.match_type_expr(tparams, pi, self.types.u8_, out),
+            (TypeExpr::Slice { inner: pi, .. }, Ty::Str | Ty::Bytes) => self.match_type_expr(tparams, pi, self.types.u8_, out),
             (TypeExpr::Generic { name, args, .. }, ty) => {
                 let origin = match ty {
                     Ty::Struct(s) => &self.types.structs[s.0 as usize].generic_origin,

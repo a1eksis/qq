@@ -125,7 +125,7 @@ take(p *uint, n uint): *p += n
 takev(a uint, b uint): _ = a + b
 pi(v *vec.Vec<uint>) uint uses alloc { v.push(1); 1 }
 tv(v *vec.Vec<uint>, n uint): _ = v.len + n
-f1() { x = 1; take(&x, bump(&x)) }
+f1() { x = 1; take(&x, bump(&x)+1) }
 f2() uses io mem { b byte[4]; _ = read_fd(0, &b[0], bumpb(&b[0])) }
 f3() uses io mem { b byte[4]; _ = sys_random(&b[0], bumpb(&b[0])) }
 f4() uses alloc { use v = vec.new<uint>(); tv(&v, pi(&v)) }
@@ -360,6 +360,9 @@ main() uses mem panic:
  assert(r.state.slot.value==1 && r.state.seq==1)
  x=3
  two(&x)
+ assert(x==8)
+ x=3
+ take(&x,bump(&x))
  assert(x==8)
  b=Box{}
  t=Counter{value=5}

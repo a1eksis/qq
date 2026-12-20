@@ -73,7 +73,7 @@ impl Checker<'_> {
     pub(super) fn table_places(&self, arena: &Arena, base: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Vec<Place> {
         let ty = self.expr_ty[base.0 as usize];
         if ty == NO_TY { return Vec::new(); }
-        if let Ty::Slice(inner) = *self.types.get(ty) {
+        if let Ty::Slice { inner, .. } = *self.types.get(ty) {
             if let Expr::Slice { base: src, start, .. } = *arena.get_expr(base).0 {
                 let mut places = self.table_places(arena, src, sum, sc, st);
                 if let Some(id) = start { self.shift_slots(arena, id, inner, &mut places); }

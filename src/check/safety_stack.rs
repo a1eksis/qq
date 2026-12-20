@@ -418,7 +418,7 @@ impl Checker<'_> {
             Expr::ArrayLit(es) => {
                 let et = self.expr_ty[id.0 as usize];
                 if et != NO_TY && !self.types.is_scalar(et) { self.add_stack_slot(&mut out.cur, et); }
-                let inn = if et != NO_TY && let Ty::Array { inner, .. } | Ty::Slice(inner) = *self.types.get(et) { inner } else { NO_TY };
+                let inn = if et != NO_TY && let Ty::Array { inner, .. } | Ty::Slice { inner, .. } = *self.types.get(et) { inner } else { NO_TY };
                 for &x in es { self.add_opt_coerce(&mut out.cur, self.expr_ty[x.0 as usize], inn); self.scan_expr_stack(arena, x, out); }
             }
             Expr::ChainedCmp { vals: es, .. } => for &x in es { self.scan_expr_stack(arena, x, out); },

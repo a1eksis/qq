@@ -87,7 +87,7 @@ struct Sema:
  einfo Vec<ExprInfo>; sinfo Vec<StmtInfo>; pinfo Vec<PatInfo>; pbinds Vec<PatBind>
  if_var, if_ty, elif_var, elif_ty Vec<uint>
  main_fn, mono_depth, gfn_bloom uint; mono_limit_hit bool; poly_mname1 str
- fn_mdepth, st_mdepth, en_mdepth, mono_rep, lam_map map.U64Map; tup_map map.StrMap; drops drop_plan.Drops
+ fn_mdepth, st_mdepth, en_mdepth, mono_rep, lam_map, seen_e114 map.U64Map; tup_map map.StrMap; drops drop_plan.Drops
 
 sema_new(ctx *Ctx) Sema uses alloc mem:
  sm = Sema{=
@@ -97,7 +97,7 @@ sema_new(ctx *Ctx) Sema uses alloc mem:
   const_map=map.str_new() ealias_map=map.str_new()
   gstruct_map=map.str_new() genum_map=map.str_new() gfn_map=map.str_new() gmethod_map=map.str_new() gfn_names=map.str_new() poly_mnames=map.str_new()
   mono_s=map.str_new() mono_e=map.str_new() mono_f=map.str_new() mono_m=map.str_new() main_fn=NO poly_mname1=""
-  fn_mdepth=map.u64_new() st_mdepth=map.u64_new() en_mdepth=map.u64_new() mono_rep=map.u64_new() lam_map=map.u64_new() tup_map=map.str_new() drops=drop_plan.drops_new()
+  fn_mdepth=map.u64_new() st_mdepth=map.u64_new() en_mdepth=map.u64_new() mono_rep=map.u64_new() lam_map=map.u64_new() seen_e114=map.u64_new() tup_map=map.str_new() drops=drop_plan.drops_new()
  }
  seed_types(&sm)
  sm
@@ -110,7 +110,7 @@ seed_types(sm *Sema) uses alloc mem:
  for i..64: sm.tids.push(i)
 
 Sema.close() uses alloc:
- ty_flags.close(); mod_has_enum.close(); fn_mdepth.close(); st_mdepth.close(); en_mdepth.close(); mono_rep.close(); lam_map.close(); tup_map.close(); drops.close()
+ ty_flags.close(); mod_has_enum.close(); fn_mdepth.close(); st_mdepth.close(); en_mdepth.close(); mono_rep.close(); lam_map.close(); seen_e114.close(); tup_map.close(); drops.close()
  tys.close(); vec_elem.close(); tcache.close(); ucache.close(); tids.close(); strs.close(); structs.close(); sfields.close(); enums.close(); evars.close(); vfields.close()
  ifaces.close(); imethods.close(); iimpls.close(); iimpl_map.close(); fns.close(); fparams.close(); substs.close(); caps.close()
  globals.close(); externs.close(); consts.close(); const_arrs.close(); const_bytes.close(); const_arr_map.close()
@@ -135,7 +135,7 @@ Sema._intern_u(key uint, t Ty) uint:
  id
 
 Sema.mk_ptr(ic bool, inn uint) uint uses alloc mem: _intern_u(((if ic: 2 else: 1) << 32) | inn, Ty{kind=K_PTR a=inn flag=ic})
-Sema.mk_slice(inn uint) uint uses alloc mem: _intern_u((3 << 32) | inn, Ty{kind=K_SLICE a=inn})
+Sema.mk_slice(inn uint, ic bool) uint uses alloc mem: _intern_u(((if ic: 8 else: 3) << 32) | inn, Ty{kind=K_SLICE a=inn flag=ic})
 Sema.mk_array(inn uint, ln uint) uint uses alloc mem:
  sb = str.buf_new(); sb.push("ar:"); sb.push_u64(inn); sb.push_byte(':'); sb.push_u64(ln)
  intern(ctx.sp.take(&sb), Ty{kind=K_ARRAY a=inn b=ln})
@@ -213,9 +213,12 @@ Sema.is_signed(id uint) bool: tys[id].kind == K_INT && tys[id].flag
 Sema.is_opt(id uint) bool: tys[id].kind == K_OPT
 Sema.is_ptr(id uint) bool: tys[id].kind == K_PTR
 Sema.is_const_ptr(id uint) bool: tys[id].kind == K_PTR && tys[id].flag
+Sema.is_const_slice(id uint) bool: id < tys.len && tys[id].kind == K_SLICE && tys[id].flag
+Sema.is_mut_slice(id uint) bool: id == T_BYTES || (tys[id].kind == K_SLICE && !tys[id].flag)
 Sema.is_iface(id uint) bool: tys[id].kind == K_IFACE
 Sema.is_str_like(id uint) bool { t = tys[id]; t.kind == K_STR || t.kind == K_BYTES || (t.kind == K_SLICE && t.a == T_U8) }
-Sema.is_slice_like(id uint) bool { k = tys[id].kind; k == K_STR || k == K_BYTES || k == K_SLICE }
+Sema.is_slice_like(id uint) bool: tys[id].kind in K_STR,K_BYTES,K_SLICE
+Sema.same_view(fr,to uint) bool: is_slice_like(fr) && is_slice_like(to) && elem_ty(fr)==elem_ty(to)
 Sema.unwrap_opt(id uint) uint: if tys[id].kind == K_OPT: tys[id].a else: id
 Sema.unwrap_opts(id uint) uint { c = id; while tys[c].kind == K_OPT { c = tys[c].a }; c }
 
@@ -302,23 +305,20 @@ Sema.can_widen(fr uint, to uint) bool:
  if fr == to || fr == T_ERR || to == T_ERR: return true
  a = tys[fr]; b = tys[to]
  if a.kind == K_INT && b.kind == K_INT:
-  if !a.flag && !b.flag: return a.a <= b.a
-  if a.flag && b.flag: return a.a <= b.a
-  if !a.flag && b.flag: return a.a < b.a
-  return false
+  if a.flag == b.flag: return a.a <= b.a
+  return !a.flag && b.flag && a.a < b.a
  if a.kind == K_FLOAT && b.kind == K_FLOAT: return a.a == 32 && b.a == 64
- if a.kind == K_PTR && b.kind == K_PTR && b.flag: return a.a == b.a
- if a.kind == K_ARRAY && (b.kind == K_BYTES || b.kind == K_STR) && a.a == T_U8: return true
+ if (a.kind in K_PTR,K_SLICE) && a.kind == b.kind && b.flag: return a.a == b.a
  if a.kind == K_ARRAY && b.kind == K_SLICE: return a.a == b.a
+ if (a.kind in K_ARRAY,K_SLICE) && a.a == T_U8 && (b.kind == K_STR || (b.kind == K_BYTES && !a.flag)): return true
  if a.kind == K_BYTES && b.kind == K_STR: return true
- if a.kind == K_SLICE && a.a == T_U8 && (b.kind == K_BYTES || b.kind == K_STR): return true
- if a.kind == K_BYTES && b.kind == K_SLICE && b.a == T_U8: return true
+ if b.kind == K_SLICE && b.a == T_U8 && (a.kind == K_BYTES || (a.kind == K_STR && b.flag)): return true
+ if a.kind == K_FNPTR && b.kind == K_FNPTR: return closure.fnptr_fits(self, a, b)
  if a.kind == K_CLOSURE && b.kind == K_CLOSURE:
   if a.b != b.b || clos_ret(a) != clos_ret(b) || ((clos_eff(a) & (~clos_eff(b))) & EFF_ENF) != 0: return false
   for i..a.b { if tids[a.a + i] != tids[b.a + i]: return false }
   return true
- if b.kind == K_OPT: return can_widen(fr, b.a)
- false
+ b.kind == K_OPT && can_widen(fr, b.a)
 
 Sema.unify(a uint, b uint) uint:
  if a == T_VOID || a == T_ERR: return b
@@ -392,7 +392,7 @@ _scalar_text(id uint) str:
   T_F32: "f32", T_F64: "f64", _: "?"
  }
 
-_prefix(t Ty) str: if t.kind == K_SLICE: "[]" elif t.kind == K_OPT: "?" elif t.flag: "const *" else: "*"
+_prefix(t Ty) str: if t.kind == K_SLICE && t.flag: "const []" elif t.kind == K_SLICE: "[]" elif t.kind == K_OPT: "?" elif t.flag: "const *" else: "*"
 
 Sema.fmt_ty(id uint) str uses alloc mem:
  if id <= T_BYTES: return _scalar_text(id)

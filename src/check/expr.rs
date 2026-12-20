@@ -88,11 +88,14 @@ impl Checker<'_> {
                     let et = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt)).unwrap_or(self.types.u8_);
                     if exp_in == Some(self.types.str_) && et == self.types.u8_ { self.types.str_ } else {
                         // A read-only binding can still point to a mutable Vec or Buf.
+                        let readonly = matches!(self.types.get(bt), Ty::Slice { is_const: true, .. } | Ty::Ptr { is_const: true, .. })
+                            || exp_in.is_some_and(|t| matches!(self.types.get(t), Ty::Slice { is_const: true, .. }))
+                            || exp_in.is_none() && self.const_arr_exprs.contains(base);
                         let mutable_view = vb.is_some() && matches!(self.types.get(bt), Ty::Ptr { is_const: false, .. });
-                        if !mutable_view && ctx.report && !ctx.in_trust && !ctx.declares_mem && (self.const_arr_exprs.contains(base) || self.is_const_lvalue(arena, ctx, *base)) {
-                            self.diags.error("E114", span, "cannot slice immutable 'const' array into mutable slice");
+                        if !readonly && !mutable_view && ctx.report && !ctx.in_trust && !ctx.declares_mem && (self.const_arr_exprs.contains(base) || self.is_const_lvalue(arena, ctx, *base)) {
+                            self.emit_e114(id, span, "cannot slice immutable 'const' array into mutable slice".into());
                         }
-                        self.types.slice(et)
+                        self.types.slice(readonly, et)
                     }
                 }
             }
@@ -350,7 +353,7 @@ impl Checker<'_> {
             }
             ctx.used_effects = ctx.used_effects.union(Effects::MEM);
             if ctx.report { self.expr_res.insert(id, ExprRes::SlicePtr); }
-            let is_c = matches!(self.types.get(bt), Ty::Str) || self.is_const_lvalue(arena, ctx, base);
+            let is_c = matches!(self.types.get(bt), Ty::Str | Ty::Slice { is_const: true, .. }) || self.is_const_lvalue(arena, ctx, base);
             return self.types.ptr(is_c, self.types.elem_ty(bt).unwrap_or(self.types.u8_));
         }
         if let Some((s, _)) = self.types.struct_id_of(bt) {
@@ -422,7 +425,7 @@ impl Checker<'_> {
 
     fn check_array_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, elems: &[ExprId], exp_in: Option<TyId>) -> TyId {
         let elem_exp = exp_in.and_then(|t| match *self.types.get(t) {
-            Ty::Array { inner, .. } | Ty::Slice(inner) => Some(inner),
+            Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some(inner),
             Ty::Bytes | Ty::Str => Some(self.types.u8_),
             _ => None,
         });
@@ -438,7 +441,7 @@ impl Checker<'_> {
         }
         if ctx.report && et == self.types.void { return self.value_error(ctx, arena.get_expr(first).1); }
         let et_in = self.types.unwrap_opts(et);
-        if ctx.report && !ctx.in_trust && !ctx.declares_mem && matches!(self.types.get(et_in), Ty::Slice(_) | Ty::Bytes) {
+        if ctx.report && !ctx.in_trust && !ctx.declares_mem && matches!(self.types.get(et_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
             for &el in elems {
                 if self.const_arr_exprs.contains(&el) {
                     self.diags.error("E114", arena.get_expr(el).1, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");

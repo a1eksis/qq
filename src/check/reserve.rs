@@ -6,10 +6,32 @@ use super::safety_sum::SafetySummaries;
 use super::*;
 
 impl Checker<'_> {
-    fn scalar_leaf(&self, arena: &Arena, mut e: ExprId) -> bool {
+    pub(super) fn scalar_leaf(&self, arena: &Arena, mut e: ExprId, input: bool) -> bool {
         if !self.is_ty(e, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. })) { return false; }
         while let Expr::Field { base, .. } = arena.get_expr(e).0 { e = *base; }
+        // Only a copied scalar input to the nested call can read an index.
+        if input && let Expr::Index { base, idx, .. } = *arena.get_expr(e).0 {
+            if !self.is_local_expr(idx) && !matches!(arena.get_expr(idx).0, Expr::Int(_)) { return false; }
+            e = base;
+            while let Expr::Field { base, .. } = arena.get_expr(e).0 { e = *base; }
+            return self.is_local_expr(e);
+        }
         matches!(arena.get_expr(e).0, Expr::Ident(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_))
+    }
+
+    // A local address stays fixed through a scalar update. Exclude pointer
+    // copies, embedded views and by-value arguments, which can transfer owners.
+    fn local_reservation(&self, arena: &Arena, head: ExprId, method: bool, sc: &SCtx, st: &State) -> Option<VarId> {
+        let base = match arena.get_expr(head).0 {
+            Expr::AddrOf(e) => *e,
+            _ if method => head,
+            _ => return None,
+        };
+        let ExprRes::Local(name) = self.expr_res.get(&base)? else { return None };
+        let v = sc.lookup(name)?;
+        if sc.params.contains_key(&v) || st.alias.contains(&v) || st.param_alias.contains(&v) || st.retained.contains(&v)
+            || st.borrows.contains_key(&v) || st.arena_borrows.contains_key(&v) || st.glob_alias.contains_key(&v) { return None; }
+        self.isolated_storage(self.expr_ty[base.0 as usize], &mut 32).then_some(v)
     }
 
     // A direct call with one pointer, evaluated first. Only the outer receiver
@@ -33,7 +55,7 @@ impl Checker<'_> {
             let group = idx + usize::from(slot == 0);
             if group == 0 { continue; }
             if group == skip { nested = Some(a.value); }
-            else if !self.scalar_leaf(arena, a.value) { return None; }
+            else if !self.scalar_leaf(arena, a.value, skip == 0) { return None; }
         }
         if slot == 0 && skip != 0 {
             while let Expr::Field { base, .. } = arena.get_expr(head).0 {
@@ -41,8 +63,8 @@ impl Checker<'_> {
                 head = *base;
             }
         }
-        let root = self.parameter_root(head, sc, st)?;
-        (sc.self_vid != Some(root)).then_some((root, f, slot, nested))
+        let root = self.parameter_root(head, sc, st).or_else(|| self.local_reservation(arena, head, slot == 0, sc, st))?;
+        Some((root, f, slot, nested))
     }
 
     // A method can reserve an address within a record. Require the nested
@@ -51,8 +73,8 @@ impl Checker<'_> {
         let Some((fid, _, req, ens, body)) = self.fn_bodies.get(f.0 as usize) else { return false };
         if *fid != f || body.is_empty() || !req.is_empty() || !ens.is_empty() { return false; }
         body.iter().all(|&s| match *arena.get_stmt(s).0 {
-            Stmt::IncDec { target, .. } | Stmt::Expr(target) | Stmt::Return(Some(target)) => self.scalar_leaf(arena, target),
-            Stmt::Assign { target, value, .. } => self.scalar_leaf(arena, target) && self.scalar_leaf(arena, value),
+            Stmt::IncDec { target, .. } | Stmt::Expr(target) | Stmt::Return(Some(target)) => self.scalar_leaf(arena, target, false),
+            Stmt::Assign { target, value, .. } => self.scalar_leaf(arena, target, false) && self.scalar_leaf(arena, value, false),
             _ => false,
         })
     }

@@ -157,7 +157,9 @@ update_fnptr_glob(sm *Sema, fc *FnPtrCache, sum *safety_sum.SafetySum, final boo
    fid = fc.taken[k]; s = &sm.fns[fid]
    if s.fallible || s.err_n > 0 || s.recv != NO || s.ret != rt || s.par_n != t.b: continue
    ok = true
-   for pi..t.b { if sm.fparams[s.par_s + pi].ty != sm.tids[t.a + pi] { ok = false; break } }
+   for pi..t.b:
+    pt = sm.fparams[s.par_s + pi].ty; slot = sm.tids[t.a + pi]
+    if pt != slot && (is_cl || !closure.fn_param_accepts(sm, pt, slot)) { ok = false; break }
    if ok:
     if final: sum.indirect.include(sm.imethods.len+ti,&sum.stores,fid,0)
     mask |= sum.stores_global[fid]; cnt++
@@ -218,7 +220,7 @@ ty_has_mut_owning_ptr0(sm *Sema, sum *safety_sum.SafetySum, ty uint) bool uses a
 has_ext_mut_ptr(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
  if ty == NO || ty == T_ERR || has_u(seen, ty): return false
  seen.push(ty); t = sm.tys[ty]; k = t.kind
- if (k == K_PTR && !t.flag) || k == K_IFACE || k == K_SLICE || k == K_BYTES || k == K_CLOSURE: return true
+ if ((k in K_PTR,K_SLICE) && !t.flag) || (k in K_IFACE,K_BYTES,K_CLOSURE): return true
  if k == K_OPT || k == K_ARRAY: return has_ext_mut_ptr(sm, t.a, seen)
  if k == K_STRUCT:
   vb = sm.vec_buf_elem(ty)
@@ -269,7 +271,7 @@ iface_receiver(sc *SCtx,iid,mi uint,returns bool) bool uses alloc mem:
  !known
 
 _const_error(sc *SCtx,id,fi,ln,col uint,name str) uses alloc mem io:
- if set_has_add(&sc.seen_e114,id):
+ if set_has_add(&sc.sm.seen_e114,id):
   msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot call mutating method '", name, "' on 'const' receiver") }
   err_code(sc.sm.ctx,"E114",fi,ln,col,msg)
 

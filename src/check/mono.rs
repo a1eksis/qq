@@ -146,7 +146,7 @@ impl Checker<'_> {
                 }
             }
             TypeExpr::Ptr { is_const, inner } => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.ptr(*is_const, it) }
-            TypeExpr::Slice(inner) => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.slice(it) }
+            TypeExpr::Slice { is_const, inner } => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.slice(*is_const, it) }
             TypeExpr::Opt(inner) => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.opt(it) }
             TypeExpr::Array { inner, len } => {
                 let it = self.resolve_type_impl(mi, inner, span, subst, report);
@@ -295,7 +295,7 @@ impl Checker<'_> {
             Ty::Int { bits, signed } => out.push_str(&format!("{}{bits}", if *signed { 'i' } else { 'u' })),
             Ty::Float { bits } => out.push_str(&format!("f{bits}")),
             Ty::Ptr { is_const, inner } => { out.push_str(if *is_const { "cptr_" } else { "ptr_" }); self.mangle_ty(*inner, out); }
-            Ty::Slice(inner) => { out.push_str("slice_"); self.mangle_ty(*inner, out); }
+            Ty::Slice { is_const, inner } => { out.push_str(if *is_const { "cslice_" } else { "slice_" }); self.mangle_ty(*inner, out); }
             Ty::Opt(inner) => { out.push_str("opt_"); self.mangle_ty(*inner, out); }
             Ty::Array { inner, len } => { out.push_str(&format!("arr_{len}_")); self.mangle_ty(*inner, out); }
             Ty::Struct(sid) => out.push_str(&sanitize_name(&self.types.structs[sid.0 as usize].name)),
@@ -350,7 +350,7 @@ impl Checker<'_> {
             Ty::Str => TypeExpr::Named("str".into()),
             Ty::Bytes => TypeExpr::Named("bytes".into()),
             Ty::Ptr { is_const, inner } => TypeExpr::Ptr { is_const: *is_const, inner: Box::new(self.ty_to_te(*inner, from_mod, budget)) },
-            Ty::Slice(inner) => TypeExpr::Slice(Box::new(self.ty_to_te(*inner, from_mod, budget))),
+            Ty::Slice { is_const, inner } => TypeExpr::Slice { is_const: *is_const, inner: Box::new(self.ty_to_te(*inner, from_mod, budget)) },
             Ty::Array { inner, len } => TypeExpr::Array { inner: Box::new(self.ty_to_te(*inner, from_mod, budget)), len: ArrayLen::Lit(*len) },
             Ty::Opt(inner) => TypeExpr::Opt(Box::new(self.ty_to_te(*inner, from_mod, budget))),
             Ty::Struct(sid) => {
@@ -372,7 +372,7 @@ impl Checker<'_> {
             TypeExpr::Qual(m, n) => TypeExpr::Qual(m.clone(), n.clone()),
             TypeExpr::Generic { module, name, args } => TypeExpr::Generic { module: module.clone(), name: name.clone(), args: args.iter().map(|a| self.subst_te(a, mi, s)).collect() },
             TypeExpr::Ptr { is_const, inner } => TypeExpr::Ptr { is_const: *is_const, inner: Box::new(self.subst_te(inner, mi, s)) },
-            TypeExpr::Slice(i) => TypeExpr::Slice(Box::new(self.subst_te(i, mi, s))),
+            TypeExpr::Slice { is_const, inner } => TypeExpr::Slice { is_const: *is_const, inner: Box::new(self.subst_te(inner, mi, s)) },
             TypeExpr::Array { inner, len } => TypeExpr::Array { inner: Box::new(self.subst_te(inner, mi, s)), len: len.clone() },
             TypeExpr::Opt(i) => TypeExpr::Opt(Box::new(self.subst_te(i, mi, s))),
             TypeExpr::FnPtr { params, ret } => TypeExpr::FnPtr { params: params.iter().map(|p| self.subst_te(p, mi, s)).collect(), ret: ret.as_ref().map(|r| Box::new(self.subst_te(r, mi, s))) },

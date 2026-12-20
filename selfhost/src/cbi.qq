@@ -125,6 +125,20 @@ _emit_iface_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
 
 _emit_fn_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
  fid = ci.r1; f = g.sm.fns[fid]
+ if ci.rk == RK_FN && ex.ival == 1 && f.recv == ast.NO && f.par_n == 1 && !f.fallible && f.req_n == 0 && f.ens_n == 0 && f.module < g.sm.ctx.mods.len && g.sm.ctx.mods[f.module].is_std:
+  mn = g.sm.ctx.mods[f.module].name; pt = g.sm.fparams[f.par_s].ty
+  if (mn == "math" || mn == "std_math" || mn == "std/math") && pt == f.ret && ((pt == T_F64 && f.name == "sqrt") || (pt == T_F32 && f.name == "sqrt_f32")):
+   eb_m = g.eb.len; cval.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, pt); av_n = g.eb.len - eb_m
+   tm = next_tmp(g); qm = next_tmp(g); dbl = pt == T_F64
+   w(g, if dbl: "double " else: "float "); w_tm(g, tm); w(g, ";\n#if defined(__GNUC__) || defined(__clang__)\n")
+   w_tm(g, tm); w(g, if dbl: "=__builtin_sqrt(" else: "=__builtin_sqrtf("); eb_span_w(g, eb_m, av_n)
+   w(g, ");if(QQ_UNLIKELY("); w_tm(g, tm); w(g, "!="); w_tm(g, tm); w(g, ")){")
+   w(g, if dbl: "uint64_t " else: "uint32_t "); w_tm(g, qm)
+   w(g, if dbl: "=0x7ff8000000000000ULL;__asm__(\"\":\"+r\"(" else: "=0x7fc00000U;__asm__(\"\":\"+r\"(")
+   w_tm(g, qm); w(g, "));memcpy(&")
+   w_tm(g, tm); w(g, ",&"); w_tm(g, qm); w(g, if dbl: ",8);}\n#else\n" else: ",4);}\n#else\n")
+   w_tm(g, tm); w(g, "=qqf_"); wu(g, fid); wb(g, '('); eb_span_w(g, eb_m, av_n); w(g, ");\n#endif\n")
+   g.eb.len = eb_m; ew_tm(g, tm); return
  eb_m = g.eb.len; rp_n = 0; last = ast.NO
  if ci.rk == RK_METHOD:
   if ci.r2 != 0 { ew(g, "qqv_self") }

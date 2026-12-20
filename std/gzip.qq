@@ -9,8 +9,8 @@ const _OK = 0; const _EBAD = 1; const _EBOMB = 2; const _ECRC = 3; const _MORE =
 const _FBITS = 10; const _FSIZE = 1024; const _FMASK = 1023; const _DBITS = 8; const _DSIZE = 256; const _DMASK = 255
 
 /// Computes or updates IEEE 802.3 CRC-32 checksums.
-crc32(data []byte) uint: bytes.crc32_bytes(data) as uint
-crc32_update(crc uint,data []byte) uint: bytes.crc32_bytes(data,crc as word) as uint
+crc32(data const []byte) uint: bytes.crc32_bytes(data) as uint
+crc32_update(crc uint,data const []byte) uint: bytes.crc32_bytes(data,crc as word) as uint
 crc32_str(s str) uint: bytes.crc32(s) as uint
 
 _le16(s str,o uint) uint: if o<=s.len&&s.len-o>=2: (s[o] as uint)|((s[o+1] as uint)<<8) else: 0
@@ -39,7 +39,7 @@ const _DEXT byte[30] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,
 // kind==0 (code-len): (bl<<24) | sym
 // kind==1 (lit/len):  lit=(bl<<24)|0x10000|s, len=(bl<<24)|0x20000|(eb<<12)|base, eob=(bl<<24)|0x40000
 // kind==2 (dist):     (bl<<24)|(deb<<16)|dbase
-_huff_build(lens []byte,allow_single,allow_empty bool,ht *HT,bits,kind uint) bool:
+_huff_build(lens const []byte,allow_single,allow_empty bool,ht *HT,bits,kind uint) bool:
  fsize=1<<bits; nsym=lens.len; fast=ht.fast; cnt=ht.cnt; sym=ht.sym
  if bits>10||fsize==0||fast.len<fsize||cnt.len<16||sym.len<nsym: return false
  for i..16: cnt[i]=0
@@ -170,8 +170,8 @@ _grow_zeros(out *str.Buf,need,lim uint) uses alloc:
  z byte[4096]
  while out.len<target:
   rem=target-out.len
-  if rem>=4096: out.push(z[..] as str)
-  else: out.push(z[..rem] as str)
+  if rem>=4096: out.push(z)
+  else: out.push(z[..rem])
 
 _copy_match(ob []byte,olen,dist,mlen uint):
  if dist==0||dist>olen||olen>ob.len||mlen>ob.len-olen: return
@@ -352,7 +352,7 @@ inflate_str(s str,max_out uint) str.Buf!baddeflate|bomb uses alloc:
  rc==_OK&&pos==s.len else { if rc==_EBOMB: fail bomb; fail baddeflate }
  out.truncate(olen); out
 
-inflate(data []byte,max_out uint) str.Buf!baddeflate|bomb uses alloc: inflate_str(data as str,max_out)?
+inflate(data const []byte,max_out uint) str.Buf!baddeflate|bomb uses alloc: inflate_str(data,max_out)?
 
 _skip_z(s str,pos_p *uint) bool { i=*pos_p; n=s.len; while i<n&&s[i]!=0 { i++ }; if i>=n: return false; *pos_p=i+1; true }
 
@@ -391,18 +391,18 @@ decompress_str(s str,max_out uint) str.Buf!badgzip|bomb|crc uses alloc:
  rc==_OK else { if rc==_EBOMB: fail bomb; if rc==_ECRC: fail crc; fail badgzip }
  out.truncate(olen); out
 
-decompress(data []byte,max_out uint) str.Buf!badgzip|bomb|crc uses alloc: decompress_str(data as str,max_out)?
+decompress(data const []byte,max_out uint) str.Buf!badgzip|bomb|crc uses alloc: decompress_str(data,max_out)?
 
 /// Encodes `data` into a raw RFC 1951 DEFLATE stream (caller calls `close()`).
-deflate(data []byte) str.Buf uses alloc: enc.deflate(data)
+deflate(data const []byte) str.Buf uses alloc: enc.deflate(data)
 deflate_str(s str) str.Buf uses alloc: enc.deflate_str(s)
 
 /// Compresses `data` into an RFC 1952 gzip stream (caller calls `close()`).
-compress(data []byte) str.Buf uses alloc: enc.compress(data)
+compress(data const []byte) str.Buf uses alloc: enc.compress(data)
 compress_str(s str) str.Buf uses alloc: enc.compress_str(s)
 
-_inf_err(d []byte,lim uint) uint { b=inflate(d,lim) !baddeflate: return _EBAD !bomb: return _EBOMB; _OK }
-_gz_err(d []byte,lim uint) uint { b=decompress(d,lim) !badgzip: return _EBAD !bomb: return _EBOMB !crc: return _ECRC; _OK }
+_inf_err(d const []byte,lim uint) uint { b=inflate(d,lim) !baddeflate: return _EBAD !bomb: return _EBOMB; _OK }
+_gz_err(d const []byte,lim uint) uint { b=decompress(d,lim) !badgzip: return _EBAD !bomb: return _EBOMB !crc: return _ECRC; _OK }
 
 test "crc32, deflate inflate, and gzip":
  assert(crc32_str("")==0&&crc32_str("123456789")==0xcbf43926)
@@ -429,7 +429,7 @@ test "crc32, deflate inflate, and gzip":
  gz_empty byte[20] = [31,139,8,0,0,0,0,0,2,255,3,0,0,0,0,0,0,0,0,0]
  g1=decompress(gz_empty[0..20],0)?; assert(g1.len==0)
  gz_cat byte[46] = [31,139,8,0,0,0,0,0,2,255,75,203,207,7,0,33,101,115,140,3,0,0,0,31,139,8,0,0,0,0,0,2,255,75,74,44,2,0,170,140,255,118,3,0,0,0]
- assert(_gz_err(gz_cat[..],5)==_EBOMB); g2=decompress_str(gz_cat[0..46] as str,6)?; assert(g2.as_str()=="foobar")
+ assert(_gz_err(gz_cat[..],5)==_EBOMB); g2=decompress_str(gz_cat[0..46],6)?; assert(g2.as_str()=="foobar")
  // Decoder edge cases: empty, max_out==0, bad FLG/FHCRC/ISIZE, truncated opts, trailing garbage, bad dyn trees.
  assert(_inf_err(cbuf[0..0],64)==_EBAD&&_gz_err(cbuf[0..0],64)==_EBAD)
  empty_df byte[2] = [3,0]; ed0=inflate(empty_df[..],0)?; assert(ed0.len==0)
@@ -488,6 +488,6 @@ test "deflate and gzip compression roundtrips":
  mix=str.repeat("abcdef0123456789",4096); mx=0x9e3779b97f4a7c15
  for _..128 { mx^=mx<<13; mx^=mx>>7; mx^=mx<<17; mix.push_byte((mx&0xff) as byte) }
  assert(_rt_gz(mix.as_str()))
- sb byte[12] = ['q','q','q','q','q','q','q','q','1','2','3','4']
- sd=deflate(sb[..]); su=inflate(sd[..],16)?; assert(su.as_str()=="qqqqqqqq1234")
- sg=compress(sb[..]); sgu=decompress(sg[..],16)?; assert(sgu.as_str()=="qqqqqqqq1234")
+ s="qqqqqqqq1234"
+ sd=deflate(s); su=inflate(sd[..],16)?; assert(su.as_str()==s)
+ sg=compress(s); sgu=decompress(sg[..],16)?; assert(sgu.as_str()==s)

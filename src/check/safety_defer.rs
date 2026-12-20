@@ -32,7 +32,7 @@ pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool) -> SCtx
         esc_ret, in_trust: false, fn_has_mem, skip_send,
         loops: Vec::new(), iter_owners: Vec::new(), match_owners: Vec::new(), index_roots: Vec::new(), cleanups: Vec::new(),
         tail_owners: FxMap::default(), ret_snap: None, defer_base: 0,
-        seen_e114: FxSet::default(), seen_e122: FxSet::default(), seen_e123: FxSet::default(),
+        seen_e122: FxSet::default(), seen_e123: FxSet::default(),
         seen_e130: FxSet::default(), seen_e131: FxSet::default(), seen_e132: FxSet::default(), seen_e134: FxSet::default(),
     }
 }

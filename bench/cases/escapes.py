@@ -3,6 +3,15 @@ from . import Case
 deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
 deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
+    *[
+        Case("receiver_format_cursor_" + name, "temporal", "check", expected,
+             f"""struct Cursor: src str
+Cursor.size() uint: {body}
+read(s str) ?uint {{ c=Cursor{{s}}; c.size() }}
+f() ?uint uses alloc: read(f"v={{1}}")
+""", selfhost_strict=True)
+        for name, body, expected in (("safe", "src.len", "pass"), ("opaque", "trust { src.len }", "err:E122"))
+    ],
     Case(
         "t01_ret_local_ref", "temporal", "check", "err:E122",
         """f() *int:

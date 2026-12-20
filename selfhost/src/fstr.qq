@@ -154,7 +154,7 @@ parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
 
 check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; kb byte[128]
- smi = sm.mod_map.get("str") ?? (sm.mod_map.get("std/str") ?? NO)
+ smi = sm.mod_map.get("std/str") ?? (sm.mod_map.get("str") ?? NO)
  if smi == NO { if fc.report: err_code(ctx, "E108", ex.file, ex.line, ex.col, "f-string requires 'std/str' module"); return T_ERR }
  bnew = sm.fn_map.get(pool.key_mi_buf(kb, smi, "buf_with_cap", &ctx.sp)) ?? NO
  bsid = sm.struct_map.get(pool.key_mi_buf(kb, smi, "Buf", &ctx.sp)) ?? NO
@@ -220,11 +220,61 @@ _arg_ok(fc *chk.FnCtx, ty uint) bool:
  for i..st.f_n: if !_plain(sm, sm.sfields[st.f_s+i].ty): return false
  !drop_plan.has_close(fc, ty)
 
+// A scalar result can outlive call temporaries. Allow one optional or error tag.
+independent_result(sm *Sema, ty uint, fallible bool) bool:
+ ty == T_VOID || (ty < sm.tys.len && _plain(sm, if fallible: ty else: sm.unwrap_opt(ty)))
+
 accepts_views(fc *chk.FnCtx, fid uint) bool uses alloc mem io:
  sm = fc.sm; f = sm.fns[fid]
- if f.fallible || f.recv != NO || (f.ret != T_VOID && !_plain(sm, f.ret)): return false
+ if (f.recv != NO && f.recv >= RECV_ENUM) || !independent_result(sm, f.ret, f.fallible): return false
  for i..f.par_n: if !_arg_ok(fc, sm.fparams[f.par_s+i].ty): return false
  true
+
+// The temporary ends at dispatch, even when the receiver is a local.
+// Consult completed summaries independently of declaration order.
+reject_format_view(sc *safety_state.SCtx, fid, slot, rv, av uint) bool uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx
+ if sm.fns[fid].recv == NO && !sm.fns[fid].fallible && !sm.is_opt(sm.fns[fid].ret): return false
+ if sc.sum.stores_into(fid, 0, slot) || sc.sum.stores_to_global(fid, slot) || sc.sum.closes_slot(fid, slot) || sc.sum.mutates_slot(fid, slot) || _opaque_view(sc, fid):
+  a = ctx.exprs[av]
+  safety_state.emit_e122(sc, a.file, a.line, a.col, "callee may retain formatted argument beyond this call, pass a longer-lived string")
+  return true
+ if rv == NO || !sc.sum.is_owning_expr(sm, rv) || sc.dl.pend_seen.has(rv): return false
+ root = rv
+ while true:
+  e = &ctx.exprs[root]
+  if e.kind in EK_FIELD,EK_INDEX,EK_TRY: root = e.a
+  elif e.kind == EK_CAST: root = e.b
+  else: break
+ if (ctx.exprs[root].kind in EK_IDENT,EK_DEREF) || !sc.sum.is_owning_expr(sm, root): return false
+ r = ctx.exprs[rv]
+ safety_state.emit_e123(sc, rv, r.file, r.line, r.col, "bind the temporary receiver for automatic cleanup before passing a formatted argument")
+ true
+
+_opaque_view(sc *safety_state.SCtx, fid uint) bool uses alloc mem:
+ sm = sc.sm; fc = sc.fc
+ // A raw helper can retain an address outside the typed store model.
+ // Follow reference-taking callees, stopping at the known byte copy.
+ todo = &sc.tmp_u; start = todo.len; i = start
+ defer todo.truncate(start)
+ todo.push(fid)
+ while i < todo.len:
+  fi = todo[i]; i++; f = &sm.fns[fi]
+  if f.has_trust || f.has_arena_trust || ((f.decl_eff | f.inf_eff) & EFF_MEM) != 0: return true
+  if fi >= fc.eff_head.len: continue
+  edge = fc.eff_head[fi]
+  while edge != NO:
+   e = fc.eff_edges[edge]; edge = e.next; j = e.callee; g = &sm.fns[j]
+   ps = g.par_s; pn = g.par_n; rv = g.recv
+   if pn == 1 && !g.fallible && g.ret == T_VOID && sm.fparams[ps].ty == T_STR && is_buf_push(sm, j): continue
+   if !safety_util.has_u(todo, j, start):
+    // A helper can also receive the view through a local record.
+    if rv != NO:
+     rt = sm.recv_ty(rv)
+     if safety_util.can_store_escape(sm, rt) { todo.push(j); continue }
+    for p..pn:
+     if safety_util.is_escape_ty0(sm, sm.fparams[ps+p].ty) { todo.push(j); break }
+ false
 
 borrow_arg(fc *chk.FnCtx, id uint) bool uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx
@@ -263,11 +313,12 @@ borrowed_format(sm *Sema, av uint) bool:
 // Guarded borrowed formats and the receiver stay in the caller. Other
 // methods take ownership of their argument temporaries at dispatch.
 finish_call(sm *Sema, ex Expr, base uint, depth *uint) bool uses mem:
+ if _arg_view(sm,ex): return true
  if _receiver(sm,ex):
   if *depth > base + 1:
    for i..ex.ival: if borrowed_format(sm, sm.ctx.cargs[ex.d+i].val): return true
   *depth = base+1; return true
- _arg_view(sm,ex)
+ false
 
 // A fresh argument or receiver stays guarded until the call starts. Only
 // inspect explicit f-strings, never a borrowed pointer to an existing owner.

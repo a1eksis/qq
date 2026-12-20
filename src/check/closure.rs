@@ -163,9 +163,9 @@ impl Checker<'_> {
                 let it = self.try_subst_hint(ctx, inner, subst, span);
                 if it == self.types.error { self.types.error } else { self.types.ptr(*is_const, it) }
             }
-            TypeExpr::Slice(i) => {
+            TypeExpr::Slice { is_const, inner: i } => {
                 let it = self.try_subst_hint(ctx, i, subst, span);
-                if it == self.types.error { self.types.error } else { self.types.slice(it) }
+                if it == self.types.error { self.types.error } else { self.types.slice(*is_const, it) }
             }
             TypeExpr::Opt(i) => {
                 let it = self.try_subst_hint(ctx, i, subst, span);

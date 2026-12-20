@@ -42,7 +42,8 @@ f1():
  s bytes = K
  _ = s
 f2():
- _ = K[0..2]
+ s []byte = K[0..2]
+ _ = s
 """,
         min_count=2,
         selfhost_strict=True,
@@ -197,7 +198,7 @@ const X4 = E.a
     ),
     Case(
         "a5_m3_const_slice_err", "cap", "check", "err:E114",
-        "const K byte[4] = [1, 2, 3, 4]\nf(c bool, a byte[4]):\n s = (if c: K else: a)[0..2]\n _ = s\n",
+        "const K byte[4] = [1, 2, 3, 4]\nf(c bool, a byte[4]):\n s bytes = (if c: K else: a)[0..2]\n _ = s\n",
         selfhost_strict=True,
     ),
     Case(

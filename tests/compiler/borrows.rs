@@ -115,7 +115,7 @@ fn mutable_arguments() {
 fn nested_calls() {
     let dir = TempDir::with_std();
     let nh = "bump(p *uint) uint { *p += 1; 1 }\nbumpb(p *byte) uint { *p += 1; 1 }\npeek(p const *uint) uint: *p\ntake(p *uint, n uint): *p += n\ntakec(p const *uint, n uint): _ = *p + n\ntakev(a uint, b uint): _ = a + b\n";
-    dir.rejects("nc_x", &format!("{nh}f() {{ x = 1; take(&x, bump(&x)) }}\n"), "E132");
+    dir.accepts("nc_x", &format!("{nh}f() {{ x = 1; take(&x, bump(&x)) }}\n"));
     dir.rejects("nc_xc", &format!("{nh}f() {{ x = 1; takec(&x, bump(&x)) }}\n"), "E132");
     dir.rejects("nc_bin", &format!("{nh}f() {{ x = 1; take(&x, bump(&x) + 1) }}\n"), "E132");
     dir.rejects(

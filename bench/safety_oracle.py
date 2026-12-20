@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Independent randomized safety-property oracle for qq (Stage 0 vs Selfhost + Runtime).
 
-Generates deterministic, seed-driven 100% safe `.qq` programs (zero `trust` and
-zero `uses mem` in caller code, except explicit `trust arena` view fixtures) with
-instrumented runtime probes across nine domains (Wave 1 + Wave 2):
+Generators produce deterministic, seed-driven 100% safe `.qq` programs (zero `trust` and
+zero `uses mem` in caller code, except explicit `trust arena` view fixtures and global-alias
+probes) with instrumented runtime probes across thirteen domains (Wave 1 + Wave 2 + Wave 3):
 
   1. indirect    — `*p = ...`, `p.f = ...`, `sl[i] = ...`, `v.as_slice()[i] = ...`,
                    deref copies `s2 = *p`, `*pp` escapes, DAG borrow shadowing,
@@ -34,14 +34,30 @@ instrumented runtime probes across nine domains (Wave 1 + Wave 2):
   9. multimod    — peer imported `helper.qq` cross-module summaries (fnptr/iface/const/
                    arena/defer), 2-3 level nested `with`, `with` owner `.close()`,
                    `defer` in closures/loops/helpers/aliases
+ 10. slice_const — (Wave 3) `const []T` immutable typed slices: direct/compound/field
+                   writes, `&cs[0]` escapes, `const []T -> []T` coercion/cast/generic/
+                   callback/re-slice/method/deep-const/closure/owning-elem/invalidation/
+                   aliasing/escape/non-Send checks + positive precision & C11/AArch64/
+                   Interp iteration & NLL release tests
+ 11. twophase    — (Wave 3) two-phase scalar arguments & receiver cleanup: local/param
+                   reservation, indexed scalar inputs, fallible receiver/owner cleanup,
+                   view/slice/ptr/conflicting-mut/indirect/aliased rejection + parity
+ 12. fstr_view   — (Wave 3) method / fallible / optional `f"..." -> str` views & early-exit
+                   temp cleanup: zero-leak verification across AArch64 + C11 + Interp on
+                   success & `?` error paths + dangling return/store/indirect/closure/
+                   iface/trust/cross-module retention rejection
+ 13. cursor_proj — (Wave 3) copied cursor / aliasing projections & `const *Cursor` local
+                   copies: valid local scratch/copy mutations vs provenance-loss UAF
+                   across copies/branches/loops/containers/helpers & indirect const writes
 
 For every seed:
   - Runs `check` on BOTH Stage 0 (`--qq`) and Selfhost (`--selfhost`), flagging
     any accept/reject or error-code parity disagreement.
   - Whenever BOTH compilers accept (or the accepting compiler on a one-sided accept),
-    compiles & runs on `aarch64` (and `interp` when single-threaded) and asserts all
-    runtime safety invariants:
+    compiles & runs on `aarch64` (and `native` C11 for Wave 3, plus `interp` when
+    single-threaded) and asserts all runtime safety invariants:
       * exact owner drops (`drops == created`, every tag dropped exactly once)
+      * zero heap leaks (verified via `leaks --atExit` on macOS for Wave 3 alloc cases)
       * zero stale heap/stack view reads (sprayed sentinels never observed)
       * zero `const` mutations (checksum preserved)
       * zero data races (exact deterministic parallel sums)
@@ -56,6 +72,7 @@ import json
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -72,7 +89,11 @@ DIAG_RE = re.compile(r"\b(E\d{3})\b")
 TRAP_RE = re.compile(r"(?:qq trap\s+|QQ_TRAP\s+|trapped with code\s+)(0x[0-9a-fA-F]+|[0-9]+)")
 
 WAVE1_CATEGORIES = ("indirect", "closure", "control", "concurrency", "aliasing", "lifecycle")
-CATEGORIES = ("indirect", "closure", "control", "concurrency", "aliasing", "lifecycle", "generics", "iface", "multimod")
+WAVE2_CATEGORIES = ("indirect", "closure", "control", "concurrency", "aliasing", "lifecycle", "generics", "iface", "multimod")
+WAVE3_CATEGORIES = ("slice_const", "twophase", "fstr_view", "cursor_proj")
+CATEGORIES = WAVE2_CATEGORIES + WAVE3_CATEGORIES
+
+HAS_MACOS_LEAKS = sys.platform == "darwin" and shutil.which("leaks") is not None
 
 
 @dataclass
@@ -81,11 +102,14 @@ class GeneratedCase:
     category: str
     template: str
     code: str
-    invariant: str          # "heap" | "stack" | "const" | "drops" | "par" | "alias"
+    invariant: str          # "heap" | "stack" | "const" | "drops" | "par" | "alias" | "value"
     expected: dict          # oracle expectations checked against stdout
     single_threaded: bool = True
     notes: str = ""
     extra_files: dict[str, str] = field(default_factory=dict)
+    expect_accept: Optional[bool] = None   # True=must accept, False=must reject, None=legacy W1/W2
+    check_c11: bool = False                # also verify C11 (-t native) execution & backend parity
+    check_leaks: bool = False              # also verify zero heap leaks via macOS `leaks --atExit`
 
 
 def _pick_variant(variants: list[str], slot: int, salt: int) -> str:
@@ -117,7 +141,9 @@ class SeedOutcome:
     s0_codes: list[str]
     sh_codes: list[str]
     ran_a64: bool = False
+    ran_c11: bool = False
     ran_interp: bool = False
+    ran_leaks: bool = False
     findings: list[Finding] = field(default_factory=list)
 
 
@@ -1667,7 +1693,7 @@ main() uses alloc io sync panic:
 """
         elif shape == "arr_ptr":
             code = """import std/par
-work(a (*uint)[1]) uint: *(a[0])
+work(a *uint[1]) uint: *(a[0])
 main() uses alloc io sync panic:
  x = 41
  f = par.go(work, [&x]) !_: return
@@ -3003,6 +3029,2669 @@ main() uses io:
     return GeneratedCase(seed, "multimod", "defer_alias_local_rebind", code, "drops", {"tags": [1, 2]})
 
 
+# =============================================================================
+# Wave 3 Generators (v0.8.0: const []T, two-phase scalar args, f"..." views,
+# copied cursors & aliasing projections)
+# =============================================================================
+
+def _gen_slice_const(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        # Must REJECT (21 templates)
+        "cs_elem_direct_write",
+        "cs_addr_mut_bypass",
+        "cs_coerce_to_mut_slice",
+        "cs_reslice_mut_or_coerce",
+        "cs_mut_method_on_elem",
+        "cs_const_arr_slice_mut",
+        "cs_mixed_branch_mut",
+        "cs_cast_to_mut_slice",
+        "cs_deep_ptr_or_slice_mut",
+        "cs_for_elem_mut",
+        "cs_direct_fn_closure_mut",
+        "cs_vec_grow_clear_close_inval",
+        "cs_str_buf_bytes_inval",
+        "cs_alias_mut_overlap",
+        "cs_dangling_return_escape",
+        "cs_out_param_escape",
+        "cs_indirect_wrap_inval",
+        "cs_owning_move_or_close",
+        "cs_closure_capture_inval_or_mut",
+        "cs_cb_contravariant_reverse_or_retain",
+        "cs_send_sync_non_send",
+        # Must ACCEPT (7 templates)
+        "cs_accept_coercion_and_multi_view",
+        "cs_accept_disjoint_const_field",
+        "cs_accept_reslice_and_choice",
+        "cs_accept_for_iter_and_indexed",
+        "cs_accept_nll_release_then_mut",
+        "cs_accept_caller_backed_struct_view",
+        "cs_accept_contravariant_callback",
+    ]
+    variant = _pick_variant(variants, slot, 10)
+    spray_n = rng.choice([16, 32])
+    reserve_n = rng.choice([32768, 65536])
+    magic = rng.choice([0x12345678, 0x2468ACE0, 0x13572468])
+
+    if variant == "cs_elem_direct_write":
+        mode = rng.choice(["set", "compound", "inc", "field", "struct_holder"])
+        if mode == "set":
+            code = """f(cs const []uint): cs[0] = 99
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "compound":
+            code = """f(cs const []uint): cs[0] += 1
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "inc":
+            code = """f(cs const []uint): cs[0]++
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "field":
+            code = """struct Pt: x uint, y uint
+f(cs const []Pt): cs[0].x = 99
+main() uses io { a = [Pt{x=41, y=2}]; f(a); print_u(a[0].x) }
+"""
+        else:
+            code = """struct W: s const []uint
+f(w *W): w.s[0] = 99
+main() uses io { a = [41, 2]; w = W{s=a}; f(&w); print_u(a[0]) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_elem_write_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_addr_mut_bypass":
+        mode = rng.choice(["mut_param", "deref_write", "ret_mut_ptr", "with_elem"])
+        if mode == "mut_param":
+            code = """bump(p *uint): *p = 99
+f(cs const []uint): bump(&cs[0])
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "deref_write":
+            code = """f(cs const []uint) { p = &cs[0]; *p = 99 }
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "ret_mut_ptr":
+            code = """grab(cs const []uint) *uint: &cs[0]
+main() uses io { a = [41, 2]; p = grab(a); *p = 99; print_u(a[0]) }
+"""
+        else:
+            code = """struct Pt: x uint
+f(cs const []Pt):
+ with &cs[0]
+ x = 99
+main() uses io { a = [Pt{x=41}]; f(a); print_u(a[0].x) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_addr_mut_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_coerce_to_mut_slice":
+        mode = rng.choice(["arg", "struct_field", "assign", "return", "tuple", "enum", "opt", "array", "generic", "iface", "to_bytes"])
+        if mode == "arg":
+            code = """take(s []uint): s[0] = 99
+f(cs const []uint): take(cs)
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "struct_field":
+            code = """struct H: s []uint
+f(cs const []uint) { h = H{s=cs}; h.s[0] = 99 }
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "assign":
+            code = """f(cs const []uint) { m []uint = cs; m[0] = 99 }
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "return":
+            code = """leak(cs const []uint) []uint: cs
+main() uses io { a = [41, 2]; m = leak(a); m[0] = 99; print_u(a[0]) }
+"""
+        elif mode == "tuple":
+            code = """f(cs const []uint) { t ([]uint, uint) = (cs, 1); t.0[0] = 99 }
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "enum":
+            code = """enum E: V([]uint)
+f(cs const []uint) { e = E.V(cs); match e { V(s): s[0] = 99 } }
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "opt":
+            code = """f(cs const []uint) { o ?[]uint = cs; if s = o: s[0] = 99 }
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "array":
+            code = """f(cs const []uint) { arr []uint[1] = [cs]; arr[0][0] = 99 }
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        elif mode == "generic":
+            code = """take<T>(s []T): s[0] = s[1]
+f(cs const []uint): take(cs)
+main() uses io { a = [41, 99]; f(a); print_u(a[0]) }
+"""
+        elif mode == "iface":
+            code = """struct Imp: n uint
+Imp.take(s []uint): s[0] = 99
+iface Taker: take(s []uint)
+f(t Taker, cs const []uint): t.take(cs)
+main() uses io { imp = Imp{n=0}; a = [41, 2]; f(&imp, a); print_u(a[0]) }
+"""
+        else:
+            code = """to_b(cs const []byte) bytes: cs
+main() uses io { a byte[2] = [41, 2]; b = to_b(a); b[0] = 99; print_u(a[0] as uint) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_coerce_mut_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_reslice_mut_or_coerce":
+        mode = rng.choice(["write", "coerce_ret", "coerce_arg", "generic_id"])
+        if mode == "write":
+            code = """f(cs const []uint):
+ sub = cs[1..3]
+ sub[0] = 99
+main() uses io { a = [1, 41, 3]; f(a); print_u(a[1]) }
+"""
+        elif mode == "coerce_ret":
+            code = """sub(cs const []uint) []uint: cs[1..]
+main() uses io { a = [1, 41, 3]; m = sub(a); m[0] = 99; print_u(a[1]) }
+"""
+        elif mode == "coerce_arg":
+            code = """take(s []uint): s[0] = 99
+f(cs const []uint): take(cs[1..])
+main() uses io { a = [1, 41, 3]; f(a); print_u(a[1]) }
+"""
+        else:
+            code = """id<T>(x T) T: x
+f(cs const []uint):
+ s = id(cs[1..])
+ s[0] = 99
+main() uses io { a = [1, 41, 3]; f(a); print_u(a[1]) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_reslice_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_mut_method_on_elem":
+        mode = rng.choice(["struct_bump", "vec_push", "generic_struct_mut"])
+        if mode == "struct_bump":
+            code = """struct Pt: x uint
+Pt.bump(): x = 99
+f(cs const []Pt): cs[0].bump()
+main() uses io { a = [Pt{x=41}]; f(a); print_u(a[0].x) }
+"""
+        elif mode == "vec_push":
+            code = """import std/vec
+f(cs const []vec.Vec<uint>) uses alloc: cs[0].push(99)
+main() uses alloc io:
+ v = vec.new<uint>()
+ v.push(41)
+ a = [v]
+ f(a)
+ print_u(a[0].len)
+"""
+            return GeneratedCase(seed, "slice_const", "cs_mut_method_vec_push", code, "const", {"want": 1}, expect_accept=False)
+        else:
+            code = """struct Box<T>: s const []T
+Box<T>.bad(v T): s[0] = v
+main() uses io { a = [41, 2]; b = Box<uint>{s=a}; b.bad(99); print_u(a[0]) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_mut_method_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_const_arr_slice_mut":
+        mode = rng.choice(["inferred", "explicit_mut", "if_slice", "match_slice", "if_then_slice"])
+        if mode == "inferred":
+            code = """const DATA uint[2] = [41, 2]
+main() uses io:
+ s = DATA[..]
+ s[0] = 99
+ print_u(DATA[0])
+"""
+        elif mode == "explicit_mut":
+            code = """const DATA uint[2] = [41, 2]
+main() uses io:
+ s []uint = DATA[..]
+ s[0] = 99
+ print_u(DATA[0])
+"""
+        elif mode == "if_slice":
+            code = """const DATA uint[2] = [41, 2]
+run(c bool, a uint[2]):
+ s = if c: DATA[..] else: a[..]
+ s[0] = 99
+main() uses io { a = [1, 2]; run(true, a); print_u(DATA[0]) }
+"""
+        elif mode == "match_slice":
+            code = """const DATA uint[2] = [41, 2]
+run(k uint, a uint[2]):
+ s = match k:
+  1: DATA[..]
+  _: a[..]
+ s[0] = 99
+main() uses io { a = [1, 2]; run(1, a); print_u(DATA[0]) }
+"""
+        else:
+            code = """const DATA uint[2] = [41, 2]
+run(c bool, a uint[2]):
+ s = (if c: DATA else: a)[0..2]
+ s[0] = 99
+main() uses io { a = [1, 2]; run(true, a); print_u(DATA[0]) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_const_arr_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_mixed_branch_mut":
+        mode = rng.choice(["if_mix", "match_mix", "coalesce_opt", "loop_rebind", "str_bytes_if"])
+        if mode == "if_mix":
+            code = """f(cs const []uint, ms []uint, c bool):
+ s = if c: cs else: ms
+ s[0] = 99
+main() uses io { a = [41, 2]; b = [1, 2]; f(a, b, true); print_u(a[0]) }
+"""
+        elif mode == "match_mix":
+            code = """f(cs const []uint, ms []uint, k uint):
+ s = match k:
+  1: cs
+  _: ms
+ s[0] = 99
+main() uses io { a = [41, 2]; b = [1, 2]; f(a, b, 1); print_u(a[0]) }
+"""
+        elif mode == "coalesce_opt":
+            code = """f(o ?const []uint, ms []uint):
+ s = o ?? ms
+ s[0] = 99
+main() uses io { a = [41, 2]; b = [1, 2]; f(a, b); print_u(a[0]) }
+"""
+        elif mode == "loop_rebind":
+            code = """f(cs const []uint, ms []uint):
+ s = ms
+ for i..2:
+  if i == 1: s = cs
+  s[0] = 99
+main() uses io { a = [41, 2]; b = [1, 2]; f(a, b); print_u(a[0]) }
+"""
+        else:
+            code = """f(c bool, b bytes):
+ s = if c: "AAAA" else: b
+ s[0] = 90
+main() uses io { b byte[4] = [65, 66, 67, 68]; f(true, b[..]); print_u(b[0] as uint) }
+"""
+            return GeneratedCase(seed, "slice_const", "cs_mixed_str_bytes_if", code, "const", {"want": 65}, expect_accept=False)
+        return GeneratedCase(seed, "slice_const", f"cs_mixed_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_cast_to_mut_slice":
+        mode = rng.choice(["slice_cast", "bytes_cast"])
+        if mode == "slice_cast":
+            code = """f(cs const []uint):
+ m = cs as []uint
+ m[0] = 99
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        else:
+            code = """f(cs const []byte):
+ m = cs as bytes
+ m[0] = 99
+main() uses io { a byte[2] = [41, 2]; f(a); print_u(a[0] as uint) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_cast_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_deep_ptr_or_slice_mut":
+        mode = rng.choice(["ptr_deref", "ptr_copy", "nested_slice", "struct_slice", "struct_ptr", "iface_elem", "method_chain", "tuple_wrap", "enum_wrap"])
+        if mode == "ptr_deref":
+            code = """f(cs const []*uint): *(cs[0]) = 99
+main() uses io { x = 41; a = [&x]; f(a); print_u(x) }
+"""
+        elif mode == "ptr_copy":
+            code = """f(cs const []*uint) { p = cs[0]; *p = 99 }
+main() uses io { x = 41; a = [&x]; f(a); print_u(x) }
+"""
+        elif mode == "nested_slice":
+            code = """f(cs const [][]uint): cs[0][0] = 99
+main() uses io { d = [41, 2]; a = [d[..]]; f(a); print_u(d[0]) }
+"""
+        elif mode == "struct_slice":
+            code = """struct View: data []uint
+f(cs const []View) { v = cs[0].data; v[0] = 99 }
+main() uses io { d = [41, 2]; a = [View{data=d[..]}]; f(a); print_u(d[0]) }
+"""
+        elif mode == "struct_ptr":
+            code = """struct W: p *uint
+f(cs const []W) { q = cs[0].p; *q = 99 }
+main() uses io { x = 41; a = [W{p=&x}]; f(a); print_u(x) }
+"""
+        elif mode == "iface_elem":
+            code = """struct C: n uint
+C.inc(): n += 1
+iface Inc: inc()
+f(cs const []Inc): cs[0].inc()
+main() uses io { c = C{n=41}; a = [&c as Inc]; f(a); print_u(c.n) }
+"""
+        elif mode == "method_chain":
+            code = """struct Inner: n uint
+Inner.inc(): n += 1
+struct W: p *Inner
+W.get() *Inner: self.p
+f(cs const []W): cs[0].get().inc()
+main() uses io { inn = Inner{n=41}; a = [W{p=&inn}]; f(a); print_u(inn.n) }
+"""
+        elif mode == "tuple_wrap":
+            code = """struct W: p *uint
+f(cs const []W) { t = (cs[0].p, 1); *(t.0) = 99 }
+main() uses io { x = 41; a = [W{p=&x}]; f(a); print_u(x) }
+"""
+        else:
+            code = """enum E: P(*uint)
+struct W: p *uint
+f(cs const []W):
+ e = E.P(cs[0].p)
+ match e:
+  P(q): *q = 99
+main() uses io { x = 41; a = [W{p=&x}]; f(a); print_u(x) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_deep_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_for_elem_mut":
+        mode = rng.choice(["for_ptr", "for_indexed_ptr", "for_slice", "for_struct_iface", "for_if_slice"])
+        if mode == "for_ptr":
+            code = """f(cs const []*uint):
+ for p in cs: *p = 99
+main() uses io { x = 41; a = [&x]; f(a); print_u(x) }
+"""
+        elif mode == "for_indexed_ptr":
+            code = """f(cs const []*uint):
+ for i, p in cs:
+  _ = i
+  *p = 99
+main() uses io { x = 41; a = [&x]; f(a); print_u(x) }
+"""
+        elif mode == "for_slice":
+            code = """f(cs const [][]uint):
+ for s in cs: s[0] = 99
+main() uses io { d = [41, 2]; a = [d[..]]; f(a); print_u(d[0]) }
+"""
+        elif mode == "for_struct_iface":
+            code = """struct C: n uint
+C.inc(): n += 1
+iface Inc: inc()
+struct W: i Inc
+f(cs const []W):
+ for w in cs: w.i.inc()
+main() uses io { c = C{n=41}; a = [W{i=&c}]; f(a); print_u(c.n) }
+"""
+        else:
+            code = """f(cs const []*uint):
+ for p in (if true: cs else: cs): *p = 99
+main() uses io { x = 41; a = [&x]; f(a); print_u(x) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_for_mut_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_direct_fn_closure_mut":
+        # Direct Fn invocation through const []T / const []Struct (deep-const mutability probe)
+        mode = rng.choice(["elem_call", "struct_field_call", "nested_field_call", "if_call", "match_call", "coalesce_call"])
+        if mode == "elem_call":
+            code = """f(cs const []Fn() void): cs[0]()
+main() uses io:
+ x = 41
+ c Fn() void = || { x = 99 }
+ a = [c]
+ f(a)
+ print_u(x)
+"""
+        elif mode == "struct_field_call":
+            code = """struct W: cb Fn() void
+f(cs const []W): cs[0].cb()
+main() uses io:
+ x = 41
+ a = [W{cb=|| { x = 99 }}]
+ f(a)
+ print_u(x)
+"""
+        elif mode == "nested_field_call":
+            code = """struct Inner: cb Fn() void
+struct Outer: inn Inner
+f(cs const []Outer): cs[0].inn.cb()
+main() uses io:
+ x = 41
+ a = [Outer{inn=Inner{cb=|| { x = 99 }}}]
+ f(a)
+ print_u(x)
+"""
+        elif mode == "if_call":
+            code = """struct W: cb Fn() void
+f(cs const []W): (if true: cs[0].cb else: cs[0].cb)()
+main() uses io:
+ x = 41
+ a = [W{cb=|| { x = 99 }}]
+ f(a)
+ print_u(x)
+"""
+        elif mode == "match_call":
+            code = """struct W: cb Fn() void
+f(cs const []W): (match 1 { 1: cs[0].cb, _: cs[0].cb })()
+main() uses io:
+ x = 41
+ a = [W{cb=|| { x = 99 }}]
+ f(a)
+ print_u(x)
+"""
+        else:
+            code = """struct W: cb ?Fn() void
+f(cs const []W):
+ d Fn() void = || {}
+ (cs[0].cb ?? d)()
+main() uses io:
+ x = 41
+ a = [W{cb=|| { x = 99 }}]
+ f(a)
+ print_u(x)
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_direct_fn_mut_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_vec_grow_clear_close_inval":
+        mode = rng.choice(["reserve", "reslice_reserve", "close", "clear", "reassign", "move", "defer_use"])
+        if mode == "reserve":
+            code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(cs[0])
+"""
+        elif mode == "reslice_reserve":
+            code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ sub = cs[1..4]
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(sub[0])
+"""
+        elif mode == "close":
+            code = f"""import std/vec
+main() uses alloc io:
+ v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ v.close()
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(cs[0])
+"""
+        elif mode == "clear":
+            code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ v.clear()
+ v.push(90)
+ print_u(cs[0])
+"""
+        elif mode == "reassign":
+            code = f"""import std/vec
+main() uses alloc io:
+ v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ v = vec.new<uint>()
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(cs[0])
+"""
+        elif mode == "move":
+            code = f"""import std/vec
+consume(v vec.Vec<uint>) uses alloc {{ _ = v.len }}
+main() uses alloc io:
+ v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ consume(v)
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(cs[0])
+"""
+        else:
+            code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ defer print_u(cs[0])
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_vec_inval_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cs_str_buf_bytes_inval":
+        code = f"""import std/str
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ cs const []byte = b.as_str()
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(cs[0] as uint)
+"""
+        return GeneratedCase(seed, "slice_const", "cs_str_buf_bytes_inval", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cs_alias_mut_overlap":
+        mode = rng.choice(["direct_arr_mut", "helper_mut", "call_overlap", "fnptr_overlap", "vec_call_overlap", "str_buf_overlap"])
+        if mode == "direct_arr_mut":
+            code = """main() uses io:
+ a = [41, 2]
+ cs const []uint = a
+ a[0] = 99
+ print_u(cs[0])
+"""
+            return GeneratedCase(seed, "slice_const", "cs_alias_direct_arr", code, "const", {"want": 41}, expect_accept=False)
+        if mode == "helper_mut":
+            code = """smash(s []uint): s[0] = 99
+main() uses io:
+ a = [41, 2]
+ cs const []uint = a
+ smash(a)
+ print_u(cs[0])
+"""
+            return GeneratedCase(seed, "slice_const", "cs_alias_helper_mut", code, "const", {"want": 41}, expect_accept=False)
+        if mode == "call_overlap":
+            code = """copy(x []uint, y const []uint): x[0] = y[1]
+main() uses io:
+ a = [41, 99]
+ copy(a, a)
+ print_u(a[0])
+"""
+            return GeneratedCase(seed, "slice_const", "cs_alias_call_overlap", code, "const", {"want": 41}, expect_accept=False)
+        if mode == "fnptr_overlap":
+            code = """copy(x []uint, y const []uint): x[0] = y[1]
+main() uses io:
+ a = [41, 99]
+ fp = copy
+ fp(a, a)
+ print_u(a[0])
+"""
+            return GeneratedCase(seed, "slice_const", "cs_alias_fnptr_overlap", code, "const", {"want": 41}, expect_accept=False)
+        if mode == "vec_call_overlap":
+            code = f"""import std/vec
+copy(v *vec.Vec<uint>, cs const []uint) uint uses alloc {{ v.reserve({reserve_n}); cs[0] }}
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ print_u(copy(&v, v.as_slice()))
+"""
+            return GeneratedCase(seed, "slice_const", "cs_alias_vec_overlap", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+        code = f"""import std/str
+copy(b *str.Buf, cs const []byte) byte uses alloc {{ b.reserve({reserve_n}); cs[0] }}
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ print_u(copy(&b, b.as_str()) as uint)
+"""
+        return GeneratedCase(seed, "slice_const", "cs_alias_buf_overlap", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cs_dangling_return_escape":
+        mode = rng.choice(["local_arr", "local_vec", "local_buf", "struct_wrap_arr"])
+        if mode == "local_arr":
+            code = f"""mk() const []uint:
+ a = [{magic}, 2, 3]
+ a[0..2]
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ cs = mk()
+ _ = clobber()
+ print_u(cs[0])
+"""
+            return GeneratedCase(seed, "slice_const", "cs_escape_local_arr", code, "stack", {"want": magic, "poison": 0xdeadbeef}, expect_accept=False)
+        if mode == "struct_wrap_arr":
+            code = f"""struct View: s const []uint
+mk() View:
+ a = [{magic}, 2, 3]
+ View{{s=a[0..2]}}
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ vw = mk()
+ _ = clobber()
+ print_u(vw.s[0])
+"""
+            return GeneratedCase(seed, "slice_const", "cs_escape_struct_arr", code, "stack", {"want": magic, "poison": 0xdeadbeef}, expect_accept=False)
+        if mode == "local_vec":
+            code = f"""import std/vec
+mk() const []uint uses alloc:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ v.as_slice()
+main() uses alloc io:
+ cs = mk()
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(cs[0])
+"""
+            return GeneratedCase(seed, "slice_const", "cs_escape_local_vec", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+        code = f"""import std/str
+mk() const []byte uses alloc:
+ use b = str.repeat("AAAA", {spray_n})
+ b.as_str()
+main() uses alloc io:
+ cs = mk()
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(cs[0] as uint)
+"""
+        return GeneratedCase(seed, "slice_const", "cs_escape_local_buf", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cs_out_param_escape":
+        code = f"""save(out *?const []uint):
+ a = [{magic}, 2, 3]
+ *out = a[0..2]
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ o ?const []uint = none
+ save(&o)
+ _ = clobber()
+ if cs = o: print_u(cs[0])
+"""
+        return GeneratedCase(seed, "slice_const", "cs_out_param_escape", code, "stack", {"want": magic, "poison": 0xdeadbeef}, expect_accept=False)
+
+    if variant == "cs_indirect_wrap_inval":
+        mode = rng.choice(["struct", "tuple", "opt", "enum", "vec_views", "deref_copy", "ptr_store", "generic_box"])
+        if mode == "struct":
+            code = f"""import std/vec
+struct View: s const []uint
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ vw = View{{s=v.as_slice()}}
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(vw.s[0])
+"""
+        elif mode == "tuple":
+            code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ t (const []uint, uint) = (v.as_slice(), 0)
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(t.0[0])
+"""
+        elif mode == "opt":
+            code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ o ?const []uint = v.as_slice()
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ if cs = o: print_u(cs[0])
+"""
+        elif mode == "enum":
+            code = f"""import std/vec
+enum E: S(const []uint)
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ e = E.S(v.as_slice())
+ match e:
+  S(cs):
+   v.reserve({reserve_n})
+   use spray = vec.new<uint>()
+   for _..{spray_n}: spray.push(90)
+   _ = spray.len
+   print_u(cs[0])
+"""
+        elif mode == "vec_views":
+            code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ use views = vec.new<const []uint>()
+ views.push(v.as_slice())
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(views[0][0])
+"""
+        elif mode == "deref_copy":
+            code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ p = &cs
+ cs2 = *p
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(cs2[0])
+"""
+        elif mode == "ptr_store":
+            code = f"""import std/vec
+struct H: s const []uint
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ a = [1, 2]
+ h = H{{s=a}}
+ p = &h
+ p.s = v.as_slice()
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(h.s[0])
+"""
+        else:
+            code = f"""import std/vec
+struct Box<T>: s const []T
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ b = Box<uint>{{s=v.as_slice()}}
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(b.s[0])
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_wrap_inval_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cs_owning_move_or_close":
+        mode = rng.choice(["move_probe", "close_probe", "drop_val_probe", "close_via_ptr_elem"])
+        if mode == "move_probe":
+            code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+f(cs const []Probe) uses io { x = cs[0]; _ = x.tag }
+main() uses io { a = [Probe{tag=1}]; f(a) }
+"""
+        elif mode == "close_probe":
+            code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+f(cs const []Probe) uses io { cs[0].close() }
+main() uses io { a = [Probe{tag=1}]; f(a) }
+"""
+        elif mode == "drop_val_probe":
+            code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+f(cs const []Probe) uses io { drop_val(&cs[0]) }
+main() uses io { a = [Probe{tag=1}]; f(a) }
+"""
+        else:
+            code = """struct Probe: tag uint
+Probe.close() uses io { print_u(tag) }
+close_it(p *Probe) uses io { p.close() }
+f(cs const []*Probe) uses io: close_it(cs[0])
+main() uses io { a = Probe{tag=1}; arr = [&a]; f(arr) }
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_owning_{mode}", code, "drops", {"tags": [1]}, expect_accept=False)
+
+    if variant == "cs_closure_capture_inval_or_mut":
+        mode = rng.choice(["cap_inval", "cap_close", "cap_mut"])
+        if mode == "cap_inval":
+            code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ cb Fn() uint = || cs[0]
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(cb())
+"""
+            return GeneratedCase(seed, "slice_const", "cs_closure_cap_inval", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+        if mode == "cap_close":
+            code = f"""import std/vec
+main() uses alloc io:
+ v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ cs const []uint = v.as_slice()
+ cb Fn() uint = || cs[0]
+ v.close()
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(cb())
+"""
+            return GeneratedCase(seed, "slice_const", "cs_closure_cap_close", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+        code = """f(cs const []uint):
+ cb Fn() void = || { cs[0] = 99 }
+ cb()
+main() uses io { a = [41, 2]; f(a); print_u(a[0]) }
+"""
+        return GeneratedCase(seed, "slice_const", "cs_closure_cap_mut", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cs_cb_contravariant_reverse_or_retain":
+        mode = rng.choice(["reverse_fn", "reverse_closure", "retain_local", "retain_heap"])
+        if mode == "reverse_fn":
+            code = """g(s []uint): s[0] = 99
+main() uses io:
+ a = [41, 2]
+ p fn(const []uint) = g
+ p(a)
+ print_u(a[0])
+"""
+            return GeneratedCase(seed, "slice_const", "cs_cb_reverse_fn", code, "const", {"want": 41}, expect_accept=False)
+        if mode == "reverse_closure":
+            code = """take(f Fn(const []uint) void):
+ a = [41, 2]
+ f(a)
+main() uses io:
+ g Fn([]uint) void = |s []uint| { s[0] = 99 }
+ take(g)
+ print_u(41)
+"""
+            return GeneratedCase(seed, "slice_const", "cs_cb_reverse_closure", code, "const", {"want": 41}, expect_accept=False)
+        if mode == "retain_local":
+            code = f"""id(s const []byte) str: s
+mk() str:
+ p fn(bytes) str = id
+ b byte[4] = [65, 66, 67, 68]
+ p(b)
+clobber() uint:
+ buf uint[64]
+ for i..64: buf[i] = 0xdeadbeef
+ buf[63]
+main() uses io:
+ s = mk()
+ _ = clobber()
+ print_u(s[0] as uint)
+"""
+            return GeneratedCase(seed, "slice_const", "cs_cb_retain_local", code, "stack", {"want": 65, "poison": 0xef}, expect_accept=False)
+        code = f"""import std/str
+struct Slot: text str
+keep(d *Slot, s const []byte): d.text = s
+peek(d *Slot, s bytes): _ = s.len
+run(flag bool) byte uses alloc:
+ slot = Slot{{text=""}}
+ use b = str.repeat("AAAA", {spray_n})
+ p fn(*Slot, bytes) = peek
+ if flag: p = keep
+ p(&slot, b[..])
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ slot.text[0]
+main() uses alloc io: print_u(run(true) as uint)
+"""
+        return GeneratedCase(seed, "slice_const", "cs_cb_retain_heap", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cs_send_sync_non_send":
+        mode = rng.choice(["shared", "mutex", "chan"])
+        if mode == "shared":
+            code = """import std/par
+struct W: cs const []uint
+main() uses alloc io:
+ a = [41, 2]
+ sh = par.shared_new(W{cs=a})
+ print_u(sh.as_ref().cs[0])
+"""
+        elif mode == "mutex":
+            code = """import std/sync
+main() uses alloc io:
+ a = [41, 2]
+ cs const []uint = a
+ m = sync.mutex_new<const []uint>(cs)
+ _ = m
+ print_u(a[0])
+"""
+        else:
+            code = """import std/sync
+main() uses alloc io:
+ a = [41, 2]
+ cs const []uint = a
+ use ch = sync.chan_new<const []uint>(2)
+ ch.send(cs)
+ print_u(a[0])
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_non_send_{mode}", code, "const", {"want": 41}, single_threaded=False, expect_accept=False)
+
+    # --- Must ACCEPT (Precision + Runtime/C11/Interp/Leak Verification) ---
+    if variant == "cs_accept_coercion_and_multi_view":
+        x0, x1, x2 = rng.choice([(3, 7, 11), (5, 13, 19), (2, 8, 14)])
+        want = (x0 + x1 + x2) * 2 + (x0 + x1) * 2 + (2 + 5 + 9)
+        code = f"""const DATA uint[_] = [2, 5, 9]
+sum(s const []uint) uint:
+ n = 0
+ for x in s: n += x
+ n
+both(a, b const []uint) uint: a[0] + b[1]
+main() uses io:
+ a = [{x0}, {x1}, {x2}]
+ m []uint = a
+ v const []uint = m
+ print_u(sum(v) + sum(m) + both(v, v) + both(a, a) + sum(DATA))
+"""
+        return GeneratedCase(seed, "slice_const", "cs_accept_coercion_multi_view", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "cs_accept_disjoint_const_field":
+        k = rng.choice([10, 20, 30])
+        bval = rng.choice([77, 88, 99])
+        code = f"""struct S: a const []uint, b uint
+main() uses io:
+ arr = [{k}, {k + 5}]
+ st = S{{a=arr, b=1}}
+ cs = st.a
+ st.b = {bval}
+ print_u(cs[0] + cs[1] + st.b)
+"""
+        return GeneratedCase(seed, "slice_const", "cs_accept_disjoint_const_field", code, "value", {"want": 2 * k + 5 + bval}, expect_accept=True, check_c11=True)
+
+    if variant == "cs_accept_reslice_and_choice":
+        cflag = rng.choice([True, False])
+        want = (3 + 4 + 2) if cflag else (3 + 4 + 5)
+        code = f"""tail(s const []uint) const []uint: s[1..]
+choose(s const []uint, ok bool) ?const []uint:
+ if ok: return s
+ none
+sel(a, b const []uint, c bool) const []uint: if c: a else: b
+main() uses io:
+ a = [2, 3, 4]
+ b = [5, 6, 7]
+ x []uint = a
+ y const []uint = b
+ p = if {"true" if cflag else "false"}: x else: y
+ t = tail(x)
+ r = if v = choose(t, true): v[0] + v[1] else: 0
+ print_u(r + sel(p, y, true)[0])
+"""
+        return GeneratedCase(seed, "slice_const", f"cs_accept_reslice_choice_{cflag}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "cs_accept_for_iter_and_indexed":
+        vals = rng.choice([(2, 3, 5, 7), (1, 4, 6, 9), (3, 5, 8, 11)])
+        want = sum((i + 1) * v for i, v in enumerate(vals)) + sum(vals)
+        code = f"""struct Pair: a uint, b uint
+sum_u(cs const []uint) uint:
+ acc = 0
+ for i, x in cs: acc += (i + 1) * x
+ for x in cs: acc += x
+ acc
+main() uses io:
+ a = [{vals[0]}, {vals[1]}, {vals[2]}, {vals[3]}]
+ cs const []uint = a
+ print_u(sum_u(cs))
+"""
+        return GeneratedCase(seed, "slice_const", "cs_accept_for_iter", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "cs_accept_nll_release_then_mut":
+        k = rng.choice([10, 25, 40])
+        code = f"""import std/vec
+main() uses alloc io:
+ use v = vec.new<uint>()
+ v.push({k})
+ v.push({k + 5})
+ cs const []uint = v.as_slice()
+ s = cs[0] + cs[1]
+ v.reserve(256)
+ v.push({k + 10})
+ print_u(s + v[2])
+"""
+        return GeneratedCase(seed, "slice_const", "cs_accept_nll_release", code, "value", {"want": 3 * k + 15}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "cs_accept_caller_backed_struct_view":
+        code = """struct View: s const []uint
+make_view(cs const []uint) View: View{s=cs[1..]}
+text(s const []byte) str: s
+main() uses io:
+ a = [10, 20, 30]
+ vw = make_view(a)
+ bs const []byte = "abcd"
+ print_u(vw.s[0] + vw.s[1] + text(bs[1..]).len)
+"""
+        return GeneratedCase(seed, "slice_const", "cs_accept_struct_view", code, "value", {"want": 53}, expect_accept=True, check_c11=True)
+
+    code = """head(s const []uint) uint: s[0]
+read(s const []byte) str: s
+apply(f fn([]uint) uint) uint:
+ a = [5, 9]
+ f(a)
+main() uses io:
+ f fn(bytes) str = read
+ b byte[2] = [81, 81]
+ print_u(apply(head) + apply(|s const []uint| s[1]) + f(b).len)
+"""
+    return GeneratedCase(seed, "slice_const", "cs_accept_contravariant_cb", code, "value", {"want": 16}, expect_accept=True, check_c11=True)
+
+
+def _gen_twophase(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        # Must ACCEPT (6 templates)
+        "tp_accept_scalar_field_and_method",
+        "tp_accept_local_vec_push_issue_idx",
+        "tp_accept_nested_record_and_named",
+        "tp_accept_fallible_receiver_owner_cleanup",
+        "tp_accept_cross_module_bump",
+        "tp_accept_local_ctor_factory",
+        # Must REJECT (8 templates)
+        "tp_reject_view_arg_str_inval",
+        "tp_reject_view_arg_const_slice_inval",
+        "tp_reject_ptr_arg_inval",
+        "tp_reject_conflicting_mut_arg",
+        "tp_reject_indirect_or_closure_reserve",
+        "tp_reject_aliased_or_ptr_field_reserve",
+        "tp_reject_nonscalar_or_global_idx",
+        "tp_reject_implicit_self_conflicts",
+        # Differential Parity Probes (2 templates)
+        "tp_parity_self_explicit_reserve",
+        "tp_parity_glob_alias_local_reserve",
+    ]
+    variant = _pick_variant(variants, slot, 11)
+    spray_n = rng.choice([16, 32])
+    reserve_n = rng.choice([32768, 65536])
+
+    if variant == "tp_accept_scalar_field_and_method":
+        c0 = rng.choice([3, 7, 11])
+        code = f"""struct St: count uint, total uint
+St.read() uint: count
+St.add(n uint): total += n
+helper(st *St, n uint): st.total += n
+main() uses io:
+ st = St{{count={c0}, total=10}}
+ st.add(st.count)
+ st.add(st.read())
+ helper(&st, st.count)
+ print_u(st.total)
+"""
+        return GeneratedCase(seed, "twophase", "tp_accept_scalar_reads", code, "value", {"want": 10 + 3 * c0}, expect_accept=True, check_c11=True)
+
+    if variant == "tp_accept_local_vec_push_issue_idx":
+        mode = rng.choice(["local", "param"])
+        if mode == "local":
+            code = """import std/vec
+struct Bag: ids vec.Vec<uint>, seq uint
+Bag.issue(step uint) uint { seq += step; seq }
+has(b *Bag, k uint) bool: b.seq == k
+advance(b *Bag, k uint) uint { b.seq += k; b.seq }
+main() uses alloc io:
+ use b = Bag{ids=vec.new<uint>(), seq=1}
+ _ = has(&b, b.issue(1))
+ _ = has(&b, advance(&b, 2))
+ b.ids.push(b.issue(1))
+ i = 0
+ b.ids.push(b.issue(b.ids[i]))
+ print_u(b.ids[0] * 100 + b.ids[1])
+"""
+            want = 510
+        else:
+            code = """import std/vec
+struct Bag: ids vec.Vec<uint>, seq uint
+Bag.issue(step uint) uint { seq += step; seq }
+run(b *Bag, i uint) uses alloc:
+ b.ids.push(b.issue(b.ids[i]))
+main() uses alloc io:
+ use b = Bag{ids=vec.new<uint>(), seq=1}
+ b.ids.push(5)
+ run(&b, 0)
+ print_u(b.ids[0] * 100 + b.ids[1])
+"""
+            want = 506
+        return GeneratedCase(seed, "twophase", f"tp_accept_vec_push_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "tp_accept_nested_record_and_named":
+        mode = rng.choice(["nested", "generic", "named"])
+        if mode == "nested":
+            code = """struct Counter: value uint
+struct Box: slot Counter, seq uint
+struct Record: state Box
+Counter.put(v uint): value = v
+next(r *Record) uint { r.state.seq++; r.state.seq }
+assign(r *Record): r.state.slot.put(next(r))
+main() uses io:
+ r = Record{state=Box{slot=Counter{value=0}, seq=4}}
+ assign(&r)
+ print_u(r.state.slot.value * 10 + r.state.seq)
+"""
+            want = 55
+        elif mode == "generic":
+            code = """bump(p *uint) uint { *p += 1; *p }
+take<T>(p *T, v T): *p = v
+main() uses io:
+ x = 3
+ take(&x, bump(&x))
+ print_u(x)
+"""
+            want = 4
+        else:
+            code = """struct Counter: value uint
+struct Box: slot Counter, seq uint
+read(b *Box, n, key uint) uint { if n == 0 { b.seq = 7 }; b.seq + key }
+write(b *Box, n, key, v uint): b.slot.value = 100 * b.seq + n + key + v
+call(b *Box, a, c uint, t *Counter): write(b, key=t.value, v=read(b, key=t.value, n=c), n=a)
+main() uses io:
+ b = Box{slot=Counter{value=0}, seq=0}
+ t = Counter{value=5}
+ call(&b, 1, 0, &t)
+ print_u(b.slot.value)
+"""
+            want = 718
+        return GeneratedCase(seed, "twophase", f"tp_accept_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "tp_accept_fallible_receiver_owner_cleanup":
+        ok = rng.choice([True, False])
+        code = f"""struct Probe: tag uint
+Probe.close() uses io {{ print_u(tag) }}
+struct Box: n uint
+Box.close() uses io {{ print_u(n) }}
+Box.consume(p Probe, k uint) uint uses io {{ p.tag + k + n }}
+mk(t uint) Box: Box{{n=t}}
+gate(ok bool) uint!bad {{ if !ok: fail bad; 1 }}
+run(ok bool) uint!bad uses io:
+ mk(1).consume(Probe{{tag=2}}, gate(ok)?)
+main() uses io:
+ _ = run({"true" if ok else "false"}) !bad: 0
+"""
+        return GeneratedCase(seed, "twophase", f"tp_accept_fallible_recv_{ok}", code, "drops", {"tags": [1, 2]}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "tp_accept_cross_module_bump":
+        helper = """bump(p *uint) uint { *p += 1; *p }
+take(p *uint, n uint): *p += n
+"""
+        code = """import helper
+main() uses io:
+ x = 3
+ helper.take(&x, helper.bump(&x))
+ print_u(x)
+"""
+        return GeneratedCase(seed, "twophase", "tp_accept_cross_mod", code, "value", {"want": 8}, extra_files={"helper.qq": helper}, expect_accept=True, check_c11=True)
+
+    if variant == "tp_accept_local_ctor_factory":
+        code = """struct Leaf: n uint
+Leaf.close() uses io { print_u(n) }
+Leaf.get() uint: n
+prepared(k uint) Leaf:
+ x = Leaf{n=k}
+ x.n++
+ x.n += k
+ x
+explicit(k uint) Leaf:
+ x Leaf = Leaf{n=0}
+ x.n = k
+ return x
+main() uses io:
+ _ = prepared(1).get()
+ _ = explicit(4).n
+"""
+        return GeneratedCase(seed, "twophase", "tp_accept_local_ctor", code, "drops", {"tags": [3, 4]}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "tp_reject_view_arg_str_inval":
+        code = f"""import std/str
+struct Buf: b str.Buf
+Buf.push_view(s str) uses alloc {{ b.reserve({reserve_n}); b.push(s) }}
+Buf.view() str: b.as_str()
+main() uses alloc io:
+ use st = Buf{{b=str.repeat("AAAA", {spray_n})}}
+ st.push_view(st.view())
+ print_u(st.b.as_str()[0] as uint)
+"""
+        return GeneratedCase(seed, "twophase", "tp_reject_view_str", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "tp_reject_view_arg_const_slice_inval":
+        mode = rng.choice(["method_cslice", "free_cslice_grow"])
+        if mode == "method_cslice":
+            code = f"""import std/vec
+struct Bag: v vec.Vec<uint>
+Bag.mut_with(cs const []uint) uint uses alloc {{ v.reserve({reserve_n}); cs[0] }}
+Bag.cslice() const []uint: v.as_slice()
+main() uses alloc io:
+ use b = Bag{{v=vec.new<uint>()}}
+ for _..{spray_n}: b.v.push(65)
+ print_u(b.mut_with(b.cslice()))
+"""
+        else:
+            code = f"""import std/vec
+read_both(cs const []uint, n uint) uint: cs[0] + n
+grow(v *vec.Vec<uint>) uint uses alloc {{ v.reserve({reserve_n}); 0 }}
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ print_u(read_both(v.as_slice(), grow(&v)))
+"""
+        return GeneratedCase(seed, "twophase", f"tp_reject_cslice_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "tp_reject_ptr_arg_inval":
+        mode = rng.choice(["elem_ref_grow", "vec_push_ret_ptr", "read_get_ptr"])
+        if mode == "elem_ref_grow":
+            code = f"""import std/vec
+take(p *uint, n uint): *p += n
+grow(v *vec.Vec<uint>) uint uses alloc {{ v.reserve({reserve_n}); 1 }}
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ take(&v[0], grow(&v))
+ print_u(v[0])
+"""
+        elif mode == "vec_push_ret_ptr":
+            code = """import std/vec
+struct Bag: ids vec.Vec<*uint>, seq uint
+Bag.get_ptr() *uint { seq += 1; &seq }
+main() uses alloc io:
+ use b = Bag{ids=vec.new<*uint>(), seq=65}
+ b.ids.push(b.get_ptr())
+ print_u(*(b.ids[0]))
+"""
+        else:
+            code = """struct Box: seq uint
+read(b *Box, p *uint): b.seq = *p
+get(b *Box) *uint { b.seq++; &b.seq }
+main() uses io:
+ b = Box{seq=65}
+ read(&b, get(&b))
+ print_u(b.seq)
+"""
+        return GeneratedCase(seed, "twophase", f"tp_reject_ptr_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "tp_reject_conflicting_mut_arg":
+        mode = rng.choice(["set_bump", "vec_grow", "vec_wipe", "idx_grow", "helper_grow"])
+        if mode == "set_bump":
+            code = f"""import std/vec
+struct Bag: v vec.Vec<uint>
+Bag.set0(x uint) uses alloc {{ v.reserve({reserve_n}); v[0] = x }}
+Bag.bump_get() uint uses alloc {{ v.reserve({reserve_n}); v.push(90); v[0] }}
+main() uses alloc io:
+ use b = Bag{{v=vec.new<uint>()}}
+ b.v.push(65)
+ b.set0(b.bump_get())
+ print_u(b.v[0])
+"""
+        elif mode == "vec_grow":
+            code = f"""import std/vec
+struct Bag: v vec.Vec<uint>
+Bag.grow_get() uint uses alloc {{ v.reserve({reserve_n}); 90 }}
+main() uses alloc io:
+ use b = Bag{{v=vec.new<uint>()}}
+ b.v.push(65)
+ b.v.push(b.grow_get())
+ print_u(b.v[0])
+"""
+        elif mode == "vec_wipe":
+            code = """import std/vec
+struct Bag: v vec.Vec<uint>
+Bag.wipe() uint uses alloc { v.close(); 90 }
+main() uses alloc io:
+ b = Bag{v=vec.new<uint>()}
+ b.v.push(65)
+ b.v.push(b.wipe())
+ print_u(b.v[0])
+"""
+        elif mode == "idx_grow":
+            code = f"""import std/vec
+struct Bag: ids vec.Vec<uint>, seq uint
+Bag.grow() uint uses alloc {{ ids.reserve({reserve_n}); 90 }}
+main() uses alloc io:
+ use b = Bag{{ids=vec.new<uint>(), seq=1}}
+ b.ids.push(65)
+ b.ids[0] = b.grow()
+ print_u(b.ids[0])
+"""
+        else:
+            code = f"""import std/vec
+struct Bag: ids vec.Vec<uint>, seq uint
+grow(v *vec.Vec<uint>) uses alloc {{ v.reserve({reserve_n}) }}
+Bag.issue(step uint) uint uses alloc {{ grow(&ids); seq += step; seq }}
+main() uses alloc io:
+ use b = Bag{{ids=vec.new<uint>(), seq=1}}
+ b.ids.push(65)
+ b.ids.push(b.issue(1))
+ print_u(b.ids[0])
+"""
+        return GeneratedCase(seed, "twophase", f"tp_reject_conflict_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "tp_reject_indirect_or_closure_reserve":
+        mode = rng.choice(["closure", "fnptr", "expr_wrap"])
+        if mode == "closure":
+            code = """take(p *uint, n uint): *p += n
+main() uses io:
+ x = 41
+ cb Fn(*uint) uint = |q *uint| { *q += 1; *q }
+ take(&x, cb(&x))
+ print_u(x)
+"""
+        elif mode == "fnptr":
+            code = """bump(p *uint) uint { *p += 1; *p }
+take(p *uint, n uint): *p += n
+main() uses io:
+ x = 41
+ fp fn(*uint) uint = bump
+ take(&x, fp(&x))
+ print_u(x)
+"""
+        else:
+            code = """bump(p *uint) uint { *p += 1; *p }
+take(p *uint, n uint): *p += n
+main() uses io:
+ x = 41
+ take(&x, bump(&x) + 1)
+ print_u(x)
+"""
+        return GeneratedCase(seed, "twophase", f"tp_reject_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "tp_reject_aliased_or_ptr_field_reserve":
+        mode = rng.choice(["ptr_field", "aliased_local", "self_ptr_node"])
+        if mode == "ptr_field":
+            code = """struct Counter: value uint
+Counter.put(v uint): value = v
+struct Box: slot *Counter, seq uint
+next(b *Box) uint { b.seq += 1; b.slot.value += 10; b.seq }
+main() uses io:
+ c = Counter{value=41}
+ b = Box{slot=&c, seq=0}
+ b.slot.put(next(&b))
+ print_u(c.value)
+"""
+        elif mode == "aliased_local":
+            code = f"""import std/vec
+struct Bag: ids vec.Vec<uint>, seq uint
+bump(b *Bag) uint uses alloc {{ b.ids.reserve({reserve_n}); 90 }}
+main() uses alloc io:
+ use b = Bag{{ids=vec.new<uint>(), seq=1}}
+ p = &b
+ b.ids.push(bump(p))
+ print_u(b.ids[0])
+"""
+            return GeneratedCase(seed, "twophase", "tp_reject_aliased_local", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+        else:
+            code = """struct Node: v uint, p ?*Node
+bump(n *Node) uint { if q = n.p: q.v += 10; n.v += 1; n.v }
+put(n *Node, x uint): n.v += x
+main() uses io:
+ a = Node{v=41, p=none}
+ a.p = &a
+ put(&a, bump(&a))
+ print_u(a.v)
+"""
+        return GeneratedCase(seed, "twophase", f"tp_reject_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "tp_reject_nonscalar_or_global_idx":
+        mode = rng.choice(["method_idx", "global_idx"])
+        if mode == "method_idx":
+            code = f"""import std/vec
+struct Bag: ids vec.Vec<uint>, seq uint
+Bag.issue(step uint) uint {{ seq += step; seq }}
+Bag.bad_idx() uint uses alloc {{ ids.reserve({reserve_n}); 0 }}
+main() uses alloc io:
+ use b = Bag{{ids=vec.new<uint>(), seq=1}}
+ b.ids.push(65)
+ b.ids.push(b.issue(b.ids[b.bad_idx()]))
+ print_u(b.ids[0])
+"""
+        else:
+            code = """import std/vec
+mut gi uint = 0
+struct Bag: ids vec.Vec<uint>, seq uint
+Bag.issue(step uint) uint { seq += step; seq }
+main() uses alloc mem io:
+ use b = Bag{ids=vec.new<uint>(), seq=1}
+ b.ids.push(65)
+ b.ids.push(b.issue(b.ids[gi]))
+ print_u(b.ids[0])
+"""
+        return GeneratedCase(seed, "twophase", f"tp_reject_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "tp_reject_implicit_self_conflicts":
+        mode = rng.choice(["save_add", "push_clear", "idx_add", "write_elem_add"])
+        if mode == "save_add":
+            code = """import std/vec
+struct Box: data vec.Vec<uint>
+Box.add() uint uses alloc { data.push(90); 90 }
+Box.save(v uint) uses alloc: data.push(v)
+Box.run() uses alloc: save(add())
+main() uses alloc io:
+ use b = Box{data=vec.new<uint>()}
+ b.data.push(65)
+ b.run()
+ print_u(b.data[0])
+"""
+        elif mode == "push_clear":
+            code = """import std/vec
+struct Box: data vec.Vec<uint>
+Box.clear() uint uses alloc { data.close(); 90 }
+Box.run() uses alloc: data.push(clear())
+main() uses alloc io:
+ b = Box{data=vec.new<uint>()}
+ b.data.push(65)
+ b.run()
+ print_u(b.data[0])
+"""
+        elif mode == "idx_add":
+            code = """import std/vec
+struct Box: data vec.Vec<uint>
+Box.add() uint uses alloc { data.push(90); 90 }
+Box.run() uses alloc: data[0] = add()
+main() uses alloc io:
+ use b = Box{data=vec.new<uint>()}
+ b.data.push(65)
+ b.run()
+ print_u(b.data[0])
+"""
+        else:
+            code = """import std/vec
+struct Box: data vec.Vec<uint>
+Box.add() uint uses alloc { data.push(90); 90 }
+write(p *uint, v uint): *p = v
+Box.run() uses alloc: write(&data[0], add())
+main() uses alloc io:
+ use b = Box{data=vec.new<uint>()}
+ b.data.push(65)
+ b.run()
+ print_u(b.data[0])
+"""
+        return GeneratedCase(seed, "twophase", f"tp_reject_self_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "tp_parity_self_explicit_reserve":
+        # Differential parity probe: explicit `self` in two-phase reservation
+        mode = rng.choice(["free_take_bump", "vec_push_free_bump", "free_take_method_bump", "method_take_free_bump"])
+        if mode == "free_take_bump":
+            code = """struct Box: n uint
+bump(b *Box) uint { b.n += 1; b.n }
+take(b *Box, k uint): b.n += k
+Box.run(): take(self, bump(self))
+main() uses io:
+ b = Box{n=3}
+ b.run()
+ print_u(b.n)
+"""
+            want = 8
+        elif mode == "vec_push_free_bump":
+            code = """import std/vec
+struct Bag: ids vec.Vec<uint>, seq uint
+bump(b *Bag) uint { b.seq += 1; b.seq }
+Bag.run() uses alloc: self.ids.push(bump(self))
+main() uses alloc io:
+ use b = Bag{ids=vec.new<uint>(), seq=1}
+ b.run()
+ print_u(b.ids[0])
+"""
+            want = 2
+        elif mode == "free_take_method_bump":
+            code = """struct Box: n uint
+Box.bump() uint { self.n += 1; self.n }
+take(b *Box, k uint): b.n += k
+Box.run(): take(self, self.bump())
+main() uses io:
+ b = Box{n=3}
+ b.run()
+ print_u(b.n)
+"""
+            want = 8
+        else:
+            code = """struct Box: n uint
+bump(b *Box) uint { b.n += 1; b.n }
+Box.take(k uint): self.n += k
+Box.run(): self.take(bump(self))
+main() uses io:
+ b = Box{n=3}
+ b.run()
+ print_u(b.n)
+"""
+            want = 8
+        return GeneratedCase(seed, "twophase", f"tp_parity_self_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    # tp_parity_glob_alias_local_reserve: local initialized from mutable global
+    code = """mut g uint = 3
+bump(p *uint) uint { *p += 1; *p }
+take(p *uint, n uint): *p += n
+main() uses mem io:
+ x = g
+ take(&x, bump(&x))
+ print_u(x)
+"""
+    return GeneratedCase(seed, "twophase", "tp_parity_glob_alias_local", code, "value", {"want": 8}, expect_accept=True, check_c11=True)
+
+
+def _gen_fstr_view(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        # Must ACCEPT + Zero-Leak Runtime Verification (8 templates)
+        "fv_accept_method_and_generic",
+        "fv_accept_fallible_both_paths",
+        "fv_accept_optional_both_paths",
+        "fv_accept_chained_temp_recv_fallible",
+        "fv_accept_multi_fstr_fallible_mid",
+        "fv_accept_named_reordered_fallible",
+        "fv_accept_nested_fstr_and_defer_fail",
+        "fv_accept_static_plus_fstr_and_local_ctor",
+        # Must REJECT (10 templates)
+        "fv_reject_return_id_dangling",
+        "fv_reject_method_echo_hold",
+        "fv_reject_struct_field_or_out_param",
+        "fv_reject_method_self_retain",
+        "fv_reject_indirect_ptr_or_global_retain",
+        "fv_reject_closure_iface_fnptr_retain",
+        "fv_reject_opaque_trust_retain",
+        "fv_reject_generic_and_fake_buf_retain",
+        "fv_reject_cross_module_retain_or_trust",
+        "fv_reject_unplanned_temp_recv_and_interp_mut",
+    ]
+    variant = _pick_variant(variants, slot, 12)
+    spray_n = rng.choice([16, 32])
+    nval = rng.choice([42, 77, 123])
+
+    if variant == "fv_accept_method_and_generic":
+        mode = rng.choice(["method", "generic_struct", "short_circuit"])
+        if mode == "method":
+            s_len = len(f"value_long_buf={nval}")
+            code = f"""struct Obj: tag uint
+Obj.take(s str) uint: tag + s.len
+main() uses alloc io:
+ o = Obj{{tag=10}}
+ print_u(o.take(f"value_long_buf={{{nval}}}"))
+"""
+            want = 10 + s_len
+        elif mode == "generic_struct":
+            s_len = len(f"gen_long_buf={nval}")
+            code = f"""struct Box<T>: v T
+Box<T>.take(s str) uint: s.len
+main() uses alloc io:
+ b = Box<uint>{{v=5}}
+ print_u(b.take(f"gen_long_buf={{{nval}}}") + b.v)
+"""
+            want = 5 + s_len
+        else:
+            code = f"""struct Obj: n uint
+Obj.matches(s str) bool: s.len > n
+main() uses alloc io:
+ o = Obj{{n=4}}
+ a = true && o.matches(f"short_circuit_long_{{{nval}}}")
+ b = false && o.matches(f"skipped_long_{{{nval}}}")
+ c = false || o.matches(f"or_taken_long_{{{nval}}}")
+ print_u((if a: 1 else: 0) + (if b: 2 else: 0) + (if c: 4 else: 0))
+"""
+            want = 5
+        return GeneratedCase(seed, "fstr_view", f"fv_accept_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "fv_accept_fallible_both_paths":
+        s_len = len(f"fallible_long_buf={nval}")
+        code = f"""try_take(s str, ok bool) uint!bad {{ if !ok: fail bad; s.len }}
+run(ok bool) uint!bad uses alloc: try_take(f"fallible_long_buf={{{nval}}}", ok)?
+main() uses alloc io:
+ a = run(true) !bad: 0
+ b = run(false) !bad: 9
+ print_u(a * 10 + b)
+"""
+        return GeneratedCase(seed, "fstr_view", "fv_accept_fallible_both", code, "value", {"want": s_len * 10 + 9}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "fv_accept_optional_both_paths":
+        mode = rng.choice(["free_opt", "temp_recv_opt"])
+        if mode == "free_opt":
+            s_len = len(f"opt_long_buf={nval}")
+            code = f"""opt_take(s str, ok bool) ?uint: if ok: s.len else: none
+main() uses alloc io:
+ a = opt_take(f"opt_long_buf={{{nval}}}", true) ?? 0
+ b = opt_take(f"opt_long_buf={{{nval}}}", false) ?? 9
+ print_u(a * 10 + b)
+"""
+            return GeneratedCase(seed, "fstr_view", "fv_accept_opt_free", code, "value", {"want": s_len * 10 + 9}, expect_accept=True, check_c11=True, check_leaks=True)
+        code = """struct Leaf: n uint
+Leaf.close() uses io { print_u(n) }
+Leaf.peek(s str) ?uint: if s == "v=1": n + s.len else: none
+mk(t uint) Leaf: Leaf{n=t}
+read(k uint) ?uint uses alloc io: mk(k).peek(f"v={k}")?
+main() uses alloc io:
+ _ = read(1) ?? 0
+ _ = read(2) ?? 0
+"""
+        return GeneratedCase(seed, "fstr_view", "fv_accept_opt_temp_recv", code, "drops", {"tags": [1, 2]}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "fv_accept_chained_temp_recv_fallible":
+        code = f"""struct Obj: tag uint
+Obj.close() uses io {{ print_u(tag) }}
+Obj.take(s str, ok bool) uint!bad {{ if !ok: fail bad; tag + s.len }}
+mk(t uint) Obj: Obj{{tag=t}}
+run(ok bool) uint!bad uses alloc io: mk(1).take(f"chained_long_string_{{{nval}}}", ok)?
+main() uses alloc io:
+ _ = run(true) !bad: 0
+ _ = run(false) !bad: 0
+"""
+        return GeneratedCase(seed, "fstr_view", "fv_accept_chained_fallible", code, "drops", {"tags": [1, 1]}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "fv_accept_multi_fstr_fallible_mid":
+        mode = rng.choice(["free_pair", "method_pair"])
+        if mode == "free_pair":
+            la = len(f"alpha_long_buf={nval}")
+            lb = len(f"beta_long_buf={nval + 1}")
+            code = f"""pair(a str, b str, k uint) uint: a.len + b.len + k
+gate(ok bool) uint!bad {{ if !ok: fail bad; 1 }}
+run(ok bool) uint!bad uses alloc: pair(f"alpha_long_buf={{{nval}}}", f"beta_long_buf={{{nval + 1}}}", gate(ok)?)
+main() uses alloc io:
+ x = run(true) !bad: 0
+ y = run(false) !bad: 0
+ print_u(x * 10 + y)
+"""
+            return GeneratedCase(seed, "fstr_view", "fv_accept_multi_free", code, "value", {"want": (la + lb + 1) * 10}, expect_accept=True, check_c11=True, check_leaks=True)
+        code = f"""struct Leaf: n uint
+Leaf.close() uses io {{ print_u(n) }}
+Leaf.take(a str, b str, c uint) uint!bad {{ n + a.len + b.len + c }}
+mk(t uint) Leaf: Leaf{{n=t}}
+gate(ok bool) uint!bad {{ if !ok: fail bad; 1 }}
+run(ok bool) uint!bad uses alloc io:
+ mk(1).take(f"first_long_buffer_{{{nval}}}", f"second_long_buffer_{{{nval + 1}}}", gate(ok)?)?
+main() uses alloc io:
+ _ = run(true) !bad: 0
+ _ = run(false) !bad: 0
+"""
+        return GeneratedCase(seed, "fstr_view", "fv_accept_multi_method", code, "drops", {"tags": [1, 1]}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "fv_accept_named_reordered_fallible":
+        code = f"""struct Leaf: n uint
+Leaf.close() uses io {{ print_u(n) }}
+Leaf.take(a str, b str, c uint) uint!bad {{ n + a.len + b.len + c }}
+mk(t uint) Leaf: Leaf{{n=t}}
+gate(ok bool) uint!bad {{ if !ok: fail bad; 1 }}
+run(ok1 bool, ok2 bool) uint!bad uses alloc io:
+ mk(1).take(b=f"second_long_{{gate(ok1)?}}", a=f"first_long_{{{nval}}}", c=gate(ok2)?)?
+main() uses alloc io:
+ _ = run(true, true) !bad: 0
+ _ = run(true, false) !bad: 0
+ _ = run(false, true) !bad: 0
+"""
+        return GeneratedCase(seed, "fstr_view", "fv_accept_named_reordered", code, "drops", {"tags": [1, 1, 1]}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "fv_accept_nested_fstr_and_defer_fail":
+        mode = rng.choice(["nested_fallible", "defer_on_fail"])
+        if mode == "nested_fallible":
+            code = """struct Leaf: n uint
+Leaf.close() uses io { print_u(n) }
+Leaf.take(s str) uint: n + s.len
+mk(t uint) Leaf: Leaf{n=t}
+gate(ok bool) uint!bad { if !ok: fail bad; 7 }
+run(ok bool) uint!bad uses alloc io:
+ mk(1).take(f"outer_long_{mk(2).take(f"mid_long_{gate(ok)?}")}")
+main() uses alloc io:
+ _ = run(true) !bad: 0
+ _ = run(false) !bad: 0
+"""
+            return GeneratedCase(seed, "fstr_view", "fv_accept_nested_fallible", code, "drops", {"tags": [1, 2, 1, 2]}, expect_accept=True, check_c11=True, check_leaks=True)
+        s_len = len(f"defer_on_fail_long_{nval}")
+        code = f"""struct Obj: tag uint
+Obj.take(s str) uses io: print_u(tag + s.len)
+gate(ok bool) uint!bad {{ if !ok: fail bad; 1 }}
+run(ok bool) uint!bad uses alloc io:
+ o = Obj{{tag=10}}
+ defer o.take(f"defer_on_fail_long_{{{nval}}}")
+ gate(ok)?
+main() uses alloc io:
+ _ = run(false) !bad: 0
+"""
+        return GeneratedCase(seed, "fstr_view", "fv_accept_defer_on_fail", code, "value", {"want": 10 + s_len}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    if variant == "fv_accept_static_plus_fstr_and_local_ctor":
+        mode = rng.choice(["static_plus_fstr", "local_ctor", "cross_mod"])
+        if mode == "static_plus_fstr":
+            code = f"""struct Label: text str, n uint
+Label.close() uses io {{ print_u(n) }}
+Label.put(key str, value str) uint {{ text = key; value.len }}
+main() uses alloc io:
+ _ = Label{{text="", n=1}}.put("ok", f"static_plus_fstr_long_{{{nval}}}")
+"""
+            return GeneratedCase(seed, "fstr_view", "fv_accept_static_plus_fstr", code, "drops", {"tags": [1]}, expect_accept=True, check_c11=True, check_leaks=True)
+        if mode == "local_ctor":
+            code = f"""struct Leaf: n uint
+Leaf.close() uses io {{ print_u(n) }}
+Leaf.take(s str) uint: n + s.len
+prepared(k uint) Leaf:
+ x = Leaf{{n=k}}
+ x.n += 2
+ x
+main() uses alloc io:
+ _ = prepared(1).take(f"local_ctor_long_{{{nval}}}")
+"""
+            return GeneratedCase(seed, "fstr_view", "fv_accept_local_ctor", code, "drops", {"tags": [3]}, expect_accept=True, check_c11=True, check_leaks=True)
+        s_len = len(f"cross_mod_long_{nval}")
+        helper = """struct Holder: n uint
+Holder.take(s str) uint: n + s.len
+"""
+        code = f"""import helper
+main() uses alloc io:
+ h = helper.Holder{{n=10}}
+ print_u(h.take(f"cross_mod_long_{{{nval}}}"))
+"""
+        return GeneratedCase(seed, "fstr_view", "fv_accept_cross_mod", code, "value", {"want": 10 + s_len}, extra_files={"helper.qq": helper}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    # --- Must REJECT (10 templates) ---
+    if variant == "fv_reject_return_id_dangling":
+        mode = rng.choice(["ret_id", "bind_id", "opt_id"])
+        if mode == "ret_id":
+            code = f"""import std/str
+id(s str) str: s
+mk(n uint) str uses alloc: id(f"AAAA{{n}}")
+main() uses alloc io:
+ s = mk(1234567890123456789)
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        elif mode == "bind_id":
+            code = f"""import std/str
+id(s str) str: s
+main() uses alloc io:
+ s = id(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+echo(s str) ?str: s
+main() uses alloc io:
+ o = echo(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ if s = o: print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "fstr_view", f"fv_reject_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "fv_reject_method_echo_hold":
+        mode = rng.choice(["plain", "opt", "fallible"])
+        if mode == "plain":
+            code = f"""import std/str
+struct Obj: tag uint
+Obj.echo(s str) str: s
+main() uses alloc io:
+ o = Obj{{tag=1}}
+ s = o.echo(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        elif mode == "opt":
+            code = f"""import std/str
+struct Obj: tag uint
+Obj.echo(s str) ?str: s
+main() uses alloc io:
+ o = Obj{{tag=1}}
+ o2 = o.echo(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ if s = o2: print_u(s[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+struct Obj: tag uint
+Obj.echo(s str, ok bool) str!bad {{ if !ok: fail bad; s }}
+main() uses alloc io:
+ o = Obj{{tag=1}}
+ s = o.echo(f"AAAA{{1234567890123456789}}", true) !bad: ""
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(s[0] as uint)
+"""
+        return GeneratedCase(seed, "fstr_view", f"fv_reject_echo_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "fv_reject_struct_field_or_out_param":
+        mode = rng.choice(["field_assign", "out_param", "out_str"])
+        if mode == "field_assign":
+            code = f"""import std/str
+struct St: s str
+main() uses alloc io:
+ st = St{{s=""}}
+ st.s = f"AAAA{{1234567890123456789}}"
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(st.s[0] as uint)
+"""
+        elif mode == "out_param":
+            code = f"""import std/str
+struct St: s str
+save(st *St, v str): st.s = v
+main() uses alloc io:
+ st = St{{s=""}}
+ save(&st, f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(st.s[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+store(dst *str, v str): *dst = v
+main() uses alloc io:
+ saved = ""
+ store(&saved, f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(saved[0] as uint)
+"""
+        return GeneratedCase(seed, "fstr_view", f"fv_reject_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "fv_reject_method_self_retain":
+        mode = rng.choice(["field", "vec", "slice", "opt", "const_bytes", "with_self", "defer_self", "recursive", "before_fail"])
+        if mode == "field":
+            code = f"""import std/str
+struct Obj: a str, b str
+Obj.put(x str, y str) {{ a = x; b = y }}
+main() uses alloc io:
+ o = Obj{{a="", b=""}}
+ o.put("ok", f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(o.b[0] as uint)
+"""
+        elif mode == "vec":
+            code = f"""import std/str
+import std/vec
+struct Holder: items vec.Vec<str>
+Holder.put(s str) uses alloc: items.push(s)
+main() uses alloc io:
+ use h = Holder{{items=vec.new<str>()}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(h.items[0][0] as uint)
+"""
+        elif mode == "slice":
+            code = f"""import std/str
+struct Holder: items []str
+Holder.put(s str): items[0] = s
+main() uses alloc io:
+ arr str[1] = [""]
+ h = Holder{{items=arr[..]}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(arr[0][0] as uint)
+"""
+        elif mode == "opt":
+            code = f"""import std/str
+struct Holder: saved ?str
+Holder.put(s str): saved = s
+main() uses alloc io:
+ h = Holder{{saved=none}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ if v = h.saved: print_u(v[0] as uint)
+"""
+        elif mode == "const_bytes":
+            code = f"""import std/str
+struct Holder: saved const []byte
+Holder.put(s str): saved = s
+main() uses alloc io:
+ h = Holder{{saved=""}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(h.saved[0] as uint)
+"""
+        elif mode == "with_self":
+            code = f"""import std/str
+struct Obj: saved str
+Obj.put(s str):
+ with self
+ saved = s
+main() uses alloc io:
+ o = Obj{{saved=""}}
+ o.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(o.saved[0] as uint)
+"""
+        elif mode == "defer_self":
+            code = f"""import std/str
+struct Obj: saved str
+Obj.put(s str):
+ defer {{ self.saved = s }}
+ _ = s.len
+main() uses alloc io:
+ o = Obj{{saved=""}}
+ o.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(o.saved[0] as uint)
+"""
+        elif mode == "recursive":
+            code = f"""import std/str
+struct Obj: saved str
+Obj.put(s str, d uint):
+ if d == 0 {{ self.saved = s; return }}
+ self.put(s, d - 1)
+main() uses alloc io:
+ o = Obj{{saved=""}}
+ o.put(f"AAAA{{1234567890123456789}}", 2)
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(o.saved[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+struct Obj: saved str
+Obj.put(s str, ok bool) uint!bad {{ saved = s; if !ok: fail bad; s.len }}
+main() uses alloc io:
+ o = Obj{{saved=""}}
+ _ = o.put(f"AAAA{{1234567890123456789}}", false) !bad: 0
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(o.saved[0] as uint)
+"""
+        return GeneratedCase(seed, "fstr_view", f"fv_reject_self_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "fv_reject_indirect_ptr_or_global_retain":
+        mode = rng.choice(["ptr_field", "dst_slot", "free_global", "method_global", "cursor_global"])
+        if mode == "ptr_field":
+            code = f"""import std/str
+struct Label: text *str
+Label.put(v str): *text = v
+main() uses alloc io:
+ saved = ""
+ l = Label{{text=&saved}}
+ l.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(saved[0] as uint)
+"""
+        elif mode == "dst_slot":
+            code = f"""import std/str
+struct Slot: s str
+struct Obj: dst *Slot
+Obj.put(v str): dst.s = v
+main() uses alloc io:
+ sl = Slot{{s=""}}
+ o = Obj{{dst=&sl}}
+ o.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(sl.s[0] as uint)
+"""
+        elif mode == "free_global":
+            code = f"""import std/str
+mut saved = ""
+save(s str)!bad uses mem {{ s.len > 0 else bad; saved = s }}
+main() uses alloc mem io:
+ save(f"AAAA{{1234567890123456789}}") !bad: return
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(saved[0] as uint)
+"""
+        elif mode == "method_global":
+            code = f"""import std/str
+mut saved = ""
+struct Obj: n uint
+Obj.put(v str) uses mem: saved = v
+main() uses alloc mem io:
+ o = Obj{{n=0}}
+ o.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(saved[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+struct Cur: s str
+mut saved = ""
+Cur.leak() uses mem: saved = s
+run(s str) ?uint uses mem:
+ c = Cur{{s=s}}
+ c.leak()
+ s.len
+main() uses alloc mem io:
+ _ = run(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(saved[0] as uint)
+"""
+        return GeneratedCase(seed, "fstr_view", f"fv_reject_indirect_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "fv_reject_closure_iface_fnptr_retain":
+        mode = rng.choice(["closure_field", "iface_field", "fnptr_field", "local_closure", "direct_iface", "direct_closure"])
+        if mode == "closure_field":
+            code = f"""import std/str
+struct Holder: cb Fn(str) void
+Holder.put(s str): cb(s)
+main() uses alloc io:
+ saved = ""
+ h = Holder{{cb=|x str| {{ saved = x }}}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(saved[0] as uint)
+"""
+        elif mode == "iface_field":
+            code = f"""import std/str
+struct Sinker: saved str
+Sinker.keep(s str): saved = s
+iface Sink: keep(s str)
+struct Holder: sk Sink
+Holder.put(s str): sk.keep(s)
+main() uses alloc io:
+ sk = Sinker{{saved=""}}
+ h = Holder{{sk=&sk}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(sk.saved[0] as uint)
+"""
+        elif mode == "fnptr_field":
+            code = f"""import std/str
+struct Sinker: saved str
+keep(sk *Sinker, s str): sk.saved = s
+struct Holder: sk *Sinker, cb fn(*Sinker, str)
+Holder.put(s str): cb(sk, s)
+main() uses alloc io:
+ sk = Sinker{{saved=""}}
+ h = Holder{{sk=&sk, cb=keep}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(sk.saved[0] as uint)
+"""
+        elif mode == "local_closure":
+            code = f"""import std/str
+struct Holder: saved str
+Holder.put(s str):
+ c Fn() void = || {{ self.saved = s }}
+ c()
+main() uses alloc io:
+ h = Holder{{saved=""}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(h.saved[0] as uint)
+"""
+        elif mode == "direct_iface":
+            code = f"""import std/str
+struct Sinker: saved str
+Sinker.keep(s str): saved = s
+iface Sink: keep(s str)
+main() uses alloc io:
+ sk = Sinker{{saved=""}}
+ i Sink = &sk
+ i.keep(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(sk.saved[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+main() uses alloc io:
+ saved = ""
+ cb Fn(str) void = |s str| {{ saved = s }}
+ cb(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(saved[0] as uint)
+"""
+        return GeneratedCase(seed, "fstr_view", f"fv_reject_cb_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "fv_reject_opaque_trust_retain":
+        mode = rng.choice(["method_trust", "cursor_trust", "helper_trust"])
+        if mode == "method_trust":
+            code = """struct Buf: n uint
+Buf.write(s str): push(s)
+Buf.push(s str): trust { n = s.len }
+main() uses alloc io:
+ b = Buf{n=0}
+ b.write(f"AAAA{1234}")
+ print_u(b.n)
+"""
+        elif mode == "cursor_trust":
+            code = """struct Cursor: src str
+Cursor.size() uint: trust { src.len }
+read(s str) ?uint { c = Cursor{src=s}; c.size() }
+main() uses alloc io:
+ print_u(read(f"AAAA{1234}") ?? 0)
+"""
+        else:
+            code = f"""import std/str
+mut saved = ""
+stash(s str) uses mem: trust {{ saved = s }}
+mid(s str) uint uses mem {{ stash(s); s.len }}
+main() uses alloc mem io:
+ _ = mid(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(saved[0] as uint)
+"""
+        return GeneratedCase(seed, "fstr_view", f"fv_reject_opaque_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "fv_reject_generic_and_fake_buf_retain":
+        mode = rng.choice(["generic_box", "generic_helper", "fake_buf_push"])
+        if mode == "generic_box":
+            code = f"""import std/str
+struct Box<T>: v T
+Box<T>.put(x T): self.v = x
+main() uses alloc io:
+ b = Box<str>{{v=""}}
+ b.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(b.v[0] as uint)
+"""
+        elif mode == "generic_helper":
+            code = f"""import std/str
+struct Holder: saved str
+put_gen<T>(dst *T, v T): *dst = v
+Holder.put(s str): put_gen(&self.saved, s)
+main() uses alloc io:
+ h = Holder{{saved=""}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(h.saved[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+struct FakeBuf: saved str
+FakeBuf.push(s str): saved = s
+struct Obj: fb FakeBuf
+Obj.put(s str): fb.push(s)
+main() uses alloc io:
+ o = Obj{{fb=FakeBuf{{saved=""}}}}
+ o.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(o.fb.saved[0] as uint)
+"""
+        return GeneratedCase(seed, "fstr_view", f"fv_reject_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "fv_reject_cross_module_retain_or_trust":
+        mode = rng.choice(["retain", "trust"])
+        if mode == "retain":
+            helper = """struct Holder: saved str
+Holder.put(s str): saved = s
+"""
+            code = f"""import std/str
+import helper
+main() uses alloc io:
+ h = helper.Holder{{saved=""}}
+ h.put(f"AAAA{{1234567890123456789}}")
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(h.saved[0] as uint)
+"""
+        else:
+            helper = """struct Holder: n uint
+Holder.put(s str): trust { n = s.len }
+"""
+            code = """import helper
+main() uses alloc io:
+ h = helper.Holder{n=0}
+ h.put(f"AAAA{1234567890123456789}")
+ print_u(h.n)
+"""
+        return GeneratedCase(seed, "fstr_view", f"fv_reject_mod_{mode}", code, "heap", {"want": 65, "poison": 90}, extra_files={"helper.qq": helper}, expect_accept=False)
+
+    # fv_reject_unplanned_temp_recv_and_interp_mut
+    mode = rng.choice(["unplanned_recv", "interp_vec_grow", "if_fstr_arg"])
+    if mode == "unplanned_recv":
+        code = """struct Label: text str, n uint
+Label.close() uses io { print_u(n) }
+Label.put(key str, value str) uint { text = key; value.len }
+run(k str) uint uses alloc io: Label{text="", n=1}.put(k, f"v={42}")
+main() uses alloc io: _ = run("ok")
+"""
+        return GeneratedCase(seed, "fstr_view", "fv_reject_unplanned_recv", code, "drops", {"tags": [1]}, expect_accept=False)
+    if mode == "interp_vec_grow":
+        code = """import std/vec
+struct Obj: v vec.Vec<uint>
+Obj.grow() uint uses alloc { v.reserve(65536); v.len }
+Obj.take(s str) uint: v[0] + s.len
+main() uses alloc io:
+ use o = Obj{v=vec.new<uint>()}
+ o.v.push(65)
+ print_u(o.take(f"v={o.grow()}"))
+"""
+        return GeneratedCase(seed, "fstr_view", "fv_reject_interp_grow", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+    code = """struct Obj: n uint
+Obj.take(s str) uint: n + s.len
+main() uses alloc io:
+ o = Obj{n=1}
+ print_u(o.take(if true: f"v={1}" else: "ok"))
+"""
+    return GeneratedCase(seed, "fstr_view", "fv_reject_if_fstr_arg", code, "const", {"want": 41}, expect_accept=False)
+
+
+def _gen_cursor_proj(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
+    variants = [
+        # Must ACCEPT (4 templates)
+        "cur_accept_const_cursor_copy",
+        "cur_accept_const_scratch_local_mut",
+        "cur_accept_const_slice_cursor_copy",
+        "cur_accept_scalar_sibling_mut",
+        # Must REJECT (10 templates)
+        "cur_reject_str_copy_uaf",
+        "cur_reject_str_field_or_method_copy_uaf",
+        "cur_reject_const_slice_copy_uaf",
+        "cur_reject_branch_copy_uaf",
+        "cur_reject_loop_copy_uaf",
+        "cur_reject_deref_or_container_copy_uaf",
+        "cur_reject_cross_module_clone_uaf",
+        "cur_reject_const_alias_or_indirect_mut",
+        "cur_reject_const_copy_inner_mut",
+        "cur_reject_const_ptr_direct_closure_mut",
+    ]
+    variant = _pick_variant(variants, slot, 13)
+    spray_n = rng.choice([16, 32])
+    reserve_n = rng.choice([32768, 65536])
+
+    if variant == "cur_accept_const_cursor_copy":
+        mode = rng.choice(["struct_copy", "deref_self"])
+        pos0 = rng.choice([1, 2, 3])
+        if mode == "struct_copy":
+            copy_line = "c = Cursor{src=self.src, pos=self.pos}"
+        else:
+            copy_line = "c = *self"
+        code = f"""struct Cursor: src str, pos uint
+Cursor.next() uint:
+ {copy_line}
+ c.pos++
+ c.pos
+check(p const *Cursor) uint: p.next()
+main() uses io:
+ c = Cursor{{src="abcdef", pos={pos0}}}
+ print_u(check(&c) * 10 + c.pos)
+"""
+        return GeneratedCase(seed, "cursor_proj", f"cur_accept_const_{mode}", code, "value", {"want": (pos0 + 1) * 10 + pos0}, expect_accept=True, check_c11=True)
+
+    if variant == "cur_accept_const_scratch_local_mut":
+        op, delta = rng.choice([
+            ("c.pos = c.pos + 1", 1),
+            ("c.pos += 2", 2),
+            ("c.pos++", 1),
+            ("c.pair[0]++", 0),
+        ])
+        code = f"""struct Cursor: src str, pos uint
+struct Scratch: src str, pos uint, counter *uint, pair uint[2]
+Cursor.next() uint:
+ n = 1
+ c = Scratch{{src=self.src, pos=self.pos, counter=&n, pair=[1, 2]}}
+ {op}
+ c.pos + c.pair[0]
+check(p const *Cursor) uint: p.next()
+main() uses io:
+ c = Cursor{{src="abcd", pos=3}}
+ print_u(check(&c) * 10 + c.pos)
+"""
+        want = (3 + delta + (2 if "pair" in op else 1)) * 10 + 3
+        return GeneratedCase(seed, "cursor_proj", "cur_accept_const_scratch", code, "value", {"want": want}, expect_accept=True, check_c11=True)
+
+    if variant == "cur_accept_const_slice_cursor_copy":
+        code = """struct Cur: xs const []uint, pos uint
+Cur.next() uint:
+ c = Cur{xs=self.xs, pos=self.pos}
+ c.pos += 1
+ c.xs[c.pos]
+check(p const *Cur) uint: p.next()
+main() uses io:
+ a = [10, 20, 30]
+ c = Cur{xs=a, pos=0}
+ print_u(check(&c) * 10 + c.pos)
+"""
+        return GeneratedCase(seed, "cursor_proj", "cur_accept_cslice_copy", code, "value", {"want": 200}, expect_accept=True, check_c11=True)
+
+    if variant == "cur_accept_scalar_sibling_mut":
+        a0, b0 = rng.choice([(10, 99), (25, 75), (42, 58)])
+        code = f"""struct State: a uint, b uint
+main() uses io:
+ st = State{{a={a0}, b=1}}
+ idx = st.a
+ st.b = {b0}
+ print_u(idx + st.b)
+"""
+        return GeneratedCase(seed, "cursor_proj", "cur_accept_sibling", code, "value", {"want": a0 + b0}, expect_accept=True, check_c11=True)
+
+    # --- Must REJECT (10 templates) ---
+    if variant == "cur_reject_str_copy_uaf":
+        mode = rng.choice(["reserve", "close"])
+        if mode == "reserve":
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ c2 = c
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(c2.s[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+main() uses alloc io:
+ b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ c2 = c
+ b.close()
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(c2.s[0] as uint)
+"""
+        return GeneratedCase(seed, "cursor_proj", f"cur_reject_str_copy_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cur_reject_str_field_or_method_copy_uaf":
+        mode = rng.choice(["field_copy", "method_clone", "fn_id"])
+        if mode == "field_copy":
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ c2 = Cursor{{s=c.s, pos=1}}
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(c2.s[0] as uint)
+"""
+        elif mode == "method_clone":
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+Cursor.clone_cur() Cursor: Cursor{{s=self.s, pos=self.pos}}
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ c2 = c.clone_cur()
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(c2.s[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+id_cur(c Cursor) Cursor: c
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ c2 = id_cur(c)
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(c2.s[0] as uint)
+"""
+        return GeneratedCase(seed, "cursor_proj", f"cur_reject_{mode}_uaf", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cur_reject_const_slice_copy_uaf":
+        mode = rng.choice(["direct_copy", "reslice_copy"])
+        if mode == "direct_copy":
+            code = f"""import std/vec
+struct SliceCur: xs const []uint, i uint
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ c = SliceCur{{xs=v.as_slice(), i=0}}
+ c2 = c
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(c2.xs[0])
+"""
+        else:
+            code = f"""import std/vec
+struct SliceCur: xs const []uint, i uint
+main() uses alloc io:
+ use v = vec.new<uint>()
+ for _..{spray_n}: v.push(65)
+ c = SliceCur{{xs=v.as_slice(), i=0}}
+ c2 = SliceCur{{xs=c.xs[1..], i=1}}
+ v.reserve({reserve_n})
+ use spray = vec.new<uint>()
+ for _..{spray_n}: spray.push(90)
+ _ = spray.len
+ print_u(c2.xs[0])
+"""
+        return GeneratedCase(seed, "cursor_proj", f"cur_reject_cslice_{mode}", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cur_reject_branch_copy_uaf":
+        mode = rng.choice(["if_branch", "match_branch", "opt_wrap"])
+        if mode == "if_branch":
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+run(cond bool) byte uses alloc:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ c2 = Cursor{{s="X", pos=0}}
+ if cond: c2 = c
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ c2.s[0]
+main() uses alloc io: print_u(run(true) as uint)
+"""
+        elif mode == "match_branch":
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+run(k uint) byte uses alloc:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ c2 = match k:
+  1: c
+  _: Cursor{{s="X", pos=0}}
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ c2.s[0]
+main() uses alloc io: print_u(run(1) as uint)
+"""
+        else:
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ o ?Cursor = c
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ if c2 = o: print_u(c2.s[0] as uint)
+"""
+        return GeneratedCase(seed, "cursor_proj", f"cur_reject_{mode}_uaf", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cur_reject_loop_copy_uaf":
+        code = f"""import std/str
+struct Cursor: s str, pos uint
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ c2 = Cursor{{s="X", pos=0}}
+ for _..2:
+  c2 = c
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(c2.s[0] as uint)
+"""
+        return GeneratedCase(seed, "cursor_proj", "cur_reject_loop_copy_uaf", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cur_reject_deref_or_container_copy_uaf":
+        mode = rng.choice(["deref", "array", "vec", "closure"])
+        if mode == "deref":
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ p = &c
+ c2 = *p
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(c2.s[0] as uint)
+"""
+        elif mode == "array":
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ arr = [c]
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(arr[0].s[0] as uint)
+"""
+        elif mode == "vec":
+            code = f"""import std/str
+import std/vec
+struct Cursor: s str, pos uint
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ use v = vec.new<Cursor>()
+ c = Cursor{{s=b.as_str(), pos=0}}
+ v.push(c)
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(v[0].s[0] as uint)
+"""
+        else:
+            code = f"""import std/str
+struct Cursor: s str, pos uint
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = Cursor{{s=b.as_str(), pos=0}}
+ c2 = c
+ cb Fn() byte = || c2.s[0]
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(cb() as uint)
+"""
+        return GeneratedCase(seed, "cursor_proj", f"cur_reject_{mode}_copy_uaf", code, "heap", {"want": 65, "poison": 90}, expect_accept=False)
+
+    if variant == "cur_reject_cross_module_clone_uaf":
+        helper = """struct Cursor: s str, pos uint
+clone_cur(c Cursor) Cursor: Cursor{s=c.s, pos=c.pos}
+"""
+        code = f"""import std/str
+import helper
+main() uses alloc io:
+ use b = str.repeat("AAAA", {spray_n})
+ c = helper.Cursor{{s=b.as_str(), pos=0}}
+ c2 = helper.clone_cur(c)
+ b.reserve({reserve_n})
+ use spray = str.repeat("ZZZZ", {spray_n})
+ _ = spray.len
+ print_u(c2.s[0] as uint)
+"""
+        return GeneratedCase(seed, "cursor_proj", "cur_reject_mod_clone_uaf", code, "heap", {"want": 65, "poison": 90}, extra_files={"helper.qq": helper}, expect_accept=False)
+
+    if variant == "cur_reject_const_alias_or_indirect_mut":
+        mode = rng.choice(["alias_self", "scratch_self_ptr", "with_self", "closure_self"])
+        if mode == "alias_self":
+            code = """struct Cursor: src str, pos uint
+Cursor.next() uint { c = self; c.pos++; c.pos }
+check(p const *Cursor) uint: p.next()
+main() uses io { c = Cursor{src="abcd", pos=41}; _ = check(&c); print_u(c.pos) }
+"""
+        elif mode == "scratch_self_ptr":
+            code = """struct Cursor: src str, pos uint
+struct Scratch: p *Cursor
+Cursor.next() uint { c = Scratch{p=self}; c.p.pos++; c.p.pos }
+check(p const *Cursor) uint: p.next()
+main() uses io { c = Cursor{src="abcd", pos=41}; _ = check(&c); print_u(c.pos) }
+"""
+        elif mode == "with_self":
+            code = """struct Cursor: src str, pos uint
+Cursor.next() uint:
+ with self
+ pos += 1
+ pos
+check(p const *Cursor) uint: p.next()
+main() uses io { c = Cursor{src="abcd", pos=41}; _ = check(&c); print_u(c.pos) }
+"""
+        else:
+            code = """struct Cursor: src str, pos uint
+Cursor.next() uint:
+ cb Fn() void = || { self.pos += 1 }
+ cb()
+ self.pos
+check(p const *Cursor) uint: p.next()
+main() uses io { c = Cursor{src="abcd", pos=41}; _ = check(&c); print_u(c.pos) }
+"""
+        return GeneratedCase(seed, "cursor_proj", f"cur_reject_const_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "cur_reject_const_copy_inner_mut":
+        mode = rng.choice(["slice", "deref_ptr", "method_chain", "iface", "tuple_ptr", "opt_ptr", "enum_ptr", "const_slice_elem"])
+        if mode == "slice":
+            code = """struct Cur: data []uint, pos uint
+Cur.next() uint { c = Cur{data=self.data, pos=self.pos}; c.data[0] = 99; c.pos }
+check(p const *Cur) uint: p.next()
+main() uses io { a = [41, 2]; c = Cur{data=a[..], pos=1}; _ = check(&c); print_u(a[0]) }
+"""
+        elif mode == "deref_ptr":
+            code = """struct Cur: p *uint, pos uint
+Cur.next() uint { c = *self; *(c.p) = 99; c.pos }
+check(p const *Cur) uint: p.next()
+main() uses io { x = 41; c = Cur{p=&x, pos=0}; _ = check(&c); print_u(x) }
+"""
+        elif mode == "method_chain":
+            code = """struct Inner: n uint
+Inner.inc(): n += 1
+struct Cur: inn *Inner, pos uint
+Cur.next() uint { c = Cur{inn=self.inn, pos=self.pos}; c.inn.inc(); c.pos }
+check(p const *Cur) uint: p.next()
+main() uses io { inn = Inner{n=41}; c = Cur{inn=&inn, pos=0}; _ = check(&c); print_u(inn.n) }
+"""
+        elif mode == "iface":
+            code = """struct Inner: n uint
+Inner.inc(): n += 1
+iface Inc: inc()
+struct Cur: inc Inc, pos uint
+Cur.next() uint { c = Cur{inc=self.inc, pos=self.pos}; c.inc.inc(); c.pos }
+check(p const *Cur) uint: p.next()
+main() uses io { inn = Inner{n=41}; c = Cur{inc=&inn, pos=0}; _ = check(&c); print_u(inn.n) }
+"""
+        elif mode == "tuple_ptr":
+            code = """struct Cur: t (*uint, uint), pos uint
+Cur.next() uint { c = Cur{t=self.t, pos=self.pos}; *(c.t.0) = 99; c.pos }
+check(p const *Cur) uint: p.next()
+main() uses io { x = 41; c = Cur{t=(&x, 1), pos=0}; _ = check(&c); print_u(x) }
+"""
+        elif mode == "opt_ptr":
+            code = """struct Cur: p ?*uint, pos uint
+Cur.next() uint { c = Cur{p=self.p, pos=self.pos}; if q = c.p: *q = 99; c.pos }
+check(p const *Cur) uint: p.next()
+main() uses io { x = 41; c = Cur{p=&x, pos=0}; _ = check(&c); print_u(x) }
+"""
+        elif mode == "enum_ptr":
+            code = """enum Ref: P(*uint)
+struct Cur: r Ref, pos uint
+Cur.next() uint:
+ c = Cur{r=self.r, pos=self.pos}
+ match c.r:
+  P(q): *q = 99
+ c.pos
+check(p const *Cur) uint: p.next()
+main() uses io { x = 41; c = Cur{r=Ref.P(&x), pos=0}; _ = check(&c); print_u(x) }
+"""
+        else:
+            code = """struct Cur: xs const []uint, pos uint
+Cur.next() uint { c = Cur{xs=self.xs, pos=self.pos}; c.xs[0] = 99; c.pos }
+check(p const *Cur) uint: p.next()
+main() uses io { a = [41, 2]; c = Cur{xs=a, pos=0}; _ = check(&c); print_u(a[0]) }
+"""
+        return GeneratedCase(seed, "cursor_proj", f"cur_reject_copy_inner_{mode}", code, "const", {"want": 41}, expect_accept=False)
+
+    # cur_reject_const_ptr_direct_closure_mut (direct Fn call on const *Cur)
+    code = """struct Cur: cb Fn() void, pos uint
+check(p const *Cur): p.cb()
+main() uses io:
+ x = 41
+ c = Cur{cb=|| { x = 99 }, pos=0}
+ check(&c)
+ print_u(x)
+"""
+    return GeneratedCase(seed, "cursor_proj", "cur_reject_const_ptr_fn_call", code, "const", {"want": 41}, expect_accept=False)
+
+
 GENERATORS: dict[str, Callable[[random.Random, int, int, str], GeneratedCase]] = {
     "indirect": _gen_indirect,
     "closure": _gen_closure,
@@ -3013,12 +5702,23 @@ GENERATORS: dict[str, Callable[[random.Random, int, int, str], GeneratedCase]] =
     "generics": _gen_generics,
     "iface": _gen_iface,
     "multimod": _gen_multimod,
+    "slice_const": _gen_slice_const,
+    "twophase": _gen_twophase,
+    "fstr_view": _gen_fstr_view,
+    "cursor_proj": _gen_cursor_proj,
 }
 
 
 def generate_case(seed: int, category: Optional[str] = None, wave: str = "all") -> GeneratedCase:
     rng = random.Random(seed * 2654435761 + 0x9E3779B9)
-    active = WAVE1_CATEGORIES if wave == "1" else CATEGORIES
+    if wave == "1":
+        active = WAVE1_CATEGORIES
+    elif wave == "2":
+        active = WAVE2_CATEGORIES
+    elif wave == "3":
+        active = WAVE3_CATEGORIES
+    else:
+        active = CATEGORIES
     if category and category != "all":
         cat = category
         slot = seed
@@ -3114,6 +5814,32 @@ def verify_runtime_output(case: GeneratedCase, backend: str, rc: Optional[int], 
                 f"[{backend}] DATA RACE: expected deterministic sum {exp['want']}, observed {val}",
                 f"stdout={out}", case.code,
             )
+    elif inv == "value":
+        if val != exp["want"]:
+            return Finding(
+                case.seed, case.category, case.template, f"WRONG_VALUE_{backend.upper()}", "P0_SOUNDNESS",
+                f"[{backend}] wrong runtime value: expected {exp['want']}, observed {val}",
+                f"stdout={out}", case.code,
+            )
+    return None
+
+
+def _run_leak_check(case: GeneratedCase, backend: str, bin_path: str, env: dict[str, str], timeout: float, cwd: str, full_code: str) -> Optional[Finding]:
+    l_rc, l_out, l_err, l_to = _run_cmd(["leaks", "--atExit", "--", bin_path], env, timeout, cwd)
+    if l_to:
+        return Finding(
+            case.seed, case.category, case.template, f"LEAK_CHECK_HANG_{backend.upper()}", "P0_HANG",
+            f"[{backend}] `leaks --atExit` timed out after {timeout}s", "", full_code,
+        )
+    if l_rc != 0:
+        combined = l_out + "\n" + l_err
+        leak_lines = [ln.strip() for ln in combined.splitlines() if "ROOT LEAK" in ln or "leaks for" in ln]
+        if leak_lines:
+            return Finding(
+                case.seed, case.category, case.template, f"SOUNDNESS_HEAP_LEAK_{backend.upper()}", "P0_SOUNDNESS",
+                f"[{backend}] heap leak detected: {leak_lines[0][:120]}",
+                "\n".join(leak_lines[:6]), full_code,
+            )
     return None
 
 
@@ -3135,6 +5861,8 @@ def evaluate_seed(
     env: dict[str, str],
     timeout: float,
     run_interp: bool,
+    run_c11: bool = True,
+    run_leaks: bool = True,
 ) -> SeedOutcome:
     sub = os.path.join(work_dir, f"seed_{case.seed:04d}_{case.category}_{case.template}")
     os.makedirs(sub, exist_ok=True)
@@ -3192,6 +5920,14 @@ def evaluate_seed(
             f"S0:\n{s0_err[:400]}\nSH:\n{sh_err[:400]}", full_code,
         ))
 
+    # Precision check for explicit Must-ACCEPT templates
+    if case.expect_accept is True and (s0_rc != 0 or sh_rc != 0):
+        outcome.findings.append(Finding(
+            case.seed, case.category, case.template, "FALSE_POSITIVE_REJECT", "P1_PARITY",
+            f"expected ACCEPT, got S0={'PASS' if s0_rc == 0 else ','.join(s0_codes) or _fmt_rc(s0_rc)} SH={'PASS' if sh_rc == 0 else ','.join(sh_codes) or _fmt_rc(sh_rc)}",
+            f"S0:\n{s0_err[:400]}\nSH:\n{sh_err[:400]}", full_code,
+        ))
+
     # Compile and run whenever at least one compiler accepts (exposes one-sided soundness escapes too!)
     if s0_rc == 0 or sh_rc == 0:
         if s0_rc == 0 and sh_rc == 0:
@@ -3222,15 +5958,61 @@ def evaluate_seed(
         else:
             outcome.ran_a64 = True
             r_rc, r_out, r_err, r_to = _run_cmd([out_bin], env, timeout, sub)
-            try:
-                os.unlink(out_bin)
-            except OSError:
-                pass
             a64_stdout = r_out.strip()
             fnd = verify_runtime_output(case, runner_lbl, r_rc, r_out, r_err, r_to)
             if fnd:
                 fnd.code = full_code
                 outcome.findings.append(fnd)
+            elif run_leaks and case.check_leaks and HAS_MACOS_LEAKS and s0_rc == 0 and sh_rc == 0 and r_rc == 0:
+                outcome.ran_leaks = True
+                lfnd = _run_leak_check(case, runner_lbl, out_bin, env, timeout, sub, full_code)
+                if lfnd:
+                    outcome.findings.append(lfnd)
+            try:
+                os.unlink(out_bin)
+            except OSError:
+                pass
+
+        # C11 (-t native) differential & leak verification when requested
+        if run_c11 and case.check_c11 and s0_rc == 0 and sh_rc == 0:
+            out_c11 = os.path.join(sub, "prog_c11")
+            cb_rc, cb_out, cb_err, cb_to = _run_cmd([stage0_bin, "build", "-t", "native", "-O0", "-o", out_c11, src], env, timeout, ROOT)
+            if cb_to:
+                outcome.findings.append(Finding(
+                    case.seed, case.category, case.template, "BUILD_HANG_C11", "P0_HANG",
+                    f"[c11] build timed out after {timeout}s", "", full_code,
+                ))
+            elif cb_rc != 0:
+                outcome.findings.append(Finding(
+                    case.seed, case.category, case.template, "BUILD_FAIL_C11", "P0_CRASH",
+                    f"[c11] check passed but build failed ({_fmt_rc(cb_rc or 0)})",
+                    f"{cb_out[:200]}\n{cb_err[:400]}", full_code,
+                ))
+            else:
+                outcome.ran_c11 = True
+                cr_rc, cr_out, cr_err, cr_to = _run_cmd([out_c11], env, timeout, sub)
+                fnd_c = verify_runtime_output(case, "c11", cr_rc, cr_out, cr_err, cr_to)
+                if fnd_c:
+                    fnd_c.code = full_code
+                    if not any(f.kind == fnd_c.kind for f in outcome.findings):
+                        outcome.findings.append(fnd_c)
+                else:
+                    if a64_stdout is not None and cr_rc == 0 and cr_out.strip() != a64_stdout:
+                        if not any(f.severity == "P0_SOUNDNESS" for f in outcome.findings):
+                            outcome.findings.append(Finding(
+                                case.seed, case.category, case.template, "BACKEND_DIFF_C11", "P1_PARITY",
+                                f"aarch64 vs c11 output mismatch: a64={a64_stdout!r} vs c11={cr_out.strip()!r}",
+                                "", full_code,
+                            ))
+                    if run_leaks and case.check_leaks and HAS_MACOS_LEAKS and cr_rc == 0:
+                        outcome.ran_leaks = True
+                        lfnd_c = _run_leak_check(case, "c11", out_c11, env, timeout, sub, full_code)
+                        if lfnd_c:
+                            outcome.findings.append(lfnd_c)
+                try:
+                    os.unlink(out_c11)
+                except OSError:
+                    pass
 
         if run_interp and case.single_threaded and s0_rc == 0 and sh_rc == 0:
             outcome.ran_interp = True
@@ -3249,6 +6031,15 @@ def evaluate_seed(
                         "", full_code,
                     ))
 
+        # Explicit Must-REJECT soundness guard: flag unexpected accept even if runtime didn't visibly corrupt memory
+        if case.expect_accept is False and s0_rc == 0 and sh_rc == 0:
+            if not any(f.severity in ("P0_SOUNDNESS", "P0_CRASH", "P0_HANG") for f in outcome.findings):
+                outcome.findings.append(Finding(
+                    case.seed, case.category, case.template, "SOUNDNESS_UNEXPECTED_ACCEPT", "P0_SOUNDNESS",
+                    "both compilers accepted an invalid program that must be rejected",
+                    "", full_code,
+                ))
+
     return outcome
 
 
@@ -3259,10 +6050,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--qq", default=DEFAULT_STAGE0, help=f"Stage 0 compiler binary (default {DEFAULT_STAGE0})")
     ap.add_argument("--selfhost", default=DEFAULT_SELFHOST, help=f"Selfhost compiler binary (default {DEFAULT_SELFHOST})")
     ap.add_argument("--category", choices=("all", *CATEGORIES), default="all")
-    ap.add_argument("--wave", choices=("all", "1", "2"), default="all", help="Template wave selection (default all)")
+    ap.add_argument("--wave", choices=("all", "1", "2", "3"), default="all", help="Template wave selection (default all)")
     ap.add_argument("--timeout", type=float, default=12.0, help="Per-subprocess timeout in seconds (default 12s)")
     ap.add_argument("-j", "--jobs", type=int, default=2, help="Parallel worker count (default 2)")
     ap.add_argument("--skip-interp", action="store_true", help="Skip interpreter differential execution")
+    ap.add_argument("--skip-c11", action="store_true", help="Skip C11 (-t native) differential execution on Wave 3 accepted cases")
+    ap.add_argument("--skip-leaks", action="store_true", help="Skip macOS `leaks --atExit` heap-leak verification")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print full reproducers for unique findings")
     ap.add_argument("--json-out", default=None, help="Optional JSON report path")
     return ap.parse_args(argv)
@@ -3288,7 +6081,9 @@ def main(argv: list[str]) -> int:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futs = [
                 pool.submit(
-                    evaluate_seed, c, stage0_bin, selfhost_bin, work_dir, env, args.timeout, not args.skip_interp
+                    evaluate_seed,
+                    c, stage0_bin, selfhost_bin, work_dir, env, args.timeout,
+                    not args.skip_interp, not args.skip_c11, not args.skip_leaks,
                 )
                 for c in cases
             ]
@@ -3312,12 +6107,14 @@ def main(argv: list[str]) -> int:
     parity_diffs = sum(1 for o in outcomes if any(f.severity == "P1_PARITY" for f in o.findings))
     soundness_hits = sum(1 for o in outcomes if any(f.severity == "P0_SOUNDNESS" for f in o.findings))
     ran_a64 = sum(1 for o in outcomes if o.ran_a64)
+    ran_c11 = sum(1 for o in outcomes if o.ran_c11)
     ran_interp = sum(1 for o in outcomes if o.ran_interp)
+    ran_leaks = sum(1 for o in outcomes if o.ran_leaks)
 
-    print(f"=== qq Safety-Property Oracle ({args.seeds} seeds, {elapsed:.2f}s) ===")
+    print(f"=== qq Safety-Property Oracle ({args.seeds} seeds, wave={args.wave}, {elapsed:.2f}s) ===")
     print(f"Compilers : stage0={stage0_bin}")
     print(f"            selfhost={selfhost_bin}")
-    print(f"Checked   : {len(outcomes)} total | {both_accept} both-accept ({ran_a64} aarch64, {ran_interp} interp) | {both_reject} both-reject")
+    print(f"Checked   : {len(outcomes)} total | {both_accept} both-accept ({ran_a64} aarch64, {ran_c11} c11, {ran_interp} interp, {ran_leaks} leak-checked) | {both_reject} both-reject")
     print(f"Findings  : {len(unique)} unique classes ({len(all_findings)} total hits) | {soundness_hits} soundness seeds | {parity_diffs} parity-diff seeds")
 
     if unique:

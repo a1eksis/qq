@@ -76,7 +76,7 @@ fn is_delegated_target(t: &str) -> bool {
             t,
             "elf64" | "x86_64" | "pe" | "win64" | "windows-x64" | "aarch64-linux" | "arm64-linux"
                 | "wasm" | "wasm32" | "web" | "wasm-web" | "aarch64" | "arm64" | "macho" | "fast" | "aarch64-macos"
-                | "aarch64-raw" | "raw"
+                | "aarch64-raw" | "raw" | "dylib" | "so"
                 | "riscv64-linux" | "rv64-linux" | "riscv64-raw" | "rv64-raw" | "riscv32-raw" | "rv32-raw"
         )
 }
@@ -94,7 +94,7 @@ fn has_delegated_target(args: &[String]) -> bool {
             s if s.starts_with("-t=") || s.starts_with("--target=") => {
                 if let Some((_, t)) = s.split_once('=') && is_delegated_target(t) { return true; }
             }
-            "-o" => { i += 2; continue; }
+            "-o" | "--header" => { i += 2; continue; }
             _ => {}
         }
         i += 1;
@@ -104,7 +104,7 @@ fn has_delegated_target(args: &[String]) -> bool {
 
 #[test]
 fn delegate_riscv_builds() {
-    for t in ["riscv64-linux", "rv64-linux", "riscv64-raw", "rv64-raw", "riscv32-raw", "rv32-raw"] {
+    for t in ["riscv64-linux", "rv64-linux", "riscv64-raw", "rv64-raw", "riscv32-raw", "rv32-raw", "dylib", "so"] {
         assert!(has_delegated_target(&["-t".into(), t.into()]));
         assert!(!has_delegated_target(&["--".into(), "-t".into(), t.into()]));
     }
@@ -152,7 +152,7 @@ fn print_usage() {
            qq doc [-o out.md] [files...]\n  \
            qq fmt [--pretty|--dense|--write|--check] <files...>\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
-           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
+           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11|dylib|so] [--emit-header[=out.h]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
            qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
            qq test [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k substr] [files...]\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \

@@ -57,6 +57,8 @@ emit_preamble(g *CGen, is_test bool) uses alloc mem:
 emit_types(g *CGen) uses alloc mem:
  sm = g.sm
  if sm.ifaces.len > 0: w(g, "typedef struct { void *d; const void * const *v; } qqi_fat;\n")
+ // Slice qualifiers share a C tag per element type. Clear these marks as definitions are emitted.
+ tvis = vec.zeros<byte>(sm.tys.len)
  has_cl = false
  for tid..sm.tys.len { if sm.tys[tid].kind == K_CLOSURE { has_cl = true; break } }
  if has_cl: w(g, "typedef struct { uint64_t code; uint8_t *env; } qqt_clos;\n")
@@ -65,7 +67,9 @@ emit_types(g *CGen) uses alloc mem:
   if sm.enums[eid].is_tagged { w(g, "typedef struct qqe_"); wu(g, eid); w(g, " qqe_"); wu(g, eid); w(g, ";\n") }
  for tid..sm.tys.len:
   t = sm.tys[tid]
-  if t.kind == K_SLICE && !sm.is_str_like(tid) { w(g, "typedef struct qqsl_"); wu(g, tid); w(g, " qqsl_"); wu(g, tid); w(g, ";\n") }
+  if t.kind == K_SLICE && t.a != T_U8 && tvis[t.a] == 0:
+   tvis[t.a] = 1
+   w(g, "typedef struct qqsl_"); wu(g, t.a); w(g, " qqsl_"); wu(g, t.a); w(g, ";\n")
   elif t.kind == K_ARRAY { w(g, "typedef struct qqa_"); wu(g, tid); w(g, " qqa_"); wu(g, tid); w(g, ";\n") }
   elif t.kind == K_OPT { w(g, "typedef struct qqo_"); wu(g, tid); w(g, " qqo_"); wu(g, tid); w(g, ";\n") }
  for tid..sm.tys.len:
@@ -78,11 +82,11 @@ emit_types(g *CGen) uses alloc mem:
    w(g, ");\n")
  for tid..sm.tys.len:
   t = sm.tys[tid]
-  if t.kind == K_SLICE && !sm.is_str_like(tid):
-   w(g, "struct qqsl_"); wu(g, tid); w(g, " { "); w(g, cty(g, t.a)); w(g, " *ptr; uint64_t len; };\n")
+  if t.kind == K_SLICE && tvis[t.a] != 0:
+   tvis[t.a] = 0
+   w(g, "struct qqsl_"); wu(g, t.a); w(g, " { "); w(g, cty(g, t.a)); w(g, " *ptr; uint64_t len; };\n")
  svis = vec.zeros<byte>(sm.structs.len)
  evis = vec.zeros<byte>(sm.enums.len)
- tvis = vec.zeros<byte>(sm.tys.len)
  for sid..sm.structs.len: _dfs_struct(g, sid, &svis, &evis, &tvis)
  for eid..sm.enums.len: _dfs_enum(g, eid, &svis, &evis, &tvis)
  for tid..sm.tys.len: _dfs_ty(g, tid, &svis, &evis, &tvis)

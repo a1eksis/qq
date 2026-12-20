@@ -71,7 +71,6 @@ impl Lowerer<'_> {
         else { self.lower_lvalue(recv) }
     }
     pub(super) fn lower_expr(&mut self, id: ExprId) -> Val { self.lower_expr_fallible(id, false).0 }
-
     pub(super) fn lower_expr_discard(&mut self, id: ExprId) {
         let _ = self.lower_expr_inner(id, false, true);
     }
@@ -121,8 +120,9 @@ impl Lowerer<'_> {
         };
         if self.cleanups.len() > base && let Expr::Call { args, .. } = e {
             let receiver = matches!(c.expr_res.get(&id), Some(ExprRes::MethodCall { recv, .. }) if c.drops.implicit.temps.contains_key(recv));
-            if receiver && !args.iter().any(|a| crate::check::implicit::borrowed_format(&c.program.arena, a.value).is_some()) { self.cleanups.truncate(base + 1); }
-            if receiver || args.iter().any(|a| c.ty_of(a.value) == c.types.str_ && matches!(c.program.arena.get_expr(a.value).0, Expr::FStr(_))) { self.run_cleanups_from(base, true); }
+            let views = args.iter().any(|a| c.ty_of(a.value) == c.types.str_ && matches!(c.program.arena.get_expr(a.value).0, Expr::FStr(_)));
+            if receiver && !views && !args.iter().any(|a| crate::check::implicit::borrowed_format(&c.program.arena, a.value).is_some()) { self.cleanups.truncate(base + 1); }
+            if receiver || views { self.run_cleanups_from(base, true); }
         }
         if matches!(e, Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_)) { self.cleanups.truncate(base); }
         if self.cleanups.len() > base && matches!(e, Expr::Field { .. } | Expr::Index { .. }) {

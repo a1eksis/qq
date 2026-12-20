@@ -1,0 +1,401 @@
+/// Native shared-library C-ABI export selector, C11 header emitter, and wrapper generator.
+
+import ast.*; import pool.*; import tys.*
+
+struct AbiPlan:
+ fids, sids, sl_elems Vec<uint>
+ s_names Vec<str>
+ need_str, need_bytes, need_packed, need_alignas bool
+
+AbiPlan.close() uses alloc:
+ fids.close(); sids.close(); sl_elems.close(); s_names.close()
+
+struct _PlanCtx:
+ sm *Sema
+ s_st, s_need, s_topo *Vec<byte>
+ s_names *Vec<str>
+ used_sn *map.StrMap
+ sl_seen *map.U64Map
+ fids, sids, sl_elems *Vec<uint>
+ need_str, need_bytes, need_packed, need_alignas bool
+
+path_base(p str) str:
+ if i = str.last_index_of_byte(p, '/'): p[i + 1..] else: p
+
+default_lib_out(sp *Pool, src, tgt str) str uses alloc mem:
+ stem = str.path_stem(src)
+ if stem.len == 0: stem = "qq"
+ join3(sp, "lib", stem, if tgt == "so": ".so" else: ".dylib")
+
+default_hdr_out(sp *Pool, lib_out str) str uses alloc mem:
+ base_s = if sl = str.last_index_of_byte(lib_out, '/'): sl + 1 else: 0
+ if dot = str.last_index_of_byte(lib_out[base_s..], '.'):
+  if dot > 0: return join2(sp, lib_out[..base_s + dot], ".h")
+ join2(sp, lib_out, ".h")
+
+_is_c_kw(s str) bool:
+ s in "auto","break","case","char","const","continue","default","do","double","else","enum","extern","float","for","goto","if","inline","int","long","register","restrict","return","short","signed","sizeof","static","struct","switch","typedef","union","unsigned","void","volatile","while","bool","true","false","class","namespace","template","typename","virtual","private","public","protected","new","delete","operator","this","throw","try","catch","nullptr"
+
+_is_reserved_ty(s str) bool:
+ s == "qq_str" || s == "qq_bytes" || str.starts_with(s, "qq_slice_") || str.starts_with(s, "qq_cslice_") || str.starts_with(s, "qqt_") || str.starts_with(s, "qqs_") || str.starts_with(s, "qqsl_") || str.starts_with(s, "qqa_") || str.starts_with(s, "qqo_") || str.starts_with(s, "qqe_") || str.starts_with(s, "qqf_") || str.starts_with(s, "qqg_") || str.starts_with(s, "qqr_")
+
+_c_param(sp *Pool, s str, idx uint) str uses alloc mem:
+ if s.len == 0 || _is_c_kw(s) || str.starts_with(s, "__qq"): join_u(sp, "p", idx) else: s
+
+_ok_ty(c *_PlanCtx, tid uint, allow_void, allow_arr, in_slice bool, depth uint) bool uses alloc mem:
+ if tid == NO || tid >= c.sm.tys.len: return false
+ t = c.sm.tys[tid]
+ match t.kind:
+  K_VOID: allow_void
+  K_BOOL | K_INT | K_FLOAT | K_STR: true
+  K_BYTES: !in_slice
+  K_SLICE:
+   if in_slice: return false
+   if t.a == T_U8: return true
+   ek = if t.a < c.sm.tys.len: c.sm.tys[t.a].kind else: K_ERR
+   if ek in K_BOOL, K_INT, K_FLOAT, K_STR: true
+   elif ek == K_STRUCT: _ok_struct(c, c.sm.tys[t.a].a, depth + 1)
+   else: false
+  K_PTR:
+   if in_slice: false else: _ok_ty(c, t.a, true, false, false, depth + 1)
+  K_ARRAY:
+   allow_arr && t.b > 0 && _ok_ty(c, t.a, false, true, false, depth + 1)
+  K_STRUCT: _ok_struct(c, t.a, depth + 1)
+  _: false
+
+_ok_struct(c *_PlanCtx, sid, depth uint) bool uses alloc mem:
+ if sid >= c.sm.structs.len: return false
+ st = c.s_st[sid]
+ if st == 2: return true
+ if st == 3: return false
+ if st == 1: return true
+ si = c.sm.structs[sid]
+ if si.is_mono || si.size == 0 || si.f_n == 0 || str.starts_with(si.name, "__tup$") || is_priv(si.name) || _is_c_kw(si.name) || _is_reserved_ty(si.name):
+  c.s_st[sid] = 3; return false
+ if drop_plan.explicit_close_recv(c.sm, sid):
+  c.s_st[sid] = 3; return false
+ c.s_st[sid] = 1
+ ok = true
+ for i..si.f_n:
+  f = c.sm.sfields[si.f_s + i]
+  if f.name.len == 0 || _is_c_kw(f.name) || c.sm.ty_size(f.ty) == 0 || !_ok_ty(c, f.ty, false, true, false, depth + 1):
+   ok = false; break
+ if !ok { c.s_st[sid] = 3; return false }
+ c.s_st[sid] = if depth == 0: 2 else: 0
+ true
+
+_assign_sname(c *_PlanCtx, sid uint) str uses alloc mem:
+ if c.s_names[sid].len > 0: return c.s_names[sid]
+ si = c.sm.structs[sid]; sp = &c.sm.ctx.sp
+ base = if si.module == 0 || si.module >= c.sm.ctx.mods.len: si.name else: join3(sp, c.sm.ctx.mods[si.module].name, "_", si.name)
+ nm = base
+ if c.used_sn.has(nm): nm = join_u(sp, join2(sp, base, "_"), sid)
+ c.used_sn.set(nm, sid + 1)
+ c.s_names[sid] = nm
+ nm
+
+_add_slice(c *_PlanCtx, elem uint, is_const bool) uses alloc mem:
+ if elem == T_U8 && !is_const: c.need_bytes = true
+ key = (elem << 1) | (is_const as uint)
+ if !c.sl_seen.has(key):
+  c.sl_seen.set(key, 1)
+  c.sl_elems.push(key)
+
+_mark_ty(c *_PlanCtx, tid uint) uses alloc mem:
+ if tid == NO || tid >= c.sm.tys.len: return
+ t = c.sm.tys[tid]
+ match t.kind:
+  K_STR: c.need_str = true
+  K_BYTES: _add_slice(c, T_U8, false)
+  K_SLICE:
+   elem = if t.a == T_U8: T_U8 else: t.a
+   _mark_ty(c, elem)
+   _add_slice(c, elem, t.flag)
+  K_PTR | K_ARRAY: _mark_ty(c, t.a)
+  K_STRUCT: _mark_struct(c, t.a)
+  _: _ = 0
+
+_mark_struct(c *_PlanCtx, sid uint) uses alloc mem:
+ if sid >= c.s_need.len || c.s_need[sid] != 0: return
+ c.s_need[sid] = 1
+ _ = _assign_sname(c, sid)
+ si = c.sm.structs[sid]
+ if si.is_packed: c.need_packed = true
+ else:
+  sal = if si.align < 1: 1 else: si.align
+  if si.f_n > 0:
+   fal = c.sm.ty_align(c.sm.sfields[si.f_s].ty)
+   if fal < 1: fal = 1
+   if sal > fal: c.need_alignas = true
+ for i..si.f_n: _mark_ty(c, c.sm.sfields[si.f_s + i].ty)
+
+_topo_val_ty(c *_PlanCtx, tid uint) uses alloc:
+ if tid == NO || tid >= c.sm.tys.len: return
+ t = c.sm.tys[tid]
+ if t.kind == K_STRUCT: _topo_struct(c, t.a)
+ elif t.kind == K_ARRAY: _topo_val_ty(c, t.a)
+
+_topo_struct(c *_PlanCtx, sid uint) uses alloc:
+ if sid >= c.s_topo.len || c.s_need[sid] == 0 || c.s_topo[sid] != 0: return
+ c.s_topo[sid] = 1
+ si = c.sm.structs[sid]
+ for i..si.f_n: _topo_val_ty(c, c.sm.sfields[si.f_s + i].ty)
+ c.s_topo[sid] = 2
+ c.sids.push(sid)
+
+/// Selects exportable root-module functions and collects needed C-ABI types in topological order.
+build_plan(sm *Sema) AbiPlan uses alloc mem:
+ ns = sm.structs.len
+ use s_st = vec.zeros<byte>(ns); use s_need = vec.zeros<byte>(ns); use s_topo = vec.zeros<byte>(ns)
+ use used_sn = map.str_new(); use sl_seen = map.u64_new()
+ fids = vec.new<uint>(); sids = vec.new<uint>(); sl_elems = vec.new<uint>()
+ s_names = vec.with_cap<str>(ns)
+ for _i..ns: s_names.push("")
+ c = _PlanCtx{=
+  sm s_st=&s_st s_need=&s_need s_topo=&s_topo s_names=&s_names
+  used_sn=&used_sn sl_seen=&sl_seen fids=&fids sids=&sids sl_elems=&sl_elems
+ }
+ for fid..sm.fns.len:
+  f = sm.fns[fid]
+  if f.module != 0 || f.is_priv || is_priv(f.name) || f.recv != NO || f.is_mono || f.is_test || f.fallible || f.decl == 0 || f.name == "main" || _is_c_kw(f.name):
+   continue
+  if !_ok_ty(&c, f.ret, true, false, false, 0): continue
+  ok = true
+  for pi..f.par_n:
+   if !_ok_ty(&c, sm.fparams[f.par_s + pi].ty, false, false, false, 0) { ok = false; break }
+  if !ok: continue
+  c.fids.push(fid)
+ for i..fids.len:
+  f = sm.fns[fids[i]]
+  _mark_ty(&c, f.ret)
+  for pi..f.par_n: _mark_ty(&c, sm.fparams[f.par_s + pi].ty)
+ for sid..ns:
+  if s_need[sid] != 0: _topo_struct(&c, sid)
+ AbiPlan{=fids sids sl_elems s_names need_str=c.need_str need_bytes=c.need_bytes need_packed=c.need_packed need_alignas=c.need_alignas}
+
+_push_scalar_c(t Ty, b *str.Buf) uses alloc:
+ match t.kind:
+  K_VOID: b.push("void")
+  K_BOOL: b.push("bool")
+  K_INT:
+   if !t.flag:
+    match t.a { 8: b.push("uint8_t"), 16: b.push("uint16_t"), 32: b.push("uint32_t"), _: b.push("uint64_t") }
+   else:
+    match t.a { 8: b.push("int8_t"), 16: b.push("int16_t"), 32: b.push("int32_t"), _: b.push("int64_t") }
+  K_FLOAT: b.push(if t.a == 32: "float" else: "double")
+  _: b.push("uint64_t")
+
+_push_slice_tag(p const *AbiPlan, sm const *Sema, elem uint, b *str.Buf) uses alloc:
+ t = sm.tys[elem]
+ match t.kind:
+  K_BOOL: b.push("bool")
+  K_INT:
+   if !t.flag:
+    match t.a { 8: b.push("u8"), 16: b.push("u16"), 32: b.push("u32"), _: b.push("u64") }
+   else:
+    match t.a { 8: b.push("i8"), 16: b.push("i16"), 32: b.push("i32"), _: b.push("i64") }
+  K_FLOAT: b.push(if t.a == 32: "f32" else: "f64")
+  K_STR: b.push("str")
+  K_STRUCT: b.push(p.s_names[t.a])
+  _: b.push("u8")
+
+_push_pub_ty(p const *AbiPlan, sm const *Sema, tid uint, b *str.Buf) uses alloc:
+ if tid == NO || tid == T_VOID { b.push("void"); return }
+ t = sm.tys[tid]
+ match t.kind:
+  K_BOOL | K_INT | K_FLOAT: _push_scalar_c(t, b)
+  K_STR: b.push("qq_str")
+  K_BYTES: b.push("qq_slice_u8")
+  K_SLICE:
+   b.push(if t.flag: "qq_cslice_" else: "qq_slice_")
+   _push_slice_tag(p, sm, if t.a == T_U8: T_U8 else: t.a, b)
+  K_STRUCT: b.push(p.s_names[t.a])
+  K_PTR:
+   inn = sm.tys[t.a]
+   if inn.kind == K_PTR:
+    _push_pub_ty(p, sm, t.a, b)
+    if t.flag: b.push(" const *") else: b.push_byte('*')
+   else:
+    if t.flag: b.push("const ")
+    _push_pub_ty(p, sm, t.a, b)
+    b.push(" *")
+  _: b.push("void")
+
+_push_int_ty(sm const *Sema, tid uint, b *str.Buf) uses alloc:
+ if tid == NO || tid == T_VOID { b.push("void"); return }
+ if sm.is_str_like(tid) { b.push("qqt_str"); return }
+ t = sm.tys[tid]
+ match t.kind:
+  K_BOOL | K_INT | K_FLOAT: _push_scalar_c(t, b)
+  K_SLICE: { b.push("qqsl_"); b.push_u64(t.a) }
+  K_STRUCT: { b.push("qqs_"); b.push_u64(t.a) }
+  K_PTR:
+   if t.flag: b.push("const ")
+   _push_int_ty(sm, t.a, b)
+   b.push_byte('*')
+  _: b.push("uint64_t")
+
+_needs_ptr_cast(sm const *Sema, tid uint) bool:
+ cur = tid
+ while sm.tys[cur].kind == K_PTR: cur = sm.tys[cur].a
+ sm.tys[cur].kind in K_STR, K_BYTES, K_SLICE, K_STRUCT
+
+_push_decl(p const *AbiPlan, sm const *Sema, tid uint, nm str, b *str.Buf) uses alloc:
+ base = tid
+ while sm.tys[base].kind == K_ARRAY: base = sm.tys[base].a
+ _push_pub_ty(p, sm, base, b)
+ if sm.tys[base].kind != K_PTR: b.push_byte(' ')
+ b.push(nm)
+ cur = tid
+ while sm.tys[cur].kind == K_ARRAY:
+  b.push_byte('['); b.push_u64(sm.tys[cur].b); b.push_byte(']')
+  cur = sm.tys[cur].a
+
+_emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
+ if p.need_packed:
+  b.push("#if defined(__GNUC__) || defined(__clang__)\n#define QQ_ABI_PACKED __attribute__((packed))\n#else\n#define QQ_ABI_PACKED\n#endif\n\n")
+ if p.need_alignas:
+  b.push("#ifdef __cplusplus\n#define QQ_ABI_ALIGNAS(n) alignas(n)\n#else\n#define QQ_ABI_ALIGNAS(n) _Alignas(n)\n#endif\n\n")
+ if p.need_str:
+  b.push("typedef struct {\n    const uint8_t *ptr;\n    uint64_t len;\n} qq_str;\n\n")
+ if p.sids.len > 0:
+  for i..p.sids.len:
+   nm = p.s_names[p.sids[i]]
+   b.push("typedef struct "); b.push(nm); b.push_byte(' '); b.push(nm); b.push(";\n")
+  b.push_byte('\n')
+ for i..p.sl_elems.len:
+  key = p.sl_elems[i]; el = key >> 1; ic = (key & 1) != 0
+  b.push("typedef struct {\n    ")
+  if ic: b.push("const ")
+  _push_pub_ty(p, sm, el, b)
+  b.push(" *ptr;\n    uint64_t len;\n} ")
+  b.push(if ic: "qq_cslice_" else: "qq_slice_")
+  _push_slice_tag(p, sm, el, b); b.push(";\n")
+  if el == T_U8 && !ic: b.push("typedef qq_slice_u8 qq_bytes;\n")
+  b.push_byte('\n')
+ for i..p.sids.len:
+  sid = p.sids[i]; si = sm.structs[sid]
+  b.push(if si.is_packed: "struct QQ_ABI_PACKED " else: "struct ")
+  b.push(p.s_names[sid]); b.push(" {\n")
+  cur = 0; any = false; sal = if si.is_packed || si.align < 1: 1 else: si.align
+  for fi..si.f_n:
+   f = sm.sfields[si.f_s + fi]; fsz = sm.ty_size(f.ty)
+   fal = if si.is_packed: 1 else: sm.ty_align(f.ty)
+   if fal < 1: fal = 1
+   if f.off > align_u(cur, fal):
+    b.push("    uint8_t _qq_pad"); b.push_u64(fi); b.push_byte('['); b.push_u64(f.off - cur); b.push("];\n")
+    cur = f.off
+   b.push("    ")
+   if !any && !si.is_packed && sal > fal { b.push("QQ_ABI_ALIGNAS("); b.push_u64(sal); b.push(") ") }
+   _push_decl(p, sm, f.ty, f.name, b); b.push(";\n")
+   cur = f.off + fsz; any = true
+  if align_u(cur, sal) < si.size:
+   b.push("    uint8_t _qq_pad_end["); b.push_u64(si.size - cur); b.push("];\n")
+  b.push("};\n\n")
+
+_push_fn_sig(p const *AbiPlan, sm *Sema, fid uint, prefix str, b *str.Buf) uses alloc mem:
+ f = sm.fns[fid]
+ b.push(prefix); _push_pub_ty(p, sm, f.ret, b)
+ if sm.tys[f.ret].kind != K_PTR: b.push_byte(' ')
+ b.push(f.name); b.push_byte('(')
+ if f.par_n == 0: b.push("void")
+ else:
+  for pi..f.par_n:
+   if pi > 0: b.push(", ")
+   fp = sm.fparams[f.par_s + pi]
+   _push_decl(p, sm, fp.ty, _c_param(&sm.ctx.sp, fp.name, pi), b)
+ b.push_byte(')')
+
+/// Emits a self-contained C11/C++11 `.h` header for all exported root-module functions.
+emit_header(sm *Sema, p const *AbiPlan) str uses alloc mem:
+ use b = str.buf_with_cap(1024)
+ mname = if sm.ctx.mods.len > 0: sm.ctx.mods[0].name else: "qq"
+ b.push("/* Generated by qq — C11 ABI header for module `"); b.push(mname); b.push("`. */\n")
+ b.push("#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n")
+ b.push("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+ _emit_abi_types(p, sm, &b)
+ for i..p.fids.len:
+  _push_fn_sig(p, sm, p.fids[i], "extern ", &b)
+  b.push(";\n")
+ b.push("\n#ifdef __cplusplus\n}\n#endif\n")
+ sm.ctx.sp.dup(b.as_str())
+
+_emit_static_asserts(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
+ if p.need_str:
+  b.push("_Static_assert(sizeof(qq_str)==sizeof(qqt_str)&&_Alignof(qq_str)==_Alignof(qqt_str),\"qq_str ABI mismatch\");\n")
+ for i..p.sids.len:
+  sid = p.sids[i]; nm = p.s_names[sid]; si = sm.structs[sid]
+  b.push("_Static_assert(sizeof("); b.push(nm); b.push(")==sizeof(qqs_"); b.push_u64(sid)
+  b.push(")&&_Alignof("); b.push(nm); b.push(")==_Alignof(qqs_"); b.push_u64(sid); b.push("),\"qq struct ABI mismatch\");\n")
+  for fi..si.f_n:
+   fnm = sm.sfields[si.f_s + fi].name
+   b.push("_Static_assert(offsetof("); b.push(nm); b.push(", "); b.push(fnm)
+   b.push(")==offsetof(qqs_"); b.push_u64(sid); b.push(", qqm_"); b.push(fnm); b.push("),\"qq field ABI mismatch\");\n")
+
+_emit_wrapper_fn(p const *AbiPlan, sm *Sema, fid uint, b *str.Buf) uses alloc mem:
+ f = sm.fns[fid]
+ _push_fn_sig(p, sm, fid, "QQ_EXPORT ", b)
+ b.push(" {\n")
+ for pi..f.par_n:
+  fp = sm.fparams[f.par_s + pi]; pn = _c_param(&sm.ctx.sp, fp.name, pi); pt = sm.tys[fp.ty]
+  if pt.kind == K_STR:
+   b.push("    qqt_str __qqw_a"); b.push_u64(pi); b.push(" = { (uint8_t *)(uintptr_t)"); b.push(pn); b.push(".ptr, "); b.push(pn); b.push(".len };\n")
+  elif pt.kind == K_BYTES || (pt.kind == K_SLICE && pt.a == T_U8):
+   b.push("    qqt_str __qqw_a"); b.push_u64(pi); b.push(" = { (uint8_t *)(uintptr_t)"); b.push(pn); b.push(".ptr, "); b.push(pn); b.push(".len };\n")
+  elif pt.kind == K_SLICE:
+   b.push("    qqsl_"); b.push_u64(pt.a); b.push(" __qqw_a"); b.push_u64(pi); b.push(" = { (")
+   _push_int_ty(sm, pt.a, b); b.push(" *)(uintptr_t)"); b.push(pn); b.push(".ptr, "); b.push(pn); b.push(".len };\n")
+  elif pt.kind == K_STRUCT:
+   b.push("    qqs_"); b.push_u64(pt.a); b.push(" __qqw_a"); b.push_u64(pi)
+   b.push("; memcpy(&__qqw_a"); b.push_u64(pi); b.push(", &"); b.push(pn); b.push(", sizeof(__qqw_a"); b.push_u64(pi); b.push("));\n")
+ use call = str.buf_with_cap(64)
+ call.push("qqf_"); call.push_u64(fid); call.push_byte('(')
+ for pi..f.par_n:
+  if pi > 0: call.push(", ")
+  fp = sm.fparams[f.par_s + pi]; pn = _c_param(&sm.ctx.sp, fp.name, pi); pt = sm.tys[fp.ty]
+  if pt.kind in K_STR, K_BYTES, K_SLICE, K_STRUCT:
+   call.push("__qqw_a"); call.push_u64(pi)
+  elif pt.kind == K_PTR && _needs_ptr_cast(sm, fp.ty):
+   call.push_byte('('); _push_int_ty(sm, fp.ty, &call); call.push(")(uintptr_t)"); call.push(pn)
+  else: call.push(pn)
+ call.push_byte(')')
+ rt = sm.tys[f.ret]
+ if f.ret == T_VOID:
+  b.push("    "); b.push(call.as_str()); b.push(";\n")
+ elif rt.kind == K_STR:
+  b.push("    qqt_str __qqw_r = "); b.push(call.as_str()); b.push(";\n    return (qq_str){ (const uint8_t *)__qqw_r.ptr, __qqw_r.len };\n")
+ elif rt.kind == K_BYTES || (rt.kind == K_SLICE && rt.a == T_U8):
+  b.push("    qqt_str __qqw_r = "); b.push(call.as_str()); b.push(";\n    return (")
+  _push_pub_ty(p, sm, f.ret, b); b.push(if rt.kind == K_SLICE && rt.flag: "){ (const uint8_t *)__qqw_r.ptr, __qqw_r.len };\n" else: "){ __qqw_r.ptr, __qqw_r.len };\n")
+ elif rt.kind == K_SLICE:
+  b.push("    qqsl_"); b.push_u64(rt.a); b.push(" __qqw_r = "); b.push(call.as_str()); b.push(";\n    return (")
+  _push_pub_ty(p, sm, f.ret, b); b.push(if rt.flag: "){ (const " else: "){ ("); _push_pub_ty(p, sm, rt.a, b); b.push(" *)(uintptr_t)__qqw_r.ptr, __qqw_r.len };\n")
+ elif rt.kind == K_STRUCT:
+  b.push("    qqs_"); b.push_u64(rt.a); b.push(" __qqw_r = "); b.push(call.as_str()); b.push(";\n    ")
+  _push_pub_ty(p, sm, f.ret, b); b.push(" __qqw_out; memcpy(&__qqw_out, &__qqw_r, sizeof(__qqw_out));\n    return __qqw_out;\n")
+ elif rt.kind == K_PTR && _needs_ptr_cast(sm, f.ret):
+  b.push("    return ("); _push_pub_ty(p, sm, f.ret, b); b.push(")(uintptr_t)"); b.push(call.as_str()); b.push(";\n")
+ else:
+  b.push("    return "); b.push(call.as_str()); b.push(";\n")
+ b.push("}\n")
+
+/// Emits complete C11 shared-library source (reachability-shaken `cgen` + constructor + C-ABI exports).
+emit_shared_c(sm *Sema, p const *AbiPlan, release, unchecked bool) str uses alloc mem:
+ nf = sm.fns.len
+ use saved = vec.with_cap<bool>(nf)
+ for fi..nf { saved.push(sm.fns[fi].is_test); sm.fns[fi].is_test = false }
+ for i..p.fids.len: sm.fns[p.fids[i]].is_test = true
+ raw = cgen.emit_c_ex(sm, NO, release, true, unchecked)
+ for fi..nf: sm.fns[fi].is_test = saved[fi]
+ cut = str.rfind(raw, "\nint main(int argc, char **argv) {\n") else { return "" }
+ use b = str.buf_with_cap(cut + 4096)
+ b.push(raw[..cut + 1])
+ b.push("\n/* --- qq C-ABI shared-library exports --- */\n")
+ b.push("#if defined(_WIN32)\n#define QQ_EXPORT __declspec(dllexport)\n#else\n#define QQ_EXPORT __attribute__((visibility(\"default\")))\n#endif\n")
+ b.push("#ifndef offsetof\n#define offsetof(t, m) __builtin_offsetof(t, m)\n#endif\n\n")
+ _emit_abi_types(p, sm, &b)
+ _emit_static_asserts(p, sm, &b)
+ b.push("\nstatic int __qq_dylib_inited = 0;\n")
+ b.push("__attribute__((constructor)) static void __qq_dylib_init(void) {\n    if (!__qq_dylib_inited) { __qq_dylib_inited = 1; qq_init(); }\n}\n\n")
+ for i..p.fids.len: _emit_wrapper_fn(p, sm, p.fids[i], &b)
+ sm.ctx.sp.adopt_buf(&b)

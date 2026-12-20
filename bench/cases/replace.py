@@ -70,6 +70,26 @@ main() uses mem:
  z=both(true,true) !bad: 0
  check(72,2); assert(z==2)
 """),
+    _run('receiver_factory', _RECV + """prepared(n uint) Leaf:
+ x=Leaf{n}
+ x.n++
+ x.n+=n
+ x
+explicit(n uint) Leaf:
+ x Leaf=Leaf{0}
+ x.n=n
+ return x
+struct Label: name str, n uint
+Label.close() uses mem: record(n)
+Label.size() uint: name.len
+main() uses mem:
+ a=prepared(1).get()
+ check(3,1); assert(a==3)
+ b=explicit(4).n
+ check(4,1); assert(b==4)
+ assert(Label{"hi" 5}.size()==2)
+ check(5,1)
+"""),
     _run('receiver_scope', _RECV + """main() uses mem:
  a=mk(1).get()
  check(1,1); assert(a==1)
@@ -167,6 +187,132 @@ f(ok bool) uint!bad uses mem alloc: mk(1).mixed(&f"value={ok}",mk(2),gate(ok)?)
 Leaf.remember(y uint,v *str.Buf) uint uses mem { saved=v; n+y }
 f(ok bool) uint!bad uses mem alloc: mk(1).remember(v=&f"{ok}" y=gate(ok)?)
 """, 'err:E122', allow_extra=('E123',)),
+    _run('receiver_format_view', _RECV + """Leaf.size(key,value str,extra uint=0) uint: n+key.len*10+value.len+extra
+Leaf.matches(s str) bool: s=="n=1"
+Leaf.label() bool uses alloc: matches(f"n={n}")
+trial(first,last bool) uint!bad uses mem alloc:
+ mk(1).size(value=f"{gate(first)?}" key=f"{12}" extra=gate(last)?)
+main() uses mem alloc:
+ if mk(2).matches(f"n={1}"): record(3)
+ check(23,2)
+ assert(mk(1).label())
+ check(1,1)
+ assert(mk(1).size(f"k{2}",f"v{3}")==23)
+ check(1,1)
+ x=trial(true,true) !bad: 0
+ check(771,3); assert(x==31)
+ _=trial(true,false) !bad: 0
+ check(771,3)
+ _=trial(false,true) !bad: 0
+ check(71,2)
+"""),
+    _run('receiver_format_copy', """import std/bytes
+struct Label: text str
+main() uses alloc:
+ w=bytes.writer()
+ w.str(f"count={7}")
+ x=Label{""}
+ assert(x.put(value=f"{42}" key="ok")==2)
+ assert(x.text=="ok"&&w.as_str()=="count=7")
+Label.put(key,value str) uint { text=key; value.len }
+"""),
+    _check('receiver_format_ui', """import std/ui
+render(u *ui.Ui,n uint) uses alloc:
+ u.label(f"Count {n}")
+ u.label_kv("FPS",f"{n}")
+ _=u.button(f"Add {n}")
+""", 'pass', check_flags=("--warn-leaks",)),
+    _check('receiver_format_retain', """struct Label: text str
+f() uses alloc { x=Label{""}; x.put(key=f"v={1}" n=0) }
+Label.put(n uint,key str): save(self,key)
+save(x *Label,v str): x.text=v
+""", 'err:E122', must_contain=('may retain formatted argument',)),
+    _check('receiver_format_implicit', """struct Label: text str
+Label.put() uses alloc: set(f"value {1}")
+Label.set(v str): text=v
+""", 'err:E122'),
+    _check('receiver_format_pointer', """struct Label: text *str
+Label.put(v str): *text=v
+f(x *Label) uses alloc: x.put(f"value {1}")
+""", 'err:E122'),
+    _check('receiver_format_global', """mut saved=""
+struct Label: n uint
+Label.put(v str) uses mem: saved=v
+f(x *Label) uses alloc mem: x.put(f"value {1}")
+""", 'err:E122'),
+    _check('receiver_format_opaque', """struct Buf: n uint
+Buf.write(s str): push(s)
+Buf.push(s str): trust { n=s.len }
+f(b *Buf) uses alloc: b.write(f"v={1}")
+""", 'err:E122'),
+    _run('receiver_format_static', """mut closes=0
+struct Label: text str
+Label.close() uses mem { assert(text=="ok"); closes++ }
+Label.put(key,value str) uint { text=key; value.len }
+main() uses alloc mem:
+ assert(Label{""}.put("ok","one")==3)
+ assert(closes==1)
+ assert(Label{""}.put(value=f"v={1}" key="ok")==3)
+ assert(closes==2)
+"""),
+    _check('receiver_format_unplanned', """struct Label: text str
+Label.close(): text=""
+Label.put(key,value str) uint { text=key; value.len }
+f(key str) uint uses alloc: Label{""}.put(key,f"v={1}")
+""", 'err:E123', must_contain=('bind the temporary receiver',)),
+    _check('receiver_format_owner', """struct Label: n uint
+Label.size(s str) uint: s.len
+f(x *Label) uint uses alloc { b=f"value {1}"; x.size(b) }
+""", 'err:E116'),
+    _run('receiver_format_fallible', _RECV + """Leaf.size(s str,d uint,ok bool) uint!bad { ok else bad; 4294967296+n+s.len+d }
+Leaf.keep(s str)!bad: s=="v1" else bad
+width(s str) uint!bad { s=="v1" else bad; s.len }
+put(s str)!bad: s=="v1" else bad
+trial(a,b,ok bool) uint!bad uses alloc mem: mk(1).size(f"{gate(a)?}",gate(b)?,ok)?
+save(n uint)!bad uses alloc: put(f"v{n}")?
+main() uses alloc mem:
+ x=trial(true,true,true) !bad: 0
+ check(771,3); assert(x==4294967307)
+ _=trial(true,true,false) !bad { record(8); 0 }
+ check(7718,4)
+ _=trial(true,false,true) !bad: 0
+ check(771,3)
+ _=trial(false,true,true) !bad: 0
+ check(71,2)
+ mk(2).keep(f"v{2}") !bad: record(8)
+ check(28,2)
+ save(1) !bad: assert(false)
+ save(2) !bad: record(6)
+ check(6,1)
+ assert((width(f"v{1}") !bad: 0)==2&&(width(f"v{2}") !bad: 0)==0)
+"""),
+    _run('receiver_format_optional', _RECV + """Leaf.peek(s str) ?uint: if s=="v1": 4294967296+n else: none
+peek(s str) ?uint: if s=="v1": 0 else: none
+read(n uint) ?uint uses alloc mem: mk(3).peek(f"v{n}")?
+main() uses alloc mem:
+ assert((peek(f"v{1}")??9)==0&&(peek(f"v{2}")??9)==9)
+ assert((read(1)??9)==4294967299&&(read(2)??9)==9)
+ check(33,2)
+"""),
+    _check('receiver_format_retained_free', """mut saved=""
+save(s str)!bad uses mem { s.len>0 else bad; saved=s }
+f()!bad uses mem alloc: save(f"v{1}")?
+""", 'err:E122'),
+    _check('receiver_format_borrowed', """echo(s str) ?str: s
+f() ?str uses alloc: echo(f"v{1}")
+""", 'err:E116'),
+    _check('receiver_format_owned', """import std/str
+copy(s str) str.Buf!bad uses alloc { s.len>0 else bad; str.repeat(s,2) }
+f() str.Buf!bad uses alloc: copy(f"v{1}")?
+""", 'err:E116'),
+    _check('receiver_format_result', """struct Label: n uint
+Label.echo(v str) str: v
+f(x *Label) str uses alloc: x.echo(f"value {1}")
+""", 'err:E116'),
+    _check('receiver_format_arity', """struct Label: n uint
+Label.size(v str) uint: v.len
+f(x *Label) uint uses alloc: x.size(f"value {1}",2)
+""", 'err:E111', must_not_contain_re=r'\bE116\b'),
 ]
 
 _OWN = _TRACE + """struct Pair: a,b Leaf

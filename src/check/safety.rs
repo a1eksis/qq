@@ -46,7 +46,7 @@ impl Checker<'_> {
             return Some((name, elem));
         }
         match *self.types.get(ty) {
-            Ty::Ptr { inner, .. } | Ty::Opt(inner) | Ty::Slice(inner) | Ty::Array { inner, .. } => self.non_send_element(inner, seen),
+            Ty::Ptr { inner, .. } | Ty::Opt(inner) | Ty::Slice { inner, .. } | Ty::Array { inner, .. } => self.non_send_element(inner, seen),
             Ty::Struct(sid) => self.types.structs[sid.0 as usize].fields.iter().find_map(|f| self.non_send_element(f.ty, seen)),
             Ty::Enum(eid) => self.types.enums[eid.0 as usize].variants.iter().flat_map(|v| &v.fields)
                 .find_map(|f| self.non_send_element(f.1, seen)),
@@ -109,8 +109,8 @@ impl Checker<'_> {
                 self.track_local(&mut sc, &mut st, &sum, Binding::Param(self.fns[fi].id, pi), pv, *pt, sig_span, true);
                 if is_ref { self.track_enum_param(&sum, &mut st, pv, *pt); }
                 if matches!(self.types.struct_id_of(*pt), Some((_, true))) { st.seed_pointer_param(pv); }
-                if is_ref && matches!(self.types.get(*pt), Ty::Bytes | Ty::Slice(_)) {
-                    let table = matches!(*self.types.get(*pt), Ty::Slice(t) if self.copied_row(t) && is_escape_ty(&self.types, t, &mut seen));
+                if is_ref && matches!(self.types.get(*pt), Ty::Bytes | Ty::Slice { .. }) {
+                    let table = matches!(*self.types.get(*pt), Ty::Slice { inner: t, .. } if self.copied_row(t) && is_escape_ty(&self.types, t, &mut seen));
                     st.borrows.entry(pv).or_default().insert(SLICE_PARAM | pv | if table { ROW_TABLE } else { 0 });
                 }
                 self.note_const_view(pv, *pt, &mut st);
@@ -170,7 +170,7 @@ impl Checker<'_> {
             }
             Expr::Index { base, idx, .. } => {
                 let bt = self.expr_ty[base.0 as usize];
-                let b_esc = if bt != NO_TY && matches!(self.types.get(bt), Ty::Ptr { .. } | Ty::Slice(_) | Ty::Str | Ty::Bytes) {
+                let b_esc = if bt != NO_TY && matches!(self.types.get(bt), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes) {
                     self.safety_expr(arena, *base, sum, sc, st, Dest::Read)
                 } else if bt != NO_TY && self.vec_buf_elem(bt).is_some() {
                     let e = self.safety_expr(arena, *base, sum, sc, st, Dest::Read);

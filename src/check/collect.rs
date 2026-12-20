@@ -55,6 +55,7 @@ pub(super) struct Checker<'a> {
     pub header_ends: Vec<(u32, u32)>,
     pub excluded: FxMap<FnId, ErrSet>,
     pub dirty: Vec<bool>,
+    pub seen_e114: FxSet<u32>,
     pub reported_cycles: FxSet<TypeNode>,
     pub reported_gen_sigs: FxSet<(usize, String)>,
     pub mono_depth: u32,
@@ -110,7 +111,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         mono_fns: FxMap::default(), mono_methods: FxMap::default(), mono_enum_methods: FxMap::default(), lambda_fns: FxMap::default(), fn_captures: FxMap::default(), tuple_map: FxMap::default(), fn_type_subst: FxMap::default(),
         header_ends: Vec::new(), excluded: FxMap::default(),
         pending_mono: Vec::new(), callers: Vec::new(), callbacks: Default::default(), eff_callees: Vec::new(), drop_only: FxMap::default(), dirty: Vec::new(),
-        reported_cycles: FxSet::default(), reported_gen_sigs: FxSet::default(), mono_depth: 0, mono_limit_hit: false, fn_mono_depth: FxMap::default(), ty_mono_depth: FxMap::default(),
+        seen_e114: FxSet::default(), reported_cycles: FxSet::default(), reported_gen_sigs: FxSet::default(), mono_depth: 0, mono_limit_hit: false, fn_mono_depth: FxMap::default(), ty_mono_depth: FxMap::default(),
         expr_ty: Vec::new(), expr_has_err: Vec::new(), expr_err: FxMap::default(),
         expr_res: HashMap::new(), call_arg_order: HashMap::new(),
         loop_break: false, forever_loops: FxSet::default(),
@@ -192,7 +193,7 @@ impl Checker<'_> {
         if d >= 64 || *budget == 0 { return false; }
         *budget -= 1;
         match self.types.get(ty) {
-            Ty::Ptr { inner, .. } | Ty::Slice(inner) | Ty::Array { inner, .. } | Ty::Opt(inner) => self.ty_mono_ok(*inner, d + 1, budget),
+            Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Array { inner, .. } | Ty::Opt(inner) => self.ty_mono_ok(*inner, d + 1, budget),
             Ty::FnPtr { params, ret } | Ty::Closure { params, ret, .. } => self.ty_mono_ok(*ret, d + 1, budget) && params.iter().all(|&p| self.ty_mono_ok(p, d + 1, budget)),
             Ty::Struct(sid) => {
                 let si = &self.types.structs[sid.0 as usize];

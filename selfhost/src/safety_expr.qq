@@ -252,7 +252,7 @@ _taint_mut_args(sc *SCtx, id, fid, am uint, aes *Vec<byte>, om uint, st *State) 
   pi = safety_util.arg_to_param(sm, id, ai)
   if pi < f_pn:
    pty = sm.fparams[f_ps + pi].ty; pt = sm.tys[pty]
-   if (pt.kind==K_SLICE || pt.kind==K_PTR && !pt.flag) && safety_util.can_store_escape(sm,pty):
+   if (pt.kind in K_SLICE,K_PTR) && !pt.flag && safety_util.can_store_escape(sm,pty):
     arg=ctx.cargs[ed+ai].val; pl=if pt.kind==K_SLICE: safety_alias.store_base(ctx,arg) else: _unwrap_addr(ctx,arg)
     pvid = local_root_vid(sm, pl)
     for j..eival:
@@ -280,7 +280,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
   if r1 == BI_SIZEOF || r1 == BI_ALIGNOF: return false
  if rk == RK_CONST: return false
  safety_alias.check_call_aliasing(sc, id, st); safety_index.check_const_call_args(sc, id, ea, rk, r1, r2, ed, eival)
- pending_recv = rk == RK_METHOD && r2 == 0 && drop_projection.plan_receiver(sc, r1, ce_a)
+ pending_recv = rk == RK_METHOD && r2 == 0 && drop_projection.plan_receiver(sc, r1, ce_a, id)
  resc = false
  if ck != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: resc = safety_expr(sc, ea, st, drop_live.DEST_READ)
  fp = eival > 1 && cei.ty != NO && (sm.tys[cei.ty].kind in K_FNPTR,K_CLOSURE)
@@ -345,6 +345,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
       if amb { drop_live.check_ambig_close(sc, id, av, fi, ln, col, st); sc.dl.in_ambig = true }
       safety.close_target(sc, id, av, fi, ln, col, st, "close")
       if amb: sc.dl.in_ambig = false
+     if ae && at == T_STR && ctx.exprs[av].kind == EK_FSTR && fstr.reject_format_view(sc, fid, pi + 1, rv, av): continue
      if ae && sc.sum.stores_to_global(fid, pi + 1): emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function storing it in a global")
      if can_st && sc.sum.stores_into(fid, 0, pi + 1):
       if ae: safety_borrow.taint_escape_target(sc, st, rv, fi, ln, col)

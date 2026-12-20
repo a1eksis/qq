@@ -297,7 +297,7 @@ def _print_roadmap() -> None:
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Audit qq v0.7.9 memory-safety gaps vs Rust")
+    ap = argparse.ArgumentParser(description="Audit qq v0.8.0 memory-safety gaps vs Rust")
     ap.add_argument("--stage0", default=DEFAULT_STAGE0, help=f"Stage 0 compiler binary (default {DEFAULT_STAGE0})")
     ap.add_argument("--selfhost", default=DEFAULT_SELFHOST, help=f"Selfhost compiler binary (default {DEFAULT_SELFHOST})")
     ap.add_argument(
@@ -416,7 +416,7 @@ def main(argv: list[str]) -> int:
         print(json.dumps(payload, indent=2))
         return 1 if crashes else 0
 
-    print("# qq v0.7.9 Adversarial Memory-Safety Audit vs Rust\n")
+    print("# qq v0.8.0 Adversarial Memory-Safety Audit vs Rust\n")
     print(f"- **Stage 0**: `{os.path.relpath(s0_bin, ROOT)}`")
     print(f"- **Selfhost**: `{os.path.relpath(sh_bin, ROOT)}`")
     print(f"- **Elapsed**: `{elapsed:.2f}s` (serial-safe `jobs={args.jobs}`, zero leftover temp files)")
@@ -478,7 +478,7 @@ def main(argv: list[str]) -> int:
 
     adv_probes = [p for p in probes if p.severity == "C_ADVANTAGE"]
     if adv_probes:
-        print("\n## 4. Where `qq v0.7.9` Already Exceeds Rust (`C_BEYOND_RUST`)\n")
+        print("\n## 4. Where `qq v0.8.0` Already Exceeds Rust (`C_BEYOND_RUST`)\n")
         print("| Probe | Stage 0 | Selfhost | Rust Baseline | Verified Advantage |")
         print("|---|---|---|---|---|")
         for p in adv_probes:

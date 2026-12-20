@@ -2,8 +2,8 @@
 
 import cli_aux.*; import pool.*
 struct Flags:
- target, opt, out, filter, affected str
- release, unchecked, has_out, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl bool
+ target, opt, out, hdr_out, filter, affected str
+ release, unchecked, has_out, emit_hdr, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl bool
  stack_limit uint
  files, pargs Vec<str>
 
@@ -63,12 +63,14 @@ _is_rv64_raw(t str) bool: t == "riscv64-raw" || t == "rv64-raw"
 _is_rv32_raw(t str) bool: t == "riscv32-raw" || t == "rv32-raw"
 _is_wasm(t str) bool: t == "wasm32" || t == "wasm"
 _is_web(t str) bool: t == "web" || t == "wasm-web"
+_is_shared(t str) bool: t == "dylib" || t == "so"
 _is_run_tgt(t str) bool: _is_a64(t) || t == "native" || _is_wasm(t) || _is_web(t) || t == "interp"
 
-_def_out(t str) str:
+_def_out(sp *Pool, t, src str) str:
  if t == "c11": "a.c"
  elif _is_wasm(t): "a.wasm"
  elif _is_web(t): "web_out"
+ elif _is_shared(t): c_hdr.default_lib_out(sp, src, t)
  elif t == "aarch64-raw" || _is_x64_raw(t) || _is_rv64_raw(t) || _is_rv32_raw(t): "a.bin"
  elif _is_x64_win(t): "a.exe"
  else: "a.out"
@@ -91,6 +93,16 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif allow_out && a == "-o":
    if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
    i++; fl.out = os.argv(i); fl.has_out = true
+  elif allow_out && a == "--emit-header": fl.emit_hdr = true
+  elif allow_out && str.starts_with(a, "--emit-header="):
+   if a.len <= 14 { _ = err_arg(sub, "--emit-header"); fl.target = "ERR"; return fl }
+   fl.emit_hdr = true; fl.hdr_out = a[14..a.len]
+  elif allow_out && a == "--header":
+   if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
+   i++; fl.emit_hdr = true; fl.hdr_out = os.argv(i)
+  elif allow_out && str.starts_with(a, "--header="):
+   if a.len <= 9 { _ = err_arg(sub, "--header"); fl.target = "ERR"; return fl }
+   fl.emit_hdr = true; fl.hdr_out = a[9..a.len]
   elif is_test && a=="--affected":
    if fl.affected.len>0 || i+1>=n || os.argv(i+1).len==0 || str.starts_with(os.argv(i+1),"-"):
     io.eprintln("qq test: expected one symbol after --affected")
@@ -122,7 +134,7 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   i++
  fl
 
-_compile_c_bin(sp *Pool, c_src str, out str, opt str) bool:
+_compile_c(sp *Pool, c_src str, out str, opt str, shared bool) bool:
  if !valid_output(out, fs.path_kind(out)): return false
  is_mac = fs.is_dir("/System/Library/CoreServices")
  td = pkg_cache.canon(sp, os.temp_dir())
@@ -134,10 +146,15 @@ _compile_c_bin(sp *Pool, c_src str, out str, opt str) bool:
   fs.remove_all(stage_dir) !_: _ = 0
   return false
  oflag = join2(sp, "-O", opt)
- use av=vec.with_cap<str>(20)
+ use av=vec.with_cap<str>(26)
  av.push("clang"); av.push("-std=c11"); av.push(oflag); av.push("-fno-strict-aliasing")
  av.push("-ffp-contract=off")
+ if shared { av.push("-fPIC"); av.push("-fvisibility=hidden"); av.push("-shared") }
  if is_mac: av.push("-Wl,-reproducible")
+ if shared:
+  base = c_hdr.path_base(out)
+  if is_mac && base.len > 0 { av.push("-install_name"); av.push(join2(sp, "@rpath/", base)) }
+  elif !is_mac && base.len > 0 && !str.contains(base, ","): av.push(join2(sp, "-Wl,-soname,", base))
  hdr = if c_src.len > 1024: c_src[0..1024] else: c_src
  if str.contains(hdr, "#include <pthread.h>"): av.push("-pthread")
  av.push("-Wno-unused-label"); av.push("-Wno-unused-variable"); av.push("-Wno-unused-function")
@@ -151,6 +168,18 @@ _compile_c_bin(sp *Pool, c_src str, out str, opt str) bool:
   fs.copy_file_ex(link_out, out, true) !_ { io.eprint("qq: move failed: "); io.eprintln(out); ok = false }
  fs.remove_all(stage_dir) !_: _ = 0
  ok
+
+_emit_shared(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
+ hdr_p = if !fl.emit_hdr: "" elif fl.hdr_out.len > 0: fl.hdr_out else: c_hdr.default_hdr_out(sp, out)
+ if hdr_p.len > 0 && !valid_output(hdr_p, fs.path_kind(hdr_p)): return 1
+ use plan = c_hdr.build_plan(sm)
+ if plan.fids.len == 0 { io.eprintln("qq build: no C-ABI exportable public functions found in root module"); return 1 }
+ c_src = c_hdr.emit_shared_c(sm, &plan, fl.release, fl.unchecked)
+ if c_src.len == 0 { io.eprintln("qq build: failed to generate shared-library C source"); return 1 }
+ if !_compile_c(sp, c_src, out, fl.opt, true): return 1
+ if hdr_p.len > 0:
+  if !write_file_out(hdr_p, c_hdr.emit_header(sm, &plan), false): return 1
+ 0
 
 _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str) int:
  if _is_a64(tgt):
@@ -186,7 +215,7 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
  if tgt == "c11":
   return if write_file_out(out, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), false): 0 else: 1
  if tgt == "native":
-  return if _compile_c_bin(sp, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), out, opt): 0 else: 1
+  return if _compile_c(sp, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), out, opt, false): 0 else: 1
  io.eprint("qq: unsupported target "); io.eprintln(tgt)
  2
 
@@ -221,7 +250,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
  defer close_checked(&sm)
  t2=os.now_ns()
  if ctx.errs>0: return 1
- if sm.main_fn==ast.NO { io.eprint("qq "); io.eprint(cmd); io.eprintln(": no `main()` function found"); return 1 }
+ if !_is_shared(fl.target) && sm.main_fn==ast.NO { io.eprint("qq "); io.eprint(cmd); io.eprintln(": no `main()` function found"); return 1 }
  if cmd=="run" && fl.target=="interp":
   use args=vec.with_cap<str>(fl.pargs.len+1)
   args.push(fl.files[0])
@@ -235,7 +264,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
   if ir.unsupported { io.eprintln("qq run: unsupported op in interp (use -t aarch64|native)"); return 2 }
   io.eprint("qq trap "); io.eprintln(fmt_u(&sm.ctx.sp,ir.code))
   return 1
- rc=if cmd=="build"&&_is_web(fl.target): _emit_web_bundle(paths,&sm,sm.main_fn,fl.release,fl.unchecked,out,str.path_stem(fl.files[0])) else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out)
+ rc=if cmd=="build"&&_is_web(fl.target): _emit_web_bundle(paths,&sm,sm.main_fn,fl.release,fl.unchecked,out,str.path_stem(fl.files[0])) elif cmd=="build"&&_is_shared(fl.target): _emit_shared(paths,&sm,fl,out) else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out)
  t3=os.now_ns()
  if fl.timings: print_timings(t1-t0,t2-t1,"emit",t3-t2,t3-t0)
  rc
@@ -250,7 +279,8 @@ _cmd_compile(cmd str,st,n uint) int:
   if ent.len==0: return 2
   fl.files.push(ent)
  if cmd=="build":
-  out=if fl.has_out: fl.out else: _def_out(fl.target)
+  if fl.emit_hdr && !_is_shared(fl.target) { io.eprintln("qq build: --emit-header requires -t dylib or -t so"); return 2 }
+  out=if fl.has_out: fl.out else: _def_out(&paths, fl.target, fl.files[0])
   return _compile(&paths,&fl,cmd,out)
  if fl.target=="interp": return _compile(&paths,&fl,cmd,"")
  web=_is_web(fl.target)

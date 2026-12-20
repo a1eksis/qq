@@ -17,10 +17,30 @@ _fresh_constructor(sm *Sema, id uint) bool:
   ci = sm.einfo[ex.a]; ty = sm.einfo[id].ty
   if ci.rk != RK_FN || sm.fns[ci.r1].recv != NO || !safety_field.simple_call(sm, id): return false
   return _plain(sm, ty) || (safety_field.scalar_storage(sm, ty) && safety_field.fresh_storage(sm, ci.r1, ty))
+ if ex.kind == EK_STR: return sm.einfo[id].ty == T_STR
  if ex.kind == EK_FSTR:
   for i..ex.c { if fstr.expr_may_exit(sm.ctx, sm.ctx.ids[ex.a + i]): return false }
   return true
  _plain(sm, sm.einfo[id].ty) && !fstr.expr_may_exit(sm.ctx, id)
+
+// Only scalar field writes can intervene between construction and return.
+_local_constructor(sm *Sema, fid uint) uint:
+ f=sm.fns[fid]; ctx=sm.ctx
+ if f.body_n<3 || f.req_n!=0 || f.ens_n!=0: return NO
+ end=f.body_s+f.body_n-1; last=ctx.stmts[ctx.ids[end]]
+ if !(last.kind in SK_EXPR,SK_RETURN) || last.a==NO: return NO
+ init=safety_util.local_init(sm,ctx.ids[f.body_s],last.a)
+ if init==NO: return NO
+ for i in f.body_s+1..end:
+  s=ctx.stmts[ctx.ids[i]]
+  if s.kind==SK_ASSIGN:
+   if !reserve.scalar_leaf(sm,s.c): return NO
+  elif s.kind!=SK_INCDEC: return NO
+  place=ctx.exprs[s.a]
+  if place.kind!=EK_FIELD || !_plain(sm,sm.einfo[s.a].ty): return NO
+  base=sm.einfo[place.a]
+  if base.rk!=RK_LOCAL || base.r1!=sm.einfo[last.a].r1: return NO
+ init
 
 _fresh_base(sm *Sema, base uint, storage bool) bool:
  id = base
@@ -38,6 +58,7 @@ _fresh_base(sm *Sema, base uint, storage bool) bool:
   n = f.body_n; start = f.body_s; fid = ci.r1
   if storage && safety_field.fresh_storage(sm, fid, sm.einfo[base].ty): return true
   v = safety_util.getter_result(sm, fid)
+  if v == NO && n > 2: v = _local_constructor(sm, fid)
   if v == NO && n == 2:
    first = sm.ctx.stmts[sm.ctx.ids[start]]; last = sm.ctx.stmts[sm.ctx.ids[start + 1]]
    if first.kind == SK_GUARD && first.b == GK_FAIL && !fstr.expr_may_exit(sm.ctx, first.a):
@@ -55,12 +76,25 @@ plan_projection(sc *SCtx, id, base uint, dest byte) uses alloc mem io:
  if sc.warn_leaks && !sc.dl.pend_seen.has(base): safety_borrow.warn_projection(sc, base)
 
 // Receiver identity must survive dispatch, and the result must outlive it independently.
-plan_receiver(sc *SCtx, fid, recv uint) bool uses alloc mem:
+// A static literal stored into the receiver survives all argument cleanup.
+_stores_static(sc *SCtx, fid, id uint) bool:
+ sm=sc.sm; rows=sc.sum.stores.spans[fid]
+ if rows.n==0: return true
+ if rows.n!=1: return false
+ mask=sc.sum.stores.rows[rows.start]; call=sm.ctx.exprs[id]
+ for i..call.ival:
+  arg=sm.ctx.cargs[call.d+i].val
+  if sm.einfo[arg].ty!=T_STR || sm.ctx.exprs[arg].kind!=EK_STR: continue
+  pi=safety_util.arg_to_param(sm,id,i)
+  if pi<63: mask&=~(1<<(pi+1))
+ mask==0
+
+plan_receiver(sc *SCtx, fid, recv, id uint) bool uses alloc mem:
  sm = sc.sm
  if sc.dl.fid == NO || !sc.sum.is_owning_expr(sm, recv): return false
  f = sm.fns[fid]
- if f.ret != T_VOID && (sm.is_opt(f.ret) || !_plain(sm, f.ret)): return false
- if sc.sum.closes_slot(fid, 0) || sc.sum.stores_to_global(fid, 0) || sc.sum.stores.has(fid): return false
+ if !fstr.independent_result(sm, f.ret, f.fallible): return false
+ if sc.sum.closes_slot(fid, 0) || sc.sum.stores_to_global(fid, 0) || !_stores_static(sc, fid, id): return false
  if sm.ctx.exprs[recv].kind == EK_FSTR && sm.einfo[recv].r3 != 0: return false
  storage = safety_field.scalar_storage(sm, sm.einfo[recv].ty)
  if !_fresh_base(sm, recv, storage): return false

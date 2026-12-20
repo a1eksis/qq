@@ -196,7 +196,6 @@ pub(super) struct SCtx {
     pub tail_owners: FxMap<ExprId, (OwnerPair, FxSet<VarId>)>,
     pub ret_snap: Option<super::safety_defer::RetSnap>,
     pub defer_base: usize,
-    pub seen_e114: FxSet<u32>,
     pub seen_e122: FxSet<(u32, u32)>,
     pub seen_e123: FxSet<u32>,
     pub seen_e130: FxSet<u32>,
@@ -231,8 +230,8 @@ impl SCtx {
 }
 
 impl Checker<'_> {
-    pub(super) fn emit_e114(&mut self, sc: &mut SCtx, id: ExprId, span: Span, msg: String) {
-        if sc.seen_e114.insert(id.0) { self.diags.error("E114", span, msg); }
+    pub(super) fn emit_e114(&mut self, id: ExprId, span: Span, msg: String) {
+        if self.seen_e114.insert(id.0) { self.diags.error("E114", span, msg); }
     }
 
     pub(super) fn emit_e122(&mut self, sc: &mut SCtx, span: Span, msg: String) {
@@ -359,7 +358,7 @@ impl Checker<'_> {
                     target = *base;
                 }
                 Expr::Index { base, .. } => {
-                    if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice(_) | Ty::Bytes)) { derefed = true; }
+                    if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes)) { derefed = true; }
                     via_idx = true;
                     target = *base;
                 }
@@ -409,7 +408,7 @@ impl Checker<'_> {
     pub(super) fn can_skip_e130(&self, arena: &Arena, mut id: ExprId) -> bool {
         loop {
             let t = self.expr_ty[id.0 as usize];
-            if t == NO_TY || matches!(self.types.get(t), Ty::Ptr { .. } | Ty::Slice(_) | Ty::Str | Ty::Bytes | Ty::Iface(_) | Ty::Closure { .. }) || self.vec_buf_elem(t).is_some() {
+            if t == NO_TY || matches!(self.types.get(t), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes | Ty::Iface(_) | Ty::Closure { .. }) || self.vec_buf_elem(t).is_some() {
                 return false;
             }
             match arena.get_expr(id).0 {
@@ -452,6 +451,7 @@ impl Checker<'_> {
     pub(super) fn bind_globals(&self, arena: &Arena, vid: VarId, val: ExprId, sc: &SCtx, st: &mut State) {
         self.note_const_view(vid, self.expr_ty[val.0 as usize], st);
         self.bind_field(arena, vid, val, sc, st);
+        if self.globals.is_empty() || self.is_ty(val, |t| matches!(t, Ty::Bool | Ty::Int { .. } | Ty::Float { .. })) { return; }
         let mut gs = FxSet::default();
         self.expr_globals(arena, val, sc, st, &mut gs);
         set_opt_map(&mut st.glob_alias, vid, gs);

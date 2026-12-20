@@ -200,7 +200,7 @@ impl Checker<'_> {
         match *self.types.get(ty) {
             Ty::Int { signed: true, .. } => "int", Ty::Int { signed: false, .. } => "uint",
             Ty::Float { .. } => "float", Ty::Bool => "bool", Ty::Void => "void", Ty::Str => "str",
-            Ty::Bytes => "bytes", Ty::Slice(_) => "slice", Ty::Array { .. } => "array",
+            Ty::Bytes => "bytes", Ty::Slice { .. } => "slice", Ty::Array { .. } => "array",
             Ty::Ptr { .. } => "ptr", Ty::Opt(_) => "opt",
             Ty::Struct(sid) => if self.types.structs[sid.0 as usize].name.starts_with("__tup$") { "tuple" } else { "struct" },
             Ty::Enum(_) => "enum", Ty::Iface(_) => "iface", Ty::FnPtr { .. } => "fn",
@@ -413,7 +413,7 @@ impl Checker<'_> {
             TypeExpr::Qual(m, n) if n == "type" && let Some(fb) = ec.find_field(m) => TypeExpr::Named(format!("__rf${}", fb.fty.0)),
             TypeExpr::Generic { module, name, args } => TypeExpr::Generic { module: module.clone(), name: name.clone(), args: args.iter().map(|a| self.rf_expand_te(a, ec)).collect() },
             TypeExpr::Ptr { is_const, inner } => TypeExpr::Ptr { is_const: *is_const, inner: Box::new(self.rf_expand_te(inner, ec)) },
-            TypeExpr::Slice(inner) => TypeExpr::Slice(Box::new(self.rf_expand_te(inner, ec))),
+            TypeExpr::Slice { is_const, inner } => TypeExpr::Slice { is_const: *is_const, inner: Box::new(self.rf_expand_te(inner, ec)) },
             TypeExpr::Array { inner, len } => TypeExpr::Array { inner: Box::new(self.rf_expand_te(inner, ec)), len: len.clone() },
             TypeExpr::Opt(inner) => TypeExpr::Opt(Box::new(self.rf_expand_te(inner, ec))),
             TypeExpr::FnPtr { params, ret } => TypeExpr::FnPtr { params: params.iter().map(|p| self.rf_expand_te(p, ec)).collect(), ret: ret.as_ref().map(|r| Box::new(self.rf_expand_te(r, ec))) },

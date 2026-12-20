@@ -370,7 +370,7 @@ impl Checker<'_> {
         };
         match arena.get_expr(arg).0 {
             Expr::AddrOf(inner) => return self.push_address((arena, sum, st), sc, *inner, eff_mut, out),
-            Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Slice(_) | Ty::Bytes)) =>
+            Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Slice { .. } | Ty::Bytes)) =>
                 return self.push_arg_borrows(arena, *base, eff_mut, sum, sc, st, out),
             Expr::Field { base, name } if name == "ptr" && matches!(self.expr_res.get(base), Some(ExprRes::SelfField(..) | ExprRes::Global(..))) => {
                 let bt = self.expr_ty[base.0 as usize];
@@ -431,7 +431,7 @@ impl Checker<'_> {
                 Expr::Field { base, .. } => { if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) { derefed = true; } id = *base; }
                 Expr::Index { base, .. } => {
                     let bt = self.expr_ty[base.0 as usize];
-                    if bt != NO_TY && (matches!(self.types.get(bt), Ty::Ptr { .. } | Ty::Slice(_) | Ty::Bytes) || self.vec_buf_elem(bt).is_some()) { derefed = true; }
+                    if bt != NO_TY && (matches!(self.types.get(bt), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes) || self.vec_buf_elem(bt).is_some()) { derefed = true; }
                     id = *base;
                 }
                 Expr::Cast { inner, .. } => id = *inner,

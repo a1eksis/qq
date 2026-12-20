@@ -5,6 +5,7 @@ mod collect;
 mod consts;
 mod defaults;
 mod destruction;
+mod drop_projection;
 mod effects;
 mod expr;
 mod fstr;

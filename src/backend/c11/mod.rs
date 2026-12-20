@@ -272,7 +272,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
 fn emit_body(s: &mut String, prog: &MirProgram, live: &[bool], ptr_params: &[Vec<bool>]) {
     for (i, f) in prog.fns.iter().enumerate() {
         if live[i] {
-            emit::emit_sig(s, f, &ptr_params[i]);
+            emit::emit_sig(s, prog, f, &ptr_params[i]);
             s.push_str(";\n");
         }
     }

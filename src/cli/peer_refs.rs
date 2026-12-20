@@ -148,7 +148,7 @@ impl<'a> Visit<'a> for Peers<'a> {
                 else { self.prelude(name); }
                 for a in args { self.ty(a); }
             }
-            TypeExpr::Ptr { inner, .. } | TypeExpr::Array { inner, .. } | TypeExpr::Slice(inner) | TypeExpr::Opt(inner) => self.ty(inner),
+            TypeExpr::Ptr { inner, .. } | TypeExpr::Array { inner, .. } | TypeExpr::Slice { inner, .. } | TypeExpr::Opt(inner) => self.ty(inner),
             TypeExpr::FnPtr { params, ret } | TypeExpr::Closure { params, ret, .. } => {
                 for p in params { self.ty(p); }
                 if let Some(t) = ret { self.ty(t); }

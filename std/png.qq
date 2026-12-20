@@ -19,7 +19,7 @@ struct Image:
 Image.as_bytes() []byte: px.as_slice()
 Image.close() uses alloc: px.close()
 
-_adler32(data []byte) word:
+_adler32(data const []byte) word:
  s1 uint = 1; s2 uint = 0; i uint = 0; n = data.len
  while i < n:
   rem = n - i
@@ -41,16 +41,16 @@ _abs8(b byte) uint { v = b as uint; if v < 128: v else: 256 - v }
 
 _push_be32(out *str.Buf, v uint) uses alloc:
  b byte[4] = [((v >> 24) & 0xff) as byte, ((v >> 16) & 0xff) as byte, ((v >> 8) & 0xff) as byte, (v & 0xff) as byte]
- out.push(b[..] as str)
+ out.push(b)
 
-_write_chunk(out *str.Buf, tag str, payload []byte) uses alloc:
+_write_chunk(out *str.Buf, tag str, payload const []byte) uses alloc:
  out.reserve(12 + payload.len)
  _push_be32(out, payload.len)
  out.push(tag)
- if payload.len > 0: out.push(payload as str)
+ if payload.len > 0: out.push(payload)
  _push_be32(out, bytes.crc32_bytes(payload, bytes.crc32(tag)) as uint)
 
-_encode_raw(w, h, bpp uint, ctype byte, src []byte, out *str.Buf)!PngErr uses alloc:
+_encode_raw(w, h, bpp uint, ctype byte, src const []byte, out *str.Buf)!PngErr uses alloc:
  if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM || bpp == 0 || bpp > 4: fail badsize
  stride = w * bpp
  if src.len != h * stride: fail badsize
@@ -76,10 +76,10 @@ _encode_raw(w, h, bpp uint, ctype byte, src []byte, out *str.Buf)!PngErr uses al
    prev = src[row_off - stride..row_off]
    if prev.len != stride: fail badsize
    // Repeated rows have zero Up residual. Only all-zero rows tie with None or Sub.
-   if (row as str) == (prev as str):
+   if row == prev:
     filt.push_byte(if blank: 0 else: 2)
     bytes.fill(c2, 0)
-    filt.push(c2 as str)
+    filt.push(c2)
     continue
    for x..stride:
     cur = row[x]; up = prev[x]
@@ -94,10 +94,10 @@ _encode_raw(w, h, bpp uint, ctype byte, src []byte, out *str.Buf)!PngErr uses al
   if sum2 < best_s { best_s = sum2; best_f = 2 }
   if sum4 < best_s { best_f = 4 }
   filt.push_byte(best_f)
-  if best_f == 0: filt.push(row as str)
-  elif best_f == 1: filt.push(c1 as str)
-  elif best_f == 2: filt.push(c2 as str)
-  else: filt.push(c4 as str)
+  if best_f == 0: filt.push(row)
+  elif best_f == 1: filt.push(c1)
+  elif best_f == 2: filt.push(c2)
+  else: filt.push(c4)
  defl = gzip.deflate_str(filt.as_str())
  adler = _adler32(filt[..])
  ihdr byte[13]
@@ -105,7 +105,7 @@ _encode_raw(w, h, bpp uint, ctype byte, src []byte, out *str.Buf)!PngErr uses al
  ihdr[8] = 8; ihdr[9] = ctype
  out.reserve(63 + defl.len)
  out.push(_PNG_SIG)
- _write_chunk(out, "IHDR", ihdr[..])
+ _write_chunk(out, "IHDR", ihdr)
  // Write the zlib envelope straight into IDAT without a second copy of the stream.
  _push_be32(out, defl.len + 6)
  start = out.len
@@ -115,11 +115,11 @@ _encode_raw(w, h, bpp uint, ctype byte, src []byte, out *str.Buf)!PngErr uses al
  _write_chunk(out, "IEND", ihdr[..0])
 
 /// Encodes an RGBA8 image (`w * h * 4` bytes) as an RFC 2083 PNG into `out`.
-encode_rgba(w, h uint, rgba []byte, out *str.Buf)!PngErr uses alloc:
+encode_rgba(w, h uint, rgba const []byte, out *str.Buf)!PngErr uses alloc:
  _encode_raw(w, h, 4, 6, rgba, out)?
 
 /// Encodes an RGB8 image (`w * h * 3` bytes) as an RFC 2083 PNG into `out`.
-encode_rgb(w, h uint, rgb []byte, out *str.Buf)!PngErr uses alloc:
+encode_rgb(w, h uint, rgb const []byte, out *str.Buf)!PngErr uses alloc:
  _encode_raw(w, h, 3, 2, rgb, out)?
 
 _unfilter(rb []byte, h, stride, bpp uint)!PngErr:
@@ -170,7 +170,7 @@ _unfilter(rb []byte, h, stride, bpp uint)!PngErr:
     if lx < stride: row[x] += _paeth(row[lx], prev[x], prev[lx])
   else: fail badpng
 
-_expand_rgba(rb []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses alloc:
+_expand_rgba(rb const []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses alloc:
  stride = w * bpp; row_bytes = stride + 1
  px = vec.with_cap<byte>(w * h * 4)
  if ctype == 6:
@@ -218,8 +218,8 @@ _expand_rgba(rb []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses alloc:
  px
 
 /// Decodes an RFC 2083 PNG (8-bit Gray, RGB, Gray+Alpha, RGBA) into normalized RGBA8 `Image`.
-decode(data []byte) Image!PngErr uses alloc:
- if data.len < 33 || (data[..8] as str) != _PNG_SIG: fail badpng
+decode(data const []byte) Image!PngErr uses alloc:
+ if data.len < 33 || data[..8] != _PNG_SIG: fail badpng
  pos uint = 8; w uint = 0; h uint = 0; ctype byte = 0
  seen_ihdr = false; seen_idat = false; seen_iend = false; idat_done = false; seen_plte = false
  idat = str.buf_new()
@@ -245,7 +245,7 @@ decode(data []byte) Image!PngErr uses alloc:
   elif tag == "IDAT":
    if idat_done: fail badpng
    if clen > 268_435_456 - idat.len: fail oom
-   idat.push(cdata as str); seen_idat = true
+   idat.push(cdata); seen_idat = true
   elif tag == "IEND":
    if clen != 0: fail badpng
    seen_iend = true; break
@@ -269,11 +269,11 @@ decode(data []byte) Image!PngErr uses alloc:
  px = _expand_rgba(raw[..], w, h, bpp, ctype)
  Image{=w =h =px}
 
-_dec_err(d []byte) uint uses alloc:
+_dec_err(d const []byte) uint uses alloc:
  _ = decode(d) !badpng: return 1 !crc: return 2 !deflate: return 3 !oom: return 4 !badsize: return 5
  0
 
-_build_raw_png(w, h uint, ctype byte, filt_rows []byte, split_idat bool, out *str.Buf) uses alloc:
+_build_raw_png(w, h uint, ctype byte, filt_rows const []byte, split_idat bool, out *str.Buf) uses alloc:
  ihdr byte[13]; bytes.write_u32_be(ihdr[..], 0, w); bytes.write_u32_be(ihdr[..], 4, h)
  ihdr[8] = 8; ihdr[9] = ctype
  defl = gzip.deflate(filt_rows); adler = _adler32(filt_rows)

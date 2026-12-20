@@ -3,6 +3,57 @@ from . import ALL_RT_INTERP_PROFILES, Case
 
 CASES = [
     Case(
+        "call_explicit_receiver", "temporal", "run", "pass",
+        """import std/vec
+struct Box: ids vec.Vec<uint>, seq uint
+bump(b *Box) uint { b.seq++; b.seq }
+put(b *Box,n uint): b.seq+=n
+Box.next() uint { seq++; seq }
+Box.add(n uint): seq+=n
+Box.run() uses alloc:
+ put(self,bump(self))
+ put(self,self.next())
+ self.add(bump(self))
+ self.ids.push(bump(self))
+main() uses alloc:
+ b=Box{ids=vec.new<uint>()}
+ b.run()
+ assert(b.seq==15 && b.ids[0]==15)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "call_copied_scalar", "temporal", "run", "pass",
+        """mut g uint=3
+bump(p *uint) uint { *p+=1; *p }
+take(p *uint,n uint): *p+=n
+main() uses mem:
+ x=g
+ take(&x,bump(&x))
+ assert(x==8 && g==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "format_eq", "arith", "run", "pass",
+        """step(p *uint) uint { *p+=1; *p }
+eq(a,b str) bool: false
+gate(ok bool) uint!bad { ok else bad; 9 }
+pair(ok bool) bool!bad uses alloc: f"{9}"==f"{gate(ok)?}"
+check(str str) uses alloc panic:
+ assert(str==f"{str}" && f"{str}"==str)
+ assert(f"{str}!"!=str && str!=f"{str}!")
+main() uses alloc panic:
+ check("ok"); check(""); check("λ\\x00x")
+ i=0
+ assert(f"{step(&i)}2"==f"1{step(&i)}" && i==2)
+ assert(f"{step(&i)}"==f"{3}" && i==3)
+ assert(i==3 || f"{step(&i)}"=="4")
+ assert(i==3)
+ a=pair(true) !bad: false
+ b=pair(false) !bad: false
+ assert(a && !b)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "aggregate_operand_order", "arith", "run", "pass",
         """struct Item: x uint
 step(p *uint) uint { *p+=1; *p }

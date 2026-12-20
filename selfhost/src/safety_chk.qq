@@ -35,8 +35,8 @@ match_has_const_arr(sm *Sema, a_s, a_n uint) bool:
 check_tail_compat(fc *chk.FnCtx, bs, bn, fr, to, fi, ln, col uint) uses alloc mem io:
  sm = fc.sm
  if !fc.report || fr == T_ERR || to == T_ERR || to == NO: return
- tin = sm.unwrap_opts(to); tk = sm.tys[tin].kind
- if !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && (tk == K_SLICE || tk == K_BYTES) && block_has_const_arr(sm, bs, bn):
+ tin = sm.unwrap_opts(to)
+ if !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && sm.is_mut_slice(tin) && block_has_const_arr(sm, bs, bn):
   err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
   return
  if bn > 0:
@@ -59,8 +59,8 @@ unify_arm(fc *chk.FnCtx, a ArmRes, et, bs, bn uint, req_c, strict_v bool, fi, ln
   if oth != T_VOID && req_c && fc.report && (strict_v || has_nonnull_default0(sm, oth)):
    suggest.typed(sm, "E116", fi, ln, col, "incompatible branch types: expected", oth, ", got 'void'")
   return ArmRes{ty=if strict_v: oth else: T_VOID ca=ca div=false}
- u = sm.unify(a.ty, et); uin = sm.unwrap_opts(u); uk = sm.tys[uin].kind
- if req_c && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && ca && (uk == K_SLICE || uk == K_BYTES):
+ u = sm.unify(a.ty, et); uin = sm.unwrap_opts(u)
+ if req_c && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && ca && sm.is_mut_slice(uin):
   err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
  elif req_c && fc.report && !sm.can_widen(et, a.ty) && !sm.can_widen(a.ty, et):
   ef = fi; el = ln; ec = col
@@ -118,8 +118,8 @@ check_catch_arm(fc *chk.FnCtx, it, at, bs, bn uint, need_val bool, fi, ln, col u
  block_has_const_arr(sm, bs, bn)
 
 check_arr_const(fc *chk.FnCtx, a_s, a_n, ety uint) uses alloc mem io:
- sm = fc.sm; ein = sm.unwrap_opts(ety); ek = sm.tys[ein].kind
- if !fc.report || fc.in_trust || (fc.decl_eff & EFF_MEM) != 0 || (ek != K_SLICE && ek != K_BYTES): return
+ sm = fc.sm; ein = sm.unwrap_opts(ety)
+ if !fc.report || fc.in_trust || (fc.decl_eff & EFF_MEM) != 0 || !sm.is_mut_slice(ein): return
  for i..a_n:
   el = sm.ctx.ids[a_s + i]
   if sm.einfo[el].is_const_arr:
@@ -184,6 +184,8 @@ has_no_empty_std(sm *Sema, from_m, ty, d uint) bool:
 
 report_const_write(fc *chk.FnCtx, st Stmt, rk uint) uses alloc mem io:
  ctx=fc.sm.ctx
+ // Remember only emitted writes. Silent inference still counts errors to schedule rechecks.
+ if !ctx.silent && !set_has_add(&fc.sm.seen_e114,st.a): return
  msg="cannot mutate through 'const' pointer or immutable target"
  if rk==RK_SELF: msg="cannot assign to method receiver 'self'"
  elif rk in RK_LOCAL,RK_CAPTURE:
@@ -270,9 +272,9 @@ cast_needs_mem(fc *chk.FnCtx, inner, fr, to uint) bool:
  is_c = inner != NO && (sm.einfo[inner].is_const_arr || is_const_lval(fc, inner))
  if (ft.kind == K_BYTES || ft.kind == K_STR) && tt.kind == K_STR: return false
  if (ft.kind == K_SLICE || ft.kind == K_ARRAY) && ft.a == T_U8 && tt.kind == K_STR: return false
- if (ft.kind == K_SLICE || ft.kind == K_ARRAY) && ft.a == T_U8 && tt.kind == K_BYTES && !is_c: return false
- if ft.kind == K_BYTES && tt.kind == K_SLICE && tt.a == T_U8: return false
- if (ft.kind == K_SLICE || ft.kind == K_ARRAY) && tt.kind == K_SLICE && ft.a == tt.a && !is_c: return false
+ if tt.kind == K_BYTES && (ft.kind in K_SLICE,K_ARRAY) && ft.a == T_U8 && !ft.flag && !is_c: return false
+ if tt.kind == K_SLICE && (ft.kind in K_BYTES,K_STR) && sm.can_widen(fr,to): return false
+ if tt.kind == K_SLICE && (ft.kind in K_SLICE,K_ARRAY) && sm.can_widen(fr,to) && (tt.flag || !is_c): return false
  if ft.kind == K_PTR && !ft.flag && tt.kind == K_PTR && tt.flag && ft.a == tt.a: return false
  if ft.kind == K_PTR && tt.kind == K_INT: return false
  if tt.kind == K_OPT && tt.a == fr: return false

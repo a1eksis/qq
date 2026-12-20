@@ -75,11 +75,10 @@ fn constant_receivers_and_slices() {
 
     // Coalesce and Slice propagate const_arr_exprs
     dir.rejects("qq", "const K byte[4] = [1, 2, 3, 4]\nf(o ?byte[4]):\n b bytes = o ?? K\n _ = b\n", "E114");
-    dir.rejects(
-        "sl",
-        "const K byte[4] = [1, 2, 3, 4]\nf(c bool, a byte[4]):\n s = (if c: K else: a)[0..2]\n _ = s\n",
-        "E114",
-    );
+    let mixed = "const K byte[4] = [1, 2, 3, 4]\nf(c bool, a byte[4]):\n";
+    dir.accepts("sl", &format!("{mixed} s = (if c: K else: a)[0..2]\n _ = s[0]\n"));
+    dir.rejects("sl_mut", &format!("{mixed} s bytes = (if c: K else: a)[0..2]\n _ = s\n"), "E114");
+    dir.rejects("sl_write", &format!("{mixed} s = (if c: K else: a)[0..2]\n s[0]=9\n"), "E114");
 }
 
 #[test]

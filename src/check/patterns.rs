@@ -55,7 +55,7 @@ impl Checker<'_> {
             }
         } else if ty == self.types.str_ {
             let ok = matches!(*self.types.get(st), Ty::Str | Ty::Bytes)
-                || matches!(*self.types.get(st), Ty::Slice(e) | Ty::Array { inner: e, .. } if e == self.types.u8_);
+                || matches!(*self.types.get(st), Ty::Slice { inner: e, .. } | Ty::Array { inner: e, .. } if e == self.types.u8_);
             if !ok { self.diags.error("E116", span, format!("string constant '{name}' cannot match '{}'", self.types.display(st))); }
         } else if matches!(*self.types.get(st), Ty::Str | Ty::Bytes) {
             self.diags.error("E116", span, format!("non-string constant '{name}' cannot match '{}'", self.types.display(st)));

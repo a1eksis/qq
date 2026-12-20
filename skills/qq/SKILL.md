@@ -1,8 +1,8 @@
 ---
 name: qq
-description: Write, inspect, verify, package, format, compile, and diff-test qq v0.7.9 code.
+description: Write, inspect, verify, package, format, compile, and diff-test qq v0.8.0 code.
 ---
-# qq v0.7.9
+# qq v0.8.0
 Use `bin/qq` (self-hosted compiler; Stage 0 `qqc` is the Rust bootstrap fallback). See `ai.txt` for full language quick-reference, `SPEC.md` for formal rules, and `qq explain E### [--json]` for offline diagnostic help.
 
 ## CLI & Agent Workflows
@@ -13,15 +13,16 @@ Use `bin/qq` (self-hosted compiler; Stage 0 `qqc` is the Rust bootstrap fallback
 - `qq m` (`map --summary`), `qq s` (`sigs --no-deps --lines`, parse-only unless `--layout`), `qq x Name [-b N]` (`context --dense`, UTF-8 byte cap `N>=4`), `qq sym Name|T.m [--dense]`, `qq refs Name [--count]`, `qq impact Name [--tests] [--count] [--json]` (transitive static callers), `qq find "terms" --json` (top 5 public std sigs by word prefixes), `qq std [mod]`.
 - `qq serve [files...]` reuses checked code across requests. Send one query per line (`c`, `safety`, `cost`, `s`, `x Name [-b N]`, `refs Name [--count]`, `impact Name [--tests] [--count]`, `find TERMS...`). Each reply is JSON. `find parse decimal` searches the SDK even if the project fails to compile. EOF exits.
 - `qq fmt [--canon|--pretty|--dense] [--check|-w]`, `qq audit`, `qq doc`, `qq init <name>`, `qq lsp`, packages `qq get|add|rm|sync|tidy|list|pkg-verify|cache|info` (SHA-256 locks, `$QQ_CACHE` or `~/.qq/pkg`).
-- `qq build -t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11 [-O0..-O3] [--release] [--unchecked] [--freestanding] [--stack-limit N] [-o out]`; `qq run` / `qq test` also accept `-t interp` (`aarch64` emits signed Mach-O directly; `native` uses clang; `web` emits browser WASM+JS).
+- `qq build -t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|dylib|so|c11 [--emit-header[=path]] [-O0..-O3] [--release] [--unchecked] [--freestanding] [--stack-limit N] [-o out]`; `qq run` / `qq test` also accept `-t interp` (`aarch64` emits signed Mach-O directly; `dylib`/`so` emits a shared library + optional C11/C++11 header without requiring `main()`; `native` uses clang; `web` emits browser WASM+JS).
 
-## Syntax & Modern v0.7.9 Idioms
+## Syntax & Modern v0.8.0 Idioms
 - 1 file = 1 module; public by default (`_name` private); peer & std auto-resolve (`mod.sym`), optional `import p [as a]`, `import m.*`, `import m: A, B`. Prelude preloads `Vec`, `Buf`.
-- Types: `byte`(u8) `half`(u16) `word`(u32) `uint`(u64 default) `i8..i32` `int`(i64) `f32` `f64` `bool` `void` `str`(immut) `bytes`(mut) `[]T` `T[N]` `?T` `*T` `const *T` `(A,B)` `fn(A)R` `Fn(A)R` (stack closure `|x| x+1`), generics, tagged enums, structural `iface` (16B `{data,vtbl}`, `&x` coerces).
+- Types: `byte`(u8) `half`(u16) `word`(u32) `uint`(u64 default) `i8..i32` `int`(i64) `f32` `f64` `bool` `void` `str`(immut) `bytes`(mut) `[]T`(mut) `const []T`(read) `T[N]` `?T` `*T` `const *T` `(A,B)` `fn(A)R` `Fn(A)R` (stack closure `|x| x+1`), generics, tagged enums, structural `iface` (16B `{data,vtbl}`, `&x` coerces).
 - Decls & syntax: `x=e` (`x T=e` fresh), `mut g=0`, `const K T[N]=[...]`/`T[_]` (untyped int/str `const` narrows in range), col-0 methods `T.m(x):` (fields bare; E114 blocks rebinding `self`/`for` vars), grouped types apply left (`a, b *T`), trailing constant defaults `scale(x, k=3) uint: x*k`, `Pt{=y x}` shorthand, L-to-R named args `f(b=g() a=h())`, `Box.Data(x)` inference, nested `Box<Pair<uint,int>>`. Unbraced `: a; b` fails E017; use `{ a; b }` or indent; `=`/`:=` may precede one indented expr.
 - Iteration & matching: `for i..n`, `for _..n`, `for i in a..b`/`a..=b`, `for x in v` / `for i, x in v` (arrays, slices, `str`, `bytes`, `Vec`, `Buf`), `vec.zeros<T>(n)`. `match` supports exhaustive bools, ranges, strings, `.V`/`E.V(a,b)`, OR-patterns `a|b` binding identical name/type sets, and `_: {}`.
 - Optionals & errors: `opt==none`/`!=none` (non-consuming), `opt ?? v`, `x=opt else return v|break|continue|tag|trap()|{...}`, `opt?`, guards `cond else tag|{...; return}`. Errors: `type E=a|b`, `E-b`, `!a|b`/`!f()`, `fail a`, handle via `?`, `catch`, `!tag:`, `_=f()`.
-- Formatted strings (`f"..."`): pass directly to `puts`, `eputs`, or synchronous `str` params (`web.set_text(el, f"{n}%")`, `str.starts_with(f"{x}", "1")`)—compiler keeps the temp `Buf` alive through the call (bind `Buf` + `.as_str()` if retained longer). `b.push(f"k={v}")` appends in place.
+- Use `const []T` for read-only inputs that can overlap, as in `dot(xs,xs)`. Arrays and mutable slices work directly. `const []byte` also accepts `str`.
+- Pass formatted literals to synchronous `str` parameters in `web.set_text(el,f"{n}%")`, `u.label(f"Count {n}")` or `puts(f"{v}")`. For a retained view, keep a named buffer alive and pass `.as_str()`. Use `b.push(f"k={v}")` to append in place.
 - Compile-time reflection: `T.name`/`kind`/`size`/`align`/`field_count`/`variant_count`/`has_close` and `for i, f in T.fields:` (`f.name`/`offset`/`type`/`get(v)`/`ptr(v)`) with comptime `if`/`match` pruning.
 
 ## Safety, M3b Auto-Drop & Effects (No GC, No Lifetimes)

@@ -11,8 +11,8 @@ fn has_const_view(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>, indirect: b
     if ty == NO_TY || seen.contains(&ty) { return false; }
     seen.push(ty);
     match *types.get(ty) {
-        Ty::Str | Ty::Ptr { is_const: true, .. } => true,
-        Ty::Slice(i) | Ty::Ptr { inner: i, .. } if indirect => has_const_view(types, i, seen, true),
+        Ty::Str | Ty::Ptr { is_const: true, .. } | Ty::Slice { is_const: true, .. } => true,
+        Ty::Slice { inner: i, .. } | Ty::Ptr { inner: i, .. } if indirect => has_const_view(types, i, seen, true),
         Ty::Opt(i) | Ty::Array { inner: i, .. } => has_const_view(types, i, seen, indirect),
         Ty::Struct(s) => types.structs[s.0 as usize].fields.iter().any(|f| has_const_view(types, f.ty, seen, indirect)),
         Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| has_const_view(types, *ft, seen, indirect))),
@@ -50,7 +50,7 @@ impl Checker<'_> {
     // Snapshot both kinds of edges together, before arm-local names go out of scope.
     pub(super) fn save_tail_owners(&self, arena: &Arena, id: ExprId, owners: OwnerPair, sc: &mut SCtx, st: &State) {
         let mut via = FxSet::default();
-        if owners.0.len() > 1 && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice(_) | Ty::Iface(_))) {
+        if owners.0.len() > 1 && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_))) {
             for &r in &owners.0 {
                 if self.inherited_owner(arena, id, sc, st, r) { via.insert(r); }
             }
@@ -93,8 +93,8 @@ impl Checker<'_> {
     pub(in super::super) fn note_const_view(&self, vid: VarId, ty: TyId, st: &mut State) {
         if ty == NO_TY || st.const_views.contains(&vid) { return; }
         match self.types.get(ty) {
-            Ty::Str | Ty::Ptr { is_const: true, .. } => { st.const_views.insert(vid); return; }
-            Ty::Ptr { .. } | Ty::Slice(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::Array { .. } | Ty::Opt(_) => {}
+            Ty::Str | Ty::Ptr { is_const: true, .. } | Ty::Slice { is_const: true, .. } => { st.const_views.insert(vid); return; }
+            Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Struct(_) | Ty::Enum(_) | Ty::Array { .. } | Ty::Opt(_) => {}
             _ => return,
         }
         let mut seen = Vec::new();
@@ -126,7 +126,7 @@ impl Checker<'_> {
                     if self.is_ty(base, |t| matches!(t, Ty::Ptr { .. })) {
                         steps.push(Step::Deref);
                         cur = base;
-                    } else if self.is_ty(base, |t| matches!(t, Ty::Slice(_) | Ty::Bytes)) {
+                    } else if self.is_ty(base, |t| matches!(t, Ty::Slice { .. } | Ty::Bytes)) {
                         steps.push(Step::Slice);
                         cur = Self::store_base(arena, base);
                     } else {
@@ -221,7 +221,7 @@ impl Checker<'_> {
             if row == 0 && args.len() < limit { continue; }
             if d != 0 {
                 let Some(ty) = self.call_param_type(callee, self.expr_res.get(&id), d - 1) else { continue };
-                if !matches!(self.types.get(ty), Ty::Ptr { is_const: false, .. } | Ty::Slice(_))
+                if !matches!(self.types.get(ty), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. })
                     || !can_store_escape(&self.types, self.mod_meta(), ty, &mut Vec::new()) { continue; }
             }
             let base = Self::store_base(arena, peel_casts(arena, target));
@@ -282,7 +282,7 @@ impl Checker<'_> {
         if let Some(r) = self.local_root_vid(arena, target, sc) {
             st.alias.insert(r);
             let tt = self.expr_ty[target.0 as usize];
-            if tt != NO_TY && (matches!(self.types.get(tt), Ty::Ptr { .. } | Ty::Slice(_) | Ty::Bytes) || contains_mut_ptr(&self.types, tt, &mut Vec::new()))
+            if tt != NO_TY && (matches!(self.types.get(tt), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes) || contains_mut_ptr(&self.types, tt, &mut Vec::new()))
                 && let Some(bs) = st.borrows.get(&r)
             {
                 st.alias.extend(bs.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !st.inherited.contains(&(r, v))));
@@ -299,7 +299,7 @@ impl Checker<'_> {
             seen.push(ty);
             match *types.get(ty) {
                 Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Closure { .. } => true,
-                Ty::Slice(i) => is_escape_ty(types, i, &mut Vec::new()),
+                Ty::Slice { inner: i, .. } => is_escape_ty(types, i, &mut Vec::new()),
                 Ty::Opt(i) | Ty::Array { inner: i, .. } => rec(types, m, i, seen),
                 Ty::Struct(s) => {
                     if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m.names[i], |i| m.is_std[i]) {
@@ -348,7 +348,7 @@ impl Checker<'_> {
         let tail = |body: &[StmtId]| body.last().is_some_and(|&s|
             matches!(arena.get_stmt(s).0, Stmt::Expr(e) if rooted(*e)));
         loop {
-            if self.const_arr_exprs.contains(&id) || self.is_ty(id, |t| matches!(t, Ty::Ptr { is_const: true, .. } | Ty::Str)) { return true; }
+            if self.const_arr_exprs.contains(&id) || self.is_ty(id, |t| matches!(t, Ty::Ptr { is_const: true, .. } | Ty::Slice { is_const: true, .. } | Ty::Str)) { return true; }
             match self.expr_res.get(&id) {
                 Some(ExprRes::ConstArray(_)) => return true,
                 Some(ExprRes::WithField(wn, ..)) => return sc.with_roots.get(wn).is_some_and(|w| w.is_const),
@@ -378,7 +378,7 @@ impl Checker<'_> {
             _ => return,
         };
         if self.is_const_rooted(arena, base, sum, sc) {
-            self.emit_e114(sc, target, arena.get_expr(target).1, "cannot mutate through 'const' pointer or immutable target".into());
+            self.emit_e114(target, arena.get_expr(target).1, "cannot mutate through 'const' pointer or immutable target".into());
         }
     }
 
@@ -404,7 +404,10 @@ impl Checker<'_> {
                 for a in arms { if let Some(&s) = a.body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 { self.check_const_value(arena, *e, target_ty, sum, sc); } }
             }
             _ if self.is_const_rooted(arena, id, sum, sc) => {
-                self.emit_e114(sc, id, arena.get_expr(id).1, "cannot copy mutable pointer or slice out of 'const' target".into());
+                let msg = if matches!(self.types.get(ty), Ty::Closure { .. }) {
+                    "cannot use a closure from 'const' storage, use 'fn' for noncapturing callbacks"
+                } else { "cannot copy mutable pointer or slice out of 'const' target" };
+                self.emit_e114(id, arena.get_expr(id).1, msg.into());
             }
             _ => {}
         }
@@ -413,13 +416,13 @@ impl Checker<'_> {
     pub(in super::super) fn check_const_match(&mut self, arena: &Arena, scrut: ExprId, bind_ty: TyId, sum: &SafetySummaries, sc: &mut SCtx) {
         if sc.in_trust || sc.fn_has_mem || bind_ty == NO_TY || !contains_mut_ptr(&self.types, bind_ty, &mut Vec::new()) { return; }
         if self.is_const_rooted(arena, scrut, sum, sc) {
-            self.emit_e114(sc, scrut, arena.get_expr(scrut).1, "cannot copy mutable pointer or slice out of 'const' target".into());
+            self.emit_e114(scrut, arena.get_expr(scrut).1, "cannot copy mutable pointer or slice out of 'const' target".into());
         } else { self.check_const_value(arena, scrut, None, sum, sc); }
     }
 
     pub(in super::super) fn check_const_for(&mut self, arena: &Arena, iter: ExprId, elem_ty: TyId, span: Span, sum: &SafetySummaries, sc: &mut SCtx) {
         if !sc.in_trust && !sc.fn_has_mem && elem_ty != NO_TY && contains_mut_ptr(&self.types, elem_ty, &mut Vec::new()) && self.is_const_rooted(arena, iter, sum, sc) {
-            self.emit_e114(sc, iter, span, "cannot iterate mutable pointers or slices out of 'const' target".into());
+            self.emit_e114(iter, span, "cannot iterate mutable pointers or slices out of 'const' target".into());
         }
     }
 
@@ -435,7 +438,7 @@ impl Checker<'_> {
     pub(in super::super) fn check_const_array_lit(&mut self, arena: &Arena, id: ExprId, es: &[ExprId], sum: &SafetySummaries, sc: &mut SCtx) {
         if sc.in_trust || sc.fn_has_mem { return; }
         let et = self.expr_ty[id.0 as usize];
-        let elem_ty = (et != NO_TY).then(|| match *self.types.get(et) { Ty::Array { inner, .. } | Ty::Slice(inner) => Some(inner), _ => None }).flatten();
+        let elem_ty = (et != NO_TY).then(|| match *self.types.get(et) { Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some(inner), _ => None }).flatten();
         for &e in es { self.check_const_value(arena, e, elem_ty, sum, sc); }
     }
 
@@ -448,6 +451,10 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn check_const_call_args(&mut self, arena: &Arena, callee: ExprId, args: &[CallArg], res: Option<&ExprRes>, ord: Option<&[usize]>, sum: &SafetySummaries, sc: &mut SCtx) {
         if sc.in_trust || sc.fn_has_mem || matches!(res, Some(ExprRes::Builtin(_))) { return; }
+        // Invoking Fn also passes the captured environment, even with no explicit arguments.
+        if self.is_ty(callee, |t| matches!(t, Ty::Closure { .. })) {
+            self.check_const_value(arena, callee, None, sum, sc);
+        }
         for (ai, a) in args.iter().enumerate() {
             let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
             if let Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) = res && Self::slot_readonly(sum, *f, pi + 1) {

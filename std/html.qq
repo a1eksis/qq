@@ -42,12 +42,27 @@ Page.raw(pos *uint,name str) str:
   end=i+off; i=end+2
   if name.len>=n-i: break
   j=i+name.len
-  if j<n&&(s[j] in '>','/'||_space(s[j]))&&str.eq_ignore_ascii(s[i..j],name):
-   *pos=if k=str.index_of_byte(s[j..],'>'): j+k+1 else: n
+  if (s[j] in '>','/'||_space(s[j]))&&str.eq_ignore_ascii(s[i..j],name):
+   if s[j]!='>': j=_until(s,j+1,'>')
+   *pos=if j<n: j+1 else: n
    return s[start..end]
  *pos=n; s[start..]
 
 _alnum(c byte) bool: (c|32)-'a'<26||c-'0'<10||c=='_'
+
+_until(s str,i uint,c byte) uint:
+ if off=str.index_of_byte(s[i..],c): i+off else: s.len
+
+_tag_end(s str,i uint) uint:
+ n=s.len
+ while i<n:
+  c=s[i]
+  if c=='>': break
+  i++
+  if c in '\'','"':
+   i=_until(s,i,c)
+   if i<n: i++
+ i
 
 /// Get the next tag, skipping comments and script, style and title content.
 /// End tags retain the leading slash. Pass a buffer to collect intervening text.
@@ -55,10 +70,7 @@ Page.next(pos *uint,text ?*str.Buf=none) ?Tag uses alloc:
  s=src; n=s.len; i=*pos
  while i<n:
   start=i
-  if s[i]!='<':
-   lim=i+64; if lim>n: lim=n
-   while i<lim&&s[i]!='<': i++
-   if i<n&&s[i]!='<': i+=str.index_of_byte(s[i..],'<') ?? (n-i)
+  if s[i]!='<': i=_until(s,i,'<')
   if i>start: if b=text: push_decoded(b,s[start..i])
   if i>=n: break
   i++; if i>=n: break
@@ -69,34 +81,22 @@ Page.next(pos *uint,text ?*str.Buf=none) ?Tag uses alloc:
   if c0=='!'&&i+2<n&&s[i+1]=='-'&&s[i+2]=='-':
    end=str.find(s[i+3..],"-->") else break
    i+=end+6; continue
-  first=i; if c0=='/': i++
-  end_gt=false
+  first=i; i++
   while i<n:
    b=s[i]
-   if b>'>': i++
-   elif b=='>' { end_gt=true; break }
-   elif b=='/'||_space(b): break
-   else: i++
+   if b<='>'&&(b in '>','/'||_space(b)): break
+   i++
   name=s[first..i]; attrs=i
-  if !end_gt:
-   while i<n:
-    c=s[i]
-    if c>'>': i++
-    elif c=='>': break
-    else:
-     i++
-     if c in '\'','"':
-      lim=i+64; if lim>n: lim=n
-      while i<lim&&s[i]!=c: i++
-      if i<n&&s[i]!=c { off=str.index_of_byte(s[i..],c) else { *pos=n; return none }; i+=off }
-      if i>=n { *pos=n; return none }
-      i++
+  if i<n&&s[i]!='>': i=_tag_end(s,i+1)
   if i>=n: break
   *pos=i+1; nl=name.len
   if nl-5<2&&lc0-'s'<2&&((nl==6&&lc0=='s'&&str.eq_ignore_ascii(name,"script"))||(nl==5&&((lc0=='s'&&str.eq_ignore_ascii(name,"style"))||(lc0=='t'&&str.eq_ignore_ascii(name,"title"))))):
    _=raw(pos,name); i=*pos
   else: return Tag{name s[attrs..i]}
  *pos=n; none
+
+// For short spans, look for both the delimiter and '&' in one pass.
+const _SHORT = 16
 
 /// Consume the element and return its decoded, trimmed text, borrowing the input or scratch.
 Page.text(pos *uint,name str,scratch *str.Buf) str uses alloc:
@@ -106,12 +106,12 @@ Page.text(pos *uint,name str,scratch *str.Buf) str uses alloc:
  // A plain label can borrow the source. Start the nested scan at the first tag.
  s=src; n=s.len; start=*pos
  if start>=n { *pos=n; return "" }
- i=start; lim=start+64; lim min=n; has_amp=false
+ i=start; lim=start+_SHORT; lim min=n; has_amp=false
  while i<lim:
   c=s[i]; if c=='<': break
   if c=='&': has_amp=true
   i++
- if i<n&&s[i]!='<' { has_amp=true; i+=str.index_of_byte(s[i..],'<') ?? (n-i) }
+ if i<n&&s[i]!='<' { has_amp=true; i=_until(s,i,'<') }
  if i>=n:
   *pos=n; r=if has_amp: decode(s[start..],scratch) else: s[start..]
   return if r.len==0||(r[0]>' '&&r[r.len-1]>' '): r else: trim(r)
@@ -125,9 +125,9 @@ Page.text(pos *uint,name str,scratch *str.Buf) str uses alloc:
  while i<n:
   start=i; has_amp=false
   if s[i]!='<':
-   lim=i+64; lim min=n
+   lim=i+_SHORT; lim min=n
    while i<lim { c=s[i]; if c=='<': break; if c=='&': has_amp=true; i++ }
-   if i<n&&s[i]!='<' { has_amp=true; i+=str.index_of_byte(s[i..],'<') ?? (n-i) }
+   if i<n&&s[i]!='<' { has_amp=true; i=_until(s,i,'<') }
    if i>start { if has_amp: push_decoded(scratch,s[start..i]) else: scratch.push(s[start..i]) }
   if i>=n: break
   i++; if i>=n: break
@@ -136,28 +136,13 @@ Page.text(pos *uint,name str,scratch *str.Buf) str uses alloc:
   if c0=='!'&&i+2<n&&s[i+1]=='-'&&s[i+2]=='-':
    end=str.find(s[i+3..],"-->") else { i=n; break }
    i+=end+6; continue
-  first=i; if c0=='/': i++
-  end_gt=false
+  first=i; i++
   while i<n:
    b=s[i]
-   if b>'>': i++
-   elif b=='>' { end_gt=true; break }
-   elif b=='/'||_space(b): break
-   else: i++
+   if b<='>'&&(b in '>','/'||_space(b)): break
+   i++
   tn=s[first..i]
-  if !end_gt:
-   while i<n:
-    c=s[i]
-    if c>'>': i++
-    elif c=='>': break
-    else:
-     i++
-     if c in '\'','"':
-      lim=i+64; lim min=n
-      while i<lim&&s[i]!=c: i++
-      if i<n&&s[i]!=c { off=str.index_of_byte(s[i..],c) else { i=n; break }; i+=off }
-      if i>=n: break
-      i++
+  if i<n&&s[i]!='>': i=_tag_end(s,i+1)
   if i>=n: break
   i++; tnl=tn.len
   if tnl-5<2&&lc0-'s'<2&&((tnl==6&&lc0=='s'&&str.eq_ignore_ascii(tn,"script"))||(tnl==5&&((lc0=='s'&&str.eq_ignore_ascii(tn,"style"))||(lc0=='t'&&str.eq_ignore_ascii(tn,"title"))))):
@@ -191,9 +176,7 @@ Tag._read(pos *uint) ?Attr:
   while i<n&&s[i]<=' '&&_space(s[i]): i++
   if i<n&&s[i] in '\'','"':
    q=s[i]; i++; vs=i
-   lim=i+64; if lim>n: lim=n
-   while i<lim&&s[i]!=q: i++
-   if i<n&&s[i]!=q: i+=str.index_of_byte(s[i..],q)??(n-i)
+   i=_until(s,i,q)
    v=s[vs..i]
    if i<n: i++
   else:
@@ -222,9 +205,7 @@ Tag.attr(key str) ?str:
    while i<n&&s[i]<=' '&&_space(s[i]): i++
    if i<n&&s[i] in '\'','"':
     q=s[i]; i++; vs=i
-    lim=i+64; if lim>n: lim=n
-    while i<lim&&s[i]!=q: i++
-    if i<n&&s[i]!=q: i+=str.index_of_byte(s[i..],q)??(n-i)
+    i=_until(s,i,q)
     if hit: v=s[vs..i]
     if i<n: i++
    else:
@@ -261,9 +242,9 @@ Tag.next_attr(it *Attrs,low ?*str.Buf=none,dec ?*str.Buf=none) ?Attr uses alloc:
    while i<n&&_space(s[i]): i++
    if i<n&&s[i] in '\'','"':
     q=s[i]; i++; vs=i
-    lim=i+64; lim min=n
+    lim=i+_SHORT; lim min=n
     while i<lim { c=s[i]; if c==q: break; if c=='&': has_amp=true; i++ }
-    if i<n&&s[i]!=q { has_amp=true; i+=str.index_of_byte(s[i..],q)??(n-i) }
+    if i<n&&s[i]!=q { has_amp=true; i=_until(s,i,q) }
     v=s[vs..i]
     if i<n: i++
    else:
@@ -363,20 +344,12 @@ _entity(b *str.Buf,name str) bool:
 /// Decode common named and decimal/hex character references terminated by a semicolon.
 /// The result borrows the input when unchanged or the caller's reusable scratch buffer.
 decode(s str,scratch *str.Buf) str uses alloc:
- n=s.len; if n==0: return s
- lim=if n<64: n else: 64
- for i..lim { if s[i]=='&' { scratch.clear(); _decode(s,i,scratch); return scratch.as_str() } }
- if lim==n: return s
- i=str.index_of_byte(s[lim..],'&') else return s
- scratch.clear(); _decode(s,lim+i,scratch); scratch.as_str()
+ i=str.index_of_byte(s,'&') else return s
+ scratch.clear(); _decode(s,i,scratch); scratch.as_str()
 
 /// Decode a text span into a buffer, preserving entity boundaries at intervening tags.
 push_decoded(out *str.Buf,s str) uses alloc:
- n=s.len; if n==0: return
- lim=if n<64: n else: 64
- for i..lim { if s[i]=='&' { _decode(s,i,out); return } }
- if lim==n { out.push(s); return }
- if i=str.index_of_byte(s[lim..],'&'): _decode(s,lim+i,out)
+ if i=str.index_of_byte(s,'&'): _decode(s,i,out)
  else: out.push(s)
 
 _decode(s str,i uint,scratch *str.Buf) uses alloc:
@@ -444,3 +417,14 @@ test "nested textarea keeps markup as literal text":
  assert(h.text(&i,"section",&b)=="Form Write </section> & <b> end")
  _=h.next(&i)
  assert(h.text(&i,"button",&b)=="OK"&&i==h.src.len)
+
+test "quoted delimiters and entities across word boundaries":
+ h=parse("12345678<a href='1234567>z' title=\"0123456789abcdef&amp;\">Hi<b title='abc>def'>!</b></a>")
+ p=0; b=str.buf_new(); it=attrs()
+ t=h.next(&p,&b) else { assert(false); return }
+ assert((t.attr("title")??"")=="0123456789abcdef&amp;")
+ a=t.next_attr(&it,none,&b) else { assert(false); return }
+ assert(a.value=="1234567>z"&&b.as_str()=="12345678")
+ x=t.next_attr(&it,none,&b) else { assert(false); return }
+ assert(x.value=="0123456789abcdef&")
+ assert(h.text(&p,"a",&b)=="Hi!"&&p==h.src.len)

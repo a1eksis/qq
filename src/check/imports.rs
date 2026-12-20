@@ -9,7 +9,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn register_modules(&mut self, modules: &mut [Module]) {
-        for (mi, m) in modules.iter().enumerate() { self.mod_names.insert(m.name.clone(), mi); }
+        for (mi, m) in modules.iter().enumerate() {
+            self.mod_names.insert(m.name.clone(), mi);
+            if m.is_std && matches!(m.name.as_str(), "str" | "std_str") {
+                self.mod_names.insert("std/str".into(), mi);
+            }
+        }
         for (mi, m) in modules.iter_mut().enumerate() {
             for imp in &mut m.imports {
                 let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);

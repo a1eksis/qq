@@ -206,12 +206,11 @@ impl Checker<'_> {
 
     // A method borrows its receiver until dispatch returns. Limit implicit cleanup
     // to independent results, known constructors, and non-escaping callees.
-    pub(super) fn plan_receiver(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, func: FnId, recv: ExprId) -> bool {
+    pub(super) fn plan_receiver(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, func: FnId, recv: ExprId, call: ExprId) -> bool {
         if sc.auto.caller.is_none() || !sum.is_owning_expr(&self.types, &self.expr_ty, recv) { return false; }
         let f = &self.fns[func.0 as usize];
-        if (f.ret != self.types.void && !matches!(self.types.get(f.ret), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }))
-            || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
-            || !sum.fn_stores_arg[func.0 as usize].is_empty()
+        if !self.independent_result(f) || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
+            || !self.receiver_stores_static(arena, sum, func, call)
             || matches!(self.expr_res.get(&recv), Some(ExprRes::FStr { pending: true, .. }))
             || !self.fresh_base(arena, recv, self.scalar_storage(recv)) {
             return false;
@@ -375,7 +374,7 @@ impl Checker<'_> {
     fn drops_path(&self, mut ty: TyId, mut path: &str) -> bool {
         if self.explicit_close(ty) { return false; }
         loop {
-            if matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice(_)) { return false; }
+            if matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice { .. }) { return false; }
             if path.is_empty() { return true; }
             match *self.types.get(ty) {
                 Ty::Struct(s) => {

@@ -48,6 +48,13 @@ _dispatch_slots(g *RGen, slots *Vec<uint>, is_ind bool, fn_slot, fx_kind, fx_id 
 
 _emit_fn_call(g *RGen, ex Expr, ei, ci ExprInfo, dst uint) uses alloc mem:
  fid = ci.r1; f = g.sm.fns[fid]
+ if ci.rk == RK_FN && ex.ival == 1 && f.recv == NO && f.par_n == 1 && !f.fallible && f.req_n == 0 && f.ens_n == 0 && f.module < g.sm.ctx.mods.len && g.sm.ctx.mods[f.module].is_std:
+  mn = g.sm.ctx.mods[f.module].name; pt = g.sm.fparams[f.par_s].ty
+  if (mn == "math" || mn == "std_math" || mn == "std/math") && pt == f.ret && ((pt == T_F64 && f.name == "sqrt") || (pt == T_F32 && f.name == "sqrt_f32")):
+   dbl = pt == T_F64; rv64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, pt, 0)
+   g.a.fmv_from_gpr(dbl, FT0, A0); g.a.fsqrt(dbl, FT0, FT0); g.a.fmv_to_gpr(dbl, A0, FT0)
+   g.a.feq(dbl, T0, FT0, FT0); j_ok = g.a.b_fwd(BR_NE, T0, ZERO)
+   g.a.li(A0, if dbl: 0x7ff8000000000000 else: 0x7fc00000); g.a.patch_j_here(j_ok); return
  has_sret = !is_scalar(g.sm, f.ret) && f.ret != T_VOID
  is_m = ci.rk == RK_METHOD
  sret_d = 0; use slots = vec.with_cap<uint>(f.par_n + 2)

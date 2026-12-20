@@ -379,6 +379,10 @@ impl Parser<'_> {
             return TypeExpr::Opt(Box::new(self.parse_bracket_type(named)));
         }
         if self.eat(&TokKind::Const) {
+            if self.eat(&TokKind::LBrack) {
+                self.expect(&TokKind::RBrack, "`]` in `const []T`");
+                return TypeExpr::Slice { is_const: true, inner: Box::new(self.parse_type_in(named)) };
+            }
             self.expect(&TokKind::Star, "`*` after `const`");
             return TypeExpr::Ptr { is_const: true, inner: Box::new(self.parse_type_in(named)) };
         }
@@ -428,7 +432,7 @@ impl Parser<'_> {
 
     fn parse_bracket_type(&mut self, named: bool) -> TypeExpr {
         if self.eat(&TokKind::RBrack) {
-            return TypeExpr::Slice(Box::new(self.parse_type_in(named)));
+            return TypeExpr::Slice { is_const: false, inner: Box::new(self.parse_type_in(named)) };
         }
         let len = self.parse_array_len();
         self.expect(&TokKind::RBrack, "`]`");

@@ -120,7 +120,7 @@ sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
 _has_const_view(sm *Sema, ty uint, seen *Vec<uint>, indirect bool) bool uses alloc:
  if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return false
  seen.push(ty); t = sm.tys[ty]; k = t.kind
- if k == K_STR || (k == K_PTR && t.flag): return true
+ if k == K_STR || ((k in K_PTR,K_SLICE) && t.flag): return true
  if (k in K_OPT,K_ARRAY) || indirect&&(k in K_SLICE,K_PTR): return _has_const_view(sm, t.a, seen, indirect)
  if k == K_STRUCT:
   si = sm.structs[t.a]
@@ -134,7 +134,7 @@ _has_const_view(sm *Sema, ty uint, seen *Vec<uint>, indirect bool) bool uses all
 note_const_view(sc *SCtx, vid, ty uint) uses alloc:
  if vid >= sc.const_views.len || ty == NO || ty == T_ERR || sc.const_views[vid] == 1: return
  t = sc.sm.tys[ty]; k = t.kind
- if k == K_STR || (k == K_PTR && t.flag) { sc.const_views[vid] = 1; return }
+ if k == K_STR || ((k in K_PTR,K_SLICE) && t.flag) { sc.const_views[vid] = 1; return }
  if !(k in K_OPT,K_ARRAY,K_STRUCT,K_ENUM,K_SLICE,K_PTR): return
  // Cache only complete searches. An in-progress traversal can cut cycles at different depths.
  if ty>=sc.view_types.len: safety_arena.zero_bvec(&sc.view_types,sc.sm.tys.len)
@@ -255,7 +255,7 @@ indirect_stores(sc *SCtx,st *State,id,idx,recv,om uint) uses alloc mem io:
    ty=safety_alias.param_type(sm,call.a,dst-1)
    if ty==NO: continue
    t=sm.tys[ty]
-   if !(t.kind==K_SLICE || t.kind==K_PTR && !t.flag) || !safety_util.can_store_escape(sm,ty): continue
+   if !((t.kind in K_SLICE,K_PTR) && !t.flag) || !safety_util.can_store_escape(sm,ty): continue
   target=if i==n: recv else: ctx.cargs[call.d+i].val
   base=safety_alias.store_base(ctx,safety_util.peel_casts(ctx,target))
   place=if ctx.exprs[base].kind==EK_ADDROF: ctx.exprs[base].a else: base
@@ -350,7 +350,7 @@ taint_escape_arg(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc mem i
  safety_borrow.taint_escape_target(sc, st, target, fi, ln, col)
 
 _emit_const_copy(sc *SCtx, id uint, msg str) uses alloc mem io:
- if safety_util.set_has_add(&sc.seen_e114, id):
+ if safety_util.set_has_add(&sc.sm.seen_e114, id):
   ex = sc.sm.ctx.exprs[id]; err_code(sc.sm.ctx, "E114", ex.file, ex.line, ex.col, msg)
 
 _check_const_tail(sc *SCtx, s, n, tty uint) uses alloc mem io:
@@ -368,7 +368,7 @@ const_rooted(sc *SCtx,id uint) bool uses alloc mem:
  sm=sc.sm; ctx=sm.ctx
  while id!=NO&&id<sm.einfo.len:
   ei=sm.einfo[id]; t=ei.ty
-  if ei.is_const_arr||ei.rk==RK_CONST_ARR||(t!=NO&&(sm.is_const_ptr(t)||sm.tys[t].kind==K_STR)): return true
+  if ei.is_const_arr||ei.rk==RK_CONST_ARR||(t!=NO&&(sm.is_const_ptr(t)||sm.is_const_slice(t)||sm.tys[t].kind==K_STR)): return true
   if ei.rk==RK_WITH_FIELD: return ei.r1<sc.with_has.len&&(sc.with_has[ei.r1]&2)!=0
   ex=ctx.exprs[id]; k=ex.kind
   if k in EK_FIELD,EK_INDEX,EK_DEREF,EK_TRY,EK_SLICE: id=ex.a
@@ -417,7 +417,9 @@ check_const_value(sc *SCtx, id, tty uint) uses alloc mem io:
   return
  if k == EK_MATCH { eb = ex.b; ec = ex.c; for i..ec { ar = &ctx.arms[eb + i]; _check_const_tail(sc, ar.b_s, ar.b_n, tty) }; return }
  if k == EK_CATCH { ea = ex.a; eb = ex.b; ec = ex.c; check_const_value(sc, ea, tty); for i..ec { ca = &ctx.carms[eb + i]; _check_const_tail(sc, ca.b_s, ca.b_n, tty) }; return }
- if const_rooted(sc, id): _emit_const_copy(sc, id, "cannot copy mutable pointer or slice out of 'const' target")
+ if const_rooted(sc, id):
+  msg = if sm.tys[ty].kind==K_CLOSURE: "cannot use a closure from 'const' storage, use 'fn' for noncapturing callbacks" else: "cannot copy mutable pointer or slice out of 'const' target"
+  _emit_const_copy(sc,id,msg)
 
 check_const_ret(sc *SCtx, id uint) uses alloc mem io:
  rt = if sc.fid != NO: sc.sm.fns[sc.fid].ret else: NO
@@ -430,7 +432,7 @@ check_const_match(sc *SCtx, scrut, bty uint) uses alloc mem io:
 
 check_const_for(sc *SCtx, iter, ety, fi, ln, col uint) uses alloc mem io:
  if !sc.in_trust && !sc.fn_has_mem && ety != NO && safety_util.contains_mut_ptr0(sc.sm, ety) && const_rooted(sc, iter):
-  if safety_util.set_has_add(&sc.seen_e114, iter): err_code(sc.sm.ctx, "E114", fi, ln, col, "cannot iterate mutable pointers or slices out of 'const' target")
+  if safety_util.set_has_add(&sc.sm.seen_e114, iter): err_code(sc.sm.ctx, "E114", fi, ln, col, "cannot iterate mutable pointers or slices out of 'const' target")
 
 check_const_struct_lit(sc *SCtx, sid, id uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem: return
@@ -458,6 +460,9 @@ _slot_readonly(sum *safety_sum.SafetySum, fid, slot uint) bool:
 check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || rk == RK_BUILTIN: return
  sm = sc.sm; ctx = sm.ctx
+ // Fn passes the captured environment even with no explicit arguments.
+ ct = sm.einfo[ea].ty
+ if ct != NO && sm.tys[ct].kind == K_CLOSURE: check_const_value(sc, ea, NO)
  for ai..eival:
   pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; pty = NO
   if rk == RK_FN || rk == RK_METHOD:
@@ -467,8 +472,6 @@ check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc m
    im = &sm.imethods[sm.ifaces[r1].im_s + r2]; if pi < im.par_n: pty = sm.tids[im.par_s + pi]
   elif rk == RK_ENUM_VAL:
    vi = &sm.evars[sm.enums[r1].v_s + r2]; if ai < vi.f_n: pty = sm.vfields[vi.f_s + ai].ty
-  else:
-   ct = sm.einfo[ea].ty
-   if ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE):
-    t = sm.tys[ct]; if pi < t.b: pty = sm.tids[t.a + pi]
+  elif ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE):
+   t = sm.tys[ct]; if pi < t.b: pty = sm.tids[t.a + pi]
   check_const_value(sc, av, pty)

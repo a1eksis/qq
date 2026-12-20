@@ -5,6 +5,8 @@ use crate::types::{Effects, FnId, StructId, Ty, TyId};
 use super::call::CallSite;
 use super::collect::Checker;
 use super::fx::FnCtx;
+use super::safety_state::SCtx;
+use super::safety_sum::SafetySummaries;
 use super::ExprRes;
 
 // Keep simple operands off the cleanup path, as in selfhost fstr._expr_may_mut.
@@ -47,13 +49,18 @@ impl<'a> Checker<'a> {
         for (i, arg) in call.args[..call.args.len() - 1].iter().enumerate() { guard(arg.value, i + 1); }
     }
 
+    // A scalar result can outlive call temporaries. Allow one optional or error tag.
+    pub(super) fn independent_result(&self, f: &super::FnSig) -> bool {
+        let ty = if f.fallible { f.ret } else { self.types.unwrap_opt(f.ret).unwrap_or(f.ret) };
+        f.ret == self.types.void || matches!(self.types.get(ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
+    }
+
     // A direct, synchronous call may view a formatted literal until dispatch
     // completes. Its other operands must not transfer owners or retain a view.
     pub(super) fn accepts_format_views(&mut self, fid: FnId) -> bool {
         let primitive = |t: &Ty| matches!(t, Ty::Bool | Ty::Int { .. } | Ty::Float { .. });
         let f = &self.fns[fid.0 as usize];
-        if f.fallible || f.recv.is_some() || f.recv_enum.is_some()
-            || (f.ret != self.types.void && !primitive(self.types.get(f.ret))) { return false; }
+        if f.recv_enum.is_some() || !self.independent_result(f) { return false; }
         for i in 0..f.params.len() {
             let pt = self.fns[fid.0 as usize].params[i].1;
             if pt == self.types.str_ || primitive(self.types.get(pt)) { continue; }
@@ -61,6 +68,52 @@ impl<'a> Checker<'a> {
             if !self.types.structs[r.0 as usize].fields.iter().all(|v| primitive(self.types.get(v.ty))) || self.has_close(pt) { return false; }
         }
         true
+    }
+
+    // The temporary ends at dispatch, even when the receiver is a local.
+    // Wait for completed summaries so declaration order cannot affect this proof.
+    pub(super) fn reject_format_view(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries,
+        (fid, slot): (FnId, usize), recv: Option<ExprId>, arg: ExprId) -> bool {
+        let f = &self.fns[fid.0 as usize];
+        if f.recv.is_none() && !f.fallible && !self.types.is_opt(f.ret) { return false; }
+        if sum.stores_into(fid, 0, slot) || sum.stores_to_global(fid, slot) || sum.closes_slot(fid, slot) || sum.mutates_slot(fid, slot) || self.opaque_view(fid) {
+            self.emit_e122(sc, arena.get_expr(arg).1, "callee may retain formatted argument beyond this call, pass a longer-lived string".into());
+            return true;
+        }
+        let Some(r) = recv else { return false };
+        if !sum.is_owning_expr(&self.types, &self.expr_ty, r) || self.drops.implicit.temps.contains_key(&r) { return false; }
+        let mut root = r;
+        while let Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Cast { inner: base, .. } | Expr::Try(base) = arena.get_expr(root).0 { root = *base; }
+        if matches!(arena.get_expr(root).0, Expr::Ident(_) | Expr::Deref(_)) || !sum.is_owning_expr(&self.types, &self.expr_ty, root) { return false; }
+        self.emit_e123(sc, r, arena.get_expr(r).1, "bind the temporary receiver for automatic cleanup before passing a formatted argument".into());
+        true
+    }
+
+    fn opaque_view(&mut self, fid: FnId) -> bool {
+        // A raw helper can retain an address outside the typed store model.
+        // Follow reference-taking callees, stopping at the known byte copy.
+        let mut todo = vec![fid.0 as usize];
+        let (mut i, mut seen) = (0, Vec::new());
+        while i < todo.len() {
+            let fi = todo[i];
+            i += 1;
+            let f = &self.fns[fi];
+            if f.has_trust || f.has_arena_trust || (f.declared_effects.0 | f.inferred_effects.0) & Effects::MEM.0 != 0 { return true; }
+            for &(j, _, _) in &self.eff_callees[fi] {
+                if todo.contains(&j) { continue; }
+                let g = &self.fns[j];
+                if g.name == "push" && g.recv.is_some_and(|s| self.is_str_buf(s)) && !g.fallible && g.ret == self.types.void
+                    && g.params.len() == 1 && g.params[0].1 == self.types.str_ { continue; }
+                seen.clear();
+                if g.params.iter().any(|p| super::safety_util::is_escape_ty(&self.types, p.1, &mut seen)) { todo.push(j); continue; }
+                // A helper can also receive the view through a local record.
+                if let Some(ty) = g.recv.map(Ty::Struct).or_else(|| g.recv_enum.map(Ty::Enum)) {
+                    let rt = self.types.intern(ty);
+                    if super::safety_util::can_store_escape(&self.types, self.mod_meta(), rt, &mut seen) { todo.push(j); }
+                }
+            }
+        }
+        false
     }
 
     pub(super) fn borrow_format(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, ty: TyId) -> bool {
@@ -91,7 +144,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn check_fstr(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, parts: &[FPart], span: Span) -> TyId {
-        let Some(&smi) = self.mod_names.get("str").or_else(|| self.mod_names.get("std/str")).or_else(|| self.mod_names.get("std_str")) else {
+        let Some(&smi) = self.mod_names.get("std/str").or_else(|| self.mod_names.get("str")).or_else(|| self.mod_names.get("std_str")) else {
             if ctx.report { self.diags.error("E108", span, "f-string requires 'std/str' module"); }
             return self.types.error;
         };
@@ -213,7 +266,7 @@ impl<'a> Checker<'a> {
                     } else {
                         match *self.types.get(et) {
                             Ty::Str | Ty::Bytes => { need_alias_check = true; Some("push") }
-                            Ty::Slice(inn) if inn == self.types.u8_ => { need_alias_check = true; Some("push") }
+                            Ty::Slice { inner: inn, .. } if inn == self.types.u8_ => { need_alias_check = true; Some("push") }
                             Ty::Bool => Some("push_bool"),
                             Ty::Int { signed: true, .. } => Some("push_i64"),
                             Ty::Int { signed: false, .. } => Some("push_u64"),

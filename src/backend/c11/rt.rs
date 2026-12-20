@@ -1,5 +1,38 @@
 use super::Used;
-use crate::mir::RuntimeFn;
+use crate::mir::{Inst, MUnOp, MirFn, MirProgram, RuntimeFn};
+
+fn is_std_sqrt_f64(f: &MirFn) -> bool {
+    if f.params.len() != 1 || f.fallible || !f.returns_val || f.has_sret { return false; }
+    if f.name != "math_sqrt" && !(f.name.starts_with("std_math") && f.name.ends_with("_sqrt")) { return false; }
+    let (mut has_magic, mut has_umulh) = (false, false);
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            Inst::Const(_, 0x1ff7_5800_0000_0000) => has_magic = true,
+            Inst::Runtime { func: RuntimeFn::Umulh, .. } => has_umulh = true,
+            _ => {}
+        }
+    }
+    has_magic && has_umulh
+}
+
+/// Returns `2` for `std/math.sqrt` (`f64`), `1` for `std/math.sqrt_f32` (`f32`), or `0`.
+pub(super) fn std_sqrt_kind(prog: &MirProgram, f: &MirFn) -> u8 {
+    if is_std_sqrt_f64(f) { return 2; }
+    if f.params.len() != 1 || f.fallible || !f.returns_val || f.has_sret { return 0; }
+    if f.name != "math_sqrt_f32" && !(f.name.starts_with("std_math") && f.name.ends_with("_sqrt_f32")) { return 0; }
+    let (mut f32_64, mut f64_32, mut calls_sqrt, mut has_magic, mut has_umulh) = (false, false, false, false, false);
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            Inst::Un { op: MUnOp::F32ToF64, .. } => f32_64 = true,
+            Inst::Un { op: MUnOp::F64ToF32, .. } => f64_32 = true,
+            Inst::Call { func, .. } if prog.fns.get(func.0 as usize).is_some_and(is_std_sqrt_f64) => calls_sqrt = true,
+            Inst::Const(_, 0x1ff7_5800_0000_0000) => has_magic = true,
+            Inst::Runtime { func: RuntimeFn::Umulh, .. } => has_umulh = true,
+            _ => {}
+        }
+    }
+    u8::from(f32_64 && f64_32 && (calls_sqrt || (has_magic && has_umulh)))
+}
 
 /// C helper name for every `RuntimeFn` whose call is `name(int_args...)`.
 pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {

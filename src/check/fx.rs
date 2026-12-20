@@ -294,7 +294,7 @@ impl Checker<'_> {
             if let Ty::Iface(iid) = *self.types.get(to_in) && let Ty::Ptr { is_const: false, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) { self.ensure_iface_methods(sid, iid, span); }
             return;
         }
-        if !ctx.in_trust && !ctx.declares_mem && self.const_arr_exprs.contains(&eid) && matches!(self.types.get(to_in), Ty::Slice(_) | Ty::Bytes) {
+        if !ctx.in_trust && !ctx.declares_mem && self.const_arr_exprs.contains(&eid) && matches!(self.types.get(to_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
             self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             return;
         }
@@ -337,7 +337,7 @@ impl Checker<'_> {
                         .is_some_and(|(wn, _)| ctx.lookup(wn).is_some_and(|t| matches!(self.types.get(t), Ty::Ptr { is_const: true, .. })))),
                 Expr::Deref(b) => { if ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. })) { return true; } id = *b; }
                 Expr::Field { base: b, .. } => { if self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) || ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. })) { return true; } id = *b; }
-                Expr::Index { base: b, .. } => { if ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. } | Ty::Str)) { return true; } id = *b; }
+                Expr::Index { base: b, .. } => { if ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. } | Ty::Slice { is_const: true, .. } | Ty::Str)) { return true; } id = *b; }
                 _ => return false,
             }
         }
@@ -355,7 +355,8 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_mutation(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId, span: Span) {
-        if !ctx.report || !self.is_const_lvalue(arena, ctx, id) { return; }
+        // Type checking and provenance analysis can reject the same write.
+        if !ctx.report || !self.is_const_lvalue(arena, ctx, id) || !self.seen_e114.insert(id.0) { return; }
         match self.expr_res.get(&id) {
             Some(ExprRes::Local(n)) if ctx.local(n).is_some_and(|b| b.2 == BindingKind::Receiver) =>
                 self.diags.error("E114", span, "cannot assign to method receiver 'self'"),

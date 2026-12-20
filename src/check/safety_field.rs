@@ -407,7 +407,7 @@ impl Checker<'_> {
     pub(super) fn view_slot(&self, arena: &Arena, mut value: ExprId, root: VarId, sc: &SCtx, st: &State) -> Option<usize> {
         // A subslice stays in its base allocation, including through a named view.
         while let Expr::Slice { base, .. } = arena.get_expr(value).0
-            && self.is_ty(*base, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice(_))) {
+            && self.is_ty(*base, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. })) {
             value = *base;
         }
         if let Some(v) = self.view_source(arena, value, sc) { return st.fields.get(&(v, root)).copied(); }

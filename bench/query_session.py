@@ -268,6 +268,13 @@ def check(qq, cwd):
                      pending + "f() Leaf!err uses io: g(Leaf{1},h()?)", pending + "f() Leaf: Leaf{1}"):
             main.write_text(leaf + body + "\n")
             assert same(query, "c", "safety", "cost")["ok"]
+        # Two passes diagnose each write once, even when an edit reuses expression IDs.
+        for qualifier in ("const ", "", "const "):
+            main.write_text(f"f(s {qualifier}[]uint):\n s[0]++\n s[1]=2\n")
+            result = same(query, "c")
+            assert result["ok"] == (not qualifier)
+            if qualifier:
+                assert [(d["code"], d["line"]) for d in result["errors"]] == [("E114", 2), ("E114", 3)]
     # Switch between materialized defaults and the source call, including an invalid revision.
     defaults = "plus(x uint=3) uint: x+1\n"
     with session(qq, cwd, main.name) as query:

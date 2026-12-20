@@ -180,7 +180,7 @@ indirect_target(sm *Sema, id uint) uint:
   else: break
  result
 
-is_local_expr(sm *Sema, id uint) bool: id < sm.einfo.len && sm.einfo[id].rk == RK_LOCAL
+is_local_expr(sm const *Sema, id uint) bool: id < sm.einfo.len && sm.einfo[id].rk == RK_LOCAL
 
 is_escape_expr_ty(sm *Sema, id uint) bool uses alloc:
  if id >= sm.einfo.len: return false
@@ -219,7 +219,7 @@ match_is_exhaustive(sm *Sema, sty, a_s, a_n uint) bool uses alloc:
 contains_mut_ptr(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
  if ty == NO || ty == T_ERR || has_u(seen, ty): return false
  seen.push(ty); t = sm.tys[ty]; k = t.kind
- if (k == K_PTR && !t.flag) || k == K_IFACE || k == K_SLICE || k == K_BYTES || k == K_CLOSURE: return true
+ if ((k in K_PTR,K_SLICE) && !t.flag) || (k in K_IFACE,K_BYTES,K_CLOSURE): return true
  if k == K_OPT || k == K_ARRAY: return contains_mut_ptr(sm, t.a, seen)
  if k == K_STRUCT:
   si = sm.structs[t.a]
@@ -236,8 +236,8 @@ contains_mut_ptr0(sm *Sema, ty uint) bool uses alloc:
  if ty == NO || ty == T_ERR: return false
  if ty < sm.ty_flags.len: return (sm.ty_flags[ty] & 2) != 0
  k = sm.tys[ty].kind
- if k == K_PTR: return !sm.tys[ty].flag
- if k == K_IFACE || k == K_SLICE || k == K_BYTES || k == K_CLOSURE: return true
+ if k in K_PTR,K_SLICE: return !sm.tys[ty].flag
+ if k in K_IFACE,K_BYTES,K_CLOSURE: return true
  if k != K_OPT && k != K_ARRAY && k != K_STRUCT && k != K_ENUM: return false
  seen = vec.new<uint>(); r = contains_mut_ptr(sm, ty, &seen); seen.close(); r
 
@@ -321,8 +321,8 @@ merge_inf_ret_ca(fc *chk.FnCtx, vt, eid uint, is_ca bool, fi, ln, col uint) uses
  sm = fc.sm
  if is_ca || (eid != NO && sm.einfo[eid].is_const_arr): fc.inf_ret_ca = true
  if fc.has_inf:
-  p = fc.inf_ret; u = sm.unify(p, vt); uin = sm.unwrap_opts(u); uk = sm.tys[uin].kind
-  if fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && fc.inf_ret_ca && (uk == K_SLICE || uk == K_BYTES):
+  p = fc.inf_ret; u = sm.unify(p, vt); uin = sm.unwrap_opts(u)
+  if fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && fc.inf_ret_ca && sm.is_mut_slice(uin):
    err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
   elif fc.report && p != T_VOID && vt != T_VOID && p != T_ERR && vt != T_ERR && !sm.can_widen(vt, p) && !sm.can_widen(p, vt):
    if eid != NO: _=ccall.check_iface_box(fc, eid, vt, p, fi, ln, col)

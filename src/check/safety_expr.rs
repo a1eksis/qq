@@ -56,7 +56,7 @@ impl Checker<'_> {
                 for (i, &x) in es.iter().enumerate() {
                     a |= self.operand(arena, x, sum, sc, st, i + 1 < es.len());
                 }
-                a || (ret_pos && sc.esc_ret) || self.is_ty(id, |t| matches!(t, Ty::Slice(_) | Ty::Str | Ty::Bytes))
+                a || (ret_pos && sc.esc_ret) || self.is_ty(id, |t| matches!(t, Ty::Slice { .. } | Ty::Str | Ty::Bytes))
             }
             Expr::StructLit { fields, .. } => {
                 let ty = self.expr_ty[id.0 as usize];
@@ -241,7 +241,7 @@ impl Checker<'_> {
         if sc.in_trust && matches!(res, Some(ExprRes::Builtin(Builtin::MemCopy))) && args.len() == 3 { self.revive_trust_dst(arena, args[0].value, sc, st); }
         self.check_call_aliasing(arena, id, callee, args, res.as_ref(), sum, sc, st, span);
         let pending_recv = matches!(res.as_ref(), Some(ExprRes::MethodCall { func, recv })
-            if self.plan_receiver(arena, sc, sum, *func, *recv));
+            if self.plan_receiver(arena, sc, sum, *func, *recv, id));
         let mut recv_esc = false;
         if !matches!(ce, Expr::Ident(_)) || matches!(res, None | Some(ExprRes::Local(_))) { recv_esc = self.safety_expr(arena, callee, sum, sc, st, Dest::Read); }
         let ord = self.call_arg_order.get(&id).cloned();
@@ -325,6 +325,8 @@ impl Checker<'_> {
             if sum.closes_slot(func, pi + 1) && at != NO_TY && !sum.is_owning_ty(&self.types, at) && contains_mut_ptr(&self.types, at, &mut Vec::new()) {
                 self.close_argument(arena, id, args[ai].value, func, pi+1, span, sum, sc, st);
             }
+            if ae && at == self.types.str_ && matches!(arena.get_expr(args[ai].value).0, Expr::FStr(_))
+                && self.reject_format_view(arena, sc, sum, (func, pi + 1), recv.map(|r| r.0), args[ai].value) { continue; }
             if ae && sum.stores_to_global(func, pi + 1) {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into function storing it in a global".into());
             }
@@ -364,11 +366,11 @@ impl Checker<'_> {
     fn taint_mut_ptr_args(&mut self, arena: &Arena, id: ExprId, func: FnId, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         for (ai, a) in args.iter().enumerate() {
             let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
-            if let Some(&(_, pt, _)) = self.fns[func.0 as usize].params.get(pi) && matches!(self.types.get(pt), Ty::Ptr { is_const: false, .. } | Ty::Slice(_))
+            if let Some(&(_, pt, _)) = self.fns[func.0 as usize].params.get(pi) && matches!(self.types.get(pt), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. })
                 && can_store_escape(&self.types, self.mod_meta(), pt, &mut Vec::new())
             {
                 let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
-                let pl = if matches!(self.types.get(pt), Ty::Slice(_)) { Self::store_base(arena, pl) } else { pl };
+                let pl = if matches!(self.types.get(pt), Ty::Slice { .. }) { Self::store_base(arena, pl) } else { pl };
                 let pvid = self.local_root_vid(arena, pl, sc);
                 for (j, &e) in arg_escs.iter().enumerate() {
                     let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);

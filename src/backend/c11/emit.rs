@@ -19,8 +19,9 @@ pub(super) fn extern_repr(ty: ExternTy) -> (&'static str, LK) {
     }
 }
 
-pub(crate) fn emit_sig(s: &mut String, f: &MirFn, f_ptr_params: &[bool]) {
-    let small = f.blocks.len() <= 3 && f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= 32;
+pub(crate) fn emit_sig(s: &mut String, prog: &MirProgram, f: &MirFn, f_ptr_params: &[bool]) {
+    let small = (f.blocks.len() <= 3 && f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= 32)
+        || super::rt::std_sqrt_kind(prog, f) != 0;
     let qual = if small && !is_self_recursive(f) { "static inline " } else { "static " };
     let ret = if f.fallible { "qq_res qq_f" } else if f.returns_val { "uint64_t qq_f" } else { "void qq_f" };
     s.push_str(qual);
@@ -42,8 +43,19 @@ pub(crate) fn emit_sig(s: &mut String, f: &MirFn, f_ptr_params: &[bool]) {
 pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: &[Vec<bool>]) {
     let fpp = &ptr_params[f.id.0 as usize];
     let info = analyze_fn(f, fpp);
-    emit_sig(s, f, fpp);
+    let sk = if fpp.first() == Some(&false) { super::rt::std_sqrt_kind(prog, f) } else { 0 };
+    emit_sig(s, prog, f, fpp);
     s.push_str("{\n");
+    if sk != 0 {
+        s.push_str("#if defined(__GNUC__) || defined(__clang__)\n ");
+        if sk == 2 {
+            s.push_str("double r=__builtin_sqrt(qq_as_f64("); push_reg(s, f.params[0]);
+            s.push_str(")); if(QQ_UNLIKELY(r!=r)){ uint64_t q=0x7ff8000000000000ULL; __asm__(\"\":\"+r\"(q)); return q; } return qq_u64f(r);\n#else\n");
+        } else {
+            s.push_str("float r=__builtin_sqrtf(qq_as_f32("); push_reg(s, f.params[0]);
+            s.push_str(")); if(QQ_UNLIKELY(r!=r)){ uint64_t q=0x7fc00000ULL; __asm__(\"\":\"+r\"(q)); return q; } return qq_u32f(r);\n#else\n");
+        }
+    }
     if f.frame_size > 0 {
         s.push_str(" _Alignas(16) uint8_t frame[");
         push_u64(s, u64::from(f.frame_size));
@@ -84,6 +96,7 @@ pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: 
         if f.fallible { s.push_str(" return (qq_res){0,0};\n"); }
         else if f.returns_val { s.push_str(" return 0;\n"); }
     }
+    if sk != 0 { s.push_str("#endif\n"); }
     s.push_str("}\n");
 }
 

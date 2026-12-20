@@ -122,6 +122,21 @@ impl Checker<'_> {
 
     #[inline] pub(super) fn direct_mask(&self, arena: &Arena, id: ExprId, fl: &FlowCtx<'_>) -> u64 { self.direct_mask_ext(arena, id, fl, false, 0) }
 
+    // Only an indirect write can mutate storage behind a by-value local.
+    fn write_mask(&self, arena: &Arena, target: ExprId, fl: &FlowCtx<'_>) -> u64 {
+        let full = self.place_mask(arena, target, fl);
+        if full == 0 { return 0; }
+        let mut id = target;
+        loop {
+            match *arena.get_expr(id).0 {
+                Expr::Field { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Struct(_))) => id = base,
+                Expr::Index { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Array { .. })) => id = base,
+                Expr::Ident(_) if self.is_local_expr(id) => return 0,
+                _ => return self.dst_slot_mask(arena, target, full),
+            }
+        }
+    }
+
     pub(super) fn stmts_flow(&self, arena: &Arena, stmts: &[StmtId], fl: &mut FlowCtx<'_>, tail: bool) -> (u64, u64) {
         let mut last = (0, 0);
         for (i, &sid) in stmts.iter().enumerate() {
@@ -177,8 +192,7 @@ impl Checker<'_> {
                         self.assign_cap_flow(arena, ci, *value, ev, fl);
                     } else {
                         let _ = self.expr_flow(arena, *target, fl);
-                        let pm = self.place_mask(arena, *target, fl);
-                        let dpm = self.dst_slot_mask(arena, *target, pm);
+                        let dpm = self.write_mask(arena, *target, fl);
                         fl.mut_p |= dpm;
                         if !fl.in_arena_trust && (self.in_ar_place(arena, fl.is_ar, *target) || self.ty_has_ar_expr(fl.has_ar, *target)) { fl.ar_m |= dpm; }
                         if *op == AssignOp::Set && let Expr::Deref(inner) = arena.get_expr(*target).0 {
@@ -197,7 +211,7 @@ impl Checker<'_> {
                 Stmt::IncDec { target, .. } => {
                     if !matches!(self.expr_res.get(target), Some(ExprRes::Local(_))) {
                         let _ = self.expr_flow(arena, *target, fl);
-                        let dpm = self.dst_slot_mask(arena, *target, self.place_mask(arena, *target, fl));
+                        let dpm = self.write_mask(arena, *target, fl);
                         fl.mut_p |= dpm;
                         if !fl.in_arena_trust && self.in_ar_place(arena, fl.is_ar, *target) { fl.ar_m |= dpm; }
                     }
@@ -392,7 +406,7 @@ impl Checker<'_> {
             Expr::Field { base, .. } => { if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) { derefed = true; } id = *base; }
             Expr::Index { base, idx, .. } => {
                 let _ = self.expr_flow(arena, *idx, fl);
-                if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice(_) | Ty::Bytes)) { derefed = true; }
+                if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes)) { derefed = true; }
                 id = *base;
             }
             _ => {

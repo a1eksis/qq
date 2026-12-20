@@ -133,19 +133,14 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
     vu = vb | va; sct = sm.einfo[sc_].ty
     if vu != 0 && sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0: fl.glob |= vu
    else:
-    cur = sa; dp = 0
-    while dp < 32 && (ctx.exprs[cur].kind == EK_FIELD || ctx.exprs[cur].kind == EK_INDEX):
-     ca = ctx.exprs[cur].a; bk = sm.tys[sm.einfo[ca].ty].kind
-     if bk != K_STRUCT && bk != K_ARRAY: break
-     cur = ca; dp++
-    is_lv = ctx.exprs[cur].kind == EK_IDENT && is_local_expr(sm, cur)
+    lid = safety_store.inline_local(sm, sa)
     sak = ctx.exprs[sa].kind
     if !(sak <= EK_IDENT || (sak == EK_FIELD && ctx.exprs[ctx.exprs[sa].a].kind <= EK_IDENT)): expr_eff(fl, sa)
     sct = sm.einfo[sc_].ty; sc_esc = sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0
     evb = if sc_esc: vb else: 0; eva = if sc_esc: va else: 0
     if !s_lit: safety_store.propagate_indirect_flow(fl, sa, sc_, evb, eva)
-    if is_lv:
-     if (evb != 0 || eva != 0): add_env(fl, sm.einfo[cur].r1, evb, eva)
+    if lid != NO:
+     if evb != 0 || eva != 0: add_env(fl, lid, evb, eva)
     else:
      pm = safety_store.place_mask(fl, sa); fl.mut_p |= pm
      if st.b == AO_SET && sak == EK_DEREF { dm = direct_mask(fl, ctx.exprs[sa].a); if dm != 0 && (dm & (dm - 1)) == 0: fl.close &= ~dm }
@@ -187,7 +182,8 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
    sa = st.a
    if sm.einfo[sa].rk != RK_LOCAL:
     if ctx.exprs[sa].kind > EK_DOTIDENT: expr_eff(fl, sa)
-    pm = safety_store.place_mask(fl, sa); fl.mut_p |= pm
+    pm = if safety_store.inline_local(sm, sa) == NO: safety_store.place_mask(fl, sa) else: 0
+    fl.mut_p |= pm
     if pm != 0 && fl.sum.has_any_ar && (fl.ar_m & pm) != pm && !fl.in_arena_trust && (in_ar_place(sm, &fl.sum.is_ar, sa) || safety_arena.ty_has_ar_c(sm, &fl.sum.has_ar, sm.einfo[sa].ty)): fl.ar_m |= pm
    lb = 0; la = 0
   elif k == SK_GUARD:

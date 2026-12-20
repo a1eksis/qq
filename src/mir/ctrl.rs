@@ -85,7 +85,7 @@ impl Lowerer<'_> {
                 Scrut::Tagged { addr, tag: self.load_scalar(addr, self.c.types.u32_, false), eid }
             }
             Ty::Enum(eid) => Scrut::Scalar(sval.as_scalar(), Some(eid), false),
-            Ty::Str | Ty::Bytes | Ty::Slice(_) | Ty::Array { .. } => Scrut::Str(self.val_to_slice_addr(sval, st)),
+            Ty::Str | Ty::Bytes | Ty::Slice { .. } | Ty::Array { .. } => Scrut::Str(self.val_to_slice_addr(sval, st)),
             _ => Scrut::Scalar(sval.as_scalar(), None, self.c.types.is_signed(st)),
         };
         let join_bb = self.new_block();

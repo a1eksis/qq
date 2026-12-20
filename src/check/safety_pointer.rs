@@ -291,12 +291,12 @@ impl Checker<'_> {
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&value) && sc.lookup(n) == Some(vid) { return; }
         let ty = self.expr_ty[value.0 as usize];
         if ty == NO_TY { return; }
-        if matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice(_) | Ty::Iface(_)) { self.mark_inherited(arena, vid, value, sc, st); }
+        if matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_)) { self.mark_inherited(arena, vid, value, sc, st); }
         let off = match *self.types.get(ty) {
             Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Struct(_)) => ADDRESS,
             Ty::Iface(_) => ADDRESS,
             Ty::Array { inner, .. } if self.alias_elem(inner) => 0,
-            Ty::Slice(inner) if self.alias_elem(inner) => {
+            Ty::Slice { inner, .. } if self.alias_elem(inner) => {
                 let mut tables = self.table_places(arena, value, sum, sc, st);
                 for place in &mut tables { place.1 += ADDRESS; }
                 st.store_pointers(&[(vid, 0, None)], usize::MAX, &tables);

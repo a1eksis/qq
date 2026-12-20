@@ -479,7 +479,7 @@ impl Lowerer<'_> {
         }
         match *self.c.types.get(ty) {
             Ty::Array { len, .. } => (v.as_addr(), self.const_u64(len)),
-            Ty::Str | Ty::Bytes | Ty::Slice(_) => { let a = v.as_addr(); let p = self.load_scalar(a, self.c.types.u64_, false); let la = self.add_imm(a, 8); (p, self.load_scalar(la, self.c.types.u64_, false)) }
+            Ty::Str | Ty::Bytes | Ty::Slice { .. } => { let a = v.as_addr(); let p = self.load_scalar(a, self.c.types.u64_, false); let la = self.add_imm(a, 8); (p, self.load_scalar(la, self.c.types.u64_, false)) }
             Ty::Ptr { .. } => (v.as_scalar(), self.const_u64(u64::MAX)),
             _ => (self.const_u64(0), self.const_u64(0)),
         }

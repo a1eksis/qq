@@ -12,7 +12,7 @@ impl Checker<'_> {
 
     fn descriptor(&self, id: ExprId) -> bool {
         let ty = self.expr_ty[id.0 as usize];
-        self.is_ty(id, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice(_) | Ty::Ptr { .. }))
+        self.is_ty(id, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. } | Ty::Ptr { .. }))
             || self.copied_row(ty) && !self.explicit_close(ty)
     }
 

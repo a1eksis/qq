@@ -122,4 +122,21 @@ f(t *Table,i uint) str:
  row=*p
  t.n++
  row.label"""),
+    Case(
+        "projection_local_reservation", "temporal", "run", "pass",
+        """import std/vec
+struct Bag: ids vec.Vec<uint>, seq uint
+Bag.issue(step uint) uint { seq+=step; seq }
+has(b *Bag,k uint) bool: b.seq==k
+advance(b *Bag,k uint) uint { b.seq+=k; b.seq }
+main() uses alloc panic:
+ b=Bag{vec.new<uint>() 1}
+ assert(has(&b,b.issue(1)))
+ assert(has(&b,advance(&b,2)))
+ b.ids.push(b.issue(1))
+ i=0
+ b.ids.push(b.issue(b.ids[i]))
+ assert(b.ids.len==2 && b.ids[0]==5 && b.ids[1]==10 && b.seq==10)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
 ]

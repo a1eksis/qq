@@ -265,7 +265,7 @@ impl Checker<'_> {
                 }
                 Expr::Index { base, .. } => {
                     if self.is_ty(base, |t| matches!(t, Ty::Ptr { .. })) { steps.push(FlowStep::Deref); cur = base; }
-                    else if self.is_ty(base, |t| matches!(t, Ty::Slice(_) | Ty::Bytes)) { steps.push(FlowStep::Slice); cur = Self::store_base(arena, base); }
+                    else if self.is_ty(base, |t| matches!(t, Ty::Slice { .. } | Ty::Bytes)) { steps.push(FlowStep::Slice); cur = Self::store_base(arena, base); }
                     else { cur = base; }
                 }
                 Expr::Slice { base, .. } => { steps.push(FlowStep::Slice); cur = base; }
@@ -347,7 +347,7 @@ impl Checker<'_> {
     pub(in super::super) fn propagate_call_store_flow(&self, arena: &Arena, dst_expr: ExprId, val: (u64, u64), fl: &mut FlowCtx<'_>) {
         if val == (0, 0) { return; }
         let mut targets = Vec::new();
-        if self.is_ty(dst_expr, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice(_) | Ty::Bytes)) {
+        if self.is_ty(dst_expr, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes)) {
             self.collect_flow_refs(arena, dst_expr, fl, &mut targets, 0);
         } else {
             self.flow_place_locals(arena, dst_expr, fl, &mut targets);

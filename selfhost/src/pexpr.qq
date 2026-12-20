@@ -110,7 +110,15 @@ _parse_bin(p *Parser, min_p uint) uint:
     rhs = _parse_bin(p, 4)
     no = _peek_binop(p)
     if no == 0 || !is_cmp(no):
-     lhs = _mk_e3(p, EK_BINARY, ln, col, op, lhs, rhs)
+     if (op == BO_EQ || op == BO_NE) && (p.ctx.exprs.ptr[lhs].kind == EK_FSTR || p.ctx.exprs.ptr[rhs].kind == EK_FSTR):
+      // Use the same lifetime and cleanup rules as an explicit str.eq call.
+      base = _mk_es(p, EK_IDENT, ln, col, 0, "std/str")
+      cal = _mk_es(p, EK_FIELD, ln, col, base, "eq")
+      args = p.ctx.cargs.len
+      p.ctx.cargs.push(CallArg{val=lhs}); p.ctx.cargs.push(CallArg{val=rhs})
+      lhs = add_e(p.ctx, Expr{kind=EK_CALL file=p.file line=ln =col a=cal d=args ival=2})
+      if op == BO_NE: lhs = _mk_e3(p, EK_UNARY, ln, col, UO_NOT, lhs, 0)
+     else: lhs = _mk_e3(p, EK_BINARY, ln, col, op, lhs, rhs)
     else:
      vm = p.sc.ids.len; om = p.sc.ids2.len
      p.sc.ids.push(lhs); p.sc.ids.push(rhs); p.sc.ids2.push(op)

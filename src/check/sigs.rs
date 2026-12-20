@@ -394,7 +394,7 @@ pub(super) fn fmt_type_expr(te: &TypeExpr) -> String {
         }
         TypeExpr::Ptr { is_const: true, inner } => format!("const *{}", fmt_type_expr(inner)),
         TypeExpr::Ptr { is_const: false, inner } => format!("*{}", fmt_type_expr(inner)),
-        TypeExpr::Slice(i) => format!("[]{}", fmt_type_expr(i)),
+        TypeExpr::Slice { is_const, inner } => format!("{}[]{}", if *is_const { "const " } else { "" }, fmt_type_expr(inner)),
         TypeExpr::Array { inner, len: ArrayLen::Lit(n) } => format!("{}[{n}]", fmt_type_expr(inner)),
         TypeExpr::Array { inner, len: ArrayLen::Const(c) } => format!("{}[{c}]", fmt_type_expr(inner)),
         TypeExpr::Opt(i) => format!("?{}", fmt_type_expr(i)),

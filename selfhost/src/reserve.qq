@@ -1,4 +1,4 @@
-/// Two-phase call borrows. This only exempts an earlier parameter from a later
+/// Two-phase call borrows. This only exempts an earlier address from a later
 /// mutation, leaving activation, indexing and arena conflicts checked separately.
 import ast.*; import tys.*; import safety_state.*
 
@@ -8,11 +8,28 @@ _scalar(sm *Sema, e uint) bool:
  t = sm.einfo[e].ty
  t != NO && (sm.tys[t].kind in K_INT, K_BOOL, K_FLOAT)
 
-_leaf(sm *Sema, e uint) bool:
+scalar_leaf(sm *Sema, e uint, input bool=false) bool:
  if !_scalar(sm, e): return false
  ctx = sm.ctx; v = e
  while ctx.exprs[v].kind == EK_FIELD: v = ctx.exprs[v].a
+ // Only a copied scalar input to the nested call can read an index.
+ if input && ctx.exprs[v].kind == EK_INDEX:
+  idx = ctx.exprs[v].b
+  if sm.einfo[idx].rk != RK_LOCAL && ctx.exprs[idx].kind != EK_INT: return false
+  v = ctx.exprs[v].a
+  while ctx.exprs[v].kind == EK_FIELD: v = ctx.exprs[v].a
+  return sm.einfo[v].rk == RK_LOCAL
  ctx.exprs[v].kind in EK_IDENT, EK_INT, EK_FLOAT, EK_BOOL
+
+// Only a direct address or method receiver on isolated inline storage.
+_local(sc *SCtx, st *State, head uint, method bool) uint:
+ sm = sc.sm; e = sm.ctx.exprs[head]
+ if e.kind != EK_ADDROF && !method: return NO
+ base = sm.einfo[if e.kind == EK_ADDROF: e.a else: head]
+ v = base.r1
+ if base.rk != RK_LOCAL || v >= st.flags.len || v >= sc.is_param.len || sc.is_param[v] != 0: return NO
+ if (st.flags[v] & (FL_ALIAS | FL_PAL | FL_EDGED | FL_STORED)) != 0: return NO
+ if safety_field.isolated_storage(sm, base.ty): v else: NO
 
 // Reserve the existing pointer evaluated first. Only the outer receiver may
 // descend through inline records. Indexes and pointer fields can move.
@@ -34,13 +51,14 @@ _head(sc *SCtx, st *State, id, skip uint) Head:
   if grp == 0: continue
   arg = ctx.cargs[ex.d + ai].val
   if grp == skip: nested = arg
-  elif !_leaf(sm, arg): return bad
+  elif !scalar_leaf(sm, arg, skip == 0): return bad
  if slot == 0 && skip != 0:
   while ctx.exprs[head].kind == EK_FIELD:
    t = sm.einfo[head].ty
    if sm.einfo[head].rk != RK_FIELD || t == NO || sm.tys[t].kind != K_STRUCT: return bad
    head = ctx.exprs[head].a
  v = safety_field.param_root(sc,st,head)
+ if v == NO: v = _local(sc, st, head, slot == 0)
  Head{vid=v fid=f slot=slot nested=nested}
 
 // A receiver may refer to a field inside a record. No container may be
@@ -51,8 +69,8 @@ _scalar_update(sm *Sema, f uint) bool:
  start = sig.body_s; count = sig.body_n
  for i..count:
   st = &ctx.stmts[ctx.ids[start + i]]
-  if !(st.kind in SK_INCDEC, SK_EXPR, SK_RETURN, SK_ASSIGN) || st.a == NO || !_leaf(sm, st.a): return false
-  if st.kind == SK_ASSIGN && !_leaf(sm, st.c): return false
+  if !(st.kind in SK_INCDEC, SK_EXPR, SK_RETURN, SK_ASSIGN) || st.a == NO || !scalar_leaf(sm, st.a): return false
+  if st.kind == SK_ASSIGN && !scalar_leaf(sm, st.c): return false
  true
 
 allows(sc *SCtx, st *State, id, i, j uint) bool:

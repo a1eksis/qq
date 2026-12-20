@@ -41,6 +41,28 @@ _BYTES = """check(b bytes) uint uses alloc:
 CASES = [
     _check("get_read", _CHECK + "_=p.get().read()"),
     _check("copy", _CHECK + "p.copy().inc()"),
+    *[
+        _check("cursor_" + label, """struct Cursor: src str,pos uint
+struct Scratch: src str,pos uint,counter *uint,pair uint[2]
+Cursor.next() uint:
+ n=1
+ c=Scratch{src,pos,&n,[1,2]}
+ """ + op + """
+ c.pos
+check(p const *Cursor) uint: p.next()""")
+        for label, op in (("assign", "c.pos=c.pos+1"), ("compound", "c.pos+=1"),
+                          ("increment", "c.pos++"), ("index", "c.pair[0]++"))
+    ],
+    _check("cursor_indirect", """struct Cursor: src str,pos uint
+struct Scratch: p *Cursor
+Cursor.next() uint { c=Scratch{self}; c.p.pos++; c.p.pos }
+check(p const *Cursor) uint: p.next()""", "err:E114"),
+    _check("cursor_copy", """struct Cursor: src str,pos uint
+Cursor.next() uint { c=Cursor{src pos}; c.pos++; c.pos }
+check(p const *Cursor) uint: p.next()"""),
+    _check("cursor_alias", """struct Cursor: src str,pos uint
+Cursor.next() uint { c=self; c.pos++; c.pos }
+check(p const *Cursor) uint: p.next()""", "err:E114"),
     _check("condition", _CHECK + "(if p.item.read()==0: q else: r).inc()"),
     _check("shared_read", _SHARED + "_=sh.as_ref().get().read()"),
     _check("shared_write", _SHARED + "sh.as_ref().get().inc()", "err:E114"),

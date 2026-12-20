@@ -90,6 +90,11 @@ _dispatch_slots(g *XGen, slots *Vec<uint>, is_ind bool, fn_slot, fx_kind, fx_id 
 
 _emit_fn_call(g *XGen, ex ast.Expr, ei, ci ExprInfo, dst uint):
  fid = ci.r1; f = g.sm.fns[fid]
+ if ci.rk == RK_FN && ex.ival == 1 && f.recv == ast.NO && f.par_n == 1 && !f.fallible && f.req_n == 0 && f.ens_n == 0 && f.module < g.sm.ctx.mods.len && g.sm.ctx.mods[f.module].is_std:
+  mn = g.sm.ctx.mods[f.module].name; pt = g.sm.fparams[f.par_s].ty
+  if (mn == "math" || mn == "std_math" || mn == "std/math") && pt == f.ret && ((pt == T_F64 && f.name == "sqrt") || (pt == T_F32 && f.name == "sqrt_f32")):
+   dbl = pt == T_F64; x64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, pt, 0); g.a.mov_xr(dbl, 0, RAX); g.a.sqrts(dbl, 0, 0); g.a.mov_rx(dbl, RAX, 0); g.a.ucomis(dbl, 0, 0)
+   j = g.a.jcc_rel32(CC_NP); g.a.mov_ri64(RAX, if dbl: 0x7ff8000000000000 else: 0x7fc00000); g.a.patch_here(j); return
  has_sret = !is_scalar(g.sm, f.ret) && f.ret != T_VOID
  is_m = ci.rk == RK_METHOD
  w = g.is_win; n_reg = if w: 4 else: 6
@@ -222,19 +227,12 @@ _emit_enum_call(g *XGen, ex ast.Expr, ei ExprInfo, eid, vi, dst uint):
  fp_addr(g, RAX, d)
 
 _ev(g *XGen, ex ast.Expr, i, to uint): x64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + i].val, to, 0)
-_ev_slot(g *XGen, ex ast.Expr, i, to uint) uint:
- _ev(g, ex, i, to); s = alloc_tmp(g, 8, 8); st64_fp(g, RAX, s); s
-
-_rt1(g *XGen, ex ast.Expr, to, rtid uint):
- _ev(g, ex, 0, to); g.a.mov_rr(x64_rt_linux.arg_reg(g.is_win, 0), RAX); call_rt(g, rtid); g.a.mark_call(1, g.is_win)
-
+_ev_slot(g *XGen, ex ast.Expr, i, to uint) uint { _ev(g, ex, i, to); s = alloc_tmp(g, 8, 8); st64_fp(g, RAX, s); s }
+_rt1(g *XGen, ex ast.Expr, to, rtid uint) { _ev(g, ex, 0, to); g.a.mov_rr(x64_rt_linux.arg_reg(g.is_win, 0), RAX); call_rt(g, rtid); g.a.mark_call(1, g.is_win) }
 _rt_str(g *XGen, ex ast.Expr, rtid uint):
  ae = g.sm.ctx.cargs[ex.d].val; ax = g.sm.ctx.exprs[ae]
  if ax.kind == ast.EK_STR { ro = intern_ro(g, ax.s); x64_rt_linux.lea_ro(&g.a, x64_rt_linux.arg_reg(g.is_win, 0), ro); g.a.mov_ri64(x64_rt_linux.arg_reg(g.is_win, 1), ax.s.len); call_rt(g, rtid); g.a.mark_call(2, g.is_win); return }
- _ev(g, ex, 0, T_STR)
- g.a.load(x64_rt_linux.arg_reg(g.is_win, 0), RAX, 0, 8)
- g.a.load(x64_rt_linux.arg_reg(g.is_win, 1), RAX, 8, 8)
- call_rt(g, rtid); g.a.mark_call(2, g.is_win)
+ _ev(g, ex, 0, T_STR); g.a.load(x64_rt_linux.arg_reg(g.is_win, 0), RAX, 0, 8); g.a.load(x64_rt_linux.arg_reg(g.is_win, 1), RAX, 8, 8); call_rt(g, rtid); g.a.mark_call(2, g.is_win)
 
 _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
  w = g.is_win

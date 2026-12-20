@@ -208,7 +208,7 @@ pub enum TypeExpr {
         is_const: bool,
         inner: Box<TypeExpr>,
     },
-    Slice(Box<TypeExpr>),
+    Slice { is_const: bool, inner: Box<TypeExpr> },
     /// Fixed array with either a constant integer or a constant expression name (`byte[BUF_SIZE]`).
     Array {
         inner: Box<TypeExpr>,

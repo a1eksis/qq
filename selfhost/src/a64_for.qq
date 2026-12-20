@@ -202,20 +202,26 @@ _can_fp_leaf_addr(g *AGen, eid uint) bool uses mem:
   return _no_fp_int_e(sm, g.cur_fn, ex.a, 0) && _no_fp_int_e(sm, g.cur_fn, ex.b, 0)
  false
 
-/// Returns ARM64 scalar `f64` 1-source opcode for `std/math` hardware intrinsics, or `0`.
+/// Returns ARM64 scalar FP 1-source opcode for `std/math` hardware intrinsics (`f64`/`f32`), or `0`.
 fp_unary_op(sm *tys.Sema, fid uint) uint:
  f = &sm.fns[fid]
- if f.recv != NO || f.par_n != 1 || f.ret != tys.T_F64 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.module >= sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return 0
- mn = sm.ctx.mods[f.module].name
- if (mn != "math" && mn != "std_math" && mn != "std/math") || sm.fparams[f.par_s].ty != tys.T_F64: return 0
- nm = f.name
- if nm == "abs_f" || nm == "abs": 0x1e60c000 elif nm == "trunc": 0x1e65c000 elif nm == "floor": 0x1e654000 elif nm == "ceil": 0x1e64c000 elif nm == "round": 0x1e664000 else: 0
+ if f.recv != NO || f.par_n != 1 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.module >= sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return 0
+ mn = sm.ctx.mods[f.module].name; pt = sm.fparams[f.par_s].ty; nm = f.name
+ if (mn != "math" && mn != "std_math" && mn != "std/math") || pt != f.ret: return 0
+ if pt == tys.T_F32: return if nm == "sqrt_f32": 0x1e21c000 else: 0
+ if pt != tys.T_F64: return 0
+ if nm == "sqrt": 0x1e61c000 elif nm == "abs_f" || nm == "abs": 0x1e60c000 elif nm == "trunc": 0x1e65c000 elif nm == "floor": 0x1e654000 elif nm == "ceil": 0x1e64c000 elif nm == "round": 0x1e664000 else: 0
+
+_emit_fp1(g *AGen, op, fd, fs uint) uses alloc:
+ g.a.fp1(op, fd, fd); if op != 0x1e61c000 && op != 0x1e21c000 { return }
+ dbl = op == 0x1e61c000; g.a.movz(16, if dbl: 0x7ff8 else: 0x7fc0, if dbl: 3 else: 1); g.a.fmov_to(dbl, fs, 16); g.a.fcmp(dbl, fd, fd); g.a.emit((if dbl: 0x1e600c00 else: 0x1e200c00) | (fs << 16) | (a64_asm.CC_VC << 12) | (fd << 5) | fd)
 
 try_fp_intrinsic(g *AGen, eid uint) bool uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ci = sm.einfo[ex.a]; if ci.rk != tys.RK_FN || ex.ival != 1: return false
  op = fp_unary_op(sm, ci.r1); if op == 0: return false
- av = sm.ctx.cargs[ex.d].val; if can_fp_tree(g, av, tys.T_F64, 0): emit_fp_to(g, av, tys.T_F64, 0) else { emit_coerce(g, av, tys.T_F64, 0); g.a.fmov_to(true, 0, 0) }
- g.a.fp1(op, 0, 0); g.a.fmov_from(true, 0, 0); true
+ dbl = (op & 0x00400000) != 0; pt = if dbl: tys.T_F64 else: tys.T_F32; av = sm.ctx.cargs[ex.d].val
+ if can_fp_tree(g, av, pt, 0): emit_fp_to(g, av, pt, 0) else { emit_coerce(g, av, pt, 0); g.a.fmov_to(dbl, 0, 0) }
+ _emit_fp1(g, op, 0, 1); g.a.fmov_from(dbl, 0, 0); true
 
 /// True if `eid` can be evaluated directly into FP scratch regs `_freg(depth..20)` without clobbering `_freg(0..depth-1)`.
 can_fp_tree(g *AGen, eid, target_ty, depth uint) bool uses mem:
@@ -226,7 +232,7 @@ can_fp_tree(g *AGen, eid, target_ty, depth uint) bool uses mem:
  if tk == tys.K_INT || tk == tys.K_BOOL || tk == tys.K_ENUM: return _no_fp_int_e(sm, g.cur_fn, eid, 0)
  if tk != tys.K_FLOAT: return false
  if _can_fp_leaf_addr(g, eid): return true
- if ex.kind == EK_CALL && ex.ival == 1 && sm.einfo[ex.a].rk == tys.RK_FN && fp_unary_op(sm, sm.einfo[ex.a].r1) != 0: return can_fp_tree(g, sm.ctx.cargs[ex.d].val, tys.T_F64, depth)
+ if ex.kind == EK_CALL && ex.ival == 1 && sm.einfo[ex.a].rk == tys.RK_FN && fp_unary_op(sm, sm.einfo[ex.a].r1) != 0: return can_fp_tree(g, sm.ctx.cargs[ex.d].val, et, depth)
  if ex.kind == EK_UNARY && ex.a == UO_NEG: return can_fp_tree(g, ex.b, et, depth)
  if ex.kind == EK_CAST: return can_fp_tree(g, ex.b, et, depth)
  if ex.kind == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB || ex.a == BO_MUL || ex.a == BO_DIV):
@@ -283,7 +289,7 @@ emit_fp_to(g *AGen, eid, target_ty, depth uint) uses alloc mem:
   return
  edbl = sm.tys[et].a == 64
  if _can_fp_leaf_addr(g, eid): _emit_fp_leaf(g, eid, fd, et)
- elif ex.kind == EK_CALL { op = fp_unary_op(sm, sm.einfo[ex.a].r1); emit_fp_to(g, sm.ctx.cargs[ex.d].val, tys.T_F64, depth); g.a.fp1(op, fd, fd) }
+ elif ex.kind == EK_CALL { op = fp_unary_op(sm, sm.einfo[ex.a].r1); emit_fp_to(g, sm.ctx.cargs[ex.d].val, et, depth); _emit_fp1(g, op, fd, _freg(depth + 1)) }
  elif ex.kind == EK_UNARY && ex.a == UO_NEG { emit_fp_to(g, ex.b, et, depth); g.a.fneg(edbl, fd, fd) }
  elif ex.kind == EK_CAST: emit_fp_to(g, ex.b, et, depth)
  elif ex.kind == EK_IF:
@@ -322,11 +328,7 @@ emit_fp_to(g *AGen, eid, target_ty, depth uint) uses alloc mem:
    _emit_fop(g, op, edbl, fd, fd, fd1)
  if edbl != tdbl { if tdbl: g.a.fcvt_d_s(fd, fd) else: g.a.fcvt_s_d(fd, fd) }
 
-_emit_fop(g *AGen, op uint, dbl bool, d, n, m uint) uses alloc:
- if op == BO_ADD: g.a.fadd(dbl, d, n, m)
- elif op == BO_SUB: g.a.fsub(dbl, d, n, m)
- elif op == BO_MUL: g.a.fmul(dbl, d, n, m)
- else: g.a.fdiv(dbl, d, n, m)
+_emit_fop(g *AGen, op uint, dbl bool, d, n, m uint) uses alloc: if op == BO_ADD: g.a.fadd(dbl, d, n, m) elif op == BO_SUB: g.a.fsub(dbl, d, n, m) elif op == BO_MUL: g.a.fmul(dbl, d, n, m) else: g.a.fdiv(dbl, d, n, m)
 
 _emit_fp_cmp(g *AGen, op, lhs, rhs, cty uint) uint uses alloc mem:
  sm = g.sm; dbl = sm.tys[cty].a == 64; cc = a64_opt.fp_cc(op)

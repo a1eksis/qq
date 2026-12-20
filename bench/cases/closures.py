@@ -2,6 +2,31 @@ from . import Case, ALL_RT_PROFILES, ALL_RT_INTERP_PROFILES
 
 CASES = [
     Case(
+        "call_const_capture", "temporal", "check", "err:E114",
+        """struct W: cb Fn() void
+direct(cs const []Fn() void): cs[0]()
+field(cs const []W): cs[0].cb()
+pointer(p const *W): p.cb()
+branch(p const *W,f Fn() void,b bool): (if b: p.cb else: f)()
+choose(p const *W,f Fn() void,b bool): (match b { true => p.cb, false => f })()
+fallback(cs const []?Fn() void,f Fn() void): (cs[0]??f)()
+""", min_count=6, must_contain=("cannot use a closure",), selfhost_strict=True,
+    ),
+    Case(
+        "call_const_function", "temporal", "run", "pass",
+        """struct W: cb fn(uint) uint
+plus(n uint) uint: n+1
+apply(p const *W,cs const []fn(uint) uint) uint: p.cb(cs[0](4))
+mutable(cs []Fn() uint) uint: cs[0]()
+main():
+ w=W{plus}
+ assert(apply(&w,[plus])==6)
+ n=1
+ c Fn() uint=|| { n++; n }
+ assert(mutable([c])==2 && n==2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "p15_par_lambda_rt_ok", "temporal", "run", "pass",
         """import std/par
 import std/sync

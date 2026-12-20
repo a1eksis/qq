@@ -22,7 +22,9 @@ fn branch_types_and_constant_arrays() {
 
     // const array immutability
     dir.rejects("ca_b", "const K byte[4] = [1, 2, 3, 4]\nf():\n s bytes = K\n _ = s\n", "E114");
-    dir.rejects("ca_s", "const K word[4] = [1, 2, 3, 4]\nf(): _ = K[0..4]\n", "E114");
+    let table = "const K word[4] = [1, 2, 3, 4]\nf():\n s = K[0..4]\n";
+    dir.accepts("ca_s", &format!("{table} _ = s[0]\n"));
+    dir.rejects("ca_write", &format!("{table} s[0]=0\n"), "E114");
     dir.accepts(
         "ca_str",
         "const K byte[4] = [65, 66, 67, 68]\nf():\n a str = K\n b str = K[0..4]\n _ = a.len + b.len\n",

@@ -29,7 +29,7 @@ pub(super) fn is_escape_ty(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>) ->
     if ty == NO_TY || seen.contains(&ty) { return false; }
     seen.push(ty);
     match *types.get(ty) {
-        Ty::Ptr { .. } | Ty::Slice(_) | Ty::Str | Ty::Bytes | Ty::Iface(_) | Ty::Closure { .. } => true,
+        Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes | Ty::Iface(_) | Ty::Closure { .. } => true,
         Ty::Opt(i) | Ty::Array { inner: i, .. } => is_escape_ty(types, i, seen),
         Ty::Struct(sid) => types.structs[sid.0 as usize].fields.iter().any(|f| is_escape_ty(types, f.ty, seen)),
         Ty::Enum(eid) => types.enums[eid.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| is_escape_ty(types, *ft, seen))),
@@ -71,7 +71,7 @@ pub(super) fn is_send_ty(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut
     if ty == NO_TY || seen.contains(&ty) { return true; }
     seen.push(ty);
     match *types.get(ty) {
-        Ty::Ptr { .. } | Ty::Slice(_) | Ty::Bytes | Ty::Iface(_) | Ty::Str | Ty::Closure { .. } => false,
+        Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes | Ty::Iface(_) | Ty::Str | Ty::Closure { .. } => false,
         Ty::Opt(i) | Ty::Array { inner: i, .. } => is_send_ty(types, m, i, seen),
         Ty::Struct(sid) => {
             if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m.names[i], |i| m.is_std[i]) {
@@ -180,7 +180,7 @@ pub(super) fn contains_mut_ptr(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>
     if ty == NO_TY || seen.contains(&ty) { return false; }
     seen.push(ty);
     match *types.get(ty) {
-        Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Slice(_) | Ty::Bytes | Ty::Closure { .. } => true,
+        Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Slice { is_const: false, .. } | Ty::Bytes | Ty::Closure { .. } => true,
         Ty::Opt(i) | Ty::Array { inner: i, .. } => contains_mut_ptr(types, i, seen),
         Ty::Struct(s) => types.structs[s.0 as usize].fields.iter().any(|f| contains_mut_ptr(types, f.ty, seen)),
         Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| contains_mut_ptr(types, *ft, seen))),
@@ -212,7 +212,7 @@ impl Checker<'_> {
         if let Some(prev) = ctx.inferred_ret {
             let u = self.unify_ty(prev, vt);
             let u_in = self.types.unwrap_opts(u);
-            if ctx.report && !ctx.in_trust && !ctx.declares_mem && ctx.inferred_ret_ca && matches!(self.types.get(u_in), Ty::Slice(_) | Ty::Bytes) {
+            if ctx.report && !ctx.in_trust && !ctx.declares_mem && ctx.inferred_ret_ca && matches!(self.types.get(u_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
                 self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             } else if prev != self.types.void && vt != self.types.void && !self.types.can_widen(vt, prev) && !self.types.can_widen(prev, vt) && ctx.report {
                 if let Some(e) = eid { self.check_compat_expr(arena, ctx, e, vt, prev, span); }
@@ -307,7 +307,7 @@ impl Checker<'_> {
     pub(super) fn check_tail_compat(&mut self, arena: &Arena, ctx: &FnCtx, body: &[StmtId], from: TyId, to: TyId, span: Span) {
         if !ctx.report || from == self.types.error || to == self.types.error { return; }
         let to_in = self.types.unwrap_opts(to);
-        if !ctx.in_trust && !ctx.declares_mem && matches!(self.types.get(to_in), Ty::Slice(_) | Ty::Bytes) && self.block_has_const_arr(arena, body) {
+        if !ctx.in_trust && !ctx.declares_mem && matches!(self.types.get(to_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) && self.block_has_const_arr(arena, body) {
             self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             return;
         }
@@ -424,10 +424,10 @@ impl Checker<'_> {
         if (num(ft) || plain_e(ft)) && num(tt) { return false; }
         let safe = match (ft, tt) {
             (Ty::Bytes | Ty::Str, Ty::Str) => true,
-            (Ty::Slice(e) | Ty::Array { inner: e, .. }, Ty::Str) if *e == u8t => true,
-            (Ty::Slice(e) | Ty::Array { inner: e, .. }, Ty::Bytes) if *e == u8t && !is_c => true,
-            (Ty::Bytes, Ty::Slice(e)) if *e == u8t => true,
-            (Ty::Slice(a) | Ty::Array { inner: a, .. }, Ty::Slice(b)) if a == b && !is_c => true,
+            (Ty::Slice { inner: e, .. } | Ty::Array { inner: e, .. }, Ty::Str) if *e == u8t => true,
+            (Ty::Slice { is_const: false, inner: e } | Ty::Array { inner: e, .. }, Ty::Bytes) if *e == u8t && !is_c => true,
+            (Ty::Bytes, Ty::Slice { inner: e, .. }) | (Ty::Str, Ty::Slice { inner: e, is_const: true }) if *e == u8t => true,
+            (Ty::Slice { inner: a, .. } | Ty::Array { inner: a, .. }, Ty::Slice { inner: b, is_const }) if a == b && (*is_const || !is_c && self.types.can_widen(from, to)) => true,
             (Ty::Ptr { is_const: false, inner: a }, Ty::Ptr { is_const: true, inner: b }) if a == b => true,
             (Ty::Ptr { .. }, Ty::Int { .. }) => true,
             (_, Ty::Opt(i)) if *i == from => true,
@@ -451,7 +451,7 @@ impl Checker<'_> {
         }
         let u = self.unify_ty(res, et);
         let u_in = self.types.unwrap_opts(u);
-        if req_c && ctx.report && !ctx.in_trust && !ctx.declares_mem && (res_ca || e_ca) && matches!(self.types.get(u_in), Ty::Slice(_) | Ty::Bytes) {
+        if req_c && ctx.report && !ctx.in_trust && !ctx.declares_mem && (res_ca || e_ca) && matches!(self.types.get(u_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
             self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
         } else if req_c && ctx.report && !self.types.can_widen(et, res) && !self.types.can_widen(res, et) {
             let sp = body.last().map_or(span, |&s| arena.get_stmt(s).1);

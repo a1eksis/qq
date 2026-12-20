@@ -53,7 +53,7 @@ impl Checker<'_> {
     pub(super) fn push_address(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, mutable: bool, out: &mut Vec<PlaceBorrow>) {
         self.push_keys(arena, id, mutable, sc, st, out);
         let Expr::Index { base, .. } = *arena.get_expr(id).0 else { return };
-        if !self.is_ty(base, |t| matches!(t, Ty::Bytes | Ty::Slice(_))) { return; }
+        if !self.is_ty(base, |t| matches!(t, Ty::Bytes | Ty::Slice { .. })) { return; }
         let via = match self.expr_res.get(&base) {
             Some(ExprRes::Local(n)) => sc.lookup(n).map(|v| format!("#{v}")),
             _ => None,
@@ -75,7 +75,7 @@ impl Checker<'_> {
             match *arena.get_expr(cur).0 {
                 Expr::Field { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Struct(_))) => cur = base,
                 Expr::Index { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Array { .. })) => cur = base,
-                Expr::Index { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Slice(_))) => break Self::store_base(arena, base),
+                Expr::Index { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Slice { .. })) => break Self::store_base(arena, base),
                 _ => break id,
             }
         };
@@ -88,7 +88,7 @@ impl Checker<'_> {
 
     // An indexed store also reaches earlier copies of the same incoming slice.
     pub(super) fn share_store(&self, (arena, sum): (&Arena, &SafetySummaries), base: ExprId, dst: Option<VarId>, sc: &SCtx, st: &mut State, own: &OwnerPair) {
-        if (own.0.is_empty() && own.1.is_empty()) || !self.is_ty(base, |t| matches!(t, Ty::Slice(_))) { return; }
+        if (own.0.is_empty() && own.1.is_empty()) || !self.is_ty(base, |t| matches!(t, Ty::Slice { .. })) { return; }
         let Some(fid) = sc.auto.caller else { return };
         let owners = self.expr_owners(arena, base, sum, sc, st).0;
         let mut aliases = Vec::new();
@@ -169,7 +169,7 @@ impl Checker<'_> {
         let (elem, len) = match *self.types.get(ty) {
             Ty::Array { inner, len } => (inner, len),
             Ty::Bytes if pair => (self.types.u8_, u64::MAX),
-            Ty::Slice(inner) if pair => (inner, u64::MAX),
+            Ty::Slice { inner, .. } if pair => (inner, u64::MAX),
             _ => return None,
         };
         if !matches!(self.types.get(elem), Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) { return None; }

@@ -76,7 +76,8 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if vbe == NO && fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
   if ex.b != NO: _=check_expr(fc, ex.b, T_U64)
   if ex.c != NO: _=check_expr(fc, ex.c, T_U64)
-  if vbe != NO: ty = if ein == T_STR && vbe == T_U8: T_STR else: fc.sm.mk_slice(vbe)
+  ro = fc.sm.is_const_slice(bt) || fc.sm.is_const_ptr(bt) || fc.sm.is_const_slice(ein) || (ein==NO && fc.sm.einfo[ex.a].is_const_arr)
+  if vbe != NO: ty = if ein == T_STR && vbe == T_U8: T_STR else: fc.sm.mk_slice(vbe, ro)
   elif infer.contains_void(fc.sm,bt): ty=infer.value_error(fc,id)
   elif bt == T_STR: ty = T_STR
   else:
@@ -84,9 +85,10 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    if et == NO: et = T_U8
    if ein == T_STR && et == T_U8: ty = T_STR
    else:
-    if fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && (fc.sm.einfo[ex.a].is_const_arr || safety_util.is_const_lval(fc, ex.a)):
-     err_code(fc.sm.ctx, "E114", ex.file, ex.line, ex.col, "cannot slice immutable 'const' array into mutable slice")
-    ty = fc.sm.mk_slice(et)
+    if !ro && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && (fc.sm.einfo[ex.a].is_const_arr || safety_util.is_const_lval(fc, ex.a)):
+     if ctx.silent || safety_util.set_has_add(&fc.sm.seen_e114, id):
+      err_code(ctx, "E114", ex.file, ex.line, ex.col, "cannot slice immutable 'const' array into mutable slice")
+    ty = fc.sm.mk_slice(et, ro)
  elif k == EK_STRUCT:
   ty = if ex.flag: lambda.check_tuple_lit(fc, id, ex, ein) else: _check_struct_lit(fc, id, ex, ein)
  elif k == EK_ARRAY:
@@ -323,7 +325,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
   fc.sm.einfo[id].rk = RK_SLICE_PTR; fc.sm.einfo[id].r1 = if bty.kind == K_ARRAY: 1 else: 0
   et = fc.sm.elem_ty(bt)
   if et == NO: et = T_U8
-  return fc.sm.mk_ptr(bt == T_STR || safety_util.is_const_lval(fc, ex.a), et)
+  return fc.sm.mk_ptr(bt == T_STR || fc.sm.is_const_slice(bt) || safety_util.is_const_lval(fc, ex.a), et)
  if bty.kind == K_IFACE:
   iid = bty.a; mi = fc.sm.imethod_idx(iid, ex.s)
   if mi != NO:

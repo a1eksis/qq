@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod coerce;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TyId(pub u32);
 
@@ -30,7 +32,7 @@ pub enum Ty {
     Str,
     Bytes,
     Ptr { is_const: bool, inner: TyId },
-    Slice(TyId),
+    Slice { is_const: bool, inner: TyId },
     Array { inner: TyId, len: u64 },
     Opt(TyId),
     Struct(StructId),
@@ -286,8 +288,8 @@ impl TypeArena {
         self.intern(Ty::Ptr { is_const, inner })
     }
 
-    pub fn slice(&mut self, inner: TyId) -> TyId {
-        self.intern(Ty::Slice(inner))
+    pub fn slice(&mut self, is_const: bool, inner: TyId) -> TyId {
+        self.intern(Ty::Slice { is_const, inner })
     }
 
     pub fn array(&mut self, inner: TyId, len: u64) -> TyId {
@@ -322,7 +324,7 @@ impl TypeArena {
         match self.get(id) {
             Ty::Void | Ty::Bool | Ty::Int { .. } | Ty::Float { .. } | Ty::Ptr { .. } | Ty::FnPtr { .. } | Ty::Error => true,
             Ty::Enum(eid) => !self.enums[eid.0 as usize].is_tagged,
-            Ty::Str | Ty::Bytes | Ty::Slice(_) | Ty::Array { .. } | Ty::Opt(_) | Ty::Struct(_) | Ty::Iface(_) | Ty::Closure { .. } => false,
+            Ty::Str | Ty::Bytes | Ty::Slice { .. } | Ty::Array { .. } | Ty::Opt(_) | Ty::Struct(_) | Ty::Iface(_) | Ty::Closure { .. } => false,
         }
     }
 
@@ -343,7 +345,7 @@ impl TypeArena {
     pub fn is_iface(&self, id: TyId) -> bool { matches!(self.get(id), Ty::Iface(_)) }
 
     pub fn is_slice_like(&self, id: TyId) -> bool {
-        matches!(self.get(id), Ty::Str | Ty::Bytes | Ty::Slice(_))
+        matches!(self.get(id), Ty::Str | Ty::Bytes | Ty::Slice { .. })
     }
 
     /// Returns `(struct_id, is_pointer)` for `S` or `*S` / `const *S`.
@@ -361,7 +363,7 @@ impl TypeArena {
     pub fn elem_ty(&self, id: TyId) -> Option<TyId> {
         match *self.get(id) {
             Ty::Str | Ty::Bytes => Some(self.u8_),
-            Ty::Slice(t) | Ty::Array { inner: t, .. } | Ty::Ptr { inner: t, .. } => Some(t),
+            Ty::Slice { inner: t, .. } | Ty::Array { inner: t, .. } | Ty::Ptr { inner: t, .. } => Some(t),
             _ => None,
         }
     }
@@ -376,7 +378,7 @@ impl TypeArena {
             }
             Ty::Ptr { .. } | Ty::FnPtr { .. } => Layout { size: 8, align: 8 },
             Ty::Enum(eid) => self.enums[eid.0 as usize].layout,
-            Ty::Str | Ty::Bytes | Ty::Slice(_) | Ty::Iface(_) | Ty::Closure { .. } => Layout { size: 16, align: 8 },
+            Ty::Str | Ty::Bytes | Ty::Slice { .. } | Ty::Iface(_) | Ty::Closure { .. } => Layout { size: 16, align: 8 },
             Ty::Opt(inner) => {
                 let il = self.layout(inner);
                 let align = il.align.max(8);
@@ -391,30 +393,6 @@ impl TypeArena {
                 }
             }
             Ty::Struct(sid) => self.structs[sid.0 as usize].layout,
-        }
-    }
-
-    pub fn can_widen(&self, from: TyId, to: TyId) -> bool {
-        if from == to || from == self.error || to == self.error {
-            return true;
-        }
-        match (self.get(from), self.get(to)) {
-            (Ty::Int { bits: a, signed: false }, Ty::Int { bits: b, signed: false }) => a <= b,
-            (Ty::Int { bits: a, signed: true }, Ty::Int { bits: b, signed: true }) => a <= b,
-            (Ty::Int { bits: a, signed: false }, Ty::Int { bits: b, signed: true }) => a < b,
-            (Ty::Float { bits: 32 }, Ty::Float { bits: 64 }) => true,
-            (Ty::Ptr { inner: a, .. }, Ty::Ptr { is_const: true, inner: b }) => a == b,
-            (Ty::Array { inner, .. }, Ty::Bytes | Ty::Str) if *inner == self.u8_ => true,
-            (Ty::Array { inner, .. }, Ty::Slice(s)) => inner == s,
-            (Ty::Bytes, Ty::Str) => true,
-            (Ty::Str, Ty::Bytes) => false,
-            (Ty::Slice(s), Ty::Bytes | Ty::Str) if *s == self.u8_ => true,
-            (Ty::Bytes, Ty::Slice(s)) if *s == self.u8_ => true,
-            (Ty::Closure { params: p1, ret: r1, effects: e1 }, Ty::Closure { params: p2, ret: r2, effects: e2 }) => {
-                p1 == p2 && r1 == r2 && (e1.0 & !e2.0) & Effects::ENFORCED.0 == 0
-            }
-            (_, Ty::Opt(inner)) => self.can_widen(from, *inner),
-            _ => false,
         }
     }
 
@@ -468,7 +446,7 @@ impl TypeArena {
             Ty::Bytes => "bytes".into(),
             Ty::Ptr { is_const: true, inner } => format!("const *{}", self.display(*inner)),
             Ty::Ptr { is_const: false, inner } => format!("*{}", self.display(*inner)),
-            Ty::Slice(inner) => format!("[]{}", self.display(*inner)),
+            Ty::Slice { is_const, inner } => format!("{}[]{}", if *is_const { "const " } else { "" }, self.display(*inner)),
             Ty::Array { inner, len } => format!("{}[{len}]", self.display(*inner)),
             Ty::Opt(inner) => format!("?{}", self.display(*inner)),
             Ty::Struct(sid) => {

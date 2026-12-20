@@ -251,28 +251,35 @@ check_iface_box(fc *chk.FnCtx, eid uint, fr uint, to uint, fi uint, ln uint, col
   err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot coerce '", sm.fmt_ty(fr), "' to interface") })
  tin
 
+_iface_error(ctx *Ctx, fi, ln, col uint, name, reason str, code str="E116") uint:
+ msg = f"interface method '{name}' {reason}"
+ err_code(ctx, code, fi, ln, col, ctx.sp.take(&msg))
+ NO
+
 _satisfies_iface(sm *Sema, sid uint, iid uint, fi uint, ln uint, col uint) uint:
  k = (iid << 32) | sid
  if idx = sm.iimpl_map.get(k): return idx
  inf = sm.ifaces[iid]; snm = sm.structs[sid].name
- fids = vec.with_cap<uint>(inf.im_n); ok = true
+ use fids = vec.with_cap<uint>(inf.im_n)
  for j..inf.im_n:
   im = sm.imethods[inf.im_s + j]; kb byte[128]
   fid = trust { sm.method_map.get(pool.key_mi_buf(kb, sid, im.name, &sm.ctx.sp)) } ?? NO
-  if fid == NO { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, snm, " missing interface method ", im.name) }); ok = false; break }
+  if fid == NO:
+   msg = f"{snm} missing interface method {im.name}"
+   err_code(sm.ctx, "E116", fi, ln, col, sm.ctx.sp.take(&msg))
+   return NO
   fn_ = sm.fns[fid]
-  if fn_.fallible || fn_.err_n > 0 { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' cannot be fallible") }); ok = false; break }
-  if fn_.par_n != im.par_n { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' param count mismatch") }); ok = false; break }
+  if fn_.fallible || fn_.err_n > 0: return _iface_error(sm.ctx, fi, ln, col, im.name, "cannot be fallible")
+  if fn_.par_n != im.par_n: return _iface_error(sm.ctx, fi, ln, col, im.name, "param count mismatch")
   for pi..im.par_n:
-   if sm.fparams.ptr[fn_.par_s + pi].ty != sm.fparams.ptr[im.par_s + pi].ty { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' param type mismatch") }); ok = false; break }
-  if !ok: break
-  if fn_.ret != im.ret { err(sm.ctx, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' return type mismatch") }); ok = false; break }
+   if sm.fparams[fn_.par_s + pi].ty != sm.fparams[im.par_s + pi].ty:
+    return _iface_error(sm.ctx, fi, ln, col, im.name, "param type mismatch")
+  if fn_.ret != im.ret: return _iface_error(sm.ctx, fi, ln, col, im.name, "return type mismatch")
   feff = safety_util.fn_eff(fn_)
-  if ((feff & EFF_ENF) & (~im.eff)) != 0 { err_code(sm.ctx, "E105", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "interface method '", im.name, "' performs undeclared effect") }); ok = false; break }
+  if ((feff & EFF_ENF) & (~im.eff)) != 0:
+   return _iface_error(sm.ctx, fi, ln, col, im.name, "performs undeclared effect", "E105")
   fids.push(fid)
- res = if ok: sm.intern_iface_impl(iid, sid, &fids) else: NO
- fids.close()
- res
+ sm.intern_iface_impl(iid, sid, &fids)
 
 _finish_iface_call(fc *chk.FnCtx, id uint, ex Expr, iid uint, mi uint) uint:
  im = fc.sm.imethods[fc.sm.ifaces[iid].im_s + mi]

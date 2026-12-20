@@ -113,14 +113,53 @@ main() uses alloc mem:
 """
 
 
+# Probing a generic argument must not count the same write twice.
+_WRITE = """struct Writer: fd uint, last str
+same<T>(x,y T) bool: x==y
+Writer.emit(s str) bool uses io:
+ same(trust { write_fd(fd,s.ptr,s.len) },s.len as int)
+send(w *Writer,n uint) uses alloc io: _=w.emit(f"n={n}")
+"""
+
+
+_DEFAULT_VIEW = _TRACE + """struct Text: data str.Buf, done Leaf
+Text.view(lo uint=1,hi uint=3) str: data.as_str()[lo..hi]
+make(ok bool) Text!bad uses alloc { ok else bad; Text{path.join("x","y"),Leaf{4}} }
+struct Font: unit uint
+Font.width(s str,scale uint=1) uint: s.len*unit*scale
+read(ok bool) uint!bad uses alloc mem:
+ f=Font{3}
+ f.width(make(ok)?.view())
+main() uses alloc mem:
+ n=read(true) !bad: 0
+ assert(n==6 && trace==4 && count==1)
+ n=read(false) !bad: 7
+ assert(n==7 && count==1)
+"""
+
+
 CASES = [
+    Case("projection_view_default", "temporal", "run", "pass", _DEFAULT_VIEW,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("projection_view_default_warning", "temporal", "check", "pass", _DEFAULT_VIEW,
+         check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    Case("projection_view_explicit", "temporal", "check", "warn:E131", _DEFAULT_VIEW.replace("?.view()", "?.view(1)"),
+         check_flags=("--warn-leaks",), selfhost_strict=True),
     Case("projection_view_arg", "temporal", "run", "pass", _VIEW,
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("projection_view_arg_warning", "temporal", "check", "pass", _VIEW + """create(root str) uses io alloc:
  fs.mkdir_all(path.join(root,"d1").as_str()) !_: return
  fs.write_all(path.join(root,"top.qq").as_str(),"1") !_: return
  fs.write_all(root,path.join("a","b").as_str()) !_: return
+write(f *fs.File) uses io alloc:
+ _=f.write(path.join("a","b").as_str()) !_: return
+ _=f.write(f"n={42}") !_: return
 """, check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    _check("view_write", _WRITE),
+    _check("view_write_retained", _WRITE.replace("uses io:", "uses io:\n last=s"), "err:E122"),
+    _check("view_mem", """struct Writer: fd int
+Writer.emit(s str) bool uses io mem: io.write_all_fd(fd,s)
+f(w *Writer) uses alloc io mem: _=w.emit(f"n={42}")""", "err:E122"),
     Case("projection_view_result", "temporal", "check", "warn:E131", """echo(s str) str: s
 read() uint uses alloc:
  s=echo(path.join("x","y").as_str())

@@ -261,7 +261,8 @@ impl Checker<'_> {
         self.check_named_args(ctx, ParamList::Fn(fid), call);
         let s = &self.fns[fid.0 as usize];
         let ret = s.ret;
-        if !s.errs.is_empty() { self.set_expr_err(call.id, s.errs.clone()); }
+        // A declared '!' with no inferred tags still has a fallible ABI (err:"*").
+        if s.fallible || !s.errs.is_empty() { self.set_expr_err(call.id, s.errs.clone()); }
         ret
     }
 

@@ -1,6 +1,14 @@
 /// C11 statement, block, control-flow, cleanup (defer/use), and match emission (zero-alloc).
 
 import ast.*; import cgen.*; import cval.*
+
+emit_catch_cond(g *CGen, rt uint, ca CatchArm) uses alloc mem:
+ w(g, "if(")
+ for i..ca.tag_n:
+  if i > 0: w(g, "||")
+  w_tm(g, rt); w(g, ".e=="); wu(g, g.sm.ctx.catch_hash(ca, i)); wb(g, 'U')
+ wb(g, ')')
+
 emit_fn_body(g *CGen, fid uint) uses alloc mem:
  g.cur_fn = fid; g.tmp = 0; g.clean.clear(); f = g.sm.fns[fid]
  fs, fn_ = drop_plan.fn_flags(g.sm, fid)
@@ -49,6 +57,8 @@ emit_fail_u(g *CGen, h uint) uses alloc mem:
  else { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){.e="); wu(g, h); w(g, "U};\n") }
 
 emit_fail_rt(g *CGen, rtid uint) uses alloc mem:
+ // An untagged fallible call can occur under ? in a function that raises no tags.
+ if g.cur_fn == NO || !g.sm.fns[g.cur_fn].fallible { w(g, "qq_trap(0x11);\n"); return }
  emit_cleanups(g, 0); f = g.sm.fns[g.cur_fn]
  if f.ret == tys.T_VOID { w(g, "return (qqr_"); wu(g, tys.T_VOID); w(g, "){"); w_tm(g, rtid); w(g, ".e};\n") }
  else { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){.e="); w_tm(g, rtid); w(g, ".e};\n") }

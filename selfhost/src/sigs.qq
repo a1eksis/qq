@@ -1,6 +1,7 @@
 /// Compact `qq sigs` formatter (checked + fast AST-only text/JSON) and shared formatting helpers.
 
 import ast.*; import pool.*; import tys.*
+import std/unicode
 struct SigsOpts: no_deps, no_std, layout, lines, json, only_pub bool, root_mod str, roots uint
 struct LineIdx: offs Vec<uint>, nlines uint
 LineIdx.close() uses alloc: offs.close()
@@ -39,43 +40,29 @@ slice_lines(src str, li *LineIdx, l1, l2 uint) str:
  st = li.offs[l1 - 1]; en = if e < li.offs.len: li.offs[e] else: src.len
  src[st..en]
 
-/// Returns valid UTF-8 sequence length (2..4) at `s[i]`, or 0 if invalid.
-_utf8_len(s str, i uint) uint:
- b = s[i]; n = s.len
- if 0xc2 <= b <= 0xdf:
-  return if i + 1 < n && (s[i + 1] & 0xc0) == 0x80: 2 else: 0
- if 0xe0 <= b <= 0xef:
-  if i + 2 >= n || (s[i + 1] & 0xc0) != 0x80 || (s[i + 2] & 0xc0) != 0x80: return 0
-  if (b == 0xe0 && s[i + 1] < 0xa0) || (b == 0xed && s[i + 1] >= 0xa0): return 0
-  return 3
- if 0xf0 <= b <= 0xf4:
-  if i + 3 >= n || (s[i + 1] & 0xc0) != 0x80 || (s[i + 2] & 0xc0) != 0x80 || (s[i + 3] & 0xc0) != 0x80: return 0
-  if (b == 0xf0 && s[i + 1] < 0x90) || (b == 0xf4 && s[i + 1] > 0x8f): return 0
-  return 4
- 0
+// Diagnostic bytes that aren't UTF-8 map individually to \u00xx.
+_push_bytes(sb *Buf, s str) uses alloc:
+ start = 0; i = 0
+ while i < s.len:
+  _ = unicode.next(s, &i) !badutf8 {
+   if i > start: json.push_escaped(sb, s[start..i])
+   hex = "0123456789abcdef"; b = s[i]
+   sb.push("\\u00"); sb.push_byte(hex[b >> 4]); sb.push_byte(hex[b & 15])
+   i++; start = i
+  }
+ if start < s.len: json.push_escaped(sb, s[start..])
 
 /// Appends `s` escaped for a JSON double-quoted string (without surrounding quotes).
 push_json_esc(sb *Buf, s str) uses alloc:
- run = 0; i = 0
- while i < s.len:
-  b = s[i]
-  if b >= 0x20 && b < 0x80 && b != '"' && b != '\\' { i++; continue }
-  if b >= 0x80:
-   ul = _utf8_len(s, i)
-   if ul > 0 { i += ul; continue }
-  if i > run: sb.push(s[run..i])
-  if b == '"': sb.push("\\\"")
-  elif b == '\\': sb.push("\\\\")
-  elif b == '\n': sb.push("\\n")
-  elif b == '\r': sb.push("\\r")
-  elif b == '\t': sb.push("\\t")
-  elif b == 8: sb.push("\\b")
-  elif b == 12: sb.push("\\f")
-  else { hex = "0123456789abcdef"; sb.push("\\u00"); sb.push_byte(hex[(b >> 4) & 15]); sb.push_byte(hex[b & 15]) }
-  i++; run = i
- if run < s.len: sb.push(s[run..])
+ if s.len < 8:
+  for c in s { if c < 0x20 || c >= 0x80 || c in '"','\\': return _push_bytes(sb, s) }
+  sb.push(s)
+ elif str.is_utf8(s): json.push_escaped(sb, s)
+ else: _push_bytes(sb, s)
 
-push_jstr(sb *Buf, s str) uses alloc { sb.push_byte('"'); push_json_esc(sb, s); sb.push_byte('"') }
+push_jstr(sb *Buf, s str) uses alloc:
+ if str.is_utf8(s): json.push_str(sb, s)
+ else { sb.push_byte('"'); _push_bytes(sb, s); sb.push_byte('"') }
 
 _push_eff_ex(sb *Buf, eff uint, sep byte, q bool):
  bits uint[7] = [EFF_MEM, EFF_ALLOC, EFF_IO, EFF_NET, EFF_MMIO, EFF_PANIC, EFF_SYNC]

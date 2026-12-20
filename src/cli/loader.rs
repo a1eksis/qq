@@ -380,7 +380,7 @@ pub fn err_tag_name(mir: &MirProgram, tag: u32) -> &str {
     mir.err_tags.get(&tag).map_or("unknown", String::as_str)
 }
 
-pub fn finish_run(mir: &MirProgram, res: &RunResult, label: &str, returns_val: bool) -> i32 {
+pub fn finish_run(mir: &MirProgram, res: &RunResult, label: &str) -> i32 {
     if let Some(code) = res.trapped {
         eprintln!("qqc [{label}]: trapped with code 0x{code:02x}");
         return 1;
@@ -393,9 +393,5 @@ pub fn finish_run(mir: &MirProgram, res: &RunResult, label: &str, returns_val: b
         );
         return 1;
     }
-    if returns_val {
-        (res.value & 255) as i32
-    } else {
-        0
-    }
+    (res.value & 255) as i32
 }

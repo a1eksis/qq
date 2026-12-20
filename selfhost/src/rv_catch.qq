@@ -1,0 +1,40 @@
+/// Shared RISC-V catch dispatch. RV64 returns errors in A1 and RV32 in A2.
+import ast.*; import tys.*; import rv_common.*
+
+emit(g *RGen, ex Expr, ei ExprInfo, dst uint) uses alloc mem:
+ rty = g.sm.einfo[ex.a].ty; sc = is_scalar(g.sm, rty)
+ vs = if rty == T_VOID: 0 elif !sc && dst != 0: dst else: alloc_tmp_ty(g, rty)
+ if vs != 0: emit_zero_fp(g, vs, g.sm.ty_size(rty))
+ out = if sc: 0 else: vs
+ er = if g.a.rv64: A1 else: A2
+ if g.a.rv64:
+  rv64_expr.emit_val(g, ex.a, out)
+  g.a.slli(A1, A1, 32); g.a.srli(A1, A1, 32)
+ else: rv32_expr.emit_val(g, ex.a, out)
+ es = alloc_w(g); st_w_fp(g, er, es)
+ if rty != T_VOID && sc: st_val_fp(g, vs, rty)
+ j_ok = g.a.b_fwd(BR_EQ, er, ZERO); dones = vec.new<uint>(); has_w = false
+ avs = if ei.r4 == 0: vs else: 0; arty = if ei.r4 == 0: rty else: T_VOID
+ for i..ex.c:
+  ca = g.sm.ctx.carms[ex.b + i]; has_w = ca.tag_n == 0; j_nx = NO
+  if !has_w:
+   ld_w_fp(g, T0, es); hb = dones.len
+   for j..ca.tag_n:
+    g.a.li(T1, g.sm.ctx.catch_hash(ca, j))
+    if j + 1 < ca.tag_n: dones.push(g.a.b_fwd(BR_EQ, T0, T1)) else: j_nx = g.a.b_fwd(BR_NE, T0, T1)
+   for j in hb..dones.len: g.a.patch_j_here(dones[j])
+   dones.len = hb
+  st_w_fp(g, ZERO, es)
+  if g.a.rv64: rv64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)
+  else: rv32_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)
+  dones.push(g.a.j_fwd())
+  if has_w: break
+  g.a.patch_j_here(j_nx)
+ if !has_w:
+  if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible:
+   ld_w_fp(g, er, es)
+   if g.a.rv64: rv64_stmt.emit_fail_a1(g) else: rv32_stmt.emit_fail_a2(g)
+  elif !ei.fallible: call_trap(g, 0x11)
+ g.a.patch_j_here(j_ok); for dn in dones: g.a.patch_j_here(dn)
+ if rty != T_VOID { if sc: ld_val_fp(g, vs, rty) else: fp_addr(g, A0, vs) }
+ if ei.fallible && !ex.flag: ld_w_fp(g, er, es)

@@ -165,18 +165,29 @@ impl Checker<'_> {
         });
         if !takes {
             if self.binding_dest(arena, arm.0, true, sum) == Dest::Move {
+                if self.closes_borrow(sum, sty) { self.check_live_borrow(sc, st, arm.0, a.span, own.0.iter().copied()); }
                 self.drop_ignored(sc, Binding::Scrutinee(arm), sty, a.span);
             }
             return;
         }
-        let mut ignored = Vec::new();
-        for (j, p) in alts.iter().enumerate() {
-            for (i, (b, t)) in binding_layout(p, en).enumerate() {
-                if b == "_" && sum.is_owning_ty(&self.types, t) { ignored.push((j, i, t)); }
-            }
+        let mut skipped = Vec::new();
+        ignored(&a.pat, en, |j, i, t| {
+            if sum.is_owning_ty(&self.types, t) { skipped.push((j, i, t)); }
+        });
+        for (j, i, ty) in skipped {
+            if self.closes_borrow(sum, ty) { self.check_live_borrow(sc, st, arm.0, a.span, own.0.iter().copied()); }
+            self.drop_ignored(sc, Binding::Ignored(arm, j, i), ty, a.span);
         }
-        for (j, i, ty) in ignored { self.drop_ignored(sc, Binding::Ignored(arm, j, i), ty, a.span); }
         for (i, v, ty) in owners_to_bind { self.track_local(sc, st, sum, Binding::Payload(arm, i), v, ty, a.span, true); }
+    }
+}
+
+pub(super) fn ignored(pat: &Pattern, en: &EnumInfo, mut visit: impl FnMut(usize, usize, TyId)) {
+    let alts = match pat { Pattern::Or(ps) => ps.as_slice(), p => std::slice::from_ref(p) };
+    for (j, p) in alts.iter().enumerate() {
+        for (i, (name, ty)) in binding_layout(p, en).enumerate() {
+            if name == "_" { visit(j, i, ty); }
+        }
     }
 }
 

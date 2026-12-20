@@ -1,8 +1,34 @@
-from . import Case, ALL_RT_INTERP_PROFILES
+from . import Case, ALL_RT_INTERP_PROFILES, NAT_O3_PROFILES
 
 deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
 deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
+    Case(
+        "while_short_circuit_order", "arith", "run", "pass",
+        """tick(p *uint) bool { *p+=1; true }
+gate(i,stop uint) ?bool: if i==stop: none else: true
+count(n,stop uint,p *uint) ?uint:
+ i=0
+ while i<n && tick(p) && gate(i,stop)?:
+  i++
+ i
+main():
+ sizes=[0,1,2,3,31,32,33,64]
+ for n in sizes:
+  a=0; b=0; i=0
+  while tick(&a) && (i<n && (i%2==0 || tick(&b))):
+   i++
+   if i%3==1: continue
+  assert(i==n && a==n+1 && b==n/2)
+  before=0
+  value=count(n,n,&before) ?? 999
+  assert(value==n && before==n)
+  if n>0:
+   until=0
+   v=count(n,n/2,&until) ?? 999
+   assert(v==999 && until==n/2+1)
+""", profiles=ALL_RT_INTERP_PROFILES + NAT_O3_PROFILES, selfhost_strict=True,
+    ),
     Case(
         "assigned_multiline_value", "cap", "run", "pass",
         """shade(d uint) uint:
@@ -34,6 +60,26 @@ main():
  c=3
 """, min_count=2, selfhost_strict=True,
         must_contain=("expected indented expression", "expected only one indented expression"),
+    ),
+    Case(
+        "a64_branch_join", "spatial", "run", "pass",
+        """struct Pair: x,y uint
+struct Box: tag uint, p Pair
+pick(a,b *Box, c bool) uint:
+ p=&a.p
+ if c: p=&b.p
+ _=p // Keep a removable move at the join before the paired load.
+ p.x+p.y
+shade(d uint) uint:
+ c=if d<58*58: 1 elif d<45000: 2 else: 3
+ c
+main():
+ assert(shade(0)+shade(0)==2)
+ a=Box{0,Pair{3,5}}
+ b=Box{0,Pair{8,13}}
+ assert(pick(&a,&b,true)==21)
+ assert(pick(&a,&b,false)==8)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
         "loop_header_progress", "arith", "run", "pass",

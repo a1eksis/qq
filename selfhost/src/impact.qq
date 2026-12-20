@@ -47,12 +47,12 @@ Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>, conservative bool=fal
 
 resolve_fn(ctx const *Ctx,query str) (uint,str):
  decl = 0
+ short = if dot = str.last_index_of_byte(query,'.'): query[dot+1..] else: query
  for m in ctx.mods:
   for j..m.decl_n:
-   d = ctx.decls[m.decl_s + j]
-   if d.kind != DK_FN: continue
-   fd = ctx.fndecls[d.a]
-   if !sym.matches(m.name, fd.recv, fd.name, query): continue
+   d = &ctx.decls[m.decl_s + j]
+   if d.kind != DK_FN || d.name != short: continue
+   if short.len != query.len && !sym.matches(m.name, ctx.fndecls[d.a].recv, d.name, query): continue
    if decl != 0: return (0,"ambiguous function, qualify with module or receiver")
    decl = d.a + 1
  (decl,if decl==0: "function not found" else: "")
@@ -76,16 +76,18 @@ Graph.report(sm *Sema, query str, count, json, tests bool, b *Buf) str uses allo
  use ids = vec.new<uint>(); use depth = vec.with_cap<uint>(sm.fns.len + sm.globals.len)
  _collect(sm, decl, &ids, &depth)
  // Traverse each specialization independently, then emit each source declaration once.
- use shown = map.u64_new(); use label = str.buf_new()
+ use shown = vec.zeros<bool>(if tests: 0 else: ctx.fndecls.len + 1)
+ use label = str.buf_new()
  if json && !count: b.push_byte('[')
  total = 0
  for i in ids:
   if i >= sm.fns.len || depth[i] == 0: continue
-  f = sm.fns[i]
+  f = &sm.fns[i]
   if tests && !f.is_test: continue
   if !f.is_test:
-   if f.decl == 0 || shown.has(f.decl as uint): continue
-   shown.set(f.decl as uint, 1)
+   decl_id = f.decl as uint
+   if decl_id == 0 || shown[decl_id]: continue
+   shown[decl_id] = true
   total++
   if count: continue
   path = ctx.files[f.file].path; kind = if f.is_test: "test" else: "fn"
@@ -113,7 +115,7 @@ Graph.report(sm *Sema, query str, count, json, tests bool, b *Buf) str uses allo
  ""
 
 run(ctx *Ctx, query str, count, json, tests bool) int uses io alloc mem:
- sm = chk.check(ctx); defer cli_aux.close_checked(&sm)
+ sm = chk.check(ctx)
  if ctx.errs > 0: return 1
  use graph = Graph{}
  use b = str.buf_new()

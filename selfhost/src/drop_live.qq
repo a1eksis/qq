@@ -9,6 +9,7 @@ dest_takes(d byte) bool: d == DEST_MOVE || d == DEST_RET || d == DEST_DISC
 dest_discards(d byte) bool: d == DEST_STMT || d == DEST_DISC
 dest_nested(d byte) byte: if d == DEST_RET: DEST_MOVE else: d
 dest_value(d byte) byte: if dest_takes(d): DEST_MOVE else: DEST_READ
+try_can_exit(sm *Sema, id, inner uint) bool: sm.einfo[inner].fallible || sm.einfo[id].rk == RK_OPT_TRY
 
 produces_owner(sm *Sema, id uint) bool:
  k = sm.ctx.exprs[id].kind
@@ -61,7 +62,10 @@ _mc_expr(mc *MustCtx, eid uint) uses alloc:
  if eid == NO || mc.div: return
  sm = mc.sm; ctx = sm.ctx; ex = &ctx.exprs[eid]; k = ex.kind
  if k <= EK_DOTIDENT: return
- if k == EK_TRY { _mc_expr(mc, ex.a); if !mc.div: mc.exits &= (mc.cur | mc.dmask); return }
+ if k == EK_TRY:
+  _mc_expr(mc, ex.a)
+  if !mc.div && try_can_exit(sm, eid, ex.a): mc.exits &= (mc.cur | mc.dmask)
+  return
  if k in EK_FIELD, EK_DEREF, EK_ADDROF { _mc_expr(mc, ex.a); return }
  if k in EK_UNARY, EK_CAST { _mc_expr(mc, ex.b); return }
  if k == EK_INDEX { _mc_expr(mc, ex.a); _mc_expr(mc, ex.b); return }
@@ -76,11 +80,12 @@ _mc_expr(mc *MustCtx, eid uint) uses alloc:
  if k == EK_MATCH { _mc_match(mc, ex.a, ex.b, ex.c); return }
  if k == EK_TRUST { _mc_block(mc, ex.a, ex.b); return }
  if k == EK_CATCH:
-  pre = mc.cur; _mc_expr(mc, ex.a)
-  acc = if mc.div: ~0 else: mc.cur; any_live = !mc.div; has_w = false
-  for i..ex.c { ca = &ctx.carms[ex.b + i]; if ca.is_wild: has_w = true; mc.cur = pre; mc.div = false; _mc_block(mc, ca.b_s, ca.b_n); if !mc.div { acc &= mc.cur; any_live = true } }
-  if !has_w && ex.flag: mc.exits &= (pre | mc.dmask)
-  mc.div = !any_live; mc.cur = if any_live: acc else: ~0; return
+  _mc_expr(mc, ex.a)
+  if mc.div: return
+  base = mc.cur; acc = base
+  if sm.einfo[eid].r3 != 0: mc.exits &= (base | mc.dmask)
+  for i..ex.c { ca = &ctx.carms[ex.b + i]; mc.cur = base; mc.div = false; _mc_block(mc, ca.b_s, ca.b_n); if !mc.div { acc &= mc.cur } }
+  mc.div = false; mc.cur = acc; return
  if k != EK_CALL: return
  ea = ex.a; ed = ex.d; eival = ex.ival; ce = &ctx.exprs[ea]; cei = &sm.einfo[ea]; rk = cei.rk
  if ce.kind != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: _mc_expr(mc, ea)
@@ -136,15 +141,14 @@ _mc_block(mc *MustCtx, s, n uint) uses alloc:
    if !mc.div { oc = mc.cur; od = mc.div; bs = if k == SK_WHILE: st.b else: st.c; bn = if k == SK_WHILE: st.c else: st.d; _mc_block(mc, bs, bn); mc.cur = oc; mc.div = if k == SK_WHILE && sm.sinfo[sid].flag: true else: od }
  _mc_pop(mc, dm0)
 
-compute_must_closes(sm *Sema, sum *safety_sum.SafetySum, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>) uses alloc mem:
+compute_must_closes(sm *Sema, sum *safety_sum.SafetySum, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, ord, pos const *Vec<uint>) uses alloc mem:
  nf = sm.fns.len; safety_arena.zero_uvec(&sum.must_closes_arg, nf)
- use ord = vec.with_cap<uint>(nf); use pos = vec.with_cap<uint>(nf); safety_arena.topo_order(nf, cg_head, cg_edges, &ord, &pos)
  use todo = vec.with_cap<byte>(nf); use ntodo = vec.zeros<byte>(nf)
  for fi..nf { todo.push(if sum.closes_arg[fi] != 0: 1 else: 0); if is_helper(sm, fi): sum.must_closes_arg[fi] = 1 }
  mc = MustCtx{=sm sum direct=vec.with_cap<uint>(64) d_stk=vec.new<uint>()}
  for _p..32:
   ch = false; if nf > 0: trust { memzero(ntodo.ptr, nf) }
-  for step..nf:
+  for step..ord.len:
    fi = ord[step]; if todo[fi] == 0 || is_helper(sm, fi): continue
    f = sm.fns[fi]; ic = if f.recv != NO && f.par_n == 0 && f.name == "close": 1 else: 0
    safety_arena.zero_uvec(&mc.direct, f.nlocals); rb = sum.rebound[fi]
@@ -197,11 +201,11 @@ live_reset(lc *LiveCtx, fid, nloc uint) uses alloc:
  safety_arena.zero_bvec(&lc.elig, nloc); safety_arena.zero_bvec(&lc.exit_live, nloc); safety_arena.zero_bvec(&lc.need_flag, nloc); safety_arena.zero_bvec(&lc.has_rep, nloc)
  lc.loc_info.clear(); for _i..nloc: lc.loc_info.push(LocDrop{ty=NO cfid=NO flag_lid=NO})
  lc.fields.clear(); lc.pend_vid.clear(); lc.acts.clear(); lc.reps.clear(); lc.unps.clear(); lc.unp_sid.clear(); lc.pends.clear()
- if lc.rep_idx.len > 0: clear_u64map(&lc.rep_idx)
- if lc.act_seen.len > 0: clear_u64map(&lc.act_seen)
- if lc.unp_seen.len > 0: clear_u64map(&lc.unp_seen)
- if lc.pend_seen.len > 0: clear_u64map(&lc.pend_seen)
- if lc.pointees.len > 0: clear_u64map(&lc.pointees)
+ if lc.rep_idx.len > 0: lc.rep_idx.clear()
+ if lc.act_seen.len > 0: lc.act_seen.clear()
+ if lc.unp_seen.len > 0: lc.unp_seen.clear()
+ if lc.pend_seen.len > 0: lc.pend_seen.clear()
+ if lc.pointees.len > 0: lc.pointees.clear()
 
 union_live(dst *State, src *State) bool:
  ch = false; n = dst.live.len
@@ -337,7 +341,10 @@ note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem io:
   i=drop_field.find_first(st,lid)
   if i!=NO: st.first[i]=drop_field.First{lid NO NO}
  lv = st.live[lid]; if lv == 0: lv = LV_DEAD
- if st.cpaths.len>0 && (lv & LV_LIVE) != 0: _check_whole(sc, st, lid)
+ if (lv & LV_LIVE) != 0:
+  if st.cpaths.len>0: _check_whole(sc, st, lid)
+  ld=sc.dl.loc_info[lid]
+  _=safety_defer.check_cleanup_borrow(sc,st,lid,ld.ty,lid|(1<<26),ld.fi,ld.ln,ld.col,implicit=true)
  lc = &sc.dl
  k = (sid << 16) | slot
  if idx = lc.rep_idx.get(k) { lc.reps[idx].live |= lv; lv = lc.reps[idx].live }
@@ -346,20 +353,21 @@ note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem io:
  if lv == LV_BOTH: lc.need_flag[lid] = 1
  st.live[lid] = LV_LIVE
 
-note_unpack_ignore(sc *SCtx, sid, idx, ty, fi, ln, col uint) uses alloc mem:
+note_unpack_ignore(sc *SCtx, st *State, src, sid, idx, ty, fi, ln, col uint) uses alloc mem io:
  if ty == NO || ty == T_ERR || !sc.sum.is_owning_ty(sc.sm, ty): return
+ safety_pointee.check_temp(sc,st,src,ty)
  k = ((sid & 0x7fffffff) << 32) | (idx & 0xffffffff) | ((sid >> 40) << 63)
  if sc.dl.unp_seen.has(k): return
  sc.dl.unp_seen.set(k, 1); sc.dl.active = true
  sc.dl.unps.push(UnpDrop{fid=sc.dl.fid idx=idx ty=ty cfid=NO fi=fi ln=ln col=col}); sc.dl.unp_sid.push(sid)
 
-note_match_ignores(sc *SCtx, arm_idx, ap_s, ap_n, fi, ln, col uint) uses alloc mem:
+note_match_ignores(sc *SCtx, st *State, src, arm_idx, ap_s, ap_n, fi, ln, col uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx
  for j..ap_n:
   pid = ap_s + j; pt = ctx.pats[pid]; pi = sm.pinfo[pid]
   for bi..pi.b_n:
    if bi < pt.b_n && ctx.strs[pt.b_s + bi] == "_":
-    note_unpack_ignore(sc, MATCH_UNP_TAG | arm_idx, (pi.vid << 16) | bi, sm.pbinds[pi.b_s + bi].ty, fi, ln, col)
+    note_unpack_ignore(sc, st, src, MATCH_UNP_TAG | arm_idx, (pi.vid << 16) | bi, sm.pbinds[pi.b_s + bi].ty, fi, ln, col)
 
 check_ambig_close(sc *SCtx, cid, target, fi, ln, col uint, st *State) uses alloc mem io:
  if !sc.dl.active: return
@@ -396,7 +404,10 @@ on_try_exit(sc *SCtx, st *State) uses alloc mem io:
  i = sc.cleanups.len
  while i > sc.defer_base:
   i--; it = sc.cleanups[i]
-  if it.kind == CK_PENDING { note_temp(sc, it.cid, it.in_trust, false); continue }
+  if it.kind == CK_PENDING:
+   safety_pointee.check_temp(sc,st,it.cid)
+   note_temp(sc,it.cid,it.in_trust,false)
+   continue
   if it.kind != CK_IMP || !sc.dl.active: continue
   v = it.bind_vid
   if v < st.live.len && v < sc.dl.nloc && sc.dl.elig[v] != 0 && st.live[v] != 0:

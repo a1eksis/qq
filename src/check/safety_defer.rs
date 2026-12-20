@@ -121,50 +121,12 @@ impl Checker<'_> {
         sc.lookup(n)
     }
 
-    // Dropping inline buffers and resetting borrowed fields never reads a stale view.
-    fn shallow_close(&self, arena: &Arena, sid: StructId, sum: &SafetySummaries) -> bool {
-        let Some(fid) = self.method_map[sid.0 as usize].get("close") else { return false };
-        let (_, _, reqs, ens, body) = &self.fn_bodies[fid.0 as usize];
-        if !reqs.is_empty() || !ens.is_empty() || body.is_empty() { return false; }
-        let field = |id| matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(s, _)) if *s == sid);
-        body.iter().all(|&s| match arena.get_stmt(s).0 {
-            Stmt::Assign { target, op: AssignOp::Set, value } => field(*target) && matches!(arena.get_expr(*value).0, Expr::Str(_)),
-            Stmt::Expr(e) => {
-                let Some(ExprRes::MethodCall { recv, func }) = self.expr_res.get(e) else { return false };
-                field(*recv) && self.fns[func.0 as usize].name == "close"
-                    && matches!(arena.get_expr(*e).0, Expr::Call { args, .. } if args.is_empty())
-                    && self.vec_buf_elem(self.expr_ty[recv.0 as usize]).is_some_and(|(_, ptr, et)| !ptr && !sum.is_owning_ty(&self.types, et))
-            }
-            _ => false,
-        })
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_cleanup_borrow(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, vid: VarId, ty: TyId, id: ExprId, span: Span, sum: &SafetySummaries, whole: bool) {
-        if whole { self.drop_retained(st, vid, ty, sum, ((id.0 as usize) < arena.exprs.len()).then_some(span)); }
-        if let Some(&(owner, mutation)) = st.invalidated.get(&vid) {
-            if whole && self.drops_no_views(ty) { return; }
-            if super::safety_util::is_send_ty(&self.types, self.mod_meta(), ty, &mut Vec::new()) { return; }
-            // Freeing a Vec of views does not dereference the views.
-            if let Some((_, false, et)) = self.vec_buf_elem(ty) && !sum.is_owning_ty(&self.types, et) { return; }
-            if let Ty::Struct(sid) = *self.types.get(ty) {
-                if self.shallow_close(arena, sid, sum) { return; }
-                // Concurrent readers and permits can mutate counters while the owner is live.
-                let si = &self.types.structs[sid.0 as usize];
-                if matches!(si.name.as_str(), "RwReadGuard" | "SemGuard") && super::safety_util::is_sync_mod(self.mod_meta(), si.module)
-                    && !st.closed.contains(&owner) && !st.moved.contains(&owner) { return; }
-            }
-            let msg = format!("cleanup of '{}' invalidated by mutation of '{}'", sc.name_of(vid), sc.name_of(owner));
-            if matches!(self.types.get(ty), Ty::Ptr { .. }) && (st.closed.contains(&owner) || st.moved.contains(&owner)) {
-                self.emit_e123(sc, id, span, msg);
-            } else {
-                self.emit_e130(sc, id.0, span, msg, mutation);
-            }
-        }
-    }
-
     fn run_cleanup_item(&mut self, arena: &Arena, item: &Cleanup, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
         match item {
-            Cleanup::Pending(id, trusted) => self.drop_temp(arena, sc, *id, *trusted, super::implicit::Temp::Pending),
+            Cleanup::Pending(id, trusted) => {
+                self.check_temp_cleanup(arena, sc, st, sum, *id);
+                self.drop_temp(arena, sc, *id, *trusted, super::implicit::Temp::Pending);
+            }
             Cleanup::Implicit(v) => self.drop_local(arena, sc, st, sum, *v, None),
             Cleanup::Raii { cid, bind_vid, ty, targets, span } => {
                 st.raii.remove(bind_vid);
@@ -449,12 +411,19 @@ impl Checker<'_> {
                 return;
             }
             let is_ptr = path.is_empty() && tt != NO_TY && !sum.is_owning_ty(&self.types, tt) && (matches!(self.types.get(tt), Ty::Ptr { .. }) || super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), tt, &mut Vec::new()));
-            if is_ptr && let Some(bs) = st.borrows.get(&vid) && bs.len() > 1
+            let owner = if is_ptr && whole && kind == "close" { self.close_pointee(sc, st, vid, tt) } else { None };
+            if is_ptr && owner.is_none() && let Some(bs) = st.borrows.get(&vid) && bs.len() > 1
                 && self.check_close_roots(sc, st, call_id, span, bs.iter().copied()) { return; }
             self.check_cleanup_borrow(arena, sc, st, vid, tt, call_id, span, sum, whole);
             if is_ptr {
                 if st.moved.contains(&vid) { self.emit_e123(sc, call_id, span, format!("use of moved owning value '{nm}'")); }
                 else if st.closed.contains(&vid) { self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed variable '{nm}'")); }
+                if let Some((o, ty)) = owner {
+                    self.check_cleanup_borrow(arena, sc, st, o, ty, call_id, span, sum, true);
+                    self.close_vid(call_id, o, "", span, sc, st, kind, key, Some(vid));
+                    record_invalidation(&mut st.invalidated, vid, o, Some(span));
+                    return;
+                }
                 if let Some(bs) = st.borrows.get(&vid).cloned() && !bs.is_empty() {
                     for o in bs {
                         let paths = self.close_paths(st, vid, o);

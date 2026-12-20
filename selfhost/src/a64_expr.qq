@@ -276,7 +276,7 @@ _emit_val(g *AGen, eid, dst uint) uses alloc mem:
   emit_val(g, ex.a, dst)
   if !g.sm.einfo[ex.a].fallible { emit_expr_acts(g, eid); return }
   j_ok = g.a.reserve()
-  a64_stmt.emit_fail_x1(g)
+  if g.cur_fn == NO: call_trap(g, 0x11) else: a64_stmt.emit_fail_x1(g)
   g.a.patch_cbz_w_here(j_ok, 1); emit_expr_acts(g, eid); return
  if k == EK_CATCH { _emit_catch(g, ex, ei, dst); return }
  if k == EK_COALESCE { _emit_coalesce(g, ex, ei.ty, dst); return }
@@ -406,18 +406,18 @@ _emit_catch(g *AGen, ex Expr, ei ExprInfo, dst uint):
  db = g.scr.len
  has_w = false; avs = if ei.r4 == 0: vs else: 0; arty = if ei.r4 == 0: rty else: T_VOID
  for i..ex.c:
-  ca = g.sm.ctx.carms[ex.b + i]
-  if ca.is_wild:
-   has_w = true
-   st64_fp(g, 31, es)
-   a64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)
-   g.scr.push(g.a.reserve())
-   break
-  ld64_fp(g, 1, es); g.a.mov_imm64(16, pool.fnv1a_32(ca.tag))
-  g.a.cmp(1, 16); j_nx = g.a.reserve()
+  ca = g.sm.ctx.carms[ex.b + i]; has_w = ca.tag_n == 0; j_nx = NO
+  if !has_w:
+   ld64_fp(g, 1, es); hb = g.scr.len
+   for j..ca.tag_n:
+    g.a.mov_imm64(16, g.sm.ctx.catch_hash(ca, j)); g.a.cmp(1, 16)
+    if j + 1 < ca.tag_n: g.scr.push(g.a.reserve()) else: j_nx = g.a.reserve()
+   for j in hb..g.scr.len: g.a.patch_cc_here(g.scr[j], a64_asm.CC_EQ)
+   g.scr.len = hb
   st64_fp(g, 31, es)
   a64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)
   g.scr.push(g.a.reserve())
+  if has_w: break
   g.a.patch_cc_here(j_nx, a64_asm.CC_NE)
  if !has_w:
   if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible { ld64_fp(g, 1, es); a64_stmt.emit_fail_x1(g) }

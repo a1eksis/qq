@@ -272,3 +272,184 @@ copy():
     ),
 ]
 CASES.extend(_WITH_REPLACE)
+
+_DRAFT = _TRACE + """struct Draft: book *Leaf, text Leaf
+draft(book *Leaf,n uint) Draft: Draft{book Leaf{n}}
+"""
+_FINISH = "finish(d *Draft) uses mem: drop_val(d)\n"
+_PROJECT = """pair<T>(p *T) (*T,uint): (p,1)
+maybe(p *Leaf) ?*Leaf: p
+"""
+_MANUAL = """Draft.close() uses mem: text.close()
+finish(d *Draft) uses mem: (*d).close()
+"""
+_REVIEW = """review(book *Leaf) uses mem:
+ d=draft(book,1)
+ finish(&d)
+ d=draft(book,2)
+ p=&d
+ wipe(p)
+ d=draft(book,3)
+ defer finish(&d)
+ record(4)
+main() uses mem:
+ b=Leaf{9}
+ review(&b)
+ assert(trace==1243 && count==4 && b.n==9)
+ b.close()
+ assert(trace==12439 && count==5)
+"""
+
+CASES += [
+    Case("drop_helper_" + name, "temporal", "run", "pass", _DRAFT + hook + _REVIEW,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
+    for name, hook in [("structural", _FINISH), ("manual", _MANUAL)]
+] + [
+    Case("drop_helper_root", "temporal", "check", "err:E123", _DRAFT + _FINISH + """read(book *Leaf) uses mem:
+ d=draft(book,1)
+ finish(&d)
+ _=d.text.n
+""", must_contain=("variable 'd'",), selfhost_strict=True),
+] + [
+    Case("drop_helper_field_" + name, "temporal", "check", "err:E123", _DRAFT + _FINISH + _PROJECT + f"""Draft.close() uses mem {{ text.close(); {consume} }}
+review(book *Leaf) uses mem:
+ d=draft(book,1)
+ {action}
+read() uses mem:
+ b=Leaf{{9}}
+ review(&b)
+ _=b.n
+""", must_contain=("variable 'b'",), selfhost_strict=True)
+    for name, consume, action in [
+        ("forward", "book.close()", "finish(&d)"),
+        ("explicit", "self.book.close()", "d.close()"),
+        ("alias", "p=book; p.close()", "d.close()"),
+        ("direct", "book.close()", "drop_val(&d)"),
+        ("optional", "if p=maybe(book): p.close()", "d.close()"),
+        ("unpack", "p,_=pair(book); p.close()", "d.close()"),
+        ("tuple", "t=pair(book); p=t.0; p.close()", "d.close()"),
+    ]
+]
+
+CASES.append(Case(
+    "drop_helper_local_choice", "temporal", "run", "pass", _DRAFT + _PROJECT + _MANUAL + """review(book *Leaf,c bool) uses mem:
+ d=draft(book,1)
+ a,_=pair(&d)
+ p=if c: a else: &d
+ p.close()
+main() uses mem:
+ b=Leaf{9}
+ review(&b,false)
+ review(&b,true)
+ assert(trace==11 && count==2 && b.n==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+))
+
+CASES.append(Case(
+    "drop_helper_vector", "temporal", "run", "pass", "import std/vec\n" + _TRACE + """struct Row: source const *Leaf, item Leaf
+review(book const *Leaf) uses alloc mem:
+ p=book
+ v=vec.new<Row>()
+ v.push(Row{p Leaf{1}})
+ v.push(Row{p Leaf{2}})
+ q=&v
+ q.clear()
+ assert(v.len==0 && q.len==0 && p.n==9 && trace==12 && count==2)
+ v.push(Row{p Leaf{3}})
+main() uses alloc mem:
+ b=Leaf{9}
+ review(&b)
+ assert(b.n==9 && trace==123 && count==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+))
+
+_REPLACE = _DRAFT + """Draft.close() uses mem { text.close(); _=book.n }
+struct Shelf: note Draft
+shelf(b *Leaf,n uint) Shelf: Shelf{draft(b,n)}
+"""
+CASES += [
+    Case("drop_replace_read", "temporal", "run", "pass", _REPLACE + """main() uses mem:
+ b=Leaf{9}
+ if true { x=draft(&b,1); x=draft(&b,2) }
+ if true { y=shelf(&b,3); y=shelf(&b,4) }
+ assert(trace==1234 && count==4 && b.n==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("drop_replace_changed", "temporal", "check", "err:E130", _REPLACE + """change(b *Leaf) Draft { b.n++; draft(b,2) }
+before() uses mem:
+ b=Leaf{9}; c=Leaf{8}
+ x=draft(&b,1); b.n++; x=draft(&c,2)
+during() uses mem:
+ b=Leaf{9}
+ x=draft(&b,1); x=change(&b)
+""", must_contain=("cleanup of 'x' invalidated by mutation of 'b'",), min_count=2, selfhost_strict=True),
+]
+
+_BORROWED = _DRAFT + """struct Shelf: note Draft
+enum Edit: Empty, Saved(Draft)
+select(p *Leaf) ?Draft: draft(p,3)
+pack(p *Leaf) Edit: Edit.Saved(draft(p,4))
+pair(p *Leaf) (Draft,uint): (draft(p,5),0)
+take(x Draft,n uint=0) uses mem: _=x.text.n+n
+later() ?uint: none
+attempt(p *Leaf) ?uint uses mem:
+ take(draft(p,6),later()?)
+ 1
+save(p *Leaf) Draft:
+ x=draft(p,7)
+ x
+"""
+_CONSUME = "Draft.close() uses mem { text.close(); book.close() }\n"
+CASES += [
+    Case("drop_borrow_" + name, "temporal", "check", "err:E123",
+         _BORROWED + _CONSUME + f"""review(p *Leaf) uses mem:
+ {action}
+read() uses mem:
+ b=Leaf{{9}}
+ review(&b)
+ _=b.n
+""", must_contain=("close",), selfhost_strict=True)
+    for name, action in [
+        ("local", "x=draft(p,1)"),
+        ("use", "use x=draft(p,1)"),
+        ("outer", "x=Shelf{draft(p,2)}"),
+        ("optional", "if x=select(p): _=x.text.n"),
+        ("while", "while select(p) as x: break"),
+        ("payload", "match pack(p) { .Saved(x): _=x.text.n, .Empty: _=0 }"),
+        ("skip", "match pack(p) { .Saved(_): _=0, .Empty: _=0 }"),
+        ("tuple", "_,y=pair(p); _=y"),
+        ("pending", "_=attempt(p) ?? 0"),
+        ("returned", "save(p)"),
+    ]
+] + [
+    Case("drop_borrow_same_scope", "temporal", "check", "err:E123",
+         _BORROWED + _CONSUME + """read() uses mem:
+ b=Leaf{9}
+ if true { x=Shelf{draft(&b,1)} }
+take_arg() uses mem:
+ b=Leaf{9}
+ take(draft(&b,2))
+""", must_contain=("borrowed owner 'b'",), min_count=2, selfhost_strict=True),
+    Case("drop_borrow_aliased", "temporal", "check", "err:E123",
+         _BORROWED + _CONSUME + """aliased() uses mem:
+ b=Leaf{9}
+ x=draft(&b,3); y=&x; y.close()
+""", must_contain=("borrowed owner 'b'",), selfhost_strict=True),
+    Case("drop_borrow_reader", "temporal", "run", "pass", _BORROWED + """Draft.close() uses mem { text.close(); _=book.n }
+review(p *Leaf) uses mem:
+ if true { x=draft(p,1) }
+ if true { x=Shelf{draft(p,2)} }
+ if x=select(p): _=x.text.n
+ match pack(p) { .Saved(_): _=0, .Empty: _=0 }
+ _,y=pair(p)
+ _=attempt(p) ?? 0
+ _=save(p)
+main() uses mem:
+ b=Leaf{9}
+ review(&b)
+ take(draft(&b,8))
+ if true { x=draft(&b,0); y=&x; y.close() }
+ assert(trace==123456780 && count==9 && b.n==9)
+ b.close()
+ assert(trace==1234567809 && count==10)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+]

@@ -22,7 +22,7 @@ struct QMod: path str, canon str, forced str, pkg_root str, pkg_canon str, pkg_i
 struct ImpRes: st uint, item QMod
 struct Binding: slot uint, path str
 struct AccRes: st uint, canon str
-struct ScopeCfg: dirs,roots const *Vec<str>
+struct ScopeCfg: dirs,roots const *Vec<str>, win bool
 struct Scope: err Buf, dc *DirCache, ps *PkgState, seen *map.StrMap
 Scope.close() uses alloc: err.close()
 
@@ -59,8 +59,8 @@ _has_dir(dirs const *Vec<str>, d str) bool:
 
 // --- Manifest discovery & parsing ---
 
-discover_manifest(sp *Pool, start str) Manifest uses alloc mem io:
- dir = norm_path(sp, start)
+discover_manifest(sp *Pool, start str, win bool=false) Manifest uses alloc mem io:
+ dir = sp.dup(start)
  for _..32:
   cand = join_raw(sp, dir, "qq.toml")
   k = fs.path_kind(cand)
@@ -74,7 +74,7 @@ discover_manifest(sp *Pool, start str) Manifest uses alloc mem io:
     if m.found || m.err.len>0: return m
    else: return Manifest{err=join2(sp,"qqc: cannot read ", cand)}
   if dir in "/", ".": break
-  nd = str.path_dir(dir)
+  nd = source_path.parent(dir,win)
   if nd == dir: break
   dir = nd
  Manifest{}
@@ -87,10 +87,12 @@ _check_mf_rel(sp *Pool, root str, rc str, key str, v str, err *str) str uses io 
   while _j < v.len && v[_j] != '/': _j++
   if _j > _i { _cur = join_raw(sp, _cur, v[_i.._j]); if fs.path_kind(_cur) == fs.PK_LINK { *err=join3(sp,"qqc: qq.toml: symlinked ", key, " rejected"); return "" } }
   _i = _j + 1
- jp = path_join(sp, root, v); k = fs.path_kind(jp)
+ win = source_path.volume(rc)!=0
+ jp = source_path.logical(sp,join_raw(sp,root,v),win)
+ k = fs.path_kind(jp)
  chk_p = jp
  while k == fs.PK_MISSING:
-  par = str.path_dir(chk_p)
+  par = source_path.parent(chk_p,win)
   if par == chk_p: break
   chk_p = par; k = fs.path_kind(chk_p)
  c = pkg_cache.canon(sp, chk_p)
@@ -132,7 +134,7 @@ find_trusted_std_dir(sp *Pool) str uses alloc mem io:
  if ep = os.env("QQ_STD"):
   // An explicit QQ_STD may name a linked install. Keep local discovery and manifest rules separate.
   kind = fs.path_kind(ep)
-  if kind == fs.PK_DIR: return norm_path(sp, ep)
+  if kind == fs.PK_DIR: return source_path.standard_dir(sp,ep)
   if kind == fs.PK_LINK:
    dir = pkg_cache.canon(sp, ep)
    if dir.len > 0 && fs.is_dir(dir): return dir
@@ -255,7 +257,7 @@ _probe(sp *Pool, cfg ScopeCfg, sc *Scope, base str, rel str, single_root str, la
  cand = ""; dcan = ""; pstem = ""
  if _ = str.index_of_byte(rel, '/'):
   r = if str.ends_with(rel, ".qq"): rel else: join2(sp, rel, ".qq")
-  cand = norm_path(sp, join_raw(sp, base, r))
+  cand = source_path.logical(sp,join_raw(sp,base,r),cfg.win || source_path.volume(single_root)!=0)
  else:
   pstem = if str.ends_with(rel, ".qq"): rel[..rel.len - 3] else: rel
   dv = _dc_has_qq(sc.dc, base, pstem)
@@ -373,8 +375,9 @@ load_edits(ctx *Ctx,files *Vec<str>,edits const []Edit) bool uses alloc mem io:
 load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bool uses alloc mem io:
  count=0; plan.changed=false
  lsp = pool_new()
- fdir = if files.len > 0: str.path_dir(files[0]) else: "."
- mf = discover_manifest(&lsp, fdir)
+ win = source_path.windows(files)
+ fdir = if files.len > 0: source_path.directory(&lsp,files[0],win) else: "."
+ mf = discover_manifest(&lsp,fdir,win)
  if mf.err.len>0 { _=load_error(ctx,mf.err); return false }
  tstd = find_trusted_std_dir(&lsp)
  sdir = if tstd.len > 0: tstd else: find_std_dir(&lsp, mf)
@@ -382,7 +385,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
  tstd_c = if tstd == sdir: sdir_c else: pkg_cache.canon(&lsp, tstd)
  dirs = vec.new<str>(); user_roots = vec.new<str>()
  for f in *files:
-  ed = norm_path(&lsp, str.path_dir(f))
+  ed = source_path.directory(&lsp,f,win)
   _push_dir(&dirs, ed); ec = pkg_cache.canon(&lsp, ed); if ec.len > 0: _push_dir(&user_roots, ec)
  if mf.found:
   _push_dir(&dirs, mf.src_dir); mc1 = pkg_cache.canon(&lsp, mf.src_dir); if mc1.len > 0: _push_dir(&user_roots, mc1)
@@ -392,11 +395,11 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
  seen_p = map.str_new(); seen_n = map.str_new(); miss = map.str_new(); rmap = map.str_new()
  refs = vec.new<str>(); psc = prs.scratch_new(); toks = vec.new<tok.Tok>(); ind = vec.new<uint>()
  tail=query_cache.Tail{copy=pool_new()}
- cfg = ScopeCfg{dirs=&dirs roots=&user_roots}
+ cfg = ScopeCfg{dirs=&dirs roots=&user_roots =win}
  sc = Scope{dc=&dc ps=&ps seen=&seen_p}
  q = vec.new<QMod>(); bindings=vec.new<Binding>(); ok=true
  for f in *files:
-  np0 = norm_path(&lsp, f)
+  np0 = source_path.input(&lsp,f,win)
   ar=_accept_file(&lsp,np0,"",cfg,&sc,np0,"","")
   if ar.st!=_ST_OK:
    if ar.st==_ST_NONE: _=load_error(ctx,join2(&lsp,"qqc: cannot read ",np0))
@@ -411,9 +414,11 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
   canon = cur.canon
   if prev=sc.seen.get(canon) { sc.seen.set(np,prev); continue }
   sc.seen.set(np,count); sc.seen.set(canon,count)
-  mnm = if cur.forced.len > 0: cur.forced else: str.path_stem(np)
+  logical = if win: source_path.logical(&lsp,np,true) else: np
+  cdir = source_path.parent(logical,win)
+  mnm = if cur.forced.len > 0: cur.forced else: str.path_stem(logical)
   if seen_n.has(mnm):
-   prefix=if cur.in_std: "std" else: path_base(str.path_dir(np))
+   prefix=if cur.in_std: "std" else: path_base(cdir)
    valid=prefix.len>0&&str.is_alpha(prefix[0])
    for b in prefix: if !str.is_alnum(b) { valid=false; break }
    base=join3(&lsp,if valid: prefix else: "mod","_",mnm)
@@ -448,7 +453,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
    lex.lex_into(ctx,mid,src,&toks,&ind)
    mid = prs.parse_module_with(ctx, mnm_c, mid, &toks, &psc)
    ctx.mods[mid].is_std = trusted
-  m = ctx.mods[mid]; cdir = str.path_dir(np)
+  m = ctx.mods[mid]
   for ii..m.imp_n:
    ir = _resolve_imp(&lsp, cfg, sdir, sdir_c, &sc, cur, cdir, ctx.imports[m.imp_s + ii].path)
    if ir.st == _ST_ERR { ok = false; break }

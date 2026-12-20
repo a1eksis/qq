@@ -59,6 +59,8 @@ impl Checker<'_> {
         params: &[LambdaParam], ptys: Vec<TyId>, body: &[StmtId],
         caps: Vec<Capture>, exp_ret: Option<TyId>, exp_eff: Option<Effects>, span: Span,
     ) -> TyId {
+        // A forward call can give a captured local a provisional void type.
+        if !ctx.report && caps.iter().any(|c| self.contains_void(c.1)) { return self.types.void; }
         let fn_caps: Vec<_> = caps.iter().map(|(n, t, _, k)| (n.clone(), *t, *k)).collect();
         if ctx.in_probe {
             let mut lctx = FnCtx::default();
@@ -76,8 +78,10 @@ impl Checker<'_> {
         }
         let key = (id, ptys.clone());
         let env_ty = self.types.ptr(false, self.types.u8_);
-        let fid = if let Some(&existing) = self.lambda_fns.get(&key) {
-            existing
+        let forbidden = exp_eff.filter(|_| ctx.report).map_or(Effects::EMPTY, |ee| Effects::ENFORCED.diff(ee));
+        let fid = if let Some((existing, limit)) = self.lambda_fns.get_mut(&key) {
+            if ctx.report { *limit = forbidden; }
+            *existing
         } else {
             let fid = FnId(self.fns.len() as u32);
             let name = format!("__clos_{}", fid.0);
@@ -90,7 +94,7 @@ impl Checker<'_> {
                 fallible: false, errs_explicit: None, errs: ErrSet::new(),
                 declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
                 is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
-                trust_blocks: 0, doc: String::new(), span,
+                trust_blocks: 0, sole_write: false, doc: String::new(), span,
             };
             self.fns.push(sig);
             self.fn_bodies.push((fid, ctx.module, Vec::new(), Vec::new(), body.to_vec()));
@@ -99,7 +103,7 @@ impl Checker<'_> {
             self.eff_callees.push(Vec::new());
             if !ctx.type_subst.is_empty() { self.fn_type_subst.insert(fid, ctx.type_subst.clone()); }
             self.fn_captures.insert(fid, fn_caps.clone());
-            self.lambda_fns.insert(key, fid);
+            self.lambda_fns.insert(key, (fid, forbidden));
             let mut lctx = FnCtx::default();
             lctx.reset(Some(fid), ctx.module, None, false);
             lctx.type_subst = ctx.type_subst.clone();
@@ -116,12 +120,6 @@ impl Checker<'_> {
         };
         self.record_call(ctx, fid);
         let feff = self.fns[fid.0 as usize].effective_effects();
-        if let Some(ee) = exp_eff {
-            let miss = Effects(feff.diff(ee).0 & Effects::ENFORCED.0);
-            if ctx.report && !miss.is_empty() {
-                self.diags.error("E105", span, format!("closure performs undeclared effect(s): {}", miss.names().join(" ")));
-            }
-        }
         if ctx.report {
             let sig = &self.fns[fid.0 as usize];
             if sig.fallible || !sig.errs.is_empty() {
@@ -137,7 +135,7 @@ impl Checker<'_> {
         self.types.closure(ptys, rty, out_eff)
     }
 
-    pub(super) fn resolve_fnptr_hint(&mut self, ctx: &FnCtx, pat: &crate::ast::TypeExpr, subst: &super::fx::FxMap<String, TyId>, span: Span) -> Option<TyId> {
+    pub(super) fn resolve_fnptr_hint(&mut self, ctx: (usize, &[String]), pat: &crate::ast::TypeExpr, subst: &super::fx::FxMap<String, TyId>, span: Span) -> Option<TyId> {
         use crate::ast::TypeExpr;
         let (params, ret, effs) = match pat {
             TypeExpr::FnPtr { params, ret } => (params, ret, None),
@@ -154,11 +152,12 @@ impl Checker<'_> {
         } else { Some(self.types.fn_ptr(ps, r)) }
     }
 
-    fn try_subst_hint(&mut self, ctx: &FnCtx, te: &crate::ast::TypeExpr, subst: &super::fx::FxMap<String, TyId>, span: Span) -> TyId {
+    fn try_subst_hint(&mut self, ctx: (usize, &[String]), te: &crate::ast::TypeExpr, subst: &super::fx::FxMap<String, TyId>, span: Span) -> TyId {
         use crate::ast::TypeExpr;
+        let (module, tparams) = ctx;
         match te {
-            TypeExpr::Named(n) => subst.get(n).or_else(|| ctx.type_subst.get(n)).copied()
-                .unwrap_or_else(|| self.resolve_type_impl(ctx.module, te, span, Some(subst), false)),
+            // A callee's unbound parameter shadows any same-named type in scope.
+            TypeExpr::Named(n) if tparams.contains(n) => subst.get(n).copied().unwrap_or(self.types.error),
             TypeExpr::Ptr { is_const, inner } => {
                 let it = self.try_subst_hint(ctx, inner, subst, span);
                 if it == self.types.error { self.types.error } else { self.types.ptr(*is_const, it) }
@@ -176,7 +175,7 @@ impl Checker<'_> {
                 for e in es { let t = self.try_subst_hint(ctx, e, subst, span); if t == self.types.error { return self.types.error; } ts.push(t); }
                 self.intern_tuple(&ts, span)
             }
-            _ => self.resolve_type_impl(ctx.module, te, span, Some(subst), false),
+            _ => self.resolve_type_impl(module, te, span, Some(subst), false),
         }
     }
 }

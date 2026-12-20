@@ -8,7 +8,7 @@ struct RW:
  mode uint // 0 = refs, 1 = callees
  q_mod, q_qual, q_name, cur_mod, cur_recv, encl str
  cur_fi uint
- q_is_type, bare_mod_ok bool
+ q_is_type, bare_mod_ok, bare_type, bare_len, bare_const bool
  mods, aliases, locals *map.StrMap
  avals, lvals *Vec<str>
  hits *Vec<RefHit>
@@ -18,11 +18,15 @@ _set_loc(w *RW, nm, ty str) uses alloc { if nm.len > 0 && ty.len > 0 { w.lvals.p
 _res_alias(aliases const *map.StrMap, avals const *Vec<str>, nm str) str { if v = aliases.get(nm): return avals[v - 1]; nm }
 _add_hit(w *RW, fi, ln, col uint) uses alloc { if ln > 0 && fi < w.ctx.files.len: w.hits.push(RefHit{=fi line=ln =col encl=w.encl}) }
 
+_has_tp(w const *RW,s,n uint) bool:
+ for i..n: if w.ctx.strs[s+i]==w.q_name: return true
+ false
+
 _rw_ty(w *RW, tid, ln, col uint) uses alloc:
  if w.mode != 0 || tid == NO || tid >= w.ctx.tys.len: return
  te = w.ctx.tys[tid]; k = te.kind
  if k == TE_NAMED:
-  if te.s == w.q_name && (w.q_qual.len == 0 || (!w.q_is_type && w.bare_mod_ok)): _add_hit(w, w.cur_fi, ln, col)
+  if te.s==w.q_name && w.bare_type: _add_hit(w,w.cur_fi,ln,col)
  elif k == TE_QUAL:
   if te.s2 == w.q_name && (w.q_qual.len == 0 || (!w.q_is_type && _res_alias(w.aliases, w.avals, te.s) == w.q_qual)): _add_hit(w, w.cur_fi, ln, col)
  elif k == TE_GENERIC:
@@ -32,7 +36,9 @@ _rw_ty(w *RW, tid, ln, col uint) uses alloc:
  elif k in TE_PTR, TE_SLICE, TE_OPT: _rw_ty(w, te.a, ln, col)
  elif k == TE_ARRAY:
   _rw_ty(w, te.a, ln, col)
-  if te.flag && te.s == w.q_name && (w.q_qual.len == 0 || w.bare_mod_ok): _add_hit(w, w.cur_fi, ln, col)
+  if !te.flag || te.s!=w.q_name: return
+  hit=if te.s2=="len": w.bare_len elif te.s2.len==0: w.bare_const else: w.bare_type
+  if hit: _add_hit(w,w.cur_fi,ln,col)
  elif k in TE_FNPTR, TE_CLOSURE, TE_TUPLE { for i..te.b { _rw_ty(w, w.ctx.ids[te.a + i], ln, col) }; if k in TE_FNPTR, TE_CLOSURE: _rw_ty(w, te.c, ln, col) }
 
 _rw_pat(w *RW, p_s, p_n, ln, col uint) uses alloc:
@@ -139,6 +145,22 @@ _setup_imps(w *RW, m Mod) uses alloc:
     it = w.ctx.imp_items[imp.item_s + ji]
     if it.name == w.q_name && (w.q_qual.len == 0 || (!w.q_is_type && st == w.q_qual)): _add_hit(w, m.file, it.line, it.col)
 
+// Match the separate namespaces used for T.size, NAME.len and bare N.
+_bare_names(w *RW,m Mod,receivers *map.StrMap) bool uses alloc:
+ w.bare_len=w.q_qual.len==0||w.bare_mod_ok
+ w.bare_const=w.bare_len
+ if !w.bare_mod_ok: return w.bare_len
+ receivers.clear(); ty=true
+ for i..m.decl_n:
+  d=&w.ctx.decls[m.decl_s+i]
+  if (d.kind in DK_STRUCT,DK_ENUM) && _has_tp(w,d.a,d.b): receivers.set(d.name,1)
+  if m.name==w.q_qual || d.name!=w.q_name: continue
+  if d.kind==DK_IFACE || ((d.kind in DK_STRUCT,DK_ENUM) && d.b==0): ty=false
+  if d.kind in DK_GLOBAL,DK_CONST:
+   if d.kind==DK_CONST && (d.ty==NO || w.ctx.tys[d.ty].kind!=TE_ARRAY): w.bare_const=false
+   w.bare_len=false
+ ty
+
 _seed_fn(w *RW, m Mod, fd FnDecl) uses alloc:
  w.locals.clear(); w.lvals.clear(); w.cur_recv = fd.recv
  if fd.recv.len > 0:
@@ -185,10 +207,12 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
   if src.len>0 && !sym.has_name(src,qn): continue
   visit.push(mi)
  visit.sort_by(|a,b| str.cmp(_mod_path(ctx,*a), _mod_path(ctx,*b)))
+ receivers=map.str_new()
  for mi in visit:
   m=ctx.mods[mi]
   src=if literal && m.file<ctx.files.len: ctx.files[m.file].src else: ""
   w.cur_mod = m.name; w.cur_fi = m.file; w.encl = "top"; _setup_imps(&w, m)
+  ty=_bare_names(&w,m,&receivers)
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]; k = dl.kind; w.cur_fi = dl.file; w.cur_recv = ""
    if src.len>0:
@@ -196,8 +220,12 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
     lo=(dl.name.ptr as uint)-(src.ptr as uint)
     hi=if di+1==m.decl_n: src.len else: (ctx.decls[m.decl_s+di+1].name.ptr as uint)-(src.ptr as uint)
     if lo<hi && hi<=src.len && !sym.has_name(src[lo..hi],qn): continue
+   w.bare_type=ty && (!w.bare_mod_ok || !(k in DK_STRUCT,DK_ENUM) || !receivers.has(dl.name))
    if k == DK_FN:
     fd = ctx.fndecls[dl.a]; w.cur_fi = fd.file
+    if ty && w.bare_mod_ok:
+     shadow=if fd.rtp_n>0: _has_tp(&w,fd.rtp_s,fd.rtp_n) else: receivers.has(fd.recv)
+     w.bare_type=!shadow && !_has_tp(&w,fd.tp_s,fd.tp_n)
     w.encl = if fd.recv.len > 0: join3(wsp, fd.recv, ".", fd.name) else: fd.name
     if w.q_is_type: _seed_fn(&w, m, fd)
     _rw_ty(&w, fd.ret, fd.line, fd.col)

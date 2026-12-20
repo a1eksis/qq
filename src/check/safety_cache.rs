@@ -1,5 +1,9 @@
 //! Track which callee summaries were read by the last analysis of each body.
-use super::{TyId, fx::FxMap};
+use super::collect::Checker;
+use super::fx::*;
+use super::safety_sum::*;
+use super::safety_util::*;
+use super::*;
 use std::cell::RefCell;
 
 pub(super) struct FlowCache {
@@ -57,5 +61,117 @@ impl FlowInputs<'_> {
     pub(super) fn return_mask(self, i: usize) -> u64 {
         self.observe(i);
         self.borrows[i]
+    }
+}
+
+impl Checker<'_> {
+    pub(super) fn compute_summaries(&self, arena: &Arena) -> SafetySummaries {
+        let mut owning = self.direct_owners();
+        let (is_ar, has_ar) = self.propagate_type_flags(&mut owning);
+        let nf = self.fns.len();
+        let mut backing = vec![0; nf];
+        let mut seen = Vec::new();
+        let esc_ret: Vec<bool> = self.fns.iter().map(|s| { seen.clear(); is_escape_ty(&self.types, s.ret, &mut seen) }).collect();
+        let (mut ret_b, mut ret_a, mut st_m, mut st_ma) = (vec![0u64; nf], vec![0u64; nf], vec![Box::<[u64]>::default(); nf], vec![Box::<[u64]>::default(); nf]);
+        let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);
+        let (mut conv_f, mut fg_dirty, mut fg_map) = (false, true, FxMap::default());
+        let mut cache = FlowCache::new(nf);
+        for pass in 0..64 {
+            if std::mem::take(&mut fg_dirty) {
+                cache.update_globals(&mut fg_map, self.compute_fnptr_glob(&st_g, |_, _, _| {}));
+            }
+            let mut ch = false;
+            for (fid, _, _, _, body) in &self.fn_bodies {
+                let fi = fid.0 as usize;
+                let Some(rb) = cache.begin(fi, &ret_b, pass == 0) else { continue };
+                let (m, ma, sm, sma, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, rb, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &mut seen);
+                let (rm, ra) = if esc_ret[fi] { (m, ma) } else { (0, 0) };
+                // The scratch matrix always has 64 rows. Most final summaries need none.
+                let n = sm.iter().rposition(|r| *r != 0).map_or(0, |i| i + 1);
+                let na = sma.iter().rposition(|r| *r != 0).map_or(0, |i| i + 1);
+                let (stored, stored_a) = (sm[..n] != *st_m[fi], sma[..na] != *st_ma[fi]);
+                if rm != ret_b[fi] || ra != ret_a[fi] || stored || stored_a || sg != st_g[fi] || cl != cl_a[fi] || cp != cl_p[fi] || mp != mp_a[fi] || am != am_a[fi] || bm != backing[fi] {
+                    cache.changed(fi);
+                    backing[fi] = bm;
+                    fg_dirty |= sg != st_g[fi];
+                    if stored { st_m[fi] = Box::from(&sm[..n]); }
+                    if stored_a { st_ma[fi] = Box::from(&sma[..na]); }
+                    (ret_b[fi], ret_a[fi], st_g[fi], cl_a[fi], cl_p[fi], mp_a[fi], am_a[fi], ch) = (rm, ra, sg, cl, cp, mp, am, true);
+                }
+            }
+            if !ch { conv_f = true; break; }
+        }
+        let closure_cap_flows = if conv_f {
+            self.compute_closure_cap_flows(arena, &ret_b, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map)
+        } else { FxMap::default() };
+        if !conv_f {
+            for v in [&mut backing, &mut ret_b, &mut st_g, &mut cl_a, &mut mp_a, &mut am_a] { v.fill(u64::MAX); }
+            ret_a.fill(0);
+            st_m.fill(Box::new([u64::MAX; 64]));
+        } else {
+            super::safety::lambda_flow::merge_store_mats(&mut st_m, &st_ma);
+        }
+        let iface_summary = self.compute_iface_summaries(&cl_a, &st_g, &st_m);
+        let mut fnptr_stores = FxMap::default();
+        fg_map = self.compute_fnptr_glob(&st_g, |ty, f, shift| {
+            super::safety_arena::merge_stores(fnptr_stores.entry(ty).or_default(), &st_m[f.0 as usize], shift);
+        });
+        let receiver_write = self.fns.iter().zip(&mp_a).map(|(s, &m)| {
+            if (s.recv.is_some() || s.recv_enum.is_some()) && m & 1 != 0 { ReceiverWrite::Other } else { ReceiverWrite::None }
+        }).collect();
+        let indirect_close = cl_p.iter().zip(&self.fns).any(|(&bits, f)| bits & 1 != 0 && f.name == "close");
+        let mut sum = SafetySummaries {
+            indirect_close,
+            owning, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
+            fn_stores_arg: st_m, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_closes_ptr: cl_p, fn_mutates_param: mp_a,
+            fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_stores, fnptr_glob: fg_map, closure_cap_flows,
+        };
+        if conv_f {
+            self.compute_must_close_args(arena, &mut sum);
+            self.classify_receivers(arena, &mut sum);
+        }
+        sum
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn compute_fn_flow(&self, arena: &Arena, fi: usize, body: &[StmtId], rb: FlowInputs<'_>, ra: &[u64], sm: &[Box<[u64]>], sm_a: &[Box<[u64]>], sg: &[u64], cl: &[u64], clp: &[u64], mp: &[u64], am: &[u64], bm: &[u64], is_ar: &[bool], has_ar: &[bool], fg: &FxMap<TyId, u64>, seen: &mut Vec<TyId>) -> (u64, u64, StoreMat, StoreMat, u64, u64, u64, u64, u64, u64) {
+        let (mut env, mut direct, mut all_params, mut record_vec) = (FxMap::default(), FxMap::default(), 0u64, 0u64);
+        let sig = &self.fns[fi];
+        if self.drops.helpers.contains_key(&sig.id) {
+            // drop_val supplies its target in receiver slot 0, including for arrays and optionals.
+            for &(i, _, _) in &self.eff_callees[fi] { rb.observe(i); }
+            let inherited = |m: &[u64]| u64::from(self.eff_callees[fi].iter().any(|&(i, _, _)| m[i] & 1 != 0));
+            return (0, 0, [0; 64], [0; 64], inherited(sg), 1, inherited(clp), 1, inherited(am), inherited(bm));
+        }
+        let has_r = sig.recv.is_some() || sig.recv_enum.is_some();
+        let mut mut_slots = u64::from(has_r);
+        if has_r { env.insert("self".into(), (1, 0)); direct.insert("self".into(), 1); all_params |= 1; }
+        for (i, (pn, pt, _)) in sig.params.iter().enumerate() {
+            // Slot 0 is self. Very wide calls share the last slot conservatively.
+            let bit = 1u64 << (i + 1).min(63);
+            seen.clear();
+            if is_escape_ty(&self.types, *pt, seen) { env.insert(pn.clone(), (bit, 0)); all_params |= bit; }
+            seen.clear();
+            let has_mut = contains_mut_ptr(&self.types, *pt, seen);
+            if has_mut { mut_slots |= bit; }
+            if has_mut || matches!(self.types.get(*pt), Ty::Ptr { .. }) {
+                direct.insert(pn.clone(), bit); all_params |= bit;
+                if self.record_vector(*pt) { record_vec |= bit; }
+            }
+        }
+        let has_alloc = has_r && ((sig.declared_effects.0 | sig.inferred_effects.0) & Effects::ALLOC.0 != 0);
+        let ic = u64::from(has_r && sig.name == "close" && sig.params.is_empty());
+        let init_am = u64::from(ic != 0 && sig.recv.is_some_and(|s| has_ar.get(s.0 as usize).copied().unwrap_or(false)));
+        let mut fl = FlowCtx { rb, ra, sm, sm_a, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), cap_env: Vec::new(), cap_dir: Vec::new(), cap_glob: Vec::new(), cap_write_b: Vec::new(), cap_write_a: Vec::new(), addr_caps: 0, in_lambda: false, all_params, mut_slots, record_vec, has_alloc, in_trust: false, in_arena_trust: false, ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0, mut_p: ic, ar_m: init_am, backing_m: 0 };
+        if !self.drops.implicit.by_site.is_empty() {
+            for (pi, (name, _, _)) in sig.params.iter().enumerate() {
+                if let Some(&(mask, _)) = fl.env.get(name) {
+                    self.flow_drop(&mut fl, super::implicit::Binding::Param(sig.id, pi), mask);
+                }
+            }
+        }
+        self.stmts_flow(arena, body, &mut fl, true);
+        for d in 0..64 { if fl.mut_slots & (1u64 << d) == 0 { fl.store[d] = 0; fl.store_a[d] = 0; } }
+        (fl.ret, fl.ret_a, fl.store, fl.store_a, fl.glob, fl.close | fl.ret_close, fl.close_p, fl.mut_p, fl.ar_m, fl.backing_m)
     }
 }

@@ -180,9 +180,13 @@ _emit_val(g *RGen, eid, dst uint):
   emit_val(g, ex.a, dst)
   if g.sm.einfo[ex.a].fallible:
    g.a.slli(A1, A1, 32); g.a.srli(A1, A1, 32)
-   j_ok = g.a.b_fwd(BR_EQ, A1, ZERO); rv64_stmt.emit_fail_a1(g); g.a.patch_j_here(j_ok)
+   j_ok = g.a.b_fwd(BR_EQ, A1, ZERO)
+   if g.cur_fn == NO: call_trap(g, 0x11) else: rv64_stmt.emit_fail_a1(g)
+   g.a.patch_j_here(j_ok)
   emit_expr_acts(g, eid); return
- if k == EK_CATCH { _emit_catch(g, ex, ei, dst); return }
+ if k == EK_CATCH:
+  if g.sm.einfo[ex.a].fallible: rv_catch.emit(g, ex, ei, dst) else: emit_val(g, ex.a, dst)
+  return
  if k == EK_COALESCE { _emit_coalesce(g, ex, ei.ty, dst); return }
 
 _emit_struct(g *RGen, ex Expr, ei ExprInfo, dst uint):
@@ -309,29 +313,6 @@ _emit_slice(g *RGen, ex Expr, ty, dst uint):
  ld_w_fp(g, T2, ps); g.a.sub(T1, A0, T0); esz = g.sm.ty_size(g.sm.elem_ty(ty))
  if esz != 0: emit_scale_add(&g.a, T0, T2, esz) else: g.a.mv(T0, T2)
  fp_addr(g, A0, d); st_fat_pair(&g.a, A0, T0, T1)
-
-_emit_catch(g *RGen, ex Expr, ei ExprInfo, dst uint):
- ii = g.sm.einfo[ex.a]; if !ii.fallible { emit_val(g, ex.a, dst); return }
- rty = ii.ty; sc = is_scalar(g.sm, rty)
- vs = if rty == T_VOID: 0 elif !sc && dst != 0: dst else: alloc_tmp_ty(g, rty)
- if vs != 0: emit_zero_fp(g, vs, g.sm.ty_size(rty))
- emit_val(g, ex.a, if sc: 0 else: vs)
- g.a.slli(A1, A1, 32); g.a.srli(A1, A1, 32)
- es = alloc_tmp(g, 8, 8); st_w_fp(g, A1, es)
- if rty != T_VOID && sc: st_fp_sc(g, A0, vs, rty)
- j_ok = g.a.b_fwd(BR_EQ, A1, ZERO); dones = vec.new<uint>(); has_w = false
- avs = if ei.r4 == 0: vs else: 0; arty = if ei.r4 == 0: rty else: T_VOID
- for i..ex.c:
-  ca = g.sm.ctx.carms[ex.b + i]
-  if ca.is_wild { has_w = true; st_w_fp(g, ZERO, es); rv64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); dones.push(g.a.j_fwd()); break }
-  ld_w_fp(g, T0, es); g.a.li(T1, pool.fnv1a_32(ca.tag)); j_nx = g.a.b_fwd(BR_NE, T0, T1)
-  st_w_fp(g, ZERO, es); rv64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); dones.push(g.a.j_fwd()); g.a.patch_j_here(j_nx)
- if !has_w:
-  if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible { ld_w_fp(g, A1, es); rv64_stmt.emit_fail_a1(g) }
-  elif !ei.fallible: call_trap(g, 0x11)
- g.a.patch_j_here(j_ok); for dn in dones: g.a.patch_j_here(dn)
- if rty != T_VOID { if sc: ld_fp_sc(g, A0, vs, rty) else: fp_addr(g, A0, vs) }
- if ei.fallible && !ex.flag: ld_w_fp(g, A1, es)
 
 _emit_coalesce(g *RGen, ex Expr, ty, dst uint):
  if !g.sm.is_opt(g.sm.einfo[ex.a].ty) { emit_val(g, ex.a, dst); return }

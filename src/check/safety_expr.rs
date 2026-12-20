@@ -88,7 +88,7 @@ impl Checker<'_> {
             }
             Expr::Try(inner) => {
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, dest.nested());
-                self.check_exit(arena, sum, sc, st);
+                if self.try_can_exit(id, *inner) { self.check_exit(arena, sum, sc, st); }
                 ie
             }
             Expr::Unary { inner, .. } => { self.safety_expr(arena, *inner, sum, sc, st, Dest::Read); false }
@@ -161,7 +161,7 @@ impl Checker<'_> {
             }
             Expr::Catch { inner, arms, propagate } => {
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, dest.nested());
-                if *propagate { self.check_exit(arena, sum, sc, st); }
+                if *propagate && self.catch_has_unhandled(*inner, arms) { self.check_exit(arena, sum, sc, st); }
                 let base_st = st.clone();
                 let mut ae = false;
                 for a in arms {
@@ -330,8 +330,15 @@ impl Checker<'_> {
         for (ai, &ae) in arg_escs.iter().enumerate() {
             let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
             let at = self.expr_ty[args[ai].value.0 as usize];
-            if sum.closes_slot(func, pi + 1) && at != NO_TY && !sum.is_owning_ty(&self.types, at) && contains_mut_ptr(&self.types, at, &mut Vec::new()) {
-                self.close_argument(arena, id, args[ai].value, func, pi+1, span, sum, sc, st);
+            if sum.closes_slot(func, pi + 1) && at != NO_TY {
+                if sum.is_owning_ty(&self.types, at) {
+                    if sum.fn_closes_ptr[func.0 as usize] & (1 << (pi + 1).min(63)) != 0 {
+                        let own = self.expr_owners(arena, args[ai].value, sum, sc, st);
+                        self.check_live_borrow(sc, st, id, span, own.0.into_iter());
+                    }
+                } else if contains_mut_ptr(&self.types, at, &mut Vec::new()) {
+                    self.close_argument(arena, id, args[ai].value, func, pi+1, span, sum, sc, st);
+                }
             }
             if ae && at == self.types.str_ && matches!(arena.get_expr(args[ai].value).0, Expr::FStr(_))
                 && self.reject_format_view(arena, sc, sum, (func, pi + 1), recv.map(|r| r.0), args[ai].value) { continue; }
@@ -347,6 +354,30 @@ impl Checker<'_> {
         if recv.is_some() && arg_owns.len() > 1 { self.taint_mut_ptr_args(arena, id, func, args, ord, arg_escs, arg_owns, span, sum, sc, st); }
         ret_esc
     }
+
+    // Packing a pointer into a fresh record behaves like the literal. Share
+    // one budget across the tree so recursive and repeated calls stay bounded.
+    fn packs_record(&self, arena: &Arena, sum: &SafetySummaries, f: FnId, budget: &mut u8) -> bool {
+        let sig = &self.fns[f.0 as usize];
+        if sig.recv.is_some() || sig.recv_enum.is_some() || sig.fallible || !sum.is_owning_ty(&self.types, sig.ret)
+            || sig.params.iter().any(|p| sum.is_owning_ty(&self.types, p.1)) { return false; }
+        self.getter_result(arena, f).is_some_and(|v| matches!(arena.get_expr(v).0, Expr::StructLit { .. })
+            && self.packed_value(arena, sum, v, budget))
+    }
+
+    fn packed_value(&self, arena: &Arena, sum: &SafetySummaries, v: ExprId, budget: &mut u8) -> bool {
+        if *budget == 0 { return false; }
+        *budget -= 1;
+        match arena.get_expr(v).0 {
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None => true,
+            Expr::Ident(_) => self.is_local_expr(v),
+            Expr::StructLit { fields, .. } => fields.iter().all(|a| self.packed_value(arena, sum, a.value, budget)),
+            Expr::Call { args, .. } => matches!(self.expr_res.get(&v), Some(ExprRes::Fn(f))
+                if self.packs_record(arena, sum, *f, budget) && args.iter().all(|a| self.packed_value(arena, sum, a.value, budget))),
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invalidate_mut_ptr_args(&mut self, arena: &Arena, id: ExprId, func: FnId, args: &[CallArg], ord: Option<&[usize]>, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, key: u32) {
         for (ai, a) in args.iter().enumerate() {
@@ -354,6 +385,10 @@ impl Checker<'_> {
             if let Some(&(_, pt, _)) = self.fns[func.0 as usize].params.get(pi) {
                 let is_ptr = matches!(self.types.get(pt), Ty::Ptr { is_const: false, .. });
                 let ms = sum.mutates_slot(func, pi + 1);
+                if is_ptr && !ms && sum.fn_ret_borrows[func.0 as usize] & (1 << (pi + 1)) != 0
+                    && !sum.closes_slot(func, pi + 1) && !sum.arena_mutates_slot(func, pi + 1)
+                    && sc.index_roots.is_empty() && sc.iter_owners.is_empty() && sc.match_owners.is_empty()
+                    && self.packs_record(arena, sum, func, &mut 64) { continue; }
                 if is_ptr || (ms && contains_mut_ptr(&self.types, pt, &mut Vec::new())) {
                     let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
                     if ms && !sum.closes_slot(func, pi + 1) { self.arm_call(arena, pl, id, sc, st); }

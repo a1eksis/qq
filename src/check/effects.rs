@@ -48,32 +48,48 @@ impl Checker<'_> {
     }
 
     pub(super) fn propagate_effects(&mut self) {
-        loop {
-            let mut changed = false;
-            for (fi, edges) in self.eff_callees.iter().enumerate() {
-                if edges.is_empty() { continue; }
-                let prev = self.fns[fi].inferred_effects;
-                let auto = self.drop_only.get(&fi).copied().unwrap_or(Effects::EMPTY);
-                let mono = self.fn_type_subst.contains_key(&FnId(fi as u32));
-                let (mut all, mut plain) = (prev, prev.diff(auto));
-                for &(ci, trusted, drop) in edges {
-                    let mut ef = self.fns[ci].effective_effects();
-                    if trusted { ef = ef.diff(Effects::MEM); }
-                    all = all.union(ef);
-                    if mono && !drop {
-                        plain = plain.union(ef.diff(self.drop_only.get(&ci).copied().unwrap_or(Effects::EMPTY)));
-                    }
+        // Reuse the now drained type inference queue flags. An edge wakes
+        // its caller even if only the drop-only classification changed.
+        self.dirty.fill(true);
+        let mut pending = (0..self.fns.len()).collect::<std::collections::VecDeque<_>>();
+        while let Some(fi) = pending.pop_front() {
+            self.dirty[fi] = false;
+            let edges = &self.eff_callees[fi];
+            if edges.is_empty() { continue; }
+            let prev = self.fns[fi].inferred_effects;
+            let auto = self.drop_only.get(&fi).copied().unwrap_or(Effects::EMPTY);
+            let mono = self.fn_type_subst.contains_key(&FnId(fi as u32));
+            let (mut all, mut plain) = (prev, prev.diff(auto));
+            for &(ci, trusted, drop) in edges {
+                let mut ef = self.fns[ci].effective_effects();
+                if trusted { ef = ef.diff(Effects::MEM); }
+                all = all.union(ef);
+                if mono && !drop {
+                    plain = plain.union(ef.diff(self.drop_only.get(&ci).copied().unwrap_or(Effects::EMPTY)));
                 }
-                if mono {
-                    let only = all.diff(plain).diff(self.fns[fi].declared_effects);
-                    if only != auto { self.drop_only.insert(fi, only); changed = true; }
-                }
-                if all != prev { self.fns[fi].inferred_effects = all; changed = true; }
             }
-            if !changed { break; }
+            let only = if mono { all.diff(plain).diff(self.fns[fi].declared_effects) } else { auto };
+            if all == prev && only == auto { continue; }
+            if only != auto { self.drop_only.insert(fi, only); }
+            self.fns[fi].inferred_effects = all;
+            self.queue_callers(fi, &mut pending);
         }
     }
+
     pub(super) fn report_effects(&mut self, arena: &crate::ast::Arena) {
+        // A closure may acquire effects through calls or implicit cleanup.
+        let mut invalid = Vec::new();
+        for &(id, forbidden) in self.lambda_fns.values() {
+            if forbidden.is_empty() { continue; }
+            let f = &self.fns[id.0 as usize];
+            let miss = Effects(f.inferred_effects.0 & forbidden.0);
+            if !miss.is_empty() { invalid.push((f.span, miss)); }
+        }
+        invalid.sort_unstable_by_key(|(span, miss)| (span.file, span.start, miss.0));
+        invalid.dedup();
+        for (span, miss) in invalid {
+            self.diags.error("E105", span, format!("closure performs undeclared effect(s): {}", miss.format()));
+        }
         for (fid, mi, _, _, body) in &self.fn_bodies {
             let fi = fid.0 as usize;
             let f = &self.fns[fi];

@@ -2,16 +2,16 @@
 
 import pool.*
 
-qq_version() str: "0.8.2"
+qq_version() str: "0.8.3"
 
 /// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
 tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
  d = os.temp_dir()
- if d.len > 1 && d[d.len - 1] == '/': d = d[0..d.len - 1]
+ prefix = if d.len > 0 && (d[d.len-1] == '/' || (d[d.len-1] == '\\' && source_path.on_windows())): "qq_" else: "/qq_"
  for _t..64:
-  cand = join3(sp, join3(sp, d, "/qq_", tag), "_", join2(sp, pkg_cache.random_hex(sp), ext))
+  cand = join3(sp, join3(sp, d, prefix, tag), "_", join2(sp, pkg_cache.random_hex(sp), ext))
   if fs.path_kind(cand) == fs.PK_MISSING: return cand
- join3(sp, join3(sp, d, "/qq_", tag), "_", join2(sp, pkg_cache.random_hex(sp), ext))
+ join3(sp, join3(sp, d, prefix, tag), "_", join2(sp, pkg_cache.random_hex(sp), ext))
 
 _push_ms(sb *Buf, ns uint):
  cs = (ns + 5000) / 10000
@@ -73,8 +73,9 @@ resolve_cli_files(sp *Pool,files *Vec<str>) bool uses io alloc mem:
  true
 
 parse_files_only(ctx *ast.Ctx, files *Vec<str>) bool uses io alloc mem:
+ win = source_path.windows(files)
  for i..files.len:
-  np = norm_path(&ctx.sp, files[i])
+  np = source_path.input(&ctx.sp,files[i],win)
   k = fs.path_kind(np)
   if k==fs.PK_LINK: return load.load_error(ctx,join2(&ctx.sp,"qq: symlinked file rejected: ",np))
   if k!=fs.PK_FILE: return load.load_error(ctx,join2(&ctx.sp,"qq: cannot read ",np))
@@ -83,15 +84,13 @@ parse_files_only(ctx *ast.Ctx, files *Vec<str>) bool uses io alloc mem:
   fi = ctx.files.len
   ctx.files.push(ast.File{path=np src=src})
   toks=lex.lex_vec(ctx,fi,src)
-  _ = prs.parse_module(ctx, ctx.sp.dup(str.path_stem(np)), fi, toks)
+  logical = if win: source_path.logical(&ctx.sp,np,true) else: np
+  _ = prs.parse_module(ctx,ctx.sp.dup(str.path_stem(logical)),fi,toks)
  ctx.errs == 0
 
 close_ctx_srcs(ctx *ast.Ctx) uses alloc mem:
  for i..ctx.files.len: pkg_cache.free_str(ctx.files[i].src)
  ctx.close()
-
-// Release the checker tables retained by check_ex between test files and fix passes.
-close_checked(sm *tys.Sema) uses alloc: (*sm).close()
 
 valid_output(out str, k int) bool uses io:
  if k == fs.PK_FILE || k == fs.PK_MISSING: return true
@@ -245,7 +244,7 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
    if !has_err && dead && !aborted:
     use rr=reach.compute(&sm,sm.main_fn,false)
     ds=reach.format_dead(sm.ctx,&sm,&rr)
-   close_checked(&sm)
+   drop_val(&sm)
    if fix && has_err && !aborted && remaining>0 && ctx.diags.len>0:
     fr=autofix.apply_fixes(&ctx,&files,from_mf,dry_run,as_json,atomic,&touched,&edits,&preview)
     if fr.edits>0:
@@ -298,11 +297,10 @@ cmd_sigs(st,n uint,no_deps bool) int uses io alloc mem:
   if timings: print_timings(t1 - t0, 0, "emit", t3 - t1, t3 - t0)
   return 0
  lok = load.load_files(&ctx, &files)
- rmod = if no_deps && files.len == 1: str.path_stem(files[0]) else: ""
+ rmod = if lok && no_deps && files.len == 1: ctx.mods[0].name else: ""
  t1 = os.now_ns()
  if !lok: return 1
  sm = chk.check(&ctx)
- defer close_checked(&sm)
  t2 = os.now_ns()
  if ctx.errs > 0: return 1
  out = sigs.format_sigs_opts(&sm, sigs.SigsOpts{no_deps=no_deps no_std=no_std layout=layout lines=lines json=as_json only_pub=only_pub root_mod=rmod})
@@ -419,7 +417,6 @@ cmd_map(st,n uint,summary bool) int uses io alloc mem:
   out = rmap.format_map(&ctx, 0 as *tys.Sema, opts)
  else:
   sm = chk.check(&ctx)
-  defer close_checked(&sm)
   t2 = os.now_ns()
   if ctx.errs > 0: return 1
   if dead:
@@ -456,7 +453,6 @@ cmd_doc(st, n uint) int uses io alloc mem:
  lok = load.load_files(&ctx, &files)
  if !lok: return 1
  sm = chk.check(&ctx)
- defer close_checked(&sm)
  if ctx.errs > 0: return 1
  md = doc.format_doc_opts(&sm, no_deps, no_std, &files)
 
@@ -487,7 +483,6 @@ cmd_verify(st,n uint,brief bool) int uses io alloc mem:
  t1 = os.now_ns()
  if !lok: return 1
  sm = chk.check(&ctx)
- defer close_checked(&sm)
  t2 = os.now_ns()
  if ctx.errs > 0: return 1
  res = verify.run_verify(sm.ctx, &sm, verify.VerOpts{brief=brief no_tests=no_tests json=as_json smt_dir=smt_dir})

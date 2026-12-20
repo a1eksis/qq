@@ -320,7 +320,6 @@ fn cmd_build(args: &[String], stdout: &mut Output) -> i32 {
 
 fn cmd_run(args: &[String], stdout: &mut Output) -> i32 {
     let (f, files, mir, entry, _) = match load_entry(args, false, "run", false) { Ok(x) => x, Err(c) => return c };
-    let ef = &mir.fns[entry.0 as usize];
     let mut full_args = vec![files[0].display().to_string()];
     full_args.extend(f.prog_args.iter().cloned());
 
@@ -329,7 +328,7 @@ fn cmd_run(args: &[String], stdout: &mut Output) -> i32 {
             let res = interp::run_opts(&mir, entry, &full_args, true);
             stdout.print(format_args!("{}", res.stdout));
             eprint!("{}", res.stderr);
-            finish_run(&mir, &res, "interp", ef.returns_val)
+            finish_run(&mir, &res, "interp")
         }
         Target::Native | Target::C11 => {
             let c_src = c11::emit_c(&mir, Some(entry), false);

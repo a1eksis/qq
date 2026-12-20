@@ -1,12 +1,13 @@
 /// Source-derived import candidates and AST checkpoints for repeated project queries.
 import ast.*; import pool.*
 
-struct Checkpoint:
+// One list of the AST tables whose indices are shared across modules.
+struct Counts:
  imports,imp_items,decls,fndecls,fields,params,variants uint
  imethods,ext_clauses,strs,ids,tys,exprs,stmts,ifs,elifs uint
  pats,arms,carms,cargs,lfields,lam_params uint
- strings,keys PoolMark
 
+struct Checkpoint: counts Counts, strings,keys PoolMark
 struct Edges: first,n,prelude uint, end Checkpoint
 struct Plan: keep,changed bool, edges Vec<Edges>, names Vec<str>, keys Pool
 
@@ -46,14 +47,8 @@ Plan.record(ctx const *Ctx,mask uint,refs const *Vec<str>) uses alloc:
  changed=true
  first=names.len
  for i..refs.len: names.push(keys.dup(refs[i]))
- with ctx
- mark=Checkpoint{
-  imports=imports.len imp_items=imp_items.len decls=decls.len fndecls=fndecls.len
-  fields=fields.len params=params.len variants=variants.len imethods=imethods.len
-  ext_clauses=ext_clauses.len strs=strs.len ids=ids.len tys=tys.len exprs=exprs.len
-  stmts=stmts.len ifs=ifs.len elifs=elifs.len pats=pats.len arms=arms.len carms=carms.len
-  cargs=cargs.len lfields=lfields.len lam_params=lam_params.len strings=sp.mark() keys=keys.mark()
- }
+ mark=Checkpoint{strings=ctx.sp.mark() keys=keys.mark()}
+ for f in Counts.fields: *f.ptr(&mark.counts)=f.ptr(ctx).len
  edges.push(Edges{first refs.len mask mark})
 
 trim_files(ctx *Ctx,n uint) uses alloc mem:
@@ -68,14 +63,87 @@ Plan.rewind(ctx *Ctx,n uint,keep_src bool=false) uses alloc mem:
  p=if n==0: Checkpoint{} else: edges[n-1].end
  with ctx
  mods.truncate(n)
- imports.truncate(p.imports); imp_items.truncate(p.imp_items); decls.truncate(p.decls)
- fndecls.truncate(p.fndecls); fields.truncate(p.fields); params.truncate(p.params); variants.truncate(p.variants)
- imethods.truncate(p.imethods); ext_clauses.truncate(p.ext_clauses); strs.truncate(p.strs); ids.truncate(p.ids)
- tys.truncate(p.tys); exprs.truncate(p.exprs); stmts.truncate(p.stmts); ifs.truncate(p.ifs); elifs.truncate(p.elifs)
- pats.truncate(p.pats); arms.truncate(p.arms); carms.truncate(p.carms); cargs.truncate(p.cargs)
- lfields.truncate(p.lfields); lam_params.truncate(p.lam_params)
+ for f in Counts.fields: f.ptr(ctx).truncate(f.get(p.counts))
  diags.clear(); warnings.clear(); fix_index.clear(); errs=0; silent=false
+ if n==0: edited.rewind(PoolMark{})
  sp.rewind(p.strings); keys.rewind(p.keys)
+
+_overwrite<T>(a *Vec<T>,b const *Vec<T>) uses mem:
+ assert(!T.has_close && b.len<=a.len)
+ if b.len!=0: memcpy(a.ptr as *byte,b.ptr as const *byte,b.len*T.size)
+
+// Watch has verified every dependency, directory and requested root except
+// the first source. Reuse the load order only if its outgoing edges agree.
+Plan.reparse(ctx *Ctx) bool uses alloc mem io:
+ if edges.len<2 || !fs.is_file(ctx.files[0].path): return false
+ src=fs.read_all(ctx.files[0].path) !_: return false
+ if !_replace(ctx,src) { pkg_cache.free_str(src); return false }
+ pkg_cache.free_str(ctx.files[0].src)
+ ctx.files[0].src=src
+ true
+
+Plan._replace(ctx *Ctx,src str) bool uses alloc mem io:
+ if !str.is_utf8(src): return false
+ toks=vec.new<tok.Tok>(); ind=vec.new<uint>(); psc=prs.scratch_new()
+ root=ctx_new()
+ root.quiet=true
+ root.files.push(File{=src})
+ lex.lex_into(&root,0,src,&toks,&ind)
+ _=prs.parse_module_with(&root,"",0,&toks,&psc)
+ if root.errs!=0: return false
+ e=edges[0]
+ // A different import path needs resolution even when both file names have the same length.
+ if root.imports.len!=e.end.counts.imports: return false
+ for i..root.imports.len:
+  if root.imports[i].path!=ctx.imports[i].path: return false
+  root.imports[i].target=ctx.imports[i].target
+ m=root.mods[0]; m.name=ctx.mods[0].name
+ if imports.collect_prelude_refs(&root,m,0,0)!=e.prelude: return false
+ seen=map.str_new(); seen.set(m.name,1)
+ marks=map.str_new(); miss=map.str_new(); refs=vec.new<str>()
+ ra=RefAcc{ctx=&root seen=&seen rmap=&marks miss=&miss out=&refs gen=1<<32}
+ collect(&ra,m,0,0,0)
+ peer_refs.prune(&ra,m,peer_refs.Start{})
+ if refs.len!=e.n: return false
+ for i..e.n: if names[i]!=refs[i]: return false
+ same=true
+ for f in Counts.fields: if f.ptr(&root).len!=f.get(e.end.counts): same=false
+ if same:
+  for f in Counts.fields: _overwrite(f.ptr(ctx),f.ptr(&root))
+ elif !_reshape(ctx,&root,&toks,&ind,&psc,&refs): return false
+ // Release the previous edit only after overwriting its last parsed views.
+ ctx.edited.rewind(PoolMark{})
+ ctx.edited.chunks.extend_slice(root.sp.chunks.as_slice())
+ root.sp.chunks.clear()
+ true
+
+// A changed table boundary renumbers later nodes. Parse the verified source
+// bytes in the same order, retaining only file identities and import edges.
+Plan._reshape(ctx,root *Ctx,toks *Vec<tok.Tok>,ind *Vec<uint>,psc *prs.Scratch,refs *Vec<str>) bool uses alloc mem io:
+ tail=Tail{copy=pool_new()}
+ tail.save(self,ctx,0)
+ if tail.end==0: return false
+ targets=vec.with_cap<uint>(ctx.imports.len)
+ for imp in ctx.imports: targets.push(imp.target)
+ rewind(ctx,0,true)
+ for i..tail.end:
+  p=tail.rows[tail.end-i-1]
+  path=ctx.sp.dup(p.path); ctx.files[i].path=path
+  name=ctx.sp.dup(p.name)
+  if i==0:
+   for f in Counts.fields: f.ptr(ctx).extend_slice(f.ptr(root).as_slice())
+   ctx.mods.push(Mod{=name imp_n=ctx.imports.len decl_n=ctx.decls.len})
+  else:
+   src=ctx.files[i].src
+   lex.lex_into(ctx,i,src,toks,ind)
+   _=prs.parse_module_with(ctx,name,i,toks,psc)
+   if ctx.errs>0 { rewind(ctx,0); return false }
+  ctx.mods[i].is_std=p.trusted
+  refs.clear(); refs.extend_slice(tail.names[p.first..p.first+p.n])
+  record(ctx,p.prelude,refs)
+ if ctx.imports.len!=targets.len { rewind(ctx,0); return false }
+ for i..targets.len: ctx.imports[i].target=targets[i]
+ true
 
 struct RefAcc { ctx *Ctx, seen *map.StrMap, rmap *map.StrMap, miss *map.StrMap, out *Vec<str>, gen uint, fm bool }
 

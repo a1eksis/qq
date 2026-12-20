@@ -322,7 +322,7 @@ obj_get(json str,key str) ?str:
    else: return none
  none
 
-_push_str_esc(b *str.Buf,s str,i,o uint) uses alloc:
+_push_str_esc(b *str.Buf,s str,i,o uint,close_quote bool=true) uses alloc:
  n=s.len
  trust:
   sp=s.ptr as const *byte; bp=b.ptr; cap=b.cap; run=i
@@ -337,10 +337,11 @@ _push_str_esc(b *str.Buf,s str,i,o uint) uses alloc:
     if ec!=0 { bp[o+1]=ec; o+=2 } else { hp="0123456789abcdef".ptr; bp[o+1]='u'; bp[o+2]='0'; bp[o+3]='0'; bp[o+4]=hp[c>>4]; bp[o+5]=hp[c&15]; o+=6 }
     run=i+1
    i++
-  rl=n-run; if rl+1>cap-o { b.len=o; b.reserve(rl+1); bp=b.ptr }
-  if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }; bp[o]='"'; b.len=o+1
-
-/// Appends `s` to `b` as a strictly escaped RFC 8259 JSON string (including quotes).
+  rl=n-run; need=rl+(close_quote as uint); if need>cap-o { b.len=o; b.reserve(need); bp=b.ptr }
+  if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }; if close_quote { bp[o]='"'; o++ }; b.len=o
+/// Appends escaped UTF-8 text without enclosing quotes. Use `push_str` for a complete JSON string.
+push_escaped(b *str.Buf,s str) uses alloc: _push_str_esc(b,s,0,b.len,close_quote=false)
+/// Appends `s` as an RFC 8259 JSON string, including quotes. Pass valid UTF-8.
 push_str(b *str.Buf,s str) uses alloc:
  p=b.len; i=0; n=s.len; need=if n<=_I64_MAX_U-2: n+2 else: 2
  if p>b.cap||b.cap-p<need: b.reserve(need)
@@ -354,8 +355,7 @@ push_str(b *str.Buf,s str) uses alloc:
    if n-i<8:
     if i==n { bp[o+n]='"'; b.len=o+n+1; return }
     w=_u64_le(sp,n-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+n-8,sp+n-8,8); bp[o+n]='"'; b.len=o+n+1; return }
-  o+=i
- _push_str_esc(b,s,i,o)
+ _push_str_esc(b,s,i,o+i)
 
 /// Returns the element count of a strictly valid top-level JSON array (or `none`).
 arr_len(json str) ?uint:
@@ -452,6 +452,7 @@ test "json valid docs, escapes, surrogates, and obj_get":
  for k..16: for tail in ["","é","\"","\\","\x1f","\x08\t\n\x0b\x0c\r","é😀\"\\\x01\x1f"]:
   u8b.clear(); u8d.clear(); inp=str.repeat("x",k); inp.push(tail)
   push_str(&u8b,inp.as_str()); assert(validate(u8b.as_str()))
+  u8d.push_byte('"'); push_escaped(&u8d,inp.as_str()); assert(u8d.as_str()==u8b.as_str()[..u8b.len-1]); u8d.clear()
   up=parser(u8b.as_str()); assert(up.parse_str(&u8d)&&u8d.as_str()==inp.as_str())
  assert((obj_get("{\"\":1,\"a\\u0000b\":2}","") ?? "")=="1"&&(obj_get("{\"\":1,\"a\\u0000b\":2}","a\x00b") ?? "")=="2")
 

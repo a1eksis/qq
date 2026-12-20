@@ -73,8 +73,8 @@ emit_init_hwcaps_linux(a *Asm, hwc_off uint) uses alloc:
 emit_crc_op(g *AGen, bid, rd, r0, r1 uint) uses alloc:
  nb = if bid == BI_CRC32_U8: 8 elif bid == BI_CRC32_U32: 32 else: 64
  if g.is_raw:
-  g.a.mov_reg(16, r0); g.a.mov_reg(17, r1); g.a.movz(15, nb, 0)
-  call_rt(g, a64_rt.RT_CRC32_SW); g.a.mov_reg(rd, 16); return
+  g.a.stp_pre(30, 14, 31, -16); g.a.mov_reg(16, r0); g.a.mov_reg(17, r1); g.a.movz(15, nb, 0)
+  call_rt(g, a64_rt.RT_CRC32_SW); g.a.ldp_post(30, 14, 31, 16); g.a.mov_reg(rd, 16); return
  hr = g.hwc_reg
  if hr == 0 { a64_rt.emit_glob_addr(&g.a, 15, g.hwc_off); g.a.ldr_uoff(15, 15, 4, 0); hr = 15 }
  j_tbz = g.a.reserve()
@@ -83,7 +83,11 @@ emit_crc_op(g *AGen, bid, rd, r0, r1 uint) uses alloc:
  else: g.a.crc32x(rd, r0, r1)
  g.crc_stubs.push(j_tbz)
  g.crc_stubs.push((hr << 22) | (rd << 17) | (r0 << 12) | (r1 << 7) | nb)
- if g.crc_stubs.len >= 2 && g.a.pos() - g.crc_stubs[0] > 6000:
+ maybe_flush_crc(g)
+
+/// Flushes pending cold CRC-32 stubs mid-function before 14-bit `tbz` (`±8192` words) can overflow.
+maybe_flush_crc(g *AGen) uses alloc:
+ if g.crc_stubs.len >= 2 && g.a.pos() - g.crc_stubs[0] + g.crc_stubs.len * 4 > 5000:
   j_ov = g.a.reserve(); flush_crc_stubs(g); g.a.patch_b_here(j_ov)
 
 /// Emits pending out-of-line cold scalar CRC-32 stubs for the current function.
@@ -93,8 +97,8 @@ flush_crc_stubs(g *AGen) uses alloc:
   j_tbz = g.crc_stubs[i]; m = g.crc_stubs[i + 1]; i += 2
   hr = (m >> 22) & 31; rd = (m >> 17) & 31; r0 = (m >> 12) & 31; r1 = (m >> 7) & 31; nb = m & 127
   g.a.patch_tbz_here(j_tbz, hr, 0)
-  g.a.mov_reg(16, r0); g.a.mov_reg(17, r1); g.a.movz(15, nb, 0)
-  call_rt(g, a64_rt.RT_CRC32_SW)
+  g.a.stp_pre(30, 14, 31, -16); g.a.mov_reg(16, r0); g.a.mov_reg(17, r1); g.a.movz(15, nb, 0)
+  call_rt(g, a64_rt.RT_CRC32_SW); g.a.ldp_post(30, 14, 31, 16)
   g.a.mov_reg(rd, 16)
   g.a.b(((j_tbz + 2) as int) - (g.a.pos() as int))
  g.crc_stubs.clear()

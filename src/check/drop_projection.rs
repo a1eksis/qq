@@ -46,7 +46,7 @@ impl Checker<'_> {
         (sig.recv.is_none() && sig.recv_enum.is_none()).then_some(f)
     }
 
-    fn simple_call(arena: &Arena, id: ExprId) -> bool {
+    pub(super) fn simple_call(arena: &Arena, id: ExprId) -> bool {
         matches!(arena.get_expr(id).0, Expr::Call { callee, args, .. }
             if !super::fstr::may_exit(arena, *callee) && !args.iter().any(|a| super::fstr::may_exit(arena, a.value)))
     }

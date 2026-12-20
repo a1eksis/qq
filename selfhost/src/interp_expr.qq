@@ -192,7 +192,7 @@ _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
    if vm.clean.len == cb: vm.sp = fsp
    if vm.flow != FL_NONE: break
   if vm.clean.len != cb: interp.finish_args(vm, cb)
-  if vm.flow != FL_NONE { if vm.flow == FL_FAIL && vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }; vm.sp = msp; return 0 }
+  if vm.flow != FL_NONE { vm.sp = msp; return 0 }
   mem_copy(vm, d, ts, si.size); vm.sp = msp; apply_expr_acts(vm, eid); return d
  if k == EK_ARRAY:
   aty = vm.sm.tys[ei.ty]; esz = vm.sm.ty_size(aty.a); tot = esz * aty.b
@@ -205,7 +205,7 @@ _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
    if vm.clean.len == cb: vm.sp = fsp
    if vm.flow != FL_NONE: break
   if vm.clean.len != cb: interp.finish_args(vm, cb)
-  if vm.flow != FL_NONE { if vm.flow == FL_FAIL && vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }; vm.sp = msp; return 0 }
+  if vm.flow != FL_NONE { vm.sp = msp; return 0 }
   mem_copy(vm, d, ts, tot); vm.sp = msp; apply_expr_acts(vm, eid); return d
  if k == EK_IF || k == EK_MATCH || k == EK_TRUST:
   if ei.ty == T_VOID:
@@ -233,7 +233,7 @@ _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
    if is_scalar(vm.sm, ei.ty): return rd_scalar(vm, ov, ei.ty)
    if dst != NO { mem_copy(vm, dst, ov, isz); return dst }
    return ov
-  r = eval_val(vm, ex.a, dst); apply_expr_acts(vm, eid); return r
+  r = eval_val(vm, ex.a, dst); if vm.flow == FL_RESULT_ERR { vm.flow = FL_FAIL }; apply_expr_acts(vm, eid); return r
  if k == EK_CATCH: return _eval_catch(vm, eid, ex, ei, dst)
  if k == EK_COALESCE: return _eval_coalesce(vm, ex, ei.ty, dst)
  0
@@ -336,15 +336,15 @@ _eval_catch(vm *Vm, eid uint, ex Expr, ei ExprInfo, dst uint) uint:
  if vm.flow != FL_NONE: return 0
  if vs != NO: mem_zero(vm, vs, vm.sm.ty_size(rty))
  if rty == T_VOID: _=eval_val(vm, ex.a, NO) else: eval_into(vm, ex.a, rty, vs)
- if vm.flow == FL_FAIL:
+ if vm.flow == FL_RESULT_ERR:
   etag = vm.err_tag; vm.flow = FL_NONE; vm.err_tag = 0; caught = false
   avs = if ei.r4 == 0: vs else: NO; arty = if ei.r4 == 0: rty else: T_VOID
   for i..ex.c:
    ca = vm.sm.ctx.carms[ex.b + i]
-   if ca.is_wild || pool.fnv1a_32(ca.tag) == etag { interp.exec_block_val(vm, ca.b_s, ca.b_n, avs, arty); caught = true; break }
+   if vm.sm.ctx.catch_matches(ca, etag) { interp.exec_block_val(vm, ca.b_s, ca.b_n, avs, arty); caught = true; break }
   if !caught:
-   if (ex.flag && vm.cur_fn != NO && vm.sm.fns[vm.cur_fn].fallible) || (ei.fallible && !ex.flag):
-    vm.flow = FL_FAIL; vm.err_tag = etag; if vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }
+   if ei.fallible && !ex.flag { vm.flow = FL_RESULT_ERR; vm.err_tag = etag }
+   elif ex.flag && vm.cur_fn != NO && vm.sm.fns[vm.cur_fn].fallible { vm.flow = FL_FAIL; vm.err_tag = etag }
    else: interp_rt.trap(vm, TRAP_UNHANDLED)
  if vm.flow != FL_NONE || rty == T_VOID: return 0
  if sc: rd_scalar(vm, vs, rty) else: vs
@@ -383,7 +383,7 @@ _dispatch_fn(vm *Vm, eid, fid, self_v uint, ex Expr, ei ExprInfo, use_ord bool, 
  apply_expr_acts(vm, eid)
  interp.call_fn(vm, fid, self_v, ab, f.par_n, sr); vm.astack.len = ab
  if views: vm.ret_val = interp.finish_projection(vm, cb, vm.ret_val)
- if vm.flow != FL_NONE { if vm.flow == FL_FAIL && vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }; vm.sp = msp; return 0 }
+ if vm.flow != FL_NONE { if vm.flow == FL_FAIL { vm.flow = FL_RESULT_ERR }; vm.sp = msp; return 0 }
  if hs && dst == NO: return sr
  vm.sp = msp
  if hs: sr else: vm.ret_val
@@ -450,7 +450,7 @@ _eval_call(vm *Vm, eid uint, ex Expr, dst uint) uint:
    vf = vm.sm.vfields[v.f_s + vm.sm.arg_slot(ei.ord_s, ei.ord_n, i)]; eval_into(vm, vm.sm.ctx.cargs[ex.d + i].val, vf.ty, ts + vf.off)
    if vm.flow != FL_NONE: break
   if vm.clean.len != cb: interp.finish_args(vm, cb)
-  if vm.flow != FL_NONE { if vm.flow == FL_FAIL && vm.ignore_fail_eid == eid { vm.ignore_fail_eid = 0xfffffffffffffffe }; vm.sp = msp; return 0 }
+  if vm.flow != FL_NONE { vm.sp = msp; return 0 }
   mem_copy(vm, d, ts, en.size); vm.sp = msp; apply_expr_acts(vm, eid); return d
  is_cl = ci.ty != NO && vm.sm.tys[ci.ty].kind == K_CLOSURE
  fv = eval_val(vm, ex.a, NO); if vm.flow != FL_NONE: return 0

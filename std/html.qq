@@ -309,17 +309,18 @@ _scalar(b *str.Buf,n uint):
   b.push_byte((0x80|((n>>6)&63)) as byte)
  b.push_byte((0x80|(n&63)) as byte)
 
-_entity(b *str.Buf,name str) bool:
- if name.len>=2&&name[0]=='#':
-  hex=name[1] in 'x','X'
-  start=if hex: 2 else: 1
-  if start==name.len: return false
-  n=0
-  for c in name[start..]:
-   d=match c { '0'..='9': c-'0', 'a'..='f': c-'a'+10, 'A'..='F': c-'A'+10, _: return false }
-   if d>=10&&!hex: return false
-   if n<=0x10ffff: n=n*(if hex: 16 else: 10)+(d as uint)
-  _scalar(b,n); return true
+_numeric_ref(b *str.Buf,s str,i uint) ?uint:
+ hex=i<s.len&&s[i] in 'x','X'
+ if hex: i++
+ n=0
+ for j,c in s[i..]:
+  if c==';'&&j>0 { _scalar(b,n); return i+j+1 }
+  d=match c { '0'..='9': c-'0', 'a'..='f': c-'a'+10, 'A'..='F': c-'A'+10, _: return none }
+  if d>=10&&!hex: return none
+  if n<=0x10ffff: n=n*(if hex: 16 else: 10)+(d as uint)
+ none
+
+_named_ref(b *str.Buf,name str) bool:
  match name:
   "amp","AMP": b.push_byte('&')
   "lt","LT": b.push_byte('<')
@@ -353,16 +354,19 @@ push_decoded(out *str.Buf,s str) uses alloc:
  else: out.push(s)
 
 _decode(s str,i uint,scratch *str.Buf) uses alloc:
+ // Copy bare ampersands with the surrounding text in one span.
  start=0
- while true:
-  scratch.push(s[start..i]); start=i+1
-  end=start
-  if end<s.len&&s[end]=='#': end++
-  while end<s.len&&_alnum(s[end]): end++
-  if end<s.len&&s[end]==';'&&_entity(scratch,s[start..end]): start=end+1
-  else: scratch.push_byte('&')
-  off=str.index_of_byte(s[start..],'&') else break
-  i=start+off
+ while i<s.len:
+  amp=i; i++
+  number=i<s.len&&s[i]=='#'
+  if !number: while i<s.len&&_alnum(s[i]): i++
+  if number||i<s.len&&s[i]==';':
+   if start<amp: scratch.push(s[start..amp])
+   start=amp
+   if number:
+    if end=_numeric_ref(scratch,s,i+1) { i=end; start=i }
+   elif _named_ref(scratch,s[amp+1..i]) { i++; start=i }
+  if i<s.len&&s[i]!='&': i=_until(s,i+1,'&')
  if start<s.len: scratch.push(s[start..])
 
 test "skip non-content and keep borrowed text and attributes":
@@ -398,6 +402,9 @@ test "decode numeric Unicode scalars and preserve unknown references":
  assert(decode("&&amp;lt;&unknown;&#x;&#A;&#12g;&amp",&b)=="&&lt;&unknown;&#x;&#A;&#12g;&amp")
  assert(decode("&#00000000000000000000000000000000000065;",&b)=="A")
  assert(lower("HREF-é",&b)=="href-é"&&lower("href",&b)=="href")
+ b.clear(); b.push("pre:")
+ push_decoded(&b,"?a=1&b=2&amp;c=&#51;&unknown;&#X26;d&")
+ assert(b.as_str()=="pre:?a=1&b=2&c=3&unknown;&d&")
 
 test "a wide tag does not retain stale keys or offsets":
  b=str.buf_new()

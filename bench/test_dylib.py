@@ -24,7 +24,9 @@ import ctypes
 import hashlib
 import math
 import os
+from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -178,6 +180,9 @@ rect_area(r Rect) int:
 pkt_checksum(h PktHdr) uint:
  (h.ver as uint) * 1000 + (h.flags as uint) * 10 + (h.seq as uint)
 
+pkt_checksum_ptr(h const *PktHdr) uint:
+ (h.ver as uint) * 1000 + (h.flags as uint) * 10 + (h.seq as uint)
+
 vec4_sum(a Vec4) f64:
  a.v[0] + a.v[1] + a.v[2] + a.v[3]
 
@@ -209,7 +214,7 @@ EXPECTED_LIBCALC_EXPORTS = {
     "math_sin_val", "math_sqrt_val", "html_trim_str", "html_first_tag_len",
     "xor_bytes", "sum_i64", "sum_ci64", "sum_pts",
     "make_pt", "dot_pt", "move_pt", "rect_area",
-    "pkt_checksum", "vec4_sum", "vec4_sum_ptr", "vec4i_sum", "named_score", "node_sum",
+    "pkt_checksum", "pkt_checksum_ptr", "vec4_sum", "vec4_sum_ptr", "vec4i_sum", "named_score", "node_sum",
 }
 
 LIBWITHMAIN_SRC = """\
@@ -467,6 +472,8 @@ int main() {
     Pt p = make_pt(3, 4);
     move_pt(&p, 1, -2);
     assert(p.x == 4 && p.y == 2);
+    const PktHdr h{2, 5, 1234};
+    assert(pkt_checksum(h) == 3284 && pkt_checksum_ptr(&h) == 3284);
     std::printf("CPP_CONSUMER_OK\n");
     return 0;
 }
@@ -614,6 +621,8 @@ class Rect(ctypes.Structure):
 
 
 class PktHdr(ctypes.Structure):
+    if sys.version_info >= (3, 14):
+        _layout_ = "ms"
     _pack_ = 1
     _fields_ = [("ver", ctypes.c_uint8), ("flags", ctypes.c_uint8), ("seq", ctypes.c_uint32)]
 
@@ -804,9 +813,16 @@ def verify_ctypes(lib_path: str) -> None:
     assert lib.rect_area(Rect(Pt(1, 2), Pt(6, 10))) == 40
 
     assert ctypes.sizeof(PktHdr) == 6
-    lib.pkt_checksum.argtypes = [PktHdr]
-    lib.pkt_checksum.restype = ctypes.c_uint64
-    assert lib.pkt_checksum(PktHdr(3, 4, 500)) == 3540
+    ph = PktHdr(3, 4, 500)
+    lib.pkt_checksum_ptr.argtypes = [ctypes.POINTER(PktHdr)]
+    lib.pkt_checksum_ptr.restype = ctypes.c_uint64
+    assert lib.pkt_checksum_ptr(ctypes.byref(ph)) == 3540
+    # SysV AMD64 ABI §3.2.3 classifies packed structs with unaligned fields as MEMORY (stack),
+    # which libffi/ctypes ignores under `_pack_ = 1` on Linux x86_64; C11/C++11 consumers still test by-value everywhere.
+    if not (platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")):
+        lib.pkt_checksum.argtypes = [PktHdr]
+        lib.pkt_checksum.restype = ctypes.c_uint64
+        assert lib.pkt_checksum(ph) == 3540
 
     lib.vec4_sum_ptr.argtypes = [ctypes.POINTER(Vec4)]
     lib.vec4_sum_ptr.restype = ctypes.c_double
@@ -898,6 +914,10 @@ def verify_header_text(hdr: str) -> None:
         assert f"{fn}(" in hdr, f"missing prototype in header: {fn}"
 
 
+def coff_exports(obj: str) -> set[str]:
+    return {fn.decode("ascii") for fn in re.findall(rb"/EXPORT:(\w+)", Path(obj).read_bytes())}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--qq", default=DEFAULT_QQ, help="Path to qq binary")
@@ -906,6 +926,12 @@ def main() -> int:
     if not (os.path.isfile(qq) and os.access(qq, os.X_OK)):
         print(f"error: qq binary not found: {qq}", file=sys.stderr)
         return 2
+
+    build_help = run([qq, "help", "build"])
+    check_ok(build_help, "qq help build")
+    usage = build_help.stderr.splitlines()[0].translate(str.maketrans("[]|", "   ")).split()
+    for item in ("dylib", "so", "dll", "staticlib", "--emit-header", "--emit-def"):
+        assert item in usage, f"qq help build omitted {item}"
 
     tmp = tempfile.mkdtemp(prefix="qq_dylib_test_")
     try:
@@ -1148,7 +1174,7 @@ def main() -> int:
             st_cpp_bin = os.path.join(st_dir, "consumer_cpp")
             open(st_cpp, "w", encoding="utf-8").write(CPP_CONSUMER_SRC)
             check_ok(
-                run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{st_dir}", st_cpp, st_lib, "-o", st_cpp_bin]),
+                run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{st_dir}", st_cpp, st_lib, "-lm", "-o", st_cpp_bin]),
                 f"link libcalc.a C++11 ({mode_lbl})",
             )
             r_scpp = run([st_cpp_bin])
@@ -1171,6 +1197,16 @@ def main() -> int:
         check_ok(r_sstr, "strings libcalc.a")
         st_leaks = [ln for ln in r_sstr.stdout.splitlines() if "/Users/" in ln or "/tmp/" in ln or "/var/folders/" in ln]
         assert not st_leaks, f"path leak in staticlib: {st_leaks[:3]}"
+
+        # A literal POSIX filename can exercise the Windows basename branch too.
+        if os.name == "posix":
+            for src, name in ((r"C:\src\st_name.qq", "st_name"), ("D:st_rel.qq", "st_rel")):
+                with open(os.path.join(tmp, src), "w", encoding="utf-8") as f:
+                    f.write("square(x int) int: x*x\n")
+                for host, stem in (("Windows_NT", name), ("POSIX", src[:-3])):
+                    cmd = [qq, "build", "-t", "staticlib", "--emit-header", src]
+                    check_ok(run(cmd, cwd=tmp, env=dict(os.environ, OS=host)), f"default name ({host})")
+                    assert all(os.path.isfile(os.path.join(tmp, f"lib{stem}.{ext}")) for ext in ("a", "h"))
 
         # Staticlib default output naming (`lib<stem>.a`) + `examples/dylib_math.qq` + downstream shared lib (-fPIC)
         if os.path.isfile(dm_src):
@@ -1217,7 +1253,7 @@ def main() -> int:
         two_c_bin = os.path.join(two_dir, "two_c")
         open(two_c, "w", encoding="utf-8").write(TWO_STATIC_C_CONSUMER_SRC)
         check_ok(
-            run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{two_dir}", two_c, lib_a, lib_b, "-o", two_c_bin]),
+            run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{two_dir}", two_c, lib_a, lib_b, "-lm", "-o", two_c_bin]),
             "link two staticlibs C11",
         )
         r_tc = run([two_c_bin])
@@ -1227,7 +1263,7 @@ def main() -> int:
         two_cpp_bin = os.path.join(two_dir, "two_cpp")
         open(two_cpp, "w", encoding="utf-8").write(TWO_STATIC_CPP_CONSUMER_SRC)
         check_ok(
-            run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{two_dir}", two_cpp, lib_a, lib_b, "-o", two_cpp_bin]),
+            run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{two_dir}", two_cpp, lib_a, lib_b, "-lm", "-o", two_cpp_bin]),
             "link two staticlibs C++11",
         )
         r_tcpp = run([two_cpp_bin])
@@ -1321,10 +1357,7 @@ def main() -> int:
         check_ok(run(["clang", "--target=x86_64-pc-windows-msvc", *win_c_flags, *inc_arg, "-c", dll_c, "-o", msvc_obj]), "compile calc.c to Windows MSVC COFF .obj")
         check_ok(run(["clang", "--target=x86_64-w64-windows-gnu", *win_c_flags, *inc_arg, "-c", dll_c, "-o", gnu_obj]), "compile calc.c to Windows GNU COFF .obj")
         check_ok(run(["clang", *win_c_flags, "-fsyntax-only", dll_c]), "syntax-check calc.c on host")
-        obj_bytes = open(msvc_obj, "rb").read()
-        for fn in EXPECTED_LIBCALC_EXPORTS:
-            assert f"/EXPORT:{fn}".encode("ascii") in obj_bytes, f"missing COFF /EXPORT:{fn}"
-        assert b"/EXPORT:qqf_" not in obj_bytes and b"/EXPORT:qqg_" not in obj_bytes
+        assert coff_exports(msvc_obj) == EXPECTED_LIBCALC_EXPORTS
 
         # Also test examples/dylib_math.qq with -t dll
         if os.path.isfile(dm_src):
@@ -1334,21 +1367,41 @@ def main() -> int:
             assert dml == "dylib_math.dll" and set(dms) == want_dm
             dm_obj = os.path.join(dll_dir, "dylib_math.obj")
             check_ok(run(["clang", "--target=x86_64-pc-windows-msvc", *win_c_flags, *inc_arg, "-c", dm_dll_c, "-o", dm_obj]), "compile dylib_math.c to Windows MSVC COFF .obj")
-            dm_ob = open(dm_obj, "rb").read()
-            for fn in want_dm:
-                assert f"/EXPORT:{fn}".encode("ascii") in dm_ob
+            assert coff_exports(dm_obj) == want_dm
 
         if platform.system() == "Windows":
             win_live = os.path.join(tmp, "win_live")
             os.makedirs(win_live)
             shutil.copyfile(os.path.join(src_a, "calc.qq"), os.path.join(win_live, "calc.qq"))
             check_ok(run([qq, "build", "-t", "dll", "--release", "--emit-header", "calc.qq"], cwd=win_live), "live Windows calc.dll")
-            assert os.path.isfile(os.path.join(win_live, "calc.dll"))
+            assert (Path(win_live) / "calc.dll").stat().st_size > 0
+            assert (Path(win_live) / "calc.lib").stat().st_size > 0
             assert os.path.isfile(os.path.join(win_live, "calc.def"))
             assert os.path.isfile(os.path.join(win_live, "calc.h"))
             verify_ctypes(os.path.join(win_live, "calc.dll"))
             print("  PASS  -t dll (live Windows calc.dll + ctypes + .def + .h + MSVC/GNU COFF)")
         else:
+            # A successful linker exit alone cannot justify replacing a working DLL pair.
+            rec = Path(tmp) / "host output"
+            rec.mkdir()
+            compiler = rec / "clang"
+            compiler.write_text("""#!/bin/sh
+while [ "$#" -gt 1 ] && [ "$1" != -o ]; do shift; done
+[ "$1" = -o ] || exit 2
+printf dll > "$2"
+if [ "$LIB" != missing ]; then printf '%s' "$LIB" > "${2%.*}.lib"; fi
+""")
+            compiler.chmod(0o700)
+            dll, lib = rec / "calc.dll", rec / "calc.lib"
+            dll.write_bytes(b"old dll")
+            lib.write_bytes(b"old lib")
+            for data in ("missing", "", "complete"):
+                env = dict(os.environ, OS="Windows_NT", PATH=str(rec), TMPDIR=str(rec), LIB=data)
+                r = run([qq, "build", "-t", "dll", os.path.join(src_a, "calc.qq")], cwd=rec, env=env)
+                ok = data == "complete"
+                assert r.returncode == (0 if ok else 1), r
+                assert (dll.read_bytes(), lib.read_bytes()) == ((b"dll", b"complete") if ok else (b"old dll", b"old lib"))
+                assert not list(rec.glob("qq_link.*"))
             if shutil.which("x86_64-w64-mingw32-gcc") is None:
                 no_mingw = os.path.join(tmp, "dll_nomingw")
                 os.makedirs(no_mingw)

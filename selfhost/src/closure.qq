@@ -153,6 +153,13 @@ _scan_e(cs *CapScan, id uint) uses alloc:
   _sh_push(cs); for i..ex.b { _sh_def(cs, ctx.lam_params[ex.a + i].name) }
   _scan_stmts(cs, ex.c, ex.d); _sh_pop(cs)
 
+// One diagnostic per source closure and effect set, even across instantiations.
+report_effects(ctx *Ctx, fi, ln, col, miss uint) uses alloc mem io:
+ msg = pool.join2(&ctx.sp, "closure performs undeclared effect(s): ", safety_util.fmt_eff(&ctx.sp, miss))
+ for d in ctx.diags:
+  if d.file == fi && d.line == ln && d.col == col && d.msg == msg: return
+ err_code(ctx, "E105", fi, ln, col, msg)
+
 find_captures(fc *FnCtx, ex Expr) Vec<CapItem> uses alloc mem:
  out = vec.new<CapItem>()
  cs = CapScan{=ctx=fc.sm.ctx fc sh_names=vec.with_cap<str>(8) sh_marks=vec.with_cap<uint>(4) out=&out}
@@ -164,6 +171,10 @@ find_captures(fc *FnCtx, ex Expr) Vec<CapItem> uses alloc mem:
 check_closure_lambda(fc *FnCtx, id uint, ex Expr, ptys_in Vec<uint>, caps_in Vec<CapItem>, er uint, has_ee bool, ee uint) uint uses alloc mem io:
  sm = fc.sm; ptys = ptys_in; caps = caps_in
  cs_s = sm.caps.len; cn = caps.len
+ // Wait for a forward call before fixing the type of a captured local.
+ if fc.in_fp || !fc.report:
+  for i..cn:
+   if infer.contains_void(sm, caps[i].ty): return infer.value_error(fc, id)
  for i..cn: sm.caps.push(caps[i])
  caps.close()
  env_pty = sm.mk_ptr(false, T_U8)
@@ -199,9 +210,7 @@ check_closure_lambda(fc *FnCtx, id uint, ex Expr, ptys_in Vec<uint>, caps_in Vec
   sm.fns[fid].ret = rty; sm.fns[fid].inf_eff = lctx.eff; lctx.close()
  fc.record_call(fid)
  f = sm.fns[fid]; feff = safety_util.fn_eff(f)
- if has_ee && fc.report:
-  miss = (feff & (~ee)) & EFF_ENF
-  if miss != 0: err_code(sm.ctx, "E105", ex.file, ex.line, ex.col, trust { pool.join2(&sm.ctx.sp, "closure performs undeclared effect(s): ", safety_util.fmt_eff(&sm.ctx.sp, miss)) })
+ if fc.report: sm.fns[fid].closure_forbid=if has_ee: ((~ee)&EFF_ENF) as byte else: 0
  if fc.report && (f.fallible || f.err_n > 0):
   err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot convert fallible lambda to closure")
  env_lid = NO; env_ty = NO

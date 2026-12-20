@@ -61,6 +61,12 @@ impl Checker<'_> {
         }
     }
 
+    pub(super) fn closes_borrow(&self, sum: &SafetySummaries, ty: TyId) -> bool {
+        if !sum.indirect_close || ty == super::fx::NO_TY { return false; }
+        let how = self.drops.by_type.get(&ty).copied().unwrap_or_else(|| self.declared_close(self.types.get(ty)));
+        matches!(how, Cleanup::Call(f) if sum.fn_closes_ptr.get(f.0 as usize).is_some_and(|bits| bits & 1 != 0))
+    }
+
     pub(super) fn explicit_close(&self, ty: TyId) -> bool {
         self.declared_close(self.types.get(ty)) != Cleanup::Trivial
     }
@@ -173,11 +179,12 @@ impl Checker<'_> {
             ret: self.types.void, ret_inferred: false, fallible: false, errs_explicit: None,
             errs: ErrSet::new(), declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
             is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
-            trust_blocks: 0, doc: String::new(), span,
+            trust_blocks: 0, sole_write: false, doc: String::new(), span,
         });
         self.fn_bodies.push((id, module, vec![], vec![], vec![]));
         self.dirty.push(false);
         self.callers.push(Vec::new());
+        for &callee in calls { self.link_caller(id, callee); }
         self.eff_callees.push(calls.iter().map(|f| (f.0 as usize, false, true)).collect());
         self.drops.helpers.insert(id, ty);
         id

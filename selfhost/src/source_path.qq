@@ -1,0 +1,71 @@
+/// Filesystem paths for the loader. Source imports remain portable relative names.
+import pool.*
+
+has_drive(p str) bool:
+ p.len>=2 && p[1]==':' && (('a'<=p[0]<='z')||('A'<=p[0]<='Z'))
+
+// The Windows runtime returns absolute real paths with forward slashes.
+volume(p str) uint:
+ if p.len>=3 && has_drive(p) && p[2]=='/': return 2
+ if !str.starts_with(p,"//"): return 0
+ i=2
+ while i<p.len && p[i]!='/': i++
+ if i==2 || i==p.len: return 0
+ i++; share=i
+ while i<p.len && p[i]!='/': i++
+ if i>share: i else: 0
+
+_ambiguous(p str) bool:
+ has_drive(p) || str.starts_with(p,"//") || str.contains(p,"\\")
+
+on_windows() bool uses io alloc mem:
+ cwd=os.cwd() !_: return false
+ defer pkg_cache.free_str(cwd)
+ volume(cwd)>0
+
+windows(files const *Vec<str>) bool uses io alloc mem:
+ for f in *files: if _ambiguous(f): return on_windows()
+ false
+
+// Normalize only the suffix so .. cannot remove a drive or a share.
+logical(sp *Pool,p str,win bool) str uses alloc mem:
+ if !win: return norm_path(sp,p)
+ s=p
+ if str.contains(p,"\\") { b=str.replace_all(p,"\\","/"); s=sp.take(&b) }
+ n=volume(s)
+ // D:foo is relative to drive D's current directory, which may differ from cwd.
+ if n==0 && has_drive(s):
+  tail=norm_path(sp,s[2..])
+  if tail==".": return join2(sp,s[..2],".")
+  return join3(sp,s[..2],"./",tail)
+ if n==0: return norm_path(sp,s)
+ if n==s.len: return sp.dup(s)
+ tail=norm_path(sp,s[n..])
+ if n>2 && tail=="/": return sp.dup(s[..n])
+ join2(sp,s[..n],tail)
+
+standard_dir(sp *Pool,p str) str uses io alloc mem:
+ logical(sp,p,_ambiguous(p)&&on_windows())
+
+// Retain the caller's spelling in diagnostics, edit records and query identities.
+input(sp *Pool,p str,win bool) str uses alloc:
+ if win: sp.dup(p) else: norm_path(sp,p)
+
+// Report filters must match the exact names stored on loaded files.
+roots(sp *Pool,files *Vec<str>) map.StrMap uses io alloc mem:
+ win=windows(files)
+ names=map.str_new()
+ for p in files: names.set(input(sp,p,win),1)
+ names
+
+parent(p str,win bool) str:
+ d=str.path_dir(p)
+ if win:
+  if p.len==3 && has_drive(p) && p[2]=='.': return p
+  n=volume(p)
+  if n==2 && d.len==2: return p[..3]
+  if n>2 && d.len<n: return p[..n]
+ d
+
+directory(sp *Pool,p str,win bool) str uses alloc mem:
+ if win: parent(logical(sp,p,true),true) else: norm_path(sp,str.path_dir(p))

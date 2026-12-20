@@ -139,12 +139,17 @@ parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
     if raw[at]=='\n' { el++; ec=1 } else: ec++
     at++
    stoks=lex.lex_vec(ctx,p.file,esrc,el,ec)
-   for j..stoks.len: stoks[j].start+=base+es
-   sub = prs.Parser{=ctx sc=p.sc file=p.file toks=stoks.as_slice() depth=p.depth + 1}
+   // Keep :x outside indentation. A real postfix !a|b can claim the suffix.
+   tail = if spec.len > 0: inner[esrc.len..] else: ""
+   fmt_at = 0
+   for j..stoks.len:
+    if tail.len > 0 && stoks[j].kind == TK_NL && stoks[j].start == esrc.len && !str.contains(tail, "\n"): fmt_at = j
+    stoks[j].start+=base+es
+   sub = prs.Parser{=ctx sc=p.sc file=p.file toks=stoks.as_slice() depth=p.depth + 1 =fmt_at fmt_tail=tail}
    eid = pexpr.parse_expr(&sub)
    ck = sub.cur().kind
    if ck != TK_EOF && ck != TK_NL: err_code(ctx, "E010", p.file, ln, col, "unexpected trailing tokens in f-string interpolation")
-   pids.push(eid); pstrs.push(spec)
+   pids.push(eid); pstrs.push(if sub.fmt_tail.len > 0: spec else: "")
   else { lit.push_byte(b); i++ }
  _push_lit(ctx, &lit, &pids, &pstrs)
  ps = ctx.ids.len; for j..pids.len: ctx.ids.push(pids[j])
@@ -152,16 +157,33 @@ parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
  ex = mk_e(EK_FSTR, p.file, ln, col); ex.a = ps; ex.b = ss; ex.c = pids.len
  add_e(ctx, ex)
 
+parse_tail(p *prs.Parser) prs.Span uses alloc mem io:
+ end = p.cur(); tail = str.trim(p.fmt_tail)
+ pad = p.fmt_tail.len - tail.len; p.fmt_tail = ""
+ toks = lex.lex_vec(p.ctx,p.file,tail,end.line,end.col + pad)
+ for j..toks.len: toks[j].start += end.start + pad
+ sub = prs.Parser{ctx=p.ctx sc=p.sc file=p.file toks=toks.as_slice() depth=p.depth + 1}
+ body = pstmt.parse_block(&sub)
+ k = sub.cur().kind
+ if k != TK_EOF && k != TK_NL: err_code(p.ctx,"E010",p.file,sub.cur_line(),sub.cur_col(),"unexpected trailing tokens in f-string interpolation")
+ body
+
 check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; kb byte[128]
  smi = sm.mod_map.get("std/str") ?? (sm.mod_map.get("str") ?? NO)
- if smi == NO { if fc.report: err_code(ctx, "E108", ex.file, ex.line, ex.col, "f-string requires 'std/str' module"); return T_ERR }
- bnew = sm.fn_map.get(pool.key_mi_buf(kb, smi, "buf_with_cap", &ctx.sp)) ?? NO
- bsid = sm.struct_map.get(pool.key_mi_buf(kb, smi, "Buf", &ctx.sp)) ?? NO
- if bnew == NO || bsid == NO { if fc.report: err_code(ctx, "E108", ex.file, ex.line, ex.col, "f-string requires 'str.Buf' and 'str.buf_with_cap'"); return T_ERR }
- bty = sm.mk_struct(bsid)
- fc.record_call(bnew); fc.eff |= EFF_ALLOC
- pfns = vec.with_cap<uint>(ex.c + 1); guard = false
+ bnew = NO; bsid = NO; bty = T_ERR
+ if smi != NO:
+  bnew = sm.fn_map.get(pool.key_mi_buf(kb, smi, "buf_with_cap", &ctx.sp)) ?? NO
+  bsid = sm.struct_map.get(pool.key_mi_buf(kb, smi, "Buf", &ctx.sp)) ?? NO
+ if bnew != NO && bsid != NO:
+  bty = sm.mk_struct(bsid)
+  fc.record_call(bnew)
+ elif !ctx.editor_single_file:
+  if fc.report: err_code(ctx, "E108", ex.file, ex.line, ex.col, if smi==NO: "f-string requires 'std/str' module" else: "f-string requires 'str.Buf' and 'str.buf_with_cap'")
+  return T_ERR
+ // Without the implicit module the editor can still check the interpolations.
+ fc.eff |= EFF_ALLOC
+ pfns = vec.with_cap<uint>(if bty==T_ERR: 0 else: ex.c + 1); guard = false
  for j..ex.c:
   pe = ctx.ids[ex.a + j]; sp = ctx.strs[ex.b + j]; mn = ""
   if pe == NO: mn = "push"
@@ -190,9 +212,11 @@ check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
     elif tk == K_STRUCT && t.a == bsid: mn = "push_buf"
     elif tk == K_PTR && sm.tys[t.a].kind == K_STRUCT && sm.tys[t.a].a == bsid: mn = "push_buf"
     elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, pool.join3(&ctx.sp, "cannot format type '", sm.fmt_ty(et), "' in f-string"))
+  if bty == T_ERR: continue
   pfid = if mn.len > 0: (sm.method_map.get(pool.key_mi_buf(kb, bsid, mn, &ctx.sp)) ?? bnew) else: bnew
   if mn.len > 0: fc.record_call(pfid)
   pfns.push(pfid)
+ if bty == T_ERR: return T_ERR
  // Keep close reachable on exits before ownership reaches the caller.
  cf = if guard && ctx.mods[smi].is_std: drop_plan.lookup_close_fn(fc, bty, ex.file, ex.line, ex.col) else: NO
  if cf != NO { fc.record_call(cf); pfns.push(cf) }
@@ -251,15 +275,20 @@ reject_format_view(sc *safety_state.SCtx, fid, slot, rv, av uint) bool uses allo
  safety_state.emit_e123(sc, rv, r.file, r.line, r.col, "bind the temporary receiver for automatic cleanup before passing a formatted argument")
  true
 
-// Synchronous standard readers use raw pointers but never retain the string.
+// The sole trusted block may issue one synchronous write with call-free operands.
+sync_write(sm *Sema, s, n uint) bool:
+ if n!=1: return false
+ ctx=sm.ctx; line=&ctx.stmts[ctx.ids[s]]
+ if line.kind!=SK_EXPR || !safety_field.simple_call(sm,line.a): return false
+ ci=&sm.einfo[ctx.exprs[line.a].a]
+ ci.rk==RK_BUILTIN && ci.r1==BI_WRITE_FD
+
 _reads_string(sm *Sema, fid uint) bool:
- f = &sm.fns[fid]
- if f.recv != NO || f.fallible || f.par_n != 2 || !sm.ctx.mods[f.module].is_std: return false
- a = sm.fparams[f.par_s].ty; b = sm.fparams[f.par_s+1].ty
- t = f.ret; mod = f.module
- if f.name == "_write_all": return a == T_U64 && b == T_STR && t == T_BOOL && safety_util.std_short_name(sm.ctx, mod) == "io"
+ f=&sm.fns[fid]
+ if f.recv != NO || f.fallible || f.par_n != 2: return false
  if !(f.name in "index_of_byte","last_index_of_byte"): return false
- a == T_STR && b == T_U8 && sm.is_opt(t) && sm.unwrap_opt(t) == T_U64 && safety_util.std_short_name(sm.ctx, mod) == "str"
+ if sm.fparams[f.par_s].ty != T_STR || sm.fparams[f.par_s+1].ty != T_U8: return false
+ sm.is_opt(f.ret) && sm.unwrap_opt(f.ret) == T_U64 && safety_util.std_short_name(sm.ctx, f.module) == "str"
 
 may_keep_view(sc *safety_state.SCtx, fid, slot uint) bool uses alloc mem:
  if sc.sum.stores_into(fid, 0, slot) || sc.sum.stores_to_global(fid, slot) || sc.sum.closes_slot(fid, slot) || sc.sum.mutates_slot(fid, slot): return true
@@ -271,9 +300,11 @@ may_keep_view(sc *safety_state.SCtx, fid, slot uint) bool uses alloc mem:
  todo.push(fid)
  while i < todo.len:
   fi = todo[i]; i++
-  if _reads_string(sm, fi): continue
   f = &sm.fns[fi]
-  if f.has_trust || f.has_arena_trust || ((f.decl_eff | f.inf_eff) & EFF_MEM) != 0: return true
+  if f.has_arena_trust || ((f.decl_eff | f.inf_eff) & EFF_MEM) != 0: return true
+  if f.has_trust && !f.sole_write:
+   if _reads_string(sm,fi): continue
+   return true
   if fi >= fc.eff_head.len: continue
   edge = fc.eff_head[fi]
   while edge != NO:

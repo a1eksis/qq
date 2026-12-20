@@ -95,14 +95,18 @@ impl Checker<'_> {
     #[inline]
     pub(super) fn record_caller(&mut self, ctx: &FnCtx, callee: FnId) {
         if !ctx.report && let Some(caller) = ctx.fn_id {
-            let list = &mut self.callers[callee.0 as usize];
-            let id = caller.0;
-            if list.last().is_none_or(|&last| last < id) { list.push(id); }
-            else if list.last() != Some(&id) && let Err(i) = list.binary_search(&id) { list.insert(i, id); }
+            self.link_caller(caller, callee);
         }
     }
 
-    fn queue_callers(&mut self, fi: usize, pending: &mut std::collections::VecDeque<usize>) {
+    pub(super) fn link_caller(&mut self, caller: FnId, callee: FnId) {
+        let list = &mut self.callers[callee.0 as usize];
+        let id = caller.0;
+        if list.last().is_none_or(|&last| last < id) { list.push(id); }
+        else if list.last() != Some(&id) && let Err(i) = list.binary_search(&id) { list.insert(i, id); }
+    }
+
+    pub(super) fn queue_callers(&mut self, fi: usize, pending: &mut std::collections::VecDeque<usize>) {
         for &id in &self.callers[fi] {
             let caller = id as usize;
             if !self.dirty[caller] {
@@ -221,7 +225,7 @@ impl Checker<'_> {
         if !call.type_args.is_empty() {
             return Some(call.type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, call.span)).collect());
         }
-        let (sr, sp, se, ser, stb) = (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs.clone(), ctx.trust_blocks);
+        let (sr, sp, se, ser) = (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs.clone());
         let sec = ctx.fn_id.map(|f| self.eff_callees[f.0 as usize].len());
         (ctx.report, ctx.in_probe) = (false, true);
         let mut arg_tys = vec![self.types.error; call.args.len()];
@@ -240,12 +244,12 @@ impl Checker<'_> {
             for (i, a) in call.args.iter().enumerate() {
                 if !matches!(call.arena.get_expr(a.value).0, Expr::Lambda { .. }) { continue; }
                 let pidx = a.name.as_ref().and_then(|an| params.iter().position(|p| p.name == *an)).unwrap_or(i);
-                let hint = params.get(pidx).and_then(|p| self.resolve_fnptr_hint(ctx, &p.ty, preset, call.span));
+                let hint = params.get(pidx).and_then(|p| self.resolve_fnptr_hint((module, tparams), &p.ty, preset, call.span));
                 arg_tys[i] = self.check_expr(call.arena, ctx, a.value, hint);
                 pending |= self.contains_void(arg_tys[i]);
             }
         }
-        (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs, ctx.trust_blocks) = (sr, sp, se, ser, stb);
+        (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs) = (sr, sp, se, ser);
         if let (Some(f), Some(len)) = (ctx.fn_id, sec) { self.eff_callees[f.0 as usize].truncate(len); }
         if pending {
             if sr {

@@ -42,11 +42,33 @@ impl Checker<'_> {
 
     // Returning a field through a single temporary preserves the same address.
     pub(super) fn getter_result(&self, arena: &Arena, f: FnId) -> Option<ExprId> {
+        self.getter_part(arena, f, None)
+    }
+
+    fn getter_part(&self, arena: &Arena, f: FnId, slot: Option<usize>) -> Option<ExprId> {
         let (fid, _, req, ens, body) = self.fn_bodies.get(f.0 as usize)?;
         if *fid != f || !req.is_empty() || !ens.is_empty() || body.len() > 2 { return None; }
         let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = arena.get_stmt(*body.last()?).0 else { return None };
-        if body.len() == 1 { return Some(*ret); }
-        self.local_init(arena, body[0], *ret)
+        let ret = if let Some(i) = slot { Self::tuple_part(arena, *ret, i)? } else { *ret };
+        if body.len() == 1 { return Some(ret); }
+        self.local_init(arena, body[0], ret)
+    }
+
+    fn tuple_part(arena: &Arena, id: ExprId, i: usize) -> Option<ExprId> {
+        let Expr::StructLit { ty: Some(TypeExpr::Tuple(_)), fields } = arena.get_expr(id).0 else { return None };
+        let v = fields.get(i)?.value;
+        // An earlier call could rebind the selected parameter.
+        fields[..i].iter().all(|f| matches!(arena.get_expr(f.value).0, Expr::Ident(_) | Expr::Int(_) |
+            Expr::Char(_) | Expr::Bool(_) | Expr::Float(_) | Expr::Str(_) | Expr::None)).then_some(v)
+    }
+
+    pub(super) fn forwarded_arg(&self, arena: &Arena, id: ExprId, slot: Option<usize>) -> Option<ExprId> {
+        let Some(ExprRes::Fn(f)) = self.expr_res.get(&id) else { return Self::tuple_part(arena, id, slot?) };
+        let ret = self.getter_part(arena, *f, slot)?;
+        let ExprRes::Local(name) = self.expr_res.get(&ret)? else { return None };
+        let arg = self.actual(arena, id, *f, name)?;
+        let ty = if slot.is_some() { ret } else { id };
+        (self.expr_ty[arg.0 as usize] == self.expr_ty[ty.0 as usize]).then_some(arg)
     }
 
     pub(super) fn local_init(&self, arena: &Arena, first: StmtId, ret: ExprId) -> Option<ExprId> {
@@ -416,6 +438,18 @@ impl Checker<'_> {
 
     pub(super) fn pointer_roots(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
         for (owner, _, _) in self.pointer_values(arena, id, sum, sc, st, true) { out.insert(owner); }
+    }
+
+    // A fresh &local also carries the borrows inside the local. Require its
+    // original binding and exact address before selecting the whole owner.
+    pub(super) fn close_pointee(&self, sc: &mut SCtx, st: &State, v: VarId, ty: TyId) -> Option<(VarId, TyId)> {
+        if sc.in_trust || sc.defer_base != 0 { return None; }
+        let Ty::Ptr { inner, .. } = *self.types.get(ty) else { return None };
+        let owner = *sc.auto.pointees.get(&v)?;
+        if self.drops.implicit.owners[*sc.auto.ids.get(&owner)?].ty != inner
+            || !st.pointers.contains(&(v, ADDRESS, owner, None)) { return None; }
+        sc.auto.proof_uses += 1;
+        Some((owner, inner))
     }
 
     pub(super) fn close_paths(&self, st: &State, v: VarId, owner: VarId) -> FxSet<String> {

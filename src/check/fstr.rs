@@ -1,4 +1,4 @@
-use crate::ast::{Arena, Expr, ExprId, FPart};
+use crate::ast::{Arena, Expr, ExprId, FPart, Stmt, StmtId};
 use crate::span::Span;
 use crate::types::{Effects, FnId, StructId, Ty, TyId};
 
@@ -7,7 +7,7 @@ use super::collect::Checker;
 use super::fx::FnCtx;
 use super::safety_state::SCtx;
 use super::safety_sum::SafetySummaries;
-use super::ExprRes;
+use super::{Builtin, ExprRes, RuntimeFn};
 
 // Keep simple operands off the cleanup path, as in selfhost fstr._expr_may_mut.
 pub(super) fn may_exit(a: &Arena, id: ExprId) -> bool {
@@ -90,6 +90,14 @@ impl<'a> Checker<'a> {
         true
     }
 
+    // A synchronous builtin with no nested calls returns only a byte count.
+    pub(super) fn sync_write(&self, arena: &Arena, body: &[StmtId]) -> bool {
+        let [s] = body else { return false };
+        matches!(*arena.get_stmt(*s).0, Stmt::Expr(e)
+            if matches!(self.expr_res.get(&e), Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::WriteFd))))
+                && Self::simple_call(arena, e))
+    }
+
     pub(super) fn may_keep_view(&mut self, sum: &SafetySummaries, fid: FnId, slot: usize) -> bool {
         if sum.stores_into(fid, 0, slot) || sum.stores_to_global(fid, slot) || sum.closes_slot(fid, slot) || sum.mutates_slot(fid, slot) { return true; }
         // A raw helper can retain an address outside the typed store model.
@@ -100,17 +108,15 @@ impl<'a> Checker<'a> {
             let fi = todo[i];
             i += 1;
             let f = &self.fns[fi];
-            // Synchronous standard readers use raw pointers but never retain the string.
-            if f.recv.is_none() && f.recv_enum.is_none() && !f.fallible && f.params.len() == 2 {
-                let (a, b) = (f.params[0].1, f.params[1].1);
-                match (super::safety_util::std_short_name(self.mod_meta(), f.module), f.name.as_str()) {
-                    (Some("io"), "_write_all") if a == self.types.u64_ && b == self.types.str_ && f.ret == self.types.bool_ => continue,
-                    (Some("str"), "index_of_byte" | "last_index_of_byte") if a == self.types.str_ && b == self.types.u8_
-                        && self.types.unwrap_opt(f.ret) == Some(self.types.u64_) => continue,
-                    _ => {}
-                }
+            if f.has_arena_trust || (f.declared_effects.0 | f.inferred_effects.0) & Effects::MEM.0 != 0 { return true; }
+            if f.has_trust && !f.sole_write {
+                if f.recv.is_none() && f.recv_enum.is_none() && !f.fallible && f.params.len() == 2
+                    && matches!(f.name.as_str(), "index_of_byte" | "last_index_of_byte")
+                    && f.params[0].1 == self.types.str_ && f.params[1].1 == self.types.u8_
+                    && self.types.unwrap_opt(f.ret) == Some(self.types.u64_)
+                    && super::safety_util::std_short_name(self.mod_meta(), f.module) == Some("str") { continue; }
+                return true;
             }
-            if f.has_trust || f.has_arena_trust || (f.declared_effects.0 | f.inferred_effects.0) & Effects::MEM.0 != 0 { return true; }
             for &(j, _, _) in &self.eff_callees[fi] {
                 if todo.contains(&j) { continue; }
                 let g = &self.fns[j];

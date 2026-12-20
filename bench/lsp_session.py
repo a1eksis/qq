@@ -125,7 +125,7 @@ def check(c):
     assert "foo() uint" in c.hover(3, col)
     assert c.edit("Save", v=2) == errors
 
-    for v, (text, code, end) in enumerate((("main(): _=🙂", "E006", 12), ("main(): _=", "E010", 10)), 3):
+    for v, (text, code, end) in enumerate((("main(): _=🙂", "E006", 12), ("main(): _=", "E016", 10)), 3):
         diag = c.edit("Change", text, v, escaped=True)[0]
         assert diag["code"] == code and diag["range"] == span(0, 10, end), diag
         assert not c.fmt()
@@ -142,6 +142,18 @@ def check(c):
     assert c.hover(3, 9) is None and "foo() uint" in c.hover(3, 14)
     assert not c.edit("Save", clean, 6)
     assert "foo() uint" in c.hover(3, 4)
+    implicit = expr.removeprefix("import std/str\n") + '\n assert("1"==f"{foo():x}")'
+    assert not c.edit("Change", implicit, 7)
+    assert c.fmt() and "foo() uint" in c.hover(2, 14)
+    broken = implicit.replace("{foo()}", "{}")
+    assert c.edit("Change", broken, 8)[0]["code"] == "E018"
+    assert not c.fmt()
+    mixed = 'foo() uint: "bad"\nmain() uses alloc:\n use t=f"{true:x} {missing}"'
+    errors = c.edit("Change", mixed, 9)
+    assert [(d["code"], d["range"]["start"]["line"]) for d in errors] == [
+        ("E116", 0), ("E116", 2), ("E108", 2)
+    ], errors
+    assert not c.edit("Change", clean, 10)
     other = "file:///tmp/other/qq%20editor.qq"
     assert not c.edit("Open", clean.replace("foo", "bar"), -2, other)
     assert not c.edit("Close")

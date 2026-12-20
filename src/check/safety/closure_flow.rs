@@ -44,7 +44,7 @@ impl Checker<'_> {
             let cap_dir: Vec<_> = (0..cn).map(cap_bit).collect();
             let mut fl = FlowCtx {
                 rb, ra: ret_a, sm: st_m, sm_a: st_ma, sg: st_g, cl: cl_a, clp: cl_p, mp: mp_a, am: am_a, bm: backing,
-                is_ar, has_ar, fg: fg_map, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(),
+                is_ar, has_ar, fg: fg_map, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(),
                 cap_env, cap_dir, cap_glob: vec![false; cn], cap_write_b: vec![0; cn], cap_write_a: vec![0; cn],
                 addr_caps: 0, in_lambda: true, all_params: if cn >= 63 { u64::MAX } else { (1u64 << cn) - 1 },
                 mut_slots: u64::MAX, record_vec: 0, has_alloc: false, in_trust: false, in_arena_trust: false,

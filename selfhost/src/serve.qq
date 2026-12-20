@@ -88,11 +88,11 @@ VerifyPool.ensure(nfiles uint) uses alloc io mem sync:
   tids[k]=h; nthreads++
  if nthreads==0: _free_sync()
 
-VerifyPool.start(files *Vec<File>) bool uses alloc io mem sync:
+VerifyPool.start(files *Vec<File>,first uint=0) bool uses alloc io mem sync:
  if !tried && files.len>=32: ensure(files.len)
  if nthreads==0: return false
  mutex_lock(mu)
- self.files=files; ok=1; done=0; cursor=0; gen++
+ self.files=files; ok=1; done=0; cursor=first; gen++
  cond_broadcast(cv_go)
  mutex_unlock(mu)
  true
@@ -121,16 +121,17 @@ Watch._add_dir(d str) uses alloc:
 Watch.capture(ctx const *Ctx,files *Vec<str>,sp *pool.Pool) uses alloc mem io:
  clear()
  if ctx.files.len==0 || files.len==0: return
- for f in *files: req_files.push(pool.norm_path(&wp,f))
- project=load.discover_manifest(&wp,str.path_dir(files[0]))
+ win=source_path.windows(files)
+ for f in *files: req_files.push(source_path.input(&wp,f,win))
+ project=load.discover_manifest(&wp,source_path.directory(sp,files[0],win),win)
  if project.err.len>0: return
  if project.found && fs.path_kind(pkg_cache.join_raw(sp,project.root,"qq.lock"))!=fs.PK_MISSING: return
- for i..files.len: _add_dir(pool.norm_path(sp,str.path_dir(files[i])))
+ for i..files.len: _add_dir(source_path.directory(sp,files[i],win))
  if project.found { _add_dir(project.src_dir); _add_dir(project.root) }
  trusted=load.find_trusted_std_dir(&wp)
  sdir=if trusted.len>0: trusted else: load.find_std_dir(&wp,project)
  _add_dir(sdir)
- for i..ctx.files.len: _add_dir(str.path_dir(ctx.files[i].path))
+ for i..ctx.files.len: _add_dir(if win: source_path.directory(sp,ctx.files[i].path,true) else: str.path_dir(ctx.files[i].path))
  for mi..ctx.mods.len:
   m=ctx.mods[mi]
   for ii..m.imp_n:
@@ -152,12 +153,14 @@ Watch.capture(ctx const *Ctx,files *Vec<str>,sp *pool.Pool) uses alloc mem io:
   pkg_cache.free_str(raw)
  ready=true
 
-Watch.same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool) bool uses alloc mem io sync:
- if !ready || files.len!=req_files.len: return false
+// Compare all files even when the root changed. None requires a full reload.
+Watch.root_same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool) ?bool uses alloc mem io sync:
+ if !ready || files.len!=req_files.len: return none
+ win=source_path.windows(files)
  for i..files.len:
-  if files[i]!=req_files[i] && pool.norm_path(sp,files[i])!=req_files[i]: return false
- par=vp.start(&ctx.files)
- mf=load.discover_manifest(sp,str.path_dir(files[0]))
+  if files[i]!=req_files[i] && source_path.input(sp,files[i],win)!=req_files[i]: return none
+ par=vp.start(&ctx.files,1)
+ mf=load.discover_manifest(sp,source_path.directory(sp,files[0],win),win)
  ok=mf.err.len==0 && mf.root==project.root && mf.src_dir==project.src_dir
  if ok && mf.found && fs.path_kind(pkg_cache.join_raw(sp,mf.root,"qq.lock"))!=fs.PK_MISSING: ok=false
  if ok && load.find_trusted_std_dir(sp)!=trusted: ok=false
@@ -172,11 +175,15 @@ Watch.same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool) bool uses allo
    pkg_cache.free_str(raw)
    if !same { ok=false; break }
  scratch byte[_VERIFY_BYTES]
- if par: return vp.finish(ok,scratch[..])
- ok && _files_same(&ctx.files,scratch[..])
+ root_ok=ok && file_same(ctx.files[0].path,ctx.files[0].src,scratch[..])
+ if par:
+  if !vp.finish(ok,scratch[..]): return none
+ elif !ok || !_files_same(&ctx.files,scratch[..],1): return none
+ root_ok
 
-_files_same(loaded const *Vec<File>,scratch bytes) bool uses io:
- for f in *loaded:
+_files_same(loaded const *Vec<File>,scratch bytes,start uint=0) bool uses io:
+ for i in start..loaded.len:
+  f=loaded[i]
   if !file_same(f.path,f.src,scratch[..]): return false
  true
 
@@ -189,7 +196,7 @@ Session.close() uses alloc mem sync:
  watch.close(); drop_val(&std_index)
  plan.close()
  drop_val(&graph); flows.close()
- close_checked(&sm)
+ drop_val(&sm)
  check_out.close(); safety_out.close(); cost_out.close(); sig.close(); x_buf.close()
  x_map.close(); x_vals.close(); x_pool.close()
 
@@ -222,8 +229,9 @@ Session.same_roots(files *Vec<str>,sp *pool.Pool) bool uses alloc mem io:
  ctx=sm.ctx
  if files.len>ctx.files.len: return false
  scratch byte[_VERIFY_BYTES]
+ win=source_path.windows(files)
  for i..files.len:
-  path=pool.norm_path(sp,files[i])
+  path=source_path.input(sp,files[i],win)
   if path!=ctx.files[i].path || !file_same(path,ctx.files[i].src,scratch[..]): return false
  true
 
@@ -231,13 +239,18 @@ Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io
  ctx=sm.ctx
  // A failed dependency can still leave every requested root complete.
  if roots && (valid || files.len<=plan.edges.len) && same_roots(files,sp): return true
- if !roots && valid && plan.edges.len>0 && plan.edges.len==ctx.files.len && watch.same(ctx,files,sp,&vpool): return true
+ edited=false
+ if !roots && valid && plan.edges.len>0 && plan.edges.len==ctx.files.len:
+  if same=watch.root_same(ctx,files,sp,&vpool):
+   if same: return true
+   edited=true
  if typed:
   graph.clear(); flows.clear()
   ctx.original_calls.clear()
   _clear_checker(&sm)
   plan.rewind(ctx,plan.edges.len)
   typed=false
+ if edited && plan.reparse(ctx) { _clear_caches(); return true }
  watch.clear()
  if roots || plan.edges.len==0: plan.rewind(ctx,0)
  elif !valid: plan.rewind(ctx,plan.edges.len)
@@ -362,16 +375,6 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
  if op in "c","safety","cost":
   out.push(check(op,files))
   return true
- elif op=="impact":
-  _begin_typed()
-  if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out,false)
-  else:
-   out.push("{\"ok\":true,\"out\":")
-   err=graph.report(&sm,name,count,true,tests,out)
-   if err.len>0 { out.clear(); query_error_json(name,err,out) }
-   else: out.push("}\n")
-  _swap_defaults(ctx,true)
-  return false
  elif op=="s":
   if sig.len==0:
    use s=str.buf_new()
@@ -382,12 +385,22 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
   return true
  xk_s=""
  if op=="x": xk_s=pool.join3(sp,name,":",pool.fmt_u(sp,cap))
+ elif op=="impact": xk_s=pool.join3(sp,if tests: "impact tests " else: "impact ",name,if count: " --count" else: "")
  elif count: xk_s=pool.join3(sp,"refs ",name," --count")
  else: xk_s=pool.join3(sp,op," ",name)
  if idx=x_map.get(xk_s):
   out.push(x_vals[idx])
   return true
- if op=="ownership":
+ if op=="impact":
+  _begin_typed()
+  if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out,false)
+  else:
+   out.push("{\"ok\":true,\"out\":")
+   err=graph.report(&sm,name,count,true,tests,out)
+   if err.len>0 { out.clear(); query_error_json(name,err,out) }
+   else: out.push("}\n")
+  _swap_defaults(ctx,true)
+ elif op=="ownership":
   if !typed { _begin_typed(); _swap_defaults(ctx,true) }
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out,false)
   else:

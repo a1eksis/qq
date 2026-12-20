@@ -15,6 +15,9 @@ Modes:
   --verify-windows --dir <dir>
       Executes win-x64 PE32+ binaries on real Windows (x64 or ARM64 via Prism).
 
+  --verify-windows-package <bundle>
+      Builds and links DLL and static C11 consumers with an extracted Windows x64 SDK.
+
   --verify-linux --arch x64|arm64 --dir <dir>
       Executes linux-x64 / linux-a64 ELF64 binaries on real Linux.
 
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import math
 import os
 import shutil
@@ -476,22 +480,81 @@ def _verify_windows_dll(bin_dir: Path) -> int:
         print(probe.stdout, end="")
 
         if lib_path.is_file():
-            c_src = tmp / "consumer.c"
-            c_bin = tmp / "consumer.exe"
-            c_src.write_text(DYLIB_MATH_C_CONSUMER.replace("libdylib_math.h", "dylib_math.h"), encoding="utf-8")
-            cr = _run(
-                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{tmp}", str(c_src), str(lib_path), "-o", str(c_bin)],
-                cwd=tmp,
-                timeout=60.0,
-            )
-            if cr.returncode != 0:
-                print(f"FAIL win-dll C11 consumer compile:\n{cr.stdout}\n{cr.stderr}", file=sys.stderr)
+            return _windows_consumer(cc, lib_path)
+    return 0
+
+
+def _windows_consumer(cc: str, lib: Path, env: dict[str, str] | None = None) -> int:
+    tmp = lib.parent
+    src, exe = tmp / "consumer.c", tmp / "consumer.exe"
+    src.write_text(DYLIB_MATH_C_CONSUMER.replace("libdylib_math.h", lib.with_suffix(".h").name), encoding="utf-8")
+    build = _run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes",
+                  f"-I{tmp}", str(src), str(lib), "-o", str(exe)], cwd=tmp, env=env)
+    if build.returncode:
+        print(f"FAIL C11 link with {lib}:\n{build.stdout}\n{build.stderr}", file=sys.stderr)
+        return 1
+    run = _run([str(exe)], cwd=tmp, env=env, timeout=30.0)
+    if run.returncode or "DYLIB_MATH_C_OK" not in run.stdout:
+        print(f"FAIL C11 consumer of {lib}: rc={run.returncode}\n{run.stdout}\n{run.stderr}", file=sys.stderr)
+        return 1
+    print(f"  PASS  C11 consumer of {lib}: DYLIB_MATH_C_OK")
+    return 0
+
+
+def cmd_verify_windows_package(bundle: Path) -> int:
+    if os.name != "nt" or os.environ.get("OS") != "Windows_NT":
+        print("error: --verify-windows-package requires Windows with OS=Windows_NT", file=sys.stderr)
+        return 2
+    bundle = bundle.resolve()
+    qq = bundle / "bin" / "qq.exe"
+    fixture = ROOT / "examples" / "dylib_math.qq"
+    for path in (qq, bundle / "std" / "math.qq", fixture):
+        if not path.is_file():
+            print(f"error: missing {path}", file=sys.stderr)
+            return 2
+    cc = shutil.which("clang.exe")
+    if not cc:
+        print("error: Windows package C11 checks require clang.exe on PATH", file=sys.stderr)
+        return 2
+
+    # The checkout supplies only the fixture. Resolve std/math from the installed SDK.
+    with tempfile.TemporaryDirectory(prefix="qq Windows SDK ") as td:
+        tmp = Path(td).resolve()
+        env = os.environ.copy()
+        env.pop("QQ_STD", None)
+        env.pop("TMPDIR", None)
+        env.update(QQ_CACHE=str(tmp / "cache"), TEMP=str(tmp), TMP=str(tmp))
+        src = tmp / "src" / fixture.name
+        src.parent.mkdir()
+        shutil.copyfile(fixture, src)
+        # Resolve a sibling outside cwd, but keep the exact mixed-separator argument in JSON.
+        src.with_name("client.qq").write_text("import dylib_math\nmain(): _ = dylib_math.bbox_area(dylib_math.BBox{})\n")
+        entry = str(tmp) + r"/./src\client.qq"
+        result = _run([str(qq), "cost", "--json", entry], cwd=tmp, env=env)
+        rows = [] if result.returncode else json.loads(result.stdout)["functions"]
+        if [(r["file"], r["name"]) for r in rows] != [(entry, "client.main")]:
+            print(f"FAIL installed qq cost {entry}:\n{result.stdout}\n{result.stderr}", file=sys.stderr)
+            return 1
+        # Isolate import and static libraries so neither link can use the other output.
+        for target, suffix in (("dll", ".dll"), ("staticlib", ".lib")):
+            work = tmp / target
+            work.mkdir()
+            out = work / ("dylib_math" + suffix)
+            result = _run([str(qq), "build", "-t", target, "--release", "--emit-header",
+                           str(src), "-o", str(out)], cwd=work, env=env)
+            if result.returncode:
+                print(f"FAIL installed qq build -t {target}:\n{result.stdout}\n{result.stderr}", file=sys.stderr)
                 return 1
-            rr = _run([str(c_bin)], cwd=tmp, timeout=30.0)
-            if rr.returncode != 0 or "DYLIB_MATH_C_OK" not in rr.stdout:
-                print(f"FAIL win-dll C11 consumer run: rc={rr.returncode}\n{rr.stdout}\n{rr.stderr}", file=sys.stderr)
+            lib = out.with_suffix(".lib")
+            required = [lib, out.with_suffix(".h")]
+            if target == "dll":
+                required.extend([out, out.with_suffix(".def")])
+            for path in required:
+                if not path.is_file() or not path.stat().st_size:
+                    print(f"FAIL installed qq: missing or empty {path}", file=sys.stderr)
+                    return 1
+            if _windows_consumer(cc, lib, env):
                 return 1
-            print("  PASS  win-dll C11 consumer (-std=c11 -Wall -Wextra -Werror): DYLIB_MATH_C_OK")
     return 0
 
 
@@ -640,6 +703,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--build", action="store_true", help="Cross-compile win-x64, linux-x64, and linux-a64 binaries")
     mode.add_argument("--verify-windows", action="store_true", help="Execute & verify win-x64 PE32+ binaries on Windows")
+    mode.add_argument("--verify-windows-package", type=Path, metavar="BUNDLE",
+                      help="Build Windows DLL and static libraries with BUNDLE/bin/qq.exe and run C11 consumers")
     mode.add_argument("--check-dll-ctypes", type=Path, help=argparse.SUPPRESS)
     mode.add_argument("--verify-linux", action="store_true", help="Execute & verify linux ELF64 binaries on Linux")
     mode.add_argument("--verify-so", action="store_true", help="Build & verify -t so --emit-header with ctypes + C11")
@@ -662,6 +727,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.check_dll_ctypes is not None:
             _check_library_ctypes(args.check_dll_ctypes)
             return 0
+        if args.verify_windows_package is not None:
+            return cmd_verify_windows_package(args.verify_windows_package)
         if args.verify_windows:
             if not args.dir:
                 print("error: --verify-windows requires --dir <dir>", file=sys.stderr)

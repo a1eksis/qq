@@ -700,6 +700,13 @@ main() uses io:
 # =============================================================================
 
 TRAP_PROGRAMS: dict[str, tuple[str, int]] = {
+    "trap_global_try": (
+        r'''read() uint!bad: fail bad
+mut G=read()?
+main() int uses mem: G as int
+''',
+        0x11,
+    ),
     "trap_oob": (
         r'''id_u(x uint) uint: x
 main() uses io:

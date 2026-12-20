@@ -90,7 +90,7 @@ impl Lowerer<'_> {
         } else if let Some(res) = c.expr_res.get(&id) && let Some(val) = self.lower_expr_res(res, e, ty) {
             (val, None)
         } else if let Expr::Catch { inner, arms, propagate } = e {
-            self.lower_catch(*inner, arms, *propagate, ty, catch_err, discard)
+            self.lower_catch(*inner, arms, *propagate, ty, catch_err || discard, discard)
         } else if let Expr::Try(inner) = e {
             let opt_try = matches!(c.expr_res.get(&id), Some(ExprRes::OptTry));
             let (v, err) = self.lower_expr_inner(*inner, true, discard && !opt_try);
@@ -428,7 +428,7 @@ impl Lowerer<'_> {
         if self.terminated { return (Val::Void, None); }
         let Some(el) = err_opt else { return (iv, None) };
         let (res_var, dest) = self.alloc_expr_dest(ty, discard);
-        let has_wild = arms.iter().any(|a| a.tag.is_none());
+        let has_wild = arms.iter().any(|a| a.tags.is_empty());
         let out_err = (!has_wild && !propagate && catch_err).then(|| {
             let z = self.const_u64(0);
             self.copy_local(z)
@@ -443,18 +443,18 @@ impl Lowerer<'_> {
         for arm in arms {
             self.switch_to(cur_err);
             let (arm_bb, next_bb) = (self.new_block(), self.new_block());
-            if let Some(tag) = &arm.tag {
+            let mut hit = None;
+            for tag in &arm.tags {
                 let tc = self.const_u64(u64::from(hash_err_tag(tag)));
                 let eq = self.bin(MBinOp::Eq, el, tc);
-                self.branch(eq, arm_bb, next_bb);
-            } else {
-                self.jump(arm_bb);
+                hit = Some(hit.map_or(eq, |prev| self.bin(MBinOp::Or, prev, eq)));
             }
+            if let Some(cond) = hit { self.branch(cond, arm_bb, next_bb); } else { self.jump(arm_bb); }
             self.switch_to(arm_bb);
             self.lower_tail(&arm.body, dest);
             self.jump(join_bb);
             cur_err = next_bb;
-            if arm.tag.is_none() { break; }
+            if arm.tags.is_empty() { break; }
         }
         self.switch_to(cur_err);
         if has_wild {

@@ -1,4 +1,4 @@
-use crate::ast::{BinOp, CallArg, CatchArm, Expr, ExprId, LambdaParam, LitField, Stmt, StmtId, TypeExpr, UnOp};
+use crate::ast::{BinOp, CallArg, Expr, ExprId, LambdaParam, LitField, Stmt, TypeExpr, UnOp};
 use crate::lexer::TokKind;
 use crate::span::Span;
 use crate::types::is_scalar_type_name;
@@ -6,15 +6,18 @@ use crate::types::is_scalar_type_name;
 use super::{Parser, is_upper_ident};
 
 impl Parser<'_> {
-    fn with_brace<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn with_brace<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let pb = self.in_brace; self.in_brace = true; let r = f(self); self.in_brace = pb; r
     }
 
     pub(super) fn with_delim<T>(&mut self, in_call_arg: bool, stop_at_as: bool, f: impl FnOnce(&mut Self) -> T) -> T {
         let (pi, pv) = (self.in_inline_if(), self.val_end());
+        // The next !tag belongs to the enclosing arm only outside this delimiter.
+        let outer = std::mem::take(&mut self.no_inline_catch);
         self.set_in_inline_if(false); self.set_val_end(0);
         let r = self.with_flags(in_call_arg, stop_at_as, f);
         self.set_in_inline_if(pi); self.set_val_end(pv);
+        self.no_inline_catch = outer;
         r
     }
 
@@ -32,43 +35,6 @@ impl Parser<'_> {
         if self.eat(&TokKind::Catch) { let arms = self.parse_catch_arms(); let propagate = self.eat(&TokKind::Question); let start = self.arena.get_expr(lhs).1; lhs = self.expr(Expr::Catch { inner: lhs, arms, propagate }, start); }
         self.depth -= 1;
         lhs
-    }
-
-    fn parse_catch_block(&mut self) -> Vec<StmtId> {
-        if self.at(&TokKind::Colon) && self.peek(1).kind == TokKind::LBrace { self.bump(); }
-        self.parse_block()
-    }
-
-    fn parse_catch_arms(&mut self) -> Vec<CatchArm> {
-        if self.eat(&TokKind::LBrace) {
-            let (mut arms, pi) = (Vec::new(), self.in_inline_if());
-            self.set_in_inline_if(false);
-            while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
-                self.skip_nl_and_docs();
-                if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) { break; }
-                let before = self.pos;
-                let tag = match &self.cur().kind {
-                    TokKind::Ident(s) => { let s = s.clone(); self.bump(); (s != "_").then_some(s) }
-                    _ => None,
-                };
-                let body = self.with_brace(Self::parse_catch_block);
-                arms.push(CatchArm { tag, body });
-                self.eat(&TokKind::Semi); self.eat(&TokKind::Comma);
-                if self.pos == before { self.bump(); }
-            }
-            self.set_in_inline_if(pi);
-            self.expect(&TokKind::RBrace, "`}`");
-            return arms;
-        }
-        let tag = if self.at_ident() && self.peek(1).kind == TokKind::Colon {
-            let (s, _) = self.expect_ident("tag"); self.bump(); (s != "_").then_some(s)
-        } else { None };
-        let pv = self.val_end(); self.set_val_end(0);
-        let body = self.with_flags(false, false, |p| {
-            if p.at(&TokKind::LBrace) { p.with_brace(Self::parse_block) } else { vec![p.parse_stmt()] }
-        });
-        self.set_val_end(pv);
-        vec![CatchArm { tag, body }]
     }
 
     fn peek_binop(&self) -> Option<BinOp> {
@@ -127,7 +93,9 @@ impl Parser<'_> {
 
     fn parse_in_list(&mut self, val: ExprId) -> ExprId {
         let items = if self.eat(&TokKind::LParen) {
+            let outer = std::mem::take(&mut self.no_inline_catch);
             let v = self.with_flags(false, false, |p| p.parse_csv(&TokKind::RParen, |p| Some(p.parse_bin(4))));
+            self.no_inline_catch = outer;
             self.expect(&TokKind::RParen, "`)`");
             v
         } else {
@@ -174,7 +142,9 @@ impl Parser<'_> {
             if is_scalar_ptr_cast {
                 let ty = self.parse_type();
                 self.expect(&TokKind::LParen, "`(`");
+                let outer = std::mem::take(&mut self.no_inline_catch);
                 let inner = self.with_flags(false, false, Self::parse_expr);
+                self.no_inline_catch = outer;
                 self.expect(&TokKind::RParen, "`)`");
                 let ptr_ty = TypeExpr::Ptr { is_const: false, inner: Box::new(ty) };
                 let cast = self.expr(Expr::Cast { ty: ptr_ty, inner }, start);
@@ -205,7 +175,7 @@ impl Parser<'_> {
                 self.parse_index_or_slice(expr, start)
             } else if self.eat(&TokKind::Question) {
                 self.expr(Expr::Try(expr), start)
-            } else if !self.no_inline_catch && self.at_inline_catch() {
+            } else if self.at_inline_catch(0) {
                 self.parse_inline_catch(expr, start)
             } else {
                 break;
@@ -302,25 +272,6 @@ impl Parser<'_> {
         });
         self.expect(&TokKind::RBrack, "`]`");
         self.expr(kind, start)
-    }
-
-    fn at_inline_catch(&self) -> bool {
-        self.at(&TokKind::Bang)
-            && matches!(self.peek(1).kind, TokKind::Ident(_))
-            && matches!(self.peek(2).kind, TokKind::Colon | TokKind::LBrace)
-    }
-
-    fn parse_inline_catch(&mut self, inner: ExprId, start: Span) -> ExprId {
-        let mut arms = Vec::new();
-        while self.at_inline_catch() {
-            self.bump();
-            let (tag, _) = self.expect_ident("error tag");
-            let prev = std::mem::replace(&mut self.no_inline_catch, true);
-            let body = self.parse_catch_block();
-            self.no_inline_catch = prev;
-            arms.push(CatchArm { tag: (tag != "_").then_some(tag), body });
-        }
-        self.expr(Expr::Catch { inner, arms, propagate: true }, start)
     }
 
     fn parse_named_list(&mut self, close: &TokKind, mut shorthand: bool) -> Vec<(Option<String>, ExprId)> {

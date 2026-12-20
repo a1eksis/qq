@@ -226,6 +226,15 @@ _publish(tp,dst str,exec_bit bool)!io uses io:
  if !is_file(tp)||(exec_bit&&chmod_exec(tp)!=0)||!_can_replace(dst)||sys_rename(tp,dst)!=0:
   _=remove_file(tp); fail io
 
+// Keep the separator so a staging file stays on the destination drive or share.
+_sibling_prefix(p str,win bool) str:
+ i=p.len
+ while i>0:
+  if p[i-1]=='/'||(win&&p[i-1]=='\\'): return p[..i]
+  i--
+ if win&&p.len>=2&&p[1]==':': return p[..2]
+ ""
+
 /// Copies a regular file atomically via an `O_EXCL` sibling, refusing symlinks.
 copy_file(src str,dst str)!io uses io: copy_file_ex(src,dst,false)?
 /// When requested, set mode 0755 on the copy before publishing it.
@@ -233,8 +242,8 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  if !_ok_path(src)||!_ok_path(dst)||dst[dst.len-1]=='/': fail io
  if sys_path_kind(src)!=PK_FILE||!_can_replace(dst): fail io
  if src==dst { if exec_bit { chmod_exec(dst)==0 else io }; return }
- dir=str.path_dir(dst)
- if dir.len>4032: fail io
+ dir=_sibling_prefix(dst,os.env_or("OS","")=="Windows_NT")
+ if dir.len>4033||dir.len==dst.len: fail io
  sf=_open_mode(src,0,0) !open: fail io
  tbuf byte[4096]
  pid=sys_getpid()
@@ -246,7 +255,6 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
   rand.fill_random(rnd[..]) !rand: fail io
   for i..dir.len: tbuf[i]=dir[i]
   pos=dir.len
-  if dir.len>0&&dir[dir.len-1]!='/' { tbuf[pos]='/'; pos++ }
   for i..6 { tbuf[pos]=pfx[i]; pos++ }
   k=8
   while k>0 { k--; tbuf[pos]=_hex_n(pid>>(k*4)); pos++ }
@@ -285,9 +293,11 @@ write_atomic(path,data str)!open|write|io uses io alloc: write_atomic_ex(path,da
 /// Create with `mode` subject to umask, optionally setting 0755 before publishing.
 write_atomic_ex(path,data str,mode uint,exec_bit bool)!open|write|io uses io alloc:
  if !_ok_path(path)||path[path.len-1]=='/'||!_can_replace(path): fail io
+ dir=_sibling_prefix(path,os.env_or("OS","")=="Windows_NT")
+ if dir.len==path.len: fail io
  tb=str.buf_new()
  for _..16:
-  tb.clear(); _push_join(&tb,str.path_dir(path),".qq.tmp.")
+  tb.clear(); tb.push(dir); tb.push(".qq.tmp.")
   _push_rand_hex(&tb,16)?
   tp=tb.as_str()
   fd=open_fd(tp,4,mode)
@@ -458,3 +468,11 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  assert(vb.len==2)
  p0=&vb[0]; p1=&vb[1]
  assert((*p0).as_str()=="ok"&&(*p1).as_str()=="hi")
+
+test "atomic writes stage beside the destination":
+ assert(_sibling_prefix("name\\part",false)=="")
+ assert(_sibling_prefix("/a/b",false)=="/a/")
+ assert(_sibling_prefix("D:\\a b\\x",true)=="D:\\a b\\")
+ assert(_sibling_prefix("D:/a\\b/c",true)=="D:/a\\b/")
+ assert(_sibling_prefix("D:x",true)=="D:")
+ assert(_sibling_prefix("\\\\server\\share\\x",true)=="\\\\server\\share\\")

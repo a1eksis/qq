@@ -145,3 +145,19 @@ fn closed_stdout_preserves_status_and_stderr() {
     assert_eq!(program.status.code(), Some(7));
     assert_eq!(program.stderr, b"err\n");
 }
+
+#[test]
+fn interpreter_preserves_explicit_exit_status() {
+    let dir = TempDir::new("interp_exit");
+    for (source, status) in [
+        ("main(): _=77\n", 0),
+        ("main() uses io: exit(7)\n", 7),
+        ("stop() uses io: exit(271)\nmain() uses io: stop()\n", 15),
+        ("stop() uses io: exit(0)\nmain() int uses io { stop(); 42 }\n", 0),
+    ] {
+        dir.write("main.qq", source);
+        let result = Command::new(env!("CARGO_BIN_EXE_qqc")).current_dir(&dir.0)
+            .args(["run", "-t", "interp", "main.qq"]).output().unwrap();
+        assert_eq!(result.status.code(), Some(status), "{source}: {result:?}");
+    }
+}

@@ -1,4 +1,5 @@
 mod assignment;
+mod catch;
 mod decl;
 mod expr;
 mod fstr;
@@ -48,10 +49,12 @@ pub(super) const ITEMS_OPTS: FrameOpts = FrameOpts::new(BlockMode::MultiInline, 
 pub(super) const MATCH_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline, true, true, true, false, false);
 
 pub struct Parser<'a> {
+    pub(super) format_tail: Option<(&'a str, usize)>,
     pub(super) tokens: &'a [Token],
     pub(super) pos: usize,
     pub(super) prev_span: Span,
     pub(super) no_inline_catch: bool,
+    pub(super) in_inline_arm: bool,
     pub(super) stop_at_as: bool,
     pub(super) in_call_arg: bool,
     pub(super) in_brace: bool,
@@ -61,13 +64,12 @@ pub struct Parser<'a> {
     pub arena: &'a mut Arena,
     pub diags: &'a mut DiagBag,
 }
-
 pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Arena, diags: &mut DiagBag) -> Module {
     let first_diag = diags.items.len();
     let init = tokens.first().map_or(0, |t| t.span.start as usize);
     let mut p = Parser {
-        tokens, pos: 0, prev_span: Span::new(file, init, init),
-        no_inline_catch: false, stop_at_as: false, in_call_arg: false, in_brace: false,
+        format_tail: None, tokens, pos: 0, prev_span: Span::new(file, init, init),
+        no_inline_catch: false, in_inline_arm: false, stop_at_as: false, in_call_arg: false, in_brace: false,
         pending_gt: false, type_arg_depth: 0, depth: 0, arena, diags,
     };
     let (mut imports, mut decls) = (Vec::new(), Vec::new());
@@ -231,14 +233,13 @@ impl Parser<'_> {
             match self.peek(i).kind { TokKind::Eof => return false, TokKind::LBrace => depth += 1, TokKind::RBrace => depth -= 1, _ => {} }
             i += 1;
         }
-        let next = self.peek(i);
-        match next.kind {
+        match self.peek(i).kind {
             TokKind::Else => self.peek(i + 1).kind != TokKind::Colon && !(self.in_inline_if() && self.peek(i + 1).kind == TokKind::LBrace),
             TokKind::AndAnd | TokKind::OrOr | TokKind::EqEq | TokKind::BangEq | TokKind::Lt | TokKind::LtEq | TokKind::Gt | TokKind::GtEq
             | TokKind::Plus | TokKind::Minus | TokKind::Star | TokKind::Slash | TokKind::Pct | TokKind::Amp | TokKind::Pipe | TokKind::Caret
             | TokKind::Shl | TokKind::Shr | TokKind::QDot | TokKind::QLBrack | TokKind::QQ | TokKind::Question | TokKind::As | TokKind::In | TokKind::Catch => true,
-            TokKind::Dot | TokKind::LBrack | TokKind::LParen => !next.ws_before,
-            TokKind::Bang => !self.no_inline_catch && matches!(self.peek(i + 1).kind, TokKind::Ident(_)) && matches!(self.peek(i + 2).kind, TokKind::Colon | TokKind::LBrace),
+            TokKind::Dot | TokKind::LBrack | TokKind::LParen => !self.peek(i).ws_before,
+            TokKind::Bang => self.at_inline_catch(i),
             _ => false,
         }
     }
@@ -284,21 +285,20 @@ impl Parser<'_> {
     }
 
     /// Parses a `{ ... }`, `:\n<Indent> ... <Dedent>`, or `: inline` block with progress guards.
-    pub(super) fn parse_framed<T>(
-        &mut self,
-        opts: FrameOpts,
+    pub(super) fn parse_framed<T>(&mut self, opts: FrameOpts,
         mut parse_item: impl FnMut(&mut Self) -> Option<T>,
     ) -> Vec<T> {
         let (mut items, prev_brace, prev_iif, prev_ve) = (Vec::new(), self.in_brace, self.in_inline_if(), self.val_end());
+        let prev_catch = self.no_inline_catch;
         if self.eat(&TokKind::LBrace) {
-            self.in_brace = true; self.set_in_inline_if(false); self.set_val_end(u8::from(opts.val_block));
+            self.in_brace = true; self.no_inline_catch = false; self.set_in_inline_if(false); self.set_val_end(u8::from(opts.val_block));
             while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
                 self.skip_nl_and_docs();
                 if opts.allow_comma && self.eat(&TokKind::Comma) { continue; }
                 if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) { break; }
                 self.push_framed_item(opts, &mut items, &mut parse_item, false);
             }
-            self.in_brace = prev_brace; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
+            self.in_brace = prev_brace; self.no_inline_catch = prev_catch; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
             self.expect(&TokKind::RBrace, "`}`");
             return items;
         }
@@ -307,7 +307,7 @@ impl Parser<'_> {
             return items;
         }
         if self.eat(&TokKind::Newline) {
-            self.in_brace = false; self.set_in_inline_if(false); self.set_val_end(if opts.val_block { 2 } else { 0 });
+            self.in_brace = false; self.no_inline_catch = false; self.set_in_inline_if(false); self.set_val_end(if opts.val_block { 2 } else { 0 });
             if self.eat(&TokKind::Indent) {
                 while !matches!(self.cur().kind, TokKind::Dedent | TokKind::Eof) {
                     self.skip_nl_and_docs();
@@ -324,7 +324,7 @@ impl Parser<'_> {
             } else if opts.require_indent {
                 self.diags.error("E016", self.cur().span, "expected indented block");
             }
-            self.in_brace = prev_brace; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
+            self.in_brace = prev_brace; self.no_inline_catch = prev_catch; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
             return items;
         }
         if opts.mode == BlockMode::SingleInline {

@@ -20,7 +20,9 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
  if id == NO: return false
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
  if k <= EK_NONE: return false
- if drop_live.dest_discards(dest) && sc.sum.is_owning_expr(sm, id) && (drop_live.produces_owner(sm, id) || (dest == drop_live.DEST_DISC && safety_util.is_local_expr(sm, id))): drop_live.note_temp(sc, id, sc.in_trust, true)
+ if drop_live.dest_discards(dest) && sc.sum.is_owning_expr(sm, id) && (drop_live.produces_owner(sm, id) || (dest == drop_live.DEST_DISC && safety_util.is_local_expr(sm, id))):
+  safety_pointee.check_temp(sc,st,id)
+  drop_live.note_temp(sc,id,sc.in_trust,true)
  if !sc.skip_send && sm.einfo[id].rk == RK_FNVAL: lambda.check_par_call_send(sc, sm.einfo[id].r1, ex.file, ex.line, ex.col)
  ret_pos = dest == drop_live.DEST_RET; consume = drop_live.dest_takes(dest)
  if ret_pos && !(k in EK_IF, EK_MATCH, EK_TRUST): safety_index.check_const_ret(sc, id)
@@ -118,7 +120,9 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
   esc = safety_expr(sc, eb, st, nx)
   if !esc && ctx.exprs[eb].kind == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(t)): esc = true
  elif k == EK_UNARY: _=safety_expr(sc, eb, st, drop_live.DEST_READ)
- elif k == EK_TRY { esc = safety_expr(sc, ea, st, drop_live.dest_nested(dest)); drop_live.on_try_exit(sc, st) }
+ elif k == EK_TRY:
+  esc = safety_expr(sc, ea, st, drop_live.dest_nested(dest))
+  if drop_live.try_can_exit(sm, id, ea): drop_live.on_try_exit(sc, st)
  elif k == EK_DEREF:
   esc = safety_expr(sc, ea, st, drop_live.DEST_READ) && safety_projection.deref_escapes(sc, id, st)
   if consume && sc.sum.is_owning_expr(sm, id): safety.consume_place(sc, id, st)
@@ -166,14 +170,14 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
   for i..ec { if i == 0: _=safety_expr(sc, ctx.ids[eb], st, drop_live.DEST_READ) else: _=lazy_expr(sc, ctx.ids[eb + i], st, drop_live.DEST_READ) }
  elif k == EK_CATCH:
   ie = safety_expr(sc, ea, st, drop_live.dest_nested(dest))
-  bst = safety_defer.state_take_clone(sc, st); ae = false; has_w = false
+  bst = safety_defer.state_take_clone(sc, st); ae = false
   for i..ec:
-   ca = &ctx.carms[eb + i]; if ca.is_wild: has_w = true
+   ca = &ctx.carms[eb + i]
    cs_ = ca.b_s; cn_ = ca.b_n; ast_ = safety_defer.state_take_clone(sc, &bst)
    if safety.safety_block(sc, cs_, cn_, &ast_, dest, &dfe): ae = true
    if !ast_.diverged: _=state_union_chg(st, &ast_)
    safety_defer.state_put(sc, ast_)
-  if !has_w && ex.flag: drop_live.on_try_exit(sc, &bst)
+  if sm.einfo[id].r3 != 0: drop_live.on_try_exit(sc, &bst)
   safety_defer.state_put(sc, bst)
   if ret_pos && ie && !st.diverged && sc.esc_ret: _dangling(sc,id)
   return ie || ae
@@ -218,6 +222,31 @@ add_flat_own(sc *SCtx, st *State, vid, oidx uint) uses alloc:
 
 _unwrap_addr(ctx *Ctx, id uint) uint { ex = &ctx.exprs[id]; if ex.kind == EK_ADDROF: ex.a else: id }
 
+// Packing a pointer into a fresh record behaves like the literal. Share
+// one budget across the tree so recursive and repeated calls stay bounded.
+_packs_record(sc *SCtx,fid uint,budget *uint) bool:
+ sm=sc.sm; f=&sm.fns[fid]; ps=f.par_s; pn=f.par_n
+ if f.recv!=NO || f.fallible || !sc.sum.is_owning_ty(sm,f.ret): return false
+ for i..pn: if sc.sum.is_owning_ty(sm,sm.fparams[ps+i].ty): return false
+ v=safety_util.getter_result(sm,fid)
+ v!=NO && sm.ctx.exprs[v].kind==EK_STRUCT && _packed_value(sc,v,budget)
+
+_packed_value(sc *SCtx,id uint,budget *uint) bool:
+ if *budget==0: return false
+ *budget-=1
+ sm=sc.sm; ctx=sm.ctx; e=&ctx.exprs[id]; k=e.kind
+ if k<=EK_NONE: return true
+ if k==EK_IDENT: return sm.einfo[id].rk==RK_LOCAL
+ if k==EK_STRUCT:
+  first=e.b; n=e.c
+  for i..n: if !_packed_value(sc,ctx.lfields[first+i].val,budget): return false
+  return true
+ if k!=EK_CALL: return false
+ first=e.d; n=e.ival; ci=&sm.einfo[e.a]
+ if ci.rk!=RK_FN || !_packs_record(sc,ci.r1,budget): return false
+ for i..n: if !_packed_value(sc,ctx.cargs[first+i].val,budget): return false
+ true
+
 _inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
  if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0 && st.arena.len == 0: return
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival
@@ -229,6 +258,9 @@ _inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
    pty = sm.fparams[f_ps + pi].ty; pt = sm.tys[pty]
    is_p = pt.kind == K_PTR && !pt.flag
    ms = sc.sum.mutates_slot(fid, pi + 1)
+   if is_p && !ms && (sc.sum.ret_b[fid] & (1 << (pi+1)))!=0 && !sc.sum.closes_slot(fid,pi+1) && !sc.sum.arena_mutates_slot(fid,pi+1):
+    budget=64
+    if sc.idx_own.len==0 && sc.iter_own.len==0 && sc.match_own.len==0 && _packs_record(sc,fid,&budget): continue
    if is_p || (ms && safety_util.contains_mut_ptr0(sm, pty)):
     pl = _unwrap_addr(ctx, ctx.cargs[ed + ai].val)
     if !is_p: safety_pointer.mutate_wrapper(sc,st,pl,fid,pi,key,fi,ln,col)
@@ -338,7 +370,10 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
    if need_loop:
     for ai..eival:
      pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; ae = _ae_at(am, &aes, ai); at = sm.einfo[av].ty
-     if sc.sum.closes_slot(fid, pi + 1) && at != NO && !sc.sum.is_owning_ty(sm, at) && safety_util.contains_mut_ptr0(sm, at):
+     if sc.sum.closes_slot(fid,pi+1) && at!=NO && sc.sum.is_owning_ty(sm,at):
+      if (sc.sum.closes_ptr[fid] & (1 << (if pi>=63: 63 else: pi+1)))!=0:
+       safety_pointee.check_temp(sc,st,av,consumes=true)
+     elif sc.sum.closes_slot(fid,pi+1) && at!=NO && safety_util.contains_mut_ptr0(sm,at):
       amb = !sc.sum.must_closes_slot(fid, pi + 1)
       if amb { drop_live.check_ambig_close(sc, id, av, fi, ln, col, st); sc.dl.in_ambig = true }
       safety.close_target(sc, id, av, fi, ln, col, st, "close")

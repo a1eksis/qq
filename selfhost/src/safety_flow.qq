@@ -1,0 +1,109 @@
+/// Solve interprocedural summaries in call order, revisiting callers of changed functions.
+import ast.*; import safety_util.*; import tys.*; import safety_sum.*
+
+compute_summaries_cg(fc *chk.FnCtx, from uint) SafetySum uses alloc mem:
+ sm=fc.sm
+ ns = sm.structs.len; ne = sm.enums.len; nf = sm.fns.len
+ out = SafetySum{owning=vec.with_cap<byte>(ns + ne) is_ar=vec.zeros<byte>(ns) has_ar=vec.zeros<byte>(ns) mut_self=vec.zeros<byte>(nf) rebound=vec.zeros<uint>(nf) ret_b=vec.zeros<uint>(nf) ret_a=vec.zeros<uint>(nf) stores=safety_store.new(nf) stores_a=safety_store.new(nf) indirect=safety_store.new(sm.imethods.len+sm.tys.len) stores_global=vec.zeros<uint>(nf) closes_arg=vec.zeros<uint>(nf) must_closes_arg=vec.with_cap<uint>(nf) closes_ptr=vec.zeros<uint>(nf) mut_param=vec.zeros<uint>(nf) arena_mut=vec.zeros<uint>(nf) backing_mut=vec.zeros<uint>(nf) iface_cl=vec.zeros<uint>(sm.imethods.len) iface_sg=vec.zeros<uint>(sm.imethods.len) fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new() has_any_ar=false}
+ for fi..nf { rv = sm.fns[fi].recv; if rv != NO && sm.fns[fi].has_arena_trust && rv < ns { out.is_ar[rv] = 1; out.has_ar[rv] = 1; out.has_any_ar = true } }
+ for i..ns: out.owning.push(if drop_plan.explicit_close_recv(sm, i): 1 else: 0)
+ for i..ne: out.owning.push(if drop_plan.explicit_close_recv(sm, RECV_ENUM | i): 1 else: 0)
+ safety_flags.propagate(sm, &out.owning, &out.has_ar)
+ use ord = vec.with_cap<uint>(nf); use pos = vec.with_cap<uint>(nf)
+ call_graph.topo_order(nf, &fc.cg_head, &fc.cg_edges, &ord, &pos)
+ if !_flow_fp(fc, &out, from, &ord, &pos): fc.flow_failed=true
+ drop_live.compute_must_closes(sm, &out, &fc.cg_head, &fc.cg_edges, &ord, &pos)
+ safety_arena.compute_iface_summaries(sm, &out)
+ for fi..nf:
+  if (out.closes_ptr[fi]&1)!=0 && sm.fns[fi].name=="close": fc.indirect_close=true
+  if sm.fns[fi].recv!=NO && (out.mut_param[fi]&1)!=0:
+   out.mut_self[fi]=if safety_cursor.scalar(sm,&out,fi): SCALAR_WRITE else: 1
+ out
+
+_flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord, pos *Vec<uint>) bool uses alloc mem:
+ sm=fc.sm; cg_head=&fc.cg_head; cg_edges=&fc.cg_edges
+ nf = sm.fns.len; ns = sm.structs.len
+ use esc_ret = vec.with_cap<byte>(nf); use todo = vec.with_cap<byte>(nf); use ntodo = vec.zeros<byte>(nf); use uses_fp = vec.zeros<byte>(nf)
+ for fi..nf { todo.push(1); rt = sm.fns[fi].ret; esc_ret.push(if rt < sm.ty_flags.len && (sm.ty_flags[rt] & 1) != 0: 1 else: 0) }
+ use any_m = vec.zeros<uint>(nf)
+ fl = FlowCtx{=sm sum=out any_m=&any_m env_b=vec.with_cap<uint>(64) env_a=vec.with_cap<uint>(64) direct=vec.with_cap<uint>(64) read_stamp=vec.with_cap<uint>(64)}
+ fpc = safety_arena.init_fnptr_cache(sm)
+ if from>0 && !fc.flow_failed && sm.ifaces.len==0 && sm.ctx.errs==0: call_graph.limit_drop_order(sm,from,&fpc,cg_head,cg_edges,ord,pos)
+ conv_f = false; need_za = false; need_zd = false
+ _=safety_arena.update_fnptr_glob(sm, &fpc, out, false)
+ for _p..64:
+  ch = false; fp_sg_chg = false
+  if nf > 0 { trust { memzero(ntodo.ptr, nf) } }
+  for step..ord.len:
+   fi = ord[step]
+   if todo[fi] == 0: continue
+   hi = drop_plan.helper_idx(sm, fi)
+   if hi != NO:
+    cs = sm.drops.h_cs[hi]; cn = sm.drops.h_cn[hi]; rg = 0; ram = 0; rbm = 0; rp = 0
+    for j..cn { c = sm.drops.h_cp[cs + j]; rp |= out.closes_ptr[c] & 1; rg |= out.stores_global[c] & 1; ram |= out.arena_mut[c] & 1; rbm |= out.backing_mut[c] & 1 }
+    if rp != out.closes_ptr[fi] || rg != out.stores_global[fi] || out.closes_arg[fi] != 1 || out.mut_param[fi] != 1 || ram != out.arena_mut[fi] || rbm != out.backing_mut[fi]:
+     if rg != out.stores_global[fi] && fi < fpc.in_fp.len && fpc.in_fp[fi] != 0: fp_sg_chg = true
+     out.closes_ptr[fi] = rp; out.stores_global[fi] = rg; out.closes_arg[fi] = 1; out.mut_param[fi] = 1; out.arena_mut[fi] = ram; out.backing_mut[fi] = rbm
+     (*fl.any_m)[fi] = 1; ch = true
+     if fi < cg_head.len { ei = cg_head[fi]; while ei != NO { c = cg_edges[ei].caller; if c < nf { if pos[c] > step { todo[c] = 1 } else { ntodo[c] = 1 } }; ei = cg_edges[ei].next } }
+    continue
+   f = &sm.fns[fi]; nl = f.nlocals; f_recv = f.recv; f_pn = f.par_n; f_ps = f.par_s; f_bs = f.body_s; f_bn = f.body_n; f_eff = f.decl_eff | f.inf_eff; ic = if f_recv != NO && f_pn == 0 && f.name == "close": 1 else: 0
+   ap = if f_recv != NO: 1 else: 0; ms_ = ap
+   if (ap == 0 && f_pn == 0) || (f_bn == 0 && ic == 0): continue
+   safety_arena.zero_uvec(&fl.env_b, nl); safety_arena.zero_bvec(&fl.local_flags, nl); fl.pts_s.clear(); fl.pts_d.clear()
+   if need_za { safety_arena.zero_uvec(&fl.env_a, nl); need_za = false } else { safety_arena.grow_uvec(&fl.env_a, nl) }
+   if need_zd { safety_arena.zero_uvec(&fl.direct, nl); need_zd = false } else { safety_arena.grow_uvec(&fl.direct, nl) }
+   safety_arena.grow_uvec(&fl.read_stamp, nl)
+   has_d = f_recv != NO; fl.record_vec=0
+   for pi..f_pn:
+    if pi >= nl: break
+    pt = sm.fparams[f_ps + pi].ty; bit = 1 << safety_store.slot(pi); ptf = if pt < sm.ty_flags.len: sm.ty_flags[pt] else: 0
+    if (ptf & 1) != 0 { fl.env_b[pi] = bit; ap |= bit }
+    if (ptf & 2) != 0: ms_ |= bit
+    if (ptf & 130) != 0 { fl.direct[pi] = bit; ap |= bit; has_d = true }
+    if (ptf & 130)!=0 && safety_field.record_vector(sm,pt): fl.record_vec|=bit
+   if ap == 0: continue
+   if has_d: need_zd = true
+   fl.all_params = ap; fl.mut_slots = ms_; fl.has_alloc = f_recv != NO && (f_eff & EFF_ALLOC) != 0; fl.has_dir = has_d; fl.any_a = false
+   fl.in_arena_trust = false; fl.used_fp = false; fl.ret = 0; fl.ret_a = 0; fl.glob = 0; fl.close = ic; fl.close_p = 0; fl.ret_close = 0; fl.mut_p = ic; fl.loop_depth = 0; fl.max_chg_read = 0
+   fl.backing_m=0; fl.ar_m = if ic != 0 && f_recv < ns && fl.sum.has_ar[f_recv] != 0: 1 else: 0
+   for k..fl.store_n: fl.store[k] = 0
+   for k..fl.store_an: fl.store_a[k] = 0
+   fl.store_n = 0; fl.store_an = 0; fl.rebound = 0
+   _=stmts_flow(&fl, f_bs, f_bn, true)
+   if fc.indirect_close && drop_plan.fn_has_drops(sm,fi):
+    ls,nn=drop_plan.fn_locs(sm,fi)
+    for lid..nn:
+     ld=sm.drops.loc_drops[ls+lid]
+     if ld.kind!=drop_plan.DROP_NONE || ld.has_rep: cleanup_input(&fl,ld.cfid,fl.env_b[lid])
+   for k..fl.store_n { if (fl.mut_slots & (1 << k)) == 0: fl.store[k] = 0 }; for k..fl.store_an { if (fl.mut_slots & (1 << k)) == 0: fl.store_a[k] = 0 }
+   while fl.store_n > 0 && fl.store[fl.store_n - 1] == 0: fl.store_n--
+   while fl.store_an > 0 && fl.store_a[fl.store_an - 1] == 0: fl.store_an--
+   if fl.rebound!=0: out.rebound[fi]=fl.rebound
+   if fl.any_a: need_za = true
+   if fl.used_fp: uses_fp[fi] = 1
+   rm = if esc_ret[fi] != 0: fl.ret else: 0; ra = if esc_ret[fi] != 0: fl.ret_a else: 0
+   rg = fl.glob; rc = fl.close | fl.ret_close; rcp = fl.close_p; rmp = fl.mut_p; ram = fl.ar_m
+   sd = rm != out.ret_b[fi] || ra != out.ret_a[fi] || rg != out.stores_global[fi] || rc != out.closes_arg[fi] || rcp != out.closes_ptr[fi] || rmp != out.mut_param[fi] || ram != out.arena_mut[fi] || fl.backing_m!=out.backing_mut[fi]
+   if (fl.store_n!=0 || out.stores.has(fi)) && out.stores.update(fi,fl.store[..fl.store_n]): sd=true
+   if (fl.store_an!=0 || out.stores_a.has(fi)) && out.stores_a.update(fi,fl.store_a[..fl.store_an]): sd=true
+   if sd:
+    if rg != out.stores_global[fi] && fi < fpc.in_fp.len && fpc.in_fp[fi] != 0: fp_sg_chg = true
+    out.ret_b[fi] = rm; out.ret_a[fi] = ra; out.stores_global[fi] = rg; out.closes_arg[fi] = rc; out.closes_ptr[fi] = rcp; out.mut_param[fi] = rmp; out.arena_mut[fi] = ram; out.backing_mut[fi]=fl.backing_m
+    (*fl.any_m)[fi] = rm | ra | rg | rc | rmp | ram | fl.backing_m
+    ch = true
+    if fi < cg_head.len:
+     ei = cg_head[fi]
+     while ei != NO { c = cg_edges[ei].caller; if c < nf { if pos[c] > step { todo[c] = 1 } else { ntodo[c] = 1 } }; ei = cg_edges[ei].next }
+  if fp_sg_chg && safety_arena.update_fnptr_glob(sm, &fpc, out, false) { ch = true; for fi..nf { if uses_fp[fi] != 0 { ntodo[fi] = 1 } } }
+  if !ch { conv_f = true; break }
+  if nf > 0 { trust { memcpy(todo.ptr, ntodo.ptr as const *byte, nf) } }
+ drop_val(&fl)
+ if !conv_f:
+  top = ~0
+  for fi..nf:
+   out.ret_b[fi] = top; out.ret_a[fi] = 0; out.stores_global[fi] = top; out.closes_arg[fi] = top; out.closes_ptr[fi] = top; out.mut_param[fi] = top; out.arena_mut[fi] = top; out.backing_mut[fi]=top
+  out.stores.unknown()
+ else { safety_store.compute_closure_cap_flows(sm, out, &any_m); out.stores.merge_from(&out.stores_a) }
+ _=safety_arena.update_fnptr_glob(sm, &fpc, out, true)
+ drop_val(&fpc); conv_f

@@ -142,7 +142,7 @@ g():
     ),
     Case(
         "a5_pod_allowed_ok", "cap", "check", "pass",
-        "import std/time\nimport std/h2\nimport std/tls\nf() uint:\n d = time.Dur{ns=5}\n d.ns = 6\n s = h2.Setting{id=3 as half val=4 as word}\n e = tls.RawExt{id=1 as half off=0 len=0}\n d.ns + (s.id as uint) + (e.id as uint)\n",
+        "import std/time\nimport std/math3d\nimport std/h2\nimport std/tls\nf() uint:\n p = math3d.Vec3{1,2,3}\n p.x = 0\n m = math3d.Mat4{m=[0,1,0,0, -1,0,0,0, 0,0,1,0, 0,0,0,1]}\n m.m[12] = p.x\n d = time.Dur{ns=5}\n d.ns = 6\n s = h2.Setting{id=3 as half val=4 as word}\n e = tls.RawExt{id=1 as half off=0 len=0}\n d.ns + (s.id as uint) + (e.id as uint)\n",
         selfhost_strict=True,
     ),
     Case(
@@ -449,4 +449,52 @@ main():
  assert(hits==7 && x==7 && y==42)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    Case(
+        "catch_group_expression", "cap", "run", "pass",
+        """import std/str
+f(k uint) uint!a|b|c:
+ if k==1: fail a
+ if k==2: fail b
+ if k==3: fail c
+ 7
+struct Box: v uint
+pick(n uint, b bool=false, x ?Box=none) uint: if b: 2 else: n
+choose<T>(k uint,v,other T) T { _=f(k) !a|b: { return v } !_: return other; other }
+main() uses alloc panic:
+ for k,want in [7,11,11,12]:
+  x=(f(k) catch {a|b: 11}) catch {c: 12}
+  y=f(k) !b | a: 11 !b|c: 12
+  assert(x==want && y==want)
+ assert(choose<uint>(2,42,0)==42 && choose<bool>(1,true,false) && !choose<bool>(3,true,false))
+ assert(f"{f(2) !a|b|c:27:x}"=="1b")
+ lo=8; mask=3; end=14
+ xs byte[16]
+ assert(xs[f(1) catch lo|mask:end].len==3)
+ assert(f"{f(1) catch lo|mask:x}"=="b")
+ a=false; b=true
+ assert(pick(1 !a|b {3})==2)
+ assert(f"{lo+!a|mask:x}"=="b")
+ assert(f"{lo+(uint)!a|mask:x}"=="b")
+ assert(f"{f(1) !a|b|c:
+  lo+!a|mask:x}"=="b")
+ a=true
+ n=0
+ if !a|b: n++
+ if (f(2) !a|b|c: 0)==0: n++
+ assert(n==2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[
+        Case("catch_group_" + name, "cap", "check", "err:" + code,
+             "f() uint!a|b|c: fail b\ng() uint: f() " + arm + "\n", selfhost_strict=True)
+        for name, code, arm in (
+            ("leading_wild", "E010", "catch { _ | b: 7 }"),
+            ("trailing_wild", "E010", "!a|_: 7"),
+            ("partial", "E112", "catch { a|b: 7 }"),
+            ("wrong_type", "E116", "!a|b|c: false"),
+            ("no_value", "E116", "!a|b: { n=9 } !_: 7"),
+        )
+    ],
+    Case("catch_group_format_width", "cap", "check", "err:E116",
+         'import std/str\nf(n,y uint,x bool) uses alloc: _=f"{n + !x|y:0x}"\n', selfhost_strict=True),
 ]

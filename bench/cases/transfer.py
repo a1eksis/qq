@@ -126,3 +126,47 @@ f(flag bool) uses mem:
  match (if flag: a else: b) { A(x): record(x.n) }
 """),
 ]
+
+_SOURCE = """source(n uint)!one|two|three:
+ if n==1: fail one
+ if n==2: fail two
+ if n==3: fail three
+"""
+
+CASES += [
+    _run("catch_exhaustive", _SOURCE + """make(n uint) Leaf:
+ v=Leaf{n+1}
+ source(n) !one|two|three: {}
+ (source(n) catch {one|two|three: {}})?
+ v
+restore(v *Leaf,n uint) uses mem:
+ v.close()
+ (source(n) catch {_: {}})?
+ *v=Leaf{n+5}
+finish(v *Leaf,n uint)!one|two|three uses mem:
+ v.close()
+ source(n)?
+release(v *Leaf,n uint) uses mem:
+ source(n) !one|two: {} !three: {}
+ (source(n) catch {_: {}})?
+ finish(v,n) !_: {}
+main() uses mem:
+ for n..4:
+  v=make(n)
+  restore(&v,n)
+  release(&v,n)
+ assert(trace==15263748&&count==8)
+"""),
+    _check("catch_partial", _SOURCE + """release(v *Leaf,n uint)!three uses mem:
+ source(n) !one|two: {}
+ v.close()
+f(n uint)!three uses mem:
+ v=Leaf{1}
+ release(&v,n)?
+"""),
+    Case("transfer_catch_partial_effect", "temporal", "check", "err:E105", _TRACE + _SOURCE + """make(n uint) Leaf!three:
+ v=Leaf{n}
+ source(n) !one|two: {}
+ v
+""", selfhost_strict=True),
+]

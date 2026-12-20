@@ -410,7 +410,7 @@ impl Checker<'_> {
             Expr::StructLit { ty, fields } => Expr::StructLit { ty: ty.map(|t| self.rf_expand_te(&t, ec)), fields: fields.into_iter().map(|f| LitField { name: f.name, value: self.rf_expand_expr(arena, f.value, ec, lim) }).collect() },
             Expr::Trust { is_arena, body } => Expr::Trust { is_arena, body: self.rf_expand_stmts(arena, &body, ec, lim) },
             Expr::Try(x) => Expr::Try(self.rf_expand_expr(arena, x, ec, lim)),
-            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.rf_expand_expr(arena, inner, ec, lim), arms: arms.into_iter().map(|a| CatchArm { tag: a.tag, body: self.rf_expand_stmts(arena, &a.body, ec, lim) }).collect(), propagate },
+            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.rf_expand_expr(arena, inner, ec, lim), arms: arms.into_iter().map(|a| CatchArm { tags: a.tags, body: self.rf_expand_stmts(arena, &a.body, ec, lim) }).collect(), propagate },
             Expr::Coalesce { lhs, rhs } => Expr::Coalesce { lhs: self.rf_expand_expr(arena, lhs, ec, lim), rhs: self.rf_expand_expr(arena, rhs, ec, lim) },
             Expr::AddrOf(x) => Expr::AddrOf(self.rf_expand_expr(arena, x, ec, lim)),
             Expr::Deref(x) => Expr::Deref(self.rf_expand_expr(arena, x, ec, lim)),

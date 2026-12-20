@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 import signal
 import subprocess
@@ -3199,8 +3200,37 @@ main() uses alloc io mem:
 # Wave 3 — Everyday Safe Stdlib (collections, bufio, uuid, decimal, glob)
 # =============================================================================
 
+def _math3d_case() -> TortureCase:
+    # Powers of two keep the integer transforms exact in f32, even for subnormals.
+    values = []
+    for xyz in [(3, 4, 12), (-5, 9, -3), (1, -7, -1)]:
+        for exponent in (-149, -126, -90, 0, 80, 122):
+            x, y, z = (math.ldexp(c, exponent) for c in xyz)
+            direction = (2 * (x + z), 3 * (x - y), y - z)
+            length = math.hypot(*direction)
+            values.extend((x, y, z, length, *(c / length for c in direction)))
+    return TortureCase(
+        group="wave3", name="math3d_affine_norm_w3", wave=3,
+        code="""import std/math
+import std/math3d
+const V f64[_] = [{VALUES}]
+main() uses io:
+ basis = math3d.Mat4{m=[1,-1,0,0, 0,1,1,0, 1,0,-1,0, 0,0,0,1]}
+ m = math3d.scaling(math3d.Vec3{2,-3,1}).mul(basis)
+ for i..(V.len/7):
+  k = i*7
+  v = m.transform_vector(math3d.Vec3{V[k] as f32, V[k+1] as f32, V[k+2] as f32})
+  if !(math.abs(v.length() - V[k+3]) <= 4e-16 * V[k+3]) { puts("BUG:length"); return }
+  u = v.normalized() !bad_vector: { puts("BUG:rejected"); return }
+  if u.x != (V[k+4] as f32) || u.y != (V[k+5] as f32) || u.z != (V[k+6] as f32) { puts("BUG:direction"); return }
+ puts("OK")
+""".replace("{VALUES}", ",".join(map(repr, values))),
+    )
+
+
 def cases_wave3() -> List[TortureCase]:
     return [
+        _math3d_case(),
         TortureCase(
             group="wave3",
             name="encoding_rollback_w3",

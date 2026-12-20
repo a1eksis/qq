@@ -1,70 +1,49 @@
-from . import Case
+from . import ALL_RT_INTERP_PROFILES, Case
 
 CASES = [
+    Case(name, "cap", "check", "err:E105", source, must_contain=("mem",))
+    for name, source in (
+        ("m01_null_ptr_cast", "f():\n _ = 0 as *int\n"),
+        ("m02_int_ptr_cast", "f():\n _ = 42 as *int\n"),
+        ("m03_ptr_type_pun", "f():\n b byte = 0\n _ = &b as *uint\n"),
+        ("m04_const_cast_away", "f(cp const *int):\n _ = cp as *int\n"),
+        ("m05_raw_ptr_index", "f(p *int) int:\n p[0]\n"),
+        ("m06_ptr_arith", "f(p *int):\n _ = p + 1\n"),
+        ("m07_slice_ptr_field", "f(s []byte):\n _ = s.ptr\n"),
+        ("m08_vec_ptr_field", "import std/vec\nf(v vec.Vec<uint>):\n _ = v.ptr\n"),
+        ("m09_raw_alloc", "f() uses alloc:\n _ = alloc(8)\n"),
+    )
+]
+
+CASES += [
     Case(
-        "m01_null_ptr_cast", "cap", "check", "err:E105",
-        """f():
- _ = 0 as *int
+        "effect_cycle_masks", "cap", "check", "err:E105",
+        """mut count=0
+full(): _=_a(4)
+masked(): _=trust { _a(4) }
+mixed() uses io:
+ _=trust { _a(4) }
+ _=_a(4)
+_a(n uint) uint: if n==0: 0 else: _b(n-1)
+_b(n uint) uint:
+ if n==0: return count
+ puts("visit")
+ _a(n-1)
 """,
-        must_contain=("mem",),
+        must_contain=("function 'full' performs undeclared effect(s): mem io",
+                      "function 'masked' performs undeclared effect(s): io",
+                      "function 'mixed' performs undeclared effect(s): mem"),
+        min_count=3, selfhost_strict=True,
     ),
     Case(
-        "m02_int_ptr_cast", "cap", "check", "err:E105",
-        """f():
- _ = 42 as *int
+        "effect_nested_cleanup", "cap", "check", "err:E105",
+        """struct Leaf: n uint
+Leaf.close() uses io: puts("closed")
+struct Box: item Leaf
+main(): _make()
+_make(): b=Box{Leaf{1}}
 """,
-        must_contain=("mem",),
-    ),
-    Case(
-        "m03_ptr_type_pun", "cap", "check", "err:E105",
-        """f():
- b byte = 0
- _ = &b as *uint
-""",
-        must_contain=("mem",),
-    ),
-    Case(
-        "m04_const_cast_away", "cap", "check", "err:E105",
-        """f(cp const *int):
- _ = cp as *int
-""",
-        must_contain=("mem",),
-    ),
-    Case(
-        "m05_raw_ptr_index", "cap", "check", "err:E105",
-        """f(p *int) int:
- p[0]
-""",
-        must_contain=("mem",),
-    ),
-    Case(
-        "m06_ptr_arith", "cap", "check", "err:E105",
-        """f(p *int):
- _ = p + 1
-""",
-        must_contain=("mem",),
-    ),
-    Case(
-        "m07_slice_ptr_field", "cap", "check", "err:E105",
-        """f(s []byte):
- _ = s.ptr
-""",
-        must_contain=("mem",),
-    ),
-    Case(
-        "m08_vec_ptr_field", "cap", "check", "err:E105",
-        """import std/vec
-f(v vec.Vec<uint>):
- _ = v.ptr
-""",
-        must_contain=("mem",),
-    ),
-    Case(
-        "m09_raw_alloc", "cap", "check", "err:E105",
-        """f() uses alloc:
- _ = alloc(8)
-""",
-        must_contain=("mem",),
+        must_contain=("function 'main'", "io"), selfhost_strict=True,
     ),
     Case(
         "m11_trust_masks_mem_not_io", "cap", "check", "err:E105",
@@ -133,6 +112,12 @@ f(): _ = say
 """,
         selfhost_strict=True,
     ),
+    Case("global_try_optional", "cap", "check", "err:E116", "read() ?uint: 7\nmut G=read()?\n", selfhost_strict=True),
+    Case("global_try_uncaught", "cap", "run", "trap:0x11",
+         "read() uint!bad: fail bad\nmut G=read()?\nmain() int uses mem: G as int\n",
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("global_try_argument", "cap", "run", "trap:0x11", "read() ?uint!bad: fail bad\nwrap(x ?uint) ?uint!other: x\n"
+         "mut G=wrap(read()?) catch {_: none}\nmain() int uses mem: (G ?? 9) as int\n", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "c9_glob_init_fs_err", "cap", "check", "err:E135",
         """mut G = alloc(8)
@@ -387,6 +372,28 @@ bad(n uint) str.Buf: f"n={n}"
 bad() uint uses io: apply(|x| { puts("x"); x })
 """,
         selfhost_strict=True,
+    ),
+    Case(
+        "closure_helper_effects", "cap", "check", "err:E105",
+        """apply<T>(f Fn(uint) T): f(4)
+_send<T>(n T) T { print_u(n); n }
+bad() uses io: _=apply(|n| _send(n))
+struct Box<T>: value T
+Box<T>.close() uses io: _=apply(|n| _send(n))
+main() uses io: if true: x=Box<uint>{3}
+""",
+        min_count=2, must_contain=("closure performs undeclared effect(s): io",), selfhost_strict=True,
+    ),
+    Case(
+        "closure_cleanup_effects", "cap", "check", "err:E105",
+        """struct Receipt: n uint
+Receipt.close() uses io: print_u(n)
+consume(f Fn() uint) uint: f()
+main() uses io:
+ _=consume(|| { use first=Receipt{7}; 3 })
+ _=consume(|| { second=Receipt{8}; 4 })
+""",
+        min_count=2, must_contain=("closure performs undeclared effect(s): io",), selfhost_strict=True,
     ),
     Case(
         "w102_drop_effect_overlap", "cap", "check", "err:E105",

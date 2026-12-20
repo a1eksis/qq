@@ -1,0 +1,104 @@
+/// Right-handed 3D vectors and affine transforms for f32 graphics coordinates.
+/// Requires f32 and f64. Matrices use four columns of four f32 values.
+
+import std/math
+
+struct Vec3: x,y,z f32
+
+Vec3.add(v Vec3) Vec3: Vec3{x+v.x,y+v.y,z+v.z}
+Vec3.sub(v Vec3) Vec3: Vec3{x-v.x,y-v.y,z-v.z}
+Vec3.scaled(s f32) Vec3: Vec3{x*s,y*s,z*s}
+Vec3.dot(v Vec3) f32: x*v.x+y*v.y+z*v.z
+Vec3.cross(v Vec3) Vec3: Vec3{y*v.z-z*v.y,z*v.x-x*v.z,x*v.y-y*v.x}
+
+/// Widen before squaring so even the smallest and largest finite f32 inputs fit.
+Vec3.length() f64:
+ a=x as f64;b=y as f64;c=z as f64
+ math.sqrt(a*a+b*b+c*c)
+
+/// Unit direction. Zero and non-finite vectors have no valid direction.
+Vec3.normalized() Vec3!bad_vector:
+ n=self.length()
+ n > 0&&math.is_finite(n) else bad_vector
+ Vec3{((x as f64)/n) as f32,((y as f64)/n) as f32,((z as f64)/n) as f32}
+
+/// Column-major 4x4 matrix acting on column vectors. Element (row, col)
+/// lives at m[4*col+row]. Affine matrices have last row (0, 0, 0, 1).
+struct Mat4: m f32[16]
+
+identity() Mat4:
+ Mat4{m=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}
+
+translation(offset Vec3) Mat4:
+ a=identity()
+ a.m[12]=offset.x;a.m[13]=offset.y;a.m[14]=offset.z
+ a
+
+scaling(factors Vec3) Mat4:
+ a=identity()
+ a.m[0]=factors.x;a.m[5]=factors.y;a.m[10]=factors.z
+ a
+
+/// A.mul(B) applies B first, then A.
+Mat4.mul(b Mat4) Mat4:
+ out=Mat4{}
+ for col..4:
+  k=4*col
+  for row..4:
+   out.m[k+row]=m[row]*b.m[k]+m[4+row]*b.m[k+1]+m[8+row]*b.m[k+2]+m[12+row]*b.m[k+3]
+ out
+
+/// Affine direction (w = 0). Translation has no effect.
+Mat4.transform_vector(v Vec3) Vec3:
+ Vec3{
+  m[0]*v.x+m[4]*v.y+m[8]*v.z,
+  m[1]*v.x+m[5]*v.y+m[9]*v.z,
+  m[2]*v.x+m[6]*v.y+m[10]*v.z
+ }
+
+/// Affine point (w = 1). No perspective divide.
+Mat4.transform_point(p Vec3) Vec3:
+ self.transform_vector(p).add(Vec3{m[12],m[13],m[14]})
+
+_eq(a,b Vec3) bool: a.x==b.x&&a.y==b.y&&a.z==b.z
+
+test "triangle winding determines the surface normal":
+ a=Vec3{1,2,3};b=Vec3{3,2,3};c=Vec3{1,5,7}
+ u=b.sub(a);v=c.sub(a)
+ n=u.cross(v)
+ assert(_eq(n,Vec3{0,-8,6})&&_eq(v.cross(u),n.scaled(-1)))
+ assert(n.dot(u)==0&&n.dot(v)==0&&n.length()==10)
+ unit=n.normalized()?
+ assert(math.abs(unit.length()-1) < 1e-7)
+
+test "normalization covers the finite f32 range":
+ // Smallest positive subnormal and largest finite f32.
+ tiny=math.f64_from_bits(0x36a0_0000_0000_0000) as f32
+ huge=math.f64_from_bits(0x47ef_ffff_e000_0000) as f32
+ axis=Vec3{tiny,0,0}
+ assert(axis.length() > 0&&_eq(axis.normalized()?,Vec3{1,0,0}))
+ diag=Vec3{huge,huge,huge}
+ assert(diag.length() > (huge as f64))
+ unit=diag.normalized()?
+ assert(unit.x==unit.y&&unit.y==unit.z&&math.abs(unit.length()-1) < 1e-7)
+ for v in [Vec3{},Vec3{y=math.inf() as f32},Vec3{z=math.nan() as f32}]:
+  rejected=false
+  _=v.normalized() !bad_vector {rejected=true}
+  assert(rejected)
+
+test "a top-left 512 by 256 viewport maps pixels to clip coordinates":
+ shift=translation(Vec3{-1,1,0})
+ size=scaling(Vec3{2.0/512,-2.0/256,1})
+ clip=shift.mul(size)
+ assert(_eq(clip.transform_point(Vec3{}),Vec3{-1,1,0}))
+ assert(_eq(clip.transform_point(Vec3{256,128,0}),Vec3{}))
+ assert(_eq(clip.transform_point(Vec3{512,256,0}),Vec3{1,-1,0}))
+ assert(_eq(clip.transform_vector(Vec3{256,128,1}),Vec3{1,-1,1}))
+
+test "composition applies the right operand first":
+ assert(Vec3.size==12&&Mat4.size==64)
+ turn=Mat4{m=[0,1,0,0,-1,0,0,0,0,0,1,0,0,0,0,1]}
+ move=translation(Vec3{8,4,-5})
+ p=Vec3{2,3,4}
+ assert(_eq(move.mul(turn).transform_point(p),Vec3{5,6,-1}))
+ assert(_eq(turn.mul(move).transform_point(p),Vec3{-7,10,-1}))

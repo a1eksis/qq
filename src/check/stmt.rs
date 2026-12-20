@@ -101,6 +101,7 @@ impl Checker<'_> {
         self.mono_depth = prev_mono;
         self.set_fn_effects(fi, ctx.used_effects, ctx.drop_effects);
         (self.fns[fi].has_trust, self.fns[fi].has_arena_trust, self.fns[fi].trust_blocks) = (ctx.trust_blocks > 0, ctx.has_arena_trust, ctx.trust_blocks);
+        self.fns[fi].sole_write = ctx.sole_write;
         let mut changed = self.fns[fi].ret != old_ret;
         if !has_exp_errs {
             if !ctx.raised_errs.is_empty() { self.fns[fi].fallible = true; }

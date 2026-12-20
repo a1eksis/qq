@@ -75,6 +75,7 @@ main() uint uses io alloc panic:
   assert(os.argv(1)=="one two" && os.argv(2)=="" && os.argv(3)=="a\"b\\c" && os.argv(4)=="tail \\")
   return 127
  assert(os.argc()==4 && cpu_count()>0)
+ assert(os.temp_dir()==os.argv(1))
  use ls=fs.list_dir(os.argv(1)) !_: trap()
  assert(ls.names.len==1 && ls.names[0]=="a b")
  path=fs.real_path(os.argv(2)) !_: trap()
@@ -148,7 +149,11 @@ def check(args, target, directory):
     sample = data / "a b"
     sample.write_bytes(b"qq")
     cmd = [*runner, runtime, data, sample, data / "absent"]
-    output = subprocess.check_output(cmd, env=dict(os.environ, QQ_X64_TEST="a=b c"), timeout=30)
+    env = dict(os.environ, QQ_X64_TEST="a=b c", TMPDIR=str(data))
+    if target == "x64-windows":
+        env.pop("TMPDIR")
+        env["TMP"] = str(data)
+    output = subprocess.check_output(cmd, env=env, timeout=30)
     # A child returning 127 and a process that never started are distinct cases.
     if output.splitlines() != [b"127", b"-1"]:
         raise AssertionError((target, output))

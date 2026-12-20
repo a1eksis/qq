@@ -120,6 +120,7 @@ invoke(cb Fn(uint) uint uses alloc) uint uses alloc: cb(1)
 closure() uint uses alloc: invoke(|x| { trust { free(alloc(x)) }; x })
 id<T>(x T) T: x
 test "generic": assert(id<uint>(2) == 2 && id<str>("s") == "s")
+test "π\\x00\\t\\xff": assert(true)
 """)
 
     def rows(*files):
@@ -127,7 +128,12 @@ test "generic": assert(id<uint>(2) == 2 && id<str>("s") == "s")
         assert data["ok"]
         return {r["name"]: r for r in data["functions"]}
 
+    if os.name == "posix":
+        literal = r"D:\client.qq"
+        (tmp / literal).write_text("import dep\nmain() uint: dep.leaf()\n")
+        assert rows(literal)[r"D:\client.main"]["file"] == literal
     unit = rows("unit.qq")
+    assert "π\0\tÿ" in unit
     assert "dep.leaf" not in unit and {"unit.id<str>", "unit.id<uint>", "generic"} <= unit.keys()
     leaf = rows("unit.qq", "dep.qq")["dep.leaf"]
     limit = unit["unit.main"]["stack_est_bytes"]
@@ -156,13 +162,14 @@ def check(qq, tmp):
         return r.stdout
 
     check_impact(run, tmp)
-    # Edit a root, reuse an unchanged dependency, then stop loading it altogether.
-    src = "import lib\nmain(): assert(lib.leaf(1)==2)\n"
+    # Escapes require decoded storage. Replace multiple pool chunks, drop the import and recover.
+    src = 'import lib\nmain(): assert(lib.leaf("a\\n".len)=="a\\n!".len)\n'
+    large = src.replace(r"a\n", "x" * 65536 + r"\t")
     entry = tmp / "rev.qq"
     entry.write_text(src)
     with session(cli, tmp, entry.name, expected_stderr=b"\nlive=0\n") as query:
         assert query("c")["ok"]
-        for text in (src + "\n", "main(): return\n", src, "main(\n", src):
+        for text in (large, src + "\n", "main(): return\n", src, "main(\n", large, src):
             entry.write_text(text)
             assert query("c")["ok"] == (text != "main(\n")
     check_cost(run, tmp)

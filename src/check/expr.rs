@@ -140,11 +140,13 @@ impl Checker<'_> {
             Expr::Catch { inner, arms, propagate } => {
                 let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | disc | peer);
                 let mut rem = self.expr_err.get(inner).cloned().unwrap_or_default();
+                let mut unknown = self.expr_has_err[inner.0 as usize] && rem.is_empty();
                 let mut has_ca = self.const_arr_exprs.contains(inner);
                 for arm in arms {
-                    match &arm.tag {
-                        Some(t) => { self.register_tag_checked(t, span, ctx.report); rem.remove(t); }
-                        None => rem.clear(),
+                    if arm.tags.is_empty() { rem.clear(); unknown = false; }
+                    for tag in &arm.tags {
+                        self.register_tag_checked(tag, span, ctx.report);
+                        rem.remove(tag);
                     }
                     ctx.push_scope();
                     let at = self.check_block(arena, ctx, &arm.body, (disc == 0 && it != self.types.void).then_some(it));
@@ -160,8 +162,8 @@ impl Checker<'_> {
                     }
                 }
                 if has_ca { self.const_arr_exprs.insert(id); }
-                if *propagate && !rem.is_empty() && ctx.in_defer && ctx.report { self.diags.error("E116", span, "'?' cannot exit a 'defer' block"); }
-                if *propagate { ctx.raised_errs.append(&mut rem); } else if !rem.is_empty() { self.set_expr_err(id, rem); }
+                if *propagate && (unknown || !rem.is_empty()) && ctx.in_defer && ctx.report { self.diags.error("E116", span, "'?' cannot exit a 'defer' block"); }
+                if *propagate { ctx.raised_errs.append(&mut rem); } else if unknown || !rem.is_empty() { self.set_expr_err(id, rem); }
                 it
             }
             Expr::Coalesce { lhs, rhs } => {
@@ -205,8 +207,8 @@ impl Checker<'_> {
         self.expr_ty[id.0 as usize] = ty;
         if matches!(self.types.get(ty), Ty::Array { .. }) && self.is_const_lvalue(arena, ctx, id) { self.const_arr_exprs.insert(id); }
         if ctx.report && mode & (MODE_ALLOW_ERR | MODE_DISCARD) == 0 && self.expr_has_err[id.0 as usize]
-            && let Some(errs) = self.expr_err.get(&id).cloned() && !errs.is_empty()
-        { super::sigs::emit_e112(self.sm, self.diags, span, &errs); }
+            && let Some(errs) = self.expr_err.get(&id)
+        { super::sigs::emit_e112(self.sm, self.diags, e, span, errs); }
         ty
     }
 
@@ -452,13 +454,16 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_trust_block(&mut self, arena: &Arena, ctx: &mut FnCtx, is_arena: bool, body: &[StmtId], tail_exp: Option<TyId>) -> TyId {
-        ctx.trust_blocks = ctx.trust_blocks.saturating_add(1);
         ctx.has_arena_trust |= is_arena;
         let (st, se) = (ctx.in_trust, ctx.used_effects);
         (ctx.in_trust, ctx.used_effects) = (true, Effects::EMPTY);
         ctx.push_scope();
         let ty = self.check_block(arena, ctx, body, tail_exp);
         ctx.pop_scope();
+        if !ctx.in_probe {
+            ctx.trust_blocks = ctx.trust_blocks.saturating_add(1);
+            ctx.sole_write = ctx.trust_blocks == 1 && self.sync_write(arena, body);
+        }
         ctx.used_effects = se.union(ctx.used_effects.diff(Effects::MEM));
         ctx.in_trust = st;
         ty

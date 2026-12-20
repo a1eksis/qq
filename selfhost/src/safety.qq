@@ -1,9 +1,9 @@
 /// Memory-safety analysis driver: E122, E123, E130, E131, E132, E133, E134, E135, and frame-size E117.
 
 import ast.*; import safety_borrow.*; import safety_state.*
-check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*Vec<ownership.Flow> = none) uses alloc mem io:
+check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*Vec<ownership.Flow> = none, verify bool=false) uses alloc mem io:
  sm=fc.sm; has_chan=safety_util.init_ty_flags(sm)
- sum=safety_sum.compute_summaries_cg(sm,&fc.cg_head,&fc.cg_edges)
+ sum=safety_flow.compute_summaries_cg(fc,from)
  if out=flows: ownership.capture(&sum,out)
  sp=pool.pool_new(); sc=new_sctx(fc,&sum,&sp); st=state_new(0)
  for gi..(if globals: sm.globals.len else: 0):
@@ -46,10 +46,17 @@ check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*Vec<owne
    if !skip_s: check_chan_send(&sc, pty, f_fi, f_ln, f_col)
   if !skip_s: check_chan_send(&sc, f_ret, f_fi, f_ln, f_col)
   _=safety_block(&sc, f_bs, f_bn, &st, if f_ret == tys.T_VOID: drop_live.DEST_STMT else: drop_live.DEST_RET, &fe, 0)
-  drop_live.commit_fn(&sc.dl, sm, fi)
+  if !verify: drop_live.commit_fn(&sc.dl, sm, fi)
   if fe > safety_util.MAX_TY_BYTES:
    msg = trust { pool.join3(&sm.ctx.sp, "function '", safety_util.fn_disp(sm, sm.fns[fi]), "' local stack size exceeds 1 GiB") }
    err_code(sm.ctx, "E117", f_fi, f_ln, f_col, msg)
+
+// Only cleanup through a borrowed input can change a caller's close set.
+verify_cleanup_inputs(fc *chk.FnCtx, flows ?*Vec<ownership.Flow>) uses alloc mem io:
+ if fc.sm.ctx.errs!=0 || fc.sm.drops.fn_cfs.len==0: return
+ if out=flows: out.clear()
+ fc.warn_leaks=false
+ check_safety_cg(fc,0,fc.sm.fns.len,true,flows,true)
 
 safety_place(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  sm = sc.sm; ex = &sm.ctx.exprs[id]; k = ex.kind
@@ -123,7 +130,8 @@ close_vid(sc *SCtx, cid, vid uint, path str, fi, ln, col uint, st *State, kd str
  if st.arena.len > 0: invalidate_arena_owner(st, vid, fi, ln, col)
 
 close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses alloc mem io:
- if safety_defer.check_multi_owner(sc, cid, target, fi, ln, col, st): return
+ owner=if kd=="close": safety_pointee.close_pointee(sc,st,target) else: NO
+ if owner==NO && safety_defer.check_multi_owner(sc, cid, target, fi, ln, col, st): return
  key = cid | (1 << 30); vp = extract_var_path(sc, target)
  if vp.ok:
   vid = vp.vid; p = vp.path; tt = sc.sm.einfo[target].ty
@@ -136,7 +144,7 @@ close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses al
     fl = st.flags[vid]
     if (fl & FL_MOVED) != 0 { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "use of moved owning value '", nm, "'") }) }
     elif (fl & FL_CLOSED) != 0 { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, pool.join3(&sc.sm.ctx.sp, "double-", kd, " of already-closed variable '"), nm, "'") }) }
-   if safety_pointee.close_aliases(sc,st,vid,cid,fi,ln,col,kd): return
+   if safety_pointee.close_aliases(sc,st,vid,cid,fi,ln,col,kd,owner): return
   if p.len>0:
    safety_pointee.affect_pointers(sc,st,target,cid,fi,ln,col,kd)
    if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
@@ -471,9 +479,9 @@ safety_match(sc *SCtx, scrut, a_s, a_n uint, st *State, dest byte, fe *uint) boo
      pb = sm.pbinds[pb_s + bi]; if pb.var_id == NO: continue
      safety_loop.mark_born(sc, pb.var_id); safety_index.note_const_view(sc, pb.var_id, pb.ty); safety_index.check_const_match(sc, scrut, pb.ty)
      if patterns.bind_payload(sc, &sa, pb, scrut, se, spa, &sown) { binds_own = true; drop_live.reg_elig(sc, &sa, pb.var_id, pb.ty, a_fi, a_ln, a_col, false, false) }
-   if binds_own { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = drop_live.AK_MATCH; sc.dl.br_key = a_s + i; consume_place(sc, scrut, &sa); sc.dl.br_kind = ok; sc.dl.br_key = oky; drop_live.note_match_ignores(sc, a_s + i, ap_s, ap_n, a_fi, a_ln, a_col) }
+   if binds_own { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = drop_live.AK_MATCH; sc.dl.br_key = a_s + i; consume_place(sc, scrut, &sa); sc.dl.br_kind = ok; sc.dl.br_key = oky; drop_live.note_match_ignores(sc, &sa, scrut, a_s + i, ap_s, ap_n, a_fi, a_ln, a_col) }
   // If no payload moved into a binding, the arm owns the whole temporary.
-  if !binds_own && sd==drop_live.DEST_MOVE: drop_live.note_unpack_ignore(sc,drop_plan.MATCH_UNP_TAG|(a_s+i),NO,sty,a_fi,a_ln,a_col)
+  if !binds_own && sd==drop_live.DEST_MOVE: drop_live.note_unpack_ignore(sc,&sa,scrut,drop_plan.MATCH_UNP_TAG|(a_s+i),NO,sty,a_fi,a_ln,a_col)
   if sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
   if safety_block(sc, ab_s, ab_n, &sa, dest, fe, acm): esc = true
   if is_ret && !sa.diverged && sc.ret_snap.has: safety_defer.rsnap_merge(&rsnap, &sc.ret_snap)

@@ -281,7 +281,7 @@ _emit_val(g *XGen, eid, dst uint) uses alloc mem:
   emit_val(g, ex.a, dst)
   if !g.sm.einfo[ex.a].fallible { emit_expr_acts(g, eid); return }
   g.a.mov_rr32(RDX, RDX); g.a.test_(RDX, RDX); j_ok = g.a.jcc_rel32(CC_E)
-  x64_stmt.emit_fail_rdx(g); g.a.patch_here(j_ok); emit_expr_acts(g, eid); return
+  if g.cur_fn == NO { call_trap(g, 0x11) } else { x64_stmt.emit_fail_rdx(g) }; g.a.patch_here(j_ok); emit_expr_acts(g, eid); return
  if k == EK_CATCH { _emit_catch(g, ex, ei, dst); return }
  if k == EK_COALESCE { _emit_coalesce(g, ex, ei.ty, dst); return }
 
@@ -475,14 +475,16 @@ _emit_catch(g *XGen, ex Expr, ei tys.ExprInfo, dst uint):
  g.a.test_(RDX, RDX); j_ok = g.a.jcc_rel32(CC_E)
  dones = vec.new<uint>(); has_w = false; avs = if ei.r4 == 0: vs else: 0; arty = if ei.r4 == 0: rty else: tys.T_VOID
  for i..ex.c:
-  ca = g.sm.ctx.carms[ex.b + i]
-  if ca.is_wild:
-   has_w = true; g.a.mov_ri64(RAX, 0); st64_fp(g, RAX, es)
-   x64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); dones.push(g.a.jmp_rel32()); break
-  ld64_fp(g, RDX, es); g.a.mov_ri64(RCX, pool.fnv1a_32(ca.tag))
-  g.a.cmp(RDX, RCX); j_nx = g.a.jcc_rel32(CC_NE)
+  ca = g.sm.ctx.carms[ex.b + i]; has_w = ca.tag_n == 0; j_nx = NO
+  if !has_w:
+   ld64_fp(g, RDX, es); hb = dones.len
+   for j..ca.tag_n:
+    g.a.mov_ri64(RCX, g.sm.ctx.catch_hash(ca, j)); g.a.cmp(RDX, RCX)
+    if j + 1 < ca.tag_n: dones.push(g.a.jcc_rel32(CC_E)) else: j_nx = g.a.jcc_rel32(CC_NE)
+   for j in hb..dones.len { g.a.patch_here(dones[j]) }; dones.len = hb
   g.a.mov_ri64(RAX, 0); st64_fp(g, RAX, es)
-  x64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); dones.push(g.a.jmp_rel32()); g.a.patch_here(j_nx)
+  x64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); dones.push(g.a.jmp_rel32())
+  if has_w { break }; g.a.patch_here(j_nx)
  if !has_w { if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible { ld64_fp(g, RDX, es); x64_stmt.emit_fail_rdx(g) } elif !ei.fallible: call_trap(g, 0x11) }
  g.a.patch_here(j_ok); for i..dones.len { g.a.patch_here(dones[i]) }; dones.close()
  if rty != tys.T_VOID { if sc: ld_fp_scalar(g, RAX, vs, rty) else: fp_addr(g, RAX, vs) }

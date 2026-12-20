@@ -209,8 +209,7 @@ struct MatchArm:
  p_s, p_n, b_s, b_n, line, col uint
 
 struct CatchArm:
- tag str
- is_wild bool
+ tag_s, tag_n uint // Span in Ctx.strs. An empty span is a wildcard.
  b_s, b_n uint
 
 struct CallArg:
@@ -259,7 +258,7 @@ struct Diag:
 struct DefaultCall: id,start,n uint
 
 struct Ctx:
- sp pool.Pool
+ sp,edited pool.Pool
  files Vec<File>
  mods Vec<Mod>
  imports Vec<Import>
@@ -289,10 +288,11 @@ struct Ctx:
  original_calls Vec<DefaultCall>
  parsed_exprs,errs uint
  silent, quiet bool
+ editor_single_file bool
 
 ctx_new() Ctx uses alloc:
  Ctx{
-  sp=pool.pool_new()
+  sp=pool.pool_new() edited=pool.pool_new()
   fix_index=map.u64_new()
   files=vec.with_cap<File>(4)
   mods=vec.with_cap<Mod>(4)
@@ -309,12 +309,22 @@ ctx_new() Ctx uses alloc:
   cargs=vec.with_cap<CallArg>(128)
  }
 
+Ctx.catch_has(ca CatchArm, tag str) bool:
+ for i..ca.tag_n: if strs[ca.tag_s + i] == tag: return true
+ ca.tag_n == 0
+
+Ctx.catch_hash(ca CatchArm, i uint) uint: pool.fnv1a_32(strs[ca.tag_s + i])
+
+Ctx.catch_matches(ca CatchArm, code uint) bool:
+ for i..ca.tag_n: if catch_hash(ca, i) == code: return true
+ ca.tag_n == 0
+
 Ctx.close() uses alloc:
  files.close(); mods.close(); imports.close(); imp_items.close(); decls.close()
  fndecls.close(); fields.close(); params.close(); variants.close()
  imethods.close(); ext_clauses.close(); strs.close(); ids.close()
  tys.close(); exprs.close(); stmts.close(); ifs.close(); elifs.close()
- pats.close(); arms.close(); carms.close(); cargs.close(); lfields.close(); lam_params.close(); diags.close(); warnings.close(); fix_index.close(); original_calls.close(); sp.close()
+ pats.close(); arms.close(); carms.close(); cargs.close(); lfields.close(); lam_params.close(); diags.close(); warnings.close(); fix_index.close(); original_calls.close(); sp.close(); edited.close()
 
 print_diag(ctx const *Ctx, d Diag) uses alloc mem io:
  if d.file < ctx.files.len: io.eprint(ctx.files[d.file].path) else: io.eprint("<input>")
@@ -368,19 +378,6 @@ mk_e(k, fi, ln, col uint) Expr:
 
 mk_s(k, fi, ln, col uint) Stmt:
  Stmt{=kind=k file=fi line=ln col s="" s2=""}
-
-bin_prec(op uint) uint:
- match op:
-  BO_LOR: 1
-  BO_LAND: 2
-  BO_EQ|BO_NE|BO_LT|BO_LE|BO_GT|BO_GE: 3
-  BO_OR: 4
-  BO_XOR: 5
-  BO_AND: 6
-  BO_SHL|BO_SHR: 7
-  BO_ADD|BO_SUB: 8
-  BO_MUL|BO_DIV|BO_REM: 9
-  _: 0
 
 is_cmp(op uint) bool:
  BO_EQ <= op <= BO_GE

@@ -1,5 +1,5 @@
 use crate::ast::{BinOp, CallArg, Expr, ExprId, FPart, UnOp};
-use crate::lexer::{lex_at, TokKind};
+use crate::lexer::{lex_at, TokKind, Token};
 use crate::span::Span;
 
 use super::Parser;
@@ -88,6 +88,15 @@ fn split_fmt_spec(s: &str) -> (&str, u32) {
 }
 
 impl<'a> Parser<'a> {
+    pub(super) fn interpolation<'s>(&'s mut self, tokens: &'s [Token], start: Span) -> Parser<'s> {
+        Parser {
+            format_tail: None, tokens, pos: 0, prev_span: start,
+            no_inline_catch: false, in_inline_arm: false, stop_at_as: false, in_call_arg: false, in_brace: false,
+            pending_gt: false, type_arg_depth: 0, depth: self.depth + 1,
+            arena: self.arena, diags: self.diags,
+        }
+    }
+
     pub(super) fn comparison(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, start: Span) -> Expr {
         if !matches!(op, BinOp::Eq | BinOp::Ne)
             || ![lhs, rhs].iter().any(|&id| matches!(self.arena.get_expr(id).0, Expr::FStr(_)))
@@ -159,19 +168,17 @@ impl<'a> Parser<'a> {
                     let base = start.start as usize + 2 + es + (body.len() - inner.len());
                     i += 1; // skip '}'
                     if inner.is_empty() { self.diags.error("E018", start, "empty interpolation '{}' in f-string"); continue; }
-                    let (expr_src, spec) = split_fmt_spec(inner.trim_end());
+                    let inner = inner.trim_end();
+                    let (expr_src, spec) = split_fmt_spec(inner);
                     let toks = lex_at(start.file, expr_src, base, self.diags);
-                    let mut sub = Parser {
-                        tokens: &toks, pos: 0, prev_span: start,
-                        no_inline_catch: false, stop_at_as: false, in_call_arg: false, in_brace: false,
-                        pending_gt: false, type_arg_depth: 0, depth: self.depth + 1,
-                        arena: self.arena, diags: self.diags,
-                    };
+                    let mut sub = self.interpolation(&toks, start);
+                    // Only a grouped postfix handler may consume a possible format suffix.
+                    if spec != 0 { sub.format_tail = Some((&inner[expr_src.len()..], base + expr_src.len())); }
                     let eid = sub.parse_expr();
                     if !matches!(sub.cur().kind, TokKind::Eof | TokKind::Newline) {
                         sub.diags.error("E010", start, "unexpected trailing tokens in f-string interpolation");
                     }
-                    parts.push(FPart::Expr(eid, spec));
+                    parts.push(FPart::Expr(eid, if sub.format_tail.is_some() { spec } else { 0 }));
                 }
                 b => { lit.push(b); i += 1; }
             }

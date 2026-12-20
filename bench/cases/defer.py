@@ -1,4 +1,5 @@
-from . import Case, ALL_RT_INTERP_PROFILES
+from . import Case, ALL_RT_INTERP_PROFILES, DEV_RT_PROFILES, INTERP_ONLY_PROFILE
+from .destruction import _TRACE
 
 _TOUCH = """mut calls=0
 touch<T>(p *T) *T uses mem { calls++; p }
@@ -16,6 +17,21 @@ maybe(p *Item,flag bool): if flag: p.close()
 """),)
 
 CASES = [
+    Case("contract_exit_cleanup", "temporal", "run", "pass", _TRACE + """reject() bool!bad: fail bad
+missing() ?bool: none
+pre(a,b Leaf) bool!bad uses mem req reject()?: true
+post(a Leaf) uint!bad uses mem ens pre(Leaf{1},Leaf{2})?:
+ defer record(4)
+ v=Leaf{5}
+ defer record(6)
+ 5
+opt(a Leaf) ?uint uses mem req missing()?: 5
+drive() uint uses mem:
+ defer record(8)
+ record(post(Leaf{3}) catch {bad:9})
+ opt(Leaf{7}) ?? 9
+main() uses mem: assert(drive()==9&&trace==216543978&&count==9)
+""", profiles=INTERP_ONLY_PROFILE + DEV_RT_PROFILES, selfhost_strict=True),
     Case(
         "void_return_order", "temporal", "run", "pass",
         """mut log=0

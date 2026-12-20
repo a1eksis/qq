@@ -361,7 +361,8 @@ main() uses io:
 
     if tpl == "kw_globals_shadow_posix":
         code = f"""
-mut errno uint = {k1}
+read() uint!bad: {k1}
+mut errno uint = read()?
 mut time uint = {k2}
 mut index uint = {k3}
 mut signal uint = 17

@@ -7,6 +7,17 @@ use super::safety_util::{indirect_target, match_is_exhaustive, peel_casts};
 use super::*;
 
 impl Checker<'_> {
+    pub(super) fn try_can_exit(&self, id: ExprId, inner: ExprId) -> bool {
+        self.expr_has_err[inner.0 as usize] || matches!(self.expr_res.get(&id), Some(ExprRes::OptTry))
+    }
+
+    pub(super) fn catch_has_unhandled(&self, inner: ExprId, arms: &[CatchArm]) -> bool {
+        self.expr_err.get(&inner).is_some_and(|tags| {
+            !arms.iter().any(|a| a.tags.is_empty())
+                && (tags.is_empty() || tags.iter().any(|tag| !arms.iter().any(|a| a.tags.contains(tag))))
+        })
+    }
+
     pub(super) fn compute_must_close_args(&self, arena: &Arena, sum: &mut SafetySummaries) {
         let may = &sum.fn_closes_arg;
         let mut work = Vec::new();
@@ -238,13 +249,12 @@ impl<'a> Proof<'a, '_> {
             Expr::Trust { body, .. } => self.block(body),
             Expr::Try(i) => {
                 self.expr(*i);
-                if self.c.expr_has_err[i.0 as usize] || matches!(self.c.expr_res.get(&id), Some(ExprRes::OptTry)) { self.exits &= self.closed; }
+                if self.c.try_can_exit(id, *i) { self.exits &= self.closed; }
             }
             Expr::Catch { inner, arms, propagate } => {
                 self.expr(*inner);
                 let base = self.closed;
-                if *propagate && self.c.expr_err.get(inner).is_some_and(|tags| tags.iter().any(|t|
-                    !arms.iter().any(|a| a.tag.is_none() || a.tag.as_ref() == Some(t)))) { self.exits &= base; }
+                if *propagate && self.c.catch_has_unhandled(*inner, arms) { self.exits &= base; }
                 let mut common = base;
                 for arm in arms { common &= self.branch(&arm.body, base); }
                 self.closed = common;

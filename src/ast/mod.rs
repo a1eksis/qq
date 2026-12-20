@@ -359,7 +359,8 @@ pub struct LitField {
 
 #[derive(Debug, Clone)]
 pub struct CatchArm {
-    pub tag: Option<String>,
+    /// Empty for a wildcard, otherwise literal error tags sharing one body.
+    pub tags: Vec<String>,
     pub body: Vec<StmtId>,
 }
 

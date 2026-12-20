@@ -35,21 +35,10 @@ struct Drops:
 
 drops_new() Drops uses alloc mem:
  Drops{
-  by_ty=vec.new<byte>() call_fn=vec.new<uint>()
-  h_fids=vec.new<uint>() h_tys=vec.new<uint>() h_cs=vec.new<uint>() h_cn=vec.new<uint>() h_cp=vec.new<uint>()
   h_map=map.u64_new()
-  fn_has_drop=vec.new<byte>() fn_loc_s=vec.new<uint>() fn_loc_n=vec.new<uint>() fn_flag_s=vec.new<uint>() fn_flag_n=vec.new<uint>() fn_cf_s=vec.new<uint>() fn_cf_n=vec.new<uint>() fn_cfs=vec.new<uint>()
-  loc_drops=vec.new<LocDrop>()
-  expr_act_map=map.u64_new() stmt_act_map=map.u64_new() branch_act_map=map.u64_new() rep_map=map.u64_new() unp_map=map.u64_new() pend_map=map.u64_new()
-  flag_acts=vec.new<FlagAct>() rep_acts=vec.new<RepAct>() unp_drops=vec.new<UnpDrop>() pend_drops=vec.new<PendDrop>()
+  expr_act_map=map.u64_new() stmt_act_map=map.u64_new() branch_act_map=map.u64_new()
+  rep_map=map.u64_new() unp_map=map.u64_new() pend_map=map.u64_new()
  }
-
-Drops.close() uses alloc:
- by_ty.close(); call_fn.close()
- h_fids.close(); h_tys.close(); h_cs.close(); h_cn.close(); h_cp.close(); h_map.close()
- fn_has_drop.close(); fn_loc_s.close(); fn_loc_n.close(); fn_flag_s.close(); fn_flag_n.close(); fn_cf_s.close(); fn_cf_n.close(); fn_cfs.close()
- loc_drops.close(); expr_act_map.close(); stmt_act_map.close(); branch_act_map.close(); rep_map.close(); unp_map.close(); pend_map.close()
- flag_acts.close(); rep_acts.close(); unp_drops.close(); pend_drops.close()
 
 fn_has_drops(sm *Sema, fid uint) bool: fid < sm.drops.fn_has_drop.len && sm.drops.fn_has_drop[fid] != 0
 
@@ -167,6 +156,12 @@ _declared_close(sm *Sema, ty uint) (byte, uint) uses alloc mem:
  if t.kind == K_ENUM: return _declared_recv(sm, RECV_ENUM | t.a)
  (CL_TRIVIAL, NO)
 
+closes_borrow(sc *safety_state.SCtx, ty uint) bool uses alloc mem:
+ if !sc.fc.indirect_close: return false
+ cf=call_of(&sc.sm.drops,ty)
+ if cf==NO: _,cf=_declared_close(sc.sm,ty)
+ cf<sc.sum.closes_ptr.len && (sc.sum.closes_ptr[cf]&1)!=0
+
 explicit_close(sm *Sema, ty uint) bool uses alloc mem:
  st, _ = _declared_close(sm, ty)
  st != CL_TRIVIAL
@@ -201,18 +196,6 @@ _sort_dedup(v *Vec<uint>):
   if v[i] != v[w - 1] { v[w] = v[i]; w++ }
  v.len = w
 
-_add_helper_edge(fc *chk.FnCtx, fid, c uint) uses alloc mem:
- ck = (c << 32) | fid
- if !fc.cg_seen.has(ck):
-  fc.cg_seen.set(ck, 1)
-  while fc.cg_head.len <= c: fc.cg_head.push(NO)
-  ei = fc.cg_edges.len; fc.cg_edges.push(chk.CgEdge{caller=fid next=fc.cg_head[c]}); fc.cg_head[c] = ei
- ek = (fid << 34) | (c << 2) | 2
- if !fc.eff_seen.has(ek):
-  fc.eff_seen.set(ek, 1)
-  while fc.eff_head.len <= fid: fc.eff_head.push(NO)
-  ni = fc.eff_edges.len; fc.eff_edges.push(chk.EffEdge{callee=c next=fc.eff_head[fid] in_trust=false drop=true}); fc.eff_head[fid] = ni
-
 _new_helper(fc *chk.FnCtx, ty, fi, ln, col uint, calls *Vec<uint>) uint uses alloc mem:
  sm = fc.sm; fid = sm.fns.len
  module = sm.fns[calls[0]].module
@@ -226,7 +209,7 @@ _new_helper(fc *chk.FnCtx, ty, fi, ln, col uint, calls *Vec<uint>) uint uses all
  })
  d = &sm.drops; hi = d.h_fids.len; cs = d.h_cp.len
  for i..calls.len:
-  c = calls[i]; d.h_cp.push(c); _add_helper_edge(fc, fid, c)
+  c = calls[i]; d.h_cp.push(c); call_graph.record_edge(fc,fid,c,false,true)
  d.h_fids.push(fid); d.h_tys.push(ty); d.h_cs.push(cs); d.h_cn.push(calls.len)
  d.h_map.set(fid, hi)
  fid
@@ -477,7 +460,7 @@ finalize_implicit_drops(fc *chk.FnCtx) uses alloc mem io:
  if sm.drops.fn_has_drop.len == 0: return
  chk.resolve_drops(fc, 0, nf)
  if sm.fns.len > nf: chk.check_new_fns(fc, nf)
- fc.in_fp = false; safety_util.propagate_effects(fc)
+ fc.in_fp = false; call_graph.propagate_effects(fc)
  for ii..sm.iimpls.len:
   imp = sm.iimpls[ii]; inf = sm.ifaces[imp.iid]
   for j..inf.im_n:

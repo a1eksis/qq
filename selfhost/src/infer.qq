@@ -94,7 +94,8 @@ void_tail(ctx *Ctx, s, n uint) bool:
 // result is not enough information to specialize a generic for fn() void.
 defer_callback(fc *FnCtx, fid uint) bool uses alloc:
  f=&fc.sm.fns[fid]
- if !fc.in_fp || !f.ret_inf || f.settled_void || !contains_void(fc.sm,f.ret): return false
+ // Earlier batches have settled, including functions first taken as callbacks here.
+ if fid<fc.infer_from || !fc.in_fp || !f.ret_inf || f.settled_void || !contains_void(fc.sm,f.ret): return false
  fc.sm.fns[fid].deferred_callback=true; fc.has_callbacks=true
  true
 
@@ -127,11 +128,11 @@ _callers(fc *FnCtx, fid uint, dirty *Vec<byte>, pending *Vec<uint>, walk bool):
 resume_callbacks(fc *FnCtx, dirty *Vec<byte>, pending *Vec<uint>) bool uses alloc:
  if !fc.has_callbacks: return false
  sm=fc.sm; use wait=vec.new<uint>()
- for i..sm.fns.len:
+ for i in fc.infer_from..sm.fns.len:
   if sm.fns[i].deferred_callback && contains_void(sm,sm.fns[i].ret): wait.push(i)
  if wait.len==0: return false
  if wait.len>1:
-  for i..sm.fns.len:
+  for i in fc.infer_from..sm.fns.len:
    if sm.fns[i].pending_global && dirty[i]==0:
     dirty[i]=1; pending.push(i); _callers(fc,i,dirty,pending,true)
   last=wait[0]
@@ -273,7 +274,7 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp,mi uint,literal_hint bool=true) ?
  narg=ex.ival
  while narg>0 && ctx.cargs[ex.d+narg-1].is_def: narg--
  targs = vec.with_cap<uint>(tn); for _i..tn: targs.push(NO)
- sr = fc.report; sp = fc.in_probe; se = fc.eff; srl = fc.raised.len; stn = fc.trust_n; sht = fc.has_trust
+ sr = fc.report; sp = fc.in_probe; se = fc.eff; srl = fc.raised.len
  seh = if fc.fn_id != NO && fc.fn_id < fc.eff_head.len: fc.eff_head[fc.fn_id] else: NO
  context=literal_hint && exp!=NO && fd.ret!=NO
  fc.report=false; fc.in_probe=true; has_lam=false; delayed=false; pending=false
@@ -306,7 +307,7 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp,mi uint,literal_hint bool=true) ?
    at=cexpr.check_expr(fc,ca.val,hint)
    if at==T_VOID { pending=true; continue }
    if pt!=NO: _unify_tp(sm,pt,at,ts,tn,&targs)
- fc.report = sr; fc.in_probe = sp; fc.eff = se; fc.raised.len = srl; fc.trust_n = stn; fc.has_trust = sht
+ fc.report = sr; fc.in_probe = sp; fc.eff = se; fc.raised.len = srl
  if fc.fn_id != NO && fc.fn_id < fc.eff_head.len: fc.eff_head[fc.fn_id] = seh
  if pending { targs.close(); return none }
  for i..tn:

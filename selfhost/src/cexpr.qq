@@ -116,6 +116,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  elif k == EK_FSTR: ty = fstr.check_fstr(fc, id, ex)
  elif k == EK_LAMBDA: ty = lambda.check_lambda(fc, id, ex, exp)
  elif k == EK_TRY:
+  fc.sm.einfo[id].rk = RK_NONE // A later pass may discover that the call is fallible.
   ty = check_expr_m(fc, ex.a, exp, 2 | (mode & 12) | _peer(mode))
   if fc.in_defer && fc.report && (fc.sm.einfo[ex.a].fallible || fc.sm.is_opt(ty)): err_code(ctx,"E116",ex.file,ex.line,ex.col,"'?' cannot exit a 'defer' block")
   if !fc.sm.einfo[ex.a].fallible && fc.sm.is_opt(ty): ty = lambda.check_opt_try(fc, id, ex, ty)
@@ -231,7 +232,7 @@ _check_ident(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
   if bid != 0 { fc.sm.einfo[id].rk = RK_BUILTIN; fc.sm.einfo[id].r1 = bid; return T_U64 }
   sc = scalar_by_name(ex.s)
   if sc != NO && sc != T_VOID { fc.sm.einfo[id].rk = RK_BUILTIN; fc.sm.einfo[id].r1 = BI_CAST; fc.sm.einfo[id].r2 = sc; return sc }
- if fc.report: suggest.name(fc,ex,NO,as_cal)
+ if fc.report && !(fc.sm.ctx.editor_single_file && ex.s=="std/str"): suggest.name(fc,ex,NO,as_cal)
  T_ERR
 
 _variant(sm *Sema,id,eid,vi uint) uint:
@@ -437,20 +438,23 @@ _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
  has_wild = false
  for i..ex.c:
   ca = fc.sm.ctx.carms[ex.b + i]
-  if ca.is_wild { rem.len = 0; has_wild = true }
+  if ca.tag_n == 0 { rem.len = 0; has_wild = true }
   else:
    w = 0
-   for j..rem.len { if rem[j] != ca.tag { rem[w] = rem[j]; w++ } }
+   for j..rem.len { if !fc.sm.ctx.catch_has(ca, rem[j]) { rem[w] = rem[j]; w++ } }
    rem.len = w
   fc.push_scope()
   at = check_block(fc, ca.b_s, ca.b_n, if need_val && it != T_VOID: it else: NO)
   fc.pop_scope()
   if safety_chk.check_catch_arm(fc, it, at, ca.b_s, ca.b_n, need_val, ex.file, ex.line, ex.col): has_ca = true
  if has_ca: fc.sm.einfo[id].is_const_arr = true
+ unhandled = ii.fallible && !has_wild && (rem.len > 0 || ii.err_n == 0)
+ // Cleanup needs an actual error exit. An exhaustive inline catch also sets ex.flag.
+ fc.sm.einfo[id].r3 = if ex.flag && unhandled: 1 else: 0
  if ex.flag:
-  if fc.in_defer && fc.report && rem.len>0: err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"'?' cannot exit a 'defer' block")
+  if fc.in_defer && fc.report && unhandled: err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"'?' cannot exit a 'defer' block")
   for j..rem.len: fc.add_err(rem[j])
- elif ii.fallible && !has_wild && (rem.len > 0 || ii.err_n == 0):
+ elif unhandled:
   fc.sm.einfo[id].fallible = true
   rn = rem.len; rs = fc.sm.push_strs(rem)
   fc.sm.einfo[id].err_s = rs; fc.sm.einfo[id].err_n = rn

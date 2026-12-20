@@ -37,6 +37,8 @@ pub(super) struct SafetySummaries {
     pub fn_stores_arg: Vec<Box<[u64]>>,
     pub fn_stores_global: Vec<u64>,
     pub fn_closes_arg: Vec<u64>,
+    pub fn_closes_ptr: Vec<u64>,
+    pub indirect_close: bool,
     pub fn_must_close_arg: Vec<u64>,
     pub fn_mutates_param: Vec<u64>,
     pub fn_arena_mut: Vec<u64>,
@@ -175,8 +177,10 @@ impl Checker<'_> {
         if d > 64 { return 0; }
         match arena.get_expr(id).0 {
             Expr::Cast { inner: x, .. } | Expr::AddrOf(x) | Expr::Try(x) => self.direct_mask_ext(arena, *x, fl, wrap, d + 1),
+            Expr::Field { base, .. } if wrap && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.direct_mask_ext(arena, *base, fl, true, d + 1),
             Expr::Index { base: x, .. } if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.direct_mask_ext(arena, *x, fl, true, d + 1),
             Expr::Ident(_) => match self.expr_res.get(&id) {
+                Some(ExprRes::SelfField(..)) if wrap && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => 1,
                 Some(ExprRes::Local(n) | ExprRes::WithField(n, ..)) => {
                     let dm = fl.direct.get(n).copied().unwrap_or(0);
                     if wrap { dm | fl.env.get(n).map_or(0, |v| v.0) } else { dm }
@@ -273,6 +277,27 @@ impl Checker<'_> {
             }
         }
         out
+    }
+
+    pub(super) fn close_receiver(&self, arena: &Arena, call: ExprId, mut r: ExprId, fl: &mut FlowCtx<'_>, mut wrap: bool) {
+        // Dropping an element through a computed address leaves its container live.
+        if !wrap && matches!(self.expr_res.get(&call), Some(ExprRes::Builtin(Builtin::DropVal(_)))) {
+            let field = matches!(arena.get_expr(r).0, Expr::Ident(_) | Expr::Field { .. }) && self.field_pointer(arena, r, fl);
+            if !field && !self.is_inline_drop_target(arena, r, &fl.direct) { return; }
+        }
+        let is_ptr = |id| self.is_ty(id, |t| matches!(t, Ty::Ptr { .. }));
+        if let Expr::Deref(p) = *arena.get_expr(r).0 && !is_ptr(r) { r = p; }
+        // A pointer argument can name the owner itself. A pointer field selects another owner.
+        wrap |= self.field_pointer(arena, r, fl);
+        let mut root = r;
+        while let Expr::Field { base, .. } = arena.get_expr(root).0 {
+            wrap |= is_ptr(root);
+            root = *base;
+        }
+        let via_root = wrap || is_ptr(root) || matches!(self.expr_res.get(&root), Some(ExprRes::WithField(..)));
+        let dm = self.direct_mask_ext(arena, if via_root { root } else { r }, fl, wrap, 0);
+        fl.close |= dm;
+        if wrap { fl.close_p |= dm; }
     }
 
     /// True iff `drop_val(id)` targets a direct param or inline field of `self`/param (not heap element pointer arithmetic).

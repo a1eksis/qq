@@ -1,5 +1,6 @@
 //! Interprocedural flow helpers for local points-to tracking, global/capture aliases, and closures.
 use super::*;
+use super::super::implicit::Binding;
 
 #[derive(Clone, Copy)]
 enum FlowStep { Deref, Slice }
@@ -32,7 +33,10 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn if_flow(&self, arena: &Arena, bind: Option<&str>, cond: ExprId, tb: &[StmtId], elifs: &[(Option<String>, ExprId, Vec<StmtId>)], eb: &[StmtId], fl: &mut FlowCtx<'_>, tail: bool) -> (u64, u64) {
         let cm = self.expr_flow(arena, cond, fl);
-        if let Some(b) = bind { if cm != (0, 0) { let e = fl.env.entry(b.to_string()).or_default(); (e.0, e.1) = (e.0 | cm.0, e.1 | cm.1); } self.track_flow_bind(arena, b, cond, fl); }
+        if let Some(b) = bind {
+            self.flow_drop(fl, Binding::Cond(cond), cm.0);
+            self.bind_projection(arena, b, cond, cm, fl, None);
+        }
         let (mut c0, mut c_acc) = (fl.close, 0u64);
         let mut m = self.stmts_flow(arena, tb, fl, tail);
         c_acc |= fl.close;
@@ -40,7 +44,10 @@ impl Checker<'_> {
             fl.close = c0;
             let ecm = self.expr_flow(arena, *ec, fl);
             c0 = fl.close;
-            if let Some(bn) = ebn { if ecm != (0, 0) { let e = fl.env.entry(bn.to_string()).or_default(); (e.0, e.1) = (e.0 | ecm.0, e.1 | ecm.1); } self.track_flow_bind(arena, bn, *ec, fl); }
+            if let Some(bn) = ebn {
+                self.flow_drop(fl, Binding::Cond(*ec), ecm.0);
+                self.bind_projection(arena, bn, *ec, ecm, fl, None);
+            }
             let bm = self.stmts_flow(arena, b, fl, tail);
             m = (m.0 | bm.0, m.1 | bm.1);
             c_acc |= fl.close;
@@ -56,15 +63,21 @@ impl Checker<'_> {
         let sm = self.expr_flow(arena, scrut, fl);
         let st = self.expr_ty[scrut.0 as usize];
         let (c0, mut c_acc, mut acc) = (fl.close, 0u64, (0, 0));
-        for arm in arms {
+        for (ai, arm) in arms.iter().enumerate() {
+            let key = (scrut, ai);
+            self.flow_drop(fl, Binding::Scrutinee(key), sm.0);
             fl.close = c0;
             if st != NO_TY && let Some((eid, _)) = self.types.enum_id_of(st) {
-                super::super::patterns::bindings(&arm.pat, &self.types.enums[eid.0 as usize], &mut |_, b, ty| {
-                    if sm != (0, 0) {
-                        let e = fl.env.entry(b.to_string()).or_default(); (e.0, e.1) = (e.0 | sm.0, e.1 | sm.1);
-                        if matches!(self.types.get(ty), Ty::Ptr { .. }) { *fl.direct.entry(b.into()).or_default() |= sm.0; }
-                    }
-                    self.track_flow_bind(arena, b, scrut, fl);
+                let en = &self.types.enums[eid.0 as usize];
+                if sm.0 != 0 && !self.drops.implicit.by_site.is_empty() {
+                    super::super::patterns::ignored(&arm.pat, en, |j, i, _| {
+                        self.flow_drop(fl, Binding::Ignored(key, j, i), sm.0);
+                    });
+                }
+                super::super::patterns::bindings(&arm.pat, en, &mut |i, b, ty| {
+                    self.flow_drop(fl, Binding::Payload(key, i), sm.0);
+                    self.bind_projection(arena, b, scrut, sm, fl, None);
+                    if sm.0 != 0 && matches!(self.types.get(ty), Ty::Ptr { .. }) { *fl.direct.entry(b.into()).or_default() |= sm.0; }
                 });
             }
             let am = self.stmts_flow(arena, &arm.body, fl, tail);
@@ -79,13 +92,14 @@ impl Checker<'_> {
     pub(in super::super) fn loop_flow(&self, fl: &mut FlowCtx<'_>, mut step: impl FnMut(&mut FlowCtx<'_>)) {
         let entry = fl.close;
         for _ in 0..8 {
+            let fields = fl.field_ptrs.len();
             let (env, direct, pts, gl) = (fl.env.clone(), fl.direct.clone(), fl.pts.clone(), fl.glob_locals.clone());
             let caps = (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps);
             let values = |f: &FlowCtx<'_>| (f.ret, f.ret_a, f.store, f.store_a, f.mut_slots, f.glob, f.close, f.close_p, f.ret_close, f.mut_p, f.ar_m, f.backing_m);
             let before = values(fl);
             step(fl);
             fl.close |= entry; // A loop may skip the restoring write.
-            if before == values(fl) && env == fl.env && direct == fl.direct && pts == fl.pts && gl == fl.glob_locals
+            if before == values(fl) && env == fl.env && direct == fl.direct && pts == fl.pts && gl == fl.glob_locals && fields == fl.field_ptrs.len()
                 && caps == (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps) { return; }
         }
         for v in fl.env.values_mut() { *v = (fl.all_params, 0); }
@@ -243,7 +257,30 @@ impl Checker<'_> {
         }
     }
 
+    // A local slot can be rebound along just one branch, so a field source survives joins.
+    pub(in super::super) fn field_pointer(&self, arena: &Arena, id: ExprId, fl: &FlowCtx<'_>) -> bool {
+        if !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return false; }
+        let tail = |body: &[StmtId]| match body.last().map(|s| arena.get_stmt(*s).0) {
+            Some(Stmt::Expr(e)) => self.field_pointer(arena, *e, fl),
+            _ => true,
+        };
+        match arena.get_expr(id).0 {
+            Expr::Ident(_) => match self.expr_res.get(&id) {
+                Some(ExprRes::Local(n)) => fl.field_ptrs.contains(n),
+                Some(ExprRes::SelfField(..) | ExprRes::WithField(..) | ExprRes::Capture(..)) => true,
+                _ => false,
+            },
+            Expr::AddrOf(_) => false,
+            Expr::IfExpr { then_body, elifs, else_body, .. } =>
+                tail(then_body) || tail(else_body) || elifs.iter().any(|(_, _, b)| tail(b)),
+            Expr::MatchExpr { arms, .. } => arms.iter().any(|arm| tail(&arm.body)),
+            Expr::Call { .. } => self.forwarded_arg(arena, id, None).is_none_or(|arg| self.field_pointer(arena, arg, fl)),
+            _ => true,
+        }
+    }
+
     pub(in super::super) fn track_flow_bind(&self, arena: &Arena, name: &str, val: ExprId, fl: &mut FlowCtx<'_>) {
+        if self.field_pointer(arena, val, fl) { fl.field_ptrs.insert(name.to_string()); }
         if self.is_global_flow(arena, val, fl) { fl.glob_locals.insert(name.to_string()); }
         let mut refs = Vec::new();
         self.collect_flow_refs(arena, val, fl, &mut refs, 0);
@@ -326,6 +363,7 @@ impl Checker<'_> {
             if v != (0, 0) {
                 let e = fl.env.entry(t.to_string()).or_default();
                 (e.0, e.1) = (e.0 | v.0, e.1 | v.1);
+                fl.field_ptrs.insert(t.to_string());
                 if fl.glob_locals.contains(t) { fl.glob |= v.0 | v.1; }
             }
             if is_g { fl.glob_locals.insert(t.to_string()); }
@@ -370,7 +408,7 @@ impl Checker<'_> {
         let mut sub = FlowCtx {
             rb: fl.rb, ra: fl.ra, sm: fl.sm, sm_a: fl.sm_a, sg: fl.sg, cl: fl.cl, clp: fl.clp, mp: fl.mp, am: fl.am, bm: fl.bm,
             is_ar: fl.is_ar, has_ar: fl.has_ar, fg: fl.fg,
-            env: FxMap::default(), direct: FxMap::default(), pts: FxMap::default(), glob_locals: FxSet::default(),
+            env: FxMap::default(), direct: FxMap::default(), pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(),
             cap_env, cap_dir, cap_glob, cap_write_b: vec![0; cn], cap_write_a: vec![0; cn], addr_caps: 0, in_lambda: true,
             all_params: fl.all_params, mut_slots: fl.mut_slots, record_vec: fl.record_vec,
             has_alloc: fl.has_alloc, in_trust: fl.in_trust, in_arena_trust: fl.in_arena_trust,
@@ -395,6 +433,7 @@ impl Checker<'_> {
                 if wb != 0 || wa != 0 {
                     let e = fl.env.entry(cn_.clone()).or_default(); *e = (e.0 | wb, e.1 | wa);
                     if dm != 0 { *fl.direct.entry(cn_.clone()).or_default() |= dm; }
+                    fl.field_ptrs.insert(cn_.clone());
                     if fl.glob_locals.contains(cn_) { fl.glob |= wb | wa; }
                 }
                 if gl { fl.glob_locals.insert(cn_.clone()); }

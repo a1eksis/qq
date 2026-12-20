@@ -55,8 +55,10 @@ pub fn run_opts(prog: &MirProgram, entry: FnId, args: &[String], allow_os: bool)
     {
         return vm.res;
     }
-    if let Some((v, e)) = vm.exec_fn(entry.0 as usize, &[]) {
-        vm.res.value = v;
+    let entry = entry.0 as usize;
+    if let Some((v, e)) = vm.exec_fn(entry, &[]) {
+        // Only ordinary returns depend on the signature. exit(n) already set the status.
+        vm.res.value = if prog.fns[entry].returns_val { v } else { 0 };
         vm.res.err_tag = e;
     }
     vm.res

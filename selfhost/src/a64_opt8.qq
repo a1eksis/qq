@@ -121,17 +121,17 @@ struct VwScan: stmts, rets, par_mut uint, body_cf bool, loc_tys uint[32]
 
 _scan_vw_e(sm *Sema, cur_fn, fid, id, dep uint, sc *VwScan) bool:
  if id == NO || dep > 16: return false
- ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
+ ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind; if !is_scalar(sm, ei.ty) && sm.ty_size(ei.ty) > 128 { sc.body_cf = false }
  if k in EK_INT,EK_CHAR,EK_BOOL,EK_FLOAT,EK_STR,EK_NONE: return true
  if k == EK_IDENT: return ei.rk in RK_LOCAL,RK_SELF,RK_SELF_FIELD,RK_CONST,RK_CONST_ARR,RK_ENUM_VAL,RK_GLOBAL
  if k == EK_UNARY || k == EK_CAST: return _scan_vw_e(sm, cur_fn, fid, ex.b, dep + 1, sc)
- if k == EK_BINARY: return _scan_vw_e(sm, cur_fn, fid, ex.b, dep + 1, sc) && _scan_vw_e(sm, cur_fn, fid, ex.c, dep + 1, sc)
+ if k == EK_BINARY { if (ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty) && !a64_opt5.is_short_str_eq(sm, ex.a, ex.b, ex.c) { sc.body_cf = false }; return _scan_vw_e(sm, cur_fn, fid, ex.b, dep + 1, sc) && _scan_vw_e(sm, cur_fn, fid, ex.c, dep + 1, sc) }
  if k == EK_INDEX: return !ex.flag && _scan_vw_e(sm, cur_fn, fid, ex.a, dep + 1, sc) && _scan_vw_e(sm, cur_fn, fid, ex.b, dep + 1, sc)
  if k == EK_SLICE: return _scan_vw_e(sm, cur_fn, fid, ex.a, dep + 1, sc) && (ex.b == NO || _scan_vw_e(sm, cur_fn, fid, ex.b, dep + 1, sc)) && (ex.c == NO || _scan_vw_e(sm, cur_fn, fid, ex.c, dep + 1, sc))
  if k == EK_FIELD || k == EK_DEREF: return _scan_vw_e(sm, cur_fn, fid, ex.a, dep + 1, sc)
  if k == EK_STRUCT { sc.body_cf = false; for i..ex.c { if !_scan_vw_e(sm, cur_fn, fid, sm.ctx.lfields[ex.b + i].val, dep + 1, sc): return false }; return true }
- if k == EK_IN { if !_scan_vw_e(sm, cur_fn, fid, ex.a, dep + 1, sc): return false; for i..ex.c { if !_scan_vw_e(sm, cur_fn, fid, sm.ctx.ids[ex.b + i], dep + 1, sc): return false }; return true }
- if k == EK_CHAINED { for i..(ex.d + 1) { if !_scan_vw_e(sm, cur_fn, fid, sm.ctx.ids[ex.a + i], dep + 1, sc): return false }; return true }
+ if k == EK_IN { vt = bk_util.cmp_ty(sm.einfo[ex.a].ty); if sm.is_str_like(vt) || !is_scalar(sm, vt) { sc.body_cf = false }; if !_scan_vw_e(sm, cur_fn, fid, ex.a, dep + 1, sc): return false; for i..ex.c { if !_scan_vw_e(sm, cur_fn, fid, sm.ctx.ids[ex.b + i], dep + 1, sc): return false }; return true }
+ if k == EK_CHAINED { if ex.d > 0 && sm.is_str_like(sm.einfo[sm.ctx.ids[ex.a]].ty) { sc.body_cf = false }; for i..(ex.d + 1) { if !_scan_vw_e(sm, cur_fn, fid, sm.ctx.ids[ex.a + i], dep + 1, sc): return false }; return true }
  if k == EK_IF:
   d = sm.ctx.ifs[ex.a]; r0 = sc.rets; if d.has_bind || d.el_n > 4 || !_scan_vw_e(sm, cur_fn, fid, d.cond, dep + 1, sc): return false
   if !_scan_vw_blk(sm, cur_fn, fid, d.th_s, d.th_n, dep + 1, sc): return false

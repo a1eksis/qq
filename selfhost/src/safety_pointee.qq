@@ -3,7 +3,51 @@ import ast.*; import tys.*; import safety_state.*; import safety_pointer.*
 
 _name(sc *SCtx,p Projection) str: if p.pid==0: "" else: sc.cp_strs[p.pid-1]
 
-close_aliases(sc *SCtx,st *State,vid,cid,fi,ln,col uint,kd str) bool uses alloc mem io:
+// A borrowed field can have an independent lexical cleanup in this scope.
+_live_borrow(sc *SCtx,st *State,v,cid,fi,ln,col uint) bool uses alloc mem io:
+ if v>=st.live.len || (st.live[v]&drop_live.LV_LIVE)==0: return false
+ msg=f"cleanup may also close borrowed owner '{lname(sc,v)}'"
+ emit_e123(sc,cid,fi,ln,col,sc.sm.ctx.sp.take(&msg))
+ true
+
+check_local(sc *SCtx,st *State,vid,ty,cid,fi,ln,col uint) uses alloc mem io:
+ if st.borrows.len==0 || !drop_plan.closes_borrow(sc,ty): return
+ for i..st.borrows.len:
+  b=st.borrows[i]
+  if b.src==vid && b.own!=vid && _live_borrow(sc,st,b.own,cid,fi,ln,col): return
+
+check_temp(sc *SCtx,st *State,id uint,ty uint=NO,consumes bool=false) uses alloc mem io:
+ if !sc.dl.active: return
+ if !consumes && !drop_plan.closes_borrow(sc,if ty==NO: sc.sm.einfo[id].ty else: ty): return
+ own=safety_borrow.expr_owners(sc,id,st)
+ ex=sc.sm.ctx.exprs[id]
+ for i..own.b.len:
+  if _live_borrow(sc,st,own.b[i],id,ex.file,ex.line,ex.col): break
+ own_close(&own)
+
+// A fresh &local also carries the borrows inside the local. Require its
+// original binding and exact address before selecting the whole owner.
+close_pointee(sc *SCtx,st *State,id uint) uint:
+ if id==NO || sc.dl.pointees.len==0 || sc.in_trust || sc.defer_base!=0: return NO
+ sm=sc.sm
+ while sm.ctx.exprs[id].kind in EK_DEREF,EK_ADDROF: id=sm.ctx.exprs[id].a
+ ei=sm.einfo[id]
+ if ei.rk!=RK_LOCAL || ei.ty==NO || !sm.is_ptr(ei.ty): return NO
+ v=sc.dl.pointees.get(ei.r1) else return NO
+ if v>=sc.dl.nloc || sc.dl.elig[v]==0 || sc.dl.loc_info[v].ty!=sm.tys[ei.ty].a: return NO
+ for p in st.pointers:
+  if p.src==ei.r1 && p.field==PTR_ADDRESS && p.own==v && p.via.pid==0:
+   sc.dl.proof_uses++
+   return v
+ NO
+
+close_aliases(sc *SCtx,st *State,vid,cid,fi,ln,col uint,kd str,owner uint) bool uses alloc mem io:
+ if owner!=NO:
+  ty=sc.dl.loc_info[owner].ty
+  _=safety_defer.check_cleanup_borrow(sc,st,owner,ty,cid,fi,ln,col)
+  safety.close_vid(sc,cid,owner,"",fi,ln,col,st,kd,cid|(1<<30),vid)
+  _=state_set_inv(st,vid,invalidated(owner,fi,ln,col),true)
+  return true
  any=false
  for i..st.borrows.len:
   b=st.borrows[i]

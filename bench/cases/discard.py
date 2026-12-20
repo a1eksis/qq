@@ -52,6 +52,10 @@ CASES = [
         ("_=gate(ok) !bad: Leaf{2}", 32737),
         ("_=pack(Leaf{1},gate(ok)?)", 318317),
     ], "pack(x Leaf,n uint) Leaf: x\n"),
+    _discard("propagation", [
+        ("_=reject(Leaf{1},gate(ok)?) catch {bad: record(2)}", 3183127),
+        ("_=reject(Leaf{1},gate(ok)?)", 318317),
+    ], "reject(x Leaf,n uint)!bad uses mem: fail bad\n"),
     _discard("optional", [
         ("_=opt(ok)", 717),
         ("_=opt(ok) ?? Leaf{2}", 2717),

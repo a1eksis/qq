@@ -57,6 +57,15 @@ def check(qq, stage0, wd):
                 assert result.returncode == 1 and json.loads(result.stdout)["errors"][0]["code"] == "E001", result
                 assert lib.read_bytes() == b"f(): print_u(1)\n"
 
+    # Missing operands have the same syntax code inside and outside interpolation.
+    for prefix, suffix in (("main(): _=1+", ""), ('main() uses alloc: use t=f"🙂 {1+', '}"')):
+        path.write_text(prefix + suffix)
+        col = len(prefix.encode()) + 1
+        for q in filter(None, (qq, stage0)):
+            err, = report(q, 1)["errors"]
+            assert (err["code"], err["line"], err["col"]) == ("E010", 1, col), err
+            assert run(q, 1, "--compact").startswith(f"p.qq:1:{col} E010 ".encode())
+
     # Both locations point into source bytes, including after non-ASCII text.
     mutate, read = ' _="é漢"; ', ' _="🔥"; _='
     path.write_text('f() uses alloc:\n b=str.buf_new()\n s=b.as_str()\n'
@@ -69,6 +78,14 @@ def check(qq, stage0, wd):
         assert run(q, 1, "--compact").startswith(f"p.qq:5:{col} E130 ".encode())
         if q == stage0:
             assert json.loads(run(q, 1, "--jsonl")) == err
+
+    # A grouped handler may consume the colon or leave a format suffix. @ marks the offending byte.
+    for code, marked in (("E002", "f() !a|b:@0x"), ("E010", "f() !a | b :7@x"), ("E116", "@f() !a|b:7:0x")):
+        line = ' use s=f"🔥 { ' + marked + ' }"'
+        path.write_text('f() uint!a|b: fail a\nmain() uses alloc:\n' + line.replace("@", "") + "\n")
+        for q in filter(None, (qq, stage0)):
+            err, = report(q, 1)["errors"]
+            assert (err["code"], err["line"], err["col"]) == (code, 3, line.encode().index(b"@") + 1), err
 
     if stage0:
         # A repair, an error and a warning share one report. The legacy stream keeps discovery order.
@@ -127,6 +144,15 @@ def check(qq, stage0, wd):
         path.write_text('f() uses alloc:\n a=str.buf_new()\n _=a<"x"; _=a==1; _=str.buf_new()=="x"\n')
         result = report(q, 1, "--fix", "--dry-run")
         assert len(result["errors"]) >= 3 and not result.get("edits"), result
+
+        # A trailing '?' would propagate from the fallback call, leaving the catch unhandled.
+        before = b"g() uint!open|read: fail read\nfallback() uint: 42\nmain() uint: g() catch open: fallback()\n"
+        path.write_bytes(before)
+        for flags in (("--dry-run",), ()):
+            result = report(q, 1, "--fix", *flags)
+            err, = result["errors"]
+            assert err["code"] == "E112" and not err.get("fix") and not result.get("edits"), result
+            assert path.read_bytes() == before
 
     # A direct memory effect and implicit destruction need one header edit.
     verify("import std/sync\nstruct W: ms sync.Mutex[2]\nf()@: _=W{}\n", " uses mem alloc sync")

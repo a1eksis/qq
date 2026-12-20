@@ -439,10 +439,14 @@ pub(super) fn emit_insert(sm: &SourceMap, diags: &mut DiagBag, code: &'static st
     } else { diags.error(code, span, msg); }
 }
 
-pub(super) fn emit_e112(sm: &SourceMap, diags: &mut DiagBag, span: Span, errs: &ErrSet) {
-    let tags: Vec<&str> = errs.iter().map(String::as_str).collect();
-    let msg = format!("unhandled error(s) '{}': propagate with '?' or handle with 'catch'", tags.join("|"));
-    if let Some(fix) = sm.files.get(span.file.0 as usize).and_then(|f| f.try_fix(span)) {
+pub(super) fn emit_e112(sm: &SourceMap, diags: &mut DiagBag, expr: &Expr, span: Span, errs: &ErrSet) {
+    let msg = if errs.is_empty() {
+        "unhandled fallible expression (use '?' or 'catch')".into()
+    } else {
+        let tags: Vec<&str> = errs.iter().map(String::as_str).collect();
+        format!("unhandled error(s) '{}': propagate with '?' or handle with 'catch'", tags.join("|"))
+    };
+    if matches!(expr, Expr::Call { .. }) && let Some(fix) = sm.files.get(span.file.0 as usize).and_then(|f| f.try_fix(span)) {
         diags.error_fix("E112", span, msg, fix);
     } else { diags.error("E112", span, msg); }
 }

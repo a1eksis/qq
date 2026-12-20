@@ -43,7 +43,7 @@ pub(super) struct Checker<'a> {
     pub mono_fns: FxMap<MonoKey, FnId>,
     pub mono_methods: FxMap<MethodMonoKey, FnId>,
     pub mono_enum_methods: FxMap<(EnumId, String, Vec<TyId>), FnId>,
-    pub lambda_fns: FxMap<(ExprId, Vec<TyId>), FnId>,
+    pub lambda_fns: FxMap<(ExprId, Vec<TyId>), (FnId, Effects)>,
     pub fn_captures: FxMap<FnId, Vec<ScopeBinding>>,
     pub tuple_map: FxMap<Vec<TyId>, StructId>,
     pub fn_type_subst: FxMap<FnId, FxMap<String, TyId>>,
@@ -463,7 +463,7 @@ impl Checker<'_> {
                             id, module: mi, recv: None, recv_enum: None, name: name.clone(), params: Vec::new(), defaults: Vec::new(),
                             ret: self.types.void, ret_inferred: false, fallible: true, errs_explicit: None,
                             errs: ErrSet::new(), declared_effects: Effects::ALL, inferred_effects: Effects::EMPTY,
-                            is_test: true, is_private: true, has_trust: false, has_arena_trust: false, trust_blocks: 0, doc: String::new(), span: *span,
+                            is_test: true, is_private: true, has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: String::new(), span: *span,
                         });
                         self.fn_bodies.push((id, mi, Vec::new(), Vec::new(), body.clone()));
                     }

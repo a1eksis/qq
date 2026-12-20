@@ -175,6 +175,7 @@ pub struct FnSig {
     pub has_trust: bool,
     pub has_arena_trust: bool,
     pub trust_blocks: u32,
+    pub sole_write: bool,
     pub doc: String,
     pub span: Span,
 }

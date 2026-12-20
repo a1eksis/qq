@@ -55,8 +55,7 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn check_safety(&mut self, arena: &Arena, start: usize) {
-        let sum = self.compute_summaries(arena);
+    pub(super) fn check_safety(&mut self, arena: &Arena, start: usize, sum: SafetySummaries) {
         let mut seen = Vec::new();
         for gi in 0..if start == 0 { self.globals.len() } else { 0 } {
             let (gt, init, gspan, gmod, gname) = {

@@ -31,3 +31,36 @@ test "guards and contracts":
  assert(guarded_div(42,6)?==7)
  r=guarded_div(10,0) catch {zero: 123}
  assert(r==123)
+
+_connect_local(mode)!badcert|tcp|tls:
+ connect(mode) catch {timeout|dns: 204}?
+
+test "grouped catch propagates only remaining errors":
+ _=connect(3) catch {timeout|dns: assert(false)}
+ assert(_connect_local(0)?==200)
+ assert(_connect_local(1)?==204)
+ assert(_connect_local(2)?==204)
+ code=_connect_local(3) !tls: 503 !_: 0
+ assert(code==503)
+
+test "grouped inline handlers run once per matching error":
+ for mode,want in [200,204,204,503]:
+  hits=0
+  code=connect(mode) !timeout|dns: { defer hits++; 204 } !_: 503
+  assert(code==want)
+  assert(hits==(if want==204: 1 else: 0))
+  other=connect(mode) !dns|timeout: 204 !_: 503
+  assert(other==want)
+
+test "inner inline catches end at their delimiter before sibling arms":
+ for mode,want in [200,10,20,30]:
+  a=connect(mode) !timeout|dns: { connect(mode) !timeout: 10 !_: 20 } !_: 30
+  b=connect(mode) !timeout|dns: (connect(mode) !timeout: { 10 } !_: 20) !_: 30
+  assert(a==want&&b==want)
+
+struct _CatchFlag: active bool
+_catch_arg(x uint, ok bool) uint: if ok: x else: 0
+
+test "a nested argument can still start with unary negation":
+ v=connect(1) !timeout: _catch_arg(7 !_CatchFlag{false}.active) !_: 0
+ assert(v==7)

@@ -8,7 +8,95 @@ def _run(name, code):
                 profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
 
 
+_LATE_IFACE = """mut total=0
+iface Rate: weight(x uint) uint
+struct RatePer: k uint
+RatePer.weight(x uint) uint: x*k
+value(r Rate,x uint) uint: r.weight(x)
+struct Box<T>: tag uint
+Box<T>.close() uses mem:
+ r=RatePer{3}
+ total+=value(&r,tag)
+main() uses mem:
+ if true: a=Box<word>{4}
+ assert(total==12)
+"""
+
+
+def _late_owners(n):
+    # Each generic destructor introduces a new owning local after ordinary inference.
+    lines = ["mut ticks=0"]
+    for i in range(n):
+        lines.extend((f"struct Wrap{i}<T>: item T", f"Wrap{i}<T>.close() uses mem:", " ticks++"))
+        if i + 1 < n:
+            lines.append(f" child=Wrap{i+1}<T>{{item}}")
+    lines += ["main() uses mem:", " if true: x=Wrap0<uint>{1}", f" assert(ticks=={n})"]
+    return "\n".join(lines) + "\n"
+
+
+def _late_returns(n, result=""):
+    calls = "".join(f"_f{i}<T>(x T){result}: _f{i+1}(x)\n" for i in range(n))
+    return """mut result=0
+struct Box<T>: item T
+Box<T>.close() uses mem: result=_f0(item)
+""" + calls + f"_f{n}<T>(x T){result}: x\n" + """main() uses mem:
+ if true: x=Box<uint>{9}
+ assert(result==9)
+"""
+
+
+_LATE_GLOBAL = """struct Item<T>: n T
+Item<T>.close() uses io: puts("done")
+_make<T>(n T) uint { x=Item<T>{n}; 1 }
+mut cached=_make(7)
+main(): _=0
+"""
+
+
 CASES = [
+    _run("late_owners", _late_owners(40)),
+    _run("late_returns", _late_returns(24)),
+    Case("compose_late_depth", "cap", "check", "err:E020", _late_returns(64, " T"), selfhost_strict=True),
+    _run("late_callback", """mut result=0
+struct Item: x uint
+struct Receipt<T>: val T
+nop(): _=0
+mark(): nop()
+make<T>(): build(mark)
+build<U>(f fn() U) { _=f(); Item{17} }
+read<T>(f fn() T): f().x
+apply<T>(f Fn() T): f().x
+Receipt<T>.close() uses mem:
+ value=make<T>()
+ result+=read(make<T>)+read(|| make<T>())+apply(|| value)
+main() uses mem:
+ if true: r=Receipt<uint>{3}
+ assert(result==51)
+"""),
+    Case("compose_late_global", "cap", "check", "err:E105", _LATE_GLOBAL,
+         must_contain=("cached", "io"), selfhost_strict=True),
+    Case("compose_late_pure", "cap", "check", "pass",
+         _LATE_GLOBAL.replace(' uses io: puts("done")', ': _=n'), selfhost_strict=True),
+    _run("late_iface", _LATE_IFACE),
+    Case("compose_late_iface_missing", "cap", "check", "err:E116",
+         _LATE_IFACE.replace("RatePer.weight", "RatePer.other"), must_contain=("weight",), selfhost_strict=True),
+    Case("compose_late_error", "cap", "check", "err:E104", """struct Box<T>: n T
+gate<T>(x T) uint!bad { x!=0 else other; 2 }
+Box<T>.close(): _=gate(n) !bad: 0
+main(): if true: a=Box<uint>{4}
+""", must_contain=("other",), selfhost_strict=True),
+    Case("compose_late_void", "cap", "check", "err:E116", """struct Box<T>: n T
+finish<T>(x T): return
+Box<T>.close(): item=finish(n)
+main(): if true: a=Box<uint>{4}
+""", selfhost_strict=True),
+    _run("forward_unpack", """struct Row: n uint
+row() { a,_=source(); a }
+source(): (Row{19},true)
+read<T>(v T): v.n
+project<T>(f fn() T): f().n
+main(): assert(read(row())+project(row)==38)
+"""),
     _run("offer_totals", """struct Price<T>: cents T
 enum Offer<T>: Missing, Unit(T), Lot(price T,qty uint)
 cost(item Offer<Price<uint>>) ?uint:

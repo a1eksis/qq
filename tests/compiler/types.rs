@@ -175,6 +175,7 @@ run(k uint) uint !E:
  _ = (g(k) catch { e1: y = 10 })?
  y + 5
 main() uint:
+ _ = g(1) catch { e2: return 0 }
  a = run(1) !_: 99
  b = run(2) !_: 20
  c = run(0) !_: 99

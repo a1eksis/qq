@@ -1,0 +1,19 @@
+import a64_for
+
+max_branch(op word, live uint) uses alloc mem:
+ use code=vec.zeros<word>(live+1)
+ use targets=vec.zeros<uint>(live/64+1)
+ code[0]=op
+ code[live]=0xd65f03c0 // ret after a deleted target at the limit
+ _=a64_for.peep_mark(code.ptr,targets.ptr,code.len)
+ assert(code[0]==op && targets[live/64-1]>>63==1 && targets[live/64]&1==1)
+
+test "A64 tbz and cbz at maximum positive displacement keep both targets":
+ max_branch(0x3603ffe2,8192)
+ max_branch(0xb47fffe2,262144)
+
+test "A64 backedge through a deleted slot marks the self-loop":
+ code word[4]=[0xb4000060,0,0x17ffffff,0xd65f03c0]
+ targets uint[1]
+ _=a64_for.peep_mark(code.ptr,targets.ptr,4)
+ assert(targets[0]&6==6)

@@ -1,8 +1,6 @@
-/// Zero-Boilerplate Compile-Time Reflection JSON & Binary Serde Demo & Benchmark.
-/// Exercises `serde.to_json`, `serde.from_json`, `serde.from_json_into` (partial
-/// nested patch preserving defaults), `serde.to_bin`, `serde.from_bin`, and
-/// `serde.eq` over nested API config structs with every integer/float width,
-/// zero-copy `str`, owning `str.Buf`, tuple, fixed array, and optional.
+/// Use reflection to encode one Config as JSON and compact little-endian binary.
+/// Patch the decoded JSON, check both round trips and time the same payloads.
+/// Plain strings borrow the input. Escaped text needs an owning str.Buf.
 
 import std/serde
 import std/str
@@ -10,8 +8,6 @@ import std/json
 import std/bytes
 import std/os
 import std/io
-
-type Err = badjson | badtype | badnum | overflow | missing | trailing | badbin | eof | baddepth
 
 struct Endpoint:
  host str
@@ -40,38 +36,35 @@ struct Config:
  backup_port ?half
 
 default_config() Config uses alloc:
- p = str.buf_new(); p.push("/v2/ingest?fmt=\"qq\"\n#π")
- b = str.buf_new(); b.push("edge-gw\t🚀")
  Config{
   service = "telemetry-gw",
-  banner = b,
-  primary = Endpoint{host = "ingest.qq.internal", path = p, port = 8443, tls = true, weight = 200, retries = -3},
+  banner = f"edge-gw\t🚀",
+  primary = Endpoint{host = "ingest.qq.internal", path = f"/v2/ingest?fmt=\"qq\"\n#π", port = 8443, tls = true, weight = 200, retries = -3},
   limits = Limits{max_conns = 65536, timeout_ms = 30_000, burst_bias = -512, rate_delta = -100_000, epoch_off = -9_000_000_000, load_cap = 0.875 as f32, target_p99 = 12.375},
   window = (300, true),
   ip = [10, 42, 0, 7],
   backup_port = 8444
  }
 
-run_scenario() (word, word, uint, uint)!Err uses alloc:
+!run_scenario() (word, word, uint, uint) uses alloc:
  cfg = default_config()
- jbuf = str.buf_with_cap(256)
- serde.to_json<Config>(&cfg, &jbuf)
+ jbuf = str.buf_with_cap(512)
+ serde.to_json(&cfg, &jbuf)
  assert(json.validate(jbuf.as_str()))
- jdec = serde.from_json<Config>(jbuf.as_str())?
- assert(serde.eq<Config>(&cfg, &jdec))
- assert(jdec.banner.as_str() == "edge-gw\t🚀" && jdec.primary.path.as_str() == "/v2/ingest?fmt=\"qq\"\n#π")
- // Partial nested JSON patch: updates selected fields while preserving all defaults.
- patched = default_config()
+ decoded = serde.from_json<Config>(jbuf.as_str())?
+ assert(serde.eq(&cfg, &decoded))
+ assert(decoded.banner.as_str() == "edge-gw\t🚀" && decoded.primary.path.as_str() == "/v2/ingest?fmt=\"qq\"\n#π")
+ // Only fields present in the patch should change.
  patch = "{\"unknown_meta\":[1,{\"k\":true}],\"primary\":{\"port\":9443,\"path\":\"/v3/\\u0071q\\n\\uD83D\\uDE00\"},\"limits\":{\"timeout_ms\":5000,\"load_cap\":0.5},\"backup_port\":null}"
- serde.from_json_into<Config>(patch, &patched)?
- assert(patched.primary.port == 9443 && patched.primary.host == "ingest.qq.internal" && patched.primary.path.as_str() == "/v3/qq\n😀")
- assert(patched.limits.timeout_ms == 5000 && patched.limits.max_conns == 65536 && patched.limits.load_cap == (0.5 as f32) && patched.backup_port == none)
- assert(!serde.eq<Config>(&cfg, &patched))
- // Compact deterministic little-endian binary roundtrip.
+ serde.from_json_into(patch, &decoded)?
+ assert(decoded.primary.port == 9443 && decoded.primary.host == "ingest.qq.internal" && decoded.primary.path.as_str() == "/v3/qq\n😀")
+ assert(decoded.limits.timeout_ms == 5000 && decoded.limits.max_conns == 65536 && decoded.limits.load_cap == (0.5 as f32) && decoded.backup_port == none)
+ assert(!serde.eq(&cfg, &decoded))
+ assert(decoded.banner.as_str() == cfg.banner.as_str())
  bbuf = str.buf_with_cap(256)
- serde.to_bin<Config>(&cfg, &bbuf)
+ serde.to_bin(&cfg, &bbuf)
  bdec = serde.from_bin<Config>(bbuf[..])?
- assert(serde.eq<Config>(&cfg, &bdec) && bbuf.len < jbuf.len)
+ assert(serde.eq(&cfg, &bdec) && bbuf.len < jbuf.len)
  (bytes.crc32(jbuf.as_str()), bytes.crc32(bbuf.as_str()), jbuf.len, bbuf.len)
 
 _mb_s(total_bytes, ns uint) uint:
@@ -80,7 +73,7 @@ _mb_s(total_bytes, ns uint) uint:
 _kops_s(iters, ns uint) uint:
  if ns == 0: 0 else: (iters * 1_000_000) / ns
 
-bench_all(iters uint) (uint, uint, uint, uint, uint, uint)!Err uses io alloc:
+!bench_all(iters uint) (uint, uint, uint, uint, uint, uint) uses io alloc:
  cfg = default_config()
  jbuf = str.buf_with_cap(512); serde.to_json<Config>(&cfg, &jbuf)
  bbuf = str.buf_with_cap(256); serde.to_bin<Config>(&cfg, &bbuf)
@@ -115,7 +108,7 @@ const GOLDEN_JCRC word = 0x24ff6549
 const GOLDEN_BCRC word = 0x630aa630
 
 test "serde_demo reflected json, partial patch, binary roundtrip, golden crc":
- jcrc, bcrc, jlen, blen = run_scenario()!_: trap()
+ jcrc, bcrc, jlen, blen = run_scenario()?
  assert(jcrc == GOLDEN_JCRC && bcrc == GOLDEN_BCRC && jlen == 380 && blen == 134)
 
 main() int uses io alloc:

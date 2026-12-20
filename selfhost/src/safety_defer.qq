@@ -217,6 +217,9 @@ _shallow_close(sc *SCtx, sid uint) bool:
 
 check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=NO,path str="",implicit bool=false) bool uses alloc mem io:
  sm=sc.sm; whole=target==NO || sm.einfo[target].rk==RK_LOCAL
+ if path.len==0 && sc.fc.indirect_close:
+  t=if target!=NO && sm.ctx.exprs[target].kind==EK_ADDROF: sm.einfo[sm.ctx.exprs[target].a].ty else: ty
+  safety_pointee.check_local(sc,st,vid,t,cid,fi,ln,col)
  if whole && ty!=NO && vid<st.flags.len && ((st.flags[vid]&FL_PAL)!=0 || safety_field.retained_param(st,vid)):
   elem=sm.vec_buf_elem(ty)
   if elem!=NO && sc.sum.is_owning_ty(sm,elem): safety_field.drop_retained(st,vid,fi,if implicit: 0 else: ln,col)
@@ -244,7 +247,10 @@ check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=
  false
 
 _run_item(sc *SCtx, it Cleanup, st *State, fe *uint) uses alloc mem io:
- if it.kind == CK_PENDING { drop_live.note_temp(sc, it.cid, it.in_trust, false); return }
+ if it.kind == CK_PENDING:
+  safety_pointee.check_temp(sc,st,it.cid)
+  drop_live.note_temp(sc,it.cid,it.in_trust,false)
+  return
  if it.kind == CK_IMP { drop_live.run_imp_cleanup(sc, it, st); return }
  if it.kind == CK_RAII:
   if it.bind_vid < st.flags.len: st.flags[it.bind_vid] = st.flags[it.bind_vid] & (~FL_RAII)
@@ -464,16 +470,16 @@ reset_sctx(sc *SCtx, nloc, self_vid, fid uint, esc_ret, fn_has_mem, skip_send, w
   if warn_leaks:
    if sc.seen_owned.cap < nloc: sc.seen_owned.reserve(nloc)
    trust { memzero(sc.seen_owned.ptr, nloc); sc.seen_owned.len = nloc }
- if sc.cp_strs.len > 0 { sc.cp_strs.clear(); clear_strmap(&sc.cp_map) }
+ if sc.cp_strs.len > 0 { sc.cp_strs.clear(); sc.cp_map.clear() }
  sc.esc_ret = esc_ret; sc.in_trust = false; sc.fn_has_mem = fn_has_mem
  sc.skip_send = skip_send; sc.warn_leaks = warn_leaks; sc.names_built = false
  sc.iter_own.clear(); sc.idx_own.clear(); sc.idx_base=0; sc.match_own.clear()
  sc.splits.clear()
  sc.cleanups.clear(); sc.cl_paths.clear(); sc.cl_vids.clear()
  rsnap_clear(&sc.ret_snap); sc.owned.clear()
- if sc.seen_e122.len > 0: clear_u64map(&sc.seen_e122)
- if sc.seen_e123.len > 0: clear_u64map(&sc.seen_e123)
- if sc.seen_e130.len > 0: clear_u64map(&sc.seen_e130)
- if sc.seen_e131.len > 0: clear_u64map(&sc.seen_e131)
- if sc.seen_e132.len > 0: clear_u64map(&sc.seen_e132)
- if sc.seen_e134.len > 0: clear_u64map(&sc.seen_e134)
+ if sc.seen_e122.len > 0: sc.seen_e122.clear()
+ if sc.seen_e123.len > 0: sc.seen_e123.clear()
+ if sc.seen_e130.len > 0: sc.seen_e130.clear()
+ if sc.seen_e131.len > 0: sc.seen_e131.clear()
+ if sc.seen_e132.len > 0: sc.seen_e132.clear()
+ if sc.seen_e134.len > 0: sc.seen_e134.clear()

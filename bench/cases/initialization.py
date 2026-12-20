@@ -1,4 +1,4 @@
-from . import Case
+from . import ALL_RT_INTERP_PROFILES, Case
 
 CASES = [
     Case(
@@ -122,6 +122,29 @@ bad() void: fall()
 """,
         selfhost_strict=True,
     ),
+    *[
+        Case("result_bare_" + name, "temporal", "check", "err:" + code,
+             decl + "\nmain(): " + call + "\n", selfhost_strict=True)
+        for name, code, decl, call in (
+            ("prefix", "E112", "!f(): _=0", "f()"),
+            ("suffix", "E112", "f()!: _=0", "f()"),
+            ("subtracted", "E112", "f()!bad-bad: _=0", "f()"),
+            ("partial", "E112", "!f<T>(x T): _=x", "f(1) catch {one|two: {}}"),
+            ("defer", "E116", "!f(): _=0", "defer { f() !one: {} }"),
+        )
+    ],
+    Case("result_bare_optional", "temporal", "run", "pass",
+         """read(b bool) ?uint { b else lost; 9 }
+!pick<T>(x T) ?uint: if T.is_int: none else: read(x)?
+probe() ?uint { _=pick(0)?; 7 }
+main():
+ assert((probe() ?? 0)==7)
+ assert((pick(false) catch {lost: none})==none)
+ assert(((pick(true) catch {lost: none}) ?? 0)==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("result_bare_wrapper", "temporal", "run", "pass",
+         "!tick(): _=0\n!get() uint: 3\nrelay(): tick()?\nvalue() uint: get()?\nmain() int { relay(); if value()==3: 0 else: 1 }\n",
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "result_void_tail_err", "temporal", "check", "err:E116",
         """work(x *uint): *x+=1
@@ -163,6 +186,18 @@ main(): _=generic(true,1)
 """,
         min_count=6, must_contain=("missing return value",), selfhost_strict=True,
     ),
+    Case("result_inferred_opt_try_err", "temporal", "check", "err:E116",
+         """get() ?uint: none
+unwrap<T>(x ?T): return x?
+bad(): return get()?
+main() { _=unwrap<uint>(get()); _=get()? }
+""", min_count=3, selfhost_strict=True),
+    Case("result_inferred_opt_try_ok", "temporal", "run", "pass",
+         """main(): assert(f(none)? == none && (f(3)? ?? 0)==7)
+f(x ?uint) { _=x?; _=read(true)?; return lift(7) }
+read<T>(b T) ?uint { b else lost; none }
+lift(n uint): n as ?uint
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "result_empty_callbacks_err", "temporal", "check", "err:E116",
         """apply(cb Fn(bool) uint) uint: cb(true)

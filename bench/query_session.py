@@ -104,6 +104,16 @@ def check_import_targets(qq, cwd):
                 assert same(query, "refs shape.make --count")["out"] == 2
                 assert same(query, "refs shape.Header --count")["out"] == 1
 
+        # Qualified references follow the bound's namespace and local type parameters.
+        (cwd / "shape.qq").write_text('struct Header: n word\nconst LABEL="abc"\nconst LENGTH=3\n')
+        bounds = "head(a byte[Header.size],b byte[LABEL.len],c byte[LENGTH]) uint: a.len+b.len+c.len\n"
+        shadow = 'struct Header: n byte\nconst LABEL="ok"\nconst LENGTH=2\n'
+        for local in ("", shadow, "const Header=1\nstruct LABEL: n word\nstruct LENGTH: n byte\n"):
+            entry.write_text("import shape.*\n" + local + bounds + "read<Header>() uint { a byte[Header.align]; a.len }\n")
+            assert same(query, "c")["ok"]
+            for name in ("Header", "LABEL", "LENGTH"):
+                assert same(query, f"refs shape.{name} --count")["out"] == int(local != shadow)
+
         # The same bridge needs an implicit peer only when no earlier module supplied that name.
         (cwd / "bridge.qq").write_text("read() uint: amount.local()\n")
         (cwd / "otherroot.qq").write_text("local() uint: 1\n")
@@ -223,6 +233,66 @@ def check_project_changes(qq, cwd):
             assert same(query, "c")["ok"] == valid
 
 
+def check_root_edits(qq, cwd):
+    entry, peer = cwd / "main.qq", cwd / "west.qq"
+    helper = "read() uint: 1\nsend() uint uses io { print_u(2); 2 }\n"
+    (cwd / "east.qq").write_text(helper)
+    peer.write_text(helper)
+    text = r"""import west
+const TAG="a\n"
+width(x byte[TAG.len]) uint: x.len
+render() uses alloc:
+ data byte[2]
+ msg=f"item\t{west.read()}"
+ assert(msg.len>width(data))
+"""
+    with session(qq, cwd, entry.name) as query:
+        for mod in ("east", "west"):
+            entry.write_text(text.replace("west", mod))
+            assert same(query, "c", "x render", f"impact {mod}.read --count")["out"] == 1
+        # Same source size and node counts, different decoded length.
+        entry.write_text(text.replace(r"a\n", "abc"))
+        assert same(query, "c")["errors"][0]["code"] == "E116"
+        entry.write_text(text)
+        assert same(query, "x render", "c")["ok"]
+        # An edit to both files must also invalidate the transitive effect check.
+        peer.write_text(helper.replace("read", "give").replace("send", "read"))
+        entry.write_text(text.replace("item", "name"))
+        assert same(query, "c")["errors"][0]["code"] == "E105"
+        fixed = text.replace("read()", "give()")
+        entry.write_text(fixed)
+        assert same(query, "cost", "refs west.give", "c")["ok"]
+        entry.write_text(fixed + "other(\n")
+        assert not same(query, "c")["ok"]
+        for extra, count in (("other() uses alloc: render()\n", 2), ("", 1)):
+            entry.write_text(fixed + extra)
+            assert same(query, "c", "s", "impact west.give --count")["out"] == count
+
+        # Grow past the initial declaration capacity and rename an import.
+        renamed = fixed.replace("import west", "import west as w").replace("west.give", "w.give")
+        more = "".join(f"more{i}() uint: w.give()\n" for i in range(96))
+        for source, hits in ((renamed + more, 97), (fixed, 1)):
+            entry.write_text(source)
+            assert same(query, "c", "refs west.give --count")["out"] == hits
+
+        # A new last declaration can hide a prelude name or introduce an implicit peer.
+        shadow = "struct Vec<T>: len uint\n"
+        load = "peek() uint: east.read()\n"
+        # Renaming alone changes dependencies without changing any table lengths.
+        for extra in ("", shadow, shadow.replace("Vec", "Box"), shadow, "", load, load.replace("east.read", "west.give"), load, ""):
+            entry.write_text("import west\nget(v const *Vec<uint>) uint: v.len\n" + extra)
+            assert same(query, "c")["ok"]
+            assert bool(same(query, "refs vec.Vec --count")["out"]) == (extra != shadow)
+            assert same(query, "refs east.read --count")["out"] == int(extra == load)
+
+    # Recheck an unchanged caller when the second root returns a different borrow.
+    entry.write_text("import west\nforward(a,b str) str: west.pick(a,b)\n")
+    with session(qq, cwd, entry.name, peer.name) as query:
+        for source in ("a", "b", "a"):
+            peer.write_text(f"pick(a,b str) str: {source}\n")
+            assert same(query, "x west.pick", "c", "ownership forward")["return_from"] == [source]
+
+
 def check_ref_order(qq, cwd):
     # Reverse input order and two calls per line exercise path ranking and deduplication.
     (cwd / "items.qq").write_text("struct Item: n uint\nItem.value() uint: n\n")
@@ -247,6 +317,7 @@ def check_ref_order(qq, cwd):
 def check_sigs(qq, cwd):
     dep = cwd / "helper.qq"
     dep.write_text("enum Event: Moved(int)\n")
+    literal = r'"café 東京😀: \"quoted\"\\line\n\t"'
     (cwd / "main.qq").write_text("""import helper
 struct Box<T>: val T
 enum Tag<T>: Some(T), End
@@ -258,11 +329,14 @@ Box.value() T: val
 Tag<T>.present() bool: match self { Tag.Some(_): true, Tag.End: false }
 echo(x Tag<Box<byte>>) Tag<Box<byte>>: x
 Box<X>.other<U>(x U) U: x
-""")
+""" + f"const NOTE={literal}\n")
+    symbol = subprocess.check_output([qq, "sym", "NOTE", "--json", "main.qq"], cwd=cwd, timeout=10)
+    assert json.loads(symbol)["src"] == f"const NOTE={literal}\n"
     for flags in (["--no-deps"], [], ["--layout"]):
         raw = subprocess.check_output([qq, "sigs", "--json", *flags, "main.qq"], cwd=cwd, timeout=10)
         mods = {m["name"]: m for m in json.loads(raw)["modules"]}
         mod = mods["main"]
+        assert mod["consts"][0]["val"] == literal
         enums = {e["name"]: e for e in mod["enums"]}
         assert mod["structs"][0]["type_params"] == enums["Tag"]["type_params"] == ["T"]
         assert enums["Tag"]["payloads"] == [{"name": "Some", "fields": [{"name": "_0", "ty": "T"}]}]
@@ -345,6 +419,8 @@ def check(qq, cwd):
         main.write_text(defaults + 'main(): assert(plus()==4)\ntest "check": main()\n')
         result = same(query, "impact plus", "x main", "safety", "cost", "impact plus --tests")
         assert [x["name"] for x in result["out"]] == ["check"]
+        assert same(query, "impact plus --count")["out"] == 2
+        assert same(query, "impact plus --count --tests", "impact plus --tests --count")["out"] == 1
         assert same(query, "impact main --count --tests")["out"] == 1
         assert not same(query, "impact unknown")["ok"]
         for bad in ("impact", "impact plus --bad", "refs", "refs --count", "refs plus --tests"):
@@ -355,6 +431,7 @@ def check(qq, cwd):
         assert same(query, "refs plus")["out"][0]["src"] == "main(): missing(plus())"
         main.write_text(defaults + "main(): assert(true)\n")
         assert same(query, "cost", "impact plus --count", "refs plus --count")["out"] == 0
+        assert same(query, "impact plus --tests --count")["out"] == 0
         assert same(query, "refs plus")["out"] == []
     # A late edit may change a call target while keeping the same module count.
     leaf_path = cwd / "leaf.qq"
@@ -516,6 +593,8 @@ if __name__ == "__main__":
         check_link_targets(args.qq.resolve(), Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         check_project_changes(args.qq.resolve(), Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        check_root_edits(args.qq.resolve(), Path(tmp))
     print("session checks passed", flush=True)
     if args.bench:
         with tempfile.TemporaryDirectory() as tmp:

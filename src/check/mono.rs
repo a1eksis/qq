@@ -78,7 +78,7 @@ impl Checker<'_> {
         let errs_explicit = f.err_set.as_ref().map(|e| self.resolve_err_set(mi, e, f.span, true, report));
         let (errs, declared_effects) = (errs_explicit.clone().unwrap_or_default(), self.parse_effects(&f.effects, f.span, report));
         let defaults = super::defaults::extract_param_defaults(f);
-        FnSig { id, module: mi, recv, recv_enum: None, name, params, defaults, ret, ret_inferred, fallible: f.fallible || errs_explicit.is_some(), errs_explicit, errs, declared_effects, inferred_effects: Effects::EMPTY, is_test: false, is_private: f.name.starts_with('_'), has_trust: false, has_arena_trust: false, trust_blocks: 0, doc: f.doc.clone(), span: f.span }
+        FnSig { id, module: mi, recv, recv_enum: None, name, params, defaults, ret, ret_inferred, fallible: f.fallible || errs_explicit.is_some(), errs_explicit, errs, declared_effects, inferred_effects: Effects::EMPTY, is_test: false, is_private: f.name.starts_with('_'), has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: f.doc.clone(), span: f.span }
     }
 
     pub(super) fn resolve_type_ctx(&mut self, ctx: &FnCtx, te: &TypeExpr, span: Span) -> TyId {
@@ -430,7 +430,7 @@ impl Checker<'_> {
             Expr::MatchExpr { scrut, arms } => Expr::MatchExpr { scrut: self.clone_expr(a, scrut, mi, s), arms: self.clone_arms(a, &arms, mi, s) },
             Expr::Trust { is_arena, body } => Expr::Trust { is_arena, body: self.clone_stmts(a, &body, mi, s) },
             Expr::Try(i) => Expr::Try(self.clone_expr(a, i, mi, s)),
-            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.clone_expr(a, inner, mi, s), arms: arms.into_iter().map(|x| CatchArm { tag: x.tag, body: self.clone_stmts(a, &x.body, mi, s) }).collect(), propagate },
+            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.clone_expr(a, inner, mi, s), arms: arms.into_iter().map(|x| CatchArm { tags: x.tags, body: self.clone_stmts(a, &x.body, mi, s) }).collect(), propagate },
             Expr::Coalesce { lhs, rhs } => Expr::Coalesce { lhs: self.clone_expr(a, lhs, mi, s), rhs: self.clone_expr(a, rhs, mi, s) },
             Expr::AddrOf(i) => Expr::AddrOf(self.clone_expr(a, i, mi, s)),
             Expr::Deref(i) => Expr::Deref(self.clone_expr(a, i, mi, s)),

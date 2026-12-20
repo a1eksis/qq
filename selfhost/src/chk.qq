@@ -8,20 +8,21 @@ struct EffEdge: callee, next uint, in_trust, drop bool
 
 struct FnCtx:
  sm *Sema
- fn_id, module, recv, sub_s, sub_n, cap_s, cap_n, ms0, me0 uint
+ fn_id, module, recv, sub_s, sub_n, cap_s, cap_n, ms0, me0, infer_from uint
  scopes Vec<ScopeVar>
  depth uint
  withs Vec<WithVar>
  next_lid, inf_ret, empty_return uint
- has_inf, inf_ret_ca, has_callbacks, value_return bool
+ has_inf, inf_ret_ca, has_callbacks, value_return, flow_failed, indirect_close bool
  raised Vec<str>
- eff, decl_eff, drop_eff, loop_d, trust_n uint
+ eff, decl_eff, drop_eff, loop_d uint
+ sole_write bool
  report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, peer_tail, in_probe, warn_leaks bool
  ret_lid uint
  cg_head, eff_head Vec<uint>
  cg_edges Vec<CgEdge>
  eff_edges Vec<EffEdge>
- cg_seen, eff_seen map.U64Map
+ edge_seen map.U64Map
 
 FnCtx.push_scope(): depth++
 FnCtx.pop_scope():
@@ -40,26 +41,20 @@ FnCtx.add_err(tg str) uses alloc:
  if tg.len == 0: return
  for i..raised.len { if raised[i] == tg { return } }
  raised.push(tg)
-FnCtx.record_caller(callee uint) uses alloc mem:
- if !in_fp || !report || fn_id == NO: return
- k = (callee << 32) | fn_id; if cg_seen.has(k): return
- cg_seen.set(k, 1); while cg_head.len <= callee: cg_head.push(NO)
- ei = cg_edges.len; cg_edges.push(CgEdge{caller=fn_id next=cg_head[callee]}); cg_head[callee] = ei
-FnCtx.record_call(callee uint,drop bool=false) uses alloc mem:
- record_caller(callee); if !in_fp || !report || fn_id == NO: return
- k = (fn_id << 34) | (callee << 2) | ((drop as uint)<<1) | (in_trust as uint)
- if eff_seen.has(k): return
- eff_seen.set(k, 1); while eff_head.len <= fn_id: eff_head.push(NO)
- ni = eff_edges.len; eff_edges.push(EffEdge{=callee next=eff_head[fn_id] in_trust drop}); eff_head[fn_id] = ni
+FnCtx.record_caller(callee uint) uses alloc:
+ if in_fp && report && fn_id!=NO: call_graph.record_edge(self,fn_id,callee,false,false,true)
+
+FnCtx.record_call(callee uint,drop bool=false) uses alloc:
+ if in_fp && report && fn_id!=NO: call_graph.record_edge(self,fn_id,callee,in_trust,drop)
 
 FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
  scopes.len = 0; depth = 0; withs.len = 0
  next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false; value_return = false; discard_tail = false; peer_tail = false
  raised.len = 0; eff = 0; drop_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
- in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; trust_n = 0
+ in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; sole_write = false
 
-FnCtx.close() uses alloc { scopes.close(); withs.close(); raised.close(); cg_head.close(); cg_edges.close(); eff_head.close(); eff_edges.close(); cg_seen.close(); eff_seen.close() }
+FnCtx.close() uses alloc { scopes.close(); withs.close(); raised.close(); cg_head.close(); cg_edges.close(); eff_head.close(); eff_edges.close(); edge_seen.close() }
 check(ctx *Ctx) Sema uses alloc mem io: check_ex(ctx,false,false,false,0)
 check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint) Sema uses alloc mem io { sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit); sm }
 
@@ -72,25 +67,28 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
  old_sil = fc.sm.ctx.silent; fc.old_sil = old_sil; fc.sm.ctx.silent = true; fc.in_fp = true; mr0 = fc.sm.mono_rep.len
  ok = _infer_bodies(&fc, &saw_diag)
  any_mono = fc.sm.mono_rep.len > mr0
- if any_mono: clear_u64map(&fc.sm.mono_rep)
+ if any_mono: fc.sm.mono_rep.clear()
  fc.in_fp = false; fc.sm.ctx.silent = old_sil
  if ok:
-  propagate_effects(&fc); _=coll.step_mono_se(fc.sm, ms0, me0, true); ms0 = fc.sm.structs.len; me0 = fc.sm.enums.len
+  call_graph.propagate_effects(&fc); _=coll.step_mono_se(fc.sm, ms0, me0, true); ms0 = fc.sm.structs.len; me0 = fc.sm.enums.len
   for gi..fc.sm.globals.len:
    if fc.sm.globals[gi].val != NO:
     _=_check_global(&fc, gi, true)
     if freestanding: check_glob_fs(fc.sm, gi, fc.eff, fc.called_extern)
   _check_externs(&fc, true)
-  fi = 0
-  while fi < fc.sm.fns.len:
-   if any_mono || fi >= saw_diag.len || saw_diag[fi] != 0: _=_check_fn(&fc, fi)
-   fi++
+  _recheck(&fc, &saw_diag, 0, any_mono)
   _=coll.step_mono_se(fc.sm, ms0, me0, true); fc.ms0 = fc.sm.structs.len; fc.me0 = fc.sm.enums.len; fc.warn_leaks = warn_leaks
   valid = layout.valid(fc.sm, pending)
   if valid:
    nf0 = fc.sm.fns.len
    safety.check_safety_cg(&fc,0,nf0,true,flows)
-   drop_plan.finalize_implicit_drops(&fc); drop_plan.materialize_bodies(fc.sm)
+   drop_plan.finalize_implicit_drops(&fc)
+   if fc.indirect_close: safety.verify_cleanup_inputs(&fc,flows)
+   // Cleanup can add effects to callees of a global initializer.
+   if fc.sm.ctx.errs==0 && fc.sm.drops.fn_cfs.len!=0:
+    for gi..fc.sm.globals.len:
+     if fc.sm.globals[gi].val!=NO: _=_check_global(&fc,gi,true)
+   drop_plan.materialize_bodies(fc.sm)
   // Automatic cleanup can add effects. Emit one complete repair per function.
   for fi2..fc.sm.fns.len: _report_miss_eff(fc.sm, fi2)
   if valid:
@@ -130,25 +128,41 @@ resolve_drops(fc *FnCtx, from, end uint, ui=0, pi=0, rep0=0) uses alloc mem io:
   sm.drops.fn_cf_s[fi] = sm.drops.fn_cfs.len; sm.drops.fn_cf_n[fi] = cfs.len
   for ci..cfs.len: sm.drops.fn_cfs.push(cfs[ci])
 
+// A silent pass can request a final check without emitting an error (e.g. interface boxing).
+_infer_fn(fc *FnCtx, fi uint) bool:
+ sm = fc.sm; pe = sm.ctx.errs; d0 = sm.ctx.diags.len
+ sm.mono_limit_hit = false; sm.fns[fi].pending_global = false
+ changed = _check_fn(fc, fi)
+ real = pe + (sm.ctx.diags.len - d0)
+ fc.need_rep = fc.need_rep || sm.ctx.errs > real || sm.mono_limit_hit
+ sm.ctx.errs = real
+ changed
+
+// Each completed wave can specialize another close method. Use the same
+// inference and convergence checks as source functions on the new suffix.
 check_new_fns(fc *FnCtx, from uint) uses alloc mem io:
  sm = fc.sm; cur = from
- for _pass..32:
-  if cur >= sm.fns.len: break
-  any_fn = false; mr0 = sm.mono_rep.len; pe = sm.ctx.errs; d0 = sm.ctx.diags.len; sm.ctx.silent = true; had_err = false
-  for _inf..16:
-   sm.ctx.errs = pe + (sm.ctx.diags.len - d0); chg = false; i = cur
-   while i < sm.fns.len { if !drop_plan.is_helper(sm, i) { any_fn = true; if _check_fn(fc, i): chg = true }; i++ }
-   if coll.step_mono_se(sm, fc.ms0, fc.me0, false): chg = true
-   had_err = sm.ctx.errs > pe + (sm.ctx.diags.len - d0); if !chg: break
-  any_mr = sm.mono_rep.len > mr0; if any_mr: clear_u64map(&sm.mono_rep)
-  sm.ctx.errs = pe + (sm.ctx.diags.len - d0); sm.ctx.silent = fc.old_sil
-  if !any_fn: break
-  if had_err || any_mr { i = cur; while i < sm.fns.len { if !drop_plan.is_helper(sm, i): _=_check_fn(fc, i); i++ } }
+ while cur < sm.fns.len:
+  while cur < sm.fns.len && drop_plan.is_helper(sm, cur): cur++
+  if cur == sm.fns.len: break
+  use replay = vec.zeros<byte>(sm.fns.len)
+  mr0 = sm.mono_rep.len; sm.ctx.silent = true
+  ok = _infer_bodies(fc, &replay, cur)
+  any_mr = sm.mono_rep.len > mr0; if any_mr: sm.mono_rep.clear()
+  sm.ctx.silent = fc.old_sil; fc.in_fp = false
+  if !ok: return
+  call_graph.propagate_effects(fc)
+  _recheck(fc, &replay, cur, any_mr)
   _=coll.step_mono_se(sm, fc.ms0, fc.me0, true); fc.ms0 = sm.structs.len; fc.me0 = sm.enums.len
   end = sm.fns.len; unp0 = sm.drops.unp_drops.len; pend0 = sm.drops.pend_drops.len; rep0 = sm.drops.rep_acts.len
   safety.check_safety_cg(fc,cur,end)
   resolve_drops(fc, cur, end, unp0, pend0, rep0)
   cur = end
+
+_recheck(fc *FnCtx, replay const *Vec<byte>, fi uint, all bool) uses alloc mem io:
+ while fi < fc.sm.fns.len:
+  if all || fi >= replay.len || replay[fi] != 0: _=_check_fn(fc, fi)
+  fi++
 
 _record_rev(sm *Sema, revs *Vec<uint>, idx, fi, ln, col uint, old_sil bool) bool uses alloc mem io:
  n = sm.globals.len + sm.fns.len; while revs.len < n: revs.push(0)
@@ -156,28 +170,17 @@ _record_rev(sm *Sema, revs *Vec<uint>, idx, fi, ln, col uint, old_sil bool) bool
  if revs[idx] > n - sm.drops.h_fids.len { sm.ctx.silent = old_sil; err_code(sm.ctx, "E116", fi, ln, col, "type inference did not converge, add an explicit type"); return false }
  true
 
-_enqueue_callers(fc *FnCtx, fi uint, dirty *Vec<byte>, pending *Vec<uint>) uses alloc:
- sm = fc.sm; use wl = vec.new<uint>(); wl.push(fi); wi = 0
- while wi < wl.len:
-  u = wl[wi]; wi++
-  if u >= fc.cg_head.len: continue
-  ei = fc.cg_head[u]
-  while ei != NO:
-   c = fc.cg_edges[ei].caller; ei = fc.cg_edges[ei].next
-   if drop_plan.is_helper(sm, c) { if !has_u(&wl, c): wl.push(c) }
-   else { while dirty.len <= c: dirty.push(1); if dirty[c] == 0 { dirty[c] = 1; pending.push(c) } }
-
-_infer_bodies(fc *FnCtx, saw_diag *Vec<byte>) bool uses alloc mem io:
+_infer_bodies(fc *FnCtx, saw_diag *Vec<byte>, from uint=0) bool uses alloc mem io:
+ fc.infer_from=from; fc.has_callbacks=false
  sm = fc.sm; ng = sm.globals.len; has_ext = false
  for xi..sm.externs.len { ex = sm.externs[xi]; if ex.req_n != 0 || ex.ens_n != 0 { has_ext = true; break } }
- roots = ng != 0 || has_ext
+ roots = from==0 && (ng != 0 || has_ext)
  use dirty = vec.with_cap<byte>(sm.fns.len); for _i..sm.fns.len: dirty.push(1)
  use revs = vec.zeros<uint>(ng + sm.fns.len)
- use pending = vec.new<uint>(); phead = 0; next = 0
+ use pending = vec.new<uint>(); phead = 0; next = from; layouts = 0
  while true:
   chg = false
-  if next != 0 && coll.step_mono_types(sm, false) { for di..dirty.len: dirty[di] = 1; pending.len = 0; phead = 0; next = 0; chg = true }
-  for gi..ng:
+  for gi..(if roots: ng else: 0):
    g = sm.globals[gi]
    if g.val != NO:
     gt = _check_global(fc, gi, false)
@@ -186,29 +189,37 @@ _infer_bodies(fc *FnCtx, saw_diag *Vec<byte>) bool uses alloc mem io:
      if !_record_rev(sm, &revs, gi, g.file, g.line, g.col, fc.old_sil): return false
      chg = true
   if chg && next != 0 { for di..dirty.len: dirty[di] = 1; pending.len = 0; next = 0 }
-  if has_ext: _check_externs(fc, false)
+  if roots && has_ext: _check_externs(fc, false)
   while next < sm.fns.len || phead < pending.len:
    while dirty.len < sm.fns.len: dirty.push(1)
    while saw_diag.len < sm.fns.len: saw_diag.push(0)
    fi = if next < sm.fns.len { next++; next - 1 } else { phead++; pending[phead - 1] }
-   dirty[fi] = 0; pe = sm.ctx.errs; d0 = sm.ctx.diags.len; sm.mono_limit_hit = false
-   sm.fns[fi].pending_global=false
-   if _check_fn(fc, fi):
+   dirty[fi] = 0
+   if drop_plan.is_helper(sm, fi): continue
+   if _infer_fn(fc, fi):
     f0 = sm.fns[fi]
     if !_record_rev(sm, &revs, ng + fi, f0.file, f0.line, f0.col, fc.old_sil): return false
-    chg = true; _enqueue_callers(fc, fi, &dirty, &pending)
-   nd = sm.ctx.diags.len - d0; se = (sm.ctx.errs - pe) - nd
-   saw_diag[fi] = if fc.need_rep || se > 0 || sm.mono_limit_hit: 1 else: 0
-   sm.ctx.errs = pe + nd
+    chg = true; call_graph.enqueue_callers(fc, fi, &dirty, &pending)
+   saw_diag[fi] = if fc.need_rep: 1 else: 0
   pending.len = 0; phead = 0
-  if (!roots || !chg) && !infer.resume_callbacks(fc,&dirty,&pending): return true
+  more = (roots && chg) || infer.resume_callbacks(fc,&dirty,&pending)
+  if (more || from!=0) && coll.step_mono_se(sm,fc.ms0,fc.me0,false):
+   layouts++
+   if layouts > sm.structs.len + sm.enums.len:
+    sm.ctx.silent=fc.old_sil
+    _=layout.valid(sm,0)
+    return false
+   for di in from..dirty.len: dirty[di]=1
+   pending.clear(); next=from
+  elif !more: return true
 
 _new_fctx(sm *Sema) FnCtx uses alloc mem:
- nf = sm.fns.len; cap_m = if nf > 64: nf * 4 else: 0
+ nf = sm.fns.len; cap_m = if nf > 64: nf * 3 + sm.ctx.cargs.len / 8 else: 0
+ if cap_m > nf * 6: cap_m = nf * 6
  FnCtx{=sm fn_id=NO recv=NO scopes=vec.with_cap<ScopeVar>(32) inf_ret=T_VOID ret_lid=NO
   cg_head=vec.with_cap<uint>(nf) eff_head=vec.with_cap<uint>(nf)
   cg_edges=vec.with_cap<CgEdge>(cap_m) eff_edges=vec.with_cap<EffEdge>(cap_m)
-  cg_seen=map.u64_with_cap(cap_m) eff_seen=map.u64_with_cap(cap_m)}
+  edge_seen=map.u64_with_cap(cap_m)}
 
 _check_externs(fc *FnCtx, rep bool):
  sm = fc.sm
@@ -235,25 +246,13 @@ _check_global(fc *FnCtx, gi uint, rep bool) uint:
  elif rep && infer.contains_void(sm,t): _=infer.value_error(fc,g.val)
  if rep && (fc.eff & EFF_ENF) != 0 { g2 = sm.globals.ptr[gi]; err_code(sm.ctx, "E105", g2.file, g2.line, g2.col, trust { pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "global '", g2.name, "' initializer performs disallowed effect(s): "), fmt_eff(&sm.ctx.sp, fc.eff & EFF_ENF)) }) }
  t
-_report_miss_errs(sm *Sema, fid uint, raised *Vec<str>):
- f = sm.fns[fid]; sb = str.buf_with_cap(32)
- for i..raised.len:
-  tg = raised[i]; ok = false
-  for j..f.exp_e_n { if sm.strs[f.exp_e_s + j] == tg { ok = true; break } }
-  if !ok { if sb.len > 0: sb.push_byte('|'); sb.push(tg) }
- if sb.len == 0 { sb.close(); return }
- ms = sm.ctx.sp.take(&sb)
- msg = pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' raises undeclared error(s): "), ms)
- if f.decl!=0:
-  fd=sm.ctx.fndecls[(f.decl as uint)-1]
-  if fd.es_n>0:
-   use excluded=mono.resolve_err_set(sm,f.module,fd.es_s,fd.es_n,0,0)
-   for i..excluded.len { for j..raised.len { if excluded[i]==raised[j] { err_code(sm.ctx,"E104",f.file,f.line,f.col,msg); return } } }
-  err_fix_at(sm.ctx,"E104",f.file,f.line,f.col,msg,FX_ADD_ERR,fd.err_at as uint,ms)
- else: err_code(sm.ctx,"E104",f.file,f.line,f.col,msg)
 _report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
  fp = &sm.fns[fid]
- if fp.is_priv || fp.is_test: return
+ if fp.is_priv:
+  miss = fp.inf_eff & (fp.closure_forbid as uint)
+  if miss != 0: closure.report_effects(sm.ctx, fp.file, fp.line, fp.col, miss)
+  return
+ if fp.is_test: return
  ec = if fp.is_mono && fp.sub_n > 0: fp.inf_eff & (~fp.drop_eff) else: fp.inf_eff
  miss = (ec & (~fp.decl_eff)) & EFF_ENF
  if miss == 0: return
@@ -295,16 +294,18 @@ _check_fn(fc *FnCtx, fid uint) bool:
   if !ed { for i..fc.raised.len { if sm.strs[cur.err_s + i] != fc.raised[i] { ed = true; break } } }
   if ed { es = sm.strs.len; for i..fc.raised.len: sm.strs.push(fc.raised[i]); sm.fns[fid].err_s = es; sm.fns[fid].err_n = fc.raised.len; chg = true }
  elif f.has_err_exp:
-  if fc.in_fp { if safety_chk.has_miss_err(sm, fid, &fc.raised) { fc.need_rep = true } }
-  else: _report_miss_errs(sm, fid, &fc.raised)
+  if safety_chk.missing_errors(sm, fid, &fc.raised, !fc.in_fp): fc.need_rep = true
  if fc.has_trust && !sm.fns.ptr[fid].has_trust: sm.fns.ptr[fid].has_trust = true
- sm.fns.ptr[fid].has_arena_trust = fc.has_arena_trust; sm.fns.ptr[fid].trust_n = fc.trust_n; sm.fns.ptr[fid].nlocals = fc.next_lid; sm.fns.ptr[fid].ret_lid = fc.ret_lid
+ sm.fns.ptr[fid].has_arena_trust = fc.has_arena_trust; sm.fns.ptr[fid].sole_write = fc.sole_write; sm.fns.ptr[fid].nlocals = fc.next_lid; sm.fns.ptr[fid].ret_lid = fc.ret_lid
  sm.mono_depth = prev_md; chg
 
 check_trust(fc *FnCtx, s, n, tail_exp uint, is_arena bool) uint uses alloc mem io:
- pe = fc.eff; pt = fc.in_trust; fc.eff = 0; fc.in_trust = true; fc.has_trust = true; fc.trust_n++
+ pe = fc.eff; pt = fc.in_trust; fc.eff = 0; fc.in_trust = true
  if is_arena: fc.has_arena_trust = true
  fc.push_scope(); res = check_block(fc, s, n, tail_exp); fc.pop_scope()
+ if !fc.in_probe:
+  fc.sole_write = !fc.has_trust && fstr.sync_write(fc.sm,s,n)
+  fc.has_trust = true
  fc.eff = pe | (fc.eff & (~EFF_MEM)); fc.in_trust = pt; res
 
 check_block(fc *FnCtx, s uint, n uint, tail_exp uint) uint uses alloc mem io:

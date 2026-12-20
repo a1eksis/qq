@@ -20,7 +20,8 @@ _call_dm(fl *safety_sum.FlowCtx, id, recv, fid uint, ex *Expr, wrap bool, d uint
 direct_mask_ext(fl *safety_sum.FlowCtx, id uint, wrap bool, d uint) uint:
  if id == NO || d > 64 || id >= fl.sm.ctx.exprs.len: return 0
  sm = fl.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ei = &sm.einfo[id]; k = ex.kind
- if ei.rk == RK_SELF: return 1
+ if ei.rk == RK_SELF || (wrap && ei.rk == RK_SELF_FIELD && sm.is_ptr(ei.ty)): return 1
+ if wrap && k == EK_FIELD && sm.is_ptr(ei.ty): return direct_mask_ext(fl, ex.a, true, d + 1)
  if k == EK_CAST: return direct_mask_ext(fl, ex.b, wrap, d + 1)
  if k == EK_ADDROF || k == EK_TRY: return direct_mask_ext(fl, ex.a, wrap, d + 1)
  if k == EK_INDEX && (wrap || sm.is_ptr(ei.ty)): return direct_mask_ext(fl, ex.a, true, d + 1)
@@ -123,8 +124,6 @@ compute_iface_summaries(sm *Sema,sum *safety_sum.SafetySum) uses alloc mem:
  cnt.close()
 
 struct FnPtrCache: fp_tys, taken, clos Vec<uint>, in_fp Vec<byte>
-
-fnptr_cache_close(fc *FnPtrCache) uses alloc { fc.fp_tys.close(); fc.taken.close(); fc.clos.close(); fc.in_fp.close() }
 
 init_fnptr_cache(sm *Sema) FnPtrCache uses alloc mem:
  fp_tys = vec.new<uint>(); taken = vec.new<uint>(); clos = vec.new<uint>(); in_fp = vec.new<byte>()
@@ -382,33 +381,24 @@ is_ar_bi(sm *Sema, is_ar, has_ar *Vec<byte>, id uint) bool:
  tt = sm.tys[t]
  ty_has_ar_c(sm, has_ar, t) || (tt.kind == K_PTR && ty_has_ar_c(sm, has_ar, tt.a))
 
-topo_order(nf uint, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, ord, pos *Vec<uint>) uses alloc:
- if nf == 0: return
- vis = vec.zeros<byte>(nf)
- stk_u = vec.with_cap<uint>(64); stk_e = vec.with_cap<uint>(64); lim = if cg_head.len < nf: cg_head.len else: nf
- for r..nf:
-  if vis[r] != 0: continue
-  vis[r] = 1; stk_u.push(r); stk_e.push(if r < lim: cg_head[r] else: NO)
-  while stk_u.len > 0:
-   top = stk_u.len - 1; ei = stk_e[top]
-   if ei != NO:
-    stk_e[top] = cg_edges[ei].next; c = cg_edges[ei].caller
-    if c < nf && vis[c] == 0 { vis[c] = 1; stk_u.push(c); stk_e.push(if c < lim: cg_head[c] else: NO) }
-   else { ord.push(stk_u[top]); stk_u.truncate(top); stk_e.truncate(top) }
- ord.reverse()
- pos.reserve(nf); for _i..nf: pos.push(NO)
- for i..ord.len: pos[ord[i]] = i
- vis.close(); stk_u.close(); stk_e.close()
-
 zero_bvec(v *Vec<byte>, n uint) uses alloc { v.clear(); if n == 0 { return }; if v.cap < n { v.reserve(n) }; trust { memzero(v.ptr, n); v.len = n } }
 zero_uvec(v *Vec<uint>, n uint) uses alloc { v.clear(); if n == 0 { return }; if v.cap < n { v.reserve(n) }; trust { memzero(v.ptr as *byte, n * 8); v.len = n } }
 grow_uvec(v *Vec<uint>, n uint) uses alloc { if v.len >= n { return }; if v.cap < n { v.reserve(n) }; trust { memzero((v.ptr as uint + v.len * 8) as *byte, (n - v.len) * 8); v.len = n } }
 
-call_close_recv(fl *safety_sum.FlowCtx, recv uint, has_r, cp0 bool):
- if recv == NO { b0 = if has_r: 1 else: 0; fl.close |= b0; if cp0 { fl.close_p |= b0 }; return }
- sm = fl.sm; root = recv; via_pf = sm.is_ptr(sm.einfo[recv].ty)
- while sm.ctx.exprs[root].kind == EK_FIELD { if root != recv && sm.is_ptr(sm.einfo[root].ty) { via_pf = true }; root = sm.ctx.exprs[root].a }
- wrap = via_pf || cp0; tgt = if wrap || sm.is_ptr(sm.einfo[root].ty) || sm.einfo[root].rk == RK_WITH_FIELD: root else: recv
+call_close_recv(fl *safety_sum.FlowCtx, call, recv uint, has_r, wrap bool):
+ if recv == NO { b0 = if has_r: 1 else: 0; fl.close |= b0; if wrap { fl.close_p |= b0 }; return }
+ sm = fl.sm; op = &sm.einfo[sm.ctx.exprs[call].a]
+ // Dropping an element through a computed address leaves its container live.
+ if !wrap && op.rk==RK_BUILTIN && op.r1==BI_DROP_VAL:
+  if !is_direct_drop(fl,recv) && !((sm.ctx.exprs[recv].kind in EK_IDENT,EK_FIELD) && safety_store.field_pointer(fl,recv)): return
+ if sm.ctx.exprs[recv].kind==EK_DEREF && !sm.is_ptr(sm.einfo[recv].ty): recv=sm.ctx.exprs[recv].a
+ // A pointer argument can name the owner itself. A pointer field selects another owner.
+ wrap = wrap || safety_store.field_pointer(fl,recv)
+ root = recv
+ while sm.ctx.exprs[root].kind == EK_FIELD:
+  if sm.is_ptr(sm.einfo[root].ty): wrap = true
+  root = sm.ctx.exprs[root].a
+ tgt = if wrap || sm.is_ptr(sm.einfo[root].ty) || sm.einfo[root].rk == RK_WITH_FIELD: root else: recv
  dm = direct_mask_ext(fl, tgt, wrap, 0)
  fl.close |= dm; if wrap: fl.close_p |= dm
 

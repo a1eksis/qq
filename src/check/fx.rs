@@ -129,6 +129,7 @@ pub(super) struct FnCtx {
     pub peer_tail: bool,
     pub called_extern: bool,
     pub trust_blocks: u32,
+    pub sole_write: bool,
     pub report: bool,
     pub in_probe: bool,
     pub value_return: bool,
@@ -146,7 +147,8 @@ impl FnCtx {
         if !self.type_subst.is_empty() { self.type_subst.clear(); }
         (self.used_effects, self.drop_effects) = (Effects::EMPTY, Effects::EMPTY);
         if !self.raised_errs.is_empty() { self.raised_errs.clear(); }
-        (self.inferred_ret, self.inferred_ret_ca, self.loop_depth, self.in_defer, self.in_trust, self.has_arena_trust, self.declares_mem, self.in_inf_ret_tail, self.called_extern, self.trust_blocks) = (None, false, 0, false, false, false, false, false, false, 0);
+        (self.trust_blocks, self.has_arena_trust, self.sole_write) = (0, false, false);
+        (self.inferred_ret, self.inferred_ret_ca, self.loop_depth, self.in_defer, self.in_trust, self.declares_mem, self.in_inf_ret_tail, self.called_extern) = (None, false, 0, false, false, false, false, false);
     }
 
     #[inline] pub fn lookup_capture(&self, name: &str) -> Option<(usize, TyId, bool)> { self.captures.iter().enumerate().find_map(|(i, (n, t, s))| (n == name).then_some((i, *t, *s == BindingKind::Receiver))) }

@@ -1,0 +1,98 @@
+/// Shared call graph for type inference, effects and ownership summaries.
+
+import ast.*; import tys.*
+// One reverse edge per pair. Its mask distinguishes regular and drop calls
+// inside or outside trust. A function reference alone has no effects.
+record_edge(fc *chk.FnCtx,caller,callee uint,trusted,drop bool,ref_only bool=false) uses alloc:
+ with fc
+ k=(caller<<32)|callee
+ bit=if ref_only: 0 else: 1<<(((drop as uint)<<1)|(trusted as uint))
+ if seen=edge_seen.get(k):
+  if (seen&bit)==bit: return
+  edge_seen.set(k,seen|bit)
+ else:
+  edge_seen.set(k,bit)
+  while cg_head.len<=callee: cg_head.push(NO)
+  cg_edges.push(chk.CgEdge{caller,cg_head[callee]}); cg_head[callee]=cg_edges.len-1
+  if ref_only: return
+ while eff_head.len<=caller: eff_head.push(NO)
+ eff_edges.push(chk.EffEdge{callee,eff_head[caller],trusted,drop}); eff_head[caller]=eff_edges.len-1
+
+enqueue_callers(fc *chk.FnCtx, fi uint, dirty *Vec<byte>, pending *Vec<uint>) uses alloc:
+ sm = fc.sm; use wl = vec.new<uint>(); wl.push(fi); wi = 0
+ while wi < wl.len:
+  u = wl[wi]; wi++
+  if u >= fc.cg_head.len: continue
+  ei = fc.cg_head[u]
+  while ei != NO:
+   c = fc.cg_edges[ei].caller; ei = fc.cg_edges[ei].next
+   if drop_plan.is_helper(sm, c) { if !safety_util.has_u(&wl, c): wl.push(c) }
+   else { while dirty.len <= c: dirty.push(1); if dirty[c] == 0 { dirty[c] = 1; pending.push(c) } }
+
+topo_order(nf uint, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, ord, pos *Vec<uint>) uses alloc:
+ if nf == 0: return
+ vis = vec.zeros<byte>(nf)
+ stk_u = vec.with_cap<uint>(64); stk_e = vec.with_cap<uint>(64); lim = if cg_head.len < nf: cg_head.len else: nf
+ for r..nf:
+  if vis[r] != 0: continue
+  vis[r] = 1; stk_u.push(r); stk_e.push(if r < lim: cg_head[r] else: NO)
+  while stk_u.len > 0:
+   top = stk_u.len - 1; ei = stk_e[top]
+   if ei != NO:
+    stk_e[top] = cg_edges[ei].next; c = cg_edges[ei].caller
+    if c < nf && vis[c] == 0 { vis[c] = 1; stk_u.push(c); stk_e.push(if c < lim: cg_head[c] else: NO) }
+   else { ord.push(stk_u[top]); stk_u.truncate(top); stk_e.truncate(top) }
+ ord.reverse()
+ pos.reserve(nf); for _i..nf: pos.push(NO)
+ for i..ord.len: pos[ord[i]] = i
+ vis.close(); stk_u.close(); stk_e.close()
+
+// Late cleanup specializations only need their callees. Keep all callback
+// targets and captures. Interface dispatch still uses the complete order.
+limit_drop_order(sm const *Sema, from uint, fp const *safety_arena.FnPtrCache, head const *Vec<uint>, edges const *Vec<chk.CgEdge>, ord,pos *Vec<uint>) uses alloc:
+ use needed=vec.zeros<byte>(ord.len)
+ for i..ord.len:
+  if i>=from || sm.fns[i].cap_n!=0 || (i<fp.in_fp.len && fp.in_fp[i]!=0): needed[i]=1
+ // Scan callers first. If recursion needs more passes, retain the full order.
+ for _pass..8:
+  j=ord.len; changed=false
+  while j>0:
+   j--; fi=ord[j]
+   if needed[fi]!=0 || fi>=head.len: continue
+   edge=head[fi]
+   while edge!=NO:
+    e=edges[edge]; edge=e.next
+    if e.caller<ord.len && needed[e.caller]!=0 { needed[fi]=1; changed=true; break }
+  if changed: continue
+  n=0
+  for k..ord.len:
+   fi=ord[k]
+   if needed[fi]!=0 { ord[n]=fi; pos[fi]=n; n++ }
+  ord.truncate(n)
+  return
+
+// Sweep once in declaration order. Only changed effects can wake earlier callers.
+// A generic can keep the same overall effects but lose a drop-only effect.
+propagate_effects(fc *chk.FnCtx) uses alloc:
+ sm=fc.sm; n=fc.eff_head.len
+ use queued=vec.zeros<byte>(n); use pending=vec.new<uint>()
+ next=0; head=0
+ while next<n || head<pending.len:
+  fi=if next<n { next++; next-1 } else { head++; pending[head-1] }
+  queued[fi]=0; ei=fc.eff_head[fi]
+  if ei==NO: continue
+  f=&sm.fns[fi]; cur=f.inf_eff; plain=cur & (~f.drop_eff); mono=f.is_mono && f.sub_n>0
+  while ei!=NO:
+   ed=fc.eff_edges[ei]; cal=&sm.fns[ed.callee]; ef=safety_util.fn_eff(*cal)
+   if ed.in_trust: ef &= ~EFF_MEM
+   cur|=ef
+   if mono && !ed.drop: plain|=ef & (~cal.drop_eff)
+   ei=ed.next
+  only=if mono: cur & (~(plain|f.decl_eff)) else: f.drop_eff
+  if cur==f.inf_eff && only==f.drop_eff: continue
+  f.inf_eff=cur; f.drop_eff=only
+  if fi>=fc.cg_head.len: continue
+  ei=fc.cg_head[fi]
+  while ei!=NO:
+   c=fc.cg_edges[ei].caller; ei=fc.cg_edges[ei].next
+   if c<next && queued[c]==0 { queued[c]=1; pending.push(c) }

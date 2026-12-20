@@ -54,27 +54,40 @@ _parse_arm_block(p *Parser) Span:
  if p.at(TK_COLON) && p.peek_kind(1) == TK_LBRACE: p.bump()
  pstmt.parse_block(p)
 
+_catch_tags(p *Parser) Span:
+ if !p.at_id(): return Span{}
+ m = p.sc.strs.len; wild = false
+ while true:
+  tag = p.expect_id("error tag")
+  if tag.len == 0: break
+  if tag == "_" && !wild:
+   if p.sc.strs.len == m && !p.at(TK_PIPE): return Span{}
+   t = p.toks[p.pos - 1]; wild = true; p.sc.strs.truncate(m)
+   err_code(p.ctx, "E010", p.file, t.line, t.col, "wildcard '_' must stand alone in a catch arm")
+  if !wild: p.sc.strs.push(tag)
+  if !p.eat(TK_PIPE): break
+ p.commit_strs(m)
+
 _parse_catch_arms(p *Parser) Span:
  am = p.sc.carms.len
  if p.eat(TK_LBRACE):
-  pi = p.in_inline_if; p.in_inline_if = false
+  pi = p.in_inline_if; outer = p.no_icatch; p.in_inline_if = false; p.no_icatch = false
   while !p.at(TK_RBRACE) && !p.at(TK_EOF):
    p.skip_nl_doc()
    if p.at(TK_RBRACE) || p.at(TK_EOF): break
-   bef = p.pos; tg = ""; iw = true
-   if p.at_id() { s = p.bump_str(); if s != "_" { tg = s; iw = false } }
+   bef = p.pos; tags = _catch_tags(p)
    pb = p.in_brace; p.in_brace = true; bd = _parse_arm_block(p); p.in_brace = pb
-   p.sc.carms.push(CatchArm{tag=tg is_wild=iw b_s=bd.s b_n=bd.n})
+   p.sc.carms.push(CatchArm{tag_s=tags.s tag_n=tags.n b_s=bd.s b_n=bd.n})
    _=p.eat(TK_SEMI); _=p.eat(TK_COMMA)
    if p.pos == bef: p.bump()
-  p.in_inline_if = pi
+  p.in_inline_if = pi; p.no_icatch = outer
   _=p.expect(TK_RBRACE, "`}`")
  else:
-  tg = ""; iw = true
-  if p.at_id() && p.peek_kind(1) == TK_COLON { s = p.bump_str(); p.bump(); if s != "_" { tg = s; iw = false } }
+  tags = Span{}
+  if p.at_id() && p.peek_kind(1) == TK_COLON { tags = _catch_tags(p); p.bump() }
   pc = p.in_arg; pa = p.stop_as; pb = p.in_brace; pv = p.val_end; p.in_arg = false; p.stop_as = false; p.val_end = 0
-  if p.at(TK_LBRACE) { p.in_brace = true; bd = pstmt.parse_block(p); p.sc.carms.push(CatchArm{tag=tg is_wild=iw b_s=bd.s b_n=bd.n}) }
-  else { one = pstmt.parse_stmt(p); bd = p.one_id(one); p.sc.carms.push(CatchArm{tag=tg is_wild=iw b_s=bd.s b_n=bd.n}) }
+  bd = if p.at(TK_LBRACE) { p.in_brace = true; pstmt.parse_block(p) } else { one = pstmt.parse_stmt(p); p.one_id(one) }
+  p.sc.carms.push(CatchArm{tag_s=tags.s tag_n=tags.n b_s=bd.s b_n=bd.n})
   p.in_arg = pc; p.stop_as = pa; p.in_brace = pb; p.val_end = pv
  commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
 
@@ -141,14 +154,14 @@ _parse_bin(p *Parser, min_p uint) uint:
 _parse_in(p *Parser, val uint) uint:
  im = p.sc.ids.len
  if p.eat(TK_LPAREN):
-  pc = p.in_arg; pa = p.stop_as
-  p.in_arg = false; p.stop_as = false
+  pc = p.in_arg; pa = p.stop_as; ic = p.no_icatch
+  p.in_arg = false; p.stop_as = false; p.no_icatch = false
   while !p.at(TK_RPAREN) && !p.at(TK_EOF):
    bef = p.pos
    iv = _parse_bin(p, 4); p.sc.ids.push(iv)
    _=p.eat(TK_COMMA)
    if p.pos == bef: p.bump()
-  p.in_arg = pc; p.stop_as = pa
+  p.in_arg = pc; p.stop_as = pa; p.no_icatch = ic
   _=p.expect(TK_RPAREN, "`)`")
  else:
   i0 = _parse_bin(p, 4); p.sc.ids.push(i0)
@@ -179,8 +192,8 @@ _parse_unary(p *Parser) uint:
     ct = &p.toks.ptr[p.pos]; t1 = &p.toks.ptr[p.pos + 1]
     if ct.kind == TK_IDENT && pool.is_scalar_name(ct.text) && t1.kind == TK_LPAREN && !t1.ws:
      ty = p.parse_ty(); _=p.expect(TK_LPAREN, "`(`")
-     pc = p.in_arg; pa = p.stop_as; p.in_arg = false; p.stop_as = false
-     inn = parse_expr(p); p.in_arg = pc; p.stop_as = pa; _=p.expect(TK_RPAREN, "`)`")
+     pc = p.in_arg; pa = p.stop_as; ic = p.no_icatch; p.in_arg = false; p.stop_as = false; p.no_icatch = false
+     inn = parse_expr(p); p.in_arg = pc; p.stop_as = pa; p.no_icatch = ic; _=p.expect(TK_RPAREN, "`)`")
      pt = add_te(p.ctx, TyExpr{kind=TE_PTR a=ty})
      cid = _mk_e3(p, EK_CAST, ln, col, pt, inn, 0)
      r = _mk_e3(p, EK_DEREF, ln, col, cid, 0, 0); done = true
@@ -194,7 +207,7 @@ _parse_postfix(p *Parser, skipped uint = 0) uint:
  if p.depth_hit || p.depth >= MAX_NEST { _=p.enter(); p.depth = depth; return p.bad_e() }
  e = 0; ln = 1; col = 1
  if p.pending_eq || p.pos >= p.toks.len:
-  t0 = p.cur(); ln = t0.line; col = t0.col; p.perr("expected expression"); _=p.bump()
+  t0 = p.cur(); ln = t0.line; col = t0.col; p.perr("expected expression", "E010"); _=p.bump()
   e = _mk_eiv(p, EK_INT, ln, col, 0, false)
  else:
   t0 = &p.toks.ptr[p.pos]; k0 = t0.kind; ln = t0.line; col = t0.col; iv = t0.ival; st = t0.start
@@ -245,7 +258,7 @@ _parse_postfix(p *Parser, skipped uint = 0) uint:
    TK_QLBRACK:
     e = _parse_idx(p, e, true, ln, col)
    TK_BANG:
-    if p.no_icatch || !_at_icatch(p): break
+    if p.no_icatch || !p.at_catch_tags(1): break
     e = _parse_icatch(p, e, ln, col)
    _: break
   if _hit_chain(p, depth + skipped): break
@@ -297,8 +310,7 @@ _arg_name(p *Parser) str:
 
 _parse_call(p *Parser, cal uint, tas Span, ln, col uint) uint:
  p.pos++
- sia = p.in_arg; ssa = p.stop_as; sii = p.in_inline_if; sve = p.val_end
- p.in_arg = true; p.stop_as = false; p.in_inline_if = false; p.val_end = 0
+ sf = p.enter_sub(true)
  am = p.sc.cargs.len; tl = p.toks.len
  while p.pos < tl:
   if !p.pending_eq:
@@ -324,7 +336,7 @@ _parse_call(p *Parser, cal uint, tas Span, ln, col uint) uint:
   else:
    bef = p.pos; av = pstmt.parse_bound_value(p); p.sc.cargs.push(CallArg{val=av})
    _=p.eat(TK_COMMA); if p.pos == bef: _=p.bump()
- p.in_arg = sia; p.stop_as = ssa; p.in_inline_if = sii; p.val_end = sve
+ p.leave_sub(sf)
  parsed = if !p.pending_eq && p.pos < tl && p.toks.ptr[p.pos].kind == TK_RPAREN { p.pos++; true } else: p.expect(TK_RPAREN, "`)`")
  ap_s = 0; ap_n = 0
  if p.sc.cargs.len > am:
@@ -340,8 +352,7 @@ _parse_call(p *Parser, cal uint, tas Span, ln, col uint) uint:
 
 _parse_idx(p *Parser, base uint, is_chk bool, ln, col uint) uint:
  p.pos++
- sia = p.in_arg; ssa = p.stop_as; sii = p.in_inline_if; sve = p.val_end
- p.in_arg = false; p.stop_as = false; p.in_inline_if = false; p.val_end = 0
+ sf = p.enter_sub(false)
  ek = EK_INDEX; eb = 0; ec = 0
  if !is_chk && !p.pending_eq && p.pos < p.toks.len && (p.toks.ptr[p.pos].kind in TK_DOTDOT, TK_COLON):
   p.pos++; ek = EK_SLICE; eb = NO
@@ -352,22 +363,21 @@ _parse_idx(p *Parser, base uint, is_chk bool, ln, col uint) uint:
    p.pos++; ek = EK_SLICE; eb = first
    ec = if !p.at(TK_RBRACK): parse_expr(p) else: NO
   else: eb = first
- p.in_arg = sia; p.stop_as = ssa; p.in_inline_if = sii; p.val_end = sve
+ p.leave_sub(sf)
  if !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_RBRACK: p.pos++ else: _=p.expect(TK_RBRACK, "`]`")
  id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
  ep = &p.ctx.exprs.ptr[id]; ep.kind = ek; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = base; ep.b = eb; ep.c = ec; ep.d = 0; ep.s = ""; ep.ival = 0; ep.flag = is_chk; ep.end = 0
  p.ctx.exprs.len = id + 1; id
 
-_at_icatch(p *Parser) bool:
- if !p.at(TK_BANG) || p.peek_kind(1) != TK_IDENT: return false
- k2 = p.peek_kind(2); k2 == TK_COLON || k2 == TK_LBRACE
-
 _parse_icatch(p *Parser, inn uint, ln uint, col uint) uint:
  am = p.sc.carms.len
- while _at_icatch(p):
-  p.bump(); tg = p.expect_id("error tag"); prev = p.no_icatch; p.no_icatch = true
-  bd = _parse_arm_block(p); p.no_icatch = prev; iw = tg == "_"
-  p.sc.carms.push(CatchArm{tag=if iw: "" else: tg is_wild=iw b_s=bd.s b_n=bd.n})
+ // Nested delimiters allow !tag: again. A bare !Flag{...} can start the next argument.
+ while true:
+  p.bump(); tags = _catch_tags(p); outer = p.in_inline_arm
+  p.in_inline_arm = true; p.no_icatch = true
+  bd = if p.pos == p.fmt_at: fstr.parse_tail(p) else: _parse_arm_block(p); p.no_icatch = false; p.in_inline_arm = outer
+  p.sc.carms.push(CatchArm{tag_s=tags.s tag_n=tags.n b_s=bd.s b_n=bd.n})
+  if !p.at(TK_BANG) || !p.at_catch_tags(1): break
  ap = commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
  add_e(p.ctx, Expr{kind=EK_CATCH file=p.file line=ln =col a=inn b=ap.s c=ap.n flag=true})
 
@@ -407,7 +417,7 @@ _parse_primary_slow(p *Parser, k, ln, col, st uint) uint:
    add_e(p.ctx, Expr{kind=EK_TRUST file=p.file line=ln =col a=bd.s b=bd.n flag=ia})
   TK_PIPE|TK_OROR: _parse_lambda(p, ln, col)
   _:
-   p.perr("expected expression"); _=p.bump()
+   p.perr("expected expression", "E010"); _=p.bump()
    _mk_eiv(p, EK_INT, ln, col, 0, false)
 
 _try_paren_cast(p *Parser, ln, col uint) uint:

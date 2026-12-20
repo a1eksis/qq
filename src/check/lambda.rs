@@ -14,7 +14,7 @@ pub(super) fn is_std_pod(m: ModMeta<'_>, mi: usize, name: &str) -> bool {
         | (Some("regex_ext"), "Op") | (Some("time"), "Instant" | "Dur" | "DateTime") | (Some("toml"), "Item" | "Kv")
         | (Some("tar"), "Entry") | (Some("rand"), "Rng") | (Some("async"), "Step" | "Task")
         | (Some("sync"), "Job") | (Some("h2"), "Setting" | "Prio") | (Some("hpack"), "Hdr")
-        | (Some("tls"), "RawExt")
+        | (Some("tls"), "RawExt") | (Some("math3d"), "Vec3" | "Mat4")
     )
 }
 
@@ -126,7 +126,7 @@ impl Checker<'_> {
             }
         }
         let key = (id, ptys.clone());
-        let fid = if let Some(&existing) = self.lambda_fns.get(&key) {
+        let fid = if let Some(&(existing, _)) = self.lambda_fns.get(&key) {
             existing
         } else {
             let fid = FnId(self.fns.len() as u32);
@@ -143,7 +143,7 @@ impl Checker<'_> {
                 fallible: false, errs_explicit: None, errs: ErrSet::new(),
                 declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
                 is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
-                trust_blocks: 0, doc: String::new(), span,
+                trust_blocks: 0, sole_write: false, doc: String::new(), span,
             };
             self.fns.push(sig);
             self.fn_bodies.push((fid, ctx.module, Vec::new(), Vec::new(), body.to_vec()));
@@ -151,7 +151,7 @@ impl Checker<'_> {
             self.callers.push(Vec::new());
             self.eff_callees.push(Vec::new());
             if !ctx.type_subst.is_empty() { self.fn_type_subst.insert(fid, ctx.type_subst.clone()); }
-            self.lambda_fns.insert(key, fid);
+            self.lambda_fns.insert(key, (fid, Effects::EMPTY));
             let bt = self.check_block(arena, &mut lctx, body, exp_ret);
             let rty = exp_ret.unwrap_or_else(|| lctx.inferred_ret.unwrap_or(bt));
             let s = &mut self.fns[fid.0 as usize];
@@ -320,7 +320,14 @@ impl Checker<'_> {
             let ft = tuple.and_then(|t| self.types.structs[t.0 as usize].fields.get(i)).map_or(NO_TY, |f| f.ty);
             let key = super::implicit::Binding::Local(sid, i);
             if nm == "_" {
-                if ft != NO_TY && sum.is_owning_ty(&self.types, ft) { self.drop_ignored(sc, key, ft, span); }
+                if ft != NO_TY && sum.is_owning_ty(&self.types, ft) {
+                    if self.closes_borrow(sum, ft) {
+                        let item = fields.map_or(value, |fs| fs[i].value);
+                        let own = self.expr_owners(arena, item, sum, sc, st);
+                        self.check_live_borrow(sc, st, item, span, own.0.into_iter());
+                    }
+                    self.drop_ignored(sc, key, ft, span);
+                }
                 continue;
             }
             let f_esc = ft != NO_TY && super::safety_util::is_escape_ty(&self.types, ft, &mut Vec::new());

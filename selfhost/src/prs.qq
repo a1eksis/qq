@@ -4,17 +4,13 @@ import ast.*; import tok.*
 MAX_NEST = 512; MAX_CHAIN = 256
 
 struct Mark:
- pos uint
- errs uint
- silent bool
- pending_gt bool
- pending_eq bool
- tdepth uint
- depth uint
+ pos, errs uint
+ silent, pending_gt, pending_eq bool
+ tdepth, depth uint
 
 struct PendItem: name str, flag bool, line, col uint
-struct Frame: kind, mode, bef, saved_ve uint, saved_brace, saved_iif bool
-struct SubFlags: in_arg, stop_as, in_inline_if bool, val_end uint
+struct Frame: kind, mode, bef, saved_ve uint, saved_brace, saved_iif, saved_no_icatch bool
+struct SubFlags: in_arg, stop_as, in_inline_if, no_icatch bool, val_end uint
 
 struct Scratch:
  ids, ids2, ids3 Vec<uint>
@@ -53,8 +49,9 @@ struct Parser:
  file uint
  toks []Tok
  pos uint
- no_icatch, stop_as, in_arg, in_brace, in_inline_if, pending_gt, pending_eq, depth_hit bool
- val_end, tdepth, depth uint
+ no_icatch, in_inline_arm, stop_as, in_arg, in_brace, in_inline_if, pending_gt, pending_eq, depth_hit bool
+ val_end, tdepth, depth, fmt_at uint
+ fmt_tail str
 
 struct Span: s, n uint
 
@@ -73,32 +70,31 @@ parse_module_with(ctx *Ctx, name str, file uint, toks *Vec<Tok>, sc *Scratch) ui
  _parse_mod_raw(ctx, name, file, ta, toks.len, sa)
 
 Parser.enter_sub(ia bool) SubFlags:
- f = SubFlags{=in_arg =stop_as =in_inline_if =val_end}
- in_arg = ia; stop_as = false; in_inline_if = false; val_end = 0
- f
+ f = SubFlags{=in_arg =stop_as =in_inline_if =no_icatch =val_end}
+ in_arg = ia; stop_as = false; in_inline_if = false; no_icatch = false; val_end = 0; f
 
 Parser.leave_sub(f SubFlags):
- in_arg = f.in_arg; stop_as = f.stop_as; in_inline_if = f.in_inline_if; val_end = f.val_end
+ in_arg = f.in_arg; stop_as = f.stop_as; in_inline_if = f.in_inline_if; no_icatch = f.no_icatch; val_end = f.val_end
 
 Parser.one_id(x uint) Span uses alloc { s = ctx.ids.len; ctx.ids.push(x); Span{=s n=1} }
 Parser.commit_ids(m uint) Span uses alloc: commit<uint>(&ctx.ids, &sc.ids, m)
 Parser.commit_strs(m uint) Span uses alloc: commit<str>(&ctx.strs, &sc.strs, m)
 
 Parser.open_frame(mode uint, ind_err str, val_block bool = false, if_branch bool = false) Frame uses alloc mem io:
- sb = in_brace; si = in_inline_if; sv = val_end
+ sb = in_brace; si = in_inline_if; sv = val_end; ic = no_icatch
  if !pending_eq && pos < toks.len:
   k = toks.ptr[pos].kind
   if k == TK_LBRACE:
-   pos++
+   pos++; no_icatch = false
    if mode == 1 { in_brace = true; in_inline_if = false; val_end = if val_block: 1 else: 0 }
    elif mode == 2 { in_inline_if = false; val_end = 0 }
-   return Frame{=kind=1 mode saved_brace=sb saved_iif=si saved_ve=sv}
+   return Frame{=kind=1 mode saved_brace=sb saved_iif=si saved_ve=sv saved_no_icatch=ic}
   if k == TK_COLON:
    pos++
    if pos < toks.len && toks.ptr[pos].kind == TK_NL:
     pos++
     if mode != 0 { in_brace = false; in_inline_if = false; val_end = if mode == 1 && val_block: 2 else: 0 }
-    if pos < toks.len && toks.ptr[pos].kind == TK_INDENT { pos++; return Frame{=kind=2 mode saved_brace=sb saved_iif=si saved_ve=sv} }
+    if pos < toks.len && toks.ptr[pos].kind == TK_INDENT { pos++; no_icatch = false; return Frame{=kind=2 mode saved_brace=sb saved_iif=si saved_ve=sv saved_no_icatch=ic} }
     if ind_err.len > 0: perr(ind_err)
     return Frame{=mode saved_brace=sb saved_iif=si saved_ve=sv}
    if mode == 1 { if if_branch { in_inline_if = true }; val_end = if val_block: 3 else: 0 }
@@ -138,6 +134,7 @@ Parser.frame_step(fr *Frame) uses alloc mem io:
  if pos == fr.bef { if fr.kind == 2: recover_line() else: _=bump() }
 
 Parser.close_frame(fr Frame) uses alloc mem io:
+ if fr.kind in 1, 2: no_icatch = fr.saved_no_icatch
  if fr.kind == 1:
   if !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_RBRACE: pos++ else: _=expect(TK_RBRACE, "`}`")
  elif fr.kind == 2:
@@ -177,6 +174,15 @@ Parser.peek_kind(off uint) uint:
  if off == 0 && pending_eq: return TK_EQ
  idx = pos + off
  if idx < toks.len: toks[idx].kind else: TK_EOF
+
+Parser.at_catch_tags(first uint) bool:
+ i = first
+ while peek_kind(i) == TK_IDENT:
+  k = peek_kind(i + 1)
+  if k == TK_NL && i > first: return pos + i + 1 == fmt_at
+  if k != TK_PIPE: return k == TK_COLON || (i == first && !in_inline_arm && k == TK_LBRACE)
+  i += 2
+ false
 
 Parser.at(k uint) bool:
  if pending_eq: return k == TK_EQ
@@ -234,10 +240,8 @@ Parser.eat(k uint) bool:
   return true
  k == TK_EOF
 
-Parser.perr(msg str) uses alloc mem io:
- if depth_hit: return
- if pos < toks.len: err(ctx, file, toks[pos].line, toks[pos].col, msg)
- else: err(ctx, file, 1, 1, msg)
+Parser.perr(msg str, code str = "") uses alloc mem io:
+ if !depth_hit: err_code(ctx, code, file, cur_line(), cur_col(), msg)
 
 Parser.expect(k uint, what str) bool uses alloc mem io:
  if eat(k): return true

@@ -37,6 +37,19 @@ def check(qq, stage0, wd):
         path.write_text("f(): _=1\n")
         assert report(q, 0, "--stack-limit", "+4096") == {"ok": True}
 
+    # Both locations point into source bytes, including after non-ASCII text.
+    mutate, read = ' _="é漢"; ', ' _="🔥"; _='
+    path.write_text('f() uses alloc:\n b=str.buf_new()\n s=b.as_str()\n'
+                    f'{mutate}b.push("x")\n{read}s.len\n')
+    for q in filter(None, (qq, stage0)):
+        err, = report(q, 1)["errors"]
+        col = len(read.encode()) + 1
+        assert (err["code"], err["line"], err["col"]) == ("E130", 5, col), err
+        assert err["mutation"] == {"file": "p.qq", "line": 4, "col": len(mutate.encode()) + 1}
+        assert run(q, 1, "--compact").startswith(f"p.qq:5:{col} E130 ".encode())
+        if q == stage0:
+            assert json.loads(run(q, 1, "--jsonl")) == err
+
     if stage0:
         # A repair, an error and a warning share one report. The legacy stream keeps discovery order.
         path.write_text("struct H: n uint, text str\nH.close(): n=0\nf(): _=H{1,\"q\"}.text\ng(): print_u(1)\n")

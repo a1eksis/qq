@@ -1,0 +1,277 @@
+"""Constant strings and reflected fields must obey the same rules as ordinary code."""
+from . import ALL_RT_INTERP_PROFILES, Case
+from .destruction import _TRACE
+
+_LABELS = (("labels.qq", r'''const A="x\0y"
+const EMPTY str=""
+const CRLF="\r\n"
+const _HIDDEN="private"
+'''),)
+
+
+def _run(name, code, **kwargs):
+    return Case("reflect_" + name, "temporal", "run", "pass", code,
+                profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True, **kwargs)
+
+
+def _check(name, expected, code, **kwargs):
+    return Case("reflect_" + name, "cap", "check", expected, code,
+                selfhost_strict=True, **kwargs)
+
+
+CASES = [
+    _run("strings", r'''import labels
+const N=A.len
+const A=labels.A
+const B="\x78\x00\x79"
+const C="x\0z"
+const W="💡"
+const RAW=r"\\Ab"
+const D="\xff\x80"
+const SAME=A==B
+read(s str=A) str: s
+kind(s str) uint:
+ match s:
+  B|C: 1
+  labels.CRLF|labels.EMPTY: 2
+  W: 3
+  _: 4
+main():
+ assert(N==3&&SAME&&read()==A&&read(C)==C)
+ assert(A[1]==0&&A!="x"&&A!=C&&B==A&&labels.A==A)
+ assert(W.len==4&&RAW.len==4&&D.len==2&&D[0]==255&&D[1]==128)
+ assert(kind(A)==1&&kind(C)==1&&kind(W)==3&&kind("")==2&&kind("x")==4&&kind(labels.CRLF)==2)
+''', extra_files=_LABELS),
+    _run("ordinary_field", """const X byte=255
+struct Info: name str
+probe(v Info) uint:
+ if v.name=="": return 9
+ if X+1==0&&0-1>0: return 1
+ 0
+main(): assert(probe(Info{"x"})==1&&probe(Info{""})==9)
+"""),
+    _check("ordinary_range", "err:E116", """const X byte=1
+struct Info: name str
+probe(v Info) uint:
+ if v.name=="": return 9
+ if X>256: return 1
+ 0
+"""),
+    _run("prune", """const I="int"
+const U="uint"
+classify<T>(v T) uint:
+ match T.kind:
+  I|U: 1
+  "bool": 2
+  _: 3
+pick<T>(v T,b bool) uint:
+ if T.is_int: return v+1
+ elif b: return 3
+ else: return 9
+choose<T>(v T,b bool) uint:
+ x=if b: 3
+ elif T.kind=="str": 9
+ else: v+1
+ x
+early<T>(v T) uint:
+ x=if T.kind=="str" { return 3 } else { v+1 }
+ x
+main():
+ assert(classify(3)==1&&classify(-1)==1&&classify(false)==2&&classify("x")==3)
+ assert(pick(4,true)==5&&pick("x",true)==3&&pick("x",false)==9)
+ assert(choose(4,false)==5&&choose("x",true)==3&&choose("x",false)==9)
+ assert(early("x")==3&&early(4)==5)
+"""),
+    _run("scopes", _TRACE + """probe<T>(v T) uses mem:
+ if T.is_int:
+  a=Leaf{1}
+  defer record(2)
+ record(3)
+ match T.kind:
+  "uint":
+   use b=Leaf{4}
+   defer record(5)
+  _: record(6)
+ record(7)
+main() uses mem:
+ probe(1)
+ assert(trace==213547&&count==6)
+ probe(false)
+ assert(trace==213547367&&count==9)
+"""),
+    _run("types", """struct Box<T>: v T
+struct Foo: x uint,y bool
+copy<T>(p *T,q *T):
+ for f in T.fields:
+  x f.type=f.get(p)
+  t=Box<f.type>{x}
+  *f.ptr(q)=t.v
+main():
+ a=Foo{7,true}
+ b=Foo{}
+ copy(&a,&b)
+ assert(b.x==7&&b.y)
+"""),
+    _run("returns", """struct Box: value uint
+first<T>(p *T) *uint:
+ for f in T.fields: return f.ptr(p)
+read(p *Box) uint:
+ for f in Box.fields:
+  if f.name=="value": return f.get(p)
+main():
+ x=Box{1}
+ p=first(&x)
+ *p=9
+ assert(read(&x)==9)
+"""),
+    _run("nested", """struct Node<T>: value T,next ?*Node<T>
+total<T>(v T) uint:
+ s=0
+ for i,f in T.fields:
+  assert(i==f.index)
+  if f.type.kind=="opt":
+   if nx=f.get(v): s+=total(*nx)
+  else: s+=f.get(v)
+ s
+digits<T>(v T) uint:
+ assert(T.kind=="tuple"&&T.field_count==2)
+ s=0
+ for i,f in T.fields:
+  assert(f.index==i&&f.offset==i*8&&f.align==8)
+  if f.type.kind=="tuple":
+   for j,g in f.type.fields:
+    assert(g.offset==j*8)
+    s=s*10+g.get(f.get(v))
+  else: s=s*10+f.get(v)
+ s
+main():
+ a=Node<uint>{4,none}
+ b=Node<uint>{3,&a}
+ assert(total(b)==7&&digits((1,(2,3)))==123)
+"""),
+    _run("drop", _TRACE + """struct Pair: a,b Leaf
+Pair.close() uses mem:
+ for f in Pair.fields: drop_val(f.ptr(self))
+probe(stop bool) uses mem:
+ p=Pair{Leaf{1},Leaf{2}}
+ if stop: return
+ p.close()
+main() uses mem:
+ probe(true)
+ probe(false)
+ assert(trace==1212&&count==4)
+"""),
+    _run("loop_exits", _TRACE + """struct R: a,b,c uint
+get(i uint) ?uint:
+ if i==1: return none
+ i+1
+probe<T>(v T) uses mem:
+ for i,f in T.fields:
+  use a=Leaf{i+1}
+  x=get(i) else break
+  if i==2: continue
+  record(x)
+ assert(trace==112&&count==3)
+ for i,f in T.fields:
+  defer record(i+1)
+  x=get(i) else continue
+  if i==2: break
+  record(x)
+ assert(trace==1121123&&count==7)
+ for i,f in T.fields:
+  x=match i { 1: continue; _: i+1 }
+  record(x)
+main() uses mem:
+ probe(R{})
+ assert(trace==112112313&&count==9)
+"""),
+    _run("shadow", """struct R: a,b,c uint
+struct Info: name uint
+value() ?uint: 3
+probe<T>(v T) uint:
+ a=[Info{5},Info{6}]
+ seen=0
+ for i,f in T.fields:
+  n=0
+  for i..2: n=n*10+i
+  for f in a: n=n*10+f.name
+  if i=value(): n=n*10+i
+  assert(n==1563&&i==f.index)
+  seen+=i
+ seen
+main(): assert(probe(R{})==3)
+"""),
+    _check("pruned_private", "err:E113", """import labels
+probe<T>(v T) bool:
+ if T.kind=="str"&&labels._HIDDEN=="private": return true
+ false
+main(): assert(probe(""))
+""", extra_files=_LABELS),
+    _check("pattern_private", "err:E113", """import labels
+probe<T>(v T) uint:
+ match T.kind:
+  labels._HIDDEN: 1
+  _: 2
+main(): assert(probe("")==2)
+""", extra_files=_LABELS),
+    _check("const_cycle", "err:E124", 'const A str=B\nconst B str=A\n'),
+    _check("const_type", "err:E116", 'const A="s"\nconst X uint=A\n'),
+    _check("invariant", "err:E108", """struct R: a,b uint
+probe():
+ for f in R.fields inv missing: _=f.name
+"""),
+    _check("filter_fallthrough", "err:E116", """struct R: a uint
+probe(p *R,ok bool) *uint:
+ for f in R.fields if ok: return f.ptr(p)
+"""),
+    _check("field_arity", "err:E111", """struct R: a uint
+probe(p *R):
+ for f in R.fields: _=f.get(p,p)
+"""),
+    _check("local", "err:E122", """struct R: a uint
+probe() *uint:
+ x=R{3}
+ for f in R.fields: return f.ptr(&x)
+"""),
+    _check("const", "err:E114", """struct R: a uint
+probe(p const *R):
+ for f in R.fields: *f.ptr(p)=3
+"""),
+    _check("std_storage", "err:E105", """import std/vec
+probe<T>(p *T):
+ for f in T.fields:
+  if f.name=="len": *f.ptr(p)=2
+check(p *Vec<uint>): probe(p)
+"""),
+    *[
+        _check("alias_" + field, expected, f"""struct R: a,b uint
+put(x,y *uint) {{ *x=3; *y=4 }}
+probe(p *R):
+ for f in R.fields:
+  if f.name=="a": put(f.ptr(p),&p.{field})
+""")
+        for field, expected in (("a", "err:E132"), ("b", "pass"))
+    ],
+    *[
+        _check("view_" + field, expected, f"""import std/vec
+struct Row: n uint
+struct R: a,b Vec<Row>
+probe(p *R) uses panic:
+ for f in R.fields:
+  if f.name=="a":
+   r=&f.get(p)[0]
+   p.{field}[0]=Row{{r.n}}
+   r.n=42
+""")
+        for field, expected in (("a", "err:E130"), ("b", "pass"))
+    ],
+    *[
+        _check("receiver_" + origin, expected, f"""import std/str
+struct Doc: body Buf
+probe(p *Doc,out *str) uses alloc:
+ x=Doc{{str.buf_new()}}
+ for f in Doc.fields: *out=f.ptr({origin}).as_str()
+""")
+        for origin, expected in (("x", "err:E122"), ("p", "pass"))
+    ],
+]

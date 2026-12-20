@@ -194,7 +194,7 @@ impl Checker<'_> {
                         let pa = self.is_param_alias_expr(arena, *v, sum, sc, st);
                         self.move_views(sc, st, *v, vt, (2, sid.0), name);
                         let e = self.safety_expr(arena, *v, sum, sc, st, Dest::Move);
-                        let o = self.expr_owners(arena, *v, sum, sc, st);
+                        let o = self.binding_owners(arena, *v, vt, sum, sc, st);
                         (e, pa, o)
                     }
                     None => {
@@ -312,10 +312,10 @@ impl Checker<'_> {
         let dest = if matches!(te, Expr::Ident(n) if n == "_") { Dest::Discard }
             else if op == AssignOp::Set { Dest::Move } else { Dest::Read };
         let mut val_esc = self.safety_expr(arena, value, sum, sc, st, dest);
-        let own = if op == AssignOp::Set { self.expr_owners(arena, value, sum, sc, st) } else { Default::default() };
+        let tt = self.expr_ty[target.0 as usize];
+        let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
         if pushed { sc.index_roots.pop(); }
 
-        let tt = self.expr_ty[target.0 as usize];
         let tt_in = if tt != NO_TY { self.types.unwrap_opts(tt) } else { NO_TY };
         if op == AssignOp::Set && matches!(arena.get_expr(value).0, Expr::ArrayLit(_)) && tt_in != NO_TY && self.types.is_slice_like(tt_in) { val_esc = true; }
         if op == AssignOp::Set && let Expr::Ident(n) = te && self.is_local_expr(target) {

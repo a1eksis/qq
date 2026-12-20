@@ -1,7 +1,7 @@
 /// Recursive-descent parser core: state, lookahead, backtracking, and type parsing.
 
 import ast.*; import tok.*
-MAX_NEST = 512
+MAX_NEST = 512; MAX_CHAIN = 256
 
 struct Mark:
  pos uint
@@ -192,7 +192,7 @@ Parser.at_id() bool:
  !pending_eq && pos < toks.len && toks[pos].kind == TK_IDENT
 
 Parser.at_member_id() bool:
- !pending_eq && pos < toks.len && (toks[pos].kind == TK_IDENT || toks[pos].kind == TK_WITH)
+ !pending_eq && pos < toks.len && (toks[pos].kind == TK_IDENT || toks[pos].kind == TK_WITH || toks[pos].kind == TK_TYPE)
 
 Parser.at_clause_kw(kw str, in_body bool) bool:
  if pending_eq || pos >= toks.len || toks[pos].kind != TK_IDENT || toks[pos].text != kw: return false
@@ -263,6 +263,7 @@ Parser.expect_id(what str) str uses alloc mem io:
 
 Parser.expect_member_id(what str) str uses alloc mem io:
  if !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_WITH { pos++; return "with" }
+ if !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_TYPE { pos++; return "type" }
  expect_id(what)
 
 Parser.skip_nl():
@@ -295,7 +296,7 @@ Parser.recover_line():
 
 Parser.enter() bool uses alloc mem io:
  if depth_hit || depth >= MAX_NEST:
-  if !ctx.silent && !depth_hit { depth_hit = true; t = cur(); err_code(ctx, "E020", file, t.line, t.col, "nesting depth limit exceeded"); pos = toks.len }
+  if !ctx.silent && !depth_hit { depth_hit = true; t = cur(); err_code(ctx, "E020", file, t.line, t.col, pool.join_u(&ctx.sp, "nesting depth exceeds maximum of ", MAX_NEST)); pos = toks.len }
   return false
  depth++; true
 
@@ -329,7 +330,7 @@ Parser.starts_ty_at(i uint) bool:
   if i + 1 < toks.len:
    k1 = toks[i + 1].kind
    if k1 == TK_LBRACK: return true
-   if k1 == TK_DOT && i + 2 < toks.len && toks[i + 2].kind == TK_IDENT && pool.is_upper(toks[i + 2].text):
+   if k1 == TK_DOT && i + 2 < toks.len && (toks[i + 2].kind == TK_TYPE || (toks[i + 2].kind == TK_IDENT && pool.is_upper(toks[i + 2].text))):
     return true
   return false
  if k in TK_STAR, TK_CONST, TK_LBRACK, TK_QUESTION, TK_QLBRACK, TK_FN:
@@ -398,7 +399,7 @@ Parser.parse_ty(named bool = false) uint uses alloc mem io:
  if r == NO:
   first = expect_id("type name")
   md = ""; nm = first
-  if !pending_gt && !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_DOT { pos++; md = first; nm = expect_id("qualified type name") }
+  if !pending_gt && !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_DOT { pos++; md = first; nm = expect_member_id("qualified type name") }
   if md.len == 0 && nm == "void": r = add_te(ctx, TyExpr{kind=TE_VOID})
   else:
    base = NO

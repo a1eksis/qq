@@ -89,7 +89,7 @@ pub(super) struct PendingMono {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ConstVal { Int(i128), Float(f64) }
+pub(super) enum ConstVal { Int(i128), Float(f64), Str(u32) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum TypeNode { Struct(StructId), Enum(EnumId) }
@@ -176,7 +176,9 @@ impl Checker<'_> {
 
     #[inline]
     pub(super) fn const_res(&self, ct: TyId, raw: u64) -> ExprRes {
-        if self.types.is_float(ct) { ExprRes::FloatConst(f64::from_bits(raw)) } else { ExprRes::Const(raw) }
+        if ct == self.types.str_ { ExprRes::ConstStr(raw as u32) }
+        else if self.types.is_float(ct) { ExprRes::FloatConst(f64::from_bits(raw)) }
+        else { ExprRes::Const(raw) }
     }
 
     #[inline]
@@ -211,6 +213,7 @@ impl Checker<'_> {
     pub(super) fn resolve_type_expr_node(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Option<TyId> {
         let (e, span) = arena.get_expr(id);
         match e {
+            Expr::Ident(n) if let Some(ty) = super::reflect::parse_rf_ty(n) => Some(ty),
             Expr::Ident(n) if !self.is_value_ident(ctx, n) => {
                 ctx.type_subst.get(n).copied().or_else(|| self.resolve_unqual_type(ctx.module, n, span, ctx.report).unwrap_or(Some(self.types.error)))
             }
@@ -277,7 +280,7 @@ impl Checker<'_> {
         Ok(idx)
     }
 
-    pub(super) fn check_compat_expr(&mut self, ctx: &FnCtx, eid: ExprId, from: TyId, to: TyId, span: Span) {
+    pub(super) fn check_compat_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, from: TyId, to: TyId, span: Span) {
         let to_in = self.types.unwrap_opts(to);
         if !ctx.report {
             if let Ty::Iface(iid) = *self.types.get(to_in) && let Ty::Ptr { is_const: false, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) { self.ensure_iface_methods(sid, iid, span); }
@@ -287,7 +290,7 @@ impl Checker<'_> {
             self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             return;
         }
-        if self.types.can_widen(from, to) { return; }
+        if self.types.can_widen(from, to) || self.fits_result(arena, eid, from, to_in) { return; }
         if let Ty::Iface(iid) = *self.types.get(to_in) {
             if let Ty::Ptr { is_const, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) {
                 if is_const {
@@ -320,11 +323,11 @@ impl Checker<'_> {
     pub(super) fn is_const_lvalue(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
         let ty_at = |e: ExprId| (self.expr_ty[e.0 as usize] != NO_TY).then(|| self.types.get(self.expr_ty[e.0 as usize]));
         match arena.get_expr(id).0 {
-            Expr::Ident(n) => self.is_const_array_expr(arena, ctx, id) || (!ctx.withs.is_empty() && ctx.lookup(n).is_none()
+            Expr::Ident(n) => self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) || (!ctx.withs.is_empty() && ctx.lookup(n).is_none()
                 && ctx.withs.iter().rev().find(|(_, sid)| self.types.structs[sid.0 as usize].field_index(n).is_some())
                     .is_some_and(|(wn, _)| ctx.lookup(wn).is_some_and(|t| matches!(self.types.get(t), Ty::Ptr { is_const: true, .. })))),
             Expr::Deref(inner) => ty_at(*inner).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. })),
-            Expr::Field { base, .. } => self.is_const_array_expr(arena, ctx, id) || match ty_at(*base) {
+            Expr::Field { base, .. } => self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) || match ty_at(*base) {
                 Some(Ty::Ptr { is_const, .. }) => *is_const,
                 Some(Ty::Struct(_)) => self.is_const_lvalue(arena, ctx, *base),
                 _ => false,
@@ -394,7 +397,7 @@ impl Checker<'_> {
                 }
             } else if b == Builtin::Store && i == 1 {
                 let vt = self.check_expr(call.arena, ctx, a.value, dst_inner);
-                if let Some(et) = dst_inner { self.check_compat_expr(ctx, a.value, vt, et, sp); }
+                if let Some(et) = dst_inner { self.check_compat_expr(call.arena, ctx, a.value, vt, et, sp); }
             } else if b == Builtin::MemCopy && i == 1 {
                 let st = self.check_expr(call.arena, ctx, a.value, None);
                 if ctx.report && st != self.types.error && !matches!(self.types.get(st), Ty::Ptr { .. }) {
@@ -402,7 +405,7 @@ impl Checker<'_> {
                 }
             } else {
                 let lt = self.check_expr(call.arena, ctx, a.value, Some(self.types.u64_));
-                if i < want { self.check_compat_expr(ctx, a.value, lt, self.types.u64_, sp); }
+                if i < want { self.check_compat_expr(call.arena, ctx, a.value, lt, self.types.u64_, sp); }
             }
         }
         if b == Builtin::Load { dst_inner.unwrap_or(self.types.u64_) } else { self.types.void }
@@ -421,7 +424,7 @@ impl Checker<'_> {
                     Ty::Ptr { is_const: false, inner } if inner == self.types.u32_ => {}
                     _ => self.diags.error("E116", sp, format!("'sha256_block' expects '*word' as argument 1, got '{}'", self.types.display(at))),
                 }
-            } else if i == 1 { self.check_compat_expr(ctx, a.value, at, cpb, sp); }
+            } else if i == 1 { self.check_compat_expr(call.arena, ctx, a.value, at, cpb, sp); }
         }
         self.types.void
     }
@@ -442,7 +445,7 @@ impl Checker<'_> {
         }
         for (k, a) in call.args.iter().enumerate().skip(1) {
             let t = self.check_expr(call.arena, ctx, a.value, (is_realloc && k == 1).then_some(u));
-            if is_realloc && k == 1 { self.check_compat_expr(ctx, a.value, t, u, call.arena.get_expr(a.value).1); }
+            if is_realloc && k == 1 { self.check_compat_expr(call.arena, ctx, a.value, t, u, call.arena.get_expr(a.value).1); }
         }
         if is_realloc { self.types.ptr(false, u8t) } else { self.types.void }
     }
@@ -461,7 +464,7 @@ impl Checker<'_> {
         for (k, a) in call.args.iter().enumerate().skip(1) {
             let exp = rest.get(k - 1).copied();
             let at = self.check_expr(call.arena, ctx, a.value, exp);
-            if let Some(et) = exp { self.check_compat_expr(ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+            if let Some(et) = exp { self.check_compat_expr(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
         }
         i
     }

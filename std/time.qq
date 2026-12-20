@@ -51,9 +51,10 @@ sleep_us(us uint) uses sync: if us>0: sleep_ns(_sat_mul(us,1000))
 
 /// Appends the duration formatted as `<whole>.<2-digit>ms` (e.g. `12.34ms`), no floats.
 Dur.fmt_ms(b *str.Buf) uses alloc:
- b.push_u64(ns/1_000_000); b.push_byte('.')
- c=(ns%1_000_000)/10_000
- b.push_byte(('0' as uint+c/10) as byte); b.push_byte(('0' as uint+c%10) as byte); b.push("ms")
+ ms=ns/1_000_000; c=(ns-ms*1_000_000)/10_000; d0=c/10
+ b.push_u64(ms)
+ suf byte[5] = ['.',('0' as uint+d0) as byte,('0' as uint+c-d0*10) as byte,'m','s']
+ b.push(suf[..] as str)
 
 test "time Instant, Dur saturation, and fmt_ms":
  t0=now(); t1=now()
@@ -61,11 +62,12 @@ test "time Instant, Dur saturation, and fmt_ms":
  assert(Instant{ns=100}.since(Instant{ns=40}).as_ns()==60)
  assert(Instant{ns=40}.since(Instant{ns=100}).as_ns()==0)
  assert(Instant{ns=_U64_MAX-5}.add(from_ns(10)).ns==_U64_MAX)
+ assert(Instant{ns=_U64_MAX}.elapsed().is_zero())
  _=t0.elapsed()
  assert(from_ns(42).as_ns()==42&&from_ns(0).is_zero()&&!from_ns(1).is_zero())
- assert(from_us(5).as_ns()==5000&&from_us(5).as_us()==5)
- assert(from_ms(12).as_us()==12_000&&from_ms(12).as_ms()==12)
- assert(from_sec(3).as_ms()==3000&&from_sec(3).as_sec()==3)
+ assert(from_us(5).as_ns()==5000&&from_us(5).as_us()==5&&from_us(_U64_MAX/1000+1).as_ns()==_U64_MAX)
+ assert(from_ms(12).as_us()==12_000&&from_ms(12).as_ms()==12&&from_ms(_U64_MAX/1_000_000+1).as_ns()==_U64_MAX)
+ assert(from_sec(3).as_ms()==3000&&from_sec(3).as_sec()==3&&from_sec(_U64_MAX/1_000_000_000+1).as_ns()==_U64_MAX)
  assert(from_ms(5).add(from_ms(7)).as_ms()==12&&from_ms(5).sub(from_ms(9)).is_zero())
  assert(from_ns(_U64_MAX).add(from_ns(1)).as_ns()==_U64_MAX)
  sleep(from_ns(0)); sleep_us(0); sleep_ms(0)

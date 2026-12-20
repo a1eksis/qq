@@ -418,7 +418,7 @@ emit_if_val(g *XGen, id, rslot, rty uint) uses alloc mem:
 emit_match_val(g *XGen, scrut, a_s, a_n, rslot, rty uint) uses alloc mem:
  sty0 = g.sm.einfo[scrut].ty; is_pe = g.sm.is_ptr(sty0) && g.sm.tys[g.sm.tys[sty0].a].kind == tys.K_ENUM
  sty = if is_pe: g.sm.tys[sty0].a else: sty0; sc = is_scalar(g.sm, sty); has_clob = false
- for i..a_n { ar = g.sm.ctx.arms[a_s + i]; for j..ar.p_n { pk = g.sm.ctx.pats[ar.p_s + j].kind; if pk == PK_RANGE || pk == PK_STR: has_clob = true } }
+ for i..a_n { ar = g.sm.ctx.arms[a_s + i]; for j..ar.p_n { pid = ar.p_s + j; pk = g.sm.ctx.pats[pid].kind; if pk == PK_RANGE || pk == PK_STR || g.sm.pinfo[pid].is_str: has_clob = true } }
  in_rax = false; sslot = 0
  if sc && !has_clob { in_rax = true; x64_expr.emit_val(g, scrut, 0); if is_pe: ld_scalar(g, RAX, RAX, sty) }
  else:
@@ -478,11 +478,11 @@ _pat_branch(g *XGen, sslot, sty, pid uint, in_rax, hit bool) uint:
   if lo_u != 0 { if x64_opt.fits_i32(lo_u): g.a.sub_i(RAX, lo_u as int) else { g.a.mov_ri64(RCX, lo_u); g.a.sub(RAX, RCX) } }
   if x64_opt.fits_i32(span_u): g.a.cmp_i(RAX, span_u as int) else { g.a.mov_ri64(RCX, span_u); g.a.cmp(RAX, RCX) }
   return g.a.jcc_rel32(if hit: CC_BE else: CC_A)
- if k == PK_STR:
-  ro = intern_ro(g, pt.s); w = g.is_win
+ ps = ""; if bk_util.pat_str(g.sm, pid, &ps):
+  ro = intern_ro(g, ps); w = g.is_win
   ld64_fp(g, x64_rt_linux.arg_reg(w, 0), sslot); ld64_fp(g, x64_rt_linux.arg_reg(w, 1), sslot - 8)
   x64_rt_linux.lea_ro(&g.a, x64_rt_linux.arg_reg(w, 2), ro)
-  g.a.mov_ri64(x64_rt_linux.arg_reg(w, 3), pt.s.len)
+  g.a.mov_ri64(x64_rt_linux.arg_reg(w, 3), ps.len)
   call_rt(g, RT_STR_EQ); g.a.test_(RAX, RAX)
   return g.a.jcc_rel32(if hit: CC_NE else: CC_E)
  want = 0

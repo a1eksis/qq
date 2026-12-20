@@ -116,16 +116,25 @@ push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses a
 _is_mut_ptr_ty(sm *Sema, t uint) bool: t != NO && sm.tys[t].kind == K_PTR && !sm.tys[t].flag
 _is_mut_arg_ty(sm *Sema, t uint) bool { if t == NO { return false }; ty = sm.tys[t]; (ty.kind == K_PTR && !ty.flag) || ty.kind == K_SLICE || ty.kind == K_BYTES }
 
+_param_type(sm *Sema, callee,pi uint) uint:
+ cei=&sm.einfo[callee]; rk=cei.rk
+ if rk==RK_FN || rk==RK_METHOD:
+  f=&sm.fns[cei.r1]; if pi<f.par_n: return sm.fparams[f.par_s+pi].ty
+ elif rk==RK_IFACE_CALL:
+  m=&sm.imethods[sm.ifaces[cei.r1].im_s+cei.r2]
+  if pi<m.par_n: return sm.fparams[m.par_s+pi].ty
+ elif rk==RK_EXTERN:
+  xe=&sm.externs[cei.r1]; if pi<xe.par_n: return sm.tids[xe.par_s+pi]
+ elif rk==RK_ENUM_VAL:
+  ev=&sm.evars[sm.enums[cei.r1].v_s+cei.r2]
+  if pi<ev.f_n: return sm.vfields[ev.f_s+pi].ty
+ elif rk!=RK_BUILTIN && cei.ty!=NO:
+  ft=&sm.tys[cei.ty]
+  if (ft.kind in K_FNPTR,K_CLOSURE) && pi<ft.b: return sm.tids[ft.a+pi]
+ NO
+
 call_arg_is_mut(sm *Sema, callee uint, pi uint) bool uses alloc:
  cei = &sm.einfo[callee]; rk = cei.rk
- if rk == RK_FN || rk == RK_METHOD:
-  f = &sm.fns[cei.r1]; return pi < f.par_n && _is_mut_arg_ty(sm, sm.fparams[f.par_s + pi].ty)
- if rk == RK_IFACE_CALL:
-  im = &sm.imethods[sm.ifaces[cei.r1].im_s + cei.r2]; return pi < im.par_n && _is_mut_arg_ty(sm, sm.fparams[im.par_s + pi].ty)
- if rk == RK_EXTERN:
-  xe = &sm.externs[cei.r1]; return pi < xe.par_n && _is_mut_arg_ty(sm, sm.tids[xe.par_s + pi])
- if rk == RK_ENUM_VAL:
-  ev = &sm.evars[sm.enums[cei.r1].v_s + cei.r2]; return pi < ev.f_n && safety_util.contains_mut_ptr0(sm, sm.vfields[ev.f_s + pi].ty)
  if rk == RK_BUILTIN:
   bid = cei.r1
   if bid == BI_DROP_VAL: return cei.r2 != NO && pi == 0
@@ -133,20 +142,30 @@ call_arg_is_mut(sm *Sema, callee uint, pi uint) bool uses alloc:
   if bid == BI_READ_FD: return pi == 1
   if bid == BI_POLL: return pi == 2
   return false
- ct = cei.ty
- if ct != NO && (sm.tys[ct].kind == K_FNPTR || sm.tys[ct].kind == K_CLOSURE):
-  ft = sm.tys[ct]; return pi < ft.b && _is_mut_arg_ty(sm, sm.tids[ft.a + pi])
- false
+ ty=_param_type(sm,callee,pi)
+ if rk==RK_ENUM_VAL: return ty!=NO && safety_util.contains_mut_ptr0(sm,ty)
+ _is_mut_arg_ty(sm,ty)
 
 _push_agg_elem(sc *SCtx, grp, e uint, eff_mut bool, st *State, to_mut bool) uses alloc:
  et = sc.sm.einfo[e].ty
  em = eff_mut || _is_mut_ptr_ty(sc.sm, et) || sc.sm.is_iface(et)
  push_arg_borrows(sc, grp, e, em, st, to_mut)
 
+push_call_borrows(sc *SCtx,grp,arg,callee,pi uint,exclusive bool,st *State,to_mut bool) uses alloc:
+ push_arg_borrows(sc,grp,arg,exclusive,st,to_mut)
+ sm=sc.sm; at=sm.einfo[arg].ty
+ if at!=NO && sm.tys[at].kind==K_ARRAY && safety.array_view(sm,at,_param_type(sm,callee,pi)):
+  push_keys(sc,grp,arg,exclusive,st,to_mut)
+
 push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) uses alloc:
  sm = sc.sm; ctx = sm.ctx; ei = &sm.einfo[arg]; ex = &ctx.exprs[arg]; k = ex.kind; ty = ei.ty; rk = ei.rk; r1 = ei.r1
  em = is_mut || ei.iface_impl != NO || sm.is_iface(ty)
  if k == EK_ADDROF { ea = ex.a; push_keys(sc, grp, ea, em, st, to_mut); return }
+ if k==EK_SLICE:
+  base=ex.a; blk=sm.einfo[base]
+  if blk.ty!=NO && (sm.tys[blk.ty].kind in K_SLICE,K_BYTES):
+   push_arg_borrows(sc,grp,base,em,st,to_mut)
+   return
  if k == EK_FIELD && ex.s.len == 3 && ex.s == "ptr":
   ea = ex.a; brk = sm.einfo[ea].rk
   if brk == RK_SELF_FIELD || brk == RK_GLOBAL:
@@ -216,13 +235,14 @@ _is_no_mut(sm *Sema, eid, d uint) bool:
   return false
  false
 
+// Arrays (flag 64) can be borrowed implicitly when a parameter expects a slice.
 _arg_is_empty(sm *Sema, eid uint) bool:
  ctx = sm.ctx; id = eid; dp = 0
  while dp < 16:
   ex = &ctx.exprs[id]; k = ex.kind
   if k <= EK_NONE: return true
   ei = &sm.einfo[id]; ty = ei.ty
-  if ei.iface_impl != NO || (ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0): return false
+  if ei.iface_impl != NO || (ty < sm.ty_flags.len && (sm.ty_flags[ty] & 65) != 0): return false
   if k == EK_IDENT: return true
   if k == EK_CAST { id = ex.b; dp++; continue }
   if k == EK_FIELD: return !(ex.s.len == 3 && ex.s == "ptr") && _is_no_mut_no_read(sm, ex.a, 0)
@@ -332,7 +352,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   for ai..eival:
    av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
    if ak <= EK_NONE: continue
-   if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 1) != 0) { continue } }
+   if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 65) != 0) { continue } }
    elif _arg_is_empty(sm, av): continue
    ne++
    if all_u:
@@ -352,7 +372,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
    for ai..eival:
     av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
     if ak <= EK_NONE: continue
-    if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 1) != 0) { continue } }
+    if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 65) != 0) { continue } }
     elif _arg_is_empty(sm, av): continue
     uv = _unedged_vid(sc, st, av)
     if uv != NO && (seen_v & (1 << uv)) == 0: seen_v |= 1 << uv else { all_u = false; break }
@@ -377,7 +397,8 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
   if ak <= EK_NONE || _arg_is_empty(sm, av) { g++; continue }
   pi = safety_util.arg_to_param(sm, id, ai)
-  push_arg_borrows(sc, g, av, call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av), st, false)
+  exclusive=call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av)
+  push_call_borrows(sc,g,av,ea,pi,exclusive,st,false)
   if ak != EK_IDENT: safety_expr.collect_expr_muts(sc, g, av, st)
   _push_arena_own(sc, g, av, st)
   g++

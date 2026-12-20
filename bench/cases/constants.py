@@ -1,4 +1,4 @@
-"""An unannotated integer constant can take the integer type of its use."""
+"""Contextual integer constants and range-bounded results."""
 
 from . import Case, ALL_RT_INTERP_PROFILES
 
@@ -75,6 +75,44 @@ main():
  assert(y == -128 && low()==y && LO==y)
  assert(take(MAX)==x && take()==x)
  assert(w.item.item==x && id<byte>(id<byte>(MAX))==x)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[_check("bound_" + name, code, "err:E116") for name, code in (
+        ("mask", "f(x uint) byte: x&256"),
+        ("unknown", "f(x,m uint) byte: x&m"),
+        ("sign", "f(x uint) i8: x&128"),
+        ("negative", "f(x int) byte: x&-1"),
+        ("widened", "f(x uint) byte: (x&255)+1"),
+        ("underflow", "f(x uint) byte: (x&255)-1"),
+        ("shift", "f(x uint) byte: x>>55"),
+        ("wrapped", "f(x uint) byte: x>>64"),
+        ("arithmetic", "f(x int) byte: x>>56"),
+        ("divisor", "f(x uint) byte uses div: x%257"),
+        ("remainder", "f(x int) byte uses div: x%10"),
+        ("zero", "f(x uint) byte uses div: x%0"),
+    )],
+    Case(
+        "const_bounded_results", "arith", "run", "pass",
+        """MASK=255
+struct Box: b byte
+take(x byte) byte: x
+low(x int) byte: x&MASK
+high(x uint) ?byte: x>>56
+mid(x word) byte: return x>>24
+rem(x uint) byte uses div: x%256
+make(x uint) Box: Box{MASK&x}
+calc(x uint) byte:
+ b byte[1]
+ b[0]=(x*37+17)&255
+ b[0]
+main() uses div:
+ x=0x80ab_cdef_1234_56ff
+ y i8=x&127
+ z byte=0
+ z=x&word.size
+ assert(y==127 && z==4 && take(x&255)==255)
+ assert(low(-1)==255 && make(x).b==255 && calc(x)==236)
+ assert((high(x) ?? 0)==128 && mid(x as word)==18 && rem(x)==255)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
 ]

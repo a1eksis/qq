@@ -11,6 +11,34 @@ send(x Leaf,n uint) uses mem: record(n)
 send2(a,b Leaf,n uint) uses mem: record(n)
 """
 
+_STORAGE_FIELDS = """import std/vec
+import std/str
+make(n uint) Vec<uint> uses alloc { v=vec.with_cap<uint>(3); v.push(n); v }
+build() Buf uses alloc { b=str.buf_new(); b.push("ok"); b.push_byte('!'); return b }
+idx(ok bool) uint!bad { ok else bad; 0 }
+send(v Vec<uint>,n uint) uses alloc: assert(v[0]==n)
+probe(ok bool)!bad uses alloc: send(make(1),make(8).len+idx(ok)?)
+mut closes=0
+struct Payload: data Buf, ids Vec<uint>
+struct Reply: code uint, p Payload
+Reply.close() uses alloc mem { closes++; code=0; drop_val(&p) }
+number(n uint=sizeof(half)) uint: n
+buffer(n uint) Buf uses alloc: str.buf_with_cap(n)
+reply(n uint) Reply!bad uses alloc { n>0 else bad; Reply{n,Payload{buffer(n),make(n)}} }
+read(n uint) uint!bad uses alloc mem: reply(n)?.code
+main() uses alloc mem:
+ assert((read(0) !bad: 0)==0&&closes==0)
+ assert((read(3) !bad: 0)==3&&closes==1)
+ assert(Reply{number(),Payload{build(),vec.new<uint>()}}.code==2&&closes==2)
+ assert(make(7).cap==3&&build().len==3&&str.buf_with_cap(5).cap==5)
+ named=make(4)
+ assert(named.len==1&&named.cap==3)
+ named.push(9)
+ assert(named[0]==4&&named[1]==9)
+ probe(false) !bad: _=0
+ probe(true) !bad: assert(false)
+"""
+
 
 def _trials(label, rows, extra="", group="pending"):
     # Each trace covers failure then success. Count catches a close of zeroed storage.
@@ -288,6 +316,58 @@ make(src *vec.Vec<uint>,ok bool) vec.Vec<uint> uses alloc:
  v.push(if ok: 1 else: return trust { load(src) })
  v
 read(src *vec.Vec<uint>) uint uses alloc: make(src,false)[0]
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_pending_storage_fields", "temporal", "run", "pass", _STORAGE_FIELDS,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("m3b_pending_storage_fresh", "temporal", "check", "pass", _STORAGE_FIELDS,
+         check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    Case("m3b_pending_storage_effect", "temporal", "check", "err:E105", """import std/vec
+read() uint: vec.new<uint>().len
+""", selfhost_strict=True),
+    Case("m3b_pending_storage_nested_effect", "temporal", "check", "err:E105", """import std/vec
+struct Reply: code uint, data Vec<uint>
+read() uint: Reply{3,vec.new<uint>()}.code
+""", selfhost_strict=True),
+    Case("m3b_pending_storage_default_effect", "temporal", "check", "err:E105", """import std/str
+struct Reply: code uint, data Buf
+buffer(n uint=sizeof(uint)) Buf: str.buf_new()
+read() uint: Reply{1,buffer()}.code
+""", selfhost_strict=True),
+    Case("m3b_pending_storage_nested_exit", "temporal", "check", "warn:E131", """import std/str
+struct Reply: code uint, data Buf
+make(src *Reply,ok bool) Reply uses alloc:
+ Reply{3,str.buf_with_cap(if ok: 1 else: return trust {load(src)})}
+read(src *Reply,ok bool) uint uses alloc: make(src,ok).code
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_pending_storage_scalar_exit", "temporal", "check", "warn:E131", """import std/str
+struct Reply: code uint, data Buf
+number(x uint) uint: x
+make(src *Reply,ok bool) Reply uses alloc:
+ Reply{number(if ok: 1 else: return trust {load(src)}),str.buf_new()}
+read(src *Reply,ok bool) uint uses alloc: make(src,ok).code
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_pending_storage_callee_exit", "temporal", "check", "warn:E131", """import std/str
+struct Reply: code uint, data Buf
+select(n uint) Fn() uint: || 3
+make(p *Reply,ok bool) Reply: Reply{select(if ok: 1 else: return trust {load(p)})(),str.buf_new()}
+read(p *Reply,ok bool) uint uses alloc: make(p,ok).code
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_pending_storage_receiver", "temporal", "check", "warn:E131", """import std/str
+struct Maker: n uint
+struct Reply: code uint, data Buf
+Maker.build() Buf uses alloc { b=str.buf_with_cap(n); b }
+Maker.read() uint uses alloc: Reply{1,build()}.code
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_pending_storage_alias", "temporal", "check", "warn:E131", """import std/str
+copy(p *Buf) Buf: trust { load(p) }
+read(p *Buf) uint: copy(p).len
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_pending_storage_early_copy", "temporal", "check", "warn:E131", """import std/vec
+make(src *Vec<uint>,ok bool) Vec<uint> uses alloc:
+ v=vec.new<uint>()
+ v.push(if ok: 1 else: return trust { load(src) })
+ v
+read(src *Vec<uint>,ok bool) uint uses alloc: make(src,ok).cap
 """, check_flags=("--warn-leaks",), selfhost_strict=True),
     Case("m3b_optional_projection", "temporal", "run", "pass", """mut closes=0
 struct Envelope: pad byte, item ?uint, small ?byte, inner ? ?uint

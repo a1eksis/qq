@@ -185,6 +185,7 @@ impl Checker<'_> {
                     pending.pop_front().unwrap()
                 };
                 self.dirty[fi] = false;
+                self.maybe_expand_reflect(arena, fi);
                 let update = self.check_fn(arena, ctx, fi, false);
                 if let Some((owner, id)) = self.callbacks.void_call.take() {
                     let (fid, _, reqs, ens, body) = &self.fn_bodies[fi];
@@ -288,11 +289,11 @@ impl Checker<'_> {
         visit(&self.types, ty, &mut Vec::new())
     }
 
-    pub(super) fn check_argument(&mut self, ctx: &FnCtx, value: ExprId, ty: TyId, want: TyId, span: Span) {
+    pub(super) fn check_argument(&mut self, arena: &Arena, ctx: &FnCtx, value: ExprId, ty: TyId, want: TyId, span: Span) {
         if ctx.report && self.contains_void(ty) {
             self.value_error(ctx, span);
         } else {
-            self.check_compat_expr(ctx, value, ty, want, span);
+            self.check_compat_expr(arena, ctx, value, ty, want, span);
         }
     }
 

@@ -74,16 +74,17 @@ _const_ty_of(sm *Sema, mi uint, eid uint, rep bool) uint uses alloc mem io:
   be = sm.ctx.exprs[ex.a]
   if be.kind == EK_IDENT:
    tmi = sm.lookup_mod(mi, be.s)
-   if tmi != NO: return sm.lookup_user_ty(tmi, ex.s)
+   if tmi != NO { if tmi != mi && pool.is_priv(ex.s) { mono.check_priv(sm, mi, tmi, ex.s, ex.file, ex.line, ex.col, rep); return NO }; return sm.lookup_user_ty(tmi, ex.s) }
  NO
 
 _eval_const_field(sm *Sema, mi uint, ex Expr, rep bool) CVal uses alloc mem io:
  be = sm.ctx.exprs[ex.a]
- if ex.s == "size" || ex.s == "align":
+ if reflect.is_any_ty_prop(ex.s):
   t = _const_ty_of(sm, mi, ex.a, rep)
-  if t != NO:
-   return CVal{ok=true ty=T_U64 val=if ex.s == "size": sm.ty_size(t) else: sm.ty_align(t) ftxt="" is_fl=false}
+  if t != NO { rv = reflect.eval_ty_prop_const(sm, t, ex.s); if rv.ok: return rv }
  if ex.s == "len":
+  sv = eval_const(sm, mi, ex.a, false)
+  if sv.ok && sv.ty == T_STR: return CVal{ok=true ty=T_U64 val=sv.ftxt.len}
   if be.kind == EK_IDENT:
    ca = imports.lookup_const_arr(sm, mi, be.s, be.file, be.line, be.col, rep)
    if ca != NO: return CVal{ok=true ty=T_U64 val=sm.const_arrs[ca].len ftxt="" is_fl=false}
@@ -106,13 +107,13 @@ _eval_const_field(sm *Sema, mi uint, ex Expr, rep bool) CVal uses alloc mem io:
    vi = sm.var_idx(enid, ex.s)
    if vi != NO:
     if sm.evars[sm.enums[enid].v_s + vi].f_n > 0:
-     if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "payload enum variant cannot be used as scalar constant")
+     if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, join3(&sm.ctx.sp, "payload enum variant '", ex.s, "' cannot be used in a constant expression"))
      return _cbad()
     return CVal{ok=true ty=sm.mk_enum(enid) val=vi ftxt="" is_fl=false}
   tmi = sm.lookup_mod(mi, be.s)
   if tmi != NO:
    if cid = sm.const_map.get(key_mi_buf(kb, tmi, ex.s, &sm.ctx.sp)):
-    mono.check_priv(sm, mi, tmi, ex.s, ex.file, ex.line, ex.col, rep)
+    if tmi != mi && pool.is_priv(ex.s) { mono.check_priv(sm, mi, tmi, ex.s, ex.file, ex.line, ex.col, rep); return _cbad() }
     ci = sm.consts[cid]
     if ci.ready: return _cval_from_ci(ci)
  elif be.kind == EK_FIELD:
@@ -125,7 +126,7 @@ _eval_const_field(sm *Sema, mi uint, ex Expr, rep bool) CVal uses alloc mem io:
      vi = sm.var_idx(enid, ex.s)
      if vi != NO:
       if sm.evars[sm.enums[enid].v_s + vi].f_n > 0:
-       if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "payload enum variant cannot be used as scalar constant")
+       if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, join3(&sm.ctx.sp, "payload enum variant '", ex.s, "' cannot be used in a constant expression"))
        return _cbad()
       return CVal{ok=true ty=sm.mk_enum(enid) val=vi ftxt="" is_fl=false}
  _cbad()
@@ -175,6 +176,7 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
  if k == EK_BOOL: return CVal{ok=true ty=T_BOOL val=if ex.flag: 1 else: 0 ftxt="" is_fl=false}
  if k == EK_CHAR: return CVal{ok=true ty=T_U8 val=ex.ival & 0xff ftxt="" is_fl=false}
  if k == EK_FLOAT { f = parse_f64(ex.s); return CVal{ok=true ty=T_F64 val=load(&f as *uint) ftxt=ex.s is_fl=true} }
+ if k == EK_STR: return CVal{ok=true ty=T_STR val=NO ftxt=ex.s}
  if k == EK_IDENT:
   cid = imports.lookup_const(sm, mi, ex.s, ex.file, ex.line, ex.col, rep)
   if cid != NO:
@@ -196,7 +198,7 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
   return _cbad()
  if k == EK_UNARY:
   iv = eval_const(sm,mi,ex.b,rep,want)
-  if !iv.ok: return iv
+  if !iv.ok || iv.ty == T_STR: return _cbad()
   if ex.a == UO_NEG:
    if (want==T_F32 || want==T_F64) && iv.untyped && !iv.ovf && numeric.fits_float(iv.mag,want):
     return CVal{ok=true ty=want val=numeric.float_bits(sm,iv.mag,!iv.is_neg,want) is_fl=true}
@@ -214,6 +216,9 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
   if !iv.ok: return iv
   tt = mono.resolve_ty(sm, mi, ex.a, 0, 0, ex.file, ex.line, ex.col, rep)
   if tt == T_ERR: return _cbad()
+  if iv.ty == T_STR || tt == T_STR:
+   if iv.ty == T_STR && tt == T_STR: return iv
+   if rep { err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot cast to or from 'str' in constant expression") }; return _cbad()
   if safety_chk.const_disallowed_ty(sm, tt):
    if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot cast to non-scalar type in constant expression")
    return _cbad()
@@ -224,6 +229,9 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
   lv=eval_const(sm,mi,ex.b,rep,goal)
   rv=eval_const(sm,mi,ex.c,rep,goal)
   if !lv.ok || !rv.ok: return _cbad()
+  if lv.ty == T_STR || rv.ty == T_STR:
+   if lv.ty == T_STR && rv.ty == T_STR && (op == BO_EQ || op == BO_NE): return CVal{ok=true ty=T_BOOL val=if (lv.ftxt == rv.ftxt) == (op == BO_EQ): 1 else: 0}
+   return _cbad()
   if lv.is_fl || rv.is_fl || (goal!=NO && lv.untyped && rv.untyped):
    return numeric.fold(sm,ex,lv,rv,goal,rep)
   if op == BO_LAND || op == BO_LOR: return _cbad()
@@ -237,28 +245,25 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
 _push_le(out *Vec<byte>, v uint, nbytes uint) uses alloc:
  for i..nbytes: out.push(((v >> (i * 8)) & 0xff) as byte)
 
-_err_ty(sm *Sema, fi, ln, col uint, a, b str, ty uint) uses alloc mem io:
- tn = sm.fmt_ty(ty); sb = str.buf_new(); sb.push(a); sb.push(b); sb.push(tn); sb.push_byte('\'')
- msg = sm.ctx.sp.take(&sb); err_code(sm.ctx, "E116", fi, ln, col, msg)
-
 _err_rng(sm *Sema, fi, ln, col uint, nm str, mag uint, neg, ovf bool, ty uint) uses alloc mem io:
  tn = sm.fmt_ty(ty); sb = str.buf_new(); sb.push("integer constant '"); sb.push(nm); sb.push("' (")
  if ovf: sb.push("overflow") else { if neg: sb.push_byte('-'); sb.push_u64(mag) }
  sb.push(") out of range for '"); sb.push(tn); sb.push_byte('\'')
  msg = sm.ctx.sp.take(&sb); err_code(sm.ctx, "E116", fi, ln, col, msg)
 
-_check_const_target(sm *Sema, label str, cv CVal, cty, fi, ln, col uint) bool uses alloc mem io:
+_check_const_target(sm *Sema, name str, cv CVal, cty, fi, ln, col uint) bool uses alloc mem io:
  t = sm.tys[cty]
  if t.kind == K_INT:
-  if cv.is_fl || !sm.is_int(cv.ty) { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
+  if cv.is_fl || !sm.is_int(cv.ty): return suggest.const_mismatch(sm, name, cv, cty, fi, ln, col)
   if cv.untyped:
-   if !exact_fits(cv.mag, cv.is_neg, cv.ovf, t.a, t.flag) { _err_ty(sm, fi, ln, col, label, " out of range for '", cty); return false }
-  elif !sm.can_widen(cv.ty, cty) { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
+   if !exact_fits(cv.mag, cv.is_neg, cv.ovf, t.a, t.flag): return suggest.const_mismatch(sm, name, cv, cty, fi, ln, col, true)
+  elif !sm.can_widen(cv.ty, cty): return suggest.const_mismatch(sm, name, cv, cty, fi, ln, col)
   return true
  if t.kind==K_FLOAT && cv.untyped && !cv.ovf && numeric.fits_float(cv.mag,cty): return true
- if t.kind == K_FLOAT && !cv.is_fl { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
- if t.kind == K_BOOL && cv.ty != T_BOOL { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
- if t.kind == K_ENUM && cv.ty != cty { _err_ty(sm, fi, ln, col, label, " type mismatch: expected '", cty); return false }
+ if t.kind == K_FLOAT && !cv.is_fl: return suggest.const_mismatch(sm, name, cv, cty, fi, ln, col)
+ if t.kind == K_BOOL && cv.ty != T_BOOL: return suggest.const_mismatch(sm, name, cv, cty, fi, ln, col)
+ if t.kind == K_STR && cv.ty != T_STR: return suggest.const_mismatch(sm, name, cv, cty, fi, ln, col)
+ if t.kind == K_ENUM && cv.ty != cty: return suggest.const_mismatch(sm, name, cv, cty, fi, ln, col)
  true
 
 _step_const_array(sm *Sema, mi uint, dl Decl, mk str, rep bool) bool uses alloc mem io:
@@ -282,9 +287,12 @@ _step_const_array(sm *Sema, mi uint, dl Decl, mk str, rep bool) bool uses alloc 
    if cid == NO || !sm.consts[cid].ready:
     if rep: err_code(ctx, "E124", dl.file, dl.line, dl.col, join3(&ctx.sp, "unknown const array length '", te.s, "'"))
     return false
+   if !sm.is_int(sm.consts[cid].ty) { if rep { err_code(ctx, "E116", dl.file, dl.line, dl.col, join3(&ctx.sp, "array length constant '", te.s, "' must be an integer")) }; return false }
    want = sm.consts[cid].val
  if vex.b != want:
-  if rep: err_code(ctx, "E116", dl.file, dl.line, dl.col, "const array length mismatch")
+  if rep:
+   msg = f"const array '{dl.name}' length mismatch: expected {want}, got {vex.b}"
+   err_code(ctx, "E116", dl.file, dl.line, dl.col, ctx.sp.take(&msg))
   return false
  // Inference needs the length. Delay emitting bytes until types and
  // constants have settled, but don't publish a self-dependent table.
@@ -296,10 +304,10 @@ _step_const_array(sm *Sema, mi uint, dl Decl, mk str, rep bool) bool uses alloc 
   if !rep && (elex.kind == EK_INT || elex.kind == EK_FLOAT || elex.kind == EK_BOOL || elex.kind == EK_CHAR): continue
   cv = eval_const(sm, mi, el_id, rep, et)
   if !cv.ok:
-   if rep: err_code(ctx, "E124", elex.file, elex.line, elex.col, "const array element is not constant")
+   if rep: err_code(ctx, "E124", elex.file, elex.line, elex.col, "const array element must be a compile-time constant")
    ok = false; break
   if !rep: continue
-  if !_check_const_target(sm, "const array element", cv, et, elex.file, elex.line, elex.col) { ok = false; break }
+  if !_check_const_target(sm, "", cv, et, elex.file, elex.line, elex.col) { ok = false; break }
   if ek == K_BOOL: sm.const_bytes.push(if cv.val != 0: 1 as byte else: 0 as byte)
   elif ek == K_FLOAT:
    bits=if cv.untyped: numeric.float_bits(sm,cv.mag,cv.is_neg,et) else: interp_expr.eval_cast_scalar(sm,cv.val,cv.ty,et)
@@ -346,18 +354,23 @@ step_const(sm *Sema, mi uint, dl Decl, rep bool) bool uses alloc mem io:
  if !has_ty: ct=cv.ty
  if ct == T_ERR: return false
  if safety_chk.const_disallowed_ty(sm, ct):
-  if rep: err_code(sm.ctx, "E116", dl.file, dl.line, dl.col, join3(&sm.ctx.sp, "constant '", dl.name, "' must have a scalar type"))
+  if rep: err_code(sm.ctx, "E116", dl.file, dl.line, dl.col, join3(&sm.ctx.sp, "constant '", dl.name, "' must have a scalar, str, or fieldless enum type"))
   return false
- if has_ty && rep: _=_check_const_target(sm, "constant", cv, ct, dl.file, dl.line, dl.col)
+ if has_ty && rep: _=_check_const_target(sm, dl.name, cv, ct, dl.file, dl.line, dl.col)
  ut = !has_ty && cv.untyped
  mag = if ut: cv.mag else: 0; ng = if ut: cv.is_neg else: false; ov = if ut: cv.ovf else: false
- if has_ty && ct != cv.ty: cv = _cast_const(sm, cv, ct)
+ if has_ty && ct != cv.ty && ct != T_STR && cv.ty != T_STR: cv = _cast_const(sm, cv, ct)
+ elif cv.ty == T_STR && ct != T_STR { cv.val = 0; cv.ftxt = "" }
  if cv.is_fl && cv.ftxt.len==0:
   sb=str.buf_new()
   v=interp_expr.float_value(cv.val,ct)
   if !json_ext.write_f64(&sb,v): sb.push_f64(v)
   cv.ftxt=sm.ctx.sp.take(&sb)
  cur = sm.consts[cid]
+ if ct == T_STR:
+  if cv.ty != T_STR { cv.ftxt = ""; cv.val = NO }
+  if cur.ready && cur.ty == T_STR && cur.ftxt == cv.ftxt: cv.val = cur.val
+  elif cv.val == NO { cv.val = sm.strs.len; sm.strs.push(cv.ftxt) }
  if !cur.ready || cur.val != cv.val || cur.ty != ct || cur.ftxt != cv.ftxt || cur.untyped != ut || cur.mag != mag || cur.is_neg != ng || cur.ovf != ov:
   sm.consts[cid] = ConstInfo{ty=ct val=cv.val mag=mag ftxt=cv.ftxt is_float=cv.is_fl is_priv=cur.is_priv ready=true untyped=ut is_neg=ng ovf=ov}
   return true
@@ -385,6 +398,7 @@ check_const_ref(fc *chk.FnCtx, id, tmi uint, nm str, cid, ein, mode, fi, ln, col
   ty = _resolve_exact_int(fc, ci.mag, ci.is_neg, ci.ovf, ci.ty, ein, mode, fi, ln, col, nm)
   sm.einfo[id].rk = RK_CONST; sm.einfo[id].r1 = _exact_raw(ci.mag, ci.is_neg); sm.einfo[id].r2 = 0
   return ty
+ if ci.ty == T_STR { sm.einfo[id].rk = RK_CONST_STR; sm.einfo[id].r1 = ci.val; return T_STR }
  sm.einfo[id].rk = RK_CONST; sm.einfo[id].r1 = ci.val; sm.einfo[id].r2 = if ci.is_float: 1 else: 0
  ci.ty
 
@@ -453,7 +467,7 @@ is_const_lval(fc *chk.FnCtx, eid uint) bool:
  sm = fc.sm; ctx = sm.ctx; cur = eid; d = 0
  while cur != NO && d < 32:
   ex = ctx.exprs[cur]; ei = sm.einfo[cur]; k = ex.kind
-  if ei.rk == RK_CONST_ARR || ei.rk == RK_CONST: return true
+  if ei.rk == RK_CONST_ARR || ei.rk == RK_CONST || ei.rk == RK_CONST_STR: return true
   if k == EK_DEREF: return sm.is_const_ptr(sm.einfo[ex.a].ty)
   if k == EK_INDEX:
    bt = sm.einfo[ex.a].ty

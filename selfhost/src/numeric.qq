@@ -32,6 +32,31 @@ integer(fc *FnCtx,id,ein,site uint) uint uses io alloc mem:
  sm.einfo[id].ty=ty
  ty
 
+_number(sm *Sema,id uint) ?uint:
+ e=sm.ctx.exprs[id]; info=sm.einfo[id]
+ v=if e.kind==EK_INT || e.kind==EK_CHAR: e.ival elif info.rk==RK_CONST: info.r1 else: return none
+ t=sm.tys[info.ty]
+ if v<=0xffff_ffff_ffff_ffff>>(64-t.a+(t.flag as uint)): v else: none
+
+// Prove a bound only at the value's destination. Subexpressions keep their width.
+fits_result(sm *Sema, id, fr, to uint) bool:
+ e=sm.ctx.exprs[id]
+ if e.kind!=EK_BINARY || !sm.is_int(fr) || !sm.is_int(to): return false
+ lt=sm.einfo[e.b].ty; rt=sm.einfo[e.c].ty
+ if lt==NO || rt==NO || !sm.is_int(lt) || !sm.is_int(rt): return false
+ t=sm.tys[to]; f=sm.tys[fr]; bits=t.a-(t.flag as uint)
+ cap=bits; cap min=f.a-(f.flag as uint)
+ bound=0xffff_ffff_ffff_ffff>>(64-cap)
+ if e.a==BO_AND:
+  if v=_number(sm,e.b):
+   if v<=bound: return true
+  if w=_number(sm,e.c): return w<=bound
+ elif !f.flag && (e.a==BO_SHR || e.a==BO_REM):
+  k=_number(sm,e.c) else return false
+  if e.a==BO_SHR: return (k&63)+bits>=f.a
+  return k!=0 && k-1<=bound && !sm.is_signed(lt)
+ false
+
 _check_pair(fc *FnCtx,a,b uint,e Expr) uses alloc mem io:
  if fc.report && a!=T_ERR && b!=T_ERR && fc.sm.is_float(a)!=fc.sm.is_float(b):
   err_code(fc.sm.ctx,"E116",e.file,e.line,e.col,"both operands must be floating point")

@@ -323,11 +323,13 @@ impl Lowerer<'_> {
                 _ => self.jump(miss_bb),
             },
             Pattern::Variant { name, dot, .. } => {
-                if let Some((sv, eid, _)) = scalar && let Some(val) = self.resolve_pat_ident(eid, name, *dot) {
+                if let Scrut::Str(saddr) = scrut && !*dot && let Some(idx) = self.resolve_pat_str_const(name) {
+                    let lit = self.make_str_lit(&self.c.const_strs[idx as usize]);
+                    let eq = self.emit_slice_eq(saddr, lit, 1);
+                    self.branch(eq, hit_bb, miss_bb);
+                } else if let Some((sv, eid, _)) = scalar && let Some(val) = self.resolve_pat_ident(eid, name, *dot) {
                     self.branch_eq_imm(sv, val, hit_bb, miss_bb);
-                } else {
-                    self.jump(miss_bb);
-                }
+                } else { self.jump(miss_bb); }
             }
             Pattern::Or(ps) if ps.is_empty() => self.jump(miss_bb),
             Pattern::Or(ps) => {
@@ -355,6 +357,14 @@ impl Lowerer<'_> {
             .map(|i| i as u64)
     }
 
+    fn resolve_pat_str_const(&self, name: &str) -> Option<u32> {
+        let (ct, v) = if let Some((m, n)) = name.split_once('.') {
+            let &(ct, v, _) = self.c.consts.get(&(self.c.lookup_module(self.module, m)?, n.to_string()))?; (ct, v)
+        } else if let Some(&(ct, v, _)) = self.c.consts.get(&(self.module, name.to_string())) { (ct, v) }
+        else { self.c.lookup_imported_const_entry(self.module, name)? };
+        (ct == self.c.types.str_).then_some(v as u32)
+    }
+
     fn resolve_pat_ident(&self, enum_id: Option<EnumId>, name: &str, dot: bool) -> Option<u64> {
         let mut parts = name.split('.');
         let p0 = parts.next()?;
@@ -362,34 +372,18 @@ impl Lowerer<'_> {
             (Some(p1), Some(p2)) => self.find_enum_variant(self.c.lookup_module(self.module, p0)?, p1, p2),
             (Some(p1), None) => {
                 if let Some(eid) = enum_id {
-                    let en = &self.c.types.enums[eid.0 as usize];
-                    if let Some(idx) = en.variant_index(name) {
-                        return Some(idx as u64);
-                    }
-                } else if let Some(v) = self.find_enum_variant(self.module, p0, p1) {
-                    return Some(v);
-                }
+                    if let Some(idx) = self.c.types.enums[eid.0 as usize].variant_index(name) { return Some(idx as u64); }
+                } else if let Some(v) = self.find_enum_variant(self.module, p0, p1) { return Some(v); }
                 let m = self.c.lookup_module(self.module, p0)?;
                 self.c.consts.get(&(m, p1.to_string())).map(|x| x.1)
             }
             _ => {
-                if let Some(eid) = enum_id
-                    && let Some(idx) = self.c.types.enums[eid.0 as usize].variant_index(p0)
-                {
-                    return Some(idx as u64);
-                }
+                if let Some(eid) = enum_id && let Some(idx) = self.c.types.enums[eid.0 as usize].variant_index(p0) { return Some(idx as u64); }
                 if !dot {
-                    if let Some(&(_, v, _)) = self.c.consts.get(&(self.module, p0.to_string())) {
-                        return Some(v);
-                    }
-                    if let Some(v) = self.c.lookup_imported_const(self.module, p0) {
-                        return Some(v);
-                    }
+                    if let Some(&(_, v, _)) = self.c.consts.get(&(self.module, p0.to_string())) { return Some(v); }
+                    if let Some(v) = self.c.lookup_imported_const(self.module, p0) { return Some(v); }
                 }
-                self.c.types.enums.iter()
-                    .filter(|e| e.module == self.module)
-                    .find_map(|e| e.variant_index(p0))
-                    .map(|i| i as u64)
+                self.c.types.enums.iter().filter(|e| e.module == self.module).find_map(|e| e.variant_index(p0)).map(|i| i as u64)
             }
         }
     }

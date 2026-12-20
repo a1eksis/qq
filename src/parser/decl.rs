@@ -422,13 +422,11 @@ impl Parser<'_> {
 
     fn parse_fn_body(&mut self, reqs: &mut Vec<ExprId>, ens: &mut Vec<ExprId>, has_ret: bool) -> Vec<StmtId> {
         let (mut started, opts) = (false, if has_ret { VAL_BLOCK_OPTS } else { BLOCK_OPTS });
-        self.with_flags(false, false, |p| {
-            p.parse_framed(opts, |p| {
-                if !started && p.at_clause_kw("req", true) { p.bump(); reqs.push(p.parse_expr()); return None; }
-                if !started && p.at_clause_kw("ens", true) { p.bump(); ens.push(p.parse_expr()); return None; }
-                started = true;
-                Some(p.parse_stmt())
-            })
+        self.parse_body(opts, |p| {
+            if !started && p.at_clause_kw("req", true) { p.bump(); reqs.push(p.parse_expr()); return None; }
+            if !started && p.at_clause_kw("ens", true) { p.bump(); ens.push(p.parse_expr()); return None; }
+            started = true;
+            Some(p.parse_stmt())
         })
     }
 
@@ -441,6 +439,12 @@ impl Parser<'_> {
         }
     }
 
+    // In a parameter group, the name before a spaced `[]` belongs to the group.
+    fn starts_param_type(&self) -> bool {
+        self.starts_explicit_type() && !(self.at_ident() && self.peek(1).kind == TokKind::LBrack
+            && self.peek(1).ws_before && self.peek(2).kind == TokKind::RBrack)
+    }
+
     fn parse_paren_params(&mut self, allow_defaults: bool) -> Vec<Param> {
         self.expect(&TokKind::LParen, "`(`");
         let mut out = Vec::new();
@@ -450,7 +454,7 @@ impl Parser<'_> {
             if use_fields && !pending.is_empty() {
                 drain_typed(&mut pending, default_uint(), &mut out, mk_param);
             }
-            if !pending.is_empty() && !use_fields && (self.eat(&TokKind::Colon) || self.starts_explicit_type()) {
+            if !pending.is_empty() && !use_fields && (self.eat(&TokKind::Colon) || self.starts_param_type()) {
                 let ty = self.parse_type_in(true);
                 drain_typed(&mut pending, ty, &mut out, mk_param);
                 self.maybe_parse_default(allow_defaults, &mut out);
@@ -460,7 +464,7 @@ impl Parser<'_> {
             if self.at_ident() {
                 let (n, sp) = self.expect_ident("parameter name");
                 pending.push((n, use_fields, sp));
-                if self.eat(&TokKind::Colon) || self.starts_explicit_type() {
+                if self.eat(&TokKind::Colon) || self.starts_param_type() {
                     let ty = self.parse_type_in(true);
                     drain_typed(&mut pending, ty, &mut out, mk_param);
                     self.maybe_parse_default(allow_defaults, &mut out);

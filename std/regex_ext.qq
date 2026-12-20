@@ -171,8 +171,9 @@ _u64_le(p const *byte,o uint) uint:
  (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
 
 scan_b1(p const *byte,pos,slen uint,b0 byte) uint uses mem:
+ if pos>=slen: return slen
  p0=(b0 as uint)*0x0101_0101_0101_0101
- while pos<slen&&slen-pos>=8:
+ while slen-pos>=8:
   x=_u64_le(p,pos)^p0; m=((x-0x0101_0101_0101_0101)&(~x))&0x8080_8080_8080_8080
   if m!=0: return pos+(ctz(m)>>3)
   pos+=8
@@ -180,8 +181,9 @@ scan_b1(p const *byte,pos,slen uint,b0 byte) uint uses mem:
  pos
 
 scan_b2(p const *byte,pos,slen uint,b0,b1 byte) uint uses mem:
+ if pos>=slen: return slen
  p0=(b0 as uint)*0x0101_0101_0101_0101; p1=(b1 as uint)*0x0101_0101_0101_0101
- while pos<slen&&slen-pos>=8:
+ while slen-pos>=8:
   w=_u64_le(p,pos)
   x0=w^p0; m0=((x0-0x0101_0101_0101_0101)&(~x0))&0x8080_8080_8080_8080
   x1=w^p1; m1=((x1-0x0101_0101_0101_0101)&(~x1))&0x8080_8080_8080_8080
@@ -192,8 +194,9 @@ scan_b2(p const *byte,pos,slen uint,b0,b1 byte) uint uses mem:
  pos
 
 scan_b3(p const *byte,pos,slen uint,b0,b1,b2 byte) uint uses mem:
+ if pos>=slen: return slen
  p0=(b0 as uint)*0x0101_0101_0101_0101; p1=(b1 as uint)*0x0101_0101_0101_0101; p2=(b2 as uint)*0x0101_0101_0101_0101
- while pos<slen&&slen-pos>=8:
+ while slen-pos>=8:
   w=_u64_le(p,pos)
   x0=w^p0; m0=((x0-0x0101_0101_0101_0101)&(~x0))&0x8080_8080_8080_8080
   x1=w^p1; m1=((x1-0x0101_0101_0101_0101)&(~x1))&0x8080_8080_8080_8080
@@ -212,9 +215,10 @@ scan_fc(p const *byte,pos,slen uint,c str) uint uses mem:
 
 /// 8-byte SWAR scan for the first byte in contiguous ASCII range `lo..=hi` (`lo <= hi < 128`).
 scan_range(p const *byte,pos,slen uint,lo,hi byte) uint uses mem:
+ if pos>=slen: return slen
  ones=0x0101_0101_0101_0101; hb=0x8080_8080_8080_8080
  add_lo=(128-(lo as uint))*ones; add_hi=(127-(hi as uint))*ones
- while pos<slen&&slen-pos>=8:
+ while slen-pos>=8:
   w=_u64_le(p,pos); w7=w&(~hb)
   m=(~w)&(w7+add_lo)&(~(w7+add_hi))&hb
   if m!=0: return pos+(ctz(m)>>3)
@@ -297,6 +301,57 @@ _pike_exec(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,n
   sp++
  matched
 
+_add_thread2(ops const *vec.Vec<Op>,s str,sp,pc,gen,st uint,seen,lst,sl,stk *uint,ln *uint):
+ stk[0]=pc; top=1
+ while top>0:
+  top--; p=stk[top]
+  if seen[p]==gen: continue
+  seen[p]=gen; o=ops.ptr[p]; k=o.kind
+  if k==OP_JMP { stk[top]=o.a; top++ }
+  elif k==OP_SPLIT { stk[top]=o.b; top++; stk[top]=o.a; top++ }
+  elif k==OP_SAVE { stk[top]=p+1; top++ }
+  elif k==OP_BOL { if sp==0||(o.a!=0&&s[sp-1]=='\n') { stk[top]=p+1; top++ } }
+  elif k==OP_EOL { if sp==s.len||(o.a!=0&&s[sp]=='\n') { stk[top]=p+1; top++ } }
+  elif k==OP_WB||k==OP_NWB:
+   wb=(sp>0&&is_word(s[sp-1]))!=(sp<s.len&&is_word(s[sp]))
+   if wb==(k==OP_WB) { stk[top]=p+1; top++ }
+  else { idx=*ln; lst[idx]=p; *ln=idx+1; sl[p]=st }
+
+// Fast PikeVM specialization for `nslots == 2` (find/find_all/split/non-capture replace):
+// carries a single `start_pos` per thread with zero `work`/`uv` stack overhead.
+_pike_exec2(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos uint,out *uint,pfx,fc str,is_rng bool,cur,nxt,seen,csl,nsl,stk *uint) bool uses mem:
+ n=ops.len; slen=s.len; sp=start_pos; raw=s.ptr as const *byte
+ for i..n { seen[i]=0 }
+ clen=0; cgen=1; matched=false; bol_only=ops.ptr[0].kind==OP_BOL&&ops.ptr[0].a==0
+ while true:
+  if !matched:
+   if clen==0:
+    if bol_only&&sp>0: break
+    if pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
+    elif is_rng&&fc.len==2 { sp=scan_range(raw,sp,slen,fc[0],fc[1]); if sp==slen: break }
+    elif fc.len>0 { sp=scan_fc(raw,sp,slen,fc); if sp==slen: break }
+   _add_thread2(ops,s,sp,0,cgen,sp,seen,cur,csl,stk,&clen)
+  if clen==0 { if matched||sp==slen: break; cgen++; sp++; continue }
+  ngen=cgen+1; nlen=0
+  for i..clen:
+   p=cur[i]; o=ops.ptr[p]
+   if o.kind==OP_MATCH { out[0]=csl[p]; out[1]=sp; matched=true; break }
+   if sp<slen:
+    ch=raw[sp] as uint
+    ok=if o.kind==OP_CHAR: (if o.b!=0: lower_ascii(ch)==o.a else: ch==o.a)
+    elif o.kind==OP_ANY: o.a!=0||ch!=10
+    elif o.kind==OP_CLASS: cls_has(classes,o.a,ch)
+    else: false
+    if ok: _add_thread2(ops,s,sp+1,p+1,ngen,csl[p],seen,nxt,nsl,stk,&nlen)
+  tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
+  if sp==slen: break
+  sp++
+ matched
+
+_pike2_s64(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos uint,out *uint,pfx,fc str,is_rng bool) bool uses mem:
+ cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[64]; nsl uint[64]; stk uint[130]
+ _pike_exec2(ops,classes,s,start_pos,out,pfx,fc,is_rng,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr)
+
 _pike_s16(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx,fc str,is_rng bool) bool uses mem:
  cur uint[16]; nxt uint[16]; seen uint[16]; csl uint[96]; nsl uint[96]; stk uint[34]; uv uint[17]
  _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,cur.ptr,nxt.ptr,seen.ptr,csl.ptr,nsl.ptr,stk.ptr,uv.ptr)
@@ -314,6 +369,12 @@ _pike_s64_lg(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos
 pike_run_pfx(ops const *vec.Vec<Op>,classes const *vec.Vec<uint>,s str,start_pos,nslots uint,out *uint,pfx str,fc str="",is_rng bool=false) bool uses alloc mem:
  n=ops.len
  if n==0||start_pos>s.len||nslots<2||nslots>MAX_SLOTS: return false
+ if nslots==2:
+  if n<=64: return _pike2_s64(ops,classes,s,start_pos,out,pfx,fc,is_rng)
+  tot=n*7+2
+  blk=alloc(tot*8) as *uint; b=blk as uint
+  ok=_pike_exec2(ops,classes,s,start_pos,out,pfx,fc,is_rng,blk,(b+n*8) as *uint,(b+n*16) as *uint,(b+n*24) as *uint,(b+n*32) as *uint,(b+n*40) as *uint)
+  free(blk as *byte); return ok
  nsl_sz=n*nslots
  if n<=16&&nsl_sz<=96: return _pike_s16(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng)
  if n<=64&&nsl_sz<=512: return _pike_s64(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng)

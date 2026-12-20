@@ -94,8 +94,8 @@ impl Checker<'_> {
             }
             Expr::Field { base, name } => {
                 self.plan_projection(arena, sc, sum, id, *base, dest);
-                let skip_e130 = name != "ptr" && matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..)))
-                    && !self.is_escape_expr_ty(id) && self.can_skip_e130(arena, *base);
+                let carries_ref = name == "ptr" || self.is_escape_expr_ty(id);
+                let skip_e130 = !carries_ref && matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) && self.can_skip_e130(arena, *base);
                 let be = if skip_e130 && let Some((v, _)) = self.extract_var_path(arena, *base, sc) && !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) {
                     let mut cur = *base;
                     loop { match arena.get_expr(cur).0 {
@@ -115,7 +115,7 @@ impl Checker<'_> {
                     self.emit_e123(sc, id, span, format!("use of closed field '{}{p}'", sc.name_of(v)));
                 }
                 if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
-                (name == "ptr" && be) || (be && self.is_escape_expr_ty(id))
+                (be && (carries_ref || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
                     || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.local_root_vid(arena, id, sc).is_some())
             }
             Expr::Slice { base, start, end } => {
@@ -417,13 +417,8 @@ impl Checker<'_> {
                         Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => (!sum.closes_slot(*f, pi + 1) && !sum.arena_mutates_slot(*f, pi + 1) && !self.in_ar_place(arena, &sum.is_ar, a.value) && (pi < 63 && sum.fn_ret_arena[f.0 as usize] & (1u64 << (pi + 1)) != 0), sum.mutates_slot(*f, pi + 1)),
                         _ => (false, true),
                     };
-                    if fn_muts && self.call_arg_is_mut(*callee, res, pi) && !arena_arg {
-                        self.push_arg_borrows(arena, a.value, true, sum, sc, st, muts);
-                    } else if fn_muts && self.is_escape_expr_ty(a.value) {
-                        let start = muts.len();
-                        self.push_arg_borrows(arena, a.value, false, sum, sc, st, muts);
-                        let mut k = start;
-                        while k < muts.len() { if muts[k].3 { k += 1; } else { muts.swap_remove(k); } }
+                    if fn_muts {
+                        self.push_arg_mutations((arena, sum, st), sc, a.value, (*callee, res, pi), arena_arg, muts);
                     }
                     self.collect_expr_muts(arena, a.value, sum, sc, st, muts, reads);
                 }

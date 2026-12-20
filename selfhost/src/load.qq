@@ -363,7 +363,7 @@ load_edits(ctx *Ctx,files *Vec<str>,edits []Edit) bool uses alloc mem io:
 
 /// Replay the same path, package and trust checks. Reuse only identical module inputs.
 load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool uses alloc mem io:
- count=0; plan.mismatch=NO
+ count=0; plan.changed=false
  lsp = pool_new()
  fdir = if files.len > 0: str.path_dir(files[0]) else: "."
  mf = discover_manifest(&lsp, fdir)
@@ -415,7 +415,8 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
   trusted=tstd_c.len>0 && canon.len>0 && path_within(canon,tstd_c)
   replay=mid<plan.edges.len
   if replay && !plan.matches(ctx,mid,np,mnm,src,trusted):
-   free_str(src); plan.mismatch=mid; ok=false; break
+   // The queue only refers to roots and the verified prefix. Parse this read in place.
+   plan.rewind(ctx,mid); replay=false
   pe=ctx.exprs.len; pt_s=ctx.tys.len; first=peer_refs.start(ctx)
   if replay: free_str(src)
   else:
@@ -437,21 +438,19 @@ load_plan(ctx *Ctx,files *Vec<str>,edits []Edit,plan *query_cache.Plan) bool use
    if (pm & 2) != 0 { ps2 = _probe(&lsp, cfg, &sc, sdir, "str", sdir_c, "std/str", "", sdir, sdir_c, NO, true); if ps2.st == _ST_OK && ps2.item.path.len > 0: q.push(ps2.item) }
    if sc.err.len>0 { ok=false; break }
   fast_miss = cur.pkg_root.len == 0 && !cur.in_std && _has_dir(cfg.dirs, cdir)
-  refs.clear()
-  if replay:
-   e = &plan.edges[mid]
-   for j..e.n: refs.push(plan.names[e.first+j])
-  else:
+  if !replay:
+   refs.clear()
    ra = query_cache.RefAcc{=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs gen=(mid+1)<<32 fm=fast_miss&&!plan.keep}
    query_cache.collect(&ra,m,pe,first.stmts,first.pats)
    if ctx.errs==0: _check_fields(cfg,&sc,&ra,m,first)
    if plan.keep && ctx.errs==0: plan.record(ctx,pm,&refs)
-  for r in refs:
+  rs = if replay { e=plan.edges[mid]; plan.names[e.first..e.first+e.n] } else: refs.as_slice()
+  for r in rs:
    if fast_miss && miss.has(r): continue
    rr = _resolve_ref(&lsp, cfg, sdir, sdir_c, &sc, cur, cdir, r)
    if rr.st == _ST_ERR { ok = false; break }
    if rr.st == _ST_OK { if rr.item.path.len > 0: q.push(rr.item) }
    elif fast_miss: miss.set(r, 1)
  if sc.err.len>0: ok=load_error(ctx,sc.err.as_str())
- if ok && count<plan.edges.len { plan.mismatch=count; return false }
+ if ok && count<plan.edges.len: plan.rewind(ctx,count)
  ok && ctx.errs == 0

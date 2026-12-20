@@ -1,0 +1,409 @@
+use super::collect::Checker;
+use super::reflect::{CtVal, ExpCtx, FieldBind, depth0_ctrl, stmts_need_reflect};
+use super::*;
+
+fn set_bool(arena: &mut Arena, name: String, val: bool, span: Span) -> StmtId {
+    let t = arena.expr(Expr::Ident(name), span);
+    let v = arena.expr(Expr::Bool(val), span);
+    arena.stmt(Stmt::Assign { target: t, op: AssignOp::Set, value: v }, span)
+}
+
+fn wrap_scope(arena: &mut Arena, body: Vec<StmtId>, span: Span) -> StmtId {
+    let z = arena.expr(Expr::Int(0), span);
+    arena.stmt(Stmt::Match { scrut: z, arms: vec![MatchArm { pat: Pattern::Wild, body, span }] }, span)
+}
+
+fn block_diverges(arena: &Arena, body: &[StmtId]) -> bool {
+    body.last().is_some_and(|&s| matches!(arena.get_stmt(s).0, Stmt::Break | Stmt::Continue | Stmt::Return(_) | Stmt::Fail(_)))
+}
+
+impl Checker<'_> {
+    pub(super) fn maybe_expand_reflect(&mut self, arena: &mut Arena, fi: usize) {
+        if !self.expanded_reflect.insert(fi) { return; }
+        let (fid, mi) = (self.fn_bodies[fi].0, self.fn_bodies[fi].1);
+        if self.drops.helpers.contains_key(&fid) { return; }
+        // Ordinary fields such as node.kind must not cause a copy of the entire function.
+        let subst = self.fn_type_subst.get(&fid).cloned().unwrap_or_default();
+        let is_type = |base| self.is_const_type_node(arena, mi, base, &subst);
+        if !stmts_need_reflect(arena, &self.fn_bodies[fi].4, &is_type) { return; }
+        let body = std::mem::take(&mut self.fn_bodies[fi].4);
+        let mut scope = Vec::new();
+        if self.fns[fid.0 as usize].recv.is_some() || self.fns[fid.0 as usize].recv_enum.is_some() { scope.push("self".into()); }
+        for (pn, _, _) in &self.fns[fid.0 as usize].params { scope.push(pn.clone()); }
+        let mut ec = ExpCtx { mi, subst: &subst, scope, fenv: Vec::new(), brk_flag: None, gen_id: 0 };
+        let expanded = self.rf_expand_stmts(arena, &body, &mut ec);
+        self.fn_bodies[fi].4 = expanded;
+        self.expr_ty.resize(arena.exprs.len(), super::fx::NO_TY);
+        self.expr_has_err.resize(arena.exprs.len(), false);
+    }
+
+    fn rf_expand_stmts(&mut self, arena: &mut Arena, stmts: &[StmtId], ec: &mut ExpCtx) -> Vec<StmtId> {
+        let mark = ec.scope.len();
+        let mut out = Vec::with_capacity(stmts.len());
+        for &sid in stmts {
+            if self.rf_expand_stmt(arena, sid, ec, &mut out) { break; }
+        }
+        ec.scope.truncate(mark);
+        out
+    }
+
+    fn rf_try_diverge_expr(&mut self, arena: &mut Arena, id: ExprId, ec: &mut ExpCtx) -> Option<Vec<StmtId>> {
+        match arena.get_expr(id).0.clone() {
+            Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => {
+                let (live, fallback) = self.rf_simplify_if(arena, cond_bind, cond, then_body, elifs, else_body, ec);
+                (live.is_empty() && block_diverges(arena, &fallback)).then(|| self.rf_expand_stmts(arena, &fallback, ec))
+            }
+            Expr::MatchExpr { scrut, arms } => {
+                let (cv, true) = self.rf_eval_ct(arena, scrut, ec)? else { return None };
+                let picked = self.rf_prune_match(ec.mi, &cv, &arms)?;
+                block_diverges(arena, &picked).then(|| self.rf_expand_stmts(arena, &picked, ec))
+            }
+            _ => None,
+        }
+    }
+
+    fn rf_expand_stmt(&mut self, arena: &mut Arena, sid: StmtId, ec: &mut ExpCtx, out: &mut Vec<StmtId>) -> bool {
+        let (st, span) = (arena.get_stmt(sid).0.clone(), arena.get_stmt(sid).1);
+        match st {
+            Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
+                if let Expr::Field { base, name } = arena.get_expr(iter).0.clone() && name == "fields"
+                    && let Some(tty) = self.rf_eval_type(arena, base, ec)
+                {
+                    if let Ty::Struct(sid0) = *self.types.get(tty) && self.types.structs[sid0.0 as usize].fields.is_empty() {
+                        self.step_mono_types_from(0, 0, false);
+                    }
+                    let fields: Vec<(String, TyId, u64)> = match *self.types.get(tty) {
+                        Ty::Struct(s) => self.types.structs[s.0 as usize].fields.iter().map(|f| (f.name.clone(), f.ty, f.offset)).collect(),
+                        _ => Vec::new(),
+                    };
+                    let (has_brk, has_cont) = depth0_ctrl(arena, &body);
+                    let need_iter_loop = has_cont || !invs.is_empty();
+                    let brk_nm = (has_brk && need_iter_loop).then(|| ec.fresh("__rfb$"));
+                    if let Some(bn) = &brk_nm { out.push(set_bool(arena, bn.clone(), false, span)); }
+                    if fields.is_empty() && !invs.is_empty() {
+                        let invs2: Vec<ExprId> = invs.iter().map(|&e| self.rf_expand_expr(arena, e, ec)).collect();
+                        let cf = arena.expr(Expr::Bool(false), span);
+                        let wf = arena.expr(Expr::Bool(false), span);
+                        let wh = arena.stmt(Stmt::While { bind: None, cond: wf, invs: invs2, body: Vec::new() }, span);
+                        out.push(arena.stmt(Stmt::If { cond_bind: None, cond: cf, then_body: vec![wh], elifs: Vec::new(), else_body: Vec::new() }, span));
+                    }
+                    let saved_brk = std::mem::replace(&mut ec.brk_flag, brk_nm.clone());
+                    let mut iters = Vec::new();
+                    for (fi, (fname, fty, foff)) in fields.into_iter().enumerate() {
+                        ec.fenv.push(FieldBind { var: var.clone(), idx_var: idx_var.clone(), fname, fty, foff, fidx: fi as u64, scope_len: ec.scope.len() });
+                        let invs2: Vec<ExprId> = invs.iter().map(|&e| self.rf_expand_expr(arena, e, ec)).collect();
+                        let (mut skip, mut rt_flt) = (false, None);
+                        if let Some(fl) = filter {
+                            match self.rf_eval_ct(arena, fl, ec) {
+                                Some((CtVal::Bool(false), true)) => skip = true,
+                                Some((CtVal::Bool(true), true)) => {}
+                                _ => rt_flt = Some(self.rf_expand_expr(arena, fl, ec)),
+                            }
+                        }
+                        if !skip || !invs2.is_empty() {
+                            let mut eb = if skip { Vec::new() } else { self.rf_expand_stmts(arena, &body, ec) };
+                            let mut wrapped = if need_iter_loop {
+                                let cn = ec.fresh("__rfc$");
+                                let set_t = set_bool(arena, cn.clone(), true, span);
+                                let set_f = set_bool(arena, cn.clone(), false, span);
+                                let mut wb = Vec::with_capacity(eb.len() + 1);
+                                wb.push(set_f);
+                                if let Some(fl) = rt_flt.take() {
+                                    wb.push(arena.stmt(Stmt::If { cond_bind: None, cond: fl, then_body: eb, elifs: Vec::new(), else_body: Vec::new() }, span));
+                                } else { wb.append(&mut eb); }
+                                let cc = arena.expr(Expr::Ident(cn), span);
+                                let wh = arena.stmt(Stmt::While { bind: None, cond: cc, invs: invs2, body: wb }, span);
+                                vec![set_t, wh]
+                            } else if let Some(fl) = rt_flt.take() {
+                                vec![arena.stmt(Stmt::If { cond_bind: None, cond: fl, then_body: eb, elifs: Vec::new(), else_body: Vec::new() }, span)]
+                            } else {
+                                vec![wrap_scope(arena, eb, span)]
+                            };
+                            if let Some(bn) = &brk_nm {
+                                let bi = arena.expr(Expr::Ident(bn.clone()), span);
+                                let nc = arena.expr(Expr::Unary { op: UnOp::Not, inner: bi }, span);
+                                wrapped = vec![arena.stmt(Stmt::If { cond_bind: None, cond: nc, then_body: wrapped, elifs: Vec::new(), else_body: Vec::new() }, span)];
+                            }
+                            iters.extend(wrapped);
+                        }
+                        ec.fenv.pop();
+                    }
+                    ec.brk_flag = saved_brk;
+                    if has_brk && !need_iter_loop && !iters.is_empty() {
+                        iters.push(arena.stmt(Stmt::Break, span));
+                        let cond = arena.expr(Expr::Bool(true), span);
+                        out.push(arena.stmt(Stmt::While { bind: None, cond, invs: Vec::new(), body: iters }, span));
+                    } else { out.extend(iters); }
+                    return false;
+                }
+                let iter2 = self.rf_expand_expr(arena, iter, ec);
+                let mark = ec.scope.len();
+                if let Some(iv) = &idx_var { ec.scope.push(iv.clone()); }
+                ec.scope.push(var.clone());
+                let saved_brk = ec.brk_flag.take();
+                let f2 = filter.map(|e| self.rf_expand_expr(arena, e, ec));
+                let invs2 = invs.iter().map(|&e| self.rf_expand_expr(arena, e, ec)).collect();
+                let b2 = self.rf_expand_stmts(arena, &body, ec);
+                ec.brk_flag = saved_brk; ec.scope.truncate(mark);
+                out.push(arena.stmt(Stmt::ForIter { idx_var, var, iter: iter2, filter: f2, invs: invs2, body: b2 }, span));
+            }
+            Stmt::If { cond_bind, cond, then_body, elifs, else_body } => {
+                let (live, fallback) = self.rf_simplify_if(arena, cond_bind, cond, then_body, elifs, else_body, ec);
+                if live.is_empty() {
+                    if !fallback.is_empty() {
+                        let eb = self.rf_expand_stmts(arena, &fallback, ec);
+                        if !eb.is_empty() { out.push(wrap_scope(arena, eb, span)); }
+                    }
+                    return false;
+                }
+                let mut it = live.into_iter();
+                let (b0, c0, tb0) = it.next().unwrap();
+                let c2 = self.rf_expand_expr(arena, c0, ec);
+                let tb = self.rf_expand_bound_block(arena, &b0, &tb0, ec);
+                let els = it.map(|(eb, ecnd, ebdy)| {
+                    let ec2 = self.rf_expand_expr(arena, ecnd, ec);
+                    let eb2 = self.rf_expand_bound_block(arena, &eb, &ebdy, ec);
+                    (eb, ec2, eb2)
+                }).collect();
+                let else2 = self.rf_expand_stmts(arena, &fallback, ec);
+                out.push(arena.stmt(Stmt::If { cond_bind: b0, cond: c2, then_body: tb, elifs: els, else_body: else2 }, span));
+            }
+            Stmt::Match { scrut, arms } => {
+                if let Some((cv, true)) = self.rf_eval_ct(arena, scrut, ec)
+                    && let Some(arm_body) = self.rf_prune_match(ec.mi, &cv, &arms)
+                {
+                    if !arm_body.is_empty() {
+                        let eb = self.rf_expand_stmts(arena, &arm_body, ec);
+                        if !eb.is_empty() { out.push(wrap_scope(arena, eb, span)); }
+                    }
+                    return false;
+                }
+                let s2 = self.rf_expand_expr(arena, scrut, ec);
+                let arms2 = arms.into_iter().map(|a| {
+                    let mark = ec.scope.len(); Self::rf_bind_pat(&a.pat, &mut ec.scope);
+                    let b = self.rf_expand_stmts(arena, &a.body, ec); ec.scope.truncate(mark);
+                    MatchArm { pat: a.pat, body: b, span: a.span }
+                }).collect();
+                out.push(arena.stmt(Stmt::Match { scrut: s2, arms: arms2 }, span));
+            }
+            Stmt::Break if ec.brk_flag.is_some() => {
+                let bn = ec.brk_flag.clone().unwrap();
+                out.push(set_bool(arena, bn, true, span));
+                out.push(arena.stmt(Stmt::Break, span));
+            }
+            Stmt::Guard { cond, action: GuardAction::Break } if ec.brk_flag.is_some() => {
+                let bn = ec.brk_flag.clone().unwrap();
+                let c2 = self.rf_expand_expr(arena, cond, ec);
+                let nc = arena.expr(Expr::Unary { op: UnOp::Not, inner: c2 }, span);
+                let set_b = set_bool(arena, bn, true, span);
+                let brk = arena.stmt(Stmt::Break, span);
+                out.push(arena.stmt(Stmt::If { cond_bind: None, cond: nc, then_body: vec![set_b, brk], elifs: Vec::new(), else_body: Vec::new() }, span));
+            }
+            Stmt::Assign { target, op, value } => {
+                if op == AssignOp::Set && let Some(eb) = self.rf_try_diverge_expr(arena, value, ec) {
+                    out.push(wrap_scope(arena, eb, span));
+                    return true;
+                }
+                let v2 = self.rf_expand_expr(arena, value, ec);
+                let t2 = self.rf_expand_expr(arena, target, ec);
+                if op == AssignOp::Set && let Expr::Ident(n) = arena.get_expr(t2).0.clone() && !ec.in_scope(&n) { ec.scope.push(n); }
+                out.push(arena.stmt(Stmt::Assign { target: t2, op, value: v2 }, span));
+            }
+            Stmt::IncDec { target, inc } => { let t2 = self.rf_expand_expr(arena, target, ec); out.push(arena.stmt(Stmt::IncDec { target: t2, inc }, span)); }
+            Stmt::DeclVar { name, ty, value } => {
+                if let Some(v) = value && let Some(eb) = self.rf_try_diverge_expr(arena, v, ec) {
+                    out.push(wrap_scope(arena, eb, span));
+                    return true;
+                }
+                let ty2 = self.rf_expand_te(&ty, ec);
+                let v2 = value.map(|e| self.rf_expand_expr(arena, e, ec));
+                ec.scope.push(name.clone());
+                out.push(arena.stmt(Stmt::DeclVar { name, ty: ty2, value: v2 }, span));
+            }
+            Stmt::Expr(e) => {
+                if let Some(eb) = self.rf_try_diverge_expr(arena, e, ec) {
+                    out.push(wrap_scope(arena, eb, span));
+                    return true;
+                }
+                let e2 = self.rf_expand_expr(arena, e, ec);
+                out.push(arena.stmt(Stmt::Expr(e2), span));
+            }
+            Stmt::Return(v) => { let v2 = v.map(|e| self.rf_expand_expr(arena, e, ec)); out.push(arena.stmt(Stmt::Return(v2), span)); }
+            Stmt::Fail(tag) => out.push(arena.stmt(Stmt::Fail(tag), span)),
+            Stmt::Guard { cond, action } => {
+                let c2 = self.rf_expand_expr(arena, cond, ec);
+                let a2 = match action { GuardAction::Return(v) => GuardAction::Return(v.map(|e| self.rf_expand_expr(arena, e, ec))), x => x };
+                out.push(arena.stmt(Stmt::Guard { cond: c2, action: a2 }, span));
+            }
+            Stmt::Break => out.push(arena.stmt(Stmt::Break, span)),
+            Stmt::Continue => out.push(arena.stmt(Stmt::Continue, span)),
+            Stmt::While { bind, cond, invs, body } => {
+                let c2 = self.rf_expand_expr(arena, cond, ec);
+                let invs2 = invs.iter().map(|&e| self.rf_expand_expr(arena, e, ec)).collect();
+                let saved_brk = ec.brk_flag.take();
+                let b2 = self.rf_expand_bound_block(arena, &bind, &body, ec);
+                ec.brk_flag = saved_brk;
+                out.push(arena.stmt(Stmt::While { bind, cond: c2, invs: invs2, body: b2 }, span));
+            }
+            Stmt::ForRange { var, start, end, inclusive, invs, body } => {
+                let s2 = self.rf_expand_expr(arena, start, ec);
+                let e2 = self.rf_expand_expr(arena, end, ec);
+                let mark = ec.scope.len(); ec.scope.push(var.clone());
+                let saved_brk = ec.brk_flag.take();
+                let invs2 = invs.iter().map(|&e| self.rf_expand_expr(arena, e, ec)).collect();
+                let b2 = self.rf_expand_stmts(arena, &body, ec);
+                ec.brk_flag = saved_brk; ec.scope.truncate(mark);
+                out.push(arena.stmt(Stmt::ForRange { var, start: s2, end: e2, inclusive, invs: invs2, body: b2 }, span));
+            }
+            Stmt::Defer(b) => { let saved = ec.brk_flag.take(); let b2 = self.rf_expand_stmts(arena, &b, ec); ec.brk_flag = saved; out.push(arena.stmt(Stmt::Defer(b2), span)); }
+            Stmt::Trust { is_arena, body } => { let b2 = self.rf_expand_stmts(arena, &body, ec); out.push(arena.stmt(Stmt::Trust { is_arena, body: b2 }, span)); }
+            Stmt::With(e) => { let e2 = self.rf_expand_expr(arena, e, ec); out.push(arena.stmt(Stmt::With(e2), span)); }
+            Stmt::UseBind { name, value } => { let v2 = self.rf_expand_expr(arena, value, ec); ec.scope.push(name.clone()); out.push(arena.stmt(Stmt::UseBind { name, value: v2 }, span)); }
+            Stmt::Unpack { names, value } => { let v2 = self.rf_expand_expr(arena, value, ec); for n in &names { ec.scope.push(n.clone()); } out.push(arena.stmt(Stmt::Unpack { names, value: v2 }, span)); }
+        }
+        false
+    }
+
+    fn rf_expand_bound_block(&mut self, arena: &mut Arena, bind: &Option<String>, body: &[StmtId], ec: &mut ExpCtx) -> Vec<StmtId> {
+        let mark = ec.scope.len();
+        if let Some(b) = bind { ec.scope.push(b.clone()); }
+        let res = self.rf_expand_stmts(arena, body, ec);
+        ec.scope.truncate(mark);
+        res
+    }
+
+    fn rf_bind_pat(pat: &Pattern, scope: &mut Vec<String>) {
+        match pat {
+            Pattern::Variant { binds, .. } => for b in binds { if b != "_" { scope.push(b.clone()); } },
+            Pattern::Or(ps) => if let Some(first) = ps.first() { Self::rf_bind_pat(first, scope); },
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn rf_simplify_if(&mut self, arena: &Arena, cb: Option<String>, cond: ExprId, tb: Vec<StmtId>, elifs: Vec<(Option<String>, ExprId, Vec<StmtId>)>, eb: Vec<StmtId>, ec: &ExpCtx) -> (Vec<(Option<String>, ExprId, Vec<StmtId>)>, Vec<StmtId>) {
+        let mut live = Vec::new();
+        let mut fallback = eb;
+        for (bind, c, body) in std::iter::once((cb, cond, tb)).chain(elifs) {
+            if bind.is_none() && let Some((CtVal::Bool(b), true)) = self.rf_eval_ct(arena, c, ec) {
+                if b { fallback = body; break; }
+                continue;
+            }
+            live.push((bind, c, body));
+        }
+        (live, fallback)
+    }
+
+    fn rf_prune_match(&self, mi: usize, cv: &CtVal, arms: &[MatchArm]) -> Option<Vec<StmtId>> {
+        for a in arms { if self.rf_match_pat(mi, cv, &a.pat)? { return Some(a.body.clone()); } }
+        Some(Vec::new())
+    }
+
+    fn rf_block_to_expr(&mut self, arena: &mut Arena, body: &[StmtId], ec: &mut ExpCtx, span: Span) -> ExprId {
+        let eb = self.rf_expand_stmts(arena, body, ec);
+        if eb.len() == 1 && let Stmt::Expr(e) = *arena.get_stmt(eb[0]).0 { return e; }
+        let z = arena.expr(Expr::Int(0), span);
+        arena.expr(Expr::MatchExpr { scrut: z, arms: vec![MatchArm { pat: Pattern::Wild, body: eb, span }] }, span)
+    }
+
+    fn rf_expand_expr(&mut self, arena: &mut Arena, id: ExprId, ec: &mut ExpCtx) -> ExprId {
+        let (e, span) = (arena.get_expr(id).0.clone(), arena.get_expr(id).1);
+        let ne = match e {
+            Expr::Ident(n) => {
+                if let Some(idx) = ec.find_idx(&n) { Expr::Int(idx) }
+                else if ec.find_field(&n).is_some() {
+                    self.diags.error("E116", span, format!("reflection field variable '{n}' cannot be used as a runtime value"));
+                    Expr::Int(0)
+                } else { Expr::Ident(n) }
+            }
+            Expr::Field { base, name } => {
+                if let Expr::Ident(fv) = arena.get_expr(base).0.clone() && let Some(fb) = ec.find_field(&fv).cloned() {
+                    return match name.as_str() {
+                        "name" => arena.expr(Expr::Str(fb.fname.into_bytes()), span),
+                        "offset" => arena.expr(Expr::Int(fb.foff), span),
+                        "index" => arena.expr(Expr::Int(fb.fidx), span),
+                        "size" => arena.expr(Expr::Int(self.types.layout(fb.fty).size), span),
+                        "align" => arena.expr(Expr::Int(self.types.layout(fb.fty).align), span),
+                        "type" => arena.expr(Expr::Ident(format!("__rf${}", fb.fty.0)), span),
+                        _ => { self.diags.error("E109", span, format!("reflection field has no property '{name}'")); arena.expr(Expr::Int(0), span) }
+                    };
+                }
+                Expr::Field { base: self.rf_expand_expr(arena, base, ec), name }
+            }
+            Expr::Call { callee, type_args, args } => {
+                if let Expr::Field { base, name } = arena.get_expr(callee).0.clone()
+                    && let Expr::Ident(fv) = arena.get_expr(base).0.clone()
+                    && let Some(fb) = ec.find_field(&fv).cloned()
+                    && (name == "get" || name == "ptr")
+                {
+                    if args.len() != 1 || args[0].name.is_some() || !type_args.is_empty() {
+                        self.diags.error("E111", span, format!("reflection 'f.{name}' expects 1 positional argument"));
+                        return arena.expr(Expr::Int(0), span);
+                    }
+                    let v = self.rf_expand_expr(arena, args[0].value, ec);
+                    let fld = arena.expr(Expr::Field { base: v, name: fb.fname }, span);
+                    return if name == "ptr" { arena.expr(Expr::AddrOf(fld), span) } else { fld };
+                }
+                let c2 = self.rf_expand_expr(arena, callee, ec);
+                let tas = type_args.iter().map(|t| self.rf_expand_te(t, ec)).collect();
+                let args2 = args.into_iter().map(|a| CallArg { name: a.name, value: self.rf_expand_expr(arena, a.value, ec) }).collect();
+                Expr::Call { callee: c2, type_args: tas, args: args2 }
+            }
+            Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => {
+                let (live, fallback) = self.rf_simplify_if(arena, cond_bind, cond, then_body, elifs, else_body, ec);
+                if live.is_empty() {
+                    return self.rf_block_to_expr(arena, &fallback, ec, span);
+                }
+                let mut it = live.into_iter();
+                let (b0, c0, tb0) = it.next().unwrap();
+                let c2 = self.rf_expand_expr(arena, c0, ec);
+                let tb = self.rf_expand_bound_block(arena, &b0, &tb0, ec);
+                let els = it.map(|(b, c, bd)| { let c3 = self.rf_expand_expr(arena, c, ec); let b3 = self.rf_expand_bound_block(arena, &b, &bd, ec); (b, c3, b3) }).collect();
+                let eb = self.rf_expand_stmts(arena, &fallback, ec);
+                Expr::IfExpr { cond_bind: b0, cond: c2, then_body: tb, elifs: els, else_body: eb }
+            }
+            Expr::MatchExpr { scrut, arms } => {
+                if let Some((cv, true)) = self.rf_eval_ct(arena, scrut, ec)
+                    && let Some(picked) = self.rf_prune_match(ec.mi, &cv, &arms)
+                    && !block_diverges(arena, &picked)
+                {
+                    return self.rf_block_to_expr(arena, &picked, ec, span);
+                }
+                let s2 = self.rf_expand_expr(arena, scrut, ec);
+                let arms2 = arms.into_iter().map(|a| {
+                    let mark = ec.scope.len(); Self::rf_bind_pat(&a.pat, &mut ec.scope);
+                    let b = self.rf_expand_stmts(arena, &a.body, ec); ec.scope.truncate(mark);
+                    MatchArm { pat: a.pat, body: b, span: a.span }
+                }).collect();
+                Expr::MatchExpr { scrut: s2, arms: arms2 }
+            }
+            Expr::FStr(ps) => Expr::FStr(ps.into_iter().map(|p| match p { FPart::Lit(b) => FPart::Lit(b), FPart::Expr(e, f) => FPart::Expr(self.rf_expand_expr(arena, e, ec), f) }).collect()),
+            Expr::ArrayLit(es) => Expr::ArrayLit(es.into_iter().map(|x| self.rf_expand_expr(arena, x, ec)).collect()),
+            Expr::Unary { op, inner } => Expr::Unary { op, inner: self.rf_expand_expr(arena, inner, ec) },
+            Expr::Binary { op, lhs, rhs } => Expr::Binary { op, lhs: self.rf_expand_expr(arena, lhs, ec), rhs: self.rf_expand_expr(arena, rhs, ec) },
+            Expr::ChainedCmp { vals, ops } => Expr::ChainedCmp { vals: vals.into_iter().map(|x| self.rf_expand_expr(arena, x, ec)).collect(), ops },
+            Expr::InList { val, items } => Expr::InList { val: self.rf_expand_expr(arena, val, ec), items: items.into_iter().map(|x| self.rf_expand_expr(arena, x, ec)).collect() },
+            Expr::Index { base, idx, checked } => Expr::Index { base: self.rf_expand_expr(arena, base, ec), idx: self.rf_expand_expr(arena, idx, ec), checked },
+            Expr::Slice { base, start, end } => Expr::Slice { base: self.rf_expand_expr(arena, base, ec), start: start.map(|x| self.rf_expand_expr(arena, x, ec)), end: end.map(|x| self.rf_expand_expr(arena, x, ec)) },
+            Expr::Cast { ty, inner } => Expr::Cast { ty: self.rf_expand_te(&ty, ec), inner: self.rf_expand_expr(arena, inner, ec) },
+            Expr::StructLit { ty, fields } => Expr::StructLit { ty: ty.map(|t| self.rf_expand_te(&t, ec)), fields: fields.into_iter().map(|f| LitField { name: f.name, value: self.rf_expand_expr(arena, f.value, ec) }).collect() },
+            Expr::Trust { is_arena, body } => Expr::Trust { is_arena, body: self.rf_expand_stmts(arena, &body, ec) },
+            Expr::Try(x) => Expr::Try(self.rf_expand_expr(arena, x, ec)),
+            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.rf_expand_expr(arena, inner, ec), arms: arms.into_iter().map(|a| CatchArm { tag: a.tag, body: self.rf_expand_stmts(arena, &a.body, ec) }).collect(), propagate },
+            Expr::Coalesce { lhs, rhs } => Expr::Coalesce { lhs: self.rf_expand_expr(arena, lhs, ec), rhs: self.rf_expand_expr(arena, rhs, ec) },
+            Expr::AddrOf(x) => Expr::AddrOf(self.rf_expand_expr(arena, x, ec)),
+            Expr::Deref(x) => Expr::Deref(self.rf_expand_expr(arena, x, ec)),
+            Expr::GenericRef { base, type_args } => Expr::GenericRef { base: self.rf_expand_expr(arena, base, ec), type_args: type_args.iter().map(|t| self.rf_expand_te(t, ec)).collect() },
+            Expr::Lambda { params, body } => {
+                let mark = ec.scope.len();
+                let ps: Vec<LambdaParam> = params.into_iter().map(|p| { ec.scope.push(p.name.clone()); LambdaParam { name: p.name, ty: p.ty.map(|t| self.rf_expand_te(&t, ec)), span: p.span } }).collect();
+                let saved = ec.brk_flag.take();
+                let b2 = self.rf_expand_stmts(arena, &body, ec);
+                ec.brk_flag = saved; ec.scope.truncate(mark);
+                Expr::Lambda { params: ps, body: b2 }
+            }
+            lit => lit,
+        };
+        arena.expr(ne, span)
+    }
+}

@@ -147,11 +147,8 @@ impl Lowerer<'_> {
             ExprRes::Const(v) => Val::Scalar(self.const_int(*v, ty)),
             ExprRes::TypeSize(v) | ExprRes::TypeAlign(v) => Val::Scalar(self.const_u64(*v)),
             ExprRes::FloatConst(f) => Val::Scalar(self.const_float(*f, ty)),
-            ExprRes::ConstArray(idx) => {
-                let d = self.new_local();
-                self.emit(Inst::GlobalAddr(d, self.ca_offsets[*idx as usize]));
-                Val::Addr(d)
-            }
+            ExprRes::ConstStr(i) => Val::Addr(self.make_str_lit(&self.c.const_strs[*i as usize])),
+            ExprRes::ConstArray(idx) => { let d = self.new_local(); self.emit(Inst::GlobalAddr(d, self.ca_offsets[*idx as usize])); Val::Addr(d) }
             ExprRes::EnumVal(eid, v) | ExprRes::EnumConstruct(eid, v) => self.lower_enum_construct(*eid, *v, &[]),
             ExprRes::FnVal(fid) | ExprRes::Fn(fid) => {
                 let d = self.new_local();

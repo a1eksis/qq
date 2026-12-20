@@ -67,7 +67,7 @@ _check(fc *chk.FnCtx, st uint, pid, fi, ln, col uint, bind bool) uses alloc mem 
  if sty.kind == K_ENUM:
   vi = variant(sm, sty.a, pt.s)
   if vi != NO:
-   sm.pinfo[pid].vid = vi; sm.pinfo[pid].is_const = false
+   sm.pinfo[pid].vid = vi; sm.pinfo[pid].is_const = false; sm.pinfo[pid].is_str = false
    if pt.b_n == 0: return
    v = sm.evars[sm.enums[sty.a].v_s + vi]
    if fc.report && pt.b_n != v.f_n:
@@ -92,9 +92,19 @@ _check(fc *chk.FnCtx, st uint, pid, fi, ln, col uint, bind bool) uses alloc mem 
   if sm.ctx.errs != errs: return // Import ambiguity or private constant.
   if cid != NO:
    c = sm.consts[cid]
-   if fc.report && sty.kind == K_ENUM && (sm.enums[sty.a].is_tagged || (c.ty != st && !sm.is_int(c.ty))):
-    err_code(sm.ctx, "E116", fi, ln, col, pool.join3(&sm.ctx.sp, "constant '", pt.s, "' cannot match this enum"))
-   sm.pinfo[pid].vid = c.val; sm.pinfo[pid].is_const = true
+   if sty.kind == K_ENUM:
+    if fc.report && (sm.enums[sty.a].is_tagged || (c.ty != st && !sm.is_int(c.ty))):
+     err_code(sm.ctx, "E116", fi, ln, col, pool.join3(&sm.ctx.sp, "constant '", pt.s, "' cannot match this enum"))
+   elif c.ty == T_STR:
+    ok = sty.kind == K_STR || sty.kind == K_BYTES || ((sty.kind == K_SLICE || sty.kind == K_ARRAY) && sty.a == T_U8)
+    if fc.report && !ok:
+     err_code(sm.ctx, "E116", fi, ln, col, pool.join3(&sm.ctx.sp, "string constant '", pt.s, "' cannot match this type"))
+    sm.pinfo[pid].vid = c.val; sm.pinfo[pid].is_const = true; sm.pinfo[pid].is_str = true
+    return
+   elif sty.kind == K_STR || sty.kind == K_BYTES:
+    if fc.report:
+     err_code(sm.ctx, "E116", fi, ln, col, pool.join3(&sm.ctx.sp, "non-string constant '", pt.s, "' cannot match this type"))
+   sm.pinfo[pid].vid = c.val; sm.pinfo[pid].is_const = true; sm.pinfo[pid].is_str = false
    return
   if sty.kind != K_ENUM && !str.contains(pt.s, "."): return
  if fc.report:

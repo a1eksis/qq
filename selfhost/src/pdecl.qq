@@ -271,6 +271,10 @@ _parse_field_grp(p *Parser, stop_rp bool):
    break
  if p.sc.pend.len > pm { dt = p.def_uint(); _drain_fields(p, pm, dt) }
 
+// In a parameter group, the name before a spaced `[]` belongs to the group.
+_starts_param_type(p *Parser) bool:
+ p.starts_ty() && !(p.at_id() && p.peek_kind(1)==TK_LBRACK && p.peek(1).ws && p.peek_kind(2)==TK_RBRACK)
+
 _parse_params(p *Parser, allow_def bool) Span:
  _=p.expect(TK_LPAREN, "`(`")
  om = p.sc.params.len; pm = p.sc.pend.len
@@ -279,12 +283,12 @@ _parse_params(p *Parser, allow_def bool) Span:
   if p.at(TK_RPAREN) || p.at(TK_EOF): break
   uf = p.eat(TK_USE)
   if uf && p.sc.pend.len > pm { dt = p.def_uint(); _drain_params(p, pm, dt) }
-  if p.sc.pend.len > pm && !uf && (p.eat(TK_COLON) || p.starts_ty()):
+  if p.sc.pend.len > pm && !uf && (p.eat(TK_COLON) || _starts_param_type(p)):
    pty = p.parse_ty(true); _drain_params(p, pm, pty); _parse_opt_def(p, pm, allow_def); _=p.eat(TK_COMMA); continue
   if p.at_id():
    pl = p.cur().line; pc = p.cur().col; pn_ = p.bump_str()
    p.sc.pend.push(PendItem{name=pn_ flag=uf line=pl col=pc})
-   if p.eat(TK_COLON) || p.starts_ty() { pty = p.parse_ty(true); _drain_params(p, pm, pty) }
+   if p.eat(TK_COLON) || _starts_param_type(p) { pty = p.parse_ty(true); _drain_params(p, pm, pty) }
    _parse_opt_def(p, pm, allow_def)
    _=p.eat(TK_COMMA)
   else:

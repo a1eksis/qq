@@ -285,11 +285,12 @@ impl Checker<'_> {
         };
         self.non_generic(ctx, call);
         ctx.used_effects = ctx.used_effects.union(ceff);
-        self.check_arity(ctx, "function pointer", n, call.args.len(), call.span);
+        let label = if matches!(self.types.get(callee_ty), Ty::Closure { .. }) { "closure" } else { "function pointer" };
+        self.check_arity(ctx, label, n, call.args.len(), call.span);
         for (i, a) in call.args.iter().enumerate() {
             let exp = (i < n).then(|| match self.types.get(callee_ty) { Ty::FnPtr { params, .. } | Ty::Closure { params, .. } => params[i], _ => unreachable!() });
             let at = self.check_expr(call.arena, ctx, a.value, exp);
-            if let Some(et) = exp { self.check_argument(ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+            if let Some(et) = exp { self.check_argument(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
         }
         ret
     }
@@ -349,7 +350,7 @@ impl Checker<'_> {
             for (i, a) in call.args.iter().enumerate() {
                 let exp = (i < want).then(|| self.param_ty(pl, i));
                 let at = self.check_expr(call.arena, ctx, a.value, exp);
-                if let Some(et) = exp { self.check_argument(ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+                if let Some(et) = exp { self.check_argument(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
             }
             return;
         }
@@ -386,7 +387,7 @@ impl Checker<'_> {
             if ctx.report { order.push(pidx.unwrap_or(i)); }
             let exp = pidx.filter(|&k| k < want).map(|k| self.param_ty(pl, k));
             let at = self.check_expr(call.arena, ctx, a.value, exp);
-            if let Some(et) = exp { self.check_argument(ctx, a.value, at, et, sp); }
+            if let Some(et) = exp { self.check_argument(call.arena, ctx, a.value, at, et, sp); }
         }
         if ctx.report {
             if let ParamList::Fn(fid) = pl && call.args.len() < want { self.check_missing_fn_args(fid, &used, call.span); }
@@ -412,7 +413,7 @@ impl Checker<'_> {
         if let Some(a0) = call.args.first() {
             let (sp, prev_d) = (call.arena.get_expr(a0.value).1, self.diags.items.len());
             let at = self.check_expr(call.arena, ctx, a0.value, Some(self.types.u32_));
-            self.check_compat_expr(ctx, a0.value, at, self.types.u32_, sp);
+            self.check_compat_expr(call.arena, ctx, a0.value, at, self.types.u32_, sp);
             let mut word = 0u32;
         match (!self.expr_uses_local_or_implicit(call.arena, ctx, a0.value)).then(|| self.eval_const(call.arena, ctx.module, a0.value, false)).flatten() {
             Some((ConstVal::Int(v), _, ex)) if ex.map_or((0..=u32::MAX as i128).contains(&v), |e| e.fits(32, false)) => word = v as u32,

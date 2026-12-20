@@ -1,10 +1,11 @@
-# qq v0.7.3 Agent Bootstrap
+# qq v0.7.4 Agent Bootstrap
 Statically typed, no-GC, lifetime-free systems lang. 1 file=1 mod; pub default, _name priv; peer/std auto-resolve; Vec/Buf preloaded.
 
 ## Syntax & Types
 Types: byte half word uint(u8..u64 default) i8 i16 i32 int f32 f64 bool void str(immut) bytes(mut) []T T[N] ?T(none) *T const *T (A,B)(.0/.1, a,b=f()) fn(A)R Fn(A)R(|x| x+1 stack).
-Bindings: x=e (x T=e); mut g=0 global; MAX=255 / const K byte[_]=[1,2]; defaults f(x,k=3) uint: x*k.
+Bindings: x=e (x T=e); mut g=0 global; MAX=255 / DATA="hi" (str const, DATA.len) / const K byte[_]=[1,2]; defaults f(x,k=3) uint: x*k; grouped slice params f(a,b []uint).
 Decls: struct Pt: x,y int; packed struct H: a half; enum E: a b(int); iface W: write(s str) int uses io (16B {data,vtbl}, structural, &x coerces). Box<Pair<uint,int>> ok. Flat col-0 methods (fields bare, self *T): Pt.d2() int: x*x+y*y.
+Reflection: T.name T.kind T.field_count T.variant_count T.is_int T.is_float T.is_signed T.is_pointer T.size T.align T.has_close; for i,f in T.fields: f.name/offset/index/size/type/get(v)/ptr(v) + comptime if/match pruning.
 Literals: Pt{1,2}; Pt{=y x} (stays on after =f: Resp{status=s =raw}); named f(b=g() a=h()) L-to-R. 1_000 0xff 0b10 0o755 3.14 'a' "\x7f" r"raw" f"{x:x} {y:.2}" (:x :X :b :o :0Nd :Nd :.Nf); b.push(f"k={v}") in-place.
 Control: 1-sp indent after : or { a; b } (no : before {). if c: a elif d: b else: e; if x=opt:; while opt as x:; for i..n, _..n, i in a..b/a..=b, x in s, i,x in s if c. match x: _, true/false (exhaustive), -1, a..=b, chars, strs, .V/E.V(a,b), OR a|b (same binds), _: {}.
 Optionals & errors: opt==none/opt!=none (outer tag), opt ?? v; x=opt else return v/break/continue/tag/trap()/{...}; opt? in ?R; guard cond else tag/{...; return}. type E=a|b, E-b, !a|b or !f(), fail a; handle ?, catch {a:0 _:1}, !a: 0, _=f().
@@ -13,8 +14,8 @@ Ops & numbers: wrapping +-*, trapping /%, masked <<>>, lo<=x<=hi, x in 1,2, s?[i
 
 ## Top 10 Traps
 1. : a; b fails E017; use { a; b } (no :) or indent.
-2. Typed int/float mix/narrowing fails E116; untyped MAX=255 narrows, typed vars need as.
-3. Disjoint mut sub-slices aead.seal(ss[0..32],ss[32..44],...) fail E132; copy one or pass str.
+2. E116 for mixed int/float or unproven narrowing. For x uint, b byte=x&255, b=x>>56 or b=x%256 fit. Use as to truncate.
+3. Dynamic-bound mut sub-slices fail E132; constant-disjoint local-array/same-slice ranges (a[0..32],a[32..44]) are allowed on non-retaining calls.
 4. mem whitelist (E105/E116): *p safe; p+1 p[i] .ptr load/store int->*T/Enum str->bytes need mem/trust.
 5. Zero-import std/peers: str.buf_new() vec.new<uint>() auto-resolve; _name priv (E113).
 6. Grouped types apply left: f(a,b *T) types BOTH *T; f(a,b) defaults BOTH uint.
@@ -45,19 +46,20 @@ Test: qq t, d(diff vs interp -k S), v, safety --json, cost --json.
 Serve: qq serve [files] (JSON lines: c s x Name [-b N] safety cost impact Name [--tests --count], <=4096B, EOF exits).
 Build: qq build -t aarch64(-linux|-raw) x86_64-(linux|windows|raw) wasm32 c11 native [-O0..3 --release --unchecked --freestanding --stack-limit N] F (bounds ON in --release).
 
-## Stdlib (42 mods, mod.sym; *=0 trust)
+## Stdlib (43 mods, mod.sym; *=0 trust)
 aead*: ChaCha20 XChaCha20-Poly1305
 async: Runtime Step Waker timers
 bytes: LE/BE fill reverse crc32 Writer
 cli: parse Args has get get_u64
 crypto: SHA256 HMAC HKDF B64 hex ct_eq
+csv*: RFC4180 Reader Row Table parse_all write_row
 ed25519*: Ed25519 keygen sign verify
 fs: File read write atomic dir
 gzip: DEFLATE/gzip decode crc32
 gzip_enc: DEFLATE/gzip encode
-h2: HTTP/2 frames HEADERS
-hpack: HPACK DynTable Huffman
-http: HTTP/1.1 parser client
+h2: HTTP/2 frames HEADERS pseudo_order
+hpack: HPACK DynTable Huffman enc/dec
+http: HTTP/1.1 + PQ HTTPS(tls_net)
 io: print println eprint write_all_fd
 json: RFC8259 Parser push_str/f64
 json_ext: float parse/fmt pretty

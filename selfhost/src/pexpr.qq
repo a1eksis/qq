@@ -31,11 +31,12 @@ parse_expr(p *Parser) uint uses alloc mem io:
  if !p.pending_eq && p.pos < p.toks.len:
   k = p.toks.ptr[p.pos].kind
   if k == TK_QQ:
-   ch = 0
+   depth = p.depth
    while !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_QQ:
-    p.pos++; ch++; if _hit_chain(p, ch): break
+    p.pos++; if _hit_chain(p, depth): break
     rhs = _parse_bin(p, 1); le = &p.ctx.exprs.ptr[lhs]
     lhs = _mk_e3(p, EK_COALESCE, le.line, le.col, lhs, rhs, 0)
+   p.depth = depth
    if !p.pending_eq && p.pos < p.toks.len: k = p.toks.ptr[p.pos].kind else: k = TK_EOF
   if k == TK_CATCH:
    p.pos++; cs = _parse_catch_arms(p); pr = p.eat(TK_QUESTION); le = &p.ctx.exprs.ptr[lhs]
@@ -43,9 +44,9 @@ parse_expr(p *Parser) uint uses alloc mem io:
    lhs = add_e(p.ctx, Expr{kind=EK_CATCH file=p.file line=ln =col a=lhs b=cs.s c=cs.n flag=pr})
  p.depth--; lhs
 
-_hit_chain(p *Parser, n uint) bool uses alloc mem io:
+_hit_chain(p *Parser, start uint) bool uses alloc mem io:
  if p.depth_hit: return true
- if n < 256: return false
+ if p.depth < MAX_NEST && p.depth < start + MAX_CHAIN { p.depth++; return false }
  if !p.ctx.silent { p.depth_hit = true; t = p.cur(); err_code(p.ctx, "E020", p.file, t.line, t.col, "expression nesting depth exceeds limit"); p.pos = p.toks.len } else { p.ctx.errs++ }
  true
 
@@ -83,26 +84,26 @@ _peek_binop(p *Parser) uint:
  if 50 <= k <= 103: _BOP.ptr[k - 50] as uint else: 0
 
 _parse_bin(p *Parser, min_p uint) uint:
- lhs = if !p.pending_eq && p.pos < p.toks.len && (p.toks.ptr[p.pos].kind in TK_MINUS, TK_TILDE, TK_BANG, TK_AMP, TK_STAR): _parse_unary(p) else: _parse_postfix(p)
+ lhs = if !p.pending_eq && p.pos < p.toks.len && (p.toks.ptr[p.pos].kind in TK_MINUS, TK_TILDE, TK_BANG, TK_AMP, TK_STAR): _parse_unary(p) else: _parse_postfix(p, 1)
  if p.pending_eq || p.pos >= p.toks.len: return lhs
- k = p.toks.ptr[p.pos].kind
+ depth = p.depth; k = p.toks.ptr[p.pos].kind
  if k == TK_AS:
-  cch = 0
   while !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_AS && !(p.stop_as && pstmt.at_cond_as_bind(p)):
-   cch++; if _hit_chain(p, cch): break
+   if _hit_chain(p, depth): break
    p.pos++; ty = p.parse_ty()
    ln = p.ctx.exprs.ptr[lhs].line; col = p.ctx.exprs.ptr[lhs].col
    lhs = _mk_e3(p, EK_CAST, ln, col, ty, lhs, 0)
+  p.depth = depth
   if p.pending_eq || p.pos >= p.toks.len: return lhs
   k = p.toks.ptr[p.pos].kind
- bop = _BOP.ptr; bprec = _BPREC.ptr; ch = 0
+ bop = _BOP.ptr; bprec = _BPREC.ptr
  while true:
   if 50 <= k <= 103:
    op = bop[k - 50] as uint
    if op == 0: break
    pr = bprec[op] as uint
    if pr < min_p: break
-   ch++; if _hit_chain(p, ch): break
+   if _hit_chain(p, depth): break
    p.pos++
    ln = p.ctx.exprs.ptr[lhs].line; col = p.ctx.exprs.ptr[lhs].col
    if is_cmp(op):
@@ -114,7 +115,6 @@ _parse_bin(p *Parser, min_p uint) uint:
      vm = p.sc.ids.len; om = p.sc.ids2.len
      p.sc.ids.push(lhs); p.sc.ids.push(rhs); p.sc.ids2.push(op)
      while no != 0 && is_cmp(no):
-      ch++; if _hit_chain(p, ch): break
       p.pos++; p.sc.ids2.push(no); rv = _parse_bin(p, 4); p.sc.ids.push(rv)
       no = _peek_binop(p)
      vs = p.commit_ids(vm); os = commit<uint>(&p.ctx.ids, &p.sc.ids2, om)
@@ -123,12 +123,12 @@ _parse_bin(p *Parser, min_p uint) uint:
     rhs = _parse_bin(p, pr + 1)
     lhs = _mk_e3(p, EK_BINARY, ln, col, op, lhs, rhs)
   elif k == TK_IN && min_p <= 3:
-   p.pos++; ch++; if _hit_chain(p, ch): break
+   p.pos++; if _hit_chain(p, depth): break
    lhs = _parse_in(p, lhs)
   else: break
   if p.pending_eq || p.pos >= p.toks.len: break
   k = p.toks.ptr[p.pos].kind
- lhs
+ p.depth = depth; lhs
 
 _parse_in(p *Parser, val uint) uint:
  im = p.sc.ids.len
@@ -180,7 +180,10 @@ _parse_unary(p *Parser) uint:
   else: r = _parse_postfix(p)
  p.depth--; r
 
-_parse_postfix(p *Parser) uint:
+// The fast path skips parse_unary but still owes its nesting level.
+_parse_postfix(p *Parser, skipped uint = 0) uint:
+ depth = p.depth; p.depth += skipped
+ if p.depth_hit || p.depth >= MAX_NEST { _=p.enter(); p.depth = depth; return p.bad_e() }
  e = 0; ln = 1; col = 1
  if p.pending_eq || p.pos >= p.toks.len:
   t0 = p.cur(); ln = t0.line; col = t0.col; p.perr("expected expression"); _=p.bump()
@@ -199,8 +202,7 @@ _parse_postfix(p *Parser) uint:
   elif k0 == TK_TRUE || k0 == TK_FALSE { p.pos++; e = _mk_eiv(p, EK_BOOL, ln, col, 0, k0 == TK_TRUE) }
   elif k0 == TK_CHAR { p.pos++; e = _mk_eiv(p, EK_CHAR, ln, col, iv, false) }
   elif k0 == TK_NONE { p.pos++; e = _mk_e3(p, EK_NONE, ln, col, 0, 0, 0) }
-  else: e = _parse_primary_slow(p, k0, ln, col, st)
- ch = 0
+  else { p.depth++; e = _parse_primary_slow(p, k0, ln, col, st); p.depth-- }
  while !p.pending_eq && p.pos < p.toks.len:
   t = &p.toks.ptr[p.pos]; k = t.kind
   if k < TK_QDOT: break
@@ -238,8 +240,8 @@ _parse_postfix(p *Parser) uint:
     if p.no_icatch || !_at_icatch(p): break
     e = _parse_icatch(p, e, ln, col)
    _: break
-  ch++; if _hit_chain(p, ch): break
- e
+  if _hit_chain(p, depth + skipped): break
+ p.depth = depth; e
 
 _can_have_ta(p *Parser, id uint) bool:
  ex = &p.ctx.exprs.ptr[id]
@@ -353,9 +355,8 @@ _at_icatch(p *Parser) bool:
  k2 = p.peek_kind(2); k2 == TK_COLON || k2 == TK_LBRACE
 
 _parse_icatch(p *Parser, inn uint, ln uint, col uint) uint:
- am = p.sc.carms.len; ch = 0
+ am = p.sc.carms.len
  while _at_icatch(p):
-  ch++; if _hit_chain(p, ch): break
   p.bump(); tg = p.expect_id("error tag"); prev = p.no_icatch; p.no_icatch = true
   bd = _parse_arm_block(p); p.no_icatch = prev; iw = tg == "_"
   p.sc.carms.push(CatchArm{tag=if iw: "" else: tg is_wild=iw b_s=bd.s b_n=bd.n})

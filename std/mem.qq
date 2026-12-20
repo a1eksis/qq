@@ -1,72 +1,67 @@
-/// Low-level memory helpers and a fast bump `Arena`.
+/// Bump `Arena` and byte `cmp`.
 
-/// Rounds `x` up to a multiple of power-of-two `a`.
+const _UMAX=0xffff_ffff_ffff_ffff
 align(x,a): align_up(x,a)
 
-/// Lexicographically compares `n` bytes at `a` and `b` (-1, 0, or 1).
+/// Lexicographical compare of `n` bytes (-1, 0, 1).
 cmp(a const *byte,b const *byte,n) int uses mem:
  if a==b||n==0: return 0
- for i..n:
+ i=0
+ while n-i>=8:
+  va=(a[i] as uint)|((a[i+1] as uint)<<8)|((a[i+2] as uint)<<16)|((a[i+3] as uint)<<24)|((a[i+4] as uint)<<32)|((a[i+5] as uint)<<40)|((a[i+6] as uint)<<48)|((a[i+7] as uint)<<56)
+  vb=(b[i] as uint)|((b[i+1] as uint)<<8)|((b[i+2] as uint)<<16)|((b[i+3] as uint)<<24)|((b[i+4] as uint)<<32)|((b[i+5] as uint)<<40)|((b[i+6] as uint)<<48)|((b[i+7] as uint)<<56)
+  if va!=vb: return if bswap64(va)<bswap64(vb): -1 else: 1
+  i+=8
+ while i<n:
   if a[i]!=b[i]: return if a[i]<b[i]: -1 else: 1
+  i++
  0
 
-/// Linear bump allocator backed by a single heap slab.
-struct Arena:
- base *byte
- cap
- used
+struct Arena: base *byte, cap,used uint
 
-/// Allocates a new arena with `cap` bytes.
 arena_new(cap) Arena uses alloc: Arena{=cap base=trust { if cap>0: alloc(cap) else: 0 as *byte }}
 
-/// Allocates `size` bytes aligned to power-of-two `align` (returns 0 on invalid align or exhaustion).
 Arena.push(size,align) *byte uses mem:
  b=base as uint
- if b==0||align==0||(align&(align-1))!=0||used>0xffff_ffff_ffff_ffff-b: return 0 as *byte
+ if b==0||align==0||(align&(align-1))!=0||used>_UMAX-b: return 0 as *byte
  cur=b+used; off_addr=align_up(cur,align)
  if off_addr<cur: return 0 as *byte
- pad=off_addr-cur
- if pad>0xffff_ffff_ffff_ffff-used: return 0 as *byte
- new_used=used+pad
+ new_used=off_addr-b
  if size>cap||new_used>cap-size: return 0 as *byte
- used=new_used+size
- off_addr as *byte
+ used=new_used+size; off_addr as *byte
 
-/// Copies `s` into the arena (returns `""` for empty input, `none` on exhaustion).
-/// Declares `uses alloc` for `trust arena` borrow promotion (bumps the fixed slab; no heap alloc).
 Arena.dup(s str) ?str uses alloc:
  if s.len==0: return ""
  b=base as uint
- if b==0||used>0xffff_ffff_ffff_ffff-b||s.len>cap||used>cap-s.len: return none
+ if b==0||used>_UMAX-b||s.len>cap||used>cap-s.len: return none
  trust arena { off=used; memcpy((b+off) as *byte,s.ptr,s.len); used=off+s.len; base[off..used] as str }
 
 Arena.reset(): used=0
+Arena.close() uses alloc { if (base as uint)!=0 { trust { free(base); base=0 as *byte }; cap=0; used=0 } }
 
-Arena.close() uses alloc:
- if (base as uint)!=0 { trust { free(base); base=0 as *byte }; cap=0; used=0 }
-
-test "arena bump, alignment, overflow guards, reset, dup, and cmp":
+test "arena bump, align, overflow, reset, dup, and cmp":
  a=arena_new(1024); p0=a.push(0,8) as uint; p1=a.push(13,8) as uint; p2=a.push(16,8) as uint
  assert(p0!=0&&p0==p1&&(p1&7)==0&&p2==p1+16&&a.used==32)
- // Invalid alignments (0, non-pow2, huge pow2) and huge-size overflow leave used unchanged.
- assert((a.push(8,0) as uint)==0&&(a.push(8,3) as uint)==0&&(a.push(8,6) as uint)==0)
- assert((a.push(8,1<<62) as uint)==0&&(a.push(8,1<<63) as uint)==0)
- assert((a.push(0xffff_ffff_ffff_ffff,8) as uint)==0&&(a.push(1025,8) as uint)==0&&a.used==32)
- // Reset reuses the exact same slab from offset 0.
+ assert((a.push(8,0) as uint)==0&&(a.push(8,3) as uint)==0&&(a.push(8,6) as uint)==0&&(a.push(8,1<<62) as uint)==0&&(a.push(8,1<<63) as uint)==0)
+ assert((a.push(_UMAX,8) as uint)==0&&(a.push(1025,8) as uint)==0&&a.used==32)
  a.reset(); assert(a.used==0&&(a.push(16,8) as uint)==p1&&a.used==16)
- pad=arena_new(16); a2=arena_new(1024)
- p32=a2.push(32,32) as uint; p64=a2.push(64,64) as uint
+ pad=arena_new(16); a2=arena_new(1024); p32=a2.push(32,32) as uint; p64=a2.push(64,64) as uint
  assert(p32!=0&&(p32&31)==0&&p64!=0&&(p64&63)==0)
  buf byte[256]; bu=buf.ptr as uint
  am=Arena{base=(bu+(if (bu&31)==0: 16 else: 0)) as *byte cap=240}
  m32=am.push(32,32) as uint; m64=am.push(64,64) as uint
- assert(m32!=0&&(m32&31)==0&&m64!=0&&(m64&63)==0)
- am.base=0 as *byte
- z=arena_new(0); assert((z.push(0,8) as uint)==0&&(z.push(1,8) as uint)==0&&(z.dup("") ?? "x")=="")
- ad=arena_new(4); s1=ad.dup("hi") ?? ""; s2=ad.dup("yo") ?? ""
- assert(s1=="hi"&&s2=="yo"&&ad.used==4&&(ad.dup("") ?? "x")=="")
- assert((ad.push(0,1) as uint)!=0&&(ad.push(1,1) as uint)==0)
+ assert(m32!=0&&(m32&31)==0&&m64!=0&&(m64&63)==0); am.base=0 as *byte
+ z=arena_new(0); assert((z.push(0,8) as uint)==0&&(z.push(1,8) as uint)==0&&(z.dup("")??"x")=="")
+ ad=arena_new(4); s1=ad.dup("hi")??""; s2=ad.dup("yo")??""
+ assert(s1=="hi"&&s2=="yo"&&ad.used==4&&(ad.dup("")??"x")==""&&(ad.push(0,1) as uint)!=0&&(ad.push(1,1) as uint)==0)
  if _=ad.dup("z"): assert(false)
- ad.reset(); assert((ad.dup("abcd") ?? "")=="abcd"&&ad.used==4)
- x byte[3] = [0x7f,1,2]; y byte[3] = [0x80,1,2]
+ ad.reset(); assert((ad.dup("abcd")??"")=="abcd"&&ad.used==4)
+ x byte[3]=[0x7f,1,2]; y byte[3]=[0x80,1,2]
  assert(cmp(x.ptr,x.ptr,3)==0&&cmp(x.ptr,y.ptr,0)==0&&cmp(x.ptr,y.ptr,3)==-1&&cmp(y.ptr,x.ptr,3)==1)
+ ca byte[36]; cb byte[36]; for i..36 { b=(i*7+1) as byte; ca[i]=b; cb[i]=b }
+ for ln in [1,7,8,9,15,16,17,24,33]:
+  assert(cmp(ca.ptr+1,cb.ptr+1,ln)==0)
+  for pos in [0,ln>>1,ln-1]:
+   cb[1+pos]=0xff; ca[1+pos]=0x7f
+   assert(cmp(ca.ptr+1,cb.ptr+1,ln)==-1&&cmp(cb.ptr+1,ca.ptr+1,ln)==1)
+   b=((1+pos)*7+1) as byte; ca[1+pos]=b; cb[1+pos]=b

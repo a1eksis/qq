@@ -47,21 +47,20 @@ parse_fspec(sp str) uint:
  if sp == "X": return 0x10000 | (2 << 8)
  if sp == "b": return 0x10000 | (3 << 8)
  if sp[0] == '0' && sp.len >= 2:
-  i = 1; w = 0; nd = 0
+  i = 1; w = 0
   while i < sp.len && '0' <= sp[i] <= '9':
-   w = w * 10 + ((sp[i] - '0') as uint); nd++
+   w = w * 10 + ((sp[i] - '0') as uint)
    if w > 64: return 0x20000
    i++
-  if nd == 0 || w == 0 || w > 64: return 0x20000
+  if w == 0: return 0x20000
   kind = 0
-  if i == sp.len: kind = 0
-  elif i + 1 == sp.len:
+  if i < sp.len:
+   if i + 1 != sp.len: return 0x20000
    ch = sp[i]
    if ch == 'x': kind = 1
    elif ch == 'X': kind = 2
    elif ch == 'b': kind = 3
    else: return 0x20000
-  else: return 0x20000
   return 0x10000 | (kind << 8) | w
  0x20000
 
@@ -168,19 +167,20 @@ check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
   if pe == NO: mn = "push"
   else:
    if !guard && _expr_may_mut(ctx, pe): guard = true
-   et = cexpr.check_expr(fc, pe, NO); pex = ctx.exprs[pe]; code = parse_fspec(sp)
+   et = cexpr.check_expr(fc, pe, NO); pex = ctx.exprs[pe]
    if et == T_ERR: mn = ""
-   elif code == 0x20000:
-    if fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, pool.join3(&ctx.sp, "invalid f-string format spec ':", sp, "'"))
-   elif code == 120:
-    if sm.is_int(et): mn = "push_hex"
-    elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, "format ':x' requires integer type")
-   elif code == 99:
-    if sm.is_int(et): mn = "push_byte"
-    elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, "format ':c' requires integer/byte type")
-   elif (code & 0x10000) != 0:
-    if sm.is_int(et): mn = if ((code >> 8) & 255) == 0 && sm.is_signed(et): "push_int_fmt" else: "push_uint_fmt"
-    elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, pool.join3(&ctx.sp, "format ':", sp, "' requires integer type"))
+   elif sp.len != 0:
+    code = parse_fspec(sp)
+    if code == 0x20000:
+     if fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, pool.join3(&ctx.sp, "invalid f-string format spec ':", sp, "'"))
+    elif !sm.is_int(et):
+     if fc.report:
+      want = if code == 99: "integer/byte" else: "integer"
+      msg = f"format ':{sp}' requires {want} type, got '{sm.fmt_ty(et)}'"
+      err_code(ctx, "E116", pex.file, pex.line, pex.col, ctx.sp.take(&msg))
+    elif code == 120: mn = "push_hex"
+    elif code == 99: mn = "push_byte"
+    else: mn = if ((code >> 8) & 255) == 0 && sm.is_signed(et): "push_int_fmt" else: "push_uint_fmt"
    else:
     t = sm.tys[et]; tk = t.kind
     if tk == K_STR || tk == K_BYTES || (tk == K_SLICE && t.a == T_U8): mn = "push"

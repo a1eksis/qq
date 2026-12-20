@@ -18,6 +18,8 @@ mod locals;
 mod mono;
 mod numeric;
 mod patterns;
+mod reflect;
+mod reflect_exp;
 mod reserve;
 mod safety;
 mod safety_alias;
@@ -72,6 +74,7 @@ pub enum ExprRes {
     WithField(String, StructId, usize),
     Const(u64),
     FloatConst(f64),
+    ConstStr(u32),
     ConstArray(u32),
     EnumVal(EnumId, u32),
     EnumConstruct(EnumId, u32),
@@ -209,6 +212,7 @@ pub struct Checked {
     pub globals_size: u32,
     pub externs: Vec<ExternInfo>,
     pub consts: HashMap<(usize, String), (TyId, u64, bool)>, // (ty, raw_u64_or_f64_bits, is_private)
+    pub const_strs: Vec<Vec<u8>>,
     pub const_arrays: Vec<ConstArrayInfo>,
     pub err_aliases: HashMap<(usize, String), ErrSet>,
     pub mod_names: HashMap<String, usize>,
@@ -249,6 +253,10 @@ impl Checked {
     }
 
     pub fn lookup_imported_const(&self, from_mod: usize, name: &str) -> Option<u64> {
+        self.lookup_imported_const_entry(from_mod, name).map(|(_, v)| v)
+    }
+
+    pub fn lookup_imported_const_entry(&self, from_mod: usize, name: &str) -> Option<(TyId, u64)> {
         if name.starts_with('_') { return None; }
         let mut sel = None;
         for imp in &self.program.modules[from_mod].imports {
@@ -256,24 +264,24 @@ impl Checked {
             if !items.iter().any(|(n, _)| n == name) { continue; }
             let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
             let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else { continue };
-            if let Some(&(_, v, _)) = self.consts.get(&(tmi, name.to_string())) {
-                if sel.is_some_and(|(pm, _)| pm != tmi) { return None; }
-                sel = Some((tmi, v));
+            if let Some(&(ct, v, _)) = self.consts.get(&(tmi, name.to_string())) {
+                if sel.is_some_and(|(pm, _, _)| pm != tmi) { return None; }
+                sel = Some((tmi, ct, v));
             }
         }
-        if let Some((_, v)) = sel { return Some(v); }
+        if let Some((_, ct, v)) = sel { return Some((ct, v)); }
         let mut glob = None;
         for imp in &self.program.modules[from_mod].imports {
             if imp.items != ImportItems::All { continue; }
             let last = imp.path.rsplit('/').next().unwrap_or(&imp.path);
             let Some(&tmi) = self.mod_names.get(&imp.path).or_else(|| self.mod_names.get(last)) else { continue };
             if tmi == from_mod { continue; }
-            if let Some(&(_, v, _)) = self.consts.get(&(tmi, name.to_string())) {
-                if glob.is_some_and(|(pm, _)| pm != tmi) { return None; }
-                glob = Some((tmi, v));
+            if let Some(&(ct, v, _)) = self.consts.get(&(tmi, name.to_string())) {
+                if glob.is_some_and(|(pm, _, _)| pm != tmi) { return None; }
+                glob = Some((tmi, ct, v));
             }
         }
-        glob.map(|(_, v)| v)
+        glob.map(|(_, ct, v)| (ct, v))
     }
 }
 

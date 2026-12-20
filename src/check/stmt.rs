@@ -177,20 +177,20 @@ impl Checker<'_> {
             Stmt::Expr(e) => {
                 let m = if ctx.discard_tail || (tail_exp.is_none() && !ctx.in_inf_ret_tail) { MODE_STMT } else { MODE_VAL };
                 let t = self.check_expr_inner(arena, ctx, *e, tail_exp, m);
-                if let Some(exp) = tail_exp && t != self.types.void && t != self.types.error {
-                    let exp_in = self.types.unwrap_opt(exp).unwrap_or(exp);
-                    if self.types.is_iface(exp_in) && t != exp && t != exp_in {
-                        self.check_compat_expr(ctx, *e, t, exp, span);
-                        return exp_in;
-                    }
+                let Some(exp) = tail_exp.filter(|_| t != self.types.void && t != self.types.error) else { return t };
+                let inner = self.types.unwrap_opts(exp);
+                if self.types.is_iface(inner) && t != exp && t != inner {
+                    self.check_compat_expr(arena, ctx, *e, t, exp, span);
+                    return inner;
                 }
+                if !self.types.can_widen(t, exp) && self.fits_result(arena, *e, t, inner) { return inner; }
                 return t;
             }
             Stmt::DeclVar { name, ty, value } => {
                 let vt = self.resolve_type_ctx(ctx, ty, span);
                 if let Some(v) = value {
                     let et = self.check_expr(arena, ctx, *v, Some(vt));
-                    self.check_compat_expr(ctx, *v, et, vt, span);
+                    self.check_compat_expr(arena, ctx, *v, et, vt, span);
                 } else if self.ty_has_no_empty(ctx.module, vt, &mut Vec::new()) {
                     ctx.used_effects = ctx.used_effects.union(Effects::MEM);
                 }
@@ -369,7 +369,7 @@ impl Checker<'_> {
                 self.diags.error("E116", span, msg.replace("{}", &self.types.display(vt)));
             }
         } else {
-            self.check_compat_expr(ctx, value, vt, rhs_exp, span);
+            self.check_compat_expr(arena, ctx, value, vt, rhs_exp, span);
         }
     }
 
@@ -383,9 +383,9 @@ impl Checker<'_> {
                 let vt = self.check_expr(arena, ctx, v, (!ret_inferred).then_some(ret));
                 if ret_inferred {
                     if ctx.report && vt == self.types.void && !self.expr_exits(arena, v, false) { ctx.empty_return.get_or_insert(span); }
-                    if vt != self.types.error { self.merge_inferred_ret_expr(ctx, vt, Some(v), span); }
+                    if vt != self.types.error { self.merge_inferred_ret_expr(arena, ctx, vt, Some(v), span); }
                 } else {
-                    self.check_compat_expr(ctx, v, vt, ret, span);
+                    self.check_compat_expr(arena, ctx, v, vt, ret, span);
                 }
             }
             None if ret_inferred && ctx.report => { ctx.empty_return.get_or_insert(span); }
@@ -464,7 +464,7 @@ impl Checker<'_> {
             // uint placeholder as a concrete generic argument.
             if !report && vt != gty { self.globals[gi].ty = vt; return true; }
             if report && self.contains_void(vt) { self.value_error(ctx, sp); }
-        } else { self.check_compat_expr(ctx, init, vt, gty, sp); }
+        } else { self.check_compat_expr(arena, ctx, init, vt, gty, sp); }
         if report {
             let bad = Effects(ctx.used_effects.0 & Effects::ENFORCED.0);
             if !bad.is_empty() { self.diags.error("E105", sp, format!("global '{}' initializer performs disallowed effect(s): {}", self.globals[gi].name, bad.format())); }

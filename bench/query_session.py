@@ -68,6 +68,27 @@ def same(query, *requests):
     return live
 
 
+def check_ref_order(qq, cwd):
+    # Reverse input order and two calls per line exercise path ranking and deduplication.
+    (cwd / "items.qq").write_text("struct Item: n uint\nItem.value() uint: n\n")
+    for stem in ("zeta", "alpha"):
+        body = "".join(f"f{i}(x items.Item) uint: x.value()+x.value()\n" for i in range(18))
+        (cwd / f"{stem}.qq").write_text("import items\n" + body)
+    with session(qq, cwd, "zeta.qq", "alpha.qq") as query:
+        text = same(query, "c", "x items.Item.value")["out"]
+        refs = text.split("// refs (36)\n")[1].splitlines()
+        assert [r.split(" ")[0] for r in refs[:-1]] == [
+            f"{stem}.qq:{i+2}" for stem in ("alpha", "zeta") for i in range(18)
+        ][:25]
+        assert refs[-1] == "... +11 more"
+    # Imports are visited first even when they appear after the declarations.
+    (cwd / "late.qq").write_text("id(x Item) Item: x\nother(\n x Item, y Item\n) Item: y\nimport items: Item\n")
+    with session(qq, cwd, "late.qq") as query:
+        same(query, "c", "x items.Item")
+        hits = json.loads(query("refs Item --json", True)["out"])
+        assert [(h["line"], h["col"]) for h in hits] == [(1, 1), (2, 1), (3, 2), (5, 15)]
+
+
 def check_sigs(qq, cwd):
     dep = cwd / "helper.qq"
     dep.write_text("enum Event: Moved(int)\n")
@@ -139,6 +160,23 @@ def check(qq, cwd):
         assert not same(query, "c", "impact plus")["ok"]
         main.write_text(defaults + "main(): assert(true)\n")
         assert same(query, "cost", "impact plus --count")["out"] == 0
+    # A late edit may change a call target while keeping the same module count.
+    leaf_path = cwd / "leaf.qq"
+    main.write_text("main(): assert(helper.value()==1)\n")
+    dep.write_text("value() uint: leaf.pick()\n")
+    with session(qq, cwd, main.name) as query:
+        for ret in ("left()", "oops()", "both()", "left()"):
+            leaf_path.write_text(f"left() uint: 1\nboth() uint: 2\npick() uint: {ret}\n")
+            assert same(query, "x leaf.pick", "c", "cost", "safety")["ok"] == (ret != "oops()")
+            if ret != "oops()":
+                uses = same(query, "impact leaf.left --count")["out"]
+                assert uses == (3 if ret == "left()" else 0)
+        dep.write_text("value() uint: 1\n")
+        assert not same(query, "c", "impact leaf.left")["ok"]
+        dep.write_text("value() uint: leaf.pick()\n")
+        assert same(query, "x leaf.pick", "c", "impact leaf.left --count")["out"] == 3
+    leaf_path.unlink()
+    dep.unlink()
     original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"
     main.write_text(original)
     with session(qq, cwd, "main.qq") as query:
@@ -273,6 +311,8 @@ if __name__ == "__main__":
         parser.error("choose at least one pair")
     with tempfile.TemporaryDirectory() as tmp:
         check(args.qq.resolve(), Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        check_ref_order(args.qq.resolve(), Path(tmp))
         print("session checks passed", flush=True)
     if args.bench:
         with tempfile.TemporaryDirectory() as tmp:

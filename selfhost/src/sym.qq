@@ -141,25 +141,23 @@ find_sym(ctx *Ctx, query str, dense, json bool) Buf uses alloc:
 select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Buf uses alloc:
  sb = str.buf_new()
  if query.len == 0: return sb
+ // The parser stores the unqualified function name on both Decl and FnDecl.
+ short = if dot = str.last_index_of_byte(query,'.'): query[dot+1..] else: query
  li = LineIdx{}
  for mi..ctx.mods.len:
   m = ctx.mods[mi]
   if m.file >= ctx.files.len: continue
   li_built = false
-  fobj = ctx.files[m.file]
   for di..m.decl_n:
    dl = &ctx.decls[m.decl_s + di]
-   if dl.kind == DK_TEST || dl.kind == 0: continue
-   recv = ""
+   if dl.name != short || dl.kind == DK_TEST || dl.kind == 0: continue
    nm = dl.name
-   if dl.kind == DK_FN:
-    fd = &ctx.fndecls[dl.a]
-    recv = fd.recv
-    nm = fd.name
-   if !matches(m.name, recv, nm, query): continue
+   recv = if dl.kind == DK_FN: ctx.fndecls[dl.a].recv else: ""
+   if short.len != query.len && !matches(m.name, recv, nm, query): continue
    kind = _decl_kind_str(dl.kind, recv.len > 0)
    if kind.len == 0: continue
    found.push(DeclId{mi m.decl_s+di})
+   fobj = ctx.files[m.file]
    if !li_built:
     build_lines_into(fobj.src, &li)
     li_built = true

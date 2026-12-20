@@ -27,6 +27,24 @@ CASES = [
 """,
         selfhost_strict=True,
     ),
+    *[
+        Case("receiver_address_" + field, "temporal", "check", expected,
+             f"""import std/str
+struct Cell: n uint
+Cell.at<T>(key T) *uint: &self.n
+Cell.slot() *uint: &self.n
+iface Ref: slot() *uint
+struct Data: cell Cell, body Buf
+struct Pair: owned Data, linked *Data
+probe(src *Data, text *str, item **uint) uses alloc:
+ p=Pair{{Data{{Cell{{1}},str.buf_new()}},src}}
+ *text=(&p.{field}.body).as_str()
+ *item=(&p.{field}.cell).at<uint>(0)
+ *item=(&p.{field}.cell).at(0)
+ *item=(&p.{field}.cell as Ref).slot()
+""", min_count=4, selfhost_strict=True)
+        for field, expected in (("owned", "err:E122"), ("linked", "pass"))
+    ],
     Case(
         "t04_push_local_into_vec", "temporal", "check", "err:E122",
         """import std/vec

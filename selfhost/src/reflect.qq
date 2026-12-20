@@ -1,0 +1,416 @@
+/// Compile-time reflection properties (Phase 1) and comptime evaluation/type/control helpers (Phase 2).
+
+import ast.*; import pool.*; import tys.*
+
+CT_NONE = 0; CT_BOOL = 1; CT_INT = 2; CT_STR = 3
+struct CtVal: kind uint, b bool, u uint, s str, rf bool
+
+struct FieldBind:
+ var, idx_var, fname str
+ has_idx bool
+ fty, foff, fidx, scope_len uint
+
+struct ExpCtx:
+ fc *chk.FnCtx
+ mi, sub_s, sub_n uint
+ scope Vec<str>
+ fenv Vec<FieldBind>
+ has_brk_flag bool
+ brk_flag str
+ gen_id uint
+
+ExpCtx.close() uses alloc { scope.close(); fenv.close() }
+
+ExpCtx.in_scope(name str) bool:
+ for i..scope.len { if scope[i] == name: return true }
+ false
+
+ExpCtx.find_field(name str) uint:
+ i = fenv.len
+ while i > 0:
+  i--
+  if fenv[i].var == name:
+   for j in fenv[i].scope_len..scope.len { if scope[j] == name: return NO }
+   return i
+ NO
+
+ExpCtx.find_idx(name str) uint:
+ i = fenv.len
+ while i > 0:
+  i--
+  if fenv[i].has_idx && fenv[i].idx_var == name:
+   for j in fenv[i].scope_len..scope.len { if scope[j] == name: return NO }
+   return fenv[i].fidx
+ NO
+
+ExpCtx.fresh(pfx str) str uses alloc mem:
+ id = gen_id; gen_id++
+ join_u(&fc.sm.ctx.sp, pfx, id)
+
+parse_rf_ty(s str) uint:
+ if s.len <= 5 || s[0] != '_' || s[1] != '_' || s[2] != 'r' || s[3] != 'f' || s[4] != '$': return NO
+ v = 0 as uint
+ for i in 5..s.len:
+  c = s[i]
+  if c < '0' || c > '9': return NO
+  d = (c - '0') as uint
+  if v > (0xffffffff - d) / 10: return NO
+  v = v * 10 + d
+ v
+
+is_ty_prop(prop str) bool:
+ prop in "name","kind","field_count","variant_count","is_signed","is_pointer","is_int","is_float"
+
+is_any_ty_prop(prop str) bool:
+ prop in "size","align","has_close" || is_ty_prop(prop)
+
+ty_kind_str(sm *Sema, ty uint) str:
+ if ty == NO || ty == T_ERR || ty >= sm.tys.len: return "error"
+ t = sm.tys[ty]
+ match t.kind {
+  K_INT: if t.flag: "int" else: "uint", K_FLOAT: "float", K_BOOL: "bool", K_VOID: "void",
+  K_STR: "str", K_BYTES: "bytes", K_SLICE: "slice", K_ARRAY: "array", K_PTR: "ptr", K_OPT: "opt",
+  K_STRUCT: if str.starts_with(sm.structs[t.a].name, "__tup$"): "tuple" else: "struct",
+  K_ENUM: "enum", K_IFACE: "iface", K_FNPTR: "fn", K_CLOSURE: "closure", _: "error"
+ }
+
+_eval_ty_prop_sm(sm *Sema, ty uint, prop str) consts.CVal uses alloc mem:
+ if ty == NO || ty == T_ERR || ty >= sm.tys.len: return consts.CVal{}
+ t = sm.tys[ty]
+ if t.kind == K_ENUM && sm.var_idx(t.a, prop) != NO: return consts.CVal{}
+ if prop == "size": return consts.CVal{ok=true ty=T_U64 val=sm.ty_size(ty)}
+ if prop == "align": return consts.CVal{ok=true ty=T_U64 val=sm.ty_align(ty)}
+ if prop == "name": return consts.CVal{ok=true ty=T_STR val=NO ftxt=sm.fmt_ty(ty)}
+ if prop == "kind": return consts.CVal{ok=true ty=T_STR val=NO ftxt=ty_kind_str(sm, ty)}
+ if prop == "field_count": return consts.CVal{ok=true ty=T_U64 val=if t.kind == K_STRUCT: sm.structs[t.a].f_n else: 0}
+ if prop == "variant_count": return consts.CVal{ok=true ty=T_U64 val=if t.kind == K_ENUM: sm.enums[t.a].v_n else: 0}
+ if prop == "is_signed": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_INT && t.flag: 1 else: 0}
+ if prop == "is_pointer": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_PTR: 1 else: 0}
+ if prop == "is_int": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_INT: 1 else: 0}
+ if prop == "is_float": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_FLOAT: 1 else: 0}
+ consts.CVal{}
+
+eval_ty_prop_const(sm *Sema, ty uint, prop str) consts.CVal uses alloc mem: _eval_ty_prop_sm(sm, ty, prop)
+
+eval_ty_prop(fc *chk.FnCtx, ty uint, prop str) consts.CVal uses alloc mem io:
+ sm = fc.sm
+ if prop == "has_close":
+  if ty == NO || ty == T_ERR || ty >= sm.tys.len: return consts.CVal{}
+  t = sm.tys[ty]
+  if t.kind == K_ENUM && sm.var_idx(t.a, prop) != NO: return consts.CVal{}
+  return consts.CVal{ok=true ty=T_BOOL val=if drop_plan.has_close(fc, ty): 1 else: 0}
+ _eval_ty_prop_sm(sm, ty, prop)
+
+// --- Fast zero-regression pre-scan (avoids cloning functions without actual reflection) ---
+
+_base_maybe_ty(sm *Sema, mi, ss, sn, id uint) bool uses alloc mem io:
+ if id == NO: return false
+ ex = sm.ctx.exprs[id]
+ if ex.kind == EK_IDENT:
+  if parse_rf_ty(ex.s) != NO || (sn > 0 && mono.subst_lookup(sm, ss, sn, ex.s) != NO) || scalar_by_name(ex.s) != NO: return true
+  ut = imports.resolve_unqual_ty(sm, mi, ex.s, 0, 0, 0, false)
+  return ut != NO && ut != T_ERR
+ if ex.kind == EK_FIELD:
+  if ex.s == "type": return true
+  be = sm.ctx.exprs[ex.a]
+  if be.kind == EK_IDENT { tmi = sm.lookup_mod(mi, be.s); if tmi != NO && sm.lookup_user_ty(tmi, ex.s) != NO: return true }
+  return false
+ ex.kind == EK_GENERIC_REF
+
+_expr_has_rf_prop(sm *Sema, mi, ss, sn, id uint) bool uses alloc mem io:
+ if id == NO: return false
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k == EK_FIELD:
+  if is_any_ty_prop(ex.s) && _base_maybe_ty(sm, mi, ss, sn, ex.a): return true
+  return ex.s == "len" && _expr_has_rf_prop(sm, mi, ss, sn, ex.a)
+ if k == EK_UNARY: return ex.a == UO_NOT && _expr_has_rf_prop(sm, mi, ss, sn, ex.b)
+ k == EK_BINARY && (_expr_has_rf_prop(sm, mi, ss, sn, ex.b) || _expr_has_rf_prop(sm, mi, ss, sn, ex.c))
+
+_if_needs_rf(sm *Sema, mi, ss, sn, if_id uint) bool uses alloc mem io:
+ d = sm.ctx.ifs[if_id]
+ if (!d.has_bind && _expr_has_rf_prop(sm, mi, ss, sn, d.cond)) || _expr_needs_rf(sm, mi, ss, sn, d.cond) || stmts_need_reflect(sm, mi, ss, sn, d.th_s, d.th_n): return true
+ for i..d.el_n:
+  el = sm.ctx.elifs[d.el_s + i]
+  if (!el.has_bind && _expr_has_rf_prop(sm, mi, ss, sn, el.cond)) || _expr_needs_rf(sm, mi, ss, sn, el.cond) || stmts_need_reflect(sm, mi, ss, sn, el.b_s, el.b_n): return true
+ stmts_need_reflect(sm, mi, ss, sn, d.eb_s, d.eb_n)
+
+_match_needs_rf(sm *Sema, mi, ss, sn, scrut, a_s, a_n uint) bool uses alloc mem io:
+ if _expr_has_rf_prop(sm, mi, ss, sn, scrut) || _expr_needs_rf(sm, mi, ss, sn, scrut): return true
+ for i..a_n { ar = sm.ctx.arms[a_s + i]; if stmts_need_reflect(sm, mi, ss, sn, ar.b_s, ar.b_n): return true }
+ false
+
+_expr_needs_rf(sm *Sema, mi, ss, sn, id uint) bool uses alloc mem io:
+ if id == NO: return false
+ ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k <= EK_DOTIDENT: return false
+ if k == EK_IF: return _if_needs_rf(sm, mi, ss, sn, ex.a)
+ if k == EK_MATCH: return _match_needs_rf(sm, mi, ss, sn, ex.a, ex.b, ex.c)
+ if k == EK_TRUST: return stmts_need_reflect(sm, mi, ss, sn, ex.a, ex.b)
+ if k == EK_LAMBDA: return stmts_need_reflect(sm, mi, ss, sn, ex.c, ex.d)
+ if k == EK_CATCH:
+  if _expr_needs_rf(sm, mi, ss, sn, ex.a): return true
+  for i..ex.c { ca = ctx.carms[ex.b + i]; if stmts_need_reflect(sm, mi, ss, sn, ca.b_s, ca.b_n): return true }
+  return false
+ if k in EK_UNARY, EK_CAST: return _expr_needs_rf(sm, mi, ss, sn, ex.b)
+ if k in EK_ADDROF, EK_DEREF, EK_FIELD, EK_TRY, EK_GENERIC_REF: return _expr_needs_rf(sm, mi, ss, sn, ex.a)
+ if k == EK_BINARY: return _expr_needs_rf(sm, mi, ss, sn, ex.b) || _expr_needs_rf(sm, mi, ss, sn, ex.c)
+ if k in EK_INDEX, EK_COALESCE: return _expr_needs_rf(sm, mi, ss, sn, ex.a) || _expr_needs_rf(sm, mi, ss, sn, ex.b)
+ if k == EK_SLICE: return _expr_needs_rf(sm, mi, ss, sn, ex.a) || _expr_needs_rf(sm, mi, ss, sn, ex.b) || _expr_needs_rf(sm, mi, ss, sn, ex.c)
+ if k == EK_CALL:
+  if _expr_needs_rf(sm, mi, ss, sn, ex.a): return true
+  for i..ex.ival { if _expr_needs_rf(sm, mi, ss, sn, ctx.cargs[ex.d + i].val): return true }
+  return false
+ if k in EK_CHAINED, EK_ARRAY { for i..ex.b { if _expr_needs_rf(sm, mi, ss, sn, ctx.ids[ex.a + i]): return true }; return false }
+ if k == EK_IN { if _expr_needs_rf(sm, mi, ss, sn, ex.a): return true; for i..ex.c { if _expr_needs_rf(sm, mi, ss, sn, ctx.ids[ex.b + i]): return true }; return false }
+ if k == EK_STRUCT { for i..ex.c { if _expr_needs_rf(sm, mi, ss, sn, ctx.lfields[ex.b + i].val): return true }; return false }
+ if k == EK_FSTR { for i..ex.c { if _expr_needs_rf(sm, mi, ss, sn, ctx.ids[ex.a + i]): return true }; return false }
+ false
+
+stmts_need_reflect(sm *Sema, mi, ss, sn, s, n uint) bool uses alloc mem io:
+ ctx = sm.ctx
+ for i..n:
+  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
+  if k == SK_FOR_ITER:
+   iex = ctx.exprs[st.a]
+   if iex.kind == EK_FIELD && iex.s == "fields" && _base_maybe_ty(sm, mi, ss, sn, iex.a): return true
+   if _expr_needs_rf(sm, mi, ss, sn, st.a) || _expr_needs_rf(sm, mi, ss, sn, st.b) || stmts_need_reflect(sm, mi, ss, sn, st.c, st.d): return true
+  elif k == SK_IF { if _if_needs_rf(sm, mi, ss, sn, st.a): return true }
+  elif k == SK_MATCH { if _match_needs_rf(sm, mi, ss, sn, st.a, st.b, st.c): return true }
+  elif k == SK_WHILE { if _expr_needs_rf(sm, mi, ss, sn, st.a) || stmts_need_reflect(sm, mi, ss, sn, st.b, st.c): return true }
+  elif k == SK_FOR_RANGE { if _expr_needs_rf(sm, mi, ss, sn, st.a) || _expr_needs_rf(sm, mi, ss, sn, st.b) || stmts_need_reflect(sm, mi, ss, sn, st.c, st.d): return true }
+  elif k in SK_DEFER, SK_TRUST { if stmts_need_reflect(sm, mi, ss, sn, st.a, st.b): return true }
+  elif k == SK_ASSIGN { if _expr_needs_rf(sm, mi, ss, sn, st.a) || _expr_needs_rf(sm, mi, ss, sn, st.c): return true }
+  elif k == SK_DECL { if _expr_needs_rf(sm, mi, ss, sn, st.b): return true }
+  elif k in SK_EXPR, SK_WITH, SK_USE, SK_INCDEC, SK_RETURN { if _expr_needs_rf(sm, mi, ss, sn, st.a): return true }
+  elif k == SK_UNPACK { if _expr_needs_rf(sm, mi, ss, sn, st.c): return true }
+  elif k == SK_GUARD { if _expr_needs_rf(sm, mi, ss, sn, st.a) || (st.b == GK_RETURN && _expr_needs_rf(sm, mi, ss, sn, st.c)): return true }
+ false
+
+// --- Loop depth-0 break/continue detector (walks ALL expressions except lambdas) ---
+
+_expr_d0_ctrl(ctx *Ctx, id uint) (bool, bool):
+ if id == NO: return (false, false)
+ ex = ctx.exprs[id]; k = ex.kind; brk = false; cont = false
+ if k == EK_IF:
+  d = ctx.ifs[ex.a]
+  hb, hc = _expr_d0_ctrl(ctx, d.cond); brk = brk || hb; cont = cont || hc
+  hb, hc = depth0_ctrl(ctx, d.th_s, d.th_n); brk = brk || hb; cont = cont || hc
+  for i..d.el_n { el = ctx.elifs[d.el_s + i]; hb, hc = _expr_d0_ctrl(ctx, el.cond); brk = brk || hb; cont = cont || hc; hb, hc = depth0_ctrl(ctx, el.b_s, el.b_n); brk = brk || hb; cont = cont || hc }
+  hb, hc = depth0_ctrl(ctx, d.eb_s, d.eb_n); return (brk || hb, cont || hc)
+ if k == EK_MATCH { hb, hc = _expr_d0_ctrl(ctx, ex.a); brk = brk || hb; cont = cont || hc; for i..ex.c { ar = ctx.arms[ex.b + i]; hb, hc = depth0_ctrl(ctx, ar.b_s, ar.b_n); brk = brk || hb; cont = cont || hc }; return (brk, cont) }
+ if k == EK_CATCH { hb, hc = _expr_d0_ctrl(ctx, ex.a); brk = brk || hb; cont = cont || hc; for i..ex.c { ca = ctx.carms[ex.b + i]; hb, hc = depth0_ctrl(ctx, ca.b_s, ca.b_n); brk = brk || hb; cont = cont || hc }; return (brk, cont) }
+ if k == EK_TRUST: return depth0_ctrl(ctx, ex.a, ex.b)
+ if k in EK_UNARY, EK_CAST: return _expr_d0_ctrl(ctx, ex.b)
+ if k in EK_ADDROF, EK_DEREF, EK_FIELD, EK_TRY, EK_GENERIC_REF: return _expr_d0_ctrl(ctx, ex.a)
+ if k == EK_BINARY { b1, c1 = _expr_d0_ctrl(ctx, ex.b); b2, c2 = _expr_d0_ctrl(ctx, ex.c); return (b1 || b2, c1 || c2) }
+ if k in EK_INDEX, EK_COALESCE { b1, c1 = _expr_d0_ctrl(ctx, ex.a); b2, c2 = _expr_d0_ctrl(ctx, ex.b); return (b1 || b2, c1 || c2) }
+ if k == EK_SLICE { b1, c1 = _expr_d0_ctrl(ctx, ex.a); b2, c2 = _expr_d0_ctrl(ctx, ex.b); b3, c3 = _expr_d0_ctrl(ctx, ex.c); return (b1 || b2 || b3, c1 || c2 || c3) }
+ if k == EK_CALL { hb, hc = _expr_d0_ctrl(ctx, ex.a); brk = brk || hb; cont = cont || hc; for i..ex.ival { hb, hc = _expr_d0_ctrl(ctx, ctx.cargs[ex.d + i].val); brk = brk || hb; cont = cont || hc }; return (brk, cont) }
+ if k in EK_CHAINED, EK_ARRAY { for i..ex.b { hb, hc = _expr_d0_ctrl(ctx, ctx.ids[ex.a + i]); brk = brk || hb; cont = cont || hc }; return (brk, cont) }
+ if k == EK_IN { hb, hc = _expr_d0_ctrl(ctx, ex.a); brk = brk || hb; cont = cont || hc; for i..ex.c { hb, hc = _expr_d0_ctrl(ctx, ctx.ids[ex.b + i]); brk = brk || hb; cont = cont || hc }; return (brk, cont) }
+ if k == EK_STRUCT { for i..ex.c { hb, hc = _expr_d0_ctrl(ctx, ctx.lfields[ex.b + i].val); brk = brk || hb; cont = cont || hc }; return (brk, cont) }
+ if k == EK_FSTR { for i..ex.c { hb, hc = _expr_d0_ctrl(ctx, ctx.ids[ex.a + i]); brk = brk || hb; cont = cont || hc }; return (brk, cont) }
+ (false, false)
+
+depth0_ctrl(ctx *Ctx, s, n uint) (bool, bool):
+ brk = false; cont = false
+ for i..n:
+  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
+  if k == SK_BREAK: brk = true
+  elif k == SK_CONT: cont = true
+  elif k == SK_GUARD:
+   hb, hc = _expr_d0_ctrl(ctx, st.a); brk = brk || hb; cont = cont || hc
+   if st.b == GK_BREAK: brk = true
+   elif st.b == GK_CONT: cont = true
+   elif st.b == GK_RETURN { hb, hc = _expr_d0_ctrl(ctx, st.c); brk = brk || hb; cont = cont || hc }
+  elif k == SK_IF:
+   d = ctx.ifs[st.a]
+   hb, hc = _expr_d0_ctrl(ctx, d.cond); brk = brk || hb; cont = cont || hc
+   hb, hc = depth0_ctrl(ctx, d.th_s, d.th_n); brk = brk || hb; cont = cont || hc
+   for j..d.el_n { el = ctx.elifs[d.el_s + j]; hb, hc = _expr_d0_ctrl(ctx, el.cond); brk = brk || hb; cont = cont || hc; hb, hc = depth0_ctrl(ctx, el.b_s, el.b_n); brk = brk || hb; cont = cont || hc }
+   hb, hc = depth0_ctrl(ctx, d.eb_s, d.eb_n); brk = brk || hb; cont = cont || hc
+  elif k == SK_MATCH { hb, hc = _expr_d0_ctrl(ctx, st.a); brk = brk || hb; cont = cont || hc; for j..st.c { ar = ctx.arms[st.b + j]; hb, hc = depth0_ctrl(ctx, ar.b_s, ar.b_n); brk = brk || hb; cont = cont || hc } }
+  elif k == SK_TRUST { hb, hc = depth0_ctrl(ctx, st.a, st.b); brk = brk || hb; cont = cont || hc }
+  elif k == SK_ASSIGN { b1, c1 = _expr_d0_ctrl(ctx, st.a); b2, c2 = _expr_d0_ctrl(ctx, st.c); brk = brk || b1 || b2; cont = cont || c1 || c2 }
+  elif k == SK_DECL { hb, hc = _expr_d0_ctrl(ctx, st.b); brk = brk || hb; cont = cont || hc }
+  elif k in SK_RETURN, SK_EXPR, SK_WITH, SK_USE, SK_INCDEC { hb, hc = _expr_d0_ctrl(ctx, st.a); brk = brk || hb; cont = cont || hc }
+  elif k == SK_UNPACK { hb, hc = _expr_d0_ctrl(ctx, st.c); brk = brk || hb; cont = cont || hc }
+ (brk, cont)
+
+// --- Phase 2 comptime type, expression, pattern, and TypeExpr evaluation ---
+
+_has_non_fn_val(sm *Sema, mi uint, nm str) bool uses alloc mem io:
+ kb byte[128]; lk = key_mi_buf(kb, mi, nm, &sm.ctx.sp)
+ if sm.glob_map.has(lk) || sm.const_map.has(lk) || sm.const_arr_map.has(lk): return true
+ imports.resolve_imported(sm, mi, nm, imports.PK_ASSIGN, 0, 0, 0, false) < imports.IMP_AMBIG
+
+rf_eval_type(ec *ExpCtx, id uint) uint uses alloc mem io:
+ sm = ec.fc.sm; ctx = sm.ctx; ex = ctx.exprs[id]
+ if ex.kind == EK_IDENT:
+  rt = parse_rf_ty(ex.s); if rt != NO: return rt
+  if ec.in_scope(ex.s) || ec.find_field(ex.s) != NO || ec.find_idx(ex.s) != NO: return NO
+  st = mono.subst_lookup(sm, ec.sub_s, ec.sub_n, ex.s); if st != NO: return st
+  if _has_non_fn_val(sm, ec.mi, ex.s): return NO
+  sc = scalar_by_name(ex.s); if sc != NO: return sc
+  ut = imports.resolve_unqual_ty(sm, ec.mi, ex.s, ex.file, ex.line, ex.col, false)
+  return if ut == T_ERR: NO else: ut
+ if ex.kind == EK_FIELD:
+  be = ctx.exprs[ex.a]
+  if ex.s == "type" && be.kind == EK_IDENT { fi = ec.find_field(be.s); if fi != NO: return ec.fenv[fi].fty }
+  if be.kind != EK_IDENT || ec.in_scope(be.s) || ec.find_field(be.s) != NO: return NO
+  tmi = sm.lookup_mod(ec.mi, be.s)
+  if tmi == NO || (tmi != ec.mi && is_priv(ex.s)): return NO
+  return sm.lookup_user_ty(tmi, ex.s)
+ if ex.kind == EK_GENERIC_REF:
+  be = ctx.exprs[ex.a]; tmi = NO; nm = ""
+  if be.kind == EK_IDENT && !ec.in_scope(be.s) && ec.find_field(be.s) == NO:
+   nm = be.s; kb byte[128]; lk = key_mi_buf(kb, ec.mi, nm, &ctx.sp)
+   if sm.gstruct_map.has(lk) || sm.genum_map.has(lk): tmi = ec.mi
+   else:
+    itmi = imports.resolve_imported(sm, ec.mi, nm, imports.PK_GTYPE, ex.file, ex.line, ex.col, false)
+    if itmi < imports.IMP_AMBIG: tmi = itmi
+    elif itmi == NO: tmi = imports.resolve_prelude(sm, ec.mi, nm, imports.PK_GTYPE)
+  elif be.kind == EK_FIELD:
+   mb = ctx.exprs[be.a]
+   if mb.kind == EK_IDENT && !ec.in_scope(mb.s) && ec.find_field(mb.s) == NO:
+    m = sm.lookup_mod(ec.mi, mb.s)
+    if m != NO && !(m != ec.mi && is_priv(be.s)) { tmi = m; nm = be.s }
+  if tmi == NO: return NO
+  rargs = vec.with_cap<uint>(ex.c)
+  for i..ex.c:
+   ta = rf_expand_te(ec, ctx.ids[ex.b + i])
+   rargs.push(mono.resolve_ty(ec.fc.sm, ec.mi, ta, ec.sub_s, ec.sub_n, ex.file, ex.line, ex.col, false))
+  sm2 = ec.fc.sm; gk = key_mi(&sm2.ctx.sp, tmi, nm)
+  if sm2.gstruct_map.has(gk) { sid = mono.inst_struct(sm2, tmi, nm, rargs, ex.file, ex.line, ex.col, false); return if sid == NO: NO else: sm2.mk_struct(sid) }
+  if sm2.genum_map.has(gk) { eid = mono.inst_enum(sm2, tmi, nm, rargs, ex.file, ex.line, ex.col, false); return if eid == NO: NO else: sm2.mk_enum(eid) }
+  rargs.close()
+ NO
+
+_rf_const_to_ct(sm *Sema, ci ConstInfo) CtVal:
+ if !ci.ready || ci.ovf || ci.is_neg: return CtVal{}
+ if ci.ty == T_STR && ci.val < sm.strs.len: return CtVal{kind=CT_STR s=sm.strs[ci.val]}
+ if ci.ty == T_BOOL: return CtVal{kind=CT_BOOL b=ci.val != 0}
+ if ci.ty == T_U64: return CtVal{kind=CT_INT u=ci.val}
+ CtVal{}
+
+rf_eval_ct(ec *ExpCtx, id uint) CtVal uses alloc mem io:
+ sm = ec.fc.sm; ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_BOOL: return CtVal{kind=CT_BOOL b=ex.flag}
+ if k == EK_INT: return CtVal{kind=CT_INT u=ex.ival}
+ if k == EK_STR: return CtVal{kind=CT_STR s=ex.s}
+ if k == EK_IDENT:
+  idx = ec.find_idx(ex.s); if idx != NO: return CtVal{kind=CT_INT u=idx rf=true}
+  if ec.in_scope(ex.s) || ec.find_field(ex.s) != NO: return CtVal{}
+  cid = imports.lookup_const(sm, ec.mi, ex.s, ex.file, ex.line, ex.col, false)
+  return if cid == NO: CtVal{} else: _rf_const_to_ct(sm, sm.consts[cid])
+ if k == EK_FIELD:
+  be = ctx.exprs[ex.a]
+  if be.kind == EK_IDENT:
+   fi = ec.find_field(be.s)
+   if fi != NO:
+    fb = ec.fenv[fi]
+    if ex.s == "name": return CtVal{kind=CT_STR s=fb.fname rf=true}
+    if ex.s == "offset": return CtVal{kind=CT_INT u=fb.foff rf=true}
+    if ex.s == "index": return CtVal{kind=CT_INT u=fb.fidx rf=true}
+    if ex.s == "size": return CtVal{kind=CT_INT u=sm.ty_size(fb.fty) rf=true}
+    if ex.s == "align": return CtVal{kind=CT_INT u=sm.ty_align(fb.fty) rf=true}
+    return CtVal{}
+  if is_any_ty_prop(ex.s):
+   tty = rf_eval_type(ec, ex.a)
+   if tty != NO:
+    cv = eval_ty_prop(ec.fc, tty, ex.s)
+    if cv.ok:
+     if cv.ty == T_BOOL: return CtVal{kind=CT_BOOL b=cv.val != 0 rf=true}
+     if cv.ty == T_STR: return CtVal{kind=CT_STR s=cv.ftxt rf=true}
+     if !cv.is_fl: return CtVal{kind=CT_INT u=cv.val rf=true}
+  if ex.s == "len" { bv = rf_eval_ct(ec, ex.a); if bv.kind == CT_STR: return CtVal{kind=CT_INT u=bv.s.len rf=bv.rf} }
+  if be.kind == EK_IDENT && !ec.in_scope(be.s):
+   tmi = ec.fc.sm.lookup_mod(ec.mi, be.s)
+   if tmi != NO:
+    kb byte[128]; sm2 = ec.fc.sm
+    if cid = sm2.const_map.get(key_mi_buf(kb, tmi, ex.s, &sm2.ctx.sp)):
+     ci = sm2.consts[cid]
+     if !(ci.is_priv && tmi != ec.mi): return _rf_const_to_ct(sm2, ci)
+  return CtVal{}
+ if k == EK_UNARY && ex.a == UO_NOT { iv = rf_eval_ct(ec, ex.b); return if iv.kind == CT_BOOL: CtVal{kind=CT_BOOL b=!iv.b rf=iv.rf} else: CtVal{} }
+ if k == EK_BINARY:
+  op = ex.a; lv = rf_eval_ct(ec, ex.b)
+  if lv.kind == CT_NONE: return CtVal{}
+  if op == BO_LAND:
+   if lv.kind != CT_BOOL: return CtVal{}
+   if !lv.b: return CtVal{kind=CT_BOOL b=false rf=lv.rf}
+   rv = rf_eval_ct(ec, ex.c)
+   return if rv.kind == CT_BOOL: CtVal{kind=CT_BOOL b=rv.b rf=lv.rf || rv.rf} else: CtVal{}
+  if op == BO_LOR:
+   if lv.kind != CT_BOOL: return CtVal{}
+   if lv.b: return CtVal{kind=CT_BOOL b=true rf=lv.rf}
+   rv = rf_eval_ct(ec, ex.c)
+   return if rv.kind == CT_BOOL: CtVal{kind=CT_BOOL b=rv.b rf=lv.rf || rv.rf} else: CtVal{}
+  rv = rf_eval_ct(ec, ex.c)
+  if rv.kind != lv.kind: return CtVal{}
+  rf = lv.rf || rv.rf
+  if lv.kind == CT_STR: return if op == BO_EQ: CtVal{kind=CT_BOOL b=lv.s == rv.s rf=rf} elif op == BO_NE: CtVal{kind=CT_BOOL b=lv.s != rv.s rf=rf} else: CtVal{}
+  if lv.kind == CT_BOOL: return if op == BO_EQ: CtVal{kind=CT_BOOL b=lv.b == rv.b rf=rf} elif op == BO_NE: CtVal{kind=CT_BOOL b=lv.b != rv.b rf=rf} else: CtVal{}
+  if lv.kind == CT_INT:
+   a = lv.u; b = rv.u
+   if op == BO_EQ: return CtVal{kind=CT_BOOL b=a == b rf=rf}
+   if op == BO_NE: return CtVal{kind=CT_BOOL b=a != b rf=rf}
+   if op == BO_LT: return CtVal{kind=CT_BOOL b=a < b rf=rf}
+   if op == BO_LE: return CtVal{kind=CT_BOOL b=a <= b rf=rf}
+   if op == BO_GT: return CtVal{kind=CT_BOOL b=a > b rf=rf}
+   if op == BO_GE: return CtVal{kind=CT_BOOL b=a >= b rf=rf}
+   if op == BO_ADD { s = a + b; return if s < a: CtVal{} else: CtVal{kind=CT_INT u=s rf=rf} }
+   if op == BO_SUB { return if a < b: CtVal{} else: CtVal{kind=CT_INT u=a - b rf=rf} }
+   if op == BO_MUL { return if a != 0 && b != 0 && umulh(a, b) != 0: CtVal{} else: CtVal{kind=CT_INT u=a * b rf=rf} }
+ CtVal{}
+
+// Returns 0 = no match, 1 = match, 2 = cannot evaluate at compile time.
+rf_match_pat(sm *Sema, mi uint, cv CtVal, pid uint) uint uses alloc mem io:
+ pt = sm.ctx.pats[pid]; k = pt.kind
+ if k == PK_WILD: return 1
+ if pt.is_bool: return if cv.kind == CT_BOOL: (if (pt.ival != 0) == cv.b: 1 else: 0) else: 2
+ if k == PK_STR: return if cv.kind == CT_STR: (if pt.s == cv.s: 1 else: 0) else: 2
+ if k == PK_INT: return if cv.kind != CT_INT: 2 elif pt.neg && pt.ival != 0: 0 elif cv.u == pt.ival: 1 else: 0
+ if k == PK_CHAR: return if cv.kind == CT_INT: (if cv.u == pt.ival: 1 else: 0) else: 2
+ if k == PK_RANGE:
+  if cv.kind != CT_INT: return 2
+  lo_ok = (pt.neg && pt.ival != 0) || cv.u >= pt.ival
+  hi_ok = !(pt.neg2 && pt.ival2 != 0) && (if pt.incl: cv.u <= pt.ival2 else: cv.u < pt.ival2)
+  return if lo_ok && hi_ok: 1 else: 0
+ if k == PK_VAR && !pt.dot && pt.b_n == 0:
+  cid = NO; kb byte[128]
+  if dot = str.index_of_byte(pt.s, '.'):
+   tmi = sm.lookup_mod(mi, pt.s[0..dot]); if tmi == NO: return 2
+   cn = pt.s[dot + 1..pt.s.len]
+   if c0 = sm.const_map.get(key_mi_buf(kb, tmi, cn, &sm.ctx.sp)) { if sm.consts[c0].is_priv && tmi != mi: return 2; cid = c0 }
+  else:
+   if c0 = sm.const_map.get(key_mi_buf(kb, mi, pt.s, &sm.ctx.sp)): cid = c0
+   else:
+    itmi = imports.resolve_imported(sm, mi, pt.s, imports.PK_CONST, 0, 0, 0, false)
+    if itmi < imports.IMP_AMBIG { if c0 = sm.const_map.get(key_mi_buf(kb, itmi, pt.s, &sm.ctx.sp)) { if !(sm.consts[c0].is_priv && itmi != mi): cid = c0 } }
+  if cid == NO: return 2
+  pv = _rf_const_to_ct(sm, sm.consts[cid])
+  if pv.kind == CT_NONE || pv.kind != cv.kind: return 2
+  if cv.kind == CT_STR: return if cv.s == pv.s: 1 else: 0
+  if cv.kind == CT_INT: return if cv.u == pv.u: 1 else: 0
+  if cv.kind == CT_BOOL: return if cv.b == pv.b: 1 else: 0
+ 2
+
+rf_expand_tes(ec *ExpCtx, s, n uint) uint uses alloc mem:
+ if n == 0: return 0
+ use tmp = vec.with_cap<uint>(n)
+ for i..n: tmp.push(rf_expand_te(ec, ec.fc.sm.ctx.ids[s + i]))
+ push_ids(ec.fc.sm.ctx, &tmp)
+
+rf_expand_te(ec *ExpCtx, tid uint) uint uses alloc mem:
+ if tid == NO: return NO
+ ctx = ec.fc.sm.ctx; te = ctx.tys[tid]; k = te.kind
+ if k == TE_QUAL && te.s2 == "type":
+  fi = ec.find_field(te.s)
+  if fi != NO { ns = join_u(&ctx.sp, "__rf$", ec.fenv[fi].fty); return add_te(ctx, TyExpr{kind=TE_NAMED s=ns}) }
+ if k == TE_GENERIC { na = rf_expand_tes(ec, te.a, te.b); return add_te(ec.fc.sm.ctx, TyExpr{kind=TE_GENERIC a=na b=te.b s=te.s s2=te.s2}) }
+ if k in TE_PTR, TE_SLICE, TE_OPT { na = rf_expand_te(ec, te.a); return add_te(ec.fc.sm.ctx, TyExpr{kind=k a=na flag=te.flag}) }
+ if k == TE_ARRAY { na = rf_expand_te(ec, te.a); return add_te(ec.fc.sm.ctx, TyExpr{kind=TE_ARRAY a=na b=te.b s=te.s flag=te.flag}) }
+ if k in TE_FNPTR, TE_CLOSURE { na = rf_expand_tes(ec, te.a, te.b); nc = if te.c == NO: NO else: rf_expand_te(ec, te.c); return add_te(ec.fc.sm.ctx, TyExpr{kind=k a=na b=te.b c=nc s=te.s}) }
+ if k == TE_TUPLE { na = rf_expand_tes(ec, te.a, te.b); return add_te(ec.fc.sm.ctx, TyExpr{kind=TE_TUPLE a=na b=te.b}) }
+ tid

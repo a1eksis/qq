@@ -162,39 +162,58 @@ impl Checker<'_> {
     fn fresh_constructor(&self, arena: &Arena, id: ExprId) -> bool {
         match arena.get_expr(id).0 {
             Expr::StructLit { fields, .. } => fields.iter().all(|f| self.fresh_constructor(arena, f.value)),
+            Expr::Call { .. } => self.free_call(id).is_some_and(|f| {
+                Self::simple_call(arena, id) && (self.independent_scalar(id)
+                    || self.scalar_storage(id) && self.fresh_storage(arena, f))
+            }),
             Expr::FStr(parts) => !parts.iter().any(|p| matches!(p, FPart::Expr(e, _) if super::fstr::may_exit(arena, *e))),
             _ => self.independent_scalar(id) && !super::fstr::may_exit(arena, id),
         }
     }
 
-    // Follow a local Vec or Buf only from its standard constructor through
-    // standard pushes. An early return in an argument can bypass it.
+    // An implicit receiver also resolves as ExprRes::Fn.
+    fn free_call(&self, id: ExprId) -> Option<FnId> {
+        let &ExprRes::Fn(f) = self.expr_res.get(&id)? else { return None };
+        let sig = &self.fns[f.0 as usize];
+        (sig.recv.is_none() && sig.recv_enum.is_none()).then_some(f)
+    }
+
+    fn simple_call(arena: &Arena, id: ExprId) -> bool {
+        matches!(arena.get_expr(id).0, Expr::Call { callee, args, .. }
+            if !super::fstr::may_exit(arena, *callee) && !args.iter().any(|a| super::fstr::may_exit(arena, a.value)))
+    }
+
+    // Require a standard constructor, returned directly or via a local with
+    // only standard pushes. An early return in an argument can bypass it.
     fn fresh_storage(&self, arena: &Arena, f: FnId) -> bool {
         let fi = f.0 as usize;
         let Some((sid, false, _)) = self.vec_buf_elem(self.fns[fi].ret) else { return false };
         if self.storage_constructor(sid, f) { return true; }
-        let [first, updates @ .., last] = self.fn_bodies[fi].4.as_slice() else { return false };
+        let [prefix @ .., last] = self.fn_bodies[fi].4.as_slice() else { return false };
         let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *arena.get_stmt(*last).0 else { return false };
-        let Some(init) = self.local_init(arena, *first, ret) else { return false };
-        let Some(&ExprRes::Fn(ctor)) = self.expr_res.get(&init) else { return false };
-        let simple = |id| matches!(arena.get_expr(id).0, Expr::Call { args, .. }
-            if !args.iter().any(|a| super::fstr::may_exit(arena, a.value)));
-        if self.fns[ctor.0 as usize].ret != self.fns[fi].ret || !self.storage_constructor(sid, ctor) || !simple(init) {
+        let init = match prefix {
+            [] => self.getter_result(arena, f),
+            [first, ..] => self.local_init(arena, *first, ret),
+        };
+        let Some(init) = init else { return false };
+        let Some(ctor) = self.free_call(init) else { return false };
+        if self.fns[ctor.0 as usize].ret != self.fns[fi].ret
+            || !self.storage_constructor(sid, ctor) || !Self::simple_call(arena, init) {
             return false;
         }
         let module = self.types.structs[sid.0 as usize].module;
-        updates.iter().all(|&stmt| {
+        prefix.iter().skip(1).all(|&stmt| {
             let Stmt::Expr(call) = *arena.get_stmt(stmt).0 else { return false };
             let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&call) else { return false };
             let method = &self.fns[func.0 as usize];
             method.module == module && method.recv == Some(sid) && method.ret == self.types.void
                 && matches!(method.name.split('$').next(), Some("push" | "push_byte"))
                 && matches!((self.expr_res.get(&recv), self.expr_res.get(&ret)),
-                    (Some(ExprRes::Local(a)), Some(ExprRes::Local(b))) if a == b) && simple(call)
+                    (Some(ExprRes::Local(a)), Some(ExprRes::Local(b))) if a == b) && Self::simple_call(arena, call)
         })
     }
 
-    fn fresh_base(&self, arena: &Arena, mut id: ExprId, index: bool) -> bool {
+    fn fresh_base(&self, arena: &Arena, mut id: ExprId, storage: bool) -> bool {
         loop {
             match arena.get_expr(id).0 {
                 Expr::Try(inner) => id = *inner,
@@ -205,10 +224,8 @@ impl Checker<'_> {
                 _ => return false,
             }
         }
-        let Some(&ExprRes::Fn(f)) = self.expr_res.get(&id) else { return false };
-        let sig = &self.fns[f.0 as usize];
-        if sig.recv.is_some() || sig.recv_enum.is_some() { return false; }
-        if index && self.fresh_storage(arena, f) { return true; }
+        let Some(f) = self.free_call(id) else { return false };
+        if storage && self.fresh_storage(arena, f) { return true; }
         let result = self.getter_result(arena, f).or_else(|| {
             let [guard, tail] = self.fn_bodies[f.0 as usize].4.as_slice() else { return None };
             let Stmt::Guard { cond, action: GuardAction::Fail(_) } = *arena.get_stmt(*guard).0 else { return None };
@@ -225,7 +242,7 @@ impl Checker<'_> {
                 && matches!(self.expr_res.get(&read), Some(ExprRes::FieldAccess(..)))
         };
         if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, base)
-            && independent() && self.fresh_base(arena, base, index) {
+            && independent() && self.fresh_base(arena, base, index || self.scalar_storage(base)) {
             self.drop_temp(arena, sc, base, sc.in_trust, Temp::Pending);
         } else {
             self.warn_projection(arena, sc, sum, base);

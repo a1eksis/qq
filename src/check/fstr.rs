@@ -122,6 +122,26 @@ impl<'a> Checker<'a> {
         Some(self.types.void)
     }
 
+    // FPart keeps only a numeric code. Recover the spelling on errors, including
+    // redundant width zeros. Closing parentheses may follow the expression span.
+    #[cold]
+    fn bad_fstr_spec(&mut self, span: Span, expr: Span, code: u32, ty: TyId) {
+        let spec = self.sm.files.get(expr.file.0 as usize)
+            .and_then(|f| f.src.get(expr.end as usize..span.end as usize))
+            .and_then(|s| s.split_once('}')?.0.trim_end().rsplit_once(':'))
+            .map(|(_, sp)| sp);
+        let msg = match (code, spec) {
+            (0x20000, Some(sp)) => format!("invalid f-string format spec ':{sp}'"),
+            (0x20000, None) => "invalid format specifier in f-string".into(),
+            (_, Some(sp)) => {
+                let want = if code == u32::from(b'c') { "integer/byte" } else { "integer" };
+                format!("format ':{sp}' requires {want} type, got '{}'", self.types.display(ty))
+            }
+            (_, None) => format!("numeric format specifier requires integer type, got '{}'", self.types.display(ty)),
+        };
+        self.diags.error("E116", expr, msg);
+    }
+
     fn check_fstr_parts(
         &mut self,
         arena: &Arena,
@@ -141,27 +161,18 @@ impl<'a> Checker<'a> {
                     let esp = arena.get_expr(*eid).1;
                     if et == self.types.error {
                         None
-                    } else if *spec == 0x20000 {
-                        if ctx.report { self.diags.error("E116", esp, "invalid format specifier in f-string"); }
-                        None
-                    } else if (*spec & 0x10000) != 0 {
-                        if !self.types.is_int(et) {
-                            if ctx.report { self.diags.error("E116", esp, format!("numeric format specifier requires integer type, got '{}'", self.types.display(et))); }
+                    } else if *spec != 0 {
+                        if *spec == 0x20000 || !self.types.is_int(et) {
+                            if ctx.report { self.bad_fstr_spec(span, esp, *spec, et); }
                             None
+                        } else if *spec == u32::from(b'x') {
+                            Some("push_hex")
+                        } else if *spec == u32::from(b'c') {
+                            Some("push_byte")
                         } else if ((*spec >> 8) & 0xff) == 0 && matches!(self.types.get(et), Ty::Int { signed: true, .. }) {
                             Some("push_int_fmt")
                         } else {
                             Some("push_uint_fmt")
-                        }
-                    } else if *spec == u32::from(b'x') {
-                        if self.types.is_int(et) { Some("push_hex") } else {
-                            if ctx.report { self.diags.error("E116", esp, format!("format ':x' requires integer type, got '{}'", self.types.display(et))); }
-                            None
-                        }
-                    } else if *spec == u32::from(b'c') {
-                        if self.types.is_int(et) { Some("push_byte") } else {
-                            if ctx.report { self.diags.error("E116", esp, format!("format ':c' requires integer/byte type, got '{}'", self.types.display(et))); }
-                            None
                         }
                     } else {
                         match *self.types.get(et) {

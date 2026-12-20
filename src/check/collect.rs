@@ -11,6 +11,8 @@ pub(super) struct Checker<'a> {
     pub externs: Vec<ExternInfo>,
     pub consts: Vec<FxMap<String, (TyId, u64, bool)>>,
     pub const_untyped: Vec<FxMap<String, super::consts::ExactInt>>,
+    pub const_strs: Vec<Vec<u8>>,
+    pub const_str_map: FxMap<Vec<u8>, u32>,
     pub const_arrays: Vec<ConstArrayInfo>,
     pub const_array_map: Vec<FxMap<String, u32>>,
     pub sel_imports: Vec<FxMap<String, Vec<usize>>>,
@@ -76,6 +78,7 @@ pub(super) struct Checker<'a> {
     pub docs: HashMap<(usize, String), String>,
     pub const_arr_exprs: FxSet<ExprId>,
     pub fn_calls_extern: FxSet<FnId>,
+    pub expanded_reflect: FxSet<usize>,
     pub warn_leaks: bool,
     pub freestanding: bool,
     pub stack_limit: Option<u64>,
@@ -95,7 +98,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
     let mut c = Checker {
         types: TypeArena::new(), fns: Vec::new(), fn_bodies: Vec::new(),
         globals: Vec::new(), global_inferred: Vec::new(), globals_size: 0, externs: Vec::new(),
-        consts: vec_fx(nm), const_untyped: vec_fx(nm), const_arrays: Vec::new(), const_array_map: vec_fx(nm),
+        consts: vec_fx(nm), const_untyped: vec_fx(nm), const_strs: Vec::new(), const_str_map: FxMap::default(), const_arrays: Vec::new(), const_array_map: vec_fx(nm),
         sel_imports: vec_fx(nm), glob_imports: vec![Vec::new(); nm],
         err_aliases: FxMap::default(), known_aliases: FxSet::default(),
         dup_decls: FxSet::default(), mod_names: FxMap::default(), mod_name_list, mod_is_std,
@@ -114,7 +117,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         drops: destruction::Destructors::default(),
         stmt_var_ty: HashMap::new(), stmt_close: HashMap::new(), stmt_with_key: HashMap::new(), vtables: Vec::new(),
         vtable_map: FxMap::default(), expr_iface_box: HashMap::new(), docs: HashMap::new(),
-        const_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
+        const_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), expanded_reflect: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
     };
 
     c.register_modules(&modules);
@@ -157,7 +160,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
     Checked {
         program: Program { arena, modules },
         types: c.types, fns: c.fns, fn_bodies: c.fn_bodies, globals: c.globals,
-        globals_size: c.globals_size, externs: c.externs, consts: mod_maps_to_std(c.consts), const_arrays: c.const_arrays,
+        globals_size: c.globals_size, externs: c.externs, consts: mod_maps_to_std(c.consts), const_strs: c.const_strs, const_arrays: c.const_arrays,
         err_aliases: fx_to_std(c.err_aliases), mod_names: fx_to_std(c.mod_names),
         mod_aliases: mod_maps_to_std(c.mod_aliases), expr_ty: ty_vec_to_std(c.expr_ty, ExprId),
         expr_err: fx_to_std(c.expr_err), expr_res: c.expr_res, call_arg_order: c.call_arg_order,

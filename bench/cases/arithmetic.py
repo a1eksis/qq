@@ -100,7 +100,7 @@ main() uses alloc io:
         "m4_mixed_sign_cmp_err", "arith", "check", "err:E116",
         """f(u uint, i int) bool: u < i
 """,
-        selfhost_strict=True,
+        must_contain=("cannot compare signed and unsigned integers 'uint' and 'int'",), selfhost_strict=True,
     ),
     Case(
         "m6_lit64_range_err", "arith", "check", "err:E116",

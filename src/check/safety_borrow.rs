@@ -13,6 +13,15 @@ impl Checker<'_> {
         out
     }
 
+    // An array copied into another array owns separate storage. Coercion to a slice borrows it.
+    pub(super) fn binding_owners(&self, arena: &Arena, id: ExprId, dest: TyId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> OwnerPair {
+        let mut own = self.expr_owners(arena, id, sum, sc, st);
+        if self.array_view(id, dest) {
+            self.collect_place_owners(arena, id, sum, sc, st, &mut own.0);
+        }
+        own
+    }
+
     pub(super) fn collect_place_owners(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
         match arena.get_expr(id).0 {
             Expr::Ident(n) if self.is_local_expr(id) => {
@@ -209,7 +218,11 @@ impl Checker<'_> {
             let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
             if pi < 63 {
                 let bit = 1u64 << (pi + 1);
-                if fm & bit != 0 { self.collect_owners(arena, a.value, sum, sc, st, out);
+                if fm & bit != 0 {
+                    self.collect_owners(arena, a.value, sum, sc, st, out);
+                    if self.fns[func.0 as usize].params.get(pi).is_some_and(|p| self.array_view(a.value, p.1)) {
+                        self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.0);
+                    }
                     if self.returned_view(id, a.value) { self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.1); } }
                 if fa & bit != 0 {
                     let mut tmp = (FxSet::default(), FxSet::default());
@@ -321,21 +334,34 @@ impl Checker<'_> {
         for g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), rm)); }
     }
 
-    pub(super) fn call_arg_is_mut(&self, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> bool {
-        let mp = |t: TyId| matches!(self.types.get(t), Ty::Ptr { is_const: false, .. } | Ty::Slice(_) | Ty::Bytes);
+    pub(super) fn call_param_type(&self, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> Option<TyId> {
         match res {
-            Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => self.fns[f.0 as usize].params.get(pi).is_some_and(|(_, t, _)| mp(*t)),
-            Some(ExprRes::IfaceCall { iface, method, .. }) => self.types.ifaces[iface.0 as usize].methods[*method].params.get(pi).is_some_and(|(_, t)| mp(*t)),
-            Some(ExprRes::ExternFn(e)) => self.externs[e.0 as usize].params.get(pi).is_some_and(|(_, t)| mp(*t)),
-            Some(ExprRes::EnumConstruct(eid, vi)) => self.types.enums[eid.0 as usize].variants[*vi as usize].fields.get(pi).is_some_and(|(_, t, _)| contains_mut_ptr(&self.types, *t, &mut Vec::new())),
+            Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => self.fns[f.0 as usize].params.get(pi).map(|p| p.1),
+            Some(ExprRes::IfaceCall { iface, method, .. }) => self.types.ifaces[iface.0 as usize].methods[*method].params.get(pi).map(|p| p.1),
+            Some(ExprRes::ExternFn(e)) => self.externs[e.0 as usize].params.get(pi).map(|p| p.1),
+            Some(ExprRes::EnumConstruct(eid, vi)) => self.types.enums[eid.0 as usize].variants[*vi as usize].fields.get(pi).map(|p| p.1),
+            Some(ExprRes::Builtin(_) | ExprRes::PushFStr { .. }) => None,
+            _ => {
+                let ct = self.expr_ty[callee.0 as usize];
+                if ct == NO_TY { return None; }
+                match self.types.get(ct) {
+                    Ty::FnPtr { params, .. } | Ty::Closure { params, .. } => params.get(pi).copied(),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    pub(super) fn call_arg_is_mut(&self, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> bool {
+        match res {
+            Some(ExprRes::EnumConstruct(..)) => self.call_param_type(callee, res, pi).is_some_and(|t| contains_mut_ptr(&self.types, t, &mut Vec::new())),
             Some(ExprRes::Builtin(Builtin::DropVal(Some(_)) | Builtin::Store | Builtin::MemZero | Builtin::MemCopy | Builtin::Rt(RuntimeFn::Free | RuntimeFn::Realloc | RuntimeFn::SysRandom | RuntimeFn::Sha256Block))) => pi == 0,
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd))) => pi == 1,
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PollFds))) => pi == 2,
             Some(ExprRes::Builtin(_) | ExprRes::PushFStr { .. }) => false,
-            _ => {
-                let ct = self.expr_ty[callee.0 as usize];
-                ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { params, .. } | Ty::Closure { params, .. } if params.get(pi).copied().is_some_and(mp))
-            }
+            _ => self.call_param_type(callee, res, pi).is_some_and(|t| {
+                matches!(self.types.get(t), Ty::Ptr { is_const: false, .. } | Ty::Slice(_) | Ty::Bytes)
+            }),
         }
     }
 
@@ -349,6 +375,10 @@ impl Checker<'_> {
         };
         match arena.get_expr(arg).0 {
             Expr::AddrOf(inner) => { self.push_keys(arena, *inner, eff_mut, sc, st, out); return; }
+            Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Slice(_) | Ty::Bytes)) => {
+                self.push_arg_borrows(arena, *base, eff_mut, sum, sc, st, out);
+                return;
+            }
             Expr::Field { base, name } if name == "ptr" && matches!(self.expr_res.get(base), Some(ExprRes::SelfField(..) | ExprRes::Global(..))) => {
                 let bt = self.expr_ty[base.0 as usize];
                 if bt != NO_TY && (matches!(self.types.get(bt), Ty::Array { .. }) || self.vec_buf_elem(bt).is_some()) {

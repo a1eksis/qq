@@ -260,7 +260,7 @@ impl<'a> Proof<'a, '_> {
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_)
             | Expr::None | Expr::Ident(_) | Expr::DotIdent(_) => {}
         }
-        if matches!(self.c.expr_res.get(&id), Some(ExprRes::Const(_) | ExprRes::FloatConst(_) | ExprRes::TypeSize(_) | ExprRes::TypeAlign(_))) {
+        if matches!(self.c.expr_res.get(&id), Some(ExprRes::Const(_) | ExprRes::FloatConst(_) | ExprRes::ConstStr(_) | ExprRes::TypeSize(_) | ExprRes::TypeAlign(_))) {
             self.closed = before;
         }
     }

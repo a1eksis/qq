@@ -2,10 +2,7 @@
 
 import std/vec
 
-POLL_IN = 1
-POLL_OUT = 2
-POLL_ERR = 4
-POLL_HUP = 8
+POLL_IN=1; POLL_OUT=2; POLL_ERR=4; POLL_HUP=8
 
 _has_nul(s str) bool:
  for c in s: if c==0: return true
@@ -52,9 +49,13 @@ TcpStream.write_all(buf const *byte,n uint)!net uses io mem:
   w>0 else net
   off+=w
 
+_clamp_ms(ms int) int: if ms<0: -1 elif ms>0x7fff_ffff: 0x7fff_ffff else: ms
+
 TcpStream.write_str(s str) uint!net uses io:
  trust { write_all(s.ptr,s.len)? }
  s.len
+
+TcpStream.write_bytes(buf bytes) uint!net uses io: write_str(buf as str)?
 
 TcpStream.set_nonblock(nb bool)!net uses net:
  fd>=0 else net
@@ -62,8 +63,8 @@ TcpStream.set_nonblock(nb bool)!net uses net:
 
 TcpStream.poll_read(timeout_ms int) bool uses net:
  if fd<0: return false
- fds int[1] = [fd]; ev uint[1] = [POLL_IN]; rev uint[1] = [0]
- r=trust { poll_fds(fds.ptr,ev.ptr,rev.ptr,1,timeout_ms) }
+ fds int[1]=[fd]; ev uint[1]=[POLL_IN]; rev uint[1]=[0]
+ r=trust { poll_fds(fds.ptr,ev.ptr,rev.ptr,1,_clamp_ms(timeout_ms)) }
  r>0&&(rev[0]&(POLL_IN|POLL_HUP|POLL_ERR))!=0
 
 TcpStream.close() uses io:
@@ -110,62 +111,42 @@ Poller.add(fd int,events uint) uses alloc { fds.push(fd); ev.push(events); rev.p
 
 Poller.wait(timeout_ms int) uint!net uses net:
  if fds.len==0: return 0
- r=trust { poll_fds(fds.ptr,ev.ptr,rev.ptr,fds.len,timeout_ms) }
+ r=trust { poll_fds(fds.ptr,ev.ptr,rev.ptr,fds.len,_clamp_ms(timeout_ms)) }
  r>=0 else net
  r as uint
 
 Poller.revents(i uint) uint: if i<rev.len: rev[i] else: 0
 Poller.close() uses alloc { fds.close(); ev.close(); rev.close() }
 
-test "net loopback, NUL host guard, invalid port, Poller 0-count, and short-read":
- ln=listen("127.0.0.1",0)?
- p=ln.port()?
+_bad_listen(h str,p uint) bool uses io net { _l=listen(h,p) !net { return true }; false }
+_bad_conn(h str,p uint) bool uses io net { _c=connect(h,p) !net { return true }; false }
+
+test "net loopback, guards, Poller, timeout clamp, and short-read":
+ ln=listen("127.0.0.1",0)?; p=ln.port()?
  assert(p>0&&ln.local_port()?==p)
- // NUL byte truncation guards & invalid host/port rejection.
- l_nul=false; l0=listen("127.0.0.1\x00x",0) !net { l_nul=true; TcpListener{fd=-1} }; assert(l_nul)
- l_bad=false; l0=listen("not.an.ip",0) !net { l_bad=true; TcpListener{fd=-1} }; assert(l_bad)
- l_port=false; l0=listen("127.0.0.1",70000) !net { l_port=true; TcpListener{fd=-1} }; assert(l_port)
- c_nul=false; c0=connect("127.0.0.1\x00x",p) !net { c_nul=true; TcpStream{fd=-1} }; assert(c_nul)
- c_emp=false; c0=connect("",p) !net { c_emp=true; TcpStream{fd=-1} }; assert(c_emp)
- c_p0=false; c0=connect("127.0.0.1",0) !net { c_p0=true; TcpStream{fd=-1} }; assert(c_p0)
- c_phi=false; c0=connect("127.0.0.1",70000) !net { c_phi=true; TcpStream{fd=-1} }; assert(c_phi)
- c=connect("127.0.0.1",p)?
- s=ln.accept()?
- assert(!s.poll_read(0))
- // Poller 0-count / timeout 0 and raw poll_fds 0-count / timeout 0.
- pl=poller()
- assert(pl.len()==0&&pl.wait(0)?==0&&pl.revents(0)==0)
- fd0 int[1] = [0]; ev0 uint[1] = [0]; rv0 uint[1] = [0]
- assert(poll_fds(fd0.ptr,ev0.ptr,rv0.ptr,0,0)==0)
- // Queue only two bytes for a three-byte destination and preserve its neighbors.
- buf byte[5] = ['[','_','_','!',']']
- assert(s.read_into(buf[..0])?==0)
- s.read_exact(buf[..0])?
- assert(c.write_str("xy")?==2)
+ assert(_bad_listen("127.0.0.1\x00x",0)&&_bad_listen("not.an.ip",0)&&_bad_listen("127.0.0.1",70000))
+ assert(_bad_conn("127.0.0.1\x00x",p)&&_bad_conn("",p)&&_bad_conn("127.0.0.1",0)&&_bad_conn("127.0.0.1",70000))
+ c=connect("127.0.0.1",p)?; s=ln.accept()?; assert(!s.poll_read(0))
+ pl=poller(); assert(pl.len()==0&&pl.wait(0)?==0&&pl.revents(0)==0)
+ fd0 int[1]=[0]; ev0 uint[1]=[0]; rv0 uint[1]=[0]; assert(poll_fds(fd0.ptr,ev0.ptr,rv0.ptr,0,0)==0)
+ buf byte[5]=['[','_','_','!',']']
+ assert(s.read_into(buf[..0])?==0); s.read_exact(buf[..0])?; assert(c.write_str("xy")?==2)
  n=0
- while n<2:
-  r=s.read_into(buf[1+n..4])?
-  assert(r>0&&r<=2-n)
-  n+=r
+ while n<2 { r=s.read_into(buf[1+n..4])?; assert(r>0&&r<=2-n); n+=r }
  assert(buf[..] as str=="[xy!]")
- // Multi-chunk read_exact + Poller readable event.
- assert(c.write_str("he")?==2&&c.write_str("llo")?==3&&c.write_str("")?==0&&s.poll_read(1000))
- pl.add(s.fd,POLL_IN); assert(pl.wait(1000)?==1&&(pl.revents(0)&POLL_IN)!=0)
- s.read_exact(buf[..])?
- assert(buf[..] as str=="hello")
- // Partial chunk followed by close -> read_exact must fail eof.
- assert(c.write_str("ab")?==2)
- c.set_nonblock(true)?; ln.set_nonblock(true)?
- c.close()
- got_eof=false
- s.read_exact(buf[..]) !eof: got_eof=true !net: assert(false)
- assert(got_eof&&s.read_into(buf[..])?==0)
- // Closed fd == -1 guards.
- sc=TcpStream{fd=-1}; assert(!sc.poll_read(0))
- w_err=false; _=sc.write_str("") !net { w_err=true; 0 }; assert(w_err)
- wa_err=false; sc.write_all(buf.ptr,0) !net { wa_err=true }; assert(wa_err)
- ri_err=false; _=sc.read_into(buf[..0]) !net { ri_err=true; 0 }; assert(ri_err)
- re_err=false
- sc.read_exact(buf[..0]) !net: re_err=true !eof: assert(false)
- assert(re_err)
- lc=TcpListener{fd=-1}
+ hi byte[2]=['h','e']
+ assert(c.write_bytes(hi[..])?==2&&c.write_str("llo")?==3&&c.write_str("")?==0&&s.poll_read(0x1_0000_0000))
+ pl.add(s.fd,POLL_IN); assert(pl.wait(0x1_0000_0000)?==1&&(pl.revents(0)&POLL_IN)!=0&&pl.revents(99)==0)
+ s.read_exact(buf[..])?; assert(buf[..] as str=="hello"&&c.write_str("ab")?==2)
+ c.set_nonblock(true)?; ln.set_nonblock(true)?; c.close(); ln.close()
+ e=false; s.read_exact(buf[..]) !eof: e=true !net: assert(false)
+ assert(e&&s.read_into(buf[..])?==0)
+ sc=TcpStream{fd=-1}; lc=TcpListener{fd=-1}; assert(!sc.poll_read(0))
+ e=false; _=sc.write_str("") !net { e=true; 0 }; assert(e)
+ e=false; sc.write_all(buf.ptr,0) !net { e=true }; assert(e)
+ e=false; _=sc.read_into(buf[..0]) !net { e=true; 0 }; assert(e)
+ e=false; sc.read_exact(buf[..0]) !net { e=true } !eof { assert(false) }; assert(e)
+ e=false; _=lc.port() !net { e=true; 0 }; assert(e)
+ e=false; _la=lc.accept() !net { e=true; TcpStream{fd=-1} }; assert(e)
+ e=false; lc.set_nonblock(true) !net { e=true }; assert(e)
+ sc.close(); lc.close()

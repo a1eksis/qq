@@ -41,10 +41,16 @@ impl Checker<'_> {
                 Err(()) => return true, // Already diagnosed ambiguity.
             }
         };
-        if let Ty::Enum(eid) = *self.types.get(st)
-            && (self.types.enums[eid.0 as usize].is_tagged || (ty != st && !self.types.is_int(ty)))
-        {
-            self.diags.error("E116", span, format!("constant '{name}' cannot match this enum"));
+        if let Ty::Enum(eid) = *self.types.get(st) {
+            if self.types.enums[eid.0 as usize].is_tagged || (ty != st && !self.types.is_int(ty)) {
+                self.diags.error("E116", span, format!("constant '{name}' cannot match this enum"));
+            }
+        } else if ty == self.types.str_ {
+            let ok = matches!(*self.types.get(st), Ty::Str | Ty::Bytes)
+                || matches!(*self.types.get(st), Ty::Slice(e) | Ty::Array { inner: e, .. } if e == self.types.u8_);
+            if !ok { self.diags.error("E116", span, format!("string constant '{name}' cannot match '{}'", self.types.display(st))); }
+        } else if matches!(*self.types.get(st), Ty::Str | Ty::Bytes) {
+            self.diags.error("E116", span, format!("non-string constant '{name}' cannot match '{}'", self.types.display(st)));
         }
         true
     }
@@ -83,7 +89,7 @@ impl Checker<'_> {
                     if *dot || !binds.is_empty() || (name.contains('.') && !self.pattern_const(ctx, scrut_ty, name, span)) {
                         self.diags.error("E107", span, format!("variant pattern '{name}' cannot match '{}'", self.types.display(scrut_ty)));
                     } else if !name.contains('.') {
-                        let _ = self.lookup_const_val(ctx.module, name, span, true);
+                        let _ = self.pattern_const(ctx, scrut_ty, name, span);
                     }
                 }
             }

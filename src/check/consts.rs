@@ -76,12 +76,12 @@ impl Checker<'_> {
             let cty = target.unwrap_or(inf_ty);
             if cty == self.types.error { return false; }
             if self.const_disallowed_ty(cty) {
-                if report { self.diags.error("E116", *span, format!("constant '{name}' must have a scalar or fieldless enum type")); }
+                if report { self.diags.error("E116", *span, format!("constant '{name}' must have a scalar, str, or fieldless enum type")); }
                 return false;
             }
             if has_ty && report { self.check_const_target(&format!("constant '{name}'"), cv, inf_ty, exact, cty, *span); }
             let raw = if !has_ty && let Some(ex) = exact { ex.raw() } else {
-                match self.cast_const(cv, cty) { ConstVal::Float(f) => f.to_bits(), ConstVal::Int(v) => v as u64 }
+                match self.cast_const(cv, cty) { ConstVal::Float(f) => f.to_bits(), ConstVal::Int(v) => v as u64, ConstVal::Str(i) => u64::from(i) }
             };
             let entry = (cty, raw, name.starts_with('_'));
             let ex_val = (!has_ty).then_some(exact).flatten();
@@ -101,7 +101,7 @@ impl Checker<'_> {
     fn const_disallowed_ty(&self, ty: TyId) -> bool {
         if ty == NO_TY { return true; }
         !match *self.types.get(ty) {
-            Ty::Int { .. } | Ty::Float { .. } | Ty::Bool => true,
+            Ty::Int { .. } | Ty::Float { .. } | Ty::Bool | Ty::Str => true,
             Ty::Enum(e) => !self.types.enums[e.0 as usize].is_tagged,
             _ => false,
         }
@@ -121,7 +121,8 @@ impl Checker<'_> {
             ArrayLen::Lit(v) => *v,
             ArrayLen::Const(cn) if cn == "_" => elems.len() as u64,
             ArrayLen::Const(cn) => match self.lookup_const_val(mi, cn, span, report) {
-                Ok(Some((_, raw, _))) => raw,
+                Ok(Some((ct, raw, _))) if self.types.is_int(ct) => raw,
+                Ok(Some(_)) => { if report { self.diags.error("E116", span, format!("array length constant '{cn}' must be an integer")); } return false; }
                 Ok(None) => {
                     if report { self.diags.error("E108", span, format!("unknown array length constant '{cn}'")); }
                     return false;
@@ -202,20 +203,22 @@ impl Checker<'_> {
     }
 
     fn const_val_of(&self, ct: TyId, raw: u64) -> ConstVal {
-        if self.types.is_float(ct) { ConstVal::Float(f64::from_bits(raw)) }
+        if ct == self.types.str_ { ConstVal::Str(raw as u32) }
+        else if self.types.is_float(ct) { ConstVal::Float(f64::from_bits(raw)) }
         else if self.types.is_signed(ct) { ConstVal::Int((raw as i64) as i128) }
         else { ConstVal::Int(raw as i128) }
     }
 
     pub(super) fn cast_const(&self, cv: ConstVal, ty: TyId) -> ConstVal {
-        use ConstVal::{Float, Int};
+        use ConstVal::{Float, Int, Str};
+        if matches!(cv, Str(_)) { return cv; }
         match *self.types.get(ty) {
-            Ty::Bool => Int(i128::from(match cv { Int(v) => v != 0, Float(v) => v != 0.0 })),
-            Ty::Float { bits: 32 } => Float(f64::from(match cv { Int(v) => v as f32, Float(v) => v as f32 })),
-            Ty::Float { .. } => Float(match cv { Int(v) => v as f64, Float(v) => v }),
+            Ty::Bool => Int(i128::from(match cv { Int(v) => v != 0, Float(v) => v != 0.0, Str(_) => true })),
+            Ty::Float { bits: 32 } => Float(f64::from(match cv { Int(v) => v as f32, Float(v) => v as f32, Str(_) => 0.0 })),
+            Ty::Float { .. } => Float(match cv { Int(v) => v as f64, Float(v) => v, Str(_) => 0.0 }),
             Ty::Int { bits, signed } => {
                 // Runtime float casts saturate to 64 bits before narrowing.
-                let v = match cv { Int(v) => v, Float(f) if signed => f as i64 as i128, Float(f) => f as u64 as i128 };
+                let v = match cv { Int(v) => v, Float(f) if signed => f as i64 as i128, Float(f) => f as u64 as i128, Str(_) => 0 };
                 let shift = 128 - bits;
                 Int(if signed { v << shift >> shift } else { v & ((1i128 << bits) - 1) })
             }
@@ -235,6 +238,7 @@ impl Checker<'_> {
             Expr::Float(f) => Some((ConstVal::Float(*f), self.types.f64_, None)),
             Expr::Bool(b) => Some((ConstVal::Int(i128::from(*b)), self.types.bool_, None)),
             Expr::Char(c) => Some((ConstVal::Int(*c as i128), self.types.u8_, None)),
+            Expr::Str(b) => Some((ConstVal::Str(self.intern_const_str(b)), self.types.str_, None)),
             Expr::Ident(n) => {
                 let (tmi, ct, raw) = self.lookup_const_mod(mi, n, span, report).ok()??;
                 let ex = self.const_untyped[tmi].get(n).copied();
@@ -259,9 +263,14 @@ impl Checker<'_> {
                 None
             }
             Expr::Cast { ty, inner } => {
-                let (cv, _, _) = self.eval_const(arena, mi, *inner, report)?;
+                let (cv, it, _) = self.eval_const(arena, mi, *inner, report)?;
                 let tt = self.resolve_type_impl(mi, ty, span, None, report);
                 if tt == self.types.error { return None; }
+                if matches!(cv, ConstVal::Str(_)) || tt == self.types.str_ {
+                    if it == self.types.str_ && tt == self.types.str_ { return Some((cv, tt, None)); }
+                    if report { self.diags.error("E116", span, "cannot cast to or from 'str' in constant expression"); }
+                    return None;
+                }
                 if self.const_disallowed_ty(tt) {
                     if report { self.diags.error("E116", span, "cannot cast to non-scalar type in constant expression"); }
                     return None;
@@ -290,6 +299,12 @@ impl Checker<'_> {
                 let hint = if op.is_cmp() { None } else { float };
                 let left @ (lv, lt, le) = self.eval_const_as(arena, mi, *lhs, report, hint)?;
                 let right @ (rv, rt, re) = self.eval_const_as(arena, mi, *rhs, report, hint)?;
+                if matches!(lv, ConstVal::Str(_)) || matches!(rv, ConstVal::Str(_)) {
+                    if let (ConstVal::Str(a), ConstVal::Str(b)) = (lv, rv) && matches!(op, BinOp::Eq | BinOp::Ne) {
+                        return Some((ConstVal::Int(i128::from((a == b) == (*op == BinOp::Eq))), self.types.bool_, None));
+                    }
+                    return None;
+                }
                 if self.types.is_float(lt) || self.types.is_float(rt) || (hint.is_some() && le.is_some() && re.is_some()) {
                     return self.fold_float(arena, (*lhs, left), (*rhs, right), *op, hint, report);
                 }
@@ -331,9 +346,14 @@ impl Checker<'_> {
     }
 
     fn eval_const_field(&mut self, arena: &Arena, mi: usize, base: ExprId, name: &str, span: Span, report: bool) -> Option<EvalRes> {
-        if (name == "size" || name == "align") && let Some(ty) = self.eval_const_type(arena, mi, base, report) {
-            let l = self.types.layout(ty);
-            return Some((ConstVal::Int((if name == "size" { l.size } else { l.align }) as i128), self.types.u64_, None));
+        if super::reflect::is_any_type_prop(name)
+            && let Some(ty) = self.eval_const_type(arena, mi, base, report)
+            && let Some((rty, cv)) = self.eval_type_prop(ty, name, false)
+        {
+            return Some((cv, rty, None));
+        }
+        if name == "len" && let Some((ConstVal::Str(idx), _, _)) = self.eval_const_as(arena, mi, base, false, None) {
+            return Some((ConstVal::Int(self.const_strs[idx as usize].len() as i128), self.types.u64_, None));
         }
         match arena.get_expr(base).0 {
             Expr::Ident(bn) => {
@@ -389,6 +409,7 @@ impl Checker<'_> {
             Ty::Float { bits } if exact.is_some_and(|e| e.fits_float(bits == 32)) => {}
             Ty::Float { .. } if !matches!(cv, ConstVal::Float(_)) => { self.diags.error("E116", span, mis(self)); return false; }
             Ty::Bool if inf_ty != self.types.bool_ => { self.diags.error("E116", span, mis(self)); return false; }
+            Ty::Str if inf_ty != self.types.str_ => { self.diags.error("E116", span, mis(self)); return false; }
             Ty::Enum(_) if inf_ty != cty => { self.diags.error("E116", span, mis(self)); return false; }
             _ => {}
         }

@@ -9,7 +9,7 @@ impl Checker<'_> {
         for (i, a) in call.args.iter().enumerate() {
             let exp = want.get(i).copied();
             let at = self.check_expr(call.arena, ctx, a.value, exp);
-            if let Some(et) = exp { self.check_compat_expr(ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+            if let Some(et) = exp { self.check_compat_expr(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
         }
     }
 
@@ -72,7 +72,7 @@ impl Checker<'_> {
                     let sp = call.arena.get_expr(a.value).1;
                     if k == 0 && ctx.report && t != u && !self.types.can_widen(t, fty) {
                         self.diags.error("E116", sp, format!("thread_spawn expects 'fn(uint)' or 'uint', got '{}'", self.types.display(t)));
-                    } else if k == 1 { self.check_compat_expr(ctx, a.value, t, u, sp); }
+                    } else if k == 1 { self.check_compat_expr(call.arena, ctx, a.value, t, u, sp); }
                 }
                 return u;
             }

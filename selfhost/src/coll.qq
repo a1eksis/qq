@@ -251,7 +251,7 @@ _is_const_resolved(fc *chk.FnCtx, id uint) bool uses alloc mem io:
  ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
  if k == EK_INT || k == EK_FLOAT || k == EK_BOOL || k == EK_CHAR || k == EK_STR || k == EK_NONE: return true
  if k == EK_DOTIDENT || k == EK_IDENT || k == EK_FIELD:
-  if ei.rk == RK_CONST: return true
+  if ei.rk == RK_CONST || ei.rk == RK_CONST_STR || (ei.rk == RK_SLICE_LEN && ei.r1 != NO): return true
   if ei.rk == RK_ENUM_VAL: return sm.evars[sm.enums[ei.r1].v_s + ei.r2].f_n == 0
   return false
  if k == EK_UNARY || k == EK_CAST: return _is_const_resolved(fc, ex.b)
@@ -301,15 +301,54 @@ validate_fn_defaults(sm *Sema, fid uint) uses alloc mem io:
    _=ccall.check_iface_box(&dfc, fp.def_e, dt, fp.ty, de.file, de.line, de.col)
   dfc.close()
 
+arg_label(sm *Sema, ci ExprInfo, name str) str uses alloc mem:
+ if ci.rk == RK_FN || ci.rk == RK_METHOD: return safety_util.fn_disp(sm, sm.fns[ci.r1])
+ if ci.rk == RK_ENUM_VAL || ci.rk == RK_IFACE_CALL:
+  owner = if ci.rk == RK_ENUM_VAL: sm.enums[ci.r1].name else: sm.ifaces[ci.r1].name
+  return join3(&sm.ctx.sp, owner, ".", name)
+ name
+
+arg_count(ctx *Ctx, ex Expr, label str, want uint, minimum bool = false) uses alloc mem io:
+ prefix = if minimum: "at least " else: ""
+ msg = f"'{label}' expects {prefix}{want} argument(s), got {ex.ival}"
+ err_code(ctx, "E111", ex.file, ex.line, ex.col, ctx.sp.take(&msg))
+
+arg_error(sm *Sema, ex Expr, label str, i, pi uint) uses alloc mem io:
+ ca = sm.ctx.cargs[ex.d + i]; at = sm.ctx.exprs[ca.val]
+ if ca.has_name:
+  why = if pi == NO: "unknown" else: "duplicate"
+  msg = f"{why} named argument '{ca.name}' in call to '{label}'"
+  err_code(sm.ctx, "E121", ex.file, at.line, at.col, sm.ctx.sp.take(&msg))
+ else:
+  pos = i + 1
+  msg = f"argument {pos} already provided in call to '{label}'"
+  err_code(sm.ctx, "E121", ex.file, at.line, at.col, sm.ctx.sp.take(&msg))
+
+_missing_args(sm *Sema, ex Expr, fid, ps, n, o uint) uses alloc mem io:
+ label = safety_util.fn_disp(sm, sm.fns[fid])
+ // A long positional call can also have an order table.
+ if o != 0:
+  for i..ex.ival:
+   if !sm.ctx.cargs[ex.d + i].has_name: continue
+   for pi..n:
+    fp = sm.fparams[ps + pi]
+    if sm.tids[o + pi] != NO || fp.has_def: continue
+    msg = f"missing required argument '{fp.name}' in call to '{label}'"
+    err_code(sm.ctx, "E111", ex.file, ex.line, ex.col, sm.ctx.sp.take(&msg))
+   return
+ required = 0
+ for pi..n: if !sm.fparams[ps + pi].has_def: required++
+ arg_count(sm.ctx, ex, label, required, required < n)
+
 materialize_defaults(fc *chk.FnCtx, id uint, ex Expr, fid, ps, n uint, os *uint, bad_arg bool) uses alloc mem io:
- sm = fc.sm; o = *os; miss = false
+ if !fc.report: return
+ sm = fc.sm; o = *os
  for pi..n:
   filled = if o != 0: sm.tids[o + pi] != NO else: pi < ex.ival
-  if !filled && !sm.fparams[ps + pi].has_def { miss = true; break }
- if miss:
-  if fc.report: err_code(sm.ctx, "E111", ex.file, ex.line, ex.col, join3(&sm.ctx.sp, "wrong argument count calling '", sm.fns[fid].name, "'"))
-  return
- if bad_arg || !fc.report: return
+  if !filled && !sm.fparams[ps + pi].has_def:
+   _missing_args(sm, ex, fid, ps, n, o)
+   return
+ if bad_arg: return
  if o == 0 && n > 64:
   o = sm.tids.len; sm.tids.reserve(2 * n)
   for j..n: sm.tids.push(if j < ex.ival: j else: NO)

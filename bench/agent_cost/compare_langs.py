@@ -327,7 +327,8 @@ def fmt_num(v, decimals=0):
 def render_markdown(report):
     m = report["meta"]
     lines = []
-    lines.append("# Multi-Language Agent & Systems Benchmark Results (`qq v0.7.3`)")
+    ver = m["qq"].split()[-1] if m.get("qq") else "unknown"
+    lines.append(f"# Multi-Language Agent & Systems Benchmark Results (`qq v{ver}`)")
     lines.append("")
     lines.append(
         f"Measured on `{m['platform']}` with `{m['qq']}`, `{m['clang']}`, `{m['rustc']}`, `{m['go']}`, `{m['python3']}`, and `{m['tokenizer']}` (`compile_runs={m['compile_runs']}`, `exec_runs={m['exec_runs']}`, `warmup={m['warmup']}`). Every `qq` task passes `qq d` (differential compiled vs interpreter test) and `qq safety --json` (`ok: true`, `root_unsafe_blocks: 0`, `root_uses_mem: 0`, `ownership_errors: 0`, `possible_leaks: 0`), and every language emits byte-identical stdout per task."

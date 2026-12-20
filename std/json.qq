@@ -25,9 +25,11 @@ _eq_bytes(a const *byte,ao uint,b const *byte,n uint) bool:
 
 _hex4(s str,i uint) ?uint:
  if i>s.len||s.len-i<4: return none
+ sub=s[i..i+4]
+ if sub.len<4: return none
  v=0
  for k..4:
-  c=s[i+k]
+  c=sub[k]
   d=match c { '0'..='9': (c-'0') as uint 'a'..='f': (c-'a'+10) as uint 'A'..='F': (c-'A'+10) as uint _: return none }
   v=(v<<4)|d
  v
@@ -55,7 +57,10 @@ _ws_slow(ptr const *byte,n uint,p0 uint) uint:
  p
 
 Parser.skip_ws():
- p=pos; n=src.len; trust { ptr=src.ptr as const *byte; if p<n&&ptr[p]<=0x20: pos=_ws_slow(ptr,n,p) }
+ p=pos; n=src.len
+ if p<n&&src[p]<=0x20:
+  while p<n&&src[p] in ' ','\n','\r','\t': p++
+  pos=p
 
 /// Parses `\uXXXX` (including UTF-16 surrogate pair) starting right after `\u`.
 Parser._parse_u_esc() ?uint:
@@ -210,6 +215,7 @@ Parser.parse_str(out *str.Buf) bool uses alloc:
    if c=='"' { pos=p+1; return true }
    pr=Parser{=src pos=p+1}
    en=pr._parse_esc(tmp.ptr) else break
+   if en>4: break
    out.reserve(en); for k..en { out.ptr[out.len+k]=tmp[k] }; out.len+=en
    p=pr.pos; run=p; has_hi=false
  pos=saved; out.truncate(out_saved); false
@@ -272,7 +278,8 @@ _str_eq_slow(src str,p0 uint,start uint,key str) uint:
    if eq { if rlen>key.len-ki||src[run..p]!=key[ki..ki+rlen]: eq=false else: ki+=rlen }
    pr=Parser{=src pos=p+1}
    en=pr._parse_esc(tmp.ptr) else return 0
-   if eq { if en>key.len-ki: eq=false else { for k..en { if tmp[k]!=key[ki+k] { eq=false; break } }; if eq: ki+=en } }
+   if en>4: return 0
+   if eq { if en>key.len-ki: eq=false else { sub=key[ki..ki+en]; if sub.len<en { eq=false } else { for k..en { if tmp[k]!=sub[k] { eq=false; break } }; if eq: ki+=en } } }
    p=pr.pos; run=p; has_hi=false
   else: p++
  0
@@ -315,23 +322,23 @@ obj_get(json str,key str) ?str:
    if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
    if p>=n: return none
    c=ptr[p]
-   if c==',' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p>=n||ptr[p]!='"': return none }
-   elif c=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p!=n: return none }
+   if c==',' { p++; if matched { if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p>=n||ptr[p]!='"' { return none }; return json[vstart..ve] } }
+   elif c=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p!=n { return none }; return if matched: json[vstart..ve] else: none }
    else: return none
-   if matched: return json[vstart..ve]
-   if c=='}': return none
  none
 
 /// Appends `s` to `b` as a strictly escaped RFC 8259 JSON string (including quotes).
 push_str(b *str.Buf,s str) uses alloc:
- hex="0123456789abcdef"; n=s.len; b.reserve(if n<=0x7fff_ffff_ffff_fffd: n+2 else: 2)
+ n=s.len; b.reserve(if n<=0x7fff_ffff_ffff_fffd: n+2 else: 2)
  trust:
-  sp=s.ptr as const *byte; hp=hex.ptr as const *byte; bp=b.ptr; o=b.len; cap=b.cap
+  sp=s.ptr as const *byte; bp=b.ptr; o=b.len; cap=b.cap
+  m5c=0x5c5c_5c5c_5c5c_5c5c; m20=0x2020_2020_2020_2020; m01=_SWAR_ONES
   bp[o]='"'; o++; i=0; run=0
   while i<n:
    while n-i>=8:
-    w=_u64_le(sp,i); q=w^0x2222_2222_2222_2222; bs=w^0x5c5c_5c5c_5c5c_5c5c
-    m=(((w-0x2020_2020_2020_2020)&(~w))|((q-_SWAR_ONES)&(~q))|((bs-_SWAR_ONES)&(~bs)))&_SWAR_HIGH
+    w=_u64_le(sp,i); q=w^0x2222_2222_2222_2222
+    m=((w-m20)&(~w))|((q-m01)&(~q))
+    q=w^m5c; m=(m|((q-m01)&(~q)))&_SWAR_HIGH
     if m!=0 { i+=ctz(m)>>3; break }
     i+=8
    if i>=n: break
@@ -341,7 +348,8 @@ push_str(b *str.Buf,s str) uses alloc:
     if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }
     ec byte=match c { '"': '"', '\\': '\\', 0x08: 'b', 0x0c: 'f', 0x0a: 'n', 0x0d: 'r', 0x09: 't', _: 0 }
     bp[o]='\\'
-    if ec!=0 { bp[o+1]=ec; o+=2 } else { bp[o+1]='u'; bp[o+2]='0'; bp[o+3]='0'; bp[o+4]=hp[c>>4]; bp[o+5]=hp[c&15]; o+=6 }
+    if ec!=0 { bp[o+1]=ec; o+=2 }
+    else { hp="0123456789abcdef".ptr; bp[o+1]='u'; bp[o+2]='0'; bp[o+3]='0'; bp[o+4]=hp[c>>4]; bp[o+5]=hp[c&15]; o+=6 }
     run=i+1
    i++
   rl=n-run; if rl+1>cap-o { b.len=o; b.reserve(rl+1); bp=b.ptr }
@@ -403,18 +411,14 @@ test "json valid docs, escapes, surrogates, and obj_get":
  assert(validate("0")&&validate("-0")&&validate("42")&&validate("-3.14e+10")&&validate("1E-5"))
  assert(validate("  [ 1, \"a\\nb\\u0041\\/\\b\\f\\r\\t\", {\"k\":[],\"e\":{}} ] \r\n\t"))
  assert(validate("\"\\uD83D\\uDE00\"")) // surrogate pair 😀
- p=parser("  \"hi\\n\\uD83D\\uDE00\\u00e9\" ")
- b=str.buf_new()
- assert(p.parse_str(&b))
- want byte[9] = ['h','i',0x0a,0xf0,0x9f,0x98,0x80,0xc3,0xa9]
- assert(b.as_str()==want[..] as str)
+ p=parser("  \"hi\\n\\uD83D\\uDE00\\u00e9\" "); b=str.buf_new(); assert(p.parse_str(&b))
+ want byte[9] = ['h','i',0x0a,0xf0,0x9f,0x98,0x80,0xc3,0xa9]; assert(b.as_str()==want[..] as str)
  p8=parser("0 1234567800000000,"); assert((p8.parse_u64() ?? 1)==0&&(p8.parse_u64() ?? 0)==1234567800000000&&p8.pos==18)
  p2=parser(" 18446744073709551615 -9223372036854775808 true false null \"raw\"")
  assert((p2.parse_u64() ?? 0)==0xffff_ffff_ffff_ffff&&(p2.parse_i64() ?? 0)==(_I64_MIN_MAG as int)&&(p2.parse_bool() ?? false)&&!(p2.parse_bool() ?? true)&&p2.parse_null()&&(p2.parse_raw_str() ?? "")=="raw")
  doc="{\"id\": 99, \"name\": \"qq\", \"nested\": [1, {\"x\":2}], \"a\\nb\": true}"
  assert((obj_get(doc,"id") ?? "")=="99"&&(obj_get(doc,"name") ?? "")=="\"qq\""&&(obj_get(doc,"nested") ?? "")=="[1, {\"x\":2}]"&&(obj_get(doc,"a\nb") ?? "")=="true")
  if _=obj_get(doc,"missing"): assert(false)
- /// arr_len, arr_get, parse_f64, push_kv_*, pretty.
  assert((arr_len("[]") ?? 9)==0&&(arr_len(" [1, \"a\", {\"x\":2}] ") ?? 9)==3)
  if _=arr_len("[1,]") { assert(false) }; if _=arr_len("[1,2] x") { assert(false) }; if _=arr_len("[] 0") { assert(false) }
  assert((arr_get("[10, [20,30], \"hi\"]",1) ?? "")=="[20,30]"&&(arr_get("[10]",0) ?? "")=="10")
@@ -422,37 +426,34 @@ test "json valid docs, escapes, surrogates, and obj_get":
  pf2=parser("  -3.25e2 0.5 0 -0 1e-3")
  assert((pf2.parse_f64() ?? 0.0)==-325.0&&(pf2.parse_f64() ?? 0.0)==0.5&&(pf2.parse_f64() ?? 1.0)==0.0&&(pf2.parse_f64() ?? 1.0)==0.0)
  v3=pf2.parse_f64() ?? 0.0; assert(v3>0.000999&&v3<0.001001)
- pfo=parser("1e999"); if _=pfo.parse_f64(): assert(false)
- assert(pfo.pos==0)
- kb=str.buf_new()
- kb.push_byte('{'); push_kv_str(&kb,true,"a","x\"y"); push_kv_u64(&kb,false,"u",7); push_kv_i64(&kb,false,"i",-3); push_kv_bool(&kb,false,"b",true); kb.push_byte('}')
+ pfo=parser("1e999"); if _=pfo.parse_f64() { assert(false) }; assert(pfo.pos==0)
+ pfo2=parser("-1e999"); if _=pfo2.parse_f64() { assert(false) }; assert(pfo2.pos==0)
+ pfu=parser("1e-999999 0e999999"); assert((pfu.parse_f64() ?? 1.0)==0.0&&(pfu.parse_f64() ?? 1.0)==0.0)
+ kb=str.buf_new(); kb.push_byte('{'); push_kv_str(&kb,true,"a","x\"y"); push_kv_u64(&kb,false,"u",7); push_kv_i64(&kb,false,"i",-3); push_kv_bool(&kb,false,"b",true); kb.push_byte('}')
  assert(kb.as_str()=="{\"a\":\"x\\\"y\",\"u\":7,\"i\":-3,\"b\":true}"&&validate(kb.as_str()))
  pr=pretty("{\"a\":[1,{\"b\":true}],\"e\":{}}",2) !_: trap()
  assert(pr.as_str()=="{\n  \"a\": [\n    1,\n    {\n      \"b\": true\n    }\n  ],\n  \"e\": {}\n}"&&validate(pr.as_str()))
  pbad=false; bp=pretty("{bad}",2) !badjson { pbad=true; str.buf_new() }; assert(pbad)
- // push_str strict escaping (control chars < 0x20, UTF-8 multibyte, SWAR alignment 0..16) + roundtrip.
- eb=str.buf_new()
- raw byte[5] = ['a','"',0x00,0x1f,'\n']
- push_str(&eb,raw[..] as str)
+ eb=str.buf_new(); raw byte[5] = ['a','"',0x00,0x1f,'\n']; push_str(&eb,raw[..] as str)
  assert(eb.as_str()=="\"a\\\"\\u0000\\u001f\\n\""&&validate(eb.as_str()))
  u8b=str.buf_new(); u8d=str.buf_new()
  for k..16:
-  u8b.clear(); u8d.clear(); inp=str.repeat("x",k)
-  inp.push("é😀\"\\\x01\x1f")
+  u8b.clear(); u8d.clear(); inp=str.repeat("x",k); inp.push("é😀\"\\\x01\x1f")
   push_str(&u8b,inp.as_str()); assert(validate(u8b.as_str()))
   up=parser(u8b.as_str()); assert(up.parse_str(&u8d)&&u8d.as_str()==inp.as_str())
  assert((obj_get("{\"\":1,\"a\\u0000b\":2}","") ?? "")=="1"&&(obj_get("{\"\":1,\"a\\u0000b\":2}","a\x00b") ?? "")=="2")
 
 test "json adversarial RFC 8259 rejections":
- assert(!validate("")&&!validate("   ")&&!validate("\x0c1")&&!validate("01")&&!validate("-01")&&!validate("1.")&&!validate(".1"))
- assert(!validate("+1")&&!validate("-")&&!validate("1e")&&!validate("1e+")&&!validate("[1,]")&&!validate("{\"a\":1,}")&&!validate("{'a':1}"))
- assert(!validate("\"a\nb\"")&&!validate("\"a\tb\"")&&!validate("\"\\x41\"")&&!validate("\"\\uD800\"")&&!validate("\"\\uDFFF\"")&&!validate("\"\\uD800\\u0041\""))
- assert(!validate("\"unterminated")&&!validate("[1,2")&&!validate("{\"a\":1")&&!validate("true false")&&!validate("tru")&&!validate("nul")&&!validate("NaN"))
- assert(!validate("\"\xc0\xaf\"")&&!validate("\"\xed\xa0\x80\"")&&!validate("\"\x80\"")&&!validate("\"\xf4\x90\x80\x80\""))
+ for bad in ["","   ","\x0c1","01","-01","00","1.",".1","+1","-","1e","1e+","[1,]","[,]","{\"a\":1,}","{,}","{'a':1}","\"a\nb\"","\"a\tb\"","\"\\x41\"","\"\\uD800\"","\"\\uDFFF\"","\"\\uD800\\u0041\"","\"\\uDBFF\"","\"\\uDC00\"","\"\\uD800\\uD800\"","\"\\uDFFF\\uD800\"","\"\\u123\"","\"\\u123g\"","\"\\uD800\\uDC\"","\"unterminated","[1,2","{\"a\":1","true false","tru","nul","NaN","{}\x00","\"\xc0\xaf\"","\"\xed\xa0\x80\"","\"\x80\"","\"\xf4\x90\x80\x80\""]:
+  assert(!validate(bad))
+ ctrl byte[4] = ['"','a',0,'"']
+ for cb..32 { ctrl[2]=cb as byte; assert(!validate(ctrl[..] as str)) }
  keep=str.buf_new(); keep.push("ok")
  pu=parser("\"\xc3\\u0041\""); assert(!pu.parse_str(&keep)&&pu.pos==0&&keep.as_str()=="ok")
  pu2=parser("\"\\uD800\""); assert(!pu2.parse_str(&keep)&&pu2.pos==0&&keep.as_str()=="ok")
  okd=str.buf_new(); for _..128 { okd.push_byte('[') }; for _..128 { okd.push_byte(']') }; assert(validate(okd.as_str()))
+ oko=str.buf_new(); for _..128 { oko.push("{\"a\":") }; oko.push("1"); for _..128 { oko.push_byte('}') }; assert(validate(oko.as_str()))
+ bado=str.buf_new(); for _..129 { bado.push("{\"a\":") }; bado.push("1"); for _..129 { bado.push_byte('}') }; assert(!validate(bado.as_str()))
  mix=str.buf_new(); for _..64 { mix.push("[{\"k\":") }; mix.push("1"); for _..64 { mix.push("}]") }; assert(validate(mix.as_str()))
  d129=str.buf_new(); for _..129 { d129.push_byte('[') }; for _..129 { d129.push_byte(']') }
  assert(!validate(d129.as_str())); if _=arr_len(d129.as_str()) { assert(false) }; if _=arr_get(d129.as_str(),0) { assert(false) }
@@ -460,41 +461,33 @@ test "json adversarial RFC 8259 rejections":
  deep=str.buf_new(); for _..200 { deep.push_byte('[') }; for _..200 { deep.push_byte(']') }; assert(!validate(deep.as_str()))
  for text in ["  -","  .1","  01","  0.","  0e","  1.00000000e+","  1e999","  01234567","  12345678E+","  1234567800000000."]:
   p=parser(text); p.pos=1
-  if _=p.parse_u64() { assert(false) }; if _=p.parse_i64() { assert(false) }
-  if _=p.parse_f64(): assert(false)
-  assert(p.pos==1)
- pc=parser("0.123_4567")
- assert((pc.parse_f64() ?? 0.0)==0.123&&pc.pos==5)
+  if _=p.parse_u64() { assert(false) }; if _=p.parse_i64() { assert(false) }; if _=p.parse_f64() { assert(false) }; assert(p.pos==1)
+ pc=parser("0.123_4567"); assert((pc.parse_f64() ?? 0.0)==0.123&&pc.pos==5)
  pf=parser("1.5"); if _=pf.parse_u64() { assert(false) }; assert(pf.pos==0)
  po=parser("18446744073709551616"); pi=parser("9223372036854775808"); pmin=parser("-9223372036854775809")
  if _=po.parse_u64() { assert(false) }; if _=pi.parse_i64() { assert(false) }; if _=pmin.parse_i64() { assert(false) }; assert(pmin.pos==0)
- psp=parser("- 1"); pnz=parser("-01"); pz=parser("-0")
- if _=psp.parse_i64() { assert(false) }; if _=pnz.parse_i64() { assert(false) }; if _=pnz.parse_f64() { assert(false) }
+ psp=parser("- 1"); pnz=parser("-01"); pz=parser("-0"); pzu=parser("-0")
+ if _=psp.parse_i64() { assert(false) }; if _=pnz.parse_i64() { assert(false) }; if _=pnz.parse_f64() { assert(false) }; if _=pzu.parse_u64() { assert(false) }
  assert(psp.pos==0&&pnz.pos==0&&(pz.parse_i64() ?? 1)==0)
- pb=parser("a"); pb.pos=10; pb.skip_ws()
+ pb=parser("a"); pb.pos=10; pb.skip_ws(); sb=str.buf_new()
  if _=pb.parse_bool() { assert(false) }; if _=pb.parse_u64() { assert(false) }; if _=pb.parse_i64() { assert(false) }
  if _=pb.parse_f64() { assert(false) }; if _=pb.parse_raw_str() { assert(false) }
- // obj_get & arr_get reject malformed delimiters, trailing commas, truncation, and trailing junk.
- if _=obj_get("{\"a\":1 2,\"b\":3}","a") { assert(false) }; if _=obj_get("{\"a\":1 2,\"b\":3}","b") { assert(false) }
- if _=obj_get("{\"a\":1","a") { assert(false) }; if _=obj_get("{\"a\":1,}","a") { assert(false) }; if _=obj_get("{\"a\":1} x","a") { assert(false) }
- if _=arr_get("[1 2,3]",0) { assert(false) }; if _=arr_get("[1",0) { assert(false) }; if _=arr_get("[1,]",0) { assert(false) }; if _=arr_get("[1] x",0) { assert(false) }
- sb=str.buf_new()
  assert(!pb.parse_null()&&!pb.skip_val()&&!pb.parse_str(&sb)&&pb.pos==10)
+ for bo in ["{\"a\":1 2,\"b\":3}","{\"a\":1","{\"a\":1,}","{\"a\":1} x"]:
+  if _=obj_get(bo,"a") { assert(false) }; if _=obj_get(bo,"b") { assert(false) }
+ for ba in ["[1 2,3]","[1","[1,]","[1] x"]:
+  if _=arr_get(ba,0): assert(false)
+
+_u2f(u uint) f64 { v=0.0; trust { memcpy(&v,&u,8) }; v }
 
 test "json shortest finite floats and nonfinite rollback":
- raw=[0x0000000000000000, 0x8000000000000000, 0x3f847ae147ae147b, 0x408f400000000000, 0x44b52d02c7e14af6, 0x400921fb54442d18, 0x4310000000000001, 0x4310000000000003, 0x0000000000000001, 0x0010000000000000, 0x7fefffffffffffff]
+ raw=[0x0,0x8000000000000000,0x3f847ae147ae147b,0x408f400000000000,0x44b52d02c7e14af6,0x400921fb54442d18,0x4310000000000001,0x4310000000000003,0x1,0x10000000000000,0x7fefffffffffffff]
  text=["0", "-0", "0.01", "1e3", "1e23", "3.141592653589793", "1125899906842624.2", "1125899906842624.8", "5e-324", "22250738585072014e-324", "17976931348623157e292"]
  b=str.buf_new()
  for i,u in raw:
-  b.clear()
-  v=0.0; trust { memcpy(&v,&u,8) }
-  assert(push_f64(&b,v)&&b.as_str()==text[i])
-  p=parser(b.as_str())
-  got=p.parse_f64() else { assert(false); return }
-  bits=0; trust { memcpy(&bits,&got,8) }
-  assert(bits==u&&p.pos==b.len)
+  b.clear(); assert(push_f64(&b,_u2f(u))&&b.as_str()==text[i])
+  p=parser(b.as_str()); got=p.parse_f64() else { assert(false); return }
+  bits=0; trust { memcpy(&bits,&got,8) }; assert(bits==u&&p.pos==b.len)
  b.clear(); b.push("[")
- for u in [0x7ff0000000000000,0xfff0000000000000,0x7ff8000000000000]:
-  v=0.0; trust { memcpy(&v,&u,8) }
-  assert(!push_f64(&b,v)&&b.as_str()=="[")
+ for u in [0x7ff0000000000000,0xfff0000000000000,0x7ff8000000000000]: assert(!push_f64(&b,_u2f(u))&&b.as_str()=="[")
  assert(push_f64(&b,-1.25)&&b.as_str()=="[-1.25")

@@ -113,9 +113,10 @@ impl Parser<'_> {
     pub(super) fn peek(&self, off: usize) -> &Token { self.tokens.get(self.pos.saturating_add(off)).unwrap_or(&EOF_TOKEN) }
     pub(super) fn at(&self, k: &TokKind) -> bool { if self.pending_eq() { *k == TokKind::Eq } else { &self.cur().kind == k } }
     pub(super) fn at_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_)) }
-    pub(super) fn at_member_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_) | TokKind::With) }
+    pub(super) fn at_member_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_) | TokKind::With | TokKind::Type) }
     pub(super) fn expect_member_ident(&mut self, what: &str) -> (String, Span) {
         if self.at(&TokKind::With) { let sp = self.bump().span; return ("with".into(), sp); }
+        if self.at(&TokKind::Type) { let sp = self.bump().span; return ("type".into(), sp); }
         self.expect_ident(what)
     }
 
@@ -356,7 +357,7 @@ impl Parser<'_> {
                 is_scalar_type_name(s)
                     || is_upper_ident(s)
                     || p1.kind == TokKind::LBrack
-                    || (p1.kind == TokKind::Dot && matches!(&p2.kind, TokKind::Ident(t) if is_upper_ident(t)))
+                    || (p1.kind == TokKind::Dot && (p2.kind == TokKind::Type || matches!(&p2.kind, TokKind::Ident(t) if is_upper_ident(t))))
             }
             _ => false,
         }
@@ -399,7 +400,7 @@ impl Parser<'_> {
         }
         let (first, _) = self.expect_ident("type name");
         let (module, name) = if !self.pending_gt && !self.pending_eq() && self.eat(&TokKind::Dot) {
-            (Some(first), self.expect_ident("qualified type name").0)
+            (Some(first), self.expect_member_ident("qualified type name").0)
         } else {
             (None, first)
         };

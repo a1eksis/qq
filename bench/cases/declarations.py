@@ -2,6 +2,21 @@ from . import Case, ALL_RT_INTERP_PROFILES
 
 CASES = [
     Case(
+        "grouped_slice_parameters", "cap", "run", "pass",
+        """struct b: n uint
+legacy(cb fn(fn() b []uint), x []uint) uint: x.len
+one(v []uint) uint: v.len
+pair(x,y []uint,n uint=1) uint: x.len+y.len+n
+generic<T>(x,y []T) uint: x.len+y.len
+main():
+ left uint[2]
+ right uint[3]
+ assert(pair(left[..],right[..])==6)
+ assert(generic<uint>(left[..],right[..])==5)
+ assert(one(left[..])==2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "m10_safe_deref_ok", "cap", "check", "pass",
         """inc(p *int):
  *p += 1
@@ -156,6 +171,20 @@ main() uses alloc panic:
         "f(a uint) uint:\n x = a" + ".b" * 300 + "\n x\n",
         selfhost_strict=True,
     ),
+    *[
+        Case(f"depth_{name}_{n}", "cap", "check", "pass" if n == limit else "err:E020",
+             head + left * n + term + right * n + "\n", selfhost_strict=True)
+        for name, limit, head, left, term, right in (
+            ("paren", 169, "f(x uint) uint: ", "(", "x", ")"),
+            ("unary", 507, "f(x uint) uint: ", "~", "x", ""),
+            ("sum", 256, "f(x uint) uint: ", "", "x", "+1"),
+            ("mixed", 126, "f(x uint) uint: ", "1+(", "x", ")"),
+            ("loop", 253, "f():\n ", "while false { ", "_=1", " }"),
+        )
+        for n in (limit, limit + 1)
+    ],
+    Case("depth_flat_comparison", "cap", "check", "pass",
+         "f(x uint) bool: x" + "<=1" * 257 + "\n", selfhost_strict=True),
     Case(
         "w82_struct_shorthand_expr_err", "cap", "check", "err:E018",
         "struct Pt: x uint\nf(x uint) Pt: Pt{=x+1}\n",
@@ -176,7 +205,9 @@ f(d Join) uses mem:
  _=V.pair(a=1 a=2)
  _=ext(a=1 c=2)
 """,
-        min_count=5, must_contain=("unknown named argument", "duplicate named argument", "already provided"),
+        min_count=5, must_contain=("unknown named argument 'c' in call to 'Join.combine'",
+                                   "duplicate named argument 'a' in call to 'V.pair'",
+                                   "argument 2 already provided in call to 'pair'"),
         selfhost_strict=True,
     ),
     Case(
@@ -202,6 +233,13 @@ main():
  _ = f()
 """,
         min_count=2, selfhost_strict=True,
+    ),
+    Case(
+        "named_required_all", "cap", "check", "err:E111",
+        "f(a,b,c uint,d=1) uint: a+b+c+d\nmain(): _=f(c=1)\n",
+        min_count=2, must_contain=("missing required argument 'a' in call to 'f'",
+                                   "missing required argument 'b' in call to 'f'"),
+        selfhost_strict=True,
     ),
     Case(
         "w91_default_param_named_e121", "cap", "check", "err:E121",

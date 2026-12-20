@@ -74,7 +74,7 @@ _rw_ss(w *RW, s, n, d uint) uses alloc:
   elif k == SK_MATCH { _rw_e(w, st.a, d + 1); for j..st.c { ar = w.ctx.arms[st.b + j]; _rw_pat(w, ar.p_s, ar.p_n, ar.line, ar.col); _rw_ss(w, ar.b_s, ar.b_n, d + 1) } }
   elif k == SK_DEFER || k == SK_TRUST: _rw_ss(w, st.a, st.b, d + 1)
 
-_match_field(w *RW, ex Expr) bool:
+_match_field(w const *RW, ex const *Expr) bool:
  if ex.s != w.q_name: return false
  if w.q_qual.len == 0: return true
  has_bi = ex.a < w.ctx.exprs.len && w.ctx.exprs[ex.a].kind == EK_IDENT
@@ -88,14 +88,20 @@ _match_field(w *RW, ex Expr) bool:
 
 _rw_e(w *RW, id, d uint) uses alloc:
  if id == NO || id >= w.ctx.exprs.len || d > 256: return
- ex = w.ctx.exprs[id]; k = ex.kind
+ // Inspect leaves in place. The recursive walk below can mutate w.
+ k = w.ctx.exprs[id].kind
  if k<=EK_NONE: return
- if k == EK_IDENT:
-  if w.mode == 0 && ex.s == w.q_name:
-   if w.q_qual.len == 0 || (w.q_is_type && w.cur_recv == w.q_qual && (w.q_mod.len == 0 || w.cur_mod == w.q_mod)) || (!w.q_is_type && w.bare_mod_ok):
-    _add_hit(w, ex.file, ex.line, ex.col)
- elif k == EK_DOTIDENT { if w.mode == 0 && ex.s == w.q_name && (w.q_qual.len == 0 || w.q_is_type): _add_hit(w, ex.file, ex.line, ex.col) }
- elif k == EK_FIELD { if w.mode == 0 && _match_field(w, ex): _add_hit(w, ex.file, ex.line, ex.col); _rw_e(w, ex.a, d + 1) }
+ if k == EK_IDENT || k == EK_DOTIDENT:
+  leaf = &w.ctx.exprs[id]
+  if w.mode != 0 || leaf.s != w.q_name: return
+  if w.q_qual.len > 0:
+   if k == EK_DOTIDENT { if !w.q_is_type: return }
+   elif w.q_is_type { if w.cur_recv != w.q_qual || (w.q_mod.len > 0 && w.cur_mod != w.q_mod): return }
+   elif !w.bare_mod_ok: return
+  _add_hit(w, leaf.file, leaf.line, leaf.col)
+  return
+ ex = w.ctx.exprs[id]
+ if k == EK_FIELD { if w.mode == 0 && _match_field(w, &ex): _add_hit(w, ex.file, ex.line, ex.col); _rw_e(w, ex.a, d + 1) }
  elif k == EK_CALL:
   if w.mode == 1 && ex.a < w.ctx.exprs.len:
    ce = w.ctx.exprs[ex.a]
@@ -143,20 +149,24 @@ _seed_fn(w *RW, m Mod, fd FnDecl) uses alloc:
    if dl.kind == DK_STRUCT && dl.name == fd.recv { for fi..dl.d { fl = w.ctx.fields[dl.c + fi]; _set_loc(w, fl.name, sym.te_head(w.ctx, fl.ty)) }; break }
  for i..fd.par_n { p = w.ctx.params[fd.par_s + i]; _set_loc(w, p.name, sym.te_head(w.ctx, p.ty)) }
 
-_sort_dedup_hits(ctx const *Ctx, v *Vec<RefHit>) uses alloc:
- n=v.len
- if n<=1: return
- // Rank the distinct file paths once, then sort hits by integer coordinates.
- order=vec.with_cap<uint>(ctx.files.len)
- rank=vec.with_cap<uint>(ctx.files.len)
- for _..ctx.files.len: rank.push(NO)
- for h in v:
-  if rank[h.fi]==NO { rank[h.fi]=0; order.push(h.fi) }
- order.sort_by(|a,b| str.cmp(ctx.files[*a].path,ctx.files[*b].path))
- for i..order.len: rank[order[i]]=i
- v.sort_by(|a,b| if a.fi!=b.fi: (rank[a.fi] as int)-(rank[b.fi] as int) elif a.line!=b.line: (a.line as int)-(b.line as int) else: (a.col as int)-(b.col as int))
+_mod_path(ctx const *Ctx, mi uint) str { fi=ctx.mods[mi].file; if fi<ctx.files.len: ctx.files[fi].path else: "" }
+
+_sort_dedup_hits(ctx const *Ctx, v *Vec<RefHit>, order *Vec<uint>) uses alloc:
+ if v.len<=1: return
+ for i in 1..v.len:
+  a=&v[i-1]; b=&v[i]
+  if a.fi!=b.fi { if str.cmp(ctx.files[a.fi].path,ctx.files[b.fi].path)<=0: continue }
+  elif a.line<b.line || (a.line==b.line && a.col<=b.col): continue
+  // On disorder reuse the module list to rank distinct file paths once.
+  order.clear(); rank=vec.with_cap<uint>(ctx.files.len)
+  for _..ctx.files.len: rank.push(NO)
+  for h in v { if rank[h.fi]==NO { rank[h.fi]=0; order.push(h.fi) } }
+  order.sort_by(|a,b| str.cmp(ctx.files[*a].path,ctx.files[*b].path))
+  for j..order.len: rank[order[j]]=j
+  v.sort_by(|a,b| if a.fi!=b.fi: (rank[a.fi] as int)-(rank[b.fi] as int) elif a.line!=b.line: (a.line as int)-(b.line as int) else: (a.col as int)-(b.col as int))
+  break
  w = 1
- for r in 1..n { if v[r].fi != v[w - 1].fi || v[r].line != v[w - 1].line { v[w] = v[r]; w++ } }
+ for r in 1..v.len { if v[r].fi != v[w - 1].fi || v[r].line != v[w - 1].line { v[w] = v[r]; w++ } }
  v.truncate(w)
 
 /// Collects deterministically sorted AST references to `query` without mutating `ctx`.
@@ -168,10 +178,17 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
  if w.q_is_type: for mi..ctx.mods.len: w.mods.set(ctx.mods[mi].name,1)
  // Parser.def_uint creates implicit types, and dotted patterns may include spaces.
  literal=qn!="uint" && !str.contains(qn,".")
+ // Visiting matching modules in path order keeps the resulting hit list nearly sorted.
+ visit=vec.new<uint>()
  for mi..ctx.mods.len:
+  fi=ctx.mods[mi].file
+  src=if literal && fi<ctx.files.len: ctx.files[fi].src else: ""
+  if src.len>0 && !sym.has_name(src,qn): continue
+  visit.push(mi)
+ visit.sort_by(|a,b| str.cmp(_mod_path(ctx,*a), _mod_path(ctx,*b)))
+ for mi in visit:
   m=ctx.mods[mi]
   src=if literal && m.file<ctx.files.len: ctx.files[m.file].src else: ""
-  if src.len>0 && !sym.has_name(src,qn): continue
   w.cur_mod = m.name; w.cur_fi = m.file; w.encl = "top"; _setup_imps(&w, m)
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]; k = dl.kind; w.cur_fi = dl.file; w.cur_recv = ""
@@ -184,18 +201,18 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
     fd = ctx.fndecls[dl.a]; w.cur_fi = fd.file
     w.encl = if fd.recv.len > 0: join3(wsp, fd.recv, ".", fd.name) else: fd.name
     if w.q_is_type: _seed_fn(&w, m, fd)
-    for pi..fd.par_n { p = ctx.params[fd.par_s + pi]; _rw_ty(&w, p.ty, p.line, p.col) }
     _rw_ty(&w, fd.ret, fd.line, fd.col)
+    for pi..fd.par_n { p = ctx.params[fd.par_s + pi]; _rw_ty(&w, p.ty, p.line, p.col) }
     for ri..fd.req_n: _rw_e(&w, ctx.ids[fd.req_s + ri], 0)
     for ei..fd.ens_n: _rw_e(&w, ctx.ids[fd.ens_s + ei], 0)
     _rw_ss(&w, fd.body_s, fd.body_n, 0)
    elif k == DK_STRUCT { w.encl = dl.name; for fi..dl.d { f = ctx.fields[dl.c + fi]; _rw_ty(&w, f.ty, f.line, f.col) } }
    elif k == DK_ENUM { w.encl = dl.name; for vi..dl.d { vr = ctx.variants[dl.c + vi]; for fi..vr.f_n { f = ctx.fields[vr.f_s + fi]; _rw_ty(&w, f.ty, f.line, f.col) } } }
    elif k == DK_CONST || k == DK_GLOBAL { w.encl = dl.name; _rw_ty(&w, dl.ty, dl.line, dl.col); w.locals.clear(); w.lvals.clear(); _rw_e(&w, dl.val, 0) }
-   elif k == DK_EXTERN { w.encl = dl.name; for pi..dl.b { p = ctx.params[dl.a + pi]; _rw_ty(&w, p.ty, p.line, p.col) }; _rw_ty(&w, dl.ty, dl.line, dl.col) }
-   elif k == DK_IFACE { w.encl = dl.name; for ii..dl.b { im = ctx.imethods[dl.a + ii]; for pi..im.par_n { p = ctx.params[im.par_s + pi]; _rw_ty(&w, p.ty, p.line, p.col) }; _rw_ty(&w, im.ret, im.line, im.col) } }
+   elif k == DK_EXTERN { w.encl = dl.name; _rw_ty(&w, dl.ty, dl.line, dl.col); for pi..dl.b { p = ctx.params[dl.a + pi]; _rw_ty(&w, p.ty, p.line, p.col) } }
+   elif k == DK_IFACE { w.encl = dl.name; for ii..dl.b { im = ctx.imethods[dl.a + ii]; _rw_ty(&w, im.ret, im.line, im.col); for pi..im.par_n { p = ctx.params[im.par_s + pi]; _rw_ty(&w, p.ty, p.line, p.col) } } }
    elif k == DK_TEST { w.encl = "test"; w.locals.clear(); w.lvals.clear(); _rw_ss(&w, dl.a, dl.b, 0) }
- _sort_dedup_hits(ctx, hits)
+ _sort_dedup_hits(ctx, hits, &visit)
 
 _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_json bool, sb *Buf) uses alloc:
  fi=NO; li=LineIdx{}

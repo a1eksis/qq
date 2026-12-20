@@ -192,9 +192,10 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
  sa = s0.a; sb = s0.b; sc_ = s0.c; sd = s0.d; se = s0.e; sf = s0.f; sfl = s0.flag; fi = s0.file; ln = s0.line; col = s0.col
  si = &sm.sinfo[sid]
  if k == SK_DECL:
-  vt = si.var_ty; vid = si.var_id; note_local(sc,vid,vt,fe); esc = false; pa = false; rhs_e = false
+  vt = si.var_ty; vid = si.var_id; note_local(sc,vid,vt,fe); esc = false; pa = false; rhs_e = false; view=false
   if sb != NO:
    sbt = sm.einfo[sb].ty; rhs_e = sbt < sm.ty_flags.len && (sm.ty_flags[sbt] & 1) != 0
+   view=array_view(sm,sbt,vt)
    if rhs_e: pa = is_param_alias_expr(sc, st, sb)
    if st.borrows.len > 0: safety_field.move_views(sc, st, sb, vid, vt)
    esc = safety_expr.safety_expr(sc, sb, st, drop_live.DEST_MOVE)
@@ -205,9 +206,9 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   if !sc.skip_send: check_chan_send(sc, vt, fi, ln, col)
   if sc.warn_leaks: track_owned_local(sc, vid, ctx.stmts[sid].s, vt, fi, ln, col)
   if vid < st.flags.len: st.flags[vid] = st.flags[vid] & (~FL_RD)
-  if !rhs_e && vid < st.flags.len && (st.flags[vid] & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0:
+  if !view && !rhs_e && vid < st.flags.len && (st.flags[vid] & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0:
    nf = st.flags[vid] & (~FL_FLOW); if esc { nf = nf | FL_ALIAS }; st.flags[vid] = nf
-  else { state_bind_expr(sc, st, vid, esc, pa, sb); if sb != NO { bind_globals(sc, vid, sb, st) } }
+  else { state_bind_expr(sc, st, vid, esc, pa, sb, view); if sb != NO { bind_globals(sc, vid, sb, st) } }
   if ctx.stmts[sid].s != "_": drop_live.reg_elig(sc, st, vid, vt, fi, ln, col, false, sb == NO)
  elif k == SK_USE:
   vt = si.var_ty; vid = si.var_id; ex_ = si.extra; _mb(sc, vid); pa = is_param_alias_expr(sc, st, sa)
@@ -271,6 +272,10 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   sc.in_trust = prev; return r
  false
 
+// Implicit array views borrow their source just like an explicit a[..].
+array_view(sm *tys.Sema,src,dst uint) bool:
+ src!=NO && sm.tys[src].kind==tys.K_ARRAY && dst!=NO && sm.is_slice_like(sm.unwrap_opts(dst))
+
 _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; s0 = &ctx.stmts[sid]; sa = s0.a; sb = s0.b; sc_ = s0.c; fi = s0.file; ln = s0.line; col = s0.col
  im = sc.idx_own.len
@@ -290,6 +295,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  tt = sm.einfo[sa].ty
  if is_set && ctx.exprs[sc_].kind == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(tt)): vesc = true
  if is_set && is_loc:
+  view=array_view(sm,sct,tt)
   if !sc.skip_send: check_chan_send(sc, tt, fi, ln, col)
   vid = sm.einfo[sa].r1
   if sm.sinfo[sid].is_new { note_local(sc,vid,tt,fe) }
@@ -298,9 +304,9 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
     emit_e123(sc, sa, fi, ln, col, trust { pool.join3(&ctx.sp, "cannot reassign '", ctx.exprs[sa].s, "' while managed by 'use'/'defer'") })
    invalidate_owner(sc, st, vid, vid, sa | (1 << 30), fi, ln, col)
   if sc.warn_leaks: track_owned_local(sc, vid, ctx.exprs[sa].s, tt, fi, ln, col)
-  if !rhs_e && vid < st.flags.len && (st.flags[vid] & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0:
+  if !view && !rhs_e && vid < st.flags.len && (st.flags[vid] & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0:
    nf = st.flags[vid] & (~FL_FLOW); if vesc { nf = nf | FL_ALIAS }; st.flags[vid] = nf
-  else { state_bind_expr(sc, st, vid, vesc, pa, sc_); bind_globals(sc, vid, sc_, st) }
+  else { state_bind_expr(sc, st, vid, vesc, pa, sc_, view); bind_globals(sc, vid, sc_, st) }
   if sm.sinfo[sid].is_new: drop_live.reg_elig(sc, st, vid, tt, fi, ln, col, false, false)
   else: drop_live.note_replace(sc, sid, 0, vid, st)
   return

@@ -3,7 +3,7 @@ use crate::lexer::TokKind;
 use crate::span::Span;
 use crate::types::is_scalar_type_name;
 
-use super::{BLOCK_OPTS, IF_BLOCK_OPTS, IF_VAL_OPTS, MATCH_OPTS, Parser, VAL_BLOCK_OPTS, is_upper_ident};
+use super::{BLOCK_OPTS, FrameOpts, IF_BLOCK_OPTS, IF_VAL_OPTS, MATCH_OPTS, Parser, VAL_BLOCK_OPTS, is_upper_ident};
 
 pub(super) type ElifBranch = (Option<String>, ExprId, Vec<StmtId>);
 
@@ -19,13 +19,18 @@ impl Parser<'_> {
     pub(super) fn parse_block(&mut self) -> Vec<StmtId> { self.parse_block_in(false, false) }
 
     pub(super) fn parse_block_in(&mut self, val_block: bool, if_branch: bool) -> Vec<StmtId> {
-        if !self.enter_nest() { return Vec::new(); }
         let opts = match (val_block, if_branch) {
             (true, true) => IF_VAL_OPTS, (true, false) => VAL_BLOCK_OPTS,
             (false, true) => IF_BLOCK_OPTS, (false, false) => BLOCK_OPTS,
         };
-        let r = self.with_flags(false, false, |p| p.parse_framed(opts, |p| Some(p.parse_stmt())));
-        self.depth -= 1; r
+        self.parse_body(opts, |p| Some(p.parse_stmt()))
+    }
+
+    pub(super) fn parse_body(&mut self, opts: FrameOpts, next: impl FnMut(&mut Self) -> Option<StmtId>) -> Vec<StmtId> {
+        if !self.enter_nest() { return Vec::new(); }
+        let body = self.with_flags(false, false, |p| p.parse_framed(opts, next));
+        self.depth -= 1;
+        body
     }
 
     pub(super) fn parse_stmt(&mut self) -> StmtId {
@@ -318,16 +323,14 @@ impl Parser<'_> {
             invs.push(self.parse_expr());
         }
         let mut started = false;
-        let body = self.with_flags(false, false, |p| {
-            p.parse_framed(BLOCK_OPTS, |p| {
-                if !started && p.at_clause_kw("inv", true) {
-                    p.bump();
-                    invs.push(p.parse_expr());
-                    return None;
-                }
-                started = true;
-                Some(p.parse_stmt())
-            })
+        let body = self.parse_body(BLOCK_OPTS, |p| {
+            if !started && p.at_clause_kw("inv", true) {
+                p.bump();
+                invs.push(p.parse_expr());
+                return None;
+            }
+            started = true;
+            Some(p.parse_stmt())
         });
         (invs, body)
     }

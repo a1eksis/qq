@@ -14,7 +14,7 @@ emit_store_val(g *WGen, eid, ty uint) uses alloc mem:
   if ei.ty != ty && g.sm.tys[ei.ty].kind == tys.K_INT { emit_val(g, eid, NO); return }
  emit_coerce(g, eid, ty, NO)
 
-is_addr(g *WGen, eid uint) bool { k = g.sm.ctx.exprs[eid].kind; ei = g.sm.einfo[eid]; !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !g.sm.ctx.exprs[eid].flag) || k == EK_DEREF) }
+is_addr(g *WGen, eid uint) bool { k = g.sm.ctx.exprs[eid].kind; ei = g.sm.einfo[eid]; ei.rk != tys.RK_CONST_STR && !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !g.sm.ctx.exprs[eid].flag) || k == EK_DEREF) }
 
 emit_val_i32_off(g *WGen, eid uint) uint uses alloc mem:
  if is_addr(g, eid) && !is_scalar(g.sm, g.sm.einfo[eid].ty) && drop_plan.expr_acts(g.sm, eid).1 == 0 && !drop_plan.has_temp(g.sm, eid): return emit_addr_i32_off(g, eid)
@@ -29,7 +29,7 @@ emit_coerce_i32(g *WGen, eid, to uint) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
  if ei.ty == to || to == NO:
   pl = _ptr_i32_loc(g, ei); if pl != NO { w_lget(g, pl); return }
-  if ex.kind == EK_STR { da = intern_str_desc(g, ex.s); i32c_u(&g.b, da); return }
+  if ex.kind == EK_STR || ei.rk == tys.RK_CONST_STR { da = intern_str_desc(g, if ei.rk == tys.RK_CONST_STR: g.sm.strs[ei.r1] else: ex.s); i32c_u(&g.b, da); return }
   if (ex.kind == EK_NONE || ei.rk == tys.RK_OPT_NONE) && g.sm.ty_size(ei.ty) <= 32 && g.zero_ro != 0 { i32c_u(&g.b, g.zero_ro); return }
  emit_coerce(g, eid, to, NO); emit_wrap(g)
 
@@ -66,7 +66,7 @@ emit_addr_i32_off(g *WGen, eid uint) uint uses alloc mem:
   if is_addr(g, ex.a): return emit_addr_i32_off(g, ex.a) + fo
   emit_val(g, ex.a, NO); emit_wrap(g); return fo
  if ex.kind == EK_INDEX && !ex.flag: return _emit_idx_i32_off(g, eid, ex, ei)
- if is_scalar(g.sm, ei.ty) || ex.kind == EK_STR || ex.kind == EK_NONE || ei.rk == tys.RK_OPT_NONE { ts = alloc_tmp_ty(g, ei.ty); emit_into_fp(g, eid, ei.ty, ts); lget(&g.b, g.fp_loc); return ts }
+ if is_scalar(g.sm, ei.ty) || ex.kind == EK_STR || ei.rk == tys.RK_CONST_STR || ex.kind == EK_NONE || ei.rk == tys.RK_OPT_NONE { ts = alloc_tmp_ty(g, ei.ty); emit_into_fp(g, eid, ei.ty, ts); lget(&g.b, g.fp_loc); return ts }
  emit_val(g, eid, NO); emit_wrap(g); 0
 
 _no_ti0(g *WGen, eid uint) bool:
@@ -206,8 +206,8 @@ _emit_val(g *WGen, eid, dst uint) uses alloc mem:
  if k == EK_FLOAT { _emit_float_lit(g, ex.s, ei.ty); return }
  if k == EK_BOOL { i64c(&g.b, if ex.flag: 1 else: 0); return }
  if k == EK_CHAR { i64c(&g.b, ex.ival & 0xff); return }
- if k == EK_STR:
-  da = intern_str_desc(g, ex.s)
+ if k == EK_STR || ei.rk == tys.RK_CONST_STR:
+  da = intern_str_desc(g, if ei.rk == tys.RK_CONST_STR: g.sm.strs[ei.r1] else: ex.s)
   if dst == NO { i64c(&g.b, da); return }
   fp_addr_i32(g, dst); i32c_u(&g.b, da); emit_copy_n(g, 16); fp_addr(g, dst); return
  if k == EK_FSTR { wasm_stmt.emit_fstr(g, ex, ei, dst); return }

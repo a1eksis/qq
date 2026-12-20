@@ -4,7 +4,7 @@
 import ast.*; import x64_asm.*; import x64_gen.*
 _is_addr(g *XGen, eid uint) bool:
  k = g.sm.ctx.exprs[eid].kind; ei = g.sm.einfo[eid]
- if ei.rk == tys.RK_CAPTURE && ei.r2 != 0: return false
+ if ei.rk == tys.RK_CONST_STR || (ei.rk == tys.RK_CAPTURE && ei.r2 != 0): return false
  k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !g.sm.ctx.exprs[eid].flag) || k == EK_DEREF
 
 _is_seq(k uint) bool: bk_util.is_seq_kind(k)
@@ -210,11 +210,11 @@ _emit_val(g *XGen, eid, dst uint) uses alloc mem:
  if k == EK_FLOAT { _emit_float_lit(g, ex.s, ei.ty); return }
  if k == EK_BOOL { g.a.mov_ri64(RAX, if ex.flag: 1 else: 0); return }
  if k == EK_CHAR { g.a.mov_ri64(RAX, ex.ival & 0xff); return }
- if k == EK_STR:
-  d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
-  ro = intern_ro(g, ex.s)
+ if k == EK_STR || ei.rk == tys.RK_CONST_STR:
+  d = if dst != 0: dst else: alloc_tmp(g, 16, 8); ss = if ei.rk == tys.RK_CONST_STR: g.sm.strs[ei.r1] else: ex.s
+  ro = intern_ro(g, ss)
   fp_addr(g, RAX, d); x64_rt_linux.lea_ro(&g.a, RCX, ro)
-  g.a.mov_ri64(R8, ex.s.len); g.a.store(RAX, 0, RCX, 8); g.a.store(RAX, 8, R8, 8); return
+  g.a.mov_ri64(R8, ss.len); g.a.store(RAX, 0, RCX, 8); g.a.store(RAX, 8, R8, 8); return
  if k == EK_FSTR { x64_call.emit_fstr(g, ex, ei, dst); return }
  if k == EK_NONE { d = if dst != 0: dst else: alloc_tmp_ty(g, ei.ty); emit_zero_fp(g, d, g.sm.ty_size(ei.ty)); fp_addr(g, RAX, d); return }
  if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); if k == EK_IDENT { emit_expr_acts(g, eid) }; return }

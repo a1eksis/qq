@@ -223,14 +223,14 @@ impl Checker<'_> {
             match arena.get_stmt(s).0 { Stmt::Expr(e) => Some(*e), _ => None },
             self.block_has_const_arr(arena, &[s]),
         ));
-        self.merge_inferred_ret_ca(ctx, vt, e, ca, span);
+        self.merge_inferred_ret_ca(arena, ctx, vt, e, ca, span);
     }
 
-    pub(super) fn merge_inferred_ret_expr(&mut self, ctx: &mut FnCtx, vt: TyId, eid: Option<ExprId>, span: Span) {
-        self.merge_inferred_ret_ca(ctx, vt, eid, false, span);
+    pub(super) fn merge_inferred_ret_expr(&mut self, arena: &Arena, ctx: &mut FnCtx, vt: TyId, eid: Option<ExprId>, span: Span) {
+        self.merge_inferred_ret_ca(arena, ctx, vt, eid, false, span);
     }
 
-    fn merge_inferred_ret_ca(&mut self, ctx: &mut FnCtx, vt: TyId, eid: Option<ExprId>, is_ca: bool, span: Span) {
+    fn merge_inferred_ret_ca(&mut self, arena: &Arena, ctx: &mut FnCtx, vt: TyId, eid: Option<ExprId>, is_ca: bool, span: Span) {
         ctx.inferred_ret_ca |= is_ca || eid.is_some_and(|e| self.const_arr_exprs.contains(&e));
         if let Some(prev) = ctx.inferred_ret {
             let u = self.unify_ty(prev, vt);
@@ -238,7 +238,7 @@ impl Checker<'_> {
             if ctx.report && !ctx.in_trust && !ctx.declares_mem && ctx.inferred_ret_ca && matches!(self.types.get(u_in), Ty::Slice(_) | Ty::Bytes) {
                 self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             } else if prev != self.types.void && vt != self.types.void && !self.types.can_widen(vt, prev) && !self.types.can_widen(prev, vt) && ctx.report {
-                if let Some(e) = eid { self.check_compat_expr(ctx, e, vt, prev, span); }
+                if let Some(e) = eid { self.check_compat_expr(arena, ctx, e, vt, prev, span); }
                 else { self.diags.error("E116", span, format!("incompatible return types '{}' and '{}'", self.types.display(prev), self.types.display(vt))); }
             }
             ctx.inferred_ret = Some(u);
@@ -335,7 +335,7 @@ impl Checker<'_> {
             return;
         }
         if let Some(&s) = body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 {
-            self.check_compat_expr(ctx, *e, from, to, arena.get_stmt(s).1);
+            self.check_compat_expr(arena, ctx, *e, from, to, arena.get_stmt(s).1);
         } else if !self.types.can_widen(from, to) {
             self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'", self.types.display(to), self.types.display(from)));
         }

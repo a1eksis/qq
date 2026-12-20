@@ -23,14 +23,14 @@ const _Z1_FINV word = 1397
 
 // Montgomery-scaled bit-reversed powers of zeta = 17: (17^br7(i) * 2^16) mod 3329.
 const _ZETAS half[128] = [
- 2285,2571,2970,1812,1493,1422, 287, 202,3158, 622,1577, 182, 962,2127,1855,1468,
-  573,2004, 264, 383,2500,1458,1727,3199,2648,1017, 732, 608,1787, 411,3124,1758,
- 1223, 652,2777,1015,2036,1491,3047,1785, 516,3321,3009,2663,1711,2167, 126,1469,
- 2476,3239,3058, 830, 107,1908,3082,2378,2931, 961,1821,2604, 448,2264, 677,2054,
- 2226, 430, 555, 843,2078, 871,1550, 105, 422, 587, 177,3094,3038,2869,1574,1653,
- 3083, 778,1159,3182,2552,1483,2727,1119,1739, 644,2457, 349, 418, 329,3173,3254,
-  817,1097, 603, 610,1322,2044,1864, 384,2114,3193,1218,1994,2455, 220,2142,1670,
- 2144,1799,2051, 794,1819,2475,2459, 478,3221,3021, 996, 991, 958,1869,1522,1628
+ 2285,2571,2970,1812,1493,1422,287,202,3158,622,1577,182,962,2127,1855,1468,
+ 573,2004,264,383,2500,1458,1727,3199,2648,1017,732,608,1787,411,3124,1758,
+ 1223,652,2777,1015,2036,1491,3047,1785,516,3321,3009,2663,1711,2167,126,1469,
+ 2476,3239,3058,830,107,1908,3082,2378,2931,961,1821,2604,448,2264,677,2054,
+ 2226,430,555,843,2078,871,1550,105,422,587,177,3094,3038,2869,1574,1653,
+ 3083,778,1159,3182,2552,1483,2727,1119,1739,644,2457,349,418,329,3173,3254,
+ 817,1097,603,610,1322,2044,1864,384,2114,3193,1218,1994,2455,220,2142,1670,
+ 2144,1799,2051,794,1819,2475,2459,478,3221,3021,996,991,958,1869,1522,1628
 ]
 
 /// Stack-allocated ML-KEM-768 keypair (`ek` = 1184 B, `dk` = 2400 B).
@@ -40,6 +40,8 @@ struct KeyPair:
 
 // Exact unsigned Barrett reduction: `x % 3329` in `[0, 3328]` for all `0 <= x < 153133`.
 _bar(x word) word: x-(((x*20159)>>26)*_Q)
+
+_zeta(i uint) word: _ZETAS[i&127] as word
 
 // Unsigned Montgomery reduction for `0 <= p < 3329 * 2^16`: returns `p * 2^-16 mod 3329` in `[0, 2*q)`.
 _mont(p word) word: (p+(((p*_QINV)&0xffff)*_Q))>>16
@@ -55,98 +57,102 @@ _comp4(x word) word: ((((((x as uint)<<4)+1664)*1290168)>>32)&15) as word
 _comp10(x word) word: ((((((x as uint)<<10)+1664)*1290168)>>32)&1023) as word
 
 // FIPS 203 Algorithm 9: unrolled 7-layer forward NTT (0 bounds checks, fused final Barrett).
-_ntt(a *half[256]):
- z=_ZETAS[1] as word
+_ntt(a []half):
+ if a.len<256: return
+ z=_zeta(1)
  for j..128:
-  u=(*a)[j] as word; t=_mont(z*((*a)[j+128] as word))
-  (*a)[j]=(u+t) as half; (*a)[j+128]=(u+_Q2-t) as half
+  u=a[j] as word; t=_mont(z*(a[j+128] as word))
+  a[j]=(u+t) as half; a[j+128]=(u+_Q2-t) as half
  for b..2:
-  z=_ZETAS[2+b] as word; s=b<<7
+  z=_zeta(2+b); s=b<<7
   for j..64:
-   u=(*a)[s+j] as word; t=_mont(z*((*a)[s+j+64] as word))
-   (*a)[s+j]=(u+t) as half; (*a)[s+j+64]=(u+_Q2-t) as half
+   u=a[s+j] as word; t=_mont(z*(a[s+j+64] as word))
+   a[s+j]=(u+t) as half; a[s+j+64]=(u+_Q2-t) as half
  for b..4:
-  z=_ZETAS[4+b] as word; s=b<<6
+  z=_zeta(4+b); s=b<<6
   for j..32:
-   u=(*a)[s+j] as word; t=_mont(z*((*a)[s+j+32] as word))
-   (*a)[s+j]=(u+t) as half; (*a)[s+j+32]=(u+_Q2-t) as half
+   u=a[s+j] as word; t=_mont(z*(a[s+j+32] as word))
+   a[s+j]=(u+t) as half; a[s+j+32]=(u+_Q2-t) as half
  for b..8:
-  z=_ZETAS[8+b] as word; s=b<<5
+  z=_zeta(8+b); s=b<<5
   for j..16:
-   u=(*a)[s+j] as word; t=_mont(z*((*a)[s+j+16] as word))
-   (*a)[s+j]=(u+t) as half; (*a)[s+j+16]=(u+_Q2-t) as half
+   u=a[s+j] as word; t=_mont(z*(a[s+j+16] as word))
+   a[s+j]=(u+t) as half; a[s+j+16]=(u+_Q2-t) as half
  for b..16:
-  z=_ZETAS[16+b] as word; s=b<<4
+  z=_zeta(16+b); s=b<<4
   for j..8:
-   u=(*a)[s+j] as word; t=_mont(z*((*a)[s+j+8] as word))
-   (*a)[s+j]=(u+t) as half; (*a)[s+j+8]=(u+_Q2-t) as half
+   u=a[s+j] as word; t=_mont(z*(a[s+j+8] as word))
+   a[s+j]=(u+t) as half; a[s+j+8]=(u+_Q2-t) as half
  for b..32:
-  z=_ZETAS[32+b] as word; s=b<<3
+  z=_zeta(32+b); s=b<<3
   for j..4:
-   u=(*a)[s+j] as word; t=_mont(z*((*a)[s+j+4] as word))
-   (*a)[s+j]=(u+t) as half; (*a)[s+j+4]=(u+_Q2-t) as half
+   u=a[s+j] as word; t=_mont(z*(a[s+j+4] as word))
+   a[s+j]=(u+t) as half; a[s+j+4]=(u+_Q2-t) as half
  for b..64:
-  z=_ZETAS[64+b] as word; s=b<<2
-  u=(*a)[s] as word; t=_mont(z*((*a)[s+2] as word))
-  (*a)[s]=_bar(u+t) as half; (*a)[s+2]=_bar(u+_Q2-t) as half
-  u=(*a)[s+1] as word; t=_mont(z*((*a)[s+3] as word))
-  (*a)[s+1]=_bar(u+t) as half; (*a)[s+3]=_bar(u+_Q2-t) as half
+  z=_zeta(64+b); s=b<<2
+  u=a[s] as word; t=_mont(z*(a[s+2] as word))
+  a[s]=_bar(u+t) as half; a[s+2]=_bar(u+_Q2-t) as half
+  u=a[s+1] as word; t=_mont(z*(a[s+3] as word))
+  a[s+1]=_bar(u+t) as half; a[s+3]=_bar(u+_Q2-t) as half
 
 // FIPS 203 Algorithm 10: unrolled 7-layer inverse NTT (lazy Barrett + fused Layer-7 R-cancel).
 // Inputs satisfy `< 2*q` (guaranteed by `_basemul_done`); outputs canonical in `[0, q-1]`.
-_inv_ntt(a *half[256]):
+_inv_ntt(a []half):
+ if a.len<256: return
  for b..64:
-  z=_ZETAS[127-b] as word; s=b<<2
-  u=(*a)[s] as word; v=(*a)[s+2] as word; (*a)[s]=(u+v) as half; (*a)[s+2]=_mont(z*(v+_Q2-u)) as half
-  u=(*a)[s+1] as word; v=(*a)[s+3] as word; (*a)[s+1]=(u+v) as half; (*a)[s+3]=_mont(z*(v+_Q2-u)) as half
+  z=_zeta(127-b); s=b<<2
+  u=a[s] as word; v=a[s+2] as word; a[s]=(u+v) as half; a[s+2]=_mont(z*(v+_Q2-u)) as half
+  u=a[s+1] as word; v=a[s+3] as word; a[s+1]=(u+v) as half; a[s+3]=_mont(z*(v+_Q2-u)) as half
  for b..32:
-  z=_ZETAS[63-b] as word; s=b<<3
+  z=_zeta(63-b); s=b<<3
   for j..4:
-   u=(*a)[s+j] as word; v=(*a)[s+j+4] as word
-   (*a)[s+j]=_bar(u+v) as half; (*a)[s+j+4]=_mont(z*(v+_Q4-u)) as half
+   u=a[s+j] as word; v=a[s+j+4] as word
+   a[s+j]=_bar(u+v) as half; a[s+j+4]=_mont(z*(v+_Q4-u)) as half
  for b..16:
-  z=_ZETAS[31-b] as word; s=b<<4
+  z=_zeta(31-b); s=b<<4
   for j..8:
-   u=(*a)[s+j] as word; v=(*a)[s+j+8] as word
-   (*a)[s+j]=(u+v) as half; (*a)[s+j+8]=_mont(z*(v+_Q2-u)) as half
+   u=a[s+j] as word; v=a[s+j+8] as word
+   a[s+j]=(u+v) as half; a[s+j+8]=_mont(z*(v+_Q2-u)) as half
  for b..8:
-  z=_ZETAS[15-b] as word; s=b<<5
+  z=_zeta(15-b); s=b<<5
   for j..16:
-   u=(*a)[s+j] as word; v=(*a)[s+j+16] as word
-   (*a)[s+j]=_bar(u+v) as half; (*a)[s+j+16]=_mont(z*(v+_Q4-u)) as half
+   u=a[s+j] as word; v=a[s+j+16] as word
+   a[s+j]=_bar(u+v) as half; a[s+j+16]=_mont(z*(v+_Q4-u)) as half
  for b..4:
-  z=_ZETAS[7-b] as word; s=b<<6
+  z=_zeta(7-b); s=b<<6
   for j..32:
-   u=(*a)[s+j] as word; v=(*a)[s+j+32] as word
-   (*a)[s+j]=(u+v) as half; (*a)[s+j+32]=_mont(z*(v+_Q2-u)) as half
+   u=a[s+j] as word; v=a[s+j+32] as word
+   a[s+j]=(u+v) as half; a[s+j+32]=_mont(z*(v+_Q2-u)) as half
  for b..2:
-  z=_ZETAS[3-b] as word; s=b<<7
+  z=_zeta(3-b); s=b<<7
   for j..64:
-   u=(*a)[s+j] as word; v=(*a)[s+j+64] as word
-   (*a)[s+j]=_bar(u+v) as half; (*a)[s+j+64]=_mont(z*(v+_Q4-u)) as half
+   u=a[s+j] as word; v=a[s+j+64] as word
+   a[s+j]=_bar(u+v) as half; a[s+j+64]=_mont(z*(v+_Q4-u)) as half
  for j..128:
-  u=(*a)[j] as word; v=(*a)[j+128] as word
-  (*a)[j]=_bar(_mont((u+v)*_FINV)) as half
-  (*a)[j+128]=_bar(_mont(_Z1_FINV*(v+_Q2-u))) as half
+  u=a[j] as word; v=a[j+128] as word
+  t=_mont((u+v)*_FINV); a[j]=_csub_q(t)
+  t=_mont(_Z1_FINV*(v+_Q2-u)); a[j+128]=_csub_q(t)
 
 // Accumulates `f * g` (NTT domain, scaled by `R^0`) into `acc` before deferred `_mont`.
-_basemul_acc(f,g *half[256],acc *word[256]):
+_basemul_acc(f []half,g []half,acc []word):
+ if f.len<256||g.len<256||acc.len<256: return
  for m..64:
-  g0=_ZETAS[64+m] as word; g1=_Q-g0; i0=m<<2; i1=i0+2
-  a0=(*f)[i0] as word; a1=(*f)[i0+1] as word; b0=(*g)[i0] as word; b1=(*g)[i0+1] as word
-  (*acc)[i0]+=a0*b0+_mont(a1*b1)*g0
-  (*acc)[i0+1]+=a0*b1+a1*b0
-  c0=(*f)[i1] as word; c1=(*f)[i1+1] as word; d0=(*g)[i1] as word; d1=(*g)[i1+1] as word
-  (*acc)[i1]+=c0*d0+_mont(c1*d1)*g1
-  (*acc)[i1+1]+=c0*d1+c1*d0
+  g0=_zeta(64+m); g1=_Q-g0; i0=m<<2; i1=i0+2
+  a0=f[i0] as word; a1=f[i0+1] as word; b0=g[i0] as word; b1=g[i0+1] as word
+  p=_mont(a1*b1); acc[i0]+=a0*b0+p*g0
+  acc[i0+1]+=a0*b1+a1*b0
+  c0=f[i1] as word; c1=f[i1+1] as word; d0=g[i1] as word; d1=g[i1+1] as word
+  p=_mont(c1*d1); acc[i1]+=c0*d0+p*g1
+  acc[i1+1]+=c0*d1+c1*d0
 
 // Reduces deferred 3-poly accumulator `acc` into `out` (`< 2*q`, carrying `R^-1` factor).
-_basemul_done(acc *word[256],out *half[256]):
- for i..256: (*out)[i]=_mont((*acc)[i]) as half
+_basemul_done(acc []word,out []half):
+ if acc.len<256||out.len<256: return
+ for i..256: out[i]=_mont(acc[i]) as half
 
 // FIPS 203 Algorithm 7: SampleNTT(rho || b0 || b1), direct 64-bit lane unpack from SHAKE128.
-_sample_ntt(rho []byte,b0,b1 byte,out *half[256]):
- if rho.len<32: return
+_sample_ntt(rho []byte,b0,b1 byte,out []half):
+ if rho.len<32||out.len<272: return
  st uint[25]
  for k..4:
   o=k<<3
@@ -159,26 +165,26 @@ _sample_ntt(rho []byte,b0,b1 byte,out *half[256]):
   for g..7:
    if j>=256: break
    w0=st[g*3]; w1=st[g*3+1]; w2=st[g*3+2]
-   c=(w0&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w0>>12)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w0>>24)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w0>>36)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w0>>48)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=(((w0>>60)|(w1<<4))&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w1>>8)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w1>>20)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w1>>32)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w1>>44)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=(((w1>>56)|(w2<<8))&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w2>>4)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w2>>16)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w2>>28)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w2>>40)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
-   c=((w2>>52)&0xfff) as word; if c<_Q&&j<256 { (*out)[j]=c as half; j++ }
+   c=(w0&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w0>>12)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w0>>24)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w0>>36)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w0>>48)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=(((w0>>60)|(w1<<4))&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w1>>8)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w1>>20)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w1>>32)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w1>>44)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=(((w1>>56)|(w2<<8))&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w2>>4)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w2>>16)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w2>>28)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w2>>40)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
+   c=((w2>>52)&0xfff) as word; out[j]=c as half; j+=(c<_Q) as uint
 
 // FIPS 203 Algorithm 8: SamplePolyCBD_2(PRF_2(sigma, nonce)), direct 64-bit SWAR from SHAKE256.
-_sample_cbd2(sigma []byte,nonce byte,out *half[256]):
- if sigma.len<32: return
+_sample_cbd2(sigma []byte,nonce byte,out []half):
+ if sigma.len<32||out.len<256: return
  st uint[25]
  for k..4:
   o=k<<3
@@ -191,23 +197,23 @@ _sample_cbd2(sigma []byte,nonce byte,out *half[256]):
   d=(w&0x5555_5555_5555_5555)+((w>>1)&0x5555_5555_5555_5555)
   base=i<<4
   for j..16:
-   sh=j<<2
-   r=(((d>>sh)&3) as word)-(((d>>(sh+2))&3) as word)
-   (*out)[base+j]=(r+(_Q&(0-(r>>31)))) as half
+   r=((d&3) as word)-(((d>>2)&3) as word)
+   out[base+j]=(r+(_Q&(0-(r>>31)))) as half
+   d>>=4
 
 // ByteEncode_12 / ByteDecode_12 (384 bytes <-> 256 coefficients).
-_encode12(p *half[256],out []byte):
- if out.len<384: return
+_encode12(p []half,out []byte):
+ if p.len<256||out.len<384: return
  for i..128:
-  t0=(*p)[i<<1] as word; t1=(*p)[(i<<1)+1] as word; o=i*3
+  t0=p[i<<1] as word; t1=p[(i<<1)+1] as word; o=i*3
   out[o]=t0 as byte; out[o+1]=((t0>>8)|(t1<<4)) as byte; out[o+2]=(t1>>4) as byte
 
-_decode12(inp []byte,p *half[256]):
- if inp.len<384: return
+_decode12(inp []byte,p []half):
+ if inp.len<384||p.len<256: return
  for i..128:
   o=i*3; b0=inp[o] as word; b1=inp[o+1] as word; b2=inp[o+2] as word
-  (*p)[i<<1]=_csub_q(b0|((b1&15)<<8))
-  (*p)[(i<<1)+1]=_csub_q((b1>>4)|(b2<<4))
+  p[i<<1]=_csub_q(b0|((b1&15)<<8))
+  p[(i<<1)+1]=_csub_q((b1>>4)|(b2<<4))
 
 // FIPS 203 §7.2 encapsulation key modulus check: every 12-bit coefficient in ek[0..1152] < 3329.
 _ek_modulus_ok(ek []byte) bool:
@@ -217,46 +223,46 @@ _ek_modulus_ok(ek []byte) bool:
   if (b0|((b1&15)<<8))>=_Q||((b1>>4)|(b2<<4))>=_Q: return false
  true
 
-_encode_c10(p *half[256],out []byte):
- if out.len<320: return
+_encode_c10(p []half,out []byte):
+ if p.len<256||out.len<320: return
  for i..64:
-  t0=_comp10((*p)[i<<2] as word); t1=_comp10((*p)[(i<<2)+1] as word)
-  t2=_comp10((*p)[(i<<2)+2] as word); t3=_comp10((*p)[(i<<2)+3] as word); o=i*5
+  t0=_comp10(p[i<<2] as word); t1=_comp10(p[(i<<2)+1] as word)
+  t2=_comp10(p[(i<<2)+2] as word); t3=_comp10(p[(i<<2)+3] as word); o=i*5
   out[o]=t0 as byte; out[o+1]=((t0>>8)|(t1<<2)) as byte; out[o+2]=((t1>>6)|(t2<<4)) as byte
   out[o+3]=((t2>>4)|(t3<<6)) as byte; out[o+4]=(t3>>2) as byte
 
-_decode_d10(inp []byte,p *half[256]):
- if inp.len<320: return
+_decode_d10(inp []byte,p []half):
+ if inp.len<320||p.len<256: return
  for i..64:
   o=i*5; b0=inp[o] as word; b1=inp[o+1] as word; b2=inp[o+2] as word; b3=inp[o+3] as word; b4=inp[o+4] as word
-  (*p)[i<<2]=((((b0|(b1<<8))&1023)*_Q+512)>>10) as half
-  (*p)[(i<<2)+1]=(((((b1>>2)|(b2<<6))&1023)*_Q+512)>>10) as half
-  (*p)[(i<<2)+2]=(((((b2>>4)|(b3<<4))&1023)*_Q+512)>>10) as half
-  (*p)[(i<<2)+3]=(((((b3>>6)|(b4<<2))&1023)*_Q+512)>>10) as half
+  p[i<<2]=((((b0|(b1<<8))&1023)*_Q+512)>>10) as half
+  p[(i<<2)+1]=(((((b1>>2)|(b2<<6))&1023)*_Q+512)>>10) as half
+  p[(i<<2)+2]=(((((b2>>4)|(b3<<4))&1023)*_Q+512)>>10) as half
+  p[(i<<2)+3]=(((((b3>>6)|(b4<<2))&1023)*_Q+512)>>10) as half
 
-_encode_c4(p *half[256],out []byte):
- if out.len<128: return
- for i..128: out[i]=(_comp4((*p)[i<<1] as word)|(_comp4((*p)[(i<<1)+1] as word)<<4)) as byte
+_encode_c4(p []half,out []byte):
+ if p.len<256||out.len<128: return
+ for i..128: out[i]=(_comp4(p[i<<1] as word)|(_comp4(p[(i<<1)+1] as word)<<4)) as byte
 
-_decode_d4(inp []byte,p *half[256]):
- if inp.len<128: return
+_decode_d4(inp []byte,p []half):
+ if inp.len<128||p.len<256: return
  for i..128:
   b=inp[i] as word
-  (*p)[i<<1]=(((b&15)*_Q+8)>>4) as half
-  (*p)[(i<<1)+1]=(((b>>4)*_Q+8)>>4) as half
+  p[i<<1]=(((b&15)*_Q+8)>>4) as half
+  p[(i<<1)+1]=(((b>>4)*_Q+8)>>4) as half
 
-_encode_c1(p *half[256],out []byte):
- if out.len<32: return
+_encode_c1(p []half,out []byte):
+ if p.len<256||out.len<32: return
  for i..32:
   v word=0
-  for j..8: v|=_comp1((*p)[(i<<3)+j] as word)<<j
+  for j..8: v|=_comp1(p[(i<<3)+j] as word)<<j
   out[i]=v as byte
 
-_decode_d1(inp []byte,p *half[256]):
- if inp.len<32: return
+_decode_d1(inp []byte,p []half):
+ if inp.len<32||p.len<256: return
  for i..32:
   b=inp[i] as word
-  for j..8: (*p)[(i<<3)+j]=(1665&(0-((b>>j)&1))) as half
+  for j..8: p[(i<<3)+j]=(1665&(0-((b>>j)&1))) as half
 
 // FIPS 203 Algorithm 13: K-PKE.KeyGen(d).
 _kpke_keygen(d []byte,ek_pke []byte,dk_pke []byte):
@@ -267,19 +273,19 @@ _kpke_keygen(d []byte,ek_pke []byte,dk_pke []byte):
  g=sha3.sha3_512(dk_in[..])
  rho=g[..32]; sigma=g[32..64]
  s0 half[256]; s1 half[256]; s2 half[256]
- _sample_cbd2(sigma,0,&s0); _ntt(&s0); _encode12(&s0,dk_pke[..384])
- _sample_cbd2(sigma,1,&s1); _ntt(&s1); _encode12(&s1,dk_pke[384..768])
- _sample_cbd2(sigma,2,&s2); _ntt(&s2); _encode12(&s2,dk_pke[768..1152])
- a half[256]; e half[256]; acc word[256]
+ _sample_cbd2(sigma,0,s0[..]); _ntt(s0[..]); _encode12(s0[..],dk_pke[..384])
+ _sample_cbd2(sigma,1,s1[..]); _ntt(s1[..]); _encode12(s1[..],dk_pke[384..768])
+ _sample_cbd2(sigma,2,s2[..]); _ntt(s2[..]); _encode12(s2[..],dk_pke[768..1152])
+ a half[272]; e half[256]; acc word[256]
  for i..3:
   for k..256: acc[k]=0
   ib=i as byte
-  _sample_ntt(rho,0,ib,&a); _basemul_acc(&a,&s0,&acc)
-  _sample_ntt(rho,1,ib,&a); _basemul_acc(&a,&s1,&acc)
-  _sample_ntt(rho,2,ib,&a); _basemul_acc(&a,&s2,&acc)
-  _sample_cbd2(sigma,(3+i) as byte,&e); _ntt(&e)
-  for k..256: a[k]=_bar(_mont(_mont(acc[k])*_TOMONT)+(e[k] as word)) as half
-  _encode12(&a,ek_pke[i*384..(i+1)*384])
+  _sample_ntt(rho,0,ib,a[..]); _basemul_acc(a[..],s0[..],acc[..])
+  _sample_ntt(rho,1,ib,a[..]); _basemul_acc(a[..],s1[..],acc[..])
+  _sample_ntt(rho,2,ib,a[..]); _basemul_acc(a[..],s2[..],acc[..])
+  _sample_cbd2(sigma,(3+i) as byte,e[..]); _ntt(e[..])
+  for k..256 { t=_mont(acc[k]); t=_mont(t*_TOMONT); a[k]=_bar(t+(e[k] as word)) as half }
+  _encode12(a[..],ek_pke[i*384..(i+1)*384])
  for i..32: ek_pke[1152+i]=rho[i]
 
 // FIPS 203 Algorithm 14: K-PKE.Encrypt(ek_pke, m, r).
@@ -287,42 +293,42 @@ _kpke_encrypt(ek_pke []byte,m []byte,r []byte,ct []byte):
  if ek_pke.len<EK_BYTES||m.len<32||r.len<32||ct.len<CT_BYTES: return
  rho=ek_pke[1152..1184]
  y0 half[256]; y1 half[256]; y2 half[256]
- _sample_cbd2(r,0,&y0); _ntt(&y0)
- _sample_cbd2(r,1,&y1); _ntt(&y1)
- _sample_cbd2(r,2,&y2); _ntt(&y2)
- p0 half[256]; p1 half[256]; acc word[256]
+ _sample_cbd2(r,0,y0[..]); _ntt(y0[..])
+ _sample_cbd2(r,1,y1[..]); _ntt(y1[..])
+ _sample_cbd2(r,2,y2[..]); _ntt(y2[..])
+ p0 half[272]; p1 half[256]; acc word[256]
  for i..3:
   for k..256: acc[k]=0
   ib=i as byte
-  _sample_ntt(rho,ib,0,&p0); _basemul_acc(&p0,&y0,&acc)
-  _sample_ntt(rho,ib,1,&p0); _basemul_acc(&p0,&y1,&acc)
-  _sample_ntt(rho,ib,2,&p0); _basemul_acc(&p0,&y2,&acc)
-  _basemul_done(&acc,&p0); _inv_ntt(&p0)
-  _sample_cbd2(r,(3+i) as byte,&p1)
+  _sample_ntt(rho,ib,0,p0[..]); _basemul_acc(p0[..],y0[..],acc[..])
+  _sample_ntt(rho,ib,1,p0[..]); _basemul_acc(p0[..],y1[..],acc[..])
+  _sample_ntt(rho,ib,2,p0[..]); _basemul_acc(p0[..],y2[..],acc[..])
+  _basemul_done(acc[..],p0[..]); _inv_ntt(p0[..])
+  _sample_cbd2(r,(3+i) as byte,p1[..])
   for k..256: p0[k]=_csub_q((p0[k] as word)+(p1[k] as word))
-  _encode_c10(&p0,ct[i*320..(i+1)*320])
+  _encode_c10(p0[..],ct[i*320..(i+1)*320])
  for k..256: acc[k]=0
- _decode12(ek_pke[..384],&p0); _basemul_acc(&p0,&y0,&acc)
- _decode12(ek_pke[384..768],&p0); _basemul_acc(&p0,&y1,&acc)
- _decode12(ek_pke[768..1152],&p0); _basemul_acc(&p0,&y2,&acc)
- _basemul_done(&acc,&p0); _inv_ntt(&p0)
- _sample_cbd2(r,6,&p1)
- mu half[256]; _decode_d1(m,&mu)
+ _decode12(ek_pke[..384],p0[..]); _basemul_acc(p0[..],y0[..],acc[..])
+ _decode12(ek_pke[384..768],p0[..]); _basemul_acc(p0[..],y1[..],acc[..])
+ _decode12(ek_pke[768..1152],p0[..]); _basemul_acc(p0[..],y2[..],acc[..])
+ _basemul_done(acc[..],p0[..]); _inv_ntt(p0[..])
+ _sample_cbd2(r,6,p1[..])
+ mu half[256]; _decode_d1(m,mu[..])
  for k..256: p0[k]=_bar((p0[k] as word)+(p1[k] as word)+(mu[k] as word)) as half
- _encode_c4(&p0,ct[960..1088])
+ _encode_c4(p0[..],ct[960..1088])
 
 // FIPS 203 Algorithm 15: K-PKE.Decrypt(dk_pke, ct).
 _kpke_decrypt(dk_pke []byte,ct []byte,m []byte):
  if dk_pke.len<1152||ct.len<CT_BYTES||m.len<32: return
- p0 half[256]; p1 half[256]; acc word[256]
+ p0 half[272]; p1 half[256]; acc word[256]
  for j..3:
-  _decode_d10(ct[j*320..(j+1)*320],&p0); _ntt(&p0)
-  _decode12(dk_pke[j*384..(j+1)*384],&p1)
-  _basemul_acc(&p1,&p0,&acc)
- _basemul_done(&acc,&p0); _inv_ntt(&p0)
- _decode_d4(ct[960..1088],&p1)
+  _decode_d10(ct[j*320..(j+1)*320],p0[..]); _ntt(p0[..])
+  _decode12(dk_pke[j*384..(j+1)*384],p1[..])
+  _basemul_acc(p1[..],p0[..],acc[..])
+ _basemul_done(acc[..],p0[..]); _inv_ntt(p0[..])
+ _decode_d4(ct[960..1088],p1[..])
  for k..256: p0[k]=_csub_q((p1[k] as word)+_Q-(p0[k] as word))
- _encode_c1(&p0,m)
+ _encode_c1(p0[..],m)
 
 _keygen_raw(d []byte,z []byte,ek []byte,dk []byte):
  if d.len<32||z.len<32||ek.len<EK_BYTES||dk.len<DK_BYTES: return
@@ -354,7 +360,7 @@ mlkem768_encaps_derand(ek []byte,m []byte,ct []byte,ss []byte)!badlen|badkey:
 mlkem768_decaps(dk []byte,ct []byte,ss []byte)!badlen|badkey:
  if dk.len!=DK_BYTES||ct.len!=CT_BYTES||ss.len!=SS_BYTES: fail badlen
  ek=dk[1152..2336]; h_dk=dk[2336..2368]
- if h_dk.len<32: fail badkey
+ if h_dk.len<32||!_ek_modulus_ok(ek): fail badkey
  h_calc=sha3.sha3_256(ek)
  hdiff byte=0
  for i..32: hdiff|=h_calc[i]^h_dk[i]
@@ -396,8 +402,8 @@ _hex_eq(b []byte,hx str) bool:
  if hx.len!=b.len*2: return false
  dig="0123456789abcdef"
  for i..b.len:
-  v=b[i] as uint
-  if hx[i*2]!=dig[v>>4]||hx[i*2+1]!=dig[v&15]: return false
+  v=b[i] as uint; o=i*2
+  if o+1>=hx.len||hx[o]!=dig[v>>4]||hx[o+1]!=dig[v&15]: return false
  true
 
 _check_kat(d []byte,z []byte,m []byte,h_ek,h_dk,h_ct,w_ss,w_rej str):
@@ -457,9 +463,15 @@ test "mlkem768 malformed inputs and randomized OS CSPRNG round-trip":
  mlkem768_encaps(kp.ek[..],ct[..],ss1[..])?
  mlkem768_decaps(kp.dk[..],ct[..],ss2[..])?
  for i..32: assert(ss1[i]==ss2[i])
- bad_ek byte[1184]; for i..1184: bad_ek[i]=kp.ek[i]
- bad_ek[0]=0x01; bad_ek[1]=(bad_ek[1]&0xf0)|0x0d
+ bad_ek=kp.ek; bad_ek[0]=0x01; bad_ek[1]=(bad_ek[1]&0xf0)|0x0d
  got_bk=false; mlkem768_encaps_derand(bad_ek[..],m[..],ct[..],ss1[..]) catch { badkey: got_bk=true badlen: {} }
+ assert(got_bk)
+ bad_ek=kp.ek; bad_ek[1150]=(bad_ek[1150]&0x0f)|0x10; bad_ek[1151]=0xd0
+ got_bk=false; mlkem768_encaps_derand(bad_ek[..],m[..],ct[..],ss1[..]) catch { badkey: got_bk=true badlen: {} }
+ assert(got_bk)
+ bad_dk=kp.dk; for i..1184: bad_dk[1152+i]=bad_ek[i]
+ bh=sha3.sha3_256(bad_ek[..]); for i..32: bad_dk[2336+i]=bh[i]
+ got_bk=false; mlkem768_decaps(bad_dk[..],ct[..],ss2[..]) catch { badkey: got_bk=true badlen: {} }
  assert(got_bk)
  kp.dk[2336]^=0x01
  got_bk=false; mlkem768_decaps(kp.dk[..],ct[..],ss2[..]) catch { badkey: got_bk=true badlen: {} }

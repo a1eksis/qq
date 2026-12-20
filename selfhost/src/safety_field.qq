@@ -384,40 +384,72 @@ transfers_storage(sm *Sema,id uint) bool:
  if (ei.rk==RK_FIELD || ei.rk==RK_SELF_FIELD) && sm.vec_buf_elem(ei.ty)==T_U8: return backing(sm,ex.a)
  true
 
-// Distinct addresses of sibling fields can be passed together to a non-retaining helper.
+_bound(sm *Sema,id,omitted uint) ?uint:
+ if id==NO: return omitted
+ ei=sm.einfo[id]; e=sm.ctx.exprs[id]
+ if ei.ty!=T_U64: return none
+ if e.kind==EK_INT: return e.ival
+ if e.kind==EK_IDENT && ei.rk==RK_CONST: return ei.r1
+ none
+
+// Direct scalar ranges use element offsets. Descriptors can be rebound,
+// so compare them only across two side-effect-free arguments.
+_slice_bounds(sm *Sema,id uint,pair bool) (uint,uint,uint):
+ e=sm.ctx.exprs[id]
+ if e.kind!=EK_SLICE: return (NO,0,0)
+ base=sm.einfo[e.a]
+ if base.rk!=RK_LOCAL || base.ty==NO: return (NO,0,0)
+ t=sm.tys[base.ty]
+ if t.kind!=K_ARRAY && !(pair && (t.kind in K_SLICE,K_BYTES)): return (NO,0,0)
+ if t.kind!=K_BYTES && !(sm.tys[t.a].kind in K_INT,K_FLOAT,K_BOOL): return (NO,0,0)
+ n=if t.kind==K_ARRAY: t.b else: 0xffff_ffff_ffff_ffff
+ lo=_bound(sm,e.b,0) else return (NO,0,0)
+ hi=_bound(sm,e.c,n) else return (NO,0,0)
+ if lo>hi || hi>n: return (NO,0,0)
+ (base.r1,lo,hi)
+
+// Only relax the conflict between these operands, never the mutation checks.
 sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
  sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]
  if ex.kind!=EK_CALL || i>=ex.ival || j>=ex.ival: return false
  fn_=sm.einfo[ex.a]; f=fn_.r1
  if fn_.rk!=RK_FN || sm.fns[f].recv!=NO || sm.fns[f].par_n>=64 || sc.sum.stores.has(f): return false
- a=sm.einfo[ctx.cargs[ex.d+i].val]; b=sm.einfo[ctx.cargs[ex.d+j].val]
+ lhs=ctx.cargs[ex.d+i].val; rhs=ctx.cargs[ex.d+j].val
+ if ctx.exprs[lhs].kind==EK_SLICE:
+  x,lo,hi=_slice_bounds(sm,lhs,ex.ival==2)
+  y,start,end=_slice_bounds(sm,rhs,ex.ival==2)
+  return x!=NO && x==y && (hi<=start || end<=lo) && (sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])==0
+ a=sm.einfo[lhs]; b=sm.einfo[rhs]
  if a.rk!=RK_LOCAL || b.rk!=RK_LOCAL || a.ty==NO || b.ty==NO || !sm.is_ptr(a.ty) || !sm.is_ptr(b.ty): return false
  // Distinct inline addresses need not imply distinct stored pointers.
  separate_storage(st,a.r1,b.r1,false) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[a.ty].a) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[b.ty].a)
 
-_simple_call(sm *Sema, id uint) bool:
+simple_call(sm *Sema, id uint) bool:
  ex = sm.ctx.exprs[id]
- if ex.kind != EK_CALL: return false
- for i..ex.ival { if fstr.expr_may_exit(sm.ctx, sm.ctx.cargs[ex.d + i].val): return false }
+ if ex.kind != EK_CALL || fstr.expr_may_exit(sm.ctx, ex.a): return false
+ for i..ex.ival:
+  arg = sm.ctx.cargs[ex.d + i]
+  if !arg.is_def && fstr.expr_may_exit(sm.ctx, arg.val): return false
  true
 
-// Follow the same local from a standard allocation through simple pushes.
+// Return a standard allocation directly or via a local with simple pushes.
 // An early return in any argument could otherwise bypass construction.
 fresh_storage(sm *Sema, fid, ty uint) bool:
  f = &sm.fns[fid]; start = f.body_s; n = f.body_n
  if f.ret != ty: return false
  if _storage_constructor(sm, ty, fid): return true
- if n < 2: return false
+ if n == 0: return false
  last = sm.ctx.stmts[sm.ctx.ids[start + n - 1]]
  if !(last.kind in SK_EXPR,SK_RETURN) || last.a == NO: return false
- init = safety_pointer.local_init(sm, sm.ctx.ids[start], last.a)
- if init == NO || sm.einfo[init].ty != ty || !_simple_call(sm, init): return false
+ init = if n == 1: safety_pointer.getter_result(sm, fid) else: safety_pointer.local_init(sm, sm.ctx.ids[start], last.a)
+ if init == NO || sm.einfo[init].ty != ty || !simple_call(sm, init): return false
  ctor = sm.einfo[sm.ctx.exprs[init].a]
  if ctor.rk != RK_FN || !_storage_constructor(sm, ty, ctor.r1): return false
+ if n == 1: return true
  sid = sm.tys[ty].a
  for i in 1..n - 1:
   st = sm.ctx.stmts[sm.ctx.ids[start + i]]
-  if st.kind != SK_EXPR || !_simple_call(sm, st.a): return false
+  if st.kind != SK_EXPR || !simple_call(sm, st.a): return false
   callee = sm.ctx.exprs[st.a].a; ci = sm.einfo[callee]
   if ci.rk != RK_METHOD || sm.ctx.exprs[callee].kind != EK_FIELD: return false
   m = &sm.fns[ci.r1]; obj = sm.einfo[sm.ctx.exprs[callee].a]

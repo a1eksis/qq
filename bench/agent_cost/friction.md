@@ -1,16 +1,16 @@
-# `qq` Agent Friction & Failure Dataset (`v0.7.3`)
+# `qq` Agent Friction & Failure Dataset (`v0.7.4`)
 
-An empirical log of recurring first-attempt agent friction patterns observed while authoring `48,934` LOC of the self-hosted compiler (`selfhost/src/`, 138 files), `14,387` LOC of the standard library (`std/`, 42 modules at `v0.7.3`), and the multi-language benchmark corpus (`bench/agent_cost/tasks/`). Inspired by `ilo`'s `JOURNEY.md`, this dataset records the natural code an agent reached for, the exact diagnostic code, the required workaround or language fix, the measured BPE token overhead per site (`o200k_base` / `cl100k_base` via `js-tiktoken 1.0.21`), and current resolution status (`FIXED` vs `OPEN — Wave 8E+`).
+An empirical log of recurring first-attempt agent friction patterns observed while authoring `50,418` LOC of the self-hosted compiler (`selfhost/src/`, 142 files), `14,396` LOC of the standard library (`std/`, 43 modules at `v0.7.4`), and the multi-language benchmark corpus (`bench/agent_cost/tasks/`). Inspired by `ilo`'s `JOURNEY.md`, this dataset records the natural code an agent reached for, the exact diagnostic code, the required workaround or language fix, the measured BPE token overhead per site (`o200k_base` / `cl100k_base` via `js-tiktoken 1.0.21`), and current resolution status (`FIXED` vs `OPEN — Wave 8F+`).
 
 ## Summary Matrix
 
 | ID | Friction Pattern | Diagnostic | Status | Per-Site Workaround Cost (`o200k` / `cl100k`) | Retry Cost Impact |
 | --- | --- | --- | --- | ---: | --- |
-| `F01` | Disjoint mutable sub-slices of one array/buffer in a single call (`aead.seal(ss[0..32], ss[32..44], ...)`) | `E132` | `OPEN — Wave 8E+` (mitigated via `std/{aead,x25519}` `_str` helpers) | `+31` / `+31` tok | High (1 repair turn + copy loops) |
+| `F01` | Disjoint mutable sub-slices of one array/buffer in a single call (`aead.seal(ss[0..32], ss[32..44], ...)`) | `E132` | `FIXED in v0.7.4` (constant-disjoint local-array/same-descriptor ranges; dynamic bounds stay `E132`) | `+31` / `+31` tok | Eliminated for constant-bound disjoint slices |
 | `F02` | Fresh-owner scalar/optional field & `Vec`/`Buf` index projection (`_ = mk().n`, `mk().item != none`, `mk_vec()[i]`) | `E131` | `FIXED in v0.7.3` (M3b-4/5; borrowed/owner projections remain `E131`) | `+3` / `+3` tok | Eliminated for fresh scalar/optional/index projections |
-| `F03` | Top-level `str` constants (`DATA = "..."`) rejected as non-const | `E124` | `OPEN — Wave 8E+` | `+4` / `+4` tok | High (common first-attempt fail on data fixtures) |
+| `F03` | Top-level `str` constants (`DATA = "..."`) rejected as non-const | `E124` | `FIXED in v0.7.4` (`.rodata` `str` consts, `.len`, defaults, `match`) | `+4` / `+4` tok | Eliminated across all 6 backends (`-10` `o200k` tok in `bench/agent_cost`) |
 | `F04` | Optional equality `opt == none` / `none == opt` fails late in C11 emit | C11 emit | `FIXED in v0.7.3` (both orders + nested `?T` + owning temp drop) | `+2` / `+2` tok | Eliminated across all 6 backends |
-| `F05` | Narrowing casts on typed expressions (`((i * 37 + 17) & 255) as byte`) | `E116` | `OPEN — Wave 8E+` | `+3` / `+3` tok | Medium (frequent in byte/crypto/parser loops) |
+| `F05` | Narrowing casts on bounded integer results (`&`, `>>`, `%`) | `E116` | `FIXED in v0.7.4` | `+3` / `+3` tok | Eliminated for proven final masks, unsigned shifts & remainders |
 | `F06` | Unbraced `: a; b` inline multi-stmt & `: { ... }` syntax habits | `E017` / `E100` | `FIXED diag in v0.6.5` (rule intentional) | `+1` / `+1` tok | Medium (1 repair turn for Python/Rust transfer) |
 | `F07` | 500-line per-file cap forcing artificial splits across dense modules | Policy (`<=500L`) | `POLICY — Ongoing` | Cross-module qual overhead | Low–Medium (loses `_`-private locality) |
 | `F08` | `qq safety --json` aggregates transitive `std/` `trust` into user `unsafe_blocks` | `qq safety` | `FIXED in v0.7.3` | `+80..250` tok/task if avoiding `std/` | Eliminated (`-718` `o200k` tok across 4 tasks via `root_unsafe_blocks`/`root_uses_mem`) |
@@ -21,41 +21,34 @@ An empirical log of recurring first-attempt agent friction patterns observed whi
 | `F13` | Nested generic `>>` / `>>=` lexing as shift operators | `E011` | `FIXED in v0.6.6` | `+1` / `+1` tok | Eliminated (`Box<Pair<uint, int>>` works bare) |
 | `F14` | Exhaustive `bool` match, `else trap()`/`else { ... }`, and OR-pattern binds | `E107` / `E018` | `FIXED in v0.6.5–v0.7.1` | `+4` / `+4` tok | Eliminated (dead `_:` arms no longer needed) |
 
-## Open Friction Patterns (`OPEN — Wave 8D+`)
+## Recently Resolved & Open Friction Patterns (`v0.7.3 – v0.7.4`)
 
-### `F01` — Disjoint Mutable Sub-Slices of One Buffer in a Single Call (`E132`, `OPEN — Wave 8D+`)
+### `F01` — Disjoint Mutable Sub-Slices of One Buffer in a Single Call (`E132`, `FIXED in v0.7.4` for proven constant ranges)
 
 - **Observed during:** Pure-`qq` cryptography (`std/aead.qq`, `std/x25519.qq`, `std/pq.qq`) and packet slicing where key, nonce, and output slices come from non-overlapping sub-ranges of a single `byte[64]` shared-secret buffer.
 - **Natural first attempt (`29` `o200k` / `30` `cl100k`):** `aead.seal(ss[0..32], ss[32..44], aad[..], pt[..], ct[..], tag[..])?`
-- **Live diagnostic (`v0.7.2`):** `E132: cannot borrow 'ss' as mutable while also borrowed in the same call` (because `[]byte` parameters are mutable slices and `safety_alias` tracks base variable `ss` without proving constant range disjointness `0..32` vs `32..44`).
-- **Required workaround (`60` `o200k` / `61` `cl100k`, `+31` tokens):** Allocate separate stack arrays `k byte[32]; n byte[12]`, copy both ranges in loops, and pass `k[..]`, `n[..]`.
-- **Candidate resolution:** Either accept provably constant-disjoint sub-slices `[a..b]` vs `[c..d]` with `b <= c` in `safety_alias`, or introduce read-only `const []T` slice views so read-only key/nonce parameters do not claim exclusive mutability.
+- **Resolution (`v0.7.4`):** Both compilers now prove constant-range disjointness (`b <= c`) on direct literal/uint-const/omitted slices of the same local scalar array (or same `bytes`/`[]T` descriptor in a two-arg call) passed to a non-retaining function, while tightening implicit whole-array slice coercions and overlapping parameter slices (`5,400/5,400` sweep, `53/53` strict matrix cases in `bench/cases/slices.py`). Dynamic bounds and unrelated named descriptors remain conservatively `E132`.
 
 ### `F02` — Fresh-Owner Field & Index Projection (`E131`, `FIXED in v0.7.3` for fresh scalar/optional/index projections)
 
 - **Observed during:** M3b-3 discarded-owner rollout (`v0.7.2`) and `bench/safety_report.py` regression fixtures (`_ = Handle{1}.n`, `_ = make_buf().len`, `make().item != none`, `mk_vec()[i]`).
-- **Resolution (`v0.7.3`, M3b-4 + M3b-5):** Fresh owning scalar/optional-scalar field projections and fresh `Vec`/`Buf` scalar index reads now preserve the copied value and automatically destroy the temporary owner across all 6 backends (`99/99` & `105/105` allocations freed), while borrowed/owner/unknown-factory projections retain conservative `E131` leak warnings.
+- **Resolution (`v0.7.3` + `v0.7.4`):** Fresh owning scalar/optional-scalar field projections, fresh `Vec`/`Buf` scalar index/`.len`/`.cap` reads, and fresh temporary record constructors now preserve the copied value and automatically destroy the temporary owner across all 6 backends, while borrowed/owner/unknown-factory projections retain conservative `E131` leak warnings.
 
-### `F03` — Top-Level `str` Constants Rejected (`E124`, `OPEN — Wave 8D+`)
+### `F03` — Top-Level `str` Constants (`E124`, `FIXED in v0.7.4`)
 
 - **Observed during:** Authoring `bench/agent_cost/tasks/03_csv_sum/prog.qq`, `04_kv_json/prog.qq`, and `06_cli_filter/prog.qq` (as well as protocol fixtures across `std/`).
-- **Natural first attempt (`14` `o200k` / `14` `cl100k`):** `DATA = "a,b,c\n"` followed by `f() uint: DATA.len`.
-- **Live diagnostic (`v0.7.2`):** `error[E124]: cannot evaluate const 'DATA'` (followed by cascading `E116` errors at every reference site where `DATA` falls back to `uint`).
-- **Required workaround (`18` `o200k` / `18` `cl100k`, `+4` tokens):** Replace top-level string constants with zero-arg functions (`_data() str: "a,b,c\n"`).
-- **Candidate resolution:** Support compile-time immutable `str` constants in `.rodata` (parallel to `const K byte[_] = [...]`) so `DATA = "..."` and `const MAGIC str = "..."` work on the first attempt.
+- **Resolution (`v0.7.4`):** Immutable top-level `str` constants (`DATA = "..."`, `const MAGIC str = "QQ\0v7"`, aliases, forward refs, `DATA.len` in const expressions/array lengths, default params, and `match` patterns including `|` OR arms) now lower cleanly into `.rodata` across Stage 0, Selfhost, and all 6 backends (`examples/reflect_test.qq`, `bench/cases/reflection.py`), removing the `_data() str:` function workarounds from `03_csv_sum`, `04_kv_json`, and `06_cli_filter`.
 
 ### `F04` — Optional `opt == none` Equality (`FIXED in v0.7.3`)
 
 - **Observed during:** Authoring `bench/agent_cost/tasks/07_ringbuf/prog.qq` (`test "ringbuf": assert(r.pop() == none)`).
 - **Resolution (`v0.7.3`):** `?T == none`, `none == ?T`, `?T != none`, and `none != ?T` now lower directly to outer-tag presence checks with single evaluation and automatic cleanup of temporary owning optionals across Stage 0, Selfhost, and all 6 backends (`interp`, `c11`/`native`, `aarch64`, `x86_64`, `wasm32`).
 
-### `F05` — Narrowing Casts on Range-Bounded Typed Expressions (`E116`, `OPEN — Wave 8D+`)
+### `F05` — Bounded Integer Results (`E116`, `FIXED in v0.7.4`)
 
-- **Observed during:** Byte-manipulation loops across `std/sha3.qq`, `std/aead.qq`, `std/json.qq`, and `bench/agent_cost/tasks/05_crc32/prog.qq`.
-- **Natural first attempt (`16` `o200k` / `16` `cl100k`):** `buf[i] = (i * 37 + 17) & 255` (value is provably in `0..=255` via bitmask `& 255`, yet typed as `uint`).
-- **Live diagnostic (`v0.7.2`):** `error[E116]: type mismatch: expected 'byte', got 'uint'`.
-- **Required workaround (`19` `o200k` / `19` `cl100k`, `+3` tokens):** `buf[i] = ((i * 37 + 17) & 255) as byte`.
-- **Candidate resolution:** Keep explicit casts for arbitrary narrowing (preventing silent truncation bugs), while optionally evaluating `tnum`-proved range narrowing (`x & 0xff -> byte`, `x & 0xffff -> half`) only if parity across Stage 0 and selfhost stays simple.
+The CRC32 task stores `buf[i] = (i * 37 + 17) & 255`. This takes 16 tokens with both `o200k_base` and `cl100k_base`. Version 0.7.3 required `buf[i] = ((i * 37 + 17) & 255) as byte`, which took 19 tokens. The updated task takes 85 tokens without its test and 108 including the test on both tokenizers. It prints `1331417882`.
+
+Both checkers accept the assignment when the final operation proves the value fits. A final mask also works for signed inputs. For unsigned `x uint`, both `x >> 56` and `x % 256` fit in a byte. Expressions such as `(x & 255) + 1` can exceed 255 and still need an explicit decision. See `bench/cases/constants.py` for the boundary tests.
 
 ### `F06` — Inline `: a; b` and `: { ... }` Transfer Habits (`E017`, Rule Intentional)
 

@@ -342,6 +342,7 @@ impl Checker<'_> {
 
     fn scan_expr_stack(&self, arena: &Arena, id: ExprId, out: &mut FnInfo) {
         let (e, span) = arena.get_expr(id);
+        if matches!(self.expr_res.get(&id), Some(ExprRes::ConstStr(_))) { out.cur = align_up(out.cur, 8).saturating_add(16); return; }
         match e {
             Expr::AddrOf(inner) => {
                 let mut cur = *inner;

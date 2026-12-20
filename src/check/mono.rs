@@ -11,6 +11,7 @@ impl Checker<'_> {
             let defs = std::mem::take(&mut self.fns[pm.fid.0 as usize].defaults);
             if !defs.is_empty() { self.fns[pm.fid.0 as usize].defaults = defs.into_iter().map(|d| d.map(|e| self.clone_expr(arena, e, pm.mi, &pm.subst))).collect(); }
             let slot = &mut self.fn_bodies[pm.fid.0 as usize]; (slot.2, slot.3, slot.4) = (reqs, ens, body);
+            self.maybe_expand_reflect(arena, pm.fid.0 as usize);
         }
         self.expr_ty.resize(arena.exprs.len(), NO_TY); self.expr_has_err.resize(arena.exprs.len(), false);
     }
@@ -101,6 +102,7 @@ impl Checker<'_> {
         match te {
             TypeExpr::Void => self.types.void,
             TypeExpr::Named(n) => {
+                if let Some(ty) = super::reflect::parse_rf_ty(n) { return ty; }
                 if let Some(s) = subst && let Some(&t) = s.get(n) { return t; }
                 match self.resolve_unqual_type(mi, n, span, report) {
                     Ok(Some(ty)) => ty,
@@ -151,7 +153,8 @@ impl Checker<'_> {
                 let n = match len {
                     ArrayLen::Lit(v) => *v,
                     ArrayLen::Const(cn) => match self.lookup_const_val(mi, cn, span, report) {
-                        Ok(Some((_, raw, _))) => raw,
+                        Ok(Some((ct, raw, _))) if self.types.is_int(ct) => raw,
+                        Ok(Some(_)) => { if report { self.diags.error("E116", span, format!("array length constant '{cn}' must be an integer")); } 0 }
                         Err(()) => 0,
                         Ok(None) => { if report { self.diags.error("E108", span, format!("unknown array length constant '{cn}'")); } 0 }
                     },

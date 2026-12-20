@@ -15,13 +15,21 @@ struct Args:
 
 _takes_val(valued,name str) bool:
  if valued.len==0||name.len==0: return false
- i=0
+ i=0; n0=name[0]; nl=name.len
  while i<valued.len:
   s=i
   while i<valued.len&&valued[i]!=',': i++
-  if i-s==name.len&&valued[s..i]==name: return true
+  if i-s==nl&&valued[s]==n0&&(nl==1||valued[s..i]==name): return true
   if i<valued.len: i++
  false
+
+_is_neg_num(s str) bool:
+ if s.len==0||!str.is_digit(s[0]): return false
+ dots=0
+ for c in s:
+  if c=='.' { dots++; if dots>1: return false }
+  elif !str.is_digit(c): return false
+ true
 
 /// Parses `argv[start..argv.len]`. `valued` is a comma-separated list of flag
 /// names (without leading dashes) that consume the following token as a value
@@ -33,15 +41,17 @@ parse(argv []str,start uint,valued str) Args uses alloc mem:
   a=argv[i]; i++
   if a=="--" { while i<argv.len { rest.push(argv[i]); i++ }; break }
   if a.len>=2&&a[0]=='-':
-   body=a[if a[1]=='-': 2 else: 1..]
-   if body[0]=='-': pos.push(a)
-   elif eq=str.index_of_byte(body,'='):
-    if eq>0 { vals.push(body[eq+1..]); flags.set(body[..eq],vals.len) }
-    else: pos.push(a)
-   elif _takes_val(valued,body):
-    if i<argv.len&&argv[i]!="--" { vals.push(argv[i]); flags.set(body,vals.len); i++ }
+   is_long=a[1]=='-'
+   body=a[if is_long: 2 else: 1..]
+   if body.len==0||body[0]=='-'||body[0]=='=': pos.push(a)
+   elif !is_long&&'0'<=body[0]<='9'&&_is_neg_num(body)&&!_takes_val(valued,body): pos.push(a)
+   else:
+    if body.len>=2:
+     if eq=str.index_of_byte(body,'=') { vals.push(body[eq+1..]); flags.set(body[..eq],vals.len); continue }
+    if _takes_val(valued,body):
+     if i<argv.len&&argv[i]!="--" { vals.push(argv[i]); flags.set(body,vals.len); i++ }
+     elif !flags.has(body): flags.set(body,0)
     elif !flags.has(body): flags.set(body,0)
-   elif !flags.has(body): flags.set(body,0)
   else: pos.push(a)
  Args{=flags vals pos rest}
 
@@ -51,7 +61,7 @@ Args.has(name str) bool uses mem: flags.has(name)
 /// Returns the last value supplied for flag `name`, or `none` if absent/boolean.
 Args.get(name str) ?str uses mem:
  v=flags.get(name)?
- if v>0: vals[v-1] else: none
+ if v>0&&v<=vals.len: vals[v-1] else: none
 
 /// Returns the value supplied for flag `name`, or `def` if absent/boolean.
 Args.get_or(name,def str) str uses mem: get(name) ?? def
@@ -116,3 +126,8 @@ test "cli adversarial edge cases (missing val before --, neg args, empty, repeat
  assert(a6.has("o")&&(a6.get("o") ?? "x")=="")
  a7=parse(av6[..0],0,"o"); assert(a7.pos_len()==0&&a7.rest.len==0)
  a8=parse(av6[..],99,"o"); assert(a8.pos_len()==0&&a8.rest.len==0)
+ // Negative numbers as positionals vs valued flag argument vs -=bad vs duplicate = flags.
+ av9 str[9] = ["qq","-1","-3.14","-o","-42","-k=1","-k=2","-=bad","-1.2.3"]
+ a9=parse(av9[..],1,"o")
+ assert(a9.pos_len()==3&&a9.pos_at(0)=="-1"&&a9.pos_at(1)=="-3.14"&&a9.pos_at(2)=="-=bad")
+ assert((a9.get_i64("o") ?? 0)==-42&&(a9.get_u64("k") ?? 0)==2&&!a9.has("1")&&a9.has("1.2.3"))

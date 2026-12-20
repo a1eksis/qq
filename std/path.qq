@@ -42,7 +42,8 @@ parent(p str) str: dir(p)
 
 /// Returns `p` with its extension replaced by `new_ext` (leading `.` optional; `""` strips).
 with_ext(p,new_ext str) str.Buf uses alloc:
- n=_strip_slash(p); b=base(p[..n])
+ n=_strip_slash(p)
+ b=if n==0: "" elif i=str.last_index_of_byte(p[..n],'/'): p[i+1..n] else: p[..n]
  if b.len==0||b=="."||b==".." { out=str.buf_with_cap(p.len); out.push(p); return out }
  base_n=n-_ext(b).len
  out=str.buf_with_cap(base_n+new_ext.len+1); out.push(p[..base_n])
@@ -68,9 +69,29 @@ join3(a,b,c str) str.Buf uses alloc:
  if bn>0 { out.push(b[..bn]); out.push_byte('/') }
  out.push(c); out
 
+_is_clean(p str) bool:
+ n=p.len
+ if n==0: return false
+ if n==1: return true
+ if p[n-1]=='/': return false
+ i=if p[0]=='/': 1 else: 0
+ while i<n:
+  c=p[i]
+  if c=='/': return false
+  if c=='.':
+   j=i+1
+   if j>=n||p[j]=='/': return false
+   if p[j]=='.':
+    k=j+1
+    if k>=n||p[k]=='/': return false
+  off=str.index_of_byte(p[i..],'/') else return true
+  i+=off+1
+ true
+
 /// Normalizes `p` lexically: collapses `//`, drops `.`, resolves `a/..`,
 /// preserves leading `/` for absolute paths and leading `..` for relative paths.
 norm(p str) str.Buf uses alloc:
+ if _is_clean(p) { out=str.buf_with_cap(p.len); out.push(p); return out }
  out=str.buf_with_cap(if p.len==0: 1 else: p.len)
  abs=is_abs(p)
  if abs: out.push_byte('/')
@@ -94,6 +115,9 @@ norm(p str) str.Buf uses alloc:
   out.push(p[s..i]); if i<p.len: i++
  if out.len==0: out.push_byte('.')
  out
+
+/// Alias for `norm(p)`.
+clean(p str) str.Buf uses alloc: norm(p)
 
 /// Returns true iff `p` is a safe relative path (rejects empty, leading `/` or `\`,
 /// `\`, NUL, `\r`, `\n`, `:`, empty inner `//`, any `..` segment, depth > 64,
@@ -136,3 +160,9 @@ test "path helpers, norm, and is_safe_rel":
  assert(parent("/a/b/c")=="/a/b"&&parent("x")==".")
  we1=with_ext("a/b.qq","c"); we2=with_ext("a/b.qq",".rs"); we3=with_ext("a/b.qq",""); we4=with_ext("a/b","qq"); we5=with_ext("a/.gitignore","bak")
  assert(we1.as_str()=="a/b.c"&&we2.as_str()=="a/b.rs"&&we3.as_str()=="a/b"&&we4.as_str()=="a/b.qq"&&we5.as_str()=="a/.gitignore.bak")
+ // Adversarial edge cases: clean alias, clean fast-path parity, trailing slashes, dot segments, special with_ext.
+ c1=clean("/usr/local/lib/qq/std/path.qq"); c2=clean("a/..b/c"); c3=clean("."); c4=clean("/"); c5=clean("///"); c6=clean("././."); c7=clean("a/."); c8=clean("..a/b")
+ assert(c1.as_str()=="/usr/local/lib/qq/std/path.qq"&&c2.as_str()=="a/..b/c"&&c3.as_str()=="."&&c4.as_str()=="/"&&c5.as_str()=="/"&&c6.as_str()=="."&&c7.as_str()=="a"&&c8.as_str()=="..a/b")
+ we6=with_ext("/","x"); we7=with_ext("","x"); we8=with_ext("a/..","x"); we9=with_ext("a/b.qq/","rs")
+ assert(we6.as_str()=="/"&&we7.as_str()==""&&we8.as_str()=="a/.."&&we9.as_str()=="a/b.rs")
+ assert(ext(".")==""&&ext("a/..")==""&&ext("a/b.qq/")==".qq"&&stem(".")=="."&&stem("a/..")==".."&&!is_safe_rel("./.")&&!is_safe_rel("././")&&is_safe_rel("a/..."))

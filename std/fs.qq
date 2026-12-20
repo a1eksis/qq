@@ -13,19 +13,20 @@ PK_LINK = 3 as int
 /// Owned streaming file handle (call `.close()` or bind with `use`; double-close is a safe no-op).
 struct File: fd int
 
+_free_raw(raw str) uses alloc:
+ if raw.len>0: trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }
+
 /// Owned directory entry list (single heap buffer; call `.close()` or bind with `use`).
 struct DirList: raw str, names vec.Vec<str>
 
-DirList.close() uses alloc:
- trust { if raw.len>0&&raw.ptr as uint!=0: free(raw.ptr as *byte) }
- raw=""
- names.close()
+DirList.close() uses alloc { _free_raw(raw); raw=""; names.close() }
 
 /// Owned line list backed by a single heap buffer (call `.close()` or bind with `use`).
 struct Lines: raw str, items vec.Vec<str>
-Lines.close() uses alloc { trust { if raw.len>0&&raw.ptr as uint!=0: free(raw.ptr as *byte) }; raw=""; items.close() }
+Lines.close() uses alloc { _free_raw(raw); raw=""; items.close() }
 
-_has_nul(s str) bool: if _=str.index_of_byte(s,0): true else: false
+_has_nul(s str) bool: str.index_of_byte(s,0)!=none
+_ok_path(s str) bool: s.len>0&&!_has_nul(s)
 _trim_slash(p str) str { e=p.len; while e>1&&p[e-1]=='/': e--; p[..e] }
 
 _write_fd_all(fd int,data str)!write uses io:
@@ -36,7 +37,7 @@ _write_fd_all(fd int,data str)!write uses io:
   sent+=r as uint
 
 _open_mode(path str,flags,mode uint) File!open uses io:
- !_has_nul(path) else open
+ _ok_path(path) else open
  fd=open_fd(path,flags,mode)
  fd>=0 else open
  File{=fd}
@@ -83,7 +84,7 @@ File.close() uses io:
  if fd>=0 { _=close_fd(fd as uint); fd=-1 }
 
 /// Returns file kind without following symlinks (`PK_*` constants).
-path_kind(path str) int uses io: if path.len==0||_has_nul(path): PK_MISSING else: sys_path_kind(path)
+path_kind(path str) int uses io: if !_ok_path(path): PK_MISSING else: sys_path_kind(path)
 is_file(path str) bool uses io: path_kind(path)==PK_FILE
 is_dir(path str) bool uses io: path_kind(path)==PK_DIR
 is_symlink(path str) bool uses io: path_kind(path)==PK_LINK
@@ -109,19 +110,17 @@ read_buf(path str) str.Buf!open|read uses io alloc:
   return b
  tmp byte[4096]
  while true:
-  r=trust { read_fd(f.fd as uint,tmp.ptr,4096) }
-  r>=0&&r<=4096 else read
+  r=f.read(tmp[..])?
   if r==0: break
-  b.push(tmp[..(r as uint)] as str)
+  b.push(tmp[..r] as str)
  b
 
 _split_nul(raw str) vec.Vec<str> uses alloc:
  names=vec.new<str>(); i=0
  while i<raw.len:
-  st=i
-  while i<raw.len&&raw[i]!=0: i++
-  if i>st: names.push(raw[st..i])
-  if i<raw.len: i++
+  end=if off=str.index_of_byte(raw[i..],0): i+off else: raw.len
+  if end>i: names.push(raw[i..end])
+  i=end+1
  names
 
 /// Reads an entire file into a heap-allocated `str` (caller may `free(s.ptr as *byte)`).
@@ -151,26 +150,26 @@ write_all(path str,data str)!open|write uses io: _write_file(path,data,1)?
 /// Appends `data` to `path`, creating it if absent.
 append_all(path str,data str)!open|write uses io: _write_file(path,data,3)?
 
-exists(path str) bool uses io: path.len>0&&!_has_nul(path)&&file_exists(path)
-remove(path str)!io uses io: !_has_nul(path)&&remove_file(path)==0 else io
-make_dir(path str)!io uses io { p=_trim_slash(path); if p.len==0||_has_nul(p) { fail io }; k=sys_path_kind(p); if k==PK_FILE||k==PK_OTHER { fail io }; mkdir(p)==0&&sys_path_kind(p)==PK_DIR else io }
-make_exec(path str)!io uses io: !_has_nul(path)&&chmod_exec(path)==0 else io
-rename(old str,new str)!io uses io: !_has_nul(old)&&!_has_nul(new)&&sys_rename(old,new)==0 else io
-remove_dir(path str)!io uses io: !_has_nul(path)&&sys_rmdir(path)==0 else io
+exists(path str) bool uses io: _ok_path(path)&&file_exists(path)
+remove(path str)!io uses io: _ok_path(path)&&remove_file(path)==0 else io
+make_dir(path str)!io uses io { p=_trim_slash(path); if !_ok_path(p) { fail io }; k=sys_path_kind(p); if k==PK_FILE||k==PK_OTHER { fail io }; mkdir(p)==0&&sys_path_kind(p)==PK_DIR else io }
+make_exec(path str)!io uses io: _ok_path(path)&&chmod_exec(path)==0 else io
+rename(old str,new str)!io uses io: _ok_path(old)&&_ok_path(new)&&sys_rename(old,new)==0 else io
+remove_dir(path str)!io uses io: _ok_path(path)&&sys_rmdir(path)==0 else io
 
 /// Resolves canonical absolute path (caller frees `s.ptr as *byte`).
-real_path(path str) str!io uses io alloc { !_has_nul(path) else io; return sys_realpath(path) else io }
+real_path(path str) str!io uses io alloc { _ok_path(path) else io; return sys_realpath(path) else io }
 
 /// Lists directory entries (excluding `.` and `..`). Single heap allocation.
 list_dir(path str) DirList!io uses io alloc:
- !_has_nul(path) else io
+ _ok_path(path) else io
  raw=sys_read_dir(path) else io
  if raw.len==0 { trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }; return DirList{} }
  DirList{=raw names=_split_nul(raw)}
 
 _mkdir_all_d(path str,depth uint)!io uses io:
  p=_trim_slash(path)
- if p.len==0||depth>128||_has_nul(p): fail io
+ if !_ok_path(p)||depth>128: fail io
  k=sys_path_kind(p)
  if k==PK_DIR: return
  if k==PK_FILE||k==PK_OTHER: fail io
@@ -207,7 +206,7 @@ _remove_all_d(path str,depth uint)!io uses io alloc:
 /// Recursively removes `path` without ever following symlinks (depth capped at 128).
 remove_all(path str)!io uses io alloc:
  p=_trim_slash(path)
- if p.len==0||_has_nul(p): fail io
+ if !_ok_path(p)||p=="/": fail io
  _remove_all_d(p,0)?
 
 _hex_n(v uint) byte:
@@ -226,7 +225,7 @@ _publish(tp,dst str,exec_bit bool)!io uses io:
 copy_file(src str,dst str)!io uses io: copy_file_ex(src,dst,false)?
 /// When requested, set mode 0755 on the copy before publishing it.
 copy_file_ex(src,dst str,exec_bit bool)!io uses io:
- if src.len==0||dst.len==0||dst[dst.len-1]=='/'||_has_nul(src)||_has_nul(dst): fail io
+ if !_ok_path(src)||!_ok_path(dst)||dst[dst.len-1]=='/': fail io
  if sys_path_kind(src)!=PK_FILE||!_can_replace(dst): fail io
  if src==dst { if exec_bit { chmod_exec(dst)==0 else io }; return }
  dir=str.path_dir(dst)
@@ -237,12 +236,13 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  rnd byte[16]
  dfd=-1
  tlen=0
+ pfx=".qqcp."
  for _..16:
   trust { sys_random(rnd.ptr,16) }==0 else io
-  trust { memcpy(tbuf.ptr,dir.ptr,dir.len) }
+  for i..dir.len: tbuf[i]=dir[i]
   pos=dir.len
-  if dir[dir.len-1]!='/' { tbuf[pos]='/'; pos++ }
-  trust { memcpy((tbuf.ptr as uint+pos) as *byte,".qqcp.".ptr,6) }; pos+=6
+  if dir.len>0&&dir[dir.len-1]!='/' { tbuf[pos]='/'; pos++ }
+  for i..6 { tbuf[pos]=pfx[i]; pos++ }
   k=8
   while k>0 { k--; tbuf[pos]=_hex_n(pid>>(k*4)); pos++ }
   tbuf[pos]='.'; pos++
@@ -257,10 +257,9 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  buf byte[65536]
  ok=true
  while true:
-  r=trust { read_fd(sf.fd as uint,buf.ptr,65536) }
-  if r<0||r>65536 { ok=false; break }
+  r=sf.read(buf[..]) !read { ok=false; break }
   if r==0: break
-  _write_fd_all(dfd,buf[..(r as uint)] as str) !write { ok=false; break }
+  _write_fd_all(dfd,buf[..r] as str) !write { ok=false; break }
  if close_fd(dfd as uint)!=0||!ok { _=remove_file(tp); fail io }
  _publish(tp,dst,exec_bit)?
 
@@ -280,7 +279,7 @@ _push_rand_hex(b *str.Buf,nb uint)!io uses io alloc:
 write_atomic(path,data str)!open|write|io uses io alloc: write_atomic_ex(path,data,0o600,false)?
 /// Create with `mode` subject to umask, optionally setting 0755 before publishing.
 write_atomic_ex(path,data str,mode uint,exec_bit bool)!open|write|io uses io alloc:
- if path.len==0||path[path.len-1]=='/'||_has_nul(path)||!_can_replace(path): fail io
+ if !_ok_path(path)||path[path.len-1]=='/'||!_can_replace(path): fail io
  tb=str.buf_new()
  for _..16:
   tb.clear(); _push_join(&tb,str.path_dir(path),".qq.tmp.")
@@ -322,7 +321,7 @@ temp_dir_new(prefix str) str.Buf!io uses io alloc:
 /// `PK_LINK` symlinks; depth capped at 128).
 walk_dir(root str) DirList!io uses io alloc:
  r=_trim_slash(root)
- if r.len==0||_has_nul(r)||sys_path_kind(r)!=PK_DIR: fail io
+ if !_ok_path(r)||sys_path_kind(r)!=PK_DIR: fail io
  pool=str.buf_new(); stk=str.buf_new(); cur=str.buf_new()
  offs=vec.new<uint>(); deps=vec.new<uint>()
  offs.push(0); deps.push(0); stk.push(r)
@@ -420,6 +419,12 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  n1=false; nf=open(np) !open { n1=true; File{fd=-1} }; assert(n1)
  n2=false; write_all(np,"x") !open { n2=true } !_ { assert(false) }; assert(n2)
  n3=false; remove_all(np) !io { n3=true }; assert(n3&&is_file(lf.as_str()))
+ // Guard against destructive remove_all("/" / "///") and empty/NUL/trailing-slash paths.
+ r_root=false; remove_all("/") !io { r_root=true }; assert(r_root)
+ r_root3=false; remove_all("///") !io { r_root3=true }; assert(r_root3)
+ r_nul=false; rename(np,lf.as_str()) !io { r_nul=true }; assert(r_nul)
+ l_nul=false; _ld=list_dir(np) !io { l_nul=true; DirList{} }; assert(l_nul)
+ wa_tr=false; write_atomic("foo/","x") !io { wa_tr=true } !_ { assert(false) }; assert(wa_tr)
  n4=false; mkdir_all("") !io { n4=true }; assert(n4); mkdir_all("/")?
  n5=false; mkdir_all(lf.as_str()) !io { n5=true }; assert(n5)
  ts=str.buf_new(); _push_join(&ts,td.as_str(),"tr/sub/"); mkdir_all(ts.as_str())?

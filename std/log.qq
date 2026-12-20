@@ -75,5 +75,9 @@ test "log NDJSON escaping, non-finite floats, and level filtering":
  assert(level_name(DEBUG)=="debug"&&level_name(INFO)=="info"&&level_name(WARN)=="warn"&&level_name(ERR)=="err"&&level_name(OFF)=="off")
  assert((parse_level("DEBUG") ?? 9)==DEBUG&&(parse_level("Warning") ?? 9)==WARN&&(parse_level("ERROR") ?? 9)==ERR&&(parse_level("off") ?? 9)==OFF)
  if _=parse_level("bogus"): assert(false)
- // Negative fd emit_fd safely closes without writing to invalid fd.
- e2=event("warn","drop"); e2.emit_fd(-1)
+ // Negative fd emit_fd safely closes without writing to invalid fd; NUL/CRLF injection hygiene.
+ e2=event("warn","drop"); e2.emit_fd(-1); e2.emit_fd(-1)
+ e3=event("err\n{\"fake\":1}","a\x00b\r\nc"); e3.ks("k\n\x00","v\r\n\x00"); e3.buf.push_byte('}')
+ s3=e3.buf.as_str(); assert(json.validate(s3))
+ for b in s3: assert(b!=0&&b!='\n'&&b!='\r')
+ set_level(99); assert(!enabled(ERR)&&level_name(99)=="off"); set_level(DEBUG)

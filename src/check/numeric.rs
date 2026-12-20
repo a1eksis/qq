@@ -81,6 +81,33 @@ impl Checker<'_> {
         Some(ty)
     }
 
+    // Prove a bound only at the value's destination. Subexpressions keep their width.
+    pub(super) fn fits_result(&self, arena: &Arena, id: ExprId, from: TyId, to: TyId) -> bool {
+        let Expr::Binary { op, lhs, rhs } = *arena.get_expr(id).0 else { return false };
+        let Ty::Int { bits, signed } = *self.types.get(to) else { return false };
+        let Ty::Int { bits: width, signed: sign } = *self.types.get(from) else { return false };
+        let positive = bits - u8::from(signed);
+        let ty = |e: ExprId| self.expr_ty[e.0 as usize];
+        if !self.types.is_int(ty(lhs)) || !self.types.is_int(ty(rhs)) { return false; }
+        let bound = u64::MAX >> (64 - positive.min(width - u8::from(sign)));
+        let number = |e: ExprId| {
+            let n = match (arena.get_expr(e).0, self.expr_res.get(&e)) {
+                (Expr::Char(c), _) => u64::from(*c),
+                (Expr::Int(n), _) | (_, Some(ExprRes::Const(n) | ExprRes::TypeSize(n) | ExprRes::TypeAlign(n))) => *n,
+                _ => return None,
+            };
+            let Ty::Int { bits, signed } = *self.types.get(ty(e)) else { return None };
+            (n <= u64::MAX >> (64 - bits + u8::from(signed))).then_some(n)
+        };
+        match op {
+            BinOp::And => [lhs, rhs].into_iter().any(|e| number(e).is_some_and(|n| n <= bound)),
+            BinOp::Shr if !sign => number(rhs).is_some_and(|n| (n & 63) + u64::from(positive) >= u64::from(width)),
+            BinOp::Rem if !sign && !self.types.is_signed(ty(lhs)) =>
+                number(rhs).is_some_and(|n| n != 0 && n - 1 <= bound),
+            _ => false,
+        }
+    }
+
     fn rank(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Rank {
         match arena.get_expr(id).0 {
             Expr::Int(_) | Expr::None | Expr::DotIdent(_) => Rank::Positive,

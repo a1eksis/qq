@@ -91,7 +91,7 @@ impl Checker<'_> {
                 let tt = self.resolve_type_ctx(ctx, ty, span);
                 let is_if = self.types.is_iface(tt);
                 let it = self.check_expr(arena, ctx, *inner, (is_if || tt == self.types.str_).then_some(tt));
-                if is_if { self.check_compat_expr(ctx, *inner, it, tt, span); }
+                if is_if { self.check_compat_expr(arena, ctx, *inner, it, tt, span); }
                 else if self.cast_needs_mem(arena, ctx, *inner, it, tt) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
                 tt
             }
@@ -163,7 +163,7 @@ impl Checker<'_> {
                     let lt = self.check_expr(arena, ctx, *lhs, lexp);
                     let unwrapped = self.types.unwrap_opt(lt).unwrap_or(lt);
                     let rt = self.check_expr(arena, ctx, *rhs, Some(unwrapped));
-                    self.check_compat_expr(ctx, *rhs, rt, unwrapped, arena.get_expr(*rhs).1);
+                    self.check_compat_expr(arena, ctx, *rhs, rt, unwrapped, arena.get_expr(*rhs).1);
                     unwrapped
                 };
                 if self.const_arr_exprs.contains(lhs) || self.const_arr_exprs.contains(rhs) { self.const_arr_exprs.insert(id); }
@@ -301,10 +301,21 @@ impl Checker<'_> {
 
     fn check_field(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, base: ExprId, name: &str, exp: (Option<TyId>, u8)) -> TyId {
         let (span, as_callee) = (arena.get_expr(id).1, exp.1 & MODE_CALLEE != 0);
-        if (name == "size" || name == "align" || name == "has_close") && let Some(ty) = self.resolve_type_expr_node(arena, ctx, base) {
-            if name == "has_close" { let h = u64::from(self.has_close(ty)); if ctx.report { self.expr_res.insert(id, ExprRes::Const(h)); } return self.types.bool_; }
-            if ctx.report { let r = self.size_align_res(ty, name == "size"); self.expr_res.insert(id, r); }
-            return self.types.u64_;
+        if super::reflect::is_any_type_prop(name)
+            && let Some(ty) = self.resolve_type_expr_node(arena, ctx, base)
+            && let Some((rty, cv)) = self.eval_type_prop(ty, name, true)
+        {
+            if ctx.report {
+                let res = match (name, cv) {
+                    ("size", super::fx::ConstVal::Int(v)) => ExprRes::TypeSize(v as u64),
+                    ("align", super::fx::ConstVal::Int(v)) => ExprRes::TypeAlign(v as u64),
+                    (_, super::fx::ConstVal::Int(v)) => ExprRes::Const(v as u64),
+                    (_, super::fx::ConstVal::Str(i)) => ExprRes::ConstStr(i),
+                    (_, super::fx::ConstVal::Float(f)) => ExprRes::FloatConst(f),
+                };
+                self.expr_res.insert(id, res);
+            }
+            return rty;
         }
         let prev_d = self.diags.items.len();
         if let Some((eid, idx)) = self.resolve_enum_field_base(arena, ctx, base, name, span) {
@@ -318,7 +329,16 @@ impl Checker<'_> {
         }
         let bt = self.check_expr(arena, ctx, base, None);
         if (name == "len" || name == "ptr") && (self.types.is_slice_like(bt) || matches!(self.types.get(bt), Ty::Array { .. })) {
-            if name == "len" { if ctx.report { self.expr_res.insert(id, ExprRes::SliceLen); } return self.types.u64_; }
+            if name == "len" {
+                if ctx.report {
+                    let res = match self.expr_res.get(&base) {
+                        Some(&ExprRes::ConstStr(i)) => ExprRes::Const(self.const_strs[i as usize].len() as u64),
+                        _ => ExprRes::SliceLen,
+                    };
+                    self.expr_res.insert(id, res);
+                }
+                return self.types.u64_;
+            }
             ctx.used_effects = ctx.used_effects.union(Effects::MEM);
             if ctx.report { self.expr_res.insert(id, ExprRes::SlicePtr); }
             let is_c = matches!(self.types.get(bt), Ty::Str) || self.is_const_lvalue(arena, ctx, base);
@@ -386,7 +406,7 @@ impl Checker<'_> {
             }
             let ft = slot.map(|k| info.fields[k].ty);
             let vt = self.check_expr(arena, ctx, lf.value, ft);
-            if let Some(exp) = ft { self.check_compat_expr(ctx, lf.value, vt, exp, fspan); }
+            if let Some(exp) = ft { self.check_compat_expr(arena, ctx, lf.value, vt, exp, fspan); }
         }
         st
     }
@@ -400,11 +420,11 @@ impl Checker<'_> {
         let Some(&first) = elems.first() else { return self.types.array(elem_exp.unwrap_or(self.types.u64_), 0); };
         let ft = self.check_expr(arena, ctx, first, elem_exp);
         let mut et = elem_exp.unwrap_or(ft);
-        if let Some(exp) = elem_exp { self.check_compat_expr(ctx, first, ft, exp, arena.get_expr(first).1); }
+        if let Some(exp) = elem_exp { self.check_compat_expr(arena, ctx, first, ft, exp, arena.get_expr(first).1); }
         for &el in &elems[1..] {
             let t = self.check_expr(arena, ctx, el, Some(et));
             if elem_exp.is_none() && self.types.can_widen(et, t) { et = t; }
-            else { self.check_compat_expr(ctx, el, t, et, arena.get_expr(el).1); }
+            else { self.check_compat_expr(arena, ctx, el, t, et, arena.get_expr(el).1); }
         }
         if ctx.report && et == self.types.void { return self.value_error(ctx, arena.get_expr(first).1); }
         let et_in = self.types.unwrap_opts(et);

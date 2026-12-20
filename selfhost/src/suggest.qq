@@ -1,4 +1,4 @@
-/// One unambiguous spelling correction, for review only.
+/// Type diagnostics and unambiguous spelling corrections for review.
 
 import ast.*; import tys.*
 
@@ -69,6 +69,23 @@ name(fc *chk.FnCtx,ex Expr,mi uint,call bool) uses io mem alloc:
  c=_decls(c,fc,if mi==NO: fc.module else: mi,"",call)
  _report(fc.sm.ctx,ex,c,"E108",if call: "undefined function '" elif mi==NO: "undefined identifier '" else: "undefined symbol '")
 
+typed(sm *Sema, code str, fi, ln, col uint, prefix str, ty uint, suffix str="") uses alloc mem io:
+ if sm.ctx.silent { err_code(sm.ctx, code, fi, ln, col, ""); return }
+ msg = f"{prefix} '{sm.fmt_ty(ty)}'{suffix}"
+ err_code(sm.ctx, code, fi, ln, col, sm.ctx.sp.take(&msg))
+
+const_mismatch(sm *Sema, name str, cv consts.CVal, cty, fi, ln, col uint, bad_range bool=false) bool uses alloc mem io:
+ sb = str.buf_new()
+ if name.len == 0: sb.push("const array element") else: sb.push(f"constant '{name}'")
+ expected = sm.fmt_ty(cty)
+ if bad_range:
+  sb.push(" value ")
+  if cv.ovf: sb.push("overflow") else { if cv.is_neg: sb.push_byte('-'); sb.push_u64(cv.mag) }
+  sb.push(f" out of range for '{expected}'")
+ else: sb.push(f" type mismatch: expected '{expected}', got '{sm.fmt_ty(cv.ty)}'")
+ err_code(sm.ctx, "E116", fi, ln, col, sm.ctx.sp.take(&sb))
+ false
+
 member(fc *chk.FnCtx,ex Expr,bt uint,call bool) uses io mem alloc:
  c=Choice{want=ex.s}; sm=fc.sm; sid=sm.struct_of(bt)
  if sid!=NO: c=_fields(c,fc,sid,call)
@@ -79,7 +96,9 @@ member(fc *chk.FnCtx,ex Expr,bt uint,call bool) uses io mem alloc:
   if eid!=NO:
    en=&sm.enums[eid]
    c=_decls(c,fc,en.module,if en.is_mono: en.orig_name else: en.name,true)
- _report(sm.ctx,ex,c,"E109",if call: "no method '" else: "no field or method '")
+ kind=if call: "method" else: "field or method"
+ use prefix=f"type '{sm.fmt_ty(bt)}' has no {kind} '"
+ _report(sm.ctx,ex,c,"E109",prefix.as_str())
 
 variant(fc *chk.FnCtx,ex Expr,eid uint) uses io mem alloc:
  c=Choice{want=ex.s}; sm=fc.sm

@@ -428,12 +428,16 @@ _fresh_constructor(sm *Sema, id uint) bool:
  if ex.kind == EK_STRUCT:
   for i..ex.c { if !_fresh_constructor(sm, sm.ctx.lfields[ex.b + i].val): return false }
   return true
+ if ex.kind == EK_CALL:
+  ci = sm.einfo[ex.a]; ty = sm.einfo[id].ty
+  if ci.rk != RK_FN || sm.fns[ci.r1].recv != NO || !safety_field.simple_call(sm, id): return false
+  return _plain(sm, ty) || (safety_field.scalar_storage(sm, ty) && safety_field.fresh_storage(sm, ci.r1, ty))
  if ex.kind == EK_FSTR:
   for i..ex.c { if fstr.expr_may_exit(sm.ctx, sm.ctx.ids[ex.a + i]): return false }
   return true
  _plain(sm, sm.einfo[id].ty) && !fstr.expr_may_exit(sm.ctx, id)
 
-_fresh_base(sm *Sema, base uint, index bool) bool:
+_fresh_base(sm *Sema, base uint, storage bool) bool:
  id = base
  while true:
   ex = &sm.ctx.exprs[id]
@@ -447,7 +451,7 @@ _fresh_base(sm *Sema, base uint, index bool) bool:
   f = &sm.fns[ci.r1]
   if f.recv != NO: return false
   n = f.body_n; start = f.body_s; fid = ci.r1
-  if index && safety_field.fresh_storage(sm, fid, sm.einfo[base].ty): return true
+  if storage && safety_field.fresh_storage(sm, fid, sm.einfo[base].ty): return true
   v = safety_pointer.getter_result(sm, fid)
   if v == NO && n == 2:
    first = sm.ctx.stmts[sm.ctx.ids[start]]; last = sm.ctx.stmts[sm.ctx.ids[start + 1]]
@@ -460,6 +464,7 @@ plan_projection(sc *SCtx, id, base uint, dest byte) uses alloc mem io:
  sm = sc.sm
  if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, base):
   index = sm.ctx.exprs[id].kind == EK_INDEX
-  copy = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
-  if copy && _fresh_base(sm, base, index) { note_temp(sc, base, sc.in_trust, false, index); return }
+  storage = safety_field.scalar_storage(sm, sm.einfo[base].ty)
+  copy = if index: storage else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
+  if copy && _fresh_base(sm, base, storage) { note_temp(sc, base, sc.in_trust, false, index); return }
  safety_borrow.warn_projection(sc, base)

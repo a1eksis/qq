@@ -6,7 +6,7 @@ struct ArmRes: ty uint, ca, div bool
 const_disallowed_ty(sm *Sema, ty uint) bool:
  if ty == NO: return true
  t = sm.tys[ty]; k = t.kind
- !(k == K_INT || k == K_FLOAT || k == K_BOOL || (k == K_ENUM && !sm.enums[t.a].is_tagged))
+ !(k == K_INT || k == K_FLOAT || k == K_BOOL || k == K_STR || (k == K_ENUM && !sm.enums[t.a].is_tagged))
 
 block_has_const_arr(sm *Sema, s, n uint) bool:
  if n == 0: return false
@@ -57,7 +57,7 @@ unify_arm(fc *chk.FnCtx, a ArmRes, et, bs, bn uint, req_c, strict_v bool, fi, ln
  if a.ty == T_VOID || et == T_VOID:
   oth = if a.ty == T_VOID: et else: a.ty
   if req_c && fc.report && (strict_v || has_nonnull_default0(sm, oth)):
-   err_code(sm.ctx, "E116", fi, ln, col, "incompatible branch types: expected value, got 'void'")
+   suggest.typed(sm, "E116", fi, ln, col, "incompatible branch types: expected", oth, ", got 'void'")
   return ArmRes{ty=if strict_v: oth else: T_VOID ca=ca div=false}
  u = sm.unify(a.ty, et); uin = sm.unwrap_opts(u); uk = sm.tys[uin].kind
  if req_c && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && ca && (uk == K_SLICE || uk == K_BYTES):
@@ -94,13 +94,12 @@ check_fn_tail(fc *chk.FnCtx, fid, tail, before uint) uses alloc mem io:
  if f.ret == T_VOID || f.ret == T_ERR: return
  if !f.ret_inf && tail != T_VOID && f.body_n > 0:
   ls = sm.ctx.stmts[sm.ctx.ids[f.body_s + f.body_n - 1]]
-  // check_stmt has already validated a typed expression tail.
-  if ls.kind != SK_EXPR: check_tail_compat(fc, f.body_s, f.body_n, tail, f.ret, ls.file, ls.line, ls.col)
+  check_tail_compat(fc, f.body_s, f.body_n, tail, f.ret, ls.file, ls.line, ls.col)
  if !fc.report || sm.ctx.errs != before: return
  // The first empty return may precede the value that determines the result type.
  if fc.empty_return != NO:
   st = sm.ctx.stmts[fc.empty_return]
-  err_code(sm.ctx, "E116", st.file, st.line, st.col, "missing return value")
+  suggest.typed(sm, "E116", st.file, st.line, st.col, "missing return value of type", f.ret)
   return
  // A partial match may default to zero only if that will not fabricate an owner.
  if !block_exits(sm, f.body_s, f.body_n, tail != T_VOID) && (tail == T_VOID || has_nonnull_default0(sm, f.ret) || zero_closes(sm, f.ret)):

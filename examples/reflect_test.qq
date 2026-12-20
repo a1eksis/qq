@@ -1,0 +1,145 @@
+import std/str
+import std/json
+
+const GREET str = HELLO
+const HELLO = "hello"
+const MAGIC str = "QQ\0v7"
+const MAGIC_LEN uint = MAGIC.len
+const UTF8_TAG str = "π=3"
+const HDR byte[MAGIC_LEN] = [81, 81, 0, 118, 55]
+
+struct Inner:
+  a int
+  b bool
+
+struct User:
+  name str
+  age int
+  active bool
+  inner Inner
+
+ty_kind<T>() str: T.kind
+ty_fcount<T>() uint: T.field_count
+ty_is_ptr<T>() bool: T.is_pointer
+
+enum Mode:
+  kind
+  fast
+
+def_greet(s str = GREET) str: s
+
+classify_tag(s str) uint:
+  match s:
+    HELLO | UTF8_TAG: 1
+    MAGIC: 2
+    _: 0
+
+to_json<T>(v *T, b *str.Buf) uses alloc:
+  if T.kind == "struct":
+    b.push("{")
+    for i, f in T.fields:
+      if i > 0: b.push(",")
+      json.push_str(b, f.name)
+      b.push(":")
+      to_json<f.type>(f.ptr(v), b)
+    b.push("}")
+  elif T.kind == "tuple":
+    b.push("[")
+    for i, f in T.fields:
+      if i > 0: b.push(",")
+      to_json<f.type>(f.ptr(v), b)
+    b.push("]")
+  elif T.kind == "str":
+    json.push_str(b, *v)
+  elif T.kind == "bool":
+    if *v: b.push("true")
+    else: b.push("false")
+  elif T.is_int:
+    if T.is_signed: b.push_i64(*v as int)
+    else: b.push_u64(*v as uint)
+  else:
+    b.push("null")
+
+eq<T>(a *T, b *T) bool:
+  if T.kind == "struct" || T.kind == "tuple":
+    for f in T.fields:
+      if !eq<f.type>(f.ptr(a), f.ptr(b)): return false
+    true
+  else:
+    *a == *b
+
+zero_ints<T>(v *T):
+  for f in T.fields:
+    if f.type.is_int:
+      *f.ptr(v) = 0
+    elif f.type.kind == "struct":
+      zero_ints<f.type>(f.ptr(v))
+
+field_summary<T>() uint:
+  total uint = 0
+  for i, f in T.fields:
+    if i == 1: continue
+    total += f.name.len + f.offset
+    if i == 2: break
+  total
+
+kind_code<T>() uint:
+  match T.kind:
+    "int": 1
+    "str": 2
+    "struct": 3
+    "tuple": 4
+    _: 9
+
+test "f03 top-level str constants":
+  assert(GREET == "hello")
+  assert(def_greet() == "hello")
+  assert(MAGIC_LEN == 5)
+  assert(MAGIC.len == 5)
+  assert(MAGIC[2] == 0)
+  assert(HDR[0] == 81 && HDR[2] == 0 && HDR[4] == 55)
+  assert(UTF8_TAG.len == 4)
+  assert(classify_tag("hello") == 1)
+  assert(classify_tag("π=3") == 1)
+  assert(classify_tag("QQ\0v7") == 2)
+  assert(classify_tag("other") == 0)
+
+test "reflection phase 1 type properties":
+  assert(int.name == "int" && int.kind == "int" && int.is_int && int.is_signed && !int.is_float)
+  assert(uint.is_int && !uint.is_signed && uint.field_count == 0)
+  assert(f64.is_float && !f64.is_int && f64.kind == "float" && f64.name == "f64")
+  assert(str.name == "str" && str.kind == "str" && str.field_count == 0)
+  assert(User.name == "User" && User.kind == "struct" && User.field_count == 4)
+  assert(Mode.variant_count == 2 && Mode.kind == Mode.kind)
+  assert(ty_kind<(int, str)>() == "tuple" && ty_fcount<(int, str)>() == 2)
+  assert(ty_is_ptr<*int>() && ty_kind<byte[4]>() == "array" && str.Buf.has_close && !User.has_close)
+  assert(kind_code<int>() == 1 && kind_code<str>() == 2 && kind_code<User>() == 3)
+  assert(kind_code<(int, str)>() == 4 && kind_code<bool>() == 9)
+
+test "reflection phase 2 generic json eq zero_ints and loops":
+  u = User{name="ada", age=36, active=true, inner=Inner{a=-7, b=false}}
+  u2 = User{name="ada", age=36, active=true, inner=Inner{a=-7, b=false}}
+  u3 = User{name="ada", age=36, active=true, inner=Inner{a=-8, b=false}}
+  assert(eq<User>(&u, &u2))
+  assert(!eq<User>(&u, &u3))
+
+  b = str.buf_new()
+  to_json<User>(&u, &b)
+  assert(b.as_str() == "{\"name\":\"ada\",\"age\":36,\"active\":true,\"inner\":{\"a\":-7,\"b\":false}}")
+
+  pair = (42 as int, "ok")
+  pb = str.buf_new()
+  to_json<(int, str)>(&pair, &pb)
+  assert(pb.as_str() == "[42,\"ok\"]")
+
+  zero_ints<User>(&u)
+  assert(u.age == 0 && u.inner.a == 0 && u.active && u.name == "ada")
+
+  assert(field_summary<User>() == (4 + 0) + (6 + 24))
+  assert(field_summary<int>() == 0)
+  seen uint = 0
+  for f in Inner.fields:
+    seen += f.name.len
+    if f.type.is_int:
+      assert(f.get(u2.inner) == -7)
+  assert(seen == 2)

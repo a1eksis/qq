@@ -1,0 +1,57 @@
+"""Checked calls only. No runtime or host capabilities are needed."""
+from . import Case
+
+
+def _check(name, calls, code="", **options):
+    params = "p *uint, cp const *uint, b *byte, cb const *byte, u uint, i int"
+    src = "".join(
+        f"f{n}({params}) uses io alloc mem net sync panic mmio:\n {call}\n return\n"
+        for n, call in enumerate(calls)
+    )
+    return Case("builtin_" + name, "cap", "check", "err:" + code if code else "pass", src,
+                min_count=len(calls), selfhost_strict=True, **options)
+
+
+CASES = [
+    _check("arity", (
+        "sizeof()", "alignof(uint,0)", "uint()", "load()", "store(p)", "memzero(b)",
+        "memcpy(b,cb)", "alloc()", "puts()", 'eputs("s",1)', "print_u()", "print_i(i,0)",
+        "print_f()", "write_fd(i,cb)", "read_fd(i,b)", 'open_fd("x",0)', "close_fd()",
+        "file_size(i,0)", "file_exists()", "arg()", "run_proc(p)", 'getenv("x",0)',
+        "exit()", "assert(true,0)", "trap(0)", "align_up(u)",
+    ), "E111", must_contain=("'store' expects 2 argument(s), got 1", "'trap' expects 0 argument(s), got 1")),
+    _check("arity_runtime", (
+        "free()", "realloc(b)", "args_len(0)", "remove_file()", "mkdir()", "chmod_exec()",
+        "clock_ns(1)", "sys_path_kind()", "sys_read_dir()", "sys_rename()", "sys_rmdir()",
+        "sys_realpath()", "sys_getpid(1)", "atomic_load()", "atomic_store(p)", "atomic_add()",
+        "atomic_sub()", "atomic_xchg()", "atomic_cas(p,u)", "thread_spawn(u)", "thread_join()",
+        "sleep_ns()", "cpu_count(0)", "mutex_new(0)", "mutex_free()", "mutex_lock()",
+        "mutex_unlock()", "cond_new(0)", "cond_free()", "cond_wait()", "cond_signal()",
+        "cond_broadcast()", "tcp_listen()", "tcp_connect()", "tcp_local_port()", "tcp_accept()",
+        "fd_set_nonblock()", "poll_fds()", "crc32_u8()", "crc32_u32()", "crc32_u64()",
+        "popcnt()", "clz()", "ctz()", "bswap32()", "bswap64()", "sys_random()", "asm_u32()",
+        "sha256_block()", "drop_val()", "umulh()",
+    ), "E111"),
+    _check("types", (
+        "puts(1)", 'print_u("x")', "print_f(true)", "assert(1)", "alloc(false)",
+        'align_up(u,"x")', "getenv(true)", "sys_read_dir(1)", 'open_fd("x",0,true)',
+        "arg(false)", "atomic_store(p,true)", 'popcnt("x")', "sleep_ns(true)",
+        'tcp_connect("x",false)', "fd_set_nonblock(i,1)", "thread_spawn(false,u)",
+    ), "E116"),
+    _check("pointers", (
+        "load(u)", "store(u,u)", "store(p,false)", "memzero(u,1)", "memzero(b,true)",
+        "memcpy(b,u,1)", "memcpy(b,cb,false)", "atomic_load(u)", "free(u)",
+        "realloc(b,false)", "close_fd(false)", "read_fd(i,u,1)", "write_fd(i,cb,false)",
+        "run_proc(u,p,1)", "drop_val(u)",
+    ), "E116", must_contain=("memcpy source expects a pointer", "'load' expects a pointer")),
+    _check("readonly", (
+        "store(cp,u)", "memzero(cb,0)", "memcpy(cb,b,0)", "free(cb)", "realloc(cb,1)",
+    ), "E114"),
+    _check("extra", ('puts("x",absent)', "args_len(absent)", "uint(u,absent)"), "E111",
+           allow_extra=("E108",), must_contain=("undefined identifier 'absent'",)),
+    _check("valid", (
+        "sizeof(uint)", "uint(1)", "load(cp)", "store(p,u)", "memcpy(b,cb,1)",
+        "read_fd(i,b,1)", "write_fd(i,cb,1)", "assert(true)", "atomic_store(p,u)",
+        "thread_spawn(u,u)", "fd_set_nonblock(i,true)", "align_up(u,8)",
+    )),
+]

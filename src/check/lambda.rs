@@ -238,7 +238,7 @@ impl Checker<'_> {
             let exp_i = exp_elems.as_ref().and_then(|v| v.get(i).copied());
             let vt = self.check_expr(arena, ctx, lf.value, exp_i);
             let fty = if let Some(et) = exp_i {
-                self.check_compat_expr(ctx, lf.value, vt, et, arena.get_expr(lf.value).1);
+                self.check_compat_expr(arena, ctx, lf.value, vt, et, arena.get_expr(lf.value).1);
                 et
             } else { vt };
             tys.push(fty);

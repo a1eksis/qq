@@ -54,6 +54,12 @@ _cstr_len(p const *byte,off uint,max uint) uint:
  while i<max&&p[off+i]!=0: i++
  i
 
+_swar_oct8(d uint) uint:
+ r=bswap64(d)
+ a=(r&0x0007_0007_0007_0007)|((r>>5)&0x0038_0038_0038_0038)
+ b=(a&0x0000_003f_0000_003f)|((a>>10)&0x0000_0fc0_0000_0fc0)
+ (b&0xfff)|((b>>20)&0xfff000)
+
 _parse_octal_p(p const *byte,off uint,n uint,allow_empty bool) ?uint:
  i=0
  while i<n&&p[off+i]==' ': i++
@@ -68,7 +74,7 @@ _parse_octal_p(p const *byte,off uint,n uint,allow_empty bool) ?uint:
  v
 
 // Validates PAX extended header records `<len> <key>=<val>\n`.
-// Captures `path=` for `'x'` headers, rejects `linkpath=` (`_EUNSAFE`) and `size=`/malformed (`_EBAD`).
+// Captures `path=` for `'x'` headers, rejects `linkpath=` (`_EUNSAFE`) and `size=`/duplicate `path=`/malformed (`_EBAD`).
 _parse_pax(rec str,is_global bool,pax_path *str) uint:
  i=0; n=rec.len
  while i<n:
@@ -86,7 +92,7 @@ _parse_pax(rec str,is_global bool,pax_path *str) uint:
   if key=="linkpath": return _EUNSAFE
   if key=="size": return _EBAD
   if key=="path":
-   if is_global||val.len==0: return _EBAD
+   if is_global||val.len==0||(*pax_path).len>0: return _EBAD
    *pax_path=val
   i=end
  _OK
@@ -109,21 +115,27 @@ _parse_into(s str,max_entries uint,max_total uint,names *str.Buf,entries *vec.Ve
    if zeros==2: return if pax_path.len>0: _EBAD else: _OK
    continue
   if zeros>0: return _EBAD
-  want_chk=_parse_octal_p(hp,148,8,false) else return _EBAD
+  wcw=_u64_le(hp,148)
+  t6=(wcw>>48)&0xff; t7=wcw>>56
+  cd=(wcw&0x0000_ffff_ffff_ffff)^0x0000_3030_3030_3030
+  want_chk=if (cd&0x0000_f8f8_f8f8_f8f8)==0&&(t6==0||t6==32)&&(t7==0||t7==32): _swar_oct8(cd<<16) else: (_parse_octal_p(hp,148,8,false) else return _EBAD)
   pairs=acc+(acc>>16)
   sum=(pairs&0xffff)+((pairs>>32)&0xffff)
-  wcw=_u64_le(hp,148)
-  c0=(wcw&0x00ff_00ff_00ff_00ff)+((wcw>>8)&0x00ff_00ff_00ff_00ff)
+  c0=(wcw&mask)+((wcw>>8)&mask)
   sum=sum+256-((c0*0x0001_0001_0001_0001)>>48)
   if sum!=want_chk: return _EBAD
-  mode=_parse_octal_p(hp,100,8,true) else return _EBAD
-  size=_parse_octal_p(hp,124,12,false) else return _EBAD
+  mw=_u64_le(hp,100); mt=mw>>56; md=(mw&0x00ff_ffff_ffff_ffff)^0x0030_3030_3030_3030
+  mode=if (md&0x00f8_f8f8_f8f8_f8f8)==0&&(mt==0||mt==32): _swar_oct8(md<<8) else: (_parse_octal_p(hp,100,8,true) else return _EBAD)
+  sh=_u32_le(hp,124); sl=_u64_le(hp,128); st=sl>>56
+  dh=sh^0x3030_3030; dl=(sl&0x00ff_ffff_ffff_ffff)^0x0030_3030_3030_3030
+  size=if ((dh|dl)&0x00f8_f8f8_f8f8_f8f8)==0&&(st==0||st==32): (if dh==0: _swar_oct8(dl<<8) else: (_swar_oct8(dh<<32)<<21)|_swar_oct8(dl<<8)) else: (_parse_octal_p(hp,124,12,false) else return _EBAD)
   data_off=pos+512
   if size>0xffff_ffff_ffff_fe00: return _EBAD
   padded=(size+511)&0xffff_ffff_ffff_fe00
   if padded>n-data_off: return _EBAD
   next_pos=data_off+padded; tf=hp[156]
   if tf=='x'||tf=='g':
+   if pax_path.len>0: return _EBAD
    if seen>=max_entries||size>max_total-total: return _ELIMIT
    prc=_parse_pax(s[data_off..data_off+size],tf=='g',&pax_path)
    if prc!=_OK: return prc
@@ -146,7 +158,9 @@ _parse_into(s str,max_entries uint,max_total uint,names *str.Buf,entries *vec.Ve
    if !has_pre&&nml>0&&hp[0]!='.'&&hp[nml-1]!='/':
     if !is_safe_rel_path(nm): return _EUNSAFE
     if seen>=max_entries||size>max_total-total: return _ELIMIT
-    names.push(nm); seen++; total+=size
+    if nml>names.cap-noff: names.reserve(nml)
+    memcpy(names.ptr+noff,hp,nml); names.len=noff+nml
+    seen++; total+=size
     entries.push(Entry{=size mode is_dir name_off=noff name_len=nml off=data_off})
     pos=next_pos; continue
    names.push(nm)
@@ -200,21 +214,22 @@ _emit_ustar(b *str.Buf,name str,prefix str,add_slash bool,tf byte,mode uint,body
  trust:
   base=b.len; h=((b.ptr as uint)+base) as *byte
   memzero(h,512)
-  sum=2111+(tf as uint)
+  sum=2989+(tf as uint)
   if name.len>0:
-   memcpy(h,name.ptr,name.len)
-   for i..name.len: sum+=name.ptr[i] as uint
+   np=name.ptr
+   for i..name.len { c=np[i]; h[i]=c; sum+=c as uint }
   if add_slash { h[name.len]='/'; sum+=47 }
   if prefix.len>0:
-   memcpy(((h as uint)+345) as *byte,prefix.ptr,prefix.len)
-   for i..prefix.len: sum+=prefix.ptr[i] as uint
-  sum+=_put_oct_p(h,100,8,mode)
-  memcpy(((h as uint)+108) as *byte,"0000000\x000000000\x00".ptr,16)
-  sum+=_put_oct_p(h,124,12,body.len)
-  memcpy(((h as uint)+136) as *byte,"00000000000\x00        ".ptr,20)
+   pp=prefix.ptr
+   for i..prefix.len { c=pp[i]; h[345+i]=c; sum+=c as uint }
+  memcpy(((h as uint)+100) as *byte,"0000644\x000000000\x000000000\x0000000000000\x0000000000000\x00000000\x00 ".ptr,56)
+  if mode!=0o644: sum=sum-350+_put_oct_p(h,100,8,mode)
+  sv=body.len; si=135
+  while sv>0 { si--; d=sv&7; h[si]=(48+d) as byte; sum+=d; sv>>=3 }
   h[156]=tf
   memcpy(((h as uint)+257) as *byte,"ustar\x0000".ptr,8)
-  _=_put_oct_p(h,148,7,sum); h[155]=' '
+  cv=sum; ci=154
+  while cv>0 { ci--; h[ci]=(48+(cv&7)) as byte; cv>>=3 }
   if body.len>0:
    memcpy(((h as uint)+512) as *byte,body.ptr,body.len)
    if pad>0: memzero(((h as uint)+512+body.len) as *byte,pad)
@@ -416,3 +431,24 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  _raw_tar(&tpax,"gpax","",'g',0,"10 a=bcde\n")
  _raw_tar(&tpax,"f.txt","",'0',0o644,"ok"); _push_zeros(&tpax,1024)
  assert(_tar_err(tpax.as_str(),8,41)==_ELIMIT&&_tar_err(tpax.as_str(),8,42)==_OK)
+ // Adversarial hardening: PAX embedded NUL, absolute path, duplicate/shadowed path, size overflow,
+ // checksum/octal trailing junk, GNU base-256 size, signed-checksum spoof, single-zero-block gap.
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"15 path=a\x00evil\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"20 path=/etc/passwd\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"18 path=../escape\n14 path=ok.txt\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"18 path=../escape\n"); _raw_tar(&b0,"p2","",'x',0,"14 path=ok.txt\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"29 size=18446744073709551616\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"f.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
+ b0[155]='X'; assert(_tar_err(b0.as_str(),8,1024)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"f.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
+ b0[135]='X'; _rechk(&b0); assert(_tar_err(b0.as_str(),8,1024)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"f.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
+ b0[124]=0x80; _rechk(&b0); assert(_tar_err(b0.as_str(),8,1024)==_EBAD)
+ b0.clear(); _raw_tar(&b0,"\x80.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
+ as8=parse_str(b0.as_str(),8,64)?; assert(as8.len()==1&&as8.entry_name(0)=="\x80.txt")
+ // Signed checksum spoof (-128 instead of +128 -> -256 delta) must be rejected.
+ ssum int=0; for i in 148..156 { b0[i]=' ' }; for i..512 { v=b0[i]; ssum+=if v>=128: (v as int)-256 else: v as int }
+ _=_put_oct_p(b0.ptr,148,7,ssum as uint); b0[155]=' '; assert(_tar_err(b0.as_str(),8,1024)==_EBAD)
+ // Single 512B zero block followed by non-zero header must be rejected.
+ b0.clear(); _push_zeros(&b0,512); _raw_tar(&b0,"a.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
+ assert(_tar_err(b0.as_str(),8,64)==_EBAD)

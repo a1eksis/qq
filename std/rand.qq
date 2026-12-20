@@ -1,8 +1,6 @@
 /// Fast deterministic `xoshiro256**` PRNG seeded via `splitmix64` (non-crypto)
 /// plus OS CSPRNG seeding helpers and unbiased Lemire range sampling.
 
-import std/math
-
 struct Rng: s u64[4]
 
 _splitmix64(x *uint) uint:
@@ -18,13 +16,17 @@ rng(seed uint) Rng:
  if (s0|s1|s2|s3)==0: s0=1
  Rng{s=[s0,s1,s2,s3]}
 
+Rng._reseed():
+ st=0x9e37_79b9_7f4a_7c15
+ s[0]=_splitmix64(&st); s[1]=_splitmix64(&st); s[2]=_splitmix64(&st); s[3]=_splitmix64(&st)
+
 /// Returns the next uniformly distributed 64-bit unsigned integer.
 Rng.next() uint:
- if (s[0]|s[1]|s[2]|s[3])==0:
-  st=0x9e37_79b9_7f4a_7c15
-  s[0]=_splitmix64(&st); s[1]=_splitmix64(&st); s[2]=_splitmix64(&st); s[3]=_splitmix64(&st)
- res=math.rotl(s[1]*5,7)*9; t=s[1]<<17
- s[2]^=s[0]; s[3]^=s[1]; s[1]^=s[2]; s[0]^=s[3]; s[2]^=t; s[3]=math.rotl(s[3],45)
+ s0=s[0]; s1=s[1]; s2=s[2]; s3=s[3]
+ if (s0|s1|s2|s3)==0 { _reseed(); s0=s[0]; s1=s[1]; s2=s[2]; s3=s[3] }
+ x=s1*5; res=((x<<7)|(x>>57))*9; t=s1<<17
+ s2^=s0; s3^=s1; s1^=s2; s0^=s3; s2^=t; s3=(s3<<45)|(s3>>19)
+ s[0]=s0; s[1]=s1; s[2]=s2; s[3]=s3
  res
 
 Rng.u32() uint: next()>>32
@@ -47,14 +49,22 @@ Rng.f64_01() f64: ((next()>>11) as f64)*(1.0/9007199254740992.0)
 
 /// Fills `buf` with pseudorandom bytes.
 Rng.fill(buf []byte):
- i=0
- while buf.len-i>=8:
-  v=next()
-  for k..8: buf[i+k]=((v>>(k*8))&0xff) as byte
+ if buf.len==0: return
+ s0=s[0]; s1=s[1]; s2=s[2]; s3=s[3]
+ if (s0|s1|s2|s3)==0 { _reseed(); s0=s[0]; s1=s[1]; s2=s[2]; s3=s[3] }
+ i=0; n=buf.len
+ while n-i>=8:
+  x=s1*5; v=((x<<7)|(x>>57))*9; t=s1<<17
+  s2^=s0; s3^=s1; s1^=s2; s0^=s3; s2^=t; s3=(s3<<45)|(s3>>19)
+  blk=buf[i..i+8]
+  if blk.len<8: break
+  blk[0]=v as byte; blk[1]=(v>>8) as byte; blk[2]=(v>>16) as byte; blk[3]=(v>>24) as byte
+  blk[4]=(v>>32) as byte; blk[5]=(v>>40) as byte; blk[6]=(v>>48) as byte; blk[7]=(v>>56) as byte
   i+=8
- if i<buf.len:
-  v=next(); k=0
-  while i<buf.len { buf[i]=((v>>(k*8))&0xff) as byte; i++; k++ }
+ s[0]=s0; s[1]=s1; s[2]=s2; s[3]=s3
+ if i<n:
+  v=next()
+  while i<n { buf[i]=v as byte; v>>=8; i++ }
 
 /// Shuffles `a[0..n]` uniformly in place (Fisher-Yates).
 Rng.shuffle_u64(a *uint,n uint) uses mem:
@@ -75,7 +85,7 @@ seed_os() Rng!rand uses io:
   v=0
   for b..8: v|=(raw[k*8+b] as uint)<<(b*8)
   st[k]=v
- trust { memzero(raw.ptr,32) }
+ trust { rp=raw.ptr as uint; for k..4: store((rp+k*8) as *uint,0) }
  if (st[0]|st[1]|st[2]|st[3])==0: st[0]=1
  Rng{s=st}
 

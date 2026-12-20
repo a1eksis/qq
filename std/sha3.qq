@@ -5,22 +5,23 @@ const PAD_SHA3 byte = 0x06
 const PAD_KECCAK byte = 0x01
 const PAD_SHAKE byte = 0x1f
 
-const _RC uint[24] = [
- 0x0000_0000_0000_0001,0x0000_0000_0000_8082,0x8000_0000_0000_808a,0x8000_0000_8000_8000,
- 0x0000_0000_0000_808b,0x0000_0000_8000_0001,0x8000_0000_8000_8081,0x8000_0000_0000_8009,
- 0x0000_0000_0000_008a,0x0000_0000_0000_0088,0x0000_0000_8000_8009,0x0000_0000_8000_000a,
- 0x0000_0000_8000_808b,0x8000_0000_0000_008b,0x8000_0000_0000_8089,0x8000_0000_0000_8003,
- 0x8000_0000_0000_8002,0x8000_0000_0000_0080,0x0000_0000_0000_800a,0x8000_0000_8000_000a,
- 0x8000_0000_8000_8081,0x8000_0000_0000_8080,0x0000_0000_8000_0001,0x8000_0000_8000_8008
+
+const _RC uint[32] = [
+ 0x1,0x8082,0x800000000000808a,0x8000000080008000,0x808b,0x80000001,0x8000000080008081,0x8000000000008009,
+ 0x8a,0x88,0x80008009,0x8000000a,0x8000808b,0x800000000000008b,0x8000000000008089,0x8000000000008003,
+ 0x8000000000008002,0x8000000000000080,0x800a,0x800000008000000a,0x8000000080008081,0x8000000000008080,0x80000001,0x8000000080008008,
+ 0,0,0,0,0,0,0,0
 ]
 
-/// 24-round Keccak-f[1600] permutation operating in-place on 25 little-endian 64-bit lanes.
-keccak_f1600(st *uint[25]):
- a0=(*st)[0]; a1=(*st)[1]; a2=(*st)[2]; a3=(*st)[3]; a4=(*st)[4]
- a5=(*st)[5]; a6=(*st)[6]; a7=(*st)[7]; a8=(*st)[8]; a9=(*st)[9]
- a10=(*st)[10]; a11=(*st)[11]; a12=(*st)[12]; a13=(*st)[13]; a14=(*st)[14]
- a15=(*st)[15]; a16=(*st)[16]; a17=(*st)[17]; a18=(*st)[18]; a19=(*st)[19]
- a20=(*st)[20]; a21=(*st)[21]; a22=(*st)[22]; a23=(*st)[23]; a24=(*st)[24]
+_rc(r uint) uint: _RC[r&31]
+
+_keccak_f(st []uint):
+ if st.len<25: return
+ a0=st[0]; a1=st[1]; a2=st[2]; a3=st[3]; a4=st[4]
+ a5=st[5]; a6=st[6]; a7=st[7]; a8=st[8]; a9=st[9]
+ a10=st[10]; a11=st[11]; a12=st[12]; a13=st[13]; a14=st[14]
+ a15=st[15]; a16=st[16]; a17=st[17]; a18=st[18]; a19=st[19]
+ a20=st[20]; a21=st[21]; a22=st[22]; a23=st[23]; a24=st[24]
  for r..24:
   // Theta (single `d` temp frees 4 registers for state lanes on AArch64)
   c0=a0^a5^a10^a15^a20; c1=a1^a6^a11^a16^a21; c2=a2^a7^a12^a17^a22
@@ -44,12 +45,15 @@ keccak_f1600(st *uint[25]):
   t0=a10; t1=a11; a10^=a12&(~a11); a11^=a13&(~a12); a12^=a14&(~a13); a13^=t0&(~a14); a14^=t1&(~t0)
   t0=a15; t1=a16; a15^=a17&(~a16); a16^=a18&(~a17); a17^=a19&(~a18); a18^=t0&(~a19); a19^=t1&(~t0)
   t0=a20; t1=a21; a20^=a22&(~a21); a21^=a23&(~a22); a22^=a24&(~a23); a23^=t0&(~a24); a24^=t1&(~t0)
-  a0^=_RC[r]
- (*st)[0]=a0; (*st)[1]=a1; (*st)[2]=a2; (*st)[3]=a3; (*st)[4]=a4
- (*st)[5]=a5; (*st)[6]=a6; (*st)[7]=a7; (*st)[8]=a8; (*st)[9]=a9
- (*st)[10]=a10; (*st)[11]=a11; (*st)[12]=a12; (*st)[13]=a13; (*st)[14]=a14
- (*st)[15]=a15; (*st)[16]=a16; (*st)[17]=a17; (*st)[18]=a18; (*st)[19]=a19
- (*st)[20]=a20; (*st)[21]=a21; (*st)[22]=a22; (*st)[23]=a23; (*st)[24]=a24
+  a0^=_rc(r)
+ st[0]=a0; st[1]=a1; st[2]=a2; st[3]=a3; st[4]=a4
+ st[5]=a5; st[6]=a6; st[7]=a7; st[8]=a8; st[9]=a9
+ st[10]=a10; st[11]=a11; st[12]=a12; st[13]=a13; st[14]=a14
+ st[15]=a15; st[16]=a16; st[17]=a17; st[18]=a18; st[19]=a19
+ st[20]=a20; st[21]=a21; st[22]=a22; st[23]=a23; st[24]=a24
+
+/// 24-round Keccak-f[1600] permutation operating in-place on 25 little-endian 64-bit lanes.
+keccak_f1600(st *uint[25]): _keccak_f((*st)[..])
 
 /// Zero-allocation streaming Keccak sponge / XOF state.
 struct Sponge:
@@ -70,11 +74,17 @@ Sponge.reset():
  pos=0; squeezed=false
 
 _load64_str(s str,o uint) uint:
- (s[o] as uint)|((s[o+1] as uint)<<8)|((s[o+2] as uint)<<16)|((s[o+3] as uint)<<24)|((s[o+4] as uint)<<32)|((s[o+5] as uint)<<40)|((s[o+6] as uint)<<48)|((s[o+7] as uint)<<56)
+ if o>s.len||s.len-o<8: return 0
+ blk=s[o..o+8]
+ if blk.len<8: return 0
+ (blk[0] as uint)|((blk[1] as uint)<<8)|((blk[2] as uint)<<16)|((blk[3] as uint)<<24)|((blk[4] as uint)<<32)|((blk[5] as uint)<<40)|((blk[6] as uint)<<48)|((blk[7] as uint)<<56)
 
 _store64(out []byte,o,v uint):
- out[o]=v as byte; out[o+1]=(v>>8) as byte; out[o+2]=(v>>16) as byte; out[o+3]=(v>>24) as byte
- out[o+4]=(v>>32) as byte; out[o+5]=(v>>40) as byte; out[o+6]=(v>>48) as byte; out[o+7]=(v>>56) as byte
+ if o>out.len||out.len-o<8: return
+ blk=out[o..o+8]
+ if blk.len<8: return
+ blk[0]=v as byte; blk[1]=(v>>8) as byte; blk[2]=(v>>16) as byte; blk[3]=(v>>24) as byte
+ blk[4]=(v>>32) as byte; blk[5]=(v>>40) as byte; blk[6]=(v>>48) as byte; blk[7]=(v>>56) as byte
 
 /// Absorbs immutable string bytes into the sponge (no-op if finalized or invalid rate).
 Sponge.absorb_str(s str):
@@ -87,15 +97,13 @@ Sponge.absorb_str(s str):
    st[pos>>3]^=(s[i] as uint)<<((pos&7)*8)
    pos++; i++
   while n-i>=8&&r-pos>=8:
-   blk=s[i..i+8]
-   if blk.len<8: break
-   st[pos>>3]^=(blk[0] as uint)|((blk[1] as uint)<<8)|((blk[2] as uint)<<16)|((blk[3] as uint)<<24)|((blk[4] as uint)<<32)|((blk[5] as uint)<<40)|((blk[6] as uint)<<48)|((blk[7] as uint)<<56)
-   pos+=8; i+=8
+   l=pos>>3; if l>=25: break
+   st[l]^=_load64_str(s,i); pos+=8; i+=8
   while i<n&&pos<r:
    st[pos>>3]^=(s[i] as uint)<<((pos&7)*8)
    pos++; i++
   if pos==r:
-   keccak_f1600(&st); pos=0
+   _keccak_f(st[..]); pos=0
  lanes=r>>3
  if r==136:
   while n-i>=136:
@@ -104,7 +112,7 @@ Sponge.absorb_str(s str):
    for k..17:
     o=k<<3
     st[k]^=(blk[o] as uint)|((blk[o+1] as uint)<<8)|((blk[o+2] as uint)<<16)|((blk[o+3] as uint)<<24)|((blk[o+4] as uint)<<32)|((blk[o+5] as uint)<<40)|((blk[o+6] as uint)<<48)|((blk[o+7] as uint)<<56)
-   keccak_f1600(&st); i+=136
+   _keccak_f(st[..]); i+=136
  elif r==168:
   while n-i>=168:
    blk=s[i..i+168]
@@ -112,26 +120,18 @@ Sponge.absorb_str(s str):
    for k..21:
     o=k<<3
     st[k]^=(blk[o] as uint)|((blk[o+1] as uint)<<8)|((blk[o+2] as uint)<<16)|((blk[o+3] as uint)<<24)|((blk[o+4] as uint)<<32)|((blk[o+5] as uint)<<40)|((blk[o+6] as uint)<<48)|((blk[o+7] as uint)<<56)
-   keccak_f1600(&st); i+=168
- elif r==72:
-  while n-i>=72:
-   blk=s[i..i+72]
-   if blk.len<72: break
-   for k..9:
-    o=k<<3
-    st[k]^=(blk[o] as uint)|((blk[o+1] as uint)<<8)|((blk[o+2] as uint)<<16)|((blk[o+3] as uint)<<24)|((blk[o+4] as uint)<<32)|((blk[o+5] as uint)<<40)|((blk[o+6] as uint)<<48)|((blk[o+7] as uint)<<56)
-   keccak_f1600(&st); i+=72
+   _keccak_f(st[..]); i+=168
  else:
   while n-i>=r:
-   for k..lanes: st[k]^=_load64_str(s,i+(k<<3))
-   keccak_f1600(&st); i+=r
+   for k..lanes:
+    if k<25: st[k]^=_load64_str(s,i+(k<<3))
+   _keccak_f(st[..]); i+=r
  while n-i>=8:
-  blk=s[i..i+8]
-  if blk.len<8: break
-  st[pos>>3]^=(blk[0] as uint)|((blk[1] as uint)<<8)|((blk[2] as uint)<<16)|((blk[3] as uint)<<24)|((blk[4] as uint)<<32)|((blk[5] as uint)<<40)|((blk[6] as uint)<<48)|((blk[7] as uint)<<56)
-  pos+=8; i+=8
+  l=pos>>3; if l>=25: break
+  st[l]^=_load64_str(s,i); pos+=8; i+=8
  while i<n:
-  st[pos>>3]^=(s[i] as uint)<<((pos&7)*8)
+  l=pos>>3
+  if l<25: st[l]^=(s[i] as uint)<<((pos&7)*8)
   pos++; i++
 
 /// Absorbs mutable byte slice into the sponge.
@@ -144,7 +144,7 @@ Sponge.finalize(pad byte):
  if pos>=r: pos=0
  st[pos>>3]^=(pad as uint)<<((pos&7)*8)
  st[(r>>3)-1]^=0x8000_0000_0000_0000
- keccak_f1600(&st)
+ _keccak_f(st[..])
  pos=0; squeezed=true
 
 /// Squeezes `out.len` bytes from a finalized sponge (supports arbitrary multi-call XOF).
@@ -154,7 +154,7 @@ Sponge.squeeze(out []byte):
  i=0; n=out.len; lanes=r>>3
  while i<n:
   if pos>=r:
-   keccak_f1600(&st); pos=0
+   _keccak_f(st[..]); pos=0
   if pos==0&&n-i>=r:
    if r==168:
     blk=out[i..i+168]
@@ -173,27 +173,18 @@ Sponge.squeeze(out []byte):
      blk[o+4]=(v>>32) as byte; blk[o+5]=(v>>40) as byte; blk[o+6]=(v>>48) as byte; blk[o+7]=(v>>56) as byte
     i+=136; pos=136
    else:
-    for k..lanes: _store64(out,i+(k<<3),st[k])
+    for k..lanes:
+     if k<25: _store64(out,i+(k<<3),st[k])
     i+=r; pos=r
   elif (pos&7)==0&&n-i>=8&&r-pos>=8:
-   blk=out[i..i+8]
-   if blk.len<8: break
-   v=st[pos>>3]
-   blk[0]=v as byte; blk[1]=(v>>8) as byte; blk[2]=(v>>16) as byte; blk[3]=(v>>24) as byte
-   blk[4]=(v>>32) as byte; blk[5]=(v>>40) as byte; blk[6]=(v>>48) as byte; blk[7]=(v>>56) as byte
-   pos+=8; i+=8
+   _store64(out,i,st[pos>>3]); pos+=8; i+=8
   else:
    out[i]=((st[pos>>3]>>((pos&7)*8))&0xff) as byte
    pos++; i++
 
 _hash32(s str,pad byte) byte[32]:
- sp=Sponge{rate=136}
- sp.absorb_str(s); sp.finalize(pad)
- out byte[32]
- for k..4:
-  o=k<<3; v=sp.st[k]
-  out[o]=v as byte; out[o+1]=(v>>8) as byte; out[o+2]=(v>>16) as byte; out[o+3]=(v>>24) as byte
-  out[o+4]=(v>>32) as byte; out[o+5]=(v>>40) as byte; out[o+6]=(v>>48) as byte; out[o+7]=(v>>56) as byte
+ sp=Sponge{rate=136}; sp.absorb_str(s); sp.finalize(pad)
+ out byte[32]; for k..4: _store64(out[..],k<<3,sp.st[k])
  out
 
 /// One-shot FIPS 202 SHA3-256 over immutable `str` (zero heap allocation).
@@ -204,13 +195,8 @@ sha3_256(data []byte) byte[32]: _hash32(data as str,PAD_SHA3)
 
 /// One-shot FIPS 202 SHA3-512 over immutable `str` (zero heap allocation).
 sha3_512_str(s str) byte[64]:
- sp=Sponge{rate=72}
- sp.absorb_str(s); sp.finalize(PAD_SHA3)
- out byte[64]
- for k..8:
-  o=k<<3; v=sp.st[k]
-  out[o]=v as byte; out[o+1]=(v>>8) as byte; out[o+2]=(v>>16) as byte; out[o+3]=(v>>24) as byte
-  out[o+4]=(v>>32) as byte; out[o+5]=(v>>40) as byte; out[o+6]=(v>>48) as byte; out[o+7]=(v>>56) as byte
+ sp=Sponge{rate=72}; sp.absorb_str(s); sp.finalize(PAD_SHA3)
+ out byte[64]; for k..8: _store64(out[..],k<<3,sp.st[k])
  out
 
 /// One-shot FIPS 202 SHA3-512 over `[]byte` (zero heap allocation).
@@ -238,8 +224,8 @@ _hex_ok(b []byte,hx str) bool:
  if hx.len!=b.len*2: return false
  dig="0123456789abcdef"
  for i..b.len:
-  v=b[i] as uint
-  if hx[i*2]!=dig[v>>4]||hx[i*2+1]!=dig[v&15]: return false
+  v=b[i] as uint; o=i*2
+  if o+1>=hx.len||hx[o]!=dig[v>>4]||hx[o+1]!=dig[v&15]: return false
  true
 
 test "sha3 FIPS 202 SHA3-256 and SHA3-512 vectors and boundaries":
@@ -282,6 +268,13 @@ test "keccak256 Ethereum vectors and chunked streaming":
  sp1.reset(); sp1.absorb_str("abc"); sp1.finalize(PAD_SHA3); sp1.squeeze(out[..])
  assert(_hex_ok(out[..],"3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"))
  bad=Sponge{}; bad.absorb_str("x"); bad.finalize(PAD_SHA3); bad.squeeze(out[..])
+ bad2=Sponge{rate=135}; bad2.absorb_str("x"); bad2.finalize(PAD_SHA3); bad2.squeeze(out[..])
+ bad3=Sponge{rate=208}; bad3.absorb_str("x"); bad3.finalize(PAD_SHA3); bad3.squeeze(out[..])
+ // Squeeze-before-finalize, double-finalize, absorb-after-finalize, zero-len squeeze are safe no-ops.
+ sp0=sha3_256_new(); z byte[32]; sp0.squeeze(z[..]); assert(z[0]==0)
+ sp0.absorb_str("abc"); sp0.finalize(PAD_SHA3); sp0.absorb_str("ignored"); sp0.finalize(PAD_SHA3)
+ sp0.squeeze(out[..0]); sp0.squeeze(out[..])
+ assert(_hex_ok(out[..],"3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"))
 
 test "shake128 and shake256 XOF vectors and multi-call squeeze":
  o32 byte[32]; o64 byte[64]

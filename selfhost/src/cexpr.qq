@@ -51,7 +51,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   it = check_expr(fc, ex.a, NO)
   itt = fc.sm.tys[it]
   if itt.kind == K_PTR: ty = itt.a
-  else { if fc.report && it != T_ERR { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot dereference non-pointer type") }; ty = infer.projection(fc,it) }
+  else { if fc.report && it != T_ERR { suggest.typed(fc.sm, "E116", ex.file, ex.line, ex.col, "cannot dereference non-pointer type", it) }; ty = infer.projection(fc,it) }
  elif k == EK_FIELD:
   ty = _check_field(fc, id, ex, ein, mode)
  elif k == EK_CALL:
@@ -65,7 +65,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if et == NO:
    if fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
    et = fc.sm.elem_ty(bt)
-  if et == NO { if fc.report && bt != T_ERR { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot index non-indexable type") }; et = infer.projection(fc,bt) }
+  if et == NO { if fc.report && bt != T_ERR { suggest.typed(fc.sm, "E116", ex.file, ex.line, ex.col, "cannot index value of type", bt) }; et = infer.projection(fc,bt) }
   ty = if ex.flag && et!=T_VOID: fc.sm.mk_opt(et) else: et
  elif k == EK_SLICE:
   bt = check_expr(fc, ex.a, NO); vbe = fc.sm.vec_buf_elem(bt)
@@ -143,6 +143,8 @@ find_with_field(fc *FnCtx, nm str) uint:
 resolve_type_node(fc *FnCtx, eid uint) uint uses alloc mem io:
  ex = fc.sm.ctx.exprs[eid]
  if ex.kind == EK_IDENT:
+  rt = reflect.parse_rf_ty(ex.s); if rt != NO && rt < fc.sm.tys.len: return rt
+  if fc.lookup(ex.s) != NO || shadows_type(fc, ex.s): return NO
   st = mono.subst_lookup(fc.sm, fc.sub_s, fc.sub_n, ex.s)
   if st != NO: return st
   sc = scalar_by_name(ex.s)
@@ -150,10 +152,11 @@ resolve_type_node(fc *FnCtx, eid uint) uint uses alloc mem io:
   ut = imports.resolve_unqual_ty(fc.sm, fc.module, ex.s, ex.file, ex.line, ex.col, false)
   return if ut == T_ERR: NO else: ut
  if ex.kind == EK_FIELD:
-  be = fc.sm.ctx.exprs[ex.a]
-  if be.kind == EK_IDENT:
-   tmi = fc.sm.lookup_mod(fc.module, be.s)
-   if tmi != NO: return fc.sm.lookup_user_ty(tmi, ex.s)
+  bex = fc.sm.ctx.exprs[ex.a]
+  tmi = if bex.kind == EK_IDENT: fc.sm.lookup_mod(fc.module, bex.s) else: NO
+  if tmi != NO:
+   ut = fc.sm.lookup_user_ty(tmi, ex.s)
+   if ut != NO { mono.check_priv(fc.sm, fc.module, tmi, ex.s, ex.file, ex.line, ex.col, fc.report); return ut }
  if ex.kind == EK_GENERIC_REF: return lambda.resolve_generic_type_node(fc, ex)
  NO
 
@@ -180,7 +183,7 @@ check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, ein, mode uint, fi uint, ln 
   fc.sm.einfo[id].rk = RK_FNVAL; fc.sm.einfo[id].r1 = fid; return infer.fn_ptr_ty(fc, fid)
  if xid = fc.sm.ext_map.get(mk):
   mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
-  if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", fi, ln, col, "extern function must be called directly") }; return T_ERR }
+  if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", fi, ln, col, pool.join3(&fc.sm.ctx.sp, "extern function '", nm, "' must be called directly")) }; return T_ERR }
   fc.sm.einfo[id].rk = RK_EXTERN; fc.sm.einfo[id].r1 = xid; return fc.sm.externs[xid].ret
  NO
 
@@ -262,13 +265,20 @@ as_mod_prefix(fc *FnCtx,eid uint) uint uses alloc mem io:
  tmi
 
 _ty_prop(fc *FnCtx, id, ty uint, ex Expr) uint:
- if ex.s == "has_close" { hc = if drop_plan.has_close(fc, ty): 1 else: 0; fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = hc; return T_BOOL }
- fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = if ex.s == "size": fc.sm.ty_size(ty) else: fc.sm.ty_align(ty); T_U64
+ rv = reflect.eval_ty_prop(fc, ty, ex.s)
+ if !rv.ok: return NO
+ if rv.ty == T_STR:
+  ei = &fc.sm.einfo[id]
+  idx = if ei.rk == RK_CONST_STR && ei.r1 < fc.sm.strs.len && fc.sm.strs[ei.r1] == rv.ftxt: ei.r1 else { i = fc.sm.strs.len; fc.sm.strs.push(rv.ftxt); i }
+  fc.sm.einfo[id].rk = RK_CONST_STR; fc.sm.einfo[id].r1 = idx; return T_STR
+ fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = rv.val; rv.ty
 
 _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
  as_cal = (mode & 1) != 0
- is_prop = ex.s in "size","align","has_close"
- if is_prop { rt = resolve_type_node(fc, ex.a); if rt != NO: return _ty_prop(fc, id, rt, ex) }
+ is_val_prop = ex.s in "size","align","has_close"
+ if reflect.is_any_ty_prop(ex.s):
+  rt = resolve_type_node(fc, ex.a)
+  if rt != NO { pt = _ty_prop(fc, id, rt, ex); if pt != NO: return pt }
  be = fc.sm.ctx.exprs[ex.a]; bt = NO; loc = NO
  if be.kind == EK_IDENT:
   loc = fc.lookup(be.s)
@@ -303,7 +313,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
   bt = check_expr(fc, ex.a, NO)
  bty = fc.sm.tys[bt]
  if (ex.s == "len" || ex.s == "ptr") && (fc.sm.is_slice_like(bt) || bty.kind == K_ARRAY):
-  if ex.s == "len" { fc.sm.einfo[id].rk = RK_SLICE_LEN; fc.sm.einfo[id].r1 = if bty.kind == K_ARRAY: bty.b else: NO; return T_U64 }
+  if ex.s == "len" { fc.sm.einfo[id].rk = RK_SLICE_LEN; fc.sm.einfo[id].r1 = if bty.kind == K_ARRAY: bty.b elif fc.sm.einfo[ex.a].rk == RK_CONST_STR: fc.sm.strs[fc.sm.einfo[ex.a].r1].len elif fc.sm.ctx.exprs[ex.a].kind == EK_STR: fc.sm.ctx.exprs[ex.a].s.len else: NO; return T_U64 }
   fc.eff |= EFF_MEM
   fc.sm.einfo[id].rk = RK_SLICE_PTR; fc.sm.einfo[id].r1 = if bty.kind == K_ARRAY: 1 else: 0
   et = fc.sm.elem_ty(bt)
@@ -330,7 +340,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
   mfid = if as_cal: NO else: (fc.sm.method_map.get(pool.key_mi_buf(kb, sid, ex.s, &fc.sm.ctx.sp)) ?? NO)
   if mfid == NO: mfid = ccall.lookup_method_c(fc, sid, ex.s, vec.new<uint>(), ex.file, ex.line, ex.col)
   if mfid != NO:
-   if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "method must be called") }; return T_ERR }
+   if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, pool.join3(&fc.sm.ctx.sp, "method '", ex.s, "' must be called")) }; return T_ERR }
    mono.check_priv(fc.sm, fc.module, fc.sm.structs[sid].module, ex.s, ex.file, ex.line, ex.col, fc.report)
    fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid; fc.sm.einfo[id].r2 = 0; return fc.sm.fns[mfid].ret
   if fc.sm.mono_limit_hit: return T_ERR
@@ -339,11 +349,11 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
   kb byte[128]; fc.sm.mono_limit_hit = false; rid = RECV_ENUM | eid_m
   mfid = fc.sm.method_map.get(pool.key_mi_buf(kb, rid, ex.s, &fc.sm.ctx.sp)) ?? ccall.lookup_method_c(fc, rid, ex.s, vec.new<uint>(), ex.file, ex.line, ex.col)
   if mfid != NO:
-   if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "method must be called") }; return T_ERR }
+   if !as_cal { if fc.report { err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, pool.join3(&fc.sm.ctx.sp, "method '", ex.s, "' must be called")) }; return T_ERR }
    mono.check_priv(fc.sm, fc.module, fc.sm.enums[eid_m].module, ex.s, ex.file, ex.line, ex.col, fc.report)
    fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid; fc.sm.einfo[id].r2 = 0; return fc.sm.fns[mfid].ret
   if fc.sm.mono_limit_hit: return T_ERR
- if is_prop && bt != T_ERR: return _ty_prop(fc, id, bt, ex)
+ if is_val_prop && bt != T_ERR { fc.sm.einfo[id].rk = RK_CONST; if ex.s == "has_close" { hc = if drop_plan.has_close(fc, bt): 1 else: 0; fc.sm.einfo[id].r1 = hc; return T_BOOL }; fc.sm.einfo[id].r1 = if ex.s == "size": fc.sm.ty_size(bt) else: fc.sm.ty_align(bt); return T_U64 }
  if fc.report && bt != T_ERR: suggest.member(fc,ex,bt,as_cal)
  infer.projection(fc,bt)
 

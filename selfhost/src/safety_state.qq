@@ -215,7 +215,7 @@ state_bind_ref(st *State, vid uint, is_esc, is_pa bool, o *OwnPair) uses alloc:
 state_bind(st *State, vid uint, is_esc, is_pa bool, own OwnPair) uses alloc:
  state_bind_ref(st, vid, is_esc, is_pa, &own)
 
-state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint) uses alloc:
+state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, view bool=false) uses alloc:
  if vid >= st.flags.len: return
  sm = sc.sm; vty = if val != NO && val < sm.einfo.len: sm.einfo[val].ty else: NO
  no_own = val == NO || !(vty < sm.ty_flags.len && (sm.ty_flags[vty] & 1) != 0)
@@ -234,7 +234,7 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint) use
    if k == EK_CAST { cur = ex.b; d++; continue }
    if k == EK_CALL { cei = &sm.einfo[ex.a]; if (cei.rk == RK_FN || cei.rk == RK_METHOD) && sc.sum.ret_b[cei.r1] == 0 && sc.sum.ret_a[cei.r1] == 0 { no_own = true } }
    break
- if no_own:
+ if no_own && !view:
   fl = st.flags[vid]
   if (fl & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0 { nf = fl & (~FL_FLOW); if is_esc { nf = nf | FL_ALIAS }; if is_pa { nf = nf | FL_PAL }; st.flags[vid] = nf; return }
   e = own_new(); state_bind_ref(st, vid, is_esc, is_pa, &e); return
@@ -242,6 +242,7 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint) use
  trust { memcpy((&o) as *byte, (&sc.tmp_own) as const *byte, OwnPair.size); memzero((&sc.tmp_own) as *byte, OwnPair.size) }
  o.b.clear(); o.a.clear()
  safety_borrow.collect_owners(sc, val, st, &o)
+ if view: safety_borrow.collect_place_owners(sc,val,st,&o.b)
  state_bind_ref(st, vid, is_esc, is_pa, &o)
  if o.a.len==0:
   if o.b.len>0: safety_field.bind_storage(sc,st,vid,val)

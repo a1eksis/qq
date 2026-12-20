@@ -386,7 +386,7 @@ fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
     let mut out = String::new();
     for d in &diags.items {
         let sf = sm.get(d.span.file);
-        let (l, c) = sf.line_col(d.span.start);
+        let (l, c) = sf.line_byte_col(d.span.start);
         let _ = writeln!(out, "{}:{l}:{c} {} {}", sf.name, d.code, d.msg);
     }
     out

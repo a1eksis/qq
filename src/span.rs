@@ -43,13 +43,19 @@ impl SourceFile {
         self.line_starts.partition_point(|&start| start <= offset)
     }
 
+    /// Machine diagnostics and fixes use UTF-8 byte positions.
+    pub(crate) fn line_byte_col(&self, offset: u32) -> (usize, usize) {
+        let line = self.line_number(offset);
+        let end = (offset as usize).min(self.src.len());
+        (line, end.saturating_sub(self.line_start(line)) + 1)
+    }
+
     /// Returns the one-based line and character column for a byte offset.
     pub fn line_col(&self, offset: u32) -> (usize, usize) {
-        let line = self.line_number(offset);
+        let (line, col) = self.line_byte_col(offset);
         let start = self.line_start(line);
-        let clamped = (offset as usize).min(self.src.len()).max(start);
-        let col = self.src.get(start..clamped).map_or(clamped - start, |s| s.chars().count()) + 1;
-        (line, col)
+        let chars = self.src.get(start..start + (col - 1)).map_or(col, |s| s.chars().count() + 1);
+        (line, chars)
     }
 
     // Separate '?' from a following '??' or '?['. A plain index must stay plain.
@@ -236,7 +242,7 @@ impl DiagBag {
             if i != 0 { out.push(separator); }
             let (fname, line, col) = if (d.span.file.0 as usize) < sm.files.len() {
                 let f = sm.get(d.span.file);
-                let (l, c) = f.line_col(d.span.start);
+                let (l, c) = f.line_byte_col(d.span.start);
                 (f.name.as_str(), l, c)
             } else {
                 ("<unknown>", 1, 1)
@@ -249,7 +255,7 @@ impl DiagBag {
                 json_esc(&d.msg),
             );
             if let Some(site) = d.mutation && let Some(file) = sm.files.get(site.file.0 as usize) {
-                let (line, col) = file.line_col(site.start);
+                let (line, col) = file.line_byte_col(site.start);
                 let _ = write!(out, ",\"mutation\":{{\"file\":\"{}\",\"line\":{line},\"col\":{col}}}", json_esc(&file.name));
             }
             if let Some(ref h) = d.hint {

@@ -92,7 +92,7 @@ f3(p *uint, cp const *uint) *uint: fall(p) !_: cp
 f4(p fn()) fn(): ff(p) !_: 0xdead
 """,
         min_count=4,
-        selfhost_strict=True,
+        must_contain=("type mismatch: expected '*uint', got 'const *uint'",), selfhost_strict=True,
     ),
     Case(
         "a3_c1_catch_const_arr_err", "cap", "check", "err:E114",
@@ -257,14 +257,14 @@ f(b const *str.Buf) uses alloc: drop_val(b)
         """import std/str
 bad(s str) str.Buf uses alloc: f"{s:x}"
 """,
-        selfhost_strict=True,
+        must_contain=("format ':x' requires integer type, got 'str'",), selfhost_strict=True,
     ),
     Case(
         "w22_fstr_bad_char_type_e116_err", "cap", "check", "err:E116",
         """import std/str
 bad(s str) str.Buf uses alloc: f"{s:c}"
 """,
-        selfhost_strict=True,
+        must_contain=("format ':c' requires integer/byte type, got 'str'",), selfhost_strict=True,
     ),
     Case(
         "w39_clos_to_fnptr_e116_err", "cap", "check", "err:E116",
@@ -290,22 +290,26 @@ bad() uint:
         """import std/str
 f(x uint) str.Buf uses alloc: f"{x:z}"
 """,
-        selfhost_strict=True,
+        must_contain=("invalid f-string format spec ':z'",), selfhost_strict=True,
     ),
     Case(
         "w55_fstr_bad_width_e116_err", "cap", "check", "err:E116",
         """import std/str
 f(x uint) str.Buf uses alloc: f"{x:099x}"
 """,
-        selfhost_strict=True,
+        must_contain=("invalid f-string format spec ':099x'",), selfhost_strict=True,
     ),
     Case(
         "w56_fstr_non_int_spec_e116_err", "cap", "check", "err:E116",
         """import std/str
 f(s str) str.Buf uses alloc: f"{s:04X}"
 """,
-        selfhost_strict=True,
+        must_contain=("format ':04X' requires integer type, got 'str'",), selfhost_strict=True,
     ),
+    Case("fstr_push_spec_detail", "cap", "check", "err:E116",
+         'import std/str\nbad(out *str.Buf, s str) uses alloc: out.push(f"{(s):0004X} {true:Q7}")\n',
+         must_contain=("format ':0004X' requires integer type, got 'str'", "invalid f-string format spec ':Q7'"),
+         min_count=2, selfhost_strict=True),
     Case(
         "w100_no_defer_exits", "cap", "check", "err:E116",
         '''err() uint!bad: fail bad

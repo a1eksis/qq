@@ -272,6 +272,7 @@ _report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
 _check_fn(fc *FnCtx, fid uint) bool:
  sm = fc.sm; if drop_plan.is_helper(sm, fid): return false
  prev_md = sm.mono_depth; sm.mono_depth = sm.fn_mdepth.get(fid) ?? 0
+ reflect_exp.maybe_expand_fn(fc, fid)
  if sm.einfo.len < sm.ctx.exprs.len || sm.sinfo.len < sm.ctx.stmts.len: sm.sync_tables()
  f = sm.fns[fid]
  fc._reset(fid, f.module, f.recv, f.sub_s, f.sub_n, true); fc.decl_eff = f.decl_eff; fc.cap_s = f.cap_s; fc.cap_n = f.cap_n
@@ -322,7 +323,13 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_EXPR:
   sa = ctx.stmts[sid].a
   t = cexpr.check_expr_m(fc, sa, tail_exp, if fc.discard_tail || (tail_exp == NO && !fc.in_inf_ret_tail): 8 else: 0)
-  if tail_exp != NO && t != T_VOID && t != T_ERR: return ccall.check_iface_box(fc, sa, t, tail_exp, ctx.stmts[sid].file, ctx.stmts[sid].line, ctx.stmts[sid].col)
+  // Coerce here only when the enclosing block needs the converted type to join arms.
+  if tail_exp != NO && t != T_VOID && t != T_ERR && t != tail_exp:
+   sm = fc.sm; tin = sm.unwrap_opts(tail_exp)
+   if sm.is_iface(tin) && t != tin:
+    st = ctx.stmts[sid]
+    return ccall.check_iface_box(fc, sa, t, tail_exp, st.file, st.line, st.col)
+   if !sm.can_widen(t, tail_exp) && numeric.fits_result(sm, sa, t, tin): return tin
   return t
  if k == SK_IF: return check_if(fc, ctx.stmts[sid].a, tail_exp, false)
  st = ctx.stmts[sid]
@@ -387,7 +394,7 @@ _check_ret(fc *FnCtx, sid, eid uint):
  f = fc.sm.fns[fc.fn_id]
  if eid == NO:
   if fc.report && f.ret_inf { if fc.empty_return == NO: fc.empty_return = sid }
-  elif fc.report && f.ret != T_VOID && f.ret != T_ERR: err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "missing return value")
+  elif fc.report && f.ret != T_VOID && f.ret != T_ERR: suggest.typed(fc.sm, "E116", st.file, st.line, st.col, "missing return value of type", f.ret)
   return
  fc.value_return=true
  exp = if f.ret_inf: NO else: f.ret
@@ -484,5 +491,5 @@ check_match(fc *FnCtx, scrut uint, a_s uint, a_n uint, tail_exp uint, is_expr bo
   res = if i == 0: safety_chk.arm_init(fc.sm, at, ar.b_s, ar.b_n) else: safety_chk.unify_arm(fc, res, at, ar.b_s, ar.b_n, rc, sv, fc.sm.ctx.exprs[scrut].file, ar.line, ar.col)
  rt = if tail_exp != NO: tail_exp else: res.ty
  if fc.report && rc && has_nonnull_default0(fc.sm, rt) && !match_is_exhaustive(fc.sm, st, a_s, a_n):
-  sex = fc.sm.ctx.exprs[scrut]; err_code(fc.sm.ctx, "E116", sex.file, sex.line, sex.col, "non-exhaustive match producing non-null type")
+  sex = fc.sm.ctx.exprs[scrut]; suggest.typed(fc.sm, "E116", sex.file, sex.line, sex.col, "non-exhaustive match producing non-null type", rt)
  res.ty

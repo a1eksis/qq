@@ -69,7 +69,7 @@ impl Checker<'_> {
             if report && (dctx.used_effects.0 & Effects::ENFORCED.0) != 0 {
                 self.diags.error("E108", sp, "default parameter value must be a compile-time constant");
             } else {
-                self.check_compat_expr(&dctx, def_id, dt, pt, sp);
+                self.check_compat_expr(arena, &dctx, def_id, dt, pt, sp);
             }
         }
     }
@@ -138,7 +138,7 @@ impl Checker<'_> {
         }
     }
 
-    fn is_const_type_node(&self, arena: &Arena, mi: usize, id: ExprId, subst: &FxMap<String, TyId>) -> bool {
+    pub(super) fn is_const_type_node(&self, arena: &Arena, mi: usize, id: ExprId, subst: &FxMap<String, TyId>) -> bool {
         match arena.get_expr(id).0 {
             Expr::Ident(n) => {
                 subst.contains_key(n)
@@ -172,7 +172,10 @@ impl Checker<'_> {
     }
 
     fn is_const_default_field(&self, arena: &Arena, mi: usize, base: ExprId, name: &str, subst: &FxMap<String, TyId>) -> bool {
-        if matches!(name, "size" | "align" | "has_close") && self.is_const_type_node(arena, mi, base, subst) {
+        if super::reflect::is_any_type_prop(name) && self.is_const_type_node(arena, mi, base, subst) {
+            return true;
+        }
+        if name == "len" && self.is_const_default_expr(arena, mi, base, NO_TY, subst) {
             return true;
         }
         match arena.get_expr(base).0 {

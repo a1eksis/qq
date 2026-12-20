@@ -1,0 +1,304 @@
+/// RFC 4180 streaming CSV parser, owned zero-copy `Row`/`Table`, and writer.
+/// Zero `trust`, zero `uses mem`. Unquoted and unescaped quoted fields borrow
+/// directly from `src` with zero heap allocation; doubled `""` quotes unescape
+/// into a reusable `str.Buf`.
+
+import std/str
+import std/vec
+
+const _POOL_BIT = 0x8000_0000_0000_0000
+const _OFF_MASK = 0x7fff_ffff_ffff_ffff
+const _Q_WINDOW = 65536
+
+struct _Cell: tag_off, len uint
+
+_cell_at(src str,pool const *str.Buf,cell _Cell) str:
+ if cell.len==0: return ""
+ off=cell.tag_off&_OFF_MASK
+ if (cell.tag_off&_POOL_BIT)!=0: pool.as_str()[off..off+cell.len] else: src[off..off+cell.len]
+
+/// Streaming RFC 4180 CSV reader borrowing `src`.
+/// Each non-EOF line yields at least one field (`"\n"` yields `[""]`; empty
+/// input `""` yields 0 rows; a trailing newline does not add an extra row).
+struct Reader:
+ src str
+ pos, q_lim uint
+ delim byte
+ trailing bool
+
+/// Creates a streaming CSV reader over `src` with delimiter `delim` (default `','`).
+reader(src str,delim byte = ',') Reader: Reader{=src delim}
+
+/// Single field returned by `Reader.next_field`. `end_row` is true on the last field of a row.
+struct Field: val str, end_row bool
+
+/// Reusable single-row buffer for `Reader.next_row` (zero per-row heap allocation).
+struct Row:
+ src str
+ scratch str.Buf
+ cells vec.Vec<_Cell>
+
+row_new() Row: Row{scratch=str.buf_new() cells=vec.new<_Cell>()}
+Row.len() uint: cells.len
+Row.at(i uint) ?str: if i<cells.len: _cell_at(src,&scratch,cells[i]) else: none
+Row.get(i uint) str { assert(i<cells.len); _cell_at(src,&scratch,cells[i]) }
+Row.close() uses alloc { scratch.close(); cells.close(); src="" }
+
+/// Owned parsed CSV table (borrows `src` for unescaped cells; single `pool` for `""` cells).
+struct Table:
+ src str
+ pool str.Buf
+ cells vec.Vec<_Cell>
+ row_starts vec.Vec<uint>
+
+Table.rows() uint: if row_starts.len>0: row_starts.len-1 else: 0
+
+Table.row_len(r uint) uint:
+ if r+1>=row_starts.len: return 0
+ row_starts[r+1]-row_starts[r]
+
+Table.at(r,c uint) ?str:
+ if r+1>=row_starts.len: return none
+ base=row_starts[r]
+ if c>=row_starts[r+1]-base: return none
+ _cell_at(src,&pool,cells[base+c])
+
+Table.get(r,c uint) str:
+ assert(r+1<row_starts.len)
+ base=row_starts[r]
+ assert(c<row_starts[r+1]-base)
+ _cell_at(src,&pool,cells[base+c])
+
+Table.close() uses alloc { pool.close(); cells.close(); row_starts.close(); src="" }
+
+_bad_delim(d byte) bool: d=='"'||d=='\n'||d=='\r'
+
+_read_quoted(src str,pos *uint,pool *str.Buf) _Cell!badquote uses alloc:
+ p=*pos+1; st=p; n=src.len; po=pool.len; copied=false
+ while true:
+  rel=str.index_of_byte(src[p..],'"') else badquote
+  q=p+rel
+  if q+1<n&&src[q+1]=='"':
+   pool.push(src[st..q+1]); copied=true; p=q+2; st=p
+  else:
+   *pos=q+1
+   if copied:
+    if q>st: pool.push(src[st..q])
+    return _Cell{tag_off=_POOL_BIT|po len=pool.len-po}
+   return _Cell{tag_off=st len=q-st}
+ _Cell{}
+
+_end_quoted(src str,pos *uint,delim byte) uint!badquote:
+ p=*pos; n=src.len
+ if p==n: return 0
+ c=src[p]
+ if c==delim { *pos=p+1; return 1 }
+ if c=='\n' { *pos=p+1; return 0 }
+ if c=='\r'&&p+1<n&&src[p+1]=='\n' { *pos=p+2; return 0 }
+ fail badquote
+
+Reader._no_quote_until(raw_end uint) bool:
+ if raw_end>q_lim&&(q_lim<pos||q_lim>=src.len||src[q_lim]!='"'):
+  win=if src.len-pos>_Q_WINDOW: pos+_Q_WINDOW else: src.len
+  if win<raw_end: win=raw_end
+  q_lim=if off=str.index_of_byte(src[pos..win],'"'): pos+off else: win
+ raw_end<=q_lim
+
+Reader._parse_row(cells *vec.Vec<_Cell>,pool *str.Buf)!badquote uses alloc:
+ n=src.len; d=delim
+ has_nl=false
+ line_end=if off=str.index_of_byte(src[pos..],'\n') { has_nl=true; pos+off } else: n
+ raw_end=if has_nl&&line_end>pos&&src[line_end-1]=='\r': line_end-1 else: line_end
+ if _no_quote_until(raw_end):
+  i=pos
+  while str.index_of_byte(src[i..raw_end],d) as off { cells.push(_Cell{tag_off=i len=off}); i+=off+1 }
+  cells.push(_Cell{tag_off=i len=raw_end-i})
+  pos=if has_nl: line_end+1 else: n
+  return
+ while true:
+  if pos<n&&src[pos]=='"':
+   cells.push(_read_quoted(src,&pos,pool)?)
+   if _end_quoted(src,&pos,d)?==0: break
+  else:
+   st=pos
+   while pos<n:
+    c=src[pos]
+    if c==d||c=='\n': break
+    if c=='\r'&&pos+1<n&&src[pos+1]=='\n': break
+    if c=='"': fail badquote
+    pos++
+   cells.push(_Cell{tag_off=st len=pos-st})
+   if pos==n: break
+   c=src[pos]
+   if c==d { pos++; continue }
+   pos+=if c=='\n': 1 else: 2
+   break
+
+/// Reads the next RFC 4180 record into `out` (reusing `out`'s allocations).
+/// Returns `false` at EOF; fails `badquote` on malformed quotes or invalid delimiter.
+Reader.next_row(out *Row) bool!badquote uses alloc:
+ out.cells.clear(); out.scratch.clear(); out.src=src
+ if pos>=src.len: return false
+ if _bad_delim(delim) { pos=src.len; fail badquote }
+ trailing=false
+ _parse_row(&out.cells,&out.scratch) !badquote { out.cells.clear(); pos=src.len; fail badquote }
+ true
+
+/// Streams the next single field without any `Vec` allocation.
+/// Unquoted and unescaped quoted fields borrow `src`; escaped `""` fields unescape into `scratch`.
+Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
+ scratch.clear()
+ n=src.len; d=delim
+ if _bad_delim(d) { pos=n; trailing=false; fail badquote }
+ if pos>=n:
+  if trailing { trailing=false; return Field{val="" end_row=true} }
+  return none
+ if src[pos]=='"':
+  cell=_read_quoted(src,&pos,scratch) !badquote { pos=n; trailing=false; fail badquote }
+  more=_end_quoted(src,&pos,d) !badquote { pos=n; trailing=false; fail badquote }
+  trailing=more!=0
+  return Field{val=_cell_at(src,scratch,cell) end_row=more==0}
+ st=pos
+ while pos<n:
+  c=src[pos]
+  if c==d||c=='\n': break
+  if c=='\r'&&pos+1<n&&src[pos+1]=='\n': break
+  if c=='"' { pos=n; trailing=false; fail badquote }
+  pos++
+ val=src[st..pos]
+ if pos==n { trailing=false; return Field{=val end_row=true} }
+ c=src[pos]
+ if c==d { pos++; trailing=true; return Field{=val end_row=false} }
+ pos+=if c=='\n': 1 else: 2
+ trailing=false
+ Field{=val end_row=true}
+
+/// Streams every row of `src` to `f` reusing a single `Row` buffer (zero per-row heap alloc).
+each_row(src str,f Fn(const *Row) void,delim byte = ',')!badquote uses alloc:
+ r=reader(src,delim); row=row_new()
+ while r.next_row(&row)?: f(&row as const *Row)
+
+/// Parses all RFC 4180 records in `src` into an owned zero-copy `Table`.
+parse_all(src str,delim byte = ',') Table!badquote uses alloc:
+ !_bad_delim(delim) else badquote
+ n=src.len; r=reader(src,delim); pool=str.buf_new()
+ est=if n>=64: n>>5 else: 4
+ if est>4096: est=4096
+ cells=vec.with_cap<_Cell>(est*4)
+ row_starts=vec.with_cap<uint>(est+1)
+ row_starts.push(0)
+ while r.pos<n:
+  r._parse_row(&cells,&pool)?
+  row_starts.push(cells.len)
+ Table{=src pool cells row_starts}
+
+/// Appends one RFC 4180 field to `out`, quoting iff `val` contains `delim`, `"`, `\n`, or `\r`.
+write_field(out *str.Buf,val str,delim byte = ',') uses alloc:
+ needs=false
+ for c in val:
+  if c==delim||c in '"','\n','\r' { needs=true; break }
+ if !needs { out.push(val); return }
+ out.push_byte('"')
+ i=0
+ while str.index_of_byte(val[i..],'"') as off:
+  out.push(val[i..i+off]); out.push("\"\""); i+=off+1
+ out.push(val[i..]); out.push_byte('"')
+
+/// Appends one RFC 4180 row (delim-separated fields plus `\n`) to `out`.
+write_row(out *str.Buf,cols []str,delim byte = ',') uses alloc:
+ for i,col in cols:
+  if i>0: out.push_byte(delim)
+  write_field(out,col,delim)
+ out.push_byte('\n')
+
+_is_bad(s str,d byte = ',') bool uses alloc:
+ _=parse_all(s,d) !badquote: return true
+ false
+
+_is_bad_stream(s str,d byte = ',') bool uses alloc:
+ r=reader(s,d); row=row_new()
+ while true:
+  if !(r.next_row(&row) !badquote: return true): break
+ false
+
+_is_bad_fields(s str,d byte = ',') bool uses alloc:
+ r=reader(s,d); sc=str.buf_new()
+ while true:
+  f=r.next_field(&sc) !badquote: return true
+  if f==none: break
+ false
+
+test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
+ // Empty input, single field, trailing comma, empty lines, CRLF & LF.
+ t0=parse_all("")?; assert(t0.rows()==0&&t0.at(0,0)==none)
+ t1=parse_all("solo")?; assert(t1.rows()==1&&t1.row_len(0)==1&&t1.get(0,0)=="solo")
+ t2=parse_all("a,b,")?; assert(t2.rows()==1&&t2.row_len(0)==3&&t2.get(0,0)=="a"&&t2.get(0,1)=="b"&&t2.get(0,2)=="")
+ t3=parse_all(",a,,\r\n\r\nx,y\n")?
+ assert(t3.rows()==3&&t3.row_len(0)==4&&t3.get(0,0)==""&&t3.get(0,1)=="a"&&t3.get(0,3)=="")
+ assert(t3.row_len(1)==1&&t3.get(1,0)==""&&t3.row_len(2)==2&&t3.get(2,0)=="x"&&t3.get(2,1)=="y")
+ tnl=parse_all("\n")?; assert(tnl.rows()==1&&tnl.row_len(0)==1&&tnl.get(0,0)=="")
+ // Quoted fields: zero-copy, escaped "", embedded comma & LF/CRLF, multiple escaped cols on 1 row.
+ qsrc="\"plain\",\"a\"\"b,c\nd\",\"line1\r\nline2\",\"\",\"\"\"\"\"\",\"x\"\"y\",tail,\r\n"
+ tq=parse_all(qsrc)?
+ assert(tq.rows()==1&&tq.row_len(0)==8)
+ assert(tq.get(0,0)=="plain"&&tq.get(0,1)=="a\"b,c\nd"&&tq.get(0,2)=="line1\r\nline2")
+ assert(tq.get(0,3)==""&&tq.get(0,4)=="\"\""&&tq.get(0,5)=="x\"y"&&tq.get(0,6)=="tail"&&tq.get(0,7)=="")
+ // Streaming Row parity with >16 escaped-quote fields (exercises scratch realloc safety!).
+ bigq=str.buf_new()
+ for k..20 { if k>0: bigq.push_byte(','); bigq.push("\"v\"\""); bigq.push_u64(k); bigq.push("\"") }
+ r=reader(bigq.as_str()); row=row_new()
+ assert(r.next_row(&row)?&&row.len()==20&&row.get(0)=="v\"0"&&row.get(19)=="v\"19"&&row.at(20)==none)
+ assert(!r.next_row(&row)?)
+ // Streaming next_field parity (trailing comma, empty line, quoted multi-line, escaped "").
+ rf=reader("a,b,\n\"x\"\"y\",z\r\n\n"); sc=str.buf_new()
+ fcnt=0; rcnt=0
+ while rf.next_field(&sc)? as fld:
+  if fcnt==0: assert(fld.val=="a"&&!fld.end_row)
+  elif fcnt==2: assert(fld.val==""&&fld.end_row)
+  elif fcnt==3: assert(fld.val=="x\"y"&&!fld.end_row)
+  elif fcnt==5: assert(fld.val==""&&fld.end_row)
+  fcnt++; if fld.end_row: rcnt++
+ assert(fcnt==6&&rcnt==3)
+ rf2=reader("p,"); f2=0
+ while rf2.next_field(&sc)? as fld { if f2==1: assert(fld.val==""&&fld.end_row); f2++ }
+ assert(f2==2)
+ // Streaming each_row + custom TSV & semicolon delimiters.
+ tsv="id\tname\tnote\n1\t\"a\tb\"\t\"say \"\"hi\"\"\"\n2\tplain\t\n"
+ rc=0; cells=0
+ each_row(tsv,|rw| { rc++; cells+=rw.len(); if rc==2: assert(rw.get(1)=="a\tb"&&rw.get(2)=="say \"hi\"") },'\t')?
+ assert(rc==3&&cells==9)
+ semi=parse_all("a;\"b;c\";d\r\n",';')?
+ assert(semi.rows()==1&&semi.get(0,0)=="a"&&semi.get(0,1)=="b;c"&&semi.get(0,2)=="d")
+ // Malformed quotes and bad delimiters strictly fail badquote on parse_all, next_row, and next_field.
+ for bad in ["\"unclosed","a,\"unclosed","\"\"\"","a\"b","ab\""," \"a\"","\"a\"b","\"a\" ,b","\"a\"\rx","a,b\"c\n"]:
+  assert(_is_bad(bad)&&_is_bad_stream(bad)&&_is_bad_fields(bad))
+ assert(_is_bad("a",'"')&&_is_bad("a",'\n')&&_is_bad("a",'\r')&&_is_bad_stream("a",'"')&&_is_bad_fields("a",'"'))
+ // Writer roundtrip (plain, delimiter, quote, LF, CRLF, empty, custom delim).
+ out=str.buf_new()
+ write_row(&out,["plain","has,comma","has\"quote","line1\nline2","cr\rval",""])
+ write_row(&out,["","\"\"","ok"])
+ assert(out.as_str()=="plain,\"has,comma\",\"has\"\"quote\",\"line1\nline2\",\"cr\rval\",\n,\"\"\"\"\"\",ok\n")
+ rt=parse_all(out.as_str())?
+ assert(rt.rows()==2&&rt.row_len(0)==6&&rt.row_len(1)==3)
+ assert(rt.get(0,0)=="plain"&&rt.get(0,1)=="has,comma"&&rt.get(0,2)=="has\"quote"&&rt.get(0,3)=="line1\nline2"&&rt.get(0,4)=="cr\rval"&&rt.get(0,5)=="")
+ assert(rt.get(1,0)==""&&rt.get(1,1)=="\"\""&&rt.get(1,2)=="ok")
+ tout=str.buf_new(); write_row(&tout,["a,b","c;d","e\"f"],';')
+ assert(tout.as_str()=="a,b;\"c;d\";\"e\"\"f\"\n")
+ trt=parse_all(tout.as_str(),';')?; assert(trt.get(0,0)=="a,b"&&trt.get(0,1)=="c;d"&&trt.get(0,2)=="e\"f")
+
+test "csv 10000-row stress":
+ buf=str.buf_with_cap(500000)
+ for i..10000:
+  buf.push_u64(i); buf.push(",user_"); buf.push_u64(i)
+  if i%50==0 { buf.push(",\"note, \"\""); buf.push_u64(i); buf.push("\"\"\"\n") }
+  else { buf.push(",active\n") }
+ r=reader(buf.as_str()); row=row_new()
+ n=0; qcnt=0
+ while r.next_row(&row)?:
+  assert(row.len()==3)
+  if n%50==0 { assert(str.starts_with(row.get(2),"note, \"")); qcnt++ }
+  else: assert(row.get(2)=="active")
+  n++
+ assert(n==10000&&qcnt==200)
+ t=parse_all(buf.as_str())?
+ assert(t.rows()==10000&&t.get(0,2)=="note, \"0\""&&t.get(9999,0)=="9999"&&t.get(9999,2)=="active")

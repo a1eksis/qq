@@ -38,6 +38,7 @@ inspect(t *Table) uses alloc panic:
             ("buffer_alias", "err:E130", "s=t.rows[0].text; b=&t.buf; expand(b); _=s.len"),
             ("row_growth", "pass", "s=t.rows[0].text; t.rows.reserve(4096); _=s.len"),
             ("arg", "err:E132", "take(t.rows[0].text,grow(t))"),
+            ("arg_deref", "err:E132", "r=&t.rows[0]; take((*r).text,grow(t))"),
             ("nested", "err:E132", "r=t.rows[0]; use v=vec.new<Row>(); v.push(Row{r.text grow(t)})"),
             ("pure", "pass", "take(t.rows[0].text,read(t))"),
             ("scalar", "pass", "n=t.rows[0].n; t.close(); _=n"),

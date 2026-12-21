@@ -3,7 +3,7 @@
 /// duplicate/conflicting `Content-Length` and `Transfer-Encoding`, and enforces `max_body`.
 
 import std/http_wire
-import std/url; import std/fs; import std/os
+import std/url; import std/fs; import std/os; import std/curl_guard
 import std/bytes; import std/net; import std/str; import std/vec; import std/sync
 import std/tls_net; import std/tls13; import std/ed25519
 
@@ -294,7 +294,7 @@ del(host str,port uint,path str,max_body uint) Resp!net|badhttp|limit uses alloc
 
 /// Fetch an HTTP(S) URL into an owned buffer, up to max_body bytes.
 /// HTTP uses this module directly and returns only 2xx bodies. Its timeout covers TCP connection and I/O. DNS may take longer.
-/// HTTPS uses curl with certificate checks and HTTPS-only redirects. Use curl 8.4+ to cap unknown-length transfers in flight.
+/// HTTPS uses curl 8.4+ with certificate checks, HTTPS-only redirects, and in-flight transfer limits.
 get_url(address str,max_body uint=4194304,timeout_s uint=15) str.Buf!badurl|fetch|limit|io uses net io alloc:
  u,target=url.parse_target(address)?; 0<timeout_s<=86400 else badurl
  if u.scheme=="https": return _https(address,max_body,timeout_s)?
@@ -306,6 +306,7 @@ get_url(address str,max_body uint=4194304,timeout_s uint=15) str.Buf!badurl|fetc
  out=str.buf_with_cap(r.body_len); out.push(r.body()); out
 
 _https(address str,max_body,timeout_s uint) str.Buf!io|fetch|limit uses net io alloc:
+ if !curl_guard.at_least_8_4()?: fail fetch
  path=fs.temp_file_path("qq-https-")?
  file=fs.create_excl(path.as_str()) !_: fail io
  file.close(); defer _=fs.remove(path.as_str())

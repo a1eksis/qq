@@ -1,0 +1,68 @@
+/// Fail-closed curl capability check for bounded, unknown-length downloads.
+
+import std/fs; import std/os; import std/str
+
+_version_part(s str,pos *uint) ?uint:
+ i=*pos
+ if i>=s.len||s[i]<'0'||s[i]>'9': return none
+ v=0
+ while i<s.len&&'0'<=s[i]<='9':
+  d=(s[i]-'0') as uint
+  if v>1844674407370955161||(v==1844674407370955161&&d>5): return none
+  v=v*10+d; i++
+ *pos=i
+ v
+
+_version_at_least_8_4(s str) bool:
+ if !str.starts_with(s,"curl "): return false
+ p=5
+ major=_version_part(s,&p) else return false
+ if p>=s.len||s[p]!='.': return false
+ p++
+ minor=_version_part(s,&p) else return false
+ if p>=s.len||s[p]!='.': return false
+ p++
+ _patch=_version_part(s,&p) else return false
+ if p<s.len&&!(s[p] in ' ','\t','\r','\n'): return false
+ major>8||(major==8&&minor>=4)
+
+// cmd.exe expands percent expressions even inside quotes; quotes and newlines can
+// also break the quoted redirection target. Delayed exclamation expansion is disabled.
+_cmd_path_safe(path str) bool:
+ if path.len==0: return false
+ for c in path:
+  if c in 0,'\r','\n','"','%': return false
+ true
+
+_write_version(path str) bool uses io alloc:
+ if os.env_or("OS","")=="Windows_NT":
+  if !_cmd_path_safe(path): return false
+  cmd=str.buf_with_cap(path.len+32)
+  cmd.push("curl -q --version > \""); cmd.push(path); cmd.push_byte('"')
+  rc=os.exec(["cmd.exe","/D","/V:OFF","/S","/C",cmd.as_str()])
+  cmd.close()
+  return rc==0
+ os.exec(["/bin/sh","-c","curl -q --version > \"$1\"","qq-curl-version",path])==0
+
+/// Returns true only when the resolved curl reports in-flight unknown-length limits (8.4+).
+at_least_8_4() bool!io uses io alloc:
+ path=fs.temp_file_path("qq-curl-version-")?
+ f=fs.create_excl(path.as_str()) !_: fail io
+ f.close(); defer _=fs.remove(path.as_str())
+ if !_write_version(path.as_str()): return false
+ sz=fs.size(path.as_str())?
+ if sz==0||sz>4096: return false
+ out=fs.read_buf(path.as_str()) !_: fail io
+ ok=_version_at_least_8_4(out.as_str())
+ out.close()
+ ok
+
+test "curl guard requires unknown-length max-filesize support":
+ assert(_version_at_least_8_4("curl 8.4.0 (x86_64) libcurl/8.4.0"))
+ assert(_version_at_least_8_4("curl 9.0.0 libcurl/9.0.0"))
+ assert(!_version_at_least_8_4("curl 8.3.99 libcurl/8.3.99"))
+ assert(!_version_at_least_8_4("curl 8.4 libcurl/8.4"))
+ assert(!_version_at_least_8_4("curl 8.4.0-DEV libcurl/8.4.0-DEV"))
+ assert(!_version_at_least_8_4("not-curl 8.4.0"))
+ assert(_cmd_path_safe("C:\\Temp Folder\\qq-version"))
+ assert(!_cmd_path_safe("C:\\Temp%USER%\\qq-version"))

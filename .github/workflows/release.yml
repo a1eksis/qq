@@ -23,7 +23,21 @@ jobs:
       tag: ${{ steps.ver.outputs.tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Enforce immutable release Action references
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          workflow = Path(".github/workflows/release.yml")
+          refs = re.findall(r"^\s*uses:\s*([^#\s]+)", workflow.read_text(encoding="utf-8"), re.M)
+          assert refs, f"no Action references found in {workflow}"
+          mutable = [ref for ref in refs if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref)]
+          assert not mutable, f"release Actions must use full commit SHAs: {mutable}"
+          print(f"Verified {len(refs)} immutable release Action references")
+          PY
 
       - name: Validate Cargo.toml, selfhost version, and tag
         id: ver
@@ -72,20 +86,24 @@ jobs:
     runs-on: macos-15
     needs: meta
     timeout-minutes: 30
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
     env:
       REL_TAG: ${{ needs.meta.outputs.tag }}
       REL_VER: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Setup Rust stable + clippy
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@6d653acede28d24f02e3cd41383119e8b1b35921 # stable
         with:
           components: clippy
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
 
       - name: Core Rust checks, Stage 0 build, and 8/8 DDC bootstrap
         run: |
@@ -151,8 +169,18 @@ jobs:
           python3 bench/validate_bins.py --pe-x64 "$WIN_TMP/qq.exe"
           python3 -B scripts/package.py "$REL_TAG" x86_64-windows "$WIN_TMP/qq.exe"
 
+      - name: Attest macOS ARM64 release archive
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/qq-${{ env.REL_TAG }}-aarch64-macos.tar.gz
+
+      - name: Attest Windows x64 release archive
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/qq-${{ env.REL_TAG }}-x86_64-windows.zip
+
       - name: Upload macOS ARM64 release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-aarch64-macos
           path: dist/qq-*-aarch64-macos.tar.gz
@@ -160,7 +188,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Windows x64 release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-x86_64-windows
           path: dist/qq-*-x86_64-windows.zip
@@ -168,7 +196,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload cross-compiled CI binaries for Windows verification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ci-bins
           path: ci-bins/
@@ -185,10 +213,10 @@ jobs:
       REL_VER: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Download cross-compiled CI binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ci-bins
           path: ci-bins
@@ -197,7 +225,7 @@ jobs:
         run: python bench/ci_cross.py --verify-windows --dir ci-bins/win-x64
 
       - name: Download Windows x64 release archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-x86_64-windows
           path: dist
@@ -290,12 +318,16 @@ jobs:
     runs-on: ubuntu-latest
     needs: meta
     timeout-minutes: 25
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
     env:
       REL_TAG: ${{ needs.meta.outputs.tag }}
       REL_VER: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Ensure clang is installed
         run: |
@@ -303,10 +335,10 @@ jobs:
           clang --version
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@6d653acede28d24f02e3cd41383119e8b1b35921 # stable
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
 
       - name: Core Rust tests, Stage 1-3 C11 fixed point, and .so check
         run: |
@@ -368,8 +400,13 @@ jobs:
           )
           echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
 
+      - name: Attest Linux x64 release archive
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/qq-${{ env.REL_TAG }}-x86_64-linux.tar.gz
+
       - name: Upload Linux x64 release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-x86_64-linux
           path: dist/qq-*-x86_64-linux.tar.gz
@@ -381,12 +418,16 @@ jobs:
     runs-on: ubuntu-24.04-arm
     needs: meta
     timeout-minutes: 25
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
     env:
       REL_TAG: ${{ needs.meta.outputs.tag }}
       REL_VER: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Ensure clang is installed
         run: |
@@ -394,10 +435,10 @@ jobs:
           clang --version
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@6d653acede28d24f02e3cd41383119e8b1b35921 # stable
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
 
       - name: Build Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 C11 fixed point & .so check
         run: |
@@ -458,8 +499,13 @@ jobs:
           )
           echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
 
+      - name: Attest Linux ARM64 release archive
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/qq-${{ env.REL_TAG }}-aarch64-linux.tar.gz
+
       - name: Upload Linux ARM64 release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-aarch64-linux
           path: dist/qq-*-aarch64-linux.tar.gz
@@ -473,10 +519,11 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     timeout-minutes: 10
     permissions:
+      attestations: read
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Verify tag matches Cargo.toml version
         run: |
@@ -493,11 +540,34 @@ jobs:
           PY
 
       - name: Download all verified release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
           path: release-assets
           merge-multiple: true
+
+      - name: Verify release archive provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archives=(
+            "release-assets/qq-${GITHUB_REF_NAME}-aarch64-macos.tar.gz"
+            "release-assets/qq-${GITHUB_REF_NAME}-x86_64-windows.zip"
+            "release-assets/qq-${GITHUB_REF_NAME}-x86_64-linux.tar.gz"
+            "release-assets/qq-${GITHUB_REF_NAME}-aarch64-linux.tar.gz"
+          )
+          test "$(find release-assets -maxdepth 1 -type f -name 'qq-*' | wc -l | tr -d ' ')" -eq "${#archives[@]}"
+          for archive in "${archives[@]}"; do
+            test -f "$archive"
+            gh attestation verify "$archive" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --signer-digest "$GITHUB_SHA" \
+              --source-digest "$GITHUB_SHA" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners >/dev/null
+          done
 
       - name: Generate and verify SHA256SUMS.txt
         run: |

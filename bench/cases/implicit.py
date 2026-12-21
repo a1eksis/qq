@@ -491,3 +491,33 @@ main() uses mem:
  f(true)
  assert(trace==71721&&count==5)
 """))
+
+
+# Short if statements must finish implicit cleanup before later view uses.
+CASES += [
+    Case("m3b_short_if_read_view", "temporal", "check", "err:E130",
+         """main() uses alloc io:
+ s=""
+ if true:
+  b=str.repeat("A",32)
+  s=b.as_str()
+ puts(s)
+""", selfhost_strict=True),
+    Case("m3b_short_if_write_view", "temporal", "check", "err:E130",
+         """main() uses alloc:
+ s bytes
+ if true:
+  b=str.repeat("A",32)
+  s=b[..]
+ s[0]=90
+""", selfhost_strict=True),
+    Case("m3b_short_if_typed_view", "temporal", "check", "err:E130",
+         """import std/vec
+main() uses alloc:
+ s []uint
+ if true:
+  b=vec.zeros<uint>(4)
+  s=b[..]
+ s[0]=42
+""", selfhost_strict=True),
+]

@@ -156,7 +156,7 @@ main() int uses io alloc:
  puts(str.strip_suffix(rendered.as_str(), "\n"))
  0
 
-test "end-to-end embedded audit produces expected counts, stats, DNS records, and findings":
+test "embedded audit findings, latency and all four report formats":
  s = run_default_audit()?
  assert(s.policy.domain.as_str() == "acme.example")
  assert(s.sitemap.len == 4 && s.pages.len == 4 && s.dns_records.len == 5)
@@ -167,8 +167,6 @@ test "end-to-end embedded audit produces expected counts, stats, DNS records, an
  for i in 0..s.pages.len if s.pages[i].latency_ms > s.policy.max_latency_ms: slow_pages++
  assert(slow_pages == 1 && s.error_count == 1 && s.warn_count == 5 && s.info_count == 0)
 
-test "end-to-end rendering across summary, JSON, SVG, and HTML formats":
- s = run_default_audit()?
  sum_out = _render_format(&s, _Format.summary)?
  js_out = _render_format(&s, _Format.json_)?
  svg_out = _render_format(&s, _Format.svg_)?
@@ -179,14 +177,13 @@ test "end-to-end rendering across summary, JSON, SVG, and HTML formats":
  assert(str.contains(html_out.as_str(), "<!DOCTYPE html>") && str.contains(html_out.as_str(), "<svg ") && str.contains(html_out.as_str(), "Acme Docs &amp; API Reference"))
 
 test "disk loading for custom policy, sitemap, page, and report output file":
- p_pol = fs.temp_file_path("qq_sa_pol_")?
- defer: _ = fs.remove(p_pol.as_str())
- p_sm = fs.temp_file_path("qq_sa_sm_")?
- defer: _ = fs.remove(p_sm.as_str())
- p_pg = fs.temp_file_path("qq_sa_pg_")?
- defer: _ = fs.remove(p_pg.as_str())
- p_out = fs.temp_file_path("qq_sa_out_")?
- defer: _ = fs.remove(p_out.as_str())
+ tmp = fs.temp_dir_new("qq_sa_")?
+ root = tmp.as_str()
+ defer: _ = fs.remove_all(root)
+ p_pol = f"{root}/policy.yaml"
+ p_sm = f"{root}/sitemap.xml"
+ p_pg = f"{root}/index.html"
+ p_out = f"{root}/report.html"
  fs.write_all(p_pol.as_str(), "site:\n  domain: disk.example\nlimits:\n  max_latency_ms: 100\n  max_page_bytes: 2048\ndns:\n  min_ttl: 60\n  max_ttl: 3600\n  required_types: []\nsitemap:\n  required_paths: [\"/\"]\n")?
  fs.write_all(p_sm.as_str(), "<urlset><url><loc>https://disk.example/</loc></url></urlset>")?
  fs.write_all(p_pg.as_str(), "<html><head><title>Disk Page</title><meta name=\"description\" content=\"ok\"></head><body><h1>OK</h1></body></html>")?

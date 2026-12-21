@@ -50,9 +50,11 @@ _rel_path(sp *Pool, base str, tgt str) str uses alloc:
  if sb.len == 0: sb.push_byte('.')
  sp.take(&sb)
 
+_local_path(sp *Pool,it QItem) str: if it.val.len > 0 && it.val[0] == '/': it.val else: pkg_cache.join_raw(sp, it.from_dir, it.val)
+
 _path_src(sp *Pool, root str, it QItem) str uses io alloc mem:
  if it.direct: return join2(sp, "path:", it.val)
- ap = if it.val.len > 0 && it.val[0] == '/': it.val else: pkg_cache.join_raw(sp, it.from_dir, it.val)
+ ap = _local_path(sp,it)
  rb = fs.real_path(root) !_: ""
  rt = fs.real_path(ap) !_: ""
  rel = if rb.len > 0 && rt.len > 0: _rel_path(sp, rb, rt) else: norm_path(sp, ap)
@@ -115,56 +117,16 @@ _dfs_cycle(pkgs const *Vec<LockedPkg>, pm *map.StrMap, idx uint, col *Vec<uint>,
  col[idx] = 2
  true
 
-_spec_from_locked(lp const *LockedPkg, name str) Dep:
- s = lp.source
- if str.starts_with(s, "path:"): return Dep{=name kind=SPEC_PATH val=s[5..]}
- if str.starts_with(s, "git:"):
-  r = s[4..]
-  if h = str.last_index_of_byte(r, '#'): return Dep{=name kind=SPEC_GIT val=r[..h] rev=r[h + 1..]}
-  return Dep{=name kind=SPEC_GIT val=r rev="HEAD"}
- if str.starts_with(s, "url:"): return Dep{=name kind=SPEC_URL val=s[4..]}
- v = lp.ver
- if str.starts_with(s, "registry:"):
-  if h = str.last_index_of_byte(s, '#'):
-   f = s[h + 1..]
-   if a = str.last_index_of_byte(f, '@'): v = f[a + 1..]
- Dep{=name kind=SPEC_VER val=v}
+_registry_version(lp const *LockedPkg) str:
+ if i=str.last_index_of_byte(lp.source,'@'): return lp.source[i+1..]
+ lp.ver
 
-_reuse_cached(sp *Pool, root str, pin_idx uint, pins const *Vec<LockedPkg>, pmap *map.StrMap, q *Vec<QItem>, ro *ResOut, rmap *map.StrMap) bool uses io alloc mem:
- lp = &pins[pin_idx]
- if !pkg_cache.verify_cached(sp, lp.sha, &ro.err): return false
- cdir = pkg_cache.pkg_cache_dir(sp, lp.sha)
- eff = pkg_audit.audit_effects(sp, cdir, &ro.err)
- if eff.len == 0: return false
- if eff != lp.effects { ro.err = join3(sp, "lock_effects_mismatch:", lp.name, join2(sp, "=", eff)); return false }
- cdeps = vec.new<Dep>()
- if !read_deps(sp, cdir, &cdeps, &ro.err): return false
- cseen = map.str_new(); cnames = vec.new<str>()
- bad = false
- for ci..cdeps.len:
-  cd = cdeps[ci]
-  if cd.kind == SPEC_PATH { ro.err = "remote_path"; bad = true; break }
-  cseen.set(cd.name, 1); cnames.push(cd.name)
-  q.push(QItem{name=cd.name kind=cd.kind val=cd.val rev=cd.rev from_dir=root direct=false allow_path=false})
- if !bad:
-  for di..lp.deps.len:
-   dn = sp.dup(lp.deps[di])
-   if cseen.has(dn): continue
-   dli = pmap.get(dn) else { ro.err = join2(sp, "lock_missing_dep:", dn); bad = true; break }
-   ds = _spec_from_locked(&pins[dli], dn)
-   if ds.kind == SPEC_PATH { ro.err = "remote_path"; bad = true; break }
-   cseen.set(dn, 1); cnames.push(dn)
-   dv = sp.dup(ds.val); dr = sp.dup(ds.rev)
-   q.push(QItem{name=dn kind=ds.kind val=dv rev=dr from_dir=root direct=false allow_path=false})
- if bad: return false
- sort_strs(&cnames); dedup_strs(&cnames)
- ln = sp.dup(lp.name); lv = sp.dup(lp.ver); ls = sp.dup(normalize_source(sp, lp.source)); lsh = sp.dup(lp.sha)
- rmap.set(ln, ro.pkgs.len)
- ro.pkgs.push(LockedPkg{name=ln ver=lv source=ls sha=lsh effects=eff deps=cnames})
- ro.cached++
+_same_edges(a,b const *Vec<str>) bool:
+ if a.len!=b.len: return false
+ for i..a.len: if a[i]!=b[i]: return false
  true
 
-resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins bool, use_cache bool, strict bool) ResOut uses io alloc mem:
+resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins bool, use_cache bool, strict bool, locked bool=false) ResOut uses io alloc mem:
  ro = ResOut{pkgs=vec.new<LockedPkg>()}
  reg_env = _env_reg(sp)
  pmap = map.str_new()
@@ -194,20 +156,32 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
     if !pkg_cache.is_valid_sha256(lp.sha) { ro.err = "bad_lock_sha"; break }
     if _matches_src(sp, root, it, lp.source, reg_env): pi = li
     elif strict { ro.err = join2(sp, "drift:", it.name); break }
-  if use_cache && pi != ast.NO && it.kind != SPEC_PATH:
-   lp = &pins[pi]
-   if fs.path_kind(pkg_cache.pkg_cache_dir(sp, lp.sha)) != fs.PK_MISSING:
-    if !_reuse_cached(sp, root, pi, pins, &pmap, &q, &ro, &rmap): break
-    continue
+  if locked && pi==ast.NO { ro.err=join2(sp,"not_locked:",it.name); break }
   exp_sha = if pi != ast.NO: pins[pi].sha else: ""
+  commit = if pi != ast.NO: pins[pi].commit else: ""
+  if commit.len>0 && pkg_cache.is_git_oid(it.rev) && it.rev!=commit:
+   ro.err=join2(sp,"lock_commit_mismatch:",it.name); break
+  cached = locked || (use_cache && pi!=ast.NO && it.kind!=SPEC_PATH && fs.path_kind(pkg_cache.pkg_cache_dir(sp,exp_sha))!=fs.PK_MISSING)
   src_dir = ""; tmp_dir = ""; src_str = ""; ver_str = ""; child_base = ""; child_allow = false
-  idx_deps = vec.new<Dep>()
-  if it.kind == SPEC_PATH:
-   ap = if it.val.len > 0 && it.val[0] == '/': it.val else: pkg_cache.join_raw(sp, it.from_dir, it.val)
+  children = vec.new<Dep>()
+  if cached:
+   if !pkg_cache.verify_cached(sp,exp_sha,&ro.err): break
+   if it.kind==SPEC_PATH:
+    child_base=_local_path(sp,it); child_allow=true
+    if pkg_cache.hash_dir(sp,child_base,&ro.err)!=exp_sha:
+     if ro.err.len==0: ro.err=join2(sp,"drift:",it.name)
+     break
+   src_str=normalize_source(sp,pins[pi].source)
+   ver_str=sp.dup(pins[pi].ver)
+   if locked && it.kind==SPEC_VER && !str.ends_with(src_str,join3(sp,"#",it.name,join2(sp,"@",ver_str))):
+    ro.err=join2(sp,"lock_version_mismatch:",it.name); break
+  elif it.kind == SPEC_PATH:
+   ap = _local_path(sp,it)
    if !pkg_cache.require_real_dir(sp, ap, &ro.err): break
    src_dir = ap; src_str = _path_src(sp, root, it); child_base = ap; child_allow = true
   elif it.kind == SPEC_GIT:
-   src_dir = pkg_fetch.clone_git(sp, it.val, it.rev, it.direct, &tmp_dir, &ro.err)
+   rev=if commit.len==0: it.rev else: commit
+   src_dir = pkg_fetch.clone_git(sp, it.val, rev, it.direct, &tmp_dir, &commit, &ro.err)
    if src_dir.len == 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); break }
    src_str = join3(sp, join2(sp, "git:", it.val), "#", it.rev)
    if it.rev != "HEAD": ver_str = sp.dup(it.rev)
@@ -228,7 +202,7 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
    vers = vec.new<IdxVer>()
    if !parse_index(sp, itxt, &vers, &ro.err): break
    if vers.len == 0 { ro.err = join2(sp, "no_versions:", it.name); break }
-   want = if it.val == "latest" && pi != ast.NO: _spec_from_locked(&pins[pi], it.name).val else: it.val
+   want = if it.val == "latest" && pi != ast.NO: _registry_version(&pins[pi]) else: it.val
    ci = ast.NO
    if want == "latest":
     ci = 0
@@ -253,13 +227,13 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
     if a = str.index_of_byte(ds, '@') { dn = str.trim(ds[..a]); dv = str.trim(ds[a + 1..]) }
     if dv.len == 0: dv = "latest"
     if !is_valid_pkg_name(dn) { ro.err = "bad_idx_dep"; break }
-    idx_deps.push(Dep{name=sp.dup(dn) kind=SPEC_VER val=sp.dup(dv)})
+    children.push(Dep{name=sp.dup(dn) kind=SPEC_VER val=sp.dup(dv)})
    if ro.err.len > 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); break }
-  sha = pkg_cache.store_dir(sp, src_dir, exp_sha, &ro.err)
+  sha = if cached: exp_sha else: pkg_cache.store_dir(sp, src_dir, exp_sha, &ro.err)
   if tmp_dir.len > 0: _=fs.remove_all(tmp_dir)
   if sha.len == 0: break
   cdir = pkg_cache.pkg_cache_dir(sp, sha)
-  if it.kind != SPEC_VER:
+  if !cached && it.kind != SPEC_VER:
    mt = read_meta(sp, cdir, &ro.err)
    if ro.err.len > 0: break
    if mt.ver.len > 0: ver_str = mt.ver
@@ -267,27 +241,38 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
   eff = pkg_audit.audit_effects(sp, cdir, &ro.err)
   if eff.len == 0: break
   if strict && pi != ast.NO && eff != pins[pi].effects { ro.err = join3(sp, "lock_effects_mismatch:", it.name, join2(sp, "=", eff)); break }
-  mdeps = vec.new<Dep>()
-  if !read_deps(sp, cdir, &mdeps, &ro.err): break
+  // Check both index and manifest constraints. Deduplicate edges only after
+  // queuing them, so a fresh resolution cannot hide a conflict on cache reuse.
+  if !read_deps(sp,cdir,&children,&ro.err): break
   it_name = sp.dup(it.name)
   cbase = if child_base.len > 0: sp.dup(child_base) else: cdir
-  cseen = map.str_new(); cnames = vec.new<str>()
-  for di..idx_deps.len:
-   cd = idx_deps[di]
-   cseen.set(cd.name, 1); cnames.push(cd.name)
-   q.push(QItem{name=cd.name kind=cd.kind val=cd.val rev=cd.rev from_dir=cdir direct=false allow_path=false})
-  bad_c = false
-  for di..mdeps.len:
-   cd = mdeps[di]
-   if cseen.has(cd.name): continue
-   if !child_allow && cd.kind == SPEC_PATH { ro.err = "remote_path"; bad_c = true; break }
-   cseen.set(cd.name, 1); cnames.push(cd.name)
-   q.push(QItem{name=cd.name kind=cd.kind val=cd.val rev=cd.rev from_dir=cbase direct=false allow_path=child_allow})
-  if bad_c: break
+  cnames = vec.new<str>()
+  for cd in children:
+   if !child_allow && cd.kind==SPEC_PATH { ro.err="remote_path"; break }
+   cnames.push(cd.name)
+   q.push(QItem{name=cd.name kind=cd.kind val=cd.val rev=cd.rev from_dir=cbase allow_path=child_allow})
+  if ro.err.len>0: break
+  // Cached registries can also have index-only edges. Both input lists are sorted.
+  if cached && it.kind==SPEC_VER:
+   mi=0
+   for di..pins[pi].deps.len:
+    dn=sp.dup(pins[pi].deps[di])
+    while mi<children.len && str_lt(children[mi].name,dn): mi++
+    if mi<children.len && children[mi].name==dn: continue
+    li=pmap.get(dn) else { ro.err=join2(sp,"lock_missing_dep:",dn); break }
+    if !str.starts_with(pins[li].source,"registry:") { ro.err=join2(sp,"drift:",dn); break }
+    cnames.push(dn)
+    ver=sp.dup(_registry_version(&pins[li]))
+    q.push(QItem{name=dn kind=SPEC_VER val=ver from_dir=cdir})
+   if ro.err.len>0: break
   sort_strs(&cnames); dedup_strs(&cnames)
+  if locked && !_same_edges(&cnames,&pins[pi].deps):
+   ro.err=join2(sp,"lock_deps_mismatch:",it_name); break
   rmap.set(it_name, ro.pkgs.len)
-  ro.pkgs.push(LockedPkg{=sha name=it_name ver=ver_str source=src_str effects=eff deps=cnames})
-  ro.fetched++
+  ro.pkgs.push(LockedPkg{=sha =commit name=it_name ver=ver_str source=src_str effects=eff deps=cnames})
+  if cached: ro.cached++
+  else: ro.fetched++
+ if locked && ro.err.len==0 && ro.pkgs.len!=pins.len: ro.err="lock_extra_packages"
  if ro.err.len == 0:
   col = vec.zeros<uint>(ro.pkgs.len)
   for k..ro.pkgs.len:

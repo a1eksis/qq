@@ -18,8 +18,29 @@ _alloc_slot(vm *Vm) uint:
  vm.socks.len
 
 _store_sock(vm *Vm, slot uint, hfd int) uint uses alloc:
- if slot < vm.socks.len { vm.socks[slot] = hfd } else { vm.socks.push(hfd) }
+ if slot < vm.socks.len { vm.socks[slot] = hfd; vm.sock_nb[slot] = 0 }
+ else { vm.socks.push(hfd); vm.sock_nb.push(0) }
  SOCK_FD_BASE + slot
+
+_is_nb(vm *Vm, gfd uint) bool:
+ if gfd < SOCK_FD_BASE || gfd - SOCK_FD_BASE >= vm.sock_nb.len: return false
+ vm.sock_nb[gfd - SOCK_FD_BASE] != 0
+
+_wait_fd_ready(vm *Vm, hfd int, ev uint) bool uses alloc mem io sync net:
+ if vm.mt == 0 || !interp_mt.has_other_runnable(vm): return true
+ fds int[1] = [hfd]; evs uint[1] = [ev]; revs uint[1] = [0]
+ t0 = clock_ns(); spins = 0
+ while vm.flow == FL_NONE:
+  rc = poll_fds(&fds[0], &evs[0], &revs[0], 1, 0)
+  if rc != 0: return true
+  if !interp_mt.has_other_runnable(vm): return true
+  interp_mt.yield_io(vm)
+  if vm.flow != FL_NONE: return false
+  spins++
+  if (spins & 7) == 0:
+   if poll_fds(&fds[0], &evs[0], &revs[0], 1, 1) != 0: return true
+   if clock_ns() - t0 >= (MAX_POLL_MS * 1000000): return true
+ false
 
 close_all_socks(vm *Vm) uses io:
  for i..vm.socks.len:
@@ -31,10 +52,11 @@ sock_write(vm *Vm, gfd uint, p *byte, n uint) uint uses mem io:
  if n == 0: return 0
  write_fd(hfd, p, n) as uint
 
-sock_read(vm *Vm, gfd uint, p *byte, n uint) uint uses mem io:
+sock_read(vm *Vm, gfd uint, p *byte, n uint) uint uses alloc mem io sync net:
  hfd = sock_get(vm, gfd)
  if hfd < 0: return -1 as uint
  if n == 0: return 0
+ if !_is_nb(vm, gfd) && !_wait_fd_ready(vm, hfd, 1): return -1 as uint
  read_fd(hfd, p, n) as uint
 
 sock_close(vm *Vm, gfd uint) uint uses io:
@@ -43,7 +65,7 @@ sock_close(vm *Vm, gfd uint) uint uses io:
  vm.socks[gfd - SOCK_FD_BASE] = -1
  close_fd(hfd) as uint
 
-_bi_poll(vm *Vm, fp, ep, rp, n, to uint) uint uses alloc mem net:
+_bi_poll(vm *Vm, fp, ep, rp, n, to uint) uint uses alloc mem io sync net:
  if n > MAX_POLL_FDS { trap(vm, TRAP_LIMIT); return 0 }
  bytes = n * 8
  _=mem_r(vm, fp, bytes); _=mem_r(vm, ep, bytes); _=mem_w(vm, rp, bytes)
@@ -62,7 +84,25 @@ _bi_poll(vm *Vm, fp, ep, rp, n, to uint) uint uses alloc mem net:
   he.push(ev)
  ti = to as int
  t int = if bad_cnt > 0: 0 elif ti < 0 || ti > (MAX_POLL_MS as int): MAX_POLL_MS as int else: ti
- rc = poll_fds(hf.ptr, he.ptr, hr.ptr, n, t)
+ rc int = 0
+ if vm.mt != 0 && t > 0 && interp_mt.has_other_runnable(vm):
+  t0 = clock_ns(); lim_ns = (t as uint) * 1000000; spins = 0
+  while vm.flow == FL_NONE:
+   rc = poll_fds(hf.ptr, he.ptr, hr.ptr, n, 0)
+   if rc != 0: break
+   el = clock_ns() - t0
+   if el >= lim_ns: break
+   if !interp_mt.has_other_runnable(vm):
+    rem_ms = ((lim_ns - el) + 999999) / 1000000
+    rc = poll_fds(hf.ptr, he.ptr, hr.ptr, n, rem_ms as int)
+    break
+   interp_mt.yield_io(vm)
+   spins++
+   if (spins & 7) == 0:
+    rc = poll_fds(hf.ptr, he.ptr, hr.ptr, n, 1)
+    if rc != 0: break
+ else:
+  rc = poll_fds(hf.ptr, he.ptr, hr.ptr, n, t)
  ret = -1 as uint
  if rc >= 0:
   for i..n:
@@ -72,7 +112,7 @@ _bi_poll(vm *Vm, fp, ep, rp, n, to uint) uint uses alloc mem net:
  hf.close(); he.close(); hr.close(); bad.close()
  ret
 
-call_net_bi(vm *Vm, bid, a0, a1, a2, a3, a4 uint) uint uses alloc mem io net:
+call_net_bi(vm *Vm, bid, a0, a1, a2, a3, a4 uint) uint uses alloc mem io sync net:
  if !req_os(vm): return 0
  if bid == BI_TCP_LISTEN:
   if a1 > 65535: return -1 as uint
@@ -96,6 +136,7 @@ call_net_bi(vm *Vm, bid, a0, a1, a2, a3, a4 uint) uint uses alloc mem io net:
  if bid == BI_TCP_ACCEPT:
   hfd = sock_get(vm, a0)
   if hfd < 0: return -1 as uint
+  if !_is_nb(vm, a0) && !_wait_fd_ready(vm, hfd, 1): return -1 as uint
   slot = _alloc_slot(vm); if slot == NO: return 0
   cfd = tcp_accept(hfd)
   if cfd < 0: return -1 as uint
@@ -103,6 +144,8 @@ call_net_bi(vm *Vm, bid, a0, a1, a2, a3, a4 uint) uint uses alloc mem io net:
  if bid == BI_FD_NB:
   hfd = sock_get(vm, a0)
   if hfd < 0: return -1 as uint
-  return fd_set_nonblock(hfd, a1 != 0) as uint
+  rc = fd_set_nonblock(hfd, a1 != 0)
+  if rc == 0: vm.sock_nb[a0 - SOCK_FD_BASE] = if a1 != 0: 1 else: 0
+  return rc as uint
  if bid == BI_POLL: return _bi_poll(vm, a0, a1, a2, a3, a4)
  trap(vm, TRAP_UNSUP); 0

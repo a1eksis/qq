@@ -252,6 +252,7 @@ check_foreign_struct_lit(fc *chk.FnCtx, sid uint, ex Expr) uses alloc:
   if !given && has_no_empty_std(sm, fc.module, sf.ty, 0) { fc.eff |= EFF_MEM; return }
 
 pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
+ before = fc.sm.ctx.errs
  fc.sm.sinfo[sid].is_new = false
  if st.b == AO_DIV || st.b == AO_REM: fc.eff |= EFF_DIV
  te = fc.sm.ctx.exprs[st.a]
@@ -287,6 +288,7 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
     fi = fc.sm.field_idx(fc.recv, te.s)
     tt = fc.sm.sfields[fc.sm.structs[fc.recv].f_s + fi].ty
     fc.sm.einfo[st.a].rk = RK_SELF_FIELD; fc.sm.einfo[st.a].r1 = fc.recv; fc.sm.einfo[st.a].r2 = fi
+    if fc.report && owned.immutable(fc.sm,fc.recv,fi): report_const_write(fc,st,RK_CAPTURE)
    elif gid = fc.sm.glob_map.get(pool.key_mi_buf(kb, fc.module, te.s, &fc.sm.ctx.sp)):
     fc.eff |= EFF_MEM; tt = fc.sm.globals[gid].ty
     fc.sm.einfo[st.a].rk = RK_GLOBAL; fc.sm.einfo[st.a].r1 = gid
@@ -313,6 +315,8 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
  if fc.report && te.kind != EK_IDENT && is_const_lval(fc, st.a):
   report_const_write(fc, st, fc.sm.einfo[st.a].rk)
  check_assign_rhs(fc, tt, &st)
+ if st.b != AO_SET && st.b != AO_QQ:
+  _ = numeric.invalid_operands(fc, before, st.file, st.line, st.col, tt)
 
 check_assign_rhs(fc *chk.FnCtx, tt uint, st *Stmt) uses alloc mem io:
  op = st.b

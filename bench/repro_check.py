@@ -180,6 +180,11 @@ def compare_files(name: str, cmd_a: list[str], pa: str, cmd_b: list[str], pb: st
             os.unlink(p)
     ra = run(cmd_a, cwd_a, ea)
     rb = run(cmd_b, cwd_b, eb)
+    return file_result(name, ra, pa, rb, pb)
+
+
+def file_result(name: str, ra: subprocess.CompletedProcess[bytes], pa: str,
+                rb: subprocess.CompletedProcess[bytes], pb: str) -> Row:
     if ra.returncode != 0 or rb.returncode != 0:
         msg = (ra.stderr or ra.stdout if ra.returncode else rb.stderr or rb.stdout).decode("utf-8", "replace").strip()
         msg = msg.splitlines()[0][:80] if msg else "no output"
@@ -279,14 +284,18 @@ def main(argv: list[str]) -> int:
         def add_skip(name: str, reason: str) -> None:
             rows.append(Row(name, "FAIL" if args.strict else "SKIP", "—", "—", reason))
 
+        def compare_basenames(label: str, stem: str, cmd: list[str]) -> None:
+            pa = f"{oa}/{stem}_alpha"
+            ra = run([*cmd, "-o", pa], da, ea)
+            for case, suffix in (("same", "alpha"), ("diff", "beta")):
+                pb = f"{ob}/{stem}_{suffix}"
+                rb = run([*cmd, "-o", pb], db, eb)
+                rows.append(file_result(f"{label}:{case}", ra, pa, rb, pb))
+
         # 1. All 7 direct targets (hello/bare), same & diff basename
         for t in DIRECT_TARGETS:
             src = "bare.qq" if t.endswith("-raw") else "hello.qq"
-            pa = f"{oa}/d_{t}_alpha"
-            rows.append(compare_files(f"{src}:{t}:same", [qq, "build", "-t", t, src, "-o", pa], pa,
-                                      [qq, "build", "-t", t, src, "-o", f"{ob}/d_{t}_alpha"], f"{ob}/d_{t}_alpha", da, db, ea, eb))
-            rows.append(compare_files(f"{src}:{t}:diff", [qq, "build", "-t", t, src, "-o", pa], pa,
-                                      [qq, "build", "-t", t, src, "-o", f"{ob}/d_{t}_beta"], f"{ob}/d_{t}_beta", da, db, ea, eb))
+            compare_basenames(f"{src}:{t}", f"d_{t}", [qq, "build", "-t", t, src])
 
         # PE32+ TimeDateStamp == 0
         pe_path = f"{oa}/d_x86_64-windows_alpha"
@@ -310,11 +319,7 @@ def main(argv: list[str]) -> int:
             ("native-O2", ("-t", "native", "-O2")),
             ("native-O3", ("-t", "native", "-O3", "--release")),
         ):
-            pa = f"{oa}/h_{lbl}_alpha"
-            rows.append(compare_files(f"hello.qq:{lbl}:same", [qq, "build", *flags, "hello.qq", "-o", pa], pa,
-                                      [qq, "build", *flags, "hello.qq", "-o", f"{ob}/h_{lbl}_alpha"], f"{ob}/h_{lbl}_alpha", da, db, ea, eb))
-            rows.append(compare_files(f"hello.qq:{lbl}:diff", [qq, "build", *flags, "hello.qq", "-o", pa], pa,
-                                      [qq, "build", *flags, "hello.qq", "-o", f"{ob}/h_{lbl}_beta"], f"{ob}/h_{lbl}_beta", da, db, ea, eb))
+            compare_basenames(f"hello.qq:{lbl}", f"h_{lbl}", [qq, "build", *flags, "hello.qq"])
 
         rows.append(compare_files("hello.qq:c11:abs-path", [qq, "build", "-t", "c11", f"{da}/hello.qq", "-o", f"{oa}/abs.c"], f"{oa}/abs.c",
                                   [qq, "build", "-t", "c11", f"{db}/hello.qq", "-o", f"{ob}/abs.c"], f"{ob}/abs.c", da, db, ea, eb))
@@ -367,11 +372,7 @@ def main(argv: list[str]) -> int:
                 ("native-O0", ("-t", "native", "-O0")),
                 ("native-O3", ("-t", "native", "-O3", "--release")),
             ):
-                pa = f"{oa}/s0_{lbl}_alpha"
-                rows.append(compare_files(f"stage0:{lbl}:same", [stage0, "build", *flags, "hello.qq", "-o", pa], pa,
-                                          [stage0, "build", *flags, "hello.qq", "-o", f"{ob}/s0_{lbl}_alpha"], f"{ob}/s0_{lbl}_alpha", da, db, ea, eb))
-                rows.append(compare_files(f"stage0:{lbl}:diff", [stage0, "build", *flags, "hello.qq", "-o", pa], pa,
-                                          [stage0, "build", *flags, "hello.qq", "-o", f"{ob}/s0_{lbl}_beta"], f"{ob}/s0_{lbl}_beta", da, db, ea, eb))
+                compare_basenames(f"stage0:{lbl}", f"s0_{lbl}", [stage0, "build", *flags, "hello.qq"])
         else:
             add_skip("stage0:*", f"missing {stage0}")
 

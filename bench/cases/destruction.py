@@ -61,6 +61,33 @@ def _forward(last, value):
 
 CASES = [
     Case(
+        "ownership_move_callback", "temporal", "run", "pass",
+        "import std/str\n" + _TRACE + """struct Owner: text str.Buf
+Owner.close() uses alloc mem { assert(text.len==193); record(9); text.close() }
+
+check_opaque<T>(sample *T):
+ assert(T.kind=="closure" && T.field_count==0 && T.has_close)
+ for f in T.fields: assert(false)
+
+make() uses alloc mem:
+ item=Owner{str.repeat("a",1)}
+ move || {
+  item.text.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+  item.text.len
+ }
+
+main() uses alloc mem:
+ if true:
+  cb=make()
+  check_opaque(&cb)
+  assert(cb()==65); record(1)
+  assert(cb()==129); record(2)
+  moved=cb
+  assert(moved()==193); record(3)
+ assert(trace==1239 && count==4)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "m3b_replace_field", "temporal", "run", "pass",
         _TRACE + """struct Pair: a,b Leaf
 mk(ok bool) Leaf!bad uses mem { record(7); ok else bad; Leaf{3} }

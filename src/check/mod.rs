@@ -20,6 +20,8 @@ mod layout;
 mod locals;
 mod mono;
 mod numeric;
+mod owned;
+mod owned_safety;
 mod patterns;
 mod reflect;
 mod reflect_exp;
@@ -192,7 +194,10 @@ impl FnSig {
         if self.is_test {
             return format!("test \"{}\"", self.name);
         }
-        if let Some(sid) = self.recv { return format!("{}.{}", types.structs[sid.0 as usize].name, self.name); }
+        if let Some(sid) = self.recv {
+            if types.owned_invoke(sid).is_some() { return "closure".into(); }
+            return format!("{}.{}", types.structs[sid.0 as usize].name, self.name);
+        }
         if let Some(eid) = self.recv_enum { return format!("{}.{}", types.enums[eid.0 as usize].name, self.name); }
         self.name.clone()
     }

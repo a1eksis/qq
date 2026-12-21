@@ -169,7 +169,17 @@ check_generic_ref(fc *FnCtx, id uint, ex Expr, as_cal bool) uint uses alloc mem 
 lam_fctx(sm *Sema, fid, mi, ss, sn uint, in_pr bool) FnCtx uses alloc mem:
  FnCtx{=sm fn_id=fid module=mi recv=NO sub_s=ss sub_n=sn scopes=vec.with_cap<ScopeVar>(8) inf_ret=T_VOID in_probe=in_pr ret_lid=NO edge_seen=map.u64_new()}
 
+// The caller appends the parameters starting at ps, including any hidden environment.
+pkg register(fc *FnCtx, id uint, ex Expr, name str, ps uint, er uint=NO, recv uint=NO) uint uses alloc:
+ sm = fc.sm; fid = sm.fns.len
+ sm.fns.push(FnInfo{module=fc.module file=ex.file line=ex.line col=ex.col recv=recv
+  name=name par_s=ps par_n=sm.fparams.len-ps ret=if er==NO: T_VOID else: er
+  ret_inf=er==NO is_priv=true sub_s=fc.sub_s sub_n=fc.sub_n body_s=ex.c body_n=ex.d ret_lid=NO})
+ sm.lam_map.set(id, fid)
+ fid
+
 check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
+ if ex.flag: return owned.check_literal(fc,id,ex)
  sm = fc.sm; ep_s = 0; ep_n = 0; er = NO; has_clos = false; ee = 0; is_fp_exp = false
  if exp != NO:
   eu = sm.unwrap_opts(exp); et = sm.tys[eu]
@@ -204,10 +214,9 @@ check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
   fid = ex_f; f0 = sm.fns[fid]
   for i..ex.b { if i < f0.par_n && sm.fparams[f0.par_s + i].ty != ptys[i] { sm.fparams[f0.par_s + i].ty = ptys[i] } }
  else:
-  fid = sm.fns.len; nm = pool.join_u(&sm.ctx.sp, "__lam_", fid); ps = sm.fparams.len
+  nm = pool.join_u(&sm.ctx.sp, "__lam_", sm.fns.len); ps = sm.fparams.len
   for i..ex.b { sm.fparams.push(FnParam{name=sm.ctx.lam_params[ex.a + i].name ty=ptys[i]}) }
-  sm.fns.push(FnInfo{module=fc.module file=ex.file line=ex.line col=ex.col recv=NO name=nm par_s=ps par_n=ex.b ret=if er != NO: er else: T_VOID ret_inf=er == NO is_priv=true sub_s=fc.sub_s sub_n=fc.sub_n body_s=ex.c body_n=ex.d ret_lid=NO})
-  sm.lam_map.set(id, fid)
+  fid = register(fc, id, ex, nm, ps, er)
   if fc.in_probe && infer.defer_callback(fc,fid) { ptys.close(); return T_VOID }
   lctx = lam_fctx(sm, fid, fc.module, fc.sub_s, fc.sub_n, false); lctx.in_inf_ret_tail = er == NO
   for i..ex.b { _=lctx.define(sm.ctx.lam_params[ex.a + i].name, ptys[i]) }
@@ -235,10 +244,10 @@ intern_tuple(sm *Sema, elems_in Vec<uint>) uint uses alloc mem:
   sm.structs.push(SInfo{module=NO orig_mod=NO f_s=fs f_n=elems.len align=1 name=k})
   sm.tup_map.set(k, sid)
   sm.index_fields(sid)
- _tuple_layout(sm, sid)
+ layout_record(sm, sid)
  sm.mk_struct(sid)
 
-_tuple_layout(sm *Sema, sid uint):
+layout_record(sm *Sema, sid uint):
  // A forward-declared element can change layout while retaining its type ID.
  si = sm.structs[sid]; off = 0; mal = 1
  for i in si.f_s..si.f_s+si.f_n:
@@ -266,7 +275,7 @@ check_tuple_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint uses alloc mem io:
   else: _=ccall.check_iface_box(fc, lf.val, vt, ef, ex.file, lf.line, lf.col)
  st = ein
  if sid == NO: st = intern_tuple(sm, es)
- else: _tuple_layout(sm, sid)
+ else: layout_record(sm, sid)
  os = sm.tids.len
  for i..ex.c: sm.tids.push(i)
  sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = ex.c

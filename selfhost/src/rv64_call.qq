@@ -188,6 +188,14 @@ _emit_bi(g *RGen, ex Expr, rty, bid, cty, dst uint):
  if bid == BI_WRITE_FD || bid == BI_READ_FD:
   a0 = _ev_slot(g, ex, 0, T_U64); a1 = _ev_slot(g, ex, 1, NO); _ev(g, ex, 2, T_U64)
   g.a.mv(A2, A0); ld_w_fp(g, A0, a0); ld_w_fp(g, A1, a1); call_rt(g, if bid == BI_WRITE_FD: RT_WRITE_FD else: RT_READ_FD); return
+ if !g.is_raw:
+  if bid == BI_MU_NEW || bid == BI_CV_NEW { call_rt(g, if bid == BI_MU_NEW: RT_MU_NEW else: RT_CV_NEW); return }
+  if bid in BI_TH_JOIN,BI_MU_FREE,BI_MU_LOCK,BI_MU_UNLOCK,BI_CV_FREE,BI_CV_SIG,BI_CV_BCAST:
+   rt = if bid == BI_TH_JOIN: RT_TH_JOIN elif bid == BI_MU_FREE: RT_MU_FREE elif bid == BI_MU_LOCK: RT_MU_LOCK elif bid == BI_MU_UNLOCK: RT_MU_UNLOCK elif bid == BI_CV_FREE: RT_CV_FREE elif bid == BI_CV_SIG: RT_CV_SIG else: RT_CV_BCAST
+   _rt1(g, ex, NO, rt); return
+  if bid == BI_TH_SPAWN || bid == BI_CV_WAIT:
+   a0 = _ev_slot(g, ex, 0, NO); _ev(g, ex, 1, NO); g.a.mv(A1, A0); ld_w_fp(g, A0, a0)
+   call_rt(g, if bid == BI_TH_SPAWN: RT_TH_SPAWN else: RT_CV_WAIT); return
  if _emit_isa_bi(g, ex, bid, cty): return
  set_err(g, bk_util.unsupported_builtin(g.sm.ctx,if g.is_raw: "riscv64-raw" else: "riscv64-linux",ex.a,bid))
 
@@ -225,14 +233,15 @@ _emit_isa_bi(g *RGen, ex Expr, bid, cty uint) bool:
  if bid == BI_AT_LOAD { _ev(g, ex, 0, NO); fence(&g.a); g.a.ld(A0, A0, 0); fence(&g.a); return true }
  if bid in BI_AT_STORE,BI_AT_ADD,BI_AT_SUB,BI_AT_XCHG:
   ps = _ev_slot(g, ex, 0, NO); _ev(g, ex, 1, T_U64); ld_w_fp(g, T0, ps)
-  if bid == BI_AT_STORE || bid == BI_AT_XCHG: amoswap_d(&g.a, A0, A0, T0)
+  if bid == BI_AT_STORE: amoswap_d(&g.a, ZERO, A0, T0)
+  elif bid == BI_AT_XCHG: amoswap_d(&g.a, A0, A0, T0)
   else { if bid == BI_AT_SUB: g.a.neg(A0, A0); amoadd_d(&g.a, A0, A0, T0) }
   return true
  if bid == BI_AT_CAS:
   ps = _ev_slot(g, ex, 0, NO); es = _ev_slot(g, ex, 1, T_U64); _ev(g, ex, 2, T_U64)
   g.a.mv(T2, A0); ld_w_fp(g, T1, es); ld_w_fp(g, T0, ps)
-  lp = g.a.pos(); lr_d(&g.a, A0, T0); j_dn = g.a.b_fwd(BR_NE, A0, T1)
-  sc_d(&g.a, T3, T2, T0); g.a.b_pos(BR_NE, T3, ZERO, lp); g.a.patch_j_here(j_dn); return true
+  lr_d(&g.a, A0, T0); g.a.bcc(BR_NE, A0, T1, 3)
+  sc_d(&g.a, T3, T2, T0); g.a.bcc(BR_NE, T3, ZERO, -3); return true
  if bid == BI_DROP_VAL:
   if cty != NO:
    cf = g.sm.fns[cty]; _ev(g, ex, 0, NO)

@@ -25,12 +25,15 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |
 | Reserved vs contextual keyword split & core language semantics | `Stable v0.7+` | `cargo test`, `bench/safety_matrix.py` |
 | Reproducible build guarantees (`81/81` strict checks) | `Stable v0.7+` | `bench/repro_check.py --strict` |
-| `qq list --json`, `qq info <name> --json`, `qq pkg-verify --json` | `Evolving` | `bench/cli_resources.py` |
+| `qq add`, `qq sync`, `qq list`, `qq info`, `qq pkg-verify` with `--json` | `Evolving` | `bench/cli_resources.py` |
+| `qq update --json`, `qq update --check --json` | `Evolving` | `bench/test_install.py` |
 | `qqc check --jsonl` legacy stream & compiler-specific diagnostic `fix`/`level` fields | `Evolving` | `bench/fix_edits.py` |
 | `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/repro_check.py` |
 | `x86_64-windows` execution, `aarch64-raw`/`x86_64-raw`, SMT `.smt2` export format | `Experimental` | `bench/x64_runtime.py`, `bench/validate_bins.py` |
 
 ## Exit-Code Contract (`Stable v0.7+`)
+
+These codes cover the stable command surface. [Package commands](#package-manager-json-commands-evolving) can also exit `1` for usage errors.
 
 - `0` — Success: clean check, passing (or passing + skipped) test run, verification with `disproved == 0`, valid package verification, or clean `qq serve` shutdown on `stdin` EOF.
 - `1` — Operational or program failure: lex/parse/type/safety/check errors, failed tests, files needing formatting under `qq fmt --check`, `disproved > 0` verification obligations, missing/unreadable source files, missing/ambiguous symbol query (`qq impact`, `qq sym`), failed package verification, or failed atomic `--fix` write/rollback.
@@ -130,12 +133,20 @@ Look up one registered `E` code with three decimal digits. The compiler reads it
 - `--affected`, `impact`, `ownership` and `cost --fn` try canonical names first. A qualified name can also use an explicit import alias if every use of the alias across the loaded modules resolves to one module.
 - `--affected NAME` accepts one root or the manifest entry. It selects tests that may call the function or method, including transitive calls through imports, generated cleanup and unresolved calls. An affected startup initializer keeps all root tests. `-k` further filters by name. Missing or ambiguous symbols fail with an `<affected>` case. Qualify the name with its module or receiver.
 
+### `qq update --json` (`Evolving`)
+
+On success, `qq update --json` exits 0 and prints `{"ok":true,"changed":bool,"version":str}` with the installed version. Add `--check` to query the latest release without installing it. The reply then includes `"available":str` and `"changed":false`. Use `--version X.Y.Z` to install a specific release. You cannot combine `--check` and `--version`.
+
+Treat a nonzero exit as failure. Reported errors use `{"ok":false,"err":str}`. Diagnostic text goes to stderr.
+
 ### Package Manager JSON Commands (`Evolving`)
 
 - `qq list --json`: emits a JSON array `[{"name": str, "ver": str, "sha": str, "uses": str, "deps"?: [str]}]` (`[]` when no dependencies are locked).
-- `qq info <name> --json`: emits `{"name": str, "ver": str, "sha": str, "sha256": str, "uses": str, "deps"?: [str], "sigs"?: [str]}`.
+- `qq info NAME --json` returns a list entry with a full `sha256`, the resolved `commit` when available for Git, and optional `sigs` (an array of signatures). `sha` is the first 12 hex digits of `sha256`.
+- `qq add SOURCE --json` and `qq get SOURCE --json` return `{"ok":true,"pkgs":[...]}` for the requested packages. Each row has the same fields as `info` except `sigs`. With `--dry-run` the response is `{"dry":true,"pkgs":[...]}`. A preview can populate the cache but leaves `qq.toml` and `qq.lock` unchanged.
+- `qq sync --json` returns `{"ok":true,"n":uint,"cached":uint,"fetched":uint}`. With `--locked`, success requires an existing matching lock and a complete cache. `fetched` is zero.
 - `qq pkg-verify --json`: emits `{"ok": true, "n": uint}` when all locked packages match their cached SHA-256 trees, or `{"bad": [{"name": str, "err": str}], "ok": false, "n": uint}` with exit `1`.
-- Error envelope across package commands (`list`, `info`, `pkg-verify`, `get`/`add`, `rm`, `sync`, `tidy`, `cache`): `{"ok": false, "err": str}` with exit `1` (for example `{"ok":false,"err":"no_qq_toml"}`).
+- Package command errors use `{"ok":false,"err":str}` with a nonzero exit. Usage errors can exit `1` (`qq add --bad --json`) or `2` (`qq cache bogus --json`). Check the status before reading a success response.
 
 ## Persistent `qq serve` Protocol (`Stable v0.7+`)
 
@@ -162,7 +173,7 @@ Allocated diagnostic codes are permanent and NEVER reassigned to a different mea
 - **CLI & Lexer (`E001..E007`):** `E001` CLI invocation / input / file I/O / mixed-tab indentation error; `E002` numeric literal overflow or malformed float/radix or inconsistent dedent; `E003` unterminated/unescaped string or f-string literal; `E004` invalid/non-ASCII/unterminated char literal; `E006` unexpected character; `E007` invalid escape sequence.
 - **Parser & Syntactic Limits (`E010..E020`):** `E010` missing expressions, expected delimiters and malformed f-string interpolation; `E011` expected token; `E012` unexpected top-level token; `E013` invalid test declaration; `E014` malformed parameter list or forbidden default in `extern` or `iface`; `E015` invalid array length expression; `E016` expected indented block; `E017` unbraced `: a; b` multi-statement body or redundant `:` before a braced statement block; `E018` invalid struct shorthand, empty f-string `{}`, or empty/non-terminating `else { ... }` guard; `E019` invalid interface method declaration; `E020` parser nesting (`512`) or generic monomorphization (`64` depth / `8,192` total / `4,096 B` per mangled name in the compiler’s internal encoding) limit exceeded.
 - **Semantic & Type System (`E100..E124`):** `E100` fallback/generic semantic error; `E101` unknown effect; `E102` unknown type; `E104` undeclared error tag (autofixable); `E105` undeclared effect or forbidden foreign/container field write (autofixable for missing effects); `E106` compound-assign to undeclared variable; `E107` unknown enum variant or pattern error (optional `suggest`); `E108` undefined identifier or duplicate struct literal field (optional `suggest`), nonconstant default or required parameter after a default; `E109` undefined field or method (optional `suggest`); `E110` call to non-callable value or invalid `with` target; `E111` wrong argument arity; `E112` unhandled fallible call (autofixable); `E113` access/import of `_`-private symbol; `E114` immutable/`const` mutation or coercion; `E115` unknown or excess literal field (optional `suggest` on explicit names); `E116` type/range/mixed-sign/return/cleanup/inference mismatch; `E117` type/frame size `> 1 GiB` or recursive value cycle; `E118` ambiguous wildcard import; `E119` `break`/`continue` without an enclosing loop body (a condition, bound, iterable or filter targets the nearest outer loop); `E120` error-tag FNV-1a hash collision; `E121` unknown or duplicate named argument; `E124` invalid constant declarations and nonconstant `asm_u32` arguments.
-- **Ownership, Borrowing, Safety, & Resource Limits (`E122..E123`, `E130..E136`):** `E122` dangling stack/arena/closure escape; `E123` use-after-move, use-after-close, double-close, partial-field drop, or ambiguous multi-owner close; `E130` borrow/iterator/stale-pointer invalidation (optional `mutation` and `binding` locations); `E131` discarded-owner/projection leak warning (`--warn-leaks`, `qq safety`); `E132` call-site or expression aliasing XOR mutability; `E133` uninitialized non-null `*T`/`iface`/`fn` or forbidden zero-init opaque resource; `E134` thread transfer (`Send`) or shared read (`Sync`) restriction; `E135` `--freestanding` violation; `E136` `--stack-limit <bytes>` violation.
+- **Ownership, Borrowing, Safety, & Resource Limits (`E122..E123`, `E130..E136`):** `E122` stack or arena escape, escaping scoped `Fn`, or borrowed capture in an owned closure; `E123` use-after-move, use-after-close, double-close, partial-field drop, or ambiguous multi-owner close; `E130` borrow/iterator/stale-pointer invalidation (optional `mutation` and `binding` locations); `E131` discarded-owner/projection leak warning (`--warn-leaks`, `qq safety`); `E132` call-site or expression aliasing XOR mutability; `E133` uninitialized non-null `*T`/`iface`/`fn` or forbidden zero-init opaque resource; `E134` thread transfer (`Send`) or shared read (`Sync`) restriction; `E135` `--freestanding` violation; `E136` `--stack-limit <bytes>` violation.
 
 ## CLI Preset Permanence (`Stable v0.7+`)
 
@@ -185,6 +196,7 @@ Single-letter presets are permanent aliases that forward all additional flags (i
   - `req`, `ens`, `inv` — contract preconditions/postconditions on function/extern headers or leading body lines, and loop invariants on `while`/`for`; freely usable as variable, parameter, struct field, enum payload, function, and method names.
   - `use` introduces a scoped binding in `use x = expr` and exposes parameter fields in `f(use p Point)`. In a parameter list, `use S` still names a parameter `S` of default type `uint`. Write `use: Point` for a parameter named `use`.
   - `with` opens a field scope in `with p` and standalone `with(p)`. Use `v = with(p)` for a call. Tight `with[i]` indexes the variable. Put a space before an array literal to open a scope, as in `with [p][0]`.
+  - `move` introduces an owned closure in `move || { ... }`. Parenthesized `in` lists allow adjacent items, so `x in (1+move || { 2 }())` still has two items, `1+move` and `|| { 2 }()`. To use an owned closure there, parenthesize the closure itself, as in `x in ((move || { 2 })())`.
   - `arena` — recognized immediately after `trust` in `trust arena { ... }` / `trust arena: stmt`; normal identifier everywhere else.
   - `max=`, `min=` — compound assignment operators when preceded by whitespace after an lvalue (`x max= y`); `max` and `min` remain normal identifiers everywhere else.
   - `ret` — bound to the return value inside `ens` postconditions; normal identifier everywhere else.

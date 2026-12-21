@@ -89,7 +89,11 @@ impl Checker<'_> {
             Expr::StructLit { fields, .. } => {
                 let ty = self.expr_ty[id.0 as usize];
                 self.check_chan_send(ty, span, sc);
-                if ty != NO_TY && let Ty::Struct(sid) = *self.types.get(ty) { self.check_const_struct_lit(arena, sid, fields, sum, sc); self.check_struct_lit_init(sid, ty, fields, span, sc); }
+                if ty != NO_TY && let Ty::Struct(sid) = *self.types.get(ty) {
+                    self.check_const_struct_lit(arena, sid, fields, sum, sc);
+                    self.check_struct_lit_init(sid, ty, fields, span, sc);
+                    if self.types.owned_invoke(sid).is_some() && !self.check_owned_fields(arena, fields, sum, sc, st) { return false; }
+                }
                 self.check_elements((arena, sum, st), sc, id, fields.iter().map(|f| f.value), span);
                 let mut a = false;
                 for (fi, f) in fields.iter().enumerate() {
@@ -381,9 +385,19 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn check_call_args(&mut self, arena: &Arena, id: ExprId, func: FnId, recv: Option<(ExprId, Option<VarId>, bool, bool, bool)>, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
+        let rebind = if recv.is_none() && args.len() == 2 && arg_owns.len() == 2 {
+            self.wrapper_rebind(arena, (id, func), arg_owns, sum, sc, st)
+        } else { None };
         self.invalidate_mut_ptr_args(arena, id, func, args, ord, span, sum, sc, st, key);
         if args.len() > 1 && recv.is_none() { self.apply_setter(arena, id, func, sum, sc, st); }
         if recv.is_none() && arg_owns.len() > 1 { self.taint_mut_ptr_args(arena, id, func, None, args, ord, arg_escs, arg_owns, span, sum, sc, st); }
+        // Keep ordinary invalidation and escape checks, then install the pre-call value.
+        if let Some(r) = rebind {
+            st.bind(r.target, arg_escs[r.source], r.param, arg_owns[r.source].clone());
+            self.bind_checked_value(arena, r.target, args[r.source].value, sum, sc, st);
+            // The setter wrote through its copy, leaving the caller's field intact.
+            if let Some((w, slot)) = r.wrapper { sc.auto.wrapper_slots.insert(w, (slot, r.target)); }
+        }
         let fm = sum.fn_ret_borrows[func.0 as usize] | sum.fn_ret_arena[func.0 as usize];
         let mut ret_esc = recv.is_some_and(|(_, _, _, rl, _)| rl && fm & 1 != 0);
         for (ai, &ae) in arg_escs.iter().enumerate() {

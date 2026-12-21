@@ -14,26 +14,43 @@ impl Checker<'_> {
             && !st.glob_alias.contains_key(&root)).then_some(root)
     }
 
-    pub(super) fn parameter_row(&self, arena: &Arena, value: ExprId, sc: &SCtx, st: &State) -> Option<(VarId, usize)> {
-        let Expr::Index { base, .. } = arena.get_expr(value).0 else { return None };
+    pub(super) fn parameter_row(&self, arena: &Arena, base: ExprId, sc: &SCtx, st: &State) -> Option<(VarId, usize)> {
         let ty = self.expr_ty[base.0 as usize];
         if ty == NO_TY { return None; }
         let (_, false, elem) = self.vec_buf_elem(ty)? else { return None };
         if !self.flat_record(elem, true) { return None; }
-        if let Some(&ExprRes::SelfField(_, f)) = self.expr_res.get(base) {
+        if let Some(&ExprRes::SelfField(_, f)) = self.expr_res.get(&base) {
             return Some((Self::direct_param(sc, st, sc.self_vid?)?, PARAM_VEC | (f + 1)));
         }
-        let (mut cur, mut slot) = (*base, 0);
+        let (mut cur, mut slot) = (base, 0);
         while let Expr::Field { base: parent, .. } = arena.get_expr(cur).0 {
             let Some(&ExprRes::FieldAccess(_, f)) = self.expr_res.get(&cur) else { return None };
-            slot = if cur == *base { f + 1 } else { 0 };
+            slot = if cur == base { f + 1 } else { 0 };
             cur = *parent;
         }
         Some((self.parameter_root(cur, sc, st)?, PARAM_VEC | slot))
     }
 
-    pub(in super::super) fn row_write(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State) -> Option<(VarId, usize)> {
-        let (root, field) = self.parameter_row(arena, id, sc, st)?;
+    // A numeric store through a row pointer cannot retarget that pointer.
+    pub(in super::super) fn keeps_row(&self, st: &State, v: VarId, key: u32) -> bool {
+        let id = ExprId(key ^ (1 << 30));
+        matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..)))
+            && self.number(id)
+            && st.sole_owner(v).is_some()
+    }
+
+    pub(in super::super) fn write_slot(&self, arena: &Arena, id: ExprId, indexed: Option<ExprId>, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Option<(VarId, usize)> {
+        if indexed.is_none() && let Some(field) = self.inline_field(arena, id, sc, st, false) { return Some(field); }
+        if st.param_roots == 0 { return None; }
+        let (root, field) = self.parameter_row(arena, indexed.unwrap_or(id), sc, st)?;
+        let ty = self.expr_ty[id.0 as usize];
+        let elem = if indexed.is_some() { ty } else {
+            // Growth can replace the allocation. An indirect sibling could still alias it.
+            let &(ExprRes::FieldAccess(sid, _) | ExprRes::SelfField(sid, _)) = self.expr_res.get(&id)? else { return None };
+            if !self.isolated_fields(sid, &mut 31, true, false) { return None; }
+            self.vec_buf_elem(ty)?.2
+        };
+        if sum.is_owning_ty(&self.types, elem) { return None; }
         if field == PARAM_VEC || st.param_views & !(1 << root) != 0 { return None; }
         // A different pointer parameter might alias this one.
         let mut sibling = false;

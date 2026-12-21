@@ -1,0 +1,498 @@
+/// Closed-world single-pass RPO interprocedural Pentagons + `Tnum` verifier and slice-elision engine.
+import ast.*; import tys.*; import verify_smt.*; import verify_rel.*
+import verify_fields: is_sl_ty
+import verify: Ver, ver_eval, ver_len_of, ver_trunc, ver_pure, ver_havoc_mem, ver_mut_blk, ver_run_fn
+
+IP_ACTIVE = 1; IP_TOP = 2; IP_CYCLE = 4; IP_ELIG = 8; IP_HAS_CHK = 16; IP_DO_RET = 32; IP_NEED_ARG = 64; IP_HAS_RET = 128
+MAX_IP_PAR = 16; MAX_IP_RELS = 16; MAX_IP_OFFS = 4; MAX_RET_RELS = 8; IP_RET_SL = 254
+
+struct IpEntry: seen, par_off, np, rel_s, rel_n, off_s, off_n uint
+struct IpRet: has_ret, done, is_sl bool, val, rlen Val, rel_n uint, rels Rel[8]
+
+struct IpState:
+ active_pass byte; closed_world, scc_dirty, scc_verify, scc_only_self, acc_has, want_obs, div_only, cur_has_ec bool
+ cur_ret_fid, imm_val_mask, imm_len_mask, acc_rel_n uint; acc_val, acc_rlen Val; acc_rels Rel[8]
+ flags Vec<byte>; ent_idx, ret_idx, call_cnt, fn_stmts, last_chk, cg_head, cg_next, cg_to, scc_order, scc_start Vec<uint>
+ ents Vec<IpEntry>; rets Vec<IpRet>; pvals, plens Vec<Val>; erels Vec<Rel>; eoffs Vec<OffRel>
+
+IpState.close() uses alloc:
+ flags.close(); ent_idx.close(); ret_idx.close(); call_cnt.close(); fn_stmts.close(); last_chk.close(); cg_head.close(); cg_next.close(); cg_to.close()
+ scc_order.close(); scc_start.close(); ents.close(); rets.close(); pvals.close(); plens.close(); erels.close(); eoffs.close()
+
+ip_new() IpState uses alloc: IpState{cur_ret_fid=NO}
+
+_is_ip_val(sm *Sema, t uint) bool: sm.is_int(t) || t == T_BOOL
+_has_sl_par(sm *Sema, f FnInfo) bool { m = umin(f.par_n, MAX_IP_PAR); for i..m { if is_sl_ty(sm, sm.fparams[f.par_s + i].ty) { return true } }; false }
+_has_ip_par(sm *Sema, f FnInfo) bool { m = umin(f.par_n, MAX_IP_PAR); for i..m { pt = sm.fparams[f.par_s + i].ty; if _is_ip_val(sm, pt) || is_sl_ty(sm, pt) { return true } }; false }
+_is_file_priv(sm *Sema, f FnInfo) bool: pool.is_priv(f.name) || (f.recv != NO && pool.is_priv(sm.recv_name(f.recv)))
+_mark_top(ip *IpState, fid uint) { if fid < ip.flags.len: ip.flags[fid] |= IP_TOP }
+_val_le(a Val, b Val) bool { if v_empty_p(a): true elif v_empty_p(b): false else: a.lo >= b.lo && a.hi <= b.hi && a.slo >= b.slo && a.shi <= b.shi && ((a.tn.mask & (~b.tn.mask)) == 0) && (((a.tn.val ^ b.tn.val) & (~b.tn.mask)) == 0) }
+_ret_eq(a IpRet, b IpRet) bool { if a.has_ret != b.has_ret || a.rel_n != b.rel_n || !v_eq(a.val, b.val) || !v_eq(a.rlen, b.rlen) { return false }; for i..a.rel_n { if a.rels[i].a != b.rels[i].a || a.rels[i].op != b.rels[i].op || a.rels[i].b != b.rels[i].b { return false } }; true }
+_add_edge(ip *IpState, seen *Vec<uint>, caller, callee, stamp uint) uses alloc { if callee >= ip.flags.len { return }; if caller == callee { ip.flags[caller] |= IP_CYCLE }; if seen[callee] == stamp { return }; seen[callee] = stamp; ei = ip.cg_to.len; ip.cg_to.push(callee); ip.cg_next.push(ip.cg_head[caller]); ip.cg_head[caller] = ei }
+
+struct IpScan: ctx *Ctx, sm *Sema, ip *IpState, seen *Vec<uint>, caller, stamp uint, top_only, stmt_chk bool
+_scan_if(sc *IpScan, if_id uint) uses alloc:
+ d = &sc.ctx.ifs[if_id]; c0 = d.cond; ts = d.th_s; tn = d.th_n; els = d.el_s; eln = d.el_n; es = d.eb_s; en = d.eb_n
+ if c0 != NO: _scan_e(sc, c0)
+ if tn > 0: _scan_blk(sc, ts, tn)
+ for i..eln { el = &sc.ctx.elifs[els + i]; ec0 = el.cond; bs0 = el.b_s; bn0 = el.b_n; if ec0 != NO { _scan_e(sc, ec0) }; if bn0 > 0 { _scan_blk(sc, bs0, bn0) } }
+ if en > 0: _scan_blk(sc, es, en)
+
+_scan_e(sc *IpScan, id uint) uses alloc:
+ ctx = sc.ctx; sm = sc.sm; ip = sc.ip; caller = sc.caller; cur = id
+ while cur != NO:
+  ex = &ctx.exprs[cur]; k = ex.kind
+  if k <= EK_NONE || k == EK_DOTIDENT: return
+  if k == EK_IDENT { ei = &sm.einfo[cur]; if ei.rk in RK_FNVAL, RK_CLOSURE, RK_FN, RK_METHOD: _mark_top(ip, ei.r1); return }
+  if k in EK_UNARY, EK_CAST { cur = ex.b; continue }
+  if k in EK_DEREF, EK_ADDROF, EK_TRY { cur = ex.a; continue }
+  if k == EK_FIELD { ei = &sm.einfo[cur]; if ei.rk in RK_FNVAL, RK_CLOSURE, RK_FN, RK_METHOD: _mark_top(ip, ei.r1); cur = ex.a; continue }
+  if k == EK_BINARY:
+   ea = ex.a; eb = ex.b; ec = ex.c
+   if caller != NO && (ea in BO_DIV, BO_REM) { ty = &sm.tys[sm.einfo[cur].ty]; if ty.kind == K_INT { ce = &ctx.exprs[ec]; if ip.want_obs || ce.kind != EK_INT || ce.ival == 0 || ty.flag { ip.flags[caller] |= IP_HAS_CHK | IP_NEED_ARG; sc.stmt_chk = true } } }
+   if eb != NO: _scan_e(sc, eb)
+   cur = ec; continue
+  if k == EK_INDEX:
+   ea = ex.a; eb = ex.b
+   if caller != NO && !ip.div_only && !ex.flag { bt = sm.einfo[ea].ty; bty = &sm.tys[bt]; if bty.kind == K_ARRAY && (ip.want_obs || !(ctx.exprs[eb].kind == EK_INT && ctx.exprs[eb].ival < bty.b && !sm.is_signed(sm.einfo[eb].ty))) { ip.flags[caller] |= IP_HAS_CHK | IP_NEED_ARG; sc.stmt_chk = true } elif bt >= T_STR && is_sl_ty(sm, bt) { ip.flags[caller] |= IP_HAS_CHK; sc.stmt_chk = true; if ctx.exprs[ea].kind == EK_STR || sm.einfo[ea].rk == RK_CONST_STR: ip.flags[caller] |= IP_NEED_ARG } }
+   if ea != NO: _scan_e(sc, ea)
+   cur = eb; continue
+  if k == EK_CALL:
+   ea = ex.a; ed = ex.d; eiv = ex.ival; is_pf = false; cei = &sm.einfo[cur]; crk0 = cei.rk
+   if crk0 == RK_BUILTIN && cei.r1 == BI_DROP_VAL: _mark_top(ip, cei.r2)
+   elif crk0 == RK_PUSH_FSTR { is_pf = true; _mark_top(ip, cei.r2); _mark_top(ip, cei.r3) }
+   ci = &sm.einfo[ea]; crk = ci.rk; cr1 = ci.r1
+   if caller != NO && ip.want_obs && crk == RK_BUILTIN && cr1 == BI_ASSERT { ip.flags[caller] |= IP_HAS_CHK | IP_NEED_ARG; sc.stmt_chk = true }
+   if crk == RK_FN || crk == RK_METHOD:
+    if is_pf || sc.top_only || cr1 >= ip.flags.len || eiv != sm.fns[cr1].par_n: _mark_top(ip, cr1)
+    else { ip.call_cnt[cr1]++; if caller != NO: _add_edge(ip, sc.seen, caller, cr1, sc.stamp) }
+    if crk == RK_METHOD && ctx.exprs[ea].kind == EK_FIELD { _scan_e(sc, ctx.exprs[ea].a) }
+   else: _scan_e(sc, ea)
+   if is_pf { ot = sc.top_only; sc.top_only = true; _scan_e(sc, sm.einfo[cur].r1); sc.top_only = ot }
+   for i..eiv: _scan_e(sc, ctx.cargs[ed + i].val)
+   return
+  if k == EK_SLICE:
+   ea = ex.a; eb = ex.b; ec = ex.c
+   if caller != NO && !ip.div_only && !ip.want_obs && (eb != NO || ec != NO) { bt = sm.einfo[ea].ty; bk = sm.tys[bt].kind; if bk == K_ARRAY { ip.flags[caller] |= IP_HAS_CHK | IP_NEED_ARG; sc.stmt_chk = true } elif bt >= T_STR && is_sl_ty(sm, bt) { ip.flags[caller] |= IP_HAS_CHK; sc.stmt_chk = true; if ctx.exprs[ea].kind == EK_STR || sm.einfo[ea].rk == RK_CONST_STR: ip.flags[caller] |= IP_NEED_ARG } }
+   if ea != NO: _scan_e(sc, ea)
+   if eb != NO: _scan_e(sc, eb)
+   cur = ec; continue
+  if k == EK_COALESCE { ea = ex.a; eb = ex.b; if ea != NO { _scan_e(sc, ea) }; cur = eb; continue }
+  if k in EK_LAMBDA, EK_GENERIC_REF { ei = &sm.einfo[cur]; if ei.rk in RK_FNVAL, RK_CLOSURE, RK_FN, RK_METHOD: _mark_top(ip, ei.r1); return }
+  ea = ex.a; eb = ex.b; ec = ex.c
+  if k == EK_FSTR { ei2 = &sm.einfo[cur]; _mark_top(ip, ei2.r1); for i..ei2.ord_n: _mark_top(ip, sm.tids[ei2.ord_s + i]); for i..ec: _scan_e(sc, ctx.ids[ea + i]); return }
+  if k in EK_CHAINED, EK_ARRAY { for i..eb: _scan_e(sc, ctx.ids[ea + i]); return }
+  if k == EK_IN { _scan_e(sc, ea); for i..ec: _scan_e(sc, ctx.ids[eb + i]); return }
+  if k == EK_STRUCT { for i..ec: _scan_e(sc, ctx.lfields[eb + i].val); return }
+  if k == EK_IF { _scan_if(sc, ea); return }
+  if k == EK_MATCH { _scan_e(sc, ea); for j..ec { ar = &ctx.arms[eb + j]; as0 = ar.b_s; an0 = ar.b_n; if an0 > 0: _scan_blk(sc, as0, an0) }; return }
+  if k == EK_TRUST { _scan_blk(sc, ea, eb); return }
+  if k == EK_CATCH { _scan_e(sc, ea); for i..ec { ca = &ctx.carms[eb + i]; cs0 = ca.b_s; cn0 = ca.b_n; if cn0 > 0: _scan_blk(sc, cs0, cn0) }; return }
+  return
+
+_scan_blk(sc *IpScan, s, n uint) uses alloc:
+ ctx = sc.ctx; sm = sc.sm; ip = sc.ip; caller = sc.caller
+ if caller != NO: ip.fn_stmts[caller] += n
+ for i..n:
+  sid = ctx.ids[s + i]; st = &ctx.stmts[sid]; k = st.kind
+  if k in SK_EXPR, SK_RETURN, SK_WITH, SK_INCDEC { sa = st.a; if sa != NO: _scan_e(sc, sa) }
+  elif k == SK_DECL { sb = st.b; if sb != NO: _scan_e(sc, sb) }
+  elif k == SK_ASSIGN { sa = st.a; sb = st.b; sc0 = st.c; if caller != NO && (sb in AO_DIV, AO_REM) { ip.flags[caller] |= IP_HAS_CHK | IP_NEED_ARG; sc.stmt_chk = true }; _scan_e(sc, sa); _scan_e(sc, sc0) }
+  elif k == SK_IF { _scan_if(sc, st.a) }
+  elif k == SK_GUARD { _scan_e(sc, st.a); _scan_e(sc, st.c) }
+  elif k == SK_USE { _scan_e(sc, st.a); if sid < sm.sinfo.len: _mark_top(ip, sm.sinfo[sid].extra) }
+  elif k == SK_UNPACK { _scan_e(sc, st.c) }
+  elif k == SK_MATCH { sa = st.a; sb = st.b; sc0 = st.c; _scan_e(sc, sa); for j..sc0 { ar = &ctx.arms[sb + j]; as0 = ar.b_s; an0 = ar.b_n; if an0 > 0: _scan_blk(sc, as0, an0) } }
+  elif k == SK_WHILE { sa = st.a; sb = st.b; sc0 = st.c; se = st.e; sf = st.f; if sf > 0 { if caller != NO && ip.want_obs { ip.flags[caller] |= IP_HAS_CHK | IP_NEED_ARG; sc.stmt_chk = true }; ot = sc.top_only; sc.top_only = true; for q..sf: _scan_e(sc, ctx.ids[se + q]); sc.top_only = ot }; _scan_e(sc, sa); _scan_blk(sc, sb, sc0) }
+  elif k in SK_FOR_RANGE, SK_FOR_ITER { sa = st.a; sb = st.b; sc0 = st.c; sd = st.d; se = st.e; sf = st.f; sflt = st.filter; if sf > 0 { if caller != NO && ip.want_obs { ip.flags[caller] |= IP_HAS_CHK | IP_NEED_ARG; sc.stmt_chk = true }; ot = sc.top_only; sc.top_only = true; for q..sf: _scan_e(sc, ctx.ids[se + q]); sc.top_only = ot }; _scan_e(sc, sa); _scan_e(sc, sb); if k == SK_FOR_RANGE: _scan_e(sc, sflt as uint); _scan_blk(sc, sc0, sd) }
+  elif k == SK_TRUST { _scan_blk(sc, st.a, st.b) }
+  elif k == SK_DEFER { sa = st.a; sb = st.b; ot = sc.top_only; sc.top_only = true; _scan_blk(sc, sa, sb); sc.top_only = ot }
+
+_tarjan_scc(ip *IpState, nf uint) uses alloc:
+ use disc = vec.zeros<uint>(nf); use low = vec.zeros<uint>(nf); use on_st = vec.zeros<byte>(nf)
+ use st = vec.with_cap<uint>(64); use du = vec.with_cap<uint>(64); use de = vec.with_cap<uint>(64)
+ ip.scc_order.reserve(nf); ip.scc_start.reserve(nf + 1); timer = 0
+ for root..nf:
+  if (ip.flags[root] & IP_ACTIVE) == 0 || disc[root] != 0: continue
+  timer++; disc[root] = timer; low[root] = timer; st.push(root); on_st[root] = 1
+  du.push(root); de.push(ip.cg_head[root])
+  while du.len > 0:
+   top = du.len - 1; u = du[top]; ei = de[top]
+   if ei != NO:
+    de[top] = ip.cg_next[ei]; w = ip.cg_to[ei]
+    if (ip.flags[w] & IP_ACTIVE) == 0: continue
+    if disc[w] == 0 { timer++; disc[w] = timer; low[w] = timer; st.push(w); on_st[w] = 1; du.push(w); de.push(ip.cg_head[w]) }
+    elif on_st[w] != 0 && disc[w] < low[u]: low[u] = disc[w]
+   else:
+    _ = du.pop(); _ = de.pop()
+    if low[u] == disc[u]:
+     s0 = ip.scc_order.len; ip.scc_start.push(s0)
+     while true { x = st.pop() ?? 0; on_st[x] = 0; ip.scc_order.push(x); if x == u: break }
+     if ip.scc_order.len - s0 > 1 { for k in s0..ip.scc_order.len: ip.flags[ip.scc_order[k]] |= IP_CYCLE }
+    if du.len > 0 { p = du[du.len - 1]; if low[u] < low[p]: low[p] = low[u] }
+ ip.scc_start.push(ip.scc_order.len)
+
+_has_live_elig_edge(ip *IpState, u uint) bool:
+ ei = ip.cg_head[u]
+ while ei != NO { fl = ip.flags[ip.cg_to[ei]]; if (fl & IP_ELIG) != 0 && (fl & IP_TOP) == 0: return true; ei = ip.cg_next[ei] }
+ false
+_calls_elig_ret(ip *IpState, u uint) bool:
+ ei = ip.cg_head[u]
+ while ei != NO { w = ip.cg_to[ei]; fl = ip.flags[w]; if w != u && (fl & IP_ELIG) != 0 && (fl & IP_TOP) == 0 && (fl & IP_DO_RET) != 0 && (fl & IP_CYCLE) == 0: return true; ei = ip.cg_next[ei] }
+ false
+_calls_any_ref(ip *IpState, u uint, ref *Vec<bool>) bool:
+ ei = ip.cg_head[u]
+ while ei != NO { if ref[ip.cg_to[ei]]: return true; ei = ip.cg_next[ei] }
+ false
+
+_ent_is_top(sm *Sema, ip *IpState, fid uint, ent IpEntry) bool:
+ if ent.rel_n > 0 || ent.off_n > 0: return false
+ f = sm.fns[fid]
+ for i..ent.np:
+  pt = sm.fparams[f.par_s + i].ty
+  if _is_ip_val(sm, pt) && !_val_le(v_for_ty(sm, pt), ip.pvals[ent.par_off + i]): return false
+  if is_sl_ty(sm, pt) && !v_top_p(ip.plens[ent.par_off + i]): return false
+ true
+
+_pair_site_check(e *Env, va Val, sa, op uint, vb Val, sb uint) uint:
+ cv = cmp_val(op, va, vb); if cv != CM_UNK: return cv
+ if sa == NO || sb == NO: return CM_UNK
+ if sa == sb: return if op in R_EQ, R_LEU, R_LES: CM_TRUE else: CM_FALSE
+ env_check_only(e, sa, op, sb)
+
+_pslot_info(pidx uint, arg_v []Val, arg_sl []uint, len_v []Val, len_sl []uint, all_pure bool) (Val, uint):
+ pi = pidx >> 1
+ if (pidx & 1) == 0: (arg_v[pi], if all_pure: arg_sl[pi] else: NO)
+ else: (len_v[pi], if all_pure: len_sl[pi] else: NO)
+
+_weaken_rel(e *Env, r Rel, va Val, sa uint, vb Val, sb uint) Rel:
+ if _pair_site_check(e, va, sa, r.op, vb, sb) == CM_TRUE: return r
+ if (r.op in R_EQ, R_LTU) && _pair_site_check(e, va, sa, R_LEU, vb, sb) == CM_TRUE: return Rel{a=r.a op=R_LEU b=r.b}
+ if r.op == R_EQ && _pair_site_check(e, vb, sb, R_LEU, va, sa) == CM_TRUE: return Rel{a=r.b op=R_LEU b=r.a}
+ if (r.op in R_EQ, R_LTS) && _pair_site_check(e, va, sa, R_LES, vb, sb) == CM_TRUE: return Rel{a=r.a op=R_LES b=r.b}
+ if r.op == R_EQ && _pair_site_check(e, vb, sb, R_LES, va, sa) == CM_TRUE: return Rel{a=r.b op=R_LES b=r.a}
+ Rel{}
+
+_record_call(v *Ver, e *Env, callee uint, arg_v []Val, arg_sl []uint, len_v []Val, len_sl []uint, np uint, all_pure bool) uses alloc:
+ if callee >= v.ip.flags.len: return
+ fl = v.ip.flags[callee]
+ if (fl & IP_ELIG) == 0 || (fl & IP_TOP) != 0 || (v.ip.scc_only_self && callee != v.fid): return
+ ei = v.ip.ent_idx[callee]; if ei == NO: return
+ ent = v.ip.ents[ei]; m = umin(np, ent.np)
+ if v.ip.scc_verify && callee == v.fid:
+  f = v.sm.fns[callee]
+  for i..m:
+   if !_val_le(arg_v[i], v.ip.pvals[ent.par_off + i]) { v.ip.scc_dirty = true; return }
+   if is_sl_ty(v.sm, v.sm.fparams[f.par_s + i].ty) && !_val_le(len_v[i], v.ip.plens[ent.par_off + i]) { v.ip.scc_dirty = true; return }
+  for j..ent.rel_n:
+   r = v.ip.erels[ent.rel_s + j]; va, sa = _pslot_info(r.a, arg_v, arg_sl, len_v, len_sl, all_pure); vb, sb = _pslot_info(r.b, arg_v, arg_sl, len_v, len_sl, all_pure)
+   if _pair_site_check(e, va, sa, r.op, vb, sb) != CM_TRUE { v.ip.scc_dirty = true; return }
+  for j..ent.off_n:
+   o = v.ip.eoffs[ent.off_s + j]; va, sa = _pslot_info(o.a, arg_v, arg_sl, len_v, len_sl, all_pure); vb, sb = _pslot_info(o.b, arg_v, arg_sl, len_v, len_sl, all_pure)
+   if !((sa != NO && sb != NO && env_check_off(e, sa, o.k, sb)) || (va.hi <= U64_MAX - o.k && va.hi + o.k < vb.lo)) { v.ip.scc_dirty = true; return }
+  return
+ if ent.seen == 0:
+  for i..m { v.ip.pvals[ent.par_off + i] = arg_v[i]; v.ip.plens[ent.par_off + i] = len_v[i] }
+  f = v.sm.fns[callee]; rm = umin(m, 12); ps uint[24]; psg bool[24]; pn = 0
+  for i..rm:
+   pt = v.sm.fparams[f.par_s + i].ty
+   if _is_ip_val(v.sm, pt) { ps[pn] = i * 2; psg[pn] = v.sm.is_signed(pt); pn++ }
+   if is_sl_ty(v.sm, pt) { ps[pn] = i * 2 + 1; psg[pn] = false; pn++ }
+  ent.rel_s = v.ip.erels.len
+  for ia..pn:
+   if v.ip.erels.len - ent.rel_s >= MAX_IP_RELS: break
+   pa = ps[ia]; va, sa = _pslot_info(pa, arg_v, arg_sl, len_v, len_sl, all_pure)
+   has_ra = sa != NO && e.rels.len > 0; top_a = v_top_p(va)
+   for ib..pn:
+    if ia == ib || v.ip.erels.len - ent.rel_s >= MAX_IP_RELS: continue
+    pb = ps[ib]; vb, sb = _pslot_info(pb, arg_v, arg_sl, len_v, len_sl, all_pure)
+    if top_a && v_top_p(vb) && !(sa != NO && sa == sb) && !(has_ra && sb != NO): continue
+    sg = false
+    if psg[ia] == psg[ib]: sg = psg[ia]
+    elif psg[ia] && !psg[ib] && va.slo >= I0: sg = false
+    else: continue
+    if ia < ib && _pair_site_check(e, va, sa, R_EQ, vb, sb) == CM_TRUE { v.ip.erels.push(Rel{a=pa op=R_EQ b=pb}); continue }
+    lt = if sg: R_LTS else: R_LTU; le = if sg: R_LES else: R_LEU
+    if _pair_site_check(e, va, sa, lt, vb, sb) == CM_TRUE: v.ip.erels.push(Rel{a=pa op=lt b=pb})
+    elif _pair_site_check(e, va, sa, le, vb, sb) == CM_TRUE: v.ip.erels.push(Rel{a=pa op=le b=pb})
+  ent.rel_n = v.ip.erels.len - ent.rel_s; ent.off_s = v.ip.eoffs.len
+  if all_pure && e.offs.len > 0:
+   for oi..e.offs.len:
+    if v.ip.eoffs.len - ent.off_s >= MAX_IP_OFFS: break
+    o = e.offs[oi]; if !o.no_wrap: continue
+    pa = NO; pb = NO
+    for k..pn:
+     if psg[k]: continue
+     _, sk = _pslot_info(ps[k], arg_v, arg_sl, len_v, len_sl, true)
+     if sk == o.a && pa == NO: pa = ps[k]
+     if sk == o.b && pb == NO: pb = ps[k]
+    if pa != NO && pb != NO && pa != pb: v.ip.eoffs.push(OffRel{a=pa k=o.k b=pb no_wrap=true})
+  ent.off_n = v.ip.eoffs.len - ent.off_s
+ else:
+  for i..m { v.ip.pvals[ent.par_off + i] = v_join(v.ip.pvals[ent.par_off + i], arg_v[i]); v.ip.plens[ent.par_off + i] = v_join(v.ip.plens[ent.par_off + i], len_v[i]) }
+  w = 0
+  for j..ent.rel_n:
+   r = v.ip.erels[ent.rel_s + j]; va, sa = _pslot_info(r.a, arg_v, arg_sl, len_v, len_sl, all_pure); vb, sb = _pslot_info(r.b, arg_v, arg_sl, len_v, len_sl, all_pure)
+   nr = _weaken_rel(e, r, va, sa, vb, sb); if nr.op != 0 { v.ip.erels[ent.rel_s + w] = nr; w++ }
+  ent.rel_n = w; ow = 0
+  for j..ent.off_n:
+   o = v.ip.eoffs[ent.off_s + j]; va, sa = _pslot_info(o.a, arg_v, arg_sl, len_v, len_sl, all_pure); vb, sb = _pslot_info(o.b, arg_v, arg_sl, len_v, len_sl, all_pure)
+   if (sa != NO && sb != NO && env_check_off(e, sa, o.k, sb)) || (va.hi <= U64_MAX - o.k && va.hi + o.k < vb.lo) { v.ip.eoffs[ent.off_s + ow] = o; ow++ }
+  ent.off_n = ow
+ ent.seen++; v.ip.ents[ei] = ent
+ if _ent_is_top(v.sm, &v.ip, callee, ent): v.ip.flags[callee] |= IP_TOP
+
+_slot_survives(v *Ver, e *Env, sl uint, is_pure bool) bool:
+ if sl == NO || sl >= e.vals.len: return false
+ if is_pure: return true
+ if sl < e.nloc: return (v.addr_mask & (1 << sl)) == 0
+ if sl < e.nloc * 2: return (v.addr_mask & (1 << (sl - e.nloc))) == 0
+ fi = sl - e.nloc * 2; fi < v.fslots.len && !v.fslots[fi].is_mem
+
+pkg ip_eval_call(v *Ver, e *Env, call_eid, ea, ed, eiv, rty uint) Ev uses alloc:
+ v.ret_src_eid = NO; v.ret_rel_n = 0
+ ci = &v.sm.einfo[ea]; crk = ci.rk; cr1 = ci.r1; fl = v.ip.flags[cr1]
+ need_rec = v.ip.active_pass == 2 && (fl & (IP_ELIG | IP_TOP)) == IP_ELIG
+ need_ret = v.ip.active_pass >= 1 && (fl & IP_HAS_RET) != 0
+ f = v.sm.fns[cr1]; np = umin(f.par_n, MAX_IP_PAR)
+ arg_v Val[16]; len_v Val[16]; arg_sl uint[16]; len_sl uint[16]
+ for i..np { arg_v[i] = v_top(); len_v[i] = v_top(); arg_sl[i] = NO; len_sl[i] = NO }
+ all_pure = true
+ if crk == RK_METHOD && v.ctx.exprs[ea].kind == EK_FIELD { ra = v.ctx.exprs[ea].a; if !ver_pure(v.ctx, ra): all_pure = false; _ = ver_eval(v, e, ra) }
+ ei = v.sm.einfo[call_eid]
+ for ai..eiv:
+  pi = v.sm.arg_slot(ei.ord_s, ei.ord_n, ai); av = v.ctx.cargs[ed + ai].val
+  if !ver_pure(v.ctx, av): all_pure = false
+  ev = ver_eval(v, e, av)
+  if pi < np:
+   pt = v.sm.fparams[f.par_s + pi].ty; at = v.sm.einfo[av].ty; tv = ver_trunc(v.sm, ev.v, pt); arg_v[pi] = tv
+   if ev.slot != NO && v_eq(tv, ev.v) && (v.sm.is_signed(at) == v.sm.is_signed(pt) || (!v.sm.is_signed(at) && tv.shi >= I0)): arg_sl[pi] = ev.slot
+   if is_sl_ty(v.sm, pt) { le = ver_len_of(v, e, av, at); len_v[pi] = le.v; if le.slot != NO && (!v.sm.is_signed(at) || le.v.slo >= I0): len_sl[pi] = le.slot }
+ if !all_pure { for i..np { pt = v.sm.fparams[f.par_s + i].ty; if v.sm.tys[pt].kind == K_PTR && v.sm.vec_buf_elem(pt) != NO: len_v[i] = v_top() } }
+ if need_rec && !v.peek && !v.in_ind && !e.dead && eiv == f.par_n: _record_call(v, e, cr1, arg_v[..np], arg_sl[..np], len_v[..np], len_sl[..np], np, all_pure)
+ is_pure = crk == RK_FN && fn_is_pure(v.ctx, v.sm, &v.fn_pure, cr1, 0)
+ if !is_pure: ver_havoc_mem(v, e)
+ rv = v_for_ty(v.sm, rty)
+ if need_ret:
+  rt = v.ip.rets[v.ip.ret_idx[cr1]]
+  if _is_ip_val(v.sm, rty): rv = v_meet(rv, ver_trunc(v.sm, rt.val, rty))
+  if is_sl_ty(v.sm, rty) && !v_top_p(rt.rlen) { v.ret_src_eid = call_eid; v.ret_slen = rt.rlen; v.ret_rel_n = 0 }
+  if rt.rel_n > 0 && all_pure:
+   if v.ret_src_eid != call_eid { v.ret_src_eid = call_eid; v.ret_slen = v_top(); v.ret_rel_n = 0 }
+   for j..rt.rel_n:
+    r = rt.rels[j]; is_lhs = r.a == IP_RET_SL; pidx = if is_lhs: r.b else: r.a; pi = pidx >> 1
+    if pi >= np: continue
+    csl = if (pidx & 1) == 0: arg_sl[pi] else: len_sl[pi]
+    if !_slot_survives(v, e, csl, is_pure): continue
+    if v.ret_rel_n < MAX_RET_RELS { v.ret_rels[v.ret_rel_n] = Rel{a=if is_lhs: IP_RET_SL else: csl op=r.op b=if is_lhs: csl else: IP_RET_SL}; v.ret_rel_n++ }
+    if _is_ip_val(v.sm, rty) { pr = if is_lhs: refine_pair(r.op, rv, e.vals[csl]) else: refine_pair(r.op, e.vals[csl], rv); if pr.ok { rv = if is_lhs: pr.a else: pr.b } }
+ Ev{v=rv slot=NO}
+
+pkg ip_apply_assign(v *Ver, e *Env, dst, ty uint) uses alloc:
+ v.ret_src_eid = NO; is_sl = is_sl_ty(v.sm, ty)
+ tsl = if is_sl && dst < e.nloc && e.nloc + dst < e.vals.len: e.nloc + dst else: dst
+ if is_sl && dst < e.nloc && e.nloc + dst < e.vals.len && !v_top_p(v.ret_slen): env_set(e, e.nloc + dst, v_meet(e.vals[e.nloc + dst], v.ret_slen))
+ for j..v.ret_rel_n:
+  r = v.ret_rels[j]; is_lhs = r.a == IP_RET_SL; other = if is_lhs: r.b else: r.a
+  if other == dst || other == tsl || other >= e.vals.len: continue
+  if dst < e.nloc && other == e.nloc + dst: continue
+  if dst < e.nloc && other >= e.nloc * 2 { fi = other - e.nloc * 2; if fi < v.fslots.len && (v.fslots[fi].kind in FK_LOC_F, FK_LOC_FF) && v.fslots[fi].root == dst: continue }
+  _ = env_add_rel(e, if is_lhs: tsl else: other, r.op, if is_lhs: other else: tsl)
+ v.ret_rel_n = 0
+
+pkg ip_seed_entry(v *Ver, e *Env, fid, nloc, np uint) uses alloc:
+ if fid >= v.ip.flags.len: return
+ fl = v.ip.flags[fid]; if (fl & IP_ELIG) == 0 || (fl & IP_TOP) != 0: return
+ ei = v.ip.ent_idx[fid]; if ei == NO: return
+ ent = v.ip.ents[ei]; if ent.seen == 0: return
+ f = v.sm.fns[fid]; m = umin(np, ent.np)
+ for i..m:
+  pt = v.sm.fparams[f.par_s + i].ty; pv = v.ip.pvals[ent.par_off + i]
+  if !v_empty_p(pv) && !v_top_p(pv) { nv = v_meet(e.vals[i], ver_trunc(v.sm, pv, pt)); if !v_empty_p(nv): e.vals[i] = nv }
+  if is_sl_ty(v.sm, pt) && nloc + i < e.vals.len { lv = v.ip.plens[ent.par_off + i]; if !v_empty_p(lv) && !v_top_p(lv): e.vals[nloc + i] = lv }
+ for j..ent.rel_n:
+  r = v.ip.erels[ent.rel_s + j]; pa = r.a >> 1; pb = r.b >> 1; if pa >= m || pb >= m: continue
+  sa = if (r.a & 1) == 0: pa else: nloc + pa; sb = if (r.b & 1) == 0: pb else: nloc + pb
+  if sa < e.vals.len && sb < e.vals.len: _ = env_add_rel(e, sa, r.op, sb)
+ for j..ent.off_n:
+  o = v.ip.eoffs[ent.off_s + j]; pa = o.a >> 1; pb = o.b >> 1; if pa >= m || pb >= m: continue
+  sa = if (o.a & 1) == 0: pa else: nloc + pa; sb = if (o.b & 1) == 0: pb else: nloc + pb
+  if sa < e.vals.len && sb < e.vals.len: env_add_off(e, sa, o.k, sb, o.no_wrap)
+
+pkg ip_begin_ret(v *Ver, fid, np uint):
+ f = v.sm.fns[fid]; w = Walk{want_mut=true}; ver_mut_blk(v, f.body_s, f.body_n, &w)
+ iv = 0; il = 0; rm = umin(np, 12)
+ for i..rm:
+  if ((w.mask | v.addr_mask) & (1 << i)) != 0: continue
+  pt = v.sm.fparams[f.par_s + i].ty
+  if _is_ip_val(v.sm, pt): iv |= 1 << i
+  if is_sl_ty(v.sm, pt) && (v.sm.is_slice_like(pt) || (!w.mem && w.self_mask == 0)): il |= 1 << i
+ v.ip.imm_val_mask = iv; v.ip.imm_len_mask = il; v.ip.acc_has = false; v.ip.acc_val = v_empty(); v.ip.acc_rlen = v_empty(); v.ip.acc_rel_n = 0
+
+_ret_push(v *Ver, r Rel) { if v.ip.acc_rel_n < MAX_RET_RELS { v.ip.acc_rels[v.ip.acc_rel_n] = r; v.ip.acc_rel_n++ } }
+_ret_add_pair(v *Ver, e *Env, tv Val, tsl uint, pv Val, psl, pidx uint, sg bool):
+ lt = if sg: R_LTS else: R_LTU; le = if sg: R_LES else: R_LEU
+ if _pair_site_check(e, tv, tsl, R_EQ, pv, psl) == CM_TRUE { _ret_push(v, Rel{a=IP_RET_SL op=R_EQ b=pidx}); return }
+ if _pair_site_check(e, tv, tsl, lt, pv, psl) == CM_TRUE: _ret_push(v, Rel{a=IP_RET_SL op=lt b=pidx})
+ elif _pair_site_check(e, tv, tsl, le, pv, psl) == CM_TRUE: _ret_push(v, Rel{a=IP_RET_SL op=le b=pidx})
+ if _pair_site_check(e, pv, psl, lt, tv, tsl) == CM_TRUE: _ret_push(v, Rel{a=pidx op=lt b=IP_RET_SL})
+ elif _pair_site_check(e, pv, psl, le, tv, tsl) == CM_TRUE: _ret_push(v, Rel{a=pidx op=le b=IP_RET_SL})
+
+pkg ip_on_ret(v *Ver, e *Env, rv Ev, rex uint) uses alloc:
+ if v.peek || v.in_ind || e.dead || v.ip.cur_ret_fid != v.fid: return
+ f = v.sm.fns[v.fid]; is_sc = _is_ip_val(v.sm, f.ret); is_sl = is_sl_ty(v.sm, f.ret)
+ if !is_sc && !is_sl: return
+ rvv = if is_sc: ver_trunc(v.sm, rv.v, f.ret) else: v_top(); rvs = if is_sc && v_eq(rvv, rv.v): rv.slot else: NO
+ rle = if is_sl && rex != NO: ver_len_of(v, e, rex, v.sm.einfo[rex].ty) else: Ev{v=v_top() slot=NO}
+ v.ip.acc_val = v_join(v.ip.acc_val, rvv); v.ip.acc_rlen = v_join(v.ip.acc_rlen, rle.v)
+ tv = if is_sc: rvv else: rle.v; tsl = if is_sc: rvs else: rle.slot; tsg = is_sc && v.sm.is_signed(f.ret)
+ if !v.ip.acc_has:
+  v.ip.acc_has = true; v.ip.acc_rel_n = 0; rm = umin(f.par_n, 12)
+  for i..rm:
+   if (v.ip.imm_val_mask & (1 << i)) != 0 && i < e.nloc && tsg == v.sm.is_signed(v.sm.fparams[f.par_s + i].ty): _ret_add_pair(v, e, tv, tsl, e.vals[i], i, i * 2, tsg)
+   if (v.ip.imm_len_mask & (1 << i)) != 0 && e.nloc + i < e.vals.len && (!tsg || tv.slo >= I0): _ret_add_pair(v, e, tv, tsl, e.vals[e.nloc + i], e.nloc + i, i * 2 + 1, false)
+ else:
+  w = 0
+  for j..v.ip.acc_rel_n:
+   r = v.ip.acc_rels[j]; is_lhs = r.a == IP_RET_SL; pidx = if is_lhs: r.b else: r.a; pi = pidx >> 1
+   psl = if (pidx & 1) == 0: pi else: e.nloc + pi; if psl >= e.vals.len: continue
+   pv = e.vals[psl]
+   nr = _weaken_rel(e, r, if is_lhs: tv else: pv, if is_lhs: tsl else: psl, if is_lhs: pv else: tv, if is_lhs: psl else: tsl)
+   if nr.op != 0 { v.ip.acc_rels[w] = nr; w++ }
+  v.ip.acc_rel_n = w
+
+pkg ip_finish_ret(v *Ver, fid uint):
+ ri = v.ip.ret_idx[fid]; if ri == NO: return
+ rt = v.ip.rets[ri]; rt.done = true
+ if v.ip.acc_has:
+  f = v.sm.fns[fid]
+  useful = v.ip.acc_rel_n > 0 || (rt.is_sl && !v_top_p(v.ip.acc_rlen)) || (_is_ip_val(v.sm, f.ret) && !_val_le(v_for_ty(v.sm, f.ret), v.ip.acc_val))
+  if useful { rt.has_ret = true; rt.val = v.ip.acc_val; rt.rlen = v.ip.acc_rlen; rt.rel_n = v.ip.acc_rel_n; for j..rt.rel_n: rt.rels[j] = v.ip.acc_rels[j]; v.ip.flags[fid] |= IP_HAS_RET }
+  else { rt.has_ret = false; v.ip.flags[fid] &= ~IP_HAS_RET }
+ v.ip.rets[ri] = rt
+
+_chk_le_len(v *Ver, e *Env, xid uint, xe Ev, le Ev) bool uses alloc:
+ if v.sm.is_signed(v.sm.einfo[xid].ty) && xe.v.slo < I0: return false
+ if xe.v.hi <= le.v.lo || (xe.slot != NO && le.slot != NO && env_check_rel(e, xe.slot, R_LEU, le.slot) == CM_TRUE): return true
+ if le.slot == NO || v.sm.is_signed(v.sm.einfo[xid].ty) || v.sm.tys[v.sm.einfo[xid].ty].a != 64: return false
+ ex = v.ctx.exprs[xid]; if ex.kind != EK_BINARY || !(ex.a in BO_ADD, BO_SUB): return false
+ op = v.peek; v.peek = true; ae = ver_eval(v, e, ex.b); be = ver_eval(v, e, ex.c); v.peek = op
+ if ex.a == BO_SUB: return ae.slot != NO && ae.v.lo >= be.v.hi && env_check_rel(e, ae.slot, R_LEU, le.slot) == CM_TRUE
+ lhs_ok = ae.slot != NO && be.v.lo == be.v.hi; rhs_ok = be.slot != NO && ae.v.lo == ae.v.hi
+ sl = if lhs_ok: ae.slot elif rhs_ok: be.slot else: NO; k = if lhs_ok: be.v.lo elif rhs_ok: ae.v.lo else: 0
+ if sl == NO: return false
+ if k == 0: env_check_rel(e, sl, R_LEU, le.slot) == CM_TRUE elif k == 1: env_check_rel(e, sl, R_LTU, le.slot) == CM_TRUE else: env_check_off(e, sl, k - 1, le.slot)
+
+pkg ip_check_slice(v *Ver, e *Env, eid, ea, eb, ec uint, le, be, ce Ev) uses alloc:
+ if !v.track_elid || v.div_only || v.peek || e.dead || eid >= v.elid.len: return
+ bt = v.sm.einfo[ea].ty; bk = v.sm.tys[bt].kind; if bk != K_ARRAY && !is_sl_ty(v.sm, bt): return
+ if (eb != NO && !ver_pure(v.ctx, eb)) || (ec != NO && !ver_pure(v.ctx, ec)): le.slot = NO
+ if eb != NO && ec != NO && !ver_pure(v.ctx, ec): be.slot = NO
+ ok = true
+ if eb == NO && ec != NO: ok = _chk_le_len(v, e, ec, ce, le)
+ elif eb != NO && ec == NO: ok = _chk_le_len(v, e, eb, be, le)
+ elif eb != NO && ec != NO:
+  ok = _chk_le_len(v, e, ec, ce, le)
+  if ok:
+   if v.sm.is_signed(v.sm.einfo[eb].ty) && be.v.slo < I0: ok = false
+   elif be.v.hi <= ce.v.lo || (be.slot != NO && ce.slot != NO && env_check_rel(e, be.slot, R_LEU, ce.slot) == CM_TRUE): ok = true
+   else:
+    ok = false; cx = v.ctx.exprs[ec]
+    if cx.kind == EK_BINARY && cx.a == BO_ADD && !v.sm.is_signed(v.sm.einfo[ec].ty) && v.sm.tys[v.sm.einfo[ec].ty].a == 64 && be.slot != NO:
+     op = v.peek; v.peek = true; x1 = ver_eval(v, e, cx.b); x2 = ver_eval(v, e, cx.c); v.peek = op
+     k = if x1.slot == be.slot && x2.v.lo == x2.v.hi: x2.v.lo elif x2.slot == be.slot && x1.v.lo == x1.v.hi: x1.v.lo else: NO
+     if k != NO && (be.v.hi <= U64_MAX - k || (le.slot != NO && (k == 0 || (k == 1 && env_check_rel(e, be.slot, R_LTU, le.slot) == CM_TRUE) || (k >= 2 && env_check_off(e, be.slot, k - 1, le.slot))))): ok = true
+ if ok && v.elid[eid] == 0 { v.elid[eid] = 1; v.elid_trail.push(eid) }
+ elif !ok { if v.elid[eid] == 0 { v.elid_trail.push(eid) }; v.elid[eid] = 2 }
+
+_prep_self_rec(v *Ver, fid uint) uses alloc:
+ ei = v.ip.ent_idx[fid]; ent = v.ip.ents[ei]
+ if ent.seen == 0 || v.ip.fn_stmts[fid] > 40 { v.ip.flags[fid] |= IP_TOP; return }
+ f = v.sm.fns[fid]; np = ent.np; off = ent.par_off; snap_v Val[16]; snap_l Val[16]
+ for i..np { snap_v[i] = v.ip.pvals[off + i]; snap_l[i] = v.ip.plens[off + i] }
+ v.tail_ok = true; v.ip.cur_has_ec = true; v.ip.scc_only_self = true; v.ip.scc_verify = false; ver_run_fn(v, fid); v.ip.scc_only_self = false
+ for i..np:
+  pt = v.sm.fparams[f.par_s + i].ty
+  if !_val_le(v.ip.pvals[off + i], snap_v[i]) { tv = v_for_ty(v.sm, pt); v.ip.pvals[off + i] = tv }
+  if is_sl_ty(v.sm, pt) && !_val_le(v.ip.plens[off + i], snap_l[i]): v.ip.plens[off + i] = v_top()
+ if _ent_is_top(v.sm, &v.ip, fid, v.ip.ents[ei]) { v.ip.flags[fid] |= IP_TOP; v.ip.cur_has_ec = false; return }
+ v.ip.scc_verify = true; v.ip.scc_dirty = false; ver_run_fn(v, fid); v.ip.scc_verify = false; v.ip.cur_has_ec = false
+ if v.ip.scc_dirty: v.ip.flags[fid] |= IP_TOP
+
+pkg ip_exec(v *Ver, fn_live *Vec<bool>, no_tests bool) uses alloc:
+ sm = v.sm; ctx = v.ctx; nf = sm.fns.len; if nf == 0: return
+ ow = v.want_obs; ot = v.track_elid; os = v.has_smt; oa = v.assume_req; otk = v.tail_ok
+ v.ip.want_obs = ow; v.ip.div_only = v.div_only
+ v.ip.flags.grow_fill(nf, 0); v.ip.ent_idx.grow_fill(nf, NO); v.ip.ret_idx.grow_fill(nf, NO)
+ v.ip.call_cnt.grow_fill(nf, 0); v.ip.fn_stmts.grow_fill(nf, 0); v.ip.last_chk.grow_fill(nf, 0); v.ip.cg_head.grow_fill(nf, NO); v.ip.cg_to.reserve(nf * 4); v.ip.cg_next.reserve(nf * 4)
+ hl = fn_live.len >= nf; has_live_test = false
+ for fid..nf:
+  act = if hl: fn_live[fid] else: (!drop_plan.is_helper(sm, fid) && !(no_tests && sm.fns[fid].is_test))
+  if act { v.ip.flags[fid] = IP_ACTIVE; if sm.fns[fid].is_test: has_live_test = true } else: v.ip.flags[fid] = IP_TOP
+ cw = if hl: (sm.main_fn != NO || has_live_test) else: (sm.main_fn != NO); v.ip.closed_world = cw
+ for fid..nf:
+  if (v.ip.flags[fid] & IP_ACTIVE) == 0: continue
+  f = sm.fns[fid]
+  if ow && (f.req_n > 0 || f.ens_n > 0): v.ip.flags[fid] |= IP_HAS_CHK | (if f.ens_n > 0: IP_NEED_ARG else: 0)
+  if fid == sm.main_fn || f.is_test || (f.recv == NO && f.name == "main") || f.cap_n > 0 || f.par_n == 0 || (!cw && !_is_file_priv(sm, f)) || !_has_ip_par(sm, f): v.ip.flags[fid] |= IP_TOP
+ for ii..sm.iimpls.len { imp = sm.iimpls[ii]; for k..imp.fids_n: _mark_top(&v.ip, sm.tids[imp.fids_s + k]) }
+ for fid..nf { if (v.ip.flags[fid] & IP_ACTIVE) != 0 && fid < sm.drops.fn_cf_n.len { cs = sm.drops.fn_cf_s[fid]; for k..sm.drops.fn_cf_n[fid]: _mark_top(&v.ip, sm.drops.fn_cfs[cs + k]) } }
+ use seen = vec.zeros<uint>(nf); sc = IpScan{=ctx sm ip=&v.ip seen=&seen caller=NO stamp=0 top_only=true}
+ for gi..sm.globals.len: _scan_e(&sc, sm.globals[gi].val)
+ for fid..nf:
+  if (v.ip.flags[fid] & IP_ACTIVE) == 0: continue
+  f = sm.fns[fid]; sc.caller = fid; sc.stamp = fid + 1; sc.top_only = true
+  for q..f.req_n: _scan_e(&sc, ctx.ids[f.req_s + q])
+  for q..f.ens_n: _scan_e(&sc, ctx.ids[f.ens_s + q])
+  sc.top_only = false; lc = 0
+  for bi..f.body_n { sc.stmt_chk = false; _scan_blk(&sc, f.body_s + bi, 1); if sc.stmt_chk: lc = bi + 1 }
+  sc.ip.last_chk[fid] = lc
+ _tarjan_scc(&v.ip, nf)
+ use chk_cal = vec.zeros<byte>(nf); nscc = if v.ip.scc_start.len > 0: v.ip.scc_start.len - 1 else: 0
+ ci = nscc; while ci > 0 { ci--; for k in v.ip.scc_start[ci]..v.ip.scc_start[ci + 1] { u = v.ip.scc_order[k]; if (v.ip.flags[u] & IP_HAS_CHK) != 0 || (chk_cal[u] != 0 && v.ip.fn_stmts[u] <= 12) { ei = v.ip.cg_head[u]; while ei != NO { chk_cal[v.ip.cg_to[ei]] = 1; ei = v.ip.cg_next[ei] } } } }
+ for s..nscc:
+  s0 = v.ip.scc_start[s]; s1 = v.ip.scc_start[s + 1]
+  if s1 - s0 > 1 { for k in s0..s1: v.ip.flags[v.ip.scc_order[k]] |= IP_TOP; continue }
+  fid = v.ip.scc_order[s0]; f = sm.fns[fid]
+  if v.ip.call_cnt[fid] > 16: v.ip.flags[fid] |= IP_TOP
+  if v.ip.call_cnt[fid] > 0 && chk_cal[fid] != 0 && v.ip.fn_stmts[fid] > 0 && v.ip.fn_stmts[fid] <= 12 && f.nlocals <= 16 && f.ret != T_BOOL && (_is_ip_val(sm, f.ret) || is_sl_ty(sm, f.ret)) && (f.req_n == 0 || !oa):
+   v.ip.flags[fid] |= IP_DO_RET; v.ip.ret_idx[fid] = v.ip.rets.len; v.ip.rets.push(IpRet{is_sl=is_sl_ty(sm, f.ret) val=v_top() rlen=v_top()})
+  if (v.ip.flags[fid] & IP_TOP) != 0 || v.ip.call_cnt[fid] == 0: continue
+  scc_use = (v.ip.flags[fid] & IP_NEED_ARG) != 0 || (_has_sl_par(sm, f) && (v.ip.flags[fid] & (IP_HAS_CHK | IP_DO_RET)) != 0)
+  if !scc_use && v.ip.fn_stmts[fid] <= 12 { ei = v.ip.cg_head[fid]; while ei != NO { if (v.ip.flags[v.ip.cg_to[ei]] & IP_ELIG) != 0 { scc_use = true; break }; ei = v.ip.cg_next[ei] } }
+  if scc_use:
+   v.ip.flags[fid] |= IP_ELIG; v.ip.ent_idx[fid] = v.ip.ents.len; np = umin(f.par_n, MAX_IP_PAR); off = v.ip.pvals.len
+   v.ip.pvals.grow_fill(off + np, v_empty()); v.ip.plens.grow_fill(off + np, v_empty()); v.ip.ents.push(IpEntry{par_off=off np=np})
+ // Stage 1: Compact bottom-up context-independent return summaries.
+ if v.ip.rets.len > 0:
+  v.want_obs = false; v.track_elid = false; v.has_smt = false; v.tail_ok = false; v.assume_req = false; v.ip.active_pass = 1
+  for si..v.ip.scc_order.len { fid = v.ip.scc_order[si]; if (v.ip.flags[fid] & IP_DO_RET) != 0 { v.ip.cur_ret_fid = fid; ver_run_fn(v, fid); ip_finish_ret(v, fid); v.ip.cur_ret_fid = NO } }
+ // Stage 2+3: Single-pass RPO (call-site propagation + verification/elision in one visit!).
+ v.want_obs = ow; v.track_elid = ot; v.has_smt = os; v.assume_req = oa; v.ip.active_pass = 2
+ use ret_ref = vec.zeros<bool>(nf); use defer_obs = vec.new<uint>(); use ref_u = vec.new<uint>(); use ref_s = vec.new<uint>(); use ref_e = vec.new<uint>(); any_ref = false
+ si = nscc
+ while si > 0:
+  si--; s0 = v.ip.scc_start[si]; s1 = v.ip.scc_start[si + 1]
+  if s1 - s0 > 1:
+   for k in s0..s1 { fid = v.ip.scc_order[k]; ec = _has_live_elig_edge(&v.ip, fid); if (v.ip.flags[fid] & IP_HAS_CHK) != 0 || ec { v.ip.cur_has_ec = ec; v.tail_ok = !ow; ver_run_fn(v, fid) } }
+   v.ip.cur_has_ec = false; continue
+  fid = v.ip.scc_order[s0]; fl = v.ip.flags[fid]
+  if (fl & IP_CYCLE) != 0:
+   if (fl & IP_ELIG) != 0 && (fl & IP_TOP) == 0 { v.want_obs = false; v.track_elid = false; v.has_smt = false; _prep_self_rec(v, fid); v.want_obs = ow; v.track_elid = ot; v.has_smt = os }
+   ec = _has_live_elig_edge(&v.ip, fid); if (v.ip.flags[fid] & IP_HAS_CHK) != 0 || ec { v.ip.cur_has_ec = ec; v.tail_ok = !ow; ver_run_fn(v, fid); v.ip.cur_has_ec = false }
+   continue
+  do_r = (fl & IP_ELIG) != 0 && (fl & IP_TOP) == 0 && (fl & IP_DO_RET) != 0 && v.ip.ents[v.ip.ent_idx[fid]].seen > 0
+  has_chk = (fl & IP_HAS_CHK) != 0; has_ec = _has_live_elig_edge(&v.ip, fid)
+  if !has_chk && !has_ec && !do_r: continue
+  cer = has_chk && _calls_elig_ret(&v.ip, fid)
+  old_rt = if do_r: v.ip.rets[v.ip.ret_idx[fid]] else: IpRet{}
+  if ow && cer { v.want_obs = false; v.has_smt = false }
+  v.ip.cur_has_ec = has_ec; v.tail_ok = if do_r: false else: !v.want_obs; t0 = v.elid_trail.len
+  if do_r: v.ip.cur_ret_fid = fid
+  ver_run_fn(v, fid); v.ip.cur_has_ec = false
+  if do_r { ip_finish_ret(v, fid); v.ip.cur_ret_fid = NO; if !_ret_eq(old_rt, v.ip.rets[v.ip.ret_idx[fid]]) { ret_ref[fid] = true; any_ref = true } }
+  if ow && cer { v.want_obs = ow; v.has_smt = os; defer_obs.push(fid) }
+  elif ot && cer { ref_u.push(fid); ref_s.push(t0); ref_e.push(v.elid_trail.len) }
+ v.ip.active_pass = 3; v.ip.cur_ret_fid = NO; v.ip.cur_has_ec = false; v.want_obs = ow; v.track_elid = ot; v.has_smt = os; v.tail_ok = otk
+ if ow { for fid in defer_obs: ver_run_fn(v, fid) }
+ elif ot && any_ref { for i..ref_u.len { u = ref_u[i]; if _calls_any_ref(&v.ip, u, &ret_ref) { for j in ref_s[i]..ref_e[i] { v.elid[v.elid_trail[j]] = 0 }; ver_run_fn(v, u) } } }

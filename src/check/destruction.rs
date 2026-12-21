@@ -281,8 +281,10 @@ impl Checker<'_> {
         let guard = init.filter(|&e| matches!(arena.get_expr(e).0, Expr::Call { .. }))
             .and_then(|e| self.guard_receiver(sc, e));
         let strings = init.is_some_and(|e| self.string_record_init(arena, sum, sc, st, e));
+        let slot = init.and_then(|e| self.wrapper_slot(arena, e, sum, sc));
         let v = sc.def_var(key, name);
         if strings { sc.auto.string_records.insert(v, v); }
+        if let Some(target) = slot { sc.auto.wrapper_slots.insert(v, target); }
         if let Some(r) = range { sc.splits.bind(v, r); }
         if let Some(root) = root { sc.auto.pointees.insert(v, root); }
         if let Some(g) = guard && !sc.auto.guard_views.contains(&(v, g)) { sc.auto.guard_views.push((v, g)); }
@@ -457,6 +459,7 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn close_vid(&mut self, call_id: ExprId, vid: VarId, path: &str, span: Span, sc: &mut SCtx, st: &mut State, kind: &str, key: u32, skip: Option<VarId>) {
+        if self.close_captured_owner(sc, vid, call_id, span) { return; }
         let nm = sc.name_of(vid).to_string();
         if sc.cap_vids.contains(&vid) {
             self.emit_e123(sc, call_id, span, format!("cannot close captured variable '{nm}' inside closure"));

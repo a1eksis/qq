@@ -113,7 +113,14 @@ _find_chain(s str,pos uint,prev []u32,v0_cur4,cfg uint) uint:
    if cand<=n&&n-cand>=4:
     c4=(s[cand] as uint)|((s[cand+1] as uint)<<8)|((s[cand+2] as uint)<<16)|((s[cand+3] as uint)<<24)
     if c4==cur4:
-     best_l=_match_len(s,cand,pos,max_len); best_d=pos-cand
+     ml=0
+     if max_len>=12&&n>=12&&cand<=n-12&&pos<=n-12:
+      va=(s[cand+4] as uint)|((s[cand+5] as uint)<<8)|((s[cand+6] as uint)<<16)|((s[cand+7] as uint)<<24)|((s[cand+8] as uint)<<32)|((s[cand+9] as uint)<<40)|((s[cand+10] as uint)<<48)|((s[cand+11] as uint)<<56)
+      vb=(s[pos+4] as uint)|((s[pos+5] as uint)<<8)|((s[pos+6] as uint)<<16)|((s[pos+7] as uint)<<24)|((s[pos+8] as uint)<<32)|((s[pos+9] as uint)<<40)|((s[pos+10] as uint)<<48)|((s[pos+11] as uint)<<56)
+      d=va^vb
+      ml=if d!=0: 4+(ctz(d)>>3) else: _match_len(s,cand,pos,max_len)
+     else: ml=_match_len(s,cand,pos,max_len)
+     best_l=ml; best_d=pos-cand
      if best_l>=max_len||best_l>=32: return (best_l<<16)|best_d
      pi=cand&pmask; v=prev[pi] as uint
      break
@@ -127,7 +134,13 @@ _find_chain(s str,pos uint,prev []u32,v0_cur4,cfg uint) uint:
     if cb<n&&s[cb]==end_b&&cand<=n&&n-cand>=4:
      c4=(s[cand] as uint)|((s[cand+1] as uint)<<8)|((s[cand+2] as uint)<<16)|((s[cand+3] as uint)<<24)
      if c4==cur4:
-      ml=_match_len(s,cand,pos,max_len)
+      ml=0
+      if max_len>=12&&n>=12&&cand<=n-12&&pos<=n-12:
+       va=(s[cand+4] as uint)|((s[cand+5] as uint)<<8)|((s[cand+6] as uint)<<16)|((s[cand+7] as uint)<<24)|((s[cand+8] as uint)<<32)|((s[cand+9] as uint)<<40)|((s[cand+10] as uint)<<48)|((s[cand+11] as uint)<<56)
+       vb=(s[pos+4] as uint)|((s[pos+5] as uint)<<8)|((s[pos+6] as uint)<<16)|((s[pos+7] as uint)<<24)|((s[pos+8] as uint)<<32)|((s[pos+9] as uint)<<40)|((s[pos+10] as uint)<<48)|((s[pos+11] as uint)<<56)
+       d=va^vb
+       ml=if d!=0: 4+(ctz(d)>>3) else: _match_len(s,cand,pos,max_len)
+      else: ml=_match_len(s,cand,pos,max_len)
       if ml>best_l:
        best_l=ml; best_d=pos-cand
        if best_l>=max_len||best_l>=32: break
@@ -171,10 +184,21 @@ _encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf [
     c4=(s[c0] as uint)|((s[c0+1] as uint)<<8)|((s[c0+2] as uint)<<16)|((s[c0+3] as uint)<<24)
     if c4==cur4:
      mlim=cend-pos; if mlim>258: mlim=258
-     ml0=_match_len(s,c0,pos,mlim)
+     if mlim>=12&&sn>=12&&c0<=sn-12&&pos<=sn-12:
+      c4=(s[c0+4] as uint)|((s[c0+5] as uint)<<8)|((s[c0+6] as uint)<<16)|((s[c0+7] as uint)<<24)|((s[c0+8] as uint)<<32)|((s[c0+9] as uint)<<40)|((s[c0+10] as uint)<<48)|((s[c0+11] as uint)<<56)
+      j=(s[pos+4] as uint)|((s[pos+5] as uint)<<8)|((s[pos+6] as uint)<<16)|((s[pos+7] as uint)<<24)|((s[pos+8] as uint)<<32)|((s[pos+9] as uint)<<40)|((s[pos+10] as uint)<<48)|((s[pos+11] as uint)<<56)
+      c4^=j
+      le=if c4!=0: 4+(ctz(c4)>>3) else: _match_len(s,c0,pos,mlim)
+     else: le=_match_len(s,c0,pos,mlim)
      mc=if miss>=32: 1 elif miss>=8: 4 else: _MAX_CHAIN
      pi=c0&pmask; v1=prev[pi] as uint
-     res=if ml0>=32||ml0>=mlim||mc<=1||v1==0||idx-v1>_WSIZE: (ml0<<16)|(pos-c0) else: _find_chain(s,pos,prev,(v1<<32)|cur4,(mlim<<48)|((mc-1)<<32)|(ml0<<16)|(pos-c0))
+     if le>=32||le>=mlim||mc<=1||v1==0||idx-v1>_WSIZE: res=(le<<16)|(pos-c0)
+     else:
+      c4=v1-1
+      if pos+le<sn&&c4+le<sn&&s[c4+le]!=s[pos+le]:
+       v1=prev[c4&pmask] as uint
+       res=if mc<=2||v1==0||idx-v1>_WSIZE: (le<<16)|(pos-c0) else: _find_chain(s,pos,prev,(v1<<32)|cur4,(mlim<<48)|((mc-2)<<32)|(le<<16)|(pos-c0))
+      else: res=_find_chain(s,pos,prev,(v1<<32)|cur4,(mlim<<48)|((mc-1)<<32)|(le<<16)|(pos-c0))
     elif miss<32:
      pi=c0&pmask; v1=prev[pi] as uint
      if v1!=0&&idx-v1<=_WSIZE:
@@ -188,9 +212,15 @@ _encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf [
     h=((c4*2654435761)>>(32-_HBITS))&mask; v=head[h] as uint; res=0
     if v!=0&&idx+1-v<=_WSIZE:
      c0=v-1; pi=c0&pmask; a1=c0+ml; b1=pos+1+ml
-     if a1<sn&&b1<sn&&(s[a1]==s[b1]||(prev[pi] as uint)!=0):
-      mlim=cend-(pos+1); if mlim>258: mlim=258
-      res=_find_chain(s,pos+1,prev,(v<<32)|c4,(mlim<<48)|(4<<32)|(ml<<16))
+     if a1<sn&&b1<sn:
+      if s[a1]==s[b1]:
+       mlim=cend-(pos+1); if mlim>258: mlim=258
+       res=_find_chain(s,pos+1,prev,(v<<32)|c4,(mlim<<48)|(4<<32)|(ml<<16))
+      else:
+       v1=prev[pi] as uint
+       if v1!=0&&idx+1-v1<=_WSIZE:
+        mlim=cend-(pos+1); if mlim>258: mlim=258
+        res=_find_chain(s,pos+1,prev,(v1<<32)|c4,(mlim<<48)|(3<<32)|(ml<<16))
     if res!=0:
      le=_LIT_LUT[s[pos] as uint] as uint; bb|=(le&0x1ff)<<bn; bn+=le>>9
      if bn>=32&&wp<=4092:

@@ -286,7 +286,7 @@ struct Diag:
  suggest_end uint // nonzero only for a proposed name, never automatic
  mutation,binding SourceLoc // line zero when the site is unknown
 
-struct DefaultCall: id,start,n uint
+struct SavedExpr: id, kind, a, b, c, d, ival uint, flag bool
 
 struct Ctx:
  sp,edited pool.Pool
@@ -316,10 +316,29 @@ struct Ctx:
  lam_params Vec<LamParam>
  diags,warnings Vec<Diag>
  fix_index map.U64Map
- original_calls Vec<DefaultCall>
+ saved_exprs Vec<SavedExpr>
  parsed_exprs,errs uint
  silent, quiet, sdk_hint bool
  editor_single_file bool
+
+// These rewrites preserve expression text and source spans. Extend the
+// journal before changing s, file, line, col or end in a parsed expression.
+_shape(id uint, ex Expr) SavedExpr:
+ SavedExpr{id ex.kind ex.a ex.b ex.c ex.d ex.ival ex.flag}
+
+Ctx.save_expr(id uint) uses alloc:
+ if id<parsed_exprs: saved_exprs.push(_shape(id,exprs[id]))
+
+// A node may be rewritten twice. Restore in reverse and replay forward.
+Ctx.swap_exprs(source bool):
+ n=saved_exprs.len
+ for i..n:
+  j=if source: n-i-1 else: i
+  saved=saved_exprs[j]
+  saved_exprs[j]=_shape(saved.id,exprs[saved.id])
+  ex=&exprs[saved.id]
+  ex.kind=saved.kind; ex.a=saved.a; ex.b=saved.b
+  ex.c=saved.c; ex.d=saved.d; ex.ival=saved.ival; ex.flag=saved.flag
 
 ctx_new() Ctx uses alloc:
  Ctx{
@@ -361,7 +380,7 @@ Ctx.close() uses alloc:
  fndecls.close(); fields.close(); params.close(); variants.close()
  imethods.close(); ext_clauses.close(); strs.close(); ids.close()
  tys.close(); exprs.close(); stmts.close(); ifs.close(); elifs.close()
- pats.close(); arms.close(); carms.close(); cargs.close(); lfields.close(); lam_params.close(); diags.close(); warnings.close(); fix_index.close(); original_calls.close(); sp.close(); edited.close()
+ pats.close(); arms.close(); carms.close(); cargs.close(); lfields.close(); lam_params.close(); diags.close(); warnings.close(); fix_index.close(); saved_exprs.close(); sp.close(); edited.close()
 
 print_diag(ctx const *Ctx, d Diag) uses alloc mem io:
  if d.file < ctx.files.len: io.eprint(ctx.files[d.file].path) else: io.eprint("<input>")

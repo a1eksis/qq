@@ -13,7 +13,6 @@ import std/os
 import std/png
 import std/str
 import std/ui
-import std/vec
 
 struct Audio:
  mute bool
@@ -48,16 +47,6 @@ render_dashboard(u *ui.Ui, cfg *Settings, inp ui.Input, fw, fh f32) (f32, f32) u
  u.end_panel()
  u.end_frame()
  (ax + aw * 0.5, ay + ah * 0.5)
-
-_zero_buf(n uint) vec.Vec<byte> uses alloc:
- v = vec.with_cap<byte>(n)
- zeros byte[256]
- rem = n
- while rem > 0:
-  k = rem; k min= 256
-  v.extend_slice(zeros[..k])
-  rem -= k
- v
 
 _abs_diff(a, b byte) uint: if a >= b: (a - b) as uint else: (b - a) as uint
 
@@ -97,7 +86,8 @@ _bench_cpu(fb *gfx.Framebuffer, dl const *gfx.DrawList, bg word) uint uses io:
  sort.insertion(samples)
  samples[4]
 
-_verify_png(w, h uint, rgba const []byte) uint!DemoErr uses alloc:
+_verify_png(fb *gfx.Framebuffer) uint!DemoErr uses alloc:
+ w = fb.w; h = fb.h; rgba = fb.as_bytes()
  enc = str.buf_new()
  png.encode_rgba(w, h, rgba, &enc)?
  dec = png.decode(enc[..])?
@@ -117,26 +107,26 @@ run_metal_showcase() !DemoErr uses alloc io:
  ctx320 = metal.init(320, 240)?
  dev = ctx320.device_name()
  assert(dev.len > 0)
- px320 = _zero_buf(320 * 240 * 4)
- gpu320_ns = _bench_gpu(&ctx320, u320.draw_list(), bg, px320.as_slice())?
+ px320 = gfx.fb_new(ctx320.w, ctx320.h)
+ gpu320_ns = _bench_gpu(&ctx320, u320.draw_list(), bg, px320.as_bytes())?
 
  // 2) CPU Q8 analytical SDF render + pixel-parity comparison at 320x240.
  fb = gfx.fb_new(320, 240)
  cpu320_ns = _bench_cpu(&fb, u320.draw_list(), bg)
- par = compare_rgba(px320.as_slice(), fb.as_bytes())
+ par = compare_rgba(px320.as_bytes(), fb.as_bytes())
  assert(par.within3_px * 100 >= par.total_px * 99)
 
  // 3) Lossless PNG encode + decode round-trip of the GPU-rendered 320x240 frame.
- png_bytes = _verify_png(320, 240, px320.as_slice()) !_: 0
+ png_bytes = _verify_png(&px320) !_: 0
  assert(png_bytes > 64)
 
  // 4) Real Apple Silicon Metal GPU render + warm benchmark at 1280x800.
  u1280 = ui.new(512)
  _, _ = render_dashboard(&u1280, &cfg, ui.input_new(), 1280.0, 800.0)
  ctx1280 = metal.init(1280, 800)?
- px1280 = _zero_buf(1280 * 800 * 4)
- gpu1280_ns = _bench_gpu(&ctx1280, u1280.draw_list(), bg, px1280.as_slice())?
- assert(px1280.as_slice()[3] == 255)
+ px1280 = gfx.fb_new(ctx1280.w, ctx1280.h)
+ gpu1280_ns = _bench_gpu(&ctx1280, u1280.draw_list(), bg, px1280.as_bytes())?
+ assert(px1280.as_bytes()[3] == 255)
 
  // Print structured report.
  pct_x100 = (par.within3_px * 10000 + par.total_px / 2) / par.total_px
@@ -148,7 +138,7 @@ run_metal_showcase() !DemoErr uses alloc io:
  out.push(f" gpu_320x240_us={gpu320_ns / 1000} gpu_1280x800_us={gpu1280_ns / 1000} cpu_320x240_us={cpu320_ns / 1000}")
  out.push(f" parity_le3={pct_x100 / 100}.{pct_x100 % 100:02}% exact={exact_x100 / 100}.{exact_x100 % 100:02}%")
  out.push(f" max_diff={par.max_diff} mean_diff={mean_x1000 / 1000}.{mean_x1000 % 1000:03}")
- out.push(f" gpu_crc=0x{bytes.crc32_bytes(px320.as_slice()):08x} png_bytes={png_bytes}")
+ out.push(f" gpu_crc=0x{bytes.crc32_bytes(px320.as_bytes()):08x} png_bytes={png_bytes}")
  io.println(out.as_str())
 
 main() int uses alloc io:
@@ -165,12 +155,12 @@ test "metal_ui reflected dashboard gpu-vs-cpu parity and png roundtrip":
  ctx = metal.init(320, 240)?
  dev = ctx.device_name()
  assert(dev.len > 0)
- px = _zero_buf(320 * 240 * 4)
- ctx.render_dl(u.draw_list(), u.theme.bg, px.as_slice())?
+ px = gfx.fb_new(ctx.w, ctx.h)
+ ctx.render_dl(u.draw_list(), u.theme.bg, px.as_bytes())?
  fb = gfx.fb_new(320, 240)
  fb.clear(u.theme.bg)
  fb.rasterize(u.draw_list())
- par = compare_rgba(px.as_slice(), fb.as_bytes())
+ par = compare_rgba(px.as_bytes(), fb.as_bytes())
  assert(par.within3_px * 100 >= par.total_px * 99 && par.max_diff <= 4)
- png_len = _verify_png(320, 240, px.as_slice()) !_: 0
+ png_len = _verify_png(&px) !_: 0
  assert(png_len > 64)

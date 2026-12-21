@@ -64,7 +64,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "ownership"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
-        | "fmt" | "doc" | "lsp" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
+        | "fmt" | "doc" | "lsp" | "update" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
             eprintln!("qqc: unknown subcommand '{other}'");
             print_usage();
@@ -147,7 +147,7 @@ fn print_usage() {
     eprintln!(
         "qq / qqc — qq compiler & package manager (v{VERSION})\n\n\
          Usage:\n  \
-           qq init [dir]\n  \
+           qq init [dir] | qq init --lib <name>\n  \
            qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
            qq explain E### [--json] (via bin/qq)\n  \
            qq check [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--timings] [files...]\n  \

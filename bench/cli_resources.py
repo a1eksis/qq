@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -242,7 +243,7 @@ def check(qq, tmp):
         run("build", "-o", tmp / "out", bad, code=1)
 
     # Exercise completed rows, discarded pins and a partially parsed final row.
-    env.update(QQ_CACHE=str(tmp / "cache"), QQ_REGISTRY=tmp.as_uri())
+    env.update(QQ_CACHE=str(tmp / "cache"), QQ_REGISTRY=tmp.as_uri(), GIT_ALLOW_PROTOCOL="file")
     (tmp / "qq.toml").write_text('name="probe"\n')
     lock = tmp / "qq.lock"
     pkg = '[[pkg]]\nname="alpha"\nsource="path:missing"\nsha256="' + '0' * 64 + '"\ndeps=["beta"]\n'
@@ -274,10 +275,12 @@ def check(qq, tmp):
     index.write_text(version * 2)
     assert "idx_dup_ver" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
 
-    # Alternating lengths exercise buffer reuse in hashing, effect checks and signatures.
+    # Exercise nested dependencies and mixed-size reads in hashing, auditing and signatures.
+    run("init", "--lib", "beta", cwd=tmp)
     files = {"data.bin": b"\x00\xff", "empty": b"", "legacy.qq": b"old() uint: 0\n",
-             "qq.toml": b'name="alpha"\nversion="0.1.0"\n"src_dir" = "v\\u00231" # public modules\n',
-             "v#1/a.qq": b"inc(x uint) uint: x+1\n", "v#1/b.qq": b"//" + b"x"*8192 + b'\nsay() uses io: puts("hi")\n',
+             "qq.toml": b'name="alpha"\nversion="0.1.0"\n"src_dir" = "v\\u00231" # public modules\n[deps]\nbeta={path="../beta"}\n',
+             "v#1/a.qq": b'import beta\ninc(x uint) uint: x+beta.message("x").len\n',
+             "v#1/b.qq": b"//" + b"x"*8192 + b'\nsay() uses io: puts("hi")\n',
              "v#1/c.qq": b"", "v#1/d.qq": b"struct Data: n uint\n"}
     digest = hashlib.sha256(b"qq-tree-v1\n")
     (tmp / "alpha/v#1").mkdir(parents=True)
@@ -286,14 +289,45 @@ def check(qq, tmp):
         for piece in (name.encode(), data):
             digest.update(len(piece).to_bytes(8, "little"))
             digest.update(piece)
-    run("add", "alpha=path:alpha", "--json", cwd=tmp)
+    duplicate = run("add", "github.com/owner/alpha@v1", "alpha=path:alpha", "--json", cwd=tmp, code=1)
+    assert json.loads(duplicate)["err"] == "dup_dep:alpha"
+    added, = json.loads(run("add", "alpha=path:alpha", "--json", cwd=tmp))["pkgs"]
+    assert added["deps"] == ["beta"] and added["sha256"] == digest.hexdigest(), added
     verified = json.loads(run("pkg-verify", "--json", cwd=tmp))
-    assert verified["ok"] is True and type(verified["n"]) is int and verified["n"] == 1, verified
+    assert verified["ok"] is True and type(verified["n"]) is int and verified["n"] == 2, verified
     (tmp / "consumer.qq").write_text("import alpha/a\nmain() uint: a.inc(2)\n")
     run("check", "consumer.qq", cwd=tmp)
     info = json.loads(run("info", "alpha", "--json", cwd=tmp))
-    assert info["sha256"] == digest.hexdigest() and info["uses"] == "io", info
-    assert info["sigs"] == ["a.inc(x uint) uint", "b.say() uses io", "struct d.Data{n uint}"], info
+    sigs = info.pop("sigs")
+    assert info == added and info["uses"] == "io", info
+    assert sigs == ["a.inc(x uint) uint", "b.say() uses io", "struct d.Data{n uint}"], sigs
+
+    before = lock.read_bytes(), lock.stat().st_mtime_ns
+    assert json.loads(run("sync", "--locked", "--json", cwd=tmp)) == dict(ok=True, n=2, cached=2, fetched=0)
+    (tmp / "beta/src/lib.qq").write_text('message(s str) str: s\n')
+    assert json.loads(run("sync", "--locked", "--json", cwd=tmp, code=1))["err"] == "drift:beta"
+    assert before == (lock.read_bytes(), lock.stat().st_mtime_ns)
+
+    # A cold Git restore must reproduce the pin under a different checkout policy.
+    if not shutil.which("git"):
+        return
+    repo, app, config = tmp / "source.git", tmp / "client", tmp / "gitconfig"
+    app.mkdir()
+    (app / "qq.toml").write_text('name="client"\n')
+    env = {k: v for k, v in env.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file")
+    config.write_text("[core]\n autocrlf = false\n eol = lf\n")
+    subprocess.run(["git", "init", "-q", "--bare", "--template=", repo], env=env, check=True, timeout=10)
+    stream = b"commit refs/heads/main\ncommitter QQ <qq@example.invalid> 1700000000 +0000\ndata 1\nx\n"
+    for path, data in ((".gitattributes", b"*.qq text\n"), ("lib.qq", files["legacy.qq"])):
+        stream += f"M 100644 inline {path}\ndata {len(data)}\n".encode() + data + b"\n"
+    subprocess.run(["git", "fast-import", "--quiet"], cwd=repo, input=stream, env=env, check=True, timeout=10)
+    run("add", f"old=git:{repo.as_uri()}#main", cwd=app)
+    pin = (app / "qq.lock").read_bytes()
+    config.write_text("[core]\n autocrlf = true\n eol = crlf\n")
+    env["QQ_CACHE"] = str(tmp / "fresh")
+    assert json.loads(run("sync", "--json", cwd=app))["fetched"] == 1
+    assert (app / "qq.lock").read_bytes() == pin
 
 
 if __name__ == "__main__":

@@ -1,0 +1,193 @@
+/// Shape checks for inlining small AArch64 callees. Caller-specific rules stay at the use site.
+import a64_gen.*; import ast.*; import tys.*
+
+pkg body_expr(sm *Sema, sid uint) uint:
+ st = sm.ctx.stmts[sid]; if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
+ be = if st.kind == SK_EXPR: st.a elif st.kind == SK_RETURN && st.a != NO: st.a else: NO
+ if be != NO { ex = sm.ctx.exprs[be]; if ex.kind == EK_TRUST && ex.b == 1 { st2 = sm.ctx.stmts[sm.ctx.ids[ex.a]]; be = if st2.kind == SK_EXPR: st2.a elif st2.kind == SK_RETURN && st2.a != NO: st2.a else: NO } }
+ be
+
+pkg tail_if(sm *Sema, sid uint) uint { st = sm.ctx.stmts[sid]; if st.kind == SK_TRUST && st.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[st.a]] }; if st.kind == SK_IF: st.a else: NO }
+
+_is_pure_if_id(sm *Sema, if_id, rty, lim uint, nodes *uint) bool:
+ d = sm.ctx.ifs[if_id]; if a64_inl.is_csel_if(sm, if_id, rty): return expr_ok(sm, d.cond, 0, lim, nodes, false)
+ if d.has_bind || d.el_n > 1 || d.th_n != 1 || d.eb_n != 1 || !is_scalar(sm, rty): return false
+ ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; es = sm.ctx.stmts[sm.ctx.ids[d.eb_s]]; if ts.kind != SK_EXPR || es.kind != SK_EXPR: return false
+ if d.el_n == 1 { el = sm.ctx.elifs[d.el_s]; if el.has_bind || el.b_n != 1: return false; els = sm.ctx.stmts[sm.ctx.ids[el.b_s]]; if els.kind != SK_EXPR || !expr_ok(sm, el.cond, 0, lim, nodes, false) || !expr_ok(sm, els.a, 0, lim, nodes, false): return false }
+ expr_ok(sm, d.cond, 0, lim, nodes, false) && expr_ok(sm, ts.a, 0, lim, nodes, false) && expr_ok(sm, es.a, 0, lim, nodes, false)
+
+pkg expr_ok(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool uses mem:
+ if id == NO || depth > 16 || *nodes >= lim: return false
+ *nodes += 1; ex = sm.ctx.exprs[id]; k = ex.kind
+ if (k in EK_INT,EK_CHAR,EK_BOOL,EK_FLOAT) || sm.einfo[id].rk == RK_CONST: return true
+ if k == EK_IDENT { rk = sm.einfo[id].rk; return rk in RK_LOCAL,RK_SELF_FIELD,RK_SELF,RK_CONST,RK_CONST_ARR,RK_ENUM_VAL,RK_GLOBAL }
+ if k == EK_UNARY || k == EK_CAST: return expr_ok(sm, ex.b, depth + 1, lim, nodes, allow_if)
+ if k == EK_BINARY: return !((ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty)) && expr_ok(sm, ex.b, depth + 1, lim, nodes, allow_if) && expr_ok(sm, ex.c, depth + 1, lim, nodes, allow_if)
+ if k == EK_INDEX: return !ex.flag && expr_ok(sm, ex.a, depth + 1, lim, nodes, allow_if) && expr_ok(sm, ex.b, depth + 1, lim, nodes, allow_if)
+ if k == EK_SLICE: return expr_ok(sm, ex.a, depth + 1, lim, nodes, allow_if) && (ex.b == NO || expr_ok(sm, ex.b, depth + 1, lim, nodes, allow_if)) && (ex.c == NO || expr_ok(sm, ex.c, depth + 1, lim, nodes, allow_if))
+ if k == EK_FIELD || k == EK_DEREF: return expr_ok(sm, ex.a, depth + 1, lim, nodes, allow_if)
+ if k == EK_ADDROF { ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]; if (ae.kind == EK_IDENT && (aei.rk == RK_LOCAL || aei.rk == RK_SELF)) || (ae.kind == EK_FIELD && aei.rk == RK_FIELD && aei.r3 == 0): return false; return expr_ok(sm, ex.a, depth + 1, lim, nodes, allow_if) }
+ if k == EK_IN { vt = bk_util.cmp_ty(sm.einfo[ex.a].ty); if ex.c == 0 || sm.is_str_like(vt) || !is_scalar(sm, vt) || !expr_ok(sm, ex.a, depth + 1, lim, nodes, false): return false; for i..ex.c { if !expr_ok(sm, sm.ctx.ids[ex.b + i], depth + 1, lim, nodes, false): return false }; return true }
+ if k == EK_CHAINED { if ex.d == 0: return false; for i..(ex.d + 1) { vi = sm.ctx.ids[ex.a + i]; ti = sm.einfo[vi].ty; if !is_scalar(sm, ti) || sm.is_float(ti) || !expr_ok(sm, vi, depth + 1, lim, nodes, false): return false }; return true }
+ if k == EK_CALL:
+  ci = sm.einfo[ex.a]
+  if ci.rk == RK_BUILTIN && ((ci.r1 >= BI_AT_LOAD && ci.r1 <= BI_AT_CAS) || (ci.r1 >= BI_POPCNT && ci.r1 <= BI_BSWAP64) || ci.r1 == BI_UMULH || (ci.r1 == BI_LOAD && is_scalar(sm, sm.einfo[id].ty))) { for i..ex.ival { if !expr_ok(sm, sm.ctx.cargs[ex.d + i].val, depth + 1, lim, nodes, allow_if): return false }; return true }
+  if ci.rk == RK_FN && ex.ival == 1 && (a64_inl.is_bitcast_fn(sm, ci.r1) || a64_for.fp_unary_op(sm, ci.r1) != 0): return expr_ok(sm, sm.ctx.cargs[ex.d].val, depth + 1, lim, nodes, allow_if)
+  if depth < 2 && ci.rk == RK_FN && ex.ival <= 4:
+   cf = sm.fns[ci.r1]
+   if cf.body_n == 1 && cf.recv == NO && cf.par_n == ex.ival && cf.nlocals == cf.par_n && !cf.fallible && cf.req_n == 0 && cf.ens_n == 0 && cf.ret_lid == NO && cf.ret != T_VOID && is_scalar(sm, cf.ret) && a64_chk.inl_ro_ok(sm, ci.r1):
+    for pi..cf.par_n { if !is_scalar(sm, sm.fparams[cf.par_s + pi].ty) || !expr_ok(sm, sm.ctx.cargs[ex.d + pi].val, depth + 1, lim, nodes, false): return false }
+    cbe = body_expr(sm, sm.ctx.ids[cf.body_s]); return cbe != NO && expr_ok(sm, cbe, depth + 1, lim, nodes, false)
+  return false
+ if k == EK_TRUST && ex.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[ex.a]]; return st.kind == SK_EXPR && expr_ok(sm, st.a, depth + 1, lim, nodes, allow_if) }
+ k == EK_IF && allow_if && _is_pure_if_id(sm, ex.a, sm.einfo[id].ty, lim, nodes)
+
+_is_inl_set(sm *Sema, st Stmt, si StmtInfo, par_n, nl, lim uint, nodes *uint) bool:
+ if st.kind != SK_ASSIGN || si.is_new || !(st.b in AO_SET,AO_ADD,AO_SUB,AO_MUL): return false
+ ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]; ae.kind == EK_IDENT && aei.rk == RK_LOCAL && aei.r1 >= par_n && aei.r1 < nl && is_scalar(sm, aei.ty) && expr_ok(sm, st.c, 0, lim, nodes, false)
+
+pkg params_ok(sm *Sema, start, n uint) bool:
+ for i..n:
+  pt=sm.fparams[start+i].ty
+  if !is_scalar(sm,pt) && !(sm.tys[pt].kind in K_STR,K_BYTES,K_SLICE): return false
+ true
+
+/// Up to six statements, or fourteen for a single f64 argument.
+pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool) bool uses mem:
+ if fid == cur_fn: return false
+ f = sm.fns[fid]
+ if f.body_n == 3 && !is_m && a64_inl.is_bitcast_fn(sm, fid): return true
+ big_f64 = allow_if && f.body_n > 6 && f.body_n <= 14 && f.par_n == 1 && f.recv == NO && f.ret == T_F64 && f.nlocals <= 6
+ if f.body_n < 1 || (f.body_n > 6 && !big_f64) || f.par_n > 4 || f.nlocals > 8 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO: return false
+ if f.ret == T_VOID || is_reg_opt(sm, f.ret) || (!is_scalar(sm, f.ret) && (f.body_n != 1 || sm.ty_size(f.ret) > 16)) || (is_m && f.recv == NO): return false
+ if !params_ok(sm, f.par_s, f.par_n): return false
+ if f.body_n == 1:
+  if f.nlocals > f.par_n: return false
+  sid0 = sm.ctx.ids[f.body_s]; be = body_expr(sm, sid0)
+  if be == NO { if !allow_if || !is_scalar(sm, f.ret): return false; iid = tail_if(sm, sid0); nodes = 0; return iid != NO && _is_pure_if_id(sm, iid, f.ret, 22, &nodes) }
+  bee = sm.ctx.exprs[be]; nodes = 0; return expr_ok(sm, be, 0, if bee.kind == EK_BINARY && bee.a == BO_OR: 72 else: 28, &nodes, allow_if)
+ lim = if big_f64: 160 elif f.body_n <= 2: 28 elif f.ret == T_F64: 96 else: 48; nodes = 0; nl = f.par_n
+ for k..(f.body_n - 1):
+  sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
+  if st.kind == SK_TRUST && st.b == 1 { sid = sm.ctx.ids[st.a]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid] }
+  if st.kind == SK_IF:
+   if !allow_if || !is_scalar(sm, f.ret): return false
+   d = sm.ctx.ifs[st.a]; if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n == 0 || !expr_ok(sm, d.cond, 0, lim, &nodes, false): return false
+   ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+   if d.th_n == 1 && ts.kind == SK_RETURN && ts.a != NO { if !expr_ok(sm, ts.a, 0, lim, &nodes, big_f64): return false }
+   elif big_f64 && d.th_n <= 3 { for j..d.th_n { jid = sm.ctx.ids[d.th_s + j]; if !_is_inl_set(sm, sm.ctx.stmts[jid], sm.sinfo[jid], f.par_n, nl, lim, &nodes): return false } }
+   else: return false
+  elif big_f64 && !si.is_new && _is_inl_set(sm, st, si, f.par_n, nl, lim, &nodes): continue
+  else:
+   rhs = if st.kind == SK_ASSIGN && si.is_new && st.b == AO_SET: st.c elif st.kind == SK_DECL && st.b != NO: st.b else: NO
+   if rhs == NO || si.var_id != nl || nl >= 8 || !is_scalar(sm, si.var_ty) || !expr_ok(sm, rhs, 0, lim, &nodes, allow_if): return false
+   nl++
+ if nl != f.nlocals: return false
+ lsid = sm.ctx.ids[f.body_s + f.body_n - 1]; be = body_expr(sm, lsid)
+ if be != NO: return expr_ok(sm, be, 0, lim, &nodes, allow_if)
+ if !allow_if || !is_scalar(sm, f.ret): return false
+ iid = tail_if(sm, lsid); iid != NO && _is_pure_if_id(sm, iid, f.ret, lim, &nodes)
+
+_is_mut_lhs(sm *Sema, eid, par_n uint, nodes *uint) bool:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; if !is_scalar(sm, ei.ty): return false
+ if ex.kind == EK_IDENT: return ei.rk == RK_SELF_FIELD || (ei.rk == RK_LOCAL && ei.r1 >= par_n)
+ if ex.kind == EK_INDEX: return !ex.flag && expr_ok(sm, ex.a, 0, 36, nodes, false) && expr_ok(sm, ex.b, 0, 36, nodes, false)
+ (ex.kind == EK_DEREF || ex.kind == EK_FIELD) && expr_ok(sm, ex.a, 0, 36, nodes, false)
+
+pkg mut_stmt(sm *Sema, fid, sid, par_n uint, nl *uint, nodes *uint) bool uses mem:
+ st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
+ if st.kind == SK_ASSIGN && si.is_new && st.b == AO_SET:
+  if si.var_id != *nl || *nl >= 8 || !is_scalar(sm, si.var_ty) || !expr_ok(sm, st.c, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, fid, st.c): return false
+  *nl += 1; return true
+ if st.kind == SK_ASSIGN && !si.is_new && (st.b in AO_SET,AO_ADD,AO_SUB,AO_AND,AO_OR,AO_XOR):
+  return _is_mut_lhs(sm, st.a, par_n, nodes) && expr_ok(sm, st.c, 0, 36, nodes, false) && a64_opt.is_call_free(sm, fid, st.a) && a64_opt.is_call_free(sm, fid, st.c)
+ st.kind == SK_INCDEC && _is_mut_lhs(sm, st.a, par_n, nodes) && a64_opt.is_call_free(sm, fid, st.a)
+
+/// True if `fid` is a small `?T` leaf method/fn (e.g. `Ring.pop`) inlineable directly into `(X0=val, X1=tag)`.
+pkg can_inline_ropt(sm *Sema, cur_fn, fid uint, is_m bool) bool uses mem:
+ if fid == cur_fn: return false
+ f = sm.fns[fid]
+ if f.body_n < 1 || f.body_n > 6 || f.par_n > 4 || f.nlocals > 8 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || !is_reg_opt(sm, f.ret): return false
+ if is_m && f.recv == NO: return false
+ if !params_ok(sm, f.par_s, f.par_n): return false
+ inn = sm.unwrap_opt(f.ret); nl = f.par_n; nodes = 0
+ for k..(f.body_n - 1):
+  sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]
+  if st.kind == SK_IF:
+   d = sm.ctx.ifs[st.a]; if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: return false
+   ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; if ts.kind != SK_RETURN || ts.a == NO || sm.ctx.exprs[ts.a].kind != EK_NONE: return false
+   if !expr_ok(sm, d.cond, 0, 36, &nodes, false) || !a64_opt.is_call_free(sm, fid, d.cond): return false
+  elif !mut_stmt(sm, fid, sid, f.par_n, &nl, &nodes): return false
+ if nl != f.nlocals: return false
+ be = body_expr(sm, sm.ctx.ids[f.body_s + f.body_n - 1])
+ be != NO && sm.einfo[be].ty == inn && expr_ok(sm, be, 0, 36, &nodes, false) && a64_opt.is_call_free(sm, fid, be)
+
+_is_void_s(sm *Sema, fid, sid, depth uint, nodes *uint) bool:
+ st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
+ if st.kind == SK_TRUST && st.b == 1: return _is_void_s(sm, fid, sm.ctx.ids[st.a], depth, nodes)
+ if st.kind == SK_EXPR { be = body_expr(sm, sid); if be == NO: return false; ex = sm.ctx.exprs[be]; return ex.kind == EK_CALL && sm.einfo[ex.a].rk == RK_BUILTIN && sm.einfo[ex.a].r1 >= BI_AT_LOAD && sm.einfo[ex.a].r1 <= BI_AT_CAS && expr_ok(sm, be, 0, 28, nodes, false) && a64_opt.is_call_free(sm, fid, be) }
+ if st.kind == SK_ASSIGN { if si.is_new || st.b != AO_SET: return false; ak = sm.ctx.exprs[st.a].kind; if (ak != EK_INDEX || sm.ctx.exprs[st.a].flag) && ak != EK_DEREF: return false; return is_scalar(sm, sm.einfo[st.a].ty) && is_scalar(sm, sm.einfo[st.c].ty) && expr_ok(sm, st.a, 0, 28, nodes, false) && expr_ok(sm, st.c, 0, 28, nodes, false) && a64_opt.is_call_free(sm, fid, st.a) && a64_opt.is_call_free(sm, fid, st.c) }
+ if st.kind == SK_IF && depth == 0 { d = sm.ctx.ifs[st.a]; return !d.has_bind && d.el_n == 0 && d.eb_n == 0 && d.th_n == 1 && expr_ok(sm, d.cond, 0, 28, nodes, false) && a64_opt.is_call_free(sm, fid, d.cond) && _is_void_s(sm, fid, sm.ctx.ids[d.th_s], 1, nodes) }
+ false
+
+pkg can_inline_void(sm *Sema, cur_fn, fid uint, is_m bool) bool uses mem:
+ if fid == cur_fn { return false }; if !is_m && a64_inl_cold.match_scalar_store_fn(sm, fid).ok: return true
+ f = sm.fns[fid]; if f.ret != T_VOID || f.body_n < 1 || f.body_n > 2 || f.par_n > 4 || f.nlocals != f.par_n || f.fallible || f.req_n != 0 || f.ens_n != 0 || (is_m && f.recv == NO): return false
+ if !params_ok(sm, f.par_s, f.par_n): return false
+ nodes = 0; for i..f.body_n { if !_is_void_s(sm, fid, sm.ctx.ids[f.body_s + i], 0, &nodes): return false }; true
+
+// --- Pure-leaf loop-capable inliner eligibility (respects EFF_SYNC; rejects atomics) ---
+struct _LlScan: stmts, rets uint, has_loop bool, loc_tys uint[8]
+
+_scan_ll_e(sm *Sema, cur_fn, fid, id, dep uint, nodes *uint) bool uses mem:
+ if id == NO || dep > 14 || *nodes >= 256: return false
+ *nodes += 1; ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
+ if (k in EK_INT,EK_CHAR,EK_BOOL) || ei.rk == RK_CONST: return !sm.is_float(ei.ty)
+ if k == EK_IDENT: return !sm.is_float(ei.ty) && (ei.rk in RK_LOCAL,RK_CONST,RK_CONST_ARR,RK_ENUM_VAL,RK_GLOBAL)
+ if k == EK_UNARY || k == EK_CAST: return is_scalar(sm, ei.ty) && !sm.is_float(ei.ty) && _scan_ll_e(sm, cur_fn, fid, ex.b, dep + 1, nodes)
+ if k == EK_BINARY: return is_scalar(sm, ei.ty) && !sm.is_float(ei.ty) && !((ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty)) && _scan_ll_e(sm, cur_fn, fid, ex.b, dep + 1, nodes) && _scan_ll_e(sm, cur_fn, fid, ex.c, dep + 1, nodes)
+ if k == EK_INDEX: return !ex.flag && is_scalar(sm, ei.ty) && !sm.is_float(ei.ty) && _scan_ll_e(sm, cur_fn, fid, ex.a, dep + 1, nodes) && _scan_ll_e(sm, cur_fn, fid, ex.b, dep + 1, nodes)
+ if k == EK_FIELD || k == EK_DEREF: return is_scalar(sm, ei.ty) && !sm.is_float(ei.ty) && _scan_ll_e(sm, cur_fn, fid, ex.a, dep + 1, nodes)
+ if k == EK_IN { vt = bk_util.cmp_ty(sm.einfo[ex.a].ty); if ex.c == 0 || sm.is_str_like(vt) || !is_scalar(sm, vt) || sm.is_float(vt) || !_scan_ll_e(sm, cur_fn, fid, ex.a, dep + 1, nodes): return false; for i..ex.c { if !_scan_ll_e(sm, cur_fn, fid, sm.ctx.ids[ex.b + i], dep + 1, nodes): return false }; return true }
+ if k == EK_CHAINED { if ex.d == 0: return false; for i..(ex.d + 1) { vi = sm.ctx.ids[ex.a + i]; ti = sm.einfo[vi].ty; if !is_scalar(sm, ti) || sm.is_float(ti) || !_scan_ll_e(sm, cur_fn, fid, vi, dep + 1, nodes): return false }; return true }
+ if k == EK_TRUST && ex.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[ex.a]]; return st.kind == SK_EXPR && _scan_ll_e(sm, cur_fn, fid, st.a, dep + 1, nodes) }
+ if k == EK_IF { d = sm.ctx.ifs[ex.a]; return is_scalar(sm, ei.ty) && !sm.is_float(ei.ty) && a64_inl.is_csel_if(sm, ex.a, ei.ty) && _scan_ll_e(sm, cur_fn, fid, d.cond, dep + 1, nodes) && _scan_ll_e(sm, cur_fn, fid, sm.ctx.stmts[sm.ctx.ids[d.th_s]].a, dep + 1, nodes) && _scan_ll_e(sm, cur_fn, fid, sm.ctx.stmts[sm.ctx.ids[d.eb_s]].a, dep + 1, nodes) }
+ if k == EK_CALL:
+  if ei.fallible || !is_scalar(sm, ei.ty) || sm.is_float(ei.ty): return false
+  ci = sm.einfo[ex.a]
+  if ci.rk == RK_BUILTIN && ((ci.r1 >= BI_POPCNT && ci.r1 <= BI_BSWAP64) || ci.r1 == BI_UMULH || (ci.r1 == BI_LOAD && is_scalar(sm, ei.ty))):
+   for i..ex.ival { if !_scan_ll_e(sm, cur_fn, fid, sm.ctx.cargs[ex.d + i].val, dep + 1, nodes): return false }; return true
+  if ci.rk == RK_FN && ci.r1 != fid && ci.r1 != cur_fn && a64_opt.inline_args_ok(sm, ci.r1, ex.ival, fid) && a64_chk.inl_ro_ok(sm, ci.r1) && can_inline_fn(sm, fid, ci.r1, false, false):
+   for i..ex.ival { if !_scan_ll_e(sm, cur_fn, fid, sm.ctx.cargs[ex.d + i].val, dep + 1, nodes): return false }; return true
+ false
+
+_scan_ll_blk(sm *Sema, cur_fn, fid, s, n, dep uint, in_lp, is_top bool, sc *_LlScan, nodes *uint) bool uses mem:
+ if dep > 6: return false
+ f = sm.fns[fid]
+ for i..n:
+  if sc.stmts >= 36: return false
+  sc.stmts += 1; sid = sm.ctx.ids[s + i]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; k = st.kind
+  if k == SK_RETURN { if st.a == NO || sc.rets >= 12 || !_scan_ll_e(sm, cur_fn, fid, st.a, 0, nodes): return false; sc.rets += 1; continue }
+  if k == SK_EXPR { if !is_top || i + 1 != n || !_scan_ll_e(sm, cur_fn, fid, st.a, 0, nodes): return false; continue }
+  if k == SK_TRUST { if !_scan_ll_blk(sm, cur_fn, fid, st.a, st.b, dep + 1, in_lp, is_top && i + 1 == n, sc, nodes): return false; continue }
+  if k == SK_ASSIGN:
+   if si.is_new { if st.b != AO_SET || si.var_id < f.par_n || si.var_id >= f.nlocals || !is_scalar(sm, si.var_ty) || sm.is_float(si.var_ty) || !_scan_ll_e(sm, cur_fn, fid, st.c, 0, nodes): return false; sc.loc_tys[si.var_id] = si.var_ty; continue }
+   ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]
+   if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || aei.r1 < f.par_n || aei.r1 >= f.nlocals || !(st.b in AO_SET,AO_ADD,AO_SUB,AO_MUL,AO_AND,AO_OR,AO_XOR,AO_SHL,AO_SHR) || !_scan_ll_e(sm, cur_fn, fid, st.c, 0, nodes): return false
+   continue
+  if k == SK_INCDEC { ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]; if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || aei.r1 < f.par_n || aei.r1 >= f.nlocals: return false; continue }
+  if k == SK_BREAK || k == SK_CONT { if !in_lp: return false; continue }
+  if k == SK_IF { d = sm.ctx.ifs[st.a]; if d.has_bind || d.el_n > 4 || !_scan_ll_e(sm, cur_fn, fid, d.cond, 0, nodes) || !_scan_ll_blk(sm, cur_fn, fid, d.th_s, d.th_n, dep + 1, in_lp, false, sc, nodes): return false; for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if el.has_bind || !_scan_ll_e(sm, cur_fn, fid, el.cond, 0, nodes) || !_scan_ll_blk(sm, cur_fn, fid, el.b_s, el.b_n, dep + 1, in_lp, false, sc, nodes): return false }; if !_scan_ll_blk(sm, cur_fn, fid, d.eb_s, d.eb_n, dep + 1, in_lp, false, sc, nodes): return false; continue }
+  if k == SK_WHILE { if st.flag || st.f != 0 || !_scan_ll_e(sm, cur_fn, fid, st.a, 0, nodes): return false; sc.has_loop = true; if !_scan_ll_blk(sm, cur_fn, fid, st.b, st.c, dep + 1, true, false, sc, nodes): return false; continue }
+  return false
+ true
+
+/// True if `fid` is a small pure sync-free leaf function with `while` loop(s) eligible for zero-spill inlining.
+pkg can_inline_leaf_loop(sm *Sema, cur_fn, fid uint, is_m bool) bool uses mem:
+ if is_m || fid == cur_fn: return false
+ f = sm.fns[fid]
+ if f.recv != NO || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || f.ret == T_VOID || !is_scalar(sm, f.ret) || sm.is_float(f.ret): return false
+ if (f.inf_eff & EFF_SYNC) != 0 || f.par_n < 1 || f.par_n > 4 || f.nlocals > 8 || f.body_n < 1 || f.body_n > 10 || drop_plan.fn_has_drops(sm, fid): return false
+ for pi..f.par_n { pt = sm.fparams[f.par_s + pi].ty; if !is_scalar(sm, pt) || sm.is_float(pt): return false }
+ sc = _LlScan{}; nodes = 0
+ _scan_ll_blk(sm, cur_fn, fid, f.body_s, f.body_n, 0, false, true, &sc, &nodes) && sc.has_loop

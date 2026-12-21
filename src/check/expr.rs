@@ -55,7 +55,9 @@ impl Checker<'_> {
                     if ctx.report && *op == UnOp::BitNot && self.types.is_float(it) {
                         self.diags.error("E116", span, "invalid bitwise operator on float");
                     }
-                    if *op == UnOp::Not { self.types.bool_ } else { it }
+                    let logical = *op == UnOp::Not;
+                    let valid = self.check_operands(ctx, &[it], span, before, logical);
+                    if logical { self.types.bool_ } else if valid { it } else { self.types.error }
                 }
             }
             Expr::Binary { op, lhs, rhs } => self.check_binary(arena, ctx, *op, *lhs, *rhs, exp_in, span, peer),
@@ -203,7 +205,8 @@ impl Checker<'_> {
             }
             Expr::GenericRef { base, type_args } => self.resolve_generic_ref(arena, ctx, id, *base, type_args)
                 .map_or(self.types.error, |fid| self.fn_value(ctx, id, fid, span)),
-            Expr::Lambda { params, body } => self.check_lambda(arena, ctx, id, params, body, expected),
+            Expr::Lambda { params, body, move_captures: true } => self.check_owned_lambda(arena, ctx, id, params, body),
+            Expr::Lambda { params, body, .. } => self.check_lambda(arena, ctx, id, params, body, expected),
         };
         if block && matches!(self.types.get(ty), Ty::Closure { .. }) { self.closure_value(arena, ctx, id); }
         if block { (ctx.in_inf_ret_tail, ctx.discard_tail, ctx.tail_mode) = saved_tail; }
@@ -352,7 +355,7 @@ impl Checker<'_> {
             let is_c = matches!(self.types.get(bt), Ty::Str | Ty::Slice { is_const: true, .. }) || self.is_const_lvalue(arena, ctx, base);
             return self.types.ptr(is_c, self.types.elem_ty(bt).unwrap_or(self.types.u8_));
         }
-        if let Some((s, _)) = self.types.struct_id_of(bt) {
+        if let Some((s, _)) = self.types.source_record(bt) {
             if let Some(idx) = self.types.structs[s.0 as usize].field_index(name) {
                 let ft = self.types.structs[s.0 as usize].fields[idx].ty;
                 self.check_std_ptr_field(ctx, s, ft);
@@ -390,7 +393,7 @@ impl Checker<'_> {
             Some(te) => self.resolve_type_ctx(ctx, te, span),
             None => self.unwrap_exp(expected).unwrap_or(self.types.error),
         };
-        let Ty::Struct(sid) = *self.types.get(st) else {
+        let Some((sid, false)) = self.types.source_record(st) else {
             // Keep checking field values without reporting a missing context at every nested literal.
             let before = self.diags.items.len();
             for lf in fields { self.check_expr(arena, ctx, lf.value, Some(self.types.error)); }

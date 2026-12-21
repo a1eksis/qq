@@ -262,52 +262,56 @@ fetch_url_tgz(sp *Pool, url str, exp_sha str, tmp_out *str, err *str) str uses i
  if !extract_tgz(sp, dst, ext, err): return ""
  pick_extracted_root(sp, ext, exp_sha, err)
 
-_git_run(cwd str, allow_file bool, sub str, a1 str, a2 str, a3 str, a4 str, a5 str, a6 str, a7 str) int uses io alloc:
- av = vec.new<str>()
+_git_run(cwd str, allow_file bool, args const []str) int uses io alloc:
+ // Lock hashes use checkout bytes. Keep line endings stable across Git hosts.
+ files = if allow_file: "protocol.file.allow=always" else: "protocol.file.allow=never"
+ config = [files, "protocol.ext.allow=never", "core.symlinks=false",
+           "core.autocrlf=false", "core.eol=lf", "core.fsmonitor=false",
+           "core.hooksPath=/dev/null", "submodule.recurse=false", "advice.detachedHead=false"]
+ av = vec.with_cap<str>(3 + 2 * config.len + args.len)
  av.push("git")
  if cwd.len > 0 { av.push("-C"); av.push(cwd) }
- av.push("-c"); av.push(if allow_file: "protocol.file.allow=always" else: "protocol.file.allow=never")
- av.push("-c"); av.push("protocol.ext.allow=never")
- av.push("-c"); av.push("core.symlinks=false")
- av.push("-c"); av.push("core.fsmonitor=false")
- av.push("-c"); av.push("core.hooksPath=/dev/null")
- av.push("-c"); av.push("submodule.recurse=false")
- av.push(sub)
- if a1.len > 0: av.push(a1)
- if a2.len > 0: av.push(a2)
- if a3.len > 0: av.push(a3)
- if a4.len > 0: av.push(a4)
- if a5.len > 0: av.push(a5)
- if a6.len > 0: av.push(a6)
- if a7.len > 0: av.push(a7)
- rc = os.exec(av.as_slice())
- av.close()
- rc
+ for setting in config { av.push("-c"); av.push(setting) }
+ av.extend_slice(args)
+ os.exec(av[..])
 
-/// Clones `url` at `rev` with hardened git flags into a fresh temp dir. Sets `tmp_out` for caller cleanup.
-clone_git(sp *Pool, url str, rev str, direct bool, tmp_out *str, err *str) str uses io alloc mem:
+_checkout(sp *Pool, td, url, rev str, af bool, err *str) str uses io alloc mem:
+ dir=join_raw(sp,td,"repo")
+ if rev=="HEAD":
+  if _git_run("",af,["clone","--quiet","--depth","1","--",url,dir])!=0:
+   *err="git_clone_fail"; return ""
+  return dir
+ // Fetch just the requested ref. A detached checkout also peels annotated tags.
+ oid=pkg_cache.is_git_oid(rev)
+ fmt=if oid && rev.len==64: "--object-format=sha256" else: "--object-format=sha1"
+ if _git_run("",af,["init","--quiet",fmt,"--",dir])!=0:
+  *err="git_init_fail"; return ""
+ if _git_run(dir,af,["fetch","--quiet","--no-tags","--depth","1","--",url,rev])==0:
+  if _git_run(dir,af,["checkout","--detach","--quiet","FETCH_HEAD","--"])==0: return dir
+ // Preserve explicit short IDs and revision expressions that need local history.
+ if !oid:
+  history=join_raw(sp,td,"history")
+  if _git_run("",af,["clone","--quiet","--no-checkout","--",url,history])==0:
+   if _git_run(history,af,["checkout","--detach","--quiet",rev,"--"])==0: return history
+ *err="git_checkout_fail"
+ ""
+
+/// Resolve the checkout itself, including annotated tags, before caching its tree.
+clone_git(sp *Pool, url, rev str, direct bool, tmp_out, commit, err *str) str uses io alloc mem:
  *tmp_out = ""
  uf = validate_git_url(url, direct, err)
- if uf < 0: return ""
- if !validate_git_rev(rev, err): return ""
- af = uf == 1
+ if uf < 0 || !validate_git_rev(rev, err): return ""
  td = make_unique_dir(sp, os.temp_dir(), "qq_git", err)
  if td.len == 0: return ""
  *tmp_out = td
- r1 = join_raw(sp, td, "r1")
- if rev == "HEAD":
-  if _git_run("", af, "clone", "--depth", "1", "--quiet", "--", url, r1, "") != 0:
-   *err = "git_clone_fail"; return ""
-  return r1
- if _git_run("", af, "clone", "--depth", "1", "--branch", rev, "--", url, r1) == 0:
-  return r1
- r2 = join_raw(sp, td, "r2")
- if _git_run("", af, "clone", "--depth", "1", "--quiet", "--", url, r2, "") != 0:
-  *err = "git_clone_fail"; return ""
- if _git_run(r2, af, "checkout", "--quiet", rev, "--", "", "", "", "") == 0: return r2
- if _git_run(r2, af, "fetch", "--depth", "1", "--quiet", "origin", rev, "", "") == 0:
-  if _git_run(r2, af, "checkout", "--quiet", "FETCH_HEAD", "--", "", "", "", "") == 0: return r2
- _=_git_run(r2, af, "fetch", "--unshallow", "--quiet", "", "", "", "", "")
- if _git_run(r2, af, "checkout", "--quiet", rev, "--", "", "", "", "") != 0:
-  *err = "git_checkout_fail"; return ""
- r2
+ dir=_checkout(sp,td,url,rev,uf==1,err)
+ if dir.len==0: return ""
+ if _git_run(dir,false,["show","--no-patch","--no-notes","--no-show-signature","--no-color","--format=%H","--output=../commit","HEAD","--"])!=0:
+  *err="git_resolve_fail"; return ""
+ text=str.buf_new()
+ if !_read_capped(join_raw(sp,td,"commit"),66,"git_resolve_fail","bad_git_commit",&text,err): return ""
+ id=str.trim(text[..])
+ if !pkg_cache.is_git_oid(id) || (pkg_cache.is_git_oid(rev) && id!=rev):
+  *err="bad_git_commit"; return ""
+ *commit=sp.dup(id)
+ dir

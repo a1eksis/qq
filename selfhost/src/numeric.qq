@@ -218,10 +218,29 @@ comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
   err_code(ctx,"E116",x.file,x.line,x.col,"optional comparison requires '== none' or '!= none'")
  T_BOOL
 
+_valid_operand(sm *Sema, ty uint, logical bool) bool:
+ if ty == NO: return true
+ if ty == T_VOID: return false
+ if sm.tys[ty].kind == K_FNPTR: return logical
+ bk_util.is_scalar(sm, ty)
+
+pkg invalid_operands(fc *FnCtx, before, fi, ln, col, a uint, b uint=NO, logical bool=false) bool uses io alloc mem:
+ if !fc.report || fc.sm.ctx.errs != before: return false
+ if a == T_ERR || b == T_ERR: return false
+ if _valid_operand(fc.sm, a, logical) && _valid_operand(fc.sm, b, logical): return false
+ msg = if logical: "logical operators require scalar operands" else: "arithmetic and bitwise operators require numeric operands"
+ err_code(fc.sm.ctx, "E116", fi, ln, col, msg)
+ true
+
 binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  op = ex.a
  if op == BO_DIV || op == BO_REM: fc.eff |= EFF_DIV
- if op == BO_LAND || op == BO_LOR { _=check_expr(fc, ex.b, T_BOOL); _=check_expr(fc, ex.c, T_BOOL); return T_BOOL }
+ before = fc.sm.ctx.errs
+ if op == BO_LAND || op == BO_LOR:
+  left=check_expr(fc, ex.b, T_BOOL)
+  right=check_expr(fc, ex.c, T_BOOL)
+  _=invalid_operands(fc,before,ex.file,ex.line,ex.col,left,right,true)
+  return T_BOOL
  // Keep input widths until fits_result checks a bounded result.
  if op in BO_AND,BO_SHR,BO_REM: peer=cexpr.MODE_PEER
  ic = is_cmp(op); aexp = if !ic && ein != NO && (fc.sm.is_int(ein) || fc.sm.is_float(ein)): ein else: NO
@@ -263,6 +282,7 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  if fc.report && ((BO_OR<=op<=BO_SHR)||op==BO_REM) && (fc.sm.is_float(lt)||fc.sm.is_float(rt)):
   err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"invalid binary operator on float")
  if ic { safety_util.check_mixed_cmp(fc.sm, lt, rt, ex.file, ex.line, ex.col, fc.report); return T_BOOL }
+ if invalid_operands(fc, before, ex.file, ex.line, ex.col, lt, rt): return T_ERR
  if op == BO_SHL || op == BO_SHR || !fc.sm.can_widen(lt, rt): lt else: rt
 
 _fixed_float(ctx *Ctx,id uint) bool:

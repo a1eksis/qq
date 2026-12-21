@@ -239,7 +239,7 @@ _emit_val(g *XGen, eid, dst uint) uses alloc mem:
  if k == EK_INDEX:
   cb = g.clean.len; if !ex.flag: _load_lval(g, eid, ei.ty, dst) else: _emit_chk_idx(g, ex, ei.ty, dst)
   if g.clean.len > cb { drop_temp.x64_index(g, cb) }; return
- if k == EK_SLICE { _emit_slice(g, ex, ei.ty, dst); return }
+ if k == EK_SLICE { _emit_slice(g, eid, ex, ei.ty, dst); return }
  if k == EK_CALL { x64_call.emit_call(g, eid, ex, dst); return }
  if k == EK_STRUCT { _emit_struct(g, ex, ei, dst); emit_expr_acts(g, eid); return }
  if k == EK_ARRAY { _emit_array(g, ex, ei.ty, dst); emit_expr_acts(g, eid); return }
@@ -428,7 +428,7 @@ _emit_chk_idx(g *XGen, ex Expr, ty, dst uint):
  else { fp_addr(g, R10, d); add_const(g, R10, R10, esz); g.a.store(R10, 0, RCX, 1) }
  g.a.patch_here(j_oob); fp_addr(g, RAX, d)
 
-_emit_slice(g *XGen, ex Expr, ty, dst uint):
+_emit_slice(g *XGen, eid uint, ex Expr, ty, dst uint):
  d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
  whole = ex.b == NO && ex.c == NO
@@ -448,7 +448,7 @@ _emit_slice(g *XGen, ex Expr, ty, dst uint):
   if ex.c == NO: g.a.mov_rr(RCX, RAX) else: st64_fp(g, RAX, ss)
  if ex.c != NO: emit_coerce(g, ex.c, tys.T_U64, 0) else: ld64_fp(g, RAX, ls)
  if ss != 0: ld64_fp(g, RCX, ss)
- if !g.unchecked && (_is_seq(bty.kind) || is_vb):
+ if !g.unchecked && !is_elid(g, eid) && (_is_seq(bty.kind) || is_vb):
   if ex.c != NO: ld64_fp(g, R8, ls)
   if ex.b != NO { g.a.cmp(RCX, RAX); trap_if(g, CC_A, 5) }
   if ex.c != NO { g.a.cmp(RAX, R8); trap_if(g, CC_A, 5) }

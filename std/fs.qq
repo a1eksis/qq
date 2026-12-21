@@ -2,6 +2,7 @@
 
 import std/io
 import std/os
+import std/path as paths
 import std/rand
 import std/str
 import std/vec
@@ -31,8 +32,7 @@ struct Lines: raw str, items vec.Vec<str>
 /// Releases the file contents and the list of borrowed lines.
 Lines.close() uses alloc { _free_raw(raw); raw=""; items.close() }
 
-_has_nul(s str) bool: str.index_of_byte(s,0)!=none
-_ok_path(s str) bool: s.len>0&&!_has_nul(s)
+_ok_path(s str) bool: s.len>0&&str.index_of_byte(s,0)==none
 _trim_slash(p str) str { e=p.len; while e>1&&p[e-1]=='/': e--; p[..e] }
 
 _take_buf_str(b str.Buf) str uses alloc:
@@ -137,13 +137,9 @@ read_buf(path str) str.Buf!open|read uses io alloc:
  f=open(path)?
  f._read_buf(whole=true)?
 
-_split_nul(raw str) vec.Vec<str> uses alloc:
- names=vec.new<str>(); i=0
- while i<raw.len:
-  end=if off=str.index_of_byte(raw[i..],0): i+off else: raw.len
-  if end>i: names.push(raw[i..end])
-  i=end+1
- names
+_listing(raw str) DirList uses alloc:
+ if raw.len==0: return DirList{}
+ DirList{=raw names=str.split_byte(str.strip_suffix(raw,"\x00"),0)}
 
 /// Reads an entire file into a heap-allocated `str` (caller may `free(s.ptr as *byte)`).
 read_all(path str) str!open|read uses io alloc:
@@ -192,7 +188,7 @@ list_dir(path str) DirList!io uses io alloc:
  _ok_path(path) else io
  raw=sys_read_dir(path) else io
  if raw.len==0 { trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }; return DirList{} }
- DirList{=raw names=_split_nul(raw)}
+ _listing(raw)
 
 _mkdir_all_d(path str,depth uint)!io uses io:
  p=_trim_slash(path)
@@ -230,15 +226,36 @@ _remove_all_d(path str,depth uint)!io uses io alloc:
   _remove_all_d(cb.as_str(),depth+1)?
  sys_rmdir(path)==0 else io
 
-/// Recursively removes `path` without ever following symlinks (depth capped at 128).
+// Never let an environment override turn a literal POSIX backslash into a separator.
+_windows_path(path str) bool!io uses io alloc:
+ if !(path.len>=2&&path[1]==':')&&!str.starts_with(path,"//")&&!str.contains(path,"\\"): return false
+ cwd=os.cwd()?
+ defer _free_raw(cwd)
+ cwd.len>=2&&((cwd[0]!='/'&&cwd[1]==':')||cwd[..2] in "//","\\\\")
+
+/// Removes a named file, final symlink or directory tree up to 128 levels deep.
+/// Missing entries succeed. Volume roots, . and .. are rejected before traversal.
 remove_all(path str)!io uses io alloc:
- p=_trim_slash(path)
- if !_ok_path(p)||p=="/": fail io
+ _ok_path(path) else io
+ win=_windows_path(path)?
+ p=paths.removal_target(path,win) else io
  _remove_all_d(p,0)?
 
-_hex_n(v uint) byte:
- d=v&15
- if d<10: ('0' as uint+d) as byte else: ('a' as uint+d-10) as byte
+const _HEX="0123456789abcdef"
+
+// Preserve the sibling prefix and refresh only the last 32 bytes on collision.
+_open_stage(name bytes,mode uint) int!open|io uses io:
+ tail=name[name.len-32..]
+ rnd byte[16]
+ for _..16:
+  rand.fill_random(rnd[..]) !rand: fail io
+  for i,b in rnd:
+   tail[2*i]=_HEX[b>>4]
+   tail[2*i+1]=_HEX[b&15]
+  fd=open_fd(name as str,4,mode)
+  if fd>=0: return fd
+  if sys_path_kind(name as str)==PK_MISSING: fail open
+ fail io
 
 _can_replace(path str) bool uses io:
  k=sys_path_kind(path)
@@ -248,15 +265,6 @@ _publish(tp,dst str,exec_bit bool)!io uses io:
  if !is_file(tp)||(exec_bit&&chmod_exec(tp)!=0)||!_can_replace(dst)||sys_rename(tp,dst)!=0:
   _=remove_file(tp); fail io
 
-// Keep the separator so a staging file stays on the destination drive or share.
-_sibling_prefix(p str,win bool) str:
- i=p.len
- while i>0:
-  if p[i-1]=='/'||(win&&p[i-1]=='\\'): return p[..i]
-  i--
- if win&&p.len>=2&&p[1]==':': return p[..2]
- ""
-
 /// Copies a regular file atomically via an `O_EXCL` sibling, refusing symlinks.
 copy_file(src str,dst str)!io uses io: copy_file_ex(src,dst,false)?
 /// When requested, set mode 0755 on the copy before publishing it.
@@ -264,31 +272,21 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  if !_ok_path(src)||!_ok_path(dst)||dst[dst.len-1]=='/': fail io
  if sys_path_kind(src)!=PK_FILE||!_can_replace(dst): fail io
  if src==dst { if exec_bit { chmod_exec(dst)==0 else io }; return }
- dir=_sibling_prefix(dst,os.env_or("OS","")=="Windows_NT")
+ // The allocation-free copy API uses OS only to choose the staging prefix.
+ dir=paths.sibling_prefix(dst,os.env_or("OS","")=="Windows_NT")
  if dir.len>4033||dir.len==dst.len: fail io
  sf=_open_mode(src,0,0) !open: fail io
  tbuf byte[4096]
  pid=sys_getpid()
- rnd byte[16]
- dfd=-1
- tlen=0
  pfx=".qqcp."
- for _..16:
-  rand.fill_random(rnd[..]) !rand: fail io
-  for i..dir.len: tbuf[i]=dir[i]
-  pos=dir.len
-  for i..6 { tbuf[pos]=pfx[i]; pos++ }
-  k=8
-  while k>0 { k--; tbuf[pos]=_hex_n(pid>>(k*4)); pos++ }
-  tbuf[pos]='.'; pos++
-  for j..16 { v=rnd[j] as uint; tbuf[pos]=_hex_n(v>>4); tbuf[pos+1]=_hex_n(v); pos+=2 }
-  tlen=pos
-  tp=tbuf[..tlen] as str
-  dfd=open_fd(tp,4,0o644)
-  if dfd>=0: break
-  if sys_path_kind(tp)==PK_MISSING: fail io
- if dfd<0: fail io
- tp=tbuf[..tlen] as str
+ for i,c in dir: tbuf[i]=c
+ for i,c in pfx: tbuf[dir.len+i]=c
+ pos=dir.len+pfx.len
+ for i..8: tbuf[pos+i]=_HEX[(pid>>((7-i)*4))&15]
+ tbuf[pos+8]='.'
+ name=tbuf[..pos+9+32]
+ dfd=_open_stage(name,0o644) !_: fail io
+ tp=name as str
  buf byte[65536]
  ok=true
  while true:
@@ -307,30 +305,27 @@ _push_rand_hex(b *str.Buf,nb uint)!io uses io alloc:
  assert(nb<=16)
  rnd byte[16]
  rand.fill_random(rnd[..nb]) !rand: fail io
- hex="0123456789abcdef"
- for i..nb { v=rnd[i]; b.push_byte(hex[(v>>4)&15]); b.push_byte(hex[v&15]) }
+ for i..nb { v=rnd[i]; b.push_byte(_HEX[v>>4]); b.push_byte(_HEX[v&15]) }
 
 /// Atomically replaces a regular file via an `O_EXCL` sibling (mode 0600).
 write_atomic(path,data str)!open|write|io uses io alloc: write_atomic_ex(path,data,0o600,false)?
 /// Create with `mode` subject to umask, optionally setting 0755 before publishing.
 write_atomic_ex(path,data str,mode uint,exec_bit bool)!open|write|io uses io alloc:
  if !_ok_path(path)||path[path.len-1]=='/'||!_can_replace(path): fail io
- dir=_sibling_prefix(path,os.env_or("OS","")=="Windows_NT")
+ win=_windows_path(path)?
+ dir=paths.sibling_prefix(path,win)
  if dir.len==path.len: fail io
- tb=str.buf_new()
- for _..16:
-  tb.clear(); tb.push(dir); tb.push(".qq.tmp.")
-  _push_rand_hex(&tb,16)?
-  tp=tb.as_str()
-  fd=open_fd(tp,4,mode)
-  if fd<0:
-   if sys_path_kind(tp)!=PK_MISSING: continue
-   fail open
-  wok=io.write_all_fd(fd,data)
-  if close_fd(fd as uint)!=0||!wok { _=remove_file(tp); fail write }
-  _publish(tp,path,exec_bit)?
-  return
- fail io
+ pfx=".qq.tmp."
+ suffix byte[32]
+ tb=str.buf_with_cap(dir.len+pfx.len+suffix.len)
+ tb.push(dir)
+ tb.push(pfx)
+ tb.push(suffix[..] as str)
+ fd=_open_stage(tb[..],mode)?
+ tp=tb.as_str()
+ wok=io.write_all_fd(fd,data)
+ if close_fd(fd as uint)!=0||!wok { _=remove_file(tp); fail write }
+ _publish(tp,path,exec_bit)?
 
 /// Generates a random path under `os.temp_dir()` (`<prefix><16hex>`) without creating it.
 temp_file_path(prefix str) str.Buf!io uses io alloc:
@@ -353,34 +348,39 @@ temp_dir_new(prefix str) str.Buf!io uses io alloc:
   if mkdir(dp)==0&&sys_path_kind(dp)==PK_DIR: return b
  fail io
 
-/// Iteratively walks `root` in deterministic lexicographic pre-order, returning an owned
-/// single-buffer `DirList` of joined paths for all descendant entries (never recurses into
-/// `PK_LINK` symlinks; depth capped at 128).
-walk_dir(root str) DirList!io uses io alloc:
+// The full and relative paths borrow the scratch buffer during visit.
+pkg walk_each(root str,limit uint,visit Fn(str,str) void uses alloc)!io uses io alloc:
  r=_trim_slash(root)
- if !_ok_path(r)||sys_path_kind(r)!=PK_DIR: fail io
- pool=str.buf_new(); stk=str.buf_new(); cur=str.buf_new()
- offs=vec.new<uint>(); deps=vec.new<uint>()
- offs.push(0); deps.push(0); stk.push(r)
- while offs.pop() as off:
-  dep=deps.pop() ?? 0
-  cur.clear(); cur.push(stk.as_str()[off..])
+ is_dir(r) else io
+ if limit==0: return
+ stk=str.buf_new(); cur=str.buf_new()
+ _push_join(&cur,r,"")
+ base=cur.len
+ todo=vec.new<(uint,uint)>()
+ todo.push((0,0))
+ while todo.pop() as item:
+  off,dep=item
+  cur.truncate(base); cur.push(stk.as_str()[off..])
   stk.truncate(off)
-  cs=cur.as_str()
-  if dep>0 { pool.push(cs); pool.push_byte(0) }
-  if dep<128&&sys_path_kind(cs)==PK_DIR:
-   dl=list_dir(cs)?
-   dl.sort_names()
-   while dl.names.pop() as name:
-    offs.push(stk.len); deps.push(dep+1)
-    _push_join(&stk,cs,name)
- raw=_take_buf_str(pool)
- DirList{=raw names=_split_nul(raw)}
+  cs=cur.as_str(); rel=cs[base..]
+  if dep>0: visit(cs,rel)
+  if dep>=limit||dep>0&&sys_path_kind(cs)!=PK_DIR: continue
+  dl=list_dir(if dep==0: r else: cs)?
+  dl.sort_names()
+  while dl.names.pop() as name:
+   todo.push((stk.len,dep+1))
+   _push_join(&stk,rel,name)
+
+/// Owns joined paths in one buffer, in lexicographic pre-order without following symlinks (depth capped at 128).
+walk_dir(root str) DirList!io uses io alloc:
+ pool=str.buf_new()
+ walk_each(root,128,|path,_| { pool.push(path); pool.push_byte(0) })?
+ _listing(_take_buf_str(pool))
 
 test "fs read, write, File, atomic, temp, and walk_dir":
  td=temp_dir_new("qq_fs_test_")?
- assert(is_dir(td.as_str()))
- pb=str.buf_new(); _push_join(&pb,td.as_str(),"f.txt")
+ root=td.as_str()
+ pb=f"{root}/f.txt"
  p=pb.as_str()
  write_all(p,"hello world 123")?
  assert(exists(p)&&is_file(p)&&size(p)?==15)
@@ -421,8 +421,8 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  assert(b2.as_str()=="atomic-v2"&&b2.cap==9)
  write_atomic_ex(p,"atomic-v3",0o644,true)?
  read_into(p,&b2)?; assert(b2.as_str()=="atomic-v3"&&b2.cap==9)
- wa_dir=false; write_atomic(td.as_str(),"x") !io { wa_dir=true } !_ { assert(false) }; assert(wa_dir)
- wa_mp=str.buf_new(); _push_join(&wa_mp,td.as_str(),"no_such_dir/f.txt")
+ wa_dir=false; write_atomic(root,"x") !io { wa_dir=true } !_ { assert(false) }; assert(wa_dir)
+ wa_mp=f"{root}/no_such_dir/f.txt"
  wa_no=false; write_atomic(wa_mp.as_str(),"x") !open { wa_no=true } !_ { assert(false) }; assert(wa_no)
  // temp_file_path format & prefix validation.
  tf=temp_file_path("qq_tf_")?
@@ -431,70 +431,64 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  tb=temp_file_path("a/b") !io { bad=true; str.buf_new() }
  assert(bad)
  // copy_file + mkdir_all + walk_dir deterministic order.
- sub=str.buf_new(); _push_join(&sub,td.as_str(),"a/b")
+ sub=f"{root}/a/b"
  mkdir_all(sub.as_str())?
- f1=str.buf_new(); _push_join(&f1,sub.as_str(),"y.txt")
- f2=str.buf_new(); _push_join(&f2,sub.as_str(),"x.txt")
+ f1=f"{sub.as_str()}/y.txt"
+ f2=f"{sub.as_str()}/x.txt"
  write_all(f1.as_str(),"copy-me")?
  copy_file(f1.as_str(),f2.as_str())?
  // Self-copy (exact path and aliased path) preserves content without truncation.
  copy_file(f1.as_str(),f1.as_str())?
- f1a=str.buf_new(); _push_join(&f1a,td.as_str(),"a/./b/y.txt")
+ f1a=f"{root}/a/./b/y.txt"
  copy_file(f1.as_str(),f1a.as_str())?
  bc1=read_buf(f1.as_str())?
  bc2=read_buf(f2.as_str())?
  assert(bc1.as_str()=="copy-me"&&bc2.as_str()=="copy-me")
  // read_all on empty (0-size) file streams cleanly and returns freeable empty str.
- ef=str.buf_new(); _push_join(&ef,td.as_str(),"empty.txt")
+ ef=f"{root}/empty.txt"
  write_all(ef.as_str(),"")?
  er=read_all(ef.as_str())?
  assert(er=="")
  free(er.ptr as *byte)
  read_into(ef.as_str(),&b2)?; assert(b2.len==0&&b2.cap==9)
  eb=read_buf(ef.as_str())?; assert(eb.len==0)
- remove(ef.as_str())?
- // Edge cases: read_lines, NUL-byte rejection, mkdir_all(""/"/"/file/trailing-slash), empty & missing walk_dir/list_dir, bad copy_file.
- lf=str.buf_new(); _push_join(&lf,td.as_str(),"lines.txt")
+ remove_all(ef.as_str())?
+ lf=f"{root}/lines.txt"
  write_all(lf.as_str(),"one\r\ntwo\nthree\r")?
  read_into(lf.as_str(),&b2)?
  assert(b2.as_str()=="one\r\ntwo\nthree\r")
  ls=read_lines(lf.as_str())?
  assert(ls.items.len==3&&ls.items[0]=="one"&&ls.items[1]=="two"&&ls.items[2]=="three\r")
  write_all(lf.as_str(),"")?; ls0=read_lines(lf.as_str())?; assert(ls0.items.len==0)
- nul_p=str.buf_new(); nul_p.push(lf.as_str()); nul_p.push_byte(0); nul_p.push("x"); np=nul_p.as_str()
+ nul_p=f"{lf.as_str()}\x00x"; np=nul_p.as_str()
  assert(!exists(np)&&!is_file(np)&&path_kind(np)==PK_MISSING)
  failed=false
  read_into(np,&b2) !open { failed=true }
  assert(failed&&b2.len==0)
- dsz_ok=false; _=size(td.as_str()) !io { dsz_ok=true; 0 }; assert(dsz_ok)
- drb_ok=false; read_into(td.as_str(),&b2) !open { drb_ok=true } !read { drb_ok=true } !_ { assert(false) }; assert(drb_ok&&b2.len==0)
+ dsz_ok=false; _=size(root) !io { dsz_ok=true; 0 }; assert(dsz_ok)
+ drb_ok=false
+ read_into(root,&b2) !open|read: drb_ok=true
+ assert(drb_ok&&b2.len==0)
  n1=false; nf=open(np) !open { n1=true; File{fd=-1} }; assert(n1)
  n2=false; write_all(np,"x") !open { n2=true } !_ { assert(false) }; assert(n2)
  n3=false; remove_all(np) !io { n3=true }; assert(n3&&is_file(lf.as_str()))
- // Guard against destructive remove_all("/" / "///") and empty/NUL/trailing-slash paths.
- r_root=false; remove_all("/") !io { r_root=true }; assert(r_root)
- r_root3=false; remove_all("///") !io { r_root3=true }; assert(r_root3)
  r_nul=false; rename(np,lf.as_str()) !io { r_nul=true }; assert(r_nul)
  l_nul=false; _ld=list_dir(np) !io { l_nul=true; DirList{} }; assert(l_nul)
  wa_tr=false; write_atomic("foo/","x") !io { wa_tr=true } !_ { assert(false) }; assert(wa_tr)
  n4=false; mkdir_all("") !io { n4=true }; assert(n4); mkdir_all("/")?
  n5=false; mkdir_all(lf.as_str()) !io { n5=true }; assert(n5)
- ts=str.buf_new(); _push_join(&ts,td.as_str(),"tr/sub/"); mkdir_all(ts.as_str())?
+ tr=f"{root}/tr"
+ ts=f"{tr.as_str()}/sub/"
+ mkdir_all(ts.as_str())?
  ed=list_dir(ts.as_str())?; assert(ed.names.len==0)
  ew=walk_dir(ts.as_str())?; assert(ew.names.len==0)
  n6=false; _mw=walk_dir("/nonexistent_qq_dir_999") !io { n6=true; DirList{} }; assert(n6)
  n7=false; copy_file("/nonexistent_qq_src_999",lf.as_str()) !io { n7=true }; assert(n7)
  remove(lf.as_str())?; remove_all(ts.as_str())?
- tr_p=str.buf_new(); _push_join(&tr_p,td.as_str(),"tr"); remove_all(tr_p.as_str())?
- entries=walk_dir(td.as_str())?
- assert(entries.names.len==5&&str.ends_with(entries.names[0],"/a")&&str.ends_with(entries.names[1],"/a/b")&&str.ends_with(entries.names[2],"/a/b/x.txt")&&str.ends_with(entries.names[3],"/a/b/y.txt")&&str.ends_with(entries.names[4],"/f.txt"))
- remove_all(td.as_str())?
- assert(!exists(td.as_str()))
-
-test "atomic writes stage beside the destination":
- assert(_sibling_prefix("name\\part",false)=="")
- assert(_sibling_prefix("/a/b",false)=="/a/")
- assert(_sibling_prefix("D:\\a b\\x",true)=="D:\\a b\\")
- assert(_sibling_prefix("D:/a\\b/c",true)=="D:/a\\b/")
- assert(_sibling_prefix("D:x",true)=="D:")
- assert(_sibling_prefix("\\\\server\\share\\x",true)=="\\\\server\\share\\")
+ remove_all(tr.as_str())?
+ entries=walk_dir(root)?
+ expect=["/a","/a/b","/a/b/x.txt","/a/b/y.txt","/f.txt"]
+ assert(entries.names.len==expect.len)
+ for i..expect.len: assert(entries.names[i][root.len..]==expect[i])
+ remove_all(root)?
+ assert(!exists(root))

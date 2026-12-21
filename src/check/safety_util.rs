@@ -54,6 +54,7 @@ pub(super) fn has_nonnull_default(types: &TypeArena, m: ModMeta<'_>, ty: TyId, s
         Ty::Ptr { .. } | Ty::Iface(_) | Ty::FnPtr { .. } | Ty::Closure { .. } => true,
         Ty::Array { inner, len } => len > 0 && has_nonnull_default(types, m, inner, seen),
         Ty::Struct(sid) => {
+            if types.owned_invoke(sid).is_some() { return true; }
             if vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std).is_some() { return false; }
             types.structs[sid.0 as usize].fields.iter().any(|f| has_nonnull_default(types, m, f.ty, seen))
         }

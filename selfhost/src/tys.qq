@@ -29,7 +29,13 @@ const _SCALAR_AL byte[15] = [1, 1, 1, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 8, 8]
 
 struct Ty: kind, a, b, c uint, flag bool
 struct SField: name str, ty, off uint
-struct SInfo: module, orig_mod, orig_s, orig_n, decl_idx, sub_s, f_s, f_n, size, align uint, name, orig_name str, is_mono, is_packed bool, fmask half, fbase word
+struct SInfo:
+ module, orig_mod, orig_s, orig_n, decl_idx, sub_s, f_s, f_n, size, align uint
+ name, orig_name str
+ is_mono, is_packed bool
+ fmask half
+ fbase word
+ invoke_plus_one uint
 struct VField: name str, ty, off uint
 struct VInfo: name str, f_s, f_n uint
 struct EInfo: module, orig_mod, orig_s, orig_n, decl_idx, sub_s, v_s, v_n, size, align uint, name, orig_name str, is_mono, is_tagged bool
@@ -67,6 +73,7 @@ struct Sema:
  enums Vec<EInfo>; evars Vec<VInfo>; vfields Vec<VField>
  ifaces Vec<IfaceInfo>; imethods Vec<ImInfo>; iimpls Vec<IfaceImpl>; iimpl_map map.U64Map
  fns Vec<FnInfo>; fparams Vec<FnParam>; substs Vec<Subst>; caps Vec<CapItem>
+ moved owned.Registry
  origins Vec<closure.Origin>; closure_tails Vec<closure.Arm>; fn_sources, fn_targets map.U64Map
  globals Vec<GlobInfo>; externs Vec<ExtInfo>; consts Vec<ConstInfo>
  const_arrs Vec<ConstArrInfo>; const_bytes Vec<byte>; const_arr_map map.StrMap
@@ -159,6 +166,12 @@ Sema.mk_closure(ps, pn, rt, ef uint) uint uses alloc mem:
 Sema.arg_slot(order, n, i uint) uint:
  if order == 0 || i >= n: i else: tids[order + n + i]
 
+// Return the argument expression for this parameter, including named calls.
+pkg Sema.call_arg(eid,i uint) uint:
+ info=einfo[eid]
+ ai=if info.ord_s!=0 && i<info.ord_n: tids[info.ord_s+i] else: i
+ ctx.cargs[ctx.exprs[eid].d+ai].val
+
 // Unpack stores local IDs, any masks past the first 64 slots, then types only for widening.
 Sema.unpack_new(si StmtInfo, i uint) bool:
  mask = if i < 64: si.var2_id else: tids[si.var_id + si.extra + (i >> 6) - 1]
@@ -206,6 +219,12 @@ Sema.sync_ty_lo():
  for i in ty_lo_i..ifaces.len { nm = ifaces[i].name; if nm.len > 0 && 'a' <= nm[0] <= 'z' { ty_lo_mask |= 1 << ((nm[0] - 'a') as uint); ty_lo_bloom |= 1 << (((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63) } }
  ty_lo_s = structs.len; ty_lo_e = enums.len; ty_lo_i = ifaces.len
 
+pkg Sema.add_typed_expr(ex Expr, info ExprInfo) uint uses alloc:
+ id=ctx.exprs.len
+ ctx.exprs.push(ex)
+ einfo.push(info)
+ id
+
 Sema.sync_tables() uses alloc:
  if einfo.len < ctx.exprs.len: einfo.grow_fill(ctx.exprs.len, ExprInfo{ty=T_VOID iface_impl=NO})
  if sinfo.len < ctx.stmts.len: sinfo.grow_fill(ctx.stmts.len, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
@@ -231,6 +250,11 @@ Sema.unwrap_opts(id uint) uint { c = id; while tys[c].kind == K_OPT { c = tys[c]
 Sema.elem_ty(id uint) uint { t = &tys[id]; if t.kind == K_STR || t.kind == K_BYTES: T_U8 elif t.kind in K_SLICE, K_ARRAY, K_PTR: t.a else: NO }
 
 Sema.struct_of(id uint) uint { t = &tys[id]; if t.kind == K_STRUCT: t.a elif t.kind == K_PTR && tys[t.a].kind == K_STRUCT: tys[t.a].a else: NO }
+
+// Capture records have a physical layout, but no source-visible fields.
+Sema.source_record(id uint) uint:
+ sid = struct_of(id)
+ if sid != NO && structs[sid].invoke_plus_one == 0: sid else: NO
 
 Sema.enum_of(id uint) uint { t = &tys[id]; if t.kind == K_ENUM: t.a elif t.kind == K_PTR && tys[t.a].kind == K_ENUM: tys[t.a].a else: NO }
 

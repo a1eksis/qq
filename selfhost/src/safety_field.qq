@@ -17,7 +17,7 @@ slot(sc *SCtx, st *State, id uint, rows bool=false) (uint,uint):
  if id==NO || id>=sm.einfo.len: return (NO,0)
  ei=sm.einfo[id]
  if ei.ty==NO: return (NO,0)
- if (sm.tys[ei.ty].kind in K_INT,K_BOOL,K_FLOAT) && safety_cursor.self_field(sm,id):
+ if safety_cursor.number(sm,id) && safety_cursor.self_field(sm,id):
   v=direct_param(sc,st,sc.self_vid)
   if v!=NO: return (v,ei.r2+1)
  if ei.rk!=RK_FIELD: return (NO,0)
@@ -28,7 +28,7 @@ slot(sc *SCtx, st *State, id uint, rows bool=false) (uint,uint):
   field=base.r2+1; cur=sm.ctx.exprs[cur].a; base=sm.einfo[cur]
  if base.rk!=RK_LOCAL || base.r1>=st.flags.len || (st.flags[base.r1]&FL_EDGED)!=0 || base.ty==NO: return (NO,0)
  if nested && (st.param_views!=0 || retained_param(st,base.r1)): return (NO,0)
- if !nested && ei.r3!=0 && (sm.tys[ei.ty].kind in K_INT,K_BOOL,K_FLOAT): return (base.r1,field)
+ if !nested && ei.r3!=0 && safety_cursor.number(sm,id): return (base.r1,field)
  if !scalar_storage(sm,ei.ty,rows): return (NO,0)
  top=base.ty
  if sm.is_ptr(top):
@@ -222,7 +222,12 @@ pkg flat_record(sm *Sema,elem uint,strings bool=true) bool:
  si=sm.structs[sm.tys[elem].a]
  for i..si.f_n:
   ft=sm.sfields[si.f_s+i].ty
-  if ft==NO || !((sm.tys[ft].kind in K_INT,K_BOOL,K_FLOAT) || (strings && ft==T_STR)): return false
+  if ft==NO: return false
+  t=sm.tys[ft]
+  if t.kind in K_INT,K_BOOL,K_FLOAT: continue
+  if strings && ft==T_STR: continue
+  if !strings && t.kind==K_ENUM && !sm.enums[t.a].is_tagged: continue
+  return false
  true
 
 // Follow inline fields and array indices to their enclosing slice element.
@@ -335,7 +340,10 @@ _isolated(sm *Sema,ty uint,budget *uint,rows,arrays bool) bool:
  if arrays && t.kind==K_ARRAY: return _numeric_element(sm,t.a,rows)
  if t.kind!=K_STRUCT: return t.kind in K_INT,K_BOOL,K_FLOAT
  if sm.vec_buf_elem(ty)!=NO: return scalar_storage(sm,ty,rows)
- si=sm.structs[t.a]
+ isolated_fields(sm,t.a,budget,rows,arrays)
+
+pkg isolated_fields(sm *Sema,sid uint,budget *uint,rows,arrays bool) bool:
+ si=sm.structs[sid]
  for i..si.f_n:
   if !_isolated(sm,sm.sfields[si.f_s+i].ty,budget,rows,arrays): return false
  true

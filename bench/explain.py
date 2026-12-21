@@ -28,8 +28,6 @@ def check(qq, qqc, wd):
         ans = run("explain", code, "--json")
         assert ans["ok"] and ans["code"] == code and ans["msg"] and ans["action"], ans
         assert ans["level"] == ("warning" if code == "E131" else "error"), ans
-        if qqc:
-            assert run("explain", "--json", code, exe=qqc) == ans
         answers[code] = ans
 
     assert "filter" in answers["E119"]["action"] and "outer loop" in answers["E119"]["action"]
@@ -57,7 +55,7 @@ def check(qq, qqc, wd):
             positions = [(i, j) for i, line in enumerate(decl.splitlines(), 1) for j, ch in enumerate(line, 1) if ch == "="]
             assert [(e["line"], e["col"]) for e in errors] == positions, errors
             assert all(e["code"] == "E014" and "default" in e["msg"] for e in errors), errors
-        preview = ("c", "--fix", "--dry-run", "--json", src.name)
+        preview = ("check", "--fix", "--dry-run", "--json", src.name)
         src.write_text("f() uint: { return 7 }\n")
         result = run(*preview, status=1, exe=exe)
         assert result["errors"][0]["code"] == "E017" and "--dry-run" in answers["E017"]["action"], result

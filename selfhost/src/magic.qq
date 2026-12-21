@@ -1,68 +1,30 @@
-/// Granlund-Montgomery constant-divisor reciprocal multiplication (Hacker's Delight Ch. 10).
-/// Pure 64-bit overflow-free recurrence (no u128). Replaces slow `udiv`/`sdiv` with `umulh`/`smulh`.
+/// Constant division by a 64-bit integer, shared by the direct backends.
 
-struct MagicU:
- ok, add bool
- magic, shift uint
+// add restores the numerator after a signed high multiply or supplies the unsigned 65th bit.
+pkg struct Multiplier:
+ ok, add, pre bool
+ factor, shift uint
 
-struct MagicI:
- ok bool
- magic int
- shift uint
+// Callers handle powers of two and negate the quotient for negative divisors.
+pkg reciprocal(raw uint,signed bool=false) Multiplier uses div:
+ d=if signed && (raw as int)<0: 0-raw else: raw
+ if d<=1 || (d & (d-1))==0: return Multiplier{}
 
-/// Unsigned 64-bit magic multiplier for `d >= 2` (returns `ok=false` for 0, 1, or powers of two).
-magic_u64(d uint) MagicU uses div:
- if d <= 1 || (d & (d - 1)) == 0: return MagicU{}
- two63 = 1 << 63
- nc = 0xffff_ffff_ffff_ffff - ((0 - d) % d)
- q1 = two63 / nc
- r1 = two63 - q1 * nc
- q2 = (two63 - 1) / d
- r2 = (two63 - 1) - q2 * d
- p = 63
- add = false
- while true:
-  p++
-  if r1 >= nc - r1 { q1 = q1 * 2 + 1; r1 = r1 * 2 - nc } else { q1 = q1 * 2; r1 = r1 * 2 }
-  if r2 + 1 >= d - r2:
-   if q2 >= two63 - 1: add = true
-   q2 = q2 * 2 + 1
-   r2 = r2 * 2 + 1 - d
-  else:
-   if q2 >= two63: add = true
-   q2 = q2 * 2
-   r2 = r2 * 2 + 1
-  delta = d - 1 - r2
-  if p >= 64 && !(p < 128 && (q1 < delta || (q1 == delta && r1 == 0))):
-   sh = if add: p - 65 else: p - 64
-   return MagicU{ok=true add=add magic=q2 + 1 shift=sh}
- MagicU{}
-
-/// Signed 64-bit magic multiplier for `|d| >= 2` (non-power-of-two, excluding `i64::MIN`).
-magic_i64(d int) MagicI uses div:
- if d == 0 || d == 1 || d == -1: return MagicI{}
- two63 = 1 << 63
- du = d as uint
- if du == two63: return MagicI{}
- ad = if d < 0: 0 - du else: du
- if (ad & (ad - 1)) == 0: return MagicI{}
- t = two63 + (du >> 63)
- anc = t - 1 - (t % ad)
- q1 = two63 / anc
- r1 = two63 - q1 * anc
- q2 = two63 / ad
- r2 = two63 - q2 * ad
- p = 63
- while true:
-  p++
-  q1 *= 2; r1 *= 2
-  if r1 >= anc { q1++; r1 -= anc }
-  q2 *= 2; r2 *= 2
-  if r2 >= ad { q2++; r2 -= ad }
-  delta = ad - r2
-  if !(p < 127 && (q1 < delta || (q1 == delta && r1 == 0))):
-   if p >= 127: return MagicI{}
-   m = (q2 + 1) as int
-   if d < 0: m = 0 - m
-   return MagicI{ok=true magic=m shift=p - 64}
- MagicI{}
+ // q*d+r = 2^(64+shift). Non-powers of two always leave a remainder.
+ q=0xffff_ffff_ffff_ffff/d
+ r=0-q*d
+ shift=0
+ // Granlund-Montgomery stopping rule. The largest numerator one short
+ // of a multiple must accumulate less than one unit of rounding error.
+ limit=if signed: (q>>1)*d-1 else: ~r
+ while umulh(limit,d-r)>=(1<<shift):
+  if q>>63!=0:
+   // Only unsigned inputs reach this point. Here 2*r < d, so the
+   // next rounded multiplier is 2*q+1 with its high bit implicit.
+   if (d&1)==0: return Multiplier{ok=true pre=true factor=q+1 shift=shift-1}
+   return Multiplier{ok=true add=true factor=q*2+1 =shift}
+  q*=2
+  if r>=d-r { q++; r-=d-r } else: r+=r
+  shift++
+ m=q+1
+ Multiplier{ok=true add=signed && (m as int)<0 factor=m =shift}

@@ -31,7 +31,7 @@ try_reassoc_add(g *AGen, pr, rhs, tt uint) bool uses alloc mem:
  if !a64_opt4.try_fuse_shift(&g.a, BO_ADD, sr, pr, p1): g.a.add(sr, pr, 0)
  p2 = g.a.pos(); a64_expr.emit_val(g, ab.b, 0)
  if !a64_opt4.try_fuse_shift(&g.a, BO_ADD, sr, sr, p2): g.a.add(sr, sr, 0)
- if a64_opt4.try_add_rem_const(g, pr, sr, ab.c, tt, true) { g.esp--; return true }
+ if a64_div.try_add_rem_const(g, pr, sr, ab.c, tt) { g.esp--; return true }
  p3 = g.a.pos(); a64_expr.emit_val(g, ab.c, 0); g.esp--
  if !a64_opt4.try_fuse_shift(&g.a, BO_ADD, pr, sr, p3): g.a.add(pr, sr, 0)
  true
@@ -113,15 +113,16 @@ try_unroll4(g *AGen, st Stmt, ilid, ir, eimm, er, eslot uint) uses alloc mem:
  g.a.rrr(op, ar, ar, 11); g.a.rrr(op, 12, 12, 13); g.a.rrr(op, ar, ar, 12); g.a.patch_cc_here(j_s1, CC_HS); g.a.patch_cc_here(j_s2, CC_LO)
 
 emit_memmove_small(g *AGen, dst, src, n uint) uses alloc:
- if n == 0: return
- g.a.mov_reg(14, dst); g.a.mov_reg(15, src)
- if n == 1 { g.a.ldr_uoff(16, 15, 1, 0); g.a.str_uoff(16, 14, 1, 0) } elif n == 2 { g.a.ldr_uoff(16, 15, 2, 0); g.a.str_uoff(16, 14, 2, 0) }
- elif n == 3 { g.a.ldr_uoff(16, 15, 2, 0); g.a.ldr_uoff(17, 15, 1, 2); g.a.str_uoff(16, 14, 2, 0); g.a.str_uoff(17, 14, 1, 2) }
- elif n == 4 { g.a.ldr_uoff(16, 15, 4, 0); g.a.str_uoff(16, 14, 4, 0) } elif n < 8 { g.a.ldr_uoff(16, 15, 4, 0); g.a.ldur_w(17, 15, 4, (n - 4) as int); g.a.str_uoff(16, 14, 4, 0); g.a.stur_w(17, 14, 4, (n - 4) as int) }
- elif n == 8 { g.a.ldr_uoff(16, 15, 8, 0); g.a.str_uoff(16, 14, 8, 0) } elif n < 16 { g.a.ldr_uoff(16, 15, 8, 0); g.a.ldur(17, 15, (n - 8) as int); g.a.str_uoff(16, 14, 8, 0); g.a.stur(17, 14, (n - 8) as int) }
- elif n == 16 { g.a.ldp_off(16, 17, 15, 0); g.a.stp_off(16, 17, 14, 0) } elif n == 24 { g.a.ldp_off(16, 17, 15, 0); g.a.ldr_uoff(0, 15, 8, 16); g.a.stp_off(16, 17, 14, 0); g.a.str_uoff(0, 14, 8, 16) }
- elif n == 32 { g.a.ldp_off(16, 17, 15, 0); g.a.ldp_off(0, 1, 15, 16); g.a.stp_off(16, 17, 14, 0); g.a.stp_off(0, 1, 14, 16) }
- else { g.a.ldp_off(16, 17, 15, 0); g.a.ldur(0, 15, (n - 16) as int); g.a.ldur(1, 15, (n - 8) as int); g.a.stp_off(16, 17, 14, 0); g.a.stur(0, 14, (n - 16) as int); g.a.stur(1, 14, (n - 8) as int) }
+ if n == 0 { return }; d = dst; s = src
+ if n <= 16 { if d == 16 || d == 17 { if s == 14 { g.a.mov_reg(15, s); s = 15 }; g.a.mov_reg(14, d); d = 14 }; if s == 16 || s == 17 { if d == 15 { g.a.mov_reg(14, d); d = 14 }; g.a.mov_reg(15, s); s = 15 } }
+ else { if d == 0 || d == 1 || d == 16 || d == 17 { if s == 14 { g.a.mov_reg(15, s); s = 15 }; g.a.mov_reg(14, d); d = 14 }; if s == 0 || s == 1 || s == 16 || s == 17 { if d == 15 { g.a.mov_reg(14, d); d = 14 }; g.a.mov_reg(15, s); s = 15 } }
+ if n == 1 { g.a.ldr_uoff(16, s, 1, 0); g.a.str_uoff(16, d, 1, 0) } elif n == 2 { g.a.ldr_uoff(16, s, 2, 0); g.a.str_uoff(16, d, 2, 0) }
+ elif n == 3 { g.a.ldr_uoff(16, s, 2, 0); g.a.ldr_uoff(17, s, 1, 2); g.a.str_uoff(16, d, 2, 0); g.a.str_uoff(17, d, 1, 2) }
+ elif n == 4 { g.a.ldr_uoff(16, s, 4, 0); g.a.str_uoff(16, d, 4, 0) } elif n < 8 { g.a.ldr_uoff(16, s, 4, 0); g.a.ldur_w(17, s, 4, (n - 4) as int); g.a.str_uoff(16, d, 4, 0); g.a.stur_w(17, d, 4, (n - 4) as int) }
+ elif n == 8 { g.a.ldr_uoff(16, s, 8, 0); g.a.str_uoff(16, d, 8, 0) } elif n < 16 { g.a.ldr_uoff(16, s, 8, 0); g.a.ldur(17, s, (n - 8) as int); g.a.str_uoff(16, d, 8, 0); g.a.stur(17, d, (n - 8) as int) }
+ elif n == 16 { g.a.ldp_off(16, 17, s, 0); g.a.stp_off(16, 17, d, 0) } elif n == 24 { g.a.ldp_off(16, 17, s, 0); g.a.ldr_uoff(0, s, 8, 16); g.a.stp_off(16, 17, d, 0); g.a.str_uoff(0, d, 8, 16) }
+ elif n == 32 { g.a.ldp_off(16, 17, s, 0); g.a.ldp_off(0, 1, s, 16); g.a.stp_off(16, 17, d, 0); g.a.stp_off(0, 1, d, 16) }
+ else { g.a.ldp_off(16, 17, s, 0); g.a.ldur(0, s, (n - 16) as int); g.a.ldur(1, s, (n - 8) as int); g.a.stp_off(16, 17, d, 0); g.a.stur(0, d, (n - 16) as int); g.a.stur(1, d, (n - 8) as int) }
 
 _try_br_chained(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
  sm = g.sm; if ex.b <= ex.d: return false
@@ -170,7 +171,7 @@ _load_in_str(g *AGen, eid, rptr, rlen uint, tmp *uint) uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
  if ex.kind == EK_STR { ro = intern_ro(g, ex.s); a64_rt.emit_ro_addr(&g.a, rptr, ro); if ex.s.len == 0: g.a.movz(rlen, 0, 0) else: g.a.mov_imm64(rlen, ex.s.len); return }
  if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL:
-  lid = ei.r1; if is_sp_param(g, lid) { ld_loc(g, rptr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, rlen, g.sp_len[lid], tys.T_U64); return }
+  lid = ei.r1; if is_sp_param(g, lid) { ld_loc(g, rptr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, rlen, g.sp_len[lid], tys.T_U64); return } elif is_ptr_param(g, lid) { ld_loc(g, rptr, g.sp_ptr[lid], tys.T_U64); g.a.ldp_off(rptr, rlen, rptr, 0); return }
   off = g.loc_off[lid]; if off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(rptr, rlen, FP, off as int); return }
   fp_addr(g, 14, off); g.a.ldp_off(rptr, rlen, 14, 0); return
  if *tmp == 0 { *tmp = alloc_tmp(g, 16, 8) }; a64_expr.emit_val(g, eid, *tmp)
@@ -179,13 +180,13 @@ _load_in_str(g *AGen, eid, rptr, rlen uint, tmp *uint) uses alloc mem:
 try_br_in(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
  sm = g.sm; vt = bk_util.cmp_ty(sm.einfo[ex.a].ty); if ex.c == 0: return false
  if sm.is_str_like(vt):
-  ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]; sp_lid = if ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL && is_sp_param(g, aei.r1): aei.r1 else: NO; vs = 0
-  if sp_lid == NO { if ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL: vs = g.loc_off[aei.r1] else { vs = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, ex.a, vs) } }
+  ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]; is_loc = ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL; sp_lid = if is_loc && (is_sp_param(g, aei.r1) || is_ptr_param(g, aei.r1)): aei.r1 else: NO; vs = 0
+  if sp_lid == NO { if is_loc: vs = g.loc_off[aei.r1] else { vs = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, ex.a, vs) } }
   all_sh = true; for i..ex.c { ie = sm.ctx.exprs[sm.ctx.ids[ex.b + i]]; if ie.kind != EK_STR || ie.s.len > 8 { all_sh = false; break } }
   hb = g.brs.len
   if all_sh:
    pr = 14; lr = 15
-   if sp_lid != NO { p0 = g.loc_reg[g.sp_ptr[sp_lid]]; l0 = g.loc_reg[g.sp_len[sp_lid]]; if p0 != 0: pr = p0 else: ld64_fp(g, 14, g.loc_off[g.sp_ptr[sp_lid]]); if l0 != 0: lr = l0 else: ld64_fp(g, 15, g.loc_off[g.sp_len[sp_lid]]) }
+   if sp_lid != NO { if is_ptr_param(g, sp_lid) { ld_loc(g, 14, g.sp_ptr[sp_lid], tys.T_U64); g.a.ldp_off(14, 15, 14, 0) } else { p0 = g.loc_reg[g.sp_ptr[sp_lid]]; l0 = g.loc_reg[g.sp_len[sp_lid]]; if p0 != 0: pr = p0 else: ld64_fp(g, 14, g.loc_off[g.sp_ptr[sp_lid]]); if l0 != 0: lr = l0 else: ld64_fp(g, 15, g.loc_off[g.sp_len[sp_lid]]) } }
    elif vs <= 504 && (vs & 7) == 0 { g.used_fp = true; g.a.ldp_off(14, 15, FP, vs as int) } else { fp_addr(g, 14, vs); g.a.ldp_off(14, 15, 14, 0) }
    mid = hb
    for i..ex.c { last = i + 1 == ex.c; if !on_true && last: mid = g.brs.len; a64_opt5.emit_short_str_cmp(g, pr, lr, sm.ctx.exprs[sm.ctx.ids[ex.b + i]].s, on_true || !last) }
@@ -194,11 +195,11 @@ try_br_in(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
   rs = 0
   for i..ex.c:
    it = sm.ctx.ids[ex.b + i]; last = i + 1 == ex.c; _load_in_str(g, it, 2, 3, &rs)
-   if sp_lid != NO { ld_loc(g, 0, g.sp_ptr[sp_lid], tys.T_U64); ld_loc(g, 1, g.sp_len[sp_lid], tys.T_U64) } elif vs <= 504 && (vs & 7) == 0 { g.used_fp = true; g.a.ldp_off(0, 1, FP, vs as int) } else { fp_addr(g, 14, vs); g.a.ldp_off(0, 1, 14, 0) }
+   if sp_lid != NO { if is_ptr_param(g, sp_lid) { ld_loc(g, 0, g.sp_ptr[sp_lid], tys.T_U64); g.a.ldp_off(0, 1, 0, 0) } else { ld_loc(g, 0, g.sp_ptr[sp_lid], tys.T_U64); ld_loc(g, 1, g.sp_len[sp_lid], tys.T_U64) } } elif vs <= 504 && (vs & 7) == 0 { g.used_fp = true; g.a.ldp_off(0, 1, FP, vs as int) } else { fp_addr(g, 14, vs); g.a.ldp_off(0, 1, 14, 0) }
    call_rt(g, a64_rt.RT_STR_EQ); g.brs.push((g.a.reserve() << 10) | ((if !on_true && last: 16 else: 17) << 5))
   if !on_true && ex.c > 1 { mid = g.brs.len - 1; here = g.a.words.len; for k in hb..mid: a64_opt.patch_br_word(&g.a, g.brs[k], here); g.brs[hb] = g.brs[mid]; g.brs.len = hb + 1 }
   return true
- if !is_scalar(sm, vt): return false
+ if !is_scalar(sm, vt) { return false }; if ex.c == 2 && a64_opt13.try_br_in_ccmp(g, ex, on_true): return true
  if ex.c >= 3 && (sm.tys[vt].kind == tys.K_INT || sm.tys[vt].kind == tys.K_ENUM):
   ok_m = true; mn = 1025; mx = 0
   for i..ex.c { it = sm.ctx.ids[ex.b + i]; ik = sm.tys[sm.einfo[it].ty].kind; cv = a64_reg.small_imm(sm, it); if (ik != tys.K_INT && ik != tys.K_ENUM) || cv > 1024 || cv != a64_chk.norm_const(cv, sm.tys[vt]) { ok_m = false; break }; if cv < mn: mn = cv; if cv > mx: mx = cv }

@@ -81,17 +81,12 @@ struct AuditSummary:
  latency, page_size MetricStats
  error_count, warn_count, info_count, dns_queries_checked, dns_valid_responses uint
 
-_buf(s str) str.Buf uses alloc:
- b = str.buf_with_cap(s.len)
- if s.len > 0: b.push(s)
- b
-
 /// Constructs an owned `PageInput` from path, raw HTML markup, and latency in milliseconds.
 page_input(path, markup str, latency_ms uint) PageInput uses alloc:
- PageInput{path=_buf(path) html=_buf(markup) =latency_ms}
+ PageInput{path=str.buf_from(path) html=str.buf_from(markup) =latency_ms}
 
 _push_finding(out *vec.Vec<AuditFinding>, sev Severity, cat Category, target, code, detail str) uses alloc:
- out.push(AuditFinding{severity=sev category=cat target=_buf(target) code=_buf(code) detail=_buf(detail)})
+ out.push(AuditFinding{severity=sev category=cat target=str.buf_from(target) code=str.buf_from(code) detail=str.buf_from(detail)})
 
 _norm_path(raw str) str:
  p = if raw.len == 0: "/" else: raw
@@ -114,7 +109,7 @@ _read_str_seq(doc const *yaml.Doc, path str, out *vec.Vec<str.Buf>)!bad_policy u
   cid = doc.at(nid, i) else fail bad_policy
   s = doc.as_str(cid) else fail bad_policy
   if s.len == 0: fail bad_policy
-  out.push(_buf(s))
+  out.push(str.buf_from(s))
 
 /// Parses a YAML 1.2 audit policy document via `std/yaml`.
 parse_policy(yaml_src str) Policy!bad_policy uses alloc:
@@ -133,7 +128,7 @@ parse_policy(yaml_src str) Policy!bad_policy uses alloc:
  required_dns = vec.new<str.Buf>(); required_paths = vec.new<str.Buf>()
  _read_str_seq(&doc, "dns.required_types", &required_dns)?
  _read_str_seq(&doc, "sitemap.required_paths", &required_paths)?
- Policy{domain=_buf(domain) =max_latency_ms max_page_bytes min_ttl max_ttl require_title require_meta_desc require_img_alt required_dns required_paths}
+ Policy{domain=str.buf_from(domain) =max_latency_ms max_page_bytes min_ttl max_ttl require_title require_meta_desc require_img_alt required_dns required_paths}
 
 _parse_priority_x10(raw str) uint:
  s = str.trim(raw)
@@ -172,7 +167,7 @@ parse_sitemap(xml_src str) vec.Vec<SitemapEntry>!bad_sitemap uses alloc:
     raw_loc = str.trim(loc_buf.as_str())
     if raw_loc.len == 0: fail bad_sitemap
     parsed = url.parse(raw_loc) !badurl: fail bad_sitemap
-    entries.push(SitemapEntry{loc=_buf(raw_loc) path=_buf(_norm_path(parsed.path)) priority_x10=_parse_priority_x10(prio_buf.as_str())})
+    entries.push(SitemapEntry{loc=str.buf_from(raw_loc) path=str.buf_from(_norm_path(parsed.path)) priority_x10=_parse_priority_x10(prio_buf.as_str())})
    elif tok.name == "urlset": in_urlset = false
  if !saw_urlset: fail bad_sitemap
  entries
@@ -204,7 +199,7 @@ _extract_title(src str) str.Buf uses alloc:
   if n - i >= 6 && str.eq_ignore_ascii(src[i..i + 5], "title") && (src[i + 5] == '>' || str.is_space(src[i + 5])):
    gt = str.index_of_byte(src[i + 5..], '>') else break
    pos = i + 5 + gt + 1
-   return _buf(html.trim(html.decode(page.raw(&pos, "title"), &scratch)))
+   return str.buf_from(html.trim(html.decode(page.raw(&pos, "title"), &scratch)))
  str.buf_new()
 
 _strip_query_frag(href str) str:
@@ -285,7 +280,7 @@ _audit_html_page(policy const *Policy, inp const *PageInput, sitemap const *vec.
  if !in_sitemap:
   _push_finding(findings, Severity.info, Category.sitemap, path, "unlisted_page", "audited page is not listed in XML sitemap")
  PageAudit{
-  path=_buf(path) =title has_meta_desc in_sitemap status_ok=(errs == 0)
+  path=str.buf_from(path) =title has_meta_desc in_sitemap status_ok=(errs == 0)
   bytes_len=src.len latency_ms=inp.latency_ms
   =link_count broken_links form_inputs missing_alts heading_count
  }
@@ -319,7 +314,7 @@ encode_compressed_zone_response(id uint, domain str, cname_ttl, mx_ttl, txt_ttl 
  w.u16_be(t1.len + t2.len + 2)
  w.u8(t1.len as byte); w.str(t1)
  w.u8(t2.len as byte); w.str(t2.as_str())
- _buf(w.as_str())
+ str.buf_from(w.as_str())
 
 _format_rdata(pkt str, r const *dns.Record) str.Buf!bad_dns uses alloc:
  if r.rtype == dns.TYPE_A: return dns.format_ipv4(r.rdata_bytes())?
@@ -373,7 +368,7 @@ audit_dns_packets(policy const *Policy, packets const []str, out_records *vec.Ve
     d = f"TTL {r.ttl}s outside policy range {policy.min_ttl}..{policy.max_ttl}s"
     _push_finding(findings, Severity.warn, Category.dns, tgt.as_str(), "ttl_out_of_bounds", d.as_str())
    _ = seen_types.add(tname)
-   out_records.push(DnsRecordAudit{name=_buf(r.name_str()) value=val rtype=r.rtype ttl=r.ttl =ttl_ok})
+   out_records.push(DnsRecordAudit{name=str.buf_from(r.name_str()) value=val rtype=r.rtype ttl=r.ttl =ttl_ok})
  req_dns const []str.Buf = policy.required_dns[..]
  for i..req_dns.len:
   req_t = req_dns[i].as_str()

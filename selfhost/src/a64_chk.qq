@@ -21,11 +21,11 @@ idx_needs_chk(g *AGen, eid uint, ex Expr) bool uses mem:
 has_seq_idx(sm *tys.Sema) bool uses mem:
  for i..sm.ctx.exprs.len:
   ex = &sm.ctx.exprs[i]
-  if ex.kind == EK_INDEX && !ex.flag && ex.a < sm.einfo.len:
+  if ((ex.kind == EK_INDEX && !ex.flag) || (ex.kind == EK_SLICE && (ex.b != NO || ex.c != NO))) && ex.a < sm.einfo.len:
    bt = sm.einfo[ex.a].ty
    if bt < sm.tys.len:
-    bty = sm.tys[bt]; exb = ex.b
-    if sm.vec_buf_elem(bt) != NO || (bk_util.is_seq_kind(bty.kind) && !(bty.kind == tys.K_ARRAY && exb < sm.einfo.len && sm.einfo[exb].ty < sm.tys.len && bk_util.idx_const_ok(sm, exb, bty.b))): return true
+    bty = sm.tys[bt]; exk = ex.kind; exb = ex.b
+    if sm.vec_buf_elem(bt) != NO || (bk_util.is_seq_kind(bty.kind) && !(exk == EK_INDEX && bty.kind == tys.K_ARRAY && exb < sm.einfo.len && sm.einfo[exb].ty < sm.tys.len && bk_util.idx_const_ok(sm, exb, bty.b))): return true
  false
 
 /// Queues a cold branch at word `wi` (`cc < 16`: `b.cc`, `16`: `cbz`, `17`: `cbnz`) to a shared per-fn trap stub.
@@ -74,6 +74,7 @@ _emit_seq_hdr(g *AGen, ex_a, br, lr uint, chk bool) uses alloc mem:
  if ea.kind == EK_IDENT && aei.rk == tys.RK_LOCAL:
   lid = aei.r1
   if is_sp_param(g, lid) { ld_loc(g, br, g.sp_ptr[lid], tys.T_U64); if chk { ld_loc(g, lr, g.sp_len[lid], tys.T_U64) }; return }
+  if is_ptr_param(g, lid) { ld_loc(g, br, g.sp_ptr[lid], tys.T_U64); if chk { g.a.ldp_off(br, lr, br, 0) } else { g.a.ldr_uoff(br, br, 8, 0) }; return }
   off = g.loc_off[lid]
   if chk && off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(br, lr, 29, off as int); return }
   ld64_fp(g, br, off); if chk { ld64_fp(g, lr, off + 8) }; return
@@ -198,9 +199,9 @@ try_idx_load_chk(g *AGen, eid, rd uint) bool uses alloc mem:
 
 /// Emits `EK_SLICE` (`a[lo..hi]`) into `dst` (or a new 16B stack slot), returning its address in `X0`.
 /// For non-pointer sequences when `!g.unchecked`, enforces `lo <=u hi && hi <=u len` (`TRAP_BOUNDS`).
-emit_slice(g *AGen, ex Expr, ty, dst uint) uses alloc mem:
+emit_slice(g *AGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
  d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
- if a64_opt3.try_fast_slice(g, ex, ty, d, dst): return
+ if a64_opt3.try_fast_slice(g, eid, ex, ty, d, dst): return
  sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; is_vb = sm.vec_buf_elem(bt) != NO; raw = bty.kind == tys.K_PTR && !is_vb
  // Fast path for unchecked raw-pointer `ptr[0..len]` (e.g. `_sstr`): zero stack spills.
  if raw && (ex.b == NO || a64_reg.small_imm(sm, ex.b) == 0) && ex.c != NO && g.esp < g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.c):
@@ -219,7 +220,7 @@ emit_slice(g *AGen, ex Expr, ty, dst uint) uses alloc mem:
     if br == 0 { p0 = g.a.pos(); emit_coerce(g, ex.b, tys.T_U64, 0); if er != 0 { a64_opt3.mov_from_x0(&g.a, 14, p0); br = 14 } else { br = 9 + g.esp; g.esp++; esp_b = true; a64_opt3.mov_from_x0(&g.a, br, p0) } }
     if er == 0 { emit_coerce(g, ex.c, tys.T_U64, 0); er = 0 }
     if esp_b: g.esp--
-    if !g.unchecked { if br != 31 { g.a.cmp(br, er); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }; if ex.c != NO { g.a.cmp(er, lr); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) } }
+    if !g.unchecked && !is_elid(g, eid) { if br != 31 { g.a.cmp(br, er); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }; if ex.c != NO { g.a.cmp(er, lr); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) } }
     if br == 31 { g.a.mov_reg(15, er); g.a.mov_reg(17, pr) } else { g.a.sub(15, er, br); emit_scale_add(&g.a, 17, pr, br, 16, sm.ty_size(sm.elem_ty(ty))) }
     if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(17, 15, 29, d as int); if dst == 0 { fp_addr(g, 0, d) }; return }
     fp_addr(g, 0, d); g.a.stp_off(17, 15, 0, 0); return
@@ -235,7 +236,7 @@ emit_slice(g *AGen, ex Expr, ty, dst uint) uses alloc mem:
   if ex.b != NO { emit_coerce(g, ex.b, tys.T_U64, 0); if ex.c == NO: g.a.mov_reg(1, 0) else: st64_fp(g, 0, ss) }
   if ex.c == NO: ld64_fp(g, 0, ls) else: emit_coerce(g, ex.c, tys.T_U64, 0)
   if ss != 0: ld64_fp(g, 1, ss)
-  if !g.unchecked && (bk_util.is_seq_kind(bty.kind) || is_vb):
+  if !g.unchecked && !is_elid(g, eid) && (bk_util.is_seq_kind(bty.kind) || is_vb):
    if ex.b != NO { g.a.cmp(1, 0); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
    if ex.c != NO { ld64_fp(g, 14, ls); g.a.cmp(0, 14); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
   ld64_fp(g, 17, ps)
@@ -344,31 +345,9 @@ _stable_addr(sm *tys.Sema, eid uint) uint uses mem:
   if bk == tys.K_SLICE || bk == tys.K_STR || bk == tys.K_BYTES || sm.vec_buf_elem(bt) != NO: return if _stable_addr(sm, ex.a) != 0: 1 else: 0
  0
 
-_has_at_wr(sm *tys.Sema, id uint) bool:
- if id == NO: return false
- ex = sm.ctx.exprs[id]; k = ex.kind
- if k == EK_UNARY || k == EK_CAST: return _has_at_wr(sm, ex.b)
- if k == EK_DEREF || k == EK_FIELD || k == EK_ADDROF: return _has_at_wr(sm, ex.a)
- if k == EK_BINARY: return _has_at_wr(sm, ex.b) || _has_at_wr(sm, ex.c)
- if k == EK_INDEX: return _has_at_wr(sm, ex.a) || _has_at_wr(sm, ex.b)
- if k == EK_SLICE: return _has_at_wr(sm, ex.a) || _has_at_wr(sm, ex.b) || _has_at_wr(sm, ex.c)
- if k == EK_IF { d = sm.ctx.ifs[ex.a]; return _has_at_wr(sm, d.cond) || (d.th_n == 1 && _has_at_wr(sm, sm.ctx.stmts[sm.ctx.ids[d.th_s]].a)) || (d.eb_n == 1 && _has_at_wr(sm, sm.ctx.stmts[sm.ctx.ids[d.eb_s]].a)) }
- if k == EK_CALL:
-  ci = sm.einfo[ex.a]
-  if ci.rk == tys.RK_BUILTIN && ci.r1 >= tys.BI_AT_STORE && ci.r1 <= tys.BI_AT_CAS: return true
-  for i..ex.ival { if _has_at_wr(sm, sm.ctx.cargs[ex.d + i].val): return true }
- false
-
-/// True if an inlined `can_inline_fn` callee performs zero memory writes (no atomic RMW/store).
-inl_ro_ok(sm *tys.Sema, fid uint) bool uses mem:
- f = sm.fns[fid]
- for i..f.body_n:
-  st = sm.ctx.stmts[sm.ctx.ids[f.body_s + i]]
-  if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
-  if st.kind == SK_IF { d = sm.ctx.ifs[st.a]; if _has_at_wr(sm, d.cond) || (d.th_n == 1 && _has_at_wr(sm, sm.ctx.stmts[sm.ctx.ids[d.th_s]].a)) || (d.eb_n == 1 && _has_at_wr(sm, sm.ctx.stmts[sm.ctx.ids[d.eb_s]].a)): return false; continue }
-  e = if st.kind == SK_EXPR || st.kind == SK_RETURN: st.a elif st.kind == SK_ASSIGN: st.c elif st.kind == SK_DECL: st.b else: NO
-  if _has_at_wr(sm, e): return false
- true
+// Inline leaf expressions permit atomics. Even a load orders snapshot reads.
+// The checker already propagates sync through nested calls and trust expressions.
+pkg inl_ro_ok(sm const *tys.Sema, fid uint) bool: (sm.fns[fid].inf_eff & tys.EFF_SYNC) == 0
 
 /// Registers a single-init local `K_STRUCT` (`sz > 8`) initialized from a stable address as a pointer-view / SROA candidate.
 try_loc_ref(g *AGen, lid, ty, rhs, pt, w uint) uses alloc mem:

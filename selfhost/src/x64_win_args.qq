@@ -39,7 +39,7 @@ _parse(a *Asm):
  a.store_idx(RDX, R8, 1, 0, RAX, 2); a.jmp_pos(skip)
  a.patch_here(j_end)
 
-/// Startup owns 24 bytes of data for the packed strings, offsets and count.
+/// Startup owns 40 bytes of data for the packed strings, offsets, count and OS-authenticated exe path.
 /// Called within the startup frame, which saves RBX, RSI and RDI.
 collect(a *Asm, imps *Vec<str>, off, alloc_pos uint) uses alloc:
  k32(a, imps, "GetCommandLineA"); a.test_(RAX, RAX); j_nil = a.jcc_rel32(CC_E)
@@ -55,6 +55,14 @@ collect(a *Asm, imps *Vec<str>, off, alloc_pos uint) uses alloc:
  lea_glob(a, RCX, off); a.store(RCX, 0, RSI, 8)
  a.store(RCX, 8, RDX, 8); a.store(RCX, 16, R8, 8)
  a.patch_here(j_nil); a.patch_here(j_long)
+ // Resolve the OS-authenticated executable path for argv(0), matching Linux /proc/self/exe.
+ a.mov_ri64(RCX, 32768); a.call_pos(alloc_pos); a.mov_rr(RBX, RAX)
+ a.xor32(RCX, RCX); a.mov_rr(RDX, RBX); a.mov_ri64(R8, 32768)
+ k32(a, imps, "GetModuleFileNameA"); a.mov_rr32(RAX, RAX)
+ a.test_(RAX, RAX); j_no_exe = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 32768); j_trunc = a.jcc_rel32(CC_AE)
+ lea_glob(a, RCX, off); a.store(RCX, 24, RBX, 8); a.store(RCX, 32, RAX, 8)
+ a.patch_here(j_no_exe); a.patch_here(j_trunc)
 
 emit_count(a *Asm, off uint) uint uses alloc:
  p = a.pos(); lea_glob(a, RAX, off + 16); a.load(RAX, RAX, 0, 8); a.ret_()
@@ -64,6 +72,10 @@ emit_arg(a *Asm, off uint) uint uses alloc:
  p = a.pos()
  lea_glob(a, R10, off); a.load(R8, R10, 16, 8)
  a.cmp(RCX, R8); j_missing = a.jcc_rel32(CC_AE)
+ a.test_(RCX, RCX); j_not0 = a.jcc_rel32(CC_NE)
+ a.load(RDX, R10, 32, 8); a.test_(RDX, RDX); j_no_exe = a.jcc_rel32(CC_E)
+ a.load(RAX, R10, 24, 8); a.ret_()
+ a.patch_here(j_not0); a.patch_here(j_no_exe)
  a.load(R9, R10, 8, 8); a.load(RAX, R10, 0, 8)
  a.load_idx(R8, R9, RCX, 1, 0, 2); a.load_idx(RDX, R9, RCX, 1, 2, 2)
  a.add(RAX, R8); a.sub(RDX, R8); a.sub_i(RDX, 1); a.ret_()

@@ -63,6 +63,7 @@ pub(super) struct Locals {
     pub pointees: FxMap<VarId, VarId>,
     pub guard_views: Vec<(VarId, VarId)>,
     pub string_records: FxMap<VarId, VarId>,
+    pub wrapper_slots: FxMap<VarId, (usize, VarId)>,
     pub proof_uses: usize,
     pub conditional: bool,
     pub arm: Option<Arm>,
@@ -388,6 +389,7 @@ impl Checker<'_> {
         let mut start = 0;
         while start < self.fn_bodies.len() || start == 0 {
             let end = self.fn_bodies.len();
+            self.materialize_owned(arena);
             let sum = self.compute_summaries(arena);
             indirect |= sum.indirect_close;
             self.check_safety(arena, start, sum);

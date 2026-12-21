@@ -1,23 +1,131 @@
-/// Miri-style live-heap shadow bitmap (1 bit/byte), poisoning, and allocator for `interp`.
+/// Miri-grade dynamic memory, initialization shadow, provenance, quarantine, and sync checker for `interp`.
 
-import ast.*; import interp_rt.*
+import ast.*; import interp_rt.*; import tys.*
+
+_find_chunk_le(vm *Vm, addr uint) uint:
+ n = vm.chunks.len
+ if n == 0 || addr < vm.chunks[0].off: return NO
+ lo = 0; hi = n
+ while lo + 1 < hi:
+  mid = lo + ((hi - lo) >> 1)
+  if vm.chunks[mid].off <= addr: lo = mid else: hi = mid
+ lo
 
 check_live(vm *Vm, addr, len uint) uses mem:
  if len == 0: return
  end = addr + len
- if end <= vm.heap_start: return
+ if vm.mt != 0:
+  sr = interp_mt.check_stack_live(vm, addr, end)
+  if sr == 1: return
+  if sr == 2 { trap(vm, TRAP_MEM); return }
+ if addr < STACK_TOP:
+  if vm.mt != 0 || addr < vm.sp || end > STACK_TOP: trap(vm, TRAP_MEM)
+  return
+ if end <= vm.heap_start:
+  if addr < vm.ro_start && end > vm.ro_start { trap(vm, TRAP_MEM); return }
+  if vm.heap_start < MEM_END && addr >= vm.ro_start && end > vm.ro_hp: trap(vm, TRAP_MEM)
+  return
  if addr < vm.heap_start || end > vm.hp { trap(vm, TRAP_MEM); return }
- b = addr - vm.heap_start; e = end - vm.heap_start
+ li = vm.last_ci
+ if li < vm.chunks.len:
+  lc = vm.chunks[li]
+  if lc.live && addr >= lc.off && end <= lc.off + lc.len: return
+ ci = _find_chunk_le(vm, addr)
+ if ci == NO { trap(vm, TRAP_MEM); return }
+ c = vm.chunks[ci]
+ if !c.live || end > c.off + c.len { trap(vm, TRAP_MEM); return }
+ vm.last_ci = ci
+
+check_init(vm *Vm, addr, len uint):
+ if len == 0: return
+ b = addr - MEM_BASE
+ if len == 1:
+  if (vm.init_bm[b >> 3] & ((1 << (b & 7)) as byte)) == 0: trap(vm, TRAP_MEM)
+  return
+ if len == 8 && (b & 7) == 0:
+  if vm.init_bm[b >> 3] != 0xff: trap(vm, TRAP_MEM)
+  return
+ e = b + len
  while b < e && (b & 7) != 0:
-  if (vm.heap_live[b >> 3] & ((1 << (b & 7)) as byte)) == 0 { trap(vm, TRAP_MEM); return }
+  if (vm.init_bm[b >> 3] & ((1 << (b & 7)) as byte)) == 0 { trap(vm, TRAP_MEM); return }
   b++
  while b < e && (e & 7) != 0:
   e--
-  if (vm.heap_live[e >> 3] & ((1 << (e & 7)) as byte)) == 0 { trap(vm, TRAP_MEM); return }
+  if (vm.init_bm[e >> 3] & ((1 << (e & 7)) as byte)) == 0 { trap(vm, TRAP_MEM); return }
  bi = b >> 3; ei = e >> 3
  while bi < ei:
-  if vm.heap_live[bi] != 0xff { trap(vm, TRAP_MEM); return }
+  if vm.init_bm[bi] != 0xff { trap(vm, TRAP_MEM); return }
   bi++
+
+mark_init(vm *Vm, addr, len uint, init bool):
+ if len == 0: return
+ b = addr - MEM_BASE
+ if len == 1:
+  m = (1 << (b & 7)) as byte
+  if init: vm.init_bm[b >> 3] = vm.init_bm[b >> 3] | m else: vm.init_bm[b >> 3] = vm.init_bm[b >> 3] & (m ^ 0xff)
+  return
+ if len == 8 && (b & 7) == 0:
+  vm.init_bm[b >> 3] = if init: 0xff else: 0
+  return
+ e = b + len
+ while b < e && (b & 7) != 0:
+  m = (1 << (b & 7)) as byte
+  if init: vm.init_bm[b >> 3] = vm.init_bm[b >> 3] | m else: vm.init_bm[b >> 3] = vm.init_bm[b >> 3] & (m ^ 0xff)
+  b++
+ while b < e && (e & 7) != 0:
+  e--; m = (1 << (e & 7)) as byte
+  if init: vm.init_bm[e >> 3] = vm.init_bm[e >> 3] | m else: vm.init_bm[e >> 3] = vm.init_bm[e >> 3] & (m ^ 0xff)
+ bi = b >> 3; ei = e >> 3; fill = if init: 0xff as byte else: 0
+ while bi < ei { vm.init_bm[bi] = fill; bi++ }
+
+_cp_bit(bm *Vec<byte>, db, sb uint):
+ on = (bm[sb >> 3] & ((1 << (sb & 7)) as byte)) != 0
+ m = (1 << (db & 7)) as byte
+ if on: bm[db >> 3] = bm[db >> 3] | m else: bm[db >> 3] = bm[db >> 3] & (m ^ 0xff)
+
+copy_init(vm *Vm, dst, src, n uint) uses mem:
+ if n == 0 || dst == src: return
+ db = dst - MEM_BASE; sb = src - MEM_BASE
+ ovl = dst > src && dst < src + n
+ if !ovl:
+  i = 0
+  while i < n && ((db + i) & 7) != 0 { _cp_bit(&vm.init_bm, db + i, sb + i); i++ }
+  rem = n - i; full = rem >> 3
+  if full > 0:
+   di = (db + i) >> 3; sbit = sb + i; si = sbit >> 3; sh = sbit & 7
+   if sh == 0:
+    disj = dst + n <= src || src + n <= dst
+    if disj && full > 8 { p = vm.init_bm.ptr; trust { memcpy(p + di, p + si, full) } }
+    else: for k..full { vm.init_bm[di + k] = vm.init_bm[si + k] }
+   else:
+    rsh = 8 - sh
+    for k..full:
+     v = ((vm.init_bm[si + k] as uint) >> sh) | (((vm.init_bm[si + k + 1] as uint) << rsh) & 0xff)
+     vm.init_bm[di + k] = v as byte
+   i += full << 3
+  while i < n { _cp_bit(&vm.init_bm, db + i, sb + i); i++ }
+  return
+ i = n
+ while i > 0 { i--; _cp_bit(&vm.init_bm, db + i, sb + i) }
+
+clear_stack_init(vm *Vm, lo, hi uint) uses alloc mem:
+ if lo >= hi: return
+ bi = (lo - MEM_BASE) >> 3; ei = (hi - MEM_BASE) >> 3
+ if ei - bi <= 16: while bi < ei { vm.init_bm[bi] = 0; bi++ }
+ else: memzero(vm.init_bm.ptr + bi, ei - bi)
+ if vm.mt != 0: interp_mt.clear_race(vm, lo, hi - lo)
+ if vm.borrows != 0: interp_borrows.shadow_clear(vm, lo, hi - lo)
+
+_fill_poison(dst *byte, len uint) uses mem:
+ i = 0
+ while i < len && (((dst as uint) + i) & 7) != 0 { dst[i] = 0xfe; i++ }
+ while i + 8 <= len { store((dst + i) as *uint, 0xfefefefefefefefe); i += 8 }
+ while i < len { dst[i] = 0xfe; i++ }
+
+poison_stack(vm *Vm, lo, hi uint) uses alloc mem:
+ if lo >= hi: return
+ clear_stack_init(vm, lo, hi)
+ _fill_poison(vm.mem.ptr + (lo - MEM_BASE), hi - lo)
 
 mark_live(vm *Vm, ptr, delta, len uint, live bool):
  if len == 0: return
@@ -35,58 +143,103 @@ mark_live(vm *Vm, ptr, delta, len uint, live bool):
 poison_range(vm *Vm, ptr, delta, len uint) uses mem:
  if len == 0: return
  mark_live(vm, ptr, delta, len, false)
- dst = vm.mem.ptr + (ptr + delta - MEM_BASE)
- for i..len: dst[i] = 0xfe
+ mark_init(vm, ptr + delta, len, false)
+ _fill_poison(vm.mem.ptr + (ptr + delta - MEM_BASE), len)
+
+_quar_pop(vm *Vm, need uint) uint:
+ for qi in vm.quar_head..vm.quar.len:
+  step(vm); if vm.flow != FL_NONE: return NO
+  ci = vm.quar[qi]
+  if ci == NO: continue
+  c = vm.chunks[ci]
+  if !c.live && c.cap >= need:
+   vm.quar[qi] = NO
+   while vm.quar_head < vm.quar.len && vm.quar[vm.quar_head] == NO: vm.quar_head++
+   if vm.quar_head > 4096 && vm.quar_head * 2 >= vm.quar.len:
+    rem = vm.quar.len - vm.quar_head
+    for k..rem: vm.quar[k] = vm.quar[vm.quar_head + k]
+    vm.quar.len = rem; vm.quar_head = 0
+   return ci
+ NO
 
 vm_alloc(vm *Vm, sz uint) uint uses alloc mem:
  if sz > MEM_SIZE { trap(vm, TRAP_OOM); return 0 }
  need = pool.align_u(if sz == 0: 1 else: sz, 16)
- for i..vm.chunks.len:
-  step(vm); if vm.flow != FL_NONE: return 0
-  c = vm.chunks[i]
-  if !c.live && c.cap >= need:
-   vm.chunks[i].live = true; vm.chunks[i].len = sz
-   mark_live(vm, c.off, 0, sz, true)
-   return c.off
  if need > MEM_SIZE - 16 { trap(vm, TRAP_OOM); return 0 }
- p = vm_bump(vm, need + 16, 16)
- if vm.flow != FL_NONE: return 0
- bm = ((vm.hp - vm.heap_start) + 7) >> 3
- vm.heap_live.grow_zeros(bm)
- mark_live(vm, p, 0, sz, true)
- vm.chunks.push(Chunk{off=p len=sz cap=need live=true})
- p
+ base = if vm.hp <= MEM_END - 15: pool.align_u(vm.hp, 16) else: MEM_END
+ if base <= MEM_END && need + 16 <= MEM_END - base:
+  p = vm_bump(vm, need + 16, 16)
+  if vm.flow != FL_NONE: return 0
+  bm = ((vm.hp - vm.heap_start) + 7) >> 3
+  vm.heap_live.grow_zeros(bm)
+  mark_live(vm, p, 0, sz, true)
+  mark_init(vm, p, sz, false)
+  if vm.mt != 0: interp_mt.clear_race(vm, p, sz)
+  vm.last_ci = vm.chunks.len
+  vm.chunks.push(Chunk{off=p len=sz cap=need live=true})
+  if vm.borrows != 0: interp_borrows.on_alloc(vm, vm.last_ci, p, sz)
+  return p
+ ci = _quar_pop(vm, need)
+ if ci != NO:
+  c = vm.chunks[ci]
+  vm.chunks[ci].live = true; vm.chunks[ci].len = sz
+  mark_live(vm, c.off, 0, sz, true)
+  mark_init(vm, c.off, sz, false)
+  if vm.mt != 0: interp_mt.clear_race(vm, c.off, sz)
+  vm.last_ci = ci
+  if vm.borrows != 0: interp_borrows.on_alloc(vm, ci, c.off, sz)
+  return c.off
+ trap(vm, TRAP_OOM); 0
 
 _find_live(vm *Vm, p uint) uint:
- for i..vm.chunks.len:
-  step(vm); if vm.flow != FL_NONE: return NO
-  if vm.chunks[i].off == p:
-   if !vm.chunks[i].live { trap(vm, TRAP_MEM); return NO }
-   return i
- trap(vm, TRAP_MEM); NO
+ ci = _find_chunk_le(vm, p)
+ if ci == NO || vm.chunks[ci].off != p || !vm.chunks[ci].live { trap(vm, TRAP_MEM); return NO }
+ ci
 
-vm_free(vm *Vm, p uint) uses mem:
+vm_free(vm *Vm, p uint, fprov uint = 0) uses alloc mem:
  if p == 0: return
  ci = _find_live(vm, p)
  if ci == NO: return
  old = vm.chunks[ci].len
+ if vm.borrows != 0 { interp_borrows.on_free(vm, p, old, ci, fprov); if vm.flow != FL_NONE: return }
+ if vm.mt != 0 { interp_mt.on_write(vm, p, old); if vm.flow != FL_NONE: return }
  vm.chunks[ci].live = false; vm.chunks[ci].len = 0
+ if vm.last_ci == ci: vm.last_ci = NO
  poison_range(vm, p, 0, old)
+ if vm.mt != 0: interp_mt.clear_race(vm, p, old)
+ vm.quar.push(ci)
 
-vm_realloc(vm *Vm, p, sz uint) uint uses alloc mem:
+vm_realloc(vm *Vm, p, sz uint, rprov uint = 0) uint uses alloc mem:
  if p == 0: return vm_alloc(vm, sz)
  if sz > MEM_SIZE { trap(vm, TRAP_OOM); return 0 }
  ci = _find_live(vm, p)
  if ci == NO: return 0
+ if vm.borrows != 0 { interp_borrows.on_realloc_check(vm, p, rprov); if vm.flow != FL_NONE: return 0 }
  old_len = vm.chunks[ci].len; old_cap = vm.chunks[ci].cap
  if old_cap >= sz && sz > 0:
-  if sz < old_len: poison_range(vm, p, sz, old_len - sz)
-  elif sz > old_len: mark_live(vm, p, old_len, sz - old_len, true)
+  if sz < old_len:
+   if vm.borrows != 0 { interp_borrows.on_realloc_inplace(vm, ci, p, old_len, sz); if vm.flow != FL_NONE: return 0 }
+   if vm.mt != 0 { interp_mt.on_write(vm, p + sz, old_len - sz); if vm.flow != FL_NONE: return 0 }
+   poison_range(vm, p, sz, old_len - sz)
+   if vm.mt != 0: interp_mt.clear_race(vm, p + sz, old_len - sz)
+  elif sz > old_len:
+   mark_live(vm, p, old_len, sz - old_len, true); mark_init(vm, p + old_len, sz - old_len, false)
+   if vm.mt != 0: interp_mt.clear_race(vm, p + old_len, sz - old_len)
+   if vm.borrows != 0: interp_borrows.on_realloc_inplace(vm, ci, p, old_len, sz)
+  else:
+   if vm.borrows != 0: interp_borrows.on_realloc_inplace(vm, ci, p, old_len, sz)
   vm.chunks[ci].len = sz; return p
- np = vm_alloc(vm, sz)
+ if vm.borrows != 0 { interp_borrows.on_realloc_free_old(vm, p, p, p + old_len, ci, true); if vm.flow != FL_NONE: return 0 }
+ np = vm_alloc(vm, sz); np_prov = vm.last_prov
  if vm.flow != FL_NONE: return 0
  copy_n = if old_len < sz: old_len else: sz
- if copy_n > 0: mem_copy(vm, np, p, copy_n)
+ if copy_n > 0: mem_copy(vm, np, p, copy_n, np_prov, 0)
+ if vm.flow != FL_NONE: return 0
+ if vm.mt != 0 { interp_mt.on_write(vm, p, old_len); if vm.flow != FL_NONE: return 0 }
  vm.chunks[ci].live = false; vm.chunks[ci].len = 0
+ if vm.last_ci == ci: vm.last_ci = NO
  poison_range(vm, p, 0, old_len)
+ if vm.mt != 0: interp_mt.clear_race(vm, p, old_len)
+ vm.quar.push(ci)
+ vm.last_prov = np_prov
  np

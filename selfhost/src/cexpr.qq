@@ -33,7 +33,11 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  if k == EK_DOTIDENT: ty = _check_dot_ident(fc, id, ex, ein)
  elif k == EK_IDENT: ty = _check_ident(fc, id, ex, ein, mode)
  elif k == EK_UNARY:
-  if ex.a == UO_NOT { _=check_expr(fc, ex.b, T_BOOL); ty = T_BOOL }
+  before = ctx.errs
+  if ex.a == UO_NOT:
+   inner=check_expr(fc, ex.b, T_BOOL)
+   _=numeric.invalid_operands(fc,before,ex.file,ex.line,ex.col,inner,logical=true)
+   ty=T_BOOL
   elif ex.a == UO_NEG && fc.sm.ctx.exprs[ex.b].kind == EK_INT:
    ty=numeric.integer(fc,ex.b,ein,id)
   elif ex.a == UO_NEG && consts.try_neg_untyped(fc, ex.b, ein, mode, ex.file, ex.line, ex.col) != NO:
@@ -42,6 +46,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    ty = check_expr_m(fc, ex.b, if ein != NO: ein else: exp, _peer(mode))
    if fc.report && (ex.a == UO_NEG || ex.a == UO_BNOT) && fc.sm.is_ptr(ty): err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "invalid unary operator on pointer type")
    if fc.report && ex.a==UO_BNOT && fc.sm.is_float(ty): err_code(ctx,"E116",ex.file,ex.line,ex.col,"invalid bitwise operator on float")
+   if numeric.invalid_operands(fc, before, ex.file, ex.line, ex.col, ty): ty = T_ERR
  elif k == EK_BINARY: ty=numeric.binary(fc,ex,ein,_peer(mode))
  elif k in EK_CHAINED,EK_IN: ty=numeric.comparisons(fc,ex)
  elif k == EK_CAST:
@@ -358,7 +363,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
    if pool.is_priv(ex.s): mono.check_priv(fc.sm, fc.module, fc.sm.ifaces[iid].module, ex.s, ex.file, ex.line, ex.col, fc.report)
    fc.sm.einfo[id].rk = RK_IFACE_CALL; fc.sm.einfo[id].r1 = iid; fc.sm.einfo[id].r2 = mi
    return fc.sm.imethods[fc.sm.ifaces[iid].im_s + mi].ret
- sid = fc.sm.struct_of(bt)
+ sid = fc.sm.source_record(bt)
  if sid != NO:
   kb byte[128]
   if as_cal:
@@ -392,7 +397,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
 
 _check_struct_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint:
  st = if ex.a != NO: mono.resolve_ty(fc.sm, fc.module, ex.a, fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report) else: ein
- if st == NO || fc.sm.tys[st].kind != K_STRUCT:
+ if st == NO || fc.sm.tys[st].kind != K_STRUCT || fc.sm.source_record(st) == NO:
   before = fc.sm.ctx.errs
   for i..ex.c: _=check_expr(fc, fc.sm.ctx.lfields[ex.b + i].val, T_ERR)
   if fc.report && ex.a == NO && ein == NO && before == fc.sm.ctx.errs && suggest.if_block_error(fc.sm,id,ex): return T_ERR

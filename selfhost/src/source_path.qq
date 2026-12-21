@@ -47,6 +47,26 @@ logical(sp *Pool,p str,win bool) str uses alloc mem:
 standard_dir(sp *Pool,p str) str uses io alloc mem:
  logical(sp,p,_ambiguous(p)&&on_windows())
 
+_exe_hit(sp *Pool,cand str) str uses io alloc mem:
+ k=fs.path_kind(cand)
+ if k!=fs.PK_FILE && k!=fs.PK_LINK: return ""
+ ec=pkg_cache.canon(sp,cand)
+ if ec.len>0 && fs.is_file(ec): ec else: ""
+
+/// Resolve argv[0] to a canonical executable path using only explicit paths or kernel /proc/self/exe.
+resolve_exe(sp *Pool,a0 str) str uses io alloc mem:
+ if a0.len==0: return ""
+ slash=str.contains(a0,"/")
+ if slash || str.contains(a0,"\\"):
+  ec=pkg_cache.canon(sp,a0)
+  // A backslash alone only separates paths on Windows. Unix real paths start with a single '/'.
+  if ec.len>0 && (slash || ec[0]!='/' || str.starts_with(ec,"//")): return ec
+  return ""
+ if !on_windows():
+  pe=_exe_hit(sp,"/proc/self/exe")
+  if pe.len>0: return pe
+ ""
+
 // Retain the caller's spelling in diagnostics, edit records and query identities.
 input(sp *Pool,p str,win bool) str uses alloc:
  if win: sp.dup(p) else: norm_path(sp,p)

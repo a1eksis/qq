@@ -59,10 +59,10 @@ inspect(p,other *Pair, cond bool, cb fn(*Pair)) uint uses alloc panic:
         for field, expected in (("a", "err:E130"), ("b", "pass"))
         for name, body in (
             ("defer", "inspect(p *Pair) *Row uses panic:\n defer p." + field + "[0]=Row{1}\n &p.a[0]"),
-            ("store", "Pair.save() uses panic { r=&a[0]; self." + field + "[0]=Row{r.n}; r.n++ }"),
+            ("store", "Pair.save() uses panic { r=&a[0]; r.n++; self." + field + "[0]=Row{r.n}; r.n++ }"),
             # One parameter and 63 locals put self at local ID 64. Both arms borrow the same field.
-            ("self_defer", "Pair.pick(x bool) *Row uses panic:\n" + "".join(f" v{i}={i}\n" for i in range(63))
-             + " defer " + field + "[0]=Row{1}\n if x: &a[0] else: &self.a[1]"),
+            ("self_defer", "Pair.pick(x bool) *Row uses alloc panic:\n" + "".join(f" v{i}={i}\n" for i in range(63))
+             + " defer " + field + ".push(Row{1})\n if x: &a[0] else: &self.a[1]"),
         )
     ],
     Case(

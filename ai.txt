@@ -1,10 +1,10 @@
-# qq v0.8.9 cheatsheet
+# qq v0.8.10 cheatsheet
 
-One file per module. Static types, no GC or lifetime annotations. Use the self-hosted `qq` with `std/` from the same revision. Check with `qq --version`. For a staged compiler, set `QQ_STD` to the absolute path of that library.
+Static types, one file per module, no GC or lifetime annotations. Check `qq --version`. The [SDK](https://qq-lang.com/install/?mode=ci) finds its own `std/`. For a separate build, set `QQ_STD` to the absolute path of the matching library.
 
 ## Write and test a program
 
-Save as `sample.qq`. Run `qq c --json sample.qq`, `qq t sample.qq` and `qq run sample.qq`. Expect one passing test and `db took 17ms`.
+Save as `sample.qq`. Run `qq c --json sample.qq`, `qq t -t interp sample.qq` and `qq run -t interp sample.qq`. Expect one passing test and `db took 17ms`.
 
 ```qq
 struct Sample: key str,ms uint
@@ -24,7 +24,7 @@ main() uses io alloc:
  puts(f"{s.key} took {s.ms}ms")
 ```
 
-`split_once` returns an optional pair of views. `else badline` handles a missing separator. `?` propagates `badint`. `key` still borrows `line`. Inspect it with `qq ownership parse --json sample.qq`.
+`split_once` returns an optional pair of views. `else badline` handles a missing separator. `?` propagates `badint`. `key` borrows `line`. See `qq ownership parse --json sample.qq`.
 
 ## Names and types
 
@@ -57,13 +57,19 @@ main() uses io alloc:
 - File-private and `pkg` helpers infer effects. Public callers declare `uses mem alloc io net mmio panic sync` as needed. Tests allow all effects. `*p` is safe. Raw pointer arithmetic, loads, stores and casting `str` to `bytes` require `mem` or `trust`. `trust` masks only `mem`. `trust arena` tracks views and uses `alloc`.
 - A worker takes ownership of its argument. Use `f=par.go(worker,job)?` then `x=f.join()`, `par.go_void` for no result or `par.scope()` to join on exit. Arguments and results must be `Send`. Pass an owned `Buf` across threads. Keep borrowed views and thread-bound handles local.
 
+## Projects and dependencies
+
+- `qq init demo` creates an app. `qq init --lib units` creates a library. Work in the directory containing `qq.toml`.
+- Preview `qq add github.com/owner/units@v0.1.0 --dry-run --json`. Check `pkgs[0]` for the commit, hash and effects. Replace the tag with that commit and drop `--dry-run` to add. Import `units/lib`. Commit `qq.toml` and `qq.lock` together.
+- `qq sync --json` fills the shared cache. Check the lockfile diff. `qq sync --locked --json` requires the lockfile and cache, never fetches or rewrites the lock. `qq info units --json` shows the resolution.
+
 ## Find code and check changes
 
-- `qq init demo` creates a project. `qq help COMMAND` writes to stderr. `qq std --json` lists modules. `qq std bytes` lists signatures. `qq doc --no-deps std/bytes` adds usage notes. `qq find "borrowed substring" --json` finds `str.split_once` and `str.rsplit_once`. `qq ownership Reader.take --json std/bytes` explains the returned view.
-- Even with type errors, `qq s --json FILE` lists declarations. `--pub` hides `_` and `pkg` names. Use `qq x NAME -b 512 FILE` for context in UTF-8 bytes and `qq refs NAME FILE` for references. After checking, use `qq m FILE` and `qq impact NAME --tests FILE`.
+- `qq help COMMAND` writes to stderr. `qq std --json` lists modules. `qq std bytes` lists signatures. `qq doc --no-deps std/bytes` adds notes. Search with `qq find "borrowed substring" --json`. Inspect views with `qq ownership Reader.take --json std/bytes`.
+- `qq s --json FILE` lists declarations even on type errors. `--pub` hides `_` and `pkg` names. `qq x NAME -b 512 FILE` caps context at 512 bytes. Use `qq refs NAME FILE`, `qq m FILE` and `qq impact NAME --tests FILE`.
 - `qq c --json FILE` exits 0 clean, 1 errors, 2 usage. `--warn-leaks` adds leak checks. `qq explain E130 --json` works offline. `--fix --dry-run` previews edits even at exit 1. `--fix --atomic` rechecks before writing.
-- `qq t FILE` runs inline tests. `qq d FILE` compares backends. Assert values. List each test root or omit files for the manifest entry. `-k TEXT` filters names across roots. `--affected NAME` takes one root and works with `-k`.
+- `qq t FILE` runs inline tests. List each root or omit files for the manifest entry. `-k TEXT` filters names. `--affected NAME` takes one root and supports `-k`. `qq d FILE` compares backends. `qq t -t interp --interleave=16 FILE` explores thread schedules.
 - `qq fmt FILE` prints, `-w` writes and `--check` lists changes. `qq v --json FILE` reports proof status. Check `qq safety --json FILE` for unresolved or assumed obligations.
 - `qq cost --json FILE` reports effects and direct allocation sites. Add `--fn NAME` to select a declaration, including imports. For generics, quote a checked `name` from that result, e.g. `qq ownership 'main.id<uint>' --full --json main.qq`.
-- `qq serve FILE` reuses work between queries. One UTF-8 line in, one JSON reply out, up to 4096 bytes before LF. Send `c`, `s`, `x NAME -b 512`, `safety`, `cost [--fn NAME]`, `refs NAME`, `impact NAME --tests`, `ownership NAME [--full]` or `find WORDS`. Paste names without shell quotes. Close stdin to finish.
-- `qq build -t native --release -o app FILE` uses Clang. Release builds keep bounds checks and strip contracts. Use `qq help build` for direct machine code, WebAssembly and C libraries. See [SPEC.md](SPEC.md) for the full rules and [STABILITY.md](STABILITY.md) for tool contracts.
+- `qq serve FILE` reuses compiler state. Send one UTF-8 request per line (≤4096 bytes before LF). Read one JSON reply per line. Use `c`, `s`, `x NAME -b 512`, `safety`, `cost [--fn NAME]`, `refs NAME`, `impact NAME --tests`, `ownership NAME [--full]` or `find WORDS`. Paste names without shell quotes. Close stdin to finish.
+- `qq build -t native --release -o app FILE` uses Clang. Release keeps bounds checks and strips contracts. `qq help build` covers direct targets, Wasm and C libraries. [Rules](SPEC.md) · [Tool contracts](STABILITY.md).

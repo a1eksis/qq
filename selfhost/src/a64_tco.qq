@@ -102,8 +102,9 @@ _sib_expr_ok(sm *Sema, eid, d uint) bool:
   return _sib_expr_ok(sm, ex.b, d + 1) && _sib_expr_ok(sm, ex.c, d + 1)
  false
 
-_sib_arg_kind(sm *Sema, eid, pt uint) uint:
+_sib_arg_kind(sm *Sema, eid, pt uint, cf_ro bool) uint:
  if sm.einfo[eid].ty != pt: return 0
+ if !is_scalar(sm, pt): return if cf_ro && sm.ty_size(pt) <= 128 && !drop_plan.has_temp(sm, eid) && drop_plan.expr_acts(sm, eid).1 == 0 && _sib_addr_ok(sm, eid): 4 else: 0
  if a64_reg.can_simple(sm, eid, pt): return 1
  ex = sm.ctx.exprs[eid]
  if ex.kind == EK_ADDROF && sm.is_ptr(pt) && _sib_addr_ok(sm, ex.a): return 2
@@ -127,13 +128,12 @@ can_sib_tail(sm *Sema, cur_fn, eid uint) bool uses mem:
   base = sm.ctx.exprs[ce.a].a; bei = sm.einfo[base]
   if sm.is_ptr(bei.ty) { if !a64_reg.can_simple(sm, base, bei.ty): return false }
   elif !_sib_addr_ok(sm, base): return false
- cei = sm.einfo[cid]; nc = 0
+ cei = sm.einfo[cid]; nc = 0; cf_ro = a64_opt13.callee_ro_byref(sm, ci.r1) && !drop_plan.fn_has_drops(sm, cur_fn)
  for pi..cf.par_n:
-  pt = sm.fparams[cf.par_s + pi].ty
-  if !is_scalar(sm, pt): return false
-  ai = if pi < cei.ord_n: sm.tids[cei.ord_s + pi] else: NO
+  pt = sm.fparams[cf.par_s + pi].ty; ai = if pi < cei.ord_n: sm.tids[cei.ord_s + pi] else: NO
+  if !is_scalar(sm, pt) && (ai >= ce.ival || !cf_ro || sm.ty_size(pt) > 128): return false
   if ai < ce.ival:
-   ak = _sib_arg_kind(sm, sm.ctx.cargs[ce.d + ai].val, pt)
+   ak = _sib_arg_kind(sm, sm.ctx.cargs[ce.d + ai].val, pt, cf_ro)
    if ak == 0: return false
    if ak == 3: nc++
  nc <= 3
@@ -155,9 +155,8 @@ _emit_sib_slot(g *AGen, ce Expr, cei, ci ExprInfo, is_m bool, slot, rd uint) use
  pi = if is_m: slot - 1 else: slot
  ai = if pi < cei.ord_n: g.sm.tids[cei.ord_s + pi] else: NO
  if ai < ce.ival:
-  v = g.sm.ctx.cargs[ce.d + ai].val
-  if g.sm.ctx.exprs[v].kind == EK_ADDROF: _emit_sib_addr(g, g.sm.ctx.exprs[v].a, rd)
-  else: _= a64_reg.try_emit_simple(g, v, rd)
+  v = g.sm.ctx.cargs[ce.d + ai].val; pt = g.sm.fparams[g.sm.fns[ci.r1].par_s + pi].ty
+  if g.sm.ctx.exprs[v].kind == EK_ADDROF { _emit_sib_addr(g, g.sm.ctx.exprs[v].a, rd) } elif !is_scalar(g.sm, pt) { _emit_sib_addr(g, v, rd) } else { _= a64_reg.try_emit_simple(g, v, rd) }
  else: g.a.movz(rd, 0, 0)
 
 /// Emits a conflict-free sibling tail-call (`b target`) for scalar, reg-opt, or void functions/methods.
@@ -174,7 +173,7 @@ try_emit_sib_tail(g *AGen, eid uint) bool uses alloc mem:
   else:
    pi = if is_m: s - 1 else: s
    ai = if pi < cei.ord_n: g.sm.tids[cei.ord_s + pi] else: NO
-   if ai < ce.ival { v = g.sm.ctx.cargs[ce.d + ai].val; arg_e[s] = v; sk[s] = _sib_arg_kind(g.sm, v, g.sm.fparams[cf.par_s + pi].ty) }
+   if ai < ce.ival { v = g.sm.ctx.cargs[ce.d + ai].val; arg_e[s] = v; sk[s] = _sib_arg_kind(g.sm, v, g.sm.fparams[cf.par_s + pi].ty, true) }
    else { arg_e[s] = NO; sk[s] = 1 }
   if sk[s] == 3: nc++
   elif s >= 2: ns2++
@@ -266,10 +265,10 @@ try_emit_shrinkwrap(g *AGen, fid uint) bool uses alloc mem:
  cex = sm.ctx.exprs[te.c]; cei = sm.einfo[te.c]
  ai = if cei.ord_n > 0: sm.tids[cei.ord_s] else: NO
  if ai >= cex.ival: return false
- a64_reg.plan_fn(g, fid)
+ a64_live.plan_fn(g, fid)
  if g.loc_ty.len != 1 || g.loc_nopin[0] != 0: return false
  g.loc_reg[0] = 19; g.loc_off.push(0); g.n_saved = 2
- g.tcur = 32; g.tmax = 32; g.tpin = 32; g.sret_off = 0; g.self_off = 0; g.tco_pos = NO; g.tco_acc_reg = 0
+ g.tcur = 32; g.tmax = 32; g.tpin = 32; g.sret_off = 0; g.self_off = 0; g.tco_pos = NO; g.tco_acc_reg = 0; g.hc_n = 0
  cc = a64_opt.int_cc(ce.a, rt.flag); inv_cc = cc ^ 1
  g.a.cmp_imm(0, imm); j_slow = g.a.reserve()
  if !ret_p0: g.a.movz(0, rc, 0)

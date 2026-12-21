@@ -28,16 +28,18 @@ The [full program](bench/links/links.qq) reads a file or URL, extracts links and
 
 | Program | Lines | Source tokens | Parse + JSON |
 | --- | ---: | ---: | ---: |
-| [qq](bench/links/links.qq) | 111 | 1,217 | 1.33 µs |
+| [qq](bench/links/links.qq) | 111 | 1,217 | 1.26 µs |
 | [Rust](bench/links/links.rs) | 320 | 2,662 | 3.81 µs |
-| [Go](bench/links/links.go) | 279 | 2,013 | 7.12 µs |
-| [Python](bench/links/links.py) | 135 | 1,036 | 117.62 µs |
+| [Go](bench/links/links.go) | 279 | 2,013 | 7.33 µs |
+| [Python](bench/links/links.py) | 135 | 1,036 | 120.96 µs |
 
-These measurements used qq 0.8.7. We counted whole files with `o200k_base`, including qq’s two tests. Times are medians for one 995-byte page already in memory on Apple Silicon. Rust was fastest when we included startup and file I/O. [Results and reproduction steps](bench/links/README.md#results).
+We ran each program on the same 995-byte page in memory. Times are medians of seven batches on Apple Silicon with qq 0.8.10. We counted whole files with `o200k_base`, including qq’s two tests. [File and HTTP timings, sources and method](bench/links/README.md#qq-0810).
 
 ## Try it
 
-From the repository root, use Rust 2024 and Cargo to run the tests and the full example. The bootstrap compiler has no external crates.
+[Try qq in your browser](https://qq-lang.com/play/) or [install qq](https://qq-lang.com/install/) on macOS, Linux or Windows. You get the compiler, standard library and language server together.
+
+If you already have Rust 2024 and Cargo, you can run the tests and the full example from the repository root. The bootstrap compiler has no external crates.
 
 ```sh
 cargo run --bin qqc -- test -t interp bench/links/links.qq

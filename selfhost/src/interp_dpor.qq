@@ -1,0 +1,405 @@
+/// Vector-clock FastTrack data-race detector & preemption-bounded schedule generator for `interp`.
+
+import ast.*
+
+MAX_THREADS = 32
+TID_MASK = 31
+RD_SHARED word = 0x80000000
+WR_ATOMIC word = 0x80000000
+
+SYNC_DEAD byte = 0
+SYNC_MU byte = 1
+SYNC_CV byte = 2
+
+RACE_NONE byte = 0
+RACE_WW byte = 1
+RACE_WR byte = 2
+RACE_RW byte = 3
+RACE_AT_W byte = 4
+RACE_AT_R byte = 5
+
+NUM_PAGES = 4096
+PAGE_SHIFT = 12
+PAGE_SIZE = 4096
+PAGE_MASK = 4095
+DEF_INTERLEAVE = 16
+
+struct Vc:
+ c word[32]
+
+struct SyncObj:
+ kind byte
+ live bool
+ owner uint
+ rel_vc Vc
+ sig_vc Vc
+
+struct AtomicEntry:
+ addr uint
+ vc Vc
+
+struct RaceHit:
+ kind byte
+ other_tid uint
+ addr uint
+
+struct RaceState:
+ page_map word[4096]
+ at_page_cnt byte[4096]
+ slabs Vec<uint>
+ rd_vcs Vec<Vc>
+ rd_free Vec<uint>
+ atomics Vec<AtomicEntry>
+ at_cnt uint
+
+struct SchedCfg:
+ seed, rng, sync_ops, burst, burst_lim, quantum, step_rem uint
+ prio uint[32]
+ preempt_pts uint[4]
+ n_pts, pt_idx uint
+
+vc_copy(dst *Vc, src const *Vc):
+ for i..MAX_THREADS: dst.c[i] = src.c[i]
+
+vc_join(dst *Vc, src const *Vc):
+ for i..MAX_THREADS:
+  if src.c[i] > dst.c[i]: dst.c[i] = src.c[i]
+
+ep_make(tid uint, clk word) word:
+ (((clk as uint) << 5) | (tid & TID_MASK)) as word & 0x7fffffff
+
+ep_hb(ep word, vc const *Vc) bool:
+ e = ep & 0x7fffffff
+ if e == 0: return true
+ (e >> 5) <= vc.c[(e & 31) as uint]
+
+race_close(rs *RaceState) uses alloc mem:
+ for i..rs.slabs.len:
+  p = rs.slabs[i]
+  if p != 0: trust { free(p as *byte) }
+ rs.slabs.close(); rs.rd_vcs.close(); rs.rd_free.close(); rs.atomics.close()
+
+_get_slab(rs *RaceState, pg uint, create bool) uint uses alloc mem:
+ si = rs.page_map[pg] as uint
+ if si != 0: return rs.slabs[si - 1]
+ if !create: return 0
+ bytes = PAGE_SIZE * 8
+ p = trust { raw = alloc(bytes); memzero(raw, bytes); raw as uint }
+ rs.slabs.push(p)
+ rs.page_map[pg] = rs.slabs.len as word
+ p
+
+_alloc_rd_vc(rs *RaceState) uint uses alloc:
+ if rs.rd_free.len > 0:
+  idx = rs.rd_free[rs.rd_free.len - 1]
+  rs.rd_free.len--
+  rs.rd_vcs[idx] = Vc{}
+  return idx
+ idx = rs.rd_vcs.len
+ rs.rd_vcs.push(Vc{})
+ idx
+
+_free_rd_vc(rs *RaceState, vi uint) uses alloc:
+ rs.rd_free.push(vi)
+
+race_check_read(rs *RaceState, mem_base, addr, n, tid uint, vc const *Vc) RaceHit uses alloc mem:
+ if n == 0: return RaceHit{}
+ cur_ep = ep_make(tid, vc.c[tid])
+ rem = n; cur = addr
+ while rem > 0:
+  off_all = cur - mem_base
+  pg = off_all >> PAGE_SHIFT
+  po = off_all & PAGE_MASK
+  take = PAGE_SIZE - po
+  if take > rem: take = rem
+  slab_u = _get_slab(rs, pg, true)
+  for k..take:
+   cell = trust { (slab_u as *uint)[po + k] }
+   rd = (cell >> 32) as word
+   if rd == cur_ep: continue
+   wr = (cell & 0xffffffff) as word
+   if !ep_hb(wr, vc):
+    return RaceHit{kind=RACE_WR other_tid=(wr & 31) as uint addr=cur + k}
+   nrd = rd
+   if rd == 0: nrd = cur_ep
+   elif (rd & RD_SHARED) == 0:
+    if ep_hb(rd, vc): nrd = cur_ep
+    else:
+     vi = _alloc_rd_vc(rs)
+     rs.rd_vcs[vi].c[(rd & 31) as uint] = rd >> 5
+     rs.rd_vcs[vi].c[tid] = vc.c[tid]
+     nrd = RD_SHARED | (vi as word)
+   else:
+    vi = (rd & 0x7fffffff) as uint
+    rs.rd_vcs[vi].c[tid] = vc.c[tid]
+   trust { (slab_u as *uint)[po + k] = (wr as uint) | ((nrd as uint) << 32) }
+  cur += take; rem -= take
+ RaceHit{}
+
+race_check_write(rs *RaceState, mem_base, addr, n, tid uint, vc const *Vc, nthreads uint) RaceHit uses alloc mem:
+ if n == 0: return RaceHit{}
+ cur_ep = ep_make(tid, vc.c[tid])
+ cur_cell = cur_ep as uint
+ rem = n; cur = addr
+ while rem > 0:
+  off_all = cur - mem_base
+  pg = off_all >> PAGE_SHIFT
+  po = off_all & PAGE_MASK
+  take = PAGE_SIZE - po
+  if take > rem: take = rem
+  slab_u = _get_slab(rs, pg, true)
+  for k..take:
+   cell = trust { (slab_u as *uint)[po + k] }
+   wr = (cell & 0xffffffff) as word
+   rd = (cell >> 32) as word
+   if wr == cur_ep && (rd == 0 || rd == cur_ep):
+    if rd != 0: trust { (slab_u as *uint)[po + k] = cur_cell }
+    continue
+   if !ep_hb(wr, vc):
+    return RaceHit{kind=RACE_WW other_tid=(wr & 31) as uint addr=cur + k}
+   if rd != 0:
+    if (rd & RD_SHARED) == 0:
+     if !ep_hb(rd, vc):
+      return RaceHit{kind=RACE_RW other_tid=(rd & 31) as uint addr=cur + k}
+    else:
+     vi = (rd & 0x7fffffff) as uint
+     for t..nthreads:
+      if rs.rd_vcs[vi].c[t] > vc.c[t]:
+       return RaceHit{kind=RACE_RW other_tid=t addr=cur + k}
+     _free_rd_vc(rs, vi)
+   trust { (slab_u as *uint)[po + k] = cur_cell }
+  cur += take; rem -= take
+ RaceHit{}
+
+_at_hash(addr uint) uint:
+ x = addr ^ (addr >> 30)
+ x = x * 0xbf58476d1ce4e5b9
+ x ^ (x >> 27)
+
+_at_rehash(rs *RaceState, ncap uint) uses alloc mem:
+ old = vec.with_cap<AtomicEntry>(ncap)
+ for _..ncap: old.push(AtomicEntry{})
+ mask = ncap - 1
+ for i..rs.atomics.len:
+  e = rs.atomics[i]
+  if e.addr > 1:
+   slot = _at_hash(e.addr) & mask
+   while old[slot].addr != 0: slot = (slot + 1) & mask
+   old[slot] = e
+ prev = vec.new<AtomicEntry>()
+ trust:
+  memcpy((&prev) as *byte, (&rs.atomics) as const *byte, Vec<AtomicEntry>.size)
+  memcpy((&rs.atomics) as *byte, (&old) as const *byte, Vec<AtomicEntry>.size)
+  memzero((&old) as *byte, Vec<AtomicEntry>.size)
+ prev.close()
+
+_at_find(rs *RaceState, addr uint) uint:
+ if rs.atomics.len == 0: return NO
+ mask = rs.atomics.len - 1
+ slot = _at_hash(addr) & mask
+ for _..rs.atomics.len:
+  k = rs.atomics[slot].addr
+  if k == 0: return NO
+  if k == addr: return slot
+  slot = (slot + 1) & mask
+ NO
+
+_at_upsert(rs *RaceState, mem_base, addr uint, vc const *Vc) uses alloc mem:
+ if rs.atomics.len == 0: _at_rehash(rs, 64)
+ elif (rs.at_cnt + 1) * 5 >= rs.atomics.len * 3: _at_rehash(rs, rs.atomics.len * 2)
+ mask = rs.atomics.len - 1
+ slot = _at_hash(addr) & mask
+ tomb = NO
+ while true:
+  k = rs.atomics[slot].addr
+  if k == addr { vc_copy(&rs.atomics[slot].vc, vc); return }
+  if k == 0: break
+  if k == 1 && tomb == NO: tomb = slot
+  slot = (slot + 1) & mask
+ dst = if tomb != NO: tomb else: slot
+ rs.atomics[dst].addr = addr
+ vc_copy(&rs.atomics[dst].vc, vc)
+ rs.at_cnt++
+ pg = (addr - mem_base) >> PAGE_SHIFT
+ if pg < NUM_PAGES && rs.at_page_cnt[pg] < 255: rs.at_page_cnt[pg]++
+
+_at_clear_range(rs *RaceState, mem_base, lo, hi uint):
+ if rs.atomics.len == 0 || rs.at_cnt == 0: return
+ for i..rs.atomics.len:
+  a = rs.atomics[i].addr
+  if a > 1 && a >= lo && a < hi:
+   rs.atomics[i].addr = 1
+   rs.at_cnt--
+   pg = (a - mem_base) >> PAGE_SHIFT
+   if pg < NUM_PAGES && rs.at_page_cnt[pg] > 0 && rs.at_page_cnt[pg] < 255: rs.at_page_cnt[pg]--
+
+race_clear(rs *RaceState, mem_base, addr, n uint) uses alloc mem:
+ if n == 0: return
+ rem = n; cur = addr; hit_at = false
+ while rem > 0:
+  off_all = cur - mem_base
+  pg = off_all >> PAGE_SHIFT
+  po = off_all & PAGE_MASK
+  take = PAGE_SIZE - po
+  if take > rem: take = rem
+  if pg < NUM_PAGES:
+   if rs.at_page_cnt[pg] > 0: hit_at = true
+   si = rs.page_map[pg] as uint
+   if si != 0:
+    slab_u = rs.slabs[si - 1]
+    for k..take:
+     cell = trust { (slab_u as *uint)[po + k] }
+     if cell != 0:
+      rd = (cell >> 32) as word
+      if (rd & RD_SHARED) != 0: _free_rd_vc(rs, (rd & 0x7fffffff) as uint)
+      trust { (slab_u as *uint)[po + k] = 0 }
+  cur += take; rem -= take
+ if hit_at: _at_clear_range(rs, mem_base, addr, addr + n)
+
+race_atomic(rs *RaceState, mem_base, addr, tid uint, vc *Vc, nthreads uint, do_acq, do_rel bool) RaceHit uses alloc mem:
+ if do_acq:
+  si = _at_find(rs, addr)
+  if si != NO: vc_join(vc, &rs.atomics[si].vc)
+ cur_ep = ep_make(tid, vc.c[tid])
+ at_cell = (WR_ATOMIC | cur_ep) as uint
+ rem = 8; cur = addr
+ while rem > 0:
+  off_all = cur - mem_base
+  pg = off_all >> PAGE_SHIFT
+  po = off_all & PAGE_MASK
+  take = PAGE_SIZE - po
+  if take > rem: take = rem
+  slab_u = _get_slab(rs, pg, do_rel)
+  if slab_u != 0:
+   for k..take:
+    cell = trust { (slab_u as *uint)[po + k] }
+    wr = (cell & 0xffffffff) as word
+    rd = (cell >> 32) as word
+    if (wr & WR_ATOMIC) == 0 && !ep_hb(wr, vc):
+     return RaceHit{kind=if do_rel: RACE_AT_W else: RACE_AT_R other_tid=(wr & 31) as uint addr=cur + k}
+    if do_rel:
+     if rd != 0:
+      if (rd & RD_SHARED) == 0:
+       if !ep_hb(rd, vc):
+        return RaceHit{kind=RACE_AT_W other_tid=(rd & 31) as uint addr=cur + k}
+      else:
+       vi = (rd & 0x7fffffff) as uint
+       for t..nthreads:
+        if rs.rd_vcs[vi].c[t] > vc.c[t]:
+         return RaceHit{kind=RACE_AT_W other_tid=t addr=cur + k}
+       _free_rd_vc(rs, vi)
+     trust { (slab_u as *uint)[po + k] = at_cell }
+  cur += take; rem -= take
+ if do_rel: _at_upsert(rs, mem_base, addr, vc)
+ vc.c[tid]++
+ RaceHit{}
+
+_next_rng(sc *SchedCfg) uint:
+ sc.rng += 0x9e3779b97f4a7c15
+ z = sc.rng
+ z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+ z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+ z ^ (z >> 31)
+
+sched_init(sc *SchedCfg, seed uint):
+ sc.seed = seed
+ sc.rng = seed * 0x9e3779b97f4a7c15 + 0x517cc1b727220a95
+ sc.sync_ops = 0; sc.burst = 0; sc.pt_idx = 0; sc.n_pts = 0
+ for i..MAX_THREADS: sc.prio[i] = i + 1
+ if seed == 0 { sc.burst_lim = 4; sc.quantum = 256 }
+ elif seed == 1 { sc.burst_lim = 1; sc.quantum = 64 }
+ elif seed == 2 { sc.burst_lim = 1; sc.quantum = 32 }
+ else:
+  for i..MAX_THREADS:
+   j = i + (_next_rng(sc) % (MAX_THREADS - i))
+   t = sc.prio[i]; sc.prio[i] = sc.prio[j]; sc.prio[j] = t
+  d = 1 + ((seed - 3) % 3)
+  sc.n_pts = d
+  hor = if seed < 8: 24 elif seed < 16: 96 elif seed < 32: 256 else: 1024
+  for k..d { rv = _next_rng(sc); sc.preempt_pts[k] = 1 + (rv % hor) }
+  for i..d:
+   for j in (i + 1)..d:
+    if sc.preempt_pts[j] < sc.preempt_pts[i] { t = sc.preempt_pts[i]; sc.preempt_pts[i] = sc.preempt_pts[j]; sc.preempt_pts[j] = t }
+  sc.burst_lim = 1 + (_next_rng(sc) % 4)
+  sc.quantum = 16 + (_next_rng(sc) % 96)
+ sc.step_rem = sc.quantum
+
+sched_on_sync(sc *SchedCfg, strong bool) bool:
+ sc.sync_ops++
+ sc.burst += if strong: 2 else: 1
+ if sc.seed >= 3 && sc.pt_idx < sc.n_pts && sc.sync_ops >= sc.preempt_pts[sc.pt_idx]:
+  sc.pt_idx++; sc.burst = 0; return true
+ if sc.burst >= sc.burst_lim:
+  sc.burst = 0
+  if sc.seed >= 3: sc.burst_lim = 1 + (_next_rng(sc) % 4)
+  return true
+ false
+
+sched_pick(sc *SchedCfg, cur uint, runnable const *byte, n uint, prefer_other bool) uint uses mem:
+ if n == 0: return NO
+ if sc.seed == 0 || sc.seed == 1:
+  for off in 1..(n + 1):
+   t = (cur + off) % n
+   if runnable[t] != 0: return t
+  return NO
+ if sc.seed == 2:
+  for off in 1..(n + 1):
+   t = (cur + n - (off % n)) % n
+   if runnable[t] != 0: return t
+  return NO
+ if prefer_other && cur < MAX_THREADS:
+  sc.prio[cur] = 0
+  for i..n: sc.prio[i]++
+ best = NO; best_p = 0
+ for off in 1..(n + 1):
+  t = (cur + off) % n
+  if runnable[t] == 0: continue
+  p = sc.prio[t] + (if prefer_other && t == cur: 0 else: 1000)
+  if best == NO || p > best_p { best = t; best_p = p }
+ best
+
+sched_pick_waiter(sc *SchedCfg, waiters const *uint, n uint) uint:
+ if n <= 1: return 0
+ if sc.seed == 0: return 0
+ if sc.seed == 2: return n - 1
+ _next_rng(sc) % n
+
+_parse_u_strict(s str) ?uint:
+ if s.len == 0 || str.contains(s, "_"): return none
+ str.parse_u64(s) !_ { return none }
+
+parse_interleave(arg str, out *uint) bool:
+ if arg == "--interleave" { *out = DEF_INTERLEAVE; return true }
+ if str.starts_with(arg, "--interleave="):
+  if v = _parse_u_strict(arg[13..]):
+   if v >= 1 && v <= 100000 { *out = v; return true }
+  *out = NO
+  return true
+ false
+
+resolve_interleave(cli_n uint) (uint, uint) uses io:
+ if ps = os.env("QQ_INTERLEAVE_SEED"):
+  if sv = _parse_u_strict(ps): return (1, sv)
+ if cli_n > 0: return (cli_n, NO)
+ if es = os.env("QQ_INTERLEAVE"):
+  if ev = _parse_u_strict(es):
+   if ev >= 1 && ev <= 100000: return (ev, NO)
+ (1, NO)
+
+race_kind_name(k byte) str:
+ if k == RACE_WW: "write-write"
+ elif k == RACE_WR: "write-read"
+ elif k == RACE_RW: "read-write"
+ elif k == RACE_AT_W: "atomic-write vs plain"
+ elif k == RACE_AT_R: "atomic-read vs plain-write"
+ else: "data"
+
+push_hex(b *Buf, v uint) uses alloc:
+ b.push("0x")
+ digs = "0123456789abcdef"
+ started = false; sh = 60
+ while true:
+  d = (v >> sh) & 0xf
+  if d != 0 || started || sh == 0 { b.push_byte(digs[d]); started = true }
+  if sh == 0: break
+  sh -= 4

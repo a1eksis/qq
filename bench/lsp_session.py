@@ -10,7 +10,11 @@ import subprocess
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+if __package__:
+    from .query_session import ROOT, stdio_process
+else:
+    from query_session import ROOT, stdio_process
+
 URI = "file:///tmp/qq%20editor.qq"
 
 
@@ -227,22 +231,23 @@ def check(c):
 
 
 def check_bindings(c):
-    src = ("pick(x uint) uint:\n if x==0:\n  x uint=x+1\n  x=x+1\n  return x\n"
+    src = ("pick(x uint) uint:\n if x==0:\n  x uint=x+1\n  x=x+1\n  cb=move || { x }; return cb()\n"
            " x,y=(x+1,x)\n inc=|x uint| x+1\n inc(y)+x\n"
            "value() uint: 1\ninspect() uint:\n value uint=value()\n value\n"
            "broken(): _=missing_name\n")
     diag, = c.edit("Open", src, 1)
     assert diag["code"] == "E108" and diag["range"]["start"]["line"] == 12, diag
     for line, col, target in (
-        (2, 9, span(0, 5, 6)), (2, 2, span(2, 2, 3)), (4, 9, span(2, 2, 3)),
+        (2, 9, span(0, 5, 6)), (2, 2, span(2, 2, 3)), (4, 15, span(2, 2, 3)),
         (6, 14, span(6, 6, 7)), (7, 5, span(5, 3, 4)), (7, 8, span(0, 5, 6)),
         (10, 12, span(8, 0, 5)), (11, 1, span(10, 1, 6)),
     ):
         hit = c.definition(line, col)
         assert hit == {"uri": URI, "range": target}, (line, col, hit)
-    assert c.at("documentHighlight", 4, 9) == [
-        {"range": span(row, col, col + 1)} for row, col in ((2, 2), (3, 2), (3, 4), (4, 9))
+    assert c.at("documentHighlight", 4, 15) == [
+        {"range": span(row, col, col + 1)} for row, col in ((2, 2), (3, 2), (3, 4), (4, 15))
     ]
+    assert c.at("signatureHelp", 4, 30)["signatures"][0]["label"] == "cb() uint"
     assert "value() uint" not in (c.hover(11, 2) or "")
     assert not c.edit("Close")
 
@@ -605,54 +610,40 @@ def benchmark(c, n):
         print(json.dumps({"command": cmd, "requests": n, "median_ns": statistics.median(times)}))
 
 
-def run(qq, n, client=None, quickfix=False):
+def run(qq, version, client=None, quickfix=False, n=0):
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
-    with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen([qq, "lsp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
-        try:
-            c = Client(proc)
-            init = c.call("initialize", {"capabilities": client or {}})
-            version = init["serverInfo"]["version"]
-            assert subprocess.check_output([qq, "--version"], text=True).strip() == f"qq {version}"
-            for manifest in ("Cargo.toml", "selfhost/qq.toml"):
-                assert f'version = "{version}"' in (ROOT / manifest).read_text().splitlines(), manifest
-            caps = init["capabilities"]
-            assert caps["textDocumentSync"] == 1 and caps.get("positionEncoding", "utf-16") == "utf-16"
-            c.send("initialized", {})
-            text = (client or {}).get("textDocument", {})
-            check_borrow(c, text.get("publishDiagnostics", {}).get("relatedInformation", False))
-            if client is None or "documentSymbol" in text:
-                assert caps["documentSymbolProvider"], caps
-                check_symbols(c, "documentSymbol" in text)
-            if quickfix:
-                assert caps["codeActionProvider"]["codeActionKinds"] == ["quickfix"], caps
-                check_fixes(c)
-            else:
-                assert not caps.get("codeActionProvider"), caps
-            if client is None:
-                assert caps["definitionProvider"] is True or isinstance(caps["definitionProvider"], dict), caps
-                assert caps["referencesProvider"] and caps["documentHighlightProvider"], caps
-                assert isinstance(caps["completionProvider"], dict), caps
-                check(c)
-                check_imports(c)
-                check_bindings(c)
-                assert {"(", ","} <= set(caps["signatureHelpProvider"]["triggerCharacters"]), caps
-                check_signatures(c)
-                print("LSP session checks passed", flush=True)
-            if n:
-                benchmark(c, n)
-            assert c.call("shutdown", None) is None
-            c.send("exit", None)
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0 and not c.pending and not proc.stdout.read()
-            err.seek(0)
-            assert not err.read(500)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            proc.stdin.close()
-            proc.stdout.close()
+    with stdio_process([qq, "lsp"], env=env) as proc:
+        c = Client(proc)
+        init = c.call("initialize", {"capabilities": client or {}})
+        assert init["serverInfo"]["version"] == version, init["serverInfo"]
+        caps = init["capabilities"]
+        assert caps["textDocumentSync"] == 1 and caps.get("positionEncoding", "utf-16") == "utf-16"
+        c.send("initialized", {})
+        text = (client or {}).get("textDocument", {})
+        check_borrow(c, text.get("publishDiagnostics", {}).get("relatedInformation", False))
+        if client is None or "documentSymbol" in text:
+            assert caps["documentSymbolProvider"], caps
+            check_symbols(c, "documentSymbol" in text)
+        if quickfix:
+            assert caps["codeActionProvider"]["codeActionKinds"] == ["quickfix"], caps
+            check_fixes(c)
+        else:
+            assert not caps.get("codeActionProvider"), caps
+        if client is None:
+            assert caps["definitionProvider"] is True or isinstance(caps["definitionProvider"], dict), caps
+            assert caps["referencesProvider"] and caps["documentHighlightProvider"], caps
+            assert isinstance(caps["completionProvider"], dict), caps
+            check(c)
+            check_imports(c)
+            check_bindings(c)
+            assert {"(", ","} <= set(caps["signatureHelpProvider"]["triggerCharacters"]), caps
+            check_signatures(c)
+            print("LSP session checks passed", flush=True)
+        if n:
+            benchmark(c, n)
+        assert c.call("shutdown", None) is None
+        c.send("exit", None)
+        assert not c.pending, c.pending[:500]
 
 
 if __name__ == "__main__":
@@ -664,12 +655,16 @@ if __name__ == "__main__":
     if args.n < 1:
         parser.error("choose at least one request")
     qq = args.qq.resolve()
+    name, version = subprocess.check_output([qq, "--version"], text=True, timeout=10).strip().split(" ", 1)
+    assert name == "qq", name
+    for manifest in ("Cargo.toml", "selfhost/qq.toml"):
+        assert f'version = "{version}"' in (ROOT / manifest).read_text().splitlines(), manifest
     literal = {"codeActionKind": {"valueSet": ["quickfix"]}}
     actions = {"textDocument": {"codeAction": {"codeActionLiteralSupport": literal}}}
     changes = {"workspace": {"workspaceEdit": {"documentChanges": True}}}
-    run(qq, 0, actions)
+    run(qq, version, actions)
     symbols = {"hierarchicalDocumentSymbolSupport": True, "symbolKind": {"valueSet": list(range(1, 27))}}
-    run(qq, 0, {**changes, "textDocument": {"publishDiagnostics": {"relatedInformation": True},
-                                          "documentSymbol": symbols}})
-    run(qq, 0, {**actions, **changes}, quickfix=True)
-    run(qq, args.n if args.bench else 0)
+    run(qq, version, {**changes, "textDocument": {"publishDiagnostics": {"relatedInformation": True},
+                                                "documentSymbol": symbols}})
+    run(qq, version, {**actions, **changes}, quickfix=True)
+    run(qq, version, n=args.n if args.bench else 0)

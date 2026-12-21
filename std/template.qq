@@ -38,7 +38,8 @@ enum _VKind: vstr,vint,vbool,vlist
 
 struct _Var: koff,klen uint,kind _VKind,a,b,tail uint
 struct _Item: voff,vlen,fhead,next uint
-struct _Field: koff,klen,voff,vlen,next uint
+// Each value immediately follows its key in the pool.
+struct _Field: koff,klen,vlen,next uint
 
 /// Template rendering context storing strings, integers, booleans, string lists, and row lists.
 struct Ctx:
@@ -112,10 +113,10 @@ Ctx.push_row(k str) uint uses alloc:
 Ctx.row_set(row_id uint,field,val str) uses alloc:
  if row_id==0||row_id > _items.len: return
  ko,kl=_intern(&_pool,field)
- vo,vl=_intern(&_pool,val)
- i=row_id - 1
- _fields.push(_Field{koff=ko klen=kl voff=vo vlen=vl next=_items[i].fhead})
- _items[i].fhead=_fields.len
+ _pool.push(val)
+ row=&_items[row_id - 1]
+ _fields.push(_Field{koff=ko klen=kl vlen=val.len next=row.fhead})
+ row.fhead=_fields.len
 
 enum _OpKind: lit,var_,raw_var,if_,elif_,else_,end_if,for_,for_else,end_for
 
@@ -162,18 +163,14 @@ _trim_prev_lit(ops *Vec<_Op>,pool const *Buf):
 
 _split_word(s str) (str,str):
  i=0
- while i < s.len&&!(s[i] in ' ','\t','\r','\n'): i++
+ while i<s.len&&!str.is_space(s[i]): i++
  (s[..i],str.trim_left(s[i..]))
 
-_parse_cond(rest str) (bool,str)!bad_tmpl:
- w,r=_split_word(rest)
- if w=="not":
-  k=str.trim(r)
-  if !_valid_expr(k): fail bad_tmpl
-  return (true,k)
- k=str.trim(rest)
+_parse_expr(s,prefix str) (bool,str)!bad_tmpl:
+ tagged=str.starts_with(s,prefix)&&(s.len==prefix.len||str.is_space(s[prefix.len]))
+ k=if tagged: str.trim_left(s[prefix.len..]) else: s
  if !_valid_expr(k): fail bad_tmpl
- (false,k)
+ (tagged,k)
 
 /// Pre-compiles template source `src` into bytecode, strictly validating all tags,
 /// expressions, block nesting (`<= 32`), and delimiters.
@@ -208,33 +205,27 @@ compile(src str) Template!bad_tmpl uses alloc:
   body=str.trim(raw_body)
   if body.len==0: fail bad_tmpl
   if kind_ch=='{':
-   w,r=_split_word(body)
-   if w=="raw":
-    k=str.trim(r)
-    if !_valid_expr(k): fail bad_tmpl
-    ko,kl=_intern(&pool,k)
-    ops.push(_Op{kind=_OpKind.raw_var a=ko b=kl})
-   else:
-    if !_valid_expr(body): fail bad_tmpl
-    ko,kl=_intern(&pool,body)
-    ops.push(_Op{kind=_OpKind.var_ a=ko b=kl})
+   raw,k=_parse_expr(body,"raw")?
+   ko,kl=_intern(&pool,k)
+   kind=if raw: _OpKind.raw_var else: _OpKind.var_
+   ops.push(_Op{=kind a=ko b=kl})
    continue
   kw,rest=_split_word(body)
-  if kw=="if":
-   if sp>=_MAX_DEPTH: fail bad_tmpl
-   neg,k=_parse_cond(rest)?
-   ko,kl=_intern(&pool,k)
+  first=kw=="if"
+  if first||kw=="elif":
    idx=ops.len
-   ops.push(_Op{kind=_OpKind.if_ a=ko b=kl c=if neg: 1 else: 0})
-   stack[sp]=_Frame{is_for=false head_op=idx prev_br=idx has_else=false};sp++
-  elif kw=="elif":
-   if sp==0||stack[sp - 1].is_for||stack[sp - 1].has_else: fail bad_tmpl
-   neg,k=_parse_cond(rest)?
+   if first:
+    if sp>=_MAX_DEPTH: fail bad_tmpl
+    stack[sp]=_Frame{head_op=idx prev_br=idx}
+    sp++
+   else:
+    if sp==0||stack[sp - 1].is_for||stack[sp - 1].has_else: fail bad_tmpl
+    ops[stack[sp - 1].prev_br].jump=idx
+    stack[sp - 1].prev_br=idx
+   neg,k=_parse_expr(rest,"not")?
    ko,kl=_intern(&pool,k)
-   idx=ops.len
-   ops[stack[sp - 1].prev_br].jump=idx
-   ops.push(_Op{kind=_OpKind.elif_ a=ko b=kl c=if neg: 1 else: 0})
-   stack[sp - 1].prev_br=idx
+   kind=if first: _OpKind.if_ else: _OpKind.elif_
+   ops.push(_Op{=kind a=ko b=kl c=neg as uint})
   elif kw=="else":
    if rest.len!=0||sp==0||stack[sp - 1].has_else: fail bad_tmpl
    idx=ops.len
@@ -245,8 +236,7 @@ compile(src str) Template!bad_tmpl uses alloc:
   elif kw=="for":
    if sp>=_MAX_DEPTH: fail bad_tmpl
    vname,r1=_split_word(rest)
-   in_kw,r2=_split_word(r1)
-   lname=str.trim(r2)
+   in_kw,lname=_split_word(r1)
    if !_valid_ident(vname)||vname=="loop"||in_kw!="in"||!_valid_expr(lname): fail bad_tmpl
    vo,vl=_intern(&pool,vname);lo,ll=_intern(&pool,lname)
    idx=ops.len
@@ -259,20 +249,17 @@ compile(src str) Template!bad_tmpl uses alloc:
    ops[fr.prev_br].jump=end_idx
    if fr.is_for: ops.push(_Op{kind=_OpKind.end_for jump=fr.head_op})
    else:
-    // Patch every `if`/`elif` branch inside this `if` to skip past `else` on true completion
-    // handled at runtime by `else_.jump = end_idx`; also patch `end_if`.
+    // Follow this frame's branch links. A taken branch skips later elifs.
+    k=ops[fr.head_op].jump
+    while k<end_idx&&ops[k].kind==_OpKind.elif_:
+     ops[k].d=end_idx
+     k=ops[k].jump
     ops.push(_Op{kind=_OpKind.end_if})
-    // Record `end_idx` on all `elif_` slots via `d` so a taken branch jumps directly to `end_if`.
-    k=fr.head_op
-    while k < end_idx:
-     if ops[k].kind==_OpKind.if_||ops[k].kind==_OpKind.elif_:
-      if ops[k].d==0: ops[k].d=end_idx
-     k++
   else: fail bad_tmpl
  if sp!=0: fail bad_tmpl
  Template{_ops=ops _pool=pool}
 
-struct _Loop: for_op,voff,vlen,item_id,idx,count uint
+struct _Loop: for_op uint,name str,item_id,idx,count uint
 
 _view(pool const *Buf,off,len uint) str:
  if len==0: "" else: pool.as_str()[off..off+len]
@@ -285,31 +272,34 @@ _lookup_field(ctx const *Ctx,item_id uint,fld str) ?str:
  ps=ctx._pool.as_str();cur=ctx._items[item_id - 1].fhead
  while cur!=0:
   f=ctx._fields[cur - 1]
-  if f.klen==fld.len&&(f.klen==0||ps[f.koff..f.koff+f.klen]==fld):
-   return ps[f.voff..f.voff+f.vlen]
+  if f.klen==fld.len:
+   start=f.koff+f.klen
+   if ps[f.koff..start]==fld: return ps[start..start+f.vlen]
   cur=f.next
  none
 
-_resolve(tpool const *Buf,ctx const *Ctx,loops const []_Loop,ldepth uint,expr str) _Res:
- if ldepth > 0:
-  top=loops[ldepth - 1]
+_resolve(ctx const *Ctx,loops const []_Loop,expr str) _Res:
+ k=loops.len
+ if k>0&&str.starts_with(expr,"loop."):
+  top=loops[k - 1]
   if expr=="loop.index": return _Res{kind=_ResKind.rint iv=(top.idx+1) as int}
   if expr=="loop.index0": return _Res{kind=_ResKind.rint iv=top.idx as int}
   if expr=="loop.first": return _Res{kind=_ResKind.rbool bv=(top.idx==0)}
   if expr=="loop.last": return _Res{kind=_ResKind.rbool bv=(top.idx+1==top.count)}
   if expr=="loop.len": return _Res{kind=_ResKind.rint iv=top.count as int}
-  k=ldepth
-  while k > 0:
-   k--;lp=loops[k];vn=_view(tpool,lp.voff,lp.vlen)
-   if expr==vn:
-    it=ctx._items[lp.item_id - 1]
-    if it.fhead!=0: return _Res{kind=_ResKind.rbool bv=true}
-    s=_view(&ctx._pool,it.voff,it.vlen)
-    return _Res{kind=_ResKind.rstr =s}
-   if expr.len > vn.len+1&&expr[..vn.len]==vn&&expr[vn.len]=='.':
-    if fv=_lookup_field(ctx,lp.item_id,expr[vn.len+1..]):
-     return _Res{kind=_ResKind.rstr s=fv}
-    return _Res{kind=_ResKind.rnone}
+ while k > 0:
+  k--
+  lp=loops[k]
+  vn=lp.name
+  if expr==vn:
+   it=ctx._items[lp.item_id - 1]
+   if it.fhead!=0: return _Res{kind=_ResKind.rbool bv=true}
+   s=_view(&ctx._pool,it.voff,it.vlen)
+   return _Res{kind=_ResKind.rstr =s}
+  if expr.len > vn.len+1&&expr[..vn.len]==vn&&expr[vn.len]=='.':
+   if fv=_lookup_field(ctx,lp.item_id,expr[vn.len+1..]):
+    return _Res{kind=_ResKind.rstr s=fv}
+   return _Res{kind=_ResKind.rnone}
  if i=ctx._find_var(expr):
   v=ctx._vars[i]
   match v.kind:
@@ -337,6 +327,7 @@ _emit_res(r _Res,html bool,out *Buf) uses alloc:
 
 Template._render(ctx const *Ctx,out *Buf,html bool)!bad_tmpl uses alloc:
  saved=out.len
+ source=_pool.as_str()
  loops _Loop[32];ldepth=0
  branch_taken bool[32];bdepth=0
  pc=0;steps=0;nops=_ops.len
@@ -345,49 +336,42 @@ Template._render(ctx const *Ctx,out *Buf,html bool)!bad_tmpl uses alloc:
   if steps > _MAX_STEPS||out.len - saved > _MAX_OUTPUT {out.truncate(saved);fail bad_tmpl}
   op=_ops[pc]
   match op.kind:
-   .lit {out.push(_view(&_pool,op.a,op.b));pc++}
-   .var_ {_emit_res(_resolve(&_pool,ctx,loops[..],ldepth,_view(&_pool,op.a,op.b)),html,out);pc++}
-   .raw_var {_emit_res(_resolve(&_pool,ctx,loops[..],ldepth,_view(&_pool,op.a,op.b)),false,out);pc++}
-   .if_:
-    r=_resolve(&_pool,ctx,loops[..],ldepth,_view(&_pool,op.a,op.b))
-    ok=_is_truthy(r);if op.c!=0: ok=!ok
-    branch_taken[bdepth]=ok;bdepth++
+   .lit {out.push(source[op.a..op.a+op.b]);pc++}
+   .var_,.raw_var:
+    r=_resolve(ctx,loops[..ldepth],source[op.a..op.a+op.b])
+    _emit_res(r,html&&op.kind==_OpKind.var_,out)
+    pc++
+   .if_,.elif_:
+    if op.kind==_OpKind.if_: bdepth++
+    elif branch_taken[bdepth - 1] {pc=op.d;continue}
+    r=_resolve(ctx,loops[..ldepth],source[op.a..op.a+op.b])
+    ok=_is_truthy(r)
+    if op.c!=0: ok=!ok
+    branch_taken[bdepth - 1]=ok
     pc=if ok: pc+1 else: op.jump
-   .elif_:
-    if branch_taken[bdepth - 1] {pc=op.d}
-    else:
-     r=_resolve(&_pool,ctx,loops[..],ldepth,_view(&_pool,op.a,op.b))
-     ok=_is_truthy(r);if op.c!=0: ok=!ok
-     branch_taken[bdepth - 1]=ok
-     pc=if ok: pc+1 else: op.jump
    .else_:
     if branch_taken[bdepth - 1] {pc=op.jump} else {branch_taken[bdepth - 1]=true;pc++}
    .end_if {bdepth--;pc++}
    .for_:
-    r=_resolve(&_pool,ctx,loops[..],ldepth,_view(&_pool,op.c,op.d))
+    r=_resolve(ctx,loops[..ldepth],source[op.c..op.c+op.d])
     if r.kind==_ResKind.rlist&&r.list_len > 0&&r.list_head!=0:
-     loops[ldepth]=_Loop{for_op=pc voff=op.a vlen=op.b item_id=r.list_head idx=0 count=r.list_len}
+     name=source[op.a..op.a+op.b]
+     loops[ldepth]=_Loop{for_op=pc =name item_id=r.list_head count=r.list_len}
      ldepth++;pc++
     else: pc=op.jump+1
-   .for_else:
-    // Reached at end of a non-empty loop iteration before the `else` block.
-    if ldepth > 0&&loops[ldepth - 1].for_op==op.a&&loops[ldepth - 1].idx+1 < loops[ldepth - 1].count:
-     cur=loops[ldepth - 1].item_id
-     loops[ldepth - 1].item_id=ctx._items[cur - 1].next
-     loops[ldepth - 1].idx++
-     pc=op.a+1
-    else:
-     if ldepth > 0&&loops[ldepth - 1].for_op==op.a: ldepth--
-     pc=op.jump+1
-   .end_for:
-    if ldepth > 0&&loops[ldepth - 1].for_op==op.jump:
-     if loops[ldepth - 1].idx+1 < loops[ldepth - 1].count:
-      cur=loops[ldepth - 1].item_id
-      loops[ldepth - 1].item_id=ctx._items[cur - 1].next
-      loops[ldepth - 1].idx++
-      pc=op.jump+1
-     else {ldepth--;pc++}
+   .for_else,.end_for:
+    // A non-empty loop skips its else block when its last item is rendered.
+    head=op.jump
+    if op.kind==_OpKind.for_else {head=op.a;pc=op.jump+1}
     else: pc++
+    if ldepth>0&&loops[ldepth - 1].for_op==head:
+     last=ldepth - 1
+     loops[last].idx++
+     if loops[last].idx<loops[last].count:
+      cur=loops[last].item_id
+      loops[last].item_id=ctx._items[cur - 1].next
+      pc=head+1
+     else: ldepth--
  if out.len - saved > _MAX_OUTPUT {out.truncate(saved);fail bad_tmpl}
 
 /// Renders pre-compiled HTML template with XSS-safe auto-escape into `out`.
@@ -449,7 +433,7 @@ test "template if/elif/else/not, whitespace trim, loops, nested loops, and rows"
   ["{% for u in users %}{{ u.name }}:{{ u.role }};{% end %}","Ada:eng;Bob:ops;"],
   ["{% for g in gs %}[{{ g }}:{% for x in tags %}{{ x }}{% end %}]{% end %}","[G1:a&lt;bc][G2:a&lt;bc]"],
   ["{% for g in gs %}{{ g }}({% for z in missing %}!{% else %}-{% end %}){% else %}NO{% end %}","G1(-)G2(-)"],
-  ["{% if staff %}{% if admin %}1{% elif staff %}2{% else %}3{% end %}{% else %}4{% end %}","2"]
+  ["{% if staff %}{% if admin %}1{% elif staff %}2{% elif staff %}3{% else %}4{% end %}X{% elif staff %}5{% else %}6{% end %}","2X"]
  ]:
   got=render_html(row[0],&c)?
   assert(got.as_str()==row[1])

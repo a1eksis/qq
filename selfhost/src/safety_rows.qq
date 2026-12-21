@@ -29,23 +29,35 @@ pkg survives(sc *SCtx,st *State,field uint,e BEdge) bool:
 pkg borrow(sc *SCtx, st *State, id uint) (uint,uint):
  sm=sc.sm; ex=sm.ctx.exprs[id]
  if ex.kind!=EK_INDEX: return (NO,0)
- cur=ex.a; ty=sm.einfo[cur].ty
- if ty==NO || sm.tys[ty].kind!=K_STRUCT: return (NO,0)
- elem=sm.vec_buf_elem(ty); if !safety_field.flat_record(sm,elem): return (NO,0)
+ _vector(sc,st,ex.a,false)
+
+_vector(sc *SCtx,st *State,base uint,whole bool) (uint,uint):
+ sm=sc.sm; ei=sm.einfo[base]
+ if ei.ty==NO || sm.tys[ei.ty].kind!=K_STRUCT: return (NO,0)
+ elem=sm.vec_buf_elem(ei.ty)
+ if !safety_field.flat_record(sm,elem): return (NO,0)
+ if whole:
+  // Growth can replace the allocation. An indirect sibling could still alias it.
+  if !(ei.rk in RK_FIELD,RK_SELF_FIELD) || sc.sum.is_owning_ty(sm,elem): return (NO,0)
+  budget=31
+  if !safety_field.isolated_fields(sm,ei.r1,&budget,true,false): return (NO,0)
+ cur=base
  if safety_cursor.self_field(sm,cur):
   return (safety_field.direct_param(sc,st,sc.self_vid),_PARAM_VEC|(sm.einfo[cur].r2+1))
  field=0
  while sm.ctx.exprs[cur].kind==EK_FIELD:
   if sm.einfo[cur].rk!=RK_FIELD: return (NO,0)
-  field=if cur==ex.a: sm.einfo[cur].r2+1 else: 0
+  field=if cur==base: sm.einfo[cur].r2+1 else: 0
   cur=sm.ctx.exprs[cur].a
  (safety_field.param_root(sc,st,cur),_PARAM_VEC|field)
 
 pkg write_slot(sc *SCtx,st *State,id,key uint) (uint,uint):
  sm=sc.sm
- if st.param_roots!=0 && key==(id|(1<<30)) && sm.ctx.exprs[id].kind==EK_INDEX:
-  root,f=borrow(sc,st,id)
-  if root!=NO && f!=_PARAM_VEC && (st.param_views & ~param_bit(sc,root))==0 && !sc.sum.is_owning_expr(sm,id):
+ if st.param_roots!=0:
+  indexed=key==(id|(1<<30)) && sm.ctx.exprs[id].kind==EK_INDEX
+  if indexed && sc.sum.is_owning_expr(sm,id): return (NO,0)
+  root,f=if indexed: borrow(sc,st,id) else: _vector(sc,st,id,true)
+  if root!=NO && f!=_PARAM_VEC && (st.param_views & ~param_bit(sc,root))==0:
    // A different pointer parameter might alias this one.
    sibling=false
    for e in st.borrows:
@@ -55,14 +67,20 @@ pkg write_slot(sc *SCtx,st *State,id,key uint) (uint,uint):
    if sibling: return (root,f)
  safety_field.slot(sc,st,id)
 
-// After a scalar write, casts and joins may have lost projection metadata.
-// Every outstanding view of a protected root must see an indirect mutation.
-pkg invalidate(sc *SCtx,st *State, vid, fi, ln, col uint) uses alloc:
+// A numeric store through a row pointer cannot retarget that pointer.
+_keeps_row(sc *SCtx,st *State,vid,key uint) bool:
+ sm=sc.sm; id=key^(1<<30)
+ if id>=sm.einfo.len || sm.einfo[id].rk!=RK_FIELD: return false
+ safety_cursor.number(sm,id) && safety_field.sole_borrow(st,vid)!=none
+
+// An indirect write still invalidates other views, even if a join lost their field.
+pkg invalidate(sc *SCtx,st *State,vid,fi,ln,col uint,key uint=NO) uses alloc:
  if st.param_roots==0: return
+ keep=_keeps_row(sc,st,vid,key)
  active=st.param_views
  for i..st.borrows.len:
   e=st.borrows[i]
-  if !param_vec(e.field): continue
+  if !param_vec(e.field) || (keep && e.src==vid): continue
   st.borrows[i].field=0
  if vid<st.flags.len && ((st.flags[vid]&FL_PAL)!=0 || safety_field.retained_param(st,vid)): active|=st.param_roots
  if active==0: return

@@ -82,6 +82,7 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
   valid = layout.valid(fc.sm, pending)
   if valid:
    nf0 = fc.sm.fns.len
+   owned.materialize(fc.sm)
    safety.check_safety_cg(&fc,0,nf0,true,flows)
    drop_plan.finalize_implicit_drops(&fc)
    if fc.indirect_close: safety.verify_cleanup_inputs(&fc,flows)
@@ -156,6 +157,7 @@ check_new_fns(fc *FnCtx, from uint) uses alloc mem io:
   _recheck(fc, &replay, cur, any_mr)
   _=coll.step_mono_se(sm, fc.ms0, fc.me0, true); fc.ms0 = sm.structs.len; fc.me0 = sm.enums.len
   end = sm.fns.len; unp0 = sm.drops.unp_drops.len; pend0 = sm.drops.pend_drops.len; rep0 = sm.drops.rep_acts.len
+  owned.materialize(sm)
   safety.check_safety_cg(fc,cur,end)
   resolve_drops(fc, cur, end, unp0, pend0, rep0)
   cur = end
@@ -271,7 +273,7 @@ _check_fn(fc *FnCtx, fid uint) bool:
  for i..f.par_n:
   pr = sm.fparams[f.par_s + i]; lid = fc.define(pr.name,pr.ty)
   if pr.origin!=0: closure.bind_param(fc, pr.origin)
-  if pr.use_fields { sid = sm.struct_of(pr.ty); if sid != NO: fc.withs.push(WithVar{=lid sid is_ptr=sm.is_ptr(pr.ty)}) }
+  if pr.use_fields { sid = sm.source_record(pr.ty); if sid != NO: fc.withs.push(WithVar{=lid sid is_ptr=sm.is_ptr(pr.ty)}) }
  for i..f.req_n: _=check_cond(fc, sm.ctx.ids[f.req_s + i])
  before = sm.ctx.errs; fc.in_inf_ret_tail = f.ret_inf
  tail = check_block(fc, f.body_s, f.body_n, if f.ret_inf || f.ret == T_VOID: NO else: f.ret)
@@ -340,9 +342,11 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   vid = closure.define_local(fc, st.s, vt, st.b, true); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = vt; return T_VOID
  if k == SK_ASSIGN { safety_chk.check_assign(fc, sid, st); return T_VOID }
  if k == SK_INCDEC:
+  before = ctx.errs
   tt = cexpr.check_expr_m(fc, st.a, NO, cexpr.MODE_WRITE); safety_chk.check_std_field_write(fc, st.a)
   if fc.sm.is_ptr(tt): fc.eff |= EFF_MEM
   if fc.report && is_const_lval(fc, st.a): safety_chk.report_const_write(fc, st, fc.sm.einfo[st.a].rk)
+  _ = numeric.invalid_operands(fc, before, st.file, st.line, st.col, tt)
   return T_VOID
  if k == SK_GUARD: _=check_cond(fc, st.a)
  if k == SK_FAIL || (k == SK_GUARD && st.b == GK_FAIL):
@@ -372,7 +376,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_MATCH: return check_match(fc, st.a, st.b, st.c, tail_exp, false)
  if k == SK_DEFER { sl = fc.loop_d; sd = fc.in_defer; fc.loop_d = 0; fc.in_defer = true; fc.push_scope(); _=check_block(fc, st.a, st.b, NO); fc.pop_scope(); fc.loop_d = sl; fc.in_defer = sd; return T_VOID }
  if k == SK_WITH:
-  et = cexpr.check_expr(fc, st.a, NO); st_id = fc.sm.struct_of(et)
+  et = cexpr.check_expr(fc, st.a, NO); st_id = fc.sm.source_record(et)
   if st_id != NO { lid = fc.define("__w", et); ip = fc.sm.is_ptr(et); fc.withs.push(WithVar{=lid sid=st_id is_ptr=ip depth=fc.depth}); fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = et; fc.sm.sinfo[sid].extra = st_id; fc.sm.sinfo[sid].flag = ip }
   elif fc.report && et != T_ERR: suggest.typed(fc.sm, "E110", st.file, st.line, st.col, "'with' expects a struct or pointer to struct, got", et)
   return T_VOID

@@ -273,7 +273,7 @@ impl Checker<'_> {
             self.emit_e132(sc, key, span, format!("cannot mutate '{on}' while computing an index or pointer offset"));
         }
         if !sc.iter_owners.is_empty() { self.check_iter_write(sc, (owner, index), via, key, span); }
-        sc.auto.string_records.remove(&owner);
+        sc.forget_records(owner);
         if st.borrows.is_empty() { return; }
         let (sp, raw) = (owner & SLICE_PARAM != 0, owner & !(SLICE_PARAM | ROW_TABLE));
         if sp && via.is_some_and(|t| self.copied_pointer(t)) { return; }
@@ -328,9 +328,7 @@ impl Checker<'_> {
                 .or_else(|| if assignment { self.scalar_write_slot(arena, target) } else { self.iter_forward(arena, sc, Some(target), key) })
         };
         if !st.fields.is_empty() || st.param_views != 0 {
-            let field = if indexed.is_some() {
-                self.row_write(arena, target, sc, st).filter(|_| !sum.is_owning_ty(&self.types, self.expr_ty[target.0 as usize]))
-            } else { self.inline_field(arena, target, sc, st, false) };
+            let field = self.write_slot(arena, target, indexed, sum, sc, st);
             if let Some((v, f)) = field { return self.invalidate_field(sc, st, (v, index), None, key, span, Some(f), false, None); }
         }
         let projection = if st.fields.is_empty() { None } else { self.cursor_write(arena, target, key, sum) };
@@ -411,7 +409,10 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     fn invalidate_vid_deep(&mut self, sc: &mut SCtx, st: &mut State, (v, index): IndexRoot,
         (expand_borrows, via, field, views): (bool, Option<WriteArg<'_>>, Option<usize>, bool), guard: Option<VarId>, key: u32, span: Span) {
-        if expand_borrows || st.param_alias.contains(&v) || st.retained.contains(&v) { st.invalidate_param_views(Some(v), Some(span)); }
+        if st.param_roots != 0 && (expand_borrows || st.param_alias.contains(&v) || st.retained.contains(&v)) {
+            let keep = self.keeps_row(st, v, key).then_some(v);
+            st.invalidate_rows(Some(v), Some(span), keep);
+        }
         if expand_borrows && let Some(mut bs) = st.borrows.get(&v).cloned() {
             if views { bs.retain(|&o| !st.inherited.contains(&(v, o))); }
             for o in bs { self.invalidate_field(sc, st, (o, None), Some((v, guard)), key, span, None, false, via); }

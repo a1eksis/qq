@@ -6,54 +6,48 @@ const PAD_KECCAK byte = 0x01
 const PAD_SHAKE byte = 0x1f
 
 
-const _RC uint[32] = [
+const _RC uint[24] = [
  0x1,0x8082,0x800000000000808a,0x8000000080008000,0x808b,0x80000001,0x8000000080008081,0x8000000000008009,
  0x8a,0x88,0x80008009,0x8000000a,0x8000808b,0x800000000000008b,0x8000000000008089,0x8000000000008003,
- 0x8000000000008002,0x8000000000000080,0x800a,0x800000008000000a,0x8000000080008081,0x8000000000008080,0x80000001,0x8000000080008008,
- 0,0,0,0,0,0,0,0
+ 0x8000000000008002,0x8000000000000080,0x800a,0x800000008000000a,0x8000000080008081,0x8000000000008080,0x80000001,0x8000000080008008
 ]
 
-_rc(r uint) uint: _RC[r&31]
-
-_keccak_f(st []uint):
- if st.len<25: return
- a0=st[0]; a1=st[1]; a2=st[2]; a3=st[3]; a4=st[4]
- a5=st[5]; a6=st[6]; a7=st[7]; a8=st[8]; a9=st[9]
- a10=st[10]; a11=st[11]; a12=st[12]; a13=st[13]; a14=st[14]
- a15=st[15]; a16=st[16]; a17=st[17]; a18=st[18]; a19=st[19]
- a20=st[20]; a21=st[21]; a22=st[22]; a23=st[23]; a24=st[24]
+// 24-round Keccak-f[1600] using lane-complementing transform S={0,5,8,14,16,20}
+// (eliminates 18/25 bitwise NOTs/round) and balanced-tree Theta column parity.
+_keccak_f(st *uint[25]):
+ a0=~(*st)[0]; a1=(*st)[1]; a2=(*st)[2]; a3=(*st)[3]; a4=(*st)[4]
+ a5=~(*st)[5]; a6=(*st)[6]; a7=(*st)[7]; a8=~(*st)[8]; a9=(*st)[9]
+ a10=(*st)[10]; a11=(*st)[11]; a12=(*st)[12]; a13=(*st)[13]; a14=~(*st)[14]
+ a15=(*st)[15]; a16=~(*st)[16]; a17=(*st)[17]; a18=(*st)[18]; a19=(*st)[19]
+ a20=~(*st)[20]; a21=(*st)[21]; a22=(*st)[22]; a23=(*st)[23]; a24=(*st)[24]
  for r..24:
-  // Theta (single `d` temp frees 4 registers for state lanes on AArch64)
-  c0=a0^a5^a10^a15^a20; c1=a1^a6^a11^a16^a21; c2=a2^a7^a12^a17^a22
-  c3=a3^a8^a13^a18^a23; c4=a4^a9^a14^a19^a24
+  c0=(a0^a5)^(a10^a15)^a20; c1=(a1^a6)^(a11^a16)^a21; c2=(a2^a7)^(a12^a17)^a22
+  c3=(a3^a8)^(a13^a18)^a23; c4=(a4^a9)^(a14^a19)^a24
   d=c4^((c1<<1)|(c1>>63)); a0^=d; a5^=d; a10^=d; a15^=d; a20^=d
   d=c0^((c2<<1)|(c2>>63)); a1^=d; a6^=d; a11^=d; a16^=d; a21^=d
   d=c1^((c3<<1)|(c3>>63)); a2^=d; a7^=d; a12^=d; a17^=d; a22^=d
   d=c2^((c4<<1)|(c4>>63)); a3^=d; a8^=d; a13^=d; a18^=d; a23^=d
   d=c3^((c0<<1)|(c0>>63)); a4^=d; a9^=d; a14^=d; a19^=d; a24^=d
-  // Rho + Pi (single 24-cycle in place, hardware ROR-friendly shifts)
-  t0=(a1<<1)|(a1>>63)
+  c0=(a1<<1)|(a1>>63)
   a1=(a6<<44)|(a6>>20); a6=(a9<<20)|(a9>>44); a9=(a22<<61)|(a22>>3); a22=(a14<<39)|(a14>>25)
   a14=(a20<<18)|(a20>>46); a20=(a2<<62)|(a2>>2); a2=(a12<<43)|(a12>>21); a12=(a13<<25)|(a13>>39)
   a13=(a19<<8)|(a19>>56); a19=(a23<<56)|(a23>>8); a23=(a15<<41)|(a15>>23); a15=(a4<<27)|(a4>>37)
   a4=(a24<<14)|(a24>>50); a24=(a21<<2)|(a21>>62); a21=(a8<<55)|(a8>>9); a8=(a16<<45)|(a16>>19)
   a16=(a5<<36)|(a5>>28); a5=(a3<<28)|(a3>>36); a3=(a18<<21)|(a18>>43); a18=(a17<<15)|(a17>>49)
-  a17=(a11<<10)|(a11>>54); a11=(a7<<6)|(a7>>58); a7=(a10<<3)|(a10>>61); a10=t0
-  // Chi + Iota (`x & (~y)` form enables single-insn ARM64 `BIC`)
-  t0=a0; t1=a1; a0^=a2&(~a1); a1^=a3&(~a2); a2^=a4&(~a3); a3^=t0&(~a4); a4^=t1&(~t0)
-  t0=a5; t1=a6; a5^=a7&(~a6); a6^=a8&(~a7); a7^=a9&(~a8); a8^=t0&(~a9); a9^=t1&(~t0)
-  t0=a10; t1=a11; a10^=a12&(~a11); a11^=a13&(~a12); a12^=a14&(~a13); a13^=t0&(~a14); a14^=t1&(~t0)
-  t0=a15; t1=a16; a15^=a17&(~a16); a16^=a18&(~a17); a17^=a19&(~a18); a18^=t0&(~a19); a19^=t1&(~t0)
-  t0=a20; t1=a21; a20^=a22&(~a21); a21^=a23&(~a22); a22^=a24&(~a23); a23^=t0&(~a24); a24^=t1&(~t0)
-  a0^=_rc(r)
- st[0]=a0; st[1]=a1; st[2]=a2; st[3]=a3; st[4]=a4
- st[5]=a5; st[6]=a6; st[7]=a7; st[8]=a8; st[9]=a9
- st[10]=a10; st[11]=a11; st[12]=a12; st[13]=a13; st[14]=a14
- st[15]=a15; st[16]=a16; st[17]=a17; st[18]=a18; st[19]=a19
- st[20]=a20; st[21]=a21; st[22]=a22; st[23]=a23; st[24]=a24
+  a17=(a11<<10)|(a11>>54); a11=(a7<<6)|(a7>>58); a7=(a10<<3)|(a10>>61); a10=c0
+  c0=a0; c1=a1; a0^=(a1&a2)^_RC[r]; a1^=a2|a3; a2^=a3&a4; a3^=a4|c0; a4^=c0&(~c1)
+  c0=a5; c1=a6; a5^=a7&(~a6); a6^=a8&(~a7); a7^=a9&(~a8); a8^=a9|c0; a9^=c0&c1
+  c0=a10; c1=a11; a10^=a11|a12; a11^=a12&a13; a12^=a13|a14; a13^=a14&(~c0); a14^=c0&c1
+  c0=a15; c1=a16; a15^=a16&(~a17); a16^=a17&a18; a17^=a18|a19; a18^=a19&c0; a19^=c0|c1
+  c0=a20; c1=a21; a20^=a21|a22; a21^=a22&a23; a22^=a23|a24; a23^=a24&c0; a24^=c0|(~c1)
+ (*st)[0]=~a0; (*st)[1]=a1; (*st)[2]=a2; (*st)[3]=a3; (*st)[4]=a4
+ (*st)[5]=~a5; (*st)[6]=a6; (*st)[7]=a7; (*st)[8]=~a8; (*st)[9]=a9
+ (*st)[10]=a10; (*st)[11]=a11; (*st)[12]=a12; (*st)[13]=a13; (*st)[14]=~a14
+ (*st)[15]=a15; (*st)[16]=~a16; (*st)[17]=a17; (*st)[18]=a18; (*st)[19]=a19
+ (*st)[20]=~a20; (*st)[21]=a21; (*st)[22]=a22; (*st)[23]=a23; (*st)[24]=a24
 
 /// 24-round Keccak-f[1600] permutation operating in-place on 25 little-endian 64-bit lanes.
-keccak_f1600(st *uint[25]): _keccak_f((*st)[..])
+keccak_f1600(st *uint[25]): _keccak_f(st)
 
 /// Zero-allocation streaming Keccak sponge / XOF state.
 struct Sponge:
@@ -91,6 +85,68 @@ _store64(out []byte,o,v uint):
  blk[0]=v as byte; blk[1]=(v>>8) as byte; blk[2]=(v>>16) as byte; blk[3]=(v>>24) as byte
  blk[4]=(v>>32) as byte; blk[5]=(v>>40) as byte; blk[6]=(v>>48) as byte; blk[7]=(v>>56) as byte
 
+// Unrolled 8-byte LE absorb/squeeze helpers for rates 136 and 168, keeping `_keccak_f` zero-spill.
+_absorb_blocks(st *uint[25],s str,r uint) uint:
+ i=0; n=s.len
+ while n-i>=r:
+  blk=s[i..i+r]
+  if blk.len<136: break
+  (*st)[0]^=(blk[0] as uint)|((blk[1] as uint)<<8)|((blk[2] as uint)<<16)|((blk[3] as uint)<<24)|((blk[4] as uint)<<32)|((blk[5] as uint)<<40)|((blk[6] as uint)<<48)|((blk[7] as uint)<<56)
+  (*st)[1]^=(blk[8] as uint)|((blk[9] as uint)<<8)|((blk[10] as uint)<<16)|((blk[11] as uint)<<24)|((blk[12] as uint)<<32)|((blk[13] as uint)<<40)|((blk[14] as uint)<<48)|((blk[15] as uint)<<56)
+  (*st)[2]^=(blk[16] as uint)|((blk[17] as uint)<<8)|((blk[18] as uint)<<16)|((blk[19] as uint)<<24)|((blk[20] as uint)<<32)|((blk[21] as uint)<<40)|((blk[22] as uint)<<48)|((blk[23] as uint)<<56)
+  (*st)[3]^=(blk[24] as uint)|((blk[25] as uint)<<8)|((blk[26] as uint)<<16)|((blk[27] as uint)<<24)|((blk[28] as uint)<<32)|((blk[29] as uint)<<40)|((blk[30] as uint)<<48)|((blk[31] as uint)<<56)
+  (*st)[4]^=(blk[32] as uint)|((blk[33] as uint)<<8)|((blk[34] as uint)<<16)|((blk[35] as uint)<<24)|((blk[36] as uint)<<32)|((blk[37] as uint)<<40)|((blk[38] as uint)<<48)|((blk[39] as uint)<<56)
+  (*st)[5]^=(blk[40] as uint)|((blk[41] as uint)<<8)|((blk[42] as uint)<<16)|((blk[43] as uint)<<24)|((blk[44] as uint)<<32)|((blk[45] as uint)<<40)|((blk[46] as uint)<<48)|((blk[47] as uint)<<56)
+  (*st)[6]^=(blk[48] as uint)|((blk[49] as uint)<<8)|((blk[50] as uint)<<16)|((blk[51] as uint)<<24)|((blk[52] as uint)<<32)|((blk[53] as uint)<<40)|((blk[54] as uint)<<48)|((blk[55] as uint)<<56)
+  (*st)[7]^=(blk[56] as uint)|((blk[57] as uint)<<8)|((blk[58] as uint)<<16)|((blk[59] as uint)<<24)|((blk[60] as uint)<<32)|((blk[61] as uint)<<40)|((blk[62] as uint)<<48)|((blk[63] as uint)<<56)
+  (*st)[8]^=(blk[64] as uint)|((blk[65] as uint)<<8)|((blk[66] as uint)<<16)|((blk[67] as uint)<<24)|((blk[68] as uint)<<32)|((blk[69] as uint)<<40)|((blk[70] as uint)<<48)|((blk[71] as uint)<<56)
+  (*st)[9]^=(blk[72] as uint)|((blk[73] as uint)<<8)|((blk[74] as uint)<<16)|((blk[75] as uint)<<24)|((blk[76] as uint)<<32)|((blk[77] as uint)<<40)|((blk[78] as uint)<<48)|((blk[79] as uint)<<56)
+  (*st)[10]^=(blk[80] as uint)|((blk[81] as uint)<<8)|((blk[82] as uint)<<16)|((blk[83] as uint)<<24)|((blk[84] as uint)<<32)|((blk[85] as uint)<<40)|((blk[86] as uint)<<48)|((blk[87] as uint)<<56)
+  (*st)[11]^=(blk[88] as uint)|((blk[89] as uint)<<8)|((blk[90] as uint)<<16)|((blk[91] as uint)<<24)|((blk[92] as uint)<<32)|((blk[93] as uint)<<40)|((blk[94] as uint)<<48)|((blk[95] as uint)<<56)
+  (*st)[12]^=(blk[96] as uint)|((blk[97] as uint)<<8)|((blk[98] as uint)<<16)|((blk[99] as uint)<<24)|((blk[100] as uint)<<32)|((blk[101] as uint)<<40)|((blk[102] as uint)<<48)|((blk[103] as uint)<<56)
+  (*st)[13]^=(blk[104] as uint)|((blk[105] as uint)<<8)|((blk[106] as uint)<<16)|((blk[107] as uint)<<24)|((blk[108] as uint)<<32)|((blk[109] as uint)<<40)|((blk[110] as uint)<<48)|((blk[111] as uint)<<56)
+  (*st)[14]^=(blk[112] as uint)|((blk[113] as uint)<<8)|((blk[114] as uint)<<16)|((blk[115] as uint)<<24)|((blk[116] as uint)<<32)|((blk[117] as uint)<<40)|((blk[118] as uint)<<48)|((blk[119] as uint)<<56)
+  (*st)[15]^=(blk[120] as uint)|((blk[121] as uint)<<8)|((blk[122] as uint)<<16)|((blk[123] as uint)<<24)|((blk[124] as uint)<<32)|((blk[125] as uint)<<40)|((blk[126] as uint)<<48)|((blk[127] as uint)<<56)
+  (*st)[16]^=(blk[128] as uint)|((blk[129] as uint)<<8)|((blk[130] as uint)<<16)|((blk[131] as uint)<<24)|((blk[132] as uint)<<32)|((blk[133] as uint)<<40)|((blk[134] as uint)<<48)|((blk[135] as uint)<<56)
+  if r==168&&blk.len>=168:
+   (*st)[17]^=(blk[136] as uint)|((blk[137] as uint)<<8)|((blk[138] as uint)<<16)|((blk[139] as uint)<<24)|((blk[140] as uint)<<32)|((blk[141] as uint)<<40)|((blk[142] as uint)<<48)|((blk[143] as uint)<<56)
+   (*st)[18]^=(blk[144] as uint)|((blk[145] as uint)<<8)|((blk[146] as uint)<<16)|((blk[147] as uint)<<24)|((blk[148] as uint)<<32)|((blk[149] as uint)<<40)|((blk[150] as uint)<<48)|((blk[151] as uint)<<56)
+   (*st)[19]^=(blk[152] as uint)|((blk[153] as uint)<<8)|((blk[154] as uint)<<16)|((blk[155] as uint)<<24)|((blk[156] as uint)<<32)|((blk[157] as uint)<<40)|((blk[158] as uint)<<48)|((blk[159] as uint)<<56)
+   (*st)[20]^=(blk[160] as uint)|((blk[161] as uint)<<8)|((blk[162] as uint)<<16)|((blk[163] as uint)<<24)|((blk[164] as uint)<<32)|((blk[165] as uint)<<40)|((blk[166] as uint)<<48)|((blk[167] as uint)<<56)
+  _keccak_f(st); i+=r
+ i
+
+_squeeze_blocks(st *uint[25],out []byte,r uint,pos_p *uint) uint:
+ i=0; n=out.len; p=*pos_p; v uint=0
+ while n-i>=r:
+  if p>=r: _keccak_f(st)
+  blk=out[i..i+r]
+  if blk.len<136: break
+  v=(*st)[0]; blk[0]=v as byte; blk[1]=(v>>8) as byte; blk[2]=(v>>16) as byte; blk[3]=(v>>24) as byte; blk[4]=(v>>32) as byte; blk[5]=(v>>40) as byte; blk[6]=(v>>48) as byte; blk[7]=(v>>56) as byte
+  v=(*st)[1]; blk[8]=v as byte; blk[9]=(v>>8) as byte; blk[10]=(v>>16) as byte; blk[11]=(v>>24) as byte; blk[12]=(v>>32) as byte; blk[13]=(v>>40) as byte; blk[14]=(v>>48) as byte; blk[15]=(v>>56) as byte
+  v=(*st)[2]; blk[16]=v as byte; blk[17]=(v>>8) as byte; blk[18]=(v>>16) as byte; blk[19]=(v>>24) as byte; blk[20]=(v>>32) as byte; blk[21]=(v>>40) as byte; blk[22]=(v>>48) as byte; blk[23]=(v>>56) as byte
+  v=(*st)[3]; blk[24]=v as byte; blk[25]=(v>>8) as byte; blk[26]=(v>>16) as byte; blk[27]=(v>>24) as byte; blk[28]=(v>>32) as byte; blk[29]=(v>>40) as byte; blk[30]=(v>>48) as byte; blk[31]=(v>>56) as byte
+  v=(*st)[4]; blk[32]=v as byte; blk[33]=(v>>8) as byte; blk[34]=(v>>16) as byte; blk[35]=(v>>24) as byte; blk[36]=(v>>32) as byte; blk[37]=(v>>40) as byte; blk[38]=(v>>48) as byte; blk[39]=(v>>56) as byte
+  v=(*st)[5]; blk[40]=v as byte; blk[41]=(v>>8) as byte; blk[42]=(v>>16) as byte; blk[43]=(v>>24) as byte; blk[44]=(v>>32) as byte; blk[45]=(v>>40) as byte; blk[46]=(v>>48) as byte; blk[47]=(v>>56) as byte
+  v=(*st)[6]; blk[48]=v as byte; blk[49]=(v>>8) as byte; blk[50]=(v>>16) as byte; blk[51]=(v>>24) as byte; blk[52]=(v>>32) as byte; blk[53]=(v>>40) as byte; blk[54]=(v>>48) as byte; blk[55]=(v>>56) as byte
+  v=(*st)[7]; blk[56]=v as byte; blk[57]=(v>>8) as byte; blk[58]=(v>>16) as byte; blk[59]=(v>>24) as byte; blk[60]=(v>>32) as byte; blk[61]=(v>>40) as byte; blk[62]=(v>>48) as byte; blk[63]=(v>>56) as byte
+  v=(*st)[8]; blk[64]=v as byte; blk[65]=(v>>8) as byte; blk[66]=(v>>16) as byte; blk[67]=(v>>24) as byte; blk[68]=(v>>32) as byte; blk[69]=(v>>40) as byte; blk[70]=(v>>48) as byte; blk[71]=(v>>56) as byte
+  v=(*st)[9]; blk[72]=v as byte; blk[73]=(v>>8) as byte; blk[74]=(v>>16) as byte; blk[75]=(v>>24) as byte; blk[76]=(v>>32) as byte; blk[77]=(v>>40) as byte; blk[78]=(v>>48) as byte; blk[79]=(v>>56) as byte
+  v=(*st)[10]; blk[80]=v as byte; blk[81]=(v>>8) as byte; blk[82]=(v>>16) as byte; blk[83]=(v>>24) as byte; blk[84]=(v>>32) as byte; blk[85]=(v>>40) as byte; blk[86]=(v>>48) as byte; blk[87]=(v>>56) as byte
+  v=(*st)[11]; blk[88]=v as byte; blk[89]=(v>>8) as byte; blk[90]=(v>>16) as byte; blk[91]=(v>>24) as byte; blk[92]=(v>>32) as byte; blk[93]=(v>>40) as byte; blk[94]=(v>>48) as byte; blk[95]=(v>>56) as byte
+  v=(*st)[12]; blk[96]=v as byte; blk[97]=(v>>8) as byte; blk[98]=(v>>16) as byte; blk[99]=(v>>24) as byte; blk[100]=(v>>32) as byte; blk[101]=(v>>40) as byte; blk[102]=(v>>48) as byte; blk[103]=(v>>56) as byte
+  v=(*st)[13]; blk[104]=v as byte; blk[105]=(v>>8) as byte; blk[106]=(v>>16) as byte; blk[107]=(v>>24) as byte; blk[108]=(v>>32) as byte; blk[109]=(v>>40) as byte; blk[110]=(v>>48) as byte; blk[111]=(v>>56) as byte
+  v=(*st)[14]; blk[112]=v as byte; blk[113]=(v>>8) as byte; blk[114]=(v>>16) as byte; blk[115]=(v>>24) as byte; blk[116]=(v>>32) as byte; blk[117]=(v>>40) as byte; blk[118]=(v>>48) as byte; blk[119]=(v>>56) as byte
+  v=(*st)[15]; blk[120]=v as byte; blk[121]=(v>>8) as byte; blk[122]=(v>>16) as byte; blk[123]=(v>>24) as byte; blk[124]=(v>>32) as byte; blk[125]=(v>>40) as byte; blk[126]=(v>>48) as byte; blk[127]=(v>>56) as byte
+  v=(*st)[16]; blk[128]=v as byte; blk[129]=(v>>8) as byte; blk[130]=(v>>16) as byte; blk[131]=(v>>24) as byte; blk[132]=(v>>32) as byte; blk[133]=(v>>40) as byte; blk[134]=(v>>48) as byte; blk[135]=(v>>56) as byte
+  if r==168&&blk.len>=168:
+   v=(*st)[17]; blk[136]=v as byte; blk[137]=(v>>8) as byte; blk[138]=(v>>16) as byte; blk[139]=(v>>24) as byte; blk[140]=(v>>32) as byte; blk[141]=(v>>40) as byte; blk[142]=(v>>48) as byte; blk[143]=(v>>56) as byte
+   v=(*st)[18]; blk[144]=v as byte; blk[145]=(v>>8) as byte; blk[146]=(v>>16) as byte; blk[147]=(v>>24) as byte; blk[148]=(v>>32) as byte; blk[149]=(v>>40) as byte; blk[150]=(v>>48) as byte; blk[151]=(v>>56) as byte
+   v=(*st)[19]; blk[152]=v as byte; blk[153]=(v>>8) as byte; blk[154]=(v>>16) as byte; blk[155]=(v>>24) as byte; blk[156]=(v>>32) as byte; blk[157]=(v>>40) as byte; blk[158]=(v>>48) as byte; blk[159]=(v>>56) as byte
+   v=(*st)[20]; blk[160]=v as byte; blk[161]=(v>>8) as byte; blk[162]=(v>>16) as byte; blk[163]=(v>>24) as byte; blk[164]=(v>>32) as byte; blk[165]=(v>>40) as byte; blk[166]=(v>>48) as byte; blk[167]=(v>>56) as byte
+  i+=r; p=r
+ *pos_p=p; i
+
 /// Absorbs immutable string bytes into the sponge (no-op if finalized or invalid rate).
 Sponge.absorb_str(s str):
  r=rate
@@ -108,29 +164,15 @@ Sponge.absorb_str(s str):
    st[pos>>3]^=(s[i] as uint)<<((pos&7)*8)
    pos++; i++
   if pos==r:
-   _keccak_f(st[..]); pos=0
+   _keccak_f(&st); pos=0
  lanes=r>>3
- if r==136:
-  while n-i>=136:
-   blk=s[i..i+136]
-   if blk.len<136: break
-   for k..17:
-    o=k<<3
-    st[k]^=(blk[o] as uint)|((blk[o+1] as uint)<<8)|((blk[o+2] as uint)<<16)|((blk[o+3] as uint)<<24)|((blk[o+4] as uint)<<32)|((blk[o+5] as uint)<<40)|((blk[o+6] as uint)<<48)|((blk[o+7] as uint)<<56)
-   _keccak_f(st[..]); i+=136
- elif r==168:
-  while n-i>=168:
-   blk=s[i..i+168]
-   if blk.len<168: break
-   for k..21:
-    o=k<<3
-    st[k]^=(blk[o] as uint)|((blk[o+1] as uint)<<8)|((blk[o+2] as uint)<<16)|((blk[o+3] as uint)<<24)|((blk[o+4] as uint)<<32)|((blk[o+5] as uint)<<40)|((blk[o+6] as uint)<<48)|((blk[o+7] as uint)<<56)
-   _keccak_f(st[..]); i+=168
+ if (r==136||r==168)&&n-i>=r:
+  i+=_absorb_blocks(&st,s[i..],r)
  else:
   while n-i>=r:
    for k..lanes:
     if k<25: st[k]^=_load64_str(s,i+(k<<3))
-   _keccak_f(st[..]); i+=r
+   _keccak_f(&st); i+=r
  while n-i>=8:
   l=pos>>3; if l>=25: break
   st[l]^=_load64_str(s,i); pos+=8; i+=8
@@ -149,7 +191,7 @@ Sponge.finalize(pad byte):
  if pos>=r: pos=0
  st[pos>>3]^=(pad as uint)<<((pos&7)*8)
  st[(r>>3)-1]^=0x8000_0000_0000_0000
- _keccak_f(st[..])
+ _keccak_f(&st)
  pos=0; squeezed=true
 
 /// Squeezes `out.len` bytes from a finalized sponge (supports arbitrary multi-call XOF).
@@ -157,30 +199,15 @@ Sponge.squeeze(out []byte):
  r=rate
  if !squeezed||r<8||r>200||(r&7)!=0: return
  i=0; n=out.len; lanes=r>>3
+ if (pos==0||pos>=r)&&(r==136||r==168)&&n>=r:
+  i=_squeeze_blocks(&st,out,r,&pos)
  while i<n:
   if pos>=r:
-   _keccak_f(st[..]); pos=0
+   _keccak_f(&st); pos=0
   if pos==0&&n-i>=r:
-   if r==168:
-    blk=out[i..i+168]
-    if blk.len<168: break
-    for k..21:
-     o=k<<3; v=st[k]
-     blk[o]=v as byte; blk[o+1]=(v>>8) as byte; blk[o+2]=(v>>16) as byte; blk[o+3]=(v>>24) as byte
-     blk[o+4]=(v>>32) as byte; blk[o+5]=(v>>40) as byte; blk[o+6]=(v>>48) as byte; blk[o+7]=(v>>56) as byte
-    i+=168; pos=168
-   elif r==136:
-    blk=out[i..i+136]
-    if blk.len<136: break
-    for k..17:
-     o=k<<3; v=st[k]
-     blk[o]=v as byte; blk[o+1]=(v>>8) as byte; blk[o+2]=(v>>16) as byte; blk[o+3]=(v>>24) as byte
-     blk[o+4]=(v>>32) as byte; blk[o+5]=(v>>40) as byte; blk[o+6]=(v>>48) as byte; blk[o+7]=(v>>56) as byte
-    i+=136; pos=136
-   else:
-    for k..lanes:
-     if k<25: _store64(out,i+(k<<3),st[k])
-    i+=r; pos=r
+   for k..lanes:
+    if k<25: _store64(out,i+(k<<3),st[k])
+   i+=r; pos=r
   elif (pos&7)==0&&n-i>=8&&r-pos>=8:
    _store64(out,i,st[pos>>3]); pos+=8; i+=8
   else:

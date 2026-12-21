@@ -1,7 +1,6 @@
 from . import Case
+from .fields import deep_field, deep_types
 
-deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
-deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
     Case("array_result_escape", "temporal", "check", "err:E122", """one() byte[3] { a byte[3]; a }
 pick() (byte[3],uint): (one(),3)
@@ -463,17 +462,40 @@ probe() uses mem {{ x=1; relay(&x) }}
     ))
 
 _WRAP_OUT = "struct Out: p **uint\nstore_it(o Out,x *uint): *(o.p)=x\n"
+_WRAP_REPLACE = _WRAP_OUT + """read() uint:
+ old=0
+ p=&old
+ out=Out{&p}
+ put=store_it
+ first=1
+ n=2
+ put(out,&first)
+ put(out,&n)
+ """
 _WRAP_TUP = "store_t(o (**uint,uint),x *uint): *(o.0)=x\n"
 _WRAP_BOX = """struct Box: n uint
 struct Out: p **uint
 Box.stash(out **uint): *out=&n
 Box.stash_w(o Out): *(o.p)=&n
 """
-_WRAP_VIEW = """import std/str
+_WRAP_VIEW = "struct Out: p *Slot\nstore_v(o Out,s str): o.p.text=s"
+
+
+def _stored_view(name, body, decl=_WRAP_VIEW, params=""):
+    src = f"""import std/str
 struct Slot: text str
-struct Out: p *Slot
-store_v(o Out,s str): o.p.text=s
+{decl}
+f({params}) uint uses alloc:
+ slot=Slot{{"s"}}
+ use b=str.buf_new(); b.push("one")
+ {body}
+ b.push("two")
+ slot.text.len
 """
+    return Case(name, "temporal", "check", "err:E130", src, selfhost_strict=True,
+                must_contain=("invalidated by mutation of 'b'",))
+
+
 CASES.extend([
     Case("wrapper_store_struct_direct", "temporal", "check", "err:E122",
          _WRAP_OUT + "sneaky(out **uint) { x=3405691582; store_it(Out{p=out},&x) }\n", selfhost_strict=True),
@@ -481,6 +503,11 @@ CASES.extend([
          _WRAP_OUT + "sneaky(out **uint) { x=3405691582; fp=store_it; fp(Out{p=out},&x) }\n", selfhost_strict=True),
     Case("wrapper_store_struct_local", "temporal", "check", "err:E122",
          _WRAP_OUT + "sneaky(out **uint) { x=3405691582; o=Out{p=out}; store_it(o,&x) }\n", selfhost_strict=True),
+    Case("wrapper_replace_previous", "temporal", "check", "pass",
+         _WRAP_REPLACE + "first=3\n *p\n", selfhost_strict=True),
+    Case("wrapper_replace_current", "temporal", "check", "err:E130",
+         _WRAP_REPLACE + "n=3\n *p\n", selfhost_strict=True,
+         must_contain=("use of 'p' invalidated by mutation of 'n'",)),
     Case("wrapper_store_tuple_lit", "temporal", "check", "err:E122",
          _WRAP_TUP + "sneaky(out **uint) { x=1; store_t((out,1),&x) }\n", selfhost_strict=True),
     Case("wrapper_store_tuple_local", "temporal", "check", "err:E122",
@@ -506,58 +533,16 @@ sneaky(out **uint):
  s Stasher=&b
  s.stash(out)
 """, selfhost_strict=True),
-    Case("wrapper_store_view_lit", "temporal", "check", "err:E130",
-         _WRAP_VIEW + """f() uint uses alloc:
- slot=Slot{"s"}
- use b=str.buf_new(); b.push("one")
- store_v(Out{p=&slot},b.as_str())
- b.push("two")
- slot.text.len
-""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
-    Case("wrapper_store_view_local", "temporal", "check", "err:E130",
-         _WRAP_VIEW + """f() uint uses alloc:
- slot=Slot{"s"}
- use b=str.buf_new(); b.push("one")
- o=Out{p=&slot}
- store_v(o,b.as_str())
- b.push("two")
- slot.text.len
-""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
-    Case("wrapper_store_view_mixed", "temporal", "check", "err:E130",
-         """import std/str
-struct Slot: text str
-struct Mixed: buf *Buf, p *Slot
-store_m(m Mixed,s str): m.p.text=s
-f() uint uses alloc:
- slot=Slot{"s"}
- use b=str.buf_new(); b.push("one")
- use aux=str.buf_new()
- m=Mixed{buf=&aux,p=&slot}
- store_m(m,b.as_str())
- b.push("two")
- slot.text.len
-""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
-    Case("wrapper_store_view_indirect_fnptr", "temporal", "check", "err:E130",
-         _WRAP_VIEW + """noop_v(o Out,s str): _=o.p.text.len+s.len
-f(flag bool) uint uses alloc:
- slot=Slot{"s"}
- use b=str.buf_new(); b.push("one")
- cb fn(Out,str)=noop_v
- if flag: cb=store_v
- cb(Out{p=&slot},b.as_str())
- b.push("two")
- slot.text.len
-""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
-    Case("wrapper_store_view_method_recv", "temporal", "check", "err:E130",
-         _WRAP_VIEW + """Out.put(s str): p.text=s
-f() uint uses alloc:
- slot=Slot{"s"}
- use b=str.buf_new(); b.push("one")
- o=Out{p=&slot}
- o.put(b.as_str())
- b.push("two")
- slot.text.len
-""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
+    _stored_view("wrapper_store_view_lit", "store_v(Out{p=&slot},b.as_str())"),
+    _stored_view("wrapper_store_view_local", "o=Out{p=&slot}\n store_v(o,b.as_str())"),
+    _stored_view("wrapper_store_view_mixed",
+                 "use aux=str.buf_new()\n m=Mixed{buf=&aux,p=&slot}\n store_m(m,b.as_str())",
+                 "struct Mixed: buf *Buf, p *Slot\nstore_m(m Mixed,s str): m.p.text=s"),
+    _stored_view("wrapper_store_view_indirect_fnptr",
+                 "cb fn(Out,str)=noop_v\n if flag: cb=store_v\n cb(Out{p=&slot},b.as_str())",
+                 _WRAP_VIEW + "\nnoop_v(o Out,s str): _=o.p.text.len+s.len", params="flag bool"),
+    _stored_view("wrapper_store_view_method_recv", "o=Out{p=&slot}\n o.put(b.as_str())",
+                 _WRAP_VIEW + "\nOut.put(s str): p.text=s"),
     Case("wrapper_store_view_peek_ok", "temporal", "check", "pass",
          """import std/str
 struct Slot: text str

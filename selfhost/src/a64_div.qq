@@ -1,0 +1,101 @@
+/// Exact division and remainder by nonzero 64-bit constants.
+import a64_gen.*; import a64_reg.*; import a64_asm.*; import ast.*
+
+// Compute base - q*d. For d = 2^k ± 1 or (2^s+1)<<t the shifted subtract saves a multiply.
+_sub_product(g *AGen, dst,base,q,d uint):
+ if d!=0xffffffffffffffff && (d & (d+1))==0:
+  g.a.add(16,base,q)
+  g.a.sub_lsl(dst,16,q,ctz(d+1))
+ elif ((d-1) & (d-2))==0:
+  g.a.sub(16,base,q)
+  g.a.sub_lsl(dst,16,q,ctz(d-1))
+ else:
+  t=ctz(d); odd=d>>t
+  if t>=1 && odd>=3 && ((odd-1)&(odd-2))==0:
+   g.a.add_lsl(16,q,q,ctz(odd-1))
+   g.a.sub_lsl(dst,base,16,t)
+  else:
+   dr=load_imm64(g,16,d)
+   g.a.msub(dst,q,dr,base)
+
+_quotient(g *AGen, dst,lr uint, m magic.Multiplier):
+ mr=load_imm64(g,17,m.factor)
+ if m.add:
+  g.a.umulh(15,lr,mr)
+  g.a.sub(16,lr,15)
+  g.a.rrr_shift(0x8b000000,15,15,16,1,1)
+  g.a.lsr_imm(dst,15,m.shift)
+ else:
+  if m.pre: g.a.lsr_imm(15,lr,1)
+  g.a.umulh(dst,if m.pre: 15 else: lr,mr)
+  g.a.lsr_imm(dst,dst,m.shift)
+
+_power(g *AGen, lr,d uint, signed,neg,rem bool):
+ if d==1:
+  if rem: g.a.movz(0,0,0)
+  elif neg: g.a.neg(0,lr)
+  elif lr!=0: g.a.mov_reg(0,lr)
+  return
+ k=ctz(d)
+ if !signed:
+  if rem: g.a.and_imm(0,lr,1,0,k-1)
+  else: g.a.lsr_imm(0,lr,k)
+  return
+ // Signed quotients round towards zero.
+ if k>1: g.a.asr_imm(16,lr,63)
+ g.a.rrr_shift(0x8b000000,15,lr,if k==1: lr else: 16,1,64-k)
+ if rem:
+  g.a.asr_imm(15,15,k)
+  g.a.sub_lsl(0,lr,15,k)
+ elif neg: g.a.rrr_shift(0xcb000000,0,31,15,2,k)
+ else: g.a.asr_imm(0,15,k)
+
+// Resolve the divisor before emitting a possibly effectful left operand.
+pkg emit(g *AGen, d uint, signed,rem bool, lhs uint=NO, reg uint=0) bool:
+ if d==0 || (signed && d==(1<<63)): return false
+ neg=signed && (d as int)<0
+ ad=if neg: 0-d else: d
+ if (ad & (ad-1))==0:
+  lr=a64_opt.lhs_reg(g,lhs,reg)
+  _power(g,lr,ad,signed,neg,rem)
+ elif signed:
+  m=magic.reciprocal(ad,true)
+  if !m.ok: return false
+  lr=a64_opt.lhs_reg(g,lhs,reg)
+  mr=load_imm64(g,17,m.factor)
+  g.a.smulh(15,lr,mr)
+  if m.add: g.a.add(15,15,lr)
+  if neg && !rem:
+   g.a.rrr_shift(0xcb000000,0,31,15,2,m.shift)
+   g.a.rrr_shift(0xcb000000,0,0,15,1,63)
+  else:
+   g.a.asr_imm(15,15,m.shift)
+   g.a.rrr_shift(0x8b000000,if rem: 15 else: 0,15,15,1,63)
+   if rem: _sub_product(g,0,lr,15,ad)
+ else:
+  m=magic.reciprocal(d)
+  if !m.ok: return false
+  lr=a64_opt.lhs_reg(g,lhs,reg)
+  _quotient(g,if rem: 15 else: 0,lr,m)
+  if rem: _sub_product(g,0,lr,15,d)
+ true
+
+// Compute base+x in parallel with the quotient in base+(x%d). Both callers consume base.
+pkg try_add_rem_const(g *AGen, dst,base,rhs,tt uint) bool:
+ sm=g.sm; t=sm.tys[tt]
+ if t.kind!=tys.K_INT || t.flag || t.a!=64 || dst>=31 || base==0 || base>=31: return false
+ re=sm.ctx.exprs[rhs]
+ if re.kind!=EK_BINARY || re.a!=BO_REM || sm.einfo[rhs].ty!=tt: return false
+ c=a64_opt.const_u64(sm,re.c)
+ if !c.ok: return false
+ m=magic.reciprocal(c.v)
+ if !m.ok: return false
+ lr=pinned_read(g,re.b)
+ if lr==0:
+  if base<19 && !a64_opt.is_call_free(sm,g.cur_fn,re.b): return false
+  a64_expr.emit_val(g,re.b,0)
+ total=if base!=lr: base else: 14
+ g.a.add(total,base,lr)
+ _quotient(g,15,lr,m)
+ _sub_product(g,dst,total,15,c.v)
+ true

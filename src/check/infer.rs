@@ -231,8 +231,10 @@ impl Checker<'_> {
         let mut arg_tys = vec![self.types.error; call.args.len()];
         let mut has_lam = false;
         let mut pending = false;
+        // A moved lambda already has a concrete record type and can constrain other arguments.
+        let deferred = |id| matches!(call.arena.get_expr(id).0, Expr::Lambda { move_captures: false, .. });
         for (i, a) in call.args.iter().enumerate() {
-            if matches!(call.arena.get_expr(a.value).0, Expr::Lambda { .. }) { has_lam = true; }
+            if deferred(a.value) { has_lam = true; }
             else {
                 arg_tys[i] = self.check_expr(call.arena, ctx, a.value, None);
                 pending |= self.contains_void(arg_tys[i]);
@@ -242,7 +244,7 @@ impl Checker<'_> {
             let inp = InferInput { arena: call.arena, tparams, params, args: call.args, arg_tys: &arg_tys, ret_exp: ret.zip(call.expected) };
             self.infer_type_args(ctx, &inp, preset, call.literal_hint);
             for (i, a) in call.args.iter().enumerate() {
-                if !matches!(call.arena.get_expr(a.value).0, Expr::Lambda { .. }) { continue; }
+                if !deferred(a.value) { continue; }
                 let pidx = a.name.as_ref().and_then(|an| params.iter().position(|p| p.name == *an)).unwrap_or(i);
                 let hint = params.get(pidx).and_then(|p| self.resolve_fnptr_hint((module, tparams), &p.ty, preset, call.span));
                 arg_tys[i] = self.check_expr(call.arena, ctx, a.value, hint);
@@ -254,7 +256,7 @@ impl Checker<'_> {
         if pending {
             if sr {
                 for a in call.args {
-                    if !matches!(call.arena.get_expr(a.value).0, Expr::Lambda { .. }) {
+                    if !deferred(a.value) {
                         self.check_expr(call.arena, ctx, a.value, None);
                     }
                 }

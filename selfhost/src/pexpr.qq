@@ -27,6 +27,7 @@ _mk_eiv(p *Parser, k, ln, col, iv uint, fl bool) uint uses alloc mem:
 parse_expr(p *Parser) uint uses alloc mem io:
  if p.depth_hit || p.depth >= MAX_NEST { if !p.enter(): return p.bad_e() }
  else: p.depth++
+ outer = p.in_list_item; p.in_list_item = false
  lhs = _parse_bin(p, 1)
  if !p.pending_eq && p.pos < p.toks.len:
   k = p.toks.ptr[p.pos].kind
@@ -42,6 +43,7 @@ parse_expr(p *Parser) uint uses alloc mem io:
    p.pos++; cs = _parse_catch_arms(p); pr = p.eat(TK_QUESTION); le = &p.ctx.exprs.ptr[lhs]
    ln = le.line; col = le.col
    lhs = add_e(p.ctx, Expr{kind=EK_CATCH file=p.file line=ln =col a=lhs b=cs.s c=cs.n flag=pr})
+ p.in_list_item = outer
  p.depth--; lhs
 
 _hit_chain(p *Parser, start uint) bool uses alloc mem io:
@@ -156,6 +158,8 @@ _parse_bin(p *Parser, min_p uint) uint:
 _parse_in(p *Parser, val uint) uint:
  im = p.sc.ids.len
  if p.eat(TK_LPAREN):
+  // In a comma-optional list, `move || { ... }` already denotes two items.
+  item = p.in_list_item; p.in_list_item = true
   pc = p.in_arg; pa = p.stop_as; ic = p.no_icatch
   p.in_arg = false; p.stop_as = false; p.no_icatch = false
   while !p.at(TK_RPAREN) && !p.at_stmt_end():
@@ -163,6 +167,7 @@ _parse_in(p *Parser, val uint) uint:
    iv = _parse_bin(p, 4); p.sc.ids.push(iv)
    _=p.eat(TK_COMMA)
    if p.pos == bef: p.bump()
+  p.in_list_item = item
   p.in_arg = pc; p.stop_as = pa; p.no_icatch = ic
   _=p.expect(TK_RPAREN, "`)`")
  else:
@@ -213,7 +218,9 @@ _parse_postfix(p *Parser, skipped uint = 0) uint:
   e = _mk_eiv(p, EK_INT, ln, col, 0, false)
  else:
   t0 = &p.toks.ptr[p.pos]; k0 = t0.kind; ln = t0.line; col = t0.col; iv = t0.ival; st = t0.start
-  if k0 == TK_IDENT:
+  if k0 == TK_IDENT && t0.text == "move" && !p.in_list_item && p.peek_kind(1) == TK_OROR && p.peek_kind(2) == TK_LBRACE:
+   p.bump(); e = plambda.parse(p, ln, col, true)
+  elif k0 == TK_IDENT:
    s = p.bump_str(); id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
    ep = &p.ctx.exprs.ptr[id]; ep.kind = EK_IDENT; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = 0; ep.b = 0; ep.c = 0; ep.d = 0; ep.s = s; ep.ival = 0; ep.flag = false; ep.end = 0
    p.ctx.exprs.len = id + 1; e = id
@@ -415,7 +422,7 @@ _parse_primary_slow(p *Parser, k, ln, col, st uint) uint:
   TK_TRUST:
    p.pos++; ia = p.at_id() && p.toks.ptr[p.pos].text == "arena"; if ia { p.pos++ }; pb = p.in_brace; p.in_brace = true; bd = pstmt.parse_block_in(p, true, false); p.in_brace = pb
    add_e(p.ctx, Expr{kind=EK_TRUST file=p.file line=ln =col a=bd.s b=bd.n flag=ia})
-  TK_PIPE|TK_OROR: _parse_lambda(p, ln, col)
+  TK_PIPE|TK_OROR: plambda.parse(p, ln, col)
   _:
    p.perr("expected expression", "E010"); _=p.bump()
    _mk_eiv(p, EK_INT, ln, col, 0, false)
@@ -473,26 +480,3 @@ _parse_struct_lit(p *Parser, ln, col, te uint) uint:
  p.leave_sub(sf); _=p.expect(TK_RBRACE, "`}`")
  fp = commit<LitField>(&p.ctx.lfields, &p.sc.lfields, fm)
  _mk_e3(p, EK_STRUCT, ln, col, te, fp.s, fp.n)
-
-_parse_lambda(p *Parser, ln, col uint) uint:
- lm = p.ctx.lam_params.len
- if !p.eat(TK_OROR):
-  p.bump()
-  pm = lm
-  while !p.at(TK_PIPE) && !p.at(TK_EOF):
-   bef = p.pos; pl = p.cur_line(); pc = p.cur_col(); nm = p.expect_id("lambda parameter")
-   p.ctx.lam_params.push(LamParam{name=nm ty=NO line=pl col=pc})
-   if p.eat(TK_COMMA): continue
-   if !p.at(TK_PIPE):
-    _=p.eat(TK_COLON); ty = p.parse_ty()
-    for i in pm..p.ctx.lam_params.len: p.ctx.lam_params[i].ty = ty
-   pm = p.ctx.lam_params.len
-   if !p.eat(TK_COMMA) && p.pos == bef: p.bump()
-  _=p.expect(TK_PIPE, "`|`")
- n = p.ctx.lam_params.len - lm
- bd = Span{}
- if p.at(TK_LBRACE) { pb = p.in_brace; p.in_brace = true; bd = pstmt.parse_block(p); p.in_brace = pb }
- else { e = parse_expr(p); ee = p.ctx.exprs[e]; st = mk_s(SK_EXPR, p.file, ee.line, ee.col); st.a = e; bd = p.one_id(add_s(p.ctx, st)) }
- ex = mk_e(EK_LAMBDA, p.file, ln, col)
- ex.a = lm; ex.b = n; ex.c = bd.s; ex.d = bd.n
- add_e(p.ctx, ex)

@@ -9,7 +9,7 @@ EM_RISCV = 243
 SYS_GETCWD = 17; SYS_GETDENTS64 = 61; SYS_READLINKAT = 78
 SYS_MKDIRAT = 34; SYS_UNLINKAT = 35; SYS_RENAMEAT = 38; SYS_FACCESSAT = 48; SYS_FCHMODAT = 53
 SYS_OPENAT = 56; SYS_CLOSE = 57; SYS_READ = 63; SYS_WRITE = 64; SYS_NEWFSTATAT = 79
-SYS_FSTAT = 80; SYS_EXIT_GROUP = 94; SYS_NANOSLEEP = 101; SYS_CLOCK_GETTIME = 113
+SYS_FSTAT = 80; SYS_EXIT_GROUP = 94; SYS_CLOCK_GETTIME = 113
 SYS_GETAFFINITY = 123; SYS_GETPID = 172; SYS_MUNMAP = 215; SYS_MREMAP = 216; SYS_MMAP = 222; SYS_GETRANDOM = 278
 
 _TRAP_OOM = 0x12; _AT_FDCWD = -100 as int
@@ -42,8 +42,8 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  need_cstr = has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
  path_buf = need_cstr || has_rt(used, RT_REALPATH) || has_rt(used, RT_READ_DIR)
  need_mm = path_buf || has_rt(used, RT_MEMMOVE)
- need_alloc = path_buf || has_rt(used, RT_ALLOC) || has_rt(used, RT_REALLOC)
- need_free = path_buf || has_rt(used, RT_FREE)
+ need_alloc = path_buf || has_rt(used, RT_ALLOC) || has_rt(used, RT_REALLOC) || has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
+ need_free = path_buf || has_rt(used, RT_FREE) || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
  need_trap = has_trap || need_alloc || need_cstr
  need_fmt = need_trap || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = if need_fmt: _emit_fmt_u64(a) else: NO
@@ -76,7 +76,6 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  if has_rt(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a)
  if has_rt(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
  if has_rt(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_unix_ms(a)
- if has_rt(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)
  if has_rt(used, RT_GETPID) { p = a.pos(); _ecall(a, SYS_GETPID); a.ret(); rpos[RT_GETPID] = p }
  if has_rt(used, RT_PUTS) || has_rt(used, RT_EPUTS):
   nl = ro.len; ro.push_byte('\n')
@@ -91,6 +90,7 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  if has_rt(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
  if has_rt(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = rv64_sha2.emit_sha256_block(a, ro)
  if has_rt(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = rv64_sha2.emit_crc32_rv64(a, ro)
+ rv64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos)
  RtOut{ok=true err="" =argc_off data_sz=argc_off + 16 =trap_pos rt_pos=rpos}
 
 /// Linux RISC-V 64 `_start`: reads `argc=[sp]`, `argv=sp+8`, stores to `argc_off`, calls `main_pos`, exits.
@@ -344,10 +344,6 @@ _emit_unix_ms(a *Asm) uint:
  a.li(T0, 1000); a.mul(A0, A0, T0); a.add(A0, A0, A1); j_ok = a.b_fwd(BR_GE, A0, ZERO)
  a.patch_j_here(j_err); a.patch_j_here(j_invalid); a.li(A0, -1 as uint)
  a.patch_j_here(j_ok); a.addi(SP, SP, 16); a.ret(); p
-
-_emit_sleep_ns(a *Asm) uint:
- p = a.pos(); a.addi(SP, SP, -16); a.li(T0, 1000000000); a.divu(T1, A0, T0); a.remu(T2, A0, T0)
- a.sd(T1, SP, 0); a.sd(T2, SP, 8); a.mv(A0, SP); a.li(A1, 0); _ecall(a, SYS_NANOSLEEP); a.addi(SP, SP, 16); a.ret(); p
 
 _emit_sys_random(a *Asm) uint:
  p = a.pos(); a.mv(T1, A0); a.mv(T2, A1); lp = a.pos(); j_ok = a.b_fwd(BR_EQ, T2, ZERO)

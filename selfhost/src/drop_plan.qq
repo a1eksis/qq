@@ -299,14 +299,11 @@ invalid_close(sm *Sema, fid uint) str uses alloc mem:
 
 // --- Structural AST synthesis over finalized byte layouts ---
 
-_push_e(sm *Sema, ex Expr, ei ExprInfo) uint uses alloc:
- id = sm.ctx.exprs.len; sm.ctx.exprs.push(ex); sm.einfo.push(ei); id
-
 _push_s(sm *Sema, st Stmt, si StmtInfo) uint uses alloc:
  id = sm.ctx.stmts.len; sm.ctx.stmts.push(st); sm.sinfo.push(si); id
 
 _e_loc(sm *Sema, lid, ty uint, nm str) uint uses alloc:
- _push_e(sm, Expr{kind=EK_IDENT s=nm}, ExprInfo{ty=ty rk=RK_LOCAL r1=lid iface_impl=NO})
+ sm.add_typed_expr(Expr{kind=EK_IDENT s=nm}, ExprInfo{ty=ty rk=RK_LOCAL r1=lid iface_impl=NO})
 
 // Lower only for emission. A hidden use spans exactly the load or the entire store,
 // inside any lazy operand. Existing block cleanup handles exits from the RHS.
@@ -322,36 +319,36 @@ materialize_views(sm *Sema) uses alloc mem:
   lid = sm.fns[p.fid].nlocals; sm.fns[p.fid].nlocals++
   local = _e_loc(sm, lid, p.ty, ""); sm.ctx.exprs[cal].a = local
   init = _push_s(sm, Stmt{kind=SK_USE a=p.eid}, StmtInfo{var_id=lid var2_id=NO var_ty=p.ty extra=cf})
-  yes = _push_e(sm, Expr{kind=EK_BOOL flag=true}, ExprInfo{ty=T_BOOL iface_impl=NO})
+  yes = sm.add_typed_expr(Expr{kind=EK_BOOL flag=true}, ExprInfo{ty=T_BOOL iface_impl=NO})
   block = sm.ctx.ifs.len; sm.ctx.ifs.push(IfData{cond=yes th_s=sm.ctx.ids.len th_n=2})
   sm.if_var.push(NO); sm.if_ty.push(T_VOID); sm.ctx.ids.push(init)
   if p.store:
    inner = _push_s(sm, sm.ctx.stmts[site], sm.sinfo[site]); sm.ctx.ids.push(inner)
    sm.ctx.stmts[site] = Stmt{kind=SK_IF a=block file=p.fi line=p.ln col=p.col}
   else:
-   read = _push_e(sm, sm.ctx.exprs[id], sm.einfo[id])
+   read = sm.add_typed_expr(sm.ctx.exprs[id], sm.einfo[id])
    inner = _push_s(sm, Stmt{kind=SK_EXPR a=read}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
    sm.ctx.ids.push(inner); sm.ctx.exprs[id] = Expr{kind=EK_IF a=block file=p.fi line=p.ln col=p.col}
 
 _e_int(sm *Sema, v, ty uint) uint uses alloc:
- _push_e(sm, Expr{kind=EK_INT ival=v}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
+ sm.add_typed_expr(Expr{kind=EK_INT ival=v}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
 
 _e_cast(sm *Sema, inner, to uint) uint uses alloc:
  if sm.einfo[inner].ty == to: return inner
- _push_e(sm, Expr{kind=EK_CAST a=NO b=inner}, ExprInfo{ty=to rk=RK_NONE iface_impl=NO})
+ sm.add_typed_expr(Expr{kind=EK_CAST a=NO b=inner}, ExprInfo{ty=to rk=RK_NONE iface_impl=NO})
 
 _e_bin(sm *Sema, op, lhs, rhs, ty uint) uint uses alloc:
- _push_e(sm, Expr{kind=EK_BINARY a=op b=lhs c=rhs}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
+ sm.add_typed_expr(Expr{kind=EK_BINARY a=op b=lhs c=rhs}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
 
 _e_load(sm *Sema, ptr_eid, elem_ty uint) uint uses alloc:
- cal = _push_e(sm, Expr{kind=EK_IDENT s="load"}, ExprInfo{ty=T_U64 rk=RK_BUILTIN r1=BI_LOAD iface_impl=NO})
+ cal = sm.add_typed_expr(Expr{kind=EK_IDENT s="load"}, ExprInfo{ty=T_U64 rk=RK_BUILTIN r1=BI_LOAD iface_impl=NO})
  d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=ptr_eid})
- _push_e(sm, Expr{kind=EK_CALL a=cal d=d ival=1}, ExprInfo{ty=elem_ty rk=RK_NONE iface_impl=NO})
+ sm.add_typed_expr(Expr{kind=EK_CALL a=cal d=d ival=1}, ExprInfo{ty=elem_ty rk=RK_NONE iface_impl=NO})
 
 _s_drop(sm *Sema, ptr_eid, child_cf uint) uint uses alloc:
- cal = _push_e(sm, Expr{kind=EK_IDENT s="drop_val"}, ExprInfo{ty=T_U64 rk=RK_BUILTIN r1=BI_DROP_VAL r2=child_cf iface_impl=NO})
+ cal = sm.add_typed_expr(Expr{kind=EK_IDENT s="drop_val"}, ExprInfo{ty=T_U64 rk=RK_BUILTIN r1=BI_DROP_VAL r2=child_cf iface_impl=NO})
  d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=ptr_eid})
- ce = _push_e(sm, Expr{kind=EK_CALL a=cal d=d ival=1}, ExprInfo{ty=T_VOID rk=RK_NONE r2=child_cf iface_impl=NO})
+ ce = sm.add_typed_expr(Expr{kind=EK_CALL a=cal d=d ival=1}, ExprInfo{ty=T_VOID rk=RK_NONE r2=child_cf iface_impl=NO})
  _push_s(sm, Stmt{kind=SK_EXPR a=ce}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
 
 _addr_off(sm *Sema, base_ptr_ty, off, elem_ty uint) uint uses alloc mem:

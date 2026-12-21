@@ -31,27 +31,22 @@ attrs(s str) AttrIter: AttrIter{src=s}
 /// Returns a zero-copy attribute iterator for this token's attributes.
 Tok.attr_iter() AttrIter: AttrIter{src=attrs}
 
-_is_ws(c byte) bool: c==' '||c=='\t'||c=='\n'||c=='\r'
-
 _is_xml_byte(c byte) bool: c>=0x20||c=='\t'||c=='\n'||c=='\r'
 
 _is_xml_char(cp uint) bool:
  cp==0x9||cp==0xa||cp==0xd||(0x20 <=cp <=0xd7ff)||(0xe000 <=cp <=0xfffd)||(0x10000 <=cp <=0x10ffff)
 
-_is_name_start(c byte) bool:
- ('A' <=c <='Z')||('a' <=c <='z')||c=='_'||c==':'||c>=0x80
-
-_is_name_char(c byte) bool:
- _is_name_start(c)||('0' <=c <='9')||c=='-'||c=='.'
-
-_scan_name(s str,i uint) uint:
- if i>=s.len||!_is_name_start(s[i]): return i
- i++
- while i < s.len&&_is_name_char(s[i]): i++
+_scan_name(s str,start uint) uint:
+ i=start
+ while i<s.len:
+  c=s[i]
+  if str.is_alpha(c)||c==':'||c>=0x80: i++
+  elif i>start&&(str.is_digit(c)||c in '-','.'): i++
+  else: break
  i
 
 _skip_ws(s str,i uint) uint:
- while i < s.len&&_is_ws(s[i]): i++
+ while i < s.len&&str.is_space(s[i]): i++
  i
 
 _check_xml_bytes(s str) bool:
@@ -76,7 +71,7 @@ _attr_step(s str,pos *uint) ?Attr!bad_xml:
   i++
  if i>=s.len: fail bad_xml
  ve=i;i++
- if i < s.len&&!_is_ws(s[i]): fail bad_xml
+ if i < s.len&&!str.is_space(s[i]): fail bad_xml
  *pos=i
  Attr{name=s[ns..ne] val=s[vs..ve]}
 
@@ -156,7 +151,7 @@ Scanner.next() Tok!bad_xml:
    if ne==ns: fail bad_xml
    end=str.find(s[ne..],"?>") else bad_xml
    body=s[ne..ne+end]
-   if body.len > 0&&!_is_ws(body[0]): fail bad_xml
+   if body.len > 0&&!str.is_space(body[0]): fail bad_xml
    if !_check_xml_bytes(body): fail bad_xml
    bs=_skip_ws(body,0)
    pos=ne+end+2
@@ -176,7 +171,7 @@ Scanner.next() Tok!bad_xml:
     if !_check_xml_bytes(body): fail bad_xml
     pos=cs+end+3
     return Tok{kind=TokKind.cdata raw=body}
-   if n - pos>=10&&s[pos..pos+9]=="<!DOCTYPE"&&_is_ws(s[pos+9]):
+   if n - pos>=10&&s[pos..pos+9]=="<!DOCTYPE"&&str.is_space(s[pos+9]):
     pos=_skip_doctype(s,pos+10)?
     continue
    fail bad_xml
@@ -191,7 +186,7 @@ Scanner.next() Tok!bad_xml:
   ns=pos+1;ne=_scan_name(s,ns)
   if ne==ns: fail bad_xml
   i=ne
-  if i < n&&s[i]!='>'&&s[i]!='/'&&!_is_ws(s[i]): fail bad_xml
+  if i < n&&s[i]!='>'&&s[i]!='/'&&!str.is_space(s[i]): fail bad_xml
   while i < n&&s[i]!='>':
    c=s[i]
    if c=='<'||!_is_xml_byte(c): fail bad_xml
@@ -223,7 +218,7 @@ _decode_char_ref(body str) uint!bad_xml:
  cp=0
  while i < body.len:
   c=body[i]
-  d=if '0' <=c <='9': (c - '0') as uint
+  d=if str.is_digit(c): (c - '0') as uint
   elif hex&&'a' <=c <='f': (c - 'a'+10) as uint
   elif hex&&'A' <=c <='F': (c - 'A'+10) as uint
   else: fail bad_xml

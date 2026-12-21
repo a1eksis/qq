@@ -1,0 +1,75 @@
+/// Explicit `qq update` CLI dispatch to the canonical installer-owned sibling updater.
+
+import pool.*
+
+USAGE = "usage: qq update [--check | --version X.Y.Z] [--json]"
+
+_valid_ver(s str) bool:
+ if s.len < 5 || s.len > 26: return false
+ parts = 0; seg = 0
+ for b in s:
+  if b == '.':
+   if seg == 0 || parts >= 2: return false
+   parts++; seg = 0
+  elif str.is_digit(b):
+   seg++
+   if seg > 8: return false
+  else: return false
+ parts == 2 && seg > 0
+
+_ps_exe(sp *Pool) str uses io alloc mem:
+ if sr = os.env("SystemRoot"):
+  if sr.len > 0:
+   cand = pkg_cache.join_raw(sp, sr, "System32/WindowsPowerShell/v1.0/powershell.exe")
+   if fs.path_kind(cand) == fs.PK_FILE: return cand
+ ""
+
+_fail(as_json bool, code, msg str, rc int) int uses io:
+ if as_json { io.print("{\"ok\":false,\"err\":\""); io.print(code); io.println("\"}") }
+ io.eprintln(msg)
+ rc
+
+/// Dispatch `qq update [--check | --version X.Y.Z] [--json]` to `<root>/bin/qqup` or `qqup.ps1`.
+run(st, n uint) int uses io alloc mem:
+ check = false; as_json = false; ver = ""
+ for k in st..n: if os.argv(k) == "--json": as_json = true
+ seen_j = false; i = st
+ while i < n:
+  a = os.argv(i)
+  if a == "--check" && !check && ver.len == 0: check = true
+  elif a == "--json" && !seen_j: seen_j = true
+  elif a == "--version" && !check && ver.len == 0 && i + 1 < n:
+   i++; ver = os.argv(i)
+   if !_valid_ver(ver) { io.eprint("qq update: invalid version '"); io.eprint(ver); io.eprintln("' (expected X.Y.Z)"); return _fail(as_json, "invalid_version", USAGE, 2) }
+  else: return _fail(as_json, "invalid_args", USAGE, 2)
+  i++
+ if os.argc() == 0: return _fail(as_json, "unmanaged_install", "qq update: cannot determine installed compiler path", 1)
+ use sp = pool_new()
+ ec = source_path.resolve_exe(&sp, os.argv(0))
+ if ec.len == 0: return _fail(as_json, "unmanaged_install", "qq update: cannot resolve installed compiler path; run qq from an official install", 1)
+ win = source_path.volume(ec) != 0 || source_path.on_windows()
+ ed = source_path.parent(ec, win)
+ root = source_path.parent(ed, win)
+ if ed == root: return _fail(as_json, "unmanaged_install", "qq update: invalid install layout", 1)
+ marker = pkg_cache.join_raw(&sp, root, ".qq-installed")
+ if fs.path_kind(marker) != fs.PK_FILE: return _fail(as_json, "unmanaged_install", "qq update: this qq binary is not managed by the official installer", 1)
+ bin_dir = pkg_cache.join_raw(&sp, root, "bin")
+ if fs.path_kind(bin_dir) != fs.PK_DIR: return _fail(as_json, "missing_updater", "qq update: missing installed updater directory next to qq", 1)
+ up = pkg_cache.join_raw(&sp, bin_dir, if win: "qqup.ps1" else: "qqup")
+ if fs.path_kind(up) != fs.PK_FILE: return _fail(as_json, "missing_updater", "qq update: missing installed updater next to qq", 1)
+ use av = vec.with_cap<str>(8)
+ if win:
+  ps = _ps_exe(&sp)
+  if ps.len == 0: return _fail(as_json, "missing_powershell", "qq update: cannot locate system PowerShell under SystemRoot", 1)
+  av.push(ps); av.push("-NoProfile"); av.push("-NonInteractive"); av.push("-File"); av.push(up)
+  if check: av.push("-Check")
+  elif ver.len > 0 { av.push("-Version"); av.push(ver) }
+  if as_json: av.push("-Json")
+ else:
+  av.push(up)
+  if check: av.push("--check")
+  elif ver.len > 0 { av.push("--version"); av.push(ver) }
+  if as_json: av.push("--json")
+ rc = os.exec(av.as_slice())
+ if rc < 0: return _fail(as_json, "launch_failed", "qq update: failed to launch installed updater", 1)
+ rc

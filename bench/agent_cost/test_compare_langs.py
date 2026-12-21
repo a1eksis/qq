@@ -31,9 +31,11 @@ class ReportTests(unittest.TestCase):
         with patch("subprocess.run", side_effect=runs), self.assertRaisesRegex(ValueError, "stdout"):
             timed_run(["fixture"], runs=2, warmup=0)
 
-    def test_missing_safety_counts(self):
-        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, '{"ok":true}')):
-            with self.assertRaisesRegex(ValueError, "safety"):
+    def test_required_counts(self):
+        for diff, error in (('{"total":0,"passed":0,"failed":0}', "qq d"),
+                            ('{"total":1,"passed":1,"failed":0}', "safety")):
+            runs = [subprocess.CompletedProcess([], 0, out) for out in (diff, '{"ok":true}')]
+            with patch("subprocess.run", side_effect=runs), self.assertRaisesRegex(ValueError, error):
                 check_qq_task("qq", "fixture.qq", {})
 
     def test_partial_tools(self):

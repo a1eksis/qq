@@ -1,13 +1,9 @@
-/// Project scaffolding for `qq init <name>`.
+/// Project scaffolding for qq init [--lib] <name>.
 
 _valid_name(s str) bool:
- if s.len == 0 || s.len > 64: return false
- b0 = s[0]
- if !(('a' <= b0 <= 'z') || ('A' <= b0 <= 'Z') || b0 == '_'): return false
+ if s.len == 0 || s.len > 64 || !str.is_alpha(s[0]): return false
  for i in 1..s.len:
-  b = s[i]
-  if !(('a' <= b <= 'z') || ('A' <= b <= 'Z') || ('0' <= b <= '9') || b == '_' || b == '-'):
-   return false
+  if !str.is_alnum(s[i]) && s[i] != '-': return false
  true
 
 _fail2(msg str, arg str, rc int) int uses io:
@@ -15,51 +11,33 @@ _fail2(msg str, arg str, rc int) int uses io:
  io.eprintln(arg)
  rc
 
-run_init(name str) int uses io alloc mem:
- if !_valid_name(name):
-  return _fail2("qq init: bad name: ", name, 2)
+run_init(n uint) int uses io alloc mem:
+ first = n > 2 && os.argv(2) == "--lib"
+ lib = n == 4 && (first || os.argv(3) == "--lib")
+ if !lib && (n != 3 || first):
+  io.eprintln("usage: qq init [--lib] <name>")
+  return 2
+ name = os.argv(if first: 3 else: 2)
+ valid = if lib: pkg_manifest.is_valid_pkg_name(name) else: _valid_name(name)
+ if !valid: return _fail2("qq init: bad name: ", name, 2)
  sp = pool.pool_new()
  src_dir = pool.join2(&sp, name, "/src")
  toml_p = pool.join2(&sp, name, "/qq.toml")
- main_p = pool.join2(&sp, name, "/src/main.qq")
- if fs.exists(toml_p):
-  io.eprint("qq init: exists: ")
-  io.eprint(name)
-  io.eprintln("/qq.toml")
-  return 1
- if !fs.exists(name):
-  ok = true
-  fs.make_dir(name) !_: ok = false
-  if !ok:
-   return _fail2("qq init: mkdir failed: ", name, 1)
- if !fs.exists(src_dir):
-  ok = true
-  fs.make_dir(src_dir) !_: ok = false
-  if !ok:
-   io.eprint("qq init: mkdir failed: ")
-   io.eprint(name)
-   io.eprintln("/src")
-   return 1
- sb = str.buf_with_cap(name.len + 64)
- sb.push("name = \"")
- sb.push(name)
- sb.push("\"\nversion = \"0.1.0\"\nentry = \"src/main.qq\"\nsrc = \"src\"\n")
- wok = true
- fs.write_all(toml_p, sb.as_str()) !_: wok = false
- if !wok:
-  io.eprint("qq init: write failed: ")
-  io.eprint(name)
-  io.eprintln("/qq.toml")
-  return 1
- if !fs.exists(main_p):
-  mok = true
-  main_qq = "message(s str) str: if s==\"\": \"hi\" else: s\n\nmain() uses io: puts(message(arg(1)))\n\ntest \"smoke\":\n assert(message(\"\")==\"hi\")\n assert(message(\"qq\")==\"qq\")\n"
-  fs.write_all(main_p, main_qq) !_: mok = false
-  if !mok:
-   io.eprint("qq init: write failed: ")
-   io.eprint(name)
-   io.eprintln("/src/main.qq")
-   return 1
+ entry = if lib: "src/lib.qq" else: "src/main.qq"
+ source = pool.join3(&sp, name, "/", entry)
+ if fs.path_kind(toml_p) != fs.PK_MISSING: return _fail2("qq init: exists: ", toml_p, 1)
+ kind = fs.path_kind(source)
+ if kind != fs.PK_MISSING && kind != fs.PK_FILE: return _fail2("qq init: exists: ", source, 1)
+ fs.mkdir_all(src_dir) !_: return _fail2("qq init: mkdir failed: ", src_dir, 1)
+ buf = str.buf_with_cap(160)
+ buf.push(f"name = \"{name}\"\nversion = \"0.1.0\"\nentry = \"{entry}\"\nsrc = \"src\"\n")
+ fs.write_all(toml_p, buf.as_str()) !_: return _fail2("qq init: write failed: ", toml_p, 1)
+ if kind == fs.PK_MISSING:
+  buf.clear()
+  buf.push("message(s str) str: if s==\"\": \"hi\" else: s\n\n")
+  if !lib: buf.push("main() uses io: puts(message(arg(1)))\n\n")
+  buf.push("test \"smoke\":\n assert(message(\"\")==\"hi\")\n assert(message(\"qq\")==\"qq\")\n")
+  fs.write_all(source, buf.as_str()) !_: return _fail2("qq init: write failed: ", source, 1)
  io.print("init ")
  io.println(name)
  0

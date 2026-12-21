@@ -191,31 +191,12 @@ filter(pat str, items const []str) vec.Vec<str> uses alloc:
 /// Deterministically walks `root` (lexicographic pre-order, up to `max_depth`, never following
 /// symlinks) and returns full joined paths whose relative path from `root` matches `pat`.
 walk(root, pat str, max_depth uint = 64) vec.Vec<str.Buf>!io uses io alloc:
- e = root.len
- while e > 1 && root[e - 1] == '/': e--
- r = root[..e]
- if r.len == 0 || !fs.is_dir(r): fail io
  out = vec.new<str.Buf>()
- if max_depth == 0: return out
- braces = _prepare(pat) else { return out }
- stk = str.buf_new(); cur = str.buf_new()
- offs = vec.new<uint>(); deps = vec.new<uint>()
- offs.push(0); deps.push(0)
- while offs.pop() as off:
-  dep = deps.pop() ?? 0
-  cur.clear(); cur.push(stk.as_str()[off..]); stk.truncate(off)
-  cfull = path.join(r, cur.as_str())
-  is_sub = dep < max_depth && fs.is_dir(cfull.as_str())
-  if is_sub:
-   dl = fs.list_dir(cfull.as_str())?
-   dl.sort_names()
-   k = dl.names.len
-   while k > 0:
-    k--
-    offs.push(stk.len); deps.push(dep + 1)
-    if cur.len > 0 { stk.push(cur.as_str()); stk.push_byte('/') }
-    stk.push(dl.names[k])
-  if dep > 0 && _match_valid(pat, cur.as_str(), braces): out.push(cfull)
+ braces = if max_depth > 0: _prepare(pat) else: none
+ depth = if braces == none: 0 else: max_depth
+ fs.walk_each(root, depth, |full,rel| {
+  if _match_valid(pat, rel, braces ?? false): out.push(str.buf_from(full))
+ })?
  out
 
 test "glob character classes, escapes and validation":

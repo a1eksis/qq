@@ -1,0 +1,43 @@
+/// Shared register-allocation rules. Until stack slots are assigned, loc_off
+/// holds candidate IDs, then pinned IDs in the already-consumed prefix.
+import ast.*
+
+pkg crosses(cpts const *Vec<uint>, lo, hi uint) bool:
+ n=cpts.len
+ if n==0 || hi<cpts[0] || lo>cpts[n-1]: return false
+ l=0; r=n
+ while l<r:
+  m=(l+r)>>1
+  if cpts[m]<lo: l=m+1
+  else: r=m
+ l<n && cpts[l]<=hi
+
+pkg pick(pool const []uint, used uint, pref uint=NO) uint:
+ if pref!=NO && (used & (1<<pref))==0:
+  for reg in pool: if reg==pref: return reg
+ for reg in pool: if (used & (1<<reg))==0: return reg
+ 0
+
+// Highest weight first. Keep local order on ties, including self (id == n) last.
+pkg prioritize(ids *Vec<uint>, weights const *Vec<uint>, self_wt uint=0):
+ for i in 1..ids.len:
+  id=ids[i]; j=i
+  w=if id==weights.len: self_wt else: weights[id]
+  while j>0 && weights[ids[j-1]]<w:
+   ids[j]=ids[j-1]
+   j--
+  ids[j]=id
+
+// Overlapping live intervals cannot share a physical register.
+pkg conflicts<G,S>(g const *G, sc const *S, id, pinned uint) (uint,uint,uint):
+ n=g.loc_ty.len
+ lo=if id<n: g.sc_s[id] else: sc.self_s
+ hi=if id<n: g.sc_e[id] else: sc.self_e
+ used=0
+ for i..pinned:
+  j=g.loc_off[i]
+  if j==n:
+   if sc.self_s<=hi && lo<=sc.self_e: used|=1<<g.self_reg
+  elif g.sc_s[j]<=hi && lo<=g.sc_e[j]:
+   used|=1<<g.loc_reg[j]
+ (lo,hi,used)

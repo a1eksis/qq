@@ -307,82 +307,103 @@ parse_deps_str(sp *Pool, text str, out *Vec<Dep>, err *str) bool uses alloc mem:
  sort_deps(out)
  true
 
-_fmt_dep_line(sp *Pool, d Dep) str uses alloc:
+_dep_value(sp *Pool, d Dep) str uses alloc:
  sb = str.buf_new()
- sb.push(f"{d.name} = ")
  if d.kind == SPEC_VER: json.push_str(&sb, d.val)
  elif d.kind == SPEC_PATH { sb.push("{ path = "); json.push_str(&sb, d.val); sb.push(" }") }
  elif d.kind == SPEC_GIT { sb.push("{ git = "); json.push_str(&sb, d.val); sb.push(", rev = "); json.push_str(&sb, d.rev); sb.push(" }") }
  else { sb.push("{ url = "); json.push_str(&sb, d.val); sb.push(" }") }
  sp.take(&sb)
 
-_split_lines(text str, out *Vec<str>) uses alloc:
- i = 0
- while i < text.len:
-  st = i
-  while i < text.len && text[i] != '\n': i++
-  le = i
-  if le > st && text[le - 1] == '\r': le--
-  out.push(text[st..le])
-  if i < text.len: i++
-
-_edit_deps(sp *Pool, toml_path str, name str, has_new bool, nd Dep, err *str) bool uses io alloc mem:
- text = if fs.path_kind(toml_path) == fs.PK_MISSING: "" else: read_text(sp, toml_path, err)
+/// Apply one resolved set of changes. A requested name absent from deps is a removal.
+edit_deps(sp *Pool, root str, deps *Vec<Dep>, changed *map.StrMap, err *str) bool uses io alloc mem:
+ path = pkg_cache.join_raw(sp, root, "qq.toml")
+ text = read_text(sp, path, err)
  if (*err).len > 0: return false
- lines = vec.new<str>()
- _split_lines(text, &lines)
- ds = ast.NO; de = lines.len
+ lines = str.split_byte(text, '\n')
+ if lines[lines.len - 1].len == 0: lines.truncate(lines.len - 1)
+ keys = vec.new<str>()
+ for i, d in deps:
+  if changed.has(d.name): changed.set(d.name, i)
+ ds = ast.NO; de = lines.len; skip = ast.NO
  for i..lines.len:
-  ln = str.trim(strip_comment(lines[i]))
+  raw = lines[i]
+  bare = str.trim_right(strip_comment(raw))
+  ln = str.trim_left(bare)
   if ln.len >= 2 && ln[0] == '[' && ln[ln.len - 1] == ']':
    if _hdr_name(ln) == "deps":
     if ds != ast.NO { *err = "dup_deps_section"; return false }
     ds = i
    elif ds != ast.NO && de == lines.len: de = i
- sb = str.buf_new()
+  elif ds != ast.NO && i < de:
+   eq = find_eq(ln) else { keys.push(""); continue }
+   k = unquote(sp, ln[..eq])
+   keys.push(k)
+   if j = changed.get(k):
+    if j == ast.NO: skip = i
+    else:
+     start = bare.len - str.trim_left(ln[eq+1..]).len
+     lines[i] = join3(sp, raw[..start], _dep_value(sp, deps[j]), raw[bare.len..])
+    _ = changed.remove(k)
+ cr = if str.contains(text, "\r\n"): "\r" else: ""
  if ds == ast.NO:
-  if !has_new: return true
-  for l in lines: sb.push(f"{l}\n")
-  if lines.len > 0 && str.trim(lines[lines.len - 1]).len > 0: sb.push_byte('\n')
-  sb.push(f"[deps]\n{_fmt_dep_line(sp, nd)}\n")
- else:
-  body = vec.new<str>()
-  wrote = false
-  for i in (ds + 1)..de:
-   raw = lines[i]
-   ln = str.trim(strip_comment(raw))
-   if eq = find_eq(ln):
-    k = unquote(sp, ln[..eq])
-    if k == name:
-     if has_new && !wrote { body.push(_fmt_dep_line(sp, nd)); wrote = true }
-     continue
-    if has_new && !wrote && str_lt(name, k):
-     body.push(_fmt_dep_line(sp, nd)); wrote = true
-   body.push(raw)
-  if has_new && !wrote:
-   ins = body.len
-   while ins > 0 && str.trim(body[ins - 1]).len == 0: ins--
-   body.push("")
-   j = body.len - 1
-   while j > ins { body[j] = body[j - 1]; j-- }
-   body[ins] = _fmt_dep_line(sp, nd)
-  non_empty = false
-  for b in body:
-   if str.trim(b).len > 0: non_empty = true
-  for i..ds: sb.push(f"{lines[i]}\n")
-  if non_empty:
-   sb.push(f"{lines[ds]}\n")
-   for b in body: sb.push(f"{b}\n")
-  for i in de..lines.len: sb.push(f"{lines[i]}\n")
- pkg_cache.write_atomic(sp, toml_path, sb.as_str(), err)
+  if changed.len == 0: return true
+  if lines.len > 0 && str.trim(lines[lines.len - 1]).len > 0: lines.push(cr)
+  ds = lines.len
+  lines.push(join2(sp, "[deps]", cr))
+  de = lines.len
+ // Keep existing lines in place even if unsorted. Merge only new names in resolved order.
+ end = de
+ while end > ds + 1 && (end - 1 == skip || str.trim(lines[end - 1]).len == 0): end--
+ sb = str.buf_with_cap(text.len)
+ for i..ds: sb.push(f"{lines[i]}\n")
+ if end > ds + 1 || changed.len > 0:
+  sb.push(f"{lines[ds]}\n")
+  j = ds + 1
+  for d in deps:
+   if !changed.has(d.name): continue
+   while j < end:
+    key = keys[j-ds-1]
+    if key.len > 0 && str_lt(d.name, key): break
+    sb.push(f"{lines[j]}\n")
+    j++
+   sb.push(f"{d.name} = {_dep_value(sp, d)}{cr}\n")
+  for i in j..de:
+   if i != skip: sb.push(f"{lines[i]}\n")
+ for i in de..lines.len: sb.push(f"{lines[i]}\n")
+ pkg_cache.write_atomic(sp, path, sb.as_str(), err)
 
-upsert_dep(sp *Pool, toml_path str, d Dep, err *str) bool uses io alloc mem:
- _edit_deps(sp, toml_path, d.name, true, d, err)
+_git_dep(sp *Pool, url, rev, alias str, err *str) Dep uses alloc mem:
+ if url.len==0 { *err="empty_git"; return Dep{} }
+ if rev.len==0 { *err="empty_rev"; return Dep{} }
+ nm=alias
+ if nm.len==0:
+  nm=path_base(strip_trail_slash(url))
+  if c=str.last_index_of_byte(nm,':'): nm=nm[c+1..]
+  if str.ends_with(nm,".git"): nm=nm[..nm.len-4]
+ if !is_valid_pkg_name(nm) { *err=join2(sp,"bad_pkg:",nm); return Dep{} }
+ Dep{name=sp.dup(nm) kind=SPEC_GIT val=sp.dup(url) rev=sp.dup(rev)}
 
-remove_dep(sp *Pool, toml_path str, name str, err *str) bool uses io alloc mem:
- _edit_deps(sp, toml_path, name, false, Dep{}, err)
+// Bare directories win over hosted shorthand. Other hosts keep explicit git: URLs.
+_hosted(sp *Pool, spec, alias str, err *str) Dep uses alloc mem:
+ slash=str.index_of_byte(spec,'/') else return Dep{}
+ if !(spec[..slash] in "github.com","gitlab.com","codeberg.org"): return Dep{}
+ at=str.index_of_byte(spec,'@') else { *err="missing_git_rev"; return Dep{} }
+ path=spec[slash+1..at]; rev=spec[at+1..]
+ start=0; parts=0
+ for i..=path.len:
+  if i==path.len || path[i]=='/':
+   if i==start || path[start..i] in ".",".." { *err="bad_git_path"; return Dep{} }
+   parts++; start=i+1
+  elif !str.is_alnum(path[i]) && !(path[i] in '-','.'):
+   *err="bad_git_path"; return Dep{}
+ if parts<2 { *err="bad_git_path"; return Dep{} }
+ for b in rev:
+  if !str.is_alnum(b) && !(b in '-','.','+','/'):
+   *err="bad_git_rev"; return Dep{}
+ _git_dep(sp,join2(sp,"https://",spec[..at]),rev,alias,err)
 
-/// Parses `name`, `name@ver`, `name=path:..`, `name=git:url#rev`, `name=url:https://..`, `path:..`, `../dir`, `git:url#rev`.
+/// Parse a registry name, path, hosted repository@revision or explicit source.
 parse_cli_spec(sp *Pool, raw str, root str, alias str, err *str) Dep uses io alloc mem:
  bad = Dep{}
  nm = alias
@@ -391,45 +412,30 @@ parse_cli_spec(sp *Pool, raw str, root str, alias str, err *str) Dep uses io all
   if eq > 0 && !str.starts_with(raw, "path:") && !str.starts_with(raw, "git:") && !str.starts_with(raw, "url:"):
    if nm.len == 0: nm = raw[..eq]
    rest = raw[eq + 1..]
- if str.starts_with(rest, "path:"):
-  p = rest[5..]
-  if p.len == 0 { *err = "empty_path"; return bad }
-  if nm.len == 0:
-   ap = if p[0] == '/': p else: pkg_cache.join_raw(sp, root, p)
-   m = read_meta(sp, ap, err)
-   if (*err).len > 0: return bad
-   nm = if m.name.len > 0: m.name else: path_base(norm_path(sp, ap))
-  if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
-  return Dep{name=sp.dup(nm) kind=SPEC_PATH val=sp.dup(p)}
  if str.starts_with(rest, "git:"):
-  gr = rest[4..]
-  u = gr; rv = "HEAD"
-  if h = str.last_index_of_byte(gr, '#'):
-   u = gr[..h]; rv = gr[h + 1..]
-   if rv.len == 0 { *err = "empty_rev"; return bad }
-  if u.len == 0 { *err = "empty_git"; return bad }
-  if nm.len == 0:
-   tr = strip_trail_slash(u)
-   seg = path_base(tr)
-   if c = str.last_index_of_byte(seg, ':'): seg = seg[c + 1..]
-   if str.ends_with(seg, ".git"): seg = seg[..seg.len - 4]
-   nm = seg
-  if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
-  return Dep{name=sp.dup(nm) kind=SPEC_GIT val=sp.dup(u) rev=sp.dup(rv)}
+  gr=rest[4..]
+  if h=str.last_index_of_byte(gr,'#'): return _git_dep(sp,gr[..h],gr[h+1..],nm,err)
+  return _git_dep(sp,gr,"HEAD",nm,err)
  if str.starts_with(rest, "url:"):
   u = rest[4..]
   if u.len == 0 { *err = "empty_url"; return bad }
   if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
   return Dep{name=sp.dup(nm) kind=SPEC_URL val=sp.dup(u)}
- if str.contains(rest, "/") || rest in ".", "..":
-  ap = if rest[0] == '/': rest else: pkg_cache.join_raw(sp, root, rest)
-  if fs.path_kind(ap) != fs.PK_DIR { *err = join2(sp, "missing:", rest); return bad }
-  if nm.len == 0:
-   m = read_meta(sp, ap, err)
-   if (*err).len > 0: return bad
-   nm = if m.name.len > 0: m.name else: path_base(norm_path(sp, ap))
-  if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
-  return Dep{name=sp.dup(nm) kind=SPEC_PATH val=sp.dup(rest)}
+ explicit=str.starts_with(rest,"path:")
+ if explicit || str.contains(rest,"/") || rest in ".","..":
+  p=if explicit: rest[5..] else: rest
+  if p.len==0 { *err="empty_path"; return bad }
+  ap=if p[0]=='/': p else: pkg_cache.join_raw(sp,root,p)
+  if !explicit && fs.path_kind(ap)!=fs.PK_DIR:
+   d=_hosted(sp,p,nm,err)
+   if d.kind==0 && (*err).len==0: *err=join2(sp,"missing:",p)
+   return d
+  if nm.len==0:
+   m=read_meta(sp,ap,err)
+   if (*err).len>0: return bad
+   nm=if m.name.len>0: m.name else: path_base(norm_path(sp,ap))
+  if !is_valid_pkg_name(nm) { *err=join2(sp,"bad_pkg:",nm); return bad }
+  return Dep{name=sp.dup(nm) kind=SPEC_PATH val=sp.dup(p)}
  if at = str.index_of_byte(rest, '@'):
   pn = rest[..at]; pv = rest[at + 1..]
   if nm.len == 0: nm = pn

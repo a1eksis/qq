@@ -181,10 +181,25 @@ pub fn find_std_dir(manifest: Option<&Manifest>) -> Option<PathBuf> {
 }
 
 pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
-    let dir = args
-        .first()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let (dir, lib) = match args {
+        [] => (PathBuf::from("."), false),
+        [dir] if !dir.starts_with('-') => (PathBuf::from(dir), false),
+        [a, b] if a == "--lib" || b == "--lib" => {
+            let name = if a == "--lib" { b } else { a };
+            // Match pkg_manifest.is_valid_pkg_name so a local dependency can use this name.
+            if name.len() > 64 || !name.starts_with(|c: char| c.is_ascii_lowercase())
+                || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+            {
+                eprintln!("qqc init: bad name: {name}");
+                return 2;
+            }
+            (PathBuf::from(name), true)
+        }
+        _ => {
+            eprintln!("usage: qqc init [dir] | qqc init --lib <name>");
+            return 2;
+        }
+    };
     let name = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -197,6 +212,19 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
         })
         .unwrap_or_else(|| "app".into());
 
+    let toml_path = dir.join("qq.toml");
+    let has_manifest = toml_path.symlink_metadata().is_ok();
+    if lib && has_manifest {
+        eprintln!("qqc init: exists: {}", toml_path.display());
+        return 1;
+    }
+    let entry = if lib { "src/lib.qq" } else { "src/main.qq" };
+    let source = dir.join(entry);
+    let existing = source.symlink_metadata();
+    if existing.as_ref().is_ok_and(|m| !m.is_file()) {
+        eprintln!("qqc init: exists: {}", source.display());
+        return 1;
+    }
     let src_dir = dir.join("src");
     if let Err(e) = fs::create_dir_all(&src_dir) {
         eprintln!("qqc init: {e}");
@@ -204,23 +232,25 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
     }
     // TOML basic strings also require DEL to be escaped.
     let toml = format!(
-        "name = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.qq\"\nsrc = \"src\"\n",
+        "name = \"{}\"\nversion = \"0.1.0\"\nentry = \"{entry}\"\nsrc = \"src\"\n",
         crate::span::json_esc(&name).replace('\x7f', "\\u007f")
     );
-    let main_qq = "message(s str) str: if s==\"\": \"hi\" else: s\n\nmain() uses io: puts(message(arg(1)))\n\ntest \"smoke\":\n assert(message(\"\")==\"hi\")\n assert(message(\"qq\")==\"qq\")\n";
-    let toml_path = dir.join("qq.toml");
-    let main_path = src_dir.join("main.qq");
-    if !toml_path.exists()
+    if !has_manifest
         && let Err(e) = fs::write(&toml_path, toml)
     {
         eprintln!("qqc init: {e}");
         return 1;
     }
-    if !main_path.exists()
-        && let Err(e) = fs::write(&main_path, main_qq)
-    {
-        eprintln!("qqc init: {e}");
-        return 1;
+    if existing.is_err() {
+        let mut code = String::from("message(s str) str: if s==\"\": \"hi\" else: s\n\n");
+        if !lib {
+            code.push_str("main() uses io: puts(message(arg(1)))\n\n");
+        }
+        code.push_str("test \"smoke\":\n assert(message(\"\")==\"hi\")\n assert(message(\"qq\")==\"qq\")\n");
+        if let Err(e) = fs::write(&source, code) {
+            eprintln!("qqc init: {e}");
+            return 1;
+        }
     }
     stdout.print(format_args!("initialized qq project '{name}' in {}\n", dir.display()));
     0

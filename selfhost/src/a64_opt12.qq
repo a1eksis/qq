@@ -302,7 +302,7 @@ _parse_store_lane(sm *Sema, sid uint) StoreLane:
  sh = 0; ce = sm.ctx.exprs[cur]
  if ce.kind == EK_BINARY && ce.a == BO_SHR { sc = a64_opt.const_u64(sm, ce.c); if !sc.ok || (sc.v & 7) != 0 || sc.v >= 64: return StoreLane{}; sh = sc.v; cur = ce.b }
  ve = sm.ctx.exprs[cur]; vei = sm.einfo[cur]; vt = sm.tys[vei.ty]
- if ve.kind != EK_IDENT || vei.rk != RK_LOCAL || vt.kind != K_INT || (vt.a != 32 && vt.a != 64) || sh >= vt.a: return StoreLane{}
+ if ve.kind != EK_IDENT || vei.rk != RK_LOCAL || vt.kind != K_INT || !(vt.a in 16,32,64) || sh >= vt.a: return StoreLane{}
  StoreLane{ok=true brk=aei.rk br1=aei.r1 br2=aei.r2 bkind=bkind bty=aei.ty ilid=ilid delta=delta vlid=vei.r1 vty=vei.ty lane=sh >> 3 ieid=st.a}
 
 /// Emits 1 overflow-safe bounds check for `nl`-byte LoadCombine/StoreCombine at `base[ilid + min_d .. +nl]`, returning `(br, base_idx_reg_or_0)`.
@@ -326,16 +326,16 @@ emit_combine_base(g *AGen, brk, br1, br2, bkind, bty, ilid, min_d, nl uint, any_
   else:
    g.a.subs_imm(16, lr, nl); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_LO, 0)
    if ilid == NO { if min_d <= 0xfff { g.a.cmp_imm(16, min_d); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_LO, 0) } else { g.a.mov_imm64(17, min_d); g.a.cmp(17, 16); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0) } }
-   else { if min_d > 0 { g.a.add_sub_const(17, ir, min_d, 16, false); g.a.subs_imm(16, lr, nl); ir = 17 }; g.a.cmp(ir, 16); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0); return (br, ir, true) }
+   else { if min_d > 0 { if min_d <= 0xfff { g.a.add_imm(17, ir, min_d) } else { g.a.add_sub_const(17, ir, min_d, 16, false); g.a.subs_imm(16, lr, nl) }; ir = 17 }; g.a.cmp(ir, 16); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0); return (br, ir, true) }
  (br, ir, false)
 
-/// Coalesces 4 or 8 consecutive LE/BE byte stores (`wbuf[o+k] = (v >> (8*k)) as byte`) into 1 `str w`/`str x` (+ `rev`).
+/// Coalesces 2, 4, or 8 consecutive LE/BE byte stores (`wbuf[o+k] = (v >> (8*k)) as byte`) into 1 `strh`/`str w`/`str x` (+ `rev`).
 try_emit_store_combine(g *AGen, s, i, n uint) uint uses alloc mem:
- if i + 3 >= n: return 0
+ if i + 1 >= n: return 0
  sm = g.sm; l0 = _parse_store_lane(sm, sm.ctx.ids[s + i]); if !l0.ok: return 0
  if l0.bkind != K_ARRAY && (l0.brk == RK_SELF_FIELD || g.loc_nopin[l0.vlid] != 0 || (l0.ilid != NO && g.loc_nopin[l0.ilid] != 0) || (if l0.bkind == K_PTR: g.loc_nopin[l0.br1] != 0 else: (g.loc_nopin[l0.br1] & 2) != 0)): return 0
- nl_try = if i + 8 <= n && sm.tys[l0.vty].a == 64: 8 else: 4
- while nl_try >= 4:
+ nl_try = if i + 8 <= n && sm.tys[l0.vty].a == 64: 8 elif i + 4 <= n && sm.tys[l0.vty].a >= 32: 4 else: 2
+ while nl_try >= 2:
   deltas uint[8]; lanes uint[8]; deltas[0] = l0.delta; lanes[0] = l0.lane; min_d = l0.delta
   any_chk = a64_chk.idx_needs_chk(g, l0.ieid, sm.ctx.exprs[l0.ieid]); ok_n = l0.lane < nl_try
   for k in 1..nl_try:
@@ -350,16 +350,16 @@ try_emit_store_combine(g *AGen, s, i, n uint) uint uses alloc mem:
    if ok_n && mask == ((1 << nl_try) - 1) && (is_le || is_be) && (!any_chk || l0.bkind != K_ARRAY || (sm.tys[l0.bty].b >= nl_try && (l0.ilid != NO || min_d <= sm.tys[l0.bty].b - nl_try))):
     br, ir, idx_adj = emit_combine_base(g, l0.brk, l0.br1, l0.br2, l0.bkind, l0.bty, l0.ilid, min_d, nl_try, any_chk)
     vr = g.loc_reg[l0.vlid]; if vr == 0 { ld_loc(g, 0, l0.vlid, l0.vty); vr = 0 }
-    if is_be { if nl_try == 4: g.a.rev32(0, vr) else: g.a.rev64(0, vr); vr = 0 }
+    if is_be { if nl_try == 2: g.a.rev16(0, vr) elif nl_try == 4: g.a.rev32(0, vr) else: g.a.rev64(0, vr); vr = 0 }
     eff_d = if idx_adj: 0 else: min_d
-    if ir != 0 && eff_d == 0: g.a.emit(((if nl_try == 8: 3 else: 2) << 30) | 0x38206800 | (ir << 16) | (br << 5) | vr)
+    if ir != 0 && eff_d == 0: g.a.emit(((if nl_try == 8: 3 elif nl_try == 4: 2 else: 1) << 30) | 0x38206800 | (ir << 16) | (br << 5) | vr)
     else:
      if ir != 0 { g.a.add(14, br, ir); br = 14 }
      if eff_d <= nl_try * 4095 && (eff_d & (nl_try - 1)) == 0: g.a.str_uoff(vr, br, nl_try, eff_d)
      elif eff_d <= 255: g.a.stur_w(vr, br, nl_try, eff_d as int)
      else { g.a.add_sub_const(14, br, eff_d, 16, false); g.a.str_uoff(vr, 14, nl_try, 0) }
     return nl_try
-  if nl_try == 8: nl_try = 4 else: break
+  if nl_try == 8 { nl_try = 4 } elif nl_try == 4 { nl_try = 2 } else { break }
  0
 
 _jtab_eq_vals(sm *Sema, eid uint, lid_o, vty_o *uint, vals *uint[16], cnt *uint) bool:

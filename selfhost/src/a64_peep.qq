@@ -22,7 +22,7 @@ try_emit_to(g *AGen, eid, pr, tt uint) bool uses alloc mem:
  if k == EK_IF { if a64_inl.try_emit_csel_to(g, sm.ctx.exprs[eid].a, tt, pr): return true; a64_stmt.emit_if_val(g, sm.ctx.exprs[eid].a, NO, tt); g.a.mov_reg(pr, 0); return true }
  if k == EK_COALESCE && (g.leaf_mask & 64) == 0 && g.esp == 0:
   ex = sm.ctx.exprs[eid]; lt = sm.einfo[ex.a].ty
-  if sm.is_opt(lt) && sm.unwrap_opt(lt) == tt && a64_opt8.can_inline_idx_byte(sm, g.cur_fn, ex.a) { b0 = g.brs.len; if a64_opt8.try_inline_idx_byte(g, ex.a) { g.a.mov_reg(pr, 0); j_dn = g.a.reserve(); a64_opt.patch_br_list_here(g, b0); if !try_emit_to(g, ex.b, pr, tt) { a64_expr.emit_coerce(g, ex.b, tt, 0); g.a.mov_reg(pr, 0) }; g.a.patch_b_here(j_dn); return true } }
+  if sm.is_opt(lt) && sm.unwrap_opt(lt) == tt && a64_scan.can_inline_idx_byte(sm, g.cur_fn, ex.a) { b0 = g.brs.len; if a64_scan.try_inline_idx_byte(g, ex.a) { g.a.mov_reg(pr, 0); j_dn = g.a.reserve(); a64_opt.patch_br_list_here(g, b0); if !try_emit_to(g, ex.b, pr, tt) { a64_expr.emit_coerce(g, ex.b, tt, 0); g.a.mov_reg(pr, 0) }; g.a.patch_b_here(j_dn); return true } }
  if k == EK_MATCH { ex = sm.ctx.exprs[eid]; a64_stmt.emit_match_val(g, ex.a, ex.b, ex.c, NO, tt); g.a.mov_reg(pr, 0); return true }
  if k == EK_CALL { ea = sm.ctx.exprs[eid].a; crk = sm.einfo[ea].rk; cr1 = sm.einfo[ea].r1; if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || cr1 == tys.BI_UMULH) { return a64_call.try_emit_isa_to(g, sm.ctx.exprs[eid], cr1, sm.einfo[ea].r2, pr) }; return false }
  if k == EK_BINARY && tk == tys.K_INT && ta == 64:
@@ -354,6 +354,7 @@ emit_match_str(g *AGen, scrut, sty, a_s, a_n, rslot, rty uint) uses alloc mem:
  if all_sh && se.kind == EK_IDENT && sei.rk == tys.RK_LOCAL:
   lid = sei.r1
   if is_sp_param(g, lid) { p0 = g.loc_reg[g.sp_ptr[lid]]; l0 = g.loc_reg[g.sp_len[lid]]; if p0 != 0: pr = p0 else { ld64_fp(g, 14, g.loc_off[g.sp_ptr[lid]]); pr = 14 }; if l0 != 0: lr = l0 else { ld64_fp(g, 15, g.loc_off[g.sp_len[lid]]); lr = 15 } }
+  elif is_ptr_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], tys.T_U64); g.a.ldp_off(14, 15, 14, 0); pr = 14; lr = 15 }
   else { off = g.loc_off[lid]; if off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(14, 15, 29, off as int) } else { fp_addr(g, 14, off); g.a.ldp_off(14, 15, 14, 0) }; pr = 14; lr = 15 }
  else:
   sslot = alloc_tmp_ty(g, sty); a64_expr.emit_val(g, scrut, if is_scalar(g.sm, sty): 0 else: sslot); if is_scalar(g.sm, sty): st_fp_scalar(g, 0, sslot, sty)
@@ -475,8 +476,8 @@ scan_hoist_op(g *AGen, op, rhs, ty uint) uses mem:
  if t.kind == tys.K_FLOAT && t.a == 64 { fc = a64_for.fp_const_bits(g.sm, rhs, ty); if fc.ok && fc.bits != 0 && a64_for.encode_fp_imm8(fc.bits, true) == NO: a64_opt3.rec_hc(g, fc.bits); return }
  if t.kind != tys.K_INT || t.a != 64 { return }; c = a64_opt.const_u64(g.sm, rhs); if !c.ok { return }
  if (op == BO_DIV || op == BO_REM) && c.v > 1:
-  if !t.flag { if (c.v & (c.v - 1)) != 0 { m = magic.magic_u64(c.v); if m.ok: a64_opt3.rec_hc(g, m.magic) } }
-  elif c.v != (1 << 63) && (c.v as int) != -1 { ad = if (c.v as int) < 0: 0 - c.v else: c.v; if (ad & (ad - 1)) != 0 { m = magic.magic_i64(ad as int); if m.ok: a64_opt3.rec_hc(g, m.magic as uint) } }
+  m=magic.reciprocal(c.v,t.flag)
+  if m.ok: a64_opt3.rec_hc(g,m.factor)
  elif op == BO_AND || op == BO_OR || op == BO_XOR { if a64_asm.encode_logical_imm(c.v) == NO: a64_opt3.rec_hc(g, c.v) }
  elif op == BO_MUL || op == BO_ADD || op == BO_SUB || is_cmp(op) { a64_opt3.rec_hc(g, c.v) }
 

@@ -15,12 +15,16 @@ struct CapScan<'a> {
     locals: Vec<&'a str>,
     seen: FxSet<&'a str>,
     out: Vec<Capture>,
+    owned: bool,
 }
 
 impl<'a> CapScan<'a> {
     fn note_ident(&mut self, n: &'a str) -> bool {
         if self.locals.contains(&n) || self.seen.contains(n) { return true; }
-        if let Some(&(_, t, kind)) = self.ctx.local(n) {
+        if self.owned && n == "self" {
+            // The synthetic method receiver must not introduce a source binding.
+            self.out.push((n.into(), super::fx::NO_TY, None, BindingKind::Receiver));
+        } else if let Some(&(_, t, kind)) = self.ctx.local(n) {
             self.out.push((n.into(), t, None, kind));
         } else if let Some((ci, t, _)) = self.ctx.lookup_capture(n) {
             self.out.push((n.into(), t, Some(ci), self.ctx.captures[ci].2));
@@ -47,11 +51,30 @@ impl<'a> Visit<'a> for CapScan<'a> {
 }
 
 impl Checker<'_> {
-    pub(super) fn find_lambda_captures(&self, arena: &Arena, ctx: &FnCtx, params: &[LambdaParam], body: &[StmtId]) -> Vec<Capture> {
-        let mut s = CapScan { arena, ctx, locals: Vec::new(), seen: FxSet::default(), out: Vec::new() };
+    pub(super) fn find_lambda_captures(&self, arena: &Arena, ctx: &FnCtx, params: &[LambdaParam], body: &[StmtId], owned: bool) -> Vec<Capture> {
+        let mut s = CapScan { arena, ctx, locals: Vec::new(), seen: FxSet::default(), out: Vec::new(), owned };
         for lp in params { s.bind(&lp.name); }
         s.block(body);
         s.out
+    }
+
+    pub(super) fn register_lambda(&mut self, ctx: &FnCtx, body: &[StmtId], span: Span, name: String,
+                                 params: Vec<(String, TyId, bool)>, ret: Option<TyId>) -> FnId {
+        let id = FnId(self.fns.len() as u32);
+        self.fns.push(FnSig {
+            id, module: ctx.module, recv: None, recv_enum: None, name, params, defaults: Vec::new(),
+            ret: ret.unwrap_or(self.types.void), ret_inferred: ret.is_none(),
+            fallible: false, errs_explicit: None, errs: ErrSet::new(),
+            declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
+            is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
+            trust_blocks: 0, sole_write: false, doc: String::new(), span,
+        });
+        self.fn_bodies.push((id, ctx.module, Vec::new(), Vec::new(), body.to_vec()));
+        self.dirty.push(true);
+        self.callers.push(Vec::new());
+        self.eff_callees.push(Vec::new());
+        if !ctx.type_subst.is_empty() { self.fn_type_subst.insert(id, ctx.type_subst.clone()); }
+        id
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -84,25 +107,11 @@ impl Checker<'_> {
             if ctx.report { *limit = forbidden; }
             *existing
         } else {
-            let fid = FnId(self.fns.len() as u32);
-            let name = format!("__clos_{}", fid.0);
+            let name = format!("__clos_{}", self.fns.len());
             let mut sig_params = Vec::with_capacity(params.len() + 1);
             sig_params.push(("__env".to_string(), env_ty, false));
             for (lp, &pt) in params.iter().zip(&ptys) { sig_params.push((lp.name.clone(), pt, false)); }
-            let sig = FnSig {
-                id: fid, module: ctx.module, recv: None, recv_enum: None, name, params: sig_params, defaults: Vec::new(),
-                ret: exp_ret.unwrap_or(self.types.void), ret_inferred: exp_ret.is_none(),
-                fallible: false, errs_explicit: None, errs: ErrSet::new(),
-                declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
-                is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
-                trust_blocks: 0, sole_write: false, doc: String::new(), span,
-            };
-            self.fns.push(sig);
-            self.fn_bodies.push((fid, ctx.module, Vec::new(), Vec::new(), body.to_vec()));
-            self.dirty.push(true);
-            self.callers.push(Vec::new());
-            self.eff_callees.push(Vec::new());
-            if !ctx.type_subst.is_empty() { self.fn_type_subst.insert(fid, ctx.type_subst.clone()); }
+            let fid = self.register_lambda(ctx, body, span, name, sig_params, exp_ret);
             self.fn_captures.insert(fid, fn_caps.clone());
             self.lambda_fns.insert(key, (fid, forbidden));
             let mut lctx = FnCtx::default();

@@ -373,9 +373,6 @@ def main():
             assert rows and all(0 < len(s) <= 19 and s.isdecimal() for _, s in rows)
             src.write_text(source, encoding="utf-8")
             for name in names:
-                if suite in ("channel", "handles") and targets[name].backend in ("aarch64-linux", "riscv64-linux"):
-                    print(f"SKIP {suite} {name} (no mutex runtime)")
-                    continue
                 result = run(args.qq.resolve(), args.qqc.resolve(), targets[name], src)
                 error = compare(result, rows)
                 if error:

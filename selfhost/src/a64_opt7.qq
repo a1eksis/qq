@@ -47,9 +47,6 @@ _p2_pair(wp *word, tp *uint, tot, body, moff, i, w1 uint, ret_x1 bool) uint:
 _del7(wp *word, tp *uint, tot, moff, idx uint):
  trust { wp[idx] = 0; if (tp[idx >> 6] & (1 << (idx & 63))) != 0 { nx = idx + 1; while nx < tot && wp[nx] == 0 { nx++ }; if nx < tot { tp[nx >> 6] |= 1 << (nx & 63); if moff != 0: tp[moff + (nx >> 6)] |= 1 << (nx & 63) } } }
 
-/// Removes indexed-load CSE entries whose destination, base, or index register equals `r`.
-peep_kill_xl(xlw *uint, xlr *byte, n, r uint) uint { if n == 0 { return 0 }; wn = 0; trust { for q..n { w = xlw[q]; if (xlr[q] as uint) != r && ((w >> 5) & 31) != r && ((w >> 16) & 31) != r { if wn != q { xlw[wn] = w; xlr[wn] = xlr[q] }; wn++ } } }; wn }
-
 /// Marks branch targets with in-degree >= 2 in `tp[nw*4 .. nw*5]` (using `tp[nw*5 .. nw*6]` as scratch).
 peep_mark_multi(wp *word, tp *uint, tot, nw uint):
  moff = nw * 4; soff = nw * 5
@@ -251,7 +248,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
         wp[j] = ((if (w2 & 1) != 0: 0xb5000000 else: 0xb4000000) | (w2 & 0x00ffffe0) | rn) as word; _del7(wp, tp, tot, moff, i)
         res |= 5; i = j + 1; continue
      i++; continue
-   // 2g4. Narrowing `uxtb`/`uxth`/`mov w` before equal-or-narrower store when `rd` is dead
+   // 2g4. Fold narrowing into a following store or MOV W into a preceding MUL/MADD/MSUB.
    elif (hi == 0x53 && ((w1 & 0xfffffc00) == 0x53001c00 || (w1 & 0xfffffc00) == 0x53003c00)) || (hi == 0x2a && (w1 & 0xffe0ffe0) == 0x2a0003e0):
     rd = w1 & 31
     rn = if hi == 0x2a: (w1 >> 16) & 31 else: (w1 >> 5) & 31
@@ -262,6 +259,10 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
       w2 = wp[j] as uint
       if (w2 & 31) == rd && (w2 >> 30) <= msz && (((w2 & 0x3fc00000) == 0x39000000 && ((w2 >> 5) & 31) != rd) || ((w2 & 0x3fe00c00) == 0x38200800 && ((w2 >> 5) & 31) != rd && ((w2 >> 16) & 31) != rd)) && _dead7(wp, tp, tot, j, rd, ret_x1):
        wp[j] = ((w2 & 0xffffffe0) | rn) as word; _del7(wp, tp, tot, moff, i); res |= 1; i = j + 1; continue
+     if hi == 0x2a && rn < 31 && i > body && (tp[i >> 6] & (1 << (i & 63))) == 0:
+      p = i - 1; while p > body && wp[p] == 0 && (tp[p >> 6] & (1 << (p & 63))) == 0 { p-- }
+      if (wp[p] as uint & 0xffe0001f) == (0x9b000000 | rn) && (rd == rn || _dead7(wp, tp, tot, i, rn, ret_x1)):
+       wp[p] = ((wp[p] as uint & 0x7fffffe0) | rd) as word; wp[i] = 0; res |= 1; i++; continue
    if hi == 0xd3 || (hi == 0xf2 && (w1 & 0xfffffc00) == 0xf2400000) || (hi == 0x91 && (w1 & 0xffc00000) == 0x91000000 && ((w1 >> 5) & 31) < 31 && (((w1 & 31) < 19 && (w1 & 31) != ((w1 >> 5) & 31)) || (i + 1 < tot && (wp[i + 1] as uint) == (0x2a0003e0 | ((w1 & 31) << 16) | (w1 & 31))))) || (hi == 0xd1 && (w1 & 0xff800000) == 0xd1000000 && i + 1 < tot && (wp[i + 1] as uint) == (0x2a0003e0 | ((w1 & 31) << 16) | (w1 & 31))) || (hi == 0xaa && (w1 & 0xffe0ffe0) == 0xaa2003e0) || (hi == 0xd2 && (w1 & 0xffffffe0) == 0xd2800000) { njx = a64_opt12.peep_p2_extra(wp, tp, tot, moff, i, w1, ret_x1); if njx != 0 { res |= 1; i = njx; continue } }
    // 2h/2i. Dead-mov/imm elim & backward ANY-REG producer retargeting from `mov rd, r` (gap 0..3)
    if hi == 0xaa && (w1 & 0xffe0ffe0) == 0xaa0003e0:

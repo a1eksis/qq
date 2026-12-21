@@ -253,11 +253,12 @@ emit_wasm(g *wasm_gen.WGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
 eval_interp(vm *interp_rt.Vm, ex ast.Expr, ei, ci ExprInfo) uses alloc mem io sync net:
  msp = vm.sp; cb = vm.clean.len
  recv_ptr = if ci.r2 != 0: interp_rt.rd_u64(vm, vm.self_slot) else: (if vm.sm.is_ptr(vm.sm.einfo[vm.sm.ctx.exprs[ex.a].a].ty): interp_expr.eval_val(vm, vm.sm.ctx.exprs[ex.a].a, ast.NO) else: interp_expr.eval_addr(vm, vm.sm.ctx.exprs[ex.a].a))
- if vm.flow == interp_rt.FL_NONE: _push_interp(vm, ei, ci, recv_ptr)
+ recv_prov = if ci.r2 != 0 || vm.sm.is_ptr(vm.sm.einfo[vm.sm.ctx.exprs[ex.a].a].ty): vm.last_prov else: interp_borrows.on_addrof(vm, vm.sm.ctx.exprs[ex.a].a, recv_ptr, ast.NO, vm.last_prov)
+ if vm.flow == interp_rt.FL_NONE: _push_interp(vm, ei, ci, recv_ptr, recv_prov)
  _=interp.finish_projection(vm, cb, 0)
  vm.sp = msp
 
-_push_interp(vm *interp_rt.Vm, ei, ci ExprInfo, recv_ptr uint):
+_push_interp(vm *interp_rt.Vm, ei, ci ExprInfo, recv_ptr uint, recv_prov uint = 0):
  arg_eid = ei.r1; fex = vm.sm.ctx.exprs[arg_eid]; fei = vm.sm.einfo[arg_eid]
  bsid = vm.sm.fns[ci.r1].recv; need_alias = ei.r4 != 0
  if ei.r4 == 2:
@@ -265,26 +266,28 @@ _push_interp(vm *interp_rt.Vm, ei, ci ExprInfo, recv_ptr uint):
   if vm.flow != interp_rt.FL_NONE: return
   bty = vm.sm.mk_struct(bsid)
   interp_expr.eval_into(vm, arg_eid, bty, tmp_addr)
-  if vm.flow == interp_rt.FL_NONE { ab3 = vm.astack.len; vm.astack.push(tmp_addr); interp.call_fn(vm, ei.r2, recv_ptr, ab3, 1, 0); vm.astack.len = ab3 }
+  if vm.flow == interp_rt.FL_NONE { ab3 = vm.astack.len; vm.astack.push(tmp_addr); interp_borrows.aprov_set(vm, ab3, 0); interp.call_fn(vm, ei.r2, recv_ptr, ab3, 1, 0, recv_prov); vm.astack.len = ab3; interp_borrows.aprov_trunc(vm, ab3) }
   if vm.flow == interp_rt.FL_NONE: interp.call_fn(vm, ei.r3, tmp_addr, vm.astack.len, 0, 0)
   return
- vals = vec.with_cap<uint>(fex.c)
+ vals = vec.with_cap<uint>(fex.c); vprovs = vec.with_cap<uint>(fex.c)
  for i..fex.c:
   pe = vm.sm.ctx.ids[fex.a + i]
-  if pe == ast.NO { vals.push(0); continue }
+  if pe == ast.NO { vals.push(0); vprovs.push(0); continue }
   pfid = vm.sm.tids[fei.ord_s + i]; pt = vm.sm.fparams[vm.sm.fns[pfid].par_s].ty
-  av = 0
-  if vm.sm.is_ptr(pt): av = if vm.sm.is_ptr(vm.sm.einfo[pe].ty): interp_expr.eval_val(vm, pe, ast.NO) else: interp_expr.eval_addr(vm, pe)
-  elif interp_rt.is_scalar(vm.sm, pt): av = interp_expr.eval_coerce(vm, pe, pt, ast.NO)
+  av = 0; ap = 0
+  if vm.sm.is_ptr(pt):
+   if vm.sm.is_ptr(vm.sm.einfo[pe].ty) { av = interp_expr.eval_val(vm, pe, ast.NO); ap = vm.last_prov }
+   else { av = interp_expr.eval_addr(vm, pe); ap = interp_borrows.on_addrof(vm, pe, av, pt, vm.last_prov) }
+  elif interp_rt.is_scalar(vm.sm, pt) { av = interp_expr.eval_coerce(vm, pe, pt, ast.NO); ap = vm.last_prov }
   else:
    at = vm.temp_slot(pt)
    if vm.flow != interp_rt.FL_NONE: return
    interp_expr.eval_into(vm, pe, pt, at); av = at
   if vm.flow != interp_rt.FL_NONE: return
-  vals.push(av)
- aliased = false; target = recv_ptr; tmp_addr = 0
+  vals.push(av); vprovs.push(ap)
+ aliased = false; target = recv_ptr; target_prov = recv_prov; tmp_addr = 0
  if need_alias:
-  rptr = interp_rt.rd_u64(vm, recv_ptr); rcap = interp_rt.rd_u64(vm, recv_ptr + 16)
+  rptr = interp_rt.rd_u64(vm, recv_ptr, recv_prov); rcap = interp_rt.rd_u64(vm, recv_ptr + 16, recv_prov)
   if vm.flow != interp_rt.FL_NONE: return
   for i..fex.c:
    ak = fstr.alias_kind(vm.sm, vm.sm.ctx.ids[fex.a + i], bsid)
@@ -295,27 +298,27 @@ _push_interp(vm *interp_rt.Vm, ei, ci ExprInfo, recv_ptr uint):
     tp = vals[i]
     if tp == recv_ptr: aliased = true
     else:
-     tlen = interp_rt.rd_u64(vm, tp + 8); tptr = interp_rt.rd_u64(vm, tp)
+     tlen = interp_rt.rd_u64(vm, tp + 8, vprovs[i]); tptr = interp_rt.rd_u64(vm, tp, vprovs[i])
      if tlen != 0 && (tptr - rptr) < rcap: aliased = true
   if vm.flow != interp_rt.FL_NONE: return
   if aliased:
    est = fstr_est(vm.sm.ctx, fex); tmp_addr = interp_rt.sp_alloc(vm, 24, 8)
    if vm.flow != interp_rt.FL_NONE: return
-   ab = vm.astack.len; vm.astack.push(est); interp.call_fn(vm, fei.r1, 0, ab, 1, tmp_addr); vm.astack.len = ab
+   ab = vm.astack.len; vm.astack.push(est); interp_borrows.aprov_set(vm, ab, 0); interp.call_fn(vm, fei.r1, 0, ab, 1, tmp_addr); vm.astack.len = ab; interp_borrows.aprov_trunc(vm, ab)
    if vm.flow != interp_rt.FL_NONE: return
-   target = tmp_addr
+   target = tmp_addr; target_prov = 0
  for i..fex.c:
-  pfid = vm.sm.tids[fei.ord_s + i]; pe = vm.sm.ctx.ids[fex.a + i]; msp = vm.sp; av = vals[i]
+  pfid = vm.sm.tids[fei.ord_s + i]; pe = vm.sm.ctx.ids[fex.a + i]; msp = vm.sp; av = vals[i]; ap = vprovs[i]
   if pe == ast.NO:
    ls = vm.sm.ctx.strs[fex.b + i]; st = interp_rt.sp_alloc(vm, 16, 8)
    if vm.flow != interp_rt.FL_NONE: return
    rp = interp_rt.intern_ro(vm, ls)
    if vm.flow != interp_rt.FL_NONE: return
-   interp_rt.wr_u64(vm, st, rp); interp_rt.wr_u64(vm, st + 8, ls.len); av = st
-  ab2 = vm.astack.len; vm.astack.push(av); argc = 1
-  if pe != ast.NO { code = fstr.parse_fspec(vm.sm.ctx.strs[fex.b + i]); if (code & 0x10000) != 0 { vm.astack.push(fstr.fspec_arg(code)); argc = 2 } }
-  interp.call_fn(vm, pfid, target, ab2, argc, 0); vm.astack.len = ab2; vm.sp = msp
+   interp_rt.wr_u64(vm, st, rp, 0, vm.last_prov); interp_rt.wr_u64(vm, st + 8, ls.len); av = st
+  ab2 = vm.astack.len; vm.astack.push(av); interp_borrows.aprov_set(vm, ab2, ap); argc = 1
+  if pe != ast.NO { code = fstr.parse_fspec(vm.sm.ctx.strs[fex.b + i]); if (code & 0x10000) != 0 { vm.astack.push(fstr.fspec_arg(code)); interp_borrows.aprov_set(vm, ab2 + 1, 0); argc = 2 } }
+  interp.call_fn(vm, pfid, target, ab2, argc, 0, target_prov); vm.astack.len = ab2; interp_borrows.aprov_trunc(vm, ab2); vm.sp = msp
   if vm.flow != interp_rt.FL_NONE: return
  if aliased:
-  ab3 = vm.astack.len; vm.astack.push(tmp_addr); interp.call_fn(vm, ei.r2, recv_ptr, ab3, 1, 0); vm.astack.len = ab3
+  ab3 = vm.astack.len; vm.astack.push(tmp_addr); interp_borrows.aprov_set(vm, ab3, 0); interp.call_fn(vm, ei.r2, recv_ptr, ab3, 1, 0, recv_prov); vm.astack.len = ab3; interp_borrows.aprov_trunc(vm, ab3)
   if vm.flow == interp_rt.FL_NONE: interp.call_fn(vm, ei.r3, tmp_addr, vm.astack.len, 0, 0)

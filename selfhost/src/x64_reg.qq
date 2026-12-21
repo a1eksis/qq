@@ -165,7 +165,6 @@ _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
   elif k == SK_USE { sc.has_cl = true; _call_pt(g, sc); _rec(g, sc, si.var_id, si.var_ty, w); _nopin(g, sc, si.var_id); _scan_e(g, sc, st.a, depth) }
   elif k == SK_UNPACK:
    sc.uses_r89 = true
-   if depth > 0 { rx = g.sm.ctx.exprs[st.c]; ce = if rx.kind == EK_IF && g.sm.ctx.ifs[rx.a].has_bind && g.sm.ctx.ifs[rx.a].el_n == 0: g.sm.ctx.ifs[rx.a].cond elif rx.kind == EK_COALESCE: rx.a else: NO; if ce != NO { s_e, ch = x64_sroa.is_split_once_1(g.sm, ce); if s_e != NO { x64_opt2.rec_hc(g, 0x0101010101010101); if ch != 0: x64_opt2.rec_hc(g, ch * 0x0101010101010101) } } }
    _scan_e(g, sc, st.c, depth)
    if si.var_id != NO && si.var_ty != NO && g.sm.tys[si.var_ty].kind == K_STRUCT:
     for j..si.extra { ul = g.sm.tids[si.var_id + j]; if ul != NO { _rec(g, sc, ul, g.sm.unpack_ty(si, j), w); if ul < g.sc_spb.len: g.sc_spb[ul] = 1 } }
@@ -236,24 +235,9 @@ _scan_match(g *XGen, sc *Scan, scrut, a_s, a_n, depth uint):
    for bi..pi.b_n { pb = g.sm.pbinds[pi.b_s + bi]; _rec(g, sc, pb.var_id, pb.ty, w) }
   _scan_stmts(g, sc, ar.b_s, ar.b_n, depth)
 
-_crosses(cpts *Vec<uint>, bs, be uint) bool:
- n = cpts.len
- if n == 0 || be < cpts[0] || bs > cpts[n - 1]: return false
- lo = 0; hi = n
- while lo < hi { m = (lo + hi) >> 1; if cpts[m] < bs: lo = m + 1 else: hi = m }
- lo < n && cpts[lo] <= be
-
 _add_saved(g *XGen, r uint):
  for i..g.n_saved { if g.saved_regs[i] == r: return }
  g.saved_regs[g.n_saved] = r; g.n_saved++
-
-_pick_pool(pool uint[8], pn, used, pref uint) uint:
- if pref != NO && (used & (1 << pref)) == 0:
-  for i..pn { if pool[i] == pref: return pref }
- for i..pn:
-  r = pool[i]
-  if (used & (1 << r)) == 0: return r
- 0
 
 _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
  n = g.loc_ty.len; is_lf = !sc.has_cl && !sc.has_nc
@@ -265,36 +249,28 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
  if !g.is_win { lf_pool[0] = RDI; lf_pool[1] = RSI; lf_n = 2 }
  if !sc.uses_r89 { lf_pool[lf_n] = R8; lf_pool[lf_n + 1] = R9; lf_n += 2 }
  x64_fp.color_xmm(g, sc.has_cl, is_lf)
- use cands = vec.with_cap<uint>(n + 1); use pinned = vec.with_cap<uint>(n + 1)
- for i..n { if g.loc_nopin[i] == 0 && (i >= g.loc_xreg.len || g.loc_xreg[i] == 0) && g.sc_s[i] != NO && g.loc_wt[i] > 1: cands.push(i) }
- if f.recv != NO && !sc.self_nopin && sc.self_wt > 1: cands.push(n)
+ for i..n { if g.loc_nopin[i] == 0 && (i >= g.loc_xreg.len || g.loc_xreg[i] == 0) && g.sc_s[i] != NO && g.loc_wt[i] > 1: g.loc_off.push(i) }
+ if f.recv != NO && !sc.self_nopin && sc.self_wt > 1: g.loc_off.push(n)
  n_arg = if g.is_win: 4 else: 6; sret_sh = if has_sret: 1 else: 0; self_sh = sret_sh + (if f.recv != NO: 1 else: 0)
- while true:
-  best = NO; bw = 1
-  for ci..cands.len:
-   id = cands[ci]; cr = if id < n: g.loc_reg[id] else: g.self_reg; cw = if id < n: g.loc_wt[id] else: sc.self_wt
-   if cr == 0 && cw > bw { bw = cw; best = id }
-  if best == NO: break
-  bs = if best < n: g.sc_s[best] else: sc.self_s; be = if best < n: g.sc_e[best] else: sc.self_e; used = 0
-  for pi..pinned.len:
-   j = pinned[pi]; js = if j < n: g.sc_s[j] else: sc.self_s; je = if j < n: g.sc_e[j] else: sc.self_e
-   if !(je < bs || be < js) { jr = if j < n: g.loc_reg[j] else: g.self_reg; used |= 1 << jr }
-  no_call = is_lf || (!sc.has_cl && !_crosses(&g.sc_cpts, bs, be)); pref = NO; got = 0
+ reg_alloc.prioritize(&g.loc_off, &g.loc_wt, sc.self_wt)
+ pinned = 0; used_all = 0
+ for ci..g.loc_off.len:
+  best = g.loc_off[ci]
+  bs, be, used = reg_alloc.conflicts(g, sc, best, pinned)
+  no_call = is_lf || (!sc.has_cl && !reg_alloc.crosses(&g.sc_cpts, bs, be)); pref = NO; got = 0
   if no_call:
    if best == n && sret_sh < n_arg: pref = x64_rt_linux.arg_reg(g.is_win, sret_sh)
    elif best < f.par_n && self_sh + best < n_arg: pref = x64_rt_linux.arg_reg(g.is_win, self_sh + best)
-  if no_call && lf_n > 0: got = _pick_pool(lf_pool, lf_n, used, pref)
-  if got == 0 { got = _pick_pool(cs_pool, cs_n, used, NO); if got != 0: _add_saved(g, got) }
-  if best < n: g.loc_reg[best] = if got != 0: got else: 255
-  else: g.self_reg = if got != 0: got else: 255
-  if got != 0: pinned.push(best)
+  if no_call && lf_n > 0: got = reg_alloc.pick(lf_pool[..lf_n], used, pref)
+  if got == 0 { got = reg_alloc.pick(cs_pool[..cs_n], used); if got != 0: _add_saved(g, got) }
+  if got == 0: continue
+  if best < n: g.loc_reg[best] = got else: g.self_reg = got
+  g.loc_off[pinned] = best; pinned++
+  used_all |= 1 << got
+ g.loc_off.clear()
  if has_sret && is_lf && lf_n > 0:
-  used_all = 0
-  for pi..pinned.len { j = pinned[pi]; jr = if j < n: g.loc_reg[j] else: g.self_reg; used_all |= 1 << jr }
-  sr = _pick_pool(lf_pool, lf_n, used_all, x64_rt_linux.arg_reg(g.is_win, 0))
+  sr = reg_alloc.pick(lf_pool[..lf_n], used_all, x64_rt_linux.arg_reg(g.is_win, 0))
   if sr != 0: g.sret_reg = sr
- for i..n { if g.loc_reg[i] == 255: g.loc_reg[i] = 0 }
- if g.self_reg == 255: g.self_reg = 0
  x64_opt2.alloc_hc(g, is_lf, sc.uses_r89)
 
 plan_fn(g *XGen, fid uint) uses alloc mem:

@@ -161,13 +161,12 @@ _emit_val(g *AGen, eid, dst uint) uses alloc mem:
   return
  if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); if k == EK_IDENT { emit_expr_acts(g, eid) }; return }
  if k == EK_UNARY:
-  it = g.sm.einfo[ex.b].ty; ur = if !g.sm.is_float(it): a64_reg.pinned_read(g, ex.b) else: 0
+  it = g.sm.einfo[ex.b].ty; if !g.sm.is_float(it) && (ex.a == UO_NEG || ex.a == UO_BNOT) { uc = a64_opt.const_u64(g.sm, eid); if uc.ok { g.a.mov_imm64(0, uc.v); return } }
+  ur = if !g.sm.is_float(it): a64_reg.pinned_read(g, ex.b) else: 0
   if ur == 0: emit_val(g, ex.b, 0)
   if ex.a == UO_NOT { g.a.cmp_imm(ur, 0); g.a.cset(0, a64_asm.CC_EQ) }
   elif ex.a == UO_BNOT { g.a.mvn(0, ur); norm_reg(g, 0, it) }
-  elif g.sm.is_float(it):
-   dbl = g.sm.tys[it].a == 64
-   g.a.fmov_to(dbl, 0, 0); g.a.fneg(dbl, 0, 0); g.a.fmov_from(dbl, 0, 0)
+  elif g.sm.is_float(it) { dbl = g.sm.tys[it].a == 64; g.a.fmov_to(dbl, 0, 0); g.a.fneg(dbl, 0, 0); g.a.fmov_from(dbl, 0, 0) }
   else { g.a.neg(0, ur); norm_reg(g, 0, it) }
   return
  if k == EK_BINARY { _emit_bin(g, eid, ex, ei.ty); return }
@@ -193,7 +192,7 @@ _emit_val(g *AGen, eid, dst uint) uses alloc mem:
  if k == EK_INDEX:
   cb = g.clean.len; if !ex.flag: _load_lval(g, eid, ei.ty, dst) else: _emit_chk_idx(g, ex, ei.ty, dst)
   if g.clean.len > cb { drop_temp.a64_index(g, cb) }; return
- if k == EK_SLICE { a64_chk.emit_slice(g, ex, ei.ty, dst); return }
+ if k == EK_SLICE { a64_chk.emit_slice(g, eid, ex, ei.ty, dst); return }
  if k == EK_CALL { if a64_for.try_fp_intrinsic(g, eid) || a64_inl.try_inline_ext(g, eid, ex, ei, dst) { return }; a64_call.emit_call(g, eid, ex, dst); return }
  if k == EK_STRUCT:
   sid = g.sm.tys[ei.ty].a; si = g.sm.structs[sid]

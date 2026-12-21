@@ -13,7 +13,7 @@ impl Checker<'_> {
             || matches!(t, Ty::Slice { is_const: true, inner } if *inner == self.types.u8_))
     }
 
-    fn number(&self, id: ExprId) -> bool {
+    pub(in super::super) fn number(&self, id: ExprId) -> bool {
         self.is_ty(id, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. }))
     }
 

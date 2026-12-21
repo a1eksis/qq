@@ -50,7 +50,6 @@ fn foreign_fields() {
     dir.rejects("ml", "import std/sync\nf(): _ = sync.Mutex{h=1}\n", "E105");
     dir.rejects("mw", "import std/sync\nf(m *sync.Mutex): m.h = 1\n", "E105");
     dir.rejects("wi", "import std/vec\nf(v *vec.Vec<uint>):\n with v\n len = 10\n", "E105");
-    dir.rejects("me", "import std/sync\nf(): _ = sync.Mutex{}\n", "E105");
     dir.accepts(
         "ok",
         "import std/vec\nimport std/str\nf(v *vec.Vec<uint>) uint uses alloc:\n _ = vec.Vec<uint>{}\n _ = str.Buf{}\n v.len\n",

@@ -43,6 +43,15 @@ jobs:
           sh_ver = m_sh.group(1)
           assert ver == sh_ver, f"version mismatch: Cargo.toml={ver!r} vs selfhost={sh_ver!r}"
 
+          for doc_path, pat in (
+              ("ai.txt", r"^# qq v([0-9]+\.[0-9]+\.[0-9]+) cheatsheet$"),
+              ("llms.txt", r"^# qq v([0-9]+\.[0-9]+\.[0-9]+)$"),
+          ):
+              first_line = Path(doc_path).read_text(encoding="utf-8").splitlines()[0]
+              m_doc = re.match(pat, first_line)
+              assert m_doc, f"failed to parse version heading from {doc_path}: {first_line!r}"
+              assert m_doc.group(1) == ver, f"version mismatch: Cargo.toml={ver!r} vs {doc_path}={m_doc.group(1)!r}"
+
           want_tag = f"v{ver}"
           ref = os.environ.get("GITHUB_REF", "")
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
@@ -89,32 +98,17 @@ jobs:
         run: QQ_STD=std python3 bench/ci_cross.py --build --qq ./bin/qq --out ci-bins
 
       - name: Stage & pack aarch64-macos tarball
-        run: |
-          set -euo pipefail
-          PKG="qq-${REL_TAG}-aarch64-macos"
-          STAGE="$(mktemp -d)/${PKG}"
-          mkdir -p "$STAGE/bin" "$STAGE/std" "$STAGE/scripts" "$STAGE/skills/qq" dist
-          cp bin/qq bin/qq-a64 "$STAGE/bin/"
-          chmod 755 "$STAGE/bin/qq" "$STAGE/bin/qq-a64"
-          (cd std && find . -type f -name '*.qq' | while IFS= read -r rel; do
-            mkdir -p "$STAGE/std/$(dirname -- "$rel")"
-            cp "$rel" "$STAGE/std/$rel"
-          done)
-          cp scripts/install.sh "$STAGE/scripts/install.sh"
-          chmod 755 "$STAGE/scripts/install.sh"
-          cp ai.txt llms.txt STABILITY.md SPEC.md LICENSE "$STAGE/"
-          cp skills/qq/SKILL.md "$STAGE/skills/qq/SKILL.md"
-          tar -C "$(dirname -- "$STAGE")" -czf "dist/${PKG}.tar.gz" "$PKG"
-          rm -rf "$(dirname -- "$STAGE")"
+        run: python3 -B scripts/package.py "$REL_TAG" aarch64-macos bin/qq --a64 bin/qq-a64
 
       - name: Clean-directory install gate (aarch64-macos)
         run: |
           set -euo pipefail
           PKG="qq-${REL_TAG}-aarch64-macos"
           EXT_DIR="$(mktemp -d)"
-          TMP_PRE="$(mktemp -d)/qq-prefix"
-          WORK_DIR="$(mktemp -d)"
-          trap 'rm -rf "$EXT_DIR" "$(dirname -- "$TMP_PRE")" "$WORK_DIR"' EXIT
+          TMP_PRE="$(mktemp -d)/qq prefix"
+          WORK_DIR="$(mktemp -d)/qq work"
+          mkdir -p "$WORK_DIR"
+          trap 'rm -rf "$EXT_DIR" "$(dirname -- "$TMP_PRE")" "$(dirname -- "$WORK_DIR")"' EXIT
           tar -xzf "dist/${PKG}.tar.gz" -C "$EXT_DIR"
           (
             unset QQ_STD
@@ -136,41 +130,26 @@ jobs:
             test "$got_ver" = "qq ${REL_VER}"
             got_a64="$("$TMP_PRE/bin/qq-a64" --version)"
             test "$got_a64" = "qq ${REL_VER}"
+            PATH="$TMP_PRE/bin:$PATH" qq find "parse decimal" --json | grep -q '"decimal"'
             out="$("$TMP_PRE/bin/qq" run "$WORK_DIR/hello.qq")"
             test "$out" = "hello from qq"
+          )
+          (
+            unset QQ_STD
+            cd "$EXT_DIR/$PKG"
+            sh ./scripts/install.sh --prefix "$TMP_PRE" --uninstall
+            test ! -e "$TMP_PRE/bin/qq"
           )
           echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
 
       - name: Cross-compile, validate & pack x86_64-windows bundle
         run: |
           set -euo pipefail
-          PKG="qq-${REL_TAG}-x86_64-windows"
-          STAGE_ROOT="$(mktemp -d)"
-          STAGE="${STAGE_ROOT}/${PKG}"
-          mkdir -p "$STAGE/bin" "$STAGE/std" "$STAGE/skills/qq" dist
-          QQ_STD=std ./bin/qq build -t x86_64-windows --release selfhost/src/main.qq -o "$STAGE/bin/qq.exe"
-          python3 bench/validate_bins.py --pe-x64 "$STAGE/bin/qq.exe"
-          (cd std && find . -type f -name '*.qq' | while IFS= read -r rel; do
-            mkdir -p "$STAGE/std/$(dirname -- "$rel")"
-            cp "$rel" "$STAGE/std/$rel"
-          done)
-          cp ai.txt llms.txt STABILITY.md SPEC.md LICENSE "$STAGE/"
-          cp skills/qq/SKILL.md "$STAGE/skills/qq/SKILL.md"
-          python3 - "$STAGE_ROOT" "$PKG" "dist/${PKG}.zip" <<'PY'
-          import os, sys, zipfile
-          from pathlib import Path
-
-          stage_root = Path(sys.argv[1])
-          pkg = sys.argv[2]
-          out_zip = Path(sys.argv[3])
-          base = stage_root / pkg
-          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for p in sorted(base.rglob("*")):
-                  if p.is_file():
-                      zf.write(p, p.relative_to(stage_root).as_posix())
-          print(f"Packed {out_zip} ({out_zip.stat().st_size:,} B)")
-          PY
-          rm -rf "$STAGE_ROOT"
+          WIN_TMP="$(mktemp -d)"
+          trap 'rm -rf "$WIN_TMP"' EXIT
+          QQ_STD=std ./bin/qq build -t x86_64-windows --release selfhost/src/main.qq -o "$WIN_TMP/qq.exe"
+          python3 bench/validate_bins.py --pe-x64 "$WIN_TMP/qq.exe"
+          python3 -B scripts/package.py "$REL_TAG" x86_64-windows "$WIN_TMP/qq.exe"
 
       - name: Upload macOS ARM64 release archive
         uses: actions/upload-artifact@v4
@@ -223,7 +202,7 @@ jobs:
           name: release-x86_64-windows
           path: dist
 
-      - name: Clean-directory smoke test (x86_64-windows)
+      - name: Clean-directory install & smoke test (x86_64-windows)
         shell: bash
         run: |
           python - <<'PY'
@@ -236,23 +215,47 @@ jobs:
           zip_path = Path("dist") / f"{pkg}.zip"
           assert zip_path.is_file(), f"missing {zip_path}"
 
-          with tempfile.TemporaryDirectory(prefix="qq_rel_win_") as td:
+          with tempfile.TemporaryDirectory(prefix="qq Windows release ") as td:
               root = Path(td)
-              ext = root / "ext"
-              work = root / "work"
+              ext = root / "bundle dir"
+              prefix = root / "qq install dir"
+              work = root / "work dir"
               ext.mkdir()
               work.mkdir()
               with zipfile.ZipFile(zip_path) as zf:
                   zf.extractall(ext)
               bundle = ext / pkg
               for req in (
-                  "bin/qq.exe", "std/math.qq", "ai.txt", "llms.txt",
+                  "bin/qq.exe", "std/math.qq", "scripts/install.ps1", "ai.txt", "llms.txt",
                   "STABILITY.md", "SPEC.md", "skills/qq/SKILL.md", "LICENSE",
               ):
                   assert (bundle / req).is_file(), f"missing {req} in bundle"
 
-              qq_exe = bundle / "bin" / "qq.exe"
+              import winreg
+
+              def hkcu_path():
+                  try:
+                      with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as k:
+                          return winreg.QueryValueEx(k, "Path")
+                  except FileNotFoundError:
+                      return None
+
+              orig_path = hkcu_path()
               env_no_std = {k: v for k, v in os.environ.items() if k != "QQ_STD"}
+              ps_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+              installer = bundle / "scripts" / "install.ps1"
+              subprocess.run(
+                  [str(ps_exe), "-NoProfile", "-NonInteractive", "-File", str(installer), "-Prefix", str(prefix), "-ModifyPath"],
+                  cwd=bundle, env=env_no_std, check=True,
+              )
+              mid_path = hkcu_path()
+              assert mid_path is not None and str(prefix / "bin") in mid_path[0], f"HKCU Path missing install bin: {mid_path!r}"
+              subprocess.run(
+                  [str(ps_exe), "-NoProfile", "-NonInteractive", "-File", str(installer), "-Prefix", str(prefix), "-Check"],
+                  cwd=bundle, env=env_no_std, check=True,
+              )
+
+              qq_exe = prefix / "bin" / "qq.exe"
               r_ver = subprocess.run([str(qq_exe), "--version"], env=env_no_std, capture_output=True, text=True, check=True)
               assert r_ver.stdout.strip() == f"qq {ver}", f"bad --version: {r_ver.stdout!r}"
 
@@ -272,7 +275,14 @@ jobs:
                   [sys.executable, str(Path("bench/ci_cross.py").resolve()), "--verify-windows-package", str(bundle)],
                   cwd=work, env=env_no_std, check=True,
               )
-          print(f"OK: clean-directory Windows x64 bundle smoke test passed for {pkg}.zip")
+              subprocess.run(
+                  [str(ps_exe), "-NoProfile", "-NonInteractive", "-File", str(installer), "-Prefix", str(prefix), "-Uninstall", "-ModifyPath"],
+                  cwd=bundle, env=env_no_std, check=True,
+              )
+              assert not qq_exe.exists(), f"qq.exe still exists after uninstall: {qq_exe}"
+              end_path = hkcu_path()
+              assert end_path == orig_path, f"HKCU Path not restored after uninstall: {orig_path!r} -> {end_path!r}"
+          print(f"OK: clean-directory Windows x64 install & smoke test passed for {pkg}.zip")
           PY
 
   build-linux-x64:
@@ -311,32 +321,17 @@ jobs:
           QQ_STD=std python3 bench/ci_cross.py --verify-so --qq /tmp/s2
 
       - name: Stage & pack x86_64-linux tarball
-        run: |
-          set -euo pipefail
-          PKG="qq-${REL_TAG}-x86_64-linux"
-          STAGE="$(mktemp -d)/${PKG}"
-          mkdir -p "$STAGE/bin" "$STAGE/std" "$STAGE/scripts" "$STAGE/skills/qq" dist
-          cp /tmp/s2 "$STAGE/bin/qq"
-          chmod 755 "$STAGE/bin/qq"
-          (cd std && find . -type f -name '*.qq' | while IFS= read -r rel; do
-            mkdir -p "$STAGE/std/$(dirname -- "$rel")"
-            cp "$rel" "$STAGE/std/$rel"
-          done)
-          cp scripts/install.sh "$STAGE/scripts/install.sh"
-          chmod 755 "$STAGE/scripts/install.sh"
-          cp ai.txt llms.txt STABILITY.md SPEC.md LICENSE "$STAGE/"
-          cp skills/qq/SKILL.md "$STAGE/skills/qq/SKILL.md"
-          tar -C "$(dirname -- "$STAGE")" -czf "dist/${PKG}.tar.gz" "$PKG"
-          rm -rf "$(dirname -- "$STAGE")"
+        run: python3 -B scripts/package.py "$REL_TAG" x86_64-linux /tmp/s2
 
       - name: Clean-directory install gate (x86_64-linux)
         run: |
           set -euo pipefail
           PKG="qq-${REL_TAG}-x86_64-linux"
           EXT_DIR="$(mktemp -d)"
-          TMP_PRE="$(mktemp -d)/qq-prefix"
-          WORK_DIR="$(mktemp -d)"
-          trap 'rm -rf "$EXT_DIR" "$(dirname -- "$TMP_PRE")" "$WORK_DIR"' EXIT
+          TMP_PRE="$(mktemp -d)/qq prefix"
+          WORK_DIR="$(mktemp -d)/qq work"
+          mkdir -p "$WORK_DIR"
+          trap 'rm -rf "$EXT_DIR" "$(dirname -- "$TMP_PRE")" "$(dirname -- "$WORK_DIR")"' EXIT
           tar -xzf "dist/${PKG}.tar.gz" -C "$EXT_DIR"
           (
             unset QQ_STD
@@ -356,6 +351,7 @@ jobs:
             cd "$WORK_DIR"
             got_ver="$("$TMP_PRE/bin/qq" --version)"
             test "$got_ver" = "qq ${REL_VER}"
+            PATH="$TMP_PRE/bin:$PATH" qq find "parse decimal" --json | grep -q '"decimal"'
             out_nat="$("$TMP_PRE/bin/qq" run -t native "$WORK_DIR/hello.qq")"
             test "$out_nat" = "hello from qq"
             out_int="$("$TMP_PRE/bin/qq" run -t interp "$WORK_DIR/hello.qq")"
@@ -363,6 +359,12 @@ jobs:
             "$TMP_PRE/bin/qq" build -t x86_64-linux --release "$WORK_DIR/hello.qq" -o "$WORK_DIR/hello_elf"
             out_elf="$("$WORK_DIR/hello_elf")"
             test "$out_elf" = "hello from qq"
+          )
+          (
+            unset QQ_STD
+            cd "$EXT_DIR/$PKG"
+            sh ./scripts/install.sh --prefix "$TMP_PRE" --uninstall
+            test ! -e "$TMP_PRE/bin/qq"
           )
           echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
 
@@ -409,32 +411,17 @@ jobs:
           QQ_STD=std python3 bench/ci_cross.py --verify-so --qq /tmp/s2
 
       - name: Stage & pack aarch64-linux tarball
-        run: |
-          set -euo pipefail
-          PKG="qq-${REL_TAG}-aarch64-linux"
-          STAGE="$(mktemp -d)/${PKG}"
-          mkdir -p "$STAGE/bin" "$STAGE/std" "$STAGE/scripts" "$STAGE/skills/qq" dist
-          cp /tmp/s2 "$STAGE/bin/qq"
-          chmod 755 "$STAGE/bin/qq"
-          (cd std && find . -type f -name '*.qq' | while IFS= read -r rel; do
-            mkdir -p "$STAGE/std/$(dirname -- "$rel")"
-            cp "$rel" "$STAGE/std/$rel"
-          done)
-          cp scripts/install.sh "$STAGE/scripts/install.sh"
-          chmod 755 "$STAGE/scripts/install.sh"
-          cp ai.txt llms.txt STABILITY.md SPEC.md LICENSE "$STAGE/"
-          cp skills/qq/SKILL.md "$STAGE/skills/qq/SKILL.md"
-          tar -C "$(dirname -- "$STAGE")" -czf "dist/${PKG}.tar.gz" "$PKG"
-          rm -rf "$(dirname -- "$STAGE")"
+        run: python3 -B scripts/package.py "$REL_TAG" aarch64-linux /tmp/s2
 
       - name: Clean-directory install gate (aarch64-linux)
         run: |
           set -euo pipefail
           PKG="qq-${REL_TAG}-aarch64-linux"
           EXT_DIR="$(mktemp -d)"
-          TMP_PRE="$(mktemp -d)/qq-prefix"
-          WORK_DIR="$(mktemp -d)"
-          trap 'rm -rf "$EXT_DIR" "$(dirname -- "$TMP_PRE")" "$WORK_DIR"' EXIT
+          TMP_PRE="$(mktemp -d)/qq prefix"
+          WORK_DIR="$(mktemp -d)/qq work"
+          mkdir -p "$WORK_DIR"
+          trap 'rm -rf "$EXT_DIR" "$(dirname -- "$TMP_PRE")" "$(dirname -- "$WORK_DIR")"' EXIT
           tar -xzf "dist/${PKG}.tar.gz" -C "$EXT_DIR"
           (
             unset QQ_STD
@@ -454,6 +441,7 @@ jobs:
             cd "$WORK_DIR"
             got_ver="$("$TMP_PRE/bin/qq" --version)"
             test "$got_ver" = "qq ${REL_VER}"
+            PATH="$TMP_PRE/bin:$PATH" qq find "parse decimal" --json | grep -q '"decimal"'
             out_nat="$("$TMP_PRE/bin/qq" run -t native "$WORK_DIR/hello.qq")"
             test "$out_nat" = "hello from qq"
             out_int="$("$TMP_PRE/bin/qq" run -t interp "$WORK_DIR/hello.qq")"
@@ -461,6 +449,12 @@ jobs:
             "$TMP_PRE/bin/qq" build -t aarch64-linux --release "$WORK_DIR/hello.qq" -o "$WORK_DIR/hello_elf"
             out_elf="$("$WORK_DIR/hello_elf")"
             test "$out_elf" = "hello from qq"
+          )
+          (
+            unset QQ_STD
+            cd "$EXT_DIR/$PKG"
+            sh ./scripts/install.sh --prefix "$TMP_PRE" --uninstall
+            test ! -e "$TMP_PRE/bin/qq"
           )
           echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
 

@@ -1,6 +1,6 @@
 # Working on qq
 
-Start with a Rust toolchain that supports the 2024 edition. The bootstrap compiler has no external Rust dependencies. Native builds use Clang.
+To write a qq program, [install qq](https://qq-lang.com/install/). To work on the compiler, start with a Rust toolchain that supports the 2024 edition. The bootstrap compiler has no external Rust dependencies. Native builds use Clang.
 
 ## Find the code
 

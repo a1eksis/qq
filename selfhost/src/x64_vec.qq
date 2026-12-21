@@ -228,8 +228,6 @@ emit_find_byte_sse2(g *XGen, ch, dyn_r uint) (uint, uint) uses alloc:
 // --- 5. Shared byte-sequence parser for SSE2 loop vectorizers ---
 struct ByteArrRef: ok bool, ckind byte, arr_lid, blid, bt, alen uint, need_chk bool
 
-_is_lid(sm *Sema, eid, lid uint) bool { ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == lid }
-
 _parse_byte_idx(g *XGen, eid, ilid uint) ByteArrRef:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
  if ex.kind != EK_INDEX || ex.flag || (ei.ty != T_U8 && ei.ty != T_I8): return ByteArrRef{}
@@ -243,9 +241,9 @@ _parse_byte_idx(g *XGen, eid, ilid uint) ByteArrRef:
  elif vbe == T_U8 || vbe == T_I8: ck = if bty.kind == K_PTR: 4 else: 3
  else: return ByteArrRef{}
  blid = NO
- if !_is_lid(sm, ex.b, ilid):
+ if !bk_util.is_local(sm, ex.b, ilid):
   xe = sm.ctx.exprs[ex.b]; if xe.kind != EK_BINARY || xe.a != BO_ADD: return ByteArrRef{}
-  bx = if _is_lid(sm, xe.c, ilid): xe.b elif _is_lid(sm, xe.b, ilid): xe.c else: NO
+  bx = if bk_util.is_local(sm, xe.c, ilid): xe.b elif bk_util.is_local(sm, xe.b, ilid): xe.c else: NO
   if bx == NO || sm.ctx.exprs[bx].kind != EK_IDENT || sm.einfo[bx].rk != RK_LOCAL || sm.einfo[bx].ty != T_U64 || sm.einfo[bx].r1 == ilid: return ByteArrRef{}
   blid = sm.einfo[bx].r1
  ByteArrRef{ok=true ckind=ck arr_lid=arr_lid blid=blid bt=bt alen=alen need_chk=!g.unchecked && ck != 0 && !is_elid(g, eid)}
@@ -353,7 +351,7 @@ struct ByteRange: ok bool, lo, hi uint
 _parse_byte_cond(sm *Sema, eid, clid uint) ByteRange:
  ex = sm.ctx.exprs[eid]
  if ex.kind == EK_BINARY && ex.a == BO_EQ:
-  ce = if _is_lid(sm, ex.b, clid): ex.c elif _is_lid(sm, ex.c, clid): ex.b else: NO
+  ce = if bk_util.is_local(sm, ex.b, clid): ex.c elif bk_util.is_local(sm, ex.c, clid): ex.b else: NO
   if ce == NO: return ByteRange{}
   c = x64_opt.const_u64(sm, ce); if !c.ok || c.v > 255: return ByteRange{}
   return ByteRange{ok=true lo=c.v hi=c.v}
@@ -361,7 +359,7 @@ _parse_byte_cond(sm *Sema, eid, clid uint) ByteRange:
   v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]
   op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
   if (op0 == BO_GE || op0 == BO_GT) && (op1 == BO_GE || op1 == BO_GT) { t = v0; v0 = v2; v2 = t; o = op0; op0 = x64_opt.swap_cmp(op1); op1 = x64_opt.swap_cmp(o) }
-  if !((op0 == BO_LE || op0 == BO_LT) && (op1 == BO_LE || op1 == BO_LT)) || !_is_lid(sm, v1, clid): return ByteRange{}
+  if !((op0 == BO_LE || op0 == BO_LT) && (op1 == BO_LE || op1 == BO_LT)) || !bk_util.is_local(sm, v1, clid): return ByteRange{}
   c0 = x64_opt.const_u64(sm, v0); c2 = x64_opt.const_u64(sm, v2); if !c0.ok || !c2.ok || c0.v > 255 || c2.v > 255: return ByteRange{}
   lo = c0.v; hi = c2.v
   if op0 == BO_LT { if lo == 255 { return ByteRange{} }; lo += 1 }
@@ -454,18 +452,18 @@ try_strided_byte_fill(g *XGen, st Stmt) uses alloc mem:
  s0 = sm.ctx.stmts[sm.ctx.ids[st.b]]; s1 = sm.ctx.stmts[sm.ctx.ids[st.b + 1]]
  if s0.kind != SK_ASSIGN || sm.sinfo[sm.ctx.ids[st.b]].is_new || s0.b != AO_SET: return
  ix = sm.ctx.exprs[s0.a]; ixi = sm.einfo[s0.a]
- if ix.kind != EK_INDEX || ix.flag || (ixi.ty != T_U8 && ixi.ty != T_I8) || !_is_lid(sm, ix.b, jlid): return
+ if ix.kind != EK_INDEX || ix.flag || (ixi.ty != T_U8 && ixi.ty != T_I8) || !bk_util.is_local(sm, ix.b, jlid): return
  pe = sm.ctx.exprs[ix.a]; pei = sm.einfo[ix.a]
  if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || sm.tys[pei.ty].kind != K_PTR || sm.vec_buf_elem(pei.ty) != NO: return
  plid = pei.r1; if plid == jlid || plid == lim_lid || g.loc_nopin[plid] != 0: return
  vc = x64_opt.const_u64(sm, s0.c); if !vc.ok: return
- if s1.kind != SK_ASSIGN || sm.sinfo[sm.ctx.ids[st.b + 1]].is_new || !_is_lid(sm, s1.a, jlid): return
+ if s1.kind != SK_ASSIGN || sm.sinfo[sm.ctx.ids[st.b + 1]].is_new || !bk_util.is_local(sm, s1.a, jlid): return
  step_e = NO
  if s1.b == AO_ADD: step_e = s1.c
  elif s1.b == AO_SET:
   ae = sm.ctx.exprs[s1.c]
   if ae.kind == EK_BINARY && ae.a == BO_ADD:
-   if _is_lid(sm, ae.b, jlid): step_e = ae.c elif _is_lid(sm, ae.c, jlid): step_e = ae.b
+   if bk_util.is_local(sm, ae.b, jlid): step_e = ae.c elif bk_util.is_local(sm, ae.c, jlid): step_e = ae.b
  if step_e == NO: return
  se = sm.ctx.exprs[step_e]; sei = sm.einfo[step_e]
  if se.kind != EK_IDENT || sei.rk != RK_LOCAL || sei.ty != T_U64 || sei.r1 == jlid || sei.r1 == plid || g.loc_nopin[sei.r1] != 0: return

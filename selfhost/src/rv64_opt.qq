@@ -80,9 +80,12 @@ _emit_udiv_const(g *RGen, lhs, d, cty, rd uint, is_rem bool) bool uses alloc mem
   norm_reg(g, rd, cty); return true
  if g.sm.tys[cty].a != 64:
   lr = _lhs_reg(g, lhs); g.a.li(T0, d); if is_rem { g.a.remu(rd, lr, T0) } else { g.a.divu(rd, lr, T0) }; norm_reg(g, rd, cty); return true
- m = magic.magic_u64(d)
+ m = magic.reciprocal(d)
  if !m.ok { lr = _lhs_reg(g, lhs); g.a.li(T0, d); if is_rem { g.a.remu(rd, lr, T0) } else { g.a.divu(rd, lr, T0) }; return true }
- lr = _lhs_reg(g, lhs); g.a.li(T1, m.magic); g.a.mulhu(T0, lr, T1)
+ lr = _lhs_reg(g, lhs)
+ g.a.li(T1, m.factor)
+ if m.pre: g.a.srli(T0, lr, 1)
+ g.a.mulhu(T0, if m.pre: T0 else: lr, T1)
  if m.add { g.a.sub(T1, lr, T0); g.a.srli(T1, T1, 1); g.a.add(T0, T0, T1) }
  if m.shift > 0: g.a.srli(T0, T0, m.shift)
  if is_rem { _emit_mul_q(&g.a, T1, T0, d); g.a.sub(rd, lr, T1) } else: g.a.mv(rd, T0)
@@ -103,10 +106,10 @@ _emit_sdiv_const(g *RGen, lhs, du, cty, rd uint, is_rem bool) bool uses alloc me
   g.a.srai(T0, lr, 63); g.a.srli(T0, T0, 64 - k); g.a.add(T0, lr, T0); g.a.srai(T0, T0, k)
   if is_rem { g.a.slli(T1, T0, k); g.a.sub(rd, lr, T1) } elif neg_d: g.a.neg(rd, T0) else: g.a.mv(rd, T0)
   return true
- m = magic.magic_i64(ad as int)
+ m = magic.reciprocal(ad,true)
  if !m.ok { lr = _lhs_reg(g, lhs); g.a.li(T0, du); if is_rem { g.a.rem(rd, lr, T0) } else { g.a.div(rd, lr, T0) }; return true }
- lr = _lhs_reg(g, lhs); g.a.li(T1, m.magic as uint); g.a.mulh(T0, lr, T1)
- if m.magic < 0: g.a.add(T0, T0, lr)
+ lr = _lhs_reg(g, lhs); g.a.li(T1, m.factor); g.a.mulh(T0, lr, T1)
+ if m.add: g.a.add(T0, T0, lr)
  if m.shift > 0: g.a.srai(T0, T0, m.shift)
  g.a.srli(T1, T0, 63); g.a.add(T0, T0, T1)
  if is_rem { _emit_mul_q(&g.a, T1, T0, ad); g.a.sub(rd, lr, T1) } elif neg_d: g.a.neg(rd, T0) else: g.a.mv(rd, T0)

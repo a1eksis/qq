@@ -36,9 +36,13 @@ impl State {
     // Stop proving disjointness on an indirect write. If the proof was already
     // used, even a derived view that lost its projection must be invalidated.
     pub(super) fn invalidate_param_views(&mut self, owner: Option<VarId>, site: Option<Span>) {
+        self.invalidate_rows(owner, site, None);
+    }
+
+    pub(super) fn invalidate_rows(&mut self, owner: Option<VarId>, site: Option<Span>, keep: Option<VarId>) {
         if (self.param_views | self.param_roots) == 0 { return; }
         let mut active = self.param_views;
-        self.fields.retain(|_, field| !param_vec(*field));
+        self.fields.retain(|&(src, _), field| !param_vec(*field) || Some(src) == keep);
         if owner.is_some_and(|v| self.param_alias.contains(&v) || self.retained_param(v)) { active |= self.param_roots; }
         if active == 0 { return; }
         for (&src, roots) in &self.borrows {
@@ -104,7 +108,8 @@ impl Checker<'_> {
         let Ty::Struct(sid) = *self.types.get(elem) else { return false };
         self.types.structs[sid.0 as usize].fields.iter().all(|f|
             f.ty != NO_TY && (matches!(self.types.get(f.ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
-                || (strings && f.ty == self.types.str_))
+                || (strings && f.ty == self.types.str_)
+                || (!strings && matches!(self.types.get(f.ty), Ty::Enum(e) if !self.types.enums[e.0 as usize].is_tagged)))
         )
     }
 
@@ -215,7 +220,7 @@ impl Checker<'_> {
     /// Scalar fields and inline numeric buffers have no mutable interior alias.
     pub(super) fn inline_field(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, rows: bool) -> Option<(VarId, usize)> {
         if let Some(&ExprRes::SelfField(_, field)) = self.expr_res.get(&id)
-            && self.is_ty(id, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. })) {
+            && self.number(id) {
             return Some((Self::direct_param(sc, st, sc.self_vid?)?, field));
         }
         let Expr::Field { base, .. } = arena.get_expr(id).0 else { return None };
@@ -237,7 +242,7 @@ impl Checker<'_> {
         }
         let distinct = self.is_ty(cur, |t| match *t {
             Ty::Struct(_) => self.numeric_storage(id, rows) && (!nested || self.isolated(self.expr_ty[cur.0 as usize], &mut 32, rows, false)),
-            Ty::Ptr { inner, .. } => (!nested && self.is_ty(id, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. })))
+            Ty::Ptr { inner, .. } => (!nested && self.number(id))
                 || (self.numeric_storage(id, rows) && self.parameter_root(cur, sc, st).is_some() && self.isolated(inner, &mut 32, rows, false)),
             _ => false,
         });
@@ -252,6 +257,10 @@ impl Checker<'_> {
     // scalars, numeric storage and inline records containing only those.
     pub(super) fn isolated_storage(&self, ty: TyId, budget: &mut u8) -> bool { self.isolated(ty, budget, false, false) }
 
+    fn isolated_fields(&self, sid: StructId, budget: &mut u8, rows: bool, arrays: bool) -> bool {
+        self.types.structs[sid.0 as usize].fields.iter().all(|f| self.isolated(f.ty, budget, rows, arrays))
+    }
+
     pub(super) fn isolated(&self, ty: TyId, budget: &mut u8, rows: bool, arrays: bool) -> bool {
         if ty == NO_TY || *budget == 0 { return false; }
         *budget -= 1;
@@ -262,7 +271,7 @@ impl Checker<'_> {
                 if let Some((_, _, elem)) = self.vec_buf_elem(ty) {
                     return self.numeric_element(elem, rows);
                 }
-                self.types.structs[sid.0 as usize].fields.iter().all(|f| self.isolated(f.ty, budget, rows, arrays))
+                self.isolated_fields(sid, budget, rows, arrays)
             }
             _ => false,
         }
@@ -375,7 +384,10 @@ impl Checker<'_> {
         let view = self.storage_view(arena, sum, value);
         if view.is_none() && self.cursor_view(arena, value, root, sc) { return Some(cursor::VIEW); }
         let base = match arena.get_expr(value).0 {
-            Expr::AddrOf(i) => return self.parameter_row(arena, *i, sc, st).and_then(|(v, f)| (root == v).then_some(f)),
+            Expr::AddrOf(i) => {
+                let Expr::Index { base, .. } = arena.get_expr(*i).0 else { return None };
+                return self.parameter_row(arena, *base, sc, st).and_then(|(v, f)| (root == v).then_some(f));
+            }
             Expr::Slice { base, .. } => *base,
             Expr::Call { .. } => view?,
             _ => return None,

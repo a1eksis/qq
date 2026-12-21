@@ -57,13 +57,6 @@ _add_xsaved(g *XGen, xr uint):
  for i..g.n_xsaved { if (g.xsaved_regs[i] as uint) == xr: return }
  g.xsaved_regs[g.n_xsaved] = xr as byte; g.n_xsaved++
 
-_crosses_cpts(cpts *Vec<uint>, bs, be uint) bool:
- n = cpts.len
- if n == 0 || be < cpts[0] || bs > cpts[n - 1]: return false
- lo = 0; hi = n
- while lo < hi { m = (lo + hi) >> 1; if cpts[m] < bs: lo = m + 1 else: hi = m }
- lo < n && cpts[lo] <= be
-
 /// Allocates `xmm4..xmm15` to hot `f64`/`f32` locals (`loc_xreg`).
 /// SysV: caller-saved `xmm4..xmm15` for non-call-crossing locals only (0 saves).
 /// Win64: caller-saved `xmm4..xmm5` (0 saves) + callee-saved `xmm6..xmm15` (128-bit `movups` save/restore).
@@ -71,25 +64,25 @@ color_xmm(g *XGen, has_cl, is_lf bool) uses alloc:
  n = g.loc_ty.len
  g.loc_xreg.clear(); g.n_xsaved = 0; g.xsave_off = 0
  for _..n: g.loc_xreg.push(0)
- use cands = vec.with_cap<uint>(16); use pinned = vec.with_cap<uint>(16)
- for i..n { if g.loc_nopin[i] == 0 && g.sm.is_float(g.loc_ty[i]) && g.sc_s[i] != NO && g.loc_wt[i] > 1: cands.push(i) }
- if cands.len == 0: return
- while true:
-  best = NO; bw = 1
-  for ci..cands.len { id = cands[ci]; if g.loc_xreg[id] == 0 && g.loc_wt[id] > bw { bw = g.loc_wt[id]; best = id } }
-  if best == NO: break
+ for i..n:
+  if g.loc_nopin[i]==0 && g.sm.is_float(g.loc_ty[i]) && g.sc_s[i]!=NO && g.loc_wt[i]>1: g.loc_off.push(i)
+ reg_alloc.prioritize(&g.loc_off, &g.loc_wt)
+ pinned = 0
+ for ci..g.loc_off.len:
+  best = g.loc_off[ci]
   bs = g.sc_s[best]; be = g.sc_e[best]; used = 0
-  for pi..pinned.len { j = pinned[pi]; if !(g.sc_e[j] < bs || be < g.sc_s[j]) { used |= 1 << (g.loc_xreg[j] as uint) } }
-  no_call = is_lf || (!has_cl && !_crosses_cpts(&g.sc_cpts, bs, be))
+  for pi..pinned { j = g.loc_off[pi]; if !(g.sc_e[j] < bs || be < g.sc_s[j]) { used |= 1 << (g.loc_xreg[j] as uint) } }
+  no_call = is_lf || (!has_cl && !reg_alloc.crosses(&g.sc_cpts, bs, be))
   got = 0
   if !g.is_win:
    if no_call { for xr in 4..16 { if (used & (1 << xr)) == 0 { got = xr; break } } }
   else:
    if no_call { for xr in 4..6 { if (used & (1 << xr)) == 0 { got = xr; break } } }
-   if got == 0 && (no_call || bw >= 8) { for xr in 6..16 { if (used & (1 << xr)) == 0 { got = xr; _add_xsaved(g, xr); break } } }
-  g.loc_xreg[best] = if got != 0: got as byte else: 255
-  if got != 0: pinned.push(best)
- for i..n { if g.loc_xreg[i] == 255: g.loc_xreg[i] = 0 }
+   if got == 0 && (no_call || g.loc_wt[best] >= 8) { for xr in 6..16 { if (used & (1 << xr)) == 0 { got = xr; _add_xsaved(g, xr); break } } }
+  if got == 0: continue
+  g.loc_xreg[best] = got as byte
+  g.loc_off[pinned] = best; pinned++
+ g.loc_off.clear()
 
 emit_xmm_save(g *XGen) uses alloc:
  if g.n_xsaved == 0: return

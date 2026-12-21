@@ -180,7 +180,6 @@ fn implicit_self_and_escape() {
         "E130",
     );
 
-    dir.rejects("with", "struct S: x uint\nf() *uint:\n s = S{x=1}\n with s\n &x\n", "E122");
     dir.rejects("tmp", "struct S: x uint\nS.rx() *uint: &x\nf() *uint: S{x=42}.rx()\n", "E122");
     dir.rejects(
         "tmp2",

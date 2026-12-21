@@ -257,6 +257,7 @@ impl Checker<'_> {
             Ty::Float { .. } => "float", Ty::Bool => "bool", Ty::Void => "void", Ty::Str => "str",
             Ty::Bytes => "bytes", Ty::Slice { .. } => "slice", Ty::Array { .. } => "array",
             Ty::Ptr { .. } => "ptr", Ty::Opt(_) => "opt",
+            Ty::Struct(sid) if self.types.owned_invoke(sid).is_some() => "closure",
             Ty::Struct(sid) => if self.types.structs[sid.0 as usize].name.starts_with("__tup$") { "tuple" } else { "struct" },
             Ty::Enum(_) => "enum", Ty::Iface(_) => "iface", Ty::FnPtr { .. } => "fn",
             Ty::Closure { .. } => "closure", Ty::Error => "error",
@@ -273,7 +274,10 @@ impl Checker<'_> {
             "has_close" if !matches!(site, PropSite::Const) => (self.types.bool_, ConstVal::Int(i128::from(self.has_close(ty)))),
             "name" => { let s = self.types.display(ty); let idx = self.intern_const_str(s.as_bytes()); (self.types.str_, ConstVal::Str(idx)) }
             "kind" => { let idx = self.intern_const_str(self.type_kind_str(ty).as_bytes()); (self.types.str_, ConstVal::Str(idx)) }
-            "field_count" => (self.types.u64_, ConstVal::Int(match *self.types.get(ty) { Ty::Struct(sid) => self.types.structs[sid.0 as usize].fields.len() as i128, _ => 0 })),
+            "field_count" => (self.types.u64_, ConstVal::Int(match self.types.source_record(ty) {
+                Some((sid, false)) => self.types.structs[sid.0 as usize].fields.len() as i128,
+                _ => 0,
+            })),
             "variant_count" => (self.types.u64_, ConstVal::Int(match *self.types.get(ty) { Ty::Enum(eid) => self.types.enums[eid.0 as usize].variants.len() as i128, _ => 0 })),
             "is_plain_enum" => (self.types.bool_, ConstVal::Int(i128::from(matches!(*self.types.get(ty), Ty::Enum(e) if !self.types.enums[e.0 as usize].is_tagged)))),
             "is_signed" => (self.types.bool_, ConstVal::Int(i128::from(matches!(*self.types.get(ty), Ty::Int { signed: true, .. })))),

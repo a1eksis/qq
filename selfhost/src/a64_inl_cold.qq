@@ -25,18 +25,18 @@ match_scalar_store_fn(sm *Sema, fid uint) ScalarStore uses mem:
   a0 = sm.ctx.cargs[ex.d].val; a1 = sm.ctx.cargs[ex.d + 1].val
   slid = a64_inl.unwrap_loc_addr(sm, a1); if slid >= f.par_n: return ScalarStore{}
   vty = sm.fparams[f.par_s + slid].ty; if sm.ty_size(vty) != c.v: return ScalarStore{}
-  if !a64_inl.is_pure_leaf(sm, a0, 0, 28, &nodes, false) || !a64_opt.is_call_free(sm, fid, a0): return ScalarStore{}
+  if !a64_leaf.expr_ok(sm, a0, 0, 28, &nodes, false) || !a64_opt.is_call_free(sm, fid, a0): return ScalarStore{}
   return ScalarStore{ok=true is_par=true dst_e=a0 val_e=slid sz=c.v vty=vty}
  if f.body_n == 2 && f.nlocals == f.par_n + 1:
   sid0 = sm.ctx.ids[f.body_s]; s0 = sm.ctx.stmts[sid0]; si0 = sm.sinfo[sid0]
   if s0.kind == SK_TRUST && s0.b == 1 { sid0 = sm.ctx.ids[s0.a]; s0 = sm.ctx.stmts[sid0]; si0 = sm.sinfo[sid0] }
   if s0.kind != SK_ASSIGN || !si0.is_new || s0.b != AO_SET || si0.var_id != f.par_n || !is_scalar(sm, si0.var_ty): return ScalarStore{}
-  if !a64_inl.is_pure_leaf(sm, s0.c, 0, 28, &nodes, false) || !a64_opt.is_call_free(sm, fid, s0.c): return ScalarStore{}
+  if !a64_leaf.expr_ok(sm, s0.c, 0, 28, &nodes, false) || !a64_opt.is_call_free(sm, fid, s0.c): return ScalarStore{}
   ex = _unwrap_bi_memcpy(sm, sm.ctx.ids[f.body_s + 1]); if ex.kind == NO: return ScalarStore{}
   c = a64_opt.const_u64(sm, sm.ctx.cargs[ex.d + 2].val); if !c.ok || !(c.v in 1,2,4,8) || sm.ty_size(si0.var_ty) != c.v: return ScalarStore{}
   a0 = sm.ctx.cargs[ex.d].val; a1 = sm.ctx.cargs[ex.d + 1].val
   if a64_inl.unwrap_loc_addr(sm, a1) != f.par_n: return ScalarStore{}
-  if !a64_inl.is_pure_leaf(sm, a0, 0, 28, &nodes, false) || !a64_opt.is_call_free(sm, fid, a0): return ScalarStore{}
+  if !a64_leaf.expr_ok(sm, a0, 0, 28, &nodes, false) || !a64_opt.is_call_free(sm, fid, a0): return ScalarStore{}
   return ScalarStore{ok=true is_par=false dst_e=a0 val_e=s0.c sz=c.v vty=si0.var_ty}
  ScalarStore{}
 
@@ -82,10 +82,10 @@ _is_cold_call_s(sm *Sema, cur_fn, fid, sid uint, nodes *uint) bool:
  cf = sm.fns[ci.r1]; if cf.fallible || cf.ret != T_VOID: return false
  if ci.rk == RK_METHOD && ci.r2 == 0:
   rb = sm.ctx.exprs[ex.a].a
-  if !a64_inl.is_pure_leaf(sm, rb, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, fid, rb): return false
+  if !a64_leaf.expr_ok(sm, rb, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, fid, rb): return false
  for i..ex.ival:
   av = sm.ctx.cargs[ex.d + i].val
-  if !a64_inl.is_pure_leaf(sm, av, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, fid, av): return false
+  if !a64_leaf.expr_ok(sm, av, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, fid, av): return false
  true
 
 _is_hot_store_s(sm *Sema, cur_fn, fid, sid uint, nodes *uint) bool:
@@ -94,7 +94,7 @@ _is_hot_store_s(sm *Sema, cur_fn, fid, sid uint, nodes *uint) bool:
  if ex.kind != EK_CALL || ei.fallible || ei.ty != T_VOID || drop_plan.has_temp(sm, st.a) || drop_plan.expr_acts(sm, st.a).1 != 0 || fstr.has_view(sm, ex): return false
  ci = sm.einfo[ex.a]
  if ci.rk == RK_FN && ci.r1 != fid && ci.r1 != cur_fn && ex.ival == sm.fns[ci.r1].par_n && match_scalar_store_fn(sm, ci.r1).ok:
-  for i..ex.ival { av = sm.ctx.cargs[ex.d + i].val; if !a64_inl.is_pure_leaf(sm, av, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, fid, av): return false }
+  for i..ex.ival { av = sm.ctx.cargs[ex.d + i].val; if !a64_leaf.expr_ok(sm, av, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, fid, av): return false }
   return true
  if ci.rk == RK_BUILTIN && ci.r1 == BI_MEMCPY && ex.ival == 3:
   c = a64_opt.const_u64(sm, sm.ctx.cargs[ex.d + 2].val); if !c.ok || !(c.v in 1,2,4,8): return false
@@ -113,10 +113,10 @@ _scan_cold_blk(sm *Sema, cur_fn, fid, s, n, par_n, dep uint, nl, nodes, cold_cnt
    if *cold_cnt > 0: return false
    d = sm.ctx.ifs[st.a]
    if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: return false
-   if !a64_inl.is_pure_leaf(sm, d.cond, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, fid, d.cond): return false
+   if !a64_leaf.expr_ok(sm, d.cond, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, fid, d.cond): return false
    if !_is_cold_call_s(sm, cur_fn, fid, sm.ctx.ids[d.th_s], nodes): return false
    *cold_cnt += 1
-  elif a64_inl.is_mut_s(sm, fid, sid, par_n, nl, nodes): continue
+  elif a64_leaf.mut_stmt(sm, fid, sid, par_n, nl, nodes): continue
   elif _is_hot_store_s(sm, cur_fn, fid, sid, nodes): continue
   else: return false
  true
@@ -215,8 +215,6 @@ _is_buf_fld(sm *Sema, eid, sub_f, want uint) bool:
 _is_len_ref(sm *Sema, eid, nlid, sub_f uint) bool:
  _is_buf_fld(sm, eid, sub_f, 1) || (nlid != NO && sm.ctx.exprs[eid].kind == EK_IDENT && sm.einfo[eid].rk == RK_LOCAL && sm.einfo[eid].r1 == nlid)
 
-_is_par0(sm *Sema, eid uint) bool: sm.ctx.exprs[eid].kind == EK_IDENT && sm.einfo[eid].rk == RK_LOCAL && sm.einfo[eid].r1 == 0
-
 _is_scaled_len(sm *Sema, eid, nlid, sub_f, stride uint) bool:
  if stride == 1 && _is_len_ref(sm, eid, nlid, sub_f): return true
  ex = sm.ctx.exprs[eid]; if ex.kind != EK_BINARY || ex.a != BO_MUL: return false
@@ -260,7 +258,7 @@ _match_append_method(sm *Sema, cur_fn, fid uint) AppendInfo uses mem:
  for ai..cex.ival { if !a64_opt.const_u64(sm, sm.ctx.cargs[cex.d + ai].val).ok: return AppendInfo{} }
  // 2) Store statement: `*(ptr + idx * esz) = par0`, `ptr[idx] = par0`, or `w_u*_le(ptr, idx, par0)`
  st_st = sm.ctx.stmts[sids[idx + 1]]; dst_vty = NO; dst_esz = 0; stride = 0
- if st_st.kind == SK_ASSIGN && !sm.sinfo[sids[idx + 1]].is_new && st_st.b == AO_SET && _is_par0(sm, st_st.c):
+ if st_st.kind == SK_ASSIGN && !sm.sinfo[sids[idx + 1]].is_new && st_st.b == AO_SET && bk_util.is_local(sm, st_st.c, 0):
   lhs = sm.ctx.exprs[st_st.a]; dst_vty = sm.einfo[st_st.a].ty; dst_esz = sm.ty_size(dst_vty)
   if !(dst_esz in 1,2,4,8): return AppendInfo{}
   if lhs.kind == EK_INDEX && !lhs.flag && _is_buf_fld(sm, lhs.a, sub_f, 0) && _is_len_ref(sm, lhs.b, nlid, sub_f): stride = dst_esz
@@ -276,7 +274,7 @@ _match_append_method(sm *Sema, cur_fn, fid uint) AppendInfo uses mem:
     p_ok = de.kind == EK_BINARY && de.a == BO_ADD && sm.ctx.exprs[de.b].kind == EK_IDENT && sm.einfo[de.b].rk == RK_LOCAL && sm.einfo[de.b].r1 == 0 && sm.ctx.exprs[de.c].kind == EK_IDENT && sm.einfo[de.c].rk == RK_LOCAL && sm.einfo[de.c].r1 == 1
     v_ok = if ss.is_par: ss.val_e == 2 else: (sm.ctx.exprs[ss.val_e].kind == EK_IDENT && sm.einfo[ss.val_e].rk == RK_LOCAL && sm.einfo[ss.val_e].r1 == 2) || (sm.ctx.exprs[ss.val_e].kind == EK_CAST && sm.ctx.exprs[sm.ctx.exprs[ss.val_e].b].kind == EK_IDENT && sm.einfo[sm.ctx.exprs[ss.val_e].b].rk == RK_LOCAL && sm.einfo[sm.ctx.exprs[ss.val_e].b].r1 == 2)
     a0 = sm.ctx.cargs[sx.d].val; a1 = sm.ctx.cargs[sx.d + 1].val; a2 = sm.ctx.cargs[sx.d + 2].val
-    if p_ok && v_ok && _is_buf_fld(sm, a0, sub_f, 0) && _is_len_ref(sm, a1, nlid, sub_f) && _is_par0(sm, a2):
+    if p_ok && v_ok && _is_buf_fld(sm, a0, sub_f, 0) && _is_len_ref(sm, a1, nlid, sub_f) && bk_util.is_local(sm, a2, 0):
      dst_vty = ss.vty; dst_esz = ss.sz; stride = 1
  if stride == 0 || !((stride == dst_esz && step == 1) || (stride == 1 && step == dst_esz)): return AppendInfo{}
  // 3) Length update: `len++`, `len += step`, or `len = n + step`

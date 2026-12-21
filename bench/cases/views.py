@@ -1,7 +1,6 @@
 from . import Case
+from .fields import deep_field, deep_types
 
-deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
-deep_field = "x" + ".item" * 70 + ".value"
 _TABLE = """import std/vec
 import std/str
 struct Row: text str

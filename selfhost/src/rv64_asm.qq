@@ -9,7 +9,8 @@ RT_MKDIR = 16; RT_CHMOD_EXEC = 17; RT_ARGS_LEN = 18; RT_ARG = 19; RT_CLOCK_NS = 
 RT_PUTS = 21; RT_EPUTS = 22; RT_PRINT_U = 23; RT_PRINT_I = 24; RT_SYS_RANDOM = 25
 RT_SHA256_BLOCK = 26; RT_GETPID = 27; RT_SLEEP_NS = 28; RT_RENAME = 29; RT_RMDIR = 30
 RT_PATH_KIND = 31; RT_UNIX_MS = 32; RT_REALPATH = 33; RT_READ_DIR = 34; RT_GETENV = 35
-RT_CPU_COUNT = 36; RT_COUNT = 37
+RT_CPU_COUNT = 36; RT_TH_SPAWN = 37; RT_TH_JOIN = 38; RT_MU_NEW = 39; RT_MU_FREE = 40; RT_MU_LOCK = 41; RT_MU_UNLOCK = 42
+RT_CV_NEW = 43; RT_CV_FREE = 44; RT_CV_WAIT = 45; RT_CV_SIG = 46; RT_CV_BCAST = 47; RT_COUNT = 48
 
 patch_auipc_jalr(a *Asm, idx, pc, target uint, tail bool) { a.patch_auipc_pair(idx, if tail: T6 else: RA, if tail: ZERO else: RA, 0x67, pc, target) }
 add_popcnt(a *Asm) uses alloc { lp = a.pos(); done = a.b_fwd(BR_EQ, A0, ZERO); a.addi(T0, A0, -1); a.and_(A0, A0, T0); a.addi(T1, T1, 1); a.j_pos(lp); a.patch_j_here(done) }
@@ -224,7 +225,7 @@ _dse_fp(ws *word, is_tgt, fp const *byte, n uint, rv64 bool) bool:
    if ws[j] == PDEAD { j++; continue }
    if fp[j] != 0: break
    wj = ws[j] as uint; opj = wj & 0x7f; f3j = (wj >> 12) & 7; rs1j = (wj >> 15) & 31
-   if opj == 0x6f || opj == 0x67 || opj == 0x63 || opj == 0x73 || opj == 0x2f: break
+   if opj == 0x6f || opj == 0x67 || opj == 0x63 || opj == 0x73 || opj == 0x2f || opj == 0x0f: break
    if opj == 0x03 || opj == 0x07:
     if rs1j == FP { dj = imm_i(wj); nbj = if f3j == 0 || f3j == 4: 1 elif f3j == 1 || f3j == 5: 2 elif f3j == 2 || f3j == 6: 4 else: 8; if dj < d + nb && d < dj + nbj: break }
     elif !wf_ok || d + nb > min_addr: break
@@ -265,7 +266,7 @@ _lvn_pass(ws *word, is_tgt, fp const *byte, n uint, rv64 bool, fn_u *uint) bool:
    else { _lvn_clr(&ck[0], &cp[0], &aek[0]) }
    i++; continue
   w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
-  if op == 0x6f || op == 0x67 || op == 0x73 || op == 0x2f { _lvn_clr(&ck[0], &cp[0], &aek[0]); i++; continue }
+  if op == 0x6f || op == 0x67 || op == 0x73 || op == 0x2f || op == 0x0f { _lvn_clr(&ck[0], &cp[0], &aek[0]); i++; continue }
   // 1. Copy propagation on source operands
   if (op in 0x13,0x1b,0x33,0x3b,0x03,0x23,0x07,0x27,0x63) || (op == 0x53 && ((w >> 25) in 0x68,0x69,0x78,0x79)):
    nw = w; has2 = op in 0x33,0x3b,0x23,0x63
@@ -315,7 +316,7 @@ _lvn_pass(ws *word, is_tgt, fp const *byte, n uint, rv64 bool, fn_u *uint) bool:
      if fr != 0:
       q = next_live(ws, n, end); redef = 0; rd_b = (1 as uint) << rd; steps = 0; match_c = false
       while q < n && steps < 48 && is_tgt[q] == 0 && fp[q] == 0:
-       wq = ws[q] as uint; opq = wq & 0x7f; if opq == 0x6f || opq == 0x67 || opq == 0x63 || opq == 0x73 || opq == 0x2f: break
+       wq = ws[q] as uint; opq = wq & 0x7f; if opq == 0x6f || opq == 0x67 || opq == 0x63 || opq == 0x73 || opq == 0x2f || opq == 0x0f: break
        if redef == 0:
         rmq, wmq = gpr_rw(wq)
         if (rmq & rd_b) != 0 && !rew_gpr_src(wq, rd, rd).0: break
@@ -382,7 +383,7 @@ _dce_pass(ws *word, fp const *byte, n uint) bool:
   if w == (RET_W as uint) { live = all_live & ~ret_dead; continue }
   if op == 0x6f { if rd == RA: live = all_live & ~tmp_mask else: live = all_live; continue }
   if op == 0x63 { rm, _ = gpr_rw(w); live = all_live | rm; continue }
-  if op == 0x67 || op == 0x73 || op == 0x2f { live = all_live; continue }
+  if op == 0x67 || op == 0x73 || op == 0x2f || op == 0x0f { live = all_live; continue }
   if ((op in 0x13,0x1b,0x33,0x3b,0x37) || (op == 0x03 && ((w >> 15) & 31) == FP)) && rd != 0 && (live & ((1 as uint) << rd)) == 0:
    ws[i] = PDEAD; chg = true; continue
   rm, wm = gpr_rw(w); live = (live & ~wm) | rm

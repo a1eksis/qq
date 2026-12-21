@@ -1,7 +1,7 @@
 /// NIST FIPS 203 ML-KEM-768 post-quantum Key Encapsulation Mechanism
 /// (`k = 3`, `n = 256`, `q = 3329`, `eta1 = eta2 = 2`, `du = 10`, `dv = 4`).
 /// Pure safe `.qq`: zero heap allocations, zero `trust`, zero `uses mem`,
-/// constant-time multiply-shift `Compress_d` and constant-time implicit rejection.
+/// exact Plantard 2-mul fused radix-4/8 NTT, constant-time `Compress_d`, and implicit rejection.
 
 import std/rand
 import std/sha3
@@ -16,21 +16,29 @@ const RAND_BYTES = 32
 const _Q word = 3329
 const _Q2 word = 6658
 const _Q4 word = 13316
-const _QINV word = 3327
-const _TOMONT word = 1353
-const _FINV word = 1441
-const _Z1_FINV word = 1397
+const _Q8 word = 26632
+const _QINV32 word = 0x6ba8_f301
+const _FINV_PL word = 0x912f_e8a0
+const _Z1_FINV_PL word = 0x9492_1c26
 
-// Montgomery-scaled bit-reversed powers of zeta = 17: (17^br7(i) * 2^16) mod 3329.
-const _ZETAS half[128] = [
- 2285,2571,2970,1812,1493,1422,287,202,3158,622,1577,182,962,2127,1855,1468,
- 573,2004,264,383,2500,1458,1727,3199,2648,1017,732,608,1787,411,3124,1758,
- 1223,652,2777,1015,2036,1491,3047,1785,516,3321,3009,2663,1711,2167,126,1469,
- 2476,3239,3058,830,107,1908,3082,2378,2931,961,1821,2604,448,2264,677,2054,
- 2226,430,555,843,2078,871,1550,105,422,587,177,3094,3038,2869,1574,1653,
- 3083,778,1159,3182,2552,1483,2727,1119,1739,644,2457,349,418,329,3173,3254,
- 817,1097,603,610,1322,2044,1864,384,2114,3193,1218,1994,2455,220,2142,1670,
- 2144,1799,2051,794,1819,2475,2459,478,3221,3021,996,991,958,1869,1522,1628
+// Plantard-scaled bit-reversed powers of zeta = 17: (((-17^br7(i) * 2^32) mod 3329) * q^-1) mod 2^32.
+const _ZETAS_PL word[128] = [
+ 0x13afb8,0x84f5c5b6,0xc666e465,0xfcec8b58,0xcb2b72d0,0x30726d5b,0x91e11612,0x41360f89,
+ 0x51aaf2da,0x93922fd5,0xed77946,0x3d4a0dff,0xd63e49fb,0xfab1a391,0x2bc18ea7,0x864470e4,
+ 0x16c32c11,0xbc2c9a1c,0x66f8144e,0x71811d74,0xea3cc040,0x44e701f,0xac4184cf,0x6681f601,
+ 0x6da8cba2,0xa1074e36,0x2924384b,0xdda02ec2,0xb805896c,0xdd651f9c,0x97ccf03d,0x3f228731,
+ 0x16395e0d,0x19743224,0xfa27d58e,0x87094e0e,0x5c0c9c92,0xb12d72a9,0xaf19ea51,0x9e078945,
+ 0x31fc27af,0x9807ff63,0xc13fe765,0x3099ccc9,0xdc518394,0x289a6a5,0x658209b1,0x934370f8,
+ 0xb254be68,0x6e59f915,0x3e0eeb29,0x22c23fd4,0x6e95083b,0xdc8c92ba,0x75f6ed02,0xb8b6b6df,
+ 0xcb8de165,0xc93f49e7,0x71e38c09,0x31d4c840,0xbe402274,0xef28ae1a,0x5e5b3410,0x45fa9df4,
+ 0x14eab2e,0xd4522112,0x2cd52aae,0xcbb540d4,0x7de29fcd,0x379942fb,0xaff27732,0x54970814,
+ 0x6c5a2074,0xccb52d24,0xfc4f0d9d,0x11eaedee,0x3a22e9a0,0xa5cbdca1,0xe7da790b,0xea8b7f1e,
+ 0x82f5ed16,0x7ef63bd5,0xd6795921,0x8992f4b3,0x8e08c440,0x4935720b,0x7059d1b5,0xcea1560e,
+ 0x483585bb,0xb17c3187,0xbb67bcf2,0xb7a31ad7,0x385e2025,0xb3b7194d,0x149bf401,0x314afa3c,
+ 0x79cf3ed4,0xb0b7545c,0x9ca52e5f,0xf79e2ee9,0x1cd665aa,0xc4049d2f,0xa0b88f58,0x7e801d88,
+ 0x51bea292,0x1887f58b,0xd53e5dab,0x3a369957,0xa169bccb,0x2b2410ec,0xbda2a4b9,0xc77a806d,
+ 0xd7a0a4e0,0x53f98a58,0x1efd9db9,0x4ee63d0f,0x57e58be2,0xa555be54,0xd565bd19,0x442224c3,
+ 0x846bf7b2,0x5d33e851,0x901c4c98,0x4f214c36,0xa24249ac,0xe1b38fba,0x440e750b,0xa5a47d32
 ]
 
 /// Stack-allocated ML-KEM-768 keypair (`ek` = 1184 B, `dk` = 2400 B).
@@ -38,13 +46,16 @@ struct KeyPair:
  ek byte[1184]
  dk byte[2400]
 
-// Exact unsigned Barrett reduction: `x % 3329` in `[0, 3328]` for all `0 <= x < 153133`.
+// Exact unsigned Barrett reduction: `x % 3329` in `[0, 3328]` for `0 <= x < 153133`.
 _bar(x word) word: x-(((x*20159)>>26)*_Q)
 
-_zeta(i uint) word: _ZETAS[i&127] as word
+// Exact 64-bit Barrett reduction: `x % 3329` in `[0, 3328]` for `0 <= x < 70_000_000`.
+_bar32(x word) word: x-((((((x as uint)*330_282_857)>>40) as word))*_Q)
 
-// Unsigned Montgomery reduction for `0 <= p < 3329 * 2^16`: returns `p * 2^-16 mod 3329` in `[0, 2*q)`.
-_mont(p word) word: (p+(((p*_QINV)&0xffff)*_Q))>>16
+_zpl(i uint) word: _ZETAS_PL[i&127]
+
+// Exact 2-multiply unsigned Plantard modular mul: `(v * z) % 3329` in `[0, 3328]` for all `0 <= v <= 65535`.
+_plant(v,zpl word) word: ((((v*zpl)>>16)+1)*_Q)>>16
 
 // Branchless conditional subtraction of `q` for `0 <= x < 2*q`.
 _csub_q(x word) half:
@@ -56,99 +67,106 @@ _comp1(x word) word: ((((((x as uint)<<1)+1664)*1290168)>>32)&1) as word
 _comp4(x word) word: ((((((x as uint)<<4)+1664)*1290168)>>32)&15) as word
 _comp10(x word) word: ((((((x as uint)<<10)+1664)*1290168)>>32)&1023) as word
 
-// FIPS 203 Algorithm 9: unrolled 7-layer forward NTT (0 bounds checks, fused final Barrett).
+// FIPS 203 Algorithm 9: zero-spill radix-4 fused forward NTT using 2-mul exact Plantard butterflies.
 _ntt(a []half):
  if a.len<256: return
- z=_zeta(1)
- for j..128:
-  u=a[j] as word; t=_mont(z*(a[j+128] as word))
-  a[j]=(u+t) as half; a[j+128]=(u+_Q2-t) as half
- for b..2:
-  z=_zeta(2+b); s=b<<7
-  for j..64:
-   u=a[s+j] as word; t=_mont(z*(a[s+j+64] as word))
-   a[s+j]=(u+t) as half; a[s+j+64]=(u+_Q2-t) as half
+ // Layers 1 + 2 (d=128, 64; output < 3*q).
+ z1=_zpl(1); z2=_zpl(2); z3=_zpl(3)
+ for j..64:
+  x0=a[j] as word; x1=a[j+64] as word; x2=a[j+128] as word; x3=a[j+192] as word
+  t=_plant(x2,z1); y0=x0+t; y2=x0+_Q-t
+  t=_plant(x3,z1); y1=x1+t; y3=x1+_Q-t
+  t=_plant(y1,z2); a[j]=(y0+t) as half; a[j+64]=(y0+_Q-t) as half
+  t=_plant(y3,z3); a[j+128]=(y2+t) as half; a[j+192]=(y2+_Q-t) as half
+ // Layers 3 + 4 (d=32, 16; output < 5*q).
  for b..4:
-  z=_zeta(4+b); s=b<<6
-  for j..32:
-   u=a[s+j] as word; t=_mont(z*(a[s+j+32] as word))
-   a[s+j]=(u+t) as half; a[s+j+32]=(u+_Q2-t) as half
- for b..8:
-  z=_zeta(8+b); s=b<<5
+  z0=_zpl(4+b); z1=_zpl(8+(b<<1)); z2=_zpl(9+(b<<1)); s=b<<6
   for j..16:
-   u=a[s+j] as word; t=_mont(z*(a[s+j+16] as word))
-   a[s+j]=(u+t) as half; a[s+j+16]=(u+_Q2-t) as half
+   p=s+j; x0=a[p] as word; x1=a[p+16] as word; x2=a[p+32] as word; x3=a[p+48] as word
+   t=_plant(x2,z0); y0=x0+t; y2=x0+_Q-t
+   t=_plant(x3,z0); y1=x1+t; y3=x1+_Q-t
+   t=_plant(y1,z1); a[p]=(y0+t) as half; a[p+16]=(y0+_Q-t) as half
+   t=_plant(y3,z2); a[p+32]=(y2+t) as half; a[p+48]=(y2+_Q-t) as half
+ // Layers 5 + 6 (d=8, 4; output < 7*q, 0 register spills).
  for b..16:
-  z=_zeta(16+b); s=b<<4
-  for j..8:
-   u=a[s+j] as word; t=_mont(z*(a[s+j+8] as word))
-   a[s+j]=(u+t) as half; a[s+j+8]=(u+_Q2-t) as half
- for b..32:
-  z=_zeta(32+b); s=b<<3
+  z0=_zpl(16+b); z1=_zpl(32+(b<<1)); z2=_zpl(33+(b<<1)); s=b<<4
   for j..4:
-   u=a[s+j] as word; t=_mont(z*(a[s+j+4] as word))
-   a[s+j]=(u+t) as half; a[s+j+4]=(u+_Q2-t) as half
+   p=s+j; x0=a[p] as word; x1=a[p+4] as word; x2=a[p+8] as word; x3=a[p+12] as word
+   t=_plant(x2,z0); y0=x0+t; y2=x0+_Q-t
+   t=_plant(x3,z0); y1=x1+t; y3=x1+_Q-t
+   t=_plant(y1,z1); a[p]=(y0+t) as half; a[p+4]=(y0+_Q-t) as half
+   t=_plant(y3,z2); a[p+8]=(y2+t) as half; a[p+12]=(y2+_Q-t) as half
+ // Layer 7 (d=2) with fused canonical Barrett into [0, q-1].
  for b..64:
-  z=_zeta(64+b); s=b<<2
-  u=a[s] as word; t=_mont(z*(a[s+2] as word))
-  a[s]=_bar(u+t) as half; a[s+2]=_bar(u+_Q2-t) as half
-  u=a[s+1] as word; t=_mont(z*(a[s+3] as word))
-  a[s+1]=_bar(u+t) as half; a[s+3]=_bar(u+_Q2-t) as half
+  z=_zpl(64+b); s=b<<2
+  u=a[s] as word; t=_plant(a[s+2] as word,z); a[s]=_bar(u+t) as half; a[s+2]=_bar(u+_Q-t) as half
+  u=a[s+1] as word; t=_plant(a[s+3] as word,z); a[s+1]=_bar(u+t) as half; a[s+3]=_bar(u+_Q-t) as half
 
-// FIPS 203 Algorithm 10: unrolled 7-layer inverse NTT (lazy Barrett + fused Layer-7 R-cancel).
-// Inputs satisfy `< 2*q` (guaranteed by `_basemul_done`); outputs canonical in `[0, q-1]`.
+// FIPS 203 Algorithm 10: zero-spill radix-4 fused inverse NTT (1 Barrett layer, fused -2^32/128 scaling).
+// Inputs in `[0, q-1]` scaled by `-2^-32` (from `_basemul_done`); outputs canonical in `[0, q-1]`.
 _inv_ntt(a []half):
  if a.len<256: return
+ // Layer 1 (d=2; output < 2*q).
  for b..64:
-  z=_zeta(127-b); s=b<<2
-  u=a[s] as word; v=a[s+2] as word; a[s]=(u+v) as half; a[s+2]=_mont(z*(v+_Q2-u)) as half
-  u=a[s+1] as word; v=a[s+3] as word; a[s+1]=(u+v) as half; a[s+3]=_mont(z*(v+_Q2-u)) as half
- for b..32:
-  z=_zeta(63-b); s=b<<3
-  for j..4:
-   u=a[s+j] as word; v=a[s+j+4] as word
-   a[s+j]=_bar(u+v) as half; a[s+j+4]=_mont(z*(v+_Q4-u)) as half
+  z=_zpl(127-b); s=b<<2
+  u=a[s] as word; v=a[s+2] as word; a[s]=(u+v) as half; a[s+2]=_plant(v+_Q-u,z) as half
+  u=a[s+1] as word; v=a[s+3] as word; a[s+1]=(u+v) as half; a[s+3]=_plant(v+_Q-u,z) as half
+ // Layers 2 + 3 (d=4, 8; output < 8*q, 0 register spills).
  for b..16:
-  z=_zeta(31-b); s=b<<4
-  for j..8:
-   u=a[s+j] as word; v=a[s+j+8] as word
-   a[s+j]=(u+v) as half; a[s+j+8]=_mont(z*(v+_Q2-u)) as half
- for b..8:
-  z=_zeta(15-b); s=b<<5
-  for j..16:
-   u=a[s+j] as word; v=a[s+j+16] as word
-   a[s+j]=_bar(u+v) as half; a[s+j+16]=_mont(z*(v+_Q4-u)) as half
+  z0=_zpl(63-(b<<1)); z1=_zpl(62-(b<<1)); z2=_zpl(31-b); s=b<<4
+  for j..4:
+   p=s+j; x0=a[p] as word; x1=a[p+4] as word; x2=a[p+8] as word; x3=a[p+12] as word
+   y0=x0+x1; y1=_plant(x1+_Q2-x0,z0)
+   y2=x2+x3; y3=_plant(x3+_Q2-x2,z1)
+   a[p]=(y0+y2) as half; a[p+8]=_plant(y2+_Q4-y0,z2) as half
+   a[p+4]=(y1+y3) as half; a[p+12]=_plant(y3+_Q-y1,z2) as half
+ // Layers 4 + 5 (d=16, 32; single Barrett reduction, output < 2*q).
  for b..4:
-  z=_zeta(7-b); s=b<<6
-  for j..32:
-   u=a[s+j] as word; v=a[s+j+32] as word
-   a[s+j]=(u+v) as half; a[s+j+32]=_mont(z*(v+_Q2-u)) as half
- for b..2:
-  z=_zeta(3-b); s=b<<7
-  for j..64:
-   u=a[s+j] as word; v=a[s+j+64] as word
-   a[s+j]=_bar(u+v) as half; a[s+j+64]=_mont(z*(v+_Q4-u)) as half
- for j..128:
-  u=a[j] as word; v=a[j+128] as word
-  t=_mont((u+v)*_FINV); a[j]=_csub_q(t)
-  t=_mont(_Z1_FINV*(v+_Q2-u)); a[j+128]=_csub_q(t)
+  z4a=_zpl(15-(b<<1)); z4b=_zpl(14-(b<<1)); z5=_zpl(7-b); s=b<<6
+  for j..16:
+   p=s+j; x0=a[p] as word; x1=a[p+16] as word; x2=a[p+32] as word; x3=a[p+48] as word
+   y0=_bar(x0+x1); y1=_plant(x1+_Q8-x0,z4a)
+   y2=_bar(x2+x3); y3=_plant(x3+_Q8-x2,z4b)
+   a[p]=(y0+y2) as half; a[p+32]=_plant(y2+_Q-y0,z5) as half
+   a[p+16]=(y1+y3) as half; a[p+48]=_plant(y3+_Q-y1,z5) as half
+ // Layers 6 + 7 (d=64, 128) with fused Plantard scaling directly into [0, q-1].
+ z6a=_zpl(3); z6b=_zpl(2)
+ for j..64:
+  x0=a[j] as word; x1=a[j+64] as word; x2=a[j+128] as word; x3=a[j+192] as word
+  y0=x0+x1; y1=_plant(x1+_Q2-x0,z6a)
+  y2=x2+x3; y3=_plant(x3+_Q2-x2,z6b)
+  a[j]=_plant(y0+y2,_FINV_PL) as half; a[j+128]=_plant(y2+_Q4-y0,_Z1_FINV_PL) as half
+  a[j+64]=_plant(y1+y3,_FINV_PL) as half; a[j+192]=_plant(y3+_Q-y1,_Z1_FINV_PL) as half
 
-// Accumulates `f * g` (NTT domain, scaled by `R^0`) into `acc` before deferred `_mont`.
+// Precomputes `g[2k+1] * (+/-zeta_k) mod q` once per secret/ephemeral poly (reused 3x-4x across matrix-vec mul).
+_mulcache(g []half,out []half):
+ if g.len<256||out.len<128: return
+ for m..64:
+  g0=_zpl(64+m); i0=m<<2; k=m<<1
+  out[k]=_plant(g[i0+1] as word,g0) as half
+  out[k+1]=_plant(g[i0+3] as word,1-g0) as half
+
+// Accumulates `f * g` (NTT domain) into `acc` using precomputed `gc = _mulcache(g)` (4 pure muls/pair, 0 reductions).
+_basemul_cached(f []half,g []half,gc []half,acc []word):
+ if f.len<256||g.len<256||gc.len<128||acc.len<256: return
+ for k..128:
+  i=k<<1; a0=f[i] as word; a1=f[i+1] as word; b0=g[i] as word; b1=g[i+1] as word; bg=gc[k] as word
+  acc[i]+=a0*b0+a1*bg; acc[i+1]+=a0*b1+a1*b0
+
+// Accumulates `f * g` (NTT domain) into `acc` without cache (used once per poly in decrypt).
 _basemul_acc(f []half,g []half,acc []word):
  if f.len<256||g.len<256||acc.len<256: return
  for m..64:
-  g0=_zeta(64+m); g1=_Q-g0; i0=m<<2; i1=i0+2
+  g0=_zpl(64+m); g1=1-g0; i0=m<<2; i1=i0+2
   a0=f[i0] as word; a1=f[i0+1] as word; b0=g[i0] as word; b1=g[i0+1] as word
-  p=_mont(a1*b1); acc[i0]+=a0*b0+p*g0
-  acc[i0+1]+=a0*b1+a1*b0
+  acc[i0]+=a0*b0+a1*_plant(b1,g0); acc[i0+1]+=a0*b1+a1*b0
   c0=f[i1] as word; c1=f[i1+1] as word; d0=g[i1] as word; d1=g[i1+1] as word
-  p=_mont(c1*d1); acc[i1]+=c0*d0+p*g1
-  acc[i1+1]+=c0*d1+c1*d0
+  acc[i1]+=c0*d0+c1*_plant(d1,g1); acc[i1+1]+=c0*d1+c1*d0
 
-// Reduces deferred 3-poly accumulator `acc` into `out` (`< 2*q`, carrying `R^-1` factor).
+// Reduces deferred 3-poly accumulator `acc` into canonical `[0, q-1]` carrying `-2^-32` factor for `_inv_ntt`.
 _basemul_done(acc []word,out []half):
  if acc.len<256||out.len<256: return
- for i..256: out[i]=_mont(acc[i]) as half
+ for i..256: out[i]=_plant(acc[i],_QINV32) as half
 
 // FIPS 203 Algorithm 7: SampleNTT(rho || b0 || b1), direct 64-bit lane unpack from SHAKE128.
 _sample_ntt(rho []byte,b0,b1 byte,out []half):
@@ -272,19 +290,19 @@ _kpke_keygen(d []byte,ek_pke []byte,dk_pke []byte):
  dk_in[32]=3
  g=sha3.sha3_512(dk_in[..])
  rho=g[..32]; sigma=g[32..64]
- s0 half[256]; s1 half[256]; s2 half[256]
- _sample_cbd2(sigma,0,s0[..]); _ntt(s0[..]); _encode12(s0[..],dk_pke[..384])
- _sample_cbd2(sigma,1,s1[..]); _ntt(s1[..]); _encode12(s1[..],dk_pke[384..768])
- _sample_cbd2(sigma,2,s2[..]); _ntt(s2[..]); _encode12(s2[..],dk_pke[768..1152])
+ s0 half[256]; s1 half[256]; s2 half[256]; sc0 half[128]; sc1 half[128]; sc2 half[128]
+ _sample_cbd2(sigma,0,s0[..]); _ntt(s0[..]); _mulcache(s0[..],sc0[..]); _encode12(s0[..],dk_pke[..384])
+ _sample_cbd2(sigma,1,s1[..]); _ntt(s1[..]); _mulcache(s1[..],sc1[..]); _encode12(s1[..],dk_pke[384..768])
+ _sample_cbd2(sigma,2,s2[..]); _ntt(s2[..]); _mulcache(s2[..],sc2[..]); _encode12(s2[..],dk_pke[768..1152])
  a half[272]; e half[256]; acc word[256]
  for i..3:
   for k..256: acc[k]=0
   ib=i as byte
-  _sample_ntt(rho,0,ib,a[..]); _basemul_acc(a[..],s0[..],acc[..])
-  _sample_ntt(rho,1,ib,a[..]); _basemul_acc(a[..],s1[..],acc[..])
-  _sample_ntt(rho,2,ib,a[..]); _basemul_acc(a[..],s2[..],acc[..])
+  _sample_ntt(rho,0,ib,a[..]); _basemul_cached(a[..],s0[..],sc0[..],acc[..])
+  _sample_ntt(rho,1,ib,a[..]); _basemul_cached(a[..],s1[..],sc1[..],acc[..])
+  _sample_ntt(rho,2,ib,a[..]); _basemul_cached(a[..],s2[..],sc2[..],acc[..])
   _sample_cbd2(sigma,(3+i) as byte,e[..]); _ntt(e[..])
-  for k..256 { t=_mont(acc[k]); t=_mont(t*_TOMONT); a[k]=_bar(t+(e[k] as word)) as half }
+  for k..256: a[k]=_bar32(acc[k]+(e[k] as word)) as half
   _encode12(a[..],ek_pke[i*384..(i+1)*384])
  for i..32: ek_pke[1152+i]=rho[i]
 
@@ -292,25 +310,25 @@ _kpke_keygen(d []byte,ek_pke []byte,dk_pke []byte):
 _kpke_encrypt(ek_pke []byte,m []byte,r []byte,ct []byte):
  if ek_pke.len<EK_BYTES||m.len<32||r.len<32||ct.len<CT_BYTES: return
  rho=ek_pke[1152..1184]
- y0 half[256]; y1 half[256]; y2 half[256]
- _sample_cbd2(r,0,y0[..]); _ntt(y0[..])
- _sample_cbd2(r,1,y1[..]); _ntt(y1[..])
- _sample_cbd2(r,2,y2[..]); _ntt(y2[..])
+ y0 half[256]; y1 half[256]; y2 half[256]; yc0 half[128]; yc1 half[128]; yc2 half[128]
+ _sample_cbd2(r,0,y0[..]); _ntt(y0[..]); _mulcache(y0[..],yc0[..])
+ _sample_cbd2(r,1,y1[..]); _ntt(y1[..]); _mulcache(y1[..],yc1[..])
+ _sample_cbd2(r,2,y2[..]); _ntt(y2[..]); _mulcache(y2[..],yc2[..])
  p0 half[272]; p1 half[256]; acc word[256]
  for i..3:
   for k..256: acc[k]=0
   ib=i as byte
-  _sample_ntt(rho,ib,0,p0[..]); _basemul_acc(p0[..],y0[..],acc[..])
-  _sample_ntt(rho,ib,1,p0[..]); _basemul_acc(p0[..],y1[..],acc[..])
-  _sample_ntt(rho,ib,2,p0[..]); _basemul_acc(p0[..],y2[..],acc[..])
+  _sample_ntt(rho,ib,0,p0[..]); _basemul_cached(p0[..],y0[..],yc0[..],acc[..])
+  _sample_ntt(rho,ib,1,p0[..]); _basemul_cached(p0[..],y1[..],yc1[..],acc[..])
+  _sample_ntt(rho,ib,2,p0[..]); _basemul_cached(p0[..],y2[..],yc2[..],acc[..])
   _basemul_done(acc[..],p0[..]); _inv_ntt(p0[..])
   _sample_cbd2(r,(3+i) as byte,p1[..])
   for k..256: p0[k]=_csub_q((p0[k] as word)+(p1[k] as word))
   _encode_c10(p0[..],ct[i*320..(i+1)*320])
  for k..256: acc[k]=0
- _decode12(ek_pke[..384],p0[..]); _basemul_acc(p0[..],y0[..],acc[..])
- _decode12(ek_pke[384..768],p0[..]); _basemul_acc(p0[..],y1[..],acc[..])
- _decode12(ek_pke[768..1152],p0[..]); _basemul_acc(p0[..],y2[..],acc[..])
+ _decode12(ek_pke[..384],p0[..]); _basemul_cached(p0[..],y0[..],yc0[..],acc[..])
+ _decode12(ek_pke[384..768],p0[..]); _basemul_cached(p0[..],y1[..],yc1[..],acc[..])
+ _decode12(ek_pke[768..1152],p0[..]); _basemul_cached(p0[..],y2[..],yc2[..],acc[..])
  _basemul_done(acc[..],p0[..]); _inv_ntt(p0[..])
  _sample_cbd2(r,6,p1[..])
  mu half[256]; _decode_d1(m,mu[..])

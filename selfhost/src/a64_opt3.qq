@@ -107,7 +107,7 @@ try_br_bit_eq(g *AGen, lhs, rhs, op uint, on_true bool) a64_opt.BrFix uses alloc
  try_br_tst(g, lhs, if op == BO_EQ: BO_NE else: BO_EQ, on_true)
 
 /// Fast raw-pointer `p[lo..hi]` AND zero-spill stack-local `s[..hi]`/`s[lo..]`/`s[lo..hi]` slicing.
-try_fast_slice(g *AGen, ex Expr, ty, d, dst uint) bool uses alloc mem:
+try_fast_slice(g *AGen, eid uint, ex Expr, ty, d, dst uint) bool uses alloc mem:
  sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
  esz = sm.ty_size(sm.elem_ty(ty))
  if esz != 1 && esz != 2 && esz != 4 && esz != 8: return false
@@ -124,7 +124,7 @@ try_fast_slice(g *AGen, ex Expr, ty, d, dst uint) bool uses alloc mem:
      if er == 0 { a64_expr.emit_coerce(g, ex.c, tys.T_U64, 0); er = 0 }
      if esp_b: g.esp--
      g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }; g.a.ldp_off(14, 15, FP, so as int)
-     if !g.unchecked:
+     if !g.unchecked && !is_elid(g, eid):
       if br != 31 && er != 31 { g.a.cmp(br, er); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0) }
       if er != 31 { g.a.cmp(er, 15); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0) }
       elif br != 31 { g.a.cmp(br, 15); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0) }
@@ -381,24 +381,17 @@ rec_hc(g *AGen, v uint):
  if v <= 0xffff || v >= 0xffffffffffff0000: return
  cost = imm_cost(v)
  if cost == 1 && v <= 0xffffffff: return
- for i..g.hc_n { if g.hc_v[i] == v: return }
- if g.hc_n < 4 { g.hc_v[g.hc_n] = v; g.hc_r[g.hc_n] = 0; g.hc_n++; return }
+ for i..g.hc_n { if g.hc_v[i] == v { g.hc_r[i]++; return } }
+ if g.hc_n < 4 { g.hc_v[g.hc_n] = v; g.hc_r[g.hc_n] = 1; g.hc_n++; return }
  wi = 0; wc = imm_cost(g.hc_v[0])
  for i in 1..4 { c = imm_cost(g.hc_v[i]); if c < wc { wc = c; wi = i } }
- if cost > wc { g.hc_v[wi] = v; g.hc_r[wi] = 0 }
+ if cost > wc { g.hc_v[wi] = v; g.hc_r[wi] = 1 }
 
 _mark_reg(g *AGen, r uint):
  if r == 2: g.leaf_mask |= 2048
  elif r >= 3 && r <= 8: g.leaf_mask |= (1 << (r - 3))
  elif r >= 11 && r <= 13 { g.leaf_mask |= (1 << (r - 4)); if r - 9 < g.esp_lim: g.esp_lim = r - 9 }
  elif r >= 19 && r <= 28 && r - 18 > g.n_saved: g.n_saved = r - 18
-
-_crosses(cpts *Vec<uint>, bs, be uint) bool:
- n = cpts.len
- if n == 0 || be < cpts[0] || bs > cpts[n - 1]: return false
- lo = 0; hi = n
- while lo < hi { m = (lo + hi) >> 1; if cpts[m] < bs: lo = m + 1 else: hi = m }
- lo < n && cpts[lo] <= be
 
 /// Greedy disjoint-interval register coloring for locals, `self`, and leaf `sret`,
 /// using `X3..X8, X2` (+ `X13..X11`) for pure leaves and non-call-crossing intervals, else `X19..X28`.
@@ -431,17 +424,18 @@ color_fn(g *AGen, self_s, self_e, self_wt uint, has_self, self_nopin, has_sret, 
     js = if j < n: ss_p[j] else: self_s
     je = if j < n: se_p[j] else: self_e
     if !(je < bs || be < js) { jr = if j < n: lr_p[j] else: g.self_reg; used_r |= 1 << jr }
-  no_call = is_lf || (!has_cl && !_crosses(&g.sc_cpts, bs, be))
-  got = 255
+  no_call = is_lf || (!has_cl && !reg_alloc.crosses(&g.sc_cpts, bs, be))
+  got = 0
   if no_call:
    if best < par_n && !is_sp_param(g, best) && !is_ptr_param(g, best) { psl = pbase + best; if psl >= 2 && psl <= 7 && (used_r & (1 << psl)) == 0: got = psl }
-   if got == 255 { for k..6 { r = 8 - k; if (used_r & (1 << r)) == 0 { got = r; break } } }
-   if got == 255 && (used_r & 4) == 0: got = 2
-   if got == 255 && !keep_esp5 { for k..3 { r = 13 - k; if (used_r & (1 << r)) == 0 { got = r; break } } }
-  if got == 255:
+   if got == 0 { for k..6 { r = 8 - k; if (used_r & (1 << r)) == 0 { got = r; break } } }
+   if got == 0 && (used_r & 4) == 0: got = 2
+   if got == 0 && !keep_esp5 { for k..3 { r = 13 - k; if (used_r & (1 << r)) == 0 { got = r; break } } }
+  if got == 0:
    for k..10 { r = 19 + k; if (used_r & (1 << r)) == 0 { got = r; break } }
+  if got == 0: continue
   if best < n: g.loc_reg[best] = got else: g.self_reg = got
-  if got != 255 { g.scr.push(best); _mark_reg(g, got) }
+  g.scr.push(best); _mark_reg(g, got)
  if has_sret:
   if is_lf:
    used_all = 0
@@ -452,10 +446,8 @@ color_fn(g *AGen, self_s, self_e, self_wt uint, has_self, self_nopin, has_sret, 
    if got == 0 && !keep_esp5:
     for k..3 { r = 13 - k; if (used_all & (1 << r)) == 0 { got = r; break } }
    if got != 0 { g.sret_reg = got; _mark_reg(g, got) }
-  elif (g.n_saved & 1) == 1 && g.n_saved < 10 { g.sret_reg = 19 + g.n_saved; g.n_saved++ }
+  elif g.n_saved < 10 { nh = 0; for hi..g.hc_n { if g.hc_r[hi] >= 2 && imm_cost(g.hc_v[hi]) >= 2: nh++ }; if g.n_saved + nh < 10 && ((g.n_saved & 1) == 1 || (!has_cl && g.n_saved <= 6)) { g.sret_reg = 19 + g.n_saved; g.n_saved++ } }
  g.scr.len = cb
- for i..n { if g.loc_reg[i] == 255: g.loc_reg[i] = 0 }
- if g.self_reg == 255: g.self_reg = 0
 
 _alloc_const_reg(g *AGen, cost uint) uint:
  is_lf = (g.leaf_mask & 64) != 0
@@ -481,7 +473,7 @@ assign_hoisted(g *AGen):
    if (done & (1 << i)) == 0 { c = imm_cost(g.hc_v[i]); if c > bc { bc = c; bi = i } }
   if bi == NO: break
   done |= (1 << bi)
-  cr = _alloc_const_reg(g, bc); g.hc_r[bi] = cr
+  cr = _alloc_const_reg(g, if g.hc_r[bi] >= 2 && bc >= 2: 4 else: bc); g.hc_r[bi] = cr
  if g.need_hwc && !g.is_raw: g.hwc_reg = _alloc_const_reg(g, 4)
 
 peep_kill_alu(ad *uint, am, r uint) uint:

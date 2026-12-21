@@ -3,7 +3,7 @@
 /// 2) Collision-free incoming parameter unpacking (SysV AMD64 & Win64, frameless & framed)
 /// 3) Inline short `str == lit` / `str != lit` (`lit.len <= 8`, zero runtime call)
 /// 4) Direct aggregate local-to-local assignment (eliminating redundant temp + double copy)
-/// 5) Inline 1-byte `str.split_once(s, "c")` SWAR unpack (`??` and `else` forms)
+/// 5) Inline 1-byte `str.split_once(s, "c")` SSE2 unpack (`??` and `else` forms)
 
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
 
@@ -281,64 +281,33 @@ try_agg_local_assign(g *XGen, st Stmt, tt uint) bool uses alloc mem:
   x64_expr.emit_val(g, st.c, doff); return true
  false
 
-// --- 4. Inline 1-byte `str.split_once(s, "c")` SWAR unpack ---
-is_split_once_1(sm *Sema, eid uint) (uint, uint):
- ex = sm.ctx.exprs[eid]; if ex.kind != EK_CALL || ex.ival != 2 || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0: return (NO, 0)
- ci = sm.einfo[ex.a]; if ci.rk != RK_FN: return (NO, 0)
- f = sm.fns[ci.r1]
- if f.recv != NO || f.par_n != 2 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.module >= sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return (NO, 0)
- mn = sm.ctx.mods[f.module].name; if (mn != "str" && mn != "std_str" && mn != "std/str") || f.name != "split_once": return (NO, 0)
- ei = sm.einfo[eid]
- a0 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 1: sm.tids[ei.ord_s] else: 0)].val
- a1 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 2: sm.tids[ei.ord_s + 1] else: 1)].val
- se = sm.ctx.exprs[a1]; if se.kind != EK_STR || se.s.len != 1 || sm.tys[sm.einfo[a0].ty].kind == K_ARRAY || drop_plan.has_temp(sm, a0): return (NO, 0)
- (a0, se.s[0] as uint)
+// Inline one-byte split with an early exit or a simple fallback pair.
+_store_str_loc(g *XGen, lid, rp, rl uint) uses alloc:
+ off=g.loc_off[lid]; st64_fp(g,rp,off); st64_fp(g,rl,off-8)
 
-// Scans (R10=ptr, R11=len) for byte `ch` using 8B baseline SWAR + bsf + byte tail.
-// On hit: RAX = idx, R10 = ptr, R11 = len. On miss: jumps via (jm1, jm2) with R10 = ptr, R11 = len intact.
-_emit_find_byte_swar(g *XGen, ch uint) (uint, uint) uses alloc: x64_vec.emit_find_byte_sse2(g, ch, NO)
-
-_store_str_loc(g *XGen, lid, rp, rl uint) uses alloc { off = g.loc_off[lid]; st64_fp(g, rp, off); st64_fp(g, rl, off - 8) }
-
-try_fast_unpack(g *XGen, sid uint, st Stmt, si StmtInfo) bool uses alloc mem:
- if si.extra != 2 || si.var_id == NO || si.var_ty == NO || g.sm.tys[si.var_ty].kind != K_STRUCT: return false
- if drop_plan.unp_drops_of(g.sm, sid).1 != 0 || drop_plan.stmt_acts(g.sm, sid).1 != 0: return false
- sm = g.sm; sti = sm.structs[sm.tys[si.var_ty].a]
- if sm.sfields[sti.f_s].ty != T_STR || sm.sfields[sti.f_s + 1].ty != T_STR || sm.sfields[sti.f_s].off != 0 || sm.sfields[sti.f_s + 1].off != 16: return false
- ul0 = sm.tids[si.var_id]; ul1 = sm.tids[si.var_id + 1]
- is_d0 = (si.var2_id & 1) != 0; is_d1 = (si.var2_id & 2) != 0
- if (ul0 != NO && !is_d0 && drop_plan.rep_act(sm, sid, 0).lid != NO) || (ul1 != NO && !is_d1 && drop_plan.rep_act(sm, sid, 1).lid != NO): return false
- rx = sm.ctx.exprs[st.c]
- if rx.kind == EK_IF:
-  d = sm.ctx.ifs[rx.a]
-  if !d.has_bind || d.el_n != 0 || d.th_n != 1 || d.eb_n == 0: return false
-  ts0 = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; if ts0.kind != SK_EXPR || sm.ctx.exprs[ts0.a].kind != EK_IDENT || sm.einfo[ts0.a].rk != RK_LOCAL || sm.einfo[ts0.a].r1 != sm.if_var[rx.a]: return false
-  elst = sm.ctx.stmts[sm.ctx.ids[d.eb_s + d.eb_n - 1]]; if !(elst.kind in SK_CONT,SK_BREAK,SK_RETURN,SK_FAIL): return false
-  src_e, ch = is_split_once_1(sm, d.cond); if src_e == NO: return false
-  load_str_pair(g, src_e, R10, R11); jm1, jm2 = _emit_find_byte_swar(g, ch)
-  if ul0 != NO: _store_str_loc(g, ul0, R10, RAX)
-  if ul1 != NO { g.a.lea_idx(RCX, R10, RAX, 0, 1); g.a.sub(R11, RAX); g.a.sub_i(R11, 1); _store_str_loc(g, ul1, RCX, R11) }
-  if d.eb_n == 1 && elst.kind == SK_CONT && g.loops.len > 0 && g.clean.len == g.loops[g.loops.len - 1].cont_base { g.cnts.push(jm1); g.cnts.push(jm2); return true }
-  j_ok = g.a.jmp_rel32(); g.a.patch_here(jm1); g.a.patch_here(jm2)
-  x64_stmt.emit_block(g, d.eb_s, d.eb_n); g.a.patch_here(j_ok); return true
- if rx.kind == EK_COALESCE:
-  src_e, ch = is_split_once_1(sm, rx.a); if src_e == NO: return false
-  load_str_pair(g, src_e, R10, R11); jm1, jm2 = _emit_find_byte_swar(g, ch)
-  if ul0 != NO: _store_str_loc(g, ul0, R10, RAX)
-  if ul1 != NO { g.a.lea_idx(RCX, R10, RAX, 0, 1); g.a.sub(R11, RAX); g.a.sub_i(R11, 1); _store_str_loc(g, ul1, RCX, R11) }
-  j_ok = g.a.jmp_rel32(); g.a.patch_here(jm1); g.a.patch_here(jm2)
-  bx = sm.ctx.exprs[rx.b]; bi = sm.einfo[rx.b]
-  if bx.kind == EK_STRUCT && bx.c == 2 && (ul0 == NO || is_d0) && (ul1 == NO || is_d1):
-   v0 = NO; v1 = NO
-   for fi..2 { oi = sm.tids[bi.ord_s + fi]; if oi == 0 { v0 = sm.ctx.lfields[bx.b + fi].val } elif oi == 1 { v1 = sm.ctx.lfields[bx.b + fi].val } }
-   s0_ok = v0 == NO || v0 == src_e || sm.ctx.exprs[v0].kind == EK_STR || (sm.ctx.exprs[v0].kind == EK_IDENT && sm.ctx.exprs[src_e].kind == EK_IDENT && sm.einfo[v0].rk == RK_LOCAL && sm.einfo[src_e].rk == RK_LOCAL && sm.einfo[v0].r1 == sm.einfo[src_e].r1)
-   s1_ok = v1 == NO || sm.ctx.exprs[v1].kind == EK_STR
-   if v0 != NO && v1 != NO && s0_ok && s1_ok:
-    if ul0 != NO && v0 != NO { if sm.ctx.exprs[v0].kind == EK_STR { x64_expr.emit_coerce(g, v0, T_STR, g.loc_off[ul0]) } else { _store_str_loc(g, ul0, R10, R11) } }
-    if ul1 != NO && v1 != NO: x64_expr.emit_coerce(g, v1, T_STR, g.loc_off[ul1])
-    g.a.patch_here(j_ok); return true
-  ts = alloc_tmp_ty(g, si.var_ty); x64_expr.emit_coerce(g, rx.b, si.var_ty, ts)
-  if ul0 != NO: emit_copy_fp(g, g.loc_off[ul0], ts, 16)
-  if ul1 != NO: emit_copy_fp(g, g.loc_off[ul1], ts - 16, 16)
-  g.a.patch_here(j_ok); return true
- false
+pkg try_fast_unpack(g *XGen,sid uint) bool uses alloc mem:
+ sm=g.sm
+ p=bk_util.split_plan(sm,sid) else return false
+ load_str_pair(g,p.src,R10,R11)
+ jm1,jm2=x64_vec.emit_find_byte_sse2(g,p.ch,NO)
+ if p.left!=NO: _store_str_loc(g,p.left,R10,RAX)
+ if p.right!=NO:
+  g.a.lea_idx(RCX,R10,RAX,0,1)
+  g.a.sub(R11,RAX); g.a.sub_i(R11,1)
+  _store_str_loc(g,p.right,RCX,R11)
+ rx=sm.ctx.exprs[sm.ctx.stmts[sid].c]
+ if rx.kind==EK_IF:
+  d=sm.ctx.ifs[rx.a]
+  if d.eb_n==1 && sm.ctx.stmts[sm.ctx.ids[d.eb_s]].kind==SK_CONT && g.loops.len>0 && g.clean.len==g.loops[g.loops.len-1].cont_base:
+   g.cnts.push(jm1); g.cnts.push(jm2); return true
+ done=g.a.jmp_rel32(); g.a.patch_here(jm1); g.a.patch_here(jm2)
+ if rx.kind==EK_IF:
+  d=sm.ctx.ifs[rx.a]
+  x64_stmt.emit_block(g,d.eb_s,d.eb_n)
+ else:
+  if p.left!=NO:
+   if sm.ctx.exprs[p.first].kind==EK_STR: x64_expr.emit_coerce(g,p.first,T_STR,g.loc_off[p.left])
+   else: _store_str_loc(g,p.left,R10,R11)
+  if p.right!=NO: x64_expr.emit_coerce(g,p.last,T_STR,g.loc_off[p.right])
+ g.a.patch_here(done)
+ true

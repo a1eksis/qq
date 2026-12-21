@@ -64,7 +64,7 @@ impl Checker<'_> {
     pub(super) fn push_struct_shell(&mut self, mi: usize, name: String, packed: bool, origin: Option<MonoKey>, span: Span) -> StructId {
         let id = StructId(self.types.structs.len() as u32);
         self.types.structs.push(StructInfo {
-            module: mi, name: name.clone(), generic_origin: origin, packed,
+            module: mi, name: name.clone(), generic_origin: origin, packed, owned_invoke: None,
             fields: Vec::new(), layout: Layout { size: 0, align: 1 },
         });
         self.struct_map[mi].insert(name, id);
@@ -479,7 +479,8 @@ impl Checker<'_> {
                 base: self.clone_expr(a, base, mi, s),
                 type_args: type_args.iter().map(|t| self.subst_te(t, mi, s)).collect(),
             },
-            Expr::Lambda { params, body } => Expr::Lambda {
+            Expr::Lambda { params, body, move_captures } => Expr::Lambda {
+                move_captures,
                 params: params.into_iter().map(|p| LambdaParam { name: p.name, ty: p.ty.map(|t| self.subst_te(&t, mi, s)), span: p.span }).collect(),
                 body: self.clone_stmts(a, &body, mi, s),
             },

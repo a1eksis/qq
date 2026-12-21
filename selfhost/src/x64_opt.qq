@@ -52,12 +52,13 @@ _emit_udiv_const(g *XGen, lhs, d, cty uint, is_rem bool) bool:
  if d == 1 { if !is_rem || !is_trap_free(g.sm, lhs) { x64_expr.emit_val(g, lhs, 0) }; if is_rem: g.a.mov_ri64(RAX, 0) else: norm_reg(g, RAX, cty); return true }
  if (d & (d - 1)) == 0 { lr = _lhs_reg(g, lhs); if is_rem: _emit_and_const(g, lr, d - 1) else { g.a.mov_rr(RAX, lr); g.a.shr_i(RAX, ctz64(d)) }; norm_reg(g, RAX, cty); return true }
  if g.sm.tys[cty].a != 64: return false
- m = magic.magic_u64(d); if !m.ok: return false
+ m = magic.reciprocal(d); if !m.ok: return false
  lr = pinned_read(g, lhs); n_reg = lr
  if lr == 0 { x64_expr.emit_val(g, lhs, 0); if is_rem || m.add { g.a.mov_rr(RCX, RAX); n_reg = RCX } else: n_reg = RAX } else: g.a.mov_rr(RAX, lr)
- hr = x64_opt2.find_hc(g, m.magic); if hr != 0: g.a.mul(hr) else { g.a.mov_ri64(R11, m.magic); g.a.mul(R11) }
+ if m.pre: g.a.shr_i(RAX, 1)
+ hr = x64_opt2.find_hc(g, m.factor); if hr != 0: g.a.mul(hr) else { g.a.mov_ri64(R11, m.factor); g.a.mul(R11) }
  if m.add { g.a.mov_rr(R10, n_reg); g.a.sub(R10, RDX); g.a.shr_i(R10, 1); g.a.add(RDX, R10) }
- if m.shift > 0: g.a.shr_i(RDX, m.shift)
+ g.a.shr_i(RDX, m.shift)
  if is_rem { _emit_mul_q(g, R10, RDX, d); g.a.mov_rr(RAX, n_reg); g.a.sub(RAX, R10) } else: g.a.mov_rr(RAX, RDX)
  true
 
@@ -73,12 +74,12 @@ _emit_sdiv_const(g *XGen, lhs, du, cty uint, is_rem bool) bool:
   g.a.cqo(); g.a.shr_i(RDX, 64 - k); g.a.add(RAX, RDX); g.a.sar_i(RAX, k)
   if is_rem { g.a.shl_i(RAX, k); g.a.mov_rr(R10, RAX); g.a.mov_rr(RAX, n_reg); g.a.sub(RAX, R10) } elif neg_d: g.a.neg(RAX)
   return true
- m = magic.magic_i64(ad as int); if !m.ok: return false
+ m = magic.reciprocal(ad,true); if !m.ok: return false
  lr = pinned_read(g, lhs); n_reg = lr
- if lr == 0 { x64_expr.emit_val(g, lhs, 0); if is_rem || m.magic < 0 { g.a.mov_rr(RCX, RAX); n_reg = RCX } else: n_reg = RAX } else: g.a.mov_rr(RAX, lr)
- hr = x64_opt2.find_hc(g, m.magic as uint); if hr != 0: g.a.imul1(hr) else { g.a.mov_ri64(R11, m.magic as uint); g.a.imul1(R11) }
- if m.magic < 0: g.a.add(RDX, n_reg)
- if m.shift > 0: g.a.sar_i(RDX, m.shift)
+ if lr == 0 { x64_expr.emit_val(g, lhs, 0); if is_rem || m.add { g.a.mov_rr(RCX, RAX); n_reg = RCX } else: n_reg = RAX } else: g.a.mov_rr(RAX, lr)
+ hr = x64_opt2.find_hc(g, m.factor); if hr != 0: g.a.imul1(hr) else { g.a.mov_ri64(R11, m.factor); g.a.imul1(R11) }
+ if m.add: g.a.add(RDX, n_reg)
+ g.a.sar_i(RDX, m.shift)
  g.a.mov_rr(R10, RDX); g.a.shr_i(R10, 63); g.a.add(RDX, R10)
  if is_rem { _emit_mul_q(g, R10, RDX, ad); g.a.mov_rr(RAX, n_reg); g.a.sub(RAX, R10) } elif neg_d { g.a.mov_rr(RAX, RDX); g.a.neg(RAX) } else: g.a.mov_rr(RAX, RDX)
  true

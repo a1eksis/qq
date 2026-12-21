@@ -2,18 +2,29 @@
 
 import ast.*; import tys.*
 
-// Only repair a lone void call in a statement if. A leading with(x) would become a scope.
+// Void calls separated by statement boundaries cannot be record fields.
 if_block_error(sm *Sema,id uint,ex Expr) bool uses alloc mem io:
  ctx=sm.ctx
- if ex.c!=1: return false
- field=ctx.lfields[ex.b]; call=ctx.exprs[field.val]
- if field.has_name || call.kind!=EK_CALL || sm.einfo[field.val].ty!=T_VOID: return false
- callee=ctx.exprs[call.a]
- if callee.kind!=EK_IDENT || callee.s=="with" || callee.file!=ex.file: return false
- start=name_start(ctx,callee) else return false
- raw=ctx.files[ex.file].src; end=call.end as uint
- if end==0 || end>raw.len || !str.starts_with(str.trim_left(raw[end..]),"}"): return false
- head=str.trim_right(raw[..start])
+ if ex.c==0 || ex.file>=ctx.files.len: return false
+ raw=ctx.files[ex.file].src; first=0; end=0
+ for i..ex.c:
+  field=ctx.lfields[ex.b+i]; call=ctx.exprs[field.val]
+  if field.has_name || call.kind!=EK_CALL || sm.einfo[field.val].ty!=T_VOID: return false
+  callee=ctx.exprs[call.a]
+  while callee.kind==EK_FIELD: callee=ctx.exprs[callee.a]
+  // A leading with(x) would become a scope after removing the colon.
+  if callee.kind!=EK_IDENT || callee.s=="with" || callee.file!=ex.file: return false
+  start=name_start(ctx,callee) else return false
+  if start<end || call.end as uint<=start || call.end as uint>raw.len: return false
+  if i==0: first=start
+  else:
+   gap=raw[end..start]; sep=str.trim(gap)
+   if sep!=";" && !(sep.len==0 && str.contains(gap,"\n")): return false
+  end=call.end as uint
+ tail=str.trim_left(raw[end..])
+ if str.starts_with(tail,";"): tail=str.trim_left(tail[1..])
+ if !str.starts_with(tail,"}"): return false
+ head=str.trim_right(raw[..first])
  if head.len==0 || head[head.len-1]!='{': return false
  open=head.len-1; j=open
  while j>0 && head[j-1] in ' ','\t': j--
@@ -144,7 +155,7 @@ const_mismatch(sm *Sema, name str, cv consts.CVal, cty, fi, ln, col uint, bad_ra
  false
 
 member(fc *chk.FnCtx,ex Expr,bt uint,call bool) uses io mem alloc:
- c=Choice{want=ex.s}; sm=fc.sm; sid=sm.struct_of(bt)
+ c=Choice{want=ex.s}; sm=fc.sm; sid=sm.source_record(bt)
  if sid!=NO: c=_fields(c,fc,sid,call)
  elif !call&&(sm.is_slice_like(bt)||sm.tys[bt].kind==K_ARRAY):
   c=_add(c,"len"); c=_add(c,"ptr")

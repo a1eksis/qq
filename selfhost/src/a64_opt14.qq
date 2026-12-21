@@ -1,0 +1,274 @@
+/// Phase-10B AArch64 post-emit optimizations:
+/// - `peep_rev_cmp_sink14`: sinks `rev+rev+cmp` past BOTH `b.eq` and single-pred `b.ne` (+ `ldr` retargeting)
+/// - `peep_sink_cold_call`: moves short inline cold `bl` blocks (e.g. `Vec.push` `_grow`, `Buf.reserve`) out-of-line
+/// - `is_pure_ep_bb` / `emit_ex_ep14`: shared-epilogue exit-block support for `peep_cold_call_sw`
+/// - `peep_multi_guard_sw`: multi-branch entry-guard shrink-wrapping with safe scratch-reg renaming
+import a64_asm.*; import a64_gen.*; import a64_opt9.*; import a64_opt12
+
+_is_non_fp_store14(w uint) bool:
+ g5 = (w >> 25) & 15; if (g5 & 5) != 4: return false
+ if (w & 0x04000000) == 0: return if (w & 0x3f000000) == 0x39000000 || (w & 0x3f200c00) == 0x38200800 || (w & 0x3f200000) == 0x38000000: (w & 0x00c00000) == 0 elif (w & 0x3e000000) == 0x28000000: (w & 0x00400000) == 0 else: true
+ if (w & 0x3f000000) == 0x3d000000 || (w & 0x3f200c00) == 0x3c200800 || (w & 0x3f200000) == 0x3c000000 || (w & 0x3e000000) == 0x2c000000: (w & 0x00400000) == 0 else: true
+
+// --- 1. Post-emit `rev + rev + cmp + b.eq / b.ne` sinking ---
+/// Sinks `rev rA, sA; ...; rev rB, sB; cmp rA, rB; b.eq/b.ne tgt` onto the mismatch path,
+/// retargeting immediately preceding 64-bit `ldr sA`/`ldr sB` loads into `rA`/`rB` when dead.
+peep_rev_cmp_sink14(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, tp *uint, sw, body, sf, st_tr uint, has_jtab, ret_x1 bool) bool uses alloc mem:
+ tot = words.len - sw
+ if has_jtab || tot < body + 8 || tot > 1000: return false
+ wp = trust { (words.ptr as uint + sw * 4) as *word }
+ i = body
+ trust:
+  while i + 3 < tot:
+   w1 = wp[i] as uint
+   if (w1 & 0xfffffc00) != 0xdac00c00 { i++; continue }
+   rA = w1 & 31; sA = (w1 >> 5) & 31; if rA >= 31 || sA >= 31 { i++; continue }
+   p1 = tot; eff_sA = sA
+   if rA != sA && i > body && (tp[i >> 6] & (1 << (i & 63))) == 0:
+    q = i; while q > body { q--; if wp[q] != 0: break }
+    wq = wp[q] as uint
+    if ((wq & 0xffc00000) == 0xf9400000 || (wq & 0xffe0ec00) == 0xf8606800) && (wq & 31) == sA { p1 = q; eff_sA = rA }
+   j = i + 1; i2 = 0; w2 = 0; ok = true; stp = 0; p2 = tot; sA_ov = false
+   while j < tot && stp < 5:
+    if (tp[j >> 6] & (1 << (j & 63))) != 0 { ok = false; break }
+    wj = wp[j] as uint; if wj == 0 { j++; continue }
+    if (wj & 0xfffffc00) == 0xdac00c00 { i2 = j; w2 = wj; break }
+    if wj == 0xd503201f || wj == 0xd65f03c0 || (wj & 0x1c000000) == 0x14000000 { ok = false; break }
+    ud = a64_opt12.cls9_gpr(wj); if ud == 0xffffffff || ((ud | (ud >> 32)) & (1 << rA)) != 0 || ((ud >> 32) & (1 << eff_sA)) != 0 { ok = false; break }
+    if p1 < tot && !sA_ov { if (ud & (1 << sA)) != 0 { ok = false; break }; if ((ud >> 32) & (1 << sA)) != 0 { sA_ov = true } }
+    if ((wj & 0xffc00000) == 0xf9400000 || (wj & 0xffe0ec00) == 0xf8606800) { p2 = j } else { p2 = tot }
+    stp++; j++
+   if !ok || i2 == 0 { i++; continue }
+   rB = w2 & 31; sB = (w2 >> 5) & 31; if rB >= 31 || sB >= 31 || rB == rA || rB == eff_sA || rA == sB || (p1 < tot && !sA_ov && sB == sA) { i++; continue }
+   eff_sB = sB
+   if rB != sB:
+    if p2 < tot && ((wp[p2] as uint) & 31) == sB { eff_sB = rB } else { p2 = tot }
+   else { p2 = tot }
+   if rB == eff_sA || rA == eff_sB || eff_sA == eff_sB { i++; continue }
+   i3 = i2 + 1; while i3 < tot && wp[i3] == 0 && (tp[i3 >> 6] & (1 << (i3 & 63))) == 0 { i3++ }
+   if i3 >= tot || (tp[i3 >> 6] & (1 << (i3 & 63))) != 0 { i++; continue }
+   w3 = wp[i3] as uint; if (w3 & 0xffe0fc1f) != 0xeb00001f { i++; continue }
+   rn3 = (w3 >> 5) & 31; rm3 = (w3 >> 16) & 31
+   if !((rn3 == rA && rm3 == rB) || (rn3 == rB && rm3 == rA)) { i++; continue }
+   i4 = i3 + 1; while i4 < tot && wp[i4] == 0 && (tp[i4 >> 6] & (1 << (i4 & 63))) == 0 { i4++ }
+   if i4 >= tot || (tp[i4 >> 6] & (1 << (i4 & 63))) != 0 { i++; continue }
+   w4 = wp[i4] as uint; is_eq = (w4 & 0xff00001f) == 0x54000000; is_ne = (w4 & 0xff00001f) == 0x54000001
+   if !is_eq && !is_ne { i++; continue }
+   t = (i4 as int) + (((((w4 >> 5) & 0x7ffff) << 45) as int) >> 45)
+   if t < (body as int) || (t as uint) >= tot || i4 + 1 >= tot || (tp[(i4 + 1) >> 6] & (1 << ((i4 + 1) & 63))) != 0 { i++; continue }
+   tu = t as uint; while tu < tot && wp[tu] == 0 { tu++ }
+   if tu >= tot { i++; continue }
+   eq_k = if is_eq: tu else: i4 + 1
+   while eq_k < tot && wp[eq_k] == 0 { eq_k++ }
+   if eq_k >= tot || !gpr_dead9(wp, tp, tot, eq_k, rA, ret_x1) || !gpr_dead9(wp, tp, tot, eq_k, rB, ret_x1) { i++; continue }
+   if p1 < tot && !sA_ov && !gpr_dead9(wp, tp, tot, i2 + 1, sA, ret_x1) { i++; continue }
+   if p2 < tot && !gpr_dead9(wp, tp, tot, i2 + 1, sB, ret_x1) { i++; continue }
+   weq = wp[eq_k] as uint; udeq = a64_opt12.cls9_gpr(weq)
+   if udeq == 0xffffffff || (udeq & 0x80000000) != 0 { i++; continue }
+   if is_ne:
+    if tu <= i4 + 1 { i++; continue }
+    pr = tu; while pr > body { pr--; if wp[pr] != 0: break }
+    wpr = wp[pr] as uint
+    if wpr != 0xd65f03c0 && (wpr & 0xfc000000) != 0x14000000 { i++; continue }
+    uni = true
+    for k in body..tot:
+     if k == i4 { continue }
+     wk = wp[k] as uint; if (wk & 0x1c000000) != 0x14000000 { continue }
+     bt = br_tgt9(k, wk)
+     if bt >= 0 && (bt as uint) < tot:
+      btu = bt as uint; while btu < tot && wp[btu] == 0 { btu++ }
+      if btu == tu { uni = false; break }
+    if !uni { i++; continue }
+   nw1 = if p1 < tot: (0xdac00c00 | (rA << 5) | rA) else: w1
+   nw2 = if p2 < tot: (0xdac00c00 | (rB << 5) | rB) else: w2
+   ph word[3] = [nw1 as word, nw2 as word, w3 as word]
+   ns1 = if rn3 == rA: eff_sA else: eff_sB; ns2 = if rn3 == rA: eff_sB else: eff_sA
+   if p1 < tot: wp[p1] = (((wp[p1] as uint) & ~31) | rA) as word
+   if p2 < tot: wp[p2] = (((wp[p2] as uint) & ~31) | rB) as word
+   wp[i] = 0; wp[i2] = 0; wp[i3] = (0xeb00001f | (ns2 << 16) | (ns1 << 5)) as word
+   if is_eq: splice_ph(words, fixups, trap_brs, sw, tot, sf, st_tr, i4 + 1, 0, ph.ptr, 3)
+   else: splice_ph(words, fixups, trap_brs, sw, tot, sf, st_tr, tu, 1 << 30, ph.ptr, 3)
+   return true
+ false
+
+// --- 2. Post-emit out-of-line cold `bl` sinking (e.g. `Vec.push` `_grow`, `Buf.reserve`) ---
+/// Moves short (1..8 insn) straight-line cold `bl` blocks skipped by a forward `b.cc`/`cbz`/`cbnz`
+/// out-of-line past the function epilogue so hot fallthrough takes zero branches.
+peep_sink_cold_call(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, tp *uint, nw, sw, body, orig_tot, sf, st_tr uint, has_jtab bool) bool uses alloc mem:
+ if has_jtab || orig_tot < body + 8 || orig_tot > 2048: return false
+ wp0 = trust { (words.ptr as uint + sw * 4) as *word }
+ lk = orig_tot; trust { while lk > body && wp0[lk - 1] == 0: lk-- }; if lk <= body: return false
+ lw = trust { wp0[lk - 1] as uint }; if lw != 0xd65f03c0 && (lw & 0xfc000000) != 0x14000000: return false
+ chg = false; i = body
+ while i + 2 < orig_tot:
+  wp = trust { (words.ptr as uint + sw * 4) as *word }
+  w = trust { wp[i] as uint }
+  is_bc = (w & 0xff000010) == 0x54000000 && (w & 15) < 14
+  is_cb = (w & 0x7e000000) == 0x34000000
+  if !is_bc && !is_cb { i++; continue }
+  t = br_tgt9(i, w); if t <= (i as int) + 1 || (t as uint) >= orig_tot { i++; continue }
+  tu = t as uint; k_nx = tu; trust { while k_nx < orig_tot && wp[k_nx] == 0: k_nx++ }; if k_nx >= orig_tot { i++; continue }
+  bn = 0; bl_fi = 0xffffffff; bl_rel = 0; ok = true; blk word[8]
+  trust:
+   for q in (i + 1)..tu:
+    if (tp[nw * 2 + (q >> 6)] & (1 << (q & 63))) != 0 { ok = false; break }
+    wq = wp[q] as uint; if wq == 0 { continue }
+    if bn >= 8 || wq == 0xd65f03c0 || (wq & 0xffe0001f) == 0xd4200000 || (wq & 0x1f000000) == 0x10000000 || (wq & 0x3b000000) == 0x18000000 { ok = false; break }
+    if wq == 0xd503201f:
+     fnd = 0xffffffff
+     for fi in sf..fixups.len:
+      fx = fixups.ptr[fi]
+      if fx.idx == sw + q { fnd = fi; break }
+     if fnd == 0xffffffff { ok = false; break }
+     fx = fixups.ptr[fnd]
+     if !((fx.kind == FX_FN || fx.kind == FX_RT) && !fx.tail) || bl_fi != 0xffffffff { ok = false; break }
+     bl_fi = fnd; bl_rel = bn
+    elif (wq & 0x1c000000) == 0x14000000:
+     ok = false; break
+    blk[bn] = wq as word; bn++
+   if ok && bl_fi != 0xffffffff:
+    for ti in st_tr..trap_brs.len { oi = trap_brs.ptr[ti] >> 16; if oi >= sw + i + 1 && oi < sw + tu { ok = false; break } }
+    for fi in sf..fixups.len { idx = fixups.ptr[fi].idx; if idx >= sw + i + 1 && idx < sw + tu && fi != bl_fi { ok = false; break } }
+  if !ok || bl_fi == 0xffffffff || bn == 0 || (bn == 1 && is_cb && trust { fixups.ptr[bl_fi].kind } == FX_RT) { i++; continue }
+  cold_off = words.len - sw; if cold_off - i >= 260000 { i = tu; continue }
+  for q..bn: words.push(blk[q])
+  words.push(encode_b((k_nx as int) - ((cold_off + bn) as int)))
+  wp2 = trust { (words.ptr as uint + sw * 4) as *word }
+  nd = (cold_off as int) - (i as int)
+  inv = if is_bc: ((w & 0xff00001f) ^ 1) | (((nd as uint) & 0x7ffff) << 5) else: ((w & 0xff00001f) ^ 0x01000000) | (((nd as uint) & 0x7ffff) << 5)
+  trust:
+   wp2[i] = inv as word
+   for q in (i + 1)..tu: wp2[q] = 0
+   fixups.ptr[bl_fi].idx = sw + cold_off + bl_rel
+  chg = true; i = tu
+ chg
+
+// --- 3. Shared-epilogue exit-block helpers for `peep_cold_call_sw` ---
+/// True if basic block `b` consists solely of epilogue restores (`is_epi`) and a terminating `ret`.
+is_pure_ep_bb(wp *word, mp, is_epi *uint, tot, nb, b uint) bool:
+ if b >= nb: return false
+ trust:
+  bm = mp[tot + b]; if (bm >> 32) != 0xffffffff: return false
+  bs = bm & 0xffff; be = (bm >> 16) & 0xffff; has_ret = false
+  for k in bs..be:
+   w = wp[k] as uint; if w == 0 { continue }
+   if w == 0xd65f03c0 { has_ret = true; continue }
+   if (is_epi[k >> 6] & (1 << (k & 63))) == 0 { return false }
+  has_ret
+
+/// True if CFG block 0 can reach an exit block without entering any cold block in `cb_a[0..cbn]`.
+has_hot_exit14(mp *uint, tot, nb uint, cb_a *uint, cbn uint) bool:
+ cold uint[4]; vis uint[4]; q uint[256]
+ trust:
+  for i..cbn { c = cb_a[i]; if c < nb { cold[c >> 6] |= 1 << (c & 63) } }
+  if (cold[0] & 1) != 0: return false
+  vis[0] = 1; q[0] = 0; qh = 0; qt = 1
+  while qh < qt:
+   b = q[qh]; qh++; bm = mp[tot + b]; s0 = (bm >> 32) & 0xffff; s1 = (bm >> 48) & 0xffff
+   if s0 == 0xffff && s1 == 0xffff: return true
+   if s0 < nb && ((cold[s0 >> 6] | vis[s0 >> 6]) & (1 << (s0 & 63))) == 0 { vis[s0 >> 6] |= 1 << (s0 & 63); q[qt] = s0; qt++ }
+   if s1 < nb && ((cold[s1 >> 6] | vis[s1 >> 6]) & (1 << (s1 & 63))) == 0 { vis[s1 >> 6] |= 1 << (s1 & 63); q[qt] = s1; qt++ }
+ false
+
+/// Emits standalone epilogue + `ret` at end of shared-epilogue cold exit block `cb` (before prepending prologue).
+emit_ex_ep14(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, sw, sf, st_tr, cbs, cbe, cs_n, ep_ldp uint, cs_w *uint) uses alloc mem:
+ tot = words.len - sw; wp = trust { (words.ptr as uint + sw * 4) as *word }
+ lk = cbe; trust { for k in cbs..cbe { if wp[k] != 0: lk = k } }
+ ep word[8]; en = 0
+ trust:
+  for q..cs_n { ep[en] = cs_w[q] as word; en++ }
+  ep[en] = ep_ldp as word; en++; ep[en] = 0xd65f03c0 as word; en++
+  if lk < cbe && (wp[lk] as uint) != 0xd503201f && ((wp[lk] as uint) & 0xfc000000) == 0x14000000 { wp[lk] = 0; splice_ph(words, fixups, trap_brs, sw, tot, sf, st_tr, lk, 0, ep.ptr, en) }
+  else { splice_ph(words, fixups, trap_brs, sw, tot, sf, st_tr, cbe, 0, ep.ptr, en) }
+
+// --- 4. Multi-branch entry-guard shrink-wrapping (e.g. `StrMap.set` fast-guard -> tail-call `_set_slow`) ---
+/// Hoists 2..5 leading pure arg-reg guard branches jumping to a shared early exit/tail-call block ahead of prologue,
+/// using a dead scratch GPR (`x14..x17`/`x10..x12`) if an entry `mov xCS, xArg` source reg is clobbered by the guard.
+peep_multi_guard_sw(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, sw, body, tot, sf, st_tr, pn, cs_n, cs_m, ep_ldp uint, p_w, cs_w *uint, ret_x1 bool) bool uses alloc mem:
+ wp = trust { (words.ptr as uint + sw * 4) as *word }
+ mv_cs = 0; mv_src = 0; mv_map byte[10]; mv_n = 0; for z..10: mv_map[z] = 31
+ g_w word[20]; gn = 0; br_idx uint[6]; br_n = 0; ex_s = tot; cont = tot; g_ok = true; g_rw = 0; eg_pn = pn
+ trust:
+  for k in body..tot:
+   w = wp[k] as uint; if w == 0: continue
+   if gn == 0 && eg_pn < 16 && (w & 0xffe0ffe0) == 0xaa0003e0:
+    rd = w & 31; rm = (w >> 16) & 31
+    if rd >= 19 && rd <= 28 && rm < 8 && (cs_m & (1 << rd)) != 0 && (mv_cs & (1 << rd)) == 0 { p_w[eg_pn] = w; eg_pn++; mv_cs |= 1 << rd; mv_src |= 1 << rm; mv_map[rd - 19] = rm as byte; mv_n++; continue }
+   if gn >= 20 || w == 0xd503201f || w == 0xd65f03c0 || (w & 0x1f000000) == 0x10000000 { g_ok = false; break }
+   is_bc = (w & 0xff000010) == 0x54000000; is_cb = (w & 0x7e000000) == 0x34000000; is_tb = (w & 0x7e000000) == 0x36000000
+   if is_bc || is_cb || is_tb:
+    if is_cb || is_tb { r = w & 31; if r >= 19 && (mv_cs & (1 << r)) == 0 { g_ok = false; break }; g_rw |= 1 << r }
+    t = br_tgt9(k, w); if t <= (k as int) || (t as uint) >= tot || br_n >= 6 { g_ok = false; break }
+    tu = t as uint; while tu < tot && wp[tu] == 0 { tu++ }; if tu >= tot { g_ok = false; break }
+    if ex_s == tot: ex_s = tu
+    elif tu != ex_s:
+     if br_n >= 1 && k + 1 <= ex_s:
+      nx = k + 1; while nx < tot && wp[nx] == 0 { nx++ }
+      if nx == ex_s && tu > ex_s { cont = tu; br_idx[br_n] = gn; br_n++; g_w[gn] = w as word; gn++; break }
+     g_ok = false; break
+    br_idx[br_n] = gn; br_n++; g_w[gn] = w as word; gn++; continue
+   if (w & 0x1c000000) == 0x14000000 || _is_non_fp_store14(w) { g_ok = false; break }
+   iug, idg, iuf, idf, _ = cls9(w, 0, ret_x1)
+   if iug == 0xffffffff || (idg & 0x7ff80000) != 0 || (iug & (0x7ff80000 & ~mv_cs)) != 0 || ((iuf | idf) & 0x0000ff00) != 0 || ((w & 0x1f800000) == 0x11000000 && (((w >> 5) & 31) == 31 || ((w & 0x20000000) == 0 && (w & 31) == 31))) || ((((w >> 25) & 15) & 5) == 4 && ((w >> 5) & 31) == 31) { g_ok = false; break }
+   g_rw |= iug | idg; g_w[gn] = w as word; gn++
+ if !g_ok || br_n < 2 || ex_s >= cont || cont >= tot: return false
+ // Verify early-exit block [ex_s..cont) ends with epilogue + ret/tail-call.
+ exit_k = tot; fi_ex = 0xffffffff; ext_b = false; e_w word[8]; en = 0; p_ep = tot
+ trust:
+  p = cont; while p > ex_s { p--; if wp[p] != 0 { exit_k = p; break } }
+  if exit_k >= cont { return false }
+  ew = wp[exit_k] as uint
+  if ew == 0xd65f03c0 { }
+  elif ew == 0xd503201f { want = sw + exit_k; for fi in sf..fixups.len { fx = fixups.ptr[fi]; if fx.idx == want && (fx.kind == FX_FN || fx.kind == FX_RT) && fx.tail { fi_ex = fi; break } }; if fi_ex == 0xffffffff: return false }
+  elif (ew & 0xfc000000) == 0x14000000 { t = br_tgt9(exit_k, ew); if t < 0 || (t as uint) >= tot { ext_b = true } else { return false } }
+  else { return false }
+  p = exit_k; while p > ex_s { p--; if wp[p] != 0: break }
+  if p < ex_s || (wp[p] as uint) != ep_ldp { return false }
+  qi = cs_n; while qi > 0 { qi--; while p > ex_s { p--; if wp[p] != 0: break }; if p < ex_s || (wp[p] as uint) != cs_w[qi] { return false } }
+  p_ep = p
+  for k in ex_s..p_ep:
+   w = wp[k] as uint; if w == 0: continue
+   if en >= 7 || w == 0xd503201f || w == 0xd65f03c0 || (w & 0x1c000000) == 0x14000000 || (w & 0x1f000000) == 0x10000000 { return false }
+   iug, idg, iuf, idf, _ = cls9(w, 0, ret_x1)
+   if iug == 0xffffffff || (idg & 0x7ff80000) != 0 || (iug & (0x7ff80000 & ~mv_cs)) != 0 || ((iuf | idf) & 0x0000ff00) != 0 || ((w & 0x1f800000) == 0x11000000 && (((w >> 5) & 31) == 31 || ((w & 0x20000000) == 0 && (w & 31) == 31))) || ((((w >> 25) & 15) & 5) == 4 && ((w >> 5) & 31) == 31) { return false }
+   g_rw |= iug | idg; e_w[en] = w as word; en++
+  e_w[en] = wp[exit_k]; en++
+ // Allocate dead AAPCS64 scratch reg(s) (never touched by guard/exit, hence dead at entry and `cont`) for clobbered `xArg`.
+ pre_w word[4]; pre_n = 0; used_t = g_rw | mv_src
+ for i..10:
+  if mv_map[i] >= 8: continue
+  sr = mv_map[i] as uint
+  if (g_rw & (1 << sr)) != 0:
+   tr = 31; cand uint[7] = [14, 15, 16, 17, 10, 11, 12]
+   for ci..7 { r = cand[ci]; if (used_t & (1 << r)) == 0 { tr = r; break } }
+   if tr >= 31 || pre_n >= 4: return false
+   used_t |= 1 << tr; pre_w[pre_n] = (0xaa0003e0 | (sr << 16) | tr) as word; pre_n++; mv_map[i] = tr as byte
+   for q in pn..eg_pn { if (p_w[q] & 31) == 19 + i { p_w[q] = 0xaa0003e0 | (tr << 16) | (19 + i) } }
+ // Rename `19 + i -> mv_map[i]` in `g_w` and `e_w`!
+ for q..gn:
+  nw = g_w[q] as uint
+  for i..10 { if mv_map[i] < 19 { nw = rename_gpr9(nw, 19 + i, mv_map[i] as uint); if nw == 0: return false } }
+  g_w[q] = nw as word
+ for q..(en - 1):
+  nw = e_w[q] as uint
+  for i..10 { if mv_map[i] < 19 { nw = rename_gpr9(nw, 19 + i, mv_map[i] as uint); if nw == 0: return false } }
+  e_w[q] = nw as word
+ if pre_n + gn + en + eg_pn > cont: return false
+ trust:
+  for fi in sf..fixups.len { idx = fixups.ptr[fi].idx; if idx >= sw && idx < sw + cont && fi != fi_ex { return false } }
+  for ti in st_tr..trap_brs.len { oi = trap_brs.ptr[ti] >> 16; if oi >= sw && oi < sw + cont { return false } }
+  for k in cont..tot { w = wp[k] as uint; if w == 0 || w == 0xd503201f || (w & 0x1c000000) != 0x14000000 || (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000 { continue }; t = br_tgt9(k, w); if t >= 0 && (t as uint) < cont { return false } }
+  // Patch guard branch targets: br_idx[0..br_n-2] -> ex (at pre_n + gn), br_idx[br_n-1] -> prolog (at pre_n + gn + en).
+  for bi..br_n:
+   gi = br_idx[bi]; bw = g_w[gi] as uint
+   tgt = if bi + 1 < br_n: pre_n + gn else: pre_n + gn + en
+   nd = (tgt as int) - ((pre_n + gi) as int)
+   g_w[gi] = (if (bw & 0x7e000000) == 0x36000000: (bw & 0xfff8001f) | (((nd as uint) & 0x3fff) << 5) else: (bw & 0xff00001f) | (((nd as uint) & 0x7ffff) << 5)) as word
+  if ext_b { ew = e_w[en - 1] as uint; oo = (((ew & 0x03ffffff) << 38) as int) >> 38; no = oo + (exit_k as int) - ((pre_n + gn + en - 1) as int); e_w[en - 1] = ((ew & 0xfc000000) | ((no as uint) & 0x03ffffff)) as word }
+  if fi_ex != 0xffffffff: fixups.ptr[fi_ex].idx = sw + pre_n + gn + en - 1
+  for q..pre_n { wp[q] = pre_w[q] }
+  for q..gn { wp[pre_n + q] = g_w[q] }
+  for q..en { wp[pre_n + gn + q] = e_w[q] }
+  for q..eg_pn { wp[pre_n + gn + en + q] = p_w[q] as word }
+  for q in (pre_n + gn + en + eg_pn)..cont { wp[q] = 0 }
+ true

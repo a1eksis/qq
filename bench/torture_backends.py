@@ -354,8 +354,9 @@ main() uses io:
    print_i(a / b); print_i(a % b)
  for x in [i64_min, i64_max, id_i(-7)]:
   print_i(x / 3); print_i(x % 3); print_i(x / -7); print_i(x % -7); print_i(x / 10); print_i(x % 10)
- for x in [id_u(0), id_u(0x8000000000000001), id_u(0xffffffffffffffff)]:
-  print_u(x / 3); print_u(x % 3); print_u(x / 7); print_u(x % 7); print_u(x / 0x8000000000000001)
+ for x in [id_u(0), id_u(0x8000000000000001), id_u(0xfffffffffffffffd), id_u(0xffffffffffffffff)]:
+  print_u(x / 3); print_u(x % 3); print_u(x / 7); print_u(x % 7)
+  print_u(x / 14); print_u(x % 14); print_u(x / 0x8000000000000001)
 
  // Wrapping signed overflow & negation
  puts("wrap_neg:")
@@ -795,16 +796,24 @@ main() uses io:
 
 COMPAT_SUITES: dict[str, str] = {
     "compat_atomics": r'''
+struct Counter: value, limit uint
+advance(p *uint) uint uses sync: return trust { atomic_add(p,7) }
+step(p *Counter) uint uses sync:
+ before=*p
+ old=advance(&p.value)
+ assert(before.value==old)
+ old
+
 main() uses io mem sync:
- x uint = 10
- print_u(atomic_load(&x))
- atomic_store(&x, 25)
- print_u(atomic_add(&x, 7))
- print_u(atomic_sub(&x, 5))
- print_u(atomic_xchg(&x, 100))
- print_u(atomic_cas(&x, 100, 200))
- print_u(atomic_cas(&x, 100, 300))
- print_u(atomic_load(&x))
+ c=Counter{10 100}
+ print_u(atomic_load(&c.value))
+ atomic_store(&c.value, 25)
+ print_u(step(&c))
+ print_u(atomic_sub(&c.value, 5))
+ print_u(atomic_xchg(&c.value, c.limit))
+ print_u(atomic_cas(&c.value, c.limit, 200))
+ print_u(atomic_cas(&c.value, c.limit, 300))
+ print_u(atomic_load(&c.value))
 ''',
     "compat_print_f": r'''
 id_f64(x f64) f64: x

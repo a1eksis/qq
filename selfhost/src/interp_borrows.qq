@@ -1,0 +1,484 @@
+/// Tree-Borrows-Lite per-pointer aliasing, protector, and spatial provenance checker for `interp`.
+
+import ast.*; import interp_rt.*; import tys.*
+
+PERM_ROOT byte = 0
+PERM_RESERVED byte = 1
+PERM_ACTIVE byte = 2
+PERM_FROZEN byte = 3
+PERM_DISABLED byte = 4
+
+B_NUM_PAGES = 4096
+B_PAGE_SHIFT = 12
+B_PAGE_MASK = 4095
+B_MAX_THREADS = 32
+
+struct AllocRec:
+ base, end, root_tag uint
+ live, is_ro bool
+
+struct TagRec:
+ parent, alloc_id, lo, hi, depth uint
+ fn_id word
+ tid, perm byte
+ protected, is_const, is_str, accessed, exposed, from_wild bool
+
+struct StackAlloc:
+ base, end, aid, tag uint
+
+struct ThBorrows:
+ prots Vec<uint>
+ sa Vec<StackAlloc>
+ aprov Vec<uint>
+
+struct BorrowState:
+ page_map word[4096]
+ slabs Vec<uint>
+ allocs Vec<AllocRec>
+ tags Vec<TagRec>
+ chunk_aid, glob_aid, ca_aid Vec<uint>
+ ro_prov map.U64Map
+ ths ThBorrows[32]
+
+_bs(vm *Vm) *BorrowState uses mem: trust { vm.borrows as *BorrowState }
+
+pack_prov(aid, tag uint) uint: (aid << 32) | (tag & 0xffffffff)
+
+resolve_strict(cli bool) bool uses io:
+ if cli: return true
+ if es = os.env("QQ_STRICT_BORROWS"):
+  return es.len > 0 && es != "0" && es != "false"
+ false
+
+_new_alloc(bs *BorrowState, base, end uint, is_ro bool) (uint, uint) uses alloc:
+ aid = bs.allocs.len
+ tag = bs.tags.len
+ perm = if is_ro: PERM_FROZEN else: PERM_ROOT
+ bs.allocs.push(AllocRec{=base end root_tag=tag live=true is_ro=is_ro})
+ bs.tags.push(TagRec{parent=0 alloc_id=aid lo=base hi=end depth=0 tid=0 perm=perm is_const=is_ro is_str=is_ro})
+ (aid, tag)
+
+_new_tag(bs *BorrowState, parent, aid, lo, hi, depth uint, tid, perm byte, prot, ic, is_str, fw bool, fn_id uint = NO) uint uses alloc:
+ tid_id = bs.tags.len
+ bs.tags.push(TagRec{=parent alloc_id=aid lo hi depth fn_id=fn_id as word tid perm protected=prot is_const=ic is_str=is_str from_wild=fw})
+ tid_id
+
+borrows_init(vm *Vm) uses alloc mem:
+ if vm.borrows != 0: return
+ bs = trust { p = alloc(BorrowState.size) as *BorrowState; memzero(p as *byte, BorrowState.size); m = map.u64_new(); memcpy(&p.ro_prov as *byte, &m as const *byte, map.U64Map.size); memzero(&m as *byte, map.U64Map.size); p }
+ bs.allocs.push(AllocRec{}); bs.tags.push(TagRec{})
+ sm = vm.sm
+ for gi..vm.glob_off.len:
+  base = GLOB_BASE + vm.glob_off[gi]; sz = sm.ty_size(sm.globals[gi].ty)
+  aid, _ = _new_alloc(bs, base, base + (if sz == 0: 1 else: sz), false); bs.glob_aid.push(aid)
+ for ci..vm.ca_off.len:
+  base = vm.ca_off[ci]; nb = sm.const_arrs[ci].byte_n
+  aid, _ = _new_alloc(bs, base, base + (if nb == 0: 1 else: nb), true); bs.ca_aid.push(aid)
+ for ai..vm.argv_p.len:
+  p = vm.argv_p[ai]; n = vm.argv_n[ai]
+  aid, tag = _new_alloc(bs, p, p + n + 1, true); bs.ro_prov.set(p, pack_prov(aid, tag))
+ vm.borrows = bs as uint
+
+_close_thb(raw uint) uses alloc mem { tb = trust { raw as *ThBorrows }; tb.prots.close(); tb.sa.close(); tb.aprov.close() }
+
+borrows_free(vm *Vm) uses alloc mem:
+ if vm.borrows == 0: return
+ bs = _bs(vm)
+ for i..bs.slabs.len { p = bs.slabs[i]; if p != 0: trust { free(p as *byte) } }
+ bs.slabs.close(); bs.allocs.close(); bs.tags.close(); bs.chunk_aid.close(); bs.glob_aid.close(); bs.ca_aid.close(); bs.ro_prov.close()
+ for i..B_MAX_THREADS: _close_thb((&bs.ths[i]) as uint)
+ trust { free(bs as *byte) }
+ vm.borrows = 0
+
+_get_slab(bs *BorrowState, pg uint, create bool) uint uses alloc mem:
+ si = bs.page_map[pg] as uint
+ if si != 0: return bs.slabs[si - 1]
+ if !create: return 0
+ p = trust { raw = alloc(4096); memzero(raw, 4096); raw as uint }
+ bs.slabs.push(p)
+ bs.page_map[pg] = bs.slabs.len as word
+ p
+
+shadow_get(vm *Vm, addr uint) uint uses mem:
+ if vm.borrows == 0 || (addr & 7) != 0 || addr < MEM_BASE || addr > MEM_END - 8: return 0
+ bs = _bs(vm)
+ off = addr - MEM_BASE
+ si = bs.page_map[off >> B_PAGE_SHIFT] as uint
+ if si == 0: return 0
+ trust { (bs.slabs[si - 1] as *uint)[(off & B_PAGE_MASK) >> 3] }
+
+shadow_set(vm *Vm, addr, prov uint) uses alloc mem:
+ if vm.borrows == 0 || (addr & 7) != 0 || addr < MEM_BASE || addr > MEM_END - 8: return
+ bs = _bs(vm)
+ off = addr - MEM_BASE
+ slab = _get_slab(bs, off >> B_PAGE_SHIFT, prov != 0)
+ if slab == 0: return
+ trust { (slab as *uint)[(off & B_PAGE_MASK) >> 3] = prov }
+
+shadow_clear(vm *Vm, addr, n uint) uses mem:
+ if vm.borrows == 0 || n == 0 || addr < MEM_BASE || addr >= MEM_END: return
+ bs = _bs(vm)
+ lo = (addr - MEM_BASE) & (~7)
+ end_b = if n > MEM_END - addr: MEM_SIZE else: (addr - MEM_BASE + n)
+ hi = (end_b + 7) & (~7)
+ if hi > MEM_SIZE: hi = MEM_SIZE
+ cur = lo
+ while cur < hi:
+  pg = cur >> B_PAGE_SHIFT
+  next_pg = (pg + 1) << B_PAGE_SHIFT
+  end = if hi < next_pg: hi else: next_pg
+  si = bs.page_map[pg] as uint
+  if si != 0:
+   slab = bs.slabs[si - 1]
+   s = (cur & B_PAGE_MASK) >> 3; e = ((end - 1) & B_PAGE_MASK) >> 3
+   for k in s..(e + 1): trust { (slab as *uint)[k] = 0 }
+  cur = end
+
+shadow_copy(vm *Vm, dst, src, n uint) uses alloc mem:
+ if vm.borrows == 0 || n == 0 || dst == src: return
+ if (dst & 7) != 0 || (src & 7) != 0 { shadow_clear(vm, dst, n); return }
+ words = n >> 3
+ if words > 0:
+  ovl = dst > src && dst < src + n
+  if !ovl:
+   for i..words: shadow_set(vm, dst + i * 8, shadow_get(vm, src + i * 8))
+  else:
+   i = words
+   while i > 0 { i--; shadow_set(vm, dst + i * 8, shadow_get(vm, src + i * 8)) }
+ if (n & 7) != 0: shadow_set(vm, dst + (words << 3), 0)
+
+aprov_prep(vm *Vm, ab, n uint) uses alloc mem:
+ if vm.borrows == 0: return
+ ap = &_bs(vm).ths[vm.tid].aprov
+ if ap.len < ab + n: ap.grow_zeros(ab + n)
+ else: for i in ab..(ab + n): ap[i] = 0
+
+aprov_set(vm *Vm, idx, prov uint) uses alloc mem:
+ if vm.borrows == 0: return
+ ap = &_bs(vm).ths[vm.tid].aprov
+ if ap.len <= idx: ap.grow_zeros(idx + 1)
+ ap[idx] = prov
+
+aprov_get(vm *Vm, idx uint) uint uses mem:
+ if vm.borrows == 0: return 0
+ ap = &_bs(vm).ths[vm.tid].aprov
+ if idx < ap.len: ap[idx] else: 0
+
+aprov_trunc(vm *Vm, n uint) uses mem:
+ if vm.borrows == 0: return
+ ap = &_bs(vm).ths[vm.tid].aprov
+ if ap.len > n: ap.len = n
+
+ro_intern(vm *Vm, p, need uint) uint uses alloc mem:
+ if vm.borrows == 0 || p == 0: return 0
+ bs = _bs(vm)
+ if ex = bs.ro_prov.get(p): return ex
+ aid, tag = _new_alloc(bs, p, p + need, true)
+ pv = pack_prov(aid, tag)
+ bs.ro_prov.set(p, pv)
+ pv
+
+glob_prov(vm *Vm, gi uint) uint uses mem:
+ if vm.borrows == 0: return 0
+ bs = _bs(vm)
+ if gi >= bs.glob_aid.len: return 0
+ aid = bs.glob_aid[gi]
+ pack_prov(aid, bs.allocs[aid].root_tag)
+
+ca_prov(vm *Vm, ci uint) uint uses mem:
+ if vm.borrows == 0: return 0
+ bs = _bs(vm)
+ if ci >= bs.ca_aid.len: return 0
+ aid = bs.ca_aid[ci]
+ pack_prov(aid, bs.allocs[aid].root_tag)
+
+on_alloc(vm *Vm, ci, p, sz uint) uses alloc mem:
+ if vm.borrows == 0: return
+ bs = _bs(vm)
+ if bs.chunk_aid.len <= ci: bs.chunk_aid.grow_zeros(ci + 1)
+ aid, tag = _new_alloc(bs, p, p + sz, false)
+ bs.chunk_aid[ci] = aid
+ vm.last_prov = pack_prov(aid, tag)
+
+on_realloc_inplace(vm *Vm, ci, p, old_len, new_len uint) uses alloc mem:
+ if vm.borrows == 0 || vm.flow != FL_NONE: return
+ bs = _bs(vm)
+ if new_len < old_len:
+  on_realloc_free_old(vm, p, p + new_len, p + old_len, ci, false)
+  if vm.flow != FL_NONE: return
+ aid = if ci < bs.chunk_aid.len: bs.chunk_aid[ci] else: 0
+ if aid != 0 && aid < bs.allocs.len:
+  bs.allocs[aid].end = p + new_len
+  vm.last_prov = pack_prov(aid, bs.allocs[aid].root_tag)
+ else:
+  vm.last_prov = 0
+
+_report_alias(vm *Vm, reason str, addr uint, conflict_tag uint = 0) uses alloc:
+ if vm.stderr.len + 256 <= MAX_OUT:
+  vm.stderr.push("[interp] ALIAS VIOLATION ("); vm.stderr.push(reason)
+  vm.stderr.push(") at "); interp_dpor.push_hex(&vm.stderr, addr)
+  if vm.cur_fn != NO && vm.cur_fn < vm.sm.fns.len:
+   vm.stderr.push(" in "); vm.stderr.push(vm.sm.fns[vm.cur_fn].name)
+  if conflict_tag != 0 && vm.borrows != 0:
+   cf = _bs(vm).tags[conflict_tag].fn_id as uint
+   if cf < vm.sm.fns.len { vm.stderr.push(" (prot from "); vm.stderr.push(vm.sm.fns[cf].name); vm.stderr.push_byte(')') }
+  vm.stderr.push_byte('\n')
+ trap(vm, TRAP_ALIAS)
+
+_is_anc(tags const *Vec<TagRec>, anc, node uint) bool:
+ if anc == 0: return false
+ cur = node; lim = 0
+ while cur != 0 && lim < 4096:
+  if cur == anc: return true
+  cur = tags[cur].parent; lim++
+ false
+
+on_expose(vm *Vm, prov uint) uses mem:
+ if vm.borrows == 0 || prov == 0: return
+ bs = _bs(vm)
+ cur = prov & 0xffffffff; lim = 0
+ while cur != 0 && cur < bs.tags.len && lim < 4096:
+  tr = &bs.tags[cur]
+  if tr.perm == PERM_FROZEN || tr.perm == PERM_DISABLED: return
+  tr.exposed = true
+  cur = tr.parent; lim++
+
+retag_const(vm *Vm, addr, prov, sz uint) uint uses alloc mem:
+ if vm.borrows == 0 || addr == 0: return 0
+ bs = _bs(vm)
+ aid = prov >> 32; ptag = prov & 0xffffffff
+ if ptag != 0 && ptag < bs.tags.len && (bs.tags[ptag].perm == PERM_FROZEN || bs.tags[ptag].perm == PERM_DISABLED):
+  return prov
+ hi = if sz > 0 && sz <= MEM_END - addr: addr + sz else: addr
+ nt = _new_tag(bs, ptag, aid, addr, hi, if ptag == 0: vm.call_depth + 1 else: vm.call_depth, vm.tid as byte, PERM_FROZEN, false, true, false, ptag == 0)
+ pack_prov(aid, nt)
+
+after_cast(vm *Vm, val, fr, to, prov uint) uint uses alloc mem:
+ if vm.borrows == 0: return 0
+ sm = vm.sm; a = sm.tys[fr]; b = sm.tys[to]
+ if a.kind == K_PTR && b.kind == K_INT { on_expose(vm, prov); return 0 }
+ if a.kind == K_INT && b.kind == K_PTR:
+  if b.flag: return retag_const(vm, val, 0, sm.ty_size(b.a))
+  return 0
+ if a.kind == K_PTR && b.kind == K_PTR:
+  if b.flag && !a.flag: return retag_const(vm, val, prov, sm.ty_size(b.a))
+  return prov
+ 0
+
+retag_slice(vm *Vm, ptr, ln, esz, ty, prov uint) uint uses alloc mem:
+ if vm.borrows == 0 || ptr == 0: return 0
+ t = vm.sm.tys[ty]
+ if t.kind == K_STR || (t.kind == K_SLICE && t.flag):
+  blen = if esz > 0 && ln <= MEM_SIZE / esz: ln * esz else: 0
+  return retag_const(vm, ptr, prov, blen)
+ prov
+
+coerce_arr_slice(vm *Vm, eid, ap, ln, esz, to, cur_prov uint) uint uses alloc mem:
+ base_pv = on_addrof(vm, eid, ap, NO, cur_prov)
+ retag_slice(vm, ap, ln, esz, to, base_pv)
+
+coerce_view(vm *Vm, r, dst, fr, to uint) uint uses alloc mem:
+ if vm.borrows == 0 || vm.flow != FL_NONE: return r
+ sm = vm.sm; a = sm.tys[fr]; b = sm.tys[to]
+ to_c = b.kind == K_STR || (b.kind == K_SLICE && b.flag)
+ fr_c = a.kind == K_STR || (a.kind == K_SLICE && a.flag)
+ if !to_c || fr_c: return r
+ d = if dst != NO: dst else: sp_alloc(vm, 16, 8)
+ if vm.flow != FL_NONE: return 0
+ rp = vm.last_prov
+ p = rd_u64(vm, r, rp); pp = vm.last_prov; ln = rd_u64(vm, r + 8, rp)
+ if vm.flow != FL_NONE: return 0
+ fp = retag_slice(vm, p, ln, sm.ty_size(sm.elem_ty(to)), to, pp)
+ wr_u64(vm, d, p, 0, fp); wr_u64(vm, d + 8, ln)
+ vm.last_prov = 0
+ d
+
+on_realloc_check(vm *Vm, p, rprov uint) uses alloc mem:
+ if vm.borrows == 0 || vm.flow != FL_NONE: return
+ aid = rprov >> 32
+ if aid != 0 && aid < _bs(vm).allocs.len:
+  ar = _bs(vm).allocs[aid]
+  if !ar.live || p != ar.base: _report_alias(vm, "realloc with wrong allocation provenance", p)
+
+on_addrof(vm *Vm, target_eid, addr, ptr_ty, cur_prov uint) uint uses alloc mem:
+ if vm.borrows == 0 || addr == 0: return 0
+ bs = _bs(vm); sm = vm.sm
+ pv = cur_prov
+ if pv == 0 && target_eid != NO:
+  cur = target_eid; lim = 0; via_ptr = false
+  while cur != NO && lim < 64:
+   ex = sm.ctx.exprs[cur]; ei = sm.einfo[cur]
+   if ei.rk == RK_LOCAL:
+    rbase = loc_addr(vm, ei.r1); rsz = sm.ty_size(ei.ty)
+    if rsz == 0: rsz = 1
+    pv = _ensure_stack_alloc(bs, vm.tid, rbase, rbase + rsz)
+    break
+   if ei.rk == RK_SELF_FIELD || (ei.rk == RK_WITH_FIELD && ei.r3 != 0) || (ei.rk == RK_CAPTURE && ei.r2 == 0) { via_ptr = true; break }
+   if ex.kind == EK_DEREF { via_ptr = true; break }
+   if ex.kind == EK_FIELD && ei.rk == RK_FIELD:
+    if ei.r3 != 0 { via_ptr = true; break }
+    cur = ex.a; lim++; continue
+   if ex.kind == EK_INDEX && !ex.flag:
+    if sm.tys[sm.einfo[ex.a].ty].kind != K_ARRAY { via_ptr = true; break }
+    cur = ex.a; lim++; continue
+   if ex.kind == EK_CAST { cur = ex.b; lim++; continue }
+   break
+  if pv == 0 && !via_ptr:
+   rsz = sm.ty_size(sm.einfo[target_eid].ty)
+   if rsz == 0: rsz = 1
+   pv = _ensure_stack_alloc(bs, vm.tid, addr, addr + rsz)
+ if ptr_ty != NO && sm.is_const_ptr(ptr_ty):
+  return retag_const(vm, addr, pv, sm.ty_size(sm.tys[ptr_ty].a))
+ pv
+
+cap_local_prov(vm *Vm, lid, addr, ty uint) uint uses alloc mem:
+ if vm.borrows == 0 || addr == 0: return 0
+ rsz = if ty != NO: vm.sm.ty_size(ty) else: 8
+ if rsz == 0: rsz = 1
+ _ensure_stack_alloc(_bs(vm), vm.tid, addr, addr + rsz)
+
+_ensure_stack_alloc(bs *BorrowState, tid, lo, hi uint) uint uses alloc:
+ i = bs.ths[tid].sa.len
+ while i > 0:
+  i--
+  s = bs.ths[tid].sa[i]
+  if s.base == lo && s.end == hi: return pack_prov(s.aid, s.tag)
+ aid, tag = _new_alloc(bs, lo, hi, false)
+ bs.ths[tid].sa.push(StackAlloc{base=lo end=hi aid=aid tag=tag})
+ pack_prov(aid, tag)
+
+_reg_prot(vm *Vm, bs *BorrowState, addr, blen, in_prov uint, is_const, is_str bool) uint uses alloc:
+ if addr == 0 || blen == 0: return in_prov
+ aid = in_prov >> 32; ptag = in_prov & 0xffffffff
+ perm = if is_const: PERM_FROZEN else: PERM_RESERVED
+ if ptag != 0 && ptag < bs.tags.len:
+  pp = bs.tags[ptag].perm
+  if pp == PERM_DISABLED: perm = PERM_DISABLED
+  elif pp == PERM_FROZEN: perm = PERM_FROZEN
+ hi = if blen <= MEM_END - addr: addr + blen else: MEM_END
+ nt = _new_tag(bs, ptag, aid, addr, hi, vm.call_depth, vm.tid as byte, perm, true, perm == PERM_FROZEN, is_str, ptag == 0, vm.cur_fn)
+ bs.ths[vm.tid].prots.push(nt)
+ pack_prov(aid, nt)
+
+enter_fn(vm *Vm, fid, self_v, self_prov, arg_s, arg_n uint) (uint, uint) uses alloc mem:
+ if vm.borrows == 0: return (0, 0)
+ bs = _bs(vm); sm = vm.sm; f = sm.fns[fid]
+ op = bs.ths[vm.tid].prots.len; osa = bs.ths[vm.tid].sa.len
+ if f.recv != NO && self_v != 0:
+  rty = sm.recv_ty(f.recv); rsz = sm.ty_size(rty)
+  sp = _reg_prot(vm, bs, self_v, rsz, self_prov, false, false)
+  shadow_set(vm, vm.self_slot, sp)
+ elif arg_n == 0 && drop_plan.is_helper(sm, fid):
+  shadow_set(vm, loc_addr(vm, 0), self_prov)
+ for i..arg_n:
+  pt = sm.fparams[f.par_s + i].ty; t = sm.tys[pt]; la = loc_addr(vm, i)
+  if t.kind == K_PTR:
+   av = vm.astack[arg_s + i]; ap = aprov_get(vm, arg_s + i)
+   if av != 0 { np = _reg_prot(vm, bs, av, sm.ty_size(t.a), ap, t.flag, false); shadow_set(vm, la, np) }
+  elif t.kind == K_SLICE || t.kind == K_STR || t.kind == K_BYTES:
+   ptr = rd_u64(vm, la); ln = rd_u64(vm, la + 8)
+   if vm.flow != FL_NONE: break
+   if ptr != 0 && ln > 0:
+    esz = sm.ty_size(sm.elem_ty(pt))
+    if esz > 0 && ln <= (MEM_SIZE / esz):
+     ap = shadow_get(vm, la); ic = t.kind == K_STR || t.flag
+     np = _reg_prot(vm, bs, ptr, ln * esz, ap, ic, t.kind == K_STR)
+     shadow_set(vm, la, np)
+ (op, osa)
+
+exit_fn(vm *Vm, op, osa uint) uses mem:
+ if vm.borrows == 0: return
+ bs = _bs(vm); tid = vm.tid
+ pn = bs.ths[tid].prots.len
+ for i in op..pn { t = bs.ths[tid].prots[i]; if t < bs.tags.len: bs.tags[t].protected = false }
+ bs.ths[tid].prots.len = op
+ sn = bs.ths[tid].sa.len
+ for i in osa..sn { aid = bs.ths[tid].sa[i].aid; if aid < bs.allocs.len: bs.allocs[aid].live = false }
+ bs.ths[tid].sa.len = osa
+
+on_read(vm *Vm, addr, n, prov uint) uses alloc mem:
+ if vm.borrows == 0 || n == 0 || vm.flow != FL_NONE: return
+ bs = _bs(vm); tid = vm.tid
+ aid = prov >> 32; tag = prov & 0xffffffff; end = addr + n
+ if aid != 0 && aid < bs.allocs.len:
+  ar = bs.allocs[aid]
+  if !ar.live || addr < ar.base || end > ar.end { _report_alias(vm, "out-of-provenance read", addr); return }
+ root_wild = tag == 0; wild_depth = vm.call_depth + 1
+ if tag != 0 && tag < bs.tags.len:
+  cur = tag; lim = 0
+  while cur != 0 && lim < 4096:
+   if bs.tags[cur].perm == PERM_DISABLED { _report_alias(vm, "read through disabled borrow", addr); return }
+   if bs.tags[cur].protected: bs.tags[cur].accessed = true
+   if bs.tags[cur].parent == 0 && bs.tags[cur].from_wild { root_wild = true; wild_depth = bs.tags[cur].depth }
+   cur = bs.tags[cur].parent; lim++
+ pn = bs.ths[tid].prots.len
+ for i..pn:
+  pt = bs.ths[tid].prots[i]; pr = bs.tags[pt]
+  if !pr.protected || pr.hi <= addr || pr.lo >= end || pr.perm != PERM_ACTIVE: continue
+  if tag != 0 && _is_anc(&bs.tags, pt, tag): continue
+  if root_wild && pr.exposed && pr.depth < wild_depth: continue
+  _report_alias(vm, "foreign read of active exclusive borrow", addr); return
+
+on_write(vm *Vm, addr, n, prov uint) uses alloc mem:
+ if vm.borrows == 0 || n == 0 || vm.flow != FL_NONE: return
+ bs = _bs(vm); tid = vm.tid
+ aid = prov >> 32; tag = prov & 0xffffffff; end = addr + n
+ if aid != 0 && aid < bs.allocs.len:
+  ar = bs.allocs[aid]
+  if !ar.live || addr < ar.base || end > ar.end { _report_alias(vm, "out-of-provenance write", addr); return }
+  if ar.is_ro { _report_alias(vm, "write to read-only allocation", addr); return }
+ root_wild = tag == 0; wild_depth = vm.call_depth + 1
+ if tag != 0 && tag < bs.tags.len:
+  cur = tag; lim = 0
+  while cur != 0 && lim < 4096:
+   pm = bs.tags[cur].perm
+   if pm == PERM_FROZEN { _report_alias(vm, "write through read-only/const provenance", addr); return }
+   if pm == PERM_DISABLED { _report_alias(vm, "write through disabled borrow", addr); return }
+   if pm == PERM_RESERVED: bs.tags[cur].perm = PERM_ACTIVE
+   if bs.tags[cur].protected: bs.tags[cur].accessed = true
+   if bs.tags[cur].parent == 0 && bs.tags[cur].from_wild { root_wild = true; wild_depth = bs.tags[cur].depth }
+   cur = bs.tags[cur].parent; lim++
+ pn = bs.ths[tid].prots.len; last_wild = 0
+ for i..pn:
+  pt = bs.ths[tid].prots[i]; pr = bs.tags[pt]
+  if !pr.protected || pr.hi <= addr || pr.lo >= end: continue
+  if tag != 0 && _is_anc(&bs.tags, pt, tag): continue
+  if pr.is_const || pr.perm == PERM_FROZEN { _report_alias(vm, "write conflicts with protected const/shared borrow", addr); return }
+  if root_wild && pr.exposed && pr.depth < wild_depth:
+   if last_wild != 0 && !_is_anc(&bs.tags, last_wild, pt) && !_is_anc(&bs.tags, pt, last_wild):
+    _report_alias(vm, "write conflicts with aliased mutable borrows", addr); return
+   if pr.perm == PERM_RESERVED: bs.tags[pt].perm = PERM_ACTIVE
+   bs.tags[pt].accessed = true; last_wild = pt; continue
+  _report_alias(vm, "write conflicts with protected mutable borrow", addr, pt); return
+
+on_free(vm *Vm, p, old_len, ci, free_prov uint) uses alloc mem:
+ if vm.borrows == 0 || vm.flow != FL_NONE: return
+ bs = _bs(vm); tid = vm.tid; end = p + old_len
+ free_aid = free_prov >> 32; free_tag = free_prov & 0xffffffff
+ if free_aid != 0 && free_aid < bs.allocs.len:
+  ar = bs.allocs[free_aid]
+  if !ar.live || p != ar.base { _report_alias(vm, "free with wrong allocation provenance", p); return }
+ pn = bs.ths[tid].prots.len
+ for i..pn:
+  pt = bs.ths[tid].prots[i]; pr = bs.tags[pt]
+  if !pr.protected || pr.hi <= p || pr.lo >= end: continue
+  if pr.depth == vm.call_depth && (!pr.is_const || pr.is_str) && free_tag != 0 && _is_anc(&bs.tags, pt, free_tag):
+   bs.tags[pt].protected = false; bs.tags[pt].perm = PERM_DISABLED; continue
+  _report_alias(vm, "free while borrow protector is active", p); return
+ if ci < bs.chunk_aid.len:
+  aid = bs.chunk_aid[ci]; if aid != 0 && aid < bs.allocs.len: bs.allocs[aid].live = false
+  bs.chunk_aid[ci] = 0
+ shadow_clear(vm, p, old_len)
+
+on_realloc_free_old(vm *Vm, p, del_lo, del_hi, ci uint, is_move bool) uses alloc mem:
+ if vm.borrows == 0 || vm.flow != FL_NONE: return
+ bs = _bs(vm); tid = vm.tid; pn = bs.ths[tid].prots.len
+ for i..pn:
+  pt = bs.ths[tid].prots[i]; pr = bs.tags[pt]
+  if !pr.protected || pr.hi <= del_lo || pr.lo >= del_hi: continue
+  if is_move && pr.is_const && !pr.accessed { bs.tags[pt].protected = false; bs.tags[pt].perm = PERM_DISABLED; continue }
+  _report_alias(vm, "realloc while borrow protector is active", del_lo); return
+ if is_move && ci < bs.chunk_aid.len:
+  aid = bs.chunk_aid[ci]; if aid != 0 && aid < bs.allocs.len: bs.allocs[aid].live = false
+  bs.chunk_aid[ci] = 0
+ shadow_clear(vm, del_lo, del_hi - del_lo)

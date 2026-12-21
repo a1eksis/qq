@@ -1,7 +1,6 @@
 from . import Case, ALL_RT_INTERP_PROFILES, NAT_O3_PROFILES
+from .fields import deep_field, deep_types
 
-deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
-deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
     # LF at byte 255 refills the lexer. Losing the dedent silently skips n+=2.
     Case(

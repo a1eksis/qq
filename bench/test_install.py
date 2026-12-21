@@ -1,31 +1,23 @@
 #!/usr/bin/env python3
-"""End-to-end verification suite for `scripts/install.sh`.
+"""Exercise the POSIX installer, the installed compiler and checked release updates offline."""
 
-Installs `qq` into a temporary prefix, exercises the installed
-toolchain from an unrelated working directory with `QQ_STD`
-explicitly UNSET (both via direct path, via PATH lookup, and via symlink), verifies
-zero dotfile modifications by default, tests opt-in `--modify-path` against an
-isolated fake HOME, verifies `--check` and clean `--uninstall` (plus safety guards),
-and checks source builds with missing, stale, and explicit seed compilers.
-
-Usage:
-  python3 bench/test_install.py
-"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import tempfile
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = ROOT / "scripts" / "install.sh"
 
 SANDBOX = tempfile.TemporaryDirectory(prefix="qq_install_")
-PREFIX = Path(SANDBOX.name) / "prefix"
+PREFIX = Path(SANDBOX.name) / "install directory"
 WORK = Path(SANDBOX.name) / "work"
 FAKE_HOME = Path(SANDBOX.name) / "home"
 NON_QQ_DIR = Path(SANDBOX.name) / "unrelated"
@@ -36,11 +28,11 @@ def run(
     *,
     cwd: Path,
     env: dict[str, str],
-    expect_rc: int | None = 0,
+    expect_rc: int = 0,
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
     p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
-    if expect_rc is not None and p.returncode != expect_rc:
+    if p.returncode != expect_rc:
         raise AssertionError(
             f"command {cmd!r} in {cwd} exited with rc={p.returncode} (expected {expect_rc})\n"
             f"stdout:\n{p.stdout}\nstderr:\n{p.stderr}"
@@ -96,218 +88,139 @@ exit 37
     assert run(cmd, cwd=WORK, env=env, expect_rc=37).stdout == "custom"
 
 
-def main() -> int:
-    t0 = time.perf_counter()
-    checks_passed = 0
+def check_update(version: str, env: dict[str, str]) -> None:
+    target = {("Darwin", "arm64"): "aarch64-macos", ("Linux", "x86_64"): "x86_64-linux",
+              ("Linux", "aarch64"): "aarch64-linux"}[(platform.system(), platform.machine())]
+    tag = "v" + version
+    run([sys.executable, str(ROOT / "scripts/package.py"), tag, target, str(ROOT / "bin/qq")],
+        cwd=WORK, env=env)
+    archive = WORK / f"dist/qq-{tag}-{target}.tar.gz"
+    sums = archive.parent / "SHA256SUMS.txt"
+    # Use the actual release archive and installed dispatcher. Only the transport is local.
+    stub = WORK / "curl"
+    stub.write_text("""#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+case "$3" in
+  https://github.com/qq-core/qq/releases/latest/download/SHA256SUMS.txt|\
+  https://github.com/qq-core/qq/releases/download/"$TAG"/*) cp "$DIST/${3##*/}" "$2" ;;
+  *) exit 1 ;;
+esac
+""")
+    stub.chmod(0o755)
+    offline = dict(env, DIST=str(archive.parent), TAG=tag, PATH=f"{WORK}:{env['PATH']}")
 
-    try:
-        # 1) POSIX sh syntax check
-        run(["sh", "-n", str(INSTALL_SH)], cwd=ROOT, env=base_env())
-        checks_passed += 1
+    def update(*args, rc=0):
+        return json.loads(run(["qq", "update", *args, "--json"], cwd=WORK, env=offline, expect_rc=rc).stdout)
 
-        # Prepare isolated fake HOME with sentinel dotfiles and unrelated workdir
-        FAKE_HOME.mkdir(parents=True, exist_ok=True)
-        WORK.mkdir(parents=True, exist_ok=True)
-        sentinels = {
-            FAKE_HOME / ".zshrc": "# sentinel zshrc\nexport FOO=bar\n",
-            FAKE_HOME / ".bashrc": "# sentinel bashrc\n",
-            FAKE_HOME / ".profile": "# sentinel profile\n",
-        }
-        for path, content in sentinels.items():
-            path.write_text(content, encoding="utf-8")
+    old = (PREFIX / "current").resolve(strict=True)
+    sums.write_text(f"{'0' * 64}  {archive.name}\n")
+    assert update(rc=1)["ok"] is False
+    assert (PREFIX / "current").resolve(strict=True) == old
+    sums.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+    assert update("--check") == dict(ok=True, version=version, available=version, changed=False)
+    assert (PREFIX / "current").resolve(strict=True) == old
+    assert update("--version", version) == dict(ok=True, version=version, changed=True)
+    assert not old.exists() and not (PREFIX / "bin/qq-a64").exists()
+    archive.unlink()
+    assert update() == dict(ok=True, version=version, changed=False)
 
-        # 2) Install into the isolated prefix (without --modify-path)
-        ins = run(
-            ["sh", str(INSTALL_SH), "--prefix", str(PREFIX)],
-            cwd=ROOT,
-            env=base_env(),
-        )
-        assert f'export PATH="{PREFIX}/bin:$PATH"' in ins.stdout, (
-            f"missing PATH instructions in install output:\n{ins.stdout}"
-        )
-        checks_passed += 1
 
-        # 3) Verify ZERO dotfiles were modified when --modify-path was omitted
-        for path, content in sentinels.items():
-            assert path.read_text(encoding="utf-8") == content, f"dotfile modified unexpectedly: {path}"
-        checks_passed += 1
+def check_project(env: dict[str, str]) -> None:
+    run(["qq", "init", "app"], cwd=WORK, env=env)
+    app = WORK / "app"
+    out = app / "app_rel"
 
-        # 4) Verify self-contained installed layout
-        required_files = [
-            PREFIX / "bin" / "qq",
-            PREFIX / "libexec" / "qq",
-            PREFIX / "std" / "math.qq",
-            PREFIX / "ai.txt",
-            PREFIX / "llms.txt",
-            PREFIX / "STABILITY.md",
-            PREFIX / "SPEC.md",
-            PREFIX / "skills" / "qq" / "SKILL.md",
-        ]
-        if (ROOT / "bin" / "qq-a64").exists():
-            required_files.extend([PREFIX / "bin" / "qq-a64", PREFIX / "libexec" / "qq-a64"])
-        for rf in required_files:
-            assert rf.exists(), f"missing installed file: {rf}"
-        assert (PREFIX / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
-        assert os.access(PREFIX / "bin" / "qq", os.X_OK), "bin/qq not executable"
-        assert os.access(PREFIX / "libexec" / "qq", os.X_OK), "libexec/qq not executable"
-        # Ensure no .DS_Store leaked into installed std/
-        assert not list((PREFIX / "std").rglob(".DS_Store")), "stray .DS_Store copied into prefix/std"
-        checks_passed += 1
+    def qq(*args):
+        return run(["qq", *args], cwd=app, env=env).stdout.strip()
 
-        # 5) Verify `scripts/install.sh --check`
-        chk = run(
-            ["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--check"],
-            cwd=WORK,
-            env=base_env(),
-        )
-        assert "OK:" in chk.stdout, f"unexpected --check output: {chk.stdout}"
-        checks_passed += 1
+    qq("check")
+    qq("build", "--release", "-o", str(out))
+    assert run([str(out)], cwd=app, env=env).stdout.strip() == "hi"
+    assert run([str(out), "qq"], cwd=app, env=env).stdout.strip() == "qq"
+    assert qq("d", "--affected", "message") == "ok 1"
 
-        # 6) Verify `<prefix>/bin/qq --version` from unrelated workdir with QQ_STD UNSET
-        env_no_std = base_env(with_path_prefix=False)
-        env_path = base_env(with_path_prefix=True)
-        ver_direct = run([str(PREFIX / "bin" / "qq"), "--version"], cwd=WORK, env=env_no_std)
-        assert ver_direct.stdout.strip().startswith("qq "), f"bad --version: {ver_direct.stdout!r}"
-        ver_path = run(["qq", "--version"], cwd=WORK, env=env_path)
-        assert ver_path.stdout == ver_direct.stdout, "PATH qq --version mismatch"
-        # Also verify zero-arg invocation doesn't fail on POSIX sh `set -u` / `"$@"`
-        zero_arg = run([str(PREFIX / "bin" / "qq")], cwd=WORK, env=env_no_std, expect_rc=None)
-        assert "unbound variable" not in zero_arg.stderr.lower(), f"wrapper failed on zero args: {zero_arg.stderr}"
-        checks_passed += 1
+    (app / "src/main.qq").write_text(
+        "import std/math\n\n"
+        "main() uses io:\n"
+        " v = math.sqrt(math.f64_from_bits(0x3ff0_0000_0000_0003))\n"
+        " print_u(math.f64_bits(v))\n\n"
+        'test "installed std math sqrt":\n'
+        " assert(math.f64_bits(math.sqrt(math.f64_from_bits(0x3ff0_0000_0000_0003))) == 0x3ff0_0000_0000_0001)\n"
+        " assert(math.sqrt_f32(4.0) == 2.0)\n"
+    )
+    qq("build", "--release", "-o", str(out))
+    assert run([str(out)], cwd=app, env=env).stdout.strip() == str(0x3FF0_0000_0000_0001)
+    report = qq("test")
+    assert "1 passed" in report or "ok 1" in report, report
+    safety = json.loads(qq("safety", "--json"))
+    assert safety["ok"] and not safety.get("root_unsafe_blocks") and not safety.get("possible_leaks"), safety
 
-        # 7) Verify `qq find "parse decimal" --json` via direct path, PATH, and symlink (QQ_STD unset!)
-        for label, cmd, env_use in [
-            ("direct", [str(PREFIX / "bin" / "qq"), "find", "parse decimal", "--json"], env_no_std),
-            ("PATH", ["qq", "find", "parse decimal", "--json"], env_path),
-        ]:
-            fres = run(cmd, cwd=WORK, env=env_use)
-            fdata = json.loads(fres.stdout)
-            assert isinstance(fdata, list) and any(
-                isinstance(x, dict) and x.get("name") == "Parser.parse_f64" for x in fdata
-            ), f"{label} qq find returned unexpected JSON: {fres.stdout[:200]}"
 
-        symlink_qq = WORK / "qq_symlink"
-        symlink_qq.symlink_to(PREFIX / "bin" / "qq")
-        fres_sym = run([str(symlink_qq), "find", "parse decimal", "--json"], cwd=WORK, env=env_no_std)
-        fdata_sym = json.loads(fres_sym.stdout)
-        assert isinstance(fdata_sym, list) and len(fdata_sym) > 0, f"symlink qq find failed: {fres_sym.stdout}"
-        if (PREFIX / "bin" / "qq-a64").exists():
-            a64_ver = run([str(PREFIX / "bin" / "qq-a64"), "--version"], cwd=WORK, env=env_no_std)
-            assert a64_ver.stdout.strip().startswith("qq "), f"bad qq-a64 --version: {a64_ver.stdout!r}"
-            a64_find = run([str(PREFIX / "bin" / "qq-a64"), "find", "parse decimal", "--json"], cwd=WORK, env=env_no_std)
-            assert json.loads(a64_find.stdout), "qq-a64 find failed with QQ_STD unset"
-        checks_passed += 1
+def main() -> None:
+    FAKE_HOME.mkdir()
+    WORK.mkdir()
+    rc = FAKE_HOME / ".zshrc"
+    rc.write_text("export FOO=bar\n")
+    env = base_env(with_path_prefix=True)
 
-        # 8) Verify `qq init app` -> `qq check`, `qq build --release`, execute binary, `qq test`, `qq safety --json`
-        run(["qq", "init", "app"], cwd=WORK, env=env_path)
-        app_dir = WORK / "app"
-        assert (app_dir / "qq.toml").is_file() and (app_dir / "src" / "main.qq").is_file()
+    def install(*options, dest=PREFIX, rc=0):
+        return run(["sh", str(INSTALL_SH), "--prefix", str(dest), *options],
+                   cwd=WORK, env=base_env(), expect_rc=rc).stdout
 
-        # First verify untouched scaffold builds, runs, checks, and passes safety
-        run(["qq", "check"], cwd=app_dir, env=env_path)
-        out_bin = app_dir / "app_rel"
-        run(["qq", "build", "--release", "-o", str(out_bin)], cwd=app_dir, env=env_path)
-        exec_res = run([str(out_bin)], cwd=app_dir, env=env_no_std)
-        assert exec_res.stdout.strip() == "hi", f"unexpected scaffold output: {exec_res.stdout!r}"
-        assert run([str(out_bin), "qq"], cwd=app_dir, env=env_no_std).stdout.strip() == "qq"
-        starter = run(["qq", "d", "--affected", "message"], cwd=app_dir, env=env_path)
-        assert starter.stdout.strip() == "ok 1", f"unexpected starter test output: {starter.stdout!r}"
+    install("--uninstall", dest="/", rc=1)
+    NON_QQ_DIR.mkdir()
+    license_file = NON_QQ_DIR / "LICENSE"
+    shutil.copyfile(ROOT / "LICENSE", license_file)
+    install(dest=NON_QQ_DIR, rc=1)
+    install("--uninstall", dest=NON_QQ_DIR, rc=1)
+    assert list(NON_QQ_DIR.iterdir()) == [license_file] and license_file.read_bytes() == (ROOT / "LICENSE").read_bytes()
+    check_source_build()
 
-        # Now import std/math + add a unit test in src/main.qq to prove installed prefix/std works for build & test!
-        (app_dir / "src" / "main.qq").write_text(
-            "import std/math\n\n"
-            "main() uses io:\n"
-            " v = math.sqrt(math.f64_from_bits(0x3ff0_0000_0000_0003))\n"
-            " print_u(math.f64_bits(v))\n\n"
-            'test "installed std math sqrt":\n'
-            " assert(math.f64_bits(math.sqrt(math.f64_from_bits(0x3ff0_0000_0000_0003))) == 0x3ff0_0000_0000_0001)\n"
-            " assert(math.sqrt_f32(4.0) == 2.0)\n",
-            encoding="utf-8",
-        )
-        run(["qq", "check"], cwd=app_dir, env=env_path)
-        run(["qq", "build", "--release", "-o", str(out_bin)], cwd=app_dir, env=env_path)
-        exec_math = run([str(out_bin)], cwd=app_dir, env=env_no_std)
-        assert exec_math.stdout.strip() == str(0x3FF0_0000_0000_0001), (
-            f"unexpected math binary output: {exec_math.stdout!r}"
-        )
+    # Interrupt activation. The retry below must work in the same prefix.
+    fail = WORK / "mv"
+    fail.write_text("#!/bin/sh\nexit 73\n")
+    fail.chmod(0o755)
+    run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX)], cwd=WORK,
+        env=dict(env, PATH=f"{WORK}:{env['PATH']}"), expect_rc=73)
+    fail.unlink()
+    assert f'export PATH="{PREFIX}/bin:$PATH"' in install()
+    assert list(FAKE_HOME.iterdir()) == [rc] and rc.read_text() == "export FOO=bar\n"
+    assert (PREFIX / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
+    assert not list((PREFIX / "std").rglob(".DS_Store"))
+    assert "OK:" in install("--check")
+    link = WORK / "qq_symlink"
+    link.symlink_to(PREFIX / "bin/qq")
+    binaries = [str(link), "qq"]
+    if (ROOT / "bin/qq-a64").exists():
+        binaries.append("qq-a64")
+    for binary in binaries:
+        result = run([binary, "find", "parse decimal", "--json"], cwd=WORK, env=env)
+        assert any(row.get("name") == "Parser.parse_f64" for row in json.loads(result.stdout))
+    version = run(["qq", "--version"], cwd=WORK, env=env).stdout.strip().removeprefix("qq ")
+    check_project(env)
 
-        test_res = run(["qq", "test"], cwd=app_dir, env=env_path)
-        assert "1 passed" in test_res.stdout or "ok 1" in test_res.stdout, (
-            f"unexpected qq test output: {test_res.stdout!r}"
-        )
-
-        saf_res = run(["qq", "safety", "--json"], cwd=app_dir, env=env_path)
-        saf = json.loads(saf_res.stdout)
-        assert saf.get("ok") is True, f"qq safety --json not ok: {saf}"
-        assert saf.get("root_unsafe_blocks", -1) == 0, f"expected 0 root_unsafe_blocks in app: {saf}"
-        assert saf.get("possible_leaks", -1) == 0, f"expected 0 leaks in app: {saf}"
-        checks_passed += 1
-
-        # 9) Verify opt-in --modify-path (idempotent add + clean remove on isolated FAKE_HOME)
-        run(
-            ["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--modify-path"],
-            cwd=ROOT,
-            env=base_env(),
-        )
-        zshrc_after_1 = (FAKE_HOME / ".zshrc").read_text(encoding="utf-8")
-        assert f'export PATH="{PREFIX}/bin:$PATH"' in zshrc_after_1
-        # Re-run --modify-path to verify idempotence (no duplicate block)
-        run(
-            ["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--modify-path"],
-            cwd=ROOT,
-            env=base_env(),
-        )
-        zshrc_after_2 = (FAKE_HOME / ".zshrc").read_text(encoding="utf-8")
-        assert zshrc_after_2 == zshrc_after_1, "--modify-path was not idempotent"
-        # Uninstall with --modify-path removes both prefix and rc block cleanly
-        run(
-            ["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--uninstall", "--modify-path"],
-            cwd=ROOT,
-            env=base_env(),
-        )
-        assert not PREFIX.exists(), f"--uninstall left behind {PREFIX}"
-        zshrc_after_un = (FAKE_HOME / ".zshrc").read_text(encoding="utf-8")
-        assert "qq installer" not in zshrc_after_un and "export FOO=bar" in zshrc_after_un
-        checks_passed += 1
-
-        # 10) Verify plain install + plain --uninstall + idempotent second --uninstall + safety guards
-        PREFIX.mkdir()
-        license_file = PREFIX / "LICENSE"
-        # Even an identical license can belong to an unrelated project.
-        shutil.copyfile(ROOT / "LICENSE", license_file)
-        run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX)], cwd=ROOT, env=base_env(), expect_rc=1)
-        assert license_file.read_bytes() == (ROOT / "LICENSE").read_bytes() and not (PREFIX / "bin").exists()
-        license_file.unlink()
-        run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX)], cwd=ROOT, env=base_env())
-        assert PREFIX.exists()
-        run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--uninstall"], cwd=ROOT, env=base_env())
-        assert not PREFIX.exists(), f"plain --uninstall left behind {PREFIX}"
-        # Second --uninstall is idempotent
-        run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--uninstall"], cwd=ROOT, env=base_env())
-        # Safety guards: refuse / and refuse non-qq directory
-        run(["sh", str(INSTALL_SH), "--prefix", "/", "--uninstall"], cwd=ROOT, env=base_env(), expect_rc=1)
-        NON_QQ_DIR.mkdir(parents=True, exist_ok=True)
-        (NON_QQ_DIR / "keep.txt").write_text("precious", encoding="utf-8")
-        run(
-            ["sh", str(INSTALL_SH), "--prefix", str(NON_QQ_DIR), "--uninstall"],
-            cwd=ROOT,
-            env=base_env(),
-            expect_rc=1,
-        )
-        assert (NON_QQ_DIR / "keep.txt").read_text(encoding="utf-8") == "precious"
-        checks_passed += 1
-
-        check_source_build()
-        checks_passed += 1
-
-    finally:
-        SANDBOX.cleanup()
-
-    elapsed = time.perf_counter() - t0
-    print(f"=== qq scripts/install.sh Verification ({elapsed:.2f}s) ===")
-    print(f"PASS: {checks_passed}/11 end-to-end installer, PATH/symlink std/ discovery, workflow & uninstall checks")
-    return 0
+    install("--modify-path")
+    changed = rc.read_text()
+    assert f'export PATH="{PREFIX}/bin:$PATH"' in changed
+    install("--modify-path")
+    assert rc.read_text() == changed
+    cache = PREFIX / "pkg"
+    cache.mkdir()
+    (cache / "keep").write_text("cached")
+    check_update(version, env)
+    install("--uninstall", "--modify-path")
+    install("--uninstall")
+    assert rc.read_text() == "export FOO=bar\n"
+    assert list(PREFIX.iterdir()) == [cache] and (cache / "keep").read_text() == "cached"
+    shutil.rmtree(cache)
+    install()
+    install("--uninstall")
+    install("--uninstall")
+    assert not PREFIX.exists()
+    print("PASS: installed SDK, PATH, source builds, package updates, integrity failure and uninstall")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with SANDBOX:
+        main()

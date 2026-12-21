@@ -2511,11 +2511,12 @@ main() uses alloc io:
  if r2.as_str() != "v2_longer": out.push("fs_atomic_val;")
  if try_fs_excl(f0.as_str()): out.push("fs_excl_overwrote;")
 
- // NUL byte path & root remove_all refusal
- use np = str.buf_new(); np.push(f0.as_str()); np.push_byte(0); np.push("x")
+ np = f"{f0.as_str()}\\x00x"
  if fs.exists(np.as_str()): out.push("fs_nul_exists;")
- ra_root = true; fs.remove_all("/") !io: ra_root = false
- if ra_root: out.push("fs_rm_root;")
+ // A rejected directory target must leave its contents intact.
+ dot = f"{root}/."
+ refused = false; fs.remove_all(dot.as_str()) !io: refused = true
+ if !refused || !fs.is_file(f0.as_str()): out.push("fs_rm_dot;")
 
  // 3) std/os & std/io guards
  if os.env("") != none || os.env("PATH\\x00x") != none: out.push("os_env_nul;")
@@ -3400,15 +3401,16 @@ main() uses alloc io:
  for i..150: h.push((i * 53 + 17) % 37)
  prev = 0
  for _..150:
-  cur = h.pop() ?? 999999
+  cur = h.pop() else { out.push("heap_u64_short;"); break }
   if cur < prev { out.push("heap_u64_order;"); break }
   prev = cur
  if !h.is_empty() || h.pop() != none: out.push("heap_u64_end;")
  imin = (0x8000_0000_0000_0000) as int; imax = (0x7fff_ffff_ffff_ffff) as int
  mh = collections.max_heap_i64()
  for x in [imin, imax, 0, -1, 1, imin, imax]: mh.push(x)
- if (mh.pop() ?? 0) != imax || (mh.pop() ?? 0) != imax || (mh.pop() ?? 0) != 1 || (mh.pop() ?? 0) != 0 || (mh.pop() ?? 0) != -1 || (mh.pop() ?? 0) != imin || (mh.pop() ?? 0) != imin:
-  out.push("heap_i64_ext;")
+ for want in [imax, imax, 1, 0, -1, imin, imin]:
+  got = mh.pop() else { out.push("heap_i64_short;"); break }
+  if got != want { out.push("heap_i64_ext;"); break }
  e0 uint[0]
  fh0 = collections.heapify<uint>(e0[..], |a, b| a < b)
  if !fh0.is_empty(): out.push("heapify_empty;")

@@ -481,5 +481,6 @@ pub enum Expr {
     Lambda {
         params: Vec<LambdaParam>,
         body: Vec<StmtId>,
+        move_captures: bool,
     },
 }

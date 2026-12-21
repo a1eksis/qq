@@ -20,9 +20,6 @@ _TC_BIN = 11     // && || << >> + / % ^ |
 _TC_TIGHT = 12   // . .. ?. ?[ ++ -- -> => @ ~ ! ? * & - < >
 
 _is_ws(b byte) bool: b in ' ', '\t', '\r'
-_is_id0(b byte) bool: ('a' <= b <= 'z') || ('A' <= b <= 'Z') || b == '_'
-_is_id(b byte) bool: _is_id0(b) || ('0' <= b <= '9')
-_is_dig(b byte) bool: '0' <= b <= '9'
 
 /// Scans past a quoted literal starting at `i` (`"` or `'`); if `raw`, `\` does not escape.
 _scan_quote(s str, i uint, q byte, raw bool) uint:
@@ -81,7 +78,7 @@ _scan_line_comment(s str, stop_at_newline bool = false) (uint, bool):
    continue
   if b == '/' && i + 1 < s.len && s[i + 1] == '/':
    return (i, false)
-  prev_id = _is_id(b)
+  prev_id = str.is_alnum(b)
   i++
  (s.len, false)
 
@@ -110,12 +107,12 @@ _scan_num(s str, st uint) uint:
  is_hex = s[st] == '0' && i < s.len && (s[i] == 'x' || s[i] == 'X')
  while i < s.len:
   b = s[i]
-  if _is_id(b):
+  if str.is_alnum(b):
    if !is_hex && (b == 'e' || b == 'E') && i + 1 < s.len && (s[i + 1] == '+' || s[i + 1] == '-'):
     i += 2
     continue
    i++
-  elif b == '.' && i + 1 < s.len && _is_dig(s[i + 1]):
+  elif b == '.' && i + 1 < s.len && str.is_digit(s[i + 1]):
    i++
   else:
    break
@@ -136,7 +133,7 @@ _scan_punct(s str, st uint) uint:
 
 /// True if placing byte `b` immediately after byte `a` could fuse into a different token.
 _would_fuse(a byte, b byte) bool:
- if _is_id(a) && _is_id(b): return true
+ if str.is_alnum(a) && str.is_alnum(b): return true
  if a == '/' && b == '/': return true
  if a == '+' && (b == '+' || b == '='): return true
  if a == '-' && (b == '-' || b == '=' || b == '>'): return true
@@ -237,8 +234,8 @@ _fmt_code_line(line str, mode uint, sb *Buf, depth, braces uint) (uint, uint):
   elif b == '"' || b == '\'':
    i = _scan_quote(line, i, b, false)
    tc = _TC_LIT
-  elif _is_id0(b):
-   while i < line.len && _is_id(line[i]): i++
+  elif str.is_alpha(b):
+   while i < line.len && str.is_alnum(line[i]): i++
    w = line[st..i]
    // As in the lexer, `max=` and `min=` cannot be operators inside parentheses or brackets.
    max_name = depth == braces && saw_ws && (ptc == _TC_WORD || ptc == _TC_CLOSE) && (w == "max" || w == "min")
@@ -247,7 +244,7 @@ _fmt_code_line(line str, mode uint, sb *Buf, depth, braces uint) (uint, uint):
     tc = _TC_MAXEQ
    else:
     tc = _TC_WORD
-  elif _is_dig(b):
+  elif str.is_digit(b):
    i = _scan_num(line, st)
    tc = _TC_WORD
   else:
@@ -271,7 +268,7 @@ _fmt_code_line(line str, mode uint, sb *Buf, depth, braces uint) (uint, uint):
   elif ang > 0 && ((tc == _TC_SEP && cs == ";") || tc == _TC_LBRACE || tc == _TC_RBRACE || tc == _TC_COLON || tc == _TC_EQ || (tc == _TC_BIN && (cs == "&&" || cs == "||"))): ang = 0
   // If the space before `=` must stay, keep the one after it too. `min =x` binds two fields.
   if cs == "=" && (prev_max || (braces > 0 && ptc == _TC_NONE)): tc = _TC_TIGHT
-  cur_sh = braces > 0 && tc == _TC_EQ && cs == "=" && i < line.len && _is_id0(line[i]) && (ptc == _TC_LBRACE || saw_ws)
+  cur_sh = braces > 0 && tc == _TC_EQ && cs == "=" && i < line.len && str.is_alpha(line[i]) && (ptc == _TC_LBRACE || saw_ws)
   if !prev_sh && ((cur_sh && saw_ws) || _need_space(mode, ptc, ps, saw_ws, tc, cs)): sb.push_byte(' ')
   sb.push(cs)
   prev_sh = cur_sh

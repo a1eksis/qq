@@ -3,25 +3,18 @@
 import cli_aux.*; import pool.*
 struct Flags:
  target, opt, out, hdr_out, def_out, filter, affected str
- release, unchecked, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl bool
- stack_limit uint
+ release, unchecked, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl, strict_borrows bool
+ stack_limit, interleave uint
  files, pargs Vec<str>
-
-_usage():
- io.eprint("qq "); io.eprint(qq_version()); io.eprintln(" <cmd> [flags] [files...]   qq help <cmd>")
- io.eprintln("c=check --compact | t=test --fail-only | d=test --diff --fail-only")
- io.eprintln("s=sigs --no-deps --lines | m=map --summary | x=context --dense | v=verify --brief")
- io.eprintln("build | run | sym Name | refs Name | impact Name | ownership Name [--full] | std [mod] | find terms | explain E### | fmt | doc | audit | safety | cost | init | serve | lsp | version")
- io.eprintln("get | add | rm | sync | tidy | list | pkg-verify | cache | info")
 
 main() int uses io alloc mem sync net:
  n = os.argc()
- if n <= 1 { _usage(); return 0 }
+ if n <= 1 { help.usage(); return 0 }
  cmd = os.argv(1)
- if cmd in "-h","--help" { _usage(); return 0 }
+ if cmd in "-h","--help" { help.usage(); return 0 }
  if cmd == "help":
   if n >= 3: return help.cmd_help(os.argv(2))
-  _usage(); return 0
+  help.usage(); return 0
  if cmd in "-V","--version","version" { io.print("qq "); io.println(qq_version()); return 0 }
  for hi in 2..n:
   ha = os.argv(hi)
@@ -29,11 +22,10 @@ main() int uses io alloc mem sync net:
   if ha in "-h","--help": return help.cmd_help(cmd)
  if cmd=="explain": return cmd_explain(2,n)
  if pkg_mod.is_pkg_cmd(cmd): return pkg_mod.run_pkg(cmd, 2, n)
- if cmd == "init":
-  if n < 3 { io.eprintln("usage: qq init <name>"); return 2 }
-  return init.run_init(os.argv(2))
+ if cmd == "init": return init.run_init(n)
  if cmd == "serve": return serve.run(2,n)
  if cmd == "lsp": return lsp.run_lsp()
+ if cmd == "update": return cli_update.run(2, n)
  if cmd == "fmt": return cmd_fmt(2, n)
  if cmd in "check","c": return cmd_check(2,n,cmd=="c")
  if cmd in "sigs","s": return cmd_sigs(2,n,cmd=="s")
@@ -51,7 +43,7 @@ main() int uses io alloc mem sync net:
  if cmd in "build","run": return _cmd_compile(cmd,2,n)
  if cmd in "test","t","d": return _cmd_test(2,n,cmd)
  io.eprint("qq: unknown command '"); io.eprint(cmd); io.eprintln("'")
- _usage()
+ help.usage()
  2
 
 _is_a64(t str) bool: t in "aarch64","arm64","macho","fast"
@@ -122,6 +114,8 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
    fl.has_sl = true
   elif a == "--warn-leaks": fl.warn_leaks = true
   elif a == "--timings": fl.timings = true
+  elif interp_dpor.parse_interleave(a, &fl.interleave): if fl.interleave == ast.NO { io.eprintln("qq: invalid --interleave value"); fl.target = "ERR"; return fl }
+  elif a == "--strict-borrows": fl.strict_borrows = true
   elif is_test && a == "--fail-only": fl.fail_only = true
   elif is_test && a == "--json": fl.as_json = true
   elif is_test && a == "--diff": fl.diff = true
@@ -327,7 +321,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
   use args=vec.with_cap<str>(fl.pargs.len+1)
   args.push(fl.files[0])
   for i..fl.pargs.len: args.push(fl.pargs[i])
-  use ir=interp.run_fn_os(&sm,sm.main_fn,args.as_slice(),fl.release)
+  use ir=interp.run_fn_os(&sm,sm.main_fn,args.as_slice(),fl.release,fl.interleave,fl.strict_borrows)
   t3=os.now_ns()
   if fl.timings: print_timings(t1-t0,t2-t1,"run",t3-t2,t3-t0)
   if ir.stdout.len>0: io.print(ir.stdout.as_str())
@@ -465,12 +459,12 @@ _cmd_test(st,n uint,cmd str) int:
    fid=cases[ti]; idx_s=fmt_u(&sp,ti)
    ok=false; skipped=false
    if use_interp:
-    if res=interp.test_fn(&sm,fid,fl.as_json,fl.release): ok=res
+    if res=interp.test_fn(&sm,fid,fl.as_json,fl.release,fl.interleave,fl.strict_borrows): ok=res
     else { skipped=true; ok=true }
    else: ok=_exec_test_idx(wasm,fl.as_json,bin,js_p,idx_s)==0
    if ok&&fl.diff:
     if diff_tgt.len>0: ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==0
-    if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json,fl.release) ?? true
+    if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json,fl.release,fl.interleave,fl.strict_borrows) ?? true
    if !ok { failed++; skipped=false }
    elif skipped: skips++
    if fl.as_json:

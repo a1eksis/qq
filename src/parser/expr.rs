@@ -23,6 +23,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_expr(&mut self) -> ExprId {
         let sp = self.cur().span; if !self.enter_nest() { return self.expr(Expr::Int(0), sp); }
+        let outer = std::mem::take(&mut self.in_list_item);
         let mut lhs = self.parse_bin(1);
         let mut steps = 0;
         while self.eat(&TokKind::QQ) {
@@ -33,6 +34,7 @@ impl Parser<'_> {
         }
         self.depth -= steps;
         if self.eat(&TokKind::Catch) { let arms = self.parse_catch_arms(); let propagate = self.eat(&TokKind::Question); let start = self.arena.get_expr(lhs).1; lhs = self.expr(Expr::Catch { inner: lhs, arms, propagate }, start); }
+        self.in_list_item = outer;
         self.depth -= 1;
         lhs
     }
@@ -94,7 +96,10 @@ impl Parser<'_> {
     fn parse_in_list(&mut self, val: ExprId) -> ExprId {
         let items = if self.eat(&TokKind::LParen) {
             let outer = std::mem::take(&mut self.no_inline_catch);
+            // In a comma-optional list, `move || { ... }` already denotes two items.
+            let item = std::mem::replace(&mut self.in_list_item, true);
             let v = self.with_flags(false, false, |p| p.parse_csv(&TokKind::RParen, |p| Some(p.parse_bin(4))));
+            self.in_list_item = item;
             self.no_inline_catch = outer;
             self.expect(&TokKind::RParen, "`)`");
             v
@@ -321,6 +326,12 @@ impl Parser<'_> {
 
     fn parse_primary_inner(&mut self) -> ExprId {
         let start = self.cur().span;
+        if !self.in_list_item && matches!(&self.cur().kind, TokKind::Ident(s) if s == "move")
+            && self.peek(1).kind == TokKind::OrOr && self.peek(2).kind == TokKind::LBrace
+        {
+            self.bump();
+            return self.parse_lambda(start, true);
+        }
         let simple = match &self.cur().kind {
             TokKind::Int(v) => Some(Expr::Int(*v)),
             TokKind::Float(v) => Some(Expr::Float(*v)),
@@ -361,7 +372,7 @@ impl Parser<'_> {
                 let body = self.with_brace(|p| p.parse_block_in(true, false));
                 self.expr(Expr::Trust { is_arena, body }, start)
             }
-            TokKind::Pipe | TokKind::OrOr => self.parse_lambda(start),
+            TokKind::Pipe | TokKind::OrOr => self.parse_lambda(start, false),
             TokKind::LParen => {
                 if let Some(cast) = self.try_parse_paren_cast(start) { return cast; }
                 self.bump();
@@ -424,7 +435,7 @@ impl Parser<'_> {
         self.expr(Expr::StructLit { ty, fields }, start)
     }
 
-    fn parse_lambda(&mut self, start: Span) -> ExprId {
+    fn parse_lambda(&mut self, start: Span, move_captures: bool) -> ExprId {
         let mut params = Vec::new();
         if !self.eat(&TokKind::OrOr) {
             self.bump(); // `|`
@@ -446,6 +457,6 @@ impl Parser<'_> {
             let e = self.parse_expr();
             vec![self.arena.stmt(Stmt::Expr(e), self.arena.get_expr(e).1)]
         };
-        self.expr(Expr::Lambda { params, body }, start)
+        self.expr(Expr::Lambda { params, body, move_captures }, start)
     }
 }

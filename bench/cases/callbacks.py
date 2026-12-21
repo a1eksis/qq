@@ -31,6 +31,18 @@ _SHADOW = """cb=finish
 
 
 CASES = [
+    _case("move_source", """run() uses alloc:
+ b=str.buf_new()
+ cb=move || { b.len }
+ _=b.len""", "err:E123"),
+    _case("move_view", """make() uses alloc:
+ b=str.repeat("x",1)
+ view=b.as_str()
+ move || { view.len }""", "err:E122"),
+    _case("move_close", """run() uses alloc:
+ b=str.buf_new()
+ cb=move || { b.close() }
+ cb()""", "err:E123"),
     _case("repeat", """run(p *str.Buf) uses alloc:
  cb=append
  cb(p)

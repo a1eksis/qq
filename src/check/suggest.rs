@@ -61,20 +61,33 @@ impl<'a> Choice<'a> {
 }
 
 impl Checker<'_> {
-    // Only repair a lone void call in a statement if. A leading with(x) would become a scope.
+    // Void calls separated by statement boundaries cannot be record fields.
     pub(super) fn if_block_error(&mut self, arena: &Arena, id: ExprId, fields: &[LitField]) -> bool {
-        let [LitField { name: None, value, .. }] = fields else { return false };
-        if self.expr_ty[value.0 as usize] != self.types.void { return false; }
-        let (Expr::Call { callee, .. }, call) = arena.get_expr(*value) else { return false };
-        let (Expr::Ident(name), ident) = arena.get_expr(*callee) else { return false };
-        if name == "with" { return false; }
         let span = arena.get_expr(id).1;
         let Some(f) = self.sm.files.get(span.file.0 as usize) else { return false };
         let open = span.start as usize;
         let Some(head) = f.src.get(..open) else { return false };
         let Some(prefix) = head.trim_end_matches([' ', '\t']).strip_suffix(':') else { return false };
-        if f.src.get(open..ident.start as usize).map(str::trim_end) != Some("{")
-            || f.src.get(call.end as usize..span.end as usize).map(str::trim_start) != Some("}") { return false; }
+        let mut end = open;
+        for field in fields {
+            if field.name.is_some() || self.expr_ty[field.value.0 as usize] != self.types.void { return false; }
+            let (Expr::Call { callee, .. }, call) = arena.get_expr(field.value) else { return false };
+            let mut root = *callee;
+            while let Expr::Field { base, .. } = arena.get_expr(root).0 { root = *base; }
+            let (Expr::Ident(name), ident) = arena.get_expr(root) else { return false };
+            // A leading with(x) would become a scope after removing the colon.
+            if name == "with" || ident.file != span.file { return false; }
+            let Some(gap) = f.src.get(end..ident.start as usize) else { return false };
+            if end == open {
+                if gap.trim_end() != "{" { return false; }
+            } else {
+                let sep = gap.trim();
+                if sep != ";" && !(sep.is_empty() && gap.contains('\n')) { return false; }
+            }
+            end = call.end as usize;
+        }
+        let Some(tail) = f.src.get(end..span.end as usize).and_then(|s| s.strip_suffix('}')) else { return false };
+        if !matches!(tail.trim(), "" | ";") { return false; }
         if !arena.stmts.iter().any(|(s, _)| matches!(s,
             Stmt::If { then_body, elifs, else_body, .. } if elifs.is_empty() && else_body.is_empty()
             && then_body.len() == 1 && matches!(arena.get_stmt(then_body[0]).0, Stmt::Expr(x) if *x == id)
@@ -132,7 +145,7 @@ impl Checker<'_> {
 
     pub(super) fn suggest_member(&mut self, ctx: &FnCtx, span: Span, ty: TyId, name: &str, call: bool) {
         let mut choice = Choice::new(name);
-        if let Some((sid, _)) = self.types.struct_id_of(ty) {
+        if let Some((sid, _)) = self.types.source_record(ty) {
             choice.fields(self, ctx, sid, call);
         } else if !call && (self.types.is_slice_like(ty) || matches!(self.types.get(ty), Ty::Array { .. })) {
             choice.add("len"); choice.add("ptr");

@@ -15,12 +15,14 @@ def check(qq, wd):
     app = wd / "app.qq"
     app.write_text("""import helper
 leaf(x uint) uint: x+2
-relay(x uint) uint: helper.leaf(x)
+relay(x uint) uint { f=helper.leaf; f(x) }
 apply(f fn(uint) uint) uint: f(1)
 identity<T>(x T) T: x
 test "same": assert(false)
 test "same": assert(relay(identity(3))==4)
-test "known": assert(helper.leaf(1)==2)
+test "known":
+ cb=move || { identity(1) }
+ assert(helper.leaf(1)==2)
 test "callback": assert(apply(leaf)==3)
 test "local": assert(leaf(1)==3)
 """)
@@ -35,7 +37,7 @@ test "local": assert(leaf(1)==3)
 
     assert selected("helper.leaf") == ["same", "known", "callback"]
     assert selected("app.leaf") == ["callback", "local"]
-    assert selected("identity") == ["same", "callback"]
+    assert selected("identity") == ["same", "known", "callback"]
     assert selected("helper.leaf", "-k", "o") == ["known"]  # -k alone would also select "local".
     for name in ("leaf", "missing"):
         assert selected(name, status=1) == ["<affected>"]

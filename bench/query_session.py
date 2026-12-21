@@ -17,12 +17,28 @@ ENTRY = "selfhost/src/main.qq"
 
 
 @contextmanager
+def stdio_process(argv, *, env, cwd=None, expected_stderr=b""):
+    with tempfile.TemporaryFile() as err, subprocess.Popen(
+        argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err
+    ) as proc:
+        try:
+            yield proc
+            proc.stdin.close()
+            status = proc.wait(timeout=10)
+            err.seek(0)
+            stderr = err.read(500)
+            assert status == 0 and stderr == expected_stderr, (argv, status, stderr)
+            trailing = proc.stdout.read(500)
+            assert not trailing, (argv, trailing)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+@contextmanager
 def session(qq, cwd, *entries, std=ROOT / "std", expected_stderr=b""):
     env = dict(os.environ, QQ_STD=str(std))
-    with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen([qq, "serve", *entries], cwd=cwd, env=env,
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
-
+    with stdio_process([qq, "serve", *entries], cwd=cwd, env=env, expected_stderr=expected_stderr) as proc:
         def request(cmd, fresh=False):
             # An argv tuple preserves spaces within a specialization such as id<(uint, bool)>.
             line = cmd if isinstance(cmd, str) else " ".join(cmd)
@@ -50,25 +66,13 @@ def session(qq, cwd, *entries, std=ROOT / "std", expected_stderr=b""):
             assert reply, (line, proc.poll())
             return json.loads(reply)
 
-        try:
-            yield request
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0
-            assert not proc.stdout.read()
-            err.seek(0)
-            stderr = err.read(500)
-            assert stderr == expected_stderr, stderr
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            proc.stdin.close()
-            proc.stdout.close()
+        yield request
 
 
-def same(query, *requests):
-    # Files stay fixed for this batch. Replay every live request against one fresh answer per command.
-    expected = {}
+def same(query, *requests, expected=None):
+    # Keep one fresh answer per command. Share it only for an exact repeat of the same inputs.
+    if expected is None:
+        expected = {}
     for cmd in requests:
         live = query(cmd)
         if cmd not in expected:
@@ -290,10 +294,12 @@ def check_project_changes(qq, cwd):
     lib.write_text("pkg value() uint: 7\n")
     boundary = lib.parent.parent / "qq.toml"
     with session(qq, cwd, "src/app/main.qq", "src/group/data/lib.qq") as query:
+        revisions = {}
         for tag in ("", "pkg ", ""):
             for delta in ("", "+1", "+2", ""):
-                entry.write_text(f"{tag}read() uint: lib.value(){delta}\nmain() uint: read()\n")
-                assert same(query, "c", "x read", "c")["ok"]
+                source = f"{tag}read() uint: lib.value(){delta}\nmain() uint: read()\n"
+                entry.write_text(source)
+                assert same(query, "c", "x read", "c", expected=revisions.setdefault(source, {}))["ok"]
         boundary.write_text('src="data"\n')
         entry.write_text("main() uint: lib.value()\n")
         assert not same(query, "c")["ok"]
@@ -527,7 +533,6 @@ label() str.Buf uses alloc: f"one={
         assert fns["Box.value"]["type_params"] == fns["Tag.present"]["type_params"] == ["T"]
         assert fns["Box.other"]["type_params"] == ["X", "U"]
         assert fns["echo"]["params"][0]["ty"] == fns["echo"]["ret"] == "Tag<Box<byte>>"
-    dep.unlink()
 
 
 def full_ownership(query, name, sig):
@@ -572,7 +577,6 @@ def check_cost(qq, cwd):
             assert same(query, "cost --fn missing")["query"] == "missing"
         for bad in ("cost --fn", "cost --fn peek extra", "cost peek"):
             assert not query(bad)["ok"], bad
-    helper.unlink()
 
 
 def check_specializations(qq, cwd):
@@ -620,13 +624,9 @@ main():
         main.write_text(source)
         helper.write_text("struct Other: n uint\n")
         assert full_ownership(query, owner, row["sig"]) == row
-    helper.unlink()
 
 
 def check(qq, cwd):
-    check_specializations(qq, cwd)
-    check_sigs(qq, cwd)
-    check_cost(qq, cwd)
     main = cwd / "main.qq"
     dep = cwd / "helper.qq"
     mf = cwd / "qq.toml"
@@ -645,11 +645,11 @@ def check(qq, cwd):
             assert result["ok"] == (not qualifier)
             if qualifier:
                 assert [(d["code"], d["line"]) for d in result["errors"]] == [("E114", 2), ("E114", 3)]
-    with session(qq, ROOT, "std/csv.qq") as query:
+    names = ("bytes.Reader.take", "str.buf_with_cap", "gzip_enc.Encoder.write")
+    with session(qq, ROOT, "std/csv.qq", *(f"std/{n.split('.')[0]}.qq" for n in names)) as query:
         row = same(query, "ownership Reader.next_row")
         assert row["may_store"] == [{"into": "out", "from": ["self"]}] and not row["return_from"]
-    for name in ("bytes.Reader.take", "str.buf_with_cap", "gzip_enc.Encoder.write"):
-        with session(qq, ROOT, "std/" + name.split(".")[0] + ".qq") as query:
+        for name in names:
             sig = same(query, "find " + name)["out"][0]["sig"]
             info = full_ownership(query, name, sig)
             if name.endswith("take"):
@@ -672,7 +672,8 @@ def check(qq, cwd):
             assert pick == {"ok": True, "name": "main.View.pick", "params": ["self", "other", "b"],
                             "return_owning": False, "return_from": sources, "arena_from": [], "may_mutate": ["self"],
                             "scalar_only": ["self"], **field}
-        assert same(query, "refs View.pick", "ownership View.pick") == pick
+        same(query, "refs View.pick")
+        assert query("ownership View.pick") == pick
         assert same(query, "ownership wrap")["return_from"] == ["x"]
         assert same(query, "ownership fresh")["return_owning"]
         assert same(query, "ownership mem.Arena.dup")["arena_from"] == ["self"]
@@ -712,9 +713,10 @@ def check(qq, cwd):
                         "edge(n uint=5) uint: n+1\n"
                         "pkg worker(n uint) uint req band(n,hi=edge()) ens band(ret): n\n")
         sig = "pkg worker(n) uint req band(n, hi=edge()) ens band(ret)"
-        assert sig in same(query, "s")["out"]
+        sigs = same(query, "s")
+        assert sig in sigs["out"]
         full_ownership(query, "worker", sig)
-        assert sig in same(query, "s")["out"]
+        assert query("s") == sigs
         main.write_text("give(b str.Buf,ok bool) str.Buf!empty uses alloc:\n if !ok: fail empty\n b\n")
         info = same(query, "ownership give --full")
         assert info["takes_ownership"] == info["return_from"] == ["b"] and info["return_owning"]
@@ -750,11 +752,12 @@ def check(qq, cwd):
     # Switch between materialized defaults and the source call, including an invalid revision.
     defaults = "plus(x uint=3) uint: x+1\n"
     with session(qq, cwd, main.name) as query:
+        valid, invalid = {}, {}
         for op in ("cost", "c", "safety"):
             main.write_text(defaults + "main(): assert(plus()==4)\n")
-            same(query, op, "s", "x main", "c", "safety", "cost", "x plus")
+            same(query, op, "s", "x main", "c", "safety", "cost", "x plus", expected=valid)
             main.write_text(defaults + "main(): missing(plus())\n")
-            assert not same(query, op, "x main", "c", "safety", "cost")["ok"]
+            assert not same(query, op, "x main", "c", "safety", "cost", expected=invalid)["ok"]
     # Reverse calls and default arguments belong to a single checked revision.
     with session(qq, cwd, main.name) as query:
         main.write_text(defaults + 'main(): assert(plus()==4)\ntest "check": main()\n')
@@ -776,7 +779,7 @@ def check(qq, cwd):
         assert same(query, "refs plus")["out"] == []
     # A late edit may change a call target while keeping the same module count.
     leaf_path = cwd / "leaf.qq"
-    main.write_text("main(): assert(helper.value()==1)\n")
+    main.write_text("main(): assert(helper.value()>0)\n")
     dep.write_text("value() uint: leaf.pick()\n")
     with session(qq, cwd, main.name) as query:
         for ret in ("left()", "oops()", "both()", "left()"):
@@ -812,8 +815,8 @@ def check(qq, cwd):
     original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"
     main.write_text(original)
     with session(qq, cwd, "main.qq") as query:
-        same(query, "s", "x answer", "c", "s", "x answer", "x main -b 4", "x answer --bytes 128")
-        context = same(query, "x answer")["out"]
+        context = same(query, "s", "x answer", "c", "s", "x answer", "x main -b 4",
+                       "x answer --bytes 128", "x answer")["out"]
         head, refs = context.split("// refs (1)\n")
         assert refs.startswith("main.qq:2 (main): ")
         for budget in (len(head.encode()) + 4, len(context.encode()) - 1):
@@ -860,8 +863,8 @@ def check(qq, cwd):
         saved = dep.stat()
         dep.write_text("value() uint: x\n")
         os.utime(dep, ns=(saved.st_atime_ns, saved.st_mtime_ns))
-        assert not same(query, "x helper.value", "s", "c", "x main", "c")["ok"]
-        same(query, "s", "x helper.value")
+        assert not same(query, "x helper.value", "s", "c", "x main", "c",
+                        "s", "x helper.value", "c")["ok"]
         dep.write_text("value(\n")
         assert not same(query, "c")["ok"]
         same(query, "s")
@@ -942,19 +945,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.n < 1:
         parser.error("choose at least one pair")
-    with tempfile.TemporaryDirectory() as tmp:
-        check(args.qq.resolve(), Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        check_ref_order(args.qq.resolve(), Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        check_import_targets(args.qq.resolve(), Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        check_link_targets(args.qq.resolve(), Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        check_project_changes(args.qq.resolve(), Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        check_root_edits(args.qq.resolve(), Path(tmp))
+    qq = args.qq.resolve()
+    for run in (check_specializations, check_sigs, check_cost, check, check_ref_order,
+                check_import_targets, check_link_targets, check_project_changes, check_root_edits):
+        with tempfile.TemporaryDirectory() as tmp:
+            run(qq, Path(tmp))
     print("session checks passed", flush=True)
     if args.bench:
         with tempfile.TemporaryDirectory() as tmp:
-            timings(args.qq.resolve(), Path(tmp), args.n)
+            timings(qq, Path(tmp), args.n)

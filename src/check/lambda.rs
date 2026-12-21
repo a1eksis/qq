@@ -103,7 +103,7 @@ impl Checker<'_> {
         }
         if missing { return self.types.error; }
         if !exp_fnptr {
-            let caps = self.find_lambda_captures(arena, ctx, params, body);
+            let caps = self.find_lambda_captures(arena, ctx, params, body, false);
             if exp_clos.is_some() || !caps.is_empty() {
                 return self.check_closure_lambda(arena, ctx, id, params, ptys, body, caps, exp_ret, exp_clos, span);
             }
@@ -125,28 +125,14 @@ impl Checker<'_> {
         let fid = if let Some(&(existing, _)) = self.lambda_fns.get(&key) {
             existing
         } else {
-            let fid = FnId(self.fns.len() as u32);
-            let name = format!("__lam_{}", fid.0);
+            let name = format!("__lam_{}", self.fns.len());
+            let sig_params = params.iter().zip(&ptys).map(|(lp, &pt)| (lp.name.clone(), pt, false)).collect();
+            let fid = self.register_lambda(ctx, body, span, name, sig_params, exp_ret);
             let mut lctx = FnCtx::default();
             lctx.reset(Some(fid), ctx.module, None, false);
             lctx.type_subst = ctx.type_subst.clone();
             lctx.push_scope();
             for (lp, &pt) in params.iter().zip(&ptys) { lctx.scopes.push((lp.name.clone(), pt)); }
-            let sig_params = params.iter().zip(&ptys).map(|(lp, &pt)| (lp.name.clone(), pt, false)).collect();
-            let sig = FnSig {
-                id: fid, module: ctx.module, recv: None, recv_enum: None, name, params: sig_params, defaults: Vec::new(),
-                ret: exp_ret.unwrap_or(self.types.void), ret_inferred: exp_ret.is_none(),
-                fallible: false, errs_explicit: None, errs: ErrSet::new(),
-                declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
-                is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
-                trust_blocks: 0, sole_write: false, doc: String::new(), span,
-            };
-            self.fns.push(sig);
-            self.fn_bodies.push((fid, ctx.module, Vec::new(), Vec::new(), body.to_vec()));
-            self.dirty.push(true);
-            self.callers.push(Vec::new());
-            self.eff_callees.push(Vec::new());
-            if !ctx.type_subst.is_empty() { self.fn_type_subst.insert(fid, ctx.type_subst.clone()); }
             self.lambda_fns.insert(key, (fid, Effects::EMPTY));
             let bt = self.check_block(arena, &mut lctx, body, exp_ret);
             let rty = exp_ret.unwrap_or_else(|| lctx.inferred_ret.unwrap_or(bt));
@@ -191,9 +177,14 @@ impl Checker<'_> {
             self.tuple_map.insert(elems.to_vec(), id);
             id
         };
-        // A forward-declared element can change layout while retaining its type ID.
+        self.layout_inline_record(sid)
+    }
+
+    // A forward-declared element can change layout while retaining its type ID.
+    pub(super) fn layout_inline_record(&mut self, sid: StructId) -> TyId {
         let (mut off, mut max_al) = (0u64, 1u64);
-        for (i, &ty) in elems.iter().enumerate() {
+        for i in 0..self.types.structs[sid.0 as usize].fields.len() {
+            let ty = self.types.structs[sid.0 as usize].fields[i].ty;
             let lay = self.types.layout(ty); let al = lay.align.max(1);
             off = align_up(off, al);
             self.types.structs[sid.0 as usize].fields[i].offset = off;

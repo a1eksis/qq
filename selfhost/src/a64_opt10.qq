@@ -1,7 +1,7 @@
 /// Phase-6 AArch64 post-emit optimizer: PC-relative FP literal pooling (`ldr d, #rel`),
 /// loop-carried FP-slot scalar promotion with bounded-array disjointness proof,
 /// generalized natural-loop Machine LICM, and post-emit single-cold-block shrink-wrapping.
-import a64_asm.*; import a64_opt7.*; import a64_opt9.*; import a64_opt12.*
+import a64_asm.*; import a64_opt7.*; import a64_opt9.*; import a64_opt12.*; import a64_opt14
 
 struct FpLitState: cnt uint, orig uint[64], vals uint[64], dt byte[64]
 
@@ -264,7 +264,7 @@ _licm10_run(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *Vec<
        if can_s && lm > k + 1:
         key = w & 0xffffffe0; rf = 31; for q..ha_n { if ha_w[q] == key { rf = ha_r[q] as uint; break } }
         if rf == 31 && free_m != 0 && ph_n < 16 { rf = ctz(free_m); free_m &= free_m - 1; ph[ph_n] = (key | rf) as word; ph_n++; if ha_n < 16 { ha_w[ha_n] = key; ha_r[ha_n] = rf as byte; ha_n++ } }
-        if rf < 31 { apply_sub_bb(wp, mp, k + 1, lm, rd, rf, ret_x1); wp[k] = 0 }
+        if rf < 31 { apply_sub_bb(wp, mp, k + 1, lm, rd, rf, ret_x1); wp[k] = 0; res |= 2 }
      elif (l_wr & (1 << 29)) == 0 && (w & 0x3f000000) == 0x39000000 && (w & 0x00c00000) != 0 && ((w >> 5) & 31) == 29 && (w & 31) < 31 && (w & 31) != 29:
       sz = 1 << (w >> 30); off = ((w >> 10) & 0xfff) * sz
       if !fp_wr_hi && off >= 16 && off + sz <= 2048 && (!has_nf_st || off + sz <= mn_esc):
@@ -362,18 +362,20 @@ _cold_sw_apply(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *V
     lg = (lg & ~idg) | iug
    if !sw_ok: break
  if !sw_ok || (!is_cs_only && cbn == 0) || (used_cs & ~cs_m) != 0: return false
+ if !is_cs_only && !a64_opt14.has_hot_exit14(mp, tot, nb, cb_a.ptr, cbn): return false
  dead_am = (if is_cs_only && !ret_x1: 0xfe else: 0xfc) & ~(nc_rw | in_arg_m); for z..10 { interf[z] &= ~dead_am }
  for ci in 1..cbn { v = cb_a[ci]; j = ci; while j > 0 && (mp[tot + cb_a[j - 1]] & 0xffff) > (mp[tot + v] & 0xffff) { cb_a[j] = cb_a[j - 1]; j-- }; cb_a[j] = v }
- cbs_a uint[8]; insp_a uint[8]; cbg_a uint[8]; ex_cb bool[8]; any_ex = false
+ cbs_a uint[8]; insp_a uint[8]; cbg_a uint[8]; ex_cb byte[8]; any_ex = false
  for ci..cbn:
   cb = cb_a[ci]; if cb == 0 { return false }
   cbm = mp[tot + cb]; cbs = cbm & 0xffff; cbe = (cbm >> 16) & 0xffff; cs0b = (cbm >> 32) & 0xffff; cs1b = (cbm >> 48) & 0xffff
-  is_ex = cs0b == 0xffff && cs1b == 0xffff
+  is_ep_ex = cs1b == 0xffff && cs0b < nb && a64_opt14.is_pure_ep_bb(wp, mp, is_epi.ptr, tot, nb, cs0b)
+  is_ex = (cs0b == 0xffff && cs1b == 0xffff) || is_ep_ex
   if (!is_ex && cs0b == 0xffff) || cs0b == cb || cs1b == cb { return false }
-  ex_cb[ci] = is_ex; lk_cb = cbe; trust { for k in cbs..cbe { if wp[k] != 0: lk_cb = k } }; if lk_cb >= cbe { return false }
+  ex_cb[ci] = if is_ep_ex: 2 elif is_ex: 1 else: 0; lk_cb = cbe; trust { for k in cbs..cbe { if wp[k] != 0: lk_cb = k } }; if lk_cb >= cbe { return false }
   if is_ex:
    lw_cb = trust { wp[lk_cb] as uint }; ltk = trust { mp[lk_cb] >> 56 }
-   ok_ex = lw_cb == 0xd65f03c0 || (lw_cb == 0xd503201f && (ltk == 4 || ltk == 6)) || (lw_cb != 0xd503201f && (lw_cb & 0xfc000000) == 0x14000000 && (br_tgt9(lk_cb, lw_cb) < 0 || (br_tgt9(lk_cb, lw_cb) as uint) >= tot))
+   ok_ex = is_ep_ex || lw_cb == 0xd65f03c0 || (lw_cb == 0xd503201f && (ltk == 4 || ltk == 6)) || (lw_cb != 0xd503201f && (lw_cb & 0xfc000000) == 0x14000000 && (br_tgt9(lk_cb, lw_cb) < 0 || (br_tgt9(lk_cb, lw_cb) as uint) >= tot))
    if !ok_ex: return false
    trust { for k in cbs..cbe { wk = wp[k] as uint; if wk != 0 && ((wk & 0xffe0001f) == 0xd4200000 || (mp[k] >> 56) == 10) { return false } } }
    cbs_a[ci] = cbs; insp_a[ci] = cbe; cbg_a[ci] = (trust { mp[o_gi + cb] } & 0x7fffffff) & used_cs; any_ex = true; continue
@@ -398,13 +400,14 @@ _cold_sw_apply(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *V
  rmap byte[10]; taken = 0; n_cs_avail = 0; pool_m = if is_cs_only: 0x3ffff else: 0x3fffc
  for r in 19..29 { if (cs_m & (1 << r)) != 0: n_cs_avail++ }
  for i..10 { rmap[i] = 31; if (used_cs & (1 << (19 + i))) != 0 { avail = pool_m & ~(interf[i] | taken); if avail == 0 { return false }; nr = ctz(avail); taken |= 1 << nr; rmap[i] = nr as byte } }
- trust { for k in body..tot { if any_ex { sk = false; for ci..cbn { if ex_cb[ci] && k >= cbs_a[ci] && k < insp_a[ci] { sk = true; break } }; if sk: continue }; w = wp[k] as uint; if w == 0 || (is_epi[k >> 6] & (1 << (k & 63))) != 0 { continue }; nw = w; for i..10 { if rmap[i] < 31 { nw = rename_gpr9(nw, 19 + i, rmap[i] as uint); if nw == 0: return false } } } }
- for ci..cbn { if ex_cb[ci]: continue; sc = 0; for i..10 { if (cbg_a[ci] & (1 << (19 + i))) != 0: sc++ }; if sc > n_cs_avail: return false }
- trust { for k..body { wp[k] = 0 }; for k in body..tot { if any_ex { sk = false; for ci..cbn { if ex_cb[ci] && k >= cbs_a[ci] && k < insp_a[ci] { sk = true; break } }; if sk: continue }; if (is_epi[k >> 6] & (1 << (k & 63))) != 0 { wp[k] = 0; continue }; w = wp[k] as uint; if w == 0 { continue }; nw = w; for i..10 { if rmap[i] < 31: nw = rename_gpr9(nw, 19 + i, rmap[i] as uint) }; wp[k] = nw as word }; for k in body..tot { w = wp[k] as uint; if w != 0xd503201f && (w & 0xfc000000) == 0x14000000 { t = br_tgt9(k, w); if t >= (body as int) && (t as uint) < tot { tu = t as uint; while tu < tot && wp[tu] == 0 { tu++ }; if tu < tot && (wp[tu] as uint) == 0xd65f03c0: wp[k] = 0xd65f03c0 as word } } } }
+ trust { for k in body..tot { if any_ex { sk = false; for ci..cbn { if ex_cb[ci] != 0 && k >= cbs_a[ci] && k < insp_a[ci] { sk = true; break } }; if sk: continue }; w = wp[k] as uint; if w == 0 || (is_epi[k >> 6] & (1 << (k & 63))) != 0 { continue }; nw = w; for i..10 { if rmap[i] < 31 { nw = rename_gpr9(nw, 19 + i, rmap[i] as uint); if nw == 0: return false } } } }
+ for ci..cbn { if ex_cb[ci] != 0: continue; sc = 0; for i..10 { if (cbg_a[ci] & (1 << (19 + i))) != 0: sc++ }; if sc > n_cs_avail: return false }
+ trust { for k..body { wp[k] = 0 }; for k in body..tot { if any_ex { sk = false; for ci..cbn { if ex_cb[ci] != 0 && k >= cbs_a[ci] && k < insp_a[ci] { sk = true; break } }; if sk: continue }; if (is_epi[k >> 6] & (1 << (k & 63))) != 0 { wp[k] = 0; continue }; w = wp[k] as uint; if w == 0 { continue }; nw = w; for i..10 { if rmap[i] < 31: nw = rename_gpr9(nw, 19 + i, rmap[i] as uint) }; wp[k] = nw as word }; for k in body..tot { if any_ex { sk = false; for ci..cbn { if ex_cb[ci] != 0 && k >= cbs_a[ci] && k < insp_a[ci] { sk = true; break } }; if sk: continue }; w = wp[k] as uint; if w != 0xd503201f && (w & 0xfc000000) == 0x14000000 { t = br_tgt9(k, w); if t >= (body as int) && (t as uint) < tot { tu = t as uint; while tu < tot && wp[tu] == 0 { tu++ }; if tu < tot && (wp[tu] as uint) == 0xd65f03c0: wp[k] = 0xd65f03c0 as word } } } }
  ci = cbn
  while ci > 0:
   ci--; pre word[18]; pre_n = 0
-  if ex_cb[ci]:
+  if ex_cb[ci] != 0:
+   if ex_cb[ci] == 2: a64_opt14.emit_ex_ep14(words, fixups, trap_brs, sw, sf, st_tr, cbs_a[ci], insp_a[ci], cs_n, ep_ldp, cs_w)
    for q..(cs0 + cs_n) { pre[pre_n] = trust { p_w[q] } as word; pre_n++ }
    for i..10 { if (cbg_a[ci] & (1 << (19 + i))) != 0 { pre[pre_n] = (0xaa0003e0 | ((rmap[i] as uint) << 16) | (19 + i)) as word; pre_n++ } }
    splice_ph(words, fixups, trap_brs, sw, words.len - sw, sf, st_tr, cbs_a[ci], 1 << 30, pre.ptr, pre_n); continue
@@ -440,7 +443,7 @@ _peep_cold_sw_body(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pm
     if (w & 0xfffffc1f) == 0xd61f0000 || (w & 0x9f000000) == 0x10000000 { sw_ok = false; break }; if is_cs_only: continue
     is_m = w != 0xd503201f && (((w & 0x1f800000) == 0x11000000 && (((w >> 5) & 31) == 29 || ((w >> 5) & 31) == 31 || ((w & 0x20000000) == 0 && (w & 31) == 31))) || ((((w >> 25) & 15) & 5) == 4 && (((w >> 5) & 31) == 29 || ((w >> 5) & 31) == 31)))
     if first_br == tot { if w == 0xd65f03c0 || (w & 0xffe0001f) == 0xd4200000 || (w != 0xd503201f && (w & 0x1c000000) == 0x14000000 && (w & 0xfc000000) != 0x94000000 && (w & 0xfffffc1f) != 0xd63f0000) { first_br = k } elif (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000 || is_m { sw_ok = false; break } }
-    elif is_m && w != ep_ldp { is_ce = false; for q..cs_n { if w == cs_w[q] { is_ce = true; break } }; if !is_ce { n_stk++; if n_stk > 4 { sw_ok = false; break } } }
+    elif is_m && w != ep_ldp { is_ce = false; for q..cs_n { if w == cs_w[q] { is_ce = true; break } }; if !is_ce { n_stk++; if n_stk > 16 { sw_ok = false; break } } }
     if (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000 { nc_all++; if nc_all > 10 { sw_ok = false; break } }
   if !is_cs_only { if sw_ok { for fi in sf..fixups.len { fidx = fixups.ptr[fi].idx; if fidx >= sw + body && fidx < sw + tot { fk = fixups.ptr[fi].kind; if (fk == FX_FN || fk == FX_RT || fk == FX_IMP || fk == FX_EXT) && !fixups.ptr[fi].tail { if fidx < sw + first_br { sw_ok = false; break }; nc_all++; if nc_all > 10 { sw_ok = false; break } } } } }; if sw_ok && nc_all == 0 { if n_stk == 0 && tot <= 200 && cs_n <= 2 { is_cs_only = true } else { sw_ok = false } } elif sw_ok && first_br == tot { sw_ok = false } }
  if sw_ok && _cold_sw_apply(words, fixups, trap_brs, pmp, sw, body, tot, sf, st_tr, pb_r, cs0, cs_n, cs_m, ep_ldp, in_arg_m, p_w.ptr, cs_w.ptr, is_cs_only, has_fp, ret_x1, cfg_nb, tp_br): return true
@@ -485,7 +488,7 @@ _peep_cold_sw_body(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pm
      if ext_b { ew = e_w[en - 1] as uint; oo = (((ew & 0x03ffffff) << 38) as int) >> 38; no = oo + (exit_k as int) - ((gn + en - 1) as int); e_w[en - 1] = ((ew & 0xfc000000) | ((no as uint) & 0x03ffffff)) as word }
      if fi_ex != 0xffffffff: fixups.ptr[fi_ex].idx = sw + gn + en - 1
      for q..gn { wp[q] = g_w[q] }; for q..en { wp[gn + q] = e_w[q] }; for q..eg_pn { wp[gn + en + q] = p_w[q] as word }; for q in (gn + en + eg_pn)..cont { wp[q] = 0 }; return true
- false
+ has_br && a64_opt14.peep_multi_guard_sw(words, fixups, trap_brs, sw, body, tot, sf, st_tr, pn, cs_n, cs_m, ep_ldp, p_w.ptr, cs_w.ptr, ret_x1)
 
 /// Post-emit cold-block shrink-wrapping: zero-array prologue pre-filter + cold-block / entry-guard rewrite.
 peep_cold_call_sw(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *Vec<uint>, sw, body, sf, st_tr uint, has_jtab, ret_x1 bool, cfg_nb *uint, has_br bool, in_arg_m uint, tp_br *uint) bool uses alloc mem:

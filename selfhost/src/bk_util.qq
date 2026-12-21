@@ -215,3 +215,71 @@ pure_drop(sm *Sema, id uint) bool:
  if k == EK_ADDROF { ae = sm.ctx.exprs[ex.a]; ark = sm.einfo[ex.a].rk; return ae.kind == EK_IDENT && (ark == RK_LOCAL || ark == RK_SELF || ark == RK_GLOBAL || ark == RK_SELF_FIELD) }
  if k == EK_TRUST && ex.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[ex.a]]; return st.kind == SK_EXPR && pure_drop(sm, st.a) }
  k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB || ex.a == BO_MUL) && pure_drop(sm, ex.b) && pure_drop(sm, ex.c)
+
+// Only substitute standard functions without contracts or receiver effects.
+pkg str_fn(sm *Sema,fid,n uint,fallible bool=false) str:
+ f=sm.fns[fid]
+ if f.recv!=NO || f.par_n!=n || f.fallible!=fallible || f.req_n!=0 || f.ens_n!=0: return ""
+ if f.module>=sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return ""
+ if sm.ctx.mods[f.module].name in "str","std_str","std/str": f.name else: ""
+
+// The unpack fast path needs an ordinary source view and a one-byte literal delimiter.
+_split_once_byte(sm *Sema,eid uint) (uint,uint,bool):
+ ex=sm.ctx.exprs[eid]
+ if ex.kind!=EK_CALL || ex.ival!=2 || drop_plan.has_temp(sm,eid) || drop_plan.expr_acts(sm,eid).1!=0: return (NO,0,false)
+ ci=sm.einfo[ex.a]
+ if ci.rk!=RK_FN: return (NO,0,false)
+ fnm=str_fn(sm,ci.r1,2)
+ rev=fnm=="rsplit_once"
+ if !rev && fnm!="split_once": return (NO,0,false)
+ src=sm.call_arg(eid,0); sep=sm.ctx.exprs[sm.call_arg(eid,1)]
+ if sep.kind!=EK_STR || sep.s.len!=1 || sm.tys[sm.einfo[src].ty].kind==K_ARRAY || drop_plan.has_temp(sm,src): return (NO,0,false)
+ (src,sep.s[0] as uint,rev)
+
+// Only bypass the general expression emitter for a pair of string views.
+// A discarded destination still evaluates its fallback expression.
+pkg struct Split:
+ src,ch,left,right,first,last uint, rev bool
+
+pkg is_local(sm *Sema,id,lid uint) bool:
+ sm.ctx.exprs[id].kind==EK_IDENT && sm.einfo[id].rk==RK_LOCAL && sm.einfo[id].r1==lid
+
+pkg split_plan(sm *Sema,sid uint,redirect uint=NO) ?Split:
+ si=sm.sinfo[sid]
+ if si.flag || si.extra!=2 || si.var_id==NO || si.var_ty==NO: return none
+ ty=sm.tys[si.var_ty]
+ if ty.kind!=K_STRUCT: return none
+ fs=sm.structs[ty.a].f_s
+ if sm.sfields[fs].ty!=T_STR || sm.sfields[fs+1].ty!=T_STR: return none
+ if sm.sfields[fs].off!=0 || sm.sfields[fs+1].off!=16: return none
+ if drop_plan.unp_drops_of(sm,sid).1!=0 || drop_plan.stmt_acts(sm,sid).1!=0: return none
+ left=sm.tids[si.var_id]; right=if redirect!=NO: redirect else: sm.tids[si.var_id+1]
+ new_l=left==NO || sm.unpack_new(si,0)
+ new_r=right==NO || sm.unpack_new(si,1)
+ if !new_l && drop_plan.rep_act(sm,sid,0).lid!=NO: return none
+ if !new_r && drop_plan.rep_act(sm,sid,1).lid!=NO: return none
+
+ rx=sm.ctx.exprs[sm.ctx.stmts[sid].c]
+ if rx.kind==EK_IF && redirect==NO:
+  d=sm.ctx.ifs[rx.a]
+  if !d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n==0: return none
+  yes=sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+  if yes.kind!=SK_EXPR || !is_local(sm,yes.a,sm.if_var[rx.a]): return none
+  end=sm.ctx.stmts[sm.ctx.ids[d.eb_s+d.eb_n-1]]
+  if !(end.kind in SK_CONT,SK_BREAK,SK_RETURN,SK_FAIL): return none
+  src,ch,rev=_split_once_byte(sm,d.cond)
+  if src==NO: return none
+  return Split{=src =ch =left =right first=NO last=NO =rev}
+
+ if rx.kind!=EK_COALESCE || !new_l || !new_r: return none
+ src,ch,rev=_split_once_byte(sm,rx.a)
+ if src==NO: return none
+ bx=sm.ctx.exprs[rx.b]
+ if bx.kind!=EK_STRUCT || bx.c!=2: return none
+ order=sm.einfo[rx.b].ord_s
+ first=sm.ctx.lfields[bx.b].val; last=sm.ctx.lfields[bx.b+1].val
+ if sm.tids[order]==1 { tmp=first; first=last; last=tmp }
+ if sm.ctx.exprs[last].kind!=EK_STR: return none
+ if sm.ctx.exprs[first].kind!=EK_STR:
+  if sm.ctx.exprs[src].kind!=EK_IDENT || sm.einfo[src].rk!=RK_LOCAL || !is_local(sm,first,sm.einfo[src].r1): return none
+ Split{=src =ch =left =right =first =last =rev}

@@ -87,7 +87,7 @@ impl Checker<'_> {
                     && let Some(tty) = self.rf_eval_type(arena, base, ec)
                 {
                     let count = match *self.types.get(tty) {
-                        Ty::Struct(s) if name == "fields" => {
+                        Ty::Struct(s) if name == "fields" && self.types.source_record(tty).is_some() => {
                             let sid = s.0 as usize;
                             if self.types.structs[sid].fields.is_empty() { self.step_mono_types_from(0, 0, false); }
                             self.types.structs[sid].fields.len()
@@ -442,13 +442,13 @@ impl Checker<'_> {
             Expr::AddrOf(x) => Expr::AddrOf(self.rf_expand_expr(arena, x, ec, lim)),
             Expr::Deref(x) => Expr::Deref(self.rf_expand_expr(arena, x, ec, lim)),
             Expr::GenericRef { base, type_args } => Expr::GenericRef { base: self.rf_expand_expr(arena, base, ec, lim), type_args: type_args.iter().map(|t| self.rf_expand_te(t, ec)).collect() },
-            Expr::Lambda { params, body } => {
+            Expr::Lambda { params, body, move_captures } => {
                 let mark = ec.scope.len();
                 let ps: Vec<LambdaParam> = params.into_iter().map(|p| { ec.scope.push(p.name.clone()); LambdaParam { name: p.name, ty: p.ty.map(|t| self.rf_expand_te(&t, ec)), span: p.span } }).collect();
                 let saved = ec.brk_flag.take();
                 let b2 = self.rf_expand_stmts(arena, &body, ec, lim);
                 ec.brk_flag = saved; ec.scope.truncate(mark);
-                Expr::Lambda { params: ps, body: b2 }
+                Expr::Lambda { params: ps, body: b2, move_captures }
             }
             lit => lit,
         };

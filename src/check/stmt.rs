@@ -49,7 +49,7 @@ impl Checker<'_> {
             let (pt, uf) = (self.fns[fi].params[pi].1, self.fns[fi].params[pi].2);
             let kind = self.closure_bounds.inferred.get(&(fid, pi)).copied().map_or(BindingKind::Local, BindingKind::Closure);
             ctx.bind(&self.fns[fi].params[pi].0, pt, kind);
-            if uf && let Some((s, _)) = self.types.struct_id_of(pt) {
+            if uf && let Some((s, _)) = self.types.source_record(pt) {
                 ctx.withs.push((self.fns[fi].params[pi].0.clone(), s));
             }
         }
@@ -202,10 +202,12 @@ impl Checker<'_> {
             }
             Stmt::Assign { target, op, value } => self.check_assign(arena, ctx, *target, *op, *value, span),
             Stmt::IncDec { target, .. } => {
+                let before = self.diags.items.len();
                 let tt = self.check_expr(arena, ctx, *target, None);
                 self.check_std_field_write(arena, ctx, *target);
                 if matches!(self.types.get(tt), Ty::Ptr { .. }) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
                 self.check_mutation(arena, ctx, *target, span);
+                self.check_operands(ctx, &[tt], span, before, false);
             }
             Stmt::Return(val) => self.check_return_val(arena, ctx, *val, span),
             Stmt::Fail(tag) => self.check_fail(ctx, tag, span),
@@ -276,7 +278,7 @@ impl Checker<'_> {
             }
             Stmt::With(e) => {
                 let et = self.check_expr(arena, ctx, *e, None);
-                if let Some((s, _)) = self.types.struct_id_of(et) {
+                if let Some((s, _)) = self.types.source_record(et) {
                     let key = format!("__with_{}_{}", s.0, sid.0);
                     ctx.define(&key, et);
                     if ctx.report { self.stmt_with_key.insert(sid, (key.clone(), s)); }
@@ -306,9 +308,8 @@ impl Checker<'_> {
     }
 
     fn check_assign(&mut self, arena: &Arena, ctx: &mut FnCtx, target: ExprId, op: AssignOp, value: ExprId, span: Span) {
-        if matches!(op, AssignOp::Div | AssignOp::Rem) {
-            ctx.used_effects = ctx.used_effects.union(Effects::DIV);
-        }
+        if matches!(op, AssignOp::Div | AssignOp::Rem) { ctx.used_effects = ctx.used_effects.union(Effects::DIV); }
+        let before = self.diags.items.len();
         let existing_ty = if let (Expr::Ident(name), _) = arena.get_expr(target) {
             if name == "_" {
                 self.check_expr_inner(arena, ctx, value, None, MODE_DISCARD);
@@ -348,9 +349,7 @@ impl Checker<'_> {
                 if ctx.report { self.expr_res.insert(target, ExprRes::Local(name.clone())); }
                 return;
             }
-        } else {
-            Some(self.check_expr(arena, ctx, target, None))
-        };
+        } else { Some(self.check_expr(arena, ctx, target, None)) };
         let Some(tt) = existing_ty else { return };
         self.expr_ty[target.0 as usize] = tt;
         self.check_std_field_write(arena, ctx, target);
@@ -368,6 +367,7 @@ impl Checker<'_> {
             self.closure_assignment(arena, ctx, Some(target), value, vt, rhs_exp);
             self.check_compat_expr(arena, ctx, value, vt, rhs_exp, span);
         }
+        if !matches!(op, AssignOp::Set | AssignOp::QQ) { self.check_operands(ctx, &[tt], span, before, false); }
     }
 
     fn check_return_val(&mut self, arena: &Arena, ctx: &mut FnCtx, val: Option<ExprId>, span: Span) {

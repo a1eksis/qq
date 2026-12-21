@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 
 from query_session import same, session
@@ -37,14 +38,22 @@ other(outcome str) str: outcome
         assert names("destination missing") == []
 
 
-def check(exe, wd):
-    def run(*args, std=wd, status=0):
+def check(qq, qqc, wd):
+    def run(*args, std=wd, status=0, exe=qq):
         p = subprocess.run([exe, *args], cwd=wd, env=dict(os.environ, QQ_STD=str(std)),
                            capture_output=True, text=True, timeout=8)
         assert p.returncode == status and not p.stderr, (args, p)
         return json.loads(p.stdout) if "--json" in args else p.stdout
 
-    check_words(exe, wd)
+    # Of the commands here, only long-form sigs has an independent seed implementation.
+    def listings(*commands):
+        for cmd in commands:
+            yield cmd, partial(run, *cmd)
+            if qqc and cmd[0] == "sigs":
+                yield cmd, partial(run, *cmd, exe=qqc)
+
+    forward = qqc or qq
+    check_words(forward, wd)  # Forwarded serve and fresh find must agree.
     # Reverse creation order, plus private names, private receivers and test bodies.
     for name in ("z", "a"):
         (wd / f"{name}.qq").write_text(r"""struct Box: _pad byte, size uint
@@ -82,15 +91,15 @@ pkg Box.hidden() uint: HIDDEN
     label = r'"雪 \"item\"\n"'
     bridge = "extern bridge(use: int, left, right byte, with) int"
     hidden = {"_hidden", "Box.hidden", "Hidden.peek"}
-    for cmd in (("std", "a"), ("std", "a", "--all"), ("s", "a.qq"),
-                ("sigs", "a.qq"), ("sigs", "--layout", "a.qq")):
-        text = run(*cmd)
+    for cmd, show in listings(("std", "a"), ("std", "a", "--all"), ("s", "a.qq"),
+                              ("sigs", "a.qq"), ("sigs", "--layout", "a.qq")):
+        text = show()
         show_all = cmd[0] == "s" or "--all" in cmd
         if show_all:
             assert "pkg const HIDDEN" in text and "pkg struct Hidden<T>" in text and "pkg Box.hidden()" in text, text
         assert "select<T>(cb Fn(T) T uses io, mem T, other T) T" in text
         assert bridge in text and "batches(left, right: [3][]byte) uint" in text, text
-        fns = run(*cmd, "--json")["modules"][0]["fns"]
+        fns = show("--json")["modules"][0]["fns"]
         defaults = {f["name"]: [p.get("default") for p in f.get("params", ())] for f in fns}
         assert defaults.keys() & hidden == (hidden if show_all else set()), fns
         assert defaults["Box.label"] == ["false", "0", label], defaults
@@ -104,26 +113,26 @@ pkg Box.hidden() uint: HIDDEN
     assert f"### `{bridge}`" in doc, doc
     assert '### ```marker(s str = "`a` ``b``") str```' in doc and '### `Box.pack(x str) uint`' in doc, doc
     assert run("find", "hidden", "--json") == run("find", "pack", "absent", "--json") == []
-    for cmd in (("s", "--pub"), ("sigs", "--pub"), ("map", "--lines")):
+    for _, show in listings(("s", "--pub"), ("sigs", "--pub"), ("map", "--lines")):
         for flags in ((), ("--json",)):
-            listing = str(run(*cmd, *flags, "a.qq"))
+            listing = str(show(*flags, "a.qq"))
             assert "Box.pack" in listing and "hidden" not in listing.lower(), listing
     assert "hidden" not in "\n".join(doc).lower()
     for args in ((), ("  ",), ("--all",)):
-        assert run("find", *args, "--json", status=2)["errors"][0]["code"] == "E001"
+        assert run("find", *args, "--json", status=2, exe=forward)["errors"][0]["code"] == "E001"
 
     # --pub hides private fields and receivers without changing public offsets.
-    cmd = ("sigs", "--layout", "--no-deps", "a.qq")
-    assert "_pad" in run(*cmd)
-    text = run(*cmd, "--pub")
-    assert "tracked(cb Fn() uint uses div) uint" in text, text
-    assert "size@8" in text and "Box.pack(" in text and "Pair<T>.read" in text, text
-    assert not any(s in text.lower() for s in ("_pad", "_cache", "hidden", "_inner")), text
-    mod = run(*cmd, "--pub", "--json")["modules"][0]
-    assert "Box.pack" in str(mod) and "hidden" not in str(mod).lower(), mod
-    assert all(not f["name"].startswith("_") for f in mod["fns"]), mod
-    assert [[f["name"] for f in s["fields"]] for s in mod["structs"]] == [["size"], ["val"]], mod
-    assert mod["structs"][0]["fields"][0]["offset"] == 8
+    for _, show in listings(("sigs", "--layout", "--no-deps", "a.qq")):
+        assert "_pad" in show()
+        text = show("--pub")
+        assert "tracked(cb Fn() uint uses div) uint" in text, text
+        assert "size@8" in text and "Box.pack(" in text and "Pair<T>.read" in text, text
+        assert not any(s in text.lower() for s in ("_pad", "_cache", "hidden", "_inner")), text
+        mod = show("--pub", "--json")["modules"][0]
+        assert "Box.pack" in str(mod) and "hidden" not in str(mod).lower(), mod
+        assert all(not f["name"].startswith("_") for f in mod["fns"]), mod
+        assert [[f["name"] for f in s["fields"]] for s in mod["structs"]] == [["size"], ["val"]], mod
+        assert mod["structs"][0]["fields"][0]["offset"] == 8
 
     std = ROOT / "std"
     real = run("find", "Buf.push", "--json", std=std)
@@ -167,7 +176,7 @@ pkg Box.hidden() uint: HIDDEN
     root = wd / "app"
     root.mkdir()
     entry = root / "main.qq"
-    with session(exe, wd, "app/main.qq", std=wd) as query:
+    with session(qq, wd, "app/main.qq", std=wd) as query:
         assert same(query, "find Box.pack")["out"] == rows
         pair, = same(query, "find a.Pair.read")["out"]
         assert (pair["name"], pair["sig"]) == ("Pair.read", "Pair<T>.read() T")
@@ -205,15 +214,15 @@ pkg Box.hidden() uint: HIDDEN
         assert not bad["ok"] and same(query, "refs oops") == bad
         assert same(query, "find Box.pack")["out"] == rows
     for cmd in ("sym", "context", "x"):
-        assert run(cmd, "oops", "--json", "app/main.qq", status=1) == bad
+        assert run(cmd, "oops", "--json", "app/main.qq", status=1, exe=forward) == bad
     # Parse-only signatures survive an undeclared effect. Checked reports share one diagnostic.
     entry.write_text("show(n=3): print_u(n)\n")
     fn, = run("s", "--json", entry, std=std)["modules"][0]["fns"]
     assert fn["params"][0]["default"] == "3"
     for cmd in ("sym", "context", "x", "refs"):
         run(cmd, "show", "--json", entry, std=std)
-    for cmd in (("sigs",), ("s", "--layout"), ("map",), ("m",), ("verify",), ("v", "--timings")):
-        err = run(*cmd, "--json", entry, std=std, status=1)
+    for _, show in listings(("sigs",), ("s", "--layout"), ("map",), ("m",), ("verify",), ("v", "--timings")):
+        err = show("--json", entry, std=std, status=1)
         assert not err["ok"] and err["errors"][0]["code"] == "E105", err
     for cmd in ("map", "verify"):
         assert run(cmd, "--unknown", "--json", status=2)["errors"][0]["code"] == "E001"
@@ -221,14 +230,14 @@ pkg Box.hidden() uint: HIDDEN
     (root / "support.qq").write_text("answer() uint: 7\n")
     entry.write_text("import support\nmain(): assert(support.answer()==7)\n")
     paths = ("app/main.qq", "./app/main.qq", entry, std / "bufio.qq", std / "bytes.qq")
-    for flags in ((), ("--layout",)):
-        mods = run("sigs", *flags, "--no-deps", "--json", *paths, std=std)["modules"]
+    for _, show in listings(("sigs",), ("sigs", "--layout")):
+        mods = show("--no-deps", "--json", *paths, std=std)["modules"]
         assert sorted(m["name"] for m in mods) == ["bufio", "bytes", "main"]
-    with session(exe, wd, *paths, std=std) as query:
+    with session(forward, wd, *paths, std=std) as query:
         assert same(query, "c", "s", "s")["out"] == run("s", paths[0], *paths[-2:], std=std)
     sdk = root / "std"
     sdk.symlink_to(wd, target_is_directory=True)
-    with session(exe, wd, std=sdk) as query:
+    with session(qq, wd, std=sdk) as query:
         assert same(query, "find pack")["out"] == rows
         sdk.unlink()
         sdk.symlink_to(std, target_is_directory=True)
@@ -251,21 +260,23 @@ pkg Box.hidden() uint: HIDDEN
               "enum Msg: One(data: []byte), Pair(a: []uint, b: []uint), End\n"
               "struct Groups: a, b: [3][]byte, c: []byte[3], fixed byte[3]\n"
               "enum Generic<T>: One(data: []T), Many(xs: [2][3][]T), End\n")
-    for flags in ((), ("--no-deps",)):
-        payload.write_text(source)
-        expected = run("sigs", "--layout", "--json", payload)
-        _, *rows = run("sigs", *flags, payload).splitlines()
-        assert "struct Chunks {use, with: []byte}" in rows, rows
-        assert "struct Groups {a, b: [3][]byte, c: []byte[3], fixed byte[3]}" in rows, rows
-        assert any("Many(xs: [2][3][]T)" in r for r in rows), rows
-        payload.write_text("\n".join(rows) + "\n")
-        assert run("sigs", "--layout", "--json", payload) == expected, rows
+    payload.write_text(source)
+    for _, show in listings(("sigs",)):
+        expected = show("--layout", "--json", payload)
+        for flags in ((), ("--no-deps",)):
+            _, *rows = show(*flags, payload).splitlines()
+            assert "struct Chunks {use, with: []byte}" in rows, rows
+            assert "struct Groups {a, b: [3][]byte, c: []byte[3], fixed byte[3]}" in rows, rows
+            assert any("Many(xs: [2][3][]T)" in r for r in rows), rows
+            payload.write_text("\n".join(rows) + "\n")
+            assert show("--layout", "--json", payload) == expected, rows
+            payload.write_text(source)
 
     api = wd / "api.qq"
     api.write_text("iface Task:\n run(use: [3][]byte, with uint) bool uses io\n reset()\n"
                    "iface Empty {}\niface _Hidden: read() uint\n")
-    for cmd in (("sigs",), ("sigs", "--layout"), ("s", "--pub"), ("s", "--layout")):
-        task, empty = run(*cmd, "--json", api)["modules"][0]["ifaces"]
+    for cmd, show in listings(("sigs",), ("sigs", "--layout"), ("s", "--pub"), ("s", "--layout")):
+        task, empty = show("--json", api)["modules"][0]["ifaces"]
         assert task["name"] == "Task" and empty["name"] == "Empty" and "methods" not in empty
         call, reset = task["methods"]
         assert call["name"] == "run" and call["ret"] == "bool" and reset["name"] == "reset"
@@ -281,7 +292,7 @@ if __name__ == "__main__":
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path)
     args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        check(args.qq.resolve(), args.qqc and args.qqc.resolve(), Path(tmp))
     for exe in filter(None, (args.qq, args.qqc)):
-        with tempfile.TemporaryDirectory() as tmp:
-            check(exe.resolve(), Path(tmp))
         print(f"{exe}: find passed")

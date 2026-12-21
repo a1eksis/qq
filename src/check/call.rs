@@ -98,7 +98,7 @@ impl Checker<'_> {
         }
         if let Some(im) = self.lookup_implicit_field(ctx, name) {
             let ft = self.implicit_field_ty(im);
-            if matches!(self.types.get(ft), Ty::FnPtr { .. } | Ty::Closure { .. }) {
+            if self.callable_field(ft) || matches!(im, ImplicitField::SelfField(s, _) if self.types.owned_invoke(s).is_some()) {
                 if ctx.report { self.expr_res.insert(call.callee, self.implicit_to_res(ctx, im)); }
                 self.expr_ty[call.callee.0 as usize] = ft;
                 return self.check_fn_ptr_call(ctx, ft, call);
@@ -154,9 +154,9 @@ impl Checker<'_> {
             self.check_named_args(ctx, ParamList::Iface(iid, midx), call);
             return iret;
         }
-        if let Some((sid, _)) = self.types.struct_id_of(bt) {
+        if let Some((sid, _)) = self.types.source_record(bt) {
             let field = self.types.structs[sid.0 as usize].field_index(name).map(|i| (i, self.types.structs[sid.0 as usize].fields[i].ty));
-            if let Some((i, ft)) = field && matches!(self.types.get(ft), Ty::FnPtr { .. } | Ty::Closure { .. }) {
+            if let Some((i, ft)) = field && self.callable_field(ft) {
                 if ctx.report { self.expr_res.insert(call.callee, ExprRes::FieldAccess(sid, i)); }
                 self.expr_ty[call.callee.0 as usize] = ft;
                 return self.check_fn_ptr_call(ctx, ft, call);
@@ -288,6 +288,7 @@ impl Checker<'_> {
     }
 
     fn check_fn_ptr_call(&mut self, ctx: &mut FnCtx, callee_ty: TyId, call: &CallSite<'_>) -> TyId {
+        if let Some(ret) = self.owned_call(ctx, callee_ty, call) { return ret; }
         let (n, ret, ceff) = match self.types.get(callee_ty) {
             Ty::FnPtr { params, ret } => (params.len(), *ret, Effects::EMPTY),
             Ty::Closure { params, ret, effects } => {

@@ -1,0 +1,275 @@
+/// AArch64 byte search and one-byte split lowering.
+import a64_asm.*; import a64_gen.*; import ast.*; import tys.*
+
+_ONES=0x0101010101010101
+
+pkg hoist_byte(g *AGen,ch uint):
+ a64_opt3.rec_hc(g,_ONES)
+ if ch!=0: a64_opt3.rec_hc(g,ch*_ONES)
+
+// x14 and x15 hold the original pointer and length, including on a miss.
+_load_local(g *AGen,lid uint):
+ if is_sp_param(g,lid):
+  ld_loc(g,14,g.sp_ptr[lid],T_U64)
+  ld_loc(g,15,g.sp_len[lid],T_U64)
+ elif is_ptr_param(g,lid):
+  ld_loc(g,14,g.sp_ptr[lid],T_U64)
+  g.a.ldp_off(14,15,14,0)
+ else:
+  off=g.loc_off[lid]
+  if off<=504 && (off&7)==0:
+   g.used_fp=true
+   if g.frameless || g.compact_sp: g.bail_fp=true
+   g.a.ldp_off(14,15,29,off as int)
+  else:
+   fp_addr(g,14,off)
+   g.a.ldp_off(14,15,14,0)
+
+// Loads `s[..hi]`, `s[lo..]`, or `s[lo..hi]` directly into `(x14, x15)` with bounds checks and zero stack temp.
+_load_slice(g *AGen,eid uint) bool:
+ sm=g.sm; ex=sm.ctx.exprs[eid]
+ if ex.kind!=EK_SLICE || drop_plan.has_temp(sm,eid) || !sm.is_str_like(sm.einfo[ex.a].ty): return false
+ ae=sm.ctx.exprs[ex.a]; aei=sm.einfo[ex.a]
+ if ae.kind!=EK_IDENT || aei.rk!=RK_LOCAL: return false
+ if (ex.b!=NO && (sm.einfo[ex.b].ty!=T_U64 || !a64_opt.is_call_free(sm,g.cur_fn,ex.b))) || (ex.c!=NO && (sm.einfo[ex.c].ty!=T_U64 || !a64_opt.is_call_free(sm,g.cur_fn,ex.c))): return false
+ lid=aei.r1
+ if ex.b==NO && ex.c!=NO:
+  rhi=a64_reg.pinned_read(g,ex.c)
+  if rhi!=0 && rhi!=14 && rhi!=15: _load_local(g,lid)
+  elif a64_reg.can_simple(sm,ex.c,T_U64) { _load_local(g,lid); _=a64_reg.try_emit_simple(g,ex.c,0); rhi=0 }
+  else { a64_expr.emit_coerce(g,ex.c,T_U64,0); _load_local(g,lid); rhi=0 }
+  if !g.unchecked { g.a.cmp(rhi,15); a64_chk.emit_trap_br(g,a64_chk.TRAP_BOUNDS,CC_HI,0) }
+  g.a.mov_reg(15,rhi); return true
+ if ex.b!=NO && ex.c==NO:
+  rlo=a64_reg.pinned_read(g,ex.b)
+  if rlo!=0 && rlo!=14 && rlo!=15: _load_local(g,lid)
+  elif a64_reg.can_simple(sm,ex.b,T_U64) { _load_local(g,lid); _=a64_reg.try_emit_simple(g,ex.b,0); rlo=0 }
+  else { a64_expr.emit_coerce(g,ex.b,T_U64,0); _load_local(g,lid); rlo=0 }
+  if !g.unchecked { g.a.cmp(rlo,15); a64_chk.emit_trap_br(g,a64_chk.TRAP_BOUNDS,CC_HI,0) }
+  g.a.add(14,14,rlo); g.a.sub(15,15,rlo); return true
+ if ex.b!=NO && ex.c!=NO:
+  if !a64_reg.can_simple(sm,ex.b,T_U64) || !a64_reg.can_simple(sm,ex.c,T_U64): return false
+  _load_local(g,lid)
+  rlo=a64_reg.pinned_read(g,ex.b); if rlo in 0,14,15 { _=a64_reg.try_emit_simple(g,ex.b,0); rlo=0 }
+  rhi=a64_reg.pinned_read(g,ex.c); if rhi in 0,14,15 || rhi==rlo { _=a64_reg.try_emit_simple(g,ex.c,1); rhi=1 }
+  if !g.unchecked { g.a.cmp(rhi,15); a64_chk.emit_trap_br(g,a64_chk.TRAP_BOUNDS,CC_HI,0); g.a.cmp(rlo,rhi); a64_chk.emit_trap_br(g,a64_chk.TRAP_BOUNDS,CC_HI,0) }
+  g.a.add(14,14,rlo); g.a.sub(15,rhi,rlo); return true
+ _load_local(g,lid); true
+
+_load_pair(g *AGen,eid uint):
+ sm=g.sm; ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]
+ if ex.kind==EK_STR:
+  ro=intern_ro(g,ex.s)
+  a64_rt.emit_ro_addr(&g.a,14,ro)
+  g.a.mov_imm64(15,ex.s.len)
+ elif ex.kind==EK_SLICE && _load_slice(g,eid): return
+ elif ex.kind==EK_IDENT && ei.rk==RK_LOCAL: _load_local(g,ei.r1)
+ else:
+  if a64_expr.is_addr(g,eid): a64_expr.emit_addr(g,eid)
+  else: a64_expr.emit_val(g,eid,0)
+  g.a.ldp_off(14,15,0,0)
+
+_store_view(g *AGen,lid,len_reg uint):
+ off=g.loc_off[lid]
+ if off<=504 && (off&7)==0:
+  g.used_fp=true
+  if g.frameless || g.compact_sp: g.bail_fp=true
+  g.a.stp_off(14,len_reg,29,off as int)
+ else:
+  fp_addr(g,17,off)
+  g.a.stp_off(14,len_reg,17,0)
+
+// Compare eight bytes at a time without reversing words in the hot loop; on a reverse hit,
+// use the borrow-free high-byte mask on x10 so lower zero bytes cannot corrupt CLZ.
+// The two fixups are an empty tail and a failed tail. A hit leaves the index in x0.
+_scan(g *AGen,cc bk_util.OptU,rev bool=false) (uint,uint):
+ e7f=encode_logical_imm(0x7f7f7f7f7f7f7f7f)
+ if rev:
+  g.a.mov_reg(0,15)
+  g.a.cmp_imm(0,8)
+ else:
+  g.a.movz(0,0,0)
+  g.a.subs_imm(16,15,8)
+ tail=g.a.reserve()
+ ones=a64_reg.load_imm64(g,17,_ONES)
+ ch=cc.v&255
+ pat=9
+ if !cc.ok: g.a.mul(9,9,ones)
+ elif ch==0: g.a.movz(9,0,0)
+ else: pat=a64_reg.load_imm64(g,9,ch*_ONES)
+
+ words=g.a.pos()
+ if rev:
+  g.a.sub_imm(16,0,8)
+  g.a.ldr_reg_u(10,14,16,8)
+ else: g.a.ldr_reg_u(10,14,0,8)
+ g.a.eor(10,10,pat)
+ // BICS computes (x-ones) & ~(x|low7), with independent SUB and ORR; keep x10 intact for rev hit.
+ g.a.sub(1,10,ones)
+ mr=if rev: 16 else: 10
+ g.a.log_imm(0xb2000000,mr,10,e7f)
+ g.a.rrr(0xea200000,1,1,mr)
+ word_hit=g.a.reserve()
+ if rev:
+  g.a.sub_imm(0,0,8)
+  g.a.cmp_imm(0,8)
+ else:
+  g.a.add_imm(0,0,8)
+  g.a.cmp(0,16)
+ g.a.b_cc(if rev: CC_HS else: CC_LS,(words as int)-(g.a.pos() as int))
+
+ if !cc.ok: g.a.log_imm(0x92000000,9,9,encode_logical_imm(0xff))
+ g.a.patch_cc_here(tail,CC_LO)
+ if !rev: g.a.cmp(0,15)
+ empty=g.a.reserve()
+ rest=g.a.pos()
+ if rev: g.a.sub_imm(0,0,1)
+ g.a.ldr_reg(10,14,0,1)
+ if cc.ok: g.a.cmp_imm(10,ch)
+ else: g.a.cmp(10,9)
+ byte_hit=g.a.reserve()
+ if rev: g.a.cbnz(0,(rest as int)-(g.a.pos() as int))
+ else:
+  g.a.add_imm(0,0,1)
+  g.a.cmp(0,15)
+  g.a.b_cc(CC_LO,(rest as int)-(g.a.pos() as int))
+ miss=g.a.reserve()
+ g.a.patch_cc_here(word_hit,CC_NE)
+ if rev:
+  g.a.log_imm(0x92000000,1,10,e7f); g.a.log_imm(0xb2000000,16,31,e7f); g.a.add(1,1,16)
+  g.a.orr(1,1,10); g.a.mvn(1,1); g.a.log_imm(0x92000000,1,1,encode_logical_imm(0x8080808080808080))
+  g.a.clz(1,1); g.a.sub_imm(0,0,1); g.a.rrr_shift(0xcb000000,0,0,1,1,3)
+ else:
+  g.a.rbit(1,1); g.a.clz(1,1); g.a.rrr_shift(0x8b000000,0,0,1,1,3)
+ g.a.patch_cc_here(byte_hit,CC_EQ)
+ (empty,miss)
+
+pkg try_fast_unpack(g *AGen,sid uint,redirect uint=NO) bool:
+ if g.esp!=0: return false
+ sm=g.sm
+ p=bk_util.split_plan(sm,sid,redirect) else return false
+ _load_pair(g,p.src)
+ empty,miss=_scan(g,bk_util.OptU{ok=true v=p.ch},p.rev)
+ if p.left!=NO: _store_view(g,p.left,0)
+ if p.right!=NO:
+  g.a.add_imm(16,0,1)
+  g.a.add(14,14,16); g.a.sub(15,15,16)
+  _store_view(g,p.right,15)
+ rx=sm.ctx.exprs[sm.ctx.stmts[sid].c]
+ if rx.kind==EK_IF:
+  d=sm.ctx.ifs[rx.a]
+  if d.eb_n==1 && sm.ctx.stmts[sm.ctx.ids[d.eb_s]].kind==SK_CONT && g.loops.len>0 && g.clean.len==g.loops[g.loops.len-1].cont_base:
+   g.cnts.push((empty<<10)|((if p.rev: 16 else: CC_HS)<<5))
+   g.cnts.push((miss<<10)|(18<<5))
+   return true
+ done=g.a.reserve()
+ if p.rev: g.a.patch_cbz_here(empty,0) else: g.a.patch_cc_here(empty,CC_HS)
+ g.a.patch_b_here(miss)
+ if rx.kind==EK_IF:
+  d=sm.ctx.ifs[rx.a]
+  a64_stmt.emit_block(g,d.eb_s,d.eb_n)
+ else:
+  if p.left!=NO:
+   if sm.ctx.exprs[p.first].kind==EK_STR: a64_expr.emit_coerce(g,p.first,T_STR,g.loc_off[p.left])
+   else: _store_view(g,p.left,15)
+  if p.right!=NO: a64_expr.emit_coerce(g,p.last,T_STR,g.loc_off[p.right])
+ g.a.patch_b_here(done)
+ true
+
+pkg can_inline_idx_byte(sm *Sema,cur_fn,eid uint) bool:
+ ex=sm.ctx.exprs[eid]
+ if ex.kind!=EK_CALL || ex.ival!=2 || sm.einfo[eid].fallible: return false
+ if drop_plan.has_temp(sm,eid) || drop_plan.expr_acts(sm,eid).1!=0: return false
+ ci=sm.einfo[ex.a]
+ if ci.rk!=RK_FN || ci.r1==cur_fn: return false
+ if !(bk_util.str_fn(sm,ci.r1,2) in "index_of_byte","last_index_of_byte"): return false
+ s=sm.call_arg(eid,0); ch=sm.call_arg(eid,1)
+ if drop_plan.has_temp(sm,s) || drop_plan.has_temp(sm,ch) || !a64_reg.can_simple(sm,ch,T_U8): return false
+ sl=sm.ctx.exprs[s]
+ if sl.kind==EK_SLICE:
+  if sl.c!=NO || sl.b==NO || drop_plan.has_temp(sm,sl.a) || drop_plan.has_temp(sm,sl.b): return false
+  if !a64_reg.can_simple(sm,sl.b,T_U64): return false
+  s=sl.a
+ sm.ctx.exprs[s].kind==EK_IDENT && sm.einfo[s].rk==RK_LOCAL && sm.is_str_like(sm.einfo[s].ty)
+
+_search(g *AGen,ch uint,rev bool=false) (uint,uint):
+ cc=a64_opt.const_u64(g.sm,ch)
+ if !cc.ok: _=a64_reg.try_emit_simple(g,ch,9)
+ _scan(g,cc,rev)
+
+_advance(g *AGen,r uint):
+ g.a.cmp(r,15)
+ branch=g.a.reserve()
+ a64_chk.push_trap_br(g,branch,a64_chk.TRAP_BOUNDS,CC_HI,0)
+ g.a.add(14,14,r); g.a.sub(15,15,r)
+
+pkg try_inline_idx_byte(g *AGen,eid uint) bool:
+ sm=g.sm
+ if g.esp!=0 || !can_inline_idx_byte(sm,g.cur_fn,eid): return false
+ ex=sm.ctx.exprs[eid]
+ rev=sm.fns[sm.einfo[ex.a].r1].name=="last_index_of_byte"
+ s=sm.call_arg(eid,0)
+ sl=sm.ctx.exprs[s]
+ base=if sl.kind==EK_SLICE: sl.a else: s
+ _load_local(g,sm.einfo[base].r1)
+ if sl.kind==EK_SLICE:
+  r=a64_reg.pinned_read(g,sl.b)
+  if r in 0,14,15:
+   _=a64_reg.try_emit_simple(g,sl.b,16)
+   r=16
+  _advance(g,r)
+ empty,miss=_search(g,sm.call_arg(eid,1),rev)
+ g.brs.push((empty<<10)|((if rev: 16 else: CC_HS)<<5))
+ g.brs.push((miss<<10)|(18<<5))
+ true
+
+// Recognize a wrapper returning start+off on success and s.len on a miss.
+pkg can_inline_until(sm *Sema,cur_fn,eid uint) bool uses mem:
+ ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]; ci=sm.einfo[ex.a]
+ if ci.rk!=RK_FN || ci.r1==cur_fn || ex.ival!=3 || ei.fallible || ei.rk==RK_PUSH_FSTR: return false
+ if drop_plan.has_temp(sm,eid) || drop_plan.expr_acts(sm,eid).1!=0 || fstr.has_view(sm,ex): return false
+ f=sm.fns[ci.r1]
+ if f.recv!=NO || f.body_n!=1 || f.par_n!=3 || f.nlocals!=4 || f.fallible: return false
+ if f.req_n!=0 || f.ens_n!=0 || f.ret_lid!=NO || f.ret!=T_U64: return false
+ if !sm.is_str_like(sm.fparams[f.par_s].ty) || sm.fparams[f.par_s+1].ty!=T_U64 || sm.fparams[f.par_s+2].ty!=T_U8: return false
+ st=sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ iid=st.a
+ if st.kind!=SK_IF:
+  if !(st.kind in SK_EXPR,SK_RETURN) || st.a==NO || sm.ctx.exprs[st.a].kind!=EK_IF: return false
+  iid=sm.ctx.exprs[st.a].a
+ if iid==NO: return false
+ d=sm.ctx.ifs[iid]
+ if !d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n!=1 || !can_inline_idx_byte(sm,ci.r1,d.cond): return false
+ ce=sm.ctx.exprs[d.cond]
+ if sm.fns[sm.einfo[ce.a].r1].name!="index_of_byte": return false
+ sl=sm.ctx.exprs[sm.call_arg(d.cond,0)]
+ if sl.kind!=EK_SLICE || !bk_util.is_local(sm,sl.a,0) || !bk_util.is_local(sm,sl.b,1) || !bk_util.is_local(sm,sm.call_arg(d.cond,1),2): return false
+ yes=sm.ctx.stmts[sm.ctx.ids[d.th_s]]; no=sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
+ if !(yes.kind in SK_EXPR,SK_RETURN) || !(no.kind in SK_EXPR,SK_RETURN): return false
+ te=sm.ctx.exprs[yes.a]; bv=sm.if_var[iid]
+ if te.kind!=EK_BINARY || te.a!=BO_ADD: return false
+ if !((bk_util.is_local(sm,te.b,1) && bk_util.is_local(sm,te.c,bv)) || (bk_util.is_local(sm,te.b,bv) && bk_util.is_local(sm,te.c,1))): return false
+ ee=sm.ctx.exprs[no.a]; eei=sm.einfo[no.a]
+ if ee.kind!=EK_FIELD || eei.rk!=RK_SLICE_LEN || eei.r1!=NO || !bk_util.is_local(sm,ee.a,0): return false
+ s=sm.call_arg(eid,0); start=sm.call_arg(eid,1); ch=sm.call_arg(eid,2)
+ if sm.ctx.exprs[s].kind!=EK_IDENT || sm.einfo[s].rk!=RK_LOCAL || !sm.is_str_like(sm.einfo[s].ty): return false
+ !drop_plan.has_temp(sm,start) && !drop_plan.has_temp(sm,ch) && a64_opt.is_call_free(sm,cur_fn,start) && a64_reg.can_simple(sm,ch,T_U8)
+
+pkg try_inline_until(g *AGen,eid uint) bool:
+ sm=g.sm
+ if g.esp!=0 || g.esp_lim<5 || !can_inline_until(sm,g.cur_fn,eid): return false
+ start=sm.call_arg(eid,1)
+ if a64_reg.can_simple(sm,start,T_U64): _=a64_reg.try_emit_simple(g,start,12)
+ else:
+  a64_expr.emit_val(g,start,0)
+  g.a.mov_reg(12,0)
+ _load_local(g,sm.einfo[sm.call_arg(eid,0)].r1)
+ g.a.mov_reg(13,15)
+ _advance(g,12)
+ empty,miss=_search(g,sm.call_arg(eid,2))
+ g.a.add(0,12,0)
+ done=g.a.reserve()
+ g.a.patch_cc_here(empty,CC_HS); g.a.patch_b_here(miss)
+ g.a.mov_reg(0,13)
+ g.a.patch_b_here(done)
+ true

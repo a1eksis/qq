@@ -1,5 +1,5 @@
 /// Wave-6E+ AArch64 post-emit optimizer (Pass 1 + pipeline orchestrator, <=500 lines).
-import a64_asm.*; import a64_opt7.*; import a64_opt8.*; import a64_opt9.*; import a64_opt10.*; import a64_opt12.*; import ast.*
+import a64_asm.*; import a64_opt7.*; import a64_opt8.*; import a64_opt9.*; import a64_opt10.*; import a64_opt12.*; import a64_opt14; import ast.*
 
 _kill_copy(csrc *byte, cmask, r uint) uint { if cmask == 0 { return 0 }; cm = cmask & ~(1 << r); m = cm; trust { while m != 0 { d = ctz(m); m &= m - 1; if (csrc[d] as uint) == r: cm ^= 1 << d } }; cm }
 _clr_sv(sv *uint) { trust { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0 } }
@@ -72,9 +72,12 @@ _mark_fx(tp *uint, fx_p *Fixup, tr_p *uint, sw, tot, nw, sf, fx_n, st_tr, tr_n u
 _reads_nzcv(wp *word, tp *uint, k uint) bool { w = trust { wp[k] as uint }; (w & 0xff000010) == 0x54000000 || (w & 0x7fe00800) == 0x1a800000 || (w & 0xffa00c00) == 0x1e200c00 || (w & 0xffe00410) == 0xfa400000 || (w == 0xd503201f && (trust { tp[k >> 6] } & (1 << (k & 63))) == 0) }
 _can_kill_copy(wp *word, tp *uint, tot, ci, i, didx, r uint, ret_x1 bool) bool { if ci >= i || !peep_reg_dead(wp, tp, tot, didx, r, ret_x1) { return false }; trust { for k in (ci + 1)..i { if (tp[k >> 6] & (1 << (k & 63))) != 0: return false; wk = wp[k] as uint; if wk != 0 && wk != 0xd503201f && peep_rw_reg(wk, r) != 0: return false } }; true }
 
+/// Removes indexed-load CSE entries whose destination, base, or index register equals `r`.
+_kill_xl(xlw *uint, xlr *byte, n, r uint) uint { if n == 0 { return 0 }; wn = 0; trust { for q..n { w = xlw[q]; if (xlr[q] as uint) != r && ((w >> 5) & 31) != r && ((w >> 16) & 31) != r { if wn != q { xlw[wn] = w; xlr[wn] = xlr[q] }; wn++ } } }; wn }
+
 struct P1Aux: amask, bc_n, nl_n, xl_n uint, alu_w, alu_d uint[31], bc_b uint[8], bc_a, bc_f byte[8], nl_o uint[4], nl_b, nl_r, nl_s byte[4], xl_w uint[4], xl_r byte[4]
 struct P1Scratch: ivals, cidx, fp_off, fo_idx, fp_idx uint[31], ds_o, ds_i uint[8], csrc, fp_src byte[31], ds_w byte[8]
-_p1_kill_aux(ax *P1Aux, r uint) { trust { if ax.bc_n != 0 { ax.bc_n = _kill_bc(ax.bc_a.ptr, ax.bc_b.ptr, ax.bc_f.ptr, ax.bc_n, r) }; if ax.amask != 0 { ax.amask = a64_opt3.peep_kill_alu(ax.alu_d.ptr, ax.amask, r) }; if ax.nl_n != 0 { ax.nl_n = a64_opt3.peep_kill_nl_r(ax.nl_b.ptr, ax.nl_r.ptr, ax.nl_s.ptr, ax.nl_o.ptr, ax.nl_n, r) }; if ax.xl_n != 0 { ax.xl_n = peep_kill_xl(ax.xl_w.ptr, ax.xl_r.ptr, ax.xl_n, r) } } }
+_p1_kill_aux(ax *P1Aux, r uint) { trust { if ax.bc_n != 0 { ax.bc_n = _kill_bc(ax.bc_a.ptr, ax.bc_b.ptr, ax.bc_f.ptr, ax.bc_n, r) }; if ax.amask != 0 { ax.amask = a64_opt3.peep_kill_alu(ax.alu_d.ptr, ax.amask, r) }; if ax.nl_n != 0 { ax.nl_n = a64_opt3.peep_kill_nl_r(ax.nl_b.ptr, ax.nl_r.ptr, ax.nl_s.ptr, ax.nl_o.ptr, ax.nl_n, r) }; if ax.xl_n != 0 { ax.xl_n = _kill_xl(ax.xl_w.ptr, ax.xl_r.ptr, ax.xl_n, r) } } }
 _p1_clr_aux(ax *P1Aux) { ax.amask = 0; ax.bc_n = 0; ax.nl_n = 0; ax.xl_n = 0 }
 
 // Pass 1: FP-off prop, imm CSE (incl. logical imm), 31-reg copy-prop, STLF, FP-fwd, bounds-check elim, ALU CSE, load & indexed-load CSE.
@@ -463,14 +466,17 @@ peep_and_compact(words *Vec<word>, fixups *Vec<Fixup>, ts *Vec<uint>, pb *Vec<by
    if d9l { d9l_del = false; trust { for k in body..tot { wk = wp[k] as uint; if wk == 0xd65f03c0 || (wk & 0xfc000000) == 0x14000000 { j = k + 1; while j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 { if wp[j] != 0 { wp[j] = 0; flags |= 1; d9l_del = true }; j++ } } } }; if d9l_del { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len); cfg_nb = 0xffffffff } }
    if (d9cm & 2) != 0 { cfg_nb = 0xffffffff; if (_peep_p1(wp, tp, pb.ptr, fixups.ptr, trap_brs.ptr, sw | (sf << 32), body | (if ret_x1: 1 << 63 else: 0), tot | (fixups.len << 32), st_tr | (trap_brs.len << 32), &mn_esc) & 1) != 0 && repair_tp(wp, tp, tot, nw) { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }; d2f2 = peep_p2(wp, tp, tot, nw, body, (flags & 2) != 0, ret_x1); if d2f2 != 0 && ((d2f2 & 4) != 0 || repair_tp(wp, tp, tot, nw)) { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) } }
    if tot >= 12 && peep_cfg_dce(wp, fixups.ptr, trap_brs.ptr, pmp, sw, body, tot, sf, fixups.len, st_tr, trap_brs.len, 1, (flags & 2) != 0, ret_x1, &cfg_nb, &mn_esc, no_fp, has_br, trust { (tp as uint + nw * 16) as *uint }) { tp = ts.ptr; if repair_tp(wp, tp, tot, nw) { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }; dce2 = true; d2 = true }; tp = ts.ptr
+  if has_bk && (flags & 2) == 0 && a64_opt14.peep_rev_cmp_sink14(words, fixups, trap_brs, tp, sw, body, sf, st_tr, false, ret_x1) { d9b = true; cfg_nb = 0xffffffff; tot = words.len - sw; nw = (tot + 63) >> 6; need = nw * 6; if ts.cap < need { ts.reserve(need - ts.len) }; ts.len = need; tp = ts.ptr; wp = trust { (words.ptr as uint + sw * 4) as *word }; flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
+  wp = trust { (words.ptr as uint + sw * 4) as *word }
   d3 = if has_br || fixups.len > sf: a64_macho.peep_tail(wp, tp, fixups.ptr, sw, body, tot, sf, fixups.len, (flags & 2) != 0, has_br) else: false
   if d3 { cfg_nb = 0xffffffff; flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
   d6 = peep_cold_call_sw(words, fixups, trap_brs, pmp, sw, body, sf, st_tr, (flags & 2) != 0, ret_x1, &cfg_nb, has_br, in_arg_m & 0xff, trust { (tp as uint + nw * 16) as *uint }); tp = ts.ptr
   wp = trust { (words.ptr as uint + sw * 4) as *word }
   if d6 { tot = words.len - sw; nw = (tot + 63) >> 6; need = nw * 6; if ts.cap < need { ts.reserve(need - ts.len) }; ts.len = need; tp = ts.ptr; flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len); if (flags & 4) != 0 && a64_opt2.peep_fp_opt(wp, tp, tot, body, 0xffffffff, (flags & 2) != 0, ret_x1) && repair_tp(wp, tp, tot, nw) { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) } }
-  if (flags & 16) != 0 && (d9a || d9b || dce2 || d3 || d6) && peep_branch_fold(wp, tp, tot, body, (flags & 2) != 0): flags |= 1
+  if (flags & 16) != 0 && (d9a || d9b || dce2 || d3 || d6) && peep_branch_fold(wp, tp, tot, body, (flags & 2) != 0) { flags |= 1 | a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
   has_imp = false; if (flags & 4) != 0 { trust { for fi in sf..fixups.len { if fixups.ptr[fi].kind == FX_IMP || fixups.ptr[fi].kind == FX_EXT { has_imp = true; break } } } }
   orig_tot = tot; d4 = if (flags & 4) != 0: peep_sqrt_cold(words, tp, sw, body, tot, ret_x1, has_imp) else: false
+  if has_br && fixups.len > sf && a64_opt14.peep_sink_cold_call(words, fixups, trap_brs, tp, nw, sw, body, orig_tot, sf, st_tr, (flags & 2) != 0) { d4 = true }
   tot = words.len - sw; wp = trust { (words.ptr as uint + sw * 4) as *word }; d5 = if (flags & 4) != 0 && (in_arg_m & 256) == 0: peep_fp_litpool_prep(wp, tp, fixups.ptr, sw, body, orig_tot, tot, sf, fixups.len, ret_x1, trust { (pb.ptr as uint + 2560) as *FpLitState }) else: false
   if orig_tot >= body + 4 && peep_post_idx(wp, tp, orig_tot, body) { flags |= 1 }
   if !d4 && !d5 && !d6:

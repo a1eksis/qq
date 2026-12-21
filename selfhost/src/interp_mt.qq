@@ -1,0 +1,470 @@
+/// Cooperative virtual-thread runtime & deterministic lockstep scheduler for `interp`.
+
+import ast.*; import interp_dpor.*; import interp_rt.*; import tys.*
+
+TH_UNUSED byte = 0
+TH_RUNNABLE byte = 1
+TH_BLOCKED_MU byte = 2
+TH_BLOCKED_CV byte = 3
+TH_BLOCKED_JOIN byte = 4
+TH_EXITED byte = 5
+TH_JOINED byte = 6
+TH_MAIN_WAIT byte = 7
+
+WSTACK_SIZE = 131072
+WSTACK_GUARD = 4096
+
+struct ThCtx:
+ vm *Vm
+ tid, handle, fn_id, arg, host_h, cv_turn uint
+ stack_base, stack_lim, stack_top uint
+ sp, fp, cur_lim, cur_top, call_depth uint
+ flow, code, err_tag, ret_val uint
+ cur_fn, lay_s, self_slot, ret_skip_lid uint
+ astack Vec<uint>
+ clean Vec<Cleanup>
+ state byte
+ wait_obj, wait_seq uint
+ vc Vc
+ prev_clk word
+
+struct MtState:
+ host_mu, cur_tid, nthreads, live_workers, next_handle, next_seq uint
+ aborted bool
+ abort_flow, abort_code uint
+ threads ThCtx[32]
+ race RaceState
+ sched SchedCfg
+
+_mt(vm *Vm) *MtState uses mem: trust { vm.mt as *MtState }
+
+_mt_ensure(vm *Vm) *MtState uses alloc mem sync:
+ if vm.mt != 0: return _mt(vm)
+ mt = trust { p = alloc(MtState.size) as *MtState; memzero(p as *byte, MtState.size); p }
+ mt.host_mu = mutex_new()
+ mt.cur_tid = 0; mt.nthreads = 1; mt.live_workers = 0; mt.next_handle = 1; mt.next_seq = 1
+ t0 = &mt.threads[0]
+ t0.vm = vm; t0.tid = 0; t0.cv_turn = cond_new()
+ t0.stack_base = MEM_BASE; t0.stack_lim = STACK_LIM; t0.stack_top = STACK_TOP
+ t0.state = TH_RUNNABLE
+ t0.vc.c[0] = 1
+ sched_init(&mt.sched, vm.sched_seed)
+ vm.mt = mt as uint; vm.used_mt = true
+ mt
+
+_save_ctx(vm *Vm, th *ThCtx) uses mem:
+ th.sp = vm.sp; th.fp = vm.fp; th.cur_lim = vm.stack_lim; th.cur_top = vm.stack_top
+ th.call_depth = vm.call_depth; th.flow = vm.flow; th.code = vm.code; th.err_tag = vm.err_tag; th.ret_val = vm.ret_val
+ th.cur_fn = vm.cur_fn; th.lay_s = vm.lay_s; th.self_slot = vm.self_slot; th.ret_skip_lid = vm.ret_skip_lid
+ trust:
+  memcpy((&th.astack) as *byte, (&vm.astack) as const *byte, Vec<uint>.size)
+  memzero((&vm.astack) as *byte, Vec<uint>.size)
+  memcpy((&th.clean) as *byte, (&vm.clean) as const *byte, Vec<Cleanup>.size)
+  memzero((&vm.clean) as *byte, Vec<Cleanup>.size)
+
+_load_ctx(vm *Vm, th *ThCtx) uses mem:
+ vm.tid = th.tid
+ vm.sp = th.sp; vm.fp = th.fp; vm.stack_lim = th.cur_lim; vm.stack_top = th.cur_top
+ vm.call_depth = th.call_depth; vm.flow = th.flow; vm.code = th.code; vm.err_tag = th.err_tag; vm.ret_val = th.ret_val
+ vm.cur_fn = th.cur_fn; vm.lay_s = th.lay_s; vm.self_slot = th.self_slot; vm.ret_skip_lid = th.ret_skip_lid
+ trust:
+  memcpy((&vm.astack) as *byte, (&th.astack) as const *byte, Vec<uint>.size)
+  memzero((&th.astack) as *byte, Vec<uint>.size)
+  memcpy((&vm.clean) as *byte, (&th.clean) as const *byte, Vec<Cleanup>.size)
+  memzero((&th.clean) as *byte, Vec<Cleanup>.size)
+
+_record_abort(mt *MtState, flow, code uint):
+ if !mt.aborted { mt.aborted = true; mt.abort_flow = flow; mt.abort_code = code }
+
+_report_race(vm *Vm, mt *MtState, hit RaceHit) uses alloc:
+ if vm.stderr.len + 256 <= MAX_OUT:
+  vm.stderr.push("[interp] DATA RACE ("); vm.stderr.push(race_kind_name(hit.kind))
+  vm.stderr.push(") on "); push_hex(&vm.stderr, hit.addr)
+  vm.stderr.push(" between T"); vm.stderr.push_u64(hit.other_tid)
+  vm.stderr.push(" and T"); vm.stderr.push_u64(vm.tid)
+  vm.stderr.push(" (schedule seed="); vm.stderr.push_u64(mt.sched.seed)
+  vm.stderr.push(", sync_ops="); vm.stderr.push_u64(mt.sched.sync_ops); vm.stderr.push(")\n")
+ trap(vm, TRAP_RACE)
+ _record_abort(mt, FL_TRAP, TRAP_RACE)
+
+_report_deadlock(vm *Vm, mt *MtState, reason str) uses alloc:
+ if vm.stderr.len + 512 <= MAX_OUT:
+  vm.stderr.push("[interp] DEADLOCK ("); vm.stderr.push(reason)
+  first = true
+  for i..mt.nthreads:
+   st = mt.threads[i].state
+   if st == TH_BLOCKED_MU || st == TH_BLOCKED_CV || st == TH_BLOCKED_JOIN:
+    vm.stderr.push(if first: ": " else: ", "); first = false
+    vm.stderr.push_byte('T'); vm.stderr.push_u64(i)
+    vm.stderr.push(if st == TH_BLOCKED_MU: "->mu#" elif st == TH_BLOCKED_CV: "->cv#" else: "->join#")
+    vm.stderr.push_u64(mt.threads[i].wait_obj)
+  vm.stderr.push(") (schedule seed="); vm.stderr.push_u64(mt.sched.seed)
+  vm.stderr.push(", sync_ops="); vm.stderr.push_u64(mt.sched.sync_ops); vm.stderr.push(")\n")
+ trap(vm, TRAP_DEADLOCK)
+ _record_abort(mt, FL_TRAP, TRAP_DEADLOCK)
+
+on_read(vm *Vm, addr, n uint) uses alloc mem:
+ if vm.mt == 0 || n == 0 || vm.flow != FL_NONE: return
+ if vm.ro_end > vm.ro_start && addr >= vm.ro_start && addr + n <= vm.ro_end: return
+ mt = _mt(vm)
+ hit = race_check_read(&mt.race, MEM_BASE, addr, n, vm.tid, &mt.threads[vm.tid].vc)
+ if hit.kind != RACE_NONE: _report_race(vm, mt, hit)
+
+on_write(vm *Vm, addr, n uint) uses alloc mem:
+ if vm.mt == 0 || n == 0 || vm.flow != FL_NONE: return
+ mt = _mt(vm)
+ hit = race_check_write(&mt.race, MEM_BASE, addr, n, vm.tid, &mt.threads[vm.tid].vc, mt.nthreads)
+ if hit.kind != RACE_NONE: _report_race(vm, mt, hit)
+
+clear_race(vm *Vm, addr, n uint) uses alloc mem:
+ if vm.mt == 0 || n == 0: return
+ mt = _mt(vm)
+ race_clear(&mt.race, MEM_BASE, addr, n)
+
+check_stack_live(vm *Vm, addr, end uint) uint uses mem:
+ mt = _mt(vm)
+ for i..mt.nthreads:
+  th = &mt.threads[i]
+  if th.stack_base == 0: continue
+  if addr < th.stack_top && end > th.stack_base:
+   if th.state == TH_UNUSED || th.state == TH_EXITED || th.state == TH_JOINED: return 2
+   sp = if i == vm.tid: vm.sp else: th.sp
+   if addr >= sp && end <= th.stack_top: return 1
+   return 2
+ 0
+
+_find_live_worker(mt *MtState) uint:
+ for i in 1..mt.nthreads:
+  st = mt.threads[i].state
+  if st != TH_UNUSED && st != TH_EXITED && st != TH_JOINED: return i
+ NO
+
+_switch_out(vm *Vm, mt *MtState, prefer_other bool) uses alloc mem sync:
+ cid = vm.tid
+ if mt.aborted { vm.flow = mt.abort_flow; vm.code = mt.abort_code; return }
+ runnable byte[32]
+ rcnt = 0
+ for i..mt.nthreads:
+  if mt.threads[i].state == TH_RUNNABLE { runnable[i] = 1; rcnt++ }
+ if rcnt == 0 { _report_deadlock(vm, mt, "0 runnable threads"); return }
+ next = sched_pick(&mt.sched, cid, &runnable[0], mt.nthreads, prefer_other)
+ if next == NO { _report_deadlock(vm, mt, "0 runnable threads"); return }
+ if next == cid: return
+ mt.sched.step_rem = mt.sched.quantum
+ _save_ctx(vm, &mt.threads[cid])
+ mutex_lock(mt.host_mu)
+ mt.cur_tid = next
+ cond_signal(mt.threads[next].cv_turn)
+ while mt.cur_tid != cid: cond_wait(mt.threads[cid].cv_turn, mt.host_mu)
+ mutex_unlock(mt.host_mu)
+ _load_ctx(vm, &mt.threads[cid])
+ if mt.aborted { vm.flow = mt.abort_flow; vm.code = mt.abort_code }
+
+_maybe_preempt_sync(vm *Vm, mt *MtState, strong bool) uses alloc mem sync:
+ if vm.flow != FL_NONE || mt.live_workers == 0: return
+ if sched_on_sync(&mt.sched, strong): _switch_out(vm, mt, true)
+
+maybe_yield_step(vm *Vm) uses alloc mem sync:
+ if vm.mt == 0 || vm.flow != FL_NONE: return
+ mt = _mt(vm)
+ if mt.live_workers == 0: return
+ if mt.sched.step_rem > 1 { mt.sched.step_rem--; return }
+ mt.sched.step_rem = mt.sched.quantum
+ _switch_out(vm, mt, true)
+
+has_other_runnable(vm *Vm) bool uses mem:
+ if vm.mt == 0: return false
+ mt = _mt(vm)
+ for i..mt.nthreads:
+  if i != vm.tid && mt.threads[i].state == TH_RUNNABLE: return true
+ false
+
+yield_io(vm *Vm) uses alloc mem sync:
+ if vm.mt == 0 || vm.flow != FL_NONE: return
+ _switch_out(vm, _mt(vm), true)
+
+_wake_mu_waiters(mt *MtState, h uint):
+ for i..mt.nthreads:
+  if mt.threads[i].state == TH_BLOCKED_MU && mt.threads[i].wait_obj == h:
+   mt.threads[i].state = TH_RUNNABLE; mt.threads[i].wait_obj = 0
+
+_wake_joiners(mt *MtState, handle uint):
+ for i..mt.nthreads:
+  if mt.threads[i].state == TH_BLOCKED_JOIN && mt.threads[i].wait_obj == handle:
+   mt.threads[i].state = TH_RUNNABLE; mt.threads[i].wait_obj = 0
+
+_pick_next_on_exit(vm *Vm, mt *MtState) uint uses alloc:
+ if mt.aborted:
+  w = _find_live_worker(mt)
+  return if w != NO: w else: 0
+ runnable byte[32]
+ rcnt = 0
+ for i..mt.nthreads:
+  if mt.threads[i].state == TH_RUNNABLE { runnable[i] = 1; rcnt++ }
+ if rcnt > 0:
+  nxt = sched_pick(&mt.sched, vm.tid, &runnable[0], mt.nthreads, true)
+  if nxt != NO: return nxt
+ if mt.threads[0].state == TH_MAIN_WAIT:
+  w = _find_live_worker(mt)
+  return if w != NO: w else: 0
+ _report_deadlock(vm, mt, "all remaining threads blocked after worker exit")
+ w = _find_live_worker(mt)
+ if w != NO: w else: 0
+
+_worker_entry(raw uint) uses alloc mem io sync net:
+ th = trust { raw as *ThCtx }
+ vm = th.vm; mt = _mt(vm); cid = th.tid
+ mutex_lock(mt.host_mu)
+ while mt.cur_tid != cid: cond_wait(th.cv_turn, mt.host_mu)
+ mutex_unlock(mt.host_mu)
+ _load_ctx(vm, th)
+ if !mt.aborted:
+  ab = vm.astack.len
+  vm.astack.push(th.arg)
+  interp.call_fn(vm, th.fn_id, 0, ab, 1, 0)
+  vm.astack.len = ab
+  if vm.flow == FL_TRAP || vm.flow == FL_EXIT: _record_abort(mt, vm.flow, vm.code)
+ _save_ctx(vm, th)
+ interp_mem.poison_stack(vm, th.stack_lim, th.stack_top)
+ race_clear(&mt.race, MEM_BASE, th.stack_lim, th.stack_top - th.stack_lim)
+ mutex_lock(mt.host_mu)
+ th.prev_clk = th.vc.c[cid]
+ th.state = TH_EXITED
+ mt.live_workers--
+ _wake_joiners(mt, th.handle)
+ next = _pick_next_on_exit(vm, mt)
+ mt.cur_tid = next
+ cond_signal(mt.threads[next].cv_turn)
+ mutex_unlock(mt.host_mu)
+
+_alloc_worker_stack(vm *Vm, mt *MtState) uint uses alloc mem:
+ base = if vm.hp <= MEM_END - 15: pool.align_u(vm.hp, 16) else: MEM_END
+ if base <= MEM_END && WSTACK_SIZE + 16 <= MEM_END - base:
+  p = vm_bump(vm, WSTACK_SIZE + 16, 16)
+  if vm.flow == FL_NONE: return p
+  vm.flow = FL_NONE; vm.code = 0
+ for i in 1..mt.nthreads:
+  if mt.threads[i].state == TH_JOINED && mt.threads[i].stack_base != 0:
+   p = mt.threads[i].stack_base
+   mt.threads[i].stack_base = 0; mt.threads[i].stack_lim = 0; mt.threads[i].stack_top = 0
+   return p
+ 0
+
+_bi_spawn(vm *Vm, fn_val, arg uint) uint uses alloc mem io sync net:
+ if fn_val == 0 || fn_val - 1 >= vm.sm.fns.len { trap(vm, TRAP_CALL); return 0 }
+ fid = fn_val - 1; cf = vm.sm.fns[fid]
+ bad = cf.fallible || cf.recv != NO || cf.par_n != 1 || cf.ret != T_VOID || vm.addr_taken[fid] == 0
+ if !bad:
+  pt = vm.sm.fparams[cf.par_s].ty
+  if !is_scalar(vm.sm, pt) || vm.sm.ty_size(pt) != 8: bad = true
+ if bad { trap(vm, TRAP_CALL); return 0 }
+ mt = _mt_ensure(vm)
+ cid = NO
+ if mt.nthreads < MAX_THREADS { cid = mt.nthreads; mt.nthreads++ }
+ else:
+  for i in 1..mt.nthreads:
+   if mt.threads[i].state == TH_JOINED && mt.threads[i].host_h == 0 { cid = i; break }
+ if cid == NO: return 0
+ if mt.threads[cid].stack_base == 0:
+  sb = _alloc_worker_stack(vm, mt)
+  if sb == 0: return 0
+  mt.threads[cid].stack_base = sb; mt.threads[cid].stack_lim = sb + WSTACK_GUARD; mt.threads[cid].stack_top = sb + WSTACK_SIZE
+ if mt.threads[cid].cv_turn == 0: mt.threads[cid].cv_turn = cond_new()
+ sb0 = mt.threads[cid].stack_base; st0 = mt.threads[cid].stack_top; sl0 = mt.threads[cid].stack_lim
+ interp_mem.clear_stack_init(vm, sb0, st0)
+ race_clear(&mt.race, MEM_BASE, sb0, WSTACK_SIZE)
+ mt.threads[cid].vm = vm; mt.threads[cid].tid = cid; mt.threads[cid].fn_id = fid; mt.threads[cid].arg = arg
+ mt.threads[cid].sp = st0; mt.threads[cid].fp = st0; mt.threads[cid].cur_lim = sl0; mt.threads[cid].cur_top = st0
+ mt.threads[cid].call_depth = 0; mt.threads[cid].flow = FL_NONE; mt.threads[cid].code = 0; mt.threads[cid].err_tag = 0; mt.threads[cid].ret_val = 0
+ mt.threads[cid].cur_fn = NO; mt.threads[cid].lay_s = 0; mt.threads[cid].self_slot = 0; mt.threads[cid].ret_skip_lid = NO
+ mt.threads[cid].astack.len = 0; mt.threads[cid].clean.len = 0; mt.threads[cid].wait_obj = 0; mt.threads[cid].wait_seq = 0
+ pid = vm.tid; pvc = mt.threads[pid].vc
+ vc_copy(&mt.threads[cid].vc, &pvc)
+ mt.threads[pid].vc.c[pid]++
+ pclk = mt.threads[cid].prev_clk
+ nc = if pvc.c[cid] > pclk: pvc.c[cid] else: pclk
+ mt.threads[cid].vc.c[cid] = nc + 1
+ handle = mt.next_handle; mt.next_handle++
+ mt.threads[cid].handle = handle; mt.threads[cid].state = TH_RUNNABLE
+ mt.live_workers++
+ th_addr = (&mt.threads[cid]) as uint
+ hh = thread_spawn(_worker_entry, th_addr)
+ if hh == 0:
+  mt.live_workers--; mt.threads[cid].state = TH_UNUSED; mt.threads[cid].handle = 0; return 0
+ mt.threads[cid].host_h = hh
+ _maybe_preempt_sync(vm, mt, true)
+ handle
+
+_bi_join(vm *Vm, h uint) uint uses alloc mem sync:
+ if h == 0 || vm.mt == 0: return -1 as uint
+ mt = _mt(vm)
+ tgt = NO
+ for i in 1..mt.nthreads:
+  if mt.threads[i].handle == h && mt.threads[i].state != TH_UNUSED && mt.threads[i].state != TH_JOINED:
+   tgt = i; break
+ if tgt == NO: return -1 as uint
+ if tgt == vm.tid { _report_deadlock(vm, mt, "self-join"); return -1 as uint }
+ cid = vm.tid
+ while mt.threads[tgt].state != TH_EXITED:
+  mt.threads[cid].state = TH_BLOCKED_JOIN; mt.threads[cid].wait_obj = h; mt.threads[cid].wait_seq = mt.next_seq; mt.next_seq++
+  _switch_out(vm, mt, true)
+  if mt.aborted || vm.flow != FL_NONE: return 0
+ if mt.threads[tgt].host_h != 0:
+  _=thread_join(mt.threads[tgt].host_h)
+  mt.threads[tgt].host_h = 0
+ tvc = mt.threads[tgt].vc
+ vc_join(&mt.threads[cid].vc, &tvc)
+ mt.threads[cid].vc.c[cid]++
+ mt.threads[tgt].state = TH_JOINED
+ 0
+
+_has_waiter(mt *MtState, st byte, h uint) bool:
+ for i..mt.nthreads:
+  if mt.threads[i].state == st && mt.threads[i].wait_obj == h: return true
+ false
+
+_lock_mu(vm *Vm, h uint) uses alloc mem sync:
+ if h == 0 || h > vm.syncs.len || !vm.syncs[h - 1].live || vm.syncs[h - 1].kind != SYNC_MU { trap(vm, TRAP_MEM); return }
+ if vm.syncs[h - 1].owner == vm.tid:
+  if vm.mt == 0: trap(vm, TRAP_MEM)
+  else: _report_deadlock(vm, _mt(vm), "self-deadlock on mutex")
+  return
+ if vm.mt == 0 { vm.syncs[h - 1].owner = 0; return }
+ mt = _mt(vm); cid = vm.tid
+ while vm.syncs[h - 1].owner != NO:
+  mt.threads[cid].state = TH_BLOCKED_MU; mt.threads[cid].wait_obj = h; mt.threads[cid].wait_seq = mt.next_seq; mt.next_seq++
+  _switch_out(vm, mt, true)
+  if mt.aborted || vm.flow != FL_NONE: return
+  if !vm.syncs[h - 1].live || vm.syncs[h - 1].kind != SYNC_MU { trap(vm, TRAP_MEM); return }
+ vm.syncs[h - 1].owner = cid
+ vc_join(&mt.threads[cid].vc, &vm.syncs[h - 1].rel_vc)
+ mt.threads[cid].vc.c[cid]++
+ _maybe_preempt_sync(vm, mt, true)
+
+_unlock_mu(vm *Vm, h uint, preempt bool) uses alloc mem sync:
+ if h == 0 || h > vm.syncs.len || !vm.syncs[h - 1].live || vm.syncs[h - 1].kind != SYNC_MU || vm.syncs[h - 1].owner != vm.tid { trap(vm, TRAP_MEM); return }
+ if vm.mt == 0 { vm.syncs[h - 1].owner = NO; return }
+ mt = _mt(vm); cid = vm.tid
+ vc_copy(&vm.syncs[h - 1].rel_vc, &mt.threads[cid].vc)
+ mt.threads[cid].vc.c[cid]++
+ vm.syncs[h - 1].owner = NO
+ _wake_mu_waiters(mt, h)
+ if preempt: _maybe_preempt_sync(vm, mt, true)
+
+bi_sync(vm *Vm, bid, a0, a1 uint) uint uses alloc mem io sync net:
+ if bid == BI_TH_SPAWN: return _bi_spawn(vm, a0, a1)
+ if bid == BI_TH_JOIN: return _bi_join(vm, a0)
+ if bid == BI_MU_NEW { vm.syncs.push(SyncObj{kind=SYNC_MU live=true owner=NO}); return vm.syncs.len }
+ if bid == BI_CV_NEW { vm.syncs.push(SyncObj{kind=SYNC_CV live=true owner=NO}); return vm.syncs.len }
+ if bid == BI_MU_FREE:
+  if a0 == 0: return 0
+  if a0 > vm.syncs.len || !vm.syncs[a0 - 1].live || vm.syncs[a0 - 1].kind != SYNC_MU || vm.syncs[a0 - 1].owner != NO { trap(vm, TRAP_MEM); return 0 }
+  if vm.mt != 0 && _has_waiter(_mt(vm), TH_BLOCKED_MU, a0) { trap(vm, TRAP_MEM); return 0 }
+  vm.syncs[a0 - 1].live = false; vm.syncs[a0 - 1].kind = SYNC_DEAD; return 0
+ if bid == BI_MU_LOCK { _lock_mu(vm, a0); return 0 }
+ if bid == BI_MU_UNLOCK { _unlock_mu(vm, a0, true); return 0 }
+ if bid == BI_CV_FREE:
+  if a0 == 0: return 0
+  if a0 > vm.syncs.len || !vm.syncs[a0 - 1].live || vm.syncs[a0 - 1].kind != SYNC_CV { trap(vm, TRAP_MEM); return 0 }
+  if vm.mt != 0 && _has_waiter(_mt(vm), TH_BLOCKED_CV, a0) { trap(vm, TRAP_MEM); return 0 }
+  vm.syncs[a0 - 1].live = false; vm.syncs[a0 - 1].kind = SYNC_DEAD; return 0
+ if bid == BI_CV_WAIT:
+  if a0 == 0 || a0 > vm.syncs.len || !vm.syncs[a0 - 1].live || vm.syncs[a0 - 1].kind != SYNC_CV { trap(vm, TRAP_MEM); return 0 }
+  if a1 == 0 || a1 > vm.syncs.len || !vm.syncs[a1 - 1].live || vm.syncs[a1 - 1].kind != SYNC_MU || vm.syncs[a1 - 1].owner != vm.tid { trap(vm, TRAP_MEM); return 0 }
+  if vm.mt == 0 { vm.stderr.push("[interp] DEADLOCK (cond_wait on single thread)\n"); trap(vm, TRAP_DEADLOCK); return 0 }
+  mt = _mt(vm); cid = vm.tid
+  _unlock_mu(vm, a1, false)
+  if vm.flow != FL_NONE: return 0
+  mt.threads[cid].state = TH_BLOCKED_CV; mt.threads[cid].wait_obj = a0; mt.threads[cid].wait_seq = mt.next_seq; mt.next_seq++
+  _switch_out(vm, mt, true)
+  if mt.aborted || vm.flow != FL_NONE: return 0
+  if !vm.syncs[a0 - 1].live || vm.syncs[a0 - 1].kind != SYNC_CV { trap(vm, TRAP_MEM); return 0 }
+  vc_join(&mt.threads[cid].vc, &vm.syncs[a0 - 1].sig_vc)
+  mt.threads[cid].vc.c[cid]++
+  _lock_mu(vm, a1)
+  return 0
+ if bid == BI_CV_SIG || bid == BI_CV_BCAST:
+  if a0 == 0 || a0 > vm.syncs.len || !vm.syncs[a0 - 1].live || vm.syncs[a0 - 1].kind != SYNC_CV { trap(vm, TRAP_MEM); return 0 }
+  if vm.mt == 0: return 0
+  mt = _mt(vm); cid = vm.tid
+  vc_join(&vm.syncs[a0 - 1].sig_vc, &mt.threads[cid].vc)
+  mt.threads[cid].vc.c[cid]++
+  if bid == BI_CV_BCAST:
+   for i..mt.nthreads:
+    if mt.threads[i].state == TH_BLOCKED_CV && mt.threads[i].wait_obj == a0:
+     mt.threads[i].state = TH_RUNNABLE; mt.threads[i].wait_obj = 0
+  else:
+   cands uint[32]; cn = 0
+   for i..mt.nthreads:
+    if mt.threads[i].state == TH_BLOCKED_CV && mt.threads[i].wait_obj == a0 { cands[cn] = i; cn++ }
+   if cn > 0:
+    wi = cands[sched_pick_waiter(&mt.sched, &cands[0], cn)]
+    mt.threads[wi].state = TH_RUNNABLE; mt.threads[wi].wait_obj = 0
+  _maybe_preempt_sync(vm, mt, false)
+  return 0
+ trap(vm, TRAP_UNSUP); 0
+
+bi_atomic(vm *Vm, bid, a0, a1, a2 uint) uint uses alloc mem sync:
+ p = mem_r(vm, a0, 8)
+ if vm.flow != FL_NONE: return 0
+ is_wr = bid != BI_AT_LOAD
+ if vm.borrows != 0:
+  if is_wr: interp_borrows.on_write(vm, a0, 8, vm.bi_p0) else: interp_borrows.on_read(vm, a0, 8, vm.bi_p0)
+  if vm.flow != FL_NONE: return 0
+ if is_wr && vm.ro_end > vm.ro_start && a0 < vm.ro_end && a0 + 8 > vm.ro_start { trap(vm, TRAP_MEM); return 0 }
+ if bid != BI_AT_STORE { interp_mem.check_init(vm, a0, 8); if vm.flow != FL_NONE: return 0 }
+ old = 0
+ if bid != BI_AT_STORE: trust { memcpy(&old as *byte, p, 8) }
+ did_wr = is_wr && (bid != BI_AT_CAS || old == a1)
+ nv = if bid == BI_AT_STORE || bid == BI_AT_XCHG: a1 elif bid == BI_AT_ADD: old + a1 elif bid == BI_AT_SUB: old - a1 elif bid == BI_AT_CAS && old == a1: a2 else: old
+ if vm.mt != 0:
+  mt = _mt(vm)
+  hit = race_atomic(&mt.race, MEM_BASE, a0, vm.tid, &mt.threads[vm.tid].vc, mt.nthreads, bid != BI_AT_STORE, did_wr)
+  if hit.kind != RACE_NONE { _report_race(vm, mt, hit); return 0 }
+ if did_wr { x = nv; trust { memcpy(p, &x as *byte, 8) }; interp_mem.mark_init(vm, a0, 8, true); if vm.borrows != 0: interp_borrows.shadow_clear(vm, a0, 8) }
+ if vm.mt != 0: _maybe_preempt_sync(vm, _mt(vm), false)
+ if bid == BI_AT_STORE: 0 else: old
+
+bi_sleep(vm *Vm, ns uint) uint uses alloc mem io sync:
+ if !req_os(vm): return 0
+ if ns > MAX_SLEEP_NS { trap(vm, TRAP_LIMIT); return 0 }
+ if vm.mt != 0 && _mt(vm).live_workers > 0 { _switch_out(vm, _mt(vm), true); return 0 }
+ sleep_ns(ns); 0
+
+mt_finish(vm *Vm) uses alloc mem sync:
+ if vm.mt == 0: return
+ mt = _mt(vm)
+ orig_flow = vm.flow; orig_code = vm.code; had_abort = mt.aborted
+ if orig_flow == FL_TRAP || orig_flow == FL_EXIT { _record_abort(mt, orig_flow, orig_code); had_abort = true }
+ if mt.live_workers > 0:
+  if !mt.aborted: _record_abort(mt, FL_EXIT, 0)
+  mt.threads[0].state = TH_MAIN_WAIT
+  _save_ctx(vm, &mt.threads[0])
+  mutex_lock(mt.host_mu)
+  while mt.live_workers > 0:
+   next = _find_live_worker(mt)
+   if next == NO: break
+   mt.cur_tid = next
+   cond_signal(mt.threads[next].cv_turn)
+   while mt.cur_tid != 0: cond_wait(mt.threads[0].cv_turn, mt.host_mu)
+  mutex_unlock(mt.host_mu)
+  _load_ctx(vm, &mt.threads[0])
+ for i in 1..mt.nthreads:
+  if mt.threads[i].host_h != 0 { _=thread_join(mt.threads[i].host_h); mt.threads[i].host_h = 0 }
+ if had_abort { vm.flow = mt.abort_flow; vm.code = mt.abort_code }
+ else { vm.flow = orig_flow; vm.code = orig_code }
+ mt_free(vm)
+
+_close_th(raw uint, is_worker bool) uses alloc mem sync:
+ th = trust { raw as *ThCtx }
+ if is_worker { th.astack.close(); th.clean.close() }
+ if th.cv_turn != 0 { cond_free(th.cv_turn); th.cv_turn = 0 }
+
+mt_free(vm *Vm) uses alloc mem sync:
+ if vm.mt == 0: return
+ mt = _mt(vm)
+ for i..mt.nthreads: _close_th((&mt.threads[i]) as uint, i > 0)
+ if mt.host_mu != 0 { mutex_free(mt.host_mu); mt.host_mu = 0 }
+ race_close(&mt.race)
+ trust { free(mt as *byte) }
+ vm.mt = 0

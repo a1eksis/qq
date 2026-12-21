@@ -133,7 +133,7 @@ pub(crate) trait Visit<'a> {
             Expr::MatchExpr { scrut, arms } => self.arms(*scrut, arms),
             Expr::Catch { inner, arms, .. } => { self.expr(*inner); for a in arms { self.branch(&a.body, None); } }
             Expr::Trust { body, .. } => self.branch(body, None),
-            Expr::Lambda { params, body } => {
+            Expr::Lambda { params, body, .. } => {
                 let mark = self.locals().len();
                 for p in params { self.maybe_ty(&p.ty); self.bind(&p.name); }
                 self.block(body);

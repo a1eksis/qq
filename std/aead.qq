@@ -1,6 +1,6 @@
 /// RFC 8439 ChaCha20-Poly1305 and `draft-irtf-cfrg-xchacha` XChaCha20-Poly1305 AEAD.
 /// Pure safe `.qq`: zero heap allocations, zero `trust`, zero `uses mem`,
-/// 4-way interleaved 256B SIMD-friendly ChaCha20, L1-fused radix-2^64 `umulh` Poly1305,
+/// 8-way interleaved 512B NEON-friendly ChaCha20, L1-fused 4-way parallel radix-2^44 `umulh` Poly1305,
 /// and constant-time tag verification via `crypto.ct_eq`.
 
 import std/crypto
@@ -8,6 +8,7 @@ import std/crypto
 const KEY_BYTES = 32; const NONCE_BYTES = 12; const XNONCE_BYTES = 24; const TAG_BYTES = 16
 const MAX_MSG_BYTES uint = 0x3f_ffff_ffc0
 const _C0 word = 0x61707865; const _C1 word = 0x3320646e; const _C2 word = 0x79622d32; const _C3 word = 0x6b206574
+const _M44 uint = 0xfff_ffff_ffff; const _M42 uint = 0x3ff_ffff_ffff
 
 _u32_le(s str,o uint) word { if o+4>s.len { return 0 }; b=s[o..o+4]; if b.len<4 { return 0 }; (b[0] as word)|((b[1] as word)<<8)|((b[2] as word)<<16)|((b[3] as word)<<24) }
 _put32_le(out []byte,o uint,v word) { if o+4>out.len { return }; b=out[o..o+4]; if b.len<4 { return }; b[0]=v as byte; b[1]=(v>>8) as byte; b[2]=(v>>16) as byte; b[3]=(v>>24) as byte }
@@ -16,10 +17,8 @@ _put64_le(out []byte,o,v uint) { if o+8>out.len { return }; b=out[o..o+8]; if b.
 
 // 20-round ChaCha20 core permutation operating in-place on 16 register-resident `word`s.
 _chacha20_rounds(st *word[16]):
- x0=(*st)[0]; x1=(*st)[1]; x2=(*st)[2]; x3=(*st)[3]
- x4=(*st)[4]; x5=(*st)[5]; x6=(*st)[6]; x7=(*st)[7]
- x8=(*st)[8]; x9=(*st)[9]; x10=(*st)[10]; x11=(*st)[11]
- x12=(*st)[12]; x13=(*st)[13]; x14=(*st)[14]; x15=(*st)[15]
+ x0=(*st)[0]; x1=(*st)[1]; x2=(*st)[2]; x3=(*st)[3]; x4=(*st)[4]; x5=(*st)[5]; x6=(*st)[6]; x7=(*st)[7]
+ x8=(*st)[8]; x9=(*st)[9]; x10=(*st)[10]; x11=(*st)[11]; x12=(*st)[12]; x13=(*st)[13]; x14=(*st)[14]; x15=(*st)[15]
  for _..10:
   x0+=x4; x12^=x0; x12=(x12<<16)|(x12>>16); x8+=x12; x4^=x8; x4=(x4<<12)|(x4>>20)
   x0+=x4; x12^=x0; x12=(x12<<8)|(x12>>24); x8+=x12; x4^=x8; x4=(x4<<7)|(x4>>25)
@@ -37,60 +36,94 @@ _chacha20_rounds(st *word[16]):
   x2+=x7; x13^=x2; x13=(x13<<8)|(x13>>24); x8+=x13; x7^=x8; x7=(x7<<7)|(x7>>25)
   x3+=x4; x14^=x3; x14=(x14<<16)|(x14>>16); x9+=x14; x4^=x9; x4=(x4<<12)|(x4>>20)
   x3+=x4; x14^=x3; x14=(x14<<8)|(x14>>24); x9+=x14; x4^=x9; x4=(x4<<7)|(x4>>25)
- (*st)[0]=x0; (*st)[1]=x1; (*st)[2]=x2; (*st)[3]=x3
- (*st)[4]=x4; (*st)[5]=x5; (*st)[6]=x6; (*st)[7]=x7
- (*st)[8]=x8; (*st)[9]=x9; (*st)[10]=x10; (*st)[11]=x11
- (*st)[12]=x12; (*st)[13]=x13; (*st)[14]=x14; (*st)[15]=x15
+ (*st)[0]=x0; (*st)[1]=x1; (*st)[2]=x2; (*st)[3]=x3; (*st)[4]=x4; (*st)[5]=x5; (*st)[6]=x6; (*st)[7]=x7
+ (*st)[8]=x8; (*st)[9]=x9; (*st)[10]=x10; (*st)[11]=x11; (*st)[12]=x12; (*st)[13]=x13; (*st)[14]=x14; (*st)[15]=x15
 
 _chacha20_init(init *word[16],key,nonce str,counter word):
  (*init)[0]=_C0; (*init)[1]=_C1; (*init)[2]=_C2; (*init)[3]=_C3
  for k..8: (*init)[4+k]=_u32_le(key,k<<2)
  (*init)[12]=counter
  (*init)[13]=_u32_le(nonce,0); (*init)[14]=_u32_le(nonce,4); (*init)[15]=_u32_le(nonce,8)
-// Radix-2^64 Poly1305 state (`p = 2^130 - 5`, invariant `h2 <= 4`, `r0,r1 < 2^60`, `r1s = 5*(r1/4) < 2^61`).
-struct _Poly: r0,r1,r1s,s0,s1,h0,h1,h2 uint
+// 4-way parallel radix-2^44 Poly1305 (`44+44+42 = 130` bits, `2^130 = 5 mod p`; lazy r^2..r^4 for >=64B).
+struct _Poly:
+ r0,r1,r2,s1,s2,pad0,pad1,h0,h1,h2 uint
+ r20,r21,r22,s21,s22,r30,r31,r32,s31,s32,r40,r41,r42,s41,s42 uint
+ p4 bool
+
+_p44_mul(a0,a1,a2,b0,b1,b2,sb1,sb2 uint) (uint,uint,uint):
+ lo0=a0*b0; hi0=umulh(a0,b0); p=a1*sb2; lo0+=p; hi0+=umulh(a1,sb2)+((lo0<p) as uint); p=a2*sb1; lo0+=p; hi0+=umulh(a2,sb1)+((lo0<p) as uint)
+ lo1=a0*b1; hi1=umulh(a0,b1); p=a1*b0; lo1+=p; hi1+=umulh(a1,b0)+((lo1<p) as uint); p=a2*sb2; lo1+=p; hi1+=umulh(a2,sb2)+((lo1<p) as uint)
+ lo2=a0*b2; hi2=umulh(a0,b2); p=a1*b1; lo2+=p; hi2+=umulh(a1,b1)+((lo2<p) as uint); p=a2*b0; lo2+=p; hi2+=umulh(a2,b0)+((lo2<p) as uint)
+ c0=(lo0>>44)|(hi0<<20); r0=lo0&_M44
+ t1=(lo1&_M44)+c0; c1=((lo1>>44)|(hi1<<20))+(t1>>44); r1=t1&_M44
+ t2=(lo2&_M42)+c1; c2=((lo2>>42)|(hi2<<22))+(t2>>42); r2=t2&_M42
+ r0+=c2*5; c=r0>>44; r0&=_M44; r1+=c; c=r1>>44; r1&=_M44; r2+=c
+ (r0,r1,r2)
+
+_poly_from_words(k0,k1,pad0,pad1 uint) _Poly:
+ r0=k0&_M44; r1=((k0>>44)|(k1<<20))&_M44; r2=(k1>>24)&_M42
+ _Poly{=r0 r1 r2 s1=r1*20 s2=r2*20 pad0 pad1}
+
 _poly_init(key32 str) _Poly:
- r0=_u64_le(key32,0)&0x0fff_fffc_0fff_ffff
- r1=_u64_le(key32,8)&0x0fff_fffc_0fff_fffc
- _Poly{r0=r0 r1=r1 r1s=r1+(r1>>2) s0=_u64_le(key32,16) s1=_u64_le(key32,24)}
+ _poly_from_words(_u64_le(key32,0)&0x0fff_fffc_0fff_ffff,_u64_le(key32,8)&0x0fff_fffc_0fff_fffc,_u64_le(key32,16),_u64_le(key32,24))
 
 _poly_step(st *_Poly,m0,m1,hib uint):
- h0=st.h0; h1=st.h1; h2=st.h2
- r0=st.r0; r1=st.r1; r1s=st.r1s
- h0+=m0; c=(h0<m0) as uint; h1+=m1; c2=(h1<m1) as uint; h1+=c; c2+=(h1<c) as uint; h2+=hib+c2
- t0=h0*r0; t0h=umulh(h0,r0)
- p=h1*r1s; t0+=p; t0h+=umulh(h1,r1s)+((t0<p) as uint)
- t1=h0*r1; t1h=umulh(h0,r1)
- p=h1*r0; t1+=p; t1h+=umulh(h1,r0)+((t1<p) as uint)
- p=h2*r1s; t1+=p; t1h+=(t1<p) as uint
- t1+=t0h; t1h+=(t1<t0h) as uint
- d2=h2*r0+t1h
- h2=d2&3; k=(d2>>2)*5
- h0=t0+k; cc=(h0<k) as uint; h1=t1+cc; h2+=(h1<cc) as uint
+ a0=st.h0+(m0&_M44); a1=st.h1+(((m0>>44)|(m1<<20))&_M44); a2=st.h2+(m1>>24)+(hib<<40)
+ h0,h1,h2=_p44_mul(a0,a1,a2,st.r0,st.r1,st.r2,st.s1,st.s2)
  st.h0=h0; st.h1=h1; st.h2=h2
 
-// Register-resident inner loop over full 16-byte blocks (0 bounds checks, fused 64-bit LE loads).
+// Register-resident 4-way parallel Horner loop (64B/iter) + 16B tail (0 bounds checks, 1 reduction per 64B).
 _poly_blocks(st *_Poly,data str) uint:
- h0=st.h0; h1=st.h1; h2=st.h2
- r0=st.r0; r1=st.r1; r1s=st.r1s
  i=0; n=data.len
+ if n>=64:
+  if !st.p4:
+   r20,r21,r22=_p44_mul(st.r0,st.r1,st.r2,st.r0,st.r1,st.r2,st.s1,st.s2)
+   r30,r31,r32=_p44_mul(r20,r21,r22,st.r0,st.r1,st.r2,st.s1,st.s2)
+   r40,r41,r42=_p44_mul(r30,r31,r32,st.r0,st.r1,st.r2,st.s1,st.s2)
+   st.r20=r20; st.r21=r21; st.r22=r22; st.s21=r21*20; st.s22=r22*20
+   st.r30=r30; st.r31=r31; st.r32=r32; st.s31=r31*20; st.s32=r32*20
+   st.r40=r40; st.r41=r41; st.r42=r42; st.s41=r41*20; st.s42=r42*20; st.p4=true
+  h0=st.h0; h1=st.h1; h2=st.h2
+  r10=st.r0; r11=st.r1; r12=st.r2; s11=st.s1; s12=st.s2
+  r20=st.r20; r21=st.r21; r22=st.r22; s21=st.s21; s22=st.s22
+  r30=st.r30; r31=st.r31; r32=st.r32; s31=st.s31; s32=st.s32
+  r40=st.r40; r41=st.r41; r42=st.r42; s41=st.s41; s42=st.s42
+  while n-i>=64:
+   blk=data[i..i+64]; if blk.len<64: break
+   w0=(blk[0] as uint)|((blk[1] as uint)<<8)|((blk[2] as uint)<<16)|((blk[3] as uint)<<24)|((blk[4] as uint)<<32)|((blk[5] as uint)<<40)|((blk[6] as uint)<<48)|((blk[7] as uint)<<56)
+   w1=(blk[8] as uint)|((blk[9] as uint)<<8)|((blk[10] as uint)<<16)|((blk[11] as uint)<<24)|((blk[12] as uint)<<32)|((blk[13] as uint)<<40)|((blk[14] as uint)<<48)|((blk[15] as uint)<<56)
+   a0=h0+(w0&_M44); a1=h1+(((w0>>44)|(w1<<20))&_M44); a2=h2+((w1>>24)|(1<<40))
+   lo0=a0*r40; hi0=umulh(a0,r40); p=a1*s42; lo0+=p; hi0+=umulh(a1,s42)+((lo0<p) as uint); p=a2*s41; lo0+=p; hi0+=umulh(a2,s41)+((lo0<p) as uint)
+   lo1=a0*r41; hi1=umulh(a0,r41); p=a1*r40; lo1+=p; hi1+=umulh(a1,r40)+((lo1<p) as uint); p=a2*s42; lo1+=p; hi1+=umulh(a2,s42)+((lo1<p) as uint)
+   lo2=a0*r42; hi2=umulh(a0,r42); p=a1*r41; lo2+=p; hi2+=umulh(a1,r41)+((lo2<p) as uint); p=a2*r40; lo2+=p; hi2+=umulh(a2,r40)+((lo2<p) as uint)
+   w0=(blk[16] as uint)|((blk[17] as uint)<<8)|((blk[18] as uint)<<16)|((blk[19] as uint)<<24)|((blk[20] as uint)<<32)|((blk[21] as uint)<<40)|((blk[22] as uint)<<48)|((blk[23] as uint)<<56)
+   w1=(blk[24] as uint)|((blk[25] as uint)<<8)|((blk[26] as uint)<<16)|((blk[27] as uint)<<24)|((blk[28] as uint)<<32)|((blk[29] as uint)<<40)|((blk[30] as uint)<<48)|((blk[31] as uint)<<56)
+   a0=w0&_M44; a1=((w0>>44)|(w1<<20))&_M44; a2=(w1>>24)|(1<<40)
+   p=a0*r30; lo0+=p; hi0+=umulh(a0,r30)+((lo0<p) as uint); p=a1*s32; lo0+=p; hi0+=umulh(a1,s32)+((lo0<p) as uint); p=a2*s31; lo0+=p; hi0+=umulh(a2,s31)+((lo0<p) as uint)
+   p=a0*r31; lo1+=p; hi1+=umulh(a0,r31)+((lo1<p) as uint); p=a1*r30; lo1+=p; hi1+=umulh(a1,r30)+((lo1<p) as uint); p=a2*s32; lo1+=p; hi1+=umulh(a2,s32)+((lo1<p) as uint)
+   p=a0*r32; lo2+=p; hi2+=umulh(a0,r32)+((lo2<p) as uint); p=a1*r31; lo2+=p; hi2+=umulh(a1,r31)+((lo2<p) as uint); p=a2*r30; lo2+=p; hi2+=umulh(a2,r30)+((lo2<p) as uint)
+   w0=(blk[32] as uint)|((blk[33] as uint)<<8)|((blk[34] as uint)<<16)|((blk[35] as uint)<<24)|((blk[36] as uint)<<32)|((blk[37] as uint)<<40)|((blk[38] as uint)<<48)|((blk[39] as uint)<<56)
+   w1=(blk[40] as uint)|((blk[41] as uint)<<8)|((blk[42] as uint)<<16)|((blk[43] as uint)<<24)|((blk[44] as uint)<<32)|((blk[45] as uint)<<40)|((blk[46] as uint)<<48)|((blk[47] as uint)<<56)
+   a0=w0&_M44; a1=((w0>>44)|(w1<<20))&_M44; a2=(w1>>24)|(1<<40)
+   p=a0*r20; lo0+=p; hi0+=umulh(a0,r20)+((lo0<p) as uint); p=a1*s22; lo0+=p; hi0+=umulh(a1,s22)+((lo0<p) as uint); p=a2*s21; lo0+=p; hi0+=umulh(a2,s21)+((lo0<p) as uint)
+   p=a0*r21; lo1+=p; hi1+=umulh(a0,r21)+((lo1<p) as uint); p=a1*r20; lo1+=p; hi1+=umulh(a1,r20)+((lo1<p) as uint); p=a2*s22; lo1+=p; hi1+=umulh(a2,s22)+((lo1<p) as uint)
+   p=a0*r22; lo2+=p; hi2+=umulh(a0,r22)+((lo2<p) as uint); p=a1*r21; lo2+=p; hi2+=umulh(a1,r21)+((lo2<p) as uint); p=a2*r20; lo2+=p; hi2+=umulh(a2,r20)+((lo2<p) as uint)
+   w0=(blk[48] as uint)|((blk[49] as uint)<<8)|((blk[50] as uint)<<16)|((blk[51] as uint)<<24)|((blk[52] as uint)<<32)|((blk[53] as uint)<<40)|((blk[54] as uint)<<48)|((blk[55] as uint)<<56)
+   w1=(blk[56] as uint)|((blk[57] as uint)<<8)|((blk[58] as uint)<<16)|((blk[59] as uint)<<24)|((blk[60] as uint)<<32)|((blk[61] as uint)<<40)|((blk[62] as uint)<<48)|((blk[63] as uint)<<56)
+   a0=w0&_M44; a1=((w0>>44)|(w1<<20))&_M44; a2=(w1>>24)|(1<<40)
+   p=a0*r10; lo0+=p; hi0+=umulh(a0,r10)+((lo0<p) as uint); p=a1*s12; lo0+=p; hi0+=umulh(a1,s12)+((lo0<p) as uint); p=a2*s11; lo0+=p; hi0+=umulh(a2,s11)+((lo0<p) as uint)
+   p=a0*r11; lo1+=p; hi1+=umulh(a0,r11)+((lo1<p) as uint); p=a1*r10; lo1+=p; hi1+=umulh(a1,r10)+((lo1<p) as uint); p=a2*s12; lo1+=p; hi1+=umulh(a2,s12)+((lo1<p) as uint)
+   p=a0*r12; lo2+=p; hi2+=umulh(a0,r12)+((lo2<p) as uint); p=a1*r11; lo2+=p; hi2+=umulh(a1,r11)+((lo2<p) as uint); p=a2*r10; lo2+=p; hi2+=umulh(a2,r10)+((lo2<p) as uint)
+   c0=(lo0>>44)|(hi0<<20); h0=lo0&_M44
+   t1=(lo1&_M44)+c0; c1=((lo1>>44)|(hi1<<20))+(t1>>44); h1=t1&_M44
+   t2=(lo2&_M42)+c1; c2=((lo2>>42)|(hi2<<22))+(t2>>42); h2=t2&_M42
+   h0+=c2*5; c=h0>>44; h0&=_M44; h1+=c; c=h1>>44; h1&=_M44; h2+=c; i+=64
+  st.h0=h0; st.h1=h1; st.h2=h2
  while n-i>=16:
-  blk=data[i..i+16]
-  if blk.len<16: break
+  blk=data[i..i+16]; if blk.len<16: break
   m0=(blk[0] as uint)|((blk[1] as uint)<<8)|((blk[2] as uint)<<16)|((blk[3] as uint)<<24)|((blk[4] as uint)<<32)|((blk[5] as uint)<<40)|((blk[6] as uint)<<48)|((blk[7] as uint)<<56)
   m1=(blk[8] as uint)|((blk[9] as uint)<<8)|((blk[10] as uint)<<16)|((blk[11] as uint)<<24)|((blk[12] as uint)<<32)|((blk[13] as uint)<<40)|((blk[14] as uint)<<48)|((blk[15] as uint)<<56)
-  h0+=m0; c=(h0<m0) as uint; h1+=m1; c2=(h1<m1) as uint; h1+=c; c2+=(h1<c) as uint; h2+=1+c2
-  t0=h0*r0; t0h=umulh(h0,r0)
-  p=h1*r1s; t0+=p; t0h+=umulh(h1,r1s)+((t0<p) as uint)
-  t1=h0*r1; t1h=umulh(h0,r1)
-  p=h1*r0; t1+=p; t1h+=umulh(h1,r0)+((t1<p) as uint)
-  p=h2*r1s; t1+=p; t1h+=(t1<p) as uint
-  t1+=t0h; t1h+=(t1<t0h) as uint
-  d2=h2*r0+t1h
-  h2=d2&3; k=(d2>>2)*5
-  h0=t0+k; cc=(h0<k) as uint; h1=t1+cc; h2+=(h1<cc) as uint
-  i+=16
- st.h0=h0; st.h1=h1; st.h2=h2
+  _poly_step(st,m0,m1,1); i+=16
  i
 
 _poly_pad16(st *_Poly,data str):
@@ -104,123 +137,97 @@ _poly_pad16(st *_Poly,data str):
 
 _poly_finish(st *_Poly,tag []byte):
  h0=st.h0; h1=st.h1; h2=st.h2
- // Fold h2 >= 4 once so H in [0, 2^130 - 1] = [0, p + 4].
- k=(h2>>2)*5; h2&=3
- h0+=k; c=(h0<k) as uint; h1+=c; h2+=(h1<c) as uint
+ c=h0>>44; h0&=_M44; h1+=c; c=h1>>44; h1&=_M44; h2+=c; c=h2>>42; h2&=_M42
+ h0+=c*5; c=h0>>44; h0&=_M44; h1+=c; c=h1>>44; h1&=_M44; h2+=c
  // Constant-time conditional subtraction of p = 2^130 - 5.
- g0=h0+5; c=(g0<5) as uint; g1=h1+c; c=(g1<c) as uint; g2=h2+c
- mask=0-(g2>>2)
- h0=(h0&(~mask))|(g0&mask); h1=(h1&(~mask))|(g1&mask)
- // Add secret pad s mod 2^128.
- h0+=st.s0; h1+=st.s1+((h0<st.s0) as uint)
- _put64_le(tag,0,h0); _put64_le(tag,8,h1)
+ g0=h0+5; c=g0>>44; g0&=_M44; g1=h1+c; c=g1>>44; g1&=_M44; g2=h2+c-(1<<42)
+ mask=(g2>>63)-1
+ h0=(h0&(~mask))|(g0&mask); h1=(h1&(~mask))|(g1&mask); h2=(h2&(~mask))|(g2&mask)
+ f0=h0|(h1<<44); f1=(h1>>20)|(h2<<24)
+ f0+=st.pad0; f1+=st.pad1+((f0<st.pad0) as uint)
+ _put64_le(tag,0,f0); _put64_le(tag,8,f1)
 
-// 4-way interleaved 256B ChaCha20 XOR (auto-vectorizes to 128-bit NEON on C11 -O3,
-// optionally feeds each L1-hot 256B ciphertext chunk directly to Poly1305 in `seal`).
-_chacha20_xor_4x(key,nonce str,counter word,src str,dst []byte,do_poly bool,st *_Poly) uint:
+// 8-way interleaved 512B ChaCha20 XOR (dual 128-bit NEON on C11 -O3, fused 64-bit XOR epilogue,
+// optionally feeds each L1-hot 512B ciphertext chunk directly to 4-way Poly1305 in `seal`).
+_chacha20_xor_8x(key,nonce str,counter word,src str,dst []byte,do_poly bool,st *_Poly) uint:
  k0=_u32_le(key,0); k1=_u32_le(key,4); k2=_u32_le(key,8); k3=_u32_le(key,12)
  k4=_u32_le(key,16); k5=_u32_le(key,20); k6=_u32_le(key,24); k7=_u32_le(key,28)
  n0=_u32_le(nonce,0); n1=_u32_le(nonce,4); n2=_u32_le(nonce,8)
- x0 word[4]; x1 word[4]; x2 word[4]; x3 word[4]; x4 word[4]; x5 word[4]; x6 word[4]; x7 word[4]
- x8 word[4]; x9 word[4]; x10 word[4]; x11 word[4]; x12 word[4]; x13 word[4]; x14 word[4]; x15 word[4]
+ x0 word[8]; x1 word[8]; x2 word[8]; x3 word[8]; x4 word[8]; x5 word[8]; x6 word[8]; x7 word[8]
+ x8 word[8]; x9 word[8]; x10 word[8]; x11 word[8]; x12 word[8]; x13 word[8]; x14 word[8]; x15 word[8]
  i=0
- while src.len-i>=256:
-  sb=src[i..i+256]; db=dst[i..i+256]
-  if sb.len<256||db.len<256: break
-  for l..4:
-   x0[l]=_C0; x1[l]=_C1; x2[l]=_C2; x3[l]=_C3
-   x4[l]=k0; x5[l]=k1; x6[l]=k2; x7[l]=k3
-   x8[l]=k4; x9[l]=k5; x10[l]=k6; x11[l]=k7
-   x12[l]=counter+(l as word); x13[l]=n0; x14[l]=n1; x15[l]=n2
+ while src.len-i>=512:
+  sb=src[i..i+512]; db=dst[i..i+512]
+  if sb.len<512||db.len<512: break
+  for l..8:
+   x0[l]=_C0; x1[l]=_C1; x2[l]=_C2; x3[l]=_C3; x4[l]=k0; x5[l]=k1; x6[l]=k2; x7[l]=k3
+   x8[l]=k4; x9[l]=k5; x10[l]=k6; x11[l]=k7; x12[l]=counter+(l as word); x13[l]=n0; x14[l]=n1; x15[l]=n2
   for _..10:
-   for l..4:
+   for l..8:
     a0=x0[l]+x4[l]; a1=x1[l]+x5[l]; a2=x2[l]+x6[l]; a3=x3[l]+x7[l]
     d0=x12[l]^a0; d1=x13[l]^a1; d2=x14[l]^a2; d3=x15[l]^a3
     d0=(d0<<16)|(d0>>16); d1=(d1<<16)|(d1>>16); d2=(d2<<16)|(d2>>16); d3=(d3<<16)|(d3>>16)
     c0=x8[l]+d0; c1=x9[l]+d1; c2=x10[l]+d2; c3=x11[l]+d3
     b0=x4[l]^c0; b1=x5[l]^c1; b2=x6[l]^c2; b3=x7[l]^c3
     b0=(b0<<12)|(b0>>20); b1=(b1<<12)|(b1>>20); b2=(b2<<12)|(b2>>20); b3=(b3<<12)|(b3>>20)
-    a0+=b0; a1+=b1; a2+=b2; a3+=b3
-    d0^=a0; d1^=a1; d2^=a2; d3^=a3
+    a0+=b0; a1+=b1; a2+=b2; a3+=b3; d0^=a0; d1^=a1; d2^=a2; d3^=a3
     d0=(d0<<8)|(d0>>24); d1=(d1<<8)|(d1>>24); d2=(d2<<8)|(d2>>24); d3=(d3<<8)|(d3>>24)
-    c0+=d0; c1+=d1; c2+=d2; c3+=d3
-    b0^=c0; b1^=c1; b2^=c2; b3^=c3
+    c0+=d0; c1+=d1; c2+=d2; c3+=d3; b0^=c0; b1^=c1; b2^=c2; b3^=c3
     b0=(b0<<7)|(b0>>25); b1=(b1<<7)|(b1>>25); b2=(b2<<7)|(b2>>25); b3=(b3<<7)|(b3>>25)
-    a0+=b1; a1+=b2; a2+=b3; a3+=b0
-    d3^=a0; d0^=a1; d1^=a2; d2^=a3
+    a0+=b1; a1+=b2; a2+=b3; a3+=b0; d3^=a0; d0^=a1; d1^=a2; d2^=a3
     d3=(d3<<16)|(d3>>16); d0=(d0<<16)|(d0>>16); d1=(d1<<16)|(d1>>16); d2=(d2<<16)|(d2>>16)
-    c2+=d3; c3+=d0; c0+=d1; c1+=d2
-    b1^=c2; b2^=c3; b3^=c0; b0^=c1
+    c2+=d3; c3+=d0; c0+=d1; c1+=d2; b1^=c2; b2^=c3; b3^=c0; b0^=c1
     b1=(b1<<12)|(b1>>20); b2=(b2<<12)|(b2>>20); b3=(b3<<12)|(b3>>20); b0=(b0<<12)|(b0>>20)
-    a0+=b1; a1+=b2; a2+=b3; a3+=b0
-    d3^=a0; d0^=a1; d1^=a2; d2^=a3
+    a0+=b1; a1+=b2; a2+=b3; a3+=b0; d3^=a0; d0^=a1; d1^=a2; d2^=a3
     d3=(d3<<8)|(d3>>24); d0=(d0<<8)|(d0>>24); d1=(d1<<8)|(d1>>24); d2=(d2<<8)|(d2>>24)
-    c2+=d3; c3+=d0; c0+=d1; c1+=d2
-    b1^=c2; b2^=c3; b3^=c0; b0^=c1
+    c2+=d3; c3+=d0; c0+=d1; c1+=d2; b1^=c2; b2^=c3; b3^=c0; b0^=c1
     b1=(b1<<7)|(b1>>25); b2=(b2<<7)|(b2>>25); b3=(b3<<7)|(b3>>25); b0=(b0<<7)|(b0>>25)
     x0[l]=a0; x1[l]=a1; x2[l]=a2; x3[l]=a3; x4[l]=b0; x5[l]=b1; x6[l]=b2; x7[l]=b3
     x8[l]=c0; x9[l]=c1; x10[l]=c2; x11[l]=c3; x12[l]=d0; x13[l]=d1; x14[l]=d2; x15[l]=d3
-  for l..4:
-   x0[l]+=_C0; x1[l]+=_C1; x2[l]+=_C2; x3[l]+=_C3; x4[l]+=k0; x5[l]+=k1; x6[l]+=k2; x7[l]+=k3
-   x8[l]+=k4; x9[l]+=k5; x10[l]+=k6; x11[l]+=k7; x12[l]+=counter+(l as word); x13[l]+=n0; x14[l]+=n1; x15[l]+=n2
-  p=0; w word=0
-  for l..4:
-   p=l*64
-   w=x0[l]^((sb[p] as word)|((sb[p+1] as word)<<8)|((sb[p+2] as word)<<16)|((sb[p+3] as word)<<24)); db[p]=w as byte; db[p+1]=(w>>8) as byte; db[p+2]=(w>>16) as byte; db[p+3]=w>>24
-   w=x1[l]^((sb[p+4] as word)|((sb[p+5] as word)<<8)|((sb[p+6] as word)<<16)|((sb[p+7] as word)<<24)); db[p+4]=w as byte; db[p+5]=(w>>8) as byte; db[p+6]=(w>>16) as byte; db[p+7]=w>>24
-   w=x2[l]^((sb[p+8] as word)|((sb[p+9] as word)<<8)|((sb[p+10] as word)<<16)|((sb[p+11] as word)<<24)); db[p+8]=w as byte; db[p+9]=(w>>8) as byte; db[p+10]=(w>>16) as byte; db[p+11]=w>>24
-   w=x3[l]^((sb[p+12] as word)|((sb[p+13] as word)<<8)|((sb[p+14] as word)<<16)|((sb[p+15] as word)<<24)); db[p+12]=w as byte; db[p+13]=(w>>8) as byte; db[p+14]=(w>>16) as byte; db[p+15]=w>>24
-  for l..4:
-   p=l*64
-   w=x4[l]^((sb[p+16] as word)|((sb[p+17] as word)<<8)|((sb[p+18] as word)<<16)|((sb[p+19] as word)<<24)); db[p+16]=w as byte; db[p+17]=(w>>8) as byte; db[p+18]=(w>>16) as byte; db[p+19]=w>>24
-   w=x5[l]^((sb[p+20] as word)|((sb[p+21] as word)<<8)|((sb[p+22] as word)<<16)|((sb[p+23] as word)<<24)); db[p+20]=w as byte; db[p+21]=(w>>8) as byte; db[p+22]=(w>>16) as byte; db[p+23]=w>>24
-   w=x6[l]^((sb[p+24] as word)|((sb[p+25] as word)<<8)|((sb[p+26] as word)<<16)|((sb[p+27] as word)<<24)); db[p+24]=w as byte; db[p+25]=(w>>8) as byte; db[p+26]=(w>>16) as byte; db[p+27]=w>>24
-   w=x7[l]^((sb[p+28] as word)|((sb[p+29] as word)<<8)|((sb[p+30] as word)<<16)|((sb[p+31] as word)<<24)); db[p+28]=w as byte; db[p+29]=(w>>8) as byte; db[p+30]=(w>>16) as byte; db[p+31]=w>>24
-  for l..4:
-   p=l*64
-   w=x8[l]^((sb[p+32] as word)|((sb[p+33] as word)<<8)|((sb[p+34] as word)<<16)|((sb[p+35] as word)<<24)); db[p+32]=w as byte; db[p+33]=(w>>8) as byte; db[p+34]=(w>>16) as byte; db[p+35]=w>>24
-   w=x9[l]^((sb[p+36] as word)|((sb[p+37] as word)<<8)|((sb[p+38] as word)<<16)|((sb[p+39] as word)<<24)); db[p+36]=w as byte; db[p+37]=(w>>8) as byte; db[p+38]=(w>>16) as byte; db[p+39]=w>>24
-   w=x10[l]^((sb[p+40] as word)|((sb[p+41] as word)<<8)|((sb[p+42] as word)<<16)|((sb[p+43] as word)<<24)); db[p+40]=w as byte; db[p+41]=(w>>8) as byte; db[p+42]=(w>>16) as byte; db[p+43]=w>>24
-   w=x11[l]^((sb[p+44] as word)|((sb[p+45] as word)<<8)|((sb[p+46] as word)<<16)|((sb[p+47] as word)<<24)); db[p+44]=w as byte; db[p+45]=(w>>8) as byte; db[p+46]=(w>>16) as byte; db[p+47]=w>>24
-  for l..4:
-   p=l*64
-   w=x12[l]^((sb[p+48] as word)|((sb[p+49] as word)<<8)|((sb[p+50] as word)<<16)|((sb[p+51] as word)<<24)); db[p+48]=w as byte; db[p+49]=(w>>8) as byte; db[p+50]=(w>>16) as byte; db[p+51]=w>>24
-   w=x13[l]^((sb[p+52] as word)|((sb[p+53] as word)<<8)|((sb[p+54] as word)<<16)|((sb[p+55] as word)<<24)); db[p+52]=w as byte; db[p+53]=(w>>8) as byte; db[p+54]=(w>>16) as byte; db[p+55]=w>>24
-   w=x14[l]^((sb[p+56] as word)|((sb[p+57] as word)<<8)|((sb[p+58] as word)<<16)|((sb[p+59] as word)<<24)); db[p+56]=w as byte; db[p+57]=(w>>8) as byte; db[p+58]=(w>>16) as byte; db[p+59]=w>>24
-   w=x15[l]^((sb[p+60] as word)|((sb[p+61] as word)<<8)|((sb[p+62] as word)<<16)|((sb[p+63] as word)<<24)); db[p+60]=w as byte; db[p+61]=(w>>8) as byte; db[p+62]=(w>>16) as byte; db[p+63]=w>>24
+  for l..8:
+   p=l<<6
+   u=(((x0[l]+_C0) as uint)|(((x1[l]+_C1) as uint)<<32))^((sb[p] as uint)|((sb[p+1] as uint)<<8)|((sb[p+2] as uint)<<16)|((sb[p+3] as uint)<<24)|((sb[p+4] as uint)<<32)|((sb[p+5] as uint)<<40)|((sb[p+6] as uint)<<48)|((sb[p+7] as uint)<<56))
+   db[p]=u as byte; db[p+1]=(u>>8) as byte; db[p+2]=(u>>16) as byte; db[p+3]=(u>>24) as byte; db[p+4]=(u>>32) as byte; db[p+5]=(u>>40) as byte; db[p+6]=(u>>48) as byte; db[p+7]=(u>>56) as byte
+   u=(((x2[l]+_C2) as uint)|(((x3[l]+_C3) as uint)<<32))^((sb[p+8] as uint)|((sb[p+9] as uint)<<8)|((sb[p+10] as uint)<<16)|((sb[p+11] as uint)<<24)|((sb[p+12] as uint)<<32)|((sb[p+13] as uint)<<40)|((sb[p+14] as uint)<<48)|((sb[p+15] as uint)<<56))
+   db[p+8]=u as byte; db[p+9]=(u>>8) as byte; db[p+10]=(u>>16) as byte; db[p+11]=(u>>24) as byte; db[p+12]=(u>>32) as byte; db[p+13]=(u>>40) as byte; db[p+14]=(u>>48) as byte; db[p+15]=(u>>56) as byte
+   u=(((x4[l]+k0) as uint)|(((x5[l]+k1) as uint)<<32))^((sb[p+16] as uint)|((sb[p+17] as uint)<<8)|((sb[p+18] as uint)<<16)|((sb[p+19] as uint)<<24)|((sb[p+20] as uint)<<32)|((sb[p+21] as uint)<<40)|((sb[p+22] as uint)<<48)|((sb[p+23] as uint)<<56))
+   db[p+16]=u as byte; db[p+17]=(u>>8) as byte; db[p+18]=(u>>16) as byte; db[p+19]=(u>>24) as byte; db[p+20]=(u>>32) as byte; db[p+21]=(u>>40) as byte; db[p+22]=(u>>48) as byte; db[p+23]=(u>>56) as byte
+   u=(((x6[l]+k2) as uint)|(((x7[l]+k3) as uint)<<32))^((sb[p+24] as uint)|((sb[p+25] as uint)<<8)|((sb[p+26] as uint)<<16)|((sb[p+27] as uint)<<24)|((sb[p+28] as uint)<<32)|((sb[p+29] as uint)<<40)|((sb[p+30] as uint)<<48)|((sb[p+31] as uint)<<56))
+   db[p+24]=u as byte; db[p+25]=(u>>8) as byte; db[p+26]=(u>>16) as byte; db[p+27]=(u>>24) as byte; db[p+28]=(u>>32) as byte; db[p+29]=(u>>40) as byte; db[p+30]=(u>>48) as byte; db[p+31]=(u>>56) as byte
+   u=(((x8[l]+k4) as uint)|(((x9[l]+k5) as uint)<<32))^((sb[p+32] as uint)|((sb[p+33] as uint)<<8)|((sb[p+34] as uint)<<16)|((sb[p+35] as uint)<<24)|((sb[p+36] as uint)<<32)|((sb[p+37] as uint)<<40)|((sb[p+38] as uint)<<48)|((sb[p+39] as uint)<<56))
+   db[p+32]=u as byte; db[p+33]=(u>>8) as byte; db[p+34]=(u>>16) as byte; db[p+35]=(u>>24) as byte; db[p+36]=(u>>32) as byte; db[p+37]=(u>>40) as byte; db[p+38]=(u>>48) as byte; db[p+39]=(u>>56) as byte
+   u=(((x10[l]+k6) as uint)|(((x11[l]+k7) as uint)<<32))^((sb[p+40] as uint)|((sb[p+41] as uint)<<8)|((sb[p+42] as uint)<<16)|((sb[p+43] as uint)<<24)|((sb[p+44] as uint)<<32)|((sb[p+45] as uint)<<40)|((sb[p+46] as uint)<<48)|((sb[p+47] as uint)<<56))
+   db[p+40]=u as byte; db[p+41]=(u>>8) as byte; db[p+42]=(u>>16) as byte; db[p+43]=(u>>24) as byte; db[p+44]=(u>>32) as byte; db[p+45]=(u>>40) as byte; db[p+46]=(u>>48) as byte; db[p+47]=(u>>56) as byte
+   u=(((x12[l]+counter+(l as word)) as uint)|(((x13[l]+n0) as uint)<<32))^((sb[p+48] as uint)|((sb[p+49] as uint)<<8)|((sb[p+50] as uint)<<16)|((sb[p+51] as uint)<<24)|((sb[p+52] as uint)<<32)|((sb[p+53] as uint)<<40)|((sb[p+54] as uint)<<48)|((sb[p+55] as uint)<<56))
+   db[p+48]=u as byte; db[p+49]=(u>>8) as byte; db[p+50]=(u>>16) as byte; db[p+51]=(u>>24) as byte; db[p+52]=(u>>32) as byte; db[p+53]=(u>>40) as byte; db[p+54]=(u>>48) as byte; db[p+55]=(u>>56) as byte
+   u=(((x14[l]+n1) as uint)|(((x15[l]+n2) as uint)<<32))^((sb[p+56] as uint)|((sb[p+57] as uint)<<8)|((sb[p+58] as uint)<<16)|((sb[p+59] as uint)<<24)|((sb[p+60] as uint)<<32)|((sb[p+61] as uint)<<40)|((sb[p+62] as uint)<<48)|((sb[p+63] as uint)<<56))
+   db[p+56]=u as byte; db[p+57]=(u>>8) as byte; db[p+58]=(u>>16) as byte; db[p+59]=(u>>24) as byte; db[p+60]=(u>>32) as byte; db[p+61]=(u>>40) as byte; db[p+62]=(u>>48) as byte; db[p+63]=(u>>56) as byte
   if do_poly: _=_poly_blocks(st,db as str)
-  counter+=4; i+=256
+  counter+=8; i+=512
  i
 
 _chacha20_xor_tail(key,nonce str,counter word,src str,dst []byte):
- init word[16]; blk word[16]
- _chacha20_init(&init,key,nonce,counter)
+ init word[16]; blk word[16]; _chacha20_init(&init,key,nonce,counter)
  i=0; n=src.len
  while n-i>=64:
-  sb=src[i..i+64]; db=dst[i..i+64]
-  if sb.len<64||db.len<64: break
-  for j..16: blk[j]=init[j]
-  _chacha20_rounds(&blk)
+  sb=src[i..i+64]; db=dst[i..i+64]; if sb.len<64||db.len<64: break
+  for j..16 { blk[j]=init[j] }; _chacha20_rounds(&blk)
   for j..16:
-   o=j<<2
-   w=(blk[j]+init[j])^((sb[o] as word)|((sb[o+1] as word)<<8)|((sb[o+2] as word)<<16)|((sb[o+3] as word)<<24))
+   o=j<<2; w=(blk[j]+init[j])^((sb[o] as word)|((sb[o+1] as word)<<8)|((sb[o+2] as word)<<16)|((sb[o+3] as word)<<24))
    db[o]=w as byte; db[o+1]=(w>>8) as byte; db[o+2]=(w>>16) as byte; db[o+3]=(w>>24) as byte
   init[12]+=1; i+=64
  if i<n:
-  for j..16: blk[j]=init[j]
-  _chacha20_rounds(&blk)
-  ks byte[64]
-  for j..16: _put32_le(ks[..],j<<2,blk[j]+init[j])
+  for j..16 { blk[j]=init[j] }; _chacha20_rounds(&blk)
+  ks byte[64]; for j..16 { _put32_le(ks[..],j<<2,blk[j]+init[j]) }
   sb=src[i..n]; db=dst[i..n]
-  if sb.len<64&&db.len==sb.len:
-   for j..sb.len: db[j]=sb[j]^ks[j]
+  if sb.len<64&&db.len==sb.len: for j..sb.len { db[j]=sb[j]^ks[j] }
 
 /// RFC 8439 §2.4 ChaCha20 stream cipher XOR with read-only `str` inputs (`dst = src ^ keystream`).
 chacha20_xor_str(key,nonce str,counter word,src str,dst []byte)!badlen:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||src.len!=dst.len: fail badlen
  if src.len>0&&((src.len-1)>>6)>0xffff_ffff-(counter as uint): fail badlen
  dummy=_Poly{}
- off=_chacha20_xor_4x(key,nonce,counter,src,dst,false,&dummy)
+ off=_chacha20_xor_8x(key,nonce,counter,src,dst,false,&dummy)
  if off<src.len: _chacha20_xor_tail(key,nonce,counter+((off>>6) as word),src[off..],dst[off..])
 
 /// RFC 8439 §2.4 ChaCha20 stream cipher XOR (`dst = src ^ keystream`).
@@ -230,27 +237,19 @@ chacha20_xor(key,nonce []byte,counter word,src,dst []byte)!badlen: chacha20_xor_
 chacha20_xor_inplace(key,nonce []byte,counter word,buf []byte)!badlen:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES: fail badlen
  if buf.len>0&&((buf.len-1)>>6)>0xffff_ffff-(counter as uint): fail badlen
- init word[16]; blk word[16]
- _chacha20_init(&init,key as str,nonce as str,counter)
+ init word[16]; blk word[16]; _chacha20_init(&init,key as str,nonce as str,counter)
  i=0; n=buf.len
  while n-i>=64:
-  db=buf[i..i+64]
-  if db.len<64: break
-  for j..16: blk[j]=init[j]
-  _chacha20_rounds(&blk)
+  db=buf[i..i+64]; if db.len<64: break
+  for j..16 { blk[j]=init[j] }; _chacha20_rounds(&blk)
   for j..16:
-   o=j<<2
-   w=(blk[j]+init[j])^((db[o] as word)|((db[o+1] as word)<<8)|((db[o+2] as word)<<16)|((db[o+3] as word)<<24))
+   o=j<<2; w=(blk[j]+init[j])^((db[o] as word)|((db[o+1] as word)<<8)|((db[o+2] as word)<<16)|((db[o+3] as word)<<24))
    db[o]=w as byte; db[o+1]=(w>>8) as byte; db[o+2]=(w>>16) as byte; db[o+3]=(w>>24) as byte
   init[12]+=1; i+=64
  if i<n:
-  for j..16: blk[j]=init[j]
-  _chacha20_rounds(&blk)
-  ks byte[64]
-  for j..16: _put32_le(ks[..],j<<2,blk[j]+init[j])
-  db=buf[i..n]
-  if db.len<64:
-   for j..db.len: db[j]^=ks[j]
+  for j..16 { blk[j]=init[j] }; _chacha20_rounds(&blk)
+  ks byte[64]; for j..16 { _put32_le(ks[..],j<<2,blk[j]+init[j]) }
+  db=buf[i..n]; if db.len<64: for j..db.len { db[j]^=ks[j] }
 
 /// `draft-irtf-cfrg-xchacha` §2.2 HChaCha20 subkey derivation (32B key + 16B nonce -> 32B subkey).
 hchacha20(key,nonce16,out []byte)!badlen:
@@ -282,21 +281,21 @@ _aead_otk(key,nonce str) _Poly:
  _chacha20_init(&init,key,nonce,0)
  for j..16: blk[j]=init[j]
  _chacha20_rounds(&blk)
- r0=(((blk[0]+init[0]) as uint)|(((blk[1]+init[1]) as uint)<<32))&0x0fff_fffc_0fff_ffff
- r1=(((blk[2]+init[2]) as uint)|(((blk[3]+init[3]) as uint)<<32))&0x0fff_fffc_0fff_fffc
- s0=((blk[4]+init[4]) as uint)|(((blk[5]+init[5]) as uint)<<32)
- s1=((blk[6]+init[6]) as uint)|(((blk[7]+init[7]) as uint)<<32)
- _Poly{=r0 r1 r1s=r1+(r1>>2) s0 s1}
+ k0=(((blk[0]+init[0]) as uint)|(((blk[1]+init[1]) as uint)<<32))&0x0fff_fffc_0fff_ffff
+ k1=(((blk[2]+init[2]) as uint)|(((blk[3]+init[3]) as uint)<<32))&0x0fff_fffc_0fff_fffc
+ pad0=((blk[4]+init[4]) as uint)|(((blk[5]+init[5]) as uint)<<32)
+ pad1=((blk[6]+init[6]) as uint)|(((blk[7]+init[7]) as uint)<<32)
+ _poly_from_words(k0,k1,pad0,pad1)
 
 _aead_tag(key,nonce,aad,ct str,tag []byte):
  st=_aead_otk(key,nonce); _poly_pad16(&st,aad); _poly_pad16(&st,ct)
  _poly_step(&st,aad.len,ct.len,1); _poly_finish(&st,tag)
 
-/// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption of `pt0 || pt1` (read-only `str` inputs, zero-copy 4x SIMD).
+/// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption of `pt0 || pt1` (read-only `str` inputs, zero-copy 8x SIMD).
 seal_parts(key,nonce,aad,pt0,pt1 str,ct,tag []byte)!badlen:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||pt0.len>ct.len||pt1.len!=ct.len-pt0.len||tag.len!=TAG_BYTES||ct.len>MAX_MSG_BYTES: fail badlen
  st=_aead_otk(key,nonce); _poly_pad16(&st,aad)
- poly_off=_chacha20_xor_4x(key,nonce,1,pt0,ct[..pt0.len],true,&st)
+ poly_off=_chacha20_xor_8x(key,nonce,1,pt0,ct[..pt0.len],true,&st)
  off=poly_off; rem0=pt0.len-off
  if rem0+pt1.len>0:
   ctr=1+((off>>6) as word)
@@ -321,14 +320,14 @@ seal_parts(key,nonce,aad,pt0,pt1 str,ct,tag []byte)!badlen:
      _chacha20_xor_tail(key,nonce,ctr,blk[..rem0+take] as str,ct[off..off+rem0+take])
     off+=rem0+take; p1=take; ctr+=1
    if p1<pt1.len:
-    off1=_chacha20_xor_4x(key,nonce,ctr,pt1[p1..],ct[off..],false,&st)
+    off1=_chacha20_xor_8x(key,nonce,ctr,pt1[p1..],ct[off..],false,&st)
     if off1<pt1.len-p1: _chacha20_xor_tail(key,nonce,ctr+((off1>>6) as word),pt1[p1+off1..],ct[off+off1..])
   _poly_pad16(&st,ct[poly_off..] as str)
  _poly_step(&st,aad.len,ct.len,1); _poly_finish(&st,tag)
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption with read-only `str` inputs (no `E132` on sub-slices).
 seal_str(key,nonce,aad,pt str,ct,tag []byte)!badlen: seal_parts(key,nonce,aad,pt,"",ct,tag)?
-/// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption (L1-fused 256B ChaCha20 + Poly1305).
+/// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption (L1-fused 512B ChaCha20 + Poly1305).
 seal(key,nonce,aad,pt,ct,tag []byte)!badlen: seal_parts(key as str,nonce as str,aad as str,pt as str,"",ct,tag)?
 
 /// Constant-time RFC 8439 §2.8 Poly1305 tag verification (read-only `str` inputs, zero decryption).
@@ -460,11 +459,11 @@ test "aead RFC 8439 §2.8.2, Appendix A.5, and XChaCha20-Poly1305 vectors":
  assert(_hex_eq(t5[..],"eead9d67890cbb22392336fea1851f38"))
  open(k5[..],n5[..],a5[..],c5[..],t5[..],d5[..]) catch { _: trap() }
  for i..265: assert(d5[i]==p5[i])
- // 330 B round-trip (exercises 256B 4x + 64B 1x + 10B tail!)
- m330 byte[330]; c330 byte[330]; d330 byte[330]; for i..330: m330[i]=(i*13+5) as byte
- seal(k5[..],n5[..],a5[..],m330[..],c330[..],t5[..]) catch { _: trap() }
- open(k5[..],n5[..],a5[..],c330[..],t5[..],d330[..]) catch { _: trap() }
- for i..330: assert(d330[i]==m330[i])
+ // 580 B round-trip (exercises 512B 8x SIMD + 64B 1x + 4B tail + 4-way Poly1305!)
+ m580 byte[580]; c580 byte[580]; d580 byte[580]; for i..580: m580[i]=(i*13+5) as byte
+ seal(k5[..],n5[..],a5[..],m580[..],c580[..],t5[..]) catch { _: trap() }
+ open(k5[..],n5[..],a5[..],c580[..],t5[..],d580[..]) catch { _: trap() }
+ for i..580: assert(d580[i]==m580[i])
  // draft-irtf-cfrg-xchacha §2.2.1 HChaCha20 & §A.3.1 XChaCha20-Poly1305
  hk byte[32]; for i..32: hk[i]=i as byte
  hn byte[16]; _from_hex("000000090000004a0000000031415927",hn[..])
@@ -478,14 +477,14 @@ test "aead RFC 8439 §2.8.2, Appendix A.5, and XChaCha20-Poly1305 vectors":
  for i..114: assert(dec[i]==pt[i])
  got_bl=false; seal(k[..31],n[..],aad[..],pt[..],ct[..],tag[..]) catch { badlen: got_bl=true }; assert(got_bl)
  got_bl=false; xopen(k[..],xn[..23],aad[..],ct[..],tag[..],dec[..]) catch { badlen: got_bl=true badtag: {} }; assert(got_bl)
- // Read-only `str` sub-slice ergonomics (zero E132) + `seal_parts` across small & >256B splits.
+ // Read-only `str` sub-slice ergonomics (zero E132) + `seal_parts` across small, 256B, & >512B splits.
  km byte[56]; for i..32 { km[i]=k5[i] }; for i..12 { km[32+i]=n5[i] }; for i..12 { km[44+i]=a5[i] }
- sp_c byte[330]; sp_t byte[16]; sp_d byte[330]
- for split in [0,1,63,64,65,255,256,329,330]:
-  seal_parts(km[..32] as str,km[32..44] as str,km[44..56] as str,m330[..split] as str,m330[split..] as str,sp_c[..],sp_t[..]) catch { _: trap() }
-  for i..330 { assert(sp_c[i]==c330[i]) }; for i..16 { assert(sp_t[i]==t5[i]) }
+ sp_c byte[580]; sp_t byte[16]; sp_d byte[580]
+ for split in [0,1,63,64,65,255,256,511,512,579,580]:
+  seal_parts(km[..32] as str,km[32..44] as str,km[44..56] as str,m580[..split] as str,m580[split..] as str,sp_c[..],sp_t[..]) catch { _: trap() }
+  for i..580 { assert(sp_c[i]==c580[i]) }; for i..16 { assert(sp_t[i]==t5[i]) }
   open_str(km[..32] as str,km[32..44] as str,km[44..56] as str,sp_c[..] as str,sp_t[..] as str,sp_d[..]) catch { _: trap() }
-  for i..330 { assert(sp_d[i]==m330[i]) }
+  for i..580 { assert(sp_d[i]==m580[i]) }
  // Empty plaintext + empty AAD, counter-overflow guard (0xffff_ffff: 64B ok, 65B fail), open_inplace badtag wipe.
  e0 byte[0]; etag byte[16]; seal(k[..],n[..],e0[..],e0[..],e0[..],etag[..]) catch { _: trap() }
  open(k[..],n[..],e0[..],e0[..],etag[..],e0[..]) catch { _: trap() }

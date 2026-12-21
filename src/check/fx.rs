@@ -292,7 +292,7 @@ impl Checker<'_> {
         if self.is_deep_const(arena, ctx, id) { return true; }
         let ty_at = |e: ExprId| (self.expr_ty[e.0 as usize] != NO_TY).then(|| self.types.get(self.expr_ty[e.0 as usize]));
         match arena.get_expr(id).0 {
-            Expr::Ident(n) => ctx.binding(n).is_some_and(|b| b.2.immutable()),
+            Expr::Ident(n) => ctx.binding(n).map_or_else(|| self.immutable_capture(ctx, n), |b| b.2.immutable()),
             Expr::Field { base, .. } => matches!(ty_at(*base), Some(Ty::Struct(_))) && self.is_const_lvalue(arena, ctx, *base),
             Expr::Index { base, .. } => matches!(ty_at(*base), Some(Ty::Array { .. })) && self.is_const_lvalue(arena, ctx, *base),
             _ => false,
@@ -308,6 +308,10 @@ impl Checker<'_> {
                 self.diags.error("E114", span, "cannot assign to method receiver 'self'"),
             Some(ExprRes::Local(n)) => self.diags.error("E114", span, format!("cannot assign to loop variable '{n}'")),
             Some(ExprRes::Capture(i, _)) => self.diags.error("E114", span, format!("cannot assign to immutable captured variable '{}'", ctx.captures[*i].0)),
+            Some(ExprRes::SelfField(sid, i)) if self.types.owned_invoke(*sid).is_some() => {
+                let name = &self.types.structs[sid.0 as usize].fields[*i].name;
+                self.diags.error("E114", span, format!("cannot assign to immutable captured variable '{name}'"));
+            }
             _ => self.diags.error("E114", span, "cannot mutate through 'const' pointer or immutable target"),
         }
     }

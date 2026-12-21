@@ -365,12 +365,19 @@ def run_blink(binary: Path, args: list[str] | None = None) -> tuple[int, bytes, 
 def check_builtin_diagnostics(qq: str, tmp: Path) -> None:
     src, out = tmp / "unsupported.qq", tmp / "unsupported"
     src.write_text("main() uses alloc sync mem:\n h=mutex_new()\n mutex_free(h)\n")
-    for target in ("riscv32-raw", "riscv64-raw", "riscv64-linux"):
+    for target in ("riscv32-raw", "riscv64-raw"):
         result = subprocess.run([qq, "build", "-t", target, "-o", str(out), str(src)],
                                 cwd=ROOT, capture_output=True, text=True, timeout=20)
         expected = f"{src.name}:2:4: {target}: unsupported builtin mutex_new"
         assert result.returncode == 1 and expected in result.stderr, (target, result)
         assert not out.exists()
+    net_src = tmp / "unsupported_net.qq"
+    net_src.write_text('main() uses net:\n _=tcp_listen("127.0.0.1", 0)\n')
+    result = subprocess.run([qq, "build", "-t", "riscv64-linux", "-o", str(out), str(net_src)],
+                            cwd=ROOT, capture_output=True, text=True, timeout=20)
+    expected = f"{net_src.name}:2:4: riscv64-linux: unsupported builtin tcp_listen"
+    assert result.returncode == 1 and expected in result.stderr, ("riscv64-linux", result)
+    assert not out.exists()
 
 
 def check_linux_env(binary: Path, run: Callable) -> None:
@@ -538,6 +545,22 @@ def run_elf_arm64(
                 uc.mem_write(new_addr, bytes(uc.mem_read(x0, copy_n)))
             allocs.pop(x0, None)
             uc.reg_write(a64c.UC_ARM64_REG_X0, new_addr)
+        elif nr == 98:  # futex (single-threaded Unicorn fast path)
+            op = x1 & 0xFFFF_FFFF
+            if op in (1, 129):  # FUTEX_WAKE / FUTEX_WAKE_PRIVATE
+                uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
+            elif op in (0, 128):  # FUTEX_WAIT / FUTEX_WAIT_PRIVATE
+                cur = struct.unpack("<I", bytes(uc.mem_read(x0, 4)))[0]
+                if cur != (x2 & 0xFFFF_FFFF):
+                    uc.reg_write(a64c.UC_ARM64_REG_X0, (-11) & 0xFFFF_FFFF_FFFF_FFFF)
+                else:
+                    state["err"] = f"arm64 single-thread futex_wait deadlock at {x0:#x}"
+                    uc.emu_stop()
+            else:
+                state["err"] = f"unhandled arm64 futex op {op}"
+                uc.emu_stop()
+        elif nr == 101:  # nanosleep
+            uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
         elif nr == 113:  # clock_gettime(clk_id, tp)
             ns = time.time_ns() if x0 == 0 else time.monotonic_ns()
             uc.mem_write(x1, struct.pack("<QQ", ns // 1_000_000_000, ns % 1_000_000_000))
@@ -1164,19 +1187,26 @@ main() int uses io alloc:
 def run_elf_rv64(
     binary: Path, argv: list[bytes] | None = None, *, env: tuple[bytes, ...] = (),
     fd_step: Callable | None = None, fs_step: Callable | None = None,
-    affinity: bytes | None = None,
+    affinity: bytes | None = None, slice_insns: int = 1500,
 ) -> tuple[int, bytes, bytes]:
     mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
     # Enable RV64F/D hardware FPU (MSTATUS.FS = Dirty = 0x6000), matching Linux kernel startup.
     mu.reg_write(rvc.UC_RISCV_REG_MSTATUS, mu.reg_read(rvc.UC_RISCV_REG_MSTATUS) | 0x6000)
     e_entry, sp, map_range = _map_linux64(mu, binary, "EM_RISCV", argv or [b"qq_rv64"], env)
     mu.reg_write(rvc.UC_RISCV_REG_SP, sp)
+    mu.reg_write(rvc.UC_RISCV_REG_PC, e_entry)
+    main_ctx = mu.context_save()
 
     heap_cur = 0x2000_0000
     allocs: dict[int, int] = {}
     stdout = bytearray()
     stderr = bytearray()
-    state = {"exit": None, "err": None}
+    state: dict[str, object] = {"exit": None, "err": None}
+
+    threads: dict[int, dict[str, object]] = {1: {"state": "ready", "ctx": main_ctx, "clear_tid": 0}}
+    ready_q: list[int] = [1]
+    futex_q: dict[tuple[int, bool], list[int]] = {}
+    cur = {"tid": 1, "next_tid": 2}
 
     def alloc_region(sz: int) -> int:
         nonlocal heap_cur
@@ -1187,9 +1217,23 @@ def run_elf_rv64(
         allocs[addr] = asz
         return addr
 
+    def wake_futex(uaddr: int, private: bool, count: int) -> int:
+        q = futex_q.get((uaddr, private))
+        if not q:
+            return 0
+        woken = 0
+        while q and woken < count:
+            wtid = q.pop(0)
+            if threads[wtid]["state"] == "futex_wait":
+                threads[wtid]["state"] = "ready"
+                ready_q.append(wtid)
+                woken += 1
+        return woken
+
     def hook_intr(uc: Uc, intno: int, _user: object) -> None:
+        tid = int(cur["tid"])
+        pc = uc.reg_read(rvc.UC_RISCV_REG_PC)
         if intno != 8:  # 8 = ECALL from U-mode
-            pc = uc.reg_read(rvc.UC_RISCV_REG_PC)
             state["err"] = f"riscv64 trap intno={intno} at pc={pc:#x}"
             uc.emu_stop()
             return
@@ -1197,6 +1241,7 @@ def run_elf_rv64(
         a0 = uc.reg_read(rvc.UC_RISCV_REG_A0)
         a1 = uc.reg_read(rvc.UC_RISCV_REG_A1)
         a2 = uc.reg_read(rvc.UC_RISCV_REG_A2)
+        a4 = uc.reg_read(rvc.UC_RISCV_REG_A4)
         if fs_step and nr in (17, 56, 57, 61, 78):
             uc.reg_write(rvc.UC_RISCV_REG_A0, fs_step(uc, nr, a0, a1, a2))
             return
@@ -1210,9 +1255,59 @@ def run_elf_rv64(
             elif a0 == 2:
                 stderr.extend(chunk)
             uc.reg_write(rvc.UC_RISCV_REG_A0, a2)
-        elif nr in (93, 94):  # exit / exit_group
+        elif nr == 94:  # exit_group
             state["exit"] = a0 & 0xFF
             uc.emu_stop()
+        elif nr == 93:  # exit (thread exit + CLONE_CHILD_CLEARTID futex wake)
+            ct = int(threads[tid]["clear_tid"])
+            if ct != 0:
+                uc.mem_write(ct, struct.pack("<I", 0))
+                wake_futex(ct, False, 1)
+            threads[tid]["state"] = "exited"
+            if all(t["state"] == "exited" for t in threads.values()):
+                state["exit"] = a0 & 0xFF
+            uc.emu_stop()
+        elif nr == 220:  # clone(flags, stack, ptid, tls, ctid) [RISC-V CLONE_BACKWARDS]
+            if (a1 & 15) != 0:
+                state["err"] = f"riscv64 clone stack {a1:#x} not 16B aligned"
+                uc.emu_stop()
+                return
+            ctid = int(cur["next_tid"])
+            cur["next_tid"] = ctid + 1
+            if (a0 & 0x00100000) and a2:  # CLONE_PARENT_SETTID
+                uc.mem_write(a2, struct.pack("<I", ctid))
+            if (a0 & 0x01000000) and a4:  # CLONE_CHILD_SETTID
+                uc.mem_write(a4, struct.pack("<I", ctid))
+            clear_tid = a4 if (a0 & 0x00200000) else 0  # CLONE_CHILD_CLEARTID
+            saved_sp = uc.reg_read(rvc.UC_RISCV_REG_SP)
+            uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
+            uc.reg_write(rvc.UC_RISCV_REG_SP, a1)
+            child_ctx = uc.context_save()
+            uc.reg_write(rvc.UC_RISCV_REG_SP, saved_sp)
+            uc.reg_write(rvc.UC_RISCV_REG_A0, ctid)
+            threads[ctid] = {"state": "ready", "ctx": child_ctx, "clear_tid": clear_tid, "pc_next": pc}
+            ready_q.append(ctid)
+            threads[tid]["pc_next"] = pc
+            uc.emu_stop()
+        elif nr == 98:  # futex(uaddr, op, val, timeout, uaddr2, val3)
+            op, val = a1 & 0xFFFF_FFFF, a2 & 0xFFFF_FFFF
+            if op in (0, 128):  # FUTEX_WAIT / FUTEX_WAIT_PRIVATE
+                priv = op == 128
+                if struct.unpack("<I", bytes(uc.mem_read(a0, 4)))[0] != val:
+                    uc.reg_write(rvc.UC_RISCV_REG_A0, (-11) & 0xFFFF_FFFF_FFFF_FFFF)
+                else:
+                    uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
+                    threads[tid]["state"] = "futex_wait"
+                    threads[tid]["pc_next"] = pc
+                    futex_q.setdefault((a0, priv), []).append(tid)
+                    uc.emu_stop()
+            elif op in (1, 129):  # FUTEX_WAKE / FUTEX_WAKE_PRIVATE
+                uc.reg_write(rvc.UC_RISCV_REG_A0, wake_futex(a0, op == 129, val))
+            else:
+                state["err"] = f"unhandled riscv64 futex op {op}"
+                uc.emu_stop()
+        elif nr == 101:  # nanosleep
+            uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
         elif nr == 222:  # mmap
             uc.reg_write(rvc.UC_RISCV_REG_A0, alloc_region(a1))
         elif nr == 215:  # munmap
@@ -1232,7 +1327,7 @@ def run_elf_rv64(
         elif nr == 123:  # sched_getaffinity
             assert a0 == 0 and a2 % 8 == 0
             if affinity is None or len(affinity) > a1:
-                uc.reg_write(rvc.UC_RISCV_REG_A0, -22)
+                uc.reg_write(rvc.UC_RISCV_REG_A0, (-22) & 0xFFFF_FFFF_FFFF_FFFF)
             else:
                 assert len(affinity) % 8 == 0
                 uc.mem_write(a2, affinity)
@@ -1245,8 +1340,25 @@ def run_elf_rv64(
             uc.emu_stop()
 
     mu.hook_add(UC_HOOK_INTR, hook_intr)
+    deadline = time.monotonic() + 30.0
     try:
-        mu.emu_start(e_entry, 0, timeout=30_000_000)
+        while state["exit"] is None and state["err"] is None:
+            if time.monotonic() > deadline:
+                raise RuntimeError("riscv64-linux timed out")
+            if not ready_q:
+                raise RuntimeError("riscv64-linux deadlock: no runnable threads")
+            tid = ready_q.pop(0)
+            cur["tid"] = tid
+            th = threads[tid]
+            mu.context_restore(th["ctx"])
+            if "pc_next" in th:
+                mu.reg_write(rvc.UC_RISCV_REG_PC, int(th.pop("pc_next")))
+            other_live = any(t != tid and info["state"] != "exited" for t, info in threads.items())
+            pc = mu.reg_read(rvc.UC_RISCV_REG_PC)
+            mu.emu_start(pc, 0, timeout=30_000_000, count=slice_insns if other_live else 0)
+            th["ctx"] = mu.context_save()
+            if state["exit"] is None and state["err"] is None and th["state"] == "ready":
+                ready_q.append(tid)
     except UcError as e:
         pc = mu.reg_read(rvc.UC_RISCV_REG_PC)
         raise RuntimeError(f"riscv64-linux UcError at pc={pc:#x}: {e}") from e
@@ -1536,13 +1648,20 @@ def main() -> int:
             check_linux_env(b_env_rv64, run_elf_rv64)
             check_cpu_count(qq, "riscv64-linux", run_elf_rv64, tmp)
             check_wide_unpack(qq, "riscv64-linux", tmp)
+            b_rv_par = tmp / "par_rv64_linux"
+            b_rv_par_rel = tmp / "par_rv64_linux_rel"
+            build_target(qq, "riscv64-linux", par_src, b_rv_par)
+            build_target(qq, "riscv64-linux", par_src, b_rv_par_rel, ["--release"])
             rc, out, err = run_elf_rv64(b_rv_smoke)
             assert rc == 0 and b"EMU_FULL_OK" in out, f"riscv64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
             rc_t, _, err_t = run_elf_rv64(b_rv_trap)
             assert rc_t == 129 and b"qq trap 1" in err_t, f"riscv64-linux trap failed: rc={rc_t} err={err_t!r}"
             rc_u, out_u, err_u = run_elf_rv64(b_rv_ui)
             assert rc_u == 0 and args.ui_crc.encode() in out_u, f"riscv64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
-            results.append(("riscv64-linux (Unicorn)", f"PASS (full+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
+            for pb in (b_rv_par, b_rv_par_rel):
+                rc_p, out_p, err_p = run_elf_rv64(pb)
+                assert rc_p == 0 and b"VM_PAR_THREADS_OK" in out_p, f"riscv64-linux {pb.name} failed: rc={rc_p} out={out_p!r} err={err_p!r}"
+            results.append(("riscv64-linux (Unicorn)", f"PASS (full+trap+mt+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
             t1 = time.perf_counter()
             b_rv_kern = tmp / "kernel_rv64.bin"
             kernel_flags = ["--freestanding", "--stack-limit", "4096"]

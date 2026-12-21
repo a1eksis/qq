@@ -236,19 +236,6 @@ _scan_stmts(g *RGen, sc *Scan, s, n, depth uint) uses alloc:
   elif k == SK_TRUST: _scan_stmts(g, sc, st.a, st.b, depth)
   elif k == SK_DEFER { sc.has_cl = true; sv = sc.in_defer; sc.in_defer = true; _scan_stmts(g, sc, st.a, st.b, depth); sc.in_defer = sv }
 
-_crosses(cpts *Vec<uint>, bs, be uint) bool:
- n = cpts.len
- if n == 0 || be < cpts[0] || bs > cpts[n - 1]: return false
- lo = 0; hi = n
- while lo < hi { m = (lo + hi) >> 1; if cpts[m] < bs: lo = m + 1 else: hi = m }
- lo < n && cpts[lo] <= be
-
-_pick_pool(pl const []uint, pn, used, pref uint) uint:
- if pref != NO && (used & (1 << pref)) == 0:
-  for i..pn { if pl[i] == pref: return pref }
- for i..pn { r = pl[i]; if (used & (1 << r)) == 0: return r }
- 0
-
 _color_fn(g *RGen, f *FnInfo, sc *Scan, hs bool) uses alloc:
  n = g.loc_ty.len; is_lf = !sc.has_cl && !sc.has_nc
  g.is_leaf = is_lf
@@ -257,48 +244,37 @@ _color_fn(g *RGen, f *FnInfo, sc *Scan, hs bool) uses alloc:
  rv32_a1 = !g.a.rv64 && is_lf && !f.fallible && !sc.has_i64
  lf_n = if g.a.rv64: (if f.fallible: 6 else: 7) elif rv32_a1: 7 else: (if f.fallible: 5 else: 6)
  max_cs = 0
- use cands = vec.with_cap<uint>(n + 1); use pinned = vec.with_cap<uint>(n + 1)
- // Threshold: pin any scalar used >= 2 times, OR in a leaf any used >= 1 (eliminates frame completely!)
+ // Even a single use can save a leaf function its stack frame.
  min_w = if is_lf: 0 else: 1
- for i..n { if g.loc_nopin[i] == 0 && g.sc_s[i] != NO && g.loc_wt[i] > min_w: cands.push(i) }
- if f.recv != NO && !sc.self_nopin && sc.self_wt > min_w: cands.push(n)
+ for i..n { if g.loc_nopin[i] == 0 && g.sc_s[i] != NO && g.loc_wt[i] > min_w: g.loc_off.push(i) }
+ if f.recv != NO && !sc.self_nopin && sc.self_wt > min_w: g.loc_off.push(n)
  sret_sh = if hs: 1 else: 0; self_sh = sret_sh + (if f.recv != NO: 1 else: 0)
- // Compute RV32/RV64 incoming slot index for each param so leaf pref avoids moves!
- use pslot = vec.with_cap<uint>(f.par_n)
- cur_sl = self_sh
- for pi..f.par_n:
-  pslot.push(cur_sl); pt = g.sm.fparams[f.par_s + pi].ty
-  cur_sl += if !g.a.rv64 && is_i64(g.sm, pt): 2 else: 1
- while true:
-  best = NO; bw = min_w
-  for ci..cands.len:
-   id = cands[ci]; cr = if id < n: g.loc_reg[id] else: g.self_reg; cw = if id < n: g.loc_wt[id] else: sc.self_wt
-   if cr == 0 && cw > bw { bw = cw; best = id }
-  if best == NO: break
-  bs = if best < n: g.sc_s[best] else: sc.self_s; be = if best < n: g.sc_e[best] else: sc.self_e; used = 0
-  for pi..pinned.len:
-   j = pinned[pi]; js = if j < n: g.sc_s[j] else: sc.self_s; je = if j < n: g.sc_e[j] else: sc.self_e
-   if !(je < bs || be < js) { jr = if j < n: g.loc_reg[j] else: g.self_reg; used |= 1 << jr }
-  no_call = is_lf || (!sc.has_cl && !_crosses(&g.sc_cpts, bs, be)); pref = NO; got = 0
+ reg_alloc.prioritize(&g.loc_off, &g.loc_wt, sc.self_wt)
+ pinned = 0; used_all = 0
+ for ci..g.loc_off.len:
+  best = g.loc_off[ci]
+  bs, be, used = reg_alloc.conflicts(g, sc, best, pinned)
+  no_call = is_lf || (!sc.has_cl && !reg_alloc.crosses(&g.sc_cpts, bs, be)); pref = NO; got = 0
   if no_call:
-   min_a = if (g.a.rv64 && !f.fallible) || rv32_a1: A1 elif !g.a.rv64 && f.fallible: A3 else: A2
-   if best == n && sret_sh < 8 && A0 + sret_sh >= min_a: pref = A0 + sret_sh
-   elif best < f.par_n && pslot[best] < 8 && A0 + pslot[best] >= min_a: pref = A0 + pslot[best]
-   got = _pick_pool(lf_pool[..], lf_n, used, pref)
+   if best == n: pref = A0 + sret_sh
+   elif best < f.par_n && self_sh + best < 8:
+    slot = self_sh + best
+    if !g.a.rv64:
+     for i..best { if is_i64(g.sm, g.sm.fparams[f.par_s + i].ty): slot++ }
+    if slot < 8: pref = A0 + slot
+   got = reg_alloc.pick(lf_pool[..lf_n], used, pref)
   if got == 0:
-   got = _pick_pool(cs_pool[..], 11, used, NO)
+   got = reg_alloc.pick(cs_pool[..], used)
    if got != 0:
     for ci..11 { if cs_pool[ci] == got && ci + 1 > max_cs: max_cs = ci + 1 }
-  if best < n: g.loc_reg[best] = if got != 0: got else: 255
-  else: g.self_reg = if got != 0: got else: 255
-  if got != 0: pinned.push(best)
+  if got == 0: continue
+  if best < n: g.loc_reg[best] = got else: g.self_reg = got
+  g.loc_off[pinned] = best; pinned++
+  used_all |= 1 << got
+ g.loc_off.clear()
  if hs && is_lf:
-  used_all = 0
-  for pi..pinned.len { j = pinned[pi]; jr = if j < n: g.loc_reg[j] else: g.self_reg; used_all |= 1 << jr }
-  sr = _pick_pool(lf_pool[..], lf_n, used_all, NO)
+  sr = reg_alloc.pick(lf_pool[..lf_n], used_all)
   if sr != 0: g.sret_reg = sr
- for i..n { if g.loc_reg[i] == 255: g.loc_reg[i] = 0 }
- if g.self_reg == 255: g.self_reg = 0
  // Canonical prefix S1..S_{max_cs} enables shared fall-through epilogue ladder!
  g.n_saved = max_cs
  for k..max_cs: g.saved_regs[k] = cs_pool[k]

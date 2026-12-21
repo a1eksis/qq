@@ -300,12 +300,29 @@ impl Checker<'_> {
         }
     }
 
+    // Let more specific operand, pointer, float or mutation errors win.
+    pub(super) fn check_operands(&mut self, ctx: &FnCtx, operands: &[TyId], span: Span, before: usize, logical: bool) -> bool {
+        if !ctx.report || self.diags.items.len() != before || operands.contains(&self.types.error) { return true; }
+        let valid = |&t: &TyId| match self.types.get(t) {
+            Ty::Void => false,
+            Ty::FnPtr { .. } => logical,
+            _ => self.types.is_scalar(t),
+        };
+        if operands.iter().all(valid) { return true; }
+        let msg = if logical { "logical operators require scalar operands" }
+            else { "arithmetic and bitwise operators require numeric operands" };
+        self.diags.error("E116", span, msg);
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_binary(&mut self, arena: &Arena, ctx: &mut FnCtx, op: BinOp, lhs: ExprId, rhs: ExprId, exp_in: Option<TyId>, span: Span, peer: u8) -> TyId {
         if matches!(op, BinOp::Div | BinOp::Rem) { ctx.used_effects = ctx.used_effects.union(Effects::DIV); }
+        let before = self.diags.items.len();
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
-            self.check_expr(arena, ctx, lhs, Some(self.types.bool_));
-            self.check_expr(arena, ctx, rhs, Some(self.types.bool_));
+            let left = self.check_expr(arena, ctx, lhs, Some(self.types.bool_));
+            let right = self.check_expr(arena, ctx, rhs, Some(self.types.bool_));
+            self.check_operands(ctx, &[left, right], span, before, true);
             return self.types.bool_;
         }
         // A bounded result can fit a narrower destination than either input.
@@ -357,8 +374,10 @@ impl Checker<'_> {
             && (self.types.is_float(lt) || self.types.is_float(rt)) {
             self.diags.error("E116", span, "invalid binary operator on float");
         }
-        if is_cmp { self.check_cmp_signs(ctx, lt, rt, span); }
-        if is_cmp { self.types.bool_ }
+        if is_cmp {
+            self.check_cmp_signs(ctx, lt, rt, span);
+            self.types.bool_
+        } else if !self.check_operands(ctx, &[lt, rt], span, before, false) { self.types.error }
         else if matches!(op, BinOp::Shl | BinOp::Shr) || !self.types.can_widen(lt, rt) { lt }
         else { rt }
     }

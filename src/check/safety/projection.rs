@@ -10,6 +10,20 @@ fn path(arena: &Arena, mut id: ExprId) -> bool {
     atom(arena, id)
 }
 
+pub(in super::super) struct Rebind {
+    pub target: VarId,
+    pub source: usize,
+    pub param: bool,
+    pub wrapper: Option<(VarId, usize)>,
+}
+
+impl SCtx {
+    pub(in super::super) fn forget_records(&mut self, v: VarId) {
+        self.auto.string_records.remove(&v);
+        self.auto.wrapper_slots.remove(&v);
+    }
+}
+
 impl Checker<'_> {
     // Neither the use nor its arguments may rebind a field before it is read.
     pub(in super::super) fn immediate_record_use(&self, arena: &Arena, next: StmtId) -> bool {
@@ -52,6 +66,75 @@ impl Checker<'_> {
         }
         let a = arg?;
         self.is_ty(a, |t| matches!(t, Ty::Ptr { .. })).then_some(a)
+    }
+
+    // Resolve &p in the initializer's scope. A later shadow must not redirect a store.
+    // Only one field may carry an address, and the wrapper must have no cleanup.
+    pub(in super::super) fn wrapper_slot(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx)
+        -> Option<(usize, VarId)>
+    {
+        if !matches!(arena.get_expr(id).0, Expr::StructLit { .. }) || sc.in_trust || sc.fn_has_mem || sc.defer_base != 0 {
+            return None;
+        }
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY { return None; }
+        let Ty::Struct(sid) = *self.types.get(ty) else { return None };
+        let fields = &self.types.structs[sid.0 as usize].fields;
+        let mut slots = fields.iter().enumerate().filter(|(_, f)| !self.numeric_element(f.ty, false));
+        let (slot, f) = slots.next()?;
+        if f.ty == NO_TY { return None; }
+        let Ty::Ptr { inner, is_const: false } = *self.types.get(f.ty) else { return None };
+        if inner == NO_TY { return None; }
+        let Ty::Ptr { inner: elem, is_const: false } = *self.types.get(inner) else { return None };
+        if !self.numeric_element(elem, false) || slots.next().is_some() || sum.is_owning_ty(&self.types, ty) { return None; }
+        let arg = self.pointer_argument(arena, id, slot, true)?;
+        let Expr::AddrOf(p) = *arena.get_expr(arg).0 else { return None };
+        let v = self.descriptor_local(p, sc)?;
+        (self.expr_ty[p.0 as usize] == inner && !sc.params.contains_key(&v)).then_some((slot, v))
+    }
+
+    // A may-store row alone cannot replace p's dependencies. Require the exact
+    // assignment and a still-unmodified, directly initialized wrapper.
+    pub(in super::super) fn wrapper_rebind(&self, arena: &Arena, (id, f): (ExprId, FnId), owners: &[OwnerPair],
+                                          sum: &SafetySummaries, sc: &mut SCtx, st: &State) -> Option<Rebind> {
+        if sc.in_trust || sc.fn_has_mem || sc.defer_base != 0 { return None; }
+        let sig = &self.fns[f.0 as usize];
+        if sig.params.len() != 2 || sig.recv.is_some() || sig.recv_enum.is_some() || sig.ret != self.types.void
+            || sig.fallible || !sig.errs.is_empty() || sig.has_trust || sig.has_arena_trust
+            || (sig.declared_effects.0 | sig.inferred_effects.0) & Effects::MEM.0 != 0 { return None; }
+        let Stmt::Assign { target, op: AssignOp::Set, value } = self.single_body(arena, f)? else { return None };
+        let Expr::Deref(field) = *arena.get_expr(*target).0 else { return None };
+        let Expr::Field { base, .. } = *arena.get_expr(field).0 else { return None };
+        let &ExprRes::FieldAccess(sid, slot) = self.expr_res.get(&field)? else { return None };
+        let ExprRes::Local(dst) = self.expr_res.get(&base)? else { return None };
+        let ExprRes::Local(src) = self.expr_res.get(value)? else { return None };
+        let to = sig.params.iter().position(|p| &p.0 == dst)?;
+        let from = 1 - to;
+        if &sig.params[from].0 != src || !sum.stores_into(f, to + 1, from + 1) { return None; }
+        let arg = self.actual(arena, id, f, dst)?;
+        let source = self.actual(arena, id, f, src)?;
+        let (wrapper, (expected, p)) = if let Some(ExprRes::Local(name)) = self.expr_res.get(&arg) {
+            let w = sc.lookup(name)?;
+            (Some(w), *sc.auto.wrapper_slots.get(&w)?)
+        } else { (None, self.wrapper_slot(arena, arg, sum, sc)?) };
+        if let Some(w) = wrapper && (!st.borrows.get(&w)?.contains(&p) || st.inherited.contains(&(w, p))) { return None; }
+        let ty = self.expr_ty[target.0 as usize];
+        if slot != expected || !self.is_ty(arg, |t| matches!(t, Ty::Struct(s) if *s == sid))
+            || self.expr_ty[base.0 as usize] != self.expr_ty[arg.0 as usize]
+            || ty != self.expr_ty[value.0 as usize] || ty != self.expr_ty[source.0 as usize] { return None; }
+        let place = if let Expr::AddrOf(v) = *arena.get_expr(source).0 { v } else { source };
+        let ExprRes::Local(n) = self.expr_res.get(&place)? else { return None };
+        let q = sc.lookup(n)?;
+        if q == p || [p, q].into_iter().chain(wrapper).any(|v| st.invalidated.contains_key(&v) || st.moved.contains(&v)
+            || st.freed.contains(&v) || st.is_path_closed(v, "") || st.is_path_deferred(v, "") || st.raii.contains(&v)
+            || st.retained.contains(&v) || st.glob_alias.contains_key(&v) || st.arena_borrows.contains_key(&v)) { return None; }
+        let Expr::Call { args, .. } = arena.get_expr(id).0 else { return None };
+        let index = args.iter().position(|a| a.value == source)?;
+        let (roots, arena_roots) = &owners[index];
+        if !arena_roots.is_empty() || roots.contains(&p) || wrapper.is_some_and(|w| roots.contains(&w)) { return None; }
+        sc.auto.proof_uses += 1;
+        let param = self.is_param_alias_expr(arena, source, sum, sc, st);
+        Some(Rebind { target: p, source: index, param, wrapper: wrapper.map(|w| (w, slot)) })
     }
 
     pub(in super::super) fn projected_pointer(&self, arena: &Arena, id: ExprId, fl: &FlowCtx<'_>) -> Option<ExprId> {

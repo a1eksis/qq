@@ -7,6 +7,7 @@ struct CapScan:
  fc *FnCtx
  sh_names Vec<str>
  out *Vec<CapItem>
+ moving bool
 
 _sh_has(cs *CapScan, nm str) bool:
  for name in cs.sh_names: if name == nm: return true
@@ -22,6 +23,9 @@ _sh_def(cs *CapScan, nm str) uses alloc:
 _note_id(cs *CapScan, nm str, assign bool=false) uses alloc:
  if nm.len == 0 || nm == "_" || _sh_has(cs, nm) || _out_has(cs, nm): return
  fc = cs.fc
+ if nm=="self" && cs.moving:
+  cs.out.push(CapItem{name=nm ty=T_ERR outer_lid=NO outer_cap=NO is_self=true})
+  return
  idx = fc.lookup(nm)
  if idx != NO:
   sv = closure.written_or_aliased(fc,idx)
@@ -124,7 +128,7 @@ _scan_e(cs *CapScan, id uint) uses alloc:
 
 find_captures(fc *FnCtx, ex Expr) Vec<CapItem> uses alloc mem:
  out = vec.new<CapItem>()
- cs = CapScan{=ctx=fc.sm.ctx fc sh_names=vec.new() out=&out}
+ cs = CapScan{=ctx=fc.sm.ctx fc sh_names=vec.new() out=&out moving=ex.flag}
  for i..ex.b: _sh_def(&cs, fc.sm.ctx.lam_params[ex.a + i].name)
  _scan_stmts(&cs, ex.c, ex.d, 0)
  drop_val(&cs)
@@ -157,11 +161,11 @@ check_closure_lambda(fc *FnCtx, id uint, ex Expr, ptys_in Vec<uint>, caps_in Vec
   for i..ex.b { if i + 1 < f0.par_n && sm.fparams[f0.par_s + i + 1].ty != ptys[i] { sm.fparams[f0.par_s + i + 1].ty = ptys[i] } }
   sm.fns[fid].cap_s = cs_s; sm.fns[fid].cap_n = cn
  else:
-  fid = sm.fns.len; nm = pool.join_u(&sm.ctx.sp, "__clos_", fid); ps = sm.fparams.len
+  nm = pool.join_u(&sm.ctx.sp, "__clos_", sm.fns.len); ps = sm.fparams.len
   sm.fparams.push(FnParam{name="__env" ty=env_pty})
   for i..ex.b { sm.fparams.push(FnParam{name=sm.ctx.lam_params[ex.a + i].name ty=ptys[i]}) }
-  sm.fns.push(FnInfo{module=fc.module file=ex.file line=ex.line col=ex.col recv=NO name=nm par_s=ps par_n=ex.b + 1 ret=if er != NO: er else: T_VOID ret_inf=er == NO is_priv=true sub_s=fc.sub_s sub_n=fc.sub_n body_s=ex.c body_n=ex.d ret_lid=NO cap_s=cs_s cap_n=cn})
-  sm.lam_map.set(id, fid)
+  fid = lambda.register(fc, id, ex, nm, ps, er)
+  sm.fns[fid].cap_s = cs_s; sm.fns[fid].cap_n = cn
   if fc.in_probe && infer.defer_callback(fc,fid) { ptys.close(); return T_VOID }
   lctx = lambda.lam_fctx(sm, fid, fc.module, fc.sub_s, fc.sub_n, false); lctx.in_inf_ret_tail = er == NO; lctx.cap_s = cs_s; lctx.cap_n = cn
   _=lctx.define("__env", env_pty)

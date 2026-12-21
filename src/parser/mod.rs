@@ -59,6 +59,7 @@ pub struct Parser<'a> {
     pub(super) in_inline_arm: bool,
     pub(super) stop_at_as: bool,
     pub(super) in_call_arg: bool,
+    pub(super) in_list_item: bool,
     pub(super) in_brace: bool, // permits semicolons, including in inline value arms
     pub(super) brace_depth: u32,
     pub(super) pending_gt: bool,

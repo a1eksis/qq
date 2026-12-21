@@ -1,0 +1,132 @@
+/// Move lambdas become concrete records and ordinary receiver methods.
+import ast.*; import tys.*
+
+struct Binding: lid uint, immutable bool
+struct Record: literal, sid, first uint
+
+struct Registry:
+ records Vec<Record>
+ fields Vec<Binding>
+ calls Vec<uint>
+ placed, wrapped uint
+
+Registry.clear() uses alloc:
+ records.clear(); fields.clear(); calls.clear()
+ placed=0; wrapped=0
+
+invoke(sm *Sema, sid uint) uint:
+ if sid>=sm.structs.len: return NO
+ n=sm.structs[sid].invoke_plus_one
+ if n==0: NO else: n-1
+
+is_invoke(sm *Sema, fid uint) bool:
+ fid<sm.fns.len && sm.fns[fid].recv!=NO && invoke(sm,sm.fns[fid].recv)==fid
+
+immutable(sm *Sema, sid, field uint) bool:
+ for r in sm.moved.records:
+  if r.sid==sid: return sm.moved.fields[r.first+field].immutable
+ false
+
+_error(fc *chk.FnCtx, ex Expr, msg str) uint uses alloc mem io:
+ if fc.report: err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,msg)
+ T_ERR
+
+// Lambda IDs are distinct in each generic specialization. The regular body
+// worklist infers the method result and effects, including forward calls.
+_register(fc *chk.FnCtx,id uint,ex Expr,caps const []CapItem) uint uses alloc mem:
+ sm=fc.sm; sid=sm.structs.len; fs=sm.sfields.len
+ sm.moved.records.push(Record{id sid sm.moved.fields.len})
+ for cp in caps:
+  name=sm.ctx.sp.dup(cp.name)
+  sm.sfields.push(SField{name=name ty=cp.ty})
+  sm.moved.fields.push(Binding{cp.outer_lid cp.is_const})
+ name=pool.join_u(&sm.ctx.sp,"__owned$",id)
+ sm.structs.push(SInfo{module=NO orig_mod=NO f_s=fs f_n=caps.len align=1 name=name})
+ sm.index_fields(sid)
+ fid=lambda.register(fc,id,ex,"__invoke$",sm.fparams.len,recv=sid)
+ sm.structs[sid].invoke_plus_one=fid+1
+ fid
+
+// Inference can renumber locals. Validate the whole signature before
+// refreshing any local IDs, so failed rounds leave the record intact.
+_refresh(sm *Sema,fid uint,caps const []CapItem) bool:
+ first=NO; sid=sm.fns[fid].recv
+ for r in sm.moved.records:
+  if r.sid==sid { first=r.first; break }
+ if first==NO: return false
+ si=sm.structs[sid]
+ if si.f_n!=caps.len: return false
+ for i,cp in caps:
+  f=sm.sfields[si.f_s+i]
+  if f.name!=cp.name || f.ty!=cp.ty: return false
+ for i..caps.len:
+  sm.moved.fields[first+i]=Binding{caps[i].outer_lid caps[i].is_const}
+ true
+
+check_literal(fc *chk.FnCtx,id uint,ex Expr) uint uses alloc mem io:
+ if ex.b!=0: return _error(fc,ex,"owned closure must have no parameters")
+ sm=fc.sm
+ use caps=capture.find_captures(fc,ex)
+ for i..caps.len:
+  cp=caps[i]
+  if cp.is_self || cp.outer_cap!=NO:
+   return _error(fc,ex,"owned closure cannot capture 'self' or an outer capture")
+  if cp.ty==T_ERR: return T_ERR
+  if cp.ty==NO || infer.contains_void(sm,cp.ty): return infer.value_error(fc,id)
+ fid=sm.lam_map.get(id) ?? NO
+ if fid==NO: fid=_register(fc,id,ex,caps[..])
+ elif !_refresh(sm,fid,caps[..]):
+  return _error(fc,ex,"owned closure captures changed during inference")
+ sid=sm.fns[fid].recv
+ lambda.layout_record(sm,sid)
+ fc.record_caller(fid)
+ sm.mk_struct(sid)
+
+// Before the AST is final the callee is still the original value expression.
+// Record its method dependency explicitly so return inference can revisit it.
+check_call(fc *chk.FnCtx,id uint,ex Expr,fid uint) uint uses alloc mem io:
+ if fc.report && !fc.in_probe:
+  safety_util.push_u_uniq(&fc.sm.moved.calls,id)
+  fc.record_call(fid,site=id)
+ ccall.finish_fn_call(fc,id,ex,fid)
+
+_literal(sm *Sema,r Record) uses alloc mem io:
+ fid=invoke(sm,r.sid)
+ ctx=sm.ctx; id=r.literal; ex=ctx.exprs[id]; f=sm.fns[fid]
+ if f.fallible || !(sm.tys[f.ret].kind in K_VOID,K_BOOL,K_INT,K_FLOAT,K_ERR):
+  err_code(ctx,"E116",ex.file,ex.line,ex.col,"owned closure must be infallible and return a scalar or void")
+ si=sm.structs[r.sid]; start=ctx.lfields.len
+ order=if si.f_n>64: sm.tids.len else: 0
+ for i..si.f_n:
+  field=sm.sfields[si.f_s+i]; b=sm.moved.fields[r.first+i]
+  val=sm.add_typed_expr(Expr{kind=EK_IDENT file=ex.file line=ex.line col=ex.col s=field.name},
+   ExprInfo{ty=field.ty rk=RK_LOCAL r1=b.lid iface_impl=NO})
+  ctx.lfields.push(LitField{name=field.name has_name=true val=val line=ex.line col=ex.col})
+  if order!=0: sm.tids.push(i)
+ sm.einfo[id].ord_s=order; sm.einfo[id].ord_n=si.f_n
+ ctx.save_expr(id)
+ node=&ctx.exprs[id]
+ node.kind=EK_STRUCT; node.a=NO; node.b=start; node.c=si.f_n
+ node.d=0; node.ival=0; node.flag=false
+
+_wrap(sm *Sema,id uint) uses alloc:
+ ctx=sm.ctx; ex=ctx.exprs[id]; recv=ex.a
+ ty=sm.einfo[recv].ty
+ if ty==NO || sm.tys[ty].kind!=K_STRUCT: return
+ fid=invoke(sm,sm.tys[ty].a)
+ if fid==NO: return
+ f=sm.fns[fid]
+ field=sm.add_typed_expr(Expr{kind=EK_FIELD file=ex.file line=ex.line col=ex.col a=recv s=f.name},
+  ExprInfo{ty=f.ret rk=RK_METHOD r1=fid iface_impl=NO})
+ ctx.save_expr(id)
+ ctx.exprs[id].a=field
+
+// Append typed nodes only after inference. Late drop specializations may
+// add more functions, so each pass handles just the unprocessed suffix.
+materialize(sm *Sema) uses alloc mem io:
+ if sm.moved.records.len==0: return
+ sm.sync_tables()
+ for i in sm.moved.placed..sm.moved.records.len: _literal(sm,sm.moved.records[i])
+ for i in sm.moved.wrapped..sm.moved.calls.len: _wrap(sm,sm.moved.calls[i])
+ sm.moved.placed=sm.moved.records.len
+ sm.moved.wrapped=sm.moved.calls.len

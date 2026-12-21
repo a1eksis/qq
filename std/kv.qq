@@ -53,8 +53,6 @@ struct Db:
  wbuf str.Buf
  live_count, bucket_fill, wal_bytes, dead_bytes, recovered_frames, truncated_tail_bytes uint
 
-_buf_from(s str) str.Buf uses alloc { b = str.buf_with_cap(s.len); b.push(s); b }
-
 _hash_key(k str) uint:
  h = (bytes.crc32(k) as uint) ^ (k.len * 0x9e37_79b9_7f4a_7c15)
  h = (h ^ (h >> 30)) * 0xbf58_476d_1ce4_e5b9
@@ -157,7 +155,7 @@ Db._apply_put(k, v str, frame_sz uint) uses alloc:
    _insert_bucket(h, si); live_count++
    return
  si = slots.len
- slots.push(_Slot{key = _buf_from(k), val = _buf_from(v), hash = h, wal_size = frame_sz, alive = true})
+ slots.push(_Slot{key = str.buf_from(k), val = str.buf_from(v), hash = h, wal_size = frame_sz, alive = true})
  _insert_bucket(h, si); live_count++
 
 Db._apply_del(k str, frame_sz uint) bool uses alloc:
@@ -180,7 +178,7 @@ _init_empty_wal(path str) fs.File!KvErr uses io:
 
 _new_db(path str, wal fs.File) Db uses alloc:
  Db{
-  path = _buf_from(path), =wal,
+  path = str.buf_from(path), =wal,
   slots = vec.new<_Slot>(), buckets = vec.new<uint>(), free_slots = vec.new<uint>(),
   wbuf = str.buf_with_cap(256), wal_bytes = MAGIC.len
  }
@@ -299,7 +297,7 @@ Db.compact()!KvErr uses alloc io:
    if si >= slots.len: break
    p = &slots[si]
    if !p.alive: continue
-   ns.push(_Slot{key = _buf_from(p.key.as_str()), val = _buf_from(p.val.as_str()), hash = p.hash, wal_size = p.wal_size, alive = true})
+   ns.push(_Slot{key = str.buf_from(p.key.as_str()), val = str.buf_from(p.val.as_str()), hash = p.hash, wal_size = p.wal_size, alive = true})
   slots.close(); slots = ns; free_slots.clear(); buckets.clear(); _rehash(16)
  wal_bytes = out.len; dead_bytes = 0; truncated_tail_bytes = 0
 
@@ -315,7 +313,7 @@ Db.keys_with_prefix(pfx str, out *vec.Vec<str.Buf>) uses alloc:
  for i..idxs.len:
   if i >= idxs.len: break
   si = idxs[i]
-  if si < slots.len: out.push(_buf_from((&slots[si]).key.as_str()))
+  if si < slots.len: out.push(str.buf_from((&slots[si]).key.as_str()))
 
 /// Closes the WAL file handle and releases all owned memory (idempotent).
 Db.close() uses alloc io:

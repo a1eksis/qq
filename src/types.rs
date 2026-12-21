@@ -63,6 +63,7 @@ pub struct StructInfo {
     /// If instantiated from a generic template: `(template_module, template_name, concrete_args)`.
     pub generic_origin: Option<(usize, String, Vec<TyId>)>,
     pub packed: bool,
+    pub owned_invoke: Option<FnId>,
     pub fields: Vec<StructFieldInfo>,
     pub layout: Layout,
 }
@@ -358,6 +359,15 @@ impl TypeArena {
             },
             _ => None,
         }
+    }
+
+    pub fn owned_invoke(&self, sid: StructId) -> Option<FnId> {
+        self.structs[sid.0 as usize].owned_invoke
+    }
+
+    /// Capture records have a physical layout, but no source-visible fields.
+    pub fn source_record(&self, id: TyId) -> Option<(StructId, bool)> {
+        self.struct_id_of(id).filter(|&(s, _)| self.owned_invoke(s).is_none())
     }
 
     pub fn elem_ty(&self, id: TyId) -> Option<TyId> {

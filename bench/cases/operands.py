@@ -1,4 +1,4 @@
-"""Comparison uses value semantics for scalars and byte views, never aggregate addresses."""
+"""Operator checks for scalars, byte views and aggregate values."""
 
 from . import ALL_RT_INTERP_PROFILES, Case
 
@@ -14,6 +14,17 @@ same() bool { a=S{1,2}; b=S{1,2}; a==b }
 fresh() bool: S{1,2}!=S{1,2}
 mixed() bool: S{1,2}==1
 chain(a,b,c S) bool: a<b<c
+"""),
+    _reject("operators", "require numeric operands", 8, """struct S: n uint
+offset(a S): _=1+a
+bits(a,b S): _=a|b
+step(a S): a++
+update(a,b S): a+=b
+callback(f fn()): _=~f
+skip(): return
+empty(): _=skip()+skip()
+negate(a S): _=!a
+either(a S): _=false || a
 """),
     _reject("indirect", "cannot compare aggregates", 2, """iface I: get() uint
 objects(a,b I) bool: a==b

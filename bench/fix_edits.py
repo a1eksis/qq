@@ -221,7 +221,9 @@ def check(qq, stage0, wd):
            'next() uint@ { n byte=4; n as uint }\n', old=":")
     verify('peek() uint@{ // scratch\r\n pad byte[64]\r\n pad[0] as uint\r\n}\r\n'
            'last() byte@{ b byte[2]=[1,2]; b[1] }\n', " ", " ", old=":")
-    verify('main() uses io { _="漢"; ready=true; if ready@ { print_u(1) }; if ready@{assert(ready)} }\n', "", " ", old=":")
+    verify('struct C: n uint\nC.update(): n++\n'
+           'main() uses io { _="漢"; ready=true; c=C{0}; if ready@ { print_u(1) }; '
+           'if ready@{assert(ready); print_u(2)\n c.update();} }\n', "", " ", old=":")
     verify('main() { ready=true; x=8; if ready@ { x >>= 1 }; if ready@ { use:=x; assert(use==4) } }\n', old=":")
     verify('main() { ready=true; x=8; if ready@ {\r\n assert(x>0)\r\n x >>= 1\r\n}\r\n'
            'else@ { assert(x>0); y:=x; assert(y==8) } }\r\n', old=":")
@@ -233,7 +235,8 @@ def check(qq, stage0, wd):
             path.write_text("build(x ?uint) Config: " + body + "\n")
             report_ = report(q, 1, "--fix", "--dry-run")
             assert not report_.get("edits") and all(e["code"] != "E017" for e in report_["errors"])
-        for stmt in ("if true: { val() }", "if true: { x=assert(true) }", "if true: { with(true) }"):
+        for stmt in ("if true: { val() }", "if true: { x=assert(true) }", "if true: { with(true) }",
+                     "if true: { assert(true), assert(false) }", "if true: { assert(true); val() }"):
             path.write_text("val() uint: 3\nwith(b bool): assert(b)\nmain() { " + stmt + " }\n")
             issue = report(q, 1, "--fix", "--dry-run")
             assert not issue.get("edits") and [e["code"] for e in issue["errors"]] == ["E116"], issue

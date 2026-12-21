@@ -1,0 +1,170 @@
+/// Zero-libc static Linux RISC-V 64 (`ecall`) OS threads (`clone`) and RV64A + `futex` sync.
+
+import rv_common.*; import rv64_asm.*
+
+// Linux asm-generic RISC-V 64 syscall numbers (a7).
+_SYS_EXIT = 93; _SYS_FUTEX = 98; _SYS_NANOSLEEP = 101; _SYS_MUNMAP = 215; _SYS_CLONE = 220; _SYS_MMAP = 222
+
+// CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM
+// | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
+_CLONE_FLAGS = 0x01350f00
+_TH_STACK = 0x200000 // 2 MiB demand-paged thread stack + 64B 16B-aligned TCB at top
+_FUTEX_WAIT = 0; _FUTEX_WAIT_PRIV = 128; _FUTEX_WAKE_PRIV = 129
+
+_ecall(a *Asm, nr uint) uses alloc { a.li(A7, nr); a.ecall() }
+
+// RV64A 32-bit atomic helpers (aq=1, rl=1) for Linux 32-bit futex words.
+_lr_w(a *Asm, rd, rs1 uint) uses alloc: a.emit(enc_r(0x2f, rd, 2, rs1, 0, (0x02 << 2) | 3))
+_sc_w(a *Asm, rd, rs2, rs1 uint) uses alloc: a.emit(enc_r(0x2f, rd, 2, rs1, rs2, (0x03 << 2) | 3))
+_amoswap_w(a *Asm, rd, rs2, rs1 uint) uses alloc: a.emit(enc_r(0x2f, rd, 2, rs1, rs2, (0x01 << 2) | 3))
+_amoadd_w(a *Asm, rd, rs2, rs1 uint) uses alloc: a.emit(enc_r(0x2f, rd, 2, rs1, rs2, (0x00 << 2) | 3))
+
+_futex_sys(a *Asm, uaddr_r, op, val_r uint, val_imm bool) uses alloc:
+ a.mv(A0, uaddr_r); a.li(A1, op)
+ if val_imm: a.li(A2, val_r) else: a.mv(A2, val_r)
+ a.li(A3, 0); a.li(A4, 0); a.li(A5, 0)
+ _ecall(a, _SYS_FUTEX)
+
+/// Allocates a 16-byte zero-initialized mutex or condvar state word (traps OOM via `alloc_pos`).
+_emit_sync_new(a *Asm, alloc_pos uint) uint uses alloc:
+ p = a.pos()
+ a.addi(SP, SP, -16); a.sd(RA, SP, 8)
+ a.li(A0, 16); a.call_pos(alloc_pos)
+ a.sd(ZERO, A0, 0)
+ a.ld(RA, SP, 8); a.addi(SP, SP, 16); a.ret()
+ p
+
+/// 3-state futex mutex lock (0=unlocked, 1=locked uncontended, 2=locked contended) using RV64A.
+_emit_mu_lock(a *Asm) uint uses alloc:
+ p = a.pos()
+ j_null = a.b_fwd(BR_EQ, A0, ZERO)
+ a.mv(T1, A0); a.li(T0, 1)
+ // Constrained LR/SC fast path: CAS 0 -> 1 with .aqrl (single forward bcc, zero jumps inside).
+ _lr_w(a, T2, T1); a.bcc(BR_NE, T2, ZERO, 4)
+ _sc_w(a, T3, T0, T1); a.bcc(BR_NE, T3, ZERO, -3)
+ a.ret()
+ a.li(T0, 2); j_wait = a.b_fwd(BR_EQ, T2, T0)
+ xchg_lp = a.pos()
+ _amoswap_w(a, T2, T0, T1)
+ j_ok = a.b_fwd(BR_EQ, T2, ZERO)
+ a.patch_j_here(j_wait)
+ _futex_sys(a, T1, _FUTEX_WAIT_PRIV, 2, true)
+ a.li(T0, 2); a.j_pos(xchg_lp)
+ a.patch_j_here(j_null); a.patch_j_here(j_ok); a.ret()
+ p
+
+/// 3-state futex mutex unlock: atomic `amoswap.w.aqrl 0`; wakes 1 waiter iff previous state was 2.
+_emit_mu_unlock(a *Asm) uint uses alloc:
+ p = a.pos()
+ j_null = a.b_fwd(BR_EQ, A0, ZERO)
+ a.mv(T1, A0)
+ _amoswap_w(a, T2, ZERO, T1)
+ a.li(T0, 2); j_fast = a.b_fwd(BR_NE, T2, T0)
+ _futex_sys(a, T1, _FUTEX_WAKE_PRIV, 1, true)
+ a.patch_j_here(j_null); a.patch_j_here(j_fast); a.ret()
+ p
+
+/// Generation-counter condvar wait: acquire-loads `*cv`, unlocks `mu`, `FUTEX_WAIT_PRIVATE`, re-locks `mu`.
+_emit_cv_wait(a *Asm, mu_lock_pos, mu_unlock_pos uint) uint uses alloc:
+ p = a.pos()
+ j_n0 = a.b_fwd(BR_EQ, A0, ZERO); j_n1 = a.b_fwd(BR_EQ, A1, ZERO)
+ a.addi(SP, SP, -32); a.sd(RA, SP, 24); a.sd(S1, SP, 16); a.sd(S2, SP, 8); a.sd(S3, SP, 0)
+ a.mv(S1, A0); a.mv(S2, A1)
+ fence(a); lwu(a, S3, S1, 0); fence(a)
+ a.mv(A0, S2); a.call_pos(mu_unlock_pos)
+ _futex_sys(a, S1, _FUTEX_WAIT_PRIV, S3, false)
+ a.mv(A0, S2); a.call_pos(mu_lock_pos)
+ a.ld(S3, SP, 0); a.ld(S2, SP, 8); a.ld(S1, SP, 16); a.ld(RA, SP, 24); a.addi(SP, SP, 32)
+ a.patch_j_here(j_n0); a.patch_j_here(j_n1); a.ret()
+ p
+
+/// Condvar wake (`cnt = 1` for signal, `0x7fffffff` for broadcast): atomic `amoadd.w.aqrl 1` + `FUTEX_WAKE_PRIVATE`.
+_emit_cv_wake(a *Asm, cnt uint) uint uses alloc:
+ p = a.pos()
+ j_null = a.b_fwd(BR_EQ, A0, ZERO)
+ a.mv(T1, A0); a.li(T0, 1)
+ _amoadd_w(a, ZERO, T0, T1)
+ _futex_sys(a, T1, _FUTEX_WAKE_PRIV, cnt, true)
+ a.patch_j_here(j_null); a.ret()
+ p
+
+/// `thread_spawn(fn_ptr, arg) -> handle`: mmaps 2 MiB stack + 64B TCB `{ctid u32, pad u32, base u64, len u64, fn u64, arg u64}`,
+/// calls RISC-V Linux `SYS_clone(flags, stack, ptid, tls=0, ctid)`, runs `fn_ptr(arg)` in child, and exits thread via `SYS_exit`.
+_emit_th_spawn(a *Asm) uint uses alloc:
+ p = a.pos()
+ j_fn0 = a.b_fwd(BR_EQ, A0, ZERO)
+ a.addi(SP, SP, -32); a.sd(RA, SP, 24); a.sd(S1, SP, 16); a.sd(S2, SP, 8); a.sd(S3, SP, 0)
+ a.mv(S1, A0); a.mv(S2, A1)
+ a.li(A0, 0); a.li(A1, _TH_STACK); a.li(A2, 3); a.li(A3, 0x22); a.li(A4, -1 as uint); a.li(A5, 0)
+ _ecall(a, _SYS_MMAP)
+ a.li(T0, -4095 as uint); j_nomem0 = a.b_fwd(BR_GEU, A0, T0); j_nomem1 = a.b_fwd(BR_EQ, A0, ZERO)
+ a.li(T0, _TH_STACK - 64); a.add(S3, A0, T0)
+ a.li(T0, 1); a.sd(T0, S3, 0) // ctid = 1 (non-zero before clone), pad = 0
+ a.sd(A0, S3, 8) // stack_base
+ a.li(T0, _TH_STACK); a.sd(T0, S3, 16) // stack_len
+ a.sd(S1, S3, 24); a.sd(S2, S3, 32) // [tcb+24] = fn_ptr, [tcb+32] = arg
+ // RISC-V CONFIG_CLONE_BACKWARDS: clone(a0=flags, a1=child_stack, a2=ptid, a3=tls, a4=ctid).
+ a.li(A0, _CLONE_FLAGS); a.mv(A1, S3); a.mv(A2, S3); a.li(A3, 0); a.mv(A4, S3)
+ _ecall(a, _SYS_CLONE)
+ j_child = a.b_fwd(BR_EQ, A0, ZERO)
+ j_cerr = a.b_fwd(BR_LT, A0, ZERO)
+ a.mv(A0, S3); j_ok = a.j_fwd()
+ a.patch_j_here(j_cerr)
+ a.ld(A0, S3, 8); a.ld(A1, S3, 16); _ecall(a, _SYS_MUNMAP)
+ a.patch_j_here(j_nomem0); a.patch_j_here(j_nomem1); a.li(A0, 0)
+ a.patch_j_here(j_ok)
+ a.ld(S3, SP, 0); a.ld(S2, SP, 8); a.ld(S1, SP, 16); a.ld(RA, SP, 24); a.addi(SP, SP, 32); a.ret()
+ a.patch_j_here(j_fn0); a.li(A0, 0); a.ret()
+ // Child thread entry: SP = tcb (16B-aligned), [SP+24]=fn_ptr, [SP+32]=arg.
+ a.patch_j_here(j_child)
+ a.li(FP, 0); a.li(RA, 0)
+ a.ld(T0, SP, 24); a.ld(A0, SP, 32); a.jalr(RA, T0, 0)
+ a.li(A0, 0); _ecall(a, _SYS_EXIT); a.ebreak()
+ p
+
+/// `thread_join(handle) -> int`: acquire-waits on kernel `CLONE_CHILD_CLEARTID` via shared `FUTEX_WAIT`, then unmaps stack.
+_emit_th_join(a *Asm) uint uses alloc:
+ p = a.pos()
+ j_null = a.b_fwd(BR_EQ, A0, ZERO)
+ a.mv(T1, A0)
+ lp = a.pos()
+ fence(a); lwu(a, T2, T1, 0); fence(a)
+ j_done = a.b_fwd(BR_EQ, T2, ZERO)
+ _futex_sys(a, T1, _FUTEX_WAIT, T2, false)
+ a.j_pos(lp)
+ a.patch_j_here(j_done)
+ a.ld(A0, T1, 8); a.ld(A1, T1, 16); _ecall(a, _SYS_MUNMAP)
+ a.li(A0, 0); a.ret()
+ a.patch_j_here(j_null); a.li(A0, -1 as uint); a.ret()
+ p
+
+/// `sleep_ns(ns)` via `SYS_nanosleep` with `-EINTR` retry.
+_emit_sleep_ns(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.addi(SP, SP, -16)
+ a.li(T0, 1_000_000_000); a.divu(T1, A0, T0); a.remu(T2, A0, T0)
+ a.sd(T1, SP, 0); a.sd(T2, SP, 8)
+ lp = a.pos()
+ a.mv(A0, SP); a.mv(A1, SP); _ecall(a, _SYS_NANOSLEEP)
+ a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, lp)
+ a.addi(SP, SP, 16); a.ret()
+ p
+
+/// Emits used zero-libc Linux RISC-V 64 threading & sync runtime thunks into `rpos`.
+emit_sync(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos uint) uses alloc mem:
+ need_new = has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
+ new_pos = if need_new: _emit_sync_new(a, alloc_pos) else: 0
+ if has_rt(used, RT_MU_NEW): rpos[RT_MU_NEW] = new_pos
+ if has_rt(used, RT_CV_NEW): rpos[RT_CV_NEW] = new_pos
+ if has_rt(used, RT_MU_FREE): rpos[RT_MU_FREE] = free_pos
+ if has_rt(used, RT_CV_FREE): rpos[RT_CV_FREE] = free_pos
+ mlock = if has_rt(used, RT_MU_LOCK) || has_rt(used, RT_CV_WAIT): _emit_mu_lock(a) else: 0
+ munlock = if has_rt(used, RT_MU_UNLOCK) || has_rt(used, RT_CV_WAIT): _emit_mu_unlock(a) else: 0
+ if has_rt(used, RT_MU_LOCK): rpos[RT_MU_LOCK] = mlock
+ if has_rt(used, RT_MU_UNLOCK): rpos[RT_MU_UNLOCK] = munlock
+ if has_rt(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_cv_wait(a, mlock, munlock)
+ if has_rt(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_cv_wake(a, 1)
+ if has_rt(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_cv_wake(a, 0x7fffffff)
+ if has_rt(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a)
+ if has_rt(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a)
+ if has_rt(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)

@@ -14,10 +14,32 @@ const _SAFE_CL byte[256]=[
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 ]
 
-_strip_slash(p str) uint:
+_sep(c byte,win bool) bool: c=='/'||(win&&c=='\\')
+
+_strip_slash(p str,win bool=false) uint:
  n=p.len
- while n>0&&p[n-1]=='/': n--
+ while n>0&&_sep(p[n-1],win): n--
  n
+
+// Keep the separator so a staging file stays on the destination drive or share.
+pkg sibling_prefix(p str,win bool) str:
+ i=p.len
+ while i>0:
+  if _sep(p[i-1],win): return p[..i]
+  i--
+ if win&&p.len>=2&&p[1]==':': return p[..2]
+ ""
+
+// Require a final entry name before opening any directory for recursive removal.
+pkg removal_target(p str,win bool) ?str:
+ s=p[.._strip_slash(p,win)]
+ dir=sibling_prefix(s,win)
+ name=s[dir.len..]
+ if name in "",".","..": return none
+ if win&&s.len>=2&&_sep(s[0],true)&&_sep(s[1],true):
+  // A UNC server and share identify a volume, just like a drive prefix.
+  if sibling_prefix(dir[.._strip_slash(dir,true)],true).len<=2: return none
+ s
 
 /// Returns true iff `p` starts with `/`.
 is_abs(p str) bool: p.len>0&&p[0]=='/'
@@ -56,7 +78,7 @@ parent(p str) str: dir(p)
 with_ext(p,new_ext str) str.Buf uses alloc:
  n=_strip_slash(p)
  b=if n==0: "" elif i=str.last_index_of_byte(p[..n],'/'): p[i+1..n] else: p[..n]
- if b.len==0||b=="."||b==".." { out=str.buf_with_cap(p.len); out.push(p); return out }
+ if b.len==0||b=="."||b=="..": return str.buf_from(p)
  base_n=n-_ext(b).len
  out=str.buf_with_cap(base_n+new_ext.len+1); out.push(p[..base_n])
  if new_ext.len>0:
@@ -66,8 +88,8 @@ with_ext(p,new_ext str) str.Buf uses alloc:
 
 /// Joins `a` and `b` with a single `/` (if `b` is absolute, returns a copy of `b`).
 join(a,b str) str.Buf uses alloc:
- if b.len==0 { out=str.buf_with_cap(a.len); out.push(a); return out }
- if a.len==0||is_abs(b) { out=str.buf_with_cap(b.len); out.push(b); return out }
+ if b.len==0: return str.buf_from(a)
+ if a.len==0||is_abs(b): return str.buf_from(b)
  an=_strip_slash(a)
  out=str.buf_with_cap(an+1+b.len); out.push(a[..an]); out.push_byte('/'); out.push(b); out
 
@@ -148,7 +170,7 @@ _norm_into(p str,out bytes) uint:
 /// Normalizes `p` lexically: collapses `//`, drops `.`, resolves `a/..`,
 /// preserves leading `/` for absolute paths and leading `..` for relative paths.
 norm(p str) str.Buf uses alloc:
- if _is_clean(p) { out=str.buf_with_cap(p.len); out.push(p); return out }
+ if _is_clean(p): return str.buf_from(p)
  if p.len<=256:
   tmp byte[256]
   n=_norm_into(p,tmp[..])
@@ -156,7 +178,7 @@ norm(p str) str.Buf uses alloc:
   if n<=tmp.len: out.push(tmp[..n] as str)
   return out
  // Initialize the writable slice in the result buffer for longer paths.
- out=str.buf_with_cap(p.len); out.push(p)
+ out=str.buf_from(p)
  n=_norm_into(p,out[..])
  out.truncate(n)
  out
@@ -228,3 +250,15 @@ test "path helpers, norm, and is_safe_rel":
   src=str.repeat("ab/../cd/",n); want=str.repeat("/cd",n)
   got=clean(src.as_str()); assert(got.as_str()==want.as_str()[1..])
  assert(ext(".")==""&&ext("a/..")==""&&ext("a/b.qq/")==".qq"&&stem(".")=="."&&stem("a/..")==".."&&!is_safe_rel("./.")&&!is_safe_rel("././")&&is_safe_rel("a/..."))
+
+test "staging directories and recursive removal targets":
+ name="name\\"
+ assert(sibling_prefix(name,false)==""&&(removal_target(name,false)??"")==name)
+ assert(sibling_prefix("/a/b",false)=="/a/")
+ assert(sibling_prefix("D:\\a b\\x",true)=="D:\\a b\\")
+ assert(sibling_prefix("D:/a\\b/c",true)=="D:/a\\b/")
+ assert(sibling_prefix("D:x",true)=="D:")
+ assert(sibling_prefix("\\\\server\\share\\x",true)=="\\\\server\\share\\")
+ for p in ["/","///",".","x/./","x/.."]: assert(removal_target(p,false)==none)
+ for p in ["D:\\","D:/../","\\\\host\\share\\"]: assert(removal_target(p,true)==none)
+ assert((removal_target("\\\\host\\share\\dir\\",true)??"")=="\\\\host\\share\\dir")

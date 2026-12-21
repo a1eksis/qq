@@ -16,6 +16,12 @@ pair(other,target *Item): release(target)
 maybe(p *Item,flag bool): if flag: p.close()
 """),)
 
+
+def _vec_e123(name, body):
+    code = "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n " + body + "\n"
+    return Case(name, "temporal", "check", "err:E123", code, selfhost_strict=True)
+
+
 CASES = [
     Case("contract_exit_cleanup", "temporal", "run", "pass", _TRACE + """reject() bool!bad: fail bad
 missing() ?bool: none
@@ -341,36 +347,16 @@ shadow():
         "import std/vec\ngood(v *vec.Vec<uint>) uint uses alloc:\n s = v.as_slice()\n defer: v.close()\n s.len\n",
         selfhost_strict=True,
     ),
-    Case(
-        "a5_c3_defer_blk_close_err", "temporal", "check", "err:E123",
-        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n if true:\n  defer: v.close()\n v.close()\n",
-        selfhost_strict=True,
-    ),
-    Case(
-        "a5_c3_defer_use_after_err", "temporal", "check", "err:E123",
-        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n defer: v.push(1)\n v.close()\n",
-        selfhost_strict=True,
-    ),
-    Case(
-        "a5_c3_defer_lifo_err", "temporal", "check", "err:E123",
-        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n defer: _ = v.len\n defer: v.close()\n",
-        selfhost_strict=True,
-    ),
+    _vec_e123("a5_c3_defer_blk_close_err", "if true:\n  defer: v.close()\n v.close()"),
+    _vec_e123("a5_c3_defer_use_after_err", "defer: v.push(1)\n v.close()"),
+    _vec_e123("a5_c3_defer_lifo_err", "defer: _ = v.len\n defer: v.close()"),
     Case(
         "a5_c3_defer_arena_err", "temporal", "check", "err:E130",
         "struct A: p *byte\nmk() A uses alloc: trust { A{p=alloc(16)} }\nA.dup() str uses alloc: trust arena { p[0..4] as str }\nA.close() uses alloc: trust { free(p) }\nf() byte uses alloc:\n a = mk()\n s = a.dup()\n if true:\n  defer: a.close()\n s[0]\n",
         selfhost_strict=True,
     ),
-    Case(
-        "a5_c3_defer_break_err", "temporal", "check", "err:E123",
-        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n for i..2:\n  _ = i\n  defer: v.close()\n  break\n v.close()\n",
-        selfhost_strict=True,
-    ),
-    Case(
-        "a5_c3_defer_cont_err", "temporal", "check", "err:E123",
-        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n for i..2:\n  _ = i\n  defer: v.close()\n  continue\n",
-        selfhost_strict=True,
-    ),
+    _vec_e123("a5_c3_defer_break_err", "for i..2:\n  _ = i\n  defer: v.close()\n  break\n v.close()"),
+    _vec_e123("a5_c3_defer_cont_err", "for i..2:\n  _ = i\n  defer: v.close()\n  continue"),
     Case(
         "a5_c3_defer_drop_no_leak_ok", "temporal", "check", "pass",
         "import std/vec\ndrop_v(v *vec.Vec<uint>) uses alloc: v.close()\nf() uses alloc:\n v = vec.new<uint>()\n defer: drop_v(&v)\n",
@@ -383,11 +369,7 @@ shadow():
         "import std/vec\nf() uses alloc:\n v1 = vec.new<uint>(); v2 = vec.new<uint>()\n q = &v1\n if true:\n  use p = q\n  _ = p\n  q = &v2\n _ = v2.len\n v1.close(); v2.close()\n",
         selfhost_strict=True,
     ),
-    Case(
-        "a5_c6_use_break_err", "temporal", "check", "err:E123",
-        "import std/vec\nf() uses alloc:\n v = vec.new<uint>()\n for i..2:\n  _ = i\n  use p = &v\n  _ = p\n  break\n v.close()\n",
-        selfhost_strict=True,
-    ),
+    _vec_e123("a5_c6_use_break_err", "for i..2:\n  _ = i\n  use p = &v\n  _ = p\n  break\n v.close()"),
     Case(
         "w10_opt_try_cleanup_defer_rt_ok", "temporal", "run", "pass",
         """_get(x uint) ?uint: if x > 0: x else: none

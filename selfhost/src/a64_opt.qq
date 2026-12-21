@@ -29,61 +29,16 @@ const_u64(sm *tys.Sema, eid uint) bk_util.OptU:
   c = const_u64(sm, ex.b); if c.ok: return bk_util.OptU{ok=true v=bk_util.norm_const(c.v, t)}
  bk_util.OptU{}
 
-_emit_and_mask(g *AGen, rd, rn, mask uint):
- if mask == 0: g.a.movz(rd, 0, 0)
- elif mask == 0xff: g.a.uxtb(rd, rn)
- elif mask == 0xffff: g.a.uxth(rd, rn)
- elif mask == 0xffffffff: g.a.mov32(rd, rn)
- else { le = a64_asm.encode_logical_imm(mask); if le != NO: g.a.log_imm(0x92000000, rd, rn, le) else { g.a.mov_imm64(17, mask); g.a.and_(rd, rn, 17) } }
+pkg lhs_reg(g *AGen, eid uint, reg uint=0) uint:
+ if reg!=0: return reg
+ pr=pinned_read(g,eid)
+ if pr!=0: return pr
+ a64_expr.emit_val(g,eid,0)
+ 0
 
-_emit_lhs_reg(g *AGen, eid uint) uint { pr = pinned_read(g, eid); if pr != 0: pr else { a64_expr.emit_val(g, eid, 0); 0 } }
 int_cc(op uint, sg bool) uint: if op == BO_EQ: a64_asm.CC_EQ elif op == BO_NE: a64_asm.CC_NE elif op == BO_LT: (if sg: a64_asm.CC_LT else: a64_asm.CC_LO) elif op == BO_LE: (if sg: a64_asm.CC_LE else: a64_asm.CC_LS) elif op == BO_GT: (if sg: a64_asm.CC_GT else: a64_asm.CC_HI) else: (if sg: a64_asm.CC_GE else: a64_asm.CC_HS)
 fp_cc(op uint) uint: if op == BO_EQ: a64_asm.CC_EQ elif op == BO_NE: a64_asm.CC_NE elif op == BO_LT: a64_asm.CC_MI elif op == BO_LE: a64_asm.CC_LS elif op == BO_GT: a64_asm.CC_GT else: a64_asm.CC_GE
 _alu_enc(op uint) uint: if op == BO_ADD: 0x8b000000 elif op == BO_SUB: 0xcb000000 elif op == BO_AND: 0x8a000000 elif op == BO_OR: 0xaa000000 elif op == BO_XOR: 0xca000000 else: 0
-
-_emit_rem_sub(g *AGen, lr, q, d uint):
- if d >= 3 && d != 0xffffffffffffffff { dp1 = d + 1; if (dp1 & (dp1 - 1)) == 0 { g.a.add(16, lr, q); g.a.rrr_shift(0xcb000000, 0, 16, q, 0, a64_asm.ctz64(dp1)); return } }
- if d >= 5 { dm1 = d - 1; if (dm1 & (dm1 - 1)) == 0 { g.a.sub(16, lr, q); g.a.rrr_shift(0xcb000000, 0, 16, q, 0, a64_asm.ctz64(dm1)); return } }
- g.a.mov_imm64(16, d); g.a.msub(0, q, 16, lr)
-
-_emit_udiv_reg(g *AGen, lr, d uint, is_rem bool) bool:
- if d == 1 { if is_rem: g.a.movz(0, 0, 0) elif lr != 0: g.a.mov_reg(0, lr); return true }
- if (d & (d - 1)) == 0 { if is_rem: _emit_and_mask(g, 0, lr, d - 1) else: g.a.lsr_imm(0, lr, a64_asm.ctz64(d)); return true }
- m = magic.magic_u64(d)
- if !m.ok: return false
- mr = load_imm64(g, 17, m.magic); qd = if is_rem: 15 else: 0
- if m.add { g.a.umulh(15, lr, mr); g.a.sub(16, lr, 15); g.a.rrr_shift(0x8b000000, 15, 15, 16, 1, 1); g.a.lsr_imm(qd, 15, m.shift) }
- else { g.a.umulh(qd, lr, mr); g.a.lsr_imm(qd, qd, m.shift) }
- if is_rem: _emit_rem_sub(g, lr, 15, d)
- true
-
-_emit_udiv_const(g *AGen, lhs, d uint, is_rem bool) bool { if d == 1 { a64_expr.emit_val(g, lhs, 0); if is_rem: g.a.movz(0, 0, 0); return true }; if (d & (d - 1)) != 0 && !magic.magic_u64(d).ok: return false; lr = _emit_lhs_reg(g, lhs); _emit_udiv_reg(g, lr, d, is_rem) }
-
-_emit_sdiv_reg(g *AGen, lr, du uint, is_rem bool) bool:
- if du == (1 << 63): return false
- di = du as int
- if di == 1 { if is_rem: g.a.movz(0, 0, 0) elif lr != 0: g.a.mov_reg(0, lr); return true }
- if di == -1 { if is_rem: g.a.movz(0, 0, 0) else: g.a.neg(0, lr); return true }
- neg_d = di < 0; ad = if neg_d: 0 - du else: du
- if (ad & (ad - 1)) == 0:
-  k = a64_asm.ctz64(ad); g.a.asr_imm(16, lr, 63); g.a.lsr_imm(16, 16, 64 - k); g.a.add(15, lr, 16); g.a.asr_imm(15, 15, k)
-  if is_rem: g.a.rrr_shift(0xcb000000, 0, lr, 15, 0, k) elif neg_d: g.a.neg(0, 15) else: g.a.mov_reg(0, 15)
-  return true
- m = magic.magic_i64(ad as int)
- if !m.ok: return false
- mr = load_imm64(g, 17, m.magic as uint); g.a.smulh(15, lr, mr)
- if m.magic < 0: g.a.add(15, 15, lr)
- g.a.asr_imm(15, 15, m.shift); qd = if is_rem || neg_d: 15 else: 0
- g.a.rrr_shift(0x8b000000, qd, 15, 15, 1, 63)
- if is_rem: _emit_rem_sub(g, lr, 15, ad) elif neg_d: g.a.neg(0, 15)
- true
-
-_emit_sdiv_const(g *AGen, lhs, du uint, is_rem bool) bool:
- if du == (1 << 63): return false
- di = du as int; if di == 1 { a64_expr.emit_val(g, lhs, 0); if is_rem: g.a.movz(0, 0, 0); return true }
- ad = if di < 0: 0 - du else: du
- if di != -1 && (ad & (ad - 1)) != 0 && !magic.magic_i64(ad as int).ok: return false
- lr = _emit_lhs_reg(g, lhs); _emit_sdiv_reg(g, lr, du, is_rem)
 
 _addr_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
  if id == NO: return true
@@ -118,7 +73,7 @@ is_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
   if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || cr1 == tys.BI_UMULH || (cr1 == tys.BI_LOAD && is_scalar(sm, sm.einfo[id].ty)) || (cr1 >= tys.BI_AT_LOAD && cr1 <= tys.BI_AT_CAS)) { for i..iv { if !is_call_free(sm, cur_fn, sm.ctx.cargs[ed + i].val): return false }; return true }
   if crk == tys.RK_FN && iv == 1 && a64_for.fp_unary_op(sm, cr1) != 0: return is_call_free(sm, cur_fn, sm.ctx.cargs[ed].val)
   if crk != tys.RK_FN && crk != tys.RK_METHOD: return false
-  if !inline_args_ok(sm, cr1, iv, cur_fn) || !a64_inl.can_inline_fn(sm, cur_fn, cr1, crk == tys.RK_METHOD, false): return false
+  if !inline_args_ok(sm, cr1, iv, cur_fn) || !a64_leaf.can_inline_fn(sm, cur_fn, cr1, crk == tys.RK_METHOD, false): return false
   if crk == tys.RK_METHOD && sm.einfo[ea].r2 == 0:
    base = sm.ctx.exprs[ea].a
    if sm.is_ptr(sm.einfo[base].ty) && !is_call_free(sm, cur_fn, base): return false
@@ -147,7 +102,7 @@ _match_ror(sm *tys.Sema, lhs, rhs, bits uint) bk_util.OptU:
 _try_ror(g *AGen, lhs, rhs, bits uint) bool:
  rm = _match_ror(g.sm, lhs, rhs, bits)
  if !rm.ok: return false
- lr = _emit_lhs_reg(g, rm.v >> 8)
+ lr = lhs_reg(g, rm.v >> 8)
  if bits == 32: g.a.ror32(0, lr, rm.v & 0xff) else: g.a.ror64(0, lr, rm.v & 0xff)
  true
 
@@ -180,7 +135,7 @@ _try_shift_rhs(g *AGen, op, enc, rd, lr, rhs, cty uint) bool:
 
 _try_shift_lhs(g *AGen, op, enc, rd, lhs, rhs, cty uint) bool uses alloc mem:
  if _can_shift_rhs(g, op, lhs, cty) && is_call_free(g.sm, g.cur_fn, rhs):
-  rr = _emit_lhs_reg(g, rhs); return _try_shift_rhs(g, op, enc, rd, rr, lhs, cty)
+  rr = lhs_reg(g, rhs); return _try_shift_rhs(g, op, enc, rd, rr, lhs, cty)
  sm = g.sm; rr = pinned_read(g, rhs)
  if rr == 0 || sm.einfo[lhs].ty != cty || sm.ctx.exprs[lhs].kind != EK_BINARY: return false
  ct_k = sm.tys[cty].kind; ct_a = sm.tys[cty].a; ct_f = sm.tys[cty].flag; la = sm.ctx.exprs[lhs].a
@@ -198,44 +153,45 @@ try_bin_opt(g *AGen, op, lhs, rhs, cty uint) bool uses alloc mem:
  sg = ct.kind == tys.K_INT && ct.flag
  imm = small_imm(g.sm, rhs)
  if imm <= 0xfff:
-  if op == BO_ADD { lr = _emit_lhs_reg(g, lhs); if ct.kind == tys.K_INT && !sg && ct.a == 32 { g.a.add_imm_w(0, lr, imm); return true }; g.a.add_imm(0, lr, imm); norm_reg(g, 0, cty); return true }
-  if op == BO_SUB { lr = _emit_lhs_reg(g, lhs); if ct.kind == tys.K_INT && !sg && ct.a == 32 { g.a.sub_imm_w(0, lr, imm); return true }; g.a.sub_imm(0, lr, imm); norm_reg(g, 0, cty); return true }
-  if op == BO_SHL { lr = _emit_lhs_reg(g, lhs); g.a.lsl_imm(0, lr, imm); norm_reg(g, 0, cty); return true }
-  if op == BO_SHR { lr = _emit_lhs_reg(g, lhs); if sg { g.a.asr_imm(0, lr, imm); norm_reg(g, 0, cty) } else { g.a.lsr_imm(0, lr, imm) }; return true }
-  if is_cmp(op) { lr = _emit_lhs_reg(g, lhs); g.a.cmp_imm(lr, imm); g.a.cset(0, int_cc(op, sg)); return true }
- if is_cmp(op) && sg && ct.a == 64 { nc = const_u64(g.sm, rhs); if nc.ok && nc.v >= 0xfffffffffffff001 { lr = _emit_lhs_reg(g, lhs); g.a.adds_imm(31, lr, 0 - nc.v); g.a.cset(0, int_cc(op, sg)); return true } }
- if op == BO_ADD { limm = small_imm(g.sm, lhs); if limm <= 0xfff { rr = _emit_lhs_reg(g, rhs); if ct.kind == tys.K_INT && !sg && ct.a == 32 { g.a.add_imm_w(0, rr, limm); return true }; g.a.add_imm(0, rr, limm); norm_reg(g, 0, cty); return true } }
+  if op == BO_ADD { lr = lhs_reg(g, lhs); if ct.kind == tys.K_INT && !sg && ct.a == 32 { g.a.add_imm_w(0, lr, imm); return true }; g.a.add_imm(0, lr, imm); norm_reg(g, 0, cty); return true }
+  if op == BO_SUB { lr = lhs_reg(g, lhs); if ct.kind == tys.K_INT && !sg && ct.a == 32 { g.a.sub_imm_w(0, lr, imm); return true }; g.a.sub_imm(0, lr, imm); norm_reg(g, 0, cty); return true }
+  if op == BO_SHL { lr = lhs_reg(g, lhs); g.a.lsl_imm(0, lr, imm); norm_reg(g, 0, cty); return true }
+  if op == BO_SHR { lr = lhs_reg(g, lhs); if sg { g.a.asr_imm(0, lr, imm); norm_reg(g, 0, cty) } else { g.a.lsr_imm(0, lr, imm) }; return true }
+  if is_cmp(op) { lr = lhs_reg(g, lhs); g.a.cmp_imm(lr, imm); g.a.cset(0, int_cc(op, sg)); return true }
+ if is_cmp(op) && sg && ct.a == 64 { nc = const_u64(g.sm, rhs); if nc.ok && nc.v >= 0xfffffffffffff001 { lr = lhs_reg(g, lhs); g.a.adds_imm(31, lr, 0 - nc.v); g.a.cset(0, int_cc(op, sg)); return true } }
+ if op == BO_ADD { limm = small_imm(g.sm, lhs); if limm <= 0xfff { rr = lhs_reg(g, rhs); if ct.kind == tys.K_INT && !sg && ct.a == 32 { g.a.add_imm_w(0, rr, limm); return true }; g.a.add_imm(0, rr, limm); norm_reg(g, 0, cty); return true } }
  if ct.kind == tys.K_INT:
-  if op == BO_SUB && small_imm(g.sm, lhs) == 0 { rr = _emit_lhs_reg(g, rhs); g.a.neg(0, rr); norm_reg(g, 0, cty); return true }
+  if op == BO_SUB && small_imm(g.sm, lhs) == 0 { rr = lhs_reg(g, rhs); g.a.neg(0, rr); norm_reg(g, 0, cty); return true }
   c = const_u64(g.sm, rhs)
   if op == BO_MUL:
-   if c.ok && a64_peep.can_mul_const(c.v) { lr = _emit_lhs_reg(g, lhs); return a64_peep.try_mul_const(g, 0, lr, c.v, cty) }
+   if c.ok && a64_peep.can_mul_const(c.v) { lr = lhs_reg(g, lhs); return a64_peep.try_mul_const(g, 0, lr, c.v, cty) }
    lc = const_u64(g.sm, lhs)
-   if lc.ok && a64_peep.can_mul_const(lc.v) { rr = _emit_lhs_reg(g, rhs); return a64_peep.try_mul_const(g, 0, rr, lc.v, cty) }
+   if lc.ok && a64_peep.can_mul_const(lc.v) { rr = lhs_reg(g, rhs); return a64_peep.try_mul_const(g, 0, rr, lc.v, cty) }
   if (op == BO_AND || op == BO_OR || op == BO_XOR) && c.ok:
    if op == BO_AND && c.v == 0 { a64_expr.emit_val(g, lhs, 0); g.a.movz(0, 0, 0); return true }
    if (op == BO_AND && c.v == 0xffffffffffffffff) || ((op == BO_OR || op == BO_XOR) && c.v == 0) { a64_expr.emit_val(g, lhs, 0); norm_reg(g, 0, cty); return true }
    le = a64_asm.encode_logical_imm(c.v)
-   if le != NO { lr = _emit_lhs_reg(g, lhs); lb = if op == BO_AND: 0x92000000 elif op == BO_OR: 0xb2000000 else: 0xd2000000; g.a.log_imm(lb, 0, lr, le); if sg && ct.a < 64 { norm_reg(g, 0, cty) }; return true }
-  if (op == BO_DIV || op == BO_REM) && ct.a == 64 && c.ok && c.v != 0:
-   return if sg: _emit_sdiv_const(g, lhs, c.v, op == BO_REM) else: _emit_udiv_const(g, lhs, c.v, op == BO_REM)
+   if le != NO { lr = lhs_reg(g, lhs); lb = if op == BO_AND: 0x92000000 elif op == BO_OR: 0xb2000000 else: 0xd2000000; g.a.log_imm(lb, 0, lr, le); if sg && ct.a < 64 { norm_reg(g, 0, cty) }; return true }
+  if (op == BO_DIV || op == BO_REM) && ct.a == 64 && c.ok:
+   return a64_div.emit(g,c.v,sg,op==BO_REM,lhs=lhs)
   if op == BO_OR && !sg && (ct.a == 16 || ct.a == 32 || ct.a == 64) && ((ct.a >= 32 && _try_ror(g, lhs, rhs, ct.a)) || a64_inl.try_or_load(g, lhs, rhs, cty)): return true
   if a64_peep.try_madd_msub(g, op, lhs, rhs, cty, 0): return true
   if op == BO_AND:
    re = g.sm.ctx.exprs[rhs]
    if re.kind == EK_UNARY && re.a == UO_BNOT && pinned_read(g, re.b) != 0 && (ct.a == 64 || (!sg && ct.a == 32)):
-    lr = _emit_lhs_reg(g, lhs); yr = pinned_read(g, re.b)
+    lr = lhs_reg(g, lhs); yr = pinned_read(g, re.b)
     if ct.a == 32 { g.a.bic_w(0, lr, yr) } else { g.a.bic(0, lr, yr) }
     return true
   if ct.a == 64 && c.ok && c.v > 0xffff:
    hr = find_hoisted(g, c.v)
    if hr != 0 && (op == BO_MUL || _alu_enc(op) != 0):
-    lr = _emit_lhs_reg(g, lhs); _= emit_int_rr(g, op, cty, lr, hr); return true
+    lr = lhs_reg(g, lhs); _= emit_int_rr(g, op, cty, lr, hr); return true
   enc = _alu_enc(op)
-  if enc != 0 { if _can_shift_rhs(g, op, rhs, cty) { lr = _emit_lhs_reg(g, lhs); if _try_shift_rhs(g, op, enc, 0, lr, rhs, cty): return true }; if op != BO_SUB && _try_shift_lhs(g, op, enc, 0, lhs, rhs, cty): return true }
+  if enc != 0 { if _can_shift_rhs(g, op, rhs, cty) { lr = lhs_reg(g, lhs); if _try_shift_rhs(g, op, enc, 0, lr, rhs, cty): return true }; if op != BO_SUB && _try_shift_lhs(g, op, enc, 0, lhs, rhs, cty): return true }
   if (op == BO_SHL || op == BO_SHR) && ct.a == 64 { re = g.sm.ctx.exprs[rhs]; if re.kind == EK_BINARY && re.a == BO_AND && g.sm.tys[g.sm.einfo[re.b].ty].a == 64 { mc = const_u64(g.sm, re.c); if mc.ok && mc.v == 63 { rhs = re.b; lr = pinned_read(g, lhs); qr0 = pinned_read(g, rhs); if qr0 != 0 { lr2 = if lr != 0: lr else { a64_expr.emit_val(g, lhs, 0); 0 }; _= emit_int_rr(g, op, cty, lr2, qr0); return true }; if lr != 0 && is_call_free(g.sm, g.cur_fn, rhs) { a64_expr.emit_val(g, rhs, 0); _= emit_int_rr(g, op, cty, lr, 0); return true } } } }
  qr = pinned_read(g, rhs)
- if qr != 0 && _can_int_rr(g.sm, op, cty) { p1 = g.a.pos(); lr2 = _emit_lhs_reg(g, lhs); if lr2 == 0 && ct.kind == tys.K_INT && ct.a == 64 && op != BO_SUB && a64_opt4.try_fuse_shift(&g.a, op, 0, qr, p1) { return true }; _= emit_int_rr(g, op, cty, lr2, qr); return true }
+ if qr != 0 && _can_int_rr(g.sm, op, cty) { p1 = g.a.pos(); lr2 = lhs_reg(g, lhs); if lr2 == 0 && ct.kind == tys.K_INT && ct.a == 64 && op != BO_SUB && a64_opt4.try_fuse_shift(&g.a, op, 0, qr, p1) { return true }; _= emit_int_rr(g, op, cty, lr2, qr); return true }
+ if ct.kind == tys.K_INT && ct.a == 64 && _alu_enc(op) != 0 { re = g.sm.ctx.exprs[rhs]; if re.kind == EK_CALL && re.ival == 2 && g.sm.einfo[re.a].rk == tys.RK_BUILTIN && g.sm.einfo[re.a].r1 == tys.BI_UMULH { e0 = g.sm.ctx.cargs[re.d].val; e1 = g.sm.ctx.cargs[re.d + 1].val; if g.sm.einfo[e0].ty == tys.T_U64 && g.sm.einfo[e1].ty == tys.T_U64 { u0 = pinned_read(g, e0); u1 = pinned_read(g, e1); if u0 != 0 && u1 != 0 { lr2 = lhs_reg(g, lhs); g.a.umulh(16, u0, u1); _= emit_int_rr(g, op, cty, lr2, 16); return true } } } }
  false
 
 _can_int_rr(sm *tys.Sema, op, cty uint) bool:
@@ -270,22 +226,22 @@ emit_br_if(g *AGen, cond uint, on_true bool) BrFix uses alloc mem:
    if imm == 0 && (ex.a == BO_EQ || ex.a == BO_NE || (!sg && (ex.a == BO_GT || ex.a == BO_LE))):
     eo = if ex.a == BO_EQ || ex.a == BO_LE: BO_EQ else: BO_NE
     tb = a64_opt3.try_br_tst(g, ex.b, eo, on_true); if tb.idx != NO: return tb
-    lr = _emit_lhs_reg(g, ex.b); return BrFix{idx=g.a.reserve() cc=if (eo == BO_EQ) == on_true: 16 else: 17 reg=lr}
+    lr = lhs_reg(g, ex.b); return BrFix{idx=g.a.reserve() cc=if (eo == BO_EQ) == on_true: 16 else: 17 reg=lr}
    tb2 = a64_opt3.try_br_bit_eq(g, ex.b, ex.c, ex.a, on_true); if tb2.idx != NO: return tb2
-   if imm <= 0xfff { lr = _emit_lhs_reg(g, ex.b); g.a.cmp_imm(lr, imm); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-   if sg && ct.a == 64 { nc = const_u64(g.sm, ex.c); if nc.ok && nc.v >= 0xfffffffffffff001 { lr = _emit_lhs_reg(g, ex.b); g.a.adds_imm(31, lr, 0 - nc.v); return BrFix{idx=g.a.reserve() cc=cc reg=0} } }
+   if imm <= 0xfff { lr = lhs_reg(g, ex.b); g.a.cmp_imm(lr, imm); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
+   if sg && ct.a == 64 { nc = const_u64(g.sm, ex.c); if nc.ok && nc.v >= 0xfffffffffffff001 { lr = lhs_reg(g, ex.b); g.a.adds_imm(31, lr, 0 - nc.v); return BrFix{idx=g.a.reserve() cc=cc reg=0} } }
    il = small_imm(g.sm, ex.b)
-   if il <= 0xfff { fop = if ex.a == BO_LT: BO_GT elif ex.a == BO_LE: BO_GE elif ex.a == BO_GT: BO_LT elif ex.a == BO_GE: BO_LE else: ex.a; rr = _emit_lhs_reg(g, ex.c); if il == 0 && (fop == BO_EQ || fop == BO_NE || (!sg && (fop == BO_GT || fop == BO_LE))) { return BrFix{idx=g.a.reserve() cc=if (fop == BO_EQ || fop == BO_LE) == on_true: 16 else: 17 reg=rr} }; fcc = int_cc(fop, sg); if !on_true { fcc ^= 1 }; g.a.cmp_imm(rr, il); return BrFix{idx=g.a.reserve() cc=fcc reg=0} }
+   if il <= 0xfff { fop = if ex.a == BO_LT: BO_GT elif ex.a == BO_LE: BO_GE elif ex.a == BO_GT: BO_LT elif ex.a == BO_GE: BO_LE else: ex.a; rr = lhs_reg(g, ex.c); if il == 0 && (fop == BO_EQ || fop == BO_NE || (!sg && (fop == BO_GT || fop == BO_LE))) { return BrFix{idx=g.a.reserve() cc=if (fop == BO_EQ || fop == BO_LE) == on_true: 16 else: 17 reg=rr} }; fcc = int_cc(fop, sg); if !on_true { fcc ^= 1 }; g.a.cmp_imm(rr, il); return BrFix{idx=g.a.reserve() cc=fcc reg=0} }
    pr = pinned_read(g, ex.b)
    if pr != 0:
     qr = pinned_read(g, ex.c)
     if qr != 0 { g.a.cmp(pr, qr); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-    hc = const_u64(g.sm, ex.c); if hc.ok { hr = find_hoisted(g, hc.v); if hr != 0 { g.a.cmp(pr, hr); return BrFix{idx=g.a.reserve() cc=cc reg=0} } }
+    hc = const_u64(g.sm, ex.c); if hc.ok { r1 = load_imm64(g, 1, a64_chk.norm_const(hc.v, ct)); g.a.cmp(pr, r1); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
     if try_emit_simple(g, ex.c, 1) { g.a.cmp(pr, 1); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
     if is_call_free(g.sm, g.cur_fn, ex.c) { a64_expr.emit_val(g, ex.c, 0); g.a.cmp(pr, 0); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
    p0 = g.a.pos(); a64_expr.emit_val(g, ex.b, 0)
    qr2 = pinned_read(g, ex.c); if qr2 != 0 { g.a.cmp(0, qr2); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-   hc2 = const_u64(g.sm, ex.c); if hc2.ok { hr2 = find_hoisted(g, hc2.v); if hr2 != 0 { g.a.cmp(0, hr2); return BrFix{idx=g.a.reserve() cc=cc reg=0} } }
+   hc2 = const_u64(g.sm, ex.c); if hc2.ok { r1 = load_imm64(g, 1, a64_chk.norm_const(hc2.v, ct)); g.a.cmp(0, r1); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
    if try_emit_simple(g, ex.c, 1) { g.a.cmp(0, 1); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
    if g.esp < g.esp_lim && is_call_free(g.sm, g.cur_fn, ex.c) { sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0); a64_expr.emit_val(g, ex.c, 0); g.esp--; g.a.cmp(sr, 0); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
    ls = alloc_tmp(g, 8, 8); st64_fp(g, 0, ls); a64_expr.emit_val(g, ex.c, 0); g.a.mov_reg(1, 0); ld64_fp(g, 0, ls); g.a.cmp(0, 1); return BrFix{idx=g.a.reserve() cc=cc reg=0}
@@ -348,6 +304,7 @@ _resolve_idx(g *AGen, eid, btmp, itmp uint) IdxRef:
   if is_vb { g.a.ldr_uoff(btmp, br, 8, 0); br = btmp }
  elif bk == tys.K_ARRAY: fp_addr(g, btmp, g.loc_off[sm.einfo[ea].r1])
  elif is_sp_param(g, sm.einfo[ea].r1) { pr = g.loc_reg[g.sp_ptr[sm.einfo[ea].r1]]; if pr != 0: br = pr else: ld64_fp(g, btmp, g.loc_off[g.sp_ptr[sm.einfo[ea].r1]]) }
+ elif is_ptr_param(g, sm.einfo[ea].r1) { ld_loc(g, btmp, g.sp_ptr[sm.einfo[ea].r1], tys.T_U64); g.a.ldr_uoff(btmp, btmp, 8, 0) }
  else: ld64_fp(g, btmp, g.loc_off[sm.einfo[ea].r1])
  if ikind == 2 { _= try_emit_simple(g, eb, itmp); ir = itmp }
  elif ikind == 3 { g.a.add(itmp, pinned_read(g, sm.ctx.exprs[eb].b), pinned_read(g, sm.ctx.exprs[eb].c)); ir = itmp }
@@ -468,7 +425,7 @@ try_pinned_ao(g *AGen, pr, ao, rhs, tt uint) bool uses alloc mem:
   if bo == BO_AND { re = g.sm.ctx.exprs[rhs]; if re.kind == EK_UNARY && re.a == UO_BNOT { yr = pinned_read(g, re.b); if yr != 0 { if is_w { g.a.bic_w(pr, pr, yr) } else { g.a.bic(pr, pr, yr) }; return true } } }
   if _try_shift_rhs(g, bo, enc, pr, pr, rhs, tt): return true
   if !is_w && a64_peep.try_pinned_madd(g, pr, ao, rhs): return true
-  if !is_w && ao == AO_ADD && (a64_opt4.try_add_rem_const(g, pr, pr, rhs, tt, false) || a64_opt2.try_reassoc_add(g, pr, rhs, tt)): return true
+  if !is_w && ao == AO_ADD && (a64_div.try_add_rem_const(g, pr, pr, rhs, tt) || a64_opt2.try_reassoc_add(g, pr, rhs, tt)): return true
   if !is_w && (ao == AO_ADD || ao == AO_SUB):
    re = g.sm.ctx.exprs[rhs]
    if re.kind == EK_BINARY && re.a == BO_SUB:
@@ -493,7 +450,11 @@ try_pinned_ao(g *AGen, pr, ao, rhs, tt uint) bool uses alloc mem:
   if try_emit_simple(g, rhs, 17) { if is_w { g.a.rrr(0x1b007c00, pr, pr, 17) } else { g.a.mul(pr, pr, 17) }; return true }
  if (ao == AO_DIV || ao == AO_REM) && !is_w:
   c = const_u64(g.sm, rhs)
-  if c.ok && c.v != 0 { p0 = g.a.pos(); if (if t.flag: _emit_sdiv_reg(g, pr, c.v, ao == AO_REM) else: _emit_udiv_reg(g, pr, c.v, ao == AO_REM)) { a64_opt3.mov_from_x0(&g.a, pr, p0); return true } }
+  if c.ok:
+   p0=g.a.pos()
+   if a64_div.emit(g,c.v,t.flag,ao==AO_REM,reg=pr):
+    a64_opt3.mov_from_x0(&g.a,pr,p0)
+    return true
  if (ao == AO_SHL || ao == AO_SHR) && !is_w:
   imm = small_imm(g.sm, rhs)
   if imm < 64 { if ao == AO_SHL { g.a.lsl_imm(pr, pr, imm) } elif t.flag { g.a.asr_imm(pr, pr, imm) } else { g.a.lsr_imm(pr, pr, imm) }; return true }

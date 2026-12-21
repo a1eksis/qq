@@ -1,6 +1,6 @@
 /// RFC 8032 §5.1 Ed25519 digital signatures over Curve25519 twisted Edwards curve.
 /// Pure safe `.qq`: zero heap allocations, zero `trust`, zero `uses mem`,
-/// 5x51-bit `umulh` GF(2^255 - 19), constant-time double signed 4-comb base mul,
+/// 5x51-bit `umulh` GF(2^255 - 19), constant-time quad signed 4-comb base mul,
 /// and Strauss-Shamir wNAF strict verification.
 
 import std/sha512
@@ -28,8 +28,8 @@ const _D uint[5] = [0x34dca135978a3,0x1a8283b156ebd,0x5e7a26001c029,0x739c663a03
 const _D2 uint[5] = [0x69b9426b2f159,0x35050762add7a,0x3cf44c0038052,0x6738cc7407977,0x2406d9dc56dff]
 const _SQRT_M1 uint[5] = [0x61b274a0ea0b0,0x0d5a5fc8f189d,0x7ef5e9cbd0c60,0x78595a6804c9e,0x2b8324804fc1d]
 
-// Double signed 4-comb table for B (16 affine Niels points: T_A[0..8], T_B[0..8] = 2^32*T_A).
-const _COMB uint[240] = [
+// Quad signed 4-comb table for B (32 affine Niels points: T0[0..8], T1=2^16*T0, T2=2^32*T0, T3=2^48*T0).
+const _COMB uint[480] = [
  0xa2c82473383e,0x39a73490a8976,0x1162d462e4f64,0x413b241e17755,0x4bce944648086,0x2a813db88d0ad,0x7ab7629b83c7c,0x478af49bd02c4,0x4b6e338aa12aa,0x4005b7aec4643,0xe1825bec791c,0x215edaec4b990,0x6ecba6382d2a7,0x1ed30a69abe97,0x1c77bb7663a64,
  0x2b559ae3e68e7,0x66b08f597a2da,0xa421d5bf1589,0x5335cc48faa4b,0x43a8fdcf6ff38,0x6d2759d7134b0,0x26a8f6141bd3b,0x1cd13ef9ef2d6,0x53af5e32f801,0x664f358f89bc8,0x439646715ebb4,0x6277c947e27ba,0x753056445364b,0x642f0a1c5b3ab,0x51b57c9c7cef6,
  0x43e05ac044781,0x4d8ce50ca5322,0x56f3495603f6,0x32b9f7a426c86,0x1d9d9c1e48ce2,0x31b655a0dd5c9,0x43930c57a63e6,0x5cde0cc2d517d,0x22e1ccbc4d98a,0x135073907743d,0x862ff5ad1eab,0x7320e3a2f427c,0x60a33affbe98e,0x2ad6c1bb349f9,0xa56e7b14a5d0,
@@ -38,6 +38,14 @@ const _COMB uint[240] = [
  0x2fd6877fdd933,0x7c86eb3c8599a,0x25f0dd209ddbb,0x60d6f627a4ff2,0x5e44695748248,0x80c42f9a71ab,0x6122040c74c7f,0xa46f45142e46,0x5b72374be416a,0x43d2feb3f8a8f,0x5167497091ffe,0x213a974e10517,0x403b651c0a657,0x15e7d9be98d2f,0x154efbef9f141,
  0x32ec8156053a2,0x4de5fb22520af,0x443775436b2d0,0x1977186c6905e,0x27b7969d079bb,0x674b0271a119d,0x4e161c3e8410f,0x4ad923d9f0380,0x545f76e41ce86,0x6ae6a096fb9c8,0x43e5a908d8281,0x351ea319a34e4,0x63772b1cb8633,0x59e7971f41d8f,0x70d13dbabd8f7,
  0x6eb6747fbb842,0x6ac102351626f,0x7e32269e77d71,0x7e12d15d3b7b8,0x9952a563bc8f,0xcb4bdc7ef83c,0x74bf27844d455,0x1938e965ad71b,0x797ea75f58d83,0x409b4adce5c6c,0x53db9834350c4,0xb4bea0b6889a,0x527fcbe24a64c,0x6b27d917d512c,0x69b968a704657,
+ 0x17634204614fb,0x76faa64693548,0x7eb569f08635a,0x30297770dfd3c,0xbe4cae0542ff,0x2ff4c635b8bcc,0x3d342c71b63ac,0x34cf3d5e6f498,0x109a143ded912,0x3dcf1d29d3406,0x59e94c377a6f2,0xa043189913ca,0x30c417e34c553,0x2c8099969db84,0x7376efd8a2d22,
+ 0x8573935848f3,0x1bfb18c8cdf2f,0x1e6754ca86162,0x5488fac27ff35,0x6e272687d5377,0x4799cf078ab1b,0x778adf9c8f06b,0x323ed4ada77a5,0x43cebe23c08e7,0x41c0fad2bcbfd,0x390a8bf8f9b81,0x3b70ad9f39c25,0x2955a61592d45,0x62a5682457269,0x46b94e6b05c24,
+ 0x7e38d734ad3b3,0x30024cafbfcdf,0x2178c5b8c1d8,0x29d249fd9f3af,0x22332f54ca2b5,0x40c1607ed27b9,0x1aa0784ab52d6,0x3647c33b589ec,0x256f0571c99f,0x2f430766c152,0x56698f7982896,0x4d814b2a02e4c,0x6f63aa80842b5,0x13a15558a363b,0x6bdeca1b875f8,
+ 0x1ca71e841977,0x775e21060d7bf,0x7773ca42835d0,0x3b9825ace67f1,0x37073c1f7bd44,0x41ca3e64852e1,0x4c467e374ed5f,0x97cdb410e61e,0x18a6bea31d162,0xd4df88bbf011,0x4637b6d78e184,0x2bc38fee23f8,0x336b5556abcc4,0x5fc777a121209,0x6a161cde80c87,
+ 0x7a4a99c4c19c2,0x75a5309a1d88e,0x1117e3389232b,0x1d9b29fc37ca6,0xa91f72c3698c,0x6c3707014e7ec,0xf53c99c3f2b,0x6ce079d283d8b,0x38328eb6bbf26,0x43a646cb31f3,0x38dad52e0da79,0x1484397f6f77,0x3efa02557972e,0x5eff75470099c,0x23babaf276b8d,
+ 0x1407e6096ecb9,0x10508b3b555b7,0x5652d49240d41,0x4dfc0f8c96901,0x16dd0f33e42df,0x14e1d084f511a,0x3db67fa427976,0x66ae57c551072,0x23f1976e6c441,0x151688cafdf9,0x7da79b0231827,0xa12510497a42,0x3a920d0357cbc,0x4b2a3746264f7,0xb46e6f16dc3f,
+ 0x7b4105514635c,0x300006306e01f,0x39d257a565fdf,0x5bab23315d7b9,0x20177703eee52,0x2d6938b1a3e27,0xbea922cb4f90,0x311f0733a0ad8,0x12b2674b0ca78,0x24567dc00195a,0x41aff569b895e,0x199d4cfb1e899,0x52b30380dcc1b,0x287a1f3eb90e5,0x2263e57c7c20c,
+ 0x7c365d5dacc32,0x62a7850167d76,0x269cc0807dd37,0x37522b5eb8696,0x61de93819dd2a,0x57e1ddf1e6d35,0x10b2ba792faa9,0x60f4c37ce658,0x223fb88dfe6ea,0x4c4878be40958,0xea0132445358,0x54b5fd33bb7d8,0x6a93f49af60c8,0x46867e686afe9,0x344e1ae3ed3e0,
  0xb5944212a2e9,0x717a730fee170,0x30aefe0c67e4e,0x5a32f9f161330,0x7afd8bf360577,0x73c0bb7c21720,0x780610bcec776,0x288908bd05901,0x4b0490fc8a01e,0x6b454b96576a4,0x116b9ca43e286,0x3f77a9e9eeacc,0x1628c335aa329,0x5164123c8f2e4,0x35de5c5d19538,
  0x6c758edbafa5d,0x5a0d31bb08f92,0x76e203a33c45f,0x3dad07fa5510c,0x427d63cb4e331,0x24bf606795b24,0x4f9c3e3e11536,0x56877814360ba,0x1c933ebe834be,0x6f158f16fe5d5,0x1505c32a272ca,0x15f8c25bd347a,0x7e8d3b5a015f0,0x1a5c7572dc2ae,0xd2ad11ab10e7,
  0x69351ff8cf4cd,0x4340f641670d3,0x35af9e041f817,0x719e6751a1148,0x171b767fdc013,0x72a631d47acd4,0x7ec4aa8b49194,0x11fcb85dc5de6,0x57721d66290aa,0x68329fbaf27bd,0x9ead795bb18c,0x7ff82f8342f54,0x25fa20e15bd17,0x70dc4b8fe1b23,0x1a2858a1c0289,
@@ -45,7 +53,15 @@ const _COMB uint[240] = [
  0x35b5e4eaaa29c,0x202210732459c,0x767375ae9c2f4,0x5db5b81bfc82,0x6e567bdb7c35d,0x35082cdbf78b4,0xfffeff95c091,0x7a09fa23110c3,0x6046dcf42272e,0x29db3ea3a9fd8,0x55871a830954a,0x569f1960166df,0x518741a2dd8b4,0x1efdd907a4917,0x438cd771a7b9f,
  0x1123c83457c9,0x7c0b021e9415a,0x2e43f2c66f514,0x3d1bcf6f6c409,0x65af1fa2d969f,0x465aff095345e,0x31a0b0a9942a0,0x3dae0c17f0201,0x993a73f10a71,0x3b0521de45071,0x2ad2e21a4d420,0x2293a980e3084,0x142ec1018b5a5,0x30769db648554,0x6fe1d685c1e49,
  0x419333279c1dc,0x75f580d018d02,0x231527c6e7817,0x765f94bf059f,0x3d25d273f516,0x3d6a60c771f68,0x410489f26dbbd,0xb582dd3e518b,0x3a17b28efc57b,0x6a762ca66aa06,0x2174ec82322b7,0x46c5e733416fa,0x6910289fba409,0x7c5d75978258d,0x42fda3c8f743e,
- 0x33e1c2c8cdc4a,0x367252571e5d3,0x516d123cc06f7,0x6ffc84031edb7,0x3d2a9b125c80,0x2db0a72684fb0,0x5a3189ed047d9,0x6eeebbdb77ee7,0x2b154a123f236,0x2c63df06adb3d,0x8e43ba8dd8fc,0x4bd69c42ffaf,0x15a1544c3eb87,0x1b25eb0600f00,0x66f5248f35c4
+ 0x33e1c2c8cdc4a,0x367252571e5d3,0x516d123cc06f7,0x6ffc84031edb7,0x3d2a9b125c80,0x2db0a72684fb0,0x5a3189ed047d9,0x6eeebbdb77ee7,0x2b154a123f236,0x2c63df06adb3d,0x8e43ba8dd8fc,0x4bd69c42ffaf,0x15a1544c3eb87,0x1b25eb0600f00,0x66f5248f35c4,
+ 0x776d53e12c78d,0x60c9753d09e52,0x4a8c162e2c933,0x64c9db881c519,0x62399cbf1cef1,0x6a74f2156a599,0x3bea2712de7b6,0x21f24b742e1d7,0x76d64b33bdf09,0x39d6d43d4a29d,0x73e5a046cb280,0x2f28daaf3af9b,0x48549a645640c,0x1ebc09e41cf80,0x37c6d7a997287,
+ 0x608be83adf04f,0x79630c654da57,0x25a6c002753af,0x21199ec5ea8f1,0x46ca3fbf77632,0x11b4b5121819c,0x2e7cdb244b442,0x459af9b1ca82b,0x3a4966977e3f5,0x29d00a861a690,0x73a895f764801,0x4efb044082266,0x7c7aa3dd10b8a,0x5c9b852b36173,0x518d0f84cfcf6,
+ 0x4333054c5d0a5,0x1156b8a0397ca,0xcf83f4f63837,0x40c148fd6e8b0,0x7ed5915e4fede,0x4b677b28fe0a6,0x971dc4d5decc,0x60cd6374dd14d,0x7aa05a8bf797f,0x213595e713826,0x614fe554415a6,0x63d040f559af3,0x4e4aeb0b37d46,0x17691e7ddf3a4,0x58753e060b5da,
+ 0x7e12ba4f44f34,0x7ac2718ec89,0x339e118ec31d9,0x6d0255d753ea3,0xacbe150b4ef,0x4b86ef8576e47,0x5ee8c136dca95,0x410350d59bf02,0x6ed89fa8a7389,0x685bd4d6acb99,0x4c9af42d3290c,0x1e31fa9ea9358,0x533624e196cf2,0x4e9db74b26d49,0x57e33fe6cc7c5,
+ 0x444a608373e1,0x743b3848ac4bb,0x6a18de7d5f698,0x3e0941681210e,0x2f5351786415b,0x60a519d21996e,0x2bec1bbbb35b8,0xbbbbe60e61d5,0xf15072d00a99,0x477cba9ea7384,0x6c0ae53fde6af,0x660b3ebfbb6d9,0x18dc2b290468b,0x7a27b3a75ee92,0x38deadf225ed9,
+ 0x46caa0d0658c,0x32e762785e8e4,0x661d96cb49a99,0x286594cefefcb,0x46f38d879eb7d,0x67fcbd800775e,0x5634080c82920,0x536e97c3d0bb7,0x5d75878f2027f,0x3976d2a36d3fe,0x5be734ccda256,0x11f43112cbeb6,0x1e29274fafad3,0x7d233eed40652,0x7f68b904c5ed8,
+ 0x27a30d260a315,0x510848fc6ee1b,0x429d68f56512f,0x755379f4c8606,0xb8e2db04aff1,0x49f06822da812,0x51026245e58e8,0x6ecc191fdbac8,0x6670684e7907b,0x2860383a51c7d,0x399d9111d044c,0x520e46febf8a3,0x7f2efd4bbf3b7,0x671217e40a9b,0x1de1ac3429273,
+ 0x5e1aeddcb0404,0x4515ecf1a5139,0x3a0d895c105d2,0x3fdcec125eb5a,0x46f502160d0d7,0x36b880ed092b3,0x3c020a2c32343,0x34a9bcf9c7269,0xa314c14bc3e1,0x702b6760d49e1,0x1806502701bcd,0xb4453ca9b691,0x3ce79a23d76c3,0x5c629970d1f85,0x960caf6e4de2
 ]
 
 // Width-5 wNAF odd multiples [1,3,5,7,9,11,13,15]*B (affine Niels; index 0 is +B).
@@ -98,51 +114,45 @@ fe_to_bytes(f const *uint[5],out []byte):
 
 _fe_is_zero(f const *uint[5]) bool { h=*f; fe_canon(&h); (h[0]|h[1]|h[2]|h[3]|h[4])==0 }
 
-/// 5x51-bit GF(2^255 - 19) multiplication using hardware `umulh` (aliasing permitted).
+/// 5x51-bit GF(2^255 - 19) multiplication using hardware `umulh` with parallel 5-limb accumulation (aliasing permitted).
 fe_mul(r *uint[5],a,b const *uint[5]):
  a0=(*a)[0]; a1=(*a)[1]; a2=(*a)[2]; a3=(*a)[3]; a4=(*a)[4]
- b0=(*b)[0]; b1=(*b)[1]; b2=(*b)[2]; b3=(*b)[3]; b4=(*b)[4]
- b1_19=b1*19; b2_19=b2*19; b3_19=b3*19; b4_19=b4*19
- lo=a0*b0; hi=umulh(a0,b0)
- p=a1*b4_19; lo+=p; hi+=umulh(a1,b4_19)+((lo<p) as uint); p=a2*b3_19; lo+=p; hi+=umulh(a2,b3_19)+((lo<p) as uint)
- p=a3*b2_19; lo+=p; hi+=umulh(a3,b2_19)+((lo<p) as uint); p=a4*b1_19; lo+=p; hi+=umulh(a4,b1_19)+((lo<p) as uint)
- r0=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0*b1; hi=umulh(a0,b1)+((lo<c) as uint)
- p=a1*b0; lo+=p; hi+=umulh(a1,b0)+((lo<p) as uint); p=a2*b4_19; lo+=p; hi+=umulh(a2,b4_19)+((lo<p) as uint)
- p=a3*b3_19; lo+=p; hi+=umulh(a3,b3_19)+((lo<p) as uint); p=a4*b2_19; lo+=p; hi+=umulh(a4,b2_19)+((lo<p) as uint)
- r1=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0*b2; hi=umulh(a0,b2)+((lo<c) as uint)
- p=a1*b1; lo+=p; hi+=umulh(a1,b1)+((lo<p) as uint); p=a2*b0; lo+=p; hi+=umulh(a2,b0)+((lo<p) as uint)
- p=a3*b4_19; lo+=p; hi+=umulh(a3,b4_19)+((lo<p) as uint); p=a4*b3_19; lo+=p; hi+=umulh(a4,b3_19)+((lo<p) as uint)
- (*r)[2]=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0*b3; hi=umulh(a0,b3)+((lo<c) as uint)
- p=a1*b2; lo+=p; hi+=umulh(a1,b2)+((lo<p) as uint); p=a2*b1; lo+=p; hi+=umulh(a2,b1)+((lo<p) as uint)
- p=a3*b0; lo+=p; hi+=umulh(a3,b0)+((lo<p) as uint); p=a4*b4_19; lo+=p; hi+=umulh(a4,b4_19)+((lo<p) as uint)
- (*r)[3]=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0*b4; hi=umulh(a0,b4)+((lo<c) as uint)
- p=a1*b3; lo+=p; hi+=umulh(a1,b3)+((lo<p) as uint); p=a2*b2; lo+=p; hi+=umulh(a2,b2)+((lo<p) as uint)
- p=a3*b1; lo+=p; hi+=umulh(a3,b1)+((lo<p) as uint); p=a4*b0; lo+=p; hi+=umulh(a4,b0)+((lo<p) as uint)
- (*r)[4]=lo&_M51; c=(lo>>51)|(hi<<13)
- r0+=c*19; (*r)[0]=r0&_M51; (*r)[1]=r1+(r0>>51)
+ b0=(*b)[0]; b1=(*b)[1]; b2=(*b)[2]; b3=(*b)[3]; b4=(*b)[4]; b1_19=b1*19; b2_19=b2*19; b3_19=b3*19; b4_19=b4*19
+ lo=a0*b0; hi=umulh(a0,b0); p=a1*b4_19; lo+=p; hi+=umulh(a1,b4_19)+((lo<p) as uint); p=a2*b3_19; lo+=p; hi+=umulh(a2,b3_19)+((lo<p) as uint)
+ p=a3*b2_19; lo+=p; hi+=umulh(a3,b2_19)+((lo<p) as uint); p=a4*b1_19; lo+=p; hi+=umulh(a4,b1_19)+((lo<p) as uint); m0=lo&_M51; c=(lo>>51)|(hi<<13)
+ lo=a0*b1; hi=umulh(a0,b1); p=a1*b0; lo+=p; hi+=umulh(a1,b0)+((lo<p) as uint); p=a2*b4_19; lo+=p; hi+=umulh(a2,b4_19)+((lo<p) as uint)
+ p=a3*b3_19; lo+=p; hi+=umulh(a3,b3_19)+((lo<p) as uint); p=a4*b2_19; lo+=p; hi+=umulh(a4,b2_19)+((lo<p) as uint); m1=(lo&_M51)+c; c=(lo>>51)|(hi<<13)
+ lo=a0*b2; hi=umulh(a0,b2); p=a1*b1; lo+=p; hi+=umulh(a1,b1)+((lo<p) as uint); p=a2*b0; lo+=p; hi+=umulh(a2,b0)+((lo<p) as uint)
+ p=a3*b4_19; lo+=p; hi+=umulh(a3,b4_19)+((lo<p) as uint); p=a4*b3_19; lo+=p; hi+=umulh(a4,b3_19)+((lo<p) as uint); m2=(lo&_M51)+c; c=(lo>>51)|(hi<<13)
+ lo=a0*b3; hi=umulh(a0,b3); p=a1*b2; lo+=p; hi+=umulh(a1,b2)+((lo<p) as uint); p=a2*b1; lo+=p; hi+=umulh(a2,b1)+((lo<p) as uint)
+ p=a3*b0; lo+=p; hi+=umulh(a3,b0)+((lo<p) as uint); p=a4*b4_19; lo+=p; hi+=umulh(a4,b4_19)+((lo<p) as uint); m3=(lo&_M51)+c; c=(lo>>51)|(hi<<13)
+ lo=a0*b4; hi=umulh(a0,b4); p=a1*b3; lo+=p; hi+=umulh(a1,b3)+((lo<p) as uint); p=a2*b2; lo+=p; hi+=umulh(a2,b2)+((lo<p) as uint)
+ p=a3*b1; lo+=p; hi+=umulh(a3,b1)+((lo<p) as uint); p=a4*b0; lo+=p; hi+=umulh(a4,b0)+((lo<p) as uint); m4=(lo&_M51)+c; m0+=((lo>>51)|(hi<<13))*19
+ (*r)[0]=(m0&_M51)+(m4>>51)*19; (*r)[1]=(m1&_M51)+(m0>>51); (*r)[2]=(m2&_M51)+(m1>>51); (*r)[3]=(m3&_M51)+(m2>>51); (*r)[4]=(m4&_M51)+(m3>>51)
 
-/// 5x51-bit GF(2^255 - 19) squaring (15 `umulh` products).
+/// 5x51-bit GF(2^255 - 19) squaring (15 `umulh` products, parallel 5-limb accumulation).
 fe_sqr(r *uint[5],a const *uint[5]):
  a0=(*a)[0]; a1=(*a)[1]; a2=(*a)[2]; a3=(*a)[3]; a4=(*a)[4]
  a0_2=a0<<1; a1_2=a1<<1; a3_19=a3*19; a4_19=a4*19; a3_38=a3_19<<1; a4_38=a4_19<<1
- lo=a0*a0; hi=umulh(a0,a0)
- p=a1*a4_38; lo+=p; hi+=umulh(a1,a4_38)+((lo<p) as uint); p=a2*a3_38; lo+=p; hi+=umulh(a2,a3_38)+((lo<p) as uint)
- r0=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0_2*a1; hi=umulh(a0_2,a1)+((lo<c) as uint)
- p=a2*a4_38; lo+=p; hi+=umulh(a2,a4_38)+((lo<p) as uint); p=a3*a3_19; lo+=p; hi+=umulh(a3,a3_19)+((lo<p) as uint)
- r1=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0_2*a2; hi=umulh(a0_2,a2)+((lo<c) as uint)
- p=a1*a1; lo+=p; hi+=umulh(a1,a1)+((lo<p) as uint); p=a3*a4_38; lo+=p; hi+=umulh(a3,a4_38)+((lo<p) as uint)
- (*r)[2]=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0_2*a3; hi=umulh(a0_2,a3)+((lo<c) as uint)
- p=a1_2*a2; lo+=p; hi+=umulh(a1_2,a2)+((lo<p) as uint); p=a4*a4_19; lo+=p; hi+=umulh(a4,a4_19)+((lo<p) as uint)
- (*r)[3]=lo&_M51; c=(lo>>51)|(hi<<13); lo=c+a0_2*a4; hi=umulh(a0_2,a4)+((lo<c) as uint)
- p=a1_2*a3; lo+=p; hi+=umulh(a1_2,a3)+((lo<p) as uint); p=a2*a2; lo+=p; hi+=umulh(a2,a2)+((lo<p) as uint)
- (*r)[4]=lo&_M51; c=(lo>>51)|(hi<<13)
- r0+=c*19; (*r)[0]=r0&_M51; (*r)[1]=r1+(r0>>51)
+ lo=a0*a0; hi=umulh(a0,a0); p=a1*a4_38; lo+=p; hi+=umulh(a1,a4_38)+((lo<p) as uint); p=a2*a3_38; lo+=p; hi+=umulh(a2,a3_38)+((lo<p) as uint); m0=lo&_M51; c=(lo>>51)|(hi<<13)
+ lo=a0_2*a1; hi=umulh(a0_2,a1); p=a2*a4_38; lo+=p; hi+=umulh(a2,a4_38)+((lo<p) as uint); p=a3*a3_19; lo+=p; hi+=umulh(a3,a3_19)+((lo<p) as uint); m1=(lo&_M51)+c; c=(lo>>51)|(hi<<13)
+ lo=a0_2*a2; hi=umulh(a0_2,a2); p=a1*a1; lo+=p; hi+=umulh(a1,a1)+((lo<p) as uint); p=a3*a4_38; lo+=p; hi+=umulh(a3,a4_38)+((lo<p) as uint); m2=(lo&_M51)+c; c=(lo>>51)|(hi<<13)
+ lo=a0_2*a3; hi=umulh(a0_2,a3); p=a1_2*a2; lo+=p; hi+=umulh(a1_2,a2)+((lo<p) as uint); p=a4*a4_19; lo+=p; hi+=umulh(a4,a4_19)+((lo<p) as uint); m3=(lo&_M51)+c; c=(lo>>51)|(hi<<13)
+ lo=a0_2*a4; hi=umulh(a0_2,a4); p=a1_2*a3; lo+=p; hi+=umulh(a1_2,a3)+((lo<p) as uint); p=a2*a2; lo+=p; hi+=umulh(a2,a2)+((lo<p) as uint); m4=(lo&_M51)+c; m0+=((lo>>51)|(hi<<13))*19
+ (*r)[0]=(m0&_M51)+(m4>>51)*19; (*r)[1]=(m1&_M51)+(m0>>51); (*r)[2]=(m2&_M51)+(m1>>51); (*r)[3]=(m3&_M51)+(m2>>51); (*r)[4]=(m4&_M51)+(m3>>51)
 
-/// Repeated squaring `r = a^(2^n)` in GF(2^255 - 19).
+/// Repeated squaring `r = a^(2^n)` in GF(2^255 - 19), register-resident across all `n` squarings.
 fe_sqrn(r *uint[5],a const *uint[5],n uint):
- t uint[5]
- if (n&1)==1 { fe_sqr(r,a); i=1; while i<n { fe_sqr(&t,r); fe_sqr(r,&t); i+=2 } }
- else { fe_sqr(&t,a); fe_sqr(r,&t); i=2; while i<n { fe_sqr(&t,r); fe_sqr(r,&t); i+=2 } }
+ a0=(*a)[0]; a1=(*a)[1]; a2=(*a)[2]; a3=(*a)[3]; a4=(*a)[4]
+ for _..n:
+  a0_2=a0<<1; a1_2=a1<<1; a3_19=a3*19; a4_19=a4*19; a3_38=a3_19<<1; a4_38=a4_19<<1
+  lo=a0*a0; hi=umulh(a0,a0); p=a1*a4_38; lo+=p; hi+=umulh(a1,a4_38)+((lo<p) as uint); p=a2*a3_38; lo+=p; hi+=umulh(a2,a3_38)+((lo<p) as uint); m0=lo&_M51; c=(lo>>51)|(hi<<13)
+  lo=a0_2*a1; hi=umulh(a0_2,a1); p=a2*a4_38; lo+=p; hi+=umulh(a2,a4_38)+((lo<p) as uint); p=a3*a3_19; lo+=p; hi+=umulh(a3,a3_19)+((lo<p) as uint); m1=(lo&_M51)+c; c=(lo>>51)|(hi<<13)
+  lo=a0_2*a2; hi=umulh(a0_2,a2); p=a1*a1; lo+=p; hi+=umulh(a1,a1)+((lo<p) as uint); p=a3*a4_38; lo+=p; hi+=umulh(a3,a4_38)+((lo<p) as uint); m2=(lo&_M51)+c; c=(lo>>51)|(hi<<13)
+  lo=a0_2*a3; hi=umulh(a0_2,a3); p=a1_2*a2; lo+=p; hi+=umulh(a1_2,a2)+((lo<p) as uint); p=a4*a4_19; lo+=p; hi+=umulh(a4,a4_19)+((lo<p) as uint); m3=(lo&_M51)+c; c=(lo>>51)|(hi<<13)
+  lo=a0_2*a4; hi=umulh(a0_2,a4); p=a1_2*a3; lo+=p; hi+=umulh(a1_2,a3)+((lo<p) as uint); p=a2*a2; lo+=p; hi+=umulh(a2,a2)+((lo<p) as uint); m4=(lo&_M51)+c; m0+=((lo>>51)|(hi<<13))*19
+  a0=(m0&_M51)+(m4>>51)*19; a1=(m1&_M51)+(m0>>51); a2=(m2&_M51)+(m1>>51); a3=(m3&_M51)+(m2>>51); a4=(m4&_M51)+(m3>>51)
+ (*r)[0]=a0; (*r)[1]=a1; (*r)[2]=a2; (*r)[3]=a3; (*r)[4]=a4
 
 // Shared addition chain: computes z^(2^250 - 1) and z^11 for both inv and pow22523.
 _fe_pow250(out,z11 *uint[5],z const *uint[5]):
@@ -208,11 +218,13 @@ _pt_to_cached(p const *_Pt,out *_Cached):
  for i in 1..5 { out.ymx[i]=p.y[i]+_P2_N-p.x[i]; out.ypx[i]=p.y[i]+p.x[i]; out.z2[i]=p.z[i]<<1 }
  fe_mul(&out.t2d,&p.t,&_D2)
 
-_pt_encode(p const *_Pt,out []byte):
+_pt_encode_zi(p const *_Pt,zi const *uint[5],out []byte):
  if out.len<32: return
- zi uint[5]; x uint[5]; y uint[5]; xb byte[32]
- fe_inv(&zi,&p.z); fe_mul(&x,&p.x,&zi); fe_mul(&y,&p.y,&zi)
+ x uint[5]; y uint[5]; xb byte[32]
+ fe_mul(&x,&p.x,zi); fe_mul(&y,&p.y,zi)
  fe_to_bytes(&y,out); fe_to_bytes(&x,xb[..]); out[31]|=(xb[0]&1)<<7
+
+_pt_encode(p const *_Pt,out []byte) { zi uint[5]; fe_inv(&zi,&p.z); _pt_encode_zi(p,&zi,out) }
 
 _pt_decode_strict(pk []byte,out *_Pt) bool:
  if pk.len<32: return false
@@ -235,12 +247,11 @@ _pt_decode_strict(pk []byte,out *_Pt) bool:
 
 // Constant-time masked selection from 8-entry comb slice in `_COMB` (bounds-free, register-accumulated).
 _comb_select(out *_Niels,base,idx,neg uint):
- if base>120: return
+ if base>360: return
  p0=0; p1=0; p2=0; p3=0; p4=0; m0=0; m1=0; m2=0; m3=0; m4=0; t0=0; t1=0; t2=0; t3=0; t4=0
  for j..8:
-  df=j^idx; m=((df|(0-df))>>63)-1
-  o=base+j*15
-  if o>225: break
+  df=j^idx; m=((df|(0-df))>>63)-1; o=base+j*15
+  if o>465: break
   p0|=_COMB[o]&m; p1|=_COMB[o+1]&m; p2|=_COMB[o+2]&m; p3|=_COMB[o+3]&m; p4|=_COMB[o+4]&m
   m0|=_COMB[o+5]&m; m1|=_COMB[o+6]&m; m2|=_COMB[o+7]&m; m3|=_COMB[o+8]&m; m4|=_COMB[o+9]&m
   t0|=_COMB[o+10]&m; t1|=_COMB[o+11]&m; t2|=_COMB[o+12]&m; t3|=_COMB[o+13]&m; t4|=_COMB[o+14]&m
@@ -251,18 +262,18 @@ _comb_select(out *_Niels,base,idx,neg uint):
  out.xy2d[0]=t0^((t0^(_P2_0-t0))&nm); out.xy2d[1]=t1^((t1^(_P2_N-t1))&nm)
  out.xy2d[2]=t2^((t2^(_P2_N-t2))&nm); out.xy2d[3]=t3^((t3^(_P2_N-t3))&nm); out.xy2d[4]=t4^((t4^(_P2_N-t4))&nm)
 
-// Constant-time base-point scalar multiplication [s]B for any 0 <= s < 2^255.
+// Constant-time base-point scalar multiplication [s]B via quad signed 4-comb (15 doublings + 65 adds).
 _scalarmult_base(sc const *uint[4],out *_Pt):
  s0=(*sc)[0]; s1=(*sc)[1]; s2=(*sc)[2]; s3=(*sc)[3]; even=1-(s0&1)
  k0=(s0>>1)|(s1<<63); k1=(s1>>1)|(s2<<63); k2=(s2>>1)|(s3<<63); k3=(s3>>1)|0x8000_0000_0000_0000
  *out=_Pt{y=[1,0,0,0,0] z=[1,0,0,0,0]}; np=_Niels{}
- for step..32:
-  t=31-step; sh=t+32
+ for step..16:
+  t=15-step
   if step>0: _pt_dbl(out,true)
-  b0=(k0>>sh)&1; b1=(k1>>sh)&1; b2=(k2>>sh)&1; b3=(k3>>sh)&1; neg=1-b3
-  _comb_select(&np,120,((b2^neg)<<2)|((b1^neg)<<1)|(b0^neg),neg); _pt_add_niels(out,&np,true)
-  a0=(k0>>t)&1; a1=(k1>>t)&1; a2=(k2>>t)&1; a3=(k3>>t)&1; neg=1-a3
-  _comb_select(&np,0,((a2^neg)<<2)|((a1^neg)<<1)|(a0^neg),neg); _pt_add_niels(out,&np,step==31)
+  sh=t+48; neg=1-((k3>>sh)&1); _comb_select(&np,360,((((k2>>sh)&1)^neg)<<2)|((((k1>>sh)&1)^neg)<<1)|(((k0>>sh)&1)^neg),neg); _pt_add_niels(out,&np,true)
+  sh=t+32; neg=1-((k3>>sh)&1); _comb_select(&np,240,((((k2>>sh)&1)^neg)<<2)|((((k1>>sh)&1)^neg)<<1)|(((k0>>sh)&1)^neg),neg); _pt_add_niels(out,&np,true)
+  sh=t+16; neg=1-((k3>>sh)&1); _comb_select(&np,120,((((k2>>sh)&1)^neg)<<2)|((((k1>>sh)&1)^neg)<<1)|(((k0>>sh)&1)^neg),neg); _pt_add_niels(out,&np,true)
+  neg=1-((k3>>t)&1); _comb_select(&np,0,((((k2>>t)&1)^neg)<<2)|((((k1>>t)&1)^neg)<<1)|(((k0>>t)&1)^neg),neg); _pt_add_niels(out,&np,step==15)
  // Constant-time parity adjustment: subtract B if s was even, else add identity (1,1,0).
  em=0-even; im=~em
  np.ypx[0]=(1&im)|(_W5B[5]&em); np.ymx[0]=(1&im)|(_W5B[0]&em); np.xy2d[0]=(_P2_0-_W5B[10])&em
@@ -364,12 +375,16 @@ sign(seed,pk,msg,sig []byte)!badlen:
  h byte[64]; rh byte[64]; kh byte[64]; dpk byte[32]; sha512.sha512(seed,h[..])?
  h[0]&=248; h[31]=(h[31]&127)|64
  hs=h[..] as str; a uint[4]=[_u64_le(hs,0),_u64_le(hs,8),_u64_le(hs,16),_u64_le(hs,24)]
- ap=_Pt{}; _scalarmult_base(&a,&ap); _pt_encode(&ap,dpk[..])
- diff byte=0; for i..32: diff|=dpk[i]^pk[i]
- if diff!=0 { for i..64 { h[i]=0 }; for i..4 { a[i]=0 }; for i..32 { dpk[i]=0 }; fail badlen }
+ ap=_Pt{}; _scalarmult_base(&a,&ap)
  st=sha512.init(); st.update(h[32..64]); st.update(msg); st.finish(rh[..])?
- r uint[4]; _sc_reduce64(rh[..],&r)
- rp=_Pt{}; _scalarmult_base(&r,&rp); _pt_encode(&rp,sig[..32])
+ r uint[4]; _sc_reduce64(rh[..],&r); rp=_Pt{}; _scalarmult_base(&r,&rp)
+ // Montgomery's simultaneous inversion: 1 fe_inv shared across ap.z and rp.z.
+ zz uint[5]; zzi uint[5]; azi uint[5]; rzi uint[5]
+ fe_mul(&zz,&ap.z,&rp.z); fe_inv(&zzi,&zz); fe_mul(&azi,&zzi,&rp.z); fe_mul(&rzi,&zzi,&ap.z)
+ _pt_encode_zi(&ap,&azi,dpk[..])
+ diff byte=0; for i..32: diff|=dpk[i]^pk[i]
+ if diff!=0 { for i..64 { h[i]=0; rh[i]=0 }; for i..4 { a[i]=0; r[i]=0 }; for i..32 { dpk[i]=0 }; fail badlen }
+ _pt_encode_zi(&rp,&rzi,sig[..32])
  st.update(sig[..32]); st.update(dpk[..]); st.update(msg); st.finish(kh[..])?
  k uint[4]; _sc_reduce64(kh[..],&k); s uint[4]; _sc_muladd(&s,&k,&a,&r)
  for i..4: _put64_le(sig,32+(i<<3),s[i])

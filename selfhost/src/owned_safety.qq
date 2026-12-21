@@ -1,0 +1,74 @@
+/// A moved environment must be self-contained at construction and reusable after each call.
+import ast.*; import safety_state.*; import tys.*
+
+// Only genuine SDK buffers own their internal pointers here. Thread affinity
+// matters later at a transfer boundary, so a local Window is admissible.
+_capture_value(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
+ if ty == NO: return false
+ if safety_util.has_u(seen, ty): return true
+ seen.push(ty)
+ t = sm.tys[ty]
+ if t.kind in K_BOOL, K_INT, K_FLOAT, K_FNPTR: return true
+ if t.kind in K_ARRAY, K_OPT: return _capture_value(sm, t.a, seen)
+ if t.kind == K_STRUCT:
+  elem = sm.vec_buf_elem(ty)
+  if elem != NO: return _capture_value(sm, elem, seen)
+  si = sm.structs[t.a]
+  for i..si.f_n:
+   if !_capture_value(sm, sm.sfields[si.f_s + i].ty, seen): return false
+  return true
+ if t.kind == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n:
+   vi = sm.evars[ei.v_s + i]
+   for j..vi.f_n:
+    if !_capture_value(sm, sm.vfields[vi.f_s + j].ty, seen): return false
+  return true
+ false
+
+_depends(st const *State, v uint) bool:
+ if (st.flags[v] & (FL_ALIAS | FL_PAL | FL_STORED)) != 0: return true
+ for e in st.borrows { if e.src == v: return true }
+ for e in st.arena { if e.src == v: return true }
+ for e in st.glob_alias { if e.src == v: return true }
+ false
+
+// Check all sources before the ordinary literal moves any of them.
+check_fields(sc *SCtx, id uint, st *State) bool uses alloc mem io:
+ sm = sc.sm
+ lit = sm.ctx.exprs[id]
+ seen = vec.new<uint>()
+ for i..lit.c:
+  arg = sm.ctx.lfields[lit.b + i].val
+  ex = sm.ctx.exprs[arg]
+  ei = sm.einfo[arg]
+  v = ei.r1
+  if ex.kind != EK_IDENT || ei.rk != RK_LOCAL || v >= st.flags.len || v == sc.self_vid:
+   emit_e122(sc, ex.file, ex.line, ex.col, "owned closure requires a direct local capture")
+   return false
+  if (st.flags[v] & (FL_MOVED | FL_CLOSED)) != 0 || (v < st.inv_own.len && st.inv_own[v].own != NO):
+   _=safety_expr.safety_expr(sc, arg, st, drop_live.DEST_READ)
+   return false
+  seen.clear()
+  if safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, arg) || !_capture_value(sm, ei.ty, &seen) || _depends(st, v):
+   msg = f"owned closure cannot capture borrowed or arena-backed value '{ex.s}'"
+   emit_e122(sc, ex.file, ex.line, ex.col, sm.ctx.sp.take(&msg))
+   return false
+  // First-write masks cannot prove whole-record initialization for arbitrary sizes.
+  if sc.sum.is_owning_ty(sm, ei.ty):
+   invalid = st.live[v] != drop_live.LV_LIVE || (st.flags[v] & FL_RAII) != 0 || state_is_path_deferred(sc, st, v, "")
+   if invalid || drop_plan.partial_drop(sc, st, v, "", ei.ty) || drop_field.find_first(st, v) != NO:
+    msg = f"cannot capture '{ex.s}', initialize the owner at declaration and keep it live outside 'use' or 'defer'"
+    emit_e123(sc, arg, ex.file, ex.line, ex.col, sm.ctx.sp.take(&msg))
+    return false
+ true
+
+// close_vid already resolves direct closes, forwarded arguments and aliases.
+close_captured(sc *SCtx, vid, cid, fi, ln, col uint) bool uses alloc mem io:
+ if safety_arena.is_cap_vid(sc, vid):
+  msg = f"cannot close captured variable '{lname(sc, vid)}' inside closure"
+  emit_e123(sc, cid, fi, ln, col, sc.sm.ctx.sp.take(&msg))
+  return true
+ if vid != sc.self_vid || sc.fid == NO || !owned.is_invoke(sc.sm, sc.fid): return false
+ emit_e123(sc, cid, fi, ln, col, "cannot close a captured owner inside an owned closure")
+ true

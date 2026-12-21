@@ -169,19 +169,13 @@ try_load_str_pair_fast(g *XGen, eid, rp, rl uint) bool uses alloc mem:
  false
 
 // --- 3. Inline SSE2 `std/str.index_of_byte(s, ch)` ---
-_is_std_str_fn(sm *Sema, fid uint, nm str, par_n uint, fall bool) bool:
- f = sm.fns[fid]
- if f.recv != NO || f.par_n != par_n || f.fallible != fall || f.req_n != 0 || f.ens_n != 0 || f.module >= sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return false
- mn = sm.ctx.mods[f.module].name
- (mn == "str" || mn == "std_str" || mn == "std/str") && f.name == nm
-
 try_inline_idx_byte(g *XGen, eid, dst uint, br_none bool) bool uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
  if ex.kind != EK_CALL || ex.ival != 2 || ei.fallible || ei.rk == RK_PUSH_FSTR: return false
  if drop_plan.has_temp(sm, eid) || fstr.has_view(sm, ex) || (br_none && drop_plan.expr_acts(sm, eid).1 != 0): return false
- ci = sm.einfo[ex.a]; if ci.rk != RK_FN || !_is_std_str_fn(sm, ci.r1, "index_of_byte", 2, false): return false
- a0 = sm.ctx.cargs[ex.d + sm.arg_slot(ei.ord_s, ei.ord_n, 0)].val
- a1 = sm.ctx.cargs[ex.d + sm.arg_slot(ei.ord_s, ei.ord_n, 1)].val
+ ci = sm.einfo[ex.a]; if ci.rk != RK_FN || bk_util.str_fn(sm, ci.r1, 2) != "index_of_byte": return false
+ a0 = sm.call_arg(eid, 0)
+ a1 = sm.call_arg(eid, 1)
  if sm.tys[sm.einfo[a0].ty].kind == K_ARRAY || drop_plan.has_temp(sm, a0) || drop_plan.has_temp(sm, a1): return false
  c1 = const_u64(sm, a1)
  jm1 = 0; jm2 = 0
@@ -243,7 +237,7 @@ _match_parse_int_call(sm *Sema, eid uint) (uint, uint):
  if ex.kind != EK_CALL || ex.ival != 1 || ei.rk == RK_PUSH_FSTR || drop_plan.has_temp(sm, eid) || fstr.has_view(sm, ex): return (NO, NO)
  ci = sm.einfo[ex.a]; if ci.rk != RK_FN: return (NO, NO)
  fid = ci.r1
- if !(_is_std_str_fn(sm, fid, "parse_u64", 1, true) || _is_std_str_fn(sm, fid, "parse_i64", 1, true)): return (NO, NO)
+ if !(bk_util.str_fn(sm, fid, 1, true) in "parse_u64","parse_i64"): return (NO, NO)
  a0 = sm.ctx.cargs[ex.d].val
  if sm.tys[sm.einfo[a0].ty].kind == K_ARRAY || drop_plan.has_temp(sm, a0): return (NO, NO)
  (fid, a0)

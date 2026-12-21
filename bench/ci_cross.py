@@ -15,7 +15,7 @@ Modes:
       Executes win-x64 PE32+ binaries on real Windows (x64 or ARM64 via Prism).
 
   --verify-windows-package <bundle>
-      Checks test JSON and links DLL and static C11 consumers with an extracted Windows x64 SDK.
+      Checks test and offline updater JSON and links DLL and static C11 consumers with an extracted Windows x64 SDK.
 
   --verify-linux --arch x64|arm64 --dir <dir>
       Executes linux-x64 / linux-a64 ELF64 binaries on real Linux.
@@ -240,9 +240,11 @@ def _run(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     timeout: float = 60.0,
+    executable: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
+        executable=executable,
         cwd=str(cwd) if cwd is not None else None,
         env=env,
         capture_output=True,
@@ -526,6 +528,34 @@ def _verify_test_json(qq: Path, tmp: Path, env: dict[str, str]) -> int:
     return 0
 
 
+def _verify_update_json(qq: Path, tmp: Path, env: dict[str, str]) -> int:
+    # Exercise the packaged binary without calling the installed updater or the network.
+    bin_dir = tmp / "update" / "bin"
+    bin_dir.mkdir(parents=True)
+    compiler = bin_dir / "qq.exe"
+    shutil.copyfile(qq, compiler)
+    (bin_dir.parent / ".qq-installed").touch()
+    response = '{"ok":true,"source":"offline-updater"}'
+    (bin_dir / "qqup.ps1").write_text(
+        "param([switch]$Check, [switch]$Json)\n"
+        "if (!$Check -or !$Json -or $args.Count) { exit 2 }\n"
+        f"Write-Output '{response}'\n", encoding="utf-8")
+    env = dict(env, PATH=str(bin_dir) + os.pathsep + env["PATH"])
+    # Resolve via PATH independently so the bare spelling reaches argv[0] intact.
+    exe = shutil.which("qq", path=env["PATH"])
+    if not exe or Path(exe) != compiler:
+        print(f"FAIL expected {compiler}, found {exe}", file=sys.stderr)
+        return 1
+    for name in (str(compiler), "qq"):
+        result = _run([name, "update", "--check", "--json"], executable=exe, cwd=tmp, env=env)
+        if result.returncode or result.stdout != response + "\n":
+            print(f"FAIL {name} update --check --json rc={result.returncode}:\n"
+                  f"{result.stdout}\n{result.stderr}", file=sys.stderr)
+            return 1
+    print("  PASS  installed qq update --check --json preserves updater stdout")
+    return 0
+
+
 def cmd_verify_windows_package(bundle: Path) -> int:
     if os.name != "nt" or os.environ.get("OS") != "Windows_NT":
         print("error: --verify-windows-package requires Windows with OS=Windows_NT", file=sys.stderr)
@@ -549,7 +579,7 @@ def cmd_verify_windows_package(bundle: Path) -> int:
         env.pop("QQ_STD", None)
         env.pop("TMPDIR", None)
         env.update(QQ_CACHE=str(tmp / "cache"), TEMP=str(tmp), TMP=str(tmp))
-        if _verify_test_json(qq, tmp, env):
+        if _verify_test_json(qq, tmp, env) or _verify_update_json(qq, tmp, env):
             return 1
         src = tmp / "src" / fixture.name
         src.parent.mkdir()
@@ -557,7 +587,10 @@ def cmd_verify_windows_package(bundle: Path) -> int:
         # Resolve a sibling outside cwd, but keep the exact mixed-separator argument in JSON.
         src.with_name("client.qq").write_text("import dylib_math\nmain(): _ = dylib_math.bbox_area(dylib_math.BBox{})\n")
         entry = str(tmp) + r"/./src\client.qq"
-        result = _run([str(qq), "cost", "--json", entry], cwd=tmp, env=env)
+        # Let PowerShell find the installed compiler by name, as it would from a user's prompt.
+        shell_env = dict(env, PATH=str(qq.parent) + os.pathsep + env["PATH"], QQ_TEST_ENTRY=entry)
+        result = _run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                       "qq.exe cost --json $env:QQ_TEST_ENTRY; exit $LASTEXITCODE"], cwd=tmp, env=shell_env)
         rows = [] if result.returncode else json.loads(result.stdout)["functions"]
         if [(r["file"], r["name"]) for r in rows] != [(entry, "client.main")]:
             print(f"FAIL installed qq cost {entry}:\n{result.stdout}\n{result.stderr}", file=sys.stderr)

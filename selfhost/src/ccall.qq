@@ -10,6 +10,11 @@ lookup_method_c(fc *chk.FnCtx, sid uint, nm str, targs Vec<uint>, fi, ln, col ui
  os = fc.sm.ctx.silent; if fc.in_fp { fc.sm.ctx.silent = fc.old_sil }
  r = mono.lookup_method(fc.sm, sid, nm, targs, fi, ln, col, fc.report,tmpl); fc.sm.ctx.silent = os; r
 
+// A moved capture is still a local binding for generic call resolution.
+_local_callee(fc *chk.FnCtx,name str) bool:
+ if fc.lookup(name)!=NO || (fc.cap_n!=0 && closure.lookup_capture(fc,name)!=NO): return true
+ return owned.invoke(fc.sm,fc.recv)!=NO && fc.sm.field_idx(fc.recv,name)!=NO
+
 check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint uses alloc mem io:
  // Handle explicit generic calls (`f<T>(...)`, `mod.f<T>(...)`, `x.m<T>(...)`)
  if ex.c > 0:
@@ -21,7 +26,7 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint us
   if g!=NO: return infer.enum_call(fc,id,ex,ce,g,exp,vec.new<uint>())
  if ce.kind == EK_IDENT || ce.kind == EK_FIELD:
   if fc.sm.may_be_gfn(ce.s):
-   if ce.kind == EK_IDENT && fc.lookup(ce.s) == NO && (fc.cap_n == 0 || closure.lookup_capture(fc, ce.s) == NO) && find_with_field(fc, ce.s) == NO:
+   if ce.kind == EK_IDENT && !_local_callee(fc,ce.s) && find_with_field(fc, ce.s) == NO:
     kb byte[128]
     if fc.sm.gfn_map.has(pool.key_mi_buf(kb, fc.module, ce.s, &fc.sm.ctx.sp)):
      return infer.infer_gen_call(fc, id, ex, fc.module, ce.s, exp, literal_hint)
@@ -41,7 +46,7 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint us
     sr = fc.report; se = fc.eff; srl = fc.raised.len; fc.report = false
     bt0 = check_expr(fc, ce.a, NO)
     fc.report = sr; fc.eff = se; fc.raised.len = srl
-    sid0 = fc.sm.struct_of(bt0); eid0 = fc.sm.enum_of(bt0)
+    sid0 = fc.sm.source_record(bt0); eid0 = fc.sm.enum_of(bt0)
     rid0 = if sid0 != NO: sid0 elif eid0 != NO: RECV_ENUM | eid0 else: NO
     if rid0!=NO:
      mt = infer.try_infer_method_call(fc, id, ex, rid0, false, ce.s, exp, literal_hint)
@@ -63,6 +68,9 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint us
   safety_chk.check_std_field_write(fc, ce.a)
   return _finish_iface_call(fc, id, ex, ci.r1, ci.r2)
  cty = fc.sm.tys[ct]
+ if cty.kind==K_STRUCT:
+  fid=owned.invoke(fc.sm,cty.a)
+  if fid!=NO: return owned.check_call(fc,id,ex,fid)
  if cty.kind == K_FNPTR || cty.kind == K_CLOSURE:
   for i..ex.ival:
    pt = if i < cty.b: fc.sm.tids[cty.a + i] else: NO
@@ -87,7 +95,7 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
  for i..ex.c:
   targs.push(mono.resolve_ty(fc.sm, fc.module, fc.sm.ctx.ids[ex.b + i], fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report))
  ce = fc.sm.ctx.exprs[ex.a]
- if ce.kind==EK_IDENT&&fc.lookup(ce.s)==NO&&(fc.cap_n==0||closure.lookup_capture(fc,ce.s)==NO):
+ if ce.kind==EK_IDENT && !_local_callee(fc,ce.s):
   kb byte[128]; gk = pool.key_mi_buf(kb, fc.module, ce.s, &fc.sm.ctx.sp)
   if _ = fc.sm.gfn_map.get(gk):
    fid = inst_fn_c(fc, fc.module, ce.s, targs, ex.file, ex.line, ex.col)
@@ -128,7 +136,7 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
     g=infer.enum_base(fc,ce.a)
     if g!=NO: return infer.enum_call(fc,id,ex,ce,g,NO,targs)
    bt=check_expr(fc,ce.a,NO)
-   sid=fc.sm.struct_of(bt); eid=fc.sm.enum_of(bt)
+   sid=fc.sm.source_record(bt); eid=fc.sm.enum_of(bt)
    rid=if sid!=NO: sid elif eid!=NO: RECV_ENUM|eid else: NO
    if rid!=NO:
     mfid=lookup_method_c(fc,rid,ce.s,targs,ex.file,ex.line,ex.col)
@@ -145,7 +153,7 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
  ct=check_expr_m(fc,ex.a,NO,1)
  if fc.report&&ct!=T_ERR:
   k=fc.sm.einfo[ex.a].rk
-  if (k in RK_LOCAL,RK_CAPTURE,RK_GLOBAL,RK_FIELD)&&!(fc.sm.tys[ct].kind in K_FNPTR,K_CLOSURE):
+  if (k in RK_LOCAL,RK_CAPTURE,RK_GLOBAL,RK_FIELD,RK_SELF_FIELD)&&!(fc.sm.tys[ct].kind in K_FNPTR,K_CLOSURE):
    suggest.typed(fc.sm,"E110",ce.file,ce.line,ce.col,"cannot call value of type",ct)
   else: err_code(fc.sm.ctx,"E111",ce.file,ce.line,ce.col,"non-generic call takes no type arguments")
  check_args_err(fc,ex)

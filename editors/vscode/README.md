@@ -4,7 +4,7 @@ Open a `.qq` file for syntax highlighting, one-space indentation and doc comment
 
 ## Install
 
-Use the self-hosted compiler from this checkout for the full feature set. Put `qq` on PATH or set `qq.executablePath` to its absolute path in User Settings. Keep the matching `std/` alongside `bin/`.
+[Install qq](https://qq-lang.com/install/) for the language server. Restart VS Code after changing PATH or set `qq.executablePath` to the absolute path of `qq` in User Settings. If you built the compiler yourself, keep the matching `std/` alongside `bin/`.
 
 To build the extension, put that compiler on PATH. The build uses it to compile the reading pane’s parser to WebAssembly. From `editors/vscode` with Node.js and the VS Code CLI installed, run
 

@@ -105,35 +105,37 @@ def tool_version(cmd):
 
 
 def strip_qq_tests(src):
-    """Remove top-level inline `test "..."` blocks for fair code-only token comparison against C/Rust/Go/Python."""
+    """Count fixture code verbatim outside top-level indented test blocks."""
     out = []
-    skip = False
-    for line in src.splitlines():
-        if line.startswith("test "):
-            skip = True
-            continue
-        if skip:
-            if line == "" or line[0].isspace():
-                continue
-            skip = False
-        out.append(line)
-    # Collapse any double blank line left behind by removing the test block.
-    cleaned = []
-    for line in out:
-        if line == "" and cleaned and cleaned[-1] == "":
-            continue
-        cleaned.append(line)
-    return "\n".join(cleaned).strip() + "\n"
+    skipping = False
+    for line in src.splitlines(keepends=True):
+        if line.startswith(("test ", "test\t")):
+            if not line.rstrip().endswith(":"):
+                raise ValueError("benchmark fixtures require indented qq test blocks")
+            skipping = True
+        elif not skipping or not line[0].isspace():
+            skipping = False
+            out.append(line)
+    return "".join(out)
 
 
 def check_qq_task(qq_bin, src_path, env):
-    r_diff = subprocess.run([str(qq_bin), "d", str(src_path)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
-    if r_diff.returncode != 0:
-        raise RuntimeError(f"qq d failed on {src_path}:\n{r_diff.stdout}\n{r_diff.stderr}")
-    r_safe = subprocess.run([str(qq_bin), "safety", "--json", str(src_path)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
-    if r_safe.returncode != 0:
-        raise RuntimeError(f"qq safety failed on {src_path}:\n{r_safe.stdout}\n{r_safe.stderr}")
-    safe = json.loads(r_safe.stdout)
+    def report(command):
+        result = subprocess.run([str(qq_bin), command, "--json", str(src_path)],
+                                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise RuntimeError(f"qq {command} failed on {src_path}:\n{result.stdout}\n{result.stderr}")
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict):
+            raise ValueError(f"invalid qq {command} report for {src_path}: {data!r}")
+        return data
+
+    diff = report("d")
+    if (any(type(diff.get(k)) is not int for k in ("total", "passed", "failed"))
+            or diff["total"] <= 0 or diff["passed"] != diff["total"]
+            or diff["failed"] != 0 or diff.get("skipped", 0) != 0):
+        raise ValueError(f"qq d did not pass all tests on {src_path}: {diff!r}")
+    safe = report("safety")
     required_zero = ("root_unsafe_blocks", "root_uses_mem", "ownership_errors", "possible_leaks")
     if safe.get("ok") is not True or any(safe.get(k) != 0 for k in required_zero):
         raise ValueError(f"{src_path} failed the benchmark safety checks with {safe!r}")
@@ -470,12 +472,10 @@ def main():
         ap.error("compile and execution runs must be positive and warmup must be nonnegative")
 
     report = run_suite(args.qq.resolve(), args.compile_runs, args.runs, args.warmup)
+    markdown = render_markdown(report) if args.write_md or not args.json else None
     if args.write_md:
-        args.write_md.write_text(render_markdown(report), encoding="utf-8")
-    if args.json:
-        print(json.dumps(report, indent=2))
-    else:
-        print(render_markdown(report))
+        args.write_md.write_text(markdown, encoding="utf-8")
+    print(json.dumps(report, indent=2) if args.json else markdown)
 
 
 if __name__ == "__main__":

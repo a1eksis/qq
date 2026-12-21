@@ -160,7 +160,7 @@ _dispatch_slots(g *AGen, base, n uint, is_ind bool, last_p0 uint, fn_slot, fx_ki
  if extra > 0: g.a.add_sub_const(31, 31, extra, 16, false)
 
 // Evaluate in source order, then dispatch in parameter order. Returns `p0` if last arg lives in `X0`, else `NO`.
-_emit_args(g *AGen, ex ast.Expr, ei ExprInfo, ps, nslots, last_call uint) uint:
+_emit_args(g *AGen, ex ast.Expr, ei ExprInfo, ps, nslots, last_call uint, cf_ro bool = false) uint:
  ab = g.scr.len; mapped = ei.ord_s != 0
  if mapped { for _..ex.ival { g.scr.push(0) } }
  for ai..ex.ival:
@@ -187,7 +187,9 @@ _emit_args(g *AGen, ex ast.Expr, ei ExprInfo, ps, nslots, last_call uint) uint:
    if ai + 1 >= last_call && av_e.kind == ast.EK_IDENT && av_ei.rk == RK_LOCAL && av_ei.ty == pt && !is_sp_param(g, av_ei.r1) && (g.loc_nopin[av_ei.r1] & 2) == 0:
     if is_ptr_param(g, av_ei.r1) { pl = g.sp_ptr[av_ei.r1]; pr = g.loc_reg[pl]; slot = if pr != 0: pr | (1 << 62) else: g.loc_off[pl] }
     else { slot = g.loc_off[av_ei.r1] | (2 << 62) }
-   else { at = alloc_tmp_ty(g, pt); a64_expr.emit_coerce(g, av, pt, at); slot = at | (2 << 62) }
+   else:
+    zc = if ai + 1 >= last_call: a64_opt13.try_zero_copy_field(g, ex, ai, av, pt, cf_ro) else: 0
+    if zc != 0 { slot = zc } else { at = alloc_tmp_ty(g, pt); a64_expr.emit_coerce(g, av, pt, at); slot = at | (2 << 62) }
   if mapped: g.scr[ab + pi] = slot else: g.scr.push(slot)
  ast.NO
 
@@ -196,7 +198,9 @@ _emit_fn_call(g *AGen, ex ast.Expr, ei, ci ExprInfo, dst uint, raw_opt bool):
  if !raw_opt && f.fallible && f.recv == ast.NO && f.par_n == 1 && ex.ival == 1 && f.req_n == 0 && f.ens_n == 0 && a64_opt11.try_inline_parse_int(g, ex, ei, fid): return
  if !raw_opt && f.body_n == 3 && f.par_n == 1 && !f.fallible && ex.ival == 1 && a64_inl.is_bitcast_fn(g.sm, fid) { a64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, g.sm.fparams[f.par_s].ty, 0); if ty_size_c(g, f.ret) == 4 { if g.sm.is_signed(f.ret): g.a.sxtw(0, 0) else: g.a.mov32(0, 0) }; return }
  if !raw_opt && f.body_n >= 1 && f.body_n <= 2 && f.par_n <= 4 && !f.fallible && a64_opt.inline_args_ok(g.sm, fid, ex.ival):
-  if a64_inl.try_inline_call(g, ex, ei, ci, dst) || a64_inl.try_inline_void(g, ex, ei, ci): return
+  if f.ret == T_VOID:
+   if a64_inl.try_inline_void(g, ex, ei, ci): return
+  elif a64_inl.try_inline_call(g, ex, ei, ci, dst): return
  has_sret = fn_has_sret(g.sm, f.ret, f.fallible); reg_opt = !f.fallible && is_ropt(g, f.ret)
  is_m = ci.rk == RK_METHOD; nslots = (if has_sret: 1 else: 0) + (if is_m: 1 else: 0) + f.par_n
  if nslots <= 8:
@@ -253,7 +257,7 @@ _emit_fn_call(g *AGen, ex ast.Expr, ei, ci ExprInfo, dst uint, raw_opt bool):
     if f.par_n == 0 && nslots <= 8: last_p0 = p0
     elif last_call == 0 && g.esp < g.esp_lim { sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0); g.scr.push(sr | (1 << 62)) }
     else { rs = alloc_tmp(g, 8, 8); st64_fp(g, 0, rs); g.scr.push(rs) }
- if f.par_n != 0: last_p0 = _emit_args(g, ex, ei, f.par_s, nslots, last_call)
+ if f.par_n != 0: last_p0 = _emit_args(g, ex, ei, f.par_s, nslots, last_call, a64_opt13.callee_ro_byref(g.sm, fid))
  _dispatch_slots(g, sb, g.scr.len - sb, false, last_p0, 0, a64_asm.FX_FN, fid)
  g.scr.len = sb; g.esp = old_esp
  if reg_opt && !raw_opt: _spill_reg_opt(g, f.ret, dst)
@@ -289,10 +293,12 @@ _emit_iface_call(g *AGen, ex ast.Expr, ei, ci ExprInfo, dst uint, raw_opt bool):
 
 _emit_ind_call(g *AGen, ex ast.Expr, cty_id, dst uint, raw_opt bool):
  cty = g.sm.tys[cty_id]; is_cl = cty.kind == K_CLOSURE; rt = if is_cl: clos_ret(cty) else: cty.c
+ reg_opt = is_ropt(g, rt)
+ if a64_opt13.try_emit_fast_ind_call(g, ex, cty_id) { if reg_opt && !raw_opt { _spill_reg_opt(g, rt, dst) }; return }
  a64_expr.emit_val(g, ex.a, 0); envs = 0
  if is_cl { g.a.ldr_uoff(1, 0, 8, 8); g.a.ldr_uoff(0, 0, 8, 0); envs = alloc_tmp(g, 8, 8); st64_fp(g, 1, envs) }
  fns = alloc_tmp(g, 8, 8); st64_fp(g, 0, fns)
- has_sret = fn_has_sret(g.sm, rt, false); reg_opt = is_ropt(g, rt)
+ has_sret = fn_has_sret(g.sm, rt, false)
  sret_d = 0; sb = g.scr.len; nslots = (if has_sret: 1 else: 0) + (if is_cl: 1 else: 0) + ex.ival; last_p0 = ast.NO
  if has_sret { sret_d = if dst != 0: dst else: alloc_tmp_ty(g, rt); g.scr.push(sret_d | (2 << 62)) }
  if is_cl: g.scr.push(envs)

@@ -54,7 +54,7 @@ pub(super) struct Splits {
 impl SCtx {
     pub(super) fn forget_views(&mut self, v: VarId) {
         self.splits.forget(v);
-        self.auto.string_records.remove(&v);
+        self.forget_records(v);
         self.auto.guard_views.retain(|&(p, g)| p != v && g != v);
     }
 }
@@ -287,7 +287,8 @@ impl Checker<'_> {
 
     // Compound assignment and increment change the local. Passing a slice by value does not.
     pub(super) fn retire_views(&self, sc: &mut SCtx, target: ExprId) {
-        if sc.splits.named.is_empty() && sc.auto.guard_views.is_empty() && sc.auto.string_records.is_empty() { return; }
+        if sc.splits.named.is_empty() && sc.auto.guard_views.is_empty()
+            && sc.auto.string_records.is_empty() && sc.auto.wrapper_slots.is_empty() { return; }
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&target)
             && let Some(v) = sc.lookup(n) { sc.forget_views(v); }
     }

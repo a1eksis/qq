@@ -12,7 +12,7 @@ Reach.close() uses alloc:
  ca_live.close()
 
 // Impact assigns globals IDs after the functions. Tree shaking follows their initializers directly.
-struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, split_globals, watch_calls, indirect bool
+struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, for_impact, watch_calls, indirect bool
 
 _is_std(ctx *Ctx, mi uint) bool:
  if mi >= ctx.mods.len: return false
@@ -23,7 +23,7 @@ _mark_fn(w *Walk, fid uint):
  if fid < w.fn_live.len && !w.fn_live[fid] { w.fn_live[fid] = true; w.wl.push(fid) }
 
 _mark_glob(w *Walk, gi uint):
- if w.split_globals { _mark_fn(w, w.sm.fns.len + gi); return }
+ if w.for_impact { _mark_fn(w, w.sm.fns.len + gi); return }
  if gi < w.glob_live.len && !w.glob_live[gi]:
   w.glob_live[gi] = true
   walk_global(w, gi)
@@ -106,12 +106,18 @@ _walk_e(w *Walk, id uint):
    if ex.a>=sm.einfo.len: w.indirect=true
    else:
     c=&sm.einfo[ex.a]
-    w.indirect=if c.rk==RK_BUILTIN: c.r1==BI_TH_SPAWN else: !(c.rk in RK_FN,RK_METHOD,RK_FNVAL,RK_CLOSURE,RK_ENUM_VAL)
+    if c.rk==RK_BUILTIN: w.indirect=c.r1==BI_TH_SPAWN
+    elif c.rk==RK_LOCAL: w.indirect=closure.exact_callee(sm,ex.a,ex.ival)==NO
+    else: w.indirect=!(c.rk in RK_FN,RK_METHOD,RK_FNVAL,RK_CLOSURE,RK_ENUM_VAL)
   _walk_e(w, ex.a); for i..ex.ival: _walk_e(w, ctx.cargs[ex.d + i].val)
  elif k in EK_CHAINED, EK_ARRAY { for i..ex.b: _walk_e(w, ctx.ids[ex.a + i]) }
  elif k == EK_FSTR { if id < sm.einfo.len { ei2 = sm.einfo[id]; _mark_fn(w, ei2.r1); for i..ei2.ord_n: _mark_fn(w, sm.tids[ei2.ord_s + i]) }; for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _walk_e(w, pe) } }
  elif k == EK_IN { _walk_e(w, ex.a); for i..ex.c: _walk_e(w, ctx.ids[ex.b + i]) }
- elif k == EK_STRUCT { for i..ex.c: _walk_e(w, ctx.lfields[ex.b + i].val) }
+ elif k == EK_STRUCT:
+  // The factory depends on the body even when no call needs code emitted.
+  if w.for_impact && id<sm.einfo.len && sm.einfo[id].ty<sm.tys.len:
+   _mark_fn(w,owned.invoke(sm,sm.struct_of(sm.einfo[id].ty)))
+  for i..ex.c: _walk_e(w, ctx.lfields[ex.b + i].val)
  elif k == EK_IF: _walk_if(w, ex.a)
  elif k == EK_MATCH: _walk_match(w, ex.a, ex.b, ex.c)
  elif k == EK_TRUST: _walk_ss(w, ex.a, ex.b)

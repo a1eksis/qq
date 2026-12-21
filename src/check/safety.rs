@@ -4,6 +4,7 @@ pub(super) mod lambda_flow;
 mod loops;
 mod projection;
 mod store;
+mod thread;
 
 use super::{collect::Checker, implicit::Binding, stmt::IfParts};
 use super::fx::*;
@@ -27,33 +28,6 @@ struct LoopParts<'b> {
 }
 
 impl Checker<'_> {
-    pub(super) fn check_chan_send(&mut self, ty: TyId, span: Span, sc: &mut SCtx) {
-        if sc.in_trust || sc.fn_has_mem || sc.skip_send { return; }
-        if let Some((name, elem)) = self.non_send_element(ty, &mut Vec::new())
-            && sc.seen_e134.insert((span.file.0, span.start))
-        {
-            self.diags.error("E134", span, format!("'{name}<{}>' requires a Send element type", self.types.display(elem)));
-        }
-    }
-
-    // One diagnostic per source site. Walk borrowed fields and stop at the first failing element.
-    fn non_send_element(&self, ty: TyId, seen: &mut Vec<TyId>) -> Option<(&str, TyId)> {
-        if ty == NO_TY || seen.contains(&ty) { return None; }
-        seen.push(ty);
-        let mm = self.mod_meta();
-        if let Some((name, args)) = send_container_args(&self.types, mm, ty) {
-            let elem = args.iter().copied().find(|&et| !is_send_ty(&self.types, mm, et, &mut Vec::new()))?;
-            return Some((name, elem));
-        }
-        match *self.types.get(ty) {
-            Ty::Ptr { inner, .. } | Ty::Opt(inner) | Ty::Slice { inner, .. } | Ty::Array { inner, .. } => self.non_send_element(inner, seen),
-            Ty::Struct(sid) => self.types.structs[sid.0 as usize].fields.iter().find_map(|f| self.non_send_element(f.ty, seen)),
-            Ty::Enum(eid) => self.types.enums[eid.0 as usize].variants.iter().flat_map(|v| &v.fields)
-                .find_map(|f| self.non_send_element(f.1, seen)),
-            _ => None,
-        }
-    }
-
     pub(super) fn check_safety(&mut self, arena: &Arena, start: usize, sum: SafetySummaries) {
         let mut seen = Vec::new();
         for gi in 0..if start == 0 { self.globals.len() } else { 0 } {
@@ -234,7 +208,7 @@ impl Checker<'_> {
                     self.move_views(sc, st, *v, vt, (2, sid.0), name);
                     self.check_const_value(arena, *v, Some(vt), sum, sc);
                     if name != "_" { self.check_temporary_view(arena, *v, sum, sc); }
-                    let e = self.safety_expr(arena, *v, sum, sc, st, Dest::Move);
+                    let e = self.safety_expr(arena, *v, sum, sc, st, self.coercion_dest(*v, vt));
                     (e, pa, self.binding_owners(arena, *v, vt, sum, sc, st))
                 } else {
                     if !sc.in_trust && !sc.fn_has_mem && vt != NO_TY && self.check_nonnull_ty(vt) {
@@ -354,8 +328,8 @@ impl Checker<'_> {
             }
         }
         let dest = if matches!(te, Expr::Ident(n) if n == "_") { Dest::Discard }
-            else if op == AssignOp::Set { Dest::Move } else { Dest::Read };
-        if dest == Dest::Move {
+            else if op == AssignOp::Set { self.coercion_dest(value, tt) } else { Dest::Read };
+        if op == AssignOp::Set && dest != Dest::Discard {
             self.check_const_value(arena, value, Some(tt), sum, sc);
             self.check_temporary_view(arena, value, sum, sc);
         }

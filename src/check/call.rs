@@ -143,7 +143,7 @@ impl Checker<'_> {
                 let ii = &self.types.ifaces[iid.0 as usize];
                 (ii.module, ii.methods[midx].effects, ii.methods[midx].ret)
             };
-            self.check_privacy(ctx.module, imod, name, call.span, ctx.report);
+            if ctx.report && ctx.module != imod && name.starts_with('_') { self.privacy_error(imod, name, call.span); }
             self.check_std_field_write(call.arena, ctx, base);
             ctx.used_effects = ctx.used_effects.union(ieff);
             if ctx.report {
@@ -209,8 +209,7 @@ impl Checker<'_> {
             let Some(inferred) = inferred else { return Some(self.types.void); };
             match self.instantiate_method(sid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
         };
-        let smod = self.types.structs[sid.0 as usize].module;
-        self.check_privacy(ctx.module, smod, name, call.span, ctx.report);
+        self.check_method_privacy(ctx.module, fid, name, call.span, ctx.report);
         if let Some(r) = recv { self.check_std_field_write(call.arena, ctx, r); }
         if let Some(rt) = self.try_push_fstr(ctx, recv, sid, fid, name, call) { return Some(rt); }
         if ctx.report {
@@ -270,7 +269,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn finish_fn_call(&mut self, ctx: &mut FnCtx, fid: FnId, call: &CallSite<'_>) -> TyId {
-        self.apply_call(ctx, fid, false);
+        self.apply_site_call(ctx, fid, call);
         if matches!(self.types.get(self.fns[fid.0 as usize].ret), Ty::Closure { .. }) { self.closure_bounds.reset_value(call.id); }
         self.check_named_args(ctx, ParamList::Fn(fid), call);
         let s = &self.fns[fid.0 as usize];

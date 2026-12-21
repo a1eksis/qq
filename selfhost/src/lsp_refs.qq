@@ -1,0 +1,103 @@
+/// Resolve references on demand. Highlights only visit the active document.
+import ast.*
+
+struct Query:
+ path,name str
+ start uint
+ win bool
+ visited map.StrMap
+ names pool.Pool
+ out *Buf
+
+_emit(out *Buf,use search *lsp_def.Search,fi uint,text,uri str,index const *sigs.LineIdx) uses alloc mem:
+ if fi==target.file&&uri.len==0&&!seen.has(target.start): positions.push(target.start)
+ sort.slice_u64(positions[..])
+ for pos in positions:
+  if (seen.get(pos) ??1)!=1: continue
+  if uri.len>0&&fi==target.file&&pos==target.start: continue
+  if out.len>1: out.push_byte(',')
+  lsp_workspace.push_location(out,uri,text,index,pos,pos+word.len)
+
+Query._graph(sm *tys.Sema,target uint,entries const *Vec<lsp_workspace.Document>,current uint=NO) uses alloc mem io:
+ ctx=sm.ctx
+ queries=vec.with_cap<lsp_def.Search>(ctx.mods.len)
+ for mi..ctx.mods.len:
+  queries.push(lsp_def.Search{})
+  m=ctx.mods[mi]
+  if mi!=0&&(m.is_std||m.sdk_fallback): continue
+  f=ctx.files[m.file]
+  if visited.has(f.path): continue
+  visited.set(names.dup(f.path),1)
+  if !str.contains(f.src,name): continue
+  queries[mi]=lsp_def.Search{word=name target=lsp_def.Location{file=target start=start} seen=map.u64_new()}
+ lsp_def.scan_all(sm,&queries)
+ for mi..queries.len:
+  if queries[mi].positions.len==0: continue
+  f=ctx.files[mi]
+  uri=lsp_workspace.file_uri(f.path,entries,win,if mi==0: current else: NO)
+  if uri.len==0: continue
+  index=sigs.build_lines(f.src)
+  _emit(out,&queries[mi],mi,f.src,uri.as_str(),&index)
+
+// A fresh root borrows open buffers. Leave the active editor snapshot intact.
+Query._root(p str,entries const *Vec<lsp_workspace.Document>) uses io alloc mem:
+ if p.len==0||visited.has(p): return
+ ctx=ctx_new();defer cli_aux.close_ctx_srcs(&ctx)
+ ctx.quiet=true
+ lsp_workspace.load_root(&ctx,entries,p)
+ if ctx.mods.len==0||ctx.errs!=0: return
+ for i..ctx.files.len:
+  f=ctx.files[i]
+  if f.path!=path: continue
+  if start>f.src.len||!str.starts_with(f.src[start..],name): return
+  sm=chk.check(&ctx)
+  _graph(&sm,i,entries)
+  break
+
+// Local bindings never need to read a second file. Parameter labels can be public.
+_shared(ctx const *Ctx,loc lsp_def.Location) bool:
+ if loc.file!=0: return true
+ ptr=ctx.files[0].src[loc.start..].ptr
+ m=ctx.mods[0]
+ for i..m.decl_n:
+  nm=ctx.decls[m.decl_s+i].name
+  if nm.ptr==ptr: return !pool.is_priv(nm)
+ for p in ctx.params: if p.name.ptr==ptr: return true
+ for f in ctx.fields: if f.name.ptr==ptr: return !pool.is_priv(f.name)
+ for v in ctx.variants: if v.name.ptr==ptr: return true
+ for f in ctx.imethods: if f.name.ptr==ptr: return true
+ false
+
+Query.more(sm *tys.Sema,loc lsp_def.Location,entries const *Vec<lsp_workspace.Document>,current uint) uses alloc mem io:
+ _graph(sm,loc.file,entries,current)
+ for i..entries.len:
+  d=&entries[i]
+  if d.path==path||d.depends(path): _root(d.path,entries)
+ if sm.ctx.mods[0].is_std: return
+ dir=source_path.parent(sm.ctx.files[0].path,win)
+ mf=load.discover_manifest(&names,dir,win)
+ if mf.err.len!=0: return
+ if mf.found&&!pkg_cache.path_within(sm.ctx.files[0].path,mf.src_dir): return
+ p=if mf.found: mf.entry else: pkg_cache.join_raw(&names,dir,"main.qq")
+ if !visited.has(p)&&fs.path_kind(p)==fs.PK_FILE: _root(p,entries)
+
+render(use docs *lsp.Docs,loc lsp_def.Location,params str,local bool,out *Buf) uses io alloc mem:
+ f=sm.ctx.files[loc.file]
+ out.push_byte('[')
+ if !local:
+  context=json.obj_get(params,"context") ??""
+  if (json.obj_get(context,"includeDeclaration") ??"")=="true":
+   decl=lsp_workspace.definition(sm.ctx,loc,&entries,win,current)
+   out.push(decl.as_str())
+ if local||sm.ctx.editor_single_file||!_shared(sm.ctx,loc):
+  name=Buf{}
+  name.push(f.src[loc.start..loc.end])
+  q=lsp_def.Search{word=name.as_str() target=loc seen=map.u64_new()}
+  q.scan(&sm,0)
+  _emit(out,&q,0,sm.ctx.files[0].src,if local: "" else: entries[current].uri,&li)
+ else:
+  q=Query{start=loc.start =win visited=map.str_new() names=pool.pool_new() =out}
+  q.path=q.names.dup(f.path)
+  q.name=q.names.dup(f.src[loc.start..loc.end])
+  q.more(&sm,loc,&entries,current)
+ out.push_byte(']')

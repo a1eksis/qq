@@ -276,26 +276,34 @@ input_view(sc *SCtx,st *State,recv,fid,v uint) bool:
   view=true
  view && return_field(sm,fid)!=NO
 
+// Only a direct receiver field or a field of a local record, never a pointer alias.
+scalar_write_slot(sm *Sema,id uint) uint:
+ if !_number(sm,id): return 0
+ e=sm.einfo[id]
+ if self_field(sm,id): return e.r2+1
+ if e.rk!=RK_FIELD: return 0
+ base=sm.einfo[sm.ctx.exprs[id].a]
+ if base.rk==RK_LOCAL && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT: e.r2+1 else: 0
+
 write(sc *SCtx,id,key uint) uint:
  sm=sc.sm; e=sm.einfo[id]; call=key^(1<<30)
- if call==id:
-  if !_number(sm,id): return 0
-  if self_field(sm,id): return ADVANCE
-  if e.rk!=RK_FIELD: return 0
-  base=sm.einfo[sm.ctx.exprs[id].a]
-  if base.rk==RK_LOCAL && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT: return ADVANCE
- elif e.rk==RK_LOCAL && e.ty!=NO && sm.tys[e.ty].kind==K_STRUCT && call<sm.ctx.exprs.len:
+ if self_field(sm,id) && safety_field.scalar_storage(sm,e.ty): return e.r2+1
+ if call==id: return if scalar_write_slot(sm,id)!=0: ADVANCE else: 0
+ if e.rk==RK_LOCAL && e.ty!=NO && sm.tys[e.ty].kind==K_STRUCT && call<sm.ctx.exprs.len:
   ex=sm.ctx.exprs[call]
   if ex.kind!=EK_CALL: return 0
   ci=sm.einfo[ex.a]
   if ci.rk==RK_METHOD && ci.r2==0 && sm.ctx.exprs[ex.a].a==id && sc.sum.scalar_receiver(ci.r1): return ADVANCE
  0
 
+_preserves_storage(sum const *safety_sum.SafetySum,i uint) bool:
+ !sum.stores.has(i) && (sum.closes_arg[i]|sum.stores_global[i]|sum.arena_mut[i]|sum.backing_mut[i])==0
+
 scalar(sm *Sema,sum const *safety_sum.SafetySum,i uint) bool:
  f=&sm.fns[i]
  if sum.mut_param[i]!=1 || f.body_n==0 || f.recv>=sm.structs.len || f.has_trust || f.has_arena_trust: return false
  if f.req_n!=0 || f.ens_n!=0 || (f.decl_eff&EFF_MEM)!=0: return false
- if sum.stores.has(i) || (sum.closes_arg[i]|sum.stores_global[i]|sum.arena_mut[i]|sum.backing_mut[i])!=0: return false
+ if !_preserves_storage(sum,i): return false
  // A scalar in a raw descriptor can be part of its storage metadata.
  si=&sm.structs[f.recv]
  for j..si.f_n:
@@ -342,10 +350,20 @@ _read(sm *Sema,sum const *safety_sum.SafetySum,id uint) bool:
    if !(sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT,K_STR) && !(sm.is_const_slice(ty) && sm.tys[ty].a==T_U8): return false
    if !_read(sm,sum,ctx.cargs[e.d+i].val): return false
   return true
- if e.ival!=0 || ci.rk!=RK_METHOD || ci.r2!=0 || sum.mutates_slot(ci.r1,0): return false
- if sum.ret_b[ci.r1]!=1 || sum.closes_slot(ci.r1,0): return false
+ storage_view(sm,sum,id)!=NO
+
+// A direct standard view has exactly one origin and leaves its owner intact.
+pkg storage_view(sm *Sema,sum const *safety_sum.SafetySum,id uint) uint:
+ ctx=sm.ctx; e=ctx.exprs[id]
+ if e.kind!=EK_CALL || e.ival!=0: return NO
+ ci=sm.einfo[e.a]
+ if ci.rk!=RK_METHOD || ci.r2!=0: return NO
+ i=ci.r1; f=&sm.fns[i]
+ if f.par_n!=0 || !(f.name in "as_str","as_slice") || (f.decl_eff|f.inf_eff)!=0: return NO
+ if f.recv>=sm.structs.len || sm.structs[f.recv].module!=f.module: return NO
+ if sum.ret_b[i]!=1 || sum.ret_a[i]!=0 || sum.mutates_slot(i,0) || !_preserves_storage(sum,i): return NO
  recv=ctx.exprs[e.a].a
- safety_field.scalar_storage(sm,sm.einfo[recv].ty) && !fstr.expr_may_exit(ctx,recv) && (sm.fns[ci.r1].name in "as_str","as_slice")
+ if safety_field.scalar_storage(sm,sm.einfo[recv].ty) && !fstr.expr_may_exit(ctx,recv): recv else: NO
 
 _block(sm *Sema,sum const *safety_sum.SafetySum,s,n uint) bool:
  ctx=sm.ctx

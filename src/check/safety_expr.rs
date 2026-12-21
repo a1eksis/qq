@@ -91,18 +91,13 @@ impl Checker<'_> {
                 self.check_chan_send(ty, span, sc);
                 if ty != NO_TY && let Ty::Struct(sid) = *self.types.get(ty) { self.check_const_struct_lit(arena, sid, fields, sum, sc); self.check_struct_lit_init(sid, ty, fields, span, sc); }
                 self.check_elements((arena, sum, st), sc, id, fields.iter().map(|f| f.value), span);
-                let sid_opt = (ty != NO_TY).then(|| if let Ty::Struct(s) = *self.types.get(ty) { Some(s) } else { None }).flatten();
                 let mut a = false;
                 for (fi, f) in fields.iter().enumerate() {
-                    let escapes = self.operand(arena, f.value, sum, sc, st, fi + 1 < fields.len());
-                    if a { continue; }
-                    a = escapes;
-                    if let Some(sid) = sid_opt && (matches!(arena.get_expr(f.value).0, Expr::ArrayLit(_))
-                        || escapes && self.is_ty(f.value, |t| matches!(t, Ty::Array { .. }))) {
-                        let si = &self.types.structs[sid.0 as usize];
-                        let k = f.name.as_ref().and_then(|n| si.field_index(n)).unwrap_or(fi);
-                        if let Some(fd) = si.fields.get(k) { a = self.stored_escape(arena, f.value, fd.ty, escapes); }
-                    }
+                    let ft = self.array_field_type(arena, id, fi, f);
+                    let escapes = if self.coercion_dest(f.value, ft) == Dest::Read {
+                        self.safety_expr(arena, f.value, sum, sc, st, Dest::Read)
+                    } else { self.operand(arena, f.value, sum, sc, st, fi + 1 < fields.len()) };
+                    a |= self.stored_escape(arena, f.value, ft, escapes);
                 }
                 a
             }
@@ -309,19 +304,22 @@ impl Checker<'_> {
         let mut arg_owns = Vec::with_capacity(if track { args.len() + usize::from(extra_recv.is_some()) } else { 0 });
         let (mut arg_escs, mut any_esc) = (Vec::with_capacity(args.len()), false);
         for (i, a) in args.iter().enumerate() {
+            let pi = ord.as_ref().and_then(|o| o.get(i).copied()).unwrap_or(i);
             if let Expr::AddrOf(place) = *arena.get_expr(a.value).0 {
-                let pi = ord.as_ref().and_then(|o| o.get(i).copied()).unwrap_or(i);
                 self.plan_arg_address(arena, sc, sum, id, pi, place);
             }
             if self.expr_ty[a.value.0 as usize] == self.types.str_ && matches!(arena.get_expr(a.value).0, Expr::Call { .. }) {
                 self.plan_arg_view(arena, sc, sum, id, i, a.value);
             }
-            let mut ae = self.operand(arena, a.value, sum, sc, st, i + 1 < args.len());
-            if ae && self.array_call_storage(arena, a.value) {
-                let pi = ord.as_ref().and_then(|o| o.get(i).copied()).unwrap_or(i);
-                if let Some(pt) = self.call_param_type(callee, res.as_ref(), pi) { ae = self.stored_escape(arena, a.value, pt, ae); }
+            let pt = self.array_param_type(a.value, callee, res.as_ref(), pi);
+            let view = self.coercion_dest(a.value, pt) == Dest::Read;
+            let mut ae = if view {
+                self.safety_expr(arena, a.value, sum, sc, st, Dest::Read)
+            } else { self.operand(arena, a.value, sum, sc, st, i + 1 < args.len()) };
+            if ae && pt != NO_TY && self.array_call_storage(arena, a.value) {
+                ae = self.stored_escape(arena, a.value, pt, ae);
             }
-            if track { arg_owns.push(self.expr_owners(arena, a.value, sum, sc, st)); }
+            if track { arg_owns.push(self.binding_owners(arena, a.value, if view { pt } else { NO_TY }, sum, sc, st)); }
             any_esc |= ae;
             arg_escs.push(ae);
         }
@@ -332,7 +330,7 @@ impl Checker<'_> {
         let key = id.0 | (1 << 30);
         if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.mutates_receiver(*f) && let Some(sv) = sc.self_vid {
             st.invalidate_param_views(None, Some(span));
-            let index = if !sc.iter_owners.is_empty() && sc.index_roots.is_empty() { self.iter_forward(arena, None, key) } else { None };
+            let index = if !sc.iter_owners.is_empty() && sc.index_roots.is_empty() { self.iter_forward(arena, sc, None, key) } else { None };
             self.invalidate_field(sc, st, (sv, index), None, key, span, None, false, None);
             if sum.arena_mutates_slot(*f, 0) || sum.closes_slot(*f, 0) || sum.fn_backing_mut[f.0 as usize] & 1 != 0 { self.invalidate_arena_owner(st, sv, None, Some(span)); }
         }
@@ -411,8 +409,8 @@ impl Checker<'_> {
                 if self.is_wrapper_recv(rv_e) {
                     self.retain_wrapper(arena, rv_e, &arg_owns[ai], sum, sc, st);
                 } else {
-                    let through = self.store_pointees(arena, rv_e, rvid, st);
-                    self.retain_through(arena, id, (rv_e, rvid, &through), args[ai].value, &arg_owns[ai], sum, sc, st);
+                    let through = self.store_pointees(arena, rv_e, rvid, sum, st);
+                    self.retain_through(arena, id, (rv_e, rvid, &through), (args[ai].value, &arg_owns[ai], None), sum, sc, st);
                 }
             }
             ret_esc |= ae && pi < 63 && fm & (1u64 << (pi + 1)) != 0;

@@ -1,0 +1,84 @@
+import std/str.*
+
+test "search at byte boundaries, overlapping matches and long repeated prefixes":
+ assert((find("abc","") ?? 1)==0 && (rfind("abc","") ?? 0)==3)
+ assert(find("ab","abc")==none && rfind("bcddxxxxxx","bdd")==none)
+ assert(!contains("bcddxxxxxx","bdd") && (find("bcddxxxxxxbdd","bdd") ?? 0)==10)
+ assert((rfind("ababa","aba") ?? 0)==2 && count("ababa","aba")==1)
+ assert(count("aaaa","aa")==2 && count("ab","")==3)
+ hex="0123456789abcdef"
+ assert((find(hex,"89") ?? 0)==8 && (find(hex,"ef") ?? 0)==14)
+ assert(contains(hex,hex) && !contains(hex,"0123456789abcdeg"))
+ assert((find("aaaaaaaaaaaaab","aab") ?? 0)==11)
+ assert((find("0123456789abcdef/","/") ?? 0)==16 && (rfind("/0123456789abcdef","/") ?? 1)==0)
+ assert((last_index_of_byte("bcxxxxxx",'b') ?? 1)==0)
+
+ run=repeat("ab",128); pat=repeat("ab",32); pat.push("bbab")
+ assert(!contains(run.as_str(),pat.as_str()) && rfind(run.as_str(),pat.as_str())==none)
+ run.push_buf(&pat); run.push_buf(&pat); run.push("abababab")
+ assert((find(run.as_str(),pat.as_str()) ?? 0)==256 && (rfind(run.as_str(),pat.as_str()) ?? 0)==324)
+
+test "ASCII case folding leaves punctuation and high bytes unchanged":
+ assert(eq_ignore_ascii("AbC1","aBc1") && !eq_ignore_ascii("ab","abc") && !eq_ignore_ascii("ab","ac"))
+ s0="@AZ[\x80az{Hi!"; tl=to_lower(s0); tu=to_upper(s0)
+ assert(tl.as_str()=="@az[\x80az{hi!"&&tu.as_str()=="@AZ[\x80AZ{HI!")
+ assert(eq_ignore_ascii(tl.as_str(),tu.as_str())&&!eq_ignore_ascii("@A@ABCDZ","\x60a@abcdz"))
+ assert(!eq_ignore_ascii("[TEXTAREA","{textarea")&&!eq_ignore_ascii("TEXTAREA[","textarea{"))
+ assert(eq_ignore_ascii("TEXTAREA","textarea")&&!eq_ignore_ascii("Äbcdefg","äbcdefg"))
+ assert(!eq_ignore_ascii("[AAAAAAA","{aaaaaaa")&&!eq_ignore_ascii("aaaaaaaaAAAAAAAz","AAAAAAAAaaaaaaaY"))
+
+test "split boundaries and advancing while bindings":
+ k,v=split_once("a=b=c","=") else trap(); assert(k=="a" && v=="b=c")
+ p,q=rsplit_once("a/b/c","/") else trap(); assert(p=="a/b" && q=="c")
+ assert(split_once("abc",":")==none)
+ empty=split_byte("",',')
+ assert(empty.len==1&&empty[0]=="")
+ s=",abcdefgh,,z,"
+ fields=split_byte(s,',')
+ assert(fields.len==5&&fields[0]==""&&fields[1]=="abcdefgh"&&fields[2]==""&&fields[3]=="z"&&fields[4]=="")
+ i=0; hits=0; nonempty=0
+ while index_of_byte(s[i..],',') as off:
+  i+=off+1; hits++
+  if off==0: continue
+  nonempty+=off
+ assert(i==s.len&&hits==4&&nonempty==9)
+
+test "decimal parsing, separators and exact limits":
+ assert(parse_u64("0")?==0&&parse_u64("1_234")?==1234&&parse_u64("123456789")?==123456789)
+ assert(parse_u64("123456789012345")?==123456789012345&&parse_u64("_4_2_")?==42)
+ assert(parse_u64("18446744073709551615")?==0xffff_ffff_ffff_ffff)
+ assert(parse_i64("-99")?==-99&&parse_i64("0")?==0&&parse_i64("9223372036854775807")?==9223372036854775807)
+ assert(parse_i64("-9223372036854775808")?==-9223372036854775808)
+ for sample in ["","__","+","-","12a","1234567a","1234567/","1234567:","12345678\xff","18446744073709551616","99999999999999999999"]:
+  _=parse_u64(sample) !badint: continue
+  trap()
+ for sample in ["","+","-","-_","1x","9223372036854775808","-9223372036854775809"]:
+  _=parse_i64(sample) !badint: continue
+  trap()
+ assert(parse_u64("12345678")?==12345678 && parse_u64("00000001")?==1 && parse_u64("99999999")?==99999999)
+ assert(parse_u64("0000000000000000000012345678")?==12345678 && parse_u64("12345678_90123456")?==1234567890123456)
+
+test "UTF-8 across word boundaries, truncation and invalid scalars":
+ assert(is_utf8("")&&is_utf8("hello ASCII 123")&&is_utf8("12345678€")&&!is_utf8("12345678\xe2\x82"))
+ assert(is_utf8("1234567🐧") && is_utf8("é€😀\xf4\x8f\xbf\xbf"))
+ for bad in ["\xc0\xaf","\xe0\x9f\xbf","\xf0\x8f\xbf\xbf","\xed\xa0\x80","\xf4\x90\x80\x80","\x80","\xc3","\xe2\x82","\xf0\x9f\x98"]:
+  assert(!is_utf8(bad))
+ assert(!is_utf8("0123456789abcdef0123456789abcde\xf0\x9f\x90"))
+ assert(is_utf8("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+
+test "formatting preserves byte boundaries when growing a buffer":
+ b=buf_with_cap(3)
+ b.push("ABC")
+ trust { b.push_hex_bytes(b.ptr,b.len) }
+ assert(b.as_str()=="ABC414243")
+ b.clear()
+ raw byte[3]=[0x00,0xab,0xff]
+ b.push_hex_bytes(raw.ptr,3)
+ assert(b.as_str()=="00abff")
+ b.clear()
+ b.push_esc_c("\0\x0bF\xff")
+ assert(b.as_str()=="\\000\\013F\\377")
+ b.clear()
+ b.push_bool(true)
+ for x in [3.5,-0.0,1e20] { b.push_byte(','); b.push_f64(x) }
+ assert(b.as_str()=="true,3.5,-0,1e+20")

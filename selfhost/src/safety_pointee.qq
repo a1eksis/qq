@@ -19,8 +19,7 @@ bind_guard(sc *SCtx, v, id uint) uses alloc:
  forget_guard(sc, v)
  sc.dl.guard_ptrs.push(GuardPtr{v owner})
 
-// Only the exact method receiver can preserve a guard. SDK Buf.push
-// copies its input, even when lowered as direct interpolation.
+// Mutating the protected pointee preserves its guard, not sibling views.
 _guard_update(sc *SCtx,id,key uint) bool:
  sm=sc.sm; call=key^(1<<30)
  if sc.in_trust || sc.defer_base!=0 || call>=sm.ctx.exprs.len: return false
@@ -29,11 +28,7 @@ _guard_update(sc *SCtx,id,key uint) bool:
  ci=sm.einfo[e.a]
  if ci.rk!=RK_METHOD || ci.r2!=0 || sm.ctx.exprs[e.a].a!=id: return false
  fid=ci.r1
- if sc.sum.closes_slot(fid,0) || sc.sum.stores_to_global(fid,0): return false
- if sc.sum.scalar_receiver(fid): return true
- if !fstr.is_buf_push(sm,fid) || sc.sum.stores_into(fid,0,1): return false
- f=sm.fns[fid]
- f.ret==T_VOID && sm.fparams[f.par_s].ty==T_STR
+ !sc.sum.closes_slot(fid,0) && !sc.sum.stores_to_global(fid,0)
 
 inline_writer(sc *SCtx,id,key,via uint,store bool) uint:
  if store || _guard_update(sc,id,key): return safety_defer.guard_receiver(sc.sm,id)
@@ -363,20 +358,20 @@ _collect_wrapper(sc *SCtx,st *State,id uint,through,roots *Vec<uint>) uses alloc
   use ow=safety_borrow.expr_owners(sc,id,st)
   for v in ow.b: _push_tgt(st,through,v)
 
-_add_flat_other(sc *SCtx, st *State, vid, oidx uint) uses alloc:
+add_flat_other(sc *SCtx, st *State, vid, oidx uint, skip uint=NO) uses alloc:
  if vid>=st.flags.len: return
  bs=sc.c_obs[oidx]; bn=sc.c_obn[oidx]; as_=sc.c_oas[oidx]; an=sc.c_oan[oidx]
- for i..bn { o=sc.c_bp[bs+i]; if o!=vid: state_add_borrow(st,vid,o) }
+ for i..bn { o=sc.c_bp[bs+i]; if o!=vid && o!=skip: state_add_borrow(st,vid,o) }
  for i..an { o=sc.c_ap[as_+i]; if o!=vid: state_add_arena(st,vid,o) }
 
 retain_wrapper(sc *SCtx, st *State, target, oidx uint) uses alloc:
  if oidx>=sc.c_obn.len || (sc.c_obn[oidx]==0 && sc.c_oan[oidx]==0): return
  use through=vec.new<uint>(); use roots=vec.new<uint>()
  _collect_wrapper(sc,st,target,&through,&roots)
- for v in through: _add_flat_other(sc,st,v,oidx)
+ for v in through: add_flat_other(sc,st,v,oidx)
  bs=sc.c_obs[oidx]; bn=sc.c_obn[oidx]
  for r in roots:
-  _add_flat_other(sc,st,r,oidx)
+  add_flat_other(sc,st,r,oidx)
   for i..bn:
    o=sc.c_bp[bs+i]
    if o==r || safety_util.has_u(&through,o): continue
@@ -388,9 +383,6 @@ retain_recv(sc *SCtx, st *State, id, rv, rvid, av, oidx uint) uses alloc mem io:
  if is_wrapper_recv(sc.sm,rv): retain_wrapper(sc,st,rv,oidx)
  else: safety_index.retain_direct(sc,st,id,rv,rv,rvid,av,oidx)
 
-_ae_at(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 else: aes[i] != 0
-_unwrap(ctx *Ctx, id uint) uint { ex = &ctx.exprs[id]; if ex.kind == EK_ADDROF: ex.a else: id }
-
 taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>, om uint, st *State) uses alloc mem io:
  sm = sc.sm; f_pn = sm.fns[fid].par_n
  ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col; f_ps = sm.fns[fid].par_s
@@ -399,7 +391,7 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
   if pi >= f_pn: continue
   pty = sm.fparams[f_ps + pi].ty; pt = sm.tys[pty]; arg = ctx.cargs[ed + ai].val
   if (pt.kind in K_SLICE,K_PTR) && !pt.flag && safety_util.can_store_escape(sm,pty):
-   pl = if pt.kind == K_SLICE: safety_alias.store_base(ctx,arg) else: _unwrap(ctx,arg)
+   pl = if pt.kind == K_SLICE: safety_alias.store_base(ctx,arg) else: safety_util.unwrap_addr(ctx,arg)
    pvid = local_root_vid(sm, pl); wrap_pl = pvid == NO && is_wrapper_target(sm, sm.einfo[pl].ty)
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
     if rv_esc: safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
@@ -409,10 +401,19 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
     if j == ai: continue
     pj = safety_util.arg_to_param(sm, id, j)
     if sc.sum.stores_into(fid, pi + 1, pj + 1):
-     if _ae_at(am,aes,j) && !(safety_pointer.view_setter(sm,fid,pi,pj) && safety_cursor.view_store(sc,st,arg,ctx.cargs[ed+j].val)):
+     src=ctx.cargs[ed+j].val
+     if safety_util.arg_escapes(am,aes,j) && !(safety_pointer.view_setter(sm,fid,pi,pj) && safety_cursor.view_store(sc,st,arg,src)):
       safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
      if om+j<sc.c_obn.len:
-      safety_index.retain_direct(sc,st,id,arg,pl,pvid,ctx.cargs[ed+j].val,om+j)
+      // A descriptor copy drops just the address added by &local.
+      skip=NO
+      if sm.einfo[pl].rk!=RK_LOCAL && ctx.exprs[src].kind==EK_ADDROF && safety_pointer.view_setter(sm,fid,pi,pj,true):
+       base=sm.einfo[ctx.exprs[src].a]
+       if base.rk==RK_LOCAL:
+        skip=base.r1
+        for e in st.borrows:
+         if e.src==skip && e.own==skip { skip=NO; break }
+      safety_index.retain_direct(sc,st,id,arg,pl,pvid,src,om+j,skip)
       if wrap_pl: retain_wrapper(sc,st,pl,om+j)
   elif is_wrapper_target(sm, pty):
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
@@ -422,5 +423,5 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
     if j == ai: continue
     pj = safety_util.arg_to_param(sm, id, j)
     if sc.sum.stores_into(fid, pi + 1, pj + 1):
-     if _ae_at(am,aes,j): safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
+     if safety_util.arg_escapes(am,aes,j): safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
      retain_wrapper(sc,st,arg,om+j)

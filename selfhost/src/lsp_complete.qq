@@ -49,9 +49,12 @@ Cursor._decls(mi uint,recv str="",via uint=NO) uses alloc mem io:
  ctx=sm.ctx
  if mi>=ctx.mods.len: return
  m=ctx.mods[mi]
+ external=imports.outside(ctx,root,mi)
+ if external && recv.len>0 && m.pkg_item(ctx,recv): return
  for i..m.decl_n:
   d=ctx.decls[m.decl_s+i]
-  if !str.starts_with(d.name,prefix) || (mi!=root && pool.is_priv(d.name)): continue
+  if (mi!=root && pool.is_priv(d.name)) || (external && d.is_pkg): continue
+  if !str.starts_with(d.name,prefix): continue
   k=_kind(d.kind)
   if k==0: continue
   if d.kind==DK_FN:
@@ -177,6 +180,8 @@ Cursor._expr(id,depth uint) bool uses alloc mem:
  if id>=ctx.exprs.len || depth>256: return false
  if id==key: return true
  e=ctx.exprs[id]
+ // Generic call sites can point at a checked clone of the lexical body.
+ if exact&&e.s.len>0&&e.s.ptr==ctx.exprs[key].s.ptr&&e.kind==ctx.exprs[key].kind: return true
  d=depth+1
  k=e.kind
  if k==EK_IF: return _branch(e.a,d)
@@ -230,11 +235,11 @@ Cursor._locals(m Mod) bool uses alloc mem:
 
 // The checker selected a local or capture. Keep the first declaration on
 // the path out of the reference, ignoring assignments to existing bindings.
-local_start(sm *Sema,root,key uint) ?uint uses alloc mem:
+local_start(sm *Sema,root,key uint,name str="") ?uint uses alloc mem:
  m=sm.ctx.mods[root]
  sink=str.buf_new()
  c=Cursor{=sm root key exact=true binding=NO out=&sink seen=map.str_new()}
- c.probe=c.sm.ctx.exprs[key].s
+ c.probe=if name.len>0: name else: c.sm.ctx.exprs[key].s
  if !c._locals(m) || c.binding==NO: return none
  c.binding
 

@@ -1,13 +1,8 @@
-/// Zero-boilerplate compile-time reflection JSON (RFC 8259) and compact
-/// little-endian binary codec (`to_json`, `to_json_buf`, `from_json`,
-/// `from_json_into`, `from_json_partial`, `to_bin`, `to_bin_buf`, `from_bin`,
-/// `from_bin_into`, and structural `eq`).
-///
-/// Supports structs (incl. nested structs and owning `str.Buf` with full
-/// RFC 8259 escape/surrogate decoding), tuples, fixed arrays `E[N]`,
-/// optionals `?U`, `str` (zero-copy unescaped JSON slices; use
-/// `str.Buf` when JSON escapes may appear), `bool`, all signed/unsigned
-/// integer widths (`i8`..`int`, `byte`..`uint`), and `f32`/`f64`.
+/// Reflected JSON (RFC 8259), compact little-endian binary and structural equality.
+/// Both formats support nested structs, tuples, fixed arrays, optionals, booleans, all integer widths and `f32`/`f64`.
+/// `str` borrows the input and requires unescaped JSON. `str.Buf` owns decoded UTF-8, including escaped surrogate pairs.
+/// JSON uses case-sensitive variant names for plain enums without a destructor. Unknown names fail `badtype`.
+/// Enums with payloads or destructors and all binary enums are unsupported.
 /// Encoding and equality borrow optional payloads. A decoded payload replaces the old one only after it parses.
 /// Zero `trust`, zero `uses mem`.
 
@@ -222,6 +217,9 @@ to_json<T>(v const *T, out *str.Buf) uses alloc:
  elif T.kind == "opt":
   if x = *v: to_json(&x, out) else: out.push("null")
  elif T.kind == "str": json.push_str(out, *v)
+ elif T.is_plain_enum && !T.has_close:
+  for tag in T.variants { if *v == tag.value { json.push_str(out, tag.name); return } }
+  out.push("null")
  elif T.kind == "bool": out.push_bool(*v)
  elif T.kind == "int": out.push_i64(*v as int)
  elif T.kind == "uint": out.push_u64(*v as uint)
@@ -248,16 +246,15 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
   seen_big = if strict && T.field_count > 64: str.repeat("\0", T.field_count) else: str.buf_new()
   if (_peek(src, c) else badjson) == '}': c.pos++
   else:
+   kbuf = str.buf_new()
    while true:
-    if (_peek(src, c) else badjson) != '"': fail badjson
-    p0 = c.pos; if p0 >= src.len: fail badjson
-    pr = json.parser(src[p0..]); kbuf = str.buf_new(); key = ""
-    if _ = pr.parse_raw_str():
-     kn = pr.pos; if kn < 2 || kn > src.len - p0: fail badjson
-     c.pos = p0 + kn; key = src[p0 + 1..p0 + kn - 1]
-    else:
-     if !pr.parse_str(&kbuf) || pr.pos > src.len - p0: fail badjson
-     c.pos = p0 + pr.pos; key = kbuf.as_str()
+    pr = json.parser(src[c.pos..])
+    key = pr.parse_raw_str() else {
+     kbuf.clear()
+     if !pr.parse_str(&kbuf): fail badjson
+     kbuf.as_str()
+    }
+    c.pos += pr.pos
     if (_peek(src, c) else badjson) != ':': fail badjson
     c.pos++
     matched = false
@@ -300,6 +297,11 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
   c.pos++; c.depth--
  elif T.kind == "opt": _from_json_opt(src, c, dst, strict)?
  elif T.kind == "str": *dst = _parse_raw_str(src, c)?
+ elif T.is_plain_enum && !T.has_close:
+  escaped = str.buf_new()
+  label = _parse_raw_str(src, c) !_ { _parse_buf_str(src, c, &escaped)?; escaped.as_str() }
+  for tag in T.variants { if label == tag.name { *dst = tag.value; return } }
+  fail badtype
  elif T.kind == "bool": *dst = _parse_bool(src, c)?
  elif T.kind == "int":
   iv = _parse_i64(src, c)?
@@ -424,10 +426,9 @@ test "serde json and binary roundtrip, nested structs, widths, adversarial":
  rec = _TRec{b=255 h=65535 w=4294967295 u=0xffff_ffff_ffff_ffff s8=-128 s16=-32768 s32=-2147483648 s64=(0x8000_0000_0000_0000 as int) f4=-0.125 as f32 f8=3.141592653589793 ok=true tag="v1" pair=(-42, true) arr=[1, 2, 3] opt=77 sub=_TSub{host="api.local" =note port=8443 flag=false}}
  jb = to_json_buf(&rec)
  assert(json.validate(jb.as_str()))
- dec = from_json<_TRec>(jb.as_str())?
- assert(eq(&rec, &dec) && dec.sub.note.as_str() == "hi \"qq\"\nπ😀")
- // Escaped keys, reordered keys, unknown nested fields skipped, partial patch preserving defaults.
  patched = from_json<_TRec>(jb.as_str())?
+ assert(eq(&rec, &patched) && patched.sub.note.as_str() == "hi \"qq\"\nπ😀")
+ // Escaped keys, reordered keys, unknown nested fields skipped, partial patch preserving defaults.
  from_json_into("{\"extra\":{\"x\":[1,true,null]},\"sub\":{\"\\u0070ort\":9000,\"note\":\"line1\\n\\uD83D\\uDE00\"},\"opt\":null}", &patched)?
  assert(patched.sub.port == 9000 && patched.sub.host == "api.local" && patched.sub.note.as_str() == "line1\n😀" && patched.opt == none && patched.s8 == -128 && !eq(&rec, &patched))
  // Binary roundtrip including extreme signed/unsigned widths, subnormal f32, negative zero f64.

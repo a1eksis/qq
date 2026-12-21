@@ -215,16 +215,17 @@ impl Checker<'_> {
         }
     }
 
-    fn add_owners_other(st: &mut State, v: VarId, own: &OwnerPair) {
-        let has_b = own.0.iter().any(|&o| o != v);
+    pub(super) fn add_owners_other(st: &mut State, v: VarId, own: &OwnerPair, skip: Option<VarId>) {
+        let keep = |o| o != v && Some(o) != skip;
+        let has_b = own.0.iter().any(|&o| keep(o));
         let has_a = own.1.iter().any(|&o| o != v);
         if !has_b && !has_a { return; }
         st.independent.remove(&v);
         if has_b {
-            if !st.inherited.is_empty() { for &o in &own.0 { if o != v { st.inherited.remove(&(v, o)); } } }
-            if !st.fields.is_empty() { for &o in &own.0 { if o != v { st.fields.remove(&(v, o)); } } }
+            if !st.inherited.is_empty() { for &o in &own.0 { if keep(o) { st.inherited.remove(&(v, o)); } } }
+            if !st.fields.is_empty() { for &o in &own.0 { if keep(o) { st.fields.remove(&(v, o)); } } }
             let entry = st.borrows.entry(v).or_default();
-            for &o in &own.0 { if o != v { entry.insert(o); } }
+            for &o in &own.0 { if keep(o) { entry.insert(o); } }
         }
         if has_a {
             let entry = st.arena_borrows.entry(v).or_default();
@@ -236,9 +237,9 @@ impl Checker<'_> {
         if own.0.is_empty() && own.1.is_empty() { return; }
         let (mut through, mut roots) = (Vec::new(), Vec::new());
         self.collect_wrapper_targets(arena, target, sum, sc, st, &mut through, &mut roots);
-        for &v in &through { Self::add_owners_other(st, v, own); }
+        for &v in &through { Self::add_owners_other(st, v, own, None); }
         for &r in &roots {
-            Self::add_owners_other(st, r, own);
+            Self::add_owners_other(st, r, own, None);
             for &o in &own.0 {
                 if o != r && !through.contains(&o) { st.inherited.insert((r, o)); }
             }
@@ -256,21 +257,30 @@ impl Checker<'_> {
                 let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
                 let pl = if matches!(self.types.get(pt), Ty::Slice { .. }) { Self::store_base(arena, pl) } else { pl };
                 let pvid = self.local_root_vid(arena, pl, sc);
-                let through = self.store_pointees(arena, a.value, pvid, st);
+                let through = self.store_pointees(arena, a.value, pvid, sum, st);
                 let wrap_pl = pvid.is_none() && self.is_wrapper_target(self.expr_ty[pl.0 as usize]);
                 if let Some((rv, rv_esc)) = recv && sum.stores_into(func, pi + 1, 0) {
                     if rv_esc { self.taint_escape_arg(arena, pl, span, sum, sc, st); }
-                    self.retain_through(arena, id, (pl, pvid, &through), rv, &arg_owns[args.len()], sum, sc, st);
+                    self.retain_through(arena, id, (pl, pvid, &through), (rv, &arg_owns[args.len()], None), sum, sc, st);
                     if wrap_pl { self.retain_wrapper(arena, pl, &arg_owns[args.len()], sum, sc, st); }
                 }
                 for (j, &e) in arg_escs.iter().enumerate() {
                     let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);
                     if j != ai && sum.stores_into(func, pi + 1, pj + 1) {
-                        if e && !(self.view_setter(arena, func, pi, pj)
+                        if e && !(self.view_setter(arena, func, pi, pj, false)
                             && self.view_store(arena, sum, st, sc, a.value, args[j].value)) {
                             self.taint_escape_arg(arena, pl, span, sum, sc, st);
                         }
-                        self.retain_through(arena, id, (pl, pvid, &through), args[j].value, &arg_owns[j], sum, sc, st);
+                        // A descriptor copy drops just the address added by &local.
+                        let src = args[j].value;
+                        let skip = if !through.is_empty() && !self.is_local_expr(pl)
+                            && let Expr::AddrOf(base) = arena.get_expr(src).0
+                            && let Some(ExprRes::Local(name)) = self.expr_res.get(base)
+                            && self.view_setter(arena, func, pi, pj, true)
+                        {
+                            sc.lookup(name).filter(|v| st.borrows.get(v).is_none_or(|os| !os.contains(v)))
+                        } else { None };
+                        self.retain_through(arena, id, (pl, pvid, &through), (src, &arg_owns[j], skip), sum, sc, st);
                         if wrap_pl { self.retain_wrapper(arena, pl, &arg_owns[j], sum, sc, st); }
                     }
                 }

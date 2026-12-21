@@ -1,0 +1,59 @@
+/// Scheduling for sync.par_for. The caller helps drain work so nested jobs make progress.
+import std/sync: Job,PoolState,ParState,atomic
+
+_drain_par(s *ParState) uses sync:
+ n=s.n;ch=s.chunk;nc=s.nchunks;ctx=s.ctx;f=s.f
+ while s.next.load()<nc:
+  ci=s.next.inc()
+  if ci>=nc: break
+  lo=ci*ch;rem=n-lo;hi=lo+(if ch<rem: ch else: rem)
+  f(lo,hi,ctx)
+
+_run_par(raw uint) uses mem sync:
+ p=raw as *PoolState
+ p.pmu.lock()
+ cur=p.par_head
+ while cur!=0&&(cur as *ParState).rem_claims==0: cur=(cur as *ParState).link
+ if cur!=0 {st=cur as *ParState;st.rem_claims--;_=st.helpers.inc()}
+ p.pmu.unlock()
+ if cur==0: return
+ st=cur as *ParState
+ _drain_par(st)
+ if st.helpers.sub(1)==1: p.wake_waiters()
+
+pkg run(p *PoolState,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
+ nw=p.nworkers
+ if nw==0: nw=1
+ if nw>4096: nw=4096
+ if nw>n: nw=n
+ if nw==1 {f(0,n,ctx);return}
+ chunk=n/(nw*16)
+ if chunk<4096: chunk=(n-1)/nw+1
+ if chunk==0: chunk=1
+ nchunks=(n-1)/chunk+1;sub=nw-1
+ st=ParState{next=atomic(0) helpers=atomic(0) =n =chunk =nchunks =ctx rem_claims=sub =f}
+ arg=(&st) as uint
+ if !p.begin_submit() {f(0,n,ctx);return}
+ p.pmu.lock();st.link=p.par_head;p.par_head=arg;p.pmu.unlock()
+ _=p.pending.add(sub)
+ pu=p as uint;pushed=0
+ while pushed<sub:
+  if p.jobs.try_send(Job{f=_run_par arg=pu}): pushed++
+  else: break
+ if sub>pushed&&p.pending.sub(sub-pushed)==sub-pushed: p.wake_waiters()
+ _drain_par(&st)
+ p.pmu.lock()
+ if p.par_head==arg: p.par_head=st.link
+ else:
+  cur=p.par_head
+  while cur!=0&&(cur as *ParState).link!=arg: cur=(cur as *ParState).link
+  if cur!=0: (cur as *ParState).link=st.link
+ p.pmu.unlock()
+ if st.helpers.load()>0:
+  for _..2048: if st.helpers.load()==0: break
+ if st.helpers.load()>0:
+  p.pmu.lock();_=p.waiters.inc()
+  while st.helpers.load()>0: p.pcv.wait(&p.pmu)
+  _=p.waiters.dec();if p.closing_f.load()!=0: p.pcv.broadcast()
+  p.pmu.unlock()
+ p.end_submit()

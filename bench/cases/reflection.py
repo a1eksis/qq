@@ -7,6 +7,7 @@ const EMPTY str=""
 const CRLF="\r\n"
 const _HIDDEN="private"
 '''),)
+_OPS = (("ops.qq", "enum Task<T>: End, Run(T)\n"),)
 
 
 def _run(name, code, **kwargs):
@@ -195,6 +196,89 @@ main() uses mem:
  probe(true)
  probe(false)
  assert(trace==1212&&count==4)
+"""),
+    _run("variants", _TRACE + """import ops
+struct Table: variants uint[2]
+enum Op: Nop, Show(str), Replace(old str,new str), Stop
+inspect<T>(limit uint) uses mem:
+ for i,v in T.variants if v.index<limit:
+  defer record(i+1)
+  if v.field_count==0: continue
+  if v.name=="Replace": break
+  record(v.field_count+4)
+main() uses mem:
+ inspect<Op>(4)
+ assert(trace==1523 && count==4)
+ n=0
+ for v in ops.Task<uint>.variants:
+  match v.name:
+   "End": assert(v.field_count==0)
+   "Run": assert(v.field_count==1)
+   _: assert(false)
+  n++
+  op=Table{[4,5]}
+  for v in op.variants: n+=v
+ assert(n==20)
+""", extra_files=_OPS),
+    _run("variant_properties", """enum Key: kind, name, size, align, field_count, variant_count, has_close, is_int, is_float, is_signed, is_pointer, is_plain_enum
+struct Storage<T>: buf byte[T.size], align_buf byte[T.align]
+struct Pair: value Key, other bool
+describe<T>() str: T.kind
+count<T>() uint: T.variant_count
+check<T>() bool: T.is_plain_enum
+test_fields<T>() uint:
+ total=0
+ for f in T.fields:
+  if f.type.is_plain_enum:
+   assert(f.type.name=="Key" && f.type.kind=="enum")
+   assert(f.type.size>0 && f.type.align>0 && !f.type.has_close)
+   assert(f.type.field_count==0 && !f.type.is_int && !f.type.is_pointer)
+   assert(!f.type.is_signed && !f.type.is_float && f.type.variant_count==12)
+   for v in f.type.variants:
+    assert((v.value as uint)==v.index)
+    total++
+ total
+main():
+ assert(describe<Key>()=="enum")
+ assert(count<Key>()==12 && check<Key>() && !check<uint>())
+ assert(test_fields<Pair>()==12)
+ assert(Key.kind!=Key.is_plain_enum && Key.size!=Key.name)
+ store=Storage<Key>{}
+ assert(store.buf.len==sizeof(Key) && store.align_buf.len==alignof(Key))
+"""),
+    _run("variant_values", """import ops
+enum Key: name, kind, size, value, index, variants, fields
+parse<T>(s str) ?T:
+ for v in T.variants if v.field_count==0:
+  if s==v.name: return v.value
+ none
+main():
+ assert(Key.is_plain_enum && !ops.Task<uint>.is_plain_enum)
+ assert((parse<Key>("kind") ?? Key.name)==Key.kind)
+ hits=0
+ for v in Key.variants:
+  if k=parse<Key>(v.name):
+   assert(k==v.value && (k as uint)==v.index)
+   hits++
+ assert(hits==7 && parse<Key>("missing")==none)
+ task=parse<ops.Task<uint>>("End") ?? ops.Task<uint>.Run(4)
+ match task:
+  .End: assert(true)
+  _: assert(false)
+ assert(parse<ops.Task<uint>>("Run")==none)
+""", extra_files=_OPS),
+    _check("variant_payload", "err:E116", """enum Event: Ping, Set(uint)
+probe():
+ for v in Event.variants: _=v.value
+"""),
+    _check("variant_no_offset", "err:E109", """enum Tag: a b
+probe():
+ for v in Tag.variants: _=v.offset
+"""),
+    _check("variant_no_get", "err:E109", """enum Tag: a b
+struct Row: a,b uint
+probe(p *Row):
+ for v in Tag.variants: _=v.get(p)
 """),
     _run("loop_exits", _TRACE + """struct R: a,b,c uint
 get(i uint) ?uint:

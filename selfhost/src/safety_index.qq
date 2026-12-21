@@ -22,15 +22,18 @@ reserve_index(sc *SCtx,st *State,id,base uint) uses alloc:
 // A completed element store selects its container. Keep enclosing indices pinned.
 reserved_slot(sc *SCtx,st *State,id,via,key,fi,ln,col uint) (uint,uint) uses alloc mem io:
  iter=sc.idx_own.len==sc.idx_base; store=key==(id|(1<<30))
+ target=id
  if sc.iter_own.len>0 && store:
   ex=&sc.sm.ctx.exprs[id]
   if ex.kind==EK_DEREF: via=sc.sm.einfo[ex.a].ty
   elif ex.kind==EK_INDEX:
    base=ex.a
    if st.pointers.len>0: check_iter_alias(sc,st,base,key,fi,ln,col)
-   if iter: id=base
- _,field=index_slot(sc,st,id,iter)
- if iter && !store && field==0: field=safety_loop.forwarded(sc.sm,id,key)
+   if iter: target=base
+ _,field=index_slot(sc,st,target,iter)
+ if iter && field==0:
+  if store: field=safety_cursor.scalar_write_slot(sc.sm,id)
+  else: field=safety_loop.forwarded(sc,id,key)
  (field,via)
 
 index_conflict(sc *SCtx,v,field uint) bool:
@@ -187,17 +190,25 @@ retain_store(sc *SCtx,st *State,id,place,root,arg,idx uint,through *Vec<uint>) u
  for k..through.len: safety_expr.add_flat_own(sc,st,through[k],idx)
  safety_pointer.retain_arg(sc,st,id,place,root,arg,idx)
 
-// Only whole records addressed by a named pointer are possible destinations.
-// A pointer field can carry unrelated borrows from its enclosing record.
-retain_direct(sc *SCtx,st *State,id,actual,place,root,arg,idx uint) uses alloc mem io:
- sm=sc.sm; use through=vec.new<uint>()
+// A join can select multiple records. A field selects only the addresses
+// stored at its own offset, never the other borrows of its container.
+retain_direct(sc *SCtx,st *State,id,actual,place,root,arg,idx uint,skip uint=NO) uses alloc mem io:
+ sm=sc.sm; slot=NO
+ use through=vec.new<uint>()
  if root!=NO && st.pointers.len>0 && (sc.c_obn[idx]>0 || sc.c_oan[idx]>0):
   ptr=safety_util.peel_casts(sm.ctx,actual); ei=sm.einfo[ptr]
   if ei.rk==RK_LOCAL && ei.ty!=NO && sm.is_ptr(ei.ty) && !sm.is_const_ptr(ei.ty):
-   for i..st.pointers.len:
-    p=st.pointers[i]
-    if p.src==root && p.own!=root && p.field==safety_pointer.PTR_ADDRESS && p.via.pid==0: through.push(p.own)
- retain_store(sc,st,id,place,root,arg,idx,&through)
+   slot=safety_pointer.PTR_ADDRESS
+  elif ei.rk==RK_FIELD && safety_pointer.view_record_ptr(sc,ptr):
+   path=safety_pointer.pointer_path(sm,ptr); base=sm.einfo[path.base]
+   if base.rk==RK_LOCAL && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT: slot=path.off
+  if slot!=NO:
+   for p in st.pointers:
+    if p.src==root && p.own!=root && p.field==slot && p.via.pid==0: through.push(p.own)
+ if through.len>0 && slot<safety_pointer.PTR_ADDRESS:
+  for v in through: safety_pointee.add_flat_other(sc,st,v,idx,skip)
+  safety_pointer.retain_arg(sc,st,id,place,root,arg,idx)
+ else: retain_store(sc,st,id,place,root,arg,idx,&through)
  if through.len==0: return
  for i..sc.c_obn[idx]:
   owner=sc.c_bp[sc.c_obs[idx]+i]
@@ -235,7 +246,7 @@ indirect_stores(sc *SCtx,st *State,id,idx,recv,om uint) uses alloc mem io:
     continue
   target=if i==n: recv else: ctx.cargs[call.d+i].val
   base=safety_alias.store_base(ctx,safety_util.peel_casts(ctx,target))
-  place=if ctx.exprs[base].kind==EK_ADDROF: ctx.exprs[base].a else: base
+  place=safety_util.unwrap_addr(ctx,base)
   root=local_root_vid(sm,place)
   use through=vec.new<uint>()
   store_targets(sc,st,base,root,om+i,&through)

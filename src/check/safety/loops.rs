@@ -1,10 +1,12 @@
 use super::*;
 
 impl Checker<'_> {
-    // A forwarding helper may issue several calls, all through the same
-    // parameter and buffer field. Only narrow an active loop reservation.
-    pub(in super::super) fn iter_forward(&self, a: &Arena, mut id: Option<ExprId>, key: u32) -> Option<usize> {
-        if id.is_some_and(|p| !self.is_local_expr(p)) { return None; }
+    // Keep the caller's owner as we follow the helper's parameter through wrappers.
+    pub(in super::super) fn iter_forward(&self, a: &Arena, sc: &SCtx, mut id: Option<ExprId>, key: u32) -> Option<usize> {
+        let owner = if let Some(p) = id {
+            let ExprRes::Local(n) = self.expr_res.get(&p)? else { return None };
+            sc.lookup(n)?
+        } else { sc.self_vid? };
         let mut call = ExprId(key ^ (1 << 30));
         let mut fid = match *self.expr_res.get(&call)? {
             ExprRes::MethodCall { func, recv } if Some(recv) == id => func,
@@ -56,7 +58,9 @@ impl Checker<'_> {
                     let ExprRes::FieldAccess(_, s) = *self.expr_res.get(&field)? else { return None };
                     s
                 };
-                if slot.replace(next).is_some_and(|prev| prev != next) { return None; }
+                // Check each distinct run here. The caller checks the final field.
+                if let Some(prev) = slot.replace(next)
+                    && prev != next && sc.iter_conflict(owner, Some(prev), None) { return None; }
             }
             return slot;
         }
@@ -187,6 +191,12 @@ impl Checker<'_> {
 }
 
 impl SCtx {
+    pub(in super::super) fn iter_conflict(&self, owner: VarId, index: Option<usize>, via: Option<TyId>) -> bool {
+        self.iter_owners.iter().any(|&((v, slot), copy)|
+            v == owner && slot.zip(index).is_none_or(|(a, b)| a == b) && (via.is_none() || via != copy)
+        )
+    }
+
     fn saturate_state(&self, st: &mut State) {
         st.independent.clear();
         st.inherited.clear();

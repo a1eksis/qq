@@ -10,8 +10,9 @@ Read the [qq cheatsheet](../../ai.txt) for syntax, ownership and a tested exampl
 ## Make a change
 
 - Start from the project’s `qq.toml` or the requested source file. Use the self-hosted `qq` for queries. With only the Rust bootstrap compiler, use `qqc check --json FILE` and `qqc test -t interp FILE`.
-- Ask `qq x NAME -b 512 FILE` for a definition and callers before reading a large module. `qq find "parse decimal without allocation"` searches the standard library. Inspect `qq ownership NAME --json FILE` before changing what a function borrows, writes or returns.
-- Put a small `test "name":` beside the changed behavior. Assert the result and cover the failure path. Use `qq impact NAME --tests FILE` and `qq t --affected NAME FILE` for a quick iteration. Run each affected test root before finishing.
+- `qq x NAME -b 512 FILE` caps the definition, callees and references at 512 bytes. Replace `-b 512` with `--all` to expand `...`. Search std by prefix with `qq find "parse decimal without allocation"`.
+- Check borrows, writes and costs with `qq ownership NAME --full --json FILE`. For generics, quote an exact `name` from `qq cost --fn NAME --json FILE`.
+- Extend the nearest test. Add a separate case only when it catches a different failure. Use `qq impact NAME --tests FILE` and `qq t --affected NAME FILE` for a quick iteration. Run each affected test root before finishing.
 
 ## Check the result
 

@@ -194,6 +194,43 @@ main() uses div:
  assert((high(x) ?? 0)==128 && mid(x as word)==18 && rem(x)==255)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    _check("range_offset_unproven", """f(n uint) uses div:
+ for x..n: dx int=x-320
+ for x in n..3: dx int=x
+ for x..=0xffff_ffff_ffff_ffff: dx int=x-1
+ for x..640:
+  if x==0 { x uint=n; dx int=x-320 }
+  dy int=x-n
+  dz int=(x-320)/2
+  a int=n-x
+  b ?int=x-n
+""", "err:E116", min_count=8),
+    Case("range_signed_offsets", "arith", "run", "pass", """W=640
+MAX=0x7fff_ffff_ffff_ffff
+struct Point: x,y int
+take(x int) int:x
+main():
+ for x..W:
+  dx int=x-320
+  assert(dx==(x as int)-320 && take(x-320)==dx)
+  p=Point{x-320,x}
+  assert(p.x+320==p.y)
+ b byte=2; w word=3
+ for x..5:
+  a ?int=x-b
+  v ?int=w-x
+  y ?int=x
+  assert((a ?? 99)==(x as int)-2 && (v ?? 99)==3-(x as int) && (y ?? 99)==(x as int))
+ for row..4:
+  for col..=row:
+   d int[2]=[col-row,row-col]
+   assert(d[0]==(col as int)-(row as int) && d[1]== -d[0])
+ for x in MAX..=MAX: assert(take(x)==MAX)
+ for x..1:
+  d int=x-MAX
+  u=x-1
+  assert(d== -MAX && u==0xffff_ffff_ffff_ffff && u>>1==MAX)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "generic_literal_context", "arith", "run", "pass",
         """const K=7

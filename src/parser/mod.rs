@@ -3,12 +3,14 @@ mod catch;
 mod decl;
 mod expr;
 mod fstr;
+mod module;
+pub use module::parse_module;
 mod stmt;
 
-use crate::ast::{Arena, ArrayLen, Expr, ExprId, Module, Stmt, StmtId, TypeExpr};
+use crate::ast::{Arena, ArrayLen, Expr, ExprId, Stmt, StmtId, TypeExpr};
 use crate::lexer::token::EOF_TOKEN;
 use crate::lexer::{TokKind, Token};
-use crate::span::{DiagBag, FileId, Span};
+use crate::span::{DiagBag, Span};
 use crate::types::is_scalar_type_name;
 
 pub(super) const MAX_NEST: u32 = 512;
@@ -64,38 +66,6 @@ pub struct Parser<'a> {
     pub(super) depth: u32,
     pub arena: &'a mut Arena,
     pub diags: &'a mut DiagBag,
-}
-pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Arena, diags: &mut DiagBag) -> Module {
-    let first_diag = diags.items.len();
-    let init = tokens.first().map_or(0, |t| t.span.start as usize);
-    let mut p = Parser {
-        format_tail: None, tokens, pos: 0, prev_span: Span::new(file, init, init),
-        no_inline_catch: false, in_inline_arm: false, stop_at_as: false, in_call_arg: false, in_brace: false,
-        pending_gt: false, type_arg_depth: 0, depth: 0, brace_depth: 0, arena, diags,
-    };
-    let (mut imports, mut decls) = (Vec::new(), Vec::new());
-    p.skip_nl();
-    while !p.at(&TokKind::Eof) {
-        let before = p.pos;
-        let doc = p.collect_docs();
-        if p.at(&TokKind::Eof) { break; }
-        if p.at(&TokKind::Import) {
-            imports.push(p.parse_import());
-        } else if let Some(d) = p.parse_decl(doc) {
-            decls.push(d);
-        }
-        p.skip_nl();
-        if p.pos == before && !p.at(&TokKind::Eof) {
-            p.bump();
-            p.recover_line();
-        }
-    }
-    if let Some(i) = p.diags.items[first_diag..].iter().position(|d| d.code == "E020") {
-        // The nesting guard consumed the rest of the module. Ignore missing delimiters on unwind.
-        p.diags.items.truncate(first_diag + i + 1);
-        decls.clear();
-    }
-    Module { name, file, is_std: false, imports, decls }
 }
 
 pub(crate) fn is_upper_ident(s: &str) -> bool {
@@ -221,14 +191,19 @@ impl Parser<'_> {
 
     pub(super) fn at_stmt_end(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof) }
 
-    pub(super) fn trust_has_expr_cont(&self) -> bool {
-        let arena = matches!(&self.peek(1).kind, TokKind::Ident(s) if s == "arena");
-        let (mut i, mut depth) = (if arena { 3 } else { 2 }, 1u32);
-        if self.peek(i - 1).kind != TokKind::LBrace { return false; }
+    pub(super) fn after_brace(&self, open: usize) -> Option<usize> {
+        let (mut i, mut depth) = (open + 1, 1u32);
+        if self.peek(open).kind != TokKind::LBrace { return None; }
         while depth > 0 {
-            match self.peek(i).kind { TokKind::Eof => return false, TokKind::LBrace => depth += 1, TokKind::RBrace => depth -= 1, _ => {} }
+            match self.peek(i).kind { TokKind::Eof => return None, TokKind::LBrace => depth += 1, TokKind::RBrace => depth -= 1, _ => {} }
             i += 1;
         }
+        Some(i)
+    }
+
+    pub(super) fn trust_has_expr_cont(&self) -> bool {
+        let arena = matches!(&self.peek(1).kind, TokKind::Ident(s) if s == "arena");
+        let Some(i) = self.after_brace(if arena { 2 } else { 1 }) else { return false };
         if arena { return self.peek(i).kind == TokKind::Catch || self.at_inline_catch(i) && self.peek(i + 2).kind != TokKind::LBrace; }
         match self.peek(i).kind {
             TokKind::Else => self.peek(i + 1).kind != TokKind::Colon && !(self.in_inline_if() && self.peek(i + 1).kind == TokKind::LBrace),

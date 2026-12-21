@@ -1,0 +1,71 @@
+/// Field identity and invalidation for borrows into record vectors on parameters.
+import ast.*; import tys.*; import safety_state.*
+
+// Parameter masks use signature order. The receiver has a local ID after all ordinary locals.
+pkg param_bit(sc *SCtx,v uint) uint:
+ if v>=sc.is_param.len || sc.is_param[v]==0: return 0
+ slot=if v==sc.self_vid: 0 elif sc.self_vid==NO: v else: v+1
+ if slot<64: 1<<slot else: 0
+
+// A parameter row survives scalar sibling writes. Its low bits identify a
+// direct inline Vec field (one-based), or zero for indirect and joined views.
+const _PARAM_VEC = 1 << 63
+pkg param_vec(f uint) bool: f>=_PARAM_VEC && f!=NO
+pkg join_slot(a,b uint) uint:
+ if a==b: return a
+ // A merged view can survive scalar writes even if its exact field differs.
+ if 0<a<_PARAM_VEC && 0<b<_PARAM_VEC: return safety_cursor.VIEW
+ if param_vec(a)&&param_vec(b): _PARAM_VEC else: 0
+_disjoint(write,view uint) bool:
+ // A scalar write cannot relocate inline numeric storage or a projected byte view.
+ if write==safety_cursor.ADVANCE: return view<_PARAM_VEC
+ view!=safety_cursor.VIEW && write!=view && (write<_PARAM_VEC || (view>_PARAM_VEC && view!=NO))
+
+pkg survives(sc *SCtx,st *State,field uint,e BEdge) bool:
+ if !_disjoint(field,e.field): return false
+ if param_vec(e.field): st.param_views|=param_bit(sc,e.own)
+ true
+
+pkg borrow(sc *SCtx, st *State, id uint) (uint,uint):
+ sm=sc.sm; ex=sm.ctx.exprs[id]
+ if ex.kind!=EK_INDEX: return (NO,0)
+ cur=ex.a; ty=sm.einfo[cur].ty
+ if ty==NO || sm.tys[ty].kind!=K_STRUCT: return (NO,0)
+ elem=sm.vec_buf_elem(ty); if !safety_field.flat_record(sm,elem): return (NO,0)
+ if safety_cursor.self_field(sm,cur):
+  return (safety_field.direct_param(sc,st,sc.self_vid),_PARAM_VEC|(sm.einfo[cur].r2+1))
+ field=0
+ while sm.ctx.exprs[cur].kind==EK_FIELD:
+  if sm.einfo[cur].rk!=RK_FIELD: return (NO,0)
+  field=if cur==ex.a: sm.einfo[cur].r2+1 else: 0
+  cur=sm.ctx.exprs[cur].a
+ (safety_field.param_root(sc,st,cur),_PARAM_VEC|field)
+
+pkg write_slot(sc *SCtx,st *State,id,key uint) (uint,uint):
+ sm=sc.sm
+ if st.param_roots!=0 && key==(id|(1<<30)) && sm.ctx.exprs[id].kind==EK_INDEX:
+  root,f=borrow(sc,st,id)
+  if root!=NO && f!=_PARAM_VEC && (st.param_views & ~param_bit(sc,root))==0 && !sc.sum.is_owning_expr(sm,id):
+   // A different pointer parameter might alias this one.
+   sibling=false
+   for e in st.borrows:
+    if !param_vec(e.field): continue
+    if e.own!=root: return (NO,0)
+    if _disjoint(f,e.field): sibling=true
+   if sibling: return (root,f)
+ safety_field.slot(sc,st,id)
+
+// After a scalar write, casts and joins may have lost projection metadata.
+// Every outstanding view of a protected root must see an indirect mutation.
+pkg invalidate(sc *SCtx,st *State, vid, fi, ln, col uint) uses alloc:
+ if st.param_roots==0: return
+ active=st.param_views
+ for i..st.borrows.len:
+  e=st.borrows[i]
+  if !param_vec(e.field): continue
+  st.borrows[i].field=0
+ if vid<st.flags.len && ((st.flags[vid]&FL_PAL)!=0 || safety_field.retained_param(st,vid)): active|=st.param_roots
+ if active==0: return
+ for i..st.borrows.len:
+  e=st.borrows[i]
+  if e.src!=vid && (active&param_bit(sc,e.own))!=0: _=state_set_inv(st,e.src,invalidated(if vid==NO: e.own else: vid,fi,ln,col),true)

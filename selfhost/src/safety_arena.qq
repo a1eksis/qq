@@ -282,8 +282,6 @@ check_const_method_call(sc *SCtx, id, recv, fid, fi, ln, col uint, is_close bool
  if sc.in_trust || sc.fn_has_mem || !safety_index.const_rooted(sc,recv): return
  if is_close||_receiver_effect(sc,fid,false): _const_error(sc,id,fi,ln,col,sc.sm.fns[fid].name)
 
-_ae_bit(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 else: aes[i] != 0
-
 struct ICallMeta: id, a, b, c, am, key, fi, ln, col uint, any_esc, resc bool
 
 safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) bool uses alloc mem io:
@@ -302,8 +300,8 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
  else { invalidate_target(sc, st, rv, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, rv, fi, ln, col) }
  if any_esc: safety_borrow.taint_escape_target(sc, st, rv, fi, ln, col)
  for ai..eival:
-  pi = arg_to_param(sm, id, ai); av0 = ctx.cargs[ed + ai].val; ax = &ctx.exprs[av0]
-  av = if ax.kind == EK_ADDROF: ax.a else: av0
+  pi = arg_to_param(sm, id, ai); av0 = ctx.cargs[ed + ai].val
+  av = unwrap_addr(ctx, av0)
   aty = sm.einfo[av0].ty
   if aty != NO && sm.tys[aty].kind != K_CLOSURE && !sc.sum.is_owning_ty(sm, aty) && (pi >= 63 || (cm & (1 << (pi + 1))) != 0) && contains_mut_ptr0(sm, aty):
    safety.close_target(sc, id, av0, fi, ln, col, st, "close")
@@ -311,7 +309,7 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
    invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av, fi, ln, col)
   if (any_esc || ((resc || r_esc) && sc.sum.indirect.contains(idx, pi + 1, 0))) && aty != NO && safety_index.can_receive_escape(sm, aty):
    safety_index.taint_escape_arg(sc, st, av0, fi, ln, col)
-  if _ae_bit(am, aes, ai) && (pi >= 63 || (gm & (1 << (pi + 1))) != 0):
+  if arg_escapes(am, aes, ai) && (pi >= 63 || (gm & (1 << (pi + 1))) != 0):
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into interface method storing it in a global")
  safety_index.indirect_stores(sc, st, id, idx, rv, om)
  any_esc || resc || r_esc
@@ -327,16 +325,17 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
   if st.arena.len > 0: for i..c_own.a.len { invalidate_arena_owner(st, c_own.a[i], fi, ln, col, cvid) }
  gm = sc.sum.fnptr_glob.get(ct) ?? top
  for ai..eival:
-  av0 = ctx.cargs[ed + ai].val; aty = sm.einfo[av0].ty; ax = &ctx.exprs[av0]
-  av = if ax.kind == EK_ADDROF: ax.a else: av0
+  av0 = ctx.cargs[ed + ai].val; aty = sm.einfo[av0].ty
+  av = unwrap_addr(ctx, av0)
   if aty != NO && !sc.sum.is_owning_ty(sm, aty) && ty_has_mut_owning_ptr0(sm, sc.sum, aty):
    safety.close_target(sc, id, av0, fi, ln, col, st, "close")
   elif aty != NO && contains_mut_ptr0(sm, aty):
    invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av, fi, ln, col)
   if any_esc && aty != NO && safety_index.can_receive_escape(sm, aty):
    safety_index.taint_escape_arg(sc, st, av0, fi, ln, col)
-  if _ae_bit(am, aes, ai) && is_escape_expr_ty(sm, av0) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
-   emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
+  if arg_escapes(am, aes, ai) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
+   if is_escape_expr_ty(sm,av0) || safety_projection.named_array_arg(sm,id,ai,av0):
+    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
  if eival>1: safety_index.indirect_stores(sc, st, id, sm.imethods.len+ct, NO, om)
  (any_esc || m.resc) && is_escape_expr_ty(sm, id)
 

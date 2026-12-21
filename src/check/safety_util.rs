@@ -5,16 +5,12 @@ use super::*;
 
 pub(super) const FS_FORBID: Effects = Effects(Effects::ALLOC.0 | Effects::IO.0 | Effects::NET.0 | Effects::SYNC.0);
 
-#[derive(Clone, Copy)]
-pub(super) struct ModMeta<'a> {
-    pub names: &'a [String],
-    pub is_std: &'a [bool],
-}
+pub(super) type ModMeta<'a> = &'a [Module];
 
 #[inline]
 pub(super) fn std_short_name(m: ModMeta<'_>, mi: usize) -> Option<&str> {
-    if !m.is_std[mi] { return None; }
-    let n = m.names[mi].as_str();
+    if !m[mi].is_std { return None; }
+    let n = m[mi].name.as_str();
     Some(n.strip_prefix("std_").or_else(|| n.strip_prefix("std/")).unwrap_or(n))
 }
 
@@ -44,7 +40,7 @@ pub(super) fn can_store_escape(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen
         Ty::Ptr { inner, .. } => inner,
         _ => ty,
     };
-    if let Some((_, _, et)) = vec_buf_elem_with(types, inner, |i| &m.names[i], |i| m.is_std[i]) {
+    if let Some((_, _, et)) = vec_buf_elem_with(types, inner, |i| &m[i].name, |i| m[i].is_std) {
         return is_escape_ty(types, et, seen);
     }
     if let Some(et) = chan_elem_ty(types, m, inner) { return is_escape_ty(types, et, seen); }
@@ -58,7 +54,7 @@ pub(super) fn has_nonnull_default(types: &TypeArena, m: ModMeta<'_>, ty: TyId, s
         Ty::Ptr { .. } | Ty::Iface(_) | Ty::FnPtr { .. } | Ty::Closure { .. } => true,
         Ty::Array { inner, len } => len > 0 && has_nonnull_default(types, m, inner, seen),
         Ty::Struct(sid) => {
-            if vec_buf_elem_with(types, ty, |i| &m.names[i], |i| m.is_std[i]).is_some() { return false; }
+            if vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std).is_some() { return false; }
             types.structs[sid.0 as usize].fields.iter().any(|f| has_nonnull_default(types, m, f.ty, seen))
         }
         Ty::Enum(eid) => types.enums[eid.0 as usize].variants.first()
@@ -74,7 +70,7 @@ pub(super) fn is_send_ty(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut
         Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes | Ty::Iface(_) | Ty::Str | Ty::Closure { .. } => false,
         Ty::Opt(i) | Ty::Array { inner: i, .. } => is_send_ty(types, m, i, seen),
         Ty::Struct(sid) => {
-            if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m.names[i], |i| m.is_std[i]) {
+            if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) {
                 return is_send_ty(types, m, et, seen);
             }
             if let Some((_, args)) = send_container_args(types, m, ty) {
@@ -82,7 +78,7 @@ pub(super) fn is_send_ty(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut
             }
             let s = &types.structs[sid.0 as usize];
             // SDK module names can be disambiguated when a project also defines os.
-            if s.name == "ThreadBound" && m.is_std[s.module] { return false; }
+            if s.name == "ThreadBound" && m[s.module].is_std { return false; }
             s.fields.iter().all(|f| is_send_ty(types, m, f.ty, seen))
         }
         Ty::Enum(eid) => types.enums[eid.0 as usize].variants.iter().all(|v| v.fields.iter().all(|(_, ft, _)| is_send_ty(types, m, *ft, seen))),
@@ -197,7 +193,7 @@ pub(super) fn contains_mut_ptr(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>
 }
 
 impl Checker<'_> {
-    #[inline] pub(super) fn mod_meta(&self) -> ModMeta<'_> { ModMeta { names: &self.mod_name_list, is_std: &self.mod_is_std } }
+    #[inline] pub(super) fn mod_meta(&self) -> ModMeta<'_> { self.modules }
     #[inline] pub(super) fn is_local_expr(&self, id: ExprId) -> bool { matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) }
     #[inline] pub(super) fn is_ty(&self, id: ExprId, f: impl FnOnce(&Ty) -> bool) -> bool { let t = self.expr_ty[id.0 as usize]; t != NO_TY && f(self.types.get(t)) }
     #[inline] pub(super) fn is_escape_expr_ty(&self, id: ExprId) -> bool { let t = self.expr_ty[id.0 as usize]; t != NO_TY && is_escape_ty(&self.types, t, &mut Vec::new()) }
@@ -223,7 +219,7 @@ impl Checker<'_> {
             if ctx.report && !ctx.in_trust && !ctx.declares_mem && ctx.inferred_ret_ca && matches!(self.types.get(u_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
                 self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             } else if prev != self.types.void && vt != self.types.void && !self.types.can_widen(vt, prev) && !self.types.can_widen(prev, vt) && ctx.report {
-                if let Some(e) = eid { self.check_compat_expr(arena, ctx, e, vt, prev, span); }
+                if let Some(e) = eid { self.check_resolved_expr(arena, ctx, e, vt, prev, span); }
                 else { self.diags.error("E116", span, format!("incompatible return types '{}' and '{}'", self.types.display(prev), self.types.display(vt))); }
             }
             ctx.inferred_ret = Some(u);
@@ -320,7 +316,7 @@ impl Checker<'_> {
             return;
         }
         if let Some(&s) = body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 {
-            self.check_compat_expr(arena, ctx, *e, from, to, arena.get_stmt(s).1);
+            self.check_resolved_expr(arena, ctx, *e, from, to, arena.get_stmt(s).1);
         } else if !self.types.can_widen(from, to) {
             self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'", self.types.display(to), self.types.display(from)));
         }
@@ -328,7 +324,7 @@ impl Checker<'_> {
 
     pub(super) fn is_foreign_std_invariant(&self, from_mod: usize, sid: StructId) -> bool {
         let si = &self.types.structs[sid.0 as usize];
-        if si.module == from_mod || !self.mod_is_std[si.module] || si.name.starts_with("__tup$") { return false; }
+        if si.module == from_mod || !self.modules[si.module].is_std || si.name.starts_with("__tup$") { return false; }
         let has_ptr = si.fields.iter().any(|f| matches!(self.types.get(f.ty), Ty::Ptr { .. }));
         let has_close = self.method_map.get(sid.0 as usize).and_then(|m| m.get("close")).is_some_and(|f| self.fns[f.0 as usize].params.is_empty());
         has_ptr || has_close || self.is_foreign_std_no_empty(from_mod, sid)
@@ -403,7 +399,7 @@ impl Checker<'_> {
 
     pub(super) fn is_foreign_vec_buf(&self, from_mod: usize, sid: StructId) -> bool {
         let si = &self.types.structs[sid.0 as usize];
-        if si.module == from_mod || !self.mod_is_std[si.module] { return false; }
+        if si.module == from_mod || !self.modules[si.module].is_std { return false; }
         let base = si.generic_origin.as_ref().map_or(si.name.as_str(), |o| o.1.as_str());
         matches!((std_short_name(self.mod_meta(), si.module), base), (Some("vec"), "Vec") | (Some("str"), "Buf"))
     }

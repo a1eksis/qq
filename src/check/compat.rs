@@ -1,0 +1,87 @@
+use super::collect::Checker;
+use super::fx::FnCtx;
+use super::*;
+
+impl Checker<'_> {
+    fn satisfies_iface(&mut self, sid: StructId, iid: IfaceId) -> Result<u32, String> {
+        if let Some(&idx) = self.vtable_map.get(&(iid, sid)) { return Ok(idx); }
+        self.ensure_iface_methods(sid, iid, self.struct_spans[sid.0 as usize]);
+        let (sname, iname) = (&self.types.structs[sid.0 as usize].name, &self.types.ifaces[iid.0 as usize].name);
+        let methods = &self.types.ifaces[iid.0 as usize].methods;
+        let mut fns = Vec::with_capacity(methods.len());
+        for m in methods {
+            let Some(&fid) = self.method_map[sid.0 as usize].get(&m.name) else {
+                return Err(format!("type '{sname}' does not implement interface '{iname}': missing method '{}'", m.name));
+            };
+            let sig = &self.fns[fid.0 as usize];
+            if sig.fallible || !sig.errs.is_empty() {
+                return Err(format!("method '{sname}.{}' cannot be fallible to implement '{iname}'", m.name));
+            }
+            if sig.params.len() != m.params.len() {
+                return Err(format!("method '{sname}.{}' has {} param(s), '{iname}' expects {}", m.name, sig.params.len(), m.params.len()));
+            }
+            for (pi, ((_, pt, _), (_, mt))) in sig.params.iter().zip(&m.params).enumerate() {
+                if pt != mt {
+                    return Err(format!("method '{sname}.{}' param {} has type '{}', '{iname}' expects '{}'", m.name, pi + 1, self.types.display(*pt), self.types.display(*mt)));
+                }
+            }
+            if sig.ret != m.ret {
+                return Err(format!("method '{sname}.{}' returns '{}', '{iname}' expects '{}'", m.name, self.types.display(sig.ret), self.types.display(m.ret)));
+            }
+            fns.push(fid);
+        }
+        let idx = self.vtables.len() as u32;
+        self.vtables.push((iid, sid, fns));
+        self.vtable_map.insert((iid, sid), idx);
+        Ok(idx)
+    }
+
+    pub(super) fn check_compat_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, from: TyId, to: TyId, span: Span) {
+        if ctx.report && from == self.types.u64_ && from != to && self.types.unwrap_opts(to) == self.types.i64_
+            && self.fits_index(arena, ctx, eid) { return; }
+        self.check_resolved_expr(arena, ctx, eid, from, to, span);
+    }
+
+    // Delayed checks on block tails must not resolve names in a different scope.
+    pub(super) fn check_resolved_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, from: TyId, to: TyId, span: Span) {
+        let to_in = self.types.unwrap_opts(to);
+        if !ctx.report {
+            if let Ty::Iface(iid) = *self.types.get(to_in) && let Ty::Ptr { is_const: false, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) { self.ensure_iface_methods(sid, iid, span); }
+            return;
+        }
+        if !ctx.in_trust && !ctx.declares_mem && self.const_arr_exprs.contains(&eid) && matches!(self.types.get(to_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
+            self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
+            return;
+        }
+        if self.types.can_widen(from, to) || self.fits_result(arena, eid, from, to_in) { return; }
+        if let Ty::Iface(iid) = *self.types.get(to_in) {
+            if let Ty::Ptr { is_const, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) {
+                if is_const {
+                    self.diags.error("E116", span, "cannot box const pointer into interface");
+                } else {
+                    match self.satisfies_iface(sid, iid) {
+                        Ok(vt) => {
+                            // The vtable is shared, but visibility depends on the site that boxes the pointer.
+                            for &fid in &self.vtables[vt as usize].2 {
+                                let f = &self.fns[fid.0 as usize];
+                                if self.method_hidden(ctx.module, fid, &f.name) {
+                                    self.diags.error("E113", span, format!("interface method '{}' is private", f.name));
+                                    return;
+                                }
+                            }
+                            self.expr_iface_box.insert(eid, vt);
+                        }
+                        Err(msg) => { self.diags.error("E116", span, msg); }
+                    }
+                }
+                return;
+            }
+            if matches!(self.types.get(from), Ty::Struct(_)) {
+                let d = self.types.display(from);
+                self.diags.error("E116", span, format!("cannot coerce '{d}' to interface '{}' (pass '*{d}')", self.types.display(to_in)));
+                return;
+            }
+        }
+        self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'", self.types.display(to), self.types.display(from)));
+    }
+}

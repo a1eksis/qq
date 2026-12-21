@@ -1,7 +1,7 @@
 /// Expose the checker's conservative parameter flows without repeating analysis.
 import ast.*; import tys.*
 
-const USAGE="usage: qq ownership <Name> [--json] [files...]"
+const USAGE="usage: qq ownership <Name> [--full] [--json] [files...]"
 struct Flow: borrow,arena,mutate uint, scalar bool
 
 struct Store: fid, dst, mask, arena uint
@@ -56,15 +56,30 @@ _stores(sm const *Sema,f const *FnInfo,fid uint,rows const []Store,json bool,b *
   sep=true
  if json && sep: b.push_byte(']')
 
-report(sm *Sema,flows const *Flows,query str,json bool,b *Buf) str uses alloc:
- decl,msg=impact.resolve_fn(sm.ctx,query)
+_details(ctx *Ctx,fd FnDecl,f const *FnInfo,c const *safety_stack.Cost,json bool,b *Buf):
+ path=ctx.files[f.file].path
+ sig=str.buf_new()
+ if fd.is_pkg: sig.push("pkg ")
+ doc.fmt_ast_fn_to(ctx,fd,&sig)
+ if json:
+  b.push(",\"sig\":"); sigs.push_jstr(b,sig.as_str())
+  b.push(",\"file\":"); sigs.push_jstr(b,path)
+  b.push(f",\"line\":{f.line},\"col\":{f.col}")
+ else:
+  b.push(f"\n{path}:{f.line} ")
+  b.push_buf(&sig)
+ cost.push_metrics(&ctx.sp,f,c,json,b)
+
+report(sm *Sema,flows const *Flows,query str,json bool,b *Buf,costs *Vec<safety_stack.Cost>,full bool) str uses io alloc mem:
+ decl,id,msg=cost.resolve(sm,query)
  if msg.len>0: return msg
  fd=sm.ctx.fndecls[decl-1]
- if fd.tp_n!=0 || fd.rtp_n!=0: return "generic ownership summary unavailable"
+ if id==NO && (fd.tp_n!=0 || fd.rtp_n!=0): return "generic ownership summary unavailable, select a name from qq cost"
  if fd.par_n>63: return "ownership summary supports at most 63 parameters"
+ if full && costs.len==0: safety_stack.estimates(sm,costs)
  for i..flows.items.len:
   f=&sm.fns[i]
-  if (f.decl as uint)!=decl || f.is_mono: continue
+  if (f.decl as uint)!=decl || (if id==NO: f.is_mono else: i!=id): continue
   x=flows.items[i]
   // Nonconvergence fills both masks and loses the arena sources.
   if f.ret>=sm.ty_flags.len || (x.borrow==~0 && x.mutate==~0): break
@@ -75,9 +90,11 @@ report(sm *Sema,flows const *Flows,query str,json bool,b *Buf) str uses alloc:
    if ty>=sm.ty_flags.len: return "ownership summary unavailable"
    if (sm.ty_flags[ty]&safety_flags.OWN)!=0: takes|=1<<(pi+1)
   use name=str.buf_new()
-  name.push(sm.ctx.mods[f.module].name); name.push_byte('.')
-  if fd.recv.len>0 { name.push(fd.recv); name.push_byte('.') }
-  name.push(fd.name)
+  if id!=NO: name.push(query)
+  else:
+   name.push(sm.ctx.mods[f.module].name); name.push_byte('.')
+   if fd.recv.len>0 { name.push(fd.recv); name.push_byte('.') }
+   name.push(fd.name)
   if json { b.push("{\"ok\":true,\"name\":"); sigs.push_jstr(b,name.as_str()) }
   else: b.push(name.as_str())
   b.push(if json: ",\"params\":" else: " params=")
@@ -96,6 +113,7 @@ report(sm *Sema,flows const *Flows,query str,json bool,b *Buf) str uses alloc:
   _stores(sm,f,i,flows.stores[..],json,b)
   if x.scalar: b.push(if json: ",\"scalar_only\":[\"self\"]" else: " scalar_only=[self]")
   recv=f.recv
+  if full: _details(sm.ctx,fd,f,&costs[i],json,b)
   if x.borrow==1 && recv<sm.structs.len:
    field=safety_cursor.return_field(sm,i)
    if field<sm.structs[recv].f_n:
@@ -107,13 +125,14 @@ report(sm *Sema,flows const *Flows,query str,json bool,b *Buf) str uses alloc:
   return ""
  "ownership summary unavailable"
 
-run(ctx *Ctx,query str,json bool) int uses io alloc mem:
+run(ctx *Ctx,query str,json,full bool) int uses io alloc mem:
  flows=Flows{}
  sm=sema_new(ctx)
  chk.check_into(&sm,false,false,false,0,&flows)
  if ctx.errs>0: return 1
  use out=str.buf_new()
- msg=report(&sm,&flows,query,json,&out)
+ costs=vec.new<safety_stack.Cost>()
+ msg=report(&sm,&flows,query,json,&out,&costs,full)
  if msg.len>0: return cli_aux.query_error(query,msg,json)
  io.print(out.as_str())
  0

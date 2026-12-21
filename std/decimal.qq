@@ -83,10 +83,9 @@ _u_div_u32(a _U128, d uint) (_U128, uint):
 
 _u_div(n, d _U128) (_U128, _U128):
  if _u_cmp(n, d) < 0: return (_U128{}, n)
+ if n.hi == 0: return (_U128{lo=n.lo / d.lo}, _U128{lo=n.lo % d.lo})
  if d.hi == 0 && d.lo <= 0xffff_ffff { q, r = _u_div_u32(n, d.lo); return (q, _U128{lo=r}) }
- if n.hi == 0 && d.hi == 0: return (_U128{lo=n.lo / d.lo}, _U128{lo=n.lo % d.lo})
- bits = if n.hi != 0: 128 - clz(n.hi) else: 64 - clz(n.lo)
- q = _U128{}; r = _U128{}; i = bits
+ q = _U128{}; r = _U128{}; i = 128 - clz(n.hi)
  while i > 0:
   i--
   bit = if i >= 64: (n.hi >> (i - 64)) & 1 else: (n.lo >> i) & 1
@@ -210,22 +209,23 @@ parse(s str) ?Decimal:
    c = s[i]
    if !('0' <= c <= '9'): return none
    // No exponent larger than the input length plus MAX_SCALE can cancel the significand's shift.
-   if exp <= (n as int) + (MAX_SCALE as int): exp = exp * 10 + ((c - '0') as int)
+   if exp <= (n as int) + MAX_SCALE: exp = exp * 10 + (c - '0')
    i++
   if eneg: exp = -exp
  want_sc = frac - exp
  if _u_zero(mant):
-  out_sc = if want_sc <= 0 || exp > 38 || exp < -38: 0 as byte elif want_sc > (MAX_SCALE as int): MAX_SCALE else: want_sc as byte
+  out_sc byte = if want_sc <= 0 || exp > 38 || exp < -38: 0 elif want_sc > MAX_SCALE: MAX_SCALE else: want_sc as byte
   return Decimal{scale=out_sc}
- if tz == 0 && 0 <= want_sc <= (MAX_SCALE as int): return _make(mant, want_sc as byte, neg)
+ if tz == 0 && 0 <= want_sc <= MAX_SCALE: return _make(mant, want_sc as byte, neg)
  // The 64-bit prefix may hold zeros that reduce the scale.
  if mant.hi == 0 && want_sc > 0:
   while mant.lo % 10 == 0 { mant.lo /= 10; tz++ }
  e = tz - want_sc
  min_sc = if -e > 0: -e else: 0
- if min_sc > (MAX_SCALE as int): return none
- out_sc = if want_sc > min_sc: want_sc else: min_sc
- if out_sc > (MAX_SCALE as int): out_sc = MAX_SCALE as int
+ if min_sc > MAX_SCALE: return none
+ out_sc = want_sc
+ out_sc max= min_sc
+ out_sc min= MAX_SCALE
  mul_k = out_sc + e
  if m_try = _u_mul_pow10(mant, mul_k as uint): return _make(m_try, out_sc as byte, neg)
  // Fall back to minimal exact scale (dropping superfluous trailing fractional zeros).
@@ -319,19 +319,19 @@ Decimal.sub(b Decimal) ?Decimal:
 
 /// Exact multiplication drops trailing fractional zeros when needed to fit. Returns `none` if the result still cannot fit.
 Decimal.mul(b Decimal) ?Decimal:
- ns = (scale as uint) + (b.scale as uint); rn = negative != b.negative
+ ns = (scale as uint) + b.scale; rn = negative != b.negative
  // Two 64-bit magnitudes always fit a 128-bit product. A valid scale sum also validates both inputs.
- if (hi | b.hi) == 0 && ns <= (MAX_SCALE as uint):
+ if (hi | b.hi) == 0 && ns <= MAX_SCALE:
   return _make(_U128{hi=umulh(lo, b.lo) lo=lo * b.lo}, ns as byte, rn)
  if scale > MAX_SCALE || b.scale > MAX_SCALE: return none
  if is_zero() || b.is_zero():
-  return Decimal{scale=(if ns > (MAX_SCALE as uint): MAX_SCALE else: ns as byte)}
+  return Decimal{scale=(if ns > MAX_SCALE: MAX_SCALE else: ns as byte)}
  ma = _U128{=hi lo}; mb = _U128{hi=b.hi lo=b.lo}
  sa = scale; sb = b.scale
  pm = _u_mul(ma, mb)
- if pm == none || ns > (MAX_SCALE as uint):
+ if pm == none || ns > MAX_SCALE:
   ma, sa = _strip_zeros(ma, sa); mb, sb = _strip_zeros(mb, sb)
-  ns = (sa as uint) + (sb as uint)
+  ns = (sa as uint) + sb
   pm = _u_mul(ma, mb)
   // Remove each exact factor of ten, even when 2 and 5 come from different operands.
   while pm == none && ns > 0:
@@ -345,7 +345,7 @@ Decimal.mul(b Decimal) ?Decimal:
    ns--
    pm = _u_mul(ma, mb)
  prod = pm?
- while ns > (MAX_SCALE as uint):
+ while ns > MAX_SCALE:
   q, r = _u_div_u32(prod, 10)
   if r != 0: return none
   prod = q; ns--
@@ -358,7 +358,7 @@ Decimal.div(b Decimal, target byte, mode Round = Round.HalfEven) ?Decimal:
  rn = negative != b.negative
  ma, sa = _strip_zeros(_U128{=hi lo}, scale)
  mb, sb = _strip_zeros(_U128{hi=b.hi lo=b.lo}, b.scale)
- shift = (target as int) + (sb as int) - (sa as int)
+ shift = (target as int) + sb - sa
  q, r = _u_div(ma, mb)
  if shift >= 0:
   for _..(shift as uint):

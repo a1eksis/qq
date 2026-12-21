@@ -1,4 +1,4 @@
-# qq v0.8.8 cheatsheet
+# qq v0.8.9 cheatsheet
 
 One file per module. Static types, no GC or lifetime annotations. Use the self-hosted `qq` with `std/` from the same revision. Check with `qq --version`. For a staged compiler, set `QQ_STD` to the absolute path of that library.
 
@@ -28,7 +28,8 @@ main() uses io alloc:
 
 ## Names and types
 
-- Names are public unless prefixed with `_`. `mod.sym` resolves sibling modules before std. Use `import std/iter as it` to disambiguate. Select names with `import m: A, B` or `import m.*`. `Vec` and `Buf` are preloaded.
+- Top-level names default to public. Prefix functions, methods, structs, enums or explicit `const` with `pkg` to share them within the nearest `qq.toml` source tree (otherwise the same directory). `_name` stays file-local even with `pkg`.
+- `mod.sym` resolves siblings before std. Disambiguate with `import std/iter as it`. Select names with `import m: A, B` or `import m.*`. `Vec` and `Buf` are preloaded.
 - Bind `x=e` or `x T=e`. Globals include `mut g=0`, `LIMIT=255`, `const K byte[_]=[1,2]`. `K[..]` is read-only. A trailing type applies to the group in `f(a,b *T)`. Untyped `a,b` default to `uint`.
 - `byte half word uint` are unsigned 8/16/32/64-bit. `i8 i16 i32 int` are signed. Also `f32 f64 bool void`. `str` is a read-only byte view, `bytes` a writable one. `T[N]` is an array, `[]T` a writable slice, `const []T` a read-only slice. Pointers are `*T` or `const *T`.
 - `(A,B)` has `.0` and `.1`. Destructure with `a,b=f()`. `fn(A)R` is a function pointer, `Fn(A)R` a scoped closure such as `|x|x+1`. Generic types nest, e.g. `Box<Pair<uint,int>>`.
@@ -40,6 +41,7 @@ main() uses io alloc:
 - After `:` use one statement or indent a block by one space. For several inline statements use `{ a; b }`. `f() Pt: {x=1 y=2}` returns a record. The last expression returns its value.
 - `if c: a elif d: b else: e`. `for i..n` excludes n, `for i..=n` includes it. Also `for _..n`, `for i in a..b`, `for x in s`, `for i,x in s`. Filter with `if` before an optional `inv`. Contracts use `req`, `ens` with `ret` and `inv`.
 - `match` takes literals, ranges, strings, `.V(a,b)` and `a|b` with identical bindings. Use `_` for the remaining cases. Reflect with `T.name`, `T.size`, `T.kind`, `for i,f in T.fields`, `f.name`, `f.type`, `f.get(v)`, `f.ptr(v)` and `comptime if` or `comptime match`.
+- `for v in T.variants` gives `v.name`, zero-based `v.index` and `v.field_count`. For `v.value`, check `T.is_plain_enum` or filter with `if v.field_count==0`. `Mode.kind` can name a variant. Generic `T.kind` reads the type property.
 - `?T` holds `none` or a value. Use `if x=opt:`, `while opt as x:`, `x=opt else return v`, `opt ?? v` or `opt?` in a function returning `?R`. `opt==none` checks the outer tag without moving it.
 - Declare errors with `type E=a|b` and return `R!E`. Use `fail a` or a guard such as `n<=255 else big`. Propagate with `?`, handle with `f() !a|b: 0` or `f() catch { a: 0 _: 1 }`. `_=f()` explicitly discards the result.
 - `+ - *` wrap on integers. Division by zero traps. Shift counts are masked. Use `lo<=x<=hi`, `x in 1,2`, `s?[i]` for optional indexing, `s[a..b]` for slicing. Updates include `max=`, `min=` and `??=`.
@@ -52,15 +54,16 @@ main() uses io alloc:
 - `if x=opt` takes an owned payload. `if x=*p` for `p const *?T` and `if x=r.item` through `r const *Row` borrow read-only. Use `if` for an owning field. A guard would move it.
 - Owners drop in reverse order on exit. Infallible `T.close()` replaces field cleanup. `send(mk(),read()?)` cleans up the pending argument on failure. `x.buf=next()?` drops the old buffer only on success. To replace a direct pointer parameter, prepare `v` then `drop_val(p); *p=v`.
 - Read through `const []T`. For disjoint writes, split a local scalar array or slice at stable `uint` bounds. Pass adjacent views inline or named to a non-retaining free function, e.g. `f(a[..m],a[m..])`. Bind all views first to reuse them. For 3–63 slices pass one per parameter in any order. A pair may include extra scalar names, fields or numeric and boolean literals. Methods need an independent non-owning local record of scalars and no retention, `mem` or `trust`.
-- Declare `uses mem alloc io net mmio panic sync` as needed. Private helpers infer effects, public callers declare them. Tests allow all effects. `*p` is safe. Raw pointer arithmetic, loads, stores and casting `str` to `bytes` require `mem` or `trust`. `trust` masks only `mem`. `trust arena` tracks views and uses `alloc`.
+- File-private and `pkg` helpers infer effects. Public callers declare `uses mem alloc io net mmio panic sync` as needed. Tests allow all effects. `*p` is safe. Raw pointer arithmetic, loads, stores and casting `str` to `bytes` require `mem` or `trust`. `trust` masks only `mem`. `trust arena` tracks views and uses `alloc`.
 - A worker takes ownership of its argument. Use `f=par.go(worker,job)?` then `x=f.join()`, `par.go_void` for no result or `par.scope()` to join on exit. Arguments and results must be `Send`. Pass an owned `Buf` across threads. Keep borrowed views and thread-bound handles local.
 
 ## Find code and check changes
 
 - `qq init demo` creates a project. `qq help COMMAND` writes to stderr. `qq std --json` lists modules. `qq std bytes` lists signatures. `qq doc --no-deps std/bytes` adds usage notes. `qq find "borrowed substring" --json` finds `str.split_once` and `str.rsplit_once`. `qq ownership Reader.take --json std/bytes` explains the returned view.
-- With type errors, use `qq s --json FILE` for declarations, `qq x NAME -b 512 FILE` for context in UTF-8 bytes and `qq refs NAME FILE` for references. After checking, use `qq m FILE` and `qq impact NAME --tests FILE`.
+- Even with type errors, `qq s --json FILE` lists declarations. `--pub` hides `_` and `pkg` names. Use `qq x NAME -b 512 FILE` for context in UTF-8 bytes and `qq refs NAME FILE` for references. After checking, use `qq m FILE` and `qq impact NAME --tests FILE`.
 - `qq c --json FILE` exits 0 clean, 1 errors, 2 usage. `--warn-leaks` adds leak checks. `qq explain E130 --json` works offline. `--fix --dry-run` previews edits even at exit 1. `--fix --atomic` rechecks before writing.
-- `qq t FILE` runs inline tests. `qq d FILE` compares backends. Assert values and list each test root explicitly. With no files the manifest entry is the root. Filter by `-k TEXT` or `--affected NAME` on one root.
-- `qq fmt FILE` prints, `-w` writes and `--check` lists changes. `qq v --json FILE` reports proof status. Check `qq safety --json FILE` for unresolved or assumed obligations and `qq cost --json FILE` for effects and direct allocation sites. Add `--fn NAME` to select one function or method, including imports.
-- `qq serve FILE` reuses work between queries. One UTF-8 line in, one JSON reply out, up to 4096 bytes before LF. Send `c`, `s`, `x NAME -b 512`, `safety`, `cost [--fn NAME]`, `refs NAME`, `impact NAME --tests`, `ownership NAME` or `find WORDS`. Close stdin to finish.
+- `qq t FILE` runs inline tests. `qq d FILE` compares backends. Assert values. List each test root or omit files for the manifest entry. `-k TEXT` filters names across roots. `--affected NAME` takes one root and works with `-k`.
+- `qq fmt FILE` prints, `-w` writes and `--check` lists changes. `qq v --json FILE` reports proof status. Check `qq safety --json FILE` for unresolved or assumed obligations.
+- `qq cost --json FILE` reports effects and direct allocation sites. Add `--fn NAME` to select a declaration, including imports. For generics, quote a checked `name` from that result, e.g. `qq ownership 'main.id<uint>' --full --json main.qq`.
+- `qq serve FILE` reuses work between queries. One UTF-8 line in, one JSON reply out, up to 4096 bytes before LF. Send `c`, `s`, `x NAME -b 512`, `safety`, `cost [--fn NAME]`, `refs NAME`, `impact NAME --tests`, `ownership NAME [--full]` or `find WORDS`. Paste names without shell quotes. Close stdin to finish.
 - `qq build -t native --release -o app FILE` uses Clang. Release builds keep bounds checks and strip contracts. Use `qq help build` for direct machine code, WebAssembly and C libraries. See [SPEC.md](SPEC.md) for the full rules and [STABILITY.md](STABILITY.md) for tool contracts.

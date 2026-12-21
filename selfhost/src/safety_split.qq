@@ -137,17 +137,49 @@ separate_named(sc *SCtx,st *State,a,b,key,via uint,chain *uint) bool uses alloc:
   if ei.r1==b: j=k
  i!=NO && j!=NO && sibling_args(sc,st,id,i+offset,j+offset,chain)
 
+// The receiver stays exclusive. Its stored views can only read their backing data.
+// Check the whole local because the borrow list includes its sibling fields.
+pkg shared_backing(sc *SCtx,id uint) bool uses alloc:
+ sm=sc.sm
+ while sm.einfo[id].rk==RK_FIELD: id=sm.ctx.exprs[id].a
+ // shortcut: match the 32-node isolation limit until larger records need a cached type summary.
+ ei=sm.einfo[id]; budget=32
+ ei.rk==RK_LOCAL && ei.ty!=NO && sm.tys[ei.ty].kind==K_STRUCT && _view_storage(sc,ei.ty,&budget)
+
+_view_storage(sc *SCtx,ty uint,budget *uint) bool:
+ if ty==NO || *budget==0: return false
+ *budget-=1
+ sm=sc.sm; t=sm.tys[ty]
+ if t.kind!=K_STRUCT: return (t.kind in K_INT,K_FLOAT,K_BOOL) || safety_pointer.immutable_view(sm,ty)
+ elem=sm.vec_buf_elem(ty)
+ if elem!=NO: return safety_pointer.shared_views(sc,elem)
+ si=sm.structs[t.a]
+ for i..si.f_n:
+  if !_view_storage(sc,sm.sfields[si.f_s+i].ty,budget): return false
+ true
+
 // Direct arrays and owned buffers keep their field. Stored views may point across fields.
 struct _FieldArg: root,slot uint, view bool
 
-_inline_arg(sc *SCtx,id uint,receiver bool=false) ?_FieldArg uses alloc:
+_inline_arg(sc *SCtx,st *State,id uint,receiver bool=false) ?_FieldArg uses alloc:
  sm=sc.sm; ctx=sm.ctx; e=ctx.exprs[id]
- if e.kind==EK_CAST && sm.einfo[id].ty==T_STR { id=e.b; e=ctx.exprs[id] }
+ local=sm.einfo[id]
+ if !receiver && local.rk==RK_LOCAL && safety_pointer.immutable_view(sm,local.ty):
+  edge=safety_field.sole_borrow(st,local.r1) else return none
+  if edge.inherited || edge.field==0 || edge.field>=safety_cursor.ADVANCE: return none
+  if local.r1<st.inv_own.len && st.inv_own[local.r1].own!=NO: return none
+  return _FieldArg{edge.own edge.field-1 true}
+ if e.kind==EK_CAST && local.ty==T_STR { id=e.b; e=ctx.exprs[id] }
  if receiver && e.kind==EK_ADDROF { id=e.a; e=ctx.exprs[id] }
- if receiver && e.kind!=EK_INDEX: return none
  view=e.kind!=EK_ADDROF
  projected=receiver || e.kind in EK_SLICE,EK_ADDROF
- if projected: id=e.a
+ if receiver && e.kind!=EK_INDEX:
+  if !safety_field.scalar_storage(sm,sm.einfo[id].ty): return none
+ elif projected: id=e.a
+ elif e.kind==EK_CALL:
+  id=safety_cursor.storage_view(sm,sc.sum,id)
+  if id==NO: return none
+  projected=true
  field=sm.einfo[id]; ty=field.ty
  if ty==NO: return none
  if sm.tys[ty].kind==K_STRUCT && projected:
@@ -155,7 +187,8 @@ _inline_arg(sc *SCtx,id uint,receiver bool=false) ?_FieldArg uses alloc:
   if elem!=NO: ty=elem
   elif view: return none
  elif view && sm.tys[ty].kind!=K_ARRAY: return none
- if ty==NO || safety_util.is_escape_ty0(sm,ty): return none
+ if ty==NO: return none
+ if safety_util.is_escape_ty0(sm,ty) && (view || !safety_field.isolated_storage(sm,ty,rows=true,arrays=true)): return none
  if field.rk==RK_SELF_FIELD: return _FieldArg{sc.self_vid field.r2 view}
  if field.rk!=RK_FIELD: return none
  base=sm.einfo[ctx.exprs[id].a]
@@ -167,7 +200,9 @@ _inline_arg(sc *SCtx,id uint,receiver bool=false) ?_FieldArg uses alloc:
 _pair(sm *Sema,first,n,i,j uint) bool:
  if i>=n || j>=n || i==j: return false
  for k..n:
-  if k!=i && k!=j && !reserve.scalar_leaf(sm,sm.ctx.cargs[first+k].val): return false
+  if k==i || k==j: continue
+  id=sm.ctx.cargs[first+k].val
+  if sm.ctx.exprs[id].kind>EK_NONE && !reserve.scalar_leaf(sm,id): return false
  true
 
 _ordered(sc *SCtx,first,n,params uint,chain *uint) bool:
@@ -183,9 +218,10 @@ sibling_args(sc *SCtx,st *State,id,i,j uint,chain *uint) bool uses alloc:
  if fn_.rk!=RK_FN && fn_.rk!=RK_METHOD: return false
  if sm.fns[f].par_n>=64 || sc.sum.stores.has(f): return false
  no_escape=(sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])==0
+ n=ctx.explicit_args(&ex)
  if fn_.rk==RK_METHOD:
   if !no_escape || fn_.r2!=0: return false
-  recv=ctx.exprs[ex.a].a; n=ctx.explicit_args(&ex)
+  recv=ctx.exprs[ex.a].a
   // Group zero is the receiver. Explicit operands stay in source order.
   if i>0 && j>0:
    base=sm.einfo[recv]
@@ -195,16 +231,18 @@ sibling_args(sc *SCtx,st *State,id,i,j uint,chain *uint) bool uses alloc:
    if !_pair(sm,ex.d,n,i-1,j-1): return _ordered(sc,ex.d,n,sm.fns[f].par_n,chain)
    return disjoint(sc,ctx.cargs[ex.d+i-1].val,ctx.cargs[ex.d+j-1].val,true,true)
   if i!=0 || j!=1 || n!=1: return false
-  a=_inline_arg(sc,recv,true) else return false
-  b=_inline_arg(sc,ctx.cargs[ex.d].val) else return false
+  a=_inline_arg(sc,st,recv,true) else return false
+  if sm.einfo[ctx.cargs[ex.d].val].rk==RK_LOCAL && !(sm.einfo[recv].rk in RK_SELF_FIELD,RK_FIELD): return false
+  b=_inline_arg(sc,st,ctx.cargs[ex.d].val) else return false
   return b.view && a.root==b.root && a.slot!=b.slot
- if sm.fns[f].recv!=NO || i>=ex.ival || j>=ex.ival: return false
+ if sm.fns[f].recv!=NO || i>=n || j>=n: return false
  lhs=ctx.cargs[ex.d+i].val; rhs=ctx.cargs[ex.d+j].val
- if no_escape:
-  if a=_inline_arg(sc,lhs):
-   if b=_inline_arg(sc,rhs): return (a.view || b.view) && a.root==b.root && a.slot!=b.slot
+ named=sm.einfo[lhs].rk==RK_LOCAL || sm.einfo[rhs].rk==RK_LOCAL
+ direct=(ctx.exprs[lhs].kind in EK_ADDROF,EK_CALL) || (ctx.exprs[rhs].kind in EK_ADDROF,EK_CALL)
+ if no_escape && (!named || (direct && _pair(sm,ex.d,n,i,j))):
+  if a=_inline_arg(sc,st,lhs):
+   if b=_inline_arg(sc,st,rhs): return (a.view || b.view) && a.root==b.root && a.slot!=b.slot
  if no_escape && (ctx.exprs[lhs].kind==EK_SLICE || sc.splits.named.len>0):
-  n=ctx.explicit_args(&ex)
   if _ordered(sc,ex.d,n,sm.fns[f].par_n,chain): return true
   if disjoint(sc,lhs,rhs,_pair(sm,ex.d,n,i,j)): return true
  a=sm.einfo[lhs]; b=sm.einfo[rhs]

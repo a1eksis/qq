@@ -1,0 +1,105 @@
+/// Literals use the reader's syntax while preserving qq values.
+import ast.*
+import view_expr.*
+
+_spec(use v *View,s str) uses alloc:
+ v.put(s)
+ if s.len>0&&str.is_digit(s[s.len-1]):
+  if s[0]=='.': v.put("f")
+  elif lang==GO: v.put("d")
+
+formatted(use v *View,e Expr) uses alloc:
+ with tree
+ v.put(v.style("f\"","`","fmt.Sprintf(\""))
+ for i..e.c:
+  val=ids[e.a+i];s=strs[e.b+i]
+  if val==NO:
+   start=0
+   for j,ch in s:
+    if (lang==PY&&ch in '{','}')||(lang==GO&&ch=='%')||(lang==JS&&(ch=='`'||(ch=='$'&&j+1<s.len&&s[j+1]=='{'))):
+     sigs.push_json_esc(&out,s[start..j])
+     out.push_byte(if lang==JS: '\\' else: ch)
+     start=j
+   sigs.push_json_esc(&out,s[start..])
+  elif lang==GO:
+   v.put("%");_spec(v,if s.len>0: s else: "v")
+  else:
+   v.put(if lang==PY: "{" else: "${")
+   if lang==JS&&s.len>0: v.put("format(")
+   v.expr(val)
+   if s.len>0:
+    if lang==PY {v.put(":");_spec(v,s)}
+    else {v.put(", ");doc.push_str_lit(s,&out);v.put(")")}
+   v.put("}")
+ v.put(if lang==JS: "`" else: "\"")
+ if lang==GO:
+  for i..e.c:
+   val=ids[e.a+i]
+   if val!=NO {v.put(", ");v.expr(val,0,true)}
+  v.put(")")
+
+array(use v *View,e Expr) uses alloc:
+ with tree
+ if lang==GO: v.put(if e.b>0&&exprs[ids[e.a]].kind==EK_INT: "[...]uint{" else: "[...]auto{")
+ else: v.put("[")
+ wide=lang==PY&&e.b>0&&exprs[ids[e.a+e.b-1]].line>e.line
+ if wide: depth++
+ else {v.hint(if e.b>0&&exprs[ids[e.a]].kind==EK_INT: view_layout.VALUES else: view_layout.ARGS)}
+ for i..e.b:
+  if wide {v.before(exprs[ids[e.a+i]].line);v.line(seen)} elif i>0: v.comma()
+  v.expr(ids[e.a+i]);if wide: v.put(",")
+ if wide {depth--;v.line(seen)} else: v.hint(view_layout.END)
+ v.put(if lang==GO: "}" else: "]")
+
+record(use v *View,e Expr,outer uint) uses alloc:
+ with tree
+ if e.a==NO:
+  if !e.flag {raw=true;return}
+  v.put(v.style("(","[","tuple("))
+  v.hint(view_layout.ARGS)
+  for i..e.c {if i>0: v.comma();v.expr(lfields[e.b+i].val)}
+  v.hint(view_layout.END)
+  if e.c==1&&lang==PY: v.put(",")
+  v.put(if lang==JS: "]" else: ")")
+  return
+ positional=e.c>0&&!lfields[e.b].has_name
+ for i..e.c:
+  if positional==lfields[e.b+i].has_name {raw=true;return}
+ if lang==JS&&positional: v.put("new ")
+ if lang!=JS||positional: v.ty(e.a)
+ elif e.c==0 {v.put("zero<");v.ty(e.a);v.put(">()");return}
+ elif outer>0: v.put("(")
+ ctor=lang==PY||(lang==JS&&positional)
+ v.put(if ctor: "(" else: "{")
+ wide=e.c>2
+ align=0
+ if lang==GO&&wide&&!positional: for i..e.c: align max=lfields[e.b+i].name.len
+ if wide: depth++ elif lang==JS&&!ctor: v.put(" ")
+ for i..e.c:
+  f=lfields[e.b+i]
+  if wide {v.before(f.line);v.line(f.line)} elif i>0: v.put(", ")
+  value=exprs[f.val]
+  shorthand=lang==JS&&value.kind==EK_IDENT&&value.line==f.line&&value.col==f.col&&value.s!="self"&&!v.field(value.s)
+  if f.has_name&&!shorthand {v.put(f.name);v.put(if lang==PY: "=" else: ": ");v.align(f.name.len,align)}
+  v.expr(f.val)
+  if wide: v.put(",")
+ if wide {depth--;v.line(seen)} elif lang==JS&&!ctor: v.put(" ")
+ v.put(if ctor: ")" else: "}")
+ if lang==JS&&!positional {v.put(" as ");v.ty(e.a);if outer>0: v.put(")")}
+
+membership(use v *View,id,outer uint,negative bool=false) uses alloc:
+ with tree
+ e=exprs[id]
+ if lang==PY:
+  if outer>=3: v.put("(")
+  v.expr(e.a,4);v.put(if negative: " not in (" else: " in (")
+ else {v.put("oneOf(");v.expr(e.a)}
+ for i..e.c:
+  item=ids[e.b+i]
+  // Membership can skip later candidates, so keep calls and other effects in qq.
+  if !v.simple(item) {raw=true;return}
+  if i>0||lang!=PY: v.put(", ")
+  v.expr(item)
+ if e.c==1&&lang==PY: v.put(",")
+ v.put(")")
+ if lang==PY&&outer>=3: v.put(")")

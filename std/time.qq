@@ -7,7 +7,7 @@ const _U64_MAX = 0xffff_ffff_ffff_ffff
 const _I64_MIN_DAYS = -106_751_991_167_301
 const _I64_MAX_DAYS = 106_751_991_167_300
 const _MDAYS byte[13] = [0,31,28,31,30,31,30,31,31,30,31,30,31]
-const _P10 uint[10] = [0,100_000_000,10_000_000,1_000_000,100_000,10_000,1_000,100,10,1]
+const _P10 word[9] = [0,100_000_000,10_000_000,1_000_000,100_000,10_000,1_000,100,10]
 const _DIG2 = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 
 /// Monotonic timestamp in nanoseconds.
@@ -132,6 +132,13 @@ from_unix_sec(unix_sec int) DateTime:
  ru=rem as uint; hr=ru/3600; rm=ru-hr*3600; mn=rm/60; sc=rm-mn*60
  DateTime{year=y month=m day=d hour=hr min=mn sec=sc nsec=0 off_sec=0}
 
+/// Converts nonnegative Unix milliseconds, including the result of `unix_ms()`, to UTC.
+from_unix_ms(ms uint) DateTime:
+ s=ms/1000
+ dt=from_unix_sec(s as int)
+ dt.nsec=(ms-s*1000)*1_000_000
+ dt
+
 /// Converts a validated `DateTime` to signed Unix epoch seconds with exact `i64` overflow checking.
 DateTime.to_unix_sec() int!badtime:
  is_valid() else badtime
@@ -151,6 +158,14 @@ DateTime.to_unix_sec() int!badtime:
   if days==_I64_MAX_DAYS&&adj>55807: fail badtime
  days*86400+adj
 
+/// Returns whole Unix milliseconds, discarding sub-millisecond fractions.
+/// Fails `badtime` for invalid dates, instants before the epoch, or overflow.
+DateTime.to_unix_ms() uint!badtime:
+ s=to_unix_sec()?
+ ms=nsec/1_000_000
+ s>=0&&(s as uint)<=(_U64_MAX-ms)/1000 else badtime
+ (s as uint)*1000+ms
+
 /// Parses a strict RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`).
 /// Rejects invalid calendar dates (incl. non-leap Feb 29), leap second 60, and offsets > `±23:59`.
 /// Validates the entire fraction and truncates after nine digits.
@@ -161,18 +176,19 @@ parse_rfc3339(s str) DateTime!badtime:
  if sep!='T'&&sep!='t'&&sep!=' ': fail badtime
  i=19; ns=0
  if s[19]=='.':
-  i=20; nd=0; acc=0
+  i=20
   // Eight digits from offset 20 require at least 29 bytes with Z, 34 with ±HH:MM.
   if n>=34||n>=29&&(s[n-1] in 'Z','z'):
-   acc=str.read_digits8(s,20) else badtime
-   i=28; nd=8
+   ns=str.read_digits8(s,20) else badtime
+   i=28
   while i<n:
    d=(s[i]-'0') as uint
    if d>9: break
-   if nd<9 { acc=acc*10+d; nd++ }
+   if i<29: ns=ns*10+d
    i++
-  if nd==0||nd>9||i>=n: fail badtime
-  ns=acc*_P10[nd]
+  digits=i-20
+  if digits==0||i>=n: fail badtime
+  if digits<9: ns*=_P10[digits]
  w0=(s[0] as uint)|((s[1] as uint)<<8)|((s[2] as uint)<<16)|((s[3] as uint)<<24)|((s[4] as uint)<<32)|((s[5] as uint)<<40)|((s[6] as uint)<<48)|((s[7] as uint)<<56)
  w2=(s[11] as uint)|((s[12] as uint)<<8)|((s[13] as uint)<<16)|((s[14] as uint)<<24)|((s[15] as uint)<<32)|((s[16] as uint)<<40)|((s[17] as uint)<<48)|((s[18] as uint)<<56)
  x0=w0^0x2d30_302d_3030_3030
@@ -335,6 +351,19 @@ test "time civil calendar, leap years, epoch boundaries, and strict RFC 3339":
   "2024-01-01T00:00:00+00:60","2024-01-01T00:00:00+0100","2024-01-01T00:00:00Z ","2024-01-01X00:00:00Z","2024/01/01T00:00:00Z"
  ]: assert(_bad_rfc(bad))
  assert(_bad_rfc("2024-01-01T00:00:00Z\x00"))
+
+test "Unix milliseconds round-trip with offsets, fractions and checked limits":
+ for ms in [0,1,999,1000,1_709_164_800_123,_U64_MAX]:
+  dt=from_unix_ms(ms)
+  assert(dt.off_sec==0&&dt.nsec==ms%1000*1_000_000&&dt.to_unix_ms()?==ms)
+ leap=parse_rfc3339("2024-02-29T05:30:00.123999999+05:30")?
+ assert(leap.to_unix_ms()?==1_709_164_800_123)
+ high=from_unix_ms(_U64_MAX); high.nsec+=999_999
+ assert(high.to_unix_ms()?==_U64_MAX)
+ high.nsec++
+ for bad in [DateTime{},from_unix_sec(-1),high]:
+  _=bad.to_unix_ms() !badtime: continue
+  assert(false)
 
 test "every day from March of year -1 through leap day of year zero":
  t int=-62_193_657_600

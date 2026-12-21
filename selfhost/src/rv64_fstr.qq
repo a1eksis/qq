@@ -41,28 +41,27 @@ emit_push_fstr(g *RGen, ex Expr, ei, ci ExprInfo) uses alloc mem:
   tmp_s = alloc_tmp(g, 24, 8); emit_fstr(g, fex, fei, tmp_s)
   ld_w_fp(g, A0, recv_s); fp_addr(g, A1, tmp_s); call_fn(g, ei.r2)
   fp_addr(g, A0, tmp_s); call_fn(g, ei.r3); return
- slots = vec.with_cap<uint>(fex.c); akinds = vec.with_cap<uint>(fex.c)
+ slots = vec.with_cap<uint>(fex.c)
  for i..fex.c:
   pe = g.sm.ctx.ids[fex.a + i]
-  if pe == NO { slots.push(0); akinds.push(0); continue }
+  if pe == NO { slots.push(0); continue }
   pfid = g.sm.tids[fei.ord_s + i]; pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
-  ak = fstr.alias_kind(g.sm, g.sm.einfo[pe].ty, bsid)
   if g.sm.is_ptr(pt):
    if g.sm.is_ptr(g.sm.einfo[pe].ty): rv64_expr.emit_val(g, pe, 0) else: rv64_expr.emit_addr(g, pe)
    s = alloc_tmp(g, 8, 8); st_w_fp(g, A0, s); slots.push(s)
   elif is_scalar(g.sm, pt) { rv64_expr.emit_coerce(g, pe, pt, 0); s = alloc_tmp(g, 8, 8); st_w_fp(g, A0, s); slots.push(s) }
   else { at = alloc_tmp_ty(g, pt); rv64_expr.emit_coerce(g, pe, pt, at); slots.push(at) }
-  akinds.push(ak)
  tgt_s = recv_s; al_s = 0; tmp_s = 0
  if need_alias:
   est = fstr_push.fstr_est(g.sm.ctx, fex)
   al_s = alloc_tmp(g, 8, 8); tmp_s = alloc_tmp(g, 24, 8); tgt_s = alloc_tmp(g, 8, 8)
   ld_w_fp(g, T0, recv_s); g.a.ld(T1, T0, 0); g.a.ld(T2, T0, 16); g.a.li(T3, 0)
   for i..fex.c:
-   if akinds[i] == 1:
+   ak = fstr.alias_kind(g.sm, g.sm.ctx.ids[fex.a + i], bsid)
+   if ak == 1:
     fp_addr(g, T4, slots[i]); g.a.ld(T5, T4, 8); jz = g.a.b_fwd(BR_EQ, T5, ZERO)
     g.a.ld(A0, T4, 0); g.a.sub(A0, A0, T1); g.a.sltu(A0, A0, T2); g.a.or_(T3, T3, A0); g.a.patch_j_here(jz)
-   elif akinds[i] == 2:
+   elif ak == 2:
     ld_w_fp(g, T4, slots[i]); g.a.sub(A0, T4, T0); g.a.seqz(A0, A0); g.a.or_(T3, T3, A0)
     g.a.ld(T5, T4, 8); jz = g.a.b_fwd(BR_EQ, T5, ZERO)
     g.a.ld(A0, T4, 0); g.a.sub(A0, A0, T1); g.a.sltu(A0, A0, T2); g.a.or_(T3, T3, A0); g.a.patch_j_here(jz)

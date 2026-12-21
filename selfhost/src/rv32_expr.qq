@@ -171,7 +171,7 @@ _emit_val(g *RGen, eid, dst uint):
   if !ex.flag: _load_lval(g, eid, ei.ty, dst) else: _emit_chk_idx(g, ex, ei.ty, dst)
   if g.clean.len > cb: rv32_call.emit_index_drop(g, cb, !ex.flag && is_i64(g.sm, ei.ty))
   return
- if k == EK_SLICE { _emit_slice(g, ex, ei.ty, dst); return }
+ if k == EK_SLICE { rv_slice.emit(g, ex, ei.ty, dst); return }
  if k == EK_CALL { rv32_call.emit_call(g, eid, ex, dst); return }
  if k == EK_STRUCT { _emit_struct(g, ex, ei, dst); emit_expr_acts(g, eid); return }
  if k == EK_ARRAY { _emit_array(g, ex, ei.ty, dst); emit_expr_acts(g, eid); return }
@@ -264,7 +264,7 @@ emit_bin64(g *RGen, op, ty uint) uses alloc:
   if op == BO_REM { g.a.mv(A0, A2); g.a.mv(A1, A3) }
 
 emit_bin32_imm(g *RGen, op, cty, v32 uint) uses alloc:
- sv = ((v32 as word) as i32) as int; f12 = fits12(sv)
+ sv int = v32 as i32; f12 = fits12(sv)
  if op == BO_ADD && f12 { if sv != 0: g.a.addi(A0, A0, sv); norm_reg(g, A0, cty); return }
  if op == BO_SUB && sv >= -2047 && sv <= 2048 { if sv != 0: g.a.addi(A0, A0, 0 - sv); norm_reg(g, A0, cty); return }
  if op == BO_AND && f12 { g.a.andi(A0, A0, sv); if !(cty == T_U8 && sv >= 0 && sv <= 255): norm_reg(g, A0, cty); return }
@@ -358,27 +358,6 @@ _emit_chk_idx(g *RGen, ex Expr, ty, dst uint):
  fp_addr(g, T1, d); emit_copy(g, T1, A0, esz)
  g.a.li(T0, 1); fp_addr(g, T1, d); g.a.store_sz(T0, T1, esz as int, 1)
  g.a.patch_j_here(j_oob_hi); g.a.patch_j_here(j_oob); fp_addr(g, A0, d)
-
-_emit_slice(g *RGen, ex Expr, ty, dst uint):
- d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
- bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
- if bty.kind == K_ARRAY && ex.b == NO && ex.c == NO:
-  emit_val(g, ex.a, 0); if bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g)
-  fp_addr(g, T0, d); g.a.li(T1, bty.b); st_fat_pair(&g.a, T0, A0, T1); g.a.mv(A0, T0); return
- emit_val(g, ex.a, 0); if bty.kind == K_ARRAY && bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g)
- ps = alloc_tmp(g, 4, 4); ls = alloc_tmp(g, 4, 4)
- if bty.kind == K_PTR && !is_vb { st_w_fp(g, A0, ps); g.a.li(T0, 0); st_w_fp(g, T0, ls) }
- elif bty.kind == K_ARRAY { st_w_fp(g, A0, ps); g.a.li(T0, bty.b); st_w_fp(g, T0, ls) }
- else { ld_fat_pair(&g.a, T0, T1, A0); st_w_fp(g, T0, ps); st_w_fp(g, T1, ls) }
- ss = alloc_tmp(g, 4, 4); chk = !g.unchecked && (bk_util.is_seq_kind(bty.kind) || is_vb)
- if ex.b != NO { emit_coerce(g, ex.b, T_U64, 0); if chk { trap_if(g, BR_NE, A1, ZERO, 5) }; st_w_fp(g, A0, ss) }
- else { g.a.li(A0, 0); st_w_fp(g, A0, ss) }
- if ex.c != NO { emit_coerce(g, ex.c, T_U64, 0); if chk { trap_if(g, BR_NE, A1, ZERO, 5) } } else: ld_w_fp(g, A0, ls)
- ld_w_fp(g, T0, ss)
- if chk { ld_w_fp(g, T1, ls); trap_if(g, BR_LTU, A0, T0, 5); trap_if(g, BR_LTU, T1, A0, 5) }
- ld_w_fp(g, T2, ps); g.a.sub(T1, A0, T0); esz = g.sm.ty_size(g.sm.elem_ty(ty))
- if esz != 0: emit_scale_add(&g.a, T0, T2, esz) else: g.a.mv(T0, T2)
- fp_addr(g, A0, d); st_fat_pair(&g.a, A0, T0, T1)
 
 _emit_coalesce(g *RGen, ex Expr, ty, dst uint):
  if !g.sm.is_opt(g.sm.einfo[ex.a].ty) { emit_val(g, ex.a, dst); return }

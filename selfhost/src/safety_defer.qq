@@ -16,7 +16,7 @@ rsnap_move_into(dst *RetSnap, src *RetSnap) uses alloc:
 rsnap_merge(dst *RetSnap, src *RetSnap) uses alloc:
  if !src.has: return
  if !dst.has { rsnap_move_into(dst, src); return }
- if dst.field!=0 && dst.field!=src.field: dst.field=safety_field.join_slot(dst.field,src.field)
+ if dst.field!=0 && dst.field!=src.field: dst.field=safety_rows.join_slot(dst.field,src.field)
  if dst.field!=0 && dst.own.b[0]!=src.own.b[0]: dst.field=0
  for i..src.own.b.len: push_u_uniq(&dst.own.b, src.own.b[i])
  for i..src.own.a.len: push_u_uniq(&dst.own.a, src.own.a[i])
@@ -224,7 +224,7 @@ check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=
   safety_pointee.check_local(sc,st,vid,t,cid,fi,ln,col)
  if whole && ty!=NO && vid<st.flags.len && ((st.flags[vid]&FL_PAL)!=0 || safety_field.retained_param(st,vid)):
   elem=sm.vec_buf_elem(ty)
-  if elem!=NO && sc.sum.is_owning_ty(sm,elem): safety_field.drop_retained(st,vid,fi,if implicit: 0 else: ln,col)
+  if elem!=NO && sc.sum.is_owning_ty(sm,elem): safety_field.drop_retained(sc,st,vid,fi,if implicit: 0 else: ln,col)
  if vid>=st.inv_own.len || st.inv_own[vid].own==NO: return false
  inv=st.inv_own[vid]; owner=inv.own
  if !whole && local_root_vid(sm,target)==NO:
@@ -354,7 +354,10 @@ run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State, fe *uin
  // Each active result has its own borrow slot after the real locals.
  sent = st.flags.len + sc.defer_base; pre_inv = 0
  if snap.has:
-  if safety_field.param_vec(snap.field) && snap.own.b.len>0 && snap.own.b[0]<64 { st.param_roots|=1<<snap.own.b[0]; st.param_views|=1<<snap.own.b[0] }
+  if safety_rows.param_vec(snap.field) && snap.own.b.len>0:
+   bit=safety_rows.param_bit(sc,snap.own.b[0])
+   st.param_roots|=bit
+   st.param_views|=bit
   for i..snap.own.b.len: st.borrows.push(BEdge{src=sent own=snap.own.b[i] field=snap.field})
   for i..snap.own.a.len: st.arena.push(BEdge{src=sent own=snap.own.a[i]})
   for i..snap.vids.len { v = snap.vids[i]; if i < 64 && v < st.inv_own.len && st.inv_own[v].own != NO { pre_inv |= 1 << i } }

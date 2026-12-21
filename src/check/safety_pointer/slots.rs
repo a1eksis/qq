@@ -6,7 +6,7 @@ use super::*;
 const ANY: usize = 1 << 30;
 
 impl Checker<'_> {
-    pub(super) fn pointer_path(&self, arena: &Arena, mut id: ExprId) -> (ExprId, usize) {
+    pub(in super::super) fn pointer_path(&self, arena: &Arena, mut id: ExprId) -> (ExprId, usize) {
         let mut off = 0;
         while let Expr::Field { base, .. } = arena.get_expr(id).0 {
             let Some(&ExprRes::FieldAccess(sid, slot)) = self.expr_res.get(&id) else { break };

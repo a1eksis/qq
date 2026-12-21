@@ -140,8 +140,8 @@ impl<'a> Checker<'a> {
                     && super::safety_util::std_short_name(self.mod_meta(), f.module) == Some("str") { continue; }
                 return true;
             }
-            for &(j, _, _) in &self.eff_callees[fi] {
-                if todo.contains(&j) { continue; }
+            for &(j, _, kind) in &self.eff_callees[fi] {
+                if kind == super::effects::EdgeKind::LiteralStr || todo.contains(&j) { continue; }
                 let g = &self.fns[j];
                 if g.name == "push" && g.recv.is_some_and(|s| self.is_str_buf(s)) && !g.fallible && g.ret == self.types.void
                     && g.params.len() == 1 && g.params[0].1 == self.types.str_ { continue; }
@@ -179,9 +179,9 @@ impl<'a> Checker<'a> {
 
     pub(super) fn is_str_buf(&self, sid: StructId) -> bool {
         let si = &self.types.structs[sid.0 as usize];
-        self.mod_is_std[si.module]
+        self.modules[si.module].is_std
             && si.name == "Buf"
-            && matches!(self.mod_name_list[si.module].as_str(), "str" | "std_str" | "std/str")
+            && matches!(self.modules[si.module].name.as_str(), "str" | "std_str" | "std/str")
     }
 
     fn fstr_constructor(&mut self, ctx: &FnCtx, sid: StructId, span: Span) -> Option<(FnId, TyId)> {

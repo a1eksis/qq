@@ -1,4 +1,4 @@
-/// Lambdas, generic function/type refs, iface auto-mono, and `std/par` Send checks.
+/// Lambdas, generic function/type refs, iface auto-mono, and `std/par` thread checks.
 
 import ast.*; import chk.*; import tys.*
 is_par_mod(ctx *Ctx, mi uint) bool: safety_util.std_short_name(ctx, mi) == "par"
@@ -25,19 +25,58 @@ send_container_escape(sm *Sema, ty uint) bool uses alloc:
   if safety_util.is_escape_ty0(sm, sm.tids[si.orig_s + i]): return true
  false
 
-check_send_container(sc *safety_state.SCtx, ty, fi, ln, col uint) bool uses alloc mem io:
- sm = sc.sm
- if !is_send_container(sm, ty): return false
- si = sm.structs[sm.tys[ty].a]
- for i..si.orig_n:
-  et = sm.tids[si.orig_s + i]
-  if !safety_util.is_send_ty0(sm, et):
-   if safety_util.set_has_add(&sc.seen_e134, (fi << 36) ^ (ln << 12) ^ col):
-    p1 = trust { pool.join3(&sm.ctx.sp, "'", si.orig_name, "<") }
-    msg = trust { pool.join3(&sm.ctx.sp, p1, sm.fmt_ty(et), ">' requires a Send element type") }
-    err_code(sm.ctx, "E134", fi, ln, col, msg)
-   break
+_thread_error(sc *safety_state.SCtx, ty, fi, ln, col uint, prefix, suffix str) bool uses alloc mem io:
+ if safety_util.set_has_add(&sc.seen_e134, (fi << 36) ^ (ln << 12) ^ col):
+  sm = sc.sm
+  msg = trust { pool.join3(&sm.ctx.sp, prefix, sm.fmt_ty(ty), suffix) }
+  err_code(sm.ctx, "E134", fi, ln, col, msg)
  true
+
+// The same payload can occur behind a lock and in a directly shared field.
+_thread_type(sc *safety_state.SCtx, ty, fi, ln, col uint, shared bool, seen *Vec<uint>) bool uses alloc mem io:
+ sm = sc.sm
+ if ty == NO || ty == T_ERR: return false
+ if !shared && ty < sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.SEND) == 0: return false
+ key = (ty << 1) | (if shared: 1 else: 0)
+ if safety_util.has_u(seen, key): return false
+ seen.push(key)
+ t = sm.tys[ty]; k = t.kind
+ if is_send_container(sm, ty):
+  si = sm.structs[t.a]; name = si.orig_name
+  for i..si.orig_n:
+   et = sm.tids[si.orig_s + i]
+   if !safety_util.is_send_ty0(sm, et):
+    prefix = trust { pool.join3(&sm.ctx.sp, "'", name, "<") }
+    return _thread_error(sc, et, fi, ln, col, prefix, ">' requires a Send element type")
+  if shared && !(name in "Shared","SharedLock","OneShot"):
+   return _sync_error(sc, ty, fi, ln, col)
+  // SharedLock and OneShot protect the payload with a mutex.
+  for i..si.orig_n:
+   if _thread_type(sc, sm.tids[si.orig_s+i], fi, ln, col, name=="Shared", seen): return true
+  return false
+ if k == K_STRUCT:
+  vb = sm.vec_buf_elem(ty)
+  if vb != NO: return _thread_type(sc, vb, fi, ln, col, shared, seen)
+ if shared && drop_plan.explicit_close(sm, ty): return _sync_error(sc, ty, fi, ln, col)
+ if k in K_PTR,K_OPT,K_SLICE,K_ARRAY: return _thread_type(sc, t.a, fi, ln, col, shared, seen)
+ if k == K_STRUCT:
+  si = sm.structs[t.a]
+  for i..si.f_n:
+   if _thread_type(sc, sm.sfields[si.f_s+i].ty, fi, ln, col, shared, seen): return true
+ elif k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n:
+   vi = sm.evars[ei.v_s+i]
+   for j..vi.f_n:
+    if _thread_type(sc, sm.vfields[vi.f_s+j].ty, fi, ln, col, shared, seen): return true
+ false
+
+_sync_error(sc *safety_state.SCtx, ty, fi, ln, col uint) bool uses alloc mem io:
+ _thread_error(sc, ty, fi, ln, col, "'", "' does not support shared reads (requires Sync)")
+
+check_thread_type(sc *safety_state.SCtx, ty, fi, ln, col uint, shared bool) bool uses alloc mem io:
+ use seen = vec.new<uint>()
+ _thread_type(sc, ty, fi, ln, col, shared, &seen)
 
 check_par_call_send(sc *safety_state.SCtx, fid, fi, ln, col uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || sc.skip_send: return
@@ -50,11 +89,13 @@ check_par_call_send(sc *safety_state.SCtx, fid, fi, ln, col uint) uses alloc mem
  for i..f.sub_n:
   bt = sm.substs[f.sub_s + i].ty
   if !safety_util.is_send_ty0(sm, bt):
-   if safety_util.set_has_add(&sc.seen_e134, (fi << 36) ^ (ln << 12) ^ col):
-    p1 = trust { pool.join3(&sm.ctx.sp, "'par.", bn, "' requires a Send type argument, got '") }
-    msg = trust { pool.join3(&sm.ctx.sp, p1, sm.fmt_ty(bt), "'") }
-    err_code(sm.ctx, "E134", fi, ln, col, msg)
+   prefix = trust { pool.join3(&sm.ctx.sp, "'par.", bn, "' requires a Send type argument, got '") }
+   _ = _thread_error(sc, bt, fi, ln, col, prefix, "'")
    return
+ for i..f.sub_n:
+  sub = sm.substs[f.sub_s+i]
+  shared = (bn in "shared","for_each","reduce") || (bn=="map" && sub.name=="T")
+  if check_thread_type(sc, sub.ty, fi, ln, col, shared): return
 
 ensure_iface_methods(sm *Sema, sid, iid, fi, ln, col uint) uses alloc mem io:
  if sid >= sm.structs.len || !sm.structs[sid].is_mono: return
@@ -110,7 +151,6 @@ check_generic_ref(fc *FnCtx, id uint, ex Expr, as_cal bool) uint uses alloc mem 
  if tmi == NO:
   if fc.report: err_code(sm.ctx, "E108", ex.file, ex.line, ex.col, "generic type arguments require a generic function or type")
   return T_ERR
- mono.check_priv(sm, fc.module, tmi, nm, ex.file, ex.line, ex.col, fc.report)
  targs = vec.with_cap<uint>(ex.c)
  for i..ex.c:
   targs.push(mono.resolve_ty(sm, fc.module, sm.ctx.ids[ex.b + i], fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report))
@@ -194,6 +234,7 @@ intern_tuple(sm *Sema, elems_in Vec<uint>) uint uses alloc mem:
   sid = sm.structs.len
   sm.structs.push(SInfo{module=NO orig_mod=NO f_s=fs f_n=elems.len align=1 name=k})
   sm.tup_map.set(k, sid)
+  sm.index_fields(sid)
  _tuple_layout(sm, sid)
  sm.mk_struct(sid)
 

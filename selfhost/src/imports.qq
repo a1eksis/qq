@@ -17,6 +17,22 @@ PK_ERRALIAS = 11
 PK_ASSIGN = 12
 PK_GENUM = 13
 
+outside(ctx const *Ctx, from, target uint) bool:
+ if from==target: return false
+ origin=ctx.mods[target].origin
+ origin==0 || origin!=ctx.mods[from].origin
+
+hidden(ctx const *Ctx, from, target uint, name str) bool:
+ if from==target: return false
+ if is_priv(name): return true
+ if !ctx.mods[target].has_pkg || !outside(ctx,from,target): return false
+ m=ctx.mods[target]
+ m.pkg_item(ctx,name)
+
+hidden_fn(sm const *Sema,from,fid uint,name str) bool:
+ f=&sm.fns[fid]
+ f.is_priv && f.module!=from && (is_priv(name) || outside(sm.ctx,from,f.module))
+
 resolve_imp_mod(sm *Sema, imp Import) uint uses mem:
  if imp.target!=NO: return imp.target
  sm.mod_map.get(imp.path) ?? NO
@@ -97,26 +113,26 @@ validate_imports(sm *Sema) uses alloc mem io:
    mnm = ctx.mods[tmi].name
    for j..imp.item_n:
     it = ctx.imp_items[imp.item_s + j]
-    if is_priv(it.name):
+    if is_priv(it.name) || hidden(ctx,mi,tmi,it.name):
      err_code(ctx, "E113", m.file, it.line, it.col, trust { join3(&ctx.sp, "cannot import private symbol '", it.name, "'") })
     elif !has_sym(sm, tmi, it.name, PK_ANY):
      msg = trust { join2(&ctx.sp, join3(&ctx.sp, "module '", mnm, "' has no symbol '"), join2(&ctx.sp, it.name, "'")) }
      err_code(ctx, "E108", m.file, it.line, it.col, msg)
 
-_scan_ro(sm *Sema, head uint, nm str, pk uint, out1 *uint) uint:
+_scan_ro(sm *Sema, mi, head uint, nm str, pk uint, out1 *uint) uint:
  kbuf byte[128]
  hit0 = NO; hit1 = NO; cur = head
  while cur != NO:
   nd = sm.imp_nodes[cur]
-  if _has_sym_buf(sm, nd.tmi, nm, pk, kbuf):
+  if _has_sym_buf(sm, nd.tmi, nm, pk, kbuf) && !hidden(sm.ctx,mi,nd.tmi,nm):
    if hit0 == NO: hit0 = nd.tmi
    elif hit0 != nd.tmi && hit1 == NO: hit1 = nd.tmi
   cur = nd.next
  *out1 = hit1; hit0
 
-_scan_list(sm *Sema, head uint, nm str, pk uint, fi, ln, col uint, rep bool) uint:
+_scan_list(sm *Sema, mi, head uint, nm str, pk uint, fi, ln, col uint, rep bool) uint:
  hit1 = NO
- hit0 = _scan_ro(sm, head, nm, pk, &hit1)
+ hit0 = _scan_ro(sm, mi, head, nm, pk, &hit1)
  if hit1 != NO:
   if rep:
    sp = &sm.ctx.sp
@@ -137,24 +153,24 @@ resolve_imported(sm *Sema, mi uint, nm str, pk uint, fi, ln, col uint, rep bool)
   kbuf byte[128]
   sk = key_mi_buf(kbuf, mi, nm, &sm.ctx.sp)
   if sh = sm.sel_head.get(sk):
-   r = _scan_list(sm, sh, nm, pk, fi, ln, col, rep)
+   r = _scan_list(sm, mi, sh, nm, pk, fi, ln, col, rep)
    if r != NO: return r
  gh = sm.glob_head[mi]
  if gh == NO: return NO
- _scan_list(sm, gh, nm, pk, fi, ln, col, rep)
+ _scan_list(sm, mi, gh, nm, pk, fi, ln, col, rep)
 
 /// Resolves lazy prelude `Vec` -> `std/vec` and `Buf` -> `std/str` if loaded.
 resolve_prelude(sm *Sema, mi uint, nm str, pk uint) uint uses alloc mem:
  if nm == "Vec":
   if t = sm.mod_map.get("std_vec"):
-   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk): return t
+   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk) && !hidden(sm.ctx,mi,t,nm): return t
   if t = sm.mod_map.get("vec"):
-   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk): return t
+   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk) && !hidden(sm.ctx,mi,t,nm): return t
  elif nm == "Buf":
   if t = sm.mod_map.get("std_str"):
-   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk): return t
+   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk) && !hidden(sm.ctx,mi,t,nm): return t
   if t = sm.mod_map.get("str"):
-   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk): return t
+   if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk) && !hidden(sm.ctx,mi,t,nm): return t
  NO
 
 /// Resolves an unqualified non-generic user type (local -> imports -> prelude).
@@ -196,8 +212,8 @@ lookup_err_alias(sm *Sema, mi uint, nm str) uint uses alloc mem:
  if mi >= sm.has_imp.len || sm.has_imp[mi] == 0 || is_priv(nm): return NO
  h1 = NO; itmi = NO
  if sm.sel_head.len > 0:
-  if sh = sm.sel_head.get(k0): itmi = _scan_ro(sm, sh, nm, PK_ERRALIAS, &h1)
- if itmi == NO && h1 == NO && sm.glob_head[mi] != NO: itmi = _scan_ro(sm, sm.glob_head[mi], nm, PK_ERRALIAS, &h1)
+  if sh = sm.sel_head.get(k0): itmi = _scan_ro(sm, mi, sh, nm, PK_ERRALIAS, &h1)
+ if itmi == NO && h1 == NO && sm.glob_head[mi] != NO: itmi = _scan_ro(sm, mi, sm.glob_head[mi], nm, PK_ERRALIAS, &h1)
  if h1 != NO || itmi == NO: return NO
  k1 = key_mi_buf(kbuf, itmi, nm, &sm.ctx.sp)
  sm.ealias_map.get(k1) ?? NO

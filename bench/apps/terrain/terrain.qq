@@ -1,0 +1,46 @@
+// The pending costs lie between the current cost and current + 9.
+distances(grid bytes,stride uint) Vec<word> uses alloc:
+ cost=vec.new<word>()
+ cost.grow_fill(grid.len,0xffff_ffff)
+ buckets Vec<uint>[10]
+ start=stride+1
+ cost[start]=0
+ grid[start]=0
+ buckets[0].push(start)
+ distance=0
+ pending=1
+ while pending>0:
+  slot=distance%10
+  while cell=buckets[slot].pop():
+   pending--
+   for next in [cell-1,cell+1,cell-stride,cell+stride]:
+    weight=grid[next]
+    if weight==0: continue
+    // Every way into this cell costs the same, so first discovery is final.
+    grid[next]=0
+    candidate=distance+weight
+    cost[next]=candidate as word
+    buckets[candidate%10].push(next)
+    pending++
+  distance++
+ cost
+
+main() int uses io alloc:
+ file=fs.read_buf(arg(1)) !_: return 1
+ data=file.as_str()
+ width=bytes.read_u32_le(data,0)
+ height=bytes.read_u32_le(data,4)
+ if width==0||width>2048||height==0||height>2048||data.len!=8+width*height: return 1
+ // A blocked border keeps row ends from connecting.
+ stride=width+2
+ grid=vec.zeros<byte>(stride*(height+2))
+ for y..height:
+  src=8+y*width
+  dst=(y+1)*stride+1
+  _=bytes.copy_slice(grid[dst..dst+width],data[src..src+width])
+ cost=distances(grid[..],stride)
+ output=bytes.writer_with_cap(width*height*4)
+ for y..height:
+  row=(y+1)*stride+1
+  for value in cost[row..row+width]: output.u32_le(value)
+ if io.write_all_fd(1,output.as_str()): 0 else: 1

@@ -72,8 +72,59 @@ emit_range(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  if j_end != NO { if z_reg != NO: g.a.patch_cbz_here(j_end, z_reg) else: g.a.patch_cc_here(j_end, a64_asm.CC_HS) }
  pop_loop(g)
 
+_small_unroll_body(sm *tys.Sema, s, n uint, cnt *uint) bool:
+ for i..n:
+  if *cnt >= 24: return false
+  *cnt += 1; st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
+  if k in SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER: return false
+  if k == SK_TRUST { if !_small_unroll_body(sm, st.a, st.b, cnt): return false }
+  elif k == SK_IF:
+   d = sm.ctx.ifs[st.a]
+   if !_small_unroll_body(sm, d.th_s, d.th_n, cnt) || !_small_unroll_body(sm, d.eb_s, d.eb_n, cnt): return false
+   for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if !_small_unroll_body(sm, el.b_s, el.b_n, cnt): return false }
+ true
+
+_try_unroll_lit_arr(g *AGen, st Stmt, si tys.StmtInfo) bool uses alloc mem:
+ sm = g.sm; ax = sm.ctx.exprs[st.a]; k = ax.b
+ if ax.kind != EK_ARRAY || k == 0 || k > 4 || st.flag || st.b != NO || (!g.release && st.f > 0) || st.d > 12: return false
+ it_ty = sm.einfo[st.a].ty; ity = sm.tys[it_ty]; vty = si.var_ty
+ if ity.kind != tys.K_ARRAY || k != ity.b || !is_scalar(sm, vty): return false
+ if drop_plan.has_temp(sm, st.a) || drop_plan.expr_acts(sm, st.a).1 != 0: return false
+ if g.cur_fn != NO && drop_plan.loc_drop(sm, g.cur_fn, si.var_id).kind != drop_plan.DROP_NONE: return false
+ bcnt = 0; if !_small_unroll_body(sm, st.c, st.d, &bcnt): return false
+ is_c bool[4]; cv uint[4]; slots uint[4]
+ v_int = sm.tys[vty].kind == tys.K_INT || sm.tys[vty].kind == tys.K_BOOL
+ for j..k:
+  ej = sm.ctx.ids[ax.a + j]
+  if drop_plan.has_temp(sm, ej) || drop_plan.expr_acts(sm, ej).1 != 0: return false
+  if v_int { c = a64_opt.const_u64(sm, ej); if c.ok { is_c[j] = true; cv[j] = a64_chk.norm_const(c.v, sm.tys[vty]) } }
+ m = g.tcur; r0 = 0
+ if k >= 2:
+  rest_cf = true
+  for j in 1..k { if !is_c[j] && !a64_opt.is_call_free(sm, g.cur_fn, sm.ctx.ids[ax.a + j]) { rest_cf = false; break } }
+  for j..k:
+   if is_c[j] { slots[j] = 0; continue }
+   p0 = g.a.pos(); emit_coerce(g, sm.ctx.ids[ax.a + j], vty, 0)
+   if j == 0 && rest_cf && g.esp < g.esp_lim { r0 = 9 + g.esp; g.esp++; a64_opt3.mov_norm_from_x0(g, r0, p0, vty); slots[0] = 0 }
+   else { sl = alloc_tmp(g, 8, 8); st_fp_scalar(g, 0, sl, vty); slots[j] = sl }
+  if r0 != 0: g.esp--
+ push_loop(g)
+ vr = g.loc_reg[si.var_id]
+ for j..k:
+  if j == 0 && r0 != 0 { st_loc(g, r0, si.var_id, vty) }
+  elif j == 0 && k == 1 && !is_c[0] { p0 = g.a.pos(); emit_coerce(g, sm.ctx.ids[ax.a], vty, 0); a64_opt3.st_loc_from_x0(g, si.var_id, vty, p0) }
+  elif is_c[j]:
+   if vr != 0 { g.a.mov_imm64(vr, cv[j]) }
+   elif cv[j] == 0 { st_fp_scalar(g, 31, g.loc_off[si.var_id], vty) }
+   else { g.a.mov_imm64(0, cv[j]); st_fp_scalar(g, 0, g.loc_off[si.var_id], vty) }
+  else:
+   if vr != 0 { ld_fp_scalar(g, vr, slots[j], vty) }
+   else { ld_fp_scalar(g, 0, slots[j], vty); st_fp_scalar(g, 0, g.loc_off[si.var_id], vty) }
+  emit_block(g, st.c, st.d); patch_cont(g)
+ pop_loop(g); reset_tmp(g, m); true
+
 emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
- if a64_fp.try_fast_for_iter(g, st, si): return
+ if _try_unroll_lit_arr(g, st, si) || a64_inl_cold.try_fast_append_iter(g, st, si) || a64_fp.try_fast_for_iter(g, st, si): return
  it_ty = g.sm.einfo[st.a].ty; ity = g.sm.tys[it_ty]
  sp_lid = if g.sm.ctx.exprs[st.a].kind == EK_IDENT && g.sm.einfo[st.a].rk == tys.RK_LOCAL && is_sp_param(g, g.sm.einfo[st.a].r1): g.sm.einfo[st.a].r1 else: NO
  islot = 0

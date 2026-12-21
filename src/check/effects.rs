@@ -1,19 +1,25 @@
 //! Keep type-dependent cleanup effects separate until declarations have been checked.
+use super::call::CallSite;
 use super::collect::Checker;
 use super::fx::FnCtx;
-use super::{Effects, FnId, Span};
+use super::{Effects, Expr, FnId, Span, Ty};
+
+// Keep a literal call distinct from a second call that forwards a borrowed value.
+// Both have ordinary effects. Only Drop contributes type-dependent cleanup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EdgeKind { Call, Drop, LiteralStr }
 
 impl Checker<'_> {
     pub(super) fn record_call(&mut self, ctx: &FnCtx, fid: FnId) {
-        self.effect_edge(ctx, fid, false);
+        self.effect_edge(ctx, fid, EdgeKind::Call);
     }
 
-    fn effect_edge(&mut self, ctx: &FnCtx, fid: FnId, drop: bool) {
+    fn effect_edge(&mut self, ctx: &FnCtx, fid: FnId, kind: EdgeKind) {
         if ctx.report { return; }
         self.record_caller(ctx, fid);
         if let Some(caller) = ctx.fn_id {
             let edges = &mut self.eff_callees[caller.0 as usize];
-            let edge = (fid.0 as usize, ctx.in_trust, drop);
+            let edge = (fid.0 as usize, ctx.in_trust, kind);
             if edges.last() != Some(&edge) && !edges.contains(&edge) { edges.push(edge); }
         }
     }
@@ -22,15 +28,24 @@ impl Checker<'_> {
         if ctx.report && let Some(msg) = self.invalid_close(fid) {
             self.diags.error("E116", span, msg);
         }
-        self.apply_call(ctx, fid, generic_drop);
+        self.apply_call(ctx, fid, if generic_drop { EdgeKind::Drop } else { EdgeKind::Call });
     }
 
-    pub(super) fn apply_call(&mut self, ctx: &mut FnCtx, fid: FnId, drop: bool) {
-        self.effect_edge(ctx, fid, drop);
+    pub(super) fn apply_site_call(&mut self, ctx: &mut FnCtx, fid: FnId, call: &CallSite<'_>) {
+        let f = &self.fns[fid.0 as usize];
+        let literal = !ctx.report && !ctx.in_probe && call.args.len() == 1 && f.params.len() == 1
+            && f.params[0].1 == self.types.str_ && f.recv.is_none() && f.recv_enum.is_none()
+            && matches!(call.arena.get_expr(call.args[0].value).0, Expr::Str(_))
+            && !self.fn_captures.contains_key(&fid);
+        self.apply_call(ctx, fid, if literal { EdgeKind::LiteralStr } else { EdgeKind::Call });
+    }
+
+    pub(super) fn apply_call(&mut self, ctx: &mut FnCtx, fid: FnId, kind: EdgeKind) {
+        self.effect_edge(ctx, fid, kind);
         let ci = fid.0 as usize;
         let all = self.fns[ci].effective_effects();
         if !ctx.type_subst.is_empty() && !ctx.in_probe {
-            let derived = if drop { all } else { self.drop_only.get(&ci).copied().unwrap_or(Effects::EMPTY) };
+            let derived = if kind == EdgeKind::Drop { all } else { self.drop_only.get(&ci).copied().unwrap_or(Effects::EMPTY) };
             ctx.drop_effects = ctx.drop_effects.union(if ctx.in_trust { derived.diff(Effects::MEM) } else { derived });
             ctx.used_effects = ctx.used_effects.union(all.diff(derived));
         } else {
@@ -60,11 +75,11 @@ impl Checker<'_> {
             let auto = self.drop_only.get(&fi).copied().unwrap_or(Effects::EMPTY);
             let mono = self.fn_type_subst.contains_key(&FnId(fi as u32));
             let (mut all, mut plain) = (prev, prev.diff(auto));
-            for &(ci, trusted, drop) in edges {
+            for &(ci, trusted, kind) in edges {
                 let mut ef = self.fns[ci].effective_effects();
                 if trusted { ef = ef.diff(Effects::MEM); }
                 all = all.union(ef);
-                if mono && !drop {
+                if mono && kind != EdgeKind::Drop {
                     plain = plain.union(ef.diff(self.drop_only.get(&ci).copied().unwrap_or(Effects::EMPTY)));
                 }
             }
@@ -82,7 +97,7 @@ impl Checker<'_> {
         if !calls.is_empty() {
             for (caller, callee, trusted) in calls {
                 self.link_caller(caller, callee);
-                self.eff_callees[caller.0 as usize].push((callee.0 as usize, trusted, false));
+                self.eff_callees[caller.0 as usize].push((callee.0 as usize, trusted, EdgeKind::Call));
             }
             self.propagate_effects();
         }
@@ -127,8 +142,9 @@ impl Checker<'_> {
                 let sig = &self.fns[fid.0 as usize];
                 let extra = Effects(sig.effective_effects().0 & Effects::ENFORCED.0).diff(m.effects);
                 if extra.is_empty() { continue; }
-                let sname = &self.types.structs[sid.0 as usize].name;
-                let msg = format!("method '{sname}.{}' performs effect(s) '{}' not declared on '{}'", m.name, extra.format(), iface.name);
+                let receiver = self.types.intern(Ty::Struct(*sid));
+                let iface = &self.types.ifaces[iid.0 as usize];
+                let msg = format!("method '{}.{}' performs effect(s) '{}' not declared on '{}'", self.types.display(receiver), sig.name, extra.format(), iface.name);
                 let span = self.expr_iface_box.iter().filter(|&(_, &vt)| vt as usize == idx)
                     .map(|(&id, _)| arena.get_expr(id).1).min_by_key(|s| (s.file.0, s.start));
                 self.diags.error("E116", span.unwrap_or(sig.span), msg);

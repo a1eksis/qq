@@ -4,7 +4,8 @@ import ast.*; import cli_aux.*; import pool.*; import sigs.*
 const LIMIT=5
 struct Hit: score,line uint, mod,name,sig str
 
-struct Row: line uint, mod,leaf,name,full,sig,docs str
+// Keep one qualified spelling. Its middle slice includes any method receiver.
+struct Row: line,mod_n,leaf_n uint, full,sig,docs str, prefixes uint
 struct Index: files Vec<File>, rows Vec<Row>, wp Pool
 
 new_index() Index: Index{wp=pool_new()}
@@ -21,40 +22,82 @@ modules(sp *Pool,sdir str) Vec<str>!io uses alloc io mem:
  sort_strs(&paths)
  paths
 
+_boundary(ch byte) bool: !('a'<=(ch|32)<='z'||str.is_digit(ch))
+
 // Prefixes start at a word boundary, including after '_' or '.'.
-_prefix(s,q str) bool:
+_prefix(s,q str,whole bool=false) bool:
  if q.len>s.len: return false
  // All terms are nonempty. The exact comparison below distinguishes punctuation.
  first=q[0]|32
  for i..s.len-q.len+1:
   if (s[i]|32)!=first: continue
-  if i>0 && s[i-1]!='_' && str.is_alnum(s[i-1]): continue
+  if i>0 && !_boundary(s[i-1]): continue
+  end=i+q.len
+  if whole && end<s.len && !_boundary(s[end]): continue
   if str.eq_ignore_ascii(s[i..i+q.len],q): return true
  false
 
+// Reject only impossible prefixes. Collisions still go through the full scorer.
+_pair(a,b byte) uint: 1<<((((a|32) as uint)*17+((b|32) as uint))&63)
+
+_prefixes(s str) uint:
+ if s.len<2: return 0
+ mask=_pair(s[0],s[1])
+ for i in 1..s.len-1:
+  if _boundary(s[i-1]): mask|=_pair(s[i],s[i+1])
+ mask
+
+// Long-form search words can stand for complete identifier components.
+_abbr(q str) str:
+ if str.eq_ignore_ascii(q,"buffer"): return "buf"
+ if str.eq_ignore_ascii(q,"string"): return "str"
+ if str.eq_ignore_ascii(q,"vector"): return "vec"
+ if str.eq_ignore_ascii(q,"source"): return "src"
+ if str.eq_ignore_ascii(q,"output"): return "out"
+ if str.eq_ignore_ascii(q,"destination"): return "dst"
+ ""
+
 _score(terms const *Vec<str>,mod,leaf,name,full,sig,docs str) uint:
- score=0
+ score=0; weak=false
  for q in *terms:
   if str.eq_ignore_ascii(leaf,q)||str.eq_ignore_ascii(name,q)||str.eq_ignore_ascii(full,q): score+=12
   elif _prefix(name,q): score+=6
-  elif str.eq_ignore_ascii(mod,q): score+=4
-  elif _prefix(full,q)||_prefix(sig,q): score+=2
+  elif _prefix(full,q):
+   // A module prefix is stronger when the docs also name that module.
+   if _prefix(mod,q) && _prefix(docs,mod,true): score+=5
+   elif str.eq_ignore_ascii(mod,q): score+=4
+   else: score+=2
+  elif _prefix(sig,q): score+=2
   elif _prefix(docs,q): score++
-  else: return 0
- score
+  else:
+   a=_abbr(q)
+   if a.len==0: return 0
+   weak=true
+   if str.eq_ignore_ascii(mod,a) || _prefix(name,a,true): score+=3
+   elif _prefix(sig,a,true) || (a=="dst" && _prefix(sig,"out",true)): score++
+   else: return 0
+ // Twelve points per term is the maximum. Literal hits always rank first.
+ if weak: score else: score+12*terms.len
 
 // Strict insertion keeps equal scores in module and source order.
 _offer(r Row,terms const *Vec<str>,hits *Vec<Hit>,sp *Pool) uses alloc:
- score=_score(terms,r.mod,r.leaf,r.name,r.full,r.sig,r.docs)
+ mod=r.full[..r.mod_n]
+ name=r.full[r.mod_n+1..]
+ leaf=name[name.len-r.leaf_n..]
+ score=_score(terms,mod,leaf,name,r.full,r.sig,r.docs)
  if score==0 || (hits.len==LIMIT && hits[LIMIT-1].score>=score): return
  if hits.len<LIMIT: hits.push(Hit{})
  j=hits.len-1
  while j>0&&hits[j-1].score<score { hits[j]=hits[j-1]; j-- }
- hits[j]=Hit{score r.line sp.dup(r.mod) sp.dup(r.name) sp.dup(r.sig)}
+ hits[j]=Hit{score r.line sp.dup(mod) sp.dup(name) sp.dup(r.sig)}
 
 Index.search(terms const *Vec<str>,sp *Pool,out *Buf) uses alloc:
  hits=vec.new<Hit>()
- for r in rows: _offer(r,terms,&hits,sp)
+ needed=0
+ for q in *terms:
+  if q.len>=2 && _abbr(q).len==0: needed|=_pair(q[0],q[1])
+ for i..rows.len:
+  if (rows[i].prefixes&needed)==needed: _offer(rows[i],terms,&hits,sp)
  render(&hits,true,out)
 
 Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>,sp *Pool,keep bool) uses alloc mem:
@@ -65,15 +108,17 @@ Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>
   sig.clear()
   if dl.kind==DK_FN:
    f=ctx.fndecls[dl.a]
-   if doc.skip_ast_fn(f,true): continue
+   if !doc.pub_fn(ctx,m,f): continue
    name=if f.recv.len==0: f.name else: join3(&ctx.sp,f.recv,".",f.name)
    doc.fmt_ast_fn_to(ctx,f,&sig)
-  elif dl.kind==DK_TEST || is_priv(name) || !doc.fmt_ast_decl_to(ctx,dl,true,&sig): continue
+  elif dl.kind==DK_TEST || !doc.pub_decl(dl) || !doc.fmt_ast_decl_to(ctx,dl,true,&sig): continue
   docs.clear(); _=doc.emit_doc_above(src,li,dl.line,&docs)
   full=join3(&ctx.sp,m.name,".",name)
-  _offer(Row{dl.line m.name dl.name name full sig.as_str() docs.as_str()},terms,hits,sp)
   // Parser scratch and the signature buffers are reused before the next request.
-  if keep: rows.push(Row{dl.line wp.dup(m.name) wp.dup(dl.name) wp.dup(name) wp.dup(full) wp.dup(sig.as_str()) wp.dup(docs.as_str())})
+  if keep:
+   mask=_prefixes(full)|_prefixes(sig.as_str())|_prefixes(docs.as_str())
+   rows.push(Row{dl.line m.name.len dl.name.len wp.dup(full) wp.dup(sig.as_str()) wp.dup(docs.as_str()) mask})
+  else: _offer(Row{dl.line m.name.len dl.name.len full sig.as_str() docs.as_str()},terms,hits,sp)
 
 render(hits const *Vec<Hit>,json bool,sb *Buf) uses alloc:
  if json: sb.push_byte('[')
@@ -91,22 +136,27 @@ render(hits const *Vec<Hit>,json bool,sb *Buf) uses alloc:
 
 // Both commands stream the same public declarations. Only serve keeps an SDK snapshot.
 Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,str) uses io alloc mem:
- search=terms.len!=0; hits=vec.new<Hit>(); cnt=0
+ finding=terms.len!=0; hits=vec.new<Hit>(); cnt=0
+ li=LineIdx{}
  ctx=ctx_new(); plan=query_cache.new(false)
- if as_json && !search: sb.push_byte('[')
+ toks=vec.new<tok.Tok>(); ind=vec.new<uint>(); psc=prs.scratch_new()
+ if as_json && !finding: sb.push_byte('[')
  for fp in *paths:
   if !fs.is_file(fp): continue
   stem=str.path_stem(fp); nm=fp[fp.len-stem.len-3..]
-  rok = true; src = fs.read_all(fp) !_ { rok = false; "" }
-  if !rok:
-   if search: return (nm,"qq find: cannot read module")
+  src=fs.read_all(fp) !_ {
+   if finding: return (nm,"qq find: cannot read module")
    continue
-  li=build_lines(src)
+  }
+  build_lines_into(src,&li)
   defer plan.rewind(&ctx,0)
-  ctx.silent=!search; ctx.quiet=search; fi=ctx.files.len; ctx.files.push(File{path=fp =src})
-  if search && !str.is_utf8(src): return (nm,"qq find: invalid UTF-8")
-  toks=lex.lex_vec(&ctx,fi,src); mid = prs.parse_module(&ctx, stem, fi, toks)
-  if search:
+  ctx.silent=!finding; ctx.quiet=finding; fi=ctx.files.len; ctx.files.push(File{path=fp =src})
+  if finding && !str.is_utf8(src): return (nm,"qq find: invalid UTF-8")
+  lex.Lexer{ctx=&ctx file=fi out=&toks indents=&ind}.scan()
+  mid=prs.parse_module_with(&ctx,stem,fi,&toks,&psc)
+  toks.clear()
+  if ctx.errs!=0: psc=prs.scratch_new()
+  if finding:
    if ctx.errs!=0: return (nm,"qq find: cannot parse module")
    if keep: files.push(File{wp.dup(fp) wp.dup(src)})
    collect(&ctx,mid,&li,terms,&hits,sp,keep)
@@ -124,7 +174,8 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,
    if mdoc.len > 0 { sb.push(" — "); sb.push(mdoc) }
    sb.push_byte('\n')
   cnt++
- if search: render(&hits,as_json,sb)
+ if keep: search(terms,sp,sb)
+ elif finding: render(&hits,as_json,sb)
  elif as_json: sb.push_byte(']')
  ("","")
 

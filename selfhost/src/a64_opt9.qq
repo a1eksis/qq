@@ -74,7 +74,8 @@ build_cfg9(wp *word, fx_p *Fixup, tr_p *uint, pmp *Vec<uint>, sw, body, tot, sf,
  if tot > 2048 || body >= tot: return 0
  need_pre = tot + (if tot < 512: tot else: 512); if pmp.cap < need_pre { pmp.reserve(need_pre - pmp.len) }; pmp.len = need_pre; mp = pmp.ptr; nb = 0
  trust:
-  for k in body..tot: mp[k] = 0
+  has_fx = sf < fx_n || st_tr < tr_n
+  if (tp_br as uint) == 0 || has_fx { for k in body..tot: mp[k] = 0 }
   for fi in sf..fx_n:
    fidx = fx_p[fi].idx; if fidx < sw + body || fidx >= sw + tot: continue
    fk = fx_p[fi].kind; u = fidx - sw
@@ -83,7 +84,7 @@ build_cfg9(wp *word, fx_p *Fixup, tr_p *uint, pmp *Vec<uint>, sw, body, tot, sf,
   for ti in st_tr..tr_n:
    tw = tr_p[ti]; oi = tw >> 16; if oi >= sw + body && oi < sw + tot && wp[oi - sw] == 0xd503201f: mp[oi - sw] = (if ((tw >> 5) & 31) < 16: 7 << 24 else: (8 << 24) | (tw & 31)) << 32
   first = body; while first < tot && wp[first] == 0 { first++ }; if first >= tot { return 0 }
-  if (tp_br as uint) != 0 { bs = first; nh = false; for k in first..tot { if k > bs && (tp_br[k >> 6] & (1 << (k & 63))) != 0 { nh = true }; w = wp[k] as uint; if w == 0 { mp[k] = (mp[k] & 0xffffffff00000000) | nb; continue }; if nh { mp[tot + nb] = bs | (k << 16) | (0xffffffff << 32); nb++; if nb >= 512 { return 0 }; bs = k; nh = false }; mp[k] = (mp[k] & 0xffffffff00000000) | nb; if (w & 0x1c000000) == 0x14000000 { if (w & 0xfffffc1f) == 0xd61f0000 { return 0 }; tk = mp[k] >> 56; if w == 0xd65f03c0 || (w & 0xffe0001f) == 0xd4200000 || tk == 4 || tk == 6 || tk == 10 || (w & 0xfc000000) == 0x14000000 || (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000: nh = true } }; mp[tot + nb] = bs | (tot << 16) | (0xffffffff << 32); nb++ }
+  if (tp_br as uint) != 0 { if !has_fx { for k in body..first: mp[k] = 0 }; bs = first; nh = false; for k in first..tot { if k > bs && (tp_br[k >> 6] & (1 << (k & 63))) != 0 { nh = true }; w = wp[k] as uint; if w == 0 { mp[k] = if has_fx: (mp[k] & 0xffffffff00000000) | nb else: nb; continue }; if nh { mp[tot + nb] = bs | (k << 16) | (0xffffffff << 32); nb++; if nb >= 512 { return 0 }; bs = k; nh = false }; mp[k] = if has_fx: (mp[k] & 0xffffffff00000000) | nb else: nb; if (w & 0x1c000000) == 0x14000000 { if (w & 0xfffffc1f) == 0xd61f0000 { return 0 }; tk = if has_fx: mp[k] >> 56 else: 0; if w == 0xd65f03c0 || (w & 0xffe0001f) == 0xd4200000 || tk == 4 || tk == 6 || tk == 10 || (w & 0xfc000000) == 0x14000000 || (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000: nh = true } }; mp[tot + nb] = bs | (tot << 16) | (0xffffffff << 32); nb++ }
   else { mp[first] |= 1 << 30; for k in first..tot { w = wp[k] as uint; if w == 0 || (w & 0x1c000000) != 0x14000000 { continue }; if (w & 0xfffffc1f) == 0xd61f0000 { return 0 }; tk = mp[k] >> 56; is_term = w == 0xd65f03c0 || (w & 0xffe0001f) == 0xd4200000 || tk == 4 || tk == 6 || tk == 10; is_ub = (w & 0xfc000000) == 0x14000000; is_cb = (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000; if is_ub || is_cb { t = br_tgt9(k, w); if t >= 0 && (t as uint) < tot { tu = t as uint; while tu < tot && wp[tu] == 0 { tu++ }; if tu < body || tu >= tot { return 0 }; mp[tu] |= 1 << 30 } elif is_cb { return 0 } }; if is_term || is_ub || is_cb { nx = k + 1; while nx < tot && wp[nx] == 0 { nx++ }; if nx < tot: mp[nx] |= 1 << 30 } }; k = first; while k < tot { if wp[k] == 0 { k++; continue }; if nb >= 512 { return 0 }; bs = k; k++; while k < tot && (mp[k] & (1 << 30)) == 0 { k++ }; be = k; for j in bs..be { mp[j] = (mp[j] & 0xffffffff00000000) | nb }; mp[tot + nb] = bs | (be << 16) | (0xffffffff << 32); nb++ } }
   need_all = tot + nb * 5 + tot + nb; if pmp.cap < need_all { pmp.reserve(need_all - pmp.len) }; pmp.len = need_all; mp = pmp.ptr
   o_gu = tot + nb; o_gi = tot + nb * 2; o_fu = tot + nb * 3; o_fi = tot + nb * 4; o_ud = tot + nb * 5; o_cg = o_ud + tot; any_fp = false; has_bk_bb = false
@@ -134,25 +135,8 @@ build_cfg9(wp *word, fx_p *Fixup, tr_p *uint, pmp *Vec<uint>, sw, body, tot, sf,
    mp[tot + b] = bs | (be << 16) | (s0 << 32) | (s1 << 48)
   conv = false
   if nb == 1 && !has_bk_bb { mp[o_gi] = mp[o_gu] & 0xffffffff; mp[o_fi] = mp[o_fu] & 0xffffffff; conv = true }
-  elif any_fp:
-   for _it..64:
-    ch = false; b = nb
-    while b > 0:
-     b--; bm = mp[tot + b]; s0 = (bm >> 32) & 0xffff; s1 = (bm >> 48) & 0xffff; og = 0; of = 0
-     if s0 != 0xffff { og |= mp[o_gi + s0] & 0xffffffff; of |= mp[o_fi + s0] & 0xffffffff }
-     if s1 != 0xffff { og |= mp[o_gi + s1] & 0xffffffff; of |= mp[o_fi + s1] & 0xffffffff }
-     gud = mp[o_gu + b]; fud = mp[o_fu + b]; ng = ((gud & 0xffffffff) | (og & ~(gud >> 32))) | (og << 32); nf = ((fud & 0xffffffff) | (of & ~(fud >> 32))) | (of << 32)
-     if ng != mp[o_gi + b] || nf != mp[o_fi + b] { mp[o_gi + b] = ng; mp[o_fi + b] = nf; ch = true }
-    if !ch || !has_bk_bb { conv = true; break }
-  else:
-   for _it..64:
-    ch = false; b = nb
-    while b > 0:
-     b--; bm = mp[tot + b]; s0 = (bm >> 32) & 0xffff; s1 = (bm >> 48) & 0xffff; og = 0
-     if s0 != 0xffff { og |= mp[o_gi + s0] & 0xffffffff }; if s1 != 0xffff { og |= mp[o_gi + s1] & 0xffffffff }
-     gud = mp[o_gu + b]; ng = ((gud & 0xffffffff) | (og & ~(gud >> 32))) | (og << 32)
-     if ng != mp[o_gi + b] { mp[o_gi + b] = ng; ch = true }
-    if !ch || !has_bk_bb { conv = true; break }
+  elif any_fp { for _it..64 { ch = false; b = nb; while b > 0 { b--; bm = mp[tot + b]; s0 = (bm >> 32) & 0xffff; s1 = (bm >> 48) & 0xffff; og = 0; of = 0; if s0 != 0xffff { og |= mp[o_gi + s0] & 0xffffffff; of |= mp[o_fi + s0] & 0xffffffff }; if s1 != 0xffff { og |= mp[o_gi + s1] & 0xffffffff; of |= mp[o_fi + s1] & 0xffffffff }; gud = mp[o_gu + b]; fud = mp[o_fu + b]; ng = ((gud & 0xffffffff) | (og & ~(gud >> 32))) | (og << 32); nf = ((fud & 0xffffffff) | (of & ~(fud >> 32))) | (of << 32); if ng != mp[o_gi + b] || nf != mp[o_fi + b] { mp[o_gi + b] = ng; mp[o_fi + b] = nf; ch = true } }; if !ch || !has_bk_bb { conv = true; break } } }
+  else { for _it..64 { ch = false; b = nb; while b > 0 { b--; bm = mp[tot + b]; s0 = (bm >> 32) & 0xffff; s1 = (bm >> 48) & 0xffff; og = 0; if s0 != 0xffff { og |= mp[o_gi + s0] & 0xffffffff }; if s1 != 0xffff { og |= mp[o_gi + s1] & 0xffffffff }; gud = mp[o_gu + b]; ng = ((gud & 0xffffffff) | (og & ~(gud >> 32))) | (og << 32); if ng != mp[o_gi + b] { mp[o_gi + b] = ng; ch = true } }; if !ch || !has_bk_bb { conv = true; break } } }
   if !conv: return 0
  nb
 
@@ -163,7 +147,7 @@ min_esc_fp(wp *word, body, tot uint) uint:
   for k in body..tot:
    w = wp[k] as uint; if w == 0 || w == 0xd503201f || w == 0xd65f03c0 || w == 0x910003bf || (w & 0xfe407fff) == 0xa8407bfd: continue
    if (w & 0x1c000000) == 0x14000000 { if (w & 0x7c000000) == 0x14000000 || (w & 0xff000010) == 0x54000000 || (((w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000) && (w & 31) != 29): continue; return 0 }
-   if ((w >> 5) & 31) == 29 && (((w & 0x3f800000) == 0x39000000 && (w & 31) != 29) || ((w & 0xff800000) == 0xa9000000 && (w & 31) != 29 && ((w >> 10) & 31) != 29) || (w & 0xbf800000) == 0xbd000000 || (w & 0xff800000) == 0xad000000): continue
+   if ((w >> 5) & 31) == 29 && (((w & 0x3f800000) == 0x39000000 && (w & 31) != 29) || ((w & 0x7f800000) == 0x29000000 && (w & 31) != 29 && ((w >> 10) & 31) != 29) || (w & 0xbf800000) == 0xbd000000 || (w & 0xff800000) == 0xad000000): continue
    if (w & 0xff800000) == 0x91000000 && ((w >> 5) & 31) == 29 { o = ((w >> 10) & 0xfff) << (if (w & 0x00400000) != 0: 12 else: 0); if o < mn { mn = o }; continue }
    if (w & 0xff800000) == 0x91000000 && ((w >> 5) & 31) == 31 && (w & 31) != 31 && (w & 31) != 29: return 0
    g5 = (w >> 25) & 15
@@ -444,7 +428,8 @@ _gpr_dead9_cfg(wp *word, tp *uint, tot, start, r uint, ret_x1 bool) bool:
     if w == 0xd503201f { if (tp[k >> 6] & (1 << (k & 63))) != 0 { if (tp[nw * 3 + (k >> 6)] & (1 << (k & 63))) != 0 { k += 2; continue }; if (tp[nw + (k >> 6)] & (1 << (k & 63))) != 0 && r >= 9 && r <= 17 { break }; return false }; k++; continue }
     if w == 0xd65f03c0 { if r != 0 && (r != 1 || !ret_x1) && r < 19: break else: return false }
     if (w & 0x1c000000) == 0x14000000 { if (w & 0xfc000000) == 0x94000000 { if r >= 9 && r <= 17: break else: return false }; if (w & 0xff9ffc1f) == 0xd61f0000 || (((w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000) && (w & 31) == r) { return false }; bt = br_tgt9(k, w); if bt < 0 || (bt as uint) >= tot { return false }; if (w & 0xfc000000) == 0x14000000 { k = bt as uint; continue }; if (vis[(bt as uint) >> 6] & (1 << ((bt as uint) & 63))) == 0 { if wn >= 32 { return false }; wl[wn] = bt as uint; wn++ }; k++; continue }
-    rw = peep_rw_reg(w, r); if rw == 1 { break }; if rw == 2 { return false }; k++
+    rw = if (w & 0x3f800000) == 0x39000000 { if ((w >> 5) & 31) == r: 2 elif (w & 31) != r: 0 elif (w & 0x00400000) != 0: 1 else: 2 } elif (w & 0x1f800000) == 0x11000000 { if ((w >> 5) & 31) == r: 2 elif (w & 31) == r: 1 else: 0 } elif (w & 0x1f000000) == 0x0a000000 || (w & 0x1f200000) == 0x0b000000 { if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: 2 elif (w & 31) == r: 1 else: 0 } elif (w & 0x3f200c00) == 0x38200800 { if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: 2 elif (w & 31) != r: 0 elif (w & 0x00c00000) != 0: 1 else: 2 } else { ud = cls9_gpr(w); if ud != 0xffffffff: (if (ud & (1 << r)) != 0: 2 elif ((ud >> 32) & (1 << r)) != 0: 1 else: 0) else: peep_rw_reg(w, r) }
+    if rw == 1 { break }; if rw == 2 { return false }; k++
  true
 /// Exact visited-set CFG liveness check for GPR `r` (0..30) starting at `start` (fast straight-line path, zero stack arrays).
 gpr_dead9(wp *word, tp *uint, tot, start, r uint, ret_x1 bool) bool:
@@ -455,7 +440,7 @@ gpr_dead9(wp *word, tp *uint, tot, start, r uint, ret_x1 bool) bool:
    if w == 0xd503201f { if (tp[k >> 6] & (1 << (k & 63))) != 0 { if (tp[nw * 3 + (k >> 6)] & (1 << (k & 63))) != 0 { k += 2; continue }; return (tp[nw + (k >> 6)] & (1 << (k & 63))) != 0 && r >= 9 && r <= 17 }; k++; continue }
    steps++; if w == 0xd65f03c0 { return r != 0 && (r != 1 || !ret_x1) && r < 19 }
    if (w & 0x1c000000) == 0x14000000 { if (w & 0xfc000000) == 0x94000000 { return r >= 9 && r <= 17 }; if (w & 0xff9ffc1f) == 0xd61f0000 || (((w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000) && (w & 31) == r) { return false }; if tot > 2048 { return if k > 0: peep_reg_dead(wp, tp, tot, k - 1, r, ret_x1) else: false }; if (w & 0xfc000000) == 0x14000000 { bt = br_tgt9(k, w); if bt < 0 || (bt as uint) >= tot { return false }; if (bt as uint) > k { k = bt as uint; continue } }; return _gpr_dead9_cfg(wp, tp, tot, k, r, ret_x1) }
-   rw = if (w & 0x3f800000) == 0x39000000 { if ((w >> 5) & 31) == r: 2 elif (w & 31) != r: 0 elif (w & 0x00400000) != 0: 1 else: 2 } elif (w & 0x1f800000) == 0x11000000 { if ((w >> 5) & 31) == r: 2 elif (w & 31) == r: 1 else: 0 } elif (w & 0x1f000000) == 0x0a000000 || (w & 0x1f200000) == 0x0b000000 { if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: 2 elif (w & 31) == r: 1 else: 0 } else: peep_rw_reg(w, r)
+   rw = if (w & 0x3f800000) == 0x39000000 { if ((w >> 5) & 31) == r: 2 elif (w & 31) != r: 0 elif (w & 0x00400000) != 0: 1 else: 2 } elif (w & 0x1f800000) == 0x11000000 { if ((w >> 5) & 31) == r: 2 elif (w & 31) == r: 1 else: 0 } elif (w & 0x1f000000) == 0x0a000000 || (w & 0x1f200000) == 0x0b000000 { if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: 2 elif (w & 31) == r: 1 else: 0 } elif (w & 0x3f200c00) == 0x38200800 { if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: 2 elif (w & 31) != r: 0 elif (w & 0x00c00000) != 0: 1 else: 2 } else { ud = cls9_gpr(w); if ud != 0xffffffff: (if (ud & (1 << r)) != 0: 2 elif ((ud >> 32) & (1 << r)) != 0: 1 else: 0) else: peep_rw_reg(w, r) }
    if rw == 1 { return true }; if rw == 2 { return false }; k++
  if k >= tot { return tot <= 2048 }
  if tot <= 2048: _gpr_dead9_cfg(wp, tp, tot, k, r, ret_x1) else: false
@@ -486,3 +471,24 @@ peep_latch_dup(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *V
   did, nsk = _latch_dup_run(words, fixups, trap_brs, sw, body, tot, sf, st_tr, fb0, cfg_nb)
   if !did { break }; sk = nsk; any = true
  any
+/// Hoists repeated `add tmp, rm, #d; ldr/str [rn, tmp (, lsl #s)]` chains into 1 `add tmp, rn, rm (, lsl #s)` + `[tmp, #off]`.
+peep_base_hoist(wp *word, tp *uint, tot, body uint, ret_x1 bool) bool:
+ chg = false; i = body
+ trust:
+  while i < tot:
+   w1 = wp[i] as uint; if (w1 & 0xffc00000) != 0x91000000 { i++; continue }
+   tmp = w1 & 31; rm = (w1 >> 5) & 31; d1 = (w1 >> 10) & 0xfff; if tmp >= 29 || rm >= 29 || tmp == rm { i++; continue }
+   j = i + 1; while j < tot && wp[j] == 0 { j++ }; if j >= tot || (tp[j >> 6] & (1 << (j & 63))) != 0 { i++; continue }
+   w2 = wp[j] as uint; if !((w2 & 0x3fa0ec00) == 0x38206800 || (w2 & 0xbfa0ec00) == 0xbc206800) || ((w2 >> 16) & 31) != tmp { i++; continue }
+   rn = (w2 >> 5) & 31; rt = w2 & 31; is_fp = (w2 & 0x04000000) != 0; sz = w2 >> 30; sc = if (w2 & 0x1000) != 0: sz else: 0; off1 = d1 << sc
+   if rn >= 29 || rn == tmp || (!is_fp && rt == tmp) || (off1 & ((1 << sz) - 1)) != 0 || (off1 >> sz) > 4095 { i++; continue }
+   ai uint[8]; mi uint[8]; mo uint[8]; cnt = 0; p = j + 1; stp = 0; last_q = j
+   while p < tot && stp < 48 && cnt < 8:
+    if (tp[p >> 6] & (1 << (p & 63))) != 0: break
+    wk = wp[p] as uint; if wk == 0 { p++; continue }
+    if (wk & 0xffc003ff) == (0x91000000 | (rm << 5) | tmp) { q = p + 1; while q < tot && wp[q] == 0 { q++ }; if q >= tot || (tp[q >> 6] & (1 << (q & 63))) != 0 { break }; wq = wp[q] as uint; szk = wq >> 30; sck = if (wq & 0x1000) != 0: szk else: 0; fpk = (wq & 0x04000000) != 0; offk = ((wk >> 10) & 0xfff) << sc; if ((wq & 0x3fa0ec00) == 0x38206800 || (wq & 0xbfa0ec00) == 0xbc206800) && ((wq >> 5) & 31) == rn && ((wq >> 16) & 31) == tmp && sck == sc && (fpk || (wq & 31) != tmp) && (offk & ((1 << szk) - 1)) == 0 && (offk >> szk) <= 4095 { ai[cnt] = p; mi[cnt] = q; mo[cnt] = offk >> szk; cnt++; last_q = q; p = q + 1; stp++; continue }; break }
+    if wk == 0xd503201f || wk == 0xd65f03c0 || (wk & 0x1c000000) == 0x14000000 { break }
+    ud = cls9_gpr(wk); if ud == 0xffffffff || ((ud | (ud >> 32)) & (1 << tmp)) != 0 || ((ud >> 32) & ((1 << rn) | (1 << rm))) != 0 { break }; stp++; p++
+   if cnt > 0 && gpr_dead9(wp, tp, tot, last_q + 1, tmp, ret_x1) { add_w = (0x8b000000 | (rm << 16) | (sc << 10) | (rn << 5) | tmp) as word; swp = false; if i > body && (tp[i >> 6] & (1 << (i & 63))) == 0 { pr = i - 1; while pr > body && wp[pr] == 0 && (tp[pr >> 6] & (1 << (pr & 63))) == 0 { pr-- }; w0 = wp[pr] as uint; sz0 = w0 >> 30; sc0 = if (w0 & 0x1000) != 0: sz0 else: 0; fp0 = (w0 & 0x04000000) != 0; r0 = w0 & 31; if ((w0 & 0x3fa0ec00) == 0x38206800 || (w0 & 0xbfa0ec00) == 0xbc206800) && ((w0 >> 5) & 31) == rn && ((w0 >> 16) & 31) == rm && sc0 == sc && (fp0 || (r0 != tmp && ((w0 & 0x00c00000) == 0 || (r0 != rn && r0 != rm)))) { wp[pr] = add_w; wp[i] = ((w0 & 0xc4c0001f) | 0x39000000 | (tmp << 5)) as word; swp = true } }; if !swp { wp[i] = add_w }; wp[j] = ((w2 & 0xc4c0001f) | 0x39000000 | ((off1 >> sz) << 10) | (tmp << 5)) as word; for c..cnt { wp[ai[c]] = 0; wq = wp[mi[c]] as uint; wp[mi[c]] = ((wq & 0xc4c0001f) | 0x39000000 | (mo[c] << 10) | (tmp << 5)) as word }; chg = true; i = last_q + 1; continue }
+   i++
+ chg

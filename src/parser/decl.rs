@@ -1,9 +1,10 @@
 use crate::ast::{
-    Decl, EnumVariant, ErrSetExpr, ExprId, FieldDecl, FnDecl, IfaceMethod, ImportDecl, ImportItems, Param,
+    Decl, EnumVariant, ErrSetExpr, ExprId, FieldDecl, FnDecl, IfaceMethod, Param,
     StmtId, TypeExpr,
 };
 use crate::lexer::TokKind;
 use crate::span::Span;
+use crate::types::is_scalar_type_name;
 
 use super::{BLOCK_OPTS, ITEMS_OPTS, Parser, VAL_BLOCK_OPTS};
 
@@ -31,35 +32,6 @@ fn mk_param(name: String, ty: TypeExpr, use_fields: bool, span: Span) -> Param {
 }
 
 impl Parser<'_> {
-    pub(super) fn parse_import(&mut self) -> ImportDecl {
-        let start = self.bump().span;
-        let path = if let TokKind::Str(b) = &self.cur().kind {
-            let s = String::from_utf8_lossy(b).into_owned();
-            self.bump();
-            s
-        } else {
-            let (mut p, _) = self.expect_ident("module path");
-            while self.eat(&TokKind::Slash) {
-                p.push('/');
-                p.push_str(&self.expect_ident("module path segment").0);
-            }
-            p
-        };
-        let (alias, items) = if self.eat(&TokKind::Dot) {
-            self.expect(&TokKind::Star, "`*`");
-            (None, ImportItems::All)
-        } else if self.eat(&TokKind::Colon) {
-            let mut list = vec![self.expect_ident("imported symbol")];
-            while self.eat(&TokKind::Comma) && !self.at_stmt_end() {
-                list.push(self.expect_ident("imported symbol"));
-            }
-            (None, ImportItems::List(list))
-        } else {
-            (self.eat(&TokKind::As).then(|| self.expect_ident("import alias").0), ImportItems::None)
-        };
-        ImportDecl { path, alias, items, target: None, span: self.span_from(start) }
-    }
-
     pub(super) fn parse_decl(&mut self, doc: String) -> Option<Decl> {
         let start = self.cur().span;
         self.eat(&TokKind::Pub);
@@ -114,7 +86,7 @@ impl Parser<'_> {
         }
     }
 
-    fn is_fn_decl(&mut self) -> bool {
+    pub(super) fn is_fn_decl(&mut self) -> bool {
         let mark = self.save();
         self.bump();
         self.skip_type_param_list();
@@ -175,7 +147,7 @@ impl Parser<'_> {
         let (name, _) = self.expect_ident("enum name");
         let type_params = self.parse_type_params();
         let variants = self.parse_framed(ITEMS_OPTS, Self::parse_enum_variant);
-        Decl::Enum { name, type_params, variants, doc, span: self.span_from(start) }
+        Decl::Enum { is_pkg: false, name, type_params, variants, doc, span: self.span_from(start) }
     }
 
     fn parse_enum_variant(&mut self) -> Option<EnumVariant> {
@@ -279,7 +251,7 @@ impl Parser<'_> {
         let ty = self.parse_opt_decl_type();
         self.expect(&TokKind::Eq, "`=`");
         let value = self.parse_expr();
-        Decl::Const { name, ty, value, doc, span: self.span_from(start) }
+        Decl::Const { is_pkg: false, name, ty, value, doc, span: self.span_from(start) }
     }
 
     fn parse_global(&mut self, start: Span, doc: String) -> Decl {
@@ -314,7 +286,7 @@ impl Parser<'_> {
             p.parse_field_group(&mut fields, false);
             None::<()>
         });
-        Decl::Struct { name, type_params, packed, fields, doc, span: self.span_from(start) }
+        Decl::Struct { is_pkg: false, name, type_params, packed, fields, doc, span: self.span_from(start) }
     }
 
     /// Parses `a b c` (default uint), `a b c u16`, `a: u16`, `ident byte[16]`, or `p *Task`.
@@ -410,15 +382,43 @@ impl Parser<'_> {
         let header_ends = (err_at, self.prev_span.end);
         let (mut reqs, mut ens) = self.parse_contracts(true);
         let has_ret = ret.as_ref().is_some_and(|t| !matches!(t, TypeExpr::Void));
+        if type_params.is_empty() && recv_type_params.is_empty() && self.at_typed_block(ret.as_ref()) {
+            self.remove_block_colon();
+        }
         let body = if self.at(&TokKind::Match) {
             let msp = self.cur().span; vec![self.parse_match_in(msp, has_ret)]
         } else {
             self.parse_fn_body(&mut reqs, &mut ens, has_ret)
         };
         FnDecl {
+            is_pkg: false,
             recv, recv_type_params, name, type_params, fallible, params, ret,
             err_set, header_ends, effects, reqs, ens, body, doc, span: self.span_from(start),
         }
+    }
+
+    // A typed local can look like positional fields. Only disambiguate a whole
+    // function body when its explicit, non-generic result rules out a record.
+    fn at_typed_block(&self, ret: Option<&TypeExpr>) -> bool {
+        if !self.at(&TokKind::Colon) || self.peek(1).kind != TokKind::LBrace { return false; }
+        match ret {
+            Some(TypeExpr::Named(n)) if is_scalar_type_name(n) => {}
+            Some(TypeExpr::Void) => {}
+            _ => return false,
+        }
+        let mut i = 2;
+        while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Doc(_)) { i += 1; }
+        let ty = self.peek(i + 1);
+        if !matches!(&self.peek(i).kind, TokKind::Ident(s) if s != "with" && s != "use")
+            || !matches!(&ty.kind, TokKind::Ident(s) if ty.ws_before && is_scalar_type_name(s)) { return false; }
+        i += 2;
+        if self.peek(i).kind == TokKind::LBrack && !self.peek(i).ws_before {
+            if !matches!(self.peek(i + 1).kind, TokKind::Int(_) | TokKind::Ident(_))
+                || self.peek(i + 2).kind != TokKind::RBrack { return false; }
+            i += 3;
+        }
+        matches!(self.peek(i).kind, TokKind::Semi | TokKind::Newline | TokKind::Eq)
+            && self.after_brace(1).is_some_and(|end| matches!(self.peek(end).kind, TokKind::Newline | TokKind::Semi | TokKind::Eof))
     }
 
     fn parse_fn_body(&mut self, reqs: &mut Vec<ExprId>, ens: &mut Vec<ExprId>, has_ret: bool) -> Vec<StmtId> {

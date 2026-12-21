@@ -252,7 +252,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
 
 mark_fn(g *WGen, fid uint) uses alloc { if fid != NO && fid < g.sm.fns.len && g.fn_slot[fid] == NO { g.fn_slot[fid] = g.reach.len; g.reach.push(fid) } }
 
-_mark_bi(g *WGen, bid uint):
+_mark_bi(g *WGen, bid,callee uint):
  if bid == BI_MEMZERO || bid == BI_MEMCPY { g.need_u32 = true; return }
  if bid >= BI_SIZEOF && bid <= BI_MEMCPY || bid == BI_ALIGN_UP || bid == BI_CPU_COUNT || bid == BI_DROP_VAL: return
  if bid >= BI_PUTS && bid <= BI_PRINT_F { g.rt_used |= (1 << (bid - 8)); return }
@@ -275,7 +275,7 @@ _mark_bi(g *WGen, bid uint):
  if bid == BI_SYS_RANDOM { g.rt_used |= (1 << RT_SYS_RANDOM); return }
  if bid == BI_SHA256_BLOCK { g.has_sha2 = true; return }
  if bid == BI_UMULH { g.has_umulh = true; return }
- fail_err(g, pool.join_u(&g.sm.ctx.sp, "wasm: unsupported builtin #", bid))
+ fail_err(g, bk_util.unsupported_builtin(g.sm.ctx,"wasm32",callee,bid))
 
 _walk_invs(g *WGen, st Stmt):
  if g.release || st.f == 0: return
@@ -359,7 +359,7 @@ _walk_e(g *WGen, id uint):
  elif k == EK_CALL:
   if ei.rk == RK_PUSH_FSTR { mark_fn(g, ei.r2); mark_fn(g, ei.r3) }
   _walk_e(g, ex.a); ci = g.sm.einfo[ex.a]
-  if ci.rk == RK_BUILTIN { _mark_bi(g, ci.r1); if ci.r1 == BI_DROP_VAL && ci.r2 != NO: mark_fn(g, ci.r2) }
+  if ci.rk == RK_BUILTIN { _mark_bi(g, ci.r1,ex.a); if ci.r1 == BI_DROP_VAL && ci.r2 != NO: mark_fn(g, ci.r2) }
   elif ci.rk == RK_IFACE_CALL { g.has_ind = true; wasm_iface.add_sig(g, ci.r1, ci.r2) }
   elif ci.rk != RK_FN && ci.rk != RK_METHOD && ci.rk != RK_EXTERN && ci.rk != RK_ENUM_VAL { g.has_ind = true; wasm_iface.add_ind_sig(g, ind_sig_key(g, ci.ty)) }
   for i..ex.ival:

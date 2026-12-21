@@ -29,7 +29,7 @@ struct Chunk: off, len, cap uint, live bool
 
 struct Vm:
  sm *Sema
- mem *byte
+ mem Vec<byte>
  sp, fp, hp, heap_start, ro_start, ro_hp, ro_end, call_depth, next_sync uint
  allow_os,redirect,release bool
  steps, max_steps uint
@@ -40,7 +40,7 @@ struct Vm:
  heap_live Vec<byte>
  ro_map map.StrMap
  fds, socks Vec<int>
- fn_lay_s, fn_lay_n, fn_lay_sz, lay_offs, expr_off, astack Vec<uint>
+ fn_lay_s, fn_lay_sz, lay_offs, expr_off, astack Vec<uint>
  addr_taken Vec<byte>
  clean Vec<Cleanup>
  stdout, stderr Buf
@@ -53,11 +53,11 @@ step(vm *Vm) { step_n(vm, 1) }
 loc_addr(vm *Vm, lid uint) uint: vm.fp + vm.lay_offs[vm.lay_s + lid]
 
 mem_r(vm *Vm, addr, n uint) *byte uses mem:
- if n == 0: return vm.mem
+ if n == 0: return vm.mem.ptr
  if addr < STACK_LIM || addr > MEM_END || n > MEM_END - addr { trap(vm, TRAP_MEM); return 0 as *byte }
  interp_mem.check_live(vm, addr, n)
  if vm.flow != FL_NONE: return 0 as *byte
- (vm.mem as uint + (addr - MEM_BASE)) as *byte
+ vm.mem.ptr + (addr - MEM_BASE)
 
 mem_w(vm *Vm, addr, n uint) *byte uses mem:
  p = mem_r(vm, addr, n)
@@ -120,20 +120,28 @@ wr_scalar(vm *Vm, addr, ty, v uint) uses mem:
  if vm.flow != FL_NONE: return
  x = v; memcpy(p, &x as *byte, sz)
 
+// Keep each temporary and frame slot aligned, with a distinct address even at size zero.
+pkg slot_align(al uint) uint: if al < 8: 8 elif al > 16: 16 else: al
+pkg slot_size(sz uint) uint: if sz == 0: 8 else: sz
+
+pkg Vm.temp_slot(ty uint) uint: sp_alloc(self, sm.ty_size(ty), sm.ty_align(ty))
+
 sp_alloc(vm *Vm, sz, al uint) uint:
- a = if al < 8: 8 elif al > 16: 16 else: al
- s = if sz == 0: 8 else: sz
+ a = slot_align(al)
+ s = slot_size(sz)
  if s > vm.sp || vm.sp - s < STACK_LIM { trap(vm, TRAP_STACK); return STACK_LIM }
  ns = (vm.sp - s) & (0 - a)
  if ns < STACK_LIM { trap(vm, TRAP_STACK); return STACK_LIM }
  vm.sp = ns; ns
 
-vm_bump(vm *Vm, sz, al uint) uint:
+vm_bump(vm *Vm, sz, al uint) uint uses alloc:
  a = if al < 1: 1 else: al
  if a - 1 > MEM_END || vm.hp > MEM_END - (a - 1) { trap(vm, TRAP_OOM); return 0 }
  base = pool.align_u(vm.hp, a)
  if sz > MEM_END - base { trap(vm, TRAP_OOM); return 0 }
- vm.hp = base + sz; base
+ vm.hp = base + sz
+ vm.mem.grow_zeros(vm.hp - MEM_BASE)
+ base
 
 intern_ro(vm *Vm, s str) uint uses alloc mem:
  if s.len == 0: return 0
@@ -149,19 +157,19 @@ intern_ro(vm *Vm, s str) uint uses alloc mem:
  vm.ro_map.set(s, p); p
 
 vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
- raw = alloc(MEM_SIZE); memzero(raw, MEM_SIZE)
+ // Reserve stable storage once. Only initialize memory up to the guest's high-water mark.
  vm = Vm{
-  sm=sm mem=raw sp=STACK_TOP fp=STACK_TOP hp=GLOB_BASE heap_start=MEM_END ro_start=GLOB_BASE ro_hp=GLOB_BASE ro_end=GLOB_BASE call_depth=0 next_sync=1
+  sm=sm mem=vec.with_cap<byte>(MEM_SIZE) sp=STACK_TOP fp=STACK_TOP hp=GLOB_BASE heap_start=MEM_END ro_start=GLOB_BASE ro_hp=GLOB_BASE ro_end=GLOB_BASE call_depth=0 next_sync=1
   allow_os=allow_os
   steps=0 max_steps=STEP_LIMIT flow=FL_NONE code=0 err_tag=0 ret_val=0 cur_fn=NO lay_s=0 self_slot=0 ret_skip_lid=NO
   glob_off=vec.with_cap<uint>(sm.globals.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len) argv_p=vec.with_cap<uint>(argv.len) argv_n=vec.with_cap<uint>(argv.len)
   chunks=vec.new<Chunk>() heap_live=vec.new<byte>()
   ro_map=map.str_new() fds=vec.new<int>() socks=vec.new<int>()
-  fn_lay_s=vec.with_cap<uint>(sm.fns.len) fn_lay_n=vec.zeros<uint>(sm.fns.len) fn_lay_sz=vec.zeros<uint>(sm.fns.len)
+  fn_lay_s=vec.with_cap<uint>(sm.fns.len) fn_lay_sz=vec.zeros<uint>(sm.fns.len)
   lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.zeros<byte>(sm.fns.len) clean=vec.new<Cleanup>()
   stdout=str.buf_new() stderr=str.buf_new()
  }
- for _i..sm.fns.len: vm.fn_lay_s.push(NO)
+ vm.fn_lay_s.grow_fill(sm.fns.len, NO)
  for ei..sm.einfo.len { if (sm.einfo[ei].rk == RK_FNVAL || sm.einfo[ei].rk == RK_CLOSURE) && sm.einfo[ei].r1 < vm.addr_taken.len { vm.addr_taken[sm.einfo[ei].r1] = 1 } }
  goff = 0; lim = MEM_END - GLOB_BASE
  for gi..sm.globals.len:
@@ -191,6 +199,7 @@ vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
  re = pool.align_u(vm.ro_hp + pad, 16)
  vm.ro_end = if re <= MEM_END: re else: vm.ro_hp
  vm.hp = vm.ro_end; vm.heap_start = vm.ro_end
+ vm.mem.grow_zeros(vm.hp - MEM_BASE)
  vm
 
 /// Releases VM memory, tables, buffers, and any open guest fds.
@@ -198,9 +207,9 @@ Vm.close() uses alloc io mem:
  for i..fds.len:
   if fds[i] >= 0: _=close_fd(fds[i])
  interp_net.close_all_socks(self)
- if (mem as uint) != 0 { free(mem); mem = 0 as *byte }
+ mem.close()
  glob_off.close(); ca_off.close(); argv_p.close(); argv_n.close(); ro_map.close(); fds.close(); socks.close()
- fn_lay_s.close(); fn_lay_n.close(); fn_lay_sz.close(); lay_offs.close(); expr_off.close()
+ fn_lay_s.close(); fn_lay_sz.close(); lay_offs.close(); expr_off.close()
  astack.close(); addr_taken.close(); clean.close(); chunks.close(); heap_live.close()
  stdout.close(); stderr.close()
 
@@ -276,7 +285,7 @@ _bi_run_proc(vm *Vm, ptrs, lens, argc uint) uint:
  if argc == 0 || argc > 65536: return -1 as uint
  _=mem_r(vm, ptrs, argc * 8); _=mem_r(vm, lens, argc * 8)
  if vm.flow != FL_NONE: return 0
- use args=vec.with_cap<str>(argc)
+ args=vec.with_cap<str>(argc)
  for i..argc:
   step(vm); if vm.flow!=FL_NONE: return 0
   gp=rd_u64(vm,ptrs+i*8); gn=rd_u64(vm,lens+i*8)
@@ -429,29 +438,6 @@ push_imp(vm *Vm, lid uint, init_live bool) uses alloc mem:
  if ld.kind == drop_plan.DROP_NONE || ld.cfid == NO: return
  if ld.flag_lid != NO: set_drop_flag(vm, ld.flag_lid, if init_live: 1 else: 0)
  vm.clean.push(Cleanup{is_use=true is_ptr=false s=0 n=0 off=vm.lay_offs[vm.lay_s + lid] cfid=ld.cfid lid=lid + 1 flag_lid=if ld.flag_lid != NO: ld.flag_lid + 1 else: 0})
-
-add_lay(vm *Vm, cur, sz, al uint) uint:
- a = if al < 8: 8 elif al > 16: 16 else: al; s = if sz == 0: 8 else: sz
- if cur > MEM_SIZE - (a - 1) { trap(vm, TRAP_OOM); return 0 }
- off = pool.align_u(cur, a); if s > MEM_SIZE - off { trap(vm, TRAP_OOM); return 0 }
- off + s
-
-pack_lay(vm *Vm, lt, rv *Vec<uint>, has_self bool, ret_ty uint, has_ret_lid bool) uint uses alloc mem:
- cur = if has_self: 8 else: 0
- if ret_ty != T_VOID && !has_ret_lid { cur = add_lay(vm, cur, vm.sm.ty_size(ret_ty), vm.sm.ty_align(ret_ty)); if vm.flow != FL_NONE: return 0 }
- for i..lt.len:
-  t = lt[i]; sz = vm.sm.ty_size(t); s = if sz == 0: 8 else: sz
-  cur = add_lay(vm, cur, sz, vm.sm.ty_align(t)); if vm.flow != FL_NONE: return 0
-  vm.lay_offs.push(cur - s)
- if rv != 0 as *Vec<uint> && rv.len > 0:
-  if vm.expr_off.len == 0 { vm.expr_off.reserve(vm.sm.ctx.exprs.len); for _k..vm.sm.ctx.exprs.len: vm.expr_off.push(NO) }
-  for i..rv.len:
-   rid = rv[i]; if rid >= vm.expr_off.len || vm.expr_off[rid] != NO: continue
-   rt = vm.sm.einfo[rid].ty; sz = vm.sm.ty_size(rt); s = if sz == 0: 8 else: sz
-   cur = add_lay(vm, cur, sz, vm.sm.ty_align(rt)); if vm.flow != FL_NONE: return 0
-   vm.expr_off[rid] = cur - s
- if cur > MEM_SIZE - 15 { trap(vm, TRAP_OOM); return 0 }
- pool.align_u(cur, 16)
 
 truthy(vm *Vm, v, ct uint) bool uses mem:
  if vm.sm.is_opt(ct): rd_u8(vm, v + vm.sm.ty_size(vm.sm.unwrap_opt(ct))) != 0 else: v != 0

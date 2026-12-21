@@ -1,12 +1,23 @@
 /// Shared call graph for type inference, effects and ownership summaries.
 
 import ast.*; import tys.*
-// One reverse edge per pair. Its mask distinguishes regular and drop calls
-// inside or outside trust. A function reference alone has no effects.
-record_edge(fc *chk.FnCtx,caller,callee uint,trusted,drop bool,ref_only bool=false) uses alloc:
+
+// A direct call whose only input is a string literal cannot receive a caller's view.
+_literal_only(sm *Sema,site,callee uint) bool:
+ e=&sm.ctx.exprs[site]
+ if e.ival!=1 || sm.einfo[e.a].rk!=RK_FN: return false
+ arg=&sm.ctx.cargs[e.d]
+ if arg.is_def || sm.ctx.exprs[arg.val].kind!=EK_STR: return false
+ f=&sm.fns[callee]
+ f.recv==NO && f.cap_n==0 && f.par_n==1 && sm.fparams[f.par_s].ty==T_STR
+
+// Keep one reverse edge per pair. The same callee can receive both a literal
+// and a borrowed view, so keep those calls distinct within each effect class.
+record_edge(fc *chk.FnCtx,caller,callee uint,trusted,drop bool,ref_only bool=false,site uint=NO) uses alloc:
  with fc
  k=(caller<<32)|callee
- bit=if ref_only: 0 else: 1<<(((drop as uint)<<1)|(trusted as uint))
+ literal_only=site!=NO && _literal_only(sm,site,callee)
+ bit=if ref_only: 0 else: 1<<(((literal_only as uint)<<2)|((drop as uint)<<1)|(trusted as uint))
  if seen=edge_seen.get(k):
   if (seen&bit)==bit: return
   edge_seen.set(k,seen|bit)
@@ -16,7 +27,7 @@ record_edge(fc *chk.FnCtx,caller,callee uint,trusted,drop bool,ref_only bool=fal
   cg_edges.push(chk.CgEdge{caller,cg_head[callee]}); cg_head[callee]=cg_edges.len-1
   if ref_only: return
  while eff_head.len<=caller: eff_head.push(NO)
- eff_edges.push(chk.EffEdge{callee,eff_head[caller],trusted,drop}); eff_head[caller]=eff_edges.len-1
+ eff_edges.push(chk.EffEdge{callee,eff_head[caller],trusted,drop,literal_only}); eff_head[caller]=eff_edges.len-1
 
 enqueue_callers(fc *chk.FnCtx, fi uint, dirty *Vec<byte>, pending *Vec<uint>) uses alloc:
  sm = fc.sm; use wl = vec.new<uint>(); wl.push(fi); wi = 0

@@ -1,6 +1,12 @@
-# `qq` Agent Friction & Failure Dataset (`v0.7.4`)
+# qq agent friction
 
-An empirical log of recurring first-attempt agent friction patterns observed while authoring `50,418` LOC of the self-hosted compiler (`selfhost/src/`, 142 files), `14,396` LOC of the standard library (`std/`, 43 modules at `v0.7.4`), and the multi-language benchmark corpus (`bench/agent_cost/tasks/`). Inspired by `ilo`'s `JOURNEY.md`, this dataset records the natural code an agent reached for, the exact diagnostic code, the required workaround or language fix, the measured BPE token overhead per site (`o200k_base` / `cl100k_base` via `js-tiktoken 1.0.21`), and current resolution status (`FIXED` vs `OPEN — Wave 8F+`).
+Inspired by ilo’s `JOURNEY.md`, the v0.7.4 survey covered 142 compiler files, 43 standard library modules and the [agent tasks](tasks/). Token costs refer to the cited revisions and use `o200k_base` and `cl100k_base` from `js-tiktoken 1.0.21`. A fix covers the recorded example. The linked fixtures show the limits in this checkout.
+
+## Priorities for new reports
+
+- **P0 · Ownership after a refactor.** Compare a [direct call and a local callback](../cases/callbacks.py) or an [inline loop and an extracted helper](../cases/iteration.py). Record the last valid use and the first invalidating operation.
+- **P0 · Borrowed owners.** Compare [reading an optional through `const *?T`](../cases/transfer.py) with moving its payload. For [lock guards](../cases/parallel.py), distinguish immediate scalar access from saving a pointer.
+- **P1 · Edit and retry.** Compare a [cached answer](../query_session.py) with a fresh process after the same edit. Record the [proposed byte edits](../fix_edits.py), recheck result and [affected tests](../affected.py). [Score each attempt](../README.md#source-cost-per-verified-solution) with its actual input to include diagnostic feedback in retry costs.
 
 ## Summary Matrix
 
@@ -12,11 +18,11 @@ An empirical log of recurring first-attempt agent friction patterns observed whi
 | `F04` | Optional equality `opt == none` / `none == opt` fails late in C11 emit | C11 emit | `FIXED in v0.7.3` (both orders + nested `?T` + owning temp drop) | `+2` / `+2` tok | Eliminated across all 6 backends |
 | `F05` | Narrowing casts on bounded integer results (`&`, `>>`, `%`) | `E116` | `FIXED in v0.7.4` | `+3` / `+3` tok | Eliminated for proven final masks, unsigned shifts & remainders |
 | `F06` | Unbraced `: a; b` inline multi-stmt & `: { ... }` syntax habits | `E017` / `E100` | `E017` with a byte edit for unambiguous blocks | `+1` / `+1` tok | Medium (1 repair turn for Python/Rust transfer) |
-| `F07` | 500-line per-file cap forcing artificial splits across dense modules | Policy (`<=500L`) | `POLICY — Ongoing` | Cross-module qual overhead | Low–Medium (loses `_`-private locality) |
+| `F07` | Splitting a module at the 500-line cap | Policy | Keep helpers inside the package where possible | Unmeasured | Check visibility and inferred effects after extraction |
 | `F08` | `qq safety --json` aggregates transitive `std/` `trust` into user `unsafe_blocks` | `qq safety` | `FIXED in v0.7.3` | `+80..250` tok/task if avoiding `std/` | Eliminated (`-718` `o200k` tok across 4 tasks via `root_unsafe_blocks`/`root_uses_mem`) |
 | `F09` | Explicit `use` boilerplate & rvalue/discard owner leaks (M3b-1/2/3) | `E131` / leak | `FIXED in v0.7.0–v0.7.2` | `+1` / `+1` tok (+ temp vars) | Eliminated (`-99.7%` explicit `use` in `std/`) |
 | `F10` | Untyped integer constant narrowing (`MAX = 255` used as `byte`/`word`/`f64`) | `E116` | `FIXED in v0.6.6` | `+4` / `+4` tok | Eliminated (`-485` `o200k` tok in `std/` sweep) |
-| `F11` | Disjoint sibling-field borrows & missing invalidation location | `E130` | `FIXED in v0.6.1 + v0.7.1` | `+7` / `+7` tok (clone workaround) | Eliminated (`mutation: {file,line,col}` added) |
+| `F11` | Sibling-field borrows and invalidation locations | `E130` | Fixed for proven disjoint fields | `+7` / `+7` tok (clone workaround) | Inspect `binding` and `mutation` when available |
 | `F12` | Contextual contract keywords colliding with `req`/`ens`/`inv` identifiers | `E011` / `E012` | `FIXED in v0.6.4` | `+1` / `+1` tok | Eliminated across `std/http`, `std/h2`, `selfhost/` |
 | `F13` | Nested generic `>>` / `>>=` lexing as shift operators | `E011` | `FIXED in v0.6.6` | `+1` / `+1` tok | Eliminated (`Box<Pair<uint, int>>` works bare) |
 | `F14` | Exhaustive `bool` match, `else trap()`/`else { ... }`, and OR-pattern binds | `E107` / `E018` | `FIXED in v0.6.5–v0.7.1` | `+4` / `+4` tok | Eliminated (dead `_:` arms no longer needed) |
@@ -28,7 +34,7 @@ An empirical log of recurring first-attempt agent friction patterns observed whi
 - **Observed during:** Pure-`qq` cryptography (`std/aead.qq`, `std/x25519.qq`, `std/pq.qq`) and packet slicing where key, nonce, and output slices come from non-overlapping sub-ranges of a single `byte[64]` shared-secret buffer.
 - **Natural first attempt (`29` `o200k` / `30` `cl100k`):** `aead.seal(ss[0..32], ss[32..44], aad[..], pt[..], ct[..], tag[..])?`
 - **Resolution (`v0.7.4`):** Both compilers now prove constant-range disjointness (`b <= c`) on direct literal/uint-const/omitted slices of the same local scalar array (or same `bytes`/`[]T` descriptor in a two-arg call) passed to a non-retaining function, while tightening implicit whole-array slice coercions and overlapping parameter slices (`5,400/5,400` sweep, `53/53` strict matrix cases in `bench/cases/slices.py`). Dynamically computed boundaries were outside this proof.
-- **Shared split points.** Both `write(a[..mid],a[mid..])` and the reverse order work for a local `uint` boundary when both arguments are direct slices of the same scalar array or slice. The split point stays fixed during argument evaluation. The call must be direct and non-retaining. Bounds checks still apply at runtime. Independent boundaries, shifted descriptors, calls in the bounds and pointer-bearing elements remain conservative. See `slice_split_at_local` and `slice_dynamic_oob` in `bench/cases/slices.py`.
+- **Shared split points.** `write(a[..mid],a[mid..])` can also use named views when the same local `uint` split and backing storage stay stable. Use scalar elements and a direct call that retains no inputs. Methods on an independent local record with only scalar fields can qualify too. Bounds checks still run. See `slice_split_at_local` and `slice_dynamic_oob` in the [split cases](../cases/splits.py).
 
 ### `F02` — Fresh-Owner Field & Index Projection (`E131`, `FIXED in v0.7.3` for fresh scalar/optional/index projections)
 
@@ -49,19 +55,20 @@ An empirical log of recurring first-attempt agent friction patterns observed whi
 
 The CRC32 task stores `buf[i] = (i * 37 + 17) & 255`. This takes 16 tokens with both `o200k_base` and `cl100k_base`. Version 0.7.3 required `buf[i] = ((i * 37 + 17) & 255) as byte`, which took 19 tokens. The updated task takes 85 tokens without its test and 108 including the test on both tokenizers. It prints `1331417882`.
 
-Both checkers accept the assignment when the final operation proves the value fits. A final mask also works for signed inputs. For unsigned `x uint`, both `x >> 56` and `x % 256` fit in a byte. Expressions such as `(x & 255) + 1` can exceed 255 and still need an explicit decision. See `bench/cases/constants.py` for the boundary tests.
+Both checkers accept a final mask when the result fits, including signed inputs. For `x uint`, `x >> 56` and `x % 256` fit in a byte. `(x & 255) + 1` can exceed 255.
+
+In this checkout, the [range cases](../cases/constants.py) contrast `dx int=x-320` inside `for x..640` with the same assignment under an unknown `uint` bound. Only the proven offset fits implicitly. The index and an untyped subtraction stay unsigned.
 
 ### `F06` — Inline `: a; b` and `: { ... }` Transfer Habits (`E017`, Rule Intentional)
 
 - **Observed during:** Cross-language agent authoring (`bench/agent_cost/tasks/04_kv_json/prog.qq`, `07_ringbuf/prog.qq`, and `ai.txt` draft): agents habitually write `if cond: { a; b }`, `f() uint: a = 1; a + 2`, or indented `catch:\n full:\n ...`.
 - Write `if cond { a; b }` for a block and `catch { tag: expr }` for an error handler. `: a; b` still needs braces.
-- Both compilers point at the redundant colon in `if cond: { count++ }` and offer the same edit. `--fix --atomic` rechecks the result before writing. An implicit record can also start with `{`, so ambiguous bodies are left alone. `bench/fix_edits.py` checks the byte ranges, including inside formatted strings.
+- Preview `E017` edits with `qq c --fix --dry-run --json`. `--fix --atomic` rechecks before writing. The [repair cases](../fix_edits.py) cover typed locals, formatted strings and ambiguous record literals that must stay untouched.
 
 ### `F07` — 500-Line Per-File Cap Pressure (`POLICY — Ongoing`)
 
 - **Observed during:** Scaling `selfhost/src/` (`137` files, `48,072` LOC) and `std/` (`38` modules, `12,539` LOC) under `CONTRIBUTING.md`'s strict `<= 500` LOC cap (`std/json.qq` 500L + `std/json_ext.qq` 348L; `std/regex.qq` 498L + `std/regex_ext.qq` 334L; `std/sort.qq` 500L; `selfhost/src/a64_opt.qq`..`a64_opt6.qq`; 12 `safety_*.qq` files).
-- **Friction observed:** Keeping every file `<= 500` LOC dramatically improves agent retrieval precision (`qq s`, `qq x -b N`), but splitting one logical module into two files (`mod.qq` + `mod_ext.qq`) forces helper functions that were `_`-private to become public cross-file symbols and adds module prefixes (`re.Op`, `safety_util.*`).
-- **Mitigation:** Split along cohesive phase boundaries early rather than at line 499; future package-internal visibility (distinct from `_` file-private) could preserve encapsulation across multi-file modules without loosening the 500-line readability cap.
+- **Visibility after a split.** A leading `_` limits a helper to its file. The [package cases](../cases/modules.py) show how `pkg` keeps a helper callable by siblings while direct external use gives `E113`. Public callers still declare inherited effects.
 
 ## Resolved Friction Patterns (`FIXED in v0.6.x – v0.7.3`)
 
@@ -84,7 +91,7 @@ Both checkers accept the assignment when the final operation proves the value fi
 ### `F11` — Field-Sensitive `E130` Sibling Borrows & Mutation Locations (`FIXED in v0.6.1 + v0.7.1`)
 
 - **Before (`v0.6.0`):** Holding `s = state.source` while calling `state.errors.push(err)` triggered false-positive `E130` (forcing `+7` token `str.repeat` defensive copies), and real `E130` errors pointed only to the stale use without showing which earlier write invalidated the borrow.
-- **Resolution:** Disjoint struct-field borrows landed in `v0.6.1`, and `E130` JSON diagnostics gained optional `"mutation": {"file", "line", "col"}` in `v0.7.1` across both compilers.
+- **Resolution.** The original sibling-field case was fixed in v0.6.1. `E130` gained an optional `mutation` location in v0.7.1. When available, `binding` identifies the view declaration. See `iteration_forward_chain` in the [loop cases](../cases/iteration.py) for repeated writes to one independent field.
 
 ### `F12` — Contextual `req` / `ens` / `inv` Keywords (`FIXED in v0.6.4`)
 

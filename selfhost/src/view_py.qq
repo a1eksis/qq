@@ -1,0 +1,53 @@
+/// Python expression idioms for the read-only view.
+import ast.*
+import view_expr.*
+
+_available(use v *View,name str) bool:
+ with tree
+ if v.known(name)||v.field(name): return false
+ for d in decls:
+  if d.name==name&&d.kind!=DK_TEST&&(d.kind!=DK_FN||fndecls[d.a].recv.len==0): return false
+ for m in imports: if m.kind==IK_ALL||import_alias(m)==name: return false
+ for item in imp_items: if item.name==name: return false
+ true
+
+assertion(use v *View,e Expr) bool uses alloc:
+ with tree
+ callee=exprs[e.a]
+ if callee.kind!=EK_IDENT||callee.s!="assert"||e.c!=0||tree.explicit_args(&e)!=1: return false
+ arg=cargs[e.d];cond=exprs[arg.val]
+ if arg.has_name||(cond.kind==EK_STRUCT&&cond.a==NO)||!_available(v,"assert"): return false
+ // Link the original spelling even though Python uses a statement here.
+ if pos=suggest.name_start(tree,callee): sites.push(Site{out.len pos callee.s.len})
+ v.put("assert ")
+ v.hint(view_layout.CONDITION);v.expr(arg.val);v.hint(view_layout.END)
+ true
+
+negated(use v *View,id,outer uint) bool uses alloc:
+ with tree
+ e=exprs[id]
+ if e.kind==EK_IN {view_lit.membership(v,id,outer,true);return true}
+ if e.kind!=EK_BINARY||!(e.a in BO_EQ,BO_NE): return false
+ e.a=if e.a==BO_EQ: BO_NE else: BO_EQ
+ v.binary(e,outer);true
+
+extremum(use v *View,b IfData) bool uses alloc:
+ with tree
+ op=min_max(v,b)
+ if op.len==0||!_available(v,op[..op.len-1]): return false
+ if stmts[ids[b.th_s]].line!=seen||stmts[ids[b.eb_s]].line!=seen: return false
+ c=exprs[b.cond]
+ if !v.integer_pair(c): return false
+ v.put(op);v.expr(c.b);v.put(", ");v.expr(c.c);v.put(")")
+ true
+
+// Omitted slice bounds have no neighboring space. Simple indices stay tight.
+slice_colon(use v *View,e Expr) str:
+ with tree
+ for id in [e.b,e.c]:
+  if id==NO: continue
+  t=exprs[id]
+  if t.kind==EK_UNARY&&t.a==UO_NEG: t=exprs[t.b]
+  if t.kind==EK_INT||(t.kind==EK_IDENT&&!v.field(t.s)): continue
+  return if e.b==NO: ": " elif e.c==NO: " :" else: " : "
+ ":"

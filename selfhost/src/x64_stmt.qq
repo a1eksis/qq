@@ -282,23 +282,24 @@ _emit_invs(g *XGen, st Stmt):
   call_trap(g, 6); x64_opt.patch_brs(g, b0); reset_tmp(g, m)
 
 _emit_while(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
- top = g.a.pos(); mc = g.tcur
+ top = g.a.pos(); mc = g.tcur; b0 = g.brs.len
  if !st.flag:
   if g.release || st.f == 0 { x64_vec.try_strided_byte_fill(g, st); top = g.a.pos() } else: _emit_invs(g, st)
+  x64_opt.emit_br_list(g, st.a, false); reset_tmp(g, mc); body = g.a.pos(); _push_loop(g); emit_block(g, st.b, st.c); _patch_cont(g)
   if (g.release || st.f == 0) && x64_opt2.can_rot_while(g.sm, st.a):
-   b0 = g.brs.len; x64_opt.emit_br_list(g, st.a, false); reset_tmp(g, mc)
-   body = g.a.pos(); _push_loop(g); emit_block(g, st.b, st.c); _patch_cont(g)
    b1 = g.brs.len; x64_opt.emit_br_list(g, st.a, true)
    for bi in b1..g.brs.len { _= g.a.patch_rel32(g.brs[bi], body) }; g.brs.len = b1
-   x64_opt.patch_brs(g, b0); _pop_loop(g); return
-  b0 = g.brs.len; x64_opt.emit_br_list(g, st.a, false); reset_tmp(g, mc)
-  _push_loop(g); emit_block(g, st.b, st.c); _patch_cont(g); g.a.jmp_pos(top); x64_opt.patch_brs(g, b0); _pop_loop(g); return
- ct = g.sm.einfo[st.a].ty; x64_expr.emit_val(g, st.a, 0); cslot = alloc_tmp(g, 8, 8); st64_fp(g, RAX, cslot)
- _emit_truthy(g, ct); g.a.test_(RAX, RAX); j_end = g.a.jcc_rel32(CC_E)
+  else: g.a.jmp_pos(top)
+  x64_opt.patch_brs(g, b0); _pop_loop(g); return
+ ct = g.sm.einfo[st.a].ty; cs = 0; direct = x64_inl.sm_ok_ropt(g, st.a) && x64_inl.try_inline_ropt(g, st.a, 0, true)
+ if !direct:
+  x64_expr.emit_val(g, st.a, 0); cs = alloc_tmp(g, 8, 8); st64_fp(g, RAX, cs)
+  _emit_truthy(g, ct); g.a.test_(RAX, RAX); g.brs.push(g.a.jcc_rel32(CC_E))
  _push_loop(g); wb = g.clean.len; emit_stmt_acts(g, sid)
- _bind_cond(g, ct, si.var_id, si.var_ty, cslot); push_imp(g, si.var_id, true); _emit_invs(g, st)
+ if direct: st_loc(g, RAX, si.var_id, si.var_ty) else: _bind_cond(g, ct, si.var_id, si.var_ty, cs)
+ push_imp(g, si.var_id, true); _emit_invs(g, st)
  g.loops[g.loops.len - 1].cont_base = g.clean.len; reset_tmp(g, mc); emit_block(g, st.b, st.c); _patch_cont(g); _emit_invs(g, st)
- emit_cleanups(g, wb); g.clean.len = wb; g.a.jmp_pos(top); g.a.patch_here(j_end); _pop_loop(g)
+ emit_cleanups(g, wb); g.clean.len = wb; g.a.jmp_pos(top); x64_opt.patch_brs(g, b0); _pop_loop(g)
 
 _cmp_range_idx(g *XGen, lid, ir, bmode, bval uint) { xr = if ir != 0: ir else: RAX; if ir == 0 { ld64_fp(g, RAX, g.loc_off[lid]) }; if bmode == 1 { g.a.cmp_i(xr, bval as int) } elif bmode == 2 { g.a.cmp(xr, bval) } else { ld64_fp(g, RCX, bval); g.a.cmp(xr, RCX) } }
 

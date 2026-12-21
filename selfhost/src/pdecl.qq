@@ -2,7 +2,54 @@
 
 import ast.*; import prs.*; import tok.*
 
-parse_import(p *Parser) Import uses alloc mem io:
+parse_mod(p *Parser,name str) uint uses alloc mem io:
+ im=p.ctx.imports.len; dm=p.ctx.decls.len; has_pkg=false
+ p.skip_nl()
+ while !p.at(TK_EOF):
+  bef=p.pos
+  p.skip_nl_doc()
+  if p.at(TK_EOF): break
+  if p.at(TK_IMPORT):
+   i=_parse_import(p)
+   p.ctx.imports.push(i)
+  else:
+   pkg=_eat_pkg(p)
+   d=_parse_decl(p)
+   if d.kind!=0:
+    d.end_at=_decl_end(p,bef)
+    if pkg:
+     has_pkg=true
+     d.is_pkg=true
+     if d.kind==DK_FN: p.ctx.fndecls[d.a].is_pkg=true
+    p.ctx.decls.push(d)
+  p.skip_nl()
+  if p.pos==bef && !p.at(TK_EOF) { p.bump(); p.recover_line() }
+ if p.depth_hit { p.ctx.decls.truncate(dm); has_pkg=false }
+ mid=p.ctx.mods.len
+ p.ctx.mods.push(Mod{=name file=p.file imp_s=im imp_n=p.ctx.imports.len-im decl_s=dm decl_n=p.ctx.decls.len-dm =has_pkg})
+ mid
+
+// Exclude layout and docs. The last token can span several physical lines.
+_decl_end(p *Parser, start uint) uint:
+ i=p.pos
+ while i>start:
+  i--
+  t=&p.toks[i]
+  if t.kind>TK_DOC: return t.start+t.len
+ 0
+
+// Keep pkg(...), pkg.method(...) and typed constants named pkg ordinary identifiers.
+_eat_pkg(p *Parser) bool:
+ if !p.at_id() || p.peek(0).text!="pkg": return false
+ mark=p.save()
+ p.bump()
+ if p.peek_kind(0) in TK_STRUCT,TK_PACKED,TK_ENUM,TK_CONST,TK_BANG: return true
+ if p.at(TK_FN) && p.peek_kind(1)!=TK_LPAREN: return true
+ if p.at_id() && _is_fn_decl(p): return true
+ p.restore(mark)
+ false
+
+_parse_import(p *Parser) Import:
  t = p.bump()
  ip = ""
  if p.at(TK_STR): ip = p.bump_str()
@@ -33,7 +80,7 @@ parse_import(p *Parser) Import uses alloc mem io:
  al = if p.eat(TK_AS): p.expect_id("import alias") else: ""
  Import{target=NO path=ip alias=al kind=IK_NONE line=t.line col=t.col}
 
-parse_decl(p *Parser) Decl uses alloc mem io:
+_parse_decl(p *Parser) Decl:
  ln = p.cur_line(); col = p.cur_col()
  _=p.eat(TK_PUB)
  match p.peek_kind(0):
@@ -315,6 +362,7 @@ _parse_fn(p *Parser, ln, col uint, fall bool) Decl:
  rm = p.sc.ids2.len; em = p.sc.ids3.len
  _parse_contracts(p, true)
  has_ret = rt != NO && p.ctx.tys[rt].kind != TE_VOID
+ if tp.n==0 && rtp.n==0 && phead.at_typed_block(p,rt): phead.remove_block_colon(p)
  bd = if p.at(TK_MATCH) { ms = pstmt.parse_match(p, p.cur_line(), p.cur_col(), has_ret); p.one_id(ms) } else: pstmt.parse_fn_body(p, has_ret)
  ea = commit<str>(&p.ctx.strs, &p.sc.strs, am)
  es = commit<str>(&p.ctx.strs, &p.sc.strs2, sm)

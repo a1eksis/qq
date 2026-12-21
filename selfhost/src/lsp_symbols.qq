@@ -38,6 +38,12 @@ Source.offset(ln,col uint) uint:
  if ln==0||ln>lines.nlines: return text.len
  lines.offs[ln-1]+col-1
 
+// Diagnostics start after a package modifier. The outline includes it.
+Source.begin(d Decl) uint:
+ at=offset(d.line,d.col)
+ if !d.is_pkg||at>=text.len: return at
+ str.strip_suffix(str.trim_right(text[..at]),"pkg").len
+
 Source.range(out *Buf,lo,hi uint,sel bool) uses alloc mem:
  a=sort.upper_bound_u64(lines.offs.ptr,lines.offs.len,lo)-1
  b=sort.upper_bound_u64(lines.offs.ptr,lines.offs.len,hi)-1
@@ -48,13 +54,13 @@ Source.range(out *Buf,lo,hi uint,sel bool) uses alloc mem:
  if a==b {lsp_actions.push_range(out,a,start,end);return}
  out.push(f"{{\"start\":{{\"line\":{a},\"character\":{start}}},\"end\":{{\"line\":{b},\"character\":{end}}}}}")
 
-// Stop before the next declaration, even with several declarations on one line.
-Source.end(lo,limit uint) uint uses mem:
+// Trim comments after the last token. A multiline string may itself contain a line starting with //.
+Source.end(lo,limit,end_at uint) uint uses mem:
  hi=str.trim_right(text[..limit]).len
- while hi>lo:
+ while hi>end_at:
   row=sort.upper_bound_u64(lines.offs.ptr,lines.offs.len,hi-1)-1
   at=lines.offs[row]
-  if at<=lo||!str.starts_with(str.trim_left(text[at..hi]),"//"): break
+  if at<end_at||!str.starts_with(str.trim_left(text[at..hi]),"//"): break
   hi=str.trim_right(text[..at]).len
  if hi>lo&&text[hi-1]==';': hi=str.trim_right(text[..hi-1]).len
  hi
@@ -98,17 +104,15 @@ outline(c *Ctx,root uint,uri str,opts Options) Buf uses alloc mem:
  for i..m.decl_n:
   d=c.decls[m.decl_s+i]
   if d.name.len==0&&d.kind!=DK_TEST: continue
-  lo=s.offset(d.line,d.col);limit=src.len
-  if i+1<m.decl_n:
-   next=c.decls[m.decl_s+i+1]
-   limit=s.offset(next.line,next.col)
+  lo=s.begin(d);limit=src.len
+  if i+1<m.decl_n: limit=s.begin(c.decls[m.decl_s+i+1])
   while imp<m.imp_n:
    im=c.imports[m.imp_s+imp]
    at=s.offset(im.line,im.col)
    if at>lo {limit min=at;break}
    imp++
   if lo>=limit||limit>src.len: continue
-  hi=s.end(lo,limit)
+  hi=s.end(lo,limit,d.end_at)
   if hi<=lo: continue
   p,q=_select(src,d.name,lo,hi,d.kind==DK_TEST)
   recv=if d.kind==DK_FN: c.fndecls[d.a].recv else: ""
@@ -117,7 +121,7 @@ outline(c *Ctx,root uint,uri str,opts Options) Buf uses alloc mem:
   if d.kind==DK_TEST {label.push("test ");doc.push_str_lit(d.name,&label)}
   else: label.push(d.name)
   // Include immediately attached documentation in the enclosing range.
-  if opts.tree&&d.col==1:
+  if opts.tree&&lo==s.offset(d.line,1):
    ln=d.line
    while ln>1&&str.starts_with(sigs.get_line(src,&s.lines,ln-1),"///"):
     ln--

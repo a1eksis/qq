@@ -103,7 +103,8 @@ impl Checker<'_> {
         let errs_explicit = f.err_set.as_ref().map(|e| self.resolve_err_set(mi, e, f.span, true, report));
         let (errs, declared_effects) = (errs_explicit.clone().unwrap_or_default(), self.parse_effects(&f.effects, f.span, report));
         let defaults = super::defaults::extract_param_defaults(f);
-        FnSig { id, module: mi, recv, recv_enum: None, name, params, defaults, ret, ret_inferred, fallible: f.fallible || errs_explicit.is_some(), errs_explicit, errs, declared_effects, inferred_effects: Effects::EMPTY, is_test: false, is_private: f.name.starts_with('_'), has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: f.doc.clone(), span: f.span }
+        let is_private = f.is_pkg || f.name.starts_with('_') || f.recv.as_ref().is_some_and(|n| self.modules[mi].pkg_item(n));
+        FnSig { id, module: mi, recv, recv_enum: None, name, params, defaults, ret, ret_inferred, fallible: f.fallible || errs_explicit.is_some(), errs_explicit, errs, declared_effects, inferred_effects: Effects::EMPTY, is_test: false, is_private, has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: f.doc.clone(), span: f.span }
     }
 
     pub(super) fn resolve_type_ctx(&mut self, ctx: &FnCtx, te: &TypeExpr, span: Span) -> TyId {
@@ -370,7 +371,7 @@ impl Checker<'_> {
     fn ty_to_te(&self, ty: TyId, from_mod: usize, budget: &mut u32) -> TypeExpr {
         if *budget == 0 { return TypeExpr::Void; }
         *budget -= 1;
-        let qual = |m: usize, n: &str| if m == from_mod { TypeExpr::Named(n.to_string()) } else { TypeExpr::Qual(self.mod_name_list[m].clone(), n.to_string()) };
+        let qual = |m: usize, n: &str| if m == from_mod { TypeExpr::Named(n.to_string()) } else { TypeExpr::Qual(self.modules[m].name.clone(), n.to_string()) };
         match self.types.get(ty) {
             Ty::Void | Ty::Error => TypeExpr::Void,
             Ty::Bool => TypeExpr::Named("bool".into()),

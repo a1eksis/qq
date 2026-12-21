@@ -121,8 +121,7 @@ impl Checker<'_> {
         sc.lookup(n)
     }
 
-    // Only the exact method receiver can preserve a guard. SDK Buf.push
-    // copies its input, even when lowered as direct interpolation.
+    // Mutating the protected pointee preserves its guard, not sibling views.
     pub(super) fn guard_update(&self, sc: &SCtx, sum: &SafetySummaries, id: ExprId, key: u32) -> bool {
         if sc.in_trust || sc.defer_base != 0 { return false; }
         let fid = match self.expr_res.get(&ExprId(key ^ (1 << 30))) {
@@ -130,11 +129,7 @@ impl Checker<'_> {
                 if *recv == id => *func,
             _ => return false,
         };
-        if sum.closes_slot(fid, 0) || sum.stores_to_global(fid, 0) { return false; }
-        if sum.scalar_receiver(fid) { return true; }
-        let f = &self.fns[fid.0 as usize];
-        f.name == "push" && f.recv.is_some_and(|s| self.is_str_buf(s)) && f.ret == self.types.void
-            && f.params.len() == 1 && f.params[0].1 == self.types.str_ && !sum.stores_into(fid, 0, 1)
+        !sum.closes_slot(fid, 0) && !sum.stores_to_global(fid, 0)
     }
 
     // A named pointer may write the protected value while the guard remains
@@ -236,7 +231,7 @@ impl Checker<'_> {
         self.collect_ret_vids(arena, id, id, sc, &mut vids, 0);
         if own.0.is_empty() && own.1.is_empty() && vids.is_empty() { return None; }
         let field = if own.0.len() == 1 && own.1.is_empty() {
-            self.view_slot(arena, id, *own.0.iter().next().unwrap(), sc, st)
+            self.view_slot(arena, id, *own.0.iter().next().unwrap(), sum, sc, st)
         } else { None };
         Some((arena.get_expr(id).1, id, own, vids, field))
     }

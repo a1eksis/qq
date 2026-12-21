@@ -1,27 +1,9 @@
 /// Persistent, read-only project queries. One command and one JSON reply per line.
-import ast.*; import cli_aux.*; import tys: seed_types
+import ast.*; import cli_aux.*
+import serve_watch: VerifyPool, Watch, VERIFY_BYTES, files_same
 
 _MAX_LINE=4096
 _MAX_XCACHE=64
-_MAX_WORKERS=5
-_VERIFY_BYTES=65536
-
-struct VerifyPool:
- mu,cv_go,cv_done uint
- gen,done,nthreads,ok,cursor uint
- stop,tried bool
- files *Vec<File>
- tids uint[_MAX_WORKERS]
-
-struct WatchedDir: path,resolved,entries str
-
-struct Watch:
- ready bool
- wp pool.Pool
- req_files Vec<str>
- dirs Vec<WatchedDir>
- project load.Manifest
- sdir,trusted str
 
 struct Session:
  sm tys.Sema
@@ -39,161 +21,6 @@ struct Session:
  x_pool pool.Pool
  valid,typed bool
 
-Watch.clear() uses alloc:
- ready=false; req_files.clear(); dirs.clear()
- project=load.Manifest{}; sdir=""; trusted=""; wp.rewind(pool.PoolMark{})
-
-Watch.close() uses alloc:
- req_files.close(); dirs.close(); wp.close()
-
-// Let workers cover files while the main thread resolves directories and the manifest.
-VerifyPool.check_files(scratch bytes) bool uses io mem sync:
- fs=files
- while true:
-  mutex_lock(mu)
-  i=cursor; cursor++
-  mutex_unlock(mu)
-  if i>=fs.len: break
-  if !file_same(fs[i].path,fs[i].src,scratch): return false
- true
-
-_vp_worker(arg uint) uses io mem sync:
- vp=arg as *VerifyPool; seen=0
- scratch byte[_VERIFY_BYTES]
- while true:
-  mutex_lock(vp.mu)
-  while vp.gen==seen && !vp.stop: cond_wait(vp.cv_go,vp.mu)
-  if vp.stop { mutex_unlock(vp.mu); return }
-  seen=vp.gen
-  mutex_unlock(vp.mu)
-  ok=vp.check_files(scratch[..])
-  mutex_lock(vp.mu)
-  if !ok { vp.ok=0; vp.cursor=vp.files.len }
-  vp.done++
-  if vp.done==vp.nthreads: cond_signal(vp.cv_done)
-  mutex_unlock(vp.mu)
-
-VerifyPool._free_sync() uses alloc sync:
- cond_free(cv_done); cond_free(cv_go); mutex_free(mu)
- mu=0; cv_go=0; cv_done=0
-
-VerifyPool.ensure(nfiles uint) uses alloc io mem sync:
- tried=true
- nc=cpu_count()
- if nc<=1: return
- want=if nfiles>=128: _MAX_WORKERS else: 3
- want min=nc-1
- mu=mutex_new(); cv_go=cond_new(); cv_done=cond_new()
- for k..want:
-  h=thread_spawn(_vp_worker,self as uint)
-  if h==0: break
-  tids[k]=h; nthreads++
- if nthreads==0: _free_sync()
-
-VerifyPool.start(files *Vec<File>,first uint=0) bool uses alloc io mem sync:
- if !tried && files.len>=32: ensure(files.len)
- if nthreads==0: return false
- mutex_lock(mu)
- self.files=files; ok=1; done=0; cursor=first; gen++
- cond_broadcast(cv_go)
- mutex_unlock(mu)
- true
-
-VerifyPool.finish(pre_ok bool,scratch bytes) bool uses io mem sync:
- main_ok=pre_ok && check_files(scratch)
- mutex_lock(mu)
- if !main_ok: cursor=files.len
- while done<nthreads: cond_wait(cv_done,mu)
- res=ok!=0 && main_ok
- mutex_unlock(mu)
- res
-
-VerifyPool.close() uses alloc mem sync:
- if nthreads>0:
-  mutex_lock(mu); stop=true; cond_broadcast(cv_go); mutex_unlock(mu)
-  for k..nthreads: _=thread_join(tids[k])
-  nthreads=0
- if mu!=0: _free_sync()
-
-Watch._add_dir(d str) uses alloc:
- if d.len==0: return
- for x in dirs { if x.path==d: return }
- dirs.push(WatchedDir{path=wp.dup(d)})
-
-Watch.capture(ctx const *Ctx,files *Vec<str>,sp *pool.Pool) uses alloc mem io:
- clear()
- if ctx.files.len==0 || files.len==0: return
- win=source_path.windows(files)
- for f in *files: req_files.push(source_path.input(&wp,f,win))
- project=load.discover_manifest(&wp,source_path.directory(sp,files[0],win),win)
- if project.err.len>0: return
- if project.found && fs.path_kind(pkg_cache.join_raw(sp,project.root,"qq.lock"))!=fs.PK_MISSING: return
- for i..files.len: _add_dir(source_path.directory(sp,files[i],win))
- if project.found { _add_dir(project.src_dir); _add_dir(project.root) }
- trusted=load.find_trusted_std_dir(&wp)
- sdir=if trusted.len>0: trusted else: load.find_std_dir(&wp,project)
- _add_dir(sdir)
- for i..ctx.files.len: _add_dir(if win: source_path.directory(sp,ctx.files[i].path,true) else: str.path_dir(ctx.files[i].path))
- for mi..ctx.mods.len:
-  m=ctx.mods[mi]
-  for ii..m.imp_n:
-   ip=ctx.imports[m.imp_s+ii].path
-   while str.starts_with(ip,"./"): ip=ip[2..]
-   if _=str.index_of_byte(ip,'/'):
-    if str.starts_with(ip,"std/") && !str.contains(ip[4..],"/"):
-     for dir in dirs:
-      if dir.path!=sdir && fs.path_kind(pkg_cache.join_raw(sp,dir.path,"std"))!=fs.PK_MISSING: return
-    else: return
- for i..dirs.len:
-  d=dirs[i].path
-  if fs.path_kind(d)!=fs.PK_DIR: return
-  resolved=pkg_cache.canon(&wp,d)
-  if resolved.len==0: return
-  raw=sys_read_dir(d) else return
-  entries=wp.dup(raw)
-  dirs[i]=WatchedDir{d resolved entries}
-  pkg_cache.free_str(raw)
- ready=true
-
-// Compare all files even when the root changed. None requires a full reload.
-Watch.root_same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool) ?bool uses alloc mem io sync:
- if !ready || files.len!=req_files.len: return none
- win=source_path.windows(files)
- for i..files.len:
-  if files[i]!=req_files[i] && source_path.input(sp,files[i],win)!=req_files[i]: return none
- par=vp.start(&ctx.files,1)
- start=source_path.directory(sp,files[0],win)
- // Reuse the cwd we verify below. Still check for newly created manifests.
- if !project.found && start=="." && dirs.len>0 && dirs[0].path==".":
-  start=dirs[0].resolved
-  win=source_path.volume(start)!=0
- mf=load.discover_manifest(sp,start,win)
- ok=mf.err.len==0 && mf.root==project.root && mf.src_dir==project.src_dir
- if ok && mf.found && fs.path_kind(pkg_cache.join_raw(sp,mf.root,"qq.lock"))!=fs.PK_MISSING: ok=false
- if ok && load.find_trusted_std_dir(sp)!=trusted: ok=false
- if ok && trusted.len==0 && load.find_std_dir(sp,mf)!=sdir: ok=false
- if ok:
-  for dir in dirs:
-   d=dir.path
-   // Equal names and bytes can still resolve to a different module or trusted root.
-   if fs.path_kind(d)!=fs.PK_DIR || pkg_cache.canon(sp,d)!=dir.resolved { ok=false; break }
-   raw=sys_read_dir(d) else { ok=false; break }
-   same=raw==dir.entries
-   pkg_cache.free_str(raw)
-   if !same { ok=false; break }
- scratch byte[_VERIFY_BYTES]
- root_ok=ok && file_same(ctx.files[0].path,ctx.files[0].src,scratch[..])
- if par:
-  if !vp.finish(ok,scratch[..]): return none
- elif !ok || !_files_same(&ctx.files,scratch[..],1): return none
- root_ok
-
-_files_same(loaded const *Vec<File>,scratch bytes,start uint=0) bool uses io:
- for i in start..loaded.len:
-  f=loaded[i]
-  if !file_same(f.path,f.src,scratch[..]): return false
- true
-
 Session._clear_caches() uses alloc:
  check_out.clear(); safety_out.clear(); cost_out.clear(); costs.clear(); sig.clear()
  x_map.clear(); x_vals.clear(); x_pool.rewind(pool.PoolMark{})
@@ -207,35 +34,10 @@ Session.close() uses alloc mem sync:
  check_out.close(); safety_out.close(); cost_out.close(); sig.close(); x_buf.close()
  x_map.close(); x_vals.close(); x_pool.close()
 
-// Keep the large tables allocated across revisions. Every index restarts at zero.
-clear_checker(sm *tys.Sema) uses alloc mem:
- sm.fn_sources.clear(); sm.fn_targets.clear()
- sm.ty_flags.clear(); sm.mod_has_enum.clear(); sm.fn_mdepth.clear(); sm.st_mdepth.clear(); sm.en_mdepth.clear(); sm.mono_rep.clear(); sm.lam_map.clear(); sm.seen_e114.clear(); sm.tup_map.clear()
- sm.drops.by_ty.clear(); sm.drops.call_fn.clear(); sm.drops.h_fids.clear(); sm.drops.h_tys.clear(); sm.drops.h_cs.clear(); sm.drops.h_cn.clear(); sm.drops.h_cp.clear(); sm.drops.h_map.clear()
- sm.drops.fn_has_drop.clear(); sm.drops.fn_loc_s.clear(); sm.drops.fn_loc_n.clear(); sm.drops.fn_flag_s.clear(); sm.drops.fn_flag_n.clear(); sm.drops.fn_cf_s.clear(); sm.drops.fn_cf_n.clear(); sm.drops.fn_cfs.clear()
- sm.drops.loc_drops.clear(); sm.drops.expr_act_map.clear(); sm.drops.stmt_act_map.clear(); sm.drops.branch_act_map.clear(); sm.drops.rep_map.clear(); sm.drops.unp_map.clear(); sm.drops.pend_map.clear()
- sm.drops.flag_acts.clear(); sm.drops.rep_acts.clear(); sm.drops.unp_drops.clear(); sm.drops.pend_drops.clear()
- with sm
- sm.tys.clear(); vec_elem.clear(); tcache.clear(); ucache.clear(); tids.clear(); strs.clear()
- structs.clear(); sfields.clear(); enums.clear(); evars.clear(); vfields.clear()
- ifaces.clear(); imethods.clear(); iimpls.clear(); iimpl_map.clear()
- fns.clear(); fparams.clear(); substs.clear(); caps.clear()
- globals.clear(); externs.clear(); consts.clear(); const_arrs.clear(); const_bytes.clear(); const_arr_map.clear()
- imp_nodes.clear(); sel_head.clear(); glob_head.clear(); has_imp.clear(); ealiases.clear()
- mod_map.clear(); alias_map.clear(); struct_map.clear(); enum_map.clear(); iface_map.clear(); fn_map.clear(); method_map.clear()
- glob_map.clear(); ext_map.clear(); const_map.clear(); ealias_map.clear()
- gstructs.clear(); genums.clear(); gfns.clear(); gmethods.clear()
- gstruct_map.clear(); genum_map.clear(); gfn_map.clear(); gmethod_map.clear(); gfn_names.clear(); poly_mnames.clear()
- mono_s.clear(); mono_e.clear(); mono_f.clear(); mono_m.clear()
- einfo.clear(); sinfo.clear(); pinfo.clear(); pbinds.clear()
- if_var.clear(); if_ty.clear(); elif_var.clear(); elif_ty.clear()
- main_fn=NO; mono_depth=0; gfn_bloom=0; mono_limit_hit=false; poly_mname1=""
- seed_types(sm)
-
 // A signatures-only query intentionally ignores transitive imports and their errors.
 Session.same_roots(files *Vec<str>,sp *pool.Pool) bool uses alloc mem io:
  ctx=sm.ctx
- scratch byte[_VERIFY_BYTES]
+ scratch byte[VERIFY_BYTES]
  win=source_path.windows(files); n=0
  check_paths=source_path.may_repeat(files)
  use seen=map.str_new()
@@ -248,22 +50,22 @@ Session.same_roots(files *Vec<str>,sp *pool.Pool) bool uses alloc mem io:
  sig_roots=n
  true
 
-Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io sync:
+Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool,fresh const *load.Manifest) bool uses alloc mem io sync:
  ctx=sm.ctx
  // A failed dependency can still leave every requested root complete.
  if roots && (valid || files.len<=plan.edges.len) && same_roots(files,sp): return true
- edited=false
+ reusable=false
  if !roots && valid && plan.edges.len>0 && plan.edges.len==ctx.files.len:
-  if same=watch.root_same(ctx,files,sp,&vpool):
+  if same=watch.root_same(ctx,files,sp,&vpool,fresh,plan.scoped):
    if same: return true
-   edited=true
+   reusable=true
  if typed:
   graph.clear(); flows.clear()
   ctx.original_calls.clear()
-  clear_checker(&sm)
+  sm.reset()
   plan.rewind(ctx,plan.edges.len)
   typed=false
- if edited && plan.reparse(ctx) { _clear_caches(); return true }
+ if reusable && plan.reparse(ctx) { _clear_caches(); return true }
  watch.clear()
  if roots || plan.edges.len==0: plan.rewind(ctx,0)
  elif !valid: plan.rewind(ctx,plan.edges.len)
@@ -312,11 +114,16 @@ Session.check(op str,files *Vec<str>) str uses alloc mem io:
  if !str.is_utf8(dst.as_str()) { dst.clear(); _error(dst,"invalid UTF-8 result") }
  dst.as_str()
 
-_word(s str,pos *uint) str:
+_word(s str,pos *uint,types bool=false) str:
  i=*pos
  while i<s.len && str.is_space(s[i]): i++
  st=i
- while i<s.len && !str.is_space(s[i]): i++
+ depth=0
+ while i<s.len:
+  if depth==0 && str.is_space(s[i]): break
+  if types && s[i]=='<': depth++
+  elif depth!=0 && s[i]=='>': depth--
+  i++
  *pos=i
  s[st..i]
 
@@ -339,8 +146,8 @@ Session._search_std(paths,terms const *Vec<str>,sp *pool.Pool,out *Buf) bool use
   elif fs.is_file(p): return false
  if n!=std_index.files.len: return false
  par=vpool.start(&std_index.files)
- scratch byte[_VERIFY_BYTES]
- if !par && !_files_same(&std_index.files,scratch[..]): return false
+ scratch byte[VERIFY_BYTES]
+ if !par && !files_same(&std_index.files,scratch[..]): return false
  // Workers only read files. Search the independent rows while they run.
  mark=out.len
  std_index.search(terms,sp,out)
@@ -371,14 +178,17 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
  pos=0; op=_word(line,&pos)
  if op=="find" { _find(line,&pos,sp,out); return false }
  named=op in "x","refs","impact","ownership"
- name=if named: _word(line,&pos) else: ""
+ name=if named: _word(line,&pos,op=="ownership") else: ""
  opt=_word(line,&pos)
  if op=="cost" && opt=="--fn":
-  named=true; name=_word(line,&pos); opt=_word(line,&pos)
- cap=0; bad=false; tests=false; count=false
+  named=true; name=_word(line,&pos,true); opt=_word(line,&pos)
+ cap=0; bad=false; tests=false; count=false; full=false
  if op=="x" && opt in "-b","--bytes":
   cap=str.parse_u64(_word(line,&pos)) !_ { 0 }
   bad=cap<4 || _word(line,&pos).len>0
+ elif op=="ownership" && opt=="--full":
+  full=true
+  bad=_word(line,&pos).len>0
  elif op in "refs","impact":
   while opt.len>0:
    if op=="impact" && opt=="--tests": tests=true
@@ -387,12 +197,13 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
    opt=_word(line,&pos)
  elif opt.len>0: bad=true
  if bad || (!named && !(op in "c","s","safety","cost")) || (named && (name.len==0 || name[0]=='-')):
-  _error(out,"expected c | safety | cost [--fn Name] | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | ownership Name | find TERMS...")
+  _error(out,"expected c | safety | cost [--fn Name] | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | ownership Name [--full] | find TERMS...")
   return false
- msg=resolve_inputs(sp,files)
+ fresh=load.Manifest{}
+ msg=resolve_inputs(sp,files,&fresh)
  if msg.len>0 { _error(out,msg); return false }
  ctx=sm.ctx
- if !refresh(files,sp,op=="s"):
+ if !refresh(files,sp,op=="s",&fresh):
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out)
   else: _error(out,"cannot load project")
   return false
@@ -409,6 +220,7 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
  xk_s=""
  if op=="x": xk_s=pool.join3(sp,name,":",pool.fmt_u(sp,cap))
  elif op=="impact": xk_s=pool.join3(sp,if tests: "impact tests " else: "impact ",name,if count: " --count" else: "")
+ elif full: xk_s=pool.join3(sp,"ownership ",name," --full")
  elif count: xk_s=pool.join3(sp,"refs ",name," --count")
  else: xk_s=pool.join3(sp,op," ",name)
  if idx=x_map.get(xk_s):
@@ -428,11 +240,13 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
    else: out.push("}\n")
   _swap_defaults(ctx,true)
  elif op=="ownership":
-  if !typed { _begin_typed(); _swap_defaults(ctx,true) }
+  check_now=full || !typed
+  if check_now: _begin_typed()
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out,false)
   else:
-   err=ownership.report(&sm,&flows,name,true,out)
+   err=ownership.report(&sm,&flows,name,true,out,&costs,full)
    if err.len>0: query_error_json(name,err,out)
+  if check_now: _swap_defaults(ctx,true)
  elif op=="refs":
   out.push("{\"ok\":true,\"out\":")
   refs.format_refs(ctx,name,count,true,out)
@@ -462,7 +276,11 @@ _reply(sess *Session,line str,long bool,st,n uint,out *Buf) bool uses alloc mem 
 run(st,n uint) int uses io alloc mem sync:
  for i in st..n { if str.starts_with(os.argv(i),"-"): return err_flag("serve",os.argv(i)) }
  ctx=ctx_new(); defer close_ctx_srcs(&ctx)
- use sess=Session{sm=tys.sema_new(&ctx) plan=query_cache.new(true) watch=Watch{wp=pool.pool_new()} std_index=find.new_index() x_map=map.str_new() x_pool=pool.pool_new()}
+ use sess=Session{
+  sm=tys.sema_new(&ctx) plan=query_cache.new(true)
+  watch=Watch{wp=pool.pool_new()} std_index=find.new_index()
+  x_map=map.str_new() x_pool=pool.pool_new()
+ }
  use out=str.buf_new()
  use line=str.buf_new()
  data byte[4096]; long=false

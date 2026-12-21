@@ -84,8 +84,15 @@ test "reader": assert(read() == 3)
         assert json.loads(err) == {"ok": False, "err": "not found", "query": "missing"}
     owned = run("ownership", "A.read", "--json", "client.qq", cwd=tmp)
     assert json.loads(owned)["params"] == ["self"]
-    replies = run("serve", "client.qq", stdin="ownership A.read\nownership A.read\n", cwd=tmp)
-    assert replies == owned * 2
+    full = run("ownership", "A.read", "--full", "--json", "client.qq", cwd=tmp)
+    assert json.loads(full)["sig"] == "A.read() uint"
+    assert "A.read() uint" in run("ownership", "A.read", "--full", "client.qq", cwd=tmp)
+    run("ownership", "A.read", "--full", "--full", "--json", "client.qq", cwd=tmp, code=2)
+    for target in ("client.get<A>", "client.get<B>"):
+        row = json.loads(run("ownership", target, "--full", "--json", "client.qq", cwd=tmp))
+        assert row["name"] == target and row["params"] == ["x"]
+    commands = "ownership A.read\nownership A.read --full\n"
+    assert run("serve", "client.qq", stdin=commands * 2, cwd=tmp) == (owned + full) * 2
     for name, reason in (("leaf", "ambiguous"), ("get", "generic")):
         err = run("ownership", name, "--json", "client.qq", cwd=tmp, code=1)
         assert reason in json.loads(err)["err"]
@@ -148,6 +155,8 @@ test "π\\x00\\t\\xff": assert(true)
     run("check", "--stack-limit", str(limit - 1), "unit.qq", cwd=tmp, code=1)
     assert all(unit["unit." + name]["stack_est_bytes"] is None for name in ("rec", "apply", "via"))
     assert unit["unit.apply"]["has_indirect_call"] and not unit["unit.via"]["has_indirect_call"]
+    app = json.loads(run("ownership", "apply", "--full", "--json", "unit.qq", cwd=tmp))
+    assert app["stack_est_bytes"] is None and app["has_indirect_call"]
     assert unit["unit.scratch"]["alloc_sites"] == unit["unit.scratch"]["realloc_sites"] == 1
     assert unit["unit.wrap"]["alloc_sites"] == 0 and "alloc" in unit["unit.wrap"]["inferred_effects"]
     callback, = (r for r in unit.values() if r["kind"] == "lambda")
@@ -164,8 +173,11 @@ limits(lo, hi uint) Limits: Limits{min = lo, max = hi}
 clip(n, min = 2, max = 6) uint { n max= min; n min= max; n }
 struct Pair: min, value uint
 pair(min, value uint) Pair: Pair{min = value}
+edge() uint!bad: 1
+tail(s str) str!bad: s[edge()?..]
 main():
  p = pair(3,8)
+ assert((tail("ab") !bad: "")=="b")
  assert(p.min == 8 && p.value == 0)
  assert(clip(4 min=2 max=3) == clip(4, min=2, max=3))
 """)
@@ -206,6 +218,7 @@ def check(qq, tmp):
             fresh = query("ownership store", fresh=True)
             assert fresh["may_store"] == [{"into": dst, "from": ["s"]} for dst in targets], fresh
             assert query("ownership store") == query("ownership store") == fresh
+            assert query("ownership store --full")["may_store"] == fresh["may_store"]
         entry.write_text(src)
     check_cost(run, tmp)
     files = ("client.qq", "lib.qq", "rev.qq")

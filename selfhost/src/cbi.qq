@@ -307,7 +307,7 @@ _emit_bi(g *CGen, ex ast.Expr, rty, bid, cty_ uint):
   fn_ = if bid == BI_POPCNT: "qq_popcnt(" elif bid == BI_CLZ: "qq_clz(" elif bid == BI_CTZ: "qq_ctz(" elif bid == BI_BSWAP32: "qq_bswap32(" else: "qq_bswap64("
   _eb_call1(g, fn_, ex, t0, ")"); return
  if bid == BI_SYS_RANDOM { _eb_call2(g, "qq_sys_random((uint8_t*)(", ex, ast.NO, "),", T_U64, ")"); return }
- if bid == BI_ASM_U32 { w(g, "\n#error \"asm_u32 is only supported on aarch64\"\n"); return }
+ if bid == BI_ASM_U32 { w(g, "\n#error \"asm_u32 is unavailable in C11 output\"\n"); return }
  if bid == BI_SHA256_BLOCK:
   m0 = g.eb.len; _a_eb(g, ex, 0, ast.NO); n0 = g.eb.len - m0; m1 = g.eb.len; _a_eb(g, ex, 1, ast.NO); n1 = g.eb.len - m1
   w(g, "qq_sha256_block((void*)("); eb_span_w(g, m0, n0); w(g, "),(const void*)("); eb_span_w(g, m1, n1); w(g, "));\n"); g.eb.len = m0; return
@@ -379,27 +379,28 @@ _emit_push_fstr(g *CGen, ex ast.Expr, ei, ci ExprInfo):
   m = g.eb.len; emit_fstr(g, fex, fei); tb_n = g.eb.len - m
   w(g, "qqf_"); wu(g, ei.r2); wb(g, '('); w_tm(g, rp_tm); w(g, ",&"); eb_span_w(g, m, tb_n); w(g, ");qqf_"); wu(g, ei.r3); w(g, "(&"); eb_span_w(g, m, tb_n); w(g, ");\n")
   g.eb.len = m; return
- vals = vec.with_cap<uint>(fex.c); akinds = vec.with_cap<uint>(fex.c)
+ vals = vec.with_cap<uint>(fex.c)
  for i..fex.c:
   pe = g.sm.ctx.ids[fex.a + i]
-  if pe == ast.NO { vals.push(ast.NO); akinds.push(0); continue }
+  if pe == ast.NO { vals.push(ast.NO); continue }
   pfid = g.sm.tids[fei.ord_s + i]; pt = g.sm.fparams[g.sm.fns[pfid].par_s].ty
-  ak = fstr.alias_kind(g.sm, g.sm.einfo[pe].ty, bsid); tm = next_tmp(g); m = g.eb.len
+  tm = next_tmp(g); m = g.eb.len
   if g.sm.is_ptr(pt):
    pts = cgen.cty(g, pt)
    if g.sm.is_ptr(g.sm.einfo[pe].ty) { cval.emit_expr(g, pe); w(g, pts); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
    elif is_addr(g, pe) { cval.emit_lval(g, pe); w(g, pts); wb(g, ' '); w_tm(g, tm); w(g, "=&("); eb_flush(g, m); w(g, ");\n") }
    else { cval.emit_expr(g, pe); btm = next_tmp(g); w(g, bts); wb(g, ' '); w_tm(g, btm); wb(g, '='); eb_flush(g, m); wb(g, ';'); w(g, pts); wb(g, ' '); w_tm(g, tm); w(g, "=&"); w_tm(g, btm); w(g, ";\n") }
   else { cval.emit_coerce(g, pe, pt); w(g, cgen.cty(g, pt)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
-  vals.push(tm); akinds.push(ak)
+  vals.push(tm)
  tgt = rp_tm; al_tm = ast.NO; tb_tm = ast.NO
  if need_alias:
   est = fstr_push.fstr_est(g.sm.ctx, fex)
   rp_u = next_tmp(g); rc_u = next_tmp(g); al_tm = next_tmp(g); tb_tm = next_tmp(g); tgt = next_tmp(g)
   w(g, "uintptr_t "); w_tm(g, rp_u); w(g, "=(uintptr_t)"); w_tm(g, rp_tm); w(g, "->qqm_ptr;uint64_t "); w_tm(g, rc_u); wb(g, '='); w_tm(g, rp_tm); w(g, "->qqm_cap;int "); w_tm(g, al_tm); w(g, "=0;\n")
   for i..fex.c:
-   if akinds[i] == 1 { w(g, "if("); w_tm(g, vals[i]); w(g, ".len!=0&&((uintptr_t)"); w_tm(g, vals[i]); w(g, ".ptr-"); w_tm(g, rp_u); w(g, ")<"); w_tm(g, rc_u); w(g, "){"); w_tm(g, al_tm); w(g, "=1;}\n") }
-   elif akinds[i] == 2 { w(g, "if((uintptr_t)"); w_tm(g, vals[i]); w(g, "==(uintptr_t)"); w_tm(g, rp_tm); w(g, "||("); w_tm(g, vals[i]); w(g, "->qqm_len!=0&&((uintptr_t)"); w_tm(g, vals[i]); w(g, "->qqm_ptr-"); w_tm(g, rp_u); w(g, ")<"); w_tm(g, rc_u); w(g, ")){"); w_tm(g, al_tm); w(g, "=1;}\n") }
+   ak = fstr.alias_kind(g.sm, g.sm.ctx.ids[fex.a + i], bsid)
+   if ak == 1 { w(g, "if("); w_tm(g, vals[i]); w(g, ".len!=0&&((uintptr_t)"); w_tm(g, vals[i]); w(g, ".ptr-"); w_tm(g, rp_u); w(g, ")<"); w_tm(g, rc_u); w(g, "){"); w_tm(g, al_tm); w(g, "=1;}\n") }
+   elif ak == 2 { w(g, "if((uintptr_t)"); w_tm(g, vals[i]); w(g, "==(uintptr_t)"); w_tm(g, rp_tm); w(g, "||("); w_tm(g, vals[i]); w(g, "->qqm_len!=0&&((uintptr_t)"); w_tm(g, vals[i]); w(g, "->qqm_ptr-"); w_tm(g, rp_u); w(g, ")<"); w_tm(g, rc_u); w(g, ")){"); w_tm(g, al_tm); w(g, "=1;}\n") }
   w(g, bts); wb(g, ' '); w_tm(g, tb_tm); w(g, "={0};"); w(g, bts); w(g, " *"); w_tm(g, tgt); wb(g, '='); w_tm(g, rp_tm); w(g, ";if("); w_tm(g, al_tm); w(g, "){"); w_tm(g, tb_tm); w(g, "=qqf_"); wu(g, fei.r1); wb(g, '('); wu(g, est); w(g, "ULL);"); w_tm(g, tgt); w(g, "=&"); w_tm(g, tb_tm); w(g, ";}\n")
  for i..fex.c:
   pfid = g.sm.tids[fei.ord_s + i]; pe = g.sm.ctx.ids[fex.a + i]; av = vals[i]
@@ -408,7 +409,6 @@ _emit_push_fstr(g *CGen, ex ast.Expr, ei, ci ExprInfo):
   if pe != ast.NO { code = fstr.parse_fspec(g.sm.ctx.strs[fex.b + i]); if (code & 0x10000) != 0 { wb(g, ','); wu(g, fstr.fspec_arg(code)); w(g, "ULL") } }
   w(g, ");\n")
  if need_alias { w(g, "if("); w_tm(g, al_tm); w(g, "){qqf_"); wu(g, ei.r2); wb(g, '('); w_tm(g, rp_tm); w(g, ",&"); w_tm(g, tb_tm); w(g, ");qqf_"); wu(g, ei.r3); w(g, "(&"); w_tm(g, tb_tm); w(g, ");}\n") }
- vals.close(); akinds.close()
 
 _emit_opt_str(g *CGen, ex ast.Expr, rty uint, fn_ str):
  m = g.eb.len; _a_eb(g, ex, 0, T_STR)

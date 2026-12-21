@@ -3,6 +3,7 @@
 
 import std/math
 
+/// A 3D vector or point with f32 coordinates.
 struct Vec3: x,y,z f32
 
 /// Returns the component-wise sum.
@@ -11,19 +12,19 @@ Vec3.add(v Vec3) Vec3: Vec3{x+v.x,y+v.y,z+v.z}
 Vec3.sub(v Vec3) Vec3: Vec3{x-v.x,y-v.y,z-v.z}
 /// Multiplies all three components by the same factor.
 Vec3.scaled(s f32) Vec3: Vec3{x*s,y*s,z*s}
-/// Returns the sum of the three component products.
+/// Sums the pairwise component products of two vectors.
 Vec3.dot(v Vec3) f32: x*v.x+y*v.y+z*v.z
-/// Returns the right-handed cross product with `v` as the second operand.
+/// Returns the right-handed cross product of this vector and `v`, in that order.
 Vec3.cross(v Vec3) Vec3: Vec3{y*v.z-z*v.y,z*v.x-x*v.z,x*v.y-y*v.x}
 
-/// Widen before squaring so even the smallest and largest finite f32 inputs fit.
+/// Euclidean vector length. Widens before squaring so even the smallest and largest finite f32 inputs fit.
 Vec3.length() f64:
  a=x as f64;b=y as f64;c=z as f64
  math.sqrt(a*a+b*b+c*c)
 
 /// Unit direction. Zero and non-finite vectors have no valid direction.
 Vec3.normalized() Vec3!bad_vector:
- n=self.length()
+ n=length()
  n > 0&&math.is_finite(n) else bad_vector
  Vec3{((x as f64)/n) as f32,((y as f64)/n) as f32,((z as f64)/n) as f32}
 
@@ -33,21 +34,17 @@ struct Mat4: m f32[16]
 
 /// Returns the 4x4 matrix that leaves points and vectors unchanged.
 identity() Mat4:
- Mat4{m=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}
+ Mat4{[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]}
 
 /// Returns a matrix that shifts points by `offset` and preserves directions.
 translation(offset Vec3) Mat4:
- a=identity()
- a.m[12]=offset.x;a.m[13]=offset.y;a.m[14]=offset.z
- a
+ Mat4{[1,0,0,0, 0,1,0,0, 0,0,1,0, offset.x,offset.y,offset.z,1]}
 
 /// Returns a matrix that scales each axis independently about the origin.
 scaling(factors Vec3) Mat4:
- a=identity()
- a.m[0]=factors.x;a.m[5]=factors.y;a.m[10]=factors.z
- a
+ Mat4{[factors.x,0,0,0, 0,factors.y,0,0, 0,0,factors.z,0, 0,0,0,1]}
 
-/// A.mul(B) applies B first, then A.
+/// Matrix multiplication composes transforms. `view.mul(model)` applies `model` first, then the camera's `view`.
 Mat4.mul(b Mat4) Mat4:
  out=Mat4{}
  for col..4:
@@ -56,7 +53,7 @@ Mat4.mul(b Mat4) Mat4:
    out.m[k+row]=m[row]*b.m[k]+m[4+row]*b.m[k+1]+m[8+row]*b.m[k+2]+m[12+row]*b.m[k+3]
  out
 
-/// Affine direction (w = 0). Translation has no effect.
+/// Applies the affine matrix to a direction (w = 0), ignoring translation.
 Mat4.transform_vector(v Vec3) Vec3:
  Vec3{
   m[0]*v.x+m[4]*v.y+m[8]*v.z,
@@ -64,9 +61,9 @@ Mat4.transform_vector(v Vec3) Vec3:
   m[2]*v.x+m[6]*v.y+m[10]*v.z
  }
 
-/// Affine point (w = 1). No perspective divide.
+/// Applies the affine matrix to a point (w = 1), including translation. No perspective divide.
 Mat4.transform_point(p Vec3) Vec3:
- self.transform_vector(p).add(Vec3{m[12],m[13],m[14]})
+ transform_vector(p).add(Vec3{m[12],m[13],m[14]})
 
 _eq(a,b Vec3) bool: a.x==b.x&&a.y==b.y&&a.z==b.z
 
@@ -86,7 +83,7 @@ test "normalization covers the finite f32 range":
  axis=Vec3{tiny,0,0}
  assert(axis.length() > 0&&_eq(axis.normalized()?,Vec3{1,0,0}))
  diag=Vec3{huge,huge,huge}
- assert(diag.length() > (huge as f64))
+ assert(diag.length() > huge)
  unit=diag.normalized()?
  assert(unit.x==unit.y&&unit.y==unit.z&&math.abs(unit.length()-1) < 1e-7)
  for v in [Vec3{},Vec3{y=math.inf() as f32},Vec3{z=math.nan() as f32}]:
@@ -105,8 +102,12 @@ test "a top-left 512 by 256 viewport maps pixels to clip coordinates":
 
 test "composition applies the right operand first":
  assert(Vec3.size==12&&Mat4.size==64)
- turn=Mat4{m=[0,1,0,0,-1,0,0,0,0,0,1,0,0,0,0,1]}
- move=translation(Vec3{8,4,-5})
+ turn=Mat4{[0,1,0,0, -1,0,0,0, 0,0,1,0, 0,0,0,1]}
+ eye=Vec3{-8,-4,5}
+ move=translation(eye.scaled(-1))
  p=Vec3{2,3,4}
  assert(_eq(move.mul(turn).transform_point(p),Vec3{5,6,-1}))
- assert(_eq(turn.mul(move).transform_point(p),Vec3{-7,10,-1}))
+ view=turn.mul(move)
+ assert(_eq(view.transform_point(eye),Vec3{}))
+ q=view.transform_point(p)
+ assert(_eq(q,Vec3{-7,10,-1})&&_eq(q,view.transform_vector(p.sub(eye))))

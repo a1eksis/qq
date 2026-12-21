@@ -12,6 +12,31 @@ from query_session import same, session
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_words(exe, wd):
+    sdk = wd / "words"
+    sdk.mkdir()
+    (sdk / "packet.qq").write_text("""/// Read a raw stream.
+raw() uint: 0
+/// Read a packet stream.
+read() uint: 1
+struct Buf: n uint
+send(src str, dst *Buf) uint: src.len
+destination() uint: 0
+other(outcome str) str: outcome
+""")
+    (sdk / "packet_io.qq").write_text("/// Stream 雪 with packet_io.write.\nwrite(out *uint) uint: *out\n")
+
+    with session(exe, wd, std=sdk) as query:
+        def names(terms):
+            return [r["name"] for r in same(query, "find " + terms)["out"]]
+
+        assert names("packet stream") == ["read", "write", "raw"]
+        assert names("iO 雪") == ["write"]
+        assert names("destination") == ["destination", "send", "write"]
+        assert names("SOURCE destination buffer") == ["send"]
+        assert names("destination missing") == []
+
+
 def check(exe, wd):
     def run(*args, std=wd, status=0):
         p = subprocess.run([exe, *args], cwd=wd, env=dict(os.environ, QQ_STD=str(std)),
@@ -19,6 +44,7 @@ def check(exe, wd):
         assert p.returncode == status and not p.stderr, (args, p)
         return json.loads(p.stdout) if "--json" in args else p.stdout
 
+    check_words(exe, wd)
     # Reverse creation order, plus private names, private receivers and test bodies.
     for name in ("z", "a"):
         (wd / f"{name}.qq").write_text(r"""struct Box: _pad byte, size uint
@@ -42,6 +68,10 @@ tracked(cb Fn() uint uses div) uint: 0
 extern bridge(use: int, left, right byte, with uint) int
 batches(left, right: [3][]byte) uint: left.len + right.len
 test "hidden": assert(true)
+pkg const HIDDEN = 7
+pkg struct Hidden<T>: item T
+Hidden<T>.peek() T: item
+pkg Box.hidden() uint: HIDDEN
 """)
     rows = run("find", "Box.pack", "--json")
     assert [(r["mod"], r["name"]) for r in rows] == [
@@ -51,12 +81,18 @@ test "hidden": assert(true)
     assert rows[0]["line"] == 5 and rows[0]["sig"] == "Box.pack(x str) uint", rows[0]
     label = r'"雪 \"item\"\n"'
     bridge = "extern bridge(use: int, left, right byte, with) int"
-    for cmd in (("std", "a"), ("s", "a.qq"), ("sigs", "a.qq"), ("sigs", "--layout", "a.qq")):
+    hidden = {"_hidden", "Box.hidden", "Hidden.peek"}
+    for cmd in (("std", "a"), ("std", "a", "--all"), ("s", "a.qq"),
+                ("sigs", "a.qq"), ("sigs", "--layout", "a.qq")):
         text = run(*cmd)
+        show_all = cmd[0] == "s" or "--all" in cmd
+        if show_all:
+            assert "pkg const HIDDEN" in text and "pkg struct Hidden<T>" in text and "pkg Box.hidden()" in text, text
         assert "select<T>(cb Fn(T) T uses io, mem T, other T) T" in text
         assert bridge in text and "batches(left, right: [3][]byte) uint" in text, text
         fns = run(*cmd, "--json")["modules"][0]["fns"]
         defaults = {f["name"]: [p.get("default") for p in f.get("params", ())] for f in fns}
+        assert defaults.keys() & hidden == (hidden if show_all else set()), fns
         assert defaults["Box.label"] == ["false", "0", label], defaults
         assert defaults["pick"] == [None, "2 + 3", r"'\xff'"], defaults
         assert defaults["offset"] == ["-(-3)"], defaults
@@ -68,6 +104,11 @@ test "hidden": assert(true)
     assert f"### `{bridge}`" in doc, doc
     assert '### ```marker(s str = "`a` ``b``") str```' in doc and '### `Box.pack(x str) uint`' in doc, doc
     assert run("find", "hidden", "--json") == run("find", "pack", "absent", "--json") == []
+    for cmd in (("s", "--pub"), ("sigs", "--pub"), ("map", "--lines")):
+        for flags in ((), ("--json",)):
+            listing = str(run(*cmd, *flags, "a.qq"))
+            assert "Box.pack" in listing and "hidden" not in listing.lower(), listing
+    assert "hidden" not in "\n".join(doc).lower()
     for args in ((), ("  ",), ("--all",)):
         assert run("find", *args, "--json", status=2)["errors"][0]["code"] == "E001"
 
@@ -77,8 +118,9 @@ test "hidden": assert(true)
     text = run(*cmd, "--pub")
     assert "tracked(cb Fn() uint uses div) uint" in text, text
     assert "size@8" in text and "Box.pack(" in text and "Pair<T>.read" in text, text
-    assert not any(s in text for s in ("_pad", "_cache", "hidden", "_Inner")), text
+    assert not any(s in text.lower() for s in ("_pad", "_cache", "hidden", "_inner")), text
     mod = run(*cmd, "--pub", "--json")["modules"][0]
+    assert "Box.pack" in str(mod) and "hidden" not in str(mod).lower(), mod
     assert all(not f["name"].startswith("_") for f in mod["fns"]), mod
     assert [[f["name"] for f in s["fields"]] for s in mod["structs"]] == [["size"], ["val"]], mod
     assert mod["structs"][0]["fields"][0]["offset"] == 8
@@ -127,6 +169,8 @@ test "hidden": assert(true)
     entry = root / "main.qq"
     with session(exe, wd, "app/main.qq", std=wd) as query:
         assert same(query, "find Box.pack")["out"] == rows
+        pair, = same(query, "find a.Pair.read")["out"]
+        assert (pair["name"], pair["sig"]) == ("Pair.read", "Pair<T>.read() T")
         assert not query("c")["ok"]
         entry.write_text("main(): assert(true)\n")
         assert same(query, "find hidden", "c", "find chunk borrowed str", "impact main", "find Box.pack")["out"] == rows

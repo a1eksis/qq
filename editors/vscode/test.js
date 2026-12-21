@@ -24,4 +24,22 @@ exports.run = async function () {
   await vscode.commands.executeCommand('editor.action.formatDocument')
   assert.match(doc.getText(), /uint: x\+1/)
   await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor')
+
+  const uri = vscode.Uri.joinPath(vscode.Uri.file(__dirname), '../../examples/latency/main.qq')
+  const source = await vscode.workspace.openTextDocument(uri)
+  await vscode.window.showTextDocument(source)
+  const config = vscode.workspace.getConfiguration('qq')
+  const previous = config.inspect('readingStyle').globalValue
+  try {
+    await vscode.commands.executeCommand('qq.readAs', 1)
+    const view = vscode.window.activeTextEditor.document
+    assert.equal(view.uri.scheme, 'qq-read')
+    assert.ok(view.uri.path.endsWith('/main.qq.py'))
+    const at = view.positionAt(view.getText().indexOf('summarize('))
+    const hits = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', view.uri, at)
+    assert.ok(hits.some(hit => hit.uri.path.endsWith('/latency/report.qq')))
+    assert.ok(!source.isDirty)
+  } finally {
+    await config.update('readingStyle', previous, vscode.ConfigurationTarget.Global)
+  }
 }

@@ -72,7 +72,7 @@ In [Ledger](examples/ledger.qq), `str.split_once(s, sep str) ?(str, str)` return
 
 [Upload](examples/upload.qq) feeds borrowed parts to `gzip_enc.encoder()` and returns an owned `str.Buf` once the whole form is valid. To stream to a file where partial output is acceptable, call `file.write_all(out.as_str())?` then `out.clear()` after each `enc.write(chunk, &out)` and after `enc.finish(&out)`.
 
-[Downmix](tests/qq/iteration.qq) mixes two adjacent channels in place and appends each result to one CSV buffer with `out.push(f"{sample:.2f}")`. For a single value without allocation, pass a 320-byte array to `str_float.fixed(sample,2,scratch)`. Finite results borrow the array.
+[Downmix](tests/qq/iteration.qq) mixes two adjacent channels in place and appends each CSV row with `out.push(f"\n{i:04d},{sample:.2f}")`. For a single value without allocation, pass a 320-byte array to `str_float.fixed(sample,2,scratch)`. Finite results borrow the array.
 
 [Geometry](examples/dylib_math.qq) exports qq functions to C. Build the static library and include its generated header to pass points by value. This client prints `5`.
 
@@ -109,7 +109,7 @@ Run the [protocol checks](bench/README.md#checks) when changing diagnostics, edi
 
 ## Propose a change
 
-- Include a small test that demonstrates the behavior. For a compiler change, check both implementations and each affected backend.
+- Test observable behavior. Extend an existing case where possible and keep a separate regression when it catches a distinct failure. For a compiler change, check both implementations and each affected backend.
 - Keep Rust and qq source files at or below 500 lines. Split by responsibility when a module grows.
 - For performance changes, include the workload, target, build flags, and measured before and after results.
 - Keep personal notes and generated results under `.local/`. The benchmark tracker writes there automatically.

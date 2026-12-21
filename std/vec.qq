@@ -37,12 +37,35 @@ Vec<T>.reset_zeros(n uint) uses alloc: _zero_from(0,n)
 /// Extends to at least n elements with zeros. Preserves the prefix. Integers, floats and bool only.
 Vec<T>.grow_zeros(n uint) uses alloc: _zero_from(len,n)
 
+_fill_w(dst *byte,nb,w uint) uses mem:
+ if w==0&&nb>=32 { memzero(dst,nb); return }
+ ww uint[4]=[w,w,w,w]; i=0
+ while nb-i>=64 { memcpy(dst+i,ww.ptr,32); memcpy(dst+i+32,ww.ptr,32); i+=64 }
+ if nb-i>=32 { memcpy(dst+i,ww.ptr,32); i+=32 }
+ if nb-i>=16 { memcpy(dst+i,ww.ptr,16); i+=16 }
+ if nb-i>=8 { memcpy(dst+i,ww.ptr,8); i+=8 }
+ if nb-i>=4 { memcpy(dst+i,ww.ptr,4); i+=4 }
+ while i<nb { dst[i]=w as byte; i++ }
+
 /// Extends to at least n elements with copies of val. Preserves the prefix. Non-owning T only.
 Vec<T>.grow_fill(n uint,val T) uses alloc:
  if T.has_close { assert(false); return }
  if n<=len: return
  if n>cap: _grow(n)
- if T.size>0: trust { for i in len..n: ptr[i]=val }
+ if T.size>0:
+  trust:
+   cnt=n-len
+   if T.size==1&&cnt>=8:
+    b byte=0; memcpy(&b,&val as const *byte,1)
+    _fill_w((ptr+len) as *byte,cnt,(b as uint)*0x0101_0101_0101_0101)
+   elif T.size==4&&cnt>=4:
+    v word=0; memcpy(&v as *byte,&val as const *byte,4)
+    _fill_w((ptr+len*4) as *byte,cnt*4,(v as uint)|((v as uint)<<32))
+   elif T.size==8&&cnt>=4:
+    w uint=0; memcpy(&w as *byte,&val as const *byte,8)
+    _fill_w((ptr+len*8) as *byte,cnt*8,w)
+   else:
+    for i in len..n: ptr[i]=val
  len=n
 
 Vec<T>._grow(need uint) uses alloc:
@@ -249,6 +272,7 @@ test "zero-filled numeric vectors":
  flags[0]=true; flags.grow_zeros(3); assert(flags[0] && !flags[2])
  flags.reset_zeros(1); assert(!flags[0])
 
+struct _Fill12: a,b,c word
 test "grow_fill preserves values across reuse and growth":
  v=with_cap<uint>(4)
  v.grow_fill(0,9); v.grow_fill(3,7); v[0]=5
@@ -256,6 +280,16 @@ test "grow_fill preserves values across reuse and growth":
  v.grow_fill(17,11)
  assert(v.len==17&&v[0]==5&&v[1]==7&&v[2]==7)
  for i in 3..17: assert(v[i]==11)
+ for sz in [1,3,4,7,8,15,16,31,32,65,131]:
+  vb=new<byte>(); vb.push(0xaa); vb.grow_fill(sz+1,0x5c); assert(vb[0]==0xaa)
+  for i in 1..sz+1: assert(vb[i]==0x5c)
+  vb.grow_fill(sz+35,0); assert(vb[sz]==0x5c&&vb[sz+1]==0&&vb[sz+34]==0)
+  vw=new<word>(); vw.push(1); vw.grow_fill(sz+1,0xdead_beef); assert(vw[0]==1)
+  for i in 1..sz+1: assert(vw[i]==0xdead_beef)
+ vf=new<f32>(); vf.grow_fill(37,1.5 as f32); for i..37: assert(vf[i]==(1.5 as f32))
+ vd=new<f64>(); vd.grow_fill(19,-2.25); for i..19: assert(vd[i]==-2.25)
+ v12=new<_Fill12>(); v12.grow_fill(9,_Fill12{a=1 b=2 c=3})
+ for i..9: assert(v12[i].a==1&&v12[i].b==2&&v12[i].c==3)
  z=new<_Zst>(); z.grow_fill(16,_Zst{}); assert(z.len==16)
 
 test "generic Vec<uint> and Vec<byte>":

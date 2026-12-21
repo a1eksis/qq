@@ -77,23 +77,52 @@ _loc_e(sm *tys.Sema, lt, rv *Vec<uint>, id uint):
  elif k == EK_TRUST: _loc_s(sm, lt, rv, ex.a, ex.b)
  elif k == EK_CATCH { _loc_e(sm, lt, rv, ex.a); for i..ex.c { ca = sm.ctx.carms[ex.b + i]; _loc_s(sm, lt, rv, ca.b_s, ca.b_n) } }
 
+_frame_slot(vm *Vm, cur *uint, ty uint) uint:
+ a = slot_align(vm.sm.ty_align(ty))
+ n = slot_size(vm.sm.ty_size(ty))
+ if *cur > MEM_SIZE - (a - 1) { interp_rt.trap(vm, TRAP_OOM); return 0 }
+ off = pool.align_u(*cur, a)
+ if n > MEM_SIZE - off { interp_rt.trap(vm, TRAP_OOM); return 0 }
+ *cur = off + n
+ off
+
+_pack(vm *Vm, locals, temps const []uint, receiver bool, result uint) uint:
+ cur = if receiver: 8 else: 0
+ if result != tys.T_VOID:
+  _ = _frame_slot(vm, &cur, result)
+  if vm.flow != FL_NONE: return 0
+ for ty in locals:
+  off = _frame_slot(vm, &cur, ty)
+  if vm.flow != FL_NONE: return 0
+  vm.lay_offs.push(off)
+ if temps.len > 0 && vm.expr_off.len == 0: vm.expr_off.grow_fill(vm.sm.ctx.exprs.len, NO)
+ for id in temps:
+  if id >= vm.expr_off.len || vm.expr_off[id] != NO: continue
+  off = _frame_slot(vm, &cur, vm.sm.einfo[id].ty)
+  if vm.flow != FL_NONE: return 0
+  vm.expr_off[id] = off
+ if cur > MEM_SIZE - 15 { interp_rt.trap(vm, TRAP_OOM); return 0 }
+ pool.align_u(cur, 16)
+
 build_fn_lay(vm *Vm, fid uint) uses alloc mem:
- sm = vm.sm; f = sm.fns[fid]; use lt = vec.with_cap<uint>(f.nlocals); use rv = vec.new<uint>()
- for _i..f.nlocals: lt.push(tys.T_U64)
+ sm = vm.sm; f = sm.fns[fid]; lt = vec.with_cap<uint>(f.nlocals); rv = vec.new<uint>()
+ lt.grow_fill(f.nlocals, tys.T_U64)
  for i..f.par_n: _rec_loc(&lt, i, sm.fparams[f.par_s + i].ty)
  if f.ret_lid != NO: _rec_loc(&lt, f.ret_lid, f.ret)
  for i..f.req_n: _loc_e(sm, &lt, &rv, sm.ctx.ids[f.req_s + i])
  for i..f.ens_n: _loc_e(sm, &lt, &rv, sm.ctx.ids[f.ens_s + i])
  _loc_s(sm, &lt, &rv, f.body_s, f.body_n)
  fs, fn_ = drop_plan.fn_flags(sm, fid); for fi..fn_: _rec_loc(&lt, fs + fi, tys.T_BOOL)
- ls = vm.lay_offs.len; fsz = pack_lay(vm, &lt, &rv, f.recv != NO, f.ret, f.ret_lid != NO)
- vm.fn_lay_s[fid] = ls; vm.fn_lay_n[fid] = lt.len; vm.fn_lay_sz[fid] = fsz
+ ls = vm.lay_offs.len
+ fsz = _pack(vm, lt[..], rv[..], f.recv != NO, if f.ret_lid == NO: f.ret else: tys.T_VOID)
+ vm.fn_lay_s[fid] = ls; vm.fn_lay_sz[fid] = fsz
 
 init_globals(vm *Vm) uses alloc mem io sync net:
- sm = vm.sm; has = false; use lt = vec.new<uint>(); use rv = vec.new<uint>()
+ sm = vm.sm; has = false; lt = vec.new<uint>(); rv = vec.new<uint>()
  for gi..sm.globals.len { gv = sm.globals[gi].val; if gv != NO { has = true; _loc_e(sm, &lt, &rv, gv) } }
  if !has: return
- ls = vm.lay_offs.len; fsz = pack_lay(vm, &lt, 0 as *Vec<uint>, false, tys.T_VOID, true)
+ ls = vm.lay_offs.len
+ fsz = _pack(vm, lt[..], [], false, tys.T_VOID)
  osp = vm.sp; vm.lay_s = ls; vm.cur_fn = NO
  vm.fp = if fsz > 0: sp_alloc(vm, fsz, 16) else: vm.sp
  if vm.flow == FL_NONE && fsz > 0: mem_zero(vm, vm.fp, fsz)

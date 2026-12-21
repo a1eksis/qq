@@ -1,0 +1,481 @@
+import ast.*
+import std/json
+import view_expr.*
+
+_condition(use v *View,prefix str,condition uint,name str=""):
+ if lang==JS&&name.len>0:
+  v.put("const ");v.put(name);v.put(" = ");v.expr(condition);v.line(seen)
+  v.put("if (");v.put(name);v.put(" !== null)")
+ else:
+  v.put(prefix)
+  if lang==JS: v.put("(")
+  if name.len>0:
+   if lang==PY: v.put("(")
+   v.put(name);v.put(" := ")
+  v.hint(view_layout.CONDITION);v.expr(condition);v.hint(view_layout.END)
+  if name.len>0:
+   if lang==PY: v.put(") is not None")
+   else {v.put("; ");v.put(name);v.put(" != nil")}
+  if lang==JS: v.put(")")
+ v.begin()
+
+_unless(use v *View,id uint):
+ v.put(if lang==JS: "if (" else: "if ")
+ v.hint(view_layout.CONDITION);e=tree.exprs[id]
+ if e.kind==EK_UNARY&&e.a==UO_NOT: v.expr(e.b)
+ // Inverting ordered float comparisons would change the NaN case.
+ elif e.kind==EK_BINARY&&(e.a in BO_EQ,BO_NE||(BO_LT<=e.a<=BO_GE&&v.integer_pair(e))):
+  op=if e.a<=BO_NE: BO_EQ+BO_NE-e.a else: BO_LT+BO_GE-e.a
+  v.binary(Expr{kind=EK_BINARY a=op b=e.b c=e.c},0)
+ elif lang==PY&&e.kind==EK_IN: view_lit.membership(v,id,0,true)
+ elif lang==PY {v.put("not ");v.expr(id,4)}
+ else {v.put("!");v.expr(id,if lang==JS: 11 else: 6)}
+ v.hint(view_layout.END)
+ if lang==JS: v.put(")")
+ v.begin()
+
+_next(use v *View,at uint):
+ // Keep Go’s else beside the brace. The next block consumes any intervening comments.
+ if lang==GO&&at>seen+1 {v.put(" ");return}
+ n=lines.len
+ v.before(at)
+ if lang==PY||n!=lines.len: v.line(seen)
+ else {lines[lines.len-1]=seen;v.put(" ")}
+
+// Keep multiline branches, optional bindings and statement arms in their own scopes.
+_conditional(use v *View,b IfData) bool:
+ with tree
+ if lang==GO||(b.has_bind&&(lang==PY||b.bind!="$v"))||b.el_n!=0||b.th_n!=1||b.eb_n!=1: return false
+ for arm in [b.th_s,b.eb_s]:
+  st=stmts[ids[arm]]
+  if st.line!=seen||st.kind!=SK_EXPR||(exprs[st.a].kind in EK_IF,EK_MATCH,EK_CATCH): return false
+ true
+
+_branch(use v *View,b IfData,tail bool,dest uint=NO):
+ with tree
+ if tail&&(dest==NO||lang==PY)&&_conditional(v,b):
+  if dest==NO: v.put("return ") else: _bind(v,dest,false)
+  v.inline_if(b);return
+ if b.th_n==0&&b.eb_n>0&&b.el_n==0&&!b.has_bind:
+  _unless(v,b.cond);_block(v,b.eb_s,b.eb_n,tail,"",dest);v.end_block();return
+ _condition(v,"if ",b.cond,b.bind);_block(v,b.th_s,b.th_n,tail,b.bind,dest);v.end_block()
+ nested=0
+ for i..b.el_n:
+  t=elifs[b.el_s+i]
+  _next(v,exprs[t.cond].line)
+  if lang==JS&&t.has_bind {v.put("else");v.begin();v.line(seen);nested++}
+  _condition(v,if lang==PY: "elif " else: "else if ",t.cond,t.bind)
+  _block(v,t.b_s,t.b_n,tail,t.bind,dest);v.end_block()
+ if b.eb_n>0:
+  first=stmts[ids[b.eb_s]].line
+  _next(v,else_at[first-1])
+  v.put("else")
+  v.begin();_block(v,b.eb_s,b.eb_n,tail,"",dest);v.end_block()
+ for _..nested: v.end_block()
+
+_loop(use v *View,s Stmt):
+ with tree
+ if s.kind==SK_WHILE:
+  cond=exprs[s.a]
+  if lang!=PY&&s.flag:
+   v.put(if lang==JS: "while (true)" else: "for");v.begin();v.line(seen)
+   if lang==JS: v.put("const ")
+   v.put(s.s);v.put(if lang==GO: " := " else: " = ");v.expr(s.a);v.line(seen)
+   v.put(if lang==JS: "if (" else: "if ");v.put(s.s)
+   v.put(if lang==JS: " === null)" else: " == nil");v.begin();v.line(seen);v.put("break");v.end_block()
+  elif lang==GO&&cond.kind==EK_BOOL&&cond.flag {v.put("for");v.begin()}
+  else: _condition(v,if lang==GO: "for " else: "while ",s.a,s.s)
+  _invariants(v,s)
+  _block(v,s.b,s.c,false,s.s);v.end_block();return
+ range=s.kind==SK_FOR_RANGE
+ guard=if range: s.filter else: s.b
+ v.put(if lang==JS: "for (" else: "for ")
+ if range:
+  lo=exprs[s.a]
+  zero=lo.kind==EK_INT&&lo.ival==0
+  if lang==GO&&zero&&!s.flag:
+   if s.s!="_" {v.put(s.s);v.put(" := ")}
+   v.put("range ");v.expr(s.b)
+  elif lang==PY:
+   v.put(s.s);v.put(" in range(")
+   if !zero {v.expr(s.a);v.put(", ")}
+   v.expr(s.b,if s.flag: 8 else: 0)
+   if s.flag: v.put(" + 1")
+   v.put(")")
+  else:
+   if lang==JS: v.put("let ")
+   v.put(s.s);v.put(if lang==GO: " := " else: " = ");v.expr(s.a)
+   v.put("; ");v.put(s.s);v.put(if s.flag: " <= " else: " < ");v.expr(s.b)
+   v.put("; ");v.put(s.s);v.put("++")
+ elif lang==GO:
+  v.put(if s.flag: s.s2 else: "_");v.put(", ");v.put(s.s);v.put(" := range ");v.expr(s.a)
+ else:
+  if lang==JS: v.put(if s.flag: "const [" else: "const ")
+  if s.flag {v.put(s.s2);v.put(", ")}
+  v.put(s.s)
+  if s.flag&&lang==JS: v.put("]")
+  v.put(if lang==PY: " in " else: " of ")
+  if s.flag&&lang==PY: v.put("enumerate(")
+  v.expr(s.a)
+  if s.flag: v.put(if lang==JS: ".entries()" else: ")")
+ if lang==JS: v.put(")")
+ v.begin()
+ mark=names.len
+ names.push(Binding{name=s.s ty=if lang!=JS&&range: NO-1 else: NO})
+ names.push(Binding{name=s.s2 ty=if lang==PY&&!range&&s.flag: NO-1 else: NO})
+ if guard!=NO:
+  v.line(seen);_unless(v,guard);v.line(seen);v.put("continue");v.end_block()
+ _invariants(v,s)
+ _block(v,s.c,s.d)
+ names.truncate(mark);v.end_block()
+
+_invariants(use v *View,s Stmt):
+ for i..s.f:
+  id=tree.ids[s.e+i];v.before(tree.exprs[id].line);v.line(seen)
+  v.put(if lang==PY: "# invariant " else: "// invariant ");v.expr(id)
+
+_bind(use v *View,lhs uint,fresh bool,written bool=false):
+ if fresh&&lang==JS: v.put(if written: "let " else: "const ")
+ v.expr(lhs);v.put(if fresh&&lang==GO: " := " else: " = ")
+
+_catch(use v *View,e Expr,lhs uint,fresh bool,ret bool=false,temp str="",discard bool=false,unpack bool=false):
+ with tree
+ scoped=lang==GO&&lhs==NO&&!ret&&temp.len==0&&!unpack
+ if lang==JS&&(fresh||temp.len>0):
+  v.put("let ")
+  if fresh: v.expr(lhs) else: v.put(temp)
+  v.line(seen)
+ if lang!=GO {v.put("try");v.begin();v.line(seen)}
+ if lang==GO:
+  if scoped:
+   v.put("if ")
+   if discard: v.put("_, ")
+  elif lhs!=NO:
+   if !fresh&&!v.known(go_err) {v.put("var ");v.put(go_err);v.put(" error");v.line(seen)}
+   v.expr(lhs);v.put(", ")
+  elif ret {v.put(go_result);v.put(", ")}
+  elif temp.len>0 {v.put(temp);v.put(", ")}
+  if !scoped&&!v.known(go_err): names.push(Binding{name=go_err ty=NO})
+  v.put(go_err);v.put(if (lhs!=NO||unpack)&&!fresh: " = " else: " := ")
+ elif temp.len>0 {v.put(temp);v.put(" = ")}
+ elif lhs!=NO: _bind(v,lhs,false)
+ elif ret: v.put("return ")
+ v.expr(e.a)
+ if lang!=GO: v.end_block()
+ if lang==JS:
+  v.put(" catch")
+  if e.c!=1||carms[e.b].tag_n!=0 {v.put(" (");v.put(js_err);v.put(")")}
+  v.begin()
+ wildcard=false;exited=lang==GO&&!scoped
+ for i..e.c:
+  a=carms[e.b+i]
+  if a.b_n==0 {raw=true;return}
+  wildcard=a.tag_n==0
+  at=stmts[ids[a.b_s]].line
+  if lang==PY&&a.tag_n>0:
+   if off=suggest.name_start(tree,Expr{s=strs[a.tag_s]}):
+    while at>seen&&idx.offs[at-1]>off: at--
+  if lang==JS&&wildcard&&i==0:
+   _block(v,a.b_s,a.b_n,lhs!=NO||ret,"",lhs)
+   continue
+  if scoped&&i==0: v.put("; ")
+  elif i==0||lang==PY||exited {v.before(at);v.line(seen)}
+  else {_next(v,at);v.put(if wildcard&&lang==JS: "else" else: "else ")}
+  if lang==PY:
+   v.put("except ")
+   if a.tag_n==0: v.put("Exception")
+   if a.tag_n>1: v.put("(")
+   for j..a.tag_n:
+    if j>0: v.put(", ")
+    v.put(strs[a.tag_s+j])
+   if a.tag_n>1: v.put(")")
+  elif lang!=JS||!wildcard:
+   if !scoped||i>0: v.put(if lang==JS: "if (" else: "if ")
+   if wildcard {v.put(go_err);v.put(" != nil")}
+   for j..a.tag_n:
+    if j>0: v.put(" || ")
+    if lang==JS {v.put(js_err);v.put(".tag === ")} else {v.put(go_err);v.put(" == ")}
+    tag=strs[a.tag_s+j]
+    if lang==JS: json.push_str(&out,tag) else: v.put(tag)
+   if lang==JS: v.put(")")
+  v.begin();_block(v,a.b_s,a.b_n,lhs!=NO||ret,"",lhs);v.end_block()
+  // Split only when every preceding arm exits and the error outlives the chain.
+  exited=exited&&_exits(tree,a.b_s,a.b_n)
+ if !wildcard&&e.flag&&(lang==JS||(lang==GO&&go_fallible)):
+  if lang==JS:
+   v.put(" else");v.begin();v.line(seen);v.put("throw ");v.put(js_err);v.end_block()
+  else:
+   if exited {v.line(seen);v.put("if ")} else: v.put(" else if ")
+   v.put(go_err);v.put(" != nil");v.begin();v.line(seen);view_go.failure(v,go_err);v.end_block()
+ if lang==JS: v.end_block()
+ if lang==GO&&ret {v.line(seen);v.put("return ");v.put(go_result);if go_fallible: v.put(", nil")}
+
+_exits(ctx const *Ctx,start,count uint) bool:
+ count>0&&(ctx.stmts[ctx.ids[start+count-1]].kind in SK_RETURN,SK_FAIL,SK_BREAK,SK_CONT)
+
+// A catch with exiting arms yields one value before unpacking or updating a local.
+_operand(use v *View,id uint,direct bool=false) uint:
+ with tree
+ e=exprs[id]
+ if e.kind!=EK_CATCH: return NO
+ for j..e.c:
+  arm=carms[e.b+j]
+  if !_exits(tree,arm.b_s,arm.b_n):
+   raw=true;return NO
+ if direct: return NO
+ tmp=pool.join_u(&tree.sp,"result",e.line)
+ if v.known(tmp) {raw=true;return NO}
+ slot=names.len;names.push(Binding{name=tmp ty=NO})
+ _catch(v,e,NO,false,false,tmp);v.line(seen)
+ slot
+
+_local_type(use v *View,e Expr) uint:
+ with tree
+ if lang!=GO:
+  if e.kind==EK_BINARY&&e.a>=BO_OR&&v.integer_pair(e): return if v.unsigned_pair(e): NO-1 else: NO-2
+  if e.kind==EK_CALL&&receiver.len>0:
+   callee=exprs[e.a]
+   if callee.kind==EK_IDENT&&!v.known(callee.s):
+    for f in fndecls: if f.recv==receiver&&f.name==callee.s: return f.ret
+ v.bound_type(e)
+
+_assign(use v *View,st Stmt,written bool):
+ with tree
+ target=exprs[st.a]
+ e=exprs[st.c]
+ fresh=st.b==AO_SET&&target.kind==EK_IDENT&&target.s!="_"&&!v.known(target.s)&&!v.field(target.s)
+ if fresh: names.push(Binding{name=target.s ty=_local_type(v,e)})
+ if lang!=GO&&st.b==AO_SET&&target.kind==EK_IDENT&&target.s=="_"&&(e.kind==EK_CALL||(e.kind==EK_TRY&&(lang==JS||exprs[e.a].kind==EK_CALL))):
+  v.expr(st.c);return
+ if st.b==AO_SET&&e.kind==EK_CATCH:
+  drop=target.kind==EK_IDENT&&target.s=="_"
+  _catch(v,e,if drop: NO else: st.a,fresh,false,"",drop)
+  return
+ if st.b==AO_SET&&e.kind==EK_IF&&_conditional(v,ifs[e.a])&&v.simple(st.a):
+  _bind(v,st.a,fresh,written);v.expr(st.c);return
+ if st.b==AO_SET&&(e.kind==EK_MATCH||(e.kind==EK_IF&&ifs[e.a].bind!="$v")):
+  if !v.simple(st.a) {raw=true;return}
+  if lang==GO&&e.kind==EK_IF:
+   branch=ifs[e.a];op=min_max(v,branch)
+   if op.len>0:
+    c=exprs[branch.cond]
+    _bind(v,st.a,fresh);v.put(op);v.expr(c.b);v.put(", ");v.expr(c.c);v.put(")");return
+   if fresh&&branch.eb_n==1:
+    alt=stmts[ids[branch.eb_s]]
+    if alt.kind==SK_EXPR&&view_go.constant(tree,alt.a):
+     _bind(v,st.a,true);v.expr(alt.a);v.line(seen)
+     branch.eb_n=0
+     _branch(v,branch,true,st.a);return
+  if fresh&&lang!=PY:
+   v.put(if lang==JS: "let " else: "var ");v.expr(st.a)
+   if lang==GO {v.put(" ");view_go.branch_type(v,e)}
+   v.line(seen)
+  if e.kind==EK_MATCH: _match(v,e.a,e.b,e.c,true,st.a)
+  else: _branch(v,ifs[e.a],true,st.a)
+  return
+ if e.kind==EK_CATCH&&target.kind==EK_IDENT&&st.b in AO_ADD,AO_SUB:
+  tmp=_operand(v,st.c);v.expr(st.a);v.put(if st.b==AO_ADD: " += " else: " -= ");if tmp!=NO: v.put(names[tmp].name)
+  return
+ if st.b==AO_SET&&fresh&&lang==PY&&e.kind==EK_IF&&ifs[e.a].bind=="$v":
+  b=ifs[e.a]
+  v.put("if (");v.expr(st.a);v.put(" := ");v.expr(b.cond);v.put(") is None")
+  v.begin();_block(v,b.eb_s,b.eb_n,true,"",st.a);v.end_block();return
+ if st.b==AO_SET&&fresh&&lang==JS&&e.kind==EK_IF&&ifs[e.a].bind=="$v":
+  b=ifs[e.a]
+  if _exits(tree,b.eb_s,b.eb_n): _bind(v,st.a,true,written)
+  else {v.put("let ");_bind(v,st.a,false)}
+ elif st.b==AO_SET: _bind(v,st.a,fresh,written)
+ elif (st.b==AO_DIV&&lang!=GO)||(lang==PY&&st.b==AO_REM):
+  op=Expr{kind=EK_BINARY a=ao_to_bo(st.b) b=st.a c=st.c}
+  if lang==PY&&v.unsigned_pair(op):
+   v.expr(st.a);v.put(if st.b==AO_REM: " %= " else: " //= ");v.expr(st.c);return
+  if !v.simple(st.a):
+   if lang!=PY {raw=true;return}
+   v.put(if st.b==AO_REM: "qq.rem_assign(ref(" else: "qq.div_assign(ref(")
+   v.expr(st.a);v.put("), ");v.expr(st.c);v.put(")");return
+  _bind(v,st.a,false)
+  v.binary(op,0)
+  return
+ elif st.b in AO_MIN,AO_MAX:
+  if !v.simple(st.a) {raw=true;return}
+  _bind(v,st.a,false);if lang==JS: v.put("Math.")
+  v.put(if st.b==AO_MIN: "min(" else: "max(")
+  v.expr(st.a);v.put(", ");v.expr(st.c);v.put(")");return
+ elif st.b<=AO_SHR:
+  ops str[12]=["",""," += "," -= "," *= "," /= "," %= "," &= "," |= "," ^= "," <<= "," >>= "]
+  v.expr(st.a);v.put(ops[st.b])
+ else {raw=true;return}
+ if e.kind==EK_IF&&ifs[e.a].bind=="$v":
+  if !v.simple(st.a)||st.b!=AO_SET {raw=true;return}
+  b=ifs[e.a]
+  v.expr(b.cond);v.line(seen)
+  v.put(if lang==JS: "if (" else: "if ");v.expr(st.a)
+  v.put(v.style(" is None"," === null)"," == nil"))
+  v.begin();_block(v,b.eb_s,b.eb_n,true,"",st.a);v.end_block()
+ else: v.expr(st.c)
+
+_typed_local(use v *View,st Stmt,written bool):
+ with tree
+ names.push(Binding{name=st.s ty=st.a})
+ if lang==GO:
+  v.put("var ");v.typed(st.s,st.a)
+  if st.b!=NO&&!view_go.typed_choice(v,st.s,exprs[st.b]) {v.put(" = ");v.expr(st.b)}
+  return
+ if lang==JS: v.put(if written: "let " else: "const ")
+ if st.b!=NO: v.typed(st.s,st.a) else: v.put(st.s)
+ v.put(" = ")
+ if st.b!=NO {v.expr(st.b);return}
+ t=tys[st.a]
+ if t.kind==TE_ARRAY:
+  if v.known("zeros"): v.put("qq.")
+  v.put("zeros(")
+  v.size(t);v.put(", ");v.ty(t.a);v.put(")")
+ else {v.ty(st.a);v.put("()")}
+
+_unpack(use v *View,st Stmt,written bool):
+ with tree
+ direct=lang==GO&&exprs[st.c].kind==EK_CATCH
+ tmp=_operand(v,st.c,direct)
+ fresh=0;used=0
+ for j..st.b:
+  name=strs[st.a+j]
+  if name=="_": continue
+  if v.known(name): used++
+  else {names.push(Binding{name=name ty=NO});fresh++}
+ if direct&&fresh==0&&!v.known(go_err):
+  v.put("var ");v.put(go_err);v.put(" error");v.line(seen)
+ if lang==JS:
+  if used>0&&fresh>0 {raw=true;return}
+  v.put(if fresh==0: ";[" elif written: "let [" else: "const [")
+ for j..st.b:
+  if j>0: v.put(", ")
+  name=strs[st.a+j]
+  if name!="_"||lang!=JS: v.put(name)
+ if direct:
+  v.put(", ");_catch(v,exprs[st.c],NO,fresh>0,false,"",false,true);return
+ if lang==JS: v.put("]")
+ v.put(if lang==GO&&fresh>0: " := " else: " = ")
+ if tmp!=NO: v.put(names[tmp].name) elif lang==GO: view_go.tuple(v,st.c) else: v.expr(st.c)
+
+_pat(use v *View,p Pat):
+ if p.kind==PK_WILD: v.put("_")
+ elif p.kind==PK_STR: doc.push_str_lit(p.s,&out)
+ elif p.kind==PK_INT:
+  if p.is_bool: v.put(if p.ival==0: v.style("False","false","false") else: v.style("True","true","true"))
+  else {if p.neg: v.put("-");out.push_u64(p.ival)}
+ elif p.kind==PK_VAR:
+  if p.dot: v.put(".")
+  if lang==GO: view_go.pattern(v,p.s)
+  elif dot=str.index_of_byte(p.s,'.'):
+   v.qualify(p.s[..dot])
+   if lang==PY {v.py_name(p.s[..dot]);v.put(".");v.py_name(p.s[dot+1..])} else: v.put(p.s)
+  else: v.put(p.s)
+  if p.b_n>0:
+   v.put("(")
+   for j..p.b_n:
+    names.push(Binding{name=tree.strs[p.b_s+j] ty=NO})
+    if j>0: v.put(", ")
+    v.put(tree.strs[p.b_s+j])
+   v.put(")")
+ else: raw=true
+
+_match(use v *View,value,start,count uint,tail bool,dest uint):
+ with tree
+ v.put(v.style("match ","switch (","switch "));v.expr(value)
+ if lang==JS: v.put(")")
+ v.begin()
+ if lang==GO: depth--
+ for i..count:
+  a=arms[start+i];mark=names.len
+  v.before(a.line);v.line(seen)
+  if lang!=PY&&a.p_n==1&&pats[a.p_s].kind==PK_WILD: v.put("default")
+  else:
+   v.put("case ")
+   for j..a.p_n:
+    if j>0:
+     if lang==JS {v.put(":");v.line(seen);v.put("case ")}
+     else: v.put(if lang==PY: " | " else: ", ")
+    _pat(v,pats[a.p_s+j])
+  v.put(":");depth++
+  _block(v,a.b_s,a.b_n,tail,"",dest)
+  if lang==JS&&(!tail||dest!=NO)&&!_exits(tree,a.b_s,a.b_n) {v.line(seen);v.put("break")}
+  names.truncate(mark);depth--
+ if lang==GO: depth++
+ v.end_block()
+
+_fail(use v *View,tag str):
+ if lang==GO {view_go.failure(v,tag);return}
+ v.put(if lang==PY: "raise " else: "throw { tag: \"");v.put(tag)
+ if lang==JS: v.put("\" }")
+
+render(v *View,start,count uint,tail bool=false) uses alloc mem: _block(v,start,count,tail)
+
+_block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
+ with tree
+ mark=names.len
+ if bind.len>0: names.push(Binding{name=bind ty=NO})
+ if count==0&&lang==PY {v.line(seen);v.put("pass")}
+ for i..count:
+  if raw: return
+  id=ids[start+i];st=stmts[id];k=st.kind;last=tail&&i+1==count
+  written=lang==JS&&writes[id]<=ids[start+count-1]
+  if lang==PY&&k==SK_DEFER&&i>0: v.gap(1)
+  v.before(st.line);v.line(st.line)
+  if k==SK_EXPR:
+   e=exprs[st.a]
+   target=if last: dest else: NO
+   if lang==PY&&e.kind==EK_CALL&&view_py.assertion(v,e): continue
+   if e.kind==EK_CATCH: _catch(v,e,target,false,last&&target==NO)
+   elif e.kind==EK_IF&&ifs[e.a].bind!="$v": _branch(v,ifs[e.a],last,target)
+   elif e.kind==EK_MATCH: _match(v,e.a,e.b,e.c,last,target)
+   else:
+    trap_call=lang!=JS&&e.kind==EK_CALL&&exprs[e.a].kind==EK_IDENT&&exprs[e.a].s=="trap"&&tree.explicit_args(&e)==0
+    if lang==GO&&last&&target==NO&&!trap_call {view_go.success(v,st.a);continue}
+    if !trap_call:
+     if target!=NO: _bind(v,target,false) elif last: v.put("return ")
+    v.expr(st.a)
+  elif k==SK_RETURN:
+   if lang==GO {view_go.success(v,st.a);continue}
+   v.put("return")
+   if st.a!=NO {v.put(" ");v.expr(st.a)}
+  elif k==SK_ASSIGN: _assign(v,st,written)
+  elif k==SK_DECL: _typed_local(v,st,written)
+  elif k==SK_IF: _branch(v,ifs[st.a],last,dest)
+  elif k==SK_MATCH: _match(v,st.a,st.b,st.c,last,dest)
+  elif k in SK_FOR_RANGE,SK_FOR_ITER,SK_WHILE: _loop(v,st)
+  elif k==SK_UNPACK: _unpack(v,st,written)
+  elif k in SK_TRUST,SK_DEFER:
+   if lang==GO:
+    if k==SK_DEFER {v.put("defer func()");v.begin()}
+    else {v.put(if st.flag: "{  // trust arena" else: "{  // trust");depth++}
+    _block(v,st.a,st.b,last&&k==SK_TRUST,"",dest);v.end_block()
+    if k==SK_DEFER: v.put("()")
+    continue
+   if k==SK_DEFER&&lang==PY {v.put("@defer");v.line(seen);v.put("def _()")}
+   elif k==SK_DEFER: v.put("defer(() =>")
+   elif lang==JS: v.put(if st.flag: "/* trust arena */" else: "/* trust */")
+   else: v.put(if st.flag: "with trust_arena()" else: "with trust()")
+   v.begin();_block(v,st.a,st.b,last&&k==SK_TRUST,"",dest);v.end_block()
+   if lang==JS&&k==SK_DEFER: v.put(")")
+  elif k==SK_USE:
+   if lang==JS: v.put("using ")
+   v.put(st.s);v.put(if lang==GO: " := " else: " = ");v.expr(st.a)
+   if lang!=JS: v.put(if lang==PY: "  # close on scope exit" else: "  // close on scope exit")
+   names.push(Binding{name=st.s ty=NO})
+  elif k==SK_GUARD:
+   _unless(v,st.a);v.line(seen)
+   if st.b==GK_RETURN&&lang==GO: view_go.success(v,st.c)
+   elif st.b==GK_RETURN {v.put("return");if st.c!=NO {v.put(" ");v.expr(st.c)}}
+   elif st.b==GK_BREAK: v.put("break")
+   elif st.b==GK_CONT: v.put("continue")
+   else: _fail(v,st.s)
+   v.end_block()
+  elif k==SK_INCDEC:
+   v.expr(st.a)
+   if lang==PY: v.put(if st.flag: " += 1" else: " -= 1")
+   else: v.put(if st.flag: "++" else: "--")
+  elif k==SK_CONT: v.put("continue")
+  elif k==SK_BREAK: v.put("break")
+  elif k==SK_FAIL: _fail(v,st.s)
+  else: raw=true
+ names.truncate(mark)

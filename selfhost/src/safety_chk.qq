@@ -56,7 +56,7 @@ check_tail_compat(fc *chk.FnCtx, bs, bn, fr, to, fi, ln, col uint) uses alloc me
   return
  if bn > 0:
   ls = sm.ctx.stmts[sm.ctx.ids[bs + bn - 1]]
-  if ls.kind == SK_EXPR { _=ccall.check_iface_box(fc, ls.a, fr, to, ls.file, ls.line, ls.col); return }
+  if ls.kind == SK_EXPR { _=ccall.check_resolved_expr(fc, ls.a, fr, to, ls.file, ls.line, ls.col); return }
  if !sm.can_widen(fr, to):
   msg = trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "type mismatch: expected '", sm.fmt_ty(to), "', got '"), sm.fmt_ty(fr), "'") }
   err_code(sm.ctx, "E116", fi, ln, col, msg)
@@ -250,6 +250,69 @@ check_foreign_struct_lit(fc *chk.FnCtx, sid uint, ex Expr) uses alloc:
    lf = sm.ctx.lfields[ex.b + i]
    if (if lf.has_name: lf.name == sf.name else: i == k) { given = true; break }
   if !given && has_no_empty_std(sm, fc.module, sf.ty, 0) { fc.eff |= EFF_MEM; return }
+
+pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
+ fc.sm.sinfo[sid].is_new = false
+ if st.b == AO_DIV || st.b == AO_REM: fc.eff |= EFF_DIV
+ te = fc.sm.ctx.exprs[st.a]
+ tt = NO
+ if te.kind == EK_IDENT:
+  if te.s == "_" { _=cexpr.check_expr_m(fc, st.c, NO, 4); return }
+  idx = fc.lookup(te.s)
+  ci = if idx == NO && fc.cap_n > 0: closure.lookup_capture(fc, te.s) else: NO
+  if idx != NO:
+   sv = closure.written_or_aliased(fc,idx); tt = sv.ty
+   if fc.report && sv.is_const: report_const_write(fc, st, RK_LOCAL)
+   fc.sm.einfo[st.a].rk = RK_LOCAL; fc.sm.einfo[st.a].r1 = sv.lid
+  elif fc.recv != NO && te.s == "self":
+   tt = cexpr.check_expr(fc, st.a, NO)
+   if fc.report: report_const_write(fc, st, RK_SELF)
+  elif ci != NO:
+   cp = fc.sm.caps[fc.cap_s + ci]; tt = cp.ty
+   if fc.report && cp.is_const: report_const_write(fc, st, RK_CAPTURE)
+   fc.sm.einfo[st.a].rk = RK_CAPTURE; fc.sm.einfo[st.a].r1 = ci
+   fc.sm.einfo[st.a].r2 = if cp.is_self: 1 else: 0
+  else:
+   kb byte[128]; wi = cexpr.find_with_field(fc, te.s)
+   if wi != NO:
+    wv = fc.withs[wi]; fi = fc.sm.field_idx(wv.sid, te.s)
+    tt = fc.sm.sfields[fc.sm.structs[wv.sid].f_s + fi].ty
+    check_std_ptr_field(fc, wv.sid, tt)
+    if is_foreign_std_invariant(fc.sm, fc.module, wv.sid): fc.eff |= EFF_MEM
+    fc.sm.einfo[st.a].rk = RK_WITH_FIELD; fc.sm.einfo[st.a].r1 = wv.lid
+    fc.sm.einfo[st.a].r2 = fi; fc.sm.einfo[st.a].r3 = if wv.is_ptr: 1 else: 0
+    fc.sm.einfo[st.a].r4 = wv.sid
+    if fc.report && is_const_lval(fc, st.a): report_const_write(fc, st, RK_WITH_FIELD)
+   elif fc.recv != NO && fc.recv < RECV_ENUM && fc.sm.field_idx(fc.recv, te.s) != NO:
+    fi = fc.sm.field_idx(fc.recv, te.s)
+    tt = fc.sm.sfields[fc.sm.structs[fc.recv].f_s + fi].ty
+    fc.sm.einfo[st.a].rk = RK_SELF_FIELD; fc.sm.einfo[st.a].r1 = fc.recv; fc.sm.einfo[st.a].r2 = fi
+   elif gid = fc.sm.glob_map.get(pool.key_mi_buf(kb, fc.module, te.s, &fc.sm.ctx.sp)):
+    fc.eff |= EFF_MEM; tt = fc.sm.globals[gid].ty
+    fc.sm.einfo[st.a].rk = RK_GLOBAL; fc.sm.einfo[st.a].r1 = gid
+   elif imports.check_assign_sym(fc, st, te.s, &tt):
+    if tt == T_ERR { _=cexpr.check_expr(fc, st.c, NO); return }
+   else:
+    if st.b != AO_SET:
+     if fc.report:
+      msg = pool.join3(&fc.sm.ctx.sp, "undeclared '", te.s, "'")
+      err_code(fc.sm.ctx, "E108", st.file, st.line, st.col, msg)
+     _=cexpr.check_expr(fc, st.c, NO)
+     return
+    vt = cexpr.check_expr(fc, st.c, NO)
+    if vt == T_VOID: vt = infer.value_error(fc, st.c)
+    lid = closure.define_local(fc, te.s, vt, st.c)
+    fc.sm.einfo[st.a].ty = vt; fc.sm.einfo[st.a].rk = RK_LOCAL; fc.sm.einfo[st.a].r1 = lid
+    fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = vt; fc.sm.sinfo[sid].is_new = true
+    return
+  fc.sm.einfo[st.a].ty = tt
+ else:
+  tt = cexpr.check_expr(fc, st.a, NO)
+  check_std_field_write(fc, st.a)
+ check_ptr_assign(fc, tt, st.b, st.file, st.line, st.col)
+ if fc.report && te.kind != EK_IDENT && is_const_lval(fc, st.a):
+  report_const_write(fc, st, fc.sm.einfo[st.a].rk)
+ check_assign_rhs(fc, tt, &st)
 
 check_assign_rhs(fc *chk.FnCtx, tt uint, st *Stmt) uses alloc mem io:
  op = st.b

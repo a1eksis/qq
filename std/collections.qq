@@ -115,33 +115,25 @@ heap_new<T>(less fn(T, T) bool) Heap<T>: Heap<T>{_data=vec.new() _less=less}
 heap_with_cap<T>(cap uint, less fn(T, T) bool) Heap<T> uses alloc:
  Heap<T>{_data=vec.with_cap(cap) _less=less}
 
-_heap_sift_up<T>(s []T, idx uint, less fn(T, T) bool):
- i = idx
- while i > 0:
-  p = (i - 1) >> 1
-  if !less(s[i], s[p]): break
-  t = s[i]; s[i] = s[p]; s[p] = t
-  i = p
-
-_heap_sift_down<T>(s []T, idx, n uint, less fn(T, T) bool):
- if n <= 1: return
- i = idx; half = n >> 1
+_heap_sift_down<T>(s []T, idx uint, v T, less fn(T, T) bool):
+ i = idx; half = s.len >> 1
  while i < half:
-  c = (i << 1) + 1; r = c + 1
-  if r < n && less(s[r], s[c]): c = r
-  if !less(s[c], s[i]): break
-  t = s[i]; s[i] = s[c]; s[c] = t
-  i = c
+  c = (i << 1) + 1
+  child = s[c]
+  if c + 1 < s.len && less(s[c + 1], child) { c++; child = s[c] }
+  if !less(child, v): break
+  s[i] = child; i = c
+ s[i] = v
 
 /// Builds a `Heap<T>` from `xs` in O(n) time via Floyd bottom-up heapify.
 heapify<T>(xs const []T, less fn(T, T) bool) Heap<T> uses alloc:
  assert(!T.has_close)
  d = vec.with_cap<T>(xs.len)
  d.extend_slice(xs)
- if d.len > 1:
-  sl = d.as_slice()
-  i = d.len >> 1
-  while i > 0 { i--; _heap_sift_down(sl, i, d.len, less) }
+ sl = d.as_slice()
+ i = sl.len >> 1
+ // Earlier sifts only touched indices above i.
+ while i > 0 { i--; _heap_sift_down(sl, i, xs[i], less) }
  Heap<T>{_data=d _less=less}
 
 /// Convenience min/max heaps for `uint` and `int`.
@@ -167,19 +159,22 @@ Heap<T>.close() uses alloc: _data.close()
 Heap<T>.push(v T) uses alloc:
  assert(!T.has_close)
  _data.push(v)
- _heap_sift_up(_data.as_slice(), _data.len - 1, _less)
+ i = _data.len - 1
+ while i > 0:
+  p = (i - 1) >> 1
+  if !_less(v, _data[p]): break
+  _data[i] = _data[p]; i = p
+ if i != _data.len - 1: _data[i] = v
 
 /// Removes and returns the root element in O(log n), or `none` if empty.
 Heap<T>.pop() ?T:
- n = _data.len
- if n == 0: return none
- if n > 1:
-  s = _data.as_slice(); last = n - 1
-  _heap_swap(s, 0, last)
-  _heap_sift_down(s, 0, last, _less)
+ if _data.len > 1: _heap_pop_to_end(_data.as_slice(), _less)
  _data.pop()
 
-_heap_swap<T>(s []T, a, b uint) { t = s[a]; s[a] = s[b]; s[b] = t }
+_heap_pop_to_end<T>(s []T, less fn(T, T) bool):
+ last = s.len - 1
+ v = s[last]; s[last] = s[0]
+ _heap_sift_down(s[..last], 0, v, less)
 
 /// Hash set of borrowed `str` keys with O(1) lookup, backward-shift delete, and dense iteration.
 struct StrSet:
@@ -443,25 +438,25 @@ test "Heap ordering, duplicates, Floyd heapify, and custom structs":
  assert(h.is_empty() && h.peek() == none && h.pop() == none)
  for i..120: h.push((i * 37 + 13) % 40)
  assert(h.len() == 120)
- prev = 0
- for _..120:
-  cur = h.pop() else trap()
-  assert(cur >= prev); prev = cur
+ for i..120: assert((h.pop() ?? 99) == i / 3)
  assert(h.is_empty() && h.pop() == none)
  mx = max_heap_i64()
  for x in [-50, 0, 99, -50, 42, -1, 99, 7]: mx.push(x)
  assert((mx.peek() ?? 0) == 99 && (mx.pop() ?? 0) == 99 && (mx.pop() ?? 0) == 99 && (mx.pop() ?? 0) == 42)
  mx.clear(); assert(mx.is_empty())
- raw uint[16] = [9, 1, 8, 2, 7, 3, 6, 4, 5, 0, 9, 1, 5, 2, 8, 3]
- fh = heapify(raw[..], _lt_u64)
+ raw = [9, 1, 8, 2, 7, 3, 6, 4, 5, 0, 9, 1, 5, 2, 8, 3]
+ fh = heapify(raw, _lt_u64)
  assert(fh.len() == 16 && (fh.peek() ?? 99) == 0)
- fp = 0
- for _..16 { x = fh.pop() else trap(); assert(x >= fp); fp = x }
- jh = heap_with_cap(4, _job_less)
- jh.push(_Job{prio=5 tag="low"}); jh.push(_Job{prio=1 tag="hi"}); jh.push(_Job{prio=3 tag="mid"})
- a = jh.pop() else trap(); assert(a.tag == "hi")
- b = jh.pop() else trap(); assert(b.tag == "mid")
- c = jh.pop() else trap(); assert(c.tag == "low")
+ for x in [0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 7, 8, 8, 9, 9]: assert((fh.pop() ?? 99) == x)
+ jobs = [_Job{prio=9 tag="idle"}, _Job{prio=1 tag="hi"}, _Job{prio=5 tag="low"}, _Job{prio=3 tag="mid"}]
+ jh = heap_with_cap(jobs.len, _job_less)
+ for job in jobs: jh.push(job)
+ ready = heapify(jobs, _job_less)
+ for tag in ["hi", "mid", "low", "idle"]:
+  a = jh.pop() else trap()
+  b = ready.pop() else trap()
+  assert(a.tag == tag && b.tag == tag)
+ assert(ready.is_empty() && jobs[0].tag == "idle")
 
 test "StrSet and U64Set operations, backward-shift churn, and subsets":
  sa = str_set_with_cap(4); sb = str_set()

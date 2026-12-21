@@ -115,9 +115,11 @@ _getter(sc *SCtx,st *State,call,val uint,out *Vec<PtrPath>) bool uses alloc:
 _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<PtrPath>) bool uses alloc:
  sm=sc.sm; ei=sm.einfo[id]; ty=ei.ty
  if ty==NO: return false
- address=off>=PTR_ADDRESS; is_p=sm.is_ptr(ty)
+ address=off>=PTR_ADDRESS; is_p=sm.is_ptr(ty); view_leaf=false
  if is_p:
-  if sm.struct_of(ty)==NO || (!address && !sc.sum.is_owning_ty(sm,sm.tys[ty].a)): return true
+  if sm.struct_of(ty)==NO: return true
+  view_leaf=!address && !sc.sum.is_owning_ty(sm,sm.tys[ty].a)
+  if view_leaf && !view_record_ptr(sc,id): return true
  elif sm.tys[ty].kind==K_IFACE: is_p=true
  elif address || (sm.tys[ty].kind!=K_STRUCT && !(sm.tys[ty].kind==K_ARRAY && safety_pointee.alias_elem(sm,sm.tys[ty].a))): return true
  ex=sm.ctx.exprs[id]; k=ex.kind
@@ -154,9 +156,11 @@ _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<PtrPath>) bool uses alloc:
    for i..st.pointers.len:
     e=st.pointers[i]
     if e.src==v && e.field>=PTR_ADDRESS: out.push(PtrPath{e.own off e.via})
+   // Keep the parameter address. A view's payload owners are not destinations.
    if out.len==start:
     if v<sc.is_param.len && sc.is_param[v]!=0: out.push(PtrPath{v off Projection{}})
-    for i..st.borrows.len { e=st.borrows[i]; if e.src==v: out.push(PtrPath{e.own off Projection{}}) }
+    if !view_leaf:
+     for i..st.borrows.len { e=st.borrows[i]; if e.src==v: out.push(PtrPath{e.own off Projection{}}) }
   else:
    for i..st.pointers.len:
     e=st.pointers[i]
@@ -291,8 +295,11 @@ shared_views(sc *SCtx,ty uint) bool uses alloc:
 // A call through a named pointer to a flat view record can change its
 // descriptors, but its inherited string storage remains read-only.
 view_slot(sc *SCtx,id uint) bool uses alloc:
+ sc.sm.einfo[id].rk==RK_LOCAL && view_record_ptr(sc,id)
+
+view_record_ptr(sc *SCtx,id uint) bool uses alloc:
  sm=sc.sm; ei=sm.einfo[id]
- if ei.rk!=RK_LOCAL || ei.ty==NO || !sm.is_ptr(ei.ty) || sm.is_const_ptr(ei.ty): return false
+ if ei.ty==NO || !sm.is_ptr(ei.ty) || sm.is_const_ptr(ei.ty): return false
  inner=sm.tys[ei.ty].a
  inner!=NO && sm.tys[inner].kind==K_STRUCT && safety_field.copied_row(sm,inner) && shared_views(sc,inner)
 
@@ -306,16 +313,18 @@ read_payloads(sc *SCtx,st *State,id,begin uint) uses alloc:
   for i in begin..sc.al_grps.len:
    if sc.al_grps[i].rk==e.own: sc.al_grps[i].is_mut=false
 
-// A copied immutable descriptor stores its backing view, never the address
-// of the record or an inline array. Keep the may-store edge for callers.
-view_setter(sm *Sema,fid,dst,src uint) bool:
+// Both stores copy a descriptor. Only *dst with a const source can prove
+// the stronger input-to-output escape exemption.
+view_setter(sm *Sema,fid,dst,src uint,into_field bool=false) bool:
  sid=single_body(sm,fid); f=&sm.fns[fid]
  if sid==NO || f.recv!=NO || f.par_n>63 || src>=f.par_n || dst>=f.par_n: return false
  if f.has_trust || f.has_arena_trust || (f.decl_eff&EFF_MEM)!=0: return false
  ctx=sm.ctx; s=ctx.stmts[sid]
- if s.kind!=SK_ASSIGN || s.b!=AO_SET || ctx.exprs[s.a].kind!=EK_DEREF || ctx.exprs[s.c].kind!=EK_FIELD: return false
+ target=if into_field: EK_FIELD else: EK_DEREF
+ if s.kind!=SK_ASSIGN || s.b!=AO_SET || ctx.exprs[s.a].kind!=target || ctx.exprs[s.c].kind!=EK_FIELD: return false
  field=sm.einfo[s.c]; base=sm.einfo[ctx.exprs[s.c].a]; to=sm.einfo[ctx.exprs[s.a].a]
- if field.rk!=RK_FIELD || to.rk!=RK_LOCAL || to.r1!=dst || base.rk!=RK_LOCAL || base.r1!=src || base.ty==NO || !sm.is_const_ptr(base.ty): return false
+ if field.rk!=RK_FIELD || to.rk!=RK_LOCAL || to.r1!=dst || base.rk!=RK_LOCAL || base.r1!=src: return false
+ if base.ty==NO || !sm.is_ptr(base.ty) || (!into_field && !sm.is_const_ptr(base.ty)): return false
  ty=sm.sfields[sm.structs[field.r1].f_s+field.r2].ty
  immutable_view(sm,ty) && immutable_view(sm,sm.einfo[s.a].ty)
 

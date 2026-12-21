@@ -21,8 +21,7 @@ pub(super) struct Checker<'a> {
     pub known_aliases: FxSet<(usize, String)>,
     pub dup_decls: FxSet<(usize, usize)>,
     pub mod_names: FxMap<String, usize>,
-    pub mod_name_list: Vec<String>,
-    pub mod_is_std: Vec<bool>,
+    pub modules: &'a [Module],
     pub mod_aliases: Vec<FxMap<String, usize>>,
     pub struct_map: Vec<FxMap<String, StructId>>,
     pub enum_map: Vec<FxMap<String, EnumId>>,
@@ -52,7 +51,7 @@ pub(super) struct Checker<'a> {
     pub pending_mono: Vec<PendingMono>,
     pub callers: Vec<Vec<u32>>,
     pub callbacks: super::infer::Callbacks,
-    pub eff_callees: Vec<Vec<(usize, bool, bool)>>,
+    pub eff_callees: Vec<Vec<(usize, bool, super::effects::EdgeKind)>>,
     pub drop_only: FxMap<usize, Effects>,
     pub header_ends: Vec<(u32, u32)>,
     pub excluded: FxMap<FnId, ErrSet>,
@@ -96,15 +95,13 @@ pub fn check(program: Program, sm: &SourceMap, diags: &mut DiagBag) -> Checked {
 pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, opts: CheckOpts) -> Checked {
     let Program { mut arena, mut modules } = program;
     let nm = modules.len();
-    let mod_name_list = modules.iter().map(|m| m.name.clone()).collect();
-    let mod_is_std = modules.iter().map(|m| m.is_std).collect();
     let mut c = Checker {
         types: TypeArena::new(), fns: Vec::new(), fn_bodies: Vec::new(),
         globals: Vec::new(), global_inferred: Vec::new(), globals_size: 0, externs: Vec::new(),
         consts: vec_fx(nm), const_untyped: vec_fx(nm), const_strs: Vec::new(), const_str_map: FxMap::default(), const_arrays: Vec::new(), const_array_map: vec_fx(nm),
         sel_imports: vec_fx(nm), glob_imports: vec![Vec::new(); nm],
         err_aliases: FxMap::default(), known_aliases: FxSet::default(),
-        dup_decls: FxSet::default(), mod_names: FxMap::default(), mod_name_list, mod_is_std,
+        dup_decls: FxSet::default(), mod_names: FxMap::default(), modules: &[],
         mod_aliases: vec_fx(nm), struct_map: vec_fx(nm), enum_map: vec_fx(nm), iface_map: vec_fx(nm),
         struct_spans: Vec::new(), enum_spans: Vec::new(), fn_map: vec_fx(nm),
         method_map: Vec::new(), enum_method_map: FxMap::default(), global_map: vec_fx(nm), extern_map: vec_fx(nm),
@@ -123,6 +120,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         const_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), expanded_reflect: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
     };
     c.register_modules(&mut modules);
+    c.modules = &modules;
     c.register_shells(&modules);
     c.resolve_all_err_aliases(&modules);
     c.resolve_types_and_consts(&arena, &modules);
@@ -160,7 +158,6 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
     }
 
     Checked {
-        program: Program { arena, modules },
         types: c.types, fns: c.fns, fn_bodies: c.fn_bodies, globals: c.globals,
         globals_size: c.globals_size, externs: c.externs, consts: mod_maps_to_std(c.consts), const_strs: c.const_strs, const_arrays: c.const_arrays,
         err_aliases: fx_to_std(c.err_aliases), mod_names: fx_to_std(c.mod_names),
@@ -169,6 +166,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         drops: c.drops,
         stmt_var_ty: c.stmt_var_ty, stmt_close: c.stmt_close, stmt_with_key: c.stmt_with_key, vtables: c.vtables,
         expr_iface_box: c.expr_iface_box, docs: c.docs,
+        program: Program { arena, modules },
     }
 }
 
@@ -216,15 +214,6 @@ impl Checker<'_> {
             self.expr_has_err[id.0 as usize] = false;
             self.expr_err.remove(&id);
         }
-    }
-
-    #[inline]
-    pub(super) fn check_privacy(&mut self, from: usize, target: usize, name: &str, span: Span, report: bool) -> bool {
-        if target != from && name.starts_with('_') {
-            if report { self.diags.error("E113", span, format!("'{name}' is private to module '{}'", self.mod_name_list[target])); }
-            return false;
-        }
-        true
     }
 
     #[inline]

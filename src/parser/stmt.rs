@@ -26,15 +26,17 @@ impl Parser<'_> {
         self.parse_body(opts, |p| Some(p.parse_stmt()))
     }
 
+    pub(super) fn remove_block_colon(&mut self) {
+        let colon = self.bump();
+        // Keep FLAG:{...} from becoming a FLAG{...} literal.
+        let sep = if colon.ws_before || self.cur().ws_before { "" } else { " " };
+        self.diags.error_fix("E017", colon.span, "remove `:` before `{ ... }` for a statement block",
+            Fix { line: 0, at: colon.span.start as usize, old: ":".into(), new: sep.into() });
+    }
+
     pub(super) fn parse_body(&mut self, opts: FrameOpts, next: impl FnMut(&mut Self) -> Option<StmtId>) -> Vec<StmtId> {
         if !self.enter_nest() { return Vec::new(); }
-        if self.at_brace_block(false) {
-            let colon = self.bump();
-            // Keep FLAG:{...} from becoming a FLAG{...} literal.
-            let sep = if colon.ws_before || self.cur().ws_before { "" } else { " " };
-            self.diags.error_fix("E017", colon.span, "remove `:` before `{ ... }` for a statement block",
-                Fix { line: 0, at: colon.span.start as usize, old: ":".into(), new: sep.into() });
-        }
+        if self.at_brace_block(false) { self.remove_block_colon(); }
         let body = self.with_flags(false, false, |p| p.parse_framed(opts, next));
         self.depth -= 1;
         body

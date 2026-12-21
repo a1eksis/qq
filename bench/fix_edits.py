@@ -216,6 +216,11 @@ def check(qq, stage0, wd):
 
     verify('YES=true\nmain() uses alloc:\n use s=f"猫 {if YES@{ i=1; i++; i } else: 0}"\n assert(s.len>0)\n', " ", old=":")
     verify('FLAG=1\nmain() { x=1; if x==FLAG@{x++} }\n', " ", old=":")
+    verify('peek() uint@ { pad byte[64]; pad[0] as uint }\n'
+           'reset() void@ { n uint; _=n }\n'
+           'next() uint@ { n byte=4; n as uint }\n', old=":")
+    verify('peek() uint@{ // scratch\r\n pad byte[64]\r\n pad[0] as uint\r\n}\r\n'
+           'last() byte@{ b byte[2]=[1,2]; b[1] }\n', " ", " ", old=":")
     verify('main() uses io { _="漢"; ready=true; if ready@ { print_u(1) }; if ready@{assert(ready)} }\n', "", " ", old=":")
     verify('main() { ready=true; x=8; if ready@ { x >>= 1 }; if ready@ { use:=x; assert(use==4) } }\n', old=":")
     verify('main() { ready=true; x=8; if ready@ {\r\n assert(x>0)\r\n x >>= 1\r\n}\r\n'
@@ -254,6 +259,12 @@ calls() Pair: {with(4),6}
 struct One: a uint
 pick(ok bool) One: if ok: {with(4)} else: {with(2)}
 arm(n uint) One: match n { 0: {n}, _: {1} }
+struct Duo: a uint, byte uint
+duo(n uint) Duo: { n byte=4 }
+struct Trio: a byte[2], b,c byte
+trio(pad byte[2],byte byte[2]) Trio: {pad byte[0]; pad[0]}
+pick_trio<uint>(pad byte[2],byte byte[2]) uint: {pad byte[0]; pad[0]}
+check_trio() Trio: pick_trio<Trio>([1,2],[3,4])
 scope(with uint[2], p Pair) uint { with [p][0]; with[a] }
 """)
     for attempt in range(2):
@@ -340,10 +351,15 @@ scope(with uint[2], p Pair) uint { with [p][0]; with[a] }
         ("struct Rec: count uint\nf(t Rec) uint: t.coutn", "E109", "coutn", "count"),
         ("struct R: n uint\nR.index() uint: n\nf(t R) uint: t.indxe()", "E109", "indxe", "index"),
         ("f(s str) uint: s.lne", "E109", "lne", "len"),
+        ("f(s str) uint: (\r\n s.\r\n lne\r\n)", "E109", "lne", "len"),
+        ('f(s str) uses alloc { msg=f"π: {s.lne}" }', "E109", "lne", "len"),
+        ("f(s str) uint: s[1..].lne", "E109", "lne", "len"),
         ("enum E<T>: Ready(T), Done\nf() E<uint>: E<uint>.Raedy(1)", "E107", "Raedy", "Ready"),
         ("decode<T>(x T) T: x\nf() uint: decoed<uint>(1)", "E108", "decoed", "decode"),
         ("struct R: green uint\nenum E: Ready\nf(E R) uint: E.gree", "E109", "gree", "green"),
         ("f(x (uint,byte)) uint: x.noname()", "E109", "noname", None),
+        ("struct R: cat,car uint\nf(t R) uint: t.cap", "E109", "cap", None),
+        ("enum Kind: A,B\nf() Kind: Kind.Missing", "E107", "Missing", None),
         ("enum E<T>: Ready(T), Done\nf() E<byte>: E.Raedy(1)", "E107", "Raedy", "Ready"),
         ("f(cat,car) uint: cap", "E108", "cap", None),
         ("import peer\nf() uint: peer._secre()", "E108", "_secre", None),
@@ -359,6 +375,8 @@ scope(with uint[2], p Pair) uint { with [p][0]; with[a] }
             assert path.read_bytes() == raw
             assert len(errors) == 1 and errors[0]["code"] == code, errors
             assert errors[0].get("suggest") == ({"p": [a, b], "s": answer} if answer else None), errors
+            pos = raw.count(b"\n", 0, a) + 1, a - raw.rfind(b"\n", 0, a)
+            assert (errors[0]["line"], errors[0]["col"]) == pos, errors
             if answer:
                 path.write_bytes(raw[:a] + answer.encode() + raw[b:])
                 run(q, 0)

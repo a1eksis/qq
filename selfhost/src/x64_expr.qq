@@ -431,7 +431,9 @@ _emit_chk_idx(g *XGen, ex Expr, ty, dst uint):
 _emit_slice(g *XGen, ex Expr, ty, dst uint):
  d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
- ps = alloc_tmp(g, 8, 8); ls = alloc_tmp(g, 8, 8)
+ whole = ex.b == NO && ex.c == NO
+ ps = if whole: d else: alloc_tmp(g, 8, 8)
+ ls = if whole: d - 8 else: alloc_tmp(g, 8, 8)
  if g.sm.ctx.exprs[ex.a].kind == EK_IDENT && g.sm.einfo[ex.a].rk == tys.RK_LOCAL && x64_sroa.is_sp_param(g, g.sm.einfo[ex.a].r1):
   lid = g.sm.einfo[ex.a].r1; ld_loc(g, RCX, g.sp_ptr[lid], tys.T_U64); ld_loc(g, R8, g.sp_len[lid], tys.T_U64); st64_fp(g, RCX, ps); st64_fp(g, R8, ls)
  else:
@@ -439,21 +441,23 @@ _emit_slice(g *XGen, ex Expr, ty, dst uint):
   if bty.kind == tys.K_PTR && !is_vb { st64_fp(g, RAX, ps); g.a.mov_ri64(RCX, 0); st64_fp(g, RCX, ls) }
   elif bty.kind == tys.K_ARRAY { st64_fp(g, RAX, ps); g.a.mov_ri64(RCX, bty.b); st64_fp(g, RCX, ls) }
   else { g.a.load(RCX, RAX, 0, 8); g.a.load(R8, RAX, 8, 8); st64_fp(g, RCX, ps); st64_fp(g, R8, ls) }
- ss = alloc_tmp(g, 8, 8)
- if ex.b != NO { emit_coerce(g, ex.b, tys.T_U64, 0); st64_fp(g, RAX, ss) }
- else { g.a.mov_ri64(RAX, 0); st64_fp(g, RAX, ss) }
+ if whole { fp_addr(g, RAX, d); return }
+ ss = if ex.b != NO && ex.c != NO: alloc_tmp(g, 8, 8) else: 0
+ if ex.b != NO:
+  emit_coerce(g, ex.b, tys.T_U64, 0)
+  if ex.c == NO: g.a.mov_rr(RCX, RAX) else: st64_fp(g, RAX, ss)
  if ex.c != NO: emit_coerce(g, ex.c, tys.T_U64, 0) else: ld64_fp(g, RAX, ls)
- ld64_fp(g, RCX, ss)
+ if ss != 0: ld64_fp(g, RCX, ss)
  if !g.unchecked && (_is_seq(bty.kind) || is_vb):
-  ld64_fp(g, R8, ls)
-  g.a.cmp(RCX, RAX); trap_if(g, CC_A, 5)
-  g.a.cmp(RAX, R8); trap_if(g, CC_A, 5)
- ld64_fp(g, RDX, ps)
- g.a.mov_rr(R8, RAX); g.a.sub(R8, RCX)
- esz = g.sm.ty_size(g.sm.elem_ty(ty))
- if esz == 1: g.a.add(RDX, RCX)
- elif esz == 2 || esz == 4 || esz == 8: g.a.lea_idx(RDX, RDX, RCX, ctz64(esz), 0)
- elif esz != 0 { g.a.mov_rr(R9, RCX); if (esz & (esz - 1)) == 0 { g.a.shl_i(R9, ctz64(esz)) } else { g.a.mov_ri64(RAX, esz); g.a.imul(R9, RAX) }; g.a.add(RDX, R9) }
+  if ex.c != NO: ld64_fp(g, R8, ls)
+  if ex.b != NO { g.a.cmp(RCX, RAX); trap_if(g, CC_A, 5) }
+  if ex.c != NO { g.a.cmp(RAX, R8); trap_if(g, CC_A, 5) }
+ ld64_fp(g, RDX, ps); g.a.mov_rr(R8, RAX)
+ if ex.b != NO:
+  g.a.sub(R8, RCX); esz = g.sm.ty_size(g.sm.elem_ty(ty))
+  if esz == 1: g.a.add(RDX, RCX)
+  elif esz in 2,4,8: g.a.lea_idx(RDX, RDX, RCX, ctz64(esz), 0)
+  elif esz != 0 { g.a.mov_rr(R9, RCX); if (esz & (esz - 1)) == 0 { g.a.shl_i(R9, ctz64(esz)) } else { g.a.mov_ri64(RAX, esz); g.a.imul(R9, RAX) }; g.a.add(RDX, R9) }
  fp_addr(g, RAX, d); g.a.store(RAX, 0, RDX, 8); g.a.store(RAX, 8, R8, 8)
 
 _emit_catch(g *XGen, ex Expr, ei tys.ExprInfo, dst uint):

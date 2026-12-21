@@ -34,13 +34,12 @@ _eval_arg_slot(g *RGen, av, pt uint) uint:
 
 _emit_fn_call(g *RGen, ex Expr, ei, ci ExprInfo, dst uint):
  fid = ci.r1; f = g.sm.fns[fid]
- if ci.rk == RK_FN && ex.ival == 1 && f.recv == NO && f.par_n == 1 && !f.fallible && f.req_n == 0 && f.ens_n == 0 && f.module < g.sm.ctx.mods.len && g.sm.ctx.mods[f.module].is_std:
-  mn = g.sm.ctx.mods[f.module].name; pt = g.sm.fparams[f.par_s].ty
-  if (mn == "math" || mn == "std_math" || mn == "std/math") && pt == f.ret && ((pt == T_F64 && f.name == "sqrt") || (pt == T_F32 && f.name == "sqrt_f32")):
-   dbl = pt == T_F64; rv64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, pt, 0)
-   fmv_from_gpr(&g.a, dbl, FT0, A0); fsqrt(&g.a, dbl, FT0, FT0); fmv_to_gpr(&g.a, dbl, A0, FT0)
-   feq(&g.a, dbl, T0, FT0, FT0); j_ok = g.a.b_fwd(BR_NE, T0, ZERO)
-   g.a.li(A0, if dbl: 0x7ff8000000000000 else: 0x7fc00000); g.a.patch_j_here(j_ok); return
+ if ci.rk == RK_FN && ex.ival == 1 && rv64_tco.is_sqrt_fn(g.sm, fid):
+  pt = f.ret
+  dbl = pt == T_F64; rv64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, pt, 0)
+  fmv_from_gpr(&g.a, dbl, FT0, A0); fsqrt(&g.a, dbl, FT0, FT0); fmv_to_gpr(&g.a, dbl, A0, FT0)
+  feq(&g.a, dbl, T0, FT0, FT0); j_ok = g.a.b_fwd(BR_NE, T0, ZERO)
+  g.a.li(A0, if dbl: 0x7ff8000000000000 else: 0x7fc00000); g.a.patch_j_here(j_ok); return
  hs = has_sret(g.sm, f.ret); is_m = ci.rk == RK_METHOD
  // Zero-spill direct call fast paths (non-leaf fns only pin S1..S11, never A0..A7!)
  if !hs && ex.ival == f.par_n && ei.ord_s == 0:
@@ -168,7 +167,14 @@ _emit_bi(g *RGen, ex Expr, rty, bid, cty, dst uint):
  if bid == BI_REALLOC { ps = _ev_slot(g, ex, 0, NO); _ev(g, ex, 1, T_U64); g.a.mv(A1, A0); ld_w_fp(g, A0, ps); call_rt(g, RT_REALLOC); return }
  if bid in BI_ARGS_LEN,BI_GETPID,BI_CLOCK_NS { call_rt(g, if bid == BI_ARGS_LEN: RT_ARGS_LEN elif bid == BI_GETPID: RT_GETPID else: RT_CLOCK_NS); return }
  if bid == BI_UNIX_MS { call_rt(g, RT_UNIX_MS); return }
- if bid == BI_ARG { d = if dst != 0: dst else: alloc_tmp_ty(g, rty); _rt1(g, ex, T_U64, RT_ARG); fp_addr(g, T0, d); st_fat_pair(&g.a, T0, A0, A1); g.a.mv(A0, T0); return }
+ if bid == BI_CPU_COUNT { call_rt(g, RT_CPU_COUNT); return }
+ if bid in BI_ARG,BI_GETENV,BI_REALPATH,BI_READ_DIR:
+  d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
+  if bid == BI_ARG: _rt1(g, ex, T_U64, RT_ARG)
+  else: _rt_str(g, ex, if bid == BI_GETENV: RT_GETENV elif bid == BI_REALPATH: RT_REALPATH else: RT_READ_DIR)
+  fp_addr(g, T0, d); st_fat_pair(&g.a, T0, A0, A1)
+  if bid != BI_ARG { g.a.snez(T1, A0); g.a.sb(T1, T0, 16) }
+  g.a.mv(A0, T0); return
  if bid == BI_PUTS || bid == BI_EPUTS { _rt_str(g, ex, if bid == BI_PUTS: RT_PUTS else: RT_EPUTS); return }
  if bid in BI_FILE_EXISTS,BI_REMOVE_FILE,BI_MKDIR,BI_CHMOD_EXEC,BI_PATH_KIND,BI_REMOVE_DIR:
   rt = if bid == BI_FILE_EXISTS: RT_FILE_EXISTS elif bid == BI_REMOVE_FILE: RT_REMOVE_FILE elif bid == BI_MKDIR: RT_MKDIR elif bid == BI_CHMOD_EXEC: RT_CHMOD_EXEC elif bid == BI_PATH_KIND: RT_PATH_KIND else: RT_RMDIR
@@ -183,7 +189,7 @@ _emit_bi(g *RGen, ex Expr, rty, bid, cty, dst uint):
   a0 = _ev_slot(g, ex, 0, T_U64); a1 = _ev_slot(g, ex, 1, NO); _ev(g, ex, 2, T_U64)
   g.a.mv(A2, A0); ld_w_fp(g, A0, a0); ld_w_fp(g, A1, a1); call_rt(g, if bid == BI_WRITE_FD: RT_WRITE_FD else: RT_READ_FD); return
  if _emit_isa_bi(g, ex, bid, cty): return
- set_err(g, pool.join_u(&g.sm.ctx.sp, "riscv64: unsupported builtin #", bid))
+ set_err(g, bk_util.unsupported_builtin(g.sm.ctx,if g.is_raw: "riscv64-raw" else: "riscv64-linux",ex.a,bid))
 
 _emit_isa_bi(g *RGen, ex Expr, bid, cty uint) bool:
  if bid == BI_UMULH:
@@ -200,9 +206,7 @@ _emit_isa_bi(g *RGen, ex Expr, bid, cty uint) bool:
   cs = _ev_slot(g, ex, 0, T_U32); _ev(g, ex, 1, t1)
   g.a.mv(A1, A0); ld_w_fp(g, A0, cs); g.a.li(A2, bits); call_rt(g, RT_CRC32_SW); return true
  if bid == BI_POPCNT:
-  _ev(g, ex, 0, T_U64); g.a.li(T1, 0); lp = g.a.pos(); j_dn = g.a.b_fwd(BR_EQ, A0, ZERO)
-  g.a.addi(T0, A0, -1); g.a.and_(A0, A0, T0); g.a.addi(T1, T1, 1); g.a.j_pos(lp)
-  g.a.patch_j_here(j_dn); g.a.mv(A0, T1); return true
+  _ev(g, ex, 0, T_U64); g.a.li(T1, 0); add_popcnt(&g.a); g.a.mv(A0, T1); return true
  if bid == BI_CLZ || bid == BI_CTZ:
   _ev(g, ex, 0, T_U64); g.a.li(T1, 64); j_z = g.a.b_fwd(BR_EQ, A0, ZERO); g.a.li(T1, 0); lp = g.a.pos()
   if bid == BI_CLZ { j_dn = g.a.b_fwd(BR_LT, A0, ZERO); g.a.slli(A0, A0, 1); g.a.addi(T1, T1, 1); g.a.j_pos(lp); g.a.patch_j_here(j_dn) }
@@ -214,7 +218,7 @@ _emit_isa_bi(g *RGen, ex Expr, bid, cty uint) bool:
   lp = g.a.pos(); g.a.slli(T0, T0, 8); g.a.andi(T2, A0, 0xff); g.a.or_(T0, T0, T2)
   g.a.srli(A0, A0, 8); g.a.addi(T1, T1, -1); g.a.b_pos(BR_NE, T1, ZERO, lp); g.a.mv(A0, T0); return true
  if bid == BI_SYS_RANDOM:
-  if g.is_raw { set_err(g, "riscv64-raw: unsupported builtin sys_random"); return true }
+  if g.is_raw { set_err(g,bk_util.unsupported_builtin(g.sm.ctx,"riscv64-raw",ex.a,bid)); return true }
   ps = _ev_slot(g, ex, 0, NO); _ev(g, ex, 1, T_U64); g.a.mv(A1, A0); ld_w_fp(g, A0, ps); call_rt(g, RT_SYS_RANDOM); return true
  if bid == BI_ASM_U32 { g.a.emit(cty); return true }
  if bid == BI_SHA256_BLOCK { ps = _ev_slot(g, ex, 0, NO); _ev(g, ex, 1, NO); g.a.mv(A1, A0); ld_w_fp(g, A0, ps); call_rt(g, RT_SHA256_BLOCK); return true }

@@ -1,6 +1,7 @@
 """Ordinary programs combining generics, dispatch, callbacks and error paths."""
 
 from . import ALL_RT_INTERP_PROFILES, Case
+from .destruction import _TRACE
 
 
 def _run(name, code):
@@ -369,5 +370,54 @@ main():
  assert(tape.value==255&&calls==2)
  deliver(b,&tape,shift)
  assert(tape.value==2551&&calls==3)
+"""),
+]
+
+
+def _format_view(name, code, reject=False):
+    return Case("compose_format_" + name, "temporal", "check", "err:E122" if reject else "pass",
+                code, must_contain=("may retain formatted argument",) if reject else (),
+                selfhost_strict=True)
+
+
+_FORMAT_CALL = 'main() uses alloc: show(f"n={42}")\n'
+_CAPTURE = """mut address=0
+capture(s str): trust { address=s.ptr as uint }
+"""
+_RELAY = _CAPTURE + """relay(s str="hint"): forward(s)
+forward(s str): capture(s)
+"""
+
+CASES += [
+    _format_view("web_wrapper", """import std/web
+_message(msg str): web.set_text(web.by_id("hint"),msg)
+main() uses io alloc: _message(f"n={42}")
+"""),
+    # Both calls to the same target must survive call graph deduplication.
+    *(_format_view("mixed_" + order, _CAPTURE + "show(msg str) { " + calls + " }\n" + _FORMAT_CALL, True)
+      for order, calls in (("literal_first", 'capture("hint"); capture(msg)'),
+                           ("literal_last", 'capture(msg); capture("hint")'))),
+    _format_view("named_literal", _RELAY + 'show(msg str) { relay(s="hint"); _=msg.len }\n' + _FORMAT_CALL),
+    _format_view("callback", _RELAY + 'show(msg str) { relay("hint"); cb=relay; cb(msg) }\n' + _FORMAT_CALL, True),
+    # Literal calls still contribute ordinary effects.
+    Case("compose_format_literal_io", "cap", "check", "err:E105", """main() uses alloc: _show(f"n={42}")
+_show(msg str) { _log("hint"); _=msg.len }
+_log(s str): puts(s)
+""", must_contain=("function 'main' performs undeclared effect(s): io",), selfhost_strict=True),
+    Case("compose_format_literal_mem", "cap", "check", "err:E105", """mut count=0
+main(): _record("hint")
+_record(s str): count+=s.len
+""", must_contain=("function 'main' performs undeclared effect(s): mem",), selfhost_strict=True),
+    _run("format_view_cleanup", _TRACE + """struct Text: data str.Buf, done Leaf
+Text.view() str: data.as_str()
+make() Text uses alloc: Text{str.repeat("ok",2),Leaf{7}}
+lookup(key str) uint: trust { assert(count==0); key.len }
+show(msg str) uint:
+ id=lookup("hint")
+ assert(msg=="okok")
+ id+msg.len
+main() uses alloc mem:
+ n=show(make().view())
+ assert(n==8 && trace==7 && count==1)
 """),
 ]

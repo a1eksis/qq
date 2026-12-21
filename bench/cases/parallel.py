@@ -1,4 +1,4 @@
-"""Check Send at std/par call sites and model sequential handle lifetimes."""
+"""Check Send and Sync at std/par call sites and model sequential handle lifetimes."""
 from . import ALL_RT_INTERP_PROFILES, Case
 
 
@@ -244,6 +244,13 @@ sample(b bool) uint: *choose(b).view()""", "warn:E131", check_flags=("--warn-lea
     _check("guard_write", _GUARD + "*p=99\n g.get()"),
     _check("guard_push", _GUARD_BUF + 'g.as_mut().push("ready")\n _=g.as_mut().as_str()'),
     _check("guard_named_push", _GUARD_BUF + 'p=g.as_mut()\n p.push("ready")\n _=p.as_str()'),
+    _check("guard_vec_push", """import std/vec
+append(sl *par.SharedLock<vec.Vec<uint>>) uses alloc sync panic:
+ g=sl.lock()
+ g.as_mut().push(42)
+ p=g.as_mut()
+ p.push(7)
+ g.close()"""),
     _stale_guard("push_sibling", _GUARD_BUF + 'p=g.as_mut()\n g.as_mut().push("ready")\n _=p.as_str()'),
     _stale_guard("push_view", _GUARD_BUF + 'p=g.as_mut()\n old=p.as_str()\n p.push("ready")\n _=old.len', "old"),
     _stale_guard("push_end", _GUARD_BUF + 'p=g.as_mut()\n p.push("ready")\n g.close()\n _=p.as_str()'),
@@ -264,6 +271,22 @@ sample(b bool) uint: *choose(b).view()""", "warn:E131", check_flags=("--warn-lea
     _check("guard_transfer", """f(s par.SharedLock<uint>) uses alloc sync panic:
  g=s.lock()
  _=par.go_void(|x| { _=x.get() },g) !thread: return""", "err:E134"),
+    # The lock and the exposed field need different checks on the same type.
+    _check("sync_nested", """import std/sync
+struct State: guarded par.SharedLock<par.Future<uint>>, pending par.Future<uint>
+run(q const *sync.Chan<par.Shared<State>>): _=q""", "err:E134", must_contain=("requires Sync",)),
+    _check("sync_handles", _CELL + """struct State: guarded par.SharedLock<Cell>, reply par.OneShot<Cell>, f fn(uint) uint
+read(s par.Shared<State>) uses alloc sync: _=s
+run(s par.Shared<State>) uses alloc sync: _=par.go_void(read,s) !_: return"""),
+    _check("sync_for_each_value", "import std/sync\n" + _CELL + """tick(a,b uint,c const *Cell): _=c.n
+run(p *sync.Pool) uses sync:
+ each=par.for_each<Cell>
+ each(p,8,make(1),tick)""", "err:E134", must_contain=("requires Sync",)),
+    _check("sync_reduce", "import std/sync\n" + _CELL + """part(a,b uint,c const *Cell) uint: c.n
+run(p *sync.Pool) uses sync: _=par.reduce(p,8,make(1),part,|a,b| a+b,0)""",
+           "err:E134", must_contain=("requires Sync",)),
+    _check("sync_map_result", "import std/sync\n" + _CELL + """run(p *sync.Pool,src const []uint,dst []Cell) uses sync panic:
+ par.map(p,src,dst,make)"""),
     _check("shared_context", """import std/sync
 tick(a,b uint,c const *par.Shared<uint>) uses panic: _=c.get()
 run(p *sync.Pool,s par.Shared<uint>) uses alloc sync panic:

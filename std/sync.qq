@@ -1,6 +1,6 @@
 /// Atomics, locks, condvar, sync primitives, MPMC `Chan<T>`, threads, and `Pool`.
 
-import std/vec
+import std/vec; import std/sync_pool
 
 const _CLOSED_BIT=0x8000_0000_0000_0000
 const _NO_MASK=0xffff_ffff_ffff_ffff
@@ -11,8 +11,11 @@ _asub(p *uint,x uint) uint uses sync: trust { atomic_sub(p,x) }
 
 struct Atomic: v uint
 
+/// Creates an atomic unsigned integer initialized to `v`.
 atomic(v uint) Atomic: Atomic{=v}
+/// Reads the current value atomically.
 Atomic.load() uint uses sync: _aload(&v)
+/// Atomically replaces the current value with `x`.
 Atomic.store(x uint) uses sync: trust { atomic_store(&v,x) }
 /// Atomically adds `x` and returns the previous value.
 Atomic.add(x uint) uint uses sync: _aadd(&v,x)
@@ -29,11 +32,15 @@ Atomic.dec() uint uses sync: sub(1)
 
 struct SpinLock: state Atomic
 
+/// Creates an unlocked spin lock.
 spinlock() SpinLock: SpinLock{}
+/// Spins until the caller acquires the lock.
 SpinLock.lock() uses sync { while state.xchg(1)!=0 { while state.load()!=0: _=0 } }
+/// Releases the lock so another caller can acquire it.
 SpinLock.unlock() uses sync: state.store(0)
 
 struct Once: state Atomic
+/// Creates a one-time initialization guard in its initial state.
 once() Once: Once{state=atomic(0)}
 /// Returns true to one initializer. Other callers spin until `finish()` and return false.
 Once.begin() bool uses sync:
@@ -43,62 +50,94 @@ Once.begin() bool uses sync:
 Once.finish() uses sync: state.store(2)
 
 struct Cancel: v Atomic
+/// Creates a cancellation flag that starts clear.
 cancel() Cancel: Cancel{v=atomic(0)}
+/// Sets the cancellation flag until a caller resets it.
 Cancel.trigger() uses sync: v.store(1)
+/// Reports whether the cancellation flag is currently set.
 Cancel.is_canceled() bool uses sync: v.load()!=0
+/// Clears the cancellation flag for reuse.
 Cancel.reset() uses sync: v.store(0)
 
 struct Mutex: h uint
 struct MutexGuard: mu *Mutex
+/// Unlocks the guarded mutex once and clears the guard.
 MutexGuard.close() uses sync { trust { if (mu as uint)!=0 { mu.unlock(); mu=0 as *Mutex } } }
+/// Allocates an unlocked mutex.
 mutex() Mutex uses alloc sync: Mutex{h=trust { mutex_new() }}
+/// Waits to acquire the mutex. The mutex must still be open.
 Mutex.lock() uses sync { assert(h!=0); trust { mutex_lock(h) } }
+/// Releases the mutex held by the calling thread.
 Mutex.unlock() uses sync { assert(h!=0); trust { mutex_unlock(h) } }
 /// Locks the mutex and returns a guard that unlocks it on scope exit.
 Mutex.guard() MutexGuard uses sync { lock(); MutexGuard{mu=self} }
 Mutex._live() bool uses sync: _aload(&h)!=0
+/// Frees the mutex handle after all users have finished.
 Mutex.close() uses alloc sync { trust { mh=atomic_xchg(&h,0); if mh!=0: mutex_free(mh) } }
 
 struct Cond: h uint
+/// Allocates a condition variable for use with a mutex.
 cond() Cond uses alloc sync: Cond{h=trust { cond_new() }}
 /// Releases the held mutex while waiting, then reacquires it. Recheck the condition on return.
 Cond.wait(m *Mutex) uses sync { assert(h!=0&&m.h!=0); trust { cond_wait(h,m.h) } }
+/// Wakes one waiting thread, if any.
 Cond.signal() uses sync { assert(h!=0); trust { cond_signal(h) } }
+/// Wakes all threads currently waiting on this condition.
 Cond.broadcast() uses sync { assert(h!=0); trust { cond_broadcast(h) } }
+/// Frees the condition variable after all waiters have left.
 Cond.close() uses alloc sync { trust { ch=atomic_xchg(&h,0); if ch!=0: cond_free(ch) } }
 
 struct RwLock: mu Mutex, cv Cond, readers,readers_wait,writers_wait uint, writing bool
 struct RwReadGuard: rw *RwLock
 struct RwWriteGuard: rw *RwLock
+/// Releases the guard's read lock once.
 RwReadGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.runlock(); rw=0 as *RwLock } } }
+/// Releases the guard's write lock once.
 RwWriteGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.wunlock(); rw=0 as *RwLock } } }
+/// Creates a reader-writer lock that gives waiting writers priority over new readers.
 rwlock() RwLock uses alloc sync: RwLock{mu=mutex() cv=cond()}
 /// Acquires a read lock after active and waiting writers have cleared.
 RwLock.rlock() uses sync { mu.lock(); if writing||writers_wait>0 { readers_wait++; while writing||writers_wait>0: cv.wait(&mu); readers_wait-- }; readers++; mu.unlock() }
+/// Releases one read lock and wakes waiting writers when the last reader leaves.
 RwLock.runlock() uses sync { mu.lock(); if readers>0 { readers--; if readers==0&&writers_wait>0: cv.broadcast() }; mu.unlock() }
+/// Waits for the active writer and all readers to leave, then takes exclusive access.
 RwLock.wlock() uses sync { mu.lock(); writers_wait++; while writing||readers>0: cv.wait(&mu); writers_wait--; writing=true; mu.unlock() }
+/// Releases exclusive access and wakes waiting readers and writers.
 RwLock.wunlock() uses sync { mu.lock(); writing=false; if writers_wait>0||readers_wait>0: cv.broadcast(); mu.unlock() }
+/// Acquires a read lock and returns a guard that releases it on scope exit.
 RwLock.rguard() RwReadGuard uses sync { rlock(); RwReadGuard{rw=self} }
+/// Acquires a write lock and returns a guard that releases it on scope exit.
 RwLock.wguard() RwWriteGuard uses sync { wlock(); RwWriteGuard{rw=self} }
+/// Frees the lock's mutex and condition variable after all users have finished.
 RwLock.close() uses alloc sync { cv.close(); mu.close() }
 
 struct Semaphore: mu Mutex, cv Cond, permits,waiters uint
 struct SemGuard: sem *Semaphore
+/// Returns the guard's permit once.
 SemGuard.close() uses sync { trust { if (sem as uint)!=0 { sem.release(); sem=0 as *Semaphore } } }
+/// Creates a semaphore with `n` available permits.
 semaphore(n uint) Semaphore uses alloc sync: Semaphore{mu=mutex() cv=cond() permits=n}
+/// Waits until a permit is available and takes it.
 Semaphore.acquire() uses sync { mu.lock(); if permits==0 { waiters++; while permits==0: cv.wait(&mu); waiters-- }; permits--; mu.unlock() }
+/// Takes one permit if available and returns false if none are available.
 Semaphore.try_acquire() bool uses sync { mu.lock(); if permits==0 { mu.unlock(); return false }; permits--; mu.unlock(); true }
 /// Returns one permit, saturating at the maximum `uint`, and signals a waiter if present.
 Semaphore.release() uses sync { mu.lock(); if permits<_NO_MASK: permits++; if waiters>0: cv.signal(); mu.unlock() }
+/// Returns a snapshot of the number of available permits.
 Semaphore.available() uint uses sync { mu.lock(); n=permits; mu.unlock(); n }
+/// Acquires a permit and returns a guard that gives it back on scope exit.
 Semaphore.guard() SemGuard uses sync { acquire(); SemGuard{sem=self} }
+/// Frees the semaphore's synchronization objects after all users have finished.
 Semaphore.close() uses alloc sync { cv.close(); mu.close() }
 
 struct WaitGroup: mu Mutex, cv Cond, count,waiters uint
+/// Creates a wait group with no outstanding work.
 waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond()}
 /// Adds `n` to the outstanding count and traps on overflow.
 WaitGroup.add(n uint) uses sync panic { mu.lock(); if n>(_NO_MASK-count) { mu.unlock(); trap() }; count+=n; mu.unlock() }
+/// Decrements the count if positive and wakes all waiters when it reaches zero.
 WaitGroup.done() uses sync { mu.lock(); if count>0 { count--; if count==0&&waiters>0: cv.broadcast() }; mu.unlock() }
+/// Waits until the outstanding count reaches zero.
 WaitGroup.wait() uses sync { mu.lock(); if count>0 { waiters++; while count>0: cv.wait(&mu); waiters--; if waiters==0: cv.broadcast() }; mu.unlock() }
 /// Releases the synchronization objects. Call `wait()` first if work is outstanding.
 WaitGroup.close() uses alloc sync { if !mu._live(): return; mu.lock(); while count==0&&waiters>0: cv.wait(&mu); mu.unlock(); cv.close(); mu.close() }
@@ -106,7 +145,9 @@ WaitGroup.close() uses alloc sync { if !mu._live(): return; mu.lock(); while cou
 struct Barrier: mu Mutex, cv Cond, n,count,gen,waiters uint
 /// Creates a reusable barrier for `n` participants. Zero counts as one.
 barrier(n uint) Barrier uses alloc sync: Barrier{mu=mutex() cv=cond() n=(if n==0: 1 else: n)}
+/// Waits for all participants to arrive, then starts the next round.
 Barrier.wait() uses sync { if n<=1: return; mu.lock(); g=gen; count++; if count>=n { count=0; gen++; cv.broadcast() } else { waiters++; while gen==g: cv.wait(&mu); waiters--; if waiters==0: cv.broadcast() }; mu.unlock() }
+/// Waits for blocked participants to leave before releasing the barrier's resources.
 Barrier.close() uses alloc sync { if !mu._live(): return; mu.lock(); while waiters>0: cv.wait(&mu); mu.unlock(); cv.close(); mu.close() }
 
 struct Thread: h uint
@@ -279,14 +320,14 @@ struct PoolState:
  pmu Mutex
  pcv Cond
 
-_wake_waiters(p *PoolState) uses sync:
- if p.waiters.load()>0: p.wake_all()
+pkg PoolState.wake_waiters() uses sync:
+ if waiters.load()>0: wake_all()
 
 _pool_worker(raw uint) uses mem sync:
  p=raw as *PoolState
  while p.jobs.recv() as j:
   j.f(j.arg)
-  if p.pending.sub(1)==1: _wake_waiters(p)
+  if p.pending.sub(1)==1: p.wake_waiters()
 
 /// Owns the workers until scope exit. Pass `&p` to `par_for` and `std/par` helpers.
 pool_new(workers uint) Pool!thread uses alloc io sync panic:
@@ -301,15 +342,24 @@ pool_new(workers uint) Pool!thread uses alloc io sync panic:
   p.threads.push(th)
  Pool{state=p}
 
+/// Returns the number of worker threads in the pool.
 Pool.size() uint: state.nworkers
+/// Reports whether the pool has begun shutting down.
 Pool.is_closing() bool uses sync: state.closing_f.load()!=0
+/// Wakes all threads waiting on the pool's condition variable.
 PoolState.wake_all() uses sync { pmu.lock(); pcv.broadcast(); pmu.unlock() }
+/// Wakes pool waiters so they can recheck their conditions.
 Pool.wake_all() uses sync: state.wake_all()
-_dec_active(p *PoolState) uses sync:
+pkg PoolState.begin_submit() bool uses sync:
+ if (active.inc()&_CLOSED_BIT)==0: return true
+ end_submit()
+ false
+
+pkg PoolState.end_submit() uses sync:
  while true:
-  cur=p.active.load()
-  if (cur&_CLOSED_BIT)!=0 { p.pmu.lock(); if (p.active.sub(1)&(~_CLOSED_BIT))==1: p.pcv.broadcast(); p.pmu.unlock(); return }
-  if p.active.cas(cur,cur-1)==cur: return
+  cur=active.load()
+  if (cur&_CLOSED_BIT)!=0 { pmu.lock(); if (active.sub(1)&(~_CLOSED_BIT))==1: pcv.broadcast(); pmu.unlock(); return }
+  if active.cas(cur,cur-1)==cur: return
 
 /// Sets `wait_set` to 1, then waits for `flag.load() == want`. Wake waiters with `wake_all()`.
 Pool.wait_flag(flag *Atomic,want uint,wait_set *Atomic) uses sync:
@@ -319,11 +369,11 @@ Pool.wait_flag(flag *Atomic,want uint,wait_set *Atomic) uses sync:
  p.pmu.unlock()
 
 PoolState._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
- if (active.inc()&_CLOSED_BIT)!=0 { _dec_active(self); return false }
+ if !begin_submit(): return false
  _=pending.inc()
  ok=jobs._send(Job{=f arg},blk)
- if !ok&&pending.sub(1)==1: _wake_waiters(self)
- _dec_active(self); ok
+ if !ok&&pending.sub(1)==1: wake_waiters()
+ end_submit(); ok
 /// Queues `f(arg)`, waiting for space. Returns false if the pool is closing.
 Pool.submit(f fn(uint),arg uint) bool uses mem sync: state._sub(f,arg,true)
 /// Queues `f(arg)` without waiting for space. Returns false on a full queue or closing pool.
@@ -361,66 +411,9 @@ struct ParState:
  n,chunk,nchunks,ctx,rem_claims,link uint
  f fn(uint,uint,uint)
 
-_drain_par(s *ParState) uses sync:
- n=s.n; ch=s.chunk; nc=s.nchunks; ctx=s.ctx; f=s.f
- while s.next.load()<nc:
-  ci=s.next.inc()
-  if ci>=nc: break
-  lo=ci*ch; rem=n-lo; hi=lo+(if ch<rem: ch else: rem)
-  f(lo,hi,ctx)
-
-_run_par(raw uint) uses mem sync:
- p=raw as *PoolState
- p.pmu.lock()
- cur=p.par_head
- while cur!=0&&(cur as *ParState).rem_claims==0: cur=(cur as *ParState).link
- if cur!=0 { st=cur as *ParState; st.rem_claims--; _=st.helpers.inc() }
- p.pmu.unlock()
- if cur==0: return
- st=cur as *ParState
- _drain_par(st)
- if st.helpers.sub(1)==1: _wake_waiters(p)
-
 /// Splits `[0, n)` dynamically across `p` (zero heap allocation, nesting-safe).
 par_for(p *Pool,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
- if n>0: _par_for(p.state,n,f,ctx)
-
-_par_for(p *PoolState,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
- nw=p.nworkers
- if nw==0: nw=1
- if nw>4096: nw=4096
- if nw>n: nw=n
- if nw==1 { f(0,n,ctx); return }
- chunk=n/(nw*16)
- if chunk<4096: chunk=(n-1)/nw+1
- if chunk==0: chunk=1
- nchunks=(n-1)/chunk+1; sub=nw-1
- st=ParState{next=atomic(0) helpers=atomic(0) =n =chunk =nchunks =ctx rem_claims=sub =f}
- arg=(&st) as uint
- if (p.active.inc()&_CLOSED_BIT)!=0 { _dec_active(p); f(0,n,ctx); return }
- p.pmu.lock(); st.link=p.par_head; p.par_head=arg; p.pmu.unlock()
- _=p.pending.add(sub)
- pu=p as uint; pushed=0
- while pushed<sub:
-  if p.jobs.try_send(Job{f=_run_par arg=pu}): pushed++
-  else: break
- if sub>pushed&&p.pending.sub(sub-pushed)==sub-pushed: _wake_waiters(p)
- _drain_par(&st)
- p.pmu.lock()
- if p.par_head==arg: p.par_head=st.link
- else:
-  cur=p.par_head
-  while cur!=0&&(cur as *ParState).link!=arg: cur=(cur as *ParState).link
-  if cur!=0: (cur as *ParState).link=st.link
- p.pmu.unlock()
- if st.helpers.load()>0:
-  for _..2048: if st.helpers.load()==0: break
- if st.helpers.load()>0:
-  p.pmu.lock(); _=p.waiters.inc()
-  while st.helpers.load()>0: p.pcv.wait(&p.pmu)
-  _=p.waiters.dec(); if p.closing_f.load()!=0: p.pcv.broadcast()
-  p.pmu.unlock()
- _dec_active(p)
+ if n>0: sync_pool.run(p.state,n,f,ctx)
 
 _bo_worker(raw uint) uses mem sync panic:
  a=raw as *uint

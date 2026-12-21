@@ -39,11 +39,37 @@ integer(fc *FnCtx,id,ein,site uint) uint uses io alloc mem:
  sm.einfo[id].ty=ty
  ty
 
-_number(sm *Sema,id uint) ?uint:
+_number(sm const *Sema,id uint) ?uint:
  e=sm.ctx.exprs[id]; info=sm.einfo[id]
  v=if e.kind==EK_INT || e.kind==EK_CHAR: e.ival elif info.rk==RK_CONST: info.r1 else: return none
  t=sm.tys[info.ty]
  if v<=0xffff_ffff_ffff_ffff>>(64-t.a+(t.flag as uint)): v else: none
+
+_bounded_index(fc const *FnCtx,id uint) bool:
+ if fc.sm.einfo[id].rk!=RK_LOCAL: return false
+ i=fc.lookup(fc.sm.ctx.exprs[id].s)
+ i!=NO && fc.scopes[i].lid==fc.sm.einfo[id].r1 && fc.scopes[i].fits_int
+
+_nonnegative_int(fc const *FnCtx,id uint) bool:
+ sm const *Sema=fc.sm
+ t=sm.einfo[id].ty
+ if t in T_U8,T_U16,T_U32: return true
+ if t==NO || !sm.is_int(t): return false
+ if n=_number(sm,id): return n<1<<63
+ _bounded_index(fc,id)
+
+check_range(fc *FnCtx,lo,hi uint) bool uses alloc mem io:
+ check_bound(fc,lo,"range bound"); check_bound(fc,hi,"range bound")
+ // Exclusive range invariants can observe both endpoints, even lo on an empty range.
+ fc.report && _nonnegative_int(fc,lo) && _nonnegative_int(fc,hi)
+
+// Both values are in [0, INT64_MAX], so their difference fits int.
+fits_index(fc const *FnCtx,id uint) bool:
+ e=&fc.sm.ctx.exprs[id]
+ if e.kind==EK_BINARY && e.a==BO_SUB:
+  if _bounded_index(fc,e.b): return _nonnegative_int(fc,e.c)
+  return _bounded_index(fc,e.c) && _nonnegative_int(fc,e.b)
+ _bounded_index(fc,id)
 
 // Prove a bound only at the value's destination. Subexpressions keep their width.
 fits_result(sm *Sema, id, fr, to uint) bool:

@@ -162,16 +162,13 @@ _build_edges(ctx *Ctx) Edges:
   cnt[mi] = _sort_dedup_by_name(ctx, &dst, off[mi], cnt[mi])
  Edges{=off =dst len=cnt}
 
-_is_pub_fn_decl(fd FnDecl) bool:
- !is_priv(fd.name) && !(fd.recv.len > 0 && is_priv(fd.recv))
-
 _count_mod(ctx *Ctx, m Mod, nf *uint, ns *uint, ne *uint):
  *nf = 0; *ns = 0; *ne = 0
  for di..m.decl_n:
   dl = ctx.decls[m.decl_s + di]
-  if dl.kind == DK_STRUCT && !is_priv(dl.name): *ns += 1
-  elif dl.kind == DK_ENUM && !is_priv(dl.name): *ne += 1
-  elif dl.kind == DK_FN && _is_pub_fn_decl(ctx.fndecls[dl.a]): *nf += 1
+  if dl.kind == DK_STRUCT && doc.pub_decl(dl): *ns += 1
+  elif dl.kind == DK_ENUM && doc.pub_decl(dl): *ne += 1
+  elif dl.kind == DK_FN && doc.pub_fn(ctx,m,ctx.fndecls[dl.a]): *nf += 1
 
 _push_deps(ctx *Ctx, ed *Edges, mi uint, skip, no_std bool, sb *Buf):
  if skip: return
@@ -188,7 +185,7 @@ _emit_kind_line(ctx *Ctx, m Mod, kind uint, tag str, lines bool, sb *Buf):
  any = false
  for di..m.decl_n:
   dl = ctx.decls[m.decl_s + di]
-  if dl.kind != kind || is_priv(dl.name): continue
+  if dl.kind != kind || !doc.pub_decl(dl): continue
   if !any { sb.push(f" {tag}"); any = true }
   if lines && dl.line > 0: sb.push(f" {dl.name}:{dl.line}")
   else: sb.push(f" {dl.name}")
@@ -223,7 +220,7 @@ _j_names(ctx *Ctx, m Mod, kind uint, key str, sb *Buf):
  any = false
  for di..m.decl_n:
   dl = ctx.decls[m.decl_s + di]
-  if dl.kind != kind || is_priv(dl.name): continue
+  if dl.kind != kind || !doc.pub_decl(dl): continue
   if !any { sb.push(f",\"{key}\":["); any = true }
   else: sb.push_byte(',')
   push_jstr(sb, dl.name)
@@ -257,7 +254,7 @@ _j_mod(ctx *Ctx, sm *tys.Sema, ed *Edges, mi uint, opts MapOpts, sb *Buf):
   dl = ctx.decls[m.decl_s + di]
   if dl.kind != DK_FN: continue
   fd = ctx.fndecls[dl.a]
-  if !_is_pub_fn_decl(fd): continue
+  if !doc.pub_fn(ctx,m,fd): continue
   if !any_f { sb.push(",\"fn\":["); any_f = true }
   else: sb.push_byte(',')
   sb.push("{\"n\":\"")
@@ -288,13 +285,13 @@ _j_mod(ctx *Ctx, sm *tys.Sema, ed *Edges, mi uint, opts MapOpts, sb *Buf):
    dl = ctx.decls[m.decl_s + di]
    if dl.line == 0: continue
    k = dl.kind
-   if (k in DK_STRUCT, DK_ENUM, DK_CONST) && !is_priv(dl.name):
+   if (k in DK_STRUCT, DK_ENUM, DK_CONST) && doc.pub_decl(dl):
     if !any_l { sb.push(",\"l\":{"); any_l = true }
     else: sb.push_byte(',')
     push_jstr(sb, dl.name); sb.push(f":{dl.line}")
    elif k == DK_FN:
     fd = ctx.fndecls[dl.a]
-    if !_is_pub_fn_decl(fd): continue
+    if !doc.pub_fn(ctx,m,fd): continue
     if !any_l { sb.push(",\"l\":{"); any_l = true }
     else: sb.push_byte(',')
     sb.push_byte('"')
@@ -342,6 +339,6 @@ format_map(ctx *Ctx, sm *tys.Sema, opts MapOpts) str uses alloc mem:
     dl = ctx.decls[m.decl_s + di]
     if dl.kind != DK_FN: continue
     fd = ctx.fndecls[dl.a]
-    if !_is_pub_fn_decl(fd): continue
+    if !doc.pub_fn(ctx,m,fd): continue
     _emit_fn_line(ctx, sm, mi, fd, dl.line, opts.lines, &sb)
  ctx.sp.take(&sb)

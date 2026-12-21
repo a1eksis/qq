@@ -155,7 +155,13 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
  if k == EK_COALESCE { collect_owners(sc, ex.a, st, out); collect_owners(sc, ex.b, st, out); return }
  if k == EK_BINARY { if ex.a == BO_ADD || ex.a == BO_SUB { collect_owners(sc, ex.b, st, out); collect_owners(sc, ex.c, st, out) }; return }
  if k == EK_ARRAY { for i..ex.b { collect_owners(sc, ctx.ids[ex.a + i], st, out) }; return }
- if k == EK_STRUCT { for i..ex.c { collect_owners(sc, ctx.lfields[ex.b + i].val, st, out) }; return }
+ if k == EK_STRUCT:
+  for i..ex.c:
+   av=ctx.lfields[ex.b+i].val
+   collect_owners(sc,av,st,out)
+   if safety_projection.named_array(sm,av) && safety.array_view(sm,sm.einfo[av].ty,safety_projection.literal_type(sm,id,i)):
+    collect_place_owners(sc,av,st,&out.b)
+  return
  if k == EK_IF:
   d = ctx.ifs[ex.a]
   _collect_tail_owners(sc, d.th_s, d.th_n, st, out); _collect_tail_owners(sc, d.eb_s, d.eb_n, st, out)
@@ -185,13 +191,18 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
    for ai..ex.ival:
     av = ctx.cargs[ex.d + ai].val; t = sm.einfo[av].ty
     collect_owners(sc, av, st, out)
-    if t != NO && sm.is_ptr(t) && sc.sum.is_owning_ty(sm, sm.tys[t].a): collect_place_owners(sc, av, st, &out.b)
+    if safety_projection.named_array_arg(sm,id,ai,av) || (t != NO && sm.is_ptr(t) && sc.sum.is_owning_ty(sm, sm.tys[t].a)):
+     collect_place_owners(sc, av, st, &out.b)
    return
   if rk == RK_METHOD { _collect_call_owners(sc, id, if cei.r2 == 1: NO else: ctx.exprs[ex.a].a, cei.r1, ex, st, out); return }
-  if rk == RK_FN { _collect_call_owners(sc, id, NO, cei.r1, ex, st, out); return }
+  fid=if rk==RK_FN: cei.r1 else: closure.exact_callee(sm,ex.a,ex.ival)
+  if fid!=NO { _collect_call_owners(sc,id,NO,fid,ex,st,out); return }
   if rk == RK_IFACE_CALL { collect_place_owners(sc, ctx.exprs[ex.a].a, st, &out.b) }
   elif cei.ty != NO && sm.tys[cei.ty].kind == K_CLOSURE && safety_util.is_escape_expr_ty(sm, id): collect_owners(sc, ex.a, st, out)
-  for ai..ex.ival: _collect_owners_any(sc, ctx.cargs[ex.d + ai].val, st, &out.b)
+  for ai..ex.ival:
+   av=ctx.cargs[ex.d + ai].val
+   _collect_owners_any(sc,av,st,&out.b)
+   if safety_projection.named_array_arg(sm,id,ai,av): collect_place_owners(sc,av,st,&out.b)
 
 // For immediate reads only. Nested collection and values that outlive a call need expr_owners.
 scratch_owners(sc *SCtx, id uint, st *State) *OwnPair uses alloc:
@@ -200,9 +211,14 @@ scratch_owners(sc *SCtx, id uint, st *State) *OwnPair uses alloc:
  if safety_util.is_escape_expr_ty(sc.sm, id): collect_owners(sc, id, st, out)
  out
 
-expr_owners(sc *SCtx, id uint, st *State) OwnPair uses alloc:
+// A slice borrows the named array, including when its elements own resources.
+binding_dest(sm *Sema,id uint,view bool) byte:
+ if view && safety_util.is_local_expr(sm,id): drop_live.DEST_READ else: drop_live.DEST_MOVE
+
+expr_owners(sc *SCtx, id uint, st *State, view bool=false) OwnPair uses alloc:
  out = own_new()
  if safety_util.is_escape_expr_ty(sc.sm, id): collect_owners(sc, id, st, &out)
+ if view: collect_place_owners(sc,id,st,&out.b)
  out
 
 capture_root(sm *Sema, id uint) ?str:
@@ -258,26 +274,10 @@ extract_var_path(sc *SCtx, id uint) VarPath uses alloc:
   else: break
  VarPath{ok=false vid=NO path=""}
 
-_check_chan_rec(sc *SCtx, ty, fi, ln, col uint, seen *Vec<uint>) uses alloc mem io:
- if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return
- if ty < sc.sm.ty_flags.len && (sc.sm.ty_flags[ty] & 32) == 0: return
- seen.push(ty); sm = sc.sm
- if lambda.check_send_container(sc, ty, fi, ln, col): return
- t = sm.tys[ty]; k = t.kind
- if k == K_PTR || k == K_OPT || k == K_SLICE || k == K_ARRAY: _check_chan_rec(sc, t.a, fi, ln, col, seen)
- elif k == K_STRUCT:
-  si = sm.structs[t.a]
-  for i..si.f_n: _check_chan_rec(sc, sm.sfields[si.f_s + i].ty, fi, ln, col, seen)
- elif k == K_ENUM:
-  ei = sm.enums[t.a]
-  for i..ei.v_n:
-   vi = sm.evars[ei.v_s + i]
-   for j..vi.f_n: _check_chan_rec(sc, sm.vfields[vi.f_s + j].ty, fi, ln, col, seen)
-
 check_chan_send(sc *SCtx, ty, fi, ln, col uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || sc.skip_send || ty == NO || ty == T_ERR || sc.sm.tys[ty].kind <= K_BYTES: return
- if ty < sc.sm.ty_flags.len && (sc.sm.ty_flags[ty] & 32) == 0: return
- seen = vec.new<uint>(); _check_chan_rec(sc, ty, fi, ln, col, &seen); seen.close()
+ if ty < sc.sm.ty_flags.len && (sc.sm.ty_flags[ty] & safety_flags.SEND) == 0: return
+ _ = lambda.check_thread_type(sc, ty, fi, ln, col, false)
 
 check_struct_lit_init(sc *SCtx, sid, ty uint, ex Expr, fi, ln, col uint) uses alloc mem io:
  sm = sc.sm

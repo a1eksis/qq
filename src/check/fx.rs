@@ -3,7 +3,7 @@ use super::{Builtin, ExprRes};
 use crate::ast::{Arena, EnumVariant, Expr, ExprId, FieldDecl, StmtId};
 use crate::mir::RuntimeFn;
 use crate::span::Span;
-use crate::types::{Effects, EnumId, ErrSet, FnId, IfaceId, StructId, Ty, TyId};
+use crate::types::{Effects, EnumId, ErrSet, FnId, StructId, Ty, TyId};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
@@ -100,7 +100,10 @@ pub(super) enum ImplicitField { SelfField(StructId, usize), WithField(usize, Str
 
 // Keep loop bindings read-only across captures without qualifying copied values.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BindingKind { Local, Loop, Receiver, Closure(u32), FnValue(ExprId) }
+pub(super) enum BindingKind { Local, Loop { fits_int: bool }, Receiver, Closure(u32), FnValue(ExprId) }
+impl BindingKind {
+    pub(super) fn immutable(self) -> bool { matches!(self, Self::Loop { .. } | Self::Receiver) }
+}
 pub(super) type ScopeBinding = (Box<str>, TyId, BindingKind);
 
 #[derive(Default)]
@@ -242,6 +245,10 @@ impl Checker<'_> {
 
     pub(super) fn resolve_enum_field_base(&mut self, arena: &Arena, ctx: &FnCtx, base: ExprId, vname: &str, span: Span) -> Option<(EnumId, usize)> {
         let eid = match arena.get_expr(base).0 {
+            Expr::Ident(en) if let Some(t) = en.strip_prefix("__rv$") => {
+                let Ty::Enum(eid) = *self.types.get(TyId(t.parse().ok()?)) else { return None };
+                eid
+            }
             Expr::Ident(en) if !self.is_value_ident(ctx, en) => match self.enum_map[ctx.module].get(en).copied() {
                 Some(e) => e,
                 None => { let tmi = self.resolve_imported_mod(ctx.module, en, span, ctx.report, Self::has_enum).ok()??; *self.enum_map[tmi].get(en)? }
@@ -256,71 +263,6 @@ impl Checker<'_> {
             _ => return None,
         };
         self.checked_variant(ctx, eid, vname, span)
-    }
-
-    pub(super) fn satisfies_iface(&mut self, sid: StructId, iid: IfaceId) -> Result<u32, String> {
-        if let Some(&idx) = self.vtable_map.get(&(iid, sid)) { return Ok(idx); }
-        self.ensure_iface_methods(sid, iid, self.struct_spans[sid.0 as usize]);
-        let (sname, iname) = (&self.types.structs[sid.0 as usize].name, &self.types.ifaces[iid.0 as usize].name);
-        let methods = &self.types.ifaces[iid.0 as usize].methods;
-        let mut fns = Vec::with_capacity(methods.len());
-        for m in methods {
-            let Some(&fid) = self.method_map[sid.0 as usize].get(&m.name) else {
-                return Err(format!("type '{sname}' does not implement interface '{iname}': missing method '{}'", m.name));
-            };
-            let sig = &self.fns[fid.0 as usize];
-            if sig.fallible || !sig.errs.is_empty() {
-                return Err(format!("method '{sname}.{}' cannot be fallible to implement '{iname}'", m.name));
-            }
-            if sig.params.len() != m.params.len() {
-                return Err(format!("method '{sname}.{}' has {} param(s), '{iname}' expects {}", m.name, sig.params.len(), m.params.len()));
-            }
-            for (pi, ((_, pt, _), (_, mt))) in sig.params.iter().zip(&m.params).enumerate() {
-                if pt != mt {
-                    return Err(format!("method '{sname}.{}' param {} has type '{}', '{iname}' expects '{}'", m.name, pi + 1, self.types.display(*pt), self.types.display(*mt)));
-                }
-            }
-            if sig.ret != m.ret {
-                return Err(format!("method '{sname}.{}' returns '{}', '{iname}' expects '{}'", m.name, self.types.display(sig.ret), self.types.display(m.ret)));
-            }
-            fns.push(fid);
-        }
-        let idx = self.vtables.len() as u32;
-        self.vtables.push((iid, sid, fns));
-        self.vtable_map.insert((iid, sid), idx);
-        Ok(idx)
-    }
-
-    pub(super) fn check_compat_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, from: TyId, to: TyId, span: Span) {
-        let to_in = self.types.unwrap_opts(to);
-        if !ctx.report {
-            if let Ty::Iface(iid) = *self.types.get(to_in) && let Ty::Ptr { is_const: false, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) { self.ensure_iface_methods(sid, iid, span); }
-            return;
-        }
-        if !ctx.in_trust && !ctx.declares_mem && self.const_arr_exprs.contains(&eid) && matches!(self.types.get(to_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
-            self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
-            return;
-        }
-        if self.types.can_widen(from, to) || self.fits_result(arena, eid, from, to_in) { return; }
-        if let Ty::Iface(iid) = *self.types.get(to_in) {
-            if let Ty::Ptr { is_const, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) {
-                if is_const {
-                    self.diags.error("E116", span, "cannot box const pointer into interface");
-                } else {
-                    match self.satisfies_iface(sid, iid) {
-                        Ok(vt) => { self.expr_iface_box.insert(eid, vt); }
-                        Err(msg) => { self.diags.error("E116", span, msg); }
-                    }
-                }
-                return;
-            }
-            if matches!(self.types.get(from), Ty::Struct(_)) {
-                let d = self.types.display(from);
-                self.diags.error("E116", span, format!("cannot coerce '{d}' to interface '{}' (pass '*{d}')", self.types.display(to_in)));
-                return;
-            }
-        }
-        self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'", self.types.display(to), self.types.display(from)));
     }
 
     #[inline]
@@ -350,7 +292,7 @@ impl Checker<'_> {
         if self.is_deep_const(arena, ctx, id) { return true; }
         let ty_at = |e: ExprId| (self.expr_ty[e.0 as usize] != NO_TY).then(|| self.types.get(self.expr_ty[e.0 as usize]));
         match arena.get_expr(id).0 {
-            Expr::Ident(n) => ctx.binding(n).is_some_and(|b| matches!(b.2, BindingKind::Loop | BindingKind::Receiver)),
+            Expr::Ident(n) => ctx.binding(n).is_some_and(|b| b.2.immutable()),
             Expr::Field { base, .. } => matches!(ty_at(*base), Some(Ty::Struct(_))) && self.is_const_lvalue(arena, ctx, *base),
             Expr::Index { base, .. } => matches!(ty_at(*base), Some(Ty::Array { .. })) && self.is_const_lvalue(arena, ctx, *base),
             _ => false,

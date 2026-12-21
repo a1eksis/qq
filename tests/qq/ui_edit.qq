@@ -1,0 +1,86 @@
+import std/ui
+import std/gfx
+
+struct _SubCfg: mute bool, ch byte
+struct _TestCfg: volume f64, gain f32, offset int, fps uint, enabled bool, title str, sub _SubCfg
+
+_panel(u *ui.Ui, cfg *_TestCfg, input ui.Input) (bool, bool) uses alloc:
+ u.begin_frame(input, 320, 240)
+ u.begin_panel("Root")
+ changed = u.edit(cfg)
+ u.begin_row(6, 0)
+ clicked = u.button("Apply")
+ u.end_row()
+ u.end_panel()
+ u.end_frame()
+ (changed, clicked)
+
+test "reflected panel handles release and reuses frame storage":
+ u = ui.new()
+ cfg = _TestCfg{volume=0.5 gain=0.25 offset=-5 fps=60 title="demo" sub=_SubCfg{ch=2}}
+ _ = _panel(&u, &cfg, ui.Input{})
+ x, y, w, h = u.last_rect()
+ mx, my = (x + w * 0.5, y + h * 0.5)
+ cap = u.rect_cap(); scratch = u.scratch_cap(); used = u.arena_used()
+ for release in [false, true]:
+  input = ui.input_new(mx, my, down=!release, pressed=!release, released=release)
+  changed, clicked = _panel(&u, &cfg, input)
+  assert(!changed && clicked == release)
+  assert(u.rect_cap() == cap && u.scratch_cap() == scratch && u.arena_used() == used)
+ toggled, applied = _panel(&u, &cfg, ui.input_new(24, 113, pressed=true, released=true))
+ assert(toggled && cfg.enabled && !applied)
+
+enum _Mode: Draft, kind, Publish
+struct _Choice: mode _Mode
+
+_frame<T>(u *ui.Ui, cfg *T, input ui.Input, width f32 = 320) bool uses alloc:
+ u.begin_frame(input, width, 80)
+ changed = u.edit(cfg)
+ u.end_frame()
+ changed
+
+// Read the value glyphs from the draw list, excluding labels and buttons.
+_values(u *ui.Ui, want str):
+ i = 0
+ for r in u.draw_list().as_rects():
+  if r.flags != gfx.FLAG_GLYPH || r.fill != u.theme.text: continue
+  c = r.glyph + 32
+  if c in '-', '+': continue
+  assert(i < want.len && c == want[i])
+  i++
+ assert(i == want.len)
+
+test "plain enum edits commit on release, stop at both ends and fit the row":
+ u = ui.new()
+ cfg = _Choice{_Mode.Draft}
+ minus = ui.input_new(145, 12, pressed=true, released=true)
+ plus = ui.input_new(305, 12, pressed=true, released=true)
+ down = ui.input_new(305, 12, down=true, pressed=true)
+ assert(!_frame(&u, &cfg, minus))
+ _values(&u, "Draft")
+ assert(!_frame(&u, &cfg, down) && cfg.mode == .Draft)
+ assert(!_frame(&u, &cfg, ui.input_new(released=true)) && cfg.mode == .Draft)
+ assert(_frame(&u, &cfg, plus) && cfg.mode == .kind)
+ _values(&u, "kind")
+ assert(_frame(&u, &cfg, plus) && cfg.mode == .Publish)
+ assert(!_frame(&u, &cfg, plus) && cfg.mode == .Publish)
+ _values(&u, "Publish")
+ assert(!_frame(&u, &cfg, ui.Input{}, 120))
+ _values(&u, "Publ")
+ assert(_frame(&u, &cfg, minus) && cfg.mode == .kind)
+
+enum _Single: Only
+enum _Event: Clear, Put(uint)
+enum _Handle: Off, On
+_Handle.close(): _ = self
+struct _Mixed: fixed _Single, event _Event, handle _Handle
+
+test "single variants stay fixed and tagged or owning enums keep read-only labels":
+ u = ui.new()
+ cfg = _Mixed{_Single.Only _Event.Put(7) _Handle.Off}
+ for y in [12, 32, 52]:
+  assert(!_frame(&u, &cfg, ui.input_new(305, y as f32, pressed=true, released=true)))
+ _values(&u, "Only_Event_Handle")
+ match cfg.event:
+  .Put(n): assert(n == 7)
+  _: assert(false)

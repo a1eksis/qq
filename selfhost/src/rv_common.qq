@@ -49,7 +49,10 @@ enc_u(op, rd, hi20 uint) uint: (hi20 & 0xfffff000) | ((rd & 31) << 7) | (op & 0x
 enc_b(f3, rs1, rs2 uint, off int) uint { u = off as uint; (((u >> 12) & 1) << 31) | (((u >> 5) & 0x3f) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | (((u >> 1) & 0xf) << 8) | (((u >> 11) & 1) << 7) | 0x63 }
 enc_j(rd uint, off int) uint { u = off as uint; (((u >> 20) & 1) << 31) | (((u >> 1) & 0x3ff) << 21) | (((u >> 11) & 1) << 20) | (((u >> 12) & 0xff) << 12) | ((rd & 31) << 7) | 0x6f }
 fits12(v int) bool: v >= -2048 && v <= 2047
-split12(v int) (int, int) { lo = ((v as uint) & 0xfff) as int; if lo >= 2048 { lo -= 4096 }; (((v as uint) - (lo as uint)) as int, lo) }
+split12(v int) (int, int):
+ // Sign-extend the low 12-bit immediate.
+ lo = (v << 52) >> 52
+ (v - lo, lo)
 
 Asm.emit(w uint) uses alloc { a0_off = 0; words.push((w & 0xffffffff) as word) }
 Asm.pos() uint { a0_off = 0; words.len }
@@ -92,7 +95,7 @@ Asm.li(rd, v uint) uses alloc:
   if sv >= -2147483648 && sv <= 2147483647 { hi, lo = split12(sv); lui(rd, hi as uint); if lo != 0 { emit(enc_i(0x1b, rd, 0, rd, lo)) }; return }
   rem, lo = split12(sv); tz = ctz(rem as uint)
   li(rd, (rem >> (tz as int)) as uint); slli(rd, rd, tz); if lo != 0 { addi(rd, rd, lo) }; return
- oo = a0_off; os = a0_sz; u = v & 0xffffffff; sv = ((u as word) as i32) as int
+ oo = a0_off; os = a0_sz; u = v & 0xffffffff; sv int = u as i32
  if fits12(sv): addi(rd, ZERO, sv)
  else { hi, lo = split12(u as int); lui(rd, hi as uint); if lo != 0: addi(rd, rd, lo) }
  if rd != A0 && rd != FP { a0_off = oo; a0_sz = os }
@@ -292,9 +295,18 @@ call_fn(g *RGen, fid uint) uses alloc: emit_call_fix(&g.a, FX_FN, fid, false)
 call_trap(g *RGen, code uint) uses alloc { if !g.a.rv64 { g.a.li(A0, code); g.a.ebreak(); return }; if g.is_raw { g.a.ebreak(); return }; g.has_trap = true; g.a.li(A0, code); emit_call_fix(&g.a, FX_TRAP, 0, true) }
 trap_if(g *RGen, f3, rs1, rs2, code uint) uses alloc { if !g.a.rv64 { g.a.bcc(f3 ^ 1, rs1, rs2, 3); g.a.li(A0, code); g.a.ebreak(); return }; g.a.bcc(f3 ^ 1, rs1, rs2, if g.is_raw: 2 else: 4); call_trap(g, code) }
 
+// Register allocation must account for the same implicit calls as emission.
+pkg inline_bytes(g *RGen) uint: if g.a.rv64: 32 else: 24
+
+pkg match_value(g *RGen,scrut uint) (uint,bool):
+ ty=g.sm.einfo[scrut].ty
+ if g.sm.is_ptr(ty) && g.sm.tys[g.sm.tys[ty].a].kind==K_ENUM:
+  return (g.sm.tys[ty].a,true)
+ (ty,false)
+
 emit_copy(g *RGen, dst, src, n uint) uses alloc:
  if n == 0: return
- if n <= (if g.a.rv64: 32 else: 24):
+ if n <= inline_bytes(g):
   if dst == src { return }; o = 0
   if g.a.rv64 { while o + 8 <= n { g.a.ld(T5, src, o as int); g.a.sd(T5, dst, o as int); o += 8 } }
   while o + 4 <= n { g.a.lw(T5, src, o as int); g.a.sw(T5, dst, o as int); o += 4 }
@@ -307,7 +319,7 @@ emit_copy(g *RGen, dst, src, n uint) uses alloc:
 
 emit_zero(g *RGen, dst, n uint) uses alloc:
  if n == 0: return
- if n <= (if g.a.rv64: 32 else: 24):
+ if n <= inline_bytes(g):
   o = 0
   if g.a.rv64 { while o + 8 <= n { g.a.sd(ZERO, dst, o as int); o += 8 } }
   while o + 4 <= n { g.a.sw(ZERO, dst, o as int); o += 4 }

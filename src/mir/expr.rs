@@ -351,22 +351,23 @@ impl Lowerer<'_> {
 
     fn lower_slice(&mut self, base: ExprId, start: Option<ExprId>, end: Option<ExprId>) -> Option<Val> {
         let bt = self.c.ty_of(base);
-        let esz = self.c.types.layout(self.index_elem_ty(bt)).size;
         let (ptr, len) = self.lower_slice_parts(base, bt);
         if self.terminated { return None; }
-        let sv = match start { Some(s) => self.lower_scalar_ok(s)?, None => self.const_u64(0) };
-        let ev = match end { Some(en) => self.lower_scalar_ok(en)?, None => len };
-        if !self.unchecked {
-            let bad_ord = self.bin(MBinOp::GtU, sv, ev);
-            self.emit_trap_if(bad_ord, TRAP_BOUNDS, true);
-            if self.is_bounded_index(bt) {
-                let bad_end = self.bin(MBinOp::GtU, ev, len);
-                self.emit_trap_if(bad_end, TRAP_BOUNDS, true);
-            }
+        let lo = match start { Some(s) => Some(self.lower_scalar_ok(s)?), None => None };
+        let hi = match end { Some(e) => self.lower_scalar_ok(e)?, None => len };
+        if !self.unchecked && let Some(i) = lo {
+            let inverted = self.bin(MBinOp::GtU, i, hi);
+            self.emit_trap_if(inverted, TRAP_BOUNDS, true);
         }
-        let nptr = self.elem_addr(ptr, sv, esz);
-        let nlen = self.bin(MBinOp::Sub, ev, sv);
-        Some(Val::Addr(self.make_slice(nptr, nlen)))
+        if !self.unchecked && end.is_some() && self.is_bounded_index(bt) {
+            let past_end = self.bin(MBinOp::GtU, hi, len);
+            self.emit_trap_if(past_end, TRAP_BOUNDS, true);
+        }
+        let Some(i) = lo else { return Some(Val::Addr(self.make_slice(ptr, hi))); };
+        let esz = self.c.types.layout(self.index_elem_ty(bt)).size;
+        let base = self.elem_addr(ptr, i, esz);
+        let size = self.bin(MBinOp::Sub, hi, i);
+        Some(Val::Addr(self.make_slice(base, size)))
     }
 
     fn lower_chained_cmp(&mut self, vals: &[ExprId], ops: &[BinOp]) -> Option<Val> {

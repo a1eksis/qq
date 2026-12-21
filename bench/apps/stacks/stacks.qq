@@ -1,0 +1,41 @@
+struct Entry: path str,own,children uint
+struct Profile: ids map.StrMap,rows Vec<Entry>
+
+Profile.index(path str) uint uses mem alloc:
+ if i=ids.get(path): return i
+ i=rows.len
+ ids.set(path,i)
+ rows.push(Entry{=path})
+ i
+
+summarize(text str) int uses io alloc mem:
+ profile=Profile{ids=map.str_new()}
+ while text.len>0:
+  end=str.index_of_byte(text,'\n')??text.len
+  path,raw=str.rsplit_once(text[..end]," ") else return 1
+  n=str.parse_u64(raw) !_: return 1
+  i=profile.index(path)
+  profile.rows[i].own+=n
+  if end==text.len: break
+  text=text[end+1..]
+
+ // Expand each distinct stack once, regardless of how often it was sampled.
+ leaves=profile.rows.len
+ for i..leaves:
+  row=profile.rows[i]
+  path=row.path
+  while pos=str.last_index_of_byte(path,';'):
+   path=path[..pos]
+   j=profile.index(path)
+   profile.rows[j].children+=row.own
+
+ profile.rows.sort_by(|a,b|str.cmp(a.path,b.path))
+ out=Buf{}
+ for row in profile.rows:
+  out.push(f"{row.path}\t{row.own+row.children}\t{row.own}\n")
+ io.print(out.as_str())
+ 0
+
+main() int uses io alloc mem:
+ input=fs.read_buf(arg(1)) !_: return 1
+ summarize(input.as_str())

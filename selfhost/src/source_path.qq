@@ -91,3 +91,53 @@ parent(p str,win bool) str:
 
 directory(sp *Pool,p str,win bool) str uses alloc mem:
  if win: parent(logical(sp,p,true),true) else: norm_path(sp,str.path_dir(p))
+
+_suffix(path,root str) str:
+ if root=="." && path!=".": return path
+ str.strip_prefix(path[root.len..],"/")
+
+// A checked manifest can stop the canonical walk only if its source spelling agrees.
+project_scope(mf load.Manifest,root,src str) (str,str):
+ if !mf.found || !pkg_cache.path_within(src,root): return ("","")
+ if mf.root!="." && !pkg_cache.path_within(mf.src_dir,mf.root): return ("","")
+ if _suffix(mf.src_dir,mf.root)!=_suffix(src,root): return ("","")
+ (root,src)
+
+// One manifest lookup per canonical directory. A nested manifest masks its parent
+// even for files outside its own source tree. SDK and lock roots are separate.
+struct Origin: dir,root str, lock uint, sdk bool, id word
+
+origin(sp *Pool,dirs *Vec<Origin>,dir,stop str,sdk bool,lock uint=ast.NO,project_src str="") word uses io alloc mem:
+ for d in *dirs: if d.dir==dir && d.lock==lock && d.sdk==sdk: return d.id
+ mf=load.discover_manifest(sp,dir,volume(dir)!=0,stop)
+ root=dir; id=(dirs.len+1) as word
+ if mf.err.len>0: id=ast.NO as word
+ elif mf.found || (!sdk && project_src.len>0):
+  src=if mf.found: mf.src_dir else: project_src
+  if pkg_cache.path_within(dir,src): root=src
+ elif stop.len>0: root=stop
+ if id!=ast.NO:
+  for d in *dirs:
+   if d.root==root && d.lock==lock && d.sdk==sdk { id=d.id; break }
+ dirs.push(Origin{dir root lock sdk id})
+ id
+
+assign_origins(ctx *ast.Ctx,sp *Pool,q const *Vec<load.QMod>,seen const *map.StrMap,trusted str,plan *query_cache.Plan) uses io alloc mem:
+ active=false
+ for i..ctx.mods.len: if ctx.mods[i].has_pkg { active=true; break }
+ if !active && !plan.scoped: return
+ plan.scoped=active
+ ids=vec.zeros<word>(ctx.mods.len)
+ if active:
+  dirs=vec.new<Origin>()
+  for item in *q:
+   i=seen.get(item.canon) else continue
+   sdk=ctx.mods[i].is_std
+   stop=if sdk: trusted elif item.pkg_idx!=ast.NO: item.pkg_canon else: ""
+   dir=parent(item.canon,volume(item.canon)!=0)
+   id=origin(sp,&dirs,dir,stop,sdk,item.pkg_idx)
+   // One file reached through conflicting lock identities has no unambiguous owner.
+   ids[i]=if ids[i]==0 || ids[i]==id: id else: ast.NO as word
+ for i..ctx.mods.len:
+  id=if ids[i]==ast.NO: 0 as word else: ids[i]
+  if ctx.mods[i].origin!=id { ctx.mods[i].origin=id; plan.changed=true }

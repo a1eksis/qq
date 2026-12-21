@@ -185,7 +185,7 @@ impl Checker<'_> {
         self.dirty.push(false);
         self.callers.push(Vec::new());
         for &callee in calls { self.link_caller(id, callee); }
-        self.eff_callees.push(calls.iter().map(|f| (f.0 as usize, false, true)).collect());
+        self.eff_callees.push(calls.iter().map(|f| (f.0 as usize, false, super::effects::EdgeKind::Drop)).collect());
         self.drops.helpers.insert(id, ty);
         id
     }

@@ -300,6 +300,9 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         d_scan += ts.elapsed();
     }
 
+    if modules.iter().any(|m| m.has_pkg) {
+        assign_origins(&mut modules, &sm, std_canon.as_deref());
+    }
     let t_ck = Instant::now();
     let prog = Program { arena, modules };
     // A recovered syntax tree can produce spurious type errors and conflicting edits.
@@ -321,6 +324,28 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     match checked {
         Some(c) if !diags.has_errors() => Ok((sm, c, diags)),
         _ => Err((sm, diags)),
+    }
+}
+
+// Use physical directories, independently of the first CLI root and import spelling.
+// A nested manifest masks its parent even for files outside its own source tree.
+fn assign_origins(modules: &mut [Module], sm: &SourceMap, sdk: Option<&Path>) {
+    let mut dirs = HashMap::new();
+    let mut groups = HashMap::new();
+    for (i, m) in modules.iter_mut().enumerate() {
+        let Some(dir) = sm.get(m.file).path.as_deref().and_then(Path::parent) else { continue };
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let stop = sdk.filter(|_| m.is_std);
+        m.origin = *dirs.entry((m.is_std, dir)).or_insert_with(|| {
+            let Ok(dir) = fs::canonicalize(dir) else { return 0 };
+            let root = match Manifest::nearest(&dir, stop) {
+                Err(_) => return 0,
+                Ok(Some(mf)) if dir.starts_with(&mf.src_dir) => mf.src_dir,
+                Ok(Some(_)) => dir,
+                Ok(None) => stop.map_or(dir, Path::to_owned),
+            };
+            *groups.entry((m.is_std, root)).or_insert((i + 1) as u32)
+        });
     }
 }
 

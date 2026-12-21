@@ -28,34 +28,34 @@ impl TempDir {
     }
 
     pub fn with_std() -> Self {
+        Self::with_sync(MINI_SYNC)
+    }
+
+    fn with_sync(sync: &str) -> Self {
         let dir = Self::new("std");
         dir.write(".qq_test_trust", "");
         dir.write("std/vec.qq", MINI_VEC);
         dir.write("std/str.qq", MINI_STR);
-        dir.write("std/sync.qq", MINI_SYNC);
+        dir.write("std/sync.qq", sync);
         dir.write("std/math.qq", MINI_MATH);
         dir
     }
 
     pub fn with_handles() -> Self {
-        let dir = Self::with_std();
-        let sync = format!(
-            "{}\nstruct Mutex:\n h uint\nstruct Cond:\n h uint\nstruct Thread:\n h uint\nstruct WaitGroup:\n n uint\nstruct Atomic:\n v uint\nstruct SpinLock:\n state uint\n",
-            MINI_SYNC
-        );
-        dir.write("std/sync.qq", &sync);
+        let dir = Self::with_sync(&format!(
+            "{MINI_SYNC}\nstruct Mutex:\n h uint\nstruct Cond:\n h uint\nstruct Thread:\n h uint\n\
+             struct WaitGroup:\n n uint\nstruct Atomic:\n v uint\nstruct SpinLock:\n state uint\n"
+        ));
         dir.write("std/net.qq", "struct TcpStream:\n fd int\nstruct TcpListener:\n fd int\nstruct UdpSocket:\n fd int\nstruct Poller:\n fd int\n");
         dir.write("std/http.qq", "import std/str\nstruct Req:\n method str\n path str\n raw str.Buf\nstruct Resp:\n status uint\n raw str.Buf\n");
         dir
     }
 
     pub fn with_resources() -> Self {
-        let dir = Self::with_std();
-        let sync = format!(
-            "{}\nstruct Mutex:\n h uint\nMutex.lock() uses sync: _ = h\nstruct Cond:\n h uint\nstruct Thread:\n h uint\nstruct WaitGroup:\n mu Mutex\n cv Cond\n n uint\n",
-            MINI_SYNC
-        );
-        dir.write("std/sync.qq", &sync);
+        let dir = Self::with_sync(&format!(
+            "{MINI_SYNC}\nstruct Mutex:\n h uint\nMutex.lock() uses sync: _ = h\n\
+             struct Cond:\n h uint\nstruct Thread:\n h uint\nstruct WaitGroup:\n mu Mutex\n cv Cond\n n uint\n"
+        ));
         dir.write("std/net.qq", "struct TcpStream:\n fd int\nstruct TcpListener:\n fd int\nstruct Poller:\n fd int\n");
         dir.write("std/async.qq", "import std/net\nstruct Runtime:\n poller net.Poller\n");
         dir.write("std/http.qq", "import std/str\nimport std/vec\nstruct Req:\n method str\n path str\n raw str.Buf\n headers vec.Vec<str>\nstruct Resp:\n status uint\n raw str.Buf\n headers vec.Vec<str>\n");
@@ -64,10 +64,7 @@ impl TempDir {
     }
 
     pub fn with_mutex() -> Self {
-        let dir = Self::with_std();
-        let sync = format!("{}\nstruct Mutex:\n h uint\n", MINI_SYNC);
-        dir.write("std/sync.qq", &sync);
-        dir
+        Self::with_sync(&format!("{MINI_SYNC}\nstruct Mutex:\n h uint\n"))
     }
 
     // A fresh file name per case would let zero-import lookup load earlier test inputs as peers.

@@ -140,7 +140,7 @@ format_sigs_opts(sm *Sema, opts SigsOpts) Buf uses alloc mem:
   m = sm.ctx.mods[mi]; push_mod_hdr_p(sm.ctx, m, opts.lines, pref, &sb)
   for di..m.decl_n:
    dl = sm.ctx.decls[m.decl_s + di]
-   if dl.kind == DK_FN || dl.kind == DK_TEST || is_priv(dl.name): continue
+   if dl.kind == DK_FN || dl.kind == DK_TEST || !doc.pub_decl(dl): continue
    if _fmt_decl_ex(sm, mi, dl, opts.layout, true, opts.only_pub, &sb):
     push_loc_p(sm.ctx, &sb, dl.file, m.file, dl.line, opts.lines, pref); sb.push_byte('\n')
   for di..m.decl_n:
@@ -418,7 +418,7 @@ _j_decls(sm *Sema, mi uint, m Mod, opts SigsOpts, sb,tmp *Buf):
  sc = false; sg = false; se = false; ss = false
  for di..m.decl_n:
   dl = sm.ctx.decls[m.decl_s + di]
-  if dl.kind != DK_CONST || is_priv(dl.name): continue
+  if dl.kind != DK_CONST || !doc.pub_decl(dl): continue
   if cid = sm.const_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
    j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(sm.consts[cid].ty))
    tmp.clear(); _push_cval(sm, sm.consts[cid], tmp); sb.push(",\"val\":"); push_jstr(sb, tmp.as_str())
@@ -428,13 +428,13 @@ _j_decls(sm *Sema, mi uint, m Mod, opts SigsOpts, sb,tmp *Buf):
  if sc: sb.push_byte(']')
  for di..m.decl_n:
   dl = sm.ctx.decls[m.decl_s + di]
-  if dl.kind != DK_GLOBAL || is_priv(dl.name): continue
+  if dl.kind != DK_GLOBAL || !doc.pub_decl(dl): continue
   if gid = sm.glob_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
    j_open(sb, &sg, "globals"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(sm.globals[gid].ty)); jline(sb, dl.line, opts.lines); sb.push_byte('}')
  if sg: sb.push_byte(']')
  for di..m.decl_n:
   dl = sm.ctx.decls[m.decl_s + di]
-  if dl.kind!=DK_ENUM||is_priv(dl.name): continue
+  if dl.kind!=DK_ENUM||!doc.pub_decl(dl): continue
   if dl.b>0 { j_open(sb,&se,"enums"); doc.j_enum(sm.ctx,dl,opts,sb); continue }
   if eid = sm.enum_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
    ei = sm.enums[eid]; j_open(sb, &se, "enums"); sb.push("{\"name\":"); push_jstr(sb, ei.name)
@@ -447,8 +447,8 @@ _j_decls(sm *Sema, mi uint, m Mod, opts SigsOpts, sb,tmp *Buf):
  use ifaces = vec.new<uint>()
  for di..m.decl_n:
   dl = sm.ctx.decls[m.decl_s + di]
-  if dl.kind == DK_IFACE && !is_priv(dl.name): ifaces.push(m.decl_s + di)
-  if dl.kind!=DK_STRUCT||is_priv(dl.name): continue
+  if dl.kind == DK_IFACE && doc.pub_decl(dl): ifaces.push(m.decl_s + di)
+  if dl.kind!=DK_STRUCT||!doc.pub_decl(dl): continue
   if dl.b>0 { j_open(sb,&ss,"structs"); doc.j_struct(sm.ctx,dl,opts,sb); continue }
   if sid = sm.struct_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
    si = sm.structs[sid]; j_open(sb, &ss, "structs"); sb.push("{\"name\":"); push_jstr(sb, si.name)
@@ -472,7 +472,7 @@ _j_fns(sm *Sema, mi uint, opts SigsOpts, sb,tmp *Buf):
   dl=sm.ctx.decls[m.decl_s+di]
   if dl.kind!=DK_FN: continue
   fd=sm.ctx.fndecls[dl.a]
-  if is_priv(fd.name)||(opts.only_pub&&is_priv(fd.recv)): continue
+  if !doc.pub_fn(sm.ctx,m,fd,opts.only_pub): continue
   fi=lookup_fn_id(sm,mi,fd)
   if fi==NO:
    if fd.recv.len>0&&fd.rtp_n==0:

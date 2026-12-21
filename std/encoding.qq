@@ -130,14 +130,18 @@ _b64_dec_str(s str,dst *str.Buf,lp const *byte[256],padded bool) bool uses alloc
  n=s.len
  if n==0: return true
  rem=n&3
- if padded&&rem!=0: return false
- if !padded&&rem==1: return false
- orig=dst.len; dst.reserve(((n>>2)*3)+(if rem>0: rem-1 else: 0))
- lim=if padded: n-4 else: n-rem
- src=s[..lim]; sn=src.len
+ if rem==1 || (padded && rem!=0): return false
+ dst.reserve(((n>>2)*3)+(if rem>0: rem-1 else: 0))
+ // Strip only terminal padding. The alphabet check rejects any remaining '='.
+ if padded&&s[n-1]=='=':
+  n-=if s[n-2]=='=': 2 else: 1
+ // Avoid initializing a full block for short fields.
+ if n<512:
+  small byte[384]
+  return _b64_tail(s[..n],dst,lp,small)
  wbuf byte[3072]; i=0; bad=0
- while i<=sn&&sn-i>=4096:
-  blk=src[i..i+4096]
+ while i<=n&&n-i>=4096:
+  blk=s[i..i+4096]
   if blk.len<4096: break
   for k..256:
    j=k<<4; o=k*12
@@ -155,36 +159,33 @@ _b64_dec_str(s str,dst *str.Buf,lp const *byte[256],padded bool) bool uses alloc
    wbuf[o]=w8 as byte; wbuf[o+1]=(w8>>8) as byte; wbuf[o+2]=(w8>>16) as byte; wbuf[o+3]=(w8>>24) as byte
    wbuf[o+4]=(w8>>32) as byte; wbuf[o+5]=(w8>>40) as byte; wbuf[o+6]=(w8>>48) as byte; wbuf[o+7]=(w8>>56) as byte
    wbuf[o+8]=w4 as byte; wbuf[o+9]=(w4>>8) as byte; wbuf[o+10]=(w4>>16) as byte; wbuf[o+11]=(w4>>24) as byte
-  if (bad&0x80)!=0 { dst.truncate(orig); return false }
+  if (bad&0x80)!=0: return false
   dst.push(wbuf[..] as str); i+=4096
- wp=0
+ _b64_tail(s[i..n],dst,lp,wbuf)
+
+// Both callers leave less than one block, with 3 output bytes per 4 input characters.
+_b64_tail(s str,dst *str.Buf,lp const *byte[256],wbuf bytes) bool uses alloc:
+ rem=s.len&3; lim=s.len-rem; i=0; wp=0
+ src=s[..lim]; sn=src.len
  while i<=sn&&sn-i>=4:
   v0=(*lp)[src[i] as uint] as uint; v1=(*lp)[src[i+1] as uint] as uint; v2=(*lp)[src[i+2] as uint] as uint; v3=(*lp)[src[i+3] as uint] as uint
-  if ((v0|v1|v2|v3)&0x80)!=0 { dst.truncate(orig); return false }
+  if ((v0|v1|v2|v3)&0x80)!=0: return false
   t=(v0<<18)|(v1<<12)|(v2<<6)|v3
-  if wp<=3069 { wbuf[wp]=(t>>16) as byte; wbuf[wp+1]=(t>>8) as byte; wbuf[wp+2]=t as byte; wp+=3 }
+  if wp>wbuf.len || wbuf.len-wp<3: return false
+  wbuf[wp]=(t>>16) as byte; wbuf[wp+1]=(t>>8) as byte; wbuf[wp+2]=t as byte; wp+=3
   i+=4
- if !padded&&rem==0 { if wp>0: dst.push(wbuf[..wp] as str); return true }
- if lim>n||n-lim<2 { dst.truncate(orig); return false }
- v0=(*lp)[s[lim] as uint]; v1=(*lp)[s[lim+1] as uint]
- if ((v0|v1)&0x80)!=0 { dst.truncate(orig); return false }
- if (!padded&&rem==2)||(padded&&n-lim>=4&&s[lim+2]=='='):
-  if (padded&&(n-lim<4||s[lim+3]!='='))||(v1&0x0f)!=0 { dst.truncate(orig); return false }
-  if wp>0: dst.push(wbuf[..wp] as str)
-  dst.push_byte((v0<<2)|(v1>>4)); return true
- if n-lim<3 { dst.truncate(orig); return false }
- v2=(*lp)[s[lim+2] as uint]
- if (v2&0x80)!=0 { dst.truncate(orig); return false }
- if (!padded&&rem==3)||(padded&&n-lim>=4&&s[lim+3]=='='):
-  if (v2&0x03)!=0 { dst.truncate(orig); return false }
-  if wp>0: dst.push(wbuf[..wp] as str)
-  wbuf[0]=(v0<<2)|(v1>>4); wbuf[1]=((v1&0x0f)<<4)|(v2>>2); dst.push(wbuf[..2] as str); return true
- if n-lim<4 { dst.truncate(orig); return false }
- v3=(*lp)[s[lim+3] as uint]
- if (v3&0x80)!=0 { dst.truncate(orig); return false }
+ if rem>0:
+  v0=(*lp)[s[lim] as uint]; v1=(*lp)[s[lim+1] as uint]
+  if (v0|v1)>63: return false
+  wbuf[wp]=(v0<<2)|(v1>>4); wp++
+  if rem==2:
+   if (v1&15)!=0: return false
+  else:
+   v2=(*lp)[s[lim+2] as uint]
+   if v2>63||(v2&3)!=0: return false
+   wbuf[wp]=((v1&15)<<4)|(v2>>2); wp++
  if wp>0: dst.push(wbuf[..wp] as str)
- wbuf[0]=(v0<<2)|(v1>>4); wbuf[1]=((v1&0x0f)<<4)|(v2>>2); wbuf[2]=((v2&0x03)<<6)|v3
- dst.push(wbuf[..3] as str); true
+ true
 
 /// The standard alphabet uses +/ and the URL alphabet uses -_. Standard and UrlPad require padding.
 enum Base64: Standard, Raw, Url, UrlPad
@@ -199,10 +200,11 @@ _encode(s str,mode Base64) str.Buf uses alloc:
  b
 
 _decode_into(s str,dst *str.Buf,mode Base64)!bad_base64 uses alloc:
- if mode in Base64.Url, Base64.UrlPad:
-  _b64_dec_str(s,dst,&_B64URL_DEC,mode==Base64.UrlPad) else bad_base64
- else:
-  _b64_dec_str(s,dst,&_B64_DEC,mode==Base64.Standard) else bad_base64
+ mark=dst.len
+ table=if mode in Base64.Url, Base64.UrlPad: &_B64URL_DEC else: &_B64_DEC
+ if !_b64_dec_str(s,dst,table,(mode in Base64.Standard,Base64.UrlPad)):
+  dst.truncate(mark)
+  fail bad_base64
 
 _decode(s str,mode Base64) str.Buf!bad_base64 uses alloc:
  b=str.buf_new()
@@ -372,7 +374,8 @@ test "Base64 alphabets, padding and canonical trailing bits":
  b64url_decode_into(c.as_str(),&out)?
  b64url_pad_decode_into(d.as_str(),&out)?
  assert(out.as_str()=="\xfb\xff\xfb\xff\xfb\xff\xfb\xff")
- for invalid in ["AA","AB==","AAB=","_w==","YQ=Z","YQ==ZA==","Y Q="]:
+ long=str.repeat("QUJD",1024); long.push("AB==")
+ for invalid in ["AA","AB==","AAB=","_w==","YQ=Z","YQ==ZA==","Y Q=",long.as_str()]:
   b64_decode_into(invalid,&out) !bad_base64 { assert(out.len==8); continue }
   trap()
 

@@ -1,6 +1,7 @@
 """Mutable argument overlap and implicit array-to-slice conversions."""
 
 from . import ALL_RT_INTERP_PROFILES, Case
+from .destruction import _TRACE
 
 _WRITE = "write(x,y bytes): x[0]=y[0]\n"
 _TAKE = "take(p *byte,y bytes): *p=y[0]\n"
@@ -13,6 +14,20 @@ def _check(name, program, expected="err:E132"):
 
 
 CASES = [
+    Case("slice_try_bound", "temporal", "run", "pass", """edge(ok bool) uint!bad { ok else bad; 1 }
+part(s str,ok bool) uint!bad:
+ a=s[edge(ok)?..3]
+ b=s[edge(ok)?..]
+ assert(a=="bc" && b=="bcd")
+ n=0
+ for i in edge(ok)?..3: n+=i
+ for i in edge(ok)?..=3: n+=i
+ n
+main():
+ assert((part("abcd",true) !bad: 0)==9)
+ assert((part("abcd",false) !bad: 0)==0)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("try_bool_bound", "edge() bool!bad: true\npart(s str) str!bad: s[edge()?..]", "err:E116"),
     Case("slice_unpack_array_view", "temporal", "check", "err:E116", """pick() (byte[3],uint) { a byte[3]; (a,3) }
 f():
  s str=""
@@ -224,13 +239,14 @@ struct Row: cells vec.Vec<Cell>, left,right vec.Vec<byte>
 copy(dst bytes, source const []byte): dst[0]=source[0]
 Row.flush():
  cells[0].fill(left[..])
- copy(right[..],left[..])
+ copy(right[..],left.as_slice())
 main() uses alloc:
- r=Row{cells=vec.new() left=vec.zeros(1) right=vec.zeros(1)}
+ r=Row{cells=vec.new() left=vec.zeros(1) right=vec.zeros(2)}
  r.cells.push(Cell{7})
  r.flush()
  (&r.cells[0]).fill(dst=r.left[..1])
- assert(r.left[0]==8 && r.right[0]==7 && r.cells[0].n==9)
+ copy(r.right[1..],r.left[..])
+ assert(r.left[0]==8 && r.right[0]==7 && r.right[1]==8 && r.cells[0].n==9)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _check("indexed_same", """import std/vec
 struct Cell: n byte
@@ -247,6 +263,13 @@ struct Cell: n byte
 Cell.view(dst bytes) bytes: dst
 struct Row: cells vec.Vec<Cell>, buf vec.Vec<byte>
 Row.go() bytes: cells[0].view(buf[..])"""),
+    _check("inline_rebound", """import std/str
+struct Log: src,dst str.Buf
+Log.repeat(again bool) uses alloc:
+ text=src.as_str()
+ while again:
+  dst.push(text)
+  text=dst.as_str()"""),
     _check("inline_same", _WRITE + """struct Row: data byte[4]
 Row.go(): write(data[..],self.data[..])"""),
     _check("inline_stored", """struct Row: data byte[4], view bytes
@@ -429,4 +452,71 @@ run():
  a=[1,2,3,4]
  v []uint=a
  write(a,v)"""),
+]
+
+# A slice argument borrows the elements even when the fixed array owns them.
+_LEAF = "struct Leaf: n uint\nLeaf.close(): _=n\n"
+_OWNERS = _LEAF + """struct Batch: owned Leaf[2], view const []Leaf
+read(rows const []Leaf) uint: rows[0].n
+dot(a,b const []Leaf) uint: a[0].n*b[0].n+a[1].n*b[1].n
+tail(rows const []Leaf) const []Leaf: rows[1..]
+take(rows Leaf[2]) uint: rows[0].n
+mix(view const []Leaf,moved Leaf[2]) uint: view[0].n+moved[0].n
+copy(dst []Leaf,src const []Leaf): dst[0].n=src[0].n
+run(cb fn(const []Leaf) uint) uint:
+ a=[Leaf{2},Leaf{5}]
+ """
+_BATCH = "b=[Leaf{3},Leaf{4}]\n r=Batch{view=a owned=b}\n "
+
+# Spell out both forms for a simultaneous move and for a returned subslice.
+CASES += [
+    _check("owner_" + name, _OWNERS + body, expected)
+    for name, body, expected in (
+        ("local_array", "v const []Leaf=a\n _=read(v)\n dot(a,a)+a[0].n", "pass"),
+        ("known_array", "f=read\n _=f(a)\n take(a)", "pass"),
+        ("unknown_array", "_=cb(a)\n a[0].n", "err:E122"),
+        ("record_array", _BATCH + "r.view[1].n+r.owned[0].n+a[0].n", "pass"),
+        ("moved_field_array", _BATCH + "b[0].n", "err:E123"),
+        ("mixed_fields_array", "r=Batch{view=a owned=a}\n r.view[0].n", "err:E132"),
+        ("mixed_fields_slice", "r=Batch{view=a[..] owned=a}\n r.view[0].n", "err:E132"),
+        ("overlap_array", "copy(a,a)\n a[0].n", "err:E132"),
+        ("mixed_array", "mix(a,a)", "err:E132"),
+        ("mixed_local_array", "v const []Leaf=a\n mix(v,a)", "err:E132"),
+        ("stale_local_array", "v const []Leaf=a\n _=take(a)\n v[0].n", "err:E130"),
+        ("stale_return_array", "f=tail\n v=f(a)\n _=take(a)\n v[0].n", "err:E130"),
+        ("stale_field_array", _BATCH + "_=take(a)\n r.view[0].n", "err:E130"),
+        ("mixed_slice", "mix(a[..],a)", "err:E132"),
+        ("stale_return_slice", "f=tail\n v=f(a[..])\n _=take(a)\n v[0].n", "err:E130"),
+        ("move", "_=take(a)\n a[0].n", "err:E123"),
+    )
+]
+CASES += [
+    _check("owner_inline_record", _LEAF + """struct View: items const []Leaf
+mix(view View,moved Leaf[2]) uint: view.items[0].n+moved[0].n
+run() uint:
+ a=[Leaf{2},Leaf{5}]
+ mix(View{a},a)"""),
+    Case("slice_owner_cleanup", "temporal", "run", "pass",
+         _TRACE + """read(a const []Leaf,n uint) uint: a[0].n+a[1].n+n
+bump(a []Leaf,n uint): a[0].n+=n
+later(stop,n uint) uint!bad uses mem:
+ assert(count==0)
+ stop!=n else bad
+ n
+trial(sliced bool,stop uint)!bad uses mem:
+ a=[Leaf{1},Leaf{2}]
+ v=if sliced: read(a[..],later(stop,1)?) else: read(a,later(stop,1)?)
+ assert(v==4&&a[0].n==1&&count==0)
+ if sliced: bump(a[..],later(stop,2)?)
+ else: bump(a,later(stop,2)?)
+ assert(a[0].n==3&&a[1].n==2&&count==0)
+main() uses mem:
+ for sliced in [false,true]:
+  for stop..3:
+   trace=0; count=0
+   failed=false
+   trial(sliced,stop) !bad: failed=true
+   assert(failed==(stop!=0)&&count==2)
+   assert(trace==(if failed: 21 else: 23))
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

@@ -155,7 +155,7 @@ fn print_usage() {
            qq sym <Name> [--dense] [--json] [files...]\n  \
            qq refs <Name> [--json] [files...]\n  \
            qq impact <Name> [--tests] [--count] [--json] [files...]\n  \
-           qq ownership <Name> [--json] [files...]\n  \
+           qq ownership <Name> [--full] [--json] [files...]\n  \
            qq context <Name> [--json] [files...]\n  \
            qq find [--json] <terms...> (via bin/qq)\n  \
            qq std [module]\n  \

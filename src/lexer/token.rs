@@ -188,7 +188,7 @@ pub(crate) fn match_punct(
         (b'<', b'<', _) => (TokKind::Shl, 2),
         (b'>', b'>', _) => (TokKind::Shr, 2),
         (b'.', b'.', _) => (TokKind::DotDot, 2),
-        (b'?', b'.', _) => (TokKind::QDot, 2),
+        (b'?', b'.', c) if c != b'.' => (TokKind::QDot, 2),
         (b'?', b'[', _) if allow_qlbrack => (TokKind::QLBrack, 2),
         (b'?', b'?', _) => (TokKind::QQ, 2),
         (b'+', b'+', _) => (TokKind::PlusPlus, 2),

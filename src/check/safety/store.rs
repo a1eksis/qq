@@ -178,19 +178,30 @@ impl Checker<'_> {
     // Replacing a string in a flat record cannot mutate its backing buffer.
     // Check the original argument, before peeling an address or a projection.
     pub(in super::super) fn writes_view_record(&self, sum: &SafetySummaries, st: &State, arg: ExprId) -> bool {
-        !st.inherited.is_empty() && self.is_local_expr(arg)
-            && self.is_ty(arg, |t| matches!(t, Ty::Ptr { inner, is_const: false }
-                if *inner != NO_TY && matches!(self.types.get(*inner), Ty::Struct(_))
-                && self.copied_row(*inner) && self.shared_views(sum, *inner)))
+        !st.inherited.is_empty() && self.is_local_expr(arg) && self.view_record_ptr(sum, arg)
     }
 
-    // A named pointer may select either whole record at a join. A field's borrow
-    // set also includes unrelated views in its container, so never use it here.
-    pub(in super::super) fn store_pointees(&self, arena: &Arena, actual: ExprId, root: Option<VarId>, st: &State) -> Vec<VarId> {
+    pub(in super::super) fn view_record_ptr(&self, sum: &SafetySummaries, arg: ExprId) -> bool {
+        self.is_ty(arg, |t| matches!(t, Ty::Ptr { inner, is_const: false }
+            if *inner != NO_TY && matches!(self.types.get(*inner), Ty::Struct(_))
+            && self.copied_row(*inner) && self.shared_views(sum, *inner)))
+    }
+
+    // A join can select multiple records. A field selects only the addresses
+    // stored at its own offset, never the other borrows of its container.
+    pub(in super::super) fn store_pointees(&self, arena: &Arena, actual: ExprId, root: Option<VarId>, sum: &SafetySummaries, st: &State) -> Vec<VarId> {
         let Some(v) = root else { return Vec::new() };
         let ptr = peel_casts(arena, actual);
-        if !self.is_local_expr(ptr) || !self.is_ty(ptr, |t| matches!(t, Ty::Ptr { is_const: false, .. })) { return Vec::new(); }
-        st.pointer_targets(v).filter_map(|(owner, whole)| whole.then_some(owner)).collect()
+        if self.is_local_expr(ptr) && self.is_ty(ptr, |t| matches!(t, Ty::Ptr { is_const: false, .. })) {
+            return st.pointer_targets(v).filter_map(|(owner, whole)| whole.then_some(owner)).collect();
+        }
+        if !matches!(self.expr_res.get(&ptr), Some(ExprRes::FieldAccess(..))) || !self.view_record_ptr(sum, ptr) {
+            return Vec::new();
+        }
+        let (base, off) = self.pointer_path(arena, ptr);
+        if !self.is_local_expr(base) || !self.is_ty(base, |t| matches!(t, Ty::Struct(_))) { return Vec::new(); }
+        st.pointers.iter().filter_map(|&(src, k, owner, ref via)|
+            (src == v && k == off && owner != v && via.is_none()).then_some(owner)).collect()
     }
 
     // Apply the union of all possible targets' store rows. Only direct pointees of a
@@ -233,14 +244,23 @@ impl Checker<'_> {
             for (si, own) in owners.iter().enumerate() {
                 let (s, src) = slot(si);
                 if d == s || s < limit && row & (1 << s) == 0 { continue; }
-                self.retain_through(arena, id, (place, root, &through), src, own, sum, sc, st);
+                self.retain_through(arena, id, (place, root, &through), (src, own, None), sum, sc, st);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn retain_through(&mut self, arena: &Arena, id: ExprId, (place, root, through): (ExprId, Option<VarId>, &[VarId]), src: ExprId, own: &OwnerPair, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
-        for &v in through { st.add_owners(v, own); }
+    pub(in super::super) fn retain_through(
+        &mut self, arena: &Arena, id: ExprId,
+        (place, root, through): (ExprId, Option<VarId>, &[VarId]),
+        (src, own, skip): (ExprId, &OwnerPair, Option<VarId>),
+        sum: &SafetySummaries, sc: &mut SCtx, st: &mut State,
+    ) {
+        let projected = !through.is_empty() && matches!(self.expr_res.get(&id), Some(ExprRes::Fn(_) | ExprRes::MethodCall { .. }))
+            && matches!(self.expr_res.get(&peel_casts(arena, place)), Some(ExprRes::FieldAccess(..)));
+        for &v in through {
+            if projected { Self::add_owners_other(st, v, own, skip); } else { st.add_owners(v, own); }
+        }
         self.retain_arg(arena, id, place, root, src, own, sum, sc, st);
         if !through.is_empty() && let Some(r) = root {
             for &v in &own.0 { if !through.contains(&v) { st.inherited.insert((r, v)); } }
@@ -306,7 +326,7 @@ impl Checker<'_> {
                 Ty::Slice { inner: i, .. } => is_escape_ty(types, i, &mut Vec::new()),
                 Ty::Opt(i) | Ty::Array { inner: i, .. } => rec(types, m, i, seen),
                 Ty::Struct(s) => {
-                    if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m.names[i], |i| m.is_std[i]) {
+                    if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) {
                         return is_escape_ty(types, et, &mut Vec::new());
                     }
                     types.structs[s.0 as usize].fields.iter().any(|f| rec(types, m, f.ty, seen))

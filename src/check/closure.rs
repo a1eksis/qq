@@ -311,7 +311,7 @@ impl Checker<'_> {
         while p != 0 {
             let (src, next) = self.closure_bounds.links[p as usize - 1];
             if let Origin::Lambda(id) = src && via.is_none() {
-                self.apply_call(ctx, id, false);
+                self.apply_call(ctx, id, super::effects::EdgeKind::Call);
             }
             if ctx.report && let Some(caller) = ctx.fn_id {
                 self.closure_bounds.flows.push(Flow { src, via, caller, trusted: ctx.in_trust, mask: Effects::EMPTY });

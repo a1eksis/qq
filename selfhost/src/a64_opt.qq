@@ -14,6 +14,7 @@ const_u64(sm *tys.Sema, eid uint) bk_util.OptU:
  if tk != tys.K_INT && tk != tys.K_BOOL: return bk_util.OptU{}
  bc = bk_util.const_u64(sm, eid); if bc.ok: return bc
  ex = sm.ctx.exprs[eid]; k = ex.kind
+ if k == EK_FIELD && sm.einfo[eid].rk == tys.RK_SLICE_LEN && sm.einfo[eid].r1 != NO: return bk_util.OptU{ok=true v=sm.einfo[eid].r1}
  if k == EK_UNARY && tk == tys.K_INT:
   c = const_u64(sm, ex.b)
   if c.ok && ex.a == UO_NEG: return bk_util.OptU{ok=true v=bk_util.norm_const(0 - c.v, t)}
@@ -96,7 +97,7 @@ _addr_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
 is_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
  if id == NO: return true
  k = sm.ctx.exprs[id].kind
- if k == EK_INT || k == EK_CHAR || k == EK_BOOL || k == EK_FLOAT || k == EK_STR: return true
+ if k == EK_INT || k == EK_CHAR || k == EK_BOOL || k == EK_FLOAT || k == EK_STR || sm.einfo[id].rk == tys.RK_CONST: return true
  if k == EK_IDENT || k == EK_NONE: return is_scalar(sm, sm.einfo[id].ty) || sm.ty_size(sm.einfo[id].ty) <= 128
  if k == EK_UNARY: return is_call_free(sm, cur_fn, sm.ctx.exprs[id].b)
  if k == EK_CAST: return (is_scalar(sm, sm.einfo[id].ty) || sm.ty_size(sm.einfo[id].ty) <= 128) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].b)
@@ -114,7 +115,7 @@ is_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
   return is_call_free(sm, cur_fn, eb) && is_call_free(sm, cur_fn, sm.ctx.exprs[id].c)
  if k == EK_CALL:
   ea = sm.ctx.exprs[id].a; crk = sm.einfo[ea].rk; cr1 = sm.einfo[ea].r1; iv = sm.ctx.exprs[id].ival; ed = sm.ctx.exprs[id].d
-  if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || cr1 == tys.BI_UMULH || (cr1 >= tys.BI_AT_LOAD && cr1 <= tys.BI_AT_CAS)) { for i..iv { if !is_call_free(sm, cur_fn, sm.ctx.cargs[ed + i].val): return false }; return true }
+  if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || cr1 == tys.BI_UMULH || (cr1 == tys.BI_LOAD && is_scalar(sm, sm.einfo[id].ty)) || (cr1 >= tys.BI_AT_LOAD && cr1 <= tys.BI_AT_CAS)) { for i..iv { if !is_call_free(sm, cur_fn, sm.ctx.cargs[ed + i].val): return false }; return true }
   if crk == tys.RK_FN && iv == 1 && a64_for.fp_unary_op(sm, cr1) != 0: return is_call_free(sm, cur_fn, sm.ctx.cargs[ed].val)
   if crk != tys.RK_FN && crk != tys.RK_METHOD: return false
   if !inline_args_ok(sm, cr1, iv, cur_fn) || !a64_inl.can_inline_fn(sm, cur_fn, cr1, crk == tys.RK_METHOD, false): return false

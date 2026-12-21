@@ -343,7 +343,9 @@ may_keep_view(sc *safety_state.SCtx, fid, slot uint) bool uses alloc mem:
   if fi >= fc.eff_head.len: continue
   edge = fc.eff_head[fi]
   while edge != NO:
-   e = fc.eff_edges[edge]; edge = e.next; j = e.callee; g = &sm.fns[j]
+   e = fc.eff_edges[edge]; edge = e.next
+   if e.literal_only: continue
+   j = e.callee; g = &sm.fns[j]
    ps = g.par_s; pn = g.par_n; rv = g.recv
    if pn == 1 && !g.fallible && g.ret == T_VOID && sm.fparams[ps].ty == T_STR && is_buf_push(sm, j): continue
    if !safety_util.has_u(todo, j, start):
@@ -437,7 +439,10 @@ can_fuse_push(sm *Sema, fid uint, ex Expr) bool:
  ca = sm.ctx.cargs[ex.d]
  (!ca.has_name || ca.name == sm.fparams[sm.fns[fid].par_s].name) && sm.ctx.exprs[ca.val].kind == EK_FSTR
 
-alias_kind(sm *Sema, ty, bsid uint) uint:
+// Literal parts have no expression. All emitters consult the same checked type.
+pkg alias_kind(sm *Sema, pe, bsid uint) uint:
+ if pe == NO: return 0
+ ty = sm.einfo[pe].ty
  if ty == NO || ty == T_ERR: return 0
  t = sm.tys[ty]; tk = t.kind
  if tk == K_STR || tk == K_BYTES || (tk == K_SLICE && t.a == T_U8): return 1
@@ -472,8 +477,9 @@ check_push_fstr(fc *chk.FnCtx, call_id uint, ex Expr, push_fid uint) uint uses a
  for j..fex.c:
   pe = ctx.ids[fex.a + j]
   if pe == NO: continue
-  if need_alias && _expr_may_mut(ctx, pe): ref_mut = true
-  if alias_kind(sm, sm.einfo[pe].ty, bsid) != 0: need_alias = true
+  if need_alias:
+   if _expr_may_mut(ctx, pe) { ref_mut = true; break }
+  else: need_alias = alias_kind(sm, pe, bsid) != 0
  pb_fid = NO; cl_fid = NO
  if need_alias:
   pb_fid=_fmt_method(fc,arg_eid,bsid,"push_buf",1,kb) else return T_VOID

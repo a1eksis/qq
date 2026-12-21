@@ -20,6 +20,9 @@ try_emit_to(g *AGen, eid, pr, tt uint) bool uses alloc mem:
  if tk != tys.K_BOOL && (k == EK_DEREF || (k == EK_FIELD && sm.einfo[eid].rk == tys.RK_FIELD)):
   a64_expr.emit_addr(g, eid); ld_scalar(g, pr, 0, tt); return true
  if k == EK_IF { if a64_inl.try_emit_csel_to(g, sm.ctx.exprs[eid].a, tt, pr): return true; a64_stmt.emit_if_val(g, sm.ctx.exprs[eid].a, NO, tt); g.a.mov_reg(pr, 0); return true }
+ if k == EK_COALESCE && (g.leaf_mask & 64) == 0 && g.esp == 0:
+  ex = sm.ctx.exprs[eid]; lt = sm.einfo[ex.a].ty
+  if sm.is_opt(lt) && sm.unwrap_opt(lt) == tt && a64_opt8.can_inline_idx_byte(sm, g.cur_fn, ex.a) { b0 = g.brs.len; if a64_opt8.try_inline_idx_byte(g, ex.a) { g.a.mov_reg(pr, 0); j_dn = g.a.reserve(); a64_opt.patch_br_list_here(g, b0); if !try_emit_to(g, ex.b, pr, tt) { a64_expr.emit_coerce(g, ex.b, tt, 0); g.a.mov_reg(pr, 0) }; g.a.patch_b_here(j_dn); return true } }
  if k == EK_MATCH { ex = sm.ctx.exprs[eid]; a64_stmt.emit_match_val(g, ex.a, ex.b, ex.c, NO, tt); g.a.mov_reg(pr, 0); return true }
  if k == EK_CALL { ea = sm.ctx.exprs[eid].a; crk = sm.einfo[ea].rk; cr1 = sm.einfo[ea].r1; if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || cr1 == tys.BI_UMULH) { return a64_call.try_emit_isa_to(g, sm.ctx.exprs[eid], cr1, sm.einfo[ea].r2, pr) }; return false }
  if k == EK_BINARY && tk == tys.K_INT && ta == 64:

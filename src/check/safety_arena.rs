@@ -452,7 +452,8 @@ impl Checker<'_> {
                 self.invalidate_target_arena(arena, sum, sc, st, av, span);
             }
             if any_esc && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
-            if arg_escs[ai] && self.is_escape_expr_ty(a.value) && (ai >= 63 || gm & (1u64 << (ai + 1)) != 0) {
+            if arg_escs[ai] && (self.is_escape_expr_ty(a.value) || self.named_array_arg(a.value, callee, None, ai))
+                && (ai >= 63 || gm & (1u64 << (ai + 1)) != 0) {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into function pointer call (may store in a global)".into());
             }
         }
@@ -482,12 +483,12 @@ pub(super) fn has_ext_mut_ptr(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen:
         Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Slice { is_const: false, .. } | Ty::Bytes | Ty::Closure { .. } => true,
         Ty::Opt(i) | Ty::Array { inner: i, .. } => has_ext_mut_ptr(types, m, i, seen),
         Ty::Struct(s) => {
-            if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m.names[i], |i| m.is_std[i]) {
+            if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) {
                 return has_ext_mut_ptr(types, m, et, seen);
             }
             if let Some(et) = chan_elem_ty(types, m, ty) { return has_ext_mut_ptr(types, m, et, seen); }
             let si = &types.structs[s.0 as usize];
-            if m.is_std[si.module] && matches!(m.names[si.module].as_str(), "map" | "std_map" | "std/map") && matches!(si.name.as_str(), "StrMap" | "U64Map") {
+            if m[si.module].is_std && matches!(m[si.module].name.as_str(), "map" | "std_map" | "std/map") && matches!(si.name.as_str(), "StrMap" | "U64Map") {
                 return false;
             }
             si.fields.iter().any(|f| has_ext_mut_ptr(types, m, f.ty, seen))

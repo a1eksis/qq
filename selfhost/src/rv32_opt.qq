@@ -39,7 +39,7 @@ emit_int32_rr(g *RGen, op, ty, rd, lr, rr uint) uses alloc:
  norm_reg(g, rd, ty)
 
 emit_bin32_imm_r(g *RGen, op, cty, rd, lr, v32 uint) uses alloc:
- sv = ((v32 as word) as i32) as int; f12 = fits12(sv); sg = g.sm.is_signed(cty)
+ sv int = v32 as i32; f12 = fits12(sv); sg = g.sm.is_signed(cty)
  if op == BO_ADD && f12 { if sv == 0: g.a.mv(rd, lr) else: g.a.addi(rd, lr, sv); norm_reg(g, rd, cty); return }
  if op == BO_SUB && sv >= -2047 && sv <= 2048 { if sv == 0: g.a.mv(rd, lr) else: g.a.addi(rd, lr, 0 - sv); norm_reg(g, rd, cty); return }
  if op == BO_AND && f12 { g.a.andi(rd, lr, sv); if !(cty == T_U8 && sv >= 0 && sv <= 255): norm_reg(g, rd, cty); return }
@@ -50,7 +50,12 @@ emit_bin32_imm_r(g *RGen, op, cty, rd, lr, v32 uint) uses alloc:
  if op == BO_MUL:
   if v32 == 0 { g.a.li(rd, 0); return }
   if v32 == 1 { g.a.mv(rd, lr); norm_reg(g, rd, cty); return }
+  if v32 == 0xffffffff { g.a.neg(rd, lr); norm_reg(g, rd, cty); return }
   if (v32 & (v32 - 1)) == 0 { g.a.slli(rd, lr, ctz(v32)); norm_reg(g, rd, cty); return }
+  if v32 == 3 { g.a.slli(T0, lr, 1); g.a.add(rd, T0, lr); norm_reg(g, rd, cty); return }
+  if v32 == 5 { g.a.slli(T0, lr, 2); g.a.add(rd, T0, lr); norm_reg(g, rd, cty); return }
+  if v32 == 7 { g.a.slli(T0, lr, 3); g.a.sub(rd, T0, lr); norm_reg(g, rd, cty); return }
+  if v32 == 9 { g.a.slli(T0, lr, 3); g.a.add(rd, T0, lr); norm_reg(g, rd, cty); return }
  if (op == BO_DIV || op == BO_REM) && v32 != 0:
   if !sg && (v32 & (v32 - 1)) == 0:
    if op == BO_DIV { sh = ctz(v32); if sh == 0: g.a.mv(rd, lr) else: g.a.srli(rd, lr, sh) }
@@ -82,6 +87,67 @@ is_cf32(sm *Sema, id uint) bool:
   return is_cf32(sm, ex.b) && is_cf32(sm, ex.c)
  false
 
+_is_tf32(sm *Sema, id uint) bool:
+ if id == NO || drop_plan.expr_acts(sm, id).1 > 0 || drop_plan.has_temp(sm, id): return false
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k in EK_INT,EK_CHAR,EK_BOOL: return true
+ if k == EK_IDENT { rk = sm.einfo[id].rk; return rk in RK_LOCAL,RK_SELF,RK_GLOBAL,RK_CONST || (rk == RK_ENUM_VAL && !sm.enums[sm.einfo[id].r1].is_tagged) }
+ if k == EK_UNARY || (k == EK_CAST && is_scalar(sm, sm.einfo[id].ty)): return _is_tf32(sm, ex.b)
+ if k == EK_BINARY && !(ex.a in BO_LAND,BO_LOR) && !sm.is_str_like(sm.einfo[ex.b].ty):
+  if (ex.a == BO_DIV || ex.a == BO_REM) && !(bk_util.const_u64(sm, ex.c).ok && (bk_util.const_u64(sm, ex.c).v & 0xffffffff) != 0): return false
+  return _is_tf32(sm, ex.b) && _is_tf32(sm, ex.c)
+ false
+
+_can_t0_32(g *RGen, eid, ty, d uint) bool:
+ sm = g.sm; if eid == NO || drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
+ et = sm.einfo[eid].ty; if et != ty || !is_scalar(sm, et) || is_i64(sm, et) || sm.is_float(et): return false
+ if can_simple(g, eid, ty): return true
+ if d == 0: return false
+ ex = sm.ctx.exprs[eid]; k = ex.kind
+ if k == EK_CAST { it = sm.einfo[ex.b].ty; return !is_i64(sm, it) && !sm.is_float(it) && _can_t0_32(g, ex.b, it, d - 1) }
+ if k == EK_UNARY { it = sm.einfo[ex.b].ty; return !is_i64(sm, it) && !sm.is_float(it) && _can_t0_32(g, ex.b, it, d - 1) }
+ if k == EK_BINARY && !(ex.a in BO_LAND,BO_LOR):
+  lt = sm.einfo[ex.b].ty; rt = sm.einfo[ex.c].ty
+  if sm.is_opt(lt) || is_i64(sm, lt) || is_i64(sm, rt) || sm.is_float(lt) || sm.is_float(rt) || (sm.is_str_like(lt) && sm.is_str_like(rt)): return false
+  rc = bk_util.const_u64(sm, ex.c)
+  if rc.ok && !((ex.a == BO_DIV || ex.a == BO_REM) && (rc.v & 0xffffffff) == 0) && _can_t0_32(g, ex.b, lt, d - 1): return true
+  if !(ex.a in BO_DIV,BO_REM) && pinned_read(g, ex.b) != 0 && pinned_read(g, ex.c) != 0: return true
+ false
+
+_emit_t0_32(g *RGen, eid, rd uint) uses alloc mem:
+ sm = g.sm; et = sm.einfo[eid].ty
+ if can_simple(g, eid, et) { _ = try_emit_simple(g, eid, rd); return }
+ ex = sm.ctx.exprs[eid]; k = ex.kind
+ if k == EK_CAST { _emit_t0_32(g, ex.b, rd); if !is_noop_cast(sm, sm.einfo[ex.b].ty, et, false): norm_reg(g, rd, et); return }
+ if k == EK_UNARY:
+  _emit_t0_32(g, ex.b, rd)
+  if ex.a == UO_NOT: g.a.seqz(rd, rd) elif ex.a == UO_BNOT { g.a.not_(rd, rd); norm_reg(g, rd, et) } else { g.a.neg(rd, rd); norm_reg(g, rd, et) }
+  return
+ op = ex.a; lt = sm.einfo[ex.b].ty; rt = sm.einfo[ex.c].ty; cty = if is_cmp(op): sm.unify(lt, rt) else: et
+ rc = bk_util.const_u64(sm, ex.c)
+ if rc.ok:
+  lr = pinned_read(g, ex.b); if lr == 0 { _emit_t0_32(g, ex.b, rd); lr = rd }
+  v32 = rc.v & 0xffffffff; sv int = v32 as i32; sg = sm.is_signed(cty)
+  if op == BO_SHL || op == BO_SHR:
+   sh = v32 & 31
+   if sh == 0: g.a.mv(rd, lr) elif op == BO_SHL: g.a.slli(rd, lr, sh) elif sg: g.a.srai(rd, lr, sh) else: g.a.srli(rd, lr, sh)
+   if op == BO_SHL || sg: norm_reg(g, rd, cty)
+   return
+  if op == BO_ADD && fits12(sv) { if sv == 0: g.a.mv(rd, lr) else: g.a.addi(rd, lr, sv); norm_reg(g, rd, cty); return }
+  if op == BO_SUB && sv >= -2047 && sv <= 2048 { if sv == 0: g.a.mv(rd, lr) else: g.a.addi(rd, lr, 0 - sv); norm_reg(g, rd, cty); return }
+  if op == BO_AND && fits12(sv) { g.a.andi(rd, lr, sv); if !(cty == T_U8 && sv >= 0 && sv <= 255): norm_reg(g, rd, cty); return }
+  if (op == BO_OR || op == BO_XOR) && fits12(sv) { if sv == 0: g.a.mv(rd, lr) elif op == BO_OR: g.a.ori(rd, lr, sv) else: g.a.xori(rd, lr, sv); norm_reg(g, rd, cty); return }
+  if (op == BO_DIV || op == BO_REM) && v32 != 0:
+   if !sg && (v32 & (v32 - 1)) == 0:
+    if op == BO_DIV { sh = ctz(v32); if sh == 0: g.a.mv(rd, lr) else: g.a.srli(rd, lr, sh) }
+    else { mask = v32 - 1; if fits12(mask as int): g.a.andi(rd, lr, mask as int) else { g.a.li(T1, mask); g.a.and_(rd, lr, T1) } }
+    norm_reg(g, rd, cty); return
+   g.a.li(T1, v32)
+   if sg { if op == BO_DIV: g.a.div(rd, lr, T1) else: g.a.rem(rd, lr, T1) } else { if op == BO_DIV: g.a.divu(rd, lr, T1) else: g.a.remu(rd, lr, T1) }
+   norm_reg(g, rd, cty); return
+  g.a.li(T1, v32); emit_int32_rr(g, op, cty, rd, lr, T1); return
+ emit_int32_rr(g, op, cty, rd, pinned_read(g, ex.b), pinned_read(g, ex.c))
+
 try_bin_opt32(g *RGen, op, lhs, rhs, cty, rd uint) bool uses alloc mem:
  if is_i64(g.sm, cty) || g.sm.is_float(cty): return false
  is_sh = op == BO_SHL || op == BO_SHR
@@ -104,6 +170,11 @@ try_bin_opt32(g *RGen, op, lhs, rhs, cty, rd uint) bool uses alloc mem:
   rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); _ = try_emit_simple(g, rhs, T0); emit_int32_rr(g, op, cty, rd, A0, T0); return true
  if lr != 0 && !has_blk_expr(g.sm, rhs) && (is_callee_saved(lr) || is_cf32(g.sm, rhs)):
   rv32_expr.emit_coerce(g, rhs, if is_sh: NO else: cty, 0); emit_int32_rr(g, op, cty, rd, lr, A0); return true
+ if _can_t0_32(g, rhs, g.sm.einfo[rhs].ty, 2):
+  rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); _emit_t0_32(g, rhs, T0); emit_int32_rr(g, op, cty, rd, A0, T0); return true
+ if ((op in BO_ADD,BO_MUL,BO_AND,BO_OR,BO_XOR) || is_cmp(op)) && _can_t0_32(g, lhs, g.sm.einfo[lhs].ty, 2) && _is_tf32(g.sm, lhs) && is_cf32(g.sm, rhs) && !has_blk_expr(g.sm, rhs) && drop_plan.expr_acts(g.sm, rhs).1 == 0 && !drop_plan.has_temp(g.sm, rhs):
+  rv32_expr.emit_coerce(g, rhs, cty, 0); _emit_t0_32(g, lhs, T0)
+  emit_int32_rr(g, if is_cmp(op): _swap_cmp(op) else: op, cty, rd, A0, T0); return true
  false
 
 _emit_br32_pair(g *RGen, op uint, sg, on_true bool, lr, rr uint) uint uses alloc:
@@ -143,9 +214,11 @@ emit_br_list32(g *RGen, cond uint, on_true bool, brs *Vec<uint>) uses alloc mem:
       le = sm.ctx.exprs[ex.b]
       if le.kind == EK_BINARY && le.a == BO_AND:
        mc = bk_util.const_u64(sm, le.c)
-       if mc.ok && fits12(((mc.v & 0xffffffff) as word as i32) as int):
-        xr = _lhs_reg32(g, le.b); g.a.andi(T0, xr, ((mc.v & 0xffffffff) as word as i32) as int)
-        brs.push(g.a.b_fwd(if (ex.a == BO_NE) == on_true: BR_NE else: BR_EQ, T0, ZERO)); return
+       if mc.ok:
+        mask = mc.v as i32
+        if fits12(mask):
+         xr = _lhs_reg32(g, le.b); g.a.andi(T0, xr, mask)
+         brs.push(g.a.b_fwd(if (ex.a == BO_NE) == on_true: BR_NE else: BR_EQ, T0, ZERO)); return
      lr = _lhs_reg32(g, ex.b)
      if v == 0: brs.push(_emit_br32_pair(g, ex.a, sg, on_true, lr, ZERO))
      else { g.a.li(T0, v); brs.push(_emit_br32_pair(g, ex.a, sg, on_true, lr, T0)) }

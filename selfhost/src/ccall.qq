@@ -2,6 +2,7 @@
 
 import ast.*; import cexpr.*; import tys.*
 inst_fn_c(fc *chk.FnCtx, tmi uint, nm str, targs Vec<uint>, fi, ln, col uint) uint uses alloc mem io:
+ mono.check_priv(fc.sm,fc.module,tmi,nm,fi,ln,col,fc.report)
  os = fc.sm.ctx.silent; if fc.in_fp { fc.sm.ctx.silent = fc.old_sil }
  r = mono.inst_fn(fc.sm, tmi, nm, targs, fi, ln, col, fc.report); fc.sm.ctx.silent = os; r
 
@@ -116,7 +117,6 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
  elif ce.kind == EK_FIELD:
   tmi = as_mod_prefix(fc, ce.a); kb byte[128]
   if tmi != NO && fc.sm.gfn_map.has(pool.key_mi_buf(kb, tmi, ce.s, &fc.sm.ctx.sp)):
-   mono.check_priv(fc.sm, fc.module, tmi, ce.s, ex.file, ex.line, ex.col, fc.report)
    fid = inst_fn_c(fc, tmi, ce.s, targs, ex.file, ex.line, ex.col)
    if fid == NO: return check_args_err(fc, ex)
    fc.sm.einfo[ex.a].rk = RK_FN
@@ -133,7 +133,7 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
    if rid!=NO:
     mfid=lookup_method_c(fc,rid,ce.s,targs,ex.file,ex.line,ex.col)
     if mfid!=NO:
-     mono.check_priv(fc.sm,fc.module,fc.sm.fns[mfid].module,ce.s,ce.file,ce.line,ce.col,fc.report)
+     check_method(fc,mfid,ce.s,ce)
      safety_chk.check_std_field_write(fc,ce.a)
      fc.sm.einfo[ex.a].rk=RK_METHOD; fc.sm.einfo[ex.a].r1=mfid; fc.sm.einfo[ex.a].r2=0
      return finish_fn_call(fc,id,ex,mfid)
@@ -237,7 +237,18 @@ finish_enum_call(fc *chk.FnCtx, id uint, ex Expr, eid uint, vi uint) uint uses a
  _check_args(fc, id, ex, v.f_s, v.f_n, v.name)
  fc.sm.mk_enum(eid)
 
+check_method(fc *chk.FnCtx,fid uint,name str,at Expr) uses alloc mem io:
+ if fc.report && imports.hidden_fn(fc.sm,fc.module,fid,name):
+  sm=fc.sm
+  err_code(sm.ctx,"E113",at.file,at.line,at.col,pool.join3(&sm.ctx.sp,"'",name,"' is private"))
+
 check_iface_box(fc *chk.FnCtx, eid uint, fr uint, to uint, fi uint, ln uint, col uint) uint uses alloc mem io:
+ if fc.report && fr==T_U64 && to!=fr && to!=NO && eid!=NO:
+  if fc.sm.unwrap_opts(to)==T_I64 && numeric.fits_index(fc,eid): return T_I64
+ check_resolved_expr(fc,eid,fr,to,fi,ln,col)
+
+// Delayed checks on block tails must not resolve names in a different scope.
+check_resolved_expr(fc *chk.FnCtx, eid,fr,to,fi,ln,col uint) uint uses alloc mem io:
  if fr == T_ERR || to == T_ERR || to == NO: return fr
  sm = fc.sm
  tin = sm.unwrap_opts(to)
@@ -261,7 +272,18 @@ check_iface_box(fc *chk.FnCtx, eid uint, fr uint, to uint, fi uint, ln uint, col
   lambda.ensure_iface_methods(sm, sm.tys[ft.a].a, iid, fi, ln, col)
   if fc.report:
    if fc.in_fp: fc.need_rep = true
-   else { ii = _satisfies_iface(sm, sm.tys[ft.a].a, iid, fi, ln, col); if ii != NO { sm.einfo[eid].iface_impl = ii } }
+   else:
+    ii=_satisfies_iface(sm,sm.tys[ft.a].a,iid,fi,ln,col)
+    if ii!=NO:
+     // A shared vtable may have been built in a different package.
+     impl=sm.iimpls[ii]
+     for j..impl.fids_n:
+      fid=sm.tids[impl.fids_s+j]
+      name=sm.fns[fid].name
+      if imports.hidden_fn(fc.sm,fc.module,fid,name):
+       _=_iface_error(sm.ctx,fi,ln,col,name,"is private","E113")
+       return tin
+     sm.einfo[eid].iface_impl=ii
   return tin
  if fc.report && ft.kind == K_STRUCT:
   err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot coerce '", sm.structs.ptr[ft.a].name, "' to interface (pass pointer)") })
@@ -293,11 +315,35 @@ _satisfies_iface(sm *Sema, sid uint, iid uint, fi uint, ln uint, col uint) uint:
    if sm.fparams[fn_.par_s + pi].ty != sm.fparams[im.par_s + pi].ty:
     return _iface_error(sm.ctx, fi, ln, col, im.name, "param type mismatch")
   if fn_.ret != im.ret: return _iface_error(sm.ctx, fi, ln, col, im.name, "return type mismatch")
-  feff = safety_util.fn_eff(fn_)
-  if ((feff & EFF_ENF) & (~im.eff)) != 0:
-   return _iface_error(sm.ctx, fi, ln, col, im.name, "performs undeclared effect", "E105")
   fids.push(fid)
  sm.intern_iface_impl(iid, sid, &fids)
+
+// Locate the first box only on error. Inaccessible methods can have no valid box.
+_iface_site(sm *Sema, ii, fid uint) (uint,uint,uint):
+ fi=NO; ln=NO; col=NO
+ for id..sm.einfo.len:
+  if sm.einfo[id].iface_impl!=ii: continue
+  e=&sm.ctx.exprs[id]
+  if e.file<fi || (e.file==fi && (e.line<ln || (e.line==ln && e.col<col))):
+   fi=e.file; ln=e.line; col=e.col
+ if fi!=NO: return (fi,ln,col)
+ f=&sm.fns[fid]
+ (f.file,f.line,f.col)
+
+// Check each implementation once, after cleanup and closure effects settle.
+report_iface_effects(sm *Sema) uses alloc mem io:
+ for ii..sm.iimpls.len:
+  imp=sm.iimpls[ii]; inf=sm.ifaces[imp.iid]
+  for j..inf.im_n:
+   im=sm.imethods[inf.im_s+j]; fid=sm.tids[imp.fids_s+j]
+   extra=safety_util.fn_eff(sm.fns[fid]) & EFF_ENF & ~im.eff
+   if extra==0: continue
+   fi,ln,col=_iface_site(sm,ii,fid)
+   eff=safety_util.fmt_eff(&sm.ctx.sp,extra)
+   receiver=sm.mk_struct(imp.sid)
+   msg=f"method '{sm.fmt_ty(receiver)}.{im.name}' performs effect(s) '{eff}' not declared on '{inf.name}'"
+   err_code(sm.ctx,"E116",fi,ln,col,sm.ctx.sp.take(&msg))
+   break
 
 _finish_iface_call(fc *chk.FnCtx, id uint, ex Expr, iid uint, mi uint) uint:
  im = fc.sm.imethods[fc.sm.ifaces[iid].im_s + mi]

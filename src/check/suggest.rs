@@ -31,24 +31,28 @@ impl<'a> Choice<'a> {
 
     fn report(self, c: &mut Checker<'_>, code: &'static str, span: Span, msg: String) {
         let end = span.end as usize;
-        if !self.ambiguous && let Some(hit) = self.hit
-            && let Some(start) = end.checked_sub(self.want.len())
-            && c.sm.files.get(span.file.0 as usize).and_then(|f| f.src.get(start..end)) == Some(self.want)
-        {
-            c.diags.suggest(code, Span::new(span.file, start, end), msg, hit);
-        } else { c.diags.error(code, span, msg); }
+        let Some(start) = end.checked_sub(self.want.len()).filter(|&start| {
+            c.sm.files.get(span.file.0 as usize).and_then(|f| f.src.get(start..end)) == Some(self.want)
+        }) else { return c.diags.error(code, span, msg) };
+        let name = Span::new(span.file, start, end);
+        if !self.ambiguous && let Some(hit) = self.hit {
+            c.diags.suggest(code, name, msg, hit);
+        } else { c.diags.error(code, name, msg); }
     }
 
     fn fields(&mut self, c: &Checker<'_>, ctx: &FnCtx, sid: StructId, call: bool) {
         let info = &c.types.structs[sid.0 as usize];
         let visible = |n: &str| info.module == ctx.module || !n.starts_with('_');
         if call {
-            for n in c.method_map[sid.0 as usize].keys() {
-                if visible(n) { self.add(n); }
+            for (n, fid) in &c.method_map[sid.0 as usize] {
+                if !c.method_hidden(ctx.module, *fid, n) { self.add(n); }
             }
             let name = info.generic_origin.as_ref().map_or(&info.name, |(_, n, _)| n);
-            for (mi, recv, n) in c.generic_methods.keys() {
-                if *mi == info.module && recv == name && visible(n) { self.add(n); }
+            for ((mi, recv, n), f) in &c.generic_methods {
+                if *mi != info.module || recv != name || !visible(n) { continue; }
+                if *mi != ctx.module && c.modules[*mi].outside(&c.modules[ctx.module])
+                    && (f.is_pkg || c.modules[*mi].pkg_item(recv)) { continue; }
+                self.add(n);
             }
         } else {
             for f in &info.fields { if visible(&f.name) { self.add(&f.name); } }
@@ -92,7 +96,7 @@ impl Checker<'_> {
             if let Some(s) = ctx.recv { choice.fields(self, ctx, s, call); }
             if !call { for (_, s) in &ctx.withs { choice.fields(self, ctx, *s, false); } }
         }
-        let mut add = |n: &String| if ctx.module == mi || !n.starts_with('_') { choice.add(n); };
+        let mut add = |n: &String| if !self.hidden(ctx.module, mi, n) { choice.add(n); };
         self.fn_map[mi].keys().for_each(&mut add);
         if call {
             self.generic_fns[mi].keys().for_each(&mut add);
@@ -133,8 +137,8 @@ impl Checker<'_> {
         } else if !call && (self.types.is_slice_like(ty) || matches!(self.types.get(ty), Ty::Array { .. })) {
             choice.add("len"); choice.add("ptr");
         } else if call && let Some((eid, _)) = self.types.enum_id_of(ty) {
-            for (id, n) in self.enum_method_map.keys() {
-                if *id == eid && (!n.starts_with('_') || self.types.enums[id.0 as usize].module == ctx.module) { choice.add(n); }
+            for ((id, n), fid) in &self.enum_method_map {
+                if *id == eid && !self.method_hidden(ctx.module, *fid, n) { choice.add(n); }
             }
         }
         let kind = if call { "method" } else { "field or method" };
@@ -160,7 +164,7 @@ impl Checker<'_> {
         let idx = self.types.enums[eid.0 as usize].variant_index(name);
         if ctx.report && idx.is_none() {
             let e = &self.types.enums[eid.0 as usize];
-            if e.module == ctx.module || !e.name.starts_with('_') { self.suggest_variant(span, name, Some(eid)); }
+            if !self.hidden(ctx.module, e.module, &e.name) { self.suggest_variant(span, name, Some(eid)); }
         }
         idx.map(|i| (eid, i))
     }

@@ -1,7 +1,7 @@
 use super::collect::*;
 use super::fx::*;
 use super::safety_state::SCtx;
-use super::safety_util::{ModMeta, is_send_ty, std_short_name};
+use super::safety_util::{ModMeta, std_short_name};
 use super::*;
 
 #[inline]
@@ -179,25 +179,6 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn check_par_call_send(&mut self, func: FnId, span: Span, sc: &mut SCtx) {
-        if sc.in_trust || sc.fn_has_mem || sc.skip_send { return; }
-        let sig = &self.fns[func.0 as usize];
-        let mm = self.mod_meta();
-        if !is_par_mod(mm, sig.module) { return; }
-        let base_nm = sig.name.split('$').next().unwrap_or(&sig.name);
-        let check = matches!(base_nm, "go" | "go_void" | "pool_submit" | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot");
-        if !check { return; }
-        let Some(subst) = self.fn_type_subst.get(&func) else { return };
-        let mut tys: Vec<(&str, TyId)> = subst.iter().map(|(k, &v)| (k.as_str(), v)).collect();
-        tys.sort_by_key(|(k, _)| *k);
-        let bad: Vec<TyId> = tys.into_iter().map(|(_, t)| t).filter(|&t| !is_send_ty(&self.types, mm, t, &mut Vec::new())).collect();
-        if let Some(bt) = bad.first().copied() && sc.seen_e134.insert((span.file.0, span.start)) {
-            let lbl = base_nm.to_string();
-            let dt = self.types.display(bt);
-            self.diags.error("E134", span, format!("'par.{lbl}' requires a Send type argument, got '{dt}'"));
-        }
-    }
-
     pub(super) fn intern_tuple(&mut self, elems: &[TyId], span: Span) -> TyId {
         let sid = if let Some(&id) = self.tuple_map.get(elems) {
             id
@@ -264,13 +245,13 @@ impl Checker<'_> {
             let binding = ctx.local(nm).or_else(|| ctx.captures.iter().find(|b| b.2 == BindingKind::Receiver && b.0.as_ref() == nm));
             if let Some(&(_, prev, kind)) = binding {
                 if ctx.report { self.fn_values.retire(kind); }
-                if ctx.report && matches!(kind, BindingKind::Loop | BindingKind::Receiver) && ft != self.types.error && elems.len() == names.len() {
+                if ctx.report && kind.immutable() && ft != self.types.error && elems.len() == names.len() {
                     self.diags.error("E116", span, format!("cannot assign to immutable binding '{nm}'"));
                 }
                 if kind == BindingKind::Receiver { continue; }
                 if ctx.report && prev != self.types.error && ft != self.types.error && !self.types.can_widen(ft, prev) {
                     self.diags.error("E116", span, format!("type mismatch unpacking '{nm}': expected '{}', got '{}'", self.types.display(prev), self.types.display(ft)));
-                } else if ctx.report && kind != BindingKind::Loop && elems.len() == names.len()
+                } else if ctx.report && !kind.immutable() && elems.len() == names.len()
                     && matches!(self.types.get(ft), Ty::Array { .. }) && self.types.is_slice_like(self.types.unwrap_opts(prev))
                 {
                     self.diags.error("E116", span, format!("cannot unpack an array into view '{nm}' (bind the array first)"));
@@ -352,7 +333,7 @@ impl Checker<'_> {
                 else if let Some(owners) = &shared { owners.clone() }
                 else { self.expr_owners(arena, src, sum, sc, st) };
             st.bind(vid, esc && f_esc, pa && f_esc, owners);
-            if f_esc { self.bind_globals(arena, vid, src, sc, st); }
+            if f_esc { self.bind_globals(arena, vid, src, sum, sc, st); }
         }
         // A later binding can itself borrow the old destination.
         for (vid, ft) in replaced {
@@ -441,8 +422,7 @@ impl Checker<'_> {
             let Some(inferred) = inferred else { return Some(self.types.void); };
             match self.lookup_enum_method(eid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| { self.check_args_untyped(ctx, call); self.types.error }) }
         };
-        let emod = self.types.enums[eid.0 as usize].module;
-        self.check_privacy(ctx.module, emod, name, call.span, ctx.report);
+        self.check_method_privacy(ctx.module, fid, name, call.span, ctx.report);
         if ctx.report {
             let res = recv.map_or(ExprRes::Fn(fid), |r| ExprRes::MethodCall { recv: r, func: fid });
             self.expr_res.insert(call.callee, res.clone());

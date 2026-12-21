@@ -104,10 +104,10 @@ main() uint uses mmio:
     let (_, _, prog) = compile_src(src).expect("compile asm_u32");
     let entry = prog.main_fn.expect("main");
 
-    // interp traps 0x1f; c11 emits #error (aarch64/wasm32 are delegated to bin/qq).
+    // Interpreted execution traps and C11 emits #error. Direct targets use bin/qq.
     assert_eq!(interp::run(&prog, entry).trapped, Some(0x1f));
     let c_src = c11::emit_c(&prog, Some(entry), true);
-    assert!(c_src.contains("#error \"asm_u32 is only supported on aarch64\""), "c11 missing #error");
+    assert!(c_src.contains("#error \"asm_u32 is unavailable in C11 output\""), "c11 missing #error");
 
     let j_nc = check_src_json("f(x word) uses mmio: asm_u32(x)\n", CheckOpts::default());
     assert!(j_nc.contains("\"code\":\"E124\""), "non-const: {j_nc}");

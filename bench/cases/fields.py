@@ -1,5 +1,13 @@
 from . import Case, ALL_RT_INTERP_PROFILES
 
+_BUFFER_PAIR = """import std/str
+struct S: a,b str.Buf
+S.close() uses alloc { a.close(); b.close() }
+"""
+_ROWS = """import std/vec
+struct Row: n uint
+struct Pair: a,b vec.Vec<Row>"""
+
 deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
 deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
@@ -26,9 +34,7 @@ main() uses alloc panic:
     ),
     *[
         Case("param_row_" + name, "temporal", "check", expected,
-             """import std/vec
-struct Row: n uint
-struct Pair: a,b vec.Vec<Row>, link *Pair, seen uint
+             _ROWS + """, link *Pair, seen uint
 inspect(p,other *Pair, cond bool, cb fn(*Pair)) uint uses alloc panic:
  r=&p.a[0]
  """ + body + "\n r.n\n", selfhost_strict=True)
@@ -48,13 +54,16 @@ inspect(p,other *Pair, cond bool, cb fn(*Pair)) uint uses alloc panic:
         )
     ],
     *[
-        Case("param_row_defer_" + field, "temporal", "check", expected,
-             """import std/vec
-struct Row: n uint
-struct Pair: a,b vec.Vec<Row>
-inspect(p *Pair) *Row uses panic:
- defer p.""" + field + "[0]=Row{1}\n &p.a[0]\n", selfhost_strict=True)
+        Case("param_row_" + name + "_" + field, "temporal", "check", expected,
+             _ROWS + "\n" + body + "\n", selfhost_strict=True)
         for field, expected in (("a", "err:E130"), ("b", "pass"))
+        for name, body in (
+            ("defer", "inspect(p *Pair) *Row uses panic:\n defer p." + field + "[0]=Row{1}\n &p.a[0]"),
+            ("store", "Pair.save() uses panic { r=&a[0]; self." + field + "[0]=Row{r.n}; r.n++ }"),
+            # One parameter and 63 locals put self at local ID 64. Both arms borrow the same field.
+            ("self_defer", "Pair.pick(x bool) *Row uses panic:\n" + "".join(f" v{i}={i}\n" for i in range(63))
+             + " defer " + field + "[0]=Row{1}\n if x: &a[0] else: &self.a[1]"),
+        )
     ],
     Case(
         "field_subslice", "temporal", "run", "pass",
@@ -125,16 +134,23 @@ struct Holder: p *Scan
         "param_field_buffer", "temporal", "run", "pass",
         """import std/str
 import std/vec
-struct Scan: source str.Buf, errors vec.Vec<uint>
+struct Scan: source,log str.Buf, errors vec.Vec<uint>
+emit(b *str.Buf,s str,suffix str="!") uses alloc { b.push(s); b.push(suffix) }
+Scan.report() uses alloc:
+ v=source.as_str()
+ log.push(v)
+ emit(&log,v)
+ emit(&log,v,".")
 inspect(s *Scan) uses alloc:
  v=s.source.as_str()
  s.errors.push(1)
  s.errors.push(2)
  assert(v=="abc")
 main() uses alloc:
- use s=Scan{str.repeat("abc",1) vec.new<uint>()}
+ s=Scan{str.repeat("abc",1) str.buf_new() vec.new<uint>()}
  inspect(&s)
- assert(s.errors.len==2)
+ s.report()
+ assert(s.errors.len==2 && s.log.as_str()=="abcabc!abc.")
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     *[
@@ -153,10 +169,7 @@ inspect(s *S, flag bool) uses alloc:
     ],
     Case(
         "w92_borrow_sibling_after_join", "temporal", "run", "pass",
-        """import std/str
-struct S: a,b str.Buf
-S.close() uses alloc { a.close(); b.close() }
-f(flag bool) uses alloc:
+        _BUFFER_PAIR + """f(flag bool) uses alloc:
  use x=S{str.repeat("x",1) str.buf_new()}
  use y=S{str.buf_new() str.repeat("y",1)}
  s=x.a.as_str()
@@ -170,10 +183,7 @@ main() uses alloc { f(false); f(true) }
     ),
     Case(
         "w93_borrow_mixed_fields", "temporal", "check", "err:E130",
-        """import std/str
-struct S: a,b str.Buf
-S.close() uses alloc { a.close(); b.close() }
-f(flag bool) uint uses alloc:
+        _BUFFER_PAIR + """f(flag bool) uint uses alloc:
  use x=S{str.buf_new() str.buf_new()}
  s=x.a.as_str()
  if flag: s=x.b.as_str()
@@ -197,10 +207,7 @@ f() uses alloc:
     ),
     Case(
         "w95_owner_move_view", "temporal", "check", "err:E130",
-        """import std/str
-struct S: a,b str.Buf
-S.close() uses alloc { a.close(); b.close() }
-drop(x S) uses alloc: x.close()
+        _BUFFER_PAIR + """drop(x S) uses alloc: x.close()
 local() byte uses alloc:
  x=S{str.repeat("a",1) str.buf_new()}
  v=x.a.as_str()
@@ -240,10 +247,7 @@ branch_alias(flag bool) byte uses alloc:
     ),
     Case(
         "w98_owner_move_live_view", "temporal", "check", "pass",
-        """import std/str
-struct S: a,b str.Buf
-S.close() uses alloc { a.close(); b.close() }
-take(n uint,c byte,x S) byte uses alloc { x.close(); assert(n==1); c }
+        _BUFFER_PAIR + """take(n uint,c byte,x S) byte uses alloc { x.close(); assert(n==1); c }
 f(flag bool) byte uses alloc:
  x=S{str.repeat("a",1) str.buf_new()}
  v=x.a.as_str()

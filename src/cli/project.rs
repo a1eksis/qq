@@ -13,6 +13,10 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn discover(start: &Path) -> Result<Option<Self>, String> {
+        Self::nearest(start, None)
+    }
+
+    pub(super) fn nearest(start: &Path, stop: Option<&Path>) -> Result<Option<Self>, String> {
         let mut dir = if start.is_file() {
             let Some(p) = start.parent() else { return Ok(None); };
             p.to_path_buf()
@@ -21,6 +25,7 @@ impl Manifest {
         };
         loop {
             let root = if dir.as_os_str().is_empty() { Path::new(".") } else { &dir };
+            if Some(root) == stop { return Ok(None); }
             let cand = root.join("qq.toml");
             if let Ok(meta) = fs::symlink_metadata(&cand) {
                 if meta.file_type().is_symlink() {

@@ -311,7 +311,7 @@ impl Checker<'_> {
         let (span, as_callee) = (arena.get_expr(id).1, exp.1 & MODE_CALLEE != 0);
         if super::reflect::is_any_type_prop(name)
             && let Some(ty) = self.resolve_type_expr_node(arena, ctx, base)
-            && let Some((rty, cv)) = self.eval_type_prop(ty, name, true)
+            && let Some((rty, cv)) = self.eval_type_prop(ty, name, super::reflect::PropSite::of(arena, base, &ctx.type_subst))
         {
             if ctx.report {
                 let res = match (name, cv) {
@@ -360,8 +360,7 @@ impl Checker<'_> {
                 return ft;
             }
             if let Some(fid) = self.lookup_method(s, name, &[], span, ctx.report) {
-                let smod = self.types.structs[s.0 as usize].module;
-                self.check_privacy(ctx.module, smod, name, span, ctx.report);
+                self.check_method_privacy(ctx.module, fid, name, span, ctx.report);
                 if !as_callee {
                     if ctx.report { self.diags.error("E116", span, format!("method '{name}' must be called")); }
                     return self.types.error;
@@ -470,7 +469,7 @@ impl Checker<'_> {
 
     #[inline] pub(super) fn check_std_ptr_field(&self, ctx: &mut FnCtx, sid: StructId, fty: TyId) {
         let si = &self.types.structs[sid.0 as usize];
-        if !si.name.starts_with("__tup$") && si.module != ctx.module && self.mod_is_std[si.module] && matches!(self.types.get(fty), Ty::Ptr { .. }) {
+        if !si.name.starts_with("__tup$") && si.module != ctx.module && self.modules[si.module].is_std && matches!(self.types.get(fty), Ty::Ptr { .. }) {
             ctx.used_effects = ctx.used_effects.union(Effects::MEM);
         }
     }

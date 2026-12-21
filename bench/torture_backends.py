@@ -187,6 +187,11 @@ chain_opt_big(ok bool) ?S64:
  for i..8: s.v[i] = x.v[i] + x.v[i + 8]
  s
 
+// A by-value array loop copies p.v while both scalar arguments are live.
+weighted(p const *S64, scale,total uint) uint:
+ for x in p.v: total+=x*scale
+ total
+
 // sret aliasing: x = upd_ptr64(&x) and x = upd_val64(x)
 upd_ptr64(p const *S64) S64:
  S64{v=[p.v[7]+1, p.v[6]+2, p.v[5]+3, p.v[4]+4, p.v[3]+5, p.v[2]+6, p.v[1]+7, p.v[0]+8]}
@@ -279,6 +284,7 @@ main() uses alloc io:
 
  // sret aliasing
  sb = S64{v=[10, 20, 30, 40, 50, 60, 70, 80]}
+ assert(weighted(&sb,2,3)==723)
  sb = upd_ptr64(&sb)
  sb = upd_val64(sb)
  puts("sret_alias:")
@@ -827,6 +833,7 @@ struct Big40: v uint[5]
 id_i(x int) int: x
 id_u(x uint) uint: x
 id_i32(x i32) i32: x
+compound(x uint, y word) word { n=x; n>>=32; (n as word)+y }
 
 mk_big(k uint) Big40:
  Big40{v=[k, k * 3 + 1, k * 7 + 2, k * 11 + 3, k * 13 + 5]}
@@ -837,6 +844,7 @@ take_big(a Big40, b Big40, x uint, y int) uint:
  acc
 
 main() word uses mem:
+ if compound(0x1_0000_0000, 7) != 8: return 0
  h uint = 0x123456789abcdef0
  imin = id_i(-9223372036854775807 - 1)
  umax = id_u(0xffffffffffffffff)

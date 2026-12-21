@@ -102,11 +102,7 @@ push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses a
   if cur_n == bef && bs.len == 0:
    ow = safety_borrow.scratch_owners(sc, r, st)
    for i..ow.b.len: bs.push(ow.b[i])
-  // Mutating an owned vector of immutable views reads at most their backing data.
-  sm=sc.sm; ty=sm.einfo[r].ty
-  shared=false
-  if rm && bs.len>0 && safety_util.is_local_expr(sm,r) && ty!=NO && sm.tys[ty].kind==K_STRUCT:
-   elem=sm.vec_buf_elem(ty); shared=safety_pointer.shared_views(sc,elem)
+  shared=rm && bs.len>0 && safety_split.shared_backing(sc,r)
   for i..bs.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=bs[i] pid=0 is_mut=rm && !shared})
   bs.close()
  elif cur_n == bef:
@@ -149,10 +145,6 @@ call_arg_is_mut(sm *Sema, callee uint, pi uint) bool uses alloc:
  ty = param_type(sm, callee, pi)
  ty != NO && safety_util.contains_mut_ptr0(sm, ty)
 
-_push_agg_elem(sc *SCtx, grp, e uint, eff_mut bool, st *State, to_mut bool) uses alloc:
- em = eff_mut || safety_util.contains_mut_ptr0(sc.sm, sc.sm.einfo[e].ty)
- push_arg_borrows(sc, grp, e, em, st, to_mut)
-
 store_base(ctx *Ctx,id uint) uint:
  while ctx.exprs[id].kind==EK_SLICE: id=ctx.exprs[id].a
  id
@@ -179,7 +171,7 @@ push_call_borrows(sc *SCtx,grp,arg,callee,pi uint,exclusive bool,st *State,to_mu
  if at!=NO && sm.tys[at].kind==K_ARRAY && safety.array_view(sm,at,param_type(sm,callee,pi)):
   push_keys(sc,grp,arg,exclusive,st,to_mut)
 
-push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) uses alloc:
+push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, transfer bool=false) uses alloc:
  sm = sc.sm; ctx = sm.ctx; ei = &sm.einfo[arg]; ex = &ctx.exprs[arg]; k = ex.kind; ty = ei.ty; rk = ei.rk; r1 = ei.r1
  em = is_mut || ei.iface_impl != NO || _is_iface_or_clos(sm, ty)
  if k==EK_ADDROF:
@@ -189,7 +181,7 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) u
    if b.ty!=NO && (sm.tys[b.ty].kind in K_SLICE,K_BYTES):
     via=if b.rk==RK_LOCAL: SLICE_PARAM|b.r1 else: 0
     ow=safety_borrow.scratch_owners(sc,base,st)
-    for o in ow.b: _push_pb(sc,to_mut,PlaceBorrow{grp o via em})
+    for o in ow.b: _push_pb(sc,to_mut,PlaceBorrow{grp o via em false})
   return
  if k==EK_SLICE:
   base=ex.a; bt=sm.einfo[base].ty
@@ -202,15 +194,18 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) u
    bt = sm.einfo[ea].ty
    if sm.tys[bt].kind == K_ARRAY || sm.vec_buf_elem(bt) != NO { push_keys(sc, grp, ea, em, st, to_mut); return }
  if k == EK_CAST { eb = ex.b; push_arg_borrows(sc, grp, eb, em, st, to_mut); return }
- if k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { _push_agg_elem(sc, grp, ctx.lfields[eb + i].val, em, st, to_mut) }; return }
- if k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { _push_agg_elem(sc, grp, ctx.ids[ea + i], em, st, to_mut) }; return }
+ if k == EK_STRUCT:
+  eb=ex.b; ec=ex.c
+  for i..ec: safety_projection.push_elem(sc,grp,ctx.lfields[eb+i].val,em,st,to_mut,safety_projection.literal_type(sm,arg,i))
+  return
+ if k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { safety_projection.push_elem(sc, grp, ctx.ids[ea + i], em, st, to_mut) }; return }
  if k == EK_CALL && sm.einfo[ex.a].rk == RK_ENUM_VAL:
   ed = ex.d; iv = ex.ival
-  for i..iv: _push_agg_elem(sc, grp, ctx.cargs[ed + i].val, em, st, to_mut)
+  for i..iv: safety_projection.push_elem(sc, grp, ctx.cargs[ed + i].val, em, st, to_mut)
   return
- if !(ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0): return
+ if !transfer && !(ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0): return
  if k == EK_IDENT && rk == RK_LOCAL:
-  v = r1; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=v pid=0 is_mut=em})
+  v = r1; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=v pid=0 is_mut=em transfer=transfer})
   if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
    for i..st.borrows.len { if st.borrows[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=st.borrows[i].own pid=0 is_mut=em}) } }
    for i..st.glob_alias.len { if st.glob_alias[i].src == v { gi = st.glob_alias[i].own; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=em}) } }
@@ -300,6 +295,8 @@ report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot 
    for j in (i + 1)..gn:
     b = sc.al_grps[j]
     if a.grp != b.grp && (a.is_mut || b.is_mut) && a.rk == b.rk && _ap_overlap(sc, a.pid, b.pid):
+     // Two transfers report E123. A transfer and a borrow still conflict here.
+     if a.transfer && b.transfer: continue
      if !safety_split.sibling_args(sc,st,id,a.grp,b.grp,&chain) { hit=a.rk; break }
    if hit != NO: break
   if hit == NO && an > am:
@@ -340,9 +337,7 @@ check_sibling_list_aliasing(sc *SCtx, id uint, is_st bool, st *State) uses alloc
   e = if is_st: ctx.lfields[eb + i].val else: ctx.ids[ea + i]
   ek = ctx.exprs[e].kind
   if ek <= EK_NONE: continue
-  et = sm.einfo[e].ty
-  em = et < sm.ty_flags.len && (sm.ty_flags[et] & 2) != 0
-  push_arg_borrows(sc, i, e, em, st, false)
+  safety_projection.push_elem(sc,i,e,false,st,false,if is_st: safety_projection.literal_type(sm,id,i) else: NO)
   if ek != EK_IDENT: safety_mut.expr(sc, i, e, st)
   _push_arena_own(sc, i, e, st)
  report_aliasing(sc, st, id, gm, mm, rm, am, 0, &slots, true, fi, ln, col)
@@ -410,8 +405,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   dynamic = rk == RK_IFACE_CALL
   mutable = dynamic || sc.sum.mut_self[r1] != 0
   if dynamic || r2 == 0:
-   rv = ctx.exprs[ea].a
-   begin=sc.al_grps.len
+   rv=ctx.exprs[ea].a; begin=sc.al_grps.len
    push_recv_borrows(sc, g, rv, mutable, st, false)
    if mutable && !dynamic: safety_pointer.read_payloads(sc,st,rv,begin)
    if ctx.exprs[rv].kind != EK_IDENT: safety_mut.expr(sc, g, rv, st)
@@ -423,10 +417,13 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
   if ak <= EK_NONE || _arg_is_empty(sm, av) { g++; continue }
   pi = safety_util.arg_to_param(sm, id, ai)
-  exclusive=call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av)
-  begin=sc.al_grps.len
-  push_call_borrows(sc,g,av,ea,pi,exclusive,st,false)
-  if exclusive && known: safety_pointer.read_payloads(sc,st,av,begin)
+  dst=if safety_projection.named_array(sm,av): param_type(sm,ea,pi) else: NO
+  if dst!=NO: safety_projection.push_elem(sc,g,av,false,st,false,dst)
+  else:
+   exclusive=call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av)
+   begin=sc.al_grps.len
+   push_call_borrows(sc,g,av,ea,pi,exclusive,st,false)
+   if exclusive && known: safety_pointer.read_payloads(sc,st,av,begin)
   if ak != EK_IDENT: safety_mut.expr(sc, g, av, st)
   _push_arena_own(sc, g, av, st)
   g++

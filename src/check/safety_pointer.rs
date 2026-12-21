@@ -162,9 +162,11 @@ impl Checker<'_> {
         let ty = self.expr_ty[id.0 as usize];
         if ty == NO_TY { return false; }
         let address = off >= ADDRESS;
+        let mut view_leaf = false;
         let is_ptr = match *self.types.get(ty) {
             Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Struct(_)) => {
-                if !address && !sum.is_owning_ty(&self.types, inner) { return true; }
+                view_leaf = !address && !sum.is_owning_ty(&self.types, inner);
+                if view_leaf && !self.view_record_ptr(sum, id) { return true; }
                 true
             }
             Ty::Iface(_) => true,
@@ -216,9 +218,10 @@ impl Checker<'_> {
                     for &(src, k, own, ref via) in &st.pointers {
                         if src == v && k >= ADDRESS { out.push((own, off, via.clone())); }
                     }
+                    // Keep the parameter address. A view's payload owners are not destinations.
                     if start == out.len() {
                         if sc.params.contains_key(&v) { out.push((v, off, None)); }
-                        if let Some(owners) = st.borrows.get(&v) { out.extend(owners.iter().map(|&o| (o, off, None))); }
+                        if !view_leaf && let Some(bs) = st.borrows.get(&v) { out.extend(bs.iter().map(|&o| (o, off, None))); }
                     }
                 } else {
                     for &(src, k, own, ref via) in &st.pointers {
@@ -315,7 +318,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn bind_checked_value(&self, arena: &Arena, vid: VarId, value: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
-        self.bind_globals(arena, vid, value, sc, st);
+        self.bind_globals(arena, vid, value, sum, sc, st);
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&value) && sc.lookup(n) == Some(vid) { return; }
         let ty = self.expr_ty[value.0 as usize];
         if ty == NO_TY { return; }

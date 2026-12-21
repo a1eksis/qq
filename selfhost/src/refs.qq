@@ -141,13 +141,14 @@ _rw_e(w *RW, id, d uint, types uint=NO) uses alloc:
    if w.mode==1 || w.q_qual.len>0: w.scope.typed(lp.name,lp.ty)
   _rw_ss(w,ex.c,ex.d,d+1); w.scope.restore(mark); w.scope.frame=saved; w.scope.receiver=outer
 
-_setup_imps(w *RW, m Mod, wsp *Pool) uses alloc:
- if w.mode==1 || w.q_qual.len>0: w.scope.prepare(m,w.q_name,wsp)
+_setup_imps(w *RW, mi uint, wsp *Pool) uses alloc:
+ if w.mode==1 || w.q_qual.len>0: w.scope.prepare(mi,w.q_name,wsp)
+ m=w.ctx.mods[mi]
  w.aliases.clear(); w.avals.clear(); w.bare_mod_ok = w.q_qual.len > 0 && !w.q_is_type && m.name == w.q_qual
  for ii..m.imp_n:
   imp = w.ctx.imports[m.imp_s + ii]; st = import_name(w.ctx,imp); al=import_alias(imp)
   if al!=st { w.avals.push(st); w.aliases.set(al, w.avals.len) }
-  if !w.q_is_type && st==w.q_qual && sym.exposes(w.ctx,imp,w.q_name): w.bare_mod_ok=true
+  if !w.q_is_type && st==w.q_qual && sym.visible_import(w.ctx,mi,imp,w.q_name): w.bare_mod_ok=true
   if w.mode == 0 && imp.kind == IK_LIST:
    for ji..imp.item_n:
     it = w.ctx.imp_items[imp.item_s + ji]
@@ -210,7 +211,7 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
  for mi in visit:
   m=ctx.mods[mi]
   src=if literal && m.file<ctx.files.len: ctx.files[m.file].src else: ""
-  w.cur_mod = m.name; w.cur_fi = m.file; w.encl = "top"; _setup_imps(&w, m, wsp)
+  w.cur_mod = m.name; w.cur_fi = m.file; w.encl = "top"; _setup_imps(&w, mi, wsp)
   ty=_bare_names(&w,m,&receivers)
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]; k = dl.kind; w.cur_fi = dl.file
@@ -278,7 +279,7 @@ _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str
   mi=id.mi; gidx=id.di; dl=ctx.decls[gidx]
   if dl.kind!=DK_FN: continue
   m=ctx.mods[mi]; fd=ctx.fndecls[dl.a]
-  if w.cur_mod!=m.name { _setup_imps(&w,m,wsp); w.cur_mod=m.name }
+  if w.cur_mod!=m.name { _setup_imps(&w,mi,wsp); w.cur_mod=m.name }
   w.scope.seed(fd); w.cals.clear()
   for ri..fd.req_n: _rw_e(&w, ctx.ids[fd.req_s + ri], 0)
   for ei..fd.ens_n: _rw_e(&w, ctx.ids[fd.ens_s + ei], 0)
@@ -313,7 +314,7 @@ _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str
     if hv == NO:
      for ii..m.imp_n:
       imp = ctx.imports[m.imp_s + ii]; st = import_name(ctx,imp)
-      if sym.exposes(ctx,imp,cr.name): hv=qmap.get(join3(wsp,st,".",cr.name)) ?? NO
+      if sym.visible_import(ctx,mi,imp,cr.name): hv=qmap.get(join3(wsp,st,".",cr.name)) ?? NO
       if hv != NO: break
     if hv == NO: hv = bmap.get(cr.name) ?? NO
    if hv == NO || hv == 0: continue
@@ -338,12 +339,13 @@ load_cli(fsp *Pool, files *Vec<str>, ctx *Ctx, json,ast_only bool=false) int use
 
 /// Parse symbol queries and share project loading and diagnostics.
 cmd_refs(st, n uint, cmd str) int uses io alloc mem:
- transitive = cmd == "impact"; own = cmd == "ownership"; tests = false; bad = false
+ transitive = cmd == "impact"; own = cmd == "ownership"; tests = false; full = false; bad = false
  cnt_only = false; as_json = false; query = ""; files = vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if !own && a == "--count": cnt_only = true
   elif transitive && a == "--tests": tests = true
+  elif own && a == "--full" && !full: full = true
   elif a == "--json": as_json = true
   elif str.starts_with(a, "-"):
    if !own: return err_flag(cmd,a)
@@ -359,7 +361,7 @@ cmd_refs(st, n uint, cmd str) int uses io alloc mem:
  lrc=load_cli(&fsp,&files,&ctx,as_json)
  if lrc!=0: return lrc
  if transitive || own:
-  lrc = if own: ownership.run(&ctx,query,as_json) else: impact.run(&ctx,query,cnt_only,as_json,tests)
+  lrc = if own: ownership.run(&ctx,query,as_json,full) else: impact.run(&ctx,query,cnt_only,as_json,tests)
   if as_json && ctx.errs > 0: return check_failed(&ctx,lrc)
  else:
   sb=str.buf_new(); format_refs(&ctx,query,cnt_only,as_json,&sb)
@@ -420,32 +422,46 @@ cmd_context(st,n uint,dense bool) int uses io alloc mem:
  io.print(sb.as_str())
  0
 
+// sym emits exactly one JSON object per line, including a final newline.
+_sym_json(raw str,n uint,sb *Buf):
+ text=str.trim_right(raw)
+ if n==1 { sb.push(text); return }
+ sb.push_byte('[')
+ while str.index_of_byte(text,'\n') as i:
+  sb.push(text[..i]); sb.push_byte(',')
+  text=text[i+1..]
+ sb.push(text); sb.push_byte(']')
+
 format_context(ctx *Ctx,query str,dense,as_json bool,lim,budget uint,sb *Buf) bool uses alloc mem:
  found=vec.new<sym.DeclId>()
- body=sym.select_sym(ctx,query,dense,as_json,budget,&found)
- sout=body.as_str()
- if sout.len==0: return false
- if budget>0 && sout.len>budget-4:
+ json=str.buf_new()
+ if !sym.select_sym(ctx,query,dense,as_json,budget,&found,if as_json: &json else: sb):
+  sb.clear()
   _outline(ctx,found[0],query,budget-4,sb)
+  sb.push("...\n")
+  return true
+ if found.len==0: return false
+ body=sb.len
+ // A references header is mandatory and shorter than a callees header.
+ ref_min="// refs (0)\n".len
+ if budget>0 && body+ref_min>budget:
   sb.push("...\n")
   return true
  csp=pool_new()
  cals=vec.new<str>(); _collect_callees(&csp,ctx,&found,&cals)
- sb.reserve(if budget>0: sout.len+64 else: sout.len+cals.len*48+64)
+ if budget==0: sb.reserve(json.len+cals.len*48+64)
  cal_head=0
  if as_json:
-  sb.push("{\"sym\":"); sym.push_sym_json_val(sout, sb); sb.push(",\"callees\":[")
+  sb.push("{\"sym\":"); _sym_json(json.as_str(),found.len,sb); sb.push(",\"callees\":[")
   for ci..cals.len { if ci > 0: sb.push_byte(','); push_jstr(sb, cals[ci]) }
- else:
-  sb.push(sout)
-  if cals.len > 0:
-   sb.push(f"// callees ({cals.len})\n"); cal_head = sb.len
-   for cal in cals:
-    if budget > 0 && sb.len > budget: break
-    sb.push_line(cal)
+ elif cals.len > 0:
+  sb.push(f"// callees ({cals.len})\n"); cal_head = sb.len
+  for cal in cals:
+   if budget > 0 && sb.len > budget: break
+   sb.push_line(cal)
  hits=vec.new<RefHit>(); hsp=pool_new()
  // If even an empty references header would be cut, its contents cannot affect output.
- if budget==0 || sb.len+"// refs (0)\n".len<=budget: collect_refs(&hsp,ctx,query,&hits)
+ if budget==0 || sb.len+ref_min<=budget: collect_refs(&hsp,ctx,query,&hits)
  if as_json:
   sb.push("],\"refs\":"); _render_refs(ctx, &hits, lim, 0, true, sb); sb.push(f",\"total_refs\":{hits.len}}}\n")
  else:
@@ -455,6 +471,6 @@ format_context(ctx *Ctx,query str,dense,as_json bool,lim,budget uint,sb *Buf) bo
   if budget > 0 && sb.len > budget:
    cut = (str.last_index_of_byte(sb.as_str()[..budget-4], '\n') ?? 0) + 1
    if cut == ref_head: cut = ref_start
-   if cut == cal_head: cut = sout.len
+   if cut == cal_head: cut = body
    sb.truncate(cut); sb.push("...\n")
  true

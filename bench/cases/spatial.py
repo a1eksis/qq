@@ -362,6 +362,21 @@ main():
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
+        "wide_named_layout", "spatial", "run", "pass",
+        """struct Batch: row Samples<Header>, after uint
+struct Samples<T>:
+ head T
+ step00ms,step01ms,step02ms,step03ms,step04ms,step05ms,step06ms,step07ms uint
+ step08ms,step09ms,step10ms,step11ms,step12ms,step13ms,step14ms,step15ms uint
+struct Header: start,end uint
+main():
+ b=Batch{after=23 row=Samples<Header>{step15ms=17 head=Header{2 5} step00ms=3}}
+ x=Samples<byte>{step00ms=9 head=4 step15ms=11}
+ assert(Batch.size==152 && b.after==23 && b.row.head.end==5)
+ assert(b.row.step15ms==17 && b.row.step00ms==3 && x.step00ms==9 && x.step15ms==11)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "w116_const_array_layout", "spatial", "run", "pass",
         """struct Box: item Later
 struct Later: n uint

@@ -9,7 +9,7 @@ struct Counts:
 
 struct Checkpoint: counts Counts, strings,keys PoolMark
 struct Edges: first,n,prelude uint, end Checkpoint
-struct Plan: keep,changed bool, edges Vec<Edges>, names Vec<str>, keys Pool
+struct Plan: keep,changed,scoped bool, edges Vec<Edges>, names Vec<str>, keys Pool
 
 new(keep bool) Plan: Plan{=keep keys=pool_new()}
 Plan.close() uses alloc { edges.close(); names.close(); keys.close() }
@@ -20,7 +20,7 @@ Plan.matches(ctx const *Ctx,i uint,path,name,src str,trusted,sdk_fallback bool) 
 
 // Reparse a changed suffix for fresh node IDs. Reuse only the source-derived
 // names of byte-identical modules seen in the same order.
-struct Saved: path,name str, trusted,sdk_fallback bool, first,n,prelude uint
+struct Saved: path,name str, trusted,sdk_fallback bool, origin word, first,n,prelude uint
 struct Tail: rows Vec<Saved>, names Vec<str>, copy Pool, end uint
 
 Tail.save(plan const *Plan,ctx *Ctx,start uint) uses alloc:
@@ -30,7 +30,7 @@ Tail.save(plan const *Plan,ctx *Ctx,start uint) uses alloc:
   i=plan.edges.len-1-j; m=ctx.mods[i]; e=plan.edges[i]; f=ctx.files[i]
   at=names.len
   for k..e.n: names.push(copy.dup(plan.names[e.first+k]))
-  rows.push(Saved{copy.dup(f.path),copy.dup(m.name),m.is_std,m.sdk_fallback,at,e.n,e.prelude})
+  rows.push(Saved{copy.dup(f.path),copy.dup(m.name),m.is_std,m.sdk_fallback,m.origin,at,e.n,e.prelude})
   // The path belongs to the parser pool. The independently owned bytes survive rewind.
   ctx.files[i].path=""
 
@@ -90,7 +90,7 @@ Plan._replace(ctx *Ctx,src str) bool uses alloc mem io:
  root.files.push(File{=src})
  lex.Lexer{ctx=&root out=&toks indents=&ind}.scan()
  _=prs.parse_module_with(&root,"",0,&toks,&psc)
- if root.errs!=0: return false
+ if root.errs!=0 || root.mods[0].has_pkg!=ctx.mods[0].has_pkg: return false
  e=edges[0]
  // A different import path needs resolution even when both file names have the same length.
  if root.imports.len!=e.end.counts.imports: return false
@@ -132,11 +132,12 @@ Plan._reshape(ctx,root *Ctx,toks Vec<tok.Tok>,ind Vec<uint>,psc *prs.Scratch,ref
   name=ctx.sp.dup(p.name)
   if i==0:
    for f in Counts.fields: f.ptr(ctx).extend_slice(f.ptr(root).as_slice())
-   ctx.mods.push(Mod{=name imp_n=ctx.imports.len decl_n=ctx.decls.len})
+   ctx.mods.push(Mod{=name imp_n=ctx.imports.len decl_n=ctx.decls.len has_pkg=root.mods[0].has_pkg})
   else:
    lex.Lexer{=ctx file=i out=&toks indents=&ind}.scan()
    _=prs.parse_module_with(ctx,name,i,&toks,psc)
    if ctx.errs>0 { rewind(ctx,0); return false }
+  ctx.mods[i].origin=p.origin
   ctx.mods[i].is_std=p.trusted
   ctx.mods[i].sdk_fallback=p.sdk_fallback
   refs.clear(); refs.extend_slice(tail.names[p.first..p.first+p.n])

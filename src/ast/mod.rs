@@ -1,5 +1,6 @@
 pub(crate) mod visit;
 mod ops;
+mod visibility;
 pub use ops::{AssignOp, BinOp, UnOp};
 
 use crate::span::{FileId, Span};
@@ -45,6 +46,8 @@ pub struct Module {
     pub name: String,
     pub file: FileId,
     pub is_std: bool,
+    pub has_pkg: bool,
+    pub origin: u32,
     pub imports: Vec<ImportDecl>,
     pub decls: Vec<Decl>,
 }
@@ -77,6 +80,7 @@ pub struct Program {
 #[derive(Debug, Clone)]
 pub enum Decl {
     Const {
+        is_pkg: bool,
         name: String,
         ty: Option<TypeExpr>,
         value: ExprId,
@@ -92,6 +96,7 @@ pub enum Decl {
         span: Span,
     },
     Struct {
+        is_pkg: bool,
         name: String,
         type_params: Vec<String>,
         packed: bool,
@@ -100,6 +105,7 @@ pub enum Decl {
         span: Span,
     },
     Enum {
+        is_pkg: bool,
         name: String,
         type_params: Vec<String>,
         variants: Vec<EnumVariant>,
@@ -172,6 +178,7 @@ pub struct Param {
 
 #[derive(Debug, Clone)]
 pub struct FnDecl {
+    pub is_pkg: bool,
     pub recv: Option<String>,
     pub recv_type_params: Vec<String>,
     pub name: String,

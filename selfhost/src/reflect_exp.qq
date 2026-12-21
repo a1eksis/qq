@@ -1,4 +1,4 @@
-/// Compile-time reflection AST expansion: `for f in T.fields:` unrolling and comptime `if`/`match` pruning.
+/// Compile-time reflection AST expansion: field and variant unrolling and comptime `if`/`match` pruning.
 
 import ast.*; import pool.*; import tys.*
 
@@ -49,7 +49,7 @@ maybe_expand_fn(fc *chk.FnCtx, fid uint) uses alloc mem io:
  sm.fns[fid].rf_done = true
  if drop_plan.is_helper(sm, fid): return
  f = sm.fns[fid]
- if f.body_n == 0 || !reflect.stmts_need_reflect(sm, f.module, f.sub_s, f.sub_n, f.body_s, f.body_n): return
+ if f.body_n == 0 || !reflect_scan.stmts_need_reflect(sm, f.module, f.sub_s, f.sub_n, f.body_s, f.body_n): return
  sc = vec.with_cap<str>(f.par_n + f.cap_n + 4)
  if f.recv != NO: sc.push("self")
  for i..f.par_n: sc.push(sm.fparams[f.par_s + i].name)
@@ -185,22 +185,22 @@ _block_to_expr(ec *reflect.ExpCtx, lim *_RfLim, bs, bn, fi, ln, col uint) uint u
  as_ = ctx.arms.len; ctx.arms.push(MatchArm{p_s=ps p_n=1 b_s=es b_n=en line=ln col=col})
  add_e(ctx, Expr{kind=EK_MATCH file=fi line=ln col=col a=z b=as_ c=1})
 
-_unroll_fields(ec *reflect.ExpCtx, lim *_RfLim, st Stmt, tty uint) uses alloc mem io:
+_unroll_members(ec *reflect.ExpCtx, lim *_RfLim, st Stmt, tty uint, variants bool) uses alloc mem io:
  with lim
- sm = ec.fc.sm
- if sm.tys[tty].kind == K_STRUCT:
-  sid0 = sm.tys[tty].a
-  if sm.structs[sid0].is_mono && sm.structs[sid0].f_n == 0: _=coll.step_mono_types(sm, false)
- use fnames = vec.new<str>(); use ftys = vec.new<uint>(); use foffs = vec.new<uint>()
- if sm.tys[tty].kind == K_STRUCT:
-  si = sm.structs[sm.tys[tty].a]
-  for k..si.f_n { sf = sm.sfields[si.f_s + k]; fnames.push(sf.name); ftys.push(sf.ty); foffs.push(sf.off) }
+ sm = ec.fc.sm; t = sm.tys[tty]
+ members_s = 0; count = 0
+ if variants && t.kind == K_ENUM:
+  if sm.enums[t.a].is_mono && sm.enums[t.a].v_n == 0: _=coll.step_mono_types(sm, false)
+  members_s = sm.enums[t.a].v_s; count = sm.enums[t.a].v_n
+ elif !variants && t.kind == K_STRUCT:
+  if sm.structs[t.a].is_mono && sm.structs[t.a].f_n == 0: _=coll.step_mono_types(sm, false)
+  members_s = sm.structs[t.a].f_s; count = sm.structs[t.a].f_n
  has_brk, has_cont = reflect.depth0_ctrl(ec.fc.sm.ctx, st.c, st.d)
  need_iter = has_cont || st.f > 0
  has_bn = has_brk && need_iter
  bn = if has_bn: ec.fresh("__rfb$") else: ""
  if has_bn: out.push(_set_bool(ec.fc.sm.ctx, bn, false, st.file, st.line, st.col))
- if fnames.len == 0 && st.f > 0:
+ if count == 0 && st.f > 0:
   invs2 = _expand_exprs(ec, lim, st.e, st.f)
   ctx = ec.fc.sm.ctx
   cf = add_e(ctx, Expr{kind=EK_BOOL file=st.file line=st.line col=st.col flag=false})
@@ -211,9 +211,16 @@ _unroll_fields(ec *reflect.ExpCtx, lim *_RfLim, st Stmt, tty uint) uses alloc me
  shb = ec.has_brk_flag; sbn = ec.brk_flag
  ec.has_brk_flag = has_bn; ec.brk_flag = bn
  base = out.len
- for fi..fnames.len:
+ for fi..count:
   if !_rf_tick(ec, lim, st.file, st.line, st.col): break
-  ec.fenv.push(reflect.FieldBind{var=st.s idx_var=st.s2 has_idx=st.flag fname=fnames[fi] fty=ftys[fi] foff=foffs[fi] fidx=fi scope_len=ec.scope.len})
+  fb = reflect.FieldBind{var=st.s idx_var=st.s2 has_idx=st.flag fidx=fi scope_len=ec.scope.len}
+  if variants:
+   v = ec.fc.sm.evars[members_s+fi]
+   fb.fname = v.name; fb.fty = tty; fb.variant = true; fb.arity = v.f_n
+  else:
+   f = ec.fc.sm.sfields[members_s+fi]
+   fb.fname = f.name; fb.fty = f.ty; fb.foff = f.off
+  ec.fenv.push(fb)
   invs_s = if st.f > 0: _expand_exprs(ec, lim, st.e, st.f) else: 0
   skip = false; rt_flt = NO
   if st.b != NO:
@@ -260,9 +267,9 @@ _expand_stmt(ec *reflect.ExpCtx, lim *_RfLim, sid uint) bool uses alloc mem io:
  if !_rf_tick(ec, lim, st.file, st.line, st.col): return true
  if k == SK_FOR_ITER:
   iex = ec.fc.sm.ctx.exprs[st.a]
-  if iex.kind == EK_FIELD && iex.s == "fields":
+  if iex.kind == EK_FIELD && reflect.is_member_list(iex.s):
    tty = reflect.rf_eval_type(ec, iex.a)
-   if tty != NO { _unroll_fields(ec, lim, st, tty); return lim.hit }
+   if tty != NO { _unroll_members(ec, lim, st, tty, iex.s == "variants"); return lim.hit }
   ns = st; ns.a = _expand_expr(ec, lim, st.a)
   mark = ec.scope.len
   if st.flag: ec.scope.push(st.s2)
@@ -359,8 +366,10 @@ _expand_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) uint uses alloc mem io:
  if k == EK_IDENT:
   idx = ec.find_idx(ex.s)
   if idx != NO: return add_e(ec.fc.sm.ctx, Expr{kind=EK_INT file=ex.file line=ex.line col=ex.col ival=idx})
-  if ec.find_field(ex.s) != NO:
-   msg = join3(&ec.fc.sm.ctx.sp, "reflection field variable '", ex.s, "' cannot be used as a runtime value")
+  fi = ec.find_field(ex.s)
+  if fi != NO:
+   prefix = if ec.fenv[fi].variant: "reflection variant variable '" else: "reflection field variable '"
+   msg = join3(&ec.fc.sm.ctx.sp, prefix, ex.s, "' cannot be used as a runtime value")
    _rf_err(ec, "E116", ex.file, ex.line, ex.col, msg)
    return add_e(ec.fc.sm.ctx, Expr{kind=EK_INT file=ex.file line=ex.line col=ex.col ival=0})
   return add_e(ec.fc.sm.ctx, ex)
@@ -371,12 +380,20 @@ _expand_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) uint uses alloc mem io:
    if fi != NO:
     fb = ec.fenv[fi]; sm = ec.fc.sm; ctx = sm.ctx
     if ex.s == "name": return add_e(ctx, Expr{kind=EK_STR file=ex.file line=ex.line col=ex.col s=fb.fname})
-    if ex.s == "offset": return add_e(ctx, Expr{kind=EK_INT file=ex.file line=ex.line col=ex.col ival=fb.foff})
-    if ex.s == "index": return add_e(ctx, Expr{kind=EK_INT file=ex.file line=ex.line col=ex.col ival=fb.fidx})
-    if ex.s == "size": return add_e(ctx, Expr{kind=EK_INT file=ex.file line=ex.line col=ex.col ival=sm.ty_size(fb.fty)})
-    if ex.s == "align": return add_e(ctx, Expr{kind=EK_INT file=ex.file line=ex.line col=ex.col ival=sm.ty_align(fb.fty)})
-    if ex.s == "type" { ns = join_u(&ctx.sp, "__rf$", fb.fty); return add_e(ctx, Expr{kind=EK_IDENT file=ex.file line=ex.line col=ex.col s=ns}) }
-    msg = join3(&ctx.sp, "reflection field has no property '", ex.s, "'")
+    if n = fb.number(sm, ex.s): return add_e(ctx, Expr{kind=EK_INT file=ex.file line=ex.line col=ex.col ival=n})
+    if ex.s == "type" && !fb.variant:
+     ns = join_u(&ctx.sp, "__rf$", fb.fty)
+     return add_e(ctx, Expr{kind=EK_IDENT file=ex.file line=ex.line col=ex.col s=ns})
+    if ex.s == "value" && fb.variant:
+     if fb.arity > 0:
+      msg = join3(&ctx.sp, "variant '", fb.fname, "' needs a payload, filter with 'if v.field_count==0'")
+      _rf_err(ec, "E116", ex.file, ex.line, ex.col, msg)
+      return add_e(ctx, Expr{kind=EK_INT file=ex.file line=ex.line col=ex.col})
+     ns = join_u(&ctx.sp, "__rv$", fb.fty)
+     base = add_e(ctx, Expr{kind=EK_IDENT file=ex.file line=ex.line col=ex.col s=ns})
+     return add_e(ctx, Expr{kind=EK_FIELD file=ex.file line=ex.line col=ex.col a=base s=fb.fname})
+    prefix = if fb.variant: "reflection variant has no property '" else: "reflection field has no property '"
+    msg = join3(&ctx.sp, prefix, ex.s, "'")
     _rf_err(ec, "E109", ex.file, ex.line, ex.col, msg)
     return add_e(ec.fc.sm.ctx, Expr{kind=EK_INT file=ex.file line=ex.line col=ex.col ival=0})
   ne = ex; ne.a = _expand_expr(ec, lim, ex.a); return add_e(ec.fc.sm.ctx, ne)
@@ -387,6 +404,7 @@ _expand_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) uint uses alloc mem io:
    if cb.kind == EK_IDENT:
     fi = ec.find_field(cb.s)
     if fi != NO:
+     if ec.fenv[fi].variant: return _expand_expr(ec, lim, ex.a)
      fname = ec.fenv[fi].fname
      if ex.ival != 1 || ec.fc.sm.ctx.cargs[ex.d].has_name || ex.c != 0:
       msg = join3(&ec.fc.sm.ctx.sp, "reflection 'f.", cal.s, "' expects 1 positional argument")

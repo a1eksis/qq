@@ -45,7 +45,7 @@ _emit_mod_doc(src str, li *LineIdx, first_decl_line uint, sb *Buf) bool:
 
 fmt_fn_decl(sm *tys.Sema,mi uint,dl Decl,sb *Buf,only_pub bool=true) bool uses alloc mem:
  fd=sm.ctx.fndecls[dl.a]
- if is_priv(fd.name)||(only_pub&&is_priv(fd.recv)): return false
+ if !pub_fn(sm.ctx,sm.ctx.mods[mi],fd,only_pub): return false
  fid=lookup_fn_id(sm,mi,fd)
  if fid==NO { fmt_ast_fn_to(sm.ctx,fd,sb,true); return true }
  f=sm.fns[fid]
@@ -88,7 +88,7 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) Buf us
   for di..m.decl_n:
    dl = sm.ctx.decls[m.decl_s + di]
    if dl.kind == ast.DK_TEST || dl.kind == 0: continue
-   if dl.kind != ast.DK_FN && pool.is_priv(dl.name): continue
+   if dl.kind != ast.DK_FN && !pub_decl(dl): continue
    tmp.clear()
    ok = if dl.kind == ast.DK_FN: fmt_fn_decl(sm, mi, dl, &tmp) else: fmt_decl_sig_to(sm, mi, dl, true, true, &tmp)
    if !ok: continue
@@ -210,7 +210,14 @@ fmt_expr_to(ctx *Ctx, id, d uint, sb *Buf) uses alloc:
  elif k == EK_CHAINED { for i..ex.b { if i > 0 { sb.push_byte(' '); sb.push(_bop_str(ctx.ids[ex.c + i - 1])); sb.push_byte(' ') }; fmt_expr_to(ctx, ctx.ids[ex.a + i], d + 1, sb) } }
  elif k == EK_CAST { sb.push_byte('('); fmt_expr_to(ctx, ex.b, d + 1, sb); sb.push(" as "); fmt_te_to(ctx, ex.a, sb); sb.push_byte(')') }
  elif k == EK_FIELD { fmt_expr_to(ctx, ex.a, d + 1, sb); sb.push_byte('.'); sb.push(ex.s) }
- elif k == EK_CALL { fmt_expr_to(ctx, ex.a, d + 1, sb); sb.push_byte('('); for i..ex.ival { if i > 0: sb.push(", "); fmt_expr_to(ctx, ctx.cargs[ex.d + i].val, d + 1, sb) }; sb.push_byte(')') }
+ elif k == EK_CALL:
+  fmt_expr_to(ctx,ex.a,d+1,sb); sb.push_byte('(')
+  for i..ctx.explicit_args(&ex):
+   if i>0: sb.push(", ")
+   arg=ctx.cargs[ex.d+i]
+   if arg.has_name { sb.push(arg.name); sb.push_byte('=') }
+   fmt_expr_to(ctx,arg.val,d+1,sb)
+  sb.push_byte(')')
  elif k == EK_INDEX { fmt_expr_to(ctx, ex.a, d + 1, sb); sb.push_byte('['); fmt_expr_to(ctx, ex.b, d + 1, sb); sb.push_byte(']') }
  else: sb.push("...")
 
@@ -278,8 +285,12 @@ fmt_ast_decl_to(ctx *Ctx, dl Decl, only_pub bool, sb *Buf) bool uses alloc:
   return true
  false
 
-skip_ast_fn(fd FnDecl, only_pub bool) bool:
- only_pub && (is_priv(fd.name) || (fd.recv.len > 0 && is_priv(fd.recv)))
+pub_decl(dl Decl) bool: !dl.is_pkg && !is_priv(dl.name)
+
+pub_fn(ctx const *Ctx, m Mod, fd FnDecl, public_recv bool=true) bool:
+ if fd.is_pkg || is_priv(fd.name): return false
+ if fd.recv.len == 0: return true
+ (!public_recv || !is_priv(fd.recv)) && !m.pkg_item(ctx,fd.recv)
 
 _j_te(ctx *Ctx, tid uint, sb *Buf):
  // The type grammar emits only identifiers, numbers and fixed punctuation.
@@ -413,7 +424,7 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
   templates = map.str_new()
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
-   if dl.kind != DK_CONST || (opts.only_pub && is_priv(dl.name)): continue
+   if dl.kind != DK_CONST || (opts.only_pub && !pub_decl(dl)): continue
    j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
    if dl.ty != NO { sb.push(",\"ty\":"); _j_te(ctx, dl.ty, sb) }
    if _is_simple_val(ctx, dl.val) { sb.push(",\"val\":"); _j_expr(ctx,dl.val,sb,&tmp) }
@@ -421,22 +432,22 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
   if sc: sb.push_byte(']')
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
-   if dl.kind != DK_GLOBAL || (opts.only_pub && is_priv(dl.name)): continue
+   if dl.kind != DK_GLOBAL || (opts.only_pub && !pub_decl(dl)): continue
    j_open(sb, &sg, "globals"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":")
    if dl.ty != NO: _j_te(ctx, dl.ty, sb) else: sb.push("\"uint\"")
    jline(sb, dl.line, opts.lines); sb.push_byte('}')
   if sg: sb.push_byte(']')
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
-   if dl.kind != DK_ENUM || (opts.only_pub && is_priv(dl.name)): continue
+   if dl.kind != DK_ENUM || (opts.only_pub && !pub_decl(dl)): continue
    if dl.b!=0: templates.set(dl.name,m.decl_s+di)
    j_open(sb,&se,"enums"); j_enum(ctx,dl,opts,sb)
   if se: sb.push_byte(']')
   use ifaces = vec.new<uint>()
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
-   if dl.kind == DK_IFACE && !(opts.only_pub && is_priv(dl.name)): ifaces.push(m.decl_s + di)
-   if dl.kind != DK_STRUCT || (opts.only_pub && is_priv(dl.name)): continue
+   if dl.kind == DK_IFACE && (!opts.only_pub || pub_decl(dl)): ifaces.push(m.decl_s + di)
+   if dl.kind != DK_STRUCT || (opts.only_pub && !pub_decl(dl)): continue
    if dl.b!=0: templates.set(dl.name,m.decl_s+di)
    j_open(sb,&ss,"structs"); j_struct(ctx,dl,opts,sb)
   if ss: sb.push_byte(']')
@@ -445,7 +456,7 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_FN: continue
    fd = ctx.fndecls[dl.a]
-   if skip_ast_fn(fd, opts.only_pub): continue
+   if opts.only_pub && !pub_fn(ctx,m,fd): continue
    if fd.recv.len>0&&fd.rtp_n==0:
     if idx=templates.get(fd.recv) { rec=ctx.decls[idx]; fd.rtp_s=rec.a; fd.rtp_n=rec.b }
    j_open(sb,&sf,"fns"); j_fn(ctx,fd,opts,sb,&tmp)
@@ -465,13 +476,15 @@ format_sigs_ast(ctx *Ctx, opts SigsOpts) Buf uses alloc mem:
   push_mod_hdr_p(ctx, m, opts.lines, pref, &sb)
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
-   if dl.kind == DK_FN || dl.kind == DK_TEST || (opts.only_pub && is_priv(dl.name)): continue
+   if dl.kind == DK_FN || dl.kind == DK_TEST || (opts.only_pub && !pub_decl(dl)): continue
+   if dl.is_pkg: sb.push("pkg ")
    if fmt_ast_decl_to(ctx, dl, opts.only_pub, &sb) { push_loc_p(ctx, &sb, dl.file, m.file, dl.line, opts.lines, pref); sb.push_byte('\n') }
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_FN: continue
    fd = ctx.fndecls[dl.a]
-   if skip_ast_fn(fd, opts.only_pub): continue
+   if opts.only_pub && !pub_fn(ctx,m,fd): continue
+   if fd.is_pkg: sb.push("pkg ")
    fmt_ast_fn_to(ctx, fd, &sb); push_loc_p(ctx, &sb, fd.file, m.file, fd.line, opts.lines, pref); sb.push_byte('\n')
  sb
 
@@ -480,6 +493,6 @@ count_pub_ast(ctx *Ctx, mid uint, ntypes, nfns *uint):
  m = ctx.mods[mid]; nt = 0; nf = 0
  for di..m.decl_n:
   dc = ctx.decls[m.decl_s + di]
-  if (dc.kind in DK_STRUCT, DK_ENUM, DK_IFACE, DK_ERRALIAS) && !is_priv(dc.name): nt++
-  elif dc.kind == DK_FN { fd = ctx.fndecls[dc.a]; if !is_priv(fd.name) && !(fd.recv.len > 0 && is_priv(fd.recv)): nf++ }
+  if (dc.kind in DK_STRUCT, DK_ENUM, DK_IFACE, DK_ERRALIAS) && pub_decl(dc): nt++
+  elif dc.kind == DK_FN && pub_fn(ctx,m,ctx.fndecls[dc.a]): nf++
  *ntypes = nt; *nfns = nf

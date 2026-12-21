@@ -121,7 +121,7 @@ impl<'a> Visit<'a> for Peers<'a> {
                     if (self.in_const && name != "len") || (!self.names.contains(&n.as_str()) && !self.fields.contains(&n.as_str())) {
                         self.refs.insert(n);
                     }
-                } else if matches!(name.as_str(), "size" | "align" | "has_close" | "name" | "kind" | "field_count" | "variant_count" | "is_signed" | "is_pointer" | "is_int" | "is_float") {
+                } else if crate::check::is_any_type_prop(name) || matches!(name.as_str(), "fields" | "variants") {
                     self.type_arg(*base);
                 } else { self.expr(*base); }
             }

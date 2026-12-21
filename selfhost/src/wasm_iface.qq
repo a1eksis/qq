@@ -144,24 +144,29 @@ emit_slice(g *WGen, ex Expr, ty, dst uint) uses alloc mem:
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
  bs = wasm_reg.alloc_i64(g); wasm_expr.emit_val(g, ex.a, NO)
  if bty.kind == tys.K_ARRAY && bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g)
- w_lset(g, bs)
- if ex.b != NO: wasm_expr.emit_coerce(g, ex.b, tys.T_U64, NO) else: i64c(&g.b, 0)
- if ex.c != NO: wasm_expr.emit_coerce(g, ex.c, tys.T_U64, NO)
+ w_lset(g, bs); has_lo = ex.b != NO; has_hi = ex.c != NO
+ if has_lo: wasm_expr.emit_coerce(g, ex.b, tys.T_U64, NO)
+ if has_hi: wasm_expr.emit_coerce(g, ex.c, tys.T_U64, NO)
  elif bty.kind == tys.K_PTR && !is_vb: i64c(&g.b, 0)
  elif bty.kind == tys.K_ARRAY: i64c(&g.b, bty.b)
  else { w_lget(g, bs); emit_wrap(g); mem_op(&g.b, I64_LD, 0, 8) }
- lset(&g.b, g.t1); w_lset(g, g.t0)
- if !g.unchecked && (is_seq_kind(bty.kind) || is_vb):
-  w_lget(g, g.t0); lget(&g.b, g.t1); wasm_enc.op(&g.b, I64_GT_U); lget(&g.b, g.t1)
-  if bty.kind == tys.K_ARRAY: i64c(&g.b, bty.b)
-  else { lget(&g.b, bs); emit_wrap(g); mem_op(&g.b, I64_LD, 0, 8) }
-  wasm_enc.op(&g.b, I64_GT_U); wasm_enc.op(&g.b, I32_OR)
+ lset(&g.b, g.t1); if has_lo: w_lset(g, g.t0)
+ if !g.unchecked && (is_seq_kind(bty.kind) || is_vb) && (has_lo || has_hi):
+  if has_lo { w_lget(g, g.t0); lget(&g.b, g.t1); wasm_enc.op(&g.b, I64_GT_U) }
+  if has_hi:
+   lget(&g.b, g.t1)
+   if bty.kind == tys.K_ARRAY: i64c(&g.b, bty.b)
+   else { lget(&g.b, bs); emit_wrap(g); mem_op(&g.b, I64_LD, 0, 8) }
+   wasm_enc.op(&g.b, I64_GT_U)
+   if has_lo: wasm_enc.op(&g.b, I32_OR)
   if g.trap5_fn != NO: call(&g.b, g.trap5_fn) else { begin_if(g, VOID); call_trap(g, 5); end_blk(g) }
  lget(&g.b, g.fp_loc); lget(&g.b, bs)
  if (bty.kind != tys.K_PTR || is_vb) && bty.kind != tys.K_ARRAY { wasm_enc.op(&g.b, I32_WRAP); mem_op(&g.b, I64_LD, 0, 0) }
- lget(&g.b, g.t0); i64c(&g.b, g.sm.ty_size(g.sm.elem_ty(ty))); wasm_enc.op(&g.b, I64_MUL)
- wasm_enc.op(&g.b, I64_ADD); mem_op(&g.b, I64_ST, 0, d)
- lget(&g.b, g.fp_loc); lget(&g.b, g.t1); lget(&g.b, g.t0); wasm_enc.op(&g.b, I64_SUB); mem_op(&g.b, I64_ST, 0, d + 8)
+ if has_lo { lget(&g.b, g.t0); i64c(&g.b, g.sm.ty_size(g.sm.elem_ty(ty))); wasm_enc.op(&g.b, I64_MUL); wasm_enc.op(&g.b, I64_ADD) }
+ mem_op(&g.b, I64_ST, 0, d)
+ lget(&g.b, g.fp_loc); lget(&g.b, g.t1)
+ if has_lo { lget(&g.b, g.t0); wasm_enc.op(&g.b, I64_SUB) }
+ mem_op(&g.b, I64_ST, 0, d + 8)
  fp_addr(g, d)
 
 emit_catch(g *WGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:

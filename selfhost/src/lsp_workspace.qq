@@ -54,38 +54,49 @@ load_open(ctx *Ctx,entries *Vec<Document>,li *sigs.LineIdx,i uint,win bool) uses
  if p.len==0 || fs.path_kind(source_path.parent(p,win))==fs.PK_MISSING:
   _virtual(ctx,&entries[i])
   return
+ peers=vec.new<str>()
+ load_root(ctx,entries,p,i,&peers)
+ entries[i]._record(ctx,&peers)
+
+load_root(ctx *Ctx,entries const *Vec<Document>,p str,i uint=NO,peers ?*Vec<str> =none) uses alloc mem io:
  files=vec.new<str>()
  files.push(p)
  sources=vec.new<load_overlay.Source>()
- peers=vec.new<str>()
  for j..entries.len:
   d=&entries[j]
   if j!=i && d.path.len>0: sources.push(load_overlay.Source{d.path d.text})
- sources.push(load_overlay.Source{p entries[i].text})
- _=load.editor(ctx,&files,sources.as_slice(),&peers)
- entries[i]._record(ctx,&peers)
+ if i<entries.len: sources.push(load_overlay.Source{p entries[i].text})
+ _=load.editor(ctx,&files,sources.as_slice(),peers)
 
-definition(sm *tys.Sema,off uint,entries const *Vec<Document>,current uint,win bool) Buf uses alloc mem io:
- loc=lsp_def.resolve(sm,0,off) else return str.buf_new()
- ctx=sm.ctx
- if loc.file>=ctx.files.len: return str.buf_new()
+file_uri(path str,entries const *Vec<Document>,win bool,current uint) Buf uses alloc mem:
+ uri=Buf{}
+ // Preserve the selected URI for the root. For imports the last open overlay wins.
+ if current<entries.len {uri.push(entries[current].uri);return uri}
+ for k..entries.len:
+  d=&entries[entries.len-1-k]
+  if d.path==path {uri.push(d.uri);return uri}
+ _=lsp_uri.encode(path,&uri,win)
+ uri
+
+definition(ctx const *Ctx,loc lsp_def.Location,entries const *Vec<Document>,win bool,current uint) Buf uses alloc mem:
  f=ctx.files[loc.file]
- uri=str.buf_new()
- if loc.file==0: uri.push(entries[current].uri)
- else:
-  for i..entries.len:
-   if entries[i].path==f.path { uri.push(entries[i].uri); break }
-  if uri.len==0 && !lsp_uri.encode(f.path,&uri,win): return str.buf_new()
+ uri=file_uri(f.path,entries,win,if loc.file==0: current else: NO)
+ if uri.len==0: return Buf{}
  li=sigs.build_lines(f.src)
- row=sort.upper_bound_u64(li.offs.ptr,li.offs.len,loc.start)-1
- off0=li.offs[row]
- cols=lsp.Columns{}
- a=cols.at(f.src[off0..],row,loc.start-off0)
- b=cols.at(f.src[off0..],row,loc.end-off0)
  out=str.buf_new()
- out.push("{\"uri\":")
- json.push_str(&out,uri.as_str())
- out.push(",\"range\":")
- lsp_actions.push_range(&out,row,a,b)
- out.push_byte('}')
+ push_location(&out,uri.as_str(),f.src,&li,loc.start,loc.end)
  out
+
+// Highlights use a bare range in the active document. Locations also carry a URI.
+push_location(out *Buf,uri,text str,li const *sigs.LineIdx,start,end uint) uses alloc mem:
+ row=sort.upper_bound_u64(li.offs.ptr,li.offs.len,start)-1
+ off=li.offs[row]
+ cols=lsp.Columns{}
+ a=cols.at(text[off..],row,start-off)
+ b=cols.at(text[off..],row,end-off)
+ out.push_byte('{')
+ if uri.len>0:
+  out.push("\"uri\":");json.push_str(out,uri);out.push_byte(',')
+ out.push("\"range\":")
+ lsp_actions.push_range(out,row,a,b)
+ out.push_byte('}')

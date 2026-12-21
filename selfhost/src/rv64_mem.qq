@@ -41,8 +41,36 @@ const_u64(sm *Sema, eid uint) bk_util.OptU:
  bk_util.OptU{}
 
 _emit_vf(g *RGen, eid, rd uint) uses alloc mem:
- if can_simple(g, eid, g.sm.einfo[eid].ty) { _ = try_emit_simple(g, eid, rd) }
- else { rv64_expr.emit_val(g, eid, 0); if rd != A0: g.a.mv(rd, A0) }
+ if rv64_opt.try_emit_to(g, eid, rd, g.sm.einfo[eid].ty): return
+ rv64_expr.emit_val(g, eid, 0); if rd != A0: g.a.mv(rd, A0)
+
+_emit_bswap64(a *Asm, rd, rs uint) uses alloc:
+ a.mv(T3, rs); a.li(T0, 0); a.li(T1, 8)
+ lp = a.pos(); a.slli(T0, T0, 8); a.andi(T2, T3, 0xff); a.or_(T0, T0, T2)
+ a.srli(T3, T3, 8); a.addi(T1, T1, -1); a.b_pos(BR_NE, T1, ZERO, lp); a.mv(rd, T0)
+
+try_or_load(g *RGen, lhs, rhs, cty, rd uint) bool uses alloc mem:
+ bl = bk_util.or_load(g.sm, lhs, rhs, cty, &g.elid, g.unchecked)
+ if !bl.first.ok: return false
+ f = bl.first; br = T0
+ if f.brk == RK_SELF_FIELD:
+  sb = if g.self_reg != 0: g.self_reg else { ld_self(g, T0); T0 }
+  off = g.sm.sfields[g.sm.structs[f.br1].f_s + f.br2].off
+  g.a.load_sz(T0, sb, off as int, 8, false)
+ elif f.bkind == K_PTR:
+  pr = if f.br1 < g.loc_reg.len: g.loc_reg[f.br1] else: 0
+  if pr != 0: br = pr else: ld_loc_to(g, T0, f.br1, T_U64)
+ elif f.bkind == K_ARRAY: fp_addr(g, T0, g.loc_off[f.br1])
+ else: ld_w_fp(g, T0, g.loc_off[f.br1])
+ if f.ilid != NO:
+  ir = if f.ilid < g.loc_reg.len: g.loc_reg[f.ilid] else: 0
+  if ir != 0: g.a.add(T0, br, ir) else { ld_loc_to(g, T1, f.ilid, T_U64); g.a.add(T0, br, T1) }
+  br = T0
+ if bl.width == 4: g.a.load_sz(rd, br, f.delta as int, 4, false)
+ else: g.a.load_sz(rd, br, f.delta as int, 8, false)
+ if bl.big:
+  if bl.width == 4: emit_bswap32(&g.a, rd, rd) else: _emit_bswap64(&g.a, rd, rd)
+ true
 
 // --- 1. Base+Offset Addressing for Fields & Indexed Loads/Stores ---
 emit_field_base(g *RGen, eid uint) (uint, int) uses alloc mem:
@@ -189,12 +217,16 @@ can_fp_tree(g *RGen, eid, tty, depth uint) bool:
 
 fld_sz(a *Asm, dbl bool, fd, base uint, off int) uses alloc:
  b = base; o = off
- if !fits12(off) { a.add_imm(T6, base, off); b = T6; o = 0 }
+ if !fits12(off):
+  if off >= -2147481600 && off <= 2147481599 { hi, lo = split12(off); a.lui(T6, hi as uint); a.add(T6, base, T6); b = T6; o = lo }
+  else { a.add_imm(T6, base, off); b = T6; o = 0 }
  if dbl: fld(a, fd, b, o) else: flw(a, fd, b, o)
 
 fsd_sz(a *Asm, dbl bool, fs, base uint, off int) uses alloc:
  b = base; o = off
- if !fits12(off) { a.add_imm(T6, base, off); b = T6; o = 0 }
+ if !fits12(off):
+  if off >= -2147481600 && off <= 2147481599 { hi, lo = split12(off); a.lui(T6, hi as uint); a.add(T6, base, T6); b = T6; o = lo }
+  else { a.add_imm(T6, base, off); b = T6; o = 0 }
  if dbl: fsd(a, fs, b, o) else: fsw(a, fs, b, o)
 
 emit_fp_tree(g *RGen, eid, tty, fd uint) uses alloc mem:
@@ -226,3 +258,198 @@ emit_fp_tree(g *RGen, eid, tty, fd uint) uses alloc mem:
   elif ex.a == BO_MUL: fmul(&g.a, edbl, fd, fd, fd + 1)
   else: fdiv(&g.a, edbl, fd, fd, fd + 1)
  if edbl != tdbl { if tdbl: fcvt_d_s(&g.a, fd, fd) else: fcvt_s_d(&g.a, fd, fd) }
+
+// --- Natural-loop body transformations (FP accum/fmv, const/ALU/FP-load/FX_RO LICM, IV pointer SR) ---
+struct LpOut:
+ pre, post Asm
+ step_pos uint[8]; step_w word[8]; nstep uint
+ pfx_fi uint[4]; pfx_off uint[4]; pfx_reg uint[4]; npfx uint
+
+lp_xform_body(ws *word, tgp, fmp const *uint, tp, fp const *byte, vp *byte, n, hdr, back, fn_u, fn_fu, lp_rd, lp_wr uint, rv64, has_call, single_blk, has_st bool, lo *LpOut) bool uses alloc mem:
+ alloc_g uint = 0; alloc_f uint = 0; chg = false; lp_u = lp_rd | lp_wr
+ // T1: Single-block RV64 FP accumulator promotion (`fmv.d.x/w.x fd, g ... fmv.x.d/w g, fd`)
+ if rv64 && single_blk:
+  for i in hdr..back:
+   if ws[i] == PDEAD || fp[i] != 0: continue
+   w = ws[i] as uint; f7 = w >> 25
+   if (w & 0x7f) == 0x53 && (f7 == 0x78 || f7 == 0x79) && ((w >> 12) & 7) == 0 && ((w >> 20) & 31) == 0:
+    dbl = f7 == 0x79; fd = (w >> 7) & 31; g = (w >> 15) & 31; if g == 0: continue
+    sf7 = if dbl: 0x71 else: 0x70; j = NO
+    for m in (i + 1)..back { if ws[m] != PDEAD && fp[m] == 0 { wm_ = ws[m] as uint; if (wm_ & 0x7f) == 0x53 && (wm_ >> 25) == sf7 && ((wm_ >> 7) & 31) == g && ((wm_ >> 15) & 31) == fd { j = m; break } } }
+    if j == NO: continue
+    ok1 = true; gb = (1 as uint) << g; fb = (1 as uint) << fd
+    for m in hdr..(back + 1):
+     if m == i || m == j || ws[m] == PDEAD || fp[m] != 0: continue
+     rm, wm = gpr_rw(ws[m] as uint); if ((rm | wm) & gb) != 0 { ok1 = false; break }
+     if m < i || m > j { frm, fwm = fpr_rw(ws[m] as uint); if ((frm | fwm) & fb) != 0 { ok1 = false; break } }
+    if !ok1: continue
+    hf = 0; for fc in FT3..(FT7 + 1) { if ((fn_fu | alloc_f) & ((1 as uint) << fc)) == 0 { hf = fc; alloc_f |= (1 as uint) << fc; break } }
+    if hf == 0: continue
+    fmv_from_gpr(&lo.pre, dbl, hf, g); fmv_to_gpr(&lo.post, dbl, g, hf)
+    for m in (i + 1)..j { if ws[m] != PDEAD && fp[m] == 0: ws[m] = rew_fpr(ws[m] as uint, fd, hf, true) as word }
+    ws[i] = PDEAD; ws[j] = PDEAD; chg = true
+ // T4: Constant `li` chain LICM (pass 0: clen >= 2, pass 1: clen == 1; deduplicated by value)
+ hc_v uint[8]; hc_r uint[8]; nhc = 0
+ for pass..2:
+  i = hdr
+  while i < back:
+   if ws[i] == PDEAD || fp[i] != 0 { i++; continue }
+   w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31
+   if rd == 0 || !(op == 0x37 || (op == 0x13 && f3 == 0 && rs1 == 0)) { i++; continue }
+   c = if op == 0x37: pnorm(w & 0xfffff000, rv64) else: pnorm(imm_i(w) as uint, rv64)
+   end = i; clen = 1; k = next_live(ws, back + 1, i)
+   while k <= back && tp[k] == 0 && fp[k] == 0:
+    wk = ws[k] as uint; if ((wk >> 7) & 31) != rd || ((wk >> 15) & 31) != rd: break
+    sok, nv = lvn_step(wk, c, rv64); if !sok: break
+    c = nv; end = k; clen++; k = next_live(ws, back + 1, k)
+   if (pass == 0 && clen < 2) || (pass == 1 && clen != 1) { i = end + 1; continue }
+   u = next_live(ws, back + 1, end)
+   if u <= back && tp[u] == 0 && fp[u] == 0:
+    wu = ws[u] as uint; opu = wu & 0x7f; rmu, _ = gpr_rw(wu)
+    ok_u = (rmu & ((1 as uint) << rd)) != 0 && ((opu in 0x33,0x3b,0x63) || (opu == 0x23 && ((wu >> 20) & 31) == rd && ((wu >> 15) & 31) != rd) || (opu == 0x53 && ((wu >> 25) in 0x68,0x69,0x78,0x79)) || (clen >= 2 && is_mv(wu)))
+    if ok_u && lp_dead_u(ws, tgp, fp, vp, n, u, rd):
+     hr = NO
+     if c == 0 { hr = ZERO }
+     else:
+      for m..nhc { if hc_v[m] == c { hr = hc_r[m]; break } }
+      if hr == NO:
+       nr = lp_alloc_gpr(fn_u, lp_u, &alloc_g, has_call, ws, tgp, fp, vp, n, hdr, back)
+       if nr != 0 { lo.pre.li(nr, c); hr = nr; if nhc < 8 { hc_v[nhc] = c; hc_r[nhc] = nr; nhc++ } }
+     if hr != NO:
+      _, nw = rew_gpr_src(wu, rd, hr); ws[u] = nw as word
+      p = i; while p <= end { ws[p] = PDEAD; p++ }; chg = true
+   i = end + 1
+ // T2: Read-only invariant `fmv.d.x/w.x` hoisting (RV64; releases any T4 temp whose only use was hoisted fmv!)
+ if rv64:
+  hf_k uint[5]; hf_r uint[5]; nhf = 0; t2_did = false
+  for i in hdr..back:
+   if ws[i] == PDEAD || fp[i] != 0: continue
+   w = ws[i] as uint; f7 = w >> 25
+   if (w & 0x7f) == 0x53 && (f7 == 0x78 || f7 == 0x79) && ((w >> 12) & 7) == 0 && ((w >> 20) & 31) == 0:
+    dbl = f7 == 0x79; fd = (w >> 7) & 31; rs1 = (w >> 15) & 31
+    if rs1 != 0 && (lp_wr & ((1 as uint) << rs1)) != 0: continue
+    u = NO; fb = (1 as uint) << fd; ok2 = true
+    for m in (i + 1)..(back + 1):
+     if ws[m] == PDEAD: continue
+     if tp[m] != 0 || fp[m] != 0 { ok2 = false; break }
+     wm_ = ws[m] as uint; opm = wm_ & 0x7f; if opm == 0x63 || opm == 0x6f { ok2 = false; break }
+     frm, fwm = fpr_rw(wm_); if (frm & fb) != 0 { u = m; break }; if (fwm & fb) != 0 { ok2 = false; break }
+    if !ok2 || u == NO: continue
+    _, fwmu = fpr_rw(ws[u] as uint); dead_f = (fwmu & fb) != 0
+    if !dead_f && single_blk:
+     dead_f = true
+     for m in (u + 1)..(back + 1) { if ws[m] != PDEAD && fp[m] == 0 { frm, fwm = fpr_rw(ws[m] as uint); if (frm & fb) != 0 { dead_f = false; break }; if (fwm & fb) != 0: break } }
+    if !dead_f: continue
+    key = (if dbl: 64 else: 0) | rs1; hf = 0
+    for m..nhf { if hf_k[m] == key { hf = hf_r[m]; break } }
+    if hf == 0:
+     for fc in FT3..(FT7 + 1) { if ((fn_fu | alloc_f) & ((1 as uint) << fc)) == 0 { hf = fc; alloc_f |= (1 as uint) << fc; break } }
+     if hf != 0 { fmv_from_gpr(&lo.pre, dbl, hf, rs1); if nhf < 5 { hf_k[nhf] = key; hf_r[nhf] = hf; nhf++ } }
+    if hf != 0 { ws[u] = rew_fpr(ws[u] as uint, fd, hf, false) as word; ws[i] = PDEAD; chg = true; t2_did = true }
+  if t2_did && alloc_g != 0:
+   cur_rd uint = 0
+   for m in hdr..(back + 1) { if ws[m] != PDEAD && fp[m] == 0 { rm, _ = gpr_rw(ws[m] as uint); cur_rd |= rm } }
+   alloc_g &= cur_rd
+ // T5a: Single-block pure loop-invariant ALU hoisting (deduplicated; exposes T3a IV bases!)
+ if single_blk:
+  ha_w uint[8]; ha_r uint[8]; nha = 0
+  for i in hdr..back:
+   if ws[i] == PDEAD || fp[i] != 0: continue
+   w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31; f3 = (w >> 12) & 7; f7 = w >> 25
+   if rd == 0 || rd == SP || rd == FP: continue
+   if !((op == 0x33 && (f7 == 0 || f7 == 0x20 || (f7 == 1 && f3 < 4))) || (op == 0x13 && !is_mv(w))): continue
+   rm, _ = gpr_rw(w); if (rm & lp_wr) != 0: continue
+   rok, re = lp_range_ok(ws, tgp, fp, vp, n, hdr, back, i, i, rd); if !rok: continue
+   sig = w & ~(31 << 7); hr = 0
+   for m..nha { if ha_w[m] == sig { hr = ha_r[m]; break } }
+   if hr == 0:
+    hr = lp_alloc_gpr(fn_u, lp_u, &alloc_g, has_call, ws, tgp, fp, vp, n, hdr, back)
+    if hr != 0 { lo.pre.emit(sig | (hr << 7)); if nha < 8 { ha_w[nha] = sig; ha_r[nha] = hr; nha++ } }
+   if hr != 0 { lp_rew_range(ws, fp, i + 1, re, rd, hr); ws[i] = PDEAD; chg = true }
+ // T3: Single-block IV pointer strength reduction (`add+slli+add` & `slli+add`, exact mod 2^W!)
+ if single_blk:
+  iv_r uint[4]; iv_st int[4]; iv_p uint[4]; niv = 0
+  for p in hdr..back:
+   if ws[p] == PDEAD || fp[p] != 0: continue
+   wp_ = ws[p] as uint; rd = (wp_ >> 7) & 31; st = imm_i(wp_)
+   if (wp_ & 0x7f) == 0x13 && ((wp_ >> 12) & 7) == 0 && rd != 0 && rd != SP && rd != FP && rd == ((wp_ >> 15) & 31) && st != 0 && niv < 4:
+    okv = true; vb = (1 as uint) << rd
+    for m in hdr..(back + 1):
+     if m == p || ws[m] == PDEAD || fp[m] != 0: continue
+     rm, wm = gpr_rw(ws[m] as uint)
+     if (wm & vb) != 0 || (m > p && m < back && (rm & vb) != 0) { okv = false; break }
+    if okv { iv_r[niv] = rd; iv_st[niv] = st; iv_p[niv] = p; niv++ }
+  sr_k uint[8]; sr_r uint[8]; nsr = 0
+  if niv > 0:
+   for i in hdr..back:
+    if ws[i] == PDEAD || fp[i] != 0: continue
+    w0 = ws[i] as uint; op0 = w0 & 0x7f; r1 = (w0 >> 7) & 31; f30 = (w0 >> 12) & 7
+    is3a = op0 == 0x33 && f30 == 0 && (w0 >> 25) == 0 && r1 != 0
+    is3b = op0 == 0x13 && f30 == 1 && r1 != 0
+    if !is3a && !is3b: continue
+    iv_i = NO; off_r = 0; j = i; sh = 0; r2 = r1
+    if is3a:
+     s1 = (w0 >> 15) & 31; s2 = (w0 >> 20) & 31
+     for vi..niv:
+      if i < iv_p[vi]:
+       if s1 == iv_r[vi] && s2 != s1 && (lp_wr & ((1 as uint) << s2)) == 0 { iv_i = vi; off_r = s2; break }
+       if s2 == iv_r[vi] && s1 != s2 && (lp_wr & ((1 as uint) << s1)) == 0 { iv_i = vi; off_r = s1; break }
+     if iv_i == NO: continue
+     j = next_live(ws, iv_p[iv_i], i); if j >= iv_p[iv_i] || fp[j] != 0: continue
+     wj = ws[j] as uint; if (wj & 0x7f) != 0x13 || ((wj >> 12) & 7) != 1 || ((wj >> 15) & 31) != r1: continue
+     r2 = (wj >> 7) & 31; sh = (wj >> 20) & (if rv64: 63 else: 31)
+     if r2 == 0 || (r1 != r2 && !lp_dead_u(ws, tgp, fp, vp, n, j, r1)): continue
+    else:
+     s1 = (w0 >> 15) & 31; sh = (w0 >> 20) & (if rv64: 63 else: 31)
+     for vi..niv { if i < iv_p[vi] && s1 == iv_r[vi] { iv_i = vi; break } }
+     if iv_i == NO: continue
+    if sh < 1 || sh > 4: continue
+    delta = iv_st[iv_i] << (sh as int); if !fits12(delta): continue
+    k = next_live(ws, iv_p[iv_i], j); if k >= iv_p[iv_i] || fp[k] != 0: continue
+    wk = ws[k] as uint; if (wk & 0x7f) != 0x33 || ((wk >> 12) & 7) != 0 || (wk >> 25) != 0: continue
+    r3 = (wk >> 7) & 31; b1 = (wk >> 15) & 31; b2 = (wk >> 20) & 31
+    base_r = if b1 == r2: b2 elif b2 == r2: b1 else: 0
+    if r3 == 0 || base_r == 0 || base_r == r2 || (lp_wr & ((1 as uint) << base_r)) != 0: continue
+    if r2 != r3 && !lp_dead_u(ws, tgp, fp, vp, n, k, r2): continue
+    rok, re = lp_range_ok(ws, tgp, fp, vp, n, hdr, back, i, k, r3); if !rok: continue
+    key = (iv_i << 16) | (off_r << 10) | (base_r << 4) | sh; hr = 0
+    for m..nsr { if sr_k[m] == key { hr = sr_r[m]; break } }
+    if hr == 0 && lo.nstep < 8:
+     hr = lp_alloc_gpr(fn_u, lp_u, &alloc_g, has_call, ws, tgp, fp, vp, n, hdr, back)
+     if hr != 0:
+      if is3a { lo.pre.add(hr, off_r, iv_r[iv_i]); lo.pre.slli(hr, hr, sh) } else { lo.pre.slli(hr, iv_r[iv_i], sh) }
+      lo.pre.add(hr, base_r, hr)
+      lo.step_pos[lo.nstep] = iv_p[iv_i]; lo.step_w[lo.nstep] = enc_i(0x13, hr, 0, hr, delta) as word; lo.nstep++
+      if nsr < 8 { sr_k[nsr] = key; sr_r[nsr] = hr; nsr++ }
+    if hr != 0 { lp_rew_range(ws, fp, k + 1, re, r3, hr); ws[i] = PDEAD; ws[j] = PDEAD; ws[k] = PDEAD; chg = true }
+ // T5b: Invariant FP-load (when loop has zero stores) & FX_RO pair hoisting
+ hl_k uint[8]; hl_r uint[8]; nhl = 0
+ for i in hdr..back:
+  if ws[i] == PDEAD: continue
+  if !has_st && fp[i] == 0:
+   w = ws[i] as uint; rd = (w >> 7) & 31
+   if (w & 0x7f) == 0x03 && rd != 0 && ((w >> 15) & 31) == FP:
+    u = next_live(ws, back + 1, i)
+    if u <= back && tp[u] == 0 && fp[u] == 0:
+     wu = ws[u] as uint; rmu, _ = gpr_rw(wu); oku, _ = rew_gpr_src(wu, rd, rd)
+     if oku && (rmu & ((1 as uint) << rd)) != 0 && lp_dead_u(ws, tgp, fp, vp, n, u, rd):
+      sig = w & ~(31 << 7); hr = 0
+      for m..nhl { if hl_k[m] == sig { hr = hl_r[m]; break } }
+      if hr == 0:
+       hr = lp_alloc_gpr(fn_u, lp_u, &alloc_g, has_call, ws, tgp, fp, vp, n, hdr, back)
+       if hr != 0 { lo.pre.emit(sig | (hr << 7)); if nhl < 8 { hl_k[nhl] = sig; hl_r[nhl] = hr; nhl++ } }
+      if hr != 0 { _, nw = rew_gpr_src(wu, rd, hr); ws[u] = nw as word; ws[i] = PDEAD; chg = true }
+  elif fmp[i] != NO && i + 1 < back && lo.npfx < 4:
+   rd = (fp[i] as uint) - 32; u = NO; lim_u = if i + 6 <= back: i + 6 else: back; oku = true
+   for m in (i + 2)..(lim_u + 1):
+    if ws[m] == PDEAD: continue
+    if tp[m] != 0 || fp[m] != 0 { oku = false; break }
+    wm_ = ws[m] as uint; opm = wm_ & 0x7f; if opm == 0x63 || opm == 0x6f { oku = false; break }
+    rm, wm = gpr_rw(wm_); if (rm & ((1 as uint) << rd)) != 0 { u = m; break }; if (wm & ((1 as uint) << rd)) != 0 { oku = false; break }
+   if oku && u != NO && rew_gpr_src(ws[u] as uint, rd, rd).0 && lp_dead_u(ws, tgp, fp, vp, n, u, rd):
+    hr = lp_alloc_gpr(fn_u, lp_u, &alloc_g, has_call, ws, tgp, fp, vp, n, hdr, back)
+    if hr != 0:
+     lo.pfx_fi[lo.npfx] = fmp[i]; lo.pfx_off[lo.npfx] = lo.pre.words.len; lo.pfx_reg[lo.npfx] = hr; lo.npfx++
+     lo.pre.nop(); lo.pre.nop(); _, nw = rew_gpr_src(ws[u] as uint, rd, hr); ws[u] = nw as word
+     ws[i] = PDEAD; ws[i + 1] = PDEAD; chg = true
+ chg

@@ -6,12 +6,26 @@ pub(super) fn parse_rf_ty(name: &str) -> Option<TyId> {
     name.strip_prefix("__rf$")?.parse::<u32>().ok().map(TyId)
 }
 
-pub(super) fn is_type_prop(prop: &str) -> bool {
-    matches!(prop, "name" | "kind" | "field_count" | "variant_count" | "is_signed" | "is_pointer" | "is_int" | "is_float")
+pub(super) enum PropSite { Const, Concrete, Reflected }
+
+impl PropSite {
+    pub fn of(arena: &Arena, base: ExprId, subst: &FxMap<String, TyId>) -> Self {
+        match arena.get_expr(base).0 {
+            Expr::Ident(n) if subst.contains_key(n) || parse_rf_ty(n).is_some() => Self::Reflected,
+            _ => Self::Concrete,
+        }
+    }
 }
 
-pub(super) fn is_any_type_prop(prop: &str) -> bool {
-    matches!(prop, "size" | "align" | "has_close") || is_type_prop(prop)
+pub(crate) fn is_any_type_prop(prop: &str) -> bool {
+    matches!(prop, "name" | "kind" | "field_count" | "variant_count" | "is_plain_enum" | "is_signed" | "is_pointer" |
+        "is_int" | "is_float" | "size" | "align" | "has_close")
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Member {
+    Field { ty: TyId, offset: u64 },
+    Variant { ty: TyId, fields: u64 },
 }
 
 #[derive(Clone)]
@@ -19,10 +33,15 @@ pub(super) struct FieldBind {
     pub var: String,
     pub idx_var: Option<String>,
     pub fname: String,
-    pub fty: TyId,
-    pub foff: u64,
+    pub member: Member,
     pub fidx: u64,
     pub scope_len: usize,
+}
+
+impl FieldBind {
+    pub fn kind(&self) -> &'static str {
+        match self.member { Member::Variant { .. } => "variant", Member::Field { .. } => "field" }
+    }
 }
 
 #[derive(Clone)]
@@ -42,6 +61,13 @@ pub(super) struct ExpCtx<'a> {
 }
 
 impl ExpCtx<'_> {
+    fn prop_site(&self, arena: &Arena, base: ExprId) -> PropSite {
+        if let Expr::Field { base: f, name } = arena.get_expr(base).0 && name == "type"
+            && let Expr::Ident(s) = arena.get_expr(*f).0 && self.find_field(s).is_some() {
+            return PropSite::Reflected;
+        }
+        PropSite::of(arena, base, self.subst)
+    }
     pub fn in_scope(&self, name: &str) -> bool { self.scope.iter().any(|s| s == name) }
     pub fn find_field(&self, name: &str) -> Option<&FieldBind> {
         let fb = self.fenv.iter().rev().find(|b| b.var == name)?;
@@ -58,7 +84,7 @@ fn expr_mentions_reflect(arena: &Arena, id: ExprId, is_type: &impl Fn(ExprId) ->
     let expr = |e| expr_mentions_reflect(arena, e, is_type);
     let block = |b: &[StmtId]| stmts_need_reflect(arena, b, is_type);
     match arena.get_expr(id).0 {
-        Expr::Field { base, name } => ((name == "fields" || is_any_type_prop(name)) && is_type(*base)) || expr(*base),
+        Expr::Field { base, name } => ((matches!(name.as_str(), "fields" | "variants") || is_any_type_prop(name)) && is_type(*base)) || expr(*base),
         Expr::Unary { inner, .. } | Expr::Deref(inner) | Expr::AddrOf(inner) | Expr::Cast { inner, .. } | Expr::Try(inner) => expr(*inner),
         Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } | Expr::Index { base: lhs, idx: rhs, .. } => expr(*lhs) || expr(*rhs),
         Expr::ChainedCmp { vals, .. } | Expr::ArrayLit(vals) => vals.iter().copied().any(expr),
@@ -205,6 +231,17 @@ pub(super) fn depth0_ctrl(arena: &Arena, stmts: &[StmtId]) -> (bool, bool) {
 }
 
 impl Checker<'_> {
+    pub(super) fn member_number(&self, fb: &FieldBind, name: &str) -> Option<u64> {
+        match (name, fb.member) {
+            ("index", _) => Some(fb.fidx),
+            ("field_count", Member::Variant { fields, .. }) => Some(fields),
+            ("offset", Member::Field { offset, .. }) => Some(offset),
+            ("size", Member::Field { ty, .. }) => Some(self.types.layout(ty).size),
+            ("align", Member::Field { ty, .. }) => Some(self.types.layout(ty).align),
+            _ => None,
+        }
+    }
+
     pub(super) fn intern_const_str(&mut self, bytes: &[u8]) -> u32 {
         if let Some(&idx) = self.const_str_map.get(bytes) { return idx; }
         let idx = self.const_strs.len() as u32;
@@ -226,17 +263,19 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn eval_type_prop(&mut self, ty: TyId, prop: &str, allow_has_close: bool) -> Option<(TyId, ConstVal)> {
+    pub(super) fn eval_type_prop(&mut self, ty: TyId, prop: &str, site: PropSite) -> Option<(TyId, ConstVal)> {
         if ty == self.types.error { return None; }
-        if let Ty::Enum(eid) = *self.types.get(ty) && self.types.enums[eid.0 as usize].variant_index(prop).is_some() { return None; }
+        if !matches!(site, PropSite::Reflected) && let Ty::Enum(eid) = *self.types.get(ty)
+            && self.types.enums[eid.0 as usize].variant_index(prop).is_some() { return None; }
         Some(match prop {
             "size" => (self.types.u64_, ConstVal::Int(self.types.layout(ty).size as i128)),
             "align" => (self.types.u64_, ConstVal::Int(self.types.layout(ty).align as i128)),
-            "has_close" if allow_has_close => (self.types.bool_, ConstVal::Int(i128::from(self.has_close(ty)))),
+            "has_close" if !matches!(site, PropSite::Const) => (self.types.bool_, ConstVal::Int(i128::from(self.has_close(ty)))),
             "name" => { let s = self.types.display(ty); let idx = self.intern_const_str(s.as_bytes()); (self.types.str_, ConstVal::Str(idx)) }
             "kind" => { let idx = self.intern_const_str(self.type_kind_str(ty).as_bytes()); (self.types.str_, ConstVal::Str(idx)) }
             "field_count" => (self.types.u64_, ConstVal::Int(match *self.types.get(ty) { Ty::Struct(sid) => self.types.structs[sid.0 as usize].fields.len() as i128, _ => 0 })),
             "variant_count" => (self.types.u64_, ConstVal::Int(match *self.types.get(ty) { Ty::Enum(eid) => self.types.enums[eid.0 as usize].variants.len() as i128, _ => 0 })),
+            "is_plain_enum" => (self.types.bool_, ConstVal::Int(i128::from(matches!(*self.types.get(ty), Ty::Enum(e) if !self.types.enums[e.0 as usize].is_tagged)))),
             "is_signed" => (self.types.bool_, ConstVal::Int(i128::from(matches!(*self.types.get(ty), Ty::Int { signed: true, .. })))),
             "is_pointer" => (self.types.bool_, ConstVal::Int(i128::from(matches!(*self.types.get(ty), Ty::Ptr { .. })))),
             "is_int" => (self.types.bool_, ConstVal::Int(i128::from(self.types.is_int(ty)))),
@@ -270,11 +309,12 @@ impl Checker<'_> {
                 self.resolve_unqual_type(ec.mi, n, span, false).ok().flatten()
             }
             Expr::Field { base, name } => {
-                if name == "type" && let Expr::Ident(fv) = arena.get_expr(*base).0 && let Some(fb) = ec.find_field(fv) { return Some(fb.fty); }
+                if name == "type" && let Expr::Ident(fv) = arena.get_expr(*base).0 && let Some(fb) = ec.find_field(fv)
+                    && let Member::Field { ty, .. } = fb.member { return Some(ty); }
                 let Expr::Ident(m) = arena.get_expr(*base).0 else { return None };
                 if ec.in_scope(m) || ec.find_field(m).is_some() { return None; }
                 let tmi = self.lookup_module(ec.mi, m)?;
-                if tmi != ec.mi && name.starts_with('_') { return None; }
+                if self.hidden(ec.mi, tmi, name) { return None; }
                 self.lookup_user_type(tmi, name)
             }
             Expr::GenericRef { base, type_args } => {
@@ -288,7 +328,7 @@ impl Checker<'_> {
                     Expr::Field { base: mb, name } => {
                         let Expr::Ident(m) = arena.get_expr(*mb).0 else { return None };
                         let tmi = self.lookup_module(ec.mi, m)?;
-                        if tmi != ec.mi && name.starts_with('_') { return None; }
+                        if self.hidden(ec.mi, tmi, name) { return None; }
                         (tmi, name.clone())
                     }
                     _ => return None,
@@ -321,17 +361,11 @@ impl Checker<'_> {
             }
             Expr::Field { base, name } => {
                 if let Expr::Ident(fv) = arena.get_expr(base).0 && let Some(fb) = ec.find_field(fv) {
-                    return match name.as_str() {
-                        "name" => Some((CtVal::Str(fb.fname.as_bytes().to_vec()), true)),
-                        "offset" => Some((CtVal::Int(fb.foff), true)),
-                        "index" => Some((CtVal::Int(fb.fidx), true)),
-                        "size" => Some((CtVal::Int(self.types.layout(fb.fty).size), true)),
-                        "align" => Some((CtVal::Int(self.types.layout(fb.fty).align), true)),
-                        _ => None,
-                    };
+                    if name == "name" { return Some((CtVal::Str(fb.fname.as_bytes().to_vec()), true)); }
+                    return self.member_number(fb, &name).map(|v| (CtVal::Int(v), true));
                 }
                 if is_any_type_prop(&name) && let Some(ty) = self.rf_eval_type(arena, base, ec)
-                    && let Some((rty, cv)) = self.eval_type_prop(ty, &name, true)
+                    && let Some((rty, cv)) = self.eval_type_prop(ty, &name, ec.prop_site(arena, base))
                 {
                     let v = match cv {
                         ConstVal::Int(v) if rty == self.types.bool_ => CtVal::Bool(v != 0),
@@ -345,9 +379,9 @@ impl Checker<'_> {
                     return Some((CtVal::Int(b.len() as u64), rf));
                 }
                 if let Expr::Ident(m) = arena.get_expr(base).0 && !ec.in_scope(m) && let Some(tmi) = self.lookup_module(ec.mi, m)
-                    && let Some(&(ct, raw, is_priv)) = self.consts[tmi].get(&name)
+                    && let Some(&(ct, raw, _)) = self.consts[tmi].get(&name)
                 {
-                    if is_priv && tmi != ec.mi { return None; }
+                    if self.hidden(ec.mi, tmi, &name) { return None; }
                     return Some((self.rf_const_to_ct(ct, raw)?, false));
                 }
                 None
@@ -410,8 +444,8 @@ impl Checker<'_> {
             Pattern::Variant { name, dot: false, binds } if binds.is_empty() => {
                 let (ct, raw) = if let Some((m, cn)) = name.split_once('.') {
                     let tmi = self.lookup_module(mi, m)?;
-                    let &(ct, raw, is_priv) = self.consts[tmi].get(cn)?;
-                    if is_priv && tmi != mi { return None; }
+                    let &(ct, raw, _) = self.consts[tmi].get(cn)?;
+                    if self.hidden(mi, tmi, cn) { return None; }
                     (ct, raw)
                 } else if let Some(&(ct, raw, _)) = self.consts[mi].get(name) { (ct, raw) }
                 else { let tmi = self.find_imported_mod_ro(mi, name, Self::has_const).ok()??; let &(ct, raw, is_priv) = self.consts[tmi].get(name)?; if is_priv && tmi != mi { return None; } (ct, raw) };
@@ -428,7 +462,8 @@ impl Checker<'_> {
 
     pub(super) fn rf_expand_te(&self, te: &TypeExpr, ec: &ExpCtx) -> TypeExpr {
         match te {
-            TypeExpr::Qual(m, n) if n == "type" && let Some(fb) = ec.find_field(m) => TypeExpr::Named(format!("__rf${}", fb.fty.0)),
+            TypeExpr::Qual(m, n) if n == "type" && let Some(fb) = ec.find_field(m)
+                && let Member::Field { ty, .. } = fb.member => TypeExpr::Named(format!("__rf${}", ty.0)),
             TypeExpr::Generic { module, name, args } => TypeExpr::Generic { module: module.clone(), name: name.clone(), args: args.iter().map(|a| self.rf_expand_te(a, ec)).collect() },
             TypeExpr::Ptr { is_const, inner } => TypeExpr::Ptr { is_const: *is_const, inner: Box::new(self.rf_expand_te(inner, ec)) },
             TypeExpr::Slice { is_const, inner } => TypeExpr::Slice { is_const: *is_const, inner: Box::new(self.rf_expand_te(inner, ec)) },

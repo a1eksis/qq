@@ -115,11 +115,11 @@ _is_clean(p str) bool:
   prev=c=='/'; i++
  true
 
-_norm_small(p str) str.Buf uses alloc:
- n=p.len; tmp byte[256]; ol=0
- abs=n>0&&p[0]=='/'
- if abs { tmp[0]='/'; ol=1 }
- keep=ol; i=keep
+// A normalized path fits in p.len bytes, except that empty input becomes ".".
+_norm_into(p str,out bytes) uint:
+ n=p.len; root=0
+ if is_abs(p)&&out.len>0 { out[0]='/'; root=1 }
+ keep=root; used=root; i=root
  while i<n:
   if p[i]=='/' { i++; continue }
   if p[i]=='.':
@@ -128,50 +128,37 @@ _norm_small(p str) str.Buf uses alloc:
    if p[j]=='/' { i=j+1; continue }
    if p[j]=='.'&&(j+1==n||p[j+1]=='/'):
     i=j+1; if i<n: i++
-    if ol>keep:
-     m=ol; while m>keep { m--; if m<256&&tmp[m]=='/': break }
-     ol=m
-    elif !abs:
-     if keep>0&&ol<256 { tmp[ol]='/'; ol++ }
-     if ol<=254 { tmp[ol]='.'; tmp[ol+1]='.'; ol+=2 }
-     keep=ol
+    // Leading .. and the root slash cannot be removed.
+    if used>keep:
+     while used>keep:
+      used--
+      if used<out.len&&out[used]=='/': break
+    elif root==0:
+     if keep>0&&used<out.len { out[used]='/'; used++ }
+     if used<out.len&&used+1<out.len { out[used]='.'; out[used+1]='.'; used+=2 }
+     keep=used
     continue
-  if ol>0&&ol<=256&&tmp[ol-1]!='/'&&ol<256 { tmp[ol]='/'; ol++ }
-  while i<n&&p[i]!='/':
-   if ol<256 { tmp[ol]=p[i]; ol++ }
-   i++
+  if used>root&&used<out.len { out[used]='/'; used++ }
+  while i<n&&used<out.len&&p[i]!='/':
+   out[used]=p[i]; used++; i++
   if i<n: i++
- if ol==0 { tmp[0]='.'; ol=1 }
- out=str.buf_with_cap(ol); if ol<=256: out.push(tmp[..ol] as str)
- out
+ if used==0&&out.len>0 { out[0]='.'; used=1 }
+ used
 
 /// Normalizes `p` lexically: collapses `//`, drops `.`, resolves `a/..`,
 /// preserves leading `/` for absolute paths and leading `..` for relative paths.
 norm(p str) str.Buf uses alloc:
  if _is_clean(p) { out=str.buf_with_cap(p.len); out.push(p); return out }
- if p.len<=256: return _norm_small(p)
- out=str.buf_with_cap(p.len)
- abs=is_abs(p)
- if abs: out.push_byte('/')
- // Leading .. and the root slash cannot be removed.
- keep=out.len; i=keep
- while i<p.len:
-  if p[i]=='/' { i++; continue }
-  if p[i]=='.':
-   j=i+1
-   if j==p.len: break
-   if p[j]=='/' { i=j+1; continue }
-   if p[j]=='.'&&(j+1==p.len||p[j+1]=='/'):
-    i=j+1; if i<p.len: i++
-    if out.len>keep:
-     n=out.len; while n>keep { n--; if out[n]=='/': break }
-     out.truncate(n)
-    elif !abs { if keep>0: out.push_byte('/'); out.push(".."); keep=out.len }
-    continue
-  s=i; while i<p.len&&p[i]!='/': i++
-  if out.len>0&&out[out.len-1]!='/': out.push_byte('/')
-  out.push(p[s..i]); if i<p.len: i++
- if out.len==0: out.push_byte('.')
+ if p.len<=256:
+  tmp byte[256]
+  n=_norm_into(p,tmp[..])
+  out=str.buf_with_cap(n)
+  if n<=tmp.len: out.push(tmp[..n] as str)
+  return out
+ // Initialize the writable slice in the result buffer for longer paths.
+ out=str.buf_with_cap(p.len); out.push(p)
+ n=_norm_into(p,out[..])
+ out.truncate(n)
  out
 
 /// Alias for `norm(p)`.
@@ -202,10 +189,14 @@ test "path helpers, norm, and is_safe_rel":
  assert(base("/a/b/")=="b"&&base("foo.qq")=="foo.qq"&&base("///")=="/"&&base("")=="")
  assert(ext("a/b.qq")==".qq"&&ext("a.tar.gz")==".gz"&&ext(".gitignore")==""&&ext(".a.b")==".b"&&ext("..")=="")
  assert(stem("a/b.qq")=="b"&&stem(".gitignore")==".gitignore"&&stem("a.tar.gz")=="a.tar")
- j1=join("a/","b"); j2=join("/","b"); j3=join("a","/b"); j4=join("","b"); j5=join("a",""); j6=join3("a","b/","c.qq")
- assert(j1.as_str()=="a/b"&&j2.as_str()=="/b"&&j3.as_str()=="/b"&&j4.as_str()=="b"&&j5.as_str()=="a"&&j6.as_str()=="a/b/c.qq")
- n1=norm("/a/b/..//./c/"); n2=norm("/../.."); n3=norm("a/.."); n4=norm("../a/../.."); n5=norm(""); n6=norm("a/../../b")
- assert(n1.as_str()=="/a/c"&&n2.as_str()=="/"&&n3.as_str()=="."&&n4.as_str()=="../.."&&n5.as_str()=="."&&n6.as_str()=="../b")
+ for row in [["a/","b","a/b"],["/","b","/b"],["a","/b","/b"],["","b","b"],["a","","a"]]:
+  got=join(row[0],row[1]); assert(got.as_str()==row[2])
+ joined=join3("a","b/","c.qq"); assert(joined.as_str()=="a/b/c.qq")
+ for row in [
+  ["/a/b/..//./c/","/a/c"],["/../..","/"],["a/..","."],
+  ["../a/../..","../.."],["","."],["a/../../b","../b"]
+ ]:
+  got=norm(row[0]); assert(got.as_str()==row[1])
  assert(is_safe_rel("a/b.qq")&&is_safe_rel("./pkg/x")&&is_safe_rel("dir/")&&is_safe_rel("a/..b"))
  assert(!is_safe_rel("")&&!is_safe_rel("/")&&!is_safe_rel(".")&&!is_safe_rel("./"))
  assert(!is_safe_rel("../a")&&!is_safe_rel("a/../b")&&!is_safe_rel("a/..")&&!is_safe_rel("a//b")&&!is_safe_rel("dir//"))
@@ -216,19 +207,24 @@ test "path helpers, norm, and is_safe_rel":
  for k..65 { if k>0: deep.push_byte('/'); deep.push_byte('a') }
  assert(!is_safe_rel(deep.as_str())&&is_safe_rel(deep[..127] as str))
  assert(parent("/a/b/c")=="/a/b"&&parent("x")==".")
- we1=with_ext("a/b.qq","c"); we2=with_ext("a/b.qq",".rs"); we3=with_ext("a/b.qq",""); we4=with_ext("a/b","qq"); we5=with_ext("a/.gitignore","bak")
- assert(we1.as_str()=="a/b.c"&&we2.as_str()=="a/b.rs"&&we3.as_str()=="a/b"&&we4.as_str()=="a/b.qq"&&we5.as_str()=="a/.gitignore.bak")
- // Adversarial edge cases: root escape, dotfiles, NUL bytes, Windows backslash, >256B dirty paths, SWAR boundaries.
- c1=clean("/usr/local/lib/qq/std/path.qq"); c2=clean("a/..b/c"); c3=clean("."); c4=clean("/"); c5=clean("///"); c6=clean("././."); c7=clean("a/."); c8=clean("..a/b")
- assert(c1.as_str()=="/usr/local/lib/qq/std/path.qq"&&c2.as_str()=="a/..b/c"&&c3.as_str()=="."&&c4.as_str()=="/"&&c5.as_str()=="/"&&c6.as_str()=="."&&c7.as_str()=="a"&&c8.as_str()=="..a/b")
- c9=clean("/../../../etc/passwd"); c10=clean("/a/b/../../../c"); c11=clean("a/b/../../../c"); c12=clean("///a///b///")
- c13=clean("/.gitignore"); c14=clean("12345678/.gitignore"); c15=clean("1234567/.."); c16=clean("12345678//a")
- assert(c9.as_str()=="/etc/passwd"&&c10.as_str()=="/c"&&c11.as_str()=="../c"&&c12.as_str()=="/a/b")
- assert(c13.as_str()=="/.gitignore"&&c14.as_str()=="12345678/.gitignore"&&c15.as_str()=="."&&c16.as_str()=="12345678/a")
- cnul=clean(nul[..] as str); assert(cnul.as_str()==nul[..] as str)
+ for row in [
+  ["a/b.qq","c","a/b.c"],["a/b.qq",".rs","a/b.rs"],["a/b.qq","","a/b"],
+  ["a/b","qq","a/b.qq"],["a/.gitignore","bak","a/.gitignore.bak"],
+  ["/","x","/"],["","x",""],["a/..","x","a/.."],["a/b.qq/","rs","a/b.rs"]
+ ]:
+  got=with_ext(row[0],row[1]); assert(got.as_str()==row[2])
+ // Already clean, including dotfiles and a NUL byte.
+ for p in ["/usr/local/lib/qq/std/path.qq","a/..b/c",".","/","..a/b","/.gitignore","12345678/.gitignore",nul[..] as str]:
+  got=clean(p); assert(got.as_str()==p)
+ for row in [
+  ["///","/"],["././.","."],["a/.","a"],["/../../../etc/passwd","/etc/passwd"],
+  ["/a/b/../../../c","/c"],["a/b/../../../c","../c"],["///a///b///","/a/b"],
+  ["1234567/..","."],["12345678//a","12345678/a"]
+ ]:
+  got=clean(row[0]); assert(got.as_str()==row[1])
  assert(!is_safe_rel("\\a")&&!is_safe_rel("C:\\foo")&&!is_safe_rel("a\\..\\b")&&!is_safe_rel("a/b/\x00"))
- long_d=str.buf_new(); for _..70 { long_d.push("ab/../cd/") }
- clong=clean(long_d.as_str()); assert(clong.len==209&&str.starts_with(clong.as_str(),"cd/cd/"))
- we6=with_ext("/","x"); we7=with_ext("","x"); we8=with_ext("a/..","x"); we9=with_ext("a/b.qq/","rs")
- assert(we6.as_str()=="/"&&we7.as_str()==""&&we8.as_str()=="a/.."&&we9.as_str()=="a/b.rs")
+ // Exercise the same reduction on both sides of the 256-byte scratch limit.
+ for n in [28,70]:
+  src=str.repeat("ab/../cd/",n); want=str.repeat("/cd",n)
+  got=clean(src.as_str()); assert(got.as_str()==want.as_str()[1..])
  assert(ext(".")==""&&ext("a/..")==""&&ext("a/b.qq/")==".qq"&&stem(".")=="."&&stem("a/..")==".."&&!is_safe_rel("./.")&&!is_safe_rel("././")&&is_safe_rel("a/..."))

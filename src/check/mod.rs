@@ -3,6 +3,7 @@ mod call;
 mod capture;
 mod closure;
 mod collect;
+mod compat;
 mod consts;
 mod defaults;
 mod destruction;
@@ -267,6 +268,7 @@ impl Checked {
             let ImportItems::List(items) = &imp.items else { continue };
             if !items.iter().any(|(n, _)| n == name) { continue; }
             let Some(tmi) = imp.target else { continue };
+            if self.program.modules[tmi].hides(&self.program.modules[from_mod], name) { continue; }
             if let Some(&(ct, v, _)) = self.consts.get(&(tmi, name.to_string())) {
                 if sel.is_some_and(|(pm, _, _)| pm != tmi) { return None; }
                 sel = Some((tmi, ct, v));
@@ -278,6 +280,7 @@ impl Checked {
             if imp.items != ImportItems::All { continue; }
             let Some(tmi) = imp.target else { continue };
             if tmi == from_mod { continue; }
+            if self.program.modules[tmi].hides(&self.program.modules[from_mod], name) { continue; }
             if let Some(&(ct, v, _)) = self.consts.get(&(tmi, name.to_string())) {
                 if glob.is_some_and(|(pm, _, _)| pm != tmi) { return None; }
                 glob = Some((tmi, ct, v));
@@ -313,4 +316,5 @@ pub fn vec_buf_elem_with<'a>(
 }
 
 pub use collect::{check, check_with_opts};
+pub(crate) use reflect::is_any_type_prop;
 pub use sigs::SigsOpts;

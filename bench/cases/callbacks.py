@@ -132,3 +132,56 @@ CASES += [
          must_contain=("cleanup of 'g' invalidated by mutation of 'v'", "E123", "only conditionally closed"),
          must_not_contain_re=r"cleanup of 'w' invalidated", selfhost_strict=True),
 ]
+
+
+# An exact selector returns a view of b. A reassigned or unknown callback
+# can return either argument, so both mutations must invalidate the result.
+def _result_pair(name, source):
+    for owner in ("a", "b"):
+        stale = owner == "b" or name in ("rebound", "unknown")
+        required = (f"use of 'view' invalidated by mutation of '{owner}'",) if stale else ()
+        if name == "unknown":
+            required += ("E122", "function pointer call (may store in a global)")
+        yield Case(f"ownership_callback_result_{name}_mutate_{owner}", "temporal", "check",
+                   "err:E130" if stale else "pass", source.replace("@", owner),
+                   must_contain=required, allow_extra=("E122",) if name == "unknown" else (),
+                   selfhost_strict=True)
+
+
+_SELECT = """import std/str
+first(x,y str) str: x
+second(x,y str) str: y
+"""
+_RELAY = """relay(x,y str) str:
+ cb=second
+ _=cb(y,x)
+ cb(x,y)
+"""
+for name, params, call in (
+    ("alias", "", "cb=second\n view=cb(x,y)"),
+    ("relay", "", "select=relay\n view=select(x,y)"),
+    ("rebound", "flag bool", "cb=second\n if flag: cb=first\n view=cb(x,y)"),
+    ("unknown", "cb fn(str,str) str", "view=cb(x,y)"),
+):
+    CASES += _result_pair(name, _SELECT + (_RELAY if name == "relay" else "") + f"""run({params}) uint uses alloc:
+ a=str.repeat("a",1)
+ b=str.repeat("b",1)
+ x=a.as_str()
+ y=b.as_str()
+ {call}
+ @.push("!")
+ view.len
+""")
+
+CASES += _result_pair("array", """struct Leaf: n uint
+Leaf.close(): _=n
+take(a Leaf[2]) uint: a[0].n
+second(x,y const []Leaf) const []Leaf: y
+run() uint:
+ a=[Leaf{2},Leaf{5}]
+ b=[Leaf{3},Leaf{4}]
+ cb=second
+ view=cb(a,b)
+ _=take(@)
+ view[0].n
+""")

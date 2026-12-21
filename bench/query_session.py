@@ -23,11 +23,15 @@ def session(qq, cwd, *entries, std=ROOT / "std", expected_stderr=b""):
         proc = subprocess.Popen([qq, "serve", *entries], cwd=cwd, env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
 
-        def request(line, fresh=False):
+        def request(cmd, fresh=False):
+            # An argv tuple preserves spaces within a specialization such as id<(uint, bool)>.
+            line = cmd if isinstance(cmd, str) else " ".join(cmd)
             if fresh:
                 rows = line.startswith(("impact ", "refs ", "find "))
                 structured = line in ("c", "safety", "cost") or line.startswith(("ownership ", "cost ")) or rows
-                args = [*line.split(), "--json"] if structured else line.split()
+                args = cmd.split() if isinstance(cmd, str) else list(cmd)
+                if structured:
+                    args.append("--json")
                 roots = () if line.startswith("find ") else entries
                 one = subprocess.run([qq, *args, *roots], cwd=cwd, env=env, capture_output=True, timeout=15)
                 assert one.stderr == expected_stderr, (line, one.stderr[:500])
@@ -63,9 +67,13 @@ def session(qq, cwd, *entries, std=ROOT / "std", expected_stderr=b""):
 
 
 def same(query, *requests):
+    # Files stay fixed for this batch. Replay every live request against one fresh answer per command.
+    expected = {}
     for cmd in requests:
         live = query(cmd)
-        cold = query(cmd, True)
+        if cmd not in expected:
+            expected[cmd] = query(cmd, True)
+        cold = expected[cmd]
         assert live == cold, (cmd, str(live)[:400], str(cold)[:400])
     return live
 
@@ -94,6 +102,15 @@ def check_import_targets(qq, cwd):
                 assert [(h["file"], h["line"], h["in"]) for h in hits] == [("main.qq", 3, "main")]
                 assert same(query, "refs " + name + " --count")["out"] == 1
                 assert same(query, "impact " + name + " --count")["out"] == 1
+
+        # A wildcard cannot bind an inaccessible SDK helper ahead of a public peer.
+        (sdk / "prices.qq").write_text("pkg local() uint: 3\n")
+        entry.write_text("import std/prices.*\nimport amount.*\nmain() uint: local()\n")
+        assert same(query, "c")["ok"]
+        assert same(query, "refs prices.local")["out"] == []
+        assert same(query, "refs amount.local --count")["out"] == 1
+        hints = same(query, "x main")["out"]
+        assert "amount.local()" in hints and "prices.local()" not in hints, hints
 
         # A cached caller must re-resolve both the imported bound and the call under .len.
         entry.write_text("import shape.*\nread(a byte[Header.size]) uint: a.len\nmain():\n n=read(make())\n assert(n==make().len)\n")
@@ -213,6 +230,13 @@ def check_project_changes(qq, cwd):
     # Relative and implicit roots still depend on the manifest above cwd.
     (src / "helper.qq").write_text("value() uint: 1\n")
     entry.write_text("import helper\nmain(): _=helper.value()\n")
+    # The entry may have a closer manifest than the one that selected it.
+    with session(qq, cwd) as query:
+        assert same(query, "c", "c")["ok"]
+        inner.write_text('entry="../outside.qq"\n')
+        assert not same(query, "c")["ok"]
+        inner.write_bytes(b"")
+        assert same(query, "c")["ok"]
     for roots in ((), (entry.name,)):
         with session(qq, entry.parent, *roots) as query:
             assert same(query, "c")["ok"]
@@ -259,6 +283,22 @@ def check_project_changes(qq, cwd):
             path.write_bytes(data)
             os.utime(path, ns=(stamp, stamp))
             assert same(query, "c")["ok"] == valid
+
+    # Reuse the unchanged suffix only while a root edit keeps package membership intact.
+    lib = src / "group" / "data" / "lib.qq"
+    lib.parent.mkdir(parents=True)
+    lib.write_text("pkg value() uint: 7\n")
+    boundary = lib.parent.parent / "qq.toml"
+    with session(qq, cwd, "src/app/main.qq", "src/group/data/lib.qq") as query:
+        for tag in ("", "pkg ", ""):
+            for delta in ("", "+1", "+2", ""):
+                entry.write_text(f"{tag}read() uint: lib.value(){delta}\nmain() uint: read()\n")
+                assert same(query, "c", "x read", "c")["ok"]
+        boundary.write_text('src="data"\n')
+        entry.write_text("main() uint: lib.value()\n")
+        assert not same(query, "c")["ok"]
+        boundary.unlink()
+        assert same(query, "c")["ok"]
 
 
 def check_root_edits(qq, cwd):
@@ -455,9 +495,17 @@ Box.value() T: val
 Tag<T>.present() bool: match self { Tag.Some(_): true, Tag.End: false }
 echo(x Tag<Box<byte>>) Tag<Box<byte>>: x
 Box<X>.other<U>(x U) U: x
+note() str: r"first
+// final"
+label() str.Buf uses alloc: f"one={
+1
+}"
 """ + f"const NOTE={literal}\n")
     symbol = subprocess.check_output([qq, "sym", "NOTE", "--json", "main.qq"], cwd=cwd, timeout=10)
     assert json.loads(symbol)["src"] == f"const NOTE={literal}\n"
+    with session(qq, cwd, "main.qq") as query:
+        assert 'r"first\n// final"' in same(query, "x note")["out"]
+        assert 'f"one={\n1\n}"' in same(query, "x label")["out"]
     for flags in (["--no-deps"], [], ["--layout"]):
         raw = subprocess.check_output([qq, "sigs", "--json", *flags, "main.qq"], cwd=cwd, timeout=10)
         mods = {m["name"]: m for m in json.loads(raw)["modules"]}
@@ -482,6 +530,18 @@ Box<X>.other<U>(x U) U: x
     dep.unlink()
 
 
+def full_ownership(query, name, sig):
+    # The full view and the original short reply have separate cache entries.
+    command = ("ownership", name)
+    full = same(query, (*command, "--full"))
+    brief = same(query, command)
+    row, = same(query, ("cost", "--fn", name))["functions"]
+    assert row.pop("kind") == "fn"
+    assert full == {**brief, **row, "sig": sig}, full
+    assert query((*command, "--full")) == full and query(command) == brief
+    return full
+
+
 def check_cost(qq, cwd):
     main, helper = cwd / "main.qq", cwd / "helper.qq"
     main.write_text("import helper as h\npeek() uint: h.Box{7}.peek()\nid<T>(x T) T: x\n"
@@ -497,6 +557,7 @@ def check_cost(qq, cwd):
             assert result["ok"], result
             row, = result["functions"]
             assert row["name"] == "helper.Box.peek"
+            full_ownership(query, "helper.Box.peek", "Box.peek() uint")
             assert row["inferred_effects"] == (["div"] if expr == "n/2" else [])
             if expr == "n":
                 frame = row["frame_est_bytes"]
@@ -514,7 +575,56 @@ def check_cost(qq, cwd):
     helper.unlink()
 
 
+def check_specializations(qq, cwd):
+    main, helper = cwd / "main.qq", cwd / "helper.qq"
+    helper.write_text("struct Other: n uint\n")
+    source = """import helper as h
+struct Item: n uint
+Item.close(): n=0
+struct Box<T>: t T
+Box<T>.get() T: t
+id<T>(x T) T: x
+main():
+ item=id(Item{1})
+ box=Box<uint>{2}
+ assert(id(box.get())==2)
+ pair=id((1,true))
+ assert(id("qq")=="qq")
+"""
+    main.write_text(source)
+    with session(qq, cwd, main.name) as query:
+        owner = "main.id<Item>"
+        row = full_ownership(query, owner, "id<T>(x T) T")
+        assert row["return_owning"] and row["takes_ownership"] == ["x"]
+        assert full_ownership(query, "main.id<str>", "id<T>(x T) T")["return_from"] == ["x"]
+        scalar = full_ownership(query, "main.id<uint>", "id<T>(x T) T")
+        assert not scalar["return_owning"] and "takes_ownership" not in scalar
+        full_ownership(query, "main.Box<uint>.get", "Box<T>.get() T")
+        pair = "main.id<(uint, bool)>"
+        assert full_ownership(query, pair, row["sig"])["name"] == pair
+        for cmd in ("ownership", "cost --fn"):
+            for bad in ("main.id<bool>", "id<uint>", "main.id<uint"):
+                assert same(query, f"{cmd} {bad}")["query"] == bad
+            assert not query(f"{cmd} {pair} extra")["ok"]
+        # Renaming an imported type can change the spelling of existing labels.
+        helper.write_text("struct Item: n uint\n")
+        main.write_text(source + " other=id(h.Item{1})\n nested=id(Box<h.Item>{h.Item{2}})\n")
+        for cmd in ("ownership", "cost --fn"):
+            assert same(query, f"{cmd} {owner}")["query"] == owner
+        names = {r["name"] for r in query("cost --fn id")["functions"]}
+        assert {"main.id<main.Item>", "main.id<helper.Item>", "main.id<Box<helper.Item>>"} <= names
+        assert full_ownership(query, "main.id<main.Item>", row["sig"]) == {**row, "name": "main.id<main.Item>"}
+        for name in ("main.id<helper.Item>", "main.id<Box<helper.Item>>"):
+            other = full_ownership(query, name, row["sig"])
+            assert not other["return_owning"] and "takes_ownership" not in other
+        main.write_text(source)
+        helper.write_text("struct Other: n uint\n")
+        assert full_ownership(query, owner, row["sig"]) == row
+    helper.unlink()
+
+
 def check(qq, cwd):
+    check_specializations(qq, cwd)
     check_sigs(qq, cwd)
     check_cost(qq, cwd)
     main = cwd / "main.qq"
@@ -538,6 +648,16 @@ def check(qq, cwd):
     with session(qq, ROOT, "std/csv.qq") as query:
         row = same(query, "ownership Reader.next_row")
         assert row["may_store"] == [{"into": "out", "from": ["self"]}] and not row["return_from"]
+    for name in ("bytes.Reader.take", "str.buf_with_cap", "gzip_enc.Encoder.write"):
+        with session(qq, ROOT, "std/" + name.split(".")[0] + ".qq") as query:
+            sig = same(query, "find " + name)["out"][0]["sig"]
+            info = full_ownership(query, name, sig)
+            if name.endswith("take"):
+                assert info["return_field"] == "src" and info["scalar_only"] == ["self"]
+            elif name.endswith("cap"):
+                assert info["return_owning"] and info["alloc_sites"] == 1
+            else:
+                assert "alloc" in info["inferred_effects"] and info["alloc_sites"] == 0
     # Reuse the same checked function IDs across changes of result provenance.
     with session(qq, cwd, main.name) as query:
         header = ("struct View: src str, n uint\n"
@@ -557,6 +677,8 @@ def check(qq, cwd):
         assert same(query, "ownership fresh")["return_owning"]
         assert same(query, "ownership mem.Arena.dup")["arena_from"] == ["self"]
         assert "generic" in same(query, "ownership alias")["err"]
+        assert "generic" in same(query, "ownership alias --full")["err"]
+        assert not query("ownership View.pick --full extra")["ok"]
         assert not same(query, "ownership unknown")["ok"]
         main.write_text(header.replace("n++", "src=other") + "src\n")
         replaced = same(query, "ownership View.pick")
@@ -585,6 +707,17 @@ def check(qq, cwd):
         main.write_text(leaf + "struct Wrap<T>: value T\n"
                         "take(a Wrap<Leaf>,b Wrap<uint>,p *Leaf,view []Leaf) uses io: _=b.value\n")
         assert same(query, "ownership take")["takes_ownership"] == ["a"]
+        # Checking appends default arguments. The signature preserves what the caller wrote.
+        main.write_text("band(n uint,lo uint=1,hi uint=100) bool: lo<=n<=hi\n"
+                        "edge(n uint=5) uint: n+1\n"
+                        "pkg worker(n uint) uint req band(n,hi=edge()) ens band(ret): n\n")
+        sig = "pkg worker(n) uint req band(n, hi=edge()) ens band(ret)"
+        assert sig in same(query, "s")["out"]
+        full_ownership(query, "worker", sig)
+        assert sig in same(query, "s")["out"]
+        main.write_text("give(b str.Buf,ok bool) str.Buf!empty uses alloc:\n if !ok: fail empty\n b\n")
+        info = same(query, "ownership give --full")
+        assert info["takes_ownership"] == info["return_from"] == ["b"] and info["return_owning"]
         for kind in ("str", "bytes", "*uint", "const []byte"):
             main.write_text(
                 f"struct Cell: v {kind}\n"

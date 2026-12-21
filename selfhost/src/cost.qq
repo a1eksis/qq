@@ -1,82 +1,128 @@
 /// Static resource estimates for checked source functions and tests in requested files.
-import tys.*
+import ast.*; import tys.*
 
 const USAGE="usage: qq cost [--fn Name] [--json] [files...]"
 
-_types(sm *Sema, start, n uint, out *Buf):
+_types(sm *Sema, start, n uint, out *Buf,labels *map.StrMap):
  if n == 0: return
+ if labels.len==0:
+  for d in sm.ctx.decls:
+   if d.kind in DK_STRUCT,DK_ENUM,DK_IFACE:
+    labels.set(d.name,labels.has(d.name) as uint)
  out.push_byte('<')
  for j..n:
   if j > 0: out.push_byte(',')
-  out.push(sm.fmt_ty(sm.substs[start + j].ty))
+  out.push(sm.fmt_ty(sm.substs[start + j].ty,labels))
  out.push_byte('>')
 
-_name(sm *Sema, f const *FnInfo, out *Buf):
+_name(sm *Sema, f const *FnInfo, out *Buf,labels *map.StrMap):
  if f.is_test { out.push(f.name); return }
  out.push(sm.ctx.mods[f.module].name); out.push_byte('.')
  if f.decl == 0:
-  out.push(f"<lambda@{f.line}:{f.col}>"); _types(sm, f.sub_s, f.sub_n, out)
+  out.push(f"<lambda@{f.line}:{f.col}>"); _types(sm, f.sub_s, f.sub_n, out,labels)
   return
  fd = sm.ctx.fndecls[(f.decl as uint) - 1]
  rn = f.sub_n - fd.tp_n
  if fd.recv.len > 0:
-  out.push(fd.recv); _types(sm, f.sub_s, rn, out); out.push_byte('.')
- out.push(fd.name); _types(sm, f.sub_s + rn, fd.tp_n, out)
+  out.push(fd.recv); _types(sm, f.sub_s, rn, out,labels); out.push_byte('.')
+ out.push(fd.name); _types(sm, f.sub_s + rn, fd.tp_n, out,labels)
 
-_json(f const *FnInfo, c const *safety_stack.Cost, path, name str, out *Buf):
+// Match the label we actually emitted. A short type name can denote distinct
+// checked types in different modules, so reject duplicate spellings.
+resolve(sm *Sema,query str) (uint,uint,str) uses alloc mem:
+ if query.len==0: return (0,NO,"")
+ angle=str.index_of_byte(query,'<') ?? query.len
+ if angle==query.len:
+  decl,msg=impact.resolve_fn(sm.ctx,query)
+  return (decl,NO,msg)
+ prefix=query[..angle]
+ dot=str.last_index_of_byte(prefix,'.') ?? prefix.len
+ if dot==prefix.len: return (0,NO,"expected a qualified name from qq cost")
+ base=prefix[dot+1..]
+ suffix=if query[query.len-1]=='>': "" else: query[(str.last_index_of_byte(query,'.') ?? 0)+1..]
+ // Discard temporary fmt_ty strings after comparing the labels.
+ mark=sm.ctx.sp.mark()
+ defer sm.ctx.sp.rewind(mark)
+ id=NO
+ label=str.buf_new()
+ labels=map.str_new()
+ for i..sm.fns.len:
+  if !sm.fns[i].is_mono || sm.fns[i].decl==0: continue
+  f=sm.fns[i]
+  fd=&sm.ctx.fndecls[(f.decl as uint)-1]
+  if (if fd.rtp_n>0: fd.recv else: fd.name)!=base: continue
+  if suffix.len>0 && fd.name!=suffix: continue
+  label.clear()
+  _name(sm,&f,&label,&labels)
+  if label.as_str()!=query: continue
+  if id!=NO: return (0,NO,"ambiguous specialization")
+  id=i
+ if id==NO: return (0,NO,"specialization not found, select a qualified name from qq cost")
+ (sm.fns[id].decl as uint,id,"")
+
+_json_header(f const *FnInfo, path, name str, out *Buf):
  out.push("{\"file\":"); sigs.push_jstr(out, path)
  out.push(f",\"line\":{f.line},\"col\":{f.col}")
  out.push(",\"kind\":"); sigs.push_jstr(out, if f.is_test: "test" elif f.decl == 0: "lambda" else: "fn")
  out.push(",\"name\":"); sigs.push_jstr(out, name)
- out.push(",\"inferred_effects\":"); sigs.push_eff_json(out, f.inf_eff)
- out.push(f",\"frame_est_bytes\":{c.frame},\"stack_est_bytes\":")
- if n = c.stack: out.push_u64(n)
- else: out.push("null")
- out.push(f",\"alloc_sites\":{c.alloc_sites},\"realloc_sites\":{c.realloc_sites}")
- out.push(if c.indirect: ",\"has_indirect_call\":true" else: ",\"has_indirect_call\":false")
- out.push(if f.calls_extern: ",\"calls_extern\":true}" else: ",\"calls_extern\":false}")
+
+push_metrics(sp *pool.Pool,f const *FnInfo,c const *safety_stack.Cost,json bool,out *Buf) uses alloc:
+ if json:
+  out.push(",\"inferred_effects\":"); sigs.push_eff_json(out, f.inf_eff)
+  out.push(f",\"frame_est_bytes\":{c.frame},\"stack_est_bytes\":")
+  if n = c.stack: out.push_u64(n)
+  else: out.push("null")
+  out.push(f",\"alloc_sites\":{c.alloc_sites},\"realloc_sites\":{c.realloc_sites}")
+  out.push(if c.indirect: ",\"has_indirect_call\":true" else: ",\"has_indirect_call\":false")
+  out.push(if f.calls_extern: ",\"calls_extern\":true" else: ",\"calls_extern\":false")
+ else:
+  out.push(f" frame~{c.frame} stack~")
+  if n = c.stack: out.push_u64(n)
+  else: out.push_byte('?')
+  out.push(f" alloc_sites={c.alloc_sites} realloc_sites={c.realloc_sites} ")
+  out.push(pkg_audit.eff_fmt(sp, f.inf_eff))
+  if c.indirect: out.push(" indirect")
+  if f.calls_extern: out.push(" extern")
 
 report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out *Buf, query str="") bool uses io alloc mem:
  ctx = sm.ctx
  if ctx.errs > 0:
   if json: autofix.check_json(ctx,true,0,"","",out,false)
   return false
- decl = 0
- if query.len > 0:
-  target,msg = impact.resolve_fn(ctx,query)
-  if msg.len > 0:
-   if json: cli_aux.query_error_json(query,msg,out)
-   else: _=cli_aux.query_error(query,msg,false)
-   return false
-  decl = target
- use roots = if decl == 0: source_path.roots(&ctx.sp,files) else: map.str_new()
+ decl,id,msg = resolve(sm,query)
+ if msg.len > 0:
+  if json: cli_aux.query_error_json(query,msg,out)
+  else: _=cli_aux.query_error(query,msg,false)
+  return false
  if costs.len == 0: safety_stack.estimates(sm, costs)
+ // The session keeps only the rendered bytes and numeric estimates.
+ mark=ctx.sp.mark()
+ defer ctx.sp.rewind(mark)
+ use roots = if decl == 0: source_path.roots(&ctx.sp,files) else: map.str_new()
+ labels=map.str_new()
  use label = str.buf_new()
  if json: out.push("{\"ok\":true,\"functions\":[")
  first = true
  for i..sm.fns.len:
+  if id!=NO && i!=id: continue
   if decl != 0 && (sm.fns[i].decl as uint) != decl: continue
   f = sm.fns[i]
   if f.decl == 0 && !f.is_test && drop_plan.is_helper(sm, i): continue
   path = ctx.files[f.file].path
   if decl == 0 && !roots.has(path): continue
-  label.clear(); _name(sm, &f, &label)
+  label.clear()
+  if id!=NO: label.push(query)
+  else: _name(sm,&f,&label,&labels)
   c = &costs[i]
   if json:
    if !first: out.push_byte(',')
-   _json(&f, c, path, label.as_str(), out)
+   _json_header(&f, path, label.as_str(), out)
    first = false
   else:
    out.push(f"{path}:{f.line} ")
    if f.is_test { out.push("test "); sigs.push_jstr(out, label.as_str()) }
    else: out.push(label.as_str())
-   out.push(f" frame~{c.frame} stack~")
-   if n = c.stack: out.push_u64(n)
-   else: out.push_byte('?')
-   out.push(f" alloc_sites={c.alloc_sites} realloc_sites={c.realloc_sites} ")
-   out.push(pkg_audit.eff_fmt(&ctx.sp, f.inf_eff))
-   if c.indirect: out.push(" indirect")
-   if f.calls_extern: out.push(" extern")
-   out.push_byte('\n')
+  push_metrics(&ctx.sp,&f,c,json,out)
+  out.push_byte(if json: '}' else: '\n')
  if json: out.push("]}\n")
  true

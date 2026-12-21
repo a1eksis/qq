@@ -5,11 +5,12 @@ mark_born(sc *SCtx, v uint) { if sc.cloop > 0 && v < sc.born.len && sc.born[v] =
 
 _scalar(sm *Sema,ty uint) bool: ty!=NO && (sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT,K_STR)
 
-// A forwarding helper may issue several calls, all through the same
-// parameter and buffer field. Only narrow an active loop reservation.
-forwarded(sm *Sema,id,key uint) uint:
- ctx=sm.ctx; call=key^(1<<30)
+// Keep the caller's owner as we follow the helper's parameter through wrappers.
+forwarded(sc *SCtx,id,key uint) uint:
+ sm=sc.sm; ctx=sm.ctx; call=key^(1<<30)
  if call>=ctx.exprs.len || (id!=NO && !(sm.einfo[id].rk in RK_LOCAL,RK_SELF)): return 0
+ root=if id!=NO && sm.einfo[id].rk==RK_LOCAL: sm.einfo[id].r1 else: sc.self_vid
+ if root==NO: return 0
  // A wrapper has just one successor. Doubling checkpoints catch short cycles early.
  checkpoint=NO
  for step in 1..=sm.fns.len:
@@ -59,7 +60,8 @@ forwarded(sm *Sema,id,key uint) uint:
     base=&sm.einfo[ctx.exprs[target].a]
     if base.rk!=RK_LOCAL || base.r1!=param: return 0
    next=sm.einfo[target].r2+1
-   if slot!=0 && slot!=next: return 0
+   // Check each distinct run here. The caller checks the final field.
+   if slot!=0 && slot!=next && safety_index.iter_conflict(sc,root,slot,NO): return 0
    slot=next
   if slot!=0: return slot
  0

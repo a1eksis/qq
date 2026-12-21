@@ -107,6 +107,9 @@ impl Checker<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access { Shared, Exclusive, Transfer }
+
 #[derive(Default)]
 struct Operand {
     borrows: Vec<PlaceBorrow>,
@@ -123,8 +126,10 @@ fn alias_overlap(a: &str, b: &str) -> bool {
 }
 
 impl Operand {
-    fn conflicts(&self, root: &str, path: &str, mutable: bool) -> bool {
-        self.borrows.iter().any(|(r, _, p, m)| (*m || mutable) && root == r && alias_overlap(path, p))
+    fn conflicts(&self, root: &str, path: &str, access: Access) -> bool {
+        // Two moves of the same local are already diagnosed as E123.
+        self.borrows.iter().any(|(r, _, p, k)|
+            (*k != access || access == Access::Exclusive) && root == r && alias_overlap(path, p))
     }
 }
 
@@ -142,7 +147,7 @@ impl Checker<'_> {
             _ => None,
         };
         for o in self.expr_owners(arena, base, sum, sc, st).0 {
-            out.push((format!("#{o}"), sc.name_of(o).to_string(), via.clone().unwrap_or_default(), mutable));
+            out.push((format!("#{o}"), sc.name_of(o).to_string(), via.clone().unwrap_or_default(), mutable.into()));
         }
     }
 
@@ -241,9 +246,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_iter_write(&mut self, sc: &mut SCtx, (owner, index): (VarId, Option<usize>), via: Option<TyId>, key: u32, span: Span) {
-        if sc.iter_owners.iter().any(|&((v, slot), copy)|
-            v == owner && slot.zip(index).is_none_or(|(a, b)| a == b) && (via.is_none() || via != copy)
-        ) {
+        if sc.iter_conflict(owner, index, via) {
             let msg = format!("cannot mutate '{}' while iterating over it", sc.name_of(owner));
             self.emit_e130(sc, key, span, msg, None, None);
         }
@@ -258,7 +261,7 @@ impl Checker<'_> {
         let Some(v) = sc.lookup(n) else { return };
         if !st.param_alias.contains(&v) { return; }
         // An alias cannot prove a disjoint write slot. The direct check reports v if reserved.
-        if sc.iter_owners.iter().any(|&((root, _), _)| root == v) { return; }
+        if sc.iter_conflict(v, None, None) { return; }
         for (root, whole) in st.pointer_targets(v) {
             let slot = (whole && self.scalar_storage(base)).then_some(f);
             self.check_iter_write(sc, (root, slot), None, key, span);
@@ -266,23 +269,19 @@ impl Checker<'_> {
     }
 
     pub(super) fn array_view(&self, id: ExprId, dest: TyId) -> bool {
-        self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && dest != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(dest))
-    }
-
-    fn call_array_view(&self, id: ExprId, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> bool {
-        self.is_ty(id, |t| matches!(t, Ty::Array { .. }))
-            && self.call_param_type(callee, res, pi).is_some_and(|ty| self.array_view(id, ty))
+        dest != NO_TY && self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.types.is_slice_like(self.types.unwrap_opts(dest))
     }
 
     pub(super) fn push_arg_mutations(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, (callee, res, pi): (ExprId, Option<&ExprRes>, usize), arena_arg: bool, muts: &mut Vec<PlaceBorrow>) {
         if !arena_arg && self.call_arg_is_mut(callee, res, pi) {
             self.push_arg_borrows(arena, id, true, sum, sc, st, muts);
-            if self.call_array_view(id, callee, res, pi) { self.push_keys(arena, id, true, sc, st, muts); }
+            let dest = self.array_param_type(id, callee, res, pi);
+            if self.array_view(id, dest) { self.push_keys(arena, id, true, sc, st, muts); }
         } else if self.is_escape_expr_ty(id) {
             let start = muts.len();
             self.push_arg_borrows(arena, id, false, sum, sc, st, muts);
             let mut k = start;
-            while k < muts.len() { if muts[k].3 { k += 1; } else { muts.swap_remove(k); } }
+            while k < muts.len() { if muts[k].3 != Access::Shared { k += 1; } else { muts.swap_remove(k); } }
         }
     }
 
@@ -379,7 +378,7 @@ impl Checker<'_> {
         let sig = &self.fns[f.0 as usize];
         if sig.recv.is_none() && sig.recv_enum.is_none() { return None; }
         let arena_slot = !sum.closes_slot(f, 0) && !sum.arena_mutates_slot(f, 0);
-        Some(((format!("#{vid}"), "self".into(), String::new(), sum.mutates_receiver(f)), arena_slot))
+        Some(((format!("#{vid}"), "self".into(), String::new(), sum.mutates_receiver(f).into()), arena_slot))
     }
 
     fn push_recv_borrows(&self, (arena, sum, st): Inputs<'_>, r: ExprId, rm: bool, sc: &SCtx, out: &mut Vec<PlaceBorrow>) {
@@ -388,18 +387,16 @@ impl Checker<'_> {
         let mut bs = FxSet::default();
         if !self.independent_receiver(arena, r, sc, st) { self.collect_ptr_borrows(arena, r, sc, st, &mut bs); }
         if out.len() == before && bs.is_empty() { bs.extend(self.expr_owners(arena, r, sum, sc, st).0); }
-        // Mutating an owned vector of immutable views reads at most their backing data.
-        let ty = self.expr_ty[r.0 as usize];
-        let shared = rm && !bs.is_empty() && self.is_local_expr(r) && ty != NO_TY
-            && matches!(self.vec_buf_elem(ty), Some((_, false, elem)) if self.shared_views(sum, elem));
-        for o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new(), rm && !shared)); }
+        let shared = rm && !bs.is_empty() && self.shared_backing(arena, sum, r);
+        for o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new(), (rm && !shared).into())); }
         let mut gs = FxSet::default();
         self.expr_globals(arena, r, sc, st, &mut gs);
-        for g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), rm)); }
+        for g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), rm.into())); }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn alias_operand(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, mutable: bool, receiver: bool, arena_slot: bool, known: bool) -> Operand {
+    fn alias_operand(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, (id, dest): (ExprId, TyId),
+        mutable: bool, receiver: bool, arena_slot: bool, known: bool) -> Operand {
         let mut arg = Operand { arena_slot, ..Operand::default() };
         // A write through a view record needs exclusive access to the slots,
         // while their existing string data still conflicts with another writer.
@@ -408,10 +405,10 @@ impl Checker<'_> {
             self.push_keys(arena, id, true, sc, st, &mut arg.borrows);
             for &o in owners {
                 let exclusive = o == v || !st.inherited.contains(&(v, o));
-                arg.borrows.push((format!("#{o}"), sc.name_of(o).into(), String::new(), exclusive));
+                arg.borrows.push((format!("#{o}"), sc.name_of(o).into(), String::new(), exclusive.into()));
             }
         } else if receiver { self.push_recv_borrows((arena, sum, st), id, mutable, sc, &mut arg.borrows); }
-        else { self.push_arg_borrows(arena, id, mutable, sum, sc, st, &mut arg.borrows); }
+        else { self.push_typed_borrows((arena, sum, st), sc, (id, dest), mutable, &mut arg.borrows); }
         arg.collect_mutations(self, (arena, sum, st), sc, id);
         for o in self.expr_owners(arena, id, sum, sc, st).1 {
             arg.arenas.push((format!("#{o}"), sc.name_of(o).to_string(), String::new()));
@@ -422,11 +419,13 @@ impl Checker<'_> {
     pub(super) fn check_elements(&mut self, ctx: Inputs<'_>, sc: &mut SCtx, id: ExprId, elems: impl ExactSizeIterator<Item=ExprId>, span: Span) {
         if sc.in_trust || elems.len() < 2 { return; }
         let mut groups = Vec::new();
-        for e in elems {
+        for (i, e) in elems.enumerate() {
             if literal(ctx.0, e) { continue; }
-            let ty = self.expr_ty[e.0 as usize];
-            let mutable = ty != NO_TY && contains_mut_ptr(&self.types, ty, &mut Vec::new());
-            groups.push(self.alias_operand(ctx, sc, e, mutable, false, false, false));
+            let dest = match ctx.0.get_expr(id).0 {
+                Expr::StructLit { fields, .. } => self.array_field_dest(ctx.0, id, i, &fields[i]),
+                _ => NO_TY,
+            };
+            groups.push(self.alias_operand(ctx, sc, (e, dest), self.element_mutable(e, dest), false, false, false));
         }
         self.report_aliasing(id, &groups, None, sc, span);
     }
@@ -447,7 +446,7 @@ impl Checker<'_> {
         let known = matches!(res, Some(ExprRes::Fn(_) | ExprRes::MethodCall { .. }))
             || matches!(res, None | Some(ExprRes::Local(_))) && self.known_fn(callee, args.len()).is_some();
         if let Some((r, rm, slot)) = recv {
-            groups.push(self.alias_operand(ctx, sc, r, rm, true, slot, known));
+            groups.push(self.alias_operand(ctx, sc, (r, NO_TY), rm, true, slot, known));
         } else if let Some((place, arena_slot)) = implicit {
             groups.push(Operand { borrows: vec![place], arena_slot, ..Operand::default() });
         }
@@ -458,18 +457,17 @@ impl Checker<'_> {
             let pi = order.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
             let aslot = matches!(res, Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) if !sum.closes_slot(*f, pi + 1) && !sum.arena_mutates_slot(*f, pi + 1) && !self.in_ar_place(arena, &sum.is_ar, a.value));
             // A callee may close a transferred owner while reading another argument.
-            let exclusive = self.call_arg_is_mut(callee, res, pi) || sum.is_owning_expr(&self.types, &self.expr_ty, a.value);
-            let mut group = self.alias_operand(ctx, sc, a.value, exclusive, false, aslot, known);
-            if self.call_array_view(a.value, callee, res, pi) {
-                self.push_keys(arena, a.value, exclusive, sc, st, &mut group.borrows);
-            }
-            groups.push(group);
+            let pt = self.array_param_type(a.value, callee, res, pi);
+            let view = self.array_view(a.value, pt);
+            let moved = sum.is_owning_expr(&self.types, &self.expr_ty, a.value) && !(view && self.is_local_expr(a.value));
+            let exclusive = self.call_arg_is_mut(callee, res, pi) || moved;
+            groups.push(self.alias_operand(ctx, sc, (a.value, pt), exclusive, false, aslot, known));
         }
         self.report_aliasing(id, &groups, Some(ctx), sc, span);
     }
 
     fn report_aliasing(&mut self, id: ExprId, groups: &[Operand], call: Option<Inputs<'_>>, sc: &mut SCtx, span: Span) {
-        if groups.len() < 2 || !groups.iter().any(|g| !g.mutations.is_empty() || g.borrows.iter().any(|b| b.3)) { return; }
+        if groups.len() < 2 || !groups.iter().any(|g| !g.mutations.is_empty() || g.borrows.iter().any(|b| b.3 != Access::Shared)) { return; }
         let mut chain = None;
         for (i, a) in groups.iter().enumerate() {
             if a.borrows.is_empty() && a.arenas.is_empty() && a.reads.is_empty() { continue; }
@@ -477,15 +475,15 @@ impl Checker<'_> {
                 if i == j || (b.borrows.is_empty() && b.mutations.is_empty()) { continue; }
                 let mut hit = None;
                 if i < j {
-                    hit = a.borrows.iter().find_map(|(r, name, p, m)| b.conflicts(r, p, *m).then_some(name));
+                    hit = a.borrows.iter().find_map(|(r, name, p, k)| b.conflicts(r, p, *k).then_some(name));
                     if hit.is_some() && call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j, &mut chain)) { hit = None; }
                 }
                 if hit.is_none() && !b.arena_slot {
-                    hit = a.arenas.iter().find_map(|(r, name, p)| b.conflicts(r, p, false).then_some(name));
+                    hit = a.arenas.iter().find_map(|(r, name, p)| b.conflicts(r, p, Access::Shared).then_some(name));
                 }
                 if hit.is_none() {
                     hit = b.mutations.iter().find_map(|(r, name, p, _)| {
-                        let borrowed = a.conflicts(r, p, true) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j));
+                        let borrowed = a.conflicts(r, p, Access::Exclusive) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j));
                         (borrowed || a.reads.iter().chain(&a.arenas).any(|(root, _, path)| root == r && alias_overlap(path, p))).then_some(name)
                     });
                 }

@@ -27,6 +27,8 @@ _check_used(used uint) str:
  supp |= (1 << RT_CLOSE_FD) | (1 << RT_OPEN_FD) | (1 << RT_FILE_SIZE) | (1 << RT_FILE_EXISTS) | (1 << RT_REMOVE_FILE) | (1 << RT_MKDIR) | (1 << RT_CHMOD_EXEC)
  supp |= (1 << RT_ARGS_LEN) | (1 << RT_ARG) | (1 << RT_GETENV) | (1 << RT_CLOCK_NS) | (1 << RT_UNIX_MS) | (1 << RT_PUTS) | (1 << RT_EPUTS) | (1 << RT_PRINT_U) | (1 << RT_PRINT_I) | (1 << RT_PRINT_F)
  supp |= (1 << RT_MEMMOVE) | (1 << RT_MEMSET) | (1 << RT_STR_EQ) | (1 << RT_SYS_RANDOM) | (1 << RT_SHA256_BLOCK) | (1 << RT_CRC32_SW)
+ supp |= (1 << RT_TH_SPAWN) | (1 << RT_TH_JOIN) | (1 << RT_SLEEP_NS) | (1 << RT_CPU_COUNT)
+ supp |= (1 << RT_MU_NEW) | (1 << RT_MU_FREE) | (1 << RT_MU_LOCK) | (1 << RT_MU_UNLOCK) | (1 << RT_CV_NEW) | (1 << RT_CV_FREE) | (1 << RT_CV_WAIT) | (1 << RT_CV_SIG) | (1 << RT_CV_BCAST)
  if (used & ~supp) != 0: return "aarch64-linux does not support requested runtime operation"
  ""
 
@@ -44,8 +46,8 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  for _i..a64_rt.RT_COUNT: rpos.push(NO)
  need_cstr = _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC)
  need_mm = need_cstr || _bit(used, RT_MEMMOVE)
- need_alloc = need_cstr || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC)
- need_free = need_cstr || _bit(used, RT_FREE)
+ need_alloc = need_cstr || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW)
+ need_free = need_cstr || _bit(used, RT_FREE) || _bit(used, RT_MU_FREE) || _bit(used, RT_CV_FREE)
  need_trap = has_trap || need_alloc || need_cstr
  need_fmt = need_fmt_extra || need_trap || _bit(used, RT_PRINT_U) || _bit(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: NO
@@ -96,6 +98,7 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  if _bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
  if _bit(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = a64_sha2.emit_sha256_block(a, ro, hwc_off)
  if _bit(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = a64_crc.emit_crc32_sw(a)
+ a64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos)
  rt = RtOut{argc_off=argc_off data_sz=argc_off + 16 fmt_pos=fmt_pos trap_pos=trap_pos init_hwc_pos=NO rt_pos=rpos rt_imp=rimp}
  LinuxRtOut{ok=true err="" rt=rt}
 

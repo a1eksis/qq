@@ -40,7 +40,7 @@ default_config() Config uses alloc:
   service = "telemetry-gw",
   banner = f"edge-gw\t🚀",
   primary = Endpoint{host = "ingest.qq.internal", path = f"/v2/ingest?fmt=\"qq\"\n#π", port = 8443, tls = true, weight = 200, retries = -3},
-  limits = Limits{max_conns = 65536, timeout_ms = 30_000, burst_bias = -512, rate_delta = -100_000, epoch_off = -9_000_000_000, load_cap = 0.875 as f32, target_p99 = 12.375},
+  limits = Limits{max_conns = 65536, timeout_ms = 30_000, burst_bias = -512, rate_delta = -100_000, epoch_off = -9_000_000_000, load_cap = 0.875, target_p99 = 12.375},
   window = (300, true),
   ip = [10, 42, 0, 7],
   backup_port = 8444
@@ -58,7 +58,7 @@ default_config() Config uses alloc:
  patch = "{\"unknown_meta\":[1,{\"k\":true}],\"primary\":{\"port\":9443,\"path\":\"/v3/\\u0071q\\n\\uD83D\\uDE00\"},\"limits\":{\"timeout_ms\":5000,\"load_cap\":0.5},\"backup_port\":null}"
  serde.from_json_into(patch, &decoded)?
  assert(decoded.primary.port == 9443 && decoded.primary.host == "ingest.qq.internal" && decoded.primary.path.as_str() == "/v3/qq\n😀")
- assert(decoded.limits.timeout_ms == 5000 && decoded.limits.max_conns == 65536 && decoded.limits.load_cap == (0.5 as f32) && decoded.backup_port == none)
+ assert(decoded.limits.timeout_ms == 5000 && decoded.limits.max_conns == 65536 && decoded.limits.load_cap == 0.5 && decoded.backup_port == none)
  assert(!serde.eq(&cfg, &decoded))
  assert(decoded.banner.as_str() == cfg.banner.as_str())
  bbuf = str.buf_with_cap(256)
@@ -86,19 +86,19 @@ _kops_s(iters, ns uint) uint:
   wb.clear(); serde.to_bin(&cfg, &wb)
   _ = serde.from_bin<Config>(bbuf[..])?
  s_jenc uint[9]; s_jdec uint[9]; s_benc uint[9]; s_bdec uint[9]
- acc uint = 0
+ acc = 0
  for r..9:
   t0 = os.now_ns()
   for _..iters { wj.clear(); serde.to_json(&cfg, &wj); acc += wj.len }
   s_jenc[r] = os.now_ns() - t0
   t1 = os.now_ns()
-  for _..iters { d = serde.from_json<Config>(jsrc)?; acc += (d.primary.port as uint) + d.primary.path.len + d.banner.len }
+  for _..iters { d = serde.from_json<Config>(jsrc)?; acc += d.primary.port + d.primary.path.len + d.banner.len }
   s_jdec[r] = os.now_ns() - t1
   t2 = os.now_ns()
   for _..iters { wb.clear(); serde.to_bin(&cfg, &wb); acc += wb.len }
   s_benc[r] = os.now_ns() - t2
   t3 = os.now_ns()
-  for _..iters { d = serde.from_bin<Config>(bbuf[..])?; acc += (d.primary.port as uint) + d.primary.path.len + d.banner.len }
+  for _..iters { d = serde.from_bin<Config>(bbuf[..])?; acc += d.primary.port + d.primary.path.len + d.banner.len }
   s_bdec[r] = os.now_ns() - t3
  assert(acc > 0)
  sort.insertion(s_jenc); sort.insertion(s_jdec); sort.insertion(s_benc); sort.insertion(s_bdec)
@@ -113,7 +113,7 @@ test "serde_demo reflected json, partial patch, binary roundtrip, golden crc":
 
 main() int uses io alloc:
  jcrc, bcrc, jlen, blen = run_scenario() !_ { eputs("serde_demo: scenario failed"); return 1 }
- iters uint = 20000
+ iters = 20000
  tje, tjd, tbe, tbd, jl, bl = bench_all(iters) !_ { eputs("serde_demo: bench failed"); return 1 }
  out = str.buf_with_cap(384)
  out.push(f"jcrc=0x{jcrc:08x} bcrc=0x{bcrc:08x} jlen={jlen} blen={blen}")

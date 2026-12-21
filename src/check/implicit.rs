@@ -421,7 +421,7 @@ impl Checker<'_> {
                 self.diags.error("E116", owner.span, msg);
             }
             self.link_caller(owner.caller, method);
-            let edge = (method.0 as usize, owner.trusted, true);
+            let edge = (method.0 as usize, owner.trusted, super::effects::EdgeKind::Drop);
             let edges = &mut self.eff_callees[owner.caller.0 as usize];
             if !edges.contains(&edge) { edges.push(edge); }
             needed = true;

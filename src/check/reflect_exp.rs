@@ -1,5 +1,5 @@
 use super::collect::Checker;
-use super::reflect::{CtVal, ExpCtx, FieldBind, depth0_ctrl, stmts_need_reflect};
+use super::reflect::{CtVal, ExpCtx, FieldBind, Member, depth0_ctrl, stmts_need_reflect};
 use super::*;
 
 const MAX_RF_NODES: u32 = 16384;
@@ -83,21 +83,27 @@ impl Checker<'_> {
         if !self.rf_tick(lim, span) { return true; }
         match st {
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
-                if let Expr::Field { base, name } = arena.get_expr(iter).0.clone() && name == "fields"
+                if let Expr::Field { base, name } = arena.get_expr(iter).0.clone() && matches!(name.as_str(), "fields" | "variants")
                     && let Some(tty) = self.rf_eval_type(arena, base, ec)
                 {
-                    if let Ty::Struct(sid0) = *self.types.get(tty) && self.types.structs[sid0.0 as usize].fields.is_empty() {
-                        self.step_mono_types_from(0, 0, false);
-                    }
-                    let fields: Vec<(String, TyId, u64)> = match *self.types.get(tty) {
-                        Ty::Struct(s) => self.types.structs[s.0 as usize].fields.iter().map(|f| (f.name.clone(), f.ty, f.offset)).collect(),
-                        _ => Vec::new(),
+                    let count = match *self.types.get(tty) {
+                        Ty::Struct(s) if name == "fields" => {
+                            let sid = s.0 as usize;
+                            if self.types.structs[sid].fields.is_empty() { self.step_mono_types_from(0, 0, false); }
+                            self.types.structs[sid].fields.len()
+                        }
+                        Ty::Enum(e) if name == "variants" => {
+                            let eid = e.0 as usize;
+                            if self.types.enums[eid].variants.is_empty() { self.step_mono_types_from(0, 0, false); }
+                            self.types.enums[eid].variants.len()
+                        }
+                        _ => 0,
                     };
                     let (has_brk, has_cont) = depth0_ctrl(arena, &body);
                     let need_iter_loop = has_cont || !invs.is_empty();
                     let brk_nm = (has_brk && need_iter_loop).then(|| ec.fresh("__rfb$"));
                     if let Some(bn) = &brk_nm { out.push(set_bool(arena, bn.clone(), false, span)); }
-                    if fields.is_empty() && !invs.is_empty() {
+                    if count == 0 && !invs.is_empty() {
                         let invs2: Vec<ExprId> = invs.iter().map(|&e| self.rf_expand_expr(arena, e, ec, lim)).collect();
                         let cf = arena.expr(Expr::Bool(false), span);
                         let wf = arena.expr(Expr::Bool(false), span);
@@ -106,9 +112,20 @@ impl Checker<'_> {
                     }
                     let saved_brk = std::mem::replace(&mut ec.brk_flag, brk_nm.clone());
                     let mut iters = Vec::new();
-                    for (fi, (fname, fty, foff)) in fields.into_iter().enumerate() {
+                    for fi in 0..count {
                         if !self.rf_tick(lim, span) { break; }
-                        ec.fenv.push(FieldBind { var: var.clone(), idx_var: idx_var.clone(), fname, fty, foff, fidx: fi as u64, scope_len: ec.scope.len() });
+                        let (fname, member) = match *self.types.get(tty) {
+                            Ty::Struct(s) => {
+                                let f = &self.types.structs[s.0 as usize].fields[fi];
+                                (f.name.clone(), Member::Field { ty: f.ty, offset: f.offset })
+                            }
+                            Ty::Enum(e) => {
+                                let v = &self.types.enums[e.0 as usize].variants[fi];
+                                (v.name.clone(), Member::Variant { ty: tty, fields: v.fields.len() as u64 })
+                            }
+                            _ => unreachable!(),
+                        };
+                        ec.fenv.push(FieldBind { var: var.clone(), idx_var: idx_var.clone(), fname, member, fidx: fi as u64, scope_len: ec.scope.len() });
                         let invs2: Vec<ExprId> = invs.iter().map(|&e| self.rf_expand_expr(arena, e, ec, lim)).collect();
                         let (mut skip, mut rt_flt) = (false, None);
                         if let Some(fl) = filter {
@@ -335,22 +352,28 @@ impl Checker<'_> {
         let ne = match e {
             Expr::Ident(n) => {
                 if let Some(idx) = ec.find_idx(&n) { Expr::Int(idx) }
-                else if ec.find_field(&n).is_some() {
-                    self.diags.error("E116", span, format!("reflection field variable '{n}' cannot be used as a runtime value"));
+                else if let Some(fb) = ec.find_field(&n) {
+                    self.diags.error("E116", span, format!("reflection {} variable '{n}' cannot be used as a runtime value", fb.kind()));
                     Expr::Int(0)
                 } else { Expr::Ident(n) }
             }
             Expr::Field { base, name } => {
                 if let Expr::Ident(fv) = arena.get_expr(base).0.clone() && let Some(fb) = ec.find_field(&fv).cloned() {
-                    return match name.as_str() {
-                        "name" => arena.expr(Expr::Str(fb.fname.into_bytes()), span),
-                        "offset" => arena.expr(Expr::Int(fb.foff), span),
-                        "index" => arena.expr(Expr::Int(fb.fidx), span),
-                        "size" => arena.expr(Expr::Int(self.types.layout(fb.fty).size), span),
-                        "align" => arena.expr(Expr::Int(self.types.layout(fb.fty).align), span),
-                        "type" => arena.expr(Expr::Ident(format!("__rf${}", fb.fty.0)), span),
-                        _ => { self.diags.error("E109", span, format!("reflection field has no property '{name}'")); arena.expr(Expr::Int(0), span) }
-                    };
+                    if name == "name" { return arena.expr(Expr::Str(fb.fname.into_bytes()), span); }
+                    if let Some(n) = self.member_number(&fb, &name) { return arena.expr(Expr::Int(n), span); }
+                    if name == "type" && let Member::Field { ty, .. } = fb.member {
+                        return arena.expr(Expr::Ident(format!("__rf${}", ty.0)), span);
+                    }
+                    if name == "value" && let Member::Variant { ty, fields } = fb.member {
+                        if fields != 0 {
+                            self.diags.error("E116", span, format!("variant '{}' needs a payload, filter with 'if v.field_count==0'", fb.fname));
+                            return arena.expr(Expr::Int(0), span);
+                        }
+                        let base = arena.expr(Expr::Ident(format!("__rv${}", ty.0)), span);
+                        return arena.expr(Expr::Field { base, name: fb.fname }, span);
+                    }
+                    self.diags.error("E109", span, format!("reflection {} has no property '{name}'", fb.kind()));
+                    return arena.expr(Expr::Int(0), span);
                 }
                 Expr::Field { base: self.rf_expand_expr(arena, base, ec, lim), name }
             }
@@ -360,6 +383,7 @@ impl Checker<'_> {
                     && let Some(fb) = ec.find_field(&fv).cloned()
                     && (name == "get" || name == "ptr")
                 {
+                    if matches!(fb.member, Member::Variant { .. }) { return self.rf_expand_expr(arena, callee, ec, lim); }
                     if args.len() != 1 || args[0].name.is_some() || !type_args.is_empty() {
                         self.diags.error("E111", span, format!("reflection 'f.{name}' expects 1 positional argument"));
                         return arena.expr(Expr::Int(0), span);

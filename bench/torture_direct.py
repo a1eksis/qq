@@ -712,6 +712,16 @@ _clob_iface(bx IClobAcc, flag, a, b, c, d, e uint) uint:
 _clob_align(a, b, c, d, e, f, g uint) uint:
  x = a + b + c; y = d + e + f; z = g ^ x; w = align_up(z + 3, 16)
  a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + x + y + z + w
+_clob_par_cycles(x, a, b, c, d, e uint) uint uses io:
+ tmp = MCtx{{base=a sub=b salt=c}}
+ if x == 0: return tmp.base + tmp.sub + tmp.salt
+ if x == 1: return _clob_slow(x, a, c, b, e, d)
+ if x == 2: return _clob_slow(x, a, d + e, b, c, b)
+ _clob_slow(x, a, e, b, c, d)
+_clob_par_fld(x, a uint, p, q *SPair) uint uses io:
+ tmp = MCtx{{base=x sub=a salt=0}}
+ if x == 0: return tmp.base + tmp.sub
+ _clob_slow(x, a, q.b, p.a, p.b, q.a)
 
 main() uses io mem:
  print_u(_direct_tco(40, {s_init}, -17, -99, 7, 123))
@@ -743,8 +753,9 @@ main() uses io mem:
  print_u(fa1 ^ (fa2 * 13))
  sp_t = SPair{{a=11, b=23}}
  print_u(_call_leaf_pair(&sp_t) ^ _call_nonleaf_pair(&sp_t) ^ _sw_hc(5) ^ _call_trust_r8(1, 2, 3))
- ibx = IBoxClob{{v=6}}
+ ibx = IBoxClob{{v=6}}; sp_q = SPair{{a=43, b=71}}
  print_u(_clob_sib_fb(9, 1, 2, 3, 4, 5) ^ ctx.cold_self(777700, 10, 20, 30, 0) ^ _clob_iface(&ibx, 1, 1, 2, 3, 4, 5) ^ _clob_align(11, 22, 33, 44, 55, 66, 77))
+ print_u(_clob_par_cycles(1, 1, 2, 3, 4, 5) ^ _clob_par_cycles(2, 1, 2, 3, 4, 5) ^ _clob_par_cycles(3, 1, 2, 3, 4, 5) ^ _clob_par_fld(4, 9, &sp_t, &sp_q))
 '''
 
 

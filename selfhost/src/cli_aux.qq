@@ -2,7 +2,7 @@
 
 import pool.*
 
-qq_version() str: "0.8.8"
+qq_version() str: "0.8.9"
 
 /// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
 tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
@@ -28,8 +28,10 @@ print_timings(load_ns, chk_ns uint, lbl str, third_ns, tot_ns uint) uses io allo
  sb.push(" total="); _push_ms(&sb, tot_ns)
  io.eprintln(sb.as_str()); sb.close()
 
-project_entry(sp *Pool) (str,str) uses io alloc mem:
+// A serve request can reuse its own manifest after checking for closer ones.
+project_entry(sp *Pool,fresh ?*load.Manifest=none) (str,str) uses io alloc mem:
  mf=load.discover_manifest(sp,".")
+ if out=fresh: *out=mf
  if mf.err.len>0: return ("",mf.err)
  if mf.found:
   if fs.is_file(mf.entry): return (mf.entry,"")
@@ -60,9 +62,9 @@ resolve_cli_file(sp *Pool, arg str) str uses io alloc mem:
   if fs.path_kind(file)!=fs.PK_MISSING: return file
  if fs.path_kind(base)!=fs.PK_MISSING: base else: arg
 
-resolve_inputs(sp *Pool,files *Vec<str>) str uses io alloc mem:
+resolve_inputs(sp *Pool,files *Vec<str>,fresh ?*load.Manifest=none) str uses io alloc mem:
  if files.len==0:
-  ent,msg=project_entry(sp)
+  ent,msg=project_entry(sp,fresh)
   if msg.len>0: return msg
   files.push(ent)
  else:

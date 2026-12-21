@@ -30,6 +30,7 @@ function activate(context) {
     return
   }
 
+  require('./reading').activate(context)
   const { LanguageClient } = require('vscode-languageclient/node')
   const outputChannel = vscode.window.createOutputChannel('qq', { log: true })
   async function start() {

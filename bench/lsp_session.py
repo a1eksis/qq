@@ -240,6 +240,9 @@ def check_bindings(c):
     ):
         hit = c.definition(line, col)
         assert hit == {"uri": URI, "range": target}, (line, col, hit)
+    assert c.at("documentHighlight", 4, 9) == [
+        {"range": span(row, col, col + 1)} for row, col in ((2, 2), (3, 2), (3, 4), (4, 9))
+    ]
     assert "value() uint" not in (c.hover(11, 2) or "")
     assert not c.edit("Close")
 
@@ -306,6 +309,13 @@ def check_symbols(c, tree):
         ("Point", 23 if tree else 5), ("x", 8), ("y", 8), ("add", 12)
     ], rows
     assert ranges == [span(0, 7, 12), span(0, 14, 15), span(0, 16, 17), span(1, 0, 3)], rows
+    if tree:
+        tail = '// final🙂"'
+        assert not c.edit("Change", f'{line}\n/// Internal helper\npkg  pkg() str: r"first\n{tail}', 2)
+        point, fn = c.call("textDocument/documentSymbol", params)
+        assert point["range"] == span(0, 0, len(line)), point
+        assert fn["range"] == {"start": {"line": 1, "character": 0}, "end": {"line": 3, "character": units(tail)}}, fn
+        assert fn["selectionRange"] == span(2, 5, 8), fn
     assert not c.edit("Close")
     assert c.call("textDocument/documentSymbol", params) == []
 
@@ -386,11 +396,45 @@ def _check_transitive(c, root, uri):
     (root / "bridge.qq").write_text("import leaf\nget() leaf.Item: leaf.make()\n", encoding="utf-8")
     assert not c.edit("Open", "import bridge\ntotal() uint: bridge.get().amount\n", 6, uri)
     assert not c.edit("Open", good, 1, leaf.as_uri())
+    # Find the closed bridge through the open caller. Exclude the declaration in leaf.
+    refs = c.call("textDocument/references", {
+        "textDocument": {"uri": leaf.as_uri()}, "position": {"line": 1, "character": 0},
+        "context": {"includeDeclaration": False},
+    })
+    bridge = (root / "bridge.qq").as_uri().replace("%2B", "+")
+    assert refs == [{"uri": bridge, "range": span(1, 22, 26)}], refs
     for kind, text, version, codes in (("Change", bad, 2, ("E116",)), ("Close", "", None, ())):
         assert not c.edit(kind, text, version, leaf.as_uri())
         c.fmt(leaf.as_uri())  # Drain pending diagnostics without asking to recheck main.
         c.check_errors(uri, 6, *codes)
     assert not c.edit("Close", uri=uri)
+
+
+def _check_visibility(c, root, uri):
+    (root / "team").mkdir()
+    src = ("shown(x uint) uint: x\npkg shared(x uint) uint: x\n_local(x uint) uint: x\n"
+           "pkg struct Box<T>: n T\nBox<T>.get(x T) T: x\nmake() Box<uint>: Box<uint>{1}\n")
+    for mod, same in (("parts", True), ("team/parts", False)):
+        helper = (root / (mod + ".qq")).as_uri()
+        assert not c.edit("Open", src, 1, helper)
+        for v, (prefix, name, end, visible) in enumerate((
+            ("p.", "shown", "2)", True), ("p.", "_local", "2)", False),
+            ("p.make().", "get", "2)", same), ("p.", "shared", "", same),
+            ("p.", "shared", "2)", same),
+        ), 1):
+            start = "main() uint: " + prefix
+            text = f"import {mod} as p\n{start}{name}({end}"
+            errors = c.edit("Open" if v == 1 else "Change", text, v, uri)
+            if end:
+                assert [e["code"] for e in errors] == ([] if visible else ["E113"]), errors
+            at = len(start)
+            assert (name in c.labels(1, at, uri)) == visible
+            assert bool(c.definition(1, at, uri)) == bool(c.hover(1, at, uri)) == visible
+            assert bool(c.at("signatureHelp", 1, at + len(name) + 1, uri)) == visible
+        assert not c.edit("Change", src.replace("pkg shared", "shared"), 2, helper)
+        assert c.definition(1, at, uri)["uri"] == helper
+        assert not c.edit("Close", uri=uri)
+        assert not c.edit("Close", uri=helper)
 
 
 def check_imports(c):
@@ -437,6 +481,7 @@ def check_imports(c):
         assert {"value", "valDisk"} <= labels and "_hidden" not in labels, labels
         assert not c.edit("Close", uri=uri)
         _check_sibling(c, root, uri)
+        _check_visibility(c, root, uri)
         _check_sdk_shadow(c, root, uri)
         _check_transitive(c, root, uri)
         _check_sdk_roots(c, root)
@@ -521,6 +566,7 @@ def check_fixes(c):
         ("E108", "f(total ?uint) uint {\nif value=total {\nvaleu\n} else: 1\n}", "valeu", "value"),
         ("E109", "struct R: count uint\nf(t R) uint: t.counnt", "counnt", "count"),
         ("E109", "f(arr uint[2]) uint: (arr.\nlne)", "lne", "len"),
+        ("E017", 'peek() byte:{ // π🙂\r\n buf byte[2]=[1,2]\r\n buf[0]\r\n}\r\n', ":", " "),
         ("E017", 'main() { _="π🙂"; if true: { return } }\r\n', ":", ""),
         ("E017", 'main() {\r\n _="π🙂"; ready=true; x=8; if ready: { x >>= 1 } }\r\n', ":", ""),
         ("E017", 'main() {\r\n _="π🙂"; ready=true; x=8; if ready:{x >>= 1} }\r\n', ":", " "),
@@ -585,6 +631,7 @@ def run(qq, n, client=None, quickfix=False):
                 assert not caps.get("codeActionProvider"), caps
             if client is None:
                 assert caps["definitionProvider"] is True or isinstance(caps["definitionProvider"], dict), caps
+                assert caps["referencesProvider"] and caps["documentHighlightProvider"], caps
                 assert isinstance(caps["completionProvider"], dict), caps
                 check(c)
                 check_imports(c)

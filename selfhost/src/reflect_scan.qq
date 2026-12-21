@@ -1,0 +1,175 @@
+/// Skip AST expansion in functions without reflection.
+import ast.*; import tys.*
+
+struct _RfScan: sm *Sema, mi, ss, sn uint
+
+// Lowercase names are usually locals. Keep the same two filters as Sema.sync_ty_lo.
+_RfScan._maybe_user(name str) bool:
+ c = name[0]
+ if c < 'a' || c > 'z': return true
+ if (sm.ty_lo_mask & (1 << ((c - 'a') as uint))) == 0: return false
+ h = ((name.len * 31) ^ (c as uint) ^ (name[name.len - 1] as uint)) & 63
+ (sm.ty_lo_bloom & (1 << h)) != 0
+
+// A file can use reflection directly (1) or via a lowercase type parameter (2).
+// Only the per-function walk knows the module and substitutions to resolve names.
+_RfScan._base(id uint, resolve bool) byte:
+ ctx = sm.ctx
+ if id >= ctx.exprs.len: return 0
+ e = &ctx.exprs[id]
+ if e.kind == EK_GENERIC_REF: return 1
+ name = e.s
+ if name.len == 0: return 0
+ if e.kind == EK_IDENT:
+  if scalar_by_name(name) != NO: return 1
+  if !resolve: return if _maybe_user(name): 1 else: 2
+  if reflect.parse_rf_ty(name) != NO: return 1
+  if sn > 0 && mono.subst_lookup(sm, ss, sn, name) != NO: return 1
+  if !_maybe_user(name): return 0
+  ty = imports.resolve_unqual_ty(sm, mi, name, 0, 0, 0, false)
+  if ty != NO && ty != T_ERR: return 1
+ elif e.kind == EK_FIELD:
+  if name == "type": return 1
+  if e.a >= ctx.exprs.len || ctx.exprs[e.a].kind != EK_IDENT || !_maybe_user(name): return 0
+  if !resolve: return 1
+  mod = sm.lookup_mod(mi, ctx.exprs[e.a].s)
+  if mod != NO && sm.lookup_user_ty(mod, name) != NO: return 1
+ 0
+
+_RfScan._sync_files():
+ sm.sync_ty_lo()
+ ctx = sm.ctx
+ nf = ctx.files.len
+ if sm.rf_file_flags.len < nf: sm.rf_file_flags.grow_zeros(nf)
+ if sm.rf_lo_m != sm.ty_lo_mask || sm.rf_lo_b != sm.ty_lo_bloom:
+  sm.rf_lo_m = sm.ty_lo_mask
+  sm.rf_lo_b = sm.ty_lo_bloom
+  sm.rf_scan_ex = 0
+ if sm.rf_scan_ex >= ctx.exprs.len: return
+ for i in sm.rf_scan_ex..ctx.exprs.len:
+  e = &ctx.exprs[i]
+  if e.kind != EK_FIELD || e.s.len < 4: continue
+  fi = e.file
+  if fi >= nf || sm.rf_file_flags[fi] == 3: continue
+  if reflect.is_any_ty_prop(e.s) || reflect.is_member_list(e.s):
+   bits = _base(e.a, false)
+   sm.rf_file_flags[fi] |= bits
+ sm.rf_scan_ex = ctx.exprs.len
+
+// Only conditions and match scrutinees can prune otherwise ill-typed branches.
+_RfScan._cond(id uint, bind bool = false) bool:
+ if bind: return _expr(id)
+ ctx = sm.ctx
+ while id < ctx.exprs.len:
+  e = &ctx.exprs[id]
+  if e.kind <= EK_DOTIDENT: return false
+  if e.kind == EK_FIELD:
+   if e.s == "len" { id = e.a; continue }
+   if reflect.is_any_ty_prop(e.s) && _base(e.a, true) != 0: return true
+   return _expr(e.a)
+  if e.kind == EK_BINARY:
+   if _cond(e.b): return true
+   id = e.c
+  elif e.kind == EK_UNARY && e.a == UO_NOT: id = e.b
+  else: return _expr(id)
+ false
+
+_RfScan._if(id uint) bool:
+ ctx = sm.ctx
+ d = &ctx.ifs[id]
+ if _cond(d.cond, d.has_bind) || _block(d.th_s, d.th_n): return true
+ for i..d.el_n:
+  el = &ctx.elifs[d.el_s + i]
+  if _cond(el.cond, el.has_bind) || _block(el.b_s, el.b_n): return true
+ _block(d.eb_s, d.eb_n)
+
+_RfScan._match(scrut, start, n uint) bool:
+ if _cond(scrut): return true
+ for i..n:
+  arm = &sm.ctx.arms[start + i]
+  if _block(arm.b_s, arm.b_n): return true
+ false
+
+_RfScan._list(start, n uint) bool:
+ for i..n: if _expr(sm.ctx.ids[start + i]): return true
+ false
+
+_RfScan._expr(id uint) bool:
+ ctx = sm.ctx
+ while id < ctx.exprs.len:
+  e = &ctx.exprs[id]
+  if e.kind <= EK_DOTIDENT: return false
+  match e.kind:
+   EK_FIELD | EK_ADDROF | EK_DEREF | EK_TRY | EK_GENERIC_REF: id = e.a
+   EK_UNARY | EK_CAST: id = e.b
+   EK_BINARY:
+    if _expr(e.b): return true
+    id = e.c
+   EK_INDEX | EK_COALESCE:
+    if _expr(e.a): return true
+    id = e.b
+   EK_CALL:
+    for i..e.ival: if _expr(ctx.cargs[e.d + i].val): return true
+    id = e.a
+   EK_IF: return _if(e.a)
+   EK_MATCH: return _match(e.a, e.b, e.c)
+   EK_TRUST: return _block(e.a, e.b)
+   EK_LAMBDA: return _block(e.c, e.d)
+   EK_CATCH:
+    if _expr(e.a): return true
+    for i..e.c:
+     arm = &ctx.carms[e.b + i]
+     if _block(arm.b_s, arm.b_n): return true
+    return false
+   EK_SLICE:
+    if _expr(e.a) || _expr(e.b): return true
+    id = e.c
+   EK_CHAINED | EK_ARRAY: return _list(e.a, e.b)
+   EK_IN:
+    if _list(e.b, e.c): return true
+    id = e.a
+   EK_STRUCT:
+    for i..e.c: if _expr(ctx.lfields[e.b + i].val): return true
+    return false
+   EK_FSTR: return _list(e.a, e.c)
+   _: return false
+ false
+
+_RfScan._members(id uint) bool:
+ if id >= sm.ctx.exprs.len: return false
+ e = &sm.ctx.exprs[id]
+ e.kind == EK_FIELD && reflect.is_member_list(e.s) && _base(e.a, true) != 0
+
+_RfScan._block(start, n uint) bool:
+ ctx = sm.ctx
+ for i..n:
+  st = &ctx.stmts[ctx.ids[start + i]]
+  match st.kind:
+   SK_ASSIGN: if _expr(st.a) || _expr(st.c): return true
+   SK_DECL: if _expr(st.b): return true
+   SK_EXPR | SK_RETURN | SK_INCDEC | SK_WITH | SK_USE: if _expr(st.a): return true
+   SK_IF: if _if(st.a): return true
+   SK_MATCH: if _match(st.a, st.b, st.c): return true
+   SK_WHILE: if _expr(st.a) || _block(st.b, st.c): return true
+   SK_FOR_RANGE | SK_FOR_ITER:
+    if st.kind == SK_FOR_ITER && _members(st.a): return true
+    if _expr(st.a) || _expr(st.b): return true
+    if st.kind == SK_FOR_RANGE && _expr(st.filter): return true
+    if _block(st.c, st.d): return true
+   SK_GUARD: if _expr(st.a) || (st.b == GK_RETURN && _expr(st.c)): return true
+   SK_DEFER | SK_TRUST: if _block(st.a, st.b): return true
+   SK_UNPACK: if _expr(st.c): return true
+   _: _ = 0
+ false
+
+stmts_need_reflect(sm *Sema, mi, ss, sn, s, n uint) bool uses alloc mem io:
+ if n == 0: return false
+ q = _RfScan{=sm mi ss sn}
+ q._sync_files()
+ ctx = sm.ctx
+ if mi < ctx.mods.len:
+  fi = ctx.mods[mi].file
+  if fi < sm.rf_file_flags.len:
+   flags = sm.rf_file_flags[fi]
+   if flags == 0 || (sn == 0 && (flags & 1) == 0): return false
+ q._block(s, n)

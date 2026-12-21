@@ -45,16 +45,31 @@ Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>, conservative bool=fal
    caller = edges[e].caller; e = edges[e].next
    if depth[caller] == NO { depth[caller] = depth[id] + 1; ids.push(caller) }
 
-resolve_fn(ctx const *Ctx,query str) (uint,str):
+_decl(ctx const *Ctx,query,short str,start,end uint,alias str) uint:
  decl = 0
- short = if dot = str.last_index_of_byte(query,'.'): query[dot+1..] else: query
- for m in ctx.mods:
+ for i in start..end:
+  m = &ctx.mods[i]
   for j..m.decl_n:
    d = &ctx.decls[m.decl_s + j]
    if d.kind != DK_FN || d.name != short: continue
-   if short.len != query.len && !sym.matches(m.name, ctx.fndecls[d.a].recv, d.name, query): continue
-   if decl != 0: return (0,"ambiguous function, qualify with module or receiver")
+   if short.len != query.len && !sym.matches(if alias.len>0: alias else: m.name, ctx.fndecls[d.a].recv, d.name, query): continue
+   if decl != 0: return NO
    decl = d.a + 1
+ decl
+
+resolve_fn(ctx const *Ctx,query str) (uint,str):
+ short = if dot = str.last_index_of_byte(query,'.'): query[dot+1..] else: query
+ decl = _decl(ctx,query,short,0,ctx.mods.len,"")
+ // Keep canonical names authoritative. Only a unique explicit alias can resolve a miss.
+ if decl==0 && short.len!=query.len:
+  prefix = query[..str.index_of_byte(query,'.') ?? 0]
+  target = NO
+  for imp in ctx.imports:
+   if imp.alias.len==0 || imp.alias!=prefix || imp.target>=ctx.mods.len: continue
+   if target!=NO && target!=imp.target: return (0,"ambiguous import alias, qualify with module or receiver")
+   target=imp.target
+  if target!=NO: decl=_decl(ctx,query,short,target,target+1,prefix)
+ if decl==NO: return (0,"ambiguous function, qualify with module or receiver")
  (decl,if decl==0: "function not found" else: "")
 
 // Depth is indexed by function ID. An empty vector keeps all root tests.

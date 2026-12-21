@@ -1,12 +1,12 @@
 # qq for VS Code
 
-Open a `.qq` file for syntax highlighting, one-space indentation and doc comments. In a trusted workspace the extension starts `qq lsp`. Completion, signature help, Go to Definition, hover and diagnostics see unsaved edits in open files, including imports. Use the Outline to jump between declarations and tests.
+Open a `.qq` file for syntax highlighting, one-space indentation and doc comments. In a trusted workspace the extension starts `qq lsp`. Completion, signature help, Go to Definition, Find All References, hover and diagnostics see unsaved edits in open files, including imports. Use the Outline to jump between declarations and tests.
 
 ## Install
 
 Use the self-hosted compiler from this checkout for the full feature set. Put `qq` on PATH or set `qq.executablePath` to its absolute path in User Settings. Keep the matching `std/` alongside `bin/`.
 
-From `editors/vscode` with Node.js and the VS Code CLI installed, run
+To build the extension, put that compiler on PATH. The build uses it to compile the reading pane’s parser to WebAssembly. From `editors/vscode` with Node.js and the VS Code CLI installed, run
 
 ```sh
 npm ci
@@ -18,15 +18,23 @@ Use **qq: Restart Language Server** after changing the executable. Check **Outpu
 
 ## Try it
 
-Open `examples/latency/main.qq`. Press F12 on `summarize` to jump into `report.qq`. Change its doc comment without saving, then hover over the call in `main.qq`. Undo the edit and try **qq: Run File** or **qq: Test File**. Both commands save the active file and run it in the workspace folder.
+Open `examples/latency/main.qq`. Press F12 on `summarize` to jump into `report.qq`. Press Shift+F12 on the definition to find its callers in `main.qq`. Change its doc comment without saving, then hover over the call in `main.qq`. Undo the edit and try **qq: Run File** or **qq: Test File**. Both commands save the active file and run it in the workspace folder.
 
 For a quick fix, type `main(): puts("hello")` in a new qq buffer. Use Quick Fix to add `uses io`. Format Document uses the compiler formatter.
 
+## Read beside the source
+
+Click the book in the status bar or run **qq: Read As…**. Pick Python, JavaScript with types, or Go. The right pane follows you across `.qq` files. Scroll either side or press F12 on a call to jump to the qq definition. With unsaved edits, choose **Compare changes** to review the saved and current versions in the same style.
+
+**Ctrl+K, V** toggles the pane. On macOS use **⌘K, V**. The setting is `qq.readingStyle` and defaults to `Off`.
+
+Edit the source on the left. The tabs on the right (`main.qq.py`, `main.qq.ts`, `main.qq.go`) are read-only views. The compiler parses qq locally and formats each view as you type. No other language tools are required. These views explain the code and aren’t meant to run. A `qq |` comment preserves a declaration the reader can't express. Reading pauses for incomplete syntax or files over 128 KiB.
+
 ## Extension test
 
-With `qq` on PATH, run the following here after `npm ci`. The test applies a compiler fix to an untitled buffer, checks the updated diagnostics and hover, then formats the result.
+With `qq` on PATH, run the following here after `npm ci`. The test applies a compiler fix to an untitled buffer, checks the updated diagnostics and hover, then formats the result. It also checks navigation from a Python reading back to the qq definition.
 
 ```sh
 npm run compile
-code --disable-extensions --extensionDevelopmentPath="$PWD" --extensionTestsPath="$PWD/test.js"
+code --user-data-dir "$(mktemp -d)" --disable-extensions --extensionDevelopmentPath="$PWD" --extensionTestsPath="$PWD/test.js"
 ```

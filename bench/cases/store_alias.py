@@ -20,6 +20,23 @@ f(flag bool,n uint) uint uses alloc:
                 must_contain=("invalidated by mutation of 'b'",) if refers_to_a else ())
 
 
+_CTX = """struct Ctx: text str
+read(ctx *Ctx): _=ctx.text.len
+"""
+
+_PROJECTION = """struct Slot: text str
+struct Pair: left,right *Slot
+save(d *Slot,v str): d.text=v
+f() uint uses alloc:
+ s=Slot{"left"}
+ t=Slot{"right"}
+ p=Pair{left=&s right=&t}
+ use b=str.buf_new()
+ b.push("one")
+ save(p.left,b.as_str())
+ b.push("two")
+"""
+
 CASES = [
     Case("store_alias_scalar_offset", "temporal", "run", "pass",
          """import std/str
@@ -73,4 +90,28 @@ paint() uses alloc:
     *(_store("block_" + x, f"p=if flag {{ z=&{x}; z }} else: &c", x == "a") for x in "ac"),
     *(_store("match_" + x, f"p=match flag {{ true: &c; false: &{x} }}", x == "a") for x in "ac"),
     *(_store("twice_" + x, f"p=if flag: &c else: &{x}\n q=&p", x == "a", "(*q)") for x in "ac"),
+    Case("store_alias_defer_literal", "temporal", "check", "pass", _CTX + """struct Sema: ctx *Ctx, label str
+Sema.close(): _=label.len
+save(dst *Ctx,sm *Sema): dst.text=sm.label
+f():
+ ctx=Ctx{""}
+ defer read(&ctx)
+ sm=Sema{&ctx "ok"}
+ save(sm.ctx,&sm)
+""", selfhost_strict=True),
+    Case("store_alias_defer_owned", "temporal", "check", "err:E130", _CTX + """struct Sema: ctx *Ctx, buf str.Buf
+Sema.close() uses alloc: buf.close()
+save(dst *Ctx,sm *Sema): dst.text=sm.buf.as_str()
+f() uses alloc:
+ ctx=Ctx{""}
+ defer read(&ctx)
+ sm=Sema{&ctx str.buf_new()}
+ sm.buf.push("ok")
+ save(sm.ctx,&sm)
+""", selfhost_strict=True, must_contain=("invalidated by mutation of 'sm'",)),
+    Case("store_alias_project_sibling", "temporal", "check", "pass",
+         _PROJECTION + " t.text.len\n", selfhost_strict=True),
+    Case("store_alias_project_target", "temporal", "check", "err:E130",
+         _PROJECTION + " s.text.len\n", selfhost_strict=True,
+         must_contain=("invalidated by mutation of 'b'",)),
 ]

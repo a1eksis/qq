@@ -36,16 +36,41 @@ test "local": assert(leaf(1)==3)
     assert selected("helper.leaf") == ["same", "known", "callback"]
     assert selected("app.leaf") == ["callback", "local"]
     assert selected("identity") == ["same", "callback"]
-    assert selected("helper.leaf", "-k", "known") == ["known"]
+    assert selected("helper.leaf", "-k", "o") == ["known"]  # -k alone would also select "local".
     for name in ("leaf", "missing"):
         assert selected(name, status=1) == ["<affected>"]
 
-    app.write_text("""seed() uint: 7
+    app.write_text("""import std/vec
+seed() uint: 7
 mut N=seed()
-test "read": assert(N==7)
-test "unrelated": assert(true)
+mut visits=0
+test "read":
+ assert(N==7)
+ visits++
+ v=vec.with_cap<byte>(65536)
+ v.push(3)
+ v.grow_zeros(65537)
+ assert(v[0]==3&&v[65536]==0&&v[65537..].len==0)
+test "unrelated": assert(visits==0)
 """)
     assert selected("seed") == ["read", "unrelated"]
+
+    # Import aliases stay useful when two modules share a basename.
+    (wd / "alt").mkdir()
+    (wd / "alt/helper.qq").write_text("leaf(x uint) uint: x+2\nstruct P: n uint\nP.read() uint: n\n")
+    app.write_text("""import helper as left
+import alt/helper as right
+test "first": assert(left.leaf(1)==2)
+test "second": assert(right.leaf(1)==3)
+test "method" { p=right.P{5}; assert(p.read()==5) }
+""")
+    assert selected("left.leaf") == selected("helper.leaf") == ["first"]
+    assert selected("right.leaf") == ["second"]
+    assert selected("right.P.read") == ["method"]
+    (wd / "peer.qq").write_text("import helper as right\nread() uint: right.leaf(0)\n")
+    p = subprocess.run([qq, "impact", "right.leaf", "--json", app.name, "peer.qq"], cwd=wd,
+                       capture_output=True, env=dict(os.environ, QQ_STD=str(ROOT / "std")), timeout=10)
+    assert p.returncode == 1 and "ambiguous" in json.loads(p.stdout)["err"], p
 
 
 if __name__ == "__main__":

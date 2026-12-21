@@ -1,0 +1,217 @@
+/// Go reading conventions. The auto marker preserves an inferred type across module boundaries.
+import ast.*
+import view_expr.*
+
+tuple(use v *View,id uint) uses alloc:
+ with tree
+ e=exprs[id]
+ if e.kind!=EK_STRUCT||e.a!=NO||!e.flag {v.expr(id);return}
+ for i..e.c:
+  if i>0: v.put(", ")
+  v.expr(lfields[e.b+i].val)
+
+fn_type(use v *View,t TyExpr) uses alloc:
+ with tree
+ v.put("func(")
+ for i..t.b {if i>0: v.put(", ");v.ty(ids[t.a+i])}
+ v.put(")")
+ if !sigs.is_void_te(tree,t.c) {v.put(" ");result_type(v,t.c)}
+ if t.kind==TE_CLOSURE&&t.s.len>0 {v.put(" /* uses ");v.put(t.s);v.put(" */")}
+
+enum_decl(use v *View,d Decl) uses alloc:
+ with tree
+ v.put("type ");v.put(d.name);v.put(" uint")
+ v.line(seen);v.put("const (");depth++
+ for i..d.d:
+  item=variants[d.c+i]
+  v.before(item.line);v.line(item.line)
+  out.push(d.name);v.put("_");v.put(item.name)
+  if i==0 {v.put(" ");v.put(d.name);v.put(" = iota")}
+ depth--;v.line(seen);v.put(")")
+
+unit_enum(ctx const *Ctx,d Decl) bool:
+ if d.kind!=DK_ENUM||d.b>0: return false
+ for i..d.d: if ctx.variants[d.c+i].f_n>0: return false
+ true
+
+selector(use v *View,e Expr) uses alloc:
+ with tree
+ base=exprs[e.a]
+ if base.kind==EK_IDENT&&_has(go_enums.as_slice(),base.s):
+  v.expr(e.a,11);v.put("_");v.put(e.s);return
+ v.expr(e.a,11);v.put(".");v.put(if e.s=="go": "Go" else: e.s)
+
+constant(ctx const *Ctx,id uint) bool: ctx.exprs[id].kind in EK_STR,EK_BOOL,EK_INT,EK_CHAR,EK_FLOAT
+
+// Use the declared type if available. Avoid evaluating either branch for type discovery.
+_infer(use v *View,id uint) bool:
+ with tree
+ e=exprs[id]
+ if e.kind==EK_IDENT:
+  for d in decls:
+   if d.kind==DK_CONST&&d.name==e.s&&d.val!=NO&&exprs[d.val].kind==EK_STR {v.put("str");return true}
+  for j..names.len:
+   x=names[j]
+   if x.name==e.s&&x.ty==NO-1 {v.put("uint");return true}
+   if x.name==e.s&&x.ty<tys.len {v.ty(x.ty);return true}
+ if e.kind==EK_CALL&&exprs[e.a].kind==EK_IDENT:
+  for j..fndecls.len:
+   f=fndecls[j]
+   if f.recv.len==0&&f.name==exprs[e.a].s&&f.tp_n==0&&f.ret!=NO {v.ty(f.ret);return true}
+ if e.kind==EK_INDEX&&!e.flag&&exprs[e.a].kind==EK_IDENT:
+  for j..names.len:
+   x=names[names.len-1-j]
+   if x.name!=exprs[e.a].s: continue
+   if x.ty>=tys.len: break
+   t=tys[x.ty]
+   if t.kind==TE_PTR: t=tys[t.a]
+   if t.kind in TE_SLICE,TE_ARRAY {v.ty(t.a);return true}
+   if t.kind==TE_GENERIC&&t.s=="vec"&&t.s2=="Vec"&&t.b==1 {v.ty(ids[t.a]);return true}
+   break
+ if e.kind==EK_BINARY&&e.a in BO_ADD,BO_SUB,BO_MUL:
+  if exprs[e.b].kind==EK_INT: return _infer(v,e.c)
+  if exprs[e.c].kind==EK_INT: return _infer(v,e.b)
+ if e.kind==EK_STRUCT&&e.a!=NO {v.ty(e.a);return true}
+ if e.kind==EK_CAST {v.ty(e.a);return true}
+ if e.kind==EK_FIELD&&e.s=="len" {v.put("uint");return true}
+ if e.kind==EK_FSTR {v.put("str.Buf");return true}
+ if e.kind==EK_STR {v.put("str");return true}
+ if e.kind==EK_BOOL {v.put("bool");return true}
+ false
+
+branch_type(use v *View,e Expr) uses alloc:
+ with tree
+ if e.kind==EK_IF:
+  b=ifs[e.a]
+  for i..2:
+   n=if i==0: b.eb_n else: b.th_n
+   if n==0: continue
+   start=if i==0: b.eb_s else: b.th_s
+   st=stmts[ids[start+n-1]]
+   if st.kind==SK_EXPR&&_infer(v,st.a): return
+ v.put("auto")
+
+// A closed conditional with literal alternatives needs no synthetic closure.
+choose(use v *View,b IfData) bool uses alloc:
+ with tree
+ if b.has_bind||b.el_n>0||b.th_n!=1||b.eb_n!=1: return false
+ yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
+ if yes.kind!=SK_EXPR||no.kind!=SK_EXPR||!constant(tree,yes.a)||!constant(tree,no.a): return false
+ v.put("choose(");v.expr(b.cond);v.put(", ");v.expr(yes.a);v.put(", ");v.expr(no.a);v.put(")")
+ true
+
+result_type(use v *View,id uint,fallible bool=false) uses alloc:
+ with tree
+ if sigs.is_void_te(tree,id) {v.put("error");return}
+ t=tys[id]
+ if !fallible&&t.kind!=TE_TUPLE {v.ty(id);return}
+ v.put("(")
+ if t.kind==TE_TUPLE:
+  for i..t.b {if i>0: v.put(", ");v.ty(ids[t.a+i])}
+ else: v.ty(id)
+ if fallible: v.put(", error")
+ v.put(")")
+
+// A direct tail call already supplies the error. Keep optional propagation explicit.
+forward(use v *View,id uint) bool:
+ with tree
+ go_fallible&&!optional_result&&exprs[id].kind==EK_TRY&&exprs[exprs[id].a].kind==EK_CALL
+
+success(use v *View,id uint) uses alloc:
+ v.put("return")
+ if id==NO {if go_fallible: v.put(" nil");return}
+ v.put(" ")
+ if forward(v,id) {v.expr(tree.exprs[id].a);return}
+ tuple(v,id)
+ if go_fallible: v.put(", nil")
+
+_zero(use v *View,id uint):
+ with tree
+ t=tys[id]
+ if t.kind in TE_OPT,TE_PTR,TE_SLICE: v.put("nil")
+ elif t.kind==TE_NAMED&&t.s=="bool": v.put("false")
+ elif t.kind==TE_NAMED&&t.s=="str": v.put("\"\"")
+ elif t.kind==TE_NAMED&&t.s in "uint","int","byte","half","word","i8","i16","i32","f32","f64": v.put("0")
+ else:
+  local_record=false
+  if t.kind==TE_NAMED:
+   for d in decls: if d.kind==DK_STRUCT&&d.name==t.s {local_record=true;break}
+  if local_record {v.ty(id);v.put("{}")}
+  else {v.put("*new(");v.ty(id);v.put(")")}
+ v.put(", ")
+
+failure(use v *View,tag str) uses alloc:
+ with tree
+ v.put("return ")
+ if go_fallible&&!sigs.is_void_te(tree,go_ret):
+  t=tys[go_ret]
+  if t.kind==TE_TUPLE:
+   for i..t.b: _zero(v,ids[t.a+i])
+  else: _zero(v,go_ret)
+ v.put(tag)
+
+pattern(use v *View,name str) uses alloc:
+ if at=str.index_of_byte(name,'.'):
+  if _has(go_enums.as_slice(),name[..at]):
+   v.put(name[..at]);v.put("_");v.put(name[at+1..]);return
+ v.put(name)
+
+// Prevent projected result and error names from shadowing actual source identifiers.
+local(use v *View,tokens const *Vec<tok.Tok>,name str) str uses alloc mem:
+ key=name;i=0
+ while true:
+  found=false
+  for t in tokens:
+   if t.kind==tok.TK_IDENT&&t.len==key.len&&src[t.start..t.start+t.len]==key {found=true;break}
+  if !found: return key
+  i++;key=pool.join_u(&tree.sp,name,i)
+ name
+
+// Keep the declaration outside the conditional so both assignments have the same target.
+typed_choice(use v *View,name str,e Expr) bool uses alloc:
+ with tree
+ if e.kind!=EK_IF: return false
+ b=ifs[e.a]
+ if b.has_bind||b.th_n!=1||b.eb_n!=1: return false
+ if stmts[ids[b.th_s]].kind!=SK_EXPR||stmts[ids[b.eb_s]].kind!=SK_EXPR: return false
+ for i..b.el_n:
+  alt=elifs[b.el_s+i]
+  if alt.has_bind||alt.b_n!=1||stmts[ids[alt.b_s]].kind!=SK_EXPR: return false
+ v.line(seen);v.put("if ");v.expr(b.cond);v.begin()
+ for i..b.el_n+2:
+  arm=if i==0: b.th_s elif i>b.el_n: b.eb_s else: elifs[b.el_s+i-1].b_s
+  if i>0:
+   v.put(" else")
+   if i<=b.el_n {v.put(" if ");v.expr(elifs[b.el_s+i-1].cond)}
+   v.begin()
+  st=stmts[ids[arm]]
+  v.before(st.line);v.line(seen);v.put(name);v.put(" = ");v.expr(st.a);v.end_block()
+ true
+
+_has(items const []str,name str) bool:
+ for k in items: if k==name: return true
+ false
+
+// Literal records, strings and scalar constants have no deferred work.
+immediate(ctx const *Ctx,id uint) bool:
+ e=ctx.exprs[id]
+ constant(ctx,id)||(e.kind==EK_STRUCT&&e.a!=NO&&e.c==0)
+
+// Go keeps logical and comparison operators spaced even in compact contexts.
+PREC byte[_]=[0,1,2,3,3,3,3,3,3,4,4,5,5,5,4,4,5,5,5]
+tighter(ctx const *Ctx,id,parent uint) bool:
+ e=ctx.exprs[id]
+ e.kind!=EK_BINARY||PREC[e.a]>parent
+
+// Preserve a token boundary before unary minus, address, dereference and complement.
+clash(ctx const *Ctx,e Expr) bool:
+ if !(e.a in BO_SUB,BO_DIV,BO_AND): return false
+ rhs=ctx.exprs[e.c]
+ if rhs.kind==EK_BINARY&&PREC[rhs.a]<=PREC[e.a]: return false
+ while rhs.kind==EK_BINARY: rhs=ctx.exprs[rhs.b]
+ rhs.kind in EK_UNARY,EK_ADDROF,EK_DEREF
+
+slice(use v *View,e Expr,tight bool) uses alloc:
+ with tree
+ gap=!tight&&e.b!=NO&&e.c!=NO&&(exprs[e.b].kind==EK_BINARY||exprs[e.c].kind==EK_BINARY)
+ v.expr(e.a,11);v.put("[");v.expr(e.b,0,true);v.put(if gap: " : " else: ":");v.expr(e.c,0,true);v.put("]")

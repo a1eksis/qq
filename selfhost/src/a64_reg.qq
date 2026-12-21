@@ -164,7 +164,8 @@ _scan_e(g *AGen, sc *Scan, id, depth uint) uses alloc mem:
     inl_ro = g.sroa.len > 0 && (inl_f || inl_t) && ((fl & 64) != 0 || (inl_r && a64_chk.inl_ro_ok(g.sm, fid)))
    if !is_bi && !inl_f && !inl_v:
     if g.cur_fn != NO && !drop_plan.fn_has_drops(g.sm, g.cur_fn) && (ci.rk == RK_FN || ci.rk == RK_METHOD) && (if fn_has_sret(g.sm, ei.ty, ei.fallible): 1 else: 0) + (if ci.rk == RK_METHOD: 1 else: 0) + g.sm.fns[ci.r1].par_n <= 2: post_c = true
-    else: g.sc_cpts.push(sc.pt)
+    if post_c { for ai..ex.ival { if _big_ty(g, g.sm.einfo[g.sm.ctx.cargs[ex.d + ai].val].ty) { post_c = false; break } } }
+    if !post_c: g.sc_cpts.push(sc.pt)
     if !sc.in_sib && !inl_t { sc.has_nc = true; sc.not_leaf = true; if fn_has_sret(g.sm, ei.ty, ei.fallible) || ex.ival > 7: sc.needs_fp = true }
    if depth > 0 && g.cur_fn != NO:
     if ex.ival == 1 && ty0 == T_BOOL: _= a64_opt7.scan_char_mask(g, id)
@@ -172,7 +173,7 @@ _scan_e(g *AGen, sc *Scan, id, depth uint) uses alloc mem:
     elif ci.rk == RK_BUILTIN && ci.r1 == BI_UMULH { for ai..ex.ival { a64_peep.scan_hoist_op(g, BO_MUL, g.sm.ctx.cargs[ex.d + ai].val, T_U64) } }
   _scan_e(g, sc, ex.a, depth)
   ro_a = sc.has_ptr && (ci.rk == RK_FN || ci.rk == RK_METHOD || ci.rk == RK_IFACE_CALL)
-  for i..ex.ival { av = g.sm.ctx.cargs[ex.d + i].val; if inl_r && _scan_sp(g, sc, av, depth) { continue }; if ro_a: _scan_ro(g, sc, av, depth, false) else: _scan_e(g, sc, av, depth) }
+  for i..ex.ival { av = g.sm.ctx.cargs[ex.d + i].val; if inl_r && _scan_sp(g, sc, av, depth) { continue }; if ro_a: _scan_ro(g, sc, av, depth, false) else: _scan_e(g, sc, av, depth); if i + 1 < ex.ival: _big_call(g, sc, g.sm.einfo[av].ty) }
   if ci.rk == RK_METHOD && ci.r2 != 0: _touch_self(sc, 0)
   if post_c { sc.pt++; g.sc_cpts.push(sc.pt) }
   if sc.track && g.sroa.len > 0 && !is_ro_bi && !inl_ro { sc.pt++; g.sc_wpts.push(sc.pt << 24) }
@@ -289,10 +290,10 @@ _scan_stmts_t(g *AGen, sc *Scan, s, n, depth uint, tail bool):
    _scan_stmts(g, sc, st.c, st.d, depth + 1)
    sc.pt++; _wr_loc(g, sc, si.var_id); _touch(g, sc, si.var_id, 0); _ext_loop(g, sc, lp_s, sc.pt)
   elif k == SK_FOR_ITER:
-   _big_call(g, sc, si.var_ty)
    sp_it = _scan_sp(g, sc, st.a, depth); if !sp_it { _scan_e(g, sc, st.a, depth); _big_call(g, sc, g.sm.einfo[st.a].ty) }
    sc.pt++; lp_s = sc.pt; if sp_it { _= _scan_sp(g, sc, st.a, depth + 1) }
    if st.flag: _rec(g, sc, si.var2_id, T_U64, wi * 2)
+   _big_call(g, sc, si.var_ty)
    _rec(g, sc, si.var_id, si.var_ty, wi); sc.pt++
    if st.b != NO: _scan_e(g, sc, st.b, depth + 1)
    if !g.release { for q..st.f: _scan_e(g, sc, g.sm.ctx.ids[st.e + q], depth + 1) }

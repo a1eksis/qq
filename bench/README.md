@@ -36,17 +36,19 @@ The safety runner groups its fixtures by subject in [cases/](cases/). In `--both
 Record one JSON line per trial. Give each compiler, model and configuration its own `run` label and use the same task IDs, acceptance tests and retry budget for every run. Each `attempts` entry contains exactly the source or patch the agent emitted that turn. Stop at the first verified pass. Use `pass` for verified solutions, `fail` for unsuccessful trials and `unsupported` with an empty attempts list for unavailable capabilities. Use a distinct task ID for each repetition.
 
 ```json
-{"run":"qq","task":"square","result":"pass","attempts":["square(x) uint:x+x","square(x) uint:x*x"]}
+{"run":"qq","task":"square","result":"pass","attempts":["square(x) uint:x+x","square(x) uint:x*x"],"inputs":["Implement square(x uint) uint","square(3) expected 9, got 6"]}
 ```
 
-This illustrative record assumes a test caught the incorrect first implementation. Verify solutions independently. The scorer reads data only and never executes submissions. Keep transcripts under `.local/`.
+Optionally record one `inputs` string per attempt with the text supplied to the agent, including prompts, source context and compiler feedback. Verify solutions independently. The scorer never executes submissions. Keep transcripts under `.local/`.
 
 ```sh
 node bench/agent_cost/score.cjs --test
 node bench/agent_cost/score.cjs < .local/attempts.jsonl
 ```
 
-The scorer uses `js-tiktoken` with `cl100k_base` and `o200k_base`. Set `QQ_TIKTOKEN_PATH` to its package directory if installed outside this checkout. For each run, `tasks` counts supported trials. `first_pass` counts those verified in one attempt. `first_pass_rate` is `first_pass / tasks` or `null` when all trials are unsupported. For each tokenizer, `total` includes initial and repair tokens from both successful and failed trials. `source_per_verified` is `total / verified` or `null` for zero successes. Report prompt, diagnostic, reasoning and billing data separately.
+The scorer uses `js-tiktoken` with `cl100k_base` and `o200k_base`. Set `QQ_TIKTOKEN_PATH` to its package directory if installed outside this checkout. For each run, `tasks` counts supported trials. `first_pass` counts those verified in one attempt. `first_pass_rate` is `first_pass / tasks` or `null` when all trials are unsupported.
+
+For each tokenizer, `total` counts source tokens across all attempts, including failures. `source_per_verified` divides this by verified successes. If every supported trial records inputs, `text_per_verified` also includes `inputs.initial` and `inputs.repairs` before division. Both ratios are `null` for zero successes. Report reasoning and billing data separately.
 
 ## Shared tasks
 
@@ -63,6 +65,7 @@ Use `--section cli,cross,pkg,stdlib` for all workloads or `--qq PATH --qq-a64 OT
 
 | Script | Measures | Additional tools |
 | --- | --- | --- |
+| [apps/run.py](apps/) | Request percentiles, stack profiles, terrain routing and HTML extraction in qq, Rust, Go and Python. Checks every result and compares elapsed time, lines and tokens | Rust 2024, Go 1.24+ and optional Node.js with `js-tiktoken` |
 | [links.py](links.py) | HTML extraction, loopback HTTP, startup and peak memory in qq, Rust, Go and Python | Rust, Go and optional curl. See [the examples](links/) |
 | [links/latency.qq](links/README.md#check-individual-gets) | Per-request loopback HTTP latency and failures, with exact body checks | qq |
 | `suite.py --qq bin/qq` | Compile time, runtime, sizes and token counts | Clang and Rust. Node.js enables WebAssembly timings and `js-tiktoken` enables `o200k_base` counts |

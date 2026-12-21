@@ -29,7 +29,7 @@ const _SCALAR_AL byte[15] = [1, 1, 1, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 8, 8]
 
 struct Ty: kind, a, b, c uint, flag bool
 struct SField: name str, ty, off uint
-struct SInfo: module, orig_mod, orig_s, orig_n, decl_idx, sub_s, f_s, f_n, size, align uint, name, orig_name str, is_mono, is_packed bool
+struct SInfo: module, orig_mod, orig_s, orig_n, decl_idx, sub_s, f_s, f_n, size, align uint, name, orig_name str, is_mono, is_packed bool, fmask half, fbase word
 struct VField: name str, ty, off uint
 struct VInfo: name str, f_s, f_n uint
 struct EInfo: module, orig_mod, orig_s, orig_n, decl_idx, sub_s, v_s, v_n, size, align uint, name, orig_name str, is_mono, is_tagged bool
@@ -81,7 +81,7 @@ struct Sema:
  if_var, if_ty, elif_var, elif_ty Vec<uint>
  main_fn, mono_depth, gfn_bloom uint; mono_limit_hit bool; poly_mname1 str
  fn_mdepth, st_mdepth, en_mdepth, mono_rep, lam_map, seen_e114 map.U64Map; tup_map map.StrMap; drops drop_plan.Drops
- fhash_meta Vec<uint>; fhash_tab Vec<word>; fhash_sfn, ty_lo_mask, ty_lo_bloom, ty_lo_s, ty_lo_e, ty_lo_i uint; rf_file_flags Vec<byte>; rf_scan_ex, rf_lo_m, rf_lo_b uint
+ fhash_tab Vec<half>; ty_lo_mask, ty_lo_bloom, ty_lo_s, ty_lo_e, ty_lo_i uint; rf_file_flags Vec<byte>; rf_scan_ex, rf_lo_m, rf_lo_b uint
 
 sema_new(ctx *Ctx) Sema uses alloc mem:
  sm = Sema{=
@@ -93,15 +93,23 @@ sema_new(ctx *Ctx) Sema uses alloc mem:
   mono_s=map.str_new() mono_e=map.str_new() mono_f=map.str_new() mono_m=map.str_new() main_fn=NO poly_mname1=""
   fn_mdepth=map.u64_new() st_mdepth=map.u64_new() en_mdepth=map.u64_new() mono_rep=map.u64_new() lam_map=map.u64_new() seen_e114=map.u64_new() tup_map=map.str_new() drops=drop_plan.drops_new()
  }
- seed_types(&sm)
+ _seed_types(&sm)
  sm
 
-seed_types(sm *Sema) uses alloc mem:
+// Retain allocated storage across editor revisions. All table indices restart at zero.
+Sema.reset() uses alloc mem:
+ for f in Sema.fields:
+  if f.type.kind=="struct": f.ptr(self).clear()
+ main_fn=NO; mono_depth=0; gfn_bloom=0; mono_limit_hit=false; poly_mname1=""
+ ty_lo_mask=0; ty_lo_bloom=0; ty_lo_s=0; ty_lo_e=0; ty_lo_i=0
+ rf_scan_ex=0; rf_lo_m=0; rf_lo_b=0
+ _seed_types(self)
+
+_seed_types(sm *Sema) uses alloc mem:
  _=sm.intern("err", Ty{kind=K_ERR}); _=sm.intern("void", Ty{kind=K_VOID}); _=sm.intern("bool", Ty{kind=K_BOOL})
  _=sm.intern("u8", Ty{kind=K_INT a=8}); _=sm.intern("u16", Ty{kind=K_INT a=16}); _=sm.intern("u32", Ty{kind=K_INT a=32}); _=sm.intern("u64", Ty{kind=K_INT a=64})
  _=sm.intern("i8", Ty{kind=K_INT a=8 flag=true}); _=sm.intern("i16", Ty{kind=K_INT a=16 flag=true}); _=sm.intern("i32", Ty{kind=K_INT a=32 flag=true}); _=sm.intern("i64", Ty{kind=K_INT a=64 flag=true})
  _=sm.intern("f32", Ty{kind=K_FLOAT a=32}); _=sm.intern("f64", Ty{kind=K_FLOAT a=64}); _=sm.intern("str", Ty{kind=K_STR}); _=sm.intern("bytes", Ty{kind=K_BYTES})
- sm.fhash_meta.clear(); sm.fhash_tab.clear(); sm.fhash_sfn=0; sm.ty_lo_mask=0; sm.ty_lo_bloom=0; sm.ty_lo_s=0; sm.ty_lo_e=0; sm.ty_lo_i=0; sm.rf_file_flags.clear(); sm.rf_scan_ex=0; sm.rf_lo_m=0; sm.rf_lo_b=0
  for i..64: sm.tids.push(i)
 
 Sema.intern(key str, t Ty) uint uses alloc mem:
@@ -164,25 +172,32 @@ Sema.push_tids(tmp *Vec<uint>) uint uses alloc { st = tids.len; for i..tmp.len: 
 
 Sema.push_strs(tmp Vec<str>) uint uses alloc { t = tmp; st = strs.len; for i..t.len: strs.push(t[i]); t.close(); st }
 
-Sema._sync_fhash() uses alloc:
- ns = structs.len
- if fhash_sfn == sfields.len && fhash_meta.len == ns: return
- if fhash_meta.len < ns: fhash_meta.grow_zeros(ns)
- for sid..ns:
-  fn_ = structs[sid].f_n
-  if fn_ < 16 || (fhash_meta[sid] >> 40) == fn_: continue
-  fs = structs[sid].f_s; cap = 32; while cap < fn_ * 2: cap <<= 1
-  off = fhash_tab.len; mask = cap - 1; fhash_tab.grow_zeros(off + cap)
-  for i..fn_:
-   nm = sfields[fs + i].name; n = nm.len; h = 0
-   if n > 0:
-    trust { p = nm.ptr; h = (p[0] as uint) | ((p[n >> 1] as uint) << 8) | ((p[n - 1] as uint) << 16) | ((p[n >> 2] as uint) << 24) | (n << 32); if n >= 5: h ^= ((p[1] as uint) << 40) | ((p[n - 2] as uint) << 48) }
-    h = (h * 0x9e3779b97f4a7c15) >> 32
-   slot = h & mask
-   while fhash_tab[off + slot] != 0: slot = (slot + 1) & mask
-   fhash_tab[off + slot] = (i + 1) as word
-  fhash_meta[sid] = off | (mask << 24) | (fn_ << 40)
- fhash_sfn = sfields.len
+// Include both ends and the middle. Use the high 16 bits so numeric suffixes
+// contribute even in small tables. Lookup still compares the complete name.
+_field_hash(name str) uint:
+ n = name.len
+ if n == 0: return 0
+ h = (name[0] as uint) | ((name[(n - 1) >> 1] as uint) << 8)
+ h |= ((name[n - 1] as uint) << 16) | (n << 32)
+ if n >= 2: h |= (name[n - 2] as uint) << 24
+ (h * 0x9e3779b97f4a7c15) >> 48
+
+// Field positions are stable across layout retries. Oversized tables use linear lookup.
+pkg Sema.index_fields(sid uint):
+ n=structs[sid].f_n
+ structs[sid].fmask=0
+ off=fhash_tab.len
+ if n<16 || n>32768 || off>0xffffffff: return
+ fs=structs[sid].f_s
+ cap=1<<(65-clz(n-1))
+ mask=cap-1
+ fhash_tab.grow_zeros(off+cap)
+ for i..n:
+  slot=_field_hash(sfields[fs+i].name)&mask
+  while fhash_tab[off+slot]!=0: slot=(slot+1)&mask
+  fhash_tab[off+slot]=(i+1) as half
+ structs[sid].fbase=off as word
+ structs[sid].fmask=mask as half
 
 Sema.sync_ty_lo():
  if structs.len == ty_lo_s && enums.len == ty_lo_e && ifaces.len == ty_lo_i: return
@@ -197,7 +212,6 @@ Sema.sync_tables() uses alloc:
  if if_var.len < ctx.ifs.len { if_var.grow_fill(ctx.ifs.len, NO); if_ty.grow_fill(ctx.ifs.len, T_VOID) }
  if elif_var.len < ctx.elifs.len { elif_var.grow_fill(ctx.elifs.len, NO); elif_ty.grow_fill(ctx.elifs.len, T_VOID) }
  if pinfo.len < ctx.pats.len: pinfo.grow_fill(ctx.pats.len, PatInfo{vid=NO})
- _sync_fhash()
 
 Sema.is_int(id uint) bool: tys[id].kind == K_INT
 Sema.is_float(id uint) bool: tys[id].kind == K_FLOAT
@@ -308,58 +322,52 @@ Sema.add_poly_mname(nm str) uses alloc mem { if poly_mnames.len == 0: poly_mname
 Sema.may_be_gfn(nm str) bool uses mem { n = nm.len; if gfn_bloom == 0 || n == 0: return false; (gfn_bloom & (1 << (((n * 31) ^ (nm[0] as uint) ^ (nm[n - 1] as uint)) & 63))) != 0 && gfn_names.has(nm) }
 Sema.may_be_poly_m(nm str) bool uses mem { if poly_mnames.len == 0: return false; if poly_mnames.len == 1: return nm == poly_mname1; poly_mnames.has(nm) }
 
-Sema._field_idx_h(fs, meta uint, p const *byte, nlen uint) uint:
- off = meta & 0xffffff; mask = (meta >> 24) & 0xffff
- trust:
-  b0 = p[0]; bl = p[nlen - 1]
-  h = (b0 as uint) | ((p[nlen >> 1] as uint) << 8) | ((bl as uint) << 16) | ((p[nlen >> 2] as uint) << 24) | (nlen << 32)
-  if nlen >= 5: h ^= ((p[1] as uint) << 40) | ((p[nlen - 2] as uint) << 48)
-  slot = ((h * 0x9e3779b97f4a7c15) >> 32) & mask
-  tp = &fhash_tab.ptr[off]; sfp = &sfields.ptr[fs]
-  while true:
-   e = tp[slot] as uint; if e == 0: return NO
-   fi = e - 1; sn = sfp[fi].name
-   if sn.len == nlen && sn.ptr[0] == b0 && sn.ptr[nlen - 1] == bl:
-    if nlen <= 2: return fi
-    k = 1; sp = sn.ptr; while k + 1 < nlen && sp[k] == p[k]: k++
-    if k + 1 >= nlen: return fi
-   slot = (slot + 1) & mask
- NO
-
 Sema.field_idx(sid uint, nm str) uint:
- si = &structs[sid]; fs = si.f_s; fn_ = si.f_n; nlen = nm.len
- if fn_ == 0 || fs + fn_ > sfields.len: return NO
- if nlen == 0 { for i..fn_ { if sfields[fs + i].name.len == 0: return i }; return NO }
- if fn_ >= 16 && sid < fhash_meta.len:
-  meta = trust { fhash_meta.ptr[sid] }
-  if (meta >> 40) == fn_: return trust { _field_idx_h(fs, meta, nm.ptr, nlen) }
- trust:
-  p = nm.ptr; b0 = p[0]; bl = p[nlen - 1]; sfp = &sfields.ptr[fs]
-  for i..fn_:
-   sn = sfp[i].name
-   if sn.len == nlen && sn.ptr[0] == b0 && sn.ptr[nlen - 1] == bl:
-    if nlen <= 2: return i
-    k = 1; sp = sn.ptr; while k + 1 < nlen && sp[k] == p[k]: k++
-    if k + 1 >= nlen: return i
+ si = &structs[sid]
+ start = si.f_s
+ end = start + si.f_n
+ if end > sfields.len: return NO
+ if si.fmask!=0 && nm.len>0:
+  off=si.fbase as uint
+  mask=si.fmask as uint
+  slot=_field_hash(nm)&mask
+  while true:
+   entry=fhash_tab[off+slot] as uint
+   if entry==0: return NO
+   i=entry-1
+   if sfields[start+i].name==nm: return i
+   slot=(slot+1)&mask
+ for i..si.f_n:
+  name = sfields[start + i].name
+  if name.len == nm.len && (nm.len == 0 || name[0] == nm[0]) && name == nm: return i
  NO
 
 Sema.var_idx(eid uint, nm str) uint:
- ei = &enums[eid]; vs = ei.v_s; vn = ei.v_n; nlen = nm.len
- if vn == 0 || vs + vn > evars.len: return NO
- if nlen == 0 { for i..vn { if evars[vs + i].name.len == 0: return i }; return NO }
- trust { p = nm.ptr; b0 = p[0]; bl = p[nlen - 1]; vp = &evars.ptr[vs]; for i..vn { sn = vp[i].name; if sn.len == nlen && sn.ptr[0] == b0 && sn.ptr[nlen - 1] == bl { if nlen <= 2 { return i }; k = 1; sp = sn.ptr; while k + 1 < nlen && sp[k] == p[k] { k++ }; if k + 1 >= nlen { return i } } } }
+ e = &enums[eid]
+ end = e.v_s + e.v_n
+ if end > evars.len: return NO
+ for i..e.v_n:
+  name = evars[e.v_s + i].name
+  if name.len == nm.len && (nm.len == 0 || name[0] == nm[0]) && name == nm: return i
  NO
 
 Sema.imethod_idx(iid uint, nm str) uint:
- inf = &ifaces[iid]; ms = inf.im_s; mn = inf.im_n; nlen = nm.len
- if mn == 0 || ms + mn > imethods.len: return NO
- if nlen == 0 { for i..mn { if imethods[ms + i].name.len == 0: return i }; return NO }
- trust { p = nm.ptr; b0 = p[0]; bl = p[nlen - 1]; mp = &imethods.ptr[ms]; for i..mn { sn = mp[i].name; if sn.len == nlen && sn.ptr[0] == b0 && sn.ptr[nlen - 1] == bl { if nlen <= 2 { return i }; k = 1; sp = sn.ptr; while k + 1 < nlen && sp[k] == p[k] { k++ }; if k + 1 >= nlen { return i } } } }
+ info = &ifaces[iid]
+ end = info.im_s + info.im_n
+ if end > imethods.len: return NO
+ for i..info.im_n:
+  name = imethods[info.im_s + i].name
+  if name.len == nm.len && (nm.len == 0 || name[0] == nm[0]) && name == nm: return i
  NO
 
-Sema._inst_name(name str,start,n uint) str:
+_spelling(ctx *Ctx,mi uint,name str,labels ?*map.StrMap) str:
+ if index=labels:
+  if (index.get(name) ?? 0)!=0: return pool.join3(&ctx.sp,ctx.mods[mi].name,".",name)
+ name
+
+Sema._inst_name(name str,start,n uint,labels ?*map.StrMap) str:
  sb=str.buf_new(); sb.push(name); sb.push_byte('<')
- for i..n { if i>0: sb.push(", "); sb.push(fmt_ty(tids[start+i])) }
+ for i..n { if i>0: sb.push(", "); sb.push(fmt_ty(tids[start+i],labels)) }
  sb.push_byte('>'); ctx.sp.take(&sb)
 
 _scalar_text(id uint) str:
@@ -377,7 +385,7 @@ Sema.prefix_array(id uint) bool:
  while tys[id].kind == K_ARRAY: id = tys[id].a
  t = &tys[id]; (t.kind in K_VOID, K_PTR, K_SLICE, K_OPT, K_FNPTR, K_CLOSURE) || (t.kind == K_STRUCT && str.starts_with(structs[t.a].name, "__tup$"))
 
-Sema.fmt_ty(id uint) str uses alloc mem:
+Sema.fmt_ty(id uint,labels ?*map.StrMap=none) str uses alloc mem:
  if id <= T_BYTES: return _scalar_text(id)
  t = tys[id]
  match t.kind:
@@ -387,28 +395,29 @@ Sema.fmt_ty(id uint) str uses alloc mem:
    while tys[cur].kind in K_PTR, K_SLICE, K_OPT:
     part = tys[cur]; cur = part.a; sb.push(_prefix(part))
    if tys[cur].kind == K_ARRAY:
-    a = tys[cur]; pre = prefix_array(cur); elem = fmt_ty(a.a)
+    a = tys[cur]; pre = prefix_array(cur); elem = fmt_ty(a.a,labels)
     if !pre: sb.push(elem)
     sb.push_byte('['); sb.push_u64(a.b); sb.push_byte(']')
     if pre: sb.push(elem)
-   else: sb.push(fmt_ty(cur))
+   else: sb.push(fmt_ty(cur,labels))
    ctx.sp.take(&sb)
   K_STRUCT:
    si = structs[t.a]
-   if si.is_mono: return _inst_name(si.orig_name,si.orig_s,si.orig_n)
-   if !str.starts_with(si.name, "__tup$"): return si.name
+   if si.is_mono: return _inst_name(_spelling(ctx,si.orig_mod,si.orig_name,labels),si.orig_s,si.orig_n,labels)
+   if !str.starts_with(si.name, "__tup$"): return _spelling(ctx,si.module,si.name,labels)
    sb = str.buf_new(); sb.push_byte('(')
-   for i..si.f_n { if i > 0: sb.push(", "); sb.push(fmt_ty(sfields[si.f_s + i].ty)) }
+   for i..si.f_n { if i > 0: sb.push(", "); sb.push(fmt_ty(sfields[si.f_s + i].ty,labels)) }
    sb.push_byte(')'); ctx.sp.take(&sb)
   K_ENUM:
    en=enums[t.a]
-   if en.is_mono: _inst_name(en.orig_name,en.orig_s,en.orig_n) else: en.name
-  K_IFACE: ifaces[t.a].name
+   if en.is_mono: _inst_name(_spelling(ctx,en.orig_mod,en.orig_name,labels),en.orig_s,en.orig_n,labels)
+   else: _spelling(ctx,en.module,en.name,labels)
+  K_IFACE: _spelling(ctx,ifaces[t.a].module,ifaces[t.a].name,labels)
   K_FNPTR | K_CLOSURE:
    sb = str.buf_new(); sb.push(if t.kind == K_CLOSURE: "Fn(" else: "fn(")
-   for i..t.b { if i > 0: sb.push(", "); sb.push(fmt_ty(tids[t.a + i])) }
+   for i..t.b { if i > 0: sb.push(", "); sb.push(fmt_ty(tids[t.a + i],labels)) }
    sb.push_byte(')'); rt = if t.kind == K_CLOSURE: clos_ret(t) else: t.c
-   if rt != T_VOID { sb.push_byte(' '); sb.push(fmt_ty(rt)) }
+   if rt != T_VOID { sb.push_byte(' '); sb.push(fmt_ty(rt,labels)) }
    if t.kind == K_CLOSURE && clos_eff(t) != 0 { sb.push(" uses "); sb.push(safety_util.fmt_eff(&ctx.sp, clos_eff(t))) }
    ctx.sp.take(&sb)
   _: "?"

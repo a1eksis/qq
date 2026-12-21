@@ -246,8 +246,7 @@ impl Checker<'_> {
                 if !breaks && matches!(arena.get_expr(*cond).0, Expr::Bool(true)) { self.forever_loops.insert(sid); }
             }
             Stmt::ForRange { var, start, end, filter, invs, body, .. } => {
-                for bound in [*start, *end] { self.check_bound(arena, ctx, bound, "range bound"); }
-                ctx.push_scope(); ctx.bind(var, self.types.u64_, BindingKind::Loop);
+                self.bind_range(arena, ctx, var, *start, *end);
                 if ctx.report { self.stmt_var_ty.insert(sid, self.types.u64_); }
                 self.check_loop_body(arena, ctx, *filter, invs, body);
             }
@@ -260,8 +259,8 @@ impl Checker<'_> {
                 }
                 let et = elem.unwrap_or_else(|| self.failed_projection(ctx, it));
                 ctx.push_scope();
-                if let Some(iv) = idx_var { ctx.bind(iv, self.types.u64_, BindingKind::Loop); }
-                ctx.bind(var, et, BindingKind::Loop);
+                if let Some(iv) = idx_var { ctx.bind(iv, self.types.u64_, BindingKind::Loop { fits_int: false }); }
+                ctx.bind(var, et, BindingKind::Loop { fits_int: false });
                 if ctx.report { self.stmt_var_ty.insert(sid, et); }
                 self.check_loop_body(arena, ctx, *filter, invs, body);
             }

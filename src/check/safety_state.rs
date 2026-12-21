@@ -321,11 +321,11 @@ impl Checker<'_> {
         }
         if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
         // A completed element store selects its container. Keep enclosing indices pinned.
-        let iter = sc.index_roots.is_empty();
-        let index = if iter && sc.iter_owners.is_empty() { None } else {
-            let base = if iter { indexed.unwrap_or(target) } else { target };
-            self.index_slot(arena, base, sc, st, iter).map(|s| s.1)
-                .or_else(|| if iter && !assignment { self.iter_forward(arena, Some(base), key) } else { None })
+        let index = if !sc.index_roots.is_empty() {
+            self.index_slot(arena, target, sc, st, false).map(|s| s.1)
+        } else if sc.iter_owners.is_empty() { None } else {
+            self.index_slot(arena, indexed.unwrap_or(target), sc, st, true).map(|s| s.1)
+                .or_else(|| if assignment { self.scalar_write_slot(arena, target) } else { self.iter_forward(arena, sc, Some(target), key) })
         };
         if !st.fields.is_empty() || st.param_views != 0 {
             let field = if indexed.is_some() {
@@ -333,8 +333,7 @@ impl Checker<'_> {
             } else { self.inline_field(arena, target, sc, st, false) };
             if let Some((v, f)) = field { return self.invalidate_field(sc, st, (v, index), None, key, span, Some(f), false, None); }
         }
-        let advance = (!st.fields.is_empty() && self.cursor_write(arena, target, key, sum))
-            .then_some(super::safety::cursor::ADVANCE);
+        let projection = if st.fields.is_empty() { None } else { self.cursor_write(arena, target, key, sum) };
         // Use the parameter type before peeling '&' to distinguish p from &rows[i].
         let via = if assignment && !sc.iter_owners.is_empty() && let Expr::Deref(p) = *expr {
             Some(self.expr_ty[p.0 as usize])
@@ -343,7 +342,7 @@ impl Checker<'_> {
         loop {
             if let Some(ExprRes::SelfField(..)) = self.expr_res.get(&target) {
                 st.invalidate_param_views(None, Some(span));
-                if let Some(sv) = sc.self_vid { self.invalidate_field(sc, st, (sv, index), None, key, span, advance, false, None); }
+                if let Some(sv) = sc.self_vid { self.invalidate_field(sc, st, (sv, index), None, key, span, projection, false, None); }
                 return;
             }
             if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&target) {
@@ -381,7 +380,7 @@ impl Checker<'_> {
                         let guard = if direct || !sc.auto.guard_views.is_empty() && self.guard_update(sc, sum, target, key) {
                             Self::write_guard(sc, st, v)
                         } else { None };
-                        self.invalidate_vid_deep(sc, st, (v, index), (expand, via.map(|t| (t, arena, sum)), advance, views), guard, key, span);
+                        self.invalidate_vid_deep(sc, st, (v, index), (expand, via.map(|t| (t, arena, sum)), projection, views), guard, key, span);
                         if let Some(info) = keep { st.independent.insert(v, info); }
                     } else if n != "_" { st.invalidate_param_views(None, Some(span)); }
                     return;
@@ -473,9 +472,9 @@ impl Checker<'_> {
         if let Some(&s) = body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 { self.expr_globals(arena, *e, sc, st, out); }
     }
 
-    pub(super) fn bind_globals(&self, arena: &Arena, vid: VarId, val: ExprId, sc: &SCtx, st: &mut State) {
+    pub(super) fn bind_globals(&self, arena: &Arena, vid: VarId, val: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
         self.note_const_view(vid, self.expr_ty[val.0 as usize], st);
-        self.bind_field(arena, vid, val, sc, st);
+        self.bind_field(arena, vid, val, sum, sc, st);
         if self.globals.is_empty() || self.is_ty(val, |t| matches!(t, Ty::Bool | Ty::Int { .. } | Ty::Float { .. })) { return; }
         let mut gs = FxSet::default();
         self.expr_globals(arena, val, sc, st, &mut gs);

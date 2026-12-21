@@ -1,5 +1,37 @@
 /// Look ahead to distinguish statements, names and record literals.
-import prs.*; import tok.*
+import ast.*; import prs.*; import tok.*
+
+remove_block_colon(p *Parser) uses alloc mem io:
+ t=p.bump(); sep=if t.ws || p.cur().ws: "" else: " "
+ err_fix_at(p.ctx,"E017",p.file,t.line,t.col,"remove `:` before `{ ... }` for a statement block",FX_REMOVE_COLON,t.start,sep)
+
+after_brace(p *Parser,open uint) ?uint:
+ i = open+1; depth = 1
+ if p.peek_kind(open) != TK_LBRACE: return none
+ while depth > 0:
+  k = p.peek_kind(i); i++
+  if k == TK_EOF: return none
+  if k == TK_LBRACE { depth++ } elif k == TK_RBRACE { depth-- }
+ i
+
+// A typed local can look like positional fields. Only disambiguate a whole
+// function body when its explicit, non-generic result rules out a record.
+at_typed_block(p *Parser,rt uint) bool:
+ if !p.at(TK_COLON) || p.peek_kind(1)!=TK_LBRACE || rt==NO: return false
+ ret=&p.ctx.tys[rt]
+ if ret.kind!=TE_VOID && !(ret.kind==TE_NAMED && pool.is_scalar_name(ret.s)): return false
+ i=2
+ while p.peek_kind(i) in TK_NL,TK_DOC: i++
+ name=p.peek(i); ty=p.peek(i+1)
+ if name.kind!=TK_IDENT || name.text=="with" || name.text=="use": return false
+ if ty.kind!=TK_IDENT || !ty.ws || !pool.is_scalar_name(ty.text): return false
+ i+=2
+ if p.peek_kind(i)==TK_LBRACK && !p.peek(i).ws:
+  if !(p.peek_kind(i+1) in TK_INT,TK_IDENT) || p.peek_kind(i+2)!=TK_RBRACK: return false
+  i+=3
+ if !(p.peek_kind(i) in TK_SEMI,TK_NL,TK_EQ): return false
+ end=after_brace(p,1) else return false
+ p.peek_kind(end) in TK_NL,TK_SEMI,TK_EOF
 
 // Statement-only tags. Preserve `with(x)` and pointer access as scopes.
 stmt_kind(p *Parser, i uint) uint:

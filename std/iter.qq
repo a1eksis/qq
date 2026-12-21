@@ -15,15 +15,17 @@ windows<T>(src const []T,width uint) Slices<T>: Slices<T>{=src width sliding=tru
 
 /// Borrow chunks or windows without allocation. After `none`, every call returns `none`.
 Slices<T>.next() ?const []T:
- if width==0||pos>=src.len: return none
- left=src.len-pos
- if sliding&&left<width: return none
- n=if width<left: width else: left
  lo=pos
- hi=lo+n
- pos=if sliding: lo+1 else: hi
+ n=width
+ if n==0||lo>=src.len: return none
+ if sliding:
+  if n>src.len-lo: return none
+  pos++
+ else:
+  if n>src.len-lo: n=src.len-lo
+  pos+=n
  // A named slice lets AArch64 write the optional result directly.
- view=src[lo..hi]
+ view=src[lo..lo+n]
  view
 
 test "chunks keep a short final slice":
@@ -40,6 +42,7 @@ test "windows advance one item and omit incomplete tails":
  w=windows(a,2)
  total=0;count=0
  while w.next() as pair:
+  assert(pair.len==2&&pair[0]==a[count]&&pair[1]==a[count+1])
   count++
   total+=pair[1]-pair[0]
  assert(count==3&&total==11&&w.next()==none)

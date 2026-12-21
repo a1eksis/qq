@@ -1,0 +1,47 @@
+//! Field identity for borrows into record vectors on parameters.
+use super::*;
+
+impl Checker<'_> {
+    pub(in super::super) fn parameter_root(&self, id: ExprId, sc: &SCtx, st: &State) -> Option<VarId> {
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&id) else { return None };
+        if !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return None; }
+        Self::direct_param(sc, st, sc.lookup(n)?)
+    }
+
+    pub(super) fn direct_param(sc: &SCtx, st: &State, root: VarId) -> Option<VarId> {
+        (root < 64 && sc.params.contains_key(&root) && !st.param_alias.contains(&root) && !st.alias.contains(&root)
+            && !st.borrows.contains_key(&root) && !st.arena_borrows.contains_key(&root)
+            && !st.glob_alias.contains_key(&root)).then_some(root)
+    }
+
+    pub(super) fn parameter_row(&self, arena: &Arena, value: ExprId, sc: &SCtx, st: &State) -> Option<(VarId, usize)> {
+        let Expr::Index { base, .. } = arena.get_expr(value).0 else { return None };
+        let ty = self.expr_ty[base.0 as usize];
+        if ty == NO_TY { return None; }
+        let (_, false, elem) = self.vec_buf_elem(ty)? else { return None };
+        if !self.flat_record(elem, true) { return None; }
+        if let Some(&ExprRes::SelfField(_, f)) = self.expr_res.get(base) {
+            return Some((Self::direct_param(sc, st, sc.self_vid?)?, PARAM_VEC | (f + 1)));
+        }
+        let (mut cur, mut slot) = (*base, 0);
+        while let Expr::Field { base: parent, .. } = arena.get_expr(cur).0 {
+            let Some(&ExprRes::FieldAccess(_, f)) = self.expr_res.get(&cur) else { return None };
+            slot = if cur == *base { f + 1 } else { 0 };
+            cur = *parent;
+        }
+        Some((self.parameter_root(cur, sc, st)?, PARAM_VEC | slot))
+    }
+
+    pub(in super::super) fn row_write(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State) -> Option<(VarId, usize)> {
+        let (root, field) = self.parameter_row(arena, id, sc, st)?;
+        if field == PARAM_VEC || st.param_views & !(1 << root) != 0 { return None; }
+        // A different pointer parameter might alias this one.
+        let mut sibling = false;
+        for (&(_, owner), &tag) in &st.fields {
+            if !param_vec(tag) { continue; }
+            if owner != root { return None; }
+            sibling |= disjoint(field, tag);
+        }
+        sibling.then_some((root, field))
+    }
+}

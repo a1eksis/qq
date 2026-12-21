@@ -1,0 +1,476 @@
+/// Render qq expressions and record source line ownership.
+import ast.*
+
+const PY=1
+const JS=2
+const GO=3
+struct Binding: name str,ty uint
+struct Site: view,source,size uint
+struct Namespace: name str,slot,pos,row,first_use uint,shadowed bool
+
+struct View:
+ tree *Ctx
+ sites Vec<Site>
+ src str
+ idx sigs.LineIdx
+ out Buf
+ lines Vec<uint>
+ hints Vec<view_layout.Hint>
+ row_start uint
+ in_string bool
+ lang,depth,seen uint
+ raw,go_fallible,optional_result bool
+ comments Vec<uint>
+ else_at Vec<uint>
+ writes Vec<uint>
+ tests,block_start,go_ret,py_suffix uint
+ names Vec<Binding>
+ receiver,go_err,go_result,js_err str
+ go_enums Vec<str>
+ modules Vec<Namespace>
+
+View.qualify(name str,value bool=false):
+ for i..modules.len:
+  if modules[i].name==name:
+   if modules[i].first_use==0&&(!value||(!modules[i].shadowed&&!known(name)&&!field(name))): modules[i].first_use=out.len+1
+   return
+
+py_reserved(s str) bool: s in "False","None","True","and","as","assert","async","await","break","class","continue","def","del","elif","else","except","finally","for","from","global","if","import","in","is","lambda","nonlocal","not","or","pass","raise","return","try","while","with","yield"
+View.py_name(name str) uses alloc:
+ out.push(name)
+ if py_reserved(name): for _..py_suffix: out.push_byte('_')
+View.style(py,js,go str) str: if lang==PY: py elif lang==JS: js else: go
+View.put(s str) uses alloc:
+ if s.len>0&&str.is_alpha(s[0]):
+  if start=suggest.name_start(tree,Expr{s=s}):
+   if lang==PY&&py_reserved(s) {py_name(s);return}
+   sites.push(Site{out.len start s.len})
+ out.push(s)
+
+View.hint(kind uint) uses alloc:
+ if !in_string: hints.push(view_layout.Hint{at=out.len =kind})
+View.comma() uses alloc:
+ out.push_byte(',');hint(view_layout.COMMA);out.push_byte(' ')
+
+View.line(ln uint,blank bool=false) uses alloc:
+ view_layout.flush(self)
+ if lines.len>0: out.push_byte('\n')
+ row_start=out.len
+ lines.push(ln)
+ if !blank:
+  for _..depth: out.push(style("    ","  ","\t"))
+
+View.gap(n uint) uses alloc:
+ if lines.len==0: return
+ _pending()
+ for _..n: line(seen,true)
+
+View._comment(text str):
+ body=text[if str.starts_with(text,"///"): 3 else: 2..]
+ put(if lang==PY: "#" else: "//")
+ if body.len>0 {if !str.is_space(body[0]): out.push_byte(' ');out.push(body)}
+
+View._pending():
+ if seen>0&&seen<=comments.len&&comments[seen-1]!=NO:
+  p=comments[seen-1];comments[seen-1]=NO
+  put(if lang==PY: "  " else: " ");_comment(str.trim_right(sigs.get_line(src,&idx,seen)[p..]))
+
+View.before(ln uint) uses alloc:
+ if ln<=seen: return
+ _pending()
+ while seen+1<ln:
+  seen++
+  t=str.trim_right(sigs.get_line(src,&idx,seen))
+  if comments[seen-1]!=NO:
+   line(seen)
+   _comment(t[comments[seen-1]..])
+  elif t.len==0&&lines.len>0&&out.len>0&&out[out.len-1]!='\n': line(seen,true)
+ seen=ln
+
+View.begin() uses alloc:
+ put(if lang==PY: ":" else: " {")
+ if lang!=PY: block_start=out.len
+ depth++
+
+View.end_block(close str="}") uses alloc:
+ _pending()
+ depth--
+ if lang!=PY&&out.len==block_start {put(close);return}
+ if lang!=PY {line(seen);put(close)}
+
+View.ty(id uint) uses alloc:
+ with tree
+ if id==NO: return
+ t=tys[id]
+ if t.kind in TE_QUAL,TE_GENERIC||(t.kind==TE_ARRAY&&t.s2.len>0&&t.s2!="len"): qualify(t.s)
+ if t.kind==TE_NAMED: put(t.s)
+ elif t.kind==TE_QUAL {put(t.s);put(".");put(t.s2)}
+ elif t.kind==TE_GENERIC:
+  if t.s.len>0 {put(t.s);put(".")}
+  put(t.s2);put(if lang==JS: "<" else: "[")
+  for i..t.b {if i>0: put(", ");ty(ids[t.a+i])}
+  put(if lang==JS: ">" else: "]")
+ elif t.kind==TE_TUPLE:
+  put(style("tuple[","[","Tuple["))
+  for i..t.b {if i>0: put(", ");ty(ids[t.a+i])}
+  put("]")
+ elif lang==JS&&t.kind in TE_FNPTR,TE_CLOSURE:
+  put("(")
+  for i..t.b {if i>0: put(", ");put("arg");out.push_u64(i);put(": ");ty(ids[t.a+i])}
+  put(") => ")
+  if t.c==NO: put("void") else: ty(t.c)
+  if t.kind==TE_CLOSURE&&t.s.len>0 {put(" /* uses ");put(t.s);put(" */")}
+ elif t.kind==TE_OPT:
+  if lang==JS&&tys[t.a].kind in TE_FNPTR,TE_CLOSURE {put("(");ty(t.a);put(") | null");return}
+  if lang==GO: put("Optional[")
+  ty(t.a);put(style(" | None"," | null","]"))
+ elif lang==JS&&(t.kind==TE_SLICE||(t.kind==TE_ARRAY&&t.flag&&t.s=="_"))&&(tys[t.a].kind in TE_FNPTR,TE_CLOSURE,TE_OPT,TE_SLICE):
+  put(if t.flag&&t.kind==TE_SLICE: "ReadonlyArray<" else: "Array<");ty(t.a);put(">")
+ elif t.kind==TE_SLICE:
+  if t.flag: put(style("ReadOnly","readonly ","/* readonly */ "))
+  put(style("Slice[","","[]"));ty(t.a);put(style("]","[]",""))
+ elif t.kind==TE_ARRAY:
+  if lang==GO {put("[");size(t);put("]");ty(t.a)}
+  elif t.flag&&t.s=="_":
+   if lang==PY {put("list[");ty(t.a);put("]")}
+   else {ty(t.a);put("[]")}
+  else:
+   put(if lang==PY: "Array[" else: "FixedArray<");ty(t.a);put(", ")
+   if lang==JS&&t.flag: put("typeof ")
+   if lang==JS&&t.s2=="len" {put(t.s);put("[\"length\"]")} else: size(t)
+   put(if lang==PY: "]" else: ">")
+ elif t.kind==TE_PTR&&lang==GO:
+  if t.flag: put("/* readonly */ ")
+  put("*");ty(t.a)
+ elif t.kind==TE_PTR&&lang!=GO:
+  put(if t.flag: "ReadOnlyRef" else: "Ref")
+  put(if lang==PY: "[" else: "<");ty(t.a);put(if lang==PY: "]" else: ">")
+ elif lang==GO&&t.kind in TE_FNPTR,TE_CLOSURE: view_go.fn_type(self,t)
+ else: sigs.fmt_te_to(tree,id,&out)
+
+View.align(size,width uint) uses alloc:
+ if width>size: for _..width-size: out.push_byte(' ')
+
+View.typed(name str,id uint,width uint=0) uses alloc:
+ put(name)
+ put(if lang==GO: " " else: ": ");align(name.len,width)
+ ty(id)
+
+_JS_PREC byte[_]=[0,1,2,6,6,7,7,7,7,3,4,5,8,8,9,9,10,10,10]
+_PY_PREC byte[_]=[0,1,2,3,3,3,3,3,3,4,5,6,7,7,8,8,9,9,9]
+View._op(op uint,tight bool=false):
+ logical=op in BO_LAND,BO_LOR
+ if logical&&lang==PY: hint(view_layout.LOGIC)
+ if !tight: put(" ")
+ if lang==PY&&op==BO_LAND: put("and")
+ elif lang==PY&&op==BO_LOR: put("or")
+ elif lang==JS&&op==BO_EQ: put("===")
+ elif lang==JS&&op==BO_NE: put("!==")
+ else:
+  ops str[19]=["","||","&&","==","!=","<","<=",">",">=","|","^","&","<<",">>","+","-","*","/","%"]
+  put(ops[op])
+ if logical&&lang!=PY: hint(view_layout.LOGIC)
+ if !tight: put(" ")
+
+// A bare literal can take its type from its other operand. Preserve ambiguous qq division.
+const _LITERAL=1;const _UINT=2;const _INT=3;const _FLOAT=4
+
+View.bound_type(e Expr) uint:
+ if e.kind in EK_CAST,EK_STRUCT: return e.a
+ if lang==PY&&e.kind==EK_UNARY&&e.a==UO_NEG&&tree.exprs[e.b].kind==EK_INT: return NO-2
+ if (e.kind==EK_FIELD&&e.s=="len")||e.kind==EK_INT: return NO-1
+ NO
+
+View._numeric(id uint) uint:
+ if id>=NO-2: return if id==NO: 0 elif id==NO-1: _UINT else: _INT
+ t=tree.tys[id]
+ if t.kind!=TE_NAMED: return 0
+ if t.s=="f32"||t.s=="f64": return _FLOAT
+ if t.s in "byte","half","word","uint"||(lang==PY&&t.s in "u8","u16","u32","u64","usize"): return _UINT
+ if t.s in "i8","i16","i32","int"||(lang==PY&&t.s in "i64","isize"): return _INT
+ 0
+
+View._num_kind(id uint) uint:
+ with tree
+ e=exprs[id]
+ if e.kind==EK_FLOAT: return _FLOAT
+ if e.kind==EK_INT: return _LITERAL
+ if e.kind==EK_UNARY&&e.a==UO_NEG:
+  k=_num_kind(e.b)
+  return if k==_LITERAL: _INT else: k
+ if e.kind==EK_BINARY: return _both(e)
+ if e.kind==EK_IDENT:
+  for i..names.len:
+   x=names[names.len-1-i]
+   if x.name==e.s: return _numeric(x.ty)
+ if e.kind==EK_FIELD&&e.s=="len": return _UINT
+ if e.kind==EK_IDENT||e.kind==EK_FIELD:
+  recv=receiver
+  if e.kind==EK_FIELD:
+   base=exprs[e.a]
+   if base.kind!=EK_IDENT: return 0
+   recv=""
+   for x in names:
+    if x.name==base.s&&x.ty<tys.len: recv=tys[x.ty].s
+  if recv.len>0:
+   for d in decls:
+    if d.kind==DK_STRUCT&&d.name==recv:
+     for j..d.d:
+      f=fields[d.c+j]
+      if f.name==e.s: return _numeric(f.ty)
+ _numeric(bound_type(e))
+
+View._both(e Expr) uint:
+ a=_num_kind(e.b);b=_num_kind(e.c)
+ if a==b: return a
+ if a==_LITERAL: return b
+ if b==_LITERAL: return a
+ if a==_FLOAT||b==_FLOAT: return _FLOAT
+ if a==0: return b
+ if b==0: return a
+ 0
+
+View.integer_pair(e Expr) bool: _both(e) in _LITERAL,_UINT,_INT
+View.unsigned_pair(e Expr) bool: _both(e) in _LITERAL,_UINT
+// Mixed and/or conditions are easier to scan with the tighter pair grouped.
+View._operand_prec(op,id,prec uint) uint:
+ if lang==GO||!(op in BO_LAND,BO_LOR): return prec
+ e=tree.exprs[id]
+ if op==BO_LOR&&e.kind==EK_BINARY&&e.a==BO_LAND: return 3
+ if lang==PY&&e.kind==EK_UNARY&&e.a==UO_NOT: return 2
+ prec
+
+View.binary(e Expr,outer uint,tight bool=false) uses alloc:
+ with tree
+ p=if lang==PY: _PY_PREC[e.a] elif lang==JS: _JS_PREC[e.a] else: view_go.PREC[e.a]
+ prec=p as uint
+ division=lang!=GO&&e.a==BO_DIV
+ rem=lang==PY&&e.a==BO_REM
+ num=if division||rem: _both(e) else: 0
+ if (division||rem)&&(num==0||(lang==PY&&num==_INT)):
+  put(if num==0: "qq." else: "trunc_");put(if rem: "rem(" else: "div(")
+  hint(view_layout.ARGS);expr(e.b);comma();expr(e.c);hint(view_layout.END);put(")")
+  return
+ whole=lang==JS&&division&&num!=_FLOAT
+ wrap=prec<outer&&!whole
+ if whole: put("Math.trunc(")
+ if wrap: put("(")
+ if lang==PY&&(e.a in BO_EQ,BO_NE)&&exprs[e.b].kind==EK_NONE:
+  left=e.b;e.b=e.c;e.c=left
+ left=if lang==PY&&prec==3: 4 else: prec
+ expr(e.b,_operand_prec(e.a,e.b,left),lang==GO&&(tight||view_go.tighter(tree,e.b,prec)))
+ if lang==PY&&(e.a in BO_EQ,BO_NE)&&exprs[e.c].kind==EK_NONE:
+  put(if e.a==BO_EQ: " is " else: " is not ")
+ elif lang==PY&&division&&num!=_FLOAT: put(" // ")
+ else: _op(e.a,tight&&prec>=4&&!view_go.clash(tree,e))
+ expr(e.c,_operand_prec(e.a,e.c,prec+1),lang==GO&&(tight||view_go.tighter(tree,e.c,prec)))
+ if whole||wrap: put(")")
+
+_same(ctx const *Ctx,x,y uint) bool:
+ a=ctx.exprs[x];b=ctx.exprs[y]
+ if a.kind!=b.kind||a.s!=b.s: return false
+ if a.kind==EK_FIELD: return _same(ctx,a.a,b.a)
+ a.kind==EK_IDENT
+
+// Only combine a comparison with matching branch values if both are simple reads.
+min_max(use v *View,b IfData) str:
+ with tree
+ if b.has_bind||b.th_n!=1||b.eb_n!=1||b.el_n>0: return ""
+ c=exprs[b.cond];yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
+ if c.kind!=EK_BINARY||!(c.a in BO_LT,BO_LE,BO_GT,BO_GE)||yes.kind!=SK_EXPR||no.kind!=SK_EXPR: return ""
+ // Length comparisons stay in the integer domain, including when the other operand is a field.
+ if v.bound_type(exprs[c.b])!=NO-1&&v.bound_type(exprs[c.c])!=NO-1: return ""
+ if !_same(tree,c.b,yes.a)||!_same(tree,c.c,no.a): return ""
+ if c.a in BO_LT,BO_LE: "min(" else: "max("
+
+// Only repeat reads of simple names, fields and indices, never calls.
+View.simple(id uint) bool:
+ with tree
+ e=exprs[id]
+ if e.kind==EK_FIELD: return simple(e.a)
+ if e.kind==EK_INDEX&&!e.flag: return simple(e.a)&&simple(e.b)
+ e.kind in EK_IDENT,EK_INT,EK_CHAR,EK_BOOL,EK_STR,EK_DOTIDENT
+
+View.known(name str) bool:
+ for x in names: if x.name==name: return true
+ false
+
+View.field(name str) bool:
+ with tree
+ if receiver.len==0||known(name): return false
+ for f in fndecls: if f.recv==receiver&&f.name==name: return true
+ for d in decls:
+  if d.kind==DK_STRUCT&&d.name==receiver:
+   for j..d.d: if fields[d.c+j].name==name: return true
+ false
+
+View.size(t TyExpr) uses alloc:
+ if !t.flag: out.push_u64(t.b)
+ elif t.s=="_"&&lang==GO: put("...")
+ elif t.s2=="len"&&lang==JS {put(t.s);put(".length")}
+ elif t.s2=="len" {put("len(");put(t.s);put(")")}
+ else {put(t.s);if t.s2.len>0 {put(".");put(t.s2)}}
+
+View._call(e Expr,tight bool):
+ with tree
+ callee=exprs[e.a]
+ if callee.kind==EK_FIELD&&callee.s=="len":
+  if exprs[callee.a].kind==EK_IDENT: qualify(exprs[callee.a].s,true)
+  expr(callee.a,11);put(".");put(callee.s)
+ else: expr(e.a,11)
+ if e.c>0:
+  put(if lang==JS: "<" else: "[")
+  for i..e.c {if i>0: put(", ");ty(ids[e.b+i])}
+  put(if lang==JS: ">" else: "]")
+ put("(");hint(view_layout.ARGS)
+ for i..tree.explicit_args(&e):
+  a=cargs[e.d+i]
+  if i>0: comma()
+  if a.has_name:
+   if lang==PY {put(a.name);put("=")}
+   else {put("/* ");put(a.name);put(" */ ")}
+  expr(a.val,0,lang==GO&&(tight||e.ival>1))
+ hint(view_layout.END);put(")")
+
+View.inline_if(b IfData) uses alloc:
+ with tree
+ if b.bind=="$v"&&b.eb_n==1:
+  alt=stmts[ids[b.eb_s]]
+  if alt.kind==SK_EXPR:
+   if lang==JS {expr(b.cond,3);put(" ?? ");expr(alt.a,3);return}
+   fallback=exprs[alt.a]
+   if fallback.kind==EK_CALL&&exprs[fallback.a].kind==EK_IDENT&&exprs[fallback.a].s=="trap"&&tree.explicit_args(&fallback)==0:
+    put("unwrap_or_trap(");expr(b.cond);put(")");return
+  if alt.kind==SK_FAIL:
+   put("require_some(");expr(b.cond);put(", ");put(alt.s);put(")");return
+  if alt.kind==SK_RETURN&&alt.a==NO {put("unwrap_or_return(");expr(b.cond);put(")");return}
+ if b.has_bind||b.th_n!=1||b.eb_n!=1 {raw=true;return}
+ no=stmts[ids[b.eb_s]]
+ if no.kind!=SK_EXPR {raw=true;return}
+ cond=b.cond;body=b.th_s
+ if lang==PY&&view_py.extremum(self,b): return
+ if lang==GO&&view_go.choose(self,b): return
+ if lang==GO: put("func() auto { ")
+ if lang==PY: hint(view_layout.CONDITION)
+ for i..b.el_n+1:
+  if i>0:
+   part=elifs[b.el_s+i-1]
+   if part.has_bind||part.b_n!=1 {raw=true;return}
+   cond=part.cond;body=part.b_s
+  yes=stmts[ids[body]]
+  if yes.kind!=SK_EXPR {raw=true;return}
+  if lang==PY:
+   expr(yes.a,1);hint(view_layout.LOGIC);put(" if ");expr(cond,1);hint(view_layout.LOGIC);put(" else ")
+  elif lang==JS {expr(cond,1);put(" ? ");expr(yes.a);put(" : ")}
+  else {put("if ");expr(cond);put(" { return ");expr(yes.a);put(" }; ")}
+ if lang==GO {put("return ");expr(no.a);put(" }()")} else: expr(no.a)
+ if lang==PY: hint(view_layout.END)
+
+View._recover(e Expr):
+ with tree
+ if e.c!=1 {raw=true;return}
+ arm=carms[e.b]
+ if arm.tag_n!=1||arm.b_n!=1 {raw=true;return}
+ st=stmts[ids[arm.b_s]]
+ if st.kind!=SK_EXPR {raw=true;return}
+ if lang==GO&&view_go.immediate(tree,st.a):
+  put("onError(");expr(e.a);put(", ");put(strs[arm.tag_s]);put(", ");expr(st.a);put(")");return
+ callback=style("lambda: ","() => ","func() auto { return ")
+ put(style("on_error(","onError(","onError("));put(callback);expr(e.a)
+ put(if lang==GO: " }, " else: ", ")
+ if lang==JS {put("\"");put(strs[arm.tag_s]);put("\"")} else: put(strs[arm.tag_s])
+ put(", ")
+ put(callback);expr(st.a,if lang==JS: 1 else: 0);put(if lang==GO: " })" else: ")")
+
+View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
+ with tree
+ if raw||id==NO: return
+ e=exprs[id];k=e.kind
+ if k==EK_NONE: put(style("None","null","nil"))
+ elif k in EK_INT,EK_BOOL,EK_STR:
+  start=out.len
+  if k==EK_BOOL&&lang==PY: put(if e.flag: "True" else: "False")
+  else: doc.fmt_expr_to(tree,id,0,&out)
+  if e.line>0&&e.line<=idx.offs.len&&e.col>0:
+   sites.push(Site{start idx.offs[e.line-1]+e.col-1 out.len-start})
+ elif k==EK_IDENT:
+  if field(e.s): put(if lang==JS: "this." else: "self.")
+  put(if lang==JS&&e.s=="self": "this" else: e.s)
+ elif k==EK_CHAR&&lang!=GO:
+  buf byte[1];buf[0]=e.ival as byte
+  doc.push_str_lit(str(buf),&out,false)
+ elif k in EK_CHAR,EK_FLOAT: doc.fmt_expr_to(tree,id,0,&out)
+ elif k==EK_BINARY: binary(e,outer,tight)
+ elif k==EK_IN: view_lit.membership(self,id,outer)
+ elif k==EK_CHAINED:
+  if outer>0: put("(")
+  for i..e.b:
+   el=ids[e.a+i]
+   if i>0: _op(ids[e.c+i-1])
+   expr(el,if lang==JS: 8 else: 4)
+   if lang!=PY&&i>0&&i+1<e.b:
+    if !simple(el) {raw=true;return}
+    put(" && ");expr(el)
+  if outer>0: put(")")
+ elif k==EK_FIELD:
+  if exprs[e.a].kind==EK_IDENT: qualify(exprs[e.a].s,true)
+  if e.s.len>0&&str.is_digit(e.s[0]) {expr(e.a,11);put("[");put(e.s);put("]")}
+  elif e.s=="len"&&lang!=JS {put("len(");expr(e.a);put(")")}
+  elif lang==GO: view_go.selector(self,e)
+  else {expr(e.a,11);put(".");put(if e.s=="len": "length" else: e.s)}
+ elif k==EK_INDEX&&!e.flag:
+  expr(e.a,11);put("[");expr(e.b,0,lang==GO);put("]")
+ elif k==EK_SLICE:
+  if lang==JS:
+   put("view(");expr(e.a)
+   if e.b!=NO||e.c!=NO {put(", ");if e.b==NO: put("0") else: expr(e.b)}
+   if e.c!=NO {put(", ");expr(e.c)}
+   put(")")
+  elif lang==GO: view_go.slice(self,e,tight)
+  else:
+   expr(e.a,11);put("[");expr(e.b)
+   put(view_py.slice_colon(self,e))
+   expr(e.c);put("]")
+ elif k==EK_UNARY:
+  if lang==PY&&e.a==UO_NOT&&view_py.negated(self,e.b,outer): return
+  if e.a==UO_BNOT&&lang!=GO {put("bitnot(");expr(e.b);put(")")}
+  elif e.a==UO_NEG&&exprs[e.b].kind==EK_UNARY&&exprs[e.b].a==UO_NEG {put("-(");expr(e.b);put(")")}
+  else:
+   group=lang==PY&&e.a==UO_NOT&&outer>2
+   if group: put("(")
+   put(if e.a==UO_NEG: "-" elif e.a==UO_BNOT: "^" elif lang==PY: "not " else: "!")
+   expr(e.b,11)
+   if group: put(")")
+ elif k==EK_CAST {ty(e.a);put("(");expr(e.b,0,tight);put(")")}
+ elif k in EK_ADDROF,EK_DEREF:
+  if lang==GO {put(if k==EK_ADDROF: "&" else: "*");expr(e.a,10)}
+  elif lang==PY&&k==EK_DEREF {expr(e.a,11);put(".value")}
+  else {put(if k==EK_ADDROF: "ref(" else: "deref(");expr(e.a);put(")")}
+ elif k==EK_CALL: _call(e,tight)
+ elif k==EK_STRUCT: view_lit.record(self,e,outer)
+ elif k==EK_ARRAY: view_lit.array(self,e)
+ elif k==EK_IF:
+  wrap=outer>0&&lang!=GO&&!(lang==PY&&ifs[e.a].bind=="$v")
+  if wrap: put("(")
+  inline_if(ifs[e.a])
+  if wrap: put(")")
+ elif k==EK_TRY:
+  if lang!=GO&&!optional_result: expr(e.a,outer)
+  else {put("propagate(");expr(e.a);put(")")}
+ elif k==EK_CATCH: _recover(e)
+ elif k==EK_COALESCE:
+  if lang==JS {if outer>0: put("(");expr(e.a,3);put(" ?? ");expr(e.b,3);if outer>0: put(")")}
+  else:
+   put(style("or_else(","","orElse("));expr(e.a)
+   put(if lang==PY: ", lambda: " else: ", func() auto { return ")
+   expr(e.b);put(if lang==PY: ")" else: " })")
+ elif k==EK_TRUST&&e.b==1:
+  st=stmts[ids[e.a]]
+  if st.kind!=SK_EXPR {raw=true;return}
+  put(if e.flag: "trust_arena(" else: "trust(");expr(st.a);put(")")
+ elif k==EK_DOTIDENT {put(".");put(e.s)}
+ elif k==EK_INDEX&&e.flag {put("get_optional(");expr(e.a);put(", ");expr(e.b);put(")")}
+ elif k==EK_FSTR:
+  saved=in_string;in_string=true
+  view_lit.formatted(self,e);in_string=saved
+ else: raw=true

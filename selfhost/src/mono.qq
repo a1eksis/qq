@@ -68,7 +68,7 @@ _mono_key(sm *Sema,mi uint,base str,args const []uint) str uses alloc mem:
  key_mi2(&sm.ctx.sp,mi,base,data)
 
 check_priv(sm *Sema, fm uint, tm uint, nm str, fi uint, ln uint, col uint, rep bool) uses alloc mem io:
- if rep && fm != tm && pool.is_priv(nm):
+ if rep && imports.hidden(sm.ctx,fm,tm,nm):
   err_code(sm.ctx, "E113", fi, ln, col, join3(&sm.ctx.sp, "'", nm, "' is private"))
 
 resolve_effect(ctx *Ctx, name str, fi, ln, col uint, rep bool) uint uses alloc mem io:
@@ -234,6 +234,7 @@ layout_struct(sm *Sema, sid uint, mi uint, fs_ uint, fn_ uint, ss uint, sn uint,
   sm.structs[sid].f_n = fn_
   sm.structs[sid].size = nsz
   sm.structs[sid].align = mal
+  if cur.f_n!=fn_: sm.index_fields(sid)
  chg
 
 layout_enum(sm *Sema, eid uint, mi uint, vs uint, vn uint, ss uint, sn uint, fi uint, rep bool) bool uses alloc mem io:
@@ -380,12 +381,13 @@ build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_m
   rqs = clone.clone_exprs(sm.ctx, fd.req_s, fd.req_n)
   ens_ = clone.clone_exprs(sm.ctx, fd.ens_s, fd.ens_n)
   bds = clone.clone_stmts(sm.ctx, fd.body_s, fd.body_n)
+ shared = fd.is_pkg || (fd.recv.len>0 && sm.ctx.mods[mi].pkg_item(sm.ctx,fd.recv))
  fid = sm.fns.len
  sm.fns.push(FnInfo{=
   module=mi file=fd.file line=fd.line col=fd.col decl=(fdid+1) as word recv name=nm
   par_s=ps par_n=fd.par_n ret=rt ret_inf=rinf fallible=fd.fallible || fd.has_err
   has_err_exp=fd.has_err exp_e_s=ees exp_e_n=een err_s=ees err_n=een
-  decl_eff=deff is_priv=pool.is_priv(fd.name) is_mono
+  decl_eff=deff is_priv=shared || pool.is_priv(fd.name) is_mono
   sub_s=ss sub_n=sn req_s=rqs req_n=rqn ens_s=ens_ ens_n=enn
   body_s=bds body_n=bdn ret_lid=NO
  })

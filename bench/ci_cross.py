@@ -6,10 +6,9 @@ Modes:
       Cross-compiles direct native binaries (zero clang/ld) into:
         <dir>/win-x64/   (x86_64-windows PE32+: hello, ui_demo, sqrt_check, sync_threads, trap_oob)
         <dir>/linux-x64/ (x86_64-linux ELF64:   hello, ui_demo, sqrt_check, sync_threads, trap_oob)
-        <dir>/linux-a64/ (aarch64-linux ELF64:  hello, ui_demo, sqrt_check, trap_oob)
-      Note: `aarch64-linux` is a zero-libc single-threaded static ELF64 backend
-      (see selfhost/src/a64_linux.qq), so `sync_threads` is built only for the
-      multithreaded OS targets (`x86_64-windows` and `x86_64-linux`).
+        <dir>/linux-a64/ (aarch64-linux ELF64:  hello, ui_demo, sqrt_check, sync_threads, trap_oob)
+      All three direct OS targets build and verify `sync_threads` (native OS
+      threads, mutexes, condvars, channels, and `std/par`).
       Validates non-empty outputs and runs bench/validate_bins.py when objdump+file exist.
 
   --verify-windows --dir <dir>
@@ -293,7 +292,7 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
         specs = [
             ("x86_64-windows", win_dir, ".exe", True, pe_bins),
             ("x86_64-linux", lx64_dir, "", True, elf_x64_bins),
-            ("aarch64-linux", la64_dir, "", False, elf_a64_bins),
+            ("aarch64-linux", la64_dir, "", True, elf_a64_bins),
         ]
 
         programs = [
@@ -409,7 +408,7 @@ def _verify_native_dir(bin_dir: Path, *, ext: str, expect_threads: bool, label: 
     )
     print(f"  PASS  {label}/sqrt_check: exact 5/5 IEEE-754 bits matched")
 
-    # 4. sync_threads (x86_64-windows and x86_64-linux; aarch64-linux is single-threaded static ELF64)
+    # 4. sync_threads (x86_64-windows, x86_64-linux, and aarch64-linux)
     if expect_threads:
         r_sync = exec_bin("sync_threads", timeout=45.0)
         assert "SYNC_THREADS_OK" in r_sync.stdout, (
@@ -769,11 +768,10 @@ def main(argv: list[str] | None = None) -> int:
             if not args.dir or not args.arch:
                 print("error: --verify-linux requires --arch x64|arm64 and --dir <dir>", file=sys.stderr)
                 return 2
-            expect_threads = args.arch == "x64"
             return _verify_native_dir(
                 Path(args.dir),
                 ext="",
-                expect_threads=expect_threads,
+                expect_threads=True,
                 label=f"linux-{args.arch}",
             )
         if args.verify_so:

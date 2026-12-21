@@ -338,7 +338,7 @@ impl Checker<'_> {
     fn eval_const_field(&mut self, arena: &Arena, mi: usize, base: ExprId, name: &str, span: Span, report: bool) -> Option<EvalRes> {
         if super::reflect::is_any_type_prop(name)
             && let Some(ty) = self.eval_const_type(arena, mi, base, report)
-            && let Some((rty, cv)) = self.eval_type_prop(ty, name, false)
+            && let Some((rty, cv)) = self.eval_type_prop(ty, name, super::reflect::PropSite::Const)
         {
             return Some((cv, rty, None));
         }
@@ -362,8 +362,8 @@ impl Checker<'_> {
                     return Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid)), None));
                 }
                 let tmi = self.lookup_module(mi, bn)?;
-                let &(ct, raw, is_priv) = self.consts[tmi].get(name)?;
-                if is_priv && !self.check_privacy(mi, tmi, name, span, report) { return None; }
+                let &(ct, raw, _) = self.consts[tmi].get(name)?;
+                if !self.check_privacy(mi, tmi, name, span, report) { return None; }
                 let ex = self.const_untyped[tmi].get(name).copied();
                 Some((ex.map_or_else(|| self.const_val_of(ct, raw), |e| ConstVal::Int(e.to_i128())), ct, ex))
             }

@@ -18,7 +18,7 @@ struct Docs:
 Docs._reset() uses alloc mem:
  if current==NO: return
  ctx=sm.ctx
- serve.clear_checker(&sm)
+ sm.reset()
  if ctx.editor_single_file: ctx.files.clear()
  ctx.editor_single_file=false
  ctx.original_calls.clear()
@@ -310,9 +310,15 @@ Docs.navigate(id_raw,params,method str) uses io alloc mem:
  elif method=="textDocument/signatureHelp":
   out=lsp_sig.help(&sm,0,at)
   lsp_wire.send_res(id_raw,out.as_str())
- elif method=="textDocument/definition":
-  out=lsp_workspace.definition(&sm,at,&entries,current,win)
-  lsp_wire.send_res(id_raw,if out.len==0: "null" else: out.as_str())
+ elif method in "textDocument/definition","textDocument/references","textDocument/documentHighlight":
+  loc=lsp_def.resolve(&sm,0,at) else {lsp_wire.send_res(id_raw,miss);return}
+  if method=="textDocument/definition":
+   out=lsp_workspace.definition(sm.ctx,loc,&entries,win,current)
+   lsp_wire.send_res(id_raw,if out.len==0: "null" else: out.as_str())
+  else:
+   out=Buf{}
+   lsp_refs.render(self,loc,params,method=="textDocument/documentHighlight",&out)
+   lsp_wire.send_res(id_raw,out.as_str())
  else:
   start=col
   word=_word_at(line,col,&start)
@@ -360,6 +366,7 @@ run_lsp() int uses io alloc mem:
      tb.clear(); tb.push("{\"capabilities\":{\"textDocumentSync\":1,\"positionEncoding\":\"utf-16\",\"hoverProvider\":true,\"documentFormattingProvider\":true")
      tb.push(",\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentSymbolProvider\":true")
      tb.push(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}")
+     tb.push(",\"referencesProvider\":true,\"documentHighlightProvider\":true")
      symbols=lsp_symbols.options(params)
      docs.related_info=lsp_actions.supports_related(params)
      fixes=lsp_actions.supported(params)
@@ -370,7 +377,7 @@ run_lsp() int uses io alloc mem:
     elif m=="shutdown": lsp_wire.send_res(id_raw,"null")
     elif m=="textDocument/codeAction": docs.actions(id_raw,params,fixes)
     elif m=="textDocument/formatting": docs.format(id_raw,params)
-    elif m in "textDocument/hover","textDocument/definition","textDocument/completion","textDocument/signatureHelp": docs.navigate(id_raw,params,m)
+    elif m in "textDocument/hover","textDocument/definition","textDocument/completion","textDocument/signatureHelp","textDocument/references","textDocument/documentHighlight": docs.navigate(id_raw,params,m)
     elif m=="textDocument/documentSymbol": docs.symbols(id_raw,params,symbols)
     else: lsp_wire.send_err(id_raw,-32601,"method not found")
  code

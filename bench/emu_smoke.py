@@ -169,16 +169,113 @@ main() uses io panic:
 
 PAR_LINUX_QQ = r'''
 import std/par
+import std/str
 import std/sync
+
+struct _VmSyncCtx:
+ mu sync.Mutex
+ cv sync.Cond
+ wg sync.WaitGroup
+ bar sync.Barrier
+ ready bool
+ stage uint
+ sum uint
+
+_vm_sync_worker(raw uint) uses mem sync panic:
+ c = raw as *_VmSyncCtx
+ c.mu.lock()
+ while !c.ready: c.cv.wait(&c.mu)
+ c.stage += 1
+ if c.stage == 2: c.cv.signal()
+ c.mu.unlock()
+ c.bar.wait()
+ for i..40:
+  c.mu.lock()
+  c.sum += i + 1
+  c.mu.unlock()
+ c.wg.done()
+
+struct _VmBufProd: ch *sync.Chan<str.Buf>, base, cnt uint
+struct _VmBufCons: ch *sync.Chan<str.Buf>, total *sync.Atomic
+
+_vm_buf_prod(raw uint) uses alloc mem sync panic:
+ a = raw as *_VmBufProd
+ for i..a.cnt:
+  b = str.buf_new()
+  b.push("m-")
+  b.push_u64(a.base + i)
+  for _..12: b.push("0123456789abcdef")
+  assert(a.ch.send(b))
+
+_vm_buf_cons(raw uint) uses alloc mem sync panic:
+ a = raw as *_VmBufCons
+ n = 0
+ while a.ch.recv() as b:
+  assert(b.len > 192)
+  n += 1
+ _ = a.total.add(n)
+
+struct _VmAddJob: lk par.SharedLock<uint>, n uint
+_vm_add(j _VmAddJob) uses alloc sync panic:
+ for _..j.n:
+  g = j.lk.lock()
+  g.set(g.get() + 1)
+
+struct _VmRpc: x uint, reply par.OneShot<uint>
+_vm_rpc(r _VmRpc) uses alloc sync panic { _ = r.reply.send(r.x * 3 + 1) }
 
 _sq(x uint) uint: x * x + 1
 
-main() uses alloc io sync panic:
+main() uses alloc io mem sync panic:
+ assert(cpu_count() >= 1)
+ sleep_ns(1_000_000)
+ ctx = _VmSyncCtx{mu=sync.mutex() cv=sync.cond() wg=sync.waitgroup() bar=sync.barrier(3) ready=false stage=0 sum=0}
+ ctx.wg.add(2)
+ t0 = sync.spawn(_vm_sync_worker, (&ctx) as uint) !_: assert(false)
+ t1 = sync.spawn(_vm_sync_worker, (&ctx) as uint) !_: assert(false)
+ ctx.mu.lock()
+ ctx.ready = true
+ ctx.cv.broadcast()
+ while ctx.stage < 2: ctx.cv.wait(&ctx.mu)
+ ctx.mu.unlock()
+ ctx.bar.wait()
+ ctx.wg.wait()
+ assert(t0.join() == 0 && t1.join() == 0 && ctx.sum == 1640)
+
+ ch = sync.chan<str.Buf>(4)
+ got = sync.atomic(0)
+ p0 = _VmBufProd{ch=&ch base=0 cnt=24}
+ p1 = _VmBufProd{ch=&ch base=100 cnt=24}
+ ca = _VmBufCons{ch=&ch total=&got}
+ if true:
+  tc0 = sync.spawn(_vm_buf_cons, (&ca) as uint) !_: assert(false)
+  tc1 = sync.spawn(_vm_buf_cons, (&ca) as uint) !_: assert(false)
+  defer: ch.shutdown()
+  tp0 = sync.spawn(_vm_buf_prod, (&p0) as uint) !_: assert(false)
+  tp1 = sync.spawn(_vm_buf_prod, (&p1) as uint) !_: assert(false)
+ assert(got.load() == 48)
+
+ f = par.go(|x uint| x * x, 12) !_: assert(false)
+ assert(f.join() == 144)
+ sl = par.shared_lock<uint>(0)
+ if true:
+  sc = par.scope()
+  for _..2: sc.go(_vm_add, _VmAddJob{lk=sl.clone() n=80}) !_: assert(false)
+  sc.wait()
+ assert(sl.get() == 160 && sl.strong_count() == 1)
+ sh = par.shared<uint>(42)
+ if true { sh2 = sh.clone(); assert(sh2.get() == 42 && sh.strong_count() == 2) }
+ assert(sh.strong_count() == 1)
+ os = par.oneshot<uint>()
+ rt = par.go_void(_vm_rpc, _VmRpc{x=14 reply=os.clone()}) !_: assert(false)
+ assert((os.recv() ?? 0) == 43 && rt.join() == 0)
+
  pool = sync.pool_new(2) !_: assert(false)
  a uint[64]
  out uint[64]
  for i..64: a[i] = i + 1
- par.map<uint, uint>(&pool, a[..], out[..], _sq)
+ src const []uint = a[..]
+ par.map<uint, uint>(&pool, src, out[..], _sq)
  s = 0
  for i..64: s += out[i]
  assert(s == 89504)
@@ -265,6 +362,34 @@ def run_blink(binary: Path, args: list[str] | None = None) -> tuple[int, bytes, 
     return r.returncode, r.stdout, r.stderr
 
 
+def check_builtin_diagnostics(qq: str, tmp: Path) -> None:
+    src, out = tmp / "unsupported.qq", tmp / "unsupported"
+    src.write_text("main() uses alloc sync mem:\n h=mutex_new()\n mutex_free(h)\n")
+    for target in ("riscv32-raw", "riscv64-raw", "riscv64-linux"):
+        result = subprocess.run([qq, "build", "-t", target, "-o", str(out), str(src)],
+                                cwd=ROOT, capture_output=True, text=True, timeout=20)
+        expected = f"{src.name}:2:4: {target}: unsupported builtin mutex_new"
+        assert result.returncode == 1 and expected in result.stderr, (target, result)
+        assert not out.exists()
+
+
+def check_linux_env(binary: Path, run: Callable) -> None:
+    rc, out, err = run(
+        binary, argv=[b"/mnt/" + binary.name.encode(), b"QQ_PROBE=argv"], env=(b"QQ_PROBE_EMPTY=", b"QQ_PROBE=a=b"),
+    )
+    assert rc == 0 and b"ARM_ENV_OK" in out, f"{binary.name} failed: {rc} {out!r} {err!r}"
+
+
+def check_cpu_count(qq: str, target: str, run: Callable, tmp: Path) -> None:
+    src, binary = tmp / "cpu.qq", tmp / ("cpu_" + target)
+    if not src.exists():
+        src.write_text("main() uses io: print_u(cpu_count())\n")
+    build_target(qq, target, src, binary)
+    mask = struct.pack("<QQ", 3, 1 << 63)
+    assert run(binary, affinity=mask) == (0, b"3\n", b"")
+    assert run(binary) == (0, b"1\n", b"")
+
+
 def check_fd_retry(qq: str, target: str, run: Callable, tmp: Path) -> None:
     # asm-generic syscall numbers. Force one EINTR before each short transfer.
     src, binary = tmp / "fd.qq", tmp / ("fd_" + target)
@@ -294,20 +419,19 @@ main() int uses io mem:
     assert status == 0 and not plan, (target, status, plan)
 
 
-def run_elf_arm64(
-    binary: Path, hwcap: int = 0, argv: list[bytes] | None = None, *,
-    env: tuple[bytes, ...] = (), fd_step: Callable | None = None,
-) -> tuple[int, bytes, bytes]:
+def _map_linux64(
+    mu: Uc, binary: Path, machine: str, argv: list[bytes], env: tuple[bytes, ...], auxv: tuple[int, ...] = (),
+) -> tuple[int, int, Callable[[int, int], None]]:
     data = binary.read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
         raise RuntimeError("not little-endian ELF64")
+    expected = {"EM_AARCH64": 183, "EM_RISCV": 243}[machine]
     e_machine = struct.unpack_from("<H", data, 18)[0]
-    if e_machine != 183:
-        raise RuntimeError(f"expected EM_AARCH64 (183), got {e_machine}")
+    if e_machine != expected:
+        raise RuntimeError(f"expected {machine} ({expected}), got {e_machine}")
     e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
     e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
 
-    mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     mapped_pages: set[int] = set()
 
     def map_range(start: int, size: int) -> None:
@@ -340,20 +464,29 @@ def run_elf_arm64(
     map_range(stack_base, stack_size)
     sp = stack_base + stack_size - 0x1000
 
-    args_b = argv or [b"qq_emu"]
-    argc = len(args_b)
+    argc = len(argv)
     ptrs: list[int] = []
     str_pos = sp + 0x400
-    for a in (*args_b, *env):
+    for a in (*argv, *env):
         mu.mem_write(str_pos, a + b"\x00")
         ptrs.append(str_pos)
         str_pos += len(a) + 1
 
-    # Linux AArch64 initial stack: argc, argv, NULL, envp, NULL, AT_HWCAP, hwcap, AT_NULL, 0.
-    words = [argc, *ptrs[:argc], 0, *ptrs[argc:], 0, 16, hwcap, 0, 0]
+    # Linux ELF64 entry stack: argc, argv, NULL, envp, NULL, auxiliary vector, AT_NULL.
+    words = [argc, *ptrs[:argc], 0, *ptrs[argc:], 0, *auxv, 0, 0]
     sp = align_down(sp, 16)
     for idx, w in enumerate(words):
         mu.mem_write(sp + idx * 8, struct.pack("<Q", w))
+    return e_entry, sp, map_range
+
+
+def run_elf_arm64(
+    binary: Path, hwcap: int = 0, argv: list[bytes] | None = None, *,
+    env: tuple[bytes, ...] = (), fd_step: Callable | None = None,
+    affinity: bytes | None = None,
+) -> tuple[int, bytes, bytes]:
+    mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    e_entry, sp, map_range = _map_linux64(mu, binary, "EM_AARCH64", argv or [b"qq_emu"], env, (16, hwcap))  # AT_HWCAP
     mu.reg_write(a64c.UC_ARM64_REG_SP, sp)
 
     heap_cur = 0x2000_0000
@@ -409,6 +542,14 @@ def run_elf_arm64(
             ns = time.time_ns() if x0 == 0 else time.monotonic_ns()
             uc.mem_write(x1, struct.pack("<QQ", ns // 1_000_000_000, ns % 1_000_000_000))
             uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
+        elif nr == 123:  # sched_getaffinity(pid, cpusetsize, mask)
+            assert x0 == 0 and x2 % 8 == 0
+            if affinity is None or len(affinity) > x1:
+                uc.reg_write(a64c.UC_ARM64_REG_X0, (-22) & 0xFFFF_FFFF_FFFF_FFFF)
+            else:
+                assert len(affinity) % 8 == 0
+                uc.mem_write(x2, affinity)
+                uc.reg_write(a64c.UC_ARM64_REG_X0, len(affinity))
         elif nr == 278:  # getrandom(buf, len, flags)
             uc.mem_write(x0, os.urandom(x1))
             uc.reg_write(a64c.UC_ARM64_REG_X0, x1)
@@ -969,63 +1110,66 @@ def probe_riscv() -> tuple[int, int]:
     return res[0], res[1]
 
 
-def run_elf_rv64(binary: Path, argv: list[bytes] | None = None, *, fd_step: Callable | None = None) -> tuple[int, bytes, bytes]:
-    data = binary.read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
-        raise RuntimeError("not little-endian ELF64")
-    e_machine = struct.unpack_from("<H", data, 18)[0]
-    if e_machine != 243:
-        raise RuntimeError(f"expected EM_RISCV (243), got {e_machine}")
-    e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
-    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+def check_rv64_paths(qq: str, tmp: Path) -> None:
+    src, binary = tmp / "paths.qq", tmp / "paths_rv64"
+    src.write_text(r'''
+main() int uses io alloc:
+ p = sys_realpath("link/../f") else return 1
+ assert(p == "/d/f")
+ trust { free(p.ptr as *byte) }
+ d = sys_read_dir("/d") else return 2
+ assert(d == ".a\0file\0")
+ trust { free(d.ptr as *byte) }
+ 0
+''')
+    build_target(qq, "riscv64-linux", src, binary)
+    for proc in (True, False):
+        names = (b".", b"..", b".a", b"file")
+        records = b"".join(struct.pack("<QqHB5s", i, i, 24, 8, s) for i, s in enumerate(names, 1))
+        batches = [-4, records[:72], records[72:], 0]
+        closes = []
 
+        def step(uc: Uc, nr: int, a0: int, a1: int, a2: int) -> int:
+            if nr == 57:
+                closes.append(a0)
+                return 0
+            if nr == 61:
+                assert a0 == 13 and a1 % 8 == 0 and a2 >= 512
+                batch = batches.pop(0)
+                if isinstance(batch, int):
+                    return batch
+                uc.mem_write(a1, batch)
+                return len(batch)
+            if nr == 17:
+                uc.mem_write(a0, b"/\0")
+                return 2
+            assert a0 == (1 << 64) - 100  # AT_FDCWD
+            path = bytes(uc.mem_read(a1, 20)).split(b"\0")[0]
+            if nr == 56:
+                assert (path, a2) in ((b"link/../f", 0x280000), (b"/d", 0x90000))
+                return 13
+            assert nr == 78 and uc.reg_read(rvc.UC_RISCV_REG_A3) == 4096
+            if path == b"/proc/self/fd/13" and not proc:
+                return -2
+            target = {b"/proc/self/fd/13": b"/d/f", b"/link": b"d/sub"}.get(path)
+            if not target:
+                return -22
+            uc.mem_write(a2, target)
+            return len(target)
+
+        assert run_elf_rv64(binary, fs_step=step) == (0, b"", b"")
+        assert closes == [13, 13] and not batches
+
+
+def run_elf_rv64(
+    binary: Path, argv: list[bytes] | None = None, *, env: tuple[bytes, ...] = (),
+    fd_step: Callable | None = None, fs_step: Callable | None = None,
+    affinity: bytes | None = None,
+) -> tuple[int, bytes, bytes]:
     mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
     # Enable RV64F/D hardware FPU (MSTATUS.FS = Dirty = 0x6000), matching Linux kernel startup.
     mu.reg_write(rvc.UC_RISCV_REG_MSTATUS, mu.reg_read(rvc.UC_RISCV_REG_MSTATUS) | 0x6000)
-    mapped_pages: set[int] = set()
-
-    def map_range(start: int, size: int) -> None:
-        lo = align_down(start, 0x1000)
-        hi = align_up(start + max(size, 1), 0x1000)
-        cur = lo
-        while cur < hi:
-            if cur not in mapped_pages:
-                run_start = cur
-                while cur < hi and cur not in mapped_pages:
-                    mapped_pages.add(cur)
-                    cur += 0x1000
-                mu.mem_map(run_start, cur - run_start, UC_PROT_ALL)
-            else:
-                cur += 0x1000
-
-    for i in range(e_phnum):
-        off = e_phoff + i * e_phentsize
-        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = struct.unpack_from(
-            "<IIQQQQQQ", data, off
-        )
-        if p_type != 1:
-            continue
-        map_range(p_vaddr, p_memsz)
-        if p_filesz > 0:
-            mu.mem_write(p_vaddr, data[p_offset : p_offset + p_filesz])
-
-    stack_base = 0x7000_0000
-    stack_size = 2 * 1024 * 1024
-    map_range(stack_base, stack_size)
-    sp = stack_base + stack_size - 0x1000
-
-    args_b = argv or [b"qq_rv64"]
-    arg_ptrs: list[int] = []
-    str_pos = sp + 0x400
-    for a in args_b:
-        mu.mem_write(str_pos, a + b"\x00")
-        arg_ptrs.append(str_pos)
-        str_pos += len(a) + 1
-
-    words = [len(arg_ptrs), *arg_ptrs, 0, 0, 0, 0]
-    sp = align_down(sp, 16)
-    for idx, w in enumerate(words):
-        mu.mem_write(sp + idx * 8, struct.pack("<Q", w))
+    e_entry, sp, map_range = _map_linux64(mu, binary, "EM_RISCV", argv or [b"qq_rv64"], env)
     mu.reg_write(rvc.UC_RISCV_REG_SP, sp)
 
     heap_cur = 0x2000_0000
@@ -1053,6 +1197,9 @@ def run_elf_rv64(binary: Path, argv: list[bytes] | None = None, *, fd_step: Call
         a0 = uc.reg_read(rvc.UC_RISCV_REG_A0)
         a1 = uc.reg_read(rvc.UC_RISCV_REG_A1)
         a2 = uc.reg_read(rvc.UC_RISCV_REG_A2)
+        if fs_step and nr in (17, 56, 57, 61, 78):
+            uc.reg_write(rvc.UC_RISCV_REG_A0, fs_step(uc, nr, a0, a1, a2))
+            return
         if fd_step and nr in (57, 63, 64):
             uc.reg_write(rvc.UC_RISCV_REG_A0, fd_step(nr, a0, a1, a2))
             return
@@ -1082,6 +1229,14 @@ def run_elf_rv64(binary: Path, argv: list[bytes] | None = None, *, fd_step: Call
             ns = time.time_ns() if a0 == 0 else time.monotonic_ns()
             uc.mem_write(a1, struct.pack("<QQ", ns // 1_000_000_000, ns % 1_000_000_000))
             uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
+        elif nr == 123:  # sched_getaffinity
+            assert a0 == 0 and a2 % 8 == 0
+            if affinity is None or len(affinity) > a1:
+                uc.reg_write(rvc.UC_RISCV_REG_A0, -22)
+            else:
+                assert len(affinity) % 8 == 0
+                uc.mem_write(a2, affinity)
+                uc.reg_write(rvc.UC_RISCV_REG_A0, len(affinity))
         elif nr == 278:  # getrandom
             uc.mem_write(a0, os.urandom(a1))
             uc.reg_write(rvc.UC_RISCV_REG_A0, a1)
@@ -1246,6 +1401,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="qq_emu_") as td:
         tmp = Path(td)
+        check_builtin_diagnostics(qq, tmp)
         smoke_src = tmp / "smoke_full.qq"
         trap_src = tmp / "trap_check.qq"
         bare_x64_src = tmp / "bare_x64.qq"
@@ -1293,10 +1449,8 @@ def main() -> int:
             build_target(qq, "aarch64-linux", trap_src, b_a64_trap)
             build_target(qq, "aarch64-linux", ui_demo, b_ui_a64)
             check_fd_retry(qq, "aarch64-linux", run_elf_arm64, tmp)
-            rc, out, err = run_elf_arm64(
-                b_env_a64, argv=[b"/mnt/env_a64_linux", b"QQ_PROBE=argv"], env=(b"QQ_PROBE_EMPTY=", b"QQ_PROBE=a=b"),
-            )
-            assert rc == 0 and b"ARM_ENV_OK" in out, f"aarch64-linux env failed: {rc} {out!r} {err!r}"
+            check_linux_env(b_env_a64, run_elf_arm64)
+            check_cpu_count(qq, "aarch64-linux", run_elf_arm64, tmp)
             for hwcap_name, hwcap in (("scalar", 0), ("crc+sha2", (1 << 7) | (1 << 6))):
                 rc, out, err = run_elf_arm64(b_a64_smoke, hwcap=hwcap)
                 assert rc == 0 and b"EMU_FULL_OK" in out, f"aarch64-linux ({hwcap_name}) failed: rc={rc} out={out!r} err={err!r}"
@@ -1364,53 +1518,49 @@ def main() -> int:
             assert got == want, f"x86_64-raw mismatch: got={got:#x} want={want:#x}"
             results.append(("x86_64-raw (Unicorn)", f"PASS (rax={got:#x})", (time.perf_counter() - t0) * 1e3))
 
-            # 6. RISC-V 64-bit (`riscv64-linux` ELF64 + `riscv64-raw` NS16550A kernel) + riscv32 probe
+            # 6. RISC-V Linux ELF64 and RV64/RV32 raw UART kernels
             t0 = time.perf_counter()
             r64, r32 = probe_riscv()
             assert r64 == 42 and r32 == 42, f"riscv probe failed: {r64}, {r32}"
             kernel_rv64 = ROOT / "examples" / "kernel_rv64.qq"
-            b_rv_probe = tmp / "trap_rv64"
-            rv_try = subprocess.run(
-                [qq, "build", "-t", "riscv64-linux", "-o", str(b_rv_probe), str(trap_src)],
-                cwd=ROOT, capture_output=True, text=True,
+            b_rv_trap = tmp / "trap_rv64"
+            build_target(qq, "riscv64-linux", trap_src, b_rv_trap)
+            b_rv_smoke = tmp / "smoke_rv64_linux"
+            b_rv_ui = tmp / "ui_rv64_linux"
+            build_target(qq, "riscv64-linux", smoke_src, b_rv_smoke)
+            build_target(qq, "riscv64-linux", ui_demo, b_rv_ui)
+            check_fd_retry(qq, "riscv64-linux", run_elf_rv64, tmp)
+            check_rv64_paths(qq, tmp)
+            b_env_rv64 = tmp / "env_rv64_linux"
+            build_target(qq, "riscv64-linux", env_src, b_env_rv64)
+            check_linux_env(b_env_rv64, run_elf_rv64)
+            check_cpu_count(qq, "riscv64-linux", run_elf_rv64, tmp)
+            check_wide_unpack(qq, "riscv64-linux", tmp)
+            rc, out, err = run_elf_rv64(b_rv_smoke)
+            assert rc == 0 and b"EMU_FULL_OK" in out, f"riscv64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
+            rc_t, _, err_t = run_elf_rv64(b_rv_trap)
+            assert rc_t == 129 and b"qq trap 1" in err_t, f"riscv64-linux trap failed: rc={rc_t} err={err_t!r}"
+            rc_u, out_u, err_u = run_elf_rv64(b_rv_ui)
+            assert rc_u == 0 and args.ui_crc.encode() in out_u, f"riscv64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
+            results.append(("riscv64-linux (Unicorn)", f"PASS (full+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
+            t1 = time.perf_counter()
+            b_rv_kern = tmp / "kernel_rv64.bin"
+            kernel_flags = ["--freestanding", "--stack-limit", "4096"]
+            build_target(qq, "riscv64-raw", kernel_rv64, b_rv_kern, kernel_flags)
+            uart_rv = run_raw_rv64_kernel(b_rv_kern)
+            assert uart_rv == b"qq-os: hello NS16550A rv64\r\n", f"riscv64-raw UART mismatch: {uart_rv!r}"
+            check_wide_unpack(qq, "riscv64-raw", tmp)
+            results.append(("riscv64-raw (Unicorn)", f"PASS (NS16550A UART: {uart_rv.decode().strip()!r})", (time.perf_counter() - t1) * 1e3))
+            kernel_rv32 = ROOT / "examples" / "kernel_rv32.qq"
+            b_rv32_kern = tmp / "kernel_rv32.bin"
+            build_target(qq, "riscv32-raw", kernel_rv32, b_rv32_kern, kernel_flags)
+            t2 = time.perf_counter()
+            uart32, rv32_a0 = run_raw_rv32_kernel(b_rv32_kern)
+            assert uart32 == b"qq-os: hello NS16550A rv32\r\ncrc=0xcbf43926\r\n" and rv32_a0 == 0x51513200, (
+                f"riscv32-raw mismatch: uart={uart32!r} a0={rv32_a0:#x}"
             )
-            if rv_try.returncode == 0:
-                b_rv_smoke = tmp / "smoke_rv64_linux"
-                b_rv_ui = tmp / "ui_rv64_linux"
-                build_target(qq, "riscv64-linux", smoke_src, b_rv_smoke)
-                build_target(qq, "riscv64-linux", ui_demo, b_rv_ui)
-                check_fd_retry(qq, "riscv64-linux", run_elf_rv64, tmp)
-                check_wide_unpack(qq, "riscv64-linux", tmp)
-                rc, out, err = run_elf_rv64(b_rv_smoke)
-                assert rc == 0 and b"EMU_FULL_OK" in out, f"riscv64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
-                rc_t, _, err_t = run_elf_rv64(b_rv_probe)
-                assert rc_t == 129 and b"qq trap 1" in err_t, f"riscv64-linux trap failed: rc={rc_t} err={err_t!r}"
-                rc_u, out_u, err_u = run_elf_rv64(b_rv_ui)
-                assert rc_u == 0 and args.ui_crc.encode() in out_u, f"riscv64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
-                results.append(("riscv64-linux (Unicorn)", f"PASS (full+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
-                t1 = time.perf_counter()
-                b_rv_kern = tmp / "kernel_rv64.bin"
-                build_target(qq, "riscv64-raw", kernel_rv64, b_rv_kern, ["--freestanding", "--stack-limit", "4096"])
-                uart_rv = run_raw_rv64_kernel(b_rv_kern)
-                assert uart_rv == b"qq-os: hello NS16550A rv64\r\n", f"riscv64-raw UART mismatch: {uart_rv!r}"
-                check_wide_unpack(qq, "riscv64-raw", tmp)
-                results.append(("riscv64-raw (Unicorn)", f"PASS (NS16550A UART: {uart_rv.decode().strip()!r})", (time.perf_counter() - t1) * 1e3))
-                kernel_rv32 = ROOT / "examples" / "kernel_rv32.qq"
-                b_rv32_kern = tmp / "kernel_rv32.bin"
-                rv32_try = subprocess.run(
-                    [qq, "build", "--freestanding", "--stack-limit", "4096", "-t", "riscv32-raw", "-o", str(b_rv32_kern), str(kernel_rv32)],
-                    cwd=ROOT, capture_output=True, text=True,
-                )
-                if rv32_try.returncode == 0:
-                    t2 = time.perf_counter()
-                    uart32, rv32_a0 = run_raw_rv32_kernel(b_rv32_kern)
-                    assert uart32 == b"qq-os: hello NS16550A rv32\r\ncrc=0xcbf43926\r\n" and rv32_a0 == 0x51513200, (
-                        f"riscv32-raw mismatch: uart={uart32!r} a0={rv32_a0:#x}"
-                    )
-                    check_wide_unpack(qq, "riscv32-raw", tmp)
-                    results.append(("riscv32-raw (Unicorn)", f"PASS ({b_rv32_kern.stat().st_size} B, a0={rv32_a0:#x})", (time.perf_counter() - t2) * 1e3))
-            else:
-                results.append(("riscv64/riscv32 (Unicorn)", "READY (rv64=42, rv32=42; compiler pre-rv64)", (time.perf_counter() - t0) * 1e3))
+            check_wide_unpack(qq, "riscv32-raw", tmp)
+            results.append(("riscv32-raw (Unicorn)", f"PASS ({b_rv32_kern.stat().st_size} B, a0={rv32_a0:#x})", (time.perf_counter() - t2) * 1e3))
 
         # 7. Real Linux 7.3 SMP micro-VM (native aarch64-linux + Rosetta 2 x86_64-linux + clone/futex threads!)
         if VM_BIN.exists():
@@ -1419,23 +1569,29 @@ def main() -> int:
                 build_target(qq, "aarch64-linux", ui_demo, b_ui_a64)
             if not b_ui_x64.exists():
                 build_target(qq, "x86_64-linux", ui_demo, b_ui_x64)
+            b_par_a64 = tmp / "par_a64_linux"
+            b_par_a64_rel = tmp / "par_a64_linux_rel"
             b_par_x64 = tmp / "par_x64_linux"
+            build_target(qq, "aarch64-linux", par_src, b_par_a64)
+            build_target(qq, "aarch64-linux", par_src, b_par_a64_rel, ["--release"])
             build_target(qq, "x86_64-linux", par_src, b_par_x64)
             (tmp / "run.sh").write_text(
                 "#!/bin/sh\nset -e\n"
                 "unset QQ_PROB\n"
                 "QQ_PROBE_EMPTY= QQ_PROBE=a=b /mnt/env_a64_linux QQ_PROBE=argv\n"
                 "/mnt/ui_a64_linux\n"
+                "/mnt/par_a64_linux\n"
+                "/mnt/par_a64_linux_rel\n"
                 "/rosetta/rosetta /mnt/ui_x64_linux\n"
                 "/rosetta/rosetta /mnt/par_x64_linux\n"
                 "echo VM_SMP_ALL_OK\n"
             )
             ec, out = run_linux_vm(tmp)
             assert "ARM_ENV_OK" in out, f"Linux micro-VM env failed: {out!r}"
-            assert ec == 0 and out.count(args.ui_crc) >= 2 and "VM_PAR_THREADS_OK" in out and "VM_SMP_ALL_OK" in out, (
+            assert ec == 0 and out.count(args.ui_crc) >= 2 and out.count("VM_PAR_THREADS_OK") == 3 and "VM_SMP_ALL_OK" in out, (
                 f"Linux micro-VM failed: ec={ec} out={out!r}"
             )
-            results.append(("Linux 7.3 SMP VM (VZ+Ros)", f"PASS (a64+x64+par {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
+            results.append(("Linux 7.3 SMP VM (VZ+Ros)", f"PASS (a64+x64+a64-mt+x64-mt {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
         else:
             results.append(("Linux 7.3 SMP VM (VZ+Ros)", "SKIP (.local/emu/bin/qq-linux-vm missing)", 0.0))
 

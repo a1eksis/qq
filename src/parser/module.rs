@@ -1,0 +1,97 @@
+use super::Parser;
+use crate::ast::{Arena, Decl, ImportDecl, ImportItems, Module};
+use crate::lexer::{TokKind, Token};
+use crate::span::{DiagBag, FileId, Span};
+
+pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Arena, diags: &mut DiagBag) -> Module {
+    let first_diag = diags.items.len();
+    let init = tokens.first().map_or(0, |t| t.span.start as usize);
+    let mut p = Parser {
+        format_tail: None, tokens, pos: 0, prev_span: Span::new(file, init, init),
+        no_inline_catch: false, in_inline_arm: false, stop_at_as: false, in_call_arg: false, in_brace: false,
+        pending_gt: false, type_arg_depth: 0, depth: 0, brace_depth: 0, arena, diags,
+    };
+    let (mut imports, mut decls) = (Vec::new(), Vec::new());
+    let mut has_pkg = false;
+    p.skip_nl();
+    while !p.at(&TokKind::Eof) {
+        let before = p.pos;
+        let doc = p.collect_docs();
+        if p.at(&TokKind::Eof) { break; }
+        if p.at(&TokKind::Import) {
+            imports.push(p.parse_import());
+        } else {
+            let pkg = p.eat_pkg();
+            if let Some(mut d) = p.parse_decl(doc) {
+                if pkg {
+                    match &mut d {
+                        Decl::Fn(f) => f.is_pkg = true,
+                        Decl::Const { is_pkg, .. } | Decl::Struct { is_pkg, .. }
+                        | Decl::Enum { is_pkg, .. } => *is_pkg = true,
+                        _ => unreachable!(),
+                    }
+                    has_pkg = true;
+                }
+                decls.push(d);
+            }
+        }
+        p.skip_nl();
+        if p.pos == before && !p.at(&TokKind::Eof) {
+            p.bump();
+            p.recover_line();
+        }
+    }
+    if let Some(i) = p.diags.items[first_diag..].iter().position(|d| d.code == "E020") {
+        // The nesting guard consumed the rest of the module. Ignore missing delimiters on unwind.
+        p.diags.items.truncate(first_diag + i + 1);
+        decls.clear();
+        has_pkg = false;
+    }
+    Module { name, file, is_std: false, has_pkg, origin: 0, imports, decls }
+}
+
+impl Parser<'_> {
+    // Keep pkg(...), pkg.method(...) and typed constants named pkg ordinary identifiers.
+    fn eat_pkg(&mut self) -> bool {
+        if !matches!(&self.cur().kind, TokKind::Ident(s) if s == "pkg") { return false; }
+        let mark = self.save();
+        self.bump();
+        let prefix = match self.cur().kind {
+            TokKind::Struct | TokKind::Packed | TokKind::Enum | TokKind::Const | TokKind::Bang => true,
+            TokKind::Fn => !matches!(self.peek(1).kind, TokKind::LParen),
+            TokKind::Ident(_) => self.is_fn_decl(),
+            _ => false,
+        };
+        if !prefix { self.restore(mark); }
+        prefix
+    }
+
+    fn parse_import(&mut self) -> ImportDecl {
+        let start = self.bump().span;
+        let path = if let TokKind::Str(b) = &self.cur().kind {
+            let s = String::from_utf8_lossy(b).into_owned();
+            self.bump();
+            s
+        } else {
+            let (mut p, _) = self.expect_ident("module path");
+            while self.eat(&TokKind::Slash) {
+                p.push('/');
+                p.push_str(&self.expect_ident("module path segment").0);
+            }
+            p
+        };
+        let (alias, items) = if self.eat(&TokKind::Dot) {
+            self.expect(&TokKind::Star, "`*`");
+            (None, ImportItems::All)
+        } else if self.eat(&TokKind::Colon) {
+            let mut list = vec![self.expect_ident("imported symbol")];
+            while self.eat(&TokKind::Comma) && !self.at_stmt_end() {
+                list.push(self.expect_ident("imported symbol"));
+            }
+            (None, ImportItems::List(list))
+        } else {
+            (self.eat(&TokKind::As).then(|| self.expect_ident("import alias").0), ImportItems::None)
+        };
+        ImportDecl { path, alias, items, target: None, span: self.span_from(start) }
+    }
+}

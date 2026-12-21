@@ -1,5 +1,5 @@
 import std/str
-import std/json
+import std/serde
 
 const GREET str = HELLO
 const HELLO = "hello"
@@ -34,40 +34,6 @@ classify_tag(s str) uint:
     MAGIC: 2
     _: 0
 
-to_json<T>(v *T, b *str.Buf) uses alloc:
-  if T.kind == "struct":
-    b.push("{")
-    for i, f in T.fields:
-      if i > 0: b.push(",")
-      json.push_str(b, f.name)
-      b.push(":")
-      to_json<f.type>(f.ptr(v), b)
-    b.push("}")
-  elif T.kind == "tuple":
-    b.push("[")
-    for i, f in T.fields:
-      if i > 0: b.push(",")
-      to_json<f.type>(f.ptr(v), b)
-    b.push("]")
-  elif T.kind == "str":
-    json.push_str(b, *v)
-  elif T.kind == "bool":
-    if *v: b.push("true")
-    else: b.push("false")
-  elif T.is_int:
-    if T.is_signed: b.push_i64(*v as int)
-    else: b.push_u64(*v as uint)
-  else:
-    b.push("null")
-
-eq<T>(a *T, b *T) bool:
-  if T.kind == "struct" || T.kind == "tuple":
-    for f in T.fields:
-      if !eq<f.type>(f.ptr(a), f.ptr(b)): return false
-    true
-  else:
-    *a == *b
-
 zero_ints<T>(v *T):
   for f in T.fields:
     if f.type.is_int:
@@ -91,11 +57,9 @@ kind_code<T>() uint:
     "tuple": 4
     _: 9
 
-test "f03 top-level str constants":
-  assert(GREET == "hello")
+test "string constants in defaults, array lengths and patterns":
   assert(def_greet() == "hello")
   assert(MAGIC_LEN == 5)
-  assert(MAGIC.len == 5)
   assert(MAGIC[2] == 0)
   assert(HDR[0] == 81 && HDR[2] == 0 && HDR[4] == 55)
   assert(UTF8_TAG.len == 4)
@@ -104,33 +68,32 @@ test "f03 top-level str constants":
   assert(classify_tag("QQ\0v7") == 2)
   assert(classify_tag("other") == 0)
 
-test "reflection phase 1 type properties":
+test "type properties and generic specialization":
   assert(int.name == "int" && int.kind == "int" && int.is_int && int.is_signed && !int.is_float)
   assert(uint.is_int && !uint.is_signed && uint.field_count == 0)
   assert(f64.is_float && !f64.is_int && f64.kind == "float" && f64.name == "f64")
   assert(str.name == "str" && str.kind == "str" && str.field_count == 0)
   assert(User.name == "User" && User.kind == "struct" && User.field_count == 4)
-  assert(Mode.variant_count == 2 && Mode.kind == Mode.kind)
+  assert(Mode.variant_count == 2 && Mode.kind != Mode.fast)
   assert(ty_kind<(int, str)>() == "tuple" && ty_fcount<(int, str)>() == 2)
   assert(ty_is_ptr<*int>() && ty_kind<byte[4]>() == "array" && str.Buf.has_close && !User.has_close)
   assert(kind_code<int>() == 1 && kind_code<str>() == 2 && kind_code<User>() == 3)
   assert(kind_code<(int, str)>() == 4 && kind_code<bool>() == 9)
 
-test "reflection phase 2 generic json eq zero_ints and loops":
+test "reflected fields preserve order, offsets and nested updates":
   u = User{name="ada", age=36, active=true, inner=Inner{a=-7, b=false}}
-  u2 = User{name="ada", age=36, active=true, inner=Inner{a=-7, b=false}}
-  u3 = User{name="ada", age=36, active=true, inner=Inner{a=-8, b=false}}
-  assert(eq<User>(&u, &u2))
-  assert(!eq<User>(&u, &u3))
+  u2 = u
+  assert(serde.eq(&u, &u2))
+  u2.inner.a = -8
+  assert(!serde.eq(&u, &u2))
 
-  b = str.buf_new()
-  to_json<User>(&u, &b)
+  b = serde.to_json_buf(&u)
   assert(b.as_str() == "{\"name\":\"ada\",\"age\":36,\"active\":true,\"inner\":{\"a\":-7,\"b\":false}}")
 
   pair = (42 as int, "ok")
-  pb = str.buf_new()
-  to_json<(int, str)>(&pair, &pb)
-  assert(pb.as_str() == "[42,\"ok\"]")
+  b.clear()
+  serde.to_json(&pair, &b)
+  assert(b.as_str() == "[42,\"ok\"]")
 
   zero_ints<User>(&u)
   assert(u.age == 0 && u.inner.a == 0 && u.active && u.name == "ada")
@@ -141,5 +104,48 @@ test "reflection phase 2 generic json eq zero_ints and loops":
   for f in Inner.fields:
     seen += f.name.len
     if f.type.is_int:
-      assert(f.get(u2.inner) == -7)
+      assert(f.get(u2.inner) == -8)
   assert(seen == 2)
+
+enum Edit<T>: Clear, Put(T), Swap(a T, b T)
+struct Changes: value Edit<uint>, tag Mode, ver uint
+
+variant_name<T>(index uint) ?str:
+  for v in T.variants:
+    if index == v.index: return v.name
+  none
+
+test "variant names, payloads and field types":
+  assert(Mode.is_plain_enum && !Edit<uint>.is_plain_enum && !uint.is_plain_enum)
+  assert((variant_name<Edit<uint>>(1) ?? "") == "Put")
+  assert(variant_name<Edit<uint>>(3) == none && variant_name<uint>(0) == none)
+  n = 0
+  for f in Changes.fields:
+    for i,v in f.type.variants:
+      assert(i == v.index)
+      if f.type.name == "Mode": assert(v.field_count == 0)
+      n++
+  assert(n == 5)
+  bits = 0
+  for v in Edit<uint>.variants if v.field_count > 0:
+    bits = bits*10 + v.field_count
+  assert(bits == 12)
+
+enum SortBy: index, name, kind
+struct Order: key SortBy, limit uint
+
+test "JSON encodes plain enums by name":
+  order = Order{SortBy.name, 2}
+  text = serde.to_json_buf(&order)
+  assert(text.as_str() == "{\"key\":\"name\",\"limit\":2}")
+  back = serde.from_json<Order>(text.as_str())?
+  assert(serde.eq(&back, &order))
+  serde.from_json_into("{\"n\\u006fte\":0, \"k\\u0065y\":\"k\\u0069nd\"}", &back)?
+  assert(back.key == SortBy.kind && back.limit == 2)
+  failed = false
+  serde.from_json_into("{\"key\":\"Name\"}", &back) !badtype { failed = true } !_ { assert(false) }
+  assert(failed && back.key == SortBy.kind)
+  edit = Edit<uint>.Put(5)
+  text.clear()
+  serde.to_json(&edit, &text)
+  assert(text.as_str() == "null")

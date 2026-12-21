@@ -104,19 +104,23 @@ impl Checker<'_> {
             && !contains_mut_ptr(&self.types, ty, &mut Vec::new())
     }
 
-    // Refine a may-store edge: copying an immutable descriptor through a const pointer
-    // stores its backing view, never the address of the record or an inline array.
-    pub(in super::super) fn view_setter(&self, arena: &Arena, f: FnId, dst: usize, src: usize) -> bool {
+    // Both stores copy an immutable descriptor. Only *dst through a const source
+    // can prove the stronger input-to-output escape exemption.
+    pub(in super::super) fn view_setter(&self, arena: &Arena, f: FnId, dst: usize, src: usize, field: bool) -> bool {
         let Some(Stmt::Assign { target, op: AssignOp::Set, value }) = self.single_body(arena, f) else { return false };
         let sig = &self.fns[f.0 as usize];
         if sig.recv.is_some() || sig.recv_enum.is_some() || sig.params.len() > 63 || sig.has_trust
             || sig.has_arena_trust || sig.declared_effects.0 & Effects::MEM.0 != 0 { return false; }
-        let Expr::Deref(to) = arena.get_expr(*target).0 else { return false };
+        let to = match arena.get_expr(*target).0 {
+            Expr::Deref(to) if !field => to,
+            Expr::Field { base, .. } if field => base,
+            _ => return false,
+        };
         let Expr::Field { base, .. } = arena.get_expr(*value).0 else { return false };
         let Some(&ExprRes::FieldAccess(sid, slot)) = self.expr_res.get(value) else { return false };
         let ty = self.types.structs[sid.0 as usize].fields[slot].ty;
         let param = |e, i: usize| matches!(self.expr_res.get(e), Some(ExprRes::Local(n)) if sig.params.get(i).is_some_and(|p| &p.0 == n));
-        param(to, dst) && param(base, src) && self.is_ty(*base, |t| matches!(t, Ty::Ptr { is_const: true, .. }))
+        param(to, dst) && param(base, src) && self.is_ty(*base, |t| matches!(t, Ty::Ptr { is_const, .. } if field || *is_const))
             && self.immutable_view(ty) && self.immutable_view(self.expr_ty[target.0 as usize])
     }
 
@@ -296,15 +300,28 @@ impl Checker<'_> {
         view && self.byte_return(a, fid)
     }
 
-    pub(in super::super) fn cursor_write(&self, a: &Arena, id: ExprId, key: u32, sum: &SafetySummaries) -> bool {
+    // Only a direct receiver field or a field of a local record, never a pointer alias.
+    pub(in super::super) fn scalar_write_slot(&self, a: &Arena, id: ExprId) -> Option<usize> {
+        if !self.number(id) { return None; }
+        if let Some(slot) = self.direct_self_slot(a, id) { return Some(slot); }
+        let ExprRes::FieldAccess(_, slot) = *self.expr_res.get(&id)? else { return None };
+        let Expr::Field { base, .. } = *a.get_expr(id).0 else { return None };
+        (self.is_local_expr(base) && self.is_ty(base, |t| matches!(t, Ty::Struct(_)))).then_some(slot)
+    }
+
+    pub(in super::super) fn cursor_write(&self, a: &Arena, id: ExprId, key: u32, sum: &SafetySummaries) -> Option<usize> {
+        let field = self.direct_self_slot(a, id);
+        if field.is_some() && self.scalar_storage(id) { return field; }
         let call = ExprId(key ^ (1 << 30));
-        if call == id {
-            if !self.number(id) { return false; }
-            return self.direct_self_slot(a, id).is_some() || matches!(a.get_expr(id).0, Expr::Field { base, .. }
-                if matches!(self.expr_res.get(base), Some(ExprRes::Local(_))) && self.is_ty(*base, |t| matches!(t, Ty::Struct(_))));
-        }
-        matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) && self.is_ty(id, |t| matches!(t, Ty::Struct(_)))
-            && matches!(self.expr_res.get(&call), Some(ExprRes::MethodCall { recv, func }) if *recv == id && sum.scalar_receiver(*func))
+        if call == id { return self.scalar_write_slot(a, id).map(|_| ADVANCE); }
+        (self.is_local_expr(id) && self.is_ty(id, |t| matches!(t, Ty::Struct(_)))
+            && matches!(self.expr_res.get(&call), Some(ExprRes::MethodCall { recv, func }) if *recv == id && sum.scalar_receiver(*func)))
+            .then_some(ADVANCE)
+    }
+
+    fn preserves_storage(sum: &SafetySummaries, i: usize) -> bool {
+        sum.fn_stores_arg[i].is_empty()
+            && sum.fn_closes_arg[i] | sum.fn_stores_global[i] | sum.fn_arena_mut[i] | sum.fn_backing_mut[i] == 0
     }
 
     pub(in super::super) fn classify_receivers(&self, arena: &Arena, sum: &mut SafetySummaries) {
@@ -314,8 +331,7 @@ impl Checker<'_> {
             let f = &self.fns[i];
             let Some(sid) = f.recv else { continue };
             if !reqs.is_empty() || !ens.is_empty() || f.declared_effects.0 & Effects::MEM.0 != 0 { continue; }
-            if f.has_trust || f.has_arena_trust || !sum.fn_stores_arg[i].is_empty()
-                || sum.fn_closes_arg[i] | sum.fn_stores_global[i] | sum.fn_arena_mut[i] | sum.fn_backing_mut[i] != 0 { continue; }
+            if f.has_trust || f.has_arena_trust || !Self::preserves_storage(sum, i) { continue; }
             // A scalar in a raw descriptor can be part of its storage metadata.
             if self.types.structs[sid.0 as usize].fields.iter().any(|v| v.ty == NO_TY || matches!(self.types.get(v.ty), Ty::Error | Ty::Ptr { .. })) { continue; }
             if self.scalar_block(arena, sum, body) { sum.receiver_write[i] = ReceiverWrite::Scalar; }
@@ -359,10 +375,20 @@ impl Checker<'_> {
                     _ => false,
                 }) && args.iter().all(|x| self.scalar_read(a, sum, x.value));
         }
-        let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&id) else { return false };
-        args.is_empty() && self.scalar_storage(recv) && !may_exit(a, recv) && !sum.mutates_slot(func, 0)
-            && sum.fn_ret_borrows[func.0 as usize] == 1 && !sum.closes_slot(func, 0)
-            && matches!(self.fns[func.0 as usize].name.as_str(), "as_str" | "as_slice")
+        self.storage_view(a, sum, id).is_some()
+    }
+
+    // A direct standard view has exactly one origin and leaves its owner intact.
+    pub(in super::super) fn storage_view(&self, a: &Arena, sum: &SafetySummaries, id: ExprId) -> Option<ExprId> {
+        let Expr::Call { args, .. } = a.get_expr(id).0 else { return None };
+        let &ExprRes::MethodCall { recv, func } = self.expr_res.get(&id)? else { return None };
+        let i = func.0 as usize;
+        let f = &self.fns[i];
+        (args.is_empty() && f.params.is_empty() && matches!(f.name.as_str(), "as_str" | "as_slice")
+            && self.scalar_storage(recv) && self.types.structs[f.recv?.0 as usize].module == f.module
+            && f.declared_effects.0 | f.inferred_effects.0 == 0 && !may_exit(a, recv)
+            && sum.fn_ret_borrows[i] == 1 && sum.fn_ret_arena[i] == 0
+            && !sum.mutates_slot(func, 0) && Self::preserves_storage(sum, i)).then_some(recv)
     }
 
     fn scalar_block(&self, a: &Arena, sum: &SafetySummaries, body: &[StmtId]) -> bool {

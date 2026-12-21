@@ -21,7 +21,7 @@ struct RetSnap: has bool, fi, ln, col, eid, field uint, own OwnPair, vids Vec<ui
 struct WithRoot: is_param_esc, is_local_esc, named bool, vid uint, place safety_borrow.VarPath, first,count,owner uint
 struct WithAlias: owner,pid uint
 struct PlaceKey: grp, rk, pid uint
-struct PlaceBorrow: grp, rk, pid uint, is_mut bool
+struct PlaceBorrow: grp, rk, pid uint, is_mut, transfer bool
 
 struct State:
  flags, live Vec<byte>
@@ -122,7 +122,7 @@ state_set_inv(st *State, lid uint, inv Invalidation, overwrite bool, source_firs
 merge_edge(v *Vec<BEdge>, e BEdge) bool uses alloc:
  for i..v.len:
   if v[i].src!=e.src || v[i].own!=e.own: continue
-  f=safety_field.join_slot(v[i].field,e.field)
+  f=safety_rows.join_slot(v[i].field,e.field)
   via=v[i].inherited && e.inherited
   if f==v[i].field && via==v[i].inherited: return false
   v[i]=BEdge{e.src e.own f via}
@@ -233,8 +233,7 @@ state_add_borrow(st *State, vid, own uint) uses alloc { safety_field.forget_stor
 state_add_arena(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if state_add_edge(&st.arena, vid, own) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
 
 state_add_owners(st *State, vid uint, own *OwnPair) uses alloc:
- if vid >= st.flags.len: return
- if own.b.len == 0 && own.a.len == 0: return
+ if vid >= st.flags.len || (own.b.len == 0 && own.a.len == 0): return
  safety_field.forget_storage(st,vid)
  for i..own.b.len: _=state_add_edge(&st.borrows, vid, own.b[i])
  for i..own.a.len: _=state_add_edge(&st.arena, vid, own.a[i])
@@ -357,7 +356,7 @@ _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit 
  for i..st.borrows.len:
   e = st.borrows[i]
   if e.src == own || e.src == raw || e.src == skip || e.src == guard_vid || e.own != own || (sp && !safety_index.reads_const_view(sc,e.src,own)): continue
-  if field!=0 && e.field!=0 && safety_field.disjoint(field,e.field) { if own<64 && safety_field.param_vec(e.field) { st.param_views|=1<<own }; continue }
+  if field!=0 && e.field!=0 && safety_rows.survives(sc,st,field,e): continue
   if safety_field.separate_storage(st,skip,e.src,true) || safety_split.separate_named(sc,st,skip,e.src,key,via,&chain): continue
   _=state_set_inv(st,e.src,if implicit: invalidated(own) else: invalidated(own,fi,ln,col),true)
 
@@ -367,7 +366,7 @@ invalidate_arena_owner(st *State, own uint, fi uint=0, ln uint=0, col uint=0, sk
   if e.src != own && e.src != skip && e.own == own: _=state_set_inv(st, e.src, invalidated(own,fi,ln,col), true)
 
 invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col uint, via uint=NO, field uint=0, index uint=0, guard_vid uint=NO, view_slot bool=false) uses alloc mem io:
- if st.param_roots!=0 && (expand || (v<st.flags.len && (st.flags[v]&(FL_PAL|FL_STORED))!=0)): safety_field.invalidate_param_views(st,v,fi,ln,col)
+ if st.param_roots!=0 && (expand || (v<st.flags.len && (st.flags[v]&(FL_PAL|FL_STORED))!=0)): safety_rows.invalidate(sc,st,v,fi,ln,col)
  if expand && st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
   m = sc.tmp_u.len
   for e in st.borrows { if e.src==v && !(view_slot && e.inherited): sc.tmp_u.push(e.own) }
@@ -385,15 +384,16 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
  if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0 && sc.dl.string_records.len==0: return
  cur=target; derefed=false; via_idx=false; index=0
  if sc.idx_own.len>sc.idx_base || sc.iter_own.len>0: index,via=safety_index.reserved_slot(sc,st,target,via,key,fi,ln,col)
- root,field=safety_field.write_slot(sc,st,target,key)
+ root,field=safety_rows.write_slot(sc,st,target,key)
  if field!=0 { _invalidate_field(sc,st,root,NO,key,fi,ln,col,field,index=index); return }
+ projection=safety_cursor.write(sc,target,key)
  while cur != NO && cur < sm.ctx.exprs.len:
   ei = &sm.einfo[cur]; rk = ei.rk
   if rk == RK_SELF_FIELD || rk == RK_SELF:
-   safety_field.invalidate_param_views(st,NO,fi,ln,col)
-   if sc.self_vid != NO: _invalidate_field(sc,st,sc.self_vid,NO,key,fi,ln,col,safety_cursor.write(sc,target,key),index=index)
+   safety_rows.invalidate(sc,st,NO,fi,ln,col)
+   if sc.self_vid != NO: _invalidate_field(sc,st,sc.self_vid,NO,key,fi,ln,col,projection,index=index)
    return
-  if rk == RK_WITH_FIELD { safety_field.invalidate_param_views(st,NO,fi,ln,col); v = with_vid(sc, ei.r1); invalidate_vid_deep(sc, st, v, derefed, key, fi, ln, col); return }
+  if rk == RK_WITH_FIELD { safety_rows.invalidate(sc,st,NO,fi,ln,col); v = with_vid(sc, ei.r1); invalidate_vid_deep(sc, st, v, derefed, key, fi, ln, col); return }
   if rk == RK_CAPTURE { v = safety_arena.cap_vid(sc, ei.r1); if v != NO { invalidate_vid_deep(sc, st, v, derefed || via_idx, key, fi, ln, col) }; return }
   ex = &sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT:
@@ -401,9 +401,9 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
     r1=ei.r1; ty=ei.ty; keep=if derefed: safety_field.storage_info(st,r1) else: Storage{}
     expand=derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty))
     keep_guard=if sc.dl.guard_ptrs.len>0: safety_pointee.write_guard(sc,st,target,cur,r1,key) else: NO
-    invalidate_vid_deep(sc,st,r1,expand,key,fi,ln,col,via,safety_cursor.write(sc,target,key),index,keep_guard,view_slot)
+    invalidate_vid_deep(sc,st,r1,expand,key,fi,ln,col,via,projection,index,keep_guard,view_slot)
     if keep.isolated: st.independent.push(keep)
-   elif ex.s!="_": safety_field.invalidate_param_views(st,NO,fi,ln,col)
+   elif ex.s!="_": safety_rows.invalidate(sc,st,NO,fi,ln,col)
    return
   if k == EK_DEREF { derefed = true; cur = ex.a }
   elif k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { derefed = true }; cur = ex.a }
@@ -422,7 +422,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
    return
   else:
    guard=safety_pointee.inline_writer(sc,cur,key,via,store)
-   safety_field.invalidate_param_views(st,NO,fi,ln,col); ow=safety_borrow.expr_owners(sc,cur,st)
+   safety_rows.invalidate(sc,st,NO,fi,ln,col); ow=safety_borrow.expr_owners(sc,cur,st)
    for i..ow.b.len: invalidate_owner(sc,st,ow.b[i],guard,key,fi,ln,col)
    return
 

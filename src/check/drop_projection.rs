@@ -77,7 +77,7 @@ impl Checker<'_> {
     // A public standard builder returns its buffer by value, even across branches.
     fn buf_result(&self, fid: FnId, sid: StructId) -> bool {
         let f = &self.fns[fid.0 as usize];
-        f.recv.is_none() && f.recv_enum.is_none() && !f.is_private && self.mod_is_std[f.module]
+        f.recv.is_none() && f.recv_enum.is_none() && !f.is_private && self.modules[f.module].is_std
             && self.is_str_buf(sid) && f.params.iter().all(|&(_, t, _)| t == self.types.str_
                 || matches!(self.types.get(self.types.unwrap_opts(t)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }))
     }

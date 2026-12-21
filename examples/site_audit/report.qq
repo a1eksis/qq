@@ -45,9 +45,8 @@ render_json(s const *audit.AuditSummary) str.Buf uses alloc:
  b.push(",\"page_bytes\":")
  _push_stats_json(&b, &s.page_size)
  b.push("},\"dns\":[")
- dns_sl const []audit.DnsRecordAudit = s.dns_records[..]
- for i..dns_sl.len:
-  r = &dns_sl[i]
+ for i..s.dns_records.len:
+  r = &s.dns_records[i]
   if i > 0: b.push_byte(',')
   b.push_byte('{')
   json.push_kv_str(&b, true, "name", r.name.as_str())
@@ -57,9 +56,8 @@ render_json(s const *audit.AuditSummary) str.Buf uses alloc:
   json.push_kv_bool(&b, false, "ttl_ok", r.ttl_ok)
   b.push_byte('}')
  b.push("],\"pages\":[")
- pages_sl const []audit.PageAudit = s.pages[..]
- for i..pages_sl.len:
-  p = &pages_sl[i]
+ for i..s.pages.len:
+  p = &s.pages[i]
   if i > 0: b.push_byte(',')
   b.push_byte('{')
   json.push_kv_str(&b, true, "path", p.path.as_str())
@@ -75,13 +73,12 @@ render_json(s const *audit.AuditSummary) str.Buf uses alloc:
   json.push_kv_bool(&b, false, "ok", p.status_ok)
   b.push_byte('}')
  b.push("],\"findings\":[")
- fnds_sl const []audit.AuditFinding = s.findings[..]
- for i..fnds_sl.len:
-  f = &fnds_sl[i]
+ for i..s.findings.len:
+  f = &s.findings[i]
   if i > 0: b.push_byte(',')
   b.push_byte('{')
-  json.push_kv_str(&b, true, "severity", audit.severity_str(f.severity))
-  json.push_kv_str(&b, false, "category", audit.category_str(f.category))
+  json.push_kv_str(&b, true, "severity", audit.label(f.severity))
+  json.push_kv_str(&b, false, "category", audit.label(f.category))
   json.push_kv_str(&b, false, "target", f.target.as_str())
   json.push_kv_str(&b, false, "code", f.code.as_str())
   json.push_kv_str(&b, false, "detail", f.detail.as_str())
@@ -100,15 +97,14 @@ render_svg_chart(s const *audit.AuditSummary) str.Buf uses alloc:
  b.push("<text x=\"24\" y=\"26\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"14\" font-weight=\"700\" fill=\"#0f172a\">Page Latency (ms) &amp; Link Counts — ")
  xml.escape_into(s.policy.domain.as_str(), &b)
  b.push("</text>\n")
- pages_sl const []audit.PageAudit = s.pages[..]
- n = pages_sl.len
+ n = s.pages.len
  if n == 0:
   b.push("<text x=\"340\" y=\"155\" text-anchor=\"middle\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"13\" fill=\"#64748b\">No audited page samples</text>\n</svg>")
   return b
  max_ms = s.policy.max_latency_ms
  max_links = 1
  for i..n:
-  p = &pages_sl[i]
+  p = &s.pages[i]
   max_ms max= p.latency_ms
   max_links max= p.link_count
  if max_ms < 40: max_ms = 40
@@ -128,7 +124,7 @@ render_svg_chart(s const *audit.AuditSummary) str.Buf uses alloc:
  if bar_w > 34: bar_w = 34
  if bar_w < 6: bar_w = 6
  for i..n:
-  p = &pages_sl[i]
+  p = &s.pages[i]
   cx = left + i * slot + slot / 2
   lat_h = (p.latency_ms * plot_h) / scale_ms
   if p.latency_ms > 0 && lat_h < 2: lat_h = 2
@@ -152,7 +148,7 @@ render_svg_chart(s const *audit.AuditSummary) str.Buf uses alloc:
  b.push("</svg>")
  b
 
-const _DASHBOARD_TMPL = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Site Audit — {{ domain }}</title>\n<style>\nbody{font-family:ui-sans-serif,system-ui,sans-serif;background:#f1f5f9;color:#0f172a;margin:0;padding:clamp(12px,3vw,24px);line-height:1.45}\nh1{font-size:clamp(22px,4vw,32px);overflow-wrap:anywhere}\n.wrap{max-width:960px;margin:0 auto}\n.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr));gap:12px;margin:16px 0}\n.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px}\n.lbl{font-size:12px;color:#64748b;text-transform:uppercase;letter-spacing:.04em}\n.val{font-size:clamp(16px,3.5vw,22px);font-weight:700;margin-top:4px;overflow-wrap:anywhere}\n.panel{overflow-x:auto;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin:16px 0}\nsvg{display:block;max-width:100%;height:auto;margin:auto}\ntable{width:100%;border-collapse:collapse;font-size:13px}\nth,td{text-align:left;padding:8px;border-bottom:1px solid #e2e8f0}\nth{color:#475569;font-weight:600}\n.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}\n.ok{background:#dcfce7;color:#166534}.warn{background:#fef3c7;color:#92400e}.error{background:#fee2e2;color:#991b1b}.info{background:#e0f2fe;color:#075985}\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n<h1>Site &amp; Protocol Audit: {{ domain }} <span class=\"badge {% if passed %}ok{% else %}error{% end %}\">{% if passed %}PASS{% else %}ATTENTION{% end %}</span></h1>\n<div class=\"cards\">\n<div class=\"card\"><div class=\"lbl\">Pages Audited</div><div class=\"val\">{{ pages_count }}</div></div>\n<div class=\"card\"><div class=\"lbl\">Latency p50 / p95</div><div class=\"val\">{{ lat_p50 }} / {{ lat_p95 }}ms</div></div>\n<div class=\"card\"><div class=\"lbl\">DNS Records</div><div class=\"val\">{{ dns_count }}</div></div>\n<div class=\"card\"><div class=\"lbl\">Errors / Warnings</div><div class=\"val\">{{ err_count }} / {{ warn_count }}</div></div>\n</div>\n<div class=\"panel\">{{ raw svg_chart }}</div>\n<div class=\"panel\"><h2>Pages</h2><table><thead><tr><th>Path</th><th>Title</th><th>Latency</th><th>Size</th><th>Links</th><th>Broken</th><th>Forms</th><th>Status</th></tr></thead><tbody>{% for p in pages %}<tr><td>{{ p.path }}</td><td>{{ p.title }}</td><td>{{ p.latency }}</td><td>{{ p.size }}</td><td>{{ p.links }}</td><td>{{ p.broken }}</td><td>{{ p.forms }}</td><td><span class=\"badge {{ p.cls }}\">{{ p.status }}</span></td></tr>{% else %}<tr><td colspan=\"8\">No pages audited.</td></tr>{% end %}</tbody></table></div>\n<div class=\"panel\"><h2>DNS Wire Audit (TTL {{ ttl_range }})</h2><table><thead><tr><th>Name</th><th>Type</th><th>TTL</th><th>Value</th><th>Policy</th></tr></thead><tbody>{% for r in dns_records %}<tr><td>{{ r.name }}</td><td>{{ r.rtype }}</td><td>{{ r.ttl }}</td><td>{{ r.value }}</td><td><span class=\"badge {{ r.cls }}\">{{ r.status }}</span></td></tr>{% else %}<tr><td colspan=\"5\">No DNS records decoded.</td></tr>{% end %}</tbody></table></div>\n<div class=\"panel\"><h2>Findings ({{ total_findings }})</h2><table><thead><tr><th>Severity</th><th>Category</th><th>Target</th><th>Code</th><th>Detail</th></tr></thead><tbody>{% for f in findings %}<tr><td><span class=\"badge {{ f.sev }}\">{{ f.sev }}</span></td><td>{{ f.cat }}</td><td>{{ f.target }}</td><td>{{ f.code }}</td><td>{{ f.detail }}</td></tr>{% else %}<tr><td colspan=\"5\">No findings — all checks clean.</td></tr>{% end %}</tbody></table></div>\n</div>\n</body>\n</html>\n"
+const _DASHBOARD_TMPL = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Site Audit — {{ domain }}</title>\n<style>\nbody{font-family:ui-sans-serif,system-ui,sans-serif;background:#f1f5f9;color:#0f172a;margin:0;padding:clamp(12px,3vw,24px);line-height:1.45}\nh1{font-size:clamp(22px,4vw,32px);overflow-wrap:anywhere}\n.wrap{max-width:960px;margin:0 auto}\n.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr));gap:12px;margin:16px 0}\n.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px}\n.lbl{font-size:12px;color:#64748b;text-transform:uppercase;letter-spacing:.04em}\n.val{font-size:clamp(16px,3.5vw,22px);font-weight:700;margin-top:4px;overflow-wrap:anywhere}\n.panel{overflow-x:auto;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin:16px 0}\nsvg{display:block;max-width:100%;height:auto;margin:auto}\ntable{width:100%;border-collapse:collapse;font-size:13px}\nth,td{text-align:left;padding:8px;border-bottom:1px solid #e2e8f0}\nth{color:#475569;font-weight:600}\n.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}\n.ok{background:#dcfce7;color:#166534}.warn{background:#fef3c7;color:#92400e}.error{background:#fee2e2;color:#991b1b}.info{background:#e0f2fe;color:#075985}\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n<h1>Site &amp; Protocol Audit: {{ domain }} <span class=\"badge {% if passed %}ok{% else %}error{% end %}\">{% if passed %}PASS{% else %}ATTENTION{% end %}</span></h1>\n<div class=\"cards\">\n<div class=\"card\"><div class=\"lbl\">Pages Audited</div><div class=\"val\">{{ pages_count }}</div></div>\n<div class=\"card\"><div class=\"lbl\">Latency p50 / p95</div><div class=\"val\">{{ lat_p50 }} / {{ lat_p95 }}ms</div></div>\n<div class=\"card\"><div class=\"lbl\">DNS Records</div><div class=\"val\">{{ dns_count }}</div></div>\n<div class=\"card\"><div class=\"lbl\">Errors / Warnings</div><div class=\"val\">{{ err_count }} / {{ warn_count }}</div></div>\n</div>\n<div class=\"panel\">{{ raw svg_chart }}</div>\n<div class=\"panel\"><h2>Pages</h2><table><thead><tr><th>Path</th><th>Title</th><th>Latency</th><th>Size</th><th>Links</th><th>Broken</th><th>Forms</th><th>Status</th></tr></thead><tbody>{% for p in pages %}<tr><td>{{ p.path }}</td><td>{{ p.title }}</td><td>{{ p.latency }}ms</td><td>{{ p.size }}B</td><td>{{ p.links }}</td><td>{{ p.broken }}</td><td>{{ p.forms }}</td><td><span class=\"badge {{ p.cls }}\">{{ p.status }}</span></td></tr>{% else %}<tr><td colspan=\"8\">No pages audited.</td></tr>{% end %}</tbody></table></div>\n<div class=\"panel\"><h2>DNS Wire Audit (TTL {{ ttl_range }})</h2><table><thead><tr><th>Name</th><th>Type</th><th>TTL</th><th>Value</th><th>Policy</th></tr></thead><tbody>{% for r in dns_records %}<tr><td>{{ r.name }}</td><td>{{ r.rtype }}</td><td>{{ r.ttl }}s</td><td>{{ r.value }}</td><td><span class=\"badge {{ r.cls }}\">{{ r.status }}</span></td></tr>{% else %}<tr><td colspan=\"5\">No DNS records decoded.</td></tr>{% end %}</tbody></table></div>\n<div class=\"panel\"><h2>Findings ({{ total_findings }})</h2><table><thead><tr><th>Severity</th><th>Category</th><th>Target</th><th>Code</th><th>Detail</th></tr></thead><tbody>{% for f in findings %}<tr><td><span class=\"badge {{ f.sev }}\">{{ f.sev }}</span></td><td>{{ f.cat }}</td><td>{{ f.target }}</td><td>{{ f.code }}</td><td>{{ f.detail }}</td></tr>{% else %}<tr><td colspan=\"5\">No findings — all checks clean.</td></tr>{% end %}</tbody></table></div>\n</div>\n</body>\n</html>\n"
 
 /// Renders a self-contained HTML5 dashboard with embedded SVG chart via `std/template`.
 render_html_dashboard(s const *audit.AuditSummary) str.Buf!bad_tmpl uses alloc:
@@ -166,39 +162,36 @@ render_html_dashboard(s const *audit.AuditSummary) str.Buf!bad_tmpl uses alloc:
  ctx.set_int("err_count", s.error_count as int)
  ctx.set_int("warn_count", s.warn_count as int)
  ctx.set_int("total_findings", s.findings.len as int)
- ttl_rng = f"{s.policy.min_ttl}..{s.policy.max_ttl}s"
- ctx.set("ttl_range", ttl_rng.as_str())
+ ctx.set("ttl_range", f"{s.policy.min_ttl}..{s.policy.max_ttl}s")
  svg = render_svg_chart(s)
  ctx.set("svg_chart", svg.as_str())
- pages_sl const []audit.PageAudit = s.pages[..]
- for i..pages_sl.len:
-  p = &pages_sl[i]
+ digits byte[20]
+ for i..s.pages.len:
+  p = &s.pages[i]
   rid = ctx.push_row("pages")
   ctx.row_set(rid, "path", p.path.as_str())
   ctx.row_set(rid, "title", if p.title.len > 0: p.title.as_str() else: "(untitled)")
-  ctx.row_set(rid, "latency", f"{p.latency_ms}ms".as_str())
-  ctx.row_set(rid, "size", f"{p.bytes_len}B".as_str())
-  ctx.row_set(rid, "links", f"{p.link_count}".as_str())
-  ctx.row_set(rid, "broken", f"{p.broken_links}".as_str())
-  ctx.row_set(rid, "forms", f"{p.form_inputs}".as_str())
+  ctx.row_set(rid, "latency", str.fmt_u64(p.latency_ms, digits))
+  ctx.row_set(rid, "size", str.fmt_u64(p.bytes_len, digits))
+  ctx.row_set(rid, "links", str.fmt_u64(p.link_count, digits))
+  ctx.row_set(rid, "broken", str.fmt_u64(p.broken_links, digits))
+  ctx.row_set(rid, "forms", str.fmt_u64(p.form_inputs, digits))
   ctx.row_set(rid, "cls", if p.status_ok: "ok" else: "error")
   ctx.row_set(rid, "status", if p.status_ok: "OK" else: "FAIL")
- dns_sl const []audit.DnsRecordAudit = s.dns_records[..]
- for i..dns_sl.len:
-  r = &dns_sl[i]
+ for i..s.dns_records.len:
+  r = &s.dns_records[i]
   rid = ctx.push_row("dns_records")
   ctx.row_set(rid, "name", r.name.as_str())
   ctx.row_set(rid, "rtype", audit.dns_type_name(r.rtype))
-  ctx.row_set(rid, "ttl", f"{r.ttl}s".as_str())
+  ctx.row_set(rid, "ttl", str.fmt_u64(r.ttl, digits))
   ctx.row_set(rid, "value", r.value.as_str())
   ctx.row_set(rid, "cls", if r.ttl_ok: "ok" else: "warn")
   ctx.row_set(rid, "status", if r.ttl_ok: "OK" else: "TTL")
- fnds_sl const []audit.AuditFinding = s.findings[..]
- for i..fnds_sl.len:
-  f = &fnds_sl[i]
+ for i..s.findings.len:
+  f = &s.findings[i]
   rid = ctx.push_row("findings")
-  ctx.row_set(rid, "sev", audit.severity_str(f.severity))
-  ctx.row_set(rid, "cat", audit.category_str(f.category))
+  ctx.row_set(rid, "sev", audit.label(f.severity))
+  ctx.row_set(rid, "cat", audit.label(f.category))
   ctx.row_set(rid, "target", f.target.as_str())
   ctx.row_set(rid, "code", f.code.as_str())
   ctx.row_set(rid, "detail", f.detail.as_str())
@@ -207,13 +200,12 @@ render_html_dashboard(s const *audit.AuditSummary) str.Buf!bad_tmpl uses alloc:
 /// Renders a concise deterministic plain-text summary for CLI output.
 render_summary(s const *audit.AuditSummary) str.Buf uses alloc:
  b = str.buf_with_cap(256)
- b.push(f"site_audit ok domain={s.policy.domain.as_str()} pages={s.pages.len} sitemap={s.sitemap.len} dns={s.dns_records.len} errors={s.error_count} warnings={s.warn_count} info={s.info_count}\n")
+ b.push(f"site_audit ok domain={s.policy.domain} pages={s.pages.len} sitemap={s.sitemap.len} dns={s.dns_records.len} errors={s.error_count} warnings={s.warn_count} info={s.info_count}\n")
  b.push(f"latency_ms min={s.latency.min} p50={s.latency.p50} p95={s.latency.p95} max={s.latency.max} mean={s.latency.mean:.1} slo={s.policy.max_latency_ms}\n")
  b.push(f"page_bytes min={s.page_size.min} p50={s.page_size.p50} p95={s.page_size.p95} max={s.page_size.max} mean={s.page_size.mean:.1}\n")
- fnds_sl const []audit.AuditFinding = s.findings[..]
- for i..fnds_sl.len:
-  f = &fnds_sl[i]
-  b.push(f"  [{audit.severity_str(f.severity)}/{audit.category_str(f.category)}] {f.target.as_str()} {f.code.as_str()}: {f.detail.as_str()}\n")
+ for i..s.findings.len:
+  f = &s.findings[i]
+  b.push(f"  [{audit.label(f.severity)}/{audit.label(f.category)}] {f.target} {f.code}: {f.detail}\n")
  b
 
 _sample_summary() audit.AuditSummary!bad_policy|bad_sitemap|bad_name|bad_dns uses alloc:

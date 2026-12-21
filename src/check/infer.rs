@@ -289,8 +289,8 @@ impl Checker<'_> {
             }
             _ => return None,
         };
-        let &(ty, _, private) = self.consts[mi].get(n)?;
-        if private && mi != module || self.types.can_widen(ty, self.types.u64_) { return None; }
+        let &(ty, _, _) = self.consts[mi].get(n)?;
+        if self.hidden(module, mi, n) || self.types.can_widen(ty, self.types.u64_) { return None; }
         // Preserve the historical uint fallback for nonnegative untyped values, including -0.
         (!self.const_untyped[mi].get(n).is_some_and(|v| v.fits(64, false))).then_some(ty)
     }

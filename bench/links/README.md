@@ -59,3 +59,16 @@ On macOS arm64, `python3 bench/links.py --runs 7` checked five links and five fi
 The [runner](../links.py) used `qq build -t aarch64 --release -O3`, `rustc --edition=2021 -O` and `go build`. qq uses [std/html](../../std/html.qq). The Rust program includes its own scanner. Python uses `html.parser`. The timings compare these implementations on this input. Rust had the shortest file CLI time.
 
 The [README](../../README.md) counts each whole source file with `o200k_base` from `js-tiktoken` 1.0.21, including comments, tests and the final newline. The qq program is 1,217 tokens with its two inline tests and 1,034 without them. These counts exclude library code and the tokens spent prompting, checking and fixing a program.
+
+## qq 0.8.9
+
+We ran the same command again on macOS arm64. All four programs returned the expected five links and five fields, both from the file and over loopback HTTP. These are medians from seven measured batches after one warmup. Peak memory comes from a separate request.
+
+| Program | Parse + JSON | HTTP + parse + JSON | File CLI | HTTP peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| [qq 0.8.9](links.qq) | 1.40 µs | 130.26 µs | 2.78 ms | 1.88 MiB |
+| [Rust 1.100.1](links.rs) | 3.88 µs | 144.47 µs | 3.12 ms | 2.14 MiB |
+| [Go 1.27.4](links.go) | 7.49 µs | 198.26 µs | 5.11 ms | 12.50 MiB |
+| [Python 3.9.6](links.py) | 124.37 µs | 387.96 µs | 39.26 ms | 16.14 MiB |
+
+qq had the shortest median time in all three measurements. Rust led the file CLI in the earlier run. On a 995-byte input, process startup can change the order. For a larger input, [the whole-program benchmark](../apps/) runs these same four programs on a package index with 8,192 links and 16,384 form controls.

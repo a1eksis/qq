@@ -1,5 +1,5 @@
 //! Resolve close paths at the binding site so a later shadow cannot retarget a `with`.
-use super::{collect::Checker, safety_state::*, *};
+use super::{collect::Checker, fx::NO_TY, safety_state::*, *};
 
 #[derive(Clone)]
 pub(super) struct BoundPlace {
@@ -9,6 +9,32 @@ pub(super) struct BoundPlace {
 }
 
 impl Checker<'_> {
+    // A slice borrows a named array, leaving its cleanup with the original binding.
+    pub(super) fn coercion_dest(&self, id: ExprId, ty: TyId) -> Dest {
+        if self.array_view(id, ty) && self.is_local_expr(id) { Dest::Read } else { Dest::Move }
+    }
+
+    pub(super) fn array_param_type(&self, id: ExprId, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> TyId {
+        if !self.is_ty(id, |t| matches!(t, Ty::Array { .. })) { return NO_TY; }
+        self.call_param_type(callee, res, pi).unwrap_or(NO_TY)
+    }
+
+    pub(super) fn named_array_arg(&self, id: ExprId, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> bool {
+        self.coercion_dest(id, self.array_param_type(id, callee, res, pi)) == Dest::Read
+    }
+
+    // Named field order can differ from the declaration. Plain array literals
+    // sometimes already have slice type but still need the storage escape check.
+    pub(super) fn array_field_type(&self, arena: &Arena, id: ExprId, i: usize, f: &LitField) -> TyId {
+        if !self.is_ty(f.value, |t| matches!(t, Ty::Array { .. })) && !matches!(arena.get_expr(f.value).0, Expr::ArrayLit(_)) { return NO_TY; }
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY { return NO_TY; }
+        let Ty::Struct(sid) = *self.types.get(ty) else { return NO_TY };
+        let si = &self.types.structs[sid.0 as usize];
+        let k = f.name.as_ref().and_then(|n| si.field_index(n)).unwrap_or(i);
+        si.fields.get(k).map_or(NO_TY, |fd| fd.ty)
+    }
+
     // Recover the declaration only on a diagnostic. Reassignment may change
     // the borrow, but never the statement which introduced the local.
     pub(super) fn view_site(&self, arena: &Arena, sc: &SCtx, v: VarId) -> Option<Span> {

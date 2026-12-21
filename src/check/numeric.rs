@@ -88,6 +88,46 @@ impl Checker<'_> {
         Some(ty)
     }
 
+    fn bounded_index(&self, ctx: &FnCtx, id: ExprId) -> bool {
+        matches!(self.expr_res.get(&id), Some(ExprRes::Local(name))
+            if ctx.local(name).is_some_and(|v| v.2 == BindingKind::Loop { fits_int: true }))
+    }
+
+    fn nonnegative_int(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY { return false; }
+        if matches!(self.types.get(ty), Ty::Int { bits: 8 | 16 | 32, signed: false }) { return true; }
+        self.known_number(arena, id).is_some_and(|n| n <= i64::MAX as u64) || self.bounded_index(ctx, id)
+    }
+
+    pub(super) fn bind_range(&mut self, arena: &Arena, ctx: &mut FnCtx, var: &str, lo: ExprId, hi: ExprId) {
+        for e in [lo, hi] { self.check_bound(arena, ctx, e, "range bound"); }
+        // Exclusive range invariants can observe both endpoints, even lo on an empty range.
+        let fits_int = ctx.report && self.nonnegative_int(arena, ctx, lo) && self.nonnegative_int(arena, ctx, hi);
+        ctx.push_scope();
+        ctx.bind(var, self.types.u64_, BindingKind::Loop { fits_int });
+    }
+
+    // Both operands are in [0, INT64_MAX], so the difference fits int.
+    pub(super) fn fits_index(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        match *arena.get_expr(id).0 {
+            Expr::Binary { op: BinOp::Sub, lhs, rhs } =>
+                self.bounded_index(ctx, lhs) && self.nonnegative_int(arena, ctx, rhs)
+                || self.bounded_index(ctx, rhs) && self.nonnegative_int(arena, ctx, lhs),
+            _ => self.bounded_index(ctx, id),
+        }
+    }
+
+    fn known_number(&self, arena: &Arena, id: ExprId) -> Option<u64> {
+        let n = match (arena.get_expr(id).0, self.expr_res.get(&id)) {
+            (Expr::Char(c), _) => u64::from(*c),
+            (Expr::Int(n), _) | (_, Some(ExprRes::Const(n) | ExprRes::TypeSize(n) | ExprRes::TypeAlign(n))) => *n,
+            _ => return None,
+        };
+        let Ty::Int { bits, signed } = *self.types.get(self.expr_ty[id.0 as usize]) else { return None };
+        (n <= u64::MAX >> (64 - bits + u8::from(signed))).then_some(n)
+    }
+
     // Prove a bound only at the value's destination. Subexpressions keep their width.
     pub(super) fn fits_result(&self, arena: &Arena, id: ExprId, from: TyId, to: TyId) -> bool {
         let Expr::Binary { op, lhs, rhs } = *arena.get_expr(id).0 else { return false };
@@ -97,15 +137,7 @@ impl Checker<'_> {
         let ty = |e: ExprId| self.expr_ty[e.0 as usize];
         if !self.types.is_int(ty(lhs)) || !self.types.is_int(ty(rhs)) { return false; }
         let bound = u64::MAX >> (64 - positive.min(width - u8::from(sign)));
-        let number = |e: ExprId| {
-            let n = match (arena.get_expr(e).0, self.expr_res.get(&e)) {
-                (Expr::Char(c), _) => u64::from(*c),
-                (Expr::Int(n), _) | (_, Some(ExprRes::Const(n) | ExprRes::TypeSize(n) | ExprRes::TypeAlign(n))) => *n,
-                _ => return None,
-            };
-            let Ty::Int { bits, signed } = *self.types.get(ty(e)) else { return None };
-            (n <= u64::MAX >> (64 - bits + u8::from(signed))).then_some(n)
-        };
+        let number = |e| self.known_number(arena, e);
         match op {
             BinOp::And => [lhs, rhs].into_iter().any(|e| number(e).is_some_and(|n| n <= bound)),
             BinOp::Shr if !sign => number(rhs).is_some_and(|n| (n & 63) + u64::from(positive) >= u64::from(width)),

@@ -127,7 +127,8 @@ _scan_punct(s str, st uint) uint:
   return 3
  if (a == '=' && b == '=') || (a == '!' && b == '=') || (a == '<' && b == '=') || (a == '>' && b == '='): return 2
  if (a == '&' && b == '&') || (a == '|' && b == '|') || (a == '<' && b == '<') || (a == '>' && b == '>'): return 2
- if (a == '.' && b == '.') || (a == '?' && b == '.') || (a == '?' && b == '[') || (a == '?' && b == '?'): return 2
+ if a == '.' && b == '.': return 2
+ if a == '?' && (b == '[' || b == '?' || (b == '.' && c != '.')): return 2
  if (a == '+' && b == '+') || (a == '-' && b == '-') || (a == ':' && b == '=') || (a == '-' && b == '>'): return 2
  if (a == '=' && b == '>') || (b == '=' && (a in '+', '-', '*', '/', '%', '&', '|', '^')):
   return 2
@@ -164,6 +165,7 @@ _need_space(mode uint, ptc uint, ps str, had_ws bool, ctc uint, cs str) bool:
  if ptc == _TC_NONE: return false
  lb = ps[ps.len - 1]
  fb = cs[0]
+ if ps == "?" && cs in "..", "..=": return had_ws
  if !(ps == ">>" && (cs == ">" || cs == ">>") && !had_ws) && _would_fuse(lb, fb): return true
  // Never glue `r`/`f` to `"..."`.
  if ptc == _TC_WORD && (ps == "r" || ps == "f") && fb == '"': return true
@@ -320,10 +322,11 @@ _push_indent(sb *Buf, depth uint, unit uint):
  if n > 0: sb.push(pad[..n])
 
 /// Formats `src` using `FM_CANON` (0), `FM_PRETTY` (1), or `FM_DENSE` (2).
-/// Returns an owned `Buf`.
-format_src(src str, mode uint) Buf uses alloc:
+/// Stops after a complete line reaches `stop` bytes. Zero formats the whole source.
+format_src(src str, mode uint, stop uint=0) Buf uses alloc:
  unit = if mode == FM_PRETTY: 4 else: 1
  cap = if mode == FM_PRETTY: src.len + (src.len >> 2) + 32 else: src.len + 16
+ if stop>0: cap min=stop
  sb = str.buf_with_cap(cap)
  use istack = vec.with_cap<uint>(16)
  istack.push(0)
@@ -331,6 +334,7 @@ format_src(src str, mode uint) Buf uses alloc:
  prev_blank = true
  i = 0
  while i < src.len:
+  if stop>0 && sb.len>=stop: return sb
   if depth == 0 && visual.len != 0: visual.clear()
   ls = i
   cut, unfinished = _scan_line_comment(src[ls..], true)

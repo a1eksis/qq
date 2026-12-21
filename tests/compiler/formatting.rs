@@ -2,18 +2,11 @@ use crate::common::{TempDir, compile_mods_opts, run_all_backends};
 use qq::check::CheckOpts;
 use qq::cli::load_and_check_opts_std;
 use qq::mir;
-use std::path::{Path, PathBuf};
+use qq::span::Level;
+use std::path::Path;
 
-fn compile_real_std(main: &Path, opts: CheckOpts) -> Result<(qq::check::Checked, mir::MirProgram, String), String> {
-    let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("std");
-    match load_and_check_opts_std(&[main.to_path_buf()], opts, Some(&std_dir)) {
-        Ok((sm, checked, diags)) => {
-            let mut prog = mir::lower(&checked, false);
-            mir::optimize(&mut prog);
-            Ok((checked, prog, diags.render_json(&sm)))
-        }
-        Err((sm, diags)) => Err(diags.render_json(&sm)),
-    }
+fn real_std() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std"))
 }
 
 #[test]
@@ -135,38 +128,31 @@ main() uint uses alloc:
  42
 ",
     );
-    let (_, prog, diags) =
-        compile_real_std(&main, CheckOpts { warn_leaks: true, ..Default::default() }).expect("compile push_fstr");
-    assert!(!diags.contains("E131"), "unexpected leak warning E131: {diags}");
+    let opts = CheckOpts { warn_leaks: true, ..Default::default() };
+    let (sm, checked, diags) = load_and_check_opts_std(&[main], opts, Some(real_std()))
+        .unwrap_or_else(|(sm, d)| panic!("{}", d.render_json(&sm)));
+    assert!(!diags.items.iter().any(|d| d.code == "E131"), "unexpected leak warning: {}", diags.render_json(&sm));
+    let mut prog = mir::lower(&checked, false);
+    mir::optimize(&mut prog);
 
-    // Verify MIR for `scalar_only` has ZERO temp Buf allocation (`buf_with_cap`, `push_buf`, `close`) and ZERO branches!
-    let sc_fn = prog.fns.iter().find(|f| f.name == "main_scalar_only").expect("scalar_only in MIR");
-    assert_eq!(sc_fn.blocks.len(), 1, "scalar_only must have zero branches in MIR");
-    for bb in &sc_fn.blocks {
-        for inst in &bb.insts {
-            if let mir::Inst::Call { func, .. } = *inst {
-                let cname = &prog.fns[func.0 as usize].name;
-                assert!(
-                    !cname.contains("buf_with_cap") && !cname.contains("push_buf") && !cname.contains("close"),
-                    "scalar_only unexpectedly called '{cname}'"
-                );
-            }
-        }
+    let function = |name: &str| {
+        prog.fns.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("missing {name} in MIR"))
+    };
+    let calls = |name: &str| {
+        function(name).blocks.iter().flat_map(|bb| &bb.insts).filter_map(|inst| {
+            let mir::Inst::Call { func, .. } = inst else { return None };
+            Some(prog.fns[func.0 as usize].name.as_str())
+        })
+    };
+    // Scalars append directly. A possible alias still needs only one copy of the formatter.
+    assert_eq!(function("main_scalar_only").blocks.len(), 1);
+    for name in calls("main_scalar_only") {
+        assert!(
+            !name.contains("buf_with_cap") && !name.contains("push_buf") && !name.contains("close"),
+            "scalar_only unexpectedly called '{name}'"
+        );
     }
-
-    // Verify MIR for `append_kv` has ONE push loop (not duplicated across fast/slow paths)
-    let kv_fn = prog.fns.iter().find(|f| f.name == "main_append_kv").expect("append_kv in MIR");
-    let mut push_u64_calls = 0usize;
-    for bb in &kv_fn.blocks {
-        for inst in &bb.insts {
-            if let mir::Inst::Call { func, .. } = *inst
-                && prog.fns[func.0 as usize].name.ends_with("_push_u64")
-            {
-                push_u64_calls += 1;
-            }
-        }
-    }
-    assert_eq!(push_u64_calls, 1, "append_kv must emit ONE push loop");
+    assert_eq!(calls("main_append_kv").filter(|n| n.ends_with("_push_u64")).count(), 1);
 
     run_all_backends("push_fstr", &prog, 42, None);
 }
@@ -292,11 +278,14 @@ fn push_fstr_safety_diagnostics() {
         ("e105_no_alloc.qq", "import std/str\nf(b *str.Buf):\n b.push(f\"x={1}\")\n", "E105"),
         ("e121_wrong_name.qq", "import std/str\nf(b *str.Buf) uses alloc:\n b.push(wrong=f\"x={1}\")\n", "E121"),
     ];
-    for (fname, src, want) in cases {
-        let p = dir.write(fname, src);
-        let err = compile_real_std(&p, CheckOpts::default())
-            .err()
-            .unwrap_or_else(|| panic!("{fname}: expected error {want}, but compiled cleanly"));
-        assert!(err.contains(want), "{fname}: expected {want}, got {err}");
+    // Load the SDK once. Each root must report its own error, including the three E130 cases.
+    let files = cases.map(|(name, src, _)| dir.write(name, src));
+    let (sm, diags) = load_and_check_opts_std(&files, CheckOpts::default(), Some(real_std()))
+        .err().expect("expected formatting errors");
+    for ((name, _, want), file) in cases.into_iter().zip(files) {
+        let found = diags.items.iter().any(|d| {
+            d.level == Level::Error && d.code == want && sm.get(d.span.file).path.as_ref() == Some(&file)
+        });
+        assert!(found, "{name}: expected {want}, got {}", diags.render_json(&sm));
     }
 }

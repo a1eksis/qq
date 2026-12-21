@@ -1,5 +1,32 @@
 import ast.*; import safety_state.*; import tys.*
 
+named_array(sm *Sema,id uint) bool:
+ e=&sm.einfo[id]
+ e.rk==RK_LOCAL && e.ty!=NO && sm.tys[e.ty].kind==K_ARRAY
+
+named_array_arg(sm *Sema,call,ai,arg uint) bool:
+ if !named_array(sm,arg): return false
+ pt=safety_alias.param_type(sm,sm.ctx.exprs[call].a,safety_util.arg_to_param(sm,call,ai))
+ safety.array_view(sm,sm.einfo[arg].ty,pt)
+
+// A literal records the destination field of each initializer in source order.
+literal_type(sm *Sema,id,i uint) uint:
+ e=&sm.einfo[id]
+ if e.ty==NO || sm.tys[e.ty].kind!=K_STRUCT: return NO
+ s=&sm.structs[sm.tys[e.ty].a]
+ slot=if e.ord_s==0: i else: sm.tids[e.ord_s+i]
+ if slot<s.f_n: sm.sfields[s.f_s+slot].ty else: NO
+
+// A named array supplied to a field follows the same rule as a call argument.
+push_elem(sc *SCtx,grp,e uint,outer bool,st *State,to_mut bool,dst uint=NO) uses alloc:
+ sm=sc.sm; src=sm.einfo[e].ty
+ named=dst!=NO && named_array(sm,e)
+ view=named && safety.array_view(sm,src,dst)
+ transfer=named && !view && sc.sum.is_owning_expr(sm,e)
+ mutable=outer || transfer || safety_util.contains_mut_ptr0(sm,if named: dst else: src)
+ safety_alias.push_arg_borrows(sc,grp,e,mutable,st,to_mut,transfer)
+ if view: safety_alias.push_keys(sc,grp,e,mutable,st,to_mut)
+
 // Views of inline array results borrow the caller's frame, even through a field.
 array_call_storage(sm *Sema, id uint) bool uses alloc:
  ty=sm.einfo[id].ty
@@ -188,7 +215,7 @@ _copied_param_row(sc *SCtx, id, ptr uint, st *State) uint:
  root = NO
  for e in st.borrows:
   if e.src != ei.r1: continue
-  if root != NO || !safety_field.param_vec(e.field): return NO
+  if root != NO || !safety_rows.param_vec(e.field): return NO
   root = e.own
  if root >= st.flags.len || (st.flags[root] & (FL_ALIAS | FL_PAL | FL_EDGED)) != 0: return NO
  root

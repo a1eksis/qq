@@ -3,15 +3,12 @@ use super::{collect::Checker, fx::*, safety_state::*, safety_sum::*, safety_util
 mod projection;
 
 pub(super) type PlaceKey = (String, String, String);
-pub(super) type PlaceBorrow = (String, String, String, bool);
+pub(super) type PlaceBorrow = (String, String, String, super::safety_alias::Access);
 
 impl Checker<'_> {
     pub(super) fn expr_owners(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> OwnerPair {
         let mut out = (FxSet::default(), FxSet::default());
-        let et = self.expr_ty[id.0 as usize];
-        if et != NO_TY && is_escape_ty(&self.types, et, &mut Vec::new()) {
-            self.collect_owners(arena, id, sum, sc, st, &mut out);
-        }
+        if self.is_escape_expr_ty(id) { self.collect_owners(arena, id, sum, sc, st, &mut out); }
         out
     }
 
@@ -130,7 +127,13 @@ impl Checker<'_> {
                 self.collect_owners(arena, *rhs, sum, sc, st, out);
             }
             Expr::ArrayLit(es) => for &e in es { self.collect_owners(arena, e, sum, sc, st, out); },
-            Expr::StructLit { fields, .. } => for f in fields { self.collect_owners(arena, f.value, sum, sc, st, out); },
+            Expr::StructLit { fields, .. } => for (i, f) in fields.iter().enumerate() {
+                self.collect_owners(arena, f.value, sum, sc, st, out);
+                let ft = self.array_field_type(arena, id, i, f);
+                if self.coercion_dest(f.value, ft) == Dest::Read {
+                    self.collect_place_owners(arena, f.value, sum, sc, st, &mut out.0);
+                }
+            },
             Expr::IfExpr { then_body, elifs, else_body, .. } => {
                 for b in [then_body.as_slice(), else_body.as_slice()] { self.collect_tail_owners(arena, b, sum, sc, st, out); }
                 for (_, _, b) in elifs { self.collect_tail_owners(arena, b, sum, sc, st, out); }
@@ -155,25 +158,34 @@ impl Checker<'_> {
             Expr::Call { callee, args, .. } => match self.expr_res.get(&id) {
                 Some(ExprRes::Builtin(Builtin::Rt(R::Alloc | R::Realloc) | Builtin::Arg | Builtin::Getenv | Builtin::ReadDir | Builtin::RealPath)) => {}
                 Some(ExprRes::Builtin(Builtin::Load | Builtin::Cast(_))) => if let Some(a) = args.first() { self.collect_owners(arena, a.value, sum, sc, st, out); },
-                Some(ExprRes::EnumConstruct(..)) => for a in args {
+                res @ Some(ExprRes::EnumConstruct(..)) => for (i, a) in args.iter().enumerate() {
                     self.collect_owners(arena, a.value, sum, sc, st, out);
                     let ty = self.expr_ty[a.value.0 as usize];
-                    if ty != NO_TY && let Ty::Ptr { inner, .. } = *self.types.get(ty) && sum.is_owning_ty(&self.types, inner) {
+                    let pi = self.call_arg_order.get(&id).and_then(|o| o.get(i).copied()).unwrap_or(i);
+                    if self.named_array_arg(a.value, *callee, res, pi)
+                        || ty != NO_TY && matches!(*self.types.get(ty), Ty::Ptr { inner, .. } if sum.is_owning_ty(&self.types, inner)) {
                         self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.0);
                     }
                 },
                 Some(ExprRes::MethodCall { recv, func }) => self.collect_call_owners(arena, id, Some(*recv), *func, args, sum, sc, st, out),
                 Some(ExprRes::Fn(func)) => self.collect_call_owners(arena, id, None, *func, args, sum, sc, st, out),
-                Some(ExprRes::IfaceCall { recv, .. }) => {
-                    self.collect_place_owners(arena, *recv, sum, sc, st, &mut out.0);
-                    for a in args { self.collect_owners_any(arena, a.value, sum, sc, st, &mut out.0); }
-                }
                 Some(ExprRes::Builtin(_) | ExprRes::PushFStr { .. }) => {}
-                _ => {
-                    if self.is_ty(*callee, |t| matches!(t, Ty::Closure { .. })) && self.is_escape_expr_ty(id) {
+                res => {
+                    if let Some(f) = self.known_fn(*callee, args.len()) {
+                        return self.collect_call_owners(arena, id, None, f, args, sum, sc, st, out);
+                    }
+                    if let Some(ExprRes::IfaceCall { recv, .. }) = res {
+                        self.collect_place_owners(arena, *recv, sum, sc, st, &mut out.0);
+                    } else if self.is_ty(*callee, |t| matches!(t, Ty::Closure { .. })) && self.is_escape_expr_ty(id) {
                         self.collect_owners(arena, *callee, sum, sc, st, out);
                     }
-                    for a in args { self.collect_owners_any(arena, a.value, sum, sc, st, &mut out.0); }
+                    for (i, a) in args.iter().enumerate() {
+                        self.collect_owners_any(arena, a.value, sum, sc, st, &mut out.0);
+                        let pi = self.call_arg_order.get(&id).and_then(|o| o.get(i).copied()).unwrap_or(i);
+                        if self.named_array_arg(a.value, *callee, res, pi) {
+                            self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.0);
+                        }
+                    }
                 }
             },
             _ => {}
@@ -324,7 +336,7 @@ impl Checker<'_> {
     pub(super) fn push_keys(&self, arena: &Arena, id: ExprId, is_mut: bool, sc: &SCtx, st: &State, out: &mut Vec<PlaceBorrow>) {
         let mut ks = Vec::new();
         self.collect_place_keys(arena, id, sc, st, &mut ks);
-        for (rk, dn, p) in ks { out.push((rk, dn, p, is_mut)); }
+        for (rk, dn, p) in ks { out.push((rk, dn, p, is_mut.into())); }
     }
 
     pub(super) fn call_param_type(&self, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> Option<TyId> {
@@ -354,51 +366,6 @@ impl Checker<'_> {
             Some(ExprRes::Builtin(_) | ExprRes::PushFStr { .. }) => false,
             _ => self.call_param_type(callee, res, pi).is_some_and(|t| contains_mut_ptr(&self.types, t, &mut Vec::new())),
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_arg_borrows(&self, arena: &Arena, arg: ExprId, is_mut: bool, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut Vec<PlaceBorrow>) {
-        let is_boxed_iface = self.expr_iface_box.contains_key(&arg) || self.is_ty(arg, |t| matches!(t, Ty::Iface(_) | Ty::Closure { .. }));
-        let eff_mut = is_mut || is_boxed_iface;
-        let push_elem = |e: ExprId, out: &mut Vec<PlaceBorrow>| {
-            let em = eff_mut || { let et = self.expr_ty[e.0 as usize]; et != NO_TY && contains_mut_ptr(&self.types, et, &mut Vec::new()) };
-            self.push_arg_borrows(arena, e, em, sum, sc, st, out);
-        };
-        match arena.get_expr(arg).0 {
-            Expr::AddrOf(inner) => return self.push_address((arena, sum, st), sc, *inner, eff_mut, out),
-            Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Slice { .. } | Ty::Bytes)) =>
-                return self.push_arg_borrows(arena, *base, eff_mut, sum, sc, st, out),
-            Expr::Field { base, name } if name == "ptr" && matches!(self.expr_res.get(base), Some(ExprRes::SelfField(..) | ExprRes::Global(..))) => {
-                let bt = self.expr_ty[base.0 as usize];
-                if bt != NO_TY && (matches!(self.types.get(bt), Ty::Array { .. }) || self.vec_buf_elem(bt).is_some()) {
-                    self.push_keys(arena, *base, eff_mut, sc, st, out); return;
-                }
-            }
-            Expr::Cast { inner, .. } => { self.push_arg_borrows(arena, *inner, eff_mut, sum, sc, st, out); return; }
-            Expr::StructLit { fields, .. } => { for f in fields { push_elem(f.value, out); } return; }
-            Expr::ArrayLit(es) => { for &e in es { push_elem(e, out); } return; }
-            Expr::Call { args, .. } if matches!(self.expr_res.get(&arg), Some(ExprRes::EnumConstruct(..))) => { for a in args { push_elem(a.value, out); } return; }
-            _ => {}
-        }
-        let t = self.expr_ty[arg.0 as usize];
-        if t == NO_TY || !is_escape_ty(&self.types, t, &mut Vec::new()) { return; }
-        let mut_t = eff_mut || matches!(self.types.get(t), Ty::Iface(_) | Ty::Closure { .. });
-        if let Expr::Ident(n) = arena.get_expr(arg).0 && self.is_local_expr(arg) && let Some(vid) = sc.lookup(n) {
-            out.push((format!("#{vid}"), n.clone(), String::new(), mut_t));
-            if let Some(bs) = st.borrows.get(&vid) {
-                for &o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new(), mut_t)); }
-            }
-            if let Some(gs) = st.glob_alias.get(&vid) {
-                for &g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), mut_t)); }
-            }
-            return;
-        }
-        for o in self.expr_owners(arena, arg, sum, sc, st).0 {
-            out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new(), mut_t));
-        }
-        let mut gs = FxSet::default();
-        self.expr_globals(arena, arg, sc, st, &mut gs);
-        for g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), mut_t)); }
     }
 
     #[allow(clippy::too_many_arguments)]

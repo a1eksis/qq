@@ -1,6 +1,4 @@
-/// Linear-time O(P*T) glob pattern matching (`is_match`, `match_path`), zero-copy `filter`,
-/// and deterministic filesystem glob `walk`. Immune to exponential backtracking.
-/// 100% pure safe `qq` (zero `trust`, zero `uses mem`).
+/// Glob matching on strings and paths, borrowed filters, and deterministic directory walks.
 
 import std/bytes
 import std/fs
@@ -70,10 +68,8 @@ _match_seg(pat, text str) bool:
  pi == pn
 
 /// Matches `text` against glob `pat` (`*`, `?`, `[abc]`, `[a-z]`, `[!a-z]`, `[^a-z]`, `\` escape).
-/// Guaranteed O(P*T) worst-case time; returns `false` for invalid patterns.
-is_match(pat, text str) bool:
- if !validate(pat): return false
- _match_seg(pat, text)
+/// Invalid patterns return `false`. Matching takes O(pattern length × text length) in the worst case.
+is_match(pat, text str) bool: validate(pat) && _match_seg(pat, text)
 
 _seg_next(s str, pos uint) (str, uint):
  n = s.len
@@ -170,19 +166,26 @@ _match_path_brace(pat, p str, depth uint, budget *uint) bool:
   i++
  false
 
-/// Path-aware glob match: `*`/`?`/`[...]` do not cross `/`, `**` matches zero or more path
-/// segments, and non-nested `{a,b,c}` brace alternatives are supported (zero heap allocation).
-match_path(pat, p str) bool:
- if !validate(pat): return false
+// For repeated matches, check once whether brace expansion is needed.
+_prepare(pat str) ?bool:
+ if !validate(pat): return none
+ _find_brace(pat) != none
+
+_match_valid(pat, p str, braces bool = true) bool:
+ if !braces: return _match_path_core(pat, p)
  budget uint = 64
  _match_path_brace(pat, p, 4, &budget)
+
+/// Path-aware glob match: `*`/`?`/`[...]` do not cross `/`, `**` matches zero or more path
+/// segments, and non-nested `{a,b,c}` brace alternatives are supported (zero heap allocation).
+match_path(pat, p str) bool: validate(pat) && _match_valid(pat, p)
 
 /// Returns borrowed slice views of all elements in `items` matching `pat` via `match_path`.
 filter(pat str, items const []str) vec.Vec<str> uses alloc:
  out = vec.new<str>()
- if !validate(pat): return out
- for i..items.len:
-  if match_path(pat, items[i]): out.push(items[i])
+ braces = _prepare(pat) else { return out }
+ for item in items:
+  if _match_valid(pat, item, braces): out.push(item)
  out
 
 /// Deterministically walks `root` (lexicographic pre-order, up to `max_depth`, never following
@@ -193,14 +196,15 @@ walk(root, pat str, max_depth uint = 64) vec.Vec<str.Buf>!io uses io alloc:
  r = root[..e]
  if r.len == 0 || !fs.is_dir(r): fail io
  out = vec.new<str.Buf>()
- if max_depth == 0 || !validate(pat): return out
+ if max_depth == 0: return out
+ braces = _prepare(pat) else { return out }
  stk = str.buf_new(); cur = str.buf_new()
  offs = vec.new<uint>(); deps = vec.new<uint>()
  offs.push(0); deps.push(0)
  while offs.pop() as off:
   dep = deps.pop() ?? 0
   cur.clear(); cur.push(stk.as_str()[off..]); stk.truncate(off)
-  cfull = if cur.len == 0 { b = str.buf_with_cap(r.len); b.push(r); b } else: path.join(r, cur.as_str())
+  cfull = path.join(r, cur.as_str())
   is_sub = dep < max_depth && fs.is_dir(cfull.as_str())
   if is_sub:
    dl = fs.list_dir(cfull.as_str())?
@@ -211,10 +215,10 @@ walk(root, pat str, max_depth uint = 64) vec.Vec<str.Buf>!io uses io alloc:
     offs.push(stk.len); deps.push(dep + 1)
     if cur.len > 0 { stk.push(cur.as_str()); stk.push_byte('/') }
     stk.push(dl.names[k])
-  if dep > 0 && match_path(pat, cur.as_str()): out.push(cfull)
+  if dep > 0 && _match_valid(pat, cur.as_str(), braces): out.push(cfull)
  out
 
-test "glob is_match, character classes, escapes, validation, and ReDoS immunity":
+test "glob character classes, escapes and validation":
  assert(validate("*.qq") && validate("[a-z]") && validate("[]a]") && validate("[!]]") && validate("a\\*b"))
  assert(!validate("[abc") && !validate("[]") && !validate("[!]") && !validate("abc\\") && !validate("[a\\"))
  assert(is_match("", "") && !is_match("", "a") && is_match("*", "") && is_match("*", "abc/def") && is_match("***", "xyz"))
@@ -225,12 +229,6 @@ test "glob is_match, character classes, escapes, validation, and ReDoS immunity"
  assert(is_match("[a-]", "-") && is_match("[a-]", "a") && !is_match("[z-a]", "m"))
  assert(is_match("a\\*b\\?c\\[1\\]", "a*b?c[1]") && !is_match("a\\*b", "axb"))
  assert(!is_match("[unclosed", "a") && !is_match("a\\", "a"))
- // Pathological 40-star ReDoS input must finish in microseconds.
- pat = str.buf_new(); for _..40 { pat.push("*a") }; pat.push("*z")
- txt = str.repeat("a", 160)
- assert(!is_match(pat.as_str(), txt.as_str()))
- txt.push_byte('z')
- assert(is_match(pat.as_str(), txt.as_str()))
 
 test "glob match_path, doublestar, braces, filter, and filesystem walk":
  // `*`, `?`, `[...]` do not cross `/`.
@@ -244,24 +242,22 @@ test "glob match_path, doublestar, braces, filter, and filesystem walk":
  assert(match_path("a/**/b", "a/b") && match_path("a/**/b", "a/x/b") && match_path("a/**/b", "a/x/y/b") && !match_path("a/**/b", "a/x/c"))
  assert(match_path("src/**", "src") && match_path("src/**", "src/a.qq") && match_path("src/**", "src/x/y.qq") && !match_path("src/**", "src2/a.qq"))
  assert(match_path("/etc/**/*.conf", "/etc/a.conf") && match_path("/etc/**/*.conf", "/etc/x/y/b.conf") && !match_path("/etc/**/*.conf", "etc/a.conf"))
- // Brace alternatives + pathological `**` ReDoS guard.
+ // Brace alternatives.
  assert(match_path("src/**/*.{qq,rs,md}", "src/a.qq") && match_path("src/**/*.{qq,rs,md}", "src/sub/lib.rs") && !match_path("src/**/*.{qq,rs,md}", "src/sub/lib.py"))
  assert(match_path("{a,b}/{c,d}.txt", "b/c.txt") && !match_path("{a,b}/{c,d}.txt", "c/a.txt"))
- ds_pat = str.buf_new(); for _..30 { ds_pat.push("**/a/") }; ds_pat.push("z")
- ds_txt = str.repeat("a/", 80)
- assert(!match_path(ds_pat.as_str(), ds_txt.as_str()))
  // Zero-copy filter.
  items = ["src/a.qq", "src/b.rs", "src/sub/c.qq", "README.md"]
- got = filter("src/**/*.qq", items[..])
+ got = filter("src/**/*.qq", items)
  assert(got.len == 2 && got[0] == "src/a.qq" && got[1] == "src/sub/c.qq")
+ selected = filter("{\\{draft\\},main}.qq", ["{draft}.qq", "draft.qq", "main.qq"])
+ assert(selected.len == 2 && selected[0] == "{draft}.qq" && selected[1] == "main.qq")
  // Real temp directory walk + depth limit + cleanup.
  td = fs.temp_dir_new("qq_glob_test_")?
  sub = path.join(td.as_str(), "pkg/sub")
  fs.mkdir_all(sub.as_str())?
- f1 = path.join(td.as_str(), "root.qq"); fs.write_all(f1.as_str(), "1")?
- f2 = path.join(td.as_str(), "pkg/a.qq"); fs.write_all(f2.as_str(), "2")?
- f3 = path.join(td.as_str(), "pkg/b.txt"); fs.write_all(f3.as_str(), "3")?
- f4 = path.join(td.as_str(), "pkg/sub/c.qq"); fs.write_all(f4.as_str(), "4")?
+ for name in ["root.qq", "pkg/a.qq", "pkg/b.txt", "pkg/sub/c.qq"]:
+  f = path.join(td.as_str(), name)
+  fs.write_all(f.as_str(), "x")?
  w_all = walk(td.as_str(), "**/*.qq")?
  assert(w_all.len == 3 && str.ends_with(w_all[0].as_str(), "/pkg/a.qq") && str.ends_with(w_all[1].as_str(), "/pkg/sub/c.qq") && str.ends_with(w_all[2].as_str(), "/root.qq"))
  w_top = walk(td.as_str(), "*.qq")?

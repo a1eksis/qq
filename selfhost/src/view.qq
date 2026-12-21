@@ -1,0 +1,392 @@
+/// Render a qq file and map its displayed tokens back to the source.
+import ast.*
+import view_block
+
+import view_expr.*
+
+_generics(use v *View,start,n uint,receiver bool=false) uses alloc:
+ if n==0: return
+ v.put(if lang==JS: "<" else: "[")
+ for i..n {if i>0: v.put(", ");v.put(tree.strs[start+i])}
+ v.put(if lang==JS: ">" elif lang==GO&&!receiver: " any]" else: "]")
+
+_fn(use v *View,f FnDecl):
+ with tree
+ if lang==GO {go_fallible=f.fallible;go_ret=f.ret}
+ if f.es_n>0 {raw=true;return}
+ receiver=f.recv
+ optional_result=f.ret!=NO&&tys[f.ret].kind==TE_OPT
+ v.put(v.style("def ","function ","func "))
+ if receiver.len>0&&lang==GO {v.put("(self *");v.put(receiver);_generics(v,f.rtp_s,f.rtp_n,true);v.put(") ")}
+ v.put(f.name);_generics(v,f.tp_s,f.tp_n);v.put("(");v.hint(view_layout.ARGS)
+ if receiver.len>0&&lang!=GO:
+  if lang==PY&&depth>0: v.put("self")
+  else {v.put(if lang==PY: "self: " else: "this: ");v.put(receiver);_generics(v,f.rtp_s,f.rtp_n)}
+  if f.par_n>0: v.comma()
+ for i..f.par_n:
+  p=params[f.par_s+i]
+  if p.use_fields {raw=true;return}
+  if i>0: v.comma()
+  names.push(Binding{name=p.name ty=p.ty})
+  v.typed(p.name,p.ty)
+  if p.def_e!=NO&&lang!=GO {v.put(" = ");v.expr(p.def_e)}
+ v.hint(view_layout.END);v.put(")")
+ result=!sigs.is_void_te(tree,f.ret)
+ if lang==GO&&(result||go_fallible) {v.put(" ");view_go.result_type(v,f.ret,go_fallible)}
+ elif result {v.put(if lang==PY: " -> " else: ": ");v.ty(f.ret)}
+ v.begin()
+ if f.fallible||f.eff_n>0:
+  v.line(seen);v.put(if lang==PY: "# " else: "// ")
+  if f.fallible:
+   v.put(v.style("raises","throws","errors"))
+   for i..f.ea_n {v.put(if i==0: " " else: " | ");v.put(strs[f.ea_s+i])}
+  if f.eff_n>0:
+   if f.fallible: v.put(" · ")
+   v.put("uses ")
+   for i..f.eff_n {if i>0: v.put(", ");v.put(strs[f.eff_s+i])}
+ if lang==GO:
+  for i..f.par_n:
+   p=params[f.par_s+i]
+   if p.def_e!=NO {v.line(seen);v.put("// default ");v.put(p.name);v.put(" = ");v.expr(p.def_e)}
+ for i..f.req_n+f.ens_n:
+  pre=i<f.req_n
+  cond=ids[if pre: f.req_s+i else: f.ens_s+i-f.req_n]
+  v.before(exprs[cond].line);v.line(seen)
+  v.put(if lang==PY: "# " else: "// ")
+  v.put(if pre: "requires " else: "ensures ");v.expr(cond)
+ empty_error=lang==GO&&go_fallible&&!result
+ last=if empty_error&&f.body_n>0: stmts[ids[f.body_s+f.body_n-1]] else: Stmt{}
+ forward=last.kind==SK_EXPR&&view_go.forward(v,last.a)
+ view_block.render(v,f.body_s,f.body_n,result||forward)
+ if empty_error&&!forward&&!(last.kind in SK_RETURN,SK_FAIL) {v.line(seen);v.put("return nil")}
+ v.end_block()
+
+_test(use v *View,d Decl):
+ tests++
+ if lang==JS:
+  v.put("test(");doc.push_str_lit(d.name,&out);v.put(", () =>");v.begin()
+ else:
+  v.put(if lang==PY: "def test_" else: "func Test");out.push_u64(tests)
+  v.put(if lang==PY: "()" else: "(t *testing.T)");v.begin()
+  if lang==PY:
+   v.line(seen);v.put("\"\"");doc.push_str_lit(d.name,&out);v.put("\"\"")
+  else {v.line(seen);v.put("// ");sigs.push_json_esc(&out,d.name)}
+ view_block.render(v,d.a,d.b);v.end_block()
+ if lang==JS: v.put(")")
+
+_py_keyword_path(path str) bool:
+ start=0
+ for i,c in path if c=='/':
+  if py_reserved(path[start..i]): return true
+  start=i+1
+ py_reserved(path[start..])
+
+// Python forbids keywords in import paths and selectors. Use the bound namespace.
+_py_indirect(use v *View,m Import) bool:
+ with tree
+ name=import_alias(m);indirect=_py_keyword_path(m.path)
+ for i..m.item_n: if py_reserved(imp_items[m.item_s+i].name): indirect=true
+ if !indirect: return false
+ v.qualify(name)
+ for i..m.item_n:
+  if i>0: v.line(m.line)
+  item=imp_items[m.item_s+i].name
+  v.put(item);v.put(" = ")
+  if py_reserved(item):
+   v.put("getattr(");v.py_name(name);v.put(", ");doc.push_str_lit(item,&out);v.put(")")
+  else {v.py_name(name);v.put(".");out.push(item)}
+ true
+
+_py_import(use v *View,m Import):
+ // Bind the final module name, as qq does. Python would bind std for import std.bytes.
+ leaf=str.path_stem(m.path)
+ if m.kind==IK_NONE&&_py_keyword_path(m.path):
+  if m.alias.len>0: v.put(m.alias)
+  else: v.py_name(leaf)
+  v.put(" = import_module(")
+  path=str.replace_all(m.path,"/",".");doc.push_str_lit(path.as_str(),&out)
+  v.put(")");return
+ if m.kind==IK_NONE:
+  if cut=str.last_index_of_byte(m.path,'/'):
+   v.put("from ")
+   for c in m.path[..cut]: out.push_byte(if c=='/': '.' else: c)
+   v.put(" import ");out.push(m.path[cut+1..])
+  else {v.put("import ");out.push(m.path)}
+  if m.alias.len>0 {v.put(" as ");v.put(m.alias)}
+ else:
+  v.put("from ")
+  for c in m.path: out.push_byte(if c=='/': '.' else: c)
+  v.put(" import ")
+
+_import(use v *View,m Import,slot uint=NO,grouped bool=false):
+ with tree
+ v.before(m.line);v.line(m.line)
+ for i..modules.len:
+  if modules[i].slot==slot {modules[i].pos=out.len;modules[i].row=lines.len-1;break}
+ if lang==PY&&m.kind==IK_LIST&&_py_indirect(v,m): return
+ if lang==PY: _py_import(v,m)
+ elif lang==JS:
+  v.put("import ")
+  if m.kind==IK_LIST: v.put("{ ")
+  else {v.put("* as ");v.put(import_alias(m))}
+ else:
+  if !grouped: v.put("import ")
+  if m.alias.len>0 {v.put(m.alias);v.put(" ")}
+  if m.kind==IK_ALL: v.put(". ")
+  doc.push_str_lit(m.path,&out)
+  if m.kind==IK_LIST: v.put("  // imports ")
+ if m.kind==IK_ALL&&lang==PY: v.put("*")
+ for i..m.item_n {if i>0: v.put(", ");v.put(imp_items[m.item_s+i].name)}
+ if lang==JS:
+  if m.kind==IK_LIST: v.put(" }")
+  v.put(" from ");doc.push_str_lit(m.path,&out)
+
+// Preserve source order and keep imports separated by comments or declarations apart.
+_imports(use v *View,start,limit uint) uint:
+ with tree
+ stop=start+1
+ if lang==GO:
+  while stop<imports.len&&imports[stop].line<=limit&&imports[stop].line<=imports[stop-1].line+1: stop++
+ if stop==start+1 {_import(v,imports[start],start);return stop}
+ at=imports[start].line
+ v.before(at);v.line(at);v.put("import (");depth++
+ for i in start..stop:
+  m=imports[i]
+  if i>start&&str.starts_with(m.path,"std/")!=str.starts_with(imports[i-1].path,"std/"):
+   v.before(m.line);v.line(m.line,true)
+  _import(v,m,i,true)
+ v.end_block(")")
+ stop
+
+_record(use v *View,d Decl) uses alloc:
+ with tree
+ if lang==PY {v.put("@dataclass");v.line(d.line);v.put("class ")} else: v.put("type ")
+ v.put(d.name);_generics(v,d.a,d.b)
+ v.put(v.style(""," ="," struct"))
+ v.begin()
+ if d.flag: v.put(if lang==PY: "  # packed" else: " // packed")
+ width=0
+ if lang==GO: for i..d.d: width max=fields[d.c+i].name.len
+ for i..d.d:
+  f=fields[d.c+i]
+  v.before(f.line);v.line(f.line)
+  v.typed(f.name,f.ty,width)
+ if d.d==0&&lang==PY {v.line(d.line);v.put("pass")}
+ v.end_block()
+
+_enum(use v *View,d Decl):
+ with tree
+ if lang==GO&&view_go.unit_enum(tree,d) {view_go.enum_decl(v,d);return}
+ v.put(v.style("class ","enum ","type "));v.put(d.name);_generics(v,d.a,d.b)
+ v.put(v.style("(Enum)",""," enum"));v.begin()
+ for i..d.d:
+  variant=variants[d.c+i];v.before(variant.line);v.line(variant.line);v.put(variant.name)
+  if variant.f_n>0:
+   v.put("(")
+   for j..variant.f_n:
+    f=fields[variant.f_s+j]
+    if j>0: v.put(", ")
+    if f.name.len>0&&f.name[0]=='_': v.ty(f.ty) else: v.typed(f.name,f.ty)
+   v.put(")")
+  elif lang==PY: v.put(" = auto()")
+  if lang==JS&&i+1<d.d: v.put(",")
+ v.end_block()
+
+// A selected import also binds its namespace. Track actual uses while rendering.
+_modules(use v *View):
+ if lang==GO: return
+ bound=map.str_new()
+ for i..tree.imports.len:
+  m=tree.imports[i]
+  if m.kind!=IK_LIST&&!(lang==PY&&m.kind==IK_ALL): continue
+  if bound.len==0:
+   for x in tree.imports if x.kind==IK_NONE||(lang==JS&&x.kind==IK_ALL): bound.set(import_alias(x),1)
+  name=import_alias(m)
+  if bound.has(name): continue
+  shadowed=false
+  for d in tree.decls if (d.kind in DK_CONST,DK_GLOBAL)&&d.name==name {shadowed=true;break}
+  modules.push(Namespace{=name slot=i =shadowed});bound.set(name,1)
+
+// Merge only the extra import rows, preserving the original token offsets.
+_insert_modules(use v *View,data *Buf,rows *Vec<uint>):
+ pos=0;row=0;j=0;delta=0
+ for i..modules.len:
+  m=modules[i];if m.first_use==0: continue
+  imp=tree.imports[m.slot]
+  extra=View{=tree =lang =py_suffix seen=imp.line}
+  _import(&extra,Import{path=imp.path line=imp.line})
+  data.push(out.as_str()[pos..m.pos]);data.push(extra.out.as_str());data.push_byte('\n')
+  rows.extend_slice(lines[row..m.row]);rows.push(imp.line)
+  while j<sites.len&&sites[j].view<m.pos {sites[j].view+=delta;j++}
+  delta+=extra.out.len+1;pos=m.pos;row=m.row
+ if delta>0:
+  data.push(out.as_str()[pos..]);rows.extend_slice(lines[row..])
+  while j<sites.len {sites[j].view+=delta;j++}
+
+_render(use v *View):
+ with tree
+ _modules(v)
+ imp=0;mark=0;n=0;skip=0;old=0;owner=""
+ for i..decls.len:
+  if i<skip: continue
+  d=decls[i]
+  if lang==PY:
+   // Only nest consecutive methods of the immediately preceding record.
+   if imp<imports.len&&imports[imp].line<=d.line||d.kind!=DK_FN||fndecls[d.a].recv!=owner: owner=""
+   depth=if owner.len>0: 1 else: 0
+   if d.kind==DK_STRUCT: owner=d.name
+  while imp<imports.len&&imports[imp].line<=d.line: imp=_imports(v,imp,d.line)
+  prev=if i>0: decls[i-1].kind else: 0
+  if (d.kind in DK_STRUCT,DK_ENUM,DK_FN,DK_TEST)||(prev in DK_STRUCT,DK_ENUM,DK_FN,DK_TEST): v.gap(if lang==PY&&depth==0: 2 else: 1)
+  elif i==0&&imp>0: v.gap(1)
+  v.before(d.line)
+  view_layout.flush(v)
+  if i==0||decls[i-1].line!=d.line {mark=out.len;n=lines.len;old=sites.len}
+  names.clear();receiver="";go_fallible=false;optional_result=false
+  v.line(d.line)
+  if d.is_pkg {v.put(if lang==PY: "# package-private" else: "// package-private");v.line(d.line)}
+  if d.kind==DK_STRUCT: _record(v,d)
+  elif d.kind==DK_ENUM: _enum(v,d)
+  elif d.kind==DK_ERRALIAS:
+   if lang!=PY: v.put("type ")
+   v.put(d.name);v.put(if lang==GO: " = error  // " else: " = ")
+   if lang==PY: v.hint(view_layout.CONDITION)
+   for j..d.b:
+    if j>0 {if lang==PY: v.hint(view_layout.LOGIC);v.put(" | ")}
+    v.put(strs[d.a+j])
+   for j..d.d {v.put(" - ");v.put(strs[d.c+j])}
+   if lang==PY: v.hint(view_layout.END)
+  elif d.kind==DK_FN: _fn(v,fndecls[d.a])
+  elif d.kind==DK_TEST: _test(v,d)
+  elif d.kind in DK_CONST,DK_GLOBAL:
+   if lang!=PY: v.put(if d.kind==DK_CONST: "const " elif lang==JS: "let " else: "var ")
+   if d.ty!=NO&&!(lang==GO&&tys[d.ty].kind==TE_ARRAY&&tys[d.ty].s=="_"): v.typed(d.name,d.ty)
+   else: v.put(d.name)
+   if d.val!=NO {v.put(" = ");v.expr(d.val)} else: raw=true
+  else: raw=true
+  if raw:
+   for j..modules.len: if modules[j].first_use>mark: modules[j].first_use=0
+   hints.clear();row_start=mark
+   out.truncate(mark);lines.truncate(n);sites.truncate(old);depth=0;raw=false;owner=""
+   skip=i+1
+   while skip<decls.len&&decls[skip].line==d.line: skip++
+   end=if skip<decls.len: decls[skip].line else: idx.nlines+1
+   if imp<imports.len: end min=imports[imp].line
+   end max=d.line+1
+   while end>d.line+1:
+    if comments[end-2]!=0&&str.trim(sigs.get_line(src,&idx,end-1)).len>0: break
+    end--
+   for j in d.line..end:
+    v.line(j);v.put(if lang==PY: "# qq | " else: "// qq | ")
+    out.push(sigs.get_line(src,&idx,j));seen=j;comments[j-1]=NO
+ if lang==PY: depth=0
+ while imp<imports.len: imp=_imports(v,imp,NO)
+ v.before(idx.nlines+1)
+ if out.len>0&&out[out.len-1]!='\n': v.line(idx.nlines,true)
+
+_project(lang uint,name,src str) int:
+ if !str.is_utf8(src) {eputs("view: expected UTF-8");return 1}
+ ctx=ctx_new()
+ ctx.files.push(File{path=name src=src})
+ tokens=lex.lex_vec(&ctx,0,src)
+ if ctx.errs>0: return 1
+ scratch=prs.scratch_new()
+ _=prs.parse_module_with(&ctx,str.path_stem(name),0,&tokens,&scratch)
+ if ctx.errs>0: return 1
+ return _print(&ctx,lang,src,&tokens)
+
+// Only gaps outside lexer tokens can contain comments, including after raw strings.
+_index_comments(use v *View,tokens const *Vec<tok.Tok>) uses alloc:
+ i=0;pos=0
+ alt=0
+ for row..idx.nlines:
+  lo=idx.offs[row];hi=if row+1<idx.offs.len: idx.offs[row+1] else: src.len
+  while i<tokens.len&&tokens[i].start<hi:
+   t=tokens[i];i++
+   if t.kind==tok.TK_ELSE: alt=t.line
+   if t.kind>tok.TK_DOC: pos=t.start+t.len
+  pos max=lo
+  while pos<hi&&str.is_space(src[pos]): pos++
+  else_at.push(alt)
+  comments.push(if pos+1<hi&&src[pos]=='/'&&src[pos+1]=='/': pos-lo else: NO)
+
+// A statement follows its children in the parser arena. A later write counts
+// only if it occurs before the end of the block that declared this name.
+_next_writes(ctx const *Ctx) Vec<uint>:
+ last=map.str_new()
+ writes=vec.zeros<uint>(ctx.stmts.len)
+ for i..ctx.stmts.len:
+  k=ctx.stmts.len-1-i;st=ctx.stmts[k]
+  if st.kind in SK_ASSIGN,SK_INCDEC:
+   if ctx.exprs[st.a].kind!=EK_IDENT: continue
+  elif st.kind!=SK_DECL&&st.kind!=SK_UNPACK: continue
+  writes[k]=NO
+  n=if st.kind==SK_UNPACK: st.b else: 1
+  for j..n:
+   name=if st.kind==SK_UNPACK: ctx.strs[st.a+j] elif st.kind==SK_DECL: st.s else: ctx.exprs[st.a].s
+   if name=="_": continue
+   writes[k] min=last.get(name) ??NO
+   last.set(name,k)
+ writes
+
+_print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>) int:
+ v=View{tree=ctx src=src idx=sigs.build_lines(src) lang=lang}
+ _index_comments(&v,tokens)
+ if lang==JS:
+  v.writes=_next_writes(ctx)
+  if ctx.carms.len>0: v.js_err=view_go.local(&v,tokens,"err")
+ if lang==GO:
+  v.go_err=view_go.local(&v,tokens,"err")
+  v.go_result=view_go.local(&v,tokens,"result")
+  for d in ctx.decls: if view_go.unit_enum(ctx,d): v.go_enums.push(d.name)
+ if lang==PY:
+  // Reserve a distinct trailing-underscore spelling for each Python keyword.
+  v.py_suffix=1
+  for t in tokens:
+   if t.kind!=tok.TK_IDENT||t.len<2||src[t.start+t.len-1]!='_': continue
+   id=src[t.start..t.start+t.len];n=id.len
+   while n>0&&id[n-1]=='_': n--
+   if py_reserved(id[..n]): v.py_suffix max=id.len-n+1
+ _render(&v)
+ data=Buf{};rows=vec.new<uint>()
+ _insert_modules(&v,&data,&rows)
+ text=if data.len==0: v.out.as_str() else: data.as_str()
+ mapped=if rows.len==0: v.lines.as_slice() else: rows.as_slice()
+ result=Buf{}
+ result.push("{\"text\":")
+ sigs.push_jstr(&result,text)
+ result.push(",\"lines\":[")
+ for i,ln in mapped {if i>0: result.push_byte(',');result.push_u64(ln)}
+ result.push("],\"sites\":[")
+ // Map only complete, original tokens so synthetic names never jump to a definition.
+ first=true;lo=0
+ for site in v.sites:
+  hi=tokens.len
+  if lo==hi||tokens[lo].start>site.source {hi=lo;lo=0}
+  elif lo+8<hi&&tokens[lo+8].start>=site.source: hi=lo+8
+  while hi-lo>8:
+   k=(lo+hi)/2
+   if tokens[k].start<site.source: lo=k+1
+   else: hi=k
+  while lo<hi&&tokens[lo].start<site.source: lo++
+  while lo<tokens.len&&tokens[lo].start==site.source&&tokens[lo].len==0: lo++
+  if lo>=tokens.len: continue
+  t=tokens[lo]
+  if t.start!=site.source||t.len!=site.size||!(t.kind in tok.TK_IDENT,tok.TK_INT,tok.TK_TRUE,tok.TK_FALSE,tok.TK_STR): continue
+  rendered=text[site.view..site.view+site.size]
+  original=src[t.start..t.start+t.len]
+  if rendered!=original&&(!(t.kind in tok.TK_TRUE,tok.TK_FALSE)||!str.eq_ignore_ascii(rendered,original)): continue
+  if !first: result.push_byte(',')
+  first=false
+  result.push_byte('[');result.push_u64(site.view);result.push_byte(',')
+  result.push_u64(t.start);result.push_byte(',');result.push_u64(t.len);result.push_byte(']')
+ result.push("]}")
+ puts(result.as_str())
+ 0
+
+main() int uses io mem alloc:
+ input=arg(0)
+ if input.len<1||input.len>131073: return 1
+ lang=(input[0]-'0') as uint
+ if lang<PY||lang>GO: return 1
+ _project(lang,"review.qq",input[1..])

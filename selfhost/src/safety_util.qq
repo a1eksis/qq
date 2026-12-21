@@ -189,6 +189,10 @@ is_send_ty0(sm *Sema, ty uint) bool uses alloc:
  if k <= K_SLICE || k == K_IFACE || k == K_CLOSURE: return false
  seen = vec.new<uint>(); r = is_send_ty(sm, ty, &seen); seen.close(); r
 
+unwrap_addr(ctx *Ctx, id uint) uint:
+ ex = &ctx.exprs[id]
+ if ex.kind == EK_ADDROF: ex.a else: id
+
 peel_casts(ctx *Ctx, id uint) uint:
  cur = id; d = 0
  while cur != NO && d < 32 && ctx.exprs[cur].kind == EK_CAST { cur = ctx.exprs[cur].b; d++ }
@@ -210,6 +214,9 @@ is_local_expr(sm const *Sema, id uint) bool: id < sm.einfo.len && sm.einfo[id].r
 is_escape_expr_ty(sm *Sema, id uint) bool uses alloc:
  if id >= sm.einfo.len: return false
  is_escape_ty0(sm, sm.einfo[id].ty)
+
+arg_escapes(mask uint, flags *Vec<byte>, i uint) bool:
+ if i < 64: (mask & (1 << i)) != 0 else: flags[i] != 0
 
 arg_to_param(sm *Sema, call_id, ai uint) uint:
  ei = &sm.einfo[call_id]
@@ -350,7 +357,7 @@ merge_inf_ret_ca(fc *chk.FnCtx, vt, eid uint, is_ca bool, fi, ln, col uint) uses
   if fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && fc.inf_ret_ca && sm.is_mut_slice(uin):
    err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
   elif fc.report && p != T_VOID && vt != T_VOID && p != T_ERR && vt != T_ERR && !sm.can_widen(vt, p) && !sm.can_widen(p, vt):
-   if eid != NO: _=ccall.check_iface_box(fc, eid, vt, p, fi, ln, col)
+   if eid != NO: _=ccall.check_resolved_expr(fc, eid, vt, p, fi, ln, col)
    else: err_code(sm.ctx, "E116", fi, ln, col, "incompatible return types")
   fc.inf_ret = u
  else { fc.inf_ret = vt; fc.has_inf = true }

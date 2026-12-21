@@ -1,0 +1,25 @@
+import ast; import lex; import prs; import chk; import tys; import cost; import safety_stack
+
+test "cost queries release temporary generic type names after rendering":
+ src="id<T>(x T) T: x\nmain(): _=id((1,true))\n"
+ ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="sample.qq" src=src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"sample",0,toks)
+ _queries(chk.check(&ctx))
+
+_queries(sm tys.Sema):
+ assert(sm.ctx.errs==0)
+ rows=vec.new<safety_stack.Cost>()
+ files=vec.new<str>()
+ files.push("sample.qq")
+ out=str.buf_new()
+ name="sample.id<(uint, bool)>"
+ mark=sm.ctx.sp.mark()
+ // Resolve by declaration before and after the exact-label and whole-report paths.
+ for query in ["id",name,"","id"]:
+  out.clear()
+  assert(cost.report(&sm,&files,&rows,true,&out,query))
+  assert(str.contains(out.as_str(),name))
+  now=sm.ctx.sp.mark()
+  assert(now.n==mark.n && now.used==mark.used && now.cap==mark.cap)

@@ -52,7 +52,9 @@ impl Checker<'_> {
             ArrayLen::Prop(base, prop) if prop == "size" || prop == "align" => {
                 let ty = self.resolve_named_type(mi, base, span, subst, report);
                 if ty == self.types.error { return None; }
-                if let Some((_, ConstVal::Int(n))) = self.eval_type_prop(ty, prop, false) { return Some(n as u64); }
+                use super::reflect::PropSite;
+                let site = if subst.is_some_and(|m| m.contains_key(base)) { PropSite::Reflected } else { PropSite::Const };
+                if let Some((_, ConstVal::Int(n))) = self.eval_type_prop(ty, prop, site) { return Some(n as u64); }
                 if report { self.diags.error("E116", span, format!("array length '{base}.{prop}' must be an integer")); }
                 None
             }

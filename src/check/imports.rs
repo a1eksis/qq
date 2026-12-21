@@ -3,9 +3,35 @@ use super::fx::*;
 use super::*;
 
 impl Checker<'_> {
+    pub(super) fn hidden(&self, from: usize, target: usize, name: &str) -> bool {
+        from != target && (name.starts_with('_') || self.modules[target].hides(&self.modules[from], name))
+    }
+
+    pub(super) fn method_hidden(&self, from: usize, fid: FnId, name: &str) -> bool {
+        let f = &self.fns[fid.0 as usize];
+        from != f.module && f.is_private && (name.starts_with('_') || self.modules[f.module].outside(&self.modules[from]))
+    }
+
+    pub(super) fn check_method_privacy(&mut self, from: usize, fid: FnId, name: &str, span: Span, report: bool) {
+        if report && self.method_hidden(from, fid, name) {
+            self.privacy_error(self.fns[fid.0 as usize].module, name, span);
+        }
+    }
+
+    pub(super) fn check_privacy(&mut self, from: usize, target: usize, name: &str, span: Span, report: bool) -> bool {
+        if !self.hidden(from, target, name) { return true; }
+        if report { self.privacy_error(target, name, span); }
+        false
+    }
+
+    pub(super) fn privacy_error(&mut self, target: usize, name: &str, span: Span) {
+        let scope = if name.starts_with('_') { "module" } else { "package of" };
+        self.diags.error("E113", span, format!("'{name}' is private to {scope} '{}'", self.modules[target].name));
+    }
+
     #[inline]
     pub(super) fn vec_buf_elem(&self, id: TyId) -> Option<(StructId, bool, TyId)> {
-        vec_buf_elem_with(&self.types, id, |mi| &self.mod_name_list[mi], |mi| self.mod_is_std[mi])
+        vec_buf_elem_with(&self.types, id, |mi| &self.modules[mi].name, |mi| self.modules[mi].is_std)
     }
 
     pub(super) fn register_modules(&mut self, modules: &mut [Module]) {
@@ -47,14 +73,14 @@ impl Checker<'_> {
     }
 
     pub(super) fn validate_selective_imports(&mut self, modules: &[Module]) {
-        for m in modules {
+        for (mi, m) in modules.iter().enumerate() {
             for imp in &m.imports {
                 let ImportItems::List(items) = &imp.items else { continue };
                 let Some(tmi) = imp.target else { continue };
-                let mname = &self.mod_name_list[tmi];
+                let mname = &self.modules[tmi].name;
                 for (name, sp) in items {
                     if name.is_empty() { continue; }
-                    if name.starts_with('_') {
+                    if name.starts_with('_') || self.hidden(mi, tmi, name) {
                         self.diags.error("E113", *sp, format!("cannot import private symbol '{name}' from '{mname}'"));
                     } else if !self.mod_has_any_symbol(tmi, name)
                         && !modules[tmi].decls.iter().any(|d| matches!(d, Decl::Const { name: n, .. } if n == name))
@@ -116,7 +142,7 @@ impl Checker<'_> {
         if let Some(list) = self.sel_imports[mi].get(name) {
             let mut found = None;
             for &tmi in list {
-                if pred(self, tmi, name) {
+                if pred(self, tmi, name) && !self.hidden(mi, tmi, name) {
                     if let Some(prev) = found && prev != tmi { return Err((prev, tmi)); }
                     found = Some(tmi);
                 }
@@ -125,7 +151,7 @@ impl Checker<'_> {
         }
         let mut found = None;
         for &tmi in &self.glob_imports[mi] {
-            if tmi != mi && pred(self, tmi, name) {
+            if tmi != mi && pred(self, tmi, name) && !self.hidden(mi, tmi, name) {
                 if let Some(prev) = found && prev != tmi { return Err((prev, tmi)); }
                 found = Some(tmi);
             }
@@ -145,7 +171,7 @@ impl Checker<'_> {
             Ok(v) => Ok(v),
             Err((a, b)) => {
                 if report {
-                    let (a, b) = (&self.mod_name_list[a], &self.mod_name_list[b]);
+                    let (a, b) = (&self.modules[a].name, &self.modules[b].name);
                     let (ma, mb) = if a < b { (a, b) } else { (b, a) };
                     self.diags.error("E118", span, format!("ambiguous symbol '{name}', qualify as '{ma}.{name}' or '{mb}.{name}'"));
                 }
@@ -161,7 +187,7 @@ impl Checker<'_> {
             _ => return None,
         };
         let &tmi = self.mod_names.get(std_alt).or_else(|| self.mod_names.get(short))?;
-        (tmi != mi && self.mod_is_std[tmi] && pred(self, tmi, name)).then_some(tmi)
+        (tmi != mi && self.modules[tmi].is_std && pred(self, tmi, name) && !self.hidden(mi, tmi, name)).then_some(tmi)
     }
 
     pub(super) fn resolve_unqual_type(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Result<Option<TyId>, ()> {

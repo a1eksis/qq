@@ -45,25 +45,26 @@ impl Checked {
             let (mut consts, mut globals, mut aliases, mut enums, mut structs, mut ifaces, mut externs, mut fns) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for d in &m.decls {
+                if !d.has_public_name() { continue; }
                 match d {
-                    Decl::Const { name, .. } if !name.starts_with('_') => {
+                    Decl::Const { name, .. } => {
                         if let Some(&(ty, val, _)) = self.consts.get(&(mi, name.clone())) {
                             consts.push(self.json_item(mi, name, &format!("{},{}", json_kv("ty", &self.types.display(ty)), json_kv("val", &self.fmt_const_val(ty, val)))));
                         } else if let Some(ca) = self.const_arrays.iter().find(|c| c.module == mi && c.name == *name) {
                             consts.push(self.json_item(mi, name, &json_kv("ty", &self.types.display(ca.ty))));
                         }
                     }
-                    Decl::Global { name, .. } if !name.starts_with('_') => {
+                    Decl::Global { name, .. } => {
                         if let Some(g) = self.globals.iter().find(|g| g.module == mi && g.name == *name) {
                             globals.push(self.json_item(mi, name, &json_kv("ty", &self.types.display(g.ty))));
                         }
                     }
-                    Decl::ErrAlias { name, .. } if !name.starts_with('_') => {
+                    Decl::ErrAlias { name, .. } => {
                         if let Some(set) = self.err_aliases.get(&(mi, name.clone())) {
                             aliases.push(self.json_item(mi, name, &format!("\"tags\":{}", json_str_arr(set.iter().map(String::as_str)))));
                         }
                     }
-                    Decl::Enum { name, type_params, variants, .. } if !name.starts_with('_') => {
+                    Decl::Enum { name, type_params, variants, .. } => {
                         let vs = json_str_arr(variants.iter().map(|v| v.name.as_str()));
                         let mut parts = Vec::new();
                         if type_params.is_empty() {
@@ -80,7 +81,7 @@ impl Checked {
                         if !payloads.is_empty() { parts.push(format!("\"payloads\":[{}]", payloads.join(","))); }
                         enums.push(self.json_item(mi, name, &parts.join(",")));
                     }
-                    Decl::Struct { name, type_params, packed, fields, .. } if !name.starts_with('_') => {
+                    Decl::Struct { name, type_params, packed, fields, .. } => {
                         let mut parts = Vec::new();
                         if *packed { parts.push("\"packed\":true".to_string()); }
                         let fs: Vec<_> = if type_params.is_empty() {
@@ -97,7 +98,7 @@ impl Checked {
                         if !fs.is_empty() { parts.push(format!("\"fields\":[{}]", fs.join(","))); }
                         structs.push(self.json_item(mi, name, &parts.join(",")));
                     }
-                    Decl::Iface { name, .. } if !name.starts_with('_') => {
+                    Decl::Iface { name, .. } => {
                         if let Some(ii) = self.types.ifaces.iter().find(|i| i.module == mi && i.name == *name) {
                             let ms: Vec<_> = ii.methods.iter().map(|im| {
                                 let ps: Vec<_> = im.params.iter().map(|(n, t)| json_param(n, &self.types.display(*t), false, None)).collect();
@@ -109,7 +110,7 @@ impl Checked {
                             ifaces.push(self.json_item(mi, name, &extra));
                         }
                     }
-                    Decl::ExternFn { name, .. } if !name.starts_with('_') => {
+                    Decl::ExternFn { name, .. } => {
                         if let Some(ex) = self.externs.iter().find(|e| e.module == mi && e.name == *name) {
                             let ps: Vec<_> = ex.params.iter().map(|(n, t)| json_param(n, &self.types.display(*t), false, None)).collect();
                             let mut ep = vec![json_kv("link_name", &ex.link_name)];
@@ -126,7 +127,8 @@ impl Checked {
                         let ret = fd.ret.as_ref().map_or_else(|| "void".into(), fmt_type_expr);
                         let errs = fd.err_set.iter().flat_map(|es| es.add.iter().map(String::as_str));
                         push_fn_tail(&mut fp, &ps, &ret, errs, fd.effects.iter().map(String::as_str), super::safety_util::stmts_trust_kind(&self.program.arena, &fd.body));
-                        fns.push((fd.span.start, self.json_item(mi, &decl_doc_key(d).unwrap_or_default(), &fp.join(","))));
+                        let name = fd.recv.as_ref().map_or_else(|| fd.name.clone(), |r| format!("{r}.{}", fd.name));
+                        fns.push((fd.span.start, self.json_item(mi, &name, &fp.join(","))));
                     }
                     _ => {}
                 }
@@ -178,8 +180,9 @@ impl Checked {
     }
 
     fn show_generic_fn(&self, mi: usize, fd: &FnDecl, opts: &SigsOpts) -> bool {
-        !fd.name.starts_with('_') && fd.recv.as_deref().is_none_or(|name| show_member(opts, name))
+        !fd.is_pkg && !fd.name.starts_with('_')
             && (!fd.type_params.is_empty() || !self.receiver_params(mi, fd).is_empty())
+            && fd.recv.as_deref().is_none_or(|name| show_member(opts, name) && !self.program.modules[mi].pkg_item(name))
     }
 
     fn fmt_const_val(&self, ty: TyId, val: u64) -> String {
@@ -217,23 +220,24 @@ impl Checked {
     }
 
     fn fmt_decl_sig(&self, mi: usize, d: &Decl, opts: &SigsOpts, sm: Option<&SourceMap>) -> Option<String> {
+        if !d.has_public_name() { return None; }
         match d {
-            Decl::Const { name, .. } if !name.starts_with('_') => {
+            Decl::Const { name, .. } => {
                 if let Some(&(ty, val, _)) = self.consts.get(&(mi, name.clone())) {
                     return Some(format!("const {name}:{}={}", self.types.display(ty), self.fmt_const_val(ty, val)));
                 }
                 let ca = self.const_arrays.iter().find(|c| c.module == mi && c.name == *name)?;
                 Some(format!("const {name} {}", self.types.display(ca.ty)))
             }
-            Decl::Global { name, .. } if !name.starts_with('_') => {
+            Decl::Global { name, .. } => {
                 let g = self.globals.iter().find(|g| g.module == mi && g.name == *name)?;
                 Some(format!("mut {name} {}", self.types.display(g.ty)))
             }
-            Decl::ErrAlias { name, .. } if !name.starts_with('_') => {
+            Decl::ErrAlias { name, .. } => {
                 let tags: Vec<&str> = self.err_aliases.get(&(mi, name.clone()))?.iter().map(String::as_str).collect();
                 Some(format!("type {name}={}", tags.join("|")))
             }
-            Decl::Enum { name, type_params, variants, .. } if !name.starts_with('_') => {
+            Decl::Enum { name, type_params, variants, .. } => {
                 if !type_params.is_empty() {
                     let vs: Vec<_> = variants.iter().map(fmt_ast_variant).collect();
                     return Some(format!("enum {name}<{}>: {}", type_params.join(", "), vs.join(" ")));
@@ -248,7 +252,7 @@ impl Checked {
                 Some(if ei.is_tagged && opts.layout { format!("enum {name}({}/{}): {}", ei.layout.size, ei.layout.align, vs.join(" ")) }
                     else { format!("enum {name}: {}", vs.join(" ")) })
             }
-            Decl::Struct { name, type_params, packed, fields, .. } if !name.starts_with('_') => {
+            Decl::Struct { name, type_params, packed, fields, .. } => {
                 let pk = if *packed { "packed " } else { "" };
                 if !type_params.is_empty() {
                     let fs = fmt_names(fields.iter().filter(|f| show_member(opts, &f.name))
@@ -262,7 +266,7 @@ impl Checked {
                 Some(if opts.layout { format!("{pk}struct {name}({}/{}) {{{}}}", si.layout.size, si.layout.align, fs) }
                     else { format!("{pk}struct {name} {{{}}}", fs) })
             }
-            Decl::Iface { name, .. } if !name.starts_with('_') => {
+            Decl::Iface { name, .. } => {
                 let ii = self.types.ifaces.iter().find(|i| i.module == mi && i.name == *name)?;
                 let ms: Vec<_> = ii.methods.iter().map(|im| {
                     let ps = fmt_names(im.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false, true);
@@ -273,7 +277,7 @@ impl Checked {
                 }).collect();
                 Some(format!("iface {name} {{{}}}", ms.join(", ")))
             }
-            Decl::ExternFn { name, .. } if !name.starts_with('_') => {
+            Decl::ExternFn { name, .. } => {
                 let ex = self.externs.iter().find(|e| e.module == mi && e.name == *name)?;
                 let ps = fmt_names(ex.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false, true);
                 let mut line = if ex.link_name != ex.name { format!("extern \"{}\" {name}({})", ex.link_name, ps) }
@@ -373,15 +377,6 @@ fn decl_span(d: &Decl) -> Span {
         | Decl::Enum { span, .. } | Decl::Iface { span, .. } | Decl::ErrAlias { span, .. }
         | Decl::ExternFn { span, .. } | Decl::Test { span, .. } => *span,
         Decl::Fn(f) => f.span,
-    }
-}
-
-fn decl_doc_key(d: &Decl) -> Option<String> {
-    match d {
-        Decl::Const { name, .. } | Decl::Global { name, .. } | Decl::Struct { name, .. }
-        | Decl::Enum { name, .. } | Decl::Iface { name, .. } | Decl::ErrAlias { name, .. } | Decl::ExternFn { name, .. } => Some(name.clone()),
-        Decl::Fn(f) => Some(f.recv.as_ref().map_or_else(|| f.name.clone(), |r| format!("{r}.{}", f.name))),
-        Decl::Test { .. } => None,
     }
 }
 

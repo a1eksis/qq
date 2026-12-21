@@ -123,10 +123,29 @@ _CHAIN = _REPORT.replace(": text.push(s)", """: _mark(s=s r=self)
 _mark(r *Report,s str) uses alloc: r._sep(s)
 Report._sep(s str) uses alloc { text.push(s); text.push_byte(' ') }""").replace('"7,21"', '"7, 21"')
 
+_COLUMNS = """import std/vec
+struct Row: qty,unit uint
+struct Report: lines vec.Vec<Row>, totals,counts str.Buf
+Report.record(q,n uint) uses alloc: _write(n=n r=self q=q)
+_write(r *Report,q,n uint) uses alloc: r._columns(q,n)
+Report._columns(q,n uint) uses alloc:
+ totals.push_u64(n)
+ self.counts.push_u64(q)
+separate(s str,r *Report) uses alloc:
+ r.totals.push(s)
+ r.counts.push(s)
+Report.render() uses alloc:
+ for i,row in lines:
+  if i>0: separate(r=self s=",")
+  record(row.qty,row.qty*row.unit)
+"""
+
 CASES += [
     Case("iteration_replace_views", "temporal", "run", "pass", """import std/str
 import std/vec
 struct Entry: text str
+struct Lines: rows vec.Vec<Entry>
+Lines.add(s str) uses alloc: rows.push(Entry{s})
 main() uses alloc:
  b=str.buf_new()
  b.push("ab")
@@ -134,14 +153,14 @@ main() uses alloc:
  a str[2]
  t=vec.new<str>()
  t.push(s); t.push(s)
- rows=vec.new<Entry>()
+ lines=Lines{}
  for i..2:
   a[i]=s[i..i+1]
   t[i]=s[0..i+1]
-  rows.push(Entry{s[i..]})
+  lines.add(s[i..])
  assert(s=="ab" && a[0]=="a" && a[1]=="b")
  assert(t[0]=="a" && t[1]=="ab")
- assert(rows[0].text=="ab" && rows[1].text=="b")
+ assert(lines.rows[0].text=="ab" && lines.rows[1].text=="b")
  v=vec.zeros<uint>(2)
  v[0]=7
  values const []uint=v[..]
@@ -197,6 +216,26 @@ f() uses alloc:
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _check("forward_chain_mixed", _CHAIN.replace("text.push_byte(' ')", "lines.reserve(1)"), "err:E130"),
     _check("forward_chain_mem", _CHAIN.replace("uses alloc", "uses alloc mem"), "err:E130"),
+    Case("iteration_multi_render", "temporal", "run", "pass", _COLUMNS + """main() uses alloc:
+ r=Report{vec.new<Row>() str.buf_new() str.buf_new()}
+ r.lines.push(Row{2 3})
+ r.lines.push(Row{5 4})
+ r.render()
+ assert(r.totals.as_str()=="6,20" && r.counts.as_str()=="2,5" && r.lines.len==2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("multi_chain_middle", _COLUMNS.replace(" self.counts", " lines.reserve(1)\n self.counts"), "err:E130"),
+    *[Case(f"iteration_nested_helper_{field}_values", "temporal", "check", expected,
+           f"""import std/vec
+struct Grid: rows,cols,keys,values vec.Vec<uint>
+emit(g *Grid,r,c uint) uses alloc:
+ g.{field}.push(r)
+ g.values.push(c)
+collect(g *Grid) uses alloc:
+ for r in g.rows:
+  for c in g.cols:
+   emit(g,r,c)
+""", must_contain=("while iterating",) if expected == "err:E130" else (), selfhost_strict=True)
+      for field, expected in (("keys", "pass"), ("rows", "err:E130"), ("cols", "err:E130"))],
     _check("forward_self", _REPORT.replace("text.push(s)", "lines.push(Row{1 1})"), "err:E130"),
     _check("forward_named", _REPORT.replace("write(n=n+1 out=&r.text)", "r.lines.push(Row{n n})"), "err:E130"),
     _check("forward_effect", _REPORT.replace("n=n+1", "n=bump(&r.lines)") +
@@ -209,6 +248,22 @@ S.go() uses alloc:
   _=slots[if n>0 { CALL(n); 0 } else: 0]
 """.replace("CALL", call), allow_extra=("E130",), must_contain=("E130",), selfhost_strict=True)
       for label, call in (("implicit", "append"), ("explicit", "self.append"))],
+    Case("iteration_scalar_sibling", "temporal", "run", "pass", """import std/vec
+struct Sale: units,price uint
+struct Batch: items Vec<Sale>, units,total uint
+Batch.sum():
+ for s in items:
+  units+=s.units
+  self.total+=s.units*s.price
+main() uses alloc:
+ b=Batch{items=vec.new<Sale>()}
+ b.items.push(Sale{2 5})
+ b.items.push(Sale{3 7})
+ b.sum()
+ assert(b.units==5 && b.total==31)
+ for s in b.items: b.total-=s.units
+ assert(b.total==26)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("iteration_sibling", "temporal", "run", "pass", _INDEX + """Index.rebuild():
  for i,h in hashes:
   original=self.hashes[i]

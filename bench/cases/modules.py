@@ -75,4 +75,67 @@ main():
     ],
     Case("peer_explicit", "cap", "check", "err:E108", "import a\nget(a str) uint: a.len\n",
          extra_files=(("a.qq", "bad() uint: loaded_peer\n"),), must_contain=("loaded_peer",), selfhost_strict=True),
+    # A package boundary is independent of a file's module name or local alias.
+    *[
+        Case("pkg_" + label, "cap", "check", verdict, src + "\n",
+             src_rel="src/main.qq", extra_files=files, selfhost_strict=True)
+        for label, verdict, src, files in (
+            ("context", "pass", "pkg uint=7\nmain() uint: pkg", ()),
+            ("call", "pass", "pkg() uint: 7\nmain() uint: pkg()", ()),
+            ("module", "pass", "main() uint: pkg.get()", (("src/pkg.qq", "get() uint: 7\n"),)),
+            ("local", "pass", 'main() uint { pkg="ok"; pkg.len }', (("src/pkg.qq", "bad(): unresolved()\n"),)),
+            ("peer", "pass", "import lib: Cell, UNIT\nmain() uint: Cell{UNIT}.read()", (
+                ("src/lib.qq","pkg const UNIT=3\npkg struct Cell: n uint\npkg Cell.read() uint: n\n"),)),
+            ("effect", "pass", "main() uses io: lib.log()", (("src/lib.qq", "pkg log(): print_u(1)\n"),)),
+            ("caller", "err:E105", "main(): lib.log()", (("src/lib.qq", "pkg log(): print_u(1)\n"),)),
+            ("qualified", "err:E113", "import child/lib as l\nmain() uint: l.get()", (
+                ("src/child/lib.qq", "pkg get() uint: 7\n"),)),
+            ("select", "err:E113", "import child/lib: Mode\nmain() uint: 1", (
+                ("src/child/lib.qq", "pkg enum Mode: Left, Right\n"),)),
+            ("wildcard", "pass", "import left.*\nimport child/right.*\nmain() uint: get()", (
+                ("src/left.qq", "get() uint: 1\n"), ("src/child/right.qq", "pkg get() uint: 2\n"))),
+            ("receiver", "pass", "import child/lib\nmain() uint: lib.get()+lib.Visible{3}.get()", (
+                ("src/child/lib.qq", "get() uint: 3\nstruct Box: n uint\npkg Box.get() uint: n\nstruct Visible: n uint\nVisible.get() uint: n\n"),)),
+            ("method", "err:E113", "import child/lib\nmain() uint: lib.Box{3}.get()", (
+                ("src/child/lib.qq", "get() uint: 3\nstruct Box: n uint\npkg Box.get() uint: n\n"),)),
+        )
+    ],
+    *[
+        Case("pkg_manifest_" + label, "cap", "check", verdict,
+             "import child/lib\nmain() uint: lib.get()\n", src_rel="src/main.qq",
+             extra_files=(("qq.toml", 'src = "src"\n'), ("src/child/lib.qq", "pkg get() uint: 3\n"), *nested),
+             selfhost_strict=True)
+        for label, verdict, nested in (
+            ("sibling", "pass", ()),
+            ("nested", "err:E113", (("src/child/qq.toml", 'src = "src"\n'),)),
+        )
+    ],
+]
+
+# A cached implementation shares inferred effects, while visibility depends on the caller.
+def _meter(effects="", receiver="Book"):
+    return f"""iface Meter:
+ value() uint{effects}
+ next() uint
+struct {receiver}: n uint
+pkg {receiver}.value() uint {{ print_u(n); n }}
+pkg {receiver}.next() uint: n+1
+read(x Meter) uint{effects}: x.value()
+"""
+
+
+_USE = "main() uses io { b=part.Book{9}; assert(part.read(&b)==9); assert(part.read(&b)==9) }\n"
+CASES += [
+    Case("iface_effect_inferred", "cap", "check", "err:E116", "import part\n" + _USE,
+         extra_files=(("part.qq", _meter()),), selfhost_strict=True,
+         must_contain=("method 'Book.value' performs effect(s) 'io' not declared on 'Meter'",)),
+    Case("iface_effect_generic", "cap", "check", "err:E116", "import part\n" + _USE.replace("Book", "Book<uint>"),
+         extra_files=(("part.qq", _meter(receiver="Book<T>")),), selfhost_strict=True,
+         must_contain=("method 'Book<uint>.value' performs effect(s) 'io' not declared on 'Meter'",)),
+    Case("iface_effect_hidden", "cap", "check", "err:E113", "import team/part\n" + _USE,
+         extra_files=(("team/part.qq", _meter()),), selfhost_strict=True, allow_extra=("E116",), min_count=2,
+         must_contain=("interface method 'value' is private", "not declared on 'Meter'"),
+         must_not_contain_re="interface method 'next' is private"),
+    Case("iface_effect_allowed", "cap", "check", "pass", "import part\n" + _USE,
+         extra_files=(("part.qq", _meter(" uses io")),), selfhost_strict=True),
 ]

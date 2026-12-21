@@ -46,9 +46,7 @@ _parse_body(p *Parser, mode uint, vb, ib bool) Span uses alloc mem io:
  else: p.depth++
  pc = p.in_arg; pa = p.stop_as; p.in_arg = false; p.stop_as = false
  im = p.sc.ids.len; started = mode == 0; tl = p.toks.len
- if phead.at_brace_block(p, false):
-  t=p.bump(); sep=if t.ws || p.cur().ws: "" else: " "
-  err_fix_at(p.ctx,"E017",p.file,t.line,t.col,"remove `:` before `{ ... }` for a statement block",FX_REMOVE_COLON,t.start,sep)
+ if phead.at_brace_block(p,false): phead.remove_block_colon(p)
  fr = p.open_frame(1, "expected indented block", vb, ib); fk = fr.kind
  if fk == 2 || fk == 1:
   while true:
@@ -143,12 +141,7 @@ _match_terms(p *Parser, s, n uint) bool:
 
 _trust_has_cont(p *Parser) bool:
  t = p.peek(1); arena = t.kind == TK_IDENT && t.text == "arena"
- i = if arena: 3 else: 2; depth = 1
- if p.peek_kind(i - 1) != TK_LBRACE: return false
- while depth > 0:
-  k = p.peek_kind(i); i++
-  if k == TK_EOF: return false
-  if k == TK_LBRACE { depth++ } elif k == TK_RBRACE { depth-- }
+ i=phead.after_brace(p,if arena: 2 else: 1) else return false
  nx = p.peek(i); k = nx.kind
  if arena && k != TK_CATCH && (k != TK_BANG || p.peek_kind(i + 2) == TK_LBRACE): return false
  if k == TK_ELSE { k1 = p.peek_kind(i + 1); return k1 != TK_COLON && !(p.in_inline_if && k1 == TK_LBRACE) }
@@ -464,10 +457,14 @@ _parse_pat(p *Parser) Pat:
   p.bump(); nm = p.expect_id("variant"); bs = _parse_pbinds(p)
   return Pat{kind=PK_VAR s=nm dot=true b_s=bs.s b_n=bs.n}
  if k == TK_IDENT:
-  nm = p.bump_str()
-  if p.eat(TK_DOT) { vr = p.expect_id("variant"); nm = pool.join3(&p.ctx.sp, nm, ".", vr) }
+  nm=p.bump_str();member=0
+  if p.eat(TK_DOT):
+   member=p.cur().start
+   vr=p.expect_id("variant")
+   nm=pool.join3(&p.ctx.sp,nm,".",vr)
   bs = _parse_pbinds(p)
-  return Pat{kind=PK_VAR s=nm b_s=bs.s b_n=bs.n}
+  // The joined name loses whitespace and source identity. Keep both token starts for navigation.
+  return Pat{kind=PK_VAR s=nm ival=t.start ival2=member b_s=bs.s b_n=bs.n}
  p.perr("expected match pattern")
  p.bump()
  Pat{kind=PK_WILD}

@@ -45,11 +45,6 @@ _is_blank(line str) bool:
   if b != ' ' && b != '\t' && b != '\r': return false
  true
 
-_is_comment_only(line str) bool:
- i = 0
- while i < line.len && (line[i] == ' ' || line[i] == '\t'): i++
- i + 1 < line.len && line[i] == '/' && line[i + 1] == '/'
-
 _is_id_start(b byte) bool:
  ('a' <= b <= 'z') || ('A' <= b <= 'Z') || b == '_'
 
@@ -69,66 +64,20 @@ has_name(src, name str) bool:
   i++
  false
 
-_scan_delims(line str, bd *uint, pd *uint, kd *uint):
- i = 0
- prev_id = false
- while i < line.len:
-  b = line[i]
-  if b == 'r' && !prev_id && i + 1 < line.len && line[i + 1] == '"':
-   i += 2
-   while i < line.len && line[i] != '"': i++
-   if i < line.len: i++
-   prev_id = false
-   continue
-  if b == '"' || b == '\'':
-   q = b; i++
-   while i < line.len:
-    if line[i] == '\\' && i + 1 < line.len { i += 2; continue }
-    c = line[i]; i++
-    if c == q: break
-   prev_id = false
-   continue
-  if b == '/' && i + 1 < line.len && line[i + 1] == '/': break
-  if b == '{': *bd = *bd + 1
-  elif b == '}' && *bd > 0: *bd = *bd - 1
-  elif b == '(': *pd = *pd + 1
-  elif b == ')' && *pd > 0: *pd = *pd - 1
-  elif b == '[': *kd = *kd + 1
-  elif b == ']' && *kd > 0: *kd = *kd - 1
-  prev_id = _is_id_b(b)
-  i++
-
-_find_end_line(src str, li *LineIdx, l1 uint, next_l uint) uint:
- if l1 == 0 || l1 > li.nlines: return l1
+_find_end_line(src str, li const *LineIdx, dl const *Decl, next_l uint) uint:
+ last = dl.line
+ if last == 0 || last > li.nlines: return last
+ while last < li.nlines && li.offs[last] < dl.end_at: last++
+ // Preserve trailing indented comments but exclude blank lines and the next declaration.
  lim = if next_l > 0 && next_l <= li.nlines: next_l - 1 else: li.nlines
- if lim < l1: lim = l1
- first = get_line(src, li, l1)
- sind = _line_indent(first)
- bd = 0; pd = 0; kd = 0
- _scan_delims(first, &bd, &pd, &kd)
- cur = l1
- while cur < lim:
-  nx = cur + 1
-  ln = get_line(src, li, nx)
-  if bd > 0 || pd > 0 || kd > 0:
-   _scan_delims(ln, &bd, &pd, &kd)
-   cur = nx
-   continue
-  if _is_blank(ln):
-   cur = nx
-   continue
-  if _line_indent(ln) > sind:
-   _scan_delims(ln, &bd, &pd, &kd)
-   cur = nx
-   continue
-  break
- while cur > l1:
-  ln = get_line(src, li, cur)
-  if _is_blank(ln) || (_line_indent(ln) <= sind && _is_comment_only(ln)):
-   cur--
-  else:
-   break
- cur
+ if last >= lim: return last
+ sind = _line_indent(get_line(src, li, dl.line))
+ for i in last+1..=lim:
+  ln = get_line(src, li, i)
+  if _is_blank(ln): continue
+  if _line_indent(ln) <= sind: break
+  last = i
+ last
 
 struct DeclId: mi,di uint
 
@@ -136,11 +85,22 @@ struct DeclId: mi,di uint
 /// Returns an owned buffer, empty when no declaration matches.
 find_sym(ctx *Ctx, query str, dense, json bool) Buf uses alloc:
  found=vec.new<DeclId>()
- select_sym(ctx,query,dense,json,0,&found)
+ sb=str.buf_new()
+ _=select_sym(ctx,query,dense,json,0,&found,&sb)
+ sb
 
-select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Buf uses alloc:
- sb = str.buf_new()
- if query.len == 0: return sb
+// Every non-space byte before the first possible comment survives dense formatting.
+_too_long(raw str, room uint) bool:
+ for i,b in raw:
+  if b=='/' && i+1<raw.len && raw[i+1]=='/': return false
+  if !str.is_space(b):
+   room--
+   if room==0: return true
+ false
+
+/// Writes matches into an empty buffer. False requests an outline of the first match.
+pkg select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>,sb *Buf) bool uses alloc:
+ if query.len == 0: return true
  // The parser stores the unqualified function name on both Decl and FnDecl.
  short = if dot = str.last_index_of_byte(query,'.'): query[dot+1..] else: query
  li = LineIdx{}
@@ -163,21 +123,22 @@ select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Bu
     li_built = true
    l1 = dl.line
    next_l = if di + 1 < m.decl_n: ctx.decls[m.decl_s + di + 1].line else: 0
-   l2 = _find_end_line(fobj.src, &li, l1, next_l)
+   l2 = _find_end_line(fobj.src, &li, dl, next_l)
    raw = slice_lines(fobj.src, &li, l1, l2)
-   fb = if dense: fmt.format_src(raw, fmt.FM_DENSE) else: str.buf_new()
+   if budget>0 && raw.len>=budget-sb.len && (!dense || _too_long(raw,budget-sb.len)): return false
+   fb = if dense: fmt.format_src(raw, fmt.FM_DENSE, budget) else: str.buf_new()
    code = if dense: fb.as_str() else: raw
    has_nl = code.len > 0 && code[code.len - 1] == '\n'
    if json:
     sb.push("{\"sym\":\"")
-    if recv.len > 0 { push_json_esc(&sb, recv); sb.push_byte('.') }
-    push_json_esc(&sb, nm)
-    sb.push("\",\"kind\":"); push_jstr(&sb, kind)
-    sb.push(",\"file\":"); push_jstr(&sb, fobj.path)
+    if recv.len > 0 { push_json_esc(sb, recv); sb.push_byte('.') }
+    push_json_esc(sb, nm)
+    sb.push("\",\"kind\":"); push_jstr(sb, kind)
+    sb.push(",\"file\":"); push_jstr(sb, fobj.path)
     sb.push(",\"line\":"); sb.push_u64(l1)
     sb.push(",\"end\":"); sb.push_u64(l2)
     sb.push(",\"src\":\"")
-    push_json_esc(&sb, code)
+    push_json_esc(sb, code)
     if !has_nl && code.len > 0: sb.push("\\n")
     sb.push("\"}\n")
    else:
@@ -188,8 +149,8 @@ select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>) Bu
     sb.push(nm); sb.push(")\n")
     sb.push(code)
     if !has_nl: sb.push_byte('\n')
-   if budget>0 && sb.len>budget-4: return sb
- sb
+   if budget>0 && sb.len>budget-4: return false
+ true
 
 /// Splits `q` into optional `(mod, qual, name)` (supporting `a`, `a.b`, `a.b.c`).
 parse_query(q str, qm, qq, qn *str):
@@ -269,9 +230,13 @@ exposes(ctx const *Ctx,imp Import,name str) bool:
   for i..imp.item_n: if ctx.imp_items[imp.item_s+i].name==name: return true
  imp.kind==IK_ALL
 
+visible_import(ctx const *Ctx,mi uint,imp Import,name str) bool:
+ exposes(ctx,imp,name) && (imp.target>=ctx.mods.len || !imports.hidden(ctx,mi,imp.target,name))
+
 // Keep a tuple hint only for an unambiguous, non-generic free function.
 // Bare generic calls can precede implicit methods, including across imports.
-RefScope.prepare(m Mod,query str,keys *pool.Pool) uses alloc mem:
+RefScope.prepare(mi uint,query str,keys *pool.Pool) uses alloc mem:
+ m=ctx.mods[mi]
  structs.clear(); funcs.clear(); members.clear(); value=""; file=m.file; pool_visible=false
  for i..m.decl_n:
   d=ctx.decls[m.decl_s+i]
@@ -292,14 +257,14 @@ RefScope.prepare(m Mod,query str,keys *pool.Pool) uses alloc mem:
   imp=ctx.imports[m.imp_s+ii]
   if imp.kind==IK_NONE || imp.target>=ctx.mods.len: continue
   dep=ctx.mods[imp.target]
-  if dep.name=="pool" && exposes(ctx,imp,"pool_new"): pool_visible=true
-  if query.len>0 && !exposes(ctx,imp,query): continue
+  if dep.name=="pool" && visible_import(ctx,mi,imp,"pool_new"): pool_visible=true
+  if query.len>0 && !visible_import(ctx,mi,imp,query): continue
   for j..dep.decl_n:
    d=ctx.decls[dep.decl_s+j]
    if (d.kind in DK_CONST,DK_GLOBAL) && d.name==query: value=query
    if d.kind!=DK_FN || (query.len>0 && d.name!=query): continue
    f=ctx.fndecls[d.a]
-   if f.recv.len==0 && f.tp_n>0 && exposes(ctx,imp,f.name) && !generic_fn(f.name): funcs.set(f.name,d.a)
+   if f.recv.len==0 && f.tp_n>0 && visible_import(ctx,mi,imp,f.name) && !generic_fn(f.name): funcs.set(f.name,d.a)
 
 RefScope.bind(nm str,head str="",guessed bool=false) uses alloc mem:
  if nm.len==0 || nm=="_": return
@@ -411,15 +376,3 @@ RefScope.after(st Stmt,mods,aliases const *map.StrMap) uses alloc mem:
    if rhs.kind==EK_STRUCT && rhs.flag && i<rhs.c: _bind_init(nm,ctx.lfields[rhs.b+i].val,aliases,before)
    elif ret!=NO && i<ctx.tys[ret].b: typed(nm,ctx.ids[ctx.tys[ret].a+i])
    else: bind(nm)
-
-/// Emits NDJSON output from `find_sym(..., true)` as a single JSON object or JSON array.
-push_sym_json_val(raw str, sb *Buf) uses alloc:
- t = str.trim(raw); multi = false
- for i..t.len { if i + 2 < t.len && t[i] == '}' && t[i + 1] == '\n' && t[i + 2] == '{' { multi = true; break } }
- if !multi { sb.push(t); return }
- sb.push_byte('[')
- for i..t.len:
-  if i + 2 < t.len && t[i] == '}' && t[i + 1] == '\n' && t[i + 2] == '{' { sb.push("},"); continue }
-  if i > 0 && t[i - 1] == '}' && t[i] == '\n' && i + 1 < t.len && t[i + 1] == '{': continue
-  sb.push_byte(t[i])
- sb.push_byte(']')

@@ -62,6 +62,20 @@ main() uint uses alloc:
 }
 
 #[test]
+fn slice_checks_only_compare_present_bounds() {
+    for (range, checks) in [("..", 0), ("i..", 1), ("..j", 1), ("i..j", 2)] {
+        let src = format!("cut(s str,i,j uint) str: s[{range}]\nmain() uint: cut(\"abcd\",2,2).len\n");
+        let (_, checked, _) = compile_src(&src).expect("compile slice");
+        for release in [false, true] {
+            let prog = lower_opts(&checked, release, false);
+            let traps = prog.fns.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts)
+                .filter(|i| matches!(i, Inst::Trap { code: TRAP_BOUNDS })).count();
+            assert_eq!(traps, checks, "{range}, release={release}");
+        }
+    }
+}
+
+#[test]
 fn release_keeps_bounds_and_unchecked_disables() {
     for (tag, src) in [
         ("rel_oob", "main():\n a = [1, 2, 3]\n i = 3\n a[i]\n"),

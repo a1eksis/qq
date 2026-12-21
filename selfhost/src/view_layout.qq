@@ -1,0 +1,93 @@
+/// Break long rows only at boundaries supplied by the qq syntax tree.
+import ast.*
+import view_expr.*
+
+const ARGS=1
+const VALUES=2
+const CONDITION=3
+const END=4
+const COMMA=5
+const LOGIC=6
+
+struct Hint: at,kind,link uint
+struct Cut: at,skip,level uint,pre,post str
+
+// Match only groups that fit on the original row. Hard breaks already carry source rows.
+_match(use v *View):
+ parent=NO
+ for i..hints.len:
+  h=hints[i]
+  hints[i].link=parent
+  if h.kind<END: parent=i
+  elif h.kind==END&&parent!=NO:
+   next=hints[parent].link
+   hints[parent].link=i
+   parent=next
+
+_plan(m const []Hint,lo,hi,start,stop,level,unit,width,lang uint,cuts *Vec<Cut>):
+ if stop<=start||stop-start+level*unit<=width||level>32: return
+ best=NO;size=0
+ for i in lo..hi:
+  h=m[i]
+  if h.kind>=END||h.link<=i||h.link>=hi: continue
+  n=m[h.link].at-h.at
+  if n<=size: continue
+  if h.kind==CONDITION:
+   logical=false
+   for j in i+1..h.link: if m[j].link==i&&m[j].kind==LOGIC {logical=true;break}
+   if !logical: continue
+  best=i;size=n
+ if best==NO: return
+ group=m[best];end=group.link;last=m[end].at
+ cond=group.kind==CONDITION
+ comma=false
+ for i in best+1..end: if m[i].link==best&&m[i].kind==COMMA {comma=true;break}
+ if !cond||lang!=GO: cuts.push(Cut{at=group.at level=level+1 pre=if cond&&lang==PY: "(" else: ""})
+ from=group.at;first=best+1
+ // Distribute packed numeric arrays instead of leaving a single value on the last row.
+ limit=width
+ if group.kind==VALUES&&(level+1)*unit<width:
+  room=width-(level+1)*unit
+  rows=(size+room-1)/room
+  limit=(size+rows-1)/rows
+ for i in best+1..end:
+  h=m[i]
+  if h.link!=best||h.kind!=(if comma: COMMA else: LOGIC): continue
+  if group.kind==VALUES:
+   next=if i+1<end: m[i+1].at else: last+1
+   if next-from<=limit||last-from+(level+1)*unit<width: continue
+  _plan(m,first,i,from,h.at,level+1,unit,width,lang,cuts)
+  extra=lang==JS&&!cond&&h.kind==LOGIC
+  cuts.push(Cut{at=h.at skip=1 level=if extra: level+2 else: level+1})
+  from=h.at+1;first=i+1
+ _plan(m,first,end,from,last,level+1,unit,width,lang,cuts)
+ if !cond||lang!=GO:
+  trail=!cond&&(lang!=PY||comma||group.kind==VALUES)
+  cuts.push(Cut{at=last level=level pre=if trail: "," else: "" post=if cond&&lang==PY: ")" else: ""})
+
+// Apply the selected breaks and their token offsets together, in output order.
+flush(use v *View) uses alloc:
+ if hints.len==0: return
+ width=if lang==JS: 80 elif lang==GO: 100 else: 88
+ if out.len-row_start+(if lang==GO: depth*3 else: 0)<=width {hints.clear();return}
+ row=out.as_str()[row_start..];body=str.trim_left(row)
+ if str.starts_with(body,"//")||str.starts_with(body,"#") {hints.clear();return}
+ indent=v.style("    ","  ","\t");unit=if lang==JS: 2 else: 4
+ level=(row.len-body.len)/indent.len;first=out.len-body.len
+ _match(v)
+ cuts=vec.new<Cut>()
+ _plan(hints.as_slice(),0,hints.len,first,out.len,level,unit,width,lang,&cuts)
+ hints.clear()
+ if cuts.len==0: return
+ temp=Buf{};pos=row_start;delta=0;i=sites.len
+ while i>0&&sites[i-1].view>=row_start: i--
+ ln=lines[lines.len-1]
+ for c in cuts:
+  while i<sites.len&&sites[i].view<c.at {sites[i].view+=delta;i++}
+  temp.push(out.as_str()[pos..c.at]);temp.push(c.pre);temp.push_byte('\n')
+  for _..c.level: temp.push(indent)
+  temp.push(c.post);lines.push(ln)
+  pos=c.at+c.skip;delta=temp.len+row_start-pos
+ while i<sites.len {sites[i].view+=delta;i++}
+ temp.push(out.as_str()[pos..])
+ out.truncate(row_start);out.push(temp.as_str())

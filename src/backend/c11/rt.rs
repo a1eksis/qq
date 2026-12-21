@@ -268,7 +268,7 @@ fn emit_isa_helpers(s: &mut String, u: &Used) {
         s.push_str("static uint64_t qq_sys_random(uint64_t p,uint64_t n){uint8_t *b=(uint8_t*)(uintptr_t)p;while(n){size_t k=n>256ULL?256:(size_t)n;if(getentropy(b,k)!=0)return UINT64_MAX;b+=k;n-=k;}return 0ULL;}\n");
     }
     if u.has(AsmU32) {
-        s.push_str("#error \"asm_u32 is only supported on aarch64\"\nstatic inline void qq_asm_u32(uint64_t w){(void)w;}\n");
+        s.push_str("#error \"asm_u32 is unavailable in C11 output\"\nstatic inline void qq_asm_u32(uint64_t w){(void)w;}\n");
     }
     if u.has(Sha256Block) { emit_sha256_helper(s); }
 }

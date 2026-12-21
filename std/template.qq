@@ -1,5 +1,5 @@
 /// Pure-qq streaming auto-escaping HTML and text template engine.
-/// Pre-compilable `Template` bytecode with XSS-safe HTML auto-escaping by default,
+/// Pre-compilable `Template` bytecode with context-aware HTML escaping by default,
 /// `{{ raw key }}`, `{# comment #}`, whitespace trimming, `if`/`elif`/`else`,
 /// nested `for` loops with `loop.index`/`first`/`last`, and strict anti-DoS caps.
 /// Zero `trust`, zero `uses mem`.
@@ -33,6 +33,30 @@ escape_html(s str) Buf uses alloc:
  out=str.buf_with_cap(s.len)
  escape_html_into(s,&out)
  out
+
+// Encode every HTML unquoted-attribute delimiter. Character references are decoded
+// back to the original value by the browser without changing tokenizer state.
+_escape_html_unquoted_into(s str,out *Buf) uses alloc:
+ run=0
+ for i,c in s:
+  rep=match c:
+   '&': "&amp;"
+   '<': "&lt;"
+   '>': "&gt;"
+   '"': "&quot;"
+   '\'': "&#39;"
+   ' ': "&#32;"
+   '\t': "&#9;"
+   '\n': "&#10;"
+   '\r': "&#13;"
+   '=': "&#61;"
+   '`': "&#96;"
+   _: if c==12: "&#12;" else: ""
+  if rep.len > 0:
+   if i > run: out.push(s[run..i])
+   out.push(rep)
+   run=i+1
+ if run < s.len: out.push(s[run..])
 
 enum _VKind: vstr,vint,vbool,vlist
 
@@ -127,6 +151,187 @@ struct _Frame: is_for bool,head_op,prev_br uint,has_else bool
 struct Template:
  _ops Vec<_Op>
  _pool Buf
+
+enum _HtmlMode: data,tag_open,tag_name,before_attr,attr_name,after_attr,before_value,attr_dq,attr_sq,attr_uq,markup,comment,decl,script_data,script_esc,script_double,style_data
+enum _HtmlEscape: text,unquoted,reject
+
+struct _HtmlState:
+ mode _HtmlMode
+ pos,tag_off,tag_len,attr_off,attr_len uint
+ end_tag bool
+ mark_dash,comment_dash uint
+ decl_quote byte
+
+_html_space(c byte) bool: c in ' ','\t','\n','\r'||c==12
+
+_html_name_eq(s str,off,len uint,name str) bool:
+ len==name.len&&(len==0||str.eq_ignore_ascii(s[off..off+len],name))
+
+_html_finish_tag(st *_HtmlState,s str):
+ if !st.end_tag&&_html_name_eq(s,st.tag_off,st.tag_len,"script"): st.mode=_HtmlMode.script_data
+ elif !st.end_tag&&_html_name_eq(s,st.tag_off,st.tag_len,"style"): st.mode=_HtmlMode.style_data
+ else: st.mode=_HtmlMode.data
+ st.tag_len=0;st.attr_len=0;st.end_tag=false
+
+// 0 is a mismatch, 1 is a matching prefix needing more bytes, and 2 is complete.
+_html_prefix(s str,pos uint,tok str,ci bool) uint:
+ rem=s.len-pos
+ n=if rem<tok.len: rem else: tok.len
+ for i..n:
+  a=s[pos+i];b=tok[i]
+  if a!=b&&(!ci||((a^b)!=32||(a|32)-'a'>=26)): return 0
+ if rem<tok.len: 1 else: 2
+
+_html_raw_tag(s str,pos uint,tok str) uint:
+ m=_html_prefix(s,pos,tok,true)
+ if m!=2: return m
+ end=pos+tok.len
+ if end>=s.len: return 1
+ if s[end]=='>'||s[end]=='/'||_html_space(s[end]): 2 else: 0
+
+// Advance through bytes already appended to `out`. Tracking rendered output rather
+// than source order keeps contexts correct across conditionals, loops and raw HTML.
+_html_feed(st *_HtmlState,out const *Buf):
+ s=out.as_str()
+ while st.pos<s.len:
+  c=s[st.pos]
+  match st.mode:
+   .data:
+    if c=='<' {st.pos++;st.mode=_HtmlMode.tag_open} else: st.pos++
+   .tag_open:
+    if c=='/' {st.end_tag=true;st.tag_off=st.pos+1;st.pos++;st.mode=_HtmlMode.tag_name}
+    elif c=='!' {st.mark_dash=0;st.pos++;st.mode=_HtmlMode.markup}
+    elif c=='?' {st.decl_quote=0;st.pos++;st.mode=_HtmlMode.decl}
+    elif ('a'<=c<='z')||('A'<=c<='Z'):
+     st.end_tag=false;st.tag_off=st.pos;st.mode=_HtmlMode.tag_name
+    else: st.mode=_HtmlMode.data
+   .tag_name:
+    if _html_space(c):
+     st.tag_len=st.pos-st.tag_off;st.pos++;st.mode=_HtmlMode.before_attr
+    elif c=='>':
+     st.tag_len=st.pos-st.tag_off;st.pos++;_html_finish_tag(st,s)
+    elif c=='/':
+     st.tag_len=st.pos-st.tag_off;st.pos++;st.mode=_HtmlMode.before_attr
+    else: st.pos++
+   .before_attr:
+    if _html_space(c)||c=='/': st.pos++
+    elif c=='>': st.pos++;_html_finish_tag(st,s)
+    else:
+     st.attr_off=st.pos;st.attr_len=0;st.mode=_HtmlMode.attr_name
+   .attr_name:
+    if _html_space(c):
+     st.attr_len=st.pos-st.attr_off;st.pos++;st.mode=_HtmlMode.after_attr
+    elif c=='=':
+     st.attr_len=st.pos-st.attr_off;st.pos++;st.mode=_HtmlMode.before_value
+    elif c=='>':
+     st.attr_len=st.pos-st.attr_off;st.pos++;_html_finish_tag(st,s)
+    elif c=='/':
+     st.attr_len=st.pos-st.attr_off;st.pos++;st.mode=_HtmlMode.before_attr
+    else: st.pos++
+   .after_attr:
+    if _html_space(c): st.pos++
+    elif c=='=' {st.pos++;st.mode=_HtmlMode.before_value}
+    elif c=='>': st.pos++;_html_finish_tag(st,s)
+    elif c=='/': st.pos++
+    else:
+     st.attr_off=st.pos;st.attr_len=0;st.mode=_HtmlMode.attr_name
+   .before_value:
+    if _html_space(c): st.pos++
+    elif c=='"' {st.pos++;st.mode=_HtmlMode.attr_dq}
+    elif c=='\'' {st.pos++;st.mode=_HtmlMode.attr_sq}
+    elif c=='>': st.pos++;_html_finish_tag(st,s)
+    else: st.mode=_HtmlMode.attr_uq
+   .attr_dq:
+    st.pos++
+    if c=='"': st.mode=_HtmlMode.before_attr
+   .attr_sq:
+    st.pos++
+    if c=='\'': st.mode=_HtmlMode.before_attr
+   .attr_uq:
+    if _html_space(c) {st.pos++;st.mode=_HtmlMode.before_attr}
+    elif c=='>': st.pos++;_html_finish_tag(st,s)
+    else: st.pos++
+   .markup:
+    if st.mark_dash==0&&c=='-' {st.mark_dash=1;st.pos++}
+    elif st.mark_dash==1&&c=='-' {st.comment_dash=0;st.pos++;st.mode=_HtmlMode.comment}
+    else {st.decl_quote=0;st.mode=_HtmlMode.decl}
+   .comment:
+    if c=='-' {st.comment_dash++;st.pos++}
+    elif c=='>'&&st.comment_dash>=2 {st.comment_dash=0;st.pos++;st.mode=_HtmlMode.data}
+    else {st.comment_dash=0;st.pos++}
+   .decl:
+    st.pos++
+    if st.decl_quote!=0:
+     if c==st.decl_quote: st.decl_quote=0
+    elif c in '\'','"': st.decl_quote=c
+    elif c=='>': st.mode=_HtmlMode.data
+   .script_data:
+    if c=='<':
+     m=_html_raw_tag(s,st.pos,"</script")
+     if m==1: return
+     if m==2:
+      st.end_tag=true;st.tag_off=st.pos+2;st.pos+=2;st.mode=_HtmlMode.tag_name
+      continue
+     m=_html_prefix(s,st.pos,"<!--",false)
+     if m==1: return
+     if m==2 {st.pos+=4;st.mode=_HtmlMode.script_esc;continue}
+    st.pos++
+   .script_esc:
+    if c=='<':
+     m=_html_raw_tag(s,st.pos,"</script")
+     if m==1: return
+     if m==2:
+      st.end_tag=true;st.tag_off=st.pos+2;st.pos+=2;st.mode=_HtmlMode.tag_name
+      continue
+     m=_html_raw_tag(s,st.pos,"<script")
+     if m==1: return
+     if m==2 {st.pos+=7;st.mode=_HtmlMode.script_double;continue}
+    elif c=='-':
+     m=_html_prefix(s,st.pos,"-->",false)
+     if m==1: return
+     if m==2 {st.pos+=3;st.mode=_HtmlMode.script_data;continue}
+    st.pos++
+   .script_double:
+    if c=='<':
+     m=_html_raw_tag(s,st.pos,"</script")
+     if m==1: return
+     if m==2 {st.pos+=8;st.mode=_HtmlMode.script_esc;continue}
+    st.pos++
+   .style_data:
+    if c=='<':
+     m=_html_raw_tag(s,st.pos,"</style")
+     if m==1: return
+     if m==2:
+      st.end_tag=true;st.tag_off=st.pos+2;st.pos+=2;st.mode=_HtmlMode.tag_name
+      continue
+    st.pos++
+
+_html_dangerous_attr(st const *_HtmlState,s str) bool:
+ if st.attr_len>=2:
+  a=s[st.attr_off..st.attr_off+st.attr_len]
+  if (a[0]|32)=='o'&&(a[1]|32)=='n': return true
+ if _html_name_eq(s,st.tag_off,st.tag_len,"script"): return true
+ for name in [
+  "style","href","src","action","formaction","poster","cite","background",
+  "usemap","longdesc","profile","manifest","ping","srcset","imagesrcset",
+  "xlink:href","srcdoc","codebase","classid","archive","pluginspage","dynsrc",
+  "lowsrc","definitionurl","icon",
+  "attributename","values","from","to","by"
+ ]:
+  if _html_name_eq(s,st.attr_off,st.attr_len,name): return true
+ if _html_name_eq(s,st.attr_off,st.attr_len,"data")&&_html_name_eq(s,st.tag_off,st.tag_len,"object"): return true
+ if _html_name_eq(s,st.attr_off,st.attr_len,"value")&&_html_name_eq(s,st.tag_off,st.tag_len,"param"): return true
+ if _html_name_eq(s,st.tag_off,st.tag_len,"meta")&&(_html_name_eq(s,st.attr_off,st.attr_len,"content")||_html_name_eq(s,st.attr_off,st.attr_len,"http-equiv")): return true
+ if _html_name_eq(s,st.attr_off,st.attr_len,"sandbox")&&_html_name_eq(s,st.tag_off,st.tag_len,"iframe"): return true
+ false
+
+_html_escape_kind(st const *_HtmlState,out const *Buf) _HtmlEscape:
+ s=out.as_str()
+ match st.mode:
+  .data: _HtmlEscape.text
+  .attr_dq,.attr_sq: if _html_dangerous_attr(st,s): _HtmlEscape.reject else: _HtmlEscape.text
+  .before_value,.attr_uq: if _html_dangerous_attr(st,s): _HtmlEscape.reject else: _HtmlEscape.unquoted
+  _: _HtmlEscape.reject
 
 _is_ident_start(c byte) bool: ('A' <=c <='Z')||('a' <=c <='z')||c=='_'
 _is_ident_ch(c byte) bool: _is_ident_start(c)||('0' <=c <='9')
@@ -325,9 +530,19 @@ _emit_res(r _Res,html bool,out *Buf) uses alloc:
   .rbool: out.push(if r.bv: "true" else: "false")
   .rlist: return
 
+_emit_html_res(r _Res,kind _HtmlEscape,out *Buf) uses alloc:
+ match r.kind:
+  .rnone: return
+  .rstr: if kind==_HtmlEscape.unquoted: _escape_html_unquoted_into(r.s,out) else: escape_html_into(r.s,out)
+  .rint: out.push_i64(r.iv)
+  .rbool: out.push(if r.bv: "true" else: "false")
+  .rlist: return
+
 Template._render(ctx const *Ctx,out *Buf,html bool)!bad_tmpl uses alloc:
  saved=out.len
  source=_pool.as_str()
+ hs=_HtmlState{mode=_HtmlMode.data}
+ if html: _html_feed(&hs,out)
  loops _Loop[32];ldepth=0
  branch_taken bool[32];bdepth=0
  pc=0;steps=0;nops=_ops.len
@@ -336,10 +551,21 @@ Template._render(ctx const *Ctx,out *Buf,html bool)!bad_tmpl uses alloc:
   if steps > _MAX_STEPS||out.len - saved > _MAX_OUTPUT {out.truncate(saved);fail bad_tmpl}
   op=_ops[pc]
   match op.kind:
-   .lit {out.push(source[op.a..op.a+op.b]);pc++}
+   .lit:
+    out.push(source[op.a..op.a+op.b])
+    if html: _html_feed(&hs,out)
+    pc++
    .var_,.raw_var:
+    ek=_HtmlEscape.text
+    if html&&op.kind==_OpKind.var_:
+     ek=_html_escape_kind(&hs,out)
+     if ek==_HtmlEscape.reject {out.truncate(saved);fail bad_tmpl}
     r=_resolve(ctx,loops[..ldepth],source[op.a..op.a+op.b])
-    _emit_res(r,html&&op.kind==_OpKind.var_,out)
+    if html:
+     if op.kind==_OpKind.var_: _emit_html_res(r,ek,out)
+     else: _emit_res(r,false,out)
+     _html_feed(&hs,out)
+    else: _emit_res(r,false,out)
     pc++
    .if_,.elif_:
     if op.kind==_OpKind.if_: bdepth++
@@ -374,10 +600,10 @@ Template._render(ctx const *Ctx,out *Buf,html bool)!bad_tmpl uses alloc:
      else: ldepth--
  if out.len - saved > _MAX_OUTPUT {out.truncate(saved);fail bad_tmpl}
 
-/// Renders pre-compiled HTML template with XSS-safe auto-escape into `out`.
+/// Renders pre-compiled HTML with context-aware escaping, rejecting unsafe ordinary interpolations.
 Template.render_html_into(ctx const *Ctx,out *Buf)!bad_tmpl uses alloc: _render(ctx,out,true)?
 
-/// Renders pre-compiled HTML template with XSS-safe auto-escape.
+/// Renders pre-compiled HTML with context-aware escaping, rejecting unsafe ordinary interpolations.
 Template.render_html(ctx const *Ctx) Buf!bad_tmpl uses alloc:
  out=str.buf_with_cap(128);_render(ctx,&out,true)?;out
 
@@ -388,11 +614,11 @@ Template.render_text_into(ctx const *Ctx,out *Buf)!bad_tmpl uses alloc: _render(
 Template.render_text(ctx const *Ctx) Buf!bad_tmpl uses alloc:
  out=str.buf_with_cap(128);_render(ctx,&out,false)?;out
 
-/// Compiles and renders HTML template `tmpl` with XSS-safe auto-escape into `out`.
+/// Compiles and renders HTML with context-aware escaping, rejecting unsafe ordinary interpolations.
 render_html_into(tmpl str,ctx const *Ctx,out *Buf)!bad_tmpl uses alloc:
  t=compile(tmpl)?;t.render_html_into(ctx,out)?
 
-/// Compiles and renders HTML template `tmpl` with XSS-safe auto-escape by default.
+/// Compiles and renders HTML with context-aware escaping, rejecting unsafe ordinary interpolations.
 render_html(tmpl str,ctx const *Ctx) Buf!bad_tmpl uses alloc:
  t=compile(tmpl)?;t.render_html(ctx)?
 
@@ -413,6 +639,46 @@ test "template HTML escaping, raw values, text mode and comments":
  assert(h.as_str()=="<div>&lt;b title=&quot;x&#39;&amp;&quot;&gt;|<b>ok</b></div>")
  tx=render_text("{{ title }}",&c)?
  assert(tx.as_str()==title)
+
+test "template context-aware HTML escaping rejects executable interpolation":
+ c=ctx_new()
+ v="a b=`\"'<&>"
+ c.set("v",v)
+ h=render_html("<p title=\"{{ v }}\" data-v={{ v }}>{{ v }}</p>",&c)?
+ assert(h.as_str()=="<p title=\"a b=`&quot;&#39;&lt;&amp;&gt;\" data-v=a&#32;b&#61;&#96;&quot;&#39;&lt;&amp;&gt;>a b=`&quot;&#39;&lt;&amp;&gt;</p>")
+ c.set("payload","alert(document.domain)")
+ for unsafe in [
+  "<img src=x onerror={{ payload }}>",
+  "<script>{{ payload }}</script>",
+  "<script><!--<script></script>{{ payload }}</script>",
+  "<style>.x{background:{{ payload }}}</style>",
+  "<a href=\"{{ payload }}\">x</a>",
+  "<div style=\"{{ payload }}\"></div>",
+  "<div {{ payload }}=x></div>",
+  "<!-- {{ payload }} -->",
+  "<iframe srcdoc=\"{{ payload }}\"></iframe>",
+  "<svg><animate attributeName=\"href\" values=\"{{ payload }}\"></animate></svg>"
+ ]:
+  failed=false
+  _=render_html(unsafe,&c) !bad_tmpl {failed=true}
+  assert(failed)
+ out=Buf{};out.push("prefix")
+ failed=false
+ _=render_html_into("safe<img src=x onerror={{ payload }}>",&c,&out) !bad_tmpl {failed=true}
+ assert(failed&&out.as_str()=="prefix")
+ out.clear();out.push("<script>")
+ failed=false
+ _=render_html_into("{{ payload }}</script>",&c,&out) !bad_tmpl {failed=true}
+ assert(failed&&out.as_str()=="<script>")
+ c.set("open","<script>")
+ failed=false
+ _=render_html("{{ raw open }}{{ payload }}</script>",&c) !bad_tmpl {failed=true}
+ assert(failed)
+ c.set("trusted","console.log('ok')")
+ raw=render_html("<script>{{ raw trusted }}</script>",&c)?
+ assert(raw.as_str()=="<script>console.log('ok')</script>")
+ tx=render_text("<img src=x onerror={{ payload }}>",&c)?
+ assert(tx.as_str()=="<img src=x onerror=alert(document.domain)>")
 
 test "template if/elif/else/not, whitespace trim, loops, nested loops, and rows":
  c=ctx_new()
